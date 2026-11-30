@@ -33,8 +33,8 @@
 (* R to R' = R \ {d}: (RemoveLikeAdd FALSE, the code today) reservation   *)
 (* and final carry R' and go to R''s devices, each acknowledged at R''s  *)
 (* quorum; (TRUE) the reservation carries R and goes to R's devices, the  *)
-(* final carries R' and goes to R's devices too, and is acknowledged as   *)
-(* an add's (JointAck).                                                   *)
+(* final carries R' and goes to R's devices too (LeaverLast: to d only   *)
+(* once a quorum of R' holds it), and is acknowledged as an add's.        *)
 (*                                                                         *)
 (* Toggles (each FALSE is a design the model refutes or measures):        *)
 (*   AddOldRes     the add's reservation carries the old roster (vote 163 *)
@@ -44,6 +44,12 @@
 (*                 added device, a quorum of the old roster and a quorum  *)
 (*                 of the new hold it; FALSE: at the new quorum alone.    *)
 (*   RemoveLikeAdd a remove commits as an add does (above).               *)
+(*   LeaverLast    (RemoveLikeAdd) the device a remove leaves gets the    *)
+(*                 final only once a quorum of the new roster holds it.   *)
+(*   PreferOwn     when nothing at the pick's gen could have been         *)
+(*                 acknowledged, the pick takes the largest group         *)
+(*                 carrying its own roster if there is one; FALSE: the    *)
+(*                 largest group whatever it carries (the code today).    *)
 (*   AddMany       FALSE: an add commit adds one device; TRUE: every New  *)
 (*                 device at once.                                        *)
 (*   NewestFirst   the scan answers its newest accepted roster (vote 163  *)
@@ -72,7 +78,8 @@ EXTENDS Naturals, FiniteSets, TLC
 CONSTANTS Old, New, MaxGen, MaxOpens, MaxCommits, MaxAdds,
           MaxRemoves, MaxFaults,
           AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
-          NewestFirst, TiePossible, Poison, PlainChecks
+          LeaverLast, PreferOwn, NewestFirst, TiePossible, Poison,
+          PlainChecks
 
 Dev == Old \cup New
 
@@ -82,7 +89,8 @@ ASSUME /\ Old # {} /\ Old \cap New = {} /\ Dev \subseteq Nat
        /\ { MaxOpens, MaxCommits, MaxAdds, MaxRemoves, MaxFaults }
               \subseteq Nat
        /\ { AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
-            NewestFirst, TiePossible, PlainChecks } \subseteq BOOLEAN
+            LeaverLast, PreferOwn, NewestFirst, TiePossible, PlainChecks }
+              \subseteq BOOLEAN
        /\ Poison \in { "none", "all", "named", "ack", "acknamed" }
 
 Q(r) == Cardinality(r) \div 2 + 1
@@ -165,10 +173,12 @@ Pick(X, H) ==
     IF ~PickOK(X, H) THEN NONE
     ELSE LET a  == VQG(X, H)
              ok == RingOK(X, H, a)
+             own == { c \in ok : croster[c] = X }
+             cs  == IF PreferOwn /\ own # {} THEN own ELSE ok
          IN  IF ok = {} THEN NONE
              ELSE LET n   == MaxOf({ Cardinality(HoldersOf(X, H, a, c)) :
-                                       c \in ok })
-                      big == { c \in ok : Cardinality(HoldersOf(X, H, a, c))
+                                       c \in cs })
+                      big == { c \in cs : Cardinality(HoldersOf(X, H, a, c))
                                             = n }
                       rep == [c \in big |->
                                 MinOf(HoldersOf(X, H, a, c))]
@@ -312,7 +322,10 @@ FinTargets == IF RemoveLikeAdd THEN s_roster \cup s_next ELSE s_next
 
 WriteFin(d) ==
     /\ \/ phase = "FinNew" /\ d \in s_next \ s_roster
-       \/ phase = "Fin" /\ d \in FinTargets
+       \/ /\ phase = "Fin" /\ d \in FinTargets
+          /\ (LeaverLast /\ d \notin s_next) =>
+                (Cardinality({ e \in s_next : ring[e][s_gen] = s_c })
+                    >= Q(s_next))
     /\ d \notin faulted /\ ring[d][s_gen] # s_c
     /\ Write(d)
     /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_next,
