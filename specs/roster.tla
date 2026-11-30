@@ -1,21 +1,25 @@
 ------------------------------ MODULE roster ------------------------------
 (***************************************************************************)
-(* Stratum v2: a device add across a crash, and the open from either      *)
-(* roster (OPEN-BUGS (aq), vote 163 Q2 and Q3).                            *)
+(* Stratum v2: roster changes across a crash, and the open from any       *)
+(* roster (OPEN-BUGS (aq) and (as), vote 163 Q2 and Q3).                   *)
 (*                                                                         *)
-(* A pool of the Old devices (roster R0) adds the New devices (roster R1  *)
-(* = Old \cup New). The add's commit writes a reservation and a final;    *)
-(* a crash can stop it after any device write. An open is either a plain  *)
-(* open handed one roster (stm_sync_open_ex; its handles are that         *)
-(* roster's devices) or the scan over every device (stm_sync_scan_roster) *)
-(* followed by the open of the roster it answers. The open's pick is      *)
-(* quorum.tla's ring read, over one roster's devices: the gen a quorum of *)
-(* the devices read reaches, refused while unknown votes could raise it, *)
+(* A pool of the Old devices (roster R0) adds New devices and removes     *)
+(* devices, one roster change per commit. A roster is a set of devices    *)
+(* (the slots of stm_pool_roster with a handle; a REMOVED slot keeps its  *)
+(* index and an add appends, so a device is its slot number in every      *)
+(* roster). A commit writes a reservation and a final; a crash can stop   *)
+(* it after any device write. An open is either a plain open handed one *)
+(* roster (stm_sync_open_ex; its handles are that roster's devices) or    *)
+(* the scan over any set of devices the caller hands in                 *)
+(* (stm_sync_scan_roster) followed by the open of the roster it answers.  *)
+(* The open's pick is quorum.tla's ring read over one roster's devices: the gen a quorum of  *)
+(* the devices read reaches, refused while unknown votes could raise it,  *)
 (* and refused when a device read is more than one gen past it (the       *)
 (* NewestNearAuth bound); at that gen the content no other content held   *)
-(* there could have been acknowledged beside. The open accepts only an    *)
-(* uberblock carrying its own roster. It then claims the next gen under   *)
-(* its roster, and the session may commit again.                          *)
+(* there could have been acknowledged beside, and of several the largest  *)
+(* group of holders, the lowest slot on a tie (sync_pick_canonical). The  *)
+(* open accepts only an uberblock carrying its own roster. It then claims *)
+(* the next gen under its roster, and the session may commit again.       *)
 (*                                                                         *)
 (* A content is one uberblock's shared bytes: the roster it carries       *)
 (* (croster) and the tree it names (ctree). A reservation names the       *)
@@ -23,75 +27,98 @@
 (* An acknowledged claim frees every tree but the one it mounted, an      *)
 (* acknowledged final its base (quorum.tla's damaged).                    *)
 (*                                                                         *)
+(* An add of R to R' = R \cup A: the reservation (AddOldRes: carrying R,  *)
+(* to R's devices; else carrying R', to R''s), then the final carrying R' *)
+(* (FinalNewFirst: to every added device before any other). A remove of   *)
+(* R to R' = R \ {d}: (RemoveLikeAdd FALSE, the code today) reservation   *)
+(* and final carry R' and go to R''s devices, each acknowledged at R''s  *)
+(* quorum; (TRUE) the reservation carries R and goes to R's devices, the  *)
+(* final carries R' and goes to R's devices too, and is acknowledged as   *)
+(* an add's (JointAck).                                                   *)
+(*                                                                         *)
 (* Toggles (each FALSE is a design the model refutes or measures):        *)
-(*   AddOldRes     TRUE: the add's reservation carries R0 and goes to the *)
-(*                 Old devices only (vote 163 Q2); FALSE: it carries R1   *)
-(*                 and goes to every device (the code before; (aq)).      *)
-(*   FinalNewFirst TRUE: the add's final reaches every New device before  *)
-(*                 any Old one.                                           *)
-(*   JointAck      TRUE: the add's final is acknowledged once every New   *)
-(*                 device and a quorum of the Old hold it; FALSE: at R1's *)
-(*                 quorum alone.                                          *)
-(*   NewestFirst   TRUE: the scan answers its newest accepted roster      *)
-(*                 (vote 163 Q3), refusing two accepted contents at that  *)
-(*                 gen; FALSE: exactly one accepted roster, else refuse   *)
-(*                 (the scan before).                                     *)
-(*   PlainChecks   TRUE: a plain open mounts only what the scan over its  *)
+(*   AddOldRes     the add's reservation carries the old roster (vote 163 *)
+(*                 Q2); FALSE: the new one ((aq), the code before).       *)
+(*   FinalNewFirst the add's final reaches every added device first.      *)
+(*   JointAck      a roster change's final is acknowledged once every     *)
+(*                 added device, a quorum of the old roster and a quorum  *)
+(*                 of the new hold it; FALSE: at the new quorum alone.    *)
+(*   RemoveLikeAdd a remove commits as an add does (above).               *)
+(*   AddMany       FALSE: an add commit adds one device; TRUE: every New  *)
+(*                 device at once.                                        *)
+(*   NewestFirst   the scan answers its newest accepted roster (vote 163  *)
+(*                 Q3); FALSE: exactly one accepted roster, else refuse.  *)
+(*   TiePossible   (NewestFirst) of two rosters' contents at the newest   *)
+(*                 gen, the one that could have been acknowledged in its  *)
+(*                 roster answers (both: refuse; neither: either); FALSE: *)
+(*                 any two refuse.                                        *)
+(*   Poison        (NewestFirst) when a roster whose pick refuses refuses *)
+(*                 the scan: "none" never; "all" when its unknown votes   *)
+(*                 could reach the answer's gen; "named" that, and a      *)
+(*                 handle's newest uberblock carries it at the answer's   *)
+(*                 gen less one or above; "ack" when a content carrying   *)
+(*                 it, other than the answer, could have been             *)
+(*                 acknowledged at the answer's gen or above (counting    *)
+(*                 the holders read); "acknamed" both "ack" and the       *)
+(*                 "named" handle.                                        *)
+(*   PlainChecks   a plain open mounts only what the scan over its        *)
 (*                 handles answers; FALSE: its own pick alone.            *)
-(*   TiePossible   (NewestFirst) TRUE: of two rosters' contents at the    *)
-(*                 newest gen, the one that could have been acknowledged  *)
-(*                 in its roster answers (both: refuse; neither: nothing  *)
-(*                 there was, either answers); FALSE: any two refuse.     *)
 (*                                                                         *)
 (* A blank device (no uberblock) names no slot to the scan: it is an      *)
 (* unknown vote there. A plain open reads it as a device below gen 1.     *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
-CONSTANTS Old, New, MaxGen, MaxOpens, MaxCommits, MaxFaults,
-          AddOldRes, FinalNewFirst, JointAck, NewestFirst, PlainChecks,
-          TiePossible
-
-ASSUME /\ Old # {} /\ New # {} /\ Old \cap New = {}
-       /\ MaxGen \in Nat /\ MaxGen >= 3
-       /\ MaxOpens \in Nat /\ MaxCommits \in Nat /\ MaxFaults \in Nat
-       /\ AddOldRes \in BOOLEAN /\ FinalNewFirst \in BOOLEAN
-       /\ JointAck \in BOOLEAN /\ NewestFirst \in BOOLEAN
-       /\ PlainChecks \in BOOLEAN /\ TiePossible \in BOOLEAN
+CONSTANTS Old, New, MaxGen, MaxOpens, MaxCommits, MaxAdds,
+          MaxRemoves, MaxFaults,
+          AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
+          NewestFirst, TiePossible, Poison, PlainChecks
 
 Dev == Old \cup New
-Rosters == {"R0", "R1"}
-Members(r) == IF r = "R0" THEN Old ELSE Dev
-Q(r) == Cardinality(Members(r)) \div 2 + 1
 
-MaxC == 3 + MaxOpens + 2 * (MaxCommits + 1)
-MaxT == 2 + MaxCommits
+ASSUME /\ Old # {} /\ Old \cap New = {} /\ Dev \subseteq Nat
+       /\ \A o \in Old, n \in New : o < n
+       /\ MaxGen \in Nat /\ MaxGen >= 3
+       /\ { MaxOpens, MaxCommits, MaxAdds, MaxRemoves, MaxFaults }
+              \subseteq Nat
+       /\ { AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
+            NewestFirst, TiePossible, PlainChecks } \subseteq BOOLEAN
+       /\ Poison \in { "none", "all", "named", "ack", "acknamed" }
+
+Q(r) == Cardinality(r) \div 2 + 1
+
+MaxC == 2 + MaxOpens + 2 * (MaxCommits + MaxAdds + MaxRemoves)
+MaxT == 2 + MaxCommits + MaxAdds + MaxRemoves
 
 MaxOf(S) == CHOOSE x \in S : \A y \in S : y <= x
+MinOf(S) == CHOOSE x \in S : \A y \in S : x <= y
 
 Phase == {"Down", "Idle", "Res", "FinNew", "Fin", "Claim", "CRes", "CFin"}
 
 VARIABLES
     ring,       \* [Dev -> [1..MaxGen -> 0..MaxC]]: each ring slot's content
-    croster,    \* [1..MaxC -> Rosters \cup {"-"}]
+    croster,    \* [1..MaxC -> SUBSET Dev]: {} for an unused content
     ctree,      \* [1..MaxC -> 0..MaxT]
     next_c, next_t,
     phase,      \* the session's step ("Down": no session)
-    s_roster,   \* the roster the session opened (or became, after the add)
+    s_roster,   \* the roster the session opened (or became, by a change)
+    s_next,     \* the roster a change in flight makes
     s_auth,     \* the session's last acknowledged gen
     s_tree,     \* the tree the session's state names
     s_gen,      \* the gen being written
     s_c,        \* the content being written
-    s_fc,       \* the final to write after the reservation (add, commit)
-    add_tried, opens, commits,
+    s_fc,       \* the final to write after the reservation
+    added, adds, removes, opens, commits,
     pub_g, pub_c,   \* the last acknowledged final or claim
     damaged,        \* trees an acknowledged claim or final freed
     faulted, faults,
+    quiet,          \* the last crash came with no write in flight
     bad_lost, bad_damaged   \* history: a mount lost pub, or picked a freed tree
 
-vars == <<ring, croster, ctree, next_c, next_t, phase, s_roster, s_auth,
-          s_tree, s_gen, s_c, s_fc, add_tried, opens, commits, pub_g, pub_c,
-          damaged, faulted, faults, bad_lost, bad_damaged>>
+vars == <<ring, croster, ctree, next_c, next_t, phase, s_roster, s_next,
+          s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes, opens,
+          commits, pub_g, pub_c, damaged, faulted, faults, quiet, bad_lost,
+          bad_damaged>>
 
 -----------------------------------------------------------------------------
 DevGen(d) ==
@@ -99,27 +126,25 @@ DevGen(d) ==
     IN  IF held = {} THEN 0 ELSE MaxOf(held)
 
 Slot(d, g) == IF g = 0 THEN 0 ELSE ring[d][g]
+Newest(d) == ring[d][DevGen(d)]
 
 \* The pick of roster X over the devices read H. X's devices not read are
 \* unknown votes.
-Rd(X, H) == Members(X) \cap H
-Unk(X, H) == Members(X) \ H
+Rd(X, H) == X \cap H
+Unk(X, H) == X \ H
 AtLeast(X, H, g) == Cardinality({ d \in Rd(X, H) : DevGen(d) >= g })
 VQG(X, H) ==
     MaxOf({ g \in 0..MaxGen : g = 0 \/ AtLeast(X, H, g) >= Q(X) })
 High(X, H) ==
     MaxOf({ g \in 0..MaxGen :
               g = 0 \/ AtLeast(X, H, g) + Cardinality(Unk(X, H)) >= Q(X) })
-\* Hidden: a device whose slot of a is torn on every copy (sync.c: a slot
-\* read as blank counts nothing). This model writes no torn copy
-\* (quorum.tla covers them), so none is hidden.
-Hid(X, H, a) == {}
+\* sync.c: a slot read as blank counts nothing; a torn one is hidden. This
+\* model writes no torn copy (quorum.tla covers them), so none is hidden.
 HoldersOf(X, H, a, c) == { d \in Rd(X, H) : Slot(d, a) = c }
 HeldAt(X, H, a) ==
     { Slot(d, a) : d \in { e \in Rd(X, H) : Slot(e, a) # 0 } }
 Possible(X, H, a, c) ==
-    Cardinality(HoldersOf(X, H, a, c)) + Cardinality(Hid(X, H, a))
-    + Cardinality(Unk(X, H))
+    Cardinality(HoldersOf(X, H, a, c)) + Cardinality(Unk(X, H))
 
 PickOK(X, H) ==
     /\ Cardinality(Rd(X, H)) >= Q(X)
@@ -127,43 +152,69 @@ PickOK(X, H) ==
     /\ VQG(X, H) > 0
     /\ \A d \in Rd(X, H) : DevGen(d) <= VQG(X, H) + 1
 
-\* The pick's possible answers <<gen, content>>. The ring read admits a
-\* content no other content held there could have been acknowledged beside;
-\* of several (none possibly acknowledged) the code takes the largest group
-\* of holders, the lowest slot index on a tie (any of the tied, here).
+NONE == <<0, 0>>
+
+\* The pick <<gen, content>>, or NONE. The ring read admits a content no
+\* other content held there could have been acknowledged beside; of several
+\* (none possibly acknowledged) the largest group of holders, the lowest
+\* slot on a tie.
 RingOK(X, H, a) ==
     { c1 \in HeldAt(X, H, a) :
         \A c2 \in HeldAt(X, H, a) \ {c1} : Possible(X, H, a, c2) < Q(X) }
-Picks(X, H) ==
-    IF ~PickOK(X, H) THEN {}
+Pick(X, H) ==
+    IF ~PickOK(X, H) THEN NONE
     ELSE LET a  == VQG(X, H)
              ok == RingOK(X, H, a)
-             n  == IF ok = {} THEN 0
-                   ELSE MaxOf({ Cardinality(HoldersOf(X, H, a, c)) : c \in ok })
-         IN  { <<a, c>> :
-                 c \in { c1 \in ok : Cardinality(HoldersOf(X, H, a, c1)) = n } }
+         IN  IF ok = {} THEN NONE
+             ELSE LET n   == MaxOf({ Cardinality(HoldersOf(X, H, a, c)) :
+                                       c \in ok })
+                      big == { c \in ok : Cardinality(HoldersOf(X, H, a, c))
+                                            = n }
+                      rep == [c \in big |->
+                                MinOf(HoldersOf(X, H, a, c))]
+                  IN  <<a, CHOOSE c \in big :
+                                \A c2 \in big : rep[c] <= rep[c2]>>
 
-Accepted(X, H) == { p \in Picks(X, H) : croster[p[2]] = X }
+Accepts(X, H) == Pick(X, H) # NONE /\ croster[Pick(X, H)[2]] = X
 
 \* The scan over handles H: a blank device names no slot.
 ScanH(H) == { d \in H : DevGen(d) > 0 }
-Named0(H) == { croster[ring[d][DevGen(d)]] : d \in ScanH(H) }
-Named(H) ==
-    Named0(H) \cup { croster[p[2]] : p \in UNION { Picks(Y, ScanH(H)) :
-                                                    Y \in Named0(H) } }
-\* The code's pick returns one of Picks; the scan below is taken over every
-\* combination of the two rosters' choices (NONE: no pick).
-NONE == <<0, 0>>
-Opt(X, H) ==
-    IF X \in Named(H) /\ Picks(X, ScanH(H)) # {}
-    THEN Picks(X, ScanH(H)) ELSE {NONE}
-Acc(X, p) == p # NONE /\ croster[p[2]] = X
+Named0(H) == { croster[Newest(d)] : d \in ScanH(H) }
+\* A roster a named roster's pick carries is tried too.
+RECURSIVE NamedN(_, _)
+NamedN(H, k) ==
+    IF k = 0 THEN Named0(H)
+    ELSE LET P == NamedN(H, k - 1)
+         IN  P \cup { croster[Pick(Y, ScanH(H))[2]] :
+                        Y \in { Y2 \in P : Pick(Y2, ScanH(H)) # NONE } }
+Named(H) == NamedN(H, 4)
 
-\* The scan's answer for the choices p0 (R0) and p1 (R1): {} refuses.
-Answer(H, p0, p1) ==
-    LET acc == { <<X, p[1], p[2]>> : <<X, p>> \in
-                   { <<"R0", p0>>, <<"R1", p1>> } }
-        ok  == { t \in acc : Acc(t[1], <<t[2], t[3]>>) }
+AccSet(H) ==
+    { <<Y, Pick(Y, ScanH(H))[1], Pick(Y, ScanH(H))[2]>> :
+        Y \in { Y2 \in Named(H) : Accepts(Y2, ScanH(H)) } }
+Refusers(H) == { Y \in Named(H) : Pick(Y, ScanH(H)) = NONE }
+NamedAt(H, Y) == { DevGen(d) : d \in { e \in ScanH(H) :
+                                          croster[Newest(e)] = Y } }
+\* A content carrying Y other than c could be acknowledged at gen g: one
+\* no handle read holds (the unknown votes alone a quorum), or one held.
+MayAckAt(Y, SH, g, c) ==
+    \/ Cardinality(Unk(Y, SH)) >= Q(Y)
+    \/ \E c2 \in HeldAt(Y, SH, g) :
+          c2 # c /\ croster[c2] = Y /\ Possible(Y, SH, g, c2) >= Q(Y)
+MayAckFrom(Y, SH, amax, c) ==
+    \E g \in amax..MaxGen : MayAckAt(Y, SH, g, IF g = amax THEN c ELSE 0)
+NamedNear(H, Y, amax) == \E g \in NamedAt(H, Y) : g + 1 >= amax
+Poisons(H, Y, amax, c) ==
+    CASE Poison = "all"      -> High(Y, ScanH(H)) >= amax
+      [] Poison = "named"    -> High(Y, ScanH(H)) >= amax /\ NamedNear(H, Y, amax)
+      [] Poison = "ack"      -> MayAckFrom(Y, ScanH(H), amax, c)
+      [] Poison = "acknamed" -> MayAckFrom(Y, ScanH(H), amax, c)
+                                /\ NamedNear(H, Y, amax)
+      [] OTHER               -> FALSE
+
+\* The scan's answer: {} refuses, else one <<roster, gen, content>>.
+Answer(H) ==
+    LET ok == AccSet(H)
     IN  IF ok = {} THEN {}
         ELSE IF NewestFirst
         THEN LET amax == MaxOf({ t[2] : t \in ok })
@@ -176,105 +227,133 @@ Answer(H, p0, p1) ==
                          ELSE IF Cardinality({ t[3] : t \in poss }) = 1
                               THEN poss ELSE {}
              IN  IF \E d \in ScanH(H) : DevGen(d) > amax + 1 THEN {}
+                 ELSE IF \E Y \in Refusers(H), t \in pick :
+                           Poisons(H, Y, amax, t[3]) THEN {}
+                 \* (neither content of a tie possibly acknowledged: either
+                 \* may answer, so both are offered)
                  ELSE pick
         ELSE IF Cardinality(ok) = 1 THEN ok ELSE {}
 
-AnswerSets(H) ==
-    { Answer(H, p0, p1) : p0 \in Opt("R0", H), p1 \in Opt("R1", H) }
-
-\* Anything the scan could answer.
-ScanAnswers(H) == UNION AnswerSets(H)
+Rosters == { croster[c] : c \in 1..MaxC } \ {{}}
 
 -----------------------------------------------------------------------------
 Init ==
     /\ ring = [d \in Dev |-> [g \in 1..MaxGen |->
                   IF d \in Old /\ g = 1 THEN 1 ELSE 0]]
-    /\ croster = [c \in 1..MaxC |-> IF c = 1 THEN "R0" ELSE "-"]
+    /\ croster = [c \in 1..MaxC |-> IF c = 1 THEN Old ELSE {}]
     /\ ctree = [c \in 1..MaxC |-> IF c = 1 THEN 1 ELSE 0]
     /\ next_c = 2 /\ next_t = 2
-    /\ phase = "Idle" /\ s_roster = "R0" /\ s_auth = 1 /\ s_tree = 1
-    /\ s_gen = 0 /\ s_c = 0 /\ s_fc = 0
-    /\ add_tried = FALSE /\ opens = 0 /\ commits = 0
+    /\ phase = "Idle" /\ s_roster = Old /\ s_next = Old /\ s_auth = 1
+    /\ s_tree = 1 /\ s_gen = 0 /\ s_c = 0 /\ s_fc = 0
+    /\ added = {} /\ adds = 0 /\ removes = 0 /\ opens = 0 /\ commits = 0
     /\ pub_g = 1 /\ pub_c = 1 /\ damaged = {}
-    /\ faulted = {} /\ faults = 0
+    /\ faulted = {} /\ faults = 0 /\ quiet = FALSE
     /\ bad_lost = FALSE /\ bad_damaged = FALSE
-
-ResTargets == IF AddOldRes THEN Old ELSE Dev
-ResRoster  == IF AddOldRes THEN "R0" ELSE "R1"
 
 Write(d) == ring' = [ring EXCEPT ![d][s_gen] = s_c]
 
-BeginAdd ==
-    /\ phase = "Idle" /\ s_roster = "R0" /\ ~add_tried
-    /\ s_auth + 2 <= MaxGen
-    /\ croster' = [croster EXCEPT ![next_c] = ResRoster, ![next_c + 1] = "R1"]
+\* A roster change R -> R2: reservation carrying rres, then the final
+\* carrying R2.
+Change(R2, rres) ==
+    /\ croster' = [croster EXCEPT ![next_c] = rres, ![next_c + 1] = R2]
     /\ ctree' = [ctree EXCEPT ![next_c] = s_tree, ![next_c + 1] = next_t]
+    /\ s_next' = R2
     /\ s_c' = next_c /\ s_fc' = next_c + 1 /\ s_gen' = s_auth + 1
     /\ next_c' = next_c + 2 /\ next_t' = next_t + 1
-    /\ phase' = "Res" /\ add_tried' = TRUE
-    /\ UNCHANGED <<ring, s_roster, s_auth, s_tree, opens, commits, pub_g,
-                   pub_c, damaged, faulted, faults, bad_lost, bad_damaged>>
+    /\ phase' = "Res"
 
-WriteRes(d) ==
-    /\ phase = "Res" /\ d \in ResTargets \ faulted /\ ring[d][s_gen] # s_c
-    /\ Write(d)
-    /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_auth,
-                   s_tree, s_gen, s_c, s_fc, add_tried, opens, commits,
-                   pub_g, pub_c, damaged, faulted, faults, bad_lost,
+BeginAdd(d) ==
+    /\ phase = "Idle" /\ adds < MaxAdds /\ s_auth + 2 <= MaxGen
+    /\ d \in New \ added
+    /\ LET A  == IF AddMany THEN New \ added ELSE {d}
+           R2 == s_roster \cup A
+       IN  /\ Change(R2, IF AddOldRes THEN s_roster ELSE R2)
+           /\ added' = added \cup A
+    /\ adds' = adds + 1
+    /\ UNCHANGED <<ring, s_roster, s_auth, s_tree, removes, opens, commits,
+                   pub_g, pub_c, damaged, faulted, faults, quiet, bad_lost,
                    bad_damaged>>
+
+BeginRemove(d) ==
+    /\ phase = "Idle" /\ removes < MaxRemoves /\ s_auth + 2 <= MaxGen
+    /\ d \in s_roster /\ Cardinality(s_roster) >= 2
+    /\ Change(s_roster \ {d},
+              IF RemoveLikeAdd THEN s_roster ELSE s_roster \ {d})
+    /\ removes' = removes + 1
+    /\ UNCHANGED <<ring, s_roster, s_auth, s_tree, added, adds, opens,
+                   commits, pub_g, pub_c, damaged, faulted, faults, quiet, bad_lost,
+                   bad_damaged>>
+
+\* The reservation goes to the devices of the roster it carries.
+WriteRes(d) ==
+    /\ phase = "Res" /\ d \in croster[s_c] \ faulted /\ ring[d][s_gen] # s_c
+    /\ Write(d)
+    /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_next,
+                   s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes,
+                   opens, commits, pub_g, pub_c, damaged, faulted, faults,
+                   quiet, bad_lost, bad_damaged>>
+
+IsAdd == ~(s_next \subseteq s_roster)
 
 CheckRes ==
     /\ phase = "Res"
-    /\ Cardinality({ d \in ResTargets : ring[d][s_gen] = s_c })
-           >= Q(ResRoster)
-    /\ phase' = IF FinalNewFirst THEN "FinNew" ELSE "Fin"
+    /\ Cardinality({ d \in croster[s_c] : ring[d][s_gen] = s_c })
+           >= Q(croster[s_c])
+    /\ phase' = IF IsAdd /\ FinalNewFirst THEN "FinNew" ELSE "Fin"
     /\ s_gen' = s_gen + 1 /\ s_c' = s_fc
-    /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_auth,
-                   s_tree, s_fc, add_tried, opens, commits, pub_g, pub_c,
-                   damaged, faulted, faults, bad_lost, bad_damaged>>
+    /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_next,
+                   s_auth, s_tree, s_fc, added, adds, removes, opens, commits,
+                   pub_g, pub_c, damaged, faulted, faults, quiet, bad_lost,
+                   bad_damaged>>
+
+\* The final goes to the new roster's devices, and (RemoveLikeAdd) to the
+\* devices a remove leaves.
+FinTargets == IF RemoveLikeAdd THEN s_roster \cup s_next ELSE s_next
 
 WriteFin(d) ==
-    /\ \/ phase = "FinNew" /\ d \in New
-       \/ phase = "Fin"
+    /\ \/ phase = "FinNew" /\ d \in s_next \ s_roster
+       \/ phase = "Fin" /\ d \in FinTargets
     /\ d \notin faulted /\ ring[d][s_gen] # s_c
     /\ Write(d)
-    /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_auth,
-                   s_tree, s_gen, s_c, s_fc, add_tried, opens, commits,
-                   pub_g, pub_c, damaged, faulted, faults, bad_lost,
-                   bad_damaged>>
+    /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_next,
+                   s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes,
+                   opens, commits, pub_g, pub_c, damaged, faulted, faults,
+                   quiet, bad_lost, bad_damaged>>
 
 NewDone ==
-    /\ phase = "FinNew" /\ \A d \in New : ring[d][s_gen] = s_c
+    /\ phase = "FinNew" /\ \A d \in s_next \ s_roster : ring[d][s_gen] = s_c
     /\ phase' = "Fin"
-    /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_auth,
-                   s_tree, s_gen, s_c, s_fc, add_tried, opens, commits,
-                   pub_g, pub_c, damaged, faulted, faults, bad_lost,
-                   bad_damaged>>
+    /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_next,
+                   s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes,
+                   opens, commits, pub_g, pub_c, damaged, faulted, faults,
+                   quiet, bad_lost, bad_damaged>>
 
 FinAcked ==
-    IF JointAck
-    THEN /\ \A d \in New : ring[d][s_gen] = s_c
-         /\ Cardinality({ d \in Old : ring[d][s_gen] = s_c }) >= Q("R0")
-    ELSE Cardinality({ d \in Dev : ring[d][s_gen] = s_c }) >= Q("R1")
+    LET hold == { d \in FinTargets : ring[d][s_gen] = s_c }
+    IN  IF JointAck /\ (IsAdd \/ RemoveLikeAdd)
+        THEN /\ (s_next \ s_roster) \subseteq hold
+             /\ Cardinality(hold \cap s_roster) >= Q(s_roster)
+             /\ Cardinality(hold \cap s_next) >= Q(s_next)
+        ELSE Cardinality(hold \cap s_next) >= Q(s_next)
 
 CheckFin ==
     /\ phase = "Fin" /\ FinAcked
     /\ pub_g' = s_gen /\ pub_c' = s_c
     /\ damaged' = damaged \cup {s_tree}
-    /\ s_roster' = "R1" /\ s_auth' = s_gen /\ s_tree' = ctree[s_c]
+    /\ s_roster' = s_next /\ s_auth' = s_gen /\ s_tree' = ctree[s_c]
     /\ phase' = "Idle"
-    /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_gen, s_c, s_fc,
-                   add_tried, opens, commits, faulted, faults, bad_lost,
-                   bad_damaged>>
+    /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_next, s_gen, s_c,
+                   s_fc, added, adds, removes, opens, commits, faulted, faults,
+                   quiet, bad_lost, bad_damaged>>
 
 \* A crash, or a failed phase (the retry rule wedges; the fs wedges too).
 Crash ==
     /\ phase # "Down"
-    /\ phase' = "Down"
-    /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_auth,
-                   s_tree, s_gen, s_c, s_fc, add_tried, opens, commits,
-                   pub_g, pub_c, damaged, faulted, faults, bad_lost,
-                   bad_damaged>>
+    /\ phase' = "Down" /\ quiet' = (phase = "Idle")
+    /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_next,
+                   s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes,
+                   opens, commits, pub_g, pub_c, damaged, faulted, faults,
+                   bad_lost, bad_damaged>>
 
 \* Mount <<a, c>> under roster X and write the claim at a + 1.
 MountAs(X, a, c) ==
@@ -284,41 +363,43 @@ MountAs(X, a, c) ==
     /\ croster' = [croster EXCEPT ![next_c] = X]
     /\ ctree' = [ctree EXCEPT ![next_c] = ctree[c]]
     /\ s_c' = next_c /\ next_c' = next_c + 1
-    /\ s_roster' = X /\ s_auth' = a /\ s_tree' = ctree[c] /\ s_gen' = a + 1
-    /\ phase' = "Claim" /\ opens' = opens + 1
-    /\ UNCHANGED <<ring, next_t, s_fc, add_tried, commits, pub_g, pub_c,
-                   damaged, faulted, faults>>
+    /\ s_roster' = X /\ s_next' = X /\ s_auth' = a /\ s_tree' = ctree[c]
+    /\ s_gen' = a + 1 /\ phase' = "Claim" /\ opens' = opens + 1
+    /\ UNCHANGED <<ring, next_t, s_fc, added, adds, removes, commits, pub_g,
+                   pub_c, damaged, faulted, faults, quiet>>
 
+\* A plain open handed any roster an uberblock ever carried.
 PlainOpen(X) ==
     /\ phase = "Down" /\ opens < MaxOpens
-    /\ LET H == Members(X) \ faulted
-       IN  \E p \in Accepted(X, H) :
-              /\ PlainChecks => <<X, p[1], p[2]>> \in ScanAnswers(H)
-              /\ MountAs(X, p[1], p[2])
+    /\ LET H == X \ faulted
+           p == Pick(X, H)
+       IN  /\ Accepts(X, H)
+           /\ PlainChecks => <<X, p[1], p[2]>> \in Answer(H)
+           /\ MountAs(X, p[1], p[2])
 
-ScanOpen ==
+\* The scan over any devices the caller hands in.
+ScanOpen(H) ==
     /\ phase = "Down" /\ opens < MaxOpens
-    /\ \E t \in ScanAnswers(Dev \ faulted) : MountAs(t[1], t[2], t[3])
+    /\ \E t \in Answer(H) : MountAs(t[1], t[2], t[3])
 
 WriteClaim(d) ==
-    /\ phase = "Claim" /\ d \in Members(s_roster) \ faulted
+    /\ phase = "Claim" /\ d \in s_roster \ faulted
     /\ ring[d][s_gen] # s_c
     /\ Write(d)
-    /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_auth,
-                   s_tree, s_gen, s_c, s_fc, add_tried, opens, commits,
-                   pub_g, pub_c, damaged, faulted, faults, bad_lost,
-                   bad_damaged>>
+    /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_next,
+                   s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes,
+                   opens, commits, pub_g, pub_c, damaged, faulted, faults,
+                   quiet, bad_lost, bad_damaged>>
 
 CheckClaim ==
     /\ phase = "Claim"
-    /\ Cardinality({ d \in Members(s_roster) : ring[d][s_gen] = s_c })
-           >= Q(s_roster)
+    /\ Cardinality({ d \in s_roster : ring[d][s_gen] = s_c }) >= Q(s_roster)
     /\ pub_g' = s_gen /\ pub_c' = s_c
     /\ damaged' = damaged \cup ((1..(next_t - 1)) \ {s_tree})
     /\ s_auth' = s_gen /\ phase' = "Idle"
-    /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_tree,
-                   s_gen, s_c, s_fc, add_tried, opens, commits, faulted,
-                   faults, bad_lost, bad_damaged>>
+    /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_next,
+                   s_tree, s_gen, s_c, s_fc, added, adds, removes, opens,
+                   commits, faulted, faults, quiet, bad_lost, bad_damaged>>
 
 \* A commit with no roster change: reservation then final, each under the
 \* session's roster to its devices, each at its quorum.
@@ -330,69 +411,71 @@ BeginCommit ==
     /\ s_c' = next_c /\ s_fc' = next_c + 1 /\ s_gen' = s_auth + 1
     /\ next_c' = next_c + 2 /\ next_t' = next_t + 1
     /\ phase' = "CRes" /\ commits' = commits + 1
-    /\ UNCHANGED <<ring, s_roster, s_auth, s_tree, add_tried, opens, pub_g,
-                   pub_c, damaged, faulted, faults, bad_lost, bad_damaged>>
+    /\ UNCHANGED <<ring, s_roster, s_next, s_auth, s_tree, added, adds,
+                   removes, opens, pub_g, pub_c, damaged, faulted, faults,
+                   quiet, bad_lost, bad_damaged>>
 
 WriteCommit(d) ==
-    /\ phase \in {"CRes", "CFin"} /\ d \in Members(s_roster) \ faulted
+    /\ phase \in {"CRes", "CFin"} /\ d \in s_roster \ faulted
     /\ ring[d][s_gen] # s_c
     /\ Write(d)
-    /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_auth,
-                   s_tree, s_gen, s_c, s_fc, add_tried, opens, commits,
-                   pub_g, pub_c, damaged, faulted, faults, bad_lost,
-                   bad_damaged>>
+    /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_next,
+                   s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes,
+                   opens, commits, pub_g, pub_c, damaged, faulted, faults,
+                   quiet, bad_lost, bad_damaged>>
 
 CommitQuorum ==
-    Cardinality({ d \in Members(s_roster) : ring[d][s_gen] = s_c })
-        >= Q(s_roster)
+    Cardinality({ d \in s_roster : ring[d][s_gen] = s_c }) >= Q(s_roster)
 
 CheckCRes ==
     /\ phase = "CRes" /\ CommitQuorum
     /\ phase' = "CFin" /\ s_gen' = s_gen + 1 /\ s_c' = s_fc
-    /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_auth,
-                   s_tree, s_fc, add_tried, opens, commits, pub_g, pub_c,
-                   damaged, faulted, faults, bad_lost, bad_damaged>>
+    /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_next,
+                   s_auth, s_tree, s_fc, added, adds, removes, opens, commits,
+                   pub_g, pub_c, damaged, faulted, faults, quiet, bad_lost,
+                   bad_damaged>>
 
 CheckCFin ==
     /\ phase = "CFin" /\ CommitQuorum
     /\ pub_g' = s_gen /\ pub_c' = s_c
     /\ damaged' = damaged \cup {s_tree}
     /\ s_auth' = s_gen /\ s_tree' = ctree[s_c] /\ phase' = "Idle"
-    /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_gen,
-                   s_c, s_fc, add_tried, opens, commits, faulted, faults,
-                   bad_lost, bad_damaged>>
+    /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_next,
+                   s_gen, s_c, s_fc, added, adds, removes, opens, commits,
+                   faulted, faults, quiet, bad_lost, bad_damaged>>
 
 Fault(d) ==
     /\ faults < MaxFaults /\ d \notin faulted
     /\ faulted' = faulted \cup {d} /\ faults' = faults + 1
     /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, phase, s_roster,
-                   s_auth, s_tree, s_gen, s_c, s_fc, add_tried, opens,
-                   commits, pub_g, pub_c, damaged, bad_lost, bad_damaged>>
+                   s_next, s_auth, s_tree, s_gen, s_c, s_fc, added, adds,
+                   removes, opens, commits, pub_g, pub_c, damaged, quiet, bad_lost,
+                   bad_damaged>>
 
 Rejoin(d) ==
     /\ d \in faulted /\ faulted' = faulted \ {d}
     /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, phase, s_roster,
-                   s_auth, s_tree, s_gen, s_c, s_fc, add_tried, opens,
-                   commits, pub_g, pub_c, damaged, faults, bad_lost,
-                   bad_damaged>>
+                   s_next, s_auth, s_tree, s_gen, s_c, s_fc, added, adds,
+                   removes, opens, commits, pub_g, pub_c, damaged, faults,
+                   quiet, bad_lost, bad_damaged>>
 
 Next ==
-    \/ BeginAdd \/ CheckRes \/ NewDone \/ CheckFin
-    \/ \E d \in Dev : WriteRes(d) \/ WriteFin(d) \/ WriteClaim(d)
+    \/ CheckRes \/ NewDone \/ CheckFin
+    \/ \E d \in Dev : \/ BeginAdd(d) \/ BeginRemove(d)
+                      \/ WriteRes(d) \/ WriteFin(d) \/ WriteClaim(d)
                       \/ WriteCommit(d) \/ Fault(d) \/ Rejoin(d)
     \/ Crash
     \/ \E X \in Rosters : PlainOpen(X)
-    \/ ScanOpen
+    \/ \E H \in SUBSET (Dev \ faulted) : H # {} /\ ScanOpen(H)
     \/ CheckClaim \/ BeginCommit \/ CheckCRes \/ CheckCFin
 
 Spec == Init /\ [][Next]_vars
 
-Symmetry == Permutations(Old) \cup Permutations(New)
-
 -----------------------------------------------------------------------------
 TypeOK ==
     /\ ring \in [Dev -> [1..MaxGen -> 0..MaxC]]
-    /\ phase \in Phase /\ s_roster \in Rosters
+    /\ croster \in [1..MaxC -> SUBSET Dev]
+    /\ phase \in Phase /\ s_roster \in SUBSET Dev /\ s_roster # {}
     /\ faulted \subseteq Dev
 
 \* No mount loses the last acknowledged final or claim: not below its gen,
@@ -402,10 +485,15 @@ MountKeepsPublished == ~bad_lost
 \* No mount picks a tree an acknowledged claim or final freed.
 MountIntact == ~bad_damaged
 
-\* With no session, every device read and readable, the scan answers.
-\* With no session, every device read and readable, the scan answers,
-\* whichever answer each roster's pick takes.
-ScanNotStuck ==
-    (phase = "Down" /\ faulted = {}) => \A A \in AnswerSets(Dev) : A # {}
+\* With no session and every device handed in and readable, the scan
+\* answers.
+ScanNotStuck == (phase = "Down" /\ faulted = {}) => Answer(Dev) # {}
+
+\* (as): after a crash with no write in flight (so nothing past the last
+\* acknowledged commit is on any device), handed every device of the
+\* session's roster and any others, the scan answers.
+ScanAnswersCurrent ==
+    (phase = "Down" /\ faulted = {} /\ quiet) =>
+        \A S \in SUBSET (Dev \ s_roster) : Answer(s_roster \cup S) # {}
 
 =============================================================================
