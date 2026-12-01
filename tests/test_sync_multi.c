@@ -5428,6 +5428,34 @@ static stm_status rq_commit_failing(stm_sync *s, stm_bdev *b[Q4], unsigned mask)
     return st;
 }
 
+/* A commit with every copy of gen's uberblock failing on the devices of
+ * `mask` (bit i: b[i]): a crash after the writes the others took, in the
+ * order the commit writes them. */
+static stm_status commit_failing_on(stm_sync *s, stm_bdev *const b[], size_t n,
+                                    uint64_t gen, unsigned mask)
+{
+    rr_obs_ctx c[8];
+    stm_bdev_io_observer o[8];
+    STM_ASSERT(n <= 8);
+    for (size_t i = 0; i < n; i++) {
+        c[i] = (rr_obs_ctx){ gen, ((mask >> i) & 1u) ? STM_UB_COPIES : 0,
+                             b[i] };
+        o[i] = (stm_bdev_io_observer){ rr_obs, &c[i] };
+        if ((mask >> i) & 1u) stm_bdev_set_io_observer_for_test(b[i], &o[i]);
+    }
+    stm_status st = stm_sync_commit(s);
+    for (size_t i = 0; i < n; i++)
+        if ((mask >> i) & 1u) stm_bdev_set_io_observer_for_test(b[i], NULL);
+    return st;
+}
+
+/* Whether d holds an uberblock of gen in that gen's ring slot. */
+static bool holds_gen(stm_bdev *d, uint64_t gen)
+{
+    stm_uberblock ub;
+    return stm_sb_gen_read(d, gen, &ub, NULL) == STM_OK;
+}
+
 static uint64_t total_writes1(stm_bdev *d)
 {
     uint64_t w = 0;
@@ -5840,22 +5868,30 @@ static void q4_newest(stm_bdev *d, uint64_t *gen, uint16_t *count, size_t *live)
         if (dev[i].state != STM_DEV_STATE_REMOVED) (*live)++;
 }
 
-/* Round 4 F2: a pick's refusal other than the bound refuses the scan,
- * where passing that roster over could answer a stale one. The state is
- * crafted: the removal guard above leaves no API path to it. Four devices
- * acknowledge gen 3 (roster R1); device 3 is removed and gens 4 and 5 are
- * acknowledged by the three left (R2). Then every device's slot of 4
- * takes its own gen-3 uberblock as gen 4 (R1's reservation at 4, which a
- * retry reusing it across the removal would have left) and device 2's
- * slot of 5 is cleared: devices 0 and 1 hold R2 at 5, the quorum of R2,
- * and R1's pick takes 4 (three of four hold it, device 0 one past). With
- * device 1 not handed in, R2's pick refuses (vote 153: device 1 may hold
- * 5) and the scan refuses STM_EIO; passing R2 over answered R1 at 4,
- * under the acknowledged 5. Control: device 1 handed in with its slot of
- * 5 blank (gen 5 lost there too, the (ai) family): R2's pick takes R1's
- * gen 4, refusing nothing, and the scan answers R1 at 4. */
-STM_TEST(sync_multi_scan_roster_refuses_when_another_rosters_pick_refuses) {
-    q4_paths("s_poison");
+/* Round 4 F2, vote 164: a roster whose pick refuses refuses the scan when
+ * it could hold a commit at or above the answer's gen. Four devices
+ * acknowledge gen 3 (R4); stm_sync_remove_device takes device 3 out: the
+ * reservation at 4 carries R4 to all four, the final at 5 carries R3
+ * (slot 3 REMOVED) to devices 0, 1, 2, then to device 3 once two of them
+ * hold it, acknowledged by three of R4 and two of R3. P_ACKED: device 2
+ * misses the final, which is acknowledged at 5 (devices 0, 1 and the
+ * leaver). Without device 1, R3's pick refuses (device 1 may hold 5) and
+ * so does R4's (the leaver and device 0 hold 5): nothing answers,
+ * STM_EIO; passing R3 over answered R4 at 4 under the acknowledged 5.
+ * P_POISON: devices 2 and 3 miss the final, which devices 0 and 1 hold,
+ * not acknowledged (R4 needs three); without device 1, R4's pick takes 4
+ * and R3's refuses, and a final carrying R3 could have been acknowledged
+ * at 5 (device 0 holds it, device 1 is unknown) and device 0 names R3
+ * there: STM_EIO (roster.tla Poison "acknamed"). With every device the
+ * scan answers R3 at 5 in both. P_ONE: the final on device 0 alone; every
+ * device handed in, R3's pick takes R4's reservation at 4, refusing
+ * nothing, and the scan answers R4 at 4. */
+enum { P_ACKED, P_POISON, P_ONE };
+static void poison_leg(int mode)
+{
+    static const char *const tag[] = { "s_packed", "s_poison", "s_pone" };
+    static const unsigned fail[] = { 0x4u, 0xCu, 0xEu };
+    q4_paths(tag[mode]);
     stm_bdev *b[Q4] = {0};
     q4_open(b);
     stm_pool *p = q4_pool(b);
@@ -5871,44 +5907,53 @@ STM_TEST(sync_multi_scan_roster_refuses_when_another_rosters_pick_refuses) {
     STM_ASSERT_OK(stm_sync_commit(s));                             /* 2, 3 */
     STM_ASSERT_OK(stm_sync_remove_device(s, 3, 1));
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
-    STM_ASSERT_OK(stm_sync_commit(s));                             /* 4, 5 */
+    stm_status cs = commit_failing_on(s, b, Q4, 5, fail[mode]);    /* 4, 5 */
     stm_sync_info si;
     STM_ASSERT_OK(stm_sync_info_get(s, &si));
-    STM_ASSERT_EQ(si.auth_gen, 5u);
+    stm_test_info("[%s] the remove's commit: %d, auth %llu", tag[mode],
+                  (int)cs, (unsigned long long)si.auth_gen);
+    STM_ASSERT_EQ(si.auth_gen, mode == P_ACKED ? 5u : 3u);
     stm_sync_close(s);
     stm_alloc_close(a);
     stm_pool_close(p);
-    STM_ASSERT_EQ(q4_root(b[3], 4), 0u);
-    for (int i = 0; i < Q4; i++) t3_regen(b[i], 3, 4);
-    q4_zero_gen(b[2], 5);
-    const uint64_t want_gen[Q4] = { 5, 5, 4, 4 };
-    const size_t want_live[Q4] = { 3, 3, 4, 4 };
+    static const uint64_t want_gen[3][Q4] = {
+        { 5, 5, 4, 5 }, { 5, 5, 4, 4 }, { 5, 4, 4, 4 },
+    };
     for (int i = 0; i < Q4; i++) {
         uint64_t g = 0; uint16_t c = 0; size_t live = 0;
         q4_newest(b[i], &g, &c, &live);
-        STM_ASSERT_EQ(g, want_gen[i]);
+        STM_ASSERT_EQ(g, want_gen[mode][i]);
         STM_ASSERT_EQ(c, 4u);
-        STM_ASSERT_EQ(live, want_live[i]);
+        STM_ASSERT_EQ(live, g == 5 ? 3u : 4u);
     }
 
-    stm_bdev *h023[3] = { b[0], b[2], b[3] };
     stm_pool_open_opts po;
     uint64_t auth = 0;
-    stm_status st = stm_sync_scan_roster(h023, 3, NULL, &po, &auth);
-    stm_test_info("device 1 not handed in: scan %d", (int)st);
-    STM_ASSERT_ERR(st, STM_EIO);
-
-    q4_zero_gen(b[1], 5);
+    stm_status st;
+    if (mode != P_ONE) {
+        stm_bdev *h023[3] = { b[0], b[2], b[3] };
+        st = stm_sync_scan_roster(h023, 3, NULL, &po, &auth);
+        stm_test_info("[%s] device 1 not handed in: scan %d", tag[mode],
+                      (int)st);
+        STM_ASSERT_ERR(st, STM_EIO);
+    }
     st = stm_sync_scan_roster(b, Q4, NULL, &po, &auth);
-    stm_test_info("device 1's slot of 5 blank: scan %d, auth %llu", (int)st,
+    stm_test_info("[%s] every device: scan %d, auth %llu", tag[mode], (int)st,
                   (unsigned long long)auth);
     STM_ASSERT_OK(st);
-    STM_ASSERT_EQ(auth, 4u);
     STM_ASSERT_EQ(po.device_count, 4u);
-    for (int i = 0; i < Q4; i++)
-        STM_ASSERT_EQ(po.devices[i].state, STM_DEV_STATE_ONLINE);
+    STM_ASSERT_EQ(auth, mode == P_ONE ? 4u : 5u);
+    STM_ASSERT_EQ((int)po.devices[3].state,
+                  (int)(mode == P_ONE ? STM_DEV_STATE_ONLINE
+                                      : STM_DEV_STATE_REMOVED));
     q4_close(b);
     q4_unlink();
+}
+
+STM_TEST(sync_multi_scan_roster_refuses_when_another_rosters_pick_refuses) {
+    poison_leg(P_ACKED);
+    poison_leg(P_POISON);
+    poison_leg(P_ONE);
 }
 
 /* OPEN-BUGS (t): device 2 failed (gens 2 and 3 on devices 0 and 1),
@@ -6381,33 +6426,30 @@ static void roster_of_device(stm_bdev *h[NDEV], size_t dev,
     *gen = stm_load_le64(ub.ub_gen);
 }
 
-/* A pool of two devices took a third, and the add's commit (gens 2 and 3)
- * reached every device: the scan answers the three-device roster at 3.
- * With device 1 missing that commit (`missed`), the two-device roster's
- * pick takes gen 1 beside device 0 at 3: device 0's final at 3 was written
- * once a quorum of the three-device roster confirmed gen 2, so the
- * two-device roster is passed over and the scan answers the three-device
- * one at 3; the plain open from device 1's own two-device roster refuses
- * STM_EIO, writing nothing (device 0 exactly two past: it mounted gen 1
- * and claimed over the acknowledged 3). Without device 2, the
- * three-device roster's pick refuses (device 2 an unknown vote that may
- * hold gen 3), and so does the scan, STM_EIO. With the final written
- * nowhere (`final` 0), both rosters' picks carry their own: the
- * two-device roster's at 1, the three-device roster's at 2, the add's
- * reservation, which devices 0 and 2 hold; the newest answers (vote 164;
- * it names gen 1's tree, the last acknowledged; the scan refused STM_EIO
- * before, taking two rosters for the pool's). With the final on
- * the added device alone (`final` 2: the commit failed, nothing
- * acknowledged above gen 1), the two-device roster's pick still takes
- * gen 1, two below device 2's 3, so it is passed over and the
- * three-device roster answers at 2, its reservation, which devices 0 and
- * 2 hold (review round 4 F3). */
-static void scan_add_leg(bool missed, int final)
+/* A pool of two devices takes a third (vote 164): the add's reservation
+ * at 2 carries the two-device roster and goes to devices 0 and 1, its
+ * final at 3 carries the three-device roster and goes to device 2 first.
+ * Every write landed (ADD_ALL): the scan answers the three-device roster
+ * at 3. The final on device 2 alone (ADD_FIN_ADDED), the commit failing
+ * after it: nothing above gen 1 was acknowledged, the three-device
+ * roster's pick takes the reservation, which carries the two-device
+ * roster, and that roster answers at 2 (old devices first, the old
+ * roster's pick took a final whose own roster, the added device missing,
+ * landed below: roster_oldfirst_buggy.cfg). The final failing on device 2
+ * (ADD_FIN_MISSED_ADDED): no other device takes it, and the two-device
+ * roster answers at 2. The final missing device 1 (ADD_FIN_MISSED_1):
+ * devices 0 and 2 hold it, the newest, and the three-device roster
+ * answers at 3; without device 2, which could hold it, that roster's pick
+ * refuses and could hold a commit at 3, above the two-device roster's 2:
+ * the scan refuses STM_EIO (roster.tla Poison), and so does the plain
+ * open from device 1's own roster, writing nothing (PlainChecks). Each
+ * failed change wedges the handle. */
+enum { ADD_ALL, ADD_FIN_ADDED, ADD_FIN_MISSED_ADDED, ADD_FIN_MISSED_1 };
+/* Two devices acknowledge gen 1; a third is added, the add's commit (2,
+ * 3) failing on every copy of gen 3 on the devices of `fail`; a failed
+ * change wedges the handle. Answers the add's commit's status. */
+static stm_status add_third(stm_bdev *bds[NDEV], unsigned fail)
 {
-    make_paths(final == 0 ? "s_add_r" : final == 2 ? "s_add_a"
-               : missed ? "s_add_m" : "s_add");
-    stm_bdev *bds[NDEV] = {0};
-    open_bdevs(bds);
     stm_pool_open_opts popts;
     memset(&popts, 0, sizeof popts);
     popts.pool_uuid[0] = POOL_UUID[0];
@@ -6446,25 +6488,35 @@ static void scan_add_leg(bool missed, int final)
     };
     STM_ASSERT_OK(stm_pool_add_device(pool, &add_dev));
     STM_ASSERT_OK(stm_sync_attach_alloc(s, 2, a[2]));
-    STM_ASSERT_OK(stm_sync_commit(s));
+    stm_status cs = commit_failing_on(s, bds, NDEV, 3, fail);
     stm_sync_info info;
     STM_ASSERT_OK(stm_sync_info_get(s, &info));
-    STM_ASSERT_EQ(info.auth_gen, 3u);
+    STM_ASSERT_EQ(info.auth_gen, cs == STM_OK ? 3u : 1u);
+    if (cs != STM_OK) STM_ASSERT_ERR(stm_sync_commit(s), STM_EWEDGED);
     stm_sync_close(s);
     for (size_t i = 0; i < NDEV; i++) stm_alloc_close(a[i]);
     stm_pool_close(pool);
-    if (missed) {
-        uint8_t zeros[STM_UB_SIZE];
-        memset(zeros, 0, sizeof zeros);
-        for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
-            for (uint64_t g = 2; g <= 3; g++)
-                STM_ASSERT_OK(stm_bdev_write(bds[1], gen_copy_off(g, li), zeros,
-                                             sizeof zeros));
-            for (size_t d = 0; final != 1 && d < (final ? 1u : NDEV); d += 2)
-                STM_ASSERT_OK(stm_bdev_write(bds[d], gen_copy_off(3, li), zeros,
-                                             sizeof zeros));
-        }
-    }
+    return cs;
+}
+
+static void scan_add_leg(int mode)
+{
+    static const char *const tag[] = { "s_add", "s_add_a", "s_add_x", "s_add_m" };
+    static const unsigned fail[] = { 0u, 0x3u, 0x4u, 0x2u };
+    make_paths(tag[mode]);
+    stm_bdev *bds[NDEV] = {0};
+    open_bdevs(bds);
+    stm_status cs = add_third(bds, fail[mode]);
+    stm_test_info("[%s] the add's commit: %d", tag[mode], (int)cs);
+    if (mode == ADD_ALL) STM_ASSERT_OK(cs);
+    else STM_ASSERT(cs != STM_OK);
+    /* The reservation went to the old devices alone; the final to the
+     * added device before any other. */
+    STM_ASSERT(holds_gen(bds[0], 2) && holds_gen(bds[1], 2));
+    STM_ASSERT(!holds_gen(bds[2], 2));
+    STM_ASSERT_EQ(holds_gen(bds[2], 3), mode != ADD_FIN_MISSED_ADDED);
+    STM_ASSERT_EQ(holds_gen(bds[0], 3), mode == ADD_ALL || mode == ADD_FIN_MISSED_1);
+    STM_ASSERT_EQ(holds_gen(bds[1], 3), mode == ADD_ALL);
     close_bdevs(bds);
 
     stm_bdev *h[NDEV] = {0};
@@ -6472,79 +6524,61 @@ static void scan_add_leg(bool missed, int final)
     stm_pool_open_opts po;
     uint64_t auth = 0;
     stm_status st = stm_sync_scan_roster(h, NDEV, NULL, &po, &auth);
-    if (final == 0) {
-        stm_test_info("add's final nowhere: scan %d, %zu devices, gen %llu",
-                      (int)st, po.device_count, (unsigned long long)auth);
-        STM_ASSERT_OK(st);
-        STM_ASSERT_EQ(auth, 2u);
-        STM_ASSERT_EQ(po.device_count, (size_t)NDEV);
-        close_bdevs(h);
-        unlink_paths();
-        return;
-    }
-    if (final == 2) {
-        stm_test_info("add's final on device 2 alone: scan %d, %zu devices, gen %llu",
-                      (int)st, po.device_count, (unsigned long long)auth);
-        STM_ASSERT_OK(st);
-        STM_ASSERT_EQ(auth, 2u);
-        STM_ASSERT_EQ(po.device_count, (size_t)NDEV);
-        close_bdevs(h);
-        unlink_paths();
-        return;
-    }
+    stm_test_info("[%s] scan: %d, %zu devices, gen %llu", tag[mode], (int)st,
+                  po.device_count, (unsigned long long)auth);
     STM_ASSERT_OK(st);
-    STM_ASSERT_EQ(auth, 3u);
-    STM_ASSERT_EQ(po.device_count, (size_t)NDEV);
-    for (size_t i = 0; i < NDEV; i++) STM_ASSERT(po.devices[i].bdev == h[i]);
-    stm_pool_open_opts own;
-    uint64_t own_gen = 0, gen0 = 0;
-    roster_of_device(h, 1, &own, &own_gen);
-    STM_ASSERT_EQ(own_gen, missed ? 1u : 3u);
-    STM_ASSERT_EQ(own.device_count, missed ? (size_t)2 : (size_t)NDEV);
-    if (missed) {
+    bool three = mode == ADD_ALL || mode == ADD_FIN_MISSED_1;
+    STM_ASSERT_EQ(auth, three ? 3u : 2u);
+    STM_ASSERT_EQ(po.device_count, three ? (size_t)NDEV : (size_t)2);
+    for (size_t i = 0; i < po.device_count; i++)
+        STM_ASSERT(po.devices[i].bdev == h[i]);
+    if (mode == ADD_FIN_MISSED_1) {
+        stm_pool_open_opts own, two;
+        uint64_t own_gen = 0, auth2 = 0;
+        roster_of_device(h, 1, &own, &own_gen);
+        STM_ASSERT_EQ(own_gen, 2u);
+        STM_ASSERT_EQ(own.device_count, (size_t)2);
+        uint64_t w0 = total_writes1(h[0]) + total_writes1(h[1]);
         stm_status ost = STM_OK;
         STM_ASSERT_EQ(open_scanned_st(&own, &ost), 0u);
         STM_ASSERT_ERR(ost, STM_EIO);
-        roster_of_device(h, 0, &own, &gen0);
-        STM_ASSERT_EQ(gen0, 3u);
-        roster_of_device(h, 1, &own, &own_gen);
-        STM_ASSERT_EQ(own_gen, 1u);
-        stm_pool_open_opts two;
-        uint64_t auth2 = 0;
+        STM_ASSERT_EQ(total_writes1(h[0]) + total_writes1(h[1]) - w0, 0u);
         st = stm_sync_scan_roster(h, 2, NULL, &two, &auth2);
-        if (st == STM_OK)
-            fprintf(stderr, "  add missed, no device 2: scan took %zu devices, gen %llu\n",
-                    two.device_count, (unsigned long long)auth2);
+        stm_test_info("[%s] scan without device 2: %d", tag[mode], (int)st);
         STM_ASSERT_ERR(st, STM_EIO);
     }
-    STM_ASSERT_EQ(open_scanned(&po), 3u);
+    STM_ASSERT_EQ(open_scanned(&po), three ? 3u : 2u);
     close_bdevs(h);
     unlink_paths();
 }
 
 STM_TEST(sync_multi_scan_roster_around_an_add) {
-    scan_add_leg(false, 1);
-    scan_add_leg(true, 1);
-    scan_add_leg(true, 0);
-    scan_add_leg(true, 2);
+    scan_add_leg(ADD_ALL);
+    scan_add_leg(ADD_FIN_ADDED);
+    scan_add_leg(ADD_FIN_MISSED_ADDED);
+    scan_add_leg(ADD_FIN_MISSED_1);
 }
 
-/* A pool of two devices took a third (gens 2, 3), then removed it (gens
- * 4, 5). With `missed`, device 1 missed gens 2 to 5 and device 0 gen 5:
- * the add's commit is acknowledged by devices 0 and 2, the remove's
- * reservation reached device 0 alone. Without device 2 the remove's roster
- * (device 2 REMOVED) does not count it, and its pick takes gen 1, whose
- * two-device roster then answered, mounting gen 1 under the acknowledged
- * gen 3; device 0 holds gen 4, more than one past it, so both are passed
- * over and the scan refuses STM_EIO. With device 2 too, the add's roster
- * answers at 3 (the remove's reservation reached device 0 alone, not
- * acknowledged). The plain open from device 1's own newest roster (two
- * devices, gen 1) refuses STM_EIO, writing nothing. Every write landed:
- * the remove's roster at 5, which device 1's newest carries too (the
- * control). */
-static void scan_rm_leg(bool missed, size_t nh)
+/* Three devices (two, then a third added: gens 2, 3); stm_sync_remove_
+ * device takes device 2 out (vote 164): the remove's reservation at 4
+ * carries the three-device roster and goes to all three, the leaver too;
+ * its final at 5 carries the roster with slot 2 REMOVED and goes to
+ * devices 0 and 1, then to device 2 once both hold it. Every write landed
+ * (RM_ALL): the scan answers the new roster at 5, and the leaver holds
+ * the final. The final missing device 1 (RM_FIN_MISSED_1): the leaver
+ * never takes it (roster.tla LeaverLast: holding it beside the
+ * reservation, the leaver made each roster's pick take the other's,
+ * roster_leaverfirst_buggy.cfg), nothing was acknowledged above 3, and
+ * the scan answers the three-device roster at 4, its reservation. The
+ * final missing the leaver alone (RM_FIN_MISSED_LEAVER): devices 0 and 1
+ * are a quorum of both rosters, the remove is acknowledged at 5, and the
+ * scan answers it. */
+enum { RM_ALL, RM_FIN_MISSED_1, RM_FIN_MISSED_LEAVER };
+static void scan_rm_leg(int mode)
 {
-    make_paths(missed ? "s_rm_m" : "s_rm");
+    static const char *const tag[] = { "s_rm", "s_rm_m", "s_rm_l" };
+    static const unsigned fail[] = { 0u, 0x2u, 0x4u };
+    make_paths(tag[mode]);
     stm_bdev *bds[NDEV] = {0};
     open_bdevs(bds);
     stm_pool_open_opts popts;
@@ -6587,86 +6621,64 @@ static void scan_rm_leg(bool missed, size_t nh)
     STM_ASSERT_OK(stm_sync_attach_alloc(s, 2, a[2]));
     STM_ASSERT_OK(stm_sync_commit(s));
     STM_ASSERT_OK(stm_sync_remove_device(s, 2, 2));
-    STM_ASSERT_OK(stm_sync_commit(s));
+    stm_status cs = commit_failing_on(s, bds, NDEV, 5, fail[mode]);
     stm_sync_info info;
     STM_ASSERT_OK(stm_sync_info_get(s, &info));
-    STM_ASSERT_EQ(info.auth_gen, 5u);
+    if (mode == RM_FIN_MISSED_1) {
+        stm_test_info("[%s] the remove's commit: %d", tag[mode], (int)cs);
+        STM_ASSERT(cs != STM_OK);
+        STM_ASSERT_EQ(info.auth_gen, 3u);
+        STM_ASSERT_ERR(stm_sync_commit(s), STM_EWEDGED);
+    } else {
+        STM_ASSERT_OK(cs);
+        STM_ASSERT_EQ(info.auth_gen, 5u);
+    }
     stm_sync_close(s);
     for (size_t i = 0; i < NDEV; i++) stm_alloc_close(a[i]);
     stm_pool_close(pool);
-    if (missed) {
-        uint8_t zeros[STM_UB_SIZE];
-        memset(zeros, 0, sizeof zeros);
-        for (uint64_t g = 2; g <= 5; g++)
-            for (uint32_t li = 0; li < STM_UB_COPIES; li++)
-                STM_ASSERT_OK(stm_bdev_write(bds[1], gen_copy_off(g, li), zeros,
-                                             sizeof zeros));
-        for (uint32_t li = 0; li < STM_UB_COPIES; li++)
-            STM_ASSERT_OK(stm_bdev_write(bds[0], gen_copy_off(5, li), zeros,
-                                         sizeof zeros));
-    }
+    for (size_t i = 0; i < NDEV; i++) STM_ASSERT(holds_gen(bds[i], 4));
+    STM_ASSERT(holds_gen(bds[0], 5));
+    STM_ASSERT_EQ(holds_gen(bds[1], 5), mode != RM_FIN_MISSED_1);
+    STM_ASSERT_EQ(holds_gen(bds[2], 5), mode == RM_ALL);
     close_bdevs(bds);
 
     stm_bdev *h[NDEV] = {0};
     open_paths(h);
     stm_pool_open_opts po;
     uint64_t auth = 0;
-    stm_status st = stm_sync_scan_roster(h, nh, NULL, &po, &auth);
-    if (missed && nh < NDEV) {
-        if (st == STM_OK)
-            fprintf(stderr, "  remove missed (%zu handles): scan took %zu devices, gen %llu\n",
-                    nh, po.device_count, (unsigned long long)auth);
-        STM_ASSERT_ERR(st, STM_EIO);
-    } else if (missed) {
-        STM_ASSERT_OK(st);
-        STM_ASSERT_EQ(auth, 3u);
-        STM_ASSERT_EQ(po.device_count, (size_t)NDEV);
-        for (size_t i = 0; i < NDEV; i++) {
-            STM_ASSERT_EQ((int)po.devices[i].state, (int)STM_DEV_STATE_ONLINE);
-            STM_ASSERT(po.devices[i].bdev == h[i]);
-        }
-    } else {
-        STM_ASSERT_OK(st);
-        STM_ASSERT_EQ(auth, 5u);
-        STM_ASSERT_EQ(po.device_count, (size_t)NDEV);
-        STM_ASSERT_EQ((int)po.devices[2].state, (int)STM_DEV_STATE_REMOVED);
-        STM_ASSERT(po.devices[2].bdev == NULL);
-    }
-    stm_pool_open_opts own;
-    uint64_t own_gen = 0, gen0 = 0;
-    roster_of_device(h, 1, &own, &own_gen);
-    STM_ASSERT_EQ(own_gen, missed ? 1u : 5u);
-    STM_ASSERT_EQ(own.device_count, missed ? (size_t)2 : (size_t)NDEV);
-    stm_status ost = STM_OK;
-    uint64_t mounted = open_scanned_st(&own, &ost);
-    if (missed) {
-        STM_ASSERT_ERR(ost, STM_EIO);
-        STM_ASSERT_EQ(mounted, 0u);
-        roster_of_device(h, 0, &own, &gen0);
-        STM_ASSERT_EQ(gen0, 4u);
-        roster_of_device(h, 1, &own, &own_gen);
-        STM_ASSERT_EQ(own_gen, 1u);
-    } else {
-        STM_ASSERT_OK(ost);
-        STM_ASSERT_EQ(mounted, 5u);
-    }
-    if (missed && nh == NDEV) STM_ASSERT_EQ(open_scanned(&po), 3u);
+    stm_status st = stm_sync_scan_roster(h, NDEV, NULL, &po, &auth);
+    stm_test_info("[%s] scan: %d, %zu devices, gen %llu", tag[mode], (int)st,
+                  po.device_count, (unsigned long long)auth);
+    STM_ASSERT_OK(st);
+    STM_ASSERT_EQ(po.device_count, (size_t)NDEV);
+    bool removed = mode != RM_FIN_MISSED_1;
+    STM_ASSERT_EQ(auth, removed ? 5u : 4u);
+    STM_ASSERT_EQ((int)po.devices[2].state,
+                  (int)(removed ? STM_DEV_STATE_REMOVED : STM_DEV_STATE_ONLINE));
+    STM_ASSERT(po.devices[2].bdev == (removed ? NULL : h[2]));
+    STM_ASSERT_EQ(open_scanned(&po), removed ? 5u : 4u);
     close_bdevs(h);
     unlink_paths();
 }
 
-/* A one-device pool took two more (gens 2, 3), then removed device 2
- * (gens 4, 5). With `missed`, device 0 missed gens 2 to 5 and device 1 gen
- * 5: the add's commit is acknowledged by devices 1 and 2, the remove's
- * reservation reached device 1 alone. The remove's roster's pick takes gen
- * 1 beside device 1 at 4 and is passed over; the one-device roster device
- * 0's newest carries is the pool's at gen 1 on the only device it names,
- * but device 1, which it does not name, holds gen 4: passed over too, and
- * the scan refuses STM_EIO. With device 2, the add's roster answers at 3.
- * Every write landed: the remove's roster at 5 (the control). */
-static void scan_rm1_leg(bool missed)
+/* A one-device pool takes a second device: the add's reservation at 2
+ * carries the one-device roster and goes to device 0, its final at 3 to
+ * device 1 first. The final missing device 0 (RM1_FIN_MISSED_0): nothing
+ * above 1 was acknowledged; the two-device roster's pick takes device 0's
+ * reservation, carrying the one-device roster, which answers at 2 from
+ * its one device, read as the pool's only one ever; the plain open from
+ * that roster, one device read, does not run the scan, and mounts 2 too.
+ * The final failing on device 1 (RM1_FIN_MISSED_ADDED, OPEN-BUGS (aq)
+ * probe C: the add's reservation, carrying the two-device roster, on
+ * device 0 alone, and nothing opened the pool): device 1 stays blank,
+ * and the one-device roster answers at 2 and mounts. Every write landed:
+ * the two-device roster at 3 (the control). */
+enum { RM1_ALL, RM1_FIN_MISSED_0, RM1_FIN_MISSED_ADDED };
+static void scan_rm1_leg(int mode)
 {
-    make_paths(missed ? "s_rm1_m" : "s_rm1");
+    bool missed = mode != RM1_ALL;
+    static const char *const tag[] = { "s_rm1", "s_rm1_m", "s_rm1_a" };
+    make_paths(tag[mode]);
     stm_bdev *bds[NDEV] = {0};
     open_bdevs(bds);
     stm_pool_open_opts popts;
@@ -6683,8 +6695,8 @@ static void scan_rm1_leg(bool missed)
     popts.devices[0].bdev       = bds[0];
     stm_pool *pool = NULL;
     STM_ASSERT_OK(stm_pool_open(&popts, &pool));
-    stm_alloc *a[NDEV] = {0};
-    for (size_t i = 0; i < NDEV; i++) {
+    stm_alloc *a[2] = {0};
+    for (size_t i = 0; i < 2; i++) {
         STM_ASSERT_OK(stm_alloc_create(bds[i], POOL_UUID,
                                        (uint64_t[]){ DEV_UUID_LO[i], DEV_UUID_HI },
                                        TEST_BOOTSTRAP_BYTES, &a[i]));
@@ -6693,38 +6705,26 @@ static void scan_rm1_leg(bool missed)
     stm_sync *s = NULL;
     STM_ASSERT_OK(stm_sync_create(pool, a[0], make_wk(), NULL, &s));
     STM_ASSERT_OK(stm_sync_commit(s));
-    for (size_t i = 1; i < NDEV; i++) {
-        stm_pool_device add_dev = {
-            .uuid       = { DEV_UUID_LO[i], DEV_UUID_HI },
-            .size_bytes = g_dev_bytes,
-            .role       = STM_DEV_ROLE_DATA,
-            .class_     = STM_DEV_CLASS_SSD,
-            .state      = STM_DEV_STATE_ONLINE,
-            .bdev       = bds[i],
-        };
-        STM_ASSERT_OK(stm_pool_add_device(pool, &add_dev));
-        STM_ASSERT_OK(stm_sync_attach_alloc(s, (uint16_t)i, a[i]));
-    }
-    STM_ASSERT_OK(stm_sync_commit(s));
-    STM_ASSERT_OK(stm_sync_remove_device(s, 2, 1));
-    STM_ASSERT_OK(stm_sync_commit(s));
-    stm_sync_info info;
-    STM_ASSERT_OK(stm_sync_info_get(s, &info));
-    STM_ASSERT_EQ(info.auth_gen, 5u);
+    stm_pool_device add_dev = {
+        .uuid       = { DEV_UUID_LO[1], DEV_UUID_HI },
+        .size_bytes = g_dev_bytes,
+        .role       = STM_DEV_ROLE_DATA,
+        .class_     = STM_DEV_CLASS_SSD,
+        .state      = STM_DEV_STATE_ONLINE,
+        .bdev       = bds[1],
+    };
+    STM_ASSERT_OK(stm_pool_add_device(pool, &add_dev));
+    STM_ASSERT_OK(stm_sync_attach_alloc(s, 1, a[1]));
+    stm_status cs = commit_failing_on(s, bds, 2, 3,
+                                      mode == RM1_FIN_MISSED_0 ? 0x1u
+                                      : mode == RM1_FIN_MISSED_ADDED ? 0x2u : 0u);
+    if (missed) STM_ASSERT(cs != STM_OK);
+    else STM_ASSERT_OK(cs);
     stm_sync_close(s);
-    for (size_t i = 0; i < NDEV; i++) stm_alloc_close(a[i]);
+    for (size_t i = 0; i < 2; i++) stm_alloc_close(a[i]);
     stm_pool_close(pool);
-    if (missed) {
-        uint8_t zeros[STM_UB_SIZE];
-        memset(zeros, 0, sizeof zeros);
-        for (uint64_t g = 2; g <= 5; g++)
-            for (uint32_t li = 0; li < STM_UB_COPIES; li++)
-                STM_ASSERT_OK(stm_bdev_write(bds[0], gen_copy_off(g, li), zeros,
-                                             sizeof zeros));
-        for (uint32_t li = 0; li < STM_UB_COPIES; li++)
-            STM_ASSERT_OK(stm_bdev_write(bds[1], gen_copy_off(5, li), zeros,
-                                         sizeof zeros));
-    }
+    STM_ASSERT_EQ(holds_gen(bds[1], 3), mode != RM1_FIN_MISSED_ADDED);
+    STM_ASSERT_EQ(holds_gen(bds[0], 3), mode == RM1_ALL);
     close_bdevs(bds);
 
     stm_bdev *h[NDEV] = {0};
@@ -6732,119 +6732,50 @@ static void scan_rm1_leg(bool missed)
     stm_pool_open_opts own;
     uint64_t own_gen = 0;
     roster_of_device(h, 0, &own, &own_gen);
-    STM_ASSERT_EQ(own_gen, missed ? 1u : 5u);
-    STM_ASSERT_EQ(own.device_count, missed ? (size_t)1 : (size_t)NDEV);
+    STM_ASSERT_EQ(own_gen, missed ? 2u : 3u);
+    STM_ASSERT_EQ(own.device_count, missed ? (size_t)1 : (size_t)2);
     stm_pool_open_opts po;
     uint64_t auth = 0;
     stm_status st = stm_sync_scan_roster(h, 2, NULL, &po, &auth);
-    if (missed) {
-        if (st == STM_OK)
-            fprintf(stderr, "  one-device remove missed: scan took %zu devices, gen %llu\n",
-                    po.device_count, (unsigned long long)auth);
-        STM_ASSERT_ERR(st, STM_EIO);
-        STM_ASSERT_OK(stm_sync_scan_roster(h, NDEV, NULL, &po, &auth));
-        STM_ASSERT_EQ(auth, 3u);
-        STM_ASSERT_EQ(po.device_count, (size_t)NDEV);
-        STM_ASSERT_EQ((int)po.devices[2].state, (int)STM_DEV_STATE_ONLINE);
-        STM_ASSERT_EQ(open_scanned(&po), 3u);
-    } else {
-        STM_ASSERT_OK(st);
-        STM_ASSERT_EQ(auth, 5u);
-        STM_ASSERT_EQ(po.device_count, (size_t)NDEV);
-        STM_ASSERT_EQ((int)po.devices[2].state, (int)STM_DEV_STATE_REMOVED);
-        STM_ASSERT_EQ(open_scanned(&po), 5u);
-    }
+    stm_test_info("[%s] scan: %d, %zu devices, gen %llu",
+                  tag[mode], (int)st, po.device_count,
+                  (unsigned long long)auth);
+    STM_ASSERT_OK(st);
+    STM_ASSERT_EQ(auth, missed ? 2u : 3u);
+    STM_ASSERT_EQ(po.device_count, missed ? (size_t)1 : (size_t)2);
+    if (missed) STM_ASSERT_EQ(open_scanned(&own), 2u);
+    else STM_ASSERT_EQ(open_scanned(&po), 3u);
     close_bdevs(h);
     unlink_paths();
 }
 
 STM_TEST(sync_multi_scan_roster_around_a_remove_a_device_missed) {
-    scan_rm_leg(false, 2);
-    scan_rm_leg(true, 2);
-    scan_rm_leg(true, NDEV);
-    scan_rm1_leg(false);
-    scan_rm1_leg(true);
+    scan_rm_leg(RM_ALL);
+    scan_rm_leg(RM_FIN_MISSED_1);
+    scan_rm_leg(RM_FIN_MISSED_LEAVER);
+    scan_rm1_leg(RM1_ALL);
+    scan_rm1_leg(RM1_FIN_MISSED_0);
+    scan_rm1_leg(RM1_FIN_MISSED_ADDED);
 }
 
-/* A pool of two devices acknowledged gen 3 on both, then took a third,
- * whose commit's reservation (gen 4, the three-device roster) reached
- * device 2 alone. With `lost`, device 1 lost gen 3 on every copy (a fault:
- * the pick reads it as never confirmed), so the two-device roster's pick
- * takes gen 2 and is the pool's; the three-device roster's pick takes gen
- * 3, whose content carries the two-device roster. Device 2, which the
- * answer does not name, holds gen 4, written by a session whose
- * authoritative gen was 3: the scan refuses STM_EIO, where it answered gen
- * 2 under the acknowledged 3. Device 1 kept gen 3: the two-device roster at
- * 3, opening there (the control). */
+/* The add's final on device 2 alone (add_third: device 2 holds the
+ * three-device roster at 3, devices 0 and 1 the reservation, carrying the
+ * two-device roster, at 2): the scan answers the two-device roster at 2.
+ * With device 1's slot of 2 lost (`lost`, every copy), that roster's pick
+ * takes 1, two below device 2, which it does not name: device 2's write
+ * of 3 came from a session that took 2, so mounting 1 could claim over a
+ * gen a quorum of some roster holds; the scan refuses STM_EIO. */
 static void scan_lost_leg(bool lost)
 {
     make_paths(lost ? "s_lost_m" : "s_lost");
     stm_bdev *bds[NDEV] = {0};
     open_bdevs(bds);
-    stm_pool_open_opts popts;
-    memset(&popts, 0, sizeof popts);
-    popts.pool_uuid[0] = POOL_UUID[0];
-    popts.pool_uuid[1] = POOL_UUID[1];
-    popts.device_count = 2;
-    for (size_t i = 0; i < 2; i++) {
-        popts.devices[i].uuid[0]    = DEV_UUID_LO[i];
-        popts.devices[i].uuid[1]    = DEV_UUID_HI;
-        popts.devices[i].size_bytes = g_dev_bytes;
-        popts.devices[i].role       = STM_DEV_ROLE_DATA;
-        popts.devices[i].class_     = STM_DEV_CLASS_SSD;
-        popts.devices[i].state      = STM_DEV_STATE_ONLINE;
-        popts.devices[i].bdev       = bds[i];
-    }
-    stm_pool *pool = NULL;
-    STM_ASSERT_OK(stm_pool_open(&popts, &pool));
-    stm_alloc *a[NDEV] = {0};
-    for (size_t i = 0; i < NDEV; i++) {
-        STM_ASSERT_OK(stm_alloc_create(bds[i], POOL_UUID,
-                                       (uint64_t[]){ DEV_UUID_LO[i], DEV_UUID_HI },
-                                       TEST_BOOTSTRAP_BYTES, &a[i]));
-        STM_ASSERT_OK(stm_alloc_set_device_id(a[i], (uint16_t)i));
-    }
-    stm_redundancy_profile prof = { .kind = STM_RED_MIRROR, .mirror_n = 2 };
-    stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a[0], make_wk(), &prof, &s));
-    STM_ASSERT_OK(stm_sync_attach_alloc(s, 1, a[1]));
-    STM_ASSERT_OK(stm_sync_commit(s));
-    uint64_t paddrs[2] = { 0 };
-    uint8_t payload[STM_UB_SIZE];
-    memset(payload, 0x5a, sizeof payload);
-    size_t n_confirmed = 0;
-    STM_ASSERT_OK(stm_sync_reserve_mirror(s, 1u, 2u, paddrs));
-    STM_ASSERT_OK(stm_sync_mirror_write(s, paddrs, 2u, payload, sizeof payload,
-                                        &n_confirmed));
-    STM_ASSERT_OK(stm_sync_commit(s));
-    stm_pool_device add_dev = {
-        .uuid       = { DEV_UUID_LO[2], DEV_UUID_HI },
-        .size_bytes = g_dev_bytes,
-        .role       = STM_DEV_ROLE_DATA,
-        .class_     = STM_DEV_CLASS_SSD,
-        .state      = STM_DEV_STATE_ONLINE,
-        .bdev       = bds[2],
-    };
-    STM_ASSERT_OK(stm_pool_add_device(pool, &add_dev));
-    STM_ASSERT_OK(stm_sync_attach_alloc(s, 2, a[2]));
-    STM_ASSERT_OK(stm_sync_commit(s));
-    stm_sync_info info;
-    STM_ASSERT_OK(stm_sync_info_get(s, &info));
-    STM_ASSERT_EQ(info.auth_gen, 5u);
-    stm_sync_close(s);
-    for (size_t i = 0; i < NDEV; i++) stm_alloc_close(a[i]);
-    stm_pool_close(pool);
-    uint8_t zeros[STM_UB_SIZE];
-    memset(zeros, 0, sizeof zeros);
-    for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
-        for (size_t d = 0; d < 2; d++)
-            for (uint64_t g = 4; g <= 5; g++)
-                STM_ASSERT_OK(stm_bdev_write(bds[d], gen_copy_off(g, li), zeros,
-                                             sizeof zeros));
-        STM_ASSERT_OK(stm_bdev_write(bds[2], gen_copy_off(5, li), zeros,
-                                     sizeof zeros));
-        if (lost)
-            STM_ASSERT_OK(stm_bdev_write(bds[1], gen_copy_off(3, li), zeros,
+    STM_ASSERT(add_third(bds, 0x3u) != STM_OK);
+    if (lost) {
+        uint8_t zeros[STM_UB_SIZE];
+        memset(zeros, 0, sizeof zeros);
+        for (uint32_t li = 0; li < STM_UB_COPIES; li++)
+            STM_ASSERT_OK(stm_bdev_write(bds[1], gen_copy_off(2, li), zeros,
                                          sizeof zeros));
     }
     close_bdevs(bds);
@@ -6854,24 +6785,24 @@ static void scan_lost_leg(bool lost)
     stm_pool_open_opts own;
     uint64_t own_gen = 0;
     roster_of_device(h, 2, &own, &own_gen);
-    STM_ASSERT_EQ(own_gen, 4u);
+    STM_ASSERT_EQ(own_gen, 3u);
     STM_ASSERT_EQ(own.device_count, (size_t)NDEV);
     roster_of_device(h, 1, &own, &own_gen);
-    STM_ASSERT_EQ(own_gen, lost ? 2u : 3u);
+    STM_ASSERT_EQ(own_gen, lost ? 1u : 2u);
     STM_ASSERT_EQ(own.device_count, (size_t)2);
     stm_pool_open_opts po;
     uint64_t auth = 0;
     stm_status st = stm_sync_scan_roster(h, NDEV, NULL, &po, &auth);
     if (lost) {
         if (st == STM_OK)
-            fprintf(stderr, "  gen 3 lost: scan took %zu devices, gen %llu\n",
+            fprintf(stderr, "  gen 2 lost: scan took %zu devices, gen %llu\n",
                     po.device_count, (unsigned long long)auth);
         STM_ASSERT_ERR(st, STM_EIO);
     } else {
         STM_ASSERT_OK(st);
-        STM_ASSERT_EQ(auth, 3u);
+        STM_ASSERT_EQ(auth, 2u);
         STM_ASSERT_EQ(po.device_count, (size_t)2);
-        STM_ASSERT_EQ(open_scanned(&po), 3u);
+        STM_ASSERT_EQ(open_scanned(&po), 2u);
     }
     close_bdevs(h);
     unlink_paths();
@@ -6882,13 +6813,14 @@ STM_TEST(sync_multi_scan_roster_refuses_below_a_device_it_leaves_out) {
     scan_lost_leg(true);
 }
 
-/* A one-device pool took a second device, and the add's first commit's
- * reservation (gen 2, the two-device roster) reached device 1 alone: the
- * pool is the one-device roster at gen 1, opened and committed after.
- * Device 1, left attached, names the two-device roster, whose pick lands
- * below device 0 once device 0 is two past it: passed over, the scan
- * answers the one-device roster each time (it refused every scan after the
- * first while that pick's refusal refused the scan). */
+/* A one-device pool took a second device, and the add's final (gen 3,
+ * the two-device roster) reached device 1 alone, device 0 missing it: the
+ * pool is the one-device roster at gen 2 (the add's reservation, which
+ * carries it), opened and committed after. Device 1, left attached,
+ * names the two-device roster, whose pick refuses device 0 once device 0
+ * is two past it, and which no handle names near the answer's gen: the
+ * scan answers the one-device roster each time (it refused every scan
+ * after the first while that pick's refusal refused the scan). */
 STM_TEST(sync_multi_scan_roster_passes_over_a_disk_a_failed_add_left) {
     make_paths("s_left");
     stm_bdev *bds[NDEV] = {0};
@@ -6927,19 +6859,10 @@ STM_TEST(sync_multi_scan_roster_passes_over_a_disk_a_failed_add_left) {
     };
     STM_ASSERT_OK(stm_pool_add_device(pool, &add_dev));
     STM_ASSERT_OK(stm_sync_attach_alloc(s, 1, a[1]));
-    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT(commit_failing_on(s, bds, 2, 3, 0x1u) != STM_OK);
     stm_sync_close(s);
     for (size_t i = 0; i < 2; i++) stm_alloc_close(a[i]);
     stm_pool_close(pool);
-    uint8_t zeros[STM_UB_SIZE];
-    memset(zeros, 0, sizeof zeros);
-    for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
-        for (uint64_t g = 2; g <= 3; g++)
-            STM_ASSERT_OK(stm_bdev_write(bds[0], gen_copy_off(g, li), zeros,
-                                         sizeof zeros));
-        STM_ASSERT_OK(stm_bdev_write(bds[1], gen_copy_off(3, li), zeros,
-                                     sizeof zeros));
-    }
     close_bdevs(bds);
 
     stm_bdev *h[NDEV] = {0};
@@ -6947,7 +6870,7 @@ STM_TEST(sync_multi_scan_roster_passes_over_a_disk_a_failed_add_left) {
     stm_pool_open_opts own;
     uint64_t gen0 = 0, gen1 = 0;
     roster_of_device(h, 1, &own, &gen1);
-    STM_ASSERT_EQ(gen1, 2u);
+    STM_ASSERT_EQ(gen1, 3u);
     STM_ASSERT_EQ(own.device_count, (size_t)2);
     for (int k = 0; k < 3; k++) {
         roster_of_device(h, 0, &own, &gen0);
@@ -6967,7 +6890,7 @@ STM_TEST(sync_multi_scan_roster_passes_over_a_disk_a_failed_add_left) {
     roster_of_device(h, 0, &own, &gen0);
     STM_ASSERT(gen0 > 3u);
     roster_of_device(h, 1, &own, &gen1);
-    STM_ASSERT_EQ(gen1, 2u);
+    STM_ASSERT_EQ(gen1, 3u);
     close_bdevs(h);
     unlink_paths();
 }
@@ -7182,6 +7105,247 @@ STM_TEST(sync_multi_scan_roster_refuses_what_is_not_one_pool) {
     STM_ASSERT_ERR(stm_sync_scan_roster(h, NDEV, NULL, &po, NULL), STM_ENOENT);
     close_bdevs(h);
     unlink_paths();
+}
+
+/* ========================================================================= */
+/* Vote 164: a roster change commits as specs/roster.tla's.                   */
+/* ========================================================================= */
+
+static char g_v5_paths[5][256];
+
+static void v5_open(const char *tag, size_t nd, stm_bdev *b[])
+{
+    for (size_t i = 0; i < nd; i++) {
+        snprintf(g_v5_paths[i], sizeof g_v5_paths[i],
+                 "/tmp/stm_v2_sync_multi_v5_%s_%d_%zu.bin", tag, (int)getpid(),
+                 i);
+        unlink(g_v5_paths[i]);
+        stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+        STM_ASSERT_OK(stm_bdev_open(g_v5_paths[i], &bo, &b[i]));
+        STM_ASSERT_OK(stm_bdev_resize(b[i], TEST_DEVICE_BYTES));
+    }
+}
+
+static void v5_close(size_t nd, stm_bdev *b[])
+{
+    for (size_t i = 0; i < nd; i++) {
+        stm_bdev_close(b[i]);
+        unlink(g_v5_paths[i]);
+    }
+}
+
+/* A pool of devices b[0..nd), device i's uuid i + 1, and a sync over it
+ * whose first commit (gen 1) is acknowledged. */
+static stm_sync *v5_sync(size_t nd, stm_bdev *b[], stm_pool **out_p,
+                         stm_alloc **out_a)
+{
+    stm_pool_open_opts o;
+    memset(&o, 0, sizeof o);
+    o.pool_uuid[0] = POOL_UUID[0];
+    o.pool_uuid[1] = POOL_UUID[1];
+    o.device_count = (uint16_t)nd;
+    for (size_t i = 0; i < nd; i++) {
+        o.devices[i].uuid[0]    = (uint64_t)(i + 1);
+        o.devices[i].uuid[1]    = DEV_UUID_HI;
+        o.devices[i].size_bytes = TEST_DEVICE_BYTES;
+        o.devices[i].role       = STM_DEV_ROLE_DATA;
+        o.devices[i].class_     = STM_DEV_CLASS_SSD;
+        o.devices[i].state      = STM_DEV_STATE_ONLINE;
+        o.devices[i].bdev       = b[i];
+    }
+    STM_ASSERT_OK(stm_pool_open(&o, out_p));
+    uint64_t du[2] = { 1, DEV_UUID_HI };
+    STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES,
+                                   out_a));
+    stm_sync *s = NULL;
+    STM_ASSERT_OK(stm_sync_create(*out_p, *out_a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    return s;
+}
+
+static uint64_t v5_writes(size_t nd, stm_bdev *b[])
+{
+    uint64_t w = 0;
+    for (size_t i = 0; i < nd; i++) w += total_writes1(b[i]);
+    return w;
+}
+
+/* Every write of a copy of a gen in lo..hi fails on d. */
+typedef struct { uint64_t lo, hi; stm_bdev *d; } gens_obs_ctx;
+static void gens_obs(void *ctx_, bool is_write, uint64_t off, size_t len)
+{
+    (void)len;
+    gens_obs_ctx *c = ctx_;
+    if (!is_write) return;
+    for (uint64_t g = c->lo; g <= c->hi; g++)
+        for (uint32_t li = 0; li < STM_UB_COPIES; li++)
+            if (off == gen_copy_off(g, li)) {
+                stm_bdev_inject_fail_after(c->d, 1);
+                return;
+            }
+}
+
+/* roster.tla AddMany FALSE (vote 164): a roster change is one device. The
+ * sync's remove refuses a second before a commit; two the pool primitives
+ * made anyway refuse the commit STM_EBUSY, writing nothing (an add of two
+ * at once, acknowledged by the new roster's quorum, left the old roster's
+ * pick a quorum of its own below it: roster_k2_buggy.cfg). */
+STM_TEST(sync_multi_roster_change_is_one_device) {
+    stm_bdev *b[4] = {0};
+    v5_open("one", 4, b);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = v5_sync(4, b, &p, &a);                           /* 1 */
+    STM_ASSERT_OK(stm_sync_remove_device(s, 3, 1));
+    STM_ASSERT_ERR(stm_sync_remove_device(s, 2, 1), STM_EBUSY);
+    STM_ASSERT_OK(stm_sync_commit(s));                             /* 2, 3 */
+    STM_ASSERT_OK(stm_pool_remove_device(p, 2, 1));
+    STM_ASSERT_OK(stm_pool_remove_device(p, 1, 1));
+    uint64_t w0 = v5_writes(4, b);
+    STM_ASSERT_ERR(stm_sync_commit(s), STM_EBUSY);
+    STM_ASSERT_EQ(v5_writes(4, b) - w0, 0u);
+    stm_sync_info si;
+    STM_ASSERT_OK(stm_sync_info_get(s, &si));
+    STM_ASSERT_EQ(si.auth_gen, 3u);
+    stm_sync_close(s);
+    stm_alloc_close(a);
+    stm_pool_close(p);
+    v5_close(4, b);
+}
+
+/* OPEN-BUGS (as), review round 4 O2: five devices remove device 4, then
+ * 3, 2 and 1, each acknowledged (gens 2 to 9). Handed device 0 and device
+ * 4, the four-device roster device 4's newest carries has three unknown
+ * votes, a quorum of it, so its pick refuses: refusing the scan on that
+ * (STM_EQUORUM, the "ack" rule alone) threw the pool away for a disk a
+ * remove left behind. Device 4 names that roster at 3, far below the
+ * answer's 9 (roster.tla Poison "acknamed"), and the scan answers device
+ * 0's roster at 9; device 0 alone and all five answer it too. No TLC bound
+ * reaches five devices: argued by hand (design memo, vote 164). */
+STM_TEST(sync_multi_scan_roster_answers_a_pool_that_removed_four) {
+    stm_bdev *b[5] = {0};
+    v5_open("four", 5, b);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = v5_sync(5, b, &p, &a);
+    for (uint16_t d = 4; d >= 1; d--) {
+        STM_ASSERT_OK(stm_sync_remove_device(s, d, 1));
+        STM_ASSERT_OK(stm_sync_commit(s));
+    }
+    stm_sync_info si;
+    STM_ASSERT_OK(stm_sync_info_get(s, &si));
+    STM_ASSERT_EQ(si.auth_gen, 9u);
+    stm_sync_close(s);
+    stm_alloc_close(a);
+    stm_pool_close(p);
+    uint64_t g = 0; uint16_t c = 0; size_t live = 0;
+    q4_newest(b[4], &g, &c, &live);
+    STM_ASSERT_EQ(g, 3u);
+    STM_ASSERT_EQ(live, 4u);
+
+    stm_bdev *h04[2] = { b[0], b[4] };
+    stm_bdev *const sets[3][5] = { { b[0], b[4] }, { b[0] },
+                                   { b[0], b[1], b[2], b[3], b[4] } };
+    const size_t nset[3] = { 2, 1, 5 };
+    (void)h04;
+    for (int k = 0; k < 3; k++) {
+        stm_pool_open_opts po;
+        uint64_t auth = 0;
+        stm_status st = stm_sync_scan_roster(sets[k], nset[k], NULL, &po, &auth);
+        stm_test_info("handed %zu devices: scan %d, auth %llu", nset[k],
+                      (int)st, (unsigned long long)auth);
+        STM_ASSERT_OK(st);
+        STM_ASSERT_EQ(auth, 9u);
+        STM_ASSERT_EQ(po.device_count, 5u);
+        STM_ASSERT(po.devices[0].bdev == b[0]);
+        for (int i = 1; i < 5; i++)
+            STM_ASSERT_EQ((int)po.devices[i].state, (int)STM_DEV_STATE_REMOVED);
+    }
+    v5_close(5, b);
+}
+
+/* roster.tla PreferOwn (roster_largest_buggy.cfg's trace, vote 164): three
+ * devices remove device 1. The reservation at 2 reaches devices 0 and 1
+ * (device 2 fails), the final at 3 device 0 alone (device 2 fails, so the
+ * leaver never takes it): the commit fails. The scan answers the
+ * three-device roster at 2; its open's claim at 3 reaches device 1 alone.
+ * Now at 3 device 0 holds the final, carrying the remove's roster, and
+ * device 1 the claim, carrying the three-device one: neither could have
+ * been acknowledged, and the remove's roster refuses device 0, past its
+ * pick. Taking the largest group, the lowest device on a tie, the
+ * three-device roster's pick took the final and nothing answered; taking
+ * the largest carrying its own roster, it takes the claim, and the scan
+ * answers it at 3. */
+STM_TEST(sync_multi_pick_prefers_its_own_roster) {
+    stm_bdev *b[3] = {0};
+    v5_open("own", 3, b);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = v5_sync(3, b, &p, &a);                           /* 1 */
+    STM_ASSERT_OK(stm_sync_remove_device(s, 1, 1));
+    gens_obs_ctx c2 = { 2, 3, b[2] };
+    stm_bdev_io_observer o2 = { gens_obs, &c2 };
+    stm_bdev_set_io_observer_for_test(b[2], &o2);
+    stm_status cs = stm_sync_commit(s);
+    stm_bdev_set_io_observer_for_test(b[2], NULL);
+    stm_test_info("the remove's commit: %d", (int)cs);
+    STM_ASSERT(cs != STM_OK);
+    stm_sync_close(s);
+    stm_alloc_close(a);
+    stm_pool_close(p);
+    STM_ASSERT(holds_gen(b[0], 2) && holds_gen(b[1], 2) && !holds_gen(b[2], 2));
+    STM_ASSERT(holds_gen(b[0], 3) && !holds_gen(b[1], 3) && !holds_gen(b[2], 3));
+
+    stm_pool_open_opts po;
+    uint64_t auth = 0;
+    STM_ASSERT_OK(stm_sync_scan_roster(b, 3, NULL, &po, &auth));
+    STM_ASSERT_EQ(auth, 2u);
+    STM_ASSERT_EQ((int)po.devices[1].state, (int)STM_DEV_STATE_ONLINE);
+    {
+        stm_pool *rp = NULL;
+        STM_ASSERT_OK(stm_pool_open(&po, &rp));
+        stm_alloc *ra = NULL;
+        STM_ASSERT_OK(stm_alloc_open_blank(b[0], &ra));
+        STM_ASSERT_OK(stm_alloc_set_device_id(ra, 0));
+        gens_obs_ctx k0 = { 3, 3, b[0] }, k2 = { 3, 3, b[2] };
+        stm_bdev_io_observer q0 = { gens_obs, &k0 }, q2 = { gens_obs, &k2 };
+        stm_bdev_set_io_observer_for_test(b[0], &q0);
+        stm_bdev_set_io_observer_for_test(b[2], &q2);
+        stm_sync *rs = NULL;
+        stm_status os = stm_sync_open(rp, ra, make_wk(), NULL, NULL, &rs);
+        stm_bdev_set_io_observer_for_test(b[0], NULL);
+        stm_bdev_set_io_observer_for_test(b[2], NULL);
+        stm_test_info("the open whose claim reaches device 1 alone: %d",
+                      (int)os);
+        STM_ASSERT(os != STM_OK);
+        if (rs) stm_sync_close(rs);
+        stm_alloc_close(ra);
+        stm_pool_close(rp);
+    }
+    STM_ASSERT(holds_gen(b[1], 3));
+    stm_status st = stm_sync_scan_roster(b, 3, NULL, &po, &auth);
+    stm_test_info("final beside claim at 3: scan %d, auth %llu", (int)st,
+                  (unsigned long long)auth);
+    STM_ASSERT_OK(st);
+    STM_ASSERT_EQ(auth, 3u);
+    STM_ASSERT_EQ(po.device_count, 3u);
+    STM_ASSERT_EQ((int)po.devices[1].state, (int)STM_DEV_STATE_ONLINE);
+    {
+        stm_pool *rp = NULL;
+        STM_ASSERT_OK(stm_pool_open(&po, &rp));
+        stm_alloc *ra = NULL;
+        STM_ASSERT_OK(stm_alloc_open_blank(b[0], &ra));
+        STM_ASSERT_OK(stm_alloc_set_device_id(ra, 0));
+        stm_sync *rs = NULL;
+        STM_ASSERT_OK(stm_sync_open(rp, ra, make_wk(), NULL, NULL, &rs));
+        stm_sync_info ri;
+        STM_ASSERT_OK(stm_sync_info_get(rs, &ri));
+        STM_ASSERT_EQ(ri.mount_max_durable_gen, 3u);
+        stm_sync_close(rs);
+        stm_alloc_close(ra);
+        stm_pool_close(rp);
+    }
+    v5_close(3, b);
 }
 
 STM_TEST_MAIN("sync_multi")
