@@ -2648,10 +2648,10 @@ static bool sync_ub_picks_as(const stm_uberblock *ub, const sync_roster *own,
  * more than one gen past the gen taken. *out_possible, if not NULL: the
  * uberblock taken could have been acknowledged at the gen taken.
  * *out_blank, if not NULL: the live slots whose device holds no uberblock
- * (its scan answered STM_ENOENT); *out_unread, if not NULL: the live slots
- * with a device whose ring could not be read (its scan answered STM_EIO) or
- * held uberblock bytes only outside their slots (STM_ECORRUPT, no best
- * gen), so might hold none. */
+ * in place (its scan answered STM_ENOENT, or STM_ECORRUPT with no best gen:
+ * uberblock bytes only outside their slots); *out_unread, if not NULL: the
+ * live slots with a device whose ring could not be read (its scan answered
+ * STM_EIO), so might hold none. */
 static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                                       const stm_device_state state[],
                                       const sync_roster *own,
@@ -2722,13 +2722,17 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
             return sc;
         } else if (sc != STM_ENOENT) {
             unknown++;
-            /* No uberblock decoded in its own slot: a ring it could not
-             * read, or one whose only uberblock bytes lie outside their
-             * slot (a misdirected write). Either may be a member that
-             * holds none. */
-            if (out_unread && state[i] != STM_DEV_STATE_REMOVED &&
-                (sc == STM_EIO || (sc == STM_ECORRUPT && dw->best_gen == 0)))
-                *out_unread |= UINT64_C(1) << i;
+            /* Uberblock bytes only outside their slots (a misdirected
+             * write): read, and holding none in place, so no scan can place
+             * it -- a blank, though still an unknown vote (copies in place
+             * may have been lost). A ring it could not read may hold none. */
+            if (state[i] != STM_DEV_STATE_REMOVED) {
+                if (sc == STM_ECORRUPT && dw->best_gen == 0) {
+                    if (out_blank) *out_blank |= UINT64_C(1) << i;
+                } else if (sc == STM_EIO && out_unread) {
+                    *out_unread |= UINT64_C(1) << i;
+                }
+            }
         } else if (out_blank && state[i] != STM_DEV_STATE_REMOVED) {
             *out_blank |= UINT64_C(1) << i;
         }

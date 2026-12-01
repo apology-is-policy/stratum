@@ -7952,11 +7952,15 @@ static void dead_obs(void *ctx_, bool is_write, uint64_t off, size_t len)
     else stm_bdev_inject_read_fail_after(d, 1);
 }
 
-/* Every read of the device fails; its writes land. */
+/* Every read of the device fails, counted; its writes land. */
+typedef struct { stm_bdev *d; unsigned reads; } rdfail_ctx;
 static void rdfail_obs(void *ctx_, bool is_write, uint64_t off, size_t len)
 {
     (void)off; (void)len;
-    if (!is_write) stm_bdev_inject_read_fail_after(ctx_, 1);
+    rdfail_ctx *c = ctx_;
+    if (is_write) return;
+    c->reads++;
+    stm_bdev_inject_read_fail_after(c->d, 1);
 }
 
 /* The pool of o reopened: its devices, and device 0's allocator. */
@@ -8011,10 +8015,18 @@ STM_TEST(sync_multi_a_first_reopen_needs_a_member_it_cannot_read) {
             drop_alloc(&a);
             drop_pool(&p);
         }
-        stm_bdev_io_observer od = { mode == 4 ? rdfail_obs : dead_obs, b[2] };
+        rdfail_ctx rc = { b[2], 0 };
+        stm_bdev_io_observer od = mode == 4
+            ? (stm_bdev_io_observer){ rdfail_obs, &rc }
+            : (stm_bdev_io_observer){ dead_obs, b[2] };
         stm_bdev_set_io_observer_for_test(b[2], &od);
+        if (mode == 4) {
+            stm_uberblock sub;
+            STM_ASSERT_ERR(stm_sb_mount_scan(b[2], &sub, NULL, NULL), STM_EIO);
+        }
         reopen_pool(&o, &p, &a);
         uint64_t w0 = v5_writes(2, b);
+        unsigned r0 = rc.reads;
         stm_status os = stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
         uint64_t w1 = v5_writes(2, b);
         stm_bdev_set_io_observer_for_test(b[2], NULL);
@@ -8032,6 +8044,7 @@ STM_TEST(sync_multi_a_first_reopen_needs_a_member_it_cannot_read) {
                 STM_ASSERT_EQ(si.mount_max_durable_gen, 1u);
             }
         } else if (mode == 4) {
+            STM_ASSERT(rc.reads > r0);
             STM_ASSERT_OK(os);                                     /* 2 */
             stm_sync_info si;
             if (s) {
@@ -8402,6 +8415,97 @@ STM_TEST(sync_multi_a_blank_disk_unread_at_the_open_is_outside_the_guarantee) {
                 STM_ASSERT_ERR(v.plain, STM_EIO);
                 STM_ASSERT_ERR(v.ro, STM_EIO);
             }
+            v5_close(3, b);
+        }
+    }
+}
+
+/* Device 2 made a blank disk, then (stray) one gen-1 uberblock copy with
+ * slot 2's identity written at label 0, slot 5 (gen 1's ring slot is 1): a
+ * misdirected write. Returns device 2's scan status. */
+static stm_status blank_with_stray(stm_bdev *b[3], int stray)
+{
+    stm_uberblock ub;
+    STM_ASSERT_OK(stm_sb_gen_read(b[0], 1, &ub, NULL));
+    blank_device(b, 2);
+    if (stray) {
+        ub.ub_device_uuid[0] = stm_store_le64(3);
+        ub.ub_device_uuid[1] = stm_store_le64(DEV_UUID_HI);
+        ub.ub_device_id = stm_store_le16(2);
+        STM_ASSERT_OK(stm_sb_label_write(b[2], 0, 5, &ub));
+    }
+    stm_uberblock sub;
+    return stm_sb_mount_scan(b[2], &sub, NULL, NULL);
+}
+
+/* Review round 5 F1: after gen 1, a member whose only uberblock bytes are a
+ * copy outside its slot is read by the open and holds none in place, so no
+ * scan can place it: it is a blank, needed by the claim and refused when
+ * FAULTED, at every gen. Kind 0: slot 2 recorded FAULTED, the writable open
+ * refuses STM_EIO, writing nothing. Kind 1: slot 2 ONLINE, its disk opened
+ * read-only: the open is read-only. Kind 2: slot 2 ONLINE, its writes
+ * failing: the open refuses STM_EIO, devices 0 and 1 taking no write. (Each
+ * went writable without slot 2, and a crash in a later commit left a state
+ * every open refused.) Control for each, one variable away: no stray copy,
+ * a plain blank disk (STM_ENOENT), the same answer. The premise asserted:
+ * the stray disk scans STM_ECORRUPT. */
+STM_TEST(sync_multi_a_member_holding_only_a_misplaced_copy_is_blank_at_every_gen) {
+    static const char *const tags[3][2] = {
+        { "mis0c", "mis0" }, { "mis1c", "mis1" }, { "mis2c", "mis2" } };
+    for (int kind = 0; kind < 3; kind++) {
+        for (int stray = 0; stray < 2; stray++) {
+            stm_bdev *b[3] = {0};
+            v5_open(tags[kind][stray], 3, b);
+            stm_pool *p = NULL;
+            stm_alloc *a = NULL;
+            stm_sync *s = v5_sync(3, b, &p, &a);                   /* 1 */
+            stm_pool_open_opts o;
+            uint64_t dp = 0;
+            if (kind == 0) {
+                STM_ASSERT_OK(stm_pool_fail_device(p, 2));
+            } else {
+                drop_sync(&s);
+                drop_alloc(&a);
+                drop_pool(&p);
+                opts3(&o, b, STM_DEV_STATE_ONLINE);
+                reopen_pool(&o, &p, &a);
+                STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+            }
+            if (s) {
+                STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+                STM_ASSERT_OK(stm_sync_commit(s));
+            }
+            drop_sync(&s);
+            drop_alloc(&a);
+            drop_pool(&p);
+            STM_ASSERT_ERR(blank_with_stray(b, stray),
+                           stray ? STM_ECORRUPT : STM_ENOENT);
+            if (kind == 1) read_only_device(b, 2);
+            opts3(&o, b, kind == 0 ? STM_DEV_STATE_FAULTED : STM_DEV_STATE_ONLINE);
+            gens_obs_ctx cw = { 1, 99, b[2] };
+            stm_bdev_io_observer ow = { gens_obs, &cw };
+            if (kind == 2) stm_bdev_set_io_observer_for_test(b[2], &ow);
+            reopen_pool(&o, &p, &a);
+            uint64_t w0 = v5_writes(2, b);
+            stm_status os = stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
+            uint64_t w1 = v5_writes(2, b);
+            stm_bdev_set_io_observer_for_test(b[2], NULL);
+            if (kind == 1) {
+                STM_ASSERT_OK(os);
+                stm_sync_info si;
+                if (s) {
+                    STM_ASSERT_OK(stm_sync_info_get(s, &si));
+                    STM_ASSERT(si.read_only);
+                    STM_ASSERT_EQ(si.auth_gen, 4u);
+                }
+            } else {
+                STM_ASSERT_ERR(os, STM_EIO);
+                STM_ASSERT(s == NULL);
+                STM_ASSERT_EQ(w1 - w0, 0u);
+            }
+            drop_sync(&s);
+            drop_alloc(&a);
+            drop_pool(&p);
             v5_close(3, b);
         }
     }
