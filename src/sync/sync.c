@@ -1730,10 +1730,11 @@ static bool sync_stash_roster_kept(const stm_sync *s, const stm_uberblock *ub)
  *
  * `prototype_ub` supplies every SHARED field (pool_uuid, gen, roots,
  * roster, etc.); this function overwrites only the per-device fields
- * before writing each device's UB. */
+ * before writing each device's UB. `every`: STM_OK needs every live
+ * device, not a quorum (a fresh pool's first commit). */
 static stm_status write_ub_to_all_devices(stm_sync *s,
                                             const stm_uberblock *prototype_ub,
-                                            uint32_t slot)
+                                            uint32_t slot, bool every)
 {
     size_t n = stm_pool_device_count(s->pool);
     size_t confirmed = 0;
@@ -1793,7 +1794,8 @@ static stm_status write_ub_to_all_devices(stm_sync *s,
         return STM_ERANGE;
     }
 
-    size_t quorum = sync_quorum_n(s);
+    size_t quorum = every ? stm_pool_live_device_count(s->pool)
+                          : sync_quorum_n(s);
     if (confirmed >= quorum) return STM_OK;
 
     /* R14 P3-5: fewer than quorum confirmed, no device written failed
@@ -1906,6 +1908,52 @@ static stm_status sync_write_ub_one(stm_sync *s, stm_bdev *d, uint16_t i,
     }
     ub.ub_device_id = stm_store_le16(i);
     return stm_sb_ub_write_copies(d, slot, &ub);
+}
+
+/* Whether the devices a change commit can write reach both quorums its
+ * writes need (sync_write_change): the old roster's for the reservation
+ * (the device a remove leaves among them, through leaver_bdev), the new
+ * roster's for the final. Short of either, the commit could only fail,
+ * and having written, wedge: it refuses STM_EQUORUM first. So a pool
+ * short of its quorum takes no roster change (a two-device pool with one
+ * device FAULTED can neither add a device nor remove that one, the
+ * reservation needing both of the old roster's): rejoin it. */
+static bool sync_change_reachable(const stm_sync *s, const sync_change *ch)
+{
+    size_t n = stm_pool_device_count(s->pool);
+    size_t w_old = 0, w_new = 0;
+    for (size_t i = 0; i < n; i++) {
+        const stm_pool_device *di = stm_pool_device_info(s->pool, (uint16_t)i);
+        if (!di || di->state == STM_DEV_STATE_REMOVED || !di->bdev ||
+            di->state == STM_DEV_STATE_FAULTED)
+            continue;
+        w_new++;
+        if (i != ch->slot) w_old++;
+    }
+    if (ch->kind == SYNC_CHANGE_REMOVE && s->leaver_bdev &&
+        s->leaver_slot == ch->slot)
+        w_old++;
+    return w_old >= ch->old_live / 2u + 1u && w_new >= ch->new_live / 2u + 1u;
+}
+
+/* A fresh pool's first commit reaches every live device (roster.tla's
+ * Init: every device holds the first uberblock). A member it missed would
+ * stay blank while the others commit, and a blank device carries no
+ * uuid: no scan can place it, so its slot counts an unknown vote that
+ * can refuse every open (review round 1 F1: the newest gen on one device,
+ * the next below on another, the third blank, and the scan, the plain
+ * open and the read-only open all refused). A live slot the commit cannot
+ * write refuses it before any write. */
+static bool sync_fresh_short(const stm_sync *s)
+{
+    size_t n = stm_pool_device_count(s->pool);
+    for (size_t i = 0; i < n; i++) {
+        const stm_pool_device *di = stm_pool_device_info(s->pool, (uint16_t)i);
+        if (di && di->state != STM_DEV_STATE_REMOVED &&
+            (!di->bdev || di->state == STM_DEV_STATE_FAULTED))
+            return true;
+    }
+    return false;
 }
 
 /* A roster change's commit writes (specs/roster.tla, vote 164). The
@@ -3948,7 +3996,8 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
                          /*merkle_root=*/       ub.ub_merkle_root,
                          &astats_claim);
         uint32_t slot = stm_sb_ring_slot_for_gen(auth_gen + 1);
-        stm_status cw = write_ub_to_all_devices(s2, &claim_prototype, slot);
+        stm_status cw = write_ub_to_all_devices(s2, &claim_prototype, slot,
+                                                false);
         if (cw == STM_OK) {
             s2->auth_gen       = auth_gen + 1;
             s2->current_gen    = auth_gen + 3;
@@ -4121,6 +4170,11 @@ stm_status stm_sync_commit(stm_sync *s)
      * reservation under the slots it was tried under or wedges (below). */
     sync_change ch;
     memset(&ch, 0, sizeof ch);
+    if (is_fresh && sync_fresh_short(s)) {
+        pthread_mutex_unlock(&s->lock);
+        stm_pool_unlock_shared(s->pool);
+        return STM_EIO;
+    }
     if (!is_fresh && !sync_retry_pending(s)) {
         stm_status chs = sync_change_of(s, &ch);
         if (chs == STM_OK && ch.kind == SYNC_CHANGE_ADD) {
@@ -4128,6 +4182,9 @@ stm_status stm_sync_commit(stm_sync *s)
             if (!ad || !ad->bdev || ad->state == STM_DEV_STATE_FAULTED)
                 chs = STM_EIO;
         }
+        if (chs == STM_OK && ch.kind != SYNC_CHANGE_NONE &&
+            !sync_change_reachable(s, &ch))
+            chs = STM_EQUORUM;
         if (chs != STM_OK) {
             pthread_mutex_unlock(&s->lock);
             stm_pool_unlock_shared(s->pool);
@@ -4586,7 +4643,7 @@ stm_status stm_sync_commit(stm_sync *s)
         change_written = ch.kind != SYNC_CHANGE_NONE;
         stm_status rw = change_written
             ? sync_write_change(s, &ch, false, &res_prototype, res_slot)
-            : write_ub_to_all_devices(s, &res_prototype, res_slot);
+            : write_ub_to_all_devices(s, &res_prototype, res_slot, false);
         if (rw != STM_OK) {
             (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
             { out_rc = rw; goto out_cancel; }
@@ -4655,7 +4712,7 @@ stm_status stm_sync_commit(stm_sync *s)
     uint32_t fin_slot  = stm_sb_ring_slot_for_gen(target_gen);
     stm_status fw = ch.kind != SYNC_CHANGE_NONE
         ? sync_write_change(s, &ch, true, &fin_prototype, fin_slot)
-        : write_ub_to_all_devices(s, &fin_prototype, fin_slot);
+        : write_ub_to_all_devices(s, &fin_prototype, fin_slot, is_fresh);
     if (fw != STM_OK) {
         (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
         { out_rc = fw; goto out_cancel; }
