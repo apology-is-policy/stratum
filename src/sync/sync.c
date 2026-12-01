@@ -2853,7 +2853,9 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                  * refuses it first, there and in the plain open's
                  * PlainChecks scan; each backs the other
                  * (a_device_whose_uberblocks_name_another_slot_is_refused
-                 * fails only without both). */
+                 * fails only without both). Over one live slot no scan
+                 * runs, and this check stands alone
+                 * (one_live_device_whose_uberblocks_name_another_slot_is_refused). */
                 free(scans);
                 return STM_ECORRUPT;
             }
@@ -4324,14 +4326,27 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
      * A dead open's slots turn FAULTED first (after the canonical
      * uberblock's roster was checked against the pool's), an evacuating
      * one included: the claim, and every write after it, skips them, and
-     * its quorum still counts them. */
-    for (size_t i = 1; dead && i < n; i++) {
-        if (!(dead & (UINT64_C(1) << i))) continue;
+     * its quorum still counts them. In memory alone: the roster the claim
+     * and each removal's commit record keeps their states from before
+     * until a removal records REMOVED (stm_pool_declare_dead_locked), so a
+     * cut claim records nothing a later pick could hold against a disk
+     * that comes back (review round 2 R2-F1). A replace in flight on this
+     * pool handle refuses first, whichever slot it claims: declaring its
+     * new slot tears its partial state down, and removing its evacuating
+     * old slot strands its claim (R2-F5). */
+    if (dead) {
+        stm_pool_device canon[STM_POOL_DEVICES_MAX];
+        memset(canon, 0, sizeof canon);
+        stm_status fs = stm_pool_roster_decode(ub.ub_roster, (uint16_t)n, canon);
         stm_pool_lock_exclusive(p);
-        uint16_t claim = stm_pool_replace_claim_locked(p);
-        stm_status fs = claim != STM_POOL_REPLACE_CLAIM_NONE && claim == i
-                        ? STM_EBUSY
-                        : stm_pool_declare_dead_locked(p, (uint16_t)i);
+        if (fs == STM_OK && stm_pool_replace_claim_locked(p) !=
+                                STM_POOL_REPLACE_CLAIM_NONE)
+            fs = STM_EBUSY;
+        for (size_t i = 1; fs == STM_OK && i < n; i++) {
+            if (dead & (UINT64_C(1) << i))
+                fs = stm_pool_declare_dead_locked(p, (uint16_t)i,
+                                                  canon[i].state);
+        }
         stm_pool_unlock_exclusive(p);
         if (fs != STM_OK) {
             stm_sync_close(s2);
@@ -4339,10 +4354,10 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         }
     }
     /* roster.tla DeadLevels: a gen above the one a quorum of the devices
-     * read reaches leans on unknown votes, and the declared ones stay
-     * unknown until the claim recording them is acknowledged (a crash
-     * before it, and the device may come back) while a placed device whose
-     * ring did not read is one never declared. Claimed straight above, a
+     * read reaches leans on unknown votes: a declared device may come
+     * back (nothing records the declaration before its removal), and a
+     * placed device whose ring did not read is one never declared.
+     * Claimed straight above, a
      * claim cut on one device left it two past every gen a quorum held
      * once such a vote read again, and every open refused (review round 1
      * F1; roster_dead_nolevel_buggy.cfg). So the content taken is written

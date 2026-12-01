@@ -1284,7 +1284,10 @@ static stm_status format_wipe_labels(stm_bdev *d, uint64_t device_bytes)
         if (s != STM_OK) { free(zeros); return s; }
     }
     free(zeros);
-    return STM_OK;
+    /* Durable before the bootstrap overwrites the old pool's trees: a
+     * crash with the bootstrap on media and the wipe not would leave the
+     * old uberblocks naming trees that are gone. */
+    return stm_bdev_fsync(d);
 }
 
 stm_status stm_fs_format(const char *path, stm_fs_format_opts *opts)

@@ -1872,22 +1872,48 @@ STM_TEST(pool_dead_slots_declared_and_removed_beside_an_evacuation) {
     STM_ASSERT_OK(stm_pool_begin_evacuation(p, 3, 1));
 
     stm_pool_lock_exclusive(p);
-    STM_ASSERT_ERR(stm_pool_declare_dead_locked(p, 0), STM_ENOTSUPPORTED);
+    STM_ASSERT_ERR(stm_pool_declare_dead_locked(p, 0, STM_DEV_STATE_ONLINE), STM_ENOTSUPPORTED);
     STM_ASSERT_ERR(stm_pool_remove_dead_locked(p, 2, 1), STM_EINVAL);
-    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 2));
-    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 2));
+    STM_ASSERT_ERR(stm_pool_declare_dead_locked(p, 2, STM_DEV_STATE_REMOVED),
+                   STM_EINVAL);
+    uint64_t h0 = stm_pool_roster_hash(p);
+    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 2, STM_DEV_STATE_ONLINE));
+    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 2, STM_DEV_STATE_ONLINE));
     STM_ASSERT_EQ((int)stm_pool_device_info(p, 2)->state,
                   (int)STM_DEV_STATE_FAULTED);
+    /* The declaration is in memory alone: the roster a commit records,
+     * and its hash, keep slot 2 ONLINE (review round 2 R2-F1), and the
+     * declared slot is only ever removed. */
+    uint8_t enc[STM_POOL_ROSTER_BYTES];
+    stm_pool_device decd[STM_POOL_DEVICES_MAX];
+    stm_pool_roster_encode(p, enc);
+    STM_ASSERT_OK(stm_pool_roster_decode(enc, (uint16_t)stm_pool_device_count(p), decd));
+    STM_ASSERT_EQ((int)decd[2].state, (int)STM_DEV_STATE_ONLINE);
+    STM_ASSERT_EQ((int)decd[3].state, (int)STM_DEV_STATE_EVACUATING);
+    STM_ASSERT_EQ(stm_pool_roster_hash(p), h0);
+    STM_ASSERT_EQ(stm_pool_roster_hash_of_bytes(enc), h0);
+    STM_ASSERT_ERR(stm_pool_rejoin_device_locked(p, 2), STM_EINVAL);
+    STM_ASSERT_ERR(stm_pool_begin_evacuation_locked(p, 2, 1), STM_EINVAL);
     STM_ASSERT_ERR(stm_pool_remove_dead_locked(p, 2, 3), STM_EINVAL);
     STM_ASSERT_OK(stm_pool_remove_dead_locked(p, 2, 2));
     STM_ASSERT_EQ((int)stm_pool_device_info(p, 2)->state,
                   (int)STM_DEV_STATE_REMOVED);
     STM_ASSERT(stm_pool_device_bdev(p, 2) == NULL);
-    STM_ASSERT_ERR(stm_pool_declare_dead_locked(p, 2), STM_EINVAL);
-    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 3));
+    stm_pool_roster_encode(p, enc);
+    STM_ASSERT_OK(stm_pool_roster_decode(enc, (uint16_t)stm_pool_device_count(p), decd));
+    STM_ASSERT_EQ((int)decd[2].state, (int)STM_DEV_STATE_REMOVED);
+    STM_ASSERT_ERR(stm_pool_declare_dead_locked(p, 2, STM_DEV_STATE_ONLINE), STM_EINVAL);
+    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 3, STM_DEV_STATE_EVACUATING));
     STM_ASSERT_EQ((int)stm_pool_device_info(p, 3)->state,
                   (int)STM_DEV_STATE_FAULTED);
     STM_ASSERT_OK(stm_pool_remove_dead_locked(p, 3, 1));
+    /* A declared slot removed the ordinary way leaves the overlay too. */
+    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 1, STM_DEV_STATE_ONLINE));
+    STM_ASSERT_OK(stm_pool_remove_device_locked(p, 1, 0));
+    stm_pool_roster_encode(p, enc);
+    STM_ASSERT_OK(stm_pool_roster_decode(enc, (uint16_t)stm_pool_device_count(p),
+                                         decd));
+    STM_ASSERT_EQ((int)decd[1].state, (int)STM_DEV_STATE_REMOVED);
     stm_pool_unlock_exclusive(p);
 
     stm_pool_close(p);

@@ -9423,9 +9423,9 @@ static void level_fixture(const char *tag, size_t nd, stm_bdev *b[])
 /* Review round 1 F1, roster.tla DeadLevels: a dead open whose pick takes a
  * gen above the one a quorum of the devices read reaches (4, on the vote
  * of the slot it declares) first writes that content at its own gen to
- * the live devices until a quorum holds it, and claims only then. The
- * declaration is durable only once that claim is acknowledged, so a
- * claim cut on device 0 alone, written straight above, left device 0 two
+ * the live devices until a quorum holds it, and claims only then. A
+ * declared device may come back (nothing records the declaration before
+ * its removal), so a claim cut on device 0 alone, written straight above, left device 0 two
  * past every gen a quorum held when the declared device came back, and
  * every open refused STM_EIO. Three devices, slot 2 missing; device 1's
  * writes failing (a power cut after device 0's): the dead open answers
@@ -9833,6 +9833,165 @@ STM_TEST(sync_multi_scan_roster_passes_over_uberblocks_without_an_identity) {
     STM_ASSERT_EQ(auth, 3u);
     STM_ASSERT_EQ(po.device_count, 3u);
     v5_close(4, b);
+}
+
+/* Review round 2 R2-F1: the declaration lives in the dead open's memory
+ * alone. A claim recording the declared slot FAULTED, cut on one device,
+ * was adopted by a later pick: the disk, back as itself, was presented
+ * FAULTED, never written, and with another device lost no open could
+ * level onto it (STM_EQUORUM) or hand it in ONLINE (STM_ECORRUPT), though
+ * two devices of three were present. Three devices, gen 4 on device 0
+ * alone; slot 2 missing, the dead open of {2} levels gen 4 onto devices 0
+ * and 1 and its claim at 5 lands on device 0 alone (device 1's gen-5
+ * writes failing). Device 2 back, device 1 lost: the scan over {0, 2}
+ * answers the cut claim with slot 2 ONLINE, and the dead open of {1} on
+ * that answer levels onto device 2, removes slot 1 and commits. Control,
+ * one variable away: no earlier dead open (the scan answers gen 4). */
+STM_TEST(sync_multi_a_cut_dead_claim_leaves_the_declared_disk_itself) {
+    for (int cut = 1; cut >= 0; cut--) {
+        char tag[32];
+        snprintf(tag, sizeof tag, "cutdecl%d", cut);
+        stm_bdev *b[3] = {0};
+        level_fixture(tag, 3, b);
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = NULL;
+        stm_pool_open_opts o;
+        if (cut) {
+            optsn(&o, b, 3);
+            o.devices[2].bdev = NULL;
+            o.devices[2].state = STM_DEV_STATE_FAULTED;
+            gens_obs_ctx gc = { 5, 5, b[1] };
+            stm_bdev_io_observer go = { gens_obs, &gc };
+            stm_bdev_set_io_observer_for_test(b[1], &go);
+            reopen_pool(&o, &p, &a);
+            stm_status st = stm_sync_open_dead(p, a, make_wk(), NULL, NULL,
+                                               UINT64_C(1) << 2, 1, NULL, &s);
+            stm_bdev_set_io_observer_for_test(b[1], NULL);
+            STM_ASSERT_ERR(st, STM_EQUORUM);
+            STM_ASSERT(holds_gen(b[0], 5));
+            STM_ASSERT(!holds_gen(b[1], 5));
+            drop_alloc(&a);
+            drop_pool(&p);
+        }
+        stm_bdev *h[2] = { b[0], b[2] };
+        stm_pool_open_opts po;
+        uint64_t auth = 0;
+        stm_status sc = stm_sync_scan_roster(h, 2, NULL, &po, &auth);
+        stm_test_info("[%s] scan over {0,2}: %d auth %llu; slot 2 state %d",
+                      tag, (int)sc, (unsigned long long)auth,
+                      (int)po.devices[2].state);
+        STM_ASSERT_OK(sc);
+        STM_ASSERT_EQ(auth, cut ? 5u : 4u);
+        STM_ASSERT_EQ((int)po.devices[2].state, (int)STM_DEV_STATE_ONLINE);
+        STM_ASSERT(po.devices[2].bdev == b[2]);
+        reopen_pool(&po, &p, &a);
+        stm_status st = stm_sync_open_dead(p, a, make_wk(), NULL, NULL,
+                                           UINT64_C(1) << 1, 1, NULL, &s);
+        stm_test_info("[%s] dead open {1}: %d", tag, (int)st);
+        STM_ASSERT_OK(st);
+        STM_ASSERT_EQ((int)stm_pool_device_info(p, 1)->state,
+                      (int)STM_DEV_STATE_REMOVED);
+        STM_ASSERT_EQ((int)stm_pool_device_info(p, 2)->state,
+                      (int)STM_DEV_STATE_ONLINE);
+        STM_ASSERT(holds_gen(b[2], auth));
+        uint64_t dp = 0;
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+        STM_ASSERT_OK(stm_sync_commit(s));
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        v5_close(3, b);
+    }
+}
+
+/* A replace in flight on the pool handle holds a claim the dead open
+ * cannot see past: declaring the replace's new slot would tear its
+ * partial state down, and removing its old (evacuating) slot strands the
+ * claim, since the replace's retry then refuses before releasing it
+ * (review round 2 R2-F4, R2-F5). Any claim refuses STM_EBUSY before a
+ * write: on the slot declared, and on another slot; the claim cleared, the
+ * same dead open removes the slot. */
+STM_TEST(sync_multi_a_dead_open_refuses_beside_a_replace_in_flight) {
+    stm_bdev *b[3] = {0};
+    level_fixture("deadrepl", 3, b);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = NULL;
+    stm_pool_open_opts o;
+    for (uint16_t claim = 2; claim >= 1; claim--) {
+        optsn(&o, b, 3);
+        o.devices[2].bdev = NULL;
+        o.devices[2].state = STM_DEV_STATE_FAULTED;
+        reopen_pool(&o, &p, &a);
+        STM_ASSERT_OK(stm_pool_set_replace_claim(p, claim));
+        uint64_t w0 = v5_writes(2, b);
+        stm_status st = stm_sync_open_dead(p, a, make_wk(), NULL, NULL,
+                                           UINT64_C(1) << 2, 1, NULL, &s);
+        stm_test_info("[deadrepl] claim on %u: %d, writes %llu",
+                      (unsigned)claim, (int)st,
+                      (unsigned long long)(v5_writes(2, b) - w0));
+        STM_ASSERT_ERR(st, STM_EBUSY);
+        STM_ASSERT_EQ(v5_writes(2, b) - w0, 0u);
+        drop_alloc(&a);
+        drop_pool(&p);
+    }
+    optsn(&o, b, 3);
+    o.devices[2].bdev = NULL;
+    o.devices[2].state = STM_DEV_STATE_FAULTED;
+    reopen_pool(&o, &p, &a);
+    STM_ASSERT_OK(stm_sync_open_dead(p, a, make_wk(), NULL, NULL,
+                                     UINT64_C(1) << 2, 1, NULL, &s));
+    STM_ASSERT_EQ((int)stm_pool_device_info(p, 2)->state,
+                  (int)STM_DEV_STATE_REMOVED);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    v5_close(3, b);
+}
+
+/* Vote 165 with one live slot (review round 2 R2-F4): the open runs no
+ * scan check over a single handle, so the pick's own identity-versus-
+ * uberblock check is the only guard. Two devices, device 1 removed; device
+ * 0 keeps its identity and takes device 1's ring: the open refuses
+ * STM_ECORRUPT, writing nothing. Control, one variable away: device 0's
+ * own ring, and the open claims. */
+STM_TEST(sync_multi_one_live_device_whose_uberblocks_name_another_slot_is_refused) {
+    for (int copy = 0; copy < 2; copy++) {
+        char tag[32];
+        snprintf(tag, sizeof tag, "otherslot1h%d", copy);
+        stm_bdev *b[2] = {0};
+        v5_open(tag, 2, b);
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = v5_sync(2, b, &p, &a);                       /* 1 */
+        STM_ASSERT_OK(stm_sync_remove_device(s, 1, 0));
+        STM_ASSERT_OK(stm_sync_commit(s));
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        stm_bdev *h[1] = { b[0] };
+        stm_pool_open_opts po;
+        uint64_t auth = 0;
+        STM_ASSERT_OK(stm_sync_scan_roster(h, 1, NULL, &po, &auth));
+        STM_ASSERT_EQ((int)po.devices[1].state, (int)STM_DEV_STATE_REMOVED);
+        if (copy) copy_ring(b[1], b[0]);
+        reopen_pool(&po, &p, &a);
+        uint64_t w0 = v5_writes(1, b);
+        stm_status st = stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
+        stm_test_info("[%s] auth %llu, open %d", tag,
+                      (unsigned long long)auth, (int)st);
+        if (copy) {
+            STM_ASSERT_ERR(st, STM_ECORRUPT);
+            STM_ASSERT_EQ(v5_writes(1, b) - w0, 0u);
+        } else {
+            STM_ASSERT_OK(st);
+            drop_sync(&s);
+        }
+        drop_alloc(&a);
+        drop_pool(&p);
+        v5_close(2, b);
+    }
 }
 
 STM_TEST_MAIN("sync_multi")

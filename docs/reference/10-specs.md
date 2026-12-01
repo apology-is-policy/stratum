@@ -462,11 +462,20 @@ open that declares devices of X it cannot read dead, any of the unknown
 votes (the code: every missing slot, while a placed device whose ring
 cannot be read stays an undeclared unknown vote). The pick still counts
 them unknown votes (`DeadCounted`), so it answers what the plain open
-would. They stay FAULTED in memory (`s_dead`), never written, and become
-dead for good only once the claim that records them is acknowledged
-(`CheckClaim`); a crash before it loses the declaration and the devices
-may come back (`Rejoin`; the contract: once dead, a disk comes back only
-as a new device, added after its remove). A gen above VQG leans on
+would. They stay FAULTED in the session's memory (`s_dead`), never
+written and not reattached while it lasts. No claim or commit records the
+declaration: a crash loses it, and a declared device may come back as
+itself (`Rejoin`) until its remove's final drops it; the contract: once
+removed, a disk comes back only as a new device. Review round 2 R2-F1
+found the code recording it: the claim's roster carried the slot
+FAULTED, a claim cut on one device was adopted by a later pick, and the
+disk, back, was never written again, so with another device lost no open
+could level onto it. The model had no roster states and could not see
+it; its declaration was durable at the claim's acknowledgement, which
+also kept a declared device from coming back after a crash. Both now
+follow the code's fix (the pool encodes a declared slot's recorded state
+until its removal, `stm_pool_declare_dead_locked`), and `dead` is a
+history of acknowledged declarations. A gen above VQG leans on
 unknown votes that may so come back, so the dead open first makes it
 visible (`DeadLevels`: `LevelAs`, `WriteLevel`, `CheckLevel`), writing
 the content it took at its gen to its roster's devices until a quorum
@@ -478,9 +487,9 @@ open refused (`roster_dead_nolevel_buggy` fails `ScanNotStuck` in 9
 states, the reviewer's probe). `roster_dead5.cfg` takes five devices
 and two faults, one declared and one an undeclared unknown vote.
 Each dead device is then removed, one roster change per commit, and
-while a dead device is in the session's roster the session changes
-nothing else (`DeadPending`: no add, no commit, a remove only of a dead
-device). The model found that rule too: a session that removed a live
+while a declared device is in the session's roster and still missing
+the session changes nothing else (`DeadPending`: no add, no commit, a
+remove only of such a device). The model found that rule too: a session that removed a live
 device first left a roster still holding the dead one, whose final on
 one survivor could have been acknowledged with the dead vote and could
 never be read by its own roster's quorum (`roster_dead` and
@@ -531,6 +540,15 @@ and without the joint ack `roster_q1ack_buggy`),
 `OwnRoster` (`roster_dead_ownx_buggy`), `DeadCounted`
 (`roster_dead_uncounted_buggy`) and `DeadLevels`
 (`roster_dead_nolevel_buggy`).
+`ScanReadsAll` (review round 1 F5): TRUE, the design, the scan's pick
+of a roster X counts every placed handle toward a content's own roster;
+FALSE, the code's count, a device of the content's roster outside X is an
+unknown vote (`H \cap X` in `MayAck`), which over-counts possibility. The
+`roster_*_cc.cfg` configurations run the code's count over the design
+cfgs' bounds; any violation would be a commit the code's scan loses.
+`roster_1p1_cc` (1436 states), `roster_2p1_cc` (19304), `roster_rm4_cc`
+(965579, depth 26) and `roster_rm_cc` (2044816) pass; the rest are in
+the results table when run.
 `JointAck` is refuted by no run with one device per change and is kept
 (vote 164). The Poison "acknamed" rule's handle condition matters only
 with five devices or more (`roster_ack_buggy` holds at three), argued by

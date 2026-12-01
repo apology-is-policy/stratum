@@ -537,14 +537,20 @@ STM_MUST_USE
 stm_status stm_pool_rejoin_device_locked(stm_pool *p, uint16_t device_id);
 
 /* The dead open's (stm_sync_open_dead) transitions. Declare: any live
- * state -> FAULTED (an evacuation in flight abandoned); STM_OK on a slot
- * already FAULTED; STM_EINVAL on a REMOVED one. Remove: FAULTED ->
+ * state -> FAULTED (an evacuation in flight abandoned) in memory alone:
+ * the roster this pool encodes and hashes (every claim and commit) shows
+ * `recorded`, the slot's state in the roster the open read (a missing
+ * slot is handed in FAULTED whatever that roster says), until a remove
+ * records it REMOVED, and the slot refuses begin_evacuation and rejoin
+ * (STM_EINVAL); STM_OK on a slot already declared; STM_EINVAL on a
+ * REMOVED one or a `recorded` REMOVED or UNSET. Remove: FAULTED ->
  * REMOVED, allowed beside an EVACUATING slot, which counts as leaving:
  * STM_EINVAL unless the slots neither REMOVED nor EVACUATING left keep
  * redundancy_floor. Both: STM_ENOTSUPPORTED for device 0, STM_EROFS on a
  * read-only pool. */
 STM_MUST_USE
-stm_status stm_pool_declare_dead_locked(stm_pool *p, uint16_t device_id);
+stm_status stm_pool_declare_dead_locked(stm_pool *p, uint16_t device_id,
+                                        stm_device_state recorded);
 
 STM_MUST_USE
 stm_status stm_pool_remove_dead_locked(stm_pool *p, uint16_t device_id,

@@ -210,15 +210,18 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  *     this open cannot read (roster.tla OwnRoster) -- and VQG when none
  *     could. Only a device's newest gen and the one below it can be taken
  *     above VQG (a device more than one gen past the gen taken refuses,
- *     below). Fewer devices read than a quorum: STM_EQUORUM;
+ *     below). Fewer devices read than a quorum: STM_EQUORUM, but none
+ *     read holding an uberblock: STM_EIO when the unknown votes outnumber
+ *     the blank disks, STM_ENOENT otherwise;
  *   - the content: the one held at that gen that could have been
  *     acknowledged, counted as above (its holders: each device whose
  *     newest is that gen, and each other whose ring slot of it decodes as
  *     it; the devices whose slot of it has a copy torn or unreadable and
  *     none of it count as high as any); refuses STM_EIO, writing nothing,
- *     when two could have been; with none (at VQG only), the content most
- *     devices hold, the lowest device index on a tie (quorum.tla
- *     RingPick, MountNotStuck); refuses STM_EBADVERSION when a slot it
+ *     when two could have been; with none (at VQG only), the largest
+ *     group carrying the pool's own roster, else the largest, the lowest
+ *     device index on a tie (roster.tla PreferOwn; quorum.tla RingPick,
+ *     MountNotStuck); refuses STM_EBADVERSION when a slot it
  *     reads holds a newer build's uberblock;
  *   - refuses STM_EIO, writing nothing, when a device's newest is more
  *     than one gen past the gen it takes: no write puts a device there
@@ -368,18 +371,18 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
  * pick takes is above VQG (leaning on the dead slots' votes, or on a placed
  * device whose ring did not read), the open first writes the content it
  * took, at its own gen, to the devices it writes until a quorum holds it,
- * and claims only then (roster.tla DeadLevels): the declaration is durable
- * only once the claim recording it is acknowledged, and a claim written
- * straight above, cut on one device, left that device two gens past every
- * gen a quorum held once a vote it leaned on read again, and every open
- * refused. An EVACUATING slot may be declared (its evacuation abandoned),
- * and a dead slot's removal goes on beside another slot's evacuation,
- * which counts as leaving against the floor. Once the claim is
- * acknowledged (its roster carries the dead slots FAULTED) a disk declared
- * dead never rejoins this pool; it comes back only as a new device
- * (stm_sync_add_device) after its removal. A dead open that fails before
- * that leaves nothing durable of the declaration: the disk may come back
- * as itself.
+ * and claims only then (roster.tla DeadLevels): a declared device may
+ * come back, and a claim written straight above, cut on one device, left
+ * that device two gens past every gen a quorum held once a vote it leaned
+ * on read again, and every open refused. An EVACUATING slot may be
+ * declared (its evacuation abandoned), and a dead slot's removal goes on
+ * beside another slot's evacuation, which counts as leaving against the
+ * floor. The declaration lives in the session's memory alone: the claim
+ * and every commit before a slot's removal record the roster as read, so
+ * until the removal's commit records the slot REMOVED, a dead open that
+ * fails or crashes leaves nothing durable of it and the disk may come
+ * back as itself. Once REMOVED, a disk declared dead comes back only as a
+ * new device (stm_sync_add_device).
  *
  * Returns as stm_sync_open_ex, and:
  *   STM_EINVAL         dead == 0; a bit past the roster; a slot REMOVED;
@@ -392,7 +395,9 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
  *   STM_EROFS          a missing slot not in `dead`; a device the open
  *                      writes (neither declared nor FAULTED) opened
  *                      read-only.
- *   STM_EBUSY          a dead slot a replace in flight claims.
+ *   STM_EBUSY          a replace in flight on this pool handle (any slot
+ *                      claimed): resume it, or close the pool and open
+ *                      it again. Before any write.
  *   STM_EQUORUM        the devices left cannot reach a quorum of the
  *                      roster with the dead slots in it (the leveling,
  *                      the claim), or of the roster without one (its

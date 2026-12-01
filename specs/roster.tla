@@ -30,7 +30,7 @@
 (* An add of R to R' = R \cup A: the reservation (AddOldRes: carrying R,  *)
 (* to R's devices; else carrying R', to R''s), then the final carrying R' *)
 (* (FinalNewFirst: to every added device before any other). A remove of   *)
-(* R to R' = R \ {d}: (RemoveLikeAdd FALSE, the code today) reservation   *)
+(* R to R' = R \ {d}: (RemoveLikeAdd FALSE, the code before) reservation  *)
 (* and final carry R' and go to R''s devices, each acknowledged at R''s  *)
 (* quorum; (TRUE) the reservation carries R and goes to R's devices, the  *)
 (* final carries R' and goes to R's devices too (LeaverLast: to d only   *)
@@ -49,7 +49,7 @@
 (*   PreferOwn     when nothing at the pick's gen could have been         *)
 (*                 acknowledged, the pick takes the largest group         *)
 (*                 carrying its own roster if there is one; FALSE: the    *)
-(*                 largest group whatever it carries (the code today).    *)
+(*                 largest group whatever it carries (the code before).   *)
 (*   AddMany       FALSE: an add commit adds one device; TRUE: every New  *)
 (*                 device at once.                                        *)
 (*   NewestFirst   the scan answers its newest accepted roster (vote 163  *)
@@ -108,14 +108,17 @@
 (*   MaxDead       (vote 163 Q1, (ap)) devices a dead open may declare.   *)
 (*                 A dead open names devices of its roster it cannot read *)
 (*                 (any of its unknown votes); the pick still counts them *)
-(*                 unknown votes and the session is writable. They are    *)
-(*                 never written again and, once the claim recording them *)
-(*                 is acknowledged, never rejoin (contract: a disk        *)
-(*                 declared dead is reused only as a new device, added    *)
-(*                 after its remove); a crash before that loses the       *)
-(*                 declaration. A remove of each is the way back, and     *)
-(*                 until they are removed the session does nothing else   *)
-(*                 (DeadPending).                                         *)
+(*                 unknown votes and the session is writable. The session *)
+(*                 never writes them, and they do not rejoin while it     *)
+(*                 lasts. The declaration lives in its memory alone: its  *)
+(*                 claim and commits carry the roster as read, so after a *)
+(*                 crash a declared device may come back as itself until  *)
+(*                 its remove's final drops it (review round 2 R2-F1: a   *)
+(*                 cut claim that recorded the slot FAULTED was adopted   *)
+(*                 by a later pick, and the device, back, was never       *)
+(*                 written again). A remove of each is the way back, and  *)
+(*                 while one is in the roster and still missing the       *)
+(*                 session does nothing else (DeadPending).               *)
 (*   DeadCounted   the dead open counts the dead devices unknown votes.   *)
 (*                 FALSE: the survivors alone decide, a smaller quorum    *)
 (*                 and no scan check (roster_dead_uncounted_buggy fails   *)
@@ -196,10 +199,10 @@ VARIABLES
     pub_g, pub_c,   \* the last acknowledged final or claim
     damaged,        \* trees an acknowledged claim or final freed
     faulted, faults,
-    dead,           \* devices a dead open declared, once its claim recorded
-                    \* them FAULTED: faulted for good
-    s_dead,         \* the session's declaration its claim has not recorded:
-                    \* lost with a crash
+    dead,           \* devices a dead open declared whose claim was
+                    \* acknowledged (a history: they may come back)
+    s_dead,         \* the live session's declaration: never written, no
+                    \* rejoin while it lasts; lost with a crash
     ident,          \* [Dev -> BOOLEAN]: the device holds its identity record
     swaps,          \* Swaps taken
     quiet,          \* the last crash came with no write in flight
@@ -385,11 +388,13 @@ Change(R2, rres) ==
     /\ phase' = "Res"
 
 \* Vote 163 Q1 ("RW after"): while a device declared dead is in the
-\* session's roster, the session removes dead devices and nothing else.
+\* session's roster and still missing, the session removes such devices
+\* and nothing else (the code: a missing slot keeps the plain open
+\* read-only, and a dead open removes before it returns).
 \* Removing a live one first left a roster that holds the dead device: its
 \* final, on one survivor, could have been acknowledged with the dead vote
 \* and could never be read by its own roster's quorum (DeadNotStuck).
-DeadPending == dead \cap s_roster # {}
+DeadPending == dead \cap faulted \cap s_roster # {}
 
 BeginAdd(d) ==
     /\ phase = "Idle" /\ adds < MaxAdds /\ s_auth + 2 <= MaxGen
@@ -408,7 +413,7 @@ BeginAdd(d) ==
 BeginRemove(d) ==
     /\ phase = "Idle" /\ removes < MaxRemoves /\ s_auth + 2 <= MaxGen
     /\ d \in s_roster /\ Cardinality(s_roster) >= 2
-    /\ DeadPending => d \in dead
+    /\ DeadPending => d \in dead \cap faulted
     /\ Change(s_roster \ {d},
               IF RemoveLikeAdd THEN s_roster ELSE s_roster \ {d})
     /\ removes' = removes + 1
@@ -543,10 +548,10 @@ LevelAs(X, a, c) ==
 \* dead (MaxDead): any of the unknown votes (the code: every missing slot,
 \* while a placed device whose ring cannot be read stays an undeclared
 \* unknown vote). The pick counts them unknown votes (DeadCounted), so it
-\* answers what the plain open would. They stay FAULTED in memory (never
-\* written) and become dead for good only once the claim that records
-\* them is acknowledged (CheckClaim); a crash before that loses the
-\* declaration, and the devices may come back (Rejoin). A gen above VQG
+\* answers what the plain open would. They stay FAULTED in the session's
+\* memory (never written, no Rejoin while s_dead holds them); no claim or
+\* commit records the declaration, so a crash loses it and the devices
+\* may come back (Rejoin) until a remove's final drops them. A gen above VQG
 \* leans on unknown votes, which may then come back: the dead open first
 \* makes it visible (DeadLevels), writing the content it took at that gen
 \* to its roster's devices until a quorum holds it, and claims after.
@@ -605,10 +610,10 @@ CheckClaim ==
     /\ pub_g' = s_gen /\ pub_c' = s_c
     /\ damaged' = damaged \cup ((1..(next_t - 1)) \ {s_tree})
     /\ s_auth' = s_gen /\ phase' = "Idle"
-    /\ dead' = dead \cup s_dead /\ s_dead' = {}
+    /\ dead' = dead \cup s_dead
     /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_next,
                    s_tree, s_gen, s_c, s_fc, added, adds, removes, opens,
-                   commits, faulted, faults, ident, swaps, quiet, bad_lost, bad_damaged>>
+                   commits, faulted, faults, s_dead, ident, swaps, quiet, bad_lost, bad_damaged>>
 
 \* A commit with no roster change: reservation then final, each under the
 \* session's roster to its devices, each at its quorum.
@@ -663,7 +668,7 @@ Fault(d) ==
                    ident, swaps, quiet, bad_lost, bad_damaged>>
 
 Rejoin(d) ==
-    /\ d \in faulted \ (dead \cup s_dead) /\ faulted' = faulted \ {d}
+    /\ d \in faulted \ s_dead /\ faulted' = faulted \ {d}
     /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, phase, s_roster,
                    s_next, s_auth, s_tree, s_gen, s_c, s_fc, added, adds,
                    removes, opens, commits, pub_g, pub_c, damaged, faults, dead, s_dead, ident, swaps,
@@ -698,7 +703,7 @@ TypeOK ==
     /\ ring \in [Dev -> [1..MaxGen -> 0..MaxC]]
     /\ croster \in [1..MaxC -> SUBSET Dev]
     /\ phase \in Phase /\ s_roster \in SUBSET Dev /\ s_roster # {}
-    /\ faulted \subseteq Dev /\ dead \subseteq faulted /\ s_dead \subseteq faulted
+    /\ faulted \subseteq Dev /\ dead \subseteq Dev /\ s_dead \subseteq faulted
     /\ ident \in [Dev -> BOOLEAN]
 
 \* No mount loses the last acknowledged final or claim: not below its gen,
