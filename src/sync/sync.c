@@ -1732,7 +1732,11 @@ static bool sync_stash_roster_kept(const stm_sync *s, const stm_uberblock *ub)
  * roster, etc.); this function overwrites only the per-device fields
  * before writing each device's UB. `need`: slots whose confirmation STM_OK
  * needs besides a quorum's (every live slot for a fresh pool's first
- * commit; for an open's claim, each member holding no uberblock). */
+ * commit; for an open's claim, each member holding no uberblock). They are
+ * written first, and one that fails stops the write before any other
+ * device takes the uberblock (as an add's final goes to the added device
+ * first): a claim that missed a member holding none lands on no device the
+ * scan places, so it cannot move the scan's answer (review round 2 F1). */
 static stm_status write_ub_to_all_devices(stm_sync *s,
                                             const stm_uberblock *prototype_ub,
                                             uint32_t slot, uint64_t need)
@@ -1746,42 +1750,47 @@ static stm_status write_ub_to_all_devices(stm_sync *s,
     uint16_t primary = 0;                /* the metadata primary */
     bool primary_short = false;
     (void)stm_alloc_get_device_id(s->alloc, &primary);
-    for (size_t i = 0; i < n; i++) {
-        stm_bdev *d = stm_pool_device_bdev(s->pool, (uint16_t)i);
-        if (!d) continue;
+    for (int pass = need ? 0 : 1; pass < 2; pass++) {
+        if (pass == 1 && (got & need) != need) break;
+        for (size_t i = 0; i < n; i++) {
+            bool needed = ((need >> i) & 1u) != 0;
+            if (needed != (pass == 0)) continue;
+            stm_bdev *d = stm_pool_device_bdev(s->pool, (uint16_t)i);
+            if (!d) continue;
 
-        /* R21 (P5-6 P1): skip FAULTED slots. A FAULTED bdev stays
-         * non-NULL (P5-4d-α preserves the pointer for rejoin), so the
-         * !d guard above misses it. Without this check, a single
-         * FAULTED device's stalled fsync or STM_EIO propagates and
-         * starves quorum. Skipping here composes with the alloc-commit
-         * loop skip above to give a clean "FAULTED is as-if REMOVED
-         * for write paths" semantic, aligned with mirror_read's
-         * P5-4d-α skip. */
-        const stm_pool_device *di = stm_pool_device_info(s->pool, (uint16_t)i);
-        if (di && di->state == STM_DEV_STATE_FAULTED) continue;
-        attempted++;
+            /* R21 (P5-6 P1): skip FAULTED slots. A FAULTED bdev stays
+             * non-NULL (P5-4d-α preserves the pointer for rejoin), so the
+             * !d guard above misses it. Without this check, a single
+             * FAULTED device's stalled fsync or STM_EIO propagates and
+             * starves quorum. Skipping here composes with the alloc-commit
+             * loop skip above to give a clean "FAULTED is as-if REMOVED
+             * for write paths" semantic, aligned with mirror_read's
+             * P5-4d-α skip. */
+            const stm_pool_device *di = stm_pool_device_info(s->pool, (uint16_t)i);
+            if (di && di->state == STM_DEV_STATE_FAULTED) continue;
+            attempted++;
 
-        /* Copy shared bytes, then overwrite per-device fields. */
-        stm_uberblock ub = *prototype_ub;
-        if (di) {
-            ub.ub_device_uuid[0] = stm_store_le64(di->uuid[0]);
-            ub.ub_device_uuid[1] = stm_store_le64(di->uuid[1]);
-            ub.ub_device_class   = (uint8_t)di->class_;
-            ub.ub_device_role    = (uint8_t)di->role;
-        }
-        ub.ub_device_id = stm_store_le16((uint16_t)i);
+            /* Copy shared bytes, then overwrite per-device fields. */
+            stm_uberblock ub = *prototype_ub;
+            if (di) {
+                ub.ub_device_uuid[0] = stm_store_le64(di->uuid[0]);
+                ub.ub_device_uuid[1] = stm_store_le64(di->uuid[1]);
+                ub.ub_device_class   = (uint8_t)di->class_;
+                ub.ub_device_role    = (uint8_t)di->role;
+            }
+            ub.ub_device_id = stm_store_le16((uint16_t)i);
 
-        stm_status sw = stm_sb_ub_write_copies(d, slot, &ub);
-        if (sw == STM_OK) {
-            confirmed++;
-            got |= UINT64_C(1) << i;
-        } else if (sw == STM_EROFS) {
-            /* RO mount: bdev refused the write. */
-            ro_skipped++;
-        } else {
-            last_hard_err = sw;
-            if (sw == STM_ERANGE && i == primary) primary_short = true;
+            stm_status sw = stm_sb_ub_write_copies(d, slot, &ub);
+            if (sw == STM_OK) {
+                confirmed++;
+                got |= UINT64_C(1) << i;
+            } else if (sw == STM_EROFS) {
+                /* RO mount: bdev refused the write. */
+                ro_skipped++;
+            } else {
+                last_hard_err = sw;
+                if (sw == STM_ERANGE && i == primary) primary_short = true;
+            }
         }
     }
 
@@ -1926,13 +1935,14 @@ static bool sync_change_reachable(const stm_sync *s, const sync_change *ch)
     for (size_t i = 0; i < n; i++) {
         const stm_pool_device *di = stm_pool_device_info(s->pool, (uint16_t)i);
         if (!di || di->state == STM_DEV_STATE_REMOVED || !di->bdev ||
-            di->state == STM_DEV_STATE_FAULTED)
+            di->state == STM_DEV_STATE_FAULTED ||
+            stm_bdev_is_read_only(di->bdev))
             continue;
         w_new++;
         if (i != ch->slot) w_old++;
     }
     if (ch->kind == SYNC_CHANGE_REMOVE && s->leaver_bdev &&
-        s->leaver_slot == ch->slot)
+        s->leaver_slot == ch->slot && !stm_bdev_is_read_only(s->leaver_bdev))
         w_old++;
     return w_old >= ch->old_live / 2u + 1u && w_new >= ch->new_live / 2u + 1u;
 }
@@ -3454,10 +3464,11 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
      * holding the first uberblock; review round 1 F1). The claim below
      * reaches each such member or the open refuses. One the claim cannot
      * write refuses here, before any write. */
-    if (writable) {
-        for (size_t i = 0; i < n; i++)
-            if ((blank >> i) & 1u && pick_state[i] == STM_DEV_STATE_FAULTED)
-                return STM_EIO;
+    for (size_t i = 0; i < n; i++) {
+        if (((blank >> i) & 1u) && pick_state[i] == STM_DEV_STATE_FAULTED) {
+            if (writable) return STM_EIO;
+            blank &= ~(UINT64_C(1) << i);
+        }
     }
 
     /* P5-1 UB validation (generalized): verify the canonical UB's
@@ -4735,6 +4746,18 @@ stm_status stm_sync_commit(stm_sync *s)
         if (ai) stm_bootstrap_commit_defer_finalize(stm_alloc_bootstrap(ai));
     }
 
+    /* A fresh pool's failed first commit may have left its final on a
+     * quorum (it needs every live device). Its retry writes the same final
+     * or none: one the state changed since would put a second content at
+     * gen 1 beside a member no scan can place yet, and a crash between
+     * could leave a pool every open refuses (review round 2 F2). Wedge;
+     * the reopen answers the first final and its claim reaches the rest. */
+    if (is_fresh && s->have_res_ub && s->res_ub_gen == 0 &&
+        memcmp(&fin_prototype, &s->res_ub, sizeof fin_prototype) != 0) {
+        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
+        sync_wedge_locked(s);
+        { out_rc = STM_EWEDGED; goto out_cancel; }
+    }
     if (is_fresh) {
         s->res_ub      = fin_prototype;
         s->res_ub_gen  = 0;

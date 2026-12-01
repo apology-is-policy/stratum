@@ -7576,15 +7576,26 @@ STM_TEST(sync_multi_a_fresh_pools_first_commit_reaches_every_device) {
  * (sync_change_reachable), and the handle stays usable; having written,
  * the commit could only fail and wedge. Two devices, device 1 FAULTED:
  * adding device 2 (the reservation needs both of the old roster's), then
- * removing device 1 (its leaver write is skipped, FAULTED). Control, one
- * variable away: device 1 rejoined, the add commits. */
+ * removing device 1 (its leaver write is skipped, FAULTED). Controls, one
+ * variable away: device 1 rejoined, the add commits; device 1 not
+ * FAULTED, the remove commits. */
 STM_TEST(sync_multi_a_change_short_of_a_quorum_refuses_before_writing) {
-    for (int mode = 0; mode < 2; mode++) {
+    for (int mode = 0; mode < 3; mode++) {
         stm_bdev *b[3] = {0};
-        v5_open(mode ? "shortr" : "shorta", 3, b);
+        v5_open(mode == 0 ? "shorta" : mode == 1 ? "shortr" : "shortc", 3, b);
         stm_pool *p = NULL;
         stm_alloc *a = NULL;
         stm_sync *s = v5_sync(2, b, &p, &a);                       /* 1 */
+        if (mode == 2) {
+            STM_ASSERT_OK(stm_sync_remove_device(s, 1, 1));
+            STM_ASSERT_OK(stm_sync_commit(s));                     /* 2, 3 */
+            STM_ASSERT(holds_gen(b[0], 3) && holds_gen(b[1], 3));
+            drop_sync(&s);
+            drop_alloc(&a);
+            drop_pool(&p);
+            v5_close(3, b);
+            continue;
+        }
         STM_ASSERT_OK(stm_pool_fail_device(p, 1));
         if (mode == 0) {
             stm_pool_device nd;
@@ -7661,16 +7672,18 @@ static void half_made_pool3(const char *tag, stm_bdev *b[3],
 }
 
 /* Review round 2: a pool whose first commit failed short of a member
- * (device 2 blank, gen 1 on devices 0 and 1) still opens: the scan
- * answers gen 1. The F1 fix held only for the handle that made the pool;
- * after a reopen, commits acknowledged at a quorum left device 2 blank,
- * and a failed reservation then left device 0 at 6, device 1 at 5: the
- * scan and the plain open refused for good. Now the reopen's claim
- * reaches each member holding no uberblock, or the open refuses
- * STM_EQUORUM: device 2 failing, the claim at 2 lands on devices 0 and 1
- * and the open refuses. Control, one variable away: device 2 writable,
- * the reopen claims 3 on all three, and the same failures leave device 2
- * at 3, a vote the scan places: it and the plain open answer gen 5. */
+ * (device 2 blank, gen 1 on devices 0 and 1) still opens: the scan answers
+ * gen 1. The round 1 F1 fix held only for the handle that made the pool;
+ * after a reopen, commits acknowledged at a quorum left device 2 blank, and
+ * a failed reservation then left a state the scan and the plain open
+ * refused for good. Now the reopen's claim needs each member holding no
+ * uberblock and writes it first. Devices 1 and 2 failing gen 2, the claim
+ * stops at device 2, no device takes it, and the scan still answers gen 1
+ * (in slot order it landed on device 0 alone: device 0 at 2, device 1 at
+ * 1, device 2 unplaceable, and every open refused). Control, one variable
+ * away: the devices writable, the reopen claims 2 on all three, and the
+ * round 1 failures leave device 2 at 2, a vote the scan places: it and the
+ * plain open answer gen 4. */
 STM_TEST(sync_multi_a_reopen_claims_to_a_member_holding_no_uberblock) {
     stm_bdev *b[3] = {0};
     stm_pool_open_opts o;
@@ -7679,39 +7692,43 @@ STM_TEST(sync_multi_a_reopen_claims_to_a_member_holding_no_uberblock) {
     stm_pool *p = NULL;
     stm_alloc *a = NULL;
     stm_sync *s = NULL;
-    gens_obs_ctx c2 = { 1, 99, b[2] };
-    stm_bdev_io_observer o2 = { gens_obs, &c2 };
+    gens_obs_ctx c1 = { 2, 2, b[1] }, c2 = { 1, 99, b[2] };
+    stm_bdev_io_observer o1 = { gens_obs, &c1 }, o2 = { gens_obs, &c2 };
+    stm_bdev_set_io_observer_for_test(b[1], &o1);
     stm_bdev_set_io_observer_for_test(b[2], &o2);
     STM_ASSERT_OK(stm_pool_open(&o, &p));
     STM_ASSERT_OK(stm_alloc_open_blank(b[0], &a));
     STM_ASSERT_OK(stm_alloc_set_device_id(a, 0));
-    STM_ASSERT_ERR(stm_sync_open(p, a, make_wk(), NULL, NULL, &s),
-                   STM_EQUORUM);
+    STM_ASSERT_ERR(stm_sync_open(p, a, make_wk(), NULL, NULL, &s), STM_EIO);
+    stm_bdev_set_io_observer_for_test(b[1], NULL);
     stm_bdev_set_io_observer_for_test(b[2], NULL);
     STM_ASSERT(s == NULL);
-    STM_ASSERT(holds_gen(b[0], 2) && holds_gen(b[1], 2) && !holds_gen(b[2], 2));
-    STM_ASSERT(!holds_gen(b[2], 1));
     drop_sync(&s);
     drop_alloc(&a);
     drop_pool(&p);
+    STM_ASSERT(!holds_gen(b[0], 2) && !holds_gen(b[1], 2) && !holds_gen(b[2], 2));
+    stm_pool_open_opts po;
+    uint64_t auth = 0;
+    STM_ASSERT_OK(stm_sync_scan_roster(b, 3, NULL, &po, &auth));
+    STM_ASSERT_EQ(auth, 1u);
 
     STM_ASSERT_OK(stm_pool_open(&o, &p));
     STM_ASSERT_OK(stm_alloc_open_blank(b[0], &a));
     STM_ASSERT_OK(stm_alloc_set_device_id(a, 0));
-    STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));  /* 3 */
-    STM_ASSERT(holds_gen(b[2], 3));
+    STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));  /* 2 */
+    STM_ASSERT(holds_gen(b[0], 2) && holds_gen(b[1], 2) && holds_gen(b[2], 2));
     stm_sync_info si;
     STM_ASSERT_OK(stm_sync_info_get(s, &si));
-    STM_ASSERT_EQ(si.auth_gen, 3u);
-    gens_obs_ctx c3 = { 4, 99, b[2] };
+    STM_ASSERT_EQ(si.auth_gen, 2u);
+    gens_obs_ctx c3 = { 3, 99, b[2] };
     stm_bdev_io_observer o3 = { gens_obs, &c3 };
     stm_bdev_set_io_observer_for_test(b[2], &o3);
     uint64_t dp = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
-    STM_ASSERT_OK(stm_sync_commit(s));                             /* 4, 5 */
-    gens_obs_ctx c1 = { 6, 7, b[1] };
-    stm_bdev_io_observer o1 = { gens_obs, &c1 };
-    stm_bdev_set_io_observer_for_test(b[1], &o1);
+    STM_ASSERT_OK(stm_sync_commit(s));                             /* 3, 4 */
+    gens_obs_ctx c4 = { 5, 6, b[1] };
+    stm_bdev_io_observer o4 = { gens_obs, &c4 };
+    stm_bdev_set_io_observer_for_test(b[1], &o4);
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
     STM_ASSERT(stm_sync_commit(s) != STM_OK);
     stm_bdev_set_io_observer_for_test(b[1], NULL);
@@ -7719,52 +7736,189 @@ STM_TEST(sync_multi_a_reopen_claims_to_a_member_holding_no_uberblock) {
     drop_sync(&s);
     drop_alloc(&a);
     drop_pool(&p);
-    STM_ASSERT(holds_gen(b[0], 6) && !holds_gen(b[1], 6) && !holds_gen(b[2], 6));
-    STM_ASSERT(holds_gen(b[1], 5) && !holds_gen(b[2], 4) && holds_gen(b[2], 3));
+    STM_ASSERT(holds_gen(b[0], 5) && !holds_gen(b[1], 5) && !holds_gen(b[2], 5));
+    STM_ASSERT(holds_gen(b[1], 4) && !holds_gen(b[2], 3) && holds_gen(b[2], 2));
 
-    stm_pool_open_opts po;
-    uint64_t auth = 0;
     STM_ASSERT_OK(stm_sync_scan_roster(b, 3, NULL, &po, &auth));
-    STM_ASSERT_EQ(auth, 5u);
+    STM_ASSERT_EQ(auth, 4u);
     STM_ASSERT_OK(stm_pool_open(&o, &p));
     STM_ASSERT_OK(stm_alloc_open_blank(b[0], &a));
     STM_ASSERT_OK(stm_alloc_set_device_id(a, 0));
     STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
     STM_ASSERT_OK(stm_sync_info_get(s, &si));
-    STM_ASSERT_EQ(si.mount_max_durable_gen, 5u);
+    STM_ASSERT_EQ(si.mount_max_durable_gen, 4u);
     drop_sync(&s);
     drop_alloc(&a);
     drop_pool(&p);
     v5_close(3, b);
 }
 
-/* A member holding no uberblock that the open's claim cannot write
- * (FAULTED) refuses a writable open STM_EIO before any write. Control,
- * one variable away: rejoined, the open claims to it. */
-STM_TEST(sync_multi_a_faulted_member_holding_no_uberblock_refuses_the_open) {
-    stm_bdev *b[3] = {0};
-    stm_pool_open_opts o;
-    half_made_pool3("blankf", b, &o);
+/* Three devices of uuids 1..3, slot 2 in state st2. */
+static void opts3(stm_pool_open_opts *o, stm_bdev *b[3], stm_device_state st2)
+{
+    memset(o, 0, sizeof *o);
+    o->pool_uuid[0] = POOL_UUID[0];
+    o->pool_uuid[1] = POOL_UUID[1];
+    o->device_count = 3;
+    for (size_t i = 0; i < 3; i++) {
+        o->devices[i].uuid[0]    = (uint64_t)(i + 1);
+        o->devices[i].uuid[1]    = DEV_UUID_HI;
+        o->devices[i].size_bytes = TEST_DEVICE_BYTES;
+        o->devices[i].role       = STM_DEV_ROLE_DATA;
+        o->devices[i].class_     = STM_DEV_CLASS_SSD;
+        o->devices[i].state      = i == 2 ? st2 : STM_DEV_STATE_ONLINE;
+        o->devices[i].bdev       = b[i];
+    }
+}
 
-    stm_pool *p = NULL;
-    stm_alloc *a = NULL;
-    stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_pool_open(&o, &p));
-    STM_ASSERT_OK(stm_pool_fail_device(p, 2));
-    STM_ASSERT_OK(stm_alloc_open_blank(b[0], &a));
-    STM_ASSERT_OK(stm_alloc_set_device_id(a, 0));
-    uint64_t w0 = v5_writes(3, b);
-    STM_ASSERT_ERR(stm_sync_open(p, a, make_wk(), NULL, NULL, &s), STM_EIO);
-    STM_ASSERT_EQ(v5_writes(3, b) - w0, 0u);
-    STM_ASSERT(s == NULL);
-    drop_sync(&s);
-    STM_ASSERT_OK(stm_pool_rejoin_device(p, 2));
-    STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));  /* 2 */
-    STM_ASSERT(holds_gen(b[0], 2) && holds_gen(b[1], 2) && holds_gen(b[2], 2));
-    drop_sync(&s);
-    drop_alloc(&a);
-    drop_pool(&p);
-    v5_close(3, b);
+/* Device 2's file made anew: a blank disk at its path. */
+static void blank_device(stm_bdev *b[], size_t i, bool read_only)
+{
+    stm_bdev_close(b[i]);
+    if (!read_only) unlink(g_v5_paths[i]);
+    stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+    bo.read_only = read_only;
+    STM_ASSERT_OK(stm_bdev_open(g_v5_paths[i], &bo, &b[i]));
+    if (!read_only) STM_ASSERT_OK(stm_bdev_resize(b[i], TEST_DEVICE_BYTES));
+}
+
+/* A slot the roster records FAULTED whose device, handed in, holds no
+ * uberblock (a blank disk put in for it) refuses a writable open STM_EIO
+ * before any write: the claim skips a FAULTED device, so the session would
+ * hold a member no scan can place. Control, one variable away: the FAULTED
+ * device still holding its uberblocks opens, the claim at a quorum of the
+ * others. */
+STM_TEST(sync_multi_a_faulted_member_holding_no_uberblock_refuses_the_open) {
+    for (int blank = 0; blank < 2; blank++) {
+        stm_bdev *b[3] = {0};
+        v5_open(blank ? "blankf" : "blankfc", 3, b);
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = v5_sync(3, b, &p, &a);                       /* 1 */
+        STM_ASSERT_OK(stm_pool_fail_device(p, 2));
+        uint64_t dp = 0;
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+        STM_ASSERT_OK(stm_sync_commit(s));                         /* 2, 3 */
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        if (blank) blank_device(b, 2, false);
+        stm_pool_open_opts o;
+        opts3(&o, b, STM_DEV_STATE_FAULTED);
+        STM_ASSERT_OK(stm_pool_open(&o, &p));
+        STM_ASSERT_OK(stm_alloc_open_blank(b[0], &a));
+        STM_ASSERT_OK(stm_alloc_set_device_id(a, 0));
+        uint64_t w0 = v5_writes(3, b);
+        stm_status os = stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
+        if (blank) {
+            STM_ASSERT_ERR(os, STM_EIO);
+            STM_ASSERT_EQ(v5_writes(3, b) - w0, 0u);
+            STM_ASSERT(s == NULL);
+        } else {
+            STM_ASSERT_OK(os);                                     /* 4 */
+            STM_ASSERT(holds_gen(b[0], 4) && holds_gen(b[1], 4) &&
+                       !holds_gen(b[2], 4));
+        }
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        v5_close(3, b);
+    }
+}
+
+/* Review round 2 F2: a fresh pool's first commit that failed short of
+ * device 2 left its final on devices 0 and 1, a quorum. A retry after a
+ * state change would write another content at gen 1: device 0 rewritten,
+ * device 1 still holding the first, device 2 unplaceable, both could have
+ * been acknowledged and every open would refuse. The retry wedges before
+ * writing an uberblock; the reopen answers the first final and claims to
+ * device 2. Control, one variable away: no change, the retry rewrites the
+ * same bytes and commits. */
+STM_TEST(sync_multi_a_fresh_retry_after_a_state_change_wedges) {
+    for (int dirty = 0; dirty < 2; dirty++) {
+        stm_bdev *b[3] = {0};
+        stm_pool_open_opts o;
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = NULL;
+        fresh_pool3(dirty ? "fretryd" : "fretryc", b, &o, &p, &a, &s);
+        gens_obs_ctx c = { 1, 1, b[2] };
+        stm_bdev_io_observer ob = { gens_obs, &c };
+        stm_bdev_set_io_observer_for_test(b[2], &ob);
+        STM_ASSERT_ERR(stm_sync_commit(s), STM_EQUORUM);
+        stm_bdev_set_io_observer_for_test(b[2], NULL);
+        uint8_t first[STM_UB_COPIES][STM_UB_SIZE];
+        uint8_t again[STM_UB_COPIES][STM_UB_SIZE];
+        q4_copy_gen(b[0], 1, true, first);
+        uint64_t dp = 0;
+        if (dirty) STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+        stm_status rs = stm_sync_commit(s);
+        q4_copy_gen(b[0], 1, true, again);
+        STM_ASSERT(memcmp(first, again, sizeof first) == 0);
+        if (dirty) {
+            STM_ASSERT_ERR(rs, STM_EWEDGED);
+            STM_ASSERT(!holds_gen(b[2], 1));
+            drop_sync(&s);
+            drop_alloc(&a);
+            drop_pool(&p);
+            stm_pool_open_opts po;
+            uint64_t auth = 0;
+            STM_ASSERT_OK(stm_sync_scan_roster(b, 3, NULL, &po, &auth));
+            STM_ASSERT_EQ(auth, 1u);
+            STM_ASSERT_OK(stm_pool_open(&o, &p));
+            STM_ASSERT_OK(stm_alloc_open_blank(b[0], &a));
+            STM_ASSERT_OK(stm_alloc_set_device_id(a, 0));
+            STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+            STM_ASSERT(holds_gen(b[2], 2));
+        } else {
+            STM_ASSERT_OK(rs);
+            STM_ASSERT(holds_gen(b[2], 1));
+        }
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        v5_close(3, b);
+    }
+}
+
+/* Review round 2 F3: the change pre-check counts no device opened
+ * read-only. Three devices, device 2 read-only (the claim confirms on 0
+ * and 1: a writable session). Removing device 1 leaves a roster of devices
+ * 0 and 2 whose quorum (both) device 2 cannot give: the commit refuses
+ * STM_EQUORUM writing nothing, twice, the handle not wedged. Control, one
+ * variable away: device 2 writable, the remove commits. */
+STM_TEST(sync_multi_a_change_counts_no_read_only_device) {
+    for (int ro = 0; ro < 2; ro++) {
+        stm_bdev *b[3] = {0};
+        v5_open(ro ? "chro" : "chrw", 3, b);
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = v5_sync(3, b, &p, &a);                       /* 1 */
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        if (ro) blank_device(b, 2, true);
+        stm_pool_open_opts o;
+        opts3(&o, b, STM_DEV_STATE_ONLINE);
+        STM_ASSERT_OK(stm_pool_open(&o, &p));
+        STM_ASSERT_OK(stm_alloc_open_blank(b[0], &a));
+        STM_ASSERT_OK(stm_alloc_set_device_id(a, 0));
+        STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));  /* 2 */
+        STM_ASSERT_OK(stm_sync_remove_device(s, 1, 1));
+        uint64_t w0 = v5_writes(3, b);
+        if (ro) {
+            STM_ASSERT_ERR(stm_sync_commit(s), STM_EQUORUM);
+            STM_ASSERT_ERR(stm_sync_commit(s), STM_EQUORUM);
+            STM_ASSERT_EQ(v5_writes(3, b) - w0, 0u);
+        } else {
+            STM_ASSERT_OK(stm_sync_commit(s));                     /* 3, 4 */
+            STM_ASSERT(holds_gen(b[0], 4) && holds_gen(b[2], 4));
+        }
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        v5_close(3, b);
+    }
 }
 
 STM_TEST_MAIN("sync_multi")
