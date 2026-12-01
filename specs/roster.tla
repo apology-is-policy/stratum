@@ -126,7 +126,14 @@
 (*                 claims. FALSE: it claims at once, and a claim cut on   *)
 (*                 one device leaves it two gens past every other once    *)
 (*                 the unknown votes read again (roster_dead_nolevel_buggy*)
-(*                 fails DeadNotStuck).                                   *)
+(*                 fails ScanNotStuck).                                   *)
+(*   ScanReadsAll  the scan's pick of a roster reads every handle placed: *)
+(*                 a content's possibility (OwnRoster) counts a device of *)
+(*                 its roster outside the roster picked as the handle    *)
+(*                 read shows it. FALSE: the code's count (sync.c         *)
+(*                 sync_group_may_ack maps only the roster picked's slots)*)
+(*                 counts such a device an unknown vote (review round 1   *)
+(*                 F5); the *_cc cfgs check it.                           *)
 (*                                                                         *)
 (* A Swap puts a blank disk in a member's slot: its uberblocks and its    *)
 (* identity are gone. A session still writes to the slot; the disk then   *)
@@ -142,7 +149,8 @@ CONSTANTS Old, New, MaxGen, MaxOpens, MaxCommits, MaxAdds,
           PlaceByUb, NewestPossible,
           AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
           LeaverLast, PreferOwn, NewestFirst, TiePossible, Poison,
-          PlainChecks, OwnRoster, MaxDead, DeadCounted, DeadLevels
+          PlainChecks, OwnRoster, MaxDead, DeadCounted, DeadLevels,
+          ScanReadsAll
 
 Dev == Old \cup New
 
@@ -152,7 +160,7 @@ ASSUME /\ Old # {} /\ Old \cap New = {} /\ Dev \subseteq Nat
        /\ { MaxOpens, MaxCommits, MaxAdds, MaxRemoves, MaxFaults,
             MaxSwaps, MaxDead } \subseteq Nat
        /\ OwnRoster \in BOOLEAN /\ DeadCounted \in BOOLEAN
-       /\ DeadLevels \in BOOLEAN
+       /\ DeadLevels \in BOOLEAN /\ ScanReadsAll \in BOOLEAN
        /\ IdentityPlaces \in BOOLEAN /\ QuorumInit \in BOOLEAN
        /\ PlaceByUb \in BOOLEAN /\ NewestPossible \in BOOLEAN
        /\ { AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
@@ -244,7 +252,9 @@ NONE == <<0, 0>>
 \* above it: its holders still hold it, and with the unknown votes they
 \* make a quorum.
 MayAck(X, H, g, c) ==
-    IF OwnRoster THEN Possible(croster[c], H, g, c) >= Q(croster[c])
+    IF OwnRoster
+    THEN Possible(croster[c], IF ScanReadsAll THEN H ELSE H \cap X, g, c)
+           >= Q(croster[c])
     ELSE Possible(X, H, g, c) >= Q(X)
 PossAt(X, H, g) == { c \in HeldAt(X, H, g) : MayAck(X, H, g, c) }
 TopG(X, H) ==

@@ -198,24 +198,28 @@ void stm_sync_set_pool_serial(stm_sync *s, const uint8_t serial[16]);
 void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
 
 /*
- * Mount-time open. Scans all labels × commit ring slots, picks the
- * authoritative uberblock (one device: its highest valid gen; more: the
- * quorum-th highest of the devices' best, its content read from each
- * device's ring slot of that gen), and:
- *   - refuses STM_EIO, writing nothing, while a device whose scan refused
- *     could hold a newer commit: such a device is an unknown vote, as
- *     high as any (a device of a multi-device pool can miss writes), and
- *     the open refuses when the (quorum - unknown)-th highest gen the
- *     others read is above the quorum-th (quorum.tla Mount, vote 153);
- *   - mounts the one content held at that gen that could have been
- *     acknowledged: its holders (each device whose newest is that gen,
- *     and each other whose ring slot of it decodes as it), the
- *     devices whose slot of it has a copy torn or unreadable and none of
- *     it, and the unknown votes reaching quorum; refuses
- *     STM_EIO, writing nothing, when two could have been; with none, the
- *     content most devices hold, the lowest device index on a tie
- *     (quorum.tla RingPick, MountNotStuck); refuses STM_EBADVERSION when
- *     a slot it reads holds a newer build's uberblock;
+ * Mount-time open. Scans all labels x commit ring slots and picks the
+ * authoritative uberblock (vote 166; quorum.tla Mount, roster.tla Pick):
+ *   - the gen: of the devices read, a quorum reaches VQG (the quorum-th
+ *     highest of their newest gens); a device whose scan refused, or a
+ *     live slot with no device placed, is an unknown vote, as high as any
+ *     (a device of a multi-device pool can miss writes). The open takes
+ *     the newest gen above VQG at which a content held could have been
+ *     acknowledged -- by a quorum of the roster that content carries,
+ *     counting its holders there and, as high as any, that roster's slots
+ *     this open cannot read (roster.tla OwnRoster) -- and VQG when none
+ *     could. Only a device's newest gen and the one below it can be taken
+ *     above VQG (a device more than one gen past the gen taken refuses,
+ *     below). Fewer devices read than a quorum: STM_EQUORUM;
+ *   - the content: the one held at that gen that could have been
+ *     acknowledged, counted as above (its holders: each device whose
+ *     newest is that gen, and each other whose ring slot of it decodes as
+ *     it; the devices whose slot of it has a copy torn or unreadable and
+ *     none of it count as high as any); refuses STM_EIO, writing nothing,
+ *     when two could have been; with none (at VQG only), the content most
+ *     devices hold, the lowest device index on a tie (quorum.tla
+ *     RingPick, MountNotStuck); refuses STM_EBADVERSION when a slot it
+ *     reads holds a newer build's uberblock;
  *   - refuses STM_EIO, writing nothing, when a device's newest is more
  *     than one gen past the gen it takes: no write puts a device there
  *     past a quorum of the roster it was written under (quorum.tla
@@ -234,9 +238,14 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  *     there), and STM_EBADVERSION at a newer build's identity record;
  *   - refuses STM_EROFS, writing nothing, when a slot not REMOVED is
  *     missing (no device: a FAULTED one, which stm_pool_open admits; or
- *     one its identity does not place: a blank disk put in the slot) and
- *     a device there was opened writable: such a pool opens read-only
- *     only (vote 163 Q1, OPEN-BUGS (an));
+ *     one its identity does not place: a blank disk put in the slot), or
+ *     the gen taken is above VQG (it leans on an unknown vote), and a
+ *     device there was opened writable: such a pool opens read-only only
+ *     (vote 163 Q1, OPEN-BUGS (an)). Above VQG a writable open's claims
+ *     could climb one device's ring past every gen a quorum held while the
+ *     vote stayed away, and once it read again every open would refuse
+ *     (quorum.tla NewestNearAuth); stm_sync_open_dead is the way back to
+ *     a writable pool;
  *   - writes a claim at authoritative_gen + 1 to every device not REMOVED
  *     or FAULTED, per the MountGenBump invariant (sync.tla). With quorum,
  *     auth_gen becomes the claim's gen and current_gen the claim's + 2.
@@ -355,29 +364,46 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
  * Blocks that records still place on a removed slot are ghosts: reads,
  * frees, reflinks and scrub skip them. Every record's first replica is on
  * device 0, which cannot be declared dead, so no block loses its last copy.
- * The session returned has no dead slot. It is writable even at a gen the
- * plain open would take read-only (vote 166: a dead device never comes back
- * to climb past it). A disk declared dead never rejoins this pool; it comes
- * back only as a new device (stm_sync_add_device) after its removal.
+ * The session returned has no dead slot and is writable. When the gen the
+ * pick takes is above VQG (leaning on the dead slots' votes, or on a placed
+ * device whose ring did not read), the open first writes the content it
+ * took, at its own gen, to the devices it writes until a quorum holds it,
+ * and claims only then (roster.tla DeadLevels): the declaration is durable
+ * only once the claim recording it is acknowledged, and a claim written
+ * straight above, cut on one device, left that device two gens past every
+ * gen a quorum held once a vote it leaned on read again, and every open
+ * refused. An EVACUATING slot may be declared (its evacuation abandoned),
+ * and a dead slot's removal goes on beside another slot's evacuation,
+ * which counts as leaving against the floor. Once the claim is
+ * acknowledged (its roster carries the dead slots FAULTED) a disk declared
+ * dead never rejoins this pool; it comes back only as a new device
+ * (stm_sync_add_device) after its removal. A dead open that fails before
+ * that leaves nothing durable of the declaration: the disk may come back
+ * as itself.
  *
  * Returns as stm_sync_open_ex, and:
  *   STM_EINVAL         dead == 0; a bit past the roster; a slot REMOVED;
  *                      a slot whose device the pick places (not missing);
- *                      the live devices left would number fewer than
+ *                      the devices that stay (neither REMOVED, EVACUATING
+ *                      nor declared) would number fewer than
  *                      redundancy_floor or the pool's mirror width (the
  *                      next open requires the width: OPEN-BUGS (bg)).
  *   STM_ENOTSUPPORTED  bit 0 (the metadata primary).
- *   STM_EROFS          a missing slot not in `dead`; every device opened
+ *   STM_EROFS          a missing slot not in `dead`; a device the open
+ *                      writes (neither declared nor FAULTED) opened
  *                      read-only.
+ *   STM_EBUSY          a dead slot a replace in flight claims.
  *   STM_EQUORUM        the devices left cannot reach a quorum of the
- *                      roster with the dead slots in it (the claim), or of
- *                      the roster without one (its removal's commit): a
- *                      pool of two devices can never declare one dead.
+ *                      roster with the dead slots in it (the leveling,
+ *                      the claim), or of the roster without one (its
+ *                      removal's commit): a pool of two devices can never
+ *                      declare one dead.
  *   a removal's or a commit's refusal (as stm_sync_remove_device's and
  *   stm_sync_commit's), the session closed. Open again, declaring the
  *   slots still missing that are not yet REMOVED.
  * On any refusal after the pick the pool's dead slots may be FAULTED in
- * memory: close the pool.
+ * memory, and one whose removal failed after the pool took it out
+ * REMOVED: close the pool.
  */
 STM_MUST_USE
 stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
@@ -393,9 +419,11 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
  * writing nothing (specs/roster.tla Answer, vote 164). Each device's
  * newest uberblock names a roster, tried newest first, and so does the
  * uberblock each roster's pick takes; with each roster the open's pick
- * runs over the devices, a slot matched to the device whose newest
- * uberblock carries its device uuid. A slot not REMOVED that no device
- * matches (absent, blank, or its ring unreadable) is an unknown vote. A
+ * runs over the devices, a slot matched to the device whose identity
+ * record names it (vote 165). A slot not REMOVED that no device matches
+ * (absent, a blank disk, its labels unreadable) is an unknown vote, and
+ * so is a matched device whose ring does not read; a matched device
+ * holding no uberblock is a known vote of nothing (gen 0). A
  * roster is accepted when the uberblock its pick takes carries it, or a
  * roster differing from it only in FAULTED/EVACUATING/ONLINE. The answer
  * is the newest accepted, the one whose pick takes the highest gen: the
@@ -699,6 +727,10 @@ stm_status stm_sync_redundancy_get(const stm_sync *s,
  */
 stm_pool  *stm_sync_pool(const stm_sync *s);
 stm_alloc *stm_sync_alloc(const stm_sync *s, uint16_t device_id);
+
+/* Whether slot device_id left the pool (REMOVED) as s knows it: a block
+ * address there is a ghost (vote 166 Q2), which frees pass over. */
+bool stm_sync_slot_left(const stm_sync *s, uint16_t device_id);
 
 /*
  * P7-7: pool-wide metadata key accessor (read-only). Returns the

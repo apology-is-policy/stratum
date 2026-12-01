@@ -1266,6 +1266,27 @@ static void fs_stamp_parent_dir_locked(stm_inode_index *iidx,
 /* Format.                                                                    */
 /* ========================================================================= */
 
+/* R7e-P1-1: zero every label region before the allocator writes its
+ * bootstrap: a reformat over a pool leaves none of its uberblocks, also
+ * when the format is refused after the bootstrap is written (they would
+ * name a bootstrap the new allocator overwrote). stm_sync_create clears
+ * the labels again when it writes the identity, and its fsync makes the
+ * clear durable before the first uberblock. */
+static stm_status format_wipe_labels(stm_bdev *d, uint64_t device_bytes)
+{
+    uint64_t label_offsets[STM_LABELS_PER_DEVICE];
+    stm_status s = stm_label_offsets(device_bytes, label_offsets);
+    if (s != STM_OK) return s;
+    void *zeros = calloc(1, STM_LABEL_SIZE);
+    if (!zeros) return STM_ENOMEM;
+    for (uint32_t li = 0; li < STM_LABELS_PER_DEVICE; li++) {
+        s = stm_bdev_write(d, label_offsets[li], zeros, STM_LABEL_SIZE);
+        if (s != STM_OK) { free(zeros); return s; }
+    }
+    free(zeros);
+    return STM_OK;
+}
+
 stm_status stm_fs_format(const char *path, stm_fs_format_opts *opts)
 {
     if (!path || !opts) return STM_EINVAL;
@@ -1315,12 +1336,12 @@ stm_status stm_fs_format(const char *path, stm_fs_format_opts *opts)
 
     /* The bdev's actual size (post-resize), which the roster records
      * below and the layout follows; asked again of that size, should a
-     * backend have sized the device otherwise. stm_sync_create clears the
-     * labels (R7e-P1-1: a reformat over a pool must leave none of its
-     * uberblocks) when it writes the device's identity. */
+     * backend have sized the device otherwise. */
     s = stm_alloc_check_geometry(caps->size_bytes, opts->bootstrap_size_bytes, NULL);
     if (s != STM_OK) { stm_bdev_close(d); stm_hybrid_keys_wipe(&wk); return s; }
     stm_bdev_set_layout_bytes(d, caps->size_bytes);
+    s = format_wipe_labels(d, caps->size_bytes);
+    if (s != STM_OK) { stm_bdev_close(d); stm_hybrid_keys_wipe(&wk); return s; }
 
     stm_alloc *a = NULL;
     s = stm_alloc_create(d, opts->pool_uuid, opts->device_uuid,
@@ -11151,9 +11172,11 @@ stm_status stm_fs_delete_snapshot(stm_fs *fs, uint64_t snapshot_id,
         uint16_t did = stm_paddr_device(freed[i]);
         stm_alloc *a = stm_sync_alloc(fs->sync, did);
         if (!a) {
-            /* Device unattached — paddr leaks from tracking. Record
-             * the failure but keep iterating; the operator's next-
+            /* A ghost (a slot that left) is passed over; any other
+             * unattached device leaks the paddr from tracking. Record
+             * that failure but keep iterating; the operator's next-
              * mount scrub catches the orphan. */
+            if (stm_sync_slot_left(fs->sync, did)) continue;
             if (first_err == STM_OK) first_err = STM_ENOENT;
             continue;
         }

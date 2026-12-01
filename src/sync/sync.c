@@ -728,6 +728,11 @@ struct stm_sync {
      * a FAULTED one, which no write reaches. */
     stm_bdev         *leaver_bdev;
     uint16_t          leaver_slot;
+
+    /* The slots that left the pool (REMOVED) as this session knows them:
+     * those REMOVED when it began, and each its removals, finishes and
+     * rollbacks took out, set under s->lock (sync_slot_left_locked). */
+    uint64_t          left;
 };
 
 /* ========================================================================= */
@@ -2061,6 +2066,11 @@ static stm_sync *sync_new(stm_pool *p, stm_alloc *a)
      * MVP). Multi-device P5-3+ will generalize when alloc fans out. */
     s->device_uuid[0] = d0->uuid[0];
     s->device_uuid[1] = d0->uuid[1];
+    for (size_t i = 0; i < stm_pool_device_count(p); i++) {
+        const stm_pool_device *di = stm_pool_device_info(p, (uint16_t)i);
+        if (di && di->state == STM_DEV_STATE_REMOVED)
+            s->left |= UINT64_C(1) << i;
+    }
 
     /* P7-CAS-4b: initialize the FastCDC chunker with ARCH §6.9.4
      * defaults (8 MiB avg / 2 MiB min / 32 MiB max). Tests override
@@ -2839,7 +2849,11 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                 stm_load_le64(scans[i].ub.ub_device_uuid[0]) != own_dev[i].uuid[0] ||
                 stm_load_le64(scans[i].ub.ub_device_uuid[1]) != own_dev[i].uuid[1]) {
                 /* Its identity names this slot and its uberblocks another:
-                 * counted for neither. */
+                 * counted for neither. The scan's own identity check
+                 * refuses it first, there and in the plain open's
+                 * PlainChecks scan; each backs the other
+                 * (a_device_whose_uberblocks_name_another_slot_is_refused
+                 * fails only without both). */
                 free(scans);
                 return STM_ECORRUPT;
             }
@@ -3329,18 +3343,19 @@ done:
  * roster_strict_tie_buggy.cfg). A handle more than one gen past the
  * answer shows a write no roster read takes: STM_EIO.
  *
- * A roster whose pick refuses (unknown votes could raise its gen, a device
- * read is past it, two of its uberblocks could have been acknowledged)
+ * A roster whose pick refuses (a device read is past it, two of its
+ * uberblocks could have been acknowledged, fewer than a quorum read)
  * refuses the scan, with its pick's status, only when it could hold a
  * commit at the answer's gen or above: an uberblock carrying it other than
  * the answer could have been acknowledged there (its unknown votes alone a
  * quorum, or held by devices read, with the unknown votes, reaching its
  * quorum), and a handle's newest uberblock carries it at that gen less one
  * or above (sync_poisons). Ignoring every refusal lost an acknowledged
- * commit (roster_nopoison_buggy.cfg); refusing on any, the scan refused
- * every open of a pool that removed a device while another was absent
- * (OPEN-BUGS (as); test: refuses_when_another_rosters_pick_refuses
- * keeps the case where the absent device could hold the newer commit);
+ * commit before the own-roster rule (roster_nopoison_buggy.cfg sets
+ * OwnRoster FALSE); with it no TLC bound has needed the poison, which
+ * stays as defense in depth. Refusing on any, the scan refused every open
+ * of a pool that removed a device while another was absent (OPEN-BUGS
+ * (as); test: scan_roster_reads_a_remove_without_a_device);
  * the handle condition answers a pool of five devices or more whose
  * absent devices alone could be a quorum of an older roster, argued by
  * hand (no TLC bound reaches it). None accepted: the first roster's
@@ -6344,6 +6359,7 @@ stm_status stm_sync_remove_device(stm_sync *s, uint16_t device_id,
             if (ret == STM_OK) {
                 s->leaver_bdev = lb;
                 s->leaver_slot = device_id;
+                s->left |= UINT64_C(1) << device_id;
             }
         }
     }
@@ -6379,6 +6395,7 @@ static stm_status sync_remove_dead(stm_sync *s, uint16_t device_id,
         if (ret == STM_OK) {
             s->leaver_bdev = lb;
             s->leaver_slot = device_id;
+            s->left |= UINT64_C(1) << device_id;
             if (s->allocs[device_id]) {
                 s->allocs[device_id] = NULL;
                 if (s->n_attached > 0) s->n_attached--;
@@ -6425,6 +6442,7 @@ stm_status stm_sync_finish_evacuation(stm_sync *s, uint16_t device_id)
             if (ret == STM_OK) {
                 s->leaver_bdev = lb;
                 s->leaver_slot = device_id;
+                s->left |= UINT64_C(1) << device_id;
             }
             if (ret == STM_OK && s->allocs[device_id]) {
                 s->allocs[device_id] = NULL;
@@ -6461,18 +6479,18 @@ static bool replace_rollback_or_wedge(stm_sync *s, uint16_t new_slot,
                                          size_t redundancy_floor)
 {
     stm_pool_lock_exclusive(s->pool);
+    pthread_mutex_lock(&s->lock);
     stm_status rs = stm_pool_remove_device_locked(s->pool, new_slot,
                                                   redundancy_floor);
     /* Authorized clear: only releases OUR claim on new_slot. If the
      * claim was on a different slot (impossible in the current path
      * but defense-in-depth), we'd get STM_EBUSY and leave it alone. */
     (void)stm_pool_clear_replace_claim_locked(s->pool, new_slot);
-    stm_pool_unlock_exclusive(s->pool);
-    if (rs == STM_OK) return false;
-    pthread_mutex_lock(&s->lock);
-    sync_wedge_locked(s);
+    if (rs == STM_OK) s->left |= UINT64_C(1) << new_slot;
+    else sync_wedge_locked(s);
     pthread_mutex_unlock(&s->lock);
-    return true;
+    stm_pool_unlock_exclusive(s->pool);
+    return rs != STM_OK;
 }
 
 
@@ -6697,9 +6715,12 @@ stm_status stm_sync_replace_device_online(
              * sync_commit persist a phantom device.  Restores R19 P2-2
              * invariant ("if the remove itself fails, wedge rather
              * than silently leave an inconsistent slot"). */
+            pthread_mutex_lock(&s->lock);
             rs = stm_pool_remove_device_locked(s->pool,
                                                   (uint16_t)count_before,
                                                   redundancy_floor);
+            if (rs == STM_OK) s->left |= UINT64_C(1) << count_before;
+            pthread_mutex_unlock(&s->lock);
         }
     }
     stm_pool_unlock_exclusive(s->pool);
@@ -8206,12 +8227,22 @@ static bool sync_record_holds_count(const stm_sync *s, uint64_t ds, uint64_t gen
  * it over; reads already do (the pool drops a REMOVED slot's handle).
  * Every record's first replica is on device 0, which never leaves, so a
  * ghost is never a block's last copy, and slot ids are never reused, so a
- * ghost never names a live block. REMOVED is set under s->lock and the
- * pool's lock both, so s->lock alone reads it. */
+ * ghost never names a live block. Read from s->left, not the pool's slot
+ * state, which the pool's own transitions (stm_pool_fail_device) write
+ * under the pool's lock alone. */
 static bool sync_slot_left_locked(const stm_sync *s, uint16_t dev)
 {
-    const stm_pool_device *di = stm_pool_device_info(s->pool, dev);
-    return di && di->state == STM_DEV_STATE_REMOVED;
+    return dev < 64u && ((s->left >> dev) & 1u) != 0;
+}
+
+bool stm_sync_slot_left(const stm_sync *s, uint16_t device_id)
+{
+    if (!s) return false;
+    stm_sync *ms = (stm_sync *)s;
+    pthread_mutex_lock(&ms->lock);
+    bool left = sync_slot_left_locked(s, device_id);
+    pthread_mutex_unlock(&ms->lock);
+    return left;
 }
 
 static stm_status sync_drop_paddr_locked(stm_sync *s, uint64_t ds, uint64_t paddr,

@@ -635,9 +635,10 @@ stm_status stm_sb_mount_scan_ex(stm_bdev *d, bool one_device,
     uint32_t older_version = 0;
 
     /* Scan every label x every commit-ring slot, every copy of every
-     * generation the ring holds. We deliberately skip the mirror slot
-     * (STM_UB_MIRROR_SLOT) since it carries a pool-config snapshot rather
-     * than a commit, and mount-time selection is about commits. Copies of
+     * generation the ring holds. We deliberately skip slot 63
+     * (STM_UB_MIRROR_SLOT), which holds the device's identity record
+     * (stm_sb_identity_read), not a commit, and mount-time selection is
+     * about commits. Copies of
      * one generation that differ came from a write that failed (a
      * successful one writes every copy, STM_UB_COPIES_REQUIRED), after
      * which the fs wrote nothing until a remount, so each names an intact

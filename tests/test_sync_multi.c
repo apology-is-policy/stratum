@@ -5677,9 +5677,11 @@ static void rw_leg(const char *tag, int mode, bool pending, bool add)
     STM_ASSERT(root5 != 0);
     STM_ASSERT(root5 != q4_root(b[0], 4));
     STM_ASSERT_EQ(q4_root(b[2], 5), 0u);
+    STM_ASSERT(!stm_sync_slot_left(s, 3));
     if (mode == RW_FINISH) STM_ASSERT_OK(stm_sync_finish_evacuation(s, 3));
     else                   STM_ASSERT_OK(stm_sync_remove_device(s, 3, 1));
     STM_ASSERT_EQ(stm_pool_device_info(p, 3)->state, STM_DEV_STATE_REMOVED);
+    STM_ASSERT(stm_sync_slot_left(s, 3));
     drop_sync(&s);
     drop_alloc(&a);
     drop_pool(&p);
@@ -8730,6 +8732,9 @@ STM_TEST(sync_multi_a_dead_open_removes_a_missing_device) {
             STM_ASSERT_EQ(si.auth_gen, split ? 7u : 6u);
             STM_ASSERT_EQ((int)stm_pool_device_info(p, 2)->state,
                           (int)STM_DEV_STATE_REMOVED);
+            STM_ASSERT(stm_sync_slot_left(s, 2));
+            STM_ASSERT(!stm_sync_slot_left(s, 1));
+            STM_ASSERT(!stm_sync_slot_left(s, 0));
             if (blank) STM_ASSERT_EQ(v5_writes(1, &b[2]), 0u);
             STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
             STM_ASSERT_OK(stm_sync_commit(s));
@@ -8750,6 +8755,8 @@ STM_TEST(sync_multi_a_dead_open_removes_a_missing_device) {
                           (int)STM_DEV_STATE_REMOVED);
             reopen_pool(&po, &p, &a);
             STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+            STM_ASSERT(stm_sync_slot_left(s, 2));
+            STM_ASSERT(!stm_sync_slot_left(s, 1));
             STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
             STM_ASSERT_OK(stm_sync_commit(s));
             drop_sync(&s);
@@ -9703,6 +9710,129 @@ STM_TEST(sync_multi_a_dead_open_beside_an_evacuation) {
         drop_pool(&p);
         v5_close(nd, b);
     }
+}
+
+/* Device `from`'s commit ring (slots 0..62 of every label) written over
+ * device `to`'s; to's identity (slot 63) kept. Same device size. */
+static void copy_ring(stm_bdev *from, stm_bdev *to)
+{
+    uint64_t lo[STM_LABELS_PER_DEVICE];
+    STM_ASSERT_OK(stm_label_offsets(TEST_DEVICE_BYTES, lo));
+    size_t len = (size_t)STM_UB_MIRROR_SLOT * STM_UB_SIZE;
+    void *buf = malloc(len);
+    STM_ASSERT(buf != NULL);
+    for (uint32_t li = 0; li < STM_LABELS_PER_DEVICE; li++) {
+        STM_ASSERT_OK(stm_bdev_read(from, lo[li], buf, len));
+        STM_ASSERT_OK(stm_bdev_write(to, lo[li], buf, len));
+    }
+    STM_ASSERT_OK(stm_bdev_fsync(to));
+    free(buf);
+}
+
+/* Vote 165: a device placed by its identity whose uberblocks name another
+ * slot's device is counted for neither: device 2 keeps its identity and
+ * takes device 1's ring (gen 3 on all three). The writable open refuses
+ * STM_ECORRUPT, writing nothing, and so does the scan; counted, device 2
+ * held device 1's contents as its own. Control, one variable away: device
+ * 2's own ring, and the open claims. */
+STM_TEST(sync_multi_a_device_whose_uberblocks_name_another_slot_is_refused) {
+    for (int copy = 0; copy < 2; copy++) {
+        char tag[32];
+        snprintf(tag, sizeof tag, "otherslot%d", copy);
+        stm_bdev *b[3] = {0};
+        v5_open(tag, 3, b);
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = v5_sync(3, b, &p, &a);                       /* 1 */
+        uint64_t dp = 0;
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+        STM_ASSERT_OK(stm_sync_commit(s));                         /* 2, 3 */
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        if (copy) copy_ring(b[1], b[2]);
+        stm_bdev *h[3] = { b[0], b[1], b[2] };
+        stm_pool_open_opts po;
+        uint64_t auth = 0;
+        stm_status sc = stm_sync_scan_roster(h, 3, NULL, &po, &auth);
+        stm_pool_open_opts o;
+        optsn(&o, b, 3);
+        reopen_pool(&o, &p, &a);
+        uint64_t w0 = v5_writes(3, b);
+        stm_status st = stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
+        stm_test_info("[%s] scan %d, open %d", tag, (int)sc, (int)st);
+        if (copy) {
+            STM_ASSERT_ERR(sc, STM_ECORRUPT);
+            STM_ASSERT_ERR(st, STM_ECORRUPT);
+            STM_ASSERT_EQ(v5_writes(3, b) - w0, 0u);
+        } else {
+            STM_ASSERT_OK(sc);
+            STM_ASSERT_EQ(auth, 3u);
+            STM_ASSERT_OK(st);
+            drop_sync(&s);
+        }
+        drop_alloc(&a);
+        drop_pool(&p);
+        v5_close(3, b);
+    }
+}
+
+/* Vote 165, roster.tla ScanH/Named0: a handle without an identity names
+ * no roster and counts for no bound, whatever uberblocks it holds. Three
+ * devices at gen 3, saved; the pool then commits to gen 7, and a disk
+ * without an identity takes device 0's ring of then; devices 0 to 2 go
+ * back to gen 3. The scan over the three and that disk answers gen 3, as
+ * over the three alone (counted, the disk was four gens past the answer:
+ * STM_EIO). */
+STM_TEST(sync_multi_scan_roster_passes_over_uberblocks_without_an_identity) {
+    stm_bdev *b[4] = {0};
+    v5_open("noidub", 4, b);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = v5_sync(3, b, &p, &a);                           /* 1 */
+    uint64_t dp = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+    STM_ASSERT_OK(stm_sync_commit(s));                             /* 2, 3 */
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    size_t len = (size_t)TEST_DEVICE_BYTES;
+    uint8_t *saved[3];
+    for (int i = 0; i < 3; i++) {
+        saved[i] = malloc(len);
+        STM_ASSERT(saved[i] != NULL);
+        STM_ASSERT_OK(stm_bdev_read(b[i], 0, saved[i], len));
+    }
+    stm_pool_open_opts o;
+    optsn(&o, b, 3);
+    reopen_pool(&o, &p, &a);
+    STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));  /* 4 */
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+    STM_ASSERT_OK(stm_sync_commit(s));                             /* 5, 6 */
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+    STM_ASSERT_OK(stm_sync_commit(s));                             /* 7, 8 */
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    STM_ASSERT(holds_gen(b[0], 7));
+    copy_ring(b[0], b[3]);
+    for (int i = 0; i < 3; i++) {
+        STM_ASSERT_OK(stm_bdev_write(b[i], 0, saved[i], len));
+        STM_ASSERT_OK(stm_bdev_fsync(b[i]));
+        free(saved[i]);
+    }
+    stm_bdev *h[4] = { b[0], b[1], b[2], b[3] };
+    stm_pool_open_opts po;
+    uint64_t auth = 0, auth3 = 0;
+    STM_ASSERT_OK(stm_sync_scan_roster(h, 3, NULL, &po, &auth3));
+    STM_ASSERT_EQ(auth3, 3u);
+    stm_status sc = stm_sync_scan_roster(h, 4, NULL, &po, &auth);
+    stm_test_info("[noidub] scan with the disk: %d auth %llu", (int)sc,
+                  (unsigned long long)auth);
+    STM_ASSERT_OK(sc);
+    STM_ASSERT_EQ(auth, 3u);
+    STM_ASSERT_EQ(po.device_count, 3u);
+    v5_close(4, b);
 }
 
 STM_TEST_MAIN("sync_multi")

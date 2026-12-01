@@ -564,7 +564,7 @@ extern "C" {
 #define STM_LABEL_SIZE        (64u * STM_UB_SIZE)        /* 256 KiB */
 #define STM_LABELS_PER_DEVICE 4u
 #define STM_UB_SLOTS_PER_LABEL 63u                       /* commit ring */
-#define STM_UB_MIRROR_SLOT    63u                        /* pool-config mirror */
+#define STM_UB_MIRROR_SLOT    63u                        /* identity record (v36) */
 
 /* Commit-ring placement: generation `gen` lives in slot gen % 63 of every
  * label, STM_UB_COPIES copies, so the ring holds 63 generations. */

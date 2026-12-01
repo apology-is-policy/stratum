@@ -458,11 +458,25 @@ roster's pick then took its own content, and the pool never opened again
 of the model).
 
 The dead open (vote 163 Q1, OPEN-BUGS (ap); `DeadOpen(X)`, `MaxDead`): an
-open that declares every device of X it cannot read dead. The pick still
-counts them unknown votes (`DeadCounted`), so it answers what the plain
-open would; the session is writable at whatever gen it takes, since a
-dead device is never written again nor rejoins (the contract: a disk
-declared dead comes back only as a new device, added after its remove).
+open that declares devices of X it cannot read dead, any of the unknown
+votes (the code: every missing slot, while a placed device whose ring
+cannot be read stays an undeclared unknown vote). The pick still counts
+them unknown votes (`DeadCounted`), so it answers what the plain open
+would. They stay FAULTED in memory (`s_dead`), never written, and become
+dead for good only once the claim that records them is acknowledged
+(`CheckClaim`); a crash before it loses the declaration and the devices
+may come back (`Rejoin`; the contract: once dead, a disk comes back only
+as a new device, added after its remove). A gen above VQG leans on
+unknown votes that may so come back, so the dead open first makes it
+visible (`DeadLevels`: `LevelAs`, `WriteLevel`, `CheckLevel`), writing
+the content it took at its gen to its roster's devices until a quorum
+holds it, and claims at the next. Review round 1 F1 found the case the
+first model hid by making the declaration durable at the open: a claim
+written straight above VQG and cut on one device left it two gens past
+every gen a quorum held once a vote it leaned on read again, and every
+open refused (`roster_dead_nolevel_buggy` fails `ScanNotStuck` in 9
+states, the reviewer's probe). `roster_dead5.cfg` takes five devices
+and two faults, one declared and one an undeclared unknown vote.
 Each dead device is then removed, one roster change per commit, and
 while a dead device is in the session's roster the session changes
 nothing else (`DeadPending`: no add, no commit, a remove only of a dead
@@ -514,8 +528,9 @@ old one, takes the add's final over a claim the old roster acknowledged;
 and without the joint ack `roster_q1ack_buggy`),
 `IdentityPlaces` (`roster_noident_buggy`), `PlaceByUb=TRUE`
 (`roster_swap_ubplace_buggy`), `NewestPossible` (`roster_stall_buggy`),
-`OwnRoster` (`roster_dead_ownx_buggy`) and `DeadCounted`
-(`roster_dead_uncounted_buggy`).
+`OwnRoster` (`roster_dead_ownx_buggy`), `DeadCounted`
+(`roster_dead_uncounted_buggy`) and `DeadLevels`
+(`roster_dead_nolevel_buggy`).
 `JointAck` is refuted by no run with one device per change and is kept
 (vote 164). The Poison "acknamed" rule's handle condition matters only
 with five devices or more (`roster_ack_buggy` holds at three), argued by
@@ -526,13 +541,14 @@ invariants alone, vote 153's pick and possibility rule included
 
 `OwnRoster` is the root of vote 164's rollback family. Counted in the
 roster being picked, a content another roster's quorum acknowledged could
-read as impossible, and three of vote 164's traces lost one that way: an
+read as impossible, and four of vote 164's traces lost one that way: an
 add's final beside the claim the old roster acknowledged at that gen,
 taken by the four-device roster's scan (`roster_nopoison_buggy`) or its
 plain open (`roster_plain_buggy`), and a remove's reservation carrying
 the new roster beside the old roster's acknowledged claim
-(`roster_rm_code`). With `OwnRoster` an acknowledged content always
-could have been, and none of the three fails: each exhausts its state
+(`roster_rm_code`, and with `PreferOwn` but not `RemoveLikeAdd`
+`roster_preferown_rmtoday_buggy`). With `OwnRoster` an acknowledged
+content always could have been, and none of the four fails: each exhausts its state
 space or runs out its time cap clean, and turning `OwnRoster` off alone
 brings each violation back while turning `NewestPossible` off alone does
 not (attribution probes, 2026-12-01). The rules that guarded them stay
