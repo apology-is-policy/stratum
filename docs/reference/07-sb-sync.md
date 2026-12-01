@@ -527,10 +527,16 @@ Roster changes (specs/roster.tla; vote 164; OPEN-BUGS (aq))
     STM_EQUORUM before writing (review round 1 F3: it wrote, failed and
     wedged). So a pool short of its quorum takes no roster change: two
     devices, one FAULTED, can neither add a device nor remove that one
-    (the reservation needs both of the old roster's); rejoin it (the
-    declare-dead removal is OPEN-BUGS (ap)). stm_sync_remove_device,
-    stm_sync_finish_evacuation and stm_sync_replace_device_online refuse
-    STM_EBUSY while a change no commit has acknowledged is pending. An
+    (the reservation needs both of the old roster's); rejoin it
+    (stm_sync_open_dead cannot remove it either: STM_EQUORUM).
+    stm_sync_remove_device, stm_sync_finish_evacuation and
+    stm_sync_replace_device_online refuse STM_EBUSY while a change no
+    commit has acknowledged is pending. A removal that would leave fewer
+    live devices than the larger of the caller's floor and the pool's
+    mirror width refuses STM_EINVAL before writing (sync_removal_floor;
+    OPEN-BUGS (bg): committed, it left a pool every later open refused
+    STM_ECORRUPT, since the open decodes the redundancy profile against
+    the live devices). An
     added device that is FAULTED, has no bdev or was opened read-only
     refuses STM_EIO before any write (review round 3 F2: a read-only one
     took the reservation, failed the final STM_EROFS and wedged). While a failed commit's retry is pending the change is
@@ -693,7 +699,8 @@ first record went answers `STM_EWEDGED` and the sync wedges.
    bdev), may have confirmed a commit the others did not. Such a pool
    opens only read-only, every device there opened read-only: STM_EROFS
    otherwise, writing nothing (vote 163 Q1, OPEN-BUGS (an)). The way out
-   is to replace the device or remove its slot (OPEN-BUGS (ap)).
+   is stm_sync_open_dead, which declares such slots dead and removes them
+   (below, OPEN-BUGS (ap)).
    If no device gave a uberblock and one refused, the open answers
    STM_EIO, not STM_ENOENT (an unreadable pool is not a fresh one), and
    STM_ENOENT when every unknown vote is a blank disk (no record, no
@@ -703,14 +710,26 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      sort valid gens desc
      auth = gens[quorum - 1]        // kth largest, where k = floor(N/2)+1
    Quorum < k: return STM_EQUORUM.
-   Unknown votes (vote 153; quorum.tla Mount, MountHigh): each could be
-   as high as any, so the gen a quorum may hold is at most
-     ceiling = gens[quorum - unknown - 1]
-   ceiling > auth: return STM_EIO, writing nothing. auth could roll back
-   a commit those devices and the others above it acknowledged, and the
-   claim at auth + 1 would overwrite it. So the no-rollback rule above
-   holds for any pool.
-   A device read whose newest is more than one gen past auth: return
+   Unknown votes (votes 153 and 166; quorum.tla Mount, TopGen): each
+   could be as high as any, so a commit above auth may have been
+   acknowledged. From the highest gen read down to auth + 1 (two gens at
+   most: a device more than one past the gen taken refuses, below) the
+   pick looks for a gen at which a content held there could have been
+   acknowledged (step 3's rule), and takes the newest such gen instead of
+   auth, with its content when only one could have been there (two:
+   STM_EIO, writing nothing). With none, auth, as before. Vote 153
+   refused (STM_EIO) whenever the unknown votes could raise the gen, and a
+   pool one unknown vote left with a single possible answer never opened
+   (quorum_stall_buggy.cfg, roster_stall_buggy.cfg). A gen taken above
+   auth leans on an unknown vote, so the open is read-only (a writable
+   one refuses STM_EROFS, writing nothing; vote 163 Q1): writable, it
+   claimed on the devices it read, each open one gen higher, until the
+   unknown device came back beside a ring every open then refused by the
+   bound below (quorum.tla NewestNearAuth, a finding of the model). The
+   gen taken is never below an acknowledged commit; above auth it may be
+   one nothing acknowledged, which the read-only open loses nothing by
+   reading.
+   A device read whose newest is more than one gen past the gen taken: return
    STM_EIO, writing nothing. No write puts a device more than one gen
    past a quorum of the roster it was written under (quorum.tla
    NewestNearAuth: the claim and a reservation go to auth + 1, the final
@@ -750,7 +769,17 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      (Phase 1' above), while an acknowledged final is never written
      again.
      A group could have been acknowledged when its holders, the hidden
-     devices and the unknown votes reach quorum. One such group is
+     devices and the unknown votes reach a quorum of the roster its
+     uberblock carries (vote 166, roster.tla OwnRoster,
+     sync_group_may_ack): its holders in that roster, that roster's
+     hidden and unknown slots, and its slots this pick cannot read
+     (REMOVED here, another device uuid, past the roster picked) count,
+     against that roster's live slots; a roster that does not decode
+     counts as possible. Counted in the roster picked, a remove of a
+     missing device that crashed with its final on one device read that
+     final as possibly acknowledged through the missing vote, which the
+     final's own roster no longer holds, and no roster's pick ever took
+     its own content again (roster_dead_ownx_buggy.cfg). One such group is
      canonical (a group of quorum holders is one, and then no other
      is); two: STM_EIO, writing nothing, the hidden devices and the
      unknown votes could decide it; none: nothing at auth_gen was
@@ -815,11 +844,11 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      any device, and a missing one is never written, the open being
      read-only then (step 1).
      A pool whose live devices sit at different gens (a write some took
-     and others missed, then a crash) with a slot missing can refuse
-     every open, read-only too (STM_EIO): the missing slot is an unknown
-     vote that could hold the newest acknowledged commit (step 2), and
-     the same handles fit a pool whose absent device took it. The spec
-     promises ScanNotStuck only with no swapped disk (roster.tla).
+     and others missed, then a crash) with a slot missing opens
+     read-only at the newest gen at which one content could have been
+     acknowledged (step 2; roster.tla PickNotStuckUnknown), and refuses
+     every open (STM_EIO) when two could have been there: the missing
+     slot is an unknown vote that could decide between them.
      If quorum confirmed it, and every device the claim needs did:
          auth_gen := claim_gen.
          current_gen := claim_gen + 2            // next commit's target
@@ -874,8 +903,11 @@ carries it, or a roster it picks as: rosters that differ only in
 FAULTED/EVACUATING/ONLINE give one pick (a state counts there only as
 REMOVED or not), and one of them is tried for all. `out` gets the pool
 uuid, the device count and the devices of the answer's own roster, each
-bdev the matched handle or NULL, ready for `stm_pool_open` (an ONLINE slot
-with no device it refuses, OPEN-BUGS (an)).
+bdev the matched handle or NULL, ready for `stm_pool_open`. A live slot
+with no handle is presented FAULTED (`stm_pool_open` refuses an ONLINE slot
+without a bdev, OPEN-BUGS (an)); the open takes the answer as the
+uberblock's roster all the same (`sync_pool_is_ub_roster`: the rosters
+differ only in slots FAULTED here with no bdev), the slot an unknown vote.
 
 The answer is the newest accepted roster, the one whose pick takes the
 highest gen. A write of gen g comes from a session whose authoritative
@@ -937,6 +969,50 @@ the scan as it comes.
 The open runs the same scan over the devices it is handed (mount flow
 step 4; OPEN-BUGS (aw)), so an open and a scan of the same devices
 mount the same content.
+
+### Declaring a device dead (OPEN-BUGS (ap); vote 163 Q1, vote 166)
+
+A slot whose device is missing keeps every open read-only (mount flow
+step 1), and replace refuses a FAULTED slot, so a dead disk needs its own
+way out: `stm_sync_open_dead`, an open that names the missing slots dead
+(`dead`, bit i for slot i; specs/roster.tla `DeadOpen`).
+
+- The pick runs as the plain open's, the dead slots unknown votes
+  (`DeadCounted`): it mounts what a plain open would, never a gen the
+  survivors alone would answer below an acknowledged commit
+  (`roster_dead_uncounted_buggy.cfg`: a rollback).
+- The dead mask names missing slots only and all of them (a placed slot,
+  a REMOVED one or a bit past the roster: STM_EINVAL; a missing slot left
+  out: STM_EROFS), never slot 0, which holds every metadata block's first
+  copy (STM_ENOTSUPPORTED), and the removals must leave the larger of the
+  floor and the mirror width (STM_EINVAL). These checks run before any
+  write.
+- It writes: each dead slot turns FAULTED (`stm_pool_fail_device`; no write
+  reaches it again), the claim, then for each dead slot in turn its
+  removal (`sync_remove_dead`: as `stm_sync_remove_device`, but the slot's
+  allocator is detached and its tree dropped from the roots object, not
+  drained) and the commit that acknowledges it. The removal's final never
+  reaches the leaver (`sync_leaver_bdev` is NULL), and the joint
+  acknowledgement counts the survivors.
+- The session it returns has no dead slot, and is writable even at a gen
+  the plain open would take read-only: a dead device never comes back to
+  climb past it. Until the last dead slot is removed the session does
+  nothing else (`DeadPending`): a roster change that kept a dead slot
+  could leave a final no quorum of its own roster can read (a finding of
+  the model, `roster_dead.cfg` before the rule).
+- The removed slot's blocks stay in the records that place them, ghosts
+  (vote 166 Q2): reads, frees, reflinks and scrub skip a slot that left
+  (`sync_slot_left_locked`). Every record's first replica is on device 0,
+  so no block loses its last copy; the redundancy the dead device held is
+  not restored (OPEN-BUGS (bf)).
+- A removal or commit that fails closes the session and returns its
+  refusal; open again, declaring the slots still missing that are not yet
+  REMOVED (`a_dead_open_reopens_after_its_removal_crashed`). A two-device
+  pool can never declare one dead: the open needs a quorum of the roster
+  with the dead slot in it, both devices (STM_EQUORUM).
+- The contract on the caller: a disk declared dead never rejoins the pool
+  (`Rejoin` requires a device not dead); it comes back only as a new
+  device, added after its removal.
 
 ### Uberblock build helper
 

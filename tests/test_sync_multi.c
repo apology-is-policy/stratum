@@ -6692,10 +6692,11 @@ static void roster_of_device(stm_bdev *h[NDEV], size_t dev,
  * roster answers at 2. The final missing device 1 (ADD_FIN_MISSED_1):
  * devices 0 and 2 hold it, the newest, and the three-device roster
  * answers at 3; without device 2, which could hold it, that roster's pick
- * refuses and could hold a commit at 3, above the two-device roster's 2:
- * the scan refuses STM_EIO (roster.tla Poison), and so does the plain
- * open from device 1's own roster, writing nothing (PlainChecks). Each
- * failed change wedges the handle. */
+ * takes it at 3 all the same, the newest gen at which a content could
+ * have been acknowledged (vote 166; vote 153's rule refused, and so did
+ * the scan, roster.tla Poison), and the scan answers it. The plain open
+ * from device 1's own roster refuses STM_EIO, writing nothing
+ * (PlainChecks). Each failed change wedges the handle. */
 enum { ADD_ALL, ADD_FIN_ADDED, ADD_FIN_MISSED_ADDED, ADD_FIN_MISSED_1 };
 /* Two devices acknowledge gen 1; a third is added, the add's commit (2,
  * 3) failing on every copy of gen 3 on the devices of `fail`; a failed
