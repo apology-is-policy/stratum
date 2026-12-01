@@ -544,12 +544,20 @@ extern "C" {
  * where v35 reads labels 2 and 3. Fields unchanged; no upgrade path, as
  * at v34.
  *
+ * v35->v36 (vote 165): a device joining a pool (create, add, replace) has
+ * its labels cleared and then an identity record (stm_dev_identity) written
+ * to slot STM_UB_MIRROR_SLOT of every label, before its first uberblock.
+ * The open places a device by that record, so a member that missed every
+ * commit is a known vote, and a device without one (a blank disk, a disk
+ * that lost its labels) is missing. Uberblock fields unchanged; no upgrade
+ * path, as at v34: a v35 pool holds no identity records.
+ *
  * See `docs/phase-9.7-design.md` section 3.1 / section 3.3 + section 4 + section 5 for the
  * staging. */
-#define STM_UB_VERSION        35u
+#define STM_UB_VERSION        36u
 
 /* The oldest version this build reads: this one alone. */
-#define STM_UB_VERSION_MIN_COMPAT  35u
+#define STM_UB_VERSION_MIN_COMPAT  36u
 
 /* Fixed sizes. */
 #define STM_UB_SIZE           4096u                      /* one uberblock */
@@ -1078,6 +1086,53 @@ bool stm_ub_is_newer(const void *buf, size_t buf_len);
  * fields stm_ub_is_newer reads). The scan names it when nothing decodes. */
 bool stm_ub_is_older(const void *buf, size_t buf_len);
 
+/* ========================================================================= */
+/* Device identity record (v36, vote 165).                                    */
+/* ========================================================================= */
+
+/*
+ * Who a device is, written once when it joins a pool, after its labels are
+ * cleared and before its first uberblock, to slot STM_UB_MIRROR_SLOT of all
+ * STM_LABELS_PER_DEVICE labels (stm_sb_join_device). The open places a
+ * device by it: one holding no uberblock is then a member that missed every
+ * commit, a vote at generation 0, and one without it is missing however
+ * many uberblocks it holds, since only a device that kept its identity kept
+ * its history (specs/roster.tla, PlaceByUb). A device whose rings are lost
+ * while every identity copy survives is outside that: both live in the same
+ * labels. id_device_bytes is the size the device had when it joined (its
+ * roster entry's), which places labels 2 and 3. The csum is BLAKE3-256 of
+ * bytes [0, STM_UB_SIZE - 32), as an uberblock's; the magic is not
+ * STM_UB_MAGIC, so no scan of a commit ring takes it for an uberblock.
+ */
+#define STM_ID_MAGIC    UINT64_C(0x4e44495441525453) /* "STRATIDN" */
+#define STM_ID_VERSION  1u
+
+typedef struct {
+    le64    id_magic;                           /*   0 :  8 */
+    le32    id_version;                         /*   8 :  4 */
+    le32    id_flags;                           /*  12 :  4 -- zero */
+    le64    id_pool_uuid[2];                    /*  16 : 16 */
+    le64    id_device_uuid[2];                  /*  32 : 16 */
+    le64    id_device_bytes;                    /*  48 :  8 */
+    uint8_t id_reserved[STM_UB_SIZE - 56 - 32]; /*  56 : 4008 -- zero */
+    uint8_t id_csum[32];                        /* 4064 : 32 */
+} stm_dev_identity;
+
+_Static_assert(sizeof(stm_dev_identity) == STM_UB_SIZE,
+               "an identity record fills one label slot");
+
+/* Encode `id` into `buf` (at least STM_UB_SIZE bytes), its magic, version
+ * and csum set. STM_EINVAL on a NULL, STM_ERANGE on a short buffer. */
+STM_MUST_USE
+stm_status stm_id_encode(const stm_dev_identity *id, void *buf, size_t buf_len);
+
+/* Decode one slot's bytes. STM_ENOENT: no identity magic (a blank or a
+ * foreign slot); STM_EBADVERSION: the magic and another record version;
+ * STM_ECORRUPT: the magic and a csum that does not verify, nonzero flags,
+ * or a zero uuid; STM_ERANGE: buf_len != STM_UB_SIZE. */
+STM_MUST_USE
+stm_status stm_id_decode(const void *buf, size_t buf_len, stm_dev_identity *out);
+
 /* The ub_roster slot layout the sb layer reads (pool.h has the whole):
  * slot ub_device_id, STM_UB_ROSTER_SLOT_BYTES long, holds this device's
  * size, le64, at STM_UB_ROSTER_SIZE_OFF. */
@@ -1155,6 +1210,35 @@ stm_status stm_sb_label_write(stm_bdev *d, uint32_t label_idx,
 STM_MUST_USE
 stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
                                   const stm_uberblock *ub);
+
+/*
+ * Make `d` a member: zero every slot of its four labels (its layout must be
+ * set: labels 2 and 3 lie at stm_bdev_layout_bytes, the size it joins
+ * with), fsync, then write its identity record (pool_uuid, device_uuid,
+ * that size) to slot STM_UB_MIRROR_SLOT of every label and fsync again.
+ * Done before the device's first uberblock, by create, add and replace: a
+ * crash before the second fsync leaves a device the open counts missing,
+ * never one holding another pool's uberblocks beside this pool's identity.
+ * STM_OK only when every write and both fsyncs succeeded; else the first
+ * failure (STM_EROFS on a read-only device). STM_EINVAL on a zero uuid.
+ */
+STM_MUST_USE
+stm_status stm_sb_join_device(stm_bdev *d, const uint64_t pool_uuid[2],
+                              const uint64_t device_uuid[2]);
+
+/*
+ * Read `d`'s identity record: labels 0 and 1 first (their offsets need no
+ * layout), then labels 2 and 3 where the first record read, else the
+ * device's layout, puts them. STM_OK with `*out` from the first copy in
+ * label order that decodes. When none does: STM_EIO if a copy could not be
+ * read, else STM_ECORRUPT if a copy held the magic and failed its check,
+ * else STM_EBADVERSION if a copy is another record version, else
+ * STM_ENOENT (no copy holds one: a blank device, or one that lost its
+ * labels). Copies are written alike and never rewritten, so the first that
+ * decodes is the record.
+ */
+STM_MUST_USE
+stm_status stm_sb_identity_read(stm_bdev *d, stm_dev_identity *out);
 
 /*
  * Read the uberblock at (label_idx, slot_idx) from `d` and decode it
