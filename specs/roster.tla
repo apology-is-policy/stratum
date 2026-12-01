@@ -388,13 +388,15 @@ Change(R2, rres) ==
     /\ phase' = "Res"
 
 \* Vote 163 Q1 ("RW after"): while a device declared dead is in the
-\* session's roster and still missing, the session removes such devices
-\* and nothing else (the code: a missing slot keeps the plain open
-\* read-only, and a dead open removes before it returns).
+\* session's roster and still missing (unreadable, or a disk no identity
+\* places: a blank swapped in), the session removes such devices and
+\* nothing else (the code: a missing slot keeps the plain open read-only,
+\* and a dead open removes before it returns).
+Missing(d) == d \in faulted \/ ~Placed(d)
 \* Removing a live one first left a roster that holds the dead device: its
 \* final, on one survivor, could have been acknowledged with the dead vote
 \* and could never be read by its own roster's quorum (DeadNotStuck).
-DeadPending == dead \cap faulted \cap s_roster # {}
+DeadPending == \E d \in dead \cap s_roster : Missing(d)
 
 BeginAdd(d) ==
     /\ phase = "Idle" /\ adds < MaxAdds /\ s_auth + 2 <= MaxGen
@@ -413,7 +415,7 @@ BeginAdd(d) ==
 BeginRemove(d) ==
     /\ phase = "Idle" /\ removes < MaxRemoves /\ s_auth + 2 <= MaxGen
     /\ d \in s_roster /\ Cardinality(s_roster) >= 2
-    /\ DeadPending => d \in dead \cap faulted
+    /\ DeadPending => (d \in dead /\ Missing(d))
     /\ Change(s_roster \ {d},
               IF RemoveLikeAdd THEN s_roster ELSE s_roster \ {d})
     /\ removes' = removes + 1
@@ -744,12 +746,13 @@ ScanAnswersCurrent ==
         \A S \in SUBSET (Dev \ s_roster) : Answer(s_roster \cup S) # {}
 
 \* (ap): every device read but the dead, every disk swapped in among them
-\* declared dead too: the scan answers. A remove of a dead device that
+\* declared dead too: the scan over every device it can read answers (a
+\* declared device that came back is read). A remove of a dead device that
 \* crashed mid-change included (OwnRoster).
 DeadNotStuck ==
     (/\ phase = "Down" /\ faulted \subseteq dead
      /\ \A d \in (Old \cup added) \ dead : ident[d])
-        => Answer(Dev \ dead) # {}
+        => Answer(Dev \ faulted) # {}
 
 \* Reachability witness, expected VIOLATED (roster_dead_reach.cfg): a dead
 \* device's remove commits.
