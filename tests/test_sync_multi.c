@@ -7691,6 +7691,7 @@ STM_TEST(sync_multi_a_reopen_claims_to_a_member_holding_no_uberblock) {
     STM_ASSERT(s == NULL);
     STM_ASSERT(holds_gen(b[0], 2) && holds_gen(b[1], 2) && !holds_gen(b[2], 2));
     STM_ASSERT(!holds_gen(b[2], 1));
+    drop_sync(&s);
     drop_alloc(&a);
     drop_pool(&p);
 
@@ -7756,6 +7757,7 @@ STM_TEST(sync_multi_a_faulted_member_holding_no_uberblock_refuses_the_open) {
     STM_ASSERT_ERR(stm_sync_open(p, a, make_wk(), NULL, NULL, &s), STM_EIO);
     STM_ASSERT_EQ(v5_writes(3, b) - w0, 0u);
     STM_ASSERT(s == NULL);
+    drop_sync(&s);
     STM_ASSERT_OK(stm_pool_rejoin_device(p, 2));
     STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));  /* 2 */
     STM_ASSERT(holds_gen(b[0], 2) && holds_gen(b[1], 2) && holds_gen(b[2], 2));
