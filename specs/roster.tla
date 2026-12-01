@@ -154,12 +154,6 @@ HeldAt(X, H, a) ==
 Possible(X, H, a, c) ==
     Cardinality(HoldersOf(X, H, a, c)) + Cardinality(Unk(X, H))
 
-PickOK(X, H) ==
-    /\ Cardinality(Rd(X, H)) >= Q(X)
-    /\ VQG(X, H) = High(X, H)
-    /\ VQG(X, H) > 0
-    /\ \A d \in Rd(X, H) : DevGen(d) <= VQG(X, H) + 1
-
 NONE == <<0, 0>>
 
 \* The pick <<gen, content>>, or NONE. The ring read admits a content no
@@ -170,9 +164,14 @@ RingOK(X, H, a) ==
     { c1 \in HeldAt(X, H, a) :
         \A c2 \in HeldAt(X, H, a) \ {c1} : Possible(X, H, a, c2) < Q(X) }
 Pick(X, H) ==
-    IF ~PickOK(X, H) THEN NONE
-    ELSE LET a  == VQG(X, H)
-             ok == RingOK(X, H, a)
+    LET a == VQG(X, H)
+        okq == /\ Cardinality(Rd(X, H)) >= Q(X)
+               /\ a = High(X, H)
+               /\ a > 0
+               /\ \A d \in Rd(X, H) : DevGen(d) <= a + 1
+    IN
+    IF ~okq THEN NONE
+    ELSE LET ok == RingOK(X, H, a)
              own == { c \in ok : croster[c] = X }
              cs  == IF PreferOwn /\ own # {} THEN own ELSE ok
          IN  IF ok = {} THEN NONE
@@ -187,24 +186,18 @@ Pick(X, H) ==
 
 Accepts(X, H) == Pick(X, H) # NONE /\ croster[Pick(X, H)[2]] = X
 
-\* The scan over handles H: a blank device names no slot.
+\* The scan over handles H: a blank device names no slot. SH = ScanH(H).
 ScanH(H) == { d \in H : DevGen(d) > 0 }
-Named0(H) == { croster[Newest(d)] : d \in ScanH(H) }
-\* A roster a named roster's pick carries is tried too.
-RECURSIVE NamedN(_, _)
-NamedN(H, k) ==
-    IF k = 0 THEN Named0(H)
-    ELSE LET P == NamedN(H, k - 1)
-         IN  P \cup { croster[Pick(Y, ScanH(H))[2]] :
-                        Y \in { Y2 \in P : Pick(Y2, ScanH(H)) # NONE } }
-Named(H) == NamedN(H, 4)
-
-AccSet(H) ==
-    { <<Y, Pick(Y, ScanH(H))[1], Pick(Y, ScanH(H))[2]>> :
-        Y \in { Y2 \in Named(H) : Accepts(Y2, ScanH(H)) } }
-Refusers(H) == { Y \in Named(H) : Pick(Y, ScanH(H)) = NONE }
-NamedAt(H, Y) == { DevGen(d) : d \in { e \in ScanH(H) :
-                                          croster[Newest(e)] = Y } }
+Named0(SH) == { croster[Newest(d)] : d \in SH }
+\* A roster a named roster's pick carries is tried too, to four steps: P
+\* the rosters reached, F those first reached at the last step.
+RECURSIVE Close(_, _, _, _)
+Close(SH, P, F, k) ==
+    IF k = 0 THEN P
+    ELSE LET new == { croster[p[2]] : p \in { Pick(Y, SH) : Y \in F } \ {NONE} }
+                    \ P
+         IN  Close(SH, P \cup new, new, k - 1)
+NamedAt(SH, Y) == { DevGen(d) : d \in { e \in SH : croster[Newest(e)] = Y } }
 \* A content carrying Y other than c could be acknowledged at gen g: one
 \* no handle read holds (the unknown votes alone a quorum), or one held.
 MayAckAt(Y, SH, g, c) ==
@@ -213,32 +206,38 @@ MayAckAt(Y, SH, g, c) ==
           c2 # c /\ croster[c2] = Y /\ Possible(Y, SH, g, c2) >= Q(Y)
 MayAckFrom(Y, SH, amax, c) ==
     \E g \in amax..MaxGen : MayAckAt(Y, SH, g, IF g = amax THEN c ELSE 0)
-NamedNear(H, Y, amax) == \E g \in NamedAt(H, Y) : g + 1 >= amax
-Poisons(H, Y, amax, c) ==
-    CASE Poison = "all"      -> High(Y, ScanH(H)) >= amax
-      [] Poison = "named"    -> High(Y, ScanH(H)) >= amax /\ NamedNear(H, Y, amax)
-      [] Poison = "ack"      -> MayAckFrom(Y, ScanH(H), amax, c)
-      [] Poison = "acknamed" -> MayAckFrom(Y, ScanH(H), amax, c)
-                                /\ NamedNear(H, Y, amax)
+NamedNear(SH, Y, amax) == \E g \in NamedAt(SH, Y) : g + 1 >= amax
+Poisons(SH, Y, amax, c) ==
+    CASE Poison = "all"      -> High(Y, SH) >= amax
+      [] Poison = "named"    -> High(Y, SH) >= amax /\ NamedNear(SH, Y, amax)
+      [] Poison = "ack"      -> MayAckFrom(Y, SH, amax, c)
+      [] Poison = "acknamed" -> MayAckFrom(Y, SH, amax, c)
+                                /\ NamedNear(SH, Y, amax)
       [] OTHER               -> FALSE
 
-\* The scan's answer: {} refuses, else one <<roster, gen, content>>.
+\* The scan's answer: {} refuses, else one <<roster, gen, content>>. Each
+\* roster tried is picked once: PK pairs it with its pick.
 Answer(H) ==
-    LET ok == AccSet(H)
+    LET SH == ScanH(H)
+        N0 == Named0(SH)
+        PK == { <<Y, Pick(Y, SH)>> : Y \in Close(SH, N0, N0, 4) }
+        ok == { <<u[1], u[2][1], u[2][2]>> :
+                  u \in { v \in PK : v[2] # NONE /\ croster[v[2][2]] = v[1] } }
+        refusers == { v[1] : v \in { u \in PK : u[2] = NONE } }
     IN  IF ok = {} THEN {}
         ELSE IF NewestFirst
         THEN LET amax == MaxOf({ t[2] : t \in ok })
                  top  == { t \in ok : t[2] = amax }
                  poss == { t \in top :
-                           Possible(t[1], ScanH(H), t[2], t[3]) >= Q(t[1]) }
+                           Possible(t[1], SH, t[2], t[3]) >= Q(t[1]) }
                  pick == IF Cardinality({ t[3] : t \in top }) = 1 THEN top
                          ELSE IF ~TiePossible THEN {}
                          ELSE IF poss = {} THEN top
                          ELSE IF Cardinality({ t[3] : t \in poss }) = 1
                               THEN poss ELSE {}
-             IN  IF \E d \in ScanH(H) : DevGen(d) > amax + 1 THEN {}
-                 ELSE IF \E Y \in Refusers(H), t \in pick :
-                           Poisons(H, Y, amax, t[3]) THEN {}
+             IN  IF \E d \in SH : DevGen(d) > amax + 1 THEN {}
+                 ELSE IF \E Y \in refusers, t \in pick :
+                           Poisons(SH, Y, amax, t[3]) THEN {}
                  \* (neither content of a tie possibly acknowledged: either
                  \* may answer, so both are offered)
                  ELSE pick
