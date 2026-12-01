@@ -224,24 +224,26 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  *     records FAULTED), and a device there was opened writable;
  *   - writes a claim at authoritative_gen + 1 to every device not REMOVED
  *     or FAULTED, per the MountGenBump invariant (sync.tla). The claim
- *     needs every device holding no uberblock (a pool whose first commit
- *     failed short of it; no scan can place it until it holds one:
+ *     needs every device holding no uberblock in place (a pool whose
+ *     first commit failed short of it, or uberblock bytes only outside
+ *     their slots; no scan can place it until it holds one:
  *     specs/roster.tla's Init) and, while the newest uberblock is the
  *     first (authoritative_gen 1), every device whose ring could not be
- *     read or held uberblock bytes only outside their slots, since it may
- *     hold none. So a pool never committed past its creation, with a
+ *     read, since it may hold none. So a pool never committed past its creation, with a
  *     device the open cannot read, refuses a writable open whose claim
  *     cannot write that device (STM_EIO, or STM_EQUORUM beside another
  *     needed device); one that still takes writes gets the claim, and
  *     opened read-only the pool mounts read-only. After gen 1 a device
  *     the open cannot read is an unknown vote, so a device that lost its
  *     uberblocks, or a blank disk put in a slot, is outside this while
- *     unreadable: the session runs without it, and after a crash in a
- *     commit, once it reads blank, every open refuses STM_EIO. Replace a
- *     disk through stm_sync_replace_device_online. These devices are
- *     written first, and one that fails stops
- *     the claim before any other device takes it: the open refuses with
- *     its error (STM_EIO) or STM_EQUORUM. Those that took it hold a claim
+ *     unreadable: the session runs without it, and after a crash that
+ *     leaves the live devices at different gens (a write some took and
+ *     others missed), once it reads blank, every open refuses STM_EIO;
+ *     otherwise the next open that reads it adopts it. Replace a disk
+ *     through stm_sync_replace_device_online. These devices are written
+ *     first, and one that fails stops the claim before any device outside
+ *     them takes it: the open refuses with its error (STM_EIO) or
+ *     STM_EQUORUM. Those that took it hold a claim
  *     at authoritative_gen + 1, which moves no scan's answer: each turns
  *     an unknown vote into a device one past, and the newest-past rule
  *     counts the two alike. With quorum, and every device the claim
@@ -250,8 +252,8 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  *     When fewer than quorum took it, no device failed other than
  *     read-only and one answered read-only, the pool opens read-only with
  *     auth_gen unchanged (every mutating call then answers STM_EROFS).
- *     Otherwise the open fails STM_EQUORUM (a one-device pool: its
- *     device's error).
+ *     Otherwise the open fails STM_EQUORUM, or, when no device confirmed
+ *     it and none answered read-only, the error a device returned.
  *   - if the uberblock carries a valid `ub_alloc_root`, calls
  *     stm_alloc_load_tree_at(a, paddr) to rehydrate the tree.
  *
