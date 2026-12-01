@@ -404,7 +404,10 @@ differs from the one tried wedges), and an open's claim needs every
 member that holds no uberblock (a pool whose first commit failed short
 of it) and, while the newest uberblock is the first, every member it
 cannot read; it goes to those first, since no scan can place a device
-that holds none.
+that holds none. A device that loses its uberblocks, or a blank disk put
+in a slot, that the open cannot read after gen 1 is outside this (and
+outside the model, which has neither): after a crash every open refuses.
+Vote 165's device identity record closes it.
 
 Invariants:
 - `MountKeepsPublished` -- no mount loses the last acknowledged final
@@ -454,10 +457,13 @@ device writes mid-commit so the code's own order makes each state),
 `a_change_counts_no_read_only_device`,
 `a_first_reopen_needs_a_member_it_cannot_read`,
 `an_added_read_only_device_refuses_the_add`,
-`a_read_only_leaver_counts_no_vote` and
-`a_fresh_retry_after_engine_data_wedges`. Each rule switched off
+`a_read_only_leaver_counts_no_vote`,
+`a_fresh_retry_after_engine_data_wedges`,
+`a_member_holding_only_a_misplaced_copy_is_needed_at_gen_1` and
+`a_blank_disk_unread_at_the_open_is_outside_the_guarantee` (the
+residual, pinned on its safe side). Each rule switched off
 in the code turns at least one of them red (mutation runs through
-review round 3, 2026-12-01), but two: `TiePossible` (every tie the code reaches is refused first by
+review round 4, 2026-12-01), but two: `TiePossible` (every tie the code reaches is refused first by
 the poison, so `roster_strict_tie_buggy.cfg` is its regression) and the
 poison counting a device whose copies of a gen read neither blank nor
 valid as an unknown vote (as the pick counts a hidden device; no state

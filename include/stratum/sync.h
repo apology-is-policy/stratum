@@ -219,19 +219,27 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  *   - refuses STM_EROFS, writing nothing, when a slot not REMOVED has no
  *     device (a FAULTED one, which stm_pool_open admits) and a device
  *     there was opened writable: such a pool opens read-only only;
- *   - refuses STM_EIO, writing nothing, when a device not REMOVED holds
- *     no uberblock and is FAULTED (a blank disk handed in for a slot the
- *     roster records FAULTED), and a device there was opened writable;
+ *   - refuses STM_EIO, writing nothing, when a device the claim needs
+ *     (below) is FAULTED (a blank disk handed in for a slot the roster
+ *     records FAULTED), and a device there was opened writable;
  *   - writes a claim at authoritative_gen + 1 to every device not REMOVED
  *     or FAULTED, per the MountGenBump invariant (sync.tla). The claim
  *     needs every device holding no uberblock (a pool whose first commit
  *     failed short of it; no scan can place it until it holds one:
  *     specs/roster.tla's Init) and, while the newest uberblock is the
  *     first (authoritative_gen 1), every device whose ring could not be
- *     read, since it may hold none. So a pool never committed past its
- *     creation, with a device the open cannot read, refuses a writable
- *     open (STM_EIO) until the device is back; opened read-only it
- *     mounts. These devices are written first, and one that fails stops
+ *     read or held uberblock bytes only outside their slots, since it may
+ *     hold none. So a pool never committed past its creation, with a
+ *     device the open cannot read, refuses a writable open whose claim
+ *     cannot write that device (STM_EIO, or STM_EQUORUM beside another
+ *     needed device); one that still takes writes gets the claim, and
+ *     opened read-only the pool mounts read-only. After gen 1 a device
+ *     the open cannot read is an unknown vote, so a device that lost its
+ *     uberblocks, or a blank disk put in a slot, is outside this while
+ *     unreadable: the session runs without it, and after a crash in a
+ *     commit, once it reads blank, every open refuses STM_EIO. Replace a
+ *     disk through stm_sync_replace_device_online. These devices are
+ *     written first, and one that fails stops
  *     the claim before any other device takes it: the open refuses with
  *     its error (STM_EIO) or STM_EQUORUM. Those that took it hold a claim
  *     at authoritative_gen + 1, which moves no scan's answer: each turns
@@ -447,7 +455,8 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
  * which gen 1 cannot reuse, so the retry writes them anew). Reopen: the
  * open answers the final tried when a quorum took it, and its claim
  * reaches the rest; with fewer it answers STM_EQUORUM, and with none
- * STM_ENOENT (create the pool again; nothing was acknowledged).
+ * STM_ENOENT (STM_EIO while a device cannot be read; create the pool
+ * again, nothing was acknowledged).
  *
  * A 2-phase commit's retry rebuilds its final. When the caller
  * changed anything between the attempts, the final's gen can hold two
