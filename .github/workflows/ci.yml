@@ -32,7 +32,7 @@ jobs:
         run: |
           fails=0
           export STM_MGR_DIAG="$RUNNER_TEMP/mgr-diag.txt"
-          for i in 1 2 3 4 5 6; do
+          for i in 1 2 3 4 5 6 7 8 9 10; do
             echo "=== ITERATION $i $(date -u +%FT%TZ)"
             : > "$STM_MGR_DIAG"
             if KEYS_ONLY=held_terminal_legs python3 tests/manager_keys.py dist/stratum; then
@@ -42,5 +42,5 @@ jobs:
             fi
             sed "s/^/MGRDIAG $i /" "$STM_MGR_DIAG"
           done
-          echo "=== FAILS $fails of 6"
+          echo "=== FAILS $fails of 10"
           test "$fails" -eq 0

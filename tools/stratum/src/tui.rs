@@ -333,7 +333,17 @@ static ASKED_TO_STOP: AtomicBool = AtomicBool::new(false);
 /// The signal that asked first, for an end that has to read as that signal's own.
 static ASKED_BY: AtomicI32 = AtomicI32::new(0);
 
+/// DIAGNOSTIC: the diag file opened once, for the signal handler's write(2).
+static DIAG_FD: AtomicI32 = AtomicI32::new(-1);
+
 extern "C" fn ask_to_stop(sig: libc::c_int) {
+    let fd = DIAG_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let mut b = *b"SIGNAL 00 pid at handler\n";
+        b[7] = b'0' + ((sig / 10) % 10) as u8;
+        b[8] = b'0' + (sig % 10) as u8;
+        unsafe { libc::write(fd, b.as_ptr().cast(), b.len()) };
+    }
     let _ = ASKED_BY.compare_exchange(0, sig, Ordering::Relaxed, Ordering::Relaxed);
     ASKED_TO_STOP.store(true, Ordering::Relaxed);
 }
@@ -402,6 +412,16 @@ fn asked_by(noted: libc::c_int) -> libc::c_int {
 /// someone has chosen to ignore, as nohup and a
 /// shell's `&` do, stays ignored.
 pub fn stop_on_signals() {
+    if DIAG_FD.load(Ordering::Relaxed) < 0 {
+        if let Some(p) = std::env::var_os("STM_MGR_DIAG") {
+            use std::os::unix::ffi::OsStrExt as _;
+            if let Ok(c) = std::ffi::CString::new(p.as_bytes()) {
+                let fd = unsafe { libc::open(c.as_ptr(), libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_CLOEXEC, 0o600) };
+                DIAG_FD.store(fd, Ordering::Relaxed);
+            }
+        }
+    }
+    mgr_diag("SIGNALS SET");
     let handler = ask_to_stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
     unsafe {
         libc::signal(libc::SIGTERM, handler);
@@ -1801,7 +1821,9 @@ fn run_ui(
     } else {
         leave_screen_behind(terminal.backend_mut());
     }
+    mgr_diag(&format!("RUN_UI SCREEN LEFT front={front}"));
     put_back(job_control_caught);
+    mgr_diag("RUN_UI PUT BACK");
     unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &prev, std::ptr::null_mut()) };
     if front && terminal.show_cursor().is_ok() {
         drop(std::mem::ManuallyDrop::into_inner(terminal));
