@@ -2649,8 +2649,9 @@ static bool sync_ub_picks_as(const stm_uberblock *ub, const sync_roster *own,
  * uberblock taken could have been acknowledged at the gen taken.
  * *out_blank, if not NULL: the live slots whose device holds no uberblock
  * (its scan answered STM_ENOENT); *out_unread, if not NULL: the live slots
- * with a device whose ring could not be read (its scan answered STM_EIO), so
- * might hold none. */
+ * with a device whose ring could not be read (its scan answered STM_EIO) or
+ * held uberblock bytes only outside their slots (STM_ECORRUPT, no best
+ * gen), so might hold none. */
 static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                                       const stm_device_state state[],
                                       const sync_roster *own,
@@ -2721,8 +2722,12 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
             return sc;
         } else if (sc != STM_ENOENT) {
             unknown++;
-            if (out_unread && sc == STM_EIO &&
-                state[i] != STM_DEV_STATE_REMOVED)
+            /* No uberblock decoded in its own slot: a ring it could not
+             * read, or one whose only uberblock bytes lie outside their
+             * slot (a misdirected write). Either may be a member that
+             * holds none. */
+            if (out_unread && state[i] != STM_DEV_STATE_REMOVED &&
+                (sc == STM_EIO || (sc == STM_ECORRUPT && dw->best_gen == 0)))
                 *out_unread |= UINT64_C(1) << i;
         } else if (out_blank && state[i] != STM_DEV_STATE_REMOVED) {
             *out_blank |= UINT64_C(1) << i;
@@ -3476,7 +3481,11 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
      * uberblock is the first (gen 1), a member whose ring the open cannot
      * read may be one too, so the claim needs it as well (review round 3
      * F1); once a claim is acknowledged under this rule, every member holds
-     * one. One the claim cannot write refuses here, before any write. */
+     * one, unless a member later loses its uberblocks or a blank disk is
+     * put in its slot: one the open cannot read after gen 1 stays an
+     * unknown vote, outside this guarantee (vote 165's device identity
+     * closes it; review round 4 F1). A FAULTED one the claim would skip
+     * refuses here, before any write. */
     if (auth_gen == 1) blank |= unread;
     for (size_t i = 0; i < n; i++) {
         if (((blank >> i) & 1u) && pick_state[i] == STM_DEV_STATE_FAULTED) {
