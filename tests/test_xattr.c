@@ -672,11 +672,11 @@ STM_TEST(xattr_op_without_attach_refused) {
 /* Compile-time invariants.                                            */
 /* ------------------------------------------------------------------ */
 
-STM_TEST(xattr_ub_version_is_v35) {
-    /* STM_UB_VERSION 34 -> 35: labels 2 and 3 end at the device's
-     * recorded size. The xattr layer's on-disk value format is unchanged
+STM_TEST(xattr_ub_version_is_v36) {
+    /* STM_UB_VERSION 35 -> 36: a device identity record in slot 63 of
+     * each label. The xattr layer's on-disk value format is unchanged
      * since v26 but rides the latest version constant. */
-    STM_ASSERT_EQ((unsigned)STM_UB_VERSION, (unsigned)35u);
+    STM_ASSERT_EQ((unsigned)STM_UB_VERSION, (unsigned)36u);
 }
 
 /* ------------------------------------------------------------------ */

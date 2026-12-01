@@ -1128,8 +1128,9 @@ stm_status stm_id_encode(const stm_dev_identity *id, void *buf, size_t buf_len);
 
 /* Decode one slot's bytes. STM_ENOENT: no identity magic (a blank or a
  * foreign slot); STM_EBADVERSION: the magic and another record version;
- * STM_ECORRUPT: the magic and a csum that does not verify, nonzero flags,
- * or a zero uuid; STM_ERANGE: buf_len != STM_UB_SIZE. */
+ * STM_ECORRUPT: the magic and a csum that does not verify, or a verified
+ * record no build writes (nonzero flags or reserved bytes, a zero uuid, a
+ * device size no layout has); STM_ERANGE: buf_len != STM_UB_SIZE. */
 STM_MUST_USE
 stm_status stm_id_decode(const void *buf, size_t buf_len, stm_dev_identity *out);
 
@@ -1228,14 +1229,14 @@ stm_status stm_sb_join_device(stm_bdev *d, const uint64_t pool_uuid[2],
 
 /*
  * Read `d`'s identity record: labels 0 and 1 first (their offsets need no
- * layout), then labels 2 and 3 where the first record read, else the
- * device's layout, puts them. STM_OK with `*out` from the first copy in
- * label order that decodes. When none does: STM_EIO if a copy could not be
- * read, else STM_ECORRUPT if a copy held the magic and failed its check,
- * else STM_EBADVERSION if a copy is another record version, else
- * STM_ENOENT (no copy holds one: a blank device, or one that lost its
- * labels). Copies are written alike and never rewritten, so the first that
- * decodes is the record.
+ * layout), then labels 2 and 3 at the device's layout. STM_OK with `*out`
+ * from the first copy in label order that decodes; a tail copy also has to
+ * lie where its own id_device_bytes puts it. When none does: STM_EIO if a
+ * copy could not be read, else STM_ECORRUPT if a copy held the magic and
+ * failed a check, else STM_EBADVERSION if a copy is another record
+ * version, else STM_ENOENT (no copy holds one: a blank device, or one that
+ * lost its labels). Copies are written alike and never rewritten, so the
+ * first that decodes is the record.
  */
 STM_MUST_USE
 stm_status stm_sb_identity_read(stm_bdev *d, stm_dev_identity *out);

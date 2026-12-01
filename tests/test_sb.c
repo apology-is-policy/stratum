@@ -2531,4 +2531,357 @@ STM_TEST(sb_gen_read_refuses_a_newer_builds_uberblock) {
     unlink(g_tmp_path);
 }
 
+/* ========================================================================= */
+/* Device identity record (v36).                                              */
+/* ========================================================================= */
+
+static const uint64_t ID_POOL[2] = { UINT64_C(0x0123456789ABCDEF),
+                                     UINT64_C(0xFEDCBA9876543210) };
+static const uint64_t ID_DEV[2]  = { UINT64_C(0xDEADBEEFCAFEBABE), 7u };
+
+static void id_example(stm_dev_identity *id)
+{
+    memset(id, 0, sizeof *id);
+    id->id_pool_uuid[0] = stm_store_le64(ID_POOL[0]);
+    id->id_pool_uuid[1] = stm_store_le64(ID_POOL[1]);
+    id->id_device_uuid[0] = stm_store_le64(ID_DEV[0]);
+    id->id_device_uuid[1] = stm_store_le64(ID_DEV[1]);
+    id->id_device_bytes = stm_store_le64(SB_DEVICE_BYTES);
+}
+
+/* Recompute buf's csum, so a field edited in place still verifies. */
+static void id_resum(uint8_t buf[STM_UB_SIZE])
+{
+    stm_ub_csum(buf, STM_UB_SIZE, buf + offsetof(stm_dev_identity, id_csum));
+}
+
+/* Where label li's identity copy is, at a layout of `bytes`. */
+static uint64_t id_copy_off(uint64_t bytes, uint32_t li)
+{
+    uint64_t lo[STM_LABELS_PER_DEVICE];
+    STM_ASSERT_OK(stm_label_offsets(bytes, lo));
+    return lo[li] + (uint64_t)STM_UB_MIRROR_SLOT * STM_UB_SIZE;
+}
+
+STM_TEST(sb_identity_encode_decode_roundtrip) {
+    stm_dev_identity id, back;
+    id_example(&id);
+    uint8_t buf[STM_UB_SIZE];
+    STM_ASSERT_OK(stm_id_encode(&id, buf, sizeof buf));
+    STM_ASSERT_OK(stm_id_decode(buf, sizeof buf, &back));
+    STM_ASSERT_EQ(stm_load_le64(back.id_magic), STM_ID_MAGIC);
+    STM_ASSERT_EQ(stm_load_le32(back.id_version), STM_ID_VERSION);
+    STM_ASSERT_EQ(stm_load_le64(back.id_pool_uuid[0]), ID_POOL[0]);
+    STM_ASSERT_EQ(stm_load_le64(back.id_pool_uuid[1]), ID_POOL[1]);
+    STM_ASSERT_EQ(stm_load_le64(back.id_device_uuid[0]), ID_DEV[0]);
+    STM_ASSERT_EQ(stm_load_le64(back.id_device_uuid[1]), ID_DEV[1]);
+    STM_ASSERT_EQ(stm_load_le64(back.id_device_bytes), SB_DEVICE_BYTES);
+    STM_ASSERT_ERR(stm_id_encode(&id, buf, sizeof buf - 1u), STM_ERANGE);
+    STM_ASSERT_ERR(stm_id_encode(NULL, buf, sizeof buf), STM_EINVAL);
+    STM_ASSERT_ERR(stm_id_decode(buf, sizeof buf - 1u, &back), STM_ERANGE);
+    STM_ASSERT_ERR(stm_id_decode(NULL, sizeof buf, &back), STM_EINVAL);
+    /* Neither record is taken for the other. */
+    stm_uberblock ub;
+    STM_ASSERT_ERR(stm_ub_decode(buf, sizeof buf, &ub), STM_ENOENT);
+    fill_example(&ub);
+    uint8_t ubuf[STM_UB_SIZE];
+    STM_ASSERT_OK(stm_ub_encode(&ub, ubuf, sizeof ubuf));
+    STM_ASSERT_ERR(stm_id_decode(ubuf, sizeof ubuf, &back), STM_ENOENT);
+}
+
+/* Each refusal one field away from a record that decodes. */
+STM_TEST(sb_identity_decode_refusals) {
+    stm_dev_identity id, back;
+    uint8_t buf[STM_UB_SIZE];
+
+    uint8_t zero[STM_UB_SIZE];
+    memset(zero, 0, sizeof zero);
+    STM_ASSERT_ERR(stm_id_decode(zero, sizeof zero, &back), STM_ENOENT);
+
+    id_example(&id);
+    STM_ASSERT_OK(stm_id_encode(&id, buf, sizeof buf));
+    buf[0] ^= 1u;
+    id_resum(buf);
+    STM_ASSERT_ERR(stm_id_decode(buf, sizeof buf, &back), STM_ENOENT);
+
+    STM_ASSERT_OK(stm_id_encode(&id, buf, sizeof buf));
+    le32 v2 = stm_store_le32(STM_ID_VERSION + 1u);
+    memcpy(buf + offsetof(stm_dev_identity, id_version), v2.v, sizeof v2.v);
+    id_resum(buf);
+    STM_ASSERT_ERR(stm_id_decode(buf, sizeof buf, &back), STM_EBADVERSION);
+
+    STM_ASSERT_OK(stm_id_encode(&id, buf, sizeof buf));
+    buf[offsetof(stm_dev_identity, id_csum)] ^= 0x40u;
+    STM_ASSERT_ERR(stm_id_decode(buf, sizeof buf, &back), STM_ECORRUPT);
+    STM_ASSERT_OK(stm_id_encode(&id, buf, sizeof buf));
+    buf[offsetof(stm_dev_identity, id_device_uuid)] ^= 0x40u;
+    STM_ASSERT_ERR(stm_id_decode(buf, sizeof buf, &back), STM_ECORRUPT);
+
+    /* Verified, but no build writes it. */
+    id_example(&id);
+    id.id_flags = stm_store_le32(1u);
+    STM_ASSERT_OK(stm_id_encode(&id, buf, sizeof buf));
+    STM_ASSERT_ERR(stm_id_decode(buf, sizeof buf, &back), STM_ECORRUPT);
+
+    id_example(&id);
+    id.id_pool_uuid[0] = stm_store_le64(0);
+    id.id_pool_uuid[1] = stm_store_le64(0);
+    STM_ASSERT_OK(stm_id_encode(&id, buf, sizeof buf));
+    STM_ASSERT_ERR(stm_id_decode(buf, sizeof buf, &back), STM_ECORRUPT);
+    id.id_pool_uuid[1] = stm_store_le64(1u);
+    STM_ASSERT_OK(stm_id_encode(&id, buf, sizeof buf));
+    STM_ASSERT_OK(stm_id_decode(buf, sizeof buf, &back));
+
+    id_example(&id);
+    id.id_device_uuid[0] = stm_store_le64(0);
+    id.id_device_uuid[1] = stm_store_le64(0);
+    STM_ASSERT_OK(stm_id_encode(&id, buf, sizeof buf));
+    STM_ASSERT_ERR(stm_id_decode(buf, sizeof buf, &back), STM_ECORRUPT);
+    id.id_device_uuid[0] = stm_store_le64(1u);
+    STM_ASSERT_OK(stm_id_encode(&id, buf, sizeof buf));
+    STM_ASSERT_OK(stm_id_decode(buf, sizeof buf, &back));
+
+    id_example(&id);
+    id.id_device_bytes = stm_store_le64(4u * (uint64_t)STM_LABEL_SIZE - 1u);
+    STM_ASSERT_OK(stm_id_encode(&id, buf, sizeof buf));
+    STM_ASSERT_ERR(stm_id_decode(buf, sizeof buf, &back), STM_ECORRUPT);
+
+    id_example(&id);
+    id.id_reserved[sizeof id.id_reserved - 1u] = 1u;
+    STM_ASSERT_OK(stm_id_encode(&id, buf, sizeof buf));
+    STM_ASSERT_ERR(stm_id_decode(buf, sizeof buf, &back), STM_ECORRUPT);
+}
+
+/* A used device: the scan finds its uberblocks, and a foreign record sits
+ * in slot 63 of label 2. */
+static stm_bdev *id_used_device(const char *tag)
+{
+    stm_bdev *d = open_test_device(tag, SB_DEVICE_BYTES);
+    if (!d) return NULL;
+    sb_put_gen(d, 41);
+    sb_put_gen(d, 42);
+    uint8_t junk[STM_UB_SIZE];
+    memset(junk, 0x5a, sizeof junk);
+    if (stm_bdev_write(d, id_copy_off(SB_DEVICE_BYTES, 2), junk, sizeof junk) != STM_OK) {
+        stm_bdev_close(d);
+        return NULL;
+    }
+    return d;
+}
+
+STM_TEST(sb_join_device_clears_the_labels_then_writes_identity) {
+    stm_bdev *d = id_used_device("join");
+    STM_ASSERT(d != NULL);
+    stm_uberblock found;
+    stm_dev_identity id;
+    STM_ASSERT_OK(stm_sb_mount_scan(d, &found, NULL, NULL));
+    STM_ASSERT_EQ(stm_load_le64(found.ub_gen), 42u);
+    STM_ASSERT_ERR(stm_sb_identity_read(d, &id), STM_ENOENT);
+
+    STM_ASSERT_OK(stm_sb_join_device(d, ID_POOL, ID_DEV));
+    STM_ASSERT_ERR(stm_sb_mount_scan(d, &found, NULL, NULL), STM_ENOENT);
+    STM_ASSERT_OK(stm_sb_identity_read(d, &id));
+    STM_ASSERT_EQ(stm_load_le64(id.id_pool_uuid[0]), ID_POOL[0]);
+    STM_ASSERT_EQ(stm_load_le64(id.id_pool_uuid[1]), ID_POOL[1]);
+    STM_ASSERT_EQ(stm_load_le64(id.id_device_uuid[0]), ID_DEV[0]);
+    STM_ASSERT_EQ(stm_load_le64(id.id_device_uuid[1]), ID_DEV[1]);
+    STM_ASSERT_EQ(stm_load_le64(id.id_device_bytes), SB_DEVICE_BYTES);
+
+    /* Every copy, and every other slot of every label is zero. */
+    uint8_t buf[STM_UB_SIZE];
+    uint64_t lo[STM_LABELS_PER_DEVICE];
+    STM_ASSERT_OK(stm_label_offsets(SB_DEVICE_BYTES, lo));
+    for (uint32_t li = 0; li < STM_LABELS_PER_DEVICE; li++) {
+        STM_ASSERT_OK(stm_bdev_read(d, id_copy_off(SB_DEVICE_BYTES, li), buf, sizeof buf));
+        stm_dev_identity c;
+        STM_ASSERT_OK(stm_id_decode(buf, sizeof buf, &c));
+        STM_ASSERT_MEM_EQ(&c, &id, sizeof c);
+        for (uint32_t si = 0; si < STM_UB_MIRROR_SLOT; si++) {
+            STM_ASSERT_OK(stm_bdev_read(d, lo[li] + (uint64_t)si * STM_UB_SIZE, buf, sizeof buf));
+            uint8_t any = 0;
+            for (size_t i = 0; i < sizeof buf; i++) any |= buf[i];
+            STM_ASSERT_EQ(any, 0u);
+        }
+    }
+
+    /* A device joins with the size its layout says, not the size it has. */
+    STM_ASSERT_OK(stm_bdev_resize(d, 2u * SB_DEVICE_BYTES));
+    stm_bdev_set_layout_bytes(d, SB_DEVICE_BYTES);
+    STM_ASSERT_OK(stm_sb_join_device(d, ID_POOL, ID_DEV));
+    STM_ASSERT_OK(stm_sb_identity_read(d, &id));
+    STM_ASSERT_EQ(stm_load_le64(id.id_device_bytes), SB_DEVICE_BYTES);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+STM_TEST(sb_join_device_refusals) {
+    stm_bdev *d = id_used_device("joinref");
+    STM_ASSERT(d != NULL);
+    stm_uberblock found;
+    stm_dev_identity id;
+    const uint64_t zero[2] = { 0, 0 };
+
+    /* Each refusal writes nothing: the uberblocks still scan. */
+    STM_ASSERT_ERR(stm_sb_join_device(d, zero, ID_DEV), STM_EINVAL);
+    STM_ASSERT_ERR(stm_sb_join_device(d, ID_POOL, zero), STM_EINVAL);
+    STM_ASSERT_ERR(stm_sb_join_device(NULL, ID_POOL, ID_DEV), STM_EINVAL);
+    stm_bdev_set_layout_bytes(d, 2u * SB_DEVICE_BYTES);
+    STM_ASSERT_ERR(stm_sb_join_device(d, ID_POOL, ID_DEV), STM_ERANGE);
+    stm_bdev_set_layout_bytes(d, SB_DEVICE_BYTES);
+    STM_ASSERT_OK(stm_sb_mount_scan(d, &found, NULL, NULL));
+    STM_ASSERT_EQ(stm_load_le64(found.ub_gen), 42u);
+    stm_bdev_close(d);
+
+    stm_bdev_open_opts ro = stm_bdev_open_opts_default();
+    ro.read_only = true;
+    STM_ASSERT_OK(stm_bdev_open(g_tmp_path, &ro, &d));
+    STM_ASSERT_ERR(stm_sb_join_device(d, ID_POOL, ID_DEV), STM_EROFS);
+    STM_ASSERT_OK(stm_sb_mount_scan(d, &found, NULL, NULL));
+    STM_ASSERT_ERR(stm_sb_identity_read(d, &id), STM_ENOENT);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* Each of the join's ten device operations (four clears, a flush, four
+ * copies, a flush) fails in turn: the join fails, and no failure leaves an
+ * identity beside an uberblock the scan takes. */
+STM_TEST(sb_join_device_failing_at_each_step) {
+    stm_uberblock found;
+    stm_dev_identity id;
+    for (int64_t k = 1; k <= 11; k++) {
+        stm_bdev *d = id_used_device("joinfail");
+        STM_ASSERT(d != NULL);
+        uint32_t f0 = stm_bdev_inject_fired_count(d);
+        stm_bdev_inject_fail_after(d, k);
+        stm_status s = stm_sb_join_device(d, ID_POOL, ID_DEV);
+        stm_bdev_inject_fail_after(d, 0);
+        stm_status sid = stm_sb_identity_read(d, &id);
+        stm_status sub = stm_sb_mount_scan(d, &found, NULL, NULL);
+        if (k <= 10) {
+            STM_ASSERT_ERR(s, STM_EIO);
+            STM_ASSERT_EQ(stm_bdev_inject_fired_count(d) - f0, 1u);
+            STM_ASSERT(!(sid == STM_OK && sub == STM_OK));
+            /* Past the first flush the labels are clear; before it no
+             * copy was written. */
+            if (k > 5) STM_ASSERT_ERR(sub, STM_ENOENT);
+            else STM_ASSERT_ERR(sid, STM_ENOENT);
+        } else {
+            STM_ASSERT_OK(s);
+            STM_ASSERT_EQ(stm_bdev_inject_fired_count(d) - f0, 0u);
+            STM_ASSERT_OK(sid);
+            STM_ASSERT_ERR(sub, STM_ENOENT);
+        }
+        stm_bdev_close(d);
+        unlink(g_tmp_path);
+    }
+}
+
+static void id_put_copy(stm_bdev *d, uint64_t off, const uint8_t buf[STM_UB_SIZE])
+{
+    STM_ASSERT_OK(stm_bdev_write(d, off, buf, STM_UB_SIZE));
+}
+
+/* The status order when no copy decodes, and the first copy that does. */
+STM_TEST(sb_identity_read_statuses) {
+    stm_bdev *d = open_test_device("idread", SB_DEVICE_BYTES);
+    STM_ASSERT(d != NULL);
+    stm_dev_identity id;
+    STM_ASSERT_ERR(stm_sb_identity_read(d, &id), STM_ENOENT);
+    STM_ASSERT_OK(stm_sb_join_device(d, ID_POOL, ID_DEV));
+    STM_ASSERT_OK(stm_sb_identity_read(d, &id));
+
+    uint8_t good[STM_UB_SIZE], bad[STM_UB_SIZE], v2[STM_UB_SIZE], zero[STM_UB_SIZE];
+    STM_ASSERT_OK(stm_bdev_read(d, id_copy_off(SB_DEVICE_BYTES, 0), good, sizeof good));
+    memcpy(bad, good, sizeof bad);
+    bad[offsetof(stm_dev_identity, id_pool_uuid)] ^= 1u;
+    memcpy(v2, good, sizeof v2);
+    le32 ver = stm_store_le32(STM_ID_VERSION + 1u);
+    memcpy(v2 + offsetof(stm_dev_identity, id_version), ver.v, sizeof ver.v);
+    id_resum(v2);
+    memset(zero, 0, sizeof zero);
+    uint64_t off[STM_LABELS_PER_DEVICE];
+    for (uint32_t li = 0; li < STM_LABELS_PER_DEVICE; li++)
+        off[li] = id_copy_off(SB_DEVICE_BYTES, li);
+
+    /* Any one copy decoding is enough, the last one included. */
+    for (uint32_t keep = 0; keep < STM_LABELS_PER_DEVICE; keep++) {
+        for (uint32_t li = 0; li < STM_LABELS_PER_DEVICE; li++)
+            id_put_copy(d, off[li], li == keep ? good : bad);
+        STM_ASSERT_OK(stm_sb_identity_read(d, &id));
+        STM_ASSERT_EQ(stm_load_le64(id.id_device_uuid[0]), ID_DEV[0]);
+    }
+    for (uint32_t li = 0; li < STM_LABELS_PER_DEVICE; li++)
+        id_put_copy(d, off[li], good);
+
+    /* Unreadable copies: the next one answers; none, STM_EIO. */
+    stm_bdev_inject_read_range(d, off[0], off[0] + STM_UB_SIZE, -1, STM_EIO);
+    STM_ASSERT_OK(stm_sb_identity_read(d, &id));
+    for (uint32_t li = 1; li < STM_LABELS_PER_DEVICE; li++)
+        stm_bdev_inject_read_range(d, off[li], off[li] + STM_UB_SIZE, -1, STM_EIO);
+    STM_ASSERT_ERR(stm_sb_identity_read(d, &id), STM_EIO);
+    stm_bdev_inject_read_range_clear(d);
+
+    /* EIO over ECORRUPT over EBADVERSION over ENOENT. */
+    id_put_copy(d, off[0], zero);
+    id_put_copy(d, off[1], v2);
+    id_put_copy(d, off[2], bad);
+    id_put_copy(d, off[3], good);
+    stm_bdev_inject_read_range(d, off[3], off[3] + STM_UB_SIZE, -1, STM_EIO);
+    STM_ASSERT_ERR(stm_sb_identity_read(d, &id), STM_EIO);
+    stm_bdev_inject_read_range_clear(d);
+    id_put_copy(d, off[3], zero);
+    STM_ASSERT_ERR(stm_sb_identity_read(d, &id), STM_ECORRUPT);
+    id_put_copy(d, off[2], zero);
+    STM_ASSERT_ERR(stm_sb_identity_read(d, &id), STM_EBADVERSION);
+    id_put_copy(d, off[1], zero);
+    STM_ASSERT_ERR(stm_sb_identity_read(d, &id), STM_ENOENT);
+    id_put_copy(d, off[3], good);
+    STM_ASSERT_OK(stm_sb_identity_read(d, &id));
+
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* With the head copies gone, the tail is found at the handle's layout, and
+ * a tail copy counts only where its own size puts it. */
+STM_TEST(sb_identity_read_finds_the_tail_by_the_layout) {
+    stm_bdev *d = open_test_device("idtail", SB_DEVICE_BYTES);
+    STM_ASSERT(d != NULL);
+    stm_dev_identity id;
+    STM_ASSERT_OK(stm_sb_join_device(d, ID_POOL, ID_DEV));
+    uint8_t good[STM_UB_SIZE], zero[STM_UB_SIZE];
+    STM_ASSERT_OK(stm_bdev_read(d, id_copy_off(SB_DEVICE_BYTES, 0), good, sizeof good));
+    memset(zero, 0, sizeof zero);
+    id_put_copy(d, id_copy_off(SB_DEVICE_BYTES, 0), zero);
+    id_put_copy(d, id_copy_off(SB_DEVICE_BYTES, 1), zero);
+    STM_ASSERT_OK(stm_sb_identity_read(d, &id));
+    STM_ASSERT_EQ(stm_load_le64(id.id_device_bytes), SB_DEVICE_BYTES);
+
+    /* The device grew: at its new size the tail holds nothing, at the
+     * layout it joined with the copies are there. */
+    const uint64_t big = 2u * SB_DEVICE_BYTES;
+    STM_ASSERT_OK(stm_bdev_resize(d, big));
+    stm_bdev_set_layout_bytes(d, big);
+    STM_ASSERT_ERR(stm_sb_identity_read(d, &id), STM_ENOENT);
+    stm_bdev_set_layout_bytes(d, SB_DEVICE_BYTES);
+    STM_ASSERT_OK(stm_sb_identity_read(d, &id));
+
+    /* The joined-size record at the grown layout's tail lies where its
+     * size does not put it; re-encoded with that size it counts. */
+    stm_bdev_set_layout_bytes(d, big);
+    id_put_copy(d, id_copy_off(big, 2), good);
+    STM_ASSERT_ERR(stm_sb_identity_read(d, &id), STM_ECORRUPT);
+    stm_dev_identity rec;
+    STM_ASSERT_OK(stm_id_decode(good, sizeof good, &rec));
+    rec.id_device_bytes = stm_store_le64(big);
+    uint8_t moved[STM_UB_SIZE];
+    STM_ASSERT_OK(stm_id_encode(&rec, moved, sizeof moved));
+    id_put_copy(d, id_copy_off(big, 2), moved);
+    STM_ASSERT_OK(stm_sb_identity_read(d, &id));
+    STM_ASSERT_EQ(stm_load_le64(id.id_device_bytes), big);
+
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 STM_TEST_MAIN("sb")

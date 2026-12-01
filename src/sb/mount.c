@@ -14,6 +14,7 @@
 #include <stratum/super.h>
 #include <stratum/block.h>
 
+#include <stdlib.h>
 #include <string.h>
 
 /* Labels 0 and 1 lie at the head of the device, at offsets its size does
@@ -119,6 +120,115 @@ stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
     if (written >= STM_UB_COPIES_REQUIRED && f == STM_OK)
         return sb_device_short(d);
     return first != STM_OK ? first : f;
+}
+
+static bool sb_uuid_zero(const uint64_t uuid[2])
+{
+    return uuid[0] == 0 && uuid[1] == 0;
+}
+
+/* The labels are cleared and made durable before the identity goes down,
+ * so no crash leaves this pool's identity beside another pool's
+ * uberblocks; the identity is made durable before the caller's first
+ * uberblock, so none leaves an uberblock on a device without it. */
+stm_status stm_sb_join_device(stm_bdev *d, const uint64_t pool_uuid[2],
+                              const uint64_t device_uuid[2])
+{
+    if (!d || !pool_uuid || !device_uuid) return STM_EINVAL;
+    if (sb_uuid_zero(pool_uuid) || sb_uuid_zero(device_uuid)) return STM_EINVAL;
+    if (stm_bdev_is_read_only(d)) return STM_EROFS;
+    stm_status s = sb_device_short(d);
+    if (s != STM_OK) return s;
+    uint64_t layout = stm_bdev_layout_bytes(d);
+    uint64_t lo[STM_LABELS_PER_DEVICE];
+    s = stm_label_offsets(layout, lo);
+    if (s != STM_OK) return s;
+
+    void *zeros = calloc(1, STM_LABEL_SIZE);
+    if (!zeros) return STM_ENOMEM;
+    for (uint32_t li = 0; li < STM_LABELS_PER_DEVICE && s == STM_OK; li++)
+        s = stm_bdev_write(d, lo[li], zeros, STM_LABEL_SIZE);
+    free(zeros);
+    if (s != STM_OK) return s;
+    s = stm_bdev_fsync(d);
+    if (s != STM_OK) return s;
+
+    stm_dev_identity id;
+    memset(&id, 0, sizeof id);
+    id.id_pool_uuid[0] = stm_store_le64(pool_uuid[0]);
+    id.id_pool_uuid[1] = stm_store_le64(pool_uuid[1]);
+    id.id_device_uuid[0] = stm_store_le64(device_uuid[0]);
+    id.id_device_uuid[1] = stm_store_le64(device_uuid[1]);
+    id.id_device_bytes = stm_store_le64(layout);
+    uint8_t buf[STM_UB_SIZE];
+    s = stm_id_encode(&id, buf, sizeof buf);
+    if (s != STM_OK) return s;
+    for (uint32_t li = 0; li < STM_LABELS_PER_DEVICE && s == STM_OK; li++) {
+        uint64_t off = 0;
+        s = stm_ub_slot_offset(lo[li], STM_UB_MIRROR_SLOT, &off);
+        if (s == STM_OK) s = stm_bdev_write(d, off, buf, sizeof buf);
+    }
+    if (s != STM_OK) return s;
+    s = stm_bdev_fsync(d);
+    if (s != STM_OK) return s;
+    /* A cut made while the copies were written does not confirm them. */
+    return sb_device_short(d);
+}
+
+typedef struct {
+    bool eio, corrupt, badversion;
+} sb_id_seen;
+
+/* One copy: true with *out set when it decodes and its own size puts it
+ * where it was read (`label_off`), else false with why noted in `seen`. */
+static bool sb_id_copy(stm_bdev *d, uint32_t li, uint64_t label_off,
+                       stm_dev_identity *out, sb_id_seen *seen)
+{
+    uint64_t off = 0;
+    if (stm_ub_slot_offset(label_off, STM_UB_MIRROR_SLOT, &off) != STM_OK) {
+        seen->eio = true;
+        return false;
+    }
+    uint8_t buf[STM_UB_SIZE];
+    if (stm_bdev_read(d, off, buf, sizeof buf) != STM_OK) {
+        seen->eio = true;
+        return false;
+    }
+    stm_dev_identity rec;
+    stm_status s = stm_id_decode(buf, sizeof buf, &rec);
+    if (s == STM_OK && li >= SB_HEAD_LABELS) {
+        uint64_t at[STM_LABELS_PER_DEVICE];
+        if (stm_label_offsets(stm_load_le64(rec.id_device_bytes), at) != STM_OK ||
+            at[li] != label_off)
+            s = STM_ECORRUPT;
+    }
+    if (s == STM_OK) {
+        *out = rec;
+        return true;
+    }
+    if (s == STM_ECORRUPT) seen->corrupt = true;
+    else if (s == STM_EBADVERSION) seen->badversion = true;
+    return false;
+}
+
+stm_status stm_sb_identity_read(stm_bdev *d, stm_dev_identity *out)
+{
+    if (!d || !out) return STM_EINVAL;
+    sb_id_seen seen = { false, false, false };
+    for (uint32_t li = 0; li < SB_HEAD_LABELS; li++)
+        if (sb_id_copy(d, li, (uint64_t)li * STM_LABEL_SIZE, out, &seen))
+            return STM_OK;
+    /* No head copy decodes, so none says where the tail lies: the layout
+     * does. A layout no device can have holds no tail copy. */
+    uint64_t lo[STM_LABELS_PER_DEVICE];
+    if (stm_label_offsets(stm_bdev_layout_bytes(d), lo) == STM_OK) {
+        for (uint32_t li = SB_HEAD_LABELS; li < STM_LABELS_PER_DEVICE; li++)
+            if (sb_id_copy(d, li, lo[li], out, &seen)) return STM_OK;
+    }
+    if (seen.eio) return STM_EIO;
+    if (seen.corrupt) return STM_ECORRUPT;
+    if (seen.badversion) return STM_EBADVERSION;
+    return STM_ENOENT;
 }
 
 /* *out_unreadable: the device failed the read itself, as against a slot
@@ -312,8 +422,9 @@ static sb_slot_state sb_successor(stm_bdev *d,
  * reservation and a mount's claim carry the one they were built from,
  * which is older (sync.c). The writers of the one version the decode
  * accepts stamp it so: a writer that changes the stamp, or a version
- * range that admits another writer, changes this proof. */
-_Static_assert(STM_UB_VERSION == 35u && STM_UB_VERSION_MIN_COMPAT == 35u,
+ * range that admits another writer, changes this proof. v36 adds the
+ * identity record beside the ring and changes no uberblock writer. */
+_Static_assert(STM_UB_VERSION == 36u && STM_UB_VERSION_MIN_COMPAT == 36u,
                "re-check that only a final has ub_repair_log_root_gen == ub_gen");
 
 /* The scan's pick among differing copies of one generation (the first
