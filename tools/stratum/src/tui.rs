@@ -338,6 +338,31 @@ extern "C" fn ask_to_stop(sig: libc::c_int) {
     ASKED_TO_STOP.store(true, Ordering::Relaxed);
 }
 
+/// DIAGNOSTIC (OPEN-BUGS (bd)), never for main: one line to $STM_MGR_DIAG.
+pub(crate) fn mgr_diag(line: &str) {
+    use std::io::Write as _;
+    if let Some(p) = std::env::var_os("STM_MGR_DIAG") {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+            let _ = writeln!(f, "{t:.3} pid={} asked_by={} to_stop={} leaving={} held={} lines_held={} {line}",
+                unsafe { libc::getpid() }, ASKED_BY.load(Ordering::Relaxed), ASKED_TO_STOP.load(Ordering::Relaxed),
+                LEAVING.load(Ordering::Relaxed), TERMINAL_HELD.load(Ordering::Relaxed), LINES_HELD.load(Ordering::Relaxed));
+        }
+    }
+}
+
+fn diag_probe(fd: i32) -> String {
+    let mut attrs: libc::termios = unsafe { std::mem::zeroed() };
+    let a = unsafe { libc::tcgetattr(fd, &mut attrs) };
+    let ae = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let nothing = 0u8;
+    let w = unsafe { libc::write(fd, (&nothing as *const u8).cast(), 0) };
+    let we = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let pg = unsafe { libc::tcgetpgrp(fd) };
+    format!("fd{fd}: tcgetattr={a}/{ae} write0={w}/{we} tcgetpgrp={pg} mypgrp={} tostop={}",
+        unsafe { libc::getpgrp() }, (attrs.c_lflag & libc::TOSTOP) != 0)
+}
+
 /// For a wait on the UI thread, where the input loop cannot notice a signal.
 pub fn stop_requested() -> bool {
     ASKED_TO_STOP.load(Ordering::Relaxed)
@@ -413,6 +438,8 @@ fn exit_when_terminal_goes(ttys: Vec<i32>, copy: Option<std::os::fd::OwnedFd>, s
         // Every one of them: a read-only descriptor answers the write with EBADF, which
         // says nothing, so on macOS it could not see the terminal go.
         if ttys.iter().copied().chain(own).any(terminal_gone) {
+            let probes: Vec<String> = ttys.iter().copied().chain(own).map(diag_probe).collect();
+            mgr_diag(&format!("WATCHER EXIT 129: {}", probes.join("; ")));
             if let Some(dir) = &session_dir {
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -577,6 +604,7 @@ pub(crate) fn end_if_terminal_held() {
             }
         }
     }
+    mgr_diag(&format!("HELD END code={}", held_end_code(asked_by(ASKED_BY.load(Ordering::Relaxed)))));
     unsafe { libc::_exit(held_end_code(asked_by(ASKED_BY.load(Ordering::Relaxed)))) }
 }
 
@@ -771,6 +799,7 @@ impl io::Write for OwnOutput {
             // moment between its handler's or sigwait's taking it and its being noted.
             let asked = (self.to_be_left)();
             if self.waited >= self.held_after {
+                mgr_diag(&format!("HELD SET fd={} refused={} paused={} waited={:?}", self.fd, self.refused, self.paused, self.waited));
                 self.held.store(true, Ordering::Relaxed);
                 continue;
             }
@@ -1762,6 +1791,7 @@ fn run_ui(
     // From here a terminal that takes nothing is waited for as after a stop asked: no longer
     // than HELD_AFTER.
     LEAVING.store(true, Ordering::Relaxed);
+    mgr_diag("RUN_UI LEAVING");
     // The mode put back only in front: behind, the shell has the terminal, and a set from
     // there would stop until `fg`. A stop that comes meanwhile lands once the handlers have gone.
     let prev = hold_job_signals();

@@ -31,13 +31,16 @@ jobs:
       - name: the held-terminal legs, looped
         run: |
           fails=0
+          export STM_MGR_DIAG="$RUNNER_TEMP/mgr-diag.txt"
           for i in 1 2 3 4 5 6; do
             echo "=== ITERATION $i $(date -u +%FT%TZ)"
+            : > "$STM_MGR_DIAG"
             if KEYS_ONLY=held_terminal_legs python3 tests/manager_keys.py dist/stratum; then
               echo "=== ITERATION $i PASS"
             else
               echo "=== ITERATION $i FAIL"; fails=$((fails + 1))
             fi
+            sed "s/^/MGRDIAG $i /" "$STM_MGR_DIAG"
           done
           echo "=== FAILS $fails of 6"
           test "$fails" -eq 0
