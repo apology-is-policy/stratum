@@ -87,6 +87,14 @@
 (*   PlaceByUb     (IdentityPlaces) a device with no identity record is  *)
 (*                 placed by its uberblocks too (refuted with a Swap).   *)
 (*                                                                         *)
+(*   NewestPossible (vote 166) the pick takes the newest gen from VQG to  *)
+(*                 High at which a content held there could have been    *)
+(*                 acknowledged (the unknown votes counted), and that    *)
+(*                 content when only one could have been; with none      *)
+(*                 above VQG it reads VQG as before. FALSE: vote 153,    *)
+(*                 which refuses whenever the unknown votes could raise  *)
+(*                 the gen (roster_stall_buggy fails PickNotStuckUnknown).*)
+(*                                                                         *)
 (* A Swap puts a blank disk in a member's slot: its uberblocks and its    *)
 (* identity are gone. A session still writes to the slot; the disk then   *)
 (* holds uberblocks but no identity, and stays unknown to the scan and to *)
@@ -98,7 +106,7 @@ EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS Old, New, MaxGen, MaxOpens, MaxCommits, MaxAdds,
           MaxRemoves, MaxFaults, MaxSwaps, IdentityPlaces, QuorumInit,
-          PlaceByUb,
+          PlaceByUb, NewestPossible,
           AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
           LeaverLast, PreferOwn, NewestFirst, TiePossible, Poison,
           PlainChecks
@@ -111,7 +119,7 @@ ASSUME /\ Old # {} /\ Old \cap New = {} /\ Dev \subseteq Nat
        /\ { MaxOpens, MaxCommits, MaxAdds, MaxRemoves, MaxFaults,
             MaxSwaps } \subseteq Nat
        /\ IdentityPlaces \in BOOLEAN /\ QuorumInit \in BOOLEAN
-       /\ PlaceByUb \in BOOLEAN
+       /\ PlaceByUb \in BOOLEAN /\ NewestPossible \in BOOLEAN
        /\ { AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
             LeaverLast, PreferOwn, NewestFirst, TiePossible, PlainChecks }
               \subseteq BOOLEAN
@@ -190,6 +198,18 @@ Possible(X, H, a, c) ==
 
 NONE == <<0, 0>>
 
+\* Vote 166: the contents held at g that could have been acknowledged
+\* there, and the newest gen from VQG to High at which one could (VQG
+\* when none above it could). No acknowledged final or claim of X lies
+\* above it: its holders still hold it, and with the unknown votes they
+\* make a quorum.
+PossAt(X, H, g) ==
+    { c \in HeldAt(X, H, g) : Possible(X, H, g, c) >= Q(X) }
+TopG(X, H) ==
+    MaxOf({ g \in VQG(X, H)..High(X, H) :
+              g = VQG(X, H) \/ PossAt(X, H, g) # {} })
+PickGen(X, H) == IF NewestPossible THEN TopG(X, H) ELSE VQG(X, H)
+
 \* The pick <<gen, content>>, or NONE. The ring read admits a content no
 \* other content held there could have been acknowledged beside; of several
 \* (none possibly acknowledged) the largest group of holders, the lowest
@@ -198,9 +218,9 @@ RingOK(X, H, a) ==
     { c1 \in HeldAt(X, H, a) :
         \A c2 \in HeldAt(X, H, a) \ {c1} : Possible(X, H, a, c2) < Q(X) }
 Pick(X, H) ==
-    LET a == VQG(X, H)
+    LET a == PickGen(X, H)
         okq == /\ Cardinality(Rd(X, H)) >= Q(X)
-               /\ a = High(X, H)
+               /\ (NewestPossible \/ a = High(X, H))
                /\ a > 0
                /\ \A d \in Rd(X, H) : DevGen(d) <= a + 1
     IN
@@ -555,6 +575,23 @@ MountIntact == ~bad_damaged
 \* included: vote 165).
 ScanNotStuck ==
     (phase = "Down" /\ faulted = {} /\ swaps = 0) => Answer(Dev) # {}
+
+\* Vote 166: after a crash, the session's roster read without one of its
+\* devices (faulted, or a disk swapped in), the others placed, one
+\* content at the newest gen that could have been acknowledged, no device
+\* read past that gen and the next -- the pick answers. Vote 153's rule
+\* refused whenever the unknown vote could raise the gen.
+PickNotStuckUnknown ==
+    LET X == s_roster
+        H == { d \in Dev \ faulted : Placed(d) }
+        t == TopG(X, H)
+    IN  (/\ phase = "Down"
+         /\ Cardinality(Unk(X, H)) = 1
+         /\ Cardinality(Rd(X, H)) >= Q(X)
+         /\ t > 0
+         /\ Cardinality(PossAt(X, H, t)) = 1
+         /\ \A d \in Rd(X, H) : DevGen(d) <= t + 1)
+        => Pick(X, H) # NONE
 
 \* (as): after a crash with no write in flight (so nothing past the last
 \* acknowledged commit is on any device), handed every device of the
