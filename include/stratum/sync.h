@@ -1619,6 +1619,12 @@ stm_status stm_sync_scrub_step_with_cas_gc(stm_sync *s, stm_scrub *sc,
  * off the 4 KiB grid, which a pool that received one before the receive
  * refused them may hold, reads whole.
  *
+ * The write's replicas, as many as the redundancy profile asks or as
+ * there are, go to the first slots, ascending, holding an allocator and
+ * a device; so does a chunk migrated cold. A slot that left the pool
+ * takes none (OPEN-BUGS (be)); one FAULTED or EVACUATING while its device
+ * is present still does (OPEN-BUGS (ao)).
+ *
  * P7-10: encryption uses the dataset's CURRENT DEK from the
  * keyschema. The write path resolves (key_id, DEK) for `dataset_id`
  * via the in-RAM DEK map (populated at sync_open by the unwrap iter

@@ -7979,20 +7979,32 @@ static stm_status sync_resolve_current_dek_locked(const stm_sync *s,
     return STM_OK;
 }
 
-/* Determine the desired replica count from the pool's redundancy
- * profile. NONE → 1 replica. MIRROR → mirror_n replicas. Capped at
- * STM_EXTENT_MAX_REPLICAS for the on-disk slot count, and at the
- * number of attached per-device allocators (degraded mode for pools
- * with attached_count < mirror_n). RS / LRC unsupported in this MVP
- * — the create-time validator in stm_sync_create rejects them. */
-static size_t sync_desired_replica_count_locked(const stm_sync *s) {
-    size_t n = 1;
+/* The slots a new block's replicas go to: the first slots, ascending,
+ * holding an allocator and a device, as many as the profile asks (NONE 1,
+ * MIRROR mirror_n, at most STM_EXTENT_MAX_REPLICAS) or as there are; the
+ * count is returned. A slot that left (REMOVED: stm_sync_remove_device
+ * drops its device, stm_sync_finish_evacuation its allocator) or whose
+ * device is gone takes none: placing replica i on slot i stopped every
+ * write once slot 1 left (OPEN-BUGS (be)). Both are read under s->lock,
+ * which stm_sync_remove_device and stm_sync_finish_evacuation hold while
+ * they take them away. A device FAULTED or EVACUATING while present still takes
+ * replicas: its state is the pool's, under the pool lock (OPEN-BUGS
+ * (ao)). Caller holds s->lock. */
+static size_t sync_replica_targets_locked(const stm_sync *s,
+                                          uint16_t dev[STM_EXTENT_MAX_REPLICAS])
+{
+    size_t want = 1;
     if (s->redundancy.kind == STM_RED_MIRROR) {
-        n = s->redundancy.mirror_n;
-        if (n < 1) n = 1;
+        want = s->redundancy.mirror_n;
+        if (want < 1) want = 1;
     }
-    if (n > STM_EXTENT_MAX_REPLICAS) n = STM_EXTENT_MAX_REPLICAS;
-    if (n > s->n_attached) n = s->n_attached;
+    if (want > STM_EXTENT_MAX_REPLICAS) want = STM_EXTENT_MAX_REPLICAS;
+    size_t n = 0;
+    for (size_t i = 0; i < STM_POOL_DEVICES_MAX && n < want; i++) {
+        if (s->allocs[i] == NULL) continue;
+        if (stm_pool_device_bdev(s->pool, (uint16_t)i) == NULL) continue;
+        dev[n++] = (uint16_t)i;
+    }
     return n;
 }
 
@@ -8120,6 +8132,7 @@ typedef struct {
     stm_aead_mode     mode;
     size_t            tag_len;
     size_t            n_replicas;
+    uint16_t          dev[STM_EXTENT_MAX_REPLICAS]; /* replica i's slot */
     sync_write_piece  one;       /* a write in one piece allocates nothing */
     sync_write_piece *many;      /* else n_pieces of them, malloc'd */
     size_t            n_pieces;
@@ -8141,8 +8154,8 @@ static void sync_write_release(sync_write_reservation *res)
 
 /* Free every reserved replica and scrub the DEK copy. Callable with
  * or without s->lock: stm_alloc_free self-locks (a->lock is a leaf),
- * current_gen is an atomic read, and the s->allocs[j] slots consumed
- * here are pinned against removal by the very reservation being
+ * current_gen is an atomic read, and the allocator of each replica's
+ * device is pinned against removal by the very reservation being
  * rolled back (a live ALLOCATED entry fails the remove path's
  * drained probe). The free gen is the CURRENT gen at rollback time
  * (the pre-RC-3 error-path semantic): the block lands PENDING and
@@ -8155,8 +8168,8 @@ static void sync_write_reserve_rollback(stm_sync *s,
     sync_write_piece *wp = sync_write_pieces(res);
     for (size_t k = 0; k < res->n_pieces; k++) {
         for (size_t j = 0; j < wp[k].reserved_count; j++)
-            (void)stm_alloc_free(s->allocs[j], wp[k].replicas[j],
-                                 s->current_gen);
+            (void)stm_alloc_free(s->allocs[stm_paddr_device(wp[k].replicas[j])],
+                                 wp[k].replicas[j], s->current_gen);
         wp[k].reserved_count = 0;
     }
     sync_write_release(res);
@@ -8171,8 +8184,9 @@ static void sync_write_unreserve_locked(stm_sync *s, bool netfree,
     sync_write_piece *wp = sync_write_pieces(res);
     for (size_t k = 0; k < res->n_pieces; k++) {
         for (size_t j = 0; j < wp[k].reserved_count; j++)
-            sync_alloc_unreserve_locked(s, s->allocs[j], netfree,
-                                        wp[k].replicas[j]);
+            sync_alloc_unreserve_locked(s,
+                                        s->allocs[stm_paddr_device(wp[k].replicas[j])],
+                                        netfree, wp[k].replicas[j]);
         wp[k].reserved_count = 0;
     }
     sync_write_release(res);
@@ -8182,6 +8196,7 @@ static void sync_write_unreserve_locked(stm_sync *s, bool netfree,
  * is held, and none of it is PENDING. */
 static stm_status sync_write_reserve_piece_locked(stm_sync *s, bool netfree,
                                                   size_t n_replicas,
+                                                  const uint16_t *dev,
                                                   size_t tag_len,
                                                   sync_write_piece *pc)
 {
@@ -8190,13 +8205,13 @@ static stm_status sync_write_reserve_piece_locked(stm_sync *s, bool netfree,
     pc->reserved_count = 0;
     for (size_t i = 0; i < n_replicas; i++) {
         stm_status rs = netfree
-            ? stm_alloc_reserve_netfree(s->allocs[i], pc->nblocks, 0,
+            ? stm_alloc_reserve_netfree(s->allocs[dev[i]], pc->nblocks, 0,
                                         &pc->replicas[i])
-            : sync_alloc_reserve_locked(s, s->allocs[i], pc->nblocks, 0,
+            : sync_alloc_reserve_locked(s, s->allocs[dev[i]], pc->nblocks, 0,
                                         &pc->replicas[i]);
         if (rs != STM_OK) {
             for (size_t j = 0; j < pc->reserved_count; j++)
-                sync_alloc_unreserve_locked(s, s->allocs[j], netfree,
+                sync_alloc_unreserve_locked(s, s->allocs[dev[j]], netfree,
                                             pc->replicas[j]);
             pc->reserved_count = 0;
             return rs;
@@ -8209,18 +8224,19 @@ static stm_status sync_write_reserve_piece_locked(stm_sync *s, bool netfree,
 /* Whether every replica device has the room for `len` bytes in one piece.
  * Pieces need at least that much, so without it they cannot fit either. */
 static bool sync_write_room_admits_locked(stm_sync *s, bool netfree,
-                                          size_t n_replicas, size_t tag_len,
+                                          size_t n_replicas,
+                                          const uint16_t *dev, size_t tag_len,
                                           size_t len)
 {
     uint64_t need = (len + tag_len + STM_UB_SIZE - 1u) / STM_UB_SIZE;
     for (size_t i = 0; i < n_replicas; i++)
-        if (sync_alloc_room_locked(s, s->allocs[i], netfree) < need)
+        if (sync_alloc_room_locked(s, s->allocs[dev[i]], netfree) < need)
             return false;
     return true;
 }
 
 /* No free run holds the whole write: write it in pieces, each the whole of
- * a free run on device 0, or the rest of the write. On one device a piece
+ * a free run on the first replica's device, or the rest of the write. On one device a piece
  * of d blocks of data takes d + 1 with its tag, and the last one 1 more
  * where its run is 1 block longer, so the device spends at most 2 blocks
  * per block of data, plus 1: the most the dirty buffer charges a drain.
@@ -8245,7 +8261,7 @@ static stm_status sync_write_reserve_pieces_locked(stm_sync *s, bool netfree,
     size_t want = (left + UB - 1u) / UB;     /* blocks of data to ask for */
     while (left > 0) {
         if (!sync_write_room_admits_locked(s, netfree, res->n_replicas,
-                                           res->tag_len, left)) {
+                                           res->dev, res->tag_len, left)) {
             sync_write_unreserve_locked(s, netfree, res);
             return STM_ENOSPC;
         }
@@ -8253,7 +8269,7 @@ static stm_status sync_write_reserve_pieces_locked(stm_sync *s, bool netfree,
         pc->off = at;
         pc->reserved_count = 0;
         uint64_t got = 0;
-        stm_status rs = sync_alloc_reserve_upto_locked(s, s->allocs[0],
+        stm_status rs = sync_alloc_reserve_upto_locked(s, s->allocs[res->dev[0]],
                                                        netfree, want + 1u,
                                                        &pc->replicas[0], &got);
         if (rs != STM_OK) {
@@ -8269,9 +8285,9 @@ static stm_status sync_write_reserve_pieces_locked(stm_sync *s, bool netfree,
         size_t i = 1;
         for (; i < res->n_replicas && rs == STM_OK; i++) {
             rs = netfree
-                ? stm_alloc_reserve_netfree(s->allocs[i], pc->nblocks, 0,
+                ? stm_alloc_reserve_netfree(s->allocs[res->dev[i]], pc->nblocks, 0,
                                             &pc->replicas[i])
-                : sync_alloc_reserve_locked(s, s->allocs[i], pc->nblocks, 0,
+                : sync_alloc_reserve_locked(s, s->allocs[res->dev[i]], pc->nblocks, 0,
                                             &pc->replicas[i]);
             if (rs == STM_OK) pc->reserved_count++;
         }
@@ -8286,12 +8302,13 @@ static stm_status sync_write_reserve_pieces_locked(stm_sync *s, bool netfree,
          * for what its first free run holds, which is shorter. */
         uint64_t probe = 0, fits = 0;
         if (rs == STM_ENOSPC &&
-            sync_alloc_reserve_upto_locked(s, s->allocs[i - 1u], netfree,
+            sync_alloc_reserve_upto_locked(s, s->allocs[res->dev[i - 1u]], netfree,
                                            pc->nblocks, &probe,
                                            &fits) == STM_OK)
-            sync_alloc_unreserve_locked(s, s->allocs[i - 1u], netfree, probe);
+            sync_alloc_unreserve_locked(s, s->allocs[res->dev[i - 1u]], netfree,
+                                        probe);
         for (size_t j = 0; j < pc->reserved_count; j++)
-            sync_alloc_unreserve_locked(s, s->allocs[j], netfree,
+            sync_alloc_unreserve_locked(s, s->allocs[res->dev[j]], netfree,
                                         pc->replicas[j]);
         pc->reserved_count = 0;
         if (fits < 2u || fits - 1u >= (pc->len + UB - 1u) / UB) {
@@ -8337,24 +8354,15 @@ static stm_status sync_write_reserve_locked(stm_sync *s, uint64_t dataset_id,
     }
 
     /* P7-6: reserve N replica paddrs across N distinct devices. */
-    res->n_replicas = sync_desired_replica_count_locked(s);
+    res->n_replicas = sync_replica_targets_locked(s, res->dev);
     if (res->n_replicas < 1) {
         stm_ct_memzero(res->dek, sizeof res->dek);
         return STM_EINVAL;
     }
-    for (size_t i = 0; i < res->n_replicas; i++) {
-        if (i >= STM_POOL_DEVICES_MAX || s->allocs[i] == NULL) {
-            /* Not enough attached allocs — should not happen because
-             * sync_desired_replica_count_locked caps at n_attached.
-             * Defensive abort. */
-            stm_ct_memzero(res->dek, sizeof res->dek);
-            return STM_EINVAL;
-        }
-    }
     res->one.off = off;
     res->one.len = len;
     stm_status rs = sync_write_reserve_piece_locked(s, netfree,
-                                                    res->n_replicas,
+                                                    res->n_replicas, res->dev,
                                                     res->tag_len, &res->one);
     if (rs == STM_OK)
         res->n_pieces = 1;
@@ -11257,7 +11265,8 @@ static stm_status cas_chunk_intern_locked(
 
     /* CAS-miss: reserve fresh paddrs across N devices (per the pool's
      * redundancy profile, capped at STM_CAS_MAX_REPLICAS). */
-    size_t n_replicas = sync_desired_replica_count_locked(s);
+    uint16_t dev[STM_EXTENT_MAX_REPLICAS];
+    size_t n_replicas = sync_replica_targets_locked(s, dev);
     if (n_replicas < 1) return STM_EINVAL;
     if (n_replicas > STM_CAS_MAX_REPLICAS) n_replicas = STM_CAS_MAX_REPLICAS;
     size_t tag_len = stm_aead_tag_len(STM_AEAD_AEGIS256);
@@ -11269,16 +11278,11 @@ static stm_status cas_chunk_intern_locked(
     size_t   n_reserved = 0;
 
     for (size_t i = 0; i < n_replicas; i++) {
-        if (i >= STM_POOL_DEVICES_MAX || s->allocs[i] == NULL) {
-            for (size_t j = 0; j < n_reserved; j++)
-                (void)stm_alloc_free(s->allocs[j], paddrs[j], s->current_gen);
-            return STM_EINVAL;
-        }
-        stm_status as = sync_alloc_reserve_locked(s, s->allocs[i], nblocks, 0,
+        stm_status as = sync_alloc_reserve_locked(s, s->allocs[dev[i]], nblocks, 0,
                                                   &paddrs[i]);
         if (as != STM_OK) {
             for (size_t j = 0; j < n_reserved; j++)
-                (void)stm_alloc_free(s->allocs[j], paddrs[j], s->current_gen);
+                (void)stm_alloc_free(s->allocs[dev[j]], paddrs[j], s->current_gen);
             return as;
         }
         n_reserved++;
@@ -11290,7 +11294,7 @@ static stm_status cas_chunk_intern_locked(
             s->current_gen, out_hash);
     if (ws != STM_OK) {
         for (size_t j = 0; j < n_reserved; j++)
-            (void)stm_alloc_free(s->allocs[j], paddrs[j], s->current_gen);
+            (void)stm_alloc_free(s->allocs[dev[j]], paddrs[j], s->current_gen);
         return ws;
     }
 
@@ -11303,7 +11307,7 @@ static stm_status cas_chunk_intern_locked(
                                       plain_len, s->current_gen);
     if (is != STM_OK) {
         for (size_t j = 0; j < n_reserved; j++)
-            (void)stm_alloc_free(s->allocs[j], paddrs[j], s->current_gen);
+            (void)stm_alloc_free(s->allocs[dev[j]], paddrs[j], s->current_gen);
         return is;
     }
     *out_cas_inserted = true;
