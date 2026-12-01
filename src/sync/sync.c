@@ -1733,10 +1733,12 @@ static bool sync_stash_roster_kept(const stm_sync *s, const stm_uberblock *ub)
  * before writing each device's UB. `need`: slots whose confirmation STM_OK
  * needs besides a quorum's (every live slot for a fresh pool's first
  * commit; for an open's claim, each member holding no uberblock). They are
- * written first, and one that fails stops the write before any other
- * device takes the uberblock (as an add's final goes to the added device
- * first): a claim that missed a member holding none lands on no device the
- * scan places, so it cannot move the scan's answer (review round 2 F1). */
+ * written first, and one that fails stops the write before any device
+ * outside `need` takes the uberblock (as an add's final goes to the added
+ * device first). A claim that missed one then sits only on `need` slots,
+ * fewer than a quorum, each a vote the scan could not place before: each
+ * that took it adds a device at auth + 1 and removes an unknown vote, so
+ * vote 153's newest-past rule answers as it did (review rounds 2 F1, 3 F5). */
 static stm_status write_ub_to_all_devices(stm_sync *s,
                                             const stm_uberblock *prototype_ub,
                                             uint32_t slot, uint64_t need)
@@ -2645,7 +2647,9 @@ static bool sync_ub_picks_as(const stm_uberblock *ub, const sync_roster *own,
  * more than one gen past the gen taken. *out_possible, if not NULL: the
  * uberblock taken could have been acknowledged at the gen taken.
  * *out_blank, if not NULL: the live slots whose device holds no uberblock
- * (its scan answered STM_ENOENT). */
+ * (its scan answered STM_ENOENT); *out_unread, if not NULL: the live slots
+ * with a device whose ring could not be read (its scan answered STM_EIO), so
+ * might hold none. */
 static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                                       const stm_device_state state[],
                                       const sync_roster *own,
@@ -2654,12 +2658,14 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                                       bool *out_past,
                                       bool *out_possible,
                                       uint64_t *out_blank,
+                                      uint64_t *out_unread,
                                       uint64_t *out_auth_gen,
                                       stm_uberblock *out_ub)
 {
     if (out_past) *out_past = false;
     if (out_possible) *out_possible = false;
     if (out_blank) *out_blank = 0;
+    if (out_unread) *out_unread = 0;
     /* P5-4b-i: iteration bound stays TOTAL device_count (REMOVED
      * slots still occupy their indices; skipped via NULL bdev).
      * Quorum denominator is LIVE count (REMOVED can't vote). */
@@ -2714,6 +2720,9 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
             return sc;
         } else if (sc != STM_ENOENT) {
             unknown++;
+            if (out_unread && sc == STM_EIO &&
+                state[i] != STM_DEV_STATE_REMOVED)
+                *out_unread |= UINT64_C(1) << i;
         } else if (out_blank && state[i] != STM_DEV_STATE_REMOVED) {
             *out_blank |= UINT64_C(1) << i;
         }
@@ -3262,7 +3271,7 @@ static stm_status sync_scan_run(stm_bdev *const devs[], size_t ndevs,
                         state);
         t->st = sync_pick_canonical(t->r.device_count, map, state, &t->r, dev,
                                     &t->why, &t->past, &t->possible, NULL,
-                                    &t->auth, &t->ub);
+                                    NULL, &t->auth, &t->ub);
         if (t->st == STM_EIO || t->st == STM_EQUORUM || t->st == STM_ENOENT)
             continue;
         if (t->st != STM_OK) {
@@ -3439,11 +3448,11 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
     own.pool_uuid[1] = stm_pool_uuid(p)[1];
     own.device_count = (uint16_t)n;
     uint64_t auth_gen = 0;
-    uint64_t blank = 0;
+    uint64_t blank = 0, unread = 0;
     stm_uberblock ub;
     stm_status pk = sync_pick_canonical(n, pick_bdev, pick_state, &own,
                                         own_dev, why, NULL, NULL, &blank,
-                                        &auth_gen, &ub);
+                                        &unread, &auth_gen, &ub);
     if (pk != STM_OK) return pk;
     /* A slot not REMOVED whose device is gone (a FAULTED one, which
      * stm_pool_open admits): the pool opens read-only, every device there
@@ -3462,8 +3471,12 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
      * counts an unknown vote, and a crash in a later commit can leave a
      * state every open refuses (specs/roster.tla's Init has every device
      * holding the first uberblock; review round 1 F1). The claim below
-     * reaches each such member or the open refuses. One the claim cannot
-     * write refuses here, before any write. */
+     * reaches each such member or the open refuses. While the newest
+     * uberblock is the first (gen 1), a member whose ring the open cannot
+     * read may be one too, so the claim needs it as well (review round 3
+     * F1); once a claim is acknowledged under this rule, every member holds
+     * one. One the claim cannot write refuses here, before any write. */
+    if (auth_gen == 1) blank |= unread;
     for (size_t i = 0; i < n; i++) {
         if (((blank >> i) & 1u) && pick_state[i] == STM_DEV_STATE_FAULTED) {
             if (writable) return STM_EIO;
@@ -4221,7 +4234,8 @@ stm_status stm_sync_commit(stm_sync *s)
         stm_status chs = sync_change_of(s, &ch);
         if (chs == STM_OK && ch.kind == SYNC_CHANGE_ADD) {
             const stm_pool_device *ad = stm_pool_device_info(s->pool, ch.slot);
-            if (!ad || !ad->bdev || ad->state == STM_DEV_STATE_FAULTED)
+            if (!ad || !ad->bdev || ad->state == STM_DEV_STATE_FAULTED ||
+                stm_bdev_is_read_only(ad->bdev))
                 chs = STM_EIO;
         }
         if (chs == STM_OK && ch.kind != SYNC_CHANGE_NONE &&
