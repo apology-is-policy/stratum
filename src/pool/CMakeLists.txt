@@ -6,4 +6,4 @@ target_include_directories(stm_pool PUBLIC
 
 target_link_libraries(stm_pool
     PRIVATE stm_warnings stm_sanitize stm_coverage
-    PUBLIC  stm_block stm_hash stm_util)
+    PUBLIC  stm_block stm_hash stm_util stm_sb)

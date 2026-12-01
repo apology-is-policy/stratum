@@ -147,7 +147,11 @@ typedef struct {
  * Create a fresh pool's sync state. Borrows `a` and `p` (not owned);
  * `a` must already be open via stm_alloc_create. Writes NO initial
  * uberblock — callers should call stm_sync_commit to land the first
- * durable checkpoint.
+ * durable checkpoint. Writes every live device's identity record
+ * (stm_sb_join_device: its labels cleared, so a create over a used
+ * device leaves none of its uberblocks), after every check that writes
+ * nothing; a create that fails after a join leaves devices holding an
+ * identity and no uberblock, which no open takes for a pool.
  *
  * `p` (P5-1): supplies pool identity (pool_uuid, per-device uuid,
  * role, class, state, size) and the block devices written during
@@ -167,8 +171,10 @@ typedef struct {
  * contract above; invalid inputs return STM_EINVAL /
  * STM_ENOTSUPPORTED before any on-disk state is created.
  *
- * A slot not REMOVED whose device is gone (a FAULTED slot with no bdev)
- * refuses STM_ENODEV, writing nothing.
+ * Before writing anything, a slot not REMOVED refuses the create when its
+ * device cannot be joined: STM_ENODEV when it is gone (a FAULTED slot
+ * with no bdev), STM_EIO when FAULTED, STM_EROFS when read-only. A join
+ * that fails returns its status (stm_sb_join_device).
  */
 STM_MUST_USE
 stm_status stm_sync_create(stm_pool *p, stm_alloc *a,

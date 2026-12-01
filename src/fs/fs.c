@@ -1266,37 +1266,6 @@ static void fs_stamp_parent_dir_locked(stm_inode_index *iidx,
 /* Format.                                                                    */
 /* ========================================================================= */
 
-/*
- * R7e-P1-1: zero every byte of every label region before the first
- * uberblock lands. Prevents a reformat-over-existing-pool from leaving
- * stale high-gen uberblocks that would beat the new gen=1 at
- * stm_sb_mount_scan, wedging the pool on the first commit.
- *
- * Writes 4 × STM_LABEL_SIZE (= 4 × 256 KiB = 1 MiB) of zeros and fsyncs
- * once before returning. The cost is negligible vs. the rest of format
- * and small vs. typical device sizes.
- */
-static stm_status format_wipe_labels(stm_bdev *d, uint64_t device_bytes)
-{
-    uint64_t label_offsets[STM_LABELS_PER_DEVICE];
-    stm_status s = stm_label_offsets(device_bytes, label_offsets);
-    if (s != STM_OK) return s;
-
-    void *zeros = calloc(1, STM_LABEL_SIZE);
-    if (!zeros) return STM_ENOMEM;
-
-    for (uint32_t li = 0; li < STM_LABELS_PER_DEVICE; li++) {
-        s = stm_bdev_write(d, label_offsets[li], zeros, STM_LABEL_SIZE);
-        if (s != STM_OK) { free(zeros); return s; }
-    }
-    free(zeros);
-
-    /* Make the wipe durable before any real uberblock lands; otherwise
-     * a crash between wipe and first sync_commit could leave both stale
-     * and new UBs on media, the stale one winning. */
-    return stm_bdev_fsync(d);
-}
-
 stm_status stm_fs_format(const char *path, stm_fs_format_opts *opts)
 {
     if (!path || !opts) return STM_EINVAL;
@@ -1344,15 +1313,14 @@ stm_status stm_fs_format(const char *path, stm_fs_format_opts *opts)
         if (s != STM_OK) { stm_bdev_close(d); stm_hybrid_keys_wipe(&wk); return s; }
     }
 
-    /* Wipe label regions before anything else writes to them. See
-     * format_wipe_labels doc. Uses the bdev's actual size (post-resize),
-     * which the roster records below and the layout follows; asked again
-     * of that size, should a backend have sized the device otherwise. */
+    /* The bdev's actual size (post-resize), which the roster records
+     * below and the layout follows; asked again of that size, should a
+     * backend have sized the device otherwise. stm_sync_create clears the
+     * labels (R7e-P1-1: a reformat over a pool must leave none of its
+     * uberblocks) when it writes the device's identity. */
     s = stm_alloc_check_geometry(caps->size_bytes, opts->bootstrap_size_bytes, NULL);
     if (s != STM_OK) { stm_bdev_close(d); stm_hybrid_keys_wipe(&wk); return s; }
     stm_bdev_set_layout_bytes(d, caps->size_bytes);
-    s = format_wipe_labels(d, caps->size_bytes);
-    if (s != STM_OK) { stm_bdev_close(d); stm_hybrid_keys_wipe(&wk); return s; }
 
     stm_alloc *a = NULL;
     s = stm_alloc_create(d, opts->pool_uuid, opts->device_uuid,

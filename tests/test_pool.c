@@ -597,8 +597,8 @@ typedef void (*ub_mutate_fn)(stm_uberblock *ub);
 /* Format a fresh pool at `g_tmp_path`, then read the live UB, apply
  * `mutate` to it, and re-write it to the same slot, every copy, with a
  * fresh csum. A fresh format has exactly ONE populated ring slot
- * (gen=1: slot 1, a copy in each label); every other slot is zeroed via
- * format_wipe_labels. Tampering the live slot's copies is therefore
+ * (gen=1: slot 1, a copy in each label); every other ring slot is zeroed
+ * by the create's stm_sb_join_device. Tampering the live slot's copies is therefore
  * sufficient to cover every slot that matters for mount-scan. */
 static void format_and_tamper_live_ub(const char *keyfile, ub_mutate_fn mutate)
 {

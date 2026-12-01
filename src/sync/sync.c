@@ -2140,13 +2140,19 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
      * PQ-hybrid-wrapped before persistence, so the wrap-public-key
      * half has to be available at create time. */
     if (!wk) return STM_EINVAL;
-    /* A create writes every live slot; a slot not REMOVED whose device is
-     * gone (a FAULTED one, which stm_pool_open admits) cannot be written. */
+    /* A create writes every live slot's identity (stm_sb_join_device;
+     * specs/roster.tla's Init: every device of the first roster holds it),
+     * so it refuses before writing any when one cannot be written: a slot
+     * not REMOVED whose device is gone (a FAULTED one, which stm_pool_open
+     * admits) STM_ENODEV, a FAULTED device STM_EIO, a read-only one
+     * STM_EROFS. */
     for (size_t i = 0; i < stm_pool_device_count(p); i++) {
         const stm_pool_device *dv = stm_pool_device_info(p, (uint16_t)i);
-        if (dv && dv->state != STM_DEV_STATE_REMOVED &&
-            !stm_pool_device_bdev(p, (uint16_t)i))
-            return STM_ENODEV;
+        if (!dv || dv->state == STM_DEV_STATE_REMOVED) continue;
+        stm_bdev *db = stm_pool_device_bdev(p, (uint16_t)i);
+        if (!db) return STM_ENODEV;
+        if (dv->state == STM_DEV_STATE_FAULTED) return STM_EIO;
+        if (stm_bdev_is_read_only(db)) return STM_EROFS;
     }
 
     /* P5-3a: validate + resolve the redundancy profile up-front,
@@ -2177,6 +2183,17 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
      * must be initialized. Idempotent. */
     stm_status ci = stm_crypto_init();
     if (ci != STM_OK) return ci;
+
+    /* Last before any state: a create that fails after this leaves
+     * devices holding an identity and no uberblock, which no open takes
+     * for a pool, and a create again joins them again. */
+    for (size_t i = 0; i < stm_pool_device_count(p); i++) {
+        const stm_pool_device *dv = stm_pool_device_info(p, (uint16_t)i);
+        if (!dv || dv->state == STM_DEV_STATE_REMOVED) continue;
+        stm_status js = stm_sb_join_device(stm_pool_device_bdev(p, (uint16_t)i),
+                                           stm_pool_uuid(p), dv->uuid);
+        if (js != STM_OK) return js;
+    }
 
     stm_sync *s = sync_new(p, a);
     if (!s) return STM_ENOMEM;

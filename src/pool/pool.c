@@ -23,6 +23,7 @@
 
 #include <stratum/pool.h>
 #include <stratum/hash.h>
+#include <stratum/super.h>
 #include <stratum/block.h>
 #include <stratum/rwlock.h>
 
@@ -579,6 +580,11 @@ stm_status stm_pool_add_device_locked(stm_pool *p,
     /* Its labels and data area are laid out at the size recorded here,
      * whatever an earlier scan of this handle set. */
     stm_bdev_set_layout_bytes(slot.bdev, slot.size_bytes);
+
+    /* The device's identity goes down before any uberblock can name it
+     * (specs/roster.tla, BeginAdd), and clears what it held. */
+    stm_status js = stm_sb_join_device(slot.bdev, p->pool_uuid, slot.uuid);
+    if (js != STM_OK) return js;
 
     /* Append + rehash. Matches the TLA model's AddDevice action. */
     p->devices[p->device_count] = slot;

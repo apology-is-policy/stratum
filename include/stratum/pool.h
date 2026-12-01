@@ -300,8 +300,12 @@ bool stm_pool_lock_is_free_for_test(stm_pool *p);
  * The caller retains ownership of new_device->bdev; the pool
  * borrows it for the pool's lifetime (symmetric with stm_pool_open).
  *
- * Does NOT exercise any other device on the pool (no reads, no
- * writes) — fast. The new device is ONLINE but empty: a subsequent
+ * Writes the new device's identity record (stm_sb_join_device: its
+ * labels cleared, then the pool's uuid and its own), at the size the
+ * roster records, before any uberblock can name it (specs/roster.tla,
+ * BeginAdd); a failed join adds nothing and returns its status (STM_EROFS
+ * for a read-only device). Does NOT exercise any other device on the
+ * pool (no reads, no writes). The new device is ONLINE but empty: a subsequent
  * mirror_write or rebalance populates its storage. Sync-layer:
  * attach a fresh stm_alloc for this device via stm_sync_attach_alloc
  * before the next commit that targets it for mirror reservations.
@@ -334,6 +338,9 @@ bool stm_pool_lock_is_free_for_test(stm_pool *p);
  *   STM_EINVAL       — shape violation on new_device.
  *   STM_ENOSPC       — roster is full (device_count == STM_POOL_DEVICES_MAX).
  *   STM_EEXIST       — new_device->uuid matches an existing roster entry.
+ *   other            — the join's (stm_sb_join_device): STM_EROFS for a
+ *                      read-only device, STM_ERANGE for one shorter than
+ *                      its size, STM_EIO, STM_ENOMEM.
  */
 STM_MUST_USE
 stm_status stm_pool_add_device(stm_pool *p, const stm_pool_device *new_device);
