@@ -7923,6 +7923,19 @@ static bool sync_record_holds_count(const stm_sync *s, uint64_t ds, uint64_t gen
            stm_snapshot_index_outside_view(s->snap_idx, origin_snap_id, gen);
 }
 
+/* A block on a slot that left the pool (vote 166 Q2, OPEN-BUGS (bf)):
+ * records keep its address, a ghost, and frees, reflinks and scrub pass
+ * it over; reads already do (the pool drops a REMOVED slot's handle).
+ * Every record's first replica is on device 0, which never leaves, so a
+ * ghost is never a block's last copy, and slot ids are never reused, so a
+ * ghost never names a live block. REMOVED is set under s->lock and the
+ * pool's lock both, so s->lock alone reads it. */
+static bool sync_slot_left_locked(const stm_sync *s, uint16_t dev)
+{
+    const stm_pool_device *di = stm_pool_device_info(s->pool, dev);
+    return di && di->state == STM_DEV_STATE_REMOVED;
+}
+
 static stm_status sync_drop_paddr_locked(stm_sync *s, uint64_t ds, uint64_t paddr,
                                          uint64_t birth_gen) {
     /* Composes extent.tla::Overwrite-drop with dead_list.tla::OverwriteBlock
@@ -7950,6 +7963,8 @@ static stm_status sync_drop_paddr_locked(stm_sync *s, uint64_t ds, uint64_t padd
     if (s->drop_fail_n != 0u && --s->drop_fail_n == 0u) return s->drop_fail;
 #endif
     uint16_t dev_id = stm_paddr_device(paddr);
+    if (dev_id < STM_POOL_DEVICES_MAX && sync_slot_left_locked(s, dev_id))
+        return STM_OK;
     if (dev_id >= STM_POOL_DEVICES_MAX || s->allocs[dev_id] == NULL)
         return STM_EINVAL;
     uint64_t length = 0;
@@ -10867,6 +10882,8 @@ stm_status stm_sync_reflink(stm_sync *s,
             if (!sync_record_holds_count(s, dst_dataset_id, e->gen)) continue;
             for (uint8_t r = 0; r < e->n_replicas; r++) {
                 uint16_t dev = stm_paddr_device(e->paddrs[r]);
+                if (dev < STM_POOL_DEVICES_MAX && sync_slot_left_locked(s, dev))
+                    continue;           /* a ghost: no count to bump */
                 if (dev >= STM_POOL_DEVICES_MAX || s->allocs[dev] == NULL) {
                     apply_rc = STM_ECORRUPT;
                     break;
@@ -10975,6 +10992,9 @@ stm_status stm_sync_reflink(stm_sync *s,
                              r < ee->n_replicas && hot_undone < hot_bumped;
                              r++) {
                             uint16_t dev = stm_paddr_device(ee->paddrs[r]);
+                            if (dev < STM_POOL_DEVICES_MAX &&
+                                sync_slot_left_locked(s, dev))
+                                continue;       /* bumped nothing */
                             if (dev < STM_POOL_DEVICES_MAX && s->allocs[dev] &&
                                 stm_alloc_free(s->allocs[dev], ee->paddrs[r],
                                                s->current_gen) != STM_OK)
@@ -11026,6 +11046,9 @@ stm_status stm_sync_reflink(stm_sync *s,
                      r < e->n_replicas && hot_undone < hot_bumped;
                      r++) {
                     uint16_t dev = stm_paddr_device(e->paddrs[r]);
+                    if (dev < STM_POOL_DEVICES_MAX &&
+                        sync_slot_left_locked(s, dev))
+                        continue;               /* bumped nothing */
                     if (dev < STM_POOL_DEVICES_MAX && s->allocs[dev] &&
                         stm_alloc_free(s->allocs[dev], e->paddrs[r],
                                        s->current_gen) != STM_OK)
@@ -13906,6 +13929,8 @@ scrub_rewrite_locked(stm_sync *s, const stm_extent_record *rec,
     bool any_rewrite = false;
     for (uint8_t j = 0; j < rec->n_replicas; j++) {
         if (rd->ok[j]) continue;
+        if (sync_slot_left_locked(s, stm_paddr_device(rec->paddrs[j])))
+            continue;                   /* a ghost: nothing to repair */
         stm_repair_type pre_type = rd->io_err[j] ? STM_REPAIR_TYPE_IO_ERR
                                                  : STM_REPAIR_TYPE_CSUM_FAIL;
         uint64_t target = rec->paddrs[j];

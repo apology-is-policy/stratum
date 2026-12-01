@@ -33,6 +33,7 @@
 #include <stratum/hash.h>
 #include <stratum/keyfile.h>
 #include <stratum/pool.h>
+#include <stratum/scrub.h>
 #include <stratum/super.h>
 #include <stratum/sync.h>
 #include <stratum/sync_testing.h>
@@ -8728,6 +8729,94 @@ STM_TEST(sync_multi_a_device_that_left_takes_no_replica) {
         memset(back, 0, sizeof back);
         STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 1u, 0u, back, sizeof back, &got));
         STM_ASSERT_EQ(memcmp(back, plain, sizeof plain), 0);
+        teardown_mirror_pool(bds, as, pool, s);
+    }
+}
+
+/* OPEN-BUGS (bf), vote 166 Q2: a block on a slot that left is a ghost.
+ * Three devices, mirror(2): a file written (replicas on devices 0 and 1),
+ * then device 1 evacuated to device 2 and finished, as
+ * stm_sync_replace_device_online ends: its record still names device 1
+ * (the premise asserted). The file reads (device 0's copy); its reflink,
+ * a scrub and an overwrite pass device 1's block over, and every commit
+ * answers STM_OK, the scrub charging nothing. Before: the overwrite and
+ * every commit after it answered STM_EWEDGED (sync_drop_paddr_locked
+ * refused the slot with no allocator STM_EINVAL), the reflink STM_ECORRUPT,
+ * and the scrub charged the extent unrepairable. Control, one variable
+ * away: device 1 stays, and the same steps count its block. */
+STM_TEST(sync_multi_a_block_on_a_slot_that_left_is_a_ghost) {
+    for (int left = 0; left < 2; left++) {
+        stm_bdev *bds[NDEV] = {0};
+        stm_alloc *as[NDEV] = {0};
+        stm_pool *pool = NULL; stm_sync *s = NULL;
+        setup_mirror_pool(2, left ? "ghost1" : "ghost0", bds, as, &pool, &s);
+        STM_ASSERT_OK(stm_sync_commit(s));
+        uint8_t plain[4096], next[4096], back[4096];
+        for (size_t i = 0; i < sizeof plain; i++) {
+            plain[i] = (uint8_t)(i * 7u);
+            next[i] = (uint8_t)(i * 11u + 3u);
+        }
+        STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 1u, 0u, plain, sizeof plain));
+        STM_ASSERT_OK(stm_sync_commit(s));
+        if (left) {
+            STM_ASSERT_OK(stm_pool_begin_evacuation(pool, 1, 2));
+            STM_ASSERT_OK(stm_sync_commit(s));
+            size_t steps = 0;
+            for (;;) {
+                uint64_t o = 0, nw = 0;
+                stm_status es = stm_sync_evacuation_step(s, 1, 2, &o, &nw);
+                if (es == STM_ENOENT) break;
+                STM_ASSERT_OK(es);
+                steps++;
+            }
+            STM_ASSERT(steps > 0);
+            STM_ASSERT_OK(stm_sync_commit(s));
+            STM_ASSERT_OK(stm_sync_finish_evacuation(s, 1));
+            STM_ASSERT_OK(stm_sync_commit(s));
+        }
+        stm_extent_record e;
+        STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), 1u, 1u, 0u, &e));
+        STM_ASSERT_EQ((int)e.n_replicas, 2);
+        STM_ASSERT_EQ(stm_paddr_device(e.paddrs[0]), 0u);
+        STM_ASSERT_EQ(stm_paddr_device(e.paddrs[1]), 1u);
+        size_t got = 0;
+        memset(back, 0, sizeof back);
+        STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 1u, 0u, back, sizeof back, &got));
+        STM_ASSERT_EQ(memcmp(back, plain, sizeof plain), 0);
+
+        bool changed = false;
+        STM_ASSERT_OK(stm_sync_reflink(s, 1u, 1u, 1u, 2u, &changed));
+        STM_ASSERT(changed);
+        STM_ASSERT_OK(stm_sync_commit(s));
+
+        stm_scrub *sc = NULL;
+        STM_ASSERT_OK(stm_scrub_create(s, &sc));
+        STM_ASSERT_OK(stm_sync_scrub_install_production_cb(s, sc));
+        STM_ASSERT_OK(stm_scrub_start(sc));
+        stm_scrub_status st;
+        memset(&st, 0, sizeof st);
+        for (int i = 0; i < 65536; i++) {
+            STM_ASSERT_OK(stm_scrub_step(sc));
+            STM_ASSERT_OK(stm_scrub_status_get(sc, &st));
+            if (st.state == STM_SCRUB_STATE_COMPLETED) break;
+        }
+        STM_ASSERT_EQ((int)st.state, (int)STM_SCRUB_STATE_COMPLETED);
+        STM_ASSERT(st.blocks_verified > 0);
+        STM_ASSERT_EQ(st.blocks_unrepairable, 0u);
+        STM_ASSERT_EQ(st.blocks_repaired, 0u);
+        stm_scrub_close(sc);
+        STM_ASSERT_OK(stm_sync_commit(s));
+
+        STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 1u, 0u, next, sizeof next));
+        STM_ASSERT_OK(stm_sync_commit(s));
+        memset(back, 0, sizeof back);
+        STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 1u, 0u, back, sizeof back, &got));
+        STM_ASSERT_EQ(memcmp(back, next, sizeof next), 0);
+        memset(back, 0, sizeof back);
+        STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 2u, 0u, back, sizeof back, &got));
+        STM_ASSERT_EQ(memcmp(back, plain, sizeof plain), 0);
+        STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), 1u, 1u, 0u, &e));
+        STM_ASSERT_EQ(stm_paddr_device(e.paddrs[1]), left ? 2u : 1u);
         teardown_mirror_pool(bds, as, pool, s);
     }
 }
