@@ -1730,70 +1730,54 @@ static bool sync_stash_roster_kept(const stm_sync *s, const stm_uberblock *ub)
  *
  * `prototype_ub` supplies every SHARED field (pool_uuid, gen, roots,
  * roster, etc.); this function overwrites only the per-device fields
- * before writing each device's UB. `need`: slots whose confirmation STM_OK
- * needs besides a quorum's (every live slot for a fresh pool's first
- * commit; for an open's claim, each member holding no uberblock and, while
- * the newest uberblock is the first, each it could not read). They are
- * written first, and one that fails stops the write before any device
- * outside `need` takes the uberblock (as an add's final goes to the added
- * device first). A claim that missed one then sits only on `need` slots,
- * fewer than a quorum, each a vote the scan could not place before: each
- * that took it adds a device at auth + 1 and removes an unknown vote, so
- * vote 153's newest-past rule answers as it did (review rounds 2 F1, 3 F5). */
+ * before writing each device's UB. */
 static stm_status write_ub_to_all_devices(stm_sync *s,
                                             const stm_uberblock *prototype_ub,
-                                            uint32_t slot, uint64_t need)
+                                            uint32_t slot)
 {
     size_t n = stm_pool_device_count(s->pool);
     size_t confirmed = 0;
-    uint64_t got = 0;                    /* slots that confirmed */
     size_t ro_skipped = 0;
     size_t attempted = 0;                /* devices written; not REMOVED or FAULTED */
     stm_status last_hard_err = STM_OK;   /* R14 P3-5: for diag propagation */
     uint16_t primary = 0;                /* the metadata primary */
     bool primary_short = false;
     (void)stm_alloc_get_device_id(s->alloc, &primary);
-    for (int pass = need ? 0 : 1; pass < 2; pass++) {
-        if (pass == 1 && (got & need) != need) break;
-        for (size_t i = 0; i < n; i++) {
-            bool needed = ((need >> i) & 1u) != 0;
-            if (needed != (pass == 0)) continue;
-            stm_bdev *d = stm_pool_device_bdev(s->pool, (uint16_t)i);
-            if (!d) continue;
+    for (size_t i = 0; i < n; i++) {
+        stm_bdev *d = stm_pool_device_bdev(s->pool, (uint16_t)i);
+        if (!d) continue;
 
-            /* R21 (P5-6 P1): skip FAULTED slots. A FAULTED bdev stays
-             * non-NULL (P5-4d-α preserves the pointer for rejoin), so the
-             * !d guard above misses it. Without this check, a single
-             * FAULTED device's stalled fsync or STM_EIO propagates and
-             * starves quorum. Skipping here composes with the alloc-commit
-             * loop skip above to give a clean "FAULTED is as-if REMOVED
-             * for write paths" semantic, aligned with mirror_read's
-             * P5-4d-α skip. */
-            const stm_pool_device *di = stm_pool_device_info(s->pool, (uint16_t)i);
-            if (di && di->state == STM_DEV_STATE_FAULTED) continue;
-            attempted++;
+        /* R21 (P5-6 P1): skip FAULTED slots. A FAULTED bdev stays
+         * non-NULL (P5-4d-α preserves the pointer for rejoin), so the
+         * !d guard above misses it. Without this check, a single
+         * FAULTED device's stalled fsync or STM_EIO propagates and
+         * starves quorum. Skipping here composes with the alloc-commit
+         * loop skip above to give a clean "FAULTED is as-if REMOVED
+         * for write paths" semantic, aligned with mirror_read's
+         * P5-4d-α skip. */
+        const stm_pool_device *di = stm_pool_device_info(s->pool, (uint16_t)i);
+        if (di && di->state == STM_DEV_STATE_FAULTED) continue;
+        attempted++;
 
-            /* Copy shared bytes, then overwrite per-device fields. */
-            stm_uberblock ub = *prototype_ub;
-            if (di) {
-                ub.ub_device_uuid[0] = stm_store_le64(di->uuid[0]);
-                ub.ub_device_uuid[1] = stm_store_le64(di->uuid[1]);
-                ub.ub_device_class   = (uint8_t)di->class_;
-                ub.ub_device_role    = (uint8_t)di->role;
-            }
-            ub.ub_device_id = stm_store_le16((uint16_t)i);
+        /* Copy shared bytes, then overwrite per-device fields. */
+        stm_uberblock ub = *prototype_ub;
+        if (di) {
+            ub.ub_device_uuid[0] = stm_store_le64(di->uuid[0]);
+            ub.ub_device_uuid[1] = stm_store_le64(di->uuid[1]);
+            ub.ub_device_class   = (uint8_t)di->class_;
+            ub.ub_device_role    = (uint8_t)di->role;
+        }
+        ub.ub_device_id = stm_store_le16((uint16_t)i);
 
-            stm_status sw = stm_sb_ub_write_copies(d, slot, &ub);
-            if (sw == STM_OK) {
-                confirmed++;
-                got |= UINT64_C(1) << i;
-            } else if (sw == STM_EROFS) {
-                /* RO mount: bdev refused the write. */
-                ro_skipped++;
-            } else {
-                last_hard_err = sw;
-                if (sw == STM_ERANGE && i == primary) primary_short = true;
-            }
+        stm_status sw = stm_sb_ub_write_copies(d, slot, &ub);
+        if (sw == STM_OK) {
+            confirmed++;
+        } else if (sw == STM_EROFS) {
+            /* RO mount: bdev refused the write. */
+            ro_skipped++;
+        } else {
+            last_hard_err = sw;
+            if (sw == STM_ERANGE && i == primary) primary_short = true;
         }
     }
 
@@ -1809,7 +1793,7 @@ static stm_status write_ub_to_all_devices(stm_sync *s,
         return STM_ERANGE;
     }
 
-    if (confirmed >= sync_quorum_n(s) && (got & need) == need) return STM_OK;
+    if (confirmed >= sync_quorum_n(s)) return STM_OK;
 
     /* R14 P3-5: fewer than quorum confirmed, no device written failed
      * other than read-only, and one answered read-only: propagate
@@ -1948,37 +1932,6 @@ static bool sync_change_reachable(const stm_sync *s, const sync_change *ch)
         s->leaver_slot == ch->slot && !stm_bdev_is_read_only(s->leaver_bdev))
         w_old++;
     return w_old >= ch->old_live / 2u + 1u && w_new >= ch->new_live / 2u + 1u;
-}
-
-/* A fresh pool's first commit reaches every live device (roster.tla's
- * Init: every device holds the first uberblock). A member it missed would
- * stay blank while the others commit, and a blank device carries no
- * uuid: no scan can place it, so its slot counts an unknown vote that
- * can refuse every open (review round 1 F1: the newest gen on one device,
- * the next below on another, the third blank, and the scan, the plain
- * open and the read-only open all refused). A live slot the commit cannot
- * write refuses it before any write. */
-static uint64_t sync_live_mask(const stm_sync *s)
-{
-    uint64_t m = 0;
-    size_t n = stm_pool_device_count(s->pool);
-    for (size_t i = 0; i < n; i++) {
-        const stm_pool_device *di = stm_pool_device_info(s->pool, (uint16_t)i);
-        if (di && di->state != STM_DEV_STATE_REMOVED) m |= UINT64_C(1) << i;
-    }
-    return m;
-}
-
-static bool sync_fresh_short(const stm_sync *s)
-{
-    size_t n = stm_pool_device_count(s->pool);
-    for (size_t i = 0; i < n; i++) {
-        const stm_pool_device *di = stm_pool_device_info(s->pool, (uint16_t)i);
-        if (di && di->state != STM_DEV_STATE_REMOVED &&
-            (!di->bdev || di->state == STM_DEV_STATE_FAULTED))
-            return true;
-    }
-    return false;
 }
 
 /* A roster change's commit writes (specs/roster.tla, vote 164). The
@@ -2658,17 +2611,43 @@ static bool sync_ub_picks_as(const stm_uberblock *ub, const sync_roster *own,
     return true;
 }
 
+/* Whether `d` is the device of slot `uuid` of pool `pool_uuid` by its
+ * identity record (vote 165): STM_OK when it names them; STM_ECORRUPT
+ * when it names another pool or device (not the device the roster names
+ * there); STM_EBADVERSION at a newer build's record; else the read's
+ * status (STM_ENOENT, STM_EIO, STM_ECORRUPT): a device without its
+ * identity is missing whatever uberblocks it holds, since only one that
+ * kept its identity kept its history (specs/roster.tla, Placed; PlaceByUb
+ * refuted). *out_foreign: the record decoded and names another. */
+static stm_status sync_device_placed(stm_bdev *d, const uint64_t pool_uuid[2],
+                                     const uint64_t uuid[2], bool *out_foreign)
+{
+    *out_foreign = false;
+    stm_dev_identity id;
+    stm_status st = stm_sb_identity_read(d, &id);
+    if (st != STM_OK) return st;
+    if (stm_load_le64(id.id_pool_uuid[0]) != pool_uuid[0] ||
+        stm_load_le64(id.id_pool_uuid[1]) != pool_uuid[1] ||
+        stm_load_le64(id.id_device_uuid[0]) != uuid[0] ||
+        stm_load_le64(id.id_device_uuid[1]) != uuid[1]) {
+        *out_foreign = true;
+        return STM_ECORRUPT;
+    }
+    return STM_OK;
+}
+
 /* The open's pick: the authoritative gen and the canonical uberblock of
- * devices bdev[0..n), whose roster states are state[] (a slot not REMOVED
- * with no device is an unknown vote). `own`, if not NULL, is that roster,
- * slots own_dev[0..n). *out_past, if not NULL: the refusal is a device
- * more than one gen past the gen taken. *out_possible, if not NULL: the
- * uberblock taken could have been acknowledged at the gen taken.
- * *out_blank, if not NULL: the live slots whose device holds no uberblock
- * in place (its scan answered STM_ENOENT, or STM_ECORRUPT with no best gen:
- * uberblock bytes only outside their slots); *out_unread, if not NULL: the
- * live slots with a device whose ring could not be read (its scan answered
- * STM_EIO), so might hold none. */
+ * devices bdev[0..n), whose roster states are state[], of roster `own`,
+ * slots own_dev[0..n). A slot not REMOVED is an unknown vote when it has
+ * no device or its device holds no identity it can read (missing); a
+ * device it places holding no uberblock is a known vote of nothing (gen
+ * 0). A device whose identity, or whose placed uberblock, names another
+ * pool or device refuses STM_ECORRUPT; a newer build's identity record
+ * STM_EBADVERSION.
+ * *out_past, if not NULL: the refusal is a device more than one gen past
+ * the gen taken. *out_possible, if not NULL: the uberblock taken could
+ * have been acknowledged at the gen taken. *out_missing, if not NULL: the
+ * live slots with no device or one it does not place. */
 static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                                       const stm_device_state state[],
                                       const sync_roster *own,
@@ -2676,15 +2655,14 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                                       stm_sb_scan_refusal *why,
                                       bool *out_past,
                                       bool *out_possible,
-                                      uint64_t *out_blank,
-                                      uint64_t *out_unread,
+                                      uint64_t *out_missing,
                                       uint64_t *out_auth_gen,
                                       stm_uberblock *out_ub)
 {
     if (out_past) *out_past = false;
     if (out_possible) *out_possible = false;
-    if (out_blank) *out_blank = 0;
-    if (out_unread) *out_unread = 0;
+    if (out_missing) *out_missing = 0;
+    if (!own || !own_dev) return STM_EINVAL;
     /* P5-4b-i: iteration bound stays TOTAL device_count (REMOVED
      * slots still occupy their indices; skipped via NULL bdev).
      * Quorum denominator is LIVE count (REMOVED can't vote). */
@@ -2700,6 +2678,7 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
     sync_scan *scans = calloc(n, sizeof *scans);
     if (!scans) return STM_ENOMEM;
     size_t unknown = 0;         /* live devices whose scan refused */
+    size_t blank = 0;           /* of them: no identity, no uberblock */
     /* One live device: its refusal is the pool's. Its generations are
      * contiguous (stm_sb_mount_scan_ex's one_device) only when it has
      * been the pool's only device: one a remove left alone may have
@@ -2714,8 +2693,37 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
              * whose scan refused -- it may have confirmed a commit the
              * others did not, after a rejoin the roster read here does
              * not show (quorum.tla: each FAULTED device is unknown). */
-            if (state[i] != STM_DEV_STATE_REMOVED) unknown++;
+            if (state[i] != STM_DEV_STATE_REMOVED) {
+                unknown++;
+                if (out_missing) *out_missing |= UINT64_C(1) << i;
+            }
             continue;
+        }
+        if (state[i] != STM_DEV_STATE_REMOVED) {
+            bool foreign = false;
+            stm_status ist = sync_device_placed(di, own->pool_uuid,
+                                                own_dev[i].uuid, &foreign);
+            if (ist == STM_EBADVERSION || foreign) {
+                /* A newer build's record, or a handle that is another
+                 * pool's or device's: counted for neither. */
+                free(scans);
+                return ist;
+            }
+            if (ist != STM_OK) {
+                /* Missing: a blank disk in the slot, a device that lost
+                 * its labels, or one whose labels cannot be read. */
+                unknown++;
+                if (ist == STM_ENOENT) {
+                    uint32_t bl = 0, bs = 0;
+                    stm_sb_scan_refusal bw;
+                    stm_uberblock bu;
+                    if (stm_sb_mount_scan_ex(di, one_device, &bu, &bl, &bs,
+                                             &bw) == STM_ENOENT)
+                        blank++;
+                }
+                if (out_missing) *out_missing |= UINT64_C(1) << i;
+                continue;
+            }
         }
         uint32_t lbl = 0, slot = 0;
         /* A device of a multi-device pool refuses by its own scan's rule,
@@ -2726,6 +2734,15 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
         stm_status sc = stm_sb_mount_scan_ex(di, one_device, &scans[i].ub,
                                              &lbl, &slot, dw);
         if (sc == STM_OK) {
+            if (stm_load_le64(scans[i].ub.ub_pool_uuid[0]) != own->pool_uuid[0] ||
+                stm_load_le64(scans[i].ub.ub_pool_uuid[1]) != own->pool_uuid[1] ||
+                stm_load_le64(scans[i].ub.ub_device_uuid[0]) != own_dev[i].uuid[0] ||
+                stm_load_le64(scans[i].ub.ub_device_uuid[1]) != own_dev[i].uuid[1]) {
+                /* Its identity names this slot and its uberblocks another:
+                 * counted for neither. */
+                free(scans);
+                return STM_ECORRUPT;
+            }
             scans[i].valid = true;
         } else if (sc == STM_EBADVERSION) {
             if (why && dw == &dwhy) *why = dwhy;
@@ -2739,22 +2756,10 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
             return sc;
         } else if (sc != STM_ENOENT) {
             unknown++;
-            /* Uberblock bytes only outside their slots (a misdirected
-             * write): read, and holding none in place, so no scan can place
-             * it -- a blank, though still an unknown vote (copies in place
-             * may have been lost). A ring it could not read may hold none. */
-            if (state[i] != STM_DEV_STATE_REMOVED) {
-                if (sc == STM_ECORRUPT && dw->best_gen == 0) {
-                    if (out_blank) *out_blank |= UINT64_C(1) << i;
-                } else if (sc == STM_EIO && out_unread) {
-                    *out_unread |= UINT64_C(1) << i;
-                }
-            }
-        } else if (out_blank && state[i] != STM_DEV_STATE_REMOVED) {
-            *out_blank |= UINT64_C(1) << i;
         }
-        /* STM_ENOENT: a known vote of nothing. Any other refusal: an
-         * unknown vote (below). */
+        /* STM_ENOENT: placed by its identity, a member that missed every
+         * commit, a known vote of nothing. Any other refusal: an unknown
+         * vote (below). */
     }
 
     /* Phase 2: determine authoritative gen. */
@@ -2766,7 +2771,8 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
         size_t valid_count = 0;
         for (size_t i = 0; i < n; i++) if (scans[i].valid) valid_count++;
         free(scans);
-        if (valid_count == 0) return unknown ? STM_EIO : STM_ENOENT;
+        /* Every unknown vote a blank disk: no pool here. */
+        if (valid_count == 0) return unknown > blank ? STM_EIO : STM_ENOENT;
         return STM_EQUORUM;
     }
 
@@ -2988,10 +2994,20 @@ static bool sync_newest_past(const sync_scan best[], size_t ndevs,
     return false;
 }
 
-/* Slot i gets the handle whose newest uberblock carries slot i's device
- * uuid; a REMOVED slot, or one no handle names, gets none. */
-static void sync_roster_map(const stm_pool_device dev[], size_t n,
-                            stm_bdev *const devs[], const sync_scan best[],
+/* A handle's identity record, as the scan read it. */
+typedef struct {
+    bool     ok;                /* it decoded */
+    uint64_t pool_uuid[2];
+    uint64_t uuid[2];
+} sync_ident;
+
+/* Slot i of pool `pool_uuid`'s roster gets the handle whose identity
+ * record names that pool and slot i's device (vote 165; never by its
+ * uberblocks, specs/roster.tla PlaceByUb); a REMOVED slot, or one no
+ * handle's identity names, gets none. */
+static void sync_roster_map(const uint64_t pool_uuid[2],
+                            const stm_pool_device dev[], size_t n,
+                            stm_bdev *const devs[], const sync_ident ids[],
                             size_t ndevs, stm_bdev *map[],
                             stm_device_state state[])
 {
@@ -3000,9 +3016,11 @@ static void sync_roster_map(const stm_pool_device dev[], size_t n,
         map[i] = NULL;
         if (dev[i].state == STM_DEV_STATE_REMOVED) continue;
         for (size_t k = 0; k < ndevs; k++) {
-            if (best[k].valid &&
-                stm_load_le64(best[k].ub.ub_device_uuid[0]) == dev[i].uuid[0] &&
-                stm_load_le64(best[k].ub.ub_device_uuid[1]) == dev[i].uuid[1]) {
+            if (ids[k].ok &&
+                ids[k].pool_uuid[0] == pool_uuid[0] &&
+                ids[k].pool_uuid[1] == pool_uuid[1] &&
+                ids[k].uuid[0] == dev[i].uuid[0] &&
+                ids[k].uuid[1] == dev[i].uuid[1]) {
                 map[i] = devs[k];
                 break;
             }
@@ -3027,8 +3045,9 @@ typedef struct {
 typedef struct {
     stm_bdev *const     *devs;
     size_t               ndevs;
-    sync_scan           *best;      /* each handle's newest uberblock */
+    sync_scan           *best;      /* each placed handle's newest uberblock */
     stm_status          *bst;
+    sync_ident          *ids;       /* each handle's identity */
     stm_sb_scan_refusal *bwhy;
     sync_tried          *tried;
     size_t               ntried;
@@ -3041,6 +3060,7 @@ static void sync_scan_work_free(sync_scan_work *w)
 {
     if (!w) return;
     free(w->tried);
+    free(w->ids);
     free(w->bwhy);
     free(w->bst);
     free(w->best);
@@ -3097,8 +3117,8 @@ static stm_status sync_poisons(const sync_scan_work *w, size_t y,
 
     stm_bdev *map[STM_POOL_DEVICES_MAX];
     stm_device_state state[STM_POOL_DEVICES_MAX];
-    sync_roster_map(dev, t->r.device_count, w->devs, w->best, w->ndevs, map,
-                    state);
+    sync_roster_map(t->r.pool_uuid, dev, t->r.device_count, w->devs, w->ids,
+                    w->ndevs, map, state);
     size_t live = 0, unread = 0;
     for (size_t i = 0; i < t->r.device_count; i++) {
         if (state[i] == STM_DEV_STATE_REMOVED) continue;
@@ -3212,9 +3232,10 @@ static stm_status sync_scan_run(stm_bdev *const devs[], size_t ndevs,
     w->best = calloc(ndevs, sizeof *w->best);
     w->bst = calloc(ndevs, sizeof *w->bst);
     w->bwhy = calloc(ndevs, sizeof *w->bwhy);
+    w->ids = calloc(ndevs, sizeof *w->ids);
     w->tried = calloc(cap, sizeof *w->tried);
     stm_status st = STM_OK;
-    if (!w->best || !w->bst || !w->bwhy || !w->tried) {
+    if (!w->best || !w->bst || !w->bwhy || !w->ids || !w->tried) {
         st = STM_ENOMEM;
         goto fail;
     }
@@ -3230,14 +3251,52 @@ static stm_status sync_scan_run(stm_bdev *const devs[], size_t ndevs,
         }
         w->best[k].valid = w->bst[k] == STM_OK;
     }
+    /* Only a handle that kept its identity kept its history (vote 165):
+     * the uberblocks of one without it, or whose labels cannot be read,
+     * count for nothing, and it names no roster (specs/roster.tla, ScanH,
+     * Named0). Its status is its identity's. Uberblocks naming another
+     * pool or device than its identity count for neither (STM_ECORRUPT). */
     for (size_t k = 0; k < ndevs; k++) {
-        for (size_t j = 0; w->best[k].valid && j < k; j++) {
-            if (!w->best[j].valid) continue;
-            const stm_uberblock *a = &w->best[k].ub, *b = &w->best[j].ub;
-            if (stm_load_le64(a->ub_pool_uuid[0]) != stm_load_le64(b->ub_pool_uuid[0]) ||
-                stm_load_le64(a->ub_pool_uuid[1]) != stm_load_le64(b->ub_pool_uuid[1]) ||
-                (stm_load_le64(a->ub_device_uuid[0]) == stm_load_le64(b->ub_device_uuid[0]) &&
-                 stm_load_le64(a->ub_device_uuid[1]) == stm_load_le64(b->ub_device_uuid[1]))) {
+        stm_dev_identity id;
+        stm_status is = stm_sb_identity_read(devs[k], &id);
+        if (is == STM_EBADVERSION) {
+            st = STM_EBADVERSION;
+            goto fail;
+        }
+        if (is != STM_OK) {
+            /* Uberblocks and no identity: not a blank device, but none the
+             * scan can place (STM_ECORRUPT). */
+            if (w->bst[k] == STM_OK)
+                w->bst[k] = is == STM_ENOENT ? STM_ECORRUPT : is;
+            else if (w->bst[k] == STM_ENOENT)
+                w->bst[k] = is;
+            w->best[k].valid = false;
+            continue;
+        }
+        sync_ident *ik = &w->ids[k];
+        ik->ok = true;
+        ik->pool_uuid[0] = stm_load_le64(id.id_pool_uuid[0]);
+        ik->pool_uuid[1] = stm_load_le64(id.id_pool_uuid[1]);
+        ik->uuid[0] = stm_load_le64(id.id_device_uuid[0]);
+        ik->uuid[1] = stm_load_le64(id.id_device_uuid[1]);
+        const stm_uberblock *u = &w->best[k].ub;
+        if (w->best[k].valid &&
+            (stm_load_le64(u->ub_pool_uuid[0]) != ik->pool_uuid[0] ||
+             stm_load_le64(u->ub_pool_uuid[1]) != ik->pool_uuid[1] ||
+             stm_load_le64(u->ub_device_uuid[0]) != ik->uuid[0] ||
+             stm_load_le64(u->ub_device_uuid[1]) != ik->uuid[1])) {
+            st = STM_ECORRUPT;
+            goto fail;
+        }
+    }
+    /* The handles are one pool's, each device once. */
+    for (size_t k = 0; k < ndevs; k++) {
+        for (size_t j = 0; w->ids[k].ok && j < k; j++) {
+            if (!w->ids[j].ok) continue;
+            const sync_ident *a = &w->ids[k], *b = &w->ids[j];
+            if (a->pool_uuid[0] != b->pool_uuid[0] ||
+                a->pool_uuid[1] != b->pool_uuid[1] ||
+                (a->uuid[0] == b->uuid[0] && a->uuid[1] == b->uuid[1])) {
                 st = STM_EINVAL;
                 goto fail;
             }
@@ -3294,11 +3353,11 @@ static stm_status sync_scan_run(stm_bdev *const devs[], size_t ndevs,
             st = STM_ECORRUPT;
             goto fail;
         }
-        sync_roster_map(dev, t->r.device_count, devs, w->best, ndevs, map,
-                        state);
+        sync_roster_map(t->r.pool_uuid, dev, t->r.device_count, devs, w->ids,
+                        ndevs, map, state);
         t->st = sync_pick_canonical(t->r.device_count, map, state, &t->r, dev,
                                     &t->why, &t->past, &t->possible, NULL,
-                                    NULL, &t->auth, &t->ub);
+                                    &t->auth, &t->ub);
         if (t->st == STM_EIO || t->st == STM_EQUORUM || t->st == STM_ENOENT)
             continue;
         if (t->st != STM_OK) {
@@ -3417,8 +3476,8 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
     if (st == STM_OK) {
         stm_bdev *map[STM_POOL_DEVICES_MAX];
         stm_device_state state[STM_POOL_DEVICES_MAX];
-        sync_roster_map(out->devices, out->device_count, devs, w->best, ndevs,
-                        map, state);
+        sync_roster_map(out->pool_uuid, out->devices, out->device_count, devs,
+                        w->ids, ndevs, map, state);
         for (size_t i = 0; i < out->device_count; i++)
             out->devices[i].bdev = map[i];
         if (out_auth_gen) *out_auth_gen = t->auth;
@@ -3475,46 +3534,28 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
     own.pool_uuid[1] = stm_pool_uuid(p)[1];
     own.device_count = (uint16_t)n;
     uint64_t auth_gen = 0;
-    uint64_t blank = 0, unread = 0;
+    uint64_t missing = 0;
     stm_uberblock ub;
     stm_status pk = sync_pick_canonical(n, pick_bdev, pick_state, &own,
-                                        own_dev, why, NULL, NULL, &blank,
-                                        &unread, &auth_gen, &ub);
+                                        own_dev, why, NULL, NULL, &missing,
+                                        &auth_gen, &ub);
     if (pk != STM_OK) return pk;
-    /* A slot not REMOVED whose device is gone (a FAULTED one, which
-     * stm_pool_open admits): the pool opens read-only, every device there
-     * opened read-only. Writing, placement and frees still take every live
-     * slot to have an allocator (OPEN-BUGS (ao)), and the gone device
-     * cannot leave the pool (OPEN-BUGS (ap)). */
-    bool gone = false, writable = false;
+    /* A slot not REMOVED whose device is missing (vote 163 Q1, (an)): gone
+     * (a FAULTED one, which stm_pool_open admits, has none), or a device
+     * its identity does not place (a blank disk put in the slot, one that
+     * lost its labels, another device's; vote 165). The pool opens
+     * read-only, every device there opened read-only: a session writing to
+     * a device no later open places would count confirmations no open
+     * keeps (specs/roster.tla's open writes only placed devices), writing,
+     * placement and frees take every live slot to have an allocator
+     * (OPEN-BUGS (ao)), and a declare-dead removal takes the slot out
+     * (OPEN-BUGS (ap)). */
+    bool writable = false;
     for (size_t i = 0; i < n; i++) {
-        if (pick_state[i] == STM_DEV_STATE_REMOVED) continue;
-        if (!pick_bdev[i]) gone = true;
-        else if (!stm_bdev_is_read_only(pick_bdev[i])) writable = true;
+        if (pick_state[i] == STM_DEV_STATE_REMOVED || !pick_bdev[i]) continue;
+        if (!stm_bdev_is_read_only(pick_bdev[i])) writable = true;
     }
-    if (gone && writable) return STM_EROFS;
-    /* A member holding no uberblock (a pool whose first commit failed
-     * short of it) carries no uuid: no scan can place it, so its slot
-     * counts an unknown vote, and a crash in a later commit can leave a
-     * state every open refuses (specs/roster.tla's Init has every device
-     * holding the first uberblock; review round 1 F1). The claim below
-     * reaches each such member or the open refuses. While the newest
-     * uberblock is the first (gen 1), a member whose ring the open cannot
-     * read may be one too, so the claim needs it as well (review round 3
-     * F1); once a claim is acknowledged under this rule, every member holds
-     * one, unless a member later loses its uberblocks or a blank disk is
-     * put in its slot: one the open cannot read after gen 1 stays an
-     * unknown vote, outside this guarantee (vote 165's device identity
-     * closes it; review round 4 F1). A FAULTED one the claim would skip
-     * refuses here, before any write. */
-    if (auth_gen == 1) blank |= unread;
-    for (size_t i = 0; i < n; i++) {
-        if (((blank >> i) & 1u) && pick_state[i] == STM_DEV_STATE_FAULTED) {
-            if (writable) return STM_EIO;
-            blank &= ~(UINT64_C(1) << i);
-        }
-    }
-
+    if (missing && writable) return STM_EROFS;
     /* P5-1 UB validation (generalized): verify the canonical UB's
      * pool_uuid + roster_hash + device_count match the caller's
      * pool handle. Per-device uuid checks happen per-device below
@@ -4082,8 +4123,7 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
                          /*merkle_root=*/       ub.ub_merkle_root,
                          &astats_claim);
         uint32_t slot = stm_sb_ring_slot_for_gen(auth_gen + 1);
-        stm_status cw = write_ub_to_all_devices(s2, &claim_prototype, slot,
-                                                blank);
+        stm_status cw = write_ub_to_all_devices(s2, &claim_prototype, slot);
         if (cw == STM_OK) {
             s2->auth_gen       = auth_gen + 1;
             s2->current_gen    = auth_gen + 3;
@@ -4256,11 +4296,6 @@ stm_status stm_sync_commit(stm_sync *s)
      * reservation under the slots it was tried under or wedges (below). */
     sync_change ch;
     memset(&ch, 0, sizeof ch);
-    if (is_fresh && sync_fresh_short(s)) {
-        pthread_mutex_unlock(&s->lock);
-        stm_pool_unlock_shared(s->pool);
-        return STM_EIO;
-    }
     if (!is_fresh && !sync_retry_pending(s)) {
         stm_status chs = sync_change_of(s, &ch);
         if (chs == STM_OK && ch.kind == SYNC_CHANGE_ADD) {
@@ -4730,7 +4765,7 @@ stm_status stm_sync_commit(stm_sync *s)
         change_written = ch.kind != SYNC_CHANGE_NONE;
         stm_status rw = change_written
             ? sync_write_change(s, &ch, false, &res_prototype, res_slot)
-            : write_ub_to_all_devices(s, &res_prototype, res_slot, 0);
+            : write_ub_to_all_devices(s, &res_prototype, res_slot);
         if (rw != STM_OK) {
             (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
             { out_rc = rw; goto out_cancel; }
@@ -4791,12 +4826,12 @@ stm_status stm_sync_commit(stm_sync *s)
         if (ai) stm_bootstrap_commit_defer_finalize(stm_alloc_bootstrap(ai));
     }
 
-    /* A fresh pool's failed first commit may have left its final on a
-     * quorum (it needs every live device). Its retry writes the same final
-     * or none: one the state changed since would put a second content at
-     * gen 1 beside a member no scan can place yet, and a crash between
-     * could leave a pool every open refuses (review round 2 F2). Wedge;
-     * the reopen answers the first final and its claim reaches the rest. */
+    /* A fresh pool's failed first commit may have left its final on some
+     * devices, with no older generation beneath it. Its retry writes the
+     * same final or none: one the state changed since would put a second
+     * content at gen 1, and a crash between could leave a pool every open
+     * refuses (review round 2 F2). Wedge; the reopen answers the first
+     * final when a quorum holds it. */
     if (is_fresh && s->have_res_ub && s->res_ub_gen == 0 &&
         memcmp(&fin_prototype, &s->res_ub, sizeof fin_prototype) != 0) {
         (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
@@ -4811,8 +4846,7 @@ stm_status stm_sync_commit(stm_sync *s)
     uint32_t fin_slot  = stm_sb_ring_slot_for_gen(target_gen);
     stm_status fw = ch.kind != SYNC_CHANGE_NONE
         ? sync_write_change(s, &ch, true, &fin_prototype, fin_slot)
-        : write_ub_to_all_devices(s, &fin_prototype, fin_slot,
-                                  is_fresh ? sync_live_mask(s) : 0);
+        : write_ub_to_all_devices(s, &fin_prototype, fin_slot);
     if (fw != STM_OK) {
         (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
         { out_rc = fw; goto out_cancel; }

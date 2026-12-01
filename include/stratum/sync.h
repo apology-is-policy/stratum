@@ -222,39 +222,24 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  *     NewestNearAuth), so the roster handed in is not the one the newest
  *     commit was made under (or a fault), and mounting would roll that
  *     commit back;
- *   - refuses STM_EROFS, writing nothing, when a slot not REMOVED has no
- *     device (a FAULTED one, which stm_pool_open admits) and a device
- *     there was opened writable: such a pool opens read-only only;
- *   - refuses STM_EIO, writing nothing, when a device the claim needs
- *     (below) is FAULTED (a blank disk handed in for a slot the roster
- *     records FAULTED), and a device there was opened writable;
+ *   - places each device by its identity record (stm_sb_join_device,
+ *     vote 165): a device whose identity names the pool and its slot
+ *     votes with its uberblocks, or as a member that missed every commit
+ *     (gen 0) when it holds none; one without a readable identity is
+ *     missing (an unknown vote) whatever uberblocks it holds, since only
+ *     a device that kept its identity kept its history
+ *     (specs/roster.tla, PlaceByUb refuted); refuses STM_ECORRUPT when a
+ *     device's identity, or a placed device's uberblocks, name another
+ *     pool or device (the handle is not the device the roster names
+ *     there), and STM_EBADVERSION at a newer build's identity record;
+ *   - refuses STM_EROFS, writing nothing, when a slot not REMOVED is
+ *     missing (no device: a FAULTED one, which stm_pool_open admits; or
+ *     one its identity does not place: a blank disk put in the slot) and
+ *     a device there was opened writable: such a pool opens read-only
+ *     only (vote 163 Q1, OPEN-BUGS (an));
  *   - writes a claim at authoritative_gen + 1 to every device not REMOVED
- *     or FAULTED, per the MountGenBump invariant (sync.tla). The claim
- *     needs every device holding no uberblock in place (a pool whose
- *     first commit failed short of it, or uberblock bytes only outside
- *     their slots; no scan can place it until it holds one:
- *     specs/roster.tla's Init) and, while the newest uberblock is the
- *     first (authoritative_gen 1), every device whose ring could not be
- *     read, since it may hold none. So a pool never committed past its creation, with a
- *     device the open cannot read, refuses a writable open whose claim
- *     cannot write that device (STM_EIO, or STM_EQUORUM beside another
- *     needed device); one that still takes writes gets the claim, and
- *     opened read-only the pool mounts read-only. After gen 1 a device
- *     the open cannot read is an unknown vote, so a device that lost its
- *     uberblocks, or a blank disk put in a slot, is outside this while
- *     unreadable: the session runs without it, and after a crash that
- *     leaves the live devices at different gens (a write some took and
- *     others missed), once it reads blank, every open refuses STM_EIO;
- *     otherwise the next open that reads it adopts it. Replace a disk
- *     through stm_sync_replace_device_online. These devices are written
- *     first, and one that fails stops the claim before any device outside
- *     them takes it: the open refuses with its error (STM_EIO) or
- *     STM_EQUORUM. Those that took it hold a claim
- *     at authoritative_gen + 1, which moves no scan's answer: each turns
- *     an unknown vote into a device one past, and the newest-past rule
- *     counts the two alike. With quorum, and every device the claim
- *     needs, auth_gen becomes the claim's gen and current_gen the
- *     claim's + 2.
+ *     or FAULTED, per the MountGenBump invariant (sync.tla). With quorum,
+ *     auth_gen becomes the claim's gen and current_gen the claim's + 2.
  *     When fewer than quorum took it, no device failed other than
  *     read-only and one answered read-only, the pool opens read-only with
  *     auth_gen unchanged (every mutating call then answers STM_EROFS).
@@ -447,17 +432,15 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
  * clean skip) wedges the handle.
  *
  * The first commit on a fresh pool (auth_gen==0) is 1-phase: only
- * the final UB is written at gen=1. It needs every live device: a live
- * slot it cannot write (FAULTED, or no bdev) refuses it STM_EIO before
- * any write, and it is acknowledged only once every live device holds
- * it (a member left blank could refuse every later open: no scan can
- * place a device with no uberblock). There is no pre-flush state to
- * preserve on rollback. Its retry after a failed write rebuilds that
- * final but waits as a reservation's does: the same refusals, and a
+ * the final UB is written at gen=1, acknowledged at a quorum like any
+ * (specs/roster.tla's Init: the create wrote every device's identity, so
+ * a member it missed is a known vote of nothing). There is no pre-flush
+ * state to preserve on rollback. Its retry after a failed write rebuilds
+ * that final but waits as a reservation's does: the same refusals, and a
  * retry under changed slots wedges. A retry whose final differs from the
  * one tried wedges before writing an uberblock: the failed final may sit
- * on a quorum beside a member no scan can place, and a second content at
- * gen 1 could leave a pool every open refuses. It differs whenever the
+ * on some devices with no older generation beneath it, and a second
+ * content at gen 1 could leave a pool every open refuses. It differs whenever the
  * caller changed anything between the attempts, and whenever the failed
  * attempt flushed a dataset engine (the abort frees the flushed nodes,
  * which gen 1 cannot reuse, so the retry writes them anew). Reopen: the
