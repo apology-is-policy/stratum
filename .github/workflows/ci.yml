@@ -41,7 +41,7 @@ jobs:
           if apt list --installed 2>/dev/null | grep -q libsodium; then
               sudo apt-get remove -y libsodium-dev libsodium23 || true
           fi
-          wget -q --tries=5 --waitretry=15 --retry-connrefused --retry-on-http-error=429,500,502,503,504 -O /tmp/libsodium.tar.gz \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/libsodium.tar.gz \
               https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz
           tar xzf /tmp/libsodium.tar.gz -C /tmp
           cd /tmp/libsodium-1.0.20
@@ -130,7 +130,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
               build-essential pkg-config cmake liburing-dev
           # As in build-linux: apt's libsodium lacks AEGIS-256.
-          wget -q --tries=5 --waitretry=15 --retry-connrefused --retry-on-http-error=429,500,502,503,504 -O /tmp/libsodium.tar.gz \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/libsodium.tar.gz \
               https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz
           tar xzf /tmp/libsodium.tar.gz -C /tmp
           (cd /tmp/libsodium-1.0.20 && ./configure --prefix=/usr/local --disable-debug \
@@ -209,8 +209,8 @@ jobs:
       - name: install java + tla2tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends default-jre wget
-          wget -q --tries=5 --waitretry=15 --retry-connrefused --retry-on-http-error=429,500,502,503,504 -O /tmp/tla2tools.jar \
+          sudo apt-get install -y --no-install-recommends default-jre curl
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
               https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
 
       - name: check ${{ matrix.cfg }}.cfg against ${{ matrix.tla }}.tla
