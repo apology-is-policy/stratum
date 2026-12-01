@@ -300,9 +300,10 @@ stm_status stm_sync_open(stm_pool *p, stm_alloc *a,
  * and version stay 0 otherwise. A multi-device pool's STM_EIO for an
  * unknown vote leaves gen 0: the refusal is the pool's, not one copy's.
  * With more than one device handle the open also runs
- * stm_sync_scan_roster's rule over its handles and refuses STM_EIO,
- * writing nothing, unless the content its pick took is one that scan
- * answers (OPEN-BUGS (aw), roster.tla PlainChecks): an older roster a
+ * stm_sync_scan_roster's rule over its handles and refuses, writing
+ * nothing, with that scan's refusal, or STM_EIO when the content its pick
+ * took is not one that scan answers (OPEN-BUGS (aw), roster.tla
+ * PlainChecks): an older roster a
  * disk left behind could otherwise mount below a commit another
  * roster's quorum acknowledged. When nothing at the gen it takes could
  * have been acknowledged, the pick takes the largest group carrying the
@@ -391,7 +392,9 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
  * against the roster last acknowledged (the open's claim, each final).
  * More than one slot added, removed or given another device: STM_EBUSY,
  * nothing written. An added device FAULTED or without a bdev: STM_EIO,
- * nothing written. The reservation carries the roster acknowledged, to
+ * nothing written. Writable devices short of the old roster's quorum or
+ * the new one's: STM_EQUORUM, nothing written (a pool short of its quorum
+ * takes no roster change; rejoin the device). The reservation carries the roster acknowledged, to
  * its devices (the device a remove takes out among them) at its quorum;
  * the final carries the new roster, an add's to the added device first
  * (no further if that fails), a remove's to the staying devices and to
@@ -409,7 +412,11 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
  * clean skip) wedges the handle.
  *
  * The first commit on a fresh pool (auth_gen==0) is 1-phase: only
- * the final UB is written at gen=1. There is no pre-flush state to
+ * the final UB is written at gen=1. It needs every live device: a live
+ * slot it cannot write (FAULTED, or no bdev) refuses it STM_EIO before
+ * any write, and it is acknowledged only once every live device holds
+ * it (a member left blank could refuse every later open: no scan can
+ * place a device with no uberblock). There is no pre-flush state to
  * preserve on rollback. Its retry after a failed write rebuilds that
  * final but waits as a reservation's does: the same refusals, and a
  * retry under changed slots wedges.
@@ -875,6 +882,11 @@ stm_status stm_sync_remove_device(stm_sync *s, uint16_t device_id,
  *         stm_alloc_close(attached_alloc_for_id);
  *     }
  *
+ * The device's `stm_bdev` itself stays open until a commit acknowledges
+ * the removal or the sync handle is closed: that commit writes the device
+ * (its reservation; its final once a quorum of the staying devices holds
+ * it), through the bdev the sync kept when the pool cleared the slot.
+ *
  * Returns:
  *   STM_OK             — slot flipped to REMOVED; alloc detached.
  *                         Caller owns the detached alloc; close it.
@@ -942,7 +954,9 @@ stm_status stm_sync_finish_evacuation(stm_sync *s, uint16_t device_id);
  *   a roster change (stm_sync_commit): failing after one of its
  *   uberblock writes, it wedges the handle (STM_EWEDGED after); reopen
  *   (stm_sync_scan_roster decides whether the add was acknowledged),
- *   reattach, and re-invoke (OPEN-BUGS (ax)). Step 9 likewise.
+ *   reattach, and re-invoke (OPEN-BUGS (ax)). Step 9 likewise; until the
+ *   handle is closed, keep the old device's bdev open (step 9's commit
+ *   writes it).
  * - Failure AFTER step 3 commit + BEFORE step 5 (EVACUATING durable):
  *   symmetric to step-3 failure — the wrapper still detects the
  *   added slot and retries from step 3.
