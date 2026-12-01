@@ -428,16 +428,22 @@ Crash ==
                    opens, commits, pub_g, pub_c, damaged, faulted, faults, ident, swaps,
                    bad_lost, bad_damaged>>
 
-\* Mount <<a, c>> under roster X and write the claim at a + 1.
-MountAs(X, a, c) ==
+\* Mount <<a, c>> under roster X and write the claim at a + 1; read-only
+\* (ro), write nothing. Vote 163 Q1 ((an)): a pick above VQG leans on an
+\* unknown vote, and the open is read-only (quorum.tla Mount).
+MountAs(X, a, c, ro) ==
     /\ a + 1 <= MaxGen
     /\ bad_lost' = (bad_lost \/ a < pub_g \/ (a = pub_g /\ c # pub_c))
     /\ bad_damaged' = (bad_damaged \/ ctree[c] \in damaged)
-    /\ croster' = [croster EXCEPT ![next_c] = X]
-    /\ ctree' = [ctree EXCEPT ![next_c] = ctree[c]]
-    /\ s_c' = next_c /\ next_c' = next_c + 1
-    /\ s_roster' = X /\ s_next' = X /\ s_auth' = a /\ s_tree' = ctree[c]
-    /\ s_gen' = a + 1 /\ phase' = "Claim" /\ opens' = opens + 1
+    /\ opens' = opens + 1
+    /\ IF ro
+       THEN UNCHANGED <<croster, ctree, s_c, next_c, s_roster, s_next, s_auth,
+                        s_tree, s_gen, phase>>
+       ELSE /\ croster' = [croster EXCEPT ![next_c] = X]
+            /\ ctree' = [ctree EXCEPT ![next_c] = ctree[c]]
+            /\ s_c' = next_c /\ next_c' = next_c + 1
+            /\ s_roster' = X /\ s_next' = X /\ s_auth' = a
+            /\ s_tree' = ctree[c] /\ s_gen' = a + 1 /\ phase' = "Claim"
     /\ UNCHANGED <<ring, next_t, s_fc, added, adds, removes, commits, pub_g,
                    pub_c, damaged, faulted, faults, ident, swaps, quiet>>
 
@@ -448,12 +454,13 @@ PlainOpen(X) ==
            p == Pick(X, H)
        IN  /\ Accepts(X, H)
            /\ PlainChecks => <<X, p[1], p[2]>> \in Answer(H)
-           /\ MountAs(X, p[1], p[2])
+           /\ MountAs(X, p[1], p[2], p[1] > VQG(X, H))
 
 \* The scan over any devices the caller hands in.
 ScanOpen(H) ==
     /\ phase = "Down" /\ opens < MaxOpens
-    /\ \E t \in Answer(H) : MountAs(t[1], t[2], t[3])
+    /\ \E t \in Answer(H) :
+          MountAs(t[1], t[2], t[3], t[2] > VQG(t[1], ScanH(H)))
 
 WriteClaim(d) ==
     /\ phase = "Claim" /\ d \in s_roster \ faulted

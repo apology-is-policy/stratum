@@ -4072,12 +4072,22 @@ typedef struct {
 } quorum_mount_result;
 
 /* Open the pool, device 0's slot of gen 3 unreadable when `fault0`, and
- * when `zero1` device 1's every ring copy read back zero once. */
-static void quorum_mount(bool fault0, bool zero1, quorum_mount_result *r)
+ * when `zero1` device 1's every ring copy read back zero once; every
+ * device opened read-only when `ro`. */
+static void quorum_mount(bool fault0, bool zero1, bool ro,
+                         quorum_mount_result *r)
 {
     memset(r, 0, sizeof *r);
     stm_bdev *bds[NDEV] = {0};
-    open_bdevs(bds);
+    if (ro) {
+        for (size_t i = 0; i < NDEV; i++) {
+            stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+            bo.read_only = true;
+            STM_ASSERT_OK(stm_bdev_open(g_paths[i], &bo, &bds[i]));
+        }
+    } else {
+        open_bdevs(bds);
+    }
     if (fault0) fault_gen_copies(bds[0], 3);
     for (uint32_t li = 0; zero1 && li < STM_UB_COPIES; li++) {
         uint64_t lo = gen_copy_off(0, li);
@@ -4111,10 +4121,15 @@ static void quorum_mount(bool fault0, bool zero1, quorum_mount_result *r)
 /* Vote 153 (o1c round 2 F3, measured there): gen 3 acknowledged by
  * devices 0 and 1, device 2 missed it, and device 0's slot of it is
  * unreadable at the next open. Device 0 is an unknown vote that may hold
- * gen 3, which device 1 and it make a quorum: the open refuses STM_EIO
- * and writes nothing, where it mounted gen 2 and wrote its claim over
- * device 1's copy. A healthy open then mounts gen 3. With device 2 at
- * gen 3 too, device 0's vote cannot change the gen: the open mounts it. */
+ * gen 3, which device 1 and it make a quorum; counted nothing, the open
+ * mounted gen 2 and wrote its claim over device 1's copy. Vote 166: gen 3
+ * is the newest gen at which a content could have been acknowledged, and
+ * only device 1's, so the open takes it, above the gen 2 a quorum of the
+ * devices read reaches: it leans on the unknown vote and is read-only.
+ * Writable it refuses STM_EROFS and writes nothing (vote 153 refused
+ * STM_EIO); read-only it mounts gen 3. A healthy open then mounts gen 3.
+ * With device 2 at gen 3 too, device 0's vote cannot change the gen: the
+ * open mounts it. */
 STM_TEST(sync_multi_open_refuses_while_an_unread_device_could_hold_the_newest) {
     quorum_mount_result r;
     make_paths("v153a");
@@ -4129,19 +4144,24 @@ STM_TEST(sync_multi_open_refuses_while_an_unread_device_could_hold_the_newest) {
         root3 = stm_load_le64(u.ub_alloc_root.bp_paddr);
         close_bdevs(bds);
     }
-    quorum_mount(true, false, &r);
-    STM_ASSERT_ERR(r.open, STM_EIO);
+    quorum_mount(true, false, false, &r);
+    STM_ASSERT_ERR(r.open, STM_EROFS);
     STM_ASSERT_EQ(r.writes, 0u);
     STM_ASSERT(root3 != 0);
     STM_ASSERT_EQ(r.dev1_root, root3);
-    quorum_mount(false, false, &r);
+    quorum_mount(true, false, true, &r);
+    STM_ASSERT_OK(r.open);
+    STM_ASSERT_EQ(r.mounted, 3u);
+    STM_ASSERT_EQ(r.writes, 0u);
+    STM_ASSERT_EQ(r.dev1_root, root3);
+    quorum_mount(false, false, false, &r);
     STM_ASSERT_OK(r.open);
     STM_ASSERT_EQ(r.mounted, 3u);
     unlink_paths();
 
     make_paths("v153b");
     quorum_build(false);
-    quorum_mount(true, false, &r);
+    quorum_mount(true, false, false, &r);
     STM_ASSERT_OK(r.open);
     STM_ASSERT_EQ(r.mounted, 3u);
     unlink_paths();
@@ -4235,7 +4255,7 @@ STM_TEST(sync_multi_open_settles_a_device_read_back_zero_once) {
         root3 = stm_load_le64(u.ub_alloc_root.bp_paddr);
         close_bdevs(bds);
     }
-    quorum_mount(false, true, &r);
+    quorum_mount(false, true, false, &r);
     STM_ASSERT_OK(r.open);
     STM_ASSERT_EQ(r.mounted, 3u);
     STM_ASSERT(root3 != 0);
@@ -4975,10 +4995,12 @@ STM_TEST(sync_multi_open_refuses_a_newer_build_in_the_slot_it_reads) {
 }
 
 /* Round 2 F1: device 1's every ring copy reads back zero once, then fails
- * for ever. It settles unreadable, an unknown vote, so the open refuses
- * STM_EIO (vote 153) and writes nothing, and device 1's acknowledged gen 3
- * stays. Counted a known vote of nothing, the votes {3, 2} gave auth 2 and
- * the claim overwrote gen 3. */
+ * for ever. It settles unreadable, an unknown vote, so the writable open
+ * refuses (STM_EROFS: its labels unreadable, its slot is missing, and the
+ * gen the pick takes, 3, leans on its vote; vote 153 refused STM_EIO) and
+ * writes nothing, and device 1's acknowledged gen 3 stays. Counted a known
+ * vote of nothing, the votes {3, 2} gave auth 2 and the claim overwrote
+ * gen 3. */
 STM_TEST(sync_multi_open_counts_a_device_read_zero_then_unreadable_unknown) {
     make_paths("zfailopen");
     quorum_build(true);
@@ -5017,7 +5039,7 @@ STM_TEST(sync_multi_open_counts_a_device_read_zero_then_unreadable_unknown) {
         stm_load_le64(u.ub_gen) == 3u)
         after = stm_load_le64(u.ub_alloc_root.bp_paddr);
     close_bdevs(bds);
-    STM_ASSERT_ERR(op, STM_EIO);
+    STM_ASSERT_ERR(op, STM_EROFS);
     STM_ASSERT_EQ(writes, 0u);
     STM_ASSERT_EQ(after, root3);
     unlink_paths();
@@ -5915,22 +5937,23 @@ static void q4_newest(stm_bdev *d, uint64_t *gen, uint16_t *count, size_t *live)
         if (dev[i].state != STM_DEV_STATE_REMOVED) (*live)++;
 }
 
-/* Round 4 F2, vote 164: a roster whose pick refuses refuses the scan when
- * it could hold a commit at or above the answer's gen. Four devices
- * acknowledge gen 3 (R4); stm_sync_remove_device takes device 3 out: the
- * reservation at 4 carries R4 to all four, the final at 5 carries R3
- * (slot 3 REMOVED) to devices 0, 1, 2, then to device 3 once two of them
- * hold it, acknowledged by three of R4 and two of R3. P_ACKED: device 2
- * misses the final, which is acknowledged at 5 (devices 0, 1 and the
- * leaver). Without device 1, R3's pick refuses (device 1 may hold 5) and
- * so does R4's (the leaver and device 0 hold 5): nothing answers,
- * STM_EIO; passing R3 over answered R4 at 4 under the acknowledged 5.
- * P_POISON: devices 2 and 3 miss the final, which devices 0 and 1 hold,
- * not acknowledged (R4 needs three); without device 1, R4's pick takes 4
- * and R3's refuses, and a final carrying R3 could have been acknowledged
- * at 5 (device 0 holds it, device 1 is unknown) and device 0 names R3
- * there: STM_EIO (roster.tla Poison "acknamed"). With every device the
- * scan answers R3 at 5 in both. P_ONE: the final on device 0 alone; every
+/* Round 4 F2, vote 164, vote 166: a remove's final read without one
+ * device. Four devices acknowledge gen 3 (R4); stm_sync_remove_device
+ * takes device 3 out: the reservation at 4 carries R4 to all four, the
+ * final at 5 carries R3 (slot 3 REMOVED) to devices 0, 1, 2, then to
+ * device 3 once two of them hold it, acknowledged by three of R4 and two
+ * of R3. P_ACKED: device 2 misses the final, which is acknowledged at 5
+ * (devices 0, 1 and the leaver). P_POISON: devices 2 and 3 miss the
+ * final, which devices 0 and 1 hold, not acknowledged (R4 needs three).
+ * With every device the scan answers R3 at 5 in both, and without device
+ * 1 too: R3's pick takes the final at 5, the newest gen at which a
+ * content could have been acknowledged (device 0 holds it, device 1 is
+ * unknown), where vote 153's rule refused while device 1 could raise the
+ * gen; in P_ACKED, R4's pick takes it too (device 0 and the leaver hold
+ * it). Then R3's pick refused, and in P_ACKED so did R4's: nothing
+ * answered, STM_EIO (passing R3 over answered R4 at 4 under the
+ * acknowledged 5); in P_POISON R4's pick took 4 and the poison (roster.tla
+ * "acknamed") refused it. P_ONE: the final on device 0 alone; every
  * device handed in, R3's pick takes R4's reservation at 4, refusing
  * nothing, and the scan answers R4 at 4. */
 enum { P_ACKED, P_POISON, P_ONE };
@@ -5980,9 +6003,13 @@ static void poison_leg(int mode)
     if (mode != P_ONE) {
         stm_bdev *h023[3] = { b[0], b[2], b[3] };
         st = stm_sync_scan_roster(h023, 3, NULL, &po, &auth);
-        stm_test_info("[%s] device 1 not handed in: scan %d", tag[mode],
-                      (int)st);
-        STM_ASSERT_ERR(st, STM_EIO);
+        stm_test_info("[%s] device 1 not handed in: scan %d, auth %llu",
+                      tag[mode], (int)st, (unsigned long long)auth);
+        STM_ASSERT_OK(st);
+        STM_ASSERT_EQ(auth, 5u);
+        STM_ASSERT_EQ(po.device_count, 4u);
+        STM_ASSERT_EQ((int)po.devices[3].state, (int)STM_DEV_STATE_REMOVED);
+        STM_ASSERT(po.devices[1].bdev == NULL);
     }
     st = stm_sync_scan_roster(b, Q4, NULL, &po, &auth);
     stm_test_info("[%s] every device: scan %d, auth %llu", tag[mode], (int)st,
@@ -5997,7 +6024,7 @@ static void poison_leg(int mode)
     q4_unlink();
 }
 
-STM_TEST(sync_multi_scan_roster_refuses_when_another_rosters_pick_refuses) {
+STM_TEST(sync_multi_scan_roster_reads_a_remove_without_a_device) {
     poison_leg(P_ACKED);
     poison_leg(P_POISON);
     poison_leg(P_ONE);
@@ -6007,9 +6034,10 @@ STM_TEST(sync_multi_scan_roster_refuses_when_another_rosters_pick_refuses) {
  * rejoined, and gens 4 and 5 were acknowledged by devices 1 and 2 while
  * device 0 missed them, so device 0's roster still shows device 2 FAULTED.
  * With device 2 gone, an open from that roster counts it an unknown vote
- * that may hold gen 5 and refuses STM_EIO, writing nothing; counting it
- * nothing, it mounted gen 3, past the acknowledged gen 5, and claimed over
- * device 1's gen 4. With device 2 there it is read: gen 5 is the quorum's
+ * that may hold gen 5: its pick takes gen 5 (vote 166), leaning on that
+ * vote, and the writable open refuses STM_EROFS (vote 153 refused
+ * STM_EIO), writing nothing; counting it nothing, it mounted gen 3, past
+ * the acknowledged gen 5, and claimed over device 1's gen 4. With device 2 there it is read: gen 5 is the quorum's
  * and its roster is not the one presented, STM_ECORRUPT. From device 1's
  * roster with every device there, gen 5 mounts. */
 STM_TEST(sync_multi_open_counts_a_gone_device_an_unknown_vote) {
@@ -6048,7 +6076,7 @@ STM_TEST(sync_multi_open_counts_a_gone_device_an_unknown_vote) {
         fprintf(stderr, "  gone: mounted gen %llu\n",
                 (unsigned long long)ri.mount_max_durable_gen);
     }
-    STM_ASSERT_ERR(st, STM_EIO);
+    STM_ASSERT_ERR(st, STM_EROFS);
     close_reopened(rb, ra, rp, rs);
     {
         stm_bdev *b1 = NULL;
@@ -6396,7 +6424,9 @@ STM_TEST(sync_multi_scan_roster_answers_the_quorums_roster) {
  * never reached device 0, whose roster still shows it FAULTED. The scan
  * answers device 1's roster at gen 5, and the pool opens from it at 5.
  * With device 2 gone, each roster's pick counts it an unknown vote that
- * may hold gen 5, and the scan refuses STM_EIO. */
+ * may hold gen 5 and takes gen 5, the newest gen at which a content could
+ * have been acknowledged (vote 166): the scan answers the same (vote 153
+ * refused STM_EIO). */
 STM_TEST(sync_multi_scan_roster_reads_past_a_roster_a_device_missed) {
     stm_bdev *bds[NDEV] = {0};
     stm_alloc *as[NDEV] = {0};
@@ -6433,7 +6463,12 @@ STM_TEST(sync_multi_scan_roster_reads_past_a_roster_a_device_missed) {
     assert_scanned_roster(&po, &newest1, h);
     STM_ASSERT_EQ((int)po.devices[2].state, (int)STM_DEV_STATE_ONLINE);
     stm_pool_open_opts gone;
-    STM_ASSERT_ERR(stm_sync_scan_roster(h, 2, NULL, &gone, NULL), STM_EIO);
+    uint64_t gone_auth = 0;
+    STM_ASSERT_OK(stm_sync_scan_roster(h, 2, NULL, &gone, &gone_auth));
+    STM_ASSERT_EQ(gone_auth, 5u);
+    stm_bdev *h01[NDEV] = { h[0], h[1], NULL };
+    assert_scanned_roster(&gone, &newest1, h01);
+    STM_ASSERT_EQ((int)gone.devices[2].state, (int)STM_DEV_STATE_ONLINE);
     STM_ASSERT_EQ(open_scanned(&po), 5u);
     close_bdevs(h);
     unlink_paths();
@@ -6621,7 +6656,9 @@ static void scan_add_leg(int mode)
         STM_ASSERT_EQ(total_writes1(h[0]) + total_writes1(h[1]) - w0, 0u);
         st = stm_sync_scan_roster(h, 2, NULL, &two, &auth2);
         stm_test_info("[%s] scan without device 2: %d", tag[mode], (int)st);
-        STM_ASSERT_ERR(st, STM_EIO);
+        STM_ASSERT_OK(st);
+        STM_ASSERT_EQ(auth2, 3u);
+        STM_ASSERT_EQ(two.device_count, (size_t)NDEV);
     }
     STM_ASSERT_EQ(open_scanned(&po), three ? 3u : 2u);
     close_bdevs(h);
@@ -7761,8 +7798,10 @@ STM_TEST(sync_multi_a_change_short_of_a_quorum_refuses_before_writing) {
  * acknowledged: the scan and the reopen answer gen 1, and the claim at 2
  * reaches all three, device 2 among them. Control, one variable away:
  * device 2's identity gone (a blank disk in its place), its slot is
- * missing, an unknown vote that could hold gen 2: the open refuses
- * STM_EIO (vote 153), writing nothing. */
+ * missing, an unknown vote that could hold gen 2: the scan answers gen 2
+ * (vote 166: device 0's reservation could have been acknowledged there,
+ * and nothing else) and the writable open refuses STM_EROFS, writing
+ * nothing (vote 153 refused both STM_EIO). */
 STM_TEST(sync_multi_a_reopen_claims_to_a_member_holding_no_uberblock) {
     for (int gone = 0; gone < 2; gone++) {
         stm_bdev *b[3] = {0};
@@ -7797,10 +7836,11 @@ STM_TEST(sync_multi_a_reopen_claims_to_a_member_holding_no_uberblock) {
         stm_status os = stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
         uint64_t w1 = v5_writes(3, b);
         if (gone) {
-            STM_ASSERT_ERR(os, STM_EIO);
+            STM_ASSERT_ERR(os, STM_EROFS);
             STM_ASSERT(s == NULL);
             STM_ASSERT_EQ(w1 - w0, 0u);
-            STM_ASSERT_ERR(ss, STM_EIO);
+            STM_ASSERT_OK(ss);
+            STM_ASSERT_EQ(auth, 2u);
         } else {
             STM_ASSERT_OK(ss);
             STM_ASSERT_EQ(auth, 1u);
@@ -8405,10 +8445,12 @@ static verdicts3 open_verdicts(stm_bdev *b[3], stm_pool_open_opts *o)
  * writable open refuses STM_EROFS, writing nothing, and the read-only open
  * mounts gen 3 from the quorum of devices 0 and 1. Split: the missing slot
  * is an unknown vote that could hold gen 4 (the same handles fit a pool
- * whose real device 2, absent, took device 0's reservation with it), so
- * every open refuses STM_EIO (vote 153): specs/roster.tla promises the scan
- * is not stuck only while no disk was swapped, and an open mounting gen 3
- * could roll an acknowledged commit back. No open mounts below gen 3.
+ * whose real device 2, absent, took device 0's reservation with it), and
+ * device 0's reservation is the only content that could have been
+ * acknowledged there: the scan answers gen 4 and the read-only open mounts
+ * it (vote 166; vote 153 refused every open STM_EIO, and an open mounting
+ * gen 3 could roll an acknowledged commit back); the writable open
+ * refuses STM_EROFS, writing nothing. No open mounts below gen 3.
  * Control for each, one variable away: slot 2 keeps its own disk, and
  * every open answers gen 3. Replace a disk through
  * stm_sync_replace_device_online. */
@@ -8457,10 +8499,12 @@ STM_TEST(sync_multi_a_blank_disk_swapped_in_is_missing) {
                     STM_ASSERT_OK(v.ro);
                     STM_ASSERT_EQ(v.ro_gen, 3u);
                 } else {
-                    STM_ASSERT_ERR(v.scan, STM_EIO);
-                    STM_ASSERT_ERR(v.plain, STM_EIO);
+                    STM_ASSERT_OK(v.scan);
+                    STM_ASSERT_EQ(v.auth, 4u);
+                    STM_ASSERT_ERR(v.plain, STM_EROFS);
                     STM_ASSERT_EQ(v.plain_writes, 0u);
-                    STM_ASSERT_ERR(v.ro, STM_EIO);
+                    STM_ASSERT_OK(v.ro);
+                    STM_ASSERT_EQ(v.ro_gen, 4u);
                 }
                 v5_close(3, b);
             }
@@ -8478,8 +8522,11 @@ STM_TEST(sync_multi_a_blank_disk_swapped_in_is_missing) {
  * writable open claims gen 4 on all three, device 2 among them; control,
  * one variable away: the same stray copy on a disk without the identity,
  * its slot missing: STM_EROFS, writing nothing. Split: the unknown vote
- * could hold gen 4, so the open refuses STM_EIO, writing nothing;
- * control, one variable away: no stray copy, device 2 a known vote of
+ * could hold gen 4, and device 0's reservation is the only content that
+ * could have been acknowledged there: the scan answers gen 4, and the
+ * open, leaning on the unknown vote though no slot is missing, refuses
+ * writable STM_EROFS, writing nothing (vote 166; vote 153 refused both
+ * STM_EIO); control, one variable away: no stray copy, device 2 a known vote of
  * nothing, gen 4 sits on one device of three and the open mounts gen 3,
  * its claim at 4 reaching all three. The premise asserted: device 2
  * scans STM_ECORRUPT with the stray copy, STM_ENOENT without. */
@@ -8533,16 +8580,12 @@ STM_TEST(sync_multi_a_member_holding_only_a_misplaced_copy_is_an_unknown_vote) {
                     STM_ASSERT_EQ(si.auth_gen, 4u);
                 }
             } else {
-                STM_ASSERT_ERR(os, split ? STM_EIO : STM_EROFS);
+                STM_ASSERT_ERR(os, STM_EROFS);
                 STM_ASSERT(s == NULL);
                 STM_ASSERT_EQ(w1 - w0, 0u);
                 STM_ASSERT(!holds_gen(b[1], 4) && !holds_gen(b[2], 4));
-                if (split) {
-                    STM_ASSERT_ERR(ss, STM_EIO);
-                } else {
-                    STM_ASSERT_OK(ss);
-                    STM_ASSERT_EQ(auth, 3u);
-                }
+                STM_ASSERT_OK(ss);
+                STM_ASSERT_EQ(auth, split ? 4u : 3u);
             }
             drop_sync(&s);
             drop_alloc(&a);

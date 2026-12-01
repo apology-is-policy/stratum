@@ -386,6 +386,8 @@ MountMayTake(a) ==
     THEN \A d \in OnlineDevices : DevGen(d) <= a + 1
     ELSE MountCountsUnknown => VisibleQuorumGen = MountHigh
 
+\* Vote 163 Q1 ((an)): an open that takes a gen above VisibleQuorumGen
+\* leans on an unknown vote and is read-only: it writes no claim.
 Mount ==
     /\ ~mounted
     /\ coord_phase = "Idle"
@@ -393,16 +395,18 @@ Mount ==
     /\ \E hid0 \in SUBSET MovedOn(VisibleQuorumGen) :
        LET auth == MountGen(hid0)
            hid  == HidAt(auth, hid0)
+           ro   == auth > VisibleQuorumGen
        IN  /\ MountMayTake(auth)
            /\ auth + 1 <= MaxGen
            /\ \E c \in HeldAt(auth, {}) \cup {0} :
                 /\ MountPick(auth, hid, c)
                 /\ mount_lost' = (mount_lost \/ auth < pub_gen
                                   \/ (auth = pub_gen /\ c # pub_content))
-                /\ coord_commit_content' = MountTree(auth, c)
+                /\ coord_commit_content' = IF ro THEN coord_commit_content
+                                            ELSE MountTree(auth, c)
                 /\ mount_damaged' = (mount_damaged \/ (auth > 0 /\ c \in damaged))
-           /\ coord_target_gen' = auth + 1
-           /\ coord_phase' = "Claiming"
+           /\ coord_target_gen' = IF ro THEN coord_target_gen ELSE auth + 1
+           /\ coord_phase' = IF ro THEN coord_phase ELSE "Claiming"
            /\ mount_wrong' = (mount_wrong \/
                               IF MountNewestPossible
                               THEN auth < AuthoritativeGen
@@ -830,8 +834,14 @@ MountNotStuckUnknown ==
               MountPick(MountGen({}), {}, c)
 
 \* Every write of a gen comes from a session whose open took the gen below
-\* it or more, and every open takes AuthoritativeGen (vote 153): no device
-\* is more than one gen past it.
+\* it or more, and every open that writes takes AuthoritativeGen: vote
+\* 153's took VisibleQuorumGen only when the unknown votes could not raise
+\* it; vote 166's writes only when it takes VisibleQuorumGen, and then no
+\* gen above it could have been acknowledged, so none was. No device is
+\* more than one gen past it. (Vote 166's open writing at a gen above
+\* VisibleQuorumGen climbed one device's ring with claims while the unknown
+\* vote stayed away; once it was read again, every open refused by the
+\* handle bound: quorum_faults, 2026-12-01.)
 NewestNearAuth == \A d \in Devices : DevGen(d) <= AuthoritativeGen + 1
 
 Invariants ==
