@@ -2642,16 +2642,19 @@ typedef struct { size_t rep; size_t count; } sync_group;
 
 /* The uberblocks the devices read (scans[i].valid) hold at gen g, grouped
  * (sync_pick_canonical, Phase 3): held[i] device i's, has[i] whether it
- * holds one; *out_hidden the devices whose slot of g does not read. */
+ * holds one, gid[i] its group (SIZE_MAX: none); *out_hidden the devices
+ * whose slot of g does not read. */
 static stm_status sync_groups_at(size_t n, stm_bdev *const bdev[],
                                  const sync_scan scans[], uint64_t g,
-                                 stm_uberblock held[], bool has[],
+                                 stm_uberblock held[], bool has[], size_t gid[],
                                  sync_group groups[], size_t *out_ngroups,
-                                 size_t *out_hidden, stm_sb_scan_refusal *why)
+                                 uint64_t *out_hidden, stm_sb_scan_refusal *why)
 {
-    size_t ngroups = 0, hidden = 0;
+    size_t ngroups = 0;
+    uint64_t hidden = 0;
     for (size_t i = 0; i < n; i++) {
         has[i] = false;
+        gid[i] = SIZE_MAX;
         if (!scans[i].valid) continue;
         uint64_t newest = stm_load_le64(scans[i].ub.ub_gen);
         if (newest == g) {
@@ -2664,7 +2667,7 @@ static stm_status sync_groups_at(size_t n, stm_bdev *const bdev[],
             }
             if (gr == STM_ENOENT) continue;
             if (gr != STM_OK) {
-                hidden++;
+                hidden |= UINT64_C(1) << i;
                 continue;
             }
         }
@@ -2679,10 +2682,51 @@ static stm_status sync_groups_at(size_t n, stm_bdev *const bdev[],
             ngroups++;
         }
         groups[gi].count++;
+        gid[i] = gi;
     }
     *out_ngroups = ngroups;
     *out_hidden = hidden;
     return STM_OK;
+}
+
+/* Whether group k of a gen (sync_groups_at) could have been acknowledged
+ * there (vote 166; roster.tla MayAck, OwnRoster): by a quorum of the
+ * roster its uberblock carries, counting its holders in that roster and,
+ * as high as any, that roster's slots this pick cannot read -- hidden,
+ * unknown (unk), REMOVED here, or not slots of the roster picked (a later
+ * add's). Counted in the roster picked, a remove of a slot whose device
+ * is missing that crashed with its final on one device read that final as
+ * possibly acknowledged by the missing vote, which the final's roster no
+ * longer holds: the old roster's pick took the final, the new roster's
+ * the reservation, no pick carried its own roster, and the pool never
+ * opened again (roster_dead_ownx_buggy.cfg). A roster that does not
+ * decode counts as possible: the pick refuses rather than read past it. */
+static bool sync_group_may_ack(const stm_uberblock held[], const size_t gid[],
+                               const sync_group groups[], size_t k, size_t n,
+                               uint64_t hidden, uint64_t unk,
+                               const stm_device_state state[],
+                               const stm_pool_device own_dev[])
+{
+    const stm_uberblock *rep = &held[groups[k].rep];
+    uint16_t m = stm_load_le16(rep->ub_device_count);
+    stm_pool_device dev[STM_POOL_DEVICES_MAX];
+    memset(dev, 0, sizeof dev);
+    if (m == 0 || m > STM_POOL_DEVICES_MAX ||
+        stm_pool_roster_decode(rep->ub_roster, m, dev) != STM_OK)
+        return true;
+    size_t live = 0, votes = 0;
+    for (size_t j = 0; j < m; j++) {
+        if (dev[j].state == STM_DEV_STATE_REMOVED) continue;
+        live++;
+        if (j >= n || state[j] == STM_DEV_STATE_REMOVED ||
+            dev[j].uuid[0] != own_dev[j].uuid[0] ||
+            dev[j].uuid[1] != own_dev[j].uuid[1]) {
+            votes++;
+            continue;
+        }
+        if (gid[j] == k || ((hidden | unk) & (UINT64_C(1) << j))) votes++;
+    }
+    return votes >= live / 2u + 1u;
 }
 
 /* The open's pick: the authoritative gen and the canonical uberblock of
@@ -2731,6 +2775,7 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
     sync_scan *scans = calloc(n, sizeof *scans);
     if (!scans) return STM_ENOMEM;
     size_t unknown = 0;         /* live devices whose scan refused */
+    uint64_t unk = 0;           /* their slots */
     size_t blank = 0;           /* of them: no identity, no uberblock */
     /* One live device: its refusal is the pool's. Its generations are
      * contiguous (stm_sb_mount_scan_ex's one_device) only when it has
@@ -2748,6 +2793,7 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
              * not show (quorum.tla: each FAULTED device is unknown). */
             if (state[i] != STM_DEV_STATE_REMOVED) {
                 unknown++;
+                unk |= UINT64_C(1) << i;
                 if (out_missing) *out_missing |= UINT64_C(1) << i;
             }
             continue;
@@ -2766,6 +2812,7 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                 /* Missing: a blank disk in the slot, a device that lost
                  * its labels, or one whose labels cannot be read. */
                 unknown++;
+                unk |= UINT64_C(1) << i;
                 if (ist == STM_ENOENT) {
                     uint32_t bl = 0, bs = 0;
                     stm_sb_scan_refusal bw;
@@ -2809,6 +2856,7 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
             return sc;
         } else if (sc != STM_ENOENT) {
             unknown++;
+            unk |= UINT64_C(1) << i;
         }
         /* STM_ENOENT: placed by its identity, a member that missed every
          * commit, a known vote of nothing. Any other refusal: an unknown
@@ -2822,9 +2870,9 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * devices read reaches vqg; with the unknown votes as high as any it
      * could reach `high`, and the authoritative gen lies in vqg..high. The
      * open takes the newest gen there at which an uberblock held could
-     * have been acknowledged (its holders, the hidden slots and the unknown
-     * votes reaching quorum, as Phase 3 counts them), vqg when none above
-     * it could. No acknowledged final or claim lies above that gen: the
+     * have been acknowledged (by a quorum of the roster it carries, as
+     * Phase 3 counts it: sync_group_may_ack), vqg when none above it
+     * could. No acknowledged final or claim lies above that gen: the
      * devices that confirmed one still hold it at its gen unless hidden or
      * unknown, so it would be possible there. Below the acknowledged gen
      * the open never goes, so its claim never overwrites an acknowledged
@@ -2862,10 +2910,12 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                         ? compute_auth_gen(scans, n, quorum - unknown) : vqg;
         uint64_t floor = newest_max > 0 ? newest_max - 1u : 0;
         bool has[STM_POOL_DEVICES_MAX];
+        size_t gid[STM_POOL_DEVICES_MAX];
         sync_group groups[STM_POOL_DEVICES_MAX];
         for (uint64_t g = high; g > vqg && g >= floor; g--) {
-            size_t ng = 0, hid = 0;
-            stm_status gs = sync_groups_at(n, bdev, scans, g, held, has,
+            size_t ng = 0;
+            uint64_t hid = 0;
+            stm_status gs = sync_groups_at(n, bdev, scans, g, held, has, gid,
                                            groups, &ng, &hid, why);
             if (gs != STM_OK) {
                 free(held);
@@ -2874,7 +2924,8 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
             }
             bool poss = false;
             for (size_t k = 0; k < ng && !poss; k++)
-                poss = groups[k].count + hid + unknown >= quorum;
+                poss = sync_group_may_ack(held, gid, groups, k, n, hid, unk,
+                                          state, own_dev);
             if (poss) {
                 auth_gen = g;
                 break;
@@ -2949,18 +3000,19 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * counts nothing.
      *
      * The canonical group is the one that could have been acknowledged
-     * at auth_gen: its holders, the hidden devices and the unknown votes
-     * together reaching quorum. A device that confirmed an acknowledged
+     * at auth_gen: its holders in the roster it carries, with that
+     * roster's slots this pick cannot read (the hidden devices, the
+     * unknown votes, slots REMOVED here or beyond this roster's), reaching
+     * that roster's quorum (sync_group_may_ack). A device that confirmed an acknowledged
      * content at auth_gen still holds it there unless hidden or unknown
      * (or a fault hit every copy): a later write of auth_gen needs an open
      * below it, which this pick excludes (it never takes a gen below one
      * acknowledged), or the retry of the commit that wrote it, and
      * stm_sync_commit writes a retried reservation's bytes again, or
      * nothing when the pool's slots changed between the attempts; an
-     * acknowledged final is never written again. A group of quorum holders
-     * is such a group, and then no other is: the rest of the devices are
-     * fewer. Two such groups: the hidden devices and the unknown votes
-     * could decide it, STM_EIO. None: nothing at auth_gen was
+     * acknowledged final is never written again. A group a quorum of this
+     * roster holds is such a group. Two such groups: the slots the pick
+     * cannot read could decide it, STM_EIO. None: nothing at auth_gen was
      * acknowledged, and the largest group (the lowest device index on a
      * tie) of those carrying this roster, if one does, else of all, is
      * canonical (roster.tla PreferOwn, vote 164). Taking the largest of
@@ -2988,11 +3040,12 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * reservation moved past, beside an orphan final kept by the device
      * that missed the claim, refused every open (quorum_ring_buggy.cfg). */
     bool has[STM_POOL_DEVICES_MAX];
+    size_t gid[STM_POOL_DEVICES_MAX];
     sync_group groups[STM_POOL_DEVICES_MAX];
     size_t ngroups = 0;
-    size_t hidden = 0;
-    stm_status gs = sync_groups_at(n, bdev, scans, auth_gen, held, has, groups,
-                                   &ngroups, &hidden, why);
+    uint64_t hidden = 0;
+    stm_status gs = sync_groups_at(n, bdev, scans, auth_gen, held, has, gid,
+                                   groups, &ngroups, &hidden, why);
     if (gs != STM_OK) {
         free(held);
         free(scans);
@@ -3001,7 +3054,9 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
     size_t canonical_idx = SIZE_MAX;
     size_t possible = 0;
     for (size_t g = 0; g < ngroups; g++) {
-        if (groups[g].count + hidden + unknown < quorum) continue;
+        if (!sync_group_may_ack(held, gid, groups, g, n, hidden, unk, state,
+                                own_dev))
+            continue;
         if (possible++ == 0) canonical_idx = groups[g].rep;
     }
     if (possible > 1) {
@@ -3560,8 +3615,15 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
         stm_device_state state[STM_POOL_DEVICES_MAX];
         sync_roster_map(out->pool_uuid, out->devices, out->device_count, devs,
                         w->ids, ndevs, map, state);
-        for (size_t i = 0; i < out->device_count; i++)
+        /* A live slot no handle matches is presented FAULTED, which
+         * stm_pool_open admits without a device and the open reads as the
+         * roster the answer carries (sync_pool_is_ub_roster; OPEN-BUGS
+         * (an)): an ONLINE slot with no device it refuses. */
+        for (size_t i = 0; i < out->device_count; i++) {
             out->devices[i].bdev = map[i];
+            if (!map[i] && out->devices[i].state != STM_DEV_STATE_REMOVED)
+                out->devices[i].state = STM_DEV_STATE_FAULTED;
+        }
         if (out_auth_gen) *out_auth_gen = t->auth;
     }
     sync_scan_work_free(w);
@@ -3577,18 +3639,62 @@ stm_status stm_sync_open(stm_pool *p, stm_alloc *a,
     return stm_sync_open_ex(p, a, wk, janus, corvus, NULL, out_sync);
 }
 
-stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
-                             const stm_hybrid_keys *wk,
-                             struct stm_janus_client *janus,
-                             const stm_corvus_mount_cfg *corvus,
-                             stm_sb_scan_refusal *why,
-                             stm_sync **out_sync)
+/* The pool's roster is the one `ub` carries, but for live slots the caller
+ * found without a device and presents FAULTED (stm_pool_open admits no
+ * other live slot without one; stm_sync_scan_roster's answer presents
+ * them so): a pool whose device vanished while ONLINE opened under no
+ * roster at all (OPEN-BUGS (an)). A state change is no roster change
+ * (sync_change_of); the claim, if any, records it. */
+static bool sync_pool_is_ub_roster(const stm_uberblock *ub, stm_pool *p)
+{
+    if (stm_load_le64(ub->ub_roster_hash) == stm_pool_roster_hash(p))
+        return true;
+    uint16_t m = stm_load_le16(ub->ub_device_count);
+    if (m == 0 || m > STM_POOL_DEVICES_MAX || m != stm_pool_device_count(p))
+        return false;
+    stm_pool_device dev[STM_POOL_DEVICES_MAX];
+    memset(dev, 0, sizeof dev);
+    if (stm_pool_roster_decode(ub->ub_roster, m, dev) != STM_OK) return false;
+    for (uint16_t i = 0; i < m; i++) {
+        const stm_pool_device *cur = stm_pool_device_info(p, i);
+        if (!cur || cur->uuid[0] != dev[i].uuid[0] ||
+            cur->uuid[1] != dev[i].uuid[1] ||
+            cur->size_bytes != dev[i].size_bytes ||
+            cur->role != dev[i].role || cur->class_ != dev[i].class_)
+            return false;
+        if (cur->state == dev[i].state) continue;
+        if (cur->state != STM_DEV_STATE_FAULTED || cur->bdev ||
+            dev[i].state == STM_DEV_STATE_REMOVED)
+            return false;
+    }
+    return true;
+}
+
+/* stm_sync_open_ex, and with `dead` stm_sync_open_dead up to its claim:
+ * the slots of `dead` FAULTED, the session writable. */
+static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
+                                 const stm_hybrid_keys *wk,
+                                 struct stm_janus_client *janus,
+                                 const stm_corvus_mount_cfg *corvus,
+                                 uint64_t dead, size_t redundancy_floor,
+                                 stm_sb_scan_refusal *why,
+                                 stm_sync **out_sync)
 {
     if (why) memset(why, 0, sizeof *why);
     if (!p || !a || !out_sync) return STM_EINVAL;
     if (stm_pool_device_count(p) == 0) return STM_EINVAL;
     /* P4-4a/P4-4b: key source is mandatory, exactly one. */
     if ((!wk && !janus) || (wk && janus)) return STM_EINVAL;
+    if (dead) {
+        size_t nd = stm_pool_device_count(p);
+        if (nd < 64u && (dead >> nd) != 0) return STM_EINVAL;
+        if (dead & 1u) return STM_ENOTSUPPORTED;
+        for (size_t i = 1; i < nd; i++) {
+            if (!(dead & (UINT64_C(1) << i))) continue;
+            const stm_pool_device *dv = stm_pool_device_info(p, (uint16_t)i);
+            if (!dv || dv->state == STM_DEV_STATE_REMOVED) return STM_EINVAL;
+        }
+    }
 
     /* R9 P1-1: make sure libsodium is up before any crypto op. */
     stm_status ci = stm_crypto_init();
@@ -3633,23 +3739,29 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
      * placement and frees take every live slot to have an allocator
      * (OPEN-BUGS (ao)), and a declare-dead removal takes the slot out
      * (OPEN-BUGS (ap)). So too when the gen the pick took leans on an
-     * unknown vote (vote 166; quorum.tla Mount, NewestNearAuth). */
+     * unknown vote (vote 166; quorum.tla Mount, NewestNearAuth). A dead
+     * open declares the missing slots: it may write at any gen the pick
+     * takes, since a dead device never rejoins (roster.tla DeadOpen). */
     bool writable = false;
     for (size_t i = 0; i < n; i++) {
         if (pick_state[i] == STM_DEV_STATE_REMOVED || !pick_bdev[i]) continue;
         if (!stm_bdev_is_read_only(pick_bdev[i])) writable = true;
     }
-    if ((missing || above) && writable) return STM_EROFS;
+    if (dead) {
+        if (dead & ~missing) return STM_EINVAL;
+        if ((missing & ~dead) || !writable) return STM_EROFS;
+    } else if ((missing || above) && writable) {
+        return STM_EROFS;
+    }
     /* P5-1 UB validation (generalized): verify the canonical UB's
      * pool_uuid + roster_hash + device_count match the caller's
      * pool handle. Per-device uuid checks happen per-device below
      * when we iterate for the claim write. */
     uint16_t ub_device_count = stm_load_le16(ub.ub_device_count);
     uint16_t ub_device_id    = stm_load_le16(ub.ub_device_id);
-    uint64_t ub_roster_hash  = stm_load_le64(ub.ub_roster_hash);
     if (ub_device_count != (uint16_t)n) return STM_ECORRUPT;
     if (ub_device_id    >= ub_device_count) return STM_ECORRUPT;
-    if (ub_roster_hash  != stm_pool_roster_hash(p)) return STM_ECORRUPT;
+    if (!sync_pool_is_ub_roster(&ub, p)) return STM_ECORRUPT;
     {
         uint64_t ub_pool_uuid[2] = {
             stm_load_le64(ub.ub_pool_uuid[0]),
@@ -3732,6 +3844,16 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
                                                stm_pool_live_device_count(p),
                                                &rp);
     if (rps != STM_OK) return rps;
+    /* A dead open removes its slots: the live devices left must keep the
+     * floor and the mirror width (sync_removal_floor), checked before the
+     * claim writes anything. */
+    if (dead) {
+        size_t nd = 0, mw = rp.kind == STM_RED_MIRROR ? (size_t)rp.mirror_n : 0;
+        for (size_t i = 0; i < n; i++)
+            if (dead & (UINT64_C(1) << i)) nd++;
+        size_t floor = redundancy_floor > mw ? redundancy_floor : mw;
+        if (stm_pool_live_device_count(p) < nd + floor) return STM_EINVAL;
+    }
 
     stm_sync *s2 = sync_new(p, a);
     if (!s2) return STM_ENOMEM;
@@ -4172,7 +4294,21 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
      *
      * Quorum failure (too few devices online to accept the claim):
      * refuse mount. Operator's recourse is emergency recovery or
-     * replacing faulted devices. */
+     * replacing faulted devices.
+     *
+     * A dead open's slots turn FAULTED first (after the canonical
+     * uberblock's roster was checked against the pool's): the claim, and
+     * every write after it, skips them, and its quorum still counts them. */
+    for (size_t i = 1; dead && i < n; i++) {
+        if (!(dead & (UINT64_C(1) << i))) continue;
+        const stm_pool_device *dv = stm_pool_device_info(p, (uint16_t)i);
+        if (dv && dv->state == STM_DEV_STATE_FAULTED) continue;
+        stm_status fs = stm_pool_fail_device(p, (uint16_t)i);
+        if (fs != STM_OK) {
+            stm_sync_close(s2);
+            return fs;
+        }
+    }
     {
         stm_alloc_stats astats_claim;
         stm_status gs = stm_alloc_stats_get(a, &astats_claim);
@@ -4263,7 +4399,53 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
         }
     }
 
+    if (dead && s2->read_only) {
+        stm_sync_close(s2);
+        return STM_EROFS;
+    }
     *out_sync = s2;
+    return STM_OK;
+}
+
+stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
+                             const stm_hybrid_keys *wk,
+                             struct stm_janus_client *janus,
+                             const stm_corvus_mount_cfg *corvus,
+                             stm_sb_scan_refusal *why,
+                             stm_sync **out_sync)
+{
+    return sync_open_impl(p, a, wk, janus, corvus, 0, 0, why, out_sync);
+}
+
+static stm_status sync_remove_dead(stm_sync *s, uint16_t device_id,
+                                   size_t redundancy_floor);
+
+stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
+                              const stm_hybrid_keys *wk,
+                              struct stm_janus_client *janus,
+                              const stm_corvus_mount_cfg *corvus,
+                              uint64_t dead, size_t redundancy_floor,
+                              stm_sb_scan_refusal *why,
+                              stm_sync **out_sync)
+{
+    if (!out_sync) return STM_EINVAL;
+    if (dead == 0) return STM_EINVAL;
+    stm_sync *s = NULL;
+    stm_status st = sync_open_impl(p, a, wk, janus, corvus, dead,
+                                   redundancy_floor, why, &s);
+    if (st != STM_OK) return st;
+    /* One slot per roster change (vote 164); nothing else in between
+     * (roster.tla DeadPending). */
+    for (uint16_t i = 1; i < 64u; i++) {
+        if (!(dead & (UINT64_C(1) << i))) continue;
+        st = sync_remove_dead(s, i, redundancy_floor);
+        if (st == STM_OK) st = stm_sync_commit(s);
+        if (st != STM_OK) {
+            stm_sync_close(s);
+            return st;
+        }
+    }
+    *out_sync = s;
     return STM_OK;
 }
 
@@ -6063,6 +6245,17 @@ static stm_status sync_require_drained_locked(stm_sync *s, uint16_t device_id)
     return fs;                                  /* ECORRUPT etc. */
 }
 
+/* The floor a removal keeps: the caller's, never below the pool's mirror
+ * width, which the next open's sync_redundancy_decode requires of the live
+ * devices (OPEN-BUGS (bg): a removal under it left a pool no open could
+ * mount, STM_ECORRUPT). */
+static size_t sync_removal_floor(const stm_sync *s, size_t redundancy_floor)
+{
+    size_t mw = s->redundancy.kind == STM_RED_MIRROR
+                ? (size_t)s->redundancy.mirror_n : 0;
+    return redundancy_floor > mw ? redundancy_floor : mw;
+}
+
 /* The handle a remove's commit writes on the device it leaves: the
  * pool's, taken before the pool drops it; none for a FAULTED device. */
 static stm_bdev *sync_leaver_bdev(stm_sync *s, uint16_t device_id)
@@ -6114,8 +6307,8 @@ stm_status stm_sync_remove_device(stm_sync *s, uint16_t device_id,
         ret = ds;
         if (ds == STM_OK) {
             stm_bdev *lb = sync_leaver_bdev(s, device_id);
-            ret = stm_pool_remove_device_locked(s->pool, device_id,
-                                                    redundancy_floor);
+            ret = stm_pool_remove_device_locked(
+                s->pool, device_id, sync_removal_floor(s, redundancy_floor));
             if (ret == STM_OK) {
                 s->leaver_bdev = lb;
                 s->leaver_slot = device_id;
@@ -6123,6 +6316,43 @@ stm_status stm_sync_remove_device(stm_sync *s, uint16_t device_id,
         }
     }
 
+    pthread_mutex_unlock(&s->lock);
+    stm_pool_unlock_exclusive(s->pool);
+    return ret;
+}
+
+/* A dead open's removal of a FAULTED slot whose device is missing
+ * (stm_sync_open_dead): stm_sync_remove_device without the drain check,
+ * which a tree no read reaches cannot pass; the pool's record of the tree
+ * goes instead. */
+static stm_status sync_remove_dead(stm_sync *s, uint16_t device_id,
+                                   size_t redundancy_floor)
+{
+    stm_pool_lock_exclusive(s->pool);
+    pthread_mutex_lock(&s->lock);
+    stm_status ret;
+    const stm_pool_device *dv = stm_pool_device_info(s->pool, device_id);
+    if (s->wedged) {
+        ret = STM_EWEDGED;
+    } else if (sync_retry_pending(s) || sync_change_pending(s)) {
+        ret = STM_EBUSY;
+    } else if (!dv || dv->state != STM_DEV_STATE_FAULTED) {
+        ret = STM_EINVAL;
+    } else {
+        stm_bdev *lb = sync_leaver_bdev(s, device_id);
+        ret = stm_pool_remove_device_locked(
+            s->pool, device_id, sync_removal_floor(s, redundancy_floor));
+        if (ret == STM_OK) {
+            s->leaver_bdev = lb;
+            s->leaver_slot = device_id;
+            if (s->allocs[device_id]) {
+                s->allocs[device_id] = NULL;
+                if (s->n_attached > 0) s->n_attached--;
+            }
+            stm_status rs = stm_alloc_roots_remove(s->roots, device_id);
+            if (rs != STM_OK && rs != STM_ENOENT) ret = rs;
+        }
+    }
     pthread_mutex_unlock(&s->lock);
     stm_pool_unlock_exclusive(s->pool);
     return ret;
@@ -6149,6 +6379,9 @@ stm_status stm_sync_finish_evacuation(stm_sync *s, uint16_t device_id)
         ret = STM_EBUSY;
     } else if (sync_retry_pending(s) || sync_change_pending(s)) {
         ret = STM_EBUSY;    /* as in stm_sync_remove_device */
+    } else if (stm_pool_live_device_count(s->pool) <
+               sync_removal_floor(s, 0) + 1u) {
+        ret = STM_EINVAL;   /* the mirror width (sync_removal_floor) */
     } else {
         stm_status ds = sync_require_drained_locked(s, device_id);
         ret = ds;
@@ -7896,6 +8129,17 @@ void stm_sync_fail_next_drop_for_test(stm_sync *s, unsigned drop_n,
     s->drop_fail_n = drop_n;
     s->drop_fail = fail;
     pthread_mutex_unlock(&s->lock);
+}
+
+bool stm_sync_roots_has_for_test(stm_sync *s, uint16_t device_id)
+{
+    if (!s) return false;
+    pthread_mutex_lock(&s->lock);
+    uint64_t paddr = 0;
+    bool has = stm_alloc_roots_get(s->roots, device_id, &paddr, NULL,
+                                   NULL) == STM_OK;
+    pthread_mutex_unlock(&s->lock);
+    return has;
 }
 #endif
 

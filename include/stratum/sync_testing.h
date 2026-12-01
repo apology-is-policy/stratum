@@ -310,6 +310,10 @@ stm_status stm_sync_keyschema_insert_for_test(stm_sync *s,
  */
 void stm_sync_fail_next_drop_for_test(stm_sync *s, unsigned drop_n,
                                       stm_status fail);
+
+/* Whether the pool's record of allocator trees (the roots object) holds
+ * one for device_id. */
+bool stm_sync_roots_has_for_test(stm_sync *s, uint16_t device_id);
 #endif /* STRATUM_BUILD_TESTING_HOOKS */
 
 #ifdef __cplusplus

@@ -323,9 +323,14 @@ stm_status stm_sync_open(stm_pool *p, stm_alloc *a,
  * took is not one that scan answers (OPEN-BUGS (aw), roster.tla
  * PlainChecks): an older roster a
  * disk left behind could otherwise mount below a commit another
- * roster's quorum acknowledged. When nothing at the gen it takes could
- * have been acknowledged, the pick takes the largest group carrying the
- * pool's own roster, else the largest (roster.tla PreferOwn).
+ * roster's quorum acknowledged. An uberblock could have been acknowledged
+ * only by a quorum of the roster it carries (roster.tla OwnRoster). When
+ * nothing at the gen it takes could have been, the pick takes the largest
+ * group carrying the pool's own roster, else the largest (roster.tla
+ * PreferOwn). A live slot without a device may be presented FAULTED where
+ * the canonical uberblock records another state (stm_sync_scan_roster's
+ * answer does): the pool is that roster still, the slot an unknown vote,
+ * and the open read-only (OPEN-BUGS (an)); stm_sync_open_dead removes it.
  */
 struct stm_sb_scan_refusal;
 STM_MUST_USE
@@ -335,6 +340,53 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
                              const stm_corvus_mount_cfg *corvus,
                              struct stm_sb_scan_refusal *why,
                              stm_sync **out_sync);
+
+/*
+ * stm_sync_open_ex, declaring the slots of `dead` (bit i: slot i) dead
+ * (vote 163 Q1, OPEN-BUGS (ap); specs/roster.tla DeadOpen): slots whose
+ * devices are missing, every missing slot among them. The pick counts them
+ * unknown votes, as stm_sync_open_ex does, so the open mounts what a plain
+ * open would. Then it writes: the dead slots turn FAULTED (no write reaches
+ * them again), the claim, and for each dead slot in turn its removal (as
+ * stm_sync_remove_device, but the pool's record of its tree is dropped,
+ * not drained) and the commit that acknowledges it. Until each is removed
+ * the open does nothing else (roster.tla DeadPending: a roster change that
+ * kept a dead slot could leave a final no quorum of its roster can read).
+ * Blocks that records still place on a removed slot are ghosts: reads,
+ * frees, reflinks and scrub skip them. Every record's first replica is on
+ * device 0, which cannot be declared dead, so no block loses its last copy.
+ * The session returned has no dead slot. It is writable even at a gen the
+ * plain open would take read-only (vote 166: a dead device never comes back
+ * to climb past it). A disk declared dead never rejoins this pool; it comes
+ * back only as a new device (stm_sync_add_device) after its removal.
+ *
+ * Returns as stm_sync_open_ex, and:
+ *   STM_EINVAL         dead == 0; a bit past the roster; a slot REMOVED;
+ *                      a slot whose device the pick places (not missing);
+ *                      the live devices left would number fewer than
+ *                      redundancy_floor or the pool's mirror width (the
+ *                      next open requires the width: OPEN-BUGS (bg)).
+ *   STM_ENOTSUPPORTED  bit 0 (the metadata primary).
+ *   STM_EROFS          a missing slot not in `dead`; every device opened
+ *                      read-only.
+ *   STM_EQUORUM        the devices left cannot reach a quorum of the
+ *                      roster with the dead slots in it (the claim), or of
+ *                      the roster without one (its removal's commit): a
+ *                      pool of two devices can never declare one dead.
+ *   a removal's or a commit's refusal (as stm_sync_remove_device's and
+ *   stm_sync_commit's), the session closed. Open again, declaring the
+ *   slots still missing that are not yet REMOVED.
+ * On any refusal after the pick the pool's dead slots may be FAULTED in
+ * memory: close the pool.
+ */
+STM_MUST_USE
+stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
+                              const stm_hybrid_keys *wk,
+                              struct stm_janus_client *janus,
+                              const stm_corvus_mount_cfg *corvus,
+                              uint64_t dead, size_t redundancy_floor,
+                              struct stm_sb_scan_refusal *why,
+                              stm_sync **out_sync);
 
 /*
  * The pool to open on devs[0..ndevs) (stm_pool_open, then stm_sync_open),
@@ -356,9 +408,11 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
  * have been acknowledged at that gen or the next, and a handle's newest
  * uberblock carries it at that gen less one or above.
  * out: the pool uuid, the device count and the devices of the answer's
- * roster, each bdev the matched handle or NULL (read_only false: the
- * caller's to set; an ONLINE slot with no device stm_pool_open refuses,
- * OPEN-BUGS (an)); a handle no slot matches is left out. out_auth_gen, if
+ * roster, each bdev the matched handle, or NULL with a live slot presented
+ * FAULTED (stm_pool_open admits a live slot without a device only so, and
+ * the open reads it as the roster the answer carries: OPEN-BUGS (an));
+ * read_only false, the caller's to set; a handle no slot matches is left
+ * out. out_auth_gen, if
  * not NULL: the gen the open would mount. why: as stm_sync_open_ex's, for
  * the refusal returned.
  *   STM_EINVAL   devs or out NULL, ndevs 0 or over STM_POOL_DEVICES_MAX, a
@@ -879,7 +933,10 @@ stm_status stm_sync_evacuation_step(stm_sync *s, uint16_t target_device_id,
  *                         change): commit first.
  *   STM_EWEDGED        -- the sync handle is wedged.
  *   STM_ENOTSUPPORTED  — device_id == 0 (metadata primary; P5-4c).
- *   STM_EINVAL / STM_EROFS — as for stm_pool_remove_device.
+ *   STM_EINVAL / STM_EROFS — as for stm_pool_remove_device, the floor
+ *                         never below the pool's mirror width: the
+ *                         next open requires that many live devices
+ *                         (OPEN-BUGS (bg)).
  *   A failure reading the pool's record of the tree
  *   (stm_alloc_roots_get) is answered as it is.
  */
@@ -926,7 +983,9 @@ stm_status stm_sync_remove_device(stm_sync *s, uint16_t device_id,
  *                         its retry, or a roster change is pending, as
  *                         for stm_sync_remove_device.
  *   STM_EWEDGED        -- the sync handle is wedged.
- *   STM_EINVAL         — slot not EVACUATING or out-of-range.
+ *   STM_EINVAL         — slot not EVACUATING or out-of-range; or the
+ *                         live devices left would number fewer than
+ *                         the pool's mirror width (OPEN-BUGS (bg)).
  *   STM_EROFS          — RO pool.
  *   A failure reading the pool's record of the tree
  *   (stm_alloc_roots_get) is answered as it is.
