@@ -295,6 +295,18 @@ stm_status stm_alloc_roots_set(stm_alloc_roots *r, uint16_t device_id,
     return STM_OK;
 }
 
+stm_status stm_alloc_roots_remove(stm_alloc_roots *r, uint16_t device_id)
+{
+    if (!r) return STM_EINVAL;
+    if (device_id >= STM_POOL_DEVICES_MAX) return STM_EINVAL;
+    uint8_t key[AR_KEY_LEN];
+    encode_key(device_id, key);
+    stm_status ds = stm_btree_mt_delete(r->tree, key, AR_KEY_LEN);
+    if (ds != STM_OK) return ds;
+    r->dirty = true;
+    return STM_OK;
+}
+
 stm_status stm_alloc_roots_get(const stm_alloc_roots *r, uint16_t device_id,
                                  uint64_t *out_root_paddr,
                                  uint8_t out_root_csum[32],

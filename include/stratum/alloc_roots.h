@@ -226,6 +226,15 @@ stm_status stm_alloc_roots_set(stm_alloc_roots *r, uint16_t device_id,
                                  uint64_t root_gen);
 
 /*
+ * Drop a device's entry: a device declared dead leaves the pool with its
+ * tree, which no read can reach (OPEN-BUGS (ap)). Marks dirty. STM_ENOENT,
+ * dirty unchanged, when there is no entry (a retry after the drop);
+ * STM_EINVAL on a NULL handle or `device_id >= STM_POOL_DEVICES_MAX`.
+ */
+STM_MUST_USE
+stm_status stm_alloc_roots_remove(stm_alloc_roots *r, uint16_t device_id);
+
+/*
  * Read a device's entry. `out_csum` / `out_root_gen` may be NULL if
  * only the paddr is wanted. STM_ENOENT if no entry exists for
  * `device_id`.
