@@ -219,14 +219,41 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  *   - refuses STM_EROFS, writing nothing, when a slot not REMOVED has no
  *     device (a FAULTED one, which stm_pool_open admits) and a device
  *     there was opened writable: such a pool opens read-only only;
+ *   - refuses STM_EIO, writing nothing, when a device the claim needs
+ *     (below) is FAULTED (a blank disk handed in for a slot the roster
+ *     records FAULTED), and a device there was opened writable;
  *   - writes a claim at authoritative_gen + 1 to every device not REMOVED
- *     or FAULTED, per the MountGenBump invariant (sync.tla). With quorum,
- *     auth_gen becomes the claim's gen and current_gen the claim's + 2.
+ *     or FAULTED, per the MountGenBump invariant (sync.tla). The claim
+ *     needs every device holding no uberblock in place (a pool whose
+ *     first commit failed short of it, or uberblock bytes only outside
+ *     their slots; no scan can place it until it holds one:
+ *     specs/roster.tla's Init) and, while the newest uberblock is the
+ *     first (authoritative_gen 1), every device whose ring could not be
+ *     read, since it may hold none. So a pool never committed past its creation, with a
+ *     device the open cannot read, refuses a writable open whose claim
+ *     cannot write that device (STM_EIO, or STM_EQUORUM beside another
+ *     needed device); one that still takes writes gets the claim, and
+ *     opened read-only the pool mounts read-only. After gen 1 a device
+ *     the open cannot read is an unknown vote, so a device that lost its
+ *     uberblocks, or a blank disk put in a slot, is outside this while
+ *     unreadable: the session runs without it, and after a crash that
+ *     leaves the live devices at different gens (a write some took and
+ *     others missed), once it reads blank, every open refuses STM_EIO;
+ *     otherwise the next open that reads it adopts it. Replace a disk
+ *     through stm_sync_replace_device_online. These devices are written
+ *     first, and one that fails stops the claim before any device outside
+ *     them takes it: the open refuses with its error (STM_EIO) or
+ *     STM_EQUORUM. Those that took it hold a claim
+ *     at authoritative_gen + 1, which moves no scan's answer: each turns
+ *     an unknown vote into a device one past, and the newest-past rule
+ *     counts the two alike. With quorum, and every device the claim
+ *     needs, auth_gen becomes the claim's gen and current_gen the
+ *     claim's + 2.
  *     When fewer than quorum took it, no device failed other than
  *     read-only and one answered read-only, the pool opens read-only with
  *     auth_gen unchanged (every mutating call then answers STM_EROFS).
- *     Otherwise the open fails STM_EQUORUM (a one-device pool: its
- *     device's error).
+ *     Otherwise the open fails STM_EQUORUM, or, when no device confirmed
+ *     it and none answered read-only, the error a device returned.
  *   - if the uberblock carries a valid `ub_alloc_root`, calls
  *     stm_alloc_load_tree_at(a, paddr) to rehydrate the tree.
  *
@@ -299,6 +326,15 @@ stm_status stm_sync_open(stm_pool *p, stm_alloc *a,
  * build's uberblock (STM_EBADVERSION, why->version). Zeroed at entry; gen
  * and version stay 0 otherwise. A multi-device pool's STM_EIO for an
  * unknown vote leaves gen 0: the refusal is the pool's, not one copy's.
+ * With more than one device handle the open also runs
+ * stm_sync_scan_roster's rule over its handles and refuses, writing
+ * nothing, with that scan's refusal, or STM_EIO when the content its pick
+ * took is not one that scan answers (OPEN-BUGS (aw), roster.tla
+ * PlainChecks): an older roster a
+ * disk left behind could otherwise mount below a commit another
+ * roster's quorum acknowledged. When nothing at the gen it takes could
+ * have been acknowledged, the pick takes the largest group carrying the
+ * pool's own roster, else the largest (roster.tla PreferOwn).
  */
 struct stm_sb_scan_refusal;
 STM_MUST_USE
@@ -311,43 +347,47 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
 
 /*
  * The pool to open on devs[0..ndevs) (stm_pool_open, then stm_sync_open),
- * writing nothing. Each device's newest uberblock names a roster, and so
- * does the uberblock each roster's pick takes; with each roster the open's
- * pick runs over the devices, a slot matched to the device whose newest
+ * writing nothing (specs/roster.tla Answer, vote 164). Each device's
+ * newest uberblock names a roster, tried newest first, and so does the
+ * uberblock each roster's pick takes; with each roster the open's pick
+ * runs over the devices, a slot matched to the device whose newest
  * uberblock carries its device uuid. A slot not REMOVED that no device
  * matches (absent, blank, or its ring unreadable) is an unknown vote. A
- * roster is the pool's when the uberblock its pick takes carries it and no
- * device handed in is more than one gen past the gen it takes. Such a
- * device was written by a session under which a quorum held the gen
- * below its newest (no write puts a device more than one gen past a
- * quorum of the roster it was written under, quorum.tla NewestNearAuth,
- * which models one device set), above this roster's gen, so that quorum
- * was another roster's; the roster is passed over: a disk a remove or a
- * failed add left behind names its old roster, and the scan answers past
- * it. An answer then mounts at least that device's gen less one.
- * out: the pool uuid, the device count and the devices, each bdev the
- * matched handle or NULL (read_only false: the caller's to set; an ONLINE
- * slot with no device stm_pool_open refuses, OPEN-BUGS (an)); a handle no
- * slot matches is left out. out_auth_gen, if not NULL: the gen the open
- * would mount. why: as stm_sync_open_ex's, for the refusal returned.
+ * roster is accepted when the uberblock its pick takes carries it, or a
+ * roster differing from it only in FAULTED/EVACUATING/ONLINE. The answer
+ * is the newest accepted, the one whose pick takes the highest gen: the
+ * roster a quorum acknowledged a commit under last picks at least as
+ * high (quorum.tla NewestNearAuth, per roster). Of several uberblocks
+ * accepted at that gen, the one that could have been acknowledged in its
+ * own roster answers; none could: the first tried. A roster whose pick
+ * refuses refuses the scan only when it could hold a commit at the
+ * answer's gen: an uberblock carrying it, other than the answer, could
+ * have been acknowledged at that gen or the next, and a handle's newest
+ * uberblock carries it at that gen less one or above.
+ * out: the pool uuid, the device count and the devices of the answer's
+ * roster, each bdev the matched handle or NULL (read_only false: the
+ * caller's to set; an ONLINE slot with no device stm_pool_open refuses,
+ * OPEN-BUGS (an)); a handle no slot matches is left out. out_auth_gen, if
+ * not NULL: the gen the open would mount. why: as stm_sync_open_ex's, for
+ * the refusal returned.
  *   STM_EINVAL   devs or out NULL, ndevs 0 or over STM_POOL_DEVICES_MAX, a
  *                NULL handle, handles of two pools or two of one device.
  *   STM_ENOENT   no device holds an uberblock; a device's scan refusal
  *                otherwise, the first in devs order.
- *   STM_EIO      two rosters are the pool's: around an add or a remove
- *                whose reservation some devices hold and whose final no
- *                device handed in does, so whether it was acknowledged
- *                is unknown; or none is and one was passed over (the
- *                later write no roster read takes: devices holding it
- *                were not handed in, or lost it). Hand in every device
- *                of the pool you have: a device no roster read names
- *                cannot vote.
- *   STM_ECORRUPT no roster is the pool's and none was passed over, or one
+ *   STM_EIO      two uberblocks at the answer's gen could each have been
+ *                acknowledged in its own roster (the final of an add or
+ *                a remove some devices hold, which no device handed in
+ *                shows acknowledged or not); a device handed in is more
+ *                than one gen past the answer's gen (a write no roster
+ *                read takes); or none is accepted and a device was past
+ *                one's pick. Hand in every device of the pool you have: a
+ *                device no roster read names cannot vote.
+ *   STM_ECORRUPT none is accepted and no device was past one, or a roster
  *                read names a device in two slots.
- *   otherwise    a roster's pick refused other than by a device past
- *                its gen (stm_sync_open_ex's refusals: STM_EIO for an
- *                unknown vote, STM_EQUORUM, ...), the first in the order
- *                tried (newest uberblock's first).
+ *   otherwise    a roster's pick refused (stm_sync_open_ex's refusals:
+ *                STM_EIO for an unknown vote, STM_EQUORUM, ...): with none
+ *                accepted, the first in the order tried; else one that
+ *                could hold a commit at the answer's gen (above).
  */
 STM_MUST_USE
 stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
@@ -375,6 +415,23 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
  * nothing, wedges the handle and answers STM_EWEDGED. While a retry
  * waits, a commit takes no clean-commit skip.
  *
+ * A roster change (specs/roster.tla, vote 164): the pool's live slots
+ * against the roster last acknowledged (the open's claim, each final).
+ * More than one slot added, removed or given another device: STM_EBUSY,
+ * nothing written. An added device FAULTED, without a bdev or opened
+ * read-only: STM_EIO, nothing written. Writable devices (a bdev, not FAULTED, not opened
+ * read-only) short of the old roster's quorum or the new one's:
+ * STM_EQUORUM, nothing written (a pool short of its quorum takes no
+ * roster change; rejoin the device). The reservation carries the roster
+ * acknowledged, to
+ * its devices (the device a remove takes out among them) at its quorum;
+ * the final carries the new roster, an add's to the added device first
+ * (no further if that fails), a remove's to the staying devices and to
+ * the device leaving only once a quorum of the new roster holds it; it
+ * is acknowledged once the added device, a quorum of the old roster and
+ * a quorum of the new hold it. A change commit that fails after any of
+ * its writes wedges the handle (STM_EWEDGED after); reopen.
+ *
  * On STM_OK, auth_gen has advanced by 2 (one commit; to 1 for a fresh
  * pool's first) and the pool's devices hold quorum-confirmed UBs at the
  * reservation and final gens (the final alone for a fresh pool's
@@ -384,12 +441,26 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
  * clean skip) wedges the handle.
  *
  * The first commit on a fresh pool (auth_gen==0) is 1-phase: only
- * the final UB is written at gen=1. There is no pre-flush state to
+ * the final UB is written at gen=1. It needs every live device: a live
+ * slot it cannot write (FAULTED, or no bdev) refuses it STM_EIO before
+ * any write, and it is acknowledged only once every live device holds
+ * it (a member left blank could refuse every later open: no scan can
+ * place a device with no uberblock). There is no pre-flush state to
  * preserve on rollback. Its retry after a failed write rebuilds that
  * final but waits as a reservation's does: the same refusals, and a
- * retry under changed slots wedges.
+ * retry under changed slots wedges. A retry whose final differs from the
+ * one tried wedges before writing an uberblock: the failed final may sit
+ * on a quorum beside a member no scan can place, and a second content at
+ * gen 1 could leave a pool every open refuses. It differs whenever the
+ * caller changed anything between the attempts, and whenever the failed
+ * attempt flushed a dataset engine (the abort frees the flushed nodes,
+ * which gen 1 cannot reuse, so the retry writes them anew). Reopen: the
+ * open answers the final tried when a quorum took it, and its claim
+ * reaches the rest; with fewer it answers STM_EQUORUM, and with none
+ * STM_ENOENT (STM_EIO while a device cannot be read; create the pool
+ * again, nothing was acknowledged).
  *
- * A retry rebuilds its final (1-phase or 2-phase). When the caller
+ * A 2-phase commit's retry rebuilds its final. When the caller
  * changed anything between the attempts, the final's gen can hold two
  * contents, the failed attempt's on the devices the retry missed; an
  * open that cannot read a device holding the acknowledged final may
@@ -796,6 +867,12 @@ stm_status stm_sync_evacuation_step(stm_sync *s, uint16_t target_device_id,
  * NoTargetReplicasAfterComplete; this wrapper returns STM_EBUSY
  * instead.
  *
+ * On STM_OK the pool's slot no longer holds the device's bdev, but the
+ * commit that acknowledges the removal writes to it (its reservation;
+ * its final once a quorum of the staying devices holds it): the caller
+ * keeps that bdev open until a commit acknowledges the removal or the
+ * handle is closed. Likewise stm_sync_finish_evacuation.
+ *
  * Returns:
  *   STM_OK             — slot flipped to REMOVED.
  *   STM_EBUSY          — target has allocated data; call
@@ -808,6 +885,9 @@ stm_status stm_sync_evacuation_step(stm_sync *s, uint16_t target_device_id,
  *                         Also while a commit that failed past its
  *                         reservation's build waits for its retry (see
  *                         stm_sync_commit): commit again first.
+ *                         Also while a roster change no commit has
+ *                         acknowledged is pending (one device per
+ *                         change): commit first.
  *   STM_EWEDGED        -- the sync handle is wedged.
  *   STM_ENOTSUPPORTED  — device_id == 0 (metadata primary; P5-4c).
  *   STM_EINVAL / STM_EROFS — as for stm_pool_remove_device.
@@ -841,6 +921,11 @@ stm_status stm_sync_remove_device(stm_sync *s, uint16_t device_id,
  *         stm_alloc_close(attached_alloc_for_id);
  *     }
  *
+ * The device's `stm_bdev` itself stays open until a commit acknowledges
+ * the removal or the sync handle is closed: that commit writes the device
+ * (its reservation; its final once a quorum of the staying devices holds
+ * it), through the bdev the sync kept when the pool cleared the slot.
+ *
  * Returns:
  *   STM_OK             — slot flipped to REMOVED; alloc detached.
  *                         Caller owns the detached alloc; close it.
@@ -849,7 +934,8 @@ stm_status stm_sync_remove_device(stm_sync *s, uint16_t device_id,
  *                         no allocator is attached for it and the pool
  *                         records a tree for it (it cannot be shown
  *                         drained); and while a failed commit waits for
- *                         its retry, as for stm_sync_remove_device.
+ *                         its retry, or a roster change is pending, as
+ *                         for stm_sync_remove_device.
  *   STM_EWEDGED        -- the sync handle is wedged.
  *   STM_EINVAL         — slot not EVACUATING or out-of-range.
  *   STM_EROFS          — RO pool.
@@ -903,6 +989,13 @@ stm_status stm_sync_finish_evacuation(stm_sync *s, uint16_t device_id);
  *   with the same `new_device` and `new_alloc` succeeds. The wrapper
  *   detects the UUID+alloc-identity match and skips steps 1+2a+2b.
  *   See the "Resume criterion" paragraph below for its semantics.
+ *   That holds when step 3 fails before any uberblock lands. Step 3 is
+ *   a roster change (stm_sync_commit): failing after one of its
+ *   uberblock writes, it wedges the handle (STM_EWEDGED after); reopen
+ *   (stm_sync_scan_roster decides whether the add was acknowledged),
+ *   reattach, and re-invoke (OPEN-BUGS (ax)). Step 9 likewise; until the
+ *   handle is closed, keep the old device's bdev open (step 9's commit
+ *   writes it).
  * - Failure AFTER step 3 commit + BEFORE step 5 (EVACUATING durable):
  *   symmetric to step-3 failure — the wrapper still detects the
  *   added slot and retries from step 3.
@@ -997,7 +1090,8 @@ stm_status stm_sync_finish_evacuation(stm_sync *s, uint16_t device_id);
  *   STM_EINVAL         — shape / state errors.
  *   STM_EBUSY          -- another slot is EVACUATING; or, before the add,
  *                         a commit that failed waits for its retry (see
- *                         stm_sync_commit): commit again first.
+ *                         stm_sync_commit), or a roster change no commit
+ *                         has acknowledged is pending: commit first.
  *   STM_ENOSPC         — roster at STM_POOL_DEVICES_MAX.
  *   STM_EEXIST         — new_device->uuid collides with roster.
  *   STM_EROFS          — RO pool.

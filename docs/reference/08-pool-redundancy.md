@@ -294,6 +294,15 @@ stm_status stm_sync_finish_evacuation(stm_sync *s, uint16_t id);
 - `finish_evacuation` also detaches `s->allocs[id] = NULL` atomically;
   caller owns the detached alloc and must close it before closing
   the underlying bdev.
+- One device per change (vote 164, 07 "Roster changes"): both refuse
+  `STM_EBUSY` while a change no commit has acknowledged is pending, and
+  a commit whose pool differs from the roster last acknowledged in more
+  than one slot refuses `STM_EBUSY` writing nothing. The removed
+  device's bdev, which the pool primitive clears from the slot, is kept
+  by the sync for the commit that acknowledges the remove (its
+  reservation, and its final once a quorum of the staying devices holds
+  it): the caller keeps that bdev open until a commit acknowledges the
+  remove or the sync handle is closed.
 
 ### Replace (P5-4c-α)
 
