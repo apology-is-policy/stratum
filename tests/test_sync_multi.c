@@ -51,6 +51,13 @@
 
 static const uint64_t POOL_UUID[2] = { 0xabcd1234, 0x5678ef01 };
 
+/* No opener clears its out pointer on failure: a test that reopens into
+ * the variable of a handle it closed would, on a failed reopen, close the
+ * freed handle again and crash the suite instead of naming the test. */
+static void drop_sync(stm_sync **s)   { stm_sync_close(*s);  *s = NULL; }
+static void drop_alloc(stm_alloc **a) { stm_alloc_close(*a); *a = NULL; }
+static void drop_pool(stm_pool **p)   { stm_pool_close(*p);  *p = NULL; }
+
 /* Per-device UUIDs (base + device index). */
 static const uint64_t DEV_UUID_LO[NDEV] = {
     0x0001, 0x0002, 0x0003
@@ -3897,8 +3904,8 @@ STM_TEST(sync_multi_a_newer_builds_uberblock_on_one_device_refuses_the_open) {
         stm_sync *s = NULL;
         STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
         STM_ASSERT_OK(stm_sync_commit(s));
-        stm_sync_close(s);
-        stm_alloc_close(a);
+        drop_sync(&s);
+        drop_alloc(&a);
         stm_pool_close(pool);
         close_bdevs(bds);
 
@@ -4004,8 +4011,8 @@ static void quorum_build(bool dev2_missed)
     stm_sync_info info;
     STM_ASSERT_OK(stm_sync_info_get(s, &info));
     STM_ASSERT_EQ(info.auth_gen, 3u);
-    stm_sync_close(s);
-    stm_alloc_close(a);
+    drop_sync(&s);
+    drop_alloc(&a);
     stm_pool_close(pool);
     if (dev2_missed) {
         uint8_t zeros[STM_UB_SIZE];
@@ -4410,7 +4417,7 @@ STM_TEST(sync_multi_a_device_removes_left_alone_keeps_the_strict_scan) {
     STM_ASSERT_OK(stm_sync_commit(s));
     stm_sync_info info;
     STM_ASSERT_OK(stm_sync_info_get(s, &info));
-    stm_sync_close(s);
+    drop_sync(&s);
     close_multi_allocs(as);
     stm_pool_close(pool);
     close_bdevs(bds);
@@ -4555,8 +4562,8 @@ static void q4_leg(int x, int c, bool orphan, bool reuse, int torn,
     stm_sync_info si;
     STM_ASSERT_OK(stm_sync_info_get(s, &si));
     STM_ASSERT_EQ(si.auth_gen, 5u);
-    stm_sync_close(s);
-    stm_alloc_close(a);
+    drop_sync(&s);
+    drop_alloc(&a);
     stm_pool_close(p);
     q4_copy_gen(b[x], 5, true, saved);
     for (int i = 0; i < Q4; i++) if (i != x) q4_zero_gen(b[i], 5);
@@ -4573,8 +4580,8 @@ static void q4_leg(int x, int c, bool orphan, bool reuse, int torn,
     STM_ASSERT_OK(stm_sync_commit(s));                             /* 6, 7 */
     STM_ASSERT_OK(stm_sync_info_get(s, &si));
     STM_ASSERT_EQ(si.auth_gen, 7u);
-    stm_sync_close(s);
-    stm_alloc_close(a);
+    drop_sync(&s);
+    drop_alloc(&a);
     stm_pool_close(p);
     r->claim_root = q4_root(b[c], 5);
     if (orphan) q4_copy_gen(b[x], 5, false, saved);
@@ -4719,8 +4726,8 @@ static void t3_leg(int x, unsigned claimed, unsigned moved, bool commit,
     STM_ASSERT_OK(stm_sync_commit(s));                             /* 2, 3 */
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
     STM_ASSERT_OK(stm_sync_commit(s));                             /* 4, 5 */
-    stm_sync_close(s);
-    stm_alloc_close(a);
+    drop_sync(&s);
+    drop_alloc(&a);
     stm_pool_close(p);
     q4_copy_gen(b[x], 5, true, saved);
     for (int i = 0; i < NDEV; i++) if (i != x) q4_zero_gen(b[i], 5);
@@ -4737,8 +4744,8 @@ static void t3_leg(int x, unsigned claimed, unsigned moved, bool commit,
         STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
         STM_ASSERT_OK(stm_sync_commit(s));                         /* 6, 7 */
     }
-    stm_sync_close(s);
-    stm_alloc_close(a);
+    drop_sync(&s);
+    drop_alloc(&a);
     stm_pool_close(p);
     for (int i = 0; i < NDEV; i++)
         if (claimed & (1u << i)) r->claim_root = q4_root(b[i], 5);
@@ -5110,10 +5117,10 @@ static stm_status rr_open(stm_bdev *b[NDEV], uint64_t *took, uint64_t *writes)
         stm_sync_info si;
         STM_ASSERT_OK(stm_sync_info_get(s, &si));
         *took = si.alloc_root_paddr;
-        stm_sync_close(s);
+        drop_sync(&s);
     }
-    stm_alloc_close(a);
-    stm_pool_close(p);
+    drop_alloc(&a);
+    drop_pool(&p);
     return st;
 }
 
@@ -5173,9 +5180,9 @@ static void rr_leg(const char *tag, int mode)
     bool same = true;
     for (int i = 0; i < NDEV; i++)
         same = same && memcmp(r2[i], r1[i], sizeof r1[i]) == 0;
-    stm_sync_close(s);
-    stm_alloc_close(a);
-    stm_pool_close(p);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
 
     /* A power loss in the retry's reservation barrier: device 0's copy
      * durable (it keeps the first attempt's final at 5), device 1's torn on
@@ -5236,9 +5243,9 @@ static void rr_res_leg(const char *tag)
     uint8_t r2[NDEV][STM_UB_COPIES][STM_UB_SIZE];
     for (int i = 0; i < NDEV; i++) q4_copy_gen(b[i], 4, true, r2[i]);
     const bool same = memcmp(r2[2], r1, sizeof r1) == 0;
-    stm_sync_close(s);
-    stm_alloc_close(a);
-    stm_pool_close(p);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
     for (int i = 0; i < NDEV; i++) q4_zero_gen(b[i], 5);
     q4_copy_gen(b[1], 4, false, r2[1]);
     q4_copy_gen(b[2], 4, false, r1);
@@ -5317,9 +5324,9 @@ static void rr_add_leg(const char *tag)
                   (unsigned long long)w);
     STM_ASSERT_ERR(cs, STM_EWEDGED);
     STM_ASSERT_EQ(w, 0u);
-    stm_sync_close(s);
-    stm_alloc_close(a);
-    stm_pool_close(p);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
     close_bdevs(b);
 
     open_bdevs(b);
@@ -5333,8 +5340,8 @@ static void rr_add_leg(const char *tag)
     stm_sync_info si;
     STM_ASSERT_OK(stm_sync_info_get(s, &si));
     STM_ASSERT_EQ(si.alloc_root_paddr, root4);
-    stm_sync_close(s);
-    stm_alloc_close(a);
+    drop_sync(&s);
+    drop_alloc(&a);
     stm_pool_close(p);
     close_bdevs(b);
     unlink_paths();
@@ -5363,8 +5370,8 @@ static void rr_open_leg(const char *tag)
     STM_ASSERT_OK(stm_sync_info_get(s, &si));
     STM_ASSERT_OK(stm_alloc_free(a, dp, si.current_gen));
     STM_ASSERT_OK(stm_sync_commit(s));                             /* 4, 5 */
-    stm_sync_close(s);
-    stm_alloc_close(a);
+    drop_sync(&s);
+    drop_alloc(&a);
     stm_pool_close(p);
     close_bdevs(b);
     open_bdevs(b);
@@ -5580,10 +5587,10 @@ static void rw_leg(const char *tag, int mode, bool pending, bool add)
             STM_ASSERT_OK(cs);                         /* 6, 7 (add: 10, 11) */
             STM_ASSERT_EQ(si.auth_gen, add ? 11u : 7u);
         }
-        stm_sync_close(s);
-        stm_alloc_close(a);
+        drop_sync(&s);
+        drop_alloc(&a);
         if (a4) stm_alloc_close(a4);
-        stm_pool_close(p);
+        drop_pool(&p);
         q4_close(b);
         if (b4) stm_bdev_close(b4);
         if (add) unlink(g_q4_fifth);
@@ -5610,9 +5617,9 @@ static void rw_leg(const char *tag, int mode, bool pending, bool add)
     if (mode == RW_FINISH) STM_ASSERT_OK(stm_sync_finish_evacuation(s, 3));
     else                   STM_ASSERT_OK(stm_sync_remove_device(s, 3, 1));
     STM_ASSERT_EQ(stm_pool_device_info(p, 3)->state, STM_DEV_STATE_REMOVED);
-    stm_sync_close(s);
-    stm_alloc_close(a);
-    stm_pool_close(p);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
     q4_close(b);
 
     /* The removal was never committed. The scan answers the roster the
@@ -5651,9 +5658,9 @@ static void rw_leg(const char *tag, int mode, bool pending, bool add)
             STM_ASSERT_OK(os);
             STM_ASSERT_OK(stm_sync_info_get(s, &si));
             STM_ASSERT_EQ(si.alloc_root_paddr, root5);
-            stm_sync_close(s);
+            drop_sync(&s);
         }
-        stm_alloc_close(a);
+        drop_alloc(&a);
         stm_pool_close(p);
     }
     q4_close(b);
@@ -5696,8 +5703,8 @@ static void rw_rejoin_leg(const char *tag)
     STM_ASSERT_EQ(si.auth_gen, 5u);
     STM_ASSERT(w > 0);
     STM_ASSERT_OK(stm_sync_remove_device(s, 3, 1));
-    stm_sync_close(s);
-    stm_alloc_close(a);
+    drop_sync(&s);
+    drop_alloc(&a);
     stm_pool_close(p);
     q4_close(b);
 
@@ -6188,13 +6195,13 @@ STM_TEST(sync_multi_create_refuses_a_gone_faulted_slot) {
             STM_ASSERT_OK(stm_pool_rejoin_device(p, 2));
             STM_ASSERT_OK(stm_sync_commit(s));
             for (size_t i = 0; i < NDEV; i++) STM_ASSERT(holds_gen(bds[i], 1));
-            stm_sync_close(s);
+            drop_sync(&s);
         } else {
             STM_ASSERT_ERR(cs, STM_ENODEV);
             STM_ASSERT(s == NULL);
         }
         close_multi_allocs(as);
-        stm_pool_close(p);
+        drop_pool(&p);
         close_bdevs(bds);
         unlink_paths();
     }
@@ -6646,7 +6653,7 @@ static void scan_rm_leg(int mode)
     }
     stm_sync_close(s);
     for (size_t i = 0; i < NDEV; i++) stm_alloc_close(a[i]);
-    stm_pool_close(pool);
+    drop_pool(&pool);
     for (size_t i = 0; i < NDEV; i++) STM_ASSERT(holds_gen(bds[i], 4));
     STM_ASSERT(holds_gen(bds[0], 5));
     STM_ASSERT_EQ(holds_gen(bds[1], 5), mode != RM_FIN_MISSED_1);
@@ -7329,9 +7336,9 @@ STM_TEST(sync_multi_pick_prefers_its_own_roster) {
         stm_test_info("the open whose claim reaches device 1 alone: %d",
                       (int)os);
         STM_ASSERT(os != STM_OK);
-        if (rs) stm_sync_close(rs);
-        stm_alloc_close(ra);
-        stm_pool_close(rp);
+        if (rs) drop_sync(&rs);
+        drop_alloc(&ra);
+        drop_pool(&rp);
     }
     STM_ASSERT(holds_gen(b[1], 3));
     stm_status st = stm_sync_scan_roster(b, 3, NULL, &po, &auth);
@@ -7416,9 +7423,9 @@ STM_TEST(sync_multi_a_change_after_a_reopen_reserves_the_claims_roster) {
     stm_pool *p = NULL;
     stm_alloc *a = NULL;
     stm_sync *s = v5_sync(3, b, &p, &a);                           /* 1 */
-    stm_sync_close(s);
-    stm_alloc_close(a);
-    stm_pool_close(p);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
 
     stm_pool_open_opts po;
     uint64_t auth = 0;
@@ -7541,9 +7548,9 @@ STM_TEST(sync_multi_a_fresh_pools_first_commit_reaches_every_device) {
     STM_ASSERT(stm_sync_commit(s) != STM_OK);
     stm_bdev_set_io_observer_for_test(b[1], NULL);
     stm_bdev_set_io_observer_for_test(b[2], NULL);
-    stm_sync_close(s);
-    stm_alloc_close(a);
-    stm_pool_close(p);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
     STM_ASSERT(holds_gen(b[0], 4) && !holds_gen(b[1], 4) && !holds_gen(b[2], 4));
     STM_ASSERT(holds_gen(b[1], 3) && !holds_gen(b[2], 3) && !holds_gen(b[2], 2));
 
