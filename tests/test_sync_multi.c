@@ -6385,8 +6385,11 @@ static void roster_of_device(stm_bdev *h[NDEV], size_t dev,
  * and claimed over the acknowledged 3). Without device 2, the
  * three-device roster's pick refuses (device 2 an unknown vote that may
  * hold gen 3), and so does the scan, STM_EIO. With the final written
- * nowhere (`final` 0), whether it was acknowledged is unknown: both
- * rosters are the pool's and the scan refuses STM_EIO. With the final on
+ * nowhere (`final` 0), both rosters' picks carry their own: the
+ * two-device roster's at 1, the three-device roster's at 2, the add's
+ * reservation, which devices 0 and 2 hold; the newest answers (vote 164;
+ * it names gen 1's tree, the last acknowledged; the scan refused STM_EIO
+ * before, taking two rosters for the pool's). With the final on
  * the added device alone (`final` 2: the commit failed, nothing
  * acknowledged above gen 1), the two-device roster's pick still takes
  * gen 1, two below device 2's 3, so it is passed over and the
@@ -6463,10 +6466,11 @@ static void scan_add_leg(bool missed, int final)
     uint64_t auth = 0;
     stm_status st = stm_sync_scan_roster(h, NDEV, NULL, &po, &auth);
     if (final == 0) {
-        if (st == STM_OK)
-            fprintf(stderr, "  add's final nowhere: scan took %zu devices, gen %llu\n",
-                    po.device_count, (unsigned long long)auth);
-        STM_ASSERT_ERR(st, STM_EIO);
+        stm_test_info("add's final nowhere: scan %d, %zu devices, gen %llu",
+                      (int)st, po.device_count, (unsigned long long)auth);
+        STM_ASSERT_OK(st);
+        STM_ASSERT_EQ(auth, 2u);
+        STM_ASSERT_EQ(po.device_count, (size_t)NDEV);
         close_bdevs(h);
         unlink_paths();
         return;
