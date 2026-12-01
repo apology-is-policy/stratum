@@ -6030,6 +6030,71 @@ STM_TEST(sync_multi_scan_roster_reads_a_remove_without_a_device) {
     poison_leg(P_ONE);
 }
 
+/* Vote 166: the newest gen at which a content could have been acknowledged
+ * counts a slot that does not read. Four devices (quorum 3) acknowledge
+ * gen 3; the next commit's reservation at 4 reaches all four and its final
+ * at 5 device 2 alone; device 3's slot of 4 is then cleared (it missed the
+ * reservation). Handed devices 1, 2 and 3, device 0 an unknown vote, with
+ * device 2's slot of 4 unreadable: the reservation could have been
+ * acknowledged at 4 (device 1, device 2's hidden slot and device 0), the
+ * final at 5 could not (device 2 and device 0), so the scan answers gen 4.
+ * Counting the hidden slot nothing, the pick took gen 3, two below device
+ * 2's newest, and refused STM_EIO. Control, one variable away: device 2's
+ * slot of 4 reads, and the scan answers gen 4 from devices 1 and 2. */
+STM_TEST(sync_multi_scan_roster_counts_a_hidden_slot_at_the_newest_possible_gen) {
+    for (int hide = 0; hide < 2; hide++) {
+        q4_paths(hide ? "s_hid1" : "s_hid0");
+        stm_bdev *b[Q4] = {0};
+        q4_open(b);
+        stm_pool *p = q4_pool(b);
+        stm_alloc *a = NULL;
+        uint64_t du[2] = { 1, DEV_UUID_HI };
+        STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du,
+                                       TEST_BOOTSTRAP_BYTES, &a));
+        stm_sync *s = NULL;
+        STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+        STM_ASSERT_OK(stm_sync_commit(s));                         /* 1 */
+        uint64_t dp = 0;
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+        STM_ASSERT_OK(stm_sync_commit(s));                         /* 2, 3 */
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+        STM_ASSERT_ERR(commit_failing_on(s, b, Q4, 5, 0xBu), STM_EQUORUM);
+        stm_sync_close(s);
+        stm_alloc_close(a);
+        stm_pool_close(p);
+        q4_zero_gen(b[3], 4);
+        STM_ASSERT(holds_gen(b[1], 4) && !holds_gen(b[1], 5));
+        STM_ASSERT(holds_gen(b[2], 4) && holds_gen(b[2], 5));
+        STM_ASSERT(holds_gen(b[3], 3) && !holds_gen(b[3], 4));
+        if (hide) {
+            /* Copy 0 blank, the others unreadable: device 2's scan settles
+             * at 5 and its slot of 4 is hidden (as T3_ZERO1). */
+            uint8_t z[STM_UB_SIZE];
+            memset(z, 0, sizeof z);
+            STM_ASSERT_OK(stm_bdev_write(b[2], gen_copy_off(4, 0), z,
+                                         sizeof z));
+            for (uint32_t li = 1; li < STM_UB_COPIES; li++)
+                stm_bdev_inject_read_range(b[2], gen_copy_off(4, li),
+                                           gen_copy_off(4, li) + STM_UB_SIZE,
+                                           -1, STM_EIO);
+            STM_ASSERT(!holds_gen(b[2], 4));
+        }
+        stm_bdev *h123[3] = { b[1], b[2], b[3] };
+        stm_pool_open_opts po;
+        uint64_t auth = 0;
+        stm_status st = stm_sync_scan_roster(h123, 3, NULL, &po, &auth);
+        stm_test_info("[hide %d] scan %d, auth %llu", hide, (int)st,
+                      (unsigned long long)auth);
+        STM_ASSERT_OK(st);
+        STM_ASSERT_EQ(auth, 4u);
+        STM_ASSERT_EQ(po.device_count, 4u);
+        STM_ASSERT(po.devices[0].bdev == NULL);
+        stm_bdev_inject_read_range_clear(b[2]);
+        q4_close(b);
+        q4_unlink();
+    }
+}
+
 /* OPEN-BUGS (t): device 2 failed (gens 2 and 3 on devices 0 and 1),
  * rejoined, and gens 4 and 5 were acknowledged by devices 1 and 2 while
  * device 0 missed them, so device 0's roster still shows device 2 FAULTED.
