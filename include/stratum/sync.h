@@ -223,14 +223,22 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  *     no uberblock and is FAULTED (a blank disk handed in for a slot the
  *     roster records FAULTED), and a device there was opened writable;
  *   - writes a claim at authoritative_gen + 1 to every device not REMOVED
- *     or FAULTED, per the MountGenBump invariant (sync.tla). A device
- *     holding no uberblock (a pool whose first commit failed short of it;
- *     no scan can place it until it holds one: specs/roster.tla's Init) is
- *     written first, and one that fails stops the claim before any other
- *     device takes it: the open refuses with its error (STM_EIO) or
- *     STM_EQUORUM, and what any scan answers is unchanged. With quorum,
- *     and every such device, auth_gen becomes the claim's gen and
- *     current_gen the claim's + 2.
+ *     or FAULTED, per the MountGenBump invariant (sync.tla). The claim
+ *     needs every device holding no uberblock (a pool whose first commit
+ *     failed short of it; no scan can place it until it holds one:
+ *     specs/roster.tla's Init) and, while the newest uberblock is the
+ *     first (authoritative_gen 1), every device whose ring could not be
+ *     read, since it may hold none. So a pool never committed past its
+ *     creation, with a device the open cannot read, refuses a writable
+ *     open (STM_EIO) until the device is back; opened read-only it
+ *     mounts. These devices are written first, and one that fails stops
+ *     the claim before any other device takes it: the open refuses with
+ *     its error (STM_EIO) or STM_EQUORUM. Those that took it hold a claim
+ *     at authoritative_gen + 1, which moves no scan's answer: each turns
+ *     an unknown vote into a device one past, and the newest-past rule
+ *     counts the two alike. With quorum, and every device the claim
+ *     needs, auth_gen becomes the claim's gen and current_gen the
+ *     claim's + 2.
  *     When fewer than quorum took it, no device failed other than
  *     read-only and one answered read-only, the pool opens read-only with
  *     auth_gen unchanged (every mutating call then answers STM_EROFS).
@@ -400,8 +408,8 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
  * A roster change (specs/roster.tla, vote 164): the pool's live slots
  * against the roster last acknowledged (the open's claim, each final).
  * More than one slot added, removed or given another device: STM_EBUSY,
- * nothing written. An added device FAULTED or without a bdev: STM_EIO,
- * nothing written. Writable devices (a bdev, not FAULTED, not opened
+ * nothing written. An added device FAULTED, without a bdev or opened
+ * read-only: STM_EIO, nothing written. Writable devices (a bdev, not FAULTED, not opened
  * read-only) short of the old roster's quorum or the new one's:
  * STM_EQUORUM, nothing written (a pool short of its quorum takes no
  * roster change; rejoin the device). The reservation carries the roster
@@ -431,11 +439,15 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
  * preserve on rollback. Its retry after a failed write rebuilds that
  * final but waits as a reservation's does: the same refusals, and a
  * retry under changed slots wedges. A retry whose final differs from the
- * one tried (the caller changed anything between the attempts) wedges
- * before writing an uberblock: the failed final may sit on a quorum
- * beside a member no scan can place, and a second content at gen 1 could
- * leave a pool every open refuses. Reopen: the open answers the final
- * tried, and its claim reaches the rest.
+ * one tried wedges before writing an uberblock: the failed final may sit
+ * on a quorum beside a member no scan can place, and a second content at
+ * gen 1 could leave a pool every open refuses. It differs whenever the
+ * caller changed anything between the attempts, and whenever the failed
+ * attempt flushed a dataset engine (the abort frees the flushed nodes,
+ * which gen 1 cannot reuse, so the retry writes them anew). Reopen: the
+ * open answers the final tried when a quorum took it, and its claim
+ * reaches the rest; with fewer it answers STM_EQUORUM, and with none
+ * STM_ENOENT (create the pool again; nothing was acknowledged).
  *
  * A 2-phase commit's retry rebuilds its final. When the caller
  * changed anything between the attempts, the final's gen can hold two

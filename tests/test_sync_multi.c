@@ -7971,10 +7971,12 @@ static void reopen_pool(stm_pool_open_opts *o, stm_pool **p, stm_alloc **a)
  * cost: the first commit reached every device, and device 2 dead at the
  * first reopen refuses the same way (the open cannot tell it from mode 0).
  * Mode 2, the control one variable away: after one clean reopen (gen 2 the
- * newest), device 2 dead, the open claims gen 3 at a quorum. */
+ * newest), device 2 dead, the open claims gen 3 at a quorum. Mode 3: mode
+ * 1's pool with every device opened read-only mounts read-only, writing
+ * nothing (the open such a pool keeps while the device is gone). */
 STM_TEST(sync_multi_a_first_reopen_needs_a_member_it_cannot_read) {
-    static const char *const tags[3] = { "unrd0", "unrd1", "unrd2" };
-    for (int mode = 0; mode < 3; mode++) {
+    static const char *const tags[4] = { "unrd0", "unrd1", "unrd2", "unrd3" };
+    for (int mode = 0; mode < 4; mode++) {
         stm_bdev *b[3] = {0};
         stm_pool_open_opts o;
         stm_pool *p = NULL;
@@ -7988,6 +7990,8 @@ STM_TEST(sync_multi_a_first_reopen_needs_a_member_it_cannot_read) {
             drop_sync(&s);
             drop_alloc(&a);
             drop_pool(&p);
+            if (mode == 3)
+                for (size_t i = 0; i < 3; i++) read_only_device(b, i);
             opts3(&o, b, STM_DEV_STATE_ONLINE);
         }
         if (mode == 2) {
@@ -8008,6 +8012,15 @@ STM_TEST(sync_multi_a_first_reopen_needs_a_member_it_cannot_read) {
             STM_ASSERT_OK(os);                                     /* 3 */
             STM_ASSERT(holds_gen(b[0], 3) && holds_gen(b[1], 3) &&
                        !holds_gen(b[2], 3));
+        } else if (mode == 3) {
+            STM_ASSERT_OK(os);
+            STM_ASSERT_EQ(w1 - w0, 0u);
+            stm_sync_info si;
+            if (s) {
+                STM_ASSERT_OK(stm_sync_info_get(s, &si));
+                STM_ASSERT(si.read_only);
+                STM_ASSERT_EQ(si.mount_max_durable_gen, 1u);
+            }
         } else {
             STM_ASSERT_ERR(os, STM_EIO);
             STM_ASSERT(s == NULL);

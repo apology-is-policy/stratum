@@ -399,10 +399,12 @@ after any device write. An open is the plain open handed one roster
 (`stm_sync_scan_roster`) followed by the open of the roster it answers.
 The pick is `quorum.tla`'s ring read over one roster's devices. Init has
 every device holding the first uberblock, and the code makes that true: a
-fresh pool's first commit needs every live device (its retry after a
-state change wedges), and an open's claim needs every member that holds
-no uberblock (a pool whose first commit failed short of it) and goes to
-those first, since no scan can place a device that holds none.
+fresh pool's first commit needs every live device (a retry whose final
+differs from the one tried wedges), and an open's claim needs every
+member that holds no uberblock (a pool whose first commit failed short
+of it) and, while the newest uberblock is the first, every member it
+cannot read; it goes to those first, since no scan can place a device
+that holds none.
 
 Invariants:
 - `MountKeepsPublished` -- no mount loses the last acknowledged final
@@ -448,10 +450,14 @@ device writes mid-commit so the code's own order makes each state),
 `a_change_short_of_a_quorum_refuses_before_writing`,
 `a_reopen_claims_to_a_member_holding_no_uberblock`,
 `a_faulted_member_holding_no_uberblock_refuses_the_open`,
-`a_fresh_retry_after_a_state_change_wedges` and
-`a_change_counts_no_read_only_device`. Each rule switched off
-in the code turns at least one of them red (mutation runs, 2026-12-01),
-but two: `TiePossible` (every tie the code reaches is refused first by
+`a_fresh_retry_after_a_state_change_wedges`,
+`a_change_counts_no_read_only_device`,
+`a_first_reopen_needs_a_member_it_cannot_read`,
+`an_added_read_only_device_refuses_the_add`,
+`a_read_only_leaver_counts_no_vote` and
+`a_fresh_retry_after_engine_data_wedges`. Each rule switched off
+in the code turns at least one of them red (mutation runs through
+review round 3, 2026-12-01), but two: `TiePossible` (every tie the code reaches is refused first by
 the poison, so `roster_strict_tie_buggy.cfg` is its regression) and the
 poison counting a device whose copies of a gen read neither blank nor
 valid as an unknown vote (as the pick counts a hidden device; no state

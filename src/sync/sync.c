@@ -1732,7 +1732,8 @@ static bool sync_stash_roster_kept(const stm_sync *s, const stm_uberblock *ub)
  * roster, etc.); this function overwrites only the per-device fields
  * before writing each device's UB. `need`: slots whose confirmation STM_OK
  * needs besides a quorum's (every live slot for a fresh pool's first
- * commit; for an open's claim, each member holding no uberblock). They are
+ * commit; for an open's claim, each member holding no uberblock and, while
+ * the newest uberblock is the first, each it could not read). They are
  * written first, and one that fails stops the write before any device
  * outside `need` takes the uberblock (as an add's final goes to the added
  * device first). A claim that missed one then sits only on `need` slots,
