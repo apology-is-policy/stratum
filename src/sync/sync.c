@@ -1730,14 +1730,16 @@ static bool sync_stash_roster_kept(const stm_sync *s, const stm_uberblock *ub)
  *
  * `prototype_ub` supplies every SHARED field (pool_uuid, gen, roots,
  * roster, etc.); this function overwrites only the per-device fields
- * before writing each device's UB. `every`: STM_OK needs every live
- * device, not a quorum (a fresh pool's first commit). */
+ * before writing each device's UB. `need`: slots whose confirmation STM_OK
+ * needs besides a quorum's (every live slot for a fresh pool's first
+ * commit; for an open's claim, each member holding no uberblock). */
 static stm_status write_ub_to_all_devices(stm_sync *s,
                                             const stm_uberblock *prototype_ub,
-                                            uint32_t slot, bool every)
+                                            uint32_t slot, uint64_t need)
 {
     size_t n = stm_pool_device_count(s->pool);
     size_t confirmed = 0;
+    uint64_t got = 0;                    /* slots that confirmed */
     size_t ro_skipped = 0;
     size_t attempted = 0;                /* devices written; not REMOVED or FAULTED */
     stm_status last_hard_err = STM_OK;   /* R14 P3-5: for diag propagation */
@@ -1773,6 +1775,7 @@ static stm_status write_ub_to_all_devices(stm_sync *s,
         stm_status sw = stm_sb_ub_write_copies(d, slot, &ub);
         if (sw == STM_OK) {
             confirmed++;
+            got |= UINT64_C(1) << i;
         } else if (sw == STM_EROFS) {
             /* RO mount: bdev refused the write. */
             ro_skipped++;
@@ -1794,9 +1797,7 @@ static stm_status write_ub_to_all_devices(stm_sync *s,
         return STM_ERANGE;
     }
 
-    size_t quorum = every ? stm_pool_live_device_count(s->pool)
-                          : sync_quorum_n(s);
-    if (confirmed >= quorum) return STM_OK;
+    if (confirmed >= sync_quorum_n(s) && (got & need) == need) return STM_OK;
 
     /* R14 P3-5: fewer than quorum confirmed, no device written failed
      * other than read-only, and one answered read-only: propagate
@@ -1944,6 +1945,17 @@ static bool sync_change_reachable(const stm_sync *s, const sync_change *ch)
  * the next below on another, the third blank, and the scan, the plain
  * open and the read-only open all refused). A live slot the commit cannot
  * write refuses it before any write. */
+static uint64_t sync_live_mask(const stm_sync *s)
+{
+    uint64_t m = 0;
+    size_t n = stm_pool_device_count(s->pool);
+    for (size_t i = 0; i < n; i++) {
+        const stm_pool_device *di = stm_pool_device_info(s->pool, (uint16_t)i);
+        if (di && di->state != STM_DEV_STATE_REMOVED) m |= UINT64_C(1) << i;
+    }
+    return m;
+}
+
 static bool sync_fresh_short(const stm_sync *s)
 {
     size_t n = stm_pool_device_count(s->pool);
@@ -2621,7 +2633,9 @@ static bool sync_ub_picks_as(const stm_uberblock *ub, const sync_roster *own,
  * with no device is an unknown vote). `own`, if not NULL, is that roster,
  * slots own_dev[0..n). *out_past, if not NULL: the refusal is a device
  * more than one gen past the gen taken. *out_possible, if not NULL: the
- * uberblock taken could have been acknowledged at the gen taken. */
+ * uberblock taken could have been acknowledged at the gen taken.
+ * *out_blank, if not NULL: the live slots whose device holds no uberblock
+ * (its scan answered STM_ENOENT). */
 static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                                       const stm_device_state state[],
                                       const sync_roster *own,
@@ -2629,11 +2643,13 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                                       stm_sb_scan_refusal *why,
                                       bool *out_past,
                                       bool *out_possible,
+                                      uint64_t *out_blank,
                                       uint64_t *out_auth_gen,
                                       stm_uberblock *out_ub)
 {
     if (out_past) *out_past = false;
     if (out_possible) *out_possible = false;
+    if (out_blank) *out_blank = 0;
     /* P5-4b-i: iteration bound stays TOTAL device_count (REMOVED
      * slots still occupy their indices; skipped via NULL bdev).
      * Quorum denominator is LIVE count (REMOVED can't vote). */
@@ -2688,6 +2704,8 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
             return sc;
         } else if (sc != STM_ENOENT) {
             unknown++;
+        } else if (out_blank && state[i] != STM_DEV_STATE_REMOVED) {
+            *out_blank |= UINT64_C(1) << i;
         }
         /* STM_ENOENT: a known vote of nothing. Any other refusal: an
          * unknown vote (below). */
@@ -3233,8 +3251,8 @@ static stm_status sync_scan_run(stm_bdev *const devs[], size_t ndevs,
         sync_roster_map(dev, t->r.device_count, devs, w->best, ndevs, map,
                         state);
         t->st = sync_pick_canonical(t->r.device_count, map, state, &t->r, dev,
-                                    &t->why, &t->past, &t->possible, &t->auth,
-                                    &t->ub);
+                                    &t->why, &t->past, &t->possible, NULL,
+                                    &t->auth, &t->ub);
         if (t->st == STM_EIO || t->st == STM_EQUORUM || t->st == STM_ENOENT)
             continue;
         if (t->st != STM_OK) {
@@ -3411,10 +3429,11 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
     own.pool_uuid[1] = stm_pool_uuid(p)[1];
     own.device_count = (uint16_t)n;
     uint64_t auth_gen = 0;
+    uint64_t blank = 0;
     stm_uberblock ub;
     stm_status pk = sync_pick_canonical(n, pick_bdev, pick_state, &own,
-                                        own_dev, why, NULL, NULL, &auth_gen,
-                                        &ub);
+                                        own_dev, why, NULL, NULL, &blank,
+                                        &auth_gen, &ub);
     if (pk != STM_OK) return pk;
     /* A slot not REMOVED whose device is gone (a FAULTED one, which
      * stm_pool_open admits): the pool opens read-only, every device there
@@ -3428,6 +3447,18 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
         else if (!stm_bdev_is_read_only(pick_bdev[i])) writable = true;
     }
     if (gone && writable) return STM_EROFS;
+    /* A member holding no uberblock (a pool whose first commit failed
+     * short of it) carries no uuid: no scan can place it, so its slot
+     * counts an unknown vote, and a crash in a later commit can leave a
+     * state every open refuses (specs/roster.tla's Init has every device
+     * holding the first uberblock; review round 1 F1). The claim below
+     * reaches each such member or the open refuses. One the claim cannot
+     * write refuses here, before any write. */
+    if (writable) {
+        for (size_t i = 0; i < n; i++)
+            if ((blank >> i) & 1u && pick_state[i] == STM_DEV_STATE_FAULTED)
+                return STM_EIO;
+    }
 
     /* P5-1 UB validation (generalized): verify the canonical UB's
      * pool_uuid + roster_hash + device_count match the caller's
@@ -3997,7 +4028,7 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
                          &astats_claim);
         uint32_t slot = stm_sb_ring_slot_for_gen(auth_gen + 1);
         stm_status cw = write_ub_to_all_devices(s2, &claim_prototype, slot,
-                                                false);
+                                                blank);
         if (cw == STM_OK) {
             s2->auth_gen       = auth_gen + 1;
             s2->current_gen    = auth_gen + 3;
@@ -4643,7 +4674,7 @@ stm_status stm_sync_commit(stm_sync *s)
         change_written = ch.kind != SYNC_CHANGE_NONE;
         stm_status rw = change_written
             ? sync_write_change(s, &ch, false, &res_prototype, res_slot)
-            : write_ub_to_all_devices(s, &res_prototype, res_slot, false);
+            : write_ub_to_all_devices(s, &res_prototype, res_slot, 0);
         if (rw != STM_OK) {
             (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
             { out_rc = rw; goto out_cancel; }
@@ -4712,7 +4743,8 @@ stm_status stm_sync_commit(stm_sync *s)
     uint32_t fin_slot  = stm_sb_ring_slot_for_gen(target_gen);
     stm_status fw = ch.kind != SYNC_CHANGE_NONE
         ? sync_write_change(s, &ch, true, &fin_prototype, fin_slot)
-        : write_ub_to_all_devices(s, &fin_prototype, fin_slot, is_fresh);
+        : write_ub_to_all_devices(s, &fin_prototype, fin_slot,
+                                  is_fresh ? sync_live_mask(s) : 0);
     if (fw != STM_OK) {
         (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
         { out_rc = fw; goto out_cancel; }
