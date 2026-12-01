@@ -219,9 +219,15 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  *   - refuses STM_EROFS, writing nothing, when a slot not REMOVED has no
  *     device (a FAULTED one, which stm_pool_open admits) and a device
  *     there was opened writable: such a pool opens read-only only;
+ *   - refuses STM_EIO, writing nothing, when a device not REMOVED holds
+ *     no uberblock (a pool whose first commit failed short of it) and is
+ *     FAULTED, and a device there was opened writable;
  *   - writes a claim at authoritative_gen + 1 to every device not REMOVED
  *     or FAULTED, per the MountGenBump invariant (sync.tla). With quorum,
- *     auth_gen becomes the claim's gen and current_gen the claim's + 2.
+ *     and every device that held no uberblock among those that took it
+ *     (a device no scan can place until it holds one: specs/roster.tla's
+ *     Init), auth_gen becomes the claim's gen and current_gen the
+ *     claim's + 2.
  *     When fewer than quorum took it, no device failed other than
  *     read-only and one answered read-only, the pool opens read-only with
  *     auth_gen unchanged (every mutating call then answers STM_EROFS).

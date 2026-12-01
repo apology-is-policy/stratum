@@ -397,7 +397,11 @@ roster change per commit (`AddMany=FALSE`); a crash can stop a commit
 after any device write. An open is the plain open handed one roster
 (`stm_sync_open_ex`) or the scan over any set of devices
 (`stm_sync_scan_roster`) followed by the open of the roster it answers.
-The pick is `quorum.tla`'s ring read over one roster's devices.
+The pick is `quorum.tla`'s ring read over one roster's devices. Init has
+every device holding the first uberblock, and the code makes that true: a
+fresh pool's first commit needs every live device, and an open's claim
+needs every member that holds no uberblock (a pool whose first commit
+failed short of it), since no scan can place a device that holds none.
 
 Invariants:
 - `MountKeepsPublished` -- no mount loses the last acknowledged final
@@ -437,8 +441,12 @@ device writes mid-commit so the code's own order makes each state),
 `roster_largest_buggy` trace),
 `scan_roster_answers_a_pool_that_removed_four`,
 `a_roster_change_failing_after_a_write_wedges`,
-`a_change_after_a_reopen_reserves_the_claims_roster` and
-`an_added_device_it_cannot_write_refuses_the_add`. Each rule switched off
+`a_change_after_a_reopen_reserves_the_claims_roster`,
+`an_added_device_it_cannot_write_refuses_the_add`,
+`a_fresh_pools_first_commit_reaches_every_device`,
+`a_change_short_of_a_quorum_refuses_before_writing`,
+`a_reopen_claims_to_a_member_holding_no_uberblock` and
+`a_faulted_member_holding_no_uberblock_refuses_the_open`. Each rule switched off
 in the code turns at least one of them red (mutation runs, 2026-12-01),
 but two: `TiePossible` (every tie the code reaches is refused first by
 the poison, so `roster_strict_tie_buggy.cfg` is its regression) and the
