@@ -148,6 +148,22 @@ implementation.
 | Inv `NoStuckProvisional` | no production path strands an invisible entry (the publish is straight-line after the insert; a dedup-dropped copy leaves the flip to the twin's own publisher) | Runtime witness: `corvus_rc6_read_populate_publish` (the anti-silent-regression stats pin; revert-probed). |
 | Prop `EventuallyAllDone` | every populator terminates | Liveness witness. |
 
+## `roster.tla` <-> v2 code (spec-first, vote 164)
+
+| Spec | Code | Notes |
+|---|---|---|
+| `Pick(Y, H)` (quorum.tla's ring read over roster Y) | `sync_pick_canonical` (`src/sync/sync.c`) | The model's possible-group rule (`RingOK`) is the code's. |
+| `PreferOwn` | `sync_pick_canonical`'s `possible == 0` branch, pass 0; `sync_ub_picks_as` | "Own roster" = the same pool uuid, device count and slot uuids, the same slots REMOVED. |
+| `Answer(H)`, `NewestFirst` | `sync_scan_run`; `stm_sync_scan_roster` answers `ans[0]` | Accepted = the pick's uberblock picks as the roster tried. |
+| `TiePossible` | `sync_scan_run` (`sync_distinct` over `top` / `poss`) | No runtime witness: the poison refuses every tie reached first. |
+| handle bound (`DevGen(d) > amax + 1`) | `sync_newest_past` in `sync_scan_run` | |
+| `Poison` "acknamed" (`MayAckFrom` and `NamedNear`) | `sync_poisons` | Hidden reads (neither blank nor valid) count as unknown votes. |
+| `PlainChecks` | `stm_sync_open_ex`, after the roster checks | Runs only with more than one device handle (one handle: the scan would answer the pick). |
+| `AddOldRes`, `RemoveLikeAdd` | `stm_sync_commit` (the reservation's roster fields from `acked_roster`); `sync_write_change(final=false)` | The roster acknowledged is noted by `sync_note_acked` at the claim and at each final. |
+| `FinalNewFirst`, `LeaverLast`, `JointAck` | `sync_write_change(final=true)` | The leaver is written through `leaver_bdev`, captured by `stm_sync_remove_device` / `stm_sync_finish_evacuation` (`sync_leaver_bdev`). |
+| `AddMany = FALSE` | `sync_change_of` (STM_EBUSY), `sync_change_pending` | The remove / finish / replace wrappers refuse while a change is pending. |
+| one reservation and one final per change, no retry | `stm_sync_commit` `out_cancel`: `change_written` wedges | |
+
 ## Change process
 
 1. Propose the code change.

@@ -412,6 +412,9 @@ Phase 2: Flush (first; its node writes and fsyncs go into the defer window)
 Phase 1': Reservation (after the flush, before the barrier)
     Content built before the flush: the previous authoritative UB's
     content with gen bumped -- pre-flush roots; the rollback target.
+    A roster change (a slot added or removed since the roster last
+    acknowledged, the claim's or a final's) commits as roster.tla's,
+    vote 164; see "Roster changes" below. Otherwise:
     For each pool device:
         slot = (auth+1) % 63
         build per-device UB (shared bytes + per-device uuid, device_id)
@@ -450,6 +453,46 @@ Phase 1': Reservation (after the flush, before the barrier)
     reached quorum wedges the sync, as one on the clean skip does: the
     failed engine stays pending and refuses every later flush, so the
     handle no longer agrees with the pool it wrote.
+
+Roster changes (specs/roster.tla; vote 164; OPEN-BUGS (aq))
+    The sync keeps the roster last acknowledged (the claim's at open,
+    each acknowledged final's). A commit whose pool differs from it in
+    more than one live slot (a slot that is REMOVED in one and not the
+    other, or a slot whose device uuid changed) refuses STM_EBUSY before
+    writing anything (AddMany FALSE: two added at once, acknowledged by
+    the new roster's quorum, can leave the old roster's pick a quorum of
+    its own below it, roster_k2_buggy.cfg). stm_sync_remove_device,
+    stm_sync_finish_evacuation and stm_sync_replace_device_online refuse
+    STM_EBUSY while a change no commit has acknowledged is pending. An
+    added device that is FAULTED or has no bdev refuses STM_EIO before
+    any write. While a failed commit's retry is pending the change is
+    not classified: the retry rewrites its own reservation (above).
+    Reservation: it carries the roster acknowledged and goes to that
+    roster's devices, the device a remove takes out among them, and
+    needs that roster's quorum (AddOldRes, RemoveLikeAdd). Carrying the
+    new roster at the new roster's quorum, beside the old roster's pick
+    a gen below, let an open of either roll the other back
+    (roster_today_buggy.cfg, roster_rm_today_buggy.cfg, OPEN-BUGS (aq)).
+    Final: it carries the new roster. An add's goes to the added device
+    before any other, and no further if that fails (FinalNewFirst: old
+    devices first, the old roster's pick takes the final while the new
+    roster's, its added device missing it, lands below,
+    roster_oldfirst_buggy.cfg). A remove's goes to the staying devices,
+    then to the device leaving only once a quorum of the new roster
+    holds it (LeaverLast: the leaver holding the final beside the
+    reservation, a crash wedged the pool, roster_leaverfirst_buggy.cfg).
+    The device leaving is written through the bdev the remove found in
+    its slot (the pool's remove clears the slot's bdev): the caller
+    keeps that bdev open until a commit acknowledges the remove or the
+    sync handle is closed.
+    It is acknowledged once the added device, a quorum of the old roster
+    and a quorum of the new hold it (JointAck: no run reached with one
+    device per change needs it; adding two at once does,
+    roster_q1ack_buggy.cfg). A FAULTED device takes no write.
+    A change commit that fails after any of its writes wedges the sync
+    (STM_EWEDGED after): roster.tla writes one reservation and one
+    final per change and models no retry of either, so the sync tries
+    none; a reopen scans the pool as it stands.
 
 Barrier
     Stage each bootstrap's one slot-pair COW, then one data barrier per
@@ -627,8 +670,16 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      canonical (a group of quorum holders is one, and then no other
      is); two: STM_EIO, writing nothing, the hidden devices and the
      unknown votes could decide it; none: nothing at auth_gen was
-     acknowledged, and the largest group (the lowest device index on a
-     tie) is canonical.
+     acknowledged, and the largest group whose uberblock carries the
+     pick's own roster, or one it picks as (the same pool, device count
+     and slot uuids, the same slots REMOVED), is canonical, else the
+     largest group (the lowest device index on a tie on both). Vote 164,
+     roster.tla PreferOwn: a remove's final on one device beside the
+     claim an open of the three-device roster wrote on another at the
+     same gen made the largest-group rule take the final, carrying the
+     remove's roster, whose own pick refuses a device past it, and no
+     roster was the pool's (roster_largest_buggy.cfg; test
+     pick_prefers_its_own_roster).
      The fallback's tree is whole (quorum.tla MountIntact): an open
      frees nodes of trees but the one it mounts only once its claim is
      acknowledged (and the trees it never saw are free to it), and a
@@ -661,6 +712,17 @@ first record went answers `STM_EWEDGED` and the sync wedges.
    that grew (it would put data on the tail labels), STM_ERANGE when the
    device is smaller than its layout (stm_sync_attach_alloc checks the
    same).
+   Then, with more than one device handle present, the scan of the pool
+   to open (below) runs over those handles, and the content the pick
+   took must be one it answers, else STM_EIO, writing nothing
+   (roster.tla PlainChecks; OPEN-BUGS (aw)): handed a roster, the open
+   picks only among that roster's devices, and an older roster a disk
+   left behind could take a content below a commit another roster's
+   quorum acknowledged (roster_plain_buggy.cfg: an open of the old
+   roster took a final on a tie beside an acknowledged claim). With one
+   handle the scan would answer what the pick took (that device's newest
+   names the one roster tried), and a pool of one slot reads its device
+   leniently (one_device), which the scan does not, so it is not run.
 5. MountGenBump + claim:
      claim_gen = auth + 1
      For each device not REMOVED or FAULTED: write a claim UB at claim_gen.
@@ -683,7 +745,7 @@ first record went answers `STM_EWEDGED` and the sync wedges.
 the durable gen past any in-flight gens that could have been written
 by a previous process. Prevents crash-recovery nonce reuse.
 
-### The pool to open (OPEN-BUGS (s))
+### The pool to open (OPEN-BUGS (s), (aq), (as); vote 164)
 
 The open takes the pool it is handed and refuses (STM_ECORRUPT) when the
 uberblock its pick takes carries another roster. A caller holding only
@@ -699,76 +761,82 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
                                 uint64_t *out_auth_gen);
 ```
 
-It writes nothing. Each device's newest uberblock names a roster; with each
-roster the open's pick (steps 1 to 3 above, `sync_pick_canonical`, which
-the open runs too) runs over the devices, a slot matched to the device
-whose newest uberblock carries its device uuid. A slot not REMOVED that no
-device matches (absent, blank, or its ring unreadable) is an unknown vote:
-a blank device carries no uuid, so the scan never guesses which slot it
-is. A roster is the pool's when the uberblock its pick takes carries it;
-the roster that uberblock carries is tried too (the pool's roster may be
-no device's newest). `out` gets the pool uuid, the device count and the
-devices, each bdev the matched handle or NULL, ready for `stm_pool_open`
-(an ONLINE slot with no device it refuses, OPEN-BUGS (an)).
+It writes nothing (specs/roster.tla `Answer`). Each device's newest
+uberblock names a roster; the rosters are tried newest first, then each
+roster an uberblock a pick takes carries (the pool's roster may be no
+device's newest). With each roster the open's pick (steps 1 to 3 above,
+`sync_pick_canonical`) runs over the devices, a slot matched to the
+device whose newest uberblock carries its device uuid. A slot not REMOVED
+that no device matches (absent, blank, or its ring unreadable) is an
+unknown vote: a blank device carries no uuid, so the scan never guesses
+which slot it is. A roster is accepted when the uberblock its pick takes
+carries it, or a roster it picks as: rosters that differ only in
+FAULTED/EVACUATING/ONLINE give one pick (a state counts there only as
+REMOVED or not), and one of them is tried for all. `out` gets the pool
+uuid, the device count and the devices of the answer's own roster, each
+bdev the matched handle or NULL, ready for `stm_pool_open` (an ONLINE slot
+with no device it refuses, OPEN-BUGS (an)).
 
-A device handed in that is more than one gen past the gen a roster's
-pick takes shows that roster is not the pool's. A write of gen g comes
-from a session whose authoritative gen was g - 1 (a claim, a reservation),
-or g - 2 with the reservation at g - 1 confirmed by a quorum (a final): no
-write puts a device more than one gen past a quorum of the roster it was
-written under (quorum.tla NewestNearAuth, which models one device set), so
-a quorum held the gen below such a device's newest, above the roster's gen,
-under the session that wrote it: another roster's quorum (were it this
-roster's, its pick would take that gen). The roster is passed over, not answered and not
-refused, and an answer then mounts at least that device's gen less one, a
-descendant of every acknowledged gen:
+The answer is the newest accepted roster, the one whose pick takes the
+highest gen. A write of gen g comes from a session whose authoritative
+gen was g - 1 (a claim, a reservation) or g - 2 with the reservation at
+g - 1 confirmed by a quorum (a final), so the roster a quorum
+acknowledged a commit under last is one whose pick lands at least as
+high (quorum.tla NewestNearAuth, per roster). Refusing whenever more
+than one roster was accepted refused opens the design must answer
+(roster_oldscan_buggy.cfg). Of the uberblocks accepted at that gen:
 
-- in its pick (step 2), a device it names: a disk a remove or a failed add
-  left behind names its old roster, whose pick lands below the pool's
-  once the pool moved on (review round 3 F1: that pick's refusal refused
-  every scan of such a pool). A REMOVED slot counts nothing in a pick,
-  sound only once the remove was acknowledged: after an add devices 0 and
-  2 acknowledged at gen 3 and a remove of device 2 whose reservation (gen
-  4) reached device 0 alone, the remove's roster's pick takes gen 1 beside
-  device 0 at 4 and is passed over (review round 1 F1: it answered the
-  roster before the add at gen 1); with device 2 handed in, the add's
-  roster answers at 3;
-- after its pick, a device it does not name: a device an add brought in
-  whose commit's writes missed devices of the old roster. Its final on the
-  added device alone (the commit failed, no gen acknowledged above the old
-  roster's) leaves the old roster passed over and the larger one answering
-  at the reservation's gen, which a quorum of it holds (without this
-  filter, STM_EIO: two rosters); its reservation on the added device
-  alone, beside a device of the old roster that lost the gen below on
-  every copy (read as never confirmed), refuses STM_EIO, no roster left.
+- one: it answers;
+- several: the one that could have been acknowledged in its own roster
+  (its holders, the hidden devices and the unknown votes reach that
+  roster's quorum) answers; none could: nothing at that gen was
+  acknowledged, and the first tried answers; two could: STM_EIO, whether
+  the final of an add or a remove some devices hold was acknowledged,
+  which no device handed in shows (roster.tla TiePossible; refusing every
+  tie wedged the pool, roster_strict_tie_buggy.cfg).
 
-Rosters that differ only in FAULTED/EVACUATING/ONLINE give one pick (a
-state counts there only as REMOVED or not), so one of them at most is the
-pool's. Two that differ in their slots or their REMOVED set can both be
-(an add whose reservation the larger roster's quorum holds, its final on
-no device handed in: whether the final was acknowledged is unknown, and
-each answer is safe in the single-fault model, review round 4 O1):
-STM_EIO. The retry of a failed commit reuses its reservation's roster, so
-a removal or an add waits for that retry (see the commit above):
-otherwise the new roster's final could be acknowledged while the stashed
-roster's quorum held the first attempt's writes, two rosters the pool's
-with the acknowledgement recorded. An
-add a device missed whose final a device holds is decided: the final was
-written once the larger roster's quorum confirmed the reservation, and the
-smaller roster is passed over. Any other refusal of a roster's pick
-refuses the scan: the roster the newest acknowledged commit was made under
-may be the one an absent device makes unknown (a crafted witness: devices
-0 and 1 hold a removal's acknowledged final at 5 beside the stashed
-four-device roster's reservation at 4 on every device; without device 1
-that roster's pick takes 4, and passing the refused one over answered it,
-review round 4 F2). Hand in every device of the pool you have; a device no
-roster read here names cannot vote.
-STM_EIO when no roster is the pool's and one was passed over (the later
-write no roster read takes: devices holding it were not handed in, or lost
-it); STM_EINVAL for handles of two pools or
-two of one device; STM_ECORRUPT when no roster is the pool's otherwise, or
-for a roster naming a device in two slots (two votes); STM_ENOENT when no
-device holds an uberblock, else the first device's own scan refusal.
+A device handed in more than one gen past the answer's gen holds a write
+no roster read takes: STM_EIO. No write puts a device more than one gen
+past a quorum of the roster it was written under (quorum.tla
+NewestNearAuth).
+
+A roster whose pick refuses (unknown votes could raise its gen, a device
+read is past it, two of its uberblocks could have been acknowledged)
+refuses the scan, with its pick's status, only when it could hold a
+commit at the answer's gen or above (roster.tla Poison "acknamed",
+`sync_poisons`):
+
+- an uberblock carrying it, other than the answer, could have been
+  acknowledged at the answer's gen or the one above: its unknown votes
+  alone are a quorum of it, or devices read hold one at that gen and,
+  with the unknown votes and the devices whose copies of that gen read
+  neither blank nor valid, reach its quorum; and
+- a handle's newest uberblock carries it at the answer's gen less one or
+  above.
+
+Ignoring every refusal lost an acknowledged commit
+(roster_nopoison_buggy.cfg); refusing on any, the scan refused every open
+of a pool that removed a device while another was absent (OPEN-BUGS
+(as)). The second condition answers a pool of five devices that removed
+four, one at a time, handed device 0 and the disk the first remove left:
+the four-device roster that disk names has three unknown votes, a quorum
+of it, but the disk names it at gen 3, far below the answer's 9. No TLC
+bound reaches five devices; it is argued by hand and tested
+(`scan_roster_answers_a_pool_that_removed_four`). Hand in every device of
+the pool you have; a device no roster read here names cannot vote.
+
+No roster accepted: the first roster's refusal in the order tried, else
+STM_EIO when a device was past one, else STM_ECORRUPT. STM_EINVAL for
+handles of two pools or two of one device; STM_ECORRUPT for a roster
+naming a device in two slots (two votes); STM_ENOENT when no device holds
+an uberblock, else the first device's own scan refusal. A refusal no
+roster's pick makes alike (a newer build's uberblock, a device smaller
+than its layout, a roster that does not decode, the gen clamp) refuses
+the scan as it comes.
+
+The open runs the same scan over the devices it is handed (mount flow
+step 4; OPEN-BUGS (aw)), so an open and a scan of the same devices
+mount the same content.
 
 ### Uberblock build helper
 

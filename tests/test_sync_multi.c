@@ -7348,4 +7348,131 @@ STM_TEST(sync_multi_pick_prefers_its_own_roster) {
     v5_close(3, b);
 }
 
+/* roster.tla writes one reservation and one final per roster change and
+ * models no retry (vote 164): a change commit that fails after a write
+ * wedges, at once. Three devices remove device 2: the reservation at 2
+ * reaches all three, the final at 3 device 0 alone (device 1 fails, so
+ * the leaver is not written). Every call then answers STM_EWEDGED (a
+ * retry would find its stashed reservation's roster, the old one, unlike
+ * the pool's slots and wedge too, but only at the next commit). Control,
+ * one variable away: the same failure on a commit that changes no slot
+ * (device 2 FAULTED keeps its vote) leaves a retry pending, which a
+ * remove waits for and the next commit completes. */
+STM_TEST(sync_multi_a_roster_change_failing_after_a_write_wedges) {
+    stm_bdev *b[3] = {0};
+    v5_open("wedge", 3, b);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = v5_sync(3, b, &p, &a);                           /* 1 */
+    STM_ASSERT_OK(stm_sync_remove_device(s, 2, 1));
+    STM_ASSERT_ERR(commit_failing_on(s, b, 3, 3, 0x2u), STM_EQUORUM);
+    STM_ASSERT(holds_gen(b[0], 2) && holds_gen(b[1], 2) && holds_gen(b[2], 2));
+    STM_ASSERT(holds_gen(b[0], 3) && !holds_gen(b[1], 3) && !holds_gen(b[2], 3));
+    STM_ASSERT_ERR(stm_sync_remove_device(s, 1, 1), STM_EWEDGED);
+    STM_ASSERT_ERR(stm_sync_commit(s), STM_EWEDGED);
+    stm_sync_close(s);
+    stm_alloc_close(a);
+    stm_pool_close(p);
+    v5_close(3, b);
+
+    v5_open("wedge_ctl", 3, b);
+    s = v5_sync(3, b, &p, &a);                                     /* 1 */
+    STM_ASSERT_OK(stm_pool_fail_device(p, 2));
+    STM_ASSERT_ERR(commit_failing_on(s, b, 3, 3, 0x2u), STM_EQUORUM);
+    STM_ASSERT(holds_gen(b[0], 2) && holds_gen(b[1], 2) && !holds_gen(b[2], 2));
+    STM_ASSERT(holds_gen(b[0], 3) && !holds_gen(b[1], 3));
+    STM_ASSERT_ERR(stm_sync_remove_device(s, 1, 1), STM_EBUSY);
+    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT(holds_gen(b[1], 3));
+    stm_sync_info si;
+    STM_ASSERT_OK(stm_sync_info_get(s, &si));
+    STM_ASSERT_EQ(si.auth_gen, 3u);
+    stm_sync_close(s);
+    stm_alloc_close(a);
+    stm_pool_close(p);
+    v5_close(3, b);
+}
+
+/* The roster a change's reservation carries is the one last acknowledged,
+ * and after an open that is the claim's (vote 164 AddOldRes,
+ * RemoveLikeAdd). Three devices commit gen 1; a reopen claims 2 and
+ * removes device 2. The reservation at 3 carries the claim's three-device
+ * roster to all three devices, the leaver among them; the final at 4
+ * carries the two-device roster and reaches the leaver last. */
+STM_TEST(sync_multi_a_change_after_a_reopen_reserves_the_claims_roster) {
+    stm_bdev *b[3] = {0};
+    v5_open("reopen", 3, b);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = v5_sync(3, b, &p, &a);                           /* 1 */
+    stm_sync_close(s);
+    stm_alloc_close(a);
+    stm_pool_close(p);
+
+    stm_pool_open_opts po;
+    uint64_t auth = 0;
+    STM_ASSERT_OK(stm_sync_scan_roster(b, 3, NULL, &po, &auth));
+    STM_ASSERT_EQ(auth, 1u);
+    STM_ASSERT_OK(stm_pool_open(&po, &p));
+    STM_ASSERT_OK(stm_alloc_open_blank(b[0], &a));
+    STM_ASSERT_OK(stm_alloc_set_device_id(a, 0));
+    STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));  /* 2 */
+    stm_uberblock claim, res, fin;
+    STM_ASSERT_OK(stm_sb_gen_read(b[0], 2, &claim, NULL));
+    STM_ASSERT_OK(stm_sync_remove_device(s, 2, 1));
+    STM_ASSERT_OK(stm_sync_commit(s));                             /* 3, 4 */
+    for (int i = 0; i < 3; i++) {
+        STM_ASSERT_OK(stm_sb_gen_read(b[i], 3, &res, NULL));
+        STM_ASSERT_EQ(stm_load_le64(res.ub_roster_hash),
+                      stm_load_le64(claim.ub_roster_hash));
+        STM_ASSERT_OK(stm_sb_gen_read(b[i], 4, &fin, NULL));
+        STM_ASSERT(stm_load_le64(fin.ub_roster_hash) !=
+                   stm_load_le64(claim.ub_roster_hash));
+    }
+    stm_sync_info si;
+    STM_ASSERT_OK(stm_sync_info_get(s, &si));
+    STM_ASSERT_EQ(si.auth_gen, 4u);
+    stm_sync_close(s);
+    stm_alloc_close(a);
+    stm_pool_close(p);
+    v5_close(3, b);
+}
+
+/* An add's final reaches the added device first and goes no further if
+ * that fails (vote 164 FinalNewFirst): an added device the commit cannot
+ * write (FAULTED, or no bdev) could never hold it, so the commit refuses
+ * STM_EIO before writing anything. Control, one variable away: the same
+ * add, the device rejoined, commits. */
+STM_TEST(sync_multi_an_added_device_it_cannot_write_refuses_the_add) {
+    stm_bdev *b[4] = {0};
+    v5_open("addf", 4, b);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = v5_sync(3, b, &p, &a);                           /* 1 */
+    stm_pool_device nd;
+    memset(&nd, 0, sizeof nd);
+    nd.uuid[0]    = 4;
+    nd.uuid[1]    = DEV_UUID_HI;
+    nd.size_bytes = TEST_DEVICE_BYTES;
+    nd.role       = STM_DEV_ROLE_DATA;
+    nd.class_     = STM_DEV_CLASS_SSD;
+    nd.state      = STM_DEV_STATE_ONLINE;
+    nd.bdev       = b[3];
+    STM_ASSERT_OK(stm_pool_add_device(p, &nd));
+    STM_ASSERT_OK(stm_pool_fail_device(p, 3));
+    uint64_t w0 = v5_writes(4, b);
+    STM_ASSERT_ERR(stm_sync_commit(s), STM_EIO);
+    STM_ASSERT_EQ(v5_writes(4, b) - w0, 0u);
+    STM_ASSERT_OK(stm_pool_rejoin_device(p, 3));
+    STM_ASSERT_OK(stm_sync_commit(s));                             /* 2, 3 */
+    STM_ASSERT(holds_gen(b[3], 3) && !holds_gen(b[3], 2));
+    stm_sync_info si;
+    STM_ASSERT_OK(stm_sync_info_get(s, &si));
+    STM_ASSERT_EQ(si.auth_gen, 3u);
+    stm_sync_close(s);
+    stm_alloc_close(a);
+    stm_pool_close(p);
+    v5_close(4, b);
+}
+
 STM_TEST_MAIN("sync_multi")
