@@ -864,6 +864,50 @@ stm_status stm_pool_fail_device_locked(stm_pool *p, uint16_t device_id)
     return STM_OK;
 }
 
+/* The dead open's declaration (stm_sync_open_dead): a live slot whose
+ * device is missing turns FAULTED whatever its state, an evacuation in
+ * flight included -- nothing can read the device it drains. */
+stm_status stm_pool_declare_dead_locked(stm_pool *p, uint16_t device_id)
+{
+    if (!p) return STM_EINVAL;
+    if (p->read_only) return STM_EROFS;
+    if ((size_t)device_id >= p->device_count) return STM_EINVAL;
+    if (device_id == 0) return STM_ENOTSUPPORTED;
+    stm_pool_device *slot = &p->devices[device_id];
+    if (slot->state == STM_DEV_STATE_REMOVED) return STM_EINVAL;
+    if (slot->state == STM_DEV_STATE_FAULTED) return STM_OK;
+    slot->state = STM_DEV_STATE_FAULTED;
+    p->roster_hash = hash_of_devs(p->devices, p->device_count);
+    return STM_OK;
+}
+
+/* The dead open's removal of a slot it declared: FAULTED -> REMOVED, also
+ * beside an evacuation in flight (R17 P2-2's refusal would strand the
+ * pool: finishing the evacuation needs a writable session, and the dead
+ * slot keeps every session read-only), so each EVACUATING slot counts as
+ * leaving against the floor, as its finish will make it. */
+stm_status stm_pool_remove_dead_locked(stm_pool *p, uint16_t device_id,
+                                       size_t redundancy_floor)
+{
+    if (!p) return STM_EINVAL;
+    if (p->read_only) return STM_EROFS;
+    if ((size_t)device_id >= p->device_count) return STM_EINVAL;
+    if (device_id == 0) return STM_ENOTSUPPORTED;
+    stm_pool_device *slot = &p->devices[device_id];
+    if (slot->state != STM_DEV_STATE_FAULTED) return STM_EINVAL;
+    size_t stay = 0;
+    for (size_t i = 0; i < p->device_count; i++) {
+        if (p->devices[i].state != STM_DEV_STATE_REMOVED &&
+            p->devices[i].state != STM_DEV_STATE_EVACUATING)
+            stay++;
+    }
+    if (stay == 0 || stay - 1 < redundancy_floor) return STM_EINVAL;
+    slot->state = STM_DEV_STATE_REMOVED;
+    slot->bdev  = NULL;
+    p->roster_hash = hash_of_devs(p->devices, p->device_count);
+    return STM_OK;
+}
+
 stm_status stm_pool_fail_device(stm_pool *p, uint16_t device_id)
 {
     if (!p) return STM_EINVAL;

@@ -3740,16 +3740,22 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
      * (OPEN-BUGS (ao)), and a declare-dead removal takes the slot out
      * (OPEN-BUGS (ap)). So too when the gen the pick took leans on an
      * unknown vote (vote 166; quorum.tla Mount, NewestNearAuth). A dead
-     * open declares the missing slots: it may write at any gen the pick
-     * takes, since a dead device never rejoins (roster.tla DeadOpen). */
-    bool writable = false;
+     * open declares every missing slot (roster.tla DeadOpen) and writes,
+     * so each device it does not declare must take its writes: one that
+     * cannot leaves the claim short of it, or refused after landing on the
+     * others (review round 1 F1). */
+    bool writable = false, survivor_ro = false;
     for (size_t i = 0; i < n; i++) {
         if (pick_state[i] == STM_DEV_STATE_REMOVED || !pick_bdev[i]) continue;
-        if (!stm_bdev_is_read_only(pick_bdev[i])) writable = true;
+        bool ro = stm_bdev_is_read_only(pick_bdev[i]);
+        if (!ro) writable = true;
+        else if (pick_state[i] != STM_DEV_STATE_FAULTED &&
+                 !(dead & (UINT64_C(1) << i)))
+            survivor_ro = true;
     }
     if (dead) {
         if (dead & ~missing) return STM_EINVAL;
-        if ((missing & ~dead) || !writable) return STM_EROFS;
+        if ((missing & ~dead) || survivor_ro || !writable) return STM_EROFS;
     } else if ((missing || above) && writable) {
         return STM_EROFS;
     }
@@ -3844,15 +3850,19 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
                                                stm_pool_live_device_count(p),
                                                &rp);
     if (rps != STM_OK) return rps;
-    /* A dead open removes its slots: the live devices left must keep the
+    /* A dead open removes its slots: the devices that stay must keep the
      * floor and the mirror width (sync_removal_floor), checked before the
-     * claim writes anything. */
+     * claim writes anything. An evacuating slot it does not declare counts
+     * as leaving (stm_pool_remove_dead_locked). */
     if (dead) {
-        size_t nd = 0, mw = rp.kind == STM_RED_MIRROR ? (size_t)rp.mirror_n : 0;
+        size_t stay = 0, mw = rp.kind == STM_RED_MIRROR ? (size_t)rp.mirror_n : 0;
         for (size_t i = 0; i < n; i++)
-            if (dead & (UINT64_C(1) << i)) nd++;
+            if (pick_state[i] != STM_DEV_STATE_REMOVED &&
+                pick_state[i] != STM_DEV_STATE_EVACUATING &&
+                !(dead & (UINT64_C(1) << i)))
+                stay++;
         size_t floor = redundancy_floor > mw ? redundancy_floor : mw;
-        if (stm_pool_live_device_count(p) < nd + floor) return STM_EINVAL;
+        if (stay < floor) return STM_EINVAL;
     }
 
     stm_sync *s2 = sync_new(p, a);
@@ -4297,16 +4307,38 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
      * replacing faulted devices.
      *
      * A dead open's slots turn FAULTED first (after the canonical
-     * uberblock's roster was checked against the pool's): the claim, and
-     * every write after it, skips them, and its quorum still counts them. */
+     * uberblock's roster was checked against the pool's), an evacuating
+     * one included: the claim, and every write after it, skips them, and
+     * its quorum still counts them. */
     for (size_t i = 1; dead && i < n; i++) {
         if (!(dead & (UINT64_C(1) << i))) continue;
-        const stm_pool_device *dv = stm_pool_device_info(p, (uint16_t)i);
-        if (dv && dv->state == STM_DEV_STATE_FAULTED) continue;
-        stm_status fs = stm_pool_fail_device(p, (uint16_t)i);
+        stm_pool_lock_exclusive(p);
+        uint16_t claim = stm_pool_replace_claim_locked(p);
+        stm_status fs = claim != STM_POOL_REPLACE_CLAIM_NONE && claim == i
+                        ? STM_EBUSY
+                        : stm_pool_declare_dead_locked(p, (uint16_t)i);
+        stm_pool_unlock_exclusive(p);
         if (fs != STM_OK) {
             stm_sync_close(s2);
             return fs;
+        }
+    }
+    /* roster.tla DeadLevels: a gen above the one a quorum of the devices
+     * read reaches leans on unknown votes, and the declared ones stay
+     * unknown until the claim recording them is acknowledged (a crash
+     * before it, and the device may come back) while a placed device whose
+     * ring did not read is one never declared. Claimed straight above, a
+     * claim cut on one device left it two past every gen a quorum held
+     * once such a vote read again, and every open refused (review round 1
+     * F1; roster_dead_nolevel_buggy.cfg). So the content taken is written
+     * first at its own gen to the devices written, until a quorum holds
+     * it; the claim then lands one past a gen a quorum holds. */
+    if (dead && above) {
+        stm_status lv = write_ub_to_all_devices(
+            s2, &ub, stm_sb_ring_slot_for_gen(auth_gen));
+        if (lv != STM_OK) {
+            stm_sync_close(s2);
+            return lv;
         }
     }
     {
@@ -6323,8 +6355,9 @@ stm_status stm_sync_remove_device(stm_sync *s, uint16_t device_id,
 
 /* A dead open's removal of a FAULTED slot whose device is missing
  * (stm_sync_open_dead): stm_sync_remove_device without the drain check,
- * which a tree no read reaches cannot pass; the pool's record of the tree
- * goes instead. */
+ * which a tree no read reaches cannot pass (the pool's record of the tree
+ * goes instead), and allowed beside an evacuation in flight
+ * (stm_pool_remove_dead_locked). */
 static stm_status sync_remove_dead(stm_sync *s, uint16_t device_id,
                                    size_t redundancy_floor)
 {
@@ -6334,13 +6367,14 @@ static stm_status sync_remove_dead(stm_sync *s, uint16_t device_id,
     const stm_pool_device *dv = stm_pool_device_info(s->pool, device_id);
     if (s->wedged) {
         ret = STM_EWEDGED;
-    } else if (sync_retry_pending(s) || sync_change_pending(s)) {
+    } else if (sync_retry_pending(s) || sync_change_pending(s) ||
+               stm_pool_replace_claim_locked(s->pool) == device_id) {
         ret = STM_EBUSY;
     } else if (!dv || dv->state != STM_DEV_STATE_FAULTED) {
         ret = STM_EINVAL;
     } else {
         stm_bdev *lb = sync_leaver_bdev(s, device_id);
-        ret = stm_pool_remove_device_locked(
+        ret = stm_pool_remove_dead_locked(
             s->pool, device_id, sync_removal_floor(s, redundancy_floor));
         if (ret == STM_OK) {
             s->leaver_bdev = lb;

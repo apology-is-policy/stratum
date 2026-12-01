@@ -536,6 +536,20 @@ stm_status stm_pool_fail_device_locked(stm_pool *p, uint16_t device_id);
 STM_MUST_USE
 stm_status stm_pool_rejoin_device_locked(stm_pool *p, uint16_t device_id);
 
+/* The dead open's (stm_sync_open_dead) transitions. Declare: any live
+ * state -> FAULTED (an evacuation in flight abandoned); STM_OK on a slot
+ * already FAULTED; STM_EINVAL on a REMOVED one. Remove: FAULTED ->
+ * REMOVED, allowed beside an EVACUATING slot, which counts as leaving:
+ * STM_EINVAL unless the slots neither REMOVED nor EVACUATING left keep
+ * redundancy_floor. Both: STM_ENOTSUPPORTED for device 0, STM_EROFS on a
+ * read-only pool. */
+STM_MUST_USE
+stm_status stm_pool_declare_dead_locked(stm_pool *p, uint16_t device_id);
+
+STM_MUST_USE
+stm_status stm_pool_remove_dead_locked(stm_pool *p, uint16_t device_id,
+                                       size_t redundancy_floor);
+
 /* ========================================================================= */
 /* P5-8: replace-in-flight claim (R22 P3-3 / P3-4 closeout).                  */
 /*                                                                             */

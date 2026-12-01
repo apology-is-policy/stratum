@@ -1844,6 +1844,58 @@ STM_TEST(pool_remove_device_refuses_during_evacuation) {
     unlink(g_tmp_path);
 }
 
+/* The dead open's transitions. Declare: any live state -> FAULTED, an
+ * EVACUATING one included; again on a FAULTED slot STM_OK; device 0
+ * STM_ENOTSUPPORTED; a REMOVED slot STM_EINVAL. Remove: FAULTED only,
+ * beside an evacuation, which counts as leaving: four slots, slot 3
+ * EVACUATING, removing FAULTED slot 2 at floor 3 would leave two that
+ * stay (STM_EINVAL), at floor 2 it goes. */
+STM_TEST(pool_dead_slots_declared_and_removed_beside_an_evacuation) {
+    make_tmp("dead_beside_evac");
+    stm_bdev *d = open_fresh_device();
+    stm_pool *p = make_single_device_pool(d, POOL_UUID, DEVICE_UUID,
+                                             STM_DEV_ROLE_DATA,
+                                             STM_DEV_CLASS_SSD,
+                                             STM_DEV_STATE_ONLINE);
+    stm_bdev *dd[3];
+    for (int i = 0; i < 3; i++) {
+        char tag[32];
+        snprintf(tag, sizeof tag, "dead_beside_evac_%d", i);
+        dd[i] = open_companion_device(tag);
+        stm_pool_device add = {
+            .uuid = { 0xdea0ULL + (uint64_t)i, 0xd1d1ULL },
+            .role = STM_DEV_ROLE_DATA, .class_ = STM_DEV_CLASS_SSD,
+            .state = STM_DEV_STATE_ONLINE, .bdev = dd[i],
+        };
+        STM_ASSERT_OK(stm_pool_add_device(p, &add));
+    }
+    STM_ASSERT_OK(stm_pool_begin_evacuation(p, 3, 1));
+
+    stm_pool_lock_exclusive(p);
+    STM_ASSERT_ERR(stm_pool_declare_dead_locked(p, 0), STM_ENOTSUPPORTED);
+    STM_ASSERT_ERR(stm_pool_remove_dead_locked(p, 2, 1), STM_EINVAL);
+    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 2));
+    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 2));
+    STM_ASSERT_EQ((int)stm_pool_device_info(p, 2)->state,
+                  (int)STM_DEV_STATE_FAULTED);
+    STM_ASSERT_ERR(stm_pool_remove_dead_locked(p, 2, 3), STM_EINVAL);
+    STM_ASSERT_OK(stm_pool_remove_dead_locked(p, 2, 2));
+    STM_ASSERT_EQ((int)stm_pool_device_info(p, 2)->state,
+                  (int)STM_DEV_STATE_REMOVED);
+    STM_ASSERT(stm_pool_device_bdev(p, 2) == NULL);
+    STM_ASSERT_ERR(stm_pool_declare_dead_locked(p, 2), STM_EINVAL);
+    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 3));
+    STM_ASSERT_EQ((int)stm_pool_device_info(p, 3)->state,
+                  (int)STM_DEV_STATE_FAULTED);
+    STM_ASSERT_OK(stm_pool_remove_dead_locked(p, 3, 1));
+    stm_pool_unlock_exclusive(p);
+
+    stm_pool_close(p);
+    stm_bdev_close(d);
+    for (int i = 0; i < 3; i++) stm_bdev_close(dd[i]);
+    unlink(g_tmp_path);
+}
+
 /* AtMostOneEvacuating (spec invariant): second begin while another
  * slot is EVACUATING returns STM_EBUSY. */
 STM_TEST(pool_begin_evacuation_at_most_one) {
