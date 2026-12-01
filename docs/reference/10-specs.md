@@ -397,30 +397,36 @@ roster change per commit (`AddMany=FALSE`); a crash can stop a commit
 after any device write. An open is the plain open handed one roster
 (`stm_sync_open_ex`) or the scan over any set of devices
 (`stm_sync_scan_roster`) followed by the open of the roster it answers.
-The pick is `quorum.tla`'s ring read over one roster's devices. Init has
-every device holding the first uberblock, and the code makes that true: a
-fresh pool's first commit needs every live device (a retry whose final
-differs from the one tried wedges), and an open's claim needs every
-member that holds no uberblock (a pool whose first commit failed short
-of it, or one holding uberblock bytes only outside their slots) and,
-while the newest uberblock is the first, every member it cannot read; it
-goes to those first, since no scan can place a device that holds none. A
-device that loses its uberblocks, or a blank disk put in a slot, that the
-open cannot read after gen 1 is outside this (and outside the model,
-which has neither): after a crash that leaves the live devices at
-different gens every open refuses.
-Vote 165's device identity record closes it.
+The pick is `quorum.tla`'s ring read over one roster's devices.
+Vote 165 (the identity revision): every device holds an identity record
+from its join (the create, `BeginAdd`; `ident`), and a device is placed
+by that alone (`IdentityPlaces`, `Placed`): placed with no uberblock it
+is a member that missed every commit, a vote of gen 0; without a record
+it is missing, an unknown vote. So Init is the first commit acknowledged
+at a quorum of Old (`QuorumInit`), not at every device. `Swap(d)` puts a
+blank disk in d's slot, its ring and identity gone (`MaxSwaps`), and
+writes to a swapped slot land without an identity. Placing a device by
+its uberblocks as well (`PlaceByUb`) is refuted by
+`roster_swap_ubplace_buggy`: a reservation written onto a swapped disk
+made it read as a member that missed the claim before it, two lone
+contents of that gen tied, and the failed add's old reservation was
+mounted. `IdentityPlaces=FALSE` is the code before vote 165
+(`roster_noident_buggy`: a member that missed the first commit is never
+placed, and `ScanNotStuck` fails in 4 steps, OPEN-BUGS (bc)).
 
 Invariants:
 - `MountKeepsPublished` -- no mount loses the last acknowledged final
   or claim: not below its gen, and at its gen only its content.
 - `MountIntact` -- no mount picks a tree an acknowledged claim or final
   freed.
-- `ScanNotStuck` -- with no session and every device handed in and
-  readable, the scan answers.
-- `ScanAnswersCurrent` -- after a crash with no write in flight, handed
-  every device of the session's roster and any others, the scan answers
-  (OPEN-BUGS (as)).
+- `ScanNotStuck` -- with no session, every device handed in and
+  readable, and no disk swapped, the scan answers. With a swap it need
+  not: a blank disk in a slot beside live devices at different gens is
+  an unknown vote that could hold the newest acknowledged commit, and
+  the open refuses (pinned by `a_blank_disk_swapped_in_is_missing`).
+- `ScanAnswersCurrent` -- after a crash with no write in flight and no
+  disk swapped, handed every device of the session's roster and any
+  others, the scan answers (OPEN-BUGS (as)).
 
 Each toggle FALSE is a design the model refutes: `AddOldRes` and
 `RemoveLikeAdd` (`roster_today_buggy`, `roster_rm_today_buggy`: the
@@ -431,7 +437,9 @@ and without the joint ack `roster_leaverfirst_noj_buggy`), `PreferOwn`
 `TiePossible` (`roster_strict_tie_buggy`), `Poison` "none"
 (`roster_nopoison_buggy`) and "named" (`roster_named_buggy`),
 `PlainChecks` (`roster_plain_buggy`, OPEN-BUGS (aw)), `AddMany=TRUE`
-(`roster_k2_buggy`, and without the joint ack `roster_q1ack_buggy`).
+(`roster_k2_buggy`, and without the joint ack `roster_q1ack_buggy`),
+`IdentityPlaces` (`roster_noident_buggy`) and `PlaceByUb=TRUE`
+(`roster_swap_ubplace_buggy`).
 `JointAck` is refuted by no run with one device per change and is kept
 (vote 164). The Poison "acknamed" rule's handle condition matters only
 with five devices or more (`roster_ack_buggy` holds at three), argued by
@@ -451,20 +459,20 @@ device writes mid-commit so the code's own order makes each state),
 `a_roster_change_failing_after_a_write_wedges`,
 `a_change_after_a_reopen_reserves_the_claims_roster`,
 `an_added_device_it_cannot_write_refuses_the_add`,
-`a_fresh_pools_first_commit_reaches_every_device`,
+`a_fresh_pools_first_commit_is_acknowledged_at_a_quorum`,
 `a_change_short_of_a_quorum_refuses_before_writing`,
 `a_reopen_claims_to_a_member_holding_no_uberblock`,
-`a_faulted_member_holding_no_uberblock_refuses_the_open`,
+`a_faulted_slot_handed_a_blank_disk_opens_read_only`,
 `a_fresh_retry_after_a_state_change_wedges`,
 `a_change_counts_no_read_only_device`,
-`a_first_reopen_needs_a_member_it_cannot_read`,
+`a_member_whose_labels_cannot_be_read_is_missing`,
 `an_added_read_only_device_refuses_the_add`,
 `a_read_only_leaver_counts_no_vote`,
 `a_fresh_retry_after_engine_data_wedges`,
-`a_member_holding_only_a_misplaced_copy_is_needed_at_gen_1`,
-`a_member_holding_only_a_misplaced_copy_is_blank_at_every_gen` and
-`a_blank_disk_unread_at_the_open_is_outside_the_guarantee` (the
-residual, pinned on its safe side). Each rule switched off
+`a_member_holding_only_a_misplaced_copy_is_placed_at_gen_1`,
+`a_member_holding_only_a_misplaced_copy_is_an_unknown_vote` and
+`a_blank_disk_swapped_in_is_missing` (the residual stall, pinned on its
+safe side). Each rule switched off
 in the code turns at least one of them red (mutation runs through
 review round 5, 2026-12-01), but two: `TiePossible` (every tie the code reaches is refused first by
 the poison, so `roster_strict_tie_buggy.cfg` is its regression) and the
