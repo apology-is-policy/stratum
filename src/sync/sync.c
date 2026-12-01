@@ -712,6 +712,22 @@ struct stm_sync {
     stm_uberblock     res_ub;
     uint64_t          res_ub_gen;
     bool              have_res_ub;
+
+    /* The roster of the last uberblock this session saw a quorum
+     * acknowledge (its claim's, then each final's): a commit whose pool
+     * has a device more or fewer than it changes the roster
+     * (sync_change_of). */
+    uint8_t           acked_roster[STM_POOL_ROSTER_BYTES];
+    uint16_t          acked_count;
+    uint64_t          acked_hash;
+    bool              have_acked;
+
+    /* The device a remove not yet committed takes out, and its handle,
+     * which the pool no longer holds and that commit writes
+     * (stm_sync_remove_device, stm_sync_finish_evacuation); NULL: none, or
+     * a FAULTED one, which no write reaches. */
+    stm_bdev         *leaver_bdev;
+    uint16_t          leaver_slot;
 };
 
 /* ========================================================================= */
@@ -1803,6 +1819,168 @@ static stm_status write_ub_to_all_devices(stm_sync *s,
 
     /* Mixed-outcome case (some succeeded, some failed, total <
      * quorum): STM_EQUORUM is the accurate summary. */
+    return STM_EQUORUM;
+}
+
+static void sync_note_acked(stm_sync *s, const stm_uberblock *ub)
+{
+    memcpy(s->acked_roster, ub->ub_roster, sizeof s->acked_roster);
+    s->acked_count = stm_load_le16(ub->ub_device_count);
+    s->acked_hash  = stm_load_le64(ub->ub_roster_hash);
+    s->have_acked  = true;
+}
+
+/* A roster change (specs/roster.tla, vote 164): one device added to or
+ * removed from the roster last acknowledged. */
+typedef enum {
+    SYNC_CHANGE_NONE = 0,
+    SYNC_CHANGE_ADD,
+    SYNC_CHANGE_REMOVE,
+} sync_change_kind;
+
+typedef struct {
+    sync_change_kind kind;
+    uint16_t         slot;      /* the device added or removed */
+    size_t           old_live;  /* live slots of the roster acknowledged */
+    size_t           new_live;  /* and of the pool's */
+} sync_change;
+
+/* How the pool's live slots differ from the roster last acknowledged's.
+ * A slot whose state changes otherwise (FAULTED, EVACUATING, ONLINE) keeps
+ * its vote; one added and removed again since was never a live one.
+ * STM_EBUSY: more than one device differs (roster.tla AddMany FALSE: an
+ * add of two at once, acknowledged by the new roster's quorum, can leave
+ * the old roster's pick a quorum of its own below it, roster_k2_buggy.cfg).
+ * Caller holds the pool lock. */
+static stm_status sync_change_of(const stm_sync *s, sync_change *out)
+{
+    memset(out, 0, sizeof *out);
+    if (!s->have_acked) return STM_OK;
+    stm_pool_device old[STM_POOL_DEVICES_MAX];
+    memset(old, 0, sizeof old);
+    if (stm_pool_roster_decode(s->acked_roster, s->acked_count, old) != STM_OK)
+        return STM_ECORRUPT;
+    size_t n = stm_pool_device_count(s->pool);
+    size_t m = n > s->acked_count ? n : s->acked_count;
+    size_t diffs = 0;
+    for (size_t i = 0; i < m; i++) {
+        const stm_pool_device *cur =
+            i < n ? stm_pool_device_info(s->pool, (uint16_t)i) : NULL;
+        bool was = i < s->acked_count && old[i].state != STM_DEV_STATE_REMOVED;
+        bool is  = cur && cur->state != STM_DEV_STATE_REMOVED;
+        if (was) out->old_live++;
+        if (is)  out->new_live++;
+        if (was && is && (old[i].uuid[0] != cur->uuid[0] ||
+                          old[i].uuid[1] != cur->uuid[1]))
+            diffs += 2;
+        if (was == is) continue;
+        diffs++;
+        out->slot = (uint16_t)i;
+        out->kind = is ? SYNC_CHANGE_ADD : SYNC_CHANGE_REMOVE;
+    }
+    if (diffs > 1) return STM_EBUSY;
+    if (diffs == 0) out->kind = SYNC_CHANGE_NONE;
+    return STM_OK;
+}
+
+/* A change the pool holds that no commit has acknowledged. */
+static bool sync_change_pending(const stm_sync *s)
+{
+    sync_change ch;
+    return sync_change_of(s, &ch) != STM_OK || ch.kind != SYNC_CHANGE_NONE;
+}
+
+/* Slot i's uberblock, its per-device fields from the pool's roster entry
+ * (a REMOVED slot keeps its device's), every copy to `d`. */
+static stm_status sync_write_ub_one(stm_sync *s, stm_bdev *d, uint16_t i,
+                                    const stm_uberblock *prototype_ub,
+                                    uint32_t slot)
+{
+    stm_uberblock ub = *prototype_ub;
+    const stm_pool_device *di = stm_pool_device_info(s->pool, i);
+    if (di) {
+        ub.ub_device_uuid[0] = stm_store_le64(di->uuid[0]);
+        ub.ub_device_uuid[1] = stm_store_le64(di->uuid[1]);
+        ub.ub_device_class   = (uint8_t)di->class_;
+        ub.ub_device_role    = (uint8_t)di->role;
+    }
+    ub.ub_device_id = stm_store_le16(i);
+    return stm_sb_ub_write_copies(d, slot, &ub);
+}
+
+/* A roster change's commit writes (specs/roster.tla, vote 164). The
+ * reservation carries the roster acknowledged (AddOldRes, RemoveLikeAdd)
+ * and goes to its devices, confirmed by its quorum: carrying the new
+ * roster, a remove's or an add's reservation at the new roster's quorum,
+ * beside the old roster's pick a gen below, let an open of either roll
+ * the other back (OPEN-BUGS (aq), roster_today_buggy.cfg,
+ * roster_rm_today_buggy.cfg). The final carries the new roster. An add's
+ * reaches the added device before any other, and goes no further if that
+ * fails (FinalNewFirst: with old devices first, the old roster's pick
+ * takes the final, carrying the new roster, whose own pick, the added
+ * device missing it, lands below: roster_oldfirst_buggy.cfg). A remove's
+ * reaches the device it leaves only once a quorum of the new roster holds
+ * it (LeaverLast: the leaver holding the final beside the reservation, a
+ * crash wedged the pool, roster_leaverfirst_buggy.cfg). It is acknowledged
+ * once the added device, a quorum of the old roster and a quorum of the
+ * new hold it (JointAck, kept by vote 164: no run TLC reached with one
+ * device per change needs it; adding two at once one does,
+ * roster_q1ack_buggy.cfg). A FAULTED device takes no write. */
+static stm_status sync_write_change(stm_sync *s, const sync_change *ch,
+                                    bool final,
+                                    const stm_uberblock *prototype_ub,
+                                    uint32_t slot)
+{
+    size_t n = stm_pool_device_count(s->pool);
+    size_t q_old = ch->old_live / 2u + 1u;
+    size_t q_new = ch->new_live / 2u + 1u;
+    size_t in_old = 0, in_new = 0;
+    stm_status last_hard_err = STM_OK;
+    uint16_t primary = 0;
+    bool primary_short = false;
+    (void)stm_alloc_get_device_id(s->alloc, &primary);
+
+    if (ch->kind == SYNC_CHANGE_ADD && final) {
+        stm_bdev *d = stm_pool_device_bdev(s->pool, ch->slot);
+        stm_status sw = d ? sync_write_ub_one(s, d, ch->slot, prototype_ub,
+                                              slot)
+                          : STM_EIO;
+        if (sw != STM_OK) return sw;
+        in_new++;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (i == ch->slot) continue;
+        stm_bdev *d = stm_pool_device_bdev(s->pool, (uint16_t)i);
+        const stm_pool_device *di = stm_pool_device_info(s->pool, (uint16_t)i);
+        if (!d || !di || di->state == STM_DEV_STATE_REMOVED ||
+            di->state == STM_DEV_STATE_FAULTED)
+            continue;
+        stm_status sw = sync_write_ub_one(s, d, (uint16_t)i, prototype_ub,
+                                          slot);
+        if (sw == STM_OK) {
+            in_old++;
+            in_new++;
+        } else {
+            last_hard_err = sw;
+            if (sw == STM_ERANGE && i == primary) primary_short = true;
+        }
+    }
+    if (ch->kind == SYNC_CHANGE_REMOVE && s->leaver_bdev &&
+        s->leaver_slot == ch->slot && (!final || in_new >= q_new)) {
+        stm_status sw = sync_write_ub_one(s, s->leaver_bdev, ch->slot,
+                                          prototype_ub, slot);
+        if (sw == STM_OK) in_old++;
+        else last_hard_err = sw;
+    }
+
+    /* As write_ub_to_all_devices: a short metadata primary wedges. */
+    if (primary_short) {
+        sync_wedge_locked(s);
+        return STM_ERANGE;
+    }
+    if (in_old >= q_old && (!final || in_new >= q_new)) return STM_OK;
+    if (in_old == 0 && in_new == 0 && last_hard_err != STM_OK)
+        return last_hard_err;
     return STM_EQUORUM;
 }
 
@@ -3775,6 +3953,7 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
             s2->auth_gen       = auth_gen + 1;
             s2->current_gen    = auth_gen + 3;
             s2->live_slot_idx  = slot;
+            sync_note_acked(s2, &claim_prototype);
         } else if (cw == STM_EROFS) {
             /* RO pool: leave auth_gen at the durable value (pre-claim).
              * Remember the canonical UB's slot for info.
@@ -3935,6 +4114,31 @@ stm_status stm_sync_commit(stm_sync *s)
     const bool is_fresh = (s->auth_gen == 0);
     const uint64_t reservation_gen = is_fresh ? 0 : (target_gen - 1);
 
+    /* A roster change commits as specs/roster.tla's (sync_write_change).
+     * An added device it cannot write could never hold the final: refuse
+     * before writing anything. A fresh pool's first commit has no roster
+     * on disk to change, and a failed commit's retry writes its stashed
+     * reservation under the slots it was tried under or wedges (below). */
+    sync_change ch;
+    memset(&ch, 0, sizeof ch);
+    if (!is_fresh && !sync_retry_pending(s)) {
+        stm_status chs = sync_change_of(s, &ch);
+        if (chs == STM_OK && ch.kind == SYNC_CHANGE_ADD) {
+            const stm_pool_device *ad = stm_pool_device_info(s->pool, ch.slot);
+            if (!ad || !ad->bdev || ad->state == STM_DEV_STATE_FAULTED)
+                chs = STM_EIO;
+        }
+        if (chs != STM_OK) {
+            pthread_mutex_unlock(&s->lock);
+            stm_pool_unlock_shared(s->pool);
+            return chs;
+        }
+    }
+    /* A roster change that wrote any device and failed wedges the handle:
+     * roster.tla writes a change's final once, with one content, and a
+     * retry would write another at its gen. */
+    bool change_written = false;
+
     /* A fresh pool's failed first commit left its final at gen 1 on some
      * devices; its retry writes gen 1 again, under the quorum of the
      * roster it was tried under or not at all (as a reservation's retry,
@@ -3992,6 +4196,12 @@ stm_status stm_sync_commit(stm_sync *s)
                          /*cas_index_gen=*/     s->cas_index_root_gen,
                          /*merkle_root=*/       s->merkle_root,
                          &astats_res);
+        if (ch.kind != SYNC_CHANGE_NONE) {
+            memcpy(res_prototype.ub_roster, s->acked_roster,
+                   sizeof res_prototype.ub_roster);
+            res_prototype.ub_device_count = stm_store_le16(s->acked_count);
+            res_prototype.ub_roster_hash  = stm_store_le64(s->acked_hash);
+        }
         if (s->have_res_ub && s->res_ub_gen == reservation_gen) {
             if (!sync_stash_roster_kept(s, &s->res_ub)) {
                 sync_wedge_locked(s);
@@ -4373,7 +4583,10 @@ stm_status stm_sync_commit(stm_sync *s)
         s->res_ub      = res_prototype;
         s->res_ub_gen  = reservation_gen;
         s->have_res_ub = true;
-        stm_status rw = write_ub_to_all_devices(s, &res_prototype, res_slot);
+        change_written = ch.kind != SYNC_CHANGE_NONE;
+        stm_status rw = change_written
+            ? sync_write_change(s, &ch, false, &res_prototype, res_slot)
+            : write_ub_to_all_devices(s, &res_prototype, res_slot);
         if (rw != STM_OK) {
             (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
             { out_rc = rw; goto out_cancel; }
@@ -4440,7 +4653,9 @@ stm_status stm_sync_commit(stm_sync *s)
         s->have_res_ub = true;
     }
     uint32_t fin_slot  = stm_sb_ring_slot_for_gen(target_gen);
-    stm_status fw = write_ub_to_all_devices(s, &fin_prototype, fin_slot);
+    stm_status fw = ch.kind != SYNC_CHANGE_NONE
+        ? sync_write_change(s, &ch, true, &fin_prototype, fin_slot)
+        : write_ub_to_all_devices(s, &fin_prototype, fin_slot);
     if (fw != STM_OK) {
         (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
         { out_rc = fw; goto out_cancel; }
@@ -4524,6 +4739,8 @@ stm_status stm_sync_commit(stm_sync *s)
      * final write + its real fsync). */
     s->last_fin_ub      = fin_prototype;
     s->have_last_fin_ub = true;
+    sync_note_acked(s, &fin_prototype);
+    s->leaver_bdev = NULL;
 
     out_rc = STM_OK;
     /* FALLTHROUGH into the ladder: on this path both defer layers are
@@ -4532,6 +4749,7 @@ stm_status stm_sync_commit(stm_sync *s)
      * of this function provably disarms the windows (INV-6). */
 
 out_cancel:
+    if (out_rc != STM_OK && change_written) sync_wedge_locked(s);
     /* CF-4 B exit ladder. Error exits arrive with the windows still
      * armed: cancel discards the defer state WITHOUT issuing barriers —
      * correct because the final UB never landed (nothing durable names
@@ -5570,6 +5788,15 @@ static stm_status sync_require_drained_locked(stm_sync *s, uint16_t device_id)
     return fs;                                  /* ECORRUPT etc. */
 }
 
+/* The handle a remove's commit writes on the device it leaves: the
+ * pool's, taken before the pool drops it; none for a FAULTED device. */
+static stm_bdev *sync_leaver_bdev(stm_sync *s, uint16_t device_id)
+{
+    const stm_pool_device *dv = stm_pool_device_info(s->pool, device_id);
+    if (!dv || dv->state == STM_DEV_STATE_FAULTED) return NULL;
+    return stm_pool_device_bdev(s->pool, device_id);
+}
+
 stm_status stm_sync_remove_device(stm_sync *s, uint16_t device_id,
                                      size_t redundancy_floor)
 {
@@ -5605,12 +5832,19 @@ stm_status stm_sync_remove_device(stm_sync *s, uint16_t device_id,
         ret = STM_EBUSY;
     } else if (sync_retry_pending(s)) {
         ret = STM_EBUSY;    /* the stashed reservation's quorum (res_ub) */
+    } else if (sync_change_pending(s)) {
+        ret = STM_EBUSY;    /* one device per roster change (sync_change_of) */
     } else {
         stm_status ds = sync_require_drained_locked(s, device_id);
         ret = ds;
         if (ds == STM_OK) {
+            stm_bdev *lb = sync_leaver_bdev(s, device_id);
             ret = stm_pool_remove_device_locked(s->pool, device_id,
                                                     redundancy_floor);
+            if (ret == STM_OK) {
+                s->leaver_bdev = lb;
+                s->leaver_slot = device_id;
+            }
         }
     }
 
@@ -5638,13 +5872,18 @@ stm_status stm_sync_finish_evacuation(stm_sync *s, uint16_t device_id)
         ret = STM_EWEDGED;
     } else if (claim != STM_POOL_REPLACE_CLAIM_NONE && claim == device_id) {
         ret = STM_EBUSY;
-    } else if (sync_retry_pending(s)) {
+    } else if (sync_retry_pending(s) || sync_change_pending(s)) {
         ret = STM_EBUSY;    /* as in stm_sync_remove_device */
     } else {
         stm_status ds = sync_require_drained_locked(s, device_id);
         ret = ds;
         if (ds == STM_OK) {
+            stm_bdev *lb = sync_leaver_bdev(s, device_id);
             ret = stm_pool_finish_evacuation_locked(s->pool, device_id);
+            if (ret == STM_OK) {
+                s->leaver_bdev = lb;
+                s->leaver_slot = device_id;
+            }
             if (ret == STM_OK && s->allocs[device_id]) {
                 s->allocs[device_id] = NULL;
                 if (s->n_attached > 0) s->n_attached--;
@@ -5893,9 +6132,11 @@ stm_status stm_sync_replace_device_online(
     stm_pool_lock_exclusive(s->pool);
     pthread_mutex_lock(&s->lock);
     bool retry_pending = sync_retry_pending(s);
+    bool change_pending = sync_change_pending(s);
     pthread_mutex_unlock(&s->lock);
-    if (retry_pending) {
-        /* The add would change the stashed reservation's quorum (res_ub). */
+    if (retry_pending || change_pending) {
+        /* The add would change the stashed reservation's quorum (res_ub),
+         * or be a second device in one roster change (sync_change_of). */
         stm_pool_unlock_exclusive(s->pool);
         return STM_EBUSY;
     }

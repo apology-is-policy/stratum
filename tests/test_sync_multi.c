@@ -3254,12 +3254,15 @@ STM_TEST(sync_multi_pool_lock_writer_serializes_with_readers) {
      * serializes them. TSan watches for any pool-state read that
      * escaped the shared lock. Dev 2 is ONLINE, has no data, and is
      * not the metadata primary (R17 P1-1 allows it). Subsequent
-     * iterations evacuate the freshly-appended slot. */
+     * iterations evacuate the freshly-appended slot. A commit follows
+     * each remove and each add: a roster change is one device (vote 164),
+     * and the commit thread need not land one in between. */
     uint16_t evac_target = 2;
     for (int i = 0; i < 5; i++) {
         STM_ASSERT_OK(stm_pool_begin_evacuation(pool, evac_target,
                                                    /*floor=*/2));
         STM_ASSERT_OK(stm_sync_finish_evacuation(s, evac_target));
+        STM_ASSERT_OK(stm_sync_commit(s));
         /* Re-add so the loop can repeat. UUID must be fresh per add
          * (REMOVED-slot UUIDs are burned). */
         stm_bdev_open_opts bo = stm_bdev_open_opts_default();
@@ -3281,6 +3284,7 @@ STM_TEST(sync_multi_pool_lock_writer_serializes_with_readers) {
             .bdev   = new_bd,
         };
         STM_ASSERT_OK(stm_pool_add_device(pool, &add));
+        STM_ASSERT_OK(stm_sync_commit(s));
         /* The new device lands at the tail — that's our next evac
          * target. device_count grows by 1 each iteration since
          * REMOVED slots persist (P5-4b-i). Intentionally leak the
@@ -5476,7 +5480,8 @@ static void q4_unlink(void)
  * retry rebuilt for the larger one, and with device 1 missing the rebuilt
  * reservation the stashed roster held its reservation at 4 on three of
  * four, an open from device 2's roster mounting 4 under the acknowledged
- * 5); the control commits after the retry. */
+ * 5); the control commits after the retry, and after each of those
+ * changes, one device per roster change (vote 164). */
 enum { RW_REMOVE, RW_FINISH, RW_POOL };
 static char g_q4_fifth[256];
 static void rw_leg(const char *tag, int mode, bool pending, bool add)
@@ -5525,8 +5530,10 @@ static void rw_leg(const char *tag, int mode, bool pending, bool add)
             };
             STM_ASSERT_OK(stm_pool_add_device(p, &ad));
             STM_ASSERT_OK(stm_sync_attach_alloc(s, 4, a4));
+            if (!pending) STM_ASSERT_OK(stm_sync_commit(s));      /* 6, 7 */
         }
         STM_ASSERT_OK(stm_pool_remove_device(p, 3, 1));
+        if (add && !pending) STM_ASSERT_OK(stm_sync_commit(s));   /* 8, 9 */
         if (add) STM_ASSERT_OK(stm_pool_remove_device(p, 2, 1));
         uint64_t w0 = q4_writes(b) + (b4 ? total_writes1(b4) : 0);
         stm_status cs = stm_sync_commit(s);
@@ -5542,8 +5549,8 @@ static void rw_leg(const char *tag, int mode, bool pending, bool add)
             STM_ASSERT_ERR(stm_sync_finish_evacuation(s, 1), STM_EWEDGED);
             STM_ASSERT_EQ(si.auth_gen, 3u);
         } else {
-            STM_ASSERT_OK(cs);                                     /* 6, 7 */
-            STM_ASSERT_EQ(si.auth_gen, 7u);
+            STM_ASSERT_OK(cs);                         /* 6, 7 (add: 10, 11) */
+            STM_ASSERT_EQ(si.auth_gen, add ? 11u : 7u);
         }
         stm_sync_close(s);
         stm_alloc_close(a);
