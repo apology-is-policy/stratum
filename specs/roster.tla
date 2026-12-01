@@ -95,6 +95,30 @@
 (*                 which refuses whenever the unknown votes could raise  *)
 (*                 the gen (roster_stall_buggy fails PickNotStuckUnknown).*)
 (*                                                                         *)
+(*   OwnRoster     (vote 166) a content could have been acknowledged only *)
+(*                 by a quorum of the roster it carries: its holders in   *)
+(*                 that roster plus that roster's unknown votes. FALSE:   *)
+(*                 counted in the roster being picked, so a remove of a   *)
+(*                 dead device that crashed mid-final reads its final as  *)
+(*                 possibly acknowledged by the dead device's vote, which *)
+(*                 the final's roster no longer holds, and the pool never *)
+(*                 opens again (roster_dead_ownx_buggy fails              *)
+(*                 DeadNotStuck).                                         *)
+(*                                                                         *)
+(*   MaxDead       (vote 163 Q1, (ap)) devices a dead open may declare.   *)
+(*                 A dead open names every device of its roster it cannot *)
+(*                 read; the pick still counts them unknown votes, the    *)
+(*                 session is writable whatever gen it takes, and they    *)
+(*                 are never written again nor rejoin (contract: a disk   *)
+(*                 declared dead is reused only as a new device, added    *)
+(*                 after its remove). A remove of each is the way back,   *)
+(*                 and until they are removed the session does nothing    *)
+(*                 else (DeadPending).                                    *)
+(*   DeadCounted   the dead open counts the dead devices unknown votes.   *)
+(*                 FALSE: the survivors alone decide, a smaller quorum    *)
+(*                 and no scan check (roster_dead_uncounted_buggy fails   *)
+(*                 MountKeepsPublished: a rollback).                      *)
+(*                                                                         *)
 (* A Swap puts a blank disk in a member's slot: its uberblocks and its    *)
 (* identity are gone. A session still writes to the slot; the disk then   *)
 (* holds uberblocks but no identity, and stays unknown to the scan and to *)
@@ -109,7 +133,7 @@ CONSTANTS Old, New, MaxGen, MaxOpens, MaxCommits, MaxAdds,
           PlaceByUb, NewestPossible,
           AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
           LeaverLast, PreferOwn, NewestFirst, TiePossible, Poison,
-          PlainChecks
+          PlainChecks, OwnRoster, MaxDead, DeadCounted
 
 Dev == Old \cup New
 
@@ -117,7 +141,8 @@ ASSUME /\ Old # {} /\ Old \cap New = {} /\ Dev \subseteq Nat
        /\ \A o \in Old, n \in New : o < n
        /\ MaxGen \in Nat /\ MaxGen >= 3
        /\ { MaxOpens, MaxCommits, MaxAdds, MaxRemoves, MaxFaults,
-            MaxSwaps } \subseteq Nat
+            MaxSwaps, MaxDead } \subseteq Nat
+       /\ OwnRoster \in BOOLEAN /\ DeadCounted \in BOOLEAN
        /\ IdentityPlaces \in BOOLEAN /\ QuorumInit \in BOOLEAN
        /\ PlaceByUb \in BOOLEAN /\ NewestPossible \in BOOLEAN
        /\ { AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
@@ -152,6 +177,7 @@ VARIABLES
     pub_g, pub_c,   \* the last acknowledged final or claim
     damaged,        \* trees an acknowledged claim or final freed
     faulted, faults,
+    dead,           \* devices a dead open declared: faulted for good
     ident,          \* [Dev -> BOOLEAN]: the device holds its identity record
     swaps,          \* Swaps taken
     quiet,          \* the last crash came with no write in flight
@@ -159,7 +185,7 @@ VARIABLES
 
 vars == <<ring, croster, ctree, next_c, next_t, phase, s_roster, s_next,
           s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes, opens,
-          commits, pub_g, pub_c, damaged, faulted, faults, ident, swaps, quiet, bad_lost,
+          commits, pub_g, pub_c, damaged, faulted, faults, dead, ident, swaps, quiet, bad_lost,
           bad_damaged>>
 
 -----------------------------------------------------------------------------
@@ -203,8 +229,10 @@ NONE == <<0, 0>>
 \* when none above it could). No acknowledged final or claim of X lies
 \* above it: its holders still hold it, and with the unknown votes they
 \* make a quorum.
-PossAt(X, H, g) ==
-    { c \in HeldAt(X, H, g) : Possible(X, H, g, c) >= Q(X) }
+MayAck(X, H, g, c) ==
+    IF OwnRoster THEN Possible(croster[c], H, g, c) >= Q(croster[c])
+    ELSE Possible(X, H, g, c) >= Q(X)
+PossAt(X, H, g) == { c \in HeldAt(X, H, g) : MayAck(X, H, g, c) }
 TopG(X, H) ==
     MaxOf({ g \in VQG(X, H)..High(X, H) :
               g = VQG(X, H) \/ PossAt(X, H, g) # {} })
@@ -216,7 +244,7 @@ PickGen(X, H) == IF NewestPossible THEN TopG(X, H) ELSE VQG(X, H)
 \* slot on a tie.
 RingOK(X, H, a) ==
     { c1 \in HeldAt(X, H, a) :
-        \A c2 \in HeldAt(X, H, a) \ {c1} : Possible(X, H, a, c2) < Q(X) }
+        \A c2 \in HeldAt(X, H, a) \ {c1} : ~MayAck(X, H, a, c2) }
 Pick(X, H) ==
     LET a == PickGen(X, H)
         okq == /\ Cardinality(Rd(X, H)) >= Q(X)
@@ -316,7 +344,7 @@ Init ==
     /\ s_tree = 1 /\ s_gen = 0 /\ s_c = 0 /\ s_fc = 0
     /\ added = {} /\ adds = 0 /\ removes = 0 /\ opens = 0 /\ commits = 0
     /\ pub_g = 1 /\ pub_c = 1 /\ damaged = {}
-    /\ faulted = {} /\ faults = 0 /\ quiet = FALSE
+    /\ faulted = {} /\ faults = 0 /\ dead = {} /\ quiet = FALSE
     /\ bad_lost = FALSE /\ bad_damaged = FALSE
 
 Write(d) == ring' = [ring EXCEPT ![d][s_gen] = s_c]
@@ -331,8 +359,16 @@ Change(R2, rres) ==
     /\ next_c' = next_c + 2 /\ next_t' = next_t + 1
     /\ phase' = "Res"
 
+\* Vote 163 Q1 ("RW after"): while a device declared dead is in the
+\* session's roster, the session removes dead devices and nothing else.
+\* Removing a live one first left a roster that holds the dead device: its
+\* final, on one survivor, could have been acknowledged with the dead vote
+\* and could never be read by its own roster's quorum (DeadNotStuck).
+DeadPending == dead \cap s_roster # {}
+
 BeginAdd(d) ==
     /\ phase = "Idle" /\ adds < MaxAdds /\ s_auth + 2 <= MaxGen
+    /\ ~DeadPending
     /\ d \in New \ added
     /\ LET A  == IF AddMany THEN New \ added ELSE {d}
            R2 == s_roster \cup A
@@ -341,17 +377,18 @@ BeginAdd(d) ==
            /\ ident' = [e \in Dev |-> ident[e] \/ e \in A]
     /\ adds' = adds + 1
     /\ UNCHANGED <<ring, s_roster, s_auth, s_tree, removes, opens, commits,
-                   pub_g, pub_c, damaged, faulted, faults, swaps, quiet,
+                   pub_g, pub_c, damaged, faulted, faults, dead, swaps, quiet,
                    bad_lost, bad_damaged>>
 
 BeginRemove(d) ==
     /\ phase = "Idle" /\ removes < MaxRemoves /\ s_auth + 2 <= MaxGen
     /\ d \in s_roster /\ Cardinality(s_roster) >= 2
+    /\ DeadPending => d \in dead
     /\ Change(s_roster \ {d},
               IF RemoveLikeAdd THEN s_roster ELSE s_roster \ {d})
     /\ removes' = removes + 1
     /\ UNCHANGED <<ring, s_roster, s_auth, s_tree, added, adds, opens,
-                   commits, pub_g, pub_c, damaged, faulted, faults, ident, swaps, quiet, bad_lost,
+                   commits, pub_g, pub_c, damaged, faulted, faults, dead, ident, swaps, quiet, bad_lost,
                    bad_damaged>>
 
 \* The reservation goes to the devices of the roster it carries.
@@ -360,7 +397,7 @@ WriteRes(d) ==
     /\ Write(d)
     /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_next,
                    s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes,
-                   opens, commits, pub_g, pub_c, damaged, faulted, faults, ident, swaps,
+                   opens, commits, pub_g, pub_c, damaged, faulted, faults, dead, ident, swaps,
                    quiet, bad_lost, bad_damaged>>
 
 IsAdd == ~(s_next \subseteq s_roster)
@@ -373,7 +410,7 @@ CheckRes ==
     /\ s_gen' = s_gen + 1 /\ s_c' = s_fc
     /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_next,
                    s_auth, s_tree, s_fc, added, adds, removes, opens, commits,
-                   pub_g, pub_c, damaged, faulted, faults, ident, swaps, quiet, bad_lost,
+                   pub_g, pub_c, damaged, faulted, faults, dead, ident, swaps, quiet, bad_lost,
                    bad_damaged>>
 
 \* The final goes to the new roster's devices, and (RemoveLikeAdd) to the
@@ -390,7 +427,7 @@ WriteFin(d) ==
     /\ Write(d)
     /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_next,
                    s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes,
-                   opens, commits, pub_g, pub_c, damaged, faulted, faults, ident, swaps,
+                   opens, commits, pub_g, pub_c, damaged, faulted, faults, dead, ident, swaps,
                    quiet, bad_lost, bad_damaged>>
 
 NewDone ==
@@ -398,7 +435,7 @@ NewDone ==
     /\ phase' = "Fin"
     /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_next,
                    s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes,
-                   opens, commits, pub_g, pub_c, damaged, faulted, faults, ident, swaps,
+                   opens, commits, pub_g, pub_c, damaged, faulted, faults, dead, ident, swaps,
                    quiet, bad_lost, bad_damaged>>
 
 FinAcked ==
@@ -416,7 +453,7 @@ CheckFin ==
     /\ s_roster' = s_next /\ s_auth' = s_gen /\ s_tree' = ctree[s_c]
     /\ phase' = "Idle"
     /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_next, s_gen, s_c,
-                   s_fc, added, adds, removes, opens, commits, faulted, faults, ident, swaps,
+                   s_fc, added, adds, removes, opens, commits, faulted, faults, dead, ident, swaps,
                    quiet, bad_lost, bad_damaged>>
 
 \* A crash, or a failed phase (the retry rule wedges; the fs wedges too).
@@ -425,7 +462,7 @@ Crash ==
     /\ phase' = "Down" /\ quiet' = (phase = "Idle")
     /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_next,
                    s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes,
-                   opens, commits, pub_g, pub_c, damaged, faulted, faults, ident, swaps,
+                   opens, commits, pub_g, pub_c, damaged, faulted, faults, dead, ident, swaps,
                    bad_lost, bad_damaged>>
 
 \* Mount <<a, c>> under roster X and write the claim at a + 1; read-only
@@ -445,7 +482,7 @@ MountAs(X, a, c, ro) ==
             /\ s_roster' = X /\ s_next' = X /\ s_auth' = a
             /\ s_tree' = ctree[c] /\ s_gen' = a + 1 /\ phase' = "Claim"
     /\ UNCHANGED <<ring, next_t, s_fc, added, adds, removes, commits, pub_g,
-                   pub_c, damaged, faulted, faults, ident, swaps, quiet>>
+                   pub_c, damaged, faults, ident, swaps, quiet>>
 
 \* A plain open handed any roster an uberblock ever carried.
 PlainOpen(X) ==
@@ -455,12 +492,29 @@ PlainOpen(X) ==
        IN  /\ Accepts(X, H)
            /\ PlainChecks => <<X, p[1], p[2]>> \in Answer(H)
            /\ MountAs(X, p[1], p[2], p[1] > VQG(X, H))
+           /\ UNCHANGED <<faulted, dead>>
 
 \* The scan over any devices the caller hands in.
 ScanOpen(H) ==
     /\ phase = "Down" /\ opens < MaxOpens
     /\ \E t \in Answer(H) :
           MountAs(t[1], t[2], t[3], t[2] > VQG(t[1], ScanH(H)))
+    /\ UNCHANGED <<faulted, dead>>
+
+\* Vote 163 Q1 ((ap)): an open that declares every device of X it cannot
+\* read dead (MaxDead). The pick counts them unknown votes (DeadCounted),
+\* so it answers what the plain open would; the session is writable at
+\* any gen it takes, since a dead device never rejoins to climb past it.
+DeadOpen(X) ==
+    /\ phase = "Down" /\ opens < MaxOpens
+    /\ LET H == { d \in X \ faulted : Placed(d) \/ ~IdentityPlaces }
+           D == Unk(X, H)
+           p == IF DeadCounted THEN Pick(X, H) ELSE Pick(X \ D, H)
+       IN  /\ D # {} /\ Cardinality(dead \cup D) <= MaxDead
+           /\ p # NONE /\ croster[p[2]] = X
+           /\ (PlainChecks /\ DeadCounted) => <<X, p[1], p[2]>> \in Answer(H)
+           /\ dead' = dead \cup D /\ faulted' = faulted \cup D
+           /\ MountAs(X, p[1], p[2], FALSE)
 
 WriteClaim(d) ==
     /\ phase = "Claim" /\ d \in s_roster \ faulted
@@ -468,7 +522,7 @@ WriteClaim(d) ==
     /\ Write(d)
     /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_next,
                    s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes,
-                   opens, commits, pub_g, pub_c, damaged, faulted, faults, ident, swaps,
+                   opens, commits, pub_g, pub_c, damaged, faulted, faults, dead, ident, swaps,
                    quiet, bad_lost, bad_damaged>>
 
 CheckClaim ==
@@ -479,12 +533,13 @@ CheckClaim ==
     /\ s_auth' = s_gen /\ phase' = "Idle"
     /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_next,
                    s_tree, s_gen, s_c, s_fc, added, adds, removes, opens,
-                   commits, faulted, faults, ident, swaps, quiet, bad_lost, bad_damaged>>
+                   commits, faulted, faults, dead, ident, swaps, quiet, bad_lost, bad_damaged>>
 
 \* A commit with no roster change: reservation then final, each under the
 \* session's roster to its devices, each at its quorum.
 BeginCommit ==
     /\ phase = "Idle" /\ commits < MaxCommits /\ s_auth + 2 <= MaxGen
+    /\ ~DeadPending
     /\ croster' = [croster EXCEPT ![next_c] = s_roster,
                                   ![next_c + 1] = s_roster]
     /\ ctree' = [ctree EXCEPT ![next_c] = s_tree, ![next_c + 1] = next_t]
@@ -492,7 +547,7 @@ BeginCommit ==
     /\ next_c' = next_c + 2 /\ next_t' = next_t + 1
     /\ phase' = "CRes" /\ commits' = commits + 1
     /\ UNCHANGED <<ring, s_roster, s_next, s_auth, s_tree, added, adds,
-                   removes, opens, pub_g, pub_c, damaged, faulted, faults, ident, swaps,
+                   removes, opens, pub_g, pub_c, damaged, faulted, faults, dead, ident, swaps,
                    quiet, bad_lost, bad_damaged>>
 
 WriteCommit(d) ==
@@ -501,7 +556,7 @@ WriteCommit(d) ==
     /\ Write(d)
     /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_next,
                    s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes,
-                   opens, commits, pub_g, pub_c, damaged, faulted, faults, ident, swaps,
+                   opens, commits, pub_g, pub_c, damaged, faulted, faults, dead, ident, swaps,
                    quiet, bad_lost, bad_damaged>>
 
 CommitQuorum ==
@@ -512,7 +567,7 @@ CheckCRes ==
     /\ phase' = "CFin" /\ s_gen' = s_gen + 1 /\ s_c' = s_fc
     /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_next,
                    s_auth, s_tree, s_fc, added, adds, removes, opens, commits,
-                   pub_g, pub_c, damaged, faulted, faults, ident, swaps, quiet, bad_lost,
+                   pub_g, pub_c, damaged, faulted, faults, dead, ident, swaps, quiet, bad_lost,
                    bad_damaged>>
 
 CheckCFin ==
@@ -522,21 +577,21 @@ CheckCFin ==
     /\ s_auth' = s_gen /\ s_tree' = ctree[s_c] /\ phase' = "Idle"
     /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_roster, s_next,
                    s_gen, s_c, s_fc, added, adds, removes, opens, commits,
-                   faulted, faults, ident, swaps, quiet, bad_lost, bad_damaged>>
+                   faulted, faults, dead, ident, swaps, quiet, bad_lost, bad_damaged>>
 
 Fault(d) ==
     /\ faults < MaxFaults /\ d \notin faulted
     /\ faulted' = faulted \cup {d} /\ faults' = faults + 1
     /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, phase, s_roster,
                    s_next, s_auth, s_tree, s_gen, s_c, s_fc, added, adds,
-                   removes, opens, commits, pub_g, pub_c, damaged, ident,
-                   swaps, quiet, bad_lost, bad_damaged>>
+                   removes, opens, commits, pub_g, pub_c, damaged, dead,
+                   ident, swaps, quiet, bad_lost, bad_damaged>>
 
 Rejoin(d) ==
-    /\ d \in faulted /\ faulted' = faulted \ {d}
+    /\ d \in faulted \ dead /\ faulted' = faulted \ {d}
     /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, phase, s_roster,
                    s_next, s_auth, s_tree, s_gen, s_c, s_fc, added, adds,
-                   removes, opens, commits, pub_g, pub_c, damaged, faults, ident, swaps,
+                   removes, opens, commits, pub_g, pub_c, damaged, faults, dead, ident, swaps,
                    quiet, bad_lost, bad_damaged>>
 
 \* A blank disk in d's slot: d's uberblocks and identity are gone.
@@ -546,7 +601,7 @@ Swap(d) ==
     /\ ident' = [ident EXCEPT ![d] = FALSE] /\ swaps' = swaps + 1
     /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_next,
                    s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes,
-                   opens, commits, pub_g, pub_c, damaged, faulted, faults,
+                   opens, commits, pub_g, pub_c, damaged, faulted, faults, dead,
                    quiet, bad_lost, bad_damaged>>
 
 Next ==
@@ -556,7 +611,7 @@ Next ==
                       \/ WriteCommit(d) \/ Fault(d) \/ Rejoin(d)
                       \/ Swap(d)
     \/ Crash
-    \/ \E X \in Rosters : PlainOpen(X)
+    \/ \E X \in Rosters : PlainOpen(X) \/ DeadOpen(X)
     \/ \E H \in SUBSET (Dev \ faulted) : H # {} /\ ScanOpen(H)
     \/ CheckClaim \/ BeginCommit \/ CheckCRes \/ CheckCFin
 
@@ -567,7 +622,7 @@ TypeOK ==
     /\ ring \in [Dev -> [1..MaxGen -> 0..MaxC]]
     /\ croster \in [1..MaxC -> SUBSET Dev]
     /\ phase \in Phase /\ s_roster \in SUBSET Dev /\ s_roster # {}
-    /\ faulted \subseteq Dev
+    /\ faulted \subseteq Dev /\ dead \subseteq faulted
     /\ ident \in [Dev -> BOOLEAN]
 
 \* No mount loses the last acknowledged final or claim: not below its gen,
@@ -606,5 +661,18 @@ PickNotStuckUnknown ==
 ScanAnswersCurrent ==
     (phase = "Down" /\ faulted = {} /\ swaps = 0 /\ quiet) =>
         \A S \in SUBSET (Dev \ s_roster) : Answer(s_roster \cup S) # {}
+
+\* (ap): every device read but the dead, every disk swapped in among them
+\* declared dead too: the scan answers. A remove of a dead device that
+\* crashed mid-change included (OwnRoster).
+DeadNotStuck ==
+    (/\ phase = "Down" /\ faulted \subseteq dead
+     /\ \A d \in (Old \cup added) \ dead : ident[d])
+        => Answer(Dev \ dead) # {}
+
+\* Reachability witness, expected VIOLATED (roster_dead_reach.cfg): a dead
+\* device's remove commits.
+DeadNeverRemoved ==
+    ~(dead # {} /\ phase = "Idle" /\ dead \cap s_roster = {})
 
 =============================================================================
