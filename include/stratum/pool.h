@@ -537,13 +537,15 @@ STM_MUST_USE
 stm_status stm_pool_rejoin_device_locked(stm_pool *p, uint16_t device_id);
 
 /* The dead open's (stm_sync_open_dead) transitions. Declare: any live
- * state -> FAULTED (an evacuation in flight abandoned) in memory alone:
- * the roster this pool encodes and hashes (every claim and commit) shows
- * `recorded`, the slot's state in the roster the open read (a missing
- * slot is handed in FAULTED whatever that roster says), until a remove
- * records it REMOVED, and the slot refuses begin_evacuation and rejoin
- * (STM_EINVAL); STM_OK on a slot already declared; STM_EINVAL on a
- * REMOVED one or a `recorded` REMOVED or UNSET. Remove: FAULTED ->
+ * state -> FAULTED in memory alone (an evacuation in flight is abandoned
+ * only once the slot is removed): the roster this pool encodes and hashes
+ * (every claim and commit) shows `recorded`, the slot's state in the
+ * roster the open read (a missing slot is handed in FAULTED whatever that
+ * roster says), until a remove records it REMOVED, and the slot refuses
+ * begin_evacuation and rejoin (STM_EINVAL); STM_OK on a slot already
+ * declared with the same `recorded`; STM_EINVAL on one declared with
+ * another, on a REMOVED slot, or a `recorded` REMOVED or out of range
+ * (UNSET is a state a roster may record). Remove: FAULTED ->
  * REMOVED, allowed beside an EVACUATING slot, which counts as leaving:
  * STM_EINVAL unless the slots neither REMOVED nor EVACUATING left keep
  * redundancy_floor. Both: STM_ENOTSUPPORTED for device 0, STM_EROFS on a
@@ -555,6 +557,14 @@ stm_status stm_pool_declare_dead_locked(stm_pool *p, uint16_t device_id,
 STM_MUST_USE
 stm_status stm_pool_remove_dead_locked(stm_pool *p, uint16_t device_id,
                                        size_t redundancy_floor);
+
+/* A dead open that failed after it declared or removed a slot leaves this
+ * handle's roster ahead of the disks: spent, every later sync open on the
+ * handle refuses STM_EBUSY (close the pool and open it again). Spend marks
+ * the handle when a slot is still declared, or always with `removed`.
+ * Both take the pool lock. */
+void stm_pool_spend(stm_pool *p, bool removed);
+bool stm_pool_spent(const stm_pool *p);
 
 /* ========================================================================= */
 /* P5-8: replace-in-flight claim (R22 P3-3 / P3-4 closeout).                  */

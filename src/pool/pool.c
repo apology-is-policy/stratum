@@ -71,6 +71,9 @@ struct stm_pool {
      * landed comes back as itself (review round 2 R2-F1). */
     uint64_t         declared;
     uint8_t          declared_state[STM_POOL_DEVICES_MAX];
+    /* A dead open that failed once it declared or removed a slot left
+     * this roster ahead of the disks (stm_pool_spend). */
+    bool             spent;
 };
 
 /* ========================================================================= */
@@ -909,9 +912,11 @@ stm_status stm_pool_declare_dead_locked(stm_pool *p, uint16_t device_id,
     if (device_id == 0) return STM_ENOTSUPPORTED;
     stm_pool_device *slot = &p->devices[device_id];
     if (slot->state == STM_DEV_STATE_REMOVED) return STM_EINVAL;
-    if (recorded == STM_DEV_STATE_REMOVED || recorded == STM_DEV_STATE_UNSET)
+    if (recorded == STM_DEV_STATE_REMOVED || !state_in_range(recorded))
         return STM_EINVAL;
-    if (slot_declared(p, device_id)) return STM_OK;
+    if (slot_declared(p, device_id))
+        return p->declared_state[device_id] == (uint8_t)recorded ? STM_OK
+                                                                 : STM_EINVAL;
     p->declared_state[device_id] = (uint8_t)recorded;
     p->declared |= UINT64_C(1) << device_id;
     slot->state = STM_DEV_STATE_FAULTED;
@@ -945,6 +950,24 @@ stm_status stm_pool_remove_dead_locked(stm_pool *p, uint16_t device_id,
     slot->bdev  = NULL;
     pool_rehash(p);
     return STM_OK;
+}
+
+void stm_pool_spend(stm_pool *p, bool removed)
+{
+    if (!p) return;
+    stm_rwlock_wrlock(&p->lock);
+    if (removed || p->declared != 0) p->spent = true;
+    stm_rwlock_unlock(&p->lock);
+}
+
+bool stm_pool_spent(const stm_pool *p)
+{
+    if (!p) return false;
+    stm_pool *mp = (stm_pool *)p;
+    stm_rwlock_rdlock(&mp->lock);
+    bool v = mp->spent;
+    stm_rwlock_unlock(&mp->lock);
+    return v;
 }
 
 stm_status stm_pool_fail_device(stm_pool *p, uint16_t device_id)

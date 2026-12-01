@@ -3702,6 +3702,9 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     if (stm_pool_device_count(p) == 0) return STM_EINVAL;
     /* P4-4a/P4-4b: key source is mandatory, exactly one. */
     if ((!wk && !janus) || (wk && janus)) return STM_EINVAL;
+    /* Its roster ahead of the disks, the handle reads as corrupt
+     * (review round 3 R3-F4): a caller error, refused as one. */
+    if (stm_pool_spent(p)) return STM_EBUSY;
     if (dead) {
         size_t nd = stm_pool_device_count(p);
         if (nd < 64u && (dead >> nd) != 0) return STM_EINVAL;
@@ -4495,7 +4498,10 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
     stm_sync *s = NULL;
     stm_status st = sync_open_impl(p, a, wk, janus, corvus, dead,
                                    redundancy_floor, why, &s);
-    if (st != STM_OK) return st;
+    if (st != STM_OK) {
+        stm_pool_spend(p, false);
+        return st;
+    }
     /* One slot per roster change (vote 164); nothing else in between
      * (roster.tla DeadPending). */
     for (uint16_t i = 1; i < 64u; i++) {
@@ -4504,6 +4510,7 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
         if (st == STM_OK) st = stm_sync_commit(s);
         if (st != STM_OK) {
             stm_sync_close(s);
+            stm_pool_spend(p, true);
             return st;
         }
     }

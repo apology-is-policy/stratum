@@ -9905,6 +9905,93 @@ STM_TEST(sync_multi_a_cut_dead_claim_leaves_the_declared_disk_itself) {
     }
 }
 
+/* A dead open that fails once it declared a slot, or removed one, leaves
+ * the pool handle's roster ahead of the disks; reused, the handle answered
+ * a plain open with STM_ECORRUPT, a caller error read as corruption
+ * (review round 3 R3-F4, probe R3-PA). Every later open on the handle
+ * refuses STM_EBUSY, writing nothing. Three devices, slot 2 missing: (a)
+ * the claim at 5 cut on device 1; (b) the removal's reservation and final
+ * at 6 and 7 cut on device 1. Controls, one variable away: a fresh handle
+ * over the same disks opens; and a dead open refused before it declares
+ * (a replace in flight) leaves the handle usable once the claim clears. */
+STM_TEST(sync_multi_a_handle_reused_after_a_failed_dead_open_is_refused) {
+    for (int leg = 0; leg < 2; leg++) {
+        char tag[32];
+        snprintf(tag, sizeof tag, "spent%d", leg);
+        stm_bdev *b[3] = {0};
+        level_fixture(tag, 3, b);
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = NULL;
+        stm_pool_open_opts o;
+        optsn(&o, b, 3);
+        o.devices[2].bdev = NULL;
+        o.devices[2].state = STM_DEV_STATE_FAULTED;
+        gens_obs_ctx gc = { leg ? 6u : 5u, leg ? 7u : 5u, b[1] };
+        stm_bdev_io_observer go = { gens_obs, &gc };
+        stm_bdev_set_io_observer_for_test(b[1], &go);
+        reopen_pool(&o, &p, &a);
+        stm_status st = stm_sync_open_dead(p, a, make_wk(), NULL, NULL,
+                                           UINT64_C(1) << 2, 1, NULL, &s);
+        stm_bdev_set_io_observer_for_test(b[1], NULL);
+        stm_test_info("[%s] dead open {2}: %d; slot 2 state %d", tag,
+                      (int)st, (int)stm_pool_device_info(p, 2)->state);
+        STM_ASSERT(st != STM_OK);
+        STM_ASSERT(s == NULL);
+        STM_ASSERT_EQ((int)stm_pool_device_info(p, 2)->state,
+                      leg ? (int)STM_DEV_STATE_REMOVED
+                          : (int)STM_DEV_STATE_FAULTED);
+        uint64_t w0 = v5_writes(2, b);
+        st = stm_sync_open_ex(p, a, make_wk(), NULL, NULL, NULL, &s);
+        stm_test_info("[%s] handle reused: plain open %d", tag, (int)st);
+        STM_ASSERT_ERR(st, STM_EBUSY);
+        STM_ASSERT_ERR(stm_sync_open_dead(p, a, make_wk(), NULL, NULL,
+                                          UINT64_C(1) << 2, 1, NULL, &s),
+                       STM_EBUSY);
+        STM_ASSERT(s == NULL);
+        STM_ASSERT_EQ(v5_writes(2, b) - w0, 0u);
+        drop_alloc(&a);
+        drop_pool(&p);
+        optsn(&o, b, 3);
+        o.devices[2].bdev = NULL;
+        o.devices[2].state = STM_DEV_STATE_FAULTED;
+        reopen_pool(&o, &p, &a);
+        st = stm_sync_open_dead(p, a, make_wk(), NULL, NULL,
+                                UINT64_C(1) << 2, 1, NULL, &s);
+        stm_test_info("[%s] fresh handle: dead open {2}: %d", tag, (int)st);
+        STM_ASSERT_OK(st);
+        STM_ASSERT_EQ((int)stm_pool_device_info(p, 2)->state,
+                      (int)STM_DEV_STATE_REMOVED);
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        v5_close(3, b);
+    }
+    stm_bdev *b[3] = {0};
+    level_fixture("spentctl", 3, b);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = NULL;
+    stm_pool_open_opts o;
+    optsn(&o, b, 3);
+    o.devices[2].bdev = NULL;
+    o.devices[2].state = STM_DEV_STATE_FAULTED;
+    reopen_pool(&o, &p, &a);
+    STM_ASSERT_OK(stm_pool_set_replace_claim(p, 1));
+    STM_ASSERT_ERR(stm_sync_open_dead(p, a, make_wk(), NULL, NULL,
+                                      UINT64_C(1) << 2, 1, NULL, &s),
+                   STM_EBUSY);
+    STM_ASSERT_OK(stm_pool_clear_replace_claim(p, 1));
+    STM_ASSERT_OK(stm_sync_open_dead(p, a, make_wk(), NULL, NULL,
+                                     UINT64_C(1) << 2, 1, NULL, &s));
+    STM_ASSERT_EQ((int)stm_pool_device_info(p, 2)->state,
+                  (int)STM_DEV_STATE_REMOVED);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    v5_close(3, b);
+}
+
 /* A replace in flight on the pool handle holds a claim the dead open
  * cannot see past: declaring the replace's new slot would tear its
  * partial state down, and removing its old (evacuating) slot strands the

@@ -1879,6 +1879,10 @@ STM_TEST(pool_dead_slots_declared_and_removed_beside_an_evacuation) {
     uint64_t h0 = stm_pool_roster_hash(p);
     STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 2, STM_DEV_STATE_ONLINE));
     STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 2, STM_DEV_STATE_ONLINE));
+    /* A second declaration naming another recorded state is refused, and
+     * the first one stands (review round 3 R3-F4). */
+    STM_ASSERT_ERR(stm_pool_declare_dead_locked(p, 2, STM_DEV_STATE_DEGRADED),
+                   STM_EINVAL);
     STM_ASSERT_EQ((int)stm_pool_device_info(p, 2)->state,
                   (int)STM_DEV_STATE_FAULTED);
     /* The declaration is in memory alone: the roster a commit records,
@@ -1916,9 +1920,44 @@ STM_TEST(pool_dead_slots_declared_and_removed_beside_an_evacuation) {
     STM_ASSERT_EQ((int)decd[1].state, (int)STM_DEV_STATE_REMOVED);
     stm_pool_unlock_exclusive(p);
 
+    /* A slot already FAULTED, and one a roster records UNSET, are
+     * declared too, each recorded as it was (review round 3 R3-F3). */
+    stm_bdev *de[2];
+    for (int i = 0; i < 2; i++) {
+        char tag[32];
+        snprintf(tag, sizeof tag, "dead_beside_evac_e%d", i);
+        de[i] = open_companion_device(tag);
+        stm_pool_device add = {
+            .uuid = { 0xdeb0ULL + (uint64_t)i, 0xd1d1ULL },
+            .role = STM_DEV_ROLE_DATA, .class_ = STM_DEV_CLASS_SSD,
+            .state = STM_DEV_STATE_ONLINE, .bdev = de[i],
+        };
+        STM_ASSERT_OK(stm_pool_add_device(p, &add));
+    }
+    stm_pool_lock_exclusive(p);
+    STM_ASSERT_OK(stm_pool_fail_device_locked(p, 4));
+    uint64_t h4 = stm_pool_roster_hash(p);
+    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 4, STM_DEV_STATE_FAULTED));
+    STM_ASSERT_EQ(stm_pool_roster_hash(p), h4);
+    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 5, STM_DEV_STATE_UNSET));
+    STM_ASSERT_EQ((int)stm_pool_device_info(p, 5)->state,
+                  (int)STM_DEV_STATE_FAULTED);
+    stm_pool_roster_encode(p, enc);
+    STM_ASSERT_OK(stm_pool_roster_decode(enc, (uint16_t)stm_pool_device_count(p),
+                                         decd));
+    STM_ASSERT_EQ((int)decd[4].state, (int)STM_DEV_STATE_FAULTED);
+    STM_ASSERT_EQ((int)decd[5].state, (int)STM_DEV_STATE_UNSET);
+    STM_ASSERT_OK(stm_pool_remove_dead_locked(p, 5, 0));
+    stm_pool_roster_encode(p, enc);
+    STM_ASSERT_OK(stm_pool_roster_decode(enc, (uint16_t)stm_pool_device_count(p),
+                                         decd));
+    STM_ASSERT_EQ((int)decd[5].state, (int)STM_DEV_STATE_REMOVED);
+    stm_pool_unlock_exclusive(p);
+
     stm_pool_close(p);
     stm_bdev_close(d);
     for (int i = 0; i < 3; i++) stm_bdev_close(dd[i]);
+    for (int i = 0; i < 2; i++) stm_bdev_close(de[i]);
     unlink(g_tmp_path);
 }
 

@@ -475,7 +475,19 @@ it; its declaration was durable at the claim's acknowledgement, which
 also kept a declared device from coming back after a crash. Both now
 follow the code's fix (the pool encodes a declared slot's recorded state
 until its removal, `stm_pool_declare_dead_locked`), and `dead` is a
-history of acknowledged declarations. A gen above VQG leans on
+history of acknowledged declarations. Review round 3 found that history
+too broad twice over: `MaxDead` bounded every declaration ever
+acknowledged, so a declared device back as itself and then another lost,
+the case round 2's fix was made for, was out of reach (R3-F2); and
+`DeadNotStuck` asked an answer once a declared device that came back was
+lost again, where the model gives a cut claim and a cut reservation at
+one gen two contents and the code's, built from one tree and roster, are
+one (R3-F1). `back` holds the dead devices that came back since their
+last acknowledged declaration: `MaxDead` bounds `dead \ back` with the
+new declaration, `DeadNotStuck` treats a device in `back` as an ordinary
+fault, and `roster_dead_back.cfg` (three devices, two faults, two
+removes) reaches the case, `roster_dead_back_reach.cfg` its witness
+(`DeadBackUnreached`, which must fail). A gen above VQG leans on
 unknown votes that may so come back, so the dead open first makes it
 visible (`DeadLevels`: `LevelAs`, `WriteLevel`, `CheckLevel`), writing
 the content it took at its gen to its roster's devices until a quorum
@@ -514,9 +526,11 @@ Invariants:
   content at the newest gen that could have been acknowledged, and no
   device past that gen and the next: the pick answers
   (`a_blank_disk_swapped_in_is_missing` mounts it read-only).
-- `DeadNotStuck` (vote 163 Q1) -- every device but the dead read, every
-  faulted device dead, every live device holding its identity: the scan
-  answers, a dead device's remove that crashed mid-change included.
+- `DeadNotStuck` (vote 163 Q1) -- every faulted device dead and not
+  back since its declaration, every live device holding its identity:
+  the scan over every device it can read answers (a declared device that
+  came back is read), a dead device's remove that crashed mid-change
+  included.
 - `ScanAnswersCurrent` -- after a crash with no write in flight and no
   disk swapped, handed every device of the session's roster and any
   others, the scan answers (OPEN-BUGS (as)).

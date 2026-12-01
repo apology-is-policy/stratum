@@ -343,6 +343,8 @@ stm_status stm_sync_open(stm_pool *p, stm_alloc *a,
  * the canonical uberblock records another state (stm_sync_scan_roster's
  * answer does): the pool is that roster still, the slot an unknown vote,
  * and the open read-only (OPEN-BUGS (an)); stm_sync_open_dead removes it.
+ * STM_EBUSY, writing nothing, on a handle a failed stm_sync_open_dead
+ * spent (stm_pool_spend): close the pool and open it again.
  */
 struct stm_sb_scan_refusal;
 STM_MUST_USE
@@ -375,14 +377,16 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
  * come back, and a claim written straight above, cut on one device, left
  * that device two gens past every gen a quorum held once a vote it leaned
  * on read again, and every open refused. An EVACUATING slot may be
- * declared (its evacuation abandoned), and a dead slot's removal goes on
+ * declared (its evacuation abandoned once it is removed: a refusal before
+ * that leaves it EVACUATING on disk), and a dead slot's removal goes on
  * beside another slot's evacuation, which counts as leaving against the
  * floor. The declaration lives in the session's memory alone: the claim
  * and every commit before a slot's removal record the roster as read, so
  * until the removal's commit records the slot REMOVED, a dead open that
  * fails or crashes leaves nothing durable of it and the disk may come
  * back as itself. Once REMOVED, a disk declared dead comes back only as a
- * new device (stm_sync_add_device).
+ * new device (stm_pool_add_device and a commit, or
+ * stm_sync_replace_device_online).
  *
  * Returns as stm_sync_open_ex, and:
  *   STM_EINVAL         dead == 0; a bit past the roster; a slot REMOVED;
@@ -397,7 +401,8 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
  *                      read-only.
  *   STM_EBUSY          a replace in flight on this pool handle (any slot
  *                      claimed): resume it, or close the pool and open
- *                      it again. Before any write.
+ *                      it again; or a handle an earlier refusal spent.
+ *                      Before any write.
  *   STM_EQUORUM        the devices left cannot reach a quorum of the
  *                      roster with the dead slots in it (the leveling,
  *                      the claim), or of the roster without one (its
@@ -408,7 +413,8 @@ stm_status stm_sync_open_ex(stm_pool *p, stm_alloc *a,
  *   slots still missing that are not yet REMOVED.
  * On any refusal after the pick the pool's dead slots may be FAULTED in
  * memory, and one whose removal failed after the pool took it out
- * REMOVED: close the pool.
+ * REMOVED: the handle is then spent (stm_pool_spend), and every later
+ * open on it refuses STM_EBUSY. Close the pool.
  */
 STM_MUST_USE
 stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
