@@ -220,14 +220,17 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  *     device (a FAULTED one, which stm_pool_open admits) and a device
  *     there was opened writable: such a pool opens read-only only;
  *   - refuses STM_EIO, writing nothing, when a device not REMOVED holds
- *     no uberblock (a pool whose first commit failed short of it) and is
- *     FAULTED, and a device there was opened writable;
+ *     no uberblock and is FAULTED (a blank disk handed in for a slot the
+ *     roster records FAULTED), and a device there was opened writable;
  *   - writes a claim at authoritative_gen + 1 to every device not REMOVED
- *     or FAULTED, per the MountGenBump invariant (sync.tla). With quorum,
- *     and every device that held no uberblock among those that took it
- *     (a device no scan can place until it holds one: specs/roster.tla's
- *     Init), auth_gen becomes the claim's gen and current_gen the
- *     claim's + 2.
+ *     or FAULTED, per the MountGenBump invariant (sync.tla). A device
+ *     holding no uberblock (a pool whose first commit failed short of it;
+ *     no scan can place it until it holds one: specs/roster.tla's Init) is
+ *     written first, and one that fails stops the claim before any other
+ *     device takes it: the open refuses with its error (STM_EIO) or
+ *     STM_EQUORUM, and what any scan answers is unchanged. With quorum,
+ *     and every such device, auth_gen becomes the claim's gen and
+ *     current_gen the claim's + 2.
  *     When fewer than quorum took it, no device failed other than
  *     read-only and one answered read-only, the pool opens read-only with
  *     auth_gen unchanged (every mutating call then answers STM_EROFS).
@@ -398,9 +401,11 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
  * against the roster last acknowledged (the open's claim, each final).
  * More than one slot added, removed or given another device: STM_EBUSY,
  * nothing written. An added device FAULTED or without a bdev: STM_EIO,
- * nothing written. Writable devices short of the old roster's quorum or
- * the new one's: STM_EQUORUM, nothing written (a pool short of its quorum
- * takes no roster change; rejoin the device). The reservation carries the roster acknowledged, to
+ * nothing written. Writable devices (a bdev, not FAULTED, not opened
+ * read-only) short of the old roster's quorum or the new one's:
+ * STM_EQUORUM, nothing written (a pool short of its quorum takes no
+ * roster change; rejoin the device). The reservation carries the roster
+ * acknowledged, to
  * its devices (the device a remove takes out among them) at its quorum;
  * the final carries the new roster, an add's to the added device first
  * (no further if that fails), a remove's to the staying devices and to
@@ -425,9 +430,14 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
  * place a device with no uberblock). There is no pre-flush state to
  * preserve on rollback. Its retry after a failed write rebuilds that
  * final but waits as a reservation's does: the same refusals, and a
- * retry under changed slots wedges.
+ * retry under changed slots wedges. A retry whose final differs from the
+ * one tried (the caller changed anything between the attempts) wedges
+ * before writing an uberblock: the failed final may sit on a quorum
+ * beside a member no scan can place, and a second content at gen 1 could
+ * leave a pool every open refuses. Reopen: the open answers the final
+ * tried, and its claim reaches the rest.
  *
- * A retry rebuilds its final (1-phase or 2-phase). When the caller
+ * A 2-phase commit's retry rebuilds its final. When the caller
  * changed anything between the attempts, the final's gen can hold two
  * contents, the failed attempt's on the devices the retry missed; an
  * open that cannot read a device holding the acknowledged final may

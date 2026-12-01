@@ -153,7 +153,7 @@ implementation.
 | Spec | Code | Notes |
 |---|---|---|
 | `Pick(Y, H)` (quorum.tla's ring read over roster Y) | `sync_pick_canonical` (`src/sync/sync.c`) | The model's possible-group rule (`RingOK`) is the code's. |
-| `Init` (every device holds gen 1) | `stm_sync_commit` (a fresh pool's first commit: `write_ub_to_all_devices` needs every live slot; `sync_fresh_short` refuses first); `stm_sync_open_ex` (the claim needs every slot the pick read blank, `out_blank`; a FAULTED one refuses STM_EIO first) | A device holding no uberblock carries no uuid: no scan can place it (review rounds 1 and 2). |
+| `Init` (every device holds gen 1) | `stm_sync_commit` (a fresh pool's first commit: `write_ub_to_all_devices` needs every live slot; `sync_fresh_short` refuses first); `stm_sync_open_ex` (the claim needs every slot the pick read blank, `out_blank`, and `write_ub_to_all_devices` writes those first, a miss stopping the claim; a FAULTED one refuses STM_EIO first); a fresh retry whose final differs from the one tried wedges | A device holding no uberblock carries no uuid: no scan can place it (review rounds 1 and 2). |
 | `PreferOwn` | `sync_pick_canonical`'s `possible == 0` branch, pass 0; `sync_ub_picks_as` | "Own roster" = the same pool uuid, device count and slot uuids, the same slots REMOVED. |
 | `Answer(H)`, `NewestFirst` | `sync_scan_run`; `stm_sync_scan_roster` answers `ans[0]` | Accepted = the pick's uberblock picks as the roster tried. |
 | `TiePossible` | `sync_scan_run` (`sync_distinct` over `top` / `poss`) | No runtime witness: the poison refuses every tie reached first. |
