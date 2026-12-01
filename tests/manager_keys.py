@@ -693,7 +693,7 @@ def threads_waiting(pid):
     try:
         tids = sorted(os.listdir(f'/proc/{pid}/task'), key=int)
     except (OSError, ValueError):
-        return ''
+        return threads_waiting_macos(pid)
     for tid in tids:
         about = []
         for name, take in (('comm', lambda t: t.strip()),
@@ -710,6 +710,26 @@ def threads_waiting(pid):
         if about:
             said.append(' '.join(about))
     return '; '.join(said)
+
+
+def threads_waiting_macos(pid):
+    """DIAGNOSTIC (OPEN-BUGS (bd)): macOS has no /proc; `sample` says where each thread waits."""
+    if sys.platform != 'darwin':
+        return ''
+    out = f'/tmp/sample-{pid}.txt'
+    try:
+        subprocess.run(['sample', str(pid), '1', '-mayDie', '-file', out],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        text = open(out).read()
+    except (OSError, subprocess.SubprocessError) as e:
+        return f'sample failed: {e}'
+    graph = text.split('Call graph:', 1)[-1].split('Total number in stack', 1)[0]
+    lines = [l.rstrip() for l in graph.splitlines() if l.strip()]
+    print('DIAG-SAMPLE-BEGIN', flush=True)
+    for l in lines[:400]:
+        print('DIAG ' + l[:240], flush=True)
+    print('DIAG-SAMPLE-END', flush=True)
+    return f'sampled ({len(lines)} call-graph lines, printed as DIAG)'
 
 
 def pty_facts(chunk=256):
