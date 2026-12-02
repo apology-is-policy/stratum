@@ -855,6 +855,20 @@ DeadNotStuck ==
      /\ \A d \in (Old \cup added) \ dead : ident[d])
         => Answer(Dev \ faulted) # {}
 
+\* (ay) F5: the code's open after a scan is a plain open over the answered
+\* roster's handles, which reruns the scan's rule over them (PlainChecks,
+\* sync.h stm_sync_open_ex). Pick(X, _) reads only X's devices, so the
+\* re-check mounts what the scan answered or refuses; the model's ScanOpen
+\* mounts the answer directly, a superset for every safety invariant. What
+\* the re-check could add is a refusal: with every readable device handed
+\* in, it passes, so a scan's answer can always be opened.
+ScanOpenRechecks ==
+    phase = "Down" =>
+      \A t \in Answer(Dev \ faulted) :
+        LET X  == t[1]
+            H2 == X \cap ScanH(Dev \ faulted)
+        IN  Accepts(X, H2) /\ <<X, t[2], t[3]>> \in Answer(H2)
+
 \* (bh): a dead open's leveling and claim can reach a quorum of its roster
 \* whenever every device of it it did not declare is read and placed: its
 \* write targets are its roster less the declared and the FAULTED.
