@@ -83,6 +83,9 @@ stm_status stm_aead_decrypt(stm_aead_mode mode,
     size_t taglen = stm_aead_tag_len(mode);
     if (taglen == 0) return STM_EINVAL;
     if (ct_and_tag_len > 0 && ct_and_tag_len < taglen) return STM_EINVAL;
+    /* As encrypt: a buffer for any plaintext there is, AD for any length. */
+    if (ct_and_tag_len > taglen && !pt) return STM_EINVAL;
+    if (ad_len > 0 && !ad) return STM_EINVAL;
 
     switch (mode) {
     case STM_AEAD_AEGIS256:

@@ -117,24 +117,43 @@ static int thread_count(void)
 #endif
 }
 
-static void *no_op(void *arg) { return arg; }
+static pthread_mutex_t g_warm = PTHREAD_MUTEX_INITIALIZER;
 
-/* The count before a test: a sanitizer runtime may start a thread of its
+static void *warm(void *arg)
+{
+    pthread_mutex_lock(&g_warm);
+    pthread_mutex_unlock(&g_warm);
+    return arg;
+}
+
+/* The count before a test. A sanitizer runtime may start a thread of its
  * own at a process's first pthread_create and keep it (ThreadSanitizer's
- * background thread), so one thread is made and joined first, and the
- * count is taken once a joined thread has left the process's list. */
+ * background thread), so one thread is made first and the process is
+ * counted while it is held alive; once joined, the baseline is that count
+ * less one, taken when the joined thread has left the process's list (a
+ * join returns before it does). -1 when the process cannot be counted. */
 static int threads_before(void)
 {
     pthread_t t;
-    if (pthread_create(&t, NULL, no_op, NULL) == 0) (void)pthread_join(t, NULL);
-    int last = thread_count();
-    for (int i = 0; i < 50 && last >= 0; i++) {
-        nap_ms(1);
-        int now = thread_count();
-        if (now == last) break;
-        last = now;
+    pthread_mutex_lock(&g_warm);
+    if (pthread_create(&t, NULL, warm, NULL) != 0) {
+        pthread_mutex_unlock(&g_warm);
+        return thread_count();
     }
-    return last;
+    int with = thread_count();
+    pthread_mutex_unlock(&g_warm);
+    (void)pthread_join(t, NULL);
+    if (with < 0) return -1;
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        int now = thread_count();
+        if (now < 0) return -1;
+        /* Past a second something else started a thread: count it in
+         * rather than fail every test for it. */
+        if (now <= with - 1 || ms_since(&t0) >= 1000.0) return now;
+        nap_ms(1);
+    }
 }
 
 /* How many threads the test left running once THREADS_GRACE_MS passed
@@ -143,10 +162,17 @@ static int threads_before(void)
 static int threads_left(int before)
 {
     if (before < 0) return 0;
-    for (long waited = 0; ; waited += 5) {
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
         int now = thread_count();
-        if (now < 0 || now <= before) return 0;
-        if (waited >= THREADS_GRACE_MS) return now - before;
+        if (now < 0) {
+            stm_test_info("the runner could not count this process's "
+                          "threads after the test: not checked");
+            return 0;
+        }
+        if (now <= before) return 0;
+        if (ms_since(&t0) >= (double)THREADS_GRACE_MS) return now - before;
         nap_ms(5);
     }
 }
@@ -179,6 +205,9 @@ int stm_test_run_isolated(const stm_test_entry *e)
         int threads = threads_before();
         unsigned before = atomic_load(&g_failures);
         fprintf(stderr, "RUN   %s\n", e->t_label);
+        if (threads < 0)
+            stm_test_info("the runner could not count this process's "
+                          "threads: threads left running are not checked");
         e->t_func();
         int left = threads_left(threads);
         if (left > 0)

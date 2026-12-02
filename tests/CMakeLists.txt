@@ -51,6 +51,18 @@ add_test(NAME tharness_canary_counts COMMAND tharness_canary)
 set_tests_properties(tharness_canary_counts PROPERTIES
     PASS_REGULAR_EXPRESSION "-- 1 passed, 5 failed" TIMEOUT 60
     ENVIRONMENT "STM_TEST_NOFORK=0")
+# And the in-process runner's (STM_TEST_NOFORK=1), with the cases one
+# process survives.
+add_executable(tharness_canary_inproc tharness_canary_inproc.c)
+target_link_libraries(tharness_canary_inproc PRIVATE stm_testlib stratum
+                                                     stm_warnings stm_sanitize stm_coverage)
+add_test(NAME tharness_canary_inproc_fails COMMAND tharness_canary_inproc)
+set_tests_properties(tharness_canary_inproc_fails PROPERTIES
+    WILL_FAIL TRUE TIMEOUT 60 ENVIRONMENT "STM_TEST_NOFORK=1")
+add_test(NAME tharness_canary_inproc_counts COMMAND tharness_canary_inproc)
+set_tests_properties(tharness_canary_inproc_counts PROPERTIES
+    PASS_REGULAR_EXPRESSION "-- 1 passed, 1 failed" TIMEOUT 60
+    ENVIRONMENT "STM_TEST_NOFORK=1")
 stm_add_test(test_hash       test_hash.c)
 stm_add_test(test_crypto     test_crypto.c)
 stm_add_test(test_hybrid     test_hybrid.c)
