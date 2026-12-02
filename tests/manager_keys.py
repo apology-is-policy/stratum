@@ -685,10 +685,50 @@ def proc_says(path):
     return got.stdout if got.returncode == 0 else None
 
 
+def manager_said(pid):
+    """The lines process `pid` wrote to $STM_MGR_DIAG: each way out of the manager names
+    itself there as it is taken, and its signal handler each signal it caught."""
+    try:
+        with open(os.environ['STM_MGR_DIAG'], errors='replace') as f:
+            return [line.rstrip('\n') for line in f if f' pid={pid} ' in line]
+    except (KeyError, OSError):
+        return []
+
+
 def threads_waiting(pid):
-    """Where each thread of a process waits, as Linux says it: its name, its state, the
-    system call it is in with that call's first three arguments, and the kernel's first
-    frames under it. Nothing where /proc does not say."""
+    """Where a manager still there waits, then what it wrote to $STM_MGR_DIAG. Each thread
+    as Linux says it: its name, its state, the system call it is in with that call's first
+    three arguments, and the kernel's first frames under it. Where /proc does not say, as on
+    macOS, a sample's call graph."""
+    said = [threads_in_proc(pid) or threads_sampled(pid)]
+    lines = manager_said(pid)
+    if lines:
+        said.append('it wrote: ' + ' | '.join(lines))
+    return '; '.join(s for s in said if s)
+
+
+def threads_sampled(pid):
+    """Each thread's stack, from macOS's `sample` over one second, as its call graph; nothing
+    where there is no `sample`."""
+    if sys.platform != 'darwin':
+        return ''
+    fd, out = tempfile.mkstemp(prefix='sample.', suffix='.txt')
+    os.close(fd)
+    try:
+        subprocess.run(['sample', str(pid), '1', '-mayDie', '-file', out],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        with open(out, errors='replace') as f:
+            text = f.read()
+    except (OSError, subprocess.SubprocessError) as e:
+        return f'sample failed: {e}'
+    finally:
+        os.unlink(out)
+    graph = text.split('Call graph:', 1)[-1].split('Total number in stack', 1)[0]
+    lines = [line.rstrip() for line in graph.splitlines() if line.strip()]
+    return 'its call graph:\n' + '\n'.join(line[:240] for line in lines[:400]) if lines else ''
+
+
+def threads_in_proc(pid):
     said = []
     try:
         tids = sorted(os.listdir(f'/proc/{pid}/task'), key=int)
@@ -792,6 +832,25 @@ def held_terminal_legs(stratum, vol, host, root):
     slow must not be taken for one. Standard output given as /dev/tty too, as a launcher may
     send the screen to the terminal by its alias: on macOS poll cannot watch that open."""
     stall = 10  # tui.rs HELD_AFTER, in seconds
+    # What a held manager's failure line will hold: where each thread of a stratum process
+    # that waits in a read waits, as this system can say it.
+    waiting = subprocess.Popen([stratum, 'mkfs', f'{root}/waits.stm', '--size', '256M', '--passphrase-stdin'],
+                               stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.0)
+        if waiting.poll() is not None:
+            raise Failure(f'a mkfs given no passphrase ended rc={waiting.returncode}: it proves nothing')
+        waits = threads_waiting(waiting.pid)
+    finally:
+        waiting.kill()
+        waiting.wait()
+    if sys.platform == 'darwin':
+        # The frame itself: 'read' alone is in every graph's "Thread_" and "main-thread".
+        record(re.search(r'\bread\b', waits) is not None, 'a process that waits in a read: its sample names the read',
+               f'a process that waits in a read: its sample says {waits[:2000]!r}')
+    else:
+        record(bool(waits), 'a process that waits in a read: /proc says where its threads wait',
+               'a process that waits in a read: /proc says nothing of its threads')
     held, steps = pty_facts()
     print(f'note: this system\'s pty holds {held} bytes with nothing read; refilled {len(steps)} times, room came '
           f'back after {steps[0]} to {steps[-1]} bytes read, {steps[len(steps) // 2]} in the middle', flush=True)
@@ -915,11 +974,21 @@ def held_terminal_legs(stratum, vol, host, root):
                 if ended:
                     cooked = termios.tcgetattr(term.fd)[3] & termios.ICANON
                     record(cooked, f'{how}: the terminal is out of raw mode', f'{how}: the terminal was left raw')
+                    # What a failure line here would say of its way out, said by a manager that
+                    # took the way wanted: the held end, and the signal its handler caught.
+                    said = manager_said(term.pid)
+                    record(any(f'HELD END code={want}' in line for line in said),
+                           f'{how}: it wrote that it took the held end', f'{how}: it wrote {said!r}, no held end')
+                    if asked_by:
+                        record(any(f'SIGNAL pid={term.pid} sig={int(asked_by)}' in line for line in said),
+                               f'{how}: its handler wrote the signal it caught',
+                               f'{how}: it wrote {said!r}, not the signal {int(asked_by)}')
                 else:
-                    # Read, it ends: the ordinary end, which says nothing of the held one.
+                    # Read, it ends: the ordinary end, which says nothing of the held one; what
+                    # it wrote names the way it took.
                     term.exited(30)
                     print(f'note: {how}: once its terminal was read the manager ended, rc={term.rc}; what a held '
-                          f'end leaves behind is not looked at', flush=True)
+                          f'end leaves behind is not looked at; it wrote {manager_said(term.pid)!r}', flush=True)
             else:
                 # Read, a little at a time: each write of the manager's is taken within a
                 # few seconds, though the frame takes longer than the stall to go out.
@@ -944,6 +1013,11 @@ def held_terminal_legs(stratum, vol, host, root):
                        f'{how}: the manager ended={ended} rc={term.rc} in {took:.0f} s, read 256 bytes each {pause:.2f} s')
                 if ended and term.rc == 0 and took < stall + 1:
                     raise Failure(f'{how}: its screen went out in {took:.1f} s, short of the stall: it proves nothing')
+                said = manager_said(term.pid)
+                record(any('MAIN EXIT (not held)' in line for line in said)
+                       and not any('HELD SET' in line for line in said),
+                       f'{how}: it wrote that it ended with no terminal held',
+                       f'{how}: it wrote {said!r}')
                 # Its last words can still be in the terminal: Linux ends a process with
                 # them unread, where macOS holds its end for them.
                 term.pump(1)
@@ -5790,6 +5864,8 @@ def main():
     root = tempfile.mkdtemp(prefix='stratum-keys.')
     # The landing screen keeps its recent volumes under HOME, which must not be the operator's.
     os.environ['HOME'] = root
+    # Every manager names its way out here, for a failure line to say which it took.
+    os.environ.setdefault('STM_MGR_DIAG', f'{root}/manager-diag.txt')
     try:
         screen_checks()
         helper_checks()

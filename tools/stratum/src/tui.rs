@@ -333,7 +333,95 @@ static ASKED_TO_STOP: AtomicBool = AtomicBool::new(false);
 /// The signal that asked first, for an end that has to read as that signal's own.
 static ASKED_BY: AtomicI32 = AtomicI32::new(0);
 
+/// `STM_MGR_DIAG`, where each way out of the manager names itself as it is taken. A held
+/// end that comes once in many runs leaves nothing else behind that says which way it took:
+/// a sample of a manager still there shows where it waits, not what ended it afterwards.
+/// Unset or empty, nothing is written. Opened without blocking: a FIFO with no reader or a
+/// full terminal given here costs its line, never an exit.
+static DIAG_PATH: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+
+/// The same file, opened once before the handlers go in, for the handler: write(2) is all a
+/// handler may call.
+static DIAG_FD: AtomicI32 = AtomicI32::new(-1);
+
+fn diag_path() -> Option<&'static std::ffi::OsString> {
+    DIAG_PATH.get_or_init(|| std::env::var_os("STM_MGR_DIAG").filter(|p| !p.is_empty())).as_ref()
+}
+
+/// One line to `STM_MGR_DIAG` when it is set: the time, the process and the state the exits
+/// read, then `what`. Written in one write to a file opened for appending, so lines of other
+/// threads and processes, the manager's daemons among them, do not interleave.
+pub(crate) fn mgr_diag(what: &str) {
+    use std::io::Write as _;
+    let Some(path) = diag_path() else { return };
+    let Ok(mut f) =
+        std::fs::OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(libc::O_NONBLOCK).open(path)
+    else {
+        return;
+    };
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let line = format!(
+        "{t:.3} pid={} asked_by={} to_stop={} leaving={} held={} lines_held={} {what}\n",
+        unsafe { libc::getpid() },
+        ASKED_BY.load(Ordering::Relaxed),
+        ASKED_TO_STOP.load(Ordering::Relaxed),
+        LEAVING.load(Ordering::Relaxed),
+        TERMINAL_HELD.load(Ordering::Relaxed),
+        LINES_HELD.load(Ordering::Relaxed)
+    );
+    let _ = f.write_all(line.as_bytes());
+}
+
+/// The handler's line, `SIGNAL pid=<pid> sig=<sig>`, put together in `out` without
+/// allocating; its length.
+fn signal_line(pid: libc::pid_t, sig: libc::c_int, out: &mut [u8; 64]) -> usize {
+    fn put(out: &mut [u8; 64], at: &mut usize, bytes: &[u8]) {
+        for &b in bytes {
+            if *at < out.len() {
+                out[*at] = b;
+                *at += 1;
+            }
+        }
+    }
+    fn put_num(out: &mut [u8; 64], at: &mut usize, n: i64) {
+        let mut digits = [0u8; 20];
+        let mut v = n.unsigned_abs();
+        let mut k = digits.len();
+        loop {
+            k -= 1;
+            digits[k] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        if n < 0 {
+            put(out, at, b"-");
+        }
+        put(out, at, &digits[k..]);
+    }
+    let mut at = 0;
+    put(out, &mut at, b"SIGNAL pid=");
+    put_num(out, &mut at, pid as i64);
+    put(out, &mut at, b" sig=");
+    put_num(out, &mut at, sig as i64);
+    put(out, &mut at, b"\n");
+    at
+}
+
 extern "C" fn ask_to_stop(sig: libc::c_int) {
+    let fd = DIAG_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        // The code this interrupts may be about to read errno, which a failed write would set.
+        let errno = unsafe { *crate::passphrase::errno_location() };
+        let mut line = [0u8; 64];
+        let n = signal_line(unsafe { libc::getpid() }, sig, &mut line);
+        unsafe { libc::write(fd, line.as_ptr().cast(), n) };
+        unsafe { *crate::passphrase::errno_location() = errno };
+    }
     let _ = ASKED_BY.compare_exchange(0, sig, Ordering::Relaxed, Ordering::Relaxed);
     ASKED_TO_STOP.store(true, Ordering::Relaxed);
 }
@@ -377,6 +465,22 @@ fn asked_by(noted: libc::c_int) -> libc::c_int {
 /// someone has chosen to ignore, as nohup and a
 /// shell's `&` do, stays ignored.
 pub fn stop_on_signals() {
+    if DIAG_FD.load(Ordering::Relaxed) < 0 {
+        if let Some(path) = diag_path() {
+            use std::os::unix::ffi::OsStrExt as _;
+            if let Ok(c) = std::ffi::CString::new(path.as_bytes()) {
+                let fd = unsafe {
+                    libc::open(
+                        c.as_ptr(),
+                        libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                        0o600,
+                    )
+                };
+                DIAG_FD.store(fd, Ordering::Relaxed);
+            }
+        }
+    }
+    mgr_diag("SIGNALS SET");
     let handler = ask_to_stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
     unsafe {
         libc::signal(libc::SIGTERM, handler);
@@ -413,6 +517,10 @@ fn exit_when_terminal_goes(ttys: Vec<i32>, copy: Option<std::os::fd::OwnedFd>, s
         // Every one of them: a read-only descriptor answers the write with EBADF, which
         // says nothing, so on macOS it could not see the terminal go.
         if ttys.iter().copied().chain(own).any(terminal_gone) {
+            if diag_path().is_some() {
+                let said: Vec<String> = ttys.iter().copied().chain(own).map(diag_terminal).collect();
+                mgr_diag(&format!("WATCHER EXIT 129: {}", said.join("; ")));
+            }
             if let Some(dir) = &session_dir {
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -448,6 +556,28 @@ fn terminal_gone(tty: i32) -> bool {
     let mut attrs: libc::termios = unsafe { std::mem::zeroed() };
     let no_attrs = unsafe { libc::tcgetattr(tty, &mut attrs) } != 0;
     no_attrs || empty_write_fails(tty)
+}
+
+/// What the watcher's test reads of `tty`, for the line its exit writes: tcgetattr's answer,
+/// the empty write's on macOS alone (as `empty_write_fails`), and who has the terminal.
+fn diag_terminal(tty: i32) -> String {
+    let mut attrs: libc::termios = unsafe { std::mem::zeroed() };
+    let got = unsafe { libc::tcgetattr(tty, &mut attrs) };
+    let got_err = if got != 0 { io::Error::last_os_error().raw_os_error().unwrap_or(0) } else { 0 };
+    let empty = if cfg!(target_os = "macos") {
+        let nothing = 0u8;
+        let n = unsafe { libc::write(tty, (&nothing as *const u8).cast(), 0) };
+        let e = if n < 0 { io::Error::last_os_error().raw_os_error().unwrap_or(0) } else { 0 };
+        format!("{n}/{e}")
+    } else {
+        "not asked".to_string()
+    };
+    format!(
+        "fd{tty}: tcgetattr={got}/{got_err} write0={empty} tcgetpgrp={} pgrp={} tostop={}",
+        unsafe { libc::tcgetpgrp(tty) },
+        unsafe { libc::getpgrp() },
+        (attrs.c_lflag & libc::TOSTOP) != 0
+    )
 }
 
 /// macOS answers tcgetattr on a terminal that has gone, and fails an empty write there.
@@ -577,7 +707,9 @@ pub(crate) fn end_if_terminal_held() {
             }
         }
     }
-    unsafe { libc::_exit(held_end_code(asked_by(ASKED_BY.load(Ordering::Relaxed)))) }
+    let code = held_end_code(asked_by(ASKED_BY.load(Ordering::Relaxed)));
+    mgr_diag(&format!("HELD END code={code}"));
+    unsafe { libc::_exit(code) }
 }
 
 /// The opens of its own that gave their terminal up: the screen's, and the lines' where
@@ -771,6 +903,10 @@ impl io::Write for OwnOutput {
             // moment between its handler's or sigwait's taking it and its being noted.
             let asked = (self.to_be_left)();
             if self.waited >= self.held_after {
+                mgr_diag(&format!(
+                    "HELD SET fd={} refused={} paused={} waited={:?}",
+                    self.fd, self.refused, self.paused, self.waited
+                ));
                 self.held.store(true, Ordering::Relaxed);
                 continue;
             }
@@ -1762,6 +1898,7 @@ fn run_ui(
     // From here a terminal that takes nothing is waited for as after a stop asked: no longer
     // than HELD_AFTER.
     LEAVING.store(true, Ordering::Relaxed);
+    mgr_diag("RUN_UI LEAVING");
     // The mode put back only in front: behind, the shell has the terminal, and a set from
     // there would stop until `fg`. A stop that comes meanwhile lands once the handlers have gone.
     let prev = hold_job_signals();
@@ -1771,7 +1908,9 @@ fn run_ui(
     } else {
         leave_screen_behind(terminal.backend_mut());
     }
+    mgr_diag(&format!("RUN_UI SCREEN LEFT front={front}"));
     put_back(job_control_caught);
+    mgr_diag("RUN_UI PUT BACK");
     unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &prev, std::ptr::null_mut()) };
     if front && terminal.show_cursor().is_ok() {
         drop(std::mem::ManuallyDrop::into_inner(terminal));
@@ -5958,6 +6097,19 @@ fn read_panel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The handler's line, built without an allocation: the pid and the signal in full, a
+    /// pid as long as any system gives, a number that is not one a system gives as well.
+    #[test]
+    fn the_signal_handler_line() {
+        let mut out = [0u8; 64];
+        let n = signal_line(4242, libc::SIGTERM, &mut out);
+        assert_eq!(&out[..n], format!("SIGNAL pid=4242 sig={}\n", libc::SIGTERM).as_bytes());
+        let n = signal_line(i32::MAX, 0, &mut out);
+        assert_eq!(&out[..n], format!("SIGNAL pid={} sig=0\n", i32::MAX).as_bytes());
+        let n = signal_line(-7, i32::MIN, &mut out);
+        assert_eq!(&out[..n], format!("SIGNAL pid=-7 sig={}\n", i32::MIN).as_bytes());
+    }
 
     /// The manager's lines go through the screen's own open where standard error is the
     /// screen's terminal, and give the screen up with it; on another terminal, or with no

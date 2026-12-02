@@ -449,11 +449,11 @@ fn catch_stops(fd: RawFd, orig: &libc::termios, held: &libc::termios) -> Vec<(li
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-fn errno_location() -> *mut libc::c_int {
+pub(crate) fn errno_location() -> *mut libc::c_int {
     unsafe { libc::__error() }
 }
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
-fn errno_location() -> *mut libc::c_int {
+pub(crate) fn errno_location() -> *mut libc::c_int {
     unsafe { libc::__errno_location() }
 }
 

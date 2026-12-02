@@ -53,7 +53,9 @@ fn main() {
     if let Err(e) = &ended {
         spawn::tell(format_args!("Error: {e:?}"));
     }
+    tui::mgr_diag("MAIN END");
     tui::end_if_terminal_held();
+    tui::mgr_diag("MAIN EXIT (not held)");
     std::process::exit(ended.unwrap_or(1));
 }
 
