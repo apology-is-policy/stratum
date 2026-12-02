@@ -111,6 +111,9 @@ static inline void must_unlock(pthread_mutex_t *m) {
 #define XA_KEY_LEN              (1u + XA_KEY_BODY_LEN)        /* 17 */
 
 #define XA_VAL_FIXED            16u
+_Static_assert(XA_KEY_LEN == STM_XATTR_RECORD_KEY_BYTES &&
+               XA_VAL_FIXED == STM_XATTR_RECORD_FIXED_BYTES,
+               "the xattr record sizes admission claims by");
 
 /* Max possible on-disk value length (live record): fixed header +
  * max name + max value. Used to size temporary encode buffers. */
@@ -1169,6 +1172,51 @@ static int xa_drop_cb(const void *k, size_t klen,
     return 0;
 }
 
+/* Collect every record keyed under (ds, ino, *) into `c` (reset per
+ * attempt). Caller holds the index lock. On a failure `c` holds no
+ * buffer. */
+static stm_status xa_collect_locked(stm_btree_engine *eng, uint64_t ino,
+                                   xa_drop_ctx *c)
+{
+    uint8_t lo[XA_KEY_LEN], hi[XA_KEY_LEN];
+    stm_status k1 = xa_encode_key(ino, 0u,         lo);
+    stm_status k2 = xa_encode_key(ino, UINT64_MAX, hi);
+    if (k1 != STM_OK || k2 != STM_OK) {
+        return k1 != STM_OK ? k1 : k2;
+    }
+
+    /* CF-2c: EBR-pinned concurrent scan for the phase-1 collect (no
+     * serial_mu; cf-2-design.md section 6a — the dirent drop_for_dir
+     * twin). A mid-walk seal surfaces STM_EBUSY; bounded whole-scan
+     * retry with a fresh EBR pin + a reset probe list per attempt,
+     * honest STM_EBUSY at the bound. Phase 2's deletes go through the
+     * (already _concurrent) xa_engine_del funnel. */
+    stm_ebr_thread *ebr = stm_ebr_thread_current();
+    if (!ebr) {
+        return STM_ENOMEM;
+    }
+    stm_status ss = STM_EBUSY;
+    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
+         attempt++) {
+        free(c->probes);
+        *c = (xa_drop_ctx){ .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
+        stm_ebr_enter(ebr);
+        ss = stm_btree_engine_scan_range_concurrent(eng, ebr,
+                                                    lo, XA_KEY_LEN,
+                                                    hi, XA_KEY_LEN,
+                                                    xa_drop_cb, c);
+        stm_ebr_exit(ebr);
+        if (ss != STM_EBUSY) break;
+        sched_yield();
+    }
+    if (ss != STM_OK || c->err != STM_OK) {
+        free(c->probes);
+        c->probes = NULL;
+        return ss != STM_OK ? ss : c->err;
+    }
+    return STM_OK;
+}
+
 stm_status stm_xattr_drop_for_ino(stm_xattr_index *idx,
                                      uint64_t dataset_id, uint64_t ino,
                                      size_t *out_dropped) {
@@ -1193,44 +1241,11 @@ stm_status stm_xattr_drop_for_ino(stm_xattr_index *idx,
         return es;
     }
 
-    uint8_t lo[XA_KEY_LEN], hi[XA_KEY_LEN];
-    stm_status k1 = xa_encode_key(ino, 0u,         lo);
-    stm_status k2 = xa_encode_key(ino, UINT64_MAX, hi);
-    if (k1 != STM_OK || k2 != STM_OK) {
-        must_unlock(idx_lock(idx));
-        return k1 != STM_OK ? k1 : k2;
-    }
-
-    /* CF-2c: EBR-pinned concurrent scan for the phase-1 collect (no
-     * serial_mu; cf-2-design.md section 6a — the dirent drop_for_dir
-     * twin). A mid-walk seal surfaces STM_EBUSY; bounded whole-scan
-     * retry with a fresh EBR pin + a reset probe list per attempt,
-     * honest STM_EBUSY at the bound. Phase 2's deletes go through the
-     * (already _concurrent) xa_engine_del funnel. */
-    stm_ebr_thread *ebr = stm_ebr_thread_current();
-    if (!ebr) {
-        must_unlock(idx_lock(idx));
-        return STM_ENOMEM;
-    }
     xa_drop_ctx c = { .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
-    stm_status ss = STM_EBUSY;
-    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
-        free(c.probes);
-        c = (xa_drop_ctx){ .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
-        stm_ebr_enter(ebr);
-        ss = stm_btree_engine_scan_range_concurrent(eng, ebr,
-                                                    lo, XA_KEY_LEN,
-                                                    hi, XA_KEY_LEN,
-                                                    xa_drop_cb, &c);
-        stm_ebr_exit(ebr);
-        if (ss != STM_EBUSY) break;
-        sched_yield();
-    }
-    if (ss != STM_OK || c.err != STM_OK) {
-        free(c.probes);
+    stm_status ss = xa_collect_locked(eng, ino, &c);
+    if (ss != STM_OK) {
         must_unlock(idx_lock(idx));
-        return ss != STM_OK ? ss : c.err;
+        return ss;
     }
 
     /* Phase 2: engine_delete each collected probe. On the first
@@ -1254,4 +1269,30 @@ stm_status stm_xattr_drop_for_ino(stm_xattr_index *idx,
 
     must_unlock(idx_lock(idx));
     return STM_OK;
+}
+
+stm_status stm_xattr_records_for_ino(stm_xattr_index *idx,
+                                     uint64_t dataset_id, uint64_t ino,
+                                     size_t *out_n) {
+    if (!idx || !out_n) return STM_EINVAL;
+    *out_n = 0;
+    if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
+
+    must_lock(idx_lock(idx));
+    if (idx->ds_idx == NULL) {
+        must_unlock(idx_lock(idx));
+        return STM_EINVAL;
+    }
+    stm_btree_engine *eng = NULL;
+    stm_status es = xa_get_engine_locked(idx, dataset_id, &eng);
+    if (es != STM_OK) {
+        must_unlock(idx_lock(idx));
+        return es == STM_ENOENT ? STM_OK : es;
+    }
+    xa_drop_ctx c = { .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
+    stm_status ss = xa_collect_locked(eng, ino, &c);
+    if (ss == STM_OK) *out_n = c.n;
+    free(c.probes);
+    must_unlock(idx_lock(idx));
+    return ss;
 }

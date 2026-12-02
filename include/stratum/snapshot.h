@@ -706,6 +706,13 @@ STM_MUST_USE
 stm_status stm_snapshot_count(const stm_snapshot_index *idx,
                                 size_t *out_count);
 
+/* The bytes the next serialization of the snapshot store takes, and the
+ * most one entry can. */
+STM_MUST_USE
+stm_status stm_snapshot_index_store_bytes(stm_snapshot_index *idx,
+                                          uint64_t *out_bytes,
+                                          uint64_t *out_entry_max);
+
 /*
  * Count PRESENT snapshots for a specific dataset.
  */

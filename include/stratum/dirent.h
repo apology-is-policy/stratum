@@ -574,6 +574,13 @@ stm_status stm_dirent_drop_for_dir(stm_dirent_index *idx,
                                        uint64_t dataset_id, uint64_t dir_ino,
                                        size_t *out_dropped);
 
+/* The number of records stm_dirent_drop_for_dir would remove now (live +
+ * tombstone + whiteout); 0 for a dataset not present. Read only. */
+STM_MUST_USE
+stm_status stm_dirent_records_for_dir(stm_dirent_index *idx,
+                                      uint64_t dataset_id, uint64_t dir_ino,
+                                      size_t *out_n);
+
 /* ========================================================================= */
 /* Persistence (9.7-impl-1c-iii: per-dataset metadata-tree engines).          */
 /*                                                                            */

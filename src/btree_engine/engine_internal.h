@@ -810,6 +810,9 @@ struct stm_btree_engine {
     _Atomic(uint64_t)     acct_tot_spill;
     _Atomic(uint64_t)     acct_base_put;
     _Atomic(uint64_t)     acct_base_put_bytes;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    _Atomic(uint64_t)     test_commit_reserves;  /* finalized since last taken */
+#endif
     _Atomic(uint64_t)     acct_base_del;
     _Atomic(uint64_t)     acct_base_spill;
 };

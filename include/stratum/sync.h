@@ -57,6 +57,7 @@
 
 #include <stratum/types.h>
 #include <stratum/pool.h>      /* stm_pool_device — used in replace_device_online */
+#include <stratum/extent.h>    /* stm_extent_record: the promote gate */
 
 #ifdef __cplusplus
 extern "C" {
@@ -588,6 +589,54 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
  * a->lock in the canonical fs->global -> s->lock -> a->lock order.
  * Returns 0 for a NULL sync. */
 uint64_t stm_sync_pending_free_blocks(stm_sync *s);
+
+/*
+ * Device 0's bootstrap, where every metadata tree reserves: the nodes and
+ * whole eight-node groups a commit starting now would find available
+ * (stm_bootstrap_avail). Takes the pool lock shared and s->lock, so it
+ * waits out a running commit.
+ */
+STM_MUST_USE
+stm_status stm_sync_meta_avail(stm_sync *s, uint64_t *out_nodes,
+                               uint64_t *out_groups);
+
+/* The stores every commit may rewrite whole on device 0's bootstrap, as
+ * their next serializations stand now (bytes include each entry's
+ * header and key). */
+typedef struct {
+    uint64_t dataset_bytes,  dataset_entry_max;
+    uint64_t snapshot_bytes, snapshot_entry_max;
+    uint64_t cas_bytes,      cas_entry_max;
+    uint64_t alloc_bytes;    /* device 0's allocator tree */
+} stm_sync_store_sizes;
+
+/* Takes each store's lock in turn; the caller excludes commits. */
+STM_MUST_USE
+stm_status stm_sync_meta_store_sizes(stm_sync *s, stm_sync_store_sizes *out);
+
+/* What the stores may grow by before the next commit. */
+typedef struct {
+    uint64_t data_pieces;   /* data reservations: an allocator entry and
+                             * a CAS entry each, at most */
+    uint64_t data_drops;    /* extent records dropped (dead-list appends) */
+    uint64_t engine_nodes;  /* engine nodes the commit may supersede */
+    uint64_t datasets;      /* datasets created */
+    uint64_t snapshots;     /* snapshots created */
+} stm_sync_store_growth;
+
+/* 128-KiB units the next commit's store rewrites may reserve on device 0
+ * (alloc_roots, keyschema and repair_log one each), treating every store
+ * as dirty. `g` NULL: no growth. */
+uint64_t stm_sync_meta_store_units(const stm_sync_store_sizes *z,
+                                   const stm_sync_store_growth *g);
+
+/* An advisory read-hit write (a COLD record's promote heat) is made only
+ * when the gate returns true for `enter`; after that write the gate is
+ * called again with `enter` false. NULL (the default): always. */
+typedef bool (*stm_sync_read_hit_gate)(void *arg, uint64_t dataset_id,
+                                       bool enter);
+void stm_sync_set_read_hit_gate(stm_sync *s, stm_sync_read_hit_gate gate,
+                                void *arg);
 
 /*
  * A send's hold on the blocks it collected (send.c): every attached
@@ -2400,17 +2449,23 @@ stm_status stm_sync_promote_to_hot(stm_sync *s,
                                       uint64_t dataset_id,
                                       uint64_t ino);
 
+/* Asked before each COLD extent's promote, with no sync lock held and
+ * every block an earlier one reserved indexed or given back (or, once the
+ * handle wedged, held by no commit): a caller that keeps commits out of
+ * the promote (stm_fs_promote_to_hot's txn span) can let one in there, and
+ * admit what the extent's promote writes. A status other than STM_OK
+ * stops the promote with it, the extent untried. */
+typedef stm_status (*stm_sync_promote_gate)(void *ctx,
+                                            const stm_extent_record *r);
+
 /*
- * stm_sync_promote_to_hot, calling `between(ctx)` (when non-NULL) between
- * one extent's promote and the next's, with no sync lock held and every
- * block the first reserved indexed or given back (or, once the handle
- * wedged, held by no commit): a caller that keeps commits out of the
- * promote (stm_fs_promote_to_hot's txn span) can let one in there.
+ * stm_sync_promote_to_hot, asking `gate` (when non-NULL) before each
+ * extent's promote.
  */
 STM_MUST_USE
 stm_status stm_sync_promote_to_hot_yielding(stm_sync *s, uint64_t dataset_id,
                                             uint64_t ino,
-                                            void (*between)(void *ctx),
+                                            stm_sync_promote_gate gate,
                                             void *ctx);
 
 /* What one step of stm_sync_promote_to_hot_bounded did. */
@@ -2438,6 +2493,8 @@ STM_MUST_USE
 stm_status stm_sync_promote_to_hot_bounded(stm_sync *s, uint64_t dataset_id,
                                            uint64_t ino, uint64_t from,
                                            uint64_t max_bytes,
+                                           stm_sync_promote_gate gate,
+                                           void *ctx,
                                            stm_sync_promote_step *out);
 
 /*

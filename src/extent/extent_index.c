@@ -147,6 +147,9 @@ static inline void must_unlock(pthread_mutex_t *m) {
 #define EX_KEY_BODY_LEN         16u                          /* ino + off */
 #define EX_KEY_LEN              (1u + EX_KEY_BODY_LEN)       /* 17 */
 #define EX_VAL_LEN              108u                         /* P7-CAS-11 / v21 */
+_Static_assert(EX_KEY_LEN == STM_EXTENT_RECORD_KEY_BYTES &&
+               EX_VAL_LEN == STM_EXTENT_RECORD_VALUE_BYTES,
+               "extent.h's record sizes are the index's");
 
 struct stm_extent_index {
     pthread_mutex_t       lock;
@@ -3122,6 +3125,15 @@ stm_status stm_extent_count_for_ino(const stm_extent_index *idx,
  * (the per-module decoder enforces the 16-byte body length on every
  * read-back).
  * ========================================================================= */
+
+stm_status stm_extent_ino_key_bounds(uint64_t ino,
+                                     uint8_t lo[STM_EXTENT_RECORD_KEY_BYTES],
+                                     uint8_t hi[STM_EXTENT_RECORD_KEY_BYTES])
+{
+    if (!lo || !hi) return STM_EINVAL;
+    stm_status s = ex_encode_key(ino, 0u, lo);
+    return s == STM_OK ? ex_encode_key(ino, UINT64_MAX, hi) : s;
+}
 
 static stm_status ex_encode_key(uint64_t ino, uint64_t off,
                                   uint8_t out[EX_KEY_LEN]) {

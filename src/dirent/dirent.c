@@ -1578,6 +1578,53 @@ static int di_drop_cb(const void *k, size_t klen,
     return 0;
 }
 
+/* Collect every record keyed under (ds, dir_ino, *) into `c` (reset per
+ * attempt). Caller holds the index lock. On a failure `c` holds no
+ * buffer. */
+static stm_status di_collect_locked(stm_btree_engine *eng, uint64_t dir_ino,
+                                   di_drop_ctx *c)
+{
+    uint8_t lo[DI_KEY_LEN], hi[DI_KEY_LEN];
+    stm_status k1 = di_encode_key(dir_ino, 0u,         lo);
+    stm_status k2 = di_encode_key(dir_ino, UINT64_MAX, hi);
+    if (k1 != STM_OK || k2 != STM_OK) {
+        return k1 != STM_OK ? k1 : k2;
+    }
+
+    /* CF-2c: EBR-pinned concurrent scan for the phase-1 collect (no
+     * serial_mu — a whole-dir sweep is unbounded-length, exactly the
+     * walk that must not suppress the mini-consolidation under the
+     * pool; cf-2-design.md section 6a). A mid-walk seal surfaces
+     * STM_EBUSY; bounded whole-scan retry with a fresh EBR pin + a
+     * reset probe list per attempt (an EBUSY'd walk leaves a partial
+     * collect), honest STM_EBUSY at the bound. Phase 2's deletes go
+     * through the (already _concurrent) di_engine_del funnel. */
+    stm_ebr_thread *ebr = stm_ebr_thread_current();
+    if (!ebr) {
+        return STM_ENOMEM;
+    }
+    stm_status ss = STM_EBUSY;
+    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
+         attempt++) {
+        free(c->probes);
+        *c = (di_drop_ctx){ .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
+        stm_ebr_enter(ebr);
+        ss = stm_btree_engine_scan_range_concurrent(eng, ebr,
+                                                    lo, DI_KEY_LEN,
+                                                    hi, DI_KEY_LEN,
+                                                    di_drop_cb, c);
+        stm_ebr_exit(ebr);
+        if (ss != STM_EBUSY) break;
+        sched_yield();
+    }
+    if (ss != STM_OK || c->err != STM_OK) {
+        free(c->probes);
+        c->probes = NULL;
+        return ss != STM_OK ? ss : c->err;
+    }
+    return STM_OK;
+}
+
 stm_status stm_dirent_drop_for_dir(stm_dirent_index *idx,
                                        uint64_t dataset_id, uint64_t dir_ino,
                                        size_t *out_dropped) {
@@ -1602,46 +1649,11 @@ stm_status stm_dirent_drop_for_dir(stm_dirent_index *idx,
         return es;
     }
 
-    uint8_t lo[DI_KEY_LEN], hi[DI_KEY_LEN];
-    stm_status k1 = di_encode_key(dir_ino, 0u,         lo);
-    stm_status k2 = di_encode_key(dir_ino, UINT64_MAX, hi);
-    if (k1 != STM_OK || k2 != STM_OK) {
-        must_unlock(idx_lock(idx));
-        return k1 != STM_OK ? k1 : k2;
-    }
-
-    /* CF-2c: EBR-pinned concurrent scan for the phase-1 collect (no
-     * serial_mu — a whole-dir sweep is unbounded-length, exactly the
-     * walk that must not suppress the mini-consolidation under the
-     * pool; cf-2-design.md section 6a). A mid-walk seal surfaces
-     * STM_EBUSY; bounded whole-scan retry with a fresh EBR pin + a
-     * reset probe list per attempt (an EBUSY'd walk leaves a partial
-     * collect), honest STM_EBUSY at the bound. Phase 2's deletes go
-     * through the (already _concurrent) di_engine_del funnel. */
-    stm_ebr_thread *ebr = stm_ebr_thread_current();
-    if (!ebr) {
-        must_unlock(idx_lock(idx));
-        return STM_ENOMEM;
-    }
     di_drop_ctx c = { .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
-    stm_status ss = STM_EBUSY;
-    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
-        free(c.probes);
-        c = (di_drop_ctx){ .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
-        stm_ebr_enter(ebr);
-        ss = stm_btree_engine_scan_range_concurrent(eng, ebr,
-                                                    lo, DI_KEY_LEN,
-                                                    hi, DI_KEY_LEN,
-                                                    di_drop_cb, &c);
-        stm_ebr_exit(ebr);
-        if (ss != STM_EBUSY) break;
-        sched_yield();
-    }
-    if (ss != STM_OK || c.err != STM_OK) {
-        free(c.probes);
+    stm_status ss = di_collect_locked(eng, dir_ino, &c);
+    if (ss != STM_OK) {
         must_unlock(idx_lock(idx));
-        return ss != STM_OK ? ss : c.err;
+        return ss;
     }
 
     /* Phase 2: engine_delete each collected probe. On the first
@@ -1665,6 +1677,32 @@ stm_status stm_dirent_drop_for_dir(stm_dirent_index *idx,
 
     must_unlock(idx_lock(idx));
     return STM_OK;
+}
+
+stm_status stm_dirent_records_for_dir(stm_dirent_index *idx,
+                                      uint64_t dataset_id, uint64_t dir_ino,
+                                      size_t *out_n) {
+    if (!idx || !out_n) return STM_EINVAL;
+    *out_n = 0;
+    if (dataset_id == 0u || dir_ino == 0u) return STM_EINVAL;
+
+    must_lock(idx_lock(idx));
+    if (idx->ds_idx == NULL) {
+        must_unlock(idx_lock(idx));
+        return STM_EINVAL;
+    }
+    stm_btree_engine *eng = NULL;
+    stm_status es = di_get_engine_locked(idx, dataset_id, &eng);
+    if (es != STM_OK) {
+        must_unlock(idx_lock(idx));
+        return es == STM_ENOENT ? STM_OK : es;
+    }
+    di_drop_ctx c = { .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
+    stm_status ss = di_collect_locked(eng, dir_ino, &c);
+    if (ss == STM_OK) *out_n = c.n;
+    free(c.probes);
+    must_unlock(idx_lock(idx));
+    return ss;
 }
 
 /* ------------------------------------------------------------------ */

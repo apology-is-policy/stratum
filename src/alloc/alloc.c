@@ -2279,3 +2279,24 @@ stm_status stm_alloc_is_allocated(const stm_alloc *a, uint64_t paddr,
     pthread_mutex_unlock(&ma->lock);
     return STM_OK;
 }
+
+static int alloc_count_cb(const void *k, size_t klen, const void *v,
+                          size_t vlen, void *ctx)
+{
+    (void)k; (void)klen; (void)v; (void)vlen;
+    (*(uint64_t *)ctx)++;
+    return 0;
+}
+
+stm_status stm_alloc_tree_entries(stm_alloc *a, uint64_t *out_n)
+{
+    if (!a || !out_n) return STM_EINVAL;
+    uint64_t n = 0;
+    pthread_mutex_lock(&a->lock);
+    stm_status s = stm_btree_mt_scan(a->tree, NULL, 0, NULL, 0,
+                                     alloc_count_cb, &n);
+    pthread_mutex_unlock(&a->lock);
+    if (s != STM_OK) return s;
+    *out_n = n;
+    return STM_OK;
+}

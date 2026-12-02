@@ -2753,3 +2753,46 @@ stm_status stm_dataset_index_verify(const stm_dataset_index *idx) {
     must_unlock(lock);
     return vs;
 }
+
+stm_status stm_dataset_index_store_bytes(stm_dataset_index *idx,
+                                         uint64_t *out_bytes,
+                                         uint64_t *out_entry_max)
+{
+    if (!idx || !out_bytes || !out_entry_max) return STM_EINVAL;
+    uint8_t val[DS_VAL_MAX];
+    uint64_t bytes = STM_BTNODE_ENTRY_HDR_SIZE + DS_KEY_LEN +
+                     DS_POOL_DEFAULTS_VAL_LEN;
+    pthread_mutex_lock(&idx->lock);
+    for (size_t i = 0; i < idx->slots_len; i++) {
+        const dataset_slot *s = idx->slots[i];
+        if (!s->present) continue;
+        size_t vlen = ds_encode_dataset_value(s, val, sizeof val);
+        bytes += STM_BTNODE_ENTRY_HDR_SIZE + DS_KEY_LEN +
+                 (vlen ? vlen : DS_VAL_MAX);
+    }
+    pthread_mutex_unlock(&idx->lock);
+    *out_bytes     = bytes;
+    *out_entry_max = STM_BTNODE_ENTRY_HDR_SIZE + DS_KEY_LEN + DS_VAL_MAX;
+    return STM_OK;
+}
+
+stm_status stm_dataset_index_present_engines(stm_dataset_index *idx,
+                                             uint64_t *ids, bool *open,
+                                             size_t cap, size_t *out_n)
+{
+    if (!idx || !out_n || ((!ids || !open) && cap)) return STM_EINVAL;
+    size_t n = 0;
+    pthread_mutex_lock(&idx->lock);
+    for (size_t i = 0; i < idx->slots_len; i++) {
+        const dataset_slot *s = idx->slots[i];
+        if (!s->present) continue;
+        if (n < cap) {
+            ids[n]  = s->e.id;
+            open[n] = s->engine != NULL;
+        }
+        n++;
+    }
+    pthread_mutex_unlock(&idx->lock);
+    *out_n = n;
+    return n <= cap ? STM_OK : STM_ERANGE;
+}

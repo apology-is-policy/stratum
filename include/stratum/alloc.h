@@ -214,6 +214,10 @@ stm_status stm_alloc_reconcile_mark(stm_alloc *a,
 STM_MUST_USE
 stm_status stm_alloc_get_tree_gen(const stm_alloc *a, uint64_t *out_root_gen);
 
+/* Entries in the allocator's tree (each serializes as 24 bytes). */
+STM_MUST_USE
+stm_status stm_alloc_tree_entries(stm_alloc *a, uint64_t *out_n);
+
 /*
  * Release the handle and its sub-handles (bootstrap + tree). Callers
  * must ensure no other thread is using `a` at close time; close does

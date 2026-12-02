@@ -558,6 +558,13 @@ void stm_btree_engine_set_finalize_hook_for_test(
     finalize_hook = fn;
     finalize_hook_arg = arg;
 }
+
+uint64_t stm_btree_engine_take_commit_reserves_for_test(stm_btree_engine *eng)
+{
+    return eng ? atomic_exchange_explicit(&eng->test_commit_reserves, 0u,
+                                          memory_order_relaxed)
+               : 0u;
+}
 #endif
 
 static bool window_now_ns(uint64_t *out)
@@ -4266,6 +4273,10 @@ stm_status stm_btree_engine_debt_get(stm_btree_engine *eng,
  * the first seed the walk will read the new durable tree itself. */
 static void acct_adopt(stm_btree_engine *eng, const eng_pending *acct)
 {
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    atomic_fetch_add_explicit(&eng->test_commit_reserves, acct->fresh.n,
+                              memory_order_relaxed);
+#endif
     if (atomic_load_explicit(&eng->acct_seeded, memory_order_acquire)) {
         atomic_store_explicit(&eng->acct_internal,
             (uint64_t)((int64_t)atomic_load_explicit(&eng->acct_internal,

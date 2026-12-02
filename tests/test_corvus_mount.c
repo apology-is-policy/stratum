@@ -3725,7 +3725,8 @@ STM_TEST(corvus_login_promote_moves_a_step_at_a_time_and_stops_at_a_logout) {
     uint64_t left = a.cold ? c[0] : c[1];
     stm_sync_promote_step ps;
     STM_ASSERT_ERR(stm_sync_promote_to_hot_bounded(sync, sp.home.ds, left, 0u,
-                                                   STEP, &ps), STM_ELOCKED);
+                                                   STEP, NULL, NULL, &ps),
+                   STM_ELOCKED);
     STM_ASSERT_EQ(ps.bytes, 0u);
     STM_ASSERT_EQ(ps.tried, 0u);
     STM_ASSERT(ps.more);
@@ -5335,7 +5336,7 @@ static void o1b_replace_case(bool act)
     stm_sync_promote_step st;
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_hook_fn, &h);
     STM_ASSERT_OK(stm_sync_promote_to_hot_bounded(sync, sp.sib.ds, f, 0,
-                                                  4u * LEN, &st));
+                                                  4u * LEN, NULL, NULL, &st));
     stm_sync_set_promote_phase2_hook_for_test(sync, NULL, NULL);
     STM_ASSERT_EQ(h.calls, 1);
     if (act) STM_ASSERT_EQ(h.gen1, h.gen0);   /* no commit: the identity */
@@ -6071,13 +6072,14 @@ static bool o1b_between_hot_cb(const stm_extent_record *e, void *cx)
     return true;
 }
 
-static void o1b_between_fn(void *arg)
+static stm_status o1b_between_fn(void *arg, const stm_extent_record *r)
 {
+    (void)r;
     o1b_between *b = arg;
     b->calls++;
     if (!stm_sync_lock_is_free_for_test(b->s)) {
         b->held++;
-        return;
+        return STM_OK;
     }
     if (!stm_pool_lock_is_free_for_test(b->pool)) b->pool_held++;
     uint64_t a = 0, p = 0, hot[2] = { 0, 0 };
@@ -6085,6 +6087,7 @@ static void o1b_between_fn(void *arg)
     STM_ASSERT_OK(stm_extent_iter(stm_sync_extent_index(b->s), b->ds, b->ino,
                                   o1b_between_hot_cb, hot));
     if (a < b->a0 + hot[0] || a > b->a0 + hot[0] + hot[1]) b->outstanding++;
+    return STM_OK;
 }
 
 STM_TEST(corvus_promote_yields_with_no_lock_held_and_nothing_outstanding) {
@@ -6106,7 +6109,7 @@ STM_TEST(corvus_promote_yields_with_no_lock_held_and_nothing_outstanding) {
     printf("    records %d, between calls %d, held %d, pool held %d, "
            "outstanding %d\n", e.n, b.calls, b.held, b.pool_held,
            b.outstanding);
-    STM_ASSERT_EQ(b.calls, e.n - 1);
+    STM_ASSERT_EQ(b.calls, e.n);
     STM_ASSERT_EQ(b.held, 0);
     STM_ASSERT_EQ(b.pool_held, 0);
     STM_ASSERT_EQ(b.outstanding, 0);

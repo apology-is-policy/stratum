@@ -69,6 +69,10 @@ typedef stm_status (*stm_btree_engine_finalize_hook)(stm_btree_engine *eng,
                                                      void *arg);
 void stm_btree_engine_set_finalize_hook_for_test(
     stm_btree_engine_finalize_hook fn, void *arg);
+
+/* Node and spill reserves of the commits finalized since the last call
+ * (and resets the count). */
+uint64_t stm_btree_engine_take_commit_reserves_for_test(stm_btree_engine *eng);
 #endif
 
 #ifdef __cplusplus

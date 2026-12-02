@@ -96,6 +96,12 @@ typedef struct stm_ebr_thread stm_ebr_thread;
  * POSIX shape. */
 #define STM_XATTR_VALUE_MAX  65536u
 
+/* An xattr record's key, and the fixed part of its value (a record holds
+ * this plus its name and value; a removal's tombstone holds only it), as
+ * an engine entry holds them. */
+#define STM_XATTR_RECORD_KEY_BYTES    17u
+#define STM_XATTR_RECORD_FIXED_BYTES  16u
+
 /* Probe-chain cap per ARCH §11.5.1: a lookup at probe=k for k ≥ 64
  * gives up and returns ENODATA (or ENOSPC at allocation). Same value
  * as STM_DIRENT_PROBE_MAX — both follow ARCH's bounded-tail convention
@@ -436,6 +442,13 @@ STM_MUST_USE
 stm_status stm_xattr_drop_for_ino(stm_xattr_index *idx,
                                      uint64_t dataset_id, uint64_t ino,
                                      size_t *out_dropped);
+
+/* The number of records stm_xattr_drop_for_ino would remove now (live +
+ * tombstone); 0 for a dataset not present. Read only. */
+STM_MUST_USE
+stm_status stm_xattr_records_for_ino(stm_xattr_index *idx,
+                                     uint64_t dataset_id, uint64_t ino,
+                                     size_t *out_n);
 
 /* ========================================================================= */
 /* Persistence (9.7-impl-1c-iv: per-dataset metadata-tree engines).           */
