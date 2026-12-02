@@ -366,10 +366,12 @@ static void *real_window_counter(void *arg)
         stm_status s = stm_dirent_count_for_dir(di, 1, c->dir, &n);
         if (s == STM_EBUSY)    atomic_fetch_add(&c->ebusy, 1);
         else if (s != STM_OK)  atomic_fetch_add(&c->other, 1);
-        /* Without the yield the two counters take turns on the dirent
-         * index lock and hold the creator off for seconds per create; with
-         * it the counts still meet nearly every commit's window. */
-        sched_yield();
+        /* Back to back, the two counters take turns on the dirent index
+         * lock and hold the creator off: with a yield between counts the
+         * test took 89 s under Linux asan and 196 s under tsan. A 50 us
+         * pause lets the creator in (~1 s) while the counts still meet the
+         * commits' windows (29-177 waits per run across the CI builds). */
+        usleep(50);
     }
     return NULL;
 }

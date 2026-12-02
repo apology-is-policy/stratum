@@ -5707,15 +5707,16 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
         return STM_EISDIR;
     }
     if (expect_dir) {
-        size_t n = 0;
-        stm_status cn = stm_dirent_count_for_dir(didx, dataset_id, child_ino, &n);
+        bool empty = false;
+        stm_status cn = stm_dirent_dir_is_empty(didx, dataset_id, child_ino,
+                                                &empty);
         if (cn != STM_OK) {
             stm_inode_unpin(iidx, h_parent);
             stm_inode_unpin(iidx, h_child);
             fs_txn_unlock_global(fs, &tx);
             return cn;
         }
-        if (n != 0u) {
+        if (!empty) {
             stm_inode_unpin(iidx, h_parent);
             stm_inode_unpin(iidx, h_child);
             fs_txn_unlock_global(fs, &tx);
@@ -7998,14 +7999,14 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
             return STM_EISDIR;
         }
         if (src_is_dir && dst_is_dir && dst_live) {
-            /* A dead dst holds nothing. A count that failed says nothing
+            /* A dead dst holds nothing. A check that failed says nothing
              * about emptiness: refuse,
              * as rmdir does, rather than replace a directory that may
              * hold entries. */
-            size_t n = 0;
-            stm_status cs = stm_dirent_count_for_dir(didx, dataset_id,
-                                                          dst_ino, &n);
-            if (cs != STM_OK || n > 0u) {
+            bool empty = false;
+            stm_status cs = stm_dirent_dir_is_empty(didx, dataset_id,
+                                                    dst_ino, &empty);
+            if (cs != STM_OK || !empty) {
                 FS_RENAME_UNPIN_ALL();
                 fs_txn_unlock_global(fs, &tx);
                 return cs != STM_OK ? cs : STM_ENOTEMPTY;

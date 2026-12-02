@@ -41,6 +41,7 @@
 
 #include <stratum/cas.h>
 #include <stratum/dirent.h>
+#include <stratum/dirent_testing.h>
 #include <stratum/extent.h>
 #include <stratum/extent_testing.h>
 #include <stratum/fs.h>
@@ -272,6 +273,69 @@ STM_TEST(fs_p2b_rmdir_refuses_non_empty) {
     /* Drain the child + retry. */
     STM_ASSERT_OK(stm_fs_unlink(fs, 1, sub, (const uint8_t *)"f", 1));
     STM_ASSERT_OK(stm_fs_rmdir(fs, 1, root, (const uint8_t *)"d", 1));
+
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* rmdir and a rename onto a directory ask "is it empty?" holding the pool's
+ * transaction lock and the dirent index's lock: the answer reads until the first
+ * live entry, not the whole directory. */
+STM_TEST(fs_rmdir_of_a_full_directory_reads_until_a_live_entry) {
+    make_tmp("rmdir_full_scan");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    stm_dirent_index *di = stm_sync_dirent_index(stm_fs_sync(fs));
+    uint64_t root = 0, d = 0, e = 0;
+    p2b_alloc_root_dir(fs, &root);
+    STM_ASSERT_OK(stm_fs_mkdir(fs, 1, root, (const uint8_t *)"d", 1,
+                               0755u, 0, 0, &d));
+    STM_ASSERT_OK(stm_fs_mkdir(fs, 1, root, (const uint8_t *)"e", 1,
+                               0755u, 0, 0, &e));
+    enum { N = 2000 };
+    char nm[16];
+    for (unsigned i = 0; i < N; i++) {
+        int l = snprintf(nm, sizeof nm, "f%u", i);
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_fs_create_file(fs, 1, d, (const uint8_t *)nm,
+                                         (uint8_t)l, 0644u, 0, 0, &ino));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+
+    /* the counter sees every record a full walk reads */
+    uint64_t v0 = stm_dirent_records_visited_for_test(di);
+    size_t n = 0;
+    STM_ASSERT_OK(stm_dirent_count_for_dir(di, 1, d, &n));
+    STM_ASSERT_EQ(n, (size_t)N);
+    STM_ASSERT_EQ(stm_dirent_records_visited_for_test(di) - v0, (uint64_t)N);
+
+    /* no tombstone yet, so the first record read is live */
+    v0 = stm_dirent_records_visited_for_test(di);
+    STM_ASSERT_ERR(stm_fs_rmdir(fs, 1, root, (const uint8_t *)"d", 1),
+                   STM_ENOTEMPTY);
+    STM_ASSERT_EQ(stm_dirent_records_visited_for_test(di) - v0, (uint64_t)1);
+    v0 = stm_dirent_records_visited_for_test(di);
+    STM_ASSERT_ERR(stm_fs_rename(fs, 1, root, (const uint8_t *)"e", 1,
+                                 root, (const uint8_t *)"d", 1, 0u),
+                   STM_ENOTEMPTY);
+    STM_ASSERT_EQ(stm_dirent_records_visited_for_test(di) - v0, (uint64_t)1);
+
+    /* tombstones are not entries: one live name among them still refuses,
+     * none lets the rmdir through */
+    for (unsigned i = 1; i < N; i++) {
+        int l = snprintf(nm, sizeof nm, "f%u", i);
+        STM_ASSERT_OK(stm_fs_unlink(fs, 1, d, (const uint8_t *)nm, (uint8_t)l));
+    }
+    STM_ASSERT_ERR(stm_fs_rmdir(fs, 1, root, (const uint8_t *)"d", 1),
+                   STM_ENOTEMPTY);
+    STM_ASSERT_OK(stm_fs_unlink(fs, 1, d, (const uint8_t *)"f0", 2));
+    STM_ASSERT_OK(stm_fs_rmdir(fs, 1, root, (const uint8_t *)"d", 1));
+    STM_ASSERT_OK(stm_fs_commit(fs));
 
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);
@@ -9401,7 +9465,7 @@ STM_TEST(fs_p9b_r88_p3_5_rename_whiteout_cross_directory) {
 
 STM_TEST(fs_p9b_r88_p3_6_rmdir_drops_whiteouts_with_empty_dir) {
     /* R88 P3-6: a directory containing only whiteouts is
-     * rmdir-eligible (count_for_dir excludes whiteouts). After
+     * rmdir-eligible (the emptiness check skips whiteouts). After
      * rmdir, stm_dirent_drop_for_dir cleans every record at the
      * subdir's prefix (live + tombstone + whiteout). Verify by
      * round-tripping: rmdir succeeds, the subdir's ino can be
@@ -9439,7 +9503,7 @@ STM_TEST(fs_p9b_r88_p3_6_rmdir_drops_whiteouts_with_empty_dir) {
                                        &cursor, batch, 8, &n));
     STM_ASSERT_EQ(n, (size_t)3);
 
-    /* rmdir succeeds — count_for_dir excludes whiteouts so subdir
+    /* rmdir succeeds — the emptiness check skips whiteouts, so subdir
      * is empty for rmdir purposes. */
     STM_ASSERT_OK(stm_fs_rmdir(fs, 1, root, (const uint8_t *)"sub", 3));
 
