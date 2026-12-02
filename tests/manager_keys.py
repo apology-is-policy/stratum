@@ -160,6 +160,8 @@ class Term:
     def __init__(self, argv, output_to_pipe=False, ignored=(), blocked=(), pending=()):
         # Before the fork: a session directory of this manager's is no older.
         self.started = time.time()
+        # And its lines in $STM_MGR_DIAG start here, not with an earlier process its pid had.
+        self.diag_from = diag_size()
         self.screen = Screen()
         # Everything sent to the terminal: the emulator's private modes are not on the screen.
         self.raw = bytearray()
@@ -685,26 +687,45 @@ def proc_says(path):
     return got.stdout if got.returncode == 0 else None
 
 
-def manager_said(pid):
-    """The lines process `pid` wrote to $STM_MGR_DIAG: each way out of the manager names
-    itself there as it is taken, and its signal handler each signal it caught."""
+def diag_size():
     try:
-        with open(os.environ['STM_MGR_DIAG'], errors='replace') as f:
-            return [line.rstrip('\n') for line in f if f' pid={pid} ' in line]
+        return os.path.getsize(os.environ['STM_MGR_DIAG'])
+    except (KeyError, OSError):
+        return 0
+
+
+def manager_said(pid, since=0):
+    """The lines process `pid` wrote to $STM_MGR_DIAG from byte `since` on, where its run
+    began: each way out of the manager names itself there as it is taken, a daemon stopped
+    names how it ended, and the stop handler names each signal it caught."""
+    try:
+        with open(os.environ['STM_MGR_DIAG'], 'rb') as f:
+            f.seek(since)
+            text = f.read().decode(errors='replace')
     except (KeyError, OSError):
         return []
+    return [line for line in text.splitlines() if f' pid={pid} ' in line]
 
 
-def threads_waiting(pid):
+def threads_waiting(pid, since=0):
     """Where a manager still there waits, then what it wrote to $STM_MGR_DIAG. Each thread
     as Linux says it: its name, its state, the system call it is in with that call's first
     three arguments, and the kernel's first frames under it. Where /proc does not say, as on
     macOS, a sample's call graph."""
     said = [threads_in_proc(pid) or threads_sampled(pid)]
-    lines = manager_said(pid)
+    lines = manager_said(pid, since)
     if lines:
         said.append('it wrote: ' + ' | '.join(lines))
     return '; '.join(s for s in said if s)
+
+
+def said_since(term, daemons=()):
+    """What a manager and the daemons of its session wrote to $STM_MGR_DIAG since it began:
+    a daemon's stop and end are where a manager's own stop can wait."""
+    said = manager_said(term.pid, term.diag_from)
+    for pid in daemons:
+        said += [f'daemon {pid}: {line}' for line in manager_said(pid, term.diag_from)]
+    return said
 
 
 def threads_sampled(pid):
@@ -840,7 +861,7 @@ def held_terminal_legs(stratum, vol, host, root):
         time.sleep(1.0)
         if waiting.poll() is not None:
             raise Failure(f'a mkfs given no passphrase ended rc={waiting.returncode}: it proves nothing')
-        waits = threads_waiting(waiting.pid)
+        waits = threads_sampled(waiting.pid) if sys.platform == 'darwin' else threads_in_proc(waiting.pid)
     finally:
         waiting.kill()
         waiting.wait()
@@ -849,8 +870,9 @@ def held_terminal_legs(stratum, vol, host, root):
         record(re.search(r'\bread\b', waits) is not None, 'a process that waits in a read: its sample names the read',
                f'a process that waits in a read: its sample says {waits[:2000]!r}')
     else:
-        record(bool(waits), 'a process that waits in a read: /proc says where its threads wait',
-               'a process that waits in a read: /proc says nothing of its threads')
+        # The system call, not only the name and state any process's /proc gives.
+        record('in call ' in waits, 'a process that waits in a read: /proc says which call each thread is in',
+               f'a process that waits in a read: /proc says {waits!r}, no call')
     held, steps = pty_facts()
     print(f'note: this system\'s pty holds {held} bytes with nothing read; refilled {len(steps)} times, room came '
           f'back after {steps[0]} to {steps[-1]} bytes read, {steps[len(steps) // 2]} in the middle', flush=True)
@@ -961,7 +983,7 @@ def held_terminal_legs(stratum, vol, host, root):
                            f'{how}: it ended {ran_on:.1f} s after it was continued, the {stopped_for} s it was '
                            f'stopped counted against its {stall} s')
                 # Taken before anything is read: a manager still there says where it waits.
-                waits = '' if ended else threads_waiting(term.pid)
+                waits = '' if ended else threads_waiting(term.pid, term.diag_from)
                 record(not left, f'{how}: the daemons stopped and the volume locked, with nothing read',
                        f'{how}: daemons {left} still serve the volume {took:.0f} s after the stop was asked')
                 # Not 0: the screen was not put back.
@@ -970,17 +992,20 @@ def held_terminal_legs(stratum, vol, host, root):
                        + ('as the signal alone would have ended it' if asked_by else 'a failure')
                        + f', with nothing read ({took:.0f} s)',
                        f'{how}: the manager ended={ended} rc={term.rc} in {took:.0f} s, {want} wanted'
-                       + (f'; its threads: {waits}' if waits else ''))
+                       + (f'; its threads: {waits}' if waits else f'; it wrote {said_since(term, before)!r}'))
                 if ended:
                     cooked = termios.tcgetattr(term.fd)[3] & termios.ICANON
                     record(cooked, f'{how}: the terminal is out of raw mode', f'{how}: the terminal was left raw')
                     # What a failure line here would say of its way out, said by a manager that
-                    # took the way wanted: the held end, and the signal its handler caught.
-                    said = manager_said(term.pid)
-                    record(any(f'HELD END code={want}' in line for line in said),
-                           f'{how}: it wrote that it took the held end', f'{how}: it wrote {said!r}, no held end')
+                    # took the way wanted: the terminal given up, the held end with its code, and
+                    # the signal its handler caught.
+                    said = manager_said(term.pid, term.diag_from)
+                    record(any(' HELD SET ' in line for line in said)
+                           and any(line.endswith(f' HELD END code={want}') for line in said),
+                           f'{how}: it wrote that its terminal was given up and it took the held end, {want}',
+                           f'{how}: it wrote {said!r}, no held set and held end with {want}')
                     if asked_by:
-                        record(any(f'SIGNAL pid={term.pid} sig={int(asked_by)}' in line for line in said),
+                        record(any(line.endswith(f' SIGNAL pid={term.pid} sig={int(asked_by)}') for line in said),
                                f'{how}: its handler wrote the signal it caught',
                                f'{how}: it wrote {said!r}, not the signal {int(asked_by)}')
                 else:
@@ -988,7 +1013,7 @@ def held_terminal_legs(stratum, vol, host, root):
                     # it wrote names the way it took.
                     term.exited(30)
                     print(f'note: {how}: once its terminal was read the manager ended, rc={term.rc}; what a held '
-                          f'end leaves behind is not looked at; it wrote {manager_said(term.pid)!r}', flush=True)
+                          f'end leaves behind is not looked at; it wrote {said_since(term, before)!r}', flush=True)
             else:
                 # Read, a little at a time: each write of the manager's is taken within a
                 # few seconds, though the frame takes longer than the stall to go out.
@@ -1013,9 +1038,9 @@ def held_terminal_legs(stratum, vol, host, root):
                        f'{how}: the manager ended={ended} rc={term.rc} in {took:.0f} s, read 256 bytes each {pause:.2f} s')
                 if ended and term.rc == 0 and took < stall + 1:
                     raise Failure(f'{how}: its screen went out in {took:.1f} s, short of the stall: it proves nothing')
-                said = manager_said(term.pid)
-                record(any('MAIN EXIT (not held)' in line for line in said)
-                       and not any('HELD SET' in line for line in said),
+                said = manager_said(term.pid, term.diag_from)
+                record(any(line.endswith(' MAIN EXIT (not held)') for line in said)
+                       and not any(' HELD SET ' in line for line in said),
                        f'{how}: it wrote that it ended with no terminal held',
                        f'{how}: it wrote {said!r}')
                 # Its last words can still be in the terminal: Linux ends a process with
@@ -1090,7 +1115,7 @@ def unread_since_enter_leg(stratum, vol, host, root):
                     term.rc = os.waitstatus_to_exitcode(status)
                     ended = True
         took = time.monotonic() - asked
-        waits = '' if ended else threads_waiting(term.pid)
+        waits = '' if ended else threads_waiting(term.pid, term.diag_from)
         record(not left, f'{how}: the daemons stopped and the volume locked, with nothing read',
                f'{how}: daemons {left} still serve the volume {took:.0f} s after the stop was asked')
         record(ended and term.rc == 128 + signal.SIGTERM,
@@ -1303,7 +1328,7 @@ def headless_words_held_leg(stratum, vol, host, root):
                         term.rc = os.waitstatus_to_exitcode(status)
                         ended = True
             took = time.monotonic() - asked
-            waits = '' if ended else threads_waiting(term.pid)
+            waits = '' if ended else threads_waiting(term.pid, term.diag_from)
             record(not left, f'{how}: a TERM stopped every daemon, with nothing read ({took:.0f} s)',
                    f'{how}: daemons {left} still run {took:.0f} s after a TERM, with nothing read')
             # Its last lines given up, it ends as a manager its terminal held: as the signal alone would.
@@ -1388,7 +1413,7 @@ def held_headless_job_leg(stratum, vol, host, root):
             state = state_of(manager)
             record(over(), f'{how}: the manager ended, with nothing read ({took:.0f} s)',
                    f'{how}: the manager still runs {took:.0f} s after a TERM, with nothing read, its state '
-                   f'{state!r}; its threads: {threads_waiting(manager)}')
+                   f'{state!r}; its threads: {threads_waiting(manager, term.diag_from)}')
             # The job shell ends with it, and leads the session: its own end waits for the terminal to
             # drain, so read now.
             ended = term.exited(15)
@@ -1616,7 +1641,7 @@ def stuck_daemon_leg(stratum, vol, host, root):
             os.kill(term.pid, signal.SIGTERM)
             ended = term.exited(130)
             took = time.monotonic() - began
-            waits = '' if ended else threads_waiting(term.pid)
+            waits = '' if ended else threads_waiting(term.pid, term.diag_from)
             record(ended and term.rc == 0, f'{how}: the manager killed it and ended cleanly',
                    f'{how}: the manager ended={ended} rc={term.rc}'
                    + (f'; its threads: {waits}' if waits else ''))
@@ -1765,7 +1790,7 @@ def stuck_helper_leg(stratum, vol, host, root):
                         term.rc = os.waitstatus_to_exitcode(status)
                         ended = True
                 took = time.monotonic() - began
-                waits = '' if ended else threads_waiting(term.pid)
+                waits = '' if ended else threads_waiting(term.pid, term.diag_from)
                 left = session_daemons(session)
                 record(not left, f'{how}: every daemon was stopped, with nothing read',
                        f'{how}: {[said.get(p, p) for p in left]} still there {took:.0f} s after the stop was asked')
@@ -1787,7 +1812,7 @@ def stuck_helper_leg(stratum, vol, host, root):
             else:
                 ended = term.exited(100)
                 took = time.monotonic() - began
-                waits = '' if ended else threads_waiting(term.pid)
+                waits = '' if ended else threads_waiting(term.pid, term.diag_from)
                 record(ended and term.rc == 0, f'{how}: the manager ended cleanly',
                        f'{how}: the manager ended={ended} rc={term.rc} {took:.0f} s after the stop was asked'
                        + (f'; its threads: {waits}' if waits else ''))
@@ -1892,7 +1917,7 @@ def stuck_start(stratum, vol, how, args, sealed, is_it, sock_name, daemons):
         os.kill(term.pid, signal.SIGTERM)
         ended = term.exited(150)
         took = time.monotonic() - began
-        waits = '' if ended else threads_waiting(term.pid)
+        waits = '' if ended else threads_waiting(term.pid, term.diag_from)
         words = ' | '.join(l.strip() for l in bytes(term.raw[seen:]).decode('utf-8', 'replace').splitlines() if l.strip())
         print(f'note: {how}: after the stop was asked the manager said: {words[:600]}', flush=True)
         # The stop is said once, as what ended the start. An attach given up for it is no
@@ -3032,6 +3057,9 @@ def no_terminal_hangup_leg(stratum, root):
         state = '' if term.rc is not None else state_of(manager) + how_it_ran(manager, spent, took)
         record(term.rc == 129, f'{how}: the watcher ended it, rc 129, {took:.1f} s after the hangup',
                f'{how}: rc={term.rc} {took:.0f} s after the hangup, its state {state!r}')
+        said = manager_said(manager, term.diag_from)
+        record(any(' WATCHER EXIT 129: fd' in line for line in said), f'{how}: the watcher wrote what it found',
+               f'{how}: it wrote {said!r}, no watcher exit')
         left = before
         limit = time.monotonic() + 15
         while left and time.monotonic() < limit:
@@ -5865,7 +5893,8 @@ def main():
     # The landing screen keeps its recent volumes under HOME, which must not be the operator's.
     os.environ['HOME'] = root
     # Every manager names its way out here, for a failure line to say which it took.
-    os.environ.setdefault('STM_MGR_DIAG', f'{root}/manager-diag.txt')
+    if not os.environ.get('STM_MGR_DIAG'):
+        os.environ['STM_MGR_DIAG'] = f'{root}/manager-diag.txt'
     try:
         screen_checks()
         helper_checks()
