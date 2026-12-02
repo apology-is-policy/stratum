@@ -565,6 +565,18 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
 STM_MUST_USE
 stm_status stm_sync_commit(stm_sync *s);
 
+/*
+ * stm_sync_commit holding a floor on device 0's bootstrap, the area every
+ * metadata tree reserves from: a reserve in this commit that would leave
+ * fewer than `floor_nodes` available nodes, or fewer than `floor_groups`
+ * whole eight-node groups, refuses with STM_ENOSPC and the commit fails as
+ * any reserve failure does (stm_bootstrap_commit_set_floor). 0, 0 is
+ * stm_sync_commit.
+ */
+STM_MUST_USE
+stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
+                                   uint64_t floor_groups);
+
 /* CF-4 C: total PENDING free blocks across every attached device
  * allocator that no hold keeps (stm_alloc_pending_unheld_blocks). The
  * reclaim-on-ENOSPC gate: a reserve that returned STM_ENOSPC may recover

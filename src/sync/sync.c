@@ -4582,6 +4582,12 @@ static stm_status cas_auto_gc_sweep_locked(stm_sync *s);
 
 stm_status stm_sync_commit(stm_sync *s)
 {
+    return stm_sync_commit_floored(s, 0, 0);
+}
+
+stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
+                                   uint64_t floor_groups)
+{
     if (!s) return STM_EINVAL;
 
     /* P5-4b-ii-β: pool lock OUTER, sync lock INNER. Held across the
@@ -4753,6 +4759,10 @@ stm_status stm_sync_commit(stm_sync *s)
         if (ai) stm_bootstrap_commit_defer_begin(stm_alloc_bootstrap(ai),
                                                   target_gen);
     }
+    /* Every metadata tree reserves from device 0's bootstrap. */
+    if (s->allocs[0])
+        stm_bootstrap_commit_set_floor(stm_alloc_bootstrap(s->allocs[0]),
+                                       floor_nodes, floor_groups);
 
     /* Phase 2: Flush. Keyschema first (its tree nodes get allocated
      * before the alloc-tree's commit which fsyncs the bitmap — running

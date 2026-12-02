@@ -166,6 +166,20 @@ struct stm_bootstrap {
     uint64_t   early_reclaimed_nodes;   /* monotone; stats */
     uint64_t   early_forced_nodes;      /* monotone; stats */
     uint64_t   restored_nodes;          /* monotone; stats */
+
+    /* What an armed commit may still reserve: a node is available when its
+     * bit is clear or it is PENDING below the armed target, which the
+     * commit's own reserve reuses early. One bitmap byte is one group, eight
+     * aligned nodes, the placement of a STM_BOOTSTRAP_UNIT_BLOCKS run. Built
+     * at stm_bootstrap_commit_defer_begin; every reserve in the window keeps
+     * it in step. A free in the window stamps the target, so it adds
+     * nothing. Sized with the bitmap at open, so arming cannot fail. */
+    uint8_t   *avail;
+    bool       avail_live;          /* the view describes this window */
+    uint64_t   avail_nodes;
+    uint64_t   avail_groups;        /* groups with all eight available */
+    uint64_t   floor_nodes;         /* stm_bootstrap_commit_set_floor */
+    uint64_t   floor_groups;
 };
 
 /* ========================================================================= */
@@ -412,7 +426,10 @@ static stm_bootstrap *alloc_new(stm_bdev *d, uint64_t size_bytes,
      * byte. Zero-initialized = all nodes free. */
     a->bitmap_bytes = (size_t)((a->total_nodes + 7u) / 8u);
     a->bitmap = calloc(1, a->bitmap_bytes);
-    if (!a->bitmap) {
+    a->avail  = calloc(1, a->bitmap_bytes);
+    if (!a->bitmap || !a->avail) {
+        free(a->bitmap);
+        free(a->avail);
         free(a);
         return NULL;
     }
@@ -440,6 +457,7 @@ stm_status stm_bootstrap_create(stm_bdev *d,
     uint8_t *region = malloc(BITMAP_REGION_BYTES);
     if (!region) {
         free(a->bitmap);
+        free(a->avail);
         free(a);
         return STM_ENOMEM;
     }
@@ -511,6 +529,7 @@ stm_status stm_bootstrap_create(stm_bdev *d,
 fail:
     free(region);
     free(a->bitmap);
+    free(a->avail);
     free(a);
     return s;
 }
@@ -695,7 +714,7 @@ stm_status stm_bootstrap_open(stm_bdev *d, stm_bootstrap **out_alloc)
 done:
     free(bitmap_region);
     if (rc != STM_OK) {
-        if (a) { free(a->bitmap); free(a); }
+        if (a) { free(a->bitmap); free(a->avail); free(a); }
         return rc;
     }
     *out_alloc = a;
@@ -715,6 +734,7 @@ void stm_bootstrap_close(stm_bootstrap *a)
     free(a->reconcile_live);
     free(a->staged_region);      /* CF-4 B: defensive -- an abandoned window */
     free(a->bitmap);
+    free(a->avail);
     free(a);
 }
 
@@ -911,6 +931,170 @@ static bool bootstrap_reuse_settled(stm_bootstrap *a, uint64_t start,
     }
 }
 
+/* The bits of group g that name nodes: all eight but in a short last group. */
+static uint8_t group_mask(const stm_bootstrap *a, size_t g)
+{
+    uint64_t tail = a->total_nodes & 7u;
+    if (tail && g == a->bitmap_bytes - 1u)
+        return (uint8_t)((1u << tail) - 1u);
+    return 0xFFu;
+}
+
+/* A short last group can hold no unit, so it never counts as a whole one. */
+static bool group_whole(const stm_bootstrap *a, size_t g)
+{
+    return group_mask(a, g) == 0xFFu && a->avail[g] == 0xFFu;
+}
+
+/* Build the commit's view: clear bits plus PENDING entries freed below
+ * `reuse_below`, and count it. */
+static void avail_build(stm_bootstrap *a, uint64_t reuse_below)
+{
+    for (size_t g = 0; g < a->bitmap_bytes; g++)
+        a->avail[g] = (uint8_t)(~a->bitmap[g] & group_mask(a, g));
+    for (const pending_entry *e = a->pending_head; e; e = e->next) {
+        uint64_t first = 0;
+        if (e->free_gen >= reuse_below || !paddr_to_node(a, e->paddr, &first))
+            continue;
+        uint64_t n = e->nblocks / (uint64_t)STM_BOOTSTRAP_NODE_BLOCKS;
+        for (uint64_t i = 0; i < n && first + i < a->total_nodes; i++)
+            bit_set(a->avail, first + i);
+    }
+    a->avail_nodes  = 0;
+    a->avail_groups = 0;
+    for (size_t g = 0; g < a->bitmap_bytes; g++) {
+        a->avail_nodes += (uint64_t)__builtin_popcount(a->avail[g]);
+        if (group_whole(a, g)) a->avail_groups++;
+    }
+}
+
+/* One node, placed so that it breaks no whole group while a group already
+ * in use has a clear bit: such a group first, then any clear bit. */
+static bool pick_single(const stm_bootstrap *a, uint64_t start_node,
+                        uint64_t *out_node)
+{
+    size_t nb = a->bitmap_bytes;
+    size_t g0 = (size_t)((start_node / 8u) % nb);
+    size_t fallback = SIZE_MAX;
+    for (size_t k = 0; k < nb; k++) {
+        size_t g = (g0 + k) % nb;
+        uint8_t clear = (uint8_t)(~a->bitmap[g] & group_mask(a, g));
+        if (!clear) continue;
+        if (!group_whole(a, g)) {
+            *out_node = (uint64_t)g * 8u + (uint64_t)__builtin_ctz(clear);
+            return true;
+        }
+        if (fallback == SIZE_MAX) fallback = g;
+    }
+    if (fallback == SIZE_MAX) return false;
+    uint8_t clear = (uint8_t)(~a->bitmap[fallback] & group_mask(a, fallback));
+    *out_node = (uint64_t)fallback * 8u + (uint64_t)__builtin_ctz(clear);
+    return true;
+}
+
+/* Eight clear nodes across two adjacent groups, neither of them whole: the
+ * clear top of group g and the clear bottom of g + 1. Such a run breaks no
+ * whole group. */
+static bool pick_split_run(const stm_bootstrap *a, uint64_t start_node,
+                           uint64_t *out_node)
+{
+    size_t nb = a->bitmap_bytes;
+    if (nb < 2u) return false;
+    size_t g0 = (size_t)((start_node / 8u) % nb);
+    for (size_t k = 0; k < nb; k++) {
+        size_t g = (g0 + k) % nb;
+        if (g + 1u >= nb) continue;
+        if (group_whole(a, g) || group_whole(a, g + 1u)) continue;
+        uint8_t lo = (uint8_t)(~a->bitmap[g] & group_mask(a, g));
+        uint8_t hi = (uint8_t)(~a->bitmap[g + 1u] & group_mask(a, g + 1u));
+        unsigned top = 0, bottom = 0;
+        while (top < 8u && (lo & (0x80u >> top)))  top++;
+        while (bottom < 8u && (hi & (1u << bottom))) bottom++;
+        if (top + bottom >= 8u) {
+            *out_node = (uint64_t)(g + 1u) * 8u - top;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* An aligned group whose eight bits are all clear. */
+static bool pick_group(const stm_bootstrap *a, uint64_t start_node,
+                       uint64_t *out_node)
+{
+    size_t nb = a->bitmap_bytes;
+    size_t g0 = (size_t)((start_node / 8u) % nb);
+    for (size_t k = 0; k < nb; k++) {
+        size_t g = (g0 + k) % nb;
+        if (a->bitmap[g] == 0u && group_mask(a, g) == 0xFFu) {
+            *out_node = (uint64_t)g * 8u;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whole groups a run of nnodes from `first` would break, or UINT64_MAX when
+ * a node of it is not in the view (an inconsistent view, never expected). */
+static uint64_t avail_cost_groups(const stm_bootstrap *a, uint64_t first,
+                                  uint64_t nnodes)
+{
+    uint64_t broken = 0;
+    size_t last_g = SIZE_MAX;
+    for (uint64_t i = first; i < first + nnodes; i++) {
+        if (!bit_is_set(a->avail, i)) return UINT64_MAX;
+        size_t g = (size_t)(i >> 3);
+        if (g != last_g && group_whole(a, g)) broken++;
+        last_g = g;
+    }
+    return broken;
+}
+
+static void avail_take(stm_bootstrap *a, uint64_t first, uint64_t nnodes)
+{
+    for (uint64_t i = first; i < first + nnodes; i++) {
+        size_t g = (size_t)(i >> 3);
+        if (group_whole(a, g)) a->avail_groups--;
+        bit_clear(a->avail, i);
+        a->avail_nodes--;
+    }
+}
+
+/* A reserve inside an armed commit: place by group, then hold the floor.
+ * A refusal leaves the bitmap as found, except that settled PENDING
+ * entries the search reused stay clear -- this commit's stage would sweep
+ * them anyway. */
+static stm_status reserve_in_window(stm_bootstrap *a, uint64_t start,
+                                    uint64_t nnodes, uint64_t *out_first)
+{
+    uint64_t first = 0;
+    bool ok;
+    if (nnodes == 1u)
+        ok = pick_single(a, start, &first);
+    else if (nnodes == 8u)
+        ok = pick_split_run(a, start, &first) ||
+             pick_group(a, start, &first) ||
+             find_free_run(a, start, nnodes, &first);
+    else
+        ok = find_free_run(a, start, nnodes, &first);
+    if (!ok) {
+        if (!bootstrap_reuse_settled(a, start, nnodes, &first))
+            return STM_ENOSPC;
+        if (nnodes == 1u)
+            (void)pick_single(a, start, &first);
+        else if (nnodes == 8u)
+            (void)(pick_split_run(a, start, &first) ||
+                   pick_group(a, start, &first));
+    }
+    uint64_t broken = avail_cost_groups(a, first, nnodes);
+    if (broken == UINT64_MAX) return STM_ECORRUPT;
+    if (a->avail_nodes < nnodes + a->floor_nodes ||
+        a->avail_groups < broken + a->floor_groups)
+        return STM_ENOSPC;
+    *out_first = first;
+    return STM_OK;
+}
+
 stm_status stm_bootstrap_reserve(stm_bootstrap *a, uint32_t nblocks,
                               uint64_t hint_paddr,
                               uint64_t *out_paddr)
@@ -937,8 +1121,12 @@ stm_status stm_bootstrap_reserve(stm_bootstrap *a, uint32_t nblocks,
     }
 
     uint64_t first_node = 0;
-    if (!find_free_run(a, start, nnodes, &first_node) &&
-        !bootstrap_reuse_settled(a, start, nnodes, &first_node)) {
+    if (a->avail_live) {
+        stm_status ws = reserve_in_window(a, start, nnodes, &first_node);
+        if (ws != STM_OK) return ws;
+        avail_take(a, first_node, nnodes);
+    } else if (!find_free_run(a, start, nnodes, &first_node) &&
+               !bootstrap_reuse_settled(a, start, nnodes, &first_node)) {
         return STM_ENOSPC;
     }
 
@@ -1206,6 +1394,35 @@ void stm_bootstrap_commit_defer_begin(stm_bootstrap *a, uint64_t target_gen)
     a->defer_armed    = true;
     a->defer_recorded = false;
     a->defer_gen      = 0;
+    avail_build(a, a->reuse_below_gen);
+    a->avail_live   = true;
+    a->floor_nodes  = 0;
+    a->floor_groups = 0;
+}
+
+void stm_bootstrap_commit_set_floor(stm_bootstrap *a, uint64_t nodes,
+                                    uint64_t groups)
+{
+    if (!a || !a->defer_armed) return;
+    a->floor_nodes  = nodes;
+    a->floor_groups = groups;
+}
+
+stm_status stm_bootstrap_avail(stm_bootstrap *a, uint64_t next_target_gen,
+                               uint64_t *out_nodes, uint64_t *out_groups)
+{
+    if (!a || !out_nodes || !out_groups) return STM_EINVAL;
+    if (!a->avail_live) avail_build(a, next_target_gen);
+    *out_nodes  = a->avail_nodes;
+    *out_groups = a->avail_groups;
+    return STM_OK;
+}
+
+static void avail_end(stm_bootstrap *a)
+{
+    a->avail_live   = false;
+    a->floor_nodes  = 0;
+    a->floor_groups = 0;
 }
 
 stm_status stm_bootstrap_commit_defer_stage(stm_bootstrap *a)
@@ -1238,6 +1455,7 @@ void stm_bootstrap_commit_defer_finalize(stm_bootstrap *a)
     a->defer_armed    = false;
     a->defer_recorded = false;
     a->defer_gen      = 0;
+    avail_end(a);
 }
 
 void stm_bootstrap_commit_defer_cancel(stm_bootstrap *a)
@@ -1247,6 +1465,7 @@ void stm_bootstrap_commit_defer_cancel(stm_bootstrap *a)
     a->defer_armed    = false;
     a->defer_recorded = false;
     a->defer_gen      = 0;
+    avail_end(a);
 }
 
 /* ========================================================================= */

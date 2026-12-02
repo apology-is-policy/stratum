@@ -264,9 +264,19 @@ void stm_bootstrap_close(stm_bootstrap *a);
  * restart. There is no wait when even the held-back nodes could not
  * complete a contiguous run of the requested size.
  *
- * Returns STM_ENOSPC if no run of the requested size is free, and
- * STM_EBUSY between stm_bootstrap_commit_defer_stage and _finalize, where
- * the staged bitmap is about to replace the live one.
+ * Inside an armed commit a one-node reserve takes a free node from a group
+ * (eight aligned nodes, one bitmap byte) already partly in use before it
+ * breaks a group whose eight nodes are all available, and an eight-node
+ * reserve takes a run across two partly used groups, then an aligned
+ * group, before any other run, so the units the commit still needs stay
+ * placeable; the reserve also holds the floor set
+ * by stm_bootstrap_commit_set_floor.
+ *
+ * Returns STM_ENOSPC if no run of the requested size is free or the run
+ * would cross the commit's floor, STM_ECORRUPT if the commit's view of
+ * the available nodes disagrees with the bitmap, and STM_EBUSY between
+ * stm_bootstrap_commit_defer_stage and _finalize, where the staged bitmap
+ * is about to replace the live one.
  */
 STM_MUST_USE
 stm_status stm_bootstrap_reserve(stm_bootstrap *a, uint32_t nblocks,
@@ -379,6 +389,27 @@ STM_MUST_USE
 stm_status stm_bootstrap_commit_defer_stage   (stm_bootstrap *a);
 void       stm_bootstrap_commit_defer_finalize(stm_bootstrap *a);
 void       stm_bootstrap_commit_defer_cancel  (stm_bootstrap *a);
+
+/*
+ * The armed commit's floor: a reserve that would leave fewer than `nodes`
+ * available nodes, or fewer than `groups` groups with all eight available,
+ * refuses with STM_ENOSPC. A node is available to the commit when its bit
+ * is clear or it is PENDING below the commit's target. _begin, _finalize
+ * and _cancel reset it to 0; a no-op outside an armed window.
+ */
+void stm_bootstrap_commit_set_floor(stm_bootstrap *a, uint64_t nodes,
+                                    uint64_t groups);
+
+/*
+ * The nodes and whole groups available: inside an armed window, what the
+ * commit may still reserve (its floor not subtracted); outside one, what a
+ * commit targeting `next_target_gen` would start with. Outside a window it
+ * rebuilds the view in place, so the caller excludes commits and every
+ * other caller, as for stm_bootstrap_reserve.
+ */
+STM_MUST_USE
+stm_status stm_bootstrap_avail(stm_bootstrap *a, uint64_t next_target_gen,
+                               uint64_t *out_nodes, uint64_t *out_groups);
 
 /* ========================================================================= */
 /* #791 mount-time reconcile (rollback / crash orphan reclamation).           */

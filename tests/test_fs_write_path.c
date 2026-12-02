@@ -2584,4 +2584,69 @@ STM_TEST(fs_a_write_far_past_a_small_file_is_sparse) {
     unlink(g_key_path);
 }
 
+/* OPEN-BUGS (bn): a commit that carries creates keeps the deletes' reserve
+ * on the metadata area, so filling the area stops at a commit that refuses
+ * while the reserve is intact, and after a remount deletes commit, batch
+ * after batch -- the pool can be cut down. Without the reserve the first
+ * delete commit after the remount answered STM_ENOSPC and every remount
+ * repeated it (measured: 4,700 files, then 37 free nodes after the
+ * remount and a 25-unlink commit needing more; with the reserve, 3,860
+ * files, 84 free, each such commit ~33 nodes). A 4 MiB area (248 nodes)
+ * fills in a few thousand creates. */
+STM_TEST(fs_a_full_metadata_area_can_still_be_cut_down) {
+    make_tmp("bn_full");
+    stm_fs_format_opts fopts = default_format_opts();
+    fopts.bootstrap_size_bytes = UINT64_C(4) * 1024u * 1024u;
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    uint64_t ds = 0, root = 0, d = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "bn", &ds));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds, 0755u, 0, 0, &root));
+    STM_ASSERT_OK(stm_fs_mkdir(fs, ds, root, (const uint8_t *)"d", 1, 0755u,
+                               0, 0, &d));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+
+    char nm[24];
+    unsigned i = 0, committed = 0;
+    stm_status cr = STM_OK, cs = STM_OK;
+    for (i = 0; i < 200000u; i++) {
+        int l = snprintf(nm, sizeof nm, "f%u", i);
+        uint64_t ino = 0;
+        cr = stm_fs_create_file(fs, ds, d, (const uint8_t *)nm, (uint8_t)l,
+                                0100644u, 0, 0, &ino);
+        if (cr != STM_OK) break;
+        if ((i + 1u) % 20u == 0u) {
+            cs = stm_fs_commit(fs);
+            if (cs != STM_OK) break;
+            committed = i + 1u;
+        }
+    }
+    STM_ASSERT_OK(cr);
+    STM_ASSERT_ERR(cs, STM_ENOSPC);
+    STM_ASSERT_TRUE(committed >= 1000u);
+    (void)stm_fs_unmount(fs);
+    fs = NULL;
+
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    unsigned next = 0;
+    for (unsigned batch = 0; batch < 8u; batch++) {
+        for (unsigned j = 0; j < 25u; j++, next++) {
+            int l = snprintf(nm, sizeof nm, "f%u", next);
+            STM_ASSERT_OK(stm_fs_unlink(fs, ds, d, (const uint8_t *)nm,
+                                        (uint8_t)l));
+        }
+        STM_ASSERT_OK(stm_fs_commit(fs));
+    }
+    stm_fs_stats st;
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+    STM_ASSERT_FALSE(st.wedged);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
 STM_TEST_MAIN("fs_write_path")

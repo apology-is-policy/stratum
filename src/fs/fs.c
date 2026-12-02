@@ -342,6 +342,13 @@ struct stm_fs {
     _Atomic(bool) read_only;
     _Atomic(bool) wedged;
 
+    /* An op that can grow the metadata passed its write guard since the
+     * last commit made under fs->global EX: the next commit keeps the
+     * deletes' reserve (fs_sync_commit). Only an EX commit clears it --
+     * under SH an op may pass its guard beside a CF-4 C reclaim commit
+     * and mutate after it. */
+    _Atomic(bool) meta_growing;
+
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     /* fs_testing.h's knobs; they die with the fs, so a test that fails
      * while one is armed cannot leave it to the next. */
@@ -420,7 +427,7 @@ struct stm_fs {
     }                                                                      \
 } while (0)
 
-#define FS_GUARD_WRITE(fs) do {                                            \
+#define FS_GUARD_WRITE_NOGROW(fs) do {                                     \
     if (atomic_load_explicit(&(fs)->wedged, memory_order_acquire)) {       \
         stm_rwlock_unlock(&(fs)->global);                              \
         return STM_EWEDGED;                                                \
@@ -429,6 +436,15 @@ struct stm_fs {
         stm_rwlock_unlock(&(fs)->global);                              \
         return STM_EROFS;                                                  \
     }                                                                      \
+} while (0)
+
+/* The guard of an op that can grow the metadata. Only an op that cannot
+ * (unlink, rmdir, removexattr, a free, a snapshot's delete or release, a
+ * key's eviction, the commit itself) takes the _NOGROW form, so an op not
+ * sorted defaults to keeping the deletes' reserve. */
+#define FS_GUARD_WRITE(fs) do {                                            \
+    FS_GUARD_WRITE_NOGROW(fs);                                             \
+    atomic_store_explicit(&(fs)->meta_growing, true, memory_order_release);\
 } while (0)
 
 /* 9.8-LF-3: lock-free wedge gate for the 21 pure-read ops. Pairs with
@@ -1969,6 +1985,53 @@ static void fs_werr_event_locked(stm_fs *fs, const char *line, bool always)
     fprintf(stderr, "STRATUM-FS: %s\n", line);
 }
 
+/* The deletes' reserve on the metadata area (device 0's bootstrap): what
+ * a commit carrying an op that can grow the metadata must leave available,
+ * so that after a refused commit a remount can still commit deletes. A
+ * 32nd of the area, or an eighth of a small one up to 128 nodes; eight
+ * whole groups for the units a delete commit rewrites (dataset + snapshot
+ * indices, alloc + alloc_roots, cas, repair log, keyschema, one spare), an
+ * eighth of a small area's groups. */
+#define FS_META_RESERVE_DIVISOR     32u
+#define FS_META_RESERVE_MIN_NODES   128u
+#define FS_META_RESERVE_GROUPS      8u
+
+static void fs_meta_reserve(stm_fs *fs, uint64_t *out_nodes,
+                            uint64_t *out_groups)
+{
+    *out_nodes  = 0;
+    *out_groups = 0;
+    stm_alloc *a0 = stm_sync_alloc(fs->sync, 0);
+    stm_bootstrap_stats st;
+    if (!a0 || stm_bootstrap_stats_get(stm_alloc_bootstrap(a0), &st) != STM_OK)
+        return;
+    uint64_t min_nodes = st.total_nodes / 8u;
+    if (min_nodes > FS_META_RESERVE_MIN_NODES)
+        min_nodes = FS_META_RESERVE_MIN_NODES;
+    uint64_t nodes = st.total_nodes / FS_META_RESERVE_DIVISOR;
+    if (nodes < min_nodes) nodes = min_nodes;
+    uint64_t groups = st.total_nodes / 64u;
+    if (groups > FS_META_RESERVE_GROUPS) groups = FS_META_RESERVE_GROUPS;
+    *out_nodes  = nodes;
+    *out_groups = groups;
+}
+
+/* Commit, keeping the deletes' reserve when an op that can grow the
+ * metadata ran since the last EX commit. The caller excludes every op's
+ * mutation span -- fs->global EX, or fs->txn WRLOCK under SH (CF-4 C) --
+ * so no delta joins the commit after the mark is read; `exclusive` (EX)
+ * callers clear the mark (see stm_fs.meta_growing). */
+static stm_status fs_sync_commit(stm_fs *fs, bool exclusive)
+{
+    uint64_t nodes = 0, groups = 0;
+    if (atomic_load_explicit(&fs->meta_growing, memory_order_acquire))
+        fs_meta_reserve(fs, &nodes, &groups);
+    stm_status s = stm_sync_commit_floored(fs->sync, nodes, groups);
+    if (s == STM_OK && exclusive)
+        atomic_store_explicit(&fs->meta_growing, false, memory_order_release);
+    return s;
+}
+
 stm_status stm_fs_unmount(stm_fs *fs)
 {
     if (!fs) return STM_EINVAL;
@@ -1990,7 +2053,7 @@ stm_status stm_fs_unmount(stm_fs *fs)
         if (commit_status == STM_OK) {
             /* Final commit makes everything durable. Propagate its
              * status so the caller knows if the unmount lost data. */
-            commit_status = stm_sync_commit(fs->sync);
+            commit_status = fs_sync_commit(fs, true);
         }
     }
     /* A dropped run no fsync reported (its report dies with the fs, and
@@ -2083,7 +2146,7 @@ stm_status stm_fs_free(stm_fs *fs, uint64_t paddr, uint64_t free_gen)
 {
     if (!fs) return STM_EINVAL;
     stm_rwlock_wrlock(&fs->global);
-    FS_GUARD_WRITE(fs);
+    FS_GUARD_WRITE_NOGROW(fs);
     stm_status s = stm_alloc_free(fs->alloc, paddr, free_gen);
     stm_rwlock_unlock(&fs->global);
     return s;
@@ -2225,7 +2288,7 @@ static stm_status stm_fs_commit_inner(stm_fs *fs,
 {
     if (!fs) return STM_EINVAL;
     stm_rwlock_wrlock(&fs->global);
-    FS_GUARD_WRITE(fs);
+    FS_GUARD_WRITE_NOGROW(fs);
     /* SWISS-4q-flush: drain the dirty buffer FIRST so every buffered
      * write becomes a committed extent before the three-phase sync
      * makes everything durable. Per writeback.tla::Commit, this is the
@@ -2241,7 +2304,7 @@ static stm_status stm_fs_commit_inner(stm_fs *fs,
         stm_rwlock_unlock(&fs->global);
         return fr;
     }
-    stm_status s = stm_sync_commit(fs->sync);
+    stm_status s = fs_sync_commit(fs, true);
     /* R154 P2-1: a failed stm_sync_commit is crash-equivalent — the
      * inode engine's three-phase abort dropped the in-memory tree
      * (9.6-impl-4b design §5.5). Wedge so a retry (fsync IS retryable;
@@ -5272,7 +5335,7 @@ stm_status stm_fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
     /* PARALLEL-3 impl-2: single-inode op (just the orphan). SH + pin. */
     fs_txn tx = { false };
     stm_rwlock_rdlock(&fs->global);
-    FS_GUARD_WRITE(fs);
+    FS_GUARD_WRITE_NOGROW(fs);
 
     stm_inode_index *iidx = stm_sync_inode_index(fs->sync);
     if (!iidx) {
@@ -5450,8 +5513,8 @@ static bool fs_freed_inode_cleanup_locked(stm_fs *fs,
  */
 static bool fs_post_inode_free_reclaim_locked(stm_fs *fs)
 {
-    if (stm_sync_commit(fs->sync) != STM_OK) return true;
-    if (stm_sync_commit(fs->sync) != STM_OK) return true;
+    if (fs_sync_commit(fs, false) != STM_OK) return true;
+    if (fs_sync_commit(fs, false) != STM_OK) return true;
     return false;
 }
 
@@ -5556,7 +5619,7 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
 {
     fs_txn tx = { false };
     stm_rwlock_rdlock(&fs->global);
-    FS_GUARD_WRITE(fs);
+    FS_GUARD_WRITE_NOGROW(fs);
 
     stm_inode_index  *iidx = stm_sync_inode_index(fs->sync);
     stm_dirent_index *didx = stm_sync_dirent_index(fs->sync);
@@ -9037,7 +9100,7 @@ stm_status stm_fs_removexattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     if (!fs_xattr_name_in_posix_namespace(name, name_len)) return STM_EINVAL;
 
     stm_rwlock_wrlock(&fs->global);
-    FS_GUARD_WRITE(fs);
+    FS_GUARD_WRITE_NOGROW(fs);
 
     stm_status ps = fs_xattr_require_inode(fs, dataset_id, ino);
     if (ps != STM_OK) {
@@ -11065,7 +11128,7 @@ stm_status stm_fs_create_snapshot(stm_fs *fs, uint64_t dataset_id,
      * wedge the fs in place, before the unlock — mirroring
      * stm_fs_commit. */
     {
-        stm_status cr = stm_sync_commit(fs->sync);
+        stm_status cr = fs_sync_commit(fs, true);
         if (cr != STM_OK) {
             fs_mark_wedged_locked(fs);
             stm_rwlock_unlock(&fs->global);
@@ -11128,7 +11191,7 @@ stm_status stm_fs_delete_snapshot(stm_fs *fs, uint64_t snapshot_id,
     if (snapshot_id == 0) return STM_EINVAL;
 
     stm_rwlock_wrlock(&fs->global);
-    FS_GUARD_WRITE(fs);
+    FS_GUARD_WRITE_NOGROW(fs);
 
     stm_snapshot_index *sidx = stm_sync_snapshot_index(fs->sync);
     if (!sidx) {
@@ -11274,7 +11337,7 @@ stm_status stm_fs_release_snapshot(stm_fs *fs, uint64_t snapshot_id)
     if (snapshot_id == 0) return STM_EINVAL;
 
     stm_rwlock_wrlock(&fs->global);
-    FS_GUARD_WRITE(fs);
+    FS_GUARD_WRITE_NOGROW(fs);
 
     stm_snapshot_index *sidx = stm_sync_snapshot_index(fs->sync);
     if (!sidx) {
@@ -11377,7 +11440,7 @@ stm_status stm_fs_evict_dek(stm_fs *fs, uint64_t dataset_id)
 {
     if (!fs) return STM_EINVAL;
     stm_rwlock_wrlock(&fs->global);
-    FS_GUARD_WRITE(fs);
+    FS_GUARD_WRITE_NOGROW(fs);
     /* D7-R4: encrypt this dataset's buffered writes while its key is still
      * installed. Otherwise logout strands a dirty range and every subsequent
      * whole-pool fsync fails ELOCKED, including unrelated Corvus persistence.
@@ -12698,7 +12761,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * crash-equivalent, wedge. A refusal below leaves only this: what was written
      * is durable, as if the caller had committed. */
     {
-        stm_status cr = stm_sync_commit(fs->sync);
+        stm_status cr = fs_sync_commit(fs, true);
         if (cr != STM_OK) {
             free(view_data.v);
             free(newer_ids);
@@ -12959,7 +13022,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * phase abort dropped the in-memory trees) — wedge the fs, in place
      * before the unlock. */
     {
-        stm_status cr = stm_sync_commit(fs->sync);
+        stm_status cr = fs_sync_commit(fs, true);
         if (cr != STM_OK) {
             fs_mark_wedged_locked(fs);
             stm_rwlock_unlock(&fs->global);
