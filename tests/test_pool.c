@@ -491,8 +491,8 @@ STM_TEST(pool_fs_roundtrip_populates_roster) {
      * restated here so a future version bump that forgets to
      * update this test fails loudly. */
     STM_ASSERT_EQ(stm_load_le32(ub.ub_version), STM_UB_VERSION);
-    STM_ASSERT_EQ(STM_UB_VERSION, 35u);  /* labels 2 and 3 at the recorded size, v34 -> v35 */
-    STM_ASSERT_EQ(STM_UB_VERSION_MIN_COMPAT, 35u);  /* no upgrade path */
+    STM_ASSERT_EQ(STM_UB_VERSION, 36u);  /* the device identity record, v35 -> v36 */
+    STM_ASSERT_EQ(STM_UB_VERSION_MIN_COMPAT, 36u);  /* no upgrade path */
 
     /* Roster fields are populated. */
     STM_ASSERT_EQ(stm_load_le16(ub.ub_device_count), 1u);
@@ -597,8 +597,8 @@ typedef void (*ub_mutate_fn)(stm_uberblock *ub);
 /* Format a fresh pool at `g_tmp_path`, then read the live UB, apply
  * `mutate` to it, and re-write it to the same slot, every copy, with a
  * fresh csum. A fresh format has exactly ONE populated ring slot
- * (gen=1: slot 1, a copy in each label); every other slot is zeroed via
- * format_wipe_labels. Tampering the live slot's copies is therefore
+ * (gen=1: slot 1, a copy in each label); every other ring slot is zeroed
+ * by the create's stm_sb_join_device. Tampering the live slot's copies is therefore
  * sufficient to cover every slot that matters for mount-scan. */
 static void format_and_tamper_live_ub(const char *keyfile, ub_mutate_fn mutate)
 {
@@ -1841,6 +1841,123 @@ STM_TEST(pool_remove_device_refuses_during_evacuation) {
     stm_bdev_close(d);
     stm_bdev_close(d2);
     stm_bdev_close(d3);
+    unlink(g_tmp_path);
+}
+
+/* The dead open's transitions. Declare: any live state -> FAULTED, an
+ * EVACUATING one included; again on a FAULTED slot STM_OK; device 0
+ * STM_ENOTSUPPORTED; a REMOVED slot STM_EINVAL. Remove: FAULTED only,
+ * beside an evacuation, which counts as leaving: four slots, slot 3
+ * EVACUATING, removing FAULTED slot 2 at floor 3 would leave two that
+ * stay (STM_EINVAL), at floor 2 it goes. */
+STM_TEST(pool_dead_slots_declared_and_removed_beside_an_evacuation) {
+    make_tmp("dead_beside_evac");
+    stm_bdev *d = open_fresh_device();
+    stm_pool *p = make_single_device_pool(d, POOL_UUID, DEVICE_UUID,
+                                             STM_DEV_ROLE_DATA,
+                                             STM_DEV_CLASS_SSD,
+                                             STM_DEV_STATE_ONLINE);
+    stm_bdev *dd[3];
+    for (int i = 0; i < 3; i++) {
+        char tag[32];
+        snprintf(tag, sizeof tag, "dead_beside_evac_%d", i);
+        dd[i] = open_companion_device(tag);
+        stm_pool_device add = {
+            .uuid = { 0xdea0ULL + (uint64_t)i, 0xd1d1ULL },
+            .role = STM_DEV_ROLE_DATA, .class_ = STM_DEV_CLASS_SSD,
+            .state = STM_DEV_STATE_ONLINE, .bdev = dd[i],
+        };
+        STM_ASSERT_OK(stm_pool_add_device(p, &add));
+    }
+    STM_ASSERT_OK(stm_pool_begin_evacuation(p, 3, 1));
+
+    stm_pool_lock_exclusive(p);
+    STM_ASSERT_ERR(stm_pool_declare_dead_locked(p, 0, STM_DEV_STATE_ONLINE), STM_ENOTSUPPORTED);
+    STM_ASSERT_ERR(stm_pool_remove_dead_locked(p, 2, 1), STM_EINVAL);
+    STM_ASSERT_ERR(stm_pool_declare_dead_locked(p, 2, STM_DEV_STATE_REMOVED),
+                   STM_EINVAL);
+    uint64_t h0 = stm_pool_roster_hash(p);
+    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 2, STM_DEV_STATE_ONLINE));
+    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 2, STM_DEV_STATE_ONLINE));
+    /* A second declaration naming another recorded state is refused, and
+     * the first one stands (review round 3 R3-F4). */
+    STM_ASSERT_ERR(stm_pool_declare_dead_locked(p, 2, STM_DEV_STATE_DEGRADED),
+                   STM_EINVAL);
+    STM_ASSERT_EQ((int)stm_pool_device_info(p, 2)->state,
+                  (int)STM_DEV_STATE_FAULTED);
+    /* The declaration is in memory alone: the roster a commit records,
+     * and its hash, keep slot 2 ONLINE (review round 2 R2-F1), and the
+     * declared slot is only ever removed. */
+    uint8_t enc[STM_POOL_ROSTER_BYTES];
+    stm_pool_device decd[STM_POOL_DEVICES_MAX];
+    stm_pool_roster_encode(p, enc);
+    STM_ASSERT_OK(stm_pool_roster_decode(enc, (uint16_t)stm_pool_device_count(p), decd));
+    STM_ASSERT_EQ((int)decd[2].state, (int)STM_DEV_STATE_ONLINE);
+    STM_ASSERT_EQ((int)decd[3].state, (int)STM_DEV_STATE_EVACUATING);
+    STM_ASSERT_EQ(stm_pool_roster_hash(p), h0);
+    STM_ASSERT_EQ(stm_pool_roster_hash_of_bytes(enc), h0);
+    STM_ASSERT_ERR(stm_pool_rejoin_device_locked(p, 2), STM_EINVAL);
+    STM_ASSERT_ERR(stm_pool_begin_evacuation_locked(p, 2, 1), STM_EINVAL);
+    STM_ASSERT_ERR(stm_pool_remove_dead_locked(p, 2, 3), STM_EINVAL);
+    STM_ASSERT_OK(stm_pool_remove_dead_locked(p, 2, 2));
+    STM_ASSERT_EQ((int)stm_pool_device_info(p, 2)->state,
+                  (int)STM_DEV_STATE_REMOVED);
+    STM_ASSERT(stm_pool_device_bdev(p, 2) == NULL);
+    stm_pool_roster_encode(p, enc);
+    STM_ASSERT_OK(stm_pool_roster_decode(enc, (uint16_t)stm_pool_device_count(p), decd));
+    STM_ASSERT_EQ((int)decd[2].state, (int)STM_DEV_STATE_REMOVED);
+    STM_ASSERT_ERR(stm_pool_declare_dead_locked(p, 2, STM_DEV_STATE_ONLINE), STM_EINVAL);
+    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 3, STM_DEV_STATE_EVACUATING));
+    STM_ASSERT_EQ((int)stm_pool_device_info(p, 3)->state,
+                  (int)STM_DEV_STATE_FAULTED);
+    STM_ASSERT_OK(stm_pool_remove_dead_locked(p, 3, 1));
+    /* A declared slot removed the ordinary way leaves the overlay too. */
+    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 1, STM_DEV_STATE_ONLINE));
+    STM_ASSERT_OK(stm_pool_remove_device_locked(p, 1, 0));
+    stm_pool_roster_encode(p, enc);
+    STM_ASSERT_OK(stm_pool_roster_decode(enc, (uint16_t)stm_pool_device_count(p),
+                                         decd));
+    STM_ASSERT_EQ((int)decd[1].state, (int)STM_DEV_STATE_REMOVED);
+    stm_pool_unlock_exclusive(p);
+
+    /* A slot already FAULTED, and one a roster records UNSET, are
+     * declared too, each recorded as it was (review round 3 R3-F3). */
+    stm_bdev *de[2];
+    for (int i = 0; i < 2; i++) {
+        char tag[32];
+        snprintf(tag, sizeof tag, "dead_beside_evac_e%d", i);
+        de[i] = open_companion_device(tag);
+        stm_pool_device add = {
+            .uuid = { 0xdeb0ULL + (uint64_t)i, 0xd1d1ULL },
+            .role = STM_DEV_ROLE_DATA, .class_ = STM_DEV_CLASS_SSD,
+            .state = STM_DEV_STATE_ONLINE, .bdev = de[i],
+        };
+        STM_ASSERT_OK(stm_pool_add_device(p, &add));
+    }
+    stm_pool_lock_exclusive(p);
+    STM_ASSERT_OK(stm_pool_fail_device_locked(p, 4));
+    uint64_t h4 = stm_pool_roster_hash(p);
+    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 4, STM_DEV_STATE_FAULTED));
+    STM_ASSERT_EQ(stm_pool_roster_hash(p), h4);
+    STM_ASSERT_OK(stm_pool_declare_dead_locked(p, 5, STM_DEV_STATE_UNSET));
+    STM_ASSERT_EQ((int)stm_pool_device_info(p, 5)->state,
+                  (int)STM_DEV_STATE_FAULTED);
+    stm_pool_roster_encode(p, enc);
+    STM_ASSERT_OK(stm_pool_roster_decode(enc, (uint16_t)stm_pool_device_count(p),
+                                         decd));
+    STM_ASSERT_EQ((int)decd[4].state, (int)STM_DEV_STATE_FAULTED);
+    STM_ASSERT_EQ((int)decd[5].state, (int)STM_DEV_STATE_UNSET);
+    STM_ASSERT_OK(stm_pool_remove_dead_locked(p, 5, 0));
+    stm_pool_roster_encode(p, enc);
+    STM_ASSERT_OK(stm_pool_roster_decode(enc, (uint16_t)stm_pool_device_count(p),
+                                         decd));
+    STM_ASSERT_EQ((int)decd[5].state, (int)STM_DEV_STATE_REMOVED);
+    stm_pool_unlock_exclusive(p);
+
+    stm_pool_close(p);
+    stm_bdev_close(d);
+    for (int i = 0; i < 3; i++) stm_bdev_close(dd[i]);
+    for (int i = 0; i < 2; i++) stm_bdev_close(de[i]);
     unlink(g_tmp_path);
 }
 

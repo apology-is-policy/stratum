@@ -93,7 +93,9 @@ stm_add_test(test_sync_multi test_sync_multi.c)
 # Its cases format and open pools of up to five file devices: 16 s alone on
 # the macOS host the gate runs on, past 60 s under ctest -j4 there (59.6 s
 # for its first 70 cases), 3 s to 5 s in CI.
-set_tests_properties(test_sync_multi PROPERTIES TIMEOUT 180)
+# Mostly fsync wait: 90.7 s wall on 17 s of CPU alone on a loaded mac
+# (load average 17), past 180 s under ctest -j4 beside the other suites.
+set_tests_properties(test_sync_multi PROPERTIES TIMEOUT 360)
 stm_add_test(test_scrub      test_scrub.c)
 stm_add_test(test_dcache_concurrent test_dcache_concurrent.c)
 # Its hammer runs for as long as its writer does. Under a thread sanitizer in CI
@@ -106,6 +108,9 @@ stm_add_test(test_cdc        test_cdc.c)
 stm_add_test(test_dataset    test_dataset.c)
 stm_add_test(test_snapshot   test_snapshot.c)
 stm_add_test(test_send_recv  test_send_recv.c)
+# Its wall time is fsync wait (about 10 s of CPU), which tracks the host's
+# I/O load: measured 15 to 62 s on a loaded mac, origin/main the same.
+set_tests_properties(test_send_recv PROPERTIES TIMEOUT 180)
 stm_add_test(test_repair_log test_repair_log.c)
 stm_add_test(test_inode      test_inode.c)
 stm_add_test(test_dirent     test_dirent.c)

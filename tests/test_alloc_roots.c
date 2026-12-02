@@ -309,6 +309,62 @@ STM_TEST(alloc_roots_commit_load_roundtrip) {
     unlink(g_tmp_path);
 }
 
+/* A removed entry is gone from the committed roots: the count drops, the
+ * next commit emits a new root, and a reload has no entry for the device.
+ * Removing it again answers STM_ENOENT and leaves the handle clean (the
+ * next commit returns the same root); bad arguments STM_EINVAL. */
+STM_TEST(alloc_roots_remove_drops_the_entry) {
+    make_tmp("rm");
+    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
+    open_fresh(&d, &b);
+    stm_alloc_roots *r = NULL;
+    STM_ASSERT_OK(stm_alloc_roots_create(d, b, &r));
+    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r, METADATA_KEY,
+                                                   POOL_UUID, DEVICE_UUID));
+    uint8_t cs0[32], cs1[32];
+    csum_pattern(cs0, 0x10);
+    csum_pattern(cs1, 0x20);
+    STM_ASSERT_OK(stm_alloc_roots_set(r, 0, 0xf000, cs0, 1u));
+    STM_ASSERT_OK(stm_alloc_roots_set(r, 1, 0xf100, cs1, 1u));
+    uint64_t p1 = 0; uint8_t c1[32];
+    STM_ASSERT_OK(stm_alloc_roots_commit(r, 1u, &p1, c1));
+
+    STM_ASSERT_ERR(stm_alloc_roots_remove(NULL, 1), STM_EINVAL);
+    STM_ASSERT_ERR(stm_alloc_roots_remove(r, STM_POOL_DEVICES_MAX), STM_EINVAL);
+    STM_ASSERT_OK(stm_alloc_roots_remove(r, 1));
+    STM_ASSERT_EQ(stm_alloc_roots_count(r), 1u);
+    uint64_t gone = 0;
+    STM_ASSERT_ERR(stm_alloc_roots_get(r, 1, &gone, NULL, NULL), STM_ENOENT);
+    uint64_t p2 = 0; uint8_t c2[32];
+    STM_ASSERT_OK(stm_alloc_roots_commit(r, 2u, &p2, c2));
+    STM_ASSERT(p2 != p1);
+
+    STM_ASSERT_ERR(stm_alloc_roots_remove(r, 1), STM_ENOENT);
+    uint64_t p3 = 0; uint8_t c3[32];
+    STM_ASSERT_OK(stm_alloc_roots_commit(r, 3u, &p3, c3));
+    STM_ASSERT_EQ(p3, p2);
+    STM_ASSERT_EQ(memcmp(c3, c2, 32), 0);
+
+    stm_alloc_roots_close(r);
+    stm_bootstrap_close(b);
+    stm_bdev_close(d);
+    reopen(&d, &b);
+    stm_alloc_roots *r2 = NULL;
+    STM_ASSERT_OK(stm_alloc_roots_open(d, b, &r2));
+    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r2, METADATA_KEY,
+                                                   POOL_UUID, DEVICE_UUID));
+    STM_ASSERT_OK(stm_alloc_roots_load_at(r2, p2, 2u, c2));
+    STM_ASSERT_EQ(stm_alloc_roots_count(r2), 1u);
+    uint64_t p = 0; uint8_t cs[32];
+    STM_ASSERT_OK(stm_alloc_roots_get(r2, 0, &p, cs, NULL));
+    STM_ASSERT_EQ(p, 0xf000u);
+    STM_ASSERT_ERR(stm_alloc_roots_get(r2, 1, &p, NULL, NULL), STM_ENOENT);
+    stm_alloc_roots_close(r2);
+    stm_bootstrap_close(b);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 /* ========================================================================= */
 /* Idempotency (R14b-style).                                                  */
 /* ========================================================================= */

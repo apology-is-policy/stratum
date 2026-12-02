@@ -23,6 +23,7 @@
 
 #include <stratum/pool.h>
 #include <stratum/hash.h>
+#include <stratum/super.h>
 #include <stratum/block.h>
 #include <stratum/rwlock.h>
 
@@ -63,6 +64,16 @@ struct stm_pool {
      * Protected by the rwlock above. Non-_locked mutators refuse
      * STM_EBUSY when their target slot matches the claim. */
     uint16_t         replace_claim;
+    /* The dead open's declaration (stm_pool_declare_dead_locked), in
+     * memory alone: a declared slot is FAULTED here, and the roster this
+     * pool encodes and hashes keeps the state it had before, so no claim
+     * or commit records the declaration and a disk whose removal never
+     * landed comes back as itself (review round 2 R2-F1). */
+    uint64_t         declared;
+    uint8_t          declared_state[STM_POOL_DEVICES_MAX];
+    /* A dead open that failed once it declared or removed a slot left
+     * this roster ahead of the disks (stm_pool_spend). */
+    bool             spent;
 };
 
 /* ========================================================================= */
@@ -111,6 +122,28 @@ static uint64_t hash_of_devs(const stm_pool_device *devs, size_t count)
     return stm_pool_roster_hash_of_bytes(buf);
 }
 
+/* The roster as a commit records it: a declared slot as it was. */
+static void encode_pool(const stm_pool *p, uint8_t out[STM_POOL_ROSTER_BYTES])
+{
+    encode_all(p->devices, p->device_count, out);
+    for (size_t i = 0; i < p->device_count && i < 64u; i++) {
+        if ((p->declared >> i) & 1u)
+            out[i * STM_POOL_ROSTER_SLOT_SIZE + OFF_STATE] = p->declared_state[i];
+    }
+}
+
+static void pool_rehash(stm_pool *p)
+{
+    uint8_t buf[STM_POOL_ROSTER_BYTES];
+    encode_pool(p, buf);
+    p->roster_hash = stm_pool_roster_hash_of_bytes(buf);
+}
+
+static bool slot_declared(const stm_pool *p, uint16_t id)
+{
+    return id < 64u && ((p->declared >> id) & 1u) != 0;
+}
+
 /* ========================================================================= */
 /* Public encode / decode.                                                    */
 /* ========================================================================= */
@@ -118,7 +151,7 @@ static uint64_t hash_of_devs(const stm_pool_device *devs, size_t count)
 void stm_pool_roster_encode(const stm_pool *p,
                               uint8_t out[STM_POOL_ROSTER_BYTES])
 {
-    encode_all(p->devices, p->device_count, out);
+    encode_pool(p, out);
 }
 
 stm_status stm_pool_roster_decode(const uint8_t in[STM_POOL_ROSTER_BYTES],
@@ -580,10 +613,15 @@ stm_status stm_pool_add_device_locked(stm_pool *p,
      * whatever an earlier scan of this handle set. */
     stm_bdev_set_layout_bytes(slot.bdev, slot.size_bytes);
 
+    /* The device's identity goes down before any uberblock can name it
+     * (specs/roster.tla, BeginAdd), and clears what it held. */
+    stm_status js = stm_sb_join_device(slot.bdev, p->pool_uuid, slot.uuid);
+    if (js != STM_OK) return js;
+
     /* Append + rehash. Matches the TLA model's AddDevice action. */
     p->devices[p->device_count] = slot;
     p->device_count++;
-    p->roster_hash = hash_of_devs(p->devices, p->device_count);
+    pool_rehash(p);
 
     return STM_OK;
 }
@@ -680,12 +718,13 @@ stm_status stm_pool_remove_device_locked(stm_pool *p, uint16_t device_id,
      * role, class remain historical (harmless — slot's role in the
      * pool is done). */
     slot->state = STM_DEV_STATE_REMOVED;
+    p->declared &= ~(UINT64_C(1) << device_id);
     slot->bdev  = NULL;
 
     /* Recompute roster_hash. The changed state byte + cleared bdev
      * ptr (which doesn't affect encoding — bdev isn't on-disk) mean
      * the encoded bytes change → new hash. */
-    p->roster_hash = hash_of_devs(p->devices, p->device_count);
+    pool_rehash(p);
 
     return STM_OK;
 }
@@ -722,6 +761,8 @@ stm_status stm_pool_begin_evacuation_locked(stm_pool *p, uint16_t device_id,
     if (device_id == 0) return STM_ENOTSUPPORTED;
 
     stm_pool_device *slot = &p->devices[device_id];
+    /* A slot the dead open declared is only ever removed. */
+    if (slot_declared(p, device_id)) return STM_EINVAL;
     /* Only ONLINE / FAULTED are eligible. REMOVED is a burned tombstone;
      * EVACUATING is the one we're about to become — double-begin is a
      * caller bug (should call evacuation_step instead). */
@@ -761,7 +802,7 @@ stm_status stm_pool_begin_evacuation_locked(stm_pool *p, uint16_t device_id,
     if ((live - 1) < redundancy_floor) return STM_EINVAL;
 
     slot->state = STM_DEV_STATE_EVACUATING;
-    p->roster_hash = hash_of_devs(p->devices, p->device_count);
+    pool_rehash(p);
     return STM_OK;
 }
 
@@ -814,8 +855,9 @@ stm_status stm_pool_finish_evacuation_locked(stm_pool *p, uint16_t device_id)
      * pool a borrowed view into sync's allocs[]. */
 
     slot->state = STM_DEV_STATE_REMOVED;
+    p->declared &= ~(UINT64_C(1) << device_id);
     slot->bdev  = NULL;
-    p->roster_hash = hash_of_devs(p->devices, p->device_count);
+    pool_rehash(p);
     return STM_OK;
 }
 
@@ -854,8 +896,81 @@ stm_status stm_pool_fail_device_locked(stm_pool *p, uint16_t device_id)
     if (slot->state != STM_DEV_STATE_ONLINE) return STM_EINVAL;
 
     slot->state = STM_DEV_STATE_FAULTED;
-    p->roster_hash = hash_of_devs(p->devices, p->device_count);
+    pool_rehash(p);
     return STM_OK;
+}
+
+/* The dead open's declaration (stm_sync_open_dead): a live slot whose
+ * device is missing turns FAULTED whatever its state, an evacuation in
+ * flight included -- nothing can read the device it drains. */
+stm_status stm_pool_declare_dead_locked(stm_pool *p, uint16_t device_id,
+                                        stm_device_state recorded)
+{
+    if (!p) return STM_EINVAL;
+    if (p->read_only) return STM_EROFS;
+    /* device_count never passes STM_POOL_DEVICES_MAX; said here too, where
+     * the index and the declared mask's shift need it in sight. */
+    if ((size_t)device_id >= p->device_count || device_id >= STM_POOL_DEVICES_MAX)
+        return STM_EINVAL;
+    if (device_id == 0) return STM_ENOTSUPPORTED;
+    stm_pool_device *slot = &p->devices[device_id];
+    if (slot->state == STM_DEV_STATE_REMOVED) return STM_EINVAL;
+    if (recorded == STM_DEV_STATE_REMOVED || !state_in_range(recorded))
+        return STM_EINVAL;
+    if (slot_declared(p, device_id))
+        return p->declared_state[device_id] == (uint8_t)recorded ? STM_OK
+                                                                 : STM_EINVAL;
+    p->declared_state[device_id] = (uint8_t)recorded;
+    p->declared |= UINT64_C(1) << device_id;
+    slot->state = STM_DEV_STATE_FAULTED;
+    pool_rehash(p);
+    return STM_OK;
+}
+
+/* The dead open's removal of a slot it declared: FAULTED -> REMOVED, also
+ * beside an evacuation in flight (R17 P2-2's refusal would strand the
+ * pool: finishing the evacuation needs a writable session, and the dead
+ * slot keeps every session read-only), so each EVACUATING slot counts as
+ * leaving against the floor, as its finish will make it. */
+stm_status stm_pool_remove_dead_locked(stm_pool *p, uint16_t device_id,
+                                       size_t redundancy_floor)
+{
+    if (!p) return STM_EINVAL;
+    if (p->read_only) return STM_EROFS;
+    if ((size_t)device_id >= p->device_count) return STM_EINVAL;
+    if (device_id == 0) return STM_ENOTSUPPORTED;
+    stm_pool_device *slot = &p->devices[device_id];
+    if (slot->state != STM_DEV_STATE_FAULTED) return STM_EINVAL;
+    size_t stay = 0;
+    for (size_t i = 0; i < p->device_count; i++) {
+        if (p->devices[i].state != STM_DEV_STATE_REMOVED &&
+            p->devices[i].state != STM_DEV_STATE_EVACUATING)
+            stay++;
+    }
+    if (stay == 0 || stay - 1 < redundancy_floor) return STM_EINVAL;
+    slot->state = STM_DEV_STATE_REMOVED;
+    p->declared &= ~(UINT64_C(1) << device_id);
+    slot->bdev  = NULL;
+    pool_rehash(p);
+    return STM_OK;
+}
+
+void stm_pool_spend(stm_pool *p, bool removed)
+{
+    if (!p) return;
+    stm_rwlock_wrlock(&p->lock);
+    if (removed || p->declared != 0) p->spent = true;
+    stm_rwlock_unlock(&p->lock);
+}
+
+bool stm_pool_spent(const stm_pool *p)
+{
+    if (!p) return false;
+    stm_pool *mp = (stm_pool *)p;
+    stm_rwlock_rdlock(&mp->lock);
+    bool v = mp->spent;
+    stm_rwlock_unlock(&mp->lock);
+    return v;
 }
 
 stm_status stm_pool_fail_device(stm_pool *p, uint16_t device_id)
@@ -884,11 +999,12 @@ stm_status stm_pool_rejoin_device_locked(stm_pool *p, uint16_t device_id)
      * P5-4d-β. Pre-β, mirror_read falls back to other replicas when
      * the stale content's csum fails. */
     if (slot->state != STM_DEV_STATE_FAULTED) return STM_EINVAL;
+    if (slot_declared(p, device_id)) return STM_EINVAL;
     /* Its device is gone: an ONLINE slot has one (stm_pool_open). */
     if (!slot->bdev) return STM_ENODEV;
 
     slot->state = STM_DEV_STATE_ONLINE;
-    p->roster_hash = hash_of_devs(p->devices, p->device_count);
+    pool_rehash(p);
     return STM_OK;
 }
 

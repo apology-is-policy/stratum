@@ -31,7 +31,7 @@ chapter as specs get wider cross-reference tables).
 | `merkle.tla` | 4 | Per-node Merkle chain. | bounded | — |
 | `key_schema.tla` | 7 / TLY-A3 | Per-dataset key state machine + TLY-A3-keyslot mount machine (`wrapper_identity` + mount FSM + `MountResolvesKeyBeforeData`) + TLY-A3-keyslot-wrap UNWRAP-binding: `unwrap_path` tracking + `UnwrapUsesWrapBinding` — a mount that resolves a CORVUS slot sends corvus the same dataset-path binding the slot's WRAP recorded; a mismatch makes corvus reject the envelope → unmountable pool. | bounded | `key_schema_mount_serve_before_resolve_buggy.cfg`, `key_schema_unwrap_wrong_path_buggy.cfg` |
 | `quorum.tla` | 5 | Multi-device commit + mount-claim; the mount reads the ONLINE devices (vote 153) and picks content from each device's ring slot of the gen it takes (OPEN-BUGS (ah)). | 46473 distinct states; `quorum_faults.cfg` (one fault) 231200; `quorum_retry.cfg` (the code's retry) 164938; `quorum_faults_retry.cfg` (one fault, the divergent retry) 841565; `quorum_pick.cfg` (four devices, two commits) 227801; `quorum_pick_faults.cfg` (four devices, one fault, three commits; outside CI) no violation in 13410453 distinct states to depth 53; the run was killed (SIGKILL, not by its runner) after about 35 h with 400644 states queued, so it is unfinished (each under the dead-slot VIEW and SYMMETRY) | `quorum_buggy.cfg`, `quorum_mount_buggy.cfg`, `quorum_pick_buggy.cfg`, `quorum_ring_buggy.cfg`, `quorum_hidden_buggy.cfg`, `quorum_intact_buggy.cfg` |
-| `roster.tla` | 5 | Roster changes, one device added or removed per commit, across a crash, and the pool to open from any set of devices: the pick (PreferOwn), the scan's answer (newest accepted roster, the tie rule, the acknamed poison, the handle bound) and the plain open's check (vote 164; OPEN-BUGS (s), (aq), (as), (aw)). | `roster_rm.cfg` (3 -> 2 -> 1) 492628 distinct states, depth 29; `roster.cfg` (3+1) 1278340, depth 32; `roster_rmadd.cfg` (a remove, an add) 5071464, depth 36; `roster_faults.cfg` (3+1, one fault) 7670040, depth 34; `roster_rm4.cfg` (4 -> 3) 181401, depth 26; `roster_1p1.cfg` 1436 and `roster_2p1.cfg` 16284 (2026-11-30, the spec before its faster rewrite, which was checked equivalent); `roster_rm1.cfg` no violation to depth 24 (530152 distinct, capped); `roster_4p1.cfg` no violation to depth 27 (10789186 distinct, capped). Without the joint ack (one device per change): `roster_rmadd_noj` 5623368, `roster_faults_noj` 7670040, `roster_rm4_noj` 201141, `roster_rm_nojoint_buggy` 498964, `roster_q1ack1_buggy` 1278340 hold (the last two named before their results); so does `roster_ack_buggy` 492628 (its case needs five devices); `roster_4p1_noj` no violation to depth 26 (10366053, capped) | `roster_today_buggy`, `roster_rm_today_buggy`, `roster_rm_code`, `roster_q1ack_buggy`, `roster_k2_buggy`, `roster_oldfirst_buggy`, `roster_oldscan_buggy`, `roster_strict_tie_buggy`, `roster_nopoison_buggy`, `roster_plain_buggy`, `roster_named_buggy`, `roster_largest_buggy`, `roster_preferown_rmtoday_buggy`, `roster_leaverfirst_buggy`, `roster_leaverfirst_noj_buggy` (`roster_4p1_q1ack_buggy`: no violation to its cap) |
+| `roster.tla` | 5 | Roster changes, one device added or removed per commit, across a crash, and the pool to open from any set of devices: the pick (PreferOwn), the scan's answer (newest accepted roster, the tie rule, the acknamed poison, the handle bound) and the plain open's check (vote 164; OPEN-BUGS (s), (aq), (as), (aw)). | Votes 165 and 166 and the dead open (the file as of review round 3, 2026-12-01/02): `roster_dead.cfg` 26178100 distinct states, depth 34; `roster_dead_swap.cfg` 23149548, depth 32; `roster_faults.cfg` 33960582, depth 34, and `roster_faults_noj.cfg` the same (with the final written to the added device first, a quorum of the new roster holds the added device and a quorum of the old, so the joint ack adds nothing there); `roster_swap.cfg` (a blank disk swapped in) 29268647, depth 33; `roster_cc.cfg` (the code's scan count, `ScanReadsAll` FALSE) 5660097, depth 32; `roster_1p1_cc` 1436, `roster_2p1_cc` 19304, `roster_rm4_cc` 965579 (depth 26), `roster_rm_cc` 2044816; `roster_ack_buggy` 2048848 and `roster_rm_nojoint_buggy` 2075344 hold. No violation to a cap: `roster_dead_back.cfg` to depth 21 (46178488 distinct, 3 h; `roster_dead_back_reach` reaches its case at depth 15), `roster_dead5.cfg` to depth 12 (19437241, 2 h), `roster_dead_cc` to depth 24 (16662460, 1 h), `roster_rmadd_cc` to depth 26 (8414923, 1 h), `roster_swap_cc` and `roster_faults_cc` to depth 25 (13483088 and 14278279, 1 h each), `roster_q1ack1_buggy` (3792720, 40 min); TLC's simulation mode (random behaviours to depth 40, 40 min each): `roster_dead5` 236666 traces (5703589 states, mean length 8), `roster_dead_back` 577523 traces (8794211 states, mean length 6), no violation in either. Vote 164's model (2026-11-30): `roster_rm.cfg` (3 -> 2 -> 1) 492628 distinct states, depth 29; `roster.cfg` (3+1) 1278340, depth 32; `roster_rmadd.cfg` (a remove, an add) 5071464, depth 36; `roster_faults.cfg` (3+1, one fault) 7670040, depth 34; `roster_rm4.cfg` (4 -> 3) 181401, depth 26; `roster_1p1.cfg` 1436 and `roster_2p1.cfg` 16284 (2026-11-30, the spec before its faster rewrite, which was checked equivalent); `roster_rm1.cfg` no violation to depth 24 (530152 distinct, capped); `roster_4p1.cfg` no violation to depth 27 (10789186 distinct, capped). Without the joint ack (one device per change): `roster_rmadd_noj` 5623368, `roster_faults_noj` 7670040, `roster_rm4_noj` 201141, `roster_rm_nojoint_buggy` 498964, `roster_q1ack1_buggy` 1278340 hold (the last two named before their results); so does `roster_ack_buggy` 492628 (its case needs five devices); `roster_4p1_noj` no violation to depth 26 (10366053, capped) | `roster_today_buggy`, `roster_rm_today_buggy`, `roster_rm_code`, `roster_q1ack_buggy`, `roster_k2_buggy`, `roster_oldfirst_buggy`, `roster_oldscan_buggy`, `roster_strict_tie_buggy`, `roster_nopoison_buggy`, `roster_plain_buggy`, `roster_named_buggy`, `roster_largest_buggy`, `roster_preferown_rmtoday_buggy`, `roster_leaverfirst_buggy`, `roster_leaverfirst_noj_buggy` (`roster_4p1_q1ack_buggy`: no violation to its cap); votes 165 and 166: `roster_noident_buggy`, `roster_stall_buggy`, `roster_swap_ubplace_buggy`; the dead open: `roster_dead_nolevel_buggy`, `roster_dead_uncounted_buggy`, `roster_dead_ownx_buggy`; witnesses that must fail: `roster_dead_reach`, `roster_dead_back_reach` |
 | `metadata_nonce.tla` | 5 | Per-device paddr-stamping for nonces. | 51939 states | `metadata_nonce_buggy.cfg` |
 | `device_lifecycle.tla` | 5 | Roster state machine (add/remove/fail/rejoin). | large cfg: 10.6M states at depth 21 | `device_lifecycle_buggy.cfg` |
 | `evac.tla` | 5 | Per-block evacuation atomicity. | 13 states, depth 5 | `evac_buggy.cfg`, `evac_remove_no_drain_buggy.cfg` |
@@ -303,6 +303,32 @@ before vote 153) fails `MountKeepsPublished`: a final two devices of three
 acknowledged, one faulted at the next mount, which takes the gen before
 it and writes its claim over the other's copy.
 
+The newest possible (vote 166, `MountNewestPossible`): with an unknown
+vote the mount no longer refuses whenever the unknown votes could raise
+the gen. It takes the newest gen from `VisibleQuorumGen` to `MountHigh`
+at which a content held there could have been acknowledged -- its
+holders, the hidden slots and the unknown votes reaching a quorum
+(`TopGen`) -- and mounts there by the ring pick, refusing a tie; with
+none above `VisibleQuorumGen` it reads that gen as before. A device read
+more than one gen past the gen taken refuses it, as the code's handle
+bound does. `MountAtAuthoritative` now reads: no mount takes a gen below
+`AuthoritativeGen`; it may take a commit nothing acknowledged above it,
+which loses nothing. An open that takes a gen above `VisibleQuorumGen`
+leans on an unknown vote and is read-only: it writes no claim (vote 163
+Q1, OPEN-BUGS (an)). The model found the need: writable, such an open
+claimed on the devices it read, each open one gen higher, until the
+unknown device came back beside a ring every open then refused by the
+handle bound (`NewestNearAuth` failed in `quorum_faults.cfg`, the first
+run of the revision). `MountNotStuckUnknown`: one device unknown, the
+others online, no coordinator in flight, one content that could have been
+acknowledged at the newest such gen, and no device past it and the next
+-- the open mounts. `quorum_stall_buggy.cfg` (`MountNewestPossible=FALSE`,
+vote 153's rule) fails it (110 states). Runs of 2026-12-01 (12 workers):
+`quorum.cfg` 45727 distinct states, depth 37; `quorum_retry.cfg` 166986,
+39; `quorum_pick.cfg` 226039, 42; `quorum_faults.cfg` 231347, 38;
+`quorum_faults_retry.cfg` 841098, 41; every buggy cfg fails the
+invariant it failed before.
+
 The newest-only content pick (Stratum (r) round 1 F2; `NewestPick`, the
 model with `RingRead=FALSE`): of the devices read at exactly the gen it
 takes, the mount takes a content a quorum of them holds when a
@@ -397,30 +423,117 @@ roster change per commit (`AddMany=FALSE`); a crash can stop a commit
 after any device write. An open is the plain open handed one roster
 (`stm_sync_open_ex`) or the scan over any set of devices
 (`stm_sync_scan_roster`) followed by the open of the roster it answers.
-The pick is `quorum.tla`'s ring read over one roster's devices. Init has
-every device holding the first uberblock, and the code makes that true: a
-fresh pool's first commit needs every live device (a retry whose final
-differs from the one tried wedges), and an open's claim needs every
-member that holds no uberblock (a pool whose first commit failed short
-of it, or one holding uberblock bytes only outside their slots) and,
-while the newest uberblock is the first, every member it cannot read; it
-goes to those first, since no scan can place a device that holds none. A
-device that loses its uberblocks, or a blank disk put in a slot, that the
-open cannot read after gen 1 is outside this (and outside the model,
-which has neither): after a crash that leaves the live devices at
-different gens every open refuses.
-Vote 165's device identity record closes it.
+The pick is `quorum.tla`'s ring read over one roster's devices.
+Vote 165 (the identity revision): every device holds an identity record
+from its join (the create, `BeginAdd`; `ident`), and a device is placed
+by that alone (`IdentityPlaces`, `Placed`): placed with no uberblock it
+is a member that missed every commit, a vote of gen 0; without a record
+it is missing, an unknown vote. So Init is the first commit acknowledged
+at a quorum of Old (`QuorumInit`), not at every device. `Swap(d)` puts a
+blank disk in d's slot, its ring and identity gone (`MaxSwaps`), and
+writes to a swapped slot land without an identity. Placing a device by
+its uberblocks as well (`PlaceByUb`) is refuted by
+`roster_swap_ubplace_buggy`: a reservation written onto a swapped disk
+made it read as a member that missed the claim before it, two lone
+contents of that gen tied, and the failed add's old reservation was
+mounted. `IdentityPlaces=FALSE` is the code before vote 165
+(`roster_noident_buggy`: a member that missed the first commit is never
+placed, and `ScanNotStuck` fails in 4 steps, OPEN-BUGS (bc)).
+
+Vote 166: the pick is `quorum.tla`'s newest possible (`NewestPossible`):
+the newest gen from VQG to the highest gen read at which a content held
+there could have been acknowledged, the unknown votes counted, mounted
+when only one could have been; an open taking a gen above VQG is
+read-only (`MountAs(X, a, c, ro)`, ro when a > VQG).
+`roster_stall_buggy` (vote 153's rule) fails `PickNotStuckUnknown`.
+A content could have been acknowledged only by a quorum of the roster it
+carries (`OwnRoster`, `MayAck`): its holders in that roster plus that
+roster's unknown votes, against that roster's quorum, in `TopG` and in
+the ring check alike. Counted in the roster being picked instead, a
+remove of a dead device that crashed after its final reached one
+survivor read that final as possibly acknowledged through the dead
+device's vote, a vote the final's own roster no longer holds; neither
+roster's pick then took its own content, and the pool never opened again
+(`roster_dead_ownx_buggy` fails `DeadNotStuck` in 13 states, a finding
+of the model).
+
+The dead open (vote 163 Q1, OPEN-BUGS (ap); `DeadOpen(X)`, `MaxDead`): an
+open that declares devices of X it cannot read dead, any of the unknown
+votes (the code: every missing slot, while a placed device whose ring
+cannot be read stays an undeclared unknown vote). The pick still counts
+them unknown votes (`DeadCounted`), so it answers what the plain open
+would. They stay FAULTED in the session's memory (`s_dead`), never
+written and not reattached while it lasts. No claim or commit records the
+declaration: a crash loses it, and a declared device may come back as
+itself (`Rejoin`) until its remove's final drops it; the contract: once
+removed, a disk comes back only as a new device. Review round 2 R2-F1
+found the code recording it: the claim's roster carried the slot
+FAULTED, a claim cut on one device was adopted by a later pick, and the
+disk, back, was never written again, so with another device lost no open
+could level onto it. The model had no roster states and could not see
+it; its declaration was durable at the claim's acknowledgement, which
+also kept a declared device from coming back after a crash. Both now
+follow the code's fix (the pool encodes a declared slot's recorded state
+until its removal, `stm_pool_declare_dead_locked`), and `dead` is a
+history of acknowledged declarations. Review round 3 found that history
+too broad twice over: `MaxDead` bounded every declaration ever
+acknowledged, so a declared device back as itself and then another lost,
+the case round 2's fix was made for, was out of reach (R3-F2); and
+`DeadNotStuck` asked an answer once a declared device that came back was
+lost again, where the model gives a cut claim and a cut reservation at
+one gen two contents and the code's, built from one tree and roster, are
+one (R3-F1). `back` holds the dead devices that came back since their
+last acknowledged declaration: `MaxDead` bounds `dead \ back` with the
+new declaration, `DeadNotStuck` treats a device in `back` as an ordinary
+fault, and `roster_dead_back.cfg` (three devices, two faults, two
+removes) reaches the case, `roster_dead_back_reach.cfg` its witness
+(`DeadBackUnreached`, which must fail). A gen above VQG leans on
+unknown votes that may so come back, so the dead open first makes it
+visible (`DeadLevels`: `LevelAs`, `WriteLevel`, `CheckLevel`), writing
+the content it took at its gen to its roster's devices until a quorum
+holds it, and claims at the next. Review round 1 F1 found the case the
+first model hid by making the declaration durable at the open: a claim
+written straight above VQG and cut on one device left it two gens past
+every gen a quorum held once a vote it leaned on read again, and every
+open refused (`roster_dead_nolevel_buggy` fails `ScanNotStuck` in 9
+states, the reviewer's probe). `roster_dead5.cfg` takes five devices
+and two faults, one declared and one an undeclared unknown vote.
+Each dead device is then removed, one roster change per commit, and
+while a declared device is in the session's roster and still missing
+the session changes nothing else (`DeadPending`: no add, no commit, a
+remove only of such a device). The model found that rule too: a session that removed a live
+device first left a roster still holding the dead one, whose final on
+one survivor could have been acknowledged with the dead vote and could
+never be read by its own roster's quorum (`roster_dead` and
+`roster_dead_swap` failed `DeadNotStuck`). `DeadCounted=FALSE`, the
+survivors deciding alone as a smaller pool, is
+`roster_dead_uncounted_buggy` (`MountKeepsPublished`: a rollback).
+`roster_dead_reach.cfg` checks only `DeadNeverRemoved`, a reachability
+witness that must fail: a dead device's remove commits.
 
 Invariants:
 - `MountKeepsPublished` -- no mount loses the last acknowledged final
   or claim: not below its gen, and at its gen only its content.
 - `MountIntact` -- no mount picks a tree an acknowledged claim or final
   freed.
-- `ScanNotStuck` -- with no session and every device handed in and
-  readable, the scan answers.
-- `ScanAnswersCurrent` -- after a crash with no write in flight, handed
-  every device of the session's roster and any others, the scan answers
-  (OPEN-BUGS (as)).
+- `ScanNotStuck` -- with no session, every device handed in and
+  readable, and no disk swapped, the scan answers. With a swap it need
+  not: a blank disk in a slot beside live devices at different gens is
+  an unknown vote that could hold the newest acknowledged commit, and
+  the open refuses when two contents could have been acknowledged there.
+- `PickNotStuckUnknown` (vote 166) -- after a crash, the session's
+  roster read without one device (faulted, or a disk swapped in), one
+  content at the newest gen that could have been acknowledged, and no
+  device past that gen and the next: the pick answers
+  (`a_blank_disk_swapped_in_is_missing` mounts it read-only).
+- `DeadNotStuck` (vote 163 Q1) -- every faulted device dead and not
+  back since its declaration, every live device holding its identity:
+  the scan over every device it can read answers (a declared device that
+  came back is read), a dead device's remove that crashed mid-change
+  included.
+- `ScanAnswersCurrent` -- after a crash with no write in flight and no
+  disk swapped, handed every device of the session's roster and any
+  others, the scan answers (OPEN-BUGS (as)).
 
 Each toggle FALSE is a design the model refutes: `AddOldRes` and
 `RemoveLikeAdd` (`roster_today_buggy`, `roster_rm_today_buggy`: the
@@ -431,42 +544,89 @@ and without the joint ack `roster_leaverfirst_noj_buggy`), `PreferOwn`
 `TiePossible` (`roster_strict_tie_buggy`), `Poison` "none"
 (`roster_nopoison_buggy`) and "named" (`roster_named_buggy`),
 `PlainChecks` (`roster_plain_buggy`, OPEN-BUGS (aw)), `AddMany=TRUE`
-(`roster_k2_buggy`, and without the joint ack `roster_q1ack_buggy`).
+(`roster_k2_buggy`, `MountKeepsPublished` since vote 166: the old
+roster's quorum and the new one's need not meet when two devices join at
+once, and the newest possible pick, handed the two added devices and one
+old one, takes the add's final over a claim the old roster acknowledged;
+and without the joint ack `roster_q1ack_buggy`),
+`IdentityPlaces` (`roster_noident_buggy`), `PlaceByUb=TRUE`
+(`roster_swap_ubplace_buggy`), `NewestPossible` (`roster_stall_buggy`),
+`OwnRoster` (`roster_dead_ownx_buggy`), `DeadCounted`
+(`roster_dead_uncounted_buggy`) and `DeadLevels`
+(`roster_dead_nolevel_buggy`).
+`ScanReadsAll` (review round 1 F5): TRUE, the design, the scan's pick
+of a roster X counts every placed handle toward a content's own roster;
+FALSE, the code's count, a device of the content's roster outside X is an
+unknown vote (`H \cap X` in `MayAck`), which over-counts possibility. The
+`roster_*_cc.cfg` configurations run the code's count over the design
+cfgs' bounds; any violation would be a commit the code's scan loses.
+`roster_1p1_cc` (1436 states), `roster_2p1_cc` (19304), `roster_rm4_cc`
+(965579, depth 26) and `roster_rm_cc` (2044816) pass; the rest are in
+the results table when run.
 `JointAck` is refuted by no run with one device per change and is kept
 (vote 164). The Poison "acknamed" rule's handle condition matters only
 with five devices or more (`roster_ack_buggy` holds at three), argued by
 hand and tested (`scan_roster_answers_a_pool_that_removed_four`).
 `roster_rm_code.cfg` is the code before vote 164 under the safety
-invariants alone: `MountKeepsPublished` fails.
+invariants alone, vote 153's pick and possibility rule included
+(`NewestPossible` and `OwnRoster` FALSE): `MountKeepsPublished` fails.
+
+`OwnRoster` is the root of vote 164's rollback family. Counted in the
+roster being picked, a content another roster's quorum acknowledged could
+read as impossible, and four of vote 164's traces lost one that way: an
+add's final beside the claim the old roster acknowledged at that gen,
+taken by the four-device roster's scan (`roster_nopoison_buggy`) or its
+plain open (`roster_plain_buggy`), and a remove's reservation carrying
+the new roster beside the old roster's acknowledged claim
+(`roster_rm_code`, and with `PreferOwn` but not `RemoveLikeAdd`
+`roster_preferown_rmtoday_buggy`). With `OwnRoster` an acknowledged
+content always could have been, and none of the four fails: each exhausts its state
+space or runs out its time cap clean, and turning `OwnRoster` off alone
+brings each violation back while turning `NewestPossible` off alone does
+not (attribution probes, 2026-12-01). The rules that guarded them stay
+(defense in depth, vote 164), and those buggy cfgs set `OwnRoster`
+FALSE so each still shows what its rule guards. `roster_noident_buggy`
+and `roster_named_buggy` set `NewestPossible` FALSE instead: those are
+liveness traces (a member that missed the first commit; the "named"
+poison refusing a scan after a crash), which the newest possible pick
+answers and only vote 153's stalls on.
 
 Runtime regressions (`tests/test_sync_multi.c`): the scan's legs around
 an add and a remove (`scan_roster_around_an_add`,
 `scan_roster_around_a_remove_a_device_missed`, built by failing chosen
 device writes mid-commit so the code's own order makes each state),
-`scan_roster_refuses_when_another_rosters_pick_refuses` (the poison),
+`scan_roster_reads_a_remove_without_a_device` (the poison's old case,
+answered by the newest possible pick),
 `scan_roster_refuses_below_a_device_it_leaves_out` (the handle bound),
+`scan_roster_counts_a_content_in_its_own_roster` (`OwnRoster`),
+`scan_roster_counts_a_hidden_slot_at_the_newest_possible_gen`,
 `roster_change_is_one_device`, `pick_prefers_its_own_roster` (the
 `roster_largest_buggy` trace),
 `scan_roster_answers_a_pool_that_removed_four`,
 `a_roster_change_failing_after_a_write_wedges`,
 `a_change_after_a_reopen_reserves_the_claims_roster`,
 `an_added_device_it_cannot_write_refuses_the_add`,
-`a_fresh_pools_first_commit_reaches_every_device`,
+`a_fresh_pools_first_commit_is_acknowledged_at_a_quorum`,
 `a_change_short_of_a_quorum_refuses_before_writing`,
 `a_reopen_claims_to_a_member_holding_no_uberblock`,
-`a_faulted_member_holding_no_uberblock_refuses_the_open`,
+`a_faulted_slot_handed_a_blank_disk_opens_read_only`,
 `a_fresh_retry_after_a_state_change_wedges`,
 `a_change_counts_no_read_only_device`,
-`a_first_reopen_needs_a_member_it_cannot_read`,
+`a_member_whose_labels_cannot_be_read_is_missing`,
 `an_added_read_only_device_refuses_the_add`,
 `a_read_only_leaver_counts_no_vote`,
 `a_fresh_retry_after_engine_data_wedges`,
-`a_member_holding_only_a_misplaced_copy_is_needed_at_gen_1`,
-`a_member_holding_only_a_misplaced_copy_is_blank_at_every_gen` and
-`a_blank_disk_unread_at_the_open_is_outside_the_guarantee` (the
-residual, pinned on its safe side). Each rule switched off
+`a_member_holding_only_a_misplaced_copy_is_placed_at_gen_1`,
+`a_member_holding_only_a_misplaced_copy_is_an_unknown_vote`,
+`a_blank_disk_swapped_in_is_missing` (vote 166: the split case mounts
+read-only, where vote 153 refused it), and for the dead open
+`a_dead_open_removes_a_missing_device`,
+`a_dead_open_refuses_what_it_cannot_declare`,
+`a_dead_open_reopens_after_its_removal_crashed` (the
+`roster_dead_ownx_buggy` trace) and
+`a_dead_open_leaves_ghosts_of_the_dead_devices_blocks`. Each rule switched off
 in the code turns at least one of them red (mutation runs through
-review round 5, 2026-12-01), but two: `TiePossible` (every tie the code reaches is refused first by
+review round 5 of vote 164 and on each vote 166 commit, 2026-12-01), but two: `TiePossible` (every tie the code reaches is refused first by
 the poison, so `roster_strict_tie_buggy.cfg` is its regression) and the
 poison counting a device whose copies of a gen read neither blank nor
 valid as an unknown vote (as the pick counts a hidden device; no state
@@ -509,6 +669,12 @@ enumerated. Large config (`device_lifecycle_large.cfg`) verified
 Buggy config (`device_lifecycle_buggy.cfg`,
 `RequireRedundancyCheck = FALSE`): `RedundancyPreservedOnRemove`
 violated at depth 2.
+
+The model's floor is `MirrorN`; the code's is the larger of the caller's
+floor and the profile's mirror width (`sync_removal_floor`, every
+removal path). With the caller's alone, a removal below the mirror width
+committed and every later open refused STM_ECORRUPT (OPEN-BUGS (bg),
+`a_removal_keeps_the_mirror_width`).
 
 Spec-to-code: `src/pool/pool.c::add_device, remove_device,
 fail_device, rejoin_device`.

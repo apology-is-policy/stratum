@@ -144,6 +144,64 @@ stm_status stm_ub_device_bytes(const stm_uberblock *ub, uint64_t *out_bytes)
 }
 
 /* ========================================================================= */
+/* Device identity record (v36).                                              */
+/* ========================================================================= */
+
+_Static_assert(offsetof(stm_dev_identity, id_csum) == STM_UB_SIZE - 32u,
+               "the identity csum sits where an uberblock's does");
+
+stm_status stm_id_encode(const stm_dev_identity *id, void *buf, size_t buf_len)
+{
+    if (!id || !buf) return STM_EINVAL;
+    if (buf_len < STM_UB_SIZE) return STM_ERANGE;
+
+    stm_dev_identity rec;
+    memcpy(&rec, id, sizeof rec);
+    rec.id_magic = stm_store_le64(STM_ID_MAGIC);
+    rec.id_version = stm_store_le32(STM_ID_VERSION);
+    stm_ub_csum(&rec, sizeof rec, rec.id_csum);
+    memcpy(buf, &rec, sizeof rec);
+    return STM_OK;
+}
+
+static bool id_uuid_zero(const le64 uuid[2])
+{
+    return stm_load_le64(uuid[0]) == 0 && stm_load_le64(uuid[1]) == 0;
+}
+
+stm_status stm_id_decode(const void *buf, size_t buf_len, stm_dev_identity *out)
+{
+    if (!buf || !out) return STM_EINVAL;
+    if (buf_len != STM_UB_SIZE) return STM_ERANGE;
+
+    stm_dev_identity rec;
+    memcpy(&rec, buf, sizeof rec);
+    if (stm_load_le64(rec.id_magic) != STM_ID_MAGIC) return STM_ENOENT;
+    if (stm_load_le32(rec.id_version) != STM_ID_VERSION) return STM_EBADVERSION;
+
+    uint8_t expected[32];
+    stm_ub_csum(&rec, sizeof rec, expected);
+    uint8_t diff = 0;
+    for (size_t i = 0; i < 32; i++)
+        diff |= (uint8_t)(expected[i] ^ rec.id_csum[i]);
+    if (diff != 0) return STM_ECORRUPT;
+
+    /* A verified record that breaks its own rules was written by no build
+     * of this version. */
+    if (stm_load_le32(rec.id_flags) != 0) return STM_ECORRUPT;
+    if (id_uuid_zero(rec.id_pool_uuid) || id_uuid_zero(rec.id_device_uuid))
+        return STM_ECORRUPT;
+    uint64_t lo[STM_LABELS_PER_DEVICE];
+    if (stm_label_offsets(stm_load_le64(rec.id_device_bytes), lo) != STM_OK)
+        return STM_ECORRUPT;
+    for (size_t i = 0; i < sizeof rec.id_reserved; i++)
+        if (rec.id_reserved[i] != 0) return STM_ECORRUPT;
+
+    memcpy(out, &rec, sizeof rec);
+    return STM_OK;
+}
+
+/* ========================================================================= */
 /* Key-schema header packing (P4-4a, ARCH §7.7.3).                            */
 /* ========================================================================= */
 

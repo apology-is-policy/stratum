@@ -399,11 +399,11 @@ STM_TEST(dirent_arg_validation) {
 /* test_fs.                                                            */
 /* ------------------------------------------------------------------ */
 
-STM_TEST(dirent_ub_version_is_v35) {
-    /* STM_UB_VERSION 34 -> 35: labels 2 and 3 end at the device's
-     * recorded size. The dirent layer's on-disk format is unchanged since
+STM_TEST(dirent_ub_version_is_v36) {
+    /* STM_UB_VERSION 35 -> 36: a device identity record in slot 63 of
+     * each label. The dirent layer's on-disk format is unchanged since
      * v25 but rides the latest version constant. */
-    STM_ASSERT_EQ(STM_UB_VERSION, 35u);
+    STM_ASSERT_EQ(STM_UB_VERSION, 36u);
 }
 
 /* R73 P2-1: stm_dirent_drop_for_dir bulk-removes every record keyed

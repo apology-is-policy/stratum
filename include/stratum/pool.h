@@ -300,8 +300,12 @@ bool stm_pool_lock_is_free_for_test(stm_pool *p);
  * The caller retains ownership of new_device->bdev; the pool
  * borrows it for the pool's lifetime (symmetric with stm_pool_open).
  *
- * Does NOT exercise any other device on the pool (no reads, no
- * writes) — fast. The new device is ONLINE but empty: a subsequent
+ * Writes the new device's identity record (stm_sb_join_device: its
+ * labels cleared, then the pool's uuid and its own), at the size the
+ * roster records, before any uberblock can name it (specs/roster.tla,
+ * BeginAdd); a failed join adds nothing and returns its status (STM_EROFS
+ * for a read-only device). Does NOT exercise any other device on the
+ * pool (no reads, no writes). The new device is ONLINE but empty: a subsequent
  * mirror_write or rebalance populates its storage. Sync-layer:
  * attach a fresh stm_alloc for this device via stm_sync_attach_alloc
  * before the next commit that targets it for mirror reservations.
@@ -334,6 +338,9 @@ bool stm_pool_lock_is_free_for_test(stm_pool *p);
  *   STM_EINVAL       — shape violation on new_device.
  *   STM_ENOSPC       — roster is full (device_count == STM_POOL_DEVICES_MAX).
  *   STM_EEXIST       — new_device->uuid matches an existing roster entry.
+ *   other            — the join's (stm_sb_join_device): STM_EROFS for a
+ *                      read-only device, STM_ERANGE for one shorter than
+ *                      its size, STM_EIO, STM_ENOMEM.
  */
 STM_MUST_USE
 stm_status stm_pool_add_device(stm_pool *p, const stm_pool_device *new_device);
@@ -528,6 +535,36 @@ stm_status stm_pool_fail_device_locked(stm_pool *p, uint16_t device_id);
 
 STM_MUST_USE
 stm_status stm_pool_rejoin_device_locked(stm_pool *p, uint16_t device_id);
+
+/* The dead open's (stm_sync_open_dead) transitions. Declare: any live
+ * state -> FAULTED in memory alone (an evacuation in flight is abandoned
+ * only once the slot is removed): the roster this pool encodes and hashes
+ * (every claim and commit) shows `recorded`, the slot's state in the
+ * roster the open read (a missing slot is handed in FAULTED whatever that
+ * roster says), until a remove records it REMOVED, and the slot refuses
+ * begin_evacuation and rejoin (STM_EINVAL); STM_OK on a slot already
+ * declared with the same `recorded`; STM_EINVAL on one declared with
+ * another, on a REMOVED slot, or a `recorded` REMOVED or out of range
+ * (UNSET is a state a roster may record). Remove: FAULTED ->
+ * REMOVED, allowed beside an EVACUATING slot, which counts as leaving:
+ * STM_EINVAL unless the slots neither REMOVED nor EVACUATING left keep
+ * redundancy_floor. Both: STM_ENOTSUPPORTED for device 0, STM_EROFS on a
+ * read-only pool. */
+STM_MUST_USE
+stm_status stm_pool_declare_dead_locked(stm_pool *p, uint16_t device_id,
+                                        stm_device_state recorded);
+
+STM_MUST_USE
+stm_status stm_pool_remove_dead_locked(stm_pool *p, uint16_t device_id,
+                                       size_t redundancy_floor);
+
+/* A dead open that failed after it declared or removed a slot leaves this
+ * handle's roster ahead of the disks: spent, every later sync open on the
+ * handle refuses STM_EBUSY (close the pool and open it again). Spend marks
+ * the handle when a slot is still declared, or always with `removed`.
+ * Both take the pool lock. */
+void stm_pool_spend(stm_pool *p, bool removed);
+bool stm_pool_spent(const stm_pool *p);
 
 /* ========================================================================= */
 /* P5-8: replace-in-flight claim (R22 P3-3 / P3-4 closeout).                  */

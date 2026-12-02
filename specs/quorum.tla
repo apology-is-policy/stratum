@@ -61,6 +61,19 @@
 (* devices every open can refuse while every device is online             *)
 (* (quorum_ring_buggy.cfg fails MountNotStuck).                           *)
 (*                                                                         *)
+(* The newest possible (2026-12-01, Stratum vote 166): with an unknown    *)
+(* vote the mount no longer refuses whenever the unknowns could raise the *)
+(* gen. It takes the newest gen, from VisibleQuorumGen to MountHigh, at   *)
+(* which a content held there could have been acknowledged (counting the  *)
+(* unknown votes and the hidden slots), and mounts it when only one could *)
+(* have been (RingPick there); with none above VisibleQuorumGen it reads  *)
+(* that gen as before. A device more than one gen past the gen taken      *)
+(* refuses it, as the code's handle bound does. A mount may then take a   *)
+(* commit nothing acknowledged above the authoritative gen, never one     *)
+(* below it. CONSTANT MountNewestPossible: FALSE is vote 153's rule, which *)
+(* refuses a pool one unknown vote leaves with one answer                 *)
+(* (quorum_stall_buggy.cfg fails MountNotStuckUnknown).                    *)
+(*                                                                         *)
 (* The claim is written device by device (WriteClaim) and acknowledged    *)
 (* once a quorum holds it (CheckClaimQuorum): a crash or a fault in       *)
 (* between leaves it on fewer, beside whatever the others hold there.     *)
@@ -101,12 +114,17 @@
 (*   * ContentQuorumAtGen     -- an acknowledged final or claim is held at *)
 (*                               its gen by a quorum, one content (R14 P1).*)
 (*   * MountAtAuthoritative   -- a mount takes the authoritative gen       *)
-(*                               (vote 153).                               *)
+(*                               (vote 153); with MountNewestPossible, no  *)
+(*                               gen below it (vote 166).                  *)
 (*   * MountKeepsPublished    -- a mount never loses an acknowledged       *)
 (*                               commit or claim: not below its gen, and   *)
 (*                               at its gen only its content.              *)
 (*   * MountNotStuck          -- every device online and every slot        *)
 (*                               readable, the open mounts (OPEN-BUGS (ah)).*)
+(*   * MountNotStuckUnknown   -- one device unknown and one content that   *)
+(*                               could have been acknowledged at the       *)
+(*                               newest gen one could, the open mounts     *)
+(*                               (vote 166).                               *)
 (*   * MountIntact            -- no mount picks a tree an acknowledged      *)
 (*                               claim or final freed.                     *)
 (*   * NewestNearAuth         -- no device is more than one gen past the   *)
@@ -131,8 +149,11 @@ CONSTANTS
                       \* the gen it mounts; FALSE = its newest only (before (ah))
     StrictFinal,      \* BOOLEAN: TRUE = a final is acknowledged on a quorum
                       \* holding its content; FALSE = on a quorum at its gen
-    RingCountsHidden  \* BOOLEAN: TRUE = a moved-on device whose slot the open
+    RingCountsHidden, \* BOOLEAN: TRUE = a moved-on device whose slot the open
                       \* could not read may have confirmed; FALSE = buggy impl
+    MountNewestPossible \* BOOLEAN: TRUE = the mount takes the newest gen a
+                      \* content could have been acknowledged at (vote 166);
+                      \* FALSE = vote 153's rule
 
 ASSUME /\ Devices # {}
        /\ Cardinality(Devices) >= 1
@@ -145,6 +166,7 @@ ASSUME /\ Devices # {}
        /\ MinorityMustAgree \in BOOLEAN
        /\ RingRead \in BOOLEAN
        /\ RingCountsHidden \in BOOLEAN
+       /\ MountNewestPossible \in BOOLEAN
 
 (***************************************************************************)
 (* Quorum threshold: ⌊N/2⌋+1.                                              *)
@@ -334,24 +356,61 @@ MountPick(a, hid, c) ==
 
 MountTree(a, c) == IF a = 0 THEN FormatContent ELSE c
 
+\* Vote 166. The hidden slots at gen g: those of the devices moved past g
+\* among the ones the open could not read.
+HidAt(g, hid) == hid \cap MovedOn(g)
+
+\* The contents held at g that could have been acknowledged there.
+PossibleAt(g, hid) ==
+    { c \in HeldAt(g, HidAt(g, hid)) :
+          Possible(g, HidAt(g, hid), c) >= QuorumN }
+
+\* The newest gen from VisibleQuorumGen to MountHigh at which a content
+\* could have been acknowledged; VisibleQuorumGen when none above it could.
+\* No acknowledged final or claim lies above it: its holders still hold
+\* it, and they, the hidden slots and the unknown votes make a quorum.
+TopGen(hid) ==
+    CHOOSE g \in VisibleQuorumGen..MountHigh :
+        /\ g = VisibleQuorumGen \/ PossibleAt(g, hid) # {}
+        /\ \A g2 \in (g + 1)..MountHigh : PossibleAt(g2, hid) = {}
+
+\* The gen an open takes, the hidden slots of the moved-on devices being
+\* hid.
+MountGen(hid) == IF MountNewestPossible THEN TopGen(hid) ELSE VisibleQuorumGen
+
+\* Whether the open may take a: vote 153 refuses while an unknown vote
+\* could raise the gen; vote 166 refuses a device read more than one gen
+\* past a (the code's handle bound).
+MountMayTake(a) ==
+    IF MountNewestPossible
+    THEN \A d \in OnlineDevices : DevGen(d) <= a + 1
+    ELSE MountCountsUnknown => VisibleQuorumGen = MountHigh
+
+\* Vote 163 Q1 ((an)): an open that takes a gen above VisibleQuorumGen
+\* leans on an unknown vote and is read-only: it writes no claim.
 Mount ==
     /\ ~mounted
     /\ coord_phase = "Idle"
     /\ Cardinality(OnlineDevices) >= QuorumN
-    \* The fix: refuse while an unknown vote could raise the gen.
-    /\ MountCountsUnknown => VisibleQuorumGen = MountHigh
-    /\ LET auth == VisibleQuorumGen
-       IN  /\ auth + 1 <= MaxGen
-           /\ \E hid \in SUBSET MovedOn(auth),
-                 c \in HeldAt(auth, {}) \cup {0} :
+    /\ \E hid0 \in SUBSET MovedOn(VisibleQuorumGen) :
+       LET auth == MountGen(hid0)
+           hid  == HidAt(auth, hid0)
+           ro   == auth > VisibleQuorumGen
+       IN  /\ MountMayTake(auth)
+           /\ auth + 1 <= MaxGen
+           /\ \E c \in HeldAt(auth, {}) \cup {0} :
                 /\ MountPick(auth, hid, c)
                 /\ mount_lost' = (mount_lost \/ auth < pub_gen
                                   \/ (auth = pub_gen /\ c # pub_content))
-                /\ coord_commit_content' = MountTree(auth, c)
+                /\ coord_commit_content' = IF ro THEN coord_commit_content
+                                            ELSE MountTree(auth, c)
                 /\ mount_damaged' = (mount_damaged \/ (auth > 0 /\ c \in damaged))
-           /\ coord_target_gen' = auth + 1
-           /\ coord_phase' = "Claiming"
-           /\ mount_wrong' = (mount_wrong \/ auth # AuthoritativeGen)
+           /\ coord_target_gen' = IF ro THEN coord_target_gen ELSE auth + 1
+           /\ coord_phase' = IF ro THEN coord_phase ELSE "Claiming"
+           /\ mount_wrong' = (mount_wrong \/
+                              IF MountNewestPossible
+                              THEN auth < AuthoritativeGen
+                              ELSE auth # AuthoritativeGen)
     /\ UNCHANGED <<damaged, dev_ring, dev_state, commits_done, retry_count,
                     next_content, fault_count, mounted, pub_gen, pub_content>>
 
@@ -758,9 +817,31 @@ MountNotStuck ==
     => \E c \in HeldAt(VisibleQuorumGen, {}) \cup {0} :
            MountPick(VisibleQuorumGen, {}, c)
 
+\* Vote 166: one device unknown, the others online, no coordinator in
+\* flight, and one content at the newest gen that could have been
+\* acknowledged -- the open mounts (vote 153 refused whenever the unknown
+\* vote could raise the gen). Only a tie there may refuse.
+MountNotStuckUnknown ==
+    (/\ ~mounted
+     /\ coord_phase = "Idle"
+     /\ Cardinality(Devices \ OnlineDevices) = 1
+     /\ Cardinality(OnlineDevices) >= QuorumN
+     /\ MountHigh + 1 <= MaxGen
+     /\ Cardinality(PossibleAt(TopGen({}), {})) = 1
+     /\ \A d \in OnlineDevices : DevGen(d) <= TopGen({}) + 1)
+    => /\ MountMayTake(MountGen({}))
+       /\ \E c \in HeldAt(MountGen({}), {}) :
+              MountPick(MountGen({}), {}, c)
+
 \* Every write of a gen comes from a session whose open took the gen below
-\* it or more, and every open takes AuthoritativeGen (vote 153): no device
-\* is more than one gen past it.
+\* it or more, and every open that writes takes AuthoritativeGen: vote
+\* 153's took VisibleQuorumGen only when the unknown votes could not raise
+\* it; vote 166's writes only when it takes VisibleQuorumGen, and then no
+\* gen above it could have been acknowledged, so none was. No device is
+\* more than one gen past it. (Vote 166's open writing at a gen above
+\* VisibleQuorumGen climbed one device's ring with claims while the unknown
+\* vote stayed away; once it was read again, every open refused by the
+\* handle bound: quorum_faults, 2026-12-01.)
 NewestNearAuth == \A d \in Devices : DevGen(d) <= AuthoritativeGen + 1
 
 Invariants ==
@@ -776,6 +857,7 @@ Invariants ==
     /\ MountAtAuthoritative
     /\ MountKeepsPublished
     /\ MountNotStuck
+    /\ MountNotStuckUnknown
     /\ MountIntact
     /\ NewestNearAuth
 

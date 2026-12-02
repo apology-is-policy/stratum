@@ -168,21 +168,31 @@ pub(crate) fn kill_and_wait(child: &mut Child) {
 /// happens on the way out, and there is no periodic commit, so a kill there loses
 /// every write since the commit before it.
 pub fn stop_child(child: &mut Child, name: &str) {
+    let began = Instant::now();
+    let id = child.id();
     unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
+        libc::kill(id as i32, libc::SIGTERM);
     }
-    let deadline = Instant::now() + STOP_GRACE;
+    let deadline = began + STOP_GRACE;
     while Instant::now() < deadline {
         match child.try_wait() {
-            Ok(Some(_)) => return,
+            Ok(Some(status)) => {
+                crate::tui::mgr_diag(format_args!("STOP {name} child={id} ended ({status}) after {:?}", began.elapsed()));
+                return;
+            }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             // Not this process's to wait for, so not its pid to kill either.
-            Err(_) => return,
+            Err(_) => {
+                crate::tui::mgr_diag(format_args!("STOP {name} child={id} not waited for, after {:?}", began.elapsed()));
+                return;
+            }
         }
     }
     tell(format_args!("stratum: {name} didn't exit on SIGTERM; SIGKILL"));
     let _ = child.kill();
-    if !ended_within(child, KILLED_GRACE) {
+    let ended = ended_within(child, KILLED_GRACE);
+    crate::tui::mgr_diag(format_args!("STOP {name} child={id} killed, ended={ended}, after {:?}", began.elapsed()));
+    if !ended {
         tell(format_args!(
             "stratum: {name} is still there {} s after SIGKILL; it is left to end when it can",
             KILLED_GRACE.as_secs()
