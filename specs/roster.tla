@@ -142,6 +142,17 @@
 (*                 sync_group_may_ack maps only the roster picked's slots)*)
 (*                 counts such a device an unknown vote (review round 1   *)
 (*                 F5); the *_cc cfgs check it.                           *)
+(*   TwoDead       (vote 167, OPEN-BUGS (bi)) a dead open of a two-device *)
+(*                 roster with one device unread: the survivor's newest   *)
+(*                 content, carrying that roster, is mounted, and its     *)
+(*                 claim carries the survivor's one-device roster -- the  *)
+(*                 claim is the remove -- acknowledged by the survivor    *)
+(*                 alone (DeadOpenTwo). FALSE: the code before, where Q(2) *)
+(*                 = 2 refuses every write and the pool stays read-only.  *)
+(*   TwoDeadNewest (TwoDead) an assertion only the operator can make: the *)
+(*                 survivor holds the last acknowledged content (it is    *)
+(*                 not a disk that missed a later session of the other    *)
+(*                 device alone). FALSE: roster_twodead_stale_buggy.      *)
 (*                                                                         *)
 (* A Swap puts a blank disk in a member's slot: its uberblocks and its    *)
 (* identity are gone. A session still writes to the slot; the disk then   *)
@@ -158,7 +169,7 @@ CONSTANTS Old, New, MaxGen, MaxOpens, MaxCommits, MaxAdds,
           AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
           LeaverLast, PreferOwn, NewestFirst, TiePossible, Poison,
           PlainChecks, OwnRoster, MaxDead, DeadCounted, DeadLevels,
-          ScanReadsAll
+          ScanReadsAll, TwoDead, TwoDeadNewest
 
 Dev == Old \cup New
 
@@ -169,6 +180,7 @@ ASSUME /\ Old # {} /\ Old \cap New = {} /\ Dev \subseteq Nat
             MaxSwaps, MaxDead } \subseteq Nat
        /\ OwnRoster \in BOOLEAN /\ DeadCounted \in BOOLEAN
        /\ DeadLevels \in BOOLEAN /\ ScanReadsAll \in BOOLEAN
+       /\ TwoDead \in BOOLEAN /\ TwoDeadNewest \in BOOLEAN
        /\ IdentityPlaces \in BOOLEAN /\ QuorumInit \in BOOLEAN
        /\ PlaceByUb \in BOOLEAN /\ NewestPossible \in BOOLEAN
        /\ { AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
@@ -582,6 +594,30 @@ DeadOpen(X) ==
                   THEN LevelAs(X, p[1], p[2])
                   ELSE MountAs(X, p[1], p[2], FALSE)
 
+\* Vote 167 ((bi)): with Q(2) = 2 every content a two-device roster
+\* acknowledged is on both devices, so the survivor holds all of them. The
+\* survivor's newest content, carrying X, is mounted; the claim on top of
+\* it carries {a}, the survivor's own roster, and goes to the survivor
+\* alone: it is the remove of the other device, acknowledged at Q({a}) = 1.
+\* No scan check: the scan over the survivor alone refuses X (one device
+\* read of two). What the survivor cannot know is whether the other device
+\* ran a session of its own since (TwoDeadNewest).
+DeadOpenTwo(X) ==
+    /\ TwoDead /\ phase = "Down" /\ opens < MaxOpens
+    /\ Cardinality(X) = 2
+    /\ LET H == { d \in X \ faulted : Placed(d) \/ ~IdentityPlaces }
+       IN  /\ Cardinality(H) = 1
+           /\ \E a \in H :
+              LET g == DevGen(a)
+                  c == Newest(a)
+                  D == X \ {a}
+              IN  /\ g > 0 /\ croster[c] = X
+                  /\ TwoDeadNewest => Slot(a, pub_g) = pub_c
+                  /\ Cardinality((dead \ back) \cup D) <= MaxDead
+                  /\ s_dead' = D /\ faulted' = faulted \cup D
+                  /\ UNCHANGED <<dead, back>>
+                  /\ MountAs({a}, g, c, FALSE)
+
 WriteLevel(d) ==
     /\ phase = "Level" /\ d \in s_roster \ faulted
     /\ ring[d][s_gen] # s_c
@@ -702,7 +738,7 @@ Next ==
                       \/ WriteLevel(d)
                       \/ Swap(d)
     \/ Crash
-    \/ \E X \in Rosters : PlainOpen(X) \/ DeadOpen(X)
+    \/ \E X \in Rosters : PlainOpen(X) \/ DeadOpen(X) \/ DeadOpenTwo(X)
     \/ \E H \in SUBSET (Dev \ faulted) : H # {} /\ ScanOpen(H)
     \/ CheckLevel \/ CheckClaim \/ BeginCommit \/ CheckCRes \/ CheckCFin
 
@@ -778,5 +814,11 @@ DeadNeverRemoved ==
 \* acknowledged (MaxDead = 1 orders them).
 DeadBackUnreached ==
     ~(back # {} /\ dead \ back # {})
+
+\* Reachability witness, expected VIOLATED (roster_twodead_reach.cfg, no
+\* remove and no add, so only a two-device dead open leaves one device):
+\* the survivor's one-device claim acknowledged.
+TwoDeadUnreached ==
+    ~(phase = "Idle" /\ Cardinality(s_roster) = 1 /\ dead # {})
 
 =============================================================================
