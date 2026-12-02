@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "tharness.h"
 
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -11,6 +14,10 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 
 static stm_test_entry *g_head;
 /* Process-wide, so a failure on a test's helper thread fails the test. */
@@ -67,6 +74,10 @@ int stm_test_run_one(const stm_test_entry *e)
  * is AddressSanitizer's own, so the verdict tells them apart. */
 enum { CHILD_ASSERTS_FAILED = 3 };
 
+/* How long a test's own threads may take to end once it returns: a
+ * detached thread told to stop may still be on its way out. */
+enum { THREADS_GRACE_MS = 2000 };
+
 static double ms_since(const struct timespec *t0)
 {
     struct timespec t1;
@@ -75,27 +86,114 @@ static double ms_since(const struct timespec *t0)
          + (double)(t1.tv_nsec - t0->tv_nsec) / 1e6;
 }
 
+static void nap_ms(long ms)
+{
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+}
+
+/* The threads this process runs; -1 where it cannot count them. */
+static int thread_count(void)
+{
+#if defined(__APPLE__)
+    thread_act_array_t list;
+    mach_msg_type_number_t n = 0;
+    if (task_threads(mach_task_self(), &list, &n) != KERN_SUCCESS) return -1;
+    for (mach_msg_type_number_t i = 0; i < n; i++)
+        (void)mach_port_deallocate(mach_task_self(), list[i]);
+    (void)vm_deallocate(mach_task_self(), (vm_address_t)list,
+                        n * sizeof list[0]);
+    return (int)n;
+#elif defined(__linux__)
+    DIR *d = opendir("/proc/self/task");
+    if (!d) return -1;
+    int n = 0;
+    for (struct dirent *de; (de = readdir(d)) != NULL; )
+        if (de->d_name[0] != '.') n++;
+    closedir(d);
+    return n;
+#else
+    return -1;
+#endif
+}
+
+static void *no_op(void *arg) { return arg; }
+
+/* The count before a test: a sanitizer runtime may start a thread of its
+ * own at a process's first pthread_create and keep it (ThreadSanitizer's
+ * background thread), so one thread is made and joined first, and the
+ * count is taken once a joined thread has left the process's list. */
+static int threads_before(void)
+{
+    pthread_t t;
+    if (pthread_create(&t, NULL, no_op, NULL) == 0) (void)pthread_join(t, NULL);
+    int last = thread_count();
+    for (int i = 0; i < 50 && last >= 0; i++) {
+        nap_ms(1);
+        int now = thread_count();
+        if (now == last) break;
+        last = now;
+    }
+    return last;
+}
+
+/* How many threads the test left running once THREADS_GRACE_MS passed
+ * (0 when it cannot count them): one still running could fail an
+ * assertion after the verdict, or hold a fixture open. */
+static int threads_left(int before)
+{
+    if (before < 0) return 0;
+    for (long waited = 0; ; waited += 5) {
+        int now = thread_count();
+        if (now < 0 || now <= before) return 0;
+        if (waited >= THREADS_GRACE_MS) return now - before;
+        nap_ms(5);
+    }
+}
+
 int stm_test_run_isolated(const stm_test_entry *e)
 {
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
+    /* The child writes one byte once the test has returned: a child that
+     * ends inside the test (an exit(0) after a failed assertion) never
+     * writes it. */
+    int done[2];
+    if (pipe(done) != 0) {
+        fprintf(stderr, "FAIL  %s (pipe: %s)\n", e->t_label, strerror(errno));
+        return 1;
+    }
+    (void)fcntl(done[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(done[1], F_SETFD, FD_CLOEXEC);
     /* Unflushed output would be written twice, once by each process. */
-    fflush(stdout);
-    fflush(stderr);
+    fflush(NULL);
     pid_t pid = fork();
     if (pid < 0) {
         fprintf(stderr, "FAIL  %s (fork: %s)\n", e->t_label, strerror(errno));
+        close(done[0]);
+        close(done[1]);
         return 1;
     }
     if (pid == 0) {
+        close(done[0]);
+        int threads = threads_before();
         unsigned before = atomic_load(&g_failures);
         fprintf(stderr, "RUN   %s\n", e->t_label);
         e->t_func();
+        int left = threads_left(threads);
+        if (left > 0)
+            stm_test_fail(__FILE__, __LINE__, "the test returned with %d "
+                          "thread%s of its own still running after %d ms",
+                          left, left == 1 ? "" : "s", (int)THREADS_GRACE_MS);
         int rc = atomic_load(&g_failures) != before ? CHILD_ASSERTS_FAILED : 0;
+        char returned = 'R';
+        ssize_t wr = write(done[1], &returned, 1);
+        (void)wr;
         /* exit, not _exit: the leak check and the coverage counts run at
          * exit, and run for this test alone. */
         exit(rc);
     }
+    close(done[1]);
     int st = 0;
     pid_t w;
     while ((w = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
@@ -103,13 +201,23 @@ int stm_test_run_isolated(const stm_test_entry *e)
     if (w != pid) {
         fprintf(stderr, "FAIL  %s (%.1f ms; waitpid: %s)\n", e->t_label, ms,
                 strerror(errno));
+        close(done[0]);
         return 1;
     }
-    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+    /* After the child is gone: its byte is in the pipe or never will be
+     * (a process the test started may still hold the write end). */
+    char got = 0;
+    (void)fcntl(done[0], F_SETFL, O_NONBLOCK);
+    bool returned = read(done[0], &got, 1) == 1 && got == 'R';
+    close(done[0]);
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && returned) {
         fprintf(stderr, "ok    %s (%.1f ms)\n", e->t_label, ms);
         return 0;
     }
-    if (WIFEXITED(st) && WEXITSTATUS(st) == CHILD_ASSERTS_FAILED)
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
+        fprintf(stderr, "FAIL  %s (%.1f ms; exit 0 before the test returned)\n",
+                e->t_label, ms);
+    else if (WIFEXITED(st) && WEXITSTATUS(st) == CHILD_ASSERTS_FAILED)
         fprintf(stderr, "FAIL  %s (%.1f ms)\n", e->t_label, ms);
     else if (WIFEXITED(st))
         fprintf(stderr, "FAIL  %s (%.1f ms; exit %d: the test or a sanitizer "
@@ -127,6 +235,12 @@ int stm_test_run_all(const char *suite_name)
     /* A socket test whose server died must fail on its write's EPIPE and
      * report, not be killed by SIGPIPE with every later test unreported. */
     (void)signal(SIGPIPE, SIG_IGN);
+    /* Inherited ignored, children would be reaped unseen and every test
+     * would fail on its waitpid. */
+    (void)signal(SIGCHLD, SIG_DFL);
+    /* Before anything uses stdout: a test's printf reaches the log line by
+     * line, so a child that dies by a signal keeps what it printed. */
+    (void)setvbuf(stdout, NULL, _IOLBF, 0);
 
     /* Reverse list to restore declaration order. */
     stm_test_entry *list = NULL;

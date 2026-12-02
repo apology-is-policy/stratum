@@ -129,8 +129,10 @@ endif()
 
 add_library(stm_sanitize INTERFACE)
 if(STM_SANITIZE STREQUAL "asan")
-    target_compile_options(stm_sanitize INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
-    target_link_options   (stm_sanitize INTERFACE -fsanitize=address,undefined)
+    # Undefined behaviour ends the process: recovered, its report would
+    # leave the test passing.
+    target_compile_options(stm_sanitize INTERFACE -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+    target_link_options   (stm_sanitize INTERFACE -fsanitize=address,undefined -fno-sanitize-recover=undefined)
 elseif(STM_SANITIZE STREQUAL "tsan")
     target_compile_options(stm_sanitize INTERFACE -fsanitize=thread -fno-omit-frame-pointer)
     target_link_options   (stm_sanitize INTERFACE -fsanitize=thread)
@@ -144,8 +146,8 @@ elseif(STM_SANITIZE STREQUAL "msan")
     target_compile_options(stm_sanitize INTERFACE -fsanitize=memory -fno-omit-frame-pointer -fno-optimize-sibling-calls)
     target_link_options   (stm_sanitize INTERFACE -fsanitize=memory)
 elseif(STM_SANITIZE STREQUAL "ubsan")
-    target_compile_options(stm_sanitize INTERFACE -fsanitize=undefined -fno-omit-frame-pointer)
-    target_link_options   (stm_sanitize INTERFACE -fsanitize=undefined)
+    target_compile_options(stm_sanitize INTERFACE -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+    target_link_options   (stm_sanitize INTERFACE -fsanitize=undefined -fno-sanitize-recover=undefined)
 endif()
 
 add_library(stm_coverage INTERFACE)

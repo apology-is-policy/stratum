@@ -37,6 +37,20 @@ endfunction()
 
 stm_add_test(test_types      test_types.c)
 stm_add_test(test_tharness   test_tharness.c)
+# The runner's canary, judged by ctest: its exit status must be a failure,
+# and its count must show five failures and the pass after them. Isolated
+# whatever the environment says (the in-process run would die at its
+# signal test).
+add_executable(tharness_canary tharness_canary.c)
+target_link_libraries(tharness_canary PRIVATE stm_testlib stratum
+                                              stm_warnings stm_sanitize stm_coverage)
+add_test(NAME tharness_canary_fails COMMAND tharness_canary)
+set_tests_properties(tharness_canary_fails PROPERTIES
+    WILL_FAIL TRUE TIMEOUT 60 ENVIRONMENT "STM_TEST_NOFORK=0")
+add_test(NAME tharness_canary_counts COMMAND tharness_canary)
+set_tests_properties(tharness_canary_counts PROPERTIES
+    PASS_REGULAR_EXPRESSION "-- 1 passed, 5 failed" TIMEOUT 60
+    ENVIRONMENT "STM_TEST_NOFORK=0")
 stm_add_test(test_hash       test_hash.c)
 stm_add_test(test_crypto     test_crypto.c)
 stm_add_test(test_hybrid     test_hybrid.c)

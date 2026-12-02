@@ -23,7 +23,11 @@
  *     an earlier one left (a path, a fixture), and it closes what it opens:
  *     a fixture left in a global is still reachable when its child exits,
  *     so the leak check no longer finds it the way a later test's
- *     overwrite used to expose it.
+ *     overwrite used to expose it (CI runs one sanitizer job in process,
+ *     STM_TEST_NOFORK=1, for that).
+ *   - A test's threads end before it returns: one still running two
+ *     seconds later fails the test, as does a child that exits 0 before
+ *     the test returned.
  *   - Exit status: 0 if all pass, 1 otherwise.
  */
 #ifndef STRATUM_V2_TEST_HARNESS_H
