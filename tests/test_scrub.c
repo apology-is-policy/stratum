@@ -2706,10 +2706,13 @@ STM_TEST(scrub_record_naming_a_pending_run_is_not_repaired) {
 }
 
 /* A device evacuation frees each range it moves without rewriting the
- * records that name it, and writes still reserve on the evacuating
- * device. An extent whose replica 1 was on it keeps naming the freed
- * block; another write then takes the block, inside a run of its own or
- * reserved at that very block. Scrub does not repair the extent there. */
+ * records that name it: an extent whose replica 1 was on it keeps naming
+ * the freed block. A write during the drain takes no replica on the
+ * evacuating device (OPEN-BUGS (ao)), so the block stays free (`exact`
+ * false), or a reservation made directly on the device's allocator takes
+ * that very block (`exact` true; nothing in the library does that since
+ * (ao), so this is scrub's own guard alone). Scrub does not repair the
+ * extent there, and writes nothing into the block. */
 static void t87_evac_case(const char *tag, bool exact)
 {
     char paths[3][256];
@@ -2803,14 +2806,16 @@ static void t87_evac_case(const char *tag, bool exact)
         taken_len = len_e;
         t87_fill_disk(paths[1], taken, (size_t)(taken_len * STM_UB_SIZE), 0x96u);
     } else {
-        /* F, three pages, takes a run over it. */
+        /* F, three pages, written during the drain, goes to device 2. */
         STM_ASSERT_OK(stm_sync_write_extent(s, 1, 3, 0, buf, sizeof buf));
         STM_ASSERT_OK(stm_extent_lookup_at(eidx, 1, 3, 0, &f));
-        STM_ASSERT_EQ(stm_paddr_device(f.paddrs[1]), (uint16_t)1);
-        STM_ASSERT_OK(stm_alloc_lookup(a[1], f.paddrs[1], &taken_len, &rc));
-        taken = f.paddrs[1];
-        STM_ASSERT(taken < e.paddrs[1] && e.paddrs[1] < taken + taken_len);
+        STM_ASSERT_EQ(stm_paddr_device(f.paddrs[1]), (uint16_t)2);
         STM_ASSERT_OK(stm_sync_commit(s));
+        STM_ASSERT_EQ(stm_alloc_lookup(a[1], e.paddrs[1], NULL, NULL),
+                      STM_ENOENT);
+        taken = e.paddrs[1];
+        taken_len = len_e;
+        t87_fill_disk(paths[1], taken, (size_t)(taken_len * STM_UB_SIZE), 0x69u);
     }
     size_t n = (size_t)(taken_len * STM_UB_SIZE);
     uint8_t *before = malloc(n), *after = malloc(n);
@@ -2833,8 +2838,8 @@ static void t87_evac_case(const char *tag, bool exact)
         if (st.cursor_device_id > 0 ||
             st.cursor_start_block > stm_paddr_offset(e.paddrs[0])) break;
     }
-    stm_test_info("scrub evacuated (%s): E names %llu; the other write's "
-                  "run starts at %llu for %llu blocks; after the step that "
+    stm_test_info("scrub evacuated (%s): E names %llu; the run checked "
+                  "starts at %llu for %llu blocks; after the step that "
                   "met E repaired %llu, unrepairable %llu", tag,
                   (unsigned long long)e.paddrs[1], (unsigned long long)taken,
                   (unsigned long long)taken_len,
@@ -2872,8 +2877,8 @@ static void t87_evac_case(const char *tag, bool exact)
     }
 }
 
-STM_TEST(scrub_evacuated_extent_is_not_repaired_over_a_write) {
-    t87_evac_case("evac_taken", false);
+STM_TEST(scrub_evacuated_extent_is_not_repaired_into_its_freed_block) {
+    t87_evac_case("evac_free", false);
 }
 
 STM_TEST(scrub_evacuated_extent_is_not_repaired_over_a_reservation) {
