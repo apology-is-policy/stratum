@@ -159,6 +159,14 @@ size_t                   stm_pool_live_device_count(const stm_pool *p);
 stm_bdev *               stm_pool_device_bdev(stm_pool *p, uint16_t device_id);
 const stm_pool_device *  stm_pool_device_info(const stm_pool *p, uint16_t device_id);
 
+/* The slots a new block's replicas may go to: bit i set while slot i is
+ * neither FAULTED, EVACUATING nor REMOVED, as of the pool's last state
+ * change. Takes no lock (an atomic load), for the placement, which runs
+ * under the session lock alone and so cannot take the pool's (pool
+ * before session); a change landing after the load is the same window as
+ * one landing after the placement. 0 for a NULL pool. */
+uint64_t                 stm_pool_placeable_mask(const stm_pool *p);
+
 /* Pool UUID (2× uint64, little-endian on disk). Pointer is valid for
  * the lifetime of `p`. */
 const uint64_t *stm_pool_uuid(const stm_pool *p);

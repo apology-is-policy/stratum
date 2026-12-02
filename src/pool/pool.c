@@ -28,6 +28,7 @@
 #include <stratum/rwlock.h>
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,6 +75,9 @@ struct stm_pool {
     /* A dead open that failed once it declared or removed a slot left
      * this roster ahead of the disks (stm_pool_spend). */
     bool             spent;
+    /* The slots a new block's replicas may go to, published at every
+     * state change for stm_pool_placeable_mask (pool_rehash). */
+    _Atomic uint64_t placeable;
 };
 
 /* ========================================================================= */
@@ -132,11 +136,27 @@ static void encode_pool(const stm_pool *p, uint8_t out[STM_POOL_ROSTER_BYTES])
     }
 }
 
+/* A FAULTED slot's device may be dead, an EVACUATING one is being
+ * drained, a REMOVED one is gone: none takes a new block's replicas. */
+static void pool_publish_placeable(stm_pool *p)
+{
+    uint64_t m = 0;
+    for (size_t i = 0; i < p->device_count && i < 64u; i++) {
+        stm_device_state st = p->devices[i].state;
+        if (st != STM_DEV_STATE_FAULTED && st != STM_DEV_STATE_EVACUATING &&
+            st != STM_DEV_STATE_REMOVED)
+            m |= UINT64_C(1) << i;
+    }
+    atomic_store_explicit(&p->placeable, m, memory_order_release);
+}
+
+/* Every slot state change ends here, under the exclusive lock. */
 static void pool_rehash(stm_pool *p)
 {
     uint8_t buf[STM_POOL_ROSTER_BYTES];
     encode_pool(p, buf);
     p->roster_hash = stm_pool_roster_hash_of_bytes(buf);
+    pool_publish_placeable(p);
 }
 
 static bool slot_declared(const stm_pool *p, uint16_t id)
@@ -326,6 +346,7 @@ stm_status stm_pool_open(const stm_pool_open_opts *opts, stm_pool **out)
                                       p->devices[i].size_bytes);
     }
     p->roster_hash    = hash_of_devs(p->devices, p->device_count);
+    pool_publish_placeable(p);
     p->replace_claim  = STM_POOL_REPLACE_CLAIM_NONE;
 
     *out = p;
@@ -541,6 +562,12 @@ stm_bdev *stm_pool_device_bdev(stm_pool *p, uint16_t device_id) {
 const stm_pool_device *stm_pool_device_info(const stm_pool *p, uint16_t device_id) {
     if (!p || device_id >= p->device_count) return NULL;
     return &p->devices[device_id];
+}
+
+uint64_t stm_pool_placeable_mask(const stm_pool *p) {
+    if (!p) return 0;
+    return atomic_load_explicit(&((stm_pool *)p)->placeable,
+                                memory_order_acquire);
 }
 
 const uint64_t *stm_pool_uuid(const stm_pool *p) {

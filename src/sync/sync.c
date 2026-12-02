@@ -8410,16 +8410,23 @@ static stm_status sync_resolve_current_dek_locked(const stm_sync *s,
 }
 
 /* The slots a new block's replicas go to: the first slots, ascending,
- * holding an allocator and a device, as many as the profile asks (NONE 1,
- * MIRROR mirror_n, at most STM_EXTENT_MAX_REPLICAS) or as there are; the
- * count is returned. A slot that left (REMOVED: stm_sync_remove_device
- * drops its device, stm_sync_finish_evacuation its allocator) or whose
- * device is gone takes none: placing replica i on slot i stopped every
- * write once slot 1 left (OPEN-BUGS (be)). Both are read under s->lock,
- * which stm_sync_remove_device and stm_sync_finish_evacuation hold while
- * they take them away. A device FAULTED or EVACUATING while present still takes
- * replicas: its state is the pool's, under the pool lock (OPEN-BUGS
- * (ao)). Caller holds s->lock. */
+ * holding an allocator and a device and neither FAULTED nor EVACUATING,
+ * as many as the profile asks (NONE 1, MIRROR mirror_n, at most
+ * STM_EXTENT_MAX_REPLICAS) or as there are; the count is returned. A
+ * slot that left (REMOVED: stm_sync_remove_device drops its device,
+ * stm_sync_finish_evacuation its allocator) or whose device is gone takes
+ * none: placing replica i on slot i stopped every write once slot 1 left
+ * (OPEN-BUGS (be)). Both are read under s->lock, which
+ * stm_sync_remove_device and stm_sync_finish_evacuation hold while they
+ * take them away. Nor does a FAULTED or EVACUATING slot (OPEN-BUGS (ao)):
+ * the write path writes every replica it is handed, so a dead device that
+ * still took them failed every write. Their state is the pool's, written
+ * under the pool lock, which this caller cannot take (pool before
+ * session), so it reads the pool's published mask; a fault landing after
+ * that read leaves the device in this one write, which then fails or
+ * lands. Device 0 is never FAULTED, EVACUATING or REMOVED (the pool
+ * refuses all three), so every block keeps a replica there. Caller holds
+ * s->lock. */
 static size_t sync_replica_targets_locked(const stm_sync *s,
                                           uint16_t dev[STM_EXTENT_MAX_REPLICAS])
 {
@@ -8429,8 +8436,10 @@ static size_t sync_replica_targets_locked(const stm_sync *s,
         if (want < 1) want = 1;
     }
     if (want > STM_EXTENT_MAX_REPLICAS) want = STM_EXTENT_MAX_REPLICAS;
+    uint64_t placeable = stm_pool_placeable_mask(s->pool);
     size_t n = 0;
     for (size_t i = 0; i < STM_POOL_DEVICES_MAX && n < want; i++) {
+        if (((placeable >> i) & 1u) == 0) continue;
         if (s->allocs[i] == NULL) continue;
         if (stm_pool_device_bdev(s->pool, (uint16_t)i) == NULL) continue;
         dev[n++] = (uint16_t)i;

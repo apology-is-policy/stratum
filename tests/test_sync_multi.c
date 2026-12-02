@@ -9098,6 +9098,69 @@ STM_TEST(sync_multi_a_device_that_left_takes_no_replica) {
     }
 }
 
+/* OPEN-BUGS (ao): a FAULTED or EVACUATING slot takes no new replica.
+ * Three devices, mirror(2), device 1's medium refusing every write: once
+ * stm_pool_fail_device (way 0) or stm_pool_begin_evacuation (way 1) has
+ * taken it out, a write lands on devices 0 and 2, commits and reads back,
+ * as does its chunk migrated cold; before, both took device 1 and every
+ * write answered STM_EROFS. Control, one variable away (way 2): device 1
+ * failed and rejoined (its medium writing again) takes the replica. The
+ * premise asserted: the refusing medium fails a write handed to it. */
+STM_TEST(sync_multi_a_faulted_or_draining_device_takes_no_replica) {
+    for (int way = 0; way < 3; way++) {
+        static const char *const tag[3] = { "plc_ft", "plc_ev", "plc_rj" };
+        stm_bdev *bds[NDEV] = {0};
+        stm_alloc *as[NDEV] = {0};
+        stm_pool *pool = NULL; stm_sync *s = NULL;
+        setup_mirror_pool(2, tag[way], bds, as, &pool, &s);
+        STM_ASSERT_OK(stm_sync_commit(s));
+        uint8_t plain[4096], back[4096];
+        for (size_t i = 0; i < sizeof plain; i++) plain[i] = (uint8_t)(i * 13u + 5u);
+        STM_ASSERT_EQ(stm_pool_placeable_mask(pool), 0x7u);
+        if (way == 1) {
+            STM_ASSERT_OK(stm_pool_begin_evacuation(pool, 1, 2));
+        } else {
+            STM_ASSERT_OK(stm_pool_fail_device(pool, 1));
+        }
+        STM_ASSERT_EQ(stm_pool_placeable_mask(pool), 0x5u);
+        if (way == 2) {
+            STM_ASSERT_OK(stm_pool_rejoin_device(pool, 1));
+            STM_ASSERT_EQ(stm_pool_placeable_mask(pool), 0x7u);
+        } else {
+            stm_bdev_inject_writes_read_only(bds[1], true);
+            STM_ASSERT_ERR(stm_bdev_write(bds[1], 0, plain, sizeof plain),
+                           STM_EROFS);
+        }
+        STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 1u, 0u, plain, sizeof plain));
+        stm_extent_record e;
+        STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), 1u, 1u, 0u, &e));
+        STM_ASSERT_EQ((int)e.n_replicas, 2);
+        STM_ASSERT_EQ(stm_paddr_device(e.paddrs[0]), 0u);
+        STM_ASSERT_EQ(stm_paddr_device(e.paddrs[1]), way == 2 ? 1u : 2u);
+        STM_ASSERT_OK(stm_sync_commit(s));
+        size_t got = 0;
+        memset(back, 0, sizeof back);
+        STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 1u, 0u, back, sizeof back, &got));
+        STM_ASSERT_EQ(got, sizeof back);
+        STM_ASSERT_EQ(memcmp(back, plain, sizeof plain), 0);
+        STM_ASSERT_OK(stm_sync_migrate_to_cold(s, 1u, 1u));
+        STM_ASSERT_OK(stm_sync_commit(s));
+        STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), 1u, 1u, 0u, &e));
+        STM_ASSERT_EQ(e.kind, STM_EXTENT_KIND_COLD);
+        stm_cas_record cr;
+        memset(&cr, 0, sizeof cr);
+        STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(s), e.content_hash, &cr));
+        STM_ASSERT_EQ((int)cr.n_replicas, 2);
+        STM_ASSERT_EQ(stm_paddr_device(cr.paddrs[0]), 0u);
+        STM_ASSERT_EQ(stm_paddr_device(cr.paddrs[1]), way == 2 ? 1u : 2u);
+        memset(back, 0, sizeof back);
+        STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 1u, 0u, back, sizeof back, &got));
+        STM_ASSERT_EQ(memcmp(back, plain, sizeof plain), 0);
+        stm_bdev_inject_writes_read_only(bds[1], false);
+        teardown_mirror_pool(bds, as, pool, s);
+    }
+}
+
 /* OPEN-BUGS (bf), vote 166 Q2: a block on a slot that left is a ghost.
  * Three devices, mirror(2): a file written (replicas on devices 0 and 1),
  * then device 1 evacuated to device 2 and finished, as
