@@ -149,6 +149,7 @@ struct stm_dirent_index {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     unsigned             swap_fail_mask;
     stm_status           swap_fail;
+    uint64_t             records_visited;   /* by count and emptiness scans */
 #endif
 };
 
@@ -1099,37 +1100,16 @@ stm_status stm_dirent_whiteout(stm_dirent_index *idx,
     return ps;
 }
 
-/* count_for_dir: scan_range over [tag||dir||0 .. tag||dir||UINT64_MAX]
- * within the dataset's engine and count live records (not tombstones,
- * not whiteouts). Range membership is correct under bytewise key
- * order regardless of the little-endian hash_probe encoding's
- * numeric scramble (the all-zero / all-FF probe suffixes are the
- * bytewise extremes within the fixed-prefix scan). */
-typedef struct {
-    size_t     count;
-    stm_status err;
-} di_count_ctx;
-
-static int di_count_cb(const void *k, size_t klen,
-                       const void *v, size_t vlen, void *ctx_) {
-    (void)k;                                /* range bracket pins (ds, dir) */
-    (void)klen;
-    di_count_ctx *c = ctx_;
-    stm_dirent_record r;
-    memset(&r, 0, sizeof r);
-    stm_status vs = di_decode_value(v, vlen, &r);
-    if (vs != STM_OK) { c->err = vs; return 1; }
-    if (record_is_live(&r)) c->count++;
-    return 0;
-}
-
-stm_status stm_dirent_count_for_dir(const stm_dirent_index *idx,
-                                        uint64_t dataset_id, uint64_t dir_ino,
-                                        size_t *out_count) {
-    if (!idx || !out_count) return STM_EINVAL;
+/* The records under (dataset_id, dir_ino): scan_range over
+ * [tag||dir||0 .. tag||dir||UINT64_MAX] within the dataset's engine, under the
+ * index lock. Range membership is correct under bytewise key order regardless of
+ * the little-endian hash_probe encoding's numeric scramble (the all-zero / all-FF
+ * probe suffixes are the bytewise extremes within the fixed-prefix scan). A
+ * dataset the index does not hold has no records: STM_OK with nothing visited. */
+static stm_status di_scan_dir(const stm_dirent_index *idx, uint64_t dataset_id,
+                              uint64_t dir_ino, stm_btree_engine_iter_cb cb, void *ctx)
+{
     if (dataset_id == 0u || dir_ino == 0u) return STM_EINVAL;
-
-    *out_count = 0;
     stm_dirent_index *m = (stm_dirent_index *)idx;
     pthread_mutex_t *lk = idx_lock(idx);
     must_lock(lk);
@@ -1137,21 +1117,12 @@ stm_status stm_dirent_count_for_dir(const stm_dirent_index *idx,
         must_unlock(lk);
         return STM_EINVAL;
     }
-
     stm_btree_engine *eng = NULL;
     stm_status es = di_get_engine_locked(m, dataset_id, &eng);
     if (es != STM_OK) {
         must_unlock(lk);
-        /* STM_ENOENT (dataset not present) maps to count=0 — mirrors
-         * the count-on-empty-dir pre-cutover behavior; the dir simply
-         * has no records. Every other engine-resolve error propagates. */
-        if (es == STM_ENOENT) {
-            *out_count = 0;
-            return STM_OK;
-        }
-        return es;
+        return es == STM_ENOENT ? STM_OK : es;
     }
-
     uint8_t lo[DI_KEY_LEN], hi[DI_KEY_LEN];
     stm_status k1 = di_encode_key(dir_ino, 0u,         lo);
     stm_status k2 = di_encode_key(dir_ino, UINT64_MAX, hi);
@@ -1159,16 +1130,74 @@ stm_status stm_dirent_count_for_dir(const stm_dirent_index *idx,
         must_unlock(lk);
         return k1 != STM_OK ? k1 : k2;
     }
-    di_count_ctx c = { .count = 0, .err = STM_OK };
-    stm_status ss = stm_btree_engine_scan_range(eng, lo, DI_KEY_LEN,
-                                                hi, DI_KEY_LEN,
-                                                di_count_cb, &c);
+    stm_status ss = stm_btree_engine_scan_range(eng, lo, DI_KEY_LEN, hi, DI_KEY_LEN,
+                                                cb, ctx);
     must_unlock(lk);
+    return ss;
+}
+
+typedef struct {
+    stm_dirent_index *idx;
+    size_t            count;
+    bool              stop_at_first;
+    stm_status        err;
+} di_count_ctx;
+
+static int di_count_cb(const void *k, size_t klen,
+                       const void *v, size_t vlen, void *ctx_) {
+    (void)k;                                /* range bracket pins (ds, dir) */
+    (void)klen;
+    di_count_ctx *c = ctx_;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    c->idx->records_visited++;
+#endif
+    stm_dirent_record r;
+    memset(&r, 0, sizeof r);
+    stm_status vs = di_decode_value(v, vlen, &r);
+    if (vs != STM_OK) { c->err = vs; return 1; }
+    if (record_is_live(&r)) {
+        c->count++;
+        if (c->stop_at_first) return 1;
+    }
+    return 0;
+}
+
+stm_status stm_dirent_count_for_dir(const stm_dirent_index *idx,
+                                        uint64_t dataset_id, uint64_t dir_ino,
+                                        size_t *out_count) {
+    if (!idx || !out_count) return STM_EINVAL;
+    *out_count = 0;
+    di_count_ctx c = { .idx = (stm_dirent_index *)idx, .err = STM_OK };
+    stm_status ss = di_scan_dir(idx, dataset_id, dir_ino, di_count_cb, &c);
     if (ss != STM_OK) return ss;
     if (c.err != STM_OK) return c.err;
     *out_count = c.count;
     return STM_OK;
 }
+
+stm_status stm_dirent_dir_is_empty(const stm_dirent_index *idx,
+                                   uint64_t dataset_id, uint64_t dir_ino,
+                                   bool *out_empty) {
+    if (!idx || !out_empty) return STM_EINVAL;
+    *out_empty = false;
+    di_count_ctx c = { .idx = (stm_dirent_index *)idx, .stop_at_first = true,
+                       .err = STM_OK };
+    stm_status ss = di_scan_dir(idx, dataset_id, dir_ino, di_count_cb, &c);
+    if (ss != STM_OK) return ss;
+    if (c.err != STM_OK) return c.err;
+    *out_empty = c.count == 0u;
+    return STM_OK;
+}
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+uint64_t stm_dirent_records_visited_for_test(stm_dirent_index *idx) {
+    if (!idx) return 0;
+    must_lock(idx_lock(idx));
+    uint64_t n = idx->records_visited;
+    must_unlock(idx_lock(idx));
+    return n;
+}
+#endif
 
 /* P8-POSIX-4 readdir: emits live + whiteout records under (ds, dir_ino)
  * in hash_probe-ascending order, starting at *cursor.

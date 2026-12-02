@@ -400,9 +400,8 @@ stm_status stm_dirent_whiteout(stm_dirent_index *idx,
                                    const uint8_t *name, uint8_t name_len);
 
 /*
- * Count live (non-tombstone) dirents in directory `dir_ino`. Used to
- * implement POSIX `nlink` for directories (parent + children + 1 for
- * `.` self-link) and to gate `rmdir` on empty directories.
+ * Count live dirents (neither tombstones nor whiteouts) in directory
+ * `dir_ino`. Walks every record the directory holds, tombstones included.
  *
  * Refusals:
  *   - NULL idx OR NULL out_count (STM_EINVAL).
@@ -412,6 +411,17 @@ STM_MUST_USE
 stm_status stm_dirent_count_for_dir(const stm_dirent_index *idx,
                                         uint64_t dataset_id, uint64_t dir_ino,
                                         size_t *out_count);
+
+/*
+ * Whether directory `dir_ino` holds no live dirent: the walk stops at the
+ * first live record, so a full directory answers after a few records. A
+ * directory's tombstones are still walked until a live record is met.
+ * Refusals as stm_dirent_count_for_dir.
+ */
+STM_MUST_USE
+stm_status stm_dirent_dir_is_empty(const stm_dirent_index *idx,
+                                   uint64_t dataset_id, uint64_t dir_ino,
+                                   bool *out_empty);
 
 /* ========================================================================= */
 /* Readdir (P8-POSIX-4). Models dirent.tla's ReaddirReset/Step/End cycle.    */

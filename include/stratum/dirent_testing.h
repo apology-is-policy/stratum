@@ -89,6 +89,9 @@ stm_status stm_dirent_install_at_probe_for_test(
  * implementation's hash function).
  */
 uint64_t stm_dirent_fnv1a64_for_test(const uint8_t *name, size_t len);
+
+/* Records the index's count and emptiness scans have visited so far. */
+uint64_t stm_dirent_records_visited_for_test(stm_dirent_index *idx);
 #endif /* STRATUM_BUILD_TESTING_HOOKS */
 
 #ifdef __cplusplus
