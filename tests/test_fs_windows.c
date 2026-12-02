@@ -366,10 +366,11 @@ static void *real_window_counter(void *arg)
         stm_status s = stm_dirent_count_for_dir(di, 1, c->dir, &n);
         if (s == STM_EBUSY)    atomic_fetch_add(&c->ebusy, 1);
         else if (s != STM_OK)  atomic_fetch_add(&c->other, 1);
-        /* Without the yield the two counters take turns on the dirent
-         * index lock and hold the creator off for seconds per create; with
-         * it the counts still meet nearly every commit's window. */
-        sched_yield();
+        {
+            const char *pu = getenv("X_PAUSE_US");
+            int us = pu ? atoi(pu) : 0;
+            if (us > 0) usleep((useconds_t)us); else sched_yield();
+        }
     }
     return NULL;
 }
