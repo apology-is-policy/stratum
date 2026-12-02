@@ -326,3 +326,20 @@ else()
     message(WARNING "python3 not found: test_dek_leases and check_rwlocks "
                     "are not registered")
 endif()
+
+# ThreadSanitizer runs these binaries several times slower, and on macOS each
+# test's fork and exit cost a further ~180 ms (test_fs_phase8: 35 s in one
+# process, 88 s isolated, macOS tsan). Every TIMEOUT above is the hang bound for
+# the other builds; a tsan build scales each by one factor, read off the test
+# itself, so a timeout added later is scaled too.
+if(STM_SANITIZE STREQUAL "tsan")
+    set(STM_TSAN_TIMEOUT_SCALE 3)
+    get_property(_stm_tests DIRECTORY PROPERTY TESTS)
+    foreach(_t IN LISTS _stm_tests)
+        get_test_property(${_t} TIMEOUT _to)
+        if(_to)
+            math(EXPR _to "${_to} * ${STM_TSAN_TIMEOUT_SCALE}")
+            set_tests_properties(${_t} PROPERTIES TIMEOUT ${_to})
+        endif()
+    endforeach()
+endif()
