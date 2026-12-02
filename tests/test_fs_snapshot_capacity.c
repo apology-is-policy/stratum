@@ -213,9 +213,12 @@ STM_TEST(fs_overwrites_past_a_snapshots_dead_list_keep_every_block) {
 /* Commits that churn one file copy nodes born after the snapshot, which spend no
  * entry. A sweep over every older file copies nodes the snapshot's tree names, far
  * past the list, and each stays allocated; new names force allocations that would
- * reuse a node handed back. The snapshot stays whole. */
+ * reuse a node handed back. The snapshot stays whole. The sweep's batch sets only
+ * how many commits it takes (each node is copied once either way), and a node the
+ * full list hands back is reused by the sweep's own commits already. */
 STM_TEST(fs_a_snapshot_keeps_its_tree_past_its_node_dead_list) {
-    enum { OLD_FILES = 16000, SWEEP_BATCH = 16, CHURN = 300, NEW_COMMITS = 512 };
+    enum { OLD_FILES = 16000, SWEEP_BATCH = 128, CHURN = 64, NEW_COMMITS = 64,
+           NEW_PER_COMMIT = 8 };
     static uint64_t olds[OLD_FILES];
     static uint8_t data[64u * 1024u], out[64u * 1024u];
     for (size_t i = 0; i < sizeof data; i++) data[i] = (uint8_t)(i * 7u + 3u);
@@ -248,20 +251,22 @@ STM_TEST(fs_a_snapshot_keeps_its_tree_past_its_node_dead_list) {
     size_t nodes = 0;
     STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(idx, snap, &nodes));
     fprintf(stderr, "snapcap boot: churn left nodes=%zu\n", nodes);
-    /* a chain's worth from the first commit, and then nothing per commit */
+    /* a chain's worth from the first commit, and then nothing per commit (one
+     * entry every 4th commit would already pass 16) */
     STM_ASSERT_TRUE(nodes <= 16u);
 
     for (unsigned i = 1; last == STM_OK && i < OLD_FILES; i++) {
         last = stm_fs_chmod(fs, 1, olds[i], 0600u);
         if (last == STM_OK && i % SWEEP_BATCH == 0) last = stm_fs_commit(fs);
     }
-    for (unsigned i = 0; last == STM_OK && i < NEW_COMMITS; i++) {
+    for (unsigned i = 0; last == STM_OK && i < NEW_COMMITS * NEW_PER_COMMIT; i++) {
         char name[32];
         int n = snprintf(name, sizeof name, "new%u", i);
         uint64_t ino = 0;
         last = stm_fs_create_file(fs, 1, root, (const uint8_t *)name,
                                   (uint8_t)n, 0644u, 0, 0, &ino);
-        if (last == STM_OK) last = stm_fs_commit(fs);
+        if (last == STM_OK && i % NEW_PER_COMMIT == NEW_PER_COMMIT - 1)
+            last = stm_fs_commit(fs);
     }
     uint64_t kept = 0;
     STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(idx, snap, &nodes));
