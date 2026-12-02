@@ -739,6 +739,8 @@ stm_status eng_node_read(stm_btree_engine *eng,
         }
         n->buf_msgs  = ic.msgs;
         n->buf_count = ic.n_msgs;
+        n->acct_msgs = ic.n_msgs;
+        n->acct_puts = eng_msgs_count_puts(ic.msgs, ic.n_msgs);
     }
     free(buf);
 

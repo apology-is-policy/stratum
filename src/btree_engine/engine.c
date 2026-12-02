@@ -38,6 +38,7 @@
 
 #include <stratum/bootstrap.h>
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -68,6 +69,10 @@ static void pending_free_paddrs(stm_btree_engine *eng,
  * eng->root + eng->mvcc_root; forward-declared so stm_btree_engine_open
  * can eager-warm post-engine_alloc. Defined in the Node loading section. */
 static stm_status load_root(stm_btree_engine *eng, eng_node **out);
+/* Commit-bound debt -- defined at the end of the file. */
+static stm_status engine_debt_get_locked(stm_btree_engine *eng,
+                                         stm_btree_engine_debt *out);
+static void acct_adopt(stm_btree_engine *eng, const eng_pending *acct);
 /* 9.8-BE (chunk 7b): the on-disk-buffer read consult — defined with the
  * concurrent-lookup block; the serial lookup above it also calls it. */
 static stm_status buffer_resolve_for_key(const eng_node *n,
@@ -1852,6 +1857,17 @@ static stm_status engine_prepend_op(stm_btree_engine *eng, eng_delta_op op,
     uint32_t depth = 0;
     stm_status s = chain_prepend(eng, d, &depth);
     if (s != STM_OK) { eng_delta_free(d); return s; }
+    /* Counted after the CAS: a commit reads the totals before it loads
+     * the head it consumes, so it never counts a delta it leaves. */
+    if (op == ENG_DELTA_INSERT) {
+        atomic_fetch_add_explicit(&eng->acct_tot_put, 1u, memory_order_release);
+        uint64_t sp = stm_btree_engine_spill_blocks(key_len, value_len);
+        if (sp)
+            atomic_fetch_add_explicit(&eng->acct_tot_spill, sp,
+                                      memory_order_release);
+    } else {
+        atomic_fetch_add_explicit(&eng->acct_tot_del, 1u, memory_order_release);
+    }
 
     if (depth >= ENG_CONSOLIDATE_THRESHOLD)
         engine_try_mini_consolidate(eng);
@@ -2666,8 +2682,23 @@ static stm_status commit_node(stm_btree_engine *eng, eng_node *node,
         if (s != STM_OK) return s;
     }
 
+    uint32_t puts = node->is_leaf ? 0u
+                                  : eng_msgs_count_puts(node->buf_msgs,
+                                                        node->buf_count);
     s = eng_node_write(eng, node, gen);        /* assigns a fresh paddr */
     if (s != STM_OK) return s;
+
+    eng_pending *pa = &eng->pending;
+    if (old_paddr == 0) {
+        if (node->is_leaf) pa->acct_d_leaves++;
+        else               pa->acct_d_internal++;
+    }
+    if (!node->is_leaf) {
+        pa->acct_d_msgs += (int64_t)node->buf_count - (int64_t)node->acct_msgs;
+        pa->acct_d_puts += (int64_t)puts - (int64_t)node->acct_puts;
+        node->acct_msgs = node->buf_count;
+        node->acct_puts = puts;
+    }
 
     (void)paddr_vec_push(&eng->pending.fresh, node->paddr, gen);  /* reserved */
     if (old_paddr != 0)
@@ -2869,6 +2900,14 @@ static stm_status commit_flush_clone(stm_btree_engine *eng, uint64_t gen,
         goto fail_pending;
     }
 
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (p->acct_checked && p->fresh.n > p->acct_bound) {
+        fprintf(stderr, "engine commit bound broken: %u reserves > bound "
+                "%llu\n", p->fresh.n, (unsigned long long)p->acct_bound);
+        abort();
+    }
+#endif
+
     p->new_root_paddr = rp;
     p->new_root_gen   = shadow->gen;
     memcpy(p->new_root_csum, rc, STM_BTNODE_CSUM_SIZE);
@@ -2907,6 +2946,23 @@ static stm_status commit_flush_locked(stm_btree_engine *eng, uint64_t gen,
      * reference/24 §Commit). An aborted commit does not consume its
      * gen, so the same gen may be reused by the retried commit. */
     if (eng->has_durable_root && gen <= eng->root_gen) return STM_EINVAL;
+
+    /* Before the consumed head is loaded (see acct_tot_*). */
+    eng->pending.acct_snap_put =
+        atomic_load_explicit(&eng->acct_tot_put, memory_order_acquire);
+    eng->pending.acct_snap_del =
+        atomic_load_explicit(&eng->acct_tot_del, memory_order_acquire);
+    eng->pending.acct_snap_spill =
+        atomic_load_explicit(&eng->acct_tot_spill, memory_order_acquire);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (atomic_load_explicit(&eng->concurrent_regime, memory_order_acquire)) {
+        stm_btree_engine_debt d;
+        stm_status ds = engine_debt_get_locked(eng, &d);
+        if (ds != STM_OK) return ds;
+        eng->pending.acct_bound   = stm_btree_engine_commit_bound(&d, 0, 0, 0);
+        eng->pending.acct_checked = true;
+    }
+#endif
 
     eng_node *root = NULL;
     stm_status s = load_root(eng, &root);
@@ -3163,7 +3219,13 @@ static stm_status commit_finalize_locked(stm_btree_engine *eng)
     eng_pending *p = &eng->pending;
     if (!p->active) return STM_EINVAL;
 
-    if (p->clone) return commit_finalize_clone(eng);
+    eng_pending acct = *p;          /* the finalize bodies reset p */
+    if (p->clone) {
+        stm_status s = commit_finalize_clone(eng);
+        if (s == STM_OK) acct_adopt(eng, &acct);
+        return s;
+    }
+    acct_adopt(eng, &acct);
 
     /* Publish: the flushed root becomes the durable root (btree.tla's
      * FinalCommit). The in-memory tree already matches it — every node
@@ -3964,4 +4026,208 @@ stm_status stm_btree_engine_stats_get(stm_btree_engine *eng,
     stm_status s = engine_stats_get_locked(eng, out);
     pthread_mutex_unlock(&eng->serial_mu);
     return s;
+}
+
+/* ========================================================================= */
+/* Commit-bound debt.                                                         */
+/* ========================================================================= */
+
+static uint64_t sat_add(uint64_t a, uint64_t b)
+{
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
+static uint64_t sat_mul(uint64_t a, uint64_t b)
+{
+    return (b != 0 && a > UINT64_MAX / b) ? UINT64_MAX : a * b;
+}
+
+static uint64_t floor_log2(uint64_t v)
+{
+    uint64_t r = 0;
+    while (v > 1) { v >>= 1; r++; }
+    return r;
+}
+
+uint64_t stm_btree_engine_spill_blocks(size_t key_len, size_t value_len)
+{
+    size_t inline_entry = (size_t)STM_BTNODE_ENTRY_HDR_SIZE + key_len +
+                          ENG_VAL_TAG_SIZE + value_len;
+    if (inline_entry <= ENG_MAX_ITEM_BYTES) return 0;
+    return ((uint64_t)value_len + ENG_SPILL_CHUNK_CAP - 1u) /
+           ENG_SPILL_CHUNK_CAP;
+}
+
+/*
+ * Every node the next commit writes is an original (in the durable tree)
+ * that receives a message or is the root, a split product, or a grown
+ * root -- nothing merges, and a node that absorbs a peel flushed first.
+ *   - Originals: any internal node; a leaf only when a message reaches
+ *     it, and each message is applied to one leaf once.
+ *   - Leaf splits: at most one per insert applied (deletes never split).
+ *   - Internal splits: a product holds at most half the pivot budget
+ *     plus one pivot, so it splits again only after f more splices of
+ *     at most e bytes each; an original may split once first. Per level
+ *     S_k <= A_k + S_(k-1)/f with sum A_k <= internal, which sums to
+ *     S_int <= (internal * f + S_leaf) / (f - 1). Keys longer than the
+ *     message cap (tests' serial inserts) fall back to one split per
+ *     level per leaf split.
+ *   - Grown roots: each new level has at least two children per node,
+ *     so G new levels need 2^G - 1 splits at the old top level.
+ *   - Spill: each insert's value is written once, in whole blocks.
+ */
+uint64_t stm_btree_engine_commit_bound(const stm_btree_engine_debt *d,
+                                        uint64_t puts, uint64_t dels,
+                                        uint64_t spill)
+{
+    uint64_t n_put = sat_add(d->n_put, puts);
+    uint64_t n_del = sat_add(d->n_del, dels);
+    uint64_t sp    = sat_add(d->spill, spill);
+    uint64_t n     = sat_add(n_put, n_del);
+    if (n == 0) return d->fresh ? 1u : 0u;
+
+    uint64_t reach     = sat_add(d->msgs, n);
+    uint64_t leaf_recv = d->leaves < reach ? d->leaves : reach;
+    uint64_t s_leaf    = sat_add(d->msg_puts, n_put);
+
+    uint64_t key  = d->max_key > STM_BTNODE_MSG_KEY_MAX ? d->max_key
+                                                        : STM_BTNODE_MSG_KEY_MAX;
+    uint64_t e    = 4u + key + STM_BTNODE_CHILD_BPTR_SIZE;
+    uint64_t half = ENG_INTERNAL_PC_CAP / 2u;
+    uint64_t f    = half > e ? (half - e) / e : 0u;
+    uint64_t s_int;
+    if (f >= 2u) {
+        uint64_t num = sat_add(sat_mul(d->internal, f), s_leaf);
+        s_int = num == UINT64_MAX ? UINT64_MAX : (num + f - 2u) / (f - 1u);
+    } else {
+        s_int = sat_mul(s_leaf, ENG_MAX_DEPTH - 1u);
+    }
+    uint64_t grows = floor_log2(sat_add(1u, sat_add(s_leaf, s_int)));
+
+    uint64_t b = sat_add(d->internal, leaf_recv);
+    b = sat_add(b, s_leaf);
+    b = sat_add(b, s_int);
+    b = sat_add(b, grows);
+    b = sat_add(b, sp);
+    return sat_add(b, d->fresh ? 1u : 0u);
+}
+
+void stm_btree_engine_debt_after(const stm_btree_engine_debt *d,
+                                 uint64_t puts, uint64_t dels,
+                                 stm_btree_engine_debt *out)
+{
+    uint64_t n_put = sat_add(d->n_put, puts);
+    uint64_t n_del = sat_add(d->n_del, dels);
+    uint64_t total = stm_btree_engine_commit_bound(d, puts, dels, 0);
+    *out = *d;
+    /* Every message may stay buffered; every node written may be new. */
+    out->msgs     = sat_add(d->msgs, sat_add(n_put, n_del));
+    out->msg_puts = sat_add(d->msg_puts, n_put);
+    out->internal = sat_add(d->internal, total);
+    out->leaves   = sat_add(d->leaves, total);
+    out->n_put    = 0;
+    out->n_del    = 0;
+    out->spill    = 0;
+    out->fresh    = false;
+}
+
+typedef struct {
+    uint64_t internal, leaves, msgs, puts, max_key;
+} acct_walk_t;
+
+static stm_status acct_walk(stm_btree_engine *eng, uint64_t paddr,
+                            uint64_t gen, const uint8_t csum[STM_BTNODE_CSUM_SIZE],
+                            uint32_t depth, acct_walk_t *w)
+{
+    if (depth > ENG_MAX_DEPTH) return STM_ECORRUPT;
+    eng_node *n = NULL;
+    stm_status s = eng_node_read(eng, paddr, gen, csum, &n);
+    if (s != STM_OK) return s;
+    if (n->is_leaf) {
+        w->leaves++;
+        eng_node_free(n);
+        return STM_OK;
+    }
+    w->internal++;
+    w->msgs += n->buf_count;
+    w->puts += eng_msgs_count_puts(n->buf_msgs, n->buf_count);
+    for (uint32_t i = 0; i < n->n_pivots; i++)
+        if (n->pivots[i].key_len > w->max_key) w->max_key = n->pivots[i].key_len;
+    for (uint32_t i = 0; i <= n->n_pivots && s == STM_OK; i++) {
+        const eng_child *c = &n->children[i];
+        if (c->is_leaf) { w->leaves++; continue; }
+        s = acct_walk(eng, c->paddr, c->gen, c->csum, depth + 1u, w);
+    }
+    eng_node_free(n);
+    return s;
+}
+
+/* Caller holds commit_mu: the durable triple and the shape move only
+ * under it. */
+static stm_status engine_debt_get_locked(stm_btree_engine *eng,
+                                         stm_btree_engine_debt *out)
+{
+    if (!atomic_load_explicit(&eng->acct_seeded, memory_order_acquire)) {
+        acct_walk_t w = { 0 };
+        if (eng->has_durable_root) {
+            stm_status s = acct_walk(eng, eng->root_paddr, eng->root_gen,
+                                     eng->root_csum, 0, &w);
+            if (s != STM_OK) return s;
+        }
+        atomic_store_explicit(&eng->acct_internal, w.internal, memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_leaves, w.leaves, memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_msgs, w.msgs, memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_puts, w.puts, memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_max_key, w.max_key, memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_seeded, true, memory_order_release);
+    }
+    uint64_t tp = atomic_load_explicit(&eng->acct_tot_put, memory_order_acquire);
+    uint64_t td = atomic_load_explicit(&eng->acct_tot_del, memory_order_acquire);
+    uint64_t ts = atomic_load_explicit(&eng->acct_tot_spill, memory_order_acquire);
+    uint64_t bp = atomic_load_explicit(&eng->acct_base_put, memory_order_acquire);
+    uint64_t bd = atomic_load_explicit(&eng->acct_base_del, memory_order_acquire);
+    uint64_t bs = atomic_load_explicit(&eng->acct_base_spill, memory_order_acquire);
+    out->internal = atomic_load_explicit(&eng->acct_internal, memory_order_relaxed);
+    out->leaves   = atomic_load_explicit(&eng->acct_leaves, memory_order_relaxed);
+    out->msgs     = atomic_load_explicit(&eng->acct_msgs, memory_order_relaxed);
+    out->msg_puts = atomic_load_explicit(&eng->acct_puts, memory_order_relaxed);
+    out->max_key  = atomic_load_explicit(&eng->acct_max_key, memory_order_relaxed);
+    out->n_put    = tp - bp;
+    out->n_del    = td - bd;
+    out->spill    = ts - bs;
+    out->fresh    = !eng->has_durable_root;
+    return STM_OK;
+}
+
+stm_status stm_btree_engine_debt_get(stm_btree_engine *eng,
+                                      stm_btree_engine_debt *out)
+{
+    if (!eng || !out) return STM_EINVAL;
+    pthread_mutex_lock(&eng->commit_mu);
+    stm_status s = engine_debt_get_locked(eng, out);
+    pthread_mutex_unlock(&eng->commit_mu);
+    return s;
+}
+
+/* A finalized commit's shape change, and the totals it consumed. Before
+ * the first seed the walk will read the new durable tree itself. */
+static void acct_adopt(stm_btree_engine *eng, const eng_pending *acct)
+{
+    if (atomic_load_explicit(&eng->acct_seeded, memory_order_acquire)) {
+        atomic_store_explicit(&eng->acct_internal,
+            (uint64_t)((int64_t)atomic_load_explicit(&eng->acct_internal,
+                memory_order_relaxed) + acct->acct_d_internal), memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_leaves,
+            (uint64_t)((int64_t)atomic_load_explicit(&eng->acct_leaves,
+                memory_order_relaxed) + acct->acct_d_leaves), memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_msgs,
+            (uint64_t)((int64_t)atomic_load_explicit(&eng->acct_msgs,
+                memory_order_relaxed) + acct->acct_d_msgs), memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_puts,
+            (uint64_t)((int64_t)atomic_load_explicit(&eng->acct_puts,
+                memory_order_relaxed) + acct->acct_d_puts), memory_order_relaxed);
+    }
+    atomic_store_explicit(&eng->acct_base_put, acct->acct_snap_put, memory_order_release);
+    atomic_store_explicit(&eng->acct_base_del, acct->acct_snap_del, memory_order_release);
+    atomic_store_explicit(&eng->acct_base_spill, acct->acct_snap_spill, memory_order_release);
 }

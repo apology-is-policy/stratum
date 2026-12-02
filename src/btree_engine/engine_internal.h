@@ -273,6 +273,9 @@ void eng_split_vec_free_deep(eng_split_vec *vec);
  * this against ENG_BUFFER_REGION_MAX. */
 size_t eng_msgs_region_bytes(const eng_msg *msgs, uint32_t n);
 
+/* Inserts among a message array (the commit-bound debt's msg_puts). */
+uint32_t eng_msgs_count_puts(const eng_msg *msgs, uint32_t n);
+
 /*
  * Deterministic allocation-failure injection for the buffer machinery
  * (R172 F5). -1 = disabled (production steady state; one relaxed load
@@ -468,6 +471,13 @@ struct eng_node {
      * (see btnode.h). Populated at decode; stamped by the commit path
      * on the ROOT just before its write. Meaningful only at a root. */
     uint64_t  seq_hw;
+
+    /* The buffer's message and insert counts in this node's durable
+     * version (0 for a node never written): a commit adds the
+     * difference to the engine's debt, so the debt stays exact without
+     * a walk. Copied by clones. */
+    uint32_t  acct_msgs;
+    uint32_t  acct_puts;
 };
 
 /* ========================================================================= */
@@ -594,6 +604,20 @@ typedef struct {
      * the serial ops refuse it at once instead of waiting out the
      * bound. */
     bool       finalize_failed;
+
+    /* Debt accounting for this commit: the change commit_node saw in
+     * the durable shape, adopted by finalize; the message totals as of
+     * flush start (read BEFORE the consumed head, so every delta they
+     * count is consumed); the bound the commit was checked against. */
+    int64_t    acct_d_internal;
+    int64_t    acct_d_leaves;
+    int64_t    acct_d_msgs;
+    int64_t    acct_d_puts;
+    uint64_t   acct_snap_put;
+    uint64_t   acct_snap_del;
+    uint64_t   acct_snap_spill;
+    uint64_t   acct_bound;
+    bool       acct_checked;
 } eng_pending;
 
 /* ========================================================================= */
@@ -757,6 +781,26 @@ struct stm_btree_engine {
     _Atomic(uint64_t)     stat_node_writes;
     _Atomic(uint64_t)     stat_node_leaf_writes;
     _Atomic(uint64_t)     stat_node_reads;
+
+    /* Commit-bound debt (stm_btree_engine_debt). The shape fields
+     * describe the durable tree at the last commit's end: seeded once
+     * by a walk of its internal nodes, then moved by each finalize
+     * under commit_mu. The tot_* totals grow at every prepend, after
+     * its CAS; base_* are the totals the last finalized commit
+     * consumed. Atomics so an admitter reads them without the engine's
+     * locks. */
+    _Atomic(bool)         acct_seeded;
+    _Atomic(uint64_t)     acct_internal;
+    _Atomic(uint64_t)     acct_leaves;
+    _Atomic(uint64_t)     acct_msgs;
+    _Atomic(uint64_t)     acct_puts;
+    _Atomic(uint64_t)     acct_max_key;
+    _Atomic(uint64_t)     acct_tot_put;
+    _Atomic(uint64_t)     acct_tot_del;
+    _Atomic(uint64_t)     acct_tot_spill;
+    _Atomic(uint64_t)     acct_base_put;
+    _Atomic(uint64_t)     acct_base_del;
+    _Atomic(uint64_t)     acct_base_spill;
 };
 
 /* ========================================================================= */

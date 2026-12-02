@@ -716,6 +716,54 @@ STM_MUST_USE
 stm_status stm_btree_engine_stats_get(stm_btree_engine *eng,
                                        stm_btree_engine_stats *out);
 
+/* ========================================================================= */
+/* Commit bound -- what the next commit can write.                             */
+/* ========================================================================= */
+
+/*
+ * The durable tree's shape at the last commit's end, and the messages
+ * prepended since. The next commit writes only the root, nodes that
+ * receive a message, split products and grown roots (the engine never
+ * merges), so these bound it whatever the flush does with the buffered
+ * messages it hands down whole.
+ */
+typedef struct {
+    uint64_t internal;    /* internal nodes                                */
+    uint64_t leaves;      /* leaf nodes                                    */
+    uint64_t msgs;        /* messages buffered in internal nodes           */
+    uint64_t msg_puts;    /*   of which inserts                            */
+    uint64_t n_put;       /* inserts prepended since the last commit       */
+    uint64_t n_del;       /* deletes prepended since the last commit       */
+    uint64_t spill;       /* spill blocks those inserts' values take       */
+    uint64_t max_key;     /* longest pivot key seen (bytes)                */
+    bool     fresh;       /* no durable root yet: the root leaf is new     */
+} stm_btree_engine_debt;
+
+/* Read the engine's debt. The first call reads every internal node of
+ * the durable tree once (leaves are not read); STM_ECORRUPT or a device
+ * error from that walk is returned as a descent would return it. */
+STM_MUST_USE
+stm_status stm_btree_engine_debt_get(stm_btree_engine *eng,
+                                      stm_btree_engine_debt *out);
+
+/* Upper bound, in 16 KiB node reserves (spill blocks included), on what
+ * the next commit reserves for this engine if `puts` inserts and `dels`
+ * deletes more join it, carrying `spill` more spill blocks. 0 for an
+ * engine with nothing to commit. */
+uint64_t stm_btree_engine_commit_bound(const stm_btree_engine_debt *d,
+                                        uint64_t puts, uint64_t dels,
+                                        uint64_t spill);
+
+/* The worst-case debt right after that commit: every message still
+ * buffered, every split taken. A later commit's bound read from it is
+ * an upper bound for that commit. */
+void stm_btree_engine_debt_after(const stm_btree_engine_debt *d,
+                                 uint64_t puts, uint64_t dels,
+                                 stm_btree_engine_debt *out);
+
+/* Spill blocks an insert of this size takes (0 when it sits inline). */
+uint64_t stm_btree_engine_spill_blocks(size_t key_len, size_t value_len);
+
 #ifdef __cplusplus
 }
 #endif

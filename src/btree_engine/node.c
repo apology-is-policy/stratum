@@ -235,6 +235,14 @@ size_t eng_msgs_region_bytes(const eng_msg *msgs, uint32_t n)
     return s;
 }
 
+uint32_t eng_msgs_count_puts(const eng_msg *msgs, uint32_t n)
+{
+    uint32_t puts = 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (msgs[i].op == ENG_DELTA_INSERT) puts++;
+    return puts;
+}
+
 void eng_split_vec_free_deep(eng_split_vec *vec)
 {
     if (!vec) return;
@@ -339,6 +347,8 @@ static eng_node *clone_node_bare(const eng_node *src)
     c->gen     = src->gen;
     memcpy(c->csum, src->csum, STM_BTNODE_CSUM_SIZE);
     c->seq_hw  = src->seq_hw;
+    c->acct_msgs = src->acct_msgs;
+    c->acct_puts = src->acct_puts;
     atomic_init(&c->chain_head, NULL);
     atomic_init(&c->chain_depth, 0u);
     if (pthread_mutex_init(&c->flush_mu, NULL) != 0) { free(c); return NULL; }
