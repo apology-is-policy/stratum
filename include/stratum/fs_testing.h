@@ -107,6 +107,13 @@ void stm_fs_set_free_cleanup_hook_for_test(stm_fs *fs,
                                            void *arg);
 
 /*
+ * The commits `fs` has made keeping the deletes' reserve on the metadata
+ * area: those made while an op that can grow the metadata had passed its
+ * guard since the mark was last cleared.
+ */
+uint64_t stm_fs_floored_commits_for_test(stm_fs *fs);
+
+/*
  * Make the next inode free that unlink, rmdir, rename over an existing
  * name or unlink_anon attempts answer `fail` instead, leaving the inode
  * as it was. One-shot; STM_OK disarms. This, the three above and the

@@ -2649,4 +2649,62 @@ STM_TEST(fs_a_full_metadata_area_can_still_be_cut_down) {
     unlink(g_key_path);
 }
 
+/* OPEN-BUGS (bn) review round 1: every op that can grow the metadata keeps
+ * the reserve in the commit that carries its change -- an op that writes
+ * its own guard (a dataset or clone create), a snapshot whose record is
+ * inserted after its own commit, a rollback whose swap follows its first
+ * commit -- and a commit with no such op since the last clear does not. */
+STM_TEST(fs_each_op_that_grows_the_metadata_floors_its_commit) {
+    make_tmp("bn_mark");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    uint64_t ds = 0, root = 0, f = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "bn", &ds));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds, 0755u, 0, 0, &root));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t n = stm_fs_floored_commits_for_test(fs);
+    STM_ASSERT_TRUE(n >= 1u);
+
+    /* Nothing since the last clear: no floor. */
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n);
+
+    uint64_t ds2 = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "bn2", &ds2));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
+    n++;
+
+    uint64_t snap = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, "s1", 2, &snap));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
+    STM_ASSERT_OK(stm_fs_commit(fs));      /* carries the snapshot's record */
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 2u);
+    n += 2u;
+
+    STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)"x", 1,
+                                     0100644u, 0, 0, &f));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
+    n++;
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, ds, snap, false));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 2u);
+    n += 2u;
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n);
+
+    uint64_t clone = 0;
+    STM_ASSERT_OK(stm_fs_create_clone(fs, 1, "c1", snap, &clone));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
+
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
 STM_TEST_MAIN("fs_write_path")

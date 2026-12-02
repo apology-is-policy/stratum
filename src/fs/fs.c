@@ -343,13 +343,14 @@ struct stm_fs {
     _Atomic(bool) wedged;
 
     /* An op that can grow the metadata passed its write guard since the
-     * last commit made under fs->global EX: the next commit keeps the
-     * deletes' reserve (fs_sync_commit). Only an EX commit clears it --
-     * under SH an op may pass its guard beside a CF-4 C reclaim commit
-     * and mutate after it. */
+     * last commit that cleared it: the next commit keeps the deletes'
+     * reserve (fs_sync_commit). Only a commit under fs->global EX whose
+     * caller changes nothing after it clears it -- under SH an op may pass
+     * its guard beside a CF-4 C reclaim commit and mutate after it. */
     _Atomic(bool) meta_growing;
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
+    _Atomic(uint64_t) floored_commits;    /* commits made keeping the reserve */
     /* fs_testing.h's knobs; they die with the fs, so a test that fails
      * while one is armed cannot leave it to the next. */
     stm_status free_fail_next;
@@ -444,8 +445,14 @@ struct stm_fs {
  * sorted defaults to keeping the deletes' reserve. */
 #define FS_GUARD_WRITE(fs) do {                                            \
     FS_GUARD_WRITE_NOGROW(fs);                                             \
-    atomic_store_explicit(&(fs)->meta_growing, true, memory_order_release);\
+    fs_mark_growing(fs);                                                   \
 } while (0)
+
+/* An op that writes its own guard calls this once it has passed it. */
+static inline void fs_mark_growing(stm_fs *fs)
+{
+    atomic_store_explicit(&fs->meta_growing, true, memory_order_release);
+}
 
 /* 9.8-LF-3: lock-free wedge gate for the 21 pure-read ops. Pairs with
  * stm_ebr_enter/exit at the caller — does NOT acquire fs->global. The
@@ -2017,17 +2024,24 @@ static void fs_meta_reserve(stm_fs *fs, uint64_t *out_nodes,
 }
 
 /* Commit, keeping the deletes' reserve when an op that can grow the
- * metadata ran since the last EX commit. The caller excludes every op's
- * mutation span -- fs->global EX, or fs->txn WRLOCK under SH (CF-4 C) --
- * so no delta joins the commit after the mark is read; `exclusive` (EX)
- * callers clear the mark (see stm_fs.meta_growing). */
-static stm_status fs_sync_commit(stm_fs *fs, bool exclusive)
+ * metadata passed its guard since the mark was last cleared. The caller
+ * excludes every op's mutation span -- fs->global EX, or fs->txn WRLOCK
+ * under SH (CF-4 C) -- so no delta joins the commit after the mark is
+ * read. `clear_mark` only under EX, and only when the caller changes no
+ * metadata after the commit: what it changes later joins the next commit,
+ * which must still keep the reserve. */
+static stm_status fs_sync_commit(stm_fs *fs, bool clear_mark)
 {
     uint64_t nodes = 0, groups = 0;
     if (atomic_load_explicit(&fs->meta_growing, memory_order_acquire))
         fs_meta_reserve(fs, &nodes, &groups);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (nodes != 0 || groups != 0)
+        atomic_fetch_add_explicit(&fs->floored_commits, 1u,
+                                  memory_order_relaxed);
+#endif
     stm_status s = stm_sync_commit_floored(fs->sync, nodes, groups);
-    if (s == STM_OK && exclusive)
+    if (s == STM_OK && clear_mark)
         atomic_store_explicit(&fs->meta_growing, false, memory_order_release);
     return s;
 }
@@ -4415,6 +4429,13 @@ lookup_fallback:
 }
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
+uint64_t stm_fs_floored_commits_for_test(stm_fs *fs)
+{
+    return fs ? atomic_load_explicit(&fs->floored_commits,
+                                     memory_order_relaxed)
+              : 0;
+}
+
 void stm_fs_fail_next_inode_free_for_test(stm_fs *fs, stm_status fail)
 {
     fs->free_fail_next = fail;
@@ -10423,6 +10444,7 @@ stm_status stm_fs_create_dataset(stm_fs *fs, uint64_t parent_id,
         if (janus) stm_janus_client_disconnect(janus);
         return STM_EROFS;
     }
+    fs_mark_growing(fs);
 
     stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
     if (!didx) {
@@ -10681,6 +10703,7 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
         if (janus) stm_janus_client_disconnect(janus);
         return STM_EROFS;
     }
+    fs_mark_growing(fs);
 
     stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
     stm_snapshot_index *sidx = stm_sync_snapshot_index(fs->sync);
@@ -11128,7 +11151,8 @@ stm_status stm_fs_create_snapshot(stm_fs *fs, uint64_t dataset_id,
      * wedge the fs in place, before the unlock — mirroring
      * stm_fs_commit. */
     {
-        stm_status cr = fs_sync_commit(fs, true);
+        /* The snapshot's record below joins the next commit. */
+        stm_status cr = fs_sync_commit(fs, false);
         if (cr != STM_OK) {
             fs_mark_wedged_locked(fs);
             stm_rwlock_unlock(&fs->global);
@@ -12761,7 +12785,8 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * crash-equivalent, wedge. A refusal below leaves only this: what was written
      * is durable, as if the caller had committed. */
     {
-        stm_status cr = fs_sync_commit(fs, true);
+        /* The swap and the drops below join the second commit. */
+        stm_status cr = fs_sync_commit(fs, false);
         if (cr != STM_OK) {
             free(view_data.v);
             free(newer_ids);
