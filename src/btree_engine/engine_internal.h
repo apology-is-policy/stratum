@@ -275,6 +275,11 @@ size_t eng_msgs_region_bytes(const eng_msg *msgs, uint32_t n);
 
 /* Inserts among a message array (the commit-bound debt's msg_puts). */
 uint32_t eng_msgs_count_puts(const eng_msg *msgs, uint32_t n);
+/* The leaf bytes the inserts among `msgs` take once applied. */
+uint64_t eng_msgs_put_bytes(const eng_msg *msgs, uint32_t n);
+/* On-disk bytes of one leaf entry: header, key, tag, and the value
+ * inline or its spill indirection. */
+size_t   eng_leaf_entry_bytes(size_t key_len, size_t val_len);
 
 /*
  * Deterministic allocation-failure injection for the buffer machinery
@@ -478,6 +483,7 @@ struct eng_node {
      * a walk. Copied by clones. */
     uint32_t  acct_msgs;
     uint32_t  acct_puts;
+    uint32_t  acct_put_bytes;   /* leaf bytes those inserts would add */
 };
 
 /* ========================================================================= */
@@ -613,7 +619,9 @@ typedef struct {
     int64_t    acct_d_leaves;
     int64_t    acct_d_msgs;
     int64_t    acct_d_puts;
+    int64_t    acct_d_put_bytes;
     uint64_t   acct_snap_put;
+    uint64_t   acct_snap_put_bytes;
     uint64_t   acct_snap_del;
     uint64_t   acct_snap_spill;
     uint64_t   acct_bound;
@@ -794,11 +802,14 @@ struct stm_btree_engine {
     _Atomic(uint64_t)     acct_leaves;
     _Atomic(uint64_t)     acct_msgs;
     _Atomic(uint64_t)     acct_puts;
+    _Atomic(uint64_t)     acct_put_bytes;
     _Atomic(uint64_t)     acct_max_key;
     _Atomic(uint64_t)     acct_tot_put;
+    _Atomic(uint64_t)     acct_tot_put_bytes;
     _Atomic(uint64_t)     acct_tot_del;
     _Atomic(uint64_t)     acct_tot_spill;
     _Atomic(uint64_t)     acct_base_put;
+    _Atomic(uint64_t)     acct_base_put_bytes;
     _Atomic(uint64_t)     acct_base_del;
     _Atomic(uint64_t)     acct_base_spill;
 };

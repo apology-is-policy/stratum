@@ -235,6 +235,24 @@ size_t eng_msgs_region_bytes(const eng_msg *msgs, uint32_t n)
     return s;
 }
 
+size_t eng_leaf_entry_bytes(size_t key_len, size_t val_len)
+{
+    size_t hdr_key = (size_t)STM_BTNODE_ENTRY_HDR_SIZE + key_len +
+                     ENG_VAL_TAG_SIZE;
+    return eng_value_spills(key_len, val_len)
+           ? hdr_key + ENG_SPILL_INDIRECT_SIZE
+           : hdr_key + val_len;
+}
+
+uint64_t eng_msgs_put_bytes(const eng_msg *msgs, uint32_t n)
+{
+    uint64_t b = 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (msgs[i].op == ENG_DELTA_INSERT)
+            b += eng_leaf_entry_bytes(msgs[i].key_len, msgs[i].value_len);
+    return b;
+}
+
 uint32_t eng_msgs_count_puts(const eng_msg *msgs, uint32_t n)
 {
     uint32_t puts = 0;
@@ -349,6 +367,7 @@ static eng_node *clone_node_bare(const eng_node *src)
     c->seq_hw  = src->seq_hw;
     c->acct_msgs = src->acct_msgs;
     c->acct_puts = src->acct_puts;
+    c->acct_put_bytes = src->acct_put_bytes;
     atomic_init(&c->chain_head, NULL);
     atomic_init(&c->chain_depth, 0u);
     if (pthread_mutex_init(&c->flush_mu, NULL) != 0) { free(c); return NULL; }
@@ -630,11 +649,7 @@ bool eng_value_spills(size_t key_len, size_t val_len)
  * 2-way split correctness argument holds for spilled entries too. */
 static size_t leaf_entry_ondisk_bytes(const eng_entry *e)
 {
-    size_t hdr_key = (size_t)STM_BTNODE_ENTRY_HDR_SIZE + e->key_len +
-                     ENG_VAL_TAG_SIZE;
-    return eng_value_spills(e->key_len, e->val_len)
-           ? hdr_key + ENG_SPILL_INDIRECT_SIZE
-           : hdr_key + e->val_len;
+    return eng_leaf_entry_bytes(e->key_len, e->val_len);
 }
 
 size_t eng_leaf_payload_bytes(const eng_node *n)
