@@ -210,7 +210,8 @@ stm_status stm_xchacha20_siv_decrypt(const uint8_t key[64],
         return STM_EBADTAG;
     }
 
-    memcpy(pt, buf, ct_len);
+    /* An empty plaintext's buffer may be NULL, which memcpy may not take. */
+    if (ct_len != 0) memcpy(pt, buf, ct_len);
     if (out_pt_len) *out_pt_len = ct_len;
 
     stm_ct_memzero(buf, ct_len);
