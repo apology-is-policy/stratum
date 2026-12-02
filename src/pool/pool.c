@@ -908,7 +908,10 @@ stm_status stm_pool_declare_dead_locked(stm_pool *p, uint16_t device_id,
 {
     if (!p) return STM_EINVAL;
     if (p->read_only) return STM_EROFS;
-    if ((size_t)device_id >= p->device_count) return STM_EINVAL;
+    /* device_count never passes STM_POOL_DEVICES_MAX; said here too, where
+     * the index and the declared mask's shift need it in sight. */
+    if ((size_t)device_id >= p->device_count || device_id >= STM_POOL_DEVICES_MAX)
+        return STM_EINVAL;
     if (device_id == 0) return STM_ENOTSUPPORTED;
     stm_pool_device *slot = &p->devices[device_id];
     if (slot->state == STM_DEV_STATE_REMOVED) return STM_EINVAL;
