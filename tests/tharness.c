@@ -202,14 +202,21 @@ int stm_test_run_isolated(const stm_test_entry *e)
     }
     if (pid == 0) {
         close(done[0]);
+        double p_fork = ms_since(&t0);
         int threads = threads_before();
+        double p_before = ms_since(&t0);
         unsigned before = atomic_load(&g_failures);
         fprintf(stderr, "RUN   %s\n", e->t_label);
         if (threads < 0)
             stm_test_info("the runner could not count this process's "
                           "threads: threads left running are not checked");
         e->t_func();
+        double p_body = ms_since(&t0);
         int left = threads_left(threads);
+        if (getenv("STM_TEST_TIMING"))
+            fprintf(stderr, "TIME %s fork=%.2f before=%.2f body=%.2f left=%.2f\n",
+                    e->t_label, p_fork, p_before - p_fork, p_body - p_before,
+                    ms_since(&t0) - p_body);
         if (left > 0)
             stm_test_fail(__FILE__, __LINE__, "the test returned with %d "
                           "thread%s of its own still running after %d ms",
@@ -227,6 +234,8 @@ int stm_test_run_isolated(const stm_test_entry *e)
     pid_t w;
     while ((w = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
     double ms = ms_since(&t0);
+    if (getenv("STM_TEST_TIMING"))
+        fprintf(stderr, "TOTAL %s %.2f\n", e->t_label, ms);
     if (w != pid) {
         fprintf(stderr, "FAIL  %s (%.1f ms; waitpid: %s)\n", e->t_label, ms,
                 strerror(errno));
