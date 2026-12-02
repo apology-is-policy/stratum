@@ -178,6 +178,7 @@ struct stm_bootstrap {
     bool       avail_live;          /* the view describes this window */
     uint64_t   avail_nodes;
     uint64_t   avail_groups;        /* groups with all eight available */
+    uint64_t   avail_partial;       /* groups with a clear bit, not whole */
     uint64_t   floor_nodes;         /* stm_bootstrap_commit_set_floor */
     uint64_t   floor_groups;
 };
@@ -946,6 +947,19 @@ static bool group_whole(const stm_bootstrap *a, size_t g)
     return group_mask(a, g) == 0xFFu && a->avail[g] == 0xFFu;
 }
 
+/* A group a one-node reserve may fill without breaking a whole one. */
+static bool group_partial(const stm_bootstrap *a, size_t g)
+{
+    return (~a->bitmap[g] & group_mask(a, g)) != 0u && !group_whole(a, g);
+}
+
+static void avail_count_partial(stm_bootstrap *a)
+{
+    a->avail_partial = 0;
+    for (size_t g = 0; g < a->bitmap_bytes; g++)
+        if (group_partial(a, g)) a->avail_partial++;
+}
+
 /* Build the commit's view: clear bits plus PENDING entries freed below
  * `reuse_below`, and count it. */
 static void avail_build(stm_bootstrap *a, uint64_t reuse_below)
@@ -966,6 +980,7 @@ static void avail_build(stm_bootstrap *a, uint64_t reuse_below)
         a->avail_nodes += (uint64_t)__builtin_popcount(a->avail[g]);
         if (group_whole(a, g)) a->avail_groups++;
     }
+    avail_count_partial(a);
 }
 
 /* One node, placed so that it breaks no whole group while a group already
@@ -975,21 +990,38 @@ static bool pick_single(const stm_bootstrap *a, uint64_t start_node,
 {
     size_t nb = a->bitmap_bytes;
     size_t g0 = (size_t)((start_node / 8u) % nb);
-    size_t fallback = SIZE_MAX;
+    if (a->avail_partial != 0u) {
+        /* The start's group, then the last reserve's, which is usually
+         * the one still filling, before a scan. */
+        size_t last = (size_t)(((a->rove_next_node + a->total_nodes - 1u) %
+                                a->total_nodes) / 8u);
+        size_t first_choice[2] = { g0, last };
+        for (size_t k = 0; k < 2u; k++) {
+            size_t g = first_choice[k];
+            if (group_partial(a, g)) {
+                uint8_t clear = (uint8_t)(~a->bitmap[g] & group_mask(a, g));
+                *out_node = (uint64_t)g * 8u + (uint64_t)__builtin_ctz(clear);
+                return true;
+            }
+        }
+        for (size_t k = 0; k < nb; k++) {
+            size_t g = (g0 + k) % nb;
+            if (group_partial(a, g)) {
+                uint8_t clear = (uint8_t)(~a->bitmap[g] & group_mask(a, g));
+                *out_node = (uint64_t)g * 8u + (uint64_t)__builtin_ctz(clear);
+                return true;
+            }
+        }
+    }
     for (size_t k = 0; k < nb; k++) {
         size_t g = (g0 + k) % nb;
         uint8_t clear = (uint8_t)(~a->bitmap[g] & group_mask(a, g));
-        if (!clear) continue;
-        if (!group_whole(a, g)) {
+        if (clear) {
             *out_node = (uint64_t)g * 8u + (uint64_t)__builtin_ctz(clear);
             return true;
         }
-        if (fallback == SIZE_MAX) fallback = g;
     }
-    if (fallback == SIZE_MAX) return false;
-    uint8_t clear = (uint8_t)(~a->bitmap[fallback] & group_mask(a, fallback));
-    *out_node = (uint64_t)fallback * 8u + (uint64_t)__builtin_ctz(clear);
-    return true;
+    return false;
 }
 
 /* Eight clear nodes across two adjacent groups, neither of them whole: the
@@ -999,7 +1031,8 @@ static bool pick_split_run(const stm_bootstrap *a, uint64_t start_node,
                            uint64_t *out_node)
 {
     size_t nb = a->bitmap_bytes;
-    if (nb < 2u) return false;
+    /* Both groups of such a run are partly used with a clear bit. */
+    if (nb < 2u || a->avail_partial < 2u) return false;
     size_t g0 = (size_t)((start_node / 8u) % nb);
     for (size_t k = 0; k < nb; k++) {
         size_t g = (g0 + k) % nb;
@@ -1050,13 +1083,24 @@ static uint64_t avail_cost_groups(const stm_bootstrap *a, uint64_t first,
     return broken;
 }
 
+/* Allocate the run in the bitmap and take it out of the view. */
 static void avail_take(stm_bootstrap *a, uint64_t first, uint64_t nnodes)
 {
-    for (uint64_t i = first; i < first + nnodes; i++) {
+    uint64_t end = first + nnodes;
+    for (uint64_t i = first; i < end; ) {
         size_t g = (size_t)(i >> 3);
+        uint64_t gend = ((uint64_t)g + 1u) * 8u;
+        if (gend > end) gend = end;
+        bool was_partial = group_partial(a, g);
         if (group_whole(a, g)) a->avail_groups--;
-        bit_clear(a->avail, i);
-        a->avail_nodes--;
+        for (; i < gend; i++) {
+            bit_set(a->bitmap, i);
+            bit_clear(a->avail, i);
+            a->avail_nodes--;
+        }
+        bool partial = group_partial(a, g);
+        if (was_partial && !partial) a->avail_partial--;
+        else if (!was_partial && partial) a->avail_partial++;
     }
 }
 
@@ -1067,6 +1111,10 @@ static void avail_take(stm_bootstrap *a, uint64_t first, uint64_t nnodes)
 static stm_status reserve_in_window(stm_bootstrap *a, uint64_t start,
                                     uint64_t nnodes, uint64_t *out_first)
 {
+    /* Refuse what the floor decides before any search reuses an entry. */
+    if (a->avail_nodes < nnodes || a->avail_nodes - nnodes < a->floor_nodes ||
+        a->avail_groups < a->floor_groups)
+        return STM_ENOSPC;
     uint64_t first = 0;
     bool ok;
     if (nnodes == 1u)
@@ -1078,7 +1126,9 @@ static stm_status reserve_in_window(stm_bootstrap *a, uint64_t start,
     else
         ok = find_free_run(a, start, nnodes, &first);
     if (!ok) {
-        if (!bootstrap_reuse_settled(a, start, nnodes, &first))
+        bool reused = bootstrap_reuse_settled(a, start, nnodes, &first);
+        avail_count_partial(a);         /* the reuse cleared bits */
+        if (!reused)
             return STM_ENOSPC;
         if (nnodes == 1u)
             (void)pick_single(a, start, &first);
@@ -1088,8 +1138,7 @@ static stm_status reserve_in_window(stm_bootstrap *a, uint64_t start,
     }
     uint64_t broken = avail_cost_groups(a, first, nnodes);
     if (broken == UINT64_MAX) return STM_ECORRUPT;
-    if (a->avail_nodes < nnodes + a->floor_nodes ||
-        a->avail_groups < broken + a->floor_groups)
+    if (a->avail_groups < broken || a->avail_groups - broken < a->floor_groups)
         return STM_ENOSPC;
     *out_first = first;
     return STM_OK;
@@ -1125,14 +1174,12 @@ stm_status stm_bootstrap_reserve(stm_bootstrap *a, uint32_t nblocks,
         stm_status ws = reserve_in_window(a, start, nnodes, &first_node);
         if (ws != STM_OK) return ws;
         avail_take(a, first_node, nnodes);
-    } else if (!find_free_run(a, start, nnodes, &first_node) &&
-               !bootstrap_reuse_settled(a, start, nnodes, &first_node)) {
-        return STM_ENOSPC;
-    }
-
-    /* Set bits. */
-    for (uint64_t i = 0; i < nnodes; i++) {
-        bit_set(a->bitmap, first_node + i);
+    } else {
+        if (!find_free_run(a, start, nnodes, &first_node) &&
+            !bootstrap_reuse_settled(a, start, nnodes, &first_node))
+            return STM_ENOSPC;
+        for (uint64_t i = 0; i < nnodes; i++)
+            bit_set(a->bitmap, first_node + i);
     }
     atomic_store_explicit(&a->dirty, true, memory_order_relaxed);
 
@@ -1412,10 +1459,17 @@ stm_status stm_bootstrap_avail(stm_bootstrap *a, uint64_t next_target_gen,
                                uint64_t *out_nodes, uint64_t *out_groups)
 {
     if (!a || !out_nodes || !out_groups) return STM_EINVAL;
-    if (!a->avail_live) avail_build(a, next_target_gen);
+    if (!a->avail_live)
+        avail_build(a, next_target_gen > a->reuse_below_gen ? next_target_gen
+                                                            : a->reuse_below_gen);
     *out_nodes  = a->avail_nodes;
     *out_groups = a->avail_groups;
     return STM_OK;
+}
+
+uint64_t stm_bootstrap_total_nodes(const stm_bootstrap *a)
+{
+    return a ? a->total_nodes : 0;
 }
 
 static void avail_end(stm_bootstrap *a)

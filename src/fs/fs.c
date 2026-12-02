@@ -442,7 +442,9 @@ struct stm_fs {
 /* The guard of an op that can grow the metadata. Only an op that cannot
  * (unlink, rmdir, removexattr, a free, a snapshot's delete or release, a
  * key's eviction, the commit itself) takes the _NOGROW form, so an op not
- * sorted defaults to keeping the deletes' reserve. */
+ * sorted defaults to keeping the deletes' reserve; a delete in a dataset a
+ * snapshot shares still marks (fs_mark_if_shared), and an op that writes
+ * its own guard calls fs_mark_growing. */
 #define FS_GUARD_WRITE(fs) do {                                            \
     FS_GUARD_WRITE_NOGROW(fs);                                             \
     fs_mark_growing(fs);                                                   \
@@ -2009,15 +2011,13 @@ static void fs_meta_reserve(stm_fs *fs, uint64_t *out_nodes,
     *out_nodes  = 0;
     *out_groups = 0;
     stm_alloc *a0 = stm_sync_alloc(fs->sync, 0);
-    stm_bootstrap_stats st;
-    if (!a0 || stm_bootstrap_stats_get(stm_alloc_bootstrap(a0), &st) != STM_OK)
-        return;
-    uint64_t min_nodes = st.total_nodes / 8u;
+    uint64_t total = a0 ? stm_bootstrap_total_nodes(stm_alloc_bootstrap(a0)) : 0;
+    uint64_t min_nodes = total / 8u;
     if (min_nodes > FS_META_RESERVE_MIN_NODES)
         min_nodes = FS_META_RESERVE_MIN_NODES;
-    uint64_t nodes = st.total_nodes / FS_META_RESERVE_DIVISOR;
+    uint64_t nodes = total / FS_META_RESERVE_DIVISOR;
     if (nodes < min_nodes) nodes = min_nodes;
-    uint64_t groups = st.total_nodes / 64u;
+    uint64_t groups = total / 64u;
     if (groups > FS_META_RESERVE_GROUPS) groups = FS_META_RESERVE_GROUPS;
     *out_nodes  = nodes;
     *out_groups = groups;
@@ -2044,6 +2044,25 @@ static stm_status fs_sync_commit(stm_fs *fs, bool clear_mark)
     if (s == STM_OK && clear_mark)
         atomic_store_explicit(&fs->meta_growing, false, memory_order_release);
     return s;
+}
+
+/* A delete in a dataset that a snapshot or a clone's origin shares nodes
+ * with frees none of those it rewrites: each stays, held for the snapshot,
+ * and its copy is new, so the delete grows the metadata. Called after the
+ * guard and before the op's mutation span; an unknown answer marks. */
+static void fs_mark_if_shared(stm_fs *fs, uint64_t dataset_id)
+{
+    stm_dataset_index  *didx = stm_sync_dataset_index(fs->sync);
+    stm_snapshot_index *sidx = stm_sync_snapshot_index(fs->sync);
+    stm_dataset_entry de;
+    uint64_t newest = STM_SNAP_NO_PREV;
+    if (didx && sidx &&
+        stm_dataset_lookup(didx, dataset_id, &de) == STM_OK &&
+        de.origin_snap_id == STM_DATASET_NO_ORIGIN &&
+        stm_snapshot_most_recent(sidx, dataset_id, &newest) == STM_OK &&
+        newest == STM_SNAP_NO_PREV)
+        return;
+    fs_mark_growing(fs);
 }
 
 stm_status stm_fs_unmount(stm_fs *fs)
@@ -5357,6 +5376,7 @@ stm_status stm_fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
     fs_txn tx = { false };
     stm_rwlock_rdlock(&fs->global);
     FS_GUARD_WRITE_NOGROW(fs);
+    fs_mark_if_shared(fs, dataset_id);
 
     stm_inode_index *iidx = stm_sync_inode_index(fs->sync);
     if (!iidx) {
@@ -5641,6 +5661,7 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
     fs_txn tx = { false };
     stm_rwlock_rdlock(&fs->global);
     FS_GUARD_WRITE_NOGROW(fs);
+    fs_mark_if_shared(fs, dataset_id);
 
     stm_inode_index  *iidx = stm_sync_inode_index(fs->sync);
     stm_dirent_index *didx = stm_sync_dirent_index(fs->sync);
@@ -9122,6 +9143,7 @@ stm_status stm_fs_removexattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
 
     stm_rwlock_wrlock(&fs->global);
     FS_GUARD_WRITE_NOGROW(fs);
+    fs_mark_if_shared(fs, dataset_id);
 
     stm_status ps = fs_xattr_require_inode(fs, dataset_id, ino);
     if (ps != STM_OK) {

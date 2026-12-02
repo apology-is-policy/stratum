@@ -403,13 +403,17 @@ void stm_bootstrap_commit_set_floor(stm_bootstrap *a, uint64_t nodes,
 /*
  * The nodes and whole groups available: inside an armed window, what the
  * commit may still reserve (its floor not subtracted); outside one, what a
- * commit targeting `next_target_gen` would start with. Outside a window it
- * rebuilds the view in place, so the caller excludes commits and every
- * other caller, as for stm_bootstrap_reserve.
+ * commit targeting `next_target_gen` would start with (PENDING entries
+ * below it, or below the last armed target if that is later). Outside a
+ * window it rebuilds the view in place, so the caller excludes commits and
+ * every other caller, as for stm_bootstrap_reserve.
  */
 STM_MUST_USE
 stm_status stm_bootstrap_avail(stm_bootstrap *a, uint64_t next_target_gen,
                                uint64_t *out_nodes, uint64_t *out_groups);
+
+/* The data nodes of the area; fixed at create. */
+uint64_t stm_bootstrap_total_nodes(const stm_bootstrap *a);
 
 /* ========================================================================= */
 /* #791 mount-time reconcile (rollback / crash orphan reclamation).           */

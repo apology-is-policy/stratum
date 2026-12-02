@@ -1567,6 +1567,111 @@ STM_TEST(bootstrap_window_single_fills_a_used_group_first) {
     unlink(g_tmp_path);
 }
 
+/* A short last group (an area of 123 nodes: fifteen groups and three
+ * nodes) holds no unit, so it never counts as whole, and a one-node reserve
+ * fills it before it breaks a whole group; a unit never lands in it. The
+ * counts kept through the window equal a rebuild after it. */
+STM_TEST(bootstrap_window_short_last_group) {
+    make_tmp("bn_short");
+    stm_bdev *d = open_fresh_device();
+    stm_bootstrap *a = make_alloc_sized(d, TEST_BOOTSTRAP_BYTES +
+                                           3u * TEST_NODE_BLOCKS * 4096u);
+    STM_ASSERT_TRUE(a != NULL);
+    if (!a) return;
+    stm_bootstrap_stats st;
+    STM_ASSERT_OK(stm_bootstrap_stats_get(a, &st));
+    STM_ASSERT_EQ(st.total_nodes, 123u);
+    STM_ASSERT_EQ(stm_bootstrap_total_nodes(a), 123u);
+
+    stm_bootstrap_commit_defer_begin(a, 1);
+    uint64_t n = 0, g = 0, q = 0, base = 0;
+    STM_ASSERT_OK(stm_bootstrap_avail(a, 1, &n, &g));
+    STM_ASSERT_EQ(n, 123u);
+    STM_ASSERT_EQ(g, 15u);
+    STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q));
+    base = q - 120u * TEST_NODE_BLOCKS;       /* the short group's first node */
+    for (uint64_t k = 1; k < 3u; k++) {
+        STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q));
+        STM_ASSERT_EQ(node_of(q, base), 120u + k);
+    }
+    STM_ASSERT_OK(stm_bootstrap_avail(a, 1, &n, &g));
+    STM_ASSERT_EQ(n, 120u);
+    STM_ASSERT_EQ(g, 15u);                  /* the short group took all three */
+    /* A unit would break a whole group: refused at a floor of 15 groups,
+     * with nothing changed; placed at 14. */
+    stm_bootstrap_commit_set_floor(a, 0, 15);
+    STM_ASSERT_ERR(stm_bootstrap_reserve(a, TEST_UNIT_BLOCKS, 0, &q), STM_ENOSPC);
+    STM_ASSERT_OK(stm_bootstrap_avail(a, 1, &n, &g));
+    STM_ASSERT_EQ(n, 120u);
+    STM_ASSERT_EQ(g, 15u);
+    stm_bootstrap_commit_set_floor(a, 0, 14);
+    STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_UNIT_BLOCKS, 0, &q));
+    STM_ASSERT_EQ(node_of(q, base), 0u);
+    STM_ASSERT_OK(stm_bootstrap_avail(a, 1, &n, &g));
+    STM_ASSERT_EQ(n, 112u);
+    STM_ASSERT_EQ(g, 14u);
+    /* A single breaks group 1; the next, though its hint names group 8,
+     * fills group 1 rather than break another. */
+    stm_bootstrap_commit_set_floor(a, 0, 0);
+    STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q));
+    STM_ASSERT_EQ(node_of(q, base), 8u);
+    STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS,
+                                        base + 64u * TEST_NODE_BLOCKS, &q));
+    STM_ASSERT_EQ(node_of(q, base), 9u);
+    STM_ASSERT_OK(stm_bootstrap_avail(a, 1, &n, &g));
+    STM_ASSERT_EQ(n, 110u);
+    STM_ASSERT_EQ(g, 13u);
+    /* A floor too large to add to the request refuses; it does not wrap. */
+    stm_bootstrap_commit_set_floor(a, UINT64_MAX, 0);
+    STM_ASSERT_ERR(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q), STM_ENOSPC);
+    stm_bootstrap_commit_set_floor(a, 0, UINT64_MAX);
+    STM_ASSERT_ERR(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q), STM_ENOSPC);
+    stm_bootstrap_commit_defer_cancel(a);
+    uint64_t n2 = 0, g2 = 0;
+    STM_ASSERT_OK(stm_bootstrap_avail(a, 1, &n2, &g2));
+    STM_ASSERT_EQ(n2, n);
+    STM_ASSERT_EQ(g2, g);
+    stm_bootstrap_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* A free inside the window is stamped at the commit's target, so the
+ * commit cannot reuse it and its view does not grow; the next commit's
+ * view counts it. */
+STM_TEST(bootstrap_window_free_adds_nothing_to_its_view) {
+    make_tmp("bn_wfree");
+    stm_bdev *d = open_fresh_device();
+    stm_bootstrap *a = make_fresh_alloc(d);
+    uint64_t p[16];
+    for (uint32_t i = 0; i < 16; i++)
+        STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &p[i]));
+    uint64_t base = p[0];
+    STM_ASSERT_OK(stm_bootstrap_free(a, p[4], TEST_NODE_BLOCKS, 1));
+    stm_bootstrap_commit_defer_begin(a, 2);
+    uint64_t n0 = 0, g0 = 0, n = 0, g = 0, q = 0;
+    STM_ASSERT_OK(stm_bootstrap_avail(a, 2, &n0, &g0));
+    STM_ASSERT_EQ(n0, (uint64_t)TEST_EXPECTED_NODES - 15u);   /* node 4 counts */
+    STM_ASSERT_OK(stm_bootstrap_free(a, p[3], TEST_NODE_BLOCKS, 2));
+    STM_ASSERT_OK(stm_bootstrap_avail(a, 2, &n, &g));
+    STM_ASSERT_EQ(n, n0);
+    STM_ASSERT_EQ(g, g0);
+    STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q));
+    STM_ASSERT_EQ(node_of(q, base), 16u);     /* not node 3, nor 4 */
+    STM_ASSERT_OK(stm_bootstrap_avail(a, 2, &n, &g));
+    STM_ASSERT_EQ(n, n0 - 1u);
+    stm_bootstrap_commit_defer_cancel(a);
+    STM_ASSERT_OK(stm_bootstrap_avail(a, 3, &n, &g));
+    STM_ASSERT_EQ(n, n0);                     /* -1 reserved, +1 node 3 */
+    /* Asked for an older target than the last armed one, it answers for
+     * the later: node 4 (freed at 1) counts, as it did in the window. */
+    STM_ASSERT_OK(stm_bootstrap_avail(a, 1, &n, &g));
+    STM_ASSERT_EQ(n, n0 - 1u);
+    stm_bootstrap_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 /* Inside a commit an eight-node reserve takes an aligned whole group even
  * when an unaligned run starts nearer the cursor: nodes 12..19 would break
  * two groups, group 1 (nodes 8..15) breaks one. */
