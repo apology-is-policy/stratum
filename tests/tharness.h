@@ -15,6 +15,19 @@
  *     thread: a helper thread's failure fails the test it runs in.
  *   - Test continues after assert failures (soft-assert) so that a single
  *     run surfaces as many broken invariants as possible.
+ *   - Each test runs in a child process of its own, so a test that crashes
+ *     (a pointer asserted, then used) fails by name and the rest still run,
+ *     and a sanitizer's exit report names the test it came from.
+ *     STM_TEST_NOFORK=1 runs them in this process (a debugger).
+ *   - So a test starts from the state before any test ran, never from what
+ *     an earlier one left (a path, a fixture), and it closes what it opens:
+ *     a fixture left in a global is still reachable when its child exits,
+ *     so the leak check no longer finds it the way a later test's
+ *     overwrite used to expose it (CI runs one sanitizer job in process,
+ *     STM_TEST_NOFORK=1, for that).
+ *   - A test's threads end before it returns: one still running two
+ *     seconds later fails the test, as does a child that exits 0 before
+ *     the test returned.
  *   - Exit status: 0 if all pass, 1 otherwise.
  */
 #ifndef STRATUM_V2_TEST_HARNESS_H
@@ -51,6 +64,9 @@ int  stm_test_run_all(const char *suite_name);
 
 /* Run one test and report it; 1 if it failed. */
 int  stm_test_run_one(const stm_test_entry *e);
+
+/* As stm_test_run_one, in a child process: 1 also if the child died. */
+int  stm_test_run_isolated(const stm_test_entry *e);
 
 #define STM_TEST(name_)                                                          \
     static void stm_test_##name_(void);                                          \

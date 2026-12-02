@@ -234,6 +234,33 @@ STM_TEST(xchacha20siv_empty_plaintext) {
     STM_ASSERT_EQ(plen, 0);
 }
 
+/* Decrypt refuses what encrypt refuses: no buffer for a plaintext that is
+ * there (it wrote through NULL), no AD for a nonzero AD length. Control,
+ * one variable away: the same call with a buffer opens. */
+STM_TEST(aead_decrypt_refuses_null_buffers_encrypt_refuses) {
+    init_once();
+    static const stm_aead_mode modes[] = { STM_AEAD_XCHACHA20_SIV,
+                                           STM_AEAD_AEGIS256 };
+    for (size_t m = 0; m < sizeof modes / sizeof modes[0]; m++) {
+        uint8_t key[64], nonce[32], pt[24], ct[24 + STM_AEAD_TAG_LEN_MAX],
+                back[24];
+        stm_random_bytes(key, sizeof key);
+        stm_random_bytes(nonce, sizeof nonce);
+        stm_random_bytes(pt, sizeof pt);
+        size_t clen = 0, plen = 0;
+        STM_ASSERT_OK(stm_aead_encrypt(modes[m], key, nonce, NULL, 0,
+                                       pt, sizeof pt, ct, &clen));
+        STM_ASSERT_ERR(stm_aead_decrypt(modes[m], key, nonce, NULL, 0,
+                                        ct, clen, NULL, &plen), STM_EINVAL);
+        STM_ASSERT_ERR(stm_aead_decrypt(modes[m], key, nonce, NULL, 8,
+                                        ct, clen, back, &plen), STM_EINVAL);
+        STM_ASSERT_OK(stm_aead_decrypt(modes[m], key, nonce, NULL, 0,
+                                       ct, clen, back, &plen));
+        STM_ASSERT_EQ(plen, sizeof pt);
+        STM_ASSERT_EQ(memcmp(back, pt, sizeof pt), 0);
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* HKDF-SHA256 (RFC 5869 test vectors, case 1).                               */
 /* ------------------------------------------------------------------------- */

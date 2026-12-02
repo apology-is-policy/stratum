@@ -144,7 +144,7 @@ static void di_test_idx_close(stm_dirent_index *idx) {
 STM_TEST(dirent_lifecycle_create_close) {
     stm_dirent_index *idx = di_test_idx();
     STM_ASSERT_TRUE(idx != NULL);
-    stm_dirent_index_close(idx);
+    di_test_idx_close(idx);
     /* Closing NULL is safe. */
     stm_dirent_index_close(NULL);
 }

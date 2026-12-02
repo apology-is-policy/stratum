@@ -128,8 +128,9 @@ stm_status stm_xchacha20_siv_encrypt(const uint8_t key[64],
 
     uint8_t *out = (uint8_t *)ct_and_tag;
 
-    /* XChaCha20 encrypt plaintext into out+16. */
-    if (crypto_stream_xchacha20_xor(out + 16,
+    /* XChaCha20 encrypt plaintext into out+16. An empty plaintext may be
+     * a NULL pointer, which libsodium declares never to be. */
+    if (pt_len != 0 && crypto_stream_xchacha20_xor(out + 16,
                                     (const unsigned char *)pt,
                                     (unsigned long long)pt_len,
                                     xnonce, k_enc) != 0)
@@ -209,7 +210,8 @@ stm_status stm_xchacha20_siv_decrypt(const uint8_t key[64],
         return STM_EBADTAG;
     }
 
-    memcpy(pt, buf, ct_len);
+    /* An empty plaintext's buffer may be NULL, which memcpy may not take. */
+    if (ct_len != 0) memcpy(pt, buf, ct_len);
     if (out_pt_len) *out_pt_len = ct_len;
 
     stm_ct_memzero(buf, ct_len);

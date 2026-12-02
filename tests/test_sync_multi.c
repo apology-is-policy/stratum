@@ -3306,6 +3306,7 @@ STM_TEST(sync_multi_pool_lock_writer_serializes_with_readers) {
      * each remove and each add: a roster change is one device (vote 164),
      * and the commit thread need not land one in between. */
     uint16_t evac_target = 2;
+    stm_bdev *added[5] = {0};
     for (int i = 0; i < 5; i++) {
         STM_ASSERT_OK(stm_pool_begin_evacuation(pool, evac_target,
                                                    /*floor=*/2));
@@ -3321,6 +3322,7 @@ STM_TEST(sync_multi_pool_lock_writer_serializes_with_readers) {
         unlink(path);
         stm_bdev *new_bd = NULL;
         STM_ASSERT_OK(stm_bdev_open(path, &bo, &new_bd));
+        added[i] = new_bd;
         /* The handle keeps the file; no path outlives the run. */
         unlink(path);
         STM_ASSERT_OK(stm_bdev_resize(new_bd, TEST_DEVICE_BYTES));
@@ -3335,8 +3337,8 @@ STM_TEST(sync_multi_pool_lock_writer_serializes_with_readers) {
         STM_ASSERT_OK(stm_sync_commit(s));
         /* The new device lands at the tail — that's our next evac
          * target. device_count grows by 1 each iteration since
-         * REMOVED slots persist (P5-4b-i). Intentionally leak the
-         * bdev for test-stress purposes. */
+         * REMOVED slots persist (P5-4b-i). Its handle is closed once
+         * the pool is: a REMOVED slot's or the last one's. */
         evac_target = (uint16_t)(stm_pool_device_count(pool) - 1);
         usleep(10 * 1000);
     }
@@ -3348,6 +3350,8 @@ STM_TEST(sync_multi_pool_lock_writer_serializes_with_readers) {
     STM_ASSERT(atomic_load(&c.commits) > 0);
 
     teardown_mirror_pool(bds, as, pool, s);
+    for (int i = 0; i < 5; i++)
+        if (added[i]) stm_bdev_close(added[i]);
 }
 
 /* On a mirror, a device with no run as long as a piece makes the piece as

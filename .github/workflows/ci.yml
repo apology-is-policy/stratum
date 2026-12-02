@@ -17,13 +17,21 @@ on:
 
 jobs:
   build-linux:
-    name: Linux / ${{ matrix.compiler }} / ${{ matrix.sanitizer }}
+    name: Linux / ${{ matrix.compiler }} / ${{ matrix.sanitizer }}${{ matrix.mode == 'in-process' && ' / in-process' || '' }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         compiler: [gcc, clang]
         sanitizer: [off, asan, tsan]
+        mode: [isolated]
+        # Every test in one process, as before each ran in a child: a
+        # fixture a test leaves in a global is then overwritten by the next
+        # and the leak check sees it, which an isolated child cannot.
+        include:
+          - compiler: gcc
+            sanitizer: asan
+            mode: in-process
     steps:
       - uses: actions/checkout@v4
 
@@ -79,6 +87,8 @@ jobs:
         run: cmake --build build
 
       - name: test
+        env:
+          STM_TEST_NOFORK: ${{ matrix.mode == 'in-process' && '1' || '0' }}
         run: ctest --test-dir build --output-on-failure
 
   build-macos:

@@ -380,9 +380,11 @@ static stm_status rdir_append(const stm_p9_node_stat *entry, void *cb_ctx)
     p9_fid *f = b->f;
 
     for (;;) {
-        uint32_t wrote = encode_stat(f->dir_cache + f->dir_cache_len,
-                                      f->dir_cache_cap - f->dir_cache_len,
-                                      entry);
+        /* No cache yet: no room, and no pointer to offset. */
+        uint32_t wrote = f->dir_cache == NULL ? 0 :
+                         encode_stat(f->dir_cache + f->dir_cache_len,
+                                     f->dir_cache_cap - f->dir_cache_len,
+                                     entry);
         if (wrote) {
             f->dir_cache_len += wrote;
             return STM_OK;
