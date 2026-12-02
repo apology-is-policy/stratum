@@ -4110,16 +4110,28 @@ _Static_assert(ENG_PAYLOAD_CAP / 2u > ENG_MAX_ITEM_BYTES,
  *     so G new levels need 2^G - 1 splits at the old top level.
  *   - Spill: each insert's value is written once, in whole blocks.
  */
-uint64_t stm_btree_engine_commit_bound(const stm_btree_engine_debt *d,
-                                        const stm_btree_engine_claim *c)
+typedef struct {
+    uint64_t total;     /* every node the commit writes */
+    uint64_t s_leaf;    /* leaf splits: the leaves it adds */
+    uint64_t s_int;     /* internal splits */
+    uint64_t grows;     /* new root levels */
+} eng_bound_parts;
+
+static void eng_commit_bound_parts(const stm_btree_engine_debt *d,
+                                   const stm_btree_engine_claim *c,
+                                   eng_bound_parts *out)
 {
     static const stm_btree_engine_claim none;
     if (!c) c = &none;
+    memset(out, 0, sizeof *out);
     uint64_t n_put = sat_add(d->n_put, c->puts);
     uint64_t n_del = sat_add(d->n_del, c->dels);
     uint64_t sp    = sat_add(d->spill, c->spill);
     uint64_t n     = sat_add(n_put, n_del);
-    if (n == 0) return d->fresh ? 1u : 0u;
+    if (n == 0) {
+        out->total = d->fresh ? 1u : 0u;
+        return;
+    }
 
     uint64_t c_msgs  = sat_add(c->puts, c->dels);
     uint64_t c_reach = (c->reach != 0 && c->reach < c_msgs) ? c->reach
@@ -4154,7 +4166,18 @@ uint64_t stm_btree_engine_commit_bound(const stm_btree_engine_debt *d,
     b = sat_add(b, s_int);
     b = sat_add(b, grows);
     b = sat_add(b, sp);
-    return sat_add(b, d->fresh ? 1u : 0u);
+    out->total  = sat_add(b, d->fresh ? 1u : 0u);
+    out->s_leaf = s_leaf;
+    out->s_int  = s_int;
+    out->grows  = grows;
+}
+
+uint64_t stm_btree_engine_commit_bound(const stm_btree_engine_debt *d,
+                                        const stm_btree_engine_claim *c)
+{
+    eng_bound_parts p;
+    eng_commit_bound_parts(d, c, &p);
+    return p.total;
 }
 
 void stm_btree_engine_debt_after(const stm_btree_engine_debt *d,
@@ -4165,15 +4188,21 @@ void stm_btree_engine_debt_after(const stm_btree_engine_debt *d,
     if (!c) c = &none;
     uint64_t n_put = sat_add(d->n_put, c->puts);
     uint64_t n_del = sat_add(d->n_del, c->dels);
-    uint64_t total = stm_btree_engine_commit_bound(d, c);
+    eng_bound_parts p;
+    eng_commit_bound_parts(d, c, &p);
     *out = *d;
-    /* Every message may stay buffered; every node written may be new. */
+    /* Every message may stay buffered. Nothing merges, so the tree gains
+     * only what splits and new roots add: leaves by the leaf splits,
+     * internal nodes by the internal splits and grown levels (a fresh
+     * tree's first root is a leaf, one of the splits' products or the
+     * one the bound adds for it). */
     out->msgs          = sat_add(d->msgs, sat_add(n_put, n_del));
     out->msg_puts      = sat_add(d->msg_puts, n_put);
     out->msg_put_bytes = sat_add(d->msg_put_bytes,
                                  sat_add(d->n_put_bytes, c->put_bytes));
-    out->internal      = sat_add(d->internal, total);
-    out->leaves        = sat_add(d->leaves, total);
+    out->internal      = sat_add(d->internal, sat_add(p.s_int, p.grows));
+    out->leaves        = sat_add(sat_add(d->leaves, p.s_leaf),
+                                 d->fresh ? 1u : 0u);
     out->n_put         = 0;
     out->n_put_bytes   = 0;
     out->n_del         = 0;

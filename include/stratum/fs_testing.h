@@ -257,6 +257,10 @@ void stm_fs_set_step_gap_hook_for_test(stm_fs *fs, stm_fs_step_gap_hook fn,
                                        void *arg);
 void stm_fs_set_reclaim_hook_for_test(stm_fs *fs, stm_fs_reclaim_hook fn,
                                       void *arg);
+/* The same around the commit a refused metadata admission runs before
+ * asking again. */
+void stm_fs_set_pressure_hook_for_test(stm_fs *fs, stm_fs_reclaim_hook fn,
+                                       void *arg);
 
 /* How many times the ENOSPC reclaim has finished its drain, the step
  * before its commits. */

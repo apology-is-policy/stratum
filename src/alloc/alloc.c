@@ -172,6 +172,11 @@ struct stm_alloc {
      * still runs to persist bootstrap-internal state. */
     bool            tree_dirty;
 
+    /* Starts of ranges reserved this commit as a whole free run: giving
+     * one back restores a run, which no unreserve may otherwise cut. */
+    uint64_t       *whole_starts;
+    size_t          whole_n, whole_cap;
+
     /* Chunk 4e: in-RAM acceleration over the data-area tree's set of
      * entry start_blocks (both ALLOCATED + PENDING). Lazy rebuild —
      * reserve/commit invalidate; the next query rebuilds under
@@ -1041,6 +1046,7 @@ void stm_alloc_close(stm_alloc *a)
         b = next;
     }
     accel_free(a);
+    free(a->whole_starts);
     if (a->pins) stm_btree_mt_free(a->pins);
     if (a->tree) stm_btree_mt_free(a->tree);
     if (a->boot) stm_bootstrap_close(a->boot);
@@ -1067,6 +1073,7 @@ typedef struct {
     bool     found;
     uint64_t found_start;
     uint64_t found_len;
+    bool     found_whole;   /* the range is all of its gap */
     bool     have_spare;    /* a gap 1 block longer than nblocks */
     uint64_t spare_start;
     bool     saw_bad_entry; /* R7b P1-3: malformed tree entry observed */
@@ -1083,6 +1090,7 @@ static bool reserve_gap_fits(reserve_ctx *ctx, uint64_t start, uint64_t len)
         if (len < n) return false;
         ctx->found_start = start;
         ctx->found_len   = n;
+        ctx->found_whole = len == n;
         return true;
     }
     if (ctx->upto) {
@@ -1096,6 +1104,7 @@ static bool reserve_gap_fits(reserve_ctx *ctx, uint64_t start, uint64_t len)
         }
         ctx->found_start = start;
         ctx->found_len   = k;
+        ctx->found_whole = len == k;
         return true;
     }
     if (ctx->hint_start != 0 && ctx->hint_start >= start &&
@@ -1104,12 +1113,14 @@ static bool reserve_gap_fits(reserve_ctx *ctx, uint64_t start, uint64_t len)
         if (h != 1u && len - h >= n && len - h - n != 1u) {
             ctx->found_start = ctx->hint_start;
             ctx->found_len   = n;
+            ctx->found_whole = h == 0u && len == n;
             return true;
         }
     }
     if (len == n || (len > n && len - n >= 2u)) {
         ctx->found_start = start;
         ctx->found_len   = n;
+        ctx->found_whole = len == n;
         return true;
     }
     if (len == n + 1u && !ctx->have_spare && n < UINT32_MAX) {
@@ -1184,12 +1195,13 @@ static uint64_t alloc_avail_locked(const stm_alloc *a)
 
 /* Reserve `nblocks` (up to that many, with `upto`) of class `cls`; the
  * length taken in *out_got. */
-static stm_status alloc_take(stm_alloc *a, uint64_t nblocks, bool upto,
-                             bool first_fit, uint64_t hint_paddr,
-                             uint64_t *out_paddr, uint64_t *out_got,
-                             enum alloc_class cls)
+static stm_status alloc_take_or_peek(stm_alloc *a, uint64_t nblocks,
+                                     bool upto, bool first_fit,
+                                     uint64_t hint_paddr, uint64_t *out_paddr,
+                                     uint64_t *out_got, enum alloc_class cls,
+                                     bool peek)
 {
-    if (!a || !out_paddr) return STM_EINVAL;
+    if (!a || (!out_paddr && !peek)) return STM_EINVAL;
     if (nblocks == 0) return STM_EINVAL;
     /* R7b P1-1: tree entry's length_blocks is le32. Reject u64 inputs
      * that would silently truncate to u32 and produce length=0 entries
@@ -1249,11 +1261,17 @@ static stm_status alloc_take(stm_alloc *a, uint64_t nblocks, bool upto,
         ctx.found       = true;
         ctx.found_start = ctx.spare_start;
         ctx.found_len   = nblocks + 1u;
+        ctx.found_whole = true;
     }
 
     if (!ctx.found) {
         pthread_mutex_unlock(&a->lock);
         return STM_ENOSPC;
+    }
+    if (peek) {
+        if (out_got) *out_got = ctx.found_len;
+        pthread_mutex_unlock(&a->lock);
+        return STM_OK;
     }
 
     /* Encode key first. R7b P2-1: the gap-finder promised a free slot
@@ -1299,10 +1317,43 @@ static stm_status alloc_take(stm_alloc *a, uint64_t nblocks, bool upto,
      * paths are device-id-symmetric. */
     *out_paddr = stm_paddr_make(a->device_id, ctx.found_start);
     if (out_got) *out_got = ctx.found_len;
+    if (ctx.found_whole) {
+        /* Unrecorded (no memory), its give-back goes PENDING instead. */
+        if (a->whole_n == a->whole_cap) {
+            size_t cap = a->whole_cap ? a->whole_cap * 2u : 16u;
+            uint64_t *nw = realloc(a->whole_starts, cap * sizeof *nw);
+            if (nw) {
+                a->whole_starts = nw;
+                a->whole_cap = cap;
+            }
+        }
+        if (a->whole_n < a->whole_cap)
+            a->whole_starts[a->whole_n++] = ctx.found_start;
+    }
     a->tree_dirty = true;
     accel_invalidate_locked(a);    /* new start_block added to the set */
     pthread_mutex_unlock(&a->lock);
     return STM_OK;
+}
+
+static stm_status alloc_take(stm_alloc *a, uint64_t nblocks, bool upto,
+                             bool first_fit, uint64_t hint_paddr,
+                             uint64_t *out_paddr, uint64_t *out_got,
+                             enum alloc_class cls)
+{
+    return alloc_take_or_peek(a, nblocks, upto, first_fit, hint_paddr,
+                              out_paddr, out_got, cls, false);
+}
+
+stm_status stm_alloc_peek_upto(stm_alloc *a, uint64_t max_nblocks,
+                               bool cls_netfree, bool cls_drain,
+                               uint64_t *out_nblocks)
+{
+    if (!out_nblocks) return STM_EINVAL;
+    enum alloc_class cls = cls_netfree ? ALLOC_NETFREE
+                         : cls_drain   ? ALLOC_DRAIN : ALLOC_ORDINARY;
+    return alloc_take_or_peek(a, max_nblocks, true, false, 0, NULL,
+                              out_nblocks, cls, true);
 }
 
 static stm_status alloc_reserve(stm_alloc *a, uint64_t nblocks,
@@ -1377,7 +1428,29 @@ void stm_alloc_fail_next_ref_for_test(stm_alloc *a, unsigned n,
 
 /* The range at `paddr`, reserved and never written, leaves the tree: the
  * gap it came from is whole again, with nothing PENDING. */
-static stm_status alloc_unreserve(stm_alloc *a, uint64_t paddr, bool drain)
+/* Whether block `b` of the data area lies in a range. Caller holds lock. */
+static stm_status alloc_block_taken_locked(stm_alloc *a, uint64_t b,
+                                           bool *out)
+{
+    *out = false;
+    stm_status s = accel_ensure_fresh_locked(a);
+    if (s != STM_OK) return s;
+    if (a->accel_count == 0u) return STM_OK;
+    size_t r = stm_sdarray_rank(a->accel_sda, b);
+    size_t idx;
+    if (r < a->accel_count && stm_sdarray_select(a->accel_sda, r) == b)
+        idx = r;
+    else if (r > 0u)
+        idx = r - 1u;
+    else
+        return STM_OK;
+    uint64_t start = stm_sdarray_select(a->accel_sda, idx);
+    *out = b < start + (uint64_t)a->accel_lengths[idx];
+    return STM_OK;
+}
+
+static stm_status alloc_unreserve(stm_alloc *a, uint64_t paddr, bool drain,
+                                  bool joining)
 {
     if (!a) return STM_EINVAL;
     if (stm_paddr_device(paddr) != a->device_id) return STM_EINVAL;
@@ -1403,6 +1476,26 @@ static stm_status alloc_unreserve(stm_alloc *a, uint64_t paddr, bool drain)
         pthread_mutex_unlock(&a->lock);
         return STM_EINVAL;
     }
+    if (joining) {
+        uint64_t start = stm_paddr_offset(paddr);
+        uint64_t end   = start + (uint64_t)length;
+        bool left = true, right = true;
+        if (start > a->data_first_block)
+            s = alloc_block_taken_locked(a, start - 1u, &left);
+        if (s == STM_OK && end <= a->data_last_block)
+            s = alloc_block_taken_locked(a, end, &right);
+        if (s != STM_OK) {
+            pthread_mutex_unlock(&a->lock);
+            return s;
+        }
+        bool whole = false;
+        for (size_t i = 0; i < a->whole_n && !whole; i++)
+            whole = a->whole_starts[i] == start;
+        if (left && right && !whole) {
+            pthread_mutex_unlock(&a->lock);
+            return STM_EBUSY;
+        }
+    }
     s = stm_btree_mt_delete(a->tree, key_buf, 8);
     if (s != STM_OK) {
         pthread_mutex_unlock(&a->lock);
@@ -1420,12 +1513,22 @@ static stm_status alloc_unreserve(stm_alloc *a, uint64_t paddr, bool drain)
 
 stm_status stm_alloc_unreserve(stm_alloc *a, uint64_t paddr)
 {
-    return alloc_unreserve(a, paddr, false);
+    return alloc_unreserve(a, paddr, false, false);
 }
 
 stm_status stm_alloc_unreserve_for_drain(stm_alloc *a, uint64_t paddr)
 {
-    return alloc_unreserve(a, paddr, true);
+    return alloc_unreserve(a, paddr, true, false);
+}
+
+stm_status stm_alloc_unreserve_joining(stm_alloc *a, uint64_t paddr)
+{
+    return alloc_unreserve(a, paddr, false, true);
+}
+
+stm_status stm_alloc_unreserve_joining_for_drain(stm_alloc *a, uint64_t paddr)
+{
+    return alloc_unreserve(a, paddr, true, true);
 }
 
 stm_status stm_alloc_reserve(stm_alloc *a, uint64_t nblocks,
@@ -1812,6 +1915,7 @@ stm_status stm_alloc_commit(stm_alloc *a, uint64_t committed_gen)
     if (!a) return STM_EINVAL;
 
     pthread_mutex_lock(&a->lock);
+    a->whole_n = 0;
 
     /* Sweep PENDING: delete tree entries whose free_gen < committed_gen
      * (allocator.tla's Commit rule), unless a hold keeps them. */
@@ -2277,6 +2381,37 @@ stm_status stm_alloc_is_allocated(const stm_alloc *a, uint64_t paddr,
     }
 
     pthread_mutex_unlock(&ma->lock);
+    return STM_OK;
+}
+
+typedef struct {
+    uint64_t cursor, runs;
+} alloc_runs_ctx;
+
+static int alloc_runs_cb(const void *k, size_t klen, const void *v,
+                         size_t vlen, void *ctx_)
+{
+    alloc_runs_ctx *ctx = ctx_;
+    if (klen != 8 || vlen != 8) return 1;
+    uint64_t start = decode_key(k);
+    uint32_t length = 0, refcount = 0;
+    decode_val(v, &length, &refcount);
+    if (start > ctx->cursor) ctx->runs++;
+    if (start + length > ctx->cursor) ctx->cursor = start + length;
+    return 0;
+}
+
+stm_status stm_alloc_free_runs(stm_alloc *a, uint64_t *out_n)
+{
+    if (!a || !out_n) return STM_EINVAL;
+    pthread_mutex_lock(&a->lock);
+    alloc_runs_ctx ctx = { .cursor = a->data_first_block };
+    stm_status s = stm_btree_mt_scan(a->tree, NULL, 0, NULL, 0,
+                                     alloc_runs_cb, &ctx);
+    if (s == STM_OK && ctx.cursor <= a->data_last_block) ctx.runs++;
+    pthread_mutex_unlock(&a->lock);
+    if (s != STM_OK) return s;
+    *out_n = ctx.runs;
     return STM_OK;
 }
 

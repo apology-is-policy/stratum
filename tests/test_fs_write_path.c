@@ -62,7 +62,7 @@ typedef struct {
     pthread_mutex_t  mu;
     pthread_cond_t   cv;
     bool             armed, spawned, reclaiming, locked, finished;
-    bool             committed_mid_rename;
+    bool             committed_mid_rename, pressured;
     stm_status       rc;
     pthread_t        th;
 } mid_rename_writer;
@@ -90,6 +90,16 @@ static void mid_rename_reclaim(bool locked, void *arg)
     else w->reclaiming = true;
     pthread_cond_broadcast(&w->cv);
     pthread_mutex_unlock(&w->mu);
+}
+
+/* A refused admission's commit takes the commit lock the same way. */
+static void mid_rename_pressure(bool locked, void *arg)
+{
+    mid_rename_writer *w = arg;
+    pthread_mutex_lock(&w->mu);
+    w->pressured = true;
+    pthread_mutex_unlock(&w->mu);
+    mid_rename_reclaim(locked, arg);
 }
 
 /* Inside the rename, after dst's free: start the writer, wait for its
@@ -175,6 +185,7 @@ STM_TEST(fs_a_reclaim_commit_waits_for_a_rename_between_its_steps) {
     pthread_mutex_init(&w.mu, NULL);
     pthread_cond_init(&w.cv, NULL);
     stm_fs_set_reclaim_hook_for_test(fs, mid_rename_reclaim, &w);
+    stm_fs_set_pressure_hook_for_test(fs, mid_rename_pressure, &w);
     stm_fs_set_free_cleanup_hook_for_test(fs, mid_rename_start, &w);
     STM_ASSERT_OK(stm_fs_rename(fs, 1, dir, (const uint8_t *)"a", 1,
                                 dir, (const uint8_t *)"b", 1, 0));
@@ -182,6 +193,9 @@ STM_TEST(fs_a_reclaim_commit_waits_for_a_rename_between_its_steps) {
     if (w.spawned) pthread_join(w.th, NULL);
     stm_fs_set_free_cleanup_hook_for_test(fs, NULL, NULL);
     stm_fs_set_reclaim_hook_for_test(fs, NULL, NULL);
+    stm_fs_set_pressure_hook_for_test(fs, NULL, NULL);
+    fprintf(stderr, "  writer's commit: %s\n",
+            w.pressured ? "admission pressure" : "data reclaim");
     pthread_cond_destroy(&w.cv);
     pthread_mutex_destroy(&w.mu);
 
@@ -371,6 +385,7 @@ static void mid_op_leg(mid_op_kind k)
     pthread_mutex_init(&w.mu, NULL);
     pthread_cond_init(&w.cv, NULL);
     stm_fs_set_reclaim_hook_for_test(fs, mid_rename_reclaim, &w);
+    stm_fs_set_pressure_hook_for_test(fs, mid_rename_pressure, &w);
     mid_op_ctx m = { .w = &w, .ino = x };
     stm_fs_set_step_gap_hook_for_test(fs, mid_op_gap, &m);
     unsigned violations = stm_fs_txn_order_violations_for_test();
@@ -412,6 +427,9 @@ static void mid_op_leg(mid_op_kind k)
     if (w.spawned) pthread_join(w.th, NULL);
     stm_fs_set_step_gap_hook_for_test(fs, NULL, NULL);
     stm_fs_set_reclaim_hook_for_test(fs, NULL, NULL);
+    stm_fs_set_pressure_hook_for_test(fs, NULL, NULL);
+    fprintf(stderr, "  writer's commit: %s\n",
+            w.pressured ? "admission pressure" : "data reclaim");
     pthread_cond_destroy(&w.cv);
     pthread_mutex_destroy(&w.mu);
 

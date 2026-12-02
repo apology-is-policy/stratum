@@ -600,6 +600,16 @@ STM_MUST_USE
 stm_status stm_sync_meta_avail(stm_sync *s, uint64_t *out_nodes,
                                uint64_t *out_groups);
 
+/*
+ * Free runs over every data device now (stm_alloc_free_runs). Until the
+ * next commit no write can take more pieces beyond the first of each
+ * reservation than this: each such piece is a whole run, frees wait for
+ * the commit, and no reserve or give-back cuts a new run. Takes the pool
+ * lock shared and s->lock.
+ */
+STM_MUST_USE
+stm_status stm_sync_meta_free_runs(stm_sync *s, uint64_t *out_runs);
+
 /* The stores every commit may rewrite whole on device 0's bootstrap, as
  * their next serializations stand now (bytes include each entry's
  * header and key). */
@@ -629,6 +639,11 @@ typedef struct {
  * as dirty. `g` NULL: no growth. */
 uint64_t stm_sync_meta_store_units(const stm_sync_store_sizes *z,
                                    const stm_sync_store_growth *g);
+
+/* Each store's size in `z` grown by at most `g` (`g` NULL: none). */
+void stm_sync_meta_store_grow(const stm_sync_store_sizes *z,
+                              const stm_sync_store_growth *g,
+                              stm_sync_store_sizes *out);
 
 /* An advisory read-hit write (a COLD record's promote heat) is made only
  * when the gate returns true for `enter`; after that write the gate is
@@ -2147,6 +2162,24 @@ stm_status stm_sync_reflink(stm_sync *s,
 STM_MUST_USE
 stm_status stm_sync_migrate_to_cold(stm_sync *s,
                                        uint64_t dataset_id, uint64_t ino);
+
+/*
+ * Asked under s->lock before a migrate writes: with every hot record of
+ * the inode for the whole-inode path, with one record before each
+ * per-extent step. A refusal of the whole moves to the per-extent path;
+ * a refusal of a step ends the migrate with it, every earlier step done.
+ * The gate may not call the sync.
+ */
+typedef stm_status (*stm_sync_migrate_gate)(void *ctx,
+                                            const stm_extent_record *recs,
+                                            size_t n);
+
+/* stm_sync_migrate_to_cold, asking `gate` (when non-NULL) first. */
+STM_MUST_USE
+stm_status stm_sync_migrate_to_cold_gated(stm_sync *s, uint64_t dataset_id,
+                                          uint64_t ino,
+                                          stm_sync_migrate_gate gate,
+                                          void *gate_ctx);
 
 /*
  * P7-CAS-7: candidate descriptor returned by
