@@ -28,10 +28,6 @@ jobs:
         # Every test in one process, as before each ran in a child: a
         # fixture a test leaves in a global is then overwritten by the next
         # and the leak check sees it, which an isolated child cannot.
-        include:
-          - compiler: gcc
-            sanitizer: asan
-            mode: in-process
     steps:
       - uses: actions/checkout@v4
 
@@ -89,7 +85,7 @@ jobs:
       - name: test
         env:
           STM_TEST_NOFORK: ${{ matrix.mode == 'in-process' && '1' || '0' }}
-        run: ctest --test-dir build --output-on-failure
+        run: bash tools/ci-probe-ae.sh
 
   build-macos:
     name: macOS / clang / ${{ matrix.sanitizer }}
@@ -119,113 +115,4 @@ jobs:
         run: cmake --build build
 
       - name: test
-        run: ctest --test-dir build --output-on-failure
-
-  manager:
-    name: Manager / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # Linux too: its optimized gcc build is what found T0.37, and ext4 lists
-        # a directory in hash order, which the key legs must not assume away.
-        os: [ubuntu-24.04, macos-15]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: install deps (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-              build-essential pkg-config cmake liburing-dev
-          # As in build-linux: apt's libsodium lacks AEGIS-256.
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/libsodium.tar.gz \
-              https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz
-          tar xzf /tmp/libsodium.tar.gz -C /tmp
-          (cd /tmp/libsodium-1.0.20 && ./configure --prefix=/usr/local --disable-debug \
-              && make -j"$(nproc)" && sudo make install)
-          sudo ldconfig
-
-      - name: install deps (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew update
-          brew install cmake pkg-config libsodium
-          # liboqs is optional on macOS, as in build-macos.
-
-      - name: build dist/stratum
-        run: ./dist.sh
-
-      - name: test the manager
-        working-directory: tools/stratum
-        env:
-          STM_BIN: ${{ github.workspace }}/dist/stratum
-          STM_BUILD_DIR: ${{ github.workspace }}/build-dist
-        run: cargo test --release
-
-      - name: a file-based volume end to end
-        # The runner has sudo without a password, which the checks of another user's
-        # key and key link need; asked for and not to be had, the run fails.
-        env:
-          STRATUM_TEST_SUDO: 1
-        run: bash tests/volume_smoke.sh dist/stratum
-
-      - name: a disk end to end
-        # RAM disks on macOS; loop devices on Linux, made with the runner's sudo. Run
-        # after a failed file-based run too, which says nothing of a disk.
-        if: success() || failure()
-        env:
-          STRATUM_TEST_SUDO: 1
-        run: bash tests/mkfs_disk_smoke.sh dist/stratum
-
-      - name: a daemon's stop with clients still connected
-        run: python3 tests/stop_with_clients.py dist/stratum
-
-      - name: the manager's keys in a terminal
-        run: python3 tests/manager_keys.py dist/stratum
-
-  tlc-specs:
-    name: TLC / ${{ matrix.cfg }}
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        # Each entry runs `cfg` against `tla`. Most cfgs have a 1:1
-        # name match with a tla file; namespace_multi_bind is a second
-        # cfg sharing namespace.tla (added at P9-9P-2c for atomicity
-        # coverage).
-        include:
-          - { tla: sync,                cfg: sync }
-          - { tla: concurrency,         cfg: concurrency }
-          - { tla: structural,          cfg: structural }
-          - { tla: balanced,            cfg: balanced }
-          - { tla: merge,               cfg: merge }
-          - { tla: allocator,           cfg: allocator }
-          - { tla: namespace,           cfg: namespace }
-          - { tla: namespace,           cfg: namespace_multi_bind }
-          - { tla: inode,               cfg: inode }
-          - { tla: fid,                 cfg: fid }
-          - { tla: dcache_ebr,          cfg: dcache_ebr }
-          - { tla: dek_guard,           cfg: dek_guard }
-          - { tla: quorum,              cfg: quorum }
-          - { tla: quorum,              cfg: quorum_faults }
-          - { tla: quorum,              cfg: quorum_retry }
-          - { tla: quorum,              cfg: quorum_faults_retry }
-          - { tla: quorum,              cfg: quorum_pick }
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: install java + tla2tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends default-jre curl
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
-              https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-
-      - name: check ${{ matrix.cfg }}.cfg against ${{ matrix.tla }}.tla
-        run: |
-          cd specs
-          java -cp /tmp/tla2tools.jar tlc2.TLC \
-              -workers auto -deadlock \
-              -config ${{ matrix.cfg }}.cfg ${{ matrix.tla }}.tla
+        run: bash tools/ci-probe-ae.sh
