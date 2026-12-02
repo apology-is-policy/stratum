@@ -19,6 +19,11 @@
  *     (a pointer asserted, then used) fails by name and the rest still run,
  *     and a sanitizer's exit report names the test it came from.
  *     STM_TEST_NOFORK=1 runs them in this process (a debugger).
+ *   - So a test starts from the state before any test ran, never from what
+ *     an earlier one left (a path, a fixture), and it closes what it opens:
+ *     a fixture left in a global is still reachable when its child exits,
+ *     so the leak check no longer finds it the way a later test's
+ *     overwrite used to expose it.
  *   - Exit status: 0 if all pass, 1 otherwise.
  */
 #ifndef STRATUM_V2_TEST_HARNESS_H

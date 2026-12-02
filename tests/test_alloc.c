@@ -634,6 +634,7 @@ STM_TEST(alloc_open_after_commit_is_blank) {
 /* ========================================================================= */
 
 STM_TEST(alloc_is_allocated_empty_pool_is_false) {
+    make_tmp("isempty");
     stm_bdev  *d = open_fresh_device();
     stm_alloc *a = make_fresh_alloc(d);
 
@@ -647,6 +648,7 @@ STM_TEST(alloc_is_allocated_empty_pool_is_false) {
 }
 
 STM_TEST(alloc_is_allocated_basic_range_containment) {
+    make_tmp("isbasic");
     stm_bdev  *d = open_fresh_device();
     stm_alloc *a = make_fresh_alloc(d);
 
@@ -679,6 +681,7 @@ STM_TEST(alloc_is_allocated_basic_range_containment) {
 }
 
 STM_TEST(alloc_is_allocated_pending_still_occupies_blocks) {
+    make_tmp("ispending");
     /* A PENDING range (refcount=0 awaiting commit-sweep) still
      * reserves its blocks — stm_alloc_is_allocated must report true
      * so the allocator's "no reuse across MVCC snapshots" invariant
@@ -710,6 +713,7 @@ STM_TEST(alloc_is_allocated_pending_still_occupies_blocks) {
 }
 
 STM_TEST(alloc_is_allocated_spans_many_ranges) {
+    make_tmp("isspans");
     stm_bdev  *d = open_fresh_device();
     stm_alloc *a = make_fresh_alloc(d);
 
@@ -743,6 +747,7 @@ STM_TEST(alloc_is_allocated_spans_many_ranges) {
 }
 
 STM_TEST(alloc_lookup_fast_path_stays_correct) {
+    make_tmp("fastpath");
     /* Positive lookups (real starts) must return length + refcount.
      * Negative lookups (non-starts) must return STM_ENOENT — the
      * filter fast-path shortcuts the tree walk. Covers both branches. */
@@ -774,6 +779,7 @@ STM_TEST(alloc_lookup_fast_path_stays_correct) {
 }
 
 STM_TEST(alloc_is_allocated_null_args) {
+    make_tmp("isnull");
     stm_bdev  *d = open_fresh_device();
     stm_alloc *a = make_fresh_alloc(d);
     bool in = false;
@@ -853,6 +859,7 @@ STM_TEST(alloc_first_allocated_picks_lowest_live) {
 }
 
 STM_TEST(alloc_first_allocated_null_args) {
+    make_tmp("firstnull");
     stm_bdev  *d = open_fresh_device();
     stm_alloc *a = make_fresh_alloc(d);
     uint64_t p = 0, l = 0;
