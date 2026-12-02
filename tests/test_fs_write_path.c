@@ -2824,4 +2824,40 @@ STM_TEST(fs_deletes_under_a_snapshot_keep_the_reserve) {
     unlink(g_key_path);
 }
 
+/* A dataset's key goes in the key schema's one leaf. The create past
+ * it refuses, its index entry undone, and the commit lands. */
+STM_TEST(fs_dataset_creates_stop_at_the_key_schema) {
+    make_tmp("bp_ks");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    char name[32];
+    uint64_t ds = 0;
+    stm_status rc = STM_OK;
+    int n = 0;
+    for (; n < 300; n++) {
+        snprintf(name, sizeof name, "d%d", n);
+        rc = stm_fs_create_dataset(fs, 1, name, &ds);
+        if (rc != STM_OK) break;
+    }
+    STM_ASSERT_ERR(rc, STM_ENOSPC);
+    STM_ASSERT_TRUE(n > 50);
+    STM_ASSERT_ERR(stm_fs_lookup_child_dataset(fs, 1, name, strlen(name), &ds),
+                   STM_ENOENT);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    STM_ASSERT_ERR(stm_fs_create_dataset(fs, 1, "past", &ds), STM_ENOSPC);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
 STM_TEST_MAIN("fs_write_path")

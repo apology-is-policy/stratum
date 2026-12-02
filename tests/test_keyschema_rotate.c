@@ -861,4 +861,35 @@ STM_TEST(retired_key_that_will_not_unwrap_reads_as_damage_not_locked) {
     unlink(g_tmp_path);
 }
 
+/* The schema is one leaf, and its commit answered STM_ERANGE past it
+ * after the add had returned OK, so every later commit failed. The add
+ * that would overflow refuses instead, and the commit lands. */
+STM_TEST(keyschema_full_leaf_refuses_the_add_not_the_commit) {
+    make_tmp("ks_full");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+    make_fresh_pool(d, &a, &s, &pool);
+
+    uint64_t ds = 100, kid = 0;
+    stm_status rc = STM_OK;
+    for (; ds < 400; ds++) {
+        rc = stm_sync_add_dataset_key(s, ds, make_wk(), NULL, &kid);
+        if (rc != STM_OK) break;
+    }
+    STM_ASSERT_ERR(rc, STM_ENOSPC);
+    STM_ASSERT(ds - 100 > 50u);
+    size_t deks = stm_sync_dek_count(s);
+    STM_ASSERT_OK(stm_sync_commit(s));
+
+    uint64_t nid = 0, oid = 0;
+    STM_ASSERT_ERR(stm_sync_rotate_dataset_key(s, 100, make_wk(), NULL,
+                                                  &nid, &oid), STM_ENOSPC);
+    STM_ASSERT_EQ(stm_sync_dek_count(s), deks);
+    STM_ASSERT_OK(stm_sync_commit(s));
+
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 STM_TEST_MAIN("keyschema_rotate")

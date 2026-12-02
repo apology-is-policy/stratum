@@ -189,7 +189,8 @@ stm_status stm_keyschema_reconcile_mark(stm_keyschema *ks,
  * == 0x7F) and embedded NUL are refused (R148 P2-2; R99 line-injection
  * doctrine — the path travels the corvus wire + /ctl/events logs).
  * UTF-8 multi-byte (>= 0x80) is permitted. STM_EINVAL on any
- * violation.
+ * violation. STM_ENOSPC, with nothing changed, when the entry would
+ * not fit the schema's one leaf beside the others.
  */
 STM_MUST_USE
 stm_status stm_keyschema_insert_wrapped(stm_keyschema *ks,
@@ -292,7 +293,9 @@ stm_status stm_keyschema_next_key_id(const stm_keyschema *ks,
  * On success, `*out_old_key_id` is set to the retired key's id.
  *
  * On failure the in-RAM schema is untouched (operation is
- * all-or-nothing with respect to the list mutations).
+ * all-or-nothing with respect to the list mutations). STM_ENOSPC
+ * when the new entry would not fit the schema's one leaf (the old
+ * CURRENT stays, RETIRED, until it is pruned).
  *
  * TLY-A3-keyslot-wrap: `corvus_dataset_path` follows the same rule as
  * `stm_keyschema_insert_wrapped` — REQUIRED for STM_KS_WRAPPER_CORVUS,
