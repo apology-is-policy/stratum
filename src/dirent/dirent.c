@@ -1162,6 +1162,7 @@ static int di_count_cb(const void *k, size_t klen,
     return 0;
 }
 
+#ifdef STRATUM_BUILD_TESTING_HOOKS
 stm_status stm_dirent_count_for_dir(const stm_dirent_index *idx,
                                         uint64_t dataset_id, uint64_t dir_ino,
                                         size_t *out_count) {
@@ -1174,6 +1175,7 @@ stm_status stm_dirent_count_for_dir(const stm_dirent_index *idx,
     *out_count = c.count;
     return STM_OK;
 }
+#endif
 
 stm_status stm_dirent_dir_is_empty(const stm_dirent_index *idx,
                                    uint64_t dataset_id, uint64_t dir_ino,

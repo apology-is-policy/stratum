@@ -9465,7 +9465,7 @@ STM_TEST(fs_p9b_r88_p3_5_rename_whiteout_cross_directory) {
 
 STM_TEST(fs_p9b_r88_p3_6_rmdir_drops_whiteouts_with_empty_dir) {
     /* R88 P3-6: a directory containing only whiteouts is
-     * rmdir-eligible (count_for_dir excludes whiteouts). After
+     * rmdir-eligible (the emptiness check skips whiteouts). After
      * rmdir, stm_dirent_drop_for_dir cleans every record at the
      * subdir's prefix (live + tombstone + whiteout). Verify by
      * round-tripping: rmdir succeeds, the subdir's ino can be
@@ -9503,7 +9503,7 @@ STM_TEST(fs_p9b_r88_p3_6_rmdir_drops_whiteouts_with_empty_dir) {
                                        &cursor, batch, 8, &n));
     STM_ASSERT_EQ(n, (size_t)3);
 
-    /* rmdir succeeds — count_for_dir excludes whiteouts so subdir
+    /* rmdir succeeds — the emptiness check skips whiteouts, so subdir
      * is empty for rmdir purposes. */
     STM_ASSERT_OK(stm_fs_rmdir(fs, 1, root, (const uint8_t *)"sub", 3));
 

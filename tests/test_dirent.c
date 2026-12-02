@@ -251,6 +251,41 @@ STM_TEST(dirent_count_for_dir) {
     di_test_idx_close(idx);
 }
 
+/* Empty means no live record: tombstones and whiteouts do not count, and
+ * a dataset the index does not hold has no records at all. */
+STM_TEST(dirent_dir_is_empty_counts_only_live_records) {
+    stm_dirent_index *idx = di_test_idx();
+    const uint8_t a[] = "a";
+    const uint8_t b[] = "b";
+    const uint8_t w[] = "w";
+    bool empty = false;
+    STM_ASSERT_OK(stm_dirent_dir_is_empty(idx, 1, 2, &empty));
+    STM_ASSERT_TRUE(empty);
+    STM_ASSERT_OK(stm_dirent_alloc(idx, 1, 2, a, 1, 100, 0, STM_DT_REG));
+    STM_ASSERT_OK(stm_dirent_alloc(idx, 1, 2, b, 1, 101, 0, STM_DT_REG));
+    STM_ASSERT_OK(stm_dirent_dir_is_empty(idx, 1, 2, &empty));
+    STM_ASSERT_TRUE(!empty);
+    STM_ASSERT_OK(stm_dirent_unlink(idx, 1, 2, a, 1));
+    STM_ASSERT_OK(stm_dirent_dir_is_empty(idx, 1, 2, &empty));
+    STM_ASSERT_TRUE(!empty);
+    /* tombstones only */
+    STM_ASSERT_OK(stm_dirent_unlink(idx, 1, 2, b, 1));
+    STM_ASSERT_OK(stm_dirent_dir_is_empty(idx, 1, 2, &empty));
+    STM_ASSERT_TRUE(empty);
+    /* a whiteout (it replaces a live name) beside the tombstones */
+    STM_ASSERT_OK(stm_dirent_alloc(idx, 1, 2, w, 1, 102, 0, STM_DT_REG));
+    STM_ASSERT_OK(stm_dirent_dir_is_empty(idx, 1, 2, &empty));
+    STM_ASSERT_TRUE(!empty);
+    STM_ASSERT_OK(stm_dirent_whiteout(idx, 1, 2, w, 1));
+    STM_ASSERT_OK(stm_dirent_dir_is_empty(idx, 1, 2, &empty));
+    STM_ASSERT_TRUE(empty);
+    /* a dataset the index does not hold */
+    empty = false;
+    STM_ASSERT_OK(stm_dirent_dir_is_empty(idx, 77, 2, &empty));
+    STM_ASSERT_TRUE(empty);
+    di_test_idx_close(idx);
+}
+
 /* dirent.tla::BuggyUnlinkUsesEmpty — the canonical chain-integrity
  * failure mode. This test pins the IMPL'S correct behavior:
  * after Unlink leaves a TOMBSTONE, a colliding name at a higher
@@ -387,6 +422,16 @@ STM_TEST(dirent_arg_validation) {
     STM_ASSERT_ERR(stm_dirent_count_for_dir(idx, 1, 2, NULL), STM_EINVAL);
     STM_ASSERT_ERR(stm_dirent_count_for_dir(idx, 0, 2, &n),   STM_EINVAL);
     STM_ASSERT_ERR(stm_dirent_count_for_dir(idx, 1, 0, &n),   STM_EINVAL);
+
+    /* dir_is_empty */
+    bool empty = true;
+    STM_ASSERT_ERR(stm_dirent_dir_is_empty(NULL, 1, 2, &empty), STM_EINVAL);
+    STM_ASSERT_ERR(stm_dirent_dir_is_empty(idx, 1, 2, NULL),    STM_EINVAL);
+    STM_ASSERT_ERR(stm_dirent_dir_is_empty(idx, 0, 2, &empty),  STM_EINVAL);
+    STM_ASSERT_TRUE(!empty);
+    empty = true;
+    STM_ASSERT_ERR(stm_dirent_dir_is_empty(idx, 1, 0, &empty),  STM_EINVAL);
+    STM_ASSERT_TRUE(!empty);
 
     di_test_idx_close(idx);
 }

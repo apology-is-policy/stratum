@@ -211,13 +211,15 @@ STM_TEST(fs_overwrites_past_a_snapshots_dead_list_keep_every_block) {
 }
 
 /* Commits that churn one file copy nodes born after the snapshot, which spend no
- * entry. A sweep over every older file copies nodes the snapshot's tree names, far
+ * entry: the list takes a few from the first commits (4 here, one of them from a
+ * periodic flush) and then none, so it does not grow over the churn's second half,
+ * which spans ten flushes. A sweep over every older file copies nodes the snapshot's tree names, far
  * past the list, and each stays allocated; new names force allocations that would
  * reuse a node handed back. The snapshot stays whole. The sweep's batch sets only
  * how many commits it takes (each node is copied once either way), and a node the
  * full list hands back is reused by the sweep's own commits already. */
 STM_TEST(fs_a_snapshot_keeps_its_tree_past_its_node_dead_list) {
-    enum { OLD_FILES = 16000, SWEEP_BATCH = 128, CHURN = 64, NEW_COMMITS = 64,
+    enum { OLD_FILES = 16000, SWEEP_BATCH = 128, CHURN = 300, NEW_COMMITS = 64,
            NEW_PER_COMMIT = 8 };
     static uint64_t olds[OLD_FILES];
     static uint8_t data[64u * 1024u], out[64u * 1024u];
@@ -243,17 +245,20 @@ STM_TEST(fs_a_snapshot_keeps_its_tree_past_its_node_dead_list) {
     STM_ASSERT_TRUE(idx != NULL);
 
     stm_status last = STM_OK;
+    size_t half = 0;
     for (unsigned i = 0; i < CHURN && last == STM_OK; i++) {
         last = stm_fs_chmod(fs, 1, olds[0], i % 2u ? 0644u : 0640u);
         if (last == STM_OK) last = stm_fs_commit(fs);
+        if (last == STM_OK && i == CHURN / 2u - 1u)
+            STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(idx, snap, &half));
     }
     STM_ASSERT_OK(last);
     size_t nodes = 0;
     STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(idx, snap, &nodes));
-    fprintf(stderr, "snapcap boot: churn left nodes=%zu\n", nodes);
-    /* a chain's worth from the first commit, and then nothing per commit (one
-     * entry every 4th commit would already pass 16) */
+    fprintf(stderr, "snapcap boot: churn left nodes=%zu (%zu half way)\n", nodes,
+            half);
     STM_ASSERT_TRUE(nodes <= 16u);
+    STM_ASSERT_EQ(nodes, half);
 
     for (unsigned i = 1; last == STM_OK && i < OLD_FILES; i++) {
         last = stm_fs_chmod(fs, 1, olds[i], 0600u);

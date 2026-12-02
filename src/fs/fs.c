@@ -7999,7 +7999,7 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
             return STM_EISDIR;
         }
         if (src_is_dir && dst_is_dir && dst_live) {
-            /* A dead dst holds nothing. A count that failed says nothing
+            /* A dead dst holds nothing. A check that failed says nothing
              * about emptiness: refuse,
              * as rmdir does, rather than replace a directory that may
              * hold entries. */

@@ -400,23 +400,17 @@ stm_status stm_dirent_whiteout(stm_dirent_index *idx,
                                    const uint8_t *name, uint8_t name_len);
 
 /*
- * Count live dirents (neither tombstones nor whiteouts) in directory
- * `dir_ino`. Walks every record the directory holds, tombstones included.
+ * Whether directory `dir_ino` holds no live dirent (neither a tombstone nor
+ * a whiteout): the walk stops at the first live record, so a full directory
+ * answers after a few records; its tombstones are still walked until a live
+ * record is met. A record or node that cannot be read AFTER the first live
+ * record is not reached, so a corrupt full directory answers "not empty"
+ * rather than the error; one met before it is returned.
  *
  * Refusals:
- *   - NULL idx OR NULL out_count (STM_EINVAL).
+ *   - NULL idx OR NULL out_empty (STM_EINVAL).
  *   - dataset_id == 0 OR dir_ino == 0 (STM_EINVAL).
- */
-STM_MUST_USE
-stm_status stm_dirent_count_for_dir(const stm_dirent_index *idx,
-                                        uint64_t dataset_id, uint64_t dir_ino,
-                                        size_t *out_count);
-
-/*
- * Whether directory `dir_ino` holds no live dirent: the walk stops at the
- * first live record, so a full directory answers after a few records. A
- * directory's tombstones are still walked until a live record is met.
- * Refusals as stm_dirent_count_for_dir.
+ * *out_empty is false on every error past the argument check.
  */
 STM_MUST_USE
 stm_status stm_dirent_dir_is_empty(const stm_dirent_index *idx,
