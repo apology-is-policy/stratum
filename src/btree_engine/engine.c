@@ -1109,11 +1109,15 @@ static bool engine_published_since(stm_btree_engine *eng, uint64_t seq)
  * from the fresh mvcc_root.
  *
  * No `pending.active` check — between commit_flush and
- * commit_finalize the published tree is untouched: the legacy arm's
- * in-place rewrite mutates only reader-irrelevant fields on resident
- * nodes (paddr/gen/csum/dirty), and the 9.8-BE-prepend clone arm
- * mutates only the private shadow. The publish at commit_finalize is
- * the release-store synchronisation point.
+ * commit_finalize the published tree is untouched: the legacy arm runs
+ * only for an engine with no message at rest and no _concurrent write
+ * since mount, so in production it writes a fresh empty root and
+ * mutates only reader-irrelevant fields on resident nodes
+ * (paddr/gen/csum/dirty) -- it drains, splits and merges in place only
+ * a tree the serial API built, which mutates the live tree in place
+ * itself -- and the 9.8-BE-prepend clone arm mutates only the private
+ * shadow. The publish at commit_finalize is the release-store
+ * synchronisation point.
  */
 static stm_status lookup_concurrent_attempt(stm_btree_engine *eng,
                                             const void *key, size_t key_len,
@@ -1882,8 +1886,10 @@ static stm_status engine_prepend_op(stm_btree_engine *eng, eng_delta_op op,
      * writers), and that is benign: every production write is a
      * _concurrent prepend, so a never-latched engine has no dirty node
      * but a fresh empty root leaf, whose write touches nothing a reader
-     * reads; the legacy finalize republishes the same root and leaves
-     * chain_head alone, so the delta reaches the next (clone) commit. A
+     * reads (one holding messages at rest commits through the clone arm,
+     * whose drain and merges stay on the shadow); the legacy finalize
+     * republishes the same root and leaves chain_head alone, so the
+     * delta reaches the next (clone) commit. A
      * failed legacy commit drops the chain with the in-memory tree, but
      * a failed sync commit wedges the filesystem: a crash's loss. */
     atomic_store_explicit(&eng->concurrent_regime, true,
@@ -3325,8 +3331,12 @@ static stm_status commit_flush_locked(stm_btree_engine *eng, uint64_t gen,
      * rewrite) happens on a private shadow, and finalize publishes +
      * retires. The latch is sticky (see engine_internal.h): even an
      * empty chain leaves message state in PUBLISHED buffers that the
-     * legacy in-place arm would scramble under wait-free readers. */
-    if (atomic_load_explicit(&eng->concurrent_regime, memory_order_acquire))
+     * legacy in-place arm would scramble under wait-free readers. So
+     * do messages at rest: their drain (and the merges after it)
+     * restructures the published tree, so an unlatched engine holding
+     * any takes the clone arm too. */
+    if (cold ||
+        atomic_load_explicit(&eng->concurrent_regime, memory_order_acquire))
         return commit_flush_clone(eng, gen, root, cold, out_root_paddr,
                                   out_root_gen, out_root_csum);
 
