@@ -420,6 +420,16 @@ stm_status stm_bootstrap_avail(stm_bootstrap *a, uint64_t next_target_gen,
                                uint64_t *out_nodes, uint64_t *out_groups,
                                uint64_t *out_holes);
 
+/*
+ * The units (eight-node runs) commit windows have reserved since open and
+ * still hold, and how many of them are aligned groups: store copies, each
+ * freed by the commit that next rewrites its store. A cancelled window
+ * empties the count; a unit reserved outside a window is not in it.
+ * Asked outside a window. The caller excludes commits.
+ */
+void stm_bootstrap_held_units(const stm_bootstrap *a, uint64_t *out_units,
+                              uint64_t *out_aligned);
+
 /* The data nodes of the area; fixed at create. */
 uint64_t stm_bootstrap_total_nodes(const stm_bootstrap *a);
 

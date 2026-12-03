@@ -601,6 +601,15 @@ stm_status stm_sync_meta_avail(stm_sync *s, uint64_t *out_nodes,
                                uint64_t *out_groups, uint64_t *out_holes);
 
 /*
+ * Device 0's store units commits wrote since open and still hold, and
+ * the aligned ones among them (stm_bootstrap_held_units). Takes the pool
+ * lock shared and s->lock.
+ */
+STM_MUST_USE
+stm_status stm_sync_meta_held_units(stm_sync *s, uint64_t *out_units,
+                                    uint64_t *out_aligned);
+
+/*
  * Free runs over every data device now (stm_alloc_free_runs). Until the
  * next commit no write can take more pieces beyond the first of each
  * reservation than this: each such piece is a whole run, frees wait for

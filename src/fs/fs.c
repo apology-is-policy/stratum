@@ -411,6 +411,7 @@ struct stm_fs {
     uint64_t               admit_epoch;
     stm_status             admit_err;     /* the last epoch's failed read */
     uint64_t               admit_avail_n, admit_avail_g, admit_avail_h;
+    uint64_t               admit_held_units, admit_held_aligned;
     stm_sync_store_sizes   admit_sizes;
     stm_sync_store_growth  admit_growth;
     uint64_t               admit_engines; /* sum of the entries' bounds */
@@ -427,6 +428,10 @@ struct stm_fs {
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     _Atomic(uint64_t) floored_commits;    /* commits made keeping the reserve */
+    /* The reserve a floored commit stood for, owed at the next epoch's
+     * start (fs_admit_reset checks it). */
+    bool              check_res_armed;
+    uint64_t          check_res_n, check_res_g;
     /* fs_testing.h's knobs; they die with the fs, so a test that fails
      * while one is armed cannot leave it to the next. */
     stm_status free_fail_next;
@@ -776,9 +781,15 @@ static void fs_admit_eng_refresh(const stm_fs *fs, fs_admit_eng *e)
 
 /* The deletes' reserve: a minimal delete in any dataset after this
  * commit, beside every unrooted dataset's first root, with every store
- * rewritten at its size after this epoch's growth. Caller holds
- * admit_mu. */
-static void fs_admit_reserve(const stm_fs *fs, uint64_t units,
+ * rewritten at its size after this epoch's growth. With `credit`, less
+ * the store units commits wrote since mount and still hold (each its
+ * store's current copy): this commit frees each one whose store it
+ * rewrites (free to the next commit; a failed free fails the commit), and
+ * leaves its charge for the others unwritten (a store it does not rewrite
+ * is the size that copy was written at), so each such unit is owed back
+ * as eight nodes and each aligned one as a whole group. Without, the
+ * reserve as the delete needs it. Caller holds admit_mu. */
+static void fs_admit_reserve(const stm_fs *fs, uint64_t units, bool credit,
                              uint64_t *out_n, uint64_t *out_g)
 {
     uint64_t worst = 0, fresh = 0;
@@ -787,15 +798,21 @@ static void fs_admit_reserve(const stm_fs *fs, uint64_t units,
         if (fs->admit_eng[i].snap.fresh) fresh++;
     }
     uint64_t b = fs_sat_add(worst, fresh);
-    *out_n = fs_sat_add(b, fs_sat_mul(units, 8u));
-    *out_g = fs_sat_add(units, fs_nodes_to_groups(b));
+    uint64_t un = units, ug = units;
+    if (credit) {
+        un = units > fs->admit_held_units ? units - fs->admit_held_units : 0;
+        ug = units > fs->admit_held_aligned
+           ? units - fs->admit_held_aligned : 0;
+    }
+    *out_n = fs_sat_add(b, fs_sat_mul(un, 8u));
+    *out_g = fs_sat_add(ug, fs_nodes_to_groups(b));
 }
 
 static bool fs_admit_fits(const stm_fs *fs, uint64_t engines, uint64_t units,
                           bool growing)
 {
     uint64_t rn = 0, rg = 0;
-    if (growing) fs_admit_reserve(fs, units, &rn, &rg);
+    if (growing) fs_admit_reserve(fs, units, true, &rn, &rg);
     uint64_t need_n = fs_sat_add(engines, fs_sat_mul(units, 8u));
     /* The holes are the commit's alone: the reserve is held in whole
      * groups (the commit's floor), as nothing says which holes the commit
@@ -1071,10 +1088,10 @@ static stm_status fs_admit_claims_locked(stm_fs *fs, const fs_claim_ent *src,
     if (!fs_admit_fits(fs, engines, units, growing)) {
         if (getenv("ADMITDBG")) { /* ADMITDBG */
             uint64_t rn = 0, rg = 0;
-            if (growing) fs_admit_reserve(fs, units, &rn, &rg);
-            fprintf(stderr, "ADMITDBG refuse ep=%llu engines=%llu units=%llu growing=%d rn=%llu rg=%llu avail_n=%llu avail_g=%llu avail_h=%llu stale=%d runs=%llu frag=%llu xdrops=%llu\n",
+            if (growing) fs_admit_reserve(fs, units, true, &rn, &rg);
+            fprintf(stderr, "ADMITDBG refuse ep=%llu engines=%llu units=%llu growing=%d rn=%llu rg=%llu avail_n=%llu avail_g=%llu avail_h=%llu held=%llu/%llu stale=%d runs=%llu frag=%llu xdrops=%llu\n",
                 (unsigned long long)fs->admit_epoch, (unsigned long long)engines, (unsigned long long)units, (int)growing,
-                (unsigned long long)rn, (unsigned long long)rg, (unsigned long long)fs->admit_avail_n, (unsigned long long)fs->admit_avail_g, (unsigned long long)fs->admit_avail_h, (int)stale_reach,
+                (unsigned long long)rn, (unsigned long long)rg, (unsigned long long)fs->admit_avail_n, (unsigned long long)fs->admit_avail_g, (unsigned long long)fs->admit_avail_h, (unsigned long long)fs->admit_held_units, (unsigned long long)fs->admit_held_aligned, (int)stale_reach,
                 (unsigned long long)fs->admit_runs, (unsigned long long)fs->admit_frag, (unsigned long long)fs->admit_xdrops);
             for (uint32_t k = 0; k < nd; k++) {
                 stm_btree_engine_claim c = fs_admit_eng_eff(fs, ents[k]);
@@ -2753,8 +2770,26 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
 static void fs_admit_reset(stm_fs *fs)
 {
     uint64_t avail_n = 0, avail_g = 0, avail_h = 0, runs = 0;
+    uint64_t held = 0, aligned = 0;
     stm_sync_store_sizes sizes;
     stm_status s = stm_sync_meta_avail(fs->sync, &avail_n, &avail_g, &avail_h);
+    if (s == STM_OK) s = stm_sync_meta_held_units(fs->sync, &held, &aligned);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    /* The floored commit just made left the reserve it stood for: the
+     * floor held its credited part, and its frees and unwritten store
+     * charges the rest. */
+    if (s == STM_OK && fs->check_res_armed &&
+        (avail_n < fs->check_res_n || avail_g < fs->check_res_g)) {
+        fprintf(stderr, "STRATUM-FS TESTING: after a floored commit %llu "
+                "nodes / %llu groups are available, below the reserve "
+                "%llu / %llu it kept\n",
+                (unsigned long long)avail_n, (unsigned long long)avail_g,
+                (unsigned long long)fs->check_res_n,
+                (unsigned long long)fs->check_res_g);
+        abort();
+    }
+    fs->check_res_armed = false;
+#endif
     if (s == STM_OK) s = stm_sync_meta_store_sizes(fs->sync, &sizes);
     if (s == STM_OK) s = stm_sync_meta_free_runs(fs->sync, &runs);
 
@@ -2799,6 +2834,8 @@ static void fs_admit_reset(stm_fs *fs)
         fs->admit_avail_n = avail_n;
         fs->admit_avail_g = avail_g;
         fs->admit_avail_h = avail_h;
+        fs->admit_held_units   = held;
+        fs->admit_held_aligned = aligned;
         fs->admit_sizes   = sizes;
         fs->admit_runs    = runs;
         memset(&fs->admit_growth, 0, sizeof fs->admit_growth);
@@ -2817,12 +2854,12 @@ static void fs_admit_reset(stm_fs *fs)
 }
 
 /* The deletes' reserve the next commit keeps, when it is a growing one. */
-static void fs_meta_reserve(stm_fs *fs, uint64_t *out_nodes,
+static void fs_meta_reserve(stm_fs *fs, bool credit, uint64_t *out_nodes,
                             uint64_t *out_groups)
 {
     pthread_mutex_lock(&fs->admit_mu);
     uint64_t units = fs_admit_units(fs, &fs->admit_growth, fs->admit_engines);
-    fs_admit_reserve(fs, units, out_nodes, out_groups);
+    fs_admit_reserve(fs, units, credit, out_nodes, out_groups);
     pthread_mutex_unlock(&fs->admit_mu);
 }
 
@@ -2957,13 +2994,17 @@ static void fs_admit_check_stores(stm_fs *fs)
 static stm_status fs_sync_commit(stm_fs *fs)
 {
     uint64_t nodes = 0, groups = 0;
-    if (atomic_load_explicit(&fs->meta_growing, memory_order_acquire))
-        fs_meta_reserve(fs, &nodes, &groups);
+    bool floored = atomic_load_explicit(&fs->meta_growing,
+                                        memory_order_acquire);
+    if (floored) fs_meta_reserve(fs, true, &nodes, &groups);
     if (getenv("ADMITDBG")) fprintf(stderr, "ADMITDBG commit ep=%llu growing=%d nodes=%llu groups=%llu\n", (unsigned long long)fs->admit_epoch, (int)atomic_load(&fs->meta_growing), (unsigned long long)nodes, (unsigned long long)groups); /* ADMITDBG */
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (nodes != 0 || groups != 0)
+    uint64_t full_n = 0, full_g = 0;
+    if (floored) {
         atomic_fetch_add_explicit(&fs->floored_commits, 1u,
                                   memory_order_relaxed);
+        fs_meta_reserve(fs, false, &full_n, &full_g);
+    }
     fs_admit_check(fs, false);
 #endif
     stm_status s = stm_sync_commit_floored(fs->sync, nodes, groups);
@@ -2971,6 +3012,9 @@ static stm_status fs_sync_commit(stm_fs *fs)
 #ifdef STRATUM_BUILD_TESTING_HOOKS
         fs_admit_check(fs, true);
         fs_admit_check_stores(fs);
+        fs->check_res_armed = floored;
+        fs->check_res_n     = full_n;
+        fs->check_res_g     = full_g;
 #endif
         fs_admit_reset(fs);
     }

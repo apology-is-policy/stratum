@@ -14595,6 +14595,21 @@ stm_status stm_sync_meta_avail(stm_sync *s, uint64_t *out_nodes,
     return rc;
 }
 
+stm_status stm_sync_meta_held_units(stm_sync *s, uint64_t *out_units,
+                                    uint64_t *out_aligned)
+{
+    if (!s || !out_units || !out_aligned) return STM_EINVAL;
+    *out_units = *out_aligned = 0;
+    stm_pool_lock_shared(s->pool);
+    pthread_mutex_lock(&s->lock);
+    if (s->allocs[0])
+        stm_bootstrap_held_units(stm_alloc_bootstrap(s->allocs[0]),
+                                 out_units, out_aligned);
+    pthread_mutex_unlock(&s->lock);
+    stm_pool_unlock_shared(s->pool);
+    return STM_OK;
+}
+
 stm_status stm_sync_meta_free_runs(stm_sync *s, uint64_t *out_runs)
 {
     if (!s || !out_runs) return STM_EINVAL;

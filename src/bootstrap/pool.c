@@ -181,6 +181,14 @@ struct stm_bootstrap {
     uint64_t   avail_partial;       /* groups with a clear bit, not whole */
     uint64_t   floor_nodes;         /* stm_bootstrap_commit_set_floor */
     uint64_t   floor_groups;
+    /* The units (eight-node runs) finalized commit windows reserved since
+     * open and still held, by first node: store copies, each freed by the
+     * commit that next rewrites its store (stm_bootstrap_held_units); and
+     * those the open window reserved, which join them at its finalize and
+     * are dropped at its cancel. An entry that cannot be recorded empties
+     * both; a unit reserved outside a window is in neither. */
+    uint64_t  *held_units, *win_units;
+    size_t     held_n, held_cap, win_n, win_cap;
 };
 
 /* ========================================================================= */
@@ -736,7 +744,47 @@ void stm_bootstrap_close(stm_bootstrap *a)
     free(a->staged_region);      /* CF-4 B: defensive -- an abandoned window */
     free(a->bitmap);
     free(a->avail);
+    free(a->held_units);
+    free(a->win_units);
     free(a);
+}
+
+static bool units_push(uint64_t **v, size_t *n, size_t *cap, uint64_t first)
+{
+    if (*n == *cap) {
+        size_t c = *cap ? *cap * 2u : 16u;
+        uint64_t *nv = realloc(*v, c * sizeof *nv);
+        if (!nv) return false;
+        *v = nv;
+        *cap = c;
+    }
+    (*v)[(*n)++] = first;
+    return true;
+}
+
+static bool units_drop(uint64_t *v, size_t *n, uint64_t first)
+{
+    for (size_t i = 0; i < *n; i++) {
+        if (v[i] == first) {
+            v[i] = v[--*n];
+            return true;
+        }
+    }
+    return false;
+}
+
+/* An entry that cannot be recorded empties both lists: a unit they hold
+ * may then be freed unseen, which empty lists cannot over-count. */
+static void held_add(stm_bootstrap *a, uint64_t first)
+{
+    if (!units_push(&a->win_units, &a->win_n, &a->win_cap, first))
+        a->held_n = a->win_n = 0;
+}
+
+static void held_drop(stm_bootstrap *a, uint64_t first)
+{
+    if (!units_drop(a->win_units, &a->win_n, first))
+        (void)units_drop(a->held_units, &a->held_n, first);
 }
 
 /* ========================================================================= */
@@ -1234,6 +1282,7 @@ stm_status stm_bootstrap_reserve(stm_bootstrap *a, uint32_t nblocks,
         stm_status ws = reserve_in_window(a, start, nnodes, &first_node);
         if (ws != STM_OK) return ws;
         avail_take(a, first_node, nnodes);
+        if (nnodes == 8u) held_add(a, first_node);
     } else {
         if (!find_free_run(a, start, nnodes, &first_node) &&
             !bootstrap_reuse_settled(a, start, nnodes, &first_node))
@@ -1246,6 +1295,11 @@ stm_status stm_bootstrap_reserve(stm_bootstrap *a, uint32_t nblocks,
     a->rove_next_node = (first_node + nnodes) % a->total_nodes;
     *out_paddr = node_to_paddr(a, first_node);
     return STM_OK;
+}
+
+static void free_note_unit(stm_bootstrap *a, uint64_t first, uint64_t nnodes)
+{
+    if (nnodes == 8u) held_drop(a, first);
 }
 
 stm_status stm_bootstrap_free(stm_bootstrap *a, uint64_t paddr, uint32_t nblocks,
@@ -1294,6 +1348,7 @@ stm_status stm_bootstrap_free(stm_bootstrap *a, uint64_t paddr, uint32_t nblocks
             /* Exact match: retry semantics. */
             if (free_gen > e->free_gen) e->free_gen = free_gen;
             e->free_epoch = stm_ebr_current_epoch();
+            free_note_unit(a, first_node, nnodes);
             return STM_OK;
         }
         if (first_node < e_first + e_nnodes && e_first < first_node + nnodes) {
@@ -1311,6 +1366,7 @@ stm_status stm_bootstrap_free(stm_bootstrap *a, uint64_t paddr, uint32_t nblocks
     a->pending_head = ent;
     a->pending_count++;
     a->pending_nodes += nnodes;
+    free_note_unit(a, first_node, nnodes);
     return STM_OK;
 }
 
@@ -1572,16 +1628,40 @@ void stm_bootstrap_commit_defer_finalize(stm_bootstrap *a)
     a->defer_recorded = false;
     a->defer_gen      = 0;
     avail_end(a);
+    for (size_t i = 0; i < a->win_n; i++) {
+        if (!units_push(&a->held_units, &a->held_n, &a->held_cap,
+                        a->win_units[i])) {
+            a->held_n = 0;
+            break;
+        }
+    }
+    a->win_n = 0;
 }
 
 void stm_bootstrap_commit_defer_cancel(stm_bootstrap *a)
 {
     if (!a) return;
+    /* A cancelled window's units may stay reserved unreferenced; the
+     * held ones stay the stores' copies or were freed (their frees left
+     * the list). */
+    a->win_n = 0;
     bootstrap_cow_drop(a);
     a->defer_armed    = false;
     a->defer_recorded = false;
     a->defer_gen      = 0;
     avail_end(a);
+}
+
+void stm_bootstrap_held_units(const stm_bootstrap *a, uint64_t *out_units,
+                              uint64_t *out_aligned)
+{
+    uint64_t n = 0, al = 0;
+    for (size_t i = 0; a && i < a->held_n; i++) {
+        n++;
+        if (a->held_units[i] % 8u == 0u) al++;
+    }
+    *out_units   = n;
+    *out_aligned = al;
 }
 
 /* ========================================================================= */
