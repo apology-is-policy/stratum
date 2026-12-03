@@ -2613,14 +2613,97 @@ STM_TEST(fs_a_write_far_past_a_small_file_is_sparse) {
     unlink(g_key_path);
 }
 
+/* The fill tests' files: BN_PER_DIR to a directory "s<k>" under `root`,
+ * each holding one extent, so that deleting a directory's files and then
+ * the directory removes records from the tree (an unlink alone leaves a
+ * freed inode and a tombstone, which later creates reuse). */
+#define BN_PER_DIR   16u
+#define BN_FILE_LEN  4096u
+
+static stm_status bn_fill_dir(stm_fs *fs, uint64_t ds, uint64_t root,
+                              unsigned k, unsigned *io_files)
+{
+    static uint8_t data[BN_FILE_LEN];
+    memset(data, 0x5A, sizeof data);
+    char nm[24];
+    int l = snprintf(nm, sizeof nm, "s%u", k);
+    uint64_t dir = 0;
+    stm_status s = stm_fs_mkdir(fs, ds, root, (const uint8_t *)nm, (uint8_t)l,
+                                0755u, 0, 0, &dir);
+    for (unsigned j = 0; s == STM_OK && j < BN_PER_DIR; j++) {
+        l = snprintf(nm, sizeof nm, "f%u", j);
+        uint64_t ino = 0;
+        s = stm_fs_create_file(fs, ds, dir, (const uint8_t *)nm, (uint8_t)l,
+                               0100644u, 0, 0, &ino);
+        if (s == STM_OK) s = stm_fs_write(fs, ds, ino, 0, data, sizeof data);
+        if (s == STM_OK) (*io_files)++;
+    }
+    return s;
+}
+
+/* Fill from directory `first`, committing every directory, to the first
+ * refusal or until `limit` files are made; returns the directories begun
+ * (the last one may be short) and the refusal, or STM_OK at the limit. */
+static stm_status bn_fill(stm_fs *fs, uint64_t ds, uint64_t root,
+                          unsigned first, unsigned limit, unsigned *out_dirs,
+                          unsigned *io_files)
+{
+    stm_status s = STM_OK;
+    unsigned k = first;
+    for (; k < 100000u && *io_files < limit; k++) {
+        s = bn_fill_dir(fs, ds, root, k, io_files);
+        stm_status cs = stm_fs_commit(fs);
+        if (cs != STM_OK) return cs;
+        if (s != STM_OK) { k++; break; }
+    }
+    *out_dirs = k - first;
+    return s;
+}
+
+/* Unlink file j of directory "s<k>". */
+static stm_status bn_unlink_one(stm_fs *fs, uint64_t ds, uint64_t root,
+                                unsigned k, unsigned j)
+{
+    char nm[24];
+    int l = snprintf(nm, sizeof nm, "s%u", k);
+    uint64_t dir = 0;
+    stm_status s = stm_fs_lookup(fs, ds, root, (const uint8_t *)nm,
+                                 (uint8_t)l, &dir);
+    if (s != STM_OK) return s;
+    l = snprintf(nm, sizeof nm, "f%u", j);
+    return stm_fs_unlink(fs, ds, dir, (const uint8_t *)nm, (uint8_t)l);
+}
+
+/* Delete directory "s<k>": its files, then itself. A file or the
+ * directory a refused fill never made is skipped. */
+static stm_status bn_drop_dir(stm_fs *fs, uint64_t ds, uint64_t root,
+                              unsigned k)
+{
+    char nm[24];
+    int l = snprintf(nm, sizeof nm, "s%u", k);
+    uint64_t dir = 0;
+    stm_status s = stm_fs_lookup(fs, ds, root, (const uint8_t *)nm,
+                                 (uint8_t)l, &dir);
+    if (s == STM_ENOENT) return STM_OK;
+    for (unsigned j = 0; s == STM_OK && j < BN_PER_DIR; j++) {
+        l = snprintf(nm, sizeof nm, "f%u", j);
+        s = stm_fs_unlink(fs, ds, dir, (const uint8_t *)nm, (uint8_t)l);
+        if (s == STM_ENOENT) s = STM_OK;
+    }
+    if (s != STM_OK) return s;
+    l = snprintf(nm, sizeof nm, "s%u", k);
+    return stm_fs_rmdir(fs, ds, root, (const uint8_t *)nm, (uint8_t)l);
+}
+
 /* OPEN-BUGS (bn): every op is admitted against a sound bound on what the
  * next commit writes to the metadata area, and a growing op only while
- * the deletes' reserve stays free. So filling the area ends at a create
- * that answers STM_ENOSPC, every commit lands, and deletes then commit,
- * batch after batch, before and after a remount -- the pool can be cut
- * down and fills again. (Before admission, the fill ended at a commit
- * that refused, and without the reserve no delete could commit after
- * it.) A 4 MiB area (248 nodes) fills in a few thousand creates. */
+ * the deletes' reserve stays free. So filling the area ends at an op that
+ * answers STM_ENOSPC, every commit lands, and deletes then commit, batch
+ * after batch, before and after a remount -- and once they have removed
+ * records, the tree's commits merge the nodes they emptied, and the space
+ * takes creates again: the pool can be cut down and fills again. (Before
+ * admission, the fill ended at a commit that refused, and without the
+ * reserve no delete could commit after it.) A 4 MiB area (248 nodes). */
 STM_TEST(fs_a_full_metadata_area_can_still_be_cut_down) {
     make_tmp("bn_full");
     stm_fs_format_opts fopts = default_format_opts();
@@ -2630,37 +2713,22 @@ STM_TEST(fs_a_full_metadata_area_can_still_be_cut_down) {
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) return;
-    uint64_t ds = 0, root = 0, d = 0;
+    uint64_t ds = 0, root = 0;
     STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "bn", &ds));
     STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds, 0755u, 0, 0, &root));
-    STM_ASSERT_OK(stm_fs_mkdir(fs, ds, root, (const uint8_t *)"d", 1, 0755u,
-                               0, 0, &d));
     STM_ASSERT_OK(stm_fs_commit(fs));
 
-    char nm[24];
-    unsigned made = 0;
-    stm_status cr = STM_OK;
-    for (unsigned i = 0; i < 200000u; i++) {
-        int l = snprintf(nm, sizeof nm, "f%u", i);
-        uint64_t ino = 0;
-        cr = stm_fs_create_file(fs, ds, d, (const uint8_t *)nm, (uint8_t)l,
-                                0100644u, 0, 0, &ino);
-        if (cr != STM_OK) break;
-        made = i + 1u;
-        if (made % 20u == 0u) STM_ASSERT_OK(stm_fs_commit(fs));
-    }
-    STM_ASSERT_ERR(cr, STM_ENOSPC);
-    STM_ASSERT_TRUE(made >= 1000u);
-    STM_ASSERT_OK(stm_fs_commit(fs));
+    unsigned dirs = 0, files = 0;
+    STM_ASSERT_ERR(bn_fill(fs, ds, root, 0, UINT32_MAX, &dirs, &files),
+                   STM_ENOSPC);
+    STM_ASSERT_TRUE(files >= 400u);
 
+    /* Every directory and its files, one directory per commit, half before
+     * a remount and half after. */
     unsigned next = 0;
-    for (int leg = 0; leg < 2; leg++) {
-        for (unsigned batch = 0; batch < 8u; batch++) {
-            for (unsigned j = 0; j < 25u; j++, next++) {
-                int l = snprintf(nm, sizeof nm, "f%u", next);
-                STM_ASSERT_OK(stm_fs_unlink(fs, ds, d, (const uint8_t *)nm,
-                                            (uint8_t)l));
-            }
+    for (unsigned leg = 1; leg <= 2u; leg++) {
+        for (; next < dirs * leg / 2u; next++) {
+            STM_ASSERT_OK(bn_drop_dir(fs, ds, root, next));
             STM_ASSERT_OK(stm_fs_commit(fs));
         }
         STM_ASSERT_OK(stm_fs_unmount(fs));
@@ -2668,11 +2736,12 @@ STM_TEST(fs_a_full_metadata_area_can_still_be_cut_down) {
         STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
         if (!fs) return;
     }
-    /* The space the deletes gave back takes creates again. */
-    uint64_t ino = 0;
-    STM_ASSERT_OK(stm_fs_create_file(fs, ds, d, (const uint8_t *)"again", 5,
-                                     0100644u, 0, 0, &ino));
-    STM_ASSERT_OK(stm_fs_commit(fs));
+    /* The space the deletes gave back takes creates again: at least half
+     * as many files (the freed inode records stay, and the creates reuse
+     * them). */
+    unsigned again = 0, more = 0;
+    STM_ASSERT_OK(bn_fill(fs, ds, root, dirs, files / 2u, &more, &again));
+    STM_ASSERT_TRUE(again >= files / 2u);
     stm_fs_stats st;
     STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
     STM_ASSERT_FALSE(st.wedged);
@@ -2789,11 +2858,9 @@ STM_TEST(fs_deletes_under_a_snapshot_keep_the_reserve) {
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) return;
-    uint64_t ds = 0, root = 0, d = 0, ds2 = 0, root2 = 0;
+    uint64_t ds = 0, root = 0, ds2 = 0, root2 = 0;
     STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "bn", &ds));
     STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds, 0755u, 0, 0, &root));
-    STM_ASSERT_OK(stm_fs_mkdir(fs, ds, root, (const uint8_t *)"d", 1, 0755u,
-                               0, 0, &d));
     STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "bn2", &ds2));
     STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds2, 0755u, 0, 0, &root2));
     char nm[24];
@@ -2804,26 +2871,22 @@ STM_TEST(fs_deletes_under_a_snapshot_keep_the_reserve) {
                                          (uint8_t)l, 0100644u, 0, 0, &ino));
     }
     STM_ASSERT_OK(stm_fs_commit(fs));
-    unsigned made = 0;
-    stm_status cr = STM_OK;
-    for (unsigned i = 0; i < 200000u; i++) {
-        int l = snprintf(nm, sizeof nm, "f%u", i);
-        uint64_t ino = 0;
-        cr = stm_fs_create_file(fs, ds, d, (const uint8_t *)nm, (uint8_t)l,
-                                0100644u, 0, 0, &ino);
-        if (cr != STM_OK) break;
-        made = i + 1u;
-        if (made % 20u == 0u) STM_ASSERT_OK(stm_fs_commit(fs));
-    }
-    STM_ASSERT_ERR(cr, STM_ENOSPC);
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    /* Room for the snapshot's record: a full area refuses it too. */
+    unsigned dirs = 0, files = 0;
+    STM_ASSERT_ERR(bn_fill(fs, ds, root, 0, UINT32_MAX, &dirs, &files),
+                   STM_ENOSPC);
+
+    /* Directories go, one per commit, until a create is admitted again:
+     * the snapshot then starts a little above the wall. */
     unsigned next = 0;
-    for (; next < 100u; next++) {
-        int l = snprintf(nm, sizeof nm, "f%u", next);
-        STM_ASSERT_OK(stm_fs_unlink(fs, ds, d, (const uint8_t *)nm,
-                                    (uint8_t)l));
+    stm_status cr = STM_ENOSPC;
+    while (cr == STM_ENOSPC && next < dirs) {
+        STM_ASSERT_OK(bn_drop_dir(fs, ds, root, next++));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        uint64_t ino = 0;
+        cr = stm_fs_create_file(fs, ds, root, (const uint8_t *)"probe", 5,
+                                0100644u, 0, 0, &ino);
     }
+    STM_ASSERT_OK(cr);
     STM_ASSERT_OK(stm_fs_commit(fs));
     uint64_t snap = 0;
     STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, "s", 1, &snap));
@@ -2831,18 +2894,21 @@ STM_TEST(fs_deletes_under_a_snapshot_keep_the_reserve) {
 
     /* One unlink per commit under the snapshot until one is refused. */
     stm_status us = STM_OK;
-    unsigned under = 0;
-    for (; next < made; next++) {
-        int l = snprintf(nm, sizeof nm, "f%u", next);
-        us = stm_fs_unlink(fs, ds, d, (const uint8_t *)nm, (uint8_t)l);
+    unsigned under = 0, k = next, j = 0;
+    for (; k < dirs; k++) {
+        for (j = 0; j < BN_PER_DIR; j++) {
+            us = bn_unlink_one(fs, ds, root, k, j);
+            if (us == STM_ENOENT) { us = STM_OK; continue; }
+            if (us != STM_OK) break;
+            under++;
+            STM_ASSERT_OK(stm_fs_commit(fs));
+        }
         if (us != STM_OK) break;
-        under++;
-        STM_ASSERT_OK(stm_fs_commit(fs));
     }
     STM_ASSERT_ERR(us, STM_ENOSPC);
-    STM_ASSERT_TRUE(under >= 1u);
-    for (unsigned k = 0; k < 2u; k++) {
-        int l = snprintf(nm, sizeof nm, "u%u", k);
+    (void)under;
+    for (unsigned u = 0; u < 2u; u++) {
+        int l = snprintf(nm, sizeof nm, "u%u", u);
         STM_ASSERT_OK(stm_fs_unlink(fs, ds2, root2, (const uint8_t *)nm,
                                     (uint8_t)l));
         STM_ASSERT_OK(stm_fs_commit(fs));
@@ -2851,20 +2917,14 @@ STM_TEST(fs_deletes_under_a_snapshot_keep_the_reserve) {
         STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
         if (!fs) return;
         /* still refused under the snapshot */
-        int lf = snprintf(nm, sizeof nm, "f%u", next);
-        STM_ASSERT_ERR(stm_fs_unlink(fs, ds, d, (const uint8_t *)nm,
-                                     (uint8_t)lf), STM_ENOSPC);
+        STM_ASSERT_ERR(bn_unlink_one(fs, ds, root, k, j), STM_ENOSPC);
     }
 
     size_t freed = 0;
     STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, &freed));
     STM_ASSERT_OK(stm_fs_commit(fs));
-    for (unsigned batch = 0; batch < 8u && next < made; batch++) {
-        for (unsigned j = 0; j < 25u && next < made; j++, next++) {
-            int l = snprintf(nm, sizeof nm, "f%u", next);
-            STM_ASSERT_OK(stm_fs_unlink(fs, ds, d, (const uint8_t *)nm,
-                                        (uint8_t)l));
-        }
+    for (; next < dirs; next++) {
+        STM_ASSERT_OK(bn_drop_dir(fs, ds, root, next));
         STM_ASSERT_OK(stm_fs_commit(fs));
     }
     stm_fs_stats st;

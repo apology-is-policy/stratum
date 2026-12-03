@@ -14579,16 +14579,17 @@ size_t stm_sync_dek_count(const stm_sync *s)
 /* ------------------------------------------------------------------ */
 
 stm_status stm_sync_meta_avail(stm_sync *s, uint64_t *out_nodes,
-                               uint64_t *out_groups)
+                               uint64_t *out_groups, uint64_t *out_holes)
 {
-    if (!s || !out_nodes || !out_groups) return STM_EINVAL;
-    *out_nodes = *out_groups = 0;
+    if (!s || !out_nodes || !out_groups || !out_holes) return STM_EINVAL;
+    *out_nodes = *out_groups = *out_holes = 0;
     stm_status rc = STM_OK;
     stm_pool_lock_shared(s->pool);
     pthread_mutex_lock(&s->lock);
     if (s->allocs[0])
         rc = stm_bootstrap_avail(stm_alloc_bootstrap(s->allocs[0]),
-                                 s->current_gen, out_nodes, out_groups);
+                                 s->current_gen, out_nodes, out_groups,
+                                 out_holes);
     pthread_mutex_unlock(&s->lock);
     stm_pool_unlock_shared(s->pool);
     return rc;

@@ -932,6 +932,31 @@ static bool bootstrap_reuse_settled(stm_bootstrap *a, uint64_t start,
     }
 }
 
+/* Reuse every settled PENDING entry, waiting for pinned readers as
+ * bootstrap_reuse_settled does and then reusing their nodes anyway. */
+static void bootstrap_reclaim_all_settled(stm_bootstrap *a)
+{
+    uint64_t deadline = 0, nap = BOOT_REUSE_NAP_MIN_NS;
+    for (;;) {
+        for (int i = 0; i < 3; i++) (void)stm_ebr_try_advance();
+        uint64_t gated = 0;
+        (void)bootstrap_reclaim_settled(a, false, &gated);
+        if (gated == 0) return;
+        uint64_t now = 0;
+        bool timed = boot_now_ns(&now);
+        if (timed && deadline == 0) deadline = now + BOOT_REUSE_WAIT_NS;
+        if (!timed || now >= deadline) {
+            (void)bootstrap_reclaim_settled(a, true, &gated);
+            return;
+        }
+        uint64_t left = deadline - now;
+        uint64_t ns   = nap < left ? nap : left;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = (long)ns };
+        (void)nanosleep(&ts, NULL);
+        nap = nap * 2u < BOOT_REUSE_NAP_MAX_NS ? nap * 2u : BOOT_REUSE_NAP_MAX_NS;
+    }
+}
+
 /* The bits of group g that name nodes: all eight but in a short last group. */
 static uint8_t group_mask(const stm_bootstrap *a, size_t g)
 {
@@ -983,8 +1008,11 @@ static void avail_build(stm_bootstrap *a, uint64_t reuse_below)
     avail_count_partial(a);
 }
 
-/* One node, placed so that it breaks no whole group while a group already
- * in use has a clear bit: such a group first, then any clear bit. */
+/* One node, placed so that it breaks no whole group while a group not
+ * whole has a clear node: such a group first; else a whole group whose
+ * eight nodes are clear in the bitmap, so that its other seven take the
+ * next seven singles. False when every whole group left still holds
+ * PENDING nodes: the caller reuses them before it breaks one. */
 static bool pick_single(const stm_bootstrap *a, uint64_t start_node,
                         uint64_t *out_node)
 {
@@ -1015,9 +1043,8 @@ static bool pick_single(const stm_bootstrap *a, uint64_t start_node,
     }
     for (size_t k = 0; k < nb; k++) {
         size_t g = (g0 + k) % nb;
-        uint8_t clear = (uint8_t)(~a->bitmap[g] & group_mask(a, g));
-        if (clear) {
-            *out_node = (uint64_t)g * 8u + (uint64_t)__builtin_ctz(clear);
+        if (group_whole(a, g) && a->bitmap[g] == 0u) {
+            *out_node = (uint64_t)g * 8u;
             return true;
         }
     }
@@ -1065,6 +1092,43 @@ static bool pick_group(const stm_bootstrap *a, uint64_t start_node,
         }
     }
     return false;
+}
+
+/* Whether a whole group of the view still holds a PENDING node. */
+static bool whole_group_held(const stm_bootstrap *a)
+{
+    for (size_t g = 0; g < a->bitmap_bytes; g++)
+        if (group_whole(a, g) && a->bitmap[g] != 0u) return true;
+    return false;
+}
+
+/* Clear nodes of the groups not whole: the singles a commit places before
+ * it breaks a whole group (pick_single). */
+static uint64_t avail_holes(const stm_bootstrap *a)
+{
+    uint64_t h = 0;
+    for (size_t g = 0; g < a->bitmap_bytes; g++)
+        if (!group_whole(a, g))
+            h += (uint64_t)__builtin_popcount(
+                (unsigned)(~a->bitmap[g] & group_mask(a, g)));
+    return h;
+}
+
+/* A placement that keeps the view's count: a single breaks a whole group
+ * only for the eight singles it then serves, and a unit takes eight clear
+ * nodes of groups not whole or one whole group -- a run of clear nodes
+ * only once no whole group is left, as it could break two. */
+static bool pick_placed(const stm_bootstrap *a, uint64_t start,
+                        uint64_t nnodes, uint64_t *out_first)
+{
+    if (nnodes == 1u)
+        return pick_single(a, start, out_first);
+    if (nnodes == 8u)
+        return pick_split_run(a, start, out_first) ||
+               pick_group(a, start, out_first) ||
+               (a->avail_groups == 0u &&
+                find_free_run(a, start, nnodes, out_first));
+    return find_free_run(a, start, nnodes, out_first);
 }
 
 /* Whole groups a run of nnodes from `first` would break, or UINT64_MAX when
@@ -1116,25 +1180,21 @@ static stm_status reserve_in_window(stm_bootstrap *a, uint64_t start,
         a->avail_groups < a->floor_groups)
         return STM_ENOSPC;
     uint64_t first = 0;
-    bool ok;
-    if (nnodes == 1u)
-        ok = pick_single(a, start, &first);
-    else if (nnodes == 8u)
-        ok = pick_split_run(a, start, &first) ||
-             pick_group(a, start, &first) ||
-             find_free_run(a, start, nnodes, &first);
-    else
-        ok = find_free_run(a, start, nnodes, &first);
+    bool ok = pick_placed(a, start, nnodes, &first);
+    if (!ok && whole_group_held(a)) {
+        /* Each whole group left holds PENDING nodes, so breaking one would
+         * serve fewer singles than the eight admission counts on (or a run
+         * would break two): clear them first, as a full reserve does. */
+        bootstrap_reclaim_all_settled(a);
+        avail_count_partial(a);
+        ok = pick_placed(a, start, nnodes, &first);
+    }
     if (!ok) {
         bool reused = bootstrap_reuse_settled(a, start, nnodes, &first);
         avail_count_partial(a);         /* the reuse cleared bits */
         if (!reused)
             return STM_ENOSPC;
-        if (nnodes == 1u)
-            (void)pick_single(a, start, &first);
-        else if (nnodes == 8u)
-            (void)(pick_split_run(a, start, &first) ||
-                   pick_group(a, start, &first));
+        (void)pick_placed(a, start, nnodes, &first);
     }
     uint64_t broken = avail_cost_groups(a, first, nnodes);
     if (broken == UINT64_MAX) return STM_ECORRUPT;
@@ -1456,7 +1516,8 @@ void stm_bootstrap_commit_set_floor(stm_bootstrap *a, uint64_t nodes,
 }
 
 stm_status stm_bootstrap_avail(stm_bootstrap *a, uint64_t next_target_gen,
-                               uint64_t *out_nodes, uint64_t *out_groups)
+                               uint64_t *out_nodes, uint64_t *out_groups,
+                               uint64_t *out_holes)
 {
     if (!a || !out_nodes || !out_groups) return STM_EINVAL;
     if (!a->avail_live)
@@ -1464,6 +1525,7 @@ stm_status stm_bootstrap_avail(stm_bootstrap *a, uint64_t next_target_gen,
                                                             : a->reuse_below_gen);
     *out_nodes  = a->avail_nodes;
     *out_groups = a->avail_groups;
+    if (out_holes) *out_holes = avail_holes(a);
     return STM_OK;
 }
 

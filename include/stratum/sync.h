@@ -591,14 +591,14 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
 uint64_t stm_sync_pending_free_blocks(stm_sync *s);
 
 /*
- * Device 0's bootstrap, where every metadata tree reserves: the nodes and
- * whole eight-node groups a commit starting now would find available
- * (stm_bootstrap_avail). Takes the pool lock shared and s->lock, so it
- * waits out a running commit.
+ * Device 0's bootstrap, where every metadata tree reserves: the nodes,
+ * whole eight-node groups and clear nodes of groups not whole a commit
+ * starting now would find available (stm_bootstrap_avail). Takes the pool
+ * lock shared and s->lock, so it waits out a running commit.
  */
 STM_MUST_USE
 stm_status stm_sync_meta_avail(stm_sync *s, uint64_t *out_nodes,
-                               uint64_t *out_groups);
+                               uint64_t *out_groups, uint64_t *out_holes);
 
 /*
  * Free runs over every data device now (stm_alloc_free_runs). Until the

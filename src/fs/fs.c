@@ -410,7 +410,7 @@ struct stm_fs {
     pthread_mutex_t        admit_mu;
     uint64_t               admit_epoch;
     stm_status             admit_err;     /* the last epoch's failed read */
-    uint64_t               admit_avail_n, admit_avail_g;
+    uint64_t               admit_avail_n, admit_avail_g, admit_avail_h;
     stm_sync_store_sizes   admit_sizes;
     stm_sync_store_growth  admit_growth;
     uint64_t               admit_engines; /* sum of the entries' bounds */
@@ -724,9 +724,19 @@ static void fs_delete_min_claim(stm_btree_engine_claim *c)
     c->put_bytes = FS_DELETE_MIN_PUTS * FS_NS_PUT_BYTES;
 }
 
-static uint64_t fs_bytes_to_groups(uint64_t nodes)
+static uint64_t fs_nodes_to_groups(uint64_t nodes)
 {
     return nodes / 8u + (nodes % 8u != 0);
+}
+
+/* Whole groups a commit writing `nodes` single nodes and `units` units
+ * may break, with `holes` clear nodes in groups not whole at the epoch's
+ * start (stm_bootstrap_avail). */
+static uint64_t fs_commit_groups(uint64_t nodes, uint64_t units,
+                                 uint64_t holes)
+{
+    uint64_t past = nodes > holes ? nodes - holes : 0;
+    return fs_sat_add(units, fs_nodes_to_groups(past));
 }
 
 /* Of `frag` claimed pieces past a call's first, the most that can land:
@@ -778,7 +788,7 @@ static void fs_admit_reserve(const stm_fs *fs, uint64_t units,
     }
     uint64_t b = fs_sat_add(worst, fresh);
     *out_n = fs_sat_add(b, fs_sat_mul(units, 8u));
-    *out_g = fs_sat_add(units, fs_bytes_to_groups(b));
+    *out_g = fs_sat_add(units, fs_nodes_to_groups(b));
 }
 
 static bool fs_admit_fits(const stm_fs *fs, uint64_t engines, uint64_t units,
@@ -787,7 +797,10 @@ static bool fs_admit_fits(const stm_fs *fs, uint64_t engines, uint64_t units,
     uint64_t rn = 0, rg = 0;
     if (growing) fs_admit_reserve(fs, units, &rn, &rg);
     uint64_t need_n = fs_sat_add(engines, fs_sat_mul(units, 8u));
-    uint64_t need_g = fs_sat_add(units, fs_bytes_to_groups(engines));
+    /* The holes are the commit's alone: the reserve is held in whole
+     * groups (the commit's floor), as nothing says which holes the commit
+     * leaves. */
+    uint64_t need_g = fs_commit_groups(engines, units, fs->admit_avail_h);
     uint64_t have_n = fs->admit_avail_n > rn ? fs->admit_avail_n - rn : 0;
     uint64_t have_g = fs->admit_avail_g > rg ? fs->admit_avail_g - rg : 0;
     return need_n <= have_n && need_g <= have_g;
@@ -1059,9 +1072,9 @@ static stm_status fs_admit_claims_locked(stm_fs *fs, const fs_claim_ent *src,
         if (getenv("ADMITDBG")) { /* ADMITDBG */
             uint64_t rn = 0, rg = 0;
             if (growing) fs_admit_reserve(fs, units, &rn, &rg);
-            fprintf(stderr, "ADMITDBG refuse ep=%llu engines=%llu units=%llu growing=%d rn=%llu rg=%llu avail_n=%llu avail_g=%llu stale=%d runs=%llu frag=%llu xdrops=%llu\n",
+            fprintf(stderr, "ADMITDBG refuse ep=%llu engines=%llu units=%llu growing=%d rn=%llu rg=%llu avail_n=%llu avail_g=%llu avail_h=%llu stale=%d runs=%llu frag=%llu xdrops=%llu\n",
                 (unsigned long long)fs->admit_epoch, (unsigned long long)engines, (unsigned long long)units, (int)growing,
-                (unsigned long long)rn, (unsigned long long)rg, (unsigned long long)fs->admit_avail_n, (unsigned long long)fs->admit_avail_g, (int)stale_reach,
+                (unsigned long long)rn, (unsigned long long)rg, (unsigned long long)fs->admit_avail_n, (unsigned long long)fs->admit_avail_g, (unsigned long long)fs->admit_avail_h, (int)stale_reach,
                 (unsigned long long)fs->admit_runs, (unsigned long long)fs->admit_frag, (unsigned long long)fs->admit_xdrops);
             for (uint32_t k = 0; k < nd; k++) {
                 stm_btree_engine_claim c = fs_admit_eng_eff(fs, ents[k]);
@@ -2739,9 +2752,9 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
  * Caller excludes every span (fs->global EX or fs->txn WRLOCK). */
 static void fs_admit_reset(stm_fs *fs)
 {
-    uint64_t avail_n = 0, avail_g = 0, runs = 0;
+    uint64_t avail_n = 0, avail_g = 0, avail_h = 0, runs = 0;
     stm_sync_store_sizes sizes;
-    stm_status s = stm_sync_meta_avail(fs->sync, &avail_n, &avail_g);
+    stm_status s = stm_sync_meta_avail(fs->sync, &avail_n, &avail_g, &avail_h);
     if (s == STM_OK) s = stm_sync_meta_store_sizes(fs->sync, &sizes);
     if (s == STM_OK) s = stm_sync_meta_free_runs(fs->sync, &runs);
 
@@ -2785,6 +2798,7 @@ static void fs_admit_reset(stm_fs *fs)
         fs->admit_engines = engines;
         fs->admit_avail_n = avail_n;
         fs->admit_avail_g = avail_g;
+        fs->admit_avail_h = avail_h;
         fs->admit_sizes   = sizes;
         fs->admit_runs    = runs;
         memset(&fs->admit_growth, 0, sizeof fs->admit_growth);

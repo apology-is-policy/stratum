@@ -407,10 +407,18 @@ void stm_bootstrap_commit_set_floor(stm_bootstrap *a, uint64_t nodes,
  * below it, or below the last armed target if that is later). Outside a
  * window it rebuilds the view in place, so the caller excludes commits and
  * every other caller, as for stm_bootstrap_reserve.
+ *
+ * `out_holes` (may be NULL): the nodes clear in the bitmap in groups not
+ * whole. A commit's one-node reserves take these before they break a whole
+ * group, and each whole group one breaks then serves eight; an eight-node
+ * reserve takes eight such nodes or one whole group. So `s` one-node and
+ * `u` eight-node reserves break at most u + ceil(max(0, s - holes) / 8)
+ * whole groups.
  */
 STM_MUST_USE
 stm_status stm_bootstrap_avail(stm_bootstrap *a, uint64_t next_target_gen,
-                               uint64_t *out_nodes, uint64_t *out_groups);
+                               uint64_t *out_nodes, uint64_t *out_groups,
+                               uint64_t *out_holes);
 
 /* The data nodes of the area; fixed at create. */
 uint64_t stm_bootstrap_total_nodes(const stm_bootstrap *a);
