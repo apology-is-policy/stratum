@@ -119,6 +119,12 @@ void raw_claim_stores(stm_fs *fs, uint64_t pieces, uint64_t drops,
     STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
 }
 
+void raw_claim_dead_entries(stm_fs *fs, uint64_t n)
+{
+    stm_sync_store_growth g = { .engine_nodes = n };
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
+}
+
 stm_status raw_truncate(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t size,
                         bool *out_changed)
 {

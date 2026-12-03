@@ -1340,6 +1340,7 @@ STM_TEST(fs_a_mount_lets_go_of_a_list_entry_an_older_mount_swept) {
     STM_ASSERT_OK(stm_dataset_lookup(stm_sync_dataset_index(sync), 1, &de));
     uint64_t live_node = de.di_tree_root;
     bool should_free = false;
+    raw_claim_dead_entries(fs, 2u);
     STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(sidx, 1, free_node, &should_free));
     STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(sidx, 1, live_node, &should_free));
     size_t planted = 0;
@@ -1518,6 +1519,7 @@ STM_TEST(fs_a_mount_lets_go_of_a_list_entry_a_newer_view_captured) {
     stm_dataset_entry de;
     STM_ASSERT_OK(stm_dataset_lookup(stm_sync_dataset_index(sync), 1, &de));
     bool should_free = false;
+    raw_claim_dead_entries(fs, 1u);
     STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(sidx, 1, de.di_tree_root,
                                                                &should_free));
     STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(sidx, s1, &planted));

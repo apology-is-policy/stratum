@@ -392,8 +392,7 @@ static void *real_window_creator(void *arg)
 static void *real_window_committer(void *arg)
 {
     real_window_ctx *c = arg;
-    stm_sync *sync = stm_fs_sync(c->fs);
-    for (int i = 0; i < 200; i++) (void)stm_sync_commit(sync);
+    for (int i = 0; i < 200; i++) (void)stm_fs_commit(c->fs);
     return NULL;
 }
 
@@ -411,8 +410,8 @@ static void real_windows_run(uint64_t bound_ns, const char *tag,
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) return;
     real_window_ctx c = { .fs = fs };
-    STM_ASSERT_OK(stm_inode_alloc(stm_sync_inode_index(stm_fs_sync(fs)), 1,
-                                  (uint32_t)S_IFDIR | 0755u, 0, 0, &c.dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+                                  &c.dir));
     atomic_init(&c.stop, false);
     atomic_init(&c.ebusy, 0);
     atomic_init(&c.other, 0);
