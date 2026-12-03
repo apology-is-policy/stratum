@@ -70,11 +70,9 @@
  * out param. */
 static void p2b_alloc_root_dir(stm_fs *fs, uint64_t *out_root_ino)
 {
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync_for_test(fs));
-    STM_ASSERT_TRUE(iidx != NULL);
     uint32_t mode = (uint32_t)S_IFDIR | 0755u;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, /*ds=*/1, mode, /*uid=*/0, /*gid=*/0,
-                                       out_root_ino));
+    STM_ASSERT_OK(raw_inode_alloc(fs, /*ds=*/1, mode, /*uid=*/0, /*gid=*/0,
+                                  out_root_ino));
     STM_ASSERT(*out_root_ino != 0);
 }
 
@@ -2331,6 +2329,7 @@ STM_TEST(fs_p8_r77_p1_1_inode_set_rejects_oversize_si_data_len) {
 
     /* Sanity: with si_data_len at the cap (100), set succeeds. */
     iv.si_data_len = (uint8_t)STM_INODE_INLINE_MAX;
+    raw_claim(fs, 1, 1, 0);
     STM_ASSERT_OK(stm_inode_set(iidx, 1, link_ino, &iv));
 
     STM_ASSERT_OK(stm_fs_unmount(fs));
@@ -7688,6 +7687,7 @@ STM_TEST(fs_a_walk_that_meets_a_directory_twice_reports_damage) {
     struct stm_inode_value kv = {0};
     STM_ASSERT_OK(stm_fs_stat(fs, 1, k, &kv));
     stm_dirent_index *didx = stm_sync_dirent_index(stm_fs_sync_for_test(fs));
+    raw_claim(fs, 1, STM_DIRENT_PROBE_MAX, 0);
     STM_ASSERT_OK(stm_dirent_alloc(didx, 1, v, (const uint8_t *)"k", 1, k, stm_load_le64(kv.si_gen), STM_DT_DIR));
 
     STM_ASSERT_ERR(stm_fs_rename(fs, 1, root, (const uint8_t *)"x", 1, e, (const uint8_t *)"x", 1, 0), STM_ECORRUPT);
@@ -7774,10 +7774,8 @@ STM_TEST(fs_p11_r86_p2_1_dir_to_dir_exchange_unrelated_allowed) {
 /* Alloc a regular-file inode in dataset 1: a lock names a live inode. */
 static uint64_t p7d_alloc_file(stm_fs *fs)
 {
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync_for_test(fs));
-    STM_ASSERT_TRUE(iidx != NULL);
     uint64_t ino = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, /*ds=*/1, (uint32_t)S_IFREG | 0644u,
+    STM_ASSERT_OK(raw_inode_alloc(fs, /*ds=*/1, (uint32_t)S_IFREG | 0644u,
                                   /*uid=*/0, /*gid=*/0, &ino));
     return ino;
 }
