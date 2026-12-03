@@ -8049,6 +8049,129 @@ STM_TEST(engine_commit_bound_follows_the_height) {
     while (stm_ebr_try_advance() > 0) { }
 }
 
+/* An older pool's internal node may hold pivots and children up to the
+ * whole payload, past the carve the tree now splits at: its first splice
+ * splits it into halves of half the payload each, and those split again
+ * after fewer splices than a carved node's halves. Forged: a root over
+ * such nodes, each over full leaves, committed and opened again (the walk
+ * reads the shape, as a remount of an older pool does). One insert into
+ * each of the outer leaves under every node splits that leaf; a node's
+ * first splice splits it and the rest split each half again. The commit's
+ * internal splits stay within those the bound counts, and its nodes
+ * within the bound. */
+STM_TEST(engine_commit_bound_counts_the_splits_of_nodes_packed_past_the_carve) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+
+    enum { M = 20, EDGE = 15, VL = 1000, SLOT = 64 };
+    const uint64_t pe = 4u + 256u + STM_BTNODE_CHILD_BPTR_SIZE;
+    uint32_t np = (uint32_t)((ENG_PAYLOAD_CAP - STM_BTNODE_CHILD_BPTR_SIZE) / pe);
+    uint32_t nc = np + 1u;
+    STM_ASSERT_TRUE(nc > 2u * EDGE);
+    uint64_t eb = stm_btree_engine_leaf_bytes(256, VL);
+    uint32_t per_leaf = (uint32_t)(ENG_PAYLOAD_CAP / eb);
+    STM_ASSERT_TRUE(per_leaf + 1u < SLOT);
+    static uint8_t val[VL];
+    memset(val, 'v', sizeof val);
+    char key[256];
+
+    eng_node *root = eng_node_new_internal_sized(M - 1u, M);
+    STM_ASSERT(root != NULL);
+    size_t packed = 0;
+    for (uint32_t g = 0; g < M; g++) {
+        eng_node *n = eng_node_new_internal_sized(np, nc);
+        STM_ASSERT(n != NULL);
+        for (uint32_t j = 0; j < nc; j++) {
+            uint32_t base = (g * nc + j) * SLOT;
+            eng_node *l = eng_node_new_leaf();
+            STM_ASSERT(l != NULL);
+            for (uint32_t t = 1; t <= per_leaf; t++) {
+                bnd_key(key, base + t);
+                STM_ASSERT_OK(eng_leaf_put(l, key, 256, val, VL));
+            }
+            STM_ASSERT_TRUE(eng_leaf_payload_bytes(l) <= ENG_PAYLOAD_CAP);
+            STM_ASSERT_TRUE(eng_leaf_payload_bytes(l) + eb > ENG_PAYLOAD_CAP);
+            l->dirty = true;
+            if (j > 0u) {
+                bnd_key(key, base);
+                STM_ASSERT_OK(eng_internal_set_pivot(n, j - 1u, key, 256));
+            }
+            n->children[j] = (eng_child){ .mem = l, .is_leaf = true };
+        }
+        n->dirty = true;
+        packed = eng_internal_payload_bytes(n);
+        STM_ASSERT_TRUE(packed <= ENG_PAYLOAD_CAP);
+        STM_ASSERT_TRUE(packed > ENG_INTERNAL_PC_CAP);
+        if (g > 0u) {
+            bnd_key(key, g * nc * SLOT);
+            STM_ASSERT_OK(eng_internal_set_pivot(root, g - 1u, key, 256));
+        }
+        root->children[g] = (eng_child){ .mem = n, .is_leaf = false };
+    }
+    root->dirty = true;
+    eng->root = root;
+    atomic_store(&eng->mvcc_root, root);
+    uint64_t rp = 0;
+    uint8_t rc[32];
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 1, &rp, rc));
+
+    stm_btree_engine *e2 = NULL;
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                        rp, 1, rc, &e2));
+    stm_btree_engine_debt d;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &d));
+    STM_ASSERT_EQ(d.internal, (uint64_t)M + 1u);  /* the packed nodes stood */
+    STM_ASSERT_EQ(d.leaves, (uint64_t)M * nc);
+    STM_ASSERT_EQ(d.height, 3u);
+    STM_ASSERT_EQ(d.max_key, 256u);
+
+    stm_ebr_enter(me);
+    for (uint32_t g = 0; g < M; g++) {
+        for (uint32_t j = 0; j < nc; j++) {
+            if (j >= EDGE && j < nc - EDGE) continue;
+            bnd_key(key, (g * nc + j) * SLOT + SLOT - 1u);
+            STM_ASSERT_OK(stm_btree_engine_insert_concurrent(e2, me, key, 256,
+                                                             val, VL));
+        }
+    }
+    stm_ebr_exit(me);
+    STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &d));
+    stm_btree_engine_debt pred, w;
+    stm_btree_engine_debt_after(&d, NULL, &pred);
+    uint64_t bound = stm_btree_engine_commit_bound(&d, NULL);
+    size_t before = ms.n;
+    STM_ASSERT_OK(stm_btree_engine_commit(e2, 2, &rp, rc));
+    uint64_t wrote = (uint64_t)(ms.n - before);
+    STM_ASSERT_OK(stm_btree_engine_verify(e2));
+    STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &w));
+    uint64_t s_leaf = w.leaves - d.leaves;
+    uint64_t s_int = (w.internal - d.internal) - (w.height - d.height);
+    uint64_t s_pred = (pred.internal - d.internal) -
+                      (pred.height - d.height);
+    fprintf(stderr, "    %u nodes of %u pivots (%zu bytes, carve %u, "
+            "payload %u): %llu leaf splits, %llu internal splits, the "
+            "bound counts %llu; wrote %llu nodes, bound %llu\n",
+            (unsigned)M, np, packed, (unsigned)ENG_INTERNAL_PC_CAP,
+            (unsigned)ENG_PAYLOAD_CAP, (unsigned long long)s_leaf,
+            (unsigned long long)s_int, (unsigned long long)s_pred,
+            (unsigned long long)wrote, (unsigned long long)bound);
+    STM_ASSERT_EQ(s_leaf, (uint64_t)M * 2u * EDGE);
+    STM_ASSERT_TRUE(s_int >= 3u * (uint64_t)M);  /* each node, both halves */
+    STM_ASSERT_TRUE(s_int <= s_pred);
+    STM_ASSERT_TRUE(wrote <= bound);
+
+    stm_btree_engine_destroy(e2);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
 /* Merges. A tree emptied key by key, a tenth at a time, gives its nodes
  * back: each commit merges the under-full nodes it rewrites into siblings
  * and collapses a root left with one child, so the height falls and the

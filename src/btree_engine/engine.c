@@ -4472,8 +4472,11 @@ _Static_assert(ENG_PAYLOAD_CAP / 2u > ENG_MAX_ITEM_BYTES,
  *     splice is a split one level down; so no level splits more often
  *     than the leaves do, and the internal levels that can split are all
  *     but the root the commit ends with, h + G - 2 of them (the depth cap
- *     when h is unknown). Also, a product holds at most half the pivot
- *     budget plus one pivot, so it splits again only after f more
+ *     when h is unknown). Also, a node splits holding at most one splice
+ *     past the pivot budget, or past the whole payload for an older
+ *     pool's node packed before the carve, and the chooser balances the
+ *     halves to within one pivot: a product holds at most half the
+ *     payload plus one pivot, so it splits again only after f more
  *     splices of at most e bytes each; an original may split once first.
  *     Per level S_k <= A_k + S_(k-1)/f with sum A_k <= internal, which
  *     sums to S_int <= (internal * f + S_leaf) / (f - 1).
@@ -4530,8 +4533,9 @@ static void eng_commit_bound_parts(const stm_btree_engine_debt *d,
     uint64_t key  = d->max_key > STM_BTNODE_MSG_KEY_MAX ? d->max_key
                                                         : STM_BTNODE_MSG_KEY_MAX;
     uint64_t e    = 4u + key + STM_BTNODE_CHILD_BPTR_SIZE;
-    uint64_t half = ENG_INTERNAL_PC_CAP / 2u;
-    uint64_t f    = half > e ? (half - e) / e : 0u;
+    uint64_t prod = ENG_PAYLOAD_CAP / 2u + e;
+    uint64_t f    = ENG_INTERNAL_PC_CAP > prod
+                        ? (ENG_INTERNAL_PC_CAP - prod) / e : 0u;
     uint64_t s_int, grows;
     if (f >= 2u) {
         grows = floor_log2(sat_add(1u, s_leaf));
