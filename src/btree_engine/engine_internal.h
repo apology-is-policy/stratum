@@ -793,10 +793,12 @@ struct stm_btree_engine {
     /* Commit-bound debt (stm_btree_engine_debt). The shape fields
      * describe the durable tree at the last commit's end: seeded once
      * by a walk of its internal nodes, then moved by each finalize
-     * under commit_mu. The tot_* totals grow at every prepend, after
-     * its CAS; base_* are the totals the last finalized commit
-     * consumed. Atomics so an admitter reads them without the engine's
-     * locks. */
+     * under commit_mu. The mint_* totals grow at every prepend before
+     * its CAS, the tot_* totals after it; base_* are the tot_* totals
+     * the last finalized commit read before the head it consumed. So
+     * every delta tot_* counts by then is consumed, and mint_* - base_*
+     * counts every delta a commit can consume. Atomics so an admitter
+     * reads them without the engine's locks. */
     _Atomic(bool)         acct_seeded;
     _Atomic(uint64_t)     acct_internal;
     _Atomic(uint64_t)     acct_leaves;
@@ -804,6 +806,10 @@ struct stm_btree_engine {
     _Atomic(uint64_t)     acct_puts;
     _Atomic(uint64_t)     acct_put_bytes;
     _Atomic(uint64_t)     acct_max_key;
+    _Atomic(uint64_t)     acct_mint_put;
+    _Atomic(uint64_t)     acct_mint_put_bytes;
+    _Atomic(uint64_t)     acct_mint_del;
+    _Atomic(uint64_t)     acct_mint_spill;
     _Atomic(uint64_t)     acct_tot_put;
     _Atomic(uint64_t)     acct_tot_put_bytes;
     _Atomic(uint64_t)     acct_tot_del;

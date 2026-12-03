@@ -1120,13 +1120,12 @@ stm_status stm_dataset_index_store_bytes(stm_dataset_index *idx,
                                          uint64_t *out_bytes,
                                          uint64_t *out_entry_max);
 
-/* The ids of the present datasets, up to `cap`, each with whether its
- * engine is open; *out_n is how many there are (STM_ERANGE when more
- * than `cap`). */
+/* The ids of the present datasets, up to `cap`; *out_n is how many
+ * there are (STM_ERANGE when more than `cap`). */
 STM_MUST_USE
 stm_status stm_dataset_index_present_engines(stm_dataset_index *idx,
-                                             uint64_t *ids, bool *open,
-                                             size_t cap, size_t *out_n);
+                                             uint64_t *ids, size_t cap,
+                                             size_t *out_n);
 
 /*
  * ABORT every previously-flushed engine. Each pending engine commits

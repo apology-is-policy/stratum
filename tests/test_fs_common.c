@@ -95,6 +95,28 @@ void make_tmp(const char *tag)
     STM_ASSERT_OK(stm_keyfile_generate(g_key_path));
 }
 
+stm_status raw_inode_alloc(stm_fs *fs, uint64_t ds, uint32_t mode,
+                           uint32_t uid, uint32_t gid, uint64_t *out_ino)
+{
+    stm_status s = stm_fs_claim_raw_for_test(fs, ds, 1u, 0u, NULL);
+    if (s != STM_OK) return s;
+    return stm_inode_alloc(stm_sync_inode_index(stm_fs_sync(fs)), ds, mode,
+                           uid, gid, out_ino);
+}
+
+void raw_claim(stm_fs *fs, uint64_t ds, uint64_t puts, uint64_t dels)
+{
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, ds, puts, dels, NULL));
+}
+
+void raw_claim_stores(stm_fs *fs, uint64_t pieces, uint64_t drops,
+                      uint64_t snapshots)
+{
+    stm_sync_store_growth g = { .data_pieces = pieces, .data_drops = drops,
+                                .snapshots = snapshots };
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
+}
+
 stm_fs_format_opts default_format_opts(void)
 {
     return (stm_fs_format_opts){

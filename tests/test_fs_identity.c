@@ -154,7 +154,7 @@ STM_TEST(fs_create_drops_xattrs_a_reused_ino_still_holds) {
 
     for (int kind = 0; kind < 3; kind++) {
         uint64_t old = 0, got = 0;
-        STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFREG | 0644u,
+        STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFREG | 0644u,
                                          0, 0, &old));
         set_old_xattr(fs, old);
         STM_ASSERT_OK(stm_inode_free(iidx, 1, old));
@@ -292,7 +292,7 @@ static void reuse_drop_fail_leg(reuse_drop_kind kind)
     stm_dirent_index *didx = stm_sync_dirent_index(stm_fs_sync(fs));
     uint64_t old = 0, got = 0, ci = 0, cg = 0;
     uint8_t ct = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
                                   &old));
     STM_ASSERT_OK(stm_dirent_alloc(didx, 1, old, (const uint8_t *)"ghost", 5,
                                    dir, 0, STM_DT_DIR));
@@ -342,7 +342,7 @@ STM_TEST(fs_create_drops_dirent_records_a_reused_ino_still_holds) {
     for (int kind = 0; kind < 4; kind++) {
         uint64_t old = 0, got = 0, cino = 0, cgen = 0;
         uint8_t ctype = 0;
-        STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
+        STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u,
                                          0, 0, &old));
         STM_ASSERT_OK(stm_dirent_alloc(didx, 1, old,
                                           (const uint8_t *)"ghost", 5,
@@ -754,9 +754,8 @@ STM_TEST(fs_a_write_past_its_wedge_check_commits_nothing_after_the_wedge) {
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) return;
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, a = 0, b = 0, f = 0, got = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
                                      &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"a", 1,
                                         0644u, 0, 0, &a));
@@ -2153,7 +2152,7 @@ STM_TEST(fs_rollback_never_reissues_a_discarded_identity) {
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) return;
     uint64_t dir = 0, a = 0, b = 0, c = 0, d = 0;
-    STM_ASSERT_OK(stm_inode_alloc(stm_sync_inode_index(stm_fs_sync(fs)), 1,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1,
                                   (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"d", 1,
                                      0644u, 0, 0, &d));
@@ -2210,7 +2209,7 @@ STM_TEST(fs_if_gen_ops_act_only_on_their_incarnation) {
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) return;
     uint64_t dir = 0, x = 0;
-    STM_ASSERT_OK(stm_inode_alloc(stm_sync_inode_index(stm_fs_sync(fs)), 1,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1,
                                   (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"x", 1,
                                      0644u, 0, 0, &x));
@@ -2321,7 +2320,7 @@ STM_TEST(fs_lock_on_a_rolled_back_file_never_refuses_its_successor) {
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) return;
     uint64_t dir = 0, a = 0, b = 0, c = 0;
-    STM_ASSERT_OK(stm_inode_alloc(stm_sync_inode_index(stm_fs_sync(fs)), 1,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1,
                                   (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"a", 1,
                                      0644u, 0, 0, &a));
@@ -2360,7 +2359,7 @@ STM_TEST(fs_if_gen_reads_act_only_on_their_incarnation) {
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) return;
     uint64_t dir = 0, f = 0, l = 0;
-    STM_ASSERT_OK(stm_inode_alloc(stm_sync_inode_index(stm_fs_sync(fs)), 1,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1,
                                   (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"f", 1,
                                      0644u, 0, 0, &f));
@@ -2467,7 +2466,7 @@ STM_TEST(fs_if_gen_namespace_ops_act_only_on_their_incarnation) {
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) return;
     uint64_t dir = 0, d2 = 0, f = 0, w = 0, e = 0, i = 0;
-    STM_ASSERT_OK(stm_inode_alloc(stm_sync_inode_index(stm_fs_sync(fs)), 1,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1,
                                   (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     STM_ASSERT_OK(stm_fs_mkdir(fs, 1, dir, (const uint8_t *)"d2", 2, 0755u,
                                0, 0, &d2));
@@ -2973,7 +2972,7 @@ static void rollback_unseeded_leg(bool seed_first)
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) return;
     uint64_t dir = 0, keep = 0, x = 0, snap = 0;
-    STM_ASSERT_OK(stm_inode_alloc(stm_sync_inode_index(stm_fs_sync(fs)), 1,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1,
                                      (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"keep", 4,
                                         0644u, 0, 0, &keep));

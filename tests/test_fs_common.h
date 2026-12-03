@@ -48,6 +48,24 @@ stm_fs_mount_opts  rw_mount_opts(void);
 stm_fs *reuse_fs(const char *name, uint64_t *out_dir);
 void    reuse_fs_done(stm_fs *fs);
 
+/*
+ * raw_inode_alloc: stm_inode_alloc in dataset `ds` behind the fs, its one
+ * record admitted first (stm_fs_claim_raw_for_test) so the suite-wide
+ * admission check counts it.
+ */
+stm_status raw_inode_alloc(stm_fs *fs, uint64_t ds, uint32_t mode,
+                           uint32_t uid, uint32_t gid, uint64_t *out_ino);
+
+/*
+ * raw_claim / raw_claim_stores: admit what a test is about to write behind
+ * the fs -- `puts` records and `dels` deletes on dataset `ds`'s engine;
+ * data pieces, dropped records and snapshot entries in the stores --
+ * failing the test on a refusal.
+ */
+void raw_claim(stm_fs *fs, uint64_t ds, uint64_t puts, uint64_t dels);
+void raw_claim_stores(stm_fs *fs, uint64_t pieces, uint64_t drops,
+                      uint64_t snapshots);
+
 /* Test-only CDC params override: avg=8 KiB / min=2 KiB / max=32 KiB.
  * stm_cdc_make_params clamps min to avg/4. After round_chunk_boundaries
  * the per-chunk minimum is STM_UB_SIZE (4 KiB). 64 KiB / max=32 KiB

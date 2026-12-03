@@ -730,7 +730,8 @@ stm_status stm_btree_engine_stats_get(stm_btree_engine *eng,
 typedef struct {
     uint64_t internal;      /* internal nodes                              */
     uint64_t leaves;        /* leaf nodes                                  */
-    uint64_t msgs;          /* messages buffered in internal nodes         */
+    uint64_t msgs;          /* messages buffered in internal nodes (0 once */
+                            /* this handle has committed: commits drain)   */
     uint64_t msg_puts;      /*   of which inserts                          */
     uint64_t msg_put_bytes; /*   leaf bytes those inserts take             */
     uint64_t n_put;         /* inserts prepended since the last commit     */
@@ -767,9 +768,9 @@ stm_status stm_btree_engine_debt_get(stm_btree_engine *eng,
 uint64_t stm_btree_engine_commit_bound(const stm_btree_engine_debt *d,
                                         const stm_btree_engine_claim *c);
 
-/* The worst-case debt right after that commit: every message still
- * buffered, every split taken. A later commit's bound read from it is
- * an upper bound for that commit. */
+/* The worst-case debt right after that commit: every split taken, no
+ * message buffered (a commit drains every buffer to the leaves). A later
+ * commit's bound read from it is an upper bound for that commit. */
 void stm_btree_engine_debt_after(const stm_btree_engine_debt *d,
                                  const stm_btree_engine_claim *c,
                                  stm_btree_engine_debt *out);

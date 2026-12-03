@@ -1461,6 +1461,18 @@ cascade) at commit-per-op (≈ 1.2–2.0× at depths 2–3), decaying to
 20–50× figure compared MIXED regimes: a per-op-flush baseline against
 a batch-amortized Bε — a comparison no single workload produces.
 
+**Superseded in part (2026-12-03, Stratum OPEN-BUGS (bn), vote 172).**
+Every commit now drains every buffer to the leaves, so the leaf
+amortization across commits measured above (C=1: 775 Bε leaf writes
+against 20,179 serial) is given up: a commit writes each message's
+root-to-leaf path, as the serial regime does. What it buys is a commit
+bound that owes nothing for messages at rest: the metadata admission
+had to assume a minimal delete's commit could push every buffered
+message to its own leaf, which held back about 40% of a 64 MiB area.
+Batching in RAM between commits (the chain, the mini fold and its
+size-triggered flush) is unchanged, so at larger commit cadence both
+regimes still converge.
+
 **Wall-clock (secondary; in-RAM store, so CPU only):** the clone-arm
 commit costs more CPU than the serial commit on a large resident tree
 (B S=500K C=1: 24 ms vs 1.6 ms per commit — shadow consolidate +

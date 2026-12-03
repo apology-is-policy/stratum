@@ -542,7 +542,7 @@ STM_TEST(fs_io_write_grows_past_recordsize) {
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     STM_ASSERT(iidx != NULL);
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u,
                                      0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, /*ds=*/1, dir,
@@ -625,7 +625,7 @@ STM_TEST(fs_be_port_shared_engine_uncommitted_roundtrip) {
      * create_file latches the shared engine via the inode + dirent
      * _concurrent inserts. */
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u,
                                      0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, /*ds=*/1, dir,
@@ -694,9 +694,8 @@ STM_TEST(dcache_hit_serves_same_plaintext) {
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
 
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"d", 1,
                                         0644u, 0, 0, &fino));
@@ -794,9 +793,8 @@ STM_TEST(dcache_cow_overwrite_serves_new_plaintext) {
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
 
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"d", 1,
                                         0644u, 0, 0, &fino));
@@ -873,9 +871,8 @@ STM_TEST(fs_cop_fresh_overcommit_refused) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
 
     stm_alloc_stats st;
     STM_ASSERT_OK(stm_fs_alloc_stats_get(fs, 0, &st));
@@ -938,9 +935,8 @@ STM_TEST(fs_reclaim_commit_drains_transitioned_inode) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
 
     static uint8_t mb[1024u * 1024u];
     memset(mb, 0xC3, sizeof mb);
@@ -1016,9 +1012,8 @@ STM_TEST(fs_io_interior_rewrite_preserves_remainder) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"o", 1,
                                         0644u, 0, 0, &fino));
@@ -1074,9 +1069,8 @@ STM_TEST(fs_io_drift_writes_cross_recordsize) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"d", 1,
                                         0644u, 0, 0, &fino));
@@ -1119,9 +1113,8 @@ STM_TEST(fs_io_two_extents_in_slot_rewrite_spans_both) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"t", 1,
                                         0644u, 0, 0, &fino));
@@ -1175,9 +1168,8 @@ STM_TEST(fs_io_legacy_crossslot_extent_subwrite_preserves_tail) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"L", 1,
                                         0644u, 0, 0, &fino));
@@ -1263,9 +1255,8 @@ STM_TEST(fs_io_multipiece_split_pullback_no_bisect) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"M", 1,
                                         0644u, 0, 0, &fino));
@@ -1349,9 +1340,8 @@ STM_TEST(fs_io_buffered_read_spans_two_extents) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"b", 1,
                                         0644u, 0, 0, &fino));
@@ -1399,9 +1389,8 @@ STM_TEST(fs_io_buffered_read_interior_hole) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"h", 1,
                                         0644u, 0, 0, &fino));
@@ -1448,9 +1437,8 @@ STM_TEST(fs_io_buffered_read_offset_in_hole) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"o", 1,
                                         0644u, 0, 0, &fino));
@@ -1521,7 +1509,7 @@ STM_TEST(fs_io_transient_write_eio_flush_recovers) {
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     STM_ASSERT(iidx != NULL);
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u,
                                      0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, /*ds=*/1, dir,
@@ -1701,7 +1689,7 @@ STM_TEST(fs_rollback_reseeds_inode_alloc_gate) {
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     STM_ASSERT(iidx != NULL);
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u,
                                      0, 0, &dir));
 
     uint64_t i1 = 0, i2 = 0, i3 = 0;
@@ -1806,7 +1794,7 @@ STM_TEST(fs_rollback_reverts_dirent_and_inode) {
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     STM_ASSERT(iidx != NULL);
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u,
                                      0, 0, &dir));
 
     /* File A — frozen by the snapshot. */
@@ -1906,7 +1894,7 @@ STM_TEST(fs_rollback_reclaims_diverged_nodes) {
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     STM_ASSERT(iidx != NULL);
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u,
                                      0, 0, &dir));
 
     uint8_t a[4096], b[4096], out[4096];
@@ -2006,7 +1994,7 @@ STM_TEST(fs_rollback_reclaims_diverged_data_extents) {
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     STM_ASSERT(iidx != NULL);
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u,
                                      0, 0, &dir));
 
     uint8_t a[4096], b[4096], fdata[4096], out[4096];

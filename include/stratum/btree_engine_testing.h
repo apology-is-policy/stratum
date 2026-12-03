@@ -70,6 +70,18 @@ typedef stm_status (*stm_btree_engine_finalize_hook)(stm_btree_engine *eng,
 void stm_btree_engine_set_finalize_hook_for_test(
     stm_btree_engine_finalize_hook fn, void *arg);
 
+/* Called by a concurrent write between its CAS onto the chain and its
+ * count in the totals a commit reads before its head. NULL clears it. */
+typedef void (*stm_btree_engine_prepend_hook)(stm_btree_engine *eng,
+                                              void *arg);
+void stm_btree_engine_set_prepend_hook_for_test(
+    stm_btree_engine_prepend_hook fn, void *arg);
+
+/* While on, a commit flushes only the buffers over the region cap and
+ * leaves the rest at rest, as commits did before every commit drained:
+ * it writes the trees an older pool holds. */
+void stm_btree_engine_set_partial_flush_for_test(bool on);
+
 /* Node and spill reserves of the commits finalized since the last call
  * (and resets the count). */
 uint64_t stm_btree_engine_take_commit_reserves_for_test(stm_btree_engine *eng);

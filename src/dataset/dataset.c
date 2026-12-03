@@ -2777,19 +2777,16 @@ stm_status stm_dataset_index_store_bytes(stm_dataset_index *idx,
 }
 
 stm_status stm_dataset_index_present_engines(stm_dataset_index *idx,
-                                             uint64_t *ids, bool *open,
-                                             size_t cap, size_t *out_n)
+                                             uint64_t *ids, size_t cap,
+                                             size_t *out_n)
 {
-    if (!idx || !out_n || ((!ids || !open) && cap)) return STM_EINVAL;
+    if (!idx || !out_n || (!ids && cap)) return STM_EINVAL;
     size_t n = 0;
     pthread_mutex_lock(&idx->lock);
     for (size_t i = 0; i < idx->slots_len; i++) {
         const dataset_slot *s = idx->slots[i];
         if (!s->present) continue;
-        if (n < cap) {
-            ids[n]  = s->e.id;
-            open[n] = s->engine != NULL;
-        }
+        if (n < cap) ids[n] = s->e.id;
         n++;
     }
     pthread_mutex_unlock(&idx->lock);

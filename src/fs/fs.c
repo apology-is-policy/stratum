@@ -198,7 +198,6 @@ struct fs_promote_cursor {
 /* One dataset's engine in the admission epoch (fs_admit_*). */
 typedef struct fs_admit_eng {
     uint64_t               ds;
-    bool                   open;    /* snap read from its open engine */
     stm_btree_engine_debt  snap;    /* as the epoch began */
     stm_btree_engine_claim claims;  /* admitted this epoch; reach summed */
     uint64_t               frag;    /* extent pieces past a call's first */
@@ -857,7 +856,6 @@ static stm_status fs_admit_entry(stm_fs *fs, uint64_t ds, fs_admit_eng **out)
     e->ds = ds;
     stm_status s = fs_admit_debt(fs, ds, &e->snap);
     if (s != STM_OK) return s;
-    e->open = true;
     fs_admit_eng_refresh(fs, e);
     fs->admit_engines = fs_sat_add(fs->admit_engines, e->bound);
     fs->admit_n++;
@@ -2749,16 +2747,14 @@ static void fs_admit_reset(stm_fs *fs)
 
     stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
     uint64_t *ids = NULL;
-    bool *open = NULL;
     size_t n = 0;
     if (s == STM_OK && didx) {
-        s = stm_dataset_index_present_engines(didx, NULL, NULL, 0, &n);
+        s = stm_dataset_index_present_engines(didx, NULL, 0, &n);
         if (s == STM_ERANGE) s = STM_OK;
         if (s == STM_OK && n) {
-            ids  = calloc(n, sizeof *ids);
-            open = calloc(n, sizeof *open);
-            if (!ids || !open) s = STM_ENOMEM;
-            else s = stm_dataset_index_present_engines(didx, ids, open, n, &n);
+            ids = calloc(n, sizeof *ids);
+            if (!ids) s = STM_ENOMEM;
+            else s = stm_dataset_index_present_engines(didx, ids, n, &n);
         }
     }
     fs_admit_eng *tab = NULL;
@@ -2769,23 +2765,14 @@ static void fs_admit_reset(stm_fs *fs)
 
     pthread_mutex_lock(&fs->admit_mu);
     uint64_t engines = 0;
+    /* Every present dataset's debt as its engine holds it: an engine a
+     * rollback closed opens again at the snapshot's tree, whose shape
+     * (and any messages an older pool left at rest) only a read of it
+     * knows. */
     for (size_t i = 0; s == STM_OK && i < n; i++) {
         fs_admit_eng *e = &tab[i];
-        const fs_admit_eng *old = fs_admit_find(fs, ids[i]);
         e->ds = ids[i];
-        if (open[i] || !old) {
-            s = fs_admit_debt(fs, ids[i], &e->snap);
-            e->open = true;
-        } else {
-            if (old->open) {
-                stm_btree_engine_claim c = fs_admit_eng_eff(fs, old);
-                stm_btree_engine_debt_after(&old->snap, &c, &e->snap);
-            } else {
-                e->snap = old->snap;
-            }
-            e->snap.n_put = e->snap.n_put_bytes = 0;
-            e->snap.n_del = e->snap.spill = 0;
-        }
+        s = fs_admit_debt(fs, ids[i], &e->snap);
         fs_admit_eng_refresh(fs, e);
         engines = fs_sat_add(engines, e->bound);
     }
@@ -2813,7 +2800,6 @@ static void fs_admit_reset(stm_fs *fs)
     pthread_mutex_unlock(&fs->admit_mu);
     free(tab);
     free(ids);
-    free(open);
 }
 
 /* The deletes' reserve the next commit keeps, when it is a growing one. */
@@ -2838,8 +2824,7 @@ static void fs_admit_check(stm_fs *fs, bool after)
     for (uint32_t i = 0; fs->admit_err == STM_OK && i < fs->admit_n; i++) {
         const fs_admit_eng *e = &fs->admit_eng[i];
         stm_btree_engine *eng = NULL;
-        if (!e->open ||
-            stm_dataset_index_get_engine(didx, e->ds, &eng) != STM_OK)
+        if (stm_dataset_index_get_engine(didx, e->ds, &eng) != STM_OK)
             continue;
         if (after) {
             uint64_t r = stm_btree_engine_take_commit_reserves_for_test(eng);
@@ -5918,16 +5903,15 @@ lookup_fallback:
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
 stm_status stm_fs_claim_raw_for_test(stm_fs *fs, uint64_t ds, uint64_t puts,
-                                     uint64_t dels, uint64_t pieces,
-                                     uint64_t drops)
+                                     uint64_t dels,
+                                     const stm_sync_store_growth *stores)
 {
     if (!fs) return STM_EINVAL;
     stm_rwlock_wrlock(&fs->global);
     fs_claim_begin(fs);
     fs_mark_growing(fs);
-    stm_sync_store_growth g = { .data_pieces = pieces, .data_drops = drops };
-    fs_claim_store(fs, &g);
-    stm_status s = fs_claim_ns(fs, ds, puts, dels);
+    if (stores) fs_claim_store(fs, stores);
+    stm_status s = ds != 0u ? fs_claim_ns(fs, ds, puts, dels) : STM_OK;
     if (s == STM_OK) s = fs_admit(fs);
     stm_rwlock_unlock(&fs->global);
     return s;

@@ -16,6 +16,7 @@
 #define STRATUM_V2_FS_TESTING_H
 
 #include <stratum/types.h>
+#include <stratum/sync.h>        /* stm_sync_store_growth */
 
 #ifdef __cplusplus
 extern "C" {
@@ -259,15 +260,15 @@ void stm_fs_set_reclaim_hook_for_test(stm_fs *fs, stm_fs_reclaim_hook fn,
                                       void *arg);
 /* The same around the commit a refused metadata admission runs before
  * asking again. */
-/* Admit, in the current epoch, what a test then writes to dataset `ds`'s
- * indexes directly, behind the fs: `puts` small records and `dels`
- * deletes on its engine, `pieces` data pieces and `drops` dropped
- * records in the stores. */
-stm_status stm_fs_claim_raw_for_test(stm_fs *fs, uint64_t ds, uint64_t puts,
-                                     uint64_t dels, uint64_t pieces,
-                                     uint64_t drops);
 void stm_fs_set_pressure_hook_for_test(stm_fs *fs, stm_fs_reclaim_hook fn,
                                        void *arg);
+
+/* Admit, in the current epoch, what a test then writes behind the fs:
+ * `puts` small records and `dels` deletes on dataset `ds`'s engine (ds 0:
+ * none), and `stores` (NULL: none) in the stores. */
+stm_status stm_fs_claim_raw_for_test(stm_fs *fs, uint64_t ds, uint64_t puts,
+                                     uint64_t dels,
+                                     const stm_sync_store_growth *stores);
 
 /* How many times the ENOSPC reclaim has finished its drain, the step
  * before its commits. */

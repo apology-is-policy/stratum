@@ -400,12 +400,26 @@ re-check — and each splice DIRTIES its target (R173 F1; see below).
 
 **Commit integration.** `stm_btree_engine_commit_flush` runs
 `flush_walk` BEFORE `count_dirty` (a flush dirties more nodes) and
-before the pending window opens: every resident internal node whose
-buffer exceeds the region cap flushes toward the leaves; root-level
-peels grow the tree upward (`grow_root_absorb`: a fresh root takes
-the old root as child 0, splices every peel at its routed position,
-and its own eager peels feed the next round). The walk re-runs until
-quiescent so subtrees under fresh peels are covered. **Dirtiness
+before the pending window opens. **Every commit drains every buffer to
+the leaves** (Stratum OPEN-BUGS (bn), vote 172): `flush_walk` visits the
+tree top-down and flushes each internal node holding any message, so a
+durable tree carries no buffered message and the commit bound
+(`stm_btree_engine_commit_bound`) owes nothing for messages at rest --
+only for those prepended since. Messages only move down, so each child
+is visited after the last delivery to it. Between commits the
+size-triggered mini flush (below) still buffers. A tree written before
+this rule (an older pool) can hold messages in nodes not in memory: the
+debt's first read counts them (`acct_walk`), and while it is nonzero the
+commit loads every internal child (`cold`); on the clone arm's private
+shadow a loaded subtree that stays clean is dropped again, so the
+one-time drain does not keep the whole internal tree in RAM.
+Root-level peels grow the tree upward (`grow_root_absorb`: a fresh root
+takes the old root as child 0, splices every peel at its routed
+position, and its own eager peels feed the next round). The walk
+re-runs until quiescent so subtrees under fresh peels are covered; a
+round without peels has drained every buffer. TESTING builds abort a
+commit that leaves a message buffered in memory (`assert_drained`) or
+adopts one at rest (`acct_adopt`). **Dirtiness
 bubbles to the commit root (R173 F1)**: `commit_node` short-circuits
 on a clean node ("a clean node implies a wholly-clean subtree"), so
 `flush_absorb_peel` dirties every splice target and `flush_walk`

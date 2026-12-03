@@ -141,7 +141,7 @@ static void mid_rename_start(uint64_t dataset_id, uint64_t ino, void *arg)
 static stm_status raw_dir_alloc(stm_fs *fs, stm_inode_index *iidx,
                                 uint64_t *out)
 {
-    stm_status s = stm_fs_claim_raw_for_test(fs, 1, 1u, 0u, 0u, 0u);
+    stm_status s = stm_fs_claim_raw_for_test(fs, 1, 1u, 0u, NULL);
     return s != STM_OK ? s
                        : stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
                                          0, 0, out);
