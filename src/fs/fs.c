@@ -3103,7 +3103,10 @@ static stm_status fs_txn_begin_claim(stm_fs *fs, fs_txn *tx)
 }
 
 /* Admit what the op added inside its span: no commit can run, so a
- * refusal is final. */
+ * refusal is final, and each caller says what a refusal leaves. Two of
+ * them run after the op mutated and wedge on a refusal, so their ENOSPC
+ * is not clean: unlink's name-back and rename's restore
+ * (fs_rename_restore_claimed). */
 static stm_status fs_admit_in_span(stm_fs *fs)
 {
     return fs_admit_try(fs);
@@ -7801,7 +7804,13 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
      * decrement keeps the inode linked and every record, so the name
      * comes back: under the parent's pin the slot just tombstoned is
      * free to take it; a name that cannot come back leaves an orphan,
-     * which wedges as rename's rollback does. */
+     * which wedges as rename's rollback does. The name-back is admitted
+     * here, after the tombstone, not with the unlink: claimed up front,
+     * its FS_DIRENT_ALLOC_PUTS would ride on every unlink, past the
+     * minimal delete's reserve, so a full area could not be cut down. It
+     * runs only when the engine failed the decrement, and a refusal
+     * wedges as a failed name-back does, at the last good commit, where
+     * the name still stands. */
     bool freed = false;
     stm_status ius = fs_free_injected_failure(fs);
     if (ius == STM_OK)
@@ -9468,20 +9477,26 @@ stm_status stm_fs_open_by_handle(stm_fs *fs,
 /* P8-POSIX-9: stm_fs_rename.                                                 */
 /* ========================================================================= */
 
-/* Gives an overwriting rename's dst back its name and, for a live dst,
- * the link the rename took, under the pins and fs->global SH; false when
- * it cannot, and the caller wedges. A dead dst gets only its record back
- * (fs_name_live_locked). A dst the rename freed cannot come back: its
- * records are gone, and a name restored to (dst_ino, dst_gen) would
- * name whatever file reuses the ino next. */
 /* Admit a rollback's restore of dst's name and link, inside the rename's
- * span: refused, the rename wedges as for a restore that failed. */
+ * span, after the rename mutated. Claimed up front, its
+ * FS_DIRENT_ALLOC_PUTS would ride on every overwriting rename, refusing
+ * renames near a full area that fit, for a path that runs only when the
+ * engine fails a later step; the link back is paid by the stamps (and
+ * src's tombstone, when the install failed) the rollback never writes.
+ * Refused, the rename wedges as for a restore that failed, at the last
+ * good commit, where dst's name still stands. */
 static bool fs_rename_restore_claimed(stm_fs *fs, uint64_t dataset_id)
 {
     return fs_claim_ns(fs, dataset_id, FS_DIRENT_ALLOC_PUTS, 0u) == STM_OK &&
            fs_admit_in_span(fs) == STM_OK;
 }
 
+/* Gives an overwriting rename's dst back its name and, for a live dst,
+ * the link the rename took, under the pins and fs->global SH; false when
+ * it cannot, and the caller wedges. A dead dst gets only its record back
+ * (fs_name_live_locked). A dst the rename freed cannot come back: its
+ * records are gone, and a name restored to (dst_ino, dst_gen) would
+ * name whatever file reuses the ino next. */
 static bool fs_rename_restore_dst_locked(stm_inode_index *iidx,
                                          stm_dirent_index *didx,
                                          uint64_t dataset_id,
