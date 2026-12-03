@@ -738,7 +738,7 @@ typedef struct {
     uint64_t n_put_bytes;   /*   leaf bytes they take                      */
     uint64_t n_del;         /* deletes prepended since the last commit     */
     uint64_t spill;         /* spill blocks those inserts' values take     */
-    uint64_t max_key;       /* longest pivot key seen (bytes)              */
+    uint64_t max_key;       /* at least the longest pivot key (bytes)      */
     uint64_t height;        /* levels, a root leaf 1; 0 when unknown       */
     bool     fresh;         /* no durable root yet: the root leaf is new   */
 } stm_btree_engine_debt;

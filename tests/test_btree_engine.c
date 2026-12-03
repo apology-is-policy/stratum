@@ -8172,6 +8172,57 @@ STM_TEST(engine_commit_bound_counts_the_splits_of_nodes_packed_past_the_carve) {
     while (stm_ebr_try_advance() > 0) { }
 }
 
+/* The longest pivot the debt reports follows the tree past the walk that
+ * seeded it: an engine opened over a tree of short keys, then given keys
+ * longer than any pivot it read, reports a pivot that long after the
+ * commit that writes one, as a fresh walk of the new tree does. */
+STM_TEST(engine_debt_reports_the_longest_pivot_a_commit_wrote) {
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    static uint8_t val[1000];
+    memset(val, 'v', sizeof val);
+    char key[1000];
+    for (uint32_t i = 0; i < 200u; i++) {
+        snprintf(key, sizeof key, "a%07u", i);
+        STM_ASSERT_OK(stm_btree_engine_insert(eng, key, 8, val, sizeof val));
+    }
+    uint64_t rp = 0;
+    uint8_t rc[32];
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 1, &rp, rc));
+    stm_btree_engine *e2 = NULL;
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                        rp, 1, rc, &e2));
+    stm_btree_engine_debt d;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &d));
+    STM_ASSERT_TRUE(d.height >= 2u);
+    STM_ASSERT_EQ(d.max_key, 8u);
+
+    memset(key, 'z', sizeof key);
+    for (uint32_t i = 0; i < 60u; i++) {
+        char head[16];
+        snprintf(head, sizeof head, "%08u", i);
+        memcpy(key, head, 8);
+        STM_ASSERT_OK(stm_btree_engine_insert(e2, key, sizeof key,
+                                              val, sizeof val));
+    }
+    STM_ASSERT_OK(stm_btree_engine_commit(e2, 2, &rp, rc));
+    STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &d));
+    stm_btree_engine *e3 = NULL;
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                        rp, 2, rc, &e3));
+    stm_btree_engine_debt w;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(e3, &w));
+    STM_ASSERT_EQ(w.max_key, (uint64_t)sizeof key);  /* a long key pivots */
+    STM_ASSERT_EQ(d.max_key, w.max_key);
+
+    stm_btree_engine_destroy(e3);
+    stm_btree_engine_destroy(e2);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+}
+
 /* Merges. A tree emptied key by key, a tenth at a time, gives its nodes
  * back: each commit merges the under-full nodes it rewrites into siblings
  * and collapses a root left with one child, so the height falls and the

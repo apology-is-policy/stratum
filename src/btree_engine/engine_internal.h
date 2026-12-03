@@ -621,6 +621,7 @@ typedef struct {
     int64_t    acct_d_puts;
     int64_t    acct_d_put_bytes;
     uint32_t   acct_height;     /* the written leaves' level; 0: none */
+    uint64_t   acct_max_key;    /* longest pivot of an internal node written */
     uint64_t   acct_snap_put;
     uint64_t   acct_snap_put_bytes;
     uint64_t   acct_snap_del;

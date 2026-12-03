@@ -2817,6 +2817,9 @@ static stm_status commit_node(stm_btree_engine *eng, eng_node *node,
         pa->acct_height = depth + 1u;
     }
     if (!node->is_leaf) {
+        for (uint32_t i = 0; i < node->n_pivots; i++)
+            if (node->pivots[i].key_len > pa->acct_max_key)
+                pa->acct_max_key = node->pivots[i].key_len;
         pa->acct_d_msgs += (int64_t)node->buf_count - (int64_t)node->acct_msgs;
         pa->acct_d_puts += (int64_t)puts - (int64_t)node->acct_puts;
         pa->acct_d_put_bytes += (int64_t)put_bytes -
@@ -4738,6 +4741,12 @@ static void acct_adopt(stm_btree_engine *eng, const eng_pending *acct)
          * height still bounds it. */
         if (acct->acct_height != 0)
             atomic_store_explicit(&eng->acct_height, acct->acct_height,
+                                  memory_order_relaxed);
+        /* Only raised: a pivot the commit dropped may stay counted, which
+         * keeps the bound an upper one. */
+        if (acct->acct_max_key >
+            atomic_load_explicit(&eng->acct_max_key, memory_order_relaxed))
+            atomic_store_explicit(&eng->acct_max_key, acct->acct_max_key,
                                   memory_order_relaxed);
     }
     atomic_store_explicit(&eng->acct_base_put, acct->acct_snap_put, memory_order_release);
