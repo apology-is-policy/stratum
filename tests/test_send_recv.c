@@ -131,6 +131,16 @@ static stm_status sr_recv_init(stm_sync *s, uint64_t ds,
     return r;
 }
 
+/* Close a receive and free its slot: a freed handle's address may come
+ * back for an unrelated receive, or never (an allocator's quarantine),
+ * and sixteen open slots must outlast a whole run in one process. */
+static void sr_recv_close(stm_recv_handle *h)
+{
+    for (size_t i = 0; h && i < 16u; i++)
+        if (g_sr_recv[i].h == h) g_sr_recv[i] = (sr_recv_t){0};
+    stm_recv_close(h);
+}
+
 static stm_status sr_recv_apply(stm_recv_handle *h, const void *rec,
                                 size_t len)
 {
@@ -289,7 +299,7 @@ STM_TEST(full_send_roundtrip_three_extents) {
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
 
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Verify target's extents byte-for-byte FROM DISK: recv applied them
      * via the write path, which populates the decrypted-extent cache --
@@ -361,7 +371,7 @@ STM_TEST(send_clone_shared_and_own_extents) {
     STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     stm_sync_dcache_drain_for_test(s_tgt);
     uint8_t out[4096] = {0};
@@ -449,7 +459,7 @@ STM_TEST(incremental_send_filters_by_extent_txg) {
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
 
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Target should have B (post-snap_a) but NOT A (pre-snap_a). Drain
      * the write-populated dcache so the read proves the on-disk state. */
@@ -573,7 +583,7 @@ STM_TEST(recv_rejects_bad_magic) {
     /* Subsequent applies are sticky-failed. */
     STM_ASSERT_ERR(sr_recv_apply(rh, rec, sizeof rec), STM_EPROTOCOL);
 
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&tgt);
 }
 
@@ -601,7 +611,7 @@ STM_TEST(recv_rejects_extent_before_header) {
 
     STM_ASSERT_ERR(sr_recv_apply(rh, rec, sizeof rec), STM_ECORRUPT);
 
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&tgt);
 }
 
@@ -645,12 +655,12 @@ STM_TEST(recv_refuses_an_extent_past_the_largest_file_size) {
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
     STM_ASSERT_OK(recv_header_then_extent(rh, STM_FS_FILE_MAX + 1u - 8192u, 4096u));
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     rh = NULL;
     STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
     STM_ASSERT_ERR(recv_header_then_extent(rh, STM_FS_FILE_MAX + 1u - 4096u, 4096u),
                    STM_ECORRUPT);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&tgt);
 }
 
@@ -662,15 +672,15 @@ STM_TEST(recv_refuses_an_extent_off_the_block_grid) {
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
     STM_ASSERT_OK(recv_header_then_extent(rh, 4096u, 4096u));
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     rh = NULL;
     STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
     STM_ASSERT_ERR(recv_header_then_extent(rh, 100u, 4096u), STM_ECORRUPT);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     rh = NULL;
     STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
     STM_ASSERT_ERR(recv_header_then_extent(rh, 0u, 5000u), STM_ECORRUPT);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&tgt);
 }
 
@@ -738,7 +748,7 @@ STM_TEST(recv_rejects_tampered_csum) {
     }
     /* Recv didn't reach DONE → finish returns STM_EPROTOCOL. */
     STM_ASSERT_ERR(stm_recv_finish(rh), STM_EPROTOCOL);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Free the chain. */
     rec *r = head;
@@ -772,7 +782,7 @@ STM_TEST(recv_finish_without_end_returns_eprotocol) {
     STM_ASSERT_ERR(stm_recv_finish(rh), STM_EPROTOCOL);
 
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&src);
     testpool_teardown(&tgt);
 }
@@ -862,7 +872,7 @@ STM_TEST(incremental_send_includes_reflink_in_window) {
     STM_ASSERT_OK(sr_recv_init(s_tgt, /*target_ds=*/1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Receiver should now have ino_b reading the source bytes (deep-
      * copied at recv-time; reflink semantics not preserved on the
@@ -913,7 +923,7 @@ STM_TEST(p7cas9_cold_extent_roundtrip) {
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Target's CAS has 1 entry (received cold extent triggered an
      * insert under target's pool metadata key). */
@@ -961,7 +971,7 @@ STM_TEST(p7cas9_cold_dedup_preserved_on_target) {
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Target dedup preserved: 1 chunk refcount=2. */
     stm_cas_index *tgt_cas = stm_sync_cas_index(tgt_sync);
@@ -1007,7 +1017,7 @@ STM_TEST(p7cas9_mixed_hot_cold_roundtrip) {
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Target: 1 CAS entry (only ino 2's cold record). */
     stm_cas_index *tgt_cas = stm_sync_cas_index(tgt_sync);
@@ -1047,7 +1057,7 @@ STM_TEST(p7cas9_recv_rejects_unknown_flag_bit) {
     rec[8] = 52;
     STM_ASSERT_ERR(sr_recv_apply(rh, rec, sizeof rec), STM_ECORRUPT);
 
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&tgt);
 }
 
@@ -1095,7 +1105,7 @@ STM_TEST(p7cas9_recv_cold_rejects_hash_mismatch) {
 
     free(rec);
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&src);
     testpool_teardown(&tgt);
 }
@@ -1135,7 +1145,7 @@ STM_TEST(p7cas9_recv_cold_into_pre_populated_target) {
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Target's CAS still has 1 entry (HIT path → cas_ref bumped
      * from 1 to 2). */
@@ -1209,7 +1219,7 @@ STM_TEST(p7cas9_recv_cold_unprovisioned_target_dataset_rollback) {
     STM_ASSERT_EQ(n_ext, (size_t)0);
 
     stm_send_close(sh);
-    stm_recv_close(rh);  /* Drains chunks_seen → refcount=0. */
+    sr_recv_close(rh);  /* Drains chunks_seen → refcount=0. */
 
     /* Force target commit + auto_gc sweep AFTER drain. */
     STM_ASSERT_OK(stm_fs_commit(tgt.fs));
@@ -1273,7 +1283,7 @@ STM_TEST(p7cas9_recv_cold_hash_mismatch_leaves_state_clean) {
 
     free(rec);
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&src);
     testpool_teardown(&tgt);
 }
@@ -1310,7 +1320,7 @@ STM_TEST(p7cas9_send_cold_replica_fallback_on_corrupt_primary) {
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     uint8_t out[4096] = {0};
     size_t got = 0;
@@ -1386,7 +1396,7 @@ STM_TEST(p7cas10_chunk_store_roundtrip_single_cold_extent) {
     STM_ASSERT_EQ(n_extents, (size_t)1);
 
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     uint8_t out[4096] = {0};
     size_t got = 0;
@@ -1432,7 +1442,7 @@ STM_TEST(p7cas10_dedupes_three_cold_extents_to_one_chunk) {
     STM_ASSERT_EQ(n_extents, (size_t)3);
 
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Target preserves dedup at rest: 1 CAS entry, 3 cold extent
      * records all referencing the same hash. */
@@ -1493,7 +1503,7 @@ STM_TEST(p7cas10_mixed_hot_and_cold_with_dedup) {
     STM_ASSERT_EQ(n_extents, (size_t)6);   /* 2 hot + 4 cold extents */
 
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     stm_cas_index *tgt_cas = stm_sync_cas_index(tgt_sync);
     size_t n_cas = 0;
@@ -1558,7 +1568,7 @@ STM_TEST(p7cas10_recv_refuses_cold_extent_without_prior_chunk) {
     STM_ASSERT_ERR(sr_recv_apply(rh, rec, total), STM_ECORRUPT);
 
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&src);
     testpool_teardown(&tgt);
 }
@@ -1611,7 +1621,7 @@ STM_TEST(p7cas10_recv_refuses_duplicate_chunk_in_stream) {
      * recv_close + commit, the target's CAS should be empty. */
     free(rec);
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     STM_ASSERT_OK(stm_fs_commit(tgt.fs));
 
@@ -1671,7 +1681,7 @@ STM_TEST(p7cas10_orphan_chunk_reclaimed_after_close_and_commit) {
 
     free(rec);
     stm_send_close(sh);
-    stm_recv_close(rh);  /* Drains chunks_seen → refcount=0. */
+    sr_recv_close(rh);  /* Drains chunks_seen → refcount=0. */
 
     /* Commit + auto_gc reclaims. */
     STM_ASSERT_OK(stm_fs_commit(tgt.fs));
@@ -1715,7 +1725,7 @@ STM_TEST(p7cas10_pre_populated_target_chunk_bumps_then_balances) {
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Target still has 1 CAS entry (HIT path on intern), now
      * referenced by 2 extents (pre-existing ino 99 + recv'd ino 1).
@@ -1770,7 +1780,7 @@ STM_TEST(p7cas10_recv_refuses_chunk_before_header) {
     STM_ASSERT_ERR(sr_recv_apply(rh, rec, total), STM_ECORRUPT);
 
     free(rec);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&tgt);
 }
 
@@ -1798,7 +1808,7 @@ STM_TEST(p7cas10_v1_stream_refused_by_v2_receiver) {
 
     STM_ASSERT_ERR(sr_recv_apply(rh, rec, sizeof rec), STM_EBADVERSION);
 
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&tgt);
 }
 
@@ -1845,7 +1855,7 @@ STM_TEST(p7cas10_chunk_record_refuses_unknown_flag_bits) {
 
     free(rec);
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&src);
     testpool_teardown(&tgt);
 }
@@ -1879,7 +1889,7 @@ STM_TEST(p7cas16_v2_stream_refused_by_v3_receiver) {
 
     STM_ASSERT_ERR(sr_recv_apply(rh, rec, sizeof rec), STM_EBADVERSION);
 
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&tgt);
 }
 
@@ -1924,7 +1934,7 @@ STM_TEST(p7cas16_1mib_hot_extent_roundtrip) {
     free(plain);
     free(out);
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&src);
     testpool_teardown(&tgt);
 }
@@ -2002,7 +2012,7 @@ STM_TEST(p7val3_full_then_chained_incremental_roundtrip) {
         STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
         STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
         stm_send_close(sh);
-        stm_recv_close(rh);
+        sr_recv_close(rh);
         STM_ASSERT_OK(sr_commit(s_tgt));
     }
 
@@ -2038,7 +2048,7 @@ STM_TEST(p7val3_full_then_chained_incremental_roundtrip) {
         STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
         STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
         stm_send_close(sh);
-        stm_recv_close(rh);
+        sr_recv_close(rh);
         STM_ASSERT_OK(sr_commit(s_tgt));
     }
 
@@ -2087,7 +2097,7 @@ STM_TEST(p7val3_full_then_chained_incremental_roundtrip) {
         STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
         STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
         stm_send_close(sh);
-        stm_recv_close(rh);
+        sr_recv_close(rh);
         STM_ASSERT_OK(sr_commit(s_tgt));
     }
     {
@@ -2181,7 +2191,7 @@ STM_TEST(p7val3_roundtrip_preserves_hot_cold_extent_kinds) {
         STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
         STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
         stm_send_close(sh);
-        stm_recv_close(rh);
+        sr_recv_close(rh);
         STM_ASSERT_OK(stm_fs_commit(tgt.fs));
     }
 
@@ -2259,7 +2269,7 @@ STM_TEST(p7val3_roundtrip_preserves_cross_ino_cold_dedup) {
         STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
         STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
         stm_send_close(sh);
-        stm_recv_close(rh);
+        sr_recv_close(rh);
         STM_ASSERT_OK(stm_fs_commit(tgt.fs));
     }
 
@@ -2294,7 +2304,7 @@ static void send_ds_window_to(testpool *src, uint64_t ds, testpool *tgt, uint64_
     STM_ASSERT_OK(sr_recv_init(stm_fs_sync_for_test(tgt->fs), 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     stm_sync_dcache_drain_for_test(stm_fs_sync_for_test(tgt->fs));
 }
 
@@ -2494,7 +2504,7 @@ static void hold_stream_to(stm_send_handle *sh, testpool *tgt)
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(stm_fs_sync_for_test(tgt->fs), 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     stm_sync_dcache_drain_for_test(stm_fs_sync_for_test(tgt->fs));
 }
 
@@ -3457,7 +3467,7 @@ static void x5_send(testpool *src, testpool *tgt)
     STM_ASSERT_OK(sr_recv_init(stm_fs_sync_for_test(tgt->fs), 1, &rh));
     if (sh && rh) STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     if (sh) stm_send_close(sh);
-    if (rh) stm_recv_close(rh);
+    if (rh) sr_recv_close(rh);
 }
 
 /* Before, the send answered STM_ECORRUPT at the record (the wire caps a
@@ -3668,7 +3678,7 @@ static void x5_send_checking_the_parent_buffer(testpool *src, testpool *tgt)
     STM_ASSERT(held > 0u);
     free(rec);
     if (sh) stm_send_close(sh);
-    if (rh) stm_recv_close(rh);
+    if (rh) sr_recv_close(rh);
 }
 
 /* The parent's blocks stay kept for its pieces' CHUNKs (read after the
@@ -3882,7 +3892,7 @@ STM_TEST(x5_a_clones_send_cuts_its_origins_long_records) {
         STM_ASSERT_OK(sr_recv_init(stm_fs_sync_for_test(tgt.fs), 1, &rh));
         if (sh && rh) STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
         if (sh) stm_send_close(sh);
-        if (rh) stm_recv_close(rh);
+        if (rh) sr_recv_close(rh);
         x5_census t = x5_count(tgt.fs, 1);
         STM_ASSERT_EQ(t.n_over, (size_t)0);
         STM_ASSERT_EQ(t.next_off, (uint64_t)X5_LEN);
