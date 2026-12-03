@@ -121,6 +121,19 @@ uint64_t stm_fs_floored_commits_for_test(stm_fs *fs);
 uint64_t stm_fs_deletes_reserve_nodes_for_test(stm_fs *fs);
 
 /*
+ * The whole deletes' reserve this epoch would keep, uncredited (a minimal
+ * delete's nodes and whole groups, the stores rewritten with it), and what
+ * device 0's bootstrap had available as the epoch began.
+ */
+/* Dataset ds's minimal delete this epoch, in nodes (UINT64_MAX: no entry). */
+uint64_t stm_fs_dataset_delete_nodes_for_test(stm_fs *fs, uint64_t ds);
+
+void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve_nodes,
+                                     uint64_t *reserve_groups,
+                                     uint64_t *avail_nodes,
+                                     uint64_t *avail_groups);
+
+/*
  * Make the next inode free that unlink, rmdir, rename over an existing
  * name or unlink_anon attempts answer `fail` instead, leaving the inode
  * as it was. One-shot; STM_OK disarms. This, the three above and the
