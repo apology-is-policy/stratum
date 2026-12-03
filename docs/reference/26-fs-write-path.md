@@ -201,6 +201,30 @@ it answered OK and every commit after it answered `STM_ENOSPC`
 (`fs_a_buffered_write_is_admitted_on_the_pool_a_peer_drain_left`,
 `fs_a_buffered_write_is_admitted_on_the_extents_a_peer_drain_left`).
 
+The metadata a buffered insert's drains write (extent messages, and the
+pieces and dropped records the stores keep) is admitted the same way, on
+a bound the drains' merging cannot outgrow (`fs_buffered_ext`). A run's
+covering write over a cover of k recordsizes takes up to 4k - 1 calls, and
+a piece and a dropped record for each block, twice that past a recordsize,
+so a merged run can need more than its inserts' own writes summed. Each
+insert claims twice its cover's blocks in every field but a call's first
+pieces, and 2 + 6 * len / recordsize of those: the covers of one drain pass
+are disjoint, each inside the union of its inserts' covers, and a pass has
+at most two runs per insert. The claim is asked again under the buffer's
+lock with the insert, on the extents a peer's drain or the commit the op's
+own admission ran may have merged since, and noted there for the drains
+(`fs_buffer_admit`), so no drain takes the range before its note. A drain
+spends what its inserts noted; only a run whose earlier drain spent and
+then failed to write admits again. Before, each insert claimed its own
+cover's write alone: at a full metadata area five adjacent 4 KiB appends
+were admitted, their one run needed four pieces past its first, which
+none of them claimed, and the drain's refusal failed the commit, a delete after it and
+that delete's commit with `STM_ENOSPC`
+(`fs_adjacent_buffered_appends_at_the_wall_still_commit`,
+`fs_adjacent_buffered_writes_drain_on_what_they_claimed`,
+`fs_buffered_writes_meeting_two_records_claim_their_merged_calls`,
+`fs_a_buffered_write_admitted_across_a_commit_claims_the_merged_record`).
+
 The pool holds what it admitted (ext4's dirty-cluster counter, ZFS's
 slop). Each insert takes its net charge in the allocators' dirty
 reservation (`stm_dirty_buffer_set_reservation` -> `stm_sync_dirty_reserve`,
@@ -234,7 +258,7 @@ blocks that hold no run long enough, a device error or an undercount, and
 the wedge keeps the last good commit
 (`fs_the_reclaim_never_commits_over_a_failed_drain`).
 
-`drain_inode_coalesced_locked` (`src/dirty_buffer/dirty_buffer.c:352`) is the
+`drain_inode_coalesced_locked` (`src/dirty_buffer/dirty_buffer.c:866`) is the
 **#352 amplification fix**. Without it each ≤ 4 KiB range became its own extent,
 each paying a full AEAD-tag block → ~2–2.7× storage amplification that exhausted
 a near-full pool (the on-device `go build` `_pkg_.a` write: `STM_ENOSPC` at

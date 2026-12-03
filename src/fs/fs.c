@@ -231,8 +231,11 @@ typedef struct {
 } fs_admit_ino;
 
 /* What buffered inserts of one inode admitted this epoch and its drains
- * have not yet spent (fs_iou_add, fs_iou_spend). */
-typedef fs_ext_claim fs_iou;
+ * have not yet spent (fs_iou_note_locked, fs_iou_spend). */
+typedef struct {
+    fs_ext_claim c;
+    bool         failed;    /* a drain spent from it, then failed to write */
+} fs_iou;
 
 /* An inode's extent range in the durable tree: its leaves, counted up to
  * `limit`, read in `epoch`. */
@@ -478,6 +481,7 @@ struct stm_fs {
     void *buffer_insert_hook_arg;
     stm_status fail_drains;
     uint32_t fail_drains_skip;   /* drain writes run before it */
+    uint32_t refuse_admits;      /* admissions to refuse, each once */
     void (*promote_step_hook)(uint64_t ino, uint64_t got, void *arg);
     void *promote_step_hook_arg;
     bool inline_in_sealed_for_test;
@@ -3035,7 +3039,14 @@ static stm_status fs_pressure_commit_locked(stm_fs *fs)
  * again. Caller holds fs->global and no span. */
 static stm_status fs_admit(stm_fs *fs)
 {
-    stm_status s = fs_admit_try(fs);
+    stm_status s;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs->refuse_admits != 0u) {
+        fs->refuse_admits--;
+        s = STM_ENOSPC;
+    } else
+#endif
+    s = fs_admit_try(fs);
     if (s != STM_ENOSPC) return s;
     s = fs_pressure_commit_locked(fs);
     if (s != STM_OK) return s;
@@ -3365,55 +3376,56 @@ static fs_ext_claim fs_span_ext(uint64_t ds, uint64_t ino, uint64_t lo,
     return x;
 }
 
+/* What a buffered insert over cover [lo, hi) claims for the drains that
+ * write it. A drain writes each run of contiguous ranges as one covering
+ * write over the run's cover, takes in every buffered byte of the inode
+ * inside that cover and drops them (drain_inode_coalesced_locked), so the
+ * covers of one pass are disjoint, each inside the union of its inserts'
+ * covers on the records the pass began with. fs_span_ext is not
+ * sub-additive (a merged run's further pieces, its calls past a
+ * recordsize, its doubled branch), so an insert claims what is: every
+ * field but the first pieces at most twice the cover's blocks; the first
+ * pieces, a cover's calls, at most 1 + 6 * len / REC, and a pass has at
+ * most two runs per insert (each run takes one buffered range whole, and
+ * an insert adds one range and splits at most one). */
+static fs_ext_claim fs_buffered_ext(uint64_t ds, uint64_t ino, uint64_t lo,
+                                    uint64_t hi)
+{
+    const uint64_t REC = (uint64_t)STM_FS_RECORDSIZE_MAX;
+    uint64_t len = hi - lo, six = fs_sat_mul(len, 6u);
+    uint64_t firsts = fs_sat_add(2u, six / REC + (six % REC != 0u));
+    uint64_t all = fs_sat_mul(len / 4096u, 2u);
+    fs_ext_claim x = {
+        .ds = ds, .ino = ino, .puts = firsts, .frag = all,
+        .pieces = firsts, .dels = all, .drops = all,
+    };
+    return x;
+}
+
 /* Claim the covering writes of [off, off+len) of inode `ino`: their
- * extent messages, ranged, and the stores their pieces and drops grow.
- * *out (when not NULL) is the claim, for a buffered insert's IOU. */
+ * extent messages, ranged, and the stores their pieces and drops grow. */
 static stm_status fs_claim_data(stm_fs *fs, uint64_t ds, uint64_t ino,
-                                uint64_t off, uint64_t len,
-                                fs_ext_claim *out)
+                                uint64_t off, uint64_t len)
 {
     uint64_t lo = 0, hi = 0;
     stm_status s = fs_cover_span_locked(fs, ds, ino, off, len, &lo, &hi);
     if (s != STM_OK) return s;
-    fs_ext_claim x = fs_span_ext(ds, ino, lo, hi);
-    if (out) *out = x;
-    return fs_claim_ext(fs, x);
+    return fs_claim_ext(fs, fs_span_ext(ds, ino, lo, hi));
 }
 
-/* Caller holds admit_mu. */
-static fs_iou *fs_iou_find(stm_fs *fs, uint64_t ds, uint64_t ino)
+/* Claim a buffered insert of [off, off+len) of inode `ino` for its drains,
+ * on the records as they stand; *out is the claim, which the insert asks
+ * again of the records under the buffer's lock (fs_buffer_admit). It
+ * holds a direct write of the range too, field by field. */
+static stm_status fs_claim_buffered(stm_fs *fs, uint64_t ds, uint64_t ino,
+                                    uint64_t off, uint64_t len,
+                                    fs_ext_claim *out)
 {
-    for (uint32_t i = 0; i < fs->admit_iou_n; i++)
-        if (fs->admit_iou[i].ds == ds && fs->admit_iou[i].ino == ino)
-            return &fs->admit_iou[i];
-    return NULL;
-}
-
-/* A buffered insert of inode `ino` admitted `c` in this epoch, inside the
- * span it inserts in: its drains spend it (fs_iou_spend). Every commit
- * drains the buffer first, so none is carried past one. Failing to note
- * it leaves only its drain to admit what it writes. */
-static void fs_iou_add(stm_fs *fs, const fs_ext_claim *x)
-{
-    uint64_t ds = x->ds, ino = x->ino;
-    pthread_mutex_lock(&fs->admit_mu);
-    fs_iou *u = fs_iou_find(fs, ds, ino);
-    if (!u && fs->admit_iou_n == fs->admit_iou_cap) {
-        uint32_t cap = fs->admit_iou_cap ? fs->admit_iou_cap * 2u : 64u;
-        fs_iou *nt = realloc(fs->admit_iou, (size_t)cap * sizeof *nt);
-        if (nt) {
-            fs->admit_iou = nt;
-            fs->admit_iou_cap = cap;
-        }
-    }
-    if (!u && fs->admit_iou_n < fs->admit_iou_cap) {
-        u = &fs->admit_iou[fs->admit_iou_n++];
-        memset(u, 0, sizeof *u);
-        u->ds = ds;
-        u->ino = ino;
-    }
-    if (u) fs_ext_add(u, x);
-    pthread_mutex_unlock(&fs->admit_mu);
+    uint64_t lo = 0, hi = 0;
+    stm_status s = fs_cover_span_locked(fs, ds, ino, off, len, &lo, &hi);
+    if (s != STM_OK) return s;
+    *out = fs_buffered_ext(ds, ino, lo, hi);
+    return fs_claim_ext(fs, *out);
 }
 
 static uint64_t fs_sat_sub(uint64_t a, uint64_t b)
@@ -3421,13 +3433,71 @@ static uint64_t fs_sat_sub(uint64_t a, uint64_t b)
     return a > b ? a - b : 0u;
 }
 
+/* Caller holds admit_mu. */
+static fs_iou *fs_iou_find(stm_fs *fs, uint64_t ds, uint64_t ino)
+{
+    for (uint32_t i = 0; i < fs->admit_iou_n; i++)
+        if (fs->admit_iou[i].c.ds == ds && fs->admit_iou[i].c.ino == ino)
+            return &fs->admit_iou[i];
+    return NULL;
+}
+
+/* Note that a buffered insert of inode x->ino has x admitted in this epoch,
+ * for its drains to spend (fs_iou_spend). Every commit drains the buffer
+ * first, so none is carried past one. false: no room to note it. Caller
+ * holds admit_mu. */
+static bool fs_iou_note_locked(stm_fs *fs, const fs_ext_claim *x)
+{
+    fs_iou *u = fs_iou_find(fs, x->ds, x->ino);
+    if (!u) {
+        if (fs->admit_iou_n == fs->admit_iou_cap) {
+            uint32_t cap = fs->admit_iou_cap ? fs->admit_iou_cap * 2u : 64u;
+            fs_iou *nt = realloc(fs->admit_iou, (size_t)cap * sizeof *nt);
+            if (!nt) return false;
+            fs->admit_iou = nt;
+            fs->admit_iou_cap = cap;
+        }
+        u = &fs->admit_iou[fs->admit_iou_n++];
+        memset(u, 0, sizeof *u);
+        u->c.ds = x->ds;
+        u->c.ino = x->ino;
+    }
+    fs_ext_add(&u->c, x);
+    return true;
+}
+
+/* Take back what fs_iou_note_locked noted for an insert that then failed.
+ * A drain between them spent only for ranges their own notes hold.
+ * Caller holds admit_mu. */
+static void fs_iou_unnote_locked(stm_fs *fs, const fs_ext_claim *x)
+{
+    fs_iou *u = fs_iou_find(fs, x->ds, x->ino);
+    if (!u) return;
+    u->c.puts   = fs_sat_sub(u->c.puts, x->puts);
+    u->c.frag   = fs_sat_sub(u->c.frag, x->frag);
+    u->c.pieces = fs_sat_sub(u->c.pieces, x->pieces);
+    u->c.dels   = fs_sat_sub(u->c.dels, x->dels);
+    u->c.drops  = fs_sat_sub(u->c.drops, x->drops);
+}
+
+/* A drain of inode `ino` spent from its IOU and then failed to write: the
+ * run stays buffered and its next drain spends again. */
+static void fs_iou_mark_failed(stm_fs *fs, uint64_t ds, uint64_t ino)
+{
+    pthread_mutex_lock(&fs->admit_mu);
+    fs_iou *u = fs_iou_find(fs, ds, ino);
+    if (u) u->failed = true;
+    pthread_mutex_unlock(&fs->admit_mu);
+}
+
 /* A drain run of inode `ino` writes at most `need`: spend it from what the
- * inode's inserts admitted, and admit any rest now. A drain runs under
- * the buffer's lock and every commit drains first, so it cannot wait for
- * one: a refusal answers STM_ENOSPC and marks the drain refused
- * (fs_drain_refused_here). The rest counts every message as its own leaf:
- * the inode's IOUs' reaches already count the leaves its records lie on
- * only for what they claimed. */
+ * inode's inserts admitted, which holds it (fs_buffered_ext) unless an
+ * earlier drain of the run spent and failed, and admit any rest now. A
+ * drain runs under the buffer's lock and every commit drains first, so it
+ * cannot wait for one: a refusal answers STM_ENOSPC and marks the drain
+ * refused (fs_drain_refused_here). The rest counts every message as its
+ * own leaf: the inode's IOUs' reaches already count the leaves its records
+ * lie on only for what they claimed. */
 static _Thread_local bool fs_drain_refused_here;
 
 static stm_status fs_iou_spend(stm_fs *fs, const fs_ext_claim *need)
@@ -3435,22 +3505,37 @@ static stm_status fs_iou_spend(stm_fs *fs, const fs_ext_claim *need)
     static const stm_sync_store_growth zg;
     pthread_mutex_lock(&fs->admit_mu);
     fs_iou *u = fs_iou_find(fs, need->ds, need->ino);
-    fs_ext_claim have = u ? *u : (fs_ext_claim){0};
+    fs_ext_claim have = u ? u->c : (fs_ext_claim){0};
     fs_ext_claim rest = { .ds = need->ds, .ino = need->ino };
     rest.puts   = fs_sat_sub(need->puts, have.puts);
     rest.frag   = fs_sat_sub(need->frag, have.frag);
     rest.pieces = fs_sat_sub(need->pieces, have.pieces);
     rest.dels   = fs_sat_sub(need->dels, have.dels);
     rest.drops  = fs_sat_sub(need->drops, have.drops);
+    bool short_of = rest.puts || rest.frag || rest.pieces || rest.dels ||
+                    rest.drops;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (short_of && !(u && u->failed)) {
+        fprintf(stderr, "STRATUM-FS TESTING: a drain of dataset %llu inode "
+                "%llu needs more than its inserts admitted: puts %llu frag "
+                "%llu pieces %llu dels %llu drops %llu over\n",
+                (unsigned long long)need->ds, (unsigned long long)need->ino,
+                (unsigned long long)rest.puts, (unsigned long long)rest.frag,
+                (unsigned long long)rest.pieces,
+                (unsigned long long)rest.dels,
+                (unsigned long long)rest.drops);
+        abort();
+    }
+#endif
     stm_status s = STM_OK;
-    if (rest.puts || rest.frag || rest.pieces || rest.dels || rest.drops)
+    if (short_of)
         s = fs_admit_claims_locked(fs, NULL, 0u, &rest, 1u, &zg, true, false);
     if (s == STM_OK && u) {
-        u->puts   = fs_sat_sub(u->puts, need->puts);
-        u->frag   = fs_sat_sub(u->frag, need->frag);
-        u->pieces = fs_sat_sub(u->pieces, need->pieces);
-        u->dels   = fs_sat_sub(u->dels, need->dels);
-        u->drops  = fs_sat_sub(u->drops, need->drops);
+        u->c.puts   = fs_sat_sub(u->c.puts, need->puts);
+        u->c.frag   = fs_sat_sub(u->c.frag, need->frag);
+        u->c.pieces = fs_sat_sub(u->c.pieces, need->pieces);
+        u->c.dels   = fs_sat_sub(u->c.dels, need->dels);
+        u->c.drops  = fs_sat_sub(u->c.drops, need->drops);
     }
     pthread_mutex_unlock(&fs->admit_mu);
     if (s != STM_OK) fs_drain_refused_here = true;
@@ -4526,6 +4611,7 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
                                                  (size_t)len, &landed, view,
                                                  out_end, &unw);
             stm_sync_drain_end(fs->sync);
+            if (drc != STM_OK) fs_iou_mark_failed(fs, ds, ino);
         }
     }
     /* A run whose write fails on one of its file's records (one off the
@@ -4615,7 +4701,7 @@ static stm_status fs_write_cutover_locked(stm_fs *fs, stm_inode_index *iidx,
     const size_t BLK = 4096u;
     /* The prefix block and the kind flip. */
     stm_status s = iv->si_data_len > 0u
-                 ? fs_claim_data(fs, ds, ino, 0u, BLK, NULL) : STM_OK;
+                 ? fs_claim_data(fs, ds, ino, 0u, BLK) : STM_OK;
     if (s == STM_OK) s = fs_claim_ns(fs, ds, 1u, 0u);
     if (s == STM_OK) s = fs_txn_rd_claim(fs);
     if (s != STM_OK) return s;
@@ -4697,17 +4783,61 @@ static stm_status fs_cover_extra_blocks(stm_fs *fs, uint64_t ds, uint64_t ino,
     return STM_OK;
 }
 
+/* One buffered insert's admission: `paid` the op's admitted claim for it
+ * (fs_claim_buffered), `noted` what the insert noted for its drains. */
+typedef struct {
+    stm_fs             *fs;
+    const fs_ext_claim *paid;
+    fs_ext_claim        noted;
+    bool                noted_any;
+} fs_buf_admit;
+
 /* The buffer asks this under its lock, so the extents the cover takes in
  * are read after any drain: a peer's drain (a writer of another inode
  * flushing every inode, which needs no pin of this one) can merge them. The
- * pool's bound is its reservation, taken with the insert. */
+ * pool's bound is its reservation, taken with the insert. The insert's
+ * drains are claimed here too, on the records as they now stand: what the
+ * op's claim does not hold is admitted now (a refusal refuses the insert),
+ * and the whole is noted for the drains in this hold, so none drains the
+ * range before its note. The caller holds the op's span, so the op's
+ * claim is of this epoch. */
 static stm_status fs_buffer_admit(void *user, uint64_t ds, uint64_t ino,
                                   uint64_t off, uint64_t len,
                                   uint64_t *extra_blocks, uint64_t *cover_lo,
                                   uint64_t *cover_hi)
 {
-    return fs_cover_extra_blocks((stm_fs *)user, ds, ino, off, len,
-                                 extra_blocks, cover_lo, cover_hi);
+    static const stm_sync_store_growth zg;
+    fs_buf_admit *ba = user;
+    stm_fs *fs = ba->fs;
+    stm_status s = fs_cover_extra_blocks(fs, ds, ino, off, len, extra_blocks,
+                                         cover_lo, cover_hi);
+    uint64_t lo = 0, hi = 0;
+    if (s == STM_OK) s = fs_cover_span_locked(fs, ds, ino, off, len, &lo, &hi);
+    if (s != STM_OK) return s;
+    const fs_ext_claim *p = ba->paid;
+    fs_ext_claim now = fs_buffered_ext(ds, ino, lo, hi);
+    fs_ext_claim more = { .ds = ds, .ino = ino };
+    more.puts   = fs_sat_sub(now.puts, p->puts);
+    more.frag   = fs_sat_sub(now.frag, p->frag);
+    more.pieces = fs_sat_sub(now.pieces, p->pieces);
+    more.dels   = fs_sat_sub(now.dels, p->dels);
+    more.drops  = fs_sat_sub(now.drops, p->drops);
+    fs_ext_claim note = { .ds = ds, .ino = ino };
+    note.puts   = fs_sat_add(p->puts, more.puts);
+    note.frag   = fs_sat_add(p->frag, more.frag);
+    note.pieces = fs_sat_add(p->pieces, more.pieces);
+    note.dels   = fs_sat_add(p->dels, more.dels);
+    note.drops  = fs_sat_add(p->drops, more.drops);
+    pthread_mutex_lock(&fs->admit_mu);
+    if (more.puts || more.frag || more.pieces || more.dels || more.drops)
+        s = fs_admit_claims_locked(fs, NULL, 0u, &more, 1u, &zg, true, false);
+    if (s == STM_OK && !fs_iou_note_locked(fs, &note)) s = STM_ENOMEM;
+    pthread_mutex_unlock(&fs->admit_mu);
+    if (s == STM_OK) {
+        ba->noted = note;
+        ba->noted_any = true;
+    }
+    return s;
 }
 
 /* A buffered insert, admitted on everything its drain will reserve. A
@@ -4715,19 +4845,30 @@ static stm_status fs_buffer_admit(void *user, uint64_t ds, uint64_t ino,
  * every whole-pool flush, and with it every commit, would fail; it is
  * refused here, under the fs->global the evict's drain excludes. */
 /* hold_end: the inode's bytes below it are ones the file keeps nowhere
- * else (0: none). */
+ * else (0: none). paid: the op's admitted claim for the insert
+ * (fs_claim_buffered). */
 static stm_status fs_buffer_insert_locked(stm_fs *fs, uint64_t ds,
                                           uint64_t ino, uint64_t off,
                                           uint64_t len, const void *data,
-                                          uint64_t hold_end)
+                                          uint64_t hold_end,
+                                          const fs_ext_claim *paid)
 {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     fs_txn_note_mutation();     /* the reclaim's drain-then-commit needs it */
 #endif
     fs_buffer_insert_gap(fs, ds, ino);
     if (stm_sync_dataset_locked(fs->sync, ds)) return STM_ELOCKED;
-    return stm_dirty_buffer_insert_held(fs->dirty_buffer, ds, ino, off, len,
-                                        data, fs_buffer_admit, fs, hold_end);
+    fs_buf_admit ba = { .fs = fs, .paid = paid };
+    stm_status s = stm_dirty_buffer_insert_held(fs->dirty_buffer, ds, ino,
+                                                off, len, data,
+                                                fs_buffer_admit, &ba,
+                                                hold_end);
+    if (s != STM_OK && ba.noted_any) {
+        pthread_mutex_lock(&fs->admit_mu);
+        fs_iou_unnote_locked(fs, &ba.noted);
+        pthread_mutex_unlock(&fs->admit_mu);
+    }
+    return s;
 }
 
 /* Inline-aware write for S_IFREG inode `iv` at (ds, ino). On entry:
@@ -4895,24 +5036,27 @@ static stm_status fs_write_regular_locked(stm_fs *fs, stm_inode_index *iidx,
         stm_status fs1 = STM_ENOSPC;
         bool buffered = false;
         /* The block-aligned write (buffered or not) and the kind flip. */
+        bool try_buffer =
+            aligned_size < (uint64_t)STM_FLUSH_DIRECT_THRESHOLD_BYTES;
         fs_ext_claim tc;
-        stm_status cs = fs_claim_data(fs, ds, ino, 0u, aligned_size, &tc);
+        stm_status cs = try_buffer
+            ? fs_claim_buffered(fs, ds, ino, 0u, aligned_size, &tc)
+            : fs_claim_data(fs, ds, ino, 0u, aligned_size);
         if (cs == STM_OK) cs = fs_claim_ns(fs, ds, 1u, 0u);
         if (cs == STM_OK) cs = fs_txn_rd_claim(fs);
         if (cs != STM_OK) {
             free(combined);
             return cs;
         }
-        if (aligned_size < (uint64_t)STM_FLUSH_DIRECT_THRESHOLD_BYTES) {
+        if (try_buffer) {
             /* The inline bytes are only in the buffer once the flip below
              * empties the inode: no drain may drop them. The insert marks
              * them under the buffer's lock, as a peer's cross-inode flush
              * takes no pin of this inode. */
             fs1 = fs_buffer_insert_locked(fs, ds, ino, /*off=*/0u,
                                         (uint64_t)aligned_size, combined,
-                                        (uint64_t)iv->si_data_len);
+                                        (uint64_t)iv->si_data_len, &tc);
             buffered = fs1 == STM_OK;
-            if (buffered) fs_iou_add(fs, &tc);
         }
         if (fs1 != STM_OK) {
             /* Fallback: the pre-F2 synchronous extent write. */
@@ -5021,14 +5165,14 @@ static stm_status fs_write_regular_locked(stm_fs *fs, stm_inode_index *iidx,
             /* The insert's drain (its IOU) and the size update; each span
              * below asks again only if a commit ran since. */
             fs_ext_claim bc;
-            stm_status ic = fs_claim_data(fs, ds, ino, off, (uint64_t)len,
-                                          &bc);
+            stm_status ic = fs_claim_buffered(fs, ds, ino, off,
+                                              (uint64_t)len, &bc);
             if (ic == STM_OK) ic = fs_claim_ns(fs, ds, 1u, 0u);
             if (ic == STM_OK) ic = fs_txn_rd_claim(fs);
             if (ic != STM_OK) return ic;
             wb_txn_held = true;
             ic = fs_buffer_insert_locked(fs, ds, ino, off,
-                                        (uint64_t)len, buf, 0u);
+                                        (uint64_t)len, buf, 0u, &bc);
             if (ic == STM_ENOSPC) {
                 fs_txn_rd_end(fs);
                 wb_txn_held = false;
@@ -5037,7 +5181,7 @@ static stm_status fs_write_regular_locked(stm_fs *fs, stm_inode_index *iidx,
                 if (fr == STM_OK) {
                     wb_txn_held = true;
                     ic = fs_buffer_insert_locked(fs, ds, ino, off,
-                                        (uint64_t)len, buf, 0u);
+                                        (uint64_t)len, buf, 0u, &bc);
                 }
                 if (ic == STM_ENOSPC) {
                     if (wb_txn_held) {
@@ -5049,11 +5193,10 @@ static stm_status fs_write_regular_locked(stm_fs *fs, stm_inode_index *iidx,
                     if (fr == STM_OK) {
                         wb_txn_held = true;
                         ic = fs_buffer_insert_locked(fs, ds, ino, off,
-                                        (uint64_t)len, buf, 0u);
+                                        (uint64_t)len, buf, 0u, &bc);
                     }
                 }
             }
-            if (ic == STM_OK) fs_iou_add(fs, &bc);
             if (ic != STM_OK) {
                 if (wb_txn_held) {
                     fs_txn_rd_end(fs);
@@ -5085,7 +5228,7 @@ static stm_status fs_write_regular_locked(stm_fs *fs, stm_inode_index *iidx,
                 uint64_t seg_end = end_off - cur > FS_DIRECT_SEG
                                  ? cur + FS_DIRECT_SEG : end_off;
                 stm_status cs = fs_claim_data(fs, ds, ino, cur,
-                                              seg_end - cur, NULL);
+                                              seg_end - cur);
                 if (cs == STM_OK) cs = fs_claim_ns(fs, ds, 1u, 0u);
                 if (cs == STM_OK) cs = fs_txn_rd_claim(fs);
                 if (cs != STM_OK) {
@@ -5473,7 +5616,7 @@ static stm_status fs_write(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
         stm_rwlock_unlock(&fs->global);
         return STM_EOVERFLOW;
     }
-    stm_status s = fs_claim_data(fs, dataset_id, ino, off, len, NULL);
+    stm_status s = fs_claim_data(fs, dataset_id, ino, off, len);
     if (s == STM_OK) s = fs_admit(fs);
     if (s == STM_OK)
         s = stm_sync_write_extent(fs->sync, dataset_id, ino, off, buf, len);
@@ -6206,6 +6349,11 @@ void stm_fs_fail_drains_for_test(stm_fs *fs, stm_status fail)
 {
     fs->fail_drains = fail;
     fs->fail_drains_skip = 0u;
+}
+
+void stm_fs_refuse_admissions_for_test(stm_fs *fs, uint32_t n)
+{
+    fs->refuse_admits = n;
 }
 
 void stm_fs_fail_drains_after_for_test(stm_fs *fs, stm_status fail,
@@ -8834,7 +8982,7 @@ static stm_status fs_truncate(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     rs = fs_claim_ns(fs, dataset_id, 1u, 0u);
     if (rs == STM_OK && kind == STM_DATA_INLINE &&
         new_size > (uint64_t)STM_INODE_INLINE_MAX && iv.si_data_len > 0u)
-        rs = fs_claim_data(fs, dataset_id, ino, 0u, 4096u, NULL);
+        rs = fs_claim_data(fs, dataset_id, ino, 0u, 4096u);
     if (rs == STM_OK && kind == STM_DATA_EXTENT && new_size < cur_size)
         rs = fs_claim_truncate(fs, dataset_id, ino, new_size);
     if (rs == STM_OK) rs = fs_txn_begin_claim(fs, &tx);

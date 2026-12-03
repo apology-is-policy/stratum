@@ -3045,6 +3045,140 @@ static void bn_appends_at_the_wall(const char *tag, uint64_t stride)
     unlink(g_key_path);
 }
 
+/* A 128 MiB pool and one file in it, for the buffered-claim tests. */
+static stm_fs *bclaim_pool(const char *name, uint64_t *out_x)
+{
+    const uint64_t MIB = 1024u * 1024u;
+    make_tmp(name);
+    stm_fs_format_opts fopts = default_format_opts();
+    fopts.device_size_bytes = 128u * MIB;
+    fopts.bootstrap_size_bytes = 8u * MIB;
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return NULL;
+    uint64_t dir = 0;
+    STM_ASSERT_OK(raw_dir_alloc(fs, stm_sync_inode_index(stm_fs_sync(fs)),
+                                &dir));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"x", 1,
+                                     0644u, 0, 0, out_x));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    return fs;
+}
+
+/* Assert that inode x's record at byte `at` is [off, off + len). */
+static void bclaim_record_is(stm_fs *fs, uint64_t x, uint64_t at,
+                             uint64_t off, uint64_t len)
+{
+    stm_extent_record e;
+    memset(&e, 0, sizeof e);
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(stm_fs_sync(fs)),
+                                       1, x, at, &e));
+    STM_ASSERT_EQ(e.off, off);
+    STM_ASSERT_EQ(e.len, len);
+}
+
+/* Eight adjacent one-block buffered writes drain as one record: one run,
+ * its seven pieces past the first more than any write alone needs. */
+STM_TEST(fs_adjacent_buffered_writes_drain_on_what_they_claimed) {
+    const uint64_t K = 4096u;
+    uint64_t x = 0;
+    stm_fs *fs = bclaim_pool("bclaim_adj", &x);
+    if (!fs) return;
+    uint8_t b[4096];
+    for (unsigned i = 0; i < 8u; i++) {
+        memset(b, 0x30 + (int)i, sizeof b);
+        STM_ASSERT_OK(stm_fs_write(fs, 1, x, (uint64_t)i * K, b, sizeof b));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    bclaim_record_is(fs, x, 0, 0, 8u * K);
+    for (unsigned i = 0; i < 8u; i++)
+        STM_ASSERT_EQ(mid_op_byte(fs, x, (uint64_t)i * K + 7u),
+                      (uint8_t)(0x30 + i));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+static unsigned bclaim_commits;
+
+static void bclaim_count_commit(bool locked, void *arg)
+{
+    (void)arg;
+    if (locked) bclaim_commits++;
+}
+
+/* A buffered write's drain is claimed on the records it meets as it goes
+ * into the buffer. Here its admission finds the epoch full, and the
+ * commit that empties it drains an earlier write first, merging a 4 MiB
+ * record with the 12 KiB one the write straddles: the write drains as a
+ * rewrite of 4 MiB + 24 KiB where its claim first read 24 KiB, in an
+ * epoch that holds nothing else. */
+STM_TEST(fs_a_buffered_write_admitted_across_a_commit_claims_the_merged_record) {
+    const uint64_t K = 4096u, MIB = 1024u * 1024u, M4 = 4u * MIB;
+    uint64_t x = 0;
+    stm_fs *fs = bclaim_pool("bclaim_commit", &x);
+    if (!fs) return;
+    STM_ASSERT_TRUE(mid_op_put(fs, x, 0, M4, 0x11));
+    STM_ASSERT_TRUE(mid_op_put(fs, x, M4, 3u * K, 0x22));
+    STM_ASSERT_TRUE(mid_op_put(fs, x, M4 + 3u * K, 3u * K, 0x33));
+    bclaim_record_is(fs, x, 0, 0, M4);
+    bclaim_record_is(fs, x, M4 + K, M4, 3u * K);
+    bclaim_record_is(fs, x, M4 + 4u * K, M4 + 3u * K, 3u * K);
+
+    uint8_t b[2u * 4096u];
+    memset(b, 0x44, sizeof b);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, M4 - K, b, sizeof b));
+    bclaim_commits = 0;
+    stm_fs_set_pressure_hook_for_test(fs, bclaim_count_commit, NULL);
+    stm_fs_refuse_admissions_for_test(fs, 1u);
+    memset(b, 0x66, sizeof b);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, M4 + 2u * K, b, sizeof b));
+    stm_fs_set_pressure_hook_for_test(fs, NULL, NULL);
+    STM_ASSERT_EQ(bclaim_commits, 1u);
+    bclaim_record_is(fs, x, M4 + 2u * K, 0, M4 + 3u * K);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(mid_op_byte(fs, x, 0), 0x11);
+    STM_ASSERT_EQ(mid_op_byte(fs, x, M4 - K), 0x44);
+    STM_ASSERT_EQ(mid_op_byte(fs, x, M4 + K - 16u), 0x44);
+    STM_ASSERT_EQ(mid_op_byte(fs, x, M4 + K), 0x22);
+    STM_ASSERT_EQ(mid_op_byte(fs, x, M4 + 2u * K), 0x66);
+    STM_ASSERT_EQ(mid_op_byte(fs, x, M4 + 4u * K - 16u), 0x66);
+    STM_ASSERT_EQ(mid_op_byte(fs, x, M4 + 4u * K), 0x33);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* Two one-block buffered writes either side of the boundary between two
+ * whole-recordsize records drain as one run covering both records, which
+ * takes 7 calls where each write alone covers one record in one. */
+STM_TEST(fs_buffered_writes_meeting_two_records_claim_their_merged_calls) {
+    const uint64_t K = 4096u, R = (uint64_t)STM_FS_RECORDSIZE_MAX;
+    uint64_t x = 0;
+    stm_fs *fs = bclaim_pool("bclaim_two", &x);
+    if (!fs) return;
+    STM_ASSERT_TRUE(mid_op_put(fs, x, 0, R, 0x11));
+    STM_ASSERT_TRUE(mid_op_put(fs, x, R, R, 0x22));
+    bclaim_record_is(fs, x, 0, 0, R);
+    bclaim_record_is(fs, x, R, R, R);
+    uint8_t b[4096];
+    memset(b, 0x33, sizeof b);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, R - K, b, sizeof b));
+    memset(b, 0x44, sizeof b);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, R, b, sizeof b));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(mid_op_byte(fs, x, 0), 0x11);
+    STM_ASSERT_EQ(mid_op_byte(fs, x, R - K), 0x33);
+    STM_ASSERT_EQ(mid_op_byte(fs, x, R), 0x44);
+    STM_ASSERT_EQ(mid_op_byte(fs, x, R + K), 0x22);
+    STM_ASSERT_EQ(mid_op_byte(fs, x, 2u * R - 16u), 0x22);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
 STM_TEST(fs_adjacent_buffered_appends_at_the_wall_still_commit) {
     bn_appends_at_the_wall("bn_app_adj", 1u);
 }
