@@ -25,10 +25,15 @@
 \*     FlushMid applies a mid's messages to its leaf in seq order;
 \*     newer overwrites older per key. Either may run between commits
 \*     (the size-triggered mini-consolidation flush).
-\*   - Commit drains every buffer to the leaves (every commit leaves
-\*     nothing buffered: the commit bound owes nothing for messages at
-\*     rest). A mid holding messages at rest that the engine has not
-\*     read since a mount is COLD; the commit must read it too.
+\*   - Commit drains every buffer to the leaves (every commit that
+\*     writes leaves nothing buffered: the commit bound owes nothing for
+\*     messages at rest after it). A mid holding messages at rest that
+\*     the engine has not read since a mount is COLD; the commit must
+\*     read it too. A commit with nothing to write -- no message since
+\*     the last commit (`wrote`, the engine's mint = base) and nothing
+\*     changed in memory (`dirty`, its resident tree clean) -- is IDLE:
+\*     it changes nothing and reads nothing, so an older pool's messages
+\*     at rest stay until a commit that writes (engine_idle_locked).
 \*   - An older pool committed the old way — flushing only a buffer
 \*     over its cap — so it can hold messages at rest in any buffer:
 \*     OldCommit, until the first mount of the new code (Remount, which
@@ -52,10 +57,11 @@
 \*                                from-init message stream would
 \*                                yield (catches reordering /
 \*                                drop bugs)
-\*   * DrainedAtCommit         — right after a commit, no buffer
-\*                                holds a message
+\*   * DrainedAtCommit         — right after a commit that had
+\*                                something to write, no buffer holds a
+\*                                message
 \*
-\* Seven buggy configs each violate one invariant:
+\* Eight buggy configs each violate one invariant:
 \*
 \*   * BuggyFlushReorders   — flush applies messages newest-first
 \*                             (so the OLDER write overwrites the
@@ -79,6 +85,13 @@
 \*                             them. Trips PerKeyNewestWins.
 \*   * BuggyMergeDropsKeys  — Merge moves none of the right leaf's
 \*                             entries. Trips PerKeyNewestWins.
+\*   * BuggyIdleIgnoresFlush — Commit is idle whenever no message came
+\*                             since the last commit, though a flush
+\*                             changed the tree in memory (the engine
+\*                             testing its mint counters, not its root's
+\*                             dirtiness): a cold mid stays buffered
+\*                             after a commit that had a flush to
+\*                             write. Trips DrainedAtCommit.
 
 EXTENDS Naturals, FiniteSets, Sequences, TLC
 
@@ -94,7 +107,8 @@ CONSTANTS
     BuggyCommitPartial,
     BuggyCommitSkipsCold,
     BuggyMergeBuffered,
-    BuggyMergeDropsKeys
+    BuggyMergeDropsKeys,
+    BuggyIdleIgnoresFlush
 
 ASSUME /\ Keys # {}
        /\ Values # {}
@@ -108,6 +122,7 @@ ASSUME /\ Keys # {}
        /\ BuggyCommitSkipsCold \in BOOLEAN
        /\ BuggyMergeBuffered   \in BOOLEAN
        /\ BuggyMergeDropsKeys  \in BOOLEAN
+       /\ BuggyIdleIgnoresFlush \in BOOLEAN
 
 NIL    == "NIL"
 INSERT == "INSERT"
@@ -131,10 +146,13 @@ VARIABLES
     resident,       \* mids read since the last mount
     old_pool,       \* still on the code that committed the old way
     at_commit,      \* the last action was a Commit
-    merged          \* both sides folded into the LEFT mid and leaf
+    merged,         \* both sides folded into the LEFT mid and leaf
+    wrote,          \* a message came since the last commit
+    dirty,          \* a flush, merge or split changed memory since it
+    commit_dirty    \* the last Commit had something to write
 
 vars == <<root_buffer, mid, left_kv, right_kv, next_seq, op_count, history,
-          resident, old_pool, at_commit, merged>>
+          resident, old_pool, at_commit, merged, wrote, dirty, commit_dirty>>
 
 \* --------------------------------------------------------------------------
 \* Helpers.
@@ -242,6 +260,9 @@ Init ==
     /\ old_pool    = TRUE
     /\ at_commit   = FALSE
     /\ merged      = FALSE
+    /\ wrote       = FALSE
+    /\ dirty       = FALSE
+    /\ commit_dirty = FALSE
 
 \* --------------------------------------------------------------------------
 \* Actions.
@@ -257,7 +278,9 @@ Insert(k, v) ==
     /\ next_seq' = next_seq + 1
     /\ op_count' = op_count + 1
     /\ at_commit' = FALSE
-    /\ UNCHANGED <<mid, left_kv, right_kv, resident, old_pool, merged>>
+    /\ wrote' = TRUE
+    /\ UNCHANGED <<mid, left_kv, right_kv, resident, old_pool, merged,
+                   dirty, commit_dirty>>
 
 Delete(k) ==
     /\ op_count < MaxOps
@@ -269,7 +292,9 @@ Delete(k) ==
     /\ next_seq' = next_seq + 1
     /\ op_count' = op_count + 1
     /\ at_commit' = FALSE
-    /\ UNCHANGED <<mid, left_kv, right_kv, resident, old_pool, merged>>
+    /\ wrote' = TRUE
+    /\ UNCHANGED <<mid, left_kv, right_kv, resident, old_pool, merged,
+                   dirty, commit_dirty>>
 
 \* Drop a message at drop_idx from a sequence, preserving order.
 DropAt(buf, drop_idx) ==
@@ -300,8 +325,9 @@ FlushRoot ==
                              {s \in {LEFT, RIGHT} : Side(moved, s) # << >>}
     /\ root_buffer' = << >>
     /\ at_commit' = FALSE
+    /\ dirty' = TRUE
     /\ UNCHANGED <<left_kv, right_kv, next_seq, op_count, history, old_pool,
-                   merged>>
+                   merged, wrote, commit_dirty>>
 
 \* FlushMid: apply a mid's messages to its leaf, then clear it.
 FlushMid(s) ==
@@ -312,17 +338,27 @@ FlushMid(s) ==
     /\ mid' = [mid EXCEPT ![s] = << >>]
     /\ resident' = resident \cup {s}
     /\ at_commit' = FALSE
+    /\ dirty' = TRUE
     /\ UNCHANGED <<root_buffer, next_seq, op_count, history, old_pool,
-                   merged>>
+                   merged, wrote, commit_dirty>>
 
-\* Commit (the new code): drain the root into the mids, then every mid
-\* into its leaf — a cold mid with messages at rest is read for it.
+\* Commit (the new code): with something to write, drain the root into
+\* the mids, then every mid into its leaf — a cold mid with messages at
+\* rest is read for it; with nothing, commit idle and change nothing.
 \* BuggyCommitPartial flushes nothing unless the root is full, and
 \* drains no mid; BuggyCommitSkipsCold drains only the mids read since
-\* the mount or filled by this commit.
+\* the mount or filled by this commit; BuggyIdleIgnoresFlush is idle
+\* whenever no message came, dirty or not.
+Idle == IF BuggyIdleIgnoresFlush THEN ~wrote ELSE ~wrote /\ ~dirty
+
 Commit ==
     /\ ~old_pool
-    /\ LET full    == Len(root_buffer) >= MaxBufferSize
+    /\ commit_dirty' = (wrote \/ dirty)
+    /\ wrote' = FALSE
+    /\ dirty' = FALSE
+    /\ IF Idle THEN UNCHANGED <<root_buffer, mid, left_kv, right_kv, resident>>
+       ELSE
+       LET full    == Len(root_buffer) >= MaxBufferSize
            flush   == ~BuggyCommitPartial \/ full
            newroot == IF flush THEN << >> ELSE root_buffer
            filled  == IF flush THEN [s \in {LEFT, RIGHT} |->
@@ -357,6 +393,9 @@ OldCommit ==
             /\ root_buffer' = << >>
        ELSE UNCHANGED <<root_buffer, mid>>
     /\ at_commit' = FALSE
+    /\ wrote' = FALSE
+    /\ dirty' = FALSE
+    /\ UNCHANGED commit_dirty
     /\ UNCHANGED <<left_kv, right_kv, next_seq, op_count, history, resident,
                    old_pool, merged>>
 
@@ -366,7 +405,7 @@ Remount ==
     /\ old_pool' = FALSE
     /\ at_commit' = FALSE
     /\ UNCHANGED <<root_buffer, mid, left_kv, right_kv, next_seq, op_count,
-                   history, merged>>
+                   history, merged, wrote, dirty, commit_dirty>>
 
 \* Merge (inside a commit, after its drain): the right side's mid and
 \* leaf fold into the left ones. BuggyMergeBuffered folds the right mid
@@ -386,8 +425,9 @@ Merge ==
     /\ mid'      = [s \in {LEFT, RIGHT} |-> << >>]
     /\ merged'   = TRUE
     /\ resident' = resident \cup {LEFT}
+    /\ dirty'    = TRUE
     /\ UNCHANGED <<root_buffer, next_seq, op_count, history, old_pool,
-                   at_commit>>
+                   at_commit, wrote, commit_dirty>>
 
 \* Split: the merged leaf and its mid split at Sep again; the mid's
 \* buffer is partitioned by the separator.
@@ -400,7 +440,9 @@ Split ==
     /\ merged'   = FALSE
     /\ resident' = resident \cup {LEFT, RIGHT}
     /\ at_commit' = FALSE
-    /\ UNCHANGED <<root_buffer, next_seq, op_count, history, old_pool>>
+    /\ dirty'    = TRUE
+    /\ UNCHANGED <<root_buffer, next_seq, op_count, history, old_pool,
+                   wrote, commit_dirty>>
 
 \* --------------------------------------------------------------------------
 \* Next.
@@ -446,11 +488,13 @@ FlushPreservesNewestWins ==
     AllEmpty =>
         \A k \in Keys : LookupChild(Route(k), k) = LogicalLookup(k)
 
-\* (4) DrainedAtCommit: a commit leaves no message buffered anywhere,
-\* cold mids included — what lets the commit bound charge nothing for
-\* messages at rest (btree_engine.h stm_btree_engine_debt_after).
+\* (4) DrainedAtCommit: a commit that had something to write leaves no
+\* message buffered anywhere, cold mids included — what lets the commit
+\* bound charge nothing for messages at rest after it
+\* (btree_engine.h stm_btree_engine_debt_after). An idle commit changes
+\* nothing; the debt still counts what it left at rest.
 DrainedAtCommit ==
-    at_commit => AllEmpty
+    at_commit /\ commit_dirty => AllEmpty
 
 \* --------------------------------------------------------------------------
 \* Type correctness.
@@ -469,6 +513,9 @@ TypeOK ==
     /\ old_pool \in BOOLEAN
     /\ at_commit \in BOOLEAN
     /\ merged \in BOOLEAN
+    /\ wrote \in BOOLEAN
+    /\ dirty \in BOOLEAN
+    /\ commit_dirty \in BOOLEAN
     /\ left_kv  \in [Keys -> Values \cup {NIL}]
     /\ right_kv \in [Keys -> Values \cup {NIL}]
     /\ next_seq \in 1..(MaxOps + 1)

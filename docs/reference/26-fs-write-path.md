@@ -330,6 +330,16 @@ atomic w.r.t. its drops:
   converges. `cur` always starts at an extent
   boundary or a hole, so by induction it never lands inside an extent.
 
+A direct write is admitted in segments (31-durability-commit.md section
+31.2.3): each at most a recordsize, its size update in the same span, and
+each ending where the split above would end a piece (`fs_direct_seg_end`):
+at the start of the record straddling the segment's end, or, when that
+record is longer than a recordsize (an older pool's uncapped cold
+record) and starts at or before the segment's start, at the last of its promote
+pieces' edges (`e.off + k * recordsize`) inside the segment. So no record
+or piece is rewritten by two segments, and a failure part way lands a
+prefix that ends on a record's edge.
+
 ## State machines
 
 INLINE → EXTENT is one-way (`inode.tla::OneWayInlineToExtent`): a write past

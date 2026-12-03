@@ -204,6 +204,141 @@ whole or not at all. Design: `docs/cf-4c-design.md`. SOTA parallels:
 Btrfs pinned-extents + delayed-refs + `flush_space`→`COMMIT_TRANS`; ZFS
 `ms_defer` 2-txg deferral + `async_destroy`; WAFL consistency-point deferral.
 
+### 31.2.3 Metadata admission: no commit fails for space (OPEN-BUGS (bn))
+
+Every metadata tree (each dataset's engine, the stores rewritten whole:
+dataset index, snapshot index, CAS index, dead lists, allocator roots)
+reserves its nodes from device 0's bootstrap pool, 16 KiB nodes taken
+singly or as eight-node units (one bitmap byte, an aligned "group"). A
+commit that cannot reserve fails, and a failed commit is crash-equivalent
+(R154): the filesystem wedges until remount. So no op may leave the next
+commit owing more than the pool holds. `src/fs/fs.c` admits every op
+before it mutates, against a sound bound on what the next commit writes.
+
+**The invariants** (stated here; the code comments name them where they
+lean on them):
+
+| | |
+|---|---|
+| INV-1 | A commit never fails for space on device 0's bootstrap once its ops were admitted. |
+| INV-2 | After any committed state reached by admitted ops, a minimal delete is admissible: a full area can always be cut down. |
+| INV-3 | `stm_btree_engine_commit_bound(debt, claim)` is at least the nodes the engine's commit writes, for every tree the engine's API builds (both write paths refuse a key over `STM_BTNODE_MSG_KEY_MAX`, so a leaf split promotes no longer key than the bound prices) and every claim; `stm_btree_engine_debt_after` bounds the post-commit shape (24-btree-engine.md). |
+| INV-4 | An admitted op is never refused later in its span, and an op refused with `STM_ENOSPC` has mutated nothing -- two stated exceptions below. |
+| INV-5 | The allocator's view (available nodes, whole groups, holes) never overstates what placement hands out inside a commit window (05-bootstrap-alloc.md). |
+
+**Epochs and claims.** An epoch is the span between two commits.
+`fs_admit_reset` starts one after every successful commit: it reads what
+the pool has available to the next commit (`stm_sync_meta_avail`: nodes,
+whole groups, holes), the units commit windows hold (`stm_sync_meta_held_units`),
+every store's size (`stm_sync_meta_store_sizes`), the free data runs, and
+every present dataset's engine debt (`stm_btree_engine_debt_get`: the tree's
+height, internal nodes, leaves, messages at rest). The debts are read
+before `admit_mu` (a tree's first read walks its internal nodes) under the
+commit's exclusion. A debt that does not read refuses only its own
+dataset's claims that epoch (`fs_admit_eng.err`), never the pool's: no op
+writes that tree, so its engine commits idle (below) and costs nothing.
+
+An op claims, before it mutates, an upper bound on what it adds:
+engine messages per dataset (`fs_claim`: puts, deletes, spill blocks, leaf
+bytes, and a `reach` -- the leaves a ranged claim can land on), extent
+writes per inode (`fs_ext_claim`: first pieces, further pieces each
+needing a whole free run, deletes, store drops), and store growth
+(`fs_claim_store`). `fs_admit_claims_locked` adds the claims to the
+epoch, re-evaluates each touched engine's `commit_bound`, converts the
+store growth to whole-store units (`stm_sync_meta_store_units`), and
+admits all or nothing: the epoch's engines' bounds plus eight nodes per
+store unit must fit the available nodes, and the whole groups they can
+break (`fs_commit_groups`: units, plus a group per eight single nodes
+past the holes) must fit the whole groups.
+
+An admission is made when the op's mutation span begins
+(`fs_txn_begin_claim`) or under `fs->global` EX. A commit waits out every
+span, so a claim never straddles a commit; a span that finds the epoch
+moved since its admission admits the op's whole claim again
+(`fs_admit_try_locked`, `whole`), with every message counted as its own
+leaf when its reach was read in an earlier epoch.
+
+**Refusal and the pressure commit.** A refused admission commits once
+(`fs_pressure_commit_locked`: drain the dirty buffer, `fs_sync_commit`),
+which starts an epoch with the debt flushed and the nodes it superseded
+back, then asks again (`fs_admit`); refused again, the op answers
+`STM_ENOSPC` before it mutates. A failed pressure commit wedges, as any
+failed commit does.
+
+**The deletes' reserve.** An op that may grow the metadata
+(`fs_mark_growing`, and deletes under a snapshot or clone, whose old nodes
+the snapshot keeps: `fs_mark_if_shared`) admits only while a minimal
+delete -- four puts: a dirent tombstone, the inode's unlink and free, the
+parent's stamp -- still fits after it (`fs_admit_reserve`): the worst
+dataset's minimal delete -- the larger of `commit_bound(debt_after(snap,
+claims), delete)` and `commit_bound(snap, delete)`, since a tree no op of
+the epoch writes keeps an older pool's messages at rest for the delete to
+drain --, and the stores at their sizes
+after this epoch's growth plus the delete's, each engine node of either
+commit counted as a dead-list entry. Store units commit windows hold
+since mount are credited (each is freed by the commit that next rewrites
+its store). Once a growing claim is in, the commit is a floored one: it
+arms the bootstrap's floor (`stm_sync_commit_floored`,
+`stm_bootstrap_commit_set_floor`), so its own reserves refuse rather than
+take the reserve; `meta_growing` keeps every later admission of the epoch
+keeping it too.
+
+**Buffered writes** are admitted at insert for the drains that write them
+(26-fs-write-path.md: `fs_buffered_ext`, the IOU noted under the buffer's
+lock by `fs_buffer_admit`, spent by `fs_iou_spend`). **Direct writes** go
+in admitted segments of at most a recordsize, each ending at a record's
+edge (`fs_direct_seg_end`), each with its size update in one span.
+**Cold migrates** are admitted from inside the sync under `s->lock`
+(`fs_migrate_gate`): the sync hands the gate the most chunks its cut can
+make (`sync_cold_chunks_max`: FastCDC ends every chunk but the last at
+least `min_size` in, the 4 KiB grid moves a cut half a block at most,
+and the recordsize cap adds a piece per recordsize); a whole-file migrate
+refused before a commit made room ends the migrate to commit and ask
+again, and only one refused right after a commit moves to the per-extent
+path.
+
+**The two stated exceptions to INV-4.** Unlink's name-back after a failed
+inode decrement, and rename's restore after a failed second half
+(`fs_rename_restore_claimed`), admit inside the span they repair
+(`fs_admit_in_span`). Claiming them up front would cost every unlink 64
+puts (`FS_DIRENT_ALLOC_PUTS`) and break the four-put minimal delete. They
+run only after an engine error; a refusal there wedges at the last good
+commit with the name intact (the tombstone never committed).
+
+**Trees no op writes.** Admission reads every dataset's debt each epoch,
+which opens its engine. An engine with nothing to commit -- a durable
+tree, no delta minted past what the last finalized commit consumed, the
+resident tree clean, no spill chain orphaned (`engine_idle_locked`) --
+commits idle: the window names the durable triple, and neither the debt
+read nor the root load runs, so a node of the tree that does not read
+fails only the ops that reach it. Messages an older pool left at rest
+stay there until a commit writes the tree (the debt counts them). A
+dataset with an empty root triple opens as a fresh engine; the dataset
+index skips at commit an engine `stm_btree_engine_untouched` names (no
+durable root, an empty leaf root with no chain, no prepend ever minted,
+nothing pending or orphaned), so a dataset nothing wrote keeps its empty
+triple, and admission gives it bound 0 and no reserve (OPEN-BUGS (bq)).
+
+**What is checked.** TESTING builds abort when a commit's engine writes
+pass the epoch's bound for it, when the stores grow past their claims
+(`fs_admit_check`, `fs_admit_check_stores`), when a drain needs more than
+its inserts admitted (`fs_iou_spend`; a retry after a drain that failed
+is excused up to what that drain spent), when a floored commit leaves less
+than the reserve it kept, and when a minimal delete after a floored
+commit charges more store units than that reserve held (`fs_admit_reset`).
+Test fixtures that write below the fs claim with
+`stm_fs_claim_raw_for_test`. Early reuse of PENDING nodes is not reached
+through the fs at the wall: about 129 of 504 nodes stay free at an 8 MiB
+test bootstrap (one op's worst case plus the reserve, a constant).
+
+**Not covered.** No floor on devices other than 0 (OPEN-BUGS (br)).
+Unlink deletes no record, so an unlink-only workload wins back no space at
+the wall (OPEN-BUGS (bw), vote pending). Receive (`src/send_recv/recv.c`)
+writes behind admission; it has no production caller (OPEN-BUGS (by)).
+A node that does not read on a dataset's extent path refuses the whole
+pool's mount (`stm_extent_index_mount_validate`, OPEN-BUGS (ca)), before
+admission sees it.
+
 ---
 
 ## 31.3 The superblock — redundancy + torn-write defense (`src/sb/mount.c`)
@@ -402,6 +537,18 @@ measured data), not part of the FLUSH-correctness fix.
   STM_ENOSPC, not wedged, no hang). `tests/bench_create_many.c` CHURN — the
   extent-unlink collapse (47,000 → 15 µs/file host, gen_delta 888 → 0).
 - `tests/bench_commit.c` (Area G) — the commit-throughput probe (31.7).
+- Metadata admission (§31.2.3): `tests/test_fs_write_path.c` (the
+  buffered appends at the wall, the migrate gate's one-run and
+  refused-then-whole cases, a dataset nothing wrote, a dataset whose debt
+  does not read, one nobody writes keeping an older pool's messages, empty
+  datasets costing no node), `tests/test_fs_windows.c` (the churn at the
+  area's wall beside a deleted snapshot and a wait-free reader),
+  `tests/test_fs_snapshot_lists.c`, `tests/test_corvus_mount.c` (direct
+  segments over a big cold record: whole, failing part way, from inside),
+  and `tests/test_btree_engine.c` (the commit bound under buffered debt,
+  older trees' drains, the idle commit over an unreadable tree, the key
+  cap, splits promoting keys at the cap); `tests/test_bootstrap.c` for the
+  floor, placement and the available view (05-bootstrap-alloc.md).
 
 ---
 
