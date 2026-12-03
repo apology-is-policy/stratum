@@ -235,6 +235,18 @@ stm_status stm_dirent_index_attach_dataset_index(stm_dirent_index *idx,
  *   - chain exhausted (STM_DIRENT_PROBE_MAX probes consumed without finding
  *     an install slot) → STM_ENOSPC.
  */
+/*
+ * The puts stm_dirent_alloc of `name` in dir_ino would write now -- its
+ * record and a tombstone on each later whiteout of the name -- were the
+ * name's own live record (if any) removed first, as a rename does.
+ * STM_ENOSPC: no slot in the probe chain. Writes nothing.
+ */
+STM_MUST_USE
+stm_status stm_dirent_alloc_peek(const stm_dirent_index *idx,
+                                 uint64_t dataset_id, uint64_t dir_ino,
+                                 const uint8_t *name, uint8_t name_len,
+                                 uint32_t *out_puts);
+
 STM_MUST_USE
 stm_status stm_dirent_alloc(stm_dirent_index *idx,
                                 uint64_t dataset_id, uint64_t dir_ino,

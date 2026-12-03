@@ -136,6 +136,17 @@ static void mid_rename_start(uint64_t dataset_id, uint64_t ino, void *arg)
     pthread_mutex_unlock(&w->mu);
 }
 
+/* A directory inode straight from the index, as a parent for the test's
+ * files, admitted first like any write. */
+static stm_status raw_dir_alloc(stm_fs *fs, stm_inode_index *iidx,
+                                uint64_t *out)
+{
+    stm_status s = stm_fs_claim_raw_for_test(fs, 1, 1u, 0u, 0u, 0u);
+    return s != STM_OK ? s
+                       : stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
+                                         0, 0, out);
+}
+
 STM_TEST(fs_a_reclaim_commit_waits_for_a_rename_between_its_steps) {
     make_tmp("mid_rename");
     stm_fs_format_opts fopts = default_format_opts();
@@ -148,7 +159,7 @@ STM_TEST(fs_a_reclaim_commit_waits_for_a_rename_between_its_steps) {
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, a = 0, b = 0, c = 0, d = 0, f = 0, got = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx,
                                      &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"a", 1,
                                         0644u, 0, 0, &a));
@@ -320,7 +331,7 @@ static void mid_op_leg(mid_op_kind k)
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, x = 0, y = 0, c = 0, d = 0, f = 0, sp = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx,
                                   &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"x", 1,
                                      0644u, 0, 0, &x));
@@ -535,7 +546,7 @@ STM_TEST(fs_a_truncate_that_reclaims_moves_an_inline_file_whole) {
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, x = 0, d = 0, f = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx,
                                   &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"x", 1,
                                      0644u, 0, 0, &x));
@@ -585,7 +596,7 @@ static stm_fs *partial_index_pool(const char *name, unsigned n,
     if (!fs) return NULL;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx,
                                   &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"x", 1,
                                      0644u, 0, 0, out_x));
@@ -705,7 +716,7 @@ STM_TEST(fs_a_reflink_whose_rollback_fails_answers_the_wedge) {
     stm_fs *fs = partial_index_pool("pi_reflink_back", 3u, &x);
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx,
                                   &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"y", 1,
                                      0644u, 0, 0, &y));
@@ -746,7 +757,7 @@ STM_TEST(fs_a_reflink_whose_rollback_works_answers_its_cause) {
     stm_fs *fs = partial_index_pool("pi_reflink_undone", 3u, &x);
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx,
                                   &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"y", 1,
                                      0644u, 0, 0, &y));
@@ -782,7 +793,7 @@ static void reflink_undo_leg(const char *name, bool at_insert)
     stm_fs *fs = partial_index_pool(name, 3u, &x);
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx,
                                   &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"y", 1,
                                      0644u, 0, 0, &y));
@@ -1018,7 +1029,7 @@ static stm_fs *short_write_pool(const char *name, int layout,
     if (!fs) return NULL;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, sp = 0, f = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx,
                                   &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"x", 1,
                                      0644u, 0, 0, out_x));
@@ -1059,7 +1070,7 @@ static void cover_admission_leg(const char *name, uint64_t spare, bool fits)
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, x = 0, sp = 0, f = 0, g = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx,
                                   &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"x", 1,
                                      0644u, 0, 0, &x));
@@ -1186,7 +1197,7 @@ STM_TEST(fs_an_inline_file_takes_a_write_over_4_recordsizes_at_its_cutover) {
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, f = 0, g = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx,
                                   &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"f", 1,
                                      0644u, 0, 0, &f));
@@ -1246,7 +1257,7 @@ static void drain_once_leg(const char *name, uint64_t spare)
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, sp = 0, f = 0, y = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx,
                                   &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"y", 1,
                                      0644u, 0, 0, &y));
@@ -1400,7 +1411,7 @@ static void peer_drain_leg(const char *name, bool hole)
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, sp = 0, f = 0, y = 0, z = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx, &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"y", 1, 0644u, 0, 0, &y));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"z", 1, 0644u, 0, 0, &z));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"s", 1, 0644u, 0, 0, &sp));
@@ -1521,7 +1532,7 @@ STM_TEST(fs_a_transition_whose_update_fails_after_a_peer_drain_wedges) {
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, sp = 0, f = 0, c = 0, z = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx, &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"c", 1, 0644u, 0, 0, &c));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"z", 1, 0644u, 0, 0, &z));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"s", 1, 0644u, 0, 0, &sp));
@@ -1675,7 +1686,7 @@ STM_TEST(fs_a_transition_whose_update_fails_during_a_peer_drain_wedges) {
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, sp = 0, f = 0, c = 0, z = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx, &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"c", 1, 0644u, 0, 0, &c));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"z", 1, 0644u, 0, 0, &z));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"s", 1, 0644u, 0, 0, &sp));
@@ -1760,7 +1771,7 @@ static void count_fail_leg(const char *name, bool count_fails)
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, c = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx,
                                   &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"c", 1,
                                      0644u, 0, 0, &c));
@@ -1845,7 +1856,7 @@ STM_TEST(fs_a_direct_write_leaves_the_blocks_buffered_writes_hold) {
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, x = 0, y = 0, f = 0, sp = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx, &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"x", 1, 0644u, 0, 0, &x));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"y", 1, 0644u, 0, 0, &y));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"f", 1, 0644u, 0, 0, &f));
@@ -1917,7 +1928,7 @@ STM_TEST(fs_a_refused_transition_spends_no_buffered_block) {
     uint64_t dir = 0, f = 0, sp = 0, z = 0;
     static uint64_t c[M];
     static bool acked[M];
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx, &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"f", 1, 0644u, 0, 0, &f));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"s", 1, 0644u, 0, 0, &sp));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"z", 1, 0644u, 0, 0, &z));
@@ -1979,7 +1990,7 @@ STM_TEST(fs_the_reclaim_never_commits_over_a_failed_drain) {
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, c = 0, pf = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx, &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"c", 1, 0644u, 0, 0, &c));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"p", 1, 0644u, 0, 0, &pf));
     STM_ASSERT_OK(stm_fs_write(fs, 1, c, 0, "abc", 3));
@@ -2033,7 +2044,7 @@ STM_TEST(fs_the_dirty_reservation_follows_the_buffer) {
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, a = 0, b = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx, &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"a", 1, 0644u, 0, 0, &a));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"b", 1, 0644u, 0, 0, &b));
     mid_op_put(fs, a, 0, 8192u, 0x11);
@@ -2083,7 +2094,7 @@ static stm_fs *slop_pool(const char *name, bool past, uint64_t *out_c)
     if (!fs) return NULL;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, c = 0, f = 0, g = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx, &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"c", 1, 0644u, 0, 0, &c));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"f", 1, 0644u, 0, 0, &f));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"g", 1, 0644u, 0, 0, &g));
@@ -2193,7 +2204,7 @@ static bool peer_charge_pool(const char *name, peer_charge *out)
     if (!fs) return false;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, c = 0, f = 0, g = 0, pf = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx, &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"c", 1, 0644u, 0, 0, &c));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"f", 1, 0644u, 0, 0, &f));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"g", 1, 0644u, 0, 0, &g));
@@ -2377,7 +2388,7 @@ static stm_fs *wedge_split_pool(const char *name, uint64_t *out_x)
     if (!fs) return NULL;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx,
                                   &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"x", 1,
                                      0644u, 0, 0, out_x));
@@ -2487,7 +2498,7 @@ STM_TEST(fs_a_transition_retried_after_a_reclaim_keeps_the_inline_bytes) {
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, c = 0, s = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx,
                                   &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"c", 1,
                                      0644u, 0, 0, &c));
@@ -2546,7 +2557,7 @@ STM_TEST(fs_a_write_far_past_a_small_file_is_sparse) {
     if (!fs) return;
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0, a = 0, b = 0, c = 0, e = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx,
                                   &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"a", 1,
                                      0644u, 0, 0, &a));
@@ -2667,11 +2678,14 @@ STM_TEST(fs_a_full_metadata_area_can_still_be_cut_down) {
     unlink(g_key_path);
 }
 
-/* OPEN-BUGS (bn) review round 1: every op that can grow the metadata keeps
- * the reserve in the commit that carries its change -- an op that writes
- * its own guard (a dataset or clone create), a snapshot whose record is
- * inserted after its own commit, a rollback whose swap follows its first
- * commit -- and a commit with no such op since the last clear does not. */
+/* OPEN-BUGS (bn): a commit keeps the deletes' reserve exactly when it
+ * carries a growing claim admitted since the last commit -- an op that
+ * writes its own guard (a dataset or clone create), a create, a
+ * snapshot's record (inserted after the snapshot's own commit, which
+ * keeps the reserve only for what came before it), a delete in a dataset
+ * a snapshot shares nodes with -- and not otherwise: a rollback only
+ * frees (its swap follows its first commit, both under fs->global EX),
+ * and a delete nothing shares frees what it rewrites. */
 STM_TEST(fs_each_op_that_grows_the_metadata_floors_its_commit) {
     make_tmp("bn_mark");
     stm_fs_format_opts fopts = default_format_opts();
@@ -2697,12 +2711,24 @@ STM_TEST(fs_each_op_that_grows_the_metadata_floors_its_commit) {
     STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
     n++;
 
-    uint64_t snap = 0;
+    uint64_t snap = 0, s0 = 0, w = 0;
     STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, "s1", 2, &snap));
-    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n);
     STM_ASSERT_OK(stm_fs_commit(fs));      /* carries the snapshot's record */
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
+    n++;
+    /* A create before the snapshot: its own commit keeps the reserve for
+     * it, and the next one for the record. */
+    STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)"w", 1,
+                                     0100644u, 0, 0, &w));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, "s0", 2, &s0));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
+    STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 2u);
     n += 2u;
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, s0, NULL));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n);
 
     STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)"x", 1,
                                      0100644u, 0, 0, &f));
@@ -2710,8 +2736,7 @@ STM_TEST(fs_each_op_that_grows_the_metadata_floors_its_commit) {
     STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
     n++;
     STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, ds, snap, false));
-    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 2u);
-    n += 2u;
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n);
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n);
 

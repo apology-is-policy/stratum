@@ -560,6 +560,59 @@ static stm_status alloc_validate_args(uint64_t dataset_id, uint64_t dir_ino,
     }
 }
 
+stm_status stm_dirent_alloc_peek(const stm_dirent_index *idx,
+                                 uint64_t dataset_id, uint64_t dir_ino,
+                                 const uint8_t *name, uint8_t name_len,
+                                 uint32_t *out_puts) {
+    if (!idx || !out_puts || !name) return STM_EINVAL;
+    *out_puts = 0;
+    if (dataset_id == 0u || dir_ino == 0u || name_len == 0u ||
+        name_len > STM_DIRENT_NAME_MAX)
+        return STM_EINVAL;
+    stm_dirent_index *m = (stm_dirent_index *)idx;
+    must_lock(idx_lock(m));
+    if (m->ds_idx == NULL) {
+        must_unlock(idx_lock(m));
+        return STM_EINVAL;
+    }
+    /* stm_dirent_alloc's walk, writing nothing; the name's own live
+     * record counts as a slot it may take, as after a rename's unlink. */
+    uint64_t hash_base = fnv1a64(name, (size_t)name_len);
+    bool have_install_slot = false, own_whiteout = false;
+    uint32_t n_later = 0;
+    for (uint32_t k = 0; k < STM_DIRENT_PROBE_MAX; k++) {
+        stm_dirent_record r;
+        bool found = false;
+        stm_status gs = di_engine_get(m, dataset_id, dir_ino,
+                                      hash_base + (uint64_t)k, &r, &found);
+        if (gs != STM_OK) {
+            must_unlock(idx_lock(m));
+            return gs;
+        }
+        if (!found) {
+            have_install_slot = true;
+            break;
+        }
+        if (record_is_tombstone(&r)) {
+            have_install_slot = true;
+            continue;
+        }
+        if (record_is_whiteout(&r)) {
+            if (record_name_eq(&r, name, name_len)) {
+                if (own_whiteout) n_later++;
+                own_whiteout = true;
+                have_install_slot = true;
+            }
+            continue;
+        }
+        if (record_name_eq(&r, name, name_len)) have_install_slot = true;
+    }
+    must_unlock(idx_lock(m));
+    if (!have_install_slot) return STM_ENOSPC;
+    *out_puts = 1u + n_later;
+    return STM_OK;
+}
+
 stm_status stm_dirent_alloc(stm_dirent_index *idx,
                                 uint64_t dataset_id, uint64_t dir_ino,
                                 const uint8_t *name, uint8_t name_len,

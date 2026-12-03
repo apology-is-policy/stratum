@@ -1242,6 +1242,15 @@ stm_status stm_extent_count_for_ino(const stm_extent_index *idx,
                                        uint64_t dataset_id, uint64_t ino,
                                        size_t *out_count);
 
+/*
+ * Count live extents for (ds, ino) up to `limit`: *out_count is the
+ * count, or `limit` when there are at least that many.
+ */
+STM_MUST_USE
+stm_status stm_extent_count_for_ino_upto(const stm_extent_index *idx,
+                                         uint64_t dataset_id, uint64_t ino,
+                                         size_t limit, size_t *out_count);
+
 /* ========================================================================= */
 /* Persistence (9.7-impl-1c-v: per-dataset metadata-tree engines).            */
 /*                                                                            */
