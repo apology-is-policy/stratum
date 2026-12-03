@@ -436,6 +436,7 @@ struct stm_fs {
      * start (fs_admit_reset checks it). */
     bool              check_res_armed;
     uint64_t          check_res_n, check_res_g;
+    uint64_t          check_res_units;  /* the store units that reserve held */
     /* fs_testing.h's knobs; they die with the fs, so a test that fails
      * while one is armed cannot leave it to the next. */
     stm_status free_fail_next;
@@ -791,9 +792,15 @@ static void fs_admit_eng_refresh(const stm_fs *fs, fs_admit_eng *e)
     e->res = stm_btree_engine_commit_bound(&after, &mn);
 }
 
+static uint64_t fs_admit_units(const stm_fs *fs,
+                               const stm_sync_store_growth *g,
+                               uint64_t engines);
+
 /* The deletes' reserve: a minimal delete in any dataset after this
  * commit, beside every unrooted dataset's first root, with every store
- * rewritten at its size after this epoch's growth. With `credit`, less
+ * rewritten at its size after this epoch's growth `g` and the nodes both
+ * commits write (`engines` and the delete's), each of which may append to
+ * a snapshot's dead list. With `credit`, less
  * the store units commits wrote since mount and still hold (each its
  * store's current copy): this commit frees each one whose store it
  * rewrites (free to the next commit; a failed free fails the commit), and
@@ -801,15 +808,24 @@ static void fs_admit_eng_refresh(const stm_fs *fs, fs_admit_eng *e)
  * is the size that copy was written at), so each such unit is owed back
  * as eight nodes and each aligned one as a whole group. Without, the
  * reserve as the delete needs it. Caller holds admit_mu. */
-static void fs_admit_reserve(const stm_fs *fs, uint64_t units, bool credit,
-                             uint64_t *out_n, uint64_t *out_g)
+static uint64_t fs_admit_reserve_engines(const stm_fs *fs)
 {
     uint64_t worst = 0, fresh = 0;
     for (uint32_t i = 0; i < fs->admit_n; i++) {
         if (fs->admit_eng[i].res > worst) worst = fs->admit_eng[i].res;
         if (fs->admit_eng[i].snap.fresh) fresh++;
     }
-    uint64_t b = fs_sat_add(worst, fresh);
+    return fs_sat_add(worst, fresh);
+}
+
+static void fs_admit_reserve(const stm_fs *fs, const stm_sync_store_growth *g,
+                             uint64_t engines, bool credit,
+                             uint64_t *out_n, uint64_t *out_g,
+                             uint64_t *out_units)
+{
+    uint64_t b = fs_admit_reserve_engines(fs);
+    uint64_t units = fs_admit_units(fs, g, fs_sat_add(engines, b));
+    if (out_units) *out_units = units;
     uint64_t un = units, ug = units;
     if (credit) {
         un = units > fs->admit_held_units ? units - fs->admit_held_units : 0;
@@ -820,11 +836,11 @@ static void fs_admit_reserve(const stm_fs *fs, uint64_t units, bool credit,
     *out_g = fs_sat_add(ug, fs_nodes_to_groups(b));
 }
 
-static bool fs_admit_fits(const stm_fs *fs, uint64_t engines, uint64_t units,
-                          bool growing)
+static bool fs_admit_fits(const stm_fs *fs, const stm_sync_store_growth *g,
+                          uint64_t engines, uint64_t units, bool growing)
 {
     uint64_t rn = 0, rg = 0;
-    if (growing) fs_admit_reserve(fs, units, true, &rn, &rg);
+    if (growing) fs_admit_reserve(fs, g, engines, true, &rn, &rg, NULL);
     uint64_t need_n = fs_sat_add(engines, fs_sat_mul(units, 8u));
     /* The holes are the commit's alone: the reserve is held in whole
      * groups (the commit's floor), as nothing says which holes the commit
@@ -1102,7 +1118,7 @@ static stm_status fs_admit_claims_locked(stm_fs *fs, const fs_claim_ent *src,
     }
 
     uint64_t units = fs_admit_units(fs, &g, engines);
-    if (!fs_admit_fits(fs, engines, units, growing)) {
+    if (!fs_admit_fits(fs, &g, engines, units, growing)) {
         for (uint32_t k = 0; k < nd; k++) *ents[k] = keep[k];
         /* An entry new here goes: every other was placed before it. */
         for (uint32_t i = 0; i < nx; i++) {
@@ -1133,7 +1149,8 @@ static stm_status fs_admit_split_locked(stm_fs *fs)
     fs->admit_runs = fs_sat_add(fs->admit_runs, 1u);
     fs_admit_recap_locked(fs);
     uint64_t units = fs_admit_units(fs, &fs->admit_growth, fs->admit_engines);
-    if (!fs_admit_fits(fs, fs->admit_engines, units, true)) {
+    if (!fs_admit_fits(fs, &fs->admit_growth, fs->admit_engines, units,
+                       true)) {
         fs->admit_runs--;
         fs_admit_recap_locked(fs);
         return STM_ENOSPC;
@@ -2775,6 +2792,7 @@ static void fs_admit_reset(stm_fs *fs)
     /* The floored commit just made left the reserve it stood for: the
      * floor held its credited part, and its frees and unwritten store
      * charges the rest. */
+    bool check_units = s == STM_OK && fs->check_res_armed;
     if (s == STM_OK && fs->check_res_armed &&
         (avail_n < fs->check_res_n || avail_g < fs->check_res_g)) {
         fprintf(stderr, "STRATUM-FS TESTING: after a floored commit %llu "
@@ -2851,6 +2869,22 @@ static void fs_admit_reset(stm_fs *fs)
     fs->admit_err = s;
     fs->admit_epoch++;
     atomic_store_explicit(&fs->meta_growing, false, memory_order_release);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    /* A minimal delete now charges the stores at the sizes the floored
+     * commit left, grown by the nodes it writes: within the store units
+     * that commit's reserve held. */
+    if (check_units && s == STM_OK) {
+        uint64_t need = fs_admit_units(fs, &fs->admit_growth,
+                                       fs_admit_reserve_engines(fs));
+        if (need > fs->check_res_units) {
+            fprintf(stderr, "STRATUM-FS TESTING: a minimal delete after a "
+                    "floored commit charges %llu store units, past the "
+                    "%llu its reserve held\n", (unsigned long long)need,
+                    (unsigned long long)fs->check_res_units);
+            abort();
+        }
+    }
+#endif
     pthread_mutex_unlock(&fs->admit_mu);
     free(tab);
     free(ids);
@@ -2858,11 +2892,11 @@ static void fs_admit_reset(stm_fs *fs)
 
 /* The deletes' reserve the next commit keeps, when it is a growing one. */
 static void fs_meta_reserve(stm_fs *fs, bool credit, uint64_t *out_nodes,
-                            uint64_t *out_groups)
+                            uint64_t *out_groups, uint64_t *out_units)
 {
     pthread_mutex_lock(&fs->admit_mu);
-    uint64_t units = fs_admit_units(fs, &fs->admit_growth, fs->admit_engines);
-    fs_admit_reserve(fs, units, credit, out_nodes, out_groups);
+    fs_admit_reserve(fs, &fs->admit_growth, fs->admit_engines, credit,
+                     out_nodes, out_groups, out_units);
     pthread_mutex_unlock(&fs->admit_mu);
 }
 
@@ -3000,13 +3034,13 @@ static stm_status fs_sync_commit(stm_fs *fs)
     uint64_t nodes = 0, groups = 0;
     bool floored = atomic_load_explicit(&fs->meta_growing,
                                         memory_order_acquire);
-    if (floored) fs_meta_reserve(fs, true, &nodes, &groups);
+    if (floored) fs_meta_reserve(fs, true, &nodes, &groups, NULL);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    uint64_t full_n = 0, full_g = 0;
+    uint64_t full_n = 0, full_g = 0, full_u = 0;
     if (floored) {
         atomic_fetch_add_explicit(&fs->floored_commits, 1u,
                                   memory_order_relaxed);
-        fs_meta_reserve(fs, false, &full_n, &full_g);
+        fs_meta_reserve(fs, false, &full_n, &full_g, &full_u);
     }
     fs_admit_check(fs, false);
 #endif
@@ -3018,6 +3052,7 @@ static stm_status fs_sync_commit(stm_fs *fs)
         fs->check_res_armed = floored;
         fs->check_res_n     = full_n;
         fs->check_res_g     = full_g;
+        fs->check_res_units = full_u;
 #endif
         fs_admit_reset(fs);
     }
@@ -3140,7 +3175,8 @@ static stm_status fs_admit_enter_new(stm_fs *fs, uint64_t ds)
         if (s == STM_OK) {
             uint64_t units = fs_admit_units(fs, &fs->admit_growth,
                                             fs->admit_engines);
-            if (!fs_admit_fits(fs, fs->admit_engines, units, true)) {
+            if (!fs_admit_fits(fs, &fs->admit_growth, fs->admit_engines,
+                               units, true)) {
                 fs->admit_n--;          /* the entry just appended */
                 fs->admit_engines = keep;
                 s = STM_ENOSPC;
@@ -3603,7 +3639,7 @@ static bool fs_read_hit_gate(void *arg, uint64_t ds, bool enter)
         fs_admit_eng_refresh(fs, e);
         uint64_t engines = fs_sat_add(fs->admit_engines - keep_bound, e->bound);
         uint64_t units = fs_admit_units(fs, &fs->admit_growth, engines);
-        if (fs_admit_fits(fs, engines, units, true)) {
+        if (fs_admit_fits(fs, &fs->admit_growth, engines, units, true)) {
             fs->admit_engines = engines;
             atomic_store_explicit(&fs->meta_growing, true,
                                   memory_order_release);
