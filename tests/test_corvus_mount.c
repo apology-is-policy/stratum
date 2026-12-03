@@ -4246,10 +4246,14 @@ static void r3_fail_third_piece(void *ctx)
  * edges are in the records beside it, and its split meets C inside. A
  * write replaces every record it overlaps whole, so the piece ending
  * inside C would take C's tail with it; the split promotes C first, so
- * that piece replaces only C's first piece. With `fail`, the piece after
- * it fails: the write lands a prefix and C's tail keeps its old bytes. */
-static void r3_direct_over_big(bool fail)
+ * that piece replaces only C's first piece. R3_FAIL: the piece after it
+ * fails, so the write lands a prefix and C's tail keeps its old bytes.
+ * R3_INSIDE: the write starts a megabyte into C, off its pieces' grid. */
+enum { R3_WHOLE, R3_FAIL, R3_INSIDE };
+
+static void r3_direct_over_big(int mode)
 {
+    const bool fail = mode == R3_FAIL;
     seal_pool sp;
     if (!seal_pool_open_sz(&sp, "r3dir", UINT64_C(1) << 30,
                            UINT64_C(128) << 20)) return;
@@ -4282,7 +4286,9 @@ static void r3_direct_over_big(bool fail)
     STM_ASSERT_EQ(c.kind, STM_EXTENT_KIND_COLD);
     STM_ASSERT_EQ(c.off, 22212608u);
     STM_ASSERT(c.len > REC);
-    const uint64_t lo = c.off - 4096u, hi = c.off + c.len + 4096u;
+    const uint64_t lo = mode == R3_INSIDE ? c.off + ((uint64_t)1 << 20)
+                                          : c.off - 4096u;
+    const uint64_t hi = c.off + c.len + 4096u;
     memset(all + lo, 'D', (size_t)(hi - lo));
     size_t wrote = 0;
     g_r3_writes = 0;
@@ -4301,13 +4307,19 @@ static void r3_direct_over_big(bool fail)
         STM_ASSERT_EQ(stm_bdev_inject_fired_count(stm_fs_bdev_for_test(sp.fs)), 1u);
         STM_ASSERT_EQ((uint64_t)wrote, c.off + REC - lo);
         memcpy(all + lo + wrote, old + lo + wrote, (size_t)(hi - lo - wrote));
-    } else {
+    } else if (mode == R3_WHOLE) {
         STM_ASSERT_EQ((uint64_t)wrote, hi - lo);
         /* B, C's first recordsize, C's tail and D's first recordsize
          * (D straddles hi): each record the write meets is written once,
          * though the write is a recordsize longer than one admitted
          * segment and starts off the record grid. */
         STM_ASSERT_EQ(g_r3_writes, 4);
+    } else {
+        STM_ASSERT_EQ((uint64_t)wrote, hi - lo);
+        /* C's first recordsize, C's tail and D's first recordsize: the
+         * first segment ends at the edge between C's pieces, not a
+         * recordsize from the write's start inside C's tail. */
+        STM_ASSERT_EQ(g_r3_writes, 3);
     }
     STM_ASSERT_OK(stm_fs_commit(sp.fs));
     STM_ASSERT_OK(stm_fs_fsync(sp.fs, ds, f, NULL));
@@ -4334,11 +4346,15 @@ static void r3_direct_over_big(bool fail)
 }
 
 STM_TEST(corvus_direct_write_over_a_whole_big_cold_record_promotes_it) {
-    r3_direct_over_big(false);
+    r3_direct_over_big(R3_WHOLE);
 }
 
 STM_TEST(corvus_direct_write_over_a_big_cold_record_failing_part_way_keeps_its_tail) {
-    r3_direct_over_big(true);
+    r3_direct_over_big(R3_FAIL);
+}
+
+STM_TEST(corvus_direct_write_from_inside_a_big_cold_record_writes_each_piece_once) {
+    r3_direct_over_big(R3_INSIDE);
 }
 
 /* After the first piece's device write: the second piece's fails. */

@@ -718,6 +718,10 @@ static stm_status engine_insert_locked(stm_btree_engine *eng,
      * entry could not fit even as a spilled indirection, is refused.
      * The arg-shape checks above pre-empt STM_EBUSY (R135 doctrine). */
     if (value_len > STM_BTREE_ENGINE_MAX_VALUE_BYTES) return STM_ERANGE;
+    /* The message path's key cap, so every leaf key is within it: a leaf
+     * split promotes a leaf key, and the commit bound prices a splice at
+     * the longer of this cap and the longest pivot the debt read. */
+    if (key_len > STM_BTNODE_MSG_KEY_MAX) return STM_ERANGE;
     size_t spilled_entry = (size_t)STM_BTNODE_ENTRY_HDR_SIZE + key_len +
                            ENG_VAL_TAG_SIZE + ENG_SPILL_INDIRECT_SIZE;
     if (spilled_entry > ENG_MAX_ITEM_BYTES) return STM_ERANGE;  /* key too big */
@@ -1970,9 +1974,9 @@ stm_status stm_btree_engine_insert_concurrent(stm_btree_engine *eng,
     if (value_len && !value)        return STM_EINVAL;
     (void)ebr;                             /* caller's pre-enter contract */
 
-    /* The serial insert's bounds, plus the buffered-message key bound
-     * (a delta must be expressible as an on-disk message — key_len:2
-     * on the wire, STM_METAKEY-scale by policy). */
+    /* The serial insert's bounds, its key cap among them (a delta must
+     * be expressible as an on-disk message — key_len:2 on the wire,
+     * STM_METAKEY-scale by policy). */
     if (value_len > STM_BTREE_ENGINE_MAX_VALUE_BYTES) return STM_ERANGE;
     if (key_len > STM_BTNODE_MSG_KEY_MAX)             return STM_ERANGE;
     size_t spilled_entry = (size_t)STM_BTNODE_ENTRY_HDR_SIZE + key_len +
@@ -4550,10 +4554,13 @@ _Static_assert(ENG_PAYLOAD_CAP / 2u > ENG_MAX_ITEM_BYTES,
  *   - Grown roots: each new level has at least two children per node,
  *     so G new levels need 2^G - 1 splits at the old top level, which
  *     splits no more often than the leaves.
- *   - Keys longer than the message cap (tests' serial inserts) leave
- *     f < 2, where a product may hold a single child: one split per level
- *     per leaf split up to the depth cap, and G counted against every
- *     split.
+ *   - A splice carries a leaf key a split promoted. Both write paths
+ *     refuse a key over the message cap, so a splice costs at most e with
+ *     the key priced at the longer of that cap and the longest pivot the
+ *     debt read (a tree forged below the API with longer leaf keys is
+ *     outside the bound). Pivots longer than the cap leave f < 2, where a
+ *     product may hold a single child: one split per level per leaf split
+ *     up to the depth cap, and G counted against every split.
  *   - Spill: each insert's value is written once, in whole blocks.
  */
 typedef struct {

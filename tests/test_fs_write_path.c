@@ -1156,6 +1156,130 @@ STM_TEST(fs_a_dataset_nothing_wrote_commits_no_tree_node) {
     unlink(g_key_path);
 }
 
+static stm_fs *bclaim_pool(const char *name, uint64_t *out_x);
+
+/* Messages an older pool's commit left at rest in dataset `ds`'s tree. */
+static uint64_t ds_msgs_at_rest(stm_fs *fs, uint64_t ds)
+{
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_dataset_index_get_engine(
+        stm_sync_dataset_index(stm_fs_sync(fs)), ds, &eng));
+    stm_btree_engine_debt d;
+    memset(&d, 0, sizeof d);
+    if (eng) STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    return d.msgs;
+}
+
+/* A dataset's tree holds messages an older pool left at rest, and no op
+ * writes it: its commit drains none of them, so it writes none of its
+ * tree. With `unread`, the epoch's read of its debt fails, so admission
+ * counts nothing for it; fs_admit_check aborts a commit that writes past
+ * that. */
+static void unwritten_tree_case(const char *name, bool unread)
+{
+    uint64_t x = 0;
+    stm_fs *fs = bclaim_pool(name, &x);
+    if (!fs) return;
+    uint64_t ds = 0, root = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "other", &ds));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds, 0755u, 0, 0, &root));
+    char nm[16];
+    for (unsigned i = 0; i < 800u; i++) {
+        int nl = snprintf(nm, sizeof nm, "f%u", i);
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)nm,
+                                         (uint8_t)nl, 0644u, 0, 0, &ino));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_btree_engine_set_partial_flush_for_test(true);
+    for (unsigned i = 0; i < 3u; i++) {
+        int nl = snprintf(nm, sizeof nm, "g%u", i);
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)nm,
+                                         (uint8_t)nl, 0644u, 0, 0, &ino));
+    }
+    if (unread) stm_fs_fail_debt_reads_for_test(fs, ds, STM_EIO);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_btree_engine_set_partial_flush_for_test(false);
+    stm_fs_fail_debt_reads_for_test(fs, 0, STM_OK);
+    uint64_t m = ds_msgs_at_rest(fs, ds);
+    uint64_t r0 = ds_tree_root(fs, ds);
+    STM_ASSERT(m > 0u);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, 0, "w", 1));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    fprintf(stderr, "    %s: %llu messages at rest, %llu after the commit\n",
+            unread ? "debt unread" : "debt read", (unsigned long long)m,
+            (unsigned long long)ds_msgs_at_rest(fs, ds));
+    STM_ASSERT_EQ(ds_msgs_at_rest(fs, ds), m);
+    STM_ASSERT_EQ(ds_tree_root(fs, ds), r0);
+    /* A write to it drains them. */
+    uint64_t ino = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)"h", 1,
+                                     0644u, 0, 0, &ino));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(ds_msgs_at_rest(fs, ds), 0u);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_dataset_whose_debt_does_not_read_commits_none_of_its_tree) {
+    unwritten_tree_case("unread_debt", true);
+}
+
+STM_TEST(fs_a_dataset_nobody_writes_keeps_older_messages_at_rest) {
+    unwritten_tree_case("unwritten_tree", false);
+}
+
+/* Datasets nothing writes cost admission no node: beside forty of them a
+ * pool fills to the wall with as many creates as beside none. */
+static unsigned creates_to_the_wall_beside(unsigned k)
+{
+    char tag[32];
+    snprintf(tag, sizeof tag, "empty_beside_%u", k);
+    make_tmp(tag);
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return 0;
+    uint64_t ds = 0, root = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "w", &ds));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds, 0755u, 0, 0, &root));
+    char nm[16];
+    for (unsigned i = 0; i < k; i++) {
+        uint64_t e = 0;
+        snprintf(nm, sizeof nm, "e%u", i);
+        STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, nm, &e));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    unsigned n = 0;
+    stm_status cs = STM_OK;
+    while (n < 100000u) {
+        int nl = snprintf(nm, sizeof nm, "f%u", n);
+        uint64_t ino = 0;
+        cs = stm_fs_create_file(fs, ds, root, (const uint8_t *)nm,
+                                (uint8_t)nl, 0644u, 0, 0, &ino);
+        if (cs != STM_OK) break;
+        n++;
+    }
+    STM_ASSERT_ERR(cs, STM_ENOSPC);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+    return n;
+}
+
+STM_TEST(fs_datasets_nothing_writes_cost_admission_no_node) {
+    unsigned a = creates_to_the_wall_beside(0);
+    unsigned b = creates_to_the_wall_beside(40);
+    fprintf(stderr, "    creates to the wall beside 0 empty datasets %u, "
+            "beside 40 %u\n", a, b);
+    STM_ASSERT_EQ(b, a);
+}
+
 /* A pool whose only free room is a spare, freed. Layout 0: x is one 0xAB
  * block and the spare 9 MiB, so a write's first 8 MiB piece fits and its
  * next does not. Layout 1: x is 4 MiB of 0xAB then 8 MiB of 0xCD, two

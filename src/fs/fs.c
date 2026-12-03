@@ -235,7 +235,7 @@ typedef struct {
  * have not yet spent (fs_iou_note_locked, fs_iou_spend). */
 typedef struct {
     fs_ext_claim c;
-    bool         failed;    /* a drain spent from it, then failed to write */
+    fs_ext_claim failed;    /* spent by drains that then failed to write */
 } fs_iou;
 
 /* An inode's extent range in the durable tree: its leaves, counted up to
@@ -777,8 +777,10 @@ static stm_btree_engine_claim fs_admit_eng_eff(const stm_fs *fs,
     return c;
 }
 
-/* An entry whose debt did not read admits nothing, so its commit writes
- * nothing of it. Caller holds admit_mu. */
+/* An entry whose debt did not read admits nothing, so no op writes its
+ * tree and its engine commits idle: no node read, none written. An
+ * unrooted tree no op writes stays unrooted (the dataset index skips it at
+ * commit, stm_btree_engine_untouched). Caller holds admit_mu. */
 static void fs_admit_eng_refresh(const stm_fs *fs, fs_admit_eng *e)
 {
     if (e->err != STM_OK) {
@@ -789,6 +791,8 @@ static void fs_admit_eng_refresh(const stm_fs *fs, fs_admit_eng *e)
     stm_btree_engine_debt after;
     fs_delete_min_claim(&mn);
     e->bound = stm_btree_engine_commit_bound(&e->snap, &c);
+    if (e->snap.fresh && c.puts == 0 && c.dels == 0 && c.spill == 0)
+        e->bound = 0;
     stm_btree_engine_debt_after(&e->snap, &c, &after);
     e->res = stm_btree_engine_commit_bound(&after, &mn);
     /* A tree no op of the epoch writes commits nothing (an idle engine),
@@ -803,7 +807,8 @@ static uint64_t fs_admit_units(const stm_fs *fs,
                                uint64_t engines);
 
 /* The deletes' reserve: a minimal delete in any dataset after this
- * commit, beside every unrooted dataset's first root, with every store
+ * commit (an unrooted dataset writes nothing until an op roots it), with
+ * every store
  * rewritten at its size after this epoch's growth `g` and the nodes both
  * commits write (`engines` and the delete's), each of which may append to
  * a snapshot's dead list. With `credit`, less
@@ -816,12 +821,10 @@ static uint64_t fs_admit_units(const stm_fs *fs,
  * reserve as the delete needs it. Caller holds admit_mu. */
 static uint64_t fs_admit_reserve_engines(const stm_fs *fs)
 {
-    uint64_t worst = 0, fresh = 0;
-    for (uint32_t i = 0; i < fs->admit_n; i++) {
+    uint64_t worst = 0;
+    for (uint32_t i = 0; i < fs->admit_n; i++)
         if (fs->admit_eng[i].res > worst) worst = fs->admit_eng[i].res;
-        if (fs->admit_eng[i].snap.fresh) fresh++;
-    }
-    return fs_sat_add(worst, fresh);
+    return worst;
 }
 
 static void fs_admit_reserve(const stm_fs *fs, const stm_sync_store_growth *g,
@@ -3545,13 +3548,14 @@ static void fs_iou_unnote_locked(stm_fs *fs, const fs_ext_claim *x)
     u->c.drops  = fs_sat_sub(u->c.drops, x->drops);
 }
 
-/* A drain of inode `ino` spent from its IOU and then failed to write: the
- * run stays buffered and its next drain spends again. */
-static void fs_iou_mark_failed(stm_fs *fs, uint64_t ds, uint64_t ino)
+/* A drain spent `spent` from its inode's IOU and then failed to write:
+ * the run stays buffered and its next drain spends again, short by at
+ * most what this one spent. */
+static void fs_iou_mark_failed(stm_fs *fs, const fs_ext_claim *spent)
 {
     pthread_mutex_lock(&fs->admit_mu);
-    fs_iou *u = fs_iou_find(fs, ds, ino);
-    if (u) u->failed = true;
+    fs_iou *u = fs_iou_find(fs, spent->ds, spent->ino);
+    if (u) fs_ext_add(&u->failed, spent);
     pthread_mutex_unlock(&fs->admit_mu);
 }
 
@@ -3580,15 +3584,33 @@ static stm_status fs_iou_spend(stm_fs *fs, const fs_ext_claim *need)
     bool short_of = rest.puts || rest.frag || rest.pieces || rest.dels ||
                     rest.drops;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (short_of && !(u && u->failed)) {
+    /* Only a retry's shortfall, up to what the failed drains spent, is
+     * expected; a spend that goes through uses that excuse up. */
+    fs_ext_claim excused = { .ds = need->ds, .ino = need->ino };
+    fs_ext_claim unexcused = rest;
+    if (u) {
+        excused.puts   = rest.puts   < u->failed.puts   ? rest.puts   : u->failed.puts;
+        excused.frag   = rest.frag   < u->failed.frag   ? rest.frag   : u->failed.frag;
+        excused.pieces = rest.pieces < u->failed.pieces ? rest.pieces : u->failed.pieces;
+        excused.dels   = rest.dels   < u->failed.dels   ? rest.dels   : u->failed.dels;
+        excused.drops  = rest.drops  < u->failed.drops  ? rest.drops  : u->failed.drops;
+        unexcused.puts   -= excused.puts;
+        unexcused.frag   -= excused.frag;
+        unexcused.pieces -= excused.pieces;
+        unexcused.dels   -= excused.dels;
+        unexcused.drops  -= excused.drops;
+    }
+    if (unexcused.puts || unexcused.frag || unexcused.pieces ||
+        unexcused.dels || unexcused.drops) {
         fprintf(stderr, "STRATUM-FS TESTING: a drain of dataset %llu inode "
                 "%llu needs more than its inserts admitted: puts %llu frag "
                 "%llu pieces %llu dels %llu drops %llu over\n",
                 (unsigned long long)need->ds, (unsigned long long)need->ino,
-                (unsigned long long)rest.puts, (unsigned long long)rest.frag,
-                (unsigned long long)rest.pieces,
-                (unsigned long long)rest.dels,
-                (unsigned long long)rest.drops);
+                (unsigned long long)unexcused.puts,
+                (unsigned long long)unexcused.frag,
+                (unsigned long long)unexcused.pieces,
+                (unsigned long long)unexcused.dels,
+                (unsigned long long)unexcused.drops);
         abort();
     }
 #endif
@@ -3601,6 +3623,13 @@ static stm_status fs_iou_spend(stm_fs *fs, const fs_ext_claim *need)
         u->c.pieces = fs_sat_sub(u->c.pieces, need->pieces);
         u->c.dels   = fs_sat_sub(u->c.dels, need->dels);
         u->c.drops  = fs_sat_sub(u->c.drops, need->drops);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        u->failed.puts   -= excused.puts;
+        u->failed.frag   -= excused.frag;
+        u->failed.pieces -= excused.pieces;
+        u->failed.dels   -= excused.dels;
+        u->failed.drops  -= excused.drops;
+#endif
     }
     pthread_mutex_unlock(&fs->admit_mu);
     if (s != STM_OK) fs_drain_refused_here = true;
@@ -4695,9 +4724,10 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
         /* The write spends what its inserts admitted, and the blocks its
          * ranges hold in the reservation. */
         uint64_t lo = 0, hi = 0;
+        fs_ext_claim need = { .ds = ds, .ino = ino };
         drc = fs_cover_span_locked(fs, ds, ino, off, len, &lo, &hi);
         if (drc == STM_OK) {
-            fs_ext_claim need = fs_span_ext(ds, ino, lo, hi);
+            need = fs_span_ext(ds, ino, lo, hi);
             drc = fs_iou_spend(fs, &need);
         }
         if (drc == STM_OK) {
@@ -4706,7 +4736,7 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
                                                  (size_t)len, &landed, view,
                                                  out_end, &unw);
             stm_sync_drain_end(fs->sync);
-            if (drc != STM_OK) fs_iou_mark_failed(fs, ds, ino);
+            if (drc != STM_OK) fs_iou_mark_failed(fs, &need);
         }
     }
     /* A run whose write fails on one of its file's records (one off the
