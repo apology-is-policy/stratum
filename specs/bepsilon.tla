@@ -33,6 +33,12 @@
 \*     over its cap — so it can hold messages at rest in any buffer:
 \*     OldCommit, until the first mount of the new code (Remount, which
 \*     also leaves every mid cold).
+\*   - Merge (vote 173: a commit merges an under-full node into its
+\*     sibling after the drain) folds both sides into one mid over one
+\*     leaf, so every key routes LEFT; only nodes with empty buffers
+\*     merge, under a parent whose buffer is empty. Split undoes it, the
+\*     mid's buffer partitioned at Sep (node.c eng_split_internal).
+\*     Messages route by key when delivered, as the flush does.
 \*
 \* Proved invariants:
 \*
@@ -49,7 +55,7 @@
 \*   * DrainedAtCommit         — right after a commit, no buffer
 \*                                holds a message
 \*
-\* Five buggy configs each violate one invariant:
+\* Seven buggy configs each violate one invariant:
 \*
 \*   * BuggyFlushReorders   — flush applies messages newest-first
 \*                             (so the OLDER write overwrites the
@@ -68,6 +74,11 @@
 \*                             since the mount (or fills itself), so an
 \*                             older pool's messages at rest in a cold
 \*                             mid stay buffered. Trips DrainedAtCommit.
+\*   * BuggyMergeBuffered   — Merge folds the right side in while its
+\*                             mid still buffers messages, and loses
+\*                             them. Trips PerKeyNewestWins.
+\*   * BuggyMergeDropsKeys  — Merge moves none of the right leaf's
+\*                             entries. Trips PerKeyNewestWins.
 
 EXTENDS Naturals, FiniteSets, Sequences, TLC
 
@@ -81,7 +92,9 @@ CONSTANTS
     BuggyFlushDrops,
     BuggyOverflow,
     BuggyCommitPartial,
-    BuggyCommitSkipsCold
+    BuggyCommitSkipsCold,
+    BuggyMergeBuffered,
+    BuggyMergeDropsKeys
 
 ASSUME /\ Keys # {}
        /\ Values # {}
@@ -93,6 +106,8 @@ ASSUME /\ Keys # {}
        /\ BuggyOverflow      \in BOOLEAN
        /\ BuggyCommitPartial   \in BOOLEAN
        /\ BuggyCommitSkipsCold \in BOOLEAN
+       /\ BuggyMergeBuffered   \in BOOLEAN
+       /\ BuggyMergeDropsKeys  \in BOOLEAN
 
 NIL    == "NIL"
 INSERT == "INSERT"
@@ -115,19 +130,22 @@ VARIABLES
                     \* used to define the "logical" reference value
     resident,       \* mids read since the last mount
     old_pool,       \* still on the code that committed the old way
-    at_commit       \* the last action was a Commit
+    at_commit,      \* the last action was a Commit
+    merged          \* both sides folded into the LEFT mid and leaf
 
 vars == <<root_buffer, mid, left_kv, right_kv, next_seq, op_count, history,
-          resident, old_pool, at_commit>>
+          resident, old_pool, at_commit, merged>>
 
 \* --------------------------------------------------------------------------
 \* Helpers.
 \* --------------------------------------------------------------------------
 
+\* The side a key belongs to by Sep, and the side it routes to now.
 Target(k) == IF k < Sep THEN LEFT ELSE RIGHT
+Route(k)  == IF merged THEN LEFT ELSE Target(k)
 
 Msg(op, key, value, seq) ==
-    [op |-> op, key |-> key, value |-> value, seq |-> seq, target |-> Target(key)]
+    [op |-> op, key |-> key, value |-> value, seq |-> seq]
 
 LookupChild(target, k) ==
     IF target = LEFT THEN left_kv[k] ELSE right_kv[k]
@@ -148,7 +166,7 @@ WalkBufferRev(buf, idx, k, below) ==
                 WalkBufferRev(buf, idx - 1, k, below)
 
 Lookup(k) ==
-    LET s == Target(k)
+    LET s == Route(k)
     IN  WalkBufferRev(root_buffer, Len(root_buffer), k,
             WalkBufferRev(mid[s], Len(mid[s]), k, LookupChild(s, k)))
 
@@ -160,7 +178,7 @@ AllEmpty ==
 \* Apply a single message to one of two leaves; the OTHER leaf is unchanged.
 \* Returns << new_left, new_right >>.
 ApplyMsg(left, right, m) ==
-    IF m.target = LEFT THEN
+    IF Route(m.key) = LEFT THEN
         << [k \in DOMAIN left |->
               IF k = m.key THEN
                   (IF m.op = INSERT THEN m.value ELSE NIL)
@@ -196,15 +214,17 @@ ApplyNewestFirst(msgs, idx, left, right) ==
         LET nlnr == ApplyMsg(left, right, msgs[idx])
         IN  ApplyNewestFirst(msgs, idx - 1, nlnr[1], nlnr[2])
 
-\* Reference: what should each leaf hold given the full history
-\* applied from a fresh (all-NIL) state, oldest-first.
+\* Reference: what k holds given the full history from a fresh
+\* (all-NIL) state -- its newest message decides.
 EmptyKV == [k \in Keys |-> NIL]
-LogicalLeaves ==
-    ApplyOldestFirst(history, 1, EmptyKV, EmptyKV)
+RECURSIVE LastOf(_, _, _)
+LastOf(h, idx, k) ==
+    IF idx = 0 THEN NIL
+    ELSE IF h[idx].key = k
+         THEN (IF h[idx].op = INSERT THEN h[idx].value ELSE NIL)
+         ELSE LastOf(h, idx - 1, k)
 
-LogicalLookup(k) ==
-    LET leaves == LogicalLeaves
-    IN  IF Target(k) = LEFT THEN leaves[1][k] ELSE leaves[2][k]
+LogicalLookup(k) == LastOf(history, Len(history), k)
 
 \* --------------------------------------------------------------------------
 \* Initial state.
@@ -221,6 +241,7 @@ Init ==
     /\ resident    = {}
     /\ old_pool    = TRUE
     /\ at_commit   = FALSE
+    /\ merged      = FALSE
 
 \* --------------------------------------------------------------------------
 \* Actions.
@@ -236,7 +257,7 @@ Insert(k, v) ==
     /\ next_seq' = next_seq + 1
     /\ op_count' = op_count + 1
     /\ at_commit' = FALSE
-    /\ UNCHANGED <<mid, left_kv, right_kv, resident, old_pool>>
+    /\ UNCHANGED <<mid, left_kv, right_kv, resident, old_pool, merged>>
 
 Delete(k) ==
     /\ op_count < MaxOps
@@ -248,7 +269,7 @@ Delete(k) ==
     /\ next_seq' = next_seq + 1
     /\ op_count' = op_count + 1
     /\ at_commit' = FALSE
-    /\ UNCHANGED <<mid, left_kv, right_kv, resident, old_pool>>
+    /\ UNCHANGED <<mid, left_kv, right_kv, resident, old_pool, merged>>
 
 \* Drop a message at drop_idx from a sequence, preserving order.
 DropAt(buf, drop_idx) ==
@@ -256,7 +277,7 @@ DropAt(buf, drop_idx) ==
         IF i < drop_idx THEN buf[i] ELSE buf[i + 1]]
 
 \* The messages of buf bound for side s, in order.
-Side(buf, s) == SelectSeq(buf, LAMBDA m : m.target = s)
+Side(buf, s) == SelectSeq(buf, LAMBDA m : Route(m.key) = s)
 
 \* Apply msgs to side s's leaf; the other leaf is unchanged. The bug
 \* flags choose the order (BuggyFlushReorders: newest-first, so an older
@@ -279,7 +300,8 @@ FlushRoot ==
                              {s \in {LEFT, RIGHT} : Side(moved, s) # << >>}
     /\ root_buffer' = << >>
     /\ at_commit' = FALSE
-    /\ UNCHANGED <<left_kv, right_kv, next_seq, op_count, history, old_pool>>
+    /\ UNCHANGED <<left_kv, right_kv, next_seq, op_count, history, old_pool,
+                   merged>>
 
 \* FlushMid: apply a mid's messages to its leaf, then clear it.
 FlushMid(s) ==
@@ -290,7 +312,8 @@ FlushMid(s) ==
     /\ mid' = [mid EXCEPT ![s] = << >>]
     /\ resident' = resident \cup {s}
     /\ at_commit' = FALSE
-    /\ UNCHANGED <<root_buffer, next_seq, op_count, history, old_pool>>
+    /\ UNCHANGED <<root_buffer, next_seq, op_count, history, old_pool,
+                   merged>>
 
 \* Commit (the new code): drain the root into the mids, then every mid
 \* into its leaf — a cold mid with messages at rest is read for it.
@@ -323,7 +346,7 @@ Commit ==
            /\ right_kv' = l2[2]
            /\ resident' = resident \cup got \cup drained
     /\ at_commit' = TRUE
-    /\ UNCHANGED <<next_seq, op_count, history, old_pool>>
+    /\ UNCHANGED <<next_seq, op_count, history, old_pool, merged>>
 
 \* OldCommit (an older pool's code): flush only a full root buffer;
 \* the mids keep their messages at rest.
@@ -335,7 +358,7 @@ OldCommit ==
        ELSE UNCHANGED <<root_buffer, mid>>
     /\ at_commit' = FALSE
     /\ UNCHANGED <<left_kv, right_kv, next_seq, op_count, history, resident,
-                   old_pool>>
+                   old_pool, merged>>
 
 \* Remount: nothing stays in memory; the first one runs the new code.
 Remount ==
@@ -343,7 +366,41 @@ Remount ==
     /\ old_pool' = FALSE
     /\ at_commit' = FALSE
     /\ UNCHANGED <<root_buffer, mid, left_kv, right_kv, next_seq, op_count,
-                   history>>
+                   history, merged>>
+
+\* Merge (inside a commit, after its drain): the right side's mid and
+\* leaf fold into the left ones. BuggyMergeBuffered folds the right mid
+\* in while it still buffers messages and loses them; BuggyMergeDropsKeys
+\* moves none of the right leaf's entries.
+Merge ==
+    /\ ~merged
+    /\ ~old_pool
+    /\ root_buffer = << >>
+    /\ mid[LEFT] = << >>
+    /\ \/ mid[RIGHT] = << >>
+       \/ BuggyMergeBuffered
+    /\ left_kv'  = IF BuggyMergeDropsKeys THEN left_kv
+                   ELSE [k \in Keys |-> IF Target(k) = LEFT THEN left_kv[k]
+                                                         ELSE right_kv[k]]
+    /\ right_kv' = EmptyKV
+    /\ mid'      = [s \in {LEFT, RIGHT} |-> << >>]
+    /\ merged'   = TRUE
+    /\ resident' = resident \cup {LEFT}
+    /\ UNCHANGED <<root_buffer, next_seq, op_count, history, old_pool,
+                   at_commit>>
+
+\* Split: the merged leaf and its mid split at Sep again; the mid's
+\* buffer is partitioned by the separator.
+Split ==
+    /\ merged
+    /\ left_kv'  = [k \in Keys |-> IF Target(k) = LEFT THEN left_kv[k] ELSE NIL]
+    /\ right_kv' = [k \in Keys |-> IF Target(k) = RIGHT THEN left_kv[k] ELSE NIL]
+    /\ mid'      = [s \in {LEFT, RIGHT} |->
+                       SelectSeq(mid[LEFT], LAMBDA m : Target(m.key) = s)]
+    /\ merged'   = FALSE
+    /\ resident' = resident \cup {LEFT, RIGHT}
+    /\ at_commit' = FALSE
+    /\ UNCHANGED <<root_buffer, next_seq, op_count, history, old_pool>>
 
 \* --------------------------------------------------------------------------
 \* Next.
@@ -357,6 +414,8 @@ Next ==
     \/ Commit
     \/ OldCommit
     \/ (old_pool \/ resident # {}) /\ Remount
+    \/ Merge
+    \/ Split
 
 Spec == Init /\ [][Next]_vars
 
@@ -385,7 +444,7 @@ PerKeyNewestWins ==
 \* was masking the leaf's stale state).
 FlushPreservesNewestWins ==
     AllEmpty =>
-        \A k \in Keys : LookupChild(Target(k), k) = LogicalLookup(k)
+        \A k \in Keys : LookupChild(Route(k), k) = LogicalLookup(k)
 
 \* (4) DrainedAtCommit: a commit leaves no message buffered anywhere,
 \* cold mids included — what lets the commit bound charge nothing for
@@ -398,11 +457,9 @@ DrainedAtCommit ==
 \* --------------------------------------------------------------------------
 
 Ops == {INSERT, DELETE}
-Targets == {LEFT, RIGHT}
 MsgType == [op: Ops, key: Keys,
              value: Values \cup {NIL},
-             seq: 1..(MaxOps + 1),
-             target: Targets]
+             seq: 1..(MaxOps + 1)]
 
 TypeOK ==
     /\ root_buffer \in Seq(MsgType)
@@ -411,6 +468,7 @@ TypeOK ==
     /\ resident \subseteq {LEFT, RIGHT}
     /\ old_pool \in BOOLEAN
     /\ at_commit \in BOOLEAN
+    /\ merged \in BOOLEAN
     /\ left_kv  \in [Keys -> Values \cup {NIL}]
     /\ right_kv \in [Keys -> Values \cup {NIL}]
     /\ next_seq \in 1..(MaxOps + 1)

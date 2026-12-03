@@ -723,9 +723,9 @@ stm_status stm_btree_engine_stats_get(stm_btree_engine *eng,
 /*
  * The durable tree's shape at the last commit's end, and the messages
  * prepended since. The next commit writes only the root, nodes that
- * receive a message, split products and grown roots (the engine never
- * merges), so these bound it whatever the flush does with the buffered
- * messages it hands down whole.
+ * receive a message, split products and grown roots (a merge writes its
+ * product in place of one of those), so these bound it whatever the
+ * flush does with the buffered messages it hands down whole.
  */
 typedef struct {
     uint64_t internal;      /* internal nodes                              */

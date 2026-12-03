@@ -938,8 +938,8 @@ stm_status eng_leaf_append(eng_node *n,
  * stored out-of-line, the paddrs of its on-disk spill chain are
  * appended to `orphan_sink` so the next commit supersedes them. The
  * append is the only fallible step and it reserves before it mutates,
- * so on STM_ENOMEM the leaf is left unchanged. The leaf is NOT merged
- * or rebalanced — it may be left empty. */
+ * so on STM_ENOMEM the leaf is left unchanged. The leaf may be left
+ * empty; the commit merges an under-full leaf it rewrites. */
 STM_MUST_USE
 stm_status eng_leaf_remove(eng_node *n, uint32_t idx, paddr_vec *orphan_sink);
 
@@ -971,6 +971,26 @@ stm_status eng_split_leaf(eng_node *n, eng_node **out_right,
 STM_MUST_USE
 stm_status eng_split_internal(eng_node *n, eng_node **out_right,
                                uint8_t **out_sep_key, uint32_t *out_sep_len);
+
+/* Move every entry of leaf `right` onto the end of leaf `left` (right
+ * holds the higher keys); `right` is left empty and its key / value /
+ * spill ownership moves with the entries. On STM_ENOMEM both are
+ * unchanged. */
+STM_MUST_USE
+stm_status eng_leaf_absorb(eng_node *left, eng_node *right);
+
+/* Append the separator and every pivot and child slot of internal
+ * `right` to internal `left`; neither may hold a buffered message.
+ * `sep_key` ownership transfers on STM_OK; `right` is left with no
+ * pivots and no linked child. On STM_ENOMEM both are unchanged. */
+STM_MUST_USE
+stm_status eng_internal_absorb(eng_node *left, uint8_t *sep_key,
+                                uint32_t sep_len, eng_node *right);
+
+/* Remove pivot `at` and child slot at+1 from internal `n` (at <
+ * n_pivots), returning the pivot key (ownership to the caller).
+ * Infallible. */
+uint8_t   *eng_internal_unsplice(eng_node *n, uint32_t at, uint32_t *out_len);
 
 /*
  * Bε flush of one internal node's message buffer (9.8-BE-flush,

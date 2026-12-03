@@ -4088,6 +4088,17 @@ STM_TEST(engine_flush_splits_leaf_and_grows_root) {
 
     eng_node *leaf0 = forge_leaf2("a1", "xx", "b2", "yy");
     eng_node *leaf2 = forge_leaf2("r1", "zz", "s2", "ww");
+    /* The outer leaves hold over a quarter of a node, so no merge undoes
+     * the grow this test is about. */
+    static uint8_t fat[1000];
+    memset(fat, 0x33, sizeof fat);
+    for (uint32_t i = 0; i < 5u; i++) {
+        char fk[4];
+        snprintf(fk, sizeof fk, "c%u", i);
+        STM_ASSERT_OK(eng_leaf_put(leaf0, fk, 2, fat, sizeof fat));
+        snprintf(fk, sizeof fk, "t%u", i);
+        STM_ASSERT_OK(eng_leaf_put(leaf2, fk, 2, fat, sizeof fat));
+    }
     eng_node *leaf1 = eng_node_new_leaf();
     STM_ASSERT(leaf1 != NULL);
     STM_ASSERT_OK(eng_leaf_put(leaf1, ik, HK, val59, sizeof val59));
@@ -4133,7 +4144,7 @@ STM_TEST(engine_flush_splits_leaf_and_grows_root) {
     stm_btree_engine_stats st;
     STM_ASSERT_OK(stm_btree_engine_stats_get(eng, &st));
     STM_ASSERT_EQ((long long)st.height, (long long)3);
-    STM_ASSERT_EQ((long long)st.n_keys, (long long)(4 + 3 + NMSG));
+    STM_ASSERT_EQ((long long)st.n_keys, (long long)(4 + 10 + 3 + NMSG));
     stm_btree_engine_destroy(eng);
 
     /* Everything survives a reopen from the durable root. */
@@ -7916,6 +7927,167 @@ STM_TEST(engine_commit_bound_counts_a_ranged_claim_by_leaves_and_bytes) {
     memstore_destroy(&ms);
     stm_ebr_thread_free(me);
     while (stm_ebr_try_advance() > 0) { }
+}
+
+/* Merges. A tree emptied key by key, a tenth at a time, gives its nodes
+ * back: each commit merges the under-full nodes it rewrites into siblings
+ * and collapses a root left with one child, so the height falls and the
+ * tree ends as one root leaf -- through the clone arm (concurrent writes)
+ * and the in-place arm (serial writes). After every commit the live nodes
+ * (written minus freed) are exactly the debt's internal + leaves, no paddr
+ * is freed twice, the kept debt equals a fresh walk, the clone arm writes
+ * no more than its bound, and a reopen reads every key still present and
+ * none deleted. */
+enum { MRG_NK = 3000u };
+
+/* Every MRG_SPILL_EVERY-th key's value spills, so leaves carrying spill
+ * chains merge too: the chains move with their entries. */
+enum { MRG_SPILL_EVERY = 50u, MRG_SPILL_LEN = 6000u };
+
+static size_t mrg_vlen(uint32_t id)
+{
+    return id % MRG_SPILL_EVERY == 0 ? MRG_SPILL_LEN : 100u;
+}
+
+static void mrg_run(bool concurrent)
+{
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+
+    static uint8_t val[MRG_SPILL_LEN];
+    memset(val, 'v', sizeof val);
+    uint64_t chain = stm_btree_engine_spill_blocks(256, MRG_SPILL_LEN);
+    STM_ASSERT_TRUE(chain >= 1u);
+    static bool alive[MRG_NK];
+    static uint32_t order[MRG_NK];
+    char key[256];
+    uint32_t rng = 0x1F2E3D4Cu;
+    for (uint32_t i = 0; i < MRG_NK; i++) { alive[i] = true; order[i] = i; }
+    for (uint32_t i = MRG_NK - 1u; i > 0; i--) {
+        uint32_t j = bnd_rng(&rng) % (i + 1u);
+        uint32_t t = order[i]; order[i] = order[j]; order[j] = t;
+    }
+
+    stm_ebr_enter(me);
+    for (uint32_t i = 0; i < MRG_NK; i++) {
+        bnd_key(key, i);
+        if (concurrent)
+            STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, key, 256,
+                                                             val, mrg_vlen(i)));
+        else
+            STM_ASSERT_OK(stm_btree_engine_insert(eng, key, 256, val,
+                                                  mrg_vlen(i)));
+    }
+    stm_ebr_exit(me);
+    uint64_t gen = 1, rp = 0;
+    uint8_t rc[32];
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &rp, rc));
+    stm_btree_engine_stats st;
+    STM_ASSERT_OK(stm_btree_engine_stats_get(eng, &st));
+    uint32_t height0 = st.height;
+    STM_ASSERT_TRUE(height0 >= 3u);
+
+    uint32_t next = 0, last_height = height0;
+    bool fell = false;
+    for (uint32_t round = 0; round < 10u; round++) {
+        stm_ebr_enter(me);
+        for (uint32_t k = 0; k < MRG_NK / 10u; k++, next++) {
+            uint32_t id = order[next];
+            bnd_key(key, id);
+            bool found = false;
+            if (concurrent)
+                STM_ASSERT_OK(stm_btree_engine_delete_concurrent(eng, me, key,
+                                                                 256));
+            else
+                STM_ASSERT_OK(stm_btree_engine_delete(eng, key, 256, &found));
+            alive[id] = false;
+        }
+        stm_ebr_exit(me);
+
+        stm_btree_engine_debt d;
+        STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+        uint64_t bound = stm_btree_engine_commit_bound(&d, NULL);
+        size_t before = ms.n;
+        STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &rp, rc));
+        if (concurrent) STM_ASSERT_TRUE((uint64_t)(ms.n - before) <= bound);
+        STM_ASSERT_OK(stm_btree_engine_verify(eng));
+
+        STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+        uint64_t spilled = 0;
+        for (uint32_t id = 0; id < MRG_NK; id += MRG_SPILL_EVERY)
+            spilled += alive[id];
+        STM_ASSERT_EQ((uint64_t)(ms.n - memstore_freed_count(&ms)),
+                      d.internal + d.leaves + spilled * chain);
+        STM_ASSERT_TRUE(memstore_no_double_free(&ms));
+        STM_ASSERT_OK(stm_btree_engine_stats_get(eng, &st));
+        STM_ASSERT_EQ(st.n_keys, (uint64_t)(MRG_NK - next));
+        if (st.height < last_height) fell = true;
+        STM_ASSERT_TRUE(st.height <= last_height);
+        last_height = st.height;
+
+        stm_btree_engine *e2 = NULL;
+        STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                            rp, gen - 1u, rc, &e2));
+        stm_btree_engine_debt w;
+        STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &w));
+        STM_ASSERT_EQ(w.internal, d.internal);
+        STM_ASSERT_EQ(w.leaves, d.leaves);
+        for (uint32_t id = round; id < MRG_NK; id += 37u) {
+            bnd_key(key, id);
+            bool found = false; void *v = NULL; size_t vl = 0;
+            STM_ASSERT_OK(stm_btree_engine_lookup(e2, key, 256, &found, &v,
+                                                  &vl));
+            STM_ASSERT_TRUE(found == alive[id]);
+            if (found) {
+                STM_ASSERT_EQ(vl, mrg_vlen(id));
+                STM_ASSERT_MEM_EQ(v, val, vl);
+            }
+            free(v);
+        }
+        for (uint32_t id = 0; id < MRG_NK; id += MRG_SPILL_EVERY) {
+            bnd_key(key, id);
+            bool found = false; void *v = NULL; size_t vl = 0;
+            STM_ASSERT_OK(stm_btree_engine_lookup(e2, key, 256, &found, &v,
+                                                  &vl));
+            STM_ASSERT_TRUE(found == alive[id]);
+            if (found) STM_ASSERT_EQ(vl, (size_t)MRG_SPILL_LEN);
+            free(v);
+        }
+        /* Carry on in the reopened engine: later merges then meet nodes
+         * it read cold rather than nodes it built. */
+        stm_btree_engine_destroy(eng);
+        eng = e2;
+    }
+    STM_ASSERT_TRUE(fell);
+    STM_ASSERT_OK(stm_btree_engine_stats_get(eng, &st));
+    STM_ASSERT_EQ(st.n_keys, 0u);
+    STM_ASSERT_EQ(st.height, 1u);
+    stm_btree_engine_debt d;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    STM_ASSERT_EQ(d.internal, 0u);
+    STM_ASSERT_EQ(d.leaves, 1u);
+    STM_ASSERT_EQ((uint64_t)(ms.n - memstore_freed_count(&ms)), 1u);
+    fprintf(stderr, "    merges (%s): height %u -> 1, %zu nodes written, "
+            "%zu freed\n", concurrent ? "clone arm" : "in-place arm",
+            height0, ms.n, memstore_freed_count(&ms));
+
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+STM_TEST(engine_commit_merges_an_emptied_tree_to_a_root_leaf_in_a_clone) {
+    mrg_run(true);
+}
+
+STM_TEST(engine_commit_merges_an_emptied_tree_to_a_root_leaf_in_place) {
+    mrg_run(false);
 }
 
 STM_TEST_MAIN("btree_engine")

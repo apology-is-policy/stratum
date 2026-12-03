@@ -1012,3 +1012,69 @@ stm_status eng_split_internal(eng_node *n, eng_node **out_right,
     *out_sep_len = sl;
     return STM_OK;
 }
+
+/* ========================================================================= */
+/* Merges.                                                                     */
+/* ========================================================================= */
+
+stm_status eng_leaf_absorb(eng_node *left, eng_node *right)
+{
+    if (!left->is_leaf || !right->is_leaf) return STM_EBACKEND;
+    uint64_t want = (uint64_t)left->n_entries + right->n_entries;
+    if (want > UINT32_MAX) return STM_ERANGE;
+    stm_status s = grow_entries(left, (uint32_t)want);
+    if (s != STM_OK) return s;
+    /* Infallible: the entry structs move, their key / value / spill
+     * ownership with them; the right sibling is left empty. */
+    if (right->n_entries)
+        memcpy(&left->entries[left->n_entries], right->entries,
+               (size_t)right->n_entries * sizeof *right->entries);
+    left->n_entries += right->n_entries;
+    right->n_entries = 0;
+    left->dirty = true;
+    return STM_OK;
+}
+
+stm_status eng_internal_absorb(eng_node *left, uint8_t *sep_key,
+                                uint32_t sep_len, eng_node *right)
+{
+    if (left->is_leaf || right->is_leaf) return STM_EBACKEND;
+    if (left->buf_count || right->buf_count) return STM_EBACKEND;
+    uint64_t np = (uint64_t)left->n_pivots + 1u + right->n_pivots;
+    if (np + 1u > UINT32_MAX) return STM_ERANGE;
+    stm_status s = grow_pivots(left, (uint32_t)np);
+    if (s != STM_OK) return s;
+    s = grow_children(left, (uint32_t)np + 1u);
+    if (s != STM_OK) return s;
+    /* Infallible: the separator closes the left range and opens the
+     * right one; the right sibling's pivots and child slots move after
+     * it. */
+    uint32_t at = left->n_pivots;
+    left->pivots[at].key     = sep_key;
+    left->pivots[at].key_len = sep_len;
+    if (right->n_pivots)
+        memcpy(&left->pivots[at + 1u], right->pivots,
+               (size_t)right->n_pivots * sizeof *right->pivots);
+    memcpy(&left->children[at + 1u], right->children,
+           (size_t)(right->n_pivots + 1u) * sizeof *right->children);
+    left->n_pivots = (uint32_t)np;
+    for (uint32_t i = 0; i <= right->n_pivots; i++)
+        right->children[i].mem = NULL;
+    right->n_pivots = 0;
+    left->dirty = true;
+    return STM_OK;
+}
+
+uint8_t *eng_internal_unsplice(eng_node *n, uint32_t at, uint32_t *out_len)
+{
+    uint32_t old_nc = n->n_pivots + 1u;
+    uint8_t *key = n->pivots[at].key;
+    *out_len = n->pivots[at].key_len;
+    memmove(&n->pivots[at], &n->pivots[at + 1u],
+            (size_t)(n->n_pivots - at - 1u) * sizeof(eng_pivot));
+    memmove(&n->children[at + 1u], &n->children[at + 2u],
+            (size_t)(old_nc - (at + 2u)) * sizeof(eng_child));
+    n->n_pivots--;
+    n->dirty = true;
+    return key;
+}

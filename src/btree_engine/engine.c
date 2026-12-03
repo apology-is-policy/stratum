@@ -2820,6 +2820,205 @@ static stm_status commit_node(stm_btree_engine *eng, eng_node *node,
     return STM_OK;
 }
 
+/* ---- Commit-time merges. -------------------------------------------------- */
+
+/*
+ * After the drain, a node the commit rewrites that holds less than a
+ * quarter of its capacity merges into an adjacent sibling under the same
+ * parent, when the two fit in three quarters (an empty node folds into any
+ * sibling it fits); a root left with one child gives way to it. So deletes
+ * give nodes back and a tree's node count and height fall with its keys.
+ *
+ * Merges never add to what the commit writes: the merged node is written
+ * in place of the under-full node, which the commit was writing anyway (a
+ * clean sibling it absorbs is freed, not written), and its parent is on a
+ * written path already; a collapsed root is not written at all. So the
+ * commit bound holds as it stands. Only a node whose buffer is empty
+ * merges, and only children of a node whose buffer is empty: a message
+ * still buffered is routed by the pivots a merge removes (a commit drains
+ * every buffer, so this holds every pair back only under the test hook
+ * that forges an older pool's commit).
+ *
+ * A merged-away node's durable paddr joins the commit's superseded set
+ * and its kind's count drops, so the debt kept across commits stays equal
+ * to a fresh walk. On the clone arm's shadow it is freed at once (no reader
+ * can reach it); on the in-place arm it is retired through EBR.
+ */
+#define ENG_MERGE_LEAF_LOW   (ENG_PAYLOAD_CAP / 4u)
+#define ENG_MERGE_LEAF_FILL  (ENG_PAYLOAD_CAP / 4u * 3u)
+#define ENG_MERGE_INT_LOW    (ENG_INTERNAL_PC_CAP / 4u)
+#define ENG_MERGE_INT_FILL   (ENG_INTERNAL_PC_CAP / 4u * 3u)
+
+typedef struct {
+    paddr_vec freed;            /* durable paddrs of nodes merged away */
+    int64_t   d_leaves;
+    int64_t   d_internal;
+    int64_t   d_msgs;
+    int64_t   d_puts;
+    int64_t   d_put_bytes;
+    bool      private_tree;     /* the clone arm's shadow */
+} eng_merge_ctx;
+
+static bool merge_low(const eng_node *n)
+{
+    if (n->is_leaf) return eng_leaf_payload_bytes(n) < ENG_MERGE_LEAF_LOW;
+    return n->buf_count == 0 &&
+           eng_internal_payload_bytes(n) < ENG_MERGE_INT_LOW;
+}
+
+/* Whether children `lo` and lo+1 of `p` (both resident) make one node. */
+static bool merge_fits(const eng_node *p, uint32_t lo)
+{
+    const eng_node *l = p->children[lo].mem;
+    const eng_node *r = p->children[lo + 1u].mem;
+    if (l->is_leaf != r->is_leaf) return false;
+    if (l->is_leaf) {
+        size_t sum = eng_leaf_payload_bytes(l) + eng_leaf_payload_bytes(r);
+        bool empty = l->n_entries == 0 || r->n_entries == 0;
+        return sum <= ENG_MERGE_LEAF_FILL ||
+               (empty && sum <= ENG_PAYLOAD_CAP);
+    }
+    if (l->buf_count || r->buf_count) return false;
+    size_t sum = eng_internal_payload_bytes(l) + eng_internal_payload_bytes(r) +
+                 4u + p->pivots[lo].key_len;
+    bool empty = l->n_pivots == 0 || r->n_pivots == 0;
+    return sum <= ENG_MERGE_INT_FILL ||
+           (empty && sum <= ENG_INTERNAL_PC_CAP);
+}
+
+/* Account for and release a node taken out of the tree. Its own payload
+ * has moved; what is left is freed alone. */
+static void merge_drop(eng_merge_ctx *mc, eng_node *gone)
+{
+    if (gone->paddr != 0) {
+        (void)paddr_vec_push(&mc->freed, gone->paddr, gone->gen); /* reserved */
+        if (gone->is_leaf) mc->d_leaves--;
+        else               mc->d_internal--;
+    }
+    if (!gone->is_leaf) {
+        mc->d_msgs      -= (int64_t)gone->acct_msgs;
+        mc->d_puts      -= (int64_t)gone->acct_puts;
+        mc->d_put_bytes -= (int64_t)gone->acct_put_bytes;
+    }
+    if (mc->private_tree)
+        eng_node_free(gone);
+    else if (stm_ebr_retire(gone, node_free_single_cb) != STM_OK) {
+        /* leak: strictly safer than freeing under a pinned reader */
+    }
+}
+
+/* Merge children `lo` and lo+1 of `p` into child lo. */
+static stm_status merge_pair(eng_merge_ctx *mc, eng_node *p, uint32_t lo)
+{
+    eng_node *l = p->children[lo].mem;
+    eng_node *r = p->children[lo + 1u].mem;
+    stm_status s = paddr_vec_reserve(&mc->freed, 1u);
+    if (s != STM_OK) return s;
+    if (l->is_leaf) {
+        s = eng_leaf_absorb(l, r);
+        if (s != STM_OK) return s;
+        uint32_t sl = 0;
+        free(eng_internal_unsplice(p, lo, &sl));
+    } else {
+        s = eng_internal_absorb(l, p->pivots[lo].key, p->pivots[lo].key_len, r);
+        if (s != STM_OK) return s;
+        uint32_t sl = 0;
+        (void)eng_internal_unsplice(p, lo, &sl);   /* the key moved into l */
+    }
+    merge_drop(mc, r);
+    return STM_OK;
+}
+
+static stm_status merge_walk(stm_btree_engine *eng, eng_merge_ctx *mc,
+                             eng_node *p, uint32_t depth)
+{
+    if (depth > ENG_MAX_DEPTH) return STM_ECORRUPT;
+    if (p->is_leaf || !p->dirty) return STM_OK;
+
+    /* Bottom-up: a child's own merges settle its size first. */
+    for (uint32_t i = 0; i <= p->n_pivots; i++) {
+        eng_node *c = p->children[i].mem;
+        if (c && !c->is_leaf && c->dirty) {
+            stm_status s = merge_walk(eng, mc, c, depth + 1u);
+            if (s != STM_OK) return s;
+        }
+    }
+    if (p->buf_count) return STM_OK;
+
+    uint32_t i = 0;
+    while (p->n_pivots > 0 && i <= p->n_pivots) {
+        eng_node *c = p->children[i].mem;
+        if (!c || !c->dirty || !merge_low(c)) { i++; continue; }
+        bool merged = false;
+        for (uint32_t side = 0; side < 2u && !merged; side++) {
+            if (side == 0 && i == 0) continue;
+            if (side == 1 && i == p->n_pivots) continue;
+            uint32_t j  = side == 0 ? i - 1u : i + 1u;
+            uint32_t lo = side == 0 ? j : i;
+            bool loaded = p->children[j].mem == NULL;
+            eng_node *sib = NULL;
+            stm_status s = load_child(eng, p, j, /*use_cache=*/false, &sib,
+                                      NULL);
+            if (s != STM_OK) return s;
+            if (merge_fits(p, lo)) {
+                s = merge_pair(mc, p, lo);
+                if (s != STM_OK) return s;
+                merged = true;
+                i = lo;            /* the product may take another sibling */
+            } else if (loaded && mc->private_tree) {
+                p->children[j].mem = NULL;   /* read only to be measured */
+                eng_node_free_recursive(sib);
+            }
+        }
+        if (!merged) i++;
+    }
+    return STM_OK;
+}
+
+/* A root with one child and nothing buffered gives way to the child. */
+static stm_status merge_collapse_root(stm_btree_engine *eng, eng_merge_ctx *mc,
+                                      eng_node **rootp, bool publish)
+{
+    for (uint32_t rounds = 0; ; rounds++) {
+        eng_node *old = *rootp;
+        if (old->is_leaf || old->n_pivots != 0 || old->buf_count != 0)
+            return STM_OK;
+        if (rounds > ENG_MAX_DEPTH) return STM_ECORRUPT;
+        eng_node *c = NULL;
+        stm_status s = load_child(eng, old, 0, /*use_cache=*/false, &c, NULL);
+        if (s != STM_OK) return s;
+        s = paddr_vec_reserve(&mc->freed, 1u);
+        if (s != STM_OK) return s;
+        /* The new root carries the seq high water and is rewritten with
+         * it, in place of the old root, which the commit would have
+         * written. */
+        if (old->seq_hw > c->seq_hw) c->seq_hw = old->seq_hw;
+        c->dirty = true;
+        old->children[0].mem = NULL;
+        *rootp = c;
+        if (publish)
+            atomic_store_explicit(&eng->mvcc_root, c, memory_order_release);
+        merge_drop(mc, old);
+    }
+}
+
+/* The commit's pending set takes the merges once its slots are reserved. */
+static stm_status merge_adopt(eng_pending *p, eng_merge_ctx *mc)
+{
+    stm_status s = paddr_vec_reserve(&p->superseded, mc->freed.n);
+    if (s != STM_OK) return s;
+    for (uint32_t i = 0; i < mc->freed.n; i++)
+        (void)paddr_vec_push(&p->superseded, mc->freed.v[i],
+                             mc->freed.born[i]);         /* reserved */
+    p->acct_d_leaves    += mc->d_leaves;
+    p->acct_d_internal  += mc->d_internal;
+    p->acct_d_msgs      += mc->d_msgs;
+    p->acct_d_puts      += mc->d_puts;
+    p->acct_d_put_bytes += mc->d_put_bytes;
+    paddr_vec_free(&mc->freed);
+    return STM_OK;
+}
+
 /*
  * Consolidate the chain segment [head..stop) into the private shadow
  * (9.8-BE-prepend): an internal shadow root absorbs the deltas as
@@ -2983,6 +3182,15 @@ static stm_status commit_flush_clone(stm_btree_engine *eng, uint64_t gen,
     assert_drained(shadow);
 #endif
 
+    eng_merge_ctx mc = { .private_tree = true };
+    s = merge_walk(eng, &mc, shadow, 0);
+    if (s == STM_OK)
+        s = merge_collapse_root(eng, &mc, &shadow, /*publish=*/false);
+    if (s != STM_OK) {
+        paddr_vec_free(&mc.freed);
+        goto fail_shadow;
+    }
+
     /* Stamp the seq high water on the outgoing root (see btnode.h):
      * an upper bound on every message seq this tree can carry — the
      * counter covers chain-minted seqs; the buffer max covers forged /
@@ -2999,10 +3207,15 @@ static stm_status commit_flush_clone(stm_btree_engine *eng, uint64_t gen,
 
     uint32_t n_dirty = 0;
     s = count_dirty(shadow, 0, &n_dirty);
-    if (s != STM_OK) goto fail_shadow;
+    if (s != STM_OK) {
+        paddr_vec_free(&mc.freed);
+        goto fail_shadow;
+    }
 
     s = paddr_vec_reserve(&p->superseded, n_dirty);
     if (s == STM_OK) s = paddr_vec_reserve(&p->fresh, n_dirty);
+    if (s == STM_OK) s = merge_adopt(p, &mc);
+    paddr_vec_free(&mc.freed);             /* empty once adopted */
     if (s != STM_OK) goto fail_pending;
     p->gen = gen;
 
@@ -3143,6 +3356,17 @@ static stm_status commit_flush_locked(stm_btree_engine *eng, uint64_t gen,
     assert_drained(root);
 #endif
 
+    eng_merge_ctx mc = { .private_tree = false };
+    s = merge_walk(eng, &mc, root, 0);
+    if (s == STM_OK)
+        s = merge_collapse_root(eng, &mc, &eng->root, /*publish=*/true);
+    root = eng->root;
+    if (s != STM_OK) {
+        paddr_vec_free(&mc.freed);
+        invalidate_memtree(eng);
+        return s;
+    }
+
     /* Seq-high-water stamp — the legacy-arm twin of the clone arm's
      * (forged buffered trees committed through this arm must reload
      * with a covering hw; see btnode.h). */
@@ -3162,6 +3386,7 @@ static stm_status commit_flush_locked(stm_btree_engine *eng, uint64_t gen,
     uint32_t n_dirty = 0;
     s = count_dirty(root, 0, &n_dirty);
     if (s != STM_OK) {
+        paddr_vec_free(&mc.freed);
         /* A count_dirty failure means a malformed in-memory tree (the
          * depth cap — a cycle). Drop it, consistent with the
          * commit_node corrupt-tree exit below; the next descent reloads
@@ -3175,8 +3400,11 @@ static stm_status commit_flush_locked(stm_btree_engine *eng, uint64_t gen,
     eng_pending *p = &eng->pending;
     s = paddr_vec_reserve(&p->superseded, n_dirty);
     if (s == STM_OK) s = paddr_vec_reserve(&p->fresh, n_dirty);
+    if (s == STM_OK) s = merge_adopt(p, &mc);
+    paddr_vec_free(&mc.freed);             /* empty once adopted */
     if (s != STM_OK) {
         pending_reset(p);                  /* no pending window opened */
+        invalidate_memtree(eng);           /* merges changed the tree */
         return s;
     }
     p->gen = gen;
@@ -4208,7 +4436,8 @@ _Static_assert(ENG_PAYLOAD_CAP / 2u > ENG_MAX_ITEM_BYTES,
 /*
  * Every node the next commit writes is an original (in the durable tree)
  * that receives a message or is the root, a split product, or a grown
- * root -- nothing merges, and a node that absorbs a peel flushed first.
+ * root -- a node that absorbs a peel flushed first, and a merge writes its
+ * product in place of an under-full node already written (merge_walk).
  *   - Originals: any internal node; a leaf only when a message reaches
  *     it. A message buffered or prepended since reaches one leaf; a
  *     claim's messages reach at most its `reach` leaves.
@@ -4303,11 +4532,11 @@ void stm_btree_engine_debt_after(const stm_btree_engine_debt *d,
     eng_bound_parts p;
     eng_commit_bound_parts(d, c, &p);
     *out = *d;
-    /* The commit drains every buffer. Nothing merges, so the tree gains
-     * only what splits and new roots add: leaves by the leaf splits,
-     * internal nodes by the internal splits and grown levels (a fresh
-     * tree's first root is a leaf, one of the splits' products or the
-     * one the bound adds for it). */
+    /* The commit drains every buffer. The tree gains at most what splits
+     * and new roots add: leaves by the leaf splits, internal nodes by the
+     * internal splits and grown levels (a fresh tree's first root is a
+     * leaf, one of the splits' products or the one the bound adds for it).
+     * Merges only take nodes away, so these stay upper bounds. */
     out->msgs          = 0;
     out->msg_puts      = 0;
     out->msg_put_bytes = 0;

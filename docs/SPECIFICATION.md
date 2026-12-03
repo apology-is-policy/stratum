@@ -216,15 +216,19 @@ chain into the root's message buffer, down one level per size-triggered flush, a
 - **Consolidation:** a writer that leaves the chain 8 deltas deep tries, inline and only if the locks are free,
   to fold it into a fresh root.
 - **Splits:** byte-balanced. There is no rightmost optimisation, so ascending inserts leave leaves half full.
-- **Delete:** without merge. Nodes are never merged or removed, so a tree's node count and height never fall.
-  Dirents, xattrs and inodes use tombstones and flags above the engine; only extents delete keys structurally.
+- **Delete and merge:** after its drain, a commit merges each node it rewrites that is under a quarter full into an
+  adjacent sibling when the pair fits in three quarters (an empty node folds into any sibling it fits), and a root
+  left with one child gives way to it, so a tree's node count and height fall as its keys go. A merge writes its
+  product in place of a node the commit writes anyway, so the commit bound is unchanged. Dirents, xattrs and inodes
+  use tombstones and flags above the engine, and those slots are reused rather than removed: only extents, and a
+  removed directory's dirent records, delete keys structurally.
 - **No node eviction.** A tree's resident nodes stay in memory until its engine closes.
 
 ### 4.2 Trade-offs against the peers (analysis)
 
 | Design | What Stratum gains | What Stratum pays |
 |---|---|---|
-| btrfs: path-COW B-trees, 16 KiB nodes, fsync log tree, extent tree | A small commit can dirty only the root rather than a whole path. No reader tree locks in the engine. Every node AEAD-sealed with a Merkle parent link | No log tree, so fsync is a pool commit. Allocator rewritten whole rather than an incremental extent tree. No merge |
+| btrfs: path-COW B-trees, 16 KiB nodes, fsync log tree, extent tree | A small commit can dirty only the root rather than a whole path. No reader tree locks in the engine. Every node AEAD-sealed with a Merkle parent link | No log tree, so fsync is a pool commit. Allocator rewritten whole rather than an incremental extent tree |
 | ZFS: indirect block trees, transaction groups, ZIL, space maps, ARC | One keyed, uniformly encrypted tree; nothing is left in plaintext for dedup tables or file sizes | No ZIL. No metaslabs: reserve is a first-fit scan. No ARC, so memory grows with touched metadata. Mount is a walk of all metadata. No cross-device metadata copies |
 | bcachefs: log-structured 128-256 KiB nodes, one ordered journal, six-locks | Nothing to replay; one commit point; no reader tree locks | No cheap durable log path; whole nodes are rewritten at commit |
 | Bw-tree: mapping table, per-page chains | Far less machinery, no log-structured store, ordinary COW on disk | One chain means one contention point. A seal briefly blocks writers, so it is not lock-free in the formal sense |
@@ -696,7 +700,7 @@ result.
 
 **All trees on the engine.** The allocator, allocator roots, dataset, snapshot and CAS indexes, key schema and repair log move off the whole-tree store. Nothing then needs adjacent nodes, which removes
 the metadata fragmentation of section 7, the commit's whole-allocator rewrite, and the caps on allocator ranges and datasets. This is a format change, with no upgrade path (section 1). In the same model as section
-7 it reaches 1220, 773, 586, 453 commits per cycle and stops near 0% free, with the caveat that the model assumes trees shrink as records go, and the engine has no merge yet, so that must be built too.
+7 it reaches 1220, 773, 586, 453 commits per cycle and stops near 0% free, with the caveat that the model assumes trees shrink as records go: the engine merges (section 4), but dirent, xattr and inode slots are reused rather than removed.
 
 **Unbounded dead lists** arrive with it (section 10).
 
