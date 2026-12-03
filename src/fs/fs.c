@@ -204,6 +204,7 @@ typedef struct fs_admit_eng {
     uint64_t               xdels;   /* extent deletes, as their inodes cap them */
     uint64_t               bound;   /* commit_bound of what they count */
     uint64_t               res;     /* a minimal delete's, after this commit */
+    stm_status             err;     /* its debt's read this epoch, if failed */
 } fs_admit_eng;
 
 /* An op's extent messages on one inode. A write call puts one piece, or
@@ -482,6 +483,8 @@ struct stm_fs {
     stm_status fail_drains;
     uint32_t fail_drains_skip;   /* drain writes run before it */
     uint32_t refuse_admits;      /* admissions to refuse, each once */
+    stm_status fail_debt;        /* answer of dataset fail_debt_ds's debt reads */
+    uint64_t fail_debt_ds;
     void (*promote_step_hook)(uint64_t ino, uint64_t got, void *arg);
     void *promote_step_hook_arg;
     bool inline_in_sealed_for_test;
@@ -772,9 +775,14 @@ static stm_btree_engine_claim fs_admit_eng_eff(const stm_fs *fs,
     return c;
 }
 
-/* Caller holds admit_mu. */
+/* An entry whose debt did not read admits nothing, so its commit writes
+ * nothing of it. Caller holds admit_mu. */
 static void fs_admit_eng_refresh(const stm_fs *fs, fs_admit_eng *e)
 {
+    if (e->err != STM_OK) {
+        e->bound = e->res = 0;
+        return;
+    }
     stm_btree_engine_claim mn, c = fs_admit_eng_eff(fs, e);
     stm_btree_engine_debt after;
     fs_delete_min_claim(&mn);
@@ -864,6 +872,10 @@ static fs_admit_eng *fs_admit_find(stm_fs *fs, uint64_t ds)
 static stm_status fs_admit_debt(stm_fs *fs, uint64_t ds,
                                 stm_btree_engine_debt *out)
 {
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs->fail_debt != STM_OK && fs->fail_debt_ds == ds)
+        return fs->fail_debt;
+#endif
     stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
     stm_btree_engine *eng = NULL;
     if (!didx) return STM_EINVAL;
@@ -1033,6 +1045,7 @@ static stm_status fs_admit_claims_locked(stm_fs *fs, const fs_claim_ent *src,
         if (k < nd) continue;
         fs_admit_eng *e = NULL;
         stm_status s = fs_admit_entry(fs, ds, &e);
+        if (s == STM_OK) s = e->err;
         if (s != STM_OK) return s;
         dss[nd++] = ds;
     }
@@ -2794,19 +2807,25 @@ static void fs_admit_reset(stm_fs *fs)
         tab = calloc(n, sizeof *tab);
         if (!tab) s = STM_ENOMEM;
     }
-
-    pthread_mutex_lock(&fs->admit_mu);
-    uint64_t engines = 0;
     /* Every present dataset's debt as its engine holds it: an engine a
      * rollback closed opens again at the snapshot's tree, whose shape
      * (and any messages an older pool left at rest) only a read of it
-     * knows. */
+     * knows. A debt that does not read refuses its own dataset's claims
+     * this epoch, not the pool's. Read before admit_mu, as a tree's first
+     * read walks its internal nodes; the commit's exclusion keeps every
+     * engine still. */
     for (size_t i = 0; s == STM_OK && i < n; i++) {
-        fs_admit_eng *e = &tab[i];
-        e->ds = ids[i];
-        s = fs_admit_debt(fs, ids[i], &e->snap);
-        fs_admit_eng_refresh(fs, e);
-        engines = fs_sat_add(engines, e->bound);
+        tab[i].ds = ids[i];
+        tab[i].err = fs_admit_debt(fs, ids[i], &tab[i].snap);
+        if (tab[i].err != STM_OK)
+            memset(&tab[i].snap, 0, sizeof tab[i].snap);
+    }
+
+    pthread_mutex_lock(&fs->admit_mu);
+    uint64_t engines = 0;
+    for (size_t i = 0; s == STM_OK && i < n; i++) {
+        fs_admit_eng_refresh(fs, &tab[i]);
+        engines = fs_sat_add(engines, tab[i].bound);
     }
     if (s == STM_OK) {
         free(fs->admit_eng);
@@ -2885,6 +2904,7 @@ static void fs_admit_check(stm_fs *fs, bool after)
             continue;
         }
         stm_btree_engine_debt d;
+        if (e->err != STM_OK) continue;
         if (stm_btree_engine_debt_get(eng, &d) != STM_OK) continue;
         stm_btree_engine_claim c = fs_admit_eng_eff(fs, e);
         uint64_t puts  = d.n_put - e->snap.n_put;
@@ -3573,7 +3593,7 @@ static bool fs_read_hit_gate(void *arg, uint64_t ds, bool enter)
     bool ok = false;
     pthread_mutex_lock(&fs->admit_mu);
     fs_admit_eng *e = fs->admit_err == STM_OK ? fs_admit_find(fs, ds) : NULL;
-    if (e) {
+    if (e && e->err == STM_OK) {
         stm_btree_engine_claim keep = e->claims;
         uint64_t keep_bound = e->bound, keep_res = e->res;
         fs_engine_claim_add(&e->claims, &c);
@@ -6354,6 +6374,13 @@ void stm_fs_fail_drains_for_test(stm_fs *fs, stm_status fail)
 void stm_fs_refuse_admissions_for_test(stm_fs *fs, uint32_t n)
 {
     fs->refuse_admits = n;
+}
+
+void stm_fs_fail_debt_reads_for_test(stm_fs *fs, uint64_t ds,
+                                     stm_status fail)
+{
+    fs->fail_debt_ds = ds;
+    fs->fail_debt = fail;
 }
 
 void stm_fs_fail_drains_after_for_test(stm_fs *fs, stm_status fail,

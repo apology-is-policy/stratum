@@ -325,6 +325,11 @@ void stm_fs_fail_drains_after_for_test(stm_fs *fs, stm_status fail,
  * epoch would: each runs the commit and asks again. Not thread-safe. */
 void stm_fs_refuse_admissions_for_test(stm_fs *fs, uint32_t n);
 
+/* Answer every read of dataset `ds`'s engine debt for admission with
+ * `fail` (STM_OK disarms). */
+void stm_fs_fail_debt_reads_for_test(stm_fs *fs, uint64_t ds,
+                                     stm_status fail);
+
 /* The login promote's per-dataset cursor table (stm_fs_promote_sealed_cold):
  * set one as a stopped step does, or look one up (false: none kept). */
 void stm_fs_promote_cursor_set_for_test(stm_fs *fs, uint64_t ds, uint64_t ino,

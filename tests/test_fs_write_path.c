@@ -3179,6 +3179,41 @@ STM_TEST(fs_buffered_writes_meeting_two_records_claim_their_merged_calls) {
     unlink(g_key_path);
 }
 
+/* A dataset whose engine debt does not read refuses its own writes for
+ * the epoch, and only those: another dataset still writes, and the next
+ * epoch reads the debt again. */
+STM_TEST(fs_an_unreadable_dataset_refuses_only_its_own_writes) {
+    uint64_t x = 0;
+    stm_fs *fs = bclaim_pool("bclaim_unread", &x);
+    if (!fs) return;
+    uint64_t ds = 0, root = 0, y = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "other", &ds));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds, 0755u, 0, 0, &root));
+    STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)"y", 1,
+                                     0644u, 0, 0, &y));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint8_t b[4096];
+    memset(b, 0x5A, sizeof b);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, 0, b, sizeof b));
+    stm_fs_fail_debt_reads_for_test(fs, ds, STM_EIO);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, 4096u, b, sizeof b));
+    STM_ASSERT_ERR(stm_fs_write(fs, ds, y, 0, b, sizeof b), STM_EIO);
+    stm_fs_fail_debt_reads_for_test(fs, 0, STM_OK);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_write(fs, ds, y, 0, b, sizeof b));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    size_t n = 0;
+    uint8_t r[16] = {0};
+    STM_ASSERT_OK(stm_fs_read(fs, ds, y, 0, r, sizeof r, &n));
+    STM_ASSERT_EQ(n, sizeof r);
+    STM_ASSERT_EQ(r[0], 0x5A);
+    STM_ASSERT_EQ(mid_op_byte(fs, x, 4096u), 0x5A);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
 STM_TEST(fs_adjacent_buffered_appends_at_the_wall_still_commit) {
     bn_appends_at_the_wall("bn_app_adj", 1u);
 }
