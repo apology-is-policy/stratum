@@ -1086,26 +1086,6 @@ static stm_status fs_admit_claims_locked(stm_fs *fs, const fs_claim_ent *src,
 
     uint64_t units = fs_admit_units(fs, &g, engines);
     if (!fs_admit_fits(fs, engines, units, growing)) {
-        if (getenv("ADMITDBG")) { /* ADMITDBG */
-            uint64_t rn = 0, rg = 0;
-            if (growing) fs_admit_reserve(fs, units, true, &rn, &rg);
-            fprintf(stderr, "ADMITDBG refuse ep=%llu engines=%llu units=%llu growing=%d rn=%llu rg=%llu avail_n=%llu avail_g=%llu avail_h=%llu held=%llu/%llu stale=%d runs=%llu frag=%llu xdrops=%llu\n",
-                (unsigned long long)fs->admit_epoch, (unsigned long long)engines, (unsigned long long)units, (int)growing,
-                (unsigned long long)rn, (unsigned long long)rg, (unsigned long long)fs->admit_avail_n, (unsigned long long)fs->admit_avail_g, (unsigned long long)fs->admit_avail_h, (unsigned long long)fs->admit_held_units, (unsigned long long)fs->admit_held_aligned, (int)stale_reach,
-                (unsigned long long)fs->admit_runs, (unsigned long long)fs->admit_frag, (unsigned long long)fs->admit_xdrops);
-            for (uint32_t k = 0; k < nd; k++) {
-                stm_btree_engine_claim c = fs_admit_eng_eff(fs, ents[k]);
-                fprintf(stderr, "ADMITDBG  ds=%llu snapI=%llu snapL=%llu snapM=%llu eff p=%llu d=%llu b=%llu r=%llu sp=%llu frag=%llu bound=%llu res=%llu\n",
-                    (unsigned long long)ents[k]->ds, (unsigned long long)ents[k]->snap.internal, (unsigned long long)ents[k]->snap.leaves, (unsigned long long)ents[k]->snap.msgs,
-                    (unsigned long long)c.puts, (unsigned long long)c.dels, (unsigned long long)c.put_bytes, (unsigned long long)c.reach, (unsigned long long)c.spill,
-                    (unsigned long long)ents[k]->frag, (unsigned long long)ents[k]->bound, (unsigned long long)ents[k]->res);
-            }
-            for (uint32_t i = 0; i < nx; i++)
-                fprintf(stderr, "ADMITDBG  ino=%llu recs0=%llu p=%llu f=%llu d=%llu dr=%llu xd=%llu xdr=%llu\n",
-                    (unsigned long long)inos[i]->ino, (unsigned long long)inos[i]->recs0, (unsigned long long)inos[i]->puts, (unsigned long long)inos[i]->frag,
-                    (unsigned long long)inos[i]->dels, (unsigned long long)inos[i]->drops, (unsigned long long)inos[i]->xdels, (unsigned long long)inos[i]->xdrops);
-            fprintf(stderr, "ADMITDBG  growth pieces=%llu drops=%llu ds=%llu sn=%llu\n", (unsigned long long)g.data_pieces, (unsigned long long)g.data_drops, (unsigned long long)g.datasets, (unsigned long long)g.snapshots);
-        }
         for (uint32_t k = 0; k < nd; k++) *ents[k] = keep[k];
         /* An entry new here goes: every other was placed before it. */
         for (uint32_t i = 0; i < nx; i++) {
@@ -2997,7 +2977,6 @@ static stm_status fs_sync_commit(stm_fs *fs)
     bool floored = atomic_load_explicit(&fs->meta_growing,
                                         memory_order_acquire);
     if (floored) fs_meta_reserve(fs, true, &nodes, &groups);
-    if (getenv("ADMITDBG")) fprintf(stderr, "ADMITDBG commit ep=%llu growing=%d nodes=%llu groups=%llu\n", (unsigned long long)fs->admit_epoch, (int)atomic_load(&fs->meta_growing), (unsigned long long)nodes, (unsigned long long)groups); /* ADMITDBG */
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     uint64_t full_n = 0, full_g = 0;
     if (floored) {
