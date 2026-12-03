@@ -2971,4 +2971,86 @@ STM_TEST(fs_dataset_creates_stop_at_the_key_schema) {
     unlink(g_key_path);
 }
 
+/* Buffered appends at the wall. The data allocator is fragmented (an odd
+ * file of each later directory unlinked, a hole each) so a coalesced run
+ * may land in many pieces, the metadata area is filled and then given a
+ * directory's room back, and one file is appended to until the wall. The
+ * commit that drains the appends must land, and so must a delete after
+ * it. Adjacent appends coalesce into one run per recordsize, whose drain
+ * needs more pieces than any one append did; appends a block apart never
+ * coalesce, the control one variable away. */
+static void bn_appends_at_the_wall(const char *tag, uint64_t stride)
+{
+    make_tmp(tag);
+    stm_fs_format_opts fopts = default_format_opts();
+    fopts.bootstrap_size_bytes = UINT64_C(4) * 1024u * 1024u;
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    uint64_t ds = 0, root = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "bn", &ds));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds, 0755u, 0, 0, &root));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+
+    unsigned dirs = 0, files = 0, holes = 0;
+    STM_ASSERT_ERR(bn_fill(fs, ds, root, 0, UINT32_MAX, &dirs, &files),
+                   STM_ENOSPC);
+    for (unsigned k = dirs / 2u; k + 1u < dirs; k++) {
+        for (unsigned j = 1; j < BN_PER_DIR; j += 2u) {
+            stm_status us = bn_unlink_one(fs, ds, root, k, j);
+            if (us == STM_ENOENT) continue;
+            STM_ASSERT_OK(us);
+            holes++;
+        }
+        STM_ASSERT_OK(stm_fs_commit(fs));
+    }
+    STM_ASSERT_TRUE(holes >= 64u);
+    unsigned next = 0;
+    uint64_t f = 0;
+    stm_status cr = STM_ENOSPC;
+    while (cr == STM_ENOSPC && next < dirs / 2u) {
+        STM_ASSERT_OK(bn_drop_dir(fs, ds, root, next++));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        cr = stm_fs_create_file(fs, ds, root, (const uint8_t *)"app", 3,
+                                0100644u, 0, 0, &f);
+    }
+    STM_ASSERT_OK(cr);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+
+    static uint8_t blk[4096];
+    memset(blk, 0xA5, sizeof blk);
+    stm_status ws = STM_OK;
+    unsigned n = 0;
+    for (; n < 1500u; n++) {
+        ws = stm_fs_write(fs, ds, f, (uint64_t)n * stride * 4096u, blk,
+                          sizeof blk);
+        if (ws != STM_OK) break;
+    }
+    STM_ASSERT_TRUE(n >= 1u);
+    STM_ASSERT_TRUE(ws == STM_OK || ws == STM_ENOSPC);
+    stm_status c1 = stm_fs_commit(fs);
+    stm_status c2 = bn_drop_dir(fs, ds, root, next);
+    stm_status c3 = stm_fs_commit(fs);
+    fprintf(stderr, "    stride %llu: %u files, %u holes, %u dirs dropped, "
+            "%u appends (last %d); commit %d, delete %d, its commit %d\n",
+            (unsigned long long)stride, files, holes, next, n, (int)ws,
+            (int)c1, (int)c2, (int)c3);
+    STM_ASSERT_OK(c1);
+    STM_ASSERT_OK(c2);
+    STM_ASSERT_OK(c3);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_adjacent_buffered_appends_at_the_wall_still_commit) {
+    bn_appends_at_the_wall("bn_app_adj", 1u);
+}
+
+STM_TEST(fs_spaced_buffered_appends_at_the_wall_still_commit) {
+    bn_appends_at_the_wall("bn_app_gap", 2u);
+}
+
 STM_TEST_MAIN("fs_write_path")
