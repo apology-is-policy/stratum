@@ -1085,6 +1085,7 @@ static stm_status fs_admit_claims_locked(stm_fs *fs, const fs_claim_ent *src,
     fs_admit_eng *ents[FS_ADMIT_ENG_MAX], keep[FS_ADMIT_ENG_MAX];
     for (uint32_t k = 0; k < nd; k++) {
         ents[k] = fs_admit_find(fs, dss[k]);
+        if (!ents[k]) return STM_EINVAL;    /* entered above */
         keep[k] = *ents[k];
     }
     fs_admit_ino *inos[FS_CLAIM_INO_MAX], ikeep[FS_CLAIM_INO_MAX];
@@ -3781,6 +3782,8 @@ stm_status stm_fs_unmount(stm_fs *fs)
         pthread_mutex_unlock(&fs->werr_mu);
     }
 
+    /* The sync calls the read-hit gate into the fs until it is cleared. */
+    stm_sync_set_read_hit_gate(fs->sync, NULL, NULL);
     /* Close the stack regardless of commit result. Order matters:
      * sync borrows pool; pool borrows bdev. Close inside-out. */
     stm_sync_close(fs->sync);
@@ -3803,7 +3806,6 @@ stm_status stm_fs_unmount(stm_fs *fs)
      * transition lives on a separate code path (`stm_fs_mark_wedged`)
      * that unmount does not invoke. */
     stm_dirty_buffer_destroy(fs->dirty_buffer);
-    stm_sync_set_read_hit_gate(fs->sync, NULL, NULL);
 
     stm_rwlock_unlock(&fs->global);
     stm_rwlock_destroy(&fs->txn);

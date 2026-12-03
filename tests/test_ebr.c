@@ -80,6 +80,24 @@ STM_TEST(ebr_retire_single) {
     stm_ebr_thread_free(t);
 }
 
+/* A record retired before anything initialized EBR (an engine used
+ * before any thread registers) is reclaimed like any other: the first
+ * init must not drop it. */
+STM_TEST(ebr_a_record_retired_before_the_first_init_is_reclaimed) {
+    stm_ebr_shutdown();
+    atomic_store(&g_freed, 0);
+    int *obj = malloc(sizeof *obj);
+    STM_ASSERT(obj != NULL);
+    STM_ASSERT_OK(stm_ebr_retire(obj, count_destroy));
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), 1u);
+    stm_ebr_thread *t = stm_ebr_register();
+    STM_ASSERT(t != NULL);
+    stm_ebr_drain();
+    STM_ASSERT_EQ(atomic_load(&g_freed), 1);
+    STM_ASSERT_EQ(stm_ebr_pending_retires(), 0u);
+    stm_ebr_thread_free(t);
+}
+
 STM_TEST(ebr_lagging_reader_blocks_advance) {
     reset_and_init();
     stm_ebr_thread *reader = stm_ebr_register();

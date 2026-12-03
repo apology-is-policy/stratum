@@ -224,6 +224,12 @@ void stm_ebr_heartbeat(stm_ebr_thread *t)
 stm_status stm_ebr_retire(void *ptr, stm_ebr_destructor destructor)
 {
     if (!ptr || !destructor) return STM_EINVAL;
+    /* The first init resets the buckets: it runs before any record lands
+     * in one. */
+    if (!atomic_load(&g.initialized)) {
+        stm_status s = stm_ebr_init();
+        if (s != STM_OK) return s;
+    }
 
     retired_obj *r = malloc(sizeof *r);
     if (!r) return STM_ENOMEM;
