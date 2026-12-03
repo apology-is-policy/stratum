@@ -2613,15 +2613,14 @@ STM_TEST(fs_a_write_far_past_a_small_file_is_sparse) {
     unlink(g_key_path);
 }
 
-/* OPEN-BUGS (bn): a commit that carries creates keeps the deletes' reserve
- * on the metadata area, so filling the area stops at a commit that refuses
- * while the reserve is intact, and after a remount deletes commit, batch
- * after batch -- the pool can be cut down. Without the reserve the first
- * delete commit after the remount answered STM_ENOSPC and every remount
- * repeated it (measured: 4,700 files, then 37 free nodes after the
- * remount and a 25-unlink commit needing more; with the reserve, 3,860
- * files, 84 free, each such commit ~33 nodes). A 4 MiB area (248 nodes)
- * fills in a few thousand creates. */
+/* OPEN-BUGS (bn): every op is admitted against a sound bound on what the
+ * next commit writes to the metadata area, and a growing op only while
+ * the deletes' reserve stays free. So filling the area ends at a create
+ * that answers STM_ENOSPC, every commit lands, and deletes then commit,
+ * batch after batch, before and after a remount -- the pool can be cut
+ * down and fills again. (Before admission, the fill ended at a commit
+ * that refused, and without the reserve no delete could commit after
+ * it.) A 4 MiB area (248 nodes) fills in a few thousand creates. */
 STM_TEST(fs_a_full_metadata_area_can_still_be_cut_down) {
     make_tmp("bn_full");
     stm_fs_format_opts fopts = default_format_opts();
@@ -2639,37 +2638,41 @@ STM_TEST(fs_a_full_metadata_area_can_still_be_cut_down) {
     STM_ASSERT_OK(stm_fs_commit(fs));
 
     char nm[24];
-    unsigned i = 0, committed = 0;
-    stm_status cr = STM_OK, cs = STM_OK;
-    for (i = 0; i < 200000u; i++) {
+    unsigned made = 0;
+    stm_status cr = STM_OK;
+    for (unsigned i = 0; i < 200000u; i++) {
         int l = snprintf(nm, sizeof nm, "f%u", i);
         uint64_t ino = 0;
         cr = stm_fs_create_file(fs, ds, d, (const uint8_t *)nm, (uint8_t)l,
                                 0100644u, 0, 0, &ino);
         if (cr != STM_OK) break;
-        if ((i + 1u) % 20u == 0u) {
-            cs = stm_fs_commit(fs);
-            if (cs != STM_OK) break;
-            committed = i + 1u;
-        }
+        made = i + 1u;
+        if (made % 20u == 0u) STM_ASSERT_OK(stm_fs_commit(fs));
     }
-    STM_ASSERT_OK(cr);
-    STM_ASSERT_ERR(cs, STM_ENOSPC);
-    STM_ASSERT_TRUE(committed >= 1000u);
-    (void)stm_fs_unmount(fs);
-    fs = NULL;
+    STM_ASSERT_ERR(cr, STM_ENOSPC);
+    STM_ASSERT_TRUE(made >= 1000u);
+    STM_ASSERT_OK(stm_fs_commit(fs));
 
-    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    if (!fs) return;
     unsigned next = 0;
-    for (unsigned batch = 0; batch < 8u; batch++) {
-        for (unsigned j = 0; j < 25u; j++, next++) {
-            int l = snprintf(nm, sizeof nm, "f%u", next);
-            STM_ASSERT_OK(stm_fs_unlink(fs, ds, d, (const uint8_t *)nm,
-                                        (uint8_t)l));
+    for (int leg = 0; leg < 2; leg++) {
+        for (unsigned batch = 0; batch < 8u; batch++) {
+            for (unsigned j = 0; j < 25u; j++, next++) {
+                int l = snprintf(nm, sizeof nm, "f%u", next);
+                STM_ASSERT_OK(stm_fs_unlink(fs, ds, d, (const uint8_t *)nm,
+                                            (uint8_t)l));
+            }
+            STM_ASSERT_OK(stm_fs_commit(fs));
         }
-        STM_ASSERT_OK(stm_fs_commit(fs));
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+        fs = NULL;
+        STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+        if (!fs) return;
     }
+    /* The space the deletes gave back takes creates again. */
+    uint64_t ino = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, ds, d, (const uint8_t *)"again", 5,
+                                     0100644u, 0, 0, &ino));
+    STM_ASSERT_OK(stm_fs_commit(fs));
     stm_fs_stats st;
     STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
     STM_ASSERT_FALSE(st.wedged);
@@ -2768,22 +2771,15 @@ STM_TEST(fs_each_op_that_grows_the_metadata_floors_its_commit) {
     unlink(g_key_path);
 }
 
-static uint64_t meta_free_nodes(stm_fs *fs)
-{
-    stm_bootstrap_stats st;
-    stm_alloc *a0 = stm_sync_alloc(stm_fs_sync(fs), 0);
-    if (!a0 || stm_bootstrap_stats_get(stm_alloc_bootstrap(a0), &st) != STM_OK)
-        return 0;
-    return st.free_nodes;
-}
-
 /* OPEN-BUGS (bn) review round 1 F2: a delete in a snapshotted dataset frees
  * none of the nodes it rewrites (the snapshot holds them), so it grows the
- * metadata and its commit keeps the reserve. Without that, after a refusal
- * and a snapshot, delete commits spent the reserve and a remount found 27
- * nodes free, then 16, and no delete could commit. With it, the reserve
- * (31 nodes of this 248-node area: an eighth) is intact at every remount,
- * the snapshot's delete commits, and then the deletes do. */
+ * metadata and is admitted only while the deletes' reserve stays free.
+ * Unlinks under a snapshot on a full area are refused at the op, every
+ * commit lands, and the reserve is still there: a delete in a dataset no
+ * snapshot shares is admitted and commits, before and after a remount.
+ * Deleting the snapshot then lets the snapshotted dataset's deletes run.
+ * (Before admission, those deletes spent the reserve: a remount found 27
+ * nodes free, then 16, and no delete could commit.) */
 STM_TEST(fs_deletes_under_a_snapshot_keep_the_reserve) {
     make_tmp("bn_snapdel");
     stm_fs_format_opts fopts = default_format_opts();
@@ -2793,72 +2789,84 @@ STM_TEST(fs_deletes_under_a_snapshot_keep_the_reserve) {
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) return;
-    const uint64_t reserve = 248u / 8u;
-    uint64_t ds = 0, root = 0, d = 0;
+    uint64_t ds = 0, root = 0, d = 0, ds2 = 0, root2 = 0;
     STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "bn", &ds));
     STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds, 0755u, 0, 0, &root));
     STM_ASSERT_OK(stm_fs_mkdir(fs, ds, root, (const uint8_t *)"d", 1, 0755u,
                                0, 0, &d));
-    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "bn2", &ds2));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds2, 0755u, 0, 0, &root2));
     char nm[24];
-    unsigned i = 0, committed = 0;
-    stm_status cs = STM_OK;
-    for (i = 0; i < 200000u; i++) {
+    for (unsigned k = 0; k < 4u; k++) {
+        int l = snprintf(nm, sizeof nm, "u%u", k);
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_fs_create_file(fs, ds2, root2, (const uint8_t *)nm,
+                                         (uint8_t)l, 0100644u, 0, 0, &ino));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    unsigned made = 0;
+    stm_status cr = STM_OK;
+    for (unsigned i = 0; i < 200000u; i++) {
         int l = snprintf(nm, sizeof nm, "f%u", i);
         uint64_t ino = 0;
-        STM_ASSERT_OK(stm_fs_create_file(fs, ds, d, (const uint8_t *)nm,
-                                         (uint8_t)l, 0100644u, 0, 0, &ino));
-        if ((i + 1u) % 20u == 0u) {
-            cs = stm_fs_commit(fs);
-            if (cs != STM_OK) break;
-            committed = i + 1u;
-        }
+        cr = stm_fs_create_file(fs, ds, d, (const uint8_t *)nm, (uint8_t)l,
+                                0100644u, 0, 0, &ino);
+        if (cr != STM_OK) break;
+        made = i + 1u;
+        if (made % 20u == 0u) STM_ASSERT_OK(stm_fs_commit(fs));
     }
-    STM_ASSERT_ERR(cs, STM_ENOSPC);
-    (void)stm_fs_unmount(fs);
-    fs = NULL;
-
-    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    if (!fs) return;
-    STM_ASSERT_TRUE(meta_free_nodes(fs) >= reserve);
+    STM_ASSERT_ERR(cr, STM_ENOSPC);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    /* Room for the snapshot's record: a full area refuses it too. */
+    unsigned next = 0;
+    for (; next < 100u; next++) {
+        int l = snprintf(nm, sizeof nm, "f%u", next);
+        STM_ASSERT_OK(stm_fs_unlink(fs, ds, d, (const uint8_t *)nm,
+                                    (uint8_t)l));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
     uint64_t snap = 0;
     STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, "s", 1, &snap));
     STM_ASSERT_OK(stm_fs_commit(fs));         /* its record joins this one */
-    /* One unlink per commit, until a commit refuses, then a remount: the
-     * reserve must hold at every remount. */
-    unsigned next = 0, refusals = 0;
-    for (unsigned round = 0; round < 5u; round++) {
-        for (unsigned k = 0; k < 400u; k++) {
-            int l = snprintf(nm, sizeof nm, "f%u", next);
-            STM_ASSERT_OK(stm_fs_unlink(fs, ds, d, (const uint8_t *)nm,
-                                        (uint8_t)l));
-            cs = stm_fs_commit(fs);
-            if (cs != STM_OK) break;
-            next++;
-        }
-        if (cs != STM_OK) {
-            STM_ASSERT_ERR(cs, STM_ENOSPC);
-            refusals++;
-        }
-        (void)stm_fs_unmount(fs);
+
+    /* One unlink per commit under the snapshot until one is refused. */
+    stm_status us = STM_OK;
+    unsigned under = 0;
+    for (; next < made; next++) {
+        int l = snprintf(nm, sizeof nm, "f%u", next);
+        us = stm_fs_unlink(fs, ds, d, (const uint8_t *)nm, (uint8_t)l);
+        if (us != STM_OK) break;
+        under++;
+        STM_ASSERT_OK(stm_fs_commit(fs));
+    }
+    STM_ASSERT_ERR(us, STM_ENOSPC);
+    STM_ASSERT_TRUE(under >= 1u);
+    for (unsigned k = 0; k < 2u; k++) {
+        int l = snprintf(nm, sizeof nm, "u%u", k);
+        STM_ASSERT_OK(stm_fs_unlink(fs, ds2, root2, (const uint8_t *)nm,
+                                    (uint8_t)l));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        STM_ASSERT_OK(stm_fs_unmount(fs));
         fs = NULL;
         STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
         if (!fs) return;
-        STM_ASSERT_TRUE(meta_free_nodes(fs) >= reserve);
+        /* still refused under the snapshot */
+        int lf = snprintf(nm, sizeof nm, "f%u", next);
+        STM_ASSERT_ERR(stm_fs_unlink(fs, ds, d, (const uint8_t *)nm,
+                                     (uint8_t)lf), STM_ENOSPC);
     }
-    STM_ASSERT_EQ(refusals, 5u);
+
     size_t freed = 0;
     STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, &freed));
     STM_ASSERT_OK(stm_fs_commit(fs));
-    for (unsigned batch = 0; batch < 8u; batch++) {
-        for (unsigned j = 0; j < 25u; j++, next++) {
+    for (unsigned batch = 0; batch < 8u && next < made; batch++) {
+        for (unsigned j = 0; j < 25u && next < made; j++, next++) {
             int l = snprintf(nm, sizeof nm, "f%u", next);
             STM_ASSERT_OK(stm_fs_unlink(fs, ds, d, (const uint8_t *)nm,
                                         (uint8_t)l));
         }
         STM_ASSERT_OK(stm_fs_commit(fs));
     }
-    STM_ASSERT_TRUE(next <= committed);
     stm_fs_stats st;
     STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
     STM_ASSERT_FALSE(st.wedged);

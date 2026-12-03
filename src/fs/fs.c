@@ -2815,11 +2815,24 @@ static void fs_meta_reserve(stm_fs *fs, uint64_t *out_nodes,
 #ifdef STRATUM_BUILD_TESTING_HOOKS
 /* The suite-wide checks on admission: before a commit, every engine took
  * no more messages than its claims this epoch; after it, no engine
- * reserved more than its bound. Caller excludes every span. */
+ * reserved more than its bound. An engine the epoch has no entry for
+ * took and reserved nothing (every dataset an op creates gets one).
+ * Caller excludes every span. */
 static void fs_admit_check(stm_fs *fs, bool after)
 {
     stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
     if (!didx) return;
+    uint64_t *ids = NULL;
+    size_t n = 0;
+    stm_status ps = stm_dataset_index_present_engines(didx, NULL, 0, &n);
+    if ((ps == STM_OK || ps == STM_ERANGE) && n != 0u) {
+        ids = calloc(n, sizeof *ids);
+        if (!ids ||
+            stm_dataset_index_present_engines(didx, ids, n, &n) != STM_OK)
+            n = 0;
+    } else {
+        n = 0;
+    }
     pthread_mutex_lock(&fs->admit_mu);
     for (uint32_t i = 0; fs->admit_err == STM_OK && i < fs->admit_n; i++) {
         const fs_admit_eng *e = &fs->admit_eng[i];
@@ -2857,7 +2870,34 @@ static void fs_admit_check(stm_fs *fs, bool after)
             abort();
         }
     }
+    for (size_t k = 0; fs->admit_err == STM_OK && k < n; k++) {
+        if (fs_admit_find(fs, ids[k])) continue;
+        stm_btree_engine *eng = NULL;
+        if (stm_dataset_index_get_engine(didx, ids[k], &eng) != STM_OK)
+            continue;
+        if (!after) {
+            stm_btree_engine_debt d;
+            if (stm_btree_engine_debt_get(eng, &d) == STM_OK &&
+                (d.n_put != 0u || d.n_del != 0u || d.spill != 0u)) {
+                fprintf(stderr, "fs admission broken: dataset %llu took "
+                        "%llu puts %llu dels with no entry\n",
+                        (unsigned long long)ids[k],
+                        (unsigned long long)d.n_put,
+                        (unsigned long long)d.n_del);
+                abort();
+            }
+            continue;
+        }
+        uint64_t r = stm_btree_engine_take_commit_reserves_for_test(eng);
+        if (r != 0u) {
+            fprintf(stderr, "fs admission broken: dataset %llu reserved "
+                    "%llu with no entry\n", (unsigned long long)ids[k],
+                    (unsigned long long)r);
+            abort();
+        }
+    }
     pthread_mutex_unlock(&fs->admit_mu);
+    free(ids);
 }
 
 /* After a commit, every store is no larger than it was as the epoch began
@@ -3011,6 +3051,36 @@ static stm_status fs_admit_store_ex(stm_fs *fs, uint64_t datasets,
                                  .snapshots = snapshots };
     fs_claim_store(fs, &sg);
     return fs_admit(fs);
+}
+
+/* Give a dataset the op has just created its entry, admitting what its
+ * engine's next commit writes as it stands: a fresh engine's empty root,
+ * or a clone's drain of what its origin's tree holds buffered. Nothing
+ * has written to the dataset yet, so the caller undoes the creation on
+ * a refusal. Caller holds fs->global EX and no span. */
+static stm_status fs_admit_enter_new(stm_fs *fs, uint64_t ds)
+{
+    pthread_mutex_lock(&fs->admit_mu);
+    stm_status s = fs->admit_err;
+    if (s == STM_OK && fs_admit_find(fs, ds) == NULL) {
+        uint64_t keep = fs->admit_engines;
+        fs_admit_eng *e = NULL;
+        s = fs_admit_entry(fs, ds, &e);
+        if (s == STM_OK) {
+            uint64_t units = fs_admit_units(fs, &fs->admit_growth,
+                                            fs->admit_engines);
+            if (!fs_admit_fits(fs, fs->admit_engines, units, true)) {
+                fs->admit_n--;          /* the entry just appended */
+                fs->admit_engines = keep;
+                s = STM_ENOSPC;
+            } else {
+                atomic_store_explicit(&fs->meta_growing, true,
+                                      memory_order_release);
+            }
+        }
+    }
+    pthread_mutex_unlock(&fs->admit_mu);
+    return s;
 }
 
 /* The puts installing `name` in directory `dir` writes (stm_dirent_alloc):
@@ -12416,6 +12486,14 @@ stm_status stm_fs_create_dataset(stm_fs *fs, uint64_t parent_id,
         if (janus) stm_janus_client_disconnect(janus);
         return s;
     }
+    s = fs_admit_enter_new(fs, new_id);
+    if (s != STM_OK) {
+        (void)stm_dataset_destroy(didx, new_id);
+        stm_rwlock_unlock(&fs->global);
+        stm_hybrid_keys_wipe(&wk);
+        if (janus) stm_janus_client_disconnect(janus);
+        return s;
+    }
 
     uint64_t new_kid = 0;
     s = stm_sync_add_dataset_key(fs->sync, new_id,
@@ -12510,6 +12588,12 @@ stm_status stm_fs_create_dataset_corvus(stm_fs *fs, uint64_t parent_id,
     if (s == STM_OK)
         s = stm_dataset_create_child(didx, parent_id, name, &new_id);
     if (s != STM_OK) {
+        stm_rwlock_unlock(&fs->global);
+        return s;
+    }
+    s = fs_admit_enter_new(fs, new_id);
+    if (s != STM_OK) {
+        (void)stm_dataset_destroy(didx, new_id);
         stm_rwlock_unlock(&fs->global);
         return s;
     }
@@ -12738,6 +12822,7 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
                                              origin.tree_root_paddr,
                                              origin.root_gen,
                                              origin.root_csum);
+    if (s == STM_OK) s = fs_admit_enter_new(fs, new_id);
     if (s != STM_OK) {
         (void)stm_snapshot_release(sidx, origin_snap_id);
         (void)stm_dataset_destroy(didx, new_id);

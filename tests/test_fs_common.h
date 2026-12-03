@@ -66,6 +66,18 @@ void raw_claim(stm_fs *fs, uint64_t ds, uint64_t puts, uint64_t dels);
 void raw_claim_stores(stm_fs *fs, uint64_t pieces, uint64_t drops,
                       uint64_t snapshots);
 
+/*
+ * raw_truncate: stm_sync_truncate behind the fs, admitting first a delete
+ * and a drop for each of the inode's records, and a rewrite of the one
+ * that crosses the new size.
+ */
+stm_status raw_truncate(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t size,
+                        bool *out_changed);
+
+/* raw_claim_dir_drop: admit the deletes stm_dirent_drop_for_dir of `dir`
+ * is about to take, one a record it holds. */
+void raw_claim_dir_drop(stm_fs *fs, uint64_t ds, uint64_t dir);
+
 /* Test-only CDC params override: avg=8 KiB / min=2 KiB / max=32 KiB.
  * stm_cdc_make_params clamps min to avg/4. After round_chunk_boundaries
  * the per-chunk minimum is STM_UB_SIZE (4 KiB). 64 KiB / max=32 KiB

@@ -157,6 +157,7 @@ STM_TEST(fs_create_drops_xattrs_a_reused_ino_still_holds) {
         STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFREG | 0644u,
                                          0, 0, &old));
         set_old_xattr(fs, old);
+        raw_claim(fs, 1, 1, 0);
         STM_ASSERT_OK(stm_inode_free(iidx, 1, old));
         STM_ASSERT_EQ(xattr_records(fs, old), (size_t)1);
         switch (kind) {
@@ -218,6 +219,7 @@ static void assert_fresh_dir(stm_fs *fs, uint64_t dir, uint64_t parent)
     /* drop_for_dir counts what it removes: tombstones and whiteouts are
      * the records readdir does not show. */
     size_t left = 99;
+    raw_claim_dir_drop(fs, 1, dir);
     STM_ASSERT_OK(stm_dirent_drop_for_dir(
         stm_sync_dirent_index(stm_fs_sync(fs)), 1, dir, &left));
     STM_ASSERT_EQ(left, (size_t)0);
@@ -294,8 +296,10 @@ static void reuse_drop_fail_leg(reuse_drop_kind kind)
     uint8_t ct = 0;
     STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
                                   &old));
+    raw_claim(fs, 1, 2, 0);
     STM_ASSERT_OK(stm_dirent_alloc(didx, 1, old, (const uint8_t *)"ghost", 5,
                                    dir, 0, STM_DT_DIR));
+    raw_claim(fs, 1, 1, 0);
     STM_ASSERT_OK(stm_inode_free(iidx, 1, old));
 
     stm_fs_fail_next_reused_ino_drop_for_test(fs, STM_EIO);
@@ -344,19 +348,25 @@ STM_TEST(fs_create_drops_dirent_records_a_reused_ino_still_holds) {
         uint8_t ctype = 0;
         STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u,
                                          0, 0, &old));
+        raw_claim(fs, 1, 2, 0);
         STM_ASSERT_OK(stm_dirent_alloc(didx, 1, old,
                                           (const uint8_t *)"ghost", 5,
                                           target, 0, STM_DT_REG));
+        raw_claim(fs, 1, 2, 0);
         STM_ASSERT_OK(stm_dirent_alloc(didx, 1, old,
                                           (const uint8_t *)"gone", 4,
                                           target, 0, STM_DT_REG));
+        raw_claim(fs, 1, 1, 0);
         STM_ASSERT_OK(stm_dirent_unlink(didx, 1, old,
                                            (const uint8_t *)"gone", 4));
+        raw_claim(fs, 1, 2, 0);
         STM_ASSERT_OK(stm_dirent_alloc(didx, 1, old,
                                           (const uint8_t *)"wo", 2,
                                           target, 0, STM_DT_REG));
+        raw_claim(fs, 1, 1, 0);
         STM_ASSERT_OK(stm_dirent_whiteout(didx, 1, old,
                                              (const uint8_t *)"wo", 2));
+        raw_claim(fs, 1, 1, 0);
         STM_ASSERT_OK(stm_inode_free(iidx, 1, old));
         STM_ASSERT_OK(stm_dirent_lookup(didx, 1, old,
                                            (const uint8_t *)"ghost", 5,
@@ -392,6 +402,7 @@ STM_TEST(fs_create_drops_dirent_records_a_reused_ino_still_holds) {
             STM_ASSERT_OK(stm_fs_rmdir(fs, 1, dir, (const uint8_t *)"cd", 2));
         } else {
             size_t left = 99;
+            raw_claim_dir_drop(fs, 1, got);
             STM_ASSERT_OK(stm_dirent_drop_for_dir(didx, 1, got, &left));
             STM_ASSERT_EQ(left, (size_t)0);
         }
@@ -424,6 +435,7 @@ static void handle_gen_leg(bool locked_only)
     STM_ASSERT_OK(stm_fs_stat(fs, 1, f2, &v));
     uint64_t new_gen = stm_load_le64(v.si_gen);
     STM_ASSERT_TRUE(new_gen != old_gen);
+    raw_claim(fs, 1, 2, 0);
     STM_ASSERT_OK(stm_dirent_alloc(didx, 1, dir, (const uint8_t *)"old", 3,
                                       f1, old_gen, STM_DT_REG));
 
@@ -1180,6 +1192,7 @@ static bool dead_fix_seed(dead_fix *d)
     d->violations = stm_fs_txn_order_violations_for_test();
     d->x = dead_reuse(d->fs, d->dir, "f1", "f2", false, &d->old_gen);
     dead_fill(d->fs, d->x, 0x22);
+    raw_claim(d->fs, 1, 2, 0);
     STM_ASSERT_OK(stm_dirent_alloc(d->didx, 1, d->dir, TXN_NAME("old"),
                                    d->x, d->old_gen, STM_DT_REG));
     return d->x != 0u;
@@ -1363,6 +1376,7 @@ static void dead_rename_onto_leg(bool own_ino)
     if (!own_ino) {
         w = dead_reuse(d.fs, d.dir, "w1", "w2", false, &wgen);
         dead_fill(d.fs, w, 0x33);
+        raw_claim(d.fs, 1, 2, 0);
         STM_ASSERT_OK(stm_dirent_alloc(d.didx, 1, d.dir, TXN_NAME("wold"),
                                        w, wgen, STM_DT_REG));
         dst = "wold";
@@ -1409,10 +1423,13 @@ STM_TEST(fs_a_dead_name_goes_by_its_record) {
     STM_ASSERT_OK(stm_fs_create_file(d.fs, 1, dd, TXN_NAME("c"), 0644u, 0, 0,
                                      &c));
     dead_fill(d.fs, c, 0x44);
+    raw_claim(d.fs, 1, 2, 0);
     STM_ASSERT_OK(stm_dirent_alloc(d.didx, 1, d.dir, TXN_NAME("xd"), d.x,
                                    d.old_gen, STM_DT_DIR));
+    raw_claim(d.fs, 1, 2, 0);
     STM_ASSERT_OK(stm_dirent_alloc(d.didx, 1, d.dir, TXN_NAME("dr"), dd, dgen,
                                    STM_DT_REG));
+    raw_claim(d.fs, 1, 2, 0);
     STM_ASSERT_OK(stm_dirent_alloc(d.didx, 1, d.dir, TXN_NAME("dd"), dd, dgen,
                                    STM_DT_DIR));
     STM_ASSERT_OK(stm_fs_mkdir(d.fs, 1, d.dir, TXN_NAME("sub"), 0755u, 0, 0,
@@ -1450,6 +1467,7 @@ STM_TEST(fs_a_dead_name_goes_by_its_record) {
     STM_ASSERT_OK(stm_fs_lookup(d.fs, 1, d.dir, TXN_NAME("d2"), &got));
     STM_ASSERT_EQ(got, dd);
 
+    raw_claim(d.fs, 1, 2, 0);
     STM_ASSERT_OK(stm_dirent_alloc(d.didx, 1, d.dir, TXN_NAME("dd"), dd, dgen,
                                    STM_DT_DIR));
     STM_ASSERT_OK(stm_fs_rename(d.fs, 1, d.dir, TXN_NAME("sub"),
@@ -1483,6 +1501,7 @@ STM_TEST(fs_a_dead_name_whose_inode_is_gone_can_still_go) {
     uint64_t ggen = stm_load_le64(v.si_gen);
     STM_ASSERT_OK(stm_fs_unlink(d.fs, 1, d.dir, TXN_NAME("g")));
     STM_ASSERT_ERR(stm_fs_stat(d.fs, 1, g, &v), STM_ENOENT);  /* premise */
+    raw_claim(d.fs, 1, 2, 0);
     STM_ASSERT_OK(stm_dirent_alloc(d.didx, 1, d.dir, TXN_NAME("gone"), g,
                                    ggen, STM_DT_REG));
     STM_ASSERT_OK(stm_fs_stat(d.fs, 1, d.dir, &pv));
@@ -1497,6 +1516,7 @@ STM_TEST(fs_a_dead_name_whose_inode_is_gone_can_still_go) {
                    STM_ENOENT);
     STM_ASSERT_OK(stm_fs_unlink(d.fs, 1, d.dir, TXN_NAME("gone")));
     STM_ASSERT_FALSE(dead_listed(d.fs, d.dir, "gone", NULL, NULL));
+    raw_claim(d.fs, 1, 2, 0);
     STM_ASSERT_OK(stm_dirent_alloc(d.didx, 1, d.dir, TXN_NAME("gone"), g,
                                    ggen, STM_DT_REG));
     STM_ASSERT_OK(stm_fs_rename(d.fs, 1, d.dir, TXN_NAME("f2"),
@@ -1623,6 +1643,7 @@ static void dying_name_leg(dying_op op)
                                      0, &c));
     struct stm_inode_value v = {0};
     STM_ASSERT_OK(stm_fs_stat(fs, 1, c, &v));
+    raw_claim(fs, 1, 2, 0);
     STM_ASSERT_OK(stm_dirent_alloc(stm_sync_dirent_index(stm_fs_sync(fs)), 1,
                                    d2, TXN_NAME("name2"), c,
                                    stm_load_le64(v.si_gen), STM_DT_REG));
@@ -1693,6 +1714,7 @@ STM_TEST(fs_a_link_from_a_dead_name_is_absent_whatever_its_ino_became) {
     STM_ASSERT_OK(stm_fs_unlink(fs, 1, dir, TXN_NAME("f1")));
     STM_ASSERT_OK(stm_fs_mkdir(fs, 1, dir, TXN_NAME("d"), 0755u, 0, 0, &d));
     STM_ASSERT_EQ(d, a);
+    raw_claim(fs, 1, 2, 0);
     STM_ASSERT_OK(stm_dirent_alloc(stm_sync_dirent_index(stm_fs_sync(fs)), 1,
                                    dir, TXN_NAME("old"), a, old_gen,
                                    STM_DT_REG));
@@ -2049,9 +2071,11 @@ STM_TEST(fs_create_clears_extents_a_reused_ino_still_holds) {
         STM_ASSERT_OK(stm_fs_write(fs, 1, again, 0, old_bytes,
                                       sizeof old_bytes));
         STM_ASSERT_OK(stm_fs_commit(fs));
+        raw_claim(fs, 1, 1, 0);
         STM_ASSERT_OK(stm_dirent_unlink(
             stm_sync_dirent_index(stm_fs_sync(fs)), 1, dir,
             (const uint8_t *)nm, 2));
+        raw_claim(fs, 1, 1, 0);
         STM_ASSERT_OK(stm_inode_free(iidx, 1, again));
         STM_ASSERT(extent_records(fs, again) > 0u);      /* the control */
         switch (kind) {

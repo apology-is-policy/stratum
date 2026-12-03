@@ -57,7 +57,7 @@
 \*                             via FlushPreservesNewestWins.
 \*   * BuggyFlushDrops      — flush drops a message. The dropped
 \*                             effect is lost. Trips
-\*                             FlushPreservesNewestWins.
+\*                             PerKeyNewestWins.
 \*   * BuggyOverflow        — Insert/Delete may append even when
 \*                             the buffer is at MaxBufferSize.
 \*                             Trips BufferBounded.
