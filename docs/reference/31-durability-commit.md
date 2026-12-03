@@ -355,9 +355,11 @@ its inserts admitted (`fs_iou_spend`; a retry after a drain that failed
 and kept its run is excused up to what that drain took from the IOU),
 when a floored commit leaves less
 than the reserve it kept, when a minimal delete after a floored
-commit charges more store units than that reserve held, and when the
-epoch after a floored commit, pricing its trees afresh, needs a larger
-reserve than is available (`fs_admit_reset`).
+commit charges more store units than that reserve held, and when any
+commit after an epoch whose whole deletes' reserve fit what it had
+available leaves the next epoch, pricing its trees afresh, needing a larger
+reserve than is available (`fs_admit_reset`; a pool mounted short of the
+reserve is held to it from the first epoch that has it).
 Test fixtures that write below the fs claim with
 `stm_fs_claim_raw_for_test`. Early reuse of PENDING nodes is not reached
 through the fs at the wall: about 129 of 504 nodes stay free at an 8 MiB
