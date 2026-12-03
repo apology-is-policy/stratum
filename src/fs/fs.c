@@ -437,6 +437,9 @@ struct stm_fs {
     bool              check_res_armed;
     uint64_t          check_res_n, check_res_g;
     uint64_t          check_res_units;  /* the store units that reserve held */
+    /* The last epoch's whole deletes' reserve fit what it had available:
+     * every commit since must keep it so (INV-2). */
+    bool              check_inv2_held;
     /* fs_testing.h's knobs; they die with the fs, so a test that fails
      * while one is armed cannot leave it to the next. */
     stm_status free_fail_next;
@@ -2914,19 +2917,27 @@ static void fs_admit_reset(stm_fs *fs)
                     (unsigned long long)fs->check_res_units);
             abort();
         }
-        /* INV-2 as this epoch prices it: a tree the commit made live (a
-         * rollback's) prices its delete afresh. */
+    }
+    /* INV-2 as this epoch prices it, kept by every commit once it held: a
+     * tree a commit made live (a rollback's) prices its delete afresh. A
+     * pool mounted short of it (an older pool's state, not one admitted
+     * ops reached) is held to it from the first epoch that has it. */
+    if (s == STM_OK) {
         uint64_t rn = 0, rg = 0;
         fs_admit_reserve(fs, &fs->admit_growth, fs->admit_engines, false,
                          &rn, &rg, NULL);
-        if (rn > avail_n || rg > avail_g) {
-            fprintf(stderr, "STRATUM-FS TESTING: after a floored commit a "
-                    "minimal delete needs %llu nodes / %llu groups, past "
-                    "the %llu / %llu available\n", (unsigned long long)rn,
+        bool fits = rn <= avail_n && rg <= avail_g;
+        if (fs->check_inv2_held && !fits) {
+            fprintf(stderr, "STRATUM-FS TESTING: after a commit a minimal "
+                    "delete needs %llu nodes / %llu groups, past the "
+                    "%llu / %llu available\n", (unsigned long long)rn,
                     (unsigned long long)rg, (unsigned long long)avail_n,
                     (unsigned long long)avail_g);
             abort();
         }
+        fs->check_inv2_held = fits;
+    } else {
+        fs->check_inv2_held = false;
     }
 #endif
     pthread_mutex_unlock(&fs->admit_mu);
