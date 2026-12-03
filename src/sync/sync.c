@@ -11682,10 +11682,11 @@ static size_t cap_chunk_boundaries(size_t *bs, size_t n, size_t room,
 }
 
 /* The most chunks a migrate cuts len bytes into. FastCDC ends every
- * chunk but the last more than min_size in; the grid moves each cut half
- * a block at most and keeps the kept cuts a block apart, so every chunk
- * but the last is at least max(block, min_size + 1 - block); and the cap
- * adds a piece for each recordsize of a longer chunk. */
+ * chunk but the last at least min_size in; the grid moves a cut down less
+ * than half a block or up at most half a block, so a kept chunk loses
+ * less than a block, and keeps the kept cuts a block apart, so every
+ * chunk but the last is at least max(block, min_size + 1 - block); and
+ * the cap adds a piece for each recordsize of a longer chunk. */
 static uint64_t sync_cold_chunks_max(const stm_sync *s, uint64_t len)
 {
     uint64_t least = (uint64_t)s->cdc.params.min_size + 1u;

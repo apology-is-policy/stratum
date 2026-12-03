@@ -3288,6 +3288,23 @@ fail_shadow:
     return s;
 }
 
+/* Nothing for a commit to consume or write: a durable tree, no delta
+ * minted past what the last finalized commit consumed (a prepend mints
+ * before its CAS), the resident tree clean (dirtiness reaches the root),
+ * no spill chain orphaned. Caller holds serial_mu and commit_mu. */
+static bool engine_idle_locked(stm_btree_engine *eng)
+{
+    if (!eng->has_durable_root || eng->orphaned_spill_blocks.n != 0u)
+        return false;
+    if (eng->root && eng->root->dirty) return false;
+    return atomic_load_explicit(&eng->acct_mint_put, memory_order_acquire) ==
+               atomic_load_explicit(&eng->acct_base_put, memory_order_acquire) &&
+           atomic_load_explicit(&eng->acct_mint_del, memory_order_acquire) ==
+               atomic_load_explicit(&eng->acct_base_del, memory_order_acquire) &&
+           atomic_load_explicit(&eng->acct_mint_spill, memory_order_acquire) ==
+               atomic_load_explicit(&eng->acct_base_spill, memory_order_acquire);
+}
+
 static stm_status commit_flush_locked(stm_btree_engine *eng, uint64_t gen,
                                       uint64_t *out_root_paddr,
                                       uint64_t *out_root_gen,
@@ -3304,6 +3321,25 @@ static stm_status commit_flush_locked(stm_btree_engine *eng, uint64_t gen,
      * reference/24 §Commit). An aborted commit does not consume its
      * gen, so the same gen may be reused by the retried commit. */
     if (eng->has_durable_root && gen <= eng->root_gen) return STM_EINVAL;
+
+    /* An idle engine commits nothing and reads nothing, so a tree that
+     * was opened (a debt read, a lookup) but never written costs its
+     * commit no node read: a node of it that does not read fails only
+     * the ops that reach it. Messages an older pool left at rest stay
+     * there until a commit that writes the tree; the debt counts them. */
+    if (engine_idle_locked(eng)) {
+        eng_pending *p = &eng->pending;
+        p->gen            = gen;
+        p->idle           = true;
+        p->new_root_paddr = eng->root_paddr;
+        p->new_root_gen   = eng->root_gen;
+        memcpy(p->new_root_csum, eng->root_csum, STM_BTNODE_CSUM_SIZE);
+        p->active         = true;
+        *out_root_paddr = eng->root_paddr;
+        *out_root_gen   = eng->root_gen;
+        memcpy(out_root_csum, eng->root_csum, STM_BTNODE_CSUM_SIZE);
+        return STM_OK;
+    }
 
     /* Before the consumed head is loaded (see acct_tot_*). */
     eng->pending.acct_snap_put =
@@ -3622,6 +3658,10 @@ static stm_status commit_finalize_locked(stm_btree_engine *eng)
     eng_pending *p = &eng->pending;
     if (!p->active) return STM_EINVAL;
 
+    if (p->idle) {
+        pending_reset(p);
+        return STM_OK;
+    }
     eng_pending acct = *p;          /* the finalize bodies reset p */
     if (p->clone) {
         stm_status s = commit_finalize_clone(eng);
@@ -3705,6 +3745,10 @@ static stm_status commit_abort_locked(stm_btree_engine *eng)
 {
     eng_pending *p = &eng->pending;
     if (!p->active) return STM_EINVAL;
+    if (p->idle) {
+        pending_reset(p);
+        return STM_OK;
+    }
 
     if (p->clone) {
         /* 9.8-BE-prepend clone arm: reclaim the shadow's written

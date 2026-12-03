@@ -791,6 +791,11 @@ static void fs_admit_eng_refresh(const stm_fs *fs, fs_admit_eng *e)
     e->bound = stm_btree_engine_commit_bound(&e->snap, &c);
     stm_btree_engine_debt_after(&e->snap, &c, &after);
     e->res = stm_btree_engine_commit_bound(&after, &mn);
+    /* A tree no op of the epoch writes commits nothing (an idle engine),
+     * so messages an older pool left at rest are still there after: the
+     * delete then pays their drain too. */
+    uint64_t kept = stm_btree_engine_commit_bound(&e->snap, &mn);
+    if (kept > e->res) e->res = kept;
 }
 
 static uint64_t fs_admit_units(const stm_fs *fs,
@@ -4399,13 +4404,13 @@ static stm_status fs_write_extent_aligned_locked(stm_fs *fs,
  * point, as fs_write_direct_locked ends a chunk, so the next segment
  * starts at a record's edge and no record is rewritten by two. Only
  * looks: a record over the recordsize there is promoted inside the
- * segment's span, and its pieces start at its start or a recordsize on,
- * past this end. */
+ * segment's span, to pieces a recordsize apart from its start, so a
+ * segment starting inside one ends at the last of those edges. */
 static uint64_t fs_direct_seg_end(stm_fs *fs, uint64_t ds, uint64_t ino,
                                   uint64_t cur, uint64_t end,
                                   stm_status *out_err)
 {
-    const uint64_t BLK = 4096u;
+    const uint64_t REC = (uint64_t)STM_FS_RECORDSIZE_MAX, BLK = 4096u;
     uint64_t se = (cur & ~(BLK - 1u)) + FS_DIRECT_SEG;
     *out_err = STM_OK;
     if (se >= end) return end;
@@ -4413,8 +4418,13 @@ static uint64_t fs_direct_seg_end(stm_fs *fs, uint64_t ds, uint64_t ino,
     if (!eidx) return se;
     stm_extent_record e;
     stm_status ls = stm_extent_lookup_at(eidx, ds, ino, se, &e);
-    if (ls == STM_OK && e.off < se && e.off > cur && (e.off % BLK) == 0u)
-        return e.off;
+    if (ls == STM_OK && e.off < se && (e.off % BLK) == 0u) {
+        if (e.off > cur) return e.off;
+        if (e.len > REC) {
+            uint64_t pe = e.off + (se - e.off) / REC * REC;
+            if (pe > cur) return pe;
+        }
+    }
     if (ls != STM_OK && ls != STM_ENOENT) *out_err = ls;
     return se;
 }

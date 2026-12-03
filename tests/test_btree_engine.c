@@ -220,9 +220,13 @@ static const uint8_t g_test_key[32] = {
     0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00,
 };
 
+/* With libsodium initialised, as every pool's open initialises it: before
+ * sodium_init its AEGIS runs on the software AES, about twenty times
+ * slower. */
 static stm_btree_crypt_ctx test_cx(void)
 {
     stm_btree_crypt_ctx cx;
+    if (stm_crypto_init() != STM_OK) abort();
     cx.metadata_key  = g_test_key;
     cx.pool_uuid[0]  = UINT64_C(0xA1A2A3A4A5A6A7A8);
     cx.pool_uuid[1]  = UINT64_C(0xB1B2B3B4B5B6B7B8);
@@ -3795,6 +3799,15 @@ static eng_node *forge_inner1(const char *pivot, eng_node *c0, eng_node *c1)
     return n;
 }
 
+/* Install a forged tree as a fresh engine's root, freeing the empty leaf
+ * the create made (published, never shared: no reader holds it). */
+static void forge_root(stm_btree_engine *eng, eng_node *root)
+{
+    eng_node_free(eng->root);
+    eng->root = root;
+    atomic_store(&eng->mvcc_root, root);
+}
+
 /* The 3-level in-memory fixture (everything resident — load_child
  * never touches the store):
  *   root [m] -> inner0 [f] -> leafA {aa,cc} | leafB {ff,hh}
@@ -3837,8 +3850,7 @@ STM_TEST(engine_flush_delivers_one_level_and_applies) {
     STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
 
     eng_node *inner0 = NULL, *inner1 = NULL;
-    eng->root = forge_tree3(&inner0, &inner1);
-    atomic_store(&eng->mvcc_root, eng->root);
+    forge_root(eng, forge_tree3(&inner0, &inner1));
 
     eng_msg *msgs = malloc(6 * sizeof *msgs);
     STM_ASSERT(msgs != NULL);
@@ -3928,8 +3940,7 @@ STM_TEST(engine_scan_merge_exact_and_bounds) {
     stm_btree_engine *eng = NULL;
     STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
 
-    eng->root = forge_tree3(NULL, NULL);
-    atomic_store(&eng->mvcc_root, eng->root);
+    forge_root(eng, forge_tree3(NULL, NULL));
 
     eng_msg *msgs = malloc(5 * sizeof *msgs);
     STM_ASSERT(msgs != NULL);
@@ -4131,8 +4142,7 @@ STM_TEST(engine_flush_splits_leaf_and_grows_root) {
     STM_ASSERT_TRUE(eng_msgs_region_bytes(root->buf_msgs, root->buf_count) >
                     ENG_BUFFER_REGION_MAX);
 
-    eng->root = root;
-    atomic_store(&eng->mvcc_root, root);
+    forge_root(eng, root);
 
     uint64_t rp = 0;
     uint8_t  rc[32];
@@ -4177,8 +4187,7 @@ STM_TEST(engine_flush_mid_oom_fails_clean) {
     stm_btree_engine *eng = NULL;
     STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
 
-    eng->root = forge_tree3(NULL, NULL);
-    atomic_store(&eng->mvcc_root, eng->root);
+    forge_root(eng, forge_tree3(NULL, NULL));
 
     /* An over-cap buffer whose delivery appends to INTERNAL children —
      * the hooked eng_buf_realloc path. */
@@ -4271,8 +4280,7 @@ STM_TEST(engine_serial_write_refuses_buffered_path) {
     STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
 
     eng_node *inner0 = NULL;
-    eng->root = forge_tree3(&inner0, NULL);
-    atomic_store(&eng->mvcc_root, eng->root);
+    forge_root(eng, forge_tree3(&inner0, NULL));
 
     /* Buffer on inner0 only: a serial write routed THROUGH it is
      * refused (a direct leaf write would break newest-wins against
@@ -4320,8 +4328,7 @@ STM_TEST(engine_flush_deep_node_dirties_ancestors) {
     STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
 
     eng_node *inner0 = NULL;
-    eng->root = forge_tree3(&inner0, NULL);
-    atomic_store(&eng->mvcc_root, eng->root);
+    forge_root(eng, forge_tree3(&inner0, NULL));
 
     uint64_t rp1 = 0;
     uint8_t  rc1[32];
@@ -4439,8 +4446,7 @@ static void forge_cascade_fixture(memstore *ms, stm_btree_crypt_ctx *cx,
     root->buf_msgs  = msgs;
     root->buf_count = CASCADE_NMSG;
 
-    eng->root = root;
-    atomic_store(&eng->mvcc_root, root);
+    forge_root(eng, root);
 
     free(gk); free(qk);
     *out_eng = eng; *out_root = root; *out_inner0 = inner0;
@@ -8114,8 +8120,7 @@ STM_TEST(engine_commit_bound_counts_the_splits_of_nodes_packed_past_the_carve) {
         root->children[g] = (eng_child){ .mem = n, .is_leaf = false };
     }
     root->dirty = true;
-    eng->root = root;
-    atomic_store(&eng->mvcc_root, root);
+    forge_root(eng, root);
     uint64_t rp = 0;
     uint8_t rc[32];
     STM_ASSERT_OK(stm_btree_engine_commit(eng, 1, &rp, rc));

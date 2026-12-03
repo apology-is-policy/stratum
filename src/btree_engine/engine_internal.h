@@ -600,6 +600,10 @@ typedef struct {
      * old tree's still-pending serial-era deletes leak their spill
      * chains on disk). */
     bool       clone;
+    /* A commit with nothing to consume or write (engine_idle_locked):
+     * the window names the durable triple, and finalize and abort only
+     * close it. */
+    bool       idle;
     eng_node  *shadow_root;
     eng_delta *consumed_head;
     uint32_t   orphan_base;
