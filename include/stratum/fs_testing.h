@@ -325,6 +325,10 @@ void stm_fs_fail_drains_after_for_test(stm_fs *fs, stm_status fail,
  * epoch would: each runs the commit and asks again. Not thread-safe. */
 void stm_fs_refuse_admissions_for_test(stm_fs *fs, uint32_t n);
 
+/* Refuse the next `n` asks of a cold migrate's admission gate, as a full
+ * epoch would. Not thread-safe. */
+void stm_fs_refuse_migrate_asks_for_test(stm_fs *fs, uint32_t n);
+
 /* Answer every read of dataset `ds`'s engine debt for admission with
  * `fail` (STM_OK disarms). */
 void stm_fs_fail_debt_reads_for_test(stm_fs *fs, uint64_t ds,

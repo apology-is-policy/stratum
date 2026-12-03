@@ -1992,10 +1992,14 @@ STM_TEST(corvus_logout_drains_only_its_own_dataset) {
  * goes there: not by fadvise, a migrate, the policy or a receive. The
  * sibling's file, one variable away, does. */
 /* Send `src` whole and receive it into `dst`; the first failing status,
- * and in *failed_type the type of the record it failed on. */
-static stm_status seal_send_recv(stm_sync *sync, uint64_t src, uint64_t dst,
+ * and in *failed_type the type of the record it failed on. Each record
+ * the receive applies behind the fs is admitted first: an extent record
+ * and a piece, and a delete and a drop for each record it may replace,
+ * one a block of the record at most. */
+static stm_status seal_send_recv(stm_fs *fs, uint64_t src, uint64_t dst,
                                  uint32_t *failed_type)
 {
+    stm_sync *sync = stm_fs_sync(fs);
     *failed_type = 0;
     stm_send_handle *sh = NULL;
     stm_recv_handle *rh = NULL;
@@ -2016,6 +2020,9 @@ static stm_status seal_send_recv(stm_sync *sync, uint64_t src, uint64_t dst,
             continue;
         }
         if (sn != STM_OK) { rc = sn; break; }
+        uint64_t d = (uint64_t)len / 4096u + 1u;
+        stm_sync_store_growth g = { .data_pieces = 1u, .data_drops = d };
+        STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, dst, 1u, d, &g));
         rc = stm_recv_apply(rh, buf, len);
         if (rc != STM_OK) {
             *failed_type = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8)
@@ -2102,10 +2109,10 @@ STM_TEST(corvus_sealed_home_never_moves_to_the_cold_tier) {
     STM_ASSERT_OK(stm_fs_create_dataset(sp.fs, 1, "sib2", &sib2));
     STM_ASSERT_OK(stm_fs_init_dataset_root(sp.fs, sib2, 0700, 1000, 1000, &r2));
     uint32_t failed_type = 0;
-    STM_ASSERT_ERR(seal_send_recv(sync, sib, home, &failed_type),
+    STM_ASSERT_ERR(seal_send_recv(sp.fs, sib, home, &failed_type),
                    STM_ENOTSUPPORTED);
     STM_ASSERT_EQ(failed_type, (uint32_t)STM_SEND_REC_CHUNK);
-    STM_ASSERT_OK(seal_send_recv(sync, sib, sib2, &failed_type));
+    STM_ASSERT_OK(seal_send_recv(sp.fs, sib, sib2, &failed_type));
     STM_ASSERT_OK(stm_fs_commit(sp.fs));
 
     /* Logged out, and remounted with no session, the home's file reads
@@ -4220,6 +4227,12 @@ STM_TEST(corvus_login_promote_moves_every_record_of_a_file_past_16_mib) {
 static int g_r3_writes;
 static stm_fs *g_r3_fs;
 
+static void r3_count_piece(void *ctx)
+{
+    (void)ctx;
+    g_r3_writes++;
+}
+
 /* After the second piece's device write: the third piece's fails. */
 static void r3_fail_third_piece(void *ctx)
 {
@@ -4272,10 +4285,12 @@ static void r3_direct_over_big(bool fail)
     const uint64_t lo = c.off - 4096u, hi = c.off + c.len + 4096u;
     memset(all + lo, 'D', (size_t)(hi - lo));
     size_t wrote = 0;
+    g_r3_writes = 0;
     if (fail) {
-        g_r3_writes = 0;
         g_r3_fs = sp.fs;
         stm_sync_set_write_phase2_hook_for_test(sync, r3_fail_third_piece, NULL);
+    } else {
+        stm_sync_set_write_phase2_hook_for_test(sync, r3_count_piece, NULL);
     }
     STM_ASSERT_OK(stm_fs_pwrite(sp.fs, ds, f, lo, all + lo, (size_t)(hi - lo),
                                 &wrote));
@@ -4288,6 +4303,11 @@ static void r3_direct_over_big(bool fail)
         memcpy(all + lo + wrote, old + lo + wrote, (size_t)(hi - lo - wrote));
     } else {
         STM_ASSERT_EQ((uint64_t)wrote, hi - lo);
+        /* B, C's first recordsize, C's tail and D's first recordsize
+         * (D straddles hi): each record the write meets is written once,
+         * though the write is a recordsize longer than one admitted
+         * segment and starts off the record grid. */
+        STM_ASSERT_EQ(g_r3_writes, 4);
     }
     STM_ASSERT_OK(stm_fs_commit(sp.fs));
     STM_ASSERT_OK(stm_fs_fsync(sp.fs, ds, f, NULL));
@@ -5083,6 +5103,8 @@ static void o1b_hook_fn(void *arg)
         break;
     case O1B_COMMIT:
         STM_ASSERT_OK(stm_fs_commit(h->sp->fs));
+        /* The promote goes again in the epoch the commit opened. */
+        corvus_claim_promote(h->sp->fs, h->ds, h->ino);
         break;
     default:
         break;
@@ -5437,7 +5459,7 @@ STM_TEST(corvus_promote_goes_again_when_a_commit_closes_its_gen) {
     uint8_t *want = seal_big_cold_file(sp.fs, sp.sib.ds, "b24", true, &g);
     if (!want) { seal_pool_close(&sp); return; }
     seal_ext_sum e = seal_extents(sp.fs, sp.sib.ds, g);
-    o1b_hook h = { .sp = &sp, .mode = O1B_COMMIT };
+    o1b_hook h = { .sp = &sp, .mode = O1B_COMMIT, .ds = sp.sib.ds, .ino = g };
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_hook_fn, &h);
     corvus_claim_promote(sp.fs, sp.sib.ds, g);
     STM_ASSERT_OK(stm_sync_promote_to_hot(sync, sp.sib.ds, g));
@@ -5754,6 +5776,8 @@ static void o1b_acct_fn(void *arg)
         break;
     case O1B_ACCT_COMMIT:
         STM_ASSERT_OK(stm_fs_commit(h->sp->fs));
+        /* The promote goes again in the epoch the commit opened. */
+        corvus_claim_promote(h->sp->fs, h->ds, h->ino);
         break;
     default:
         break;
@@ -6575,7 +6599,7 @@ STM_TEST(corvus_cover_promote_goes_again_when_a_commit_closes_its_gen) {
     uint8_t *want = o1b_cold_file(&sp, sp.sib.ds, "g", LEN, 0x8686c6c6ull,
                                   &f, &c);
     if (!want) { seal_pool_close(&sp); return; }
-    o1b_hook h = { .sp = &sp, .mode = O1B_COMMIT };
+    o1b_hook h = { .sp = &sp, .mode = O1B_COMMIT, .ds = sp.sib.ds, .ino = f };
     bool bad = true;
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_hook_fn, &h);
     corvus_claim_promote(sp.fs, sp.sib.ds, f);

@@ -756,6 +756,10 @@ typedef struct {
     uint64_t reach;
 } stm_btree_engine_claim;
 
+/* True for a tree created fresh (no durable root) that no op has changed
+ * since: its commit would write an empty root and nothing else. */
+bool stm_btree_engine_untouched(stm_btree_engine *eng);
+
 /* Read the engine's debt. The first call reads every internal node of
  * the durable tree once (leaves are not read); STM_ECORRUPT or a device
  * error from that walk is returned as a descent would return it. */

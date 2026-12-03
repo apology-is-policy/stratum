@@ -3475,6 +3475,26 @@ static stm_status commit_flush_locked(stm_btree_engine *eng, uint64_t gen,
     return STM_OK;
 }
 
+bool stm_btree_engine_untouched(stm_btree_engine *eng)
+{
+    if (!eng) return false;
+    pthread_mutex_lock(&eng->serial_mu);
+    pthread_mutex_lock(&eng->commit_mu);
+    /* Every prepend is minted before its CAS (a failed one is taken
+     * back), so no mint means no writer reached the chain. */
+    eng_node *pub = atomic_load_explicit(&eng->mvcc_root, memory_order_acquire);
+    bool u = !eng->has_durable_root && !eng->pending.active &&
+             eng->orphaned_spill_blocks.n == 0 && eng->root != NULL &&
+             pub == eng->root && eng->root->is_leaf &&
+             eng->root->n_entries == 0 &&
+             atomic_load_explicit(&pub->chain_head, memory_order_acquire) == NULL &&
+             atomic_load_explicit(&eng->acct_mint_put, memory_order_acquire) == 0 &&
+             atomic_load_explicit(&eng->acct_mint_del, memory_order_acquire) == 0;
+    pthread_mutex_unlock(&eng->commit_mu);
+    pthread_mutex_unlock(&eng->serial_mu);
+    return u;
+}
+
 stm_status stm_btree_engine_commit_flush(stm_btree_engine *eng, uint64_t gen,
                                           uint64_t *out_root_paddr,
                                           uint64_t *out_root_gen,

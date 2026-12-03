@@ -138,8 +138,12 @@ static stm_status sr_recv_apply(stm_recv_handle *h, const void *rec,
         if (g_sr_recv[i].h != h || !g_sr_recv[i].fs) continue;
         uint64_t d = (uint64_t)len / 4096u + 1u;
         stm_sync_store_growth g = { .data_pieces = 1u, .data_drops = d };
-        STM_ASSERT_OK(stm_fs_claim_raw_for_test(g_sr_recv[i].fs,
-                                                g_sr_recv[i].ds, 1u, d, &g));
+        STM_ASSERT_OK(stm_fs_claim_raw_for_test(g_sr_recv[i].fs, 0, 0, 0, &g));
+        stm_status c = stm_fs_claim_raw_for_test(g_sr_recv[i].fs,
+                                                 g_sr_recv[i].ds, 1u, d, NULL);
+        /* A target the pool lacks: the apply fails before it writes in
+         * the dataset, though a chunk may land in the pool's store. */
+        if (c != STM_ENOENT) STM_ASSERT_OK(c);
         break;
     }
     return stm_recv_apply(h, rec, len);

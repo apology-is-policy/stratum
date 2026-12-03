@@ -2175,13 +2175,15 @@ stm_status stm_sync_migrate_to_cold(stm_sync *s,
 /*
  * Asked under s->lock before a migrate writes: with every hot record of
  * the inode for the whole-inode path, with one record before each
- * per-extent step. A refusal of the whole moves to the per-extent path;
- * a refusal of a step ends the migrate with it, every earlier step done.
- * The gate may not call the sync.
+ * per-extent step, and the most chunks (each a cold record and a CAS
+ * piece) the migrate cuts those records into. A refusal ends the migrate
+ * with it, every earlier step done, except that a whole refused with
+ * STM_ENOTSUPPORTED moves to the per-extent path. The gate may not call
+ * the sync.
  */
 typedef stm_status (*stm_sync_migrate_gate)(void *ctx,
                                             const stm_extent_record *recs,
-                                            size_t n);
+                                            size_t n, uint64_t chunks);
 
 /* stm_sync_migrate_to_cold, asking `gate` (when non-NULL) first. */
 STM_MUST_USE

@@ -1008,6 +1008,154 @@ STM_TEST(fs_a_file_written_across_commits_migrates_to_cold) {
     unlink(g_key_path);
 }
 
+typedef struct {
+    uint64_t rec;       /* the hot records' length */
+    unsigned cold, inside;
+} whole_cold_census;
+
+static bool whole_cold_cb(const stm_extent_record *e, void *ctx)
+{
+    whole_cold_census *c = ctx;
+    if (e->kind != STM_EXTENT_KIND_COLD) return true;
+    c->cold++;
+    uint64_t next = (e->off / c->rec + 1u) * c->rec;
+    if (next < e->off + e->len) c->inside++;
+    return true;
+}
+
+static unsigned whole_cold_commits;
+
+static void whole_cold_count_commit(bool locked, void *arg)
+{
+    (void)arg;
+    if (locked) whole_cold_commits++;
+}
+
+/* A 40 MiB file written in one commit, ten hot records of 4 MiB, at the
+ * 8 MiB test bootstrap, migrated to cold with `refuse` of the migrate's
+ * admission asks refused first. The whole file cut as one run puts cold
+ * records across its hot records' ends; the per-extent path cuts each
+ * hot record alone. */
+static void whole_cold_case(const char *name, uint32_t refuse,
+                            unsigned want_commits)
+{
+    const uint64_t MIB = 1024u * 1024u, REC = 4u * MIB, LEN = 40u * MIB;
+    make_tmp(name);
+    stm_fs_format_opts fopts = default_format_opts();
+    fopts.device_size_bytes = 160u * MIB;
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
+    uint64_t dir = 0, x = 0;
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx, &dir));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"x", 1,
+                                     0644u, 0, 0, &x));
+    uint8_t *b = malloc((size_t)LEN);
+    STM_ASSERT(b != NULL);
+    if (!b) { (void)stm_fs_unmount(fs); return; }
+    uint64_t seed = 0x51d3c0ffee5eedull;
+    for (uint64_t i = 0; i < LEN; i++) {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        b[i] = (uint8_t)(seed >> 56);
+    }
+    for (uint64_t k = 0; k < LEN; k += REC)
+        STM_ASSERT_OK(stm_fs_write(fs, 1, x, k, b + k, (size_t)REC));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    whole_cold_census c = { .rec = REC };
+    stm_extent_index *eidx = stm_sync_extent_index(stm_fs_sync(fs));
+    whole_cold_commits = 0;
+    stm_fs_set_pressure_hook_for_test(fs, whole_cold_count_commit, NULL);
+    stm_fs_refuse_migrate_asks_for_test(fs, refuse);
+    STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, 1, x));
+    stm_fs_refuse_migrate_asks_for_test(fs, 0);
+    stm_fs_set_pressure_hook_for_test(fs, NULL, NULL);
+    STM_ASSERT_OK(stm_extent_iter(eidx, 1, x, whole_cold_cb, &c));
+    stm_test_info("%s: %u cold records, %u across a hot record's end, "
+                  "%u commits", name, c.cold, c.inside, whole_cold_commits);
+    STM_ASSERT_EQ(whole_cold_commits, want_commits);
+    STM_ASSERT(c.cold > 0u);
+    STM_ASSERT(c.inside > 0u);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint8_t *got = malloc((size_t)REC);
+    STM_ASSERT(got != NULL);
+    for (uint64_t k = 0; got && k < LEN; k += REC) {
+        size_t n = 0;
+        STM_ASSERT_OK(stm_fs_read(fs, 1, x, k, got, (size_t)REC, &n));
+        STM_ASSERT_EQ((uint64_t)n, REC);
+        STM_ASSERT(memcmp(got, b + k, (size_t)REC) == 0);
+    }
+    free(got);
+    free(b);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* The whole file's admission counts its chunks, not its blocks, so a
+ * file far larger than the bootstrap's share for a block each still
+ * migrates as one run, with no commit. */
+STM_TEST(fs_a_big_file_migrates_to_cold_as_one_run_at_a_small_bootstrap) {
+    whole_cold_case("cold_whole_fits", 0u, 0u);
+}
+
+/* Refused before any commit made room, the whole file's migrate commits
+ * and asks again rather than cut each hot record alone. */
+STM_TEST(fs_a_whole_file_migrate_refused_in_a_full_epoch_commits_and_goes_whole) {
+    whole_cold_case("cold_whole_refused", 1u, 1u);
+}
+
+/* The dataset's tree root, 0 while it has none. */
+static uint64_t ds_tree_root(stm_fs *fs, uint64_t ds)
+{
+    stm_dataset_entry de;
+    memset(&de, 0, sizeof de);
+    STM_ASSERT_OK(stm_dataset_lookup(stm_sync_dataset_index(stm_fs_sync(fs)),
+                                     ds, &de));
+    return de.di_tree_root;
+}
+
+/* A dataset nothing has written holds no tree node, though every
+ * commit's admission opens its engine to read its debt, and so does a
+ * remount; a sibling given its root inode holds one. */
+STM_TEST(fs_a_dataset_nothing_wrote_commits_no_tree_node) {
+    make_tmp("empty_ds");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    enum { N = 20 };
+    uint64_t ds[N], rooted = 0, r = 0;
+    char nm[16];
+    for (unsigned i = 0; i < N; i++) {
+        snprintf(nm, sizeof nm, "e%u", i);
+        STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, nm, &ds[i]));
+    }
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "rooted", &rooted));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, rooted, 0755u, 0, 0, &r));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT(ds_tree_root(fs, rooted) != 0u);
+    for (unsigned i = 0; i < N; i++)
+        STM_ASSERT_EQ(ds_tree_root(fs, ds[i]), 0u);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT(ds_tree_root(fs, rooted) != 0u);
+    for (unsigned i = 0; i < N; i++)
+        STM_ASSERT_EQ(ds_tree_root(fs, ds[i]), 0u);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
 /* A pool whose only free room is a spare, freed. Layout 0: x is one 0xAB
  * block and the spare 9 MiB, so a write's first 8 MiB piece fits and its
  * next does not. Layout 1: x is 4 MiB of 0xAB then 8 MiB of 0xCD, two

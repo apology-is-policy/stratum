@@ -484,6 +484,7 @@ struct stm_fs {
     stm_status fail_drains;
     uint32_t fail_drains_skip;   /* drain writes run before it */
     uint32_t refuse_admits;      /* admissions to refuse, each once */
+    uint32_t refuse_migrate_asks; /* cold migrate gate asks to refuse */
     stm_status fail_debt;        /* answer of dataset fail_debt_ds's debt reads */
     uint64_t fail_debt_ds;
     void (*promote_step_hook)(uint64_t ino, uint64_t got, void *arg);
@@ -4393,6 +4394,31 @@ static stm_status fs_write_extent_aligned_locked(stm_fs *fs,
     return ws;
 }
 
+/* Where a direct write's admitted segment from cur ends: a recordsize on
+ * from cur's block, or sooner at the start of a record straddling that
+ * point, as fs_write_direct_locked ends a chunk, so the next segment
+ * starts at a record's edge and no record is rewritten by two. Only
+ * looks: a record over the recordsize there is promoted inside the
+ * segment's span, and its pieces start at its start or a recordsize on,
+ * past this end. */
+static uint64_t fs_direct_seg_end(stm_fs *fs, uint64_t ds, uint64_t ino,
+                                  uint64_t cur, uint64_t end,
+                                  stm_status *out_err)
+{
+    const uint64_t BLK = 4096u;
+    uint64_t se = (cur & ~(BLK - 1u)) + FS_DIRECT_SEG;
+    *out_err = STM_OK;
+    if (se >= end) return end;
+    stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
+    if (!eidx) return se;
+    stm_extent_record e;
+    stm_status ls = stm_extent_lookup_at(eidx, ds, ino, se, &e);
+    if (ls == STM_OK && e.off < se && e.off > cur && (e.off % BLK) == 0u)
+        return e.off;
+    if (ls != STM_OK && ls != STM_ENOENT) *out_err = ls;
+    return se;
+}
+
 /* A direct write, to the extent layer a chunk at a time: each chunk spans
  * at most a recordsize on the block grid and ends where no record
  * straddles (the split's rule: a record over the recordsize there is
@@ -5278,14 +5304,20 @@ static stm_status fs_write_regular_locked(stm_fs *fs, stm_inode_index *iidx,
             /* R2-F1 as above: a commit between the extent and the size
              * update below would leave bytes past the old EOF, which a
              * later grow reads as the file's content. So a recordsize at
-             * a time, each with its size update in one admitted span: an
-             * epoch holds only what its commit can write, so a write of
-             * any length may span several. */
+             * most at a time, ending at a record's edge
+             * (fs_direct_seg_end), each with its size update in one
+             * admitted span: an epoch holds only what its commit can
+             * write, so a write of any length may span several. */
             uint64_t cur = off;
             wrote = 0;
             for (;;) {
-                uint64_t seg_end = end_off - cur > FS_DIRECT_SEG
-                                 ? cur + FS_DIRECT_SEG : end_off;
+                stm_status es = STM_OK;
+                uint64_t seg_end = fs_direct_seg_end(fs, ds, ino, cur,
+                                                     end_off, &es);
+                if (es != STM_OK) {
+                    part = es;
+                    break;
+                }
                 stm_status cs = fs_claim_data(fs, ds, ino, cur,
                                               seg_end - cur);
                 if (cs == STM_OK) cs = fs_claim_ns(fs, ds, 1u, 0u);
@@ -6413,6 +6445,11 @@ void stm_fs_fail_drains_for_test(stm_fs *fs, stm_status fail)
 void stm_fs_refuse_admissions_for_test(stm_fs *fs, uint32_t n)
 {
     fs->refuse_admits = n;
+}
+
+void stm_fs_refuse_migrate_asks_for_test(stm_fs *fs, uint32_t n)
+{
+    fs->refuse_migrate_asks = n;
 }
 
 void stm_fs_fail_debt_reads_for_test(stm_fs *fs, uint64_t ds,
@@ -11700,44 +11737,55 @@ stm_status stm_fs_copy_file_range(stm_fs *fs,
 typedef struct {
     stm_fs  *fs;
     uint64_t ds, ino;
+    bool     fresh;     /* a commit came since the last refusal */
     bool     refused;
     uint64_t steps;     /* per-extent steps admitted */
 } fs_migrate_gate_ctx;
 
-/* A hot record's migrate replaces it by its chunks, cut on the block grid
- * and so a block or more each, each a CAS piece, and drops its replicas. */
+/* A hot record's migrate replaces it by its chunks, each a cold record
+ * and a CAS piece, and drops its replicas. The whole inode cut as one run
+ * shares chunks across its records, which the per-extent path cannot: a
+ * refused whole moves to that path only when it was refused just after a
+ * commit, and otherwise ends the migrate, to commit and ask again. */
 static stm_status fs_migrate_gate(void *arg, const stm_extent_record *recs,
-                                  size_t n)
+                                  size_t n, uint64_t chunks)
 {
     fs_migrate_gate_ctx *g = arg;
     stm_fs *fs = g->fs;
-    uint64_t blocks = 0;
-    for (size_t i = 0; i < n; i++)
-        blocks = fs_sat_add(blocks, (recs[i].len + 4095u) / 4096u);
-    fs_ext_claim x = { .ds = g->ds, .ino = g->ino, .puts = blocks,
-                       .pieces = blocks, .dels = n, .drops = n };
+    (void)recs;
+    fs_ext_claim x = { .ds = g->ds, .ino = g->ino, .puts = chunks,
+                       .pieces = chunks, .dels = n, .drops = n };
     stm_status s = fs_claim_ext(fs, x);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (s == STM_OK && fs->refuse_migrate_asks != 0u) {
+        fs->refuse_migrate_asks--;
+        s = STM_ENOSPC;
+    } else
+#endif
     if (s == STM_OK) s = fs_admit_try(fs);
     if (s == STM_ENOSPC) {
-        g->refused = true;
         /* What was refused was never admitted. */
         fs_claim_restart(fs);
+        if (n > 1u && g->fresh) return STM_ENOTSUPPORTED;
+        g->refused = true;
     } else if (s == STM_OK && n == 1u) {
         g->steps++;
     }
     return s;
 }
 
-/* The sync migrate, admitted step by step: a refused step ends the span,
- * commits once and resumes at the first hot extent left; a commit that
- * buys no step answers STM_ENOSPC. Caller holds fs->global (SH with the
+/* The sync migrate, admitted step by step: a refused step, or a whole
+ * refused before any commit made room, ends the span, commits once and
+ * resumes at the first hot extent left; a commit that buys no step
+ * answers STM_ENOSPC. Caller holds fs->global (SH with the
  * inode's pin, spanned, or EX) and no span. */
 static stm_status fs_migrate_admitted(stm_fs *fs, uint64_t ds, uint64_t ino,
                                       bool spanned)
 {
     bool fresh = false;
     for (;;) {
-        fs_migrate_gate_ctx g = { .fs = fs, .ds = ds, .ino = ino };
+        fs_migrate_gate_ctx g = { .fs = fs, .ds = ds, .ino = ino,
+                                  .fresh = fresh };
         fs_txn tx = {0};
         fs_claim_restart(fs);
         if (spanned) fs_txn_begin(fs, &tx);

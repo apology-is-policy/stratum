@@ -2029,6 +2029,21 @@ stm_status stm_dataset_index_commit_engines_flush(stm_dataset_index *idx,
         if (!slot->present) continue;
         if (slot->engine == NULL) continue;
 
+        /* A tree created fresh that nothing has changed commits nothing
+         * and keeps the empty triple: opening an empty dataset's engine
+         * (a mount, a lookup, a debt read) writes no node. */
+        if (dataset_triple_is_empty(slot->e.di_tree_root,
+                                    slot->e.di_root_gen)) {
+            stm_btree_engine *fresh = slot->engine;
+            slot->engine_busy = true;
+            must_unlock(&idx->lock);
+            bool untouched = stm_btree_engine_untouched(fresh);
+            must_lock(&idx->lock);
+            slot = idx->slots[i];          /* slots[] may have moved */
+            slot->engine_busy = false;
+            if (untouched) continue;
+        }
+
         /* Save the pre-flush triple BEFORE issuing the engine flush
          * so abort can restore it. The slot's current (di_tree_root,
          * di_root_gen, di_root_csum) is the previous durable triple. */

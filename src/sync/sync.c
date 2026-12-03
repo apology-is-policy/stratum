@@ -11681,6 +11681,30 @@ static size_t cap_chunk_boundaries(size_t *bs, size_t n, size_t room,
     return n + extra;
 }
 
+/* The most chunks a migrate cuts len bytes into. FastCDC ends every
+ * chunk but the last more than min_size in; the grid moves each cut half
+ * a block at most and keeps the kept cuts a block apart, so every chunk
+ * but the last is at least max(block, min_size + 1 - block); and the cap
+ * adds a piece for each recordsize of a longer chunk. */
+static uint64_t sync_cold_chunks_max(const stm_sync *s, uint64_t len)
+{
+    uint64_t least = (uint64_t)s->cdc.params.min_size + 1u;
+    least = least > 2u * STM_UB_SIZE ? least - STM_UB_SIZE : STM_UB_SIZE;
+    return len / least + 1u + len / STM_FS_RECORDSIZE_MAX;
+}
+
+/* migrate_whole_ino_locked takes the records as one run only when they
+ * share a key, a gen and an origin. */
+static bool migrate_records_uniform(const stm_extent_record *r, size_t n)
+{
+    for (size_t i = 1; i < n; i++)
+        if (r[i].key_id != r[0].key_id || r[i].gen != r[0].gen ||
+            r[i].origin_dataset_id != r[0].origin_dataset_id ||
+            r[i].origin_ino != r[0].origin_ino)
+            return false;
+    return true;
+}
+
 static size_t sync_cap_chunks(const stm_sync *s, size_t *bs, size_t n,
                               size_t room)
 {
@@ -12395,8 +12419,17 @@ stm_status stm_sync_migrate_to_cold_gated(stm_sync *s, uint64_t dataset_id,
             }
             cursor += cx.records[i].len;
         }
-        if (contiguous &&
-            (!gate || gate(gate_ctx, cx.records, cx.n) == STM_OK)) {
+        stm_status ga = STM_ENOTSUPPORTED;
+        if (contiguous && migrate_records_uniform(cx.records, cx.n))
+            ga = gate ? gate(gate_ctx, cx.records, cx.n,
+                             sync_cold_chunks_max(s, cx.hot_total_len))
+                      : STM_OK;
+        if (ga != STM_OK && ga != STM_ENOTSUPPORTED) {
+            free(cx.records);
+            pthread_mutex_unlock(&s->lock);
+            return ga;
+        }
+        if (ga == STM_OK) {
             stm_status whole_rc = migrate_whole_ino_locked(s, dataset_id, ino,
                                                               cx.records, cx.n,
                                                               cx.hot_total_len);
@@ -12425,7 +12458,10 @@ stm_status stm_sync_migrate_to_cold_gated(stm_sync *s, uint64_t dataset_id,
      * un-migrated extent. */
     stm_status apply_rc = STM_OK;
     for (size_t i = 0; i < cx.n; i++) {
-        stm_status one = gate ? gate(gate_ctx, &cx.records[i], 1u) : STM_OK;
+        stm_status one = gate
+            ? gate(gate_ctx, &cx.records[i], 1u,
+                   sync_cold_chunks_max(s, cx.records[i].len))
+            : STM_OK;
         if (one == STM_OK) one = migrate_one_extent_locked(s, &cx.records[i]);
         if (one != STM_OK) {
             apply_rc = one;
