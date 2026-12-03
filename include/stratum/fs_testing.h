@@ -115,6 +115,12 @@ void stm_fs_set_free_cleanup_hook_for_test(stm_fs *fs,
 uint64_t stm_fs_floored_commits_for_test(stm_fs *fs);
 
 /*
+ * The nodes the deletes' reserve holds for the dataset trees this epoch:
+ * the largest of every dataset's minimal delete after this commit.
+ */
+uint64_t stm_fs_deletes_reserve_nodes_for_test(stm_fs *fs);
+
+/*
  * Make the next inode free that unlink, rmdir, rename over an existing
  * name or unlink_anon attempts answer `fail` instead, leaving the inode
  * as it was. One-shot; STM_OK disarms. This, the three above and the

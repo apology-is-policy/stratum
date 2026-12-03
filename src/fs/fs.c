@@ -778,20 +778,24 @@ static stm_btree_engine_claim fs_admit_eng_eff(const stm_fs *fs,
 }
 
 /* An entry whose debt did not read admits nothing, so no op writes its
- * tree and its engine commits idle: no node read, none written. An
- * unrooted tree no op writes stays unrooted (the dataset index skips it at
- * commit, stm_btree_engine_untouched). Caller holds admit_mu. */
+ * tree and its engine commits idle: no node read, none written. So does
+ * a tree nothing wrote since its last commit and no op of the epoch
+ * claims (messages an older pool left at rest stay there), and an
+ * unrooted tree no op writes stays unrooted (the dataset index skips it
+ * at commit, stm_btree_engine_untouched): either costs the commit no
+ * node. Caller holds admit_mu. */
 static void fs_admit_eng_refresh(const stm_fs *fs, fs_admit_eng *e)
 {
     if (e->err != STM_OK) {
-        e->bound = e->res = 0;
+        e->bound = 0;           /* res: what fs_admit_reset carried */
         return;
     }
     stm_btree_engine_claim mn, c = fs_admit_eng_eff(fs, e);
     stm_btree_engine_debt after;
     fs_delete_min_claim(&mn);
     e->bound = stm_btree_engine_commit_bound(&e->snap, &c);
-    if (e->snap.fresh && c.puts == 0 && c.dels == 0 && c.spill == 0)
+    if (c.puts == 0 && c.dels == 0 && c.spill == 0 && e->snap.n_put == 0 &&
+        e->snap.n_del == 0 && e->snap.spill == 0)
         e->bound = 0;
     stm_btree_engine_debt_after(&e->snap, &c, &after);
     e->res = stm_btree_engine_commit_bound(&after, &mn);
@@ -2852,6 +2856,15 @@ static void fs_admit_reset(stm_fs *fs)
     uint64_t engines = 0;
     for (size_t i = 0; s == STM_OK && i < n; i++) {
         fs_admit_eng_refresh(fs, &tab[i]);
+        /* A dataset whose debt did not read commits idle, so its tree is
+         * the one the last epoch's entry priced a delete in (a rollback
+         * that replaced it since leaves that price stale). One no epoch
+         * read since mount keeps no delete until one does; its ops are
+         * refused meanwhile. */
+        if (tab[i].err != STM_OK) {
+            const fs_admit_eng *old = fs_admit_find(fs, tab[i].ds);
+            if (old) tab[i].res = old->res;
+        }
         engines = fs_sat_add(engines, tab[i].bound);
     }
     if (s == STM_OK) {
@@ -3168,11 +3181,13 @@ static stm_status fs_admit_store_ex(stm_fs *fs, uint64_t datasets,
     return fs_admit(fs);
 }
 
-/* Give a dataset the op has just created its entry, admitting what its
- * engine's next commit writes as it stands: a fresh engine's empty root,
- * or a clone's drain of what its origin's tree holds buffered. Nothing
- * has written to the dataset yet, so the caller undoes the creation on
- * a refusal. Caller holds fs->global EX and no span. */
+/* Give a dataset the op has just created its entry. No op has written
+ * its tree, so its commit writes no node (an unrooted tree stays
+ * unrooted; a clone's, its origin's tree, commits idle); what the entry
+ * can add is to the deletes' reserve: a minimal delete in it, which in a
+ * clone also pays the drain of what its origin's tree holds buffered.
+ * The caller undoes the creation on a refusal. Caller holds fs->global
+ * EX and no span. */
 static stm_status fs_admit_enter_new(stm_fs *fs, uint64_t ds)
 {
     pthread_mutex_lock(&fs->admit_mu);
@@ -3548,9 +3563,9 @@ static void fs_iou_unnote_locked(stm_fs *fs, const fs_ext_claim *x)
     u->c.drops  = fs_sat_sub(u->c.drops, x->drops);
 }
 
-/* A drain spent `spent` from its inode's IOU and then failed to write:
- * the run stays buffered and its next drain spends again, short by at
- * most what this one spent. */
+/* A drain took `spent` from its inode's IOU and then failed to write,
+ * keeping the run buffered: its next drain spends again, short by at
+ * most what this one took. */
 static void fs_iou_mark_failed(stm_fs *fs, const fs_ext_claim *spent)
 {
     pthread_mutex_lock(&fs->admit_mu);
@@ -3569,7 +3584,9 @@ static void fs_iou_mark_failed(stm_fs *fs, const fs_ext_claim *spent)
  * lie on only for what they claimed. */
 static _Thread_local bool fs_drain_refused_here;
 
-static stm_status fs_iou_spend(stm_fs *fs, const fs_ext_claim *need)
+/* `*out_taken` is what the spend took from the IOU. */
+static stm_status fs_iou_spend(stm_fs *fs, const fs_ext_claim *need,
+                               fs_ext_claim *out_taken)
 {
     static const stm_sync_store_growth zg;
     pthread_mutex_lock(&fs->admit_mu);
@@ -3617,7 +3634,14 @@ static stm_status fs_iou_spend(stm_fs *fs, const fs_ext_claim *need)
     stm_status s = STM_OK;
     if (short_of)
         s = fs_admit_claims_locked(fs, NULL, 0u, &rest, 1u, &zg, true, false);
+    *out_taken = (fs_ext_claim){ .ds = need->ds, .ino = need->ino };
     if (s == STM_OK && u) {
+        out_taken->puts   = need->puts - fs_sat_sub(need->puts, have.puts);
+        out_taken->frag   = need->frag - fs_sat_sub(need->frag, have.frag);
+        out_taken->pieces = need->pieces -
+                            fs_sat_sub(need->pieces, have.pieces);
+        out_taken->dels   = need->dels - fs_sat_sub(need->dels, have.dels);
+        out_taken->drops  = need->drops - fs_sat_sub(need->drops, have.drops);
         u->c.puts   = fs_sat_sub(u->c.puts, need->puts);
         u->c.frag   = fs_sat_sub(u->c.frag, need->frag);
         u->c.pieces = fs_sat_sub(u->c.pieces, need->pieces);
@@ -4710,7 +4734,8 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
     stm_fs *fs = (stm_fs *)user;
     size_t landed = 0;
     stm_status drc;
-    bool unw = false;
+    bool unw = false, spent_failed = false;
+    fs_ext_claim taken = { .ds = ds, .ino = ino };
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (fs->fail_drains != STM_OK && fs->fail_drains_skip == 0u) {
         drc = fs->fail_drains;
@@ -4728,7 +4753,7 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
         drc = fs_cover_span_locked(fs, ds, ino, off, len, &lo, &hi);
         if (drc == STM_OK) {
             need = fs_span_ext(ds, ino, lo, hi);
-            drc = fs_iou_spend(fs, &need);
+            drc = fs_iou_spend(fs, &need, &taken);
         }
         if (drc == STM_OK) {
             stm_sync_drain_begin(fs->sync);
@@ -4736,7 +4761,7 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
                                                  (size_t)len, &landed, view,
                                                  out_end, &unw);
             stm_sync_drain_end(fs->sync);
-            if (drc != STM_OK) fs_iou_mark_failed(fs, &need);
+            spent_failed = drc != STM_OK;
         }
     }
     /* A run whose write fails on one of its file's records (one off the
@@ -4758,6 +4783,7 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
         *out_end = off + len;
         return STM_OK;
     }
+    if (spent_failed) fs_iou_mark_failed(fs, &taken);
     return drc;
 }
 
@@ -6303,6 +6329,15 @@ uint64_t stm_fs_floored_commits_for_test(stm_fs *fs)
     return fs ? atomic_load_explicit(&fs->floored_commits,
                                      memory_order_relaxed)
               : 0;
+}
+
+uint64_t stm_fs_deletes_reserve_nodes_for_test(stm_fs *fs)
+{
+    if (!fs) return 0;
+    pthread_mutex_lock(&fs->admit_mu);
+    uint64_t n = fs_admit_reserve_engines(fs);
+    pthread_mutex_unlock(&fs->admit_mu);
+    return n;
 }
 
 void stm_fs_fail_next_inode_free_for_test(stm_fs *fs, stm_status fail)

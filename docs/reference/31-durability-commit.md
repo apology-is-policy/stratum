@@ -213,7 +213,10 @@ singly or as eight-node units (one bitmap byte, an aligned "group"). A
 commit that cannot reserve fails, and a failed commit is crash-equivalent
 (R154): the filesystem wedges until remount. So no op may leave the next
 commit owing more than the pool holds. `src/fs/fs.c` admits every op
-before it mutates, against a sound bound on what the next commit writes.
+before it mutates, against a sound bound on what the next commit writes
+-- every op but a snapshot rollback (`stm_fs_rollback_snapshot`), whose
+drain, drops, swap and reclaim commit unadmitted and unfloored
+(OPEN-BUGS (cb)): INV-1 and INV-2 hold for states reached by admitted ops.
 
 **The invariants** (stated here; the code comments name them where they
 lean on them):
@@ -236,7 +239,10 @@ height, internal nodes, leaves, messages at rest). The debts are read
 before `admit_mu` (a tree's first read walks its internal nodes) under the
 commit's exclusion. A debt that does not read refuses only its own
 dataset's claims that epoch (`fs_admit_eng.err`), never the pool's: no op
-writes that tree, so its engine commits idle (below) and costs nothing.
+writes that tree, so its engine commits idle (below) and costs nothing,
+and its entry keeps the minimal delete the last epoch priced in that
+unchanged tree. A dataset whose debt has not read since mount is outside
+the deletes' reserve until it reads (its ops are refused meanwhile).
 
 An op claims, before it mutates, an upper bound on what it adds:
 engine messages per dataset (`fs_claim`: puts, deletes, spill blocks, leaf
@@ -318,12 +324,17 @@ index skips at commit an engine `stm_btree_engine_untouched` names (no
 durable root, an empty leaf root with no chain, no prepend ever minted,
 nothing pending or orphaned), so a dataset nothing wrote keeps its empty
 triple, and admission gives it bound 0 and no reserve (OPEN-BUGS (bq)).
+Admission gives bound 0 to every tree nothing wrote since its last commit
+(no insert, delete or spill block in its debt) that no op of the epoch
+claims: its commit is idle, whatever messages it holds at rest. The
+deletes' reserve still prices those messages (a delete drains them).
 
 **What is checked.** TESTING builds abort when a commit's engine writes
 pass the epoch's bound for it, when the stores grow past their claims
 (`fs_admit_check`, `fs_admit_check_stores`), when a drain needs more than
 its inserts admitted (`fs_iou_spend`; a retry after a drain that failed
-is excused up to what that drain spent), when a floored commit leaves less
+and kept its run is excused up to what that drain took from the IOU),
+when a floored commit leaves less
 than the reserve it kept, and when a minimal delete after a floored
 commit charges more store units than that reserve held (`fs_admit_reset`).
 Test fixtures that write below the fs claim with
@@ -540,7 +551,8 @@ measured data), not part of the FLUSH-correctness fix.
 - Metadata admission (§31.2.3): `tests/test_fs_write_path.c` (the
   buffered appends at the wall, the migrate gate's one-run and
   refused-then-whole cases, a dataset nothing wrote, a dataset whose debt
-  does not read, one nobody writes keeping an older pool's messages, empty
+  does not read and its delete kept in the reserve, one nobody writes
+  keeping an older pool's messages, trees at rest costing no drain, empty
   datasets costing no node), `tests/test_fs_windows.c` (the churn at the
   area's wall beside a deleted snapshot and a wait-free reader),
   `tests/test_fs_snapshot_lists.c`, `tests/test_corvus_mount.c` (direct
