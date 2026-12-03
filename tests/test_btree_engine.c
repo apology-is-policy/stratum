@@ -7466,6 +7466,7 @@ STM_TEST(engine_commit_bound_holds_under_buffered_debt) {
     uint32_t rng = 0x2545F491u;
     uint64_t gen = 1, worst_actual = 0, worst_bound = 0, max_msgs = 0;
     uint64_t max_internal = 0, walks = 0, drain_actual = 0, drain_bound = 0;
+    uint64_t max_height = 0;
     for (uint32_t round = 0; round < 130u; round++) {
         uint32_t batch;
         size_t vlen;
@@ -7490,6 +7491,8 @@ STM_TEST(engine_commit_bound_holds_under_buffered_debt) {
         stm_btree_engine_debt d;
         STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
         uint64_t bound = stm_btree_engine_commit_bound(&d, NULL);
+        stm_btree_engine_debt pred;
+        stm_btree_engine_debt_after(&d, NULL, &pred);
         if (round == 80u) {
             STM_ASSERT_EQ(d.n_put + d.n_del, 0u);
             STM_ASSERT_TRUE(d.msgs >= 20u);    /* at rest, not in memory */
@@ -7512,6 +7515,10 @@ STM_TEST(engine_commit_bound_holds_under_buffered_debt) {
 
         STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
         STM_ASSERT_EQ(d.n_put + d.n_del, 0u);
+        STM_ASSERT_TRUE(d.height >= 1u && d.height <= pred.height);
+        STM_ASSERT_TRUE(d.internal <= pred.internal);
+        STM_ASSERT_TRUE(d.leaves <= pred.leaves);
+        if (d.height > max_height) max_height = d.height;
         if (!old_rule) {
             STM_ASSERT_EQ(d.msgs, 0u);
             STM_ASSERT_EQ(d.msg_puts, 0u);
@@ -7527,6 +7534,7 @@ STM_TEST(engine_commit_bound_holds_under_buffered_debt) {
             STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &w));
             STM_ASSERT_EQ(w.internal, d.internal);
             STM_ASSERT_EQ(w.leaves, d.leaves);
+            STM_ASSERT_EQ(w.height, d.height);
             STM_ASSERT_EQ(w.msgs, d.msgs);
             STM_ASSERT_EQ(w.msg_puts, d.msg_puts);
             STM_ASSERT_EQ(w.msg_put_bytes, d.msg_put_bytes);
@@ -7541,6 +7549,7 @@ STM_TEST(engine_commit_bound_holds_under_buffered_debt) {
     /* The shape the bound is about was reached: internal levels with
      * messages buffered at rest. */
     STM_ASSERT_TRUE(max_internal >= 3u);
+    STM_ASSERT_TRUE(max_height >= 3u);
     STM_ASSERT_TRUE(max_msgs >= 20u);
     STM_ASSERT_EQ(walks, 13u);
     fprintf(stderr, "    bound: worst commit %llu of %llu; %llu internal, "
@@ -7929,6 +7938,117 @@ STM_TEST(engine_commit_bound_counts_a_ranged_claim_by_leaves_and_bytes) {
     while (stm_ebr_try_advance() > 0) { }
 }
 
+/* A tall tree's bound follows its height, not its size. A commit that
+ * reaches R leaves rewrites the root and R paths below it, so deleting
+ * the first and the last key writes exactly 2h - 1 nodes, and the bound
+ * says so, where a bound blind to the height charges every internal
+ * node. One insert is charged its path, a split per level below the
+ * root and a new root: 2h + 1. 1500-byte values keep leaves few-entried,
+ * so the tree is four levels deep within some thousands of keys. */
+STM_TEST(engine_commit_bound_follows_the_height) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+
+    static uint8_t val[1500];
+    memset(val, 'v', sizeof val);
+    char key[256];
+    uint32_t rng = 0x6A09E667u, lo_id = UINT32_MAX, hi_id = 0;
+    uint64_t gen = 1, rp = 0;
+    uint8_t rc[32];
+    stm_btree_engine_stats st = { 0 };
+    for (uint32_t batch = 0; batch < 60u && st.height < 4u; batch++) {
+        stm_ebr_enter(me);
+        for (uint32_t i = 0; i < 500u; i++) {
+            uint32_t id = 1u + bnd_rng(&rng) % 1000000u;
+            if (id < lo_id) lo_id = id;
+            if (id > hi_id) hi_id = id;
+            bnd_key(key, id);
+            STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, key, 256,
+                                                             val, sizeof val));
+        }
+        stm_ebr_exit(me);
+        STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &rp, rc));
+        STM_ASSERT_OK(stm_btree_engine_stats_get(eng, &st));
+    }
+    stm_btree_engine_debt d, blind;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    uint64_t h = d.height;
+    STM_ASSERT_EQ(h, (uint64_t)st.height);
+    STM_ASSERT_TRUE(h >= 4u);
+    STM_ASSERT_TRUE(d.internal > 2u * h);
+    uint64_t internal = d.internal;
+
+    /* The first and the last key: two paths that share only the root. */
+    stm_ebr_enter(me);
+    bnd_key(key, lo_id);
+    STM_ASSERT_OK(stm_btree_engine_delete_concurrent(eng, me, key, 256));
+    bnd_key(key, hi_id);
+    STM_ASSERT_OK(stm_btree_engine_delete_concurrent(eng, me, key, 256));
+    stm_ebr_exit(me);
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    blind = d;
+    blind.height = 0;
+    uint64_t del_bound = stm_btree_engine_commit_bound(&d, NULL);
+    uint64_t del_blind = stm_btree_engine_commit_bound(&blind, NULL);
+    STM_ASSERT_EQ(del_bound, 2u * h - 1u);
+    STM_ASSERT_TRUE(del_blind > internal);
+    size_t before = ms.n;
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &rp, rc));
+    uint64_t del_actual = (uint64_t)(ms.n - before);
+    STM_ASSERT_EQ(del_actual, del_bound);
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    STM_ASSERT_EQ(d.height, h);
+
+    /* One insert below every key. */
+    stm_ebr_enter(me);
+    bnd_key(key, 0u);
+    STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, key, 256,
+                                                     val, 16u));
+    stm_ebr_exit(me);
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    blind = d;
+    blind.height = 0;
+    uint64_t ins_bound = stm_btree_engine_commit_bound(&d, NULL);
+    uint64_t ins_blind = stm_btree_engine_commit_bound(&blind, NULL);
+    stm_btree_engine_debt pred;
+    stm_btree_engine_debt_after(&d, NULL, &pred);
+    STM_ASSERT_EQ(ins_bound, 2u * h + 1u);
+    STM_ASSERT_TRUE(ins_blind > internal);
+    STM_ASSERT_EQ(pred.height, h + 1u);
+    before = ms.n;
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &rp, rc));
+    uint64_t ins_actual = (uint64_t)(ms.n - before);
+    STM_ASSERT_TRUE(ins_actual >= h && ins_actual <= ins_bound);
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    STM_ASSERT_TRUE(d.height >= h && d.height <= pred.height);
+
+    stm_btree_engine *e2 = NULL;
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                        rp, gen - 1u, rc, &e2));
+    stm_btree_engine_debt w;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &w));
+    STM_ASSERT_EQ(w.height, d.height);
+    STM_ASSERT_EQ(w.internal, d.internal);
+    fprintf(stderr, "    height %llu, %llu internal: two deletes wrote %llu, "
+            "bound %llu (%llu blind); one insert wrote %llu, bound %llu "
+            "(%llu blind)\n", (unsigned long long)h,
+            (unsigned long long)internal, (unsigned long long)del_actual,
+            (unsigned long long)del_bound, (unsigned long long)del_blind,
+            (unsigned long long)ins_actual, (unsigned long long)ins_bound,
+            (unsigned long long)ins_blind);
+
+    stm_btree_engine_destroy(e2);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
 /* Merges. A tree emptied key by key, a tenth at a time, gives its nodes
  * back: each commit merges the under-full nodes it rewrites into siblings
  * and collapses a root left with one child, so the height falls and the
@@ -8026,6 +8146,7 @@ static void mrg_run(bool concurrent)
         STM_ASSERT_TRUE(memstore_no_double_free(&ms));
         STM_ASSERT_OK(stm_btree_engine_stats_get(eng, &st));
         STM_ASSERT_EQ(st.n_keys, (uint64_t)(MRG_NK - next));
+        STM_ASSERT_EQ(d.height, (uint64_t)st.height);
         if (st.height < last_height) fell = true;
         STM_ASSERT_TRUE(st.height <= last_height);
         last_height = st.height;
@@ -8037,6 +8158,7 @@ static void mrg_run(bool concurrent)
         STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &w));
         STM_ASSERT_EQ(w.internal, d.internal);
         STM_ASSERT_EQ(w.leaves, d.leaves);
+        STM_ASSERT_EQ(w.height, d.height);
         for (uint32_t id = round; id < MRG_NK; id += 37u) {
             bnd_key(key, id);
             bool found = false; void *v = NULL; size_t vl = 0;

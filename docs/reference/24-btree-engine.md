@@ -405,8 +405,13 @@ the leaves** (Stratum OPEN-BUGS (bn), vote 172): `flush_walk` visits the
 tree top-down and flushes each internal node holding any message, so a
 durable tree carries no buffered message and the commit bound
 (`stm_btree_engine_commit_bound`) owes nothing for messages at rest --
-only for those prepended since. Messages only move down, so each child
-is visited after the last delivery to it. Between commits the
+only for those prepended since. Nor does it owe every internal node: the
+debt carries the durable tree's height h (`acct_walk` reads it, and each
+commit's rewritten leaves restate it), so R reached leaves cost at most
+1 + R(h - 2) internal nodes, and since a node splits only after a splice
+into it, no internal level splits more often than the leaves do.
+Messages only move down, so each child is visited after the last
+delivery to it. Between commits the
 size-triggered mini flush (below) still buffers. A tree written before
 this rule (an older pool) can hold messages in nodes not in memory: the
 debt's first read counts them (`acct_walk`), and while it is nonzero the

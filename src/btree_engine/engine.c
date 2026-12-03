@@ -2801,6 +2801,15 @@ static stm_status commit_node(stm_btree_engine *eng, eng_node *node,
         if (node->is_leaf) pa->acct_d_leaves++;
         else               pa->acct_d_internal++;
     }
+    if (node->is_leaf) {
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        if (pa->acct_height != 0 && pa->acct_height != depth + 1u) {
+            fprintf(stderr, "engine commit wrote leaves at two levels\n");
+            abort();
+        }
+#endif
+        pa->acct_height = depth + 1u;
+    }
     if (!node->is_leaf) {
         pa->acct_d_msgs += (int64_t)node->buf_count - (int64_t)node->acct_msgs;
         pa->acct_d_puts += (int64_t)puts - (int64_t)node->acct_puts;
@@ -4438,21 +4447,33 @@ _Static_assert(ENG_PAYLOAD_CAP / 2u > ENG_MAX_ITEM_BYTES,
  * that receives a message or is the root, a split product, or a grown
  * root -- a node that absorbs a peel flushed first, and a merge writes its
  * product in place of an under-full node already written (merge_walk).
- *   - Originals: any internal node; a leaf only when a message reaches
- *     it. A message buffered or prepended since reaches one leaf; a
- *     claim's messages reach at most its `reach` leaves.
+ *   - Originals: a leaf only when a message reaches it, an internal node
+ *     only on the path from the root to such a leaf. A message buffered
+ *     or prepended since reaches one leaf; a claim's messages reach at
+ *     most its `reach` leaves. The internal originals one level's paths
+ *     cross cover disjoint key ranges, each over a reached leaf, so with
+ *     the height h known, R reached leaves cost at most 1 + R(h - 2)
+ *     internal originals: the root, then R per level.
  *   - Leaf splits: at most one per insert applied (deletes never split),
  *     and at most one per original leaf reached plus one per
  *     ENG_LEAF_RESPLIT_BYTES of inserted bytes.
- *   - Internal splits: a product holds at most half the pivot budget
- *     plus one pivot, so it splits again only after f more splices of
- *     at most e bytes each; an original may split once first. Per level
- *     S_k <= A_k + S_(k-1)/f with sum A_k <= internal, which sums to
- *     S_int <= (internal * f + S_leaf) / (f - 1). Keys longer than the
- *     message cap (tests' serial inserts) fall back to one split per
- *     level per leaf split.
+ *   - Internal splits: a node splits only right after a splice into it,
+ *     once per splice at most (node_insert, flush_eager_split), and a
+ *     splice is a split one level down; so no level splits more often
+ *     than the leaves do, and the internal levels that can split are all
+ *     but the root the commit ends with, h + G - 2 of them (the depth cap
+ *     when h is unknown). Also, a product holds at most half the pivot
+ *     budget plus one pivot, so it splits again only after f more
+ *     splices of at most e bytes each; an original may split once first.
+ *     Per level S_k <= A_k + S_(k-1)/f with sum A_k <= internal, which
+ *     sums to S_int <= (internal * f + S_leaf) / (f - 1).
  *   - Grown roots: each new level has at least two children per node,
- *     so G new levels need 2^G - 1 splits at the old top level.
+ *     so G new levels need 2^G - 1 splits at the old top level, which
+ *     splits no more often than the leaves.
+ *   - Keys longer than the message cap (tests' serial inserts) leave
+ *     f < 2, where a product may hold a single child: one split per level
+ *     per leaf split up to the depth cap, and G counted against every
+ *     split.
  *   - Spill: each insert's value is written once, in whole blocks.
  */
 typedef struct {
@@ -4492,21 +4513,41 @@ static void eng_commit_bound_parts(const stm_btree_engine_debt *d,
                                  (bytes % ENG_LEAF_RESPLIT_BYTES != 0));
     uint64_t s_leaf    = by_count < by_bytes ? by_count : by_bytes;
 
+    /* A fresh tree's first root is a leaf: height 1 before its splits. */
+    bool     known = d->height != 0 || d->fresh;
+    uint64_t h     = d->height != 0 ? d->height : 1u;
+
     uint64_t key  = d->max_key > STM_BTNODE_MSG_KEY_MAX ? d->max_key
                                                         : STM_BTNODE_MSG_KEY_MAX;
     uint64_t e    = 4u + key + STM_BTNODE_CHILD_BPTR_SIZE;
     uint64_t half = ENG_INTERNAL_PC_CAP / 2u;
     uint64_t f    = half > e ? (half - e) / e : 0u;
-    uint64_t s_int;
+    uint64_t s_int, grows;
     if (f >= 2u) {
+        grows = floor_log2(sat_add(1u, s_leaf));
+        uint64_t levels = ENG_MAX_DEPTH - 1u;
+        if (known) {
+            uint64_t top = sat_add(h, grows);
+            levels = top > 2u ? top - 2u : 0u;
+        }
+        s_int = sat_mul(s_leaf, levels);
         uint64_t num = sat_add(sat_mul(d->internal, f), s_leaf);
-        s_int = num == UINT64_MAX ? UINT64_MAX : (num + f - 2u) / (f - 1u);
+        uint64_t by_fill = num == UINT64_MAX ? UINT64_MAX
+                                             : (num + f - 2u) / (f - 1u);
+        if (by_fill < s_int) s_int = by_fill;
     } else {
         s_int = sat_mul(s_leaf, ENG_MAX_DEPTH - 1u);
+        grows = floor_log2(sat_add(1u, sat_add(s_leaf, s_int)));
     }
-    uint64_t grows = floor_log2(sat_add(1u, sat_add(s_leaf, s_int)));
 
-    uint64_t b = sat_add(d->internal, leaf_recv);
+    uint64_t inner = d->internal;
+    if (known) {
+        uint64_t paths = h >= 2u ? sat_add(1u, sat_mul(leaf_recv, h - 2u))
+                                 : 0u;
+        if (paths < inner) inner = paths;
+    }
+
+    uint64_t b = sat_add(inner, leaf_recv);
     b = sat_add(b, s_leaf);
     b = sat_add(b, s_int);
     b = sat_add(b, grows);
@@ -4534,15 +4575,18 @@ void stm_btree_engine_debt_after(const stm_btree_engine_debt *d,
     *out = *d;
     /* The commit drains every buffer. The tree gains at most what splits
      * and new roots add: leaves by the leaf splits, internal nodes by the
-     * internal splits and grown levels (a fresh tree's first root is a
-     * leaf, one of the splits' products or the one the bound adds for it).
-     * Merges only take nodes away, so these stay upper bounds. */
+     * internal splits and grown levels, levels by the grown roots (a fresh
+     * tree's first root is a leaf, one of the splits' products or the one
+     * the bound adds for it). Merges only take nodes and levels away, so
+     * these stay upper bounds. */
     out->msgs          = 0;
     out->msg_puts      = 0;
     out->msg_put_bytes = 0;
     out->internal      = sat_add(d->internal, sat_add(p.s_int, p.grows));
     out->leaves        = sat_add(sat_add(d->leaves, p.s_leaf),
                                  d->fresh ? 1u : 0u);
+    if (d->height != 0 || d->fresh)
+        out->height    = sat_add(d->height != 0 ? d->height : 1u, p.grows);
     out->n_put         = 0;
     out->n_put_bytes   = 0;
     out->n_del         = 0;
@@ -4551,7 +4595,7 @@ void stm_btree_engine_debt_after(const stm_btree_engine_debt *d,
 }
 
 typedef struct {
-    uint64_t internal, leaves, msgs, puts, put_bytes, max_key;
+    uint64_t internal, leaves, msgs, puts, put_bytes, max_key, height;
 } acct_walk_t;
 
 static stm_status acct_walk(stm_btree_engine *eng, uint64_t paddr,
@@ -4564,6 +4608,7 @@ static stm_status acct_walk(stm_btree_engine *eng, uint64_t paddr,
     if (s != STM_OK) return s;
     if (n->is_leaf) {
         w->leaves++;
+        if (depth + 1u > w->height) w->height = depth + 1u;
         eng_node_free(n);
         return STM_OK;
     }
@@ -4575,7 +4620,11 @@ static stm_status acct_walk(stm_btree_engine *eng, uint64_t paddr,
         if (n->pivots[i].key_len > w->max_key) w->max_key = n->pivots[i].key_len;
     for (uint32_t i = 0; i <= n->n_pivots && s == STM_OK; i++) {
         const eng_child *c = &n->children[i];
-        if (c->is_leaf) { w->leaves++; continue; }
+        if (c->is_leaf) {
+            w->leaves++;
+            if (depth + 2u > w->height) w->height = depth + 2u;
+            continue;
+        }
         s = acct_walk(eng, c->paddr, c->gen, c->csum, depth + 1u, w);
     }
     eng_node_free(n);
@@ -4601,6 +4650,7 @@ static stm_status engine_debt_get_locked(stm_btree_engine *eng,
         atomic_store_explicit(&eng->acct_put_bytes, w.put_bytes,
                               memory_order_relaxed);
         atomic_store_explicit(&eng->acct_max_key, w.max_key, memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_height, w.height, memory_order_relaxed);
         atomic_store_explicit(&eng->acct_seeded, true, memory_order_release);
     }
     /* mint - base: a base is a tot_* value a commit read, and every
@@ -4622,6 +4672,7 @@ static stm_status engine_debt_get_locked(stm_btree_engine *eng,
     out->msg_put_bytes = atomic_load_explicit(&eng->acct_put_bytes,
                                               memory_order_relaxed);
     out->max_key  = atomic_load_explicit(&eng->acct_max_key, memory_order_relaxed);
+    out->height   = atomic_load_explicit(&eng->acct_height, memory_order_relaxed);
     out->n_put    = tp - bp;
     out->n_del    = td - bd;
     out->spill    = ts - bs;
@@ -4665,6 +4716,15 @@ static void acct_adopt(stm_btree_engine *eng, const eng_pending *acct)
             (uint64_t)((int64_t)atomic_load_explicit(&eng->acct_put_bytes,
                 memory_order_relaxed) + acct->acct_d_put_bytes),
             memory_order_relaxed);
+        /* All leaves sit at one level, which a commit that rewrites one
+         * names. A draining commit that writes anything rewrites a leaf
+         * (a flush dirties every leaf it applies to); one held back by
+         * the test hook may not, and did not grow the tree (a grow
+         * starts at a leaf split, whose products it writes), so the old
+         * height still bounds it. */
+        if (acct->acct_height != 0)
+            atomic_store_explicit(&eng->acct_height, acct->acct_height,
+                                  memory_order_relaxed);
     }
     atomic_store_explicit(&eng->acct_base_put, acct->acct_snap_put, memory_order_release);
     atomic_store_explicit(&eng->acct_base_del, acct->acct_snap_del, memory_order_release);

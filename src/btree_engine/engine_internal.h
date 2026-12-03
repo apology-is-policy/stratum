@@ -620,6 +620,7 @@ typedef struct {
     int64_t    acct_d_msgs;
     int64_t    acct_d_puts;
     int64_t    acct_d_put_bytes;
+    uint32_t   acct_height;     /* the written leaves' level; 0: none */
     uint64_t   acct_snap_put;
     uint64_t   acct_snap_put_bytes;
     uint64_t   acct_snap_del;
@@ -806,6 +807,7 @@ struct stm_btree_engine {
     _Atomic(uint64_t)     acct_puts;
     _Atomic(uint64_t)     acct_put_bytes;
     _Atomic(uint64_t)     acct_max_key;
+    _Atomic(uint64_t)     acct_height;
     _Atomic(uint64_t)     acct_mint_put;
     _Atomic(uint64_t)     acct_mint_put_bytes;
     _Atomic(uint64_t)     acct_mint_del;
