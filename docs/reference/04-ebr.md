@@ -73,6 +73,13 @@ epoch records the current global epoch at `enter` time; `exit`
 clears the record. Retires are stamped with the current global
 epoch and pushed onto a per-epoch retire ring via CAS.
 
+`stm_ebr_register` and `stm_ebr_retire` both initialize the domain
+first if nothing has (`stm_ebr_init`, once). The first init resets
+the rings, so a retire that ran before it (an engine used before any
+thread registered, as standalone engine tests do) would be dropped
+unfreed; retire initializing first rules that out
+(`ebr_a_record_retired_before_the_first_init_is_reclaimed`).
+
 `try_advance` does a non-blocking scan:
 
 1. Read all threads' local epochs.

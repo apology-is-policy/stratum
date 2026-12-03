@@ -170,6 +170,16 @@ stm_status stm_extent_decrypt(stm_aead_mode mode,
  * unused slots store 0 (sentinel). */
 #define STM_EXTENT_MAX_REPLICAS  4u
 
+/* An extent record's key and value as an engine entry holds them. */
+#define STM_EXTENT_RECORD_KEY_BYTES    17u
+#define STM_EXTENT_RECORD_VALUE_BYTES  108u
+
+/* The engine keys that bracket every extent record of `ino`. */
+STM_MUST_USE
+stm_status stm_extent_ino_key_bounds(uint64_t ino,
+                                     uint8_t lo[STM_EXTENT_RECORD_KEY_BYTES],
+                                     uint8_t hi[STM_EXTENT_RECORD_KEY_BYTES]);
+
 /* P7-CAS / v18: extent_kind discriminator at on-disk value byte 0.
  *
  *   STM_EXTENT_KIND_HOT  (0x01) — paddr-addressed; replicas[0..n_replicas)
@@ -1231,6 +1241,15 @@ STM_MUST_USE
 stm_status stm_extent_count_for_ino(const stm_extent_index *idx,
                                        uint64_t dataset_id, uint64_t ino,
                                        size_t *out_count);
+
+/*
+ * Count live extents for (ds, ino) up to `limit`: *out_count is the
+ * count, or `limit` when there are at least that many.
+ */
+STM_MUST_USE
+stm_status stm_extent_count_for_ino_upto(const stm_extent_index *idx,
+                                         uint64_t dataset_id, uint64_t ino,
+                                         size_t limit, size_t *out_count);
 
 /* ========================================================================= */
 /* Persistence (9.7-impl-1c-v: per-dataset metadata-tree engines).            */

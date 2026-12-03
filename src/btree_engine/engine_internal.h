@@ -273,6 +273,14 @@ void eng_split_vec_free_deep(eng_split_vec *vec);
  * this against ENG_BUFFER_REGION_MAX. */
 size_t eng_msgs_region_bytes(const eng_msg *msgs, uint32_t n);
 
+/* Inserts among a message array (the commit-bound debt's msg_puts). */
+uint32_t eng_msgs_count_puts(const eng_msg *msgs, uint32_t n);
+/* The leaf bytes the inserts among `msgs` take once applied. */
+uint64_t eng_msgs_put_bytes(const eng_msg *msgs, uint32_t n);
+/* On-disk bytes of one leaf entry: header, key, tag, and the value
+ * inline or its spill indirection. */
+size_t   eng_leaf_entry_bytes(size_t key_len, size_t val_len);
+
 /*
  * Deterministic allocation-failure injection for the buffer machinery
  * (R172 F5). -1 = disabled (production steady state; one relaxed load
@@ -468,6 +476,14 @@ struct eng_node {
      * (see btnode.h). Populated at decode; stamped by the commit path
      * on the ROOT just before its write. Meaningful only at a root. */
     uint64_t  seq_hw;
+
+    /* The buffer's message and insert counts in this node's durable
+     * version (0 for a node never written): a commit adds the
+     * difference to the engine's debt, so the debt stays exact without
+     * a walk. Copied by clones. */
+    uint32_t  acct_msgs;
+    uint32_t  acct_puts;
+    uint32_t  acct_put_bytes;   /* leaf bytes those inserts would add */
 };
 
 /* ========================================================================= */
@@ -584,6 +600,10 @@ typedef struct {
      * old tree's still-pending serial-era deletes leak their spill
      * chains on disk). */
     bool       clone;
+    /* A commit with nothing to consume or write (engine_idle_locked):
+     * the window names the durable triple, and finalize and abort only
+     * close it. */
+    bool       idle;
     eng_node  *shadow_root;
     eng_delta *consumed_head;
     uint32_t   orphan_base;
@@ -594,6 +614,24 @@ typedef struct {
      * the serial ops refuse it at once instead of waiting out the
      * bound. */
     bool       finalize_failed;
+
+    /* Debt accounting for this commit: the change commit_node saw in
+     * the durable shape, adopted by finalize; the message totals as of
+     * flush start (read BEFORE the consumed head, so every delta they
+     * count is consumed); the bound the commit was checked against. */
+    int64_t    acct_d_internal;
+    int64_t    acct_d_leaves;
+    int64_t    acct_d_msgs;
+    int64_t    acct_d_puts;
+    int64_t    acct_d_put_bytes;
+    uint32_t   acct_height;     /* the written leaves' level; 0: none */
+    uint64_t   acct_max_key;    /* longest pivot of an internal node written */
+    uint64_t   acct_snap_put;
+    uint64_t   acct_snap_put_bytes;
+    uint64_t   acct_snap_del;
+    uint64_t   acct_snap_spill;
+    uint64_t   acct_bound;
+    bool       acct_checked;
 } eng_pending;
 
 /* ========================================================================= */
@@ -757,6 +795,39 @@ struct stm_btree_engine {
     _Atomic(uint64_t)     stat_node_writes;
     _Atomic(uint64_t)     stat_node_leaf_writes;
     _Atomic(uint64_t)     stat_node_reads;
+
+    /* Commit-bound debt (stm_btree_engine_debt). The shape fields
+     * describe the durable tree at the last commit's end: seeded once
+     * by a walk of its internal nodes, then moved by each finalize
+     * under commit_mu. The mint_* totals grow at every prepend before
+     * its CAS, the tot_* totals after it; base_* are the tot_* totals
+     * the last finalized commit read before the head it consumed. So
+     * every delta tot_* counts by then is consumed, and mint_* - base_*
+     * counts every delta a commit can consume. Atomics so an admitter
+     * reads them without the engine's locks. */
+    _Atomic(bool)         acct_seeded;
+    _Atomic(uint64_t)     acct_internal;
+    _Atomic(uint64_t)     acct_leaves;
+    _Atomic(uint64_t)     acct_msgs;
+    _Atomic(uint64_t)     acct_puts;
+    _Atomic(uint64_t)     acct_put_bytes;
+    _Atomic(uint64_t)     acct_max_key;
+    _Atomic(uint64_t)     acct_height;
+    _Atomic(uint64_t)     acct_mint_put;
+    _Atomic(uint64_t)     acct_mint_put_bytes;
+    _Atomic(uint64_t)     acct_mint_del;
+    _Atomic(uint64_t)     acct_mint_spill;
+    _Atomic(uint64_t)     acct_tot_put;
+    _Atomic(uint64_t)     acct_tot_put_bytes;
+    _Atomic(uint64_t)     acct_tot_del;
+    _Atomic(uint64_t)     acct_tot_spill;
+    _Atomic(uint64_t)     acct_base_put;
+    _Atomic(uint64_t)     acct_base_put_bytes;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    _Atomic(uint64_t)     test_commit_reserves;  /* finalized since last taken */
+#endif
+    _Atomic(uint64_t)     acct_base_del;
+    _Atomic(uint64_t)     acct_base_spill;
 };
 
 /* ========================================================================= */
@@ -874,8 +945,8 @@ stm_status eng_leaf_append(eng_node *n,
  * stored out-of-line, the paddrs of its on-disk spill chain are
  * appended to `orphan_sink` so the next commit supersedes them. The
  * append is the only fallible step and it reserves before it mutates,
- * so on STM_ENOMEM the leaf is left unchanged. The leaf is NOT merged
- * or rebalanced — it may be left empty. */
+ * so on STM_ENOMEM the leaf is left unchanged. The leaf may be left
+ * empty; the commit merges an under-full leaf it rewrites. */
 STM_MUST_USE
 stm_status eng_leaf_remove(eng_node *n, uint32_t idx, paddr_vec *orphan_sink);
 
@@ -907,6 +978,26 @@ stm_status eng_split_leaf(eng_node *n, eng_node **out_right,
 STM_MUST_USE
 stm_status eng_split_internal(eng_node *n, eng_node **out_right,
                                uint8_t **out_sep_key, uint32_t *out_sep_len);
+
+/* Move every entry of leaf `right` onto the end of leaf `left` (right
+ * holds the higher keys); `right` is left empty and its key / value /
+ * spill ownership moves with the entries. On STM_ENOMEM both are
+ * unchanged. */
+STM_MUST_USE
+stm_status eng_leaf_absorb(eng_node *left, eng_node *right);
+
+/* Append the separator and every pivot and child slot of internal
+ * `right` to internal `left`; neither may hold a buffered message.
+ * `sep_key` ownership transfers on STM_OK; `right` is left with no
+ * pivots and no linked child. On STM_ENOMEM both are unchanged. */
+STM_MUST_USE
+stm_status eng_internal_absorb(eng_node *left, uint8_t *sep_key,
+                                uint32_t sep_len, eng_node *right);
+
+/* Remove pivot `at` and child slot at+1 from internal `n` (at <
+ * n_pivots), returning the pivot key (ownership to the caller).
+ * Infallible. */
+uint8_t   *eng_internal_unsplice(eng_node *n, uint32_t at, uint32_t *out_len);
 
 /*
  * Bε flush of one internal node's message buffer (9.8-BE-flush,

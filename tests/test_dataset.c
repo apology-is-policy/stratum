@@ -35,6 +35,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ------------------------------------------------------------------ */
@@ -2873,6 +2874,110 @@ STM_TEST(dataset_engine_get_pinned_unpins_while_waiting) {
     stm_bootstrap_close(b);
     stm_bdev_close(d);
     unlink(dsp_tmp_path);
+}
+
+/* A lookup on the index from another thread, from inside an engine
+ * finalize: it completes only if the finalize does not hold the index's
+ * lock. */
+typedef struct {
+    stm_dataset_index *idx;
+    stm_btree_engine  *eng;
+    uint64_t           id;
+    pthread_mutex_t    mu;
+    pthread_cond_t     cv;
+    bool               done;
+    bool               started;
+    bool               saw_unlocked;
+    pthread_t          thread;
+} ds_unlocked_probe;
+
+static void *ds_probe_lookup(void *arg)
+{
+    ds_unlocked_probe *p = arg;
+    stm_dataset_entry e;
+    (void)stm_dataset_lookup(p->idx, p->id, &e);
+    pthread_mutex_lock(&p->mu);
+    p->done = true;
+    pthread_cond_signal(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+    return NULL;
+}
+
+static stm_status ds_finalize_probe_hook(stm_btree_engine *eng, void *arg)
+{
+    ds_unlocked_probe *p = arg;
+    if (eng != p->eng || p->started) return STM_OK;
+    p->started = pthread_create(&p->thread, NULL, ds_probe_lookup, p) == 0;
+    if (!p->started) return STM_OK;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 2;
+    pthread_mutex_lock(&p->mu);
+    while (!p->done)
+        if (pthread_cond_timedwait(&p->cv, &p->mu, &ts) != 0) break;
+    p->saw_unlocked = p->done;
+    pthread_mutex_unlock(&p->mu);
+    return STM_OK;
+}
+
+/* The three-phase commit calls an engine without the index's lock: the
+ * engine's frees take the snapshot index's lock, which orders before
+ * this one (the snapshot delete's clone check holds it and reads the
+ * dataset index). Meanwhile the engine it holds is neither closed nor
+ * destroyed. */
+STM_TEST(dataset_engine_commit_runs_without_the_index_lock) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    if (!me) return;
+
+    dsp_make_tmp("eng_unlocked");
+    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
+    dsp_open_fresh(&d, &b);
+
+    stm_dataset_index *idx = NULL;
+    STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
+    STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
+                                                     DSP_POOL_UUID,
+                                                     DSP_DEVICE_UUID));
+    uint64_t cid = 0;
+    STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID,
+                                              "child", &cid));
+    stm_btree_engine *ce = NULL;
+    STM_ASSERT_OK(stm_dataset_index_get_engine(idx, cid, &ce));
+    uint8_t key[16] = { 0x01, 0,0,0,0,0,0,0,  0,0,0,0,0,0,0,0x78 };
+    uint8_t val[8]  = { 9,9,9,9, 1,2,3,4 };
+    stm_ebr_enter(me);
+    STM_ASSERT_OK(stm_btree_engine_insert_concurrent(ce, me, key, sizeof key,
+                                                     val, sizeof val));
+    stm_ebr_exit(me);
+    STM_ASSERT_OK(stm_dataset_index_commit_engines_flush(idx, 1u));
+
+    STM_ASSERT_ERR(stm_dataset_index_close_engine(idx, cid), STM_EBUSY);
+    STM_ASSERT_ERR(stm_dataset_destroy(idx, cid), STM_EBUSY);
+
+    ds_unlocked_probe p = { .idx = idx, .eng = ce, .id = cid };
+    pthread_mutex_init(&p.mu, NULL);
+    pthread_cond_init(&p.cv, NULL);
+    stm_btree_engine_set_finalize_hook_for_test(ds_finalize_probe_hook, &p);
+    STM_ASSERT_OK(stm_dataset_index_commit_engines_finalize(idx));
+    stm_btree_engine_set_finalize_hook_for_test(NULL, NULL);
+    if (p.started) pthread_join(p.thread, NULL);
+    STM_ASSERT_TRUE(p.started);
+    STM_ASSERT_TRUE(p.saw_unlocked);
+    pthread_cond_destroy(&p.cv);
+    pthread_mutex_destroy(&p.mu);
+
+    STM_ASSERT_OK(stm_dataset_index_close_engine(idx, cid));
+
+    stm_dataset_index_close(idx);
+    for (int i = 0; i < 8 && stm_ebr_pending_retires() > 0; i++)
+        (void)stm_ebr_try_advance();
+    stm_bootstrap_close(b);
+    stm_bdev_close(d);
+    unlink(dsp_tmp_path);
+    stm_ebr_thread_free(me);
 }
 
 /* Fails each clone finalize of the engine `arg` names. */

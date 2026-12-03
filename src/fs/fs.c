@@ -103,6 +103,11 @@
 #include <stratum/alloc.h>
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
+#include <stratum/btnode.h>
+#include <stratum/btree_engine.h>
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+#include <stratum/btree_engine_testing.h>
+#endif
 #include <stratum/dataset.h>
 #include <stratum/dirent.h>
 #include <stratum/dirty_buffer.h>
@@ -162,6 +167,8 @@ _Static_assert(STM_FLUSH_INODE_CAP_BYTES <= STM_FS_RECORDSIZE_MAX,
  * v2 forward-note: tunable via a per-fs setting once the mount-opts
  * surface gets one. */
 #define STM_FLUSH_DIRECT_THRESHOLD_BYTES  (1u * 1024u * 1024u)
+/* A direct write's admission unit (fs_write_regular_locked). */
+#define FS_DIRECT_SEG  ((uint64_t)STM_FS_RECORDSIZE_MAX)
 
 /* A file whose buffered run a flush dropped (fs_note_write_error_locked),
  * in the shape of Linux's errseq: seq numbers its latest drop (fs-wide,
@@ -187,6 +194,57 @@ struct fs_promote_cursor {
     uint64_t ds, ino, off;
 };
 #define FS_PROMOTE_CURSORS 64u
+
+/* One dataset's engine in the admission epoch (fs_admit_*). */
+typedef struct fs_admit_eng {
+    uint64_t               ds;
+    stm_btree_engine_debt  snap;    /* as the epoch began */
+    stm_btree_engine_claim claims;  /* admitted this epoch; reach summed */
+    uint64_t               frag;    /* extent pieces past a call's first */
+    uint64_t               xdels;   /* extent deletes, as their inodes cap them */
+    uint64_t               bound;   /* commit_bound of what they count */
+    uint64_t               res;     /* a minimal delete's, after this commit */
+    stm_status             err;     /* its debt's read this epoch, if failed */
+} fs_admit_eng;
+
+/* An op's extent messages on one inode. A write call puts one piece, or
+ * more where each further piece is the whole of a free run
+ * (sync_write_reserve_pieces_locked): `puts` and `pieces` count the
+ * first ones (and records moved or shared), `frag` the further ones,
+ * which an epoch can have no more of than the free runs it began with,
+ * since no op makes one within it (sync_alloc_unreserve_locked).
+ * `dels` and `drops` remove records the inode had or gained: no more than
+ * `recs`, its records as counted in epoch `recs_epoch` (0: not counted),
+ * plus what was put on it since (fs_admit_ino_cap). */
+typedef struct {
+    uint64_t ds, ino;
+    uint64_t puts, frag, pieces, dels, drops, reach;
+    uint64_t recs, recs_epoch;
+} fs_ext_claim;
+
+/* One inode's extent claims this epoch. */
+typedef struct {
+    uint64_t ds, ino;
+    bool     used;
+    uint64_t recs0;                     /* UINT64_MAX: not known */
+    uint64_t puts, frag, dels, drops;   /* claimed */
+    uint64_t xdels, xdrops;             /* what they count */
+} fs_admit_ino;
+
+/* What buffered inserts of one inode admitted this epoch and its drains
+ * have not yet spent (fs_iou_note_locked, fs_iou_spend). */
+typedef struct {
+    fs_ext_claim c;
+    fs_ext_claim failed;    /* spent by drains that then failed to write */
+} fs_iou;
+
+/* An inode's extent range in the durable tree: its leaves, counted up to
+ * `limit`, read in `epoch`. */
+typedef struct {
+    uint64_t ds, ino, epoch, leaves, limit;
+} fs_reach_ent;
+
+#define FS_REACH_SLOTS 64u
 
 struct stm_fs {
     /* P9.5-PARALLEL-3 impl-1: the big-fs-lock from PARALLEL-2 baseline
@@ -342,7 +400,43 @@ struct stm_fs {
     _Atomic(bool) read_only;
     _Atomic(bool) wedged;
 
+    /* An op that can grow the metadata passed its write guard since the
+     * last commit that cleared it: the next commit keeps the deletes'
+     * reserve (fs_sync_commit). Only a commit under fs->global EX whose
+     * caller changes nothing after it clears it -- under SH an op may pass
+     * its guard beside a CF-4 C reclaim commit and mutate after it. */
+    _Atomic(bool) meta_growing;
+
+    /* (bn) part 2b: the admission epoch (fs_admit_*), under admit_mu.
+     * admit_mu is taken under fs->global, inside a span, under the
+     * sync's s->lock (the read-hit gate) and above the dataset index's
+     * lock and an engine's commit_mu; never the sync's locks under it. */
+    pthread_mutex_t        admit_mu;
+    uint64_t               admit_epoch;
+    stm_status             admit_err;     /* the last epoch's failed read */
+    uint64_t               admit_avail_n, admit_avail_g, admit_avail_h;
+    uint64_t               admit_held_units, admit_held_aligned;
+    stm_sync_store_sizes   admit_sizes;
+    stm_sync_store_growth  admit_growth;
+    uint64_t               admit_engines; /* sum of the entries' bounds */
+    fs_admit_eng          *admit_eng;
+    uint32_t               admit_n, admit_cap;
+    fs_iou                *admit_iou;
+    uint32_t               admit_iou_n, admit_iou_cap;
+    fs_reach_ent           admit_reach[FS_REACH_SLOTS];
+    fs_admit_ino          *admit_ino;     /* open addressing, a power of 2 */
+    uint32_t               admit_ino_n, admit_ino_cap;
+    uint64_t               admit_runs;    /* free runs as the epoch began */
+    uint64_t               admit_frag;    /* the engines' frag summed */
+    uint64_t               admit_xdrops;  /* the inodes' xdrops summed */
+
 #ifdef STRATUM_BUILD_TESTING_HOOKS
+    _Atomic(uint64_t) floored_commits;    /* commits made keeping the reserve */
+    /* The reserve a floored commit stood for, owed at the next epoch's
+     * start (fs_admit_reset checks it). */
+    bool              check_res_armed;
+    uint64_t          check_res_n, check_res_g;
+    uint64_t          check_res_units;  /* the store units that reserve held */
     /* fs_testing.h's knobs; they die with the fs, so a test that fails
      * while one is armed cannot leave it to the next. */
     stm_status free_fail_next;
@@ -378,6 +472,8 @@ struct stm_fs {
     void *write_admitted_hook_arg;
     stm_fs_reclaim_hook reclaim_hook;
     void *reclaim_hook_arg;
+    stm_fs_reclaim_hook pressure_hook;
+    void *pressure_hook_arg;
     atomic_uint reclaim_drains;
     stm_fs_fresh_pin_hook fresh_pin_hook;
     void *fresh_pin_hook_arg;
@@ -387,6 +483,10 @@ struct stm_fs {
     void *buffer_insert_hook_arg;
     stm_status fail_drains;
     uint32_t fail_drains_skip;   /* drain writes run before it */
+    uint32_t refuse_admits;      /* admissions to refuse, each once */
+    uint32_t refuse_migrate_asks; /* cold migrate gate asks to refuse */
+    stm_status fail_debt;        /* answer of dataset fail_debt_ds's debt reads */
+    uint64_t fail_debt_ds;
     void (*promote_step_hook)(uint64_t ino, uint64_t got, void *arg);
     void *promote_step_hook_arg;
     bool inline_in_sealed_for_test;
@@ -420,7 +520,7 @@ struct stm_fs {
     }                                                                      \
 } while (0)
 
-#define FS_GUARD_WRITE(fs) do {                                            \
+#define FS_GUARD_WRITE_NOGROW(fs) do {                                     \
     if (atomic_load_explicit(&(fs)->wedged, memory_order_acquire)) {       \
         stm_rwlock_unlock(&(fs)->global);                              \
         return STM_EWEDGED;                                                \
@@ -429,7 +529,704 @@ struct stm_fs {
         stm_rwlock_unlock(&(fs)->global);                              \
         return STM_EROFS;                                                  \
     }                                                                      \
+    fs_claim_begin(fs);                                                    \
 } while (0)
+
+/* The guard of an op that can grow the metadata. Only an op that cannot
+ * (unlink, rmdir, removexattr, a free, a snapshot's delete or release, a
+ * key's eviction, the commit itself) takes the _NOGROW form, so an op not
+ * sorted defaults to keeping the deletes' reserve; a delete in a dataset a
+ * snapshot shares still marks (fs_mark_if_shared), and an op that writes
+ * its own guard calls fs_mark_growing. */
+#define FS_GUARD_WRITE(fs) do {                                            \
+    FS_GUARD_WRITE_NOGROW(fs);                                             \
+    fs_mark_growing(fs);                                                   \
+} while (0)
+
+/* ------------------------------------------------------------------ */
+/* (bn) part 2b: admission on device 0's bootstrap, where every        */
+/* metadata tree reserves.                                              */
+/*                                                                      */
+/* Every op that writes engine messages or grows a store claims, before */
+/* it mutates, an upper bound on what it adds (fs_claim, fs_claim_store)*/
+/* and has it admitted (fs_txn_begin_claim, fs_admit) only while what   */
+/* the next commit may then write -- each engine's                      */
+/* stm_btree_engine_commit_bound over its debt as the epoch began plus  */
+/* the epoch's claims, and every store rewritten whole -- fits what     */
+/* device 0's bootstrap had available when the epoch began, less the    */
+/* deletes' reserve when the commit is a growing one. An epoch is the   */
+/* span between two commits. A claim never straddles a commit: every    */
+/* mutation sits in an fs->txn span, which a commit waits out, and a    */
+/* claim is admitted when its span begins (or under fs->global EX); an  */
+/* op whose later span finds the epoch moved claims its whole bound     */
+/* again. A refused admission commits once, which starts an epoch with  */
+/* the debt flushed and the space it superseded back, and asks again;   */
+/* refused again, the op answers STM_ENOSPC before it mutates.          */
+/* ------------------------------------------------------------------ */
+
+/* A minimal delete: unlinking a name whose inode has no xattr and no
+ * extent writes its dirent tombstone, the inode's unlink and free, and
+ * the parent's stamp. */
+#define FS_DELETE_MIN_PUTS   4u
+/* A name's install: its record and a tombstone on every slot of its
+ * probe chain the walk passed (stm_dirent_alloc). */
+#define FS_DIRENT_ALLOC_PUTS STM_DIRENT_PROBE_MAX
+/* Leaf bytes of one extent record insert, and an upper bound for every
+ * other small record (an inode's 256 bytes, a dirent's at most 287, an
+ * xattr tombstone) under any key the message path accepts. */
+#define FS_EXTENT_PUT_BYTES \
+    stm_btree_engine_leaf_bytes(STM_EXTENT_RECORD_KEY_BYTES, \
+                                STM_EXTENT_RECORD_VALUE_BYTES)
+#define FS_NS_PUT_BYTES \
+    stm_btree_engine_leaf_bytes(STM_BTNODE_MSG_KEY_MAX, \
+                                2u * STM_INODE_SIZE_BYTES)
+#define FS_CLAIM_DS_MAX      4u
+#define FS_CLAIM_INO_MAX     4u
+#define FS_ADMIT_ENG_MAX     (FS_CLAIM_DS_MAX + FS_CLAIM_INO_MAX)
+#define FS_ADMIT_SPAN_TRIES  8u
+
+typedef struct {
+    uint64_t               ds;
+    stm_btree_engine_claim c;
+} fs_claim_ent;
+
+/* The calling op's claim; begun at its guard (fs_claim_begin). */
+typedef struct {
+    stm_fs               *fs;
+    bool                  growing;
+    uint64_t              epoch;          /* of its last admission; 0: none */
+    uint64_t              reach_epoch;    /* its reaches were read in; 0: none */
+    uint32_t              n;
+    fs_claim_ent          total[FS_CLAIM_DS_MAX];
+    fs_claim_ent          pending[FS_CLAIM_DS_MAX];
+    uint32_t              nx;
+    fs_ext_claim          xtotal[FS_CLAIM_INO_MAX];
+    fs_ext_claim          xpending[FS_CLAIM_INO_MAX];
+    stm_sync_store_growth store_total;
+    stm_sync_store_growth store_pending;
+} fs_op_claim;
+
+static _Thread_local fs_op_claim fs_claim_here;
+
+static uint64_t fs_sat_add(uint64_t a, uint64_t b)
+{
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
+static uint64_t fs_sat_mul(uint64_t a, uint64_t b)
+{
+    return (b != 0 && a > UINT64_MAX / b) ? UINT64_MAX : a * b;
+}
+
+static void fs_engine_claim_add(stm_btree_engine_claim *to,
+                                const stm_btree_engine_claim *c)
+{
+    uint64_t msgs  = fs_sat_add(c->puts, c->dels);
+    uint64_t reach = (c->reach != 0 && c->reach < msgs) ? c->reach : msgs;
+    to->puts      = fs_sat_add(to->puts, c->puts);
+    to->dels      = fs_sat_add(to->dels, c->dels);
+    to->spill     = fs_sat_add(to->spill, c->spill);
+    to->put_bytes = fs_sat_add(to->put_bytes, c->put_bytes);
+    to->reach     = fs_sat_add(to->reach, reach);
+}
+
+static void fs_store_growth_add(stm_sync_store_growth *to,
+                                const stm_sync_store_growth *g)
+{
+    to->data_pieces  = fs_sat_add(to->data_pieces, g->data_pieces);
+    to->data_drops   = fs_sat_add(to->data_drops, g->data_drops);
+    to->engine_nodes = fs_sat_add(to->engine_nodes, g->engine_nodes);
+    to->datasets     = fs_sat_add(to->datasets, g->datasets);
+    to->snapshots    = fs_sat_add(to->snapshots, g->snapshots);
+}
+
+static void fs_claim_begin(stm_fs *fs)
+{
+    memset(&fs_claim_here, 0, sizeof fs_claim_here);
+    fs_claim_here.fs = fs;
+}
+
+/* Drop what the op claimed, as after a commit it waited for: what it
+ * goes on to do claims afresh. */
+static void fs_claim_restart(stm_fs *fs)
+{
+    bool growing = fs_claim_here.fs == fs && fs_claim_here.growing;
+    fs_claim_begin(fs);
+    fs_claim_here.growing = growing;
+}
+
+/* The op may grow the metadata: its admissions keep the deletes' reserve. */
+static inline void fs_mark_growing(stm_fs *fs)
+{
+    if (fs_claim_here.fs != fs) fs_claim_begin(fs);
+    fs_claim_here.growing = true;
+}
+
+static fs_op_claim *fs_claim_mine(stm_fs *fs)
+{
+    if (fs_claim_here.fs != fs) fs_claim_begin(fs);
+    return &fs_claim_here;
+}
+
+/* Record that the op may add `c` to dataset `ds`'s engine. */
+static stm_status fs_claim(stm_fs *fs, uint64_t ds,
+                           const stm_btree_engine_claim *c)
+{
+    fs_op_claim *oc = fs_claim_mine(fs);
+    uint32_t i = 0;
+    while (i < oc->n && oc->total[i].ds != ds) i++;
+    if (i == oc->n) {
+        if (oc->n == FS_CLAIM_DS_MAX) return STM_ERANGE;
+        memset(&oc->total[i], 0, sizeof oc->total[i]);
+        memset(&oc->pending[i], 0, sizeof oc->pending[i]);
+        oc->total[i].ds = oc->pending[i].ds = ds;
+        oc->n++;
+    }
+    fs_engine_claim_add(&oc->total[i].c, c);
+    fs_engine_claim_add(&oc->pending[i].c, c);
+    return STM_OK;
+}
+
+static void fs_claim_store(stm_fs *fs, const stm_sync_store_growth *g)
+{
+    fs_op_claim *oc = fs_claim_mine(fs);
+    fs_store_growth_add(&oc->store_total, g);
+    fs_store_growth_add(&oc->store_pending, g);
+}
+
+/* Whether the op claimed anything since its last admission. */
+static bool fs_claim_pending(const fs_op_claim *oc)
+{
+    static const stm_btree_engine_claim zc;
+    static const stm_sync_store_growth zg;
+    for (uint32_t i = 0; i < oc->n; i++)
+        if (memcmp(&oc->pending[i].c, &zc, sizeof zc) != 0) return true;
+    for (uint32_t i = 0; i < oc->nx; i++) {
+        const fs_ext_claim *x = &oc->xpending[i];
+        if (x->puts || x->frag || x->pieces || x->dels || x->drops)
+            return true;
+    }
+    return memcmp(&oc->store_pending, &zg, sizeof zg) != 0;
+}
+
+/* Add extent claim x to `to` (same inode): its reach at most its
+ * messages, its record count the least of one epoch's. */
+static void fs_ext_add(fs_ext_claim *to, const fs_ext_claim *x)
+{
+    uint64_t msgs = fs_sat_add(fs_sat_add(x->puts, x->frag), x->dels);
+    uint64_t reach = (x->reach != 0u && x->reach < msgs) ? x->reach : msgs;
+    to->puts   = fs_sat_add(to->puts, x->puts);
+    to->frag   = fs_sat_add(to->frag, x->frag);
+    to->pieces = fs_sat_add(to->pieces, x->pieces);
+    to->dels   = fs_sat_add(to->dels, x->dels);
+    to->drops  = fs_sat_add(to->drops, x->drops);
+    to->reach  = fs_sat_add(to->reach, reach);
+    if (x->recs_epoch != 0u) {
+        if (to->recs_epoch != x->recs_epoch) {
+            to->recs = x->recs;
+            to->recs_epoch = x->recs_epoch;
+        } else if (x->recs < to->recs) {
+            to->recs = x->recs;
+        }
+    }
+}
+
+static void fs_delete_min_claim(stm_btree_engine_claim *c)
+{
+    memset(c, 0, sizeof *c);
+    c->puts      = FS_DELETE_MIN_PUTS;
+    c->put_bytes = FS_DELETE_MIN_PUTS * FS_NS_PUT_BYTES;
+}
+
+static uint64_t fs_nodes_to_groups(uint64_t nodes)
+{
+    return nodes / 8u + (nodes % 8u != 0);
+}
+
+/* Whole groups a commit writing `nodes` single nodes and `units` units
+ * may break, with `holes` clear nodes in groups not whole at the epoch's
+ * start (stm_bootstrap_avail). */
+static uint64_t fs_commit_groups(uint64_t nodes, uint64_t units,
+                                 uint64_t holes)
+{
+    uint64_t past = nodes > holes ? nodes - holes : 0;
+    return fs_sat_add(units, fs_nodes_to_groups(past));
+}
+
+/* Of `frag` claimed pieces past a call's first, the most that can land:
+ * each takes a whole free run, and none is made within an epoch. Caller
+ * holds admit_mu. */
+static uint64_t fs_admit_frag_eff(const stm_fs *fs, uint64_t frag)
+{
+    return frag < fs->admit_runs ? frag : fs->admit_runs;
+}
+
+/* What engine e's claims can add: its extent pieces past the first
+ * capped by the free runs, its extent deletes by their inodes' records.
+ * Caller holds admit_mu. */
+static stm_btree_engine_claim fs_admit_eng_eff(const stm_fs *fs,
+                                               const fs_admit_eng *e)
+{
+    stm_btree_engine_claim c = e->claims;
+    uint64_t f = fs_admit_frag_eff(fs, e->frag);
+    c.puts      = fs_sat_add(c.puts, f);
+    c.put_bytes = fs_sat_add(c.put_bytes, fs_sat_mul(f, FS_EXTENT_PUT_BYTES));
+    c.dels      = fs_sat_add(c.dels, e->xdels);
+    uint64_t msgs = fs_sat_add(c.puts, c.dels);
+    if (c.reach > msgs) c.reach = msgs;
+    return c;
+}
+
+/* An entry whose debt did not read admits nothing, so no op writes its
+ * tree and its engine commits idle: no node read, none written. So does
+ * a tree nothing wrote since its last commit and no op of the epoch
+ * claims (messages an older pool left at rest stay there), and an
+ * unrooted tree no op writes stays unrooted (the dataset index skips it
+ * at commit, stm_btree_engine_untouched): either costs the commit no
+ * node. Caller holds admit_mu. */
+static void fs_admit_eng_refresh(const stm_fs *fs, fs_admit_eng *e)
+{
+    if (e->err != STM_OK) {
+        e->bound = 0;           /* res: what fs_admit_reset carried */
+        return;
+    }
+    stm_btree_engine_claim mn, c = fs_admit_eng_eff(fs, e);
+    stm_btree_engine_debt after;
+    fs_delete_min_claim(&mn);
+    e->bound = stm_btree_engine_commit_bound(&e->snap, &c);
+    if (c.puts == 0 && c.dels == 0 && c.spill == 0 && e->snap.n_put == 0 &&
+        e->snap.n_del == 0 && e->snap.spill == 0)
+        e->bound = 0;
+    stm_btree_engine_debt_after(&e->snap, &c, &after);
+    e->res = stm_btree_engine_commit_bound(&after, &mn);
+    /* A tree no op of the epoch writes commits nothing (an idle engine),
+     * so messages an older pool left at rest are still there after: the
+     * delete then pays their drain too. */
+    uint64_t kept = stm_btree_engine_commit_bound(&e->snap, &mn);
+    if (kept > e->res) e->res = kept;
+}
+
+static uint64_t fs_admit_units(const stm_fs *fs,
+                               const stm_sync_store_growth *g,
+                               uint64_t engines);
+
+/* The deletes' reserve: a minimal delete in any dataset after this
+ * commit (an unrooted dataset writes nothing until an op roots it), with
+ * every store
+ * rewritten at its size after this epoch's growth `g` and the nodes both
+ * commits write (`engines` and the delete's), each of which may append to
+ * a snapshot's dead list. With `credit`, less
+ * the store units commits wrote since mount and still hold (each its
+ * store's current copy): this commit frees each one whose store it
+ * rewrites (free to the next commit; a failed free fails the commit), and
+ * leaves its charge for the others unwritten (a store it does not rewrite
+ * is the size that copy was written at), so each such unit is owed back
+ * as eight nodes and each aligned one as a whole group. Without, the
+ * reserve as the delete needs it. Caller holds admit_mu. */
+static uint64_t fs_admit_reserve_engines(const stm_fs *fs)
+{
+    uint64_t worst = 0;
+    for (uint32_t i = 0; i < fs->admit_n; i++)
+        if (fs->admit_eng[i].res > worst) worst = fs->admit_eng[i].res;
+    return worst;
+}
+
+static void fs_admit_reserve(const stm_fs *fs, const stm_sync_store_growth *g,
+                             uint64_t engines, bool credit,
+                             uint64_t *out_n, uint64_t *out_g,
+                             uint64_t *out_units)
+{
+    uint64_t b = fs_admit_reserve_engines(fs);
+    uint64_t units = fs_admit_units(fs, g, fs_sat_add(engines, b));
+    if (out_units) *out_units = units;
+    uint64_t un = units, ug = units;
+    if (credit) {
+        un = units > fs->admit_held_units ? units - fs->admit_held_units : 0;
+        ug = units > fs->admit_held_aligned
+           ? units - fs->admit_held_aligned : 0;
+    }
+    *out_n = fs_sat_add(b, fs_sat_mul(un, 8u));
+    *out_g = fs_sat_add(ug, fs_nodes_to_groups(b));
+}
+
+static bool fs_admit_fits(const stm_fs *fs, const stm_sync_store_growth *g,
+                          uint64_t engines, uint64_t units, bool growing)
+{
+    uint64_t rn = 0, rg = 0;
+    if (growing) fs_admit_reserve(fs, g, engines, true, &rn, &rg, NULL);
+    uint64_t need_n = fs_sat_add(engines, fs_sat_mul(units, 8u));
+    /* The holes are the commit's alone: the reserve is held in whole
+     * groups (the commit's floor), as nothing says which holes the commit
+     * leaves. */
+    uint64_t need_g = fs_commit_groups(engines, units, fs->admit_avail_h);
+    uint64_t have_n = fs->admit_avail_n > rn ? fs->admit_avail_n - rn : 0;
+    uint64_t have_g = fs->admit_avail_g > rg ? fs->admit_avail_g - rg : 0;
+    return need_n <= have_n && need_g <= have_g;
+}
+
+/* The stores' growth from `g` and `engines` nodes written, beside the
+ * extent pieces past the first and the drops as the epoch counts them.
+ * Caller holds admit_mu. */
+static void fs_admit_growth_all(const stm_fs *fs,
+                                const stm_sync_store_growth *g,
+                                uint64_t engines, stm_sync_store_growth *out)
+{
+    *out = *g;
+    out->data_pieces = fs_sat_add(out->data_pieces,
+                                  fs_admit_frag_eff(fs, fs->admit_frag));
+    out->data_drops  = fs_sat_add(out->data_drops, fs->admit_xdrops);
+    /* Each engine node the commit writes may supersede one a snapshot
+     * keeps, appended to its dead list. */
+    out->engine_nodes = fs_sat_add(out->engine_nodes, engines);
+}
+
+static uint64_t fs_admit_units(const stm_fs *fs,
+                               const stm_sync_store_growth *g,
+                               uint64_t engines)
+{
+    stm_sync_store_growth all;
+    fs_admit_growth_all(fs, g, engines, &all);
+    return stm_sync_meta_store_units(&fs->admit_sizes, &all);
+}
+
+/* Caller holds admit_mu. */
+static fs_admit_eng *fs_admit_find(stm_fs *fs, uint64_t ds)
+{
+    for (uint32_t i = 0; i < fs->admit_n; i++)
+        if (fs->admit_eng[i].ds == ds) return &fs->admit_eng[i];
+    return NULL;
+}
+
+/* Read dataset `ds`'s engine debt, opening the engine. */
+static stm_status fs_admit_debt(stm_fs *fs, uint64_t ds,
+                                stm_btree_engine_debt *out)
+{
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs->fail_debt != STM_OK && fs->fail_debt_ds == ds)
+        return fs->fail_debt;
+#endif
+    stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
+    stm_btree_engine *eng = NULL;
+    if (!didx) return STM_EINVAL;
+    stm_status s = stm_dataset_index_get_engine(didx, ds, &eng);
+    if (s != STM_OK) return s;
+    return stm_btree_engine_debt_get(eng, out);
+}
+
+/* Caller holds admit_mu. A dataset no epoch has seen yet (created in
+ * this one) gets its entry from its engine as it stands. */
+static stm_status fs_admit_entry(stm_fs *fs, uint64_t ds, fs_admit_eng **out)
+{
+    fs_admit_eng *e = fs_admit_find(fs, ds);
+    if (e) { *out = e; return STM_OK; }
+    if (fs->admit_n == fs->admit_cap) {
+        uint32_t cap = fs->admit_cap ? fs->admit_cap * 2u : 16u;
+        fs_admit_eng *ne = realloc(fs->admit_eng, (size_t)cap * sizeof *ne);
+        if (!ne) return STM_ENOMEM;
+        fs->admit_eng = ne;
+        fs->admit_cap = cap;
+    }
+    e = &fs->admit_eng[fs->admit_n];
+    memset(e, 0, sizeof *e);
+    e->ds = ds;
+    stm_status s = fs_admit_debt(fs, ds, &e->snap);
+    if (s != STM_OK) return s;
+    fs_admit_eng_refresh(fs, e);
+    fs->admit_engines = fs_sat_add(fs->admit_engines, e->bound);
+    fs->admit_n++;
+    *out = e;
+    return STM_OK;
+}
+
+/* The inode table's home slot of (ds, ino) in `cap` (a power of 2). */
+static size_t fs_admit_ino_slot(uint64_t ds, uint64_t ino, uint32_t cap)
+{
+    uint64_t h = (ds * UINT64_C(0x9E3779B97F4A7C15)) ^
+                 (ino * UINT64_C(0xC2B2AE3D27D4EB4F));
+    h ^= h >> 29;
+    return (size_t)(h & (uint64_t)(cap - 1u));
+}
+
+/* Caller holds admit_mu. */
+static fs_admit_ino *fs_admit_ino_find(stm_fs *fs, uint64_t ds, uint64_t ino)
+{
+    if (fs->admit_ino_cap == 0u) return NULL;
+    uint32_t mask = fs->admit_ino_cap - 1u;
+    for (size_t i = fs_admit_ino_slot(ds, ino, fs->admit_ino_cap); ;
+         i = (i + 1u) & mask) {
+        fs_admit_ino *a = &fs->admit_ino[i];
+        if (!a->used) return NULL;
+        if (a->ds == ds && a->ino == ino) return a;
+    }
+}
+
+/* Room for `more` new inodes with the table at most half full; it moves
+ * only here. Caller holds admit_mu. */
+static stm_status fs_admit_ino_room(stm_fs *fs, uint32_t more)
+{
+    if (more == 0u) return STM_OK;
+    uint64_t want = (uint64_t)fs->admit_ino_n + more;
+    if (fs->admit_ino_cap != 0u && want * 2u <= fs->admit_ino_cap)
+        return STM_OK;
+    uint64_t cap = fs->admit_ino_cap ? fs->admit_ino_cap : 64u;
+    while (want * 2u > cap) cap *= 2u;
+    if (cap > (uint64_t)UINT32_MAX / 2u) return STM_ENOMEM;
+    fs_admit_ino *nt = calloc((size_t)cap, sizeof *nt);
+    if (!nt) return STM_ENOMEM;
+    for (uint32_t i = 0; i < fs->admit_ino_cap; i++) {
+        const fs_admit_ino *a = &fs->admit_ino[i];
+        if (!a->used) continue;
+        size_t j = fs_admit_ino_slot(a->ds, a->ino, (uint32_t)cap);
+        while (nt[j].used) j = (j + 1u) & (size_t)(cap - 1u);
+        nt[j] = *a;
+    }
+    free(fs->admit_ino);
+    fs->admit_ino = nt;
+    fs->admit_ino_cap = (uint32_t)cap;
+    return STM_OK;
+}
+
+/* The entry of x's inode, new (*fresh) if it has none: then its record
+ * count is x's, when x counted them in this epoch. Counted before any
+ * claim on the inode was admitted in it, they are every record it has as
+ * this first one is: a record joins only by a put an admitted claim
+ * names. Caller holds admit_mu and made room. */
+static fs_admit_ino *fs_admit_ino_get(stm_fs *fs, const fs_ext_claim *x,
+                                      bool *fresh)
+{
+    uint32_t mask = fs->admit_ino_cap - 1u;
+    size_t i = fs_admit_ino_slot(x->ds, x->ino, fs->admit_ino_cap);
+    for (; fs->admit_ino[i].used; i = (i + 1u) & mask) {
+        if (fs->admit_ino[i].ds == x->ds && fs->admit_ino[i].ino == x->ino) {
+            *fresh = false;
+            return &fs->admit_ino[i];
+        }
+    }
+    fs_admit_ino *a = &fs->admit_ino[i];
+    memset(a, 0, sizeof *a);
+    a->used  = true;
+    a->ds    = x->ds;
+    a->ino   = x->ino;
+    a->recs0 = (x->recs_epoch != 0u && x->recs_epoch == fs->admit_epoch)
+             ? x->recs : UINT64_MAX;
+    fs->admit_ino_n++;
+    *fresh = true;
+    return a;
+}
+
+/* What inode a's extent deletes and drops count: each removes a record
+ * it had as it was first admitted or one put on it since, of which the
+ * pieces past a call's first are at most the free runs. Caller holds
+ * admit_mu. */
+static void fs_admit_ino_cap(const stm_fs *fs, fs_admit_ino *a)
+{
+    uint64_t cap = a->recs0 == UINT64_MAX ? UINT64_MAX
+                 : fs_sat_add(fs_sat_add(a->recs0, a->puts),
+                              fs_admit_frag_eff(fs, a->frag));
+    a->xdels  = a->dels  < cap ? a->dels  : cap;
+    a->xdrops = a->drops < cap ? a->drops : cap;
+}
+
+/* Recount everything the free runs cap, after they changed. Caller holds
+ * admit_mu. */
+static void fs_admit_recap_locked(stm_fs *fs)
+{
+    for (uint32_t i = 0; i < fs->admit_n; i++) fs->admit_eng[i].xdels = 0;
+    fs->admit_xdrops = 0;
+    for (uint32_t i = 0; i < fs->admit_ino_cap; i++) {
+        fs_admit_ino *a = &fs->admit_ino[i];
+        if (!a->used) continue;
+        fs_admit_ino_cap(fs, a);
+        fs_admit_eng *e = fs_admit_find(fs, a->ds);
+        if (e) e->xdels = fs_sat_add(e->xdels, a->xdels);
+        fs->admit_xdrops = fs_sat_add(fs->admit_xdrops, a->xdrops);
+    }
+    uint64_t engines = 0;
+    for (uint32_t i = 0; i < fs->admit_n; i++) {
+        fs_admit_eng_refresh(fs, &fs->admit_eng[i]);
+        engines = fs_sat_add(engines, fs->admit_eng[i].bound);
+    }
+    fs->admit_engines = engines;
+}
+
+/* Admit plain claims src[0..n) (distinct datasets), extent claims
+ * xs[0..nx) (distinct inodes) and store growth `sg` in this epoch, all
+ * or none; a growing admission keeps the deletes' reserve, as does any
+ * once one growing claim is in. stale_reach: the claims' reaches were
+ * read in another epoch, so each message counts. Caller holds admit_mu. */
+static stm_status fs_admit_claims_locked(stm_fs *fs, const fs_claim_ent *src,
+                                         uint32_t n, const fs_ext_claim *xs,
+                                         uint32_t nx,
+                                         const stm_sync_store_growth *sg,
+                                         bool growing, bool stale_reach)
+{
+    if (fs->admit_err != STM_OK) return fs->admit_err;
+    growing = growing ||
+        atomic_load_explicit(&fs->meta_growing, memory_order_relaxed);
+
+    /* Every entry first: adding one may move its table. */
+    uint64_t dss[FS_ADMIT_ENG_MAX];
+    uint32_t nd = 0;
+    for (uint32_t i = 0; i < n + nx; i++) {
+        uint64_t ds = i < n ? src[i].ds : xs[i - n].ds;
+        uint32_t k = 0;
+        while (k < nd && dss[k] != ds) k++;
+        if (k < nd) continue;
+        fs_admit_eng *e = NULL;
+        stm_status s = fs_admit_entry(fs, ds, &e);
+        if (s == STM_OK) s = e->err;
+        if (s != STM_OK) return s;
+        dss[nd++] = ds;
+    }
+    stm_status s = fs_admit_ino_room(fs, nx);
+    if (s != STM_OK) return s;
+
+    /* Apply, keeping what to put back on a refusal. */
+    fs_admit_eng *ents[FS_ADMIT_ENG_MAX], keep[FS_ADMIT_ENG_MAX];
+    for (uint32_t k = 0; k < nd; k++) {
+        ents[k] = fs_admit_find(fs, dss[k]);
+        if (!ents[k]) return STM_EINVAL;    /* entered above */
+        keep[k] = *ents[k];
+    }
+    fs_admit_ino *inos[FS_CLAIM_INO_MAX], ikeep[FS_CLAIM_INO_MAX];
+    bool fresh[FS_CLAIM_INO_MAX];
+    uint64_t keep_frag = fs->admit_frag, keep_xdrops = fs->admit_xdrops;
+    stm_sync_store_growth g = fs->admit_growth;
+    fs_store_growth_add(&g, sg);
+    for (uint32_t i = 0; i < n; i++) {
+        stm_btree_engine_claim c = src[i].c;
+        if (stale_reach) c.reach = 0;
+        fs_engine_claim_add(&fs_admit_find(fs, src[i].ds)->claims, &c);
+    }
+    for (uint32_t i = 0; i < nx; i++) {
+        const fs_ext_claim *x = &xs[i];
+        fs_admit_eng *e = fs_admit_find(fs, x->ds);
+        fs_admit_ino *a = fs_admit_ino_get(fs, x, &fresh[i]);
+        inos[i] = a;
+        ikeep[i] = *a;
+        a->puts  = fs_sat_add(a->puts, x->puts);
+        a->frag  = fs_sat_add(a->frag, x->frag);
+        a->dels  = fs_sat_add(a->dels, x->dels);
+        a->drops = fs_sat_add(a->drops, x->drops);
+        fs_admit_ino_cap(fs, a);
+        /* The counts only grow with their claims and caps. */
+        e->xdels = fs_sat_add(e->xdels, a->xdels - ikeep[i].xdels);
+        fs->admit_xdrops = fs_sat_add(fs->admit_xdrops,
+                                      a->xdrops - ikeep[i].xdrops);
+        uint64_t msgs = fs_sat_add(fs_sat_add(x->puts, x->frag), x->dels);
+        uint64_t reach = (!stale_reach && x->reach != 0u && x->reach < msgs)
+                       ? x->reach : msgs;
+        e->claims.puts      = fs_sat_add(e->claims.puts, x->puts);
+        e->claims.put_bytes = fs_sat_add(e->claims.put_bytes,
+                                         fs_sat_mul(x->puts,
+                                                    FS_EXTENT_PUT_BYTES));
+        e->claims.reach     = fs_sat_add(e->claims.reach, reach);
+        e->frag             = fs_sat_add(e->frag, x->frag);
+        fs->admit_frag      = fs_sat_add(fs->admit_frag, x->frag);
+        g.data_pieces       = fs_sat_add(g.data_pieces, x->pieces);
+    }
+    uint64_t engines = fs->admit_engines;
+    for (uint32_t k = 0; k < nd; k++) {
+        fs_admit_eng_refresh(fs, ents[k]);
+        engines = fs_sat_add(engines - keep[k].bound, ents[k]->bound);
+    }
+
+    uint64_t units = fs_admit_units(fs, &g, engines);
+    if (!fs_admit_fits(fs, &g, engines, units, growing)) {
+        for (uint32_t k = 0; k < nd; k++) *ents[k] = keep[k];
+        /* An entry new here goes: every other was placed before it. */
+        for (uint32_t i = 0; i < nx; i++) {
+            if (fresh[i]) {
+                inos[i]->used = false;
+                fs->admit_ino_n--;
+            } else {
+                *inos[i] = ikeep[i];
+            }
+        }
+        fs->admit_frag   = keep_frag;
+        fs->admit_xdrops = keep_xdrops;
+        return STM_ENOSPC;
+    }
+    fs->admit_engines = engines;
+    fs->admit_growth  = g;
+    if (growing)
+        atomic_store_explicit(&fs->meta_growing, true, memory_order_release);
+    return STM_OK;
+}
+
+/* Let the epoch's free runs grow by one, which the op is about to split
+ * (a reservation placed inside one): every cap they set grows with them.
+ * Caller holds admit_mu. */
+static stm_status fs_admit_split_locked(stm_fs *fs)
+{
+    if (fs->admit_err != STM_OK) return fs->admit_err;
+    fs->admit_runs = fs_sat_add(fs->admit_runs, 1u);
+    fs_admit_recap_locked(fs);
+    uint64_t units = fs_admit_units(fs, &fs->admit_growth, fs->admit_engines);
+    if (!fs_admit_fits(fs, &fs->admit_growth, fs->admit_engines, units,
+                       true)) {
+        fs->admit_runs--;
+        fs_admit_recap_locked(fs);
+        return STM_ENOSPC;
+    }
+    atomic_store_explicit(&fs->meta_growing, true, memory_order_release);
+    return STM_OK;
+}
+
+/* Admit the op's claim in this epoch: what it added since its last
+ * admission, or all of it when the epoch has moved since. Caller holds
+ * admit_mu. */
+static stm_status fs_admit_try_locked(stm_fs *fs, fs_op_claim *oc)
+{
+    if (fs->admit_err != STM_OK) return fs->admit_err;
+    bool whole = oc->epoch != fs->admit_epoch;
+    if (!whole && !fs_claim_pending(oc)) return STM_OK;
+    /* A reach counts the leaves of the tree as the epoch began; one read
+     * in another epoch counts every message instead. */
+    bool stale_reach = oc->reach_epoch != 0u &&
+                       oc->reach_epoch != fs->admit_epoch;
+    stm_status s = fs_admit_claims_locked(
+        fs, whole ? oc->total : oc->pending, oc->n,
+        whole ? oc->xtotal : oc->xpending, oc->nx,
+        whole ? &oc->store_total : &oc->store_pending, oc->growing,
+        stale_reach);
+    if (s != STM_OK) return s;
+    for (uint32_t i = 0; i < oc->n; i++)
+        memset(&oc->pending[i].c, 0, sizeof oc->pending[i].c);
+    for (uint32_t i = 0; i < oc->nx; i++) {
+        fs_ext_claim *x = &oc->xpending[i];
+        uint64_t ds = x->ds, ino = x->ino;
+        memset(x, 0, sizeof *x);
+        x->ds = ds;
+        x->ino = ino;
+    }
+    memset(&oc->store_pending, 0, sizeof oc->store_pending);
+    oc->epoch = fs->admit_epoch;
+    return STM_OK;
+}
+
+static stm_status fs_admit_try(stm_fs *fs)
+{
+    fs_op_claim *oc = fs_claim_mine(fs);
+    pthread_mutex_lock(&fs->admit_mu);
+    stm_status s = fs_admit_try_locked(fs, oc);
+    pthread_mutex_unlock(&fs->admit_mu);
+    return s;
+}
+
+static bool fs_claim_current(stm_fs *fs)
+{
+    pthread_mutex_lock(&fs->admit_mu);
+    bool cur = fs_claim_here.fs == fs &&
+               fs_claim_here.epoch == fs->admit_epoch;
+    pthread_mutex_unlock(&fs->admit_mu);
+    return cur;
+}
+
+static void fs_admit_reset(stm_fs *fs);
+static bool fs_read_hit_gate(void *arg, uint64_t ds, bool enter);
+static void fs_claim_remeasure(stm_fs *fs);
+
 
 /* 9.8-LF-3: lock-free wedge gate for the 21 pure-read ops. Pairs with
  * stm_ebr_enter/exit at the caller — does NOT acquire fs->global. The
@@ -486,12 +1283,13 @@ typedef struct {
     bool held;
 } fs_txn;
 
-#ifdef STRATUM_BUILD_TESTING_HOOKS
-/* The order fs->txn rests on, counted where the tests can see it: the
- * spans this thread holds, every blocking pin or span taken inside one,
- * and every namespace or range mutation or buffered insert made outside
- * one (process-wide). */
+/* The spans this thread holds. */
 static _Thread_local unsigned fs_txn_depth_here;
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+/* The order fs->txn rests on, counted where the tests can see it: every
+ * blocking pin or span taken inside a span, and every namespace or range
+ * mutation or buffered insert made outside one (process-wide). */
 static atomic_uint fs_txn_order_violations;
 
 static void fs_txn_note_take(void)
@@ -581,16 +1379,14 @@ static void fs_txn_rd(stm_fs *fs)
 {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     fs_txn_note_take();
-    fs_txn_depth_here++;
 #endif
+    fs_txn_depth_here++;
     stm_rwlock_rdlock(&fs->txn);
 }
 
 static void fs_txn_rd_end(stm_fs *fs)
 {
-#ifdef STRATUM_BUILD_TESTING_HOOKS
     fs_txn_depth_here--;
-#endif
     stm_rwlock_unlock(&fs->txn);
 }
 
@@ -1427,7 +2223,11 @@ static stm_status fs_flush_all_locked(stm_fs *fs);
  * truncated extents (i.e., reclaim work is pending). */
 static bool fs_freed_inode_cleanup_locked(stm_fs *fs, uint64_t ds,
                                           uint64_t ino,
-                                          const struct stm_inode_value *cv);
+                                          const struct stm_inode_value *cv,
+                                          size_t e_claimed);
+static stm_status fs_claim_free_drops(stm_fs *fs, uint64_t ds, uint64_t ino,
+                                      const struct stm_inode_value *cv,
+                                      size_t *out_e);
 static bool fs_post_inode_free_reclaim_locked(stm_fs *fs);
 /* CF-4 C: reclaim-on-ENOSPC backstop -- sweep deferred PENDING then signal
  * a retry (wedges in place on a crash-equivalent commit failure). Used by
@@ -1459,6 +2259,7 @@ static void fs_sync_wedged(void *user)
 /* fs_new's unwind of the three mutexes it initialises first. */
 static void fs_new_mutexes_destroy(stm_fs *fs)
 {
+    pthread_mutex_destroy(&fs->admit_mu);
     pthread_mutex_destroy(&fs->promote_cur_mu);
     pthread_mutex_destroy(&fs->werr_mu);
     pthread_mutex_destroy(&fs->dir_move_mu);
@@ -1481,6 +2282,13 @@ static stm_fs *fs_new(stm_bdev *d, stm_pool *pool,
         return NULL;
     }
     if (pthread_mutex_init(&fs->promote_cur_mu, NULL) != 0) {
+        pthread_mutex_destroy(&fs->werr_mu);
+        pthread_mutex_destroy(&fs->dir_move_mu);
+        free(fs);
+        return NULL;
+    }
+    if (pthread_mutex_init(&fs->admit_mu, NULL) != 0) {
+        pthread_mutex_destroy(&fs->promote_cur_mu);
         pthread_mutex_destroy(&fs->werr_mu);
         pthread_mutex_destroy(&fs->dir_move_mu);
         free(fs);
@@ -1909,6 +2717,11 @@ stm_status stm_fs_mount(const char *path,
      * P6-clone time. clone.tla::SnapWithClonesUndeletable enforcement
      * is therefore live at mount with no impl-6e wiring required. */
 
+    /* (bn) 2b: the first admission epoch, read from every present
+     * dataset's engine; then the read path's advisory writes ask it. */
+    fs_admit_reset(fs);
+    stm_sync_set_read_hit_gate(fs->sync, fs_read_hit_gate, fs);
+
     /* SWISS-4m1: cache the UNWRAPPED hybrid keypair for later
      * stm_fs_create_dataset reloads. Eliminates the SWISS-4m cached-
      * passphrase posture — plaintext bytes no longer survive past the
@@ -1969,6 +2782,961 @@ static void fs_werr_event_locked(stm_fs *fs, const char *line, bool always)
     fprintf(stderr, "STRATUM-FS: %s\n", line);
 }
 
+static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
+                                        uint64_t off, uint64_t len,
+                                        const void *data,
+                                        const stm_dirty_buffer_drain_view *view,
+                                        uint64_t *out_end);
+/* Start an epoch: every present dataset's engine debt as it stands,
+ * no claims, and device 0's available space and stores as this commit
+ * left them. A dataset whose engine is closed keeps the worst case of
+ * its last epoch (it cannot change while closed); one never seen is read
+ * by opening its engine. The sync's locks are taken before admit_mu,
+ * never under it (the read-hit gate takes admit_mu under s->lock). On a
+ * failure every admission answers it until a later epoch reads cleanly.
+ * Caller excludes every span (fs->global EX or fs->txn WRLOCK). */
+static void fs_admit_reset(stm_fs *fs)
+{
+    uint64_t avail_n = 0, avail_g = 0, avail_h = 0, runs = 0;
+    uint64_t held = 0, aligned = 0;
+    stm_sync_store_sizes sizes;
+    stm_status s = stm_sync_meta_avail(fs->sync, &avail_n, &avail_g, &avail_h);
+    if (s == STM_OK) s = stm_sync_meta_held_units(fs->sync, &held, &aligned);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    /* The floored commit just made left the reserve it stood for: the
+     * floor held its credited part, and its frees and unwritten store
+     * charges the rest. */
+    bool check_units = s == STM_OK && fs->check_res_armed;
+    if (s == STM_OK && fs->check_res_armed &&
+        (avail_n < fs->check_res_n || avail_g < fs->check_res_g)) {
+        fprintf(stderr, "STRATUM-FS TESTING: after a floored commit %llu "
+                "nodes / %llu groups are available, below the reserve "
+                "%llu / %llu it kept\n",
+                (unsigned long long)avail_n, (unsigned long long)avail_g,
+                (unsigned long long)fs->check_res_n,
+                (unsigned long long)fs->check_res_g);
+        abort();
+    }
+    fs->check_res_armed = false;
+#endif
+    if (s == STM_OK) s = stm_sync_meta_store_sizes(fs->sync, &sizes);
+    if (s == STM_OK) s = stm_sync_meta_free_runs(fs->sync, &runs);
+
+    stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
+    uint64_t *ids = NULL;
+    size_t n = 0;
+    if (s == STM_OK && didx) {
+        s = stm_dataset_index_present_engines(didx, NULL, 0, &n);
+        if (s == STM_ERANGE) s = STM_OK;
+        if (s == STM_OK && n) {
+            ids = calloc(n, sizeof *ids);
+            if (!ids) s = STM_ENOMEM;
+            else s = stm_dataset_index_present_engines(didx, ids, n, &n);
+        }
+    }
+    fs_admit_eng *tab = NULL;
+    if (s == STM_OK && n) {
+        tab = calloc(n, sizeof *tab);
+        if (!tab) s = STM_ENOMEM;
+    }
+    /* Every present dataset's debt as its engine holds it: an engine a
+     * rollback closed opens again at the snapshot's tree, whose shape
+     * (and any messages an older pool left at rest) only a read of it
+     * knows. A debt that does not read refuses its own dataset's claims
+     * this epoch, not the pool's. Read before admit_mu, as a tree's first
+     * read walks its internal nodes; the commit's exclusion keeps every
+     * engine still. */
+    for (size_t i = 0; s == STM_OK && i < n; i++) {
+        tab[i].ds = ids[i];
+        tab[i].err = fs_admit_debt(fs, ids[i], &tab[i].snap);
+        if (tab[i].err != STM_OK)
+            memset(&tab[i].snap, 0, sizeof tab[i].snap);
+    }
+
+    pthread_mutex_lock(&fs->admit_mu);
+    uint64_t engines = 0;
+    for (size_t i = 0; s == STM_OK && i < n; i++) {
+        fs_admit_eng_refresh(fs, &tab[i]);
+        /* A dataset whose debt did not read commits idle, so its tree is
+         * the one the last epoch's entry priced a delete in (a rollback
+         * that replaced it since leaves that price stale). One no epoch
+         * read since mount keeps no delete until one does; its ops are
+         * refused meanwhile. */
+        if (tab[i].err != STM_OK) {
+            const fs_admit_eng *old = fs_admit_find(fs, tab[i].ds);
+            if (old) tab[i].res = old->res;
+        }
+        engines = fs_sat_add(engines, tab[i].bound);
+    }
+    if (s == STM_OK) {
+        free(fs->admit_eng);
+        fs->admit_eng     = tab;
+        fs->admit_n       = (uint32_t)n;
+        fs->admit_cap     = (uint32_t)n;
+        tab               = NULL;
+        fs->admit_engines = engines;
+        fs->admit_avail_n = avail_n;
+        fs->admit_avail_g = avail_g;
+        fs->admit_avail_h = avail_h;
+        fs->admit_held_units   = held;
+        fs->admit_held_aligned = aligned;
+        fs->admit_sizes   = sizes;
+        fs->admit_runs    = runs;
+        memset(&fs->admit_growth, 0, sizeof fs->admit_growth);
+    }
+    fs->admit_frag = fs->admit_xdrops = 0;
+    if (fs->admit_ino_cap != 0u)
+        memset(fs->admit_ino, 0, (size_t)fs->admit_ino_cap * sizeof *fs->admit_ino);
+    fs->admit_ino_n = 0;
+    fs->admit_iou_n = 0;
+    fs->admit_err = s;
+    fs->admit_epoch++;
+    atomic_store_explicit(&fs->meta_growing, false, memory_order_release);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    /* A minimal delete now charges the stores at the sizes the floored
+     * commit left, grown by the nodes it writes: within the store units
+     * that commit's reserve held. */
+    if (check_units && s == STM_OK) {
+        uint64_t need = fs_admit_units(fs, &fs->admit_growth,
+                                       fs_admit_reserve_engines(fs));
+        if (need > fs->check_res_units) {
+            fprintf(stderr, "STRATUM-FS TESTING: a minimal delete after a "
+                    "floored commit charges %llu store units, past the "
+                    "%llu its reserve held\n", (unsigned long long)need,
+                    (unsigned long long)fs->check_res_units);
+            abort();
+        }
+    }
+#endif
+    pthread_mutex_unlock(&fs->admit_mu);
+    free(tab);
+    free(ids);
+}
+
+/* The deletes' reserve the next commit keeps, when it is a growing one. */
+static void fs_meta_reserve(stm_fs *fs, bool credit, uint64_t *out_nodes,
+                            uint64_t *out_groups, uint64_t *out_units)
+{
+    pthread_mutex_lock(&fs->admit_mu);
+    fs_admit_reserve(fs, &fs->admit_growth, fs->admit_engines, credit,
+                     out_nodes, out_groups, out_units);
+    pthread_mutex_unlock(&fs->admit_mu);
+}
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+/* The suite-wide checks on admission: before a commit, every engine took
+ * no more messages than its claims this epoch; after it, no engine
+ * reserved more than its bound. An engine the epoch has no entry for
+ * took and reserved nothing (every dataset an op creates gets one).
+ * Caller excludes every span. */
+static void fs_admit_check(stm_fs *fs, bool after)
+{
+    stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
+    if (!didx) return;
+    uint64_t *ids = NULL;
+    size_t n = 0;
+    stm_status ps = stm_dataset_index_present_engines(didx, NULL, 0, &n);
+    if ((ps == STM_OK || ps == STM_ERANGE) && n != 0u) {
+        ids = calloc(n, sizeof *ids);
+        if (!ids ||
+            stm_dataset_index_present_engines(didx, ids, n, &n) != STM_OK)
+            n = 0;
+    } else {
+        n = 0;
+    }
+    pthread_mutex_lock(&fs->admit_mu);
+    for (uint32_t i = 0; fs->admit_err == STM_OK && i < fs->admit_n; i++) {
+        const fs_admit_eng *e = &fs->admit_eng[i];
+        stm_btree_engine *eng = NULL;
+        if (stm_dataset_index_get_engine(didx, e->ds, &eng) != STM_OK)
+            continue;
+        if (after) {
+            uint64_t r = stm_btree_engine_take_commit_reserves_for_test(eng);
+            if (r > e->bound) {
+                fprintf(stderr, "fs admission broken: dataset %llu reserved "
+                        "%llu > bound %llu\n", (unsigned long long)e->ds,
+                        (unsigned long long)r, (unsigned long long)e->bound);
+                abort();
+            }
+            continue;
+        }
+        stm_btree_engine_debt d;
+        if (e->err != STM_OK) continue;
+        if (stm_btree_engine_debt_get(eng, &d) != STM_OK) continue;
+        stm_btree_engine_claim c = fs_admit_eng_eff(fs, e);
+        uint64_t puts  = d.n_put - e->snap.n_put;
+        uint64_t dels  = d.n_del - e->snap.n_del;
+        uint64_t bytes = d.n_put_bytes - e->snap.n_put_bytes;
+        uint64_t spill = d.spill - e->snap.spill;
+        if (puts > c.puts || dels > c.dels ||
+            bytes > c.put_bytes || spill > c.spill) {
+            fprintf(stderr, "fs admission broken: dataset %llu took "
+                    "%llu puts %llu dels %llu bytes %llu spill, claimed "
+                    "%llu %llu %llu %llu\n", (unsigned long long)e->ds,
+                    (unsigned long long)puts, (unsigned long long)dels,
+                    (unsigned long long)bytes, (unsigned long long)spill,
+                    (unsigned long long)c.puts,
+                    (unsigned long long)c.dels,
+                    (unsigned long long)c.put_bytes,
+                    (unsigned long long)c.spill);
+            abort();
+        }
+    }
+    for (size_t k = 0; fs->admit_err == STM_OK && k < n; k++) {
+        if (fs_admit_find(fs, ids[k])) continue;
+        stm_btree_engine *eng = NULL;
+        if (stm_dataset_index_get_engine(didx, ids[k], &eng) != STM_OK)
+            continue;
+        if (!after) {
+            stm_btree_engine_debt d;
+            if (stm_btree_engine_debt_get(eng, &d) == STM_OK &&
+                (d.n_put != 0u || d.n_del != 0u || d.spill != 0u)) {
+                fprintf(stderr, "fs admission broken: dataset %llu took "
+                        "%llu puts %llu dels with no entry\n",
+                        (unsigned long long)ids[k],
+                        (unsigned long long)d.n_put,
+                        (unsigned long long)d.n_del);
+                abort();
+            }
+            continue;
+        }
+        uint64_t r = stm_btree_engine_take_commit_reserves_for_test(eng);
+        if (r != 0u) {
+            fprintf(stderr, "fs admission broken: dataset %llu reserved "
+                    "%llu with no entry\n", (unsigned long long)ids[k],
+                    (unsigned long long)r);
+            abort();
+        }
+    }
+    pthread_mutex_unlock(&fs->admit_mu);
+    free(ids);
+}
+
+/* After a commit, every store is no larger than it was as the epoch began
+ * grown by the epoch's admitted store claims: what an op grows unclaimed
+ * shows here. Caller excludes every span. */
+static void fs_admit_check_stores(stm_fs *fs)
+{
+    stm_sync_store_sizes now, bound;
+    if (stm_sync_meta_store_sizes(fs->sync, &now) != STM_OK) return;
+    pthread_mutex_lock(&fs->admit_mu);
+    bool ok = fs->admit_err == STM_OK;
+    if (ok) {
+        stm_sync_store_growth g;
+        fs_admit_growth_all(fs, &fs->admit_growth, fs->admit_engines, &g);
+        stm_sync_meta_store_grow(&fs->admit_sizes, &g, &bound);
+    }
+    pthread_mutex_unlock(&fs->admit_mu);
+    if (!ok) return;
+    if (now.dataset_bytes > bound.dataset_bytes ||
+        now.snapshot_bytes > bound.snapshot_bytes ||
+        now.cas_bytes > bound.cas_bytes ||
+        now.alloc_bytes > bound.alloc_bytes) {
+        fprintf(stderr, "fs admission broken: stores grew past their claims: "
+                "dataset %llu > %llu, snapshot %llu > %llu, cas %llu > %llu, "
+                "alloc %llu > %llu\n",
+                (unsigned long long)now.dataset_bytes,
+                (unsigned long long)bound.dataset_bytes,
+                (unsigned long long)now.snapshot_bytes,
+                (unsigned long long)bound.snapshot_bytes,
+                (unsigned long long)now.cas_bytes,
+                (unsigned long long)bound.cas_bytes,
+                (unsigned long long)now.alloc_bytes,
+                (unsigned long long)bound.alloc_bytes);
+        abort();
+    }
+}
+#endif
+
+/* Commit, keeping the deletes' reserve when a growing claim was admitted
+ * this epoch, and start the next epoch. The caller excludes every op's
+ * mutation span -- fs->global EX, or fs->txn WRLOCK under SH (CF-4 C) --
+ * so no message joins the commit after the reserve is read. */
+static stm_status fs_sync_commit(stm_fs *fs)
+{
+    uint64_t nodes = 0, groups = 0;
+    bool floored = atomic_load_explicit(&fs->meta_growing,
+                                        memory_order_acquire);
+    if (floored) fs_meta_reserve(fs, true, &nodes, &groups, NULL);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    uint64_t full_n = 0, full_g = 0, full_u = 0;
+    if (floored) {
+        atomic_fetch_add_explicit(&fs->floored_commits, 1u,
+                                  memory_order_relaxed);
+        fs_meta_reserve(fs, false, &full_n, &full_g, &full_u);
+    }
+    fs_admit_check(fs, false);
+#endif
+    stm_status s = stm_sync_commit_floored(fs->sync, nodes, groups);
+    if (s == STM_OK) {
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        fs_admit_check(fs, true);
+        fs_admit_check_stores(fs);
+        fs->check_res_armed = floored;
+        fs->check_res_n     = full_n;
+        fs->check_res_g     = full_g;
+        fs->check_res_units = full_u;
+#endif
+        fs_admit_reset(fs);
+    }
+    return s;
+}
+
+/* Commit so a refused admission may be asked again: the next epoch
+ * starts with the debt flushed and what this commit supersedes back.
+ * Drains first, as every commit does (the buffer's claims are its
+ * inserts'). Caller holds fs->global (SH or EX) and no span. A failed
+ * drain leaves the buffer to a later commit and answers STM_ENOSPC; a
+ * failed commit is crash-equivalent (R154) and wedges. */
+static stm_status fs_pressure_commit_locked(stm_fs *fs)
+{
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs_txn_depth_here != 0u) abort();
+    if (fs->pressure_hook) fs->pressure_hook(false, fs->pressure_hook_arg);
+#endif
+    stm_rwlock_wrlock(&fs->txn);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs->pressure_hook) fs->pressure_hook(true, fs->pressure_hook_arg);
+#endif
+    stm_status s = stm_dirty_buffer_drain_all(fs->dirty_buffer,
+                                              fs_flush_drain_cb, fs);
+    if (s == STM_OK) {
+        s = fs_sync_commit(fs);
+        if (s != STM_OK) {
+            fs_mark_wedged_locked(fs);
+            s = STM_EWEDGED;
+        }
+    } else {
+        s = STM_ENOSPC;
+    }
+    stm_rwlock_unlock(&fs->txn);
+    return s;
+}
+
+/* Admit the op's claim with no span held: refused, commit once and ask
+ * again. Caller holds fs->global and no span. */
+static stm_status fs_admit(stm_fs *fs)
+{
+    stm_status s;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs->refuse_admits != 0u) {
+        fs->refuse_admits--;
+        s = STM_ENOSPC;
+    } else
+#endif
+    s = fs_admit_try(fs);
+    if (s != STM_ENOSPC) return s;
+    s = fs_pressure_commit_locked(fs);
+    if (s != STM_OK) return s;
+    fs_claim_remeasure(fs);
+    return fs_admit_try(fs);
+}
+
+/* Let the epoch's free runs grow by one, as fs_admit_split_locked.
+ * Caller holds fs->global EX. */
+static stm_status fs_admit_split(stm_fs *fs)
+{
+    pthread_mutex_lock(&fs->admit_mu);
+    stm_status s = fs_admit_split_locked(fs);
+    pthread_mutex_unlock(&fs->admit_mu);
+    return s;
+}
+
+/* Begin a mutation span on an admitted claim: admit (one commit on
+ * refusal), take the span, and keep it only if no commit moved the
+ * epoch in between. STM_ENOSPC (or the admission's error) holds no span. */
+static stm_status fs_txn_begin_claim(stm_fs *fs, fs_txn *tx)
+{
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs_txn_depth_here != 0u) abort();
+#endif
+    for (unsigned t = 0; t < FS_ADMIT_SPAN_TRIES; t++) {
+        stm_status s = t == 0 ? fs_admit(fs) : fs_admit_try(fs);
+        if (s != STM_OK) return s;
+        fs_txn_begin(fs, tx);
+        if (fs_claim_current(fs)) return STM_OK;
+        fs_txn_end(fs, tx);
+    }
+    return STM_ENOSPC;
+}
+
+/* Admit what the op added inside its span: no commit can run, so a
+ * refusal is final, and each caller says what a refusal leaves. Two of
+ * them run after the op mutated and wedge on a refusal, so their ENOSPC
+ * is not clean: unlink's name-back and rename's restore
+ * (fs_rename_restore_claimed). */
+static stm_status fs_admit_in_span(stm_fs *fs)
+{
+    return fs_admit_try(fs);
+}
+
+/* Admit entries added to (or lengthened in) the dataset and snapshot
+ * stores, each at most one store entry. Caller holds fs->global EX and
+ * no span. */
+static stm_status fs_admit_store_ex(stm_fs *fs, uint64_t datasets,
+                                    uint64_t snapshots)
+{
+    stm_sync_store_growth sg = { .datasets = datasets,
+                                 .snapshots = snapshots };
+    fs_claim_store(fs, &sg);
+    return fs_admit(fs);
+}
+
+/* Give a dataset the op has just created its entry. No op has written
+ * its tree, so its commit writes no node (an unrooted tree stays
+ * unrooted; a clone's, its origin's tree, commits idle); what the entry
+ * can add is to the deletes' reserve: a minimal delete in it, which in a
+ * clone also pays the drain of what its origin's tree holds buffered.
+ * The caller undoes the creation on a refusal. Caller holds fs->global
+ * EX and no span. */
+static stm_status fs_admit_enter_new(stm_fs *fs, uint64_t ds)
+{
+    pthread_mutex_lock(&fs->admit_mu);
+    stm_status s = fs->admit_err;
+    if (s == STM_OK && fs_admit_find(fs, ds) == NULL) {
+        uint64_t keep = fs->admit_engines;
+        fs_admit_eng *e = NULL;
+        s = fs_admit_entry(fs, ds, &e);
+        if (s == STM_OK) {
+            uint64_t units = fs_admit_units(fs, &fs->admit_growth,
+                                            fs->admit_engines);
+            if (!fs_admit_fits(fs, &fs->admit_growth, fs->admit_engines,
+                               units, true)) {
+                fs->admit_n--;          /* the entry just appended */
+                fs->admit_engines = keep;
+                s = STM_ENOSPC;
+            } else {
+                atomic_store_explicit(&fs->meta_growing, true,
+                                      memory_order_release);
+            }
+        }
+    }
+    pthread_mutex_unlock(&fs->admit_mu);
+    return s;
+}
+
+/* The puts installing `name` in directory `dir` writes (stm_dirent_alloc):
+ * its record and a tombstone on each later whiteout of the name. The
+ * caller's pin of the directory holds its names still; a walk that
+ * cannot say claims the most an install writes. */
+static uint64_t fs_dirent_alloc_puts(stm_fs *fs, uint64_t ds, uint64_t dir,
+                                     const uint8_t *name, uint8_t name_len)
+{
+    stm_dirent_index *didx = stm_sync_dirent_index(fs->sync);
+    uint32_t n = 0;
+    if (!didx ||
+        stm_dirent_alloc_peek(didx, ds, dir, name, name_len, &n) != STM_OK ||
+        n == 0u || n > FS_DIRENT_ALLOC_PUTS)
+        return FS_DIRENT_ALLOC_PUTS;
+    return n;
+}
+
+/* Claim `puts` small records (inodes, dirents, tombstones) and `dels`
+ * deletes on dataset `ds`'s engine. */
+static stm_status fs_claim_ns(stm_fs *fs, uint64_t ds, uint64_t puts,
+                              uint64_t dels)
+{
+    stm_btree_engine_claim c = {
+        .puts = puts, .dels = dels,
+        .put_bytes = fs_sat_mul(puts, FS_NS_PUT_BYTES),
+    };
+    return fs_claim(fs, ds, &c);
+}
+
+/* The leaves of inode `ino`'s extent range in the durable tree, counted
+ * up to `msgs`, into *out_r, and the epoch they were read in. The tree
+ * changes only when a commit finalizes, and the epoch only after that, so
+ * a count read after the epoch was is good for any claim admitted in it;
+ * each inode's is read once an epoch. False: not known. */
+static bool fs_reach_get(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t msgs,
+                         uint64_t *out_r, uint64_t *out_ep)
+{
+    size_t slot = (size_t)(((ds * UINT64_C(0x9E3779B97F4A7C15)) ^ ino) %
+                           FS_REACH_SLOTS);
+    pthread_mutex_lock(&fs->admit_mu);
+    uint64_t ep = fs->admit_epoch;
+    fs_reach_ent e = fs->admit_reach[slot];
+    pthread_mutex_unlock(&fs->admit_mu);
+    *out_ep = ep;
+    if (e.epoch == ep && e.ds == ds && e.ino == ino &&
+        (e.leaves < e.limit || msgs <= e.limit)) {
+        *out_r = e.leaves < msgs ? e.leaves : msgs;
+        return true;
+    }
+    uint8_t lo[STM_EXTENT_RECORD_KEY_BYTES], hi[STM_EXTENT_RECORD_KEY_BYTES];
+    stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
+    stm_btree_engine *eng = NULL;
+    uint64_t r = 0;
+    if (!didx || stm_extent_ino_key_bounds(ino, lo, hi) != STM_OK ||
+        stm_dataset_index_get_engine(didx, ds, &eng) != STM_OK ||
+        stm_btree_engine_leaves_in_range(eng, lo, sizeof lo, hi, sizeof hi,
+                                         msgs, &r) != STM_OK)
+        return false;
+    pthread_mutex_lock(&fs->admit_mu);
+    if (fs->admit_epoch == ep)
+        fs->admit_reach[slot] = (fs_reach_ent){
+            .ds = ds, .ino = ino, .epoch = ep, .leaves = r, .limit = msgs,
+        };
+    pthread_mutex_unlock(&fs->admit_mu);
+    *out_r = r;
+    return true;
+}
+
+/* Count x's inode's records for its caps (fs_admit_ino_get), unless an
+ * admitted claim on it this epoch already named them: whatever x drops,
+ * the first admission sets the count for the epoch's later claims. Up to
+ * a bound that keeps the count cheap, past which it is not known. */
+#define FS_RECS_COUNT_MIN 8192u
+
+static void fs_ext_measure(stm_fs *fs, fs_ext_claim *x)
+{
+    uint64_t want = x->dels > x->drops ? x->dels : x->drops;
+    pthread_mutex_lock(&fs->admit_mu);
+    uint64_t ep = fs->admit_epoch;
+    bool known = fs_admit_ino_find(fs, x->ds, x->ino) != NULL;
+    pthread_mutex_unlock(&fs->admit_mu);
+    if (known) return;
+    stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
+    size_t limit = want > FS_RECS_COUNT_MIN ? (size_t)want : FS_RECS_COUNT_MIN;
+    size_t n = 0;
+    if (!eidx ||
+        stm_extent_count_for_ino_upto(eidx, x->ds, x->ino, limit, &n) != STM_OK ||
+        n >= limit)
+        return;
+    x->recs = n;
+    x->recs_epoch = ep;
+}
+
+/* Record that the op may add extent messages `x` to its inode, with the
+ * leaves of the inode's key range as their reach. */
+static stm_status fs_claim_ext(stm_fs *fs, fs_ext_claim x)
+{
+    uint64_t msgs = fs_sat_add(fs_sat_add(x.puts, x.frag), x.dels);
+    uint64_t r = 0, ep = 0;
+    fs_op_claim *oc = fs_claim_mine(fs);
+    x.reach = 0;
+    x.recs = x.recs_epoch = 0;
+    if (msgs > 1u && fs_reach_get(fs, x.ds, x.ino, msgs, &r, &ep) &&
+        r != 0u && r < msgs) {
+        oc->reach_epoch = (oc->reach_epoch == 0u ||
+                           oc->reach_epoch == ep) ? ep : UINT64_MAX;
+        x.reach = r;
+    }
+    fs_ext_measure(fs, &x);
+    uint32_t i = 0;
+    while (i < oc->nx &&
+           (oc->xtotal[i].ds != x.ds || oc->xtotal[i].ino != x.ino))
+        i++;
+    if (i == oc->nx) {
+        if (oc->nx == FS_CLAIM_INO_MAX) return STM_ERANGE;
+        memset(&oc->xtotal[i], 0, sizeof oc->xtotal[i]);
+        memset(&oc->xpending[i], 0, sizeof oc->xpending[i]);
+        oc->xtotal[i].ds  = oc->xpending[i].ds  = x.ds;
+        oc->xtotal[i].ino = oc->xpending[i].ino = x.ino;
+        oc->nx++;
+    }
+    fs_ext_add(&oc->xtotal[i], &x);
+    fs_ext_add(&oc->xpending[i], &x);
+    return STM_OK;
+}
+
+/* After a commit the op waited for, read its extent claims' reaches and
+ * record counts again, for the epoch it is admitted in next. */
+static void fs_claim_remeasure(stm_fs *fs)
+{
+    fs_op_claim *oc = fs_claim_mine(fs);
+    uint64_t rep = 0;
+    bool same = true;
+    for (uint32_t i = 0; i < oc->nx; i++) {
+        fs_ext_claim *x = &oc->xtotal[i];
+        uint64_t msgs = fs_sat_add(fs_sat_add(x->puts, x->frag), x->dels);
+        uint64_t r = 0, ep = 0;
+        x->reach = 0;
+        if (msgs > 1u && fs_reach_get(fs, x->ds, x->ino, msgs, &r, &ep) &&
+            r != 0u && r < msgs) {
+            if (rep == 0u) rep = ep;
+            else if (rep != ep) same = false;
+            x->reach = r;
+        }
+        x->recs = x->recs_epoch = 0;
+        fs_ext_measure(fs, x);
+    }
+    oc->reach_epoch = same ? rep : UINT64_MAX;
+}
+
+/* One inode update as its own admitted span. Caller holds fs->global SH,
+ * the inode's pin, and no span. */
+static stm_status fs_inode_set_claimed(stm_fs *fs, stm_inode_index *iidx,
+                                       uint64_t ds, uint64_t ino,
+                                       const struct stm_inode_value *v)
+{
+    fs_txn tx = {0};
+    stm_status s = fs_claim_ns(fs, ds, 1u, 0u);
+    if (s == STM_OK) s = fs_txn_begin_claim(fs, &tx);
+    if (s != STM_OK) return s;
+    s = stm_inode_set(iidx, ds, ino, v);
+    fs_txn_end(fs, &tx);
+    return s;
+}
+
+/* The largest record a cover can meet: a COLD one the cold tier wrote
+ * before it capped its chunks at the recordsize. */
+#define FS_COVER_BIG_MAX  (16u * 1024u * 1024u)
+
+/* The span a covering write of [off, off+len) can rewrite or promote, as
+ * fs_write_extent_aligned_locked widens it: each edge, on the block grid,
+ * takes in the record straddling it whole (a COLD one over the recordsize
+ * is promoted whole before the cover takes its edge piece) until none
+ * does. Read only; the caller keeps the inode's records still. An edge
+ * that does not settle (records off the grid, which the write refuses
+ * once its cover passes 4 recordsizes) gets the farthest such a write
+ * reaches. */
+static stm_status fs_cover_span_locked(stm_fs *fs, uint64_t ds, uint64_t ino,
+                                       uint64_t off, uint64_t len,
+                                       uint64_t *out_lo, uint64_t *out_hi)
+{
+    const uint64_t BLK = 4096u;
+    const uint64_t FAR = 4u * (uint64_t)STM_FS_RECORDSIZE_MAX + FS_COVER_BIG_MAX;
+    uint64_t lo = off & ~(BLK - 1u);
+    uint64_t hi = (off + len + BLK - 1u) & ~(BLK - 1u);
+    stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
+    if (eidx && len != 0u) {
+        for (unsigned i = 0; ; i++) {
+            if (i == 8u) {
+                lo = off > FAR ? (off - FAR) & ~(BLK - 1u) : 0u;
+                break;
+            }
+            stm_extent_record e;
+            stm_status ls = stm_extent_lookup_at(eidx, ds, ino, lo, &e);
+            if (ls == STM_ENOENT) break;
+            if (ls != STM_OK) return ls;
+            if (e.off >= lo) break;
+            lo = e.off & ~(BLK - 1u);
+        }
+        for (unsigned i = 0; ; i++) {
+            if (i == 8u) {
+                hi = (off + len + FAR + BLK - 1u) & ~(BLK - 1u);
+                break;
+            }
+            stm_extent_record e;
+            stm_status ls = stm_extent_lookup_at(eidx, ds, ino, hi - 1u, &e);
+            if (ls == STM_ENOENT) break;
+            if (ls != STM_OK) return ls;
+            if (e.off + e.len <= hi) break;
+            hi = (e.off + e.len + BLK - 1u) & ~(BLK - 1u);
+        }
+    }
+    *out_lo = lo;
+    *out_hi = hi;
+    return STM_OK;
+}
+
+/* What covering writes over [lo, hi) of inode `ino` add
+ * (fs_write_covering_split_locked): a call per piece of at most a
+ * recordsize, each pulled back to the start of a record it would bisect,
+ * so two calls in a row pass a recordsize -- at most 2k - 1 calls for k
+ * recordsizes; before them each record over the recordsize in the span
+ * (a COLD one, longer than a recordsize) is promoted a call per
+ * recordsize of it, at most 2k calls in all, and the cover then drops
+ * what the promotes put. A call puts one piece, or more, each further one
+ * a whole free run; every piece and every record dropped holds a block of
+ * the span, the promotes' and the cover's each. */
+static fs_ext_claim fs_span_ext(uint64_t ds, uint64_t ino, uint64_t lo,
+                                uint64_t hi)
+{
+    const uint64_t REC = (uint64_t)STM_FS_RECORDSIZE_MAX;
+    uint64_t len = hi - lo, blocks = len / 4096u;
+    uint64_t k = len / REC + (len % REC != 0u);
+    uint64_t calls = k ? 2u * k - 1u : 0u, all = blocks;
+    if (len > REC) {
+        calls = fs_sat_add(calls, fs_sat_mul(k, 2u));
+        all = fs_sat_mul(blocks, 2u);
+    }
+    if (calls > all) calls = all;
+    fs_ext_claim x = {
+        .ds = ds, .ino = ino, .puts = calls, .frag = all - calls,
+        .pieces = calls, .dels = all, .drops = all,
+    };
+    return x;
+}
+
+/* What a buffered insert over cover [lo, hi) claims for the drains that
+ * write it. A drain writes each run of contiguous ranges as one covering
+ * write over the run's cover, takes in every buffered byte of the inode
+ * inside that cover and drops them (drain_inode_coalesced_locked), so the
+ * covers of one pass are disjoint, each inside the union of its inserts'
+ * covers on the records the pass began with. fs_span_ext is not
+ * sub-additive (a merged run's further pieces, its calls past a
+ * recordsize, its doubled branch), so an insert claims what is: every
+ * field but the first pieces at most twice the cover's blocks; the first
+ * pieces, a cover's calls, at most 1 + 6 * len / REC, and a pass has at
+ * most two runs per insert (each run takes one buffered range whole, and
+ * an insert adds one range and splits at most one). */
+static fs_ext_claim fs_buffered_ext(uint64_t ds, uint64_t ino, uint64_t lo,
+                                    uint64_t hi)
+{
+    const uint64_t REC = (uint64_t)STM_FS_RECORDSIZE_MAX;
+    uint64_t len = hi - lo, six = fs_sat_mul(len, 6u);
+    uint64_t firsts = fs_sat_add(2u, six / REC + (six % REC != 0u));
+    uint64_t all = fs_sat_mul(len / 4096u, 2u);
+    fs_ext_claim x = {
+        .ds = ds, .ino = ino, .puts = firsts, .frag = all,
+        .pieces = firsts, .dels = all, .drops = all,
+    };
+    return x;
+}
+
+/* Claim the covering writes of [off, off+len) of inode `ino`: their
+ * extent messages, ranged, and the stores their pieces and drops grow. */
+static stm_status fs_claim_data(stm_fs *fs, uint64_t ds, uint64_t ino,
+                                uint64_t off, uint64_t len)
+{
+    uint64_t lo = 0, hi = 0;
+    stm_status s = fs_cover_span_locked(fs, ds, ino, off, len, &lo, &hi);
+    if (s != STM_OK) return s;
+    return fs_claim_ext(fs, fs_span_ext(ds, ino, lo, hi));
+}
+
+/* Claim a buffered insert of [off, off+len) of inode `ino` for its drains,
+ * on the records as they stand; *out is the claim, which the insert asks
+ * again of the records under the buffer's lock (fs_buffer_admit). It
+ * holds a direct write of the range too, field by field. */
+static stm_status fs_claim_buffered(stm_fs *fs, uint64_t ds, uint64_t ino,
+                                    uint64_t off, uint64_t len,
+                                    fs_ext_claim *out)
+{
+    uint64_t lo = 0, hi = 0;
+    stm_status s = fs_cover_span_locked(fs, ds, ino, off, len, &lo, &hi);
+    if (s != STM_OK) return s;
+    *out = fs_buffered_ext(ds, ino, lo, hi);
+    return fs_claim_ext(fs, *out);
+}
+
+static uint64_t fs_sat_sub(uint64_t a, uint64_t b)
+{
+    return a > b ? a - b : 0u;
+}
+
+/* Caller holds admit_mu. */
+static fs_iou *fs_iou_find(stm_fs *fs, uint64_t ds, uint64_t ino)
+{
+    for (uint32_t i = 0; i < fs->admit_iou_n; i++)
+        if (fs->admit_iou[i].c.ds == ds && fs->admit_iou[i].c.ino == ino)
+            return &fs->admit_iou[i];
+    return NULL;
+}
+
+/* Note that a buffered insert of inode x->ino has x admitted in this epoch,
+ * for its drains to spend (fs_iou_spend). Every commit drains the buffer
+ * first, so none is carried past one. false: no room to note it. Caller
+ * holds admit_mu. */
+static bool fs_iou_note_locked(stm_fs *fs, const fs_ext_claim *x)
+{
+    fs_iou *u = fs_iou_find(fs, x->ds, x->ino);
+    if (!u) {
+        if (fs->admit_iou_n == fs->admit_iou_cap) {
+            uint32_t cap = fs->admit_iou_cap ? fs->admit_iou_cap * 2u : 64u;
+            fs_iou *nt = realloc(fs->admit_iou, (size_t)cap * sizeof *nt);
+            if (!nt) return false;
+            fs->admit_iou = nt;
+            fs->admit_iou_cap = cap;
+        }
+        u = &fs->admit_iou[fs->admit_iou_n++];
+        memset(u, 0, sizeof *u);
+        u->c.ds = x->ds;
+        u->c.ino = x->ino;
+    }
+    fs_ext_add(&u->c, x);
+    return true;
+}
+
+/* Take back what fs_iou_note_locked noted for an insert that then failed.
+ * A drain between them spent only for ranges their own notes hold.
+ * Caller holds admit_mu. */
+static void fs_iou_unnote_locked(stm_fs *fs, const fs_ext_claim *x)
+{
+    fs_iou *u = fs_iou_find(fs, x->ds, x->ino);
+    if (!u) return;
+    u->c.puts   = fs_sat_sub(u->c.puts, x->puts);
+    u->c.frag   = fs_sat_sub(u->c.frag, x->frag);
+    u->c.pieces = fs_sat_sub(u->c.pieces, x->pieces);
+    u->c.dels   = fs_sat_sub(u->c.dels, x->dels);
+    u->c.drops  = fs_sat_sub(u->c.drops, x->drops);
+}
+
+/* A drain took `spent` from its inode's IOU and then failed to write,
+ * keeping the run buffered: its next drain spends again, short by at
+ * most what this one took. */
+static void fs_iou_mark_failed(stm_fs *fs, const fs_ext_claim *spent)
+{
+    pthread_mutex_lock(&fs->admit_mu);
+    fs_iou *u = fs_iou_find(fs, spent->ds, spent->ino);
+    if (u) fs_ext_add(&u->failed, spent);
+    pthread_mutex_unlock(&fs->admit_mu);
+}
+
+/* A drain run of inode `ino` writes at most `need`: spend it from what the
+ * inode's inserts admitted, which holds it (fs_buffered_ext) unless an
+ * earlier drain of the run spent and failed, and admit any rest now. A
+ * drain runs under the buffer's lock and every commit drains first, so it
+ * cannot wait for one: a refusal answers STM_ENOSPC and marks the drain
+ * refused (fs_drain_refused_here). The rest counts every message as its
+ * own leaf: the inode's IOUs' reaches already count the leaves its records
+ * lie on only for what they claimed. */
+static _Thread_local bool fs_drain_refused_here;
+
+/* `*out_taken` is what the spend took from the IOU. */
+static stm_status fs_iou_spend(stm_fs *fs, const fs_ext_claim *need,
+                               fs_ext_claim *out_taken)
+{
+    static const stm_sync_store_growth zg;
+    pthread_mutex_lock(&fs->admit_mu);
+    fs_iou *u = fs_iou_find(fs, need->ds, need->ino);
+    fs_ext_claim have = u ? u->c : (fs_ext_claim){0};
+    fs_ext_claim rest = { .ds = need->ds, .ino = need->ino };
+    rest.puts   = fs_sat_sub(need->puts, have.puts);
+    rest.frag   = fs_sat_sub(need->frag, have.frag);
+    rest.pieces = fs_sat_sub(need->pieces, have.pieces);
+    rest.dels   = fs_sat_sub(need->dels, have.dels);
+    rest.drops  = fs_sat_sub(need->drops, have.drops);
+    bool short_of = rest.puts || rest.frag || rest.pieces || rest.dels ||
+                    rest.drops;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    /* Only a retry's shortfall, up to what the failed drains spent, is
+     * expected; a spend that goes through uses that excuse up. */
+    fs_ext_claim excused = { .ds = need->ds, .ino = need->ino };
+    fs_ext_claim unexcused = rest;
+    if (u) {
+        excused.puts   = rest.puts   < u->failed.puts   ? rest.puts   : u->failed.puts;
+        excused.frag   = rest.frag   < u->failed.frag   ? rest.frag   : u->failed.frag;
+        excused.pieces = rest.pieces < u->failed.pieces ? rest.pieces : u->failed.pieces;
+        excused.dels   = rest.dels   < u->failed.dels   ? rest.dels   : u->failed.dels;
+        excused.drops  = rest.drops  < u->failed.drops  ? rest.drops  : u->failed.drops;
+        unexcused.puts   -= excused.puts;
+        unexcused.frag   -= excused.frag;
+        unexcused.pieces -= excused.pieces;
+        unexcused.dels   -= excused.dels;
+        unexcused.drops  -= excused.drops;
+    }
+    if (unexcused.puts || unexcused.frag || unexcused.pieces ||
+        unexcused.dels || unexcused.drops) {
+        fprintf(stderr, "STRATUM-FS TESTING: a drain of dataset %llu inode "
+                "%llu needs more than its inserts admitted: puts %llu frag "
+                "%llu pieces %llu dels %llu drops %llu over\n",
+                (unsigned long long)need->ds, (unsigned long long)need->ino,
+                (unsigned long long)unexcused.puts,
+                (unsigned long long)unexcused.frag,
+                (unsigned long long)unexcused.pieces,
+                (unsigned long long)unexcused.dels,
+                (unsigned long long)unexcused.drops);
+        abort();
+    }
+#endif
+    stm_status s = STM_OK;
+    if (short_of)
+        s = fs_admit_claims_locked(fs, NULL, 0u, &rest, 1u, &zg, true, false);
+    *out_taken = (fs_ext_claim){ .ds = need->ds, .ino = need->ino };
+    if (s == STM_OK && u) {
+        out_taken->puts   = need->puts - fs_sat_sub(need->puts, have.puts);
+        out_taken->frag   = need->frag - fs_sat_sub(need->frag, have.frag);
+        out_taken->pieces = need->pieces -
+                            fs_sat_sub(need->pieces, have.pieces);
+        out_taken->dels   = need->dels - fs_sat_sub(need->dels, have.dels);
+        out_taken->drops  = need->drops - fs_sat_sub(need->drops, have.drops);
+        u->c.puts   = fs_sat_sub(u->c.puts, need->puts);
+        u->c.frag   = fs_sat_sub(u->c.frag, need->frag);
+        u->c.pieces = fs_sat_sub(u->c.pieces, need->pieces);
+        u->c.dels   = fs_sat_sub(u->c.dels, need->dels);
+        u->c.drops  = fs_sat_sub(u->c.drops, need->drops);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        u->failed.puts   -= excused.puts;
+        u->failed.frag   -= excused.frag;
+        u->failed.pieces -= excused.pieces;
+        u->failed.dels   -= excused.dels;
+        u->failed.drops  -= excused.drops;
+#endif
+    }
+    pthread_mutex_unlock(&fs->admit_mu);
+    if (s != STM_OK) fs_drain_refused_here = true;
+    return s;
+}
+
+/* fs_txn_rd on the op's admitted claim (fs_txn_begin_claim). */
+static stm_status fs_txn_rd_claim(stm_fs *fs)
+{
+    fs_txn tx = { false };
+    return fs_txn_begin_claim(fs, &tx);
+}
+
+/* One advisory read-hit insert into dataset `ds`'s engine, admitted
+ * like any claim but never waited for: only inside the reader's own
+ * span or one it takes without blocking, and only for a dataset the
+ * epoch already knows; otherwise the heat is not recorded. */
+static _Thread_local bool fs_read_hit_span;
+
+static bool fs_read_hit_gate(void *arg, uint64_t ds, bool enter)
+{
+    stm_fs *fs = arg;
+    if (!enter) {
+        if (fs_read_hit_span) {
+            fs_read_hit_span = false;
+            stm_rwlock_unlock(&fs->txn);
+        }
+        return true;
+    }
+    if (fs_txn_depth_here == 0u) {
+        if (stm_rwlock_tryrdlock(&fs->txn) != 0) return false;
+        fs_read_hit_span = true;
+    }
+    stm_btree_engine_claim c = { .puts = 1u, .put_bytes = FS_EXTENT_PUT_BYTES };
+    bool ok = false;
+    pthread_mutex_lock(&fs->admit_mu);
+    fs_admit_eng *e = fs->admit_err == STM_OK ? fs_admit_find(fs, ds) : NULL;
+    if (e && e->err == STM_OK) {
+        stm_btree_engine_claim keep = e->claims;
+        uint64_t keep_bound = e->bound, keep_res = e->res;
+        fs_engine_claim_add(&e->claims, &c);
+        fs_admit_eng_refresh(fs, e);
+        uint64_t engines = fs_sat_add(fs->admit_engines - keep_bound, e->bound);
+        uint64_t units = fs_admit_units(fs, &fs->admit_growth, engines);
+        if (fs_admit_fits(fs, &fs->admit_growth, engines, units, true)) {
+            fs->admit_engines = engines;
+            atomic_store_explicit(&fs->meta_growing, true,
+                                  memory_order_release);
+            ok = true;
+        } else {
+            e->claims = keep;
+            e->bound  = keep_bound;
+            e->res    = keep_res;
+        }
+    }
+    pthread_mutex_unlock(&fs->admit_mu);
+    if (!ok && fs_read_hit_span) {
+        fs_read_hit_span = false;
+        stm_rwlock_unlock(&fs->txn);
+    }
+    return ok;
+}
+
+/* A delete in a dataset that a snapshot or a clone's origin shares nodes
+ * with frees none of those it rewrites: each stays, held for the snapshot,
+ * and its copy is new, so the delete grows the metadata. Called after the
+ * guard and before the op's mutation span; an unknown answer marks. */
+static void fs_mark_if_shared(stm_fs *fs, uint64_t dataset_id)
+{
+    stm_dataset_index  *didx = stm_sync_dataset_index(fs->sync);
+    stm_snapshot_index *sidx = stm_sync_snapshot_index(fs->sync);
+    stm_dataset_entry de;
+    uint64_t newest = STM_SNAP_NO_PREV;
+    if (didx && sidx &&
+        stm_dataset_lookup(didx, dataset_id, &de) == STM_OK &&
+        de.origin_snap_id == STM_DATASET_NO_ORIGIN &&
+        stm_snapshot_most_recent(sidx, dataset_id, &newest) == STM_OK &&
+        newest == STM_SNAP_NO_PREV)
+        return;
+    fs_mark_growing(fs);
+}
+
 stm_status stm_fs_unmount(stm_fs *fs)
 {
     if (!fs) return STM_EINVAL;
@@ -1990,7 +3758,7 @@ stm_status stm_fs_unmount(stm_fs *fs)
         if (commit_status == STM_OK) {
             /* Final commit makes everything durable. Propagate its
              * status so the caller knows if the unmount lost data. */
-            commit_status = stm_sync_commit(fs->sync);
+            commit_status = fs_sync_commit(fs);
         }
     }
     /* A dropped run no fsync reported (its report dies with the fs, and
@@ -2014,6 +3782,8 @@ stm_status stm_fs_unmount(stm_fs *fs)
         pthread_mutex_unlock(&fs->werr_mu);
     }
 
+    /* The sync calls the read-hit gate into the fs until it is cleared. */
+    stm_sync_set_read_hit_gate(fs->sync, NULL, NULL);
     /* Close the stack regardless of commit result. Order matters:
      * sync borrows pool; pool borrows bdev. Close inside-out. */
     stm_sync_close(fs->sync);
@@ -2043,6 +3813,10 @@ stm_status stm_fs_unmount(stm_fs *fs)
     pthread_mutex_destroy(&fs->dir_move_mu);
     pthread_mutex_destroy(&fs->werr_mu);
     pthread_mutex_destroy(&fs->promote_cur_mu);
+    pthread_mutex_destroy(&fs->admit_mu);
+    free(fs->admit_eng);
+    free(fs->admit_iou);
+    free(fs->admit_ino);
     free(fs->keyfile_path);
     free(fs->janus_socket);
     /* SWISS-4m1: wipe + munlock + free the cached hybrid keys on
@@ -2068,13 +3842,28 @@ stm_status stm_fs_reserve(stm_fs *fs, uint64_t nblocks, uint64_t hint_paddr,
     if (!fs) return STM_EINVAL;
     stm_rwlock_wrlock(&fs->global);
     FS_GUARD_WRITE(fs);
-    stm_status s = stm_alloc_reserve(fs->alloc, nblocks, hint_paddr, out_paddr);
+    /* Its entry, and the free run a hint may split in two (it places the
+     * range where it says, inside a run, where any other reservation
+     * takes a run's start or the whole run). */
+    stm_sync_store_growth g = { .data_pieces = 1u };
+    fs_claim_store(fs, &g);
+    stm_status s = fs_admit(fs);
+    if (s == STM_OK && hint_paddr != 0u) s = fs_admit_split(fs);
+    if (s != STM_OK) {
+        stm_rwlock_unlock(&fs->global);
+        return s;
+    }
+    s = stm_alloc_reserve(fs->alloc, nblocks, hint_paddr, out_paddr);
     /* CF-4 C (audit F1): the raw data-reserve API gets the same reclaim-on-
      * ENOSPC backstop as every other reserve choke, for uniformity. No
      * production caller today (the 9P/CLI paths reserve via write/create),
      * so this is future-proofing rather than a live gap. */
-    if (s == STM_ENOSPC && fs_reclaim_on_enospc_locked(fs))
-        s = stm_alloc_reserve(fs->alloc, nblocks, hint_paddr, out_paddr);
+    if (s == STM_ENOSPC && fs_reclaim_on_enospc_locked(fs)) {
+        s = fs_admit(fs);
+        if (s == STM_OK && hint_paddr != 0u) s = fs_admit_split(fs);
+        if (s == STM_OK)
+            s = stm_alloc_reserve(fs->alloc, nblocks, hint_paddr, out_paddr);
+    }
     stm_rwlock_unlock(&fs->global);
     return s;
 }
@@ -2083,7 +3872,7 @@ stm_status stm_fs_free(stm_fs *fs, uint64_t paddr, uint64_t free_gen)
 {
     if (!fs) return STM_EINVAL;
     stm_rwlock_wrlock(&fs->global);
-    FS_GUARD_WRITE(fs);
+    FS_GUARD_WRITE_NOGROW(fs);
     stm_status s = stm_alloc_free(fs->alloc, paddr, free_gen);
     stm_rwlock_unlock(&fs->global);
     return s;
@@ -2225,7 +4014,7 @@ static stm_status stm_fs_commit_inner(stm_fs *fs,
 {
     if (!fs) return STM_EINVAL;
     stm_rwlock_wrlock(&fs->global);
-    FS_GUARD_WRITE(fs);
+    FS_GUARD_WRITE_NOGROW(fs);
     /* SWISS-4q-flush: drain the dirty buffer FIRST so every buffered
      * write becomes a committed extent before the three-phase sync
      * makes everything durable. Per writeback.tla::Commit, this is the
@@ -2241,7 +4030,7 @@ static stm_status stm_fs_commit_inner(stm_fs *fs,
         stm_rwlock_unlock(&fs->global);
         return fr;
     }
-    stm_status s = stm_sync_commit(fs->sync);
+    stm_status s = fs_sync_commit(fs);
     /* R154 P2-1: a failed stm_sync_commit is crash-equivalent — the
      * inode engine's three-phase abort dropped the in-memory tree
      * (9.6-impl-4b design §5.5). Wedge so a retry (fsync IS retryable;
@@ -2665,6 +4454,36 @@ static stm_status fs_write_extent_aligned_locked(stm_fs *fs,
     return ws;
 }
 
+/* Where a direct write's admitted segment from cur ends: a recordsize on
+ * from cur's block, or sooner at the start of a record straddling that
+ * point, as fs_write_direct_locked ends a chunk, so the next segment
+ * starts at a record's edge and no record is rewritten by two. Only
+ * looks: a record over the recordsize there is promoted inside the
+ * segment's span, to pieces a recordsize apart from its start, so a
+ * segment starting inside one ends at the last of those edges. */
+static uint64_t fs_direct_seg_end(stm_fs *fs, uint64_t ds, uint64_t ino,
+                                  uint64_t cur, uint64_t end,
+                                  stm_status *out_err)
+{
+    const uint64_t REC = (uint64_t)STM_FS_RECORDSIZE_MAX, BLK = 4096u;
+    uint64_t se = (cur & ~(BLK - 1u)) + FS_DIRECT_SEG;
+    *out_err = STM_OK;
+    if (se >= end) return end;
+    stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
+    if (!eidx) return se;
+    stm_extent_record e;
+    stm_status ls = stm_extent_lookup_at(eidx, ds, ino, se, &e);
+    if (ls == STM_OK && e.off < se && (e.off % BLK) == 0u) {
+        if (e.off > cur) return e.off;
+        if (e.len > REC) {
+            uint64_t pe = e.off + (se - e.off) / REC * REC;
+            if (pe > cur) return pe;
+        }
+    }
+    if (ls != STM_OK && ls != STM_ENOENT) *out_err = ls;
+    return se;
+}
+
 /* A direct write, to the extent layer a chunk at a time: each chunk spans
  * at most a recordsize on the block grid and ends where no record
  * straddles (the split's rule: a record over the recordsize there is
@@ -2917,7 +4736,8 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
     stm_fs *fs = (stm_fs *)user;
     size_t landed = 0;
     stm_status drc;
-    bool unw = false;
+    bool unw = false, spent_failed = false;
+    fs_ext_claim taken = { .ds = ds, .ino = ino };
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (fs->fail_drains != STM_OK && fs->fail_drains_skip == 0u) {
         drc = fs->fail_drains;
@@ -2928,12 +4748,23 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
 #ifdef STRATUM_BUILD_TESTING_HOOKS
         if (fs->fail_drains != STM_OK) fs->fail_drains_skip--;
 #endif
-        /* The write spends the blocks its ranges hold in the reservation. */
-        stm_sync_drain_begin(fs->sync);
-        drc = fs_write_extent_aligned_locked(fs, ds, ino, off, data,
-                                             (size_t)len, &landed, view,
-                                             out_end, &unw);
-        stm_sync_drain_end(fs->sync);
+        /* The write spends what its inserts admitted, and the blocks its
+         * ranges hold in the reservation. */
+        uint64_t lo = 0, hi = 0;
+        fs_ext_claim need = { .ds = ds, .ino = ino };
+        drc = fs_cover_span_locked(fs, ds, ino, off, len, &lo, &hi);
+        if (drc == STM_OK) {
+            need = fs_span_ext(ds, ino, lo, hi);
+            drc = fs_iou_spend(fs, &need, &taken);
+        }
+        if (drc == STM_OK) {
+            stm_sync_drain_begin(fs->sync);
+            drc = fs_write_extent_aligned_locked(fs, ds, ino, off, data,
+                                                 (size_t)len, &landed, view,
+                                                 out_end, &unw);
+            stm_sync_drain_end(fs->sync);
+            spent_failed = drc != STM_OK;
+        }
     }
     /* A run whose write fails on one of its file's records (one off the
      * block grid, or one it must keep that no replica gives on a second
@@ -2954,6 +4785,7 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
         *out_end = off + len;
         return STM_OK;
     }
+    if (spent_failed) fs_iou_mark_failed(fs, &taken);
     return drc;
 }
 
@@ -3020,8 +4852,12 @@ static stm_status fs_write_cutover_locked(stm_fs *fs, stm_inode_index *iidx,
                                           struct stm_inode_value *iv)
 {
     const size_t BLK = 4096u;
-    stm_status s = STM_OK;
-    fs_txn_rd(fs);
+    /* The prefix block and the kind flip. */
+    stm_status s = iv->si_data_len > 0u
+                 ? fs_claim_data(fs, ds, ino, 0u, BLK) : STM_OK;
+    if (s == STM_OK) s = fs_claim_ns(fs, ds, 1u, 0u);
+    if (s == STM_OK) s = fs_txn_rd_claim(fs);
+    if (s != STM_OK) return s;
     if (iv->si_data_len > 0u) {
         uint8_t *prefix = calloc(1, BLK);
         if (!prefix) {
@@ -3100,17 +4936,61 @@ static stm_status fs_cover_extra_blocks(stm_fs *fs, uint64_t ds, uint64_t ino,
     return STM_OK;
 }
 
+/* One buffered insert's admission: `paid` the op's admitted claim for it
+ * (fs_claim_buffered), `noted` what the insert noted for its drains. */
+typedef struct {
+    stm_fs             *fs;
+    const fs_ext_claim *paid;
+    fs_ext_claim        noted;
+    bool                noted_any;
+} fs_buf_admit;
+
 /* The buffer asks this under its lock, so the extents the cover takes in
  * are read after any drain: a peer's drain (a writer of another inode
  * flushing every inode, which needs no pin of this one) can merge them. The
- * pool's bound is its reservation, taken with the insert. */
+ * pool's bound is its reservation, taken with the insert. The insert's
+ * drains are claimed here too, on the records as they now stand: what the
+ * op's claim does not hold is admitted now (a refusal refuses the insert),
+ * and the whole is noted for the drains in this hold, so none drains the
+ * range before its note. The caller holds the op's span, so the op's
+ * claim is of this epoch. */
 static stm_status fs_buffer_admit(void *user, uint64_t ds, uint64_t ino,
                                   uint64_t off, uint64_t len,
                                   uint64_t *extra_blocks, uint64_t *cover_lo,
                                   uint64_t *cover_hi)
 {
-    return fs_cover_extra_blocks((stm_fs *)user, ds, ino, off, len,
-                                 extra_blocks, cover_lo, cover_hi);
+    static const stm_sync_store_growth zg;
+    fs_buf_admit *ba = user;
+    stm_fs *fs = ba->fs;
+    stm_status s = fs_cover_extra_blocks(fs, ds, ino, off, len, extra_blocks,
+                                         cover_lo, cover_hi);
+    uint64_t lo = 0, hi = 0;
+    if (s == STM_OK) s = fs_cover_span_locked(fs, ds, ino, off, len, &lo, &hi);
+    if (s != STM_OK) return s;
+    const fs_ext_claim *p = ba->paid;
+    fs_ext_claim now = fs_buffered_ext(ds, ino, lo, hi);
+    fs_ext_claim more = { .ds = ds, .ino = ino };
+    more.puts   = fs_sat_sub(now.puts, p->puts);
+    more.frag   = fs_sat_sub(now.frag, p->frag);
+    more.pieces = fs_sat_sub(now.pieces, p->pieces);
+    more.dels   = fs_sat_sub(now.dels, p->dels);
+    more.drops  = fs_sat_sub(now.drops, p->drops);
+    fs_ext_claim note = { .ds = ds, .ino = ino };
+    note.puts   = fs_sat_add(p->puts, more.puts);
+    note.frag   = fs_sat_add(p->frag, more.frag);
+    note.pieces = fs_sat_add(p->pieces, more.pieces);
+    note.dels   = fs_sat_add(p->dels, more.dels);
+    note.drops  = fs_sat_add(p->drops, more.drops);
+    pthread_mutex_lock(&fs->admit_mu);
+    if (more.puts || more.frag || more.pieces || more.dels || more.drops)
+        s = fs_admit_claims_locked(fs, NULL, 0u, &more, 1u, &zg, true, false);
+    if (s == STM_OK && !fs_iou_note_locked(fs, &note)) s = STM_ENOMEM;
+    pthread_mutex_unlock(&fs->admit_mu);
+    if (s == STM_OK) {
+        ba->noted = note;
+        ba->noted_any = true;
+    }
+    return s;
 }
 
 /* A buffered insert, admitted on everything its drain will reserve. A
@@ -3118,19 +4998,30 @@ static stm_status fs_buffer_admit(void *user, uint64_t ds, uint64_t ino,
  * every whole-pool flush, and with it every commit, would fail; it is
  * refused here, under the fs->global the evict's drain excludes. */
 /* hold_end: the inode's bytes below it are ones the file keeps nowhere
- * else (0: none). */
+ * else (0: none). paid: the op's admitted claim for the insert
+ * (fs_claim_buffered). */
 static stm_status fs_buffer_insert_locked(stm_fs *fs, uint64_t ds,
                                           uint64_t ino, uint64_t off,
                                           uint64_t len, const void *data,
-                                          uint64_t hold_end)
+                                          uint64_t hold_end,
+                                          const fs_ext_claim *paid)
 {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     fs_txn_note_mutation();     /* the reclaim's drain-then-commit needs it */
 #endif
     fs_buffer_insert_gap(fs, ds, ino);
     if (stm_sync_dataset_locked(fs->sync, ds)) return STM_ELOCKED;
-    return stm_dirty_buffer_insert_held(fs->dirty_buffer, ds, ino, off, len,
-                                        data, fs_buffer_admit, fs, hold_end);
+    fs_buf_admit ba = { .fs = fs, .paid = paid };
+    stm_status s = stm_dirty_buffer_insert_held(fs->dirty_buffer, ds, ino,
+                                                off, len, data,
+                                                fs_buffer_admit, &ba,
+                                                hold_end);
+    if (s != STM_OK && ba.noted_any) {
+        pthread_mutex_lock(&fs->admit_mu);
+        fs_iou_unnote_locked(fs, &ba.noted);
+        pthread_mutex_unlock(&fs->admit_mu);
+    }
+    return s;
 }
 
 /* Inline-aware write for S_IFREG inode `iv` at (ds, ino). On entry:
@@ -3233,7 +5124,7 @@ static stm_status fs_write_regular_locked(stm_fs *fs, stm_inode_index *iidx,
              * Every successful fs_write is a content change → both
              * mtime + ctime advance per POSIX. */
             fs_stamp_mtime_ctime_now(iv);
-            stm_status isr = stm_inode_set(iidx, ds, ino, iv);
+            stm_status isr = fs_inode_set_claimed(fs, iidx, ds, ino, iv);
             if (isr == STM_OK) *out_written = len;
             return isr;
         }
@@ -3297,15 +5188,27 @@ static stm_status fs_write_regular_locked(stm_fs *fs, stm_inode_index *iidx,
          * reads as the file's content. */
         stm_status fs1 = STM_ENOSPC;
         bool buffered = false;
-        fs_txn_rd(fs);
-        if (aligned_size < (uint64_t)STM_FLUSH_DIRECT_THRESHOLD_BYTES) {
+        /* The block-aligned write (buffered or not) and the kind flip. */
+        bool try_buffer =
+            aligned_size < (uint64_t)STM_FLUSH_DIRECT_THRESHOLD_BYTES;
+        fs_ext_claim tc;
+        stm_status cs = try_buffer
+            ? fs_claim_buffered(fs, ds, ino, 0u, aligned_size, &tc)
+            : fs_claim_data(fs, ds, ino, 0u, aligned_size);
+        if (cs == STM_OK) cs = fs_claim_ns(fs, ds, 1u, 0u);
+        if (cs == STM_OK) cs = fs_txn_rd_claim(fs);
+        if (cs != STM_OK) {
+            free(combined);
+            return cs;
+        }
+        if (try_buffer) {
             /* The inline bytes are only in the buffer once the flip below
              * empties the inode: no drain may drop them. The insert marks
              * them under the buffer's lock, as a peer's cross-inode flush
              * takes no pin of this inode. */
             fs1 = fs_buffer_insert_locked(fs, ds, ino, /*off=*/0u,
                                         (uint64_t)aligned_size, combined,
-                                        (uint64_t)iv->si_data_len);
+                                        (uint64_t)iv->si_data_len, &tc);
             buffered = fs1 == STM_OK;
         }
         if (fs1 != STM_OK) {
@@ -3363,9 +5266,9 @@ static stm_status fs_write_regular_locked(stm_fs *fs, stm_inode_index *iidx,
                 stm_dirty_buffer_drop_ino(fs->dirty_buffer, ds, ino);
                 if (buffered) {
                     size_t n = 0;
-                    stm_status cs = stm_extent_count_for_ino(
+                    stm_status ns = stm_extent_count_for_ino(
                         stm_sync_extent_index(fs->sync), ds, ino, &n);
-                    if (cs != STM_OK || n > 0u) fs_mark_wedged_locked(fs);
+                    if (ns != STM_OK || n > 0u) fs_mark_wedged_locked(fs);
                 }
             } else {
                 *iv = tv;
@@ -3412,19 +5315,26 @@ static stm_status fs_write_regular_locked(stm_fs *fs, stm_inode_index *iidx,
              * a failed attempt RELEASES across the flush dance, whose
              * reclaim takes the WRLOCK -- holding through it would
              * self-deadlock). */
-            fs_txn_rd(fs);
+            /* The insert's drain (its IOU) and the size update; each span
+             * below asks again only if a commit ran since. */
+            fs_ext_claim bc;
+            stm_status ic = fs_claim_buffered(fs, ds, ino, off,
+                                              (uint64_t)len, &bc);
+            if (ic == STM_OK) ic = fs_claim_ns(fs, ds, 1u, 0u);
+            if (ic == STM_OK) ic = fs_txn_rd_claim(fs);
+            if (ic != STM_OK) return ic;
             wb_txn_held = true;
-            stm_status ic = fs_buffer_insert_locked(fs, ds, ino, off,
-                                        (uint64_t)len, buf, 0u);
+            ic = fs_buffer_insert_locked(fs, ds, ino, off,
+                                        (uint64_t)len, buf, 0u, &bc);
             if (ic == STM_ENOSPC) {
                 fs_txn_rd_end(fs);
                 wb_txn_held = false;
                 stm_status fr = fs_flush_ino_locked(fs, ds, ino);
+                if (fr == STM_OK) fr = fs_txn_rd_claim(fs);
                 if (fr == STM_OK) {
-                    fs_txn_rd(fs);
                     wb_txn_held = true;
                     ic = fs_buffer_insert_locked(fs, ds, ino, off,
-                                        (uint64_t)len, buf, 0u);
+                                        (uint64_t)len, buf, 0u, &bc);
                 }
                 if (ic == STM_ENOSPC) {
                     if (wb_txn_held) {
@@ -3432,11 +5342,11 @@ static stm_status fs_write_regular_locked(stm_fs *fs, stm_inode_index *iidx,
                         wb_txn_held = false;
                     }
                     fr = fs_flush_all_locked(fs);
+                    if (fr == STM_OK) fr = fs_txn_rd_claim(fs);
                     if (fr == STM_OK) {
-                        fs_txn_rd(fs);
                         wb_txn_held = true;
                         ic = fs_buffer_insert_locked(fs, ds, ino, off,
-                                        (uint64_t)len, buf, 0u);
+                                        (uint64_t)len, buf, 0u, &bc);
                     }
                 }
             }
@@ -3461,25 +5371,67 @@ static stm_status fs_write_regular_locked(stm_fs *fs, stm_inode_index *iidx,
             if (fr != STM_OK) return fr;
             /* R2-F1 as above: a commit between the extent and the size
              * update below would leave bytes past the old EOF, which a
-             * later grow reads as the file's content. */
-            fs_txn_rd(fs);
-            wb_txn_held = true;
-            size_t landed = 0;
-            stm_status ws = fs_write_direct_locked(fs, ds, ino, off,
-                                                   (const uint8_t *)buf, len,
-                                                   &landed);
-            if (ws != STM_OK && landed == 0u) {
+             * later grow reads as the file's content. So a recordsize at
+             * most at a time, ending at a record's edge
+             * (fs_direct_seg_end), each with its size update in one
+             * admitted span: an epoch holds only what its commit can
+             * write, so a write of any length may span several. */
+            uint64_t cur = off;
+            wrote = 0;
+            for (;;) {
+                stm_status es = STM_OK;
+                uint64_t seg_end = fs_direct_seg_end(fs, ds, ino, cur,
+                                                     end_off, &es);
+                if (es != STM_OK) {
+                    part = es;
+                    break;
+                }
+                stm_status cs = fs_claim_data(fs, ds, ino, cur,
+                                              seg_end - cur);
+                if (cs == STM_OK) cs = fs_claim_ns(fs, ds, 1u, 0u);
+                if (cs == STM_OK) cs = fs_txn_rd_claim(fs);
+                if (cs != STM_OK) {
+                    part = cs;
+                    break;
+                }
+                wb_txn_held = true;
+                size_t landed = 0;
+                stm_status ws = fs_write_direct_locked(
+                    fs, ds, ino, cur, (const uint8_t *)buf + (cur - off),
+                    (size_t)(seg_end - cur), &landed);
+                if (ws != STM_OK && landed == 0u) {
+                    fs_txn_rd_end(fs);
+                    wb_txn_held = false;
+                    part = ws;
+                    break;
+                }
+                fs_step_gap(fs, ds, ino);
+                cur += (uint64_t)landed;
+                wrote = (size_t)(cur - off);
+                if (ws != STM_OK || cur == end_off) {
+                    part = ws;
+                    break;
+                }
+                if (cur > stm_load_le64(iv->si_size))
+                    iv->si_size = stm_store_le64(cur);
+                fs_stamp_mtime_ctime_now(iv);
+                stm_status isr = fs_data_iset_locked(fs, iidx, ds, ino, iv,
+                                                     true);
                 fs_txn_rd_end(fs);
-                return ws;
+                wb_txn_held = false;
+                if (isr != STM_OK) return isr;
             }
-            fs_step_gap(fs, ds, ino);
             /* The size and the count cover what landed. A split write
              * that failed part way keeps the pieces it wrote, as write(2)
              * keeps the bytes it counts, so none is left past EOF for a
-             * later grow to read back, and the caller learns the count. */
-            part = ws;
-            wrote = landed;
-            end_off = off + (uint64_t)landed;
+             * later grow to read back, and the caller learns the count.
+             * Segments already done stored their sizes. */
+            if (wrote == 0u) return part;
+            if (!wb_txn_held) {
+                *out_written = wrote;
+                return part;
+            }
+            end_off = off + (uint64_t)wrote;
         }
         /* Size + timestamp update — common to both buffered and direct
          * paths. The buffered write's bytes aren't on-disk yet, but
@@ -3787,6 +5739,7 @@ static stm_status fs_write(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                      * ENOSPC either). */
                     if (rs == STM_ENOSPC && fs_reclaim_on_enospc_locked(fs)) {
                         size_t done = *out_written, more = 0;
+                        fs_claim_restart(fs);
                         rs = fs_write_regular_locked(fs, iidx, dataset_id, ino,
                                                          &iv, off + done,
                                                          (const uint8_t *)buf + done,
@@ -3822,10 +5775,16 @@ static stm_status fs_write(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
         stm_rwlock_unlock(&fs->global);
         return STM_EOVERFLOW;
     }
-    stm_status s = stm_sync_write_extent(fs->sync, dataset_id, ino, off,
-                                            buf, len);
-    if (s == STM_ENOSPC && fs_reclaim_on_enospc_locked(fs))  /* CF-4 C */
+    stm_status s = fs_claim_data(fs, dataset_id, ino, off, len);
+    if (s == STM_OK) s = fs_admit(fs);
+    if (s == STM_OK)
         s = stm_sync_write_extent(fs->sync, dataset_id, ino, off, buf, len);
+    if (s == STM_ENOSPC && fs_reclaim_on_enospc_locked(fs)) {  /* CF-4 C */
+        s = fs_admit(fs);
+        if (s == STM_OK)
+            s = stm_sync_write_extent(fs->sync, dataset_id, ino, off, buf,
+                                      len);
+    }
     if (s == STM_OK) *out_written = len;
     stm_rwlock_unlock(&fs->global);
     return s;
@@ -4352,6 +6311,37 @@ lookup_fallback:
 }
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
+stm_status stm_fs_claim_raw_for_test(stm_fs *fs, uint64_t ds, uint64_t puts,
+                                     uint64_t dels,
+                                     const stm_sync_store_growth *stores)
+{
+    if (!fs) return STM_EINVAL;
+    stm_rwlock_wrlock(&fs->global);
+    fs_claim_begin(fs);
+    fs_mark_growing(fs);
+    if (stores) fs_claim_store(fs, stores);
+    stm_status s = ds != 0u ? fs_claim_ns(fs, ds, puts, dels) : STM_OK;
+    if (s == STM_OK) s = fs_admit(fs);
+    stm_rwlock_unlock(&fs->global);
+    return s;
+}
+
+uint64_t stm_fs_floored_commits_for_test(stm_fs *fs)
+{
+    return fs ? atomic_load_explicit(&fs->floored_commits,
+                                     memory_order_relaxed)
+              : 0;
+}
+
+uint64_t stm_fs_deletes_reserve_nodes_for_test(stm_fs *fs)
+{
+    if (!fs) return 0;
+    pthread_mutex_lock(&fs->admit_mu);
+    uint64_t n = fs_admit_reserve_engines(fs);
+    pthread_mutex_unlock(&fs->admit_mu);
+    return n;
+}
+
 void stm_fs_fail_next_inode_free_for_test(stm_fs *fs, stm_status fail)
 {
     fs->free_fail_next = fail;
@@ -4485,6 +6475,13 @@ void stm_fs_set_reclaim_hook_for_test(stm_fs *fs, stm_fs_reclaim_hook fn,
     fs->reclaim_hook_arg = arg;
 }
 
+void stm_fs_set_pressure_hook_for_test(stm_fs *fs, stm_fs_reclaim_hook fn,
+                                       void *arg)
+{
+    fs->pressure_hook = fn;
+    fs->pressure_hook_arg = arg;
+}
+
 unsigned stm_fs_reclaim_drains_for_test(stm_fs *fs)
 {
     return atomic_load_explicit(&fs->reclaim_drains, memory_order_relaxed);
@@ -4520,6 +6517,23 @@ void stm_fs_fail_drains_for_test(stm_fs *fs, stm_status fail)
 {
     fs->fail_drains = fail;
     fs->fail_drains_skip = 0u;
+}
+
+void stm_fs_refuse_admissions_for_test(stm_fs *fs, uint32_t n)
+{
+    fs->refuse_admits = n;
+}
+
+void stm_fs_refuse_migrate_asks_for_test(stm_fs *fs, uint32_t n)
+{
+    fs->refuse_migrate_asks = n;
+}
+
+void stm_fs_fail_debt_reads_for_test(stm_fs *fs, uint64_t ds,
+                                     stm_status fail)
+{
+    fs->fail_debt_ds = ds;
+    fs->fail_debt = fail;
 }
 
 void stm_fs_fail_drains_after_for_test(stm_fs *fs, stm_status fail,
@@ -4682,7 +6696,22 @@ static stm_status fs_clean_reused_ino_locked(stm_fs *fs, uint64_t dataset_id,
     stm_dirent_index *didx = stm_sync_dirent_index(fs->sync);
     stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
     if (!xidx || !didx || !eidx) return STM_EINVAL;
-    stm_status s = stm_xattr_drop_for_ino(xidx, dataset_id, ino, NULL);
+    /* Its deletes, admitted inside the create's span before the first;
+     * the ino's pin holds every count still. */
+    size_t nx = 0, nd = 0, ne = 0;
+    stm_status s = stm_xattr_records_for_ino(xidx, dataset_id, ino, &nx);
+    if (s == STM_OK) s = stm_dirent_records_for_dir(didx, dataset_id, ino, &nd);
+    if (s == STM_OK) s = stm_extent_count_for_ino(eidx, dataset_id, ino, &ne);
+    if (s == STM_OK)
+        s = fs_claim_ns(fs, dataset_id, 0u,
+                        fs_sat_add(fs_sat_add(nx, nd), ne));
+    if (s == STM_OK && ne != 0u) {
+        stm_sync_store_growth g = { .data_drops = ne };
+        fs_claim_store(fs, &g);
+    }
+    if (s == STM_OK) s = fs_admit_in_span(fs);
+    if (s != STM_OK) return s;
+    s = stm_xattr_drop_for_ino(xidx, dataset_id, ino, NULL);
     if (s != STM_OK) return s;
     s = fs_reuse_drop_injected_failure(fs);
     if (s == STM_OK) s = stm_dirent_drop_for_dir(didx, dataset_id, ino, NULL);
@@ -4771,8 +6800,40 @@ static stm_status fs_txn_pin_fresh(stm_fs *fs, fs_txn *tx,
             }
         }
     }
-    fs_txn_begin(fs, tx);
+    /* A commit may have run while the op held no span: the claim is
+     * asked again before the op goes on. Refused, it leaves no span. */
+    stm_status as = fs_txn_begin_claim(fs, tx);
+    if (as != STM_OK && s == STM_OK) {
+        stm_inode_unpin(iidx, *h_child);
+        *h_child = NULL;
+        s = as;
+    }
     return s;
+}
+
+/* A create's rollback free of its unnamed child. In the op's span its
+ * claim covers the free; with that span lost to a refused admission the
+ * free is asked for alone, and a refusal leaves the child a leak, as a
+ * crash in the span's gap would. */
+static void fs_rollback_inode_free_tx(stm_fs *fs, fs_txn *tx,
+                                      stm_inode_index *iidx,
+                                      uint64_t dataset_id, uint64_t child_ino)
+{
+    if (!tx->held) {
+        fs_claim_begin(fs);
+        stm_status s = fs_claim_ns(fs, dataset_id, 1u, 0u);
+        if (s == STM_OK) s = fs_txn_begin_claim(fs, tx);
+        if (s != STM_OK) {
+            fprintf(stderr,
+                    "STRATUM-FS: create rollback could not free inode "
+                    "ds=%llu ino=%llu (admission %d) -- orphaned; "
+                    "unreferenced + scrub-reclaimable\n",
+                    (unsigned long long)dataset_id,
+                    (unsigned long long)child_ino, (int)s);
+            return;
+        }
+    }
+    fs_rollback_inode_free(iidx, dataset_id, child_ino);
 }
 
 /* Common path for create_file / mkdir. `child_mode_type` is S_IFREG
@@ -4837,7 +6898,19 @@ static stm_status fs_create_inode_and_link(stm_fs *fs,
         }
     }
 
-    fs_txn_begin(fs, &tx);
+    /* The alloc, its stamp, the name and the parent's stamp; a failure's
+     * free takes the parent stamp's place. */
+    stm_status cl = fs_claim_ns(fs, dataset_id,
+                                3u + fs_dirent_alloc_puts(fs, dataset_id,
+                                                          parent_ino, name,
+                                                          name_len),
+                                0u);
+    if (cl == STM_OK) cl = fs_txn_begin_claim(fs, &tx);
+    if (cl != STM_OK) {
+        stm_inode_unpin(iidx, h_parent);
+        fs_txn_unlock_global(fs, &tx);
+        return cl;
+    }
     /* Allocate the new inode. The wrapper composes file-type bits
      * over caller-supplied permission bits; if the caller passed
      * S_IFMT bits, they must agree with `child_mode_type`. */
@@ -4858,7 +6931,7 @@ static stm_status fs_create_inode_and_link(stm_fs *fs,
                                      &h_child, parent_ino, gen, &h_parent,
                                      &pv);
     if (cp != STM_OK) {
-        fs_rollback_inode_free(iidx, dataset_id, child_ino);
+        fs_rollback_inode_free_tx(fs, &tx, iidx, dataset_id, child_ino);
         stm_inode_unpin(iidx, h_parent);
         fs_txn_unlock_global(fs, &tx);
         return cp;
@@ -5008,9 +7081,16 @@ stm_status stm_fs_init_dataset_root(stm_fs *fs, uint64_t dataset_id,
     }
 
     uint64_t new_ino = 0;
+    /* The root's alloc and its stamp. */
+    stm_status as = fs_claim_ns(fs, dataset_id, 2u, 0u);
+    if (as == STM_OK) as = fs_admit(fs);
+    if (as != STM_OK) {
+        stm_rwlock_unlock(&fs->global);
+        return as;
+    }
     /* Under fs->global EX, which no reclaim runs beside: no txn span. */
-    stm_status as = (stm_inode_alloc)(iidx, dataset_id, effective_mode,
-                                           uid, gid, &new_ino);
+    as = (stm_inode_alloc)(iidx, dataset_id, effective_mode,
+                           uid, gid, &new_ino);
     if (as != STM_OK) {
         stm_rwlock_unlock(&fs->global);
         return as;
@@ -5083,7 +7163,13 @@ stm_status stm_fs_create_anon(stm_fs *fs, uint64_t dataset_id,
         return ss;
     }
 
-    fs_txn_begin(fs, &tx);
+    /* The alloc, its stamp, and a failure's free. */
+    ss = fs_claim_ns(fs, dataset_id, 3u, 0u);
+    if (ss == STM_OK) ss = fs_txn_begin_claim(fs, &tx);
+    if (ss != STM_OK) {
+        fs_txn_unlock_global(fs, &tx);
+        return ss;
+    }
     uint64_t new_ino = 0;
     stm_status as = stm_inode_alloc_anon(iidx, dataset_id, effective_mode,
                                               uid, gid, &new_ino);
@@ -5097,7 +7183,7 @@ stm_status stm_fs_create_anon(stm_fs *fs, uint64_t dataset_id,
     stm_status cp = fs_txn_pin_fresh(fs, &tx, iidx, dataset_id, new_ino,
                                      &h_child, 0u, NULL, NULL, NULL);
     if (cp != STM_OK) {
-        (void)stm_inode_free(iidx, dataset_id, new_ino);
+        fs_rollback_inode_free_tx(fs, &tx, iidx, dataset_id, new_ino);
         fs_txn_unlock_global(fs, &tx);
         return cp;
     }
@@ -5221,7 +7307,20 @@ stm_status stm_fs_linkat_anon(stm_fs *fs, uint64_t dataset_id,
      * On a hypothetical post-materialize-rollback we'd need to undo
      * the dirent — but materialize is provably infallible here (no
      * gen / nlink / FREED race), so no rollback path needed. */
-    fs_txn_begin(fs, &tx);
+    /* The name, the materialize (or a failure's unlink of the name), the
+     * stamp, and the parent's stamp. */
+    stm_status cl = fs_claim_ns(fs, dataset_id,
+                                3u + fs_dirent_alloc_puts(fs, dataset_id,
+                                                          parent_ino, name,
+                                                          name_len),
+                                0u);
+    if (cl == STM_OK) cl = fs_txn_begin_claim(fs, &tx);
+    if (cl != STM_OK) {
+        stm_inode_unpin(iidx, h_parent);
+        stm_inode_unpin(iidx, h_child);
+        fs_txn_unlock_global(fs, &tx);
+        return cl;
+    }
     stm_status das = stm_dirent_alloc(didx, dataset_id, parent_ino,
                                           name, name_len,
                                           ino, child_gen, STM_DT_REG);
@@ -5272,7 +7371,8 @@ stm_status stm_fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
     /* PARALLEL-3 impl-2: single-inode op (just the orphan). SH + pin. */
     fs_txn tx = { false };
     stm_rwlock_rdlock(&fs->global);
-    FS_GUARD_WRITE(fs);
+    FS_GUARD_WRITE_NOGROW(fs);
+    fs_mark_if_shared(fs, dataset_id);
 
     stm_inode_index *iidx = stm_sync_inode_index(fs->sync);
     if (!iidx) {
@@ -5311,11 +7411,21 @@ stm_status stm_fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
      * always have nlink=0 when reachable via this entry point). The
      * records keyed by the ino go once it is freed, under its pin
      * (R128 P1-2); a free that fails keeps them with the orphan. */
-    fs_txn_begin(fs, &tx);
+    size_t e_claimed = 0;
+    stm_status cl = fs_claim_ns(fs, dataset_id, 1u, 0u);
+    if (cl == STM_OK)
+        cl = fs_claim_free_drops(fs, dataset_id, ino, &iv, &e_claimed);
+    if (cl == STM_OK) cl = fs_txn_begin_claim(fs, &tx);
+    if (cl != STM_OK) {
+        stm_inode_unpin(iidx, h);
+        fs_txn_unlock_global(fs, &tx);
+        return cl;
+    }
     stm_status fs_free = fs_free_injected_failure(fs);
     if (fs_free == STM_OK) fs_free = stm_inode_free(iidx, dataset_id, ino);
     if (fs_free == STM_OK)
-        (void)fs_freed_inode_cleanup_locked(fs, dataset_id, ino, &iv);
+        (void)fs_freed_inode_cleanup_locked(fs, dataset_id, ino, &iv,
+                                            e_claimed);
 
     /* CF-4 C: no eager reclaim. The cleanup dropped this inode's
      * extents to PENDING (free_gen=current_gen); they return to FREE
@@ -5377,7 +7487,8 @@ static stm_status fs_mkdir(stm_fs *fs, uint64_t dataset_id,
 static bool fs_freed_inode_cleanup_locked(stm_fs *fs,
                                           uint64_t dataset_id,
                                           uint64_t ino,
-                                          const struct stm_inode_value *cv)
+                                          const struct stm_inode_value *cv,
+                                          size_t e_claimed)
 {
     if (!cv) return false;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
@@ -5418,11 +7529,71 @@ static bool fs_freed_inode_cleanup_locked(stm_fs *fs,
     bool is_extent = (cv->si_data_kind == STM_DATA_EXTENT);
     if (is_reg && is_extent) {
         stm_dirty_buffer_drop_ino(fs->dirty_buffer, dataset_id, ino);
+        /* The op claimed the records as they stood before its span; a
+         * peer's drain may have landed more since, and none can land
+         * now (the drop waited out any drain under the buffer's lock). */
+        stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
+        size_t e = 0;
+        stm_status cs = eidx ? stm_extent_count_for_ino(eidx, dataset_id,
+                                                        ino, &e)
+                             : STM_EINVAL;
+        if (cs == STM_OK && e > e_claimed) {
+            fs_ext_claim x = { .ds = dataset_id, .ino = ino,
+                               .dels = e - e_claimed,
+                               .drops = e - e_claimed };
+            cs = fs_claim_ext(fs, x);
+            if (cs == STM_OK) cs = fs_admit_in_span(fs);
+        }
+        if (cs != STM_OK) {
+            fprintf(stderr,
+                    "STRATUM-FS: could not drop the extents of freed inode "
+                    "ds=%llu ino=%llu (status %d); a create that reuses it "
+                    "drops them first\n",
+                    (unsigned long long)dataset_id, (unsigned long long)ino,
+                    (int)cs);
+            return false;
+        }
         (void)stm_sync_truncate(fs->sync, dataset_id, ino, /*new_size=*/0u,
                                 NULL);
         return true;
     }
     return false;
+}
+
+/* Claim what freeing inode `ino` (its record `cv`) drops: its xattrs, a
+ * directory's dirent records, a regular file's extents as they stand
+ * (*out_e; the cleanup claims any a drain adds before it runs). Caller
+ * holds the inode's exclusive pin, which holds the first two still. */
+static stm_status fs_claim_free_drops(stm_fs *fs, uint64_t ds, uint64_t ino,
+                                      const struct stm_inode_value *cv,
+                                      size_t *out_e)
+{
+    *out_e = 0;
+    stm_xattr_index *xidx = stm_sync_xattr_index(fs->sync);
+    if (!xidx) return STM_EINVAL;
+    size_t nx = 0;
+    stm_status s = stm_xattr_records_for_ino(xidx, ds, ino, &nx);
+    uint32_t mode = stm_load_le32(cv->si_mode);
+    if (s == STM_OK && (mode & (uint32_t)S_IFMT) == (uint32_t)S_IFDIR) {
+        stm_dirent_index *didx = stm_sync_dirent_index(fs->sync);
+        size_t nd = 0;
+        s = didx ? stm_dirent_records_for_dir(didx, ds, ino, &nd)
+                 : STM_EINVAL;
+        nx = (size_t)fs_sat_add(nx, nd);
+    }
+    if (s == STM_OK && nx != 0u) s = fs_claim_ns(fs, ds, 0u, nx);
+    if (s == STM_OK && (mode & (uint32_t)S_IFMT) == (uint32_t)S_IFREG &&
+        cv->si_data_kind == STM_DATA_EXTENT) {
+        stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
+        size_t ne = 0;
+        s = eidx ? stm_extent_count_for_ino(eidx, ds, ino, &ne) : STM_EINVAL;
+        if (s == STM_OK && ne != 0u) {
+            fs_ext_claim x = { .ds = ds, .ino = ino, .dels = ne, .drops = ne };
+            s = fs_claim_ext(fs, x);
+            *out_e = ne;
+        }
+    }
+    return s;
 }
 
 /* R128 P1-1 + P1-2: post-free reclaim helper. Double-commit to step
@@ -5450,8 +7621,8 @@ static bool fs_freed_inode_cleanup_locked(stm_fs *fs,
  */
 static bool fs_post_inode_free_reclaim_locked(stm_fs *fs)
 {
-    if (stm_sync_commit(fs->sync) != STM_OK) return true;
-    if (stm_sync_commit(fs->sync) != STM_OK) return true;
+    if (fs_sync_commit(fs) != STM_OK) return true;
+    if (fs_sync_commit(fs) != STM_OK) return true;
     return false;
 }
 
@@ -5520,11 +7691,19 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs)
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (fs->reclaim_hook) fs->reclaim_hook(true, fs->reclaim_hook_arg);
 #endif
+    fs_drain_refused_here = false;
     stm_status predrain = stm_dirty_buffer_drain_all(fs->dirty_buffer,
                                                         fs_flush_drain_cb, fs);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     atomic_fetch_add_explicit(&fs->reclaim_drains, 1u, memory_order_relaxed);
 #endif
+    /* A drain the metadata area refused wrote nothing of its run: the fs
+     * is full, not torn; nothing commits and nothing is retried. */
+    if (predrain != STM_OK && fs_drain_refused_here) {
+        fs_drain_refused_here = false;
+        stm_rwlock_unlock(&fs->txn);
+        return false;
+    }
     if (predrain != STM_OK || fs_post_inode_free_reclaim_locked(fs)) {
         fs_mark_wedged_locked(fs);
         stm_rwlock_unlock(&fs->txn);
@@ -5556,7 +7735,8 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
 {
     fs_txn tx = { false };
     stm_rwlock_rdlock(&fs->global);
-    FS_GUARD_WRITE(fs);
+    FS_GUARD_WRITE_NOGROW(fs);
+    fs_mark_if_shared(fs, dataset_id);
 
     stm_inode_index  *iidx = stm_sync_inode_index(fs->sync);
     stm_dirent_index *didx = stm_sync_dirent_index(fs->sync);
@@ -5681,8 +7861,10 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
         stm_status ts = STM_OK;
         if (expect_dir && child_dtype != STM_DT_DIR) ts = STM_ENOTDIR;
         else if (!expect_dir && child_dtype == STM_DT_DIR) ts = STM_EISDIR;
+        /* Its tombstone and the parent's stamp. */
+        if (ts == STM_OK) ts = fs_claim_ns(fs, dataset_id, 2u, 0u);
+        if (ts == STM_OK) ts = fs_txn_begin_claim(fs, &tx);
         if (ts == STM_OK) {
-            fs_txn_begin(fs, &tx);
             ts = stm_dirent_unlink(didx, dataset_id, parent_ino, name,
                                    name_len);
             if (ts == STM_OK)
@@ -5724,7 +7906,19 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
         }
     }
 
-    fs_txn_begin(fs, &tx);
+    /* The tombstone, the decrement, the survivor's stamp (or the freed
+     * inode's drops) and the parent's stamp. */
+    size_t e_claimed = 0;
+    stm_status cl = fs_claim_ns(fs, dataset_id, FS_DELETE_MIN_PUTS, 0u);
+    if (cl == STM_OK && (child_is_dir || stm_load_le32(cv.si_nlink) <= 1u))
+        cl = fs_claim_free_drops(fs, dataset_id, child_ino, &cv, &e_claimed);
+    if (cl == STM_OK) cl = fs_txn_begin_claim(fs, &tx);
+    if (cl != STM_OK) {
+        stm_inode_unpin(iidx, h_parent);
+        stm_inode_unpin(iidx, h_child);
+        fs_txn_unlock_global(fs, &tx);
+        return cl;
+    }
     /* Unlink the dirent first so a concurrent lookup can no longer
      * resolve to the about-to-be-freed inode. Then decrement nlink;
      * cascade-free fires only on the last reference.
@@ -5760,13 +7954,22 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
      * decrement keeps the inode linked and every record, so the name
      * comes back: under the parent's pin the slot just tombstoned is
      * free to take it; a name that cannot come back leaves an orphan,
-     * which wedges as rename's rollback does. */
+     * which wedges as rename's rollback does. The name-back is admitted
+     * here, after the tombstone, not with the unlink: claimed up front,
+     * its FS_DIRENT_ALLOC_PUTS would ride on every unlink, past the
+     * minimal delete's reserve, so a full area could not be cut down. It
+     * runs only when the engine failed the decrement, and a refusal
+     * wedges as a failed name-back does, at the last good commit, where
+     * the name still stands. */
     bool freed = false;
     stm_status ius = fs_free_injected_failure(fs);
     if (ius == STM_OK)
         ius = stm_inode_unlink(iidx, dataset_id, child_ino, &freed);
     if (ius != STM_OK) {
         stm_status nb = fs_name_back_injected_failure(fs);
+        if (nb == STM_OK)
+            nb = fs_claim_ns(fs, dataset_id, FS_DIRENT_ALLOC_PUTS, 0u);
+        if (nb == STM_OK) nb = fs_admit_in_span(fs);
         if (nb == STM_OK)
             nb = stm_dirent_alloc(didx, dataset_id, parent_ino, name,
                                   name_len, child_ino, child_dgen,
@@ -5778,7 +7981,8 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
         return ius;
     }
     if (freed)
-        (void)fs_freed_inode_cleanup_locked(fs, dataset_id, child_ino, &cv);
+        (void)fs_freed_inode_cleanup_locked(fs, dataset_id, child_ino, &cv,
+                                            e_claimed);
 
     /* P8-POSIX-7a: unlink that decrements nlink without cascade-freeing
      * is a metadata change → ctime auto-stamps to "now" on the
@@ -6003,7 +8207,7 @@ static stm_status fs_chmod(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
      * "now" per POSIX. mtime + btime preserved. */
     fs_stamp_ctime_now(&v);
 
-    stm_status ss = stm_inode_set(iidx, dataset_id, ino, &v);
+    stm_status ss = fs_inode_set_claimed(fs, iidx, dataset_id, ino, &v);
     stm_inode_unpin(iidx, h);
     stm_rwlock_unlock(&fs->global);
     return ss;
@@ -6053,7 +8257,7 @@ static stm_status fs_chown(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
      * ctime. mtime + btime preserved. */
     if (changed) fs_stamp_ctime_now(&v);
 
-    stm_status ss = stm_inode_set(iidx, dataset_id, ino, &v);
+    stm_status ss = fs_inode_set_claimed(fs, iidx, dataset_id, ino, &v);
     stm_inode_unpin(iidx, h);
     stm_rwlock_unlock(&fs->global);
     return ss;
@@ -6123,7 +8327,7 @@ static stm_status fs_utimens(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     (void)ctime_sec; (void)ctime_nsec;
     v.si_ctime_sec = now_sec; v.si_ctime_nsec = now_nsec;
 
-    stm_status ss = stm_inode_set(iidx, dataset_id, ino, &v);
+    stm_status ss = fs_inode_set_claimed(fs, iidx, dataset_id, ino, &v);
     stm_inode_unpin(iidx, h);
     stm_rwlock_unlock(&fs->global);
     return ss;
@@ -6309,7 +8513,20 @@ stm_status stm_fs_link(stm_fs *fs, uint64_t dataset_id,
         return STM_EPERM;
     }
 
-    fs_txn_begin(fs, &tx);
+    /* The link, the name (or a failure's unlink), the stamp and the
+     * parent's stamp. */
+    stm_status cl = fs_claim_ns(fs, dataset_id,
+                                3u + fs_dirent_alloc_puts(fs, dataset_id,
+                                                          dst_parent_ino,
+                                                          dst_name, dst_name_len),
+                                0u);
+    if (cl == STM_OK) cl = fs_txn_begin_claim(fs, &tx);
+    if (cl != STM_OK) {
+        stm_inode_unpin(iidx, h_child);
+        stm_inode_unpin(iidx, h_dst_p);
+        fs_txn_unlock_global(fs, &tx);
+        return cl;
+    }
     /* Bump nlink first; rollback if dirent install fails. */
     stm_status ils = stm_inode_link(iidx, dataset_id, child_ino);
     if (ils != STM_OK) {
@@ -6478,7 +8695,19 @@ static stm_status fs_link_by_ino(stm_fs *fs, uint64_t dataset_id,
         return STM_EPERM;
     }
 
-    fs_txn_begin(fs, &tx);
+    /* As stm_fs_link's. */
+    stm_status cl = fs_claim_ns(fs, dataset_id,
+                                3u + fs_dirent_alloc_puts(fs, dataset_id,
+                                                          dst_parent_ino,
+                                                          dst_name, dst_name_len),
+                                0u);
+    if (cl == STM_OK) cl = fs_txn_begin_claim(fs, &tx);
+    if (cl != STM_OK) {
+        stm_inode_unpin(iidx, h_src);
+        stm_inode_unpin(iidx, h_dst_p);
+        fs_txn_unlock_global(fs, &tx);
+        return cl;
+    }
     /* Bump nlink first; rollback if dirent install fails (mirror
      * stm_fs_link's order so the same R74 P3-3 lock-posture argument
      * applies). */
@@ -6584,7 +8813,18 @@ static stm_status fs_symlink(stm_fs *fs, uint64_t dataset_id,
         return ps;
     }
 
-    fs_txn_begin(fs, &tx);
+    /* As a create's (fs_create_inode_and_link). */
+    stm_status cl = fs_claim_ns(fs, dataset_id,
+                                3u + fs_dirent_alloc_puts(fs, dataset_id,
+                                                          parent_ino, name,
+                                                          name_len),
+                                0u);
+    if (cl == STM_OK) cl = fs_txn_begin_claim(fs, &tx);
+    if (cl != STM_OK) {
+        stm_inode_unpin(iidx, h_parent);
+        fs_txn_unlock_global(fs, &tx);
+        return cl;
+    }
     /* Allocate inode with mode = S_IFLNK | 0777 (POSIX convention —
      * symlink permission bits unused by the kernel; the resolved
      * target's perms gate access). */
@@ -6603,7 +8843,7 @@ static stm_status fs_symlink(stm_fs *fs, uint64_t dataset_id,
                                      &h_child, parent_ino, gen, &h_parent,
                                      &pv);
     if (cp != STM_OK) {
-        fs_rollback_inode_free(iidx, dataset_id, child_ino);
+        fs_rollback_inode_free_tx(fs, &tx, iidx, dataset_id, child_ino);
         stm_inode_unpin(iidx, h_parent);
         fs_txn_unlock_global(fs, &tx);
         return cp;
@@ -6775,12 +9015,51 @@ static stm_status fs_readlink(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
  * this runs outside ours; the pin keeps this inode as it was. A flush that
  * failed left its range buffered for a later commit to report, and the reclaim
  * would repeat that drain and wedge the fs, so it does not run after one. */
-static void fs_truncate_make_room_locked(stm_fs *fs, fs_txn *tx)
+static stm_status fs_truncate_make_room_locked(stm_fs *fs, fs_txn *tx)
 {
     fs_txn_end(fs, tx);
     if (fs_flush_all_locked(fs) == STM_OK)
         (void)fs_reclaim_on_enospc_locked(fs);
-    fs_txn_begin(fs, tx);
+    return fs_txn_begin_claim(fs, tx);
+}
+
+/* Claim a truncate of inode `ino`'s extents to new_size (stm_sync_truncate):
+ * the record crossing it is promoted if it is a COLD one over the
+ * recordsize and rewritten up to it, and every record past it goes. */
+static stm_status fs_claim_truncate(stm_fs *fs, uint64_t ds, uint64_t ino,
+                                    uint64_t new_size)
+{
+    stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
+    if (!eidx) return STM_EINVAL;
+    size_t n = 0, reps = 0;
+    stm_status s = stm_extent_truncate_peek(eidx, ds, ino, new_size, &n,
+                                            &reps);
+    if (s != STM_OK) return s;
+    fs_ext_claim x = { .ds = ds, .ino = ino, .dels = n,
+                       .drops = fs_sat_add(n, 1u) };
+    if (new_size > 0u) {
+        stm_extent_record e;
+        s = stm_extent_lookup_at(eidx, ds, ino, new_size - 1u, &e);
+        if (s == STM_OK && e.off + e.len > new_size) {
+            /* Its rewrite is one call; the promote before it, a call per
+             * recordsize, puts pieces the truncate drops past it. */
+            const uint64_t REC = (uint64_t)STM_FS_RECORDSIZE_MAX;
+            uint64_t blocks = (e.len + 4095u) / 4096u;
+            uint64_t calls = 1u, all = blocks;
+            if (e.len > REC) {
+                calls += e.len / REC + (e.len % REC != 0u);
+                all = fs_sat_mul(blocks, 2u);
+                x.dels  = fs_sat_add(x.dels, blocks);
+                x.drops = fs_sat_add(x.drops, blocks);
+            }
+            if (calls > all) calls = all;
+            x.puts = x.pieces = calls;
+            x.frag = all - calls;
+        } else if (s != STM_OK && s != STM_ENOENT) {
+            return s;
+        }
+    }
+    return fs_claim_ext(fs, x);
 }
 
 static stm_status fs_truncate(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
@@ -6857,7 +9136,7 @@ static stm_status fs_truncate(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
          * metadata through the existing inode pin/set path (which also
          * advances cvers on an actual record change). */
         fs_stamp_mtime_ctime_now(&iv);
-        rs = stm_inode_set(iidx, dataset_id, ino, &iv);
+        rs = fs_inode_set_claimed(fs, iidx, dataset_id, ino, &iv);
         goto out;
     }
 
@@ -6883,8 +9162,17 @@ static stm_status fs_truncate(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     /* An extent change and the inode update that completes it are one step
      * for a commit (fs->txn): a peer's ENOSPC reclaim lands before or after
      * the pair, never between, so a crash never finds a shrunk file at its
-     * old size or an inline file with a stray extent. */
-    fs_txn_begin(fs, &tx);
+     * old size or an inline file with a stray extent. Claimed: the inode
+     * update, after an inline file's prefix block or an EXTENT file's
+     * cut. */
+    rs = fs_claim_ns(fs, dataset_id, 1u, 0u);
+    if (rs == STM_OK && kind == STM_DATA_INLINE &&
+        new_size > (uint64_t)STM_INODE_INLINE_MAX && iv.si_data_len > 0u)
+        rs = fs_claim_data(fs, dataset_id, ino, 0u, 4096u);
+    if (rs == STM_OK && kind == STM_DATA_EXTENT && new_size < cur_size)
+        rs = fs_claim_truncate(fs, dataset_id, ino, new_size);
+    if (rs == STM_OK) rs = fs_txn_begin_claim(fs, &tx);
+    if (rs != STM_OK) goto out;
     if (kind == STM_DATA_INLINE) {
         if (new_size <= (uint64_t)STM_INODE_INLINE_MAX) {
             /* Stays inline. Grow zero-fills; shrink truncates. */
@@ -6918,9 +9206,10 @@ static stm_status fs_truncate(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
             stm_status ws = stm_sync_write_extent(fs->sync, dataset_id, ino,
                                                   0u, prefix, block_size);
             if (ws == STM_ENOSPC) {
-                fs_truncate_make_room_locked(fs, &tx);
-                ws = stm_sync_write_extent(fs->sync, dataset_id, ino,
-                                           0u, prefix, block_size);
+                ws = fs_truncate_make_room_locked(fs, &tx);
+                if (ws == STM_OK)
+                    ws = stm_sync_write_extent(fs->sync, dataset_id, ino,
+                                               0u, prefix, block_size);
             }
             free(prefix);
             if (ws != STM_OK) { rs = ws; goto out; }
@@ -6944,9 +9233,10 @@ static stm_status fs_truncate(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
             stm_status ts = stm_sync_truncate(fs->sync, dataset_id, ino,
                                                  new_size, &cut);
             if (ts == STM_ENOSPC) {
-                fs_truncate_make_room_locked(fs, &tx);
-                ts = stm_sync_truncate(fs->sync, dataset_id, ino,
-                                       new_size, &cut);
+                ts = fs_truncate_make_room_locked(fs, &tx);
+                if (ts == STM_OK)
+                    ts = stm_sync_truncate(fs->sync, dataset_id, ino,
+                                           new_size, &cut);
             }
             if (ts != STM_OK) { rs = ts; goto out; }
             fs_step_gap(fs, dataset_id, ino);
@@ -7048,7 +9338,9 @@ stm_status stm_fs_add_seals(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
      * R76 P3-1 / R78 P3-1 lock-posture infallibility: only fields
      * touched are si_flags + ctime. */
     fs_stamp_ctime_now(&iv);
-    stm_status rs = stm_inode_set(iidx, dataset_id, ino, &iv);
+    stm_status rs = fs_claim_ns(fs, dataset_id, 1u, 0u);
+    if (rs == STM_OK) rs = fs_admit(fs);
+    if (rs == STM_OK) rs = stm_inode_set(iidx, dataset_id, ino, &iv);
     stm_rwlock_unlock(&fs->global);
     return rs;
 }
@@ -7334,6 +9626,20 @@ stm_status stm_fs_open_by_handle(stm_fs *fs,
 /* ========================================================================= */
 /* P8-POSIX-9: stm_fs_rename.                                                 */
 /* ========================================================================= */
+
+/* Admit a rollback's restore of dst's name and link, inside the rename's
+ * span, after the rename mutated. Claimed up front, its
+ * FS_DIRENT_ALLOC_PUTS would ride on every overwriting rename, refusing
+ * renames near a full area that fit, for a path that runs only when the
+ * engine fails a later step; the link back is paid by the stamps (and
+ * src's tombstone, when the install failed) the rollback never writes.
+ * Refused, the rename wedges as for a restore that failed, at the last
+ * good commit, where dst's name still stands. */
+static bool fs_rename_restore_claimed(stm_fs *fs, uint64_t dataset_id)
+{
+    return fs_claim_ns(fs, dataset_id, FS_DIRENT_ALLOC_PUTS, 0u) == STM_OK &&
+           fs_admit_in_span(fs) == STM_OK;
+}
 
 /* Gives an overwriting rename's dst back its name and, for a live dst,
  * the link the rename took, under the pins and fs->global SH; false when
@@ -7915,7 +10221,38 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
         }
     }
 
-    fs_txn_begin(fs, &tx);
+    /* An exchange: the swap and a revert, both inodes' stamps and both
+     * parents'. Otherwise: dst's tombstone and decrement (with its drops
+     * when that frees it), the install, src's tombstone and three
+     * stamps; a rollback that restores dst claims its own. */
+    struct stm_inode_value dcv = {0};
+    size_t dst_e_claimed = 0;
+    stm_status cl;
+    if (flags & STM_FS_RENAME_EXCHANGE) {
+        cl = fs_claim_ns(fs, dataset_id, 7u, 0u);
+    } else {
+        cl = fs_claim_ns(fs, dataset_id,
+                         6u + fs_dirent_alloc_puts(fs, dataset_id,
+                                                   dst_parent_ino, dst_name,
+                                                   dst_name_len),
+                         0u);
+        /* R128 P1-1: dst's value, read under its pin (pin_many above),
+         * for the cleanup that follows its free; a dst that cannot be
+         * read refuses before anything changes. */
+        if (cl == STM_OK && dst_exists && dst_live) {
+            cl = stm_inode_lookup(iidx, dataset_id, dst_ino, &dcv);
+            if (cl == STM_OK && (dst_type == STM_DT_DIR ||
+                                 stm_load_le32(dcv.si_nlink) <= 1u))
+                cl = fs_claim_free_drops(fs, dataset_id, dst_ino, &dcv,
+                                         &dst_e_claimed);
+        }
+    }
+    if (cl == STM_OK) cl = fs_txn_begin_claim(fs, &tx);
+    if (cl != STM_OK) {
+        FS_RENAME_UNPIN_ALL();
+        fs_txn_unlock_global(fs, &tx);
+        return cl;
+    }
     /* P8-POSIX-9b: RENAME_EXCHANGE — both src + dst MUST exist.
      * Atomically swap their (ino, gen, type) at the dirent layer
      * via stm_dirent_swap_two. NO inode is created or freed; nlink
@@ -8031,16 +10368,6 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
             return du;
         }
     } else if (dst_exists) {
-        /* R128 P1-1: dst's value, read under its pin (pin_many above),
-         * for the cleanup that follows its free; a dst that cannot be
-         * read refuses before anything changes. */
-        struct stm_inode_value dcv = {0};
-        stm_status dls = stm_inode_lookup(iidx, dataset_id, dst_ino, &dcv);
-        if (dls != STM_OK) {
-            FS_RENAME_UNPIN_ALL();
-            fs_txn_unlock_global(fs, &tx);
-            return dls;
-        }
         stm_status du = stm_dirent_unlink(didx, dataset_id, dst_parent_ino,
                                                 dst_name, dst_name_len);
         if (du != STM_OK) {
@@ -8074,7 +10401,7 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
          * its pin; the failed free above kept them, and a whole file. */
         if (dst_freed_unused)
             (void)fs_freed_inode_cleanup_locked(fs, dataset_id, dst_ino,
-                                                &dcv);
+                                                &dcv, dst_e_claimed);
     }
 
     /* Install dirent at dst pointing at src_ino. */
@@ -8085,10 +10412,12 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
                               src_ino, src_gen, src_type);
     if (as != STM_OK) {
         /* Roll the overwrite back: dst's name and the link it held. */
-        if (dst_exists) should_wedge = !fs_rename_restore_dst_locked(
-            iidx, didx, dataset_id, dst_parent_ino, dst_name,
-            dst_name_len, dst_ino, dst_gen, dst_type, dst_live,
-            dst_freed_unused);
+        if (dst_exists)
+            should_wedge = !fs_rename_restore_claimed(fs, dataset_id) ||
+                           !fs_rename_restore_dst_locked(
+                               iidx, didx, dataset_id, dst_parent_ino,
+                               dst_name, dst_name_len, dst_ino, dst_gen,
+                               dst_type, dst_live, dst_freed_unused);
         if (should_wedge) fs_mark_wedged_locked(fs);
         fs_rename_rollback_ends(fs);
         FS_RENAME_UNPIN_ALL();
@@ -8117,10 +10446,12 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
         stm_status r0 = stm_dirent_unlink(didx, dataset_id, dst_parent_ino,
                                                 dst_name, dst_name_len);
         if (r0 != STM_OK) should_wedge = true;
-        else if (dst_exists) should_wedge = !fs_rename_restore_dst_locked(
-            iidx, didx, dataset_id, dst_parent_ino, dst_name,
-            dst_name_len, dst_ino, dst_gen, dst_type, dst_live,
-            dst_freed_unused);
+        else if (dst_exists)
+            should_wedge = !fs_rename_restore_claimed(fs, dataset_id) ||
+                           !fs_rename_restore_dst_locked(
+                               iidx, didx, dataset_id, dst_parent_ino,
+                               dst_name, dst_name_len, dst_ino, dst_gen,
+                               dst_type, dst_live, dst_freed_unused);
         if (should_wedge) fs_mark_wedged_locked(fs);
         fs_rename_rollback_ends(fs);
         FS_RENAME_UNPIN_ALL();
@@ -8643,10 +10974,21 @@ static stm_status fs_setxattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     if (flags & STM_FS_XATTR_CREATE)  xa_flags |= STM_XATTR_FLAG_CREATE;
     if (flags & STM_FS_XATTR_REPLACE) xa_flags |= STM_XATTR_FLAG_REPLACE;
 
-    stm_status s = stm_xattr_set(xidx, dataset_id, ino,
-                                    name, name_len,
-                                    value, value_len, xa_flags,
-                                    out_replaced);
+    /* The record and the inode's stamp. */
+    size_t rec = STM_XATTR_RECORD_FIXED_BYTES + (size_t)name_len + value_len;
+    stm_btree_engine_claim xc = {
+        .puts      = 1u,
+        .put_bytes = stm_btree_engine_leaf_bytes(STM_XATTR_RECORD_KEY_BYTES,
+                                                 rec),
+        .spill     = stm_btree_engine_spill_blocks(STM_XATTR_RECORD_KEY_BYTES,
+                                                   rec),
+    };
+    stm_status s = fs_claim(fs, dataset_id, &xc);
+    if (s == STM_OK) s = fs_claim_ns(fs, dataset_id, 1u, 0u);
+    if (s == STM_OK) s = fs_admit(fs);
+    if (s == STM_OK)
+        s = stm_xattr_set(xidx, dataset_id, ino, name, name_len, value,
+                          value_len, xa_flags, out_replaced);
     /* P8-POSIX-7a: setxattr is a metadata change → ctime auto-stamps
      * to "now". Stamping is best-effort: if the lookup or set fails,
      * the xattr write already succeeded so we return STM_OK from the
@@ -9037,7 +11379,8 @@ stm_status stm_fs_removexattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     if (!fs_xattr_name_in_posix_namespace(name, name_len)) return STM_EINVAL;
 
     stm_rwlock_wrlock(&fs->global);
-    FS_GUARD_WRITE(fs);
+    FS_GUARD_WRITE_NOGROW(fs);
+    fs_mark_if_shared(fs, dataset_id);
 
     stm_status ps = fs_xattr_require_inode(fs, dataset_id, ino);
     if (ps != STM_OK) {
@@ -9050,7 +11393,11 @@ stm_status stm_fs_removexattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
         stm_rwlock_unlock(&fs->global);
         return STM_EINVAL;
     }
-    stm_status s = stm_xattr_remove(xidx, dataset_id, ino, name, name_len);
+    /* Its tombstone and the inode's stamp. */
+    stm_status s = fs_claim_ns(fs, dataset_id, 2u, 0u);
+    if (s == STM_OK) s = fs_admit(fs);
+    if (s == STM_OK)
+        s = stm_xattr_remove(xidx, dataset_id, ino, name, name_len);
     /* P8-POSIX-7a: removexattr is a metadata change → ctime auto-stamps
      * to "now". Best-effort, same shape as setxattr's stamp above. */
     if (s == STM_OK) {
@@ -9182,10 +11529,25 @@ static stm_status fs_reflink_locked(stm_fs *fs,
     /* The shared extents and dst's inode update are one step for a commit
      * (fs->txn), so a crash never finds dst's extents under an inode that
      * does not know them. */
+    /* A record in dst per src record (or a rollback dropping each), and
+     * dst's inode update. */
     fs_txn tx = { false };
-    fs_txn_begin(fs, &tx);
+    stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
+    size_t n_src = 0;
+    stm_status s = eidx ? stm_extent_count_for_ino(eidx, src_dataset_id,
+                                                   src_ino, &n_src)
+                        : STM_EINVAL;
+    if (s == STM_OK) {
+        fs_ext_claim x = { .ds = dst_dataset_id, .ino = dst_ino,
+                           .puts = n_src, .pieces = n_src,
+                           .dels = n_src, .drops = n_src };
+        s = fs_claim_ext(fs, x);
+    }
+    if (s == STM_OK) s = fs_claim_ns(fs, dst_dataset_id, 1u, 0u);
+    if (s == STM_OK) s = fs_txn_begin_claim(fs, &tx);
+    if (s != STM_OK) return s;
     bool linked = false;
-    stm_status s = stm_sync_reflink(fs->sync,
+    s = stm_sync_reflink(fs->sync,
                                        src_dataset_id, src_ino,
                                        dst_dataset_id, dst_ino, &linked);
     if (s != STM_OK) {
@@ -9446,6 +11808,75 @@ stm_status stm_fs_copy_file_range(stm_fs *fs,
     return STM_OK;
 }
 
+/* A migrate's admissions are asked under s->lock, inside the caller's
+ * span or under fs->global EX, so no commit can come between one and its
+ * records; a refusal stops the migrate where it is. */
+typedef struct {
+    stm_fs  *fs;
+    uint64_t ds, ino;
+    bool     fresh;     /* a commit came since the last refusal */
+    bool     refused;
+    uint64_t steps;     /* per-extent steps admitted */
+} fs_migrate_gate_ctx;
+
+/* A hot record's migrate replaces it by its chunks, each a cold record
+ * and a CAS piece, and drops its replicas. The whole inode cut as one run
+ * shares chunks across its records, which the per-extent path cannot: a
+ * refused whole moves to that path only when it was refused just after a
+ * commit, and otherwise ends the migrate, to commit and ask again. */
+static stm_status fs_migrate_gate(void *arg, const stm_extent_record *recs,
+                                  size_t n, uint64_t chunks)
+{
+    fs_migrate_gate_ctx *g = arg;
+    stm_fs *fs = g->fs;
+    (void)recs;
+    fs_ext_claim x = { .ds = g->ds, .ino = g->ino, .puts = chunks,
+                       .pieces = chunks, .dels = n, .drops = n };
+    stm_status s = fs_claim_ext(fs, x);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (s == STM_OK && fs->refuse_migrate_asks != 0u) {
+        fs->refuse_migrate_asks--;
+        s = STM_ENOSPC;
+    } else
+#endif
+    if (s == STM_OK) s = fs_admit_try(fs);
+    if (s == STM_ENOSPC) {
+        /* What was refused was never admitted. */
+        fs_claim_restart(fs);
+        if (n > 1u && g->fresh) return STM_ENOTSUPPORTED;
+        g->refused = true;
+    } else if (s == STM_OK && n == 1u) {
+        g->steps++;
+    }
+    return s;
+}
+
+/* The sync migrate, admitted step by step: a refused step, or a whole
+ * refused before any commit made room, ends the span, commits once and
+ * resumes at the first hot extent left; a commit that buys no step
+ * answers STM_ENOSPC. Caller holds fs->global (SH with the
+ * inode's pin, spanned, or EX) and no span. */
+static stm_status fs_migrate_admitted(stm_fs *fs, uint64_t ds, uint64_t ino,
+                                      bool spanned)
+{
+    bool fresh = false;
+    for (;;) {
+        fs_migrate_gate_ctx g = { .fs = fs, .ds = ds, .ino = ino,
+                                  .fresh = fresh };
+        fs_txn tx = {0};
+        fs_claim_restart(fs);
+        if (spanned) fs_txn_begin(fs, &tx);
+        stm_status s = stm_sync_migrate_to_cold_gated(fs->sync, ds, ino,
+                                                      fs_migrate_gate, &g);
+        if (spanned) fs_txn_end(fs, &tx);
+        if (!g.refused) return s;
+        if (fresh && g.steps == 0u) return STM_ENOSPC;
+        s = fs_pressure_commit_locked(fs);
+        if (s != STM_OK) return s;
+        fresh = true;
+    }
+}
+
 /* P7-CAS-2: stm_fs_migrate_to_cold. Holds fs->lock across the inner
  * sync_migrate_to_cold so a concurrent observer never sees a partial
  * (some-hot-some-cold) state for the file. Errors propagate from
@@ -9473,12 +11904,12 @@ stm_status stm_fs_migrate_to_cold(stm_fs *fs,
              * extent layer before migrate-to-cold iterates extent_idx. */
             stm_status fr = fs_flush_ino_locked(fs, dataset_id, ino);
             stm_status s = (fr == STM_OK)
-                ? stm_sync_migrate_to_cold(fs->sync, dataset_id, ino)
+                ? fs_migrate_admitted(fs, dataset_id, ino, true)
                 : fr;
             /* CF-4 C: the cold-tier reserve may recover from deferred
              * PENDING. */
             if (s == STM_ENOSPC && fs_reclaim_on_enospc_locked(fs))
-                s = stm_sync_migrate_to_cold(fs->sync, dataset_id, ino);
+                s = fs_migrate_admitted(fs, dataset_id, ino, true);
             stm_inode_unpin(iidx, h);
             stm_rwlock_unlock(&fs->global);
             return s;
@@ -9497,9 +11928,9 @@ stm_status stm_fs_migrate_to_cold(stm_fs *fs,
         stm_rwlock_unlock(&fs->global);
         return fr;
     }
-    stm_status s = stm_sync_migrate_to_cold(fs->sync, dataset_id, ino);
+    stm_status s = fs_migrate_admitted(fs, dataset_id, ino, false);
     if (s == STM_ENOSPC && fs_reclaim_on_enospc_locked(fs))  /* CF-4 C */
-        s = stm_sync_migrate_to_cold(fs->sync, dataset_id, ino);
+        s = fs_migrate_admitted(fs, dataset_id, ino, false);
     stm_rwlock_unlock(&fs->global);
     return s;
 }
@@ -9784,11 +12215,49 @@ stm_status stm_fs_migrate_policy_pass_all(
  * one extent, not the file -- the txn lock's gate holds the next span back
  * while the reclaim is queued (stm_rwlock prefers writers on every C
  * library). */
-static void fs_promote_yield(void *arg)
+/* How a promote admits each COLD extent's pieces (fs_promote_gate). */
+enum {
+    FS_PROMOTE_YIELD,   /* a span per extent, a commit let in between */
+    FS_PROMOTE_EX,      /* under fs->global EX */
+    FS_PROMOTE_SPAN,    /* inside the caller's one span */
+};
+
+typedef struct {
+    stm_fs  *fs;
+    uint64_t ds, ino;
+    int      mode;
+    bool     held;
+} fs_promote_gate_ctx;
+
+/* An extent's promote writes its bytes back as HOT parts, one a
+ * recordsize (promote_reserve_locked), each a piece or more, a block or
+ * more each, each further one a whole free run; and drops its cold
+ * chunk's reference. */
+static stm_status fs_promote_gate(void *arg, const stm_extent_record *r)
 {
-    stm_fs *fs = arg;
-    fs_txn_rd_end(fs);
-    fs_txn_rd(fs);
+    fs_promote_gate_ctx *g = arg;
+    stm_fs *fs = g->fs;
+    const uint64_t REC = (uint64_t)STM_FS_RECORDSIZE_MAX;
+    uint64_t blocks = (r->len + 4095u) / 4096u;
+    uint64_t calls = r->len / REC + (r->len % REC != 0u);
+    if (calls > blocks) calls = blocks;
+    fs_ext_claim x = { .ds = g->ds, .ino = g->ino, .puts = calls,
+                       .frag = blocks - calls, .pieces = calls,
+                       .drops = 1u };
+    if (g->mode != FS_PROMOTE_SPAN) {
+        if (g->held) {
+            fs_txn_rd_end(fs);
+            g->held = false;
+        }
+        fs_claim_restart(fs);
+    }
+    stm_status s = fs_claim_ext(fs, x);
+    if (s != STM_OK) return s;
+    if (g->mode == FS_PROMOTE_EX) return fs_admit(fs);
+    if (g->mode == FS_PROMOTE_SPAN) return fs_admit_in_span(fs);
+    s = fs_txn_rd_claim(fs);
+    if (s == STM_OK) g->held = true;
+    return s;
 }
 
 /* The sync promote under a txn span, one per extent. An extent's promote
@@ -9799,10 +12268,11 @@ static void fs_promote_yield(void *arg)
  * before any reclaim this thread runs. */
 static stm_status fs_promote_spanned(stm_fs *fs, uint64_t ds, uint64_t ino)
 {
-    fs_txn_rd(fs);
+    fs_promote_gate_ctx g = { .fs = fs, .ds = ds, .ino = ino,
+                              .mode = FS_PROMOTE_YIELD };
     stm_status rc = stm_sync_promote_to_hot_yielding(fs->sync, ds, ino,
-                                                     fs_promote_yield, fs);
-    fs_txn_rd_end(fs);
+                                                     fs_promote_gate, &g);
+    if (g.held) fs_txn_rd_end(fs);
     return rc;
 }
 
@@ -9858,9 +12328,13 @@ stm_status stm_fs_promote_to_hot(stm_fs *fs,
         stm_rwlock_unlock(&fs->global);
         return fr;
     }
-    stm_status rc = stm_sync_promote_to_hot(fs->sync, dataset_id, ino);
+    fs_promote_gate_ctx g = { .fs = fs, .ds = dataset_id, .ino = ino,
+                              .mode = FS_PROMOTE_EX };
+    stm_status rc = stm_sync_promote_to_hot_yielding(fs->sync, dataset_id,
+                                                     ino, fs_promote_gate, &g);
     if (rc == STM_ENOSPC && fs_reclaim_on_enospc_locked(fs))  /* CF-4 C */
-        rc = stm_sync_promote_to_hot(fs->sync, dataset_id, ino);
+        rc = stm_sync_promote_to_hot_yielding(fs->sync, dataset_id, ino,
+                                              fs_promote_gate, &g);
     stm_rwlock_unlock(&fs->global);
     return rc;
 }
@@ -9923,9 +12397,12 @@ static stm_status fs_promote_ino_bounded(stm_fs *fs, uint64_t ds, uint64_t ino,
         rc = stm_dirty_buffer_drain_ino(fs->dirty_buffer, ds, ino,
                                         fs_flush_drain_cb, fs);
         if (rc == STM_OK) {
+            fs_promote_gate_ctx g = { .fs = fs, .ds = ds, .ino = ino,
+                                      .mode = FS_PROMOTE_SPAN };
             fs_txn_rd(fs);                      /* as fs_promote_spanned */
             rc = stm_sync_promote_to_hot_bounded(fs->sync, ds, ino, from,
-                                                 step, &ps);
+                                                 step, fs_promote_gate, &g,
+                                                 &ps);
             fs_txn_rd_end(fs);
         }
         stm_inode_unpin(iidx, h);
@@ -10360,6 +12837,8 @@ stm_status stm_fs_create_dataset(stm_fs *fs, uint64_t parent_id,
         if (janus) stm_janus_client_disconnect(janus);
         return STM_EROFS;
     }
+    fs_claim_begin(fs);
+    fs_mark_growing(fs);
 
     stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
     if (!didx) {
@@ -10379,6 +12858,7 @@ stm_status stm_fs_create_dataset(stm_fs *fs, uint64_t parent_id,
     stm_status s = stm_sync_dataset_key_user_sealed(fs->sync, parent_id,
                                                     &parent_sealed);
     if (s == STM_OK && parent_sealed) s = STM_ENOTSUPPORTED;
+    if (s == STM_OK) s = fs_admit_store_ex(fs, 1u, 0u);
     if (s != STM_OK) {
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
@@ -10389,6 +12869,14 @@ stm_status stm_fs_create_dataset(stm_fs *fs, uint64_t parent_id,
     uint64_t new_id = 0;
     s = stm_dataset_create_child(didx, parent_id, name, &new_id);
     if (s != STM_OK) {
+        stm_rwlock_unlock(&fs->global);
+        stm_hybrid_keys_wipe(&wk);
+        if (janus) stm_janus_client_disconnect(janus);
+        return s;
+    }
+    s = fs_admit_enter_new(fs, new_id);
+    if (s != STM_OK) {
+        (void)stm_dataset_destroy(didx, new_id);
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
         if (janus) stm_janus_client_disconnect(janus);
@@ -10484,8 +12972,16 @@ stm_status stm_fs_create_dataset_corvus(stm_fs *fs, uint64_t parent_id,
     }
 
     uint64_t new_id = 0;
-    stm_status s = stm_dataset_create_child(didx, parent_id, name, &new_id);
+    stm_status s = fs_admit_store_ex(fs, 1u, 0u);
+    if (s == STM_OK)
+        s = stm_dataset_create_child(didx, parent_id, name, &new_id);
     if (s != STM_OK) {
+        stm_rwlock_unlock(&fs->global);
+        return s;
+    }
+    s = fs_admit_enter_new(fs, new_id);
+    if (s != STM_OK) {
+        (void)stm_dataset_destroy(didx, new_id);
         stm_rwlock_unlock(&fs->global);
         return s;
     }
@@ -10618,6 +13114,8 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
         if (janus) stm_janus_client_disconnect(janus);
         return STM_EROFS;
     }
+    fs_claim_begin(fs);
+    fs_mark_growing(fs);
 
     stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
     stm_snapshot_index *sidx = stm_sync_snapshot_index(fs->sync);
@@ -10658,6 +13156,7 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
         s = stm_sync_dataset_key_user_sealed(fs->sync, parent_id,
                                              &parent_sealed);
     if (s == STM_OK && parent_sealed) s = STM_ENOTSUPPORTED;
+    if (s == STM_OK) s = fs_admit_store_ex(fs, 1u, 1u);
     if (s != STM_OK) {
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
@@ -10711,6 +13210,7 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
                                              origin.tree_root_paddr,
                                              origin.root_gen,
                                              origin.root_csum);
+    if (s == STM_OK) s = fs_admit_enter_new(fs, new_id);
     if (s != STM_OK) {
         (void)stm_snapshot_release(sidx, origin_snap_id);
         (void)stm_dataset_destroy(didx, new_id);
@@ -10786,7 +13286,9 @@ stm_status stm_fs_set_dataset_property(stm_fs *fs, uint64_t dataset_id,
         return STM_ECORRUPT;
     }
 
-    stm_status s = stm_dataset_set_property(didx, dataset_id, prop, value);
+    stm_status s = fs_admit_store_ex(fs, 1u, 0u);
+    if (s == STM_OK)
+        s = stm_dataset_set_property(didx, dataset_id, prop, value);
     stm_rwlock_unlock(&fs->global);
     return s;
 }
@@ -11065,7 +13567,8 @@ stm_status stm_fs_create_snapshot(stm_fs *fs, uint64_t dataset_id,
      * wedge the fs in place, before the unlock — mirroring
      * stm_fs_commit. */
     {
-        stm_status cr = stm_sync_commit(fs->sync);
+        /* The snapshot's record below joins the next commit. */
+        stm_status cr = fs_sync_commit(fs);
         if (cr != STM_OK) {
             fs_mark_wedged_locked(fs);
             stm_rwlock_unlock(&fs->global);
@@ -11099,11 +13602,13 @@ stm_status stm_fs_create_snapshot(stm_fs *fs, uint64_t dataset_id,
      * the triple opaquely; stm_btree_engine_open validates it at
      * the consuming chunks (9.7-impl-4 rollback / 9.7-impl-5
      * readable .snaps). */
-    stm_status s = stm_snapshot_create(sidx, dataset_id, nbuf,
-                                          de.di_tree_root,
-                                          de.di_root_gen,
-                                          de.di_root_csum,
-                                          cur_gen, out_id);
+    stm_status s = fs_admit_store_ex(fs, 0u, 1u);
+    if (s == STM_OK)
+        s = stm_snapshot_create(sidx, dataset_id, nbuf,
+                                de.di_tree_root,
+                                de.di_root_gen,
+                                de.di_root_csum,
+                                cur_gen, out_id);
     stm_rwlock_unlock(&fs->global);
     return s;
 }
@@ -11128,7 +13633,7 @@ stm_status stm_fs_delete_snapshot(stm_fs *fs, uint64_t snapshot_id,
     if (snapshot_id == 0) return STM_EINVAL;
 
     stm_rwlock_wrlock(&fs->global);
-    FS_GUARD_WRITE(fs);
+    FS_GUARD_WRITE_NOGROW(fs);
 
     stm_snapshot_index *sidx = stm_sync_snapshot_index(fs->sync);
     if (!sidx) {
@@ -11274,7 +13779,7 @@ stm_status stm_fs_release_snapshot(stm_fs *fs, uint64_t snapshot_id)
     if (snapshot_id == 0) return STM_EINVAL;
 
     stm_rwlock_wrlock(&fs->global);
-    FS_GUARD_WRITE(fs);
+    FS_GUARD_WRITE_NOGROW(fs);
 
     stm_snapshot_index *sidx = stm_sync_snapshot_index(fs->sync);
     if (!sidx) {
@@ -11377,7 +13882,7 @@ stm_status stm_fs_evict_dek(stm_fs *fs, uint64_t dataset_id)
 {
     if (!fs) return STM_EINVAL;
     stm_rwlock_wrlock(&fs->global);
-    FS_GUARD_WRITE(fs);
+    FS_GUARD_WRITE_NOGROW(fs);
     /* D7-R4: encrypt this dataset's buffered writes while its key is still
      * installed. Otherwise logout strands a dirty range and every subsequent
      * whole-pool fsync fails ELOCKED, including unrelated Corvus persistence.
@@ -12698,7 +15203,8 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * crash-equivalent, wedge. A refusal below leaves only this: what was written
      * is durable, as if the caller had committed. */
     {
-        stm_status cr = stm_sync_commit(fs->sync);
+        /* The swap and the drops below join the second commit. */
+        stm_status cr = fs_sync_commit(fs);
         if (cr != STM_OK) {
             free(view_data.v);
             free(newer_ids);
@@ -12959,7 +15465,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * phase abort dropped the in-memory trees) — wedge the fs, in place
      * before the unlock. */
     {
-        stm_status cr = stm_sync_commit(fs->sync);
+        stm_status cr = fs_sync_commit(fs);
         if (cr != STM_OK) {
             fs_mark_wedged_locked(fs);
             stm_rwlock_unlock(&fs->global);
@@ -13200,8 +15706,28 @@ static stm_status fs_fallocate(stm_fs *fs,
     /* A range op's extent change and its inode update are one step for a
      * commit (fs->txn), so a peer's ENOSPC reclaim lands before or after
      * the pair, never between: an insert's shifted tail never sits past
-     * an un-grown size. */
-    fs_txn_begin(fs, &tx);
+     * an un-grown size. Claimed: the inode update, after a punch's drops
+     * (records wholly in the range, on the grid) or a shift's move of
+     * every record past its cut (a delete and an insert each, an undo
+     * within them). */
+    s = fs_claim_ns(fs, dataset_id, 1u, 0u);
+    if (s == STM_OK && (punch || zero_r)) {
+        uint64_t d = len / FS_FALLOC_BLOCK + 2u;
+        fs_ext_claim x = { .ds = dataset_id, .ino = ino,
+                           .dels = d, .drops = d };
+        s = fs_claim_ext(fs, x);
+    } else if (s == STM_OK && (collapse || insert)) {
+        size_t k = 0, reps = 0;
+        s = stm_extent_truncate_peek(eidx, dataset_id, ino,
+                                     collapse ? off + len : off, &k, &reps);
+        if (s == STM_OK) {
+            fs_ext_claim x = { .ds = dataset_id, .ino = ino,
+                               .puts = k, .dels = k };
+            s = fs_claim_ext(fs, x);
+        }
+    }
+    if (s == STM_OK && !unshare) s = fs_txn_begin_claim(fs, &tx);
+    if (s != STM_OK) goto falloc_out;
     if (punch) {
         /* PUNCH_HOLE | KEEP_SIZE: route through stm_sync_punch_range
          * which (R89 P0-4 fix) properly drops paddrs through the

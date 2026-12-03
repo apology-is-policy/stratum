@@ -1113,6 +1113,20 @@ stm_status stm_dataset_index_commit_engines_flush(stm_dataset_index *idx,
 STM_MUST_USE
 stm_status stm_dataset_index_commit_engines_finalize(stm_dataset_index *idx);
 
+/* The bytes the next serialization of the dataset store takes (an entry
+ * costs its btnode header, key and value), and the most one entry can. */
+STM_MUST_USE
+stm_status stm_dataset_index_store_bytes(stm_dataset_index *idx,
+                                         uint64_t *out_bytes,
+                                         uint64_t *out_entry_max);
+
+/* The ids of the present datasets, up to `cap`; *out_n is how many
+ * there are (STM_ERANGE when more than `cap`). */
+STM_MUST_USE
+stm_status stm_dataset_index_present_engines(stm_dataset_index *idx,
+                                             uint64_t *ids, size_t cap,
+                                             size_t *out_n);
+
 /*
  * ABORT every previously-flushed engine. Each pending engine commits
  * an abort (deferred-frees the freshly-written paddrs + drops the

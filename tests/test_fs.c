@@ -542,7 +542,7 @@ STM_TEST(fs_io_write_grows_past_recordsize) {
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     STM_ASSERT(iidx != NULL);
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u,
                                      0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, /*ds=*/1, dir,
@@ -625,7 +625,7 @@ STM_TEST(fs_be_port_shared_engine_uncommitted_roundtrip) {
      * create_file latches the shared engine via the inode + dirent
      * _concurrent inserts. */
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u,
                                      0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, /*ds=*/1, dir,
@@ -694,9 +694,8 @@ STM_TEST(dcache_hit_serves_same_plaintext) {
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
 
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"d", 1,
                                         0644u, 0, 0, &fino));
@@ -794,9 +793,8 @@ STM_TEST(dcache_cow_overwrite_serves_new_plaintext) {
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
 
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"d", 1,
                                         0644u, 0, 0, &fino));
@@ -873,9 +871,8 @@ STM_TEST(fs_cop_fresh_overcommit_refused) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
 
     stm_alloc_stats st;
     STM_ASSERT_OK(stm_fs_alloc_stats_get(fs, 0, &st));
@@ -938,9 +935,8 @@ STM_TEST(fs_reclaim_commit_drains_transitioned_inode) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
 
     static uint8_t mb[1024u * 1024u];
     memset(mb, 0xC3, sizeof mb);
@@ -1016,9 +1012,8 @@ STM_TEST(fs_io_interior_rewrite_preserves_remainder) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"o", 1,
                                         0644u, 0, 0, &fino));
@@ -1074,9 +1069,8 @@ STM_TEST(fs_io_drift_writes_cross_recordsize) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"d", 1,
                                         0644u, 0, 0, &fino));
@@ -1119,9 +1113,8 @@ STM_TEST(fs_io_two_extents_in_slot_rewrite_spans_both) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"t", 1,
                                         0644u, 0, 0, &fino));
@@ -1175,9 +1168,8 @@ STM_TEST(fs_io_legacy_crossslot_extent_subwrite_preserves_tail) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"L", 1,
                                         0644u, 0, 0, &fino));
@@ -1199,6 +1191,8 @@ STM_TEST(fs_io_legacy_crossslot_extent_subwrite_preserves_tail) {
     STM_ASSERT(planted != NULL);
     for (uint64_t i = 0; i < 4u * MiB; i++)
         planted[i] = (uint8_t)((6u * MiB + i) & 0xFF);
+    raw_claim(fs, 1, 2, 0);
+    raw_claim_stores(fs, 2, 0, 0);
     STM_ASSERT_OK(stm_sync_write_extent(stm_fs_sync(fs), 1, fino,
                                           6u * MiB, planted, (size_t)(4u * MiB)));
     free(planted);
@@ -1263,9 +1257,8 @@ STM_TEST(fs_io_multipiece_split_pullback_no_bisect) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"M", 1,
                                         0644u, 0, 0, &fino));
@@ -1288,6 +1281,8 @@ STM_TEST(fs_io_multipiece_split_pullback_no_bisect) {
         STM_ASSERT(buf != NULL);
         for (uint64_t i = 0; i < plant[p].len; i++)
             buf[i] = (uint8_t)((plant[p].off + i) & 0xFF);
+        raw_claim(fs, 1, 2, 0);
+        raw_claim_stores(fs, 2, 0, 0);
         STM_ASSERT_OK(stm_sync_write_extent(stm_fs_sync(fs), 1, fino,
                                               plant[p].off, buf,
                                               (size_t)plant[p].len));
@@ -1349,9 +1344,8 @@ STM_TEST(fs_io_buffered_read_spans_two_extents) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"b", 1,
                                         0644u, 0, 0, &fino));
@@ -1399,9 +1393,8 @@ STM_TEST(fs_io_buffered_read_interior_hole) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"h", 1,
                                         0644u, 0, 0, &fino));
@@ -1448,9 +1441,8 @@ STM_TEST(fs_io_buffered_read_offset_in_hole) {
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"o", 1,
                                         0644u, 0, 0, &fino));
@@ -1521,7 +1513,7 @@ STM_TEST(fs_io_transient_write_eio_flush_recovers) {
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     STM_ASSERT(iidx != NULL);
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u,
                                      0, 0, &dir));
     uint64_t fino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, /*ds=*/1, dir,
@@ -1701,7 +1693,7 @@ STM_TEST(fs_rollback_reseeds_inode_alloc_gate) {
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     STM_ASSERT(iidx != NULL);
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u,
                                      0, 0, &dir));
 
     uint64_t i1 = 0, i2 = 0, i3 = 0;
@@ -1806,7 +1798,7 @@ STM_TEST(fs_rollback_reverts_dirent_and_inode) {
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     STM_ASSERT(iidx != NULL);
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u,
                                      0, 0, &dir));
 
     /* File A — frozen by the snapshot. */
@@ -1906,7 +1898,7 @@ STM_TEST(fs_rollback_reclaims_diverged_nodes) {
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     STM_ASSERT(iidx != NULL);
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u,
                                      0, 0, &dir));
 
     uint8_t a[4096], b[4096], out[4096];
@@ -2006,7 +1998,7 @@ STM_TEST(fs_rollback_reclaims_diverged_data_extents) {
     stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     STM_ASSERT(iidx != NULL);
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u,
                                      0, 0, &dir));
 
     uint8_t a[4096], b[4096], fdata[4096], out[4096];
@@ -2213,6 +2205,7 @@ STM_TEST(fs_io_cow_with_snapshot_routes_to_dead_list) {
 
     uint64_t snap_id = 0;
     STM_ASSERT_OK(stm_fs_commit(fs));
+    raw_claim_stores(fs, 0, 0, 1);
     STM_ASSERT_OK(stm_snapshot_create(snap, /*ds=*/1, "snap_a",
                                           /*tree_root_paddr=*/0xCAFE,
                                           0, NULL,
@@ -2643,7 +2636,7 @@ STM_TEST(fs_truncate_inside_extent_shrinks_prefix) {
 
     stm_sync *s = stm_fs_sync_for_test(fs);
     STM_ASSERT_TRUE(s != NULL);
-    STM_ASSERT_OK(stm_sync_truncate(s, 1, 1, 4096, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 1, 4096, NULL));
 
     /* Read [0, 4 KiB) — kept prefix. */
     uint8_t out[4096] = {0};
@@ -2677,8 +2670,7 @@ STM_TEST(fs_truncate_at_extent_boundary_is_noop_for_extent) {
     memset(plain, 0xC3, sizeof plain);
     STM_ASSERT_OK(stm_fs_write(fs, 1, 1, 0, plain, sizeof plain));
 
-    stm_sync *s = stm_fs_sync_for_test(fs);
-    STM_ASSERT_OK(stm_sync_truncate(s, 1, 1, 4096, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 1, 4096, NULL));
 
     uint8_t out[4096] = {0};
     size_t got = 0;
@@ -2707,8 +2699,7 @@ STM_TEST(fs_truncate_to_zero_drops_all_extents) {
     memset(plain, 0x33, sizeof plain);
     STM_ASSERT_OK(stm_fs_write(fs, 1, 1, 8192, plain, sizeof plain));
 
-    stm_sync *s = stm_fs_sync_for_test(fs);
-    STM_ASSERT_OK(stm_sync_truncate(s, 1, 1, 0, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 1, 0, NULL));
 
     uint8_t out[4096];
     memset(out, 0xFF, sizeof out);
@@ -2742,8 +2733,7 @@ STM_TEST(fs_truncate_past_eof_is_noop) {
     memset(plain, 0x77, sizeof plain);
     STM_ASSERT_OK(stm_fs_write(fs, 1, 1, 0, plain, sizeof plain));
 
-    stm_sync *s = stm_fs_sync_for_test(fs);
-    STM_ASSERT_OK(stm_sync_truncate(s, 1, 1, 16u * 1024u, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 1, 16u * 1024u, NULL));
 
     uint8_t out[4096] = {0};
     size_t got = 0;
@@ -2779,6 +2769,7 @@ STM_TEST(fs_truncate_with_snapshot_routes_old_paddrs_to_dead_list) {
 
     uint64_t snap_id = 0;
     STM_ASSERT_OK(stm_fs_commit(fs));
+    raw_claim_stores(fs, 0, 0, 1);
     STM_ASSERT_OK(stm_snapshot_create(snap, /*ds=*/1, "snap_pre_truncate",
                                           /*tree_root_paddr=*/0xCAFE,
                                           0, NULL,
@@ -2790,7 +2781,7 @@ STM_TEST(fs_truncate_with_snapshot_routes_old_paddrs_to_dead_list) {
     STM_ASSERT_OK(stm_snapshot_dead_list_count(snap, snap_id, &pre));
     STM_ASSERT_EQ(pre, (size_t)0);
 
-    STM_ASSERT_OK(stm_sync_truncate(s, 1, 1, 4096, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 1, 4096, NULL));
 
     /* Post-truncate: the original 8 KiB extent's paddrs are in the
      * snap's dead-list. The shrunk prefix wrote to FRESH paddrs
@@ -3319,10 +3310,12 @@ STM_TEST(fs_snap_chain_inversion_on_disk_refused_at_mount) {
      * is per-dataset, so we need two snaps in one dataset for the
      * chain-ordering check to fire. */
     uint64_t s1 = 0, s2 = 0;
+    raw_claim_stores(fs, 0, 0, 1);
     STM_ASSERT_OK(stm_snapshot_create(snap_idx, /*ds=*/1, "ok",
                                           /*tree_root=*/0xAABBu,
                                           0, NULL,
                                           /*extent_txg=*/100, &s1));
+    raw_claim_stores(fs, 0, 0, 1);
     STM_ASSERT_OK(stm_snapshot_create_for_test(snap_idx, /*ds=*/1,
                                                    "inverted",
                                                    /*tree_root=*/0xCCDDu,
@@ -3663,6 +3656,7 @@ STM_TEST(fs_reflink_snap_dual_overwrite_no_wedge) {
     stm_snapshot_index *snap = stm_sync_snapshot_index(sync);
     uint64_t snap_id = 0;
     STM_ASSERT_OK(stm_fs_commit(fs));
+    raw_claim_stores(fs, 0, 0, 1);
     STM_ASSERT_OK(stm_snapshot_create(snap, /*ds=*/1, "S",
                                           /*tree_root_paddr=*/0xCAFE,
                                           0, NULL,
@@ -3815,8 +3809,10 @@ STM_TEST(fs_cas_index_persists_across_mount) {
      * bootstrap pool's reserved region. */
     uint64_t p1[2] = { 0x10000u, 0x10001u };
     uint64_t p2[1] = { 0x20000u };
+    raw_claim_stores(fs, 1, 0, 0);
     STM_ASSERT_OK(stm_cas_insert(cas, h1, p1, 2, /*length=*/4096,
                                     /*gen=*/stm_sync_current_gen(sync)));
+    raw_claim_stores(fs, 1, 0, 0);
     STM_ASSERT_OK(stm_cas_insert(cas, h2, p2, 1, /*length=*/8192,
                                     /*gen=*/stm_sync_current_gen(sync)));
     STM_ASSERT_OK(stm_cas_ref(cas, h1));   /* refcount(h1) = 2 */
@@ -3928,7 +3924,7 @@ STM_TEST(fs_rollback_reclaims_diverged_cold_extents) {
         STM_ASSERT_OK(stm_fs_write(fs, 1, 10 + k, 0, distinct, sizeof distinct));
         STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, 1, 10 + k));
     }
-    STM_ASSERT_OK(stm_sync_truncate(stm_fs_sync_for_test(fs), 1, 2, 0, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 2, 0, NULL));
     STM_ASSERT_OK(stm_fs_commit(fs));
 
     STM_ASSERT_OK(stm_cas_count(cas, &cas_n));
@@ -4057,7 +4053,7 @@ STM_TEST(fs_rollback_reclaims_cleared_dead_list_cold_garbage) {
      *     them down: dead_S(H20) += 1, dead_S(H21) += 1. refcount(H20)=1,
      *     refcount(H21)=1 each via the dead-list. 4c-iii: dead-snap_
      *     unique = 1-0 = 1 deref each. refcount drops to 0 → auto-GC. */
-    STM_ASSERT_OK(stm_sync_truncate(stm_fs_sync_for_test(fs), 1, 1, 0, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 1, 0, NULL));
 
     uint8_t c20[4096], c21[4096];
     memset(c20, 0xAA, sizeof c20);
@@ -4069,8 +4065,8 @@ STM_TEST(fs_rollback_reclaims_cleared_dead_list_cold_garbage) {
     uint64_t newer_id = 0;
     size_t newer_freed = 0;
     STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "N", 1, &newer_id));
-    STM_ASSERT_OK(stm_sync_truncate(stm_fs_sync_for_test(fs), 1, 20, 0, NULL));
-    STM_ASSERT_OK(stm_sync_truncate(stm_fs_sync_for_test(fs), 1, 21, 0, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 20, 0, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 21, 0, NULL));
     STM_ASSERT_OK(stm_fs_delete_snapshot(fs, newer_id, &newer_freed));
     STM_ASSERT_OK(stm_fs_commit(fs));
 
@@ -4445,7 +4441,7 @@ STM_TEST(fs_migrate_to_cold_truncate_drops_cold_extent) {
     STM_ASSERT_EQ(n, (size_t)1);
 
     /* Truncate to 0 → past-extents drop loop dereffs the COLD entry. */
-    STM_ASSERT_OK(stm_sync_truncate(stm_fs_sync_for_test(fs), 1, 1, 0, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 1, 0, NULL));
 
     /* Pre-commit the refcount=0 entry is still in the shadow. */
     STM_ASSERT_OK(stm_cas_count(cas, &n));
@@ -4645,6 +4641,7 @@ STM_TEST(fs_migrate_to_cold_auto_gc_skips_concurrently_refbumped) {
     uint8_t h[STM_CAS_HASH_LEN] = {0};
     h[0] = 0xDE; h[1] = 0xAD; h[STM_CAS_HASH_LEN - 1] = 0xBE;
     uint64_t paddrs[1] = { 0x30000u };
+    raw_claim_stores(fs, 1, 0, 0);
     STM_ASSERT_OK(stm_cas_insert(cas, h, paddrs, 1, /*length=*/4096,
                                     /*gen=*/stm_sync_current_gen(sync)));
     STM_ASSERT_OK(stm_cas_deref(cas, h));     /* refcount = 0 */
@@ -4788,7 +4785,7 @@ STM_TEST(fs_truncate_crossing_cold_extent_basic) {
 
     /* Truncate to 4096 — cold extent at (off=0, len=8192) crosses
      * the boundary. */
-    STM_ASSERT_OK(stm_sync_truncate(sync, 1, 1, 4096, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 1, 4096, NULL));
 
     /* Read back: first 4 KiB matches the original prefix. */
     uint8_t out[4096] = {0};
@@ -4838,7 +4835,7 @@ static void truncate_cold_leg(const char *name, uint64_t size, size_t check)
     STM_ASSERT_EQ((unsigned)e.kind, (unsigned)STM_EXTENT_KIND_COLD);
     STM_ASSERT_EQ((uint64_t)e.len, (uint64_t)sizeof plain);
     bool changed = false;
-    STM_ASSERT_OK(stm_sync_truncate(sync, 1, 1, size, &changed));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 1, size, &changed));
     STM_ASSERT_TRUE(changed);
 
     STM_ASSERT_OK(stm_fs_commit(fs));
@@ -4885,7 +4882,7 @@ STM_TEST(fs_truncate_crossing_cold_extent_persists_across_mount) {
     for (size_t i = 0; i < sizeof plain; i++) plain[i] = (uint8_t)((i * 3) & 0xFF);
     STM_ASSERT_OK(stm_fs_write(fs, 1, 1, 0, plain, sizeof plain));
     STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, 1, 1));
-    STM_ASSERT_OK(stm_sync_truncate(stm_fs_sync_for_test(fs), 1, 1, 4096, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 1, 4096, NULL));
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_unmount(fs));
 
@@ -4928,7 +4925,7 @@ STM_TEST(fs_truncate_crossing_cold_dedup_partial_release) {
 
     /* Truncate (1, 1) across the boundary → file 1 rehydrates
      * prefix as HOT; CAS refcount on the shared hash drops to 1. */
-    STM_ASSERT_OK(stm_sync_truncate(sync, 1, 1, 4096, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 1, 4096, NULL));
     STM_ASSERT_OK(stm_fs_commit(fs));
     cap.got = false;
     STM_ASSERT_OK(stm_cas_iter(cas, mtc_capture_first_cb, &cap));
@@ -5321,6 +5318,7 @@ STM_TEST(fs_snap_holds_cold_extent_after_overwrite) {
     /* Snap created with the live cold extent in its tree. */
     uint64_t snap_id = 0;
     STM_ASSERT_OK(stm_fs_commit(fs));
+    raw_claim_stores(fs, 0, 0, 1);
     STM_ASSERT_OK(stm_snapshot_create(snap_idx, /*ds=*/1, "p4c_a",
                                           /*tree_root=*/0xC4FE,
                                           0, NULL,
@@ -5383,6 +5381,7 @@ STM_TEST(fs_snap_delete_releases_cold_dead) {
 
     uint64_t snap_id = 0;
     STM_ASSERT_OK(stm_fs_commit(fs));
+    raw_claim_stores(fs, 0, 0, 1);
     STM_ASSERT_OK(stm_snapshot_create(snap_idx, 1, "p4c_b", 0xD00D,
                                           0, NULL,
                                           stm_sync_current_gen(sync),
@@ -5481,6 +5480,7 @@ STM_TEST(fs_snap_cold_dead_list_persists_across_mount) {
     stm_snapshot_index *snap_idx = stm_sync_snapshot_index(sync);
     uint64_t snap_id = 0;
     STM_ASSERT_OK(stm_fs_commit(fs));
+    raw_claim_stores(fs, 0, 0, 1);
     STM_ASSERT_OK(stm_snapshot_create(snap_idx, 1, "p4c_c", 0x9999,
                                           0, NULL,
                                           stm_sync_current_gen(sync),
@@ -5569,6 +5569,7 @@ STM_TEST(fs_snap_intra_cow_shared_hash_no_leak) {
     /* Snap captures the cold extents. */
     uint64_t snap_id = 0;
     STM_ASSERT_OK(stm_fs_commit(fs));
+    raw_claim_stores(fs, 0, 0, 1);
     STM_ASSERT_OK(stm_snapshot_create(snap_idx, 1, "p4c_idd", 0xBEEF,
                                           0, NULL,
                                           stm_sync_current_gen(sync),
@@ -5649,6 +5650,7 @@ STM_TEST(fs_snap_overwrite_cold_block_arg_validation) {
                        STM_EINVAL);
 
     /* No snap → out_should_deref=true and STM_OK. */
+    raw_claim_stores(fs, 0, 1, 0);
     STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(snap_idx, 1, hash_nz, &sd));
     STM_ASSERT_TRUE(sd == true);
 
@@ -5694,6 +5696,7 @@ STM_TEST(fs_p7cas4_cold_dead_list_stops_at_its_cap) {
     /* Create a snap so it can be the most-recent. */
     uint64_t snap_id = 0;
     STM_ASSERT_OK(stm_fs_commit(fs));
+    raw_claim_stores(fs, 0, 0, 1);
     STM_ASSERT_OK(stm_snapshot_create(snap_idx, /*ds=*/1, "p4_resv",
                                           /*tree_root=*/0xCAFE,
                                           0, NULL,
@@ -5708,6 +5711,7 @@ STM_TEST(fs_p7cas4_cold_dead_list_stops_at_its_cap) {
         h[1] = (uint8_t)((i >> 8) & 0xFFu);
         h[2] = (uint8_t)(i & 0xFFu);
         bool sd = true;
+        raw_claim_stores(fs, 0, 1, 0);
         STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(
                 snap_idx, /*ds=*/1, h, &sd));
         /* Snap exists → captured into list, no direct-deref. */
@@ -5724,6 +5728,7 @@ STM_TEST(fs_p7cas4_cold_dead_list_stops_at_its_cap) {
         h[0] = 0xBB;
         h[1] = (uint8_t)i;
         bool sd = true;
+        raw_claim_stores(fs, 0, 1, 0);
         STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(
                 snap_idx, /*ds=*/1, h, &sd));
         STM_ASSERT_TRUE(sd == false);
@@ -5772,6 +5777,7 @@ STM_TEST(fs_p7cas4_overwrite_past_a_full_cold_list_keeps_the_chunk) {
     /* Snapshot capturing the live cold extent. */
     uint64_t snap_id = 0;
     STM_ASSERT_OK(stm_fs_commit(fs));
+    raw_claim_stores(fs, 0, 0, 1);
     STM_ASSERT_OK(stm_snapshot_create(snap_idx, 1, "p4_full",
                                           /*tree_root=*/0xC4FE,
                                           0, NULL,
@@ -5785,6 +5791,7 @@ STM_TEST(fs_p7cas4_overwrite_past_a_full_cold_list_keeps_the_chunk) {
         h[1] = (uint8_t)((i >> 8) & 0xFFu);
         h[2] = (uint8_t)(i & 0xFFu);
         bool sd = true;
+        raw_claim_stores(fs, 0, 1, 0);
         STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(
                 snap_idx, 1, h, &sd));
         STM_ASSERT_TRUE(sd == false);
@@ -5848,6 +5855,7 @@ STM_TEST(fs_p7cas4_truncate_past_a_full_cold_list_keeps_the_chunk) {
 
     uint64_t snap_id = 0;
     STM_ASSERT_OK(stm_fs_commit(fs));
+    raw_claim_stores(fs, 0, 0, 1);
     STM_ASSERT_OK(stm_snapshot_create(snap_idx, 1, "p4_trunc",
                                           /*tree_root=*/0xC0FE,
                                           0, NULL,
@@ -5860,6 +5868,7 @@ STM_TEST(fs_p7cas4_truncate_past_a_full_cold_list_keeps_the_chunk) {
         h[1] = (uint8_t)((i >> 8) & 0xFFu);
         h[2] = (uint8_t)(i & 0xFFu);
         bool sd = true;
+        raw_claim_stores(fs, 0, 1, 0);
         STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(
                 snap_idx, 1, h, &sd));
         STM_ASSERT_TRUE(sd == false);
@@ -5869,7 +5878,7 @@ STM_TEST(fs_p7cas4_truncate_past_a_full_cold_list_keeps_the_chunk) {
     STM_ASSERT_OK(stm_cas_count(cas, &cas_pre));
 
     /* Truncate to 0: drops the cold extent, past the list. */
-    STM_ASSERT_OK(stm_sync_truncate(sync, 1, 1, /*new_size=*/0, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 1, /*new_size=*/0, NULL));
 
     size_t cas_post = 0;
     STM_ASSERT_OK(stm_cas_count(cas, &cas_post));
@@ -5965,6 +5974,7 @@ STM_TEST(fs_p7cas4_gc_reorder_refbumped_entry_keeps_paddrs_alloc) {
     /* Insert into CAS at this paddr. */
     uint8_t h[STM_CAS_HASH_LEN] = {0};
     h[0] = 0xFA; h[1] = 0xCE;
+    raw_claim_stores(fs, 1, 0, 0);
     STM_ASSERT_OK(stm_cas_insert(cas, h, &paddr, 1, /*length=*/4096,
                                     /*gen=*/stm_sync_current_gen(sync)));
     STM_ASSERT_OK(stm_cas_deref(cas, h));     /* refcount=0; sweep candidate */
@@ -6027,6 +6037,7 @@ STM_TEST(fs_p7cas4_r55_truncate_crossing_cold_with_near_full_snap) {
 
     uint64_t snap_id = 0;
     STM_ASSERT_OK(stm_fs_commit(fs));
+    raw_claim_stores(fs, 0, 0, 1);
     STM_ASSERT_OK(stm_snapshot_create(snap_idx, 1, "p4r55",
                                           /*tree_root=*/0xC0DE,
                                           0, NULL,
@@ -6041,6 +6052,7 @@ STM_TEST(fs_p7cas4_r55_truncate_crossing_cold_with_near_full_snap) {
         h[1] = (uint8_t)((i >> 8) & 0xFFu);
         h[2] = (uint8_t)(i & 0xFFu);
         bool sd = true;
+        raw_claim_stores(fs, 0, 1, 0);
         STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(
                 snap_idx, 1, h, &sd));
         STM_ASSERT_TRUE(sd == false);
@@ -6050,7 +6062,7 @@ STM_TEST(fs_p7cas4_r55_truncate_crossing_cold_with_near_full_snap) {
     STM_ASSERT_OK(stm_cas_count(cas, &cas_pre));
     STM_ASSERT_EQ(cas_pre, (size_t)2);
 
-    STM_ASSERT_OK(stm_sync_truncate(sync, 1, 1, /*new_size=*/4096, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 1, /*new_size=*/4096, NULL));
 
     /* The kept prefix reads. */
     uint8_t out_a[4096] = {0};
@@ -8856,7 +8868,7 @@ STM_TEST(fs_p7cas16_intermediate_sizes_accepted) {
 
         /* Drop ino i's extents to free the data area for the next size.
          * stm_fs_truncate(0) drops every extent. */
-        STM_ASSERT_OK(stm_sync_truncate(stm_fs_sync_for_test(fs), 1,
+        STM_ASSERT_OK(raw_truncate(fs, 1,
                                         (uint64_t)(i + 1), 0, NULL));
         STM_ASSERT_OK(stm_fs_commit(fs));
         /* A second commit drains the PENDING-from-truncate paddrs so the
@@ -9845,7 +9857,7 @@ STM_TEST(fs_rollback_4d_cold_dedup_correct) {
      * inode 30 then defers the deref to s2.cold_dead. */
     uint64_t s2 = 0;
     STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s2", 2, &s2));
-    STM_ASSERT_OK(stm_sync_truncate(stm_fs_sync_for_test(fs), 1, 30, 0, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 30, 0, NULL));
     STM_ASSERT_OK(stm_fs_commit(fs));
 
     /* Pre-rollback CAS count = 2: H1 (live via inode 1) + H30 (in s2's
@@ -9921,7 +9933,7 @@ STM_TEST(fs_rollback_4d_cold_cross_snap_dedup) {
 
     /* Truncate ino 30: drops (30, 0)=H. Snap-aware deref defers to
      * MOST-RECENT = s_a. s_a.cold_dead += H. Refcount(H) still 2. */
-    STM_ASSERT_OK(stm_sync_truncate(stm_fs_sync_for_test(fs), 1, 30, 0, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 30, 0, NULL));
 
     /* Newer snap s_b: captures (31, 0)=H. Refcount(H) still 2. */
     uint64_t s_b = 0;
@@ -9929,7 +9941,7 @@ STM_TEST(fs_rollback_4d_cold_cross_snap_dedup) {
 
     /* Truncate ino 31: drops (31, 0)=H. Snap-aware deref defers to
      * MOST-RECENT = s_b. s_b.cold_dead += H. Refcount(H) still 2. */
-    STM_ASSERT_OK(stm_sync_truncate(stm_fs_sync_for_test(fs), 1, 31, 0, NULL));
+    STM_ASSERT_OK(raw_truncate(fs, 1, 31, 0, NULL));
     STM_ASSERT_OK(stm_fs_commit(fs));
 
     /* Pre-rollback: CAS has H at refcount 2; the H deref is split
@@ -11686,6 +11698,8 @@ static void og_plant(stm_fs *fs, uint64_t f, uint64_t off, size_t len,
     memset(plain, fill, len);
     stm_blake3_hash h;
     stm_blake3(plain, len, &h);
+    raw_claim(fs, 1, 1, 0);
+    raw_claim_stores(fs, 1, 0, 0);
     stm_sync_set_recv_admits_offgrid_for_test(s, true);
     STM_ASSERT_OK(stm_sync_recv_cold_chunk(s, h.bytes, plain, len));
     STM_ASSERT_OK(stm_sync_recv_cold_extent_ref(s, 1, f, off, len, h.bytes));
@@ -11728,6 +11742,8 @@ STM_TEST(recv_cold_extent_refuses_a_record_off_the_block_grid) {
     stm_blake3_hash h4, h5;
     stm_blake3(p4, sizeof p4, &h4);
     stm_blake3(p5, sizeof p5, &h5);
+    raw_claim(fs, 1, 2, 0);
+    raw_claim_stores(fs, 2, 0, 0);
     STM_ASSERT_OK(stm_sync_recv_cold_chunk(s, h4.bytes, p4, sizeof p4));
     STM_ASSERT_OK(stm_sync_recv_cold_chunk(s, h5.bytes, p5, sizeof p5));
     STM_ASSERT_ERR(stm_sync_recv_cold_extent_ref(s, 1, f, 100, sizeof p4, h4.bytes),
@@ -13031,6 +13047,7 @@ static void o1_cold_entry_case(const char *name, int64_t put_back_delta)
     STM_ASSERT_OK(stm_cas_gc(cas, e.content_hash, pads, 8, &np));
     STM_ASSERT_ERR(stm_cas_lookup(cas, e.content_hash, &cr), STM_ENOENT);
     if (put_back_delta != 0) {
+        raw_claim_stores(fs, 1, 0, 0);
         STM_ASSERT_OK(stm_cas_insert(cas, e.content_hash, cr.paddrs,
                                      cr.n_replicas,
                                      cr.length + (uint64_t)put_back_delta,

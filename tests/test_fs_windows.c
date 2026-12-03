@@ -50,73 +50,20 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Create, unlink and recreate N files, one commit each, at the 8 MiB test
- * bootstrap. The unlink commit retires the old tree's nodes as PENDING, and
- * they are swept only when the next commit promotes, after its barrier, so
- * the recreate commit's own COW must take them through the full-reserve
- * reuse. Without it that commit ran out of nodes with most of the region
- * pending, and the failure wedged the filesystem. */
-STM_TEST(fs_churn_commit_reuses_retired_metadata_nodes) {
-    make_tmp("churn_reuse");
-    stm_fs_format_opts fopts = default_format_opts();
-    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
-    stm_fs_mount_opts mopts = rw_mount_opts();
-    stm_fs *fs = NULL;
-    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    uint64_t ds = 0, root = 0;
-    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "churn", &ds));
-    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds, 0755u, 0, 0, &root));
-
-    enum { N = 5000 };
-    char nm[16];
-    for (unsigned i = 0; i < N; i++) {
-        int nl = snprintf(nm, sizeof nm, "f%u", i);
-        uint64_t ino = 0;
-        STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)nm,
-                                            (uint8_t)nl, 0100644u, 0, 0, &ino));
-    }
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    for (unsigned i = 0; i < N; i++) {
-        int nl = snprintf(nm, sizeof nm, "f%u", i);
-        STM_ASSERT_OK(stm_fs_unlink(fs, ds, root, (const uint8_t *)nm,
-                                       (uint8_t)nl));
-    }
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    for (unsigned i = 0; i < N; i++) {
-        int nl = snprintf(nm, sizeof nm, "f%u", i);
-        uint64_t ino = 0;
-        STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)nm,
-                                            (uint8_t)nl, 0100644u, 0, 0, &ino));
-    }
-    STM_ASSERT_OK(stm_fs_commit(fs));
-
-    stm_fs_stats st;
-    STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
-    STM_ASSERT_TRUE(!st.wedged);
-    /* The run needed the early reuse: a geometry change that let it fit
-     * without one would leave this test passing on the bug. */
-    stm_bootstrap_stats bs;
-    STM_ASSERT_OK(stm_bootstrap_stats_get(
-        stm_alloc_bootstrap(stm_sync_alloc(stm_fs_sync(fs), 0)), &bs));
-    STM_ASSERT_TRUE(bs.early_reclaimed_nodes > 0);
-    STM_ASSERT_OK(stm_fs_unmount(fs));
-
-    /* The recreated set is what a remount reads. */
-    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    uint64_t ino = 0;
-    int nl = snprintf(nm, sizeof nm, "f%u", (unsigned)N - 1u);
-    STM_ASSERT_OK(stm_fs_lookup(fs, ds, root, (const uint8_t *)nm, (uint8_t)nl,
-                                   &ino));
-    STM_ASSERT_OK(stm_fs_unmount(fs));
-    unlink(g_tmp_path);
-    unlink(g_key_path);
-}
-
-/* The same churn with wait-free stat and lookup running throughout: the
- * early reuse must neither wedge a commit nor disturb a read. The creates'
- * mini-consolidations advance the EBR epoch well past every reuse gate
- * between commits, so this does not exercise a reader holding the gate
- * shut; the pool and dataset tests do. */
+/* Churn at the metadata area's wall, at the 8 MiB test bootstrap: a
+ * snapshot holds a tree of N names, the names are unlinked (their nodes
+ * go onto its list), the dataset is filled until a create is refused, the
+ * snapshot is deleted (its commit retires those nodes at once), and the
+ * dataset is filled to the wall again. Before admission a commit there
+ * ran out of nodes with most of the region pending and wedged the
+ * filesystem. Now each fill ends at STM_ENOSPC; the second fill gets in
+ * where the first was refused, on the nodes the delete retired; a delete
+ * still goes through at the wall; nothing wedges; and a remount reads both
+ * fills. (Admission keeps an op's worst case free at the wall -- about a
+ * quarter of this small area -- so no commit here takes a retired node
+ * before its sweep; the allocator's tests cover that path.) With `reader`,
+ * wait-free stat and lookup run throughout and must see every read
+ * succeed. */
 typedef struct {
     stm_fs        *fs;
     uint64_t       ds, root, ino;
@@ -142,63 +89,114 @@ static void *churn_reader_thread(void *arg)
     return NULL;
 }
 
-STM_TEST(fs_churn_reuse_beside_a_wait_free_reader) {
-    make_tmp("churn_reader");
+/* Create "<p><i>" from i = 0 until a create fails or `max` went in; the
+ * count, and the failing status in *last. */
+static unsigned churn_fill(stm_fs *fs, uint64_t ds, uint64_t root, char p,
+                           unsigned max, stm_status *last)
+{
+    char nm[16];
+    unsigned n = 0;
+    *last = STM_OK;
+    while (n < max) {
+        int nl = snprintf(nm, sizeof nm, "%c%u", p, n);
+        uint64_t ino = 0;
+        *last = stm_fs_create_file(fs, ds, root, (const uint8_t *)nm,
+                                   (uint8_t)nl, 0100644u, 0, 0, &ino);
+        if (*last != STM_OK) break;
+        n++;
+    }
+    return n;
+}
+
+static void churn_at_the_wall(const char *name, bool reader)
+{
+    make_tmp(name);
     stm_fs_format_opts fopts = default_format_opts();
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    uint64_t ds = 0, root = 0, keep = 0;
-    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "churnr", &ds));
+    if (!fs) return;
+    uint64_t ds = 0, root = 0, keep = 0, snap = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "churn", &ds));
     STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds, 0755u, 0, 0, &root));
     STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)"keep", 4,
-                                        0100644u, 0, 0, &keep));
+                                     0100644u, 0, 0, &keep));
     STM_ASSERT_OK(stm_fs_commit(fs));
 
     churn_reader r = { .fs = fs, .ds = ds, .root = root, .ino = keep };
     atomic_init(&r.stop, 0);
     pthread_t th;
-    STM_ASSERT_EQ(pthread_create(&th, NULL, churn_reader_thread, &r), 0);
+    if (reader)
+        STM_ASSERT_EQ(pthread_create(&th, NULL, churn_reader_thread, &r), 0);
 
-    enum { N = 5000 };
+    enum { N = 3000, MAX = 100000 };
+    stm_status last = STM_OK;
+    STM_ASSERT_EQ(churn_fill(fs, ds, root, 'f', N, &last), (unsigned)N);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, "s", 1, &snap));
     char nm[16];
-    stm_status s = STM_OK;
-    for (unsigned i = 0; i < N && s == STM_OK; i++) {
+    for (unsigned i = 0; i < N; i++) {
         int nl = snprintf(nm, sizeof nm, "f%u", i);
-        uint64_t ino = 0;
-        s = stm_fs_create_file(fs, ds, root, (const uint8_t *)nm, (uint8_t)nl,
-                               0100644u, 0, 0, &ino);
+        STM_ASSERT_OK(stm_fs_unlink(fs, ds, root, (const uint8_t *)nm,
+                                    (uint8_t)nl));
     }
-    if (s == STM_OK) s = stm_fs_commit(fs);
-    for (unsigned i = 0; i < N && s == STM_OK; i++) {
-        int nl = snprintf(nm, sizeof nm, "f%u", i);
-        s = stm_fs_unlink(fs, ds, root, (const uint8_t *)nm, (uint8_t)nl);
-    }
-    if (s == STM_OK) s = stm_fs_commit(fs);
-    for (unsigned i = 0; i < N && s == STM_OK; i++) {
-        int nl = snprintf(nm, sizeof nm, "f%u", i);
-        uint64_t ino = 0;
-        s = stm_fs_create_file(fs, ds, root, (const uint8_t *)nm, (uint8_t)nl,
-                               0100644u, 0, 0, &ino);
-    }
-    if (s == STM_OK) s = stm_fs_commit(fs);
-    atomic_store(&r.stop, 1);
-    pthread_join(th, NULL);
+    STM_ASSERT_OK(stm_fs_commit(fs));
 
-    STM_ASSERT_OK(s);
-    STM_ASSERT_OK(r.err);
-    STM_ASSERT_TRUE(r.ops > 0);
+    unsigned g = churn_fill(fs, ds, root, 'g', MAX, &last);
+    STM_ASSERT_ERR(last, STM_ENOSPC);
+    /* A commit alone frees nothing that lets one more in. */
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t no = 0;
+    STM_ASSERT_ERR(stm_fs_create_file(fs, ds, root, (const uint8_t *)"x", 1,
+                                      0100644u, 0, 0, &no), STM_ENOSPC);
+    size_t freed = 0;
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, &freed));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    unsigned h = churn_fill(fs, ds, root, 'h', MAX, &last);
+    STM_ASSERT_ERR(last, STM_ENOSPC);
+    STM_ASSERT_OK(stm_fs_unlink(fs, ds, root, (const uint8_t *)"g0", 2));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+
+    if (reader) {
+        atomic_store(&r.stop, 1);
+        pthread_join(th, NULL);
+        STM_ASSERT_OK(r.err);
+        STM_ASSERT_TRUE(r.ops > 0);
+    }
+    stm_test_info("%s: %u names to the wall, the snapshot freed %zu, %u more "
+                  "to the wall", name, g, freed, h);
+    STM_ASSERT(g > 0u);
+    STM_ASSERT(freed > 0u);
+    STM_ASSERT(h > 0u);
     stm_fs_stats st;
     STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
     STM_ASSERT_TRUE(!st.wedged);
-    stm_bootstrap_stats bs;
-    STM_ASSERT_OK(stm_bootstrap_stats_get(
-        stm_alloc_bootstrap(stm_sync_alloc(stm_fs_sync(fs), 0)), &bs));
-    STM_ASSERT_TRUE(bs.early_reclaimed_nodes > 0);
     STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (fs) {
+        uint64_t ino = 0;
+        int nl = snprintf(nm, sizeof nm, "g%u", g - 1u);
+        STM_ASSERT_OK(stm_fs_lookup(fs, ds, root, (const uint8_t *)nm,
+                                    (uint8_t)nl, &ino));
+        nl = snprintf(nm, sizeof nm, "h%u", h - 1u);
+        STM_ASSERT_OK(stm_fs_lookup(fs, ds, root, (const uint8_t *)nm,
+                                    (uint8_t)nl, &ino));
+        STM_ASSERT_ERR(stm_fs_lookup(fs, ds, root, (const uint8_t *)"g0", 2,
+                                     &ino), STM_ENOENT);
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
     unlink(g_tmp_path);
     unlink(g_key_path);
+}
+
+STM_TEST(fs_churn_at_the_wall_refills_on_a_deleted_snapshots_nodes) {
+    churn_at_the_wall("churn_wall", false);
+}
+
+STM_TEST(fs_churn_at_the_wall_beside_a_wait_free_reader) {
+    churn_at_the_wall("churn_wall_reader", true);
 }
 
 /* rename over an existing directory may replace it only when it is empty.
@@ -392,8 +390,7 @@ static void *real_window_creator(void *arg)
 static void *real_window_committer(void *arg)
 {
     real_window_ctx *c = arg;
-    stm_sync *sync = stm_fs_sync(c->fs);
-    for (int i = 0; i < 200; i++) (void)stm_sync_commit(sync);
+    for (int i = 0; i < 200; i++) (void)stm_fs_commit(c->fs);
     return NULL;
 }
 
@@ -411,8 +408,8 @@ static void real_windows_run(uint64_t bound_ns, const char *tag,
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) return;
     real_window_ctx c = { .fs = fs };
-    STM_ASSERT_OK(stm_inode_alloc(stm_sync_inode_index(stm_fs_sync(fs)), 1,
-                                  (uint32_t)S_IFDIR | 0755u, 0, 0, &c.dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+                                  &c.dir));
     atomic_init(&c.stop, false);
     atomic_init(&c.ebusy, 0);
     atomic_init(&c.other, 0);

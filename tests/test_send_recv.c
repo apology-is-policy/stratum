@@ -50,6 +50,115 @@ typedef struct {
     stm_fs      *fs;
 } testpool;
 
+/* The pools mounted now, so a call that names only a sync (or one of its
+ * indexes) finds the fs it writes behind: a pool remounted in place keeps
+ * its entry. */
+static testpool *g_sr_pools[8];
+
+static void sr_pool_add(testpool *p)
+{
+    for (size_t i = 0; i < 8u; i++)
+        if (!g_sr_pools[i]) { g_sr_pools[i] = p; return; }
+    STM_ASSERT(false);              /* more than eight pools mounted */
+}
+
+static void sr_pool_del(testpool *p)
+{
+    for (size_t i = 0; i < 8u; i++)
+        if (g_sr_pools[i] == p) g_sr_pools[i] = NULL;
+}
+
+static stm_fs *sr_fs_of(const stm_sync *s)
+{
+    for (size_t i = 0; s && i < 8u; i++)
+        if (g_sr_pools[i] && stm_fs_sync_for_test(g_sr_pools[i]->fs) == s)
+            return g_sr_pools[i]->fs;
+    return NULL;
+}
+
+/* A commit of a mounted pool goes through its fs, whose commit starts the
+ * next admission epoch; a sync no pool owns commits raw. */
+static stm_status sr_commit(stm_sync *s)
+{
+    stm_fs *fs = sr_fs_of(s);
+    return fs ? stm_fs_commit(fs) : stm_sync_commit(s);
+}
+
+/* A snapshot record written behind the fs, admitted first as one entry in
+ * the snapshot store. */
+static stm_status sr_snapshot_create(stm_snapshot_index *sidx, uint64_t ds,
+                                     const char *name, uint64_t root,
+                                     uint64_t root_gen,
+                                     const uint8_t *root_csum,
+                                     uint64_t txg, uint64_t *out)
+{
+    for (size_t i = 0; i < 8u; i++) {
+        if (!g_sr_pools[i]) continue;
+        stm_fs *fs = g_sr_pools[i]->fs;
+        if (stm_sync_snapshot_index(stm_fs_sync_for_test(fs)) != sidx)
+            continue;
+        stm_sync_store_growth g = { .snapshots = 1u };
+        STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
+    }
+    return stm_snapshot_create(sidx, ds, name, root, root_gen, root_csum,
+                               txg, out);
+}
+
+/* Each receive's target, so each record it applies is admitted first: an
+ * extent record (or a chunk's) and a piece, and a delete and a drop for
+ * every record it may replace, one a block of the record at most. */
+typedef struct {
+    stm_recv_handle *h;
+    stm_fs          *fs;
+    uint64_t         ds;
+} sr_recv_t;
+static sr_recv_t g_sr_recv[16];
+
+static stm_status sr_recv_init(stm_sync *s, uint64_t ds,
+                               stm_recv_handle **out)
+{
+    stm_status r = stm_recv_init(s, ds, out);
+    if (r != STM_OK) return r;
+    size_t slot = 16u;
+    for (size_t i = 0; i < 16u; i++) {
+        if (g_sr_recv[i].h == *out) { slot = i; break; }
+        if (!g_sr_recv[i].h && slot == 16u) slot = i;
+    }
+    STM_ASSERT(slot < 16u);
+    if (slot < 16u)
+        g_sr_recv[slot] = (sr_recv_t){ .h = *out, .fs = sr_fs_of(s),
+                                       .ds = ds };
+    return r;
+}
+
+/* Close a receive and free its slot: a freed handle's address may come
+ * back for an unrelated receive, or never (an allocator's quarantine),
+ * and sixteen open slots must outlast a whole run in one process. */
+static void sr_recv_close(stm_recv_handle *h)
+{
+    for (size_t i = 0; h && i < 16u; i++)
+        if (g_sr_recv[i].h == h) g_sr_recv[i] = (sr_recv_t){0};
+    stm_recv_close(h);
+}
+
+static stm_status sr_recv_apply(stm_recv_handle *h, const void *rec,
+                                size_t len)
+{
+    for (size_t i = 0; i < 16u; i++) {
+        if (g_sr_recv[i].h != h || !g_sr_recv[i].fs) continue;
+        uint64_t d = (uint64_t)len / 4096u + 1u;
+        stm_sync_store_growth g = { .data_pieces = 1u, .data_drops = d };
+        STM_ASSERT_OK(stm_fs_claim_raw_for_test(g_sr_recv[i].fs, 0, 0, 0, &g));
+        stm_status c = stm_fs_claim_raw_for_test(g_sr_recv[i].fs,
+                                                 g_sr_recv[i].ds, 1u, d, NULL);
+        /* A target the pool lacks: the apply fails before it writes in
+         * the dataset, though a chunk may land in the pool's store. */
+        if (c != STM_ENOENT) STM_ASSERT_OK(c);
+        break;
+    }
+    return stm_recv_apply(h, rec, len);
+}
+
 static void testpool_setup_sz(testpool *p, const char *tag,
                               const uint64_t pool_uuid[2],
                               uint64_t dev_bytes)
@@ -74,6 +183,7 @@ static void testpool_setup_sz(testpool *p, const char *tag,
 
     stm_fs_mount_opts mopts = { .read_only = false, .keyfile_path = p->keyfile };
     STM_ASSERT_OK(stm_fs_mount(p->path, &mopts, &p->fs));
+    sr_pool_add(p);
 }
 
 static void testpool_setup(testpool *p, const char *tag,
@@ -84,6 +194,7 @@ static void testpool_setup(testpool *p, const char *tag,
 
 static void testpool_teardown(testpool *p)
 {
+    sr_pool_del(p);
     STM_ASSERT_OK(stm_fs_unmount(p->fs));
     unlink(p->path);
     unlink(p->keyfile);
@@ -119,7 +230,7 @@ static stm_status pipe_send_to_recv(stm_send_handle *sh, stm_recv_handle *rh)
          * loop would go on writing its failure lines for ever. */
         STM_ASSERT_OK(sn);
         if (sn != STM_OK) { free(buf); return sn; }
-        stm_status ra = stm_recv_apply(rh, buf, out_len);
+        stm_status ra = sr_recv_apply(rh, buf, out_len);
         STM_ASSERT_OK(ra);
         if (ra != STM_OK) { free(buf); return ra; }
     }
@@ -148,7 +259,7 @@ STM_TEST(send_init_rejects_zero_dataset_id) {
 
 STM_TEST(recv_init_rejects_null_args) {
     stm_recv_handle *h = NULL;
-    STM_ASSERT_ERR(stm_recv_init(NULL, 1, &h), STM_EINVAL);
+    STM_ASSERT_ERR(sr_recv_init(NULL, 1, &h), STM_EINVAL);
     STM_ASSERT_TRUE(h == NULL);
 }
 
@@ -156,7 +267,7 @@ STM_TEST(recv_init_rejects_zero_dataset_id) {
     testpool tgt; testpool_setup(&tgt, "recv_init_zero_ds", POOL_UUID_TGT);
     stm_sync *s = stm_fs_sync_for_test(tgt.fs);
     stm_recv_handle *h = NULL;
-    STM_ASSERT_ERR(stm_recv_init(s, 0, &h), STM_EINVAL);
+    STM_ASSERT_ERR(sr_recv_init(s, 0, &h), STM_EINVAL);
     testpool_teardown(&tgt);
 }
 
@@ -183,12 +294,12 @@ STM_TEST(full_send_roundtrip_three_extents) {
     stm_send_handle *sh = NULL;
     STM_ASSERT_OK(stm_send_init(s_src, /*ds=*/1, /*from=*/0, /*to=*/0, &sh));
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(s_tgt, /*target_ds=*/1, &rh));
+    STM_ASSERT_OK(sr_recv_init(s_tgt, /*target_ds=*/1, &rh));
 
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
 
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Verify target's extents byte-for-byte FROM DISK: recv applied them
      * via the write path, which populates the decrypted-extent cache --
@@ -257,10 +368,10 @@ STM_TEST(send_clone_shared_and_own_extents) {
     stm_send_handle *sh = NULL;
     STM_ASSERT_OK(stm_send_init(s_src, clone_id, 0, 0, &sh));
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(s_tgt, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     stm_sync_dcache_drain_for_test(s_tgt);
     uint8_t out[4096] = {0};
@@ -303,11 +414,11 @@ STM_TEST(incremental_send_filters_by_extent_txg) {
     STM_ASSERT_OK(stm_fs_write(src.fs, /*ds*/1, /*ino*/1, 0, dataA, sizeof dataA));
 
     /* Commit → bumps current_gen so snap captures a fresh gen. */
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
 
     /* Create snap_a — captures sync.current_gen as extent_txg. */
     uint64_t snap_a = 0;
-    STM_ASSERT_OK(stm_snapshot_create(snap_src, /*ds*/1, "snap_a",
+    STM_ASSERT_OK(sr_snapshot_create(snap_src, /*ds*/1, "snap_a",
                                           /*tree_root_paddr=*/0,
                                           0, NULL,
                                           stm_sync_current_gen(s_src),
@@ -315,23 +426,23 @@ STM_TEST(incremental_send_filters_by_extent_txg) {
 
     /* Commit AGAIN so post-snap_a writes happen at strictly higher
      * gen (the operational pattern documented in send_recv.h). */
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
 
     /* Write extent B (post-snap_a). */
     uint8_t dataB[4096]; memset(dataB, 0xBB, sizeof dataB);
     STM_ASSERT_OK(stm_fs_write(src.fs, /*ds*/1, /*ino*/2, 0, dataB, sizeof dataB));
 
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
 
     /* Create snap_b. */
     uint64_t snap_b = 0;
-    STM_ASSERT_OK(stm_snapshot_create(snap_src, /*ds*/1, "snap_b",
+    STM_ASSERT_OK(sr_snapshot_create(snap_src, /*ds*/1, "snap_b",
                                           /*tree_root_paddr=*/0,
                                           0, NULL,
                                           stm_sync_current_gen(s_src),
                                           &snap_b));
 
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
 
     /* Verify the captured extent_txgs straddle B's gen. */
     stm_snapshot_entry ea = {0}, eb = {0};
@@ -343,12 +454,12 @@ STM_TEST(incremental_send_filters_by_extent_txg) {
     stm_send_handle *sh = NULL;
     STM_ASSERT_OK(stm_send_init(s_src, /*ds=*/1, snap_a, snap_b, &sh));
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(s_tgt, /*target_ds=*/1, &rh));
+    STM_ASSERT_OK(sr_recv_init(s_tgt, /*target_ds=*/1, &rh));
 
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
 
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Target should have B (post-snap_a) but NOT A (pre-snap_a). Drain
      * the write-populated dcache so the read proves the on-disk state. */
@@ -382,19 +493,19 @@ STM_TEST(incremental_send_rejects_swapped_from_to) {
     /* Establish a 2-snap chain with snap_a strictly older than snap_b. */
     uint8_t data[4096]; memset(data, 0xAB, sizeof data);
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, data, sizeof data));
-    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_OK(sr_commit(s));
 
     uint64_t snap_a = 0;
-    STM_ASSERT_OK(stm_snapshot_create(sidx, /*ds*/1, "a", 0,
+    STM_ASSERT_OK(sr_snapshot_create(sidx, /*ds*/1, "a", 0,
                                           0, NULL,
                                           stm_sync_current_gen(s), &snap_a));
-    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_OK(sr_commit(s));
 
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 2, 0, data, sizeof data));
-    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_OK(sr_commit(s));
 
     uint64_t snap_b = 0;
-    STM_ASSERT_OK(stm_snapshot_create(sidx, /*ds*/1, "b", 0,
+    STM_ASSERT_OK(sr_snapshot_create(sidx, /*ds*/1, "b", 0,
                                           0, NULL,
                                           stm_sync_current_gen(s), &snap_b));
 
@@ -420,16 +531,16 @@ STM_TEST(incremental_send_equal_extent_txg_chain_accepted_send_rejected) {
     /* Two snap_creates back-to-back share current_gen. */
     uint64_t gen_at_create = stm_sync_current_gen(s);
     uint64_t snap_a = 0, snap_b = 0;
-    STM_ASSERT_OK(stm_snapshot_create(sidx, /*ds*/1, "a", 0,
+    STM_ASSERT_OK(sr_snapshot_create(sidx, /*ds*/1, "a", 0,
                                           0, NULL,
                                           gen_at_create, &snap_a));
-    STM_ASSERT_OK(stm_snapshot_create(sidx, /*ds*/1, "b", 0,
+    STM_ASSERT_OK(sr_snapshot_create(sidx, /*ds*/1, "b", 0,
                                           0, NULL,
                                           gen_at_create, &snap_b));
 
     /* Roundtrip: commit + unmount + remount; chain validator accepts
      * (extent_txg equal across chain edges is allowed per spec). */
-    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_OK(sr_commit(s));
 
     stm_snapshot_entry ea = {0}, eb = {0};
     STM_ASSERT_OK(stm_snapshot_lookup(sidx, snap_a, &ea));
@@ -454,7 +565,7 @@ STM_TEST(recv_rejects_bad_magic) {
     stm_sync *s_tgt = stm_fs_sync_for_test(tgt.fs);
 
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(s_tgt, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
 
     /* Synthesize a HEADER record with a bad magic. */
     uint8_t rec[STM_SEND_RECORD_HDR_LEN + STM_SEND_HEADER_BODY_LEN] = {0};
@@ -468,11 +579,11 @@ STM_TEST(recv_rejects_bad_magic) {
     memcpy(rec + 16, bad.v, 4);
     /* body[4..8) = correct version (won't be reached) */
 
-    STM_ASSERT_ERR(stm_recv_apply(rh, rec, sizeof rec), STM_EBADVERSION);
+    STM_ASSERT_ERR(sr_recv_apply(rh, rec, sizeof rec), STM_EBADVERSION);
     /* Subsequent applies are sticky-failed. */
-    STM_ASSERT_ERR(stm_recv_apply(rh, rec, sizeof rec), STM_EPROTOCOL);
+    STM_ASSERT_ERR(sr_recv_apply(rh, rec, sizeof rec), STM_EPROTOCOL);
 
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&tgt);
 }
 
@@ -481,7 +592,7 @@ STM_TEST(recv_rejects_extent_before_header) {
     stm_sync *s_tgt = stm_fs_sync_for_test(tgt.fs);
 
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(s_tgt, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
 
     /* Synthesize an EXTENT record without a prior HEADER. */
     uint8_t rec[STM_SEND_RECORD_HDR_LEN + STM_SEND_EXTENT_META_LEN + 4096];
@@ -498,9 +609,9 @@ STM_TEST(recv_rejects_extent_before_header) {
     memcpy(rec + 16+8,  off.v, 8);
     memcpy(rec + 16+16, ln.v,  8);
 
-    STM_ASSERT_ERR(stm_recv_apply(rh, rec, sizeof rec), STM_ECORRUPT);
+    STM_ASSERT_ERR(sr_recv_apply(rh, rec, sizeof rec), STM_ECORRUPT);
 
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&tgt);
 }
 
@@ -517,7 +628,7 @@ static stm_status recv_header_then_extent(stm_recv_handle *rh, uint64_t off,
     memcpy(hdr + 8, hb.v, 8);
     memcpy(hdr + 16, mg.v, 4);
     memcpy(hdr + 20, vr.v, 4);
-    stm_status hs = stm_recv_apply(rh, hdr, sizeof hdr);
+    stm_status hs = sr_recv_apply(rh, hdr, sizeof hdr);
     if (hs != STM_OK) return hs;
     static uint8_t rec[STM_SEND_RECORD_HDR_LEN + STM_SEND_EXTENT_META_LEN + 8192];
     if (len > 8192u) return STM_EINVAL;
@@ -532,7 +643,7 @@ static stm_status recv_header_then_extent(stm_recv_handle *rh, uint64_t off,
     memcpy(rec + 16, ino.v, 8);
     memcpy(rec + 16 + 8, o.v, 8);
     memcpy(rec + 16 + 16, ln.v, 8);
-    return stm_recv_apply(rh, rec,
+    return sr_recv_apply(rh, rec,
                           STM_SEND_RECORD_HDR_LEN + STM_SEND_EXTENT_META_LEN + len);
 }
 
@@ -542,14 +653,14 @@ STM_TEST(recv_refuses_an_extent_past_the_largest_file_size) {
     testpool tgt; testpool_setup(&tgt, "ext_past_max", POOL_UUID_TGT);
     stm_sync *s_tgt = stm_fs_sync_for_test(tgt.fs);
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(s_tgt, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
     STM_ASSERT_OK(recv_header_then_extent(rh, STM_FS_FILE_MAX + 1u - 8192u, 4096u));
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(s_tgt, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
     STM_ASSERT_ERR(recv_header_then_extent(rh, STM_FS_FILE_MAX + 1u - 4096u, 4096u),
                    STM_ECORRUPT);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&tgt);
 }
 
@@ -559,17 +670,17 @@ STM_TEST(recv_refuses_an_extent_off_the_block_grid) {
     testpool tgt; testpool_setup(&tgt, "ext_off_grid", POOL_UUID_TGT);
     stm_sync *s_tgt = stm_fs_sync_for_test(tgt.fs);
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(s_tgt, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
     STM_ASSERT_OK(recv_header_then_extent(rh, 4096u, 4096u));
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(s_tgt, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
     STM_ASSERT_ERR(recv_header_then_extent(rh, 100u, 4096u), STM_ECORRUPT);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(s_tgt, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
     STM_ASSERT_ERR(recv_header_then_extent(rh, 0u, 5000u), STM_ECORRUPT);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&tgt);
 }
 
@@ -623,10 +734,10 @@ STM_TEST(recv_rejects_tampered_csum) {
     /* Replay through recv. */
     stm_sync *s_tgt = stm_fs_sync_for_test(tgt.fs);
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(s_tgt, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
     stm_status final = STM_OK;
     for (rec *r = head; r != NULL; r = r->next) {
-        stm_status ra = stm_recv_apply(rh, r->bytes, r->len);
+        stm_status ra = sr_recv_apply(rh, r->bytes, r->len);
         if (r->next == NULL) {
             /* This is the END — should fail csum. */
             STM_ASSERT_EQ(ra, STM_EBADTAG);
@@ -637,7 +748,7 @@ STM_TEST(recv_rejects_tampered_csum) {
     }
     /* Recv didn't reach DONE → finish returns STM_EPROTOCOL. */
     STM_ASSERT_ERR(stm_recv_finish(rh), STM_EPROTOCOL);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Free the chain. */
     rec *r = head;
@@ -659,19 +770,19 @@ STM_TEST(recv_finish_without_end_returns_eprotocol) {
     stm_send_handle *sh = NULL;
     STM_ASSERT_OK(stm_send_init(s_src, 1, 0, 0, &sh));
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(s_tgt, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
 
     /* Send only the HEADER, then stop. */
     uint8_t buf[256];
     size_t out_len = 0, needed = 0;
     STM_ASSERT_OK(stm_send_next(sh, buf, sizeof buf, &out_len, &needed));
-    STM_ASSERT_OK(stm_recv_apply(rh, buf, out_len));
+    STM_ASSERT_OK(sr_recv_apply(rh, buf, out_len));
 
     /* Finish before END → STM_EPROTOCOL. */
     STM_ASSERT_ERR(stm_recv_finish(rh), STM_EPROTOCOL);
 
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&src);
     testpool_teardown(&tgt);
 }
@@ -725,32 +836,32 @@ STM_TEST(incremental_send_includes_reflink_in_window) {
     uint8_t data[4096];
     memset(data, 0xA5, sizeof data);
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, data, sizeof data));
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
 
     /* Snap from_S right AFTER the write committed. */
     uint64_t from_S = 0;
-    STM_ASSERT_OK(stm_snapshot_create(snap_src, /*ds*/1, "from",
+    STM_ASSERT_OK(sr_snapshot_create(snap_src, /*ds*/1, "from",
                                           /*tree_root_paddr=*/0,
                                           0, NULL,
                                           stm_sync_current_gen(s_src),
                                           &from_S));
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
 
     /* Reflink ino_a → ino_b AFTER from_S. The reflinked record has
      * `gen` = src.gen (predates from_S.extent_txg) but `link_gen`
      * = current_txg-at-reflink (which is > from_S.extent_txg). */
     STM_ASSERT_OK(stm_fs_reflink(src.fs, /*src_ds*/1, /*src_ino*/1,
                                      /*dst_ds*/1, /*dst_ino*/2));
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
 
     /* Snap to_S after the reflink + commit. */
     uint64_t to_S = 0;
-    STM_ASSERT_OK(stm_snapshot_create(snap_src, /*ds*/1, "to",
+    STM_ASSERT_OK(sr_snapshot_create(snap_src, /*ds*/1, "to",
                                           /*tree_root_paddr=*/0,
                                           0, NULL,
                                           stm_sync_current_gen(s_src),
                                           &to_S));
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
 
     /* Incremental send (from_S → to_S). With the link_gen-aware
      * filter, ino_b's reflinked record falls in the window — the
@@ -758,10 +869,10 @@ STM_TEST(incremental_send_includes_reflink_in_window) {
     stm_send_handle *sh = NULL;
     STM_ASSERT_OK(stm_send_init(s_src, /*ds=*/1, from_S, to_S, &sh));
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(s_tgt, /*target_ds=*/1, &rh));
+    STM_ASSERT_OK(sr_recv_init(s_tgt, /*target_ds=*/1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Receiver should now have ino_b reading the source bytes (deep-
      * copied at recv-time; reflink semantics not preserved on the
@@ -809,10 +920,10 @@ STM_TEST(p7cas9_cold_extent_roundtrip) {
     STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
     stm_recv_handle *rh = NULL;
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Target's CAS has 1 entry (received cold extent triggered an
      * insert under target's pool metadata key). */
@@ -857,10 +968,10 @@ STM_TEST(p7cas9_cold_dedup_preserved_on_target) {
     STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
     stm_recv_handle *rh = NULL;
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Target dedup preserved: 1 chunk refcount=2. */
     stm_cas_index *tgt_cas = stm_sync_cas_index(tgt_sync);
@@ -903,10 +1014,10 @@ STM_TEST(p7cas9_mixed_hot_cold_roundtrip) {
 
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Target: 1 CAS entry (only ino 2's cold record). */
     stm_cas_index *tgt_cas = stm_sync_cas_index(tgt_sync);
@@ -935,7 +1046,7 @@ STM_TEST(p7cas9_recv_rejects_unknown_flag_bit) {
     testpool tgt; testpool_setup(&tgt, "p7cas9_unknown_flag", POOL_UUID_TGT);
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
 
     uint8_t rec[STM_SEND_RECORD_HDR_LEN + STM_SEND_HEADER_BODY_LEN] = {0};
     /* type = HEADER */
@@ -944,9 +1055,9 @@ STM_TEST(p7cas9_recv_rejects_unknown_flag_bit) {
     rec[7] = 0x80;
     /* body_len = 52 */
     rec[8] = 52;
-    STM_ASSERT_ERR(stm_recv_apply(rh, rec, sizeof rec), STM_ECORRUPT);
+    STM_ASSERT_ERR(sr_recv_apply(rh, rec, sizeof rec), STM_ECORRUPT);
 
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&tgt);
 }
 
@@ -965,12 +1076,12 @@ STM_TEST(p7cas9_recv_cold_rejects_hash_mismatch) {
     STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
 
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
 
     uint8_t hbuf[256];
     size_t out_len = 0, needed = 0;
     STM_ASSERT_OK(stm_send_next(sh, hbuf, sizeof hbuf, &out_len, &needed));
-    STM_ASSERT_OK(stm_recv_apply(rh, hbuf, out_len));
+    STM_ASSERT_OK(sr_recv_apply(rh, hbuf, out_len));
 
     /* Hand-craft a STM_SEND_REC_CHUNK record with a wrong hash. */
     uint8_t plain[4096];
@@ -990,11 +1101,11 @@ STM_TEST(p7cas9_recv_cold_rejects_hash_mismatch) {
     memcpy(rec + STM_SEND_RECORD_HDR_LEN + STM_SEND_CHUNK_HASH_LEN,
               plain, sizeof plain);
 
-    STM_ASSERT_ERR(stm_recv_apply(rh, rec, total), STM_EBADTAG);
+    STM_ASSERT_ERR(sr_recv_apply(rh, rec, total), STM_EBADTAG);
 
     free(rec);
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&src);
     testpool_teardown(&tgt);
 }
@@ -1031,10 +1142,10 @@ STM_TEST(p7cas9_recv_cold_into_pre_populated_target) {
     stm_send_handle *sh = NULL;
     STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Target's CAS still has 1 entry (HIT path → cas_ref bumped
      * from 1 to 2). */
@@ -1077,7 +1188,7 @@ STM_TEST(p7cas9_recv_cold_unprovisioned_target_dataset_rollback) {
     stm_send_handle *sh = NULL;
     STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, /*target_ds=*/999, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, /*target_ds=*/999, &rh));
 
     /* Replay records; the EXTENT (cold) record should fail. */
     size_t cap = STM_SEND_RECORD_MAX_LEN;
@@ -1090,7 +1201,7 @@ STM_TEST(p7cas9_recv_cold_unprovisioned_target_dataset_rollback) {
         if (sn == STM_ENOENT) break;
         STM_ASSERT_OK(sn);
         if (sn != STM_OK) break;   /* else for ever */
-        stm_status ra = stm_recv_apply(rh, buf, out_len);
+        stm_status ra = sr_recv_apply(rh, buf, out_len);
         if (ra != STM_OK) { saw_failure = true; break; }
     }
     free(buf);
@@ -1108,7 +1219,7 @@ STM_TEST(p7cas9_recv_cold_unprovisioned_target_dataset_rollback) {
     STM_ASSERT_EQ(n_ext, (size_t)0);
 
     stm_send_close(sh);
-    stm_recv_close(rh);  /* Drains chunks_seen → refcount=0. */
+    sr_recv_close(rh);  /* Drains chunks_seen → refcount=0. */
 
     /* Force target commit + auto_gc sweep AFTER drain. */
     STM_ASSERT_OK(stm_fs_commit(tgt.fs));
@@ -1135,11 +1246,11 @@ STM_TEST(p7cas9_recv_cold_hash_mismatch_leaves_state_clean) {
     stm_send_handle *sh = NULL;
     STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     uint8_t hbuf[256];
     size_t out_len = 0, needed = 0;
     STM_ASSERT_OK(stm_send_next(sh, hbuf, sizeof hbuf, &out_len, &needed));
-    STM_ASSERT_OK(stm_recv_apply(rh, hbuf, out_len));
+    STM_ASSERT_OK(sr_recv_apply(rh, hbuf, out_len));
 
     /* Hand-craft a CHUNK record with wrong hash. */
     uint8_t plain[4096];
@@ -1158,7 +1269,7 @@ STM_TEST(p7cas9_recv_cold_hash_mismatch_leaves_state_clean) {
     memcpy(rec + STM_SEND_RECORD_HDR_LEN + STM_SEND_CHUNK_HASH_LEN,
               plain, sizeof plain);
 
-    STM_ASSERT_ERR(stm_recv_apply(rh, rec, total), STM_EBADTAG);
+    STM_ASSERT_ERR(sr_recv_apply(rh, rec, total), STM_EBADTAG);
 
     stm_cas_index *tgt_cas = stm_sync_cas_index(tgt_sync);
     size_t n_cas = 999;
@@ -1172,7 +1283,7 @@ STM_TEST(p7cas9_recv_cold_hash_mismatch_leaves_state_clean) {
 
     free(rec);
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&src);
     testpool_teardown(&tgt);
 }
@@ -1206,10 +1317,10 @@ STM_TEST(p7cas9_send_cold_replica_fallback_on_corrupt_primary) {
     stm_send_handle *sh = NULL;
     STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     uint8_t out[4096] = {0};
     size_t got = 0;
@@ -1253,7 +1364,7 @@ static stm_status pipe_and_count(stm_send_handle *sh, stm_recv_handle *rh,
         else if (type == 0x02) (*out_n_extent_recs)++;
         *out_total_bytes += out_len;
 
-        stm_status ra = stm_recv_apply(rh, buf, out_len);
+        stm_status ra = sr_recv_apply(rh, buf, out_len);
         STM_ASSERT_OK(ra);
         if (ra != STM_OK) { free(buf); return ra; }
     }
@@ -1277,7 +1388,7 @@ STM_TEST(p7cas10_chunk_store_roundtrip_single_cold_extent) {
     stm_send_handle *sh = NULL;
     STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
 
     size_t n_chunks = 0, n_extents = 0, total_bytes = 0;
     STM_ASSERT_OK(pipe_and_count(sh, rh, &n_chunks, &n_extents, &total_bytes));
@@ -1285,7 +1396,7 @@ STM_TEST(p7cas10_chunk_store_roundtrip_single_cold_extent) {
     STM_ASSERT_EQ(n_extents, (size_t)1);
 
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     uint8_t out[4096] = {0};
     size_t got = 0;
@@ -1323,7 +1434,7 @@ STM_TEST(p7cas10_dedupes_three_cold_extents_to_one_chunk) {
     stm_send_handle *sh = NULL;
     STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
 
     size_t n_chunks = 0, n_extents = 0, total_bytes = 0;
     STM_ASSERT_OK(pipe_and_count(sh, rh, &n_chunks, &n_extents, &total_bytes));
@@ -1331,7 +1442,7 @@ STM_TEST(p7cas10_dedupes_three_cold_extents_to_one_chunk) {
     STM_ASSERT_EQ(n_extents, (size_t)3);
 
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Target preserves dedup at rest: 1 CAS entry, 3 cold extent
      * records all referencing the same hash. */
@@ -1384,7 +1495,7 @@ STM_TEST(p7cas10_mixed_hot_and_cold_with_dedup) {
     stm_send_handle *sh = NULL;
     STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
 
     size_t n_chunks = 0, n_extents = 0, total_bytes = 0;
     STM_ASSERT_OK(pipe_and_count(sh, rh, &n_chunks, &n_extents, &total_bytes));
@@ -1392,7 +1503,7 @@ STM_TEST(p7cas10_mixed_hot_and_cold_with_dedup) {
     STM_ASSERT_EQ(n_extents, (size_t)6);   /* 2 hot + 4 cold extents */
 
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     stm_cas_index *tgt_cas = stm_sync_cas_index(tgt_sync);
     size_t n_cas = 0;
@@ -1432,11 +1543,11 @@ STM_TEST(p7cas10_recv_refuses_cold_extent_without_prior_chunk) {
     stm_send_handle *sh = NULL;
     STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     uint8_t hbuf[256];
     size_t out_len = 0, needed = 0;
     STM_ASSERT_OK(stm_send_next(sh, hbuf, sizeof hbuf, &out_len, &needed));
-    STM_ASSERT_OK(stm_recv_apply(rh, hbuf, out_len));
+    STM_ASSERT_OK(sr_recv_apply(rh, hbuf, out_len));
 
     /* Hand-craft a COLD EXTENT (body 64 bytes) referencing a hash
      * the receiver has never seen. */
@@ -1454,10 +1565,10 @@ STM_TEST(p7cas10_recv_refuses_cold_extent_without_prior_chunk) {
     rec[STM_SEND_RECORD_HDR_LEN + 17] = 0x10;  /* len = 4096 */
     memcpy(rec + STM_SEND_RECORD_HDR_LEN + 32, fake_hash, 32);
 
-    STM_ASSERT_ERR(stm_recv_apply(rh, rec, total), STM_ECORRUPT);
+    STM_ASSERT_ERR(sr_recv_apply(rh, rec, total), STM_ECORRUPT);
 
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&src);
     testpool_teardown(&tgt);
 }
@@ -1476,11 +1587,11 @@ STM_TEST(p7cas10_recv_refuses_duplicate_chunk_in_stream) {
     stm_send_handle *sh = NULL;
     STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     uint8_t hbuf[256];
     size_t out_len = 0, needed = 0;
     STM_ASSERT_OK(stm_send_next(sh, hbuf, sizeof hbuf, &out_len, &needed));
-    STM_ASSERT_OK(stm_recv_apply(rh, hbuf, out_len));
+    STM_ASSERT_OK(sr_recv_apply(rh, hbuf, out_len));
 
     /* Build a valid CHUNK record. */
     uint8_t plain[4096];
@@ -1500,9 +1611,9 @@ STM_TEST(p7cas10_recv_refuses_duplicate_chunk_in_stream) {
               plain, sizeof plain);
 
     /* First CHUNK: accepted. */
-    STM_ASSERT_OK(stm_recv_apply(rh, rec, total));
+    STM_ASSERT_OK(sr_recv_apply(rh, rec, total));
     /* Second CHUNK with same hash: refused. */
-    STM_ASSERT_ERR(stm_recv_apply(rh, rec, total), STM_ECORRUPT);
+    STM_ASSERT_ERR(sr_recv_apply(rh, rec, total), STM_ECORRUPT);
 
     /* R61 P3-4: even though recv is now in RECV_FAILED, recv_close
      * MUST drain chunks_seen so the first CHUNK's intern bump is
@@ -1510,7 +1621,7 @@ STM_TEST(p7cas10_recv_refuses_duplicate_chunk_in_stream) {
      * recv_close + commit, the target's CAS should be empty. */
     free(rec);
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     STM_ASSERT_OK(stm_fs_commit(tgt.fs));
 
@@ -1532,7 +1643,7 @@ STM_TEST(p7cas10_orphan_chunk_reclaimed_after_close_and_commit) {
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
 
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
 
     /* Send a HEADER record from a fresh empty source. */
     testpool src; testpool_setup(&src, "p7cas10_orphan_src", POOL_UUID_SRC);
@@ -1542,7 +1653,7 @@ STM_TEST(p7cas10_orphan_chunk_reclaimed_after_close_and_commit) {
     uint8_t hbuf[256];
     size_t hlen = 0, needed = 0;
     STM_ASSERT_OK(stm_send_next(sh, hbuf, sizeof hbuf, &hlen, &needed));
-    STM_ASSERT_OK(stm_recv_apply(rh, hbuf, hlen));
+    STM_ASSERT_OK(sr_recv_apply(rh, hbuf, hlen));
 
     /* Hand-craft a CHUNK record with valid hash + plaintext. */
     uint8_t plain[1024];
@@ -1560,7 +1671,7 @@ STM_TEST(p7cas10_orphan_chunk_reclaimed_after_close_and_commit) {
     memcpy(rec + STM_SEND_RECORD_HDR_LEN, hash.bytes, 32);
     memcpy(rec + STM_SEND_RECORD_HDR_LEN + STM_SEND_CHUNK_HASH_LEN,
               plain, sizeof plain);
-    STM_ASSERT_OK(stm_recv_apply(rh, rec, total));
+    STM_ASSERT_OK(sr_recv_apply(rh, rec, total));
 
     /* CAS now has the chunk at refcount=1 (from intern). */
     stm_cas_index *tgt_cas = stm_sync_cas_index(tgt_sync);
@@ -1570,7 +1681,7 @@ STM_TEST(p7cas10_orphan_chunk_reclaimed_after_close_and_commit) {
 
     free(rec);
     stm_send_close(sh);
-    stm_recv_close(rh);  /* Drains chunks_seen → refcount=0. */
+    sr_recv_close(rh);  /* Drains chunks_seen → refcount=0. */
 
     /* Commit + auto_gc reclaims. */
     STM_ASSERT_OK(stm_fs_commit(tgt.fs));
@@ -1611,10 +1722,10 @@ STM_TEST(p7cas10_pre_populated_target_chunk_bumps_then_balances) {
     stm_send_handle *sh = NULL;
     STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
 
     /* Target still has 1 CAS entry (HIT path on intern), now
      * referenced by 2 extents (pre-existing ino 99 + recv'd ino 1).
@@ -1649,7 +1760,7 @@ STM_TEST(p7cas10_recv_refuses_chunk_before_header) {
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
 
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
 
     uint8_t plain[256];
     memset(plain, 0x33, sizeof plain);
@@ -1666,10 +1777,10 @@ STM_TEST(p7cas10_recv_refuses_chunk_before_header) {
     memcpy(rec + STM_SEND_RECORD_HDR_LEN, hash.bytes, 32);
     memcpy(rec + STM_SEND_RECORD_HDR_LEN + STM_SEND_CHUNK_HASH_LEN,
               plain, sizeof plain);
-    STM_ASSERT_ERR(stm_recv_apply(rh, rec, total), STM_ECORRUPT);
+    STM_ASSERT_ERR(sr_recv_apply(rh, rec, total), STM_ECORRUPT);
 
     free(rec);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&tgt);
 }
 
@@ -1681,7 +1792,7 @@ STM_TEST(p7cas10_v1_stream_refused_by_v2_receiver) {
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
 
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
 
     uint8_t rec[STM_SEND_RECORD_HDR_LEN + STM_SEND_HEADER_BODY_LEN] = {0};
     rec[0] = 0x01;  /* type = HEADER */
@@ -1695,9 +1806,9 @@ STM_TEST(p7cas10_v1_stream_refused_by_v2_receiver) {
     rec[STM_SEND_RECORD_HDR_LEN + 4] = 0x01;
     /* rest of body zero */
 
-    STM_ASSERT_ERR(stm_recv_apply(rh, rec, sizeof rec), STM_EBADVERSION);
+    STM_ASSERT_ERR(sr_recv_apply(rh, rec, sizeof rec), STM_EBADVERSION);
 
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&tgt);
 }
 
@@ -1711,7 +1822,7 @@ STM_TEST(p7cas10_chunk_record_refuses_unknown_flag_bits) {
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
 
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
 
     /* HEADER prep. */
     testpool src; testpool_setup(&src, "p7cas10_chunk_flag_src", POOL_UUID_SRC);
@@ -1721,7 +1832,7 @@ STM_TEST(p7cas10_chunk_record_refuses_unknown_flag_bits) {
     uint8_t hbuf[256];
     size_t hlen = 0, needed = 0;
     STM_ASSERT_OK(stm_send_next(sh, hbuf, sizeof hbuf, &hlen, &needed));
-    STM_ASSERT_OK(stm_recv_apply(rh, hbuf, hlen));
+    STM_ASSERT_OK(sr_recv_apply(rh, hbuf, hlen));
 
     uint8_t plain[256];
     memset(plain, 0x77, sizeof plain);
@@ -1740,11 +1851,11 @@ STM_TEST(p7cas10_chunk_record_refuses_unknown_flag_bits) {
     memcpy(rec + STM_SEND_RECORD_HDR_LEN + STM_SEND_CHUNK_HASH_LEN,
               plain, sizeof plain);
 
-    STM_ASSERT_ERR(stm_recv_apply(rh, rec, total), STM_ECORRUPT);
+    STM_ASSERT_ERR(sr_recv_apply(rh, rec, total), STM_ECORRUPT);
 
     free(rec);
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&src);
     testpool_teardown(&tgt);
 }
@@ -1763,7 +1874,7 @@ STM_TEST(p7cas16_v2_stream_refused_by_v3_receiver) {
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
 
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
 
     uint8_t rec[STM_SEND_RECORD_HDR_LEN + STM_SEND_HEADER_BODY_LEN] = {0};
     rec[0] = 0x01;  /* type = HEADER */
@@ -1776,9 +1887,9 @@ STM_TEST(p7cas16_v2_stream_refused_by_v3_receiver) {
     /* body[4..8] = version = 2 (le32) — stale at v3 */
     rec[STM_SEND_RECORD_HDR_LEN + 4] = 0x02;
 
-    STM_ASSERT_ERR(stm_recv_apply(rh, rec, sizeof rec), STM_EBADVERSION);
+    STM_ASSERT_ERR(sr_recv_apply(rh, rec, sizeof rec), STM_EBADVERSION);
 
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&tgt);
 }
 
@@ -1809,7 +1920,7 @@ STM_TEST(p7cas16_1mib_hot_extent_roundtrip) {
     stm_send_handle *sh = NULL;
     STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(tgt_sync, 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
 
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
 
@@ -1823,7 +1934,7 @@ STM_TEST(p7cas16_1mib_hot_extent_roundtrip) {
     free(plain);
     free(out);
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     testpool_teardown(&src);
     testpool_teardown(&tgt);
 }
@@ -1858,35 +1969,35 @@ STM_TEST(p7val3_full_then_chained_incremental_roundtrip) {
 
     /* Step 1: pre-snap_1 LIVE state — ino 1 has [d_1_a]. */
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, d_1_a, sizeof d_1_a));
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
 
     uint64_t snap_1 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(snap_src, 1, "v3_snap_1", 0,
+    STM_ASSERT_OK(sr_snapshot_create(snap_src, 1, "v3_snap_1", 0,
                                           0, NULL,
                                           stm_sync_current_gen(s_src), &snap_1));
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
 
     /* Step 2: between snap_1 and snap_2 — ino 1 grows, ino 2 created. */
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 4096, d_1_b, sizeof d_1_b));
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 2, 0,    d_2_a, sizeof d_2_a));
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
 
     uint64_t snap_2 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(snap_src, 1, "v3_snap_2", 0,
+    STM_ASSERT_OK(sr_snapshot_create(snap_src, 1, "v3_snap_2", 0,
                                           0, NULL,
                                           stm_sync_current_gen(s_src), &snap_2));
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
 
     /* Step 3: between snap_2 and snap_3 — overwrite ino 1 prefix; new ino 3. */
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0,    d_1_c, sizeof d_1_c));
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 3, 0,    d_3_a, sizeof d_3_a));
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
 
     uint64_t snap_3 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(snap_src, 1, "v3_snap_3", 0,
+    STM_ASSERT_OK(sr_snapshot_create(snap_src, 1, "v3_snap_3", 0,
                                           0, NULL,
                                           stm_sync_current_gen(s_src), &snap_3));
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
 
     /* ----- Phase A: FULL SEND from source into a fresh receiver. ----- */
     /* Live source state at this point:
@@ -1898,11 +2009,11 @@ STM_TEST(p7val3_full_then_chained_incremental_roundtrip) {
         stm_send_handle *sh = NULL;
         STM_ASSERT_OK(stm_send_init(s_src, 1, 0, 0, &sh));
         stm_recv_handle *rh = NULL;
-        STM_ASSERT_OK(stm_recv_init(s_tgt, 1, &rh));
+        STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
         STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
         stm_send_close(sh);
-        stm_recv_close(rh);
-        STM_ASSERT_OK(stm_sync_commit(s_tgt));
+        sr_recv_close(rh);
+        STM_ASSERT_OK(sr_commit(s_tgt));
     }
 
     /* Verify receiver matches source LIVE state after full send. */
@@ -1921,24 +2032,24 @@ STM_TEST(p7val3_full_then_chained_incremental_roundtrip) {
     /* ----- Phase B: more changes on source, take snap_4 ----- */
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 2, 0, d_2_b, sizeof d_2_b));   /* overwrite ino 2 */
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 4, 0, d_4_a, sizeof d_4_a));   /* new ino 4 */
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
 
     uint64_t snap_4 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(snap_src, 1, "v3_snap_4", 0,
+    STM_ASSERT_OK(sr_snapshot_create(snap_src, 1, "v3_snap_4", 0,
                                           0, NULL,
                                           stm_sync_current_gen(s_src), &snap_4));
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
 
     /* INCREMENTAL send (snap_3 → snap_4) — ships ONLY the post-snap_3 deltas. */
     {
         stm_send_handle *sh = NULL;
         STM_ASSERT_OK(stm_send_init(s_src, 1, snap_3, snap_4, &sh));
         stm_recv_handle *rh = NULL;
-        STM_ASSERT_OK(stm_recv_init(s_tgt, 1, &rh));
+        STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
         STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
         stm_send_close(sh);
-        stm_recv_close(rh);
-        STM_ASSERT_OK(stm_sync_commit(s_tgt));
+        sr_recv_close(rh);
+        STM_ASSERT_OK(sr_commit(s_tgt));
     }
 
     /* After the incremental, receiver matches source LIVE: ino 2 now has
@@ -1962,32 +2073,32 @@ STM_TEST(p7val3_full_then_chained_incremental_roundtrip) {
      * caller-driven snap_create at recv-finish time. ----- */
     stm_snapshot_index *snap_tgt = stm_sync_snapshot_index(s_tgt);
     uint64_t snap_tgt_4 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(snap_tgt, 1, "v3_snap_4_replica", 0,
+    STM_ASSERT_OK(sr_snapshot_create(snap_tgt, 1, "v3_snap_4_replica", 0,
                                           0, NULL,
                                           stm_sync_current_gen(s_tgt),
                                           &snap_tgt_4));
-    STM_ASSERT_OK(stm_sync_commit(s_tgt));
+    STM_ASSERT_OK(sr_commit(s_tgt));
     STM_ASSERT_TRUE(snap_tgt_4 != 0);
 
     /* ----- Phase D: another delta cycle. Source: snap_5; receiver applies. ----- */
     uint8_t d_3_b[4096]; memset(d_3_b, 0xB3, sizeof d_3_b);
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 3, 0, d_3_b, sizeof d_3_b));
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
 
     uint64_t snap_5 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(snap_src, 1, "v3_snap_5", 0,
+    STM_ASSERT_OK(sr_snapshot_create(snap_src, 1, "v3_snap_5", 0,
                                           0, NULL,
                                           stm_sync_current_gen(s_src), &snap_5));
-    STM_ASSERT_OK(stm_sync_commit(s_src));
+    STM_ASSERT_OK(sr_commit(s_src));
     {
         stm_send_handle *sh = NULL;
         STM_ASSERT_OK(stm_send_init(s_src, 1, snap_4, snap_5, &sh));
         stm_recv_handle *rh = NULL;
-        STM_ASSERT_OK(stm_recv_init(s_tgt, 1, &rh));
+        STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
         STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
         stm_send_close(sh);
-        stm_recv_close(rh);
-        STM_ASSERT_OK(stm_sync_commit(s_tgt));
+        sr_recv_close(rh);
+        STM_ASSERT_OK(sr_commit(s_tgt));
     }
     {
         uint8_t out[4096] = {0}; size_t got = 0;
@@ -2077,10 +2188,10 @@ STM_TEST(p7val3_roundtrip_preserves_hot_cold_extent_kinds) {
         stm_send_handle *sh = NULL;
         STM_ASSERT_OK(stm_send_init(s_src, 1, 0, 0, &sh));
         stm_recv_handle *rh = NULL;
-        STM_ASSERT_OK(stm_recv_init(s_tgt, 1, &rh));
+        STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
         STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
         stm_send_close(sh);
-        stm_recv_close(rh);
+        sr_recv_close(rh);
         STM_ASSERT_OK(stm_fs_commit(tgt.fs));
     }
 
@@ -2155,10 +2266,10 @@ STM_TEST(p7val3_roundtrip_preserves_cross_ino_cold_dedup) {
         stm_send_handle *sh = NULL;
         STM_ASSERT_OK(stm_send_init(s_src, 1, 0, 0, &sh));
         stm_recv_handle *rh = NULL;
-        STM_ASSERT_OK(stm_recv_init(s_tgt, 1, &rh));
+        STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
         STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
         stm_send_close(sh);
-        stm_recv_close(rh);
+        sr_recv_close(rh);
         STM_ASSERT_OK(stm_fs_commit(tgt.fs));
     }
 
@@ -2190,10 +2301,10 @@ static void send_ds_window_to(testpool *src, uint64_t ds, testpool *tgt, uint64_
     STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src->fs), ds, from, to, &sh));
     if (!sh) return;
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(stm_fs_sync_for_test(tgt->fs), 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(stm_fs_sync_for_test(tgt->fs), 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     stm_sync_dcache_drain_for_test(stm_fs_sync_for_test(tgt->fs));
 }
 
@@ -2391,9 +2502,9 @@ static void hold_expect_released(testpool *p, uint64_t old, uint64_t len)
 static void hold_stream_to(stm_send_handle *sh, testpool *tgt)
 {
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_recv_init(stm_fs_sync_for_test(tgt->fs), 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(stm_fs_sync_for_test(tgt->fs), 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
-    stm_recv_close(rh);
+    sr_recv_close(rh);
     stm_sync_dcache_drain_for_test(stm_fs_sync_for_test(tgt->fs));
 }
 
@@ -3353,10 +3464,10 @@ static void x5_send(testpool *src, testpool *tgt)
     stm_send_handle *sh = NULL;
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src->fs), 1, 0, 0, &sh));
-    STM_ASSERT_OK(stm_recv_init(stm_fs_sync_for_test(tgt->fs), 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(stm_fs_sync_for_test(tgt->fs), 1, &rh));
     if (sh && rh) STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     if (sh) stm_send_close(sh);
-    if (rh) stm_recv_close(rh);
+    if (rh) sr_recv_close(rh);
 }
 
 /* Before, the send answered STM_ECORRUPT at the record (the wire caps a
@@ -3544,7 +3655,7 @@ static void x5_send_checking_the_parent_buffer(testpool *src, testpool *tgt)
     stm_send_handle *sh = NULL;
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src->fs), 1, 0, 0, &sh));
-    STM_ASSERT_OK(stm_recv_init(stm_fs_sync_for_test(tgt->fs), 1, &rh));
+    STM_ASSERT_OK(sr_recv_init(stm_fs_sync_for_test(tgt->fs), 1, &rh));
     uint8_t *rec = malloc(STM_SEND_RECORD_MAX_LEN);
     STM_ASSERT(rec != NULL);
     unsigned held = 0;
@@ -3558,7 +3669,7 @@ static void x5_send_checking_the_parent_buffer(testpool *src, testpool *tgt)
             if (r != STM_OK) break;
             STM_ASSERT(stm_send_parent_fits_for_test(sh));
             if (stm_send_parent_held_for_test(sh)) held++;
-            stm_status a = stm_recv_apply(rh, rec, n);
+            stm_status a = sr_recv_apply(rh, rec, n);
             STM_ASSERT_OK(a);
             if (a != STM_OK) break;
         }
@@ -3567,7 +3678,7 @@ static void x5_send_checking_the_parent_buffer(testpool *src, testpool *tgt)
     STM_ASSERT(held > 0u);
     free(rec);
     if (sh) stm_send_close(sh);
-    if (rh) stm_recv_close(rh);
+    if (rh) sr_recv_close(rh);
 }
 
 /* The parent's blocks stay kept for its pieces' CHUNKs (read after the
@@ -3778,10 +3889,10 @@ STM_TEST(x5_a_clones_send_cuts_its_origins_long_records) {
         stm_send_handle *sh = NULL;
         STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), clone_id, 0, 0, &sh));
         stm_recv_handle *rh = NULL;
-        STM_ASSERT_OK(stm_recv_init(stm_fs_sync_for_test(tgt.fs), 1, &rh));
+        STM_ASSERT_OK(sr_recv_init(stm_fs_sync_for_test(tgt.fs), 1, &rh));
         if (sh && rh) STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
         if (sh) stm_send_close(sh);
-        if (rh) stm_recv_close(rh);
+        if (rh) sr_recv_close(rh);
         x5_census t = x5_count(tgt.fs, 1);
         STM_ASSERT_EQ(t.n_over, (size_t)0);
         STM_ASSERT_EQ(t.next_off, (uint64_t)X5_LEN);

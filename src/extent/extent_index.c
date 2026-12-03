@@ -147,6 +147,9 @@ static inline void must_unlock(pthread_mutex_t *m) {
 #define EX_KEY_BODY_LEN         16u                          /* ino + off */
 #define EX_KEY_LEN              (1u + EX_KEY_BODY_LEN)       /* 17 */
 #define EX_VAL_LEN              108u                         /* P7-CAS-11 / v21 */
+_Static_assert(EX_KEY_LEN == STM_EXTENT_RECORD_KEY_BYTES &&
+               EX_VAL_LEN == STM_EXTENT_RECORD_VALUE_BYTES,
+               "extent.h's record sizes are the index's");
 
 struct stm_extent_index {
     pthread_mutex_t       lock;
@@ -3030,6 +3033,79 @@ stm_status stm_extent_count(const stm_extent_index *idx,
     return STM_OK;
 }
 
+typedef struct {
+    size_t     n, limit;
+    stm_status err;
+} ex_count_upto_ctx;
+
+static int ex_count_upto_cb(const void *k, size_t klen,
+                            const void *v, size_t vlen, void *ctx_)
+{
+    ex_count_upto_ctx *c = ctx_;
+    (void)v;
+    (void)vlen;
+    uint64_t ino = 0, off = 0;
+    stm_status ks = ex_decode_key(k, klen, &ino, &off);
+    if (ks != STM_OK) { c->err = ks; return 1; }
+    return ++c->n >= c->limit;
+}
+
+stm_status stm_extent_count_for_ino_upto(const stm_extent_index *idx,
+                                         uint64_t dataset_id, uint64_t ino,
+                                         size_t limit, size_t *out_count) {
+    if (!idx || !out_count) return STM_EINVAL;
+    *out_count = 0;
+    if (dataset_id == 0 || ino == 0) return STM_EINVAL;
+    if (limit == 0) return STM_OK;
+
+    pthread_mutex_t *lock = ex_lock(idx);
+    must_lock(lock);
+    stm_extent_index *m = (stm_extent_index *)idx;
+    if (m->ds_idx == NULL) {
+        must_unlock(lock);
+        return STM_EINVAL;
+    }
+    stm_btree_engine *eng = NULL;
+    stm_status es = ex_get_engine_locked(m, dataset_id, &eng);
+    if (es != STM_OK) {
+        must_unlock(lock);
+        return es == STM_ENOENT ? STM_OK : es;
+    }
+    uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
+    stm_status k1 = ex_encode_key(ino, 0u,         lo);
+    stm_status k2 = ex_encode_key(ino, UINT64_MAX, hi);
+    if (k1 != STM_OK || k2 != STM_OK) {
+        must_unlock(lock);
+        return k1 != STM_OK ? k1 : k2;
+    }
+    stm_ebr_thread *ebr = stm_ebr_thread_current();
+    if (!ebr) {
+        must_unlock(lock);
+        return STM_ENOMEM;
+    }
+    /* As ex_collect_in_ino_locked: a fresh pin and count per attempt. */
+    ex_count_upto_ctx c = { .n = 0, .limit = limit, .err = STM_OK };
+    stm_status ss = STM_EBUSY;
+    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
+         attempt++) {
+        c.n = 0;
+        c.err = STM_OK;
+        stm_ebr_enter(ebr);
+        ss = stm_btree_engine_scan_range_concurrent(eng, ebr,
+                                                    lo, EX_KEY_LEN,
+                                                    hi, EX_KEY_LEN,
+                                                    ex_count_upto_cb, &c);
+        stm_ebr_exit(ebr);
+        if (ss != STM_EBUSY) break;
+        sched_yield();
+    }
+    must_unlock(lock);
+    if (ss != STM_OK) return ss;
+    if (c.err != STM_OK) return c.err;
+    *out_count = c.n;
+    return STM_OK;
+}
+
 stm_status stm_extent_count_for_ino(const stm_extent_index *idx,
                                        uint64_t dataset_id, uint64_t ino,
                                        size_t *out_count) {
@@ -3122,6 +3198,15 @@ stm_status stm_extent_count_for_ino(const stm_extent_index *idx,
  * (the per-module decoder enforces the 16-byte body length on every
  * read-back).
  * ========================================================================= */
+
+stm_status stm_extent_ino_key_bounds(uint64_t ino,
+                                     uint8_t lo[STM_EXTENT_RECORD_KEY_BYTES],
+                                     uint8_t hi[STM_EXTENT_RECORD_KEY_BYTES])
+{
+    if (!lo || !hi) return STM_EINVAL;
+    stm_status s = ex_encode_key(ino, 0u, lo);
+    return s == STM_OK ? ex_encode_key(ino, UINT64_MAX, hi) : s;
+}
 
 static stm_status ex_encode_key(uint64_t ino, uint64_t off,
                                   uint8_t out[EX_KEY_LEN]) {

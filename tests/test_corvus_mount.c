@@ -69,6 +69,9 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+static void corvus_claim_promote(stm_fs *fs, uint64_t ds, uint64_t ino);
+static void corvus_claim_record(stm_fs *fs, uint64_t ds);
+
 #define TEST_DEVICE_BYTES      (UINT64_C(16) * 1024u * 1024u)
 #define TEST_BOOTSTRAP_BYTES   (UINT64_C(8)  * 1024u * 1024u)
 
@@ -1989,10 +1992,14 @@ STM_TEST(corvus_logout_drains_only_its_own_dataset) {
  * goes there: not by fadvise, a migrate, the policy or a receive. The
  * sibling's file, one variable away, does. */
 /* Send `src` whole and receive it into `dst`; the first failing status,
- * and in *failed_type the type of the record it failed on. */
-static stm_status seal_send_recv(stm_sync *sync, uint64_t src, uint64_t dst,
+ * and in *failed_type the type of the record it failed on. Each record
+ * the receive applies behind the fs is admitted first: an extent record
+ * and a piece, and a delete and a drop for each record it may replace,
+ * one a block of the record at most. */
+static stm_status seal_send_recv(stm_fs *fs, uint64_t src, uint64_t dst,
                                  uint32_t *failed_type)
 {
+    stm_sync *sync = stm_fs_sync(fs);
     *failed_type = 0;
     stm_send_handle *sh = NULL;
     stm_recv_handle *rh = NULL;
@@ -2013,6 +2020,9 @@ static stm_status seal_send_recv(stm_sync *sync, uint64_t src, uint64_t dst,
             continue;
         }
         if (sn != STM_OK) { rc = sn; break; }
+        uint64_t d = (uint64_t)len / 4096u + 1u;
+        stm_sync_store_growth g = { .data_pieces = 1u, .data_drops = d };
+        STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, dst, 1u, d, &g));
         rc = stm_recv_apply(rh, buf, len);
         if (rc != STM_OK) {
             *failed_type = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8)
@@ -2068,18 +2078,22 @@ STM_TEST(corvus_sealed_home_never_moves_to_the_cold_tier) {
                                      0600, 1000, 1000, &rh));
     STM_ASSERT_OK(stm_fs_create_file(sp.fs, sib, 1, (const uint8_t *)"rcv", 3,
                                      0600, 1000, 1000, &rs));
+    corvus_claim_record(sp.fs, home);
     STM_ASSERT_ERR(stm_sync_recv_cold_extent(sync, home, rh, 0, sizeof plain,
                                              hh.bytes, plain, sizeof plain),
                    STM_ENOTSUPPORTED);
     /* The control, then a reference to the chunk it interned. */
+    corvus_claim_record(sp.fs, sib);
     STM_ASSERT_OK(stm_sync_recv_cold_extent(sync, sib, rs, 0, sizeof plain,
                                             hh.bytes, plain, sizeof plain));
+    corvus_claim_record(sp.fs, home);
     STM_ASSERT_ERR(stm_sync_recv_cold_extent_ref(sync, home, rh, 0,
                                                  sizeof plain, hh.bytes),
                    STM_ENOTSUPPORTED);
     uint64_t rs2 = 0;
     STM_ASSERT_OK(stm_fs_create_file(sp.fs, sib, 1, (const uint8_t *)"rcv2", 4,
                                      0600, 1000, 1000, &rs2));
+    corvus_claim_record(sp.fs, sib);
     STM_ASSERT_OK(stm_sync_recv_cold_extent_ref(sync, sib, rs2, 0,
                                                 sizeof plain, hh.bytes));
     STM_ASSERT_OK(stm_fs_fadvise(sp.fs, sib, sp.sib.big, 0, 4096,
@@ -2095,10 +2109,10 @@ STM_TEST(corvus_sealed_home_never_moves_to_the_cold_tier) {
     STM_ASSERT_OK(stm_fs_create_dataset(sp.fs, 1, "sib2", &sib2));
     STM_ASSERT_OK(stm_fs_init_dataset_root(sp.fs, sib2, 0700, 1000, 1000, &r2));
     uint32_t failed_type = 0;
-    STM_ASSERT_ERR(seal_send_recv(sync, sib, home, &failed_type),
+    STM_ASSERT_ERR(seal_send_recv(sp.fs, sib, home, &failed_type),
                    STM_ENOTSUPPORTED);
     STM_ASSERT_EQ(failed_type, (uint32_t)STM_SEND_REC_CHUNK);
-    STM_ASSERT_OK(seal_send_recv(sync, sib, sib2, &failed_type));
+    STM_ASSERT_OK(seal_send_recv(sp.fs, sib, sib2, &failed_type));
     STM_ASSERT_OK(stm_fs_commit(sp.fs));
 
     /* Logged out, and remounted with no session, the home's file reads
@@ -3292,6 +3306,40 @@ static seal_ext_sum seal_extents(stm_fs *fs, uint64_t ds, uint64_t ino)
     return c;
 }
 
+typedef struct {
+    uint64_t blocks, n;
+} corvus_cold_sum;
+
+static bool corvus_cold_sum_cb(const stm_extent_record *e, void *c_)
+{
+    corvus_cold_sum *c = c_;
+    if (e->kind == STM_EXTENT_KIND_COLD) {
+        c->blocks += (e->len + 4095u) / 4096u;
+        c->n++;
+    }
+    return true;
+}
+
+/* Admit, in the current epoch, what promoting every COLD record of
+ * (ds, ino) can write behind the fs: a record and a piece a block at
+ * most, and each record's delete and its chunk's drop. */
+static void corvus_claim_promote(stm_fs *fs, uint64_t ds, uint64_t ino)
+{
+    corvus_cold_sum c = { 0, 0 };
+    STM_ASSERT_OK(stm_extent_iter(stm_sync_extent_index(stm_fs_sync(fs)), ds,
+                                  ino, corvus_cold_sum_cb, &c));
+    stm_sync_store_growth g = { .data_pieces = c.blocks, .data_drops = c.n };
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, ds, c.blocks, c.n, &g));
+}
+
+/* Admit, in the current epoch, one extent record a receive writes behind
+ * the fs: its put (over a record it may replace), a piece and a drop. */
+static void corvus_claim_record(stm_fs *fs, uint64_t ds)
+{
+    stm_sync_store_growth g = { .data_pieces = 1u, .data_drops = 1u };
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, ds, 1u, 1u, &g));
+}
+
 /* The file's bytes [off, off + len) are want's. */
 static void seal_read_eq(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t off,
                          const uint8_t *want, size_t len)
@@ -3724,8 +3772,10 @@ STM_TEST(corvus_login_promote_moves_a_step_at_a_time_and_stops_at_a_logout) {
     STM_ASSERT_EQ(a.cold + z.cold, 2);
     uint64_t left = a.cold ? c[0] : c[1];
     stm_sync_promote_step ps;
+    corvus_claim_promote(sp.fs, sp.home.ds, left);
     STM_ASSERT_ERR(stm_sync_promote_to_hot_bounded(sync, sp.home.ds, left, 0u,
-                                                   STEP, &ps), STM_ELOCKED);
+                                                   STEP, NULL, NULL, &ps),
+                   STM_ELOCKED);
     STM_ASSERT_EQ(ps.bytes, 0u);
     STM_ASSERT_EQ(ps.tried, 0u);
     STM_ASSERT(ps.more);
@@ -3758,8 +3808,10 @@ STM_TEST(corvus_clone_of_a_home_cannot_promote_its_shared_cold_record) {
     STM_ASSERT_OK(stm_fs_commit(sp.fs));
     for (int leg = 0; leg < 2; leg++) {
         if (leg == 1) STM_ASSERT_OK(stm_fs_evict_dek(sp.fs, sp.home.ds));
+        corvus_claim_promote(sp.fs, clone[0], sp.home.big);
         STM_ASSERT_ERR(stm_sync_promote_to_hot(sync, clone[0], sp.home.big),
                        STM_ENOTSUPPORTED);
+        corvus_claim_promote(sp.fs, clone[0], sp.home.big);
         STM_ASSERT_ERR(stm_sync_promote_cold_at(sync, clone[0], sp.home.big, 0, NULL),
                        STM_ENOTSUPPORTED);
         stm_extent_record r;
@@ -3769,6 +3821,7 @@ STM_TEST(corvus_clone_of_a_home_cannot_promote_its_shared_cold_record) {
         STM_ASSERT_EQ((int)r.kind, (int)STM_EXTENT_KIND_COLD);
         STM_ASSERT_EQ(r.origin_dataset_id, sp.home.ds);
     }
+    corvus_claim_promote(sp.fs, clone[1], sp.sib.big);
     STM_ASSERT_OK(stm_sync_promote_to_hot(sync, clone[1], sp.sib.big));
     STM_ASSERT_EQ(seal_extent_kind(sp.fs, clone[1], sp.sib.big),
                   STM_EXTENT_KIND_HOT);
@@ -3928,6 +3981,7 @@ STM_TEST(corvus_promote_whose_second_piece_insert_fails_wedges) {
     seal_ext_sum e = seal_extents(sp.fs, sp.sib.ds, f);
     STM_ASSERT(e.big_len > STM_FS_RECORDSIZE_MAX);
     stm_extent_fail_next_put_for_test(stm_sync_extent_index(sync), 2u, STM_ENOMEM);
+    corvus_claim_promote(sp.fs, sp.sib.ds, f);
     stm_status pr = stm_sync_promote_cold_at(sync, sp.sib.ds, f, e.big_off, NULL);
     stm_extent_fail_next_put_for_test(stm_sync_extent_index(sync), 0u, STM_OK);
     STM_ASSERT_ERR(pr, STM_EWEDGED);
@@ -3954,6 +4008,7 @@ STM_TEST(corvus_promote_whose_second_piece_write_fails_frees_the_first) {
     STM_ASSERT_OK(stm_fs_stats_get(sp.fs, &a));
     struct stm_bdev *d = stm_fs_bdev_for_test(sp.fs);
     stm_bdev_inject_fail_after(d, 2);
+    corvus_claim_promote(sp.fs, sp.sib.ds, f);
     stm_status pr = stm_sync_promote_cold_at(sync, sp.sib.ds, f, e.big_off, NULL);
     stm_bdev_inject_fail_after(d, 0);
     STM_ASSERT(pr != STM_OK);
@@ -4172,6 +4227,12 @@ STM_TEST(corvus_login_promote_moves_every_record_of_a_file_past_16_mib) {
 static int g_r3_writes;
 static stm_fs *g_r3_fs;
 
+static void r3_count_piece(void *ctx)
+{
+    (void)ctx;
+    g_r3_writes++;
+}
+
 /* After the second piece's device write: the third piece's fails. */
 static void r3_fail_third_piece(void *ctx)
 {
@@ -4185,10 +4246,14 @@ static void r3_fail_third_piece(void *ctx)
  * edges are in the records beside it, and its split meets C inside. A
  * write replaces every record it overlaps whole, so the piece ending
  * inside C would take C's tail with it; the split promotes C first, so
- * that piece replaces only C's first piece. With `fail`, the piece after
- * it fails: the write lands a prefix and C's tail keeps its old bytes. */
-static void r3_direct_over_big(bool fail)
+ * that piece replaces only C's first piece. R3_FAIL: the piece after it
+ * fails, so the write lands a prefix and C's tail keeps its old bytes.
+ * R3_INSIDE: the write starts a megabyte into C, off its pieces' grid. */
+enum { R3_WHOLE, R3_FAIL, R3_INSIDE };
+
+static void r3_direct_over_big(int mode)
 {
+    const bool fail = mode == R3_FAIL;
     seal_pool sp;
     if (!seal_pool_open_sz(&sp, "r3dir", UINT64_C(1) << 30,
                            UINT64_C(128) << 20)) return;
@@ -4221,13 +4286,17 @@ static void r3_direct_over_big(bool fail)
     STM_ASSERT_EQ(c.kind, STM_EXTENT_KIND_COLD);
     STM_ASSERT_EQ(c.off, 22212608u);
     STM_ASSERT(c.len > REC);
-    const uint64_t lo = c.off - 4096u, hi = c.off + c.len + 4096u;
+    const uint64_t lo = mode == R3_INSIDE ? c.off + ((uint64_t)1 << 20)
+                                          : c.off - 4096u;
+    const uint64_t hi = c.off + c.len + 4096u;
     memset(all + lo, 'D', (size_t)(hi - lo));
     size_t wrote = 0;
+    g_r3_writes = 0;
     if (fail) {
-        g_r3_writes = 0;
         g_r3_fs = sp.fs;
         stm_sync_set_write_phase2_hook_for_test(sync, r3_fail_third_piece, NULL);
+    } else {
+        stm_sync_set_write_phase2_hook_for_test(sync, r3_count_piece, NULL);
     }
     STM_ASSERT_OK(stm_fs_pwrite(sp.fs, ds, f, lo, all + lo, (size_t)(hi - lo),
                                 &wrote));
@@ -4238,8 +4307,19 @@ static void r3_direct_over_big(bool fail)
         STM_ASSERT_EQ(stm_bdev_inject_fired_count(stm_fs_bdev_for_test(sp.fs)), 1u);
         STM_ASSERT_EQ((uint64_t)wrote, c.off + REC - lo);
         memcpy(all + lo + wrote, old + lo + wrote, (size_t)(hi - lo - wrote));
+    } else if (mode == R3_WHOLE) {
+        STM_ASSERT_EQ((uint64_t)wrote, hi - lo);
+        /* B, C's first recordsize, C's tail and D's first recordsize
+         * (D straddles hi): each record the write meets is written once,
+         * though the write is a recordsize longer than one admitted
+         * segment and starts off the record grid. */
+        STM_ASSERT_EQ(g_r3_writes, 4);
     } else {
         STM_ASSERT_EQ((uint64_t)wrote, hi - lo);
+        /* C's first recordsize, C's tail and D's first recordsize: the
+         * first segment ends at the edge between C's pieces, not a
+         * recordsize from the write's start inside C's tail. */
+        STM_ASSERT_EQ(g_r3_writes, 3);
     }
     STM_ASSERT_OK(stm_fs_commit(sp.fs));
     STM_ASSERT_OK(stm_fs_fsync(sp.fs, ds, f, NULL));
@@ -4266,11 +4346,15 @@ static void r3_direct_over_big(bool fail)
 }
 
 STM_TEST(corvus_direct_write_over_a_whole_big_cold_record_promotes_it) {
-    r3_direct_over_big(false);
+    r3_direct_over_big(R3_WHOLE);
 }
 
 STM_TEST(corvus_direct_write_over_a_big_cold_record_failing_part_way_keeps_its_tail) {
-    r3_direct_over_big(true);
+    r3_direct_over_big(R3_FAIL);
+}
+
+STM_TEST(corvus_direct_write_from_inside_a_big_cold_record_writes_each_piece_once) {
+    r3_direct_over_big(R3_INSIDE);
 }
 
 /* After the first piece's device write: the second piece's fails. */
@@ -4485,9 +4569,12 @@ STM_TEST(corvus_buffered_write_ending_inside_a_big_cold_record_keeps_its_tail) {
 /* ========================================================================= */
 
 /* Cut the pool's free space into 1024-block holes: no free run holds one
- * promote part of the recordsize (2049 blocks with its tag). */
-static void r4_fragment(stm_sync *sync)
+ * promote part of the recordsize (2049 blocks with its tag). The runs it
+ * keeps are entries in the allocator's store, admitted as pieces; a commit
+ * then starts an epoch that counts the holes. */
+static void r4_fragment(stm_fs *fs)
 {
+    stm_sync *sync = stm_fs_sync(fs);
     stm_alloc *al = stm_sync_alloc(sync, 0);
     static uint64_t pas[8192];
     size_t n = 0;
@@ -4499,6 +4586,9 @@ static void r4_fragment(stm_sync *sync)
     uint64_t pa = 0;
     STM_ASSERT_ERR(stm_alloc_reserve(al, 2049u, 0, &pa), STM_ENOSPC);
     stm_alloc_set_guarded(al, true);
+    stm_sync_store_growth g = { .data_pieces = n };
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
+    STM_ASSERT_OK(stm_fs_commit(fs));
 }
 
 /* A file whose first record is an older pool's COLD record over the
@@ -4547,7 +4637,7 @@ static void r4_frag_edge(bool home, bool pend)
     if (!all) { seal_pool_close(&sp); return; }
     stm_extent_record a;
     uint64_t f = r4_big_file(&sp, ds, home, all, LEN, &a);
-    r4_fragment(sync);
+    r4_fragment(sp.fs);
     if (pend) {
         uint64_t p = 0;
         STM_ASSERT_OK(stm_fs_create_file(sp.fs, ds, 1, (const uint8_t *)"p", 1,
@@ -4637,7 +4727,7 @@ STM_TEST(corvus_login_promote_on_a_fragmented_pool_moves_a_big_record_and_what_f
                                            (size_t)256 << 10, 0x61);
     STM_ASSERT(big < small);
     STM_ASSERT_OK(stm_fs_commit(sp.fs));
-    r4_fragment(sync);
+    r4_fragment(sp.fs);
     stm_fs_promote_policy_stats st;
     memset(&st, 0, sizeof st);
     STM_ASSERT_OK(stm_fs_promote_sealed_cold(sp.fs, ds, (uint64_t)128 << 20, &st));
@@ -5029,6 +5119,8 @@ static void o1b_hook_fn(void *arg)
         break;
     case O1B_COMMIT:
         STM_ASSERT_OK(stm_fs_commit(h->sp->fs));
+        /* The promote goes again in the epoch the commit opened. */
+        corvus_claim_promote(h->sp->fs, h->ds, h->ino);
         break;
     default:
         break;
@@ -5257,6 +5349,7 @@ STM_TEST(corvus_promote_writes_its_records_with_the_sync_lock_free) {
     o1b_spans kcold = o1b_spans_of(sync, sp.sib.ds, k, true);
     atomic_store(&l->n, 0);
     stm_bdev_set_io_observer_for_test(d, &ob);
+    corvus_claim_promote(sp.fs, sp.sib.ds, k);
     STM_ASSERT_OK(stm_sync_promote_cold_at_locked_for_test(sync, sp.sib.ds, k,
                                                            0, NULL));
     stm_bdev_set_io_observer_for_test(d, NULL);
@@ -5280,6 +5373,7 @@ STM_TEST(corvus_promote_writes_its_records_with_the_sync_lock_free) {
     atomic_store(&l->n, 0);
     stm_bdev_set_io_observer_for_test(d, &ob);
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_hook_fn, &h);
+    corvus_claim_promote(sp.fs, sp.sib.ds, g);
     STM_ASSERT_OK(stm_sync_promote_to_hot(sync, sp.sib.ds, g));
     stm_sync_set_promote_phase2_hook_for_test(sync, NULL, NULL);
     stm_bdev_set_io_observer_for_test(d, NULL);
@@ -5334,8 +5428,9 @@ static void o1b_replace_case(bool act)
                    .ds = sp.sib.ds, .ino = f, .repl = nw, .len = LEN };
     stm_sync_promote_step st;
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_hook_fn, &h);
+    corvus_claim_promote(sp.fs, sp.sib.ds, f);
     STM_ASSERT_OK(stm_sync_promote_to_hot_bounded(sync, sp.sib.ds, f, 0,
-                                                  4u * LEN, &st));
+                                                  4u * LEN, NULL, NULL, &st));
     stm_sync_set_promote_phase2_hook_for_test(sync, NULL, NULL);
     STM_ASSERT_EQ(h.calls, 1);
     if (act) STM_ASSERT_EQ(h.gen1, h.gen0);   /* no commit: the identity */
@@ -5380,8 +5475,9 @@ STM_TEST(corvus_promote_goes_again_when_a_commit_closes_its_gen) {
     uint8_t *want = seal_big_cold_file(sp.fs, sp.sib.ds, "b24", true, &g);
     if (!want) { seal_pool_close(&sp); return; }
     seal_ext_sum e = seal_extents(sp.fs, sp.sib.ds, g);
-    o1b_hook h = { .sp = &sp, .mode = O1B_COMMIT };
+    o1b_hook h = { .sp = &sp, .mode = O1B_COMMIT, .ds = sp.sib.ds, .ino = g };
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_hook_fn, &h);
+    corvus_claim_promote(sp.fs, sp.sib.ds, g);
     STM_ASSERT_OK(stm_sync_promote_to_hot(sync, sp.sib.ds, g));
     stm_sync_set_promote_phase2_hook_for_test(sync, NULL, NULL);
     STM_ASSERT_EQ(h.fired, 1);
@@ -5421,6 +5517,7 @@ STM_TEST(corvus_promote_goes_again_when_its_key_is_pruned_under_it) {
     STM_ASSERT_OK(stm_sync_rotate_dataset_key(sync, sp.sib.ds, &h.wk, NULL,
                                               &nk, &ok_));
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_hook_fn, &h);
+    corvus_claim_promote(sp.fs, sp.sib.ds, f);
     STM_ASSERT_OK(stm_sync_promote_to_hot(sync, sp.sib.ds, f));
     stm_sync_set_promote_phase2_hook_for_test(sync, NULL, NULL);
     STM_ASSERT_EQ(h.pruned, 1u);
@@ -5454,6 +5551,7 @@ STM_TEST(corvus_promote_swaps_nothing_once_the_handle_wedged) {
     uint64_t a0 = 0, p0 = 0, a1 = 0, p1 = 0;
     o1b_alloc_counts(sync, &a0, &p0);
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_hook_fn, &h);
+    corvus_claim_promote(sp.fs, sp.sib.ds, f);
     STM_ASSERT_ERR(stm_sync_promote_to_hot(sync, sp.sib.ds, f), STM_EWEDGED);
     stm_sync_set_promote_phase2_hook_for_test(sync, NULL, NULL);
     o1b_alloc_counts(sync, &a1, &p1);
@@ -5541,6 +5639,7 @@ static void o1b_read_case(int64_t times)
     const uint32_t f0 = stm_bdev_inject_read_range_fired(d);
     atomic_store(&l->n, 0);
     stm_bdev_set_io_observer_for_test(d, &ob);
+    corvus_claim_promote(sp.fs, sp.sib.ds, f);
     stm_status rc = stm_sync_promote_to_hot(sync, sp.sib.ds, f);
     stm_bdev_set_io_observer_for_test(d, NULL);
     const uint32_t fired = stm_bdev_inject_read_range_fired(d) - f0;
@@ -5629,6 +5728,7 @@ STM_TEST(corvus_promote_runs_fully_locked_once_every_try_lost_its_key) {
     STM_ASSERT_OK(stm_sync_rotate_dataset_key(sync, sp.sib.ds, &h.wk, NULL,
                                               &nk, &ok_));
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_prune_all_fn, &h);
+    corvus_claim_promote(sp.fs, sp.sib.ds, f);
     stm_status rc = stm_sync_promote_to_hot(sync, sp.sib.ds, f);
     stm_sync_set_promote_phase2_hook_for_test(sync, NULL, NULL);
     printf("    rc %d, hook calls %d, pruned %zu\n", (int)rc, h.calls,
@@ -5692,6 +5792,8 @@ static void o1b_acct_fn(void *arg)
         break;
     case O1B_ACCT_COMMIT:
         STM_ASSERT_OK(stm_fs_commit(h->sp->fs));
+        /* The promote goes again in the epoch the commit opened. */
+        corvus_claim_promote(h->sp->fs, h->ds, h->ino);
         break;
     default:
         break;
@@ -5731,6 +5833,7 @@ static void o1b_acct_case(int mode)
     struct stm_bdev *d = stm_fs_bdev_for_test(sp.fs);
     if (mode == O1B_ACCT_STORE) stm_bdev_inject_fail_after(d, 1);
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_acct_fn, &h);
+    corvus_claim_promote(sp.fs, sp.sib.ds, f);
     stm_status rc = stm_sync_promote_to_hot(sync, sp.sib.ds, f);
     stm_sync_set_promote_phase2_hook_for_test(sync, NULL, NULL);
     if (mode == O1B_ACCT_STORE) stm_bdev_inject_fail_after(d, 0);
@@ -5815,6 +5918,7 @@ STM_TEST(corvus_promote_across_a_snapshot_lists_no_block_the_snapshot_never_had)
     seal_noise(&seed, nw, LEN);
     o1b_snap h = { .sp = &sp, .ds = sp.sib.ds };
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_snap_fn, &h);
+    corvus_claim_promote(sp.fs, sp.sib.ds, f);
     STM_ASSERT_OK(stm_sync_promote_to_hot(sync, sp.sib.ds, f));
     stm_sync_set_promote_phase2_hook_for_test(sync, NULL, NULL);
     STM_ASSERT_EQ(h.calls, 2);
@@ -6071,13 +6175,14 @@ static bool o1b_between_hot_cb(const stm_extent_record *e, void *cx)
     return true;
 }
 
-static void o1b_between_fn(void *arg)
+static stm_status o1b_between_fn(void *arg, const stm_extent_record *r)
 {
+    (void)r;
     o1b_between *b = arg;
     b->calls++;
     if (!stm_sync_lock_is_free_for_test(b->s)) {
         b->held++;
-        return;
+        return STM_OK;
     }
     if (!stm_pool_lock_is_free_for_test(b->pool)) b->pool_held++;
     uint64_t a = 0, p = 0, hot[2] = { 0, 0 };
@@ -6085,6 +6190,7 @@ static void o1b_between_fn(void *arg)
     STM_ASSERT_OK(stm_extent_iter(stm_sync_extent_index(b->s), b->ds, b->ino,
                                   o1b_between_hot_cb, hot));
     if (a < b->a0 + hot[0] || a > b->a0 + hot[0] + hot[1]) b->outstanding++;
+    return STM_OK;
 }
 
 STM_TEST(corvus_promote_yields_with_no_lock_held_and_nothing_outstanding) {
@@ -6101,12 +6207,13 @@ STM_TEST(corvus_promote_yields_with_no_lock_held_and_nothing_outstanding) {
                       .ds = sp.sib.ds, .ino = g };
     uint64_t p0 = 0;
     o1b_alloc_counts(sync, &b.a0, &p0);
+    corvus_claim_promote(sp.fs, sp.sib.ds, g);
     STM_ASSERT_OK(stm_sync_promote_to_hot_yielding(sync, sp.sib.ds, g,
                                                    o1b_between_fn, &b));
     printf("    records %d, between calls %d, held %d, pool held %d, "
            "outstanding %d\n", e.n, b.calls, b.held, b.pool_held,
            b.outstanding);
-    STM_ASSERT_EQ(b.calls, e.n - 1);
+    STM_ASSERT_EQ(b.calls, e.n);
     STM_ASSERT_EQ(b.held, 0);
     STM_ASSERT_EQ(b.pool_held, 0);
     STM_ASSERT_EQ(b.outstanding, 0);
@@ -6154,6 +6261,7 @@ static void o1b_read_acct_case(int64_t times)
     o1_fault_chunk(&sp, &c, times, false);
     uint64_t a0 = 0, p0 = 0, a1 = 0, p1 = 0;
     o1b_alloc_counts(sync, &a0, &p0);
+    corvus_claim_promote(sp.fs, sp.sib.ds, f);
     stm_status rc = stm_sync_promote_to_hot(sync, sp.sib.ds, f);
     o1b_alloc_counts(sync, &a1, &p1);
     stm_bdev_inject_read_range_clear(d);
@@ -6256,6 +6364,7 @@ STM_TEST(corvus_promote_reads_its_chunk_under_the_pool_lock) {
     o1b_spans ccold = o1b_spans_of(sync, sp.sib.ds, c, true);
     atomic_store(&l->n, 0);
     stm_bdev_set_io_observer_for_test(d, &ob);
+    corvus_claim_promote(sp.fs, sp.sib.ds, k);
     STM_ASSERT_OK(stm_sync_promote_cold_at_locked_for_test(sync, sp.sib.ds, k,
                                                            0, NULL));
     stm_bdev_set_io_observer_for_test(d, NULL);
@@ -6263,6 +6372,7 @@ STM_TEST(corvus_promote_reads_its_chunk_under_the_pool_lock) {
     o1b_pool_tally(l, &kcold, &kr, &kfree);
     atomic_store(&l->n, 0);
     stm_bdev_set_io_observer_for_test(d, &ob);
+    corvus_claim_promote(sp.fs, sp.sib.ds, g);
     STM_ASSERT_OK(stm_sync_promote_to_hot(sync, sp.sib.ds, g));
     stm_bdev_set_io_observer_for_test(d, NULL);
     int gr = 0, gfree = 0;
@@ -6270,6 +6380,7 @@ STM_TEST(corvus_promote_reads_its_chunk_under_the_pool_lock) {
     atomic_store(&l->n, 0);
     stm_bdev_set_io_observer_for_test(d, &ob);
     bool bad = true;
+    corvus_claim_promote(sp.fs, sp.sib.ds, c);
     STM_ASSERT_OK(stm_sync_promote_cold_at(sync, sp.sib.ds, c, 0, &bad));
     stm_bdev_set_io_observer_for_test(d, NULL);
     int cr = 0, cfree = 0;
@@ -6331,6 +6442,7 @@ STM_TEST(corvus_cover_promote_writes_with_the_sync_lock_free) {
     atomic_store(&l->n, 0);
     stm_bdev_set_io_observer_for_test(d, &ob);
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_hook_fn, &h);
+    corvus_claim_promote(sp.fs, sp.sib.ds, k);
     stm_status rc = stm_sync_promote_cold_at(sync, sp.sib.ds, k, 0, &bad);
     stm_sync_set_promote_phase2_hook_for_test(sync, NULL, NULL);
     stm_bdev_set_io_observer_for_test(d, NULL);
@@ -6452,6 +6564,7 @@ static void o1b2_replace_case(bool act)
     atomic_store(&l->n, 0);
     stm_bdev_set_io_observer_for_test(d, &ob);
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b3_repl_fn, x);
+    corvus_claim_promote(sp.fs, sp.sib.ds, f);
     stm_status rc = stm_sync_promote_cold_at(sync, sp.sib.ds, f, 0, &bad);
     stm_sync_set_promote_phase2_hook_for_test(sync, NULL, NULL);
     stm_bdev_set_io_observer_for_test(d, NULL);
@@ -6502,9 +6615,10 @@ STM_TEST(corvus_cover_promote_goes_again_when_a_commit_closes_its_gen) {
     uint8_t *want = o1b_cold_file(&sp, sp.sib.ds, "g", LEN, 0x8686c6c6ull,
                                   &f, &c);
     if (!want) { seal_pool_close(&sp); return; }
-    o1b_hook h = { .sp = &sp, .mode = O1B_COMMIT };
+    o1b_hook h = { .sp = &sp, .mode = O1B_COMMIT, .ds = sp.sib.ds, .ino = f };
     bool bad = true;
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_hook_fn, &h);
+    corvus_claim_promote(sp.fs, sp.sib.ds, f);
     stm_status rc = stm_sync_promote_cold_at(sync, sp.sib.ds, f, 0, &bad);
     stm_sync_set_promote_phase2_hook_for_test(sync, NULL, NULL);
     stm_extent_record r = o1b_rec_at0(&sp, sp.sib.ds, f);
@@ -6566,6 +6680,7 @@ STM_TEST(corvus_cover_promote_runs_fully_locked_once_every_try_lost_its_key) {
     atomic_store(&l->n, 0);
     stm_bdev_set_io_observer_for_test(d, &ob);
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_prune_all_fn, &h);
+    corvus_claim_promote(sp.fs, sp.sib.ds, f);
     stm_status rc = stm_sync_promote_cold_at(sync, sp.sib.ds, f, 0, &bad);
     stm_sync_set_promote_phase2_hook_for_test(sync, NULL, NULL);
     stm_bdev_set_io_observer_for_test(d, NULL);
@@ -6638,6 +6753,7 @@ static void o1b2_read_case(int64_t times)
     const uint32_t f0 = stm_bdev_inject_read_range_fired(d);
     atomic_store(&l->n, 0);
     stm_bdev_set_io_observer_for_test(d, &ob);
+    corvus_claim_promote(sp.fs, sp.sib.ds, f);
     stm_status rc = stm_sync_promote_cold_at(sync, sp.sib.ds, f, 0, &bad);
     stm_bdev_set_io_observer_for_test(d, NULL);
     const uint32_t fired = stm_bdev_inject_read_range_fired(d) - f0;
@@ -6731,6 +6847,7 @@ static void o1b2_reserve_case(bool faulted)
     atomic_store(&l->n, 0);
     stm_bdev_set_io_observer_for_test(d, &ob);
     const uint32_t f0 = stm_bdev_inject_read_range_fired(d);
+    corvus_claim_promote(sp.fs, sp.sib.ds, f);
     stm_status rc = stm_sync_promote_cold_at(sync, sp.sib.ds, f, 0, &bad);
     const uint32_t fired = stm_bdev_inject_read_range_fired(d) - f0;
     stm_bdev_set_io_observer_for_test(d, NULL);
@@ -6968,6 +7085,7 @@ STM_TEST(corvus_cover_promote_takes_nothing_it_must_not) {
     l->s = sync;
     stm_bdev_io_observer ob = { .fn = o1b_io_fn, .ctx = l };
     bool bad = true;
+    corvus_claim_promote(sp.fs, sp.sib.ds, hf);
     STM_ASSERT_OK(stm_sync_promote_cold_at(sync, sp.sib.ds, hf, 0, &bad));
     STM_ASSERT(!bad);
     const stm_extent_record h0 = o1b_rec_at0(&sp, sp.sib.ds, hf);
@@ -6975,10 +7093,12 @@ STM_TEST(corvus_cover_promote_takes_nothing_it_must_not) {
     o1b_hook h = { .sp = &sp, .mode = O1B_NOTE };
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_hook_fn, &h);
     bad = true;
+    corvus_claim_promote(sp.fs, sp.sib.ds, hf);
     const stm_status hr = stm_sync_promote_cold_at(sync, sp.sib.ds, hf, 0,
                                                    &bad);
     const bool hbad = bad;
     bad = true;
+    corvus_claim_promote(sp.fs, sp.sib.ds, hf);
     const stm_status nr = stm_sync_promote_cold_at(sync, sp.sib.ds, hf,
                                                    (uint64_t)LEN * 4u, &bad);
     const bool nbad = bad;
@@ -6992,6 +7112,7 @@ STM_TEST(corvus_cover_promote_takes_nothing_it_must_not) {
     atomic_store(&l->n, 0);
     stm_bdev_set_io_observer_for_test(d, &ob);
     bad = true;
+    corvus_claim_promote(sp.fs, sp.sib.ds, wf);
     const stm_status wr = stm_sync_promote_cold_at(sync, sp.sib.ds, wf, 0,
                                                    &bad);
     stm_bdev_set_io_observer_for_test(d, NULL);
@@ -7062,6 +7183,7 @@ STM_TEST(corvus_cover_promote_gives_back_a_part_when_the_next_is_refused) {
     o1b_alloc_counts(sync, &a0, &q0);
     bool bad = true;
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_hook_fn, &h);
+    corvus_claim_promote(sp.fs, ds, g);
     const stm_status rc = stm_sync_promote_cold_at(sync, ds, g, e.big_off,
                                                    &bad);
     stm_sync_set_promote_phase2_hook_for_test(sync, NULL, NULL);
@@ -7219,6 +7341,7 @@ static void o1b3_wedge_case(bool cover)
     bool bad = true;
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_hook_fn, &h);
     stm_bdev_set_io_observer_for_test(d, &ob);
+    corvus_claim_promote(sp.fs, sp.sib.ds, f);
     const stm_status rc = cover
         ? stm_sync_promote_cold_at(sync, sp.sib.ds, f, 0, &bad)
         : stm_sync_promote_to_hot(sync, sp.sib.ds, f);
@@ -7322,6 +7445,7 @@ static void o1b3_refind_case(bool cover)
     stm_bdev_io_observer ob = { .fn = o1b3_refind_fn, .ctx = w };
     bool bad = true;
     stm_bdev_set_io_observer_for_test(d, &ob);
+    corvus_claim_promote(sp.fs, sp.sib.ds, f);
     const stm_status rc = cover
         ? stm_sync_promote_cold_at(sync, sp.sib.ds, f, 0, &bad)
         : stm_sync_promote_to_hot(sync, sp.sib.ds, f);

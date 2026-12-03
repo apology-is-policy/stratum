@@ -7,6 +7,8 @@
 #include "tharness.h"
 
 #include <stratum/cdc.h>
+#include <stratum/dirent.h>
+#include <stratum/extent.h>
 #include <stratum/fs_testing.h>
 #include <stratum/inode.h>
 #include <stratum/keyfile.h>
@@ -95,6 +97,56 @@ void make_tmp(const char *tag)
     STM_ASSERT_OK(stm_keyfile_generate(g_key_path));
 }
 
+stm_status raw_inode_alloc(stm_fs *fs, uint64_t ds, uint32_t mode,
+                           uint32_t uid, uint32_t gid, uint64_t *out_ino)
+{
+    stm_status s = stm_fs_claim_raw_for_test(fs, ds, 1u, 0u, NULL);
+    if (s != STM_OK) return s;
+    return stm_inode_alloc(stm_sync_inode_index(stm_fs_sync(fs)), ds, mode,
+                           uid, gid, out_ino);
+}
+
+void raw_claim(stm_fs *fs, uint64_t ds, uint64_t puts, uint64_t dels)
+{
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, ds, puts, dels, NULL));
+}
+
+void raw_claim_stores(stm_fs *fs, uint64_t pieces, uint64_t drops,
+                      uint64_t snapshots)
+{
+    stm_sync_store_growth g = { .data_pieces = pieces, .data_drops = drops,
+                                .snapshots = snapshots };
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
+}
+
+void raw_claim_dead_entries(stm_fs *fs, uint64_t n)
+{
+    stm_sync_store_growth g = { .engine_nodes = n };
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
+}
+
+stm_status raw_truncate(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t size,
+                        bool *out_changed)
+{
+    stm_sync *s = stm_fs_sync(fs);
+    size_t n = 0;
+    stm_status cs = stm_extent_count_for_ino(stm_sync_extent_index(s), ds,
+                                             ino, &n);
+    if (cs != STM_OK) return cs;
+    stm_sync_store_growth g = { .data_pieces = 2u, .data_drops = n + 1u };
+    cs = stm_fs_claim_raw_for_test(fs, ds, 2u, n, &g);
+    if (cs != STM_OK) return cs;
+    return stm_sync_truncate(s, ds, ino, size, out_changed);
+}
+
+void raw_claim_dir_drop(stm_fs *fs, uint64_t ds, uint64_t dir)
+{
+    size_t n = 0;
+    STM_ASSERT_OK(stm_dirent_records_for_dir(
+        stm_sync_dirent_index(stm_fs_sync(fs)), ds, dir, &n));
+    raw_claim(fs, ds, 0, n);
+}
+
 stm_fs_format_opts default_format_opts(void)
 {
     return (stm_fs_format_opts){
@@ -123,9 +175,8 @@ stm_fs *reuse_fs(const char *name, uint64_t *out_dir)
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) return NULL;
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
-                                     0, 0, out_dir));
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+                                  out_dir));
     return fs;
 }
 

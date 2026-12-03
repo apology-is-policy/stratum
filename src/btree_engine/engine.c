@@ -38,6 +38,7 @@
 
 #include <stratum/bootstrap.h>
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -68,6 +69,10 @@ static void pending_free_paddrs(stm_btree_engine *eng,
  * eng->root + eng->mvcc_root; forward-declared so stm_btree_engine_open
  * can eager-warm post-engine_alloc. Defined in the Node loading section. */
 static stm_status load_root(stm_btree_engine *eng, eng_node **out);
+/* Commit-bound debt -- defined at the end of the file. */
+static stm_status engine_debt_get_locked(stm_btree_engine *eng,
+                                         stm_btree_engine_debt *out);
+static void acct_adopt(stm_btree_engine *eng, const eng_pending *acct);
 /* 9.8-BE (chunk 7b): the on-disk-buffer read consult — defined with the
  * concurrent-lookup block; the serial lookup above it also calls it. */
 static stm_status buffer_resolve_for_key(const eng_node *n,
@@ -528,6 +533,23 @@ static stm_status load_child(stm_btree_engine *eng, eng_node *node,
 /* ========================================================================= */
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
+static bool partial_flush_for_test;
+
+void stm_btree_engine_set_partial_flush_for_test(bool on)
+{
+    partial_flush_for_test = on;
+}
+
+static stm_btree_engine_prepend_hook prepend_hook;
+static void *prepend_hook_arg;
+
+void stm_btree_engine_set_prepend_hook_for_test(
+    stm_btree_engine_prepend_hook fn, void *arg)
+{
+    prepend_hook = fn;
+    prepend_hook_arg = arg;
+}
+
 static uint64_t window_wait_ns_for_test;
 static stm_btree_engine_window_wait_hook window_wait_hook;
 static void *window_wait_hook_arg;
@@ -552,6 +574,13 @@ void stm_btree_engine_set_finalize_hook_for_test(
 {
     finalize_hook = fn;
     finalize_hook_arg = arg;
+}
+
+uint64_t stm_btree_engine_take_commit_reserves_for_test(stm_btree_engine *eng)
+{
+    return eng ? atomic_exchange_explicit(&eng->test_commit_reserves, 0u,
+                                          memory_order_relaxed)
+               : 0u;
 }
 #endif
 
@@ -689,6 +718,10 @@ static stm_status engine_insert_locked(stm_btree_engine *eng,
      * entry could not fit even as a spilled indirection, is refused.
      * The arg-shape checks above pre-empt STM_EBUSY (R135 doctrine). */
     if (value_len > STM_BTREE_ENGINE_MAX_VALUE_BYTES) return STM_ERANGE;
+    /* The message path's key cap, so every leaf key is within it: a leaf
+     * split promotes a leaf key, and the commit bound prices a splice at
+     * the longer of this cap and the longest pivot the debt read. */
+    if (key_len > STM_BTNODE_MSG_KEY_MAX) return STM_ERANGE;
     size_t spilled_entry = (size_t)STM_BTNODE_ENTRY_HDR_SIZE + key_len +
                            ENG_VAL_TAG_SIZE + ENG_SPILL_INDIRECT_SIZE;
     if (spilled_entry > ENG_MAX_ITEM_BYTES) return STM_ERANGE;  /* key too big */
@@ -1080,11 +1113,15 @@ static bool engine_published_since(stm_btree_engine *eng, uint64_t seq)
  * from the fresh mvcc_root.
  *
  * No `pending.active` check — between commit_flush and
- * commit_finalize the published tree is untouched: the legacy arm's
- * in-place rewrite mutates only reader-irrelevant fields on resident
- * nodes (paddr/gen/csum/dirty), and the 9.8-BE-prepend clone arm
- * mutates only the private shadow. The publish at commit_finalize is
- * the release-store synchronisation point.
+ * commit_finalize the published tree is untouched: the legacy arm runs
+ * only for an engine with no message at rest and no _concurrent write
+ * since mount, so in production it writes a fresh empty root and
+ * mutates only reader-irrelevant fields on resident nodes
+ * (paddr/gen/csum/dirty) -- it drains, splits and merges in place only
+ * a tree the serial API built, which mutates the live tree in place
+ * itself -- and the 9.8-BE-prepend clone arm mutates only the private
+ * shadow. The publish at commit_finalize is the release-store
+ * synchronisation point.
  */
 static stm_status lookup_concurrent_attempt(stm_btree_engine *eng,
                                             const void *key, size_t key_len,
@@ -1812,6 +1849,35 @@ out:
  * seq, deep-copy the mutation into a delta, prepend, maybe mini-
  * consolidate. The caller is inside an EBR epoch (public contract).
  */
+/* Adds (or takes back) one prepend in the mint_* or the tot_* totals. */
+static void acct_count(stm_btree_engine *eng, bool mint, bool ins,
+                       uint64_t bytes, uint64_t sp, bool add)
+{
+    _Atomic(uint64_t) *put = mint ? &eng->acct_mint_put : &eng->acct_tot_put;
+    _Atomic(uint64_t) *pb  = mint ? &eng->acct_mint_put_bytes
+                                  : &eng->acct_tot_put_bytes;
+    _Atomic(uint64_t) *spl = mint ? &eng->acct_mint_spill
+                                  : &eng->acct_tot_spill;
+    _Atomic(uint64_t) *del = mint ? &eng->acct_mint_del : &eng->acct_tot_del;
+    if (add) {
+        if (ins) {
+            atomic_fetch_add_explicit(pb, bytes, memory_order_release);
+            atomic_fetch_add_explicit(put, 1u, memory_order_release);
+            if (sp) atomic_fetch_add_explicit(spl, sp, memory_order_release);
+        } else {
+            atomic_fetch_add_explicit(del, 1u, memory_order_release);
+        }
+    } else {
+        if (ins) {
+            atomic_fetch_sub_explicit(put, 1u, memory_order_release);
+            atomic_fetch_sub_explicit(pb, bytes, memory_order_release);
+            if (sp) atomic_fetch_sub_explicit(spl, sp, memory_order_release);
+        } else {
+            atomic_fetch_sub_explicit(del, 1u, memory_order_release);
+        }
+    }
+}
+
 static stm_status engine_prepend_op(stm_btree_engine *eng, eng_delta_op op,
                                     const void *key, size_t key_len,
                                     const void *value, size_t value_len)
@@ -1824,8 +1890,10 @@ static stm_status engine_prepend_op(stm_btree_engine *eng, eng_delta_op op,
      * writers), and that is benign: every production write is a
      * _concurrent prepend, so a never-latched engine has no dirty node
      * but a fresh empty root leaf, whose write touches nothing a reader
-     * reads; the legacy finalize republishes the same root and leaves
-     * chain_head alone, so the delta reaches the next (clone) commit. A
+     * reads (one holding messages at rest commits through the clone arm,
+     * whose drain and merges stay on the shadow); the legacy finalize
+     * republishes the same root and leaves chain_head alone, so the
+     * delta reaches the next (clone) commit. A
      * failed legacy commit drops the chain with the in-memory tree, but
      * a failed sync commit wedges the filesystem: a crash's loss. */
     atomic_store_explicit(&eng->concurrent_regime, true,
@@ -1849,9 +1917,27 @@ static stm_status engine_prepend_op(stm_btree_engine *eng, eng_delta_op op,
                                  value, (uint32_t)value_len);
     if (!d) return STM_ENOMEM;
 
+    /* Minted before the CAS, so a debt read after a commit loads its
+     * head counts every delta that head carries; landed after it, so
+     * the totals a commit reads before its head count only deltas it
+     * consumes (they become the next base). */
+    bool     ins   = op == ENG_DELTA_INSERT;
+    uint64_t bytes = ins ? eng_leaf_entry_bytes(key_len, value_len) : 0u;
+    uint64_t sp    = ins ? stm_btree_engine_spill_blocks(key_len, value_len)
+                         : 0u;
+    acct_count(eng, true, ins, bytes, sp, true);
+
     uint32_t depth = 0;
     stm_status s = chain_prepend(eng, d, &depth);
-    if (s != STM_OK) { eng_delta_free(d); return s; }
+    if (s != STM_OK) {
+        acct_count(eng, true, ins, bytes, sp, false);
+        eng_delta_free(d);
+        return s;
+    }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (prepend_hook) prepend_hook(eng, prepend_hook_arg);
+#endif
+    acct_count(eng, false, ins, bytes, sp, true);
 
     if (depth >= ENG_CONSOLIDATE_THRESHOLD)
         engine_try_mini_consolidate(eng);
@@ -1888,9 +1974,9 @@ stm_status stm_btree_engine_insert_concurrent(stm_btree_engine *eng,
     if (value_len && !value)        return STM_EINVAL;
     (void)ebr;                             /* caller's pre-enter contract */
 
-    /* The serial insert's bounds, plus the buffered-message key bound
-     * (a delta must be expressible as an on-disk message — key_len:2
-     * on the wire, STM_METAKEY-scale by policy). */
+    /* The serial insert's bounds, its key cap among them (a delta must
+     * be expressible as an on-disk message — key_len:2 on the wire,
+     * STM_METAKEY-scale by policy). */
     if (value_len > STM_BTREE_ENGINE_MAX_VALUE_BYTES) return STM_ERANGE;
     if (key_len > STM_BTNODE_MSG_KEY_MAX)             return STM_ERANGE;
     size_t spilled_entry = (size_t)STM_BTNODE_ENTRY_HDR_SIZE + key_len +
@@ -2250,31 +2336,48 @@ stm_status eng_flush_node(stm_btree_engine *eng, eng_node *node,
 }
 
 /*
- * Commit-time flush trigger (design §3.4 step 2): walk the RESIDENT
- * in-memory tree; any internal node whose buffer exceeds the region
- * cap flushes toward the leaves. A node's peels splice into its
- * parent's family; the root's peels bubble to the commit wrapper for
- * the root grow. Children are read at a live bound — splices from a
- * child's flush grow the count, and the freshly spliced siblings
- * (already flushed / empty-buffered) re-check as no-ops.
+ * Commit-time flush (design §3.4 step 2): every commit drains every
+ * internal node's buffer to the leaves, so a durable tree holds no
+ * buffered message and the next commit's bound owes nothing for one.
+ * Top-down: a node drains before its children are visited, and a
+ * message only moves down, so each child is visited after the last
+ * delivery to it. A node's peels splice into its parent's family; the
+ * root's peels bubble to the commit wrapper for the root grow. Children
+ * are read at a live bound — splices from a child's flush grow the
+ * count, and the freshly spliced siblings re-check. A child not in
+ * memory holds no buffer unless the durable tree predates the drain:
+ * `cold` loads every internal one then, and on a `private_tree` (the
+ * clone arm's shadow, which no reader can reach) a loaded subtree that
+ * stays clean is dropped again.
  */
 static stm_status flush_walk(stm_btree_engine *eng, eng_node *node,
-                             uint32_t depth, eng_split_vec *vec)
+                             uint32_t depth, bool cold, bool private_tree,
+                             eng_split_vec *vec)
 {
     if (depth > ENG_MAX_DEPTH) return STM_ECORRUPT;
     if (node->is_leaf) return STM_OK;
 
+    bool drain = node->buf_count != 0;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (partial_flush_for_test)          /* the rule before every commit drained */
+        drain = drain && eng_msgs_region_bytes(node->buf_msgs, node->buf_count) >
+                             ENG_BUFFER_REGION_MAX;
+#endif
     stm_status s = STM_OK;
-    if (node->buf_count &&
-        eng_msgs_region_bytes(node->buf_msgs, node->buf_count) >
-            ENG_BUFFER_REGION_MAX)
-        s = eng_flush_node(eng, node, depth, vec, NULL);
+    if (drain) s = eng_flush_node(eng, node, depth, vec, NULL);
 
     for (uint32_t i = 0; s == STM_OK && i < node->n_pivots + 1u; i++) {
         eng_node *c = node->children[i].mem;
-        if (!c || c->is_leaf) continue;
+        bool loaded = false;
+        if (!c) {
+            if (!cold || node->children[i].is_leaf) continue;
+            s = load_child(eng, node, i, /*use_cache=*/false, &c, NULL);
+            if (s != STM_OK) break;
+            loaded = true;
+        }
+        if (c->is_leaf) continue;
         eng_split_vec cvec = { 0 };
-        s = flush_walk(eng, c, depth + 1u, &cvec);
+        s = flush_walk(eng, c, depth + 1u, cold, private_tree, &cvec);
         for (uint32_t j = 0; s == STM_OK && j < cvec.n; j++) {
             eng_split_ent *e = &cvec.v[j];
             s = flush_absorb_peel(node, vec, e->sep_key, e->sep_len,
@@ -2289,10 +2392,39 @@ static stm_status flush_walk(stm_btree_engine *eng, eng_node *node,
          * the rewritten subtree is never reached and the "successful"
          * commit persists nothing of it (R173 F1: acked-commit data
          * loss; proven by reproduction against a clean ancestor). */
-        if (s == STM_OK && c->dirty) node->dirty = true;
+        if (s == STM_OK && c->dirty) {
+            node->dirty = true;
+        } else if (s == STM_OK && loaded && private_tree) {
+            /* Clean throughout: no peel came of it, so slot i is c. */
+            node->children[i].mem = NULL;
+            eng_node_free_recursive(c);
+        }
     }
     return s;
 }
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+/* Messages still buffered anywhere in the in-memory tree. */
+static uint64_t resident_buffered(const eng_node *n, uint32_t depth)
+{
+    if (!n || n->is_leaf || depth > ENG_MAX_DEPTH) return 0;
+    uint64_t k = n->buf_count;
+    for (uint32_t i = 0; i < n->n_pivots + 1u; i++)
+        k += resident_buffered(n->children[i].mem, depth + 1u);
+    return k;
+}
+
+static void assert_drained(const eng_node *root)
+{
+    if (partial_flush_for_test) return;
+    uint64_t k = resident_buffered(root, 0);
+    if (k != 0) {
+        fprintf(stderr, "engine commit left %llu messages buffered\n",
+                (unsigned long long)k);
+        abort();
+    }
+}
+#endif
 
 /*
  * Absorb root-level peels by growing the tree upward: a fresh
@@ -2666,8 +2798,40 @@ static stm_status commit_node(stm_btree_engine *eng, eng_node *node,
         if (s != STM_OK) return s;
     }
 
+    uint32_t puts = node->is_leaf ? 0u
+                                  : eng_msgs_count_puts(node->buf_msgs,
+                                                        node->buf_count);
+    uint32_t put_bytes = node->is_leaf ? 0u
+        : (uint32_t)eng_msgs_put_bytes(node->buf_msgs, node->buf_count);
     s = eng_node_write(eng, node, gen);        /* assigns a fresh paddr */
     if (s != STM_OK) return s;
+
+    eng_pending *pa = &eng->pending;
+    if (old_paddr == 0) {
+        if (node->is_leaf) pa->acct_d_leaves++;
+        else               pa->acct_d_internal++;
+    }
+    if (node->is_leaf) {
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        if (pa->acct_height != 0 && pa->acct_height != depth + 1u) {
+            fprintf(stderr, "engine commit wrote leaves at two levels\n");
+            abort();
+        }
+#endif
+        pa->acct_height = depth + 1u;
+    }
+    if (!node->is_leaf) {
+        for (uint32_t i = 0; i < node->n_pivots; i++)
+            if (node->pivots[i].key_len > pa->acct_max_key)
+                pa->acct_max_key = node->pivots[i].key_len;
+        pa->acct_d_msgs += (int64_t)node->buf_count - (int64_t)node->acct_msgs;
+        pa->acct_d_puts += (int64_t)puts - (int64_t)node->acct_puts;
+        pa->acct_d_put_bytes += (int64_t)put_bytes -
+                                (int64_t)node->acct_put_bytes;
+        node->acct_msgs = node->buf_count;
+        node->acct_puts = puts;
+        node->acct_put_bytes = put_bytes;
+    }
 
     (void)paddr_vec_push(&eng->pending.fresh, node->paddr, gen);  /* reserved */
     if (old_paddr != 0)
@@ -2675,6 +2839,205 @@ static stm_status commit_node(stm_btree_engine *eng, eng_node *node,
 
     *out_paddr = node->paddr;
     memcpy(out_csum, node->csum, STM_BTNODE_CSUM_SIZE);
+    return STM_OK;
+}
+
+/* ---- Commit-time merges. -------------------------------------------------- */
+
+/*
+ * After the drain, a node the commit rewrites that holds less than a
+ * quarter of its capacity merges into an adjacent sibling under the same
+ * parent, when the two fit in three quarters (an empty node folds into any
+ * sibling it fits); a root left with one child gives way to it. So deletes
+ * give nodes back and a tree's node count and height fall with its keys.
+ *
+ * Merges never add to what the commit writes: the merged node is written
+ * in place of the under-full node, which the commit was writing anyway (a
+ * clean sibling it absorbs is freed, not written), and its parent is on a
+ * written path already; a collapsed root is not written at all. So the
+ * commit bound holds as it stands. Only a node whose buffer is empty
+ * merges, and only children of a node whose buffer is empty: a message
+ * still buffered is routed by the pivots a merge removes (a commit drains
+ * every buffer, so this holds every pair back only under the test hook
+ * that forges an older pool's commit).
+ *
+ * A merged-away node's durable paddr joins the commit's superseded set
+ * and its kind's count drops, so the debt kept across commits stays equal
+ * to a fresh walk. On the clone arm's shadow it is freed at once (no reader
+ * can reach it); on the in-place arm it is retired through EBR.
+ */
+#define ENG_MERGE_LEAF_LOW   (ENG_PAYLOAD_CAP / 4u)
+#define ENG_MERGE_LEAF_FILL  (ENG_PAYLOAD_CAP / 4u * 3u)
+#define ENG_MERGE_INT_LOW    (ENG_INTERNAL_PC_CAP / 4u)
+#define ENG_MERGE_INT_FILL   (ENG_INTERNAL_PC_CAP / 4u * 3u)
+
+typedef struct {
+    paddr_vec freed;            /* durable paddrs of nodes merged away */
+    int64_t   d_leaves;
+    int64_t   d_internal;
+    int64_t   d_msgs;
+    int64_t   d_puts;
+    int64_t   d_put_bytes;
+    bool      private_tree;     /* the clone arm's shadow */
+} eng_merge_ctx;
+
+static bool merge_low(const eng_node *n)
+{
+    if (n->is_leaf) return eng_leaf_payload_bytes(n) < ENG_MERGE_LEAF_LOW;
+    return n->buf_count == 0 &&
+           eng_internal_payload_bytes(n) < ENG_MERGE_INT_LOW;
+}
+
+/* Whether children `lo` and lo+1 of `p` (both resident) make one node. */
+static bool merge_fits(const eng_node *p, uint32_t lo)
+{
+    const eng_node *l = p->children[lo].mem;
+    const eng_node *r = p->children[lo + 1u].mem;
+    if (l->is_leaf != r->is_leaf) return false;
+    if (l->is_leaf) {
+        size_t sum = eng_leaf_payload_bytes(l) + eng_leaf_payload_bytes(r);
+        bool empty = l->n_entries == 0 || r->n_entries == 0;
+        return sum <= ENG_MERGE_LEAF_FILL ||
+               (empty && sum <= ENG_PAYLOAD_CAP);
+    }
+    if (l->buf_count || r->buf_count) return false;
+    size_t sum = eng_internal_payload_bytes(l) + eng_internal_payload_bytes(r) +
+                 4u + p->pivots[lo].key_len;
+    bool empty = l->n_pivots == 0 || r->n_pivots == 0;
+    return sum <= ENG_MERGE_INT_FILL ||
+           (empty && sum <= ENG_INTERNAL_PC_CAP);
+}
+
+/* Account for and release a node taken out of the tree. Its own payload
+ * has moved; what is left is freed alone. */
+static void merge_drop(eng_merge_ctx *mc, eng_node *gone)
+{
+    if (gone->paddr != 0) {
+        (void)paddr_vec_push(&mc->freed, gone->paddr, gone->gen); /* reserved */
+        if (gone->is_leaf) mc->d_leaves--;
+        else               mc->d_internal--;
+    }
+    if (!gone->is_leaf) {
+        mc->d_msgs      -= (int64_t)gone->acct_msgs;
+        mc->d_puts      -= (int64_t)gone->acct_puts;
+        mc->d_put_bytes -= (int64_t)gone->acct_put_bytes;
+    }
+    if (mc->private_tree)
+        eng_node_free(gone);
+    else if (stm_ebr_retire(gone, node_free_single_cb) != STM_OK) {
+        /* leak: strictly safer than freeing under a pinned reader */
+    }
+}
+
+/* Merge children `lo` and lo+1 of `p` into child lo. */
+static stm_status merge_pair(eng_merge_ctx *mc, eng_node *p, uint32_t lo)
+{
+    eng_node *l = p->children[lo].mem;
+    eng_node *r = p->children[lo + 1u].mem;
+    stm_status s = paddr_vec_reserve(&mc->freed, 1u);
+    if (s != STM_OK) return s;
+    if (l->is_leaf) {
+        s = eng_leaf_absorb(l, r);
+        if (s != STM_OK) return s;
+        uint32_t sl = 0;
+        free(eng_internal_unsplice(p, lo, &sl));
+    } else {
+        s = eng_internal_absorb(l, p->pivots[lo].key, p->pivots[lo].key_len, r);
+        if (s != STM_OK) return s;
+        uint32_t sl = 0;
+        (void)eng_internal_unsplice(p, lo, &sl);   /* the key moved into l */
+    }
+    merge_drop(mc, r);
+    return STM_OK;
+}
+
+static stm_status merge_walk(stm_btree_engine *eng, eng_merge_ctx *mc,
+                             eng_node *p, uint32_t depth)
+{
+    if (depth > ENG_MAX_DEPTH) return STM_ECORRUPT;
+    if (p->is_leaf || !p->dirty) return STM_OK;
+
+    /* Bottom-up: a child's own merges settle its size first. */
+    for (uint32_t i = 0; i <= p->n_pivots; i++) {
+        eng_node *c = p->children[i].mem;
+        if (c && !c->is_leaf && c->dirty) {
+            stm_status s = merge_walk(eng, mc, c, depth + 1u);
+            if (s != STM_OK) return s;
+        }
+    }
+    if (p->buf_count) return STM_OK;
+
+    uint32_t i = 0;
+    while (p->n_pivots > 0 && i <= p->n_pivots) {
+        eng_node *c = p->children[i].mem;
+        if (!c || !c->dirty || !merge_low(c)) { i++; continue; }
+        bool merged = false;
+        for (uint32_t side = 0; side < 2u && !merged; side++) {
+            if (side == 0 && i == 0) continue;
+            if (side == 1 && i == p->n_pivots) continue;
+            uint32_t j  = side == 0 ? i - 1u : i + 1u;
+            uint32_t lo = side == 0 ? j : i;
+            bool loaded = p->children[j].mem == NULL;
+            eng_node *sib = NULL;
+            stm_status s = load_child(eng, p, j, /*use_cache=*/false, &sib,
+                                      NULL);
+            if (s != STM_OK) return s;
+            if (merge_fits(p, lo)) {
+                s = merge_pair(mc, p, lo);
+                if (s != STM_OK) return s;
+                merged = true;
+                i = lo;            /* the product may take another sibling */
+            } else if (loaded && mc->private_tree) {
+                p->children[j].mem = NULL;   /* read only to be measured */
+                eng_node_free_recursive(sib);
+            }
+        }
+        if (!merged) i++;
+    }
+    return STM_OK;
+}
+
+/* A root with one child and nothing buffered gives way to the child. */
+static stm_status merge_collapse_root(stm_btree_engine *eng, eng_merge_ctx *mc,
+                                      eng_node **rootp, bool publish)
+{
+    for (uint32_t rounds = 0; ; rounds++) {
+        eng_node *old = *rootp;
+        if (old->is_leaf || old->n_pivots != 0 || old->buf_count != 0)
+            return STM_OK;
+        if (rounds > ENG_MAX_DEPTH) return STM_ECORRUPT;
+        eng_node *c = NULL;
+        stm_status s = load_child(eng, old, 0, /*use_cache=*/false, &c, NULL);
+        if (s != STM_OK) return s;
+        s = paddr_vec_reserve(&mc->freed, 1u);
+        if (s != STM_OK) return s;
+        /* The new root carries the seq high water and is rewritten with
+         * it, in place of the old root, which the commit would have
+         * written. */
+        if (old->seq_hw > c->seq_hw) c->seq_hw = old->seq_hw;
+        c->dirty = true;
+        old->children[0].mem = NULL;
+        *rootp = c;
+        if (publish)
+            atomic_store_explicit(&eng->mvcc_root, c, memory_order_release);
+        merge_drop(mc, old);
+    }
+}
+
+/* The commit's pending set takes the merges once its slots are reserved. */
+static stm_status merge_adopt(eng_pending *p, eng_merge_ctx *mc)
+{
+    stm_status s = paddr_vec_reserve(&p->superseded, mc->freed.n);
+    if (s != STM_OK) return s;
+    for (uint32_t i = 0; i < mc->freed.n; i++)
+        (void)paddr_vec_push(&p->superseded, mc->freed.v[i],
+                             mc->freed.born[i]);         /* reserved */
+    p->acct_d_leaves    += mc->d_leaves;
+    p->acct_d_internal  += mc->d_internal;
+    p->acct_d_msgs      += mc->d_msgs;
+    p->acct_d_puts      += mc->d_puts;
+    p->acct_d_put_bytes += mc->d_put_bytes;
+    paddr_vec_free(&mc->freed);
     return STM_OK;
 }
 
@@ -2782,7 +3145,7 @@ static stm_status shadow_consolidate(stm_btree_engine *eng,
  * (contrast the legacy arm, which mutates in place and must drop the
  * memtree on failure). */
 static stm_status commit_flush_clone(stm_btree_engine *eng, uint64_t gen,
-                                     eng_node *root,
+                                     eng_node *root, bool cold,
                                      uint64_t *out_root_paddr,
                                      uint64_t *out_root_gen,
                                      uint8_t out_root_csum[32])
@@ -2800,6 +3163,18 @@ static stm_status commit_flush_clone(stm_btree_engine *eng, uint64_t gen,
                                                memory_order_acquire);
     if (consumed == ENG_CHAIN_SEALED) return STM_ECORRUPT;
 
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    /* The oracle's bound, read after the head: the minted totals count
+     * every delta it carries, folded since or not. */
+    {
+        stm_btree_engine_debt d;
+        s = engine_debt_get_locked(eng, &d);
+        if (s != STM_OK) return s;
+        p->acct_bound   = stm_btree_engine_commit_bound(&d, NULL);
+        p->acct_checked = true;
+    }
+#endif
+
     eng_node *shadow = eng_node_clone_resident(root);
     if (!shadow) return STM_ENOMEM;
 
@@ -2808,14 +3183,15 @@ static stm_status commit_flush_clone(stm_btree_engine *eng, uint64_t gen,
 
     /* The commit-time Bε flush (chunk 8) on the private shadow —
      * design 3.4 step 2, re-run to quiescence; root-level peels grow
-     * the shadow locally (NO publish — finalize publishes). */
+     * the shadow locally (NO publish — finalize publishes). A round
+     * without peels has drained every buffer it reached. */
     for (uint32_t round = 0; ; round++) {
         if (round > ENG_FLUSH_MAX_RECURSION) {
             s = STM_ECORRUPT;
             goto fail_shadow;
         }
         eng_split_vec rvec = { 0 };
-        s = flush_walk(eng, shadow, 0, &rvec);
+        s = flush_walk(eng, shadow, 0, cold, /*private_tree=*/true, &rvec);
         if (s != STM_OK) {
             eng_split_vec_free_deep(&rvec);
             goto fail_shadow;
@@ -2823,6 +3199,18 @@ static stm_status commit_flush_clone(stm_btree_engine *eng, uint64_t gen,
         if (!rvec.n) break;
         s = grow_root_absorb(eng, &shadow, &rvec, /*publish=*/false, NULL);
         if (s != STM_OK) goto fail_shadow;
+    }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    assert_drained(shadow);
+#endif
+
+    eng_merge_ctx mc = { .private_tree = true };
+    s = merge_walk(eng, &mc, shadow, 0);
+    if (s == STM_OK)
+        s = merge_collapse_root(eng, &mc, &shadow, /*publish=*/false);
+    if (s != STM_OK) {
+        paddr_vec_free(&mc.freed);
+        goto fail_shadow;
     }
 
     /* Stamp the seq high water on the outgoing root (see btnode.h):
@@ -2841,10 +3229,15 @@ static stm_status commit_flush_clone(stm_btree_engine *eng, uint64_t gen,
 
     uint32_t n_dirty = 0;
     s = count_dirty(shadow, 0, &n_dirty);
-    if (s != STM_OK) goto fail_shadow;
+    if (s != STM_OK) {
+        paddr_vec_free(&mc.freed);
+        goto fail_shadow;
+    }
 
     s = paddr_vec_reserve(&p->superseded, n_dirty);
     if (s == STM_OK) s = paddr_vec_reserve(&p->fresh, n_dirty);
+    if (s == STM_OK) s = merge_adopt(p, &mc);
+    paddr_vec_free(&mc.freed);             /* empty once adopted */
     if (s != STM_OK) goto fail_pending;
     p->gen = gen;
 
@@ -2869,6 +3262,14 @@ static stm_status commit_flush_clone(stm_btree_engine *eng, uint64_t gen,
         goto fail_pending;
     }
 
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (p->acct_checked && p->fresh.n > p->acct_bound) {
+        fprintf(stderr, "engine commit bound broken: %u reserves > bound "
+                "%llu\n", p->fresh.n, (unsigned long long)p->acct_bound);
+        abort();
+    }
+#endif
+
     p->new_root_paddr = rp;
     p->new_root_gen   = shadow->gen;
     memcpy(p->new_root_csum, rc, STM_BTNODE_CSUM_SIZE);
@@ -2891,6 +3292,23 @@ fail_shadow:
     return s;
 }
 
+/* Nothing for a commit to consume or write: a durable tree, no delta
+ * minted past what the last finalized commit consumed (a prepend mints
+ * before its CAS), the resident tree clean (dirtiness reaches the root),
+ * no spill chain orphaned. Caller holds serial_mu and commit_mu. */
+static bool engine_idle_locked(stm_btree_engine *eng)
+{
+    if (!eng->has_durable_root || eng->orphaned_spill_blocks.n != 0u)
+        return false;
+    if (eng->root && eng->root->dirty) return false;
+    return atomic_load_explicit(&eng->acct_mint_put, memory_order_acquire) ==
+               atomic_load_explicit(&eng->acct_base_put, memory_order_acquire) &&
+           atomic_load_explicit(&eng->acct_mint_del, memory_order_acquire) ==
+               atomic_load_explicit(&eng->acct_base_del, memory_order_acquire) &&
+           atomic_load_explicit(&eng->acct_mint_spill, memory_order_acquire) ==
+               atomic_load_explicit(&eng->acct_base_spill, memory_order_acquire);
+}
+
 static stm_status commit_flush_locked(stm_btree_engine *eng, uint64_t gen,
                                       uint64_t *out_root_paddr,
                                       uint64_t *out_root_gen,
@@ -2908,6 +3326,45 @@ static stm_status commit_flush_locked(stm_btree_engine *eng, uint64_t gen,
      * gen, so the same gen may be reused by the retried commit. */
     if (eng->has_durable_root && gen <= eng->root_gen) return STM_EINVAL;
 
+    /* An idle engine commits nothing and reads nothing, so a tree that
+     * was opened (a debt read, a lookup) but never written costs its
+     * commit no node read: a node of it that does not read fails only
+     * the ops that reach it. Messages an older pool left at rest stay
+     * there until a commit that writes the tree; the debt counts them. */
+    if (engine_idle_locked(eng)) {
+        eng_pending *p = &eng->pending;
+        p->gen            = gen;
+        p->idle           = true;
+        p->new_root_paddr = eng->root_paddr;
+        p->new_root_gen   = eng->root_gen;
+        memcpy(p->new_root_csum, eng->root_csum, STM_BTNODE_CSUM_SIZE);
+        p->active         = true;
+        *out_root_paddr = eng->root_paddr;
+        *out_root_gen   = eng->root_gen;
+        memcpy(out_root_csum, eng->root_csum, STM_BTNODE_CSUM_SIZE);
+        return STM_OK;
+    }
+
+    /* Before the consumed head is loaded (see acct_tot_*). */
+    eng->pending.acct_snap_put =
+        atomic_load_explicit(&eng->acct_tot_put, memory_order_acquire);
+    eng->pending.acct_snap_put_bytes =
+        atomic_load_explicit(&eng->acct_tot_put_bytes, memory_order_acquire);
+    eng->pending.acct_snap_del =
+        atomic_load_explicit(&eng->acct_tot_del, memory_order_acquire);
+    eng->pending.acct_snap_spill =
+        atomic_load_explicit(&eng->acct_tot_spill, memory_order_acquire);
+    /* A durable tree written before every commit drained may still
+     * hold buffered messages, in nodes not in memory: the flush must
+     * load them. The debt counts them (its first read walks the tree). */
+    stm_btree_engine_debt d;
+    stm_status ds = engine_debt_get_locked(eng, &d);
+    if (ds != STM_OK) return ds;
+    bool cold = d.msgs != 0;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (partial_flush_for_test) cold = false;
+#endif
+
     eng_node *root = NULL;
     stm_status s = load_root(eng, &root);
     if (s != STM_OK) return s;             /* no pending window opened */
@@ -2917,14 +3374,18 @@ static stm_status commit_flush_locked(stm_btree_engine *eng, uint64_t gen,
      * rewrite) happens on a private shadow, and finalize publishes +
      * retires. The latch is sticky (see engine_internal.h): even an
      * empty chain leaves message state in PUBLISHED buffers that the
-     * legacy in-place arm would scramble under wait-free readers. */
-    if (atomic_load_explicit(&eng->concurrent_regime, memory_order_acquire))
-        return commit_flush_clone(eng, gen, root, out_root_paddr,
+     * legacy in-place arm would scramble under wait-free readers. So
+     * do messages at rest: their drain (and the merges after it)
+     * restructures the published tree, so an unlatched engine holding
+     * any takes the clone arm too. */
+    if (cold ||
+        atomic_load_explicit(&eng->concurrent_regime, memory_order_acquire))
+        return commit_flush_clone(eng, gen, root, cold, out_root_paddr,
                                   out_root_gen, out_root_csum);
 
-    /* 9.8-BE-flush (chunk 8): commit-time Bε flush — any resident node
-     * whose message buffer exceeds the region cap flushes toward the
-     * leaves (design §3.4 step 2). Runs BEFORE count_dirty (a flush
+    /* 9.8-BE-flush (chunk 8): commit-time Bε flush — every buffered
+     * message drains to its leaf (design §3.4 step 2). Runs BEFORE
+     * count_dirty (a flush
      * dirties more nodes) and before the pending window opens, so a
      * failure needs no pending rollback. Root-level peels grow the
      * tree upward; the walk re-runs until quiescent so subtrees under
@@ -2938,7 +3399,7 @@ static stm_status commit_flush_locked(stm_btree_engine *eng, uint64_t gen,
             return STM_ECORRUPT;
         }
         eng_split_vec rvec = { 0 };
-        s = flush_walk(eng, root, 0, &rvec);
+        s = flush_walk(eng, root, 0, cold, /*private_tree=*/false, &rvec);
         if (s != STM_OK) {
             eng_split_vec_free_deep(&rvec);
             invalidate_memtree(eng);
@@ -2952,6 +3413,20 @@ static stm_status commit_flush_locked(stm_btree_engine *eng, uint64_t gen,
             return s;
         }
         root = eng->root;                  /* the tree grew a level */
+    }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    assert_drained(root);
+#endif
+
+    eng_merge_ctx mc = { .private_tree = false };
+    s = merge_walk(eng, &mc, root, 0);
+    if (s == STM_OK)
+        s = merge_collapse_root(eng, &mc, &eng->root, /*publish=*/true);
+    root = eng->root;
+    if (s != STM_OK) {
+        paddr_vec_free(&mc.freed);
+        invalidate_memtree(eng);
+        return s;
     }
 
     /* Seq-high-water stamp — the legacy-arm twin of the clone arm's
@@ -2973,6 +3448,7 @@ static stm_status commit_flush_locked(stm_btree_engine *eng, uint64_t gen,
     uint32_t n_dirty = 0;
     s = count_dirty(root, 0, &n_dirty);
     if (s != STM_OK) {
+        paddr_vec_free(&mc.freed);
         /* A count_dirty failure means a malformed in-memory tree (the
          * depth cap — a cycle). Drop it, consistent with the
          * commit_node corrupt-tree exit below; the next descent reloads
@@ -2986,8 +3462,11 @@ static stm_status commit_flush_locked(stm_btree_engine *eng, uint64_t gen,
     eng_pending *p = &eng->pending;
     s = paddr_vec_reserve(&p->superseded, n_dirty);
     if (s == STM_OK) s = paddr_vec_reserve(&p->fresh, n_dirty);
+    if (s == STM_OK) s = merge_adopt(p, &mc);
+    paddr_vec_free(&mc.freed);             /* empty once adopted */
     if (s != STM_OK) {
         pending_reset(p);                  /* no pending window opened */
+        invalidate_memtree(eng);           /* merges changed the tree */
         return s;
     }
     p->gen = gen;
@@ -3034,6 +3513,26 @@ static stm_status commit_flush_locked(stm_btree_engine *eng, uint64_t gen,
     *out_root_gen   = root->gen;
     memcpy(out_root_csum, rc, STM_BTNODE_CSUM_SIZE);
     return STM_OK;
+}
+
+bool stm_btree_engine_untouched(stm_btree_engine *eng)
+{
+    if (!eng) return false;
+    pthread_mutex_lock(&eng->serial_mu);
+    pthread_mutex_lock(&eng->commit_mu);
+    /* Every prepend is minted before its CAS (a failed one is taken
+     * back), so no mint means no writer reached the chain. */
+    eng_node *pub = atomic_load_explicit(&eng->mvcc_root, memory_order_acquire);
+    bool u = !eng->has_durable_root && !eng->pending.active &&
+             eng->orphaned_spill_blocks.n == 0 && eng->root != NULL &&
+             pub == eng->root && eng->root->is_leaf &&
+             eng->root->n_entries == 0 &&
+             atomic_load_explicit(&pub->chain_head, memory_order_acquire) == NULL &&
+             atomic_load_explicit(&eng->acct_mint_put, memory_order_acquire) == 0 &&
+             atomic_load_explicit(&eng->acct_mint_del, memory_order_acquire) == 0;
+    pthread_mutex_unlock(&eng->commit_mu);
+    pthread_mutex_unlock(&eng->serial_mu);
+    return u;
 }
 
 stm_status stm_btree_engine_commit_flush(stm_btree_engine *eng, uint64_t gen,
@@ -3163,7 +3662,17 @@ static stm_status commit_finalize_locked(stm_btree_engine *eng)
     eng_pending *p = &eng->pending;
     if (!p->active) return STM_EINVAL;
 
-    if (p->clone) return commit_finalize_clone(eng);
+    if (p->idle) {
+        pending_reset(p);
+        return STM_OK;
+    }
+    eng_pending acct = *p;          /* the finalize bodies reset p */
+    if (p->clone) {
+        stm_status s = commit_finalize_clone(eng);
+        if (s == STM_OK) acct_adopt(eng, &acct);
+        return s;
+    }
+    acct_adopt(eng, &acct);
 
     /* Publish: the flushed root becomes the durable root (btree.tla's
      * FinalCommit). The in-memory tree already matches it — every node
@@ -3240,6 +3749,10 @@ static stm_status commit_abort_locked(stm_btree_engine *eng)
 {
     eng_pending *p = &eng->pending;
     if (!p->active) return STM_EINVAL;
+    if (p->idle) {
+        pending_reset(p);
+        return STM_OK;
+    }
 
     if (p->clone) {
         /* 9.8-BE-prepend clone arm: reclaim the shadow's written
@@ -3964,4 +4477,413 @@ stm_status stm_btree_engine_stats_get(stm_btree_engine *eng,
     stm_status s = engine_stats_get_locked(eng, out);
     pthread_mutex_unlock(&eng->serial_mu);
     return s;
+}
+
+/* ========================================================================= */
+/* Commit-bound debt.                                                         */
+/* ========================================================================= */
+
+static uint64_t sat_add(uint64_t a, uint64_t b)
+{
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
+static uint64_t sat_mul(uint64_t a, uint64_t b)
+{
+    return (b != 0 && a > UINT64_MAX / b) ? UINT64_MAX : a * b;
+}
+
+static uint64_t floor_log2(uint64_t v)
+{
+    uint64_t r = 0;
+    while (v > 1) { v >>= 1; r++; }
+    return r;
+}
+
+uint64_t stm_btree_engine_spill_blocks(size_t key_len, size_t value_len)
+{
+    size_t inline_entry = (size_t)STM_BTNODE_ENTRY_HDR_SIZE + key_len +
+                          ENG_VAL_TAG_SIZE + value_len;
+    if (inline_entry <= ENG_MAX_ITEM_BYTES) return 0;
+    return ((uint64_t)value_len + ENG_SPILL_CHUNK_CAP - 1u) /
+           ENG_SPILL_CHUNK_CAP;
+}
+
+uint64_t stm_btree_engine_leaf_bytes(size_t key_len, size_t value_len)
+{
+    return eng_leaf_entry_bytes(key_len, value_len);
+}
+
+/* A leaf takes one message at a time and splits once when it passes the
+ * payload cap, byte-balanced (eng_split_leaf); every entry is at most
+ * ENG_MAX_ITEM_BYTES. So a leaf holds at most cap + e when it splits,
+ * each product at most cap/2 + e, and a product splits again only after
+ * more than cap/2 - e bytes have been added to it. */
+#define ENG_LEAF_RESPLIT_BYTES (ENG_PAYLOAD_CAP / 2u - ENG_MAX_ITEM_BYTES)
+_Static_assert(ENG_PAYLOAD_CAP / 2u > ENG_MAX_ITEM_BYTES,
+               "a leaf product must have room to grow before it re-splits");
+
+/*
+ * Every node the next commit writes is an original (in the durable tree)
+ * that receives a message or is the root, a split product, or a grown
+ * root -- a node that absorbs a peel flushed first, and a merge writes its
+ * product in place of an under-full node already written (merge_walk).
+ *   - Originals: a leaf only when a message reaches it, an internal node
+ *     only on the path from the root to such a leaf. A message buffered
+ *     or prepended since reaches one leaf; a claim's messages reach at
+ *     most its `reach` leaves. The internal originals one level's paths
+ *     cross cover disjoint key ranges, each over a reached leaf, so with
+ *     the height h known, R reached leaves cost at most 1 + R(h - 2)
+ *     internal originals: the root, then R per level.
+ *   - Leaf splits: at most one per insert applied (deletes never split),
+ *     and at most one per original leaf reached plus one per
+ *     ENG_LEAF_RESPLIT_BYTES of inserted bytes.
+ *   - Internal splits: a node splits only right after a splice into it,
+ *     once per splice at most (node_insert, flush_eager_split), and a
+ *     splice is a split one level down; so no level splits more often
+ *     than the leaves do, and the internal levels that can split are all
+ *     but the root the commit ends with, h + G - 2 of them (the depth cap
+ *     when h is unknown). Also, a node splits holding at most one splice
+ *     past the pivot budget, or past the whole payload for an older
+ *     pool's node packed before the carve, and the chooser balances the
+ *     halves to within one pivot: a product holds at most half the
+ *     payload plus one pivot, so it splits again only after f more
+ *     splices of at most e bytes each; an original may split once first.
+ *     Per level S_k <= A_k + S_(k-1)/f with sum A_k <= internal, which
+ *     sums to S_int <= (internal * f + S_leaf) / (f - 1).
+ *   - Grown roots: each new level has at least two children per node,
+ *     so G new levels need 2^G - 1 splits at the old top level, which
+ *     splits no more often than the leaves.
+ *   - A splice carries a leaf key a split promoted. Both write paths
+ *     refuse a key over the message cap, so a splice costs at most e with
+ *     the key priced at the longer of that cap and the longest pivot the
+ *     debt read (a tree forged below the API with longer leaf keys is
+ *     outside the bound). Pivots longer than the cap leave f < 2, where a
+ *     product may hold a single child: one split per level per leaf split
+ *     up to the depth cap, and G counted against every split.
+ *   - Spill: each insert's value is written once, in whole blocks.
+ */
+typedef struct {
+    uint64_t total;     /* every node the commit writes */
+    uint64_t s_leaf;    /* leaf splits: the leaves it adds */
+    uint64_t s_int;     /* internal splits */
+    uint64_t grows;     /* new root levels */
+} eng_bound_parts;
+
+static void eng_commit_bound_parts(const stm_btree_engine_debt *d,
+                                   const stm_btree_engine_claim *c,
+                                   eng_bound_parts *out)
+{
+    static const stm_btree_engine_claim none;
+    if (!c) c = &none;
+    memset(out, 0, sizeof *out);
+    uint64_t n_put = sat_add(d->n_put, c->puts);
+    uint64_t n_del = sat_add(d->n_del, c->dels);
+    uint64_t sp    = sat_add(d->spill, c->spill);
+    uint64_t n     = sat_add(n_put, n_del);
+    if (n == 0 && d->msgs == 0) {
+        out->total = d->fresh ? 1u : 0u;
+        return;
+    }
+
+    uint64_t c_msgs  = sat_add(c->puts, c->dels);
+    uint64_t c_reach = (c->reach != 0 && c->reach < c_msgs) ? c->reach
+                                                            : c_msgs;
+    uint64_t reach     = sat_add(sat_add(d->msgs, sat_add(d->n_put, d->n_del)),
+                                 c_reach);
+    uint64_t leaf_recv = d->leaves < reach ? d->leaves : reach;
+    uint64_t by_count  = sat_add(d->msg_puts, n_put);
+    uint64_t bytes     = sat_add(sat_add(d->msg_put_bytes, d->n_put_bytes),
+                                 c->put_bytes);
+    uint64_t by_bytes  = sat_add(leaf_recv,
+                                 bytes / ENG_LEAF_RESPLIT_BYTES +
+                                 (bytes % ENG_LEAF_RESPLIT_BYTES != 0));
+    uint64_t s_leaf    = by_count < by_bytes ? by_count : by_bytes;
+
+    /* A fresh tree's first root is a leaf: height 1 before its splits. */
+    bool     known = d->height != 0 || d->fresh;
+    uint64_t h     = d->height != 0 ? d->height : 1u;
+
+    uint64_t key  = d->max_key > STM_BTNODE_MSG_KEY_MAX ? d->max_key
+                                                        : STM_BTNODE_MSG_KEY_MAX;
+    uint64_t e    = 4u + key + STM_BTNODE_CHILD_BPTR_SIZE;
+    uint64_t prod = ENG_PAYLOAD_CAP / 2u + e;
+    uint64_t f    = ENG_INTERNAL_PC_CAP > prod
+                        ? (ENG_INTERNAL_PC_CAP - prod) / e : 0u;
+    uint64_t s_int, grows;
+    if (f >= 2u) {
+        grows = floor_log2(sat_add(1u, s_leaf));
+        uint64_t levels = ENG_MAX_DEPTH - 1u;
+        if (known) {
+            uint64_t top = sat_add(h, grows);
+            levels = top > 2u ? top - 2u : 0u;
+        }
+        s_int = sat_mul(s_leaf, levels);
+        uint64_t num = sat_add(sat_mul(d->internal, f), s_leaf);
+        uint64_t by_fill = num == UINT64_MAX ? UINT64_MAX
+                                             : (num + f - 2u) / (f - 1u);
+        if (by_fill < s_int) s_int = by_fill;
+    } else {
+        s_int = sat_mul(s_leaf, ENG_MAX_DEPTH - 1u);
+        grows = floor_log2(sat_add(1u, sat_add(s_leaf, s_int)));
+    }
+
+    uint64_t inner = d->internal;
+    if (known) {
+        uint64_t paths = h >= 2u ? sat_add(1u, sat_mul(leaf_recv, h - 2u))
+                                 : 0u;
+        if (paths < inner) inner = paths;
+    }
+
+    uint64_t b = sat_add(inner, leaf_recv);
+    b = sat_add(b, s_leaf);
+    b = sat_add(b, s_int);
+    b = sat_add(b, grows);
+    b = sat_add(b, sp);
+    out->total  = sat_add(b, d->fresh ? 1u : 0u);
+    out->s_leaf = s_leaf;
+    out->s_int  = s_int;
+    out->grows  = grows;
+}
+
+uint64_t stm_btree_engine_commit_bound(const stm_btree_engine_debt *d,
+                                        const stm_btree_engine_claim *c)
+{
+    eng_bound_parts p;
+    eng_commit_bound_parts(d, c, &p);
+    return p.total;
+}
+
+void stm_btree_engine_debt_after(const stm_btree_engine_debt *d,
+                                 const stm_btree_engine_claim *c,
+                                 stm_btree_engine_debt *out)
+{
+    eng_bound_parts p;
+    eng_commit_bound_parts(d, c, &p);
+    *out = *d;
+    /* The commit drains every buffer. The tree gains at most what splits
+     * and new roots add: leaves by the leaf splits, internal nodes by the
+     * internal splits and grown levels, levels by the grown roots (a fresh
+     * tree's first root is a leaf, one of the splits' products or the one
+     * the bound adds for it). Merges only take nodes and levels away, so
+     * these stay upper bounds. */
+    out->msgs          = 0;
+    out->msg_puts      = 0;
+    out->msg_put_bytes = 0;
+    out->internal      = sat_add(d->internal, sat_add(p.s_int, p.grows));
+    out->leaves        = sat_add(sat_add(d->leaves, p.s_leaf),
+                                 d->fresh ? 1u : 0u);
+    if (d->height != 0 || d->fresh)
+        out->height    = sat_add(d->height != 0 ? d->height : 1u, p.grows);
+    out->n_put         = 0;
+    out->n_put_bytes   = 0;
+    out->n_del         = 0;
+    out->spill         = 0;
+    out->fresh         = false;
+}
+
+typedef struct {
+    uint64_t internal, leaves, msgs, puts, put_bytes, max_key, height;
+} acct_walk_t;
+
+static stm_status acct_walk(stm_btree_engine *eng, uint64_t paddr,
+                            uint64_t gen, const uint8_t csum[STM_BTNODE_CSUM_SIZE],
+                            uint32_t depth, acct_walk_t *w)
+{
+    if (depth > ENG_MAX_DEPTH) return STM_ECORRUPT;
+    eng_node *n = NULL;
+    stm_status s = eng_node_read(eng, paddr, gen, csum, &n);
+    if (s != STM_OK) return s;
+    if (n->is_leaf) {
+        w->leaves++;
+        if (depth + 1u > w->height) w->height = depth + 1u;
+        eng_node_free(n);
+        return STM_OK;
+    }
+    w->internal++;
+    w->msgs += n->buf_count;
+    w->puts += eng_msgs_count_puts(n->buf_msgs, n->buf_count);
+    w->put_bytes += eng_msgs_put_bytes(n->buf_msgs, n->buf_count);
+    for (uint32_t i = 0; i < n->n_pivots; i++)
+        if (n->pivots[i].key_len > w->max_key) w->max_key = n->pivots[i].key_len;
+    for (uint32_t i = 0; i <= n->n_pivots && s == STM_OK; i++) {
+        const eng_child *c = &n->children[i];
+        if (c->is_leaf) {
+            w->leaves++;
+            if (depth + 2u > w->height) w->height = depth + 2u;
+            continue;
+        }
+        s = acct_walk(eng, c->paddr, c->gen, c->csum, depth + 1u, w);
+    }
+    eng_node_free(n);
+    return s;
+}
+
+/* Caller holds commit_mu: the durable triple and the shape move only
+ * under it. */
+static stm_status engine_debt_get_locked(stm_btree_engine *eng,
+                                         stm_btree_engine_debt *out)
+{
+    if (!atomic_load_explicit(&eng->acct_seeded, memory_order_acquire)) {
+        acct_walk_t w = { 0 };
+        if (eng->has_durable_root) {
+            stm_status s = acct_walk(eng, eng->root_paddr, eng->root_gen,
+                                     eng->root_csum, 0, &w);
+            if (s != STM_OK) return s;
+        }
+        atomic_store_explicit(&eng->acct_internal, w.internal, memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_leaves, w.leaves, memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_msgs, w.msgs, memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_puts, w.puts, memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_put_bytes, w.put_bytes,
+                              memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_max_key, w.max_key, memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_height, w.height, memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_seeded, true, memory_order_release);
+    }
+    /* mint - base: a base is a tot_* value a commit read, and every
+     * delta tot_* counts was minted first. */
+    uint64_t bb = atomic_load_explicit(&eng->acct_base_put_bytes,
+                                       memory_order_acquire);
+    uint64_t bp = atomic_load_explicit(&eng->acct_base_put, memory_order_acquire);
+    uint64_t bd = atomic_load_explicit(&eng->acct_base_del, memory_order_acquire);
+    uint64_t bs = atomic_load_explicit(&eng->acct_base_spill, memory_order_acquire);
+    uint64_t tp = atomic_load_explicit(&eng->acct_mint_put, memory_order_acquire);
+    uint64_t td = atomic_load_explicit(&eng->acct_mint_del, memory_order_acquire);
+    uint64_t ts = atomic_load_explicit(&eng->acct_mint_spill, memory_order_acquire);
+    uint64_t tb = atomic_load_explicit(&eng->acct_mint_put_bytes,
+                                       memory_order_acquire);
+    out->internal = atomic_load_explicit(&eng->acct_internal, memory_order_relaxed);
+    out->leaves   = atomic_load_explicit(&eng->acct_leaves, memory_order_relaxed);
+    out->msgs     = atomic_load_explicit(&eng->acct_msgs, memory_order_relaxed);
+    out->msg_puts = atomic_load_explicit(&eng->acct_puts, memory_order_relaxed);
+    out->msg_put_bytes = atomic_load_explicit(&eng->acct_put_bytes,
+                                              memory_order_relaxed);
+    out->max_key  = atomic_load_explicit(&eng->acct_max_key, memory_order_relaxed);
+    out->height   = atomic_load_explicit(&eng->acct_height, memory_order_relaxed);
+    out->n_put    = tp - bp;
+    out->n_del    = td - bd;
+    out->spill    = ts - bs;
+    out->n_put_bytes = tb - bb;
+    out->fresh    = !eng->has_durable_root;
+    return STM_OK;
+}
+
+stm_status stm_btree_engine_debt_get(stm_btree_engine *eng,
+                                      stm_btree_engine_debt *out)
+{
+    if (!eng || !out) return STM_EINVAL;
+    pthread_mutex_lock(&eng->commit_mu);
+    stm_status s = engine_debt_get_locked(eng, out);
+    pthread_mutex_unlock(&eng->commit_mu);
+    return s;
+}
+
+/* A finalized commit's shape change, and the totals it consumed. Before
+ * the first seed the walk will read the new durable tree itself. */
+static void acct_adopt(stm_btree_engine *eng, const eng_pending *acct)
+{
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    atomic_fetch_add_explicit(&eng->test_commit_reserves, acct->fresh.n,
+                              memory_order_relaxed);
+#endif
+    if (atomic_load_explicit(&eng->acct_seeded, memory_order_acquire)) {
+        atomic_store_explicit(&eng->acct_internal,
+            (uint64_t)((int64_t)atomic_load_explicit(&eng->acct_internal,
+                memory_order_relaxed) + acct->acct_d_internal), memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_leaves,
+            (uint64_t)((int64_t)atomic_load_explicit(&eng->acct_leaves,
+                memory_order_relaxed) + acct->acct_d_leaves), memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_msgs,
+            (uint64_t)((int64_t)atomic_load_explicit(&eng->acct_msgs,
+                memory_order_relaxed) + acct->acct_d_msgs), memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_puts,
+            (uint64_t)((int64_t)atomic_load_explicit(&eng->acct_puts,
+                memory_order_relaxed) + acct->acct_d_puts), memory_order_relaxed);
+        atomic_store_explicit(&eng->acct_put_bytes,
+            (uint64_t)((int64_t)atomic_load_explicit(&eng->acct_put_bytes,
+                memory_order_relaxed) + acct->acct_d_put_bytes),
+            memory_order_relaxed);
+        /* All leaves sit at one level, which a commit that rewrites one
+         * names. A draining commit that writes anything rewrites a leaf
+         * (a flush dirties every leaf it applies to); one held back by
+         * the test hook may not, and did not grow the tree (a grow
+         * starts at a leaf split, whose products it writes), so the old
+         * height still bounds it. */
+        if (acct->acct_height != 0)
+            atomic_store_explicit(&eng->acct_height, acct->acct_height,
+                                  memory_order_relaxed);
+        /* Only raised: a pivot the commit dropped may stay counted, which
+         * keeps the bound an upper one. */
+        if (acct->acct_max_key >
+            atomic_load_explicit(&eng->acct_max_key, memory_order_relaxed))
+            atomic_store_explicit(&eng->acct_max_key, acct->acct_max_key,
+                                  memory_order_relaxed);
+    }
+    atomic_store_explicit(&eng->acct_base_put, acct->acct_snap_put, memory_order_release);
+    atomic_store_explicit(&eng->acct_base_del, acct->acct_snap_del, memory_order_release);
+    atomic_store_explicit(&eng->acct_base_spill, acct->acct_snap_spill, memory_order_release);
+    atomic_store_explicit(&eng->acct_base_put_bytes, acct->acct_snap_put_bytes,
+                          memory_order_release);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (!partial_flush_for_test &&
+        atomic_load_explicit(&eng->acct_seeded, memory_order_acquire) &&
+        (atomic_load_explicit(&eng->acct_msgs, memory_order_relaxed) ||
+         atomic_load_explicit(&eng->acct_puts, memory_order_relaxed) ||
+         atomic_load_explicit(&eng->acct_put_bytes, memory_order_relaxed))) {
+        fprintf(stderr, "engine commit adopted buffered messages\n");
+        abort();
+    }
+#endif
+}
+
+/* Leaves of the tree under (paddr, gen, csum) whose key interval meets
+ * [lo, hi], counted up to `limit`; only internal nodes are read. */
+static stm_status range_walk(stm_btree_engine *eng, uint64_t paddr,
+                             uint64_t gen,
+                             const uint8_t csum[STM_BTNODE_CSUM_SIZE],
+                             uint32_t depth, const void *lo, size_t lo_len,
+                             const void *hi, size_t hi_len, uint64_t limit,
+                             uint64_t *count)
+{
+    if (depth > ENG_MAX_DEPTH) return STM_ECORRUPT;
+    eng_node *n = NULL;
+    stm_status s = eng_node_read(eng, paddr, gen, csum, &n);
+    if (s != STM_OK) return s;
+    if (n->is_leaf) {
+        (*count)++;
+        eng_node_free(n);
+        return STM_OK;
+    }
+    uint32_t c_lo = eng_pivot_child_for(n, lo, lo_len);
+    uint32_t c_hi = eng_pivot_child_for(n, hi, hi_len);
+    for (uint32_t i = c_lo; i <= c_hi && s == STM_OK && *count < limit; i++) {
+        const eng_child *c = &n->children[i];
+        if (c->is_leaf) { (*count)++; continue; }
+        s = range_walk(eng, c->paddr, c->gen, c->csum, depth + 1u, lo, lo_len,
+                       hi, hi_len, limit, count);
+    }
+    eng_node_free(n);
+    return s;
+}
+
+stm_status stm_btree_engine_leaves_in_range(stm_btree_engine *eng,
+                                             const void *lo, size_t lo_len,
+                                             const void *hi, size_t hi_len,
+                                             uint64_t limit, uint64_t *out)
+{
+    if (!eng || !out || (!lo && lo_len) || (!hi && hi_len)) return STM_EINVAL;
+    if (limit == 0) { *out = 0; return STM_OK; }
+    uint64_t count = 0;
+    stm_status s = STM_OK;
+    pthread_mutex_lock(&eng->commit_mu);
+    if (eng->has_durable_root)
+        s = range_walk(eng, eng->root_paddr, eng->root_gen, eng->root_csum, 0,
+                       lo, lo_len, hi, hi_len, limit, &count);
+    else
+        count = 1;              /* the root leaf the commit writes new */
+    pthread_mutex_unlock(&eng->commit_mu);
+    if (s != STM_OK) return s;
+    *out = count;               /* the walk stops at the limit */
+    return STM_OK;
 }

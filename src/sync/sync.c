@@ -34,6 +34,7 @@
 #include <stratum/alloc.h>
 #include <stratum/alloc_roots.h>
 #include <stratum/block.h>
+#include <stratum/btnode.h>
 #include <stratum/bootstrap.h>   /* 9.6-impl-4b-iii: explicit stm_bootstrap_commit barrier */
 #include <stratum/crypto.h>
 #include <stratum/cas.h>
@@ -66,6 +67,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+/* A device allocator tree entry as serialized: header, 8-byte key,
+ * 8-byte value. */
+#define SYNC_ALLOC_ENTRY_BYTES   (STM_BTNODE_ENTRY_HDR_SIZE + 8u + 8u)
+/* What one dropped extent record can append to a snapshot's dead lists:
+ * a paddr per replica and a cold hash. */
+#define SYNC_DEAD_BYTES_PER_DROP (8u * STM_EXTENT_MAX_REPLICAS + 32u)
+/* alloc_roots: a 48-byte value per device, all in one leaf. */
+_Static_assert(STM_POOL_DEVICES_MAX *
+               (STM_BTNODE_ENTRY_HDR_SIZE + 16u + STM_ALLOC_ROOTS_VALUE_BYTES)
+               <= STM_BTNODE_PAYLOAD_MAX, "alloc_roots fits one leaf");
 
 
 /* Dataset id for the pool's metadata-encryption key. Every pool has
@@ -370,6 +382,10 @@ struct stm_sync {
      * _Atomic field are seq_cst, which those sites tolerate. */
     _Atomic uint64_t current_gen;
     uint64_t   mount_max_durable;   /* auth observed at mount time */
+
+    /* The fs's say on each advisory read-hit write (stm_sync_set_read_hit_gate). */
+    stm_sync_read_hit_gate read_hit_gate;
+    void                  *read_hit_gate_arg;
 
     /* Most recent final UB's ring slot (all devices synchronized; every
      * label holds a copy). */
@@ -4582,6 +4598,12 @@ static stm_status cas_auto_gc_sweep_locked(stm_sync *s);
 
 stm_status stm_sync_commit(stm_sync *s)
 {
+    return stm_sync_commit_floored(s, 0, 0);
+}
+
+stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
+                                   uint64_t floor_groups)
+{
     if (!s) return STM_EINVAL;
 
     /* P5-4b-ii-β: pool lock OUTER, sync lock INNER. Held across the
@@ -4753,6 +4775,10 @@ stm_status stm_sync_commit(stm_sync *s)
         if (ai) stm_bootstrap_commit_defer_begin(stm_alloc_bootstrap(ai),
                                                   target_gen);
     }
+    /* Every metadata tree reserves from device 0's bootstrap. */
+    if (s->allocs[0])
+        stm_bootstrap_commit_set_floor(stm_alloc_bootstrap(s->allocs[0]),
+                                       floor_nodes, floor_groups);
 
     /* Phase 2: Flush. Keyschema first (its tree nodes get allocated
      * before the alloc-tree's commit which fsyncs the bitmap — running
@@ -5441,15 +5467,28 @@ static stm_status sync_alloc_reserve_upto_locked(stm_sync *s, stm_alloc *a,
 
 /* Give back a reservation of either reserve above that nothing was written
  * to; one the allocator will not take back goes PENDING, as any freed
- * range. Caller holds s->lock. */
+ * range. That includes one fenced on both sides: freed at once it would be
+ * a free run the commit did not count, which a write could take as a
+ * piece beyond what the metadata admission claimed for it. Caller holds
+ * s->lock. */
 static void sync_alloc_unreserve_locked(stm_sync *s, stm_alloc *a,
                                         bool netfree, uint64_t paddr)
 {
     stm_status us = !netfree && s->draining &&
                     pthread_equal(s->drainer, pthread_self())
-                  ? stm_alloc_unreserve_for_drain(a, paddr)
-                  : stm_alloc_unreserve(a, paddr);
+                  ? stm_alloc_unreserve_joining_for_drain(a, paddr)
+                  : stm_alloc_unreserve_joining(a, paddr);
     if (us != STM_OK) (void)stm_alloc_free(a, paddr, s->current_gen);
+}
+
+/* The length sync_alloc_reserve_upto_locked would take now. */
+static stm_status sync_alloc_peek_upto_locked(stm_sync *s, stm_alloc *a,
+                                              bool netfree, uint64_t max,
+                                              uint64_t *got)
+{
+    bool drain = !netfree && s->draining &&
+                 pthread_equal(s->drainer, pthread_self());
+    return stm_alloc_peek_upto(a, max, netfree, drain, got);
 }
 
 /* The room that sync_alloc_reserve_locked's reserve (or, `netfree`,
@@ -8730,13 +8769,11 @@ static stm_status sync_write_reserve_pieces_locked(stm_sync *s, bool netfree,
         }
         /* Device i - 1 has no run as long as the piece: the next try asks
          * for what its first free run holds, which is shorter. */
-        uint64_t probe = 0, fits = 0;
+        uint64_t fits = 0;
         if (rs == STM_ENOSPC &&
-            sync_alloc_reserve_upto_locked(s, s->allocs[res->dev[i - 1u]], netfree,
-                                           pc->nblocks, &probe,
-                                           &fits) == STM_OK)
-            sync_alloc_unreserve_locked(s, s->allocs[res->dev[i - 1u]], netfree,
-                                        probe);
+            sync_alloc_peek_upto_locked(s, s->allocs[res->dev[i - 1u]], netfree,
+                                        pc->nblocks, &fits) != STM_OK)
+            fits = 0;
         for (size_t j = 0; j < pc->reserved_count; j++)
             sync_alloc_unreserve_locked(s, s->allocs[res->dev[j]], netfree,
                                         pc->replicas[j]);
@@ -9240,6 +9277,26 @@ stm_status stm_sync_write_extent(stm_sync *s, uint64_t dataset_id, uint64_t ino,
  * bump would persist briefly in idx->dirty=true before the
  * subsequent overwrite drops the record, mis-attributing heuristic
  * state to a non-user-driven access. R62 P2-1. */
+
+static bool sync_read_hit_enter(stm_sync *s, uint64_t dataset_id)
+{
+    return !s->read_hit_gate ||
+           s->read_hit_gate(s->read_hit_gate_arg, dataset_id, true);
+}
+
+static void sync_read_hit_exit(stm_sync *s, uint64_t dataset_id)
+{
+    if (s->read_hit_gate)
+        (void)s->read_hit_gate(s->read_hit_gate_arg, dataset_id, false);
+}
+
+void stm_sync_set_read_hit_gate(stm_sync *s, stm_sync_read_hit_gate gate,
+                                void *arg)
+{
+    if (!s) return;
+    s->read_hit_gate     = gate;
+    s->read_hit_gate_arg = arg;
+}
 
 /* P7-CAS-14: resolve the effective `STM_PROP_PROMOTE_DECAY_WINDOW`
  * for `dataset_id` through the per-sync cache. Caller MUST hold
@@ -9898,9 +9955,12 @@ static stm_status stm_sync_read_extent_locked(stm_sync *s,
             && *out_read > 0) {
         uint64_t decay_window =
                 sync_resolve_promote_decay_window_cached(s, dataset_id);
-        (void)stm_extent_record_promote_read_hit(
-                s->extent_idx, dataset_id, ino, off,
-                s->current_gen, decay_window);
+        if (sync_read_hit_enter(s, dataset_id)) {
+            (void)stm_extent_record_promote_read_hit(
+                    s->extent_idx, dataset_id, ino, off,
+                    s->current_gen, decay_window);
+            sync_read_hit_exit(s, dataset_id);
+        }
     }
 
     return STM_OK;
@@ -10491,11 +10551,14 @@ stm_status stm_sync_read_extent_ex(stm_sync *s, uint64_t dataset_id,
                 uint64_t decay_window =
                         sync_resolve_promote_decay_window_cached(s,
                                                                   dataset_id);
-                (void)stm_extent_record_promote_read_hit(
-                        s->extent_idx, dataset_id, ino, off,
-                        atomic_load_explicit(&s->current_gen,
-                                              memory_order_relaxed),
-                        decay_window);
+                if (sync_read_hit_enter(s, dataset_id)) {
+                    (void)stm_extent_record_promote_read_hit(
+                            s->extent_idx, dataset_id, ino, off,
+                            atomic_load_explicit(&s->current_gen,
+                                                  memory_order_relaxed),
+                            decay_window);
+                    sync_read_hit_exit(s, dataset_id);
+                }
             }
             return rc;
         }
@@ -11618,6 +11681,31 @@ static size_t cap_chunk_boundaries(size_t *bs, size_t n, size_t room,
     return n + extra;
 }
 
+/* The most chunks a migrate cuts len bytes into. FastCDC ends every
+ * chunk but the last at least min_size in; the grid moves a cut down less
+ * than half a block or up at most half a block, so a kept chunk loses
+ * less than a block, and keeps the kept cuts a block apart, so every
+ * chunk but the last is at least max(block, min_size + 1 - block); and
+ * the cap adds a piece for each recordsize of a longer chunk. */
+static uint64_t sync_cold_chunks_max(const stm_sync *s, uint64_t len)
+{
+    uint64_t least = (uint64_t)s->cdc.params.min_size + 1u;
+    least = least > 2u * STM_UB_SIZE ? least - STM_UB_SIZE : STM_UB_SIZE;
+    return len / least + 1u + len / STM_FS_RECORDSIZE_MAX;
+}
+
+/* migrate_whole_ino_locked takes the records as one run only when they
+ * share a key, a gen and an origin. */
+static bool migrate_records_uniform(const stm_extent_record *r, size_t n)
+{
+    for (size_t i = 1; i < n; i++)
+        if (r[i].key_id != r[0].key_id || r[i].gen != r[0].gen ||
+            r[i].origin_dataset_id != r[0].origin_dataset_id ||
+            r[i].origin_ino != r[0].origin_ino)
+            return false;
+    return true;
+}
+
 static size_t sync_cap_chunks(const stm_sync *s, size_t *bs, size_t n,
                               size_t room)
 {
@@ -12266,6 +12354,14 @@ static stm_status migrate_whole_ino_locked(stm_sync *s,
 stm_status stm_sync_migrate_to_cold(stm_sync *s,
                                        uint64_t dataset_id, uint64_t ino)
 {
+    return stm_sync_migrate_to_cold_gated(s, dataset_id, ino, NULL, NULL);
+}
+
+stm_status stm_sync_migrate_to_cold_gated(stm_sync *s, uint64_t dataset_id,
+                                          uint64_t ino,
+                                          stm_sync_migrate_gate gate,
+                                          void *gate_ctx)
+{
     if (!s) return STM_EINVAL;
     if (dataset_id == 0 || ino == 0) return STM_EINVAL;
 
@@ -12324,7 +12420,17 @@ stm_status stm_sync_migrate_to_cold(stm_sync *s,
             }
             cursor += cx.records[i].len;
         }
-        if (contiguous) {
+        stm_status ga = STM_ENOTSUPPORTED;
+        if (contiguous && migrate_records_uniform(cx.records, cx.n))
+            ga = gate ? gate(gate_ctx, cx.records, cx.n,
+                             sync_cold_chunks_max(s, cx.hot_total_len))
+                      : STM_OK;
+        if (ga != STM_OK && ga != STM_ENOTSUPPORTED) {
+            free(cx.records);
+            pthread_mutex_unlock(&s->lock);
+            return ga;
+        }
+        if (ga == STM_OK) {
             stm_status whole_rc = migrate_whole_ino_locked(s, dataset_id, ino,
                                                               cx.records, cx.n,
                                                               cx.hot_total_len);
@@ -12353,7 +12459,11 @@ stm_status stm_sync_migrate_to_cold(stm_sync *s,
      * un-migrated extent. */
     stm_status apply_rc = STM_OK;
     for (size_t i = 0; i < cx.n; i++) {
-        stm_status one = migrate_one_extent_locked(s, &cx.records[i]);
+        stm_status one = gate
+            ? gate(gate_ctx, &cx.records[i], 1u,
+                   sync_cold_chunks_max(s, cx.records[i].len))
+            : STM_OK;
+        if (one == STM_OK) one = migrate_one_extent_locked(s, &cx.records[i]);
         if (one != STM_OK) {
             apply_rc = one;
             break;
@@ -13332,8 +13442,8 @@ static bool sync_promote_err_stops(stm_status e)
 static stm_status sync_promote_ino(stm_sync *s, uint64_t dataset_id,
                                    uint64_t ino, uint64_t from,
                                    uint64_t max_bytes,
-                                   void (*between)(void *ctx),
-                                   void *between_ctx,
+                                   stm_sync_promote_gate gate,
+                                   void *gate_ctx,
                                    stm_sync_promote_step *out)
 {
     *out = (stm_sync_promote_step){ .next = from };
@@ -13362,7 +13472,14 @@ static stm_status sync_promote_ino(stm_sync *s, uint64_t dataset_id,
             out->more = true;
             break;
         }
-        if (between && out->tried != 0u) between(between_ctx);
+        if (gate) {
+            stm_status ga = gate(gate_ctx, r);
+            if (ga != STM_OK) {
+                promote_err = ga;
+                out->more = true;
+                break;
+            }
+        }
         bool promoted = false;
         stm_status pe = promote_one_extent(s, r, &promoted);
         if (pe != STM_OK && max_bytes != 0u && sync_promote_err_stops(pe)) {
@@ -13392,25 +13509,27 @@ stm_status stm_sync_promote_to_hot(stm_sync *s,
 
 stm_status stm_sync_promote_to_hot_yielding(stm_sync *s, uint64_t dataset_id,
                                             uint64_t ino,
-                                            void (*between)(void *ctx),
+                                            stm_sync_promote_gate gate,
                                             void *ctx)
 {
     if (!s) return STM_EINVAL;
     if (dataset_id == 0 || ino == 0) return STM_EINVAL;
     stm_sync_promote_step st;
-    return sync_promote_ino(s, dataset_id, ino, 0u, 0u, between, ctx, &st);
+    return sync_promote_ino(s, dataset_id, ino, 0u, 0u, gate, ctx, &st);
 }
 
 stm_status stm_sync_promote_to_hot_bounded(stm_sync *s, uint64_t dataset_id,
                                            uint64_t ino, uint64_t from,
                                            uint64_t max_bytes,
+                                           stm_sync_promote_gate gate,
+                                           void *ctx,
                                            stm_sync_promote_step *out)
 {
     if (out) *out = (stm_sync_promote_step){ .next = from };
     if (!s || !out) return STM_EINVAL;
     if (dataset_id == 0 || ino == 0 || max_bytes == 0) return STM_EINVAL;
     stm_status rc = sync_promote_ino(s, dataset_id, ino, from, max_bytes,
-                                     NULL, NULL, out);
+                                     gate, ctx, out);
     return rc == STM_ENOENT ? STM_OK : rc;
 }
 
@@ -14490,4 +14609,147 @@ size_t stm_sync_dek_count(const stm_sync *s)
     size_t n = sync_dek_count(ms);
     pthread_mutex_unlock(&ms->lock);
     return n;
+}
+
+/* ------------------------------------------------------------------ */
+/* Device 0's bootstrap: what the next commit may reserve there.        */
+/* ------------------------------------------------------------------ */
+
+stm_status stm_sync_meta_avail(stm_sync *s, uint64_t *out_nodes,
+                               uint64_t *out_groups, uint64_t *out_holes)
+{
+    if (!s || !out_nodes || !out_groups || !out_holes) return STM_EINVAL;
+    *out_nodes = *out_groups = *out_holes = 0;
+    stm_status rc = STM_OK;
+    stm_pool_lock_shared(s->pool);
+    pthread_mutex_lock(&s->lock);
+    if (s->allocs[0])
+        rc = stm_bootstrap_avail(stm_alloc_bootstrap(s->allocs[0]),
+                                 s->current_gen, out_nodes, out_groups,
+                                 out_holes);
+    pthread_mutex_unlock(&s->lock);
+    stm_pool_unlock_shared(s->pool);
+    return rc;
+}
+
+stm_status stm_sync_meta_held_units(stm_sync *s, uint64_t *out_units,
+                                    uint64_t *out_aligned)
+{
+    if (!s || !out_units || !out_aligned) return STM_EINVAL;
+    *out_units = *out_aligned = 0;
+    stm_pool_lock_shared(s->pool);
+    pthread_mutex_lock(&s->lock);
+    if (s->allocs[0])
+        stm_bootstrap_held_units(stm_alloc_bootstrap(s->allocs[0]),
+                                 out_units, out_aligned);
+    pthread_mutex_unlock(&s->lock);
+    stm_pool_unlock_shared(s->pool);
+    return STM_OK;
+}
+
+stm_status stm_sync_meta_free_runs(stm_sync *s, uint64_t *out_runs)
+{
+    if (!s || !out_runs) return STM_EINVAL;
+    *out_runs = 0;
+    stm_status rc = STM_OK;
+    uint64_t sum = 0;
+    stm_pool_lock_shared(s->pool);
+    pthread_mutex_lock(&s->lock);
+    for (size_t i = 0; rc == STM_OK && i < STM_POOL_DEVICES_MAX; i++) {
+        uint64_t n = 0;
+        if (!s->allocs[i]) continue;
+        rc = stm_alloc_free_runs(s->allocs[i], &n);
+        sum = sum > UINT64_MAX - n ? UINT64_MAX : sum + n;
+    }
+    pthread_mutex_unlock(&s->lock);
+    stm_pool_unlock_shared(s->pool);
+    if (rc == STM_OK) *out_runs = sum;
+    return rc;
+}
+
+stm_status stm_sync_meta_store_sizes(stm_sync *s, stm_sync_store_sizes *out)
+{
+    if (!s || !out) return STM_EINVAL;
+    memset(out, 0, sizeof *out);
+    stm_status rc = STM_OK;
+    if (s->dataset_idx)
+        rc = stm_dataset_index_store_bytes(s->dataset_idx, &out->dataset_bytes,
+                                           &out->dataset_entry_max);
+    if (rc == STM_OK && s->snap_idx)
+        rc = stm_snapshot_index_store_bytes(s->snap_idx, &out->snapshot_bytes,
+                                            &out->snapshot_entry_max);
+    if (rc == STM_OK && s->cas_idx)
+        rc = stm_cas_index_store_bytes(s->cas_idx, &out->cas_bytes,
+                                       &out->cas_entry_max);
+    if (rc != STM_OK) return rc;
+    stm_pool_lock_shared(s->pool);
+    pthread_mutex_lock(&s->lock);
+    stm_alloc *a0 = s->allocs[0];
+    pthread_mutex_unlock(&s->lock);
+    uint64_t n = 0;
+    if (a0) rc = stm_alloc_tree_entries(a0, &n);
+    stm_pool_unlock_shared(s->pool);
+    out->alloc_bytes = n * SYNC_ALLOC_ENTRY_BYTES;
+    return rc;
+}
+
+static uint64_t sync_sat_add(uint64_t a, uint64_t b)
+{
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
+static uint64_t sync_sat_mul(uint64_t a, uint64_t b)
+{
+    return (b != 0 && a > UINT64_MAX / b) ? UINT64_MAX : a * b;
+}
+
+/* A serialization packs leaves greedily, so every closed leaf holds more
+ * than PAYLOAD_MAX - entry_max bytes; with more than one leaf it adds one
+ * internal root. Each is one 128-KiB unit. */
+static uint64_t sync_store_units(uint64_t bytes, uint64_t entry_max)
+{
+    uint64_t room = STM_BTNODE_PAYLOAD_MAX > entry_max
+                  ? STM_BTNODE_PAYLOAD_MAX - entry_max + 1u : 1u;
+    uint64_t leaves = sync_sat_add(1u, bytes / room);
+    return leaves > 1u ? sync_sat_add(leaves, 1u) : 1u;
+}
+
+void stm_sync_meta_store_grow(const stm_sync_store_sizes *z,
+                              const stm_sync_store_growth *g,
+                              stm_sync_store_sizes *out)
+{
+    static const stm_sync_store_growth none;
+    if (!g) g = &none;
+    *out = *z;
+    out->dataset_bytes = sync_sat_add(z->dataset_bytes,
+                         sync_sat_mul(g->datasets, z->dataset_entry_max));
+    /* A dropped record's replicas and cold hash, and a superseded engine
+     * node, each append to a snapshot's dead list. */
+    out->snapshot_bytes = sync_sat_add(z->snapshot_bytes,
+                  sync_sat_add(sync_sat_mul(g->snapshots, z->snapshot_entry_max),
+                  sync_sat_add(sync_sat_mul(g->data_drops,
+                                            SYNC_DEAD_BYTES_PER_DROP),
+                               sync_sat_mul(g->engine_nodes, 8u))));
+    out->cas_bytes = sync_sat_add(z->cas_bytes,
+                                  sync_sat_mul(g->data_pieces, z->cas_entry_max));
+    /* A piece reserves a run on each of its replicas' devices. */
+    out->alloc_bytes = sync_sat_add(z->alloc_bytes,
+                       sync_sat_mul(sync_sat_mul(g->data_pieces,
+                                                 STM_EXTENT_MAX_REPLICAS),
+                                    SYNC_ALLOC_ENTRY_BYTES));
+}
+
+uint64_t stm_sync_meta_store_units(const stm_sync_store_sizes *z,
+                                   const stm_sync_store_growth *g)
+{
+    stm_sync_store_sizes w;
+    stm_sync_meta_store_grow(z, g, &w);
+    uint64_t u = sync_store_units(w.dataset_bytes, z->dataset_entry_max);
+    u = sync_sat_add(u, sync_store_units(w.snapshot_bytes,
+                                         z->snapshot_entry_max));
+    u = sync_sat_add(u, sync_store_units(w.cas_bytes, z->cas_entry_max));
+    u = sync_sat_add(u, sync_store_units(w.alloc_bytes,
+                                         SYNC_ALLOC_ENTRY_BYTES));
+    /* alloc_roots, keyschema and repair_log are one leaf each. */
+    return sync_sat_add(u, 3u);
 }

@@ -360,6 +360,12 @@ stm_status stm_cas_index_commit(stm_cas_index *idx,
                                    uint64_t *out_root_paddr,
                                    uint8_t out_root_csum[32]);
 
+/* The bytes the next serialization of the CAS store takes (its live
+ * entries), and the size of one entry. */
+STM_MUST_USE
+stm_status stm_cas_index_store_bytes(stm_cas_index *idx, uint64_t *out_bytes,
+                                     uint64_t *out_entry_max);
+
 STM_MUST_USE
 stm_status stm_cas_index_get_root(const stm_cas_index *idx,
                                      uint64_t *out_root_paddr,

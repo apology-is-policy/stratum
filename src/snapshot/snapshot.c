@@ -2376,3 +2376,24 @@ stm_status stm_snapshot_index_verify(const stm_snapshot_index *idx) {
     must_unlock(lock);
     return vs;
 }
+
+stm_status stm_snapshot_index_store_bytes(stm_snapshot_index *idx,
+                                          uint64_t *out_bytes,
+                                          uint64_t *out_entry_max)
+{
+    if (!idx || !out_bytes || !out_entry_max) return STM_EINVAL;
+    uint8_t val[SP_VAL_MAX];
+    uint64_t bytes = 0;
+    pthread_mutex_lock(&idx->lock);
+    for (size_t i = 0; i < idx->slots_len; i++) {
+        const snapshot_slot *s = &idx->slots[i];
+        if (!s->present) continue;
+        size_t vlen = sp_encode_value(s, val, sizeof val);
+        bytes += STM_BTNODE_ENTRY_HDR_SIZE + SP_KEY_LEN +
+                 (vlen ? vlen : SP_VAL_MAX);
+    }
+    pthread_mutex_unlock(&idx->lock);
+    *out_bytes     = bytes;
+    *out_entry_max = STM_BTNODE_ENTRY_HDR_SIZE + SP_KEY_LEN + SP_VAL_MAX;
+    return STM_OK;
+}

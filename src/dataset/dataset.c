@@ -118,6 +118,10 @@ typedef struct {
      * borrowed; the triple bytes are owned by this struct).
      */
     bool      pending_flush;
+    /* An engine call of the three-phase commit runs with idx->lock
+     * dropped (its frees take the snapshot index's lock, which orders
+     * before this one): the engine is neither closed nor replaced. */
+    bool      engine_busy;
     uint64_t  saved_tree_root;
     uint64_t  saved_root_gen;
     uint8_t   saved_root_csum[32];
@@ -285,6 +289,13 @@ static inline pthread_mutex_t *dataset_lock(const stm_dataset_index *idx) {
 static stm_status dataset_engine_open_locked(stm_dataset_index *idx,
                                                 dataset_slot *slot);
 static void dataset_engine_close_locked(dataset_slot *slot);
+
+/* The three-phase commit holds this slot's engine: between a flush and
+ * its finalize or abort, or inside an engine call made unlocked. */
+static bool slot_engine_pinned(const dataset_slot *slot)
+{
+    return slot->pending_flush || slot->engine_busy;
+}
 
 static size_t find_slot_locked(const stm_dataset_index *idx, uint64_t id) {
     for (size_t i = 0; i < idx->slots_len; i++) {
@@ -575,6 +586,10 @@ stm_status stm_dataset_destroy(stm_dataset_index *idx, uint64_t id) {
         return STM_ENOENT;
     }
     if (has_children_locked(idx, id)) {
+        must_unlock(&idx->lock);
+        return STM_EBUSY;
+    }
+    if (slot_engine_pinned(idx->slots[s])) {
         must_unlock(&idx->lock);
         return STM_EBUSY;
     }
@@ -1672,6 +1687,10 @@ stm_status stm_dataset_index_close_engine(stm_dataset_index *idx,
         must_unlock(&idx->lock);
         return STM_ENOENT;
     }
+    if (slot_engine_pinned(idx->slots[s])) {
+        must_unlock(&idx->lock);
+        return STM_EBUSY;
+    }
     dataset_engine_close_locked(idx->slots[s]);
     must_unlock(&idx->lock);
     return STM_OK;
@@ -1700,7 +1719,7 @@ stm_status stm_dataset_index_set_engine_root(stm_dataset_index *idx,
      * legitimate caller (stm_fs_rollback_snapshot) holds the fs-wide
      * write lock with no commit in flight, so pending_flush is never
      * set here. */
-    if (slot->pending_flush) {
+    if (slot_engine_pinned(slot)) {
         must_unlock(&idx->lock);
         return STM_EBUSY;
     }
@@ -1974,11 +1993,11 @@ stm_status stm_dataset_index_lookup_engine_at(
 
 /* ---- 9.7-impl-1c-ii: M-cascade three-phase commit driving. ---- */
 
-/* Walk every slot and return true iff ANY slot has pending_flush set.
- * Caller holds idx->lock. */
+/* Walk every slot and return true iff ANY slot's engine is held by the
+ * three-phase commit. Caller holds idx->lock. */
 static bool any_pending_flush_locked(const stm_dataset_index *idx) {
     for (size_t i = 0; i < idx->slots_len; i++) {
-        if (idx->slots[i]->pending_flush) return true;
+        if (slot_engine_pinned(idx->slots[i])) return true;
     }
     return false;
 }
@@ -2010,6 +2029,21 @@ stm_status stm_dataset_index_commit_engines_flush(stm_dataset_index *idx,
         if (!slot->present) continue;
         if (slot->engine == NULL) continue;
 
+        /* A tree created fresh that nothing has changed commits nothing
+         * and keeps the empty triple: opening an empty dataset's engine
+         * (a mount, a lookup, a debt read) writes no node. */
+        if (dataset_triple_is_empty(slot->e.di_tree_root,
+                                    slot->e.di_root_gen)) {
+            stm_btree_engine *fresh = slot->engine;
+            slot->engine_busy = true;
+            must_unlock(&idx->lock);
+            bool untouched = stm_btree_engine_untouched(fresh);
+            must_lock(&idx->lock);
+            slot = idx->slots[i];          /* slots[] may have moved */
+            slot->engine_busy = false;
+            if (untouched) continue;
+        }
+
         /* Save the pre-flush triple BEFORE issuing the engine flush
          * so abort can restore it. The slot's current (di_tree_root,
          * di_root_gen, di_root_csum) is the previous durable triple. */
@@ -2020,10 +2054,15 @@ stm_status stm_dataset_index_commit_engines_flush(stm_dataset_index *idx,
         uint64_t new_paddr = 0;
         uint64_t new_gen   = 0;
         uint8_t  new_csum[32];
-        stm_status fs = stm_btree_engine_commit_flush(slot->engine,
-                                                       target_gen,
+        stm_btree_engine *eng = slot->engine;
+        slot->engine_busy = true;
+        must_unlock(&idx->lock);
+        stm_status fs = stm_btree_engine_commit_flush(eng, target_gen,
                                                        &new_paddr, &new_gen,
                                                        new_csum);
+        must_lock(&idx->lock);
+        slot = idx->slots[i];              /* slots[] may have moved */
+        slot->engine_busy = false;
         if (fs != STM_OK) {
             /* A failed commit_flush self-reverts: no pending window
              * opened on THIS engine. Roll back every previously-
@@ -2034,7 +2073,11 @@ stm_status stm_dataset_index_commit_engines_flush(stm_dataset_index *idx,
             for (size_t j = 0; j < i; j++) {
                 dataset_slot *prior = idx->slots[j];
                 if (!prior->pending_flush) continue;
-                (void)stm_btree_engine_commit_abort(prior->engine);
+                stm_btree_engine *peng = prior->engine;
+                must_unlock(&idx->lock);
+                (void)stm_btree_engine_commit_abort(peng);
+                must_lock(&idx->lock);
+                prior = idx->slots[j];
                 /* Restore the saved triple. */
                 prior->e.di_tree_root = prior->saved_tree_root;
                 prior->e.di_root_gen  = prior->saved_root_gen;
@@ -2105,7 +2148,11 @@ stm_status stm_dataset_index_commit_engines_finalize(stm_dataset_index *idx) {
     for (size_t i = 0; i < idx->slots_len; i++) {
         dataset_slot *slot = idx->slots[i];
         if (!slot->pending_flush) continue;
-        stm_status fs = stm_btree_engine_commit_finalize(slot->engine);
+        stm_btree_engine *eng = slot->engine;
+        must_unlock(&idx->lock);
+        stm_status fs = stm_btree_engine_commit_finalize(eng);
+        must_lock(&idx->lock);
+        slot = idx->slots[i];
         if (fs != STM_OK) {
             if (first == STM_OK) first = fs;
             continue;
@@ -2131,7 +2178,11 @@ stm_status stm_dataset_index_commit_engines_abort(stm_dataset_index *idx) {
         /* Discard the pending root + restore the saved triple. abort
          * is infallible after a successful flush per the engine
          * contract; downstream errors are unreachable. */
-        (void)stm_btree_engine_commit_abort(slot->engine);
+        stm_btree_engine *eng = slot->engine;
+        must_unlock(&idx->lock);
+        (void)stm_btree_engine_commit_abort(eng);
+        must_lock(&idx->lock);
+        slot = idx->slots[i];
         slot->e.di_tree_root = slot->saved_tree_root;
         slot->e.di_root_gen  = slot->saved_root_gen;
         memcpy(slot->e.di_root_csum, slot->saved_root_csum, 32);
@@ -2580,6 +2631,11 @@ stm_status stm_dataset_index_load_at(stm_dataset_index *idx,
         must_unlock(&idx->lock);
         return STM_EINVAL;
     }
+    /* The swap frees every slot; one the commit holds is in use. */
+    if (any_pending_flush_locked(idx)) {
+        must_unlock(&idx->lock);
+        return STM_EBUSY;
+    }
 
     stm_btree_opts opts = stm_btree_opts_default();
     if (opts.target_entries < 512u) opts.target_entries = 512u;
@@ -2711,4 +2767,44 @@ stm_status stm_dataset_index_verify(const stm_dataset_index *idx) {
                                               &DS_STORE_VT, &sc, &cx);
     must_unlock(lock);
     return vs;
+}
+
+stm_status stm_dataset_index_store_bytes(stm_dataset_index *idx,
+                                         uint64_t *out_bytes,
+                                         uint64_t *out_entry_max)
+{
+    if (!idx || !out_bytes || !out_entry_max) return STM_EINVAL;
+    uint8_t val[DS_VAL_MAX];
+    uint64_t bytes = STM_BTNODE_ENTRY_HDR_SIZE + DS_KEY_LEN +
+                     DS_POOL_DEFAULTS_VAL_LEN;
+    pthread_mutex_lock(&idx->lock);
+    for (size_t i = 0; i < idx->slots_len; i++) {
+        const dataset_slot *s = idx->slots[i];
+        if (!s->present) continue;
+        size_t vlen = ds_encode_dataset_value(s, val, sizeof val);
+        bytes += STM_BTNODE_ENTRY_HDR_SIZE + DS_KEY_LEN +
+                 (vlen ? vlen : DS_VAL_MAX);
+    }
+    pthread_mutex_unlock(&idx->lock);
+    *out_bytes     = bytes;
+    *out_entry_max = STM_BTNODE_ENTRY_HDR_SIZE + DS_KEY_LEN + DS_VAL_MAX;
+    return STM_OK;
+}
+
+stm_status stm_dataset_index_present_engines(stm_dataset_index *idx,
+                                             uint64_t *ids, size_t cap,
+                                             size_t *out_n)
+{
+    if (!idx || !out_n || (!ids && cap)) return STM_EINVAL;
+    size_t n = 0;
+    pthread_mutex_lock(&idx->lock);
+    for (size_t i = 0; i < idx->slots_len; i++) {
+        const dataset_slot *s = idx->slots[i];
+        if (!s->present) continue;
+        if (n < cap) ids[n] = s->e.id;
+        n++;
+    }
+    pthread_mutex_unlock(&idx->lock);
+    *out_n = n;
+    return n <= cap ? STM_OK : STM_ERANGE;
 }

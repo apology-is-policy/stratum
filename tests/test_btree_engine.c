@@ -220,9 +220,13 @@ static const uint8_t g_test_key[32] = {
     0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00,
 };
 
+/* With libsodium initialised, as every pool's open initialises it: before
+ * sodium_init its AEGIS runs on the software AES, about twenty times
+ * slower. */
 static stm_btree_crypt_ctx test_cx(void)
 {
     stm_btree_crypt_ctx cx;
+    if (stm_crypto_init() != STM_OK) abort();
     cx.metadata_key  = g_test_key;
     cx.pool_uuid[0]  = UINT64_C(0xA1A2A3A4A5A6A7A8);
     cx.pool_uuid[1]  = UINT64_C(0xB1B2B3B4B5B6B7B8);
@@ -545,10 +549,11 @@ STM_TEST(engine_many_shuffled) {
 /* ========================================================================= */
 
 STM_TEST(engine_multilevel_forces_height_three) {
-    /* 4000-byte keys: a leaf holds 4 entries, an internal node ~3
-     * pivots / 4 children — fanout ~4. 150 entries forces height >= 3
-     * (4^3 = 64 < 150), proving multi-level descent / split / commit. */
-    enum { N = 150, KLEN = 4000 };
+    /* Keys at the cap: a leaf holds about 58 entries, an internal node
+     * about 34 children, so 3000 ascending entries (leaves left half
+     * full) need more children than one root holds -- height >= 3,
+     * proving multi-level descent / split / commit. */
+    enum { N = 3000, KLEN = STM_BTNODE_MSG_KEY_MAX };
     memstore ms; memstore_init(&ms);
     stm_btree_crypt_ctx cx = test_cx();
     stm_btree_engine *eng = NULL;
@@ -2538,7 +2543,7 @@ STM_TEST(engine_walk_paddrs_basic) {
  * root-to-leaf path: the two roots SHARE every unchanged subtree (the
  * exact set-up the rollback reclamation set-differences). */
 STM_TEST(engine_walk_paddrs_multilevel) {
-    enum { N = 150, KLEN = 4000 };
+    enum { N = 3000, KLEN = STM_BTNODE_MSG_KEY_MAX };
     memstore ms; memstore_init(&ms);
     stm_btree_crypt_ctx cx = test_cx();
     stm_btree_engine *eng = NULL;
@@ -3795,6 +3800,15 @@ static eng_node *forge_inner1(const char *pivot, eng_node *c0, eng_node *c1)
     return n;
 }
 
+/* Install a forged tree as a fresh engine's root, freeing the empty leaf
+ * the create made (published, never shared: no reader holds it). */
+static void forge_root(stm_btree_engine *eng, eng_node *root)
+{
+    eng_node_free(eng->root);
+    eng->root = root;
+    atomic_store(&eng->mvcc_root, root);
+}
+
 /* The 3-level in-memory fixture (everything resident — load_child
  * never touches the store):
  *   root [m] -> inner0 [f] -> leafA {aa,cc} | leafB {ff,hh}
@@ -3837,8 +3851,7 @@ STM_TEST(engine_flush_delivers_one_level_and_applies) {
     STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
 
     eng_node *inner0 = NULL, *inner1 = NULL;
-    eng->root = forge_tree3(&inner0, &inner1);
-    atomic_store(&eng->mvcc_root, eng->root);
+    forge_root(eng, forge_tree3(&inner0, &inner1));
 
     eng_msg *msgs = malloc(6 * sizeof *msgs);
     STM_ASSERT(msgs != NULL);
@@ -3928,8 +3941,7 @@ STM_TEST(engine_scan_merge_exact_and_bounds) {
     stm_btree_engine *eng = NULL;
     STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
 
-    eng->root = forge_tree3(NULL, NULL);
-    atomic_store(&eng->mvcc_root, eng->root);
+    forge_root(eng, forge_tree3(NULL, NULL));
 
     eng_msg *msgs = malloc(5 * sizeof *msgs);
     STM_ASSERT(msgs != NULL);
@@ -4088,6 +4100,17 @@ STM_TEST(engine_flush_splits_leaf_and_grows_root) {
 
     eng_node *leaf0 = forge_leaf2("a1", "xx", "b2", "yy");
     eng_node *leaf2 = forge_leaf2("r1", "zz", "s2", "ww");
+    /* The outer leaves hold over a quarter of a node, so no merge undoes
+     * the grow this test is about. */
+    static uint8_t fat[1000];
+    memset(fat, 0x33, sizeof fat);
+    for (uint32_t i = 0; i < 5u; i++) {
+        char fk[4];
+        snprintf(fk, sizeof fk, "c%u", i);
+        STM_ASSERT_OK(eng_leaf_put(leaf0, fk, 2, fat, sizeof fat));
+        snprintf(fk, sizeof fk, "t%u", i);
+        STM_ASSERT_OK(eng_leaf_put(leaf2, fk, 2, fat, sizeof fat));
+    }
     eng_node *leaf1 = eng_node_new_leaf();
     STM_ASSERT(leaf1 != NULL);
     STM_ASSERT_OK(eng_leaf_put(leaf1, ik, HK, val59, sizeof val59));
@@ -4120,8 +4143,7 @@ STM_TEST(engine_flush_splits_leaf_and_grows_root) {
     STM_ASSERT_TRUE(eng_msgs_region_bytes(root->buf_msgs, root->buf_count) >
                     ENG_BUFFER_REGION_MAX);
 
-    eng->root = root;
-    atomic_store(&eng->mvcc_root, root);
+    forge_root(eng, root);
 
     uint64_t rp = 0;
     uint8_t  rc[32];
@@ -4133,7 +4155,7 @@ STM_TEST(engine_flush_splits_leaf_and_grows_root) {
     stm_btree_engine_stats st;
     STM_ASSERT_OK(stm_btree_engine_stats_get(eng, &st));
     STM_ASSERT_EQ((long long)st.height, (long long)3);
-    STM_ASSERT_EQ((long long)st.n_keys, (long long)(4 + 3 + NMSG));
+    STM_ASSERT_EQ((long long)st.n_keys, (long long)(4 + 10 + 3 + NMSG));
     stm_btree_engine_destroy(eng);
 
     /* Everything survives a reopen from the durable root. */
@@ -4166,8 +4188,7 @@ STM_TEST(engine_flush_mid_oom_fails_clean) {
     stm_btree_engine *eng = NULL;
     STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
 
-    eng->root = forge_tree3(NULL, NULL);
-    atomic_store(&eng->mvcc_root, eng->root);
+    forge_root(eng, forge_tree3(NULL, NULL));
 
     /* An over-cap buffer whose delivery appends to INTERNAL children —
      * the hooked eng_buf_realloc path. */
@@ -4260,8 +4281,7 @@ STM_TEST(engine_serial_write_refuses_buffered_path) {
     STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
 
     eng_node *inner0 = NULL;
-    eng->root = forge_tree3(&inner0, NULL);
-    atomic_store(&eng->mvcc_root, eng->root);
+    forge_root(eng, forge_tree3(&inner0, NULL));
 
     /* Buffer on inner0 only: a serial write routed THROUGH it is
      * refused (a direct leaf write would break newest-wins against
@@ -4309,8 +4329,7 @@ STM_TEST(engine_flush_deep_node_dirties_ancestors) {
     STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
 
     eng_node *inner0 = NULL;
-    eng->root = forge_tree3(&inner0, NULL);
-    atomic_store(&eng->mvcc_root, eng->root);
+    forge_root(eng, forge_tree3(&inner0, NULL));
 
     uint64_t rp1 = 0;
     uint8_t  rc1[32];
@@ -4428,8 +4447,7 @@ static void forge_cascade_fixture(memstore *ms, stm_btree_crypt_ctx *cx,
     root->buf_msgs  = msgs;
     root->buf_count = CASCADE_NMSG;
 
-    eng->root = root;
-    atomic_store(&eng->mvcc_root, root);
+    forge_root(eng, root);
 
     free(gk); free(qk);
     *out_eng = eng; *out_root = root; *out_inner0 = inner0;
@@ -5352,7 +5370,9 @@ STM_TEST(engine_seq_hw_reopen_newest_wins) {
     be9_build_tree(eng, 1000u, 1);           /* internal root */
 
     /* Three deltas -> the clone commit consolidates them into the
-     * shadow root's PERSISTED buffer (under the flush trigger). */
+     * shadow root's PERSISTED buffer (under the flush trigger). Every
+     * commit now drains, so only an older pool keeps a buffer at rest:
+     * write one the way commits used to. */
     stm_ebr_enter(me);
     STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, "hw-k", 4,
                                                      "v-first", 7));
@@ -5363,7 +5383,10 @@ STM_TEST(engine_seq_hw_reopen_newest_wins) {
     stm_ebr_exit(me);
 
     uint64_t rp = 0, rg = 0; uint8_t rc[32];
-    STM_ASSERT_OK(stm_btree_engine_commit(eng, 2, &rp, rc));
+    stm_btree_engine_set_partial_flush_for_test(true);
+    stm_status cs = stm_btree_engine_commit(eng, 2, &rp, rc);
+    stm_btree_engine_set_partial_flush_for_test(false);
+    STM_ASSERT_OK(cs);
     STM_ASSERT_TRUE(eng->root->buf_count >= 3u);   /* messages persisted */
     STM_ASSERT_TRUE(eng->root->seq_hw >= 3u);      /* hw stamped */
     STM_ASSERT_OK(stm_btree_engine_get_root(eng, &rp, &rg, rc));
@@ -7409,6 +7432,1546 @@ STM_TEST(engine_one_shot_commit_aborts_a_failed_finalize) {
     stm_btree_engine_destroy(eng);
     memstore_destroy(&ms);
     stm_ebr_thread_free(me);
+}
+
+/* The commit bound holds against a tree built to hand its buffered debt
+ * down: 256-byte keys (the smallest internal fanout), large values first
+ * so the tree is three levels deep within a small test, then small
+ * messages, single-insert commits, deletes and spilled values. Rounds
+ * 30-79 commit the way an older pool did, leaving messages buffered at
+ * rest; round 80 reopens on that tree, commits once with nothing written
+ * (the messages stay at rest and nothing is written), then writes one
+ * message, and that commit drains the tree; every later commit leaves
+ * nothing buffered.
+ * Each commit reserves no more than the bound read just before it, and
+ * the debt kept across commits equals a fresh walk; every tenth commit
+ * the engine is reopened from its root, as a remount does. */
+static uint32_t bnd_rng(uint32_t *x)
+{
+    *x ^= *x << 13; *x ^= *x >> 17; *x ^= *x << 5;
+    return *x;
+}
+
+static void bnd_key(char key[256], uint32_t id)
+{
+    memset(key, 'k', 256);
+    char head[16];
+    snprintf(head, sizeof head, "%08x", id);
+    memcpy(key, head, 8);
+}
+
+STM_TEST(engine_commit_bound_holds_under_buffered_debt) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+
+    static uint8_t val[6000];
+    memset(val, 'v', sizeof val);
+    char key[256];
+    uint32_t rng = 0x2545F491u;
+    uint64_t gen = 1, worst_actual = 0, worst_bound = 0, max_msgs = 0;
+    uint64_t max_internal = 0, walks = 0, drain_actual = 0, drain_bound = 0;
+    uint64_t max_height = 0;
+    for (uint32_t round = 0; round < 130u; round++) {
+        uint32_t batch;
+        size_t vlen;
+        if (round < 30u)          { batch = 50u; vlen = 1500u; }
+        else if (round == 80u)    { batch = 1u;  vlen = 16u; }
+        else if (round % 3u == 0) { batch = 1u;  vlen = 16u; }
+        else                      { batch = 1u + bnd_rng(&rng) % 120u; vlen = 16u; }
+        bool old_rule = round >= 30u && round < 80u;
+        if (round == 80u) {
+            stm_btree_engine_debt d0, d1;
+            STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d0));
+            STM_ASSERT_EQ(d0.n_put + d0.n_del, 0u);
+            STM_ASSERT_TRUE(d0.msgs >= 20u);   /* at rest, not in memory */
+            uint64_t gp = 0, gg = 0, ip = 0;
+            uint8_t gc[32], ic[32];
+            STM_ASSERT_OK(stm_btree_engine_get_root(eng, &gp, &gg, gc));
+            size_t b0 = ms.n;
+            STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &ip, ic));
+            STM_ASSERT_EQ((uint64_t)ms.n, (uint64_t)b0);
+            STM_ASSERT_EQ(ip, gp);
+            STM_ASSERT_TRUE(memcmp(ic, gc, sizeof gc) == 0);
+            STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d1));
+            STM_ASSERT_EQ(d1.msgs, d0.msgs);
+            STM_ASSERT_EQ(d1.internal, d0.internal);
+            STM_ASSERT_EQ(d1.leaves, d0.leaves);
+        }
+        stm_btree_engine_set_partial_flush_for_test(old_rule);
+        stm_ebr_enter(me);
+        for (uint32_t i = 0; i < batch; i++) {
+            bnd_key(key, bnd_rng(&rng) % 4000u);
+            uint32_t pick = bnd_rng(&rng) % 20u;
+            if (round >= 30u && pick == 0)
+                STM_ASSERT_OK(stm_btree_engine_delete_concurrent(eng, me, key, 256));
+            else
+                STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, key, 256,
+                    val, (round >= 30u && pick == 1) ? 6000u : vlen));
+        }
+        stm_ebr_exit(me);
+
+        stm_btree_engine_debt d;
+        STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+        uint64_t bound = stm_btree_engine_commit_bound(&d, NULL);
+        stm_btree_engine_debt pred;
+        stm_btree_engine_debt_after(&d, NULL, &pred);
+        if (round == 80u) {
+            STM_ASSERT_EQ(d.n_put + d.n_del, 1u);
+            STM_ASSERT_TRUE(d.msgs >= 20u);
+        }
+        size_t before = ms.n;
+        uint64_t rp = 0; uint8_t rc[32];
+        STM_ASSERT_OK(stm_btree_engine_commit(eng, gen, &rp, rc));
+        stm_btree_engine_set_partial_flush_for_test(false);
+        uint64_t actual = (uint64_t)(ms.n - before);
+        STM_ASSERT_TRUE(actual <= bound);
+        if (bound && (worst_bound == 0 ||
+                      actual * worst_bound > worst_actual * bound)) {
+            worst_actual = actual; worst_bound = bound;
+        }
+        if (round == 80u) {
+            STM_ASSERT_TRUE(actual >= 3u);     /* the drain wrote paths */
+            drain_actual = actual;
+            drain_bound = bound;
+        }
+
+        STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+        STM_ASSERT_EQ(d.n_put + d.n_del, 0u);
+        STM_ASSERT_TRUE(d.height >= 1u && d.height <= pred.height);
+        STM_ASSERT_TRUE(d.internal <= pred.internal);
+        STM_ASSERT_TRUE(d.leaves <= pred.leaves);
+        if (d.height > max_height) max_height = d.height;
+        if (!old_rule) {
+            STM_ASSERT_EQ(d.msgs, 0u);
+            STM_ASSERT_EQ(d.msg_puts, 0u);
+            STM_ASSERT_EQ(d.msg_put_bytes, 0u);
+        }
+        if (d.msgs > max_msgs) max_msgs = d.msgs;
+        if (d.internal > max_internal) max_internal = d.internal;
+        if (round % 10u == 9u) {
+            stm_btree_engine *e2 = NULL;
+            STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                                rp, gen, rc, &e2));
+            stm_btree_engine_debt w;
+            STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &w));
+            STM_ASSERT_EQ(w.internal, d.internal);
+            STM_ASSERT_EQ(w.leaves, d.leaves);
+            STM_ASSERT_EQ(w.height, d.height);
+            STM_ASSERT_EQ(w.msgs, d.msgs);
+            STM_ASSERT_EQ(w.msg_puts, d.msg_puts);
+            STM_ASSERT_EQ(w.msg_put_bytes, d.msg_put_bytes);
+            /* Carry on in the reopened engine, so later commits rewrite
+             * nodes it decoded rather than nodes it built. */
+            stm_btree_engine_destroy(eng);
+            eng = e2;
+            walks++;
+        }
+        gen++;
+    }
+    /* The shape the bound is about was reached: internal levels with
+     * messages buffered at rest. */
+    STM_ASSERT_TRUE(max_internal >= 3u);
+    STM_ASSERT_TRUE(max_height >= 3u);
+    STM_ASSERT_TRUE(max_msgs >= 20u);
+    STM_ASSERT_EQ(walks, 13u);
+    fprintf(stderr, "    bound: worst commit %llu of %llu; %llu internal, "
+            "%llu buffered at most; the draining commit %llu of %llu\n",
+            (unsigned long long)worst_actual,
+            (unsigned long long)worst_bound, (unsigned long long)max_internal,
+            (unsigned long long)max_msgs, (unsigned long long)drain_actual,
+            (unsigned long long)drain_bound);
+
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+/* An older pool's tree keeps messages buffered at rest, some below the
+ * root where a reopened engine holds nothing in memory. A commit with
+ * nothing written leaves them there, writing nothing and keeping the
+ * triple; the first commit that writes the tree loads them and drains
+ * every one: the debt and a fresh walk then read nothing buffered, and
+ * every key reads back its newest value. */
+enum { OLD_NK = 3000u };
+
+static void older_tree(memstore *ms, const stm_btree_crypt_ctx *cx,
+                       stm_ebr_thread *me, uint32_t ver[OLD_NK],
+                       uint64_t *gen, uint64_t *rp, uint64_t *rg,
+                       uint8_t rc[32])
+{
+    static uint8_t big[1500];
+    memset(big, 'b', sizeof big);
+    memset(ver, 0, OLD_NK * sizeof *ver);
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, ms, cx, 0, &eng));
+    char key[256];
+    *gen = 1;
+    stm_ebr_enter(me);
+    for (uint32_t i = 0; i < OLD_NK; i++) {
+        bnd_key(key, i);
+        STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, key, 256,
+                                                         big, sizeof big));
+        if (i % 500u == 499u) {
+            stm_ebr_exit(me);
+            STM_ASSERT_OK(stm_btree_engine_commit(eng, (*gen)++, rp, rc));
+            stm_ebr_enter(me);
+        }
+    }
+    stm_ebr_exit(me);
+
+    /* Small overwrites committed the old way: the root's buffer spills
+     * into the level below and stays there. */
+    stm_btree_engine_set_partial_flush_for_test(true);
+    uint32_t rng = 0x9E3779B9u;
+    for (uint32_t round = 0; round < 12u; round++) {
+        stm_ebr_enter(me);
+        for (uint32_t j = 0; j < 150u; j++) {
+            uint32_t id = bnd_rng(&rng) % OLD_NK;
+            char v[16];
+            ver[id]++;
+            snprintf(v, sizeof v, "v%08x", ver[id]);
+            bnd_key(key, id);
+            STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, key, 256,
+                                                             v, 9));
+        }
+        stm_ebr_exit(me);
+        STM_ASSERT_OK(stm_btree_engine_commit(eng, (*gen)++, rp, rc));
+    }
+    stm_btree_engine_set_partial_flush_for_test(false);
+    STM_ASSERT_OK(stm_btree_engine_get_root(eng, rp, rg, rc));
+    stm_btree_engine_destroy(eng);
+}
+
+static void older_tree_drains(bool idle_first)
+{
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    static uint32_t ver[OLD_NK];
+    uint64_t gen = 0, rp = 0, rg = 0;
+    uint8_t rc[32];
+    older_tree(&ms, &cx, me, ver, &gen, &rp, &rg, rc);
+
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                        rp, rg, rc, &eng));
+    stm_btree_engine_debt d;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    STM_ASSERT_TRUE(d.internal >= 3u);
+    STM_ASSERT_EQ(d.n_put + d.n_del, 0u);
+    /* A wait-free read brings in the root alone; it holds fewer
+     * messages than the tree does, so some sit in nodes not read. */
+    char key[256];
+    bnd_key(key, 0);
+    bool found = false; void *v = NULL; size_t vl = 0;
+    stm_ebr_enter(me);
+    STM_ASSERT_OK(stm_btree_engine_lookup_concurrent(eng, me, key, 256,
+                                                     &found, &v, &vl));
+    free(v);
+    stm_ebr_exit(me);
+    STM_ASSERT_TRUE(eng->root != NULL);
+    STM_ASSERT_TRUE(d.msgs > (uint64_t)eng->root->buf_count);
+    if (idle_first) {
+        uint64_t ip = 0, ig = 0;
+        uint8_t ic[32];
+        size_t b0 = ms.n;
+        STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &ip, ic));
+        STM_ASSERT_EQ((uint64_t)ms.n, (uint64_t)b0);
+        STM_ASSERT_EQ(ip, rp);
+        STM_ASSERT_OK(stm_btree_engine_get_root(eng, &ip, &ig, ic));
+        STM_ASSERT_EQ(ip, rp);
+        STM_ASSERT_EQ(ig, rg);
+        STM_ASSERT_TRUE(memcmp(ic, rc, sizeof ic) == 0);
+        stm_btree_engine_destroy(eng);
+        eng = NULL;
+        /* Opened again, as a remount does: still at rest. */
+        STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                            rp, rg, rc, &eng));
+        stm_btree_engine_debt k;
+        STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &k));
+        STM_ASSERT_EQ(k.msgs, d.msgs);
+        STM_ASSERT_EQ(k.msg_puts, d.msg_puts);
+        STM_ASSERT_EQ(k.internal, d.internal);
+    }
+    /* A delete of a key the tree lacks writes it. */
+    stm_ebr_enter(me);
+    bnd_key(key, OLD_NK + 7u);
+    STM_ASSERT_OK(stm_btree_engine_delete_concurrent(eng, me, key, 256));
+    stm_ebr_exit(me);
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    uint64_t bound = stm_btree_engine_commit_bound(&d, NULL);
+    STM_ASSERT_TRUE(bound > 0u);
+
+    size_t before = ms.n;
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &rp, rc));
+    uint64_t actual = (uint64_t)(ms.n - before);
+    STM_ASSERT_TRUE(actual >= 3u);
+    STM_ASSERT_TRUE(actual <= bound);
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    STM_ASSERT_EQ(d.msgs, 0u);
+    STM_ASSERT_OK(stm_btree_engine_get_root(eng, &rp, &rg, rc));
+    stm_btree_engine_destroy(eng);
+
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                        rp, rg, rc, &eng));
+    STM_ASSERT_OK(stm_btree_engine_verify(eng));
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));   /* a fresh walk */
+    STM_ASSERT_EQ(d.msgs, 0u);
+    STM_ASSERT_EQ(d.msg_puts, 0u);
+    STM_ASSERT_EQ(d.msg_put_bytes, 0u);
+    for (uint32_t id = 0; id < OLD_NK; id++) {
+        bnd_key(key, id);
+        found = false; v = NULL; vl = 0;
+        STM_ASSERT_OK(stm_btree_engine_lookup(eng, key, 256, &found, &v, &vl));
+        STM_ASSERT_TRUE(found);
+        if (ver[id] == 0) {
+            STM_ASSERT_EQ((long long)vl, 1500LL);
+        } else {
+            char want[16];
+            snprintf(want, sizeof want, "v%08x", ver[id]);
+            STM_ASSERT_EQ((long long)vl, 9LL);
+            STM_ASSERT_TRUE(memcmp(v, want, 9) == 0);
+        }
+        free(v);
+    }
+    fprintf(stderr, "    older tree (%s): %llu internal, the drain wrote "
+            "%llu of bound %llu\n",
+            idle_first ? "an idle commit first" : "written at once",
+            (unsigned long long)d.internal, (unsigned long long)actual,
+            (unsigned long long)bound);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+STM_TEST(engine_commit_drains_an_older_trees_buffers_in_a_clone) {
+    older_tree_drains(false);
+}
+
+STM_TEST(engine_an_older_tree_nobody_writes_keeps_its_buffers_at_rest) {
+    older_tree_drains(true);
+}
+
+/* A writer whose delta is on the chain but not yet in the totals a commit
+ * reads before its head: the commit consumes the delta, and the bound
+ * read after the head must count it (the oracle aborts the test when
+ * not). Its count lands after, so the next commit counts it again. */
+typedef struct {
+    _Atomic(uint32_t) in_hook, release;
+} uncounted_gate;
+
+static void uncounted_hook(stm_btree_engine *eng, void *arg)
+{
+    (void)eng;
+    uncounted_gate *g = arg;
+    atomic_store_explicit(&g->in_hook, 1u, memory_order_release);
+    while (!atomic_load_explicit(&g->release, memory_order_acquire))
+        sched_yield();
+}
+
+typedef struct {
+    stm_btree_engine *eng;
+    stm_status        rc;
+} uncounted_writer_ctx;
+
+static void *uncounted_writer(void *arg)
+{
+    uncounted_writer_ctx *w = arg;
+    stm_ebr_thread *t = stm_ebr_register();
+    if (!t) { w->rc = STM_ENOMEM; return NULL; }
+    stm_ebr_enter(t);
+    w->rc = stm_btree_engine_insert_concurrent(w->eng, t, "late-key", 8,
+                                               "late-val", 8);
+    stm_ebr_exit(t);
+    stm_ebr_thread_free(t);
+    return NULL;
+}
+
+STM_TEST(engine_commit_bound_counts_a_delta_its_writer_has_not_counted) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    be9_build_tree(eng, 1000u, 1);
+    stm_ebr_enter(me);
+    STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, "latch", 5,
+                                                     "x", 1));
+    stm_ebr_exit(me);
+    uint64_t rp = 0, rg = 0; uint8_t rc[32];
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 2, &rp, rc));
+
+    uncounted_gate g = { 0 };
+    uncounted_writer_ctx w = { .eng = eng, .rc = STM_EINVAL };
+    stm_btree_engine_set_prepend_hook_for_test(uncounted_hook, &g);
+    pthread_t th;
+    STM_ASSERT_EQ(pthread_create(&th, NULL, uncounted_writer, &w), 0);
+    while (!atomic_load_explicit(&g.in_hook, memory_order_acquire))
+        sched_yield();
+
+    stm_btree_engine_debt d;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    STM_ASSERT_EQ(d.n_put, 1u);             /* minted, not landed */
+    size_t before = ms.n;
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 3, &rp, rc));
+    STM_ASSERT_TRUE(ms.n - before >= 2u);    /* root and a leaf */
+
+    atomic_store_explicit(&g.release, 1u, memory_order_release);
+    pthread_join(th, NULL);
+    stm_btree_engine_set_prepend_hook_for_test(NULL, NULL);
+    STM_ASSERT_OK(w.rc);
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    STM_ASSERT_EQ(d.n_put, 1u);             /* counted again, not lost */
+    before = ms.n;
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 4, &rp, rc));
+    STM_ASSERT_EQ((long long)(ms.n - before), 0LL);
+
+    STM_ASSERT_OK(stm_btree_engine_get_root(eng, &rp, &rg, rc));
+    stm_btree_engine_destroy(eng);
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                        rp, rg, rc, &eng));
+    expect_value(eng, me, "late-key", "late-val");
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+/* Spilled values are reserves outside the node count: a commit taking
+ * three 200 KB values writes one leaf and thirteen spill blocks each. */
+STM_TEST(engine_commit_bound_counts_spilled_values) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+
+    size_t vlen = 200u * 1024u;
+    uint8_t *val = malloc(vlen);
+    STM_ASSERT_TRUE(val != NULL);
+    memset(val, 's', vlen);
+    STM_ASSERT_EQ(stm_btree_engine_spill_blocks(3, vlen), 13u);
+    STM_ASSERT_EQ(stm_btree_engine_spill_blocks(3, 100), 0u);
+    stm_ebr_enter(me);
+    STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, "ka", 2, val, vlen));
+    STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, "kb", 2, val, vlen));
+    STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, "kc", 2, val, vlen));
+    stm_ebr_exit(me);
+
+    stm_btree_engine_debt d;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    STM_ASSERT_EQ(d.spill, 39u);
+    uint64_t bound = stm_btree_engine_commit_bound(&d, NULL);
+    size_t before = ms.n;
+    uint64_t rp = 0; uint8_t rc[32];
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 1, &rp, rc));
+    uint64_t actual = (uint64_t)(ms.n - before);
+    STM_ASSERT_EQ(actual, 40u);
+    STM_ASSERT_TRUE(actual <= bound);
+
+    free(val);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+/* A run of inserts into one key range: the bound counts the leaves the
+ * range covers, not one per message, and the leaf splits by the bytes
+ * inserted, not one per insert -- the shape of a data write's extents.
+ * Measured against the debt before the inserts, with the claim. */
+static void rng_key(uint8_t key[9], uint8_t tag, uint64_t id)
+{
+    key[0] = tag;
+    for (int i = 0; i < 8; i++) key[1 + i] = (uint8_t)(id >> (56 - 8 * i));
+}
+
+STM_TEST(engine_commit_bound_counts_a_ranged_claim_by_leaves_and_bytes) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+
+    uint64_t n_leaves = 0;
+    STM_ASSERT_OK(stm_btree_engine_leaves_in_range(eng, "a", 1, "z", 1, 100,
+                                                   &n_leaves));
+    STM_ASSERT_EQ(n_leaves, 1u);
+
+    /* Many leaves spread over keys tagged 'a' and 'z'; nothing tagged 'm'. */
+    static uint8_t val[108];
+    memset(val, 'x', sizeof val);
+    uint8_t key[9];
+    uint32_t rng = 0x9E3779B9u;
+    uint64_t gen = 1, rp = 0;
+    uint8_t rc[32];
+    for (uint32_t round = 0; round < 6u; round++) {
+        stm_ebr_enter(me);
+        for (uint32_t i = 0; i < 1500u; i++) {
+            rng_key(key, (bnd_rng(&rng) & 1u) ? 'a' : 'z', bnd_rng(&rng));
+            STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, key, 9,
+                                                             val, sizeof val));
+        }
+        stm_ebr_exit(me);
+        STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &rp, rc));
+    }
+    stm_btree_engine_debt d;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    STM_ASSERT_TRUE(d.leaves >= 40u);
+    STM_ASSERT_OK(stm_btree_engine_leaves_in_range(eng, "\x00", 1, "\xff", 1,
+                                                   UINT64_MAX, &n_leaves));
+    STM_ASSERT_EQ(n_leaves, d.leaves);
+    STM_ASSERT_OK(stm_btree_engine_leaves_in_range(eng, "\x00", 1, "\xff", 1,
+                                                   7, &n_leaves));
+    STM_ASSERT_EQ(n_leaves, 7u);
+
+    /* 3000 inserts tagged 'm' land between the two populations. */
+    const uint64_t n = 3000u;
+    uint8_t lo[9], hi[9];
+    rng_key(lo, 'm', 0);
+    rng_key(hi, 'm', n - 1u);
+    uint64_t reach = 0;
+    STM_ASSERT_OK(stm_btree_engine_leaves_in_range(eng, lo, 9, hi, 9, n,
+                                                   &reach));
+    STM_ASSERT_TRUE(reach >= 1u && reach <= 2u);
+    stm_btree_engine_claim c = {
+        .puts = n, .put_bytes = n * stm_btree_engine_leaf_bytes(9, sizeof val),
+        .reach = reach,
+    };
+    stm_btree_engine_claim c_flat = c;
+    c_flat.reach = 0;
+    uint64_t bound = stm_btree_engine_commit_bound(&d, &c);
+    uint64_t flat  = stm_btree_engine_commit_bound(&d, &c_flat);
+
+    stm_ebr_enter(me);
+    for (uint64_t i = 0; i < n; i++) {
+        rng_key(key, 'm', i);
+        STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, key, 9,
+                                                         val, sizeof val));
+    }
+    stm_ebr_exit(me);
+    stm_btree_engine_debt d2;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d2));
+    STM_ASSERT_EQ(d2.n_put, n);
+    STM_ASSERT_EQ(d2.n_put_bytes, c.put_bytes);
+    size_t before = ms.n;
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &rp, rc));
+    uint64_t actual = (uint64_t)(ms.n - before);
+    STM_ASSERT_TRUE(actual <= bound);
+    /* The claim's own terms are what keep it small: not one leaf per
+     * insert, and not every leaf of the tree. */
+    STM_ASSERT_TRUE(bound < n / 8u);
+    STM_ASSERT_TRUE(bound < flat);
+    fprintf(stderr, "    ranged claim: %llu written, bound %llu (%llu "
+            "unranged), %llu leaves\n", (unsigned long long)actual,
+            (unsigned long long)bound, (unsigned long long)flat,
+            (unsigned long long)d.leaves);
+
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+/* A tall tree's bound follows its height, not its size. A commit that
+ * reaches R leaves rewrites the root and R paths below it, so deleting
+ * the first and the last key writes exactly 2h - 1 nodes, and the bound
+ * says so, where a bound blind to the height charges every internal
+ * node. One insert is charged its path, a split per level below the
+ * root and a new root: 2h + 1. 1500-byte values keep leaves few-entried,
+ * so the tree is four levels deep within some thousands of keys. */
+STM_TEST(engine_commit_bound_follows_the_height) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+
+    static uint8_t val[1500];
+    memset(val, 'v', sizeof val);
+    char key[256];
+    uint32_t rng = 0x6A09E667u, lo_id = UINT32_MAX, hi_id = 0;
+    uint64_t gen = 1, rp = 0;
+    uint8_t rc[32];
+    stm_btree_engine_stats st = { 0 };
+    for (uint32_t batch = 0; batch < 60u && st.height < 4u; batch++) {
+        stm_ebr_enter(me);
+        for (uint32_t i = 0; i < 500u; i++) {
+            uint32_t id = 1u + bnd_rng(&rng) % 1000000u;
+            if (id < lo_id) lo_id = id;
+            if (id > hi_id) hi_id = id;
+            bnd_key(key, id);
+            STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, key, 256,
+                                                             val, sizeof val));
+        }
+        stm_ebr_exit(me);
+        STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &rp, rc));
+        STM_ASSERT_OK(stm_btree_engine_stats_get(eng, &st));
+    }
+    stm_btree_engine_debt d, blind;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    uint64_t h = d.height;
+    STM_ASSERT_EQ(h, (uint64_t)st.height);
+    STM_ASSERT_TRUE(h >= 4u);
+    STM_ASSERT_TRUE(d.internal > 2u * h);
+    uint64_t internal = d.internal;
+
+    /* The first and the last key: two paths that share only the root. */
+    stm_ebr_enter(me);
+    bnd_key(key, lo_id);
+    STM_ASSERT_OK(stm_btree_engine_delete_concurrent(eng, me, key, 256));
+    bnd_key(key, hi_id);
+    STM_ASSERT_OK(stm_btree_engine_delete_concurrent(eng, me, key, 256));
+    stm_ebr_exit(me);
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    blind = d;
+    blind.height = 0;
+    uint64_t del_bound = stm_btree_engine_commit_bound(&d, NULL);
+    uint64_t del_blind = stm_btree_engine_commit_bound(&blind, NULL);
+    STM_ASSERT_EQ(del_bound, 2u * h - 1u);
+    STM_ASSERT_TRUE(del_blind > internal);
+    size_t before = ms.n;
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &rp, rc));
+    uint64_t del_actual = (uint64_t)(ms.n - before);
+    STM_ASSERT_EQ(del_actual, del_bound);
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    STM_ASSERT_EQ(d.height, h);
+
+    /* One insert below every key. */
+    stm_ebr_enter(me);
+    bnd_key(key, 0u);
+    STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, key, 256,
+                                                     val, 16u));
+    stm_ebr_exit(me);
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    blind = d;
+    blind.height = 0;
+    uint64_t ins_bound = stm_btree_engine_commit_bound(&d, NULL);
+    uint64_t ins_blind = stm_btree_engine_commit_bound(&blind, NULL);
+    stm_btree_engine_debt pred;
+    stm_btree_engine_debt_after(&d, NULL, &pred);
+    STM_ASSERT_EQ(ins_bound, 2u * h + 1u);
+    STM_ASSERT_TRUE(ins_blind > internal);
+    STM_ASSERT_EQ(pred.height, h + 1u);
+    before = ms.n;
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &rp, rc));
+    uint64_t ins_actual = (uint64_t)(ms.n - before);
+    STM_ASSERT_TRUE(ins_actual >= h && ins_actual <= ins_bound);
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    STM_ASSERT_TRUE(d.height >= h && d.height <= pred.height);
+
+    stm_btree_engine *e2 = NULL;
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                        rp, gen - 1u, rc, &e2));
+    stm_btree_engine_debt w;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &w));
+    STM_ASSERT_EQ(w.height, d.height);
+    STM_ASSERT_EQ(w.internal, d.internal);
+    fprintf(stderr, "    height %llu, %llu internal: two deletes wrote %llu, "
+            "bound %llu (%llu blind); one insert wrote %llu, bound %llu "
+            "(%llu blind)\n", (unsigned long long)h,
+            (unsigned long long)internal, (unsigned long long)del_actual,
+            (unsigned long long)del_bound, (unsigned long long)del_blind,
+            (unsigned long long)ins_actual, (unsigned long long)ins_bound,
+            (unsigned long long)ins_blind);
+
+    stm_btree_engine_destroy(e2);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+/* An older pool's internal node may hold pivots and children up to the
+ * whole payload, past the carve the tree now splits at: its first splice
+ * splits it into halves of half the payload each, and those split again
+ * after fewer splices than a carved node's halves. Forged: a root over
+ * such nodes, each over full leaves, committed and opened again (the walk
+ * reads the shape, as a remount of an older pool does). One insert into
+ * each of the outer leaves under every node splits that leaf; a node's
+ * first splice splits it and the rest split each half again. The commit's
+ * internal splits stay within those the bound counts, and its nodes
+ * within the bound. */
+STM_TEST(engine_commit_bound_counts_the_splits_of_nodes_packed_past_the_carve) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+
+    enum { M = 20, EDGE = 15, VL = 1000, SLOT = 64 };
+    const uint64_t pe = 4u + 256u + STM_BTNODE_CHILD_BPTR_SIZE;
+    uint32_t np = (uint32_t)((ENG_PAYLOAD_CAP - STM_BTNODE_CHILD_BPTR_SIZE) / pe);
+    uint32_t nc = np + 1u;
+    STM_ASSERT_TRUE(nc > 2u * EDGE);
+    uint64_t eb = stm_btree_engine_leaf_bytes(256, VL);
+    uint32_t per_leaf = (uint32_t)(ENG_PAYLOAD_CAP / eb);
+    STM_ASSERT_TRUE(per_leaf + 1u < SLOT);
+    static uint8_t val[VL];
+    memset(val, 'v', sizeof val);
+    char key[256];
+
+    eng_node *root = eng_node_new_internal_sized(M - 1u, M);
+    STM_ASSERT(root != NULL);
+    size_t packed = 0;
+    for (uint32_t g = 0; g < M; g++) {
+        eng_node *n = eng_node_new_internal_sized(np, nc);
+        STM_ASSERT(n != NULL);
+        for (uint32_t j = 0; j < nc; j++) {
+            uint32_t base = (g * nc + j) * SLOT;
+            eng_node *l = eng_node_new_leaf();
+            STM_ASSERT(l != NULL);
+            for (uint32_t t = 1; t <= per_leaf; t++) {
+                bnd_key(key, base + t);
+                STM_ASSERT_OK(eng_leaf_put(l, key, 256, val, VL));
+            }
+            STM_ASSERT_TRUE(eng_leaf_payload_bytes(l) <= ENG_PAYLOAD_CAP);
+            STM_ASSERT_TRUE(eng_leaf_payload_bytes(l) + eb > ENG_PAYLOAD_CAP);
+            l->dirty = true;
+            if (j > 0u) {
+                bnd_key(key, base);
+                STM_ASSERT_OK(eng_internal_set_pivot(n, j - 1u, key, 256));
+            }
+            n->children[j] = (eng_child){ .mem = l, .is_leaf = true };
+        }
+        n->dirty = true;
+        packed = eng_internal_payload_bytes(n);
+        STM_ASSERT_TRUE(packed <= ENG_PAYLOAD_CAP);
+        STM_ASSERT_TRUE(packed > ENG_INTERNAL_PC_CAP);
+        if (g > 0u) {
+            bnd_key(key, g * nc * SLOT);
+            STM_ASSERT_OK(eng_internal_set_pivot(root, g - 1u, key, 256));
+        }
+        root->children[g] = (eng_child){ .mem = n, .is_leaf = false };
+    }
+    root->dirty = true;
+    forge_root(eng, root);
+    uint64_t rp = 0;
+    uint8_t rc[32];
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 1, &rp, rc));
+
+    stm_btree_engine *e2 = NULL;
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                        rp, 1, rc, &e2));
+    stm_btree_engine_debt d;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &d));
+    STM_ASSERT_EQ(d.internal, (uint64_t)M + 1u);  /* the packed nodes stood */
+    STM_ASSERT_EQ(d.leaves, (uint64_t)M * nc);
+    STM_ASSERT_EQ(d.height, 3u);
+    STM_ASSERT_EQ(d.max_key, 256u);
+
+    stm_ebr_enter(me);
+    for (uint32_t g = 0; g < M; g++) {
+        for (uint32_t j = 0; j < nc; j++) {
+            if (j >= EDGE && j < nc - EDGE) continue;
+            bnd_key(key, (g * nc + j) * SLOT + SLOT - 1u);
+            STM_ASSERT_OK(stm_btree_engine_insert_concurrent(e2, me, key, 256,
+                                                             val, VL));
+        }
+    }
+    stm_ebr_exit(me);
+    STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &d));
+    stm_btree_engine_debt pred, w;
+    stm_btree_engine_debt_after(&d, NULL, &pred);
+    uint64_t bound = stm_btree_engine_commit_bound(&d, NULL);
+    size_t before = ms.n;
+    STM_ASSERT_OK(stm_btree_engine_commit(e2, 2, &rp, rc));
+    uint64_t wrote = (uint64_t)(ms.n - before);
+    STM_ASSERT_OK(stm_btree_engine_verify(e2));
+    STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &w));
+    uint64_t s_leaf = w.leaves - d.leaves;
+    uint64_t s_int = (w.internal - d.internal) - (w.height - d.height);
+    uint64_t s_pred = (pred.internal - d.internal) -
+                      (pred.height - d.height);
+    fprintf(stderr, "    %u nodes of %u pivots (%zu bytes, carve %u, "
+            "payload %u): %llu leaf splits, %llu internal splits, the "
+            "bound counts %llu; wrote %llu nodes, bound %llu\n",
+            (unsigned)M, np, packed, (unsigned)ENG_INTERNAL_PC_CAP,
+            (unsigned)ENG_PAYLOAD_CAP, (unsigned long long)s_leaf,
+            (unsigned long long)s_int, (unsigned long long)s_pred,
+            (unsigned long long)wrote, (unsigned long long)bound);
+    STM_ASSERT_EQ(s_leaf, (uint64_t)M * 2u * EDGE);
+    STM_ASSERT_TRUE(s_int >= 3u * (uint64_t)M);  /* each node, both halves */
+    STM_ASSERT_TRUE(s_int <= s_pred);
+    STM_ASSERT_TRUE(wrote <= bound);
+
+    stm_btree_engine_destroy(e2);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+/* The longest pivot the debt reports follows the tree past the walk that
+ * seeded it: an engine opened over a tree of short keys, then given keys
+ * longer than any pivot it read, reports a pivot that long after the
+ * commit that writes one, as a fresh walk of the new tree does. */
+enum { AF3_KEY = STM_BTNODE_MSG_KEY_MAX };
+
+STM_TEST(engine_debt_reports_the_longest_pivot_a_commit_wrote) {
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    static uint8_t val[1000];
+    memset(val, 'v', sizeof val);
+    char key[AF3_KEY];
+    for (uint32_t i = 0; i < 200u; i++) {
+        snprintf(key, sizeof key, "a%07u", i);
+        STM_ASSERT_OK(stm_btree_engine_insert(eng, key, 8, val, sizeof val));
+    }
+    uint64_t rp = 0;
+    uint8_t rc[32];
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 1, &rp, rc));
+    stm_btree_engine *e2 = NULL;
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                        rp, 1, rc, &e2));
+    stm_btree_engine_debt d;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &d));
+    STM_ASSERT_TRUE(d.height >= 2u);
+    STM_ASSERT_EQ(d.max_key, 8u);
+
+    memset(key, 'z', sizeof key);
+    for (uint32_t i = 0; i < 60u; i++) {
+        char head[16];
+        snprintf(head, sizeof head, "%08u", i);
+        memcpy(key, head, 8);
+        STM_ASSERT_OK(stm_btree_engine_insert(e2, key, AF3_KEY,
+                                              val, sizeof val));
+    }
+    STM_ASSERT_OK(stm_btree_engine_commit(e2, 2, &rp, rc));
+    STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &d));
+    stm_btree_engine *e3 = NULL;
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                        rp, 2, rc, &e3));
+    stm_btree_engine_debt w;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(e3, &w));
+    STM_ASSERT_EQ(w.max_key, (uint64_t)AF3_KEY);     /* a long key pivots */
+    STM_ASSERT_EQ(d.max_key, w.max_key);
+
+    stm_btree_engine_destroy(e3);
+    stm_btree_engine_destroy(e2);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+}
+
+/* Merges. A tree emptied key by key, a tenth at a time, gives its nodes
+ * back: each commit merges the under-full nodes it rewrites into siblings
+ * and collapses a root left with one child, so the height falls and the
+ * tree ends as one root leaf -- through the clone arm (concurrent writes)
+ * and the in-place arm (serial writes). After every commit the live nodes
+ * (written minus freed) are exactly the debt's internal + leaves, no paddr
+ * is freed twice, the kept debt equals a fresh walk, the clone arm writes
+ * no more than its bound, and a reopen reads every key still present and
+ * none deleted. */
+enum { MRG_NK = 3000u };
+
+/* Every MRG_SPILL_EVERY-th key's value spills, so leaves carrying spill
+ * chains merge too: the chains move with their entries. */
+enum { MRG_SPILL_EVERY = 50u, MRG_SPILL_LEN = 6000u };
+
+static size_t mrg_vlen(uint32_t id)
+{
+    return id % MRG_SPILL_EVERY == 0 ? MRG_SPILL_LEN : 100u;
+}
+
+static void mrg_run(bool concurrent)
+{
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+
+    static uint8_t val[MRG_SPILL_LEN];
+    memset(val, 'v', sizeof val);
+    uint64_t chain = stm_btree_engine_spill_blocks(256, MRG_SPILL_LEN);
+    STM_ASSERT_TRUE(chain >= 1u);
+    static bool alive[MRG_NK];
+    static uint32_t order[MRG_NK];
+    char key[256];
+    uint32_t rng = 0x1F2E3D4Cu;
+    for (uint32_t i = 0; i < MRG_NK; i++) { alive[i] = true; order[i] = i; }
+    for (uint32_t i = MRG_NK - 1u; i > 0; i--) {
+        uint32_t j = bnd_rng(&rng) % (i + 1u);
+        uint32_t t = order[i]; order[i] = order[j]; order[j] = t;
+    }
+
+    stm_ebr_enter(me);
+    for (uint32_t i = 0; i < MRG_NK; i++) {
+        bnd_key(key, i);
+        if (concurrent)
+            STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, key, 256,
+                                                             val, mrg_vlen(i)));
+        else
+            STM_ASSERT_OK(stm_btree_engine_insert(eng, key, 256, val,
+                                                  mrg_vlen(i)));
+    }
+    stm_ebr_exit(me);
+    uint64_t gen = 1, rp = 0;
+    uint8_t rc[32];
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &rp, rc));
+    stm_btree_engine_stats st;
+    STM_ASSERT_OK(stm_btree_engine_stats_get(eng, &st));
+    uint32_t height0 = st.height;
+    STM_ASSERT_TRUE(height0 >= 3u);
+
+    uint32_t next = 0, last_height = height0;
+    bool fell = false;
+    for (uint32_t round = 0; round < 10u; round++) {
+        stm_ebr_enter(me);
+        for (uint32_t k = 0; k < MRG_NK / 10u; k++, next++) {
+            uint32_t id = order[next];
+            bnd_key(key, id);
+            bool found = false;
+            if (concurrent)
+                STM_ASSERT_OK(stm_btree_engine_delete_concurrent(eng, me, key,
+                                                                 256));
+            else
+                STM_ASSERT_OK(stm_btree_engine_delete(eng, key, 256, &found));
+            alive[id] = false;
+        }
+        stm_ebr_exit(me);
+
+        stm_btree_engine_debt d;
+        STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+        uint64_t bound = stm_btree_engine_commit_bound(&d, NULL);
+        size_t before = ms.n;
+        STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &rp, rc));
+        if (concurrent) STM_ASSERT_TRUE((uint64_t)(ms.n - before) <= bound);
+        STM_ASSERT_OK(stm_btree_engine_verify(eng));
+
+        STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+        uint64_t spilled = 0;
+        for (uint32_t id = 0; id < MRG_NK; id += MRG_SPILL_EVERY)
+            spilled += alive[id];
+        STM_ASSERT_EQ((uint64_t)(ms.n - memstore_freed_count(&ms)),
+                      d.internal + d.leaves + spilled * chain);
+        STM_ASSERT_TRUE(memstore_no_double_free(&ms));
+        STM_ASSERT_OK(stm_btree_engine_stats_get(eng, &st));
+        STM_ASSERT_EQ(st.n_keys, (uint64_t)(MRG_NK - next));
+        STM_ASSERT_EQ(d.height, (uint64_t)st.height);
+        if (st.height < last_height) fell = true;
+        STM_ASSERT_TRUE(st.height <= last_height);
+        last_height = st.height;
+
+        stm_btree_engine *e2 = NULL;
+        STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                            rp, gen - 1u, rc, &e2));
+        stm_btree_engine_debt w;
+        STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &w));
+        STM_ASSERT_EQ(w.internal, d.internal);
+        STM_ASSERT_EQ(w.leaves, d.leaves);
+        STM_ASSERT_EQ(w.height, d.height);
+        for (uint32_t id = round; id < MRG_NK; id += 37u) {
+            bnd_key(key, id);
+            bool found = false; void *v = NULL; size_t vl = 0;
+            STM_ASSERT_OK(stm_btree_engine_lookup(e2, key, 256, &found, &v,
+                                                  &vl));
+            STM_ASSERT_TRUE(found == alive[id]);
+            if (found) {
+                STM_ASSERT_EQ(vl, mrg_vlen(id));
+                STM_ASSERT_MEM_EQ(v, val, vl);
+            }
+            free(v);
+        }
+        for (uint32_t id = 0; id < MRG_NK; id += MRG_SPILL_EVERY) {
+            bnd_key(key, id);
+            bool found = false; void *v = NULL; size_t vl = 0;
+            STM_ASSERT_OK(stm_btree_engine_lookup(e2, key, 256, &found, &v,
+                                                  &vl));
+            STM_ASSERT_TRUE(found == alive[id]);
+            if (found) STM_ASSERT_EQ(vl, (size_t)MRG_SPILL_LEN);
+            free(v);
+        }
+        /* Carry on in the reopened engine: later merges then meet nodes
+         * it read cold rather than nodes it built. */
+        stm_btree_engine_destroy(eng);
+        eng = e2;
+    }
+    STM_ASSERT_TRUE(fell);
+    STM_ASSERT_OK(stm_btree_engine_stats_get(eng, &st));
+    STM_ASSERT_EQ(st.n_keys, 0u);
+    STM_ASSERT_EQ(st.height, 1u);
+    stm_btree_engine_debt d;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    STM_ASSERT_EQ(d.internal, 0u);
+    STM_ASSERT_EQ(d.leaves, 1u);
+    STM_ASSERT_EQ((uint64_t)(ms.n - memstore_freed_count(&ms)), 1u);
+    fprintf(stderr, "    merges (%s): height %u -> 1, %zu nodes written, "
+            "%zu freed\n", concurrent ? "clone arm" : "in-place arm",
+            height0, ms.n, memstore_freed_count(&ms));
+
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+STM_TEST(engine_commit_merges_an_emptied_tree_to_a_root_leaf_in_a_clone) {
+    mrg_run(true);
+}
+
+STM_TEST(engine_commit_merges_an_emptied_tree_to_a_root_leaf_in_place) {
+    mrg_run(false);
+}
+
+
+/* An older tree's messages at rest are drained on the clone arm's shadow,
+ * never in the PUBLISHED nodes a wait-free reader is walking. */
+STM_TEST(engine_commit_drains_an_older_tree_off_the_published_nodes) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    static uint32_t ver[OLD_NK];
+    uint64_t gen = 0, rp = 0, rg = 0;
+    uint8_t rc[32];
+    older_tree(&ms, &cx, me, ver, &gen, &rp, &rg, rc);
+
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                        rp, rg, rc, &eng));
+    char key[256];
+    bnd_key(key, 0);
+    bool found = false; void *v = NULL; size_t vl = 0;
+    /* A reader: pinned, it has loaded the published root and is about to
+     * walk its buffer (lookup_concurrent_attempt -> buffer_resolve_for_key). */
+    stm_ebr_enter(me);
+    STM_ASSERT_OK(stm_btree_engine_lookup_concurrent(eng, me, key, 256,
+                                                     &found, &v, &vl));
+    free(v);
+    eng_node *pub = atomic_load(&eng->mvcc_root);
+    uint32_t  n0  = pub->buf_count;
+    eng_msg  *b0  = pub->buf_msgs;
+    uint32_t  np0 = pub->n_pivots;
+    eng_child *ch0 = pub->children;
+    uint64_t  seq0 = n0 ? b0[0].seq : 0;
+    fprintf(stderr, "    published root %p: buf_count %u, n_pivots %u, "
+            "latched %d\n", (void *)pub, n0, np0,
+            (int)atomic_load(&eng->concurrent_regime));
+
+    uint64_t nrp = 0, nrg = 0; uint8_t nrc[32];
+    STM_ASSERT_OK(stm_btree_engine_commit_flush(eng, gen, &nrp, &nrg, nrc));
+    eng_node *pub2 = atomic_load(&eng->mvcc_root);
+    fprintf(stderr, "    after flush (window open): mvcc_root %s; old "
+            "root buf_count %u (was %u), buf_msgs %p (was %p), n_pivots %u "
+            "(was %u), children %p (was %p); old chain sealed %d\n",
+            pub2 == pub ? "unchanged" : "REPLACED", pub->buf_count, n0,
+            (void *)pub->buf_msgs, (void *)b0, pub->n_pivots, np0,
+            (void *)pub->children, (void *)ch0,
+            (int)(atomic_load(&pub->chain_head) == ENG_CHAIN_SEALED));
+    if (n0) {
+        /* What the pinned reader reads next: the freed array (MallocScribble
+         * fills freed memory with 0x55). */
+        fprintf(stderr, "    reader's buf_msgs[0].seq now %llx (was %llx)\n",
+                (unsigned long long)b0[0].seq, (unsigned long long)seq0);
+    }
+    /* The binding obligation (lookup_concurrent_attempt): a published
+     * node's buffer is immutable until it is superseded and retired. */
+    STM_ASSERT_EQ(pub->buf_count, n0);
+    STM_ASSERT_TRUE(pub->buf_msgs == b0);
+    stm_ebr_exit(me);
+    STM_ASSERT_OK(stm_btree_engine_commit_finalize(eng));
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+
+/* Random shapes, ranged claims, at-rest phases; every commit
+ * checked against the bound read before its ops (with the claim) and
+ * debt_after's prediction checked against the kept debt. */
+static size_t ra_klen(uint32_t id)
+{
+    uint32_t h = id * 2654435761u;
+    h ^= h >> 15;
+    return 9u + (h % 248u);
+}
+
+static void ra_key(char key[256], uint32_t id)
+{
+    memset(key, 'k', 256);
+    char head[16];
+    snprintf(head, sizeof head, "%08x", id);
+    memcpy(key, head, 8);
+}
+
+static size_t ra_vlen(uint32_t *rng, uint32_t mode)
+{
+    uint32_t r = bnd_rng(rng) % 100u;
+    switch (mode % 4u) {
+    case 0:  return r < 90 ? bnd_rng(rng) % 64u : 1000u + bnd_rng(rng) % 4000u;
+    case 1:  return r < 50 ? 3000u + bnd_rng(rng) % 2300u : bnd_rng(rng) % 400u;
+    case 2:  return r < 10 ? 6000u + bnd_rng(rng) % 40000u : bnd_rng(rng) % 2000u;
+    default: return bnd_rng(rng) % 16u;
+    }
+}
+
+STM_TEST(engine_commit_bound_holds_over_random_shapes) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    const char *se = getenv("RA_SEED");
+    uint32_t rng = se ? (uint32_t)strtoul(se, NULL, 0) : 0x1234567u;
+    const char *re = getenv("RA_ROUNDS");
+    uint32_t rounds = re ? (uint32_t)strtoul(re, NULL, 0) : 200u;
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    static uint8_t val[48000];
+    memset(val, 'v', sizeof val);
+    char key[256];
+    uint32_t keyspace = 3000u + bnd_rng(&rng) % 20000u;
+    uint32_t vmode = bnd_rng(&rng);
+    uint64_t gen = 1, worst_a = 0, worst_b = 1, maxh = 0, maxint = 0;
+    uint64_t rp = 0; uint8_t rc[32];
+    for (uint32_t round = 0; round < rounds; round++) {
+        if (round % 50u == 0) vmode = bnd_rng(&rng);
+        bool old_rule = (round % 60u) >= 40u && (round % 60u) < 47u;
+        stm_btree_engine_set_partial_flush_for_test(old_rule);
+        stm_btree_engine_debt d0;
+        STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d0));
+        uint32_t pick = bnd_rng(&rng) % 10u;
+        uint32_t batch = pick < 3 ? 1u + bnd_rng(&rng) % 4u :
+                         pick < 8 ? 1u + bnd_rng(&rng) % 300u :
+                                    500u + bnd_rng(&rng) % 2500u;
+        bool ranged = bnd_rng(&rng) % 2u;
+        uint32_t span = ranged ? 1u + bnd_rng(&rng) % 200u : keyspace;
+        uint32_t lo_id = ranged ? bnd_rng(&rng) % keyspace : 0u;
+        uint32_t delpct = (round / 25u) % 3u == 2u ? 70u : 25u;
+        stm_btree_engine_claim c = { 0 };
+        if (ranged) {
+            char lo[8], hi[256];
+            snprintf(key, sizeof key, "%08x", lo_id);
+            memcpy(lo, key, 8);
+            memset(hi, 'k', 256);
+            snprintf(key, sizeof key, "%08x", lo_id + span - 1u);
+            memcpy(hi, key, 8);
+            STM_ASSERT_OK(stm_btree_engine_leaves_in_range(eng, lo, 8, hi, 256,
+                                                           batch, &c.reach));
+        }
+        stm_ebr_enter(me);
+        for (uint32_t i = 0; i < batch; i++) {
+            uint32_t id = lo_id + bnd_rng(&rng) % span;
+            ra_key(key, id);
+            size_t kl = ra_klen(id);
+            if (bnd_rng(&rng) % 100u < delpct) {
+                STM_ASSERT_OK(stm_btree_engine_delete_concurrent(eng, me, key, kl));
+                c.dels++;
+            } else {
+                size_t vl = ra_vlen(&rng, vmode);
+                STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, key, kl,
+                                                                 val, vl));
+                c.puts++;
+                c.put_bytes += stm_btree_engine_leaf_bytes(kl, vl);
+                c.spill += stm_btree_engine_spill_blocks(kl, vl);
+            }
+        }
+        stm_ebr_exit(me);
+        uint64_t bc = stm_btree_engine_commit_bound(&d0, &c);
+        stm_btree_engine_debt da;
+        STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &da));
+        uint64_t bd = stm_btree_engine_commit_bound(&da, NULL);
+        stm_btree_engine_debt pc, pd;
+        stm_btree_engine_debt_after(&d0, &c, &pc);
+        stm_btree_engine_debt_after(&da, NULL, &pd);
+        size_t before = ms.n;
+        STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &rp, rc));
+        stm_btree_engine_set_partial_flush_for_test(false);
+        uint64_t actual = (uint64_t)(ms.n - before);
+        if (actual > bc || actual > bd)
+            fprintf(stderr, "    round %u: actual %llu, claim-bound %llu, "
+                    "debt-bound %llu (h %llu int %llu leaves %llu msgs %llu "
+                    "reach %llu puts %llu dels %llu)\n", round,
+                    (unsigned long long)actual, (unsigned long long)bc,
+                    (unsigned long long)bd, (unsigned long long)d0.height,
+                    (unsigned long long)d0.internal,
+                    (unsigned long long)d0.leaves, (unsigned long long)d0.msgs,
+                    (unsigned long long)c.reach, (unsigned long long)c.puts,
+                    (unsigned long long)c.dels);
+        STM_ASSERT_TRUE(actual <= bc);
+        STM_ASSERT_TRUE(actual <= bd);
+        if (bc && actual * worst_b > worst_a * bc) { worst_a = actual; worst_b = bc; }
+        stm_btree_engine_debt d1;
+        STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d1));
+        if (d1.height > pc.height || d1.internal > pc.internal ||
+            d1.leaves > pc.leaves || d1.height > pd.height ||
+            d1.internal > pd.internal || d1.leaves > pd.leaves)
+            fprintf(stderr, "    round %u: kept h %llu int %llu lv %llu; "
+                    "pred(claim) %llu %llu %llu; pred(debt) %llu %llu %llu\n",
+                    round, (unsigned long long)d1.height,
+                    (unsigned long long)d1.internal, (unsigned long long)d1.leaves,
+                    (unsigned long long)pc.height, (unsigned long long)pc.internal,
+                    (unsigned long long)pc.leaves, (unsigned long long)pd.height,
+                    (unsigned long long)pd.internal, (unsigned long long)pd.leaves);
+        STM_ASSERT_TRUE(d1.height <= pc.height && d1.height <= pd.height);
+        STM_ASSERT_TRUE(d1.internal <= pc.internal && d1.internal <= pd.internal);
+        STM_ASSERT_TRUE(d1.leaves <= pc.leaves && d1.leaves <= pd.leaves);
+        if (d1.height > maxh) maxh = d1.height;
+        if (d1.internal > maxint) maxint = d1.internal;
+        if (round % 25u == 24u) {
+            uint64_t rg = 0;
+            STM_ASSERT_OK(stm_btree_engine_get_root(eng, &rp, &rg, rc));
+            stm_btree_engine *e2 = NULL;
+            STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                                rp, rg, rc, &e2));
+            stm_btree_engine_debt w;
+            STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &w));
+            STM_ASSERT_EQ(w.internal, d1.internal);
+            STM_ASSERT_EQ(w.leaves, d1.leaves);
+            STM_ASSERT_EQ(w.height, d1.height);
+            STM_ASSERT_EQ(w.msgs, d1.msgs);
+            stm_btree_engine_destroy(eng);
+            eng = e2;
+        }
+    }
+    fprintf(stderr, "    seed %u: worst %llu of %llu, max height %llu, "
+            "max internal %llu, %zu nodes\n", se ? (unsigned)strtoul(se, NULL, 0) : 0u,
+            (unsigned long long)worst_a, (unsigned long long)worst_b,
+            (unsigned long long)maxh, (unsigned long long)maxint, ms.n);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+
+/* An older tree whose root buffers deletes at rest: the first commit
+ * after a reopen (unlatched) drains them, merges the emptied leaves and
+ * collapses the root. A first writer that loaded the old root before
+ * that commit publishes CASes onto its chain and is acknowledged; its
+ * key must be readable after the finalize. */
+STM_TEST(engine_commit_collapsing_an_older_tree_keeps_a_racing_prepend) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    static uint8_t big[1300];
+    memset(big, 'b', sizeof big);
+    char key[256];
+    uint64_t gen = 1, rp = 0, rg = 0; uint8_t rc[32];
+    stm_ebr_enter(me);
+    for (uint32_t i = 0; i < 12u; i++) {
+        bnd_key(key, i);
+        STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, key, 256,
+                                                         big, sizeof big));
+    }
+    stm_ebr_exit(me);
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &rp, rc));
+    stm_btree_engine_stats st;
+    STM_ASSERT_OK(stm_btree_engine_stats_get(eng, &st));
+    fprintf(stderr, "    built height %u\n", (unsigned)st.height);
+    /* Deletes buffered at rest in the root, the old way. */
+    stm_btree_engine_set_partial_flush_for_test(true);
+    stm_ebr_enter(me);
+    for (uint32_t i = 0; i < 11u; i++) {
+        bnd_key(key, i);
+        STM_ASSERT_OK(stm_btree_engine_delete_concurrent(eng, me, key, 256));
+    }
+    stm_ebr_exit(me);
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &rp, rc));
+    stm_btree_engine_set_partial_flush_for_test(false);
+    STM_ASSERT_OK(stm_btree_engine_get_root(eng, &rp, &rg, rc));
+    stm_btree_engine_destroy(eng);
+
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                        rp, rg, rc, &eng));
+    stm_btree_engine_debt d;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    fprintf(stderr, "    reopened: height %llu, %llu buffered at rest\n",
+            (unsigned long long)d.height, (unsigned long long)d.msgs);
+    /* A reader publishes the root. */
+    bnd_key(key, 11u);
+    bool found = false; void *v = NULL; size_t vl = 0;
+    stm_ebr_enter(me);
+    STM_ASSERT_OK(stm_btree_engine_lookup_concurrent(eng, me, key, 256,
+                                                     &found, &v, &vl));
+    free(v);
+    STM_ASSERT_TRUE(found);
+    /* Writer A: latches, then loads the published root (engine_prepend_op's
+     * first two steps); the commit read the regime before the latch. */
+    eng_node *pub = atomic_load(&eng->mvcc_root);
+    uint64_t nrp = 0, nrg = 0; uint8_t nrc[32];
+    STM_ASSERT_OK(stm_btree_engine_commit_flush(eng, gen, &nrp, &nrg, nrc));
+    eng_node *now = atomic_load(&eng->mvcc_root);
+    eng_delta *h = atomic_load(&pub->chain_head);
+    fprintf(stderr, "    in-place flush: mvcc_root %s, old root's chain "
+            "%s\n", now == pub ? "unchanged" : "REPLACED",
+            h == ENG_CHAIN_SEALED ? "sealed" : "NOT sealed");
+    atomic_store(&eng->concurrent_regime, true);
+    uint64_t seq = atomic_fetch_add(&eng->next_delta_seq, 1u) + 1u;
+    eng_delta *dl = eng_delta_new(ENG_DELTA_INSERT, seq, "late-key", 8,
+                                  "late-val", 8);
+    STM_ASSERT_TRUE(dl != NULL);
+    dl->next = h;
+    bool cas = h != ENG_CHAIN_SEALED &&
+               atomic_compare_exchange_strong(&pub->chain_head, &h, dl);
+    fprintf(stderr, "    writer A's CAS onto the root it loaded: %s\n",
+            cas ? "SUCCEEDS (acknowledged)" : "fails (retries)");
+    if (!cas) eng_delta_free(dl);
+    STM_ASSERT_OK(stm_btree_engine_commit_finalize(eng));
+    stm_ebr_exit(me);
+    /* The acknowledged write must be readable and must commit. */
+    found = false; v = NULL; vl = 0;
+    stm_ebr_enter(me);
+    STM_ASSERT_OK(stm_btree_engine_lookup_concurrent(eng, me, "late-key", 8,
+                                                     &found, &v, &vl));
+    stm_ebr_exit(me);
+    free(v);
+    fprintf(stderr, "    acknowledged key readable after finalize: %s\n",
+            found ? "yes" : "NO");
+    STM_ASSERT_TRUE(!cas || found);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+/* A commit with nothing written reads no node of its tree: with every
+ * node of the durable tree unreadable, the root among them, it keeps the
+ * triple and writes nothing, through commit_flush + abort and through
+ * commit; an op that reaches the tree fails on it. */
+static void idle_tree(memstore *ms, const stm_btree_crypt_ctx *cx,
+                      uint64_t *rp, uint8_t rc[32])
+{
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, ms, cx, 0, &eng));
+    static uint8_t val[50];
+    memset(val, 'v', sizeof val);
+    char key[200];
+    memset(key, 'k', sizeof key);
+    for (uint32_t i = 0; i < 4000u; i++) {
+        char head[16];
+        snprintf(head, sizeof head, "%08u", i);
+        memcpy(key, head, 8);
+        STM_ASSERT_OK(stm_btree_engine_insert(eng, key, sizeof key,
+                                              val, sizeof val));
+    }
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 1, rp, rc));
+    stm_btree_engine_destroy(eng);
+}
+
+STM_TEST(engine_a_commit_with_nothing_written_reads_no_node) {
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    uint64_t rp = 0;
+    uint8_t rc[32];
+    idle_tree(&ms, &cx, &rp, rc);
+
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                        rp, 1, rc, &eng));
+    stm_btree_engine_debt d;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    STM_ASSERT_TRUE(d.height >= 3u);
+    stm_btree_engine_destroy(eng);
+
+    for (uint64_t p = 1; p <= (uint64_t)ms.n; p++) {
+        uint8_t *b = memstore_buf(&ms, p);
+        if (b) b[64] ^= 0x40;
+    }
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                        rp, 1, rc, &eng));
+    size_t before = ms.n;
+    uint64_t np = 0, ng = 0;
+    uint8_t nc[32];
+    STM_ASSERT_OK(stm_btree_engine_commit_flush(eng, 2, &np, &ng, nc));
+    STM_ASSERT_EQ(np, rp);
+    STM_ASSERT_EQ(ng, 1u);
+    STM_ASSERT_TRUE(memcmp(nc, rc, sizeof nc) == 0);
+    STM_ASSERT_OK(stm_btree_engine_commit_abort(eng));
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 3, &np, nc));
+    STM_ASSERT_EQ(np, rp);
+    STM_ASSERT_EQ((uint64_t)ms.n, (uint64_t)before);
+
+    /* The same engine fails each op that reads the tree. */
+    stm_btree_engine_debt k;
+    STM_ASSERT_TRUE(stm_btree_engine_debt_get(eng, &k) != STM_OK);
+    char key[200];
+    memset(key, 'k', sizeof key);
+    memcpy(key, "00000007", 8);
+    bool found = false;
+    void *v = NULL;
+    size_t vl = 0;
+    STM_ASSERT_TRUE(stm_btree_engine_lookup(eng, key, sizeof key, &found,
+                                            &v, &vl) != STM_OK);
+    free(v);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+}
+
+/* Both write paths refuse a key one byte past the message cap and take
+ * one at it, so every leaf key is within the cap the commit bound prices
+ * a split's separator at. */
+STM_TEST(engine_both_write_paths_refuse_a_key_past_the_message_cap) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    static char key[STM_BTNODE_MSG_KEY_MAX + 1u];
+    memset(key, 'k', sizeof key);
+    STM_ASSERT_ERR(stm_btree_engine_insert(eng, key, sizeof key, "v", 1),
+                   STM_ERANGE);
+    STM_ASSERT_OK(stm_btree_engine_insert(eng, key, sizeof key - 1u, "v", 1));
+    uint64_t rp = 0;
+    uint8_t rc[32];
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 1, &rp, rc));
+    key[0] = 'j';
+    stm_ebr_enter(me);
+    STM_ASSERT_ERR(stm_btree_engine_insert_concurrent(eng, me, key, sizeof key,
+                                                      "v", 1), STM_ERANGE);
+    STM_ASSERT_OK(stm_btree_engine_insert_concurrent(eng, me, key,
+                                                     sizeof key - 1u, "v", 1));
+    stm_ebr_exit(me);
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 2, &rp, rc));
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+/* Leaves of `lk`-byte keys under 8-byte pivots, every leaf one entry from
+ * its split, its parent near its pivot budget: one insert per leaf splits
+ * each on a leaf key, so every splice carries a key as long as the
+ * leaves' while the debt's longest pivot is 8 bytes, and each parent
+ * splits several times over. Asserts the bound on the commit. */
+static void leaf_key_splits(uint32_t lk)
+{
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+
+    enum { M = 4, NC = 140, SLOT = 64, LV = 10, SK = 200, SV = 800 };
+    static uint8_t lval[LV], sval[SV];
+    memset(lval, 'v', sizeof lval);
+    memset(sval, 's', sizeof sval);
+    static char lkey[1000];
+    char skey[SK];
+    char head[16];
+    uint64_t eb = stm_btree_engine_leaf_bytes(lk, LV);
+    uint32_t per_leaf = (uint32_t)(ENG_PAYLOAD_CAP / eb);
+    STM_ASSERT_TRUE(lk <= sizeof lkey);
+    STM_ASSERT_TRUE(per_leaf + 1u < SLOT);
+    STM_ASSERT_TRUE(per_leaf * eb + stm_btree_engine_leaf_bytes(SK, SV) >
+                    ENG_PAYLOAD_CAP);
+
+    eng_node *root = eng_node_new_internal_sized(M - 1u, M);
+    STM_ASSERT(root != NULL);
+    for (uint32_t g = 0; g < M; g++) {
+        eng_node *n = eng_node_new_internal_sized(NC - 1u, NC);
+        STM_ASSERT(n != NULL);
+        for (uint32_t j = 0; j < NC; j++) {
+            uint32_t base = (g * NC + j) * SLOT;
+            eng_node *l = eng_node_new_leaf();
+            STM_ASSERT(l != NULL);
+            for (uint32_t t = 1; t <= per_leaf; t++) {
+                memset(lkey, 'a', lk);
+                snprintf(head, sizeof head, "%08u", base + t);
+                memcpy(lkey, head, 8);
+                STM_ASSERT_OK(eng_leaf_put(l, lkey, lk, lval, LV));
+            }
+            l->dirty = true;
+            if (j > 0u) {
+                snprintf(head, sizeof head, "%08u", base);
+                STM_ASSERT_OK(eng_internal_set_pivot(n, j - 1u, head, 8));
+            }
+            n->children[j] = (eng_child){ .mem = l, .is_leaf = true };
+        }
+        n->dirty = true;
+        STM_ASSERT_TRUE(eng_internal_payload_bytes(n) <= ENG_INTERNAL_PC_CAP);
+        if (g > 0u) {
+            snprintf(head, sizeof head, "%08u", g * NC * SLOT);
+            STM_ASSERT_OK(eng_internal_set_pivot(root, g - 1u, head, 8));
+        }
+        root->children[g] = (eng_child){ .mem = n, .is_leaf = false };
+    }
+    root->dirty = true;
+    forge_root(eng, root);
+    uint64_t rp = 0;
+    uint8_t rc[32];
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 1, &rp, rc));
+
+    stm_btree_engine *e2 = NULL;
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                        rp, 1, rc, &e2));
+    stm_btree_engine_debt d;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &d));
+    STM_ASSERT_EQ(d.height, 3u);
+    STM_ASSERT_EQ(d.max_key, 8u);
+
+    stm_ebr_enter(me);
+    for (uint32_t g = 0; g < M; g++) {
+        for (uint32_t j = 0; j < NC; j++) {
+            uint32_t base = (g * NC + j) * SLOT;
+            memset(skey, 'z', sizeof skey);
+            snprintf(head, sizeof head, "%08u", base + SLOT - 1u);
+            memcpy(skey, head, 8);
+            STM_ASSERT_OK(stm_btree_engine_insert_concurrent(e2, me, skey, SK,
+                                                             sval, SV));
+        }
+    }
+    stm_ebr_exit(me);
+    STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &d));
+    stm_btree_engine_debt pred, w;
+    stm_btree_engine_debt_after(&d, NULL, &pred);
+    uint64_t bound = stm_btree_engine_commit_bound(&d, NULL);
+    size_t before = ms.n;
+    STM_ASSERT_OK(stm_btree_engine_commit(e2, 2, &rp, rc));
+    uint64_t wrote = (uint64_t)(ms.n - before);
+    STM_ASSERT_OK(stm_btree_engine_debt_get(e2, &w));
+    fprintf(stderr, "    %u-byte leaf keys: wrote %llu nodes of bound %llu; "
+            "internal %llu -> %llu (debt_after %llu)\n", lk,
+            (unsigned long long)wrote, (unsigned long long)bound,
+            (unsigned long long)d.internal, (unsigned long long)w.internal,
+            (unsigned long long)pred.internal);
+    STM_ASSERT_TRUE(wrote >= (uint64_t)(M * NC));   /* every leaf split */
+    STM_ASSERT_TRUE(w.internal <= pred.internal);
+    STM_ASSERT_TRUE(wrote <= bound);
+
+    stm_btree_engine_destroy(e2);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+STM_TEST(engine_commit_bound_holds_when_every_split_promotes_a_key_at_the_cap) {
+    leaf_key_splits(STM_BTNODE_MSG_KEY_MAX);
 }
 
 STM_TEST_MAIN("btree_engine")

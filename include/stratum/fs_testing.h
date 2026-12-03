@@ -16,6 +16,7 @@
 #define STRATUM_V2_FS_TESTING_H
 
 #include <stratum/types.h>
+#include <stratum/sync.h>        /* stm_sync_store_growth */
 
 #ifdef __cplusplus
 extern "C" {
@@ -105,6 +106,19 @@ typedef void (*stm_fs_free_cleanup_hook)(uint64_t dataset_id, uint64_t ino,
 void stm_fs_set_free_cleanup_hook_for_test(stm_fs *fs,
                                            stm_fs_free_cleanup_hook fn,
                                            void *arg);
+
+/*
+ * The commits `fs` has made keeping the deletes' reserve on the metadata
+ * area: those made while an op that can grow the metadata had passed its
+ * guard since the mark was last cleared.
+ */
+uint64_t stm_fs_floored_commits_for_test(stm_fs *fs);
+
+/*
+ * The nodes the deletes' reserve holds for the dataset trees this epoch:
+ * the largest of every dataset's minimal delete after this commit.
+ */
+uint64_t stm_fs_deletes_reserve_nodes_for_test(stm_fs *fs);
 
 /*
  * Make the next inode free that unlink, rmdir, rename over an existing
@@ -250,6 +264,17 @@ void stm_fs_set_step_gap_hook_for_test(stm_fs *fs, stm_fs_step_gap_hook fn,
                                        void *arg);
 void stm_fs_set_reclaim_hook_for_test(stm_fs *fs, stm_fs_reclaim_hook fn,
                                       void *arg);
+/* The same around the commit a refused metadata admission runs before
+ * asking again. */
+void stm_fs_set_pressure_hook_for_test(stm_fs *fs, stm_fs_reclaim_hook fn,
+                                       void *arg);
+
+/* Admit, in the current epoch, what a test then writes behind the fs:
+ * `puts` small records and `dels` deletes on dataset `ds`'s engine (ds 0:
+ * none), and `stores` (NULL: none) in the stores. */
+stm_status stm_fs_claim_raw_for_test(stm_fs *fs, uint64_t ds, uint64_t puts,
+                                     uint64_t dels,
+                                     const stm_sync_store_growth *stores);
 
 /* How many times the ENOSPC reclaim has finished its drain, the step
  * before its commits. */
@@ -301,6 +326,19 @@ void stm_fs_fail_drains_for_test(stm_fs *fs, stm_status fail);
 /* As stm_fs_fail_drains_for_test, after the next `skip` drain writes run. */
 void stm_fs_fail_drains_after_for_test(stm_fs *fs, stm_status fail,
                                        uint32_t skip);
+
+/* Refuse the next `n` admissions that may wait for a commit, as a full
+ * epoch would: each runs the commit and asks again. Not thread-safe. */
+void stm_fs_refuse_admissions_for_test(stm_fs *fs, uint32_t n);
+
+/* Refuse the next `n` asks of a cold migrate's admission gate, as a full
+ * epoch would. Not thread-safe. */
+void stm_fs_refuse_migrate_asks_for_test(stm_fs *fs, uint32_t n);
+
+/* Answer every read of dataset `ds`'s engine debt for admission with
+ * `fail` (STM_OK disarms). */
+void stm_fs_fail_debt_reads_for_test(stm_fs *fs, uint64_t ds,
+                                     stm_status fail);
 
 /* The login promote's per-dataset cursor table (stm_fs_promote_sealed_cold):
  * set one as a stopped step does, or look one up (false: none kept). */

@@ -205,6 +205,12 @@ endif()
 # Vendored third-party.
 # ---------------------------------------------------------------------------
 add_subdirectory(third_party)
+# Every block a test writes is hashed: a Debug build keeps the vendored hash
+# optimised (bit-for-bit the same hash), so its suites spend their time in
+# Stratum's code. At -O0 BLAKE3 was about nine tenths of a Debug engine run.
+if (CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_compile_options(blake3 PRIVATE -O2)
+endif()
 
 # ---------------------------------------------------------------------------
 # Core subsystems.

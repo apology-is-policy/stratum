@@ -203,6 +203,41 @@ nodes are verified against the snapshot's root checksum, so a scan
 that completes read the snapshot's own records. After the collect the
 send reads only data blocks, which the pins keep.
 
+### Commit placement, the floor and the available view (OPEN-BUGS (bn))
+
+The fs admits every metadata op against what device 0's bootstrap can
+give the next commit (31-durability-commit.md section 31.2.3), so the
+bootstrap states it exactly:
+
+- `stm_bootstrap_avail(a, next_target_gen, &nodes, &groups, &holes)`:
+  inside an armed commit window, the nodes and whole groups (eight
+  aligned nodes, one bitmap byte, all available) the commit may still
+  reserve; outside one, what a commit targeting `next_target_gen` starts
+  with -- a node is available when its bit is clear or it is PENDING
+  below the target. `holes` counts the clear nodes in groups that are not
+  whole. Outside a window the view is rebuilt in place, so the caller
+  excludes commits, as for a reserve.
+- Placement inside an armed window keeps whole groups for the units the
+  commit still needs: a one-node reserve takes a free node from a partly
+  used group before it breaks a whole one, and an eight-node reserve
+  takes a run across two partly used groups, then an aligned group,
+  before any other run. So `s` one-node and `u` eight-node reserves break
+  at most `u + ceil(max(0, s - holes) / 8)` whole groups, the inequality
+  admission's group check uses. A count of partly used groups
+  (`avail_partial`) gates the scans, so placement in a nearly full area
+  scans no whole bitmap (4000 singles at 458,752 nodes: 0.11 ms, against
+  24 ms before).
+- `stm_bootstrap_commit_set_floor(a, nodes, groups)`: a reserve that would
+  leave fewer than `nodes` available nodes, or fewer than `groups` whole
+  groups, refuses with `STM_ENOSPC`, before any wait for reuse. A floored
+  commit (`stm_sync_commit_floored`) sets it to the deletes' reserve, so a
+  commit that grows metadata never takes the room a later delete needs.
+  `_begin`, `_finalize` and `_cancel` reset it to 0.
+- `stm_bootstrap_held_units`: the units commit windows reserved since
+  open and still hold, and how many are aligned -- store copies, each
+  freed by the commit that next rewrites its store; admission's reserve
+  credits them.
+
 ### Mount-time reconcile (#791)
 
 ```c

@@ -240,6 +240,26 @@ static void entry_free(ks_entry *e)
  * (dataset_id, key_id) would go. If the returned *slot is non-NULL
  * and matches the key, it's an existing entry; otherwise insertion
  * point. */
+/* The leaf bytes one entry takes: stm_btnode_leaf_encoded_bytes's
+ * per-entry sum for a 16-byte key and an encode_val value. */
+static size_t ks_entry_leaf_bytes(size_t corvus_path_len, size_t wrapped_len)
+{
+    return STM_BTNODE_ENTRY_HDR_SIZE + 16u + KS_VAL_HDR_LEN
+           + corvus_path_len + wrapped_len;
+}
+
+/* Whether the leaf still encodes with `add` bytes in place of `drop`:
+ * the commit writes one leaf and answers STM_ERANGE past it, after the
+ * op that grew the schema has returned OK, so the op refuses instead. */
+static bool ks_leaf_fits(const stm_keyschema *ks, size_t add, size_t drop)
+{
+    size_t used = 0;
+    for (const ks_entry *e = ks->head; e; e = e->next)
+        used += ks_entry_leaf_bytes(e->corvus_dataset_path_len,
+                                      e->wrapped_len);
+    return used - drop + add <= STM_BTNODE_PAYLOAD_MAX;
+}
+
 static ks_entry **find_slot(stm_keyschema *ks,
                               uint64_t dataset_id, uint64_t key_id)
 {
@@ -653,11 +673,18 @@ stm_status stm_keyschema_insert_wrapped(stm_keyschema *ks,
 
     ks_entry **slot = find_slot(ks, dataset_id, key_id);
     ks_entry *existing = *slot;
+    bool replace = existing &&
+                   existing->dataset_id == dataset_id &&
+                   existing->key_id     == key_id;
+    if (!ks_leaf_fits(ks,
+                       ks_entry_leaf_bytes(corvus_dataset_path_len, wrapped_len),
+                       replace ? ks_entry_leaf_bytes(
+                                     existing->corvus_dataset_path_len,
+                                     existing->wrapped_len) : 0u))
+        return STM_ENOSPC;
 
     /* Replace existing entry in place so we never double-allocate. */
-    if (existing &&
-         existing->dataset_id == dataset_id &&
-         existing->key_id     == key_id) {
+    if (replace) {
         uint8_t *new_wrapped = NULL;
         if (wrapped_len > 0) {
             new_wrapped = malloc(wrapped_len);
@@ -860,6 +887,9 @@ stm_status stm_keyschema_rotate(stm_keyschema *ks,
         old_current = e;
     }
     if (!old_current) return STM_ENOENT;        /* no CURRENT to rotate from */
+    if (!ks_leaf_fits(ks, ks_entry_leaf_bytes(corvus_dataset_path_len,
+                                                wrapped_len), 0u))
+        return STM_ENOSPC;
 
     /* Pre-allocate the new entry before any state mutation so we
      * don't leave the list with 0 CURRENTs on allocation failure. */

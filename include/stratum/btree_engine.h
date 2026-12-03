@@ -716,6 +716,86 @@ STM_MUST_USE
 stm_status stm_btree_engine_stats_get(stm_btree_engine *eng,
                                        stm_btree_engine_stats *out);
 
+/* ========================================================================= */
+/* Commit bound -- what the next commit can write.                             */
+/* ========================================================================= */
+
+/*
+ * The durable tree's shape at the last commit's end, and the messages
+ * prepended since. The next commit writes only the root, nodes that
+ * receive a message, split products and grown roots (a merge writes its
+ * product in place of one of those), so these bound it whatever the
+ * flush does with the buffered messages it hands down whole.
+ */
+typedef struct {
+    uint64_t internal;      /* internal nodes                              */
+    uint64_t leaves;        /* leaf nodes                                  */
+    uint64_t msgs;          /* messages buffered in internal nodes (0 once */
+                            /* this handle has committed: commits drain)   */
+    uint64_t msg_puts;      /*   of which inserts                          */
+    uint64_t msg_put_bytes; /*   leaf bytes those inserts take             */
+    uint64_t n_put;         /* inserts prepended since the last commit     */
+    uint64_t n_put_bytes;   /*   leaf bytes they take                      */
+    uint64_t n_del;         /* deletes prepended since the last commit     */
+    uint64_t spill;         /* spill blocks those inserts' values take     */
+    uint64_t max_key;       /* at least the longest pivot key (bytes)      */
+    uint64_t height;        /* levels, a root leaf 1; 0 when unknown       */
+    bool     fresh;         /* no durable root yet: the root leaf is new   */
+} stm_btree_engine_debt;
+
+/* Messages still to join the next commit. `put_bytes` sums
+ * stm_btree_engine_leaf_bytes over the inserts and `spill` their
+ * stm_btree_engine_spill_blocks. `reach` bounds the durable tree's leaves
+ * the messages land on: 0 means one per message; a claim whose keys all
+ * lie in one key range may pass stm_btree_engine_leaves_in_range of it. */
+typedef struct {
+    uint64_t puts;
+    uint64_t dels;
+    uint64_t spill;
+    uint64_t put_bytes;
+    uint64_t reach;
+} stm_btree_engine_claim;
+
+/* True for a tree created fresh (no durable root) that no op has changed
+ * since: its commit would write an empty root and nothing else. */
+bool stm_btree_engine_untouched(stm_btree_engine *eng);
+
+/* Read the engine's debt. The first call reads every internal node of
+ * the durable tree once (leaves are not read); STM_ECORRUPT or a device
+ * error from that walk is returned as a descent would return it. */
+STM_MUST_USE
+stm_status stm_btree_engine_debt_get(stm_btree_engine *eng,
+                                      stm_btree_engine_debt *out);
+
+/* Upper bound, in 16 KiB node reserves (spill blocks included), on what
+ * the next commit reserves for this engine if the claim's messages join
+ * it (NULL: none). 0 for an engine with nothing to commit. */
+uint64_t stm_btree_engine_commit_bound(const stm_btree_engine_debt *d,
+                                        const stm_btree_engine_claim *c);
+
+/* The worst-case debt right after that commit: every split taken, no
+ * message buffered (a commit drains every buffer to the leaves). A later
+ * commit's bound read from it is an upper bound for that commit. */
+void stm_btree_engine_debt_after(const stm_btree_engine_debt *d,
+                                 const stm_btree_engine_claim *c,
+                                 stm_btree_engine_debt *out);
+
+/* Spill blocks an insert of this size takes (0 when it sits inline). */
+uint64_t stm_btree_engine_spill_blocks(size_t key_len, size_t value_len);
+
+/* Leaf bytes an insert of this size takes once applied. */
+uint64_t stm_btree_engine_leaf_bytes(size_t key_len, size_t value_len);
+
+/* The durable tree's leaves whose key interval meets [lo, hi], counted
+ * up to `limit` (1 for an engine with no durable root: its root leaf).
+ * Reads internal nodes only. Valid as a claim's `reach` until the next
+ * commit finalizes; a claim carried past one must count each message. */
+STM_MUST_USE
+stm_status stm_btree_engine_leaves_in_range(stm_btree_engine *eng,
+                                             const void *lo, size_t lo_len,
+                                             const void *hi, size_t hi_len,
+                                             uint64_t limit, uint64_t *out);
+
 #ifdef __cplusplus
 }
 #endif

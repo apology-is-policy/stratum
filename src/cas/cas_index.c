@@ -948,3 +948,17 @@ stm_status stm_cas_index_verify(const stm_cas_index *idx) {
     must_unlock(lock);
     return vs;
 }
+
+stm_status stm_cas_index_store_bytes(stm_cas_index *idx, uint64_t *out_bytes,
+                                     uint64_t *out_entry_max)
+{
+    if (!idx || !out_bytes || !out_entry_max) return STM_EINVAL;
+    uint64_t live = 0;
+    pthread_mutex_lock(&idx->lock);
+    for (size_t i = 0; i < idx->n_records; i++)
+        if (idx->records[i].refcount != 0u) live++;
+    pthread_mutex_unlock(&idx->lock);
+    *out_entry_max = STM_BTNODE_ENTRY_HDR_SIZE + CAS_KEY_LEN + CAS_VAL_LEN;
+    *out_bytes     = live * *out_entry_max;
+    return STM_OK;
+}

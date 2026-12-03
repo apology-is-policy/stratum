@@ -214,6 +214,16 @@ stm_status stm_alloc_reconcile_mark(stm_alloc *a,
 STM_MUST_USE
 stm_status stm_alloc_get_tree_gen(const stm_alloc *a, uint64_t *out_root_gen);
 
+/* Entries in the allocator's tree (each serializes as 24 bytes). */
+STM_MUST_USE
+stm_status stm_alloc_tree_entries(stm_alloc *a, uint64_t *out_n);
+
+/* Maximal free runs of the data area (gaps between ranges, PENDING ones
+ * occupying). No reserve here splits one: each takes a run's start or
+ * all of it, unless a hint places it inside one. */
+STM_MUST_USE
+stm_status stm_alloc_free_runs(stm_alloc *a, uint64_t *out_n);
+
 /*
  * Release the handle and its sub-handles (bootstrap + tree). Callers
  * must ensure no other thread is using `a` at close time; close does
@@ -353,6 +363,13 @@ stm_status stm_alloc_reserve_upto_netfree(stm_alloc *a, uint64_t max_nblocks,
                                           uint64_t *out_paddr,
                                           uint64_t *out_nblocks);
 
+/* The length the matching reserve_upto would take now, reserving nothing.
+ * `cls_netfree` / `cls_drain` pick its room as those forms do. */
+STM_MUST_USE
+stm_status stm_alloc_peek_upto(stm_alloc *a, uint64_t max_nblocks,
+                               bool cls_netfree, bool cls_drain,
+                               uint64_t *out_nblocks);
+
 /*
  * Give back a range reserved here that nothing was written to: it is
  * free at once, not PENDING, since no committed state names it and no
@@ -365,6 +382,17 @@ STM_MUST_USE
 stm_status stm_alloc_unreserve(stm_alloc *a, uint64_t paddr);
 STM_MUST_USE
 stm_status stm_alloc_unreserve_for_drain(stm_alloc *a, uint64_t paddr);
+
+/*
+ * As the two above, but only where the range joins free space on a side:
+ * one fenced by ranges (or the area's ends) on both would cut a new free
+ * run, which a later write could take as a piece no claim counted, and is
+ * refused STM_EBUSY, to be freed PENDING until the commit instead.
+ */
+STM_MUST_USE
+stm_status stm_alloc_unreserve_joining(stm_alloc *a, uint64_t paddr);
+STM_MUST_USE
+stm_status stm_alloc_unreserve_joining_for_drain(stm_alloc *a, uint64_t paddr);
 
 void stm_alloc_set_guarded(stm_alloc *a, bool guarded);
 STM_MUST_USE

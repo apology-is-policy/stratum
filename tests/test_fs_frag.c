@@ -50,9 +50,8 @@ static stm_fs *gap_pool(const char *name, uint64_t run, uint64_t *out_x,
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) return NULL;
-    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
     uint64_t dir = 0;
-    STM_ASSERT_OK(stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
                                   &dir));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"x", 1,
                                      0644u, 0, 0, out_x));
@@ -184,11 +183,15 @@ STM_TEST(fs_a_write_refused_for_room_takes_no_piece) {
     uint8_t *b = calloc((size_t)room, (size_t)K);
     const uint64_t free0 = stm_alloc_data_free_blocks(a);
     const uint64_t pend0 = stm_alloc_pending_blocks(a);
-    /* room blocks of data take room + 1 with the tag */
+    /* room blocks of data take room + 1 with the tag: refused before it
+     * takes anything, so it claims nothing */
     STM_ASSERT_ERR(stm_sync_write_extent(sync, 1, y, 0, b, (size_t)(room * K)),
                    STM_ENOSPC);
     STM_ASSERT_EQ(stm_alloc_data_free_blocks(a), free0);
     STM_ASSERT_EQ(stm_alloc_pending_blocks(a), pend0);
+    /* a piece per block at most, each a record */
+    raw_claim(fs, 1, q + 1u, 0);
+    raw_claim_stores(fs, q + 1u, 0, 0);
     STM_ASSERT_OK(stm_sync_write_extent(sync, 1, y, 0, b, (size_t)(q * K)));
     size_t n_rec = 0;
     STM_ASSERT_OK(stm_extent_count_for_ino(stm_sync_extent_index(sync), 1, y,
@@ -286,6 +289,8 @@ STM_TEST(fs_a_write_in_pieces_spends_at_most_twice_its_blocks_and_one) {
     uint8_t *b = malloc((size_t)(D * K));
     for (uint64_t i = 0; i < D * K; i++) b[i] = frag_pat(i);
     const uint64_t free0 = stm_alloc_data_free_blocks(a);
+    raw_claim(fs, 1, D + 1u, 0);
+    raw_claim_stores(fs, D + 1u, 0, 0);
     STM_ASSERT_OK(stm_sync_write_extent(sync, 1, y, 0, b, (size_t)(D * K)));
     const uint64_t spent = free0 - stm_alloc_data_free_blocks(a);
     STM_ASSERT_TRUE(spent <= 2u * D + 1u);

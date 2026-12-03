@@ -1340,6 +1340,7 @@ STM_TEST(fs_a_mount_lets_go_of_a_list_entry_an_older_mount_swept) {
     STM_ASSERT_OK(stm_dataset_lookup(stm_sync_dataset_index(sync), 1, &de));
     uint64_t live_node = de.di_tree_root;
     bool should_free = false;
+    raw_claim_dead_entries(fs, 2u);
     STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(sidx, 1, free_node, &should_free));
     STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(sidx, 1, live_node, &should_free));
     size_t planted = 0;
@@ -1518,6 +1519,7 @@ STM_TEST(fs_a_mount_lets_go_of_a_list_entry_a_newer_view_captured) {
     stm_dataset_entry de;
     STM_ASSERT_OK(stm_dataset_lookup(stm_sync_dataset_index(sync), 1, &de));
     bool should_free = false;
+    raw_claim_dead_entries(fs, 1u);
     STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(sidx, 1, de.di_tree_root,
                                                                &should_free));
     STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(sidx, s1, &planted));
@@ -1687,14 +1689,16 @@ STM_TEST(fs_a_mount_takes_back_a_free_node_a_tree_names) {
     stm_bootstrap *boot = stm_alloc_bootstrap(stm_sync_alloc(sync, 0));
     STM_ASSERT_OK(stm_bootstrap_free(boot, root, STM_BOOTSTRAP_NODE_BLOCKS,
                                      stm_sync_current_gen(sync)));
-    /* A deferred free lands past its generation, and only with commits that do work. */
+    /* A deferred free lands past its generation, and only with commits that do work. The
+     * commit that lands it allocated before its sweep; a later one may reissue the node, so
+     * the remount comes at the first commit that leaves it free. */
     memset(out, 0x55, sizeof out);
-    for (unsigned round = 0; round < 3u; round++) {
+    bool held = true;
+    for (unsigned round = 0; round < 8u && held; round++) {
         STM_ASSERT_OK(stm_fs_write(fs, 1, 99, 0, out, sizeof out));
         STM_ASSERT_OK(stm_fs_commit(fs));
+        STM_ASSERT_OK(stm_bootstrap_is_allocated(boot, root, &held));
     }
-    bool held = true;
-    STM_ASSERT_OK(stm_bootstrap_is_allocated(boot, root, &held));
     /* premise: the tree stands on a free node */
     STM_ASSERT_TRUE(!held);
     STM_ASSERT_OK(stm_fs_unmount(fs));

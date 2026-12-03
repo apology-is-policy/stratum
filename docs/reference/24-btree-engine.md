@@ -62,6 +62,11 @@ the live sync path at 9.6-impl-4b-iii.
   spills out-of-line (§Large-value spill).
 - `STM_BTREE_ENGINE_MAX_VALUE_BYTES` = 1 MiB — the largest value the
   engine accepts at all; a value over it is refused with `STM_ERANGE`.
+- `STM_BTNODE_MSG_KEY_MAX` = 256 — the longest key either write path
+  accepts (the serial insert as well as the buffered-message path); a
+  longer key is refused with `STM_ERANGE`. Every leaf key of a tree the
+  API builds is within it, which the commit bound relies on: a leaf split
+  promotes a whole leaf key.
 
 ### Lifecycle
 
@@ -400,12 +405,41 @@ re-check — and each splice DIRTIES its target (R173 F1; see below).
 
 **Commit integration.** `stm_btree_engine_commit_flush` runs
 `flush_walk` BEFORE `count_dirty` (a flush dirties more nodes) and
-before the pending window opens: every resident internal node whose
-buffer exceeds the region cap flushes toward the leaves; root-level
-peels grow the tree upward (`grow_root_absorb`: a fresh root takes
-the old root as child 0, splices every peel at its routed position,
-and its own eager peels feed the next round). The walk re-runs until
-quiescent so subtrees under fresh peels are covered. **Dirtiness
+before the pending window opens. **Every commit drains every buffer to
+the leaves** (Stratum OPEN-BUGS (bn), vote 172): `flush_walk` visits the
+tree top-down and flushes each internal node holding any message, so a
+durable tree carries no buffered message and the commit bound
+(`stm_btree_engine_commit_bound`) owes nothing for messages at rest --
+only for those prepended since. Nor does it owe every internal node: the
+debt carries the durable tree's height h (`acct_walk` reads it, and each
+commit's rewritten leaves restate it), so R reached leaves cost at most
+1 + R(h - 2) internal nodes, and since a node splits only after a splice
+into it, no internal level splits more often than the leaves do.
+Messages only move down, so each child is visited after the last
+delivery to it. Between commits the
+size-triggered mini flush (below) still buffers. A tree written before
+this rule (an older pool) can hold messages in nodes not in memory: the
+debt's first read counts them (`acct_walk`), and while it is nonzero the
+commit loads every internal child (`cold`, which takes the clone arm);
+on the clone arm's private shadow a loaded subtree that stays clean is
+dropped again, so the one-time drain does not keep the whole internal
+tree in RAM. That drain happens on the first commit that writes the
+tree: **an engine with nothing to commit commits idle**
+(`engine_idle_locked`: a durable tree, no delta minted past what the last
+finalized commit consumed, the resident tree clean, no spill chain
+orphaned). Its window names the durable triple and neither the debt read
+nor the root load runs, so a tree an fs epoch opens but no op writes is
+never read by its commit, and a node of it that does not read fails only
+the ops that reach it; finalize and abort just close the window. The
+messages stay at rest, and the debt counts them, until a commit writes
+the tree.
+Root-level peels grow the tree upward (`grow_root_absorb`: a fresh root
+takes the old root as child 0, splices every peel at its routed
+position, and its own eager peels feed the next round). The walk
+re-runs until quiescent so subtrees under fresh peels are covered; a
+round without peels has drained every buffer. TESTING builds abort a
+commit that leaves a message buffered in memory (`assert_drained`) or
+adopts one at rest (`acct_adopt`). **Dirtiness
 bubbles to the commit root (R173 F1)**: `commit_node` short-circuits
 on a clean node ("a clean node implies a wholly-clean subtree"), so
 `flush_absorb_peel` dirties every splice target and `flush_walk`
@@ -976,7 +1010,9 @@ pre-size).
 
 **Cap.** A value over `STM_BTREE_ENGINE_MAX_VALUE_BYTES` (1 MiB), or a
 key so large the entry could not fit even as a spilled indirection, is
-refused with `STM_ERANGE` — the only `STM_ERANGE` cases at impl-3.
+refused with `STM_ERANGE` — the only `STM_ERANGE` cases at impl-3. Since
+(bn) round 3 the serial insert also refuses a key over
+`STM_BTNODE_MSG_KEY_MAX` (256), the message path's cap.
 
 ### Delete + range scan (9.6-impl-4a)
 
@@ -1547,7 +1583,8 @@ corrected write-amp model).
   `T <= 2 × PC_CAP − max_pivot`. A node loaded from a pre-9.8 pool
   packed to the FULL payload cap (= 4/3 × PC_CAP) that then receives a
   flush splice carrying a near-`ENG_MAX_ITEM_BYTES` separator
-  (~5.4 KiB) can exceed that envelope → `STM_ERANGE` → the flush
+  (~5.4 KiB; only in a pool forged below the API, since both write
+  paths cap keys at 256 B) can exceed that envelope → `STM_ERANGE` → the flush
   fails CLEAN (memtree dropped, durable tree intact) but a retry sees
   the same state — a commit wedge, never corruption. Unreachable for
   every real metadata tree (inode/dirent/xattr keys are ≤ ~300 B, and
