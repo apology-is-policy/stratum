@@ -1263,7 +1263,9 @@ static void fs_claim_remeasure(stm_fs *fs);
  * (ca)) -- is refused whole with STM_ECORRUPT, as ZFS fails the mount of a
  * dataset whose objset does not read and serves the rest of the pool: its
  * records were not validated, and a buffered write into it would fail at
- * the commit's drain and wedge the fs. Fixed for the mount; lock-free.
+ * the commit's drain. Fixed for the mount; lock-free. A dataset both
+ * LOCKED and DAMAGED answers STM_ELOCKED, as the 9P attach does: the key
+ * gate comes first and says nothing of what lies behind it.
  * A LOCKED dataset -- its CURRENT key sealed by its user and installed by
  * no session -- is refused whole, as ZFS refuses a dataset whose key is
  * not loaded: its names, small files, xattrs and symlinks sit in records
@@ -1281,10 +1283,10 @@ static void fs_claim_remeasure(stm_fs *fs);
 } while (0)
 
 #define FS_GUARD_DATASET_SERVES(fs, ds) do {                               \
-    if (stm_sync_dataset_damaged((fs)->sync, (ds)))                        \
-        return STM_ECORRUPT;                                               \
     if (stm_sync_dataset_locked((fs)->sync, (ds)))                         \
         return STM_ELOCKED;                                                \
+    if (stm_sync_dataset_damaged((fs)->sync, (ds)))                        \
+        return STM_ECORRUPT;                                               \
 } while (0)
 
 /* CF-4 C: wedge the fs while ALREADY holding fs->global (SH or EX). The
@@ -5138,8 +5140,8 @@ static stm_status fs_buffer_insert_locked(stm_fs *fs, uint64_t ds,
     fs_txn_note_mutation();     /* the reclaim's drain-then-commit needs it */
 #endif
     fs_buffer_insert_gap(fs, ds, ino);
-    if (stm_sync_dataset_damaged(fs->sync, ds)) return STM_ECORRUPT;
     if (stm_sync_dataset_locked(fs->sync, ds)) return STM_ELOCKED;
+    if (stm_sync_dataset_damaged(fs->sync, ds)) return STM_ECORRUPT;
     fs_buf_admit ba = { .fs = fs, .paid = paid };
     stm_status s = stm_dirty_buffer_insert_held(fs->dirty_buffer, ds, ino,
                                                 off, len, data,
@@ -12344,6 +12346,14 @@ stm_status stm_fs_migrate_policy_pass_all(
             stats->last_err_dataset_id = ds;
             stats->last_err_ino        = per_stats.last_err_ino;
         }
+        /* A step refused whole (a DAMAGED dataset: STM_ECORRUPT) names no
+         * file of its own; the pass still says which dataset. */
+        if (rc != STM_OK && per_stats.last_err == STM_OK
+            && stats->last_err == STM_OK) {
+            stats->last_err            = rc;
+            stats->last_err_dataset_id = ds;
+            stats->last_err_ino        = 0;
+        }
 
         /* Hard errors abort. R59 P2-1: unconditionally override the
          * last_err slot — the hard error IS the proximate cause of
@@ -12907,6 +12917,14 @@ stm_status stm_fs_promote_policy_pass_all(
             stats->last_err            = per_stats.last_err;
             stats->last_err_dataset_id = ds;
             stats->last_err_ino        = per_stats.last_err_ino;
+        }
+        /* A step refused whole (a DAMAGED dataset: STM_ECORRUPT) names no
+         * file of its own; the pass still says which dataset. */
+        if (rc != STM_OK && per_stats.last_err == STM_OK
+            && stats->last_err == STM_OK) {
+            stats->last_err            = rc;
+            stats->last_err_dataset_id = ds;
+            stats->last_err_ino        = 0;
         }
 
         if (rc == STM_EWEDGED || rc == STM_EROFS || rc == STM_ENOMEM) {
@@ -14065,6 +14083,11 @@ stm_status stm_fs_install_dek(stm_fs *fs, uint64_t dataset_id,
 bool stm_fs_dataset_damaged(stm_fs *fs, uint64_t dataset_id)
 {
     return fs && stm_sync_dataset_damaged(fs->sync, dataset_id);
+}
+
+stm_status stm_fs_dataset_damaged_why(stm_fs *fs, uint64_t dataset_id)
+{
+    return fs ? stm_sync_dataset_damaged_why(fs->sync, dataset_id) : STM_OK;
 }
 
 size_t stm_fs_damaged_count(stm_fs *fs)

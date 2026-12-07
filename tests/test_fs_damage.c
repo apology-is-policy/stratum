@@ -9,6 +9,7 @@
 #include "test_fs_common.h"
 
 #include <stratum/alloc.h>
+#include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
 #include <stratum/btree_engine.h>
 #include <stratum/dataset.h>
@@ -222,6 +223,11 @@ static void dmg_one(bool damage)
     STM_ASSERT_EQ(stm_fs_dataset_damaged(fs, id.b), damage);
     STM_ASSERT(!stm_fs_dataset_damaged(fs, 1));
     STM_ASSERT_EQ(stm_fs_damaged_count(fs), damage ? 1u : 0u);
+    /* The set is sealed once the mount hands the fs out. */
+    STM_ASSERT_ERR(stm_dataset_index_mark_damaged(
+                       stm_sync_dataset_index(stm_fs_sync_for_test(fs)), 1,
+                       STM_ECORRUPT), STM_EBUSY);
+    STM_ASSERT(!stm_fs_dataset_damaged(fs, 1));
 
     /* What needs nothing inside b still works. */
     stm_dataset_entry e;
@@ -237,6 +243,17 @@ static void dmg_one(bool damage)
     dmg_rc rc[DMG_OPS];
     dmg_battery(fs, &id, rc);
     dmg_expect(rc, damage);
+
+    /* A policy pass over the pool says which dataset it could not touch. */
+    STM_ASSERT_OK(stm_fs_set_dataset_property(fs, id.b, STM_PROP_TIERING, 1));
+    stm_fs_migrate_policy_params mp;
+    memset(&mp, 0, sizeof mp);
+    mp.min_age_txgs = UINT64_MAX;               /* nothing old enough to move */
+    stm_fs_migrate_policy_pass_all_stats ps;
+    memset(&ps, 0, sizeof ps);
+    STM_ASSERT_OK(stm_fs_migrate_policy_pass_all(fs, &mp, &ps));
+    STM_ASSERT_EQ(ps.last_err, damage ? STM_ECORRUPT : STM_OK);
+    if (damage) STM_ASSERT_EQ(ps.last_err_dataset_id, id.b);
 
     /* ...and after them it writes and commits: nothing wedged. */
     static const uint8_t later[] = "written after the mount";
@@ -410,6 +427,112 @@ STM_TEST(fs_a_damaged_dataset_refuses_only_itself_read_only)
     STM_ASSERT_ERR(stm_fs_read(fs, id.b, id.fb, 0, buf, sizeof buf, &got),
                    STM_ECORRUPT);
     STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* A read of b's root that the device fails, armed as the mount opens the
+ * pool: an I/O error marks b DAMAGED and the rest mounts; an answer that
+ * is not damage (the walk's own fault) still refuses the pool. */
+typedef struct { uint64_t off; stm_status answer; } dmg_fault;
+
+static void dmg_fault_hook(struct stm_bdev *d, int phase, void *arg)
+{
+    const dmg_fault *f = arg;
+    if (phase == STM_FS_MOUNT_HOOK_SYNC_OPEN)
+        stm_bdev_inject_read_range(d, f->off, f->off + 4096u, -1, f->answer);
+}
+
+static void dmg_read_fault(stm_status answer)
+{
+    dmg_pool_ids id;
+    dmg_build(answer == STM_EIO ? "dmg_eio" : "dmg_busy", 0, &id);
+    dmg_fault f = { stm_paddr_offset(id.root_b) * 4096u, answer };
+    stm_fs_set_mount_open_hook_for_test(dmg_fault_hook, &f);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    stm_fs_set_mount_open_hook_for_test(NULL, NULL);
+    if (answer == STM_EIO) {
+        STM_ASSERT_OK(ms);
+        if (!fs) return;
+        STM_ASSERT(stm_fs_dataset_damaged(fs, id.b));
+        STM_ASSERT_EQ(stm_fs_dataset_damaged_why(fs, id.b), STM_EIO);
+        STM_ASSERT_EQ(stm_fs_dataset_damaged_why(fs, 1), STM_OK);
+        STM_ASSERT(dmg_reads(fs, 1, id.fa, k_bytes_a, sizeof k_bytes_a));
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    } else {
+        STM_ASSERT_EQ(ms, answer);
+        STM_ASSERT(fs == NULL);
+        if (fs) (void)stm_fs_unmount(fs);
+    }
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_read_the_device_fails_marks_the_dataset_damaged)
+{
+    dmg_read_fault(STM_EIO);
+}
+
+STM_TEST(fs_a_walk_fault_that_is_not_damage_still_refuses_the_pool)
+{
+    dmg_read_fault(STM_EBUSY);
+}
+
+static void dmg_rw_block(uint64_t paddr, uint8_t *buf, bool write)
+{
+    int fd = open(g_tmp_path, write ? O_WRONLY : O_RDONLY);
+    STM_ASSERT(fd >= 0);
+    if (fd < 0) return;
+    off_t at = (off_t)(stm_paddr_offset(paddr) * 4096u);
+    ssize_t n = write ? pwrite(fd, buf, 4096, at) : pread(fd, buf, 4096, at);
+    STM_ASSERT_EQ(n, (ssize_t)4096);
+    close(fd);
+}
+
+/* A node of b's tree that the mount's extent sweep never reads (it holds
+ * only names and inodes): the read-only mount, which runs no reconcile,
+ * leaves b unmarked; the read-write mount's reconcile walks every node,
+ * marks b DAMAGED and sweeps nothing (OPEN-BUGS (ck)). */
+STM_TEST(fs_damage_outside_the_extent_range_is_marked_by_a_read_write_mount)
+{
+    dmg_pool_ids id;
+    dmg_build("dmg_names", 300, &id);
+    dmg_paddrs blocks = {0};
+    dmg_tree_blocks(id.b, &blocks);
+    bool found = false;
+    static uint8_t keep[4096];
+    for (size_t i = 0; i < blocks.n && !found; i++) {
+        if (blocks.p[i] == id.root_b) continue;
+        dmg_rw_block(blocks.p[i], keep, false);
+        dmg_smash(blocks.p[i]);
+        stm_status ms = STM_OK;
+        stm_fs *fs = dmg_mount(true, &ms);
+        bool unmarked = (ms == STM_OK && fs && !stm_fs_dataset_damaged(fs, id.b));
+        if (fs) STM_ASSERT_OK(stm_fs_unmount(fs));
+        if (unmarked) { found = true; break; }
+        dmg_rw_block(blocks.p[i], keep, true);      /* not this one: put it back */
+    }
+    STM_ASSERT(found);
+    if (found) {
+        stm_status ms = STM_OK;
+        stm_fs *fs = dmg_mount(false, &ms);
+        STM_ASSERT_OK(ms);
+        if (fs) {
+            STM_ASSERT(stm_fs_dataset_damaged(fs, id.b));
+            STM_ASSERT(!stm_fs_dataset_damaged(fs, 1));
+            STM_ASSERT_EQ(stm_sync_reconcile_freed_nodes(stm_fs_sync_for_test(fs)), 0u);
+            uint8_t buf[64];
+            size_t got = 0;
+            STM_ASSERT_ERR(stm_fs_read(fs, id.b, id.fb, 0, buf, sizeof buf, &got),
+                           STM_ECORRUPT);
+            STM_ASSERT(dmg_reads(fs, 1, id.fa, k_bytes_a, sizeof k_bytes_a));
+            STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 0, "N", 1));
+            STM_ASSERT_OK(stm_fs_commit(fs));
+            STM_ASSERT_OK(stm_fs_unmount(fs));
+        }
+    }
+    free(blocks.p);
     unlink(g_tmp_path);
     unlink(g_key_path);
 }

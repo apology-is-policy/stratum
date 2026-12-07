@@ -2427,6 +2427,7 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
          * pre-rotation extents. */
     }
 
+    stm_dataset_index_seal_damaged(s->dataset_idx);   /* a fresh pool: none */
     *out_sync = s;
     return STM_OK;
 }
@@ -4215,8 +4216,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
          * walk raises s2->extent_idx->current_txg to the persisted
          * max so post-mount writes pass BirthTxgBound. */
         /* (ca): a dataset whose own tree fails this walk is marked
-         * DAMAGED and the pool mounts without it; the reconcile below
-         * then stops at it, so nothing is swept this mount. */
+         * DAMAGED and the pool mounts without it. */
         stm_status mv = stm_extent_index_mount_validate(s2->extent_idx);
         if (mv != STM_OK) { stm_sync_close(s2); return mv; }
 
@@ -4487,6 +4487,9 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         stm_sync_close(s2);
         return STM_EROFS;
     }
+    /* Handed out next: the damaged set is fixed from here, and its readers
+     * take no lock. */
+    stm_dataset_index_seal_damaged(s2->dataset_idx);
     *out_sync = s2;
     return STM_OK;
 }
@@ -7810,6 +7813,11 @@ bool stm_sync_dataset_locked(stm_sync *s, uint64_t dataset_id)
 bool stm_sync_dataset_damaged(stm_sync *s, uint64_t dataset_id)
 {
     return s && stm_dataset_index_damaged(s->dataset_idx, dataset_id);
+}
+
+stm_status stm_sync_dataset_damaged_why(stm_sync *s, uint64_t dataset_id)
+{
+    return s ? stm_dataset_index_damaged_why(s->dataset_idx, dataset_id) : STM_OK;
 }
 
 size_t stm_sync_damaged_count(stm_sync *s)

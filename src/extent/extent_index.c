@@ -627,13 +627,6 @@ static int ex_global_scan_adapter(const void *k, size_t klen,
  *     Each attempt resolves the engine inside the pin that covers its
  *     scan, so the pin alone keeps a concurrently retired engine
  *     alive. */
-/* A walk's answer about one dataset's tree that names damage on disk
- * (a node that does not read or check, a record that does not decode)
- * rather than a fault of the walk itself. */
-static bool ex_status_is_damage(stm_status st) {
-    return st == STM_ECORRUPT || st == STM_EBADTAG || st == STM_EIO;
-}
-
 /* Answers STM_OK to go on past dataset `ds`, whose walk failed with
  * damage `why`, or a status that ends the walk. */
 typedef stm_status (*ex_damage_cb)(uint64_t ds, stm_status why, void *ctx);
@@ -714,7 +707,7 @@ static stm_status ex_global_walk_damage_locked(stm_extent_index *idx,
         }
         if (ss != STM_OK || gc.err != STM_OK) {
             stm_status bad = ss != STM_OK ? ss : gc.err;
-            if (on_damage && ex_status_is_damage(bad)) {
+            if (on_damage && stm_dataset_status_is_damage(bad)) {
                 bad = on_damage(ds, bad, damage_ctx);
                 if (bad == STM_OK) continue;
             }
@@ -3528,9 +3521,8 @@ typedef struct {
 
 static stm_status ex_validate_damaged_cb(uint64_t ds, stm_status why,
                                          void *ctx_) {
-    (void)why;
     ex_validate_damage_ctx *dc = ctx_;
-    stm_status ms = stm_dataset_index_mark_damaged(dc->ds_idx, ds);
+    stm_status ms = stm_dataset_index_mark_damaged(dc->ds_idx, ds, why);
     if (ms != STM_OK) return ms;
     size_t w = 0;
     for (size_t r = 0; r < dc->m->n; r++)
@@ -3562,6 +3554,11 @@ stm_status stm_extent_index_mount_validate(stm_extent_index *idx) {
         return ws != STM_OK ? ws : m.err;
     }
     stm_status vs = ex_validate_cross_records(&m);
+    /* The floor from the records that stayed: a damaged tree's partial
+     * records left with it. */
+    m.max_write_gen = 0;
+    for (size_t r = 0; r < m.n; r++)
+        if (m.records[r].gen > m.max_write_gen) m.max_write_gen = m.records[r].gen;
     free(m.records);
     if (vs != STM_OK) {
         must_unlock(&idx->lock);

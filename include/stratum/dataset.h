@@ -795,27 +795,36 @@ stm_status stm_dataset_index_get_engine_pinned(stm_dataset_index *idx,
 
 /*
  * A DAMAGED dataset (OPEN-BUGS (ca)): its live tree failed its check at
- * mount (stm_extent_index_mount_validate), so the pool mounted without
- * it. Every engine get for it refuses STM_ECORRUPT without opening, the
- * bootstrap reconcile stops at it (STM_ECORRUPT: its nodes cannot be
- * marked, so nothing is swept), and stm_dataset_destroy and
+ * mount (stm_extent_index_mount_validate, or the bootstrap reconcile's
+ * walk of the whole tree), so the pool mounted without it. Every engine
+ * get for it refuses STM_ECORRUPT without opening; a reconcile whose walk
+ * of its tree fails sweeps nothing (its nodes cannot all be marked); and
+ * stm_dataset_destroy and
  * stm_dataset_index_set_engine_root refuse it STM_ECORRUPT (its tree
  * cannot be walked to free). Nothing is written to disk: each mount
  * finds the damage again.
  *
  * stm_dataset_index_mark_damaged adds `id` (PRESENT; STM_ENOENT if not,
- * STM_EINVAL for id 0, STM_EBUSY if its engine is pinned, STM_ENOMEM)
- * and closes its engine; marking it again is STM_OK. Call it ONLY while
- * one thread owns the index, before the sync that holds it is handed
- * out: the set is then fixed for the index's life, so
- * stm_dataset_index_damaged and stm_dataset_index_damaged_count take no
- * lock.
+ * STM_EINVAL for id 0, STM_EBUSY if its engine is pinned or the set is
+ * sealed, STM_ENOMEM) with `why`, the status its walk answered, and
+ * closes its engine; marking it again is STM_OK. The bootstrap reconcile
+ * marks a tree whose walk fails with damage the same way. Sync open
+ * seals the set (stm_dataset_index_seal_damaged) before it hands the
+ * sync out, so the set is fixed for the index's life after and
+ * stm_dataset_index_damaged / _damaged_why / _damaged_count take no lock.
+ * stm_dataset_status_is_damage names the statuses that read as damage
+ * on disk rather than a fault of the walk: STM_ECORRUPT, STM_EBADTAG,
+ * STM_EIO.
  */
 STM_MUST_USE
 stm_status stm_dataset_index_mark_damaged(stm_dataset_index *idx,
-                                          uint64_t id);
-bool   stm_dataset_index_damaged(const stm_dataset_index *idx, uint64_t id);
-size_t stm_dataset_index_damaged_count(const stm_dataset_index *idx);
+                                          uint64_t id, stm_status why);
+void       stm_dataset_index_seal_damaged(stm_dataset_index *idx);
+bool       stm_dataset_index_damaged(const stm_dataset_index *idx, uint64_t id);
+stm_status stm_dataset_index_damaged_why(const stm_dataset_index *idx,
+                                         uint64_t id);
+size_t     stm_dataset_index_damaged_count(const stm_dataset_index *idx);
+bool       stm_dataset_status_is_damage(stm_status st);
 
 /*
  * Close the per-dataset engine for `dataset_id`, if open. The slot's

@@ -222,7 +222,9 @@ struct stm_dataset_index {
      * on other threads read it without the lock (the open hands the sync
      * over after the last write). */
     uint64_t        *damaged;
+    stm_status      *damaged_why;  /* what each one's walk answered */
     size_t           n_damaged;
+    bool             damaged_sealed;
 
     /*
      * 9.7-impl-1c per-dataset metadata-tree engine substrate (storage
@@ -490,6 +492,7 @@ void stm_dataset_index_close(stm_dataset_index *idx) {
     stm_ebr_drain();
     pthread_mutex_destroy(&idx->lock);
     free(idx->damaged);
+    free(idx->damaged_why);
     free(idx->slots);
     free(idx);
 }
@@ -585,49 +588,76 @@ stm_status stm_dataset_create_child(stm_dataset_index *idx,
     return STM_OK;
 }
 
-static bool ds_damaged(const stm_dataset_index *idx, uint64_t id) {
+static size_t ds_damaged_at(const stm_dataset_index *idx, uint64_t id) {
     for (size_t i = 0; i < idx->n_damaged; i++)
-        if (idx->damaged[i] == id) return true;
-    return false;
+        if (idx->damaged[i] == id) return i;
+    return (size_t)-1;
+}
+
+static bool ds_damaged(const stm_dataset_index *idx, uint64_t id) {
+    return ds_damaged_at(idx, id) != (size_t)-1;
+}
+
+bool stm_dataset_status_is_damage(stm_status st) {
+    /* STM_EBADTAG is damage while every tree opens under the pool's
+     * metadata key; with per-dataset tree keys a key not loaded would
+     * answer it too, and must read as LOCKED, not DAMAGED. */
+    return st == STM_ECORRUPT || st == STM_EBADTAG || st == STM_EIO;
 }
 
 bool stm_dataset_index_damaged(const stm_dataset_index *idx, uint64_t id) {
     return idx != NULL && ds_damaged(idx, id);
 }
 
+stm_status stm_dataset_index_damaged_why(const stm_dataset_index *idx,
+                                         uint64_t id) {
+    size_t i = idx ? ds_damaged_at(idx, id) : (size_t)-1;
+    return i == (size_t)-1 ? STM_OK : idx->damaged_why[i];
+}
+
 size_t stm_dataset_index_damaged_count(const stm_dataset_index *idx) {
     return idx != NULL ? idx->n_damaged : 0u;
 }
 
-stm_status stm_dataset_index_mark_damaged(stm_dataset_index *idx,
-                                          uint64_t id) {
-    if (!idx || id == 0) return STM_EINVAL;
-    must_lock(&idx->lock);
-    size_t s = find_slot_locked(idx, id);
-    if (s == (size_t)-1 || !idx->slots[s]->present) {
-        must_unlock(&idx->lock);
-        return STM_ENOENT;
-    }
-    if (ds_damaged(idx, id)) {
-        must_unlock(&idx->lock);
-        return STM_OK;
-    }
-    if (slot_engine_pinned(idx->slots[s])) {
-        must_unlock(&idx->lock);
-        return STM_EBUSY;
-    }
-    uint64_t *nd = realloc(idx->damaged, (idx->n_damaged + 1u) * sizeof *nd);
-    if (!nd) {
-        must_unlock(&idx->lock);
-        return STM_ENOMEM;
-    }
+/* Caller holds idx->lock; slot `s` is PRESENT and not yet damaged. */
+static stm_status ds_mark_damaged_locked(stm_dataset_index *idx, size_t s,
+                                         stm_status why) {
+    if (idx->damaged_sealed) return STM_EBUSY;
+    if (slot_engine_pinned(idx->slots[s])) return STM_EBUSY;
+    size_t n = idx->n_damaged + 1u;
+    uint64_t *nd = realloc(idx->damaged, n * sizeof *nd);
+    if (!nd) return STM_ENOMEM;
     idx->damaged = nd;
-    idx->damaged[idx->n_damaged++] = id;
+    stm_status *nw = realloc(idx->damaged_why, n * sizeof *nw);
+    if (!nw) return STM_ENOMEM;
+    idx->damaged_why = nw;
+    idx->damaged[idx->n_damaged] = idx->slots[s]->e.id;
+    idx->damaged_why[idx->n_damaged] = why;
+    idx->n_damaged = n;
     /* The failed walk's engine holds nodes of a tree that did not read
      * whole; closed, the commit cascade has nothing of it to commit. */
     dataset_engine_close_locked(idx->slots[s]);
-    must_unlock(&idx->lock);
     return STM_OK;
+}
+
+stm_status stm_dataset_index_mark_damaged(stm_dataset_index *idx,
+                                          uint64_t id, stm_status why) {
+    if (!idx || id == 0) return STM_EINVAL;
+    must_lock(&idx->lock);
+    size_t s = find_slot_locked(idx, id);
+    stm_status rc;
+    if (s == (size_t)-1 || !idx->slots[s]->present) rc = STM_ENOENT;
+    else if (ds_damaged(idx, id))                  rc = STM_OK;
+    else                                           rc = ds_mark_damaged_locked(idx, s, why);
+    must_unlock(&idx->lock);
+    return rc;
+}
+
+void stm_dataset_index_seal_damaged(stm_dataset_index *idx) {
+    if (!idx) return;
+    must_lock(&idx->lock);
+    idx->damaged_sealed = true;
+    must_unlock(&idx->lock);
 }
 
 stm_status stm_dataset_destroy(stm_dataset_index *idx, uint64_t id) {
@@ -2329,14 +2359,19 @@ stm_status stm_dataset_index_reconcile_mark(stm_dataset_index *idx,
                                           ds_recon_cb, &relay);
     }
 
+    /* A tree whose walk meets damage cannot be marked whole, and a sweep
+     * would free its unmarked nodes for the next allocation to overwrite:
+     * the pass fails (no sweep). A DAMAGED dataset is walked like the rest
+     * (it may have been marked for a record, its nodes whole), and a tree
+     * that fails with damage here is marked DAMAGED -- damage outside the
+     * extent key range the mount's sweep reads (OPEN-BUGS (ck)) -- and the
+     * other trees are still walked, so one pass names every damaged one. */
+    stm_status damage = STM_OK;
     for (size_t i = 0; s == STM_OK && i < idx->slots_len; i++) {
         dataset_slot *slot = idx->slots[i];
         if (!slot->present) continue;
         if (dataset_triple_is_empty(slot->e.di_tree_root, slot->e.di_root_gen))
             continue;
-        /* Its nodes cannot be marked, and a sweep would free them as
-         * orphans for the next allocation to overwrite. */
-        if (ds_damaged(idx, slot->e.id)) { s = STM_ECORRUPT; break; }
         bool was_open = (slot->engine != NULL);
         s = dataset_engine_open_locked(idx, slot);
         if (s != STM_OK) break;
@@ -2345,8 +2380,18 @@ stm_status stm_dataset_index_reconcile_mark(stm_dataset_index *idx,
          * the dataset-lock-held -> snapshot-lock edge never arms here. */
         struct ds_recon_relay relay = { fn, ctx, STM_BOOTSTRAP_NODE_BLOCKS };
         s = stm_btree_engine_walk_paddrs(slot->engine, ds_recon_cb, &relay);
-        if (!was_open) dataset_engine_close_locked(slot);
+        if (!was_open || ds_damaged(idx, slot->e.id))
+            dataset_engine_close_locked(slot);
+        if (s != STM_OK && stm_dataset_status_is_damage(s)) {
+            if (!ds_damaged(idx, slot->e.id)) {
+                stm_status ms = ds_mark_damaged_locked(idx, i, s);
+                if (ms != STM_OK) { s = ms; break; }
+            }
+            if (damage == STM_OK) damage = s;
+            s = STM_OK;
+        }
     }
+    if (s == STM_OK) s = damage;
 
     must_unlock(&idx->lock);
     return s;

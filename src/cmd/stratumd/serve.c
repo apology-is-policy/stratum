@@ -1803,18 +1803,25 @@ static void say_damaged_datasets(const stm_stratumd_opts *opts, stm_fs *fs)
 {
     size_t n = stm_fs_damaged_count(fs);
     if (n == 0) return;
-    fprintf(stderr, "stratumd: %s: %zu dataset(s) failed their integrity check and are "
-                    "refused; the rest of the pool is served\n", opts->fs_path, n);
+    fprintf(stderr, "stratumd: %s: %zu dataset(s) did not read at mount and are refused; "
+                    "the rest of the pool is served\n", opts->fs_path, n);
     damaged_list l = { NULL, 0, 0 };
     if (stm_fs_dataset_iter(fs, collect_entry, &l) == STM_OK) {
         for (size_t i = 0; i < l.n; i++) {
-            if (!stm_fs_dataset_damaged(fs, l.e[i].id)) continue;
-            fprintf(stderr, "stratumd:   dataset %llu (%.*s) is damaged\n",
+            stm_status why = stm_fs_dataset_damaged_why(fs, l.e[i].id);
+            if (why == STM_OK) continue;
+            fprintf(stderr, "stratumd:   dataset %llu (%.*s): %s (rc=%d)\n",
                     (unsigned long long)l.e[i].id,
-                    (int)l.e[i].name_len, (const char *)l.e[i].name);
+                    (int)l.e[i].name_len, (const char *)l.e[i].name,
+                    why == STM_EIO ? "the device failed a read of its tree"
+                                   : "a node of its tree failed its integrity check",
+                    (int)why);
         }
     }
     free(l.e);
+    fprintf(stderr, "stratumd: while a dataset is damaged no mount sweeps crash-orphaned "
+                    "metadata, and snapshot deletes leak their metadata nodes; to recover it "
+                    "by other means, mount read-only first\n");
 }
 
 /* A mount that stops rather than roll back past a commit it cannot read, or

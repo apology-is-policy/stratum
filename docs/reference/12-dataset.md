@@ -351,25 +351,40 @@ dataset out of the cross-record checks, and goes on. Any other failure,
 and a cross-record contradiction between trees that walked whole,
 still refuses the pool.
 
-The index keeps the damaged ids in a set written only while sync open
-owns the index, fixed for the index's life after, so
-`stm_dataset_index_damaged` / `_damaged_count` take no lock (the open
-hands the sync over after the last write). Marking closes the slot's
+The index keeps the damaged ids, each with the status its walk met, in
+a set written only while sync open owns the index; sync open seals it
+(`stm_dataset_index_seal_damaged`, a later mark answers `STM_EBUSY`)
+before it hands the sync out, so `stm_dataset_index_damaged` /
+`_damaged_why` / `_damaged_count` take no lock. Marking closes the slot's
 engine, so the commit cascade (which visits open engines only) has
 nothing of it to commit. Then:
 
 - every engine get (`stm_dataset_index_get_engine`, `_pinned`) refuses
-  it `STM_ECORRUPT` without opening, so no path reads or writes its tree;
+  it `STM_ECORRUPT` without opening, so no path reads or writes its live
+  tree through its slot (snapshot paths open their own throwaway engines
+  on the nodes it shares: a send at a snapshot, the `_at` reads; a clone
+  walks its snapshot's whole tree first and refuses one that does not
+  read);
 - every extent-index walk (`ex_global_walk_locked`: the paddr-freshness
   and cohabit checks on every write and reflink, `lookup_by_paddr` for
   scrub, count, verify) leaves it out. The checks lose nothing the
   allocator does not hold: its blocks stay allocated, so no write is
   handed one;
-- the bootstrap reconcile (`stm_dataset_index_reconcile_mark`) stops at
-  it with `STM_ECORRUPT`: its nodes cannot be marked, and a sweep would
-  free them for the next allocation to overwrite. The mount then sweeps
-  nothing; over a bitmap open could not confirm, a read-write mount
-  fails (a read-only mount, which runs no reconcile, serves the rest);
+- the bootstrap reconcile (`stm_dataset_index_reconcile_mark`) walks
+  every tree's every node; a tree that fails with damage cannot be marked
+  whole, and a sweep would free its unmarked nodes for the next allocation
+  to overwrite, so the pass fails and sweeps nothing. It marks that
+  dataset DAMAGED (damage outside the extent key range the sweep above
+  reads, OPEN-BUGS (ck)) and walks the rest, so one pass names every
+  damaged tree. A dataset marked for a record that does not decode, its
+  nodes whole, walks and lets the sweep run. Over a bitmap open could not
+  confirm, a read-write mount whose pass fails fails (a read-only mount,
+  which runs no reconcile, serves the rest);
+- while a tree does not walk whole, no mount completes the pass: crash
+  orphans are not swept, and every snapshot delete or rollback lets go of
+  its node-list frees for a later good mount (snapshot.h
+  `boot_lists_unverified`): metadata leaks until the damaged dataset is
+  gone;
 - `stm_dataset_destroy` and `stm_dataset_index_set_engine_root` refuse
   it `STM_ECORRUPT`: its tree cannot be walked to free, so its space
   stays allocated (OPEN-BUGS (cj): destroy-with-leak, vote pending).
@@ -380,8 +395,9 @@ open raises the extent index's `current_txg` to the pool's
 `current_gen` after the load. The fs refuses every op on the dataset
 (`FS_GUARD_DATASET_SERVES`, fs.h's DAMAGED paragraph); fs admission
 reads no debt for it (the engine get refuses, so its entry carries the
-error and claims on it refuse). Damage outside the extent key range is
-not found at mount (OPEN-BUGS (ck)).
+error and claims on it refuse). A read-only mount runs no reconcile, so
+damage outside the extent key range stays unmarked there; its ops meet
+it one by one.
 
 ## On-disk encoding (v22)
 
