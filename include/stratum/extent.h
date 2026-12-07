@@ -343,7 +343,9 @@ stm_status stm_extent_index_advance_txg(stm_extent_index *idx,
  *     within-replica-set distinctness).
  *   - write_gen > current_txg (STM_EINVAL — extent.tla::BirthTxgBound).
  *   - any paddrs[i] already used by a live extent's replica set
- *     (STM_EEXIST — extent.tla::LiveReplicasDisjoint).
+ *     (STM_EEXIST — extent.tla::LiveReplicasDisjoint), checked only in
+ *     STRATUM_BUILD_TESTING_HOOKS builds and only against trees that
+ *     read: a production build trusts the allocator for it.
  *   - any existing live extent of (ds, ino) overlaps [off, off+len)
  *     (STM_EEXIST — extent.tla::NoOverlapWithinIno).
  *   - off + len overflows uint64 (STM_EOVERFLOW).
@@ -622,7 +624,10 @@ stm_status stm_extent_delete_file(stm_extent_index *idx,
  *   - SharedReplicasAreCohabit violation: any paddr in the new replica
  *     set already lives in another extent record whose (replicas, gen,
  *     key_id, origin_*) tuple differs (STM_EEXIST). Catches the
- *     "partial-overlap" and "different-origin" buggy patterns.
+ *     "partial-overlap" and "different-origin" buggy patterns. Checked
+ *     only in STRATUM_BUILD_TESTING_HOOKS builds, against trees that
+ *     read; the sync layer's reflink copies its source record, so a
+ *     production build holds it by construction.
  *
  * Models extent.tla::Reflink. Caller-provided origin lets the sync
  * layer pass the SRC's origin (inherited) rather than the dst's
@@ -1283,10 +1288,12 @@ stm_status stm_extent_count_for_ino_upto(const stm_extent_index *idx,
 /* EXTENT subspace. Bounded by N_datasets × extents-per-dataset; acceptable */
 /* at small-N and infrequent (scrub β / count). An in-RAM paddr→extent      */
 /* index would lift the scrub cost; deferred until perf data justifies it.  */
-/* The frequent-write paddr-uniqueness check (`stm_extent_write` /           */
-/* `_overwrite` / `_reflink`) ALSO needs the cross-pool scan; this is the    */
-/* known degradation from the in-RAM records[] era and is the load-bearing  */
-/* correctness gate for extent.tla::PaddrFreshness (LiveReplicasDisjoint).  */
+/* The writes (`stm_extent_write` / `_overwrite_pieces` / `_reflink`) scan  */
+/* the pool only in STRATUM_BUILD_TESTING_HOOKS builds, as an oracle that    */
+/* passes over a tree that does not read. A production write trusts the     */
+/* allocator for LiveReplicasDisjoint and cohabit (the argument is at       */
+/* ex_oracle_pass_damage in extent_index.c); the mount sweep checks both    */
+/* on every build.                                                          */
 /* ========================================================================= */
 
 /*
@@ -1324,8 +1331,20 @@ stm_status stm_extent_index_attach_dataset_index(stm_extent_index *idx,
  *   - Length / origin / off+len-overflow per-record invariants from
  *     ex_decode_value.
  *
- * Returns STM_OK on a clean sweep; STM_ECORRUPT on any invariant
- * violation; STM_EINVAL pre-attach.
+ * A dataset whose own walk fails with damage (a node that does not
+ * read or check: STM_ECORRUPT, STM_EBADTAG, STM_EIO; a record that does
+ * not decode) is marked DAMAGED (stm_dataset_index_mark_damaged) and
+ * the sweep goes on without it: its records leave the cross-pool
+ * checks, and the pool mounts without the dataset (OPEN-BUGS (ca)). The
+ * txg floor needs none of its records: the sync raises current_txg to
+ * the pool's current_gen after the load. Every later walk of the index
+ * leaves a damaged dataset out.
+ *
+ * Returns STM_OK on a clean sweep (damaged datasets included);
+ * STM_ECORRUPT when records of trees that walked whole break a
+ * cross-pool invariant (neither tree can be blamed, so the pool is
+ * refused); a mark's own failure (STM_ENOMEM, STM_EBUSY); any other
+ * walk status; STM_EINVAL pre-attach.
  */
 STM_MUST_USE
 stm_status stm_extent_index_mount_validate(stm_extent_index *idx);

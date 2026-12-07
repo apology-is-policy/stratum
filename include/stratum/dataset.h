@@ -262,6 +262,7 @@ stm_status stm_dataset_create_child(stm_dataset_index *idx,
  *   - id is not PRESENT (STM_ENOENT).
  *   - id has any PRESENT children (STM_EBUSY — caller must destroy
  *     children first).
+ *   - id is DAMAGED (STM_ECORRUPT: its tree cannot be walked to free).
  *
  * The slot is marked ABSENT; the id is NOT recycled
  * (next_dataset_id only grows). Models dataset.tla::Destroy.
@@ -760,6 +761,7 @@ uint64_t stm_dataset_index_property_mutation_gen(
  *   - NULL idx OR NULL out_engine (STM_EINVAL).
  *   - dataset_id == 0 (STM_EINVAL — root sentinel).
  *   - Dataset not PRESENT (STM_ENOENT — destroyed or never created).
+ *   - Dataset DAMAGED (STM_ECORRUPT; see stm_dataset_index_mark_damaged).
  *   - storage / crypt ctx not bound (STM_EINVAL).
  *   - Engine create / open failure: device / decrypt / corrupt errors
  *     propagate verbatim.
@@ -790,6 +792,39 @@ stm_status stm_dataset_index_get_engine_pinned(stm_dataset_index *idx,
                                                   stm_ebr_thread *ebr,
                                                   uint64_t dataset_id,
                                                   stm_btree_engine **out_engine);
+
+/*
+ * A DAMAGED dataset (OPEN-BUGS (ca)): its live tree failed its check at
+ * mount (stm_extent_index_mount_validate, or the bootstrap reconcile's
+ * walk of the whole tree), so the pool mounted without it. Every engine
+ * get for it refuses STM_ECORRUPT without opening; a reconcile whose walk
+ * of its tree fails sweeps nothing (its nodes cannot all be marked); and
+ * stm_dataset_destroy and
+ * stm_dataset_index_set_engine_root refuse it STM_ECORRUPT (its tree
+ * cannot be walked to free). Nothing is written to disk: each mount
+ * finds the damage again.
+ *
+ * stm_dataset_index_mark_damaged adds `id` (PRESENT; STM_ENOENT if not,
+ * STM_EINVAL for id 0, STM_EBUSY if its engine is pinned or the set is
+ * sealed, STM_ENOMEM) with `why`, the status its walk answered, and
+ * closes its engine; marking it again is STM_OK. The bootstrap reconcile
+ * marks a tree whose walk fails with damage the same way. Sync open
+ * seals the set (stm_dataset_index_seal_damaged) before it hands the
+ * sync out, so the set is fixed for the index's life after and
+ * stm_dataset_index_damaged / _damaged_why / _damaged_count take no lock.
+ * stm_dataset_status_is_damage names the statuses that read as damage
+ * on disk rather than a fault of the walk: STM_ECORRUPT, STM_EBADTAG,
+ * STM_EIO.
+ */
+STM_MUST_USE
+stm_status stm_dataset_index_mark_damaged(stm_dataset_index *idx,
+                                          uint64_t id, stm_status why);
+void       stm_dataset_index_seal_damaged(stm_dataset_index *idx);
+bool       stm_dataset_index_damaged(const stm_dataset_index *idx, uint64_t id);
+stm_status stm_dataset_index_damaged_why(const stm_dataset_index *idx,
+                                         uint64_t id);
+size_t     stm_dataset_index_damaged_count(const stm_dataset_index *idx);
+bool       stm_dataset_status_is_damage(stm_status st);
 
 /*
  * Close the per-dataset engine for `dataset_id`, if open. The slot's

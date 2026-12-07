@@ -1778,6 +1778,66 @@ static void say_why_mount_failed(const stm_stratumd_opts *opts, stm_status rc)
                     "or it is damaged\n", opts->fs_path);
 }
 
+typedef struct {
+    stm_dataset_entry *e;
+    size_t             n, cap;
+} damaged_list;
+
+static bool collect_entry(const stm_dataset_entry *entry, void *ctx)
+{
+    damaged_list *l = ctx;
+    if (l->n == l->cap) {
+        size_t nc = l->cap ? l->cap * 2u : 16u;
+        stm_dataset_entry *ne = realloc(l->e, nc * sizeof *ne);
+        if (!ne) return false;
+        l->e = ne;
+        l->cap = nc;
+    }
+    l->e[l->n++] = *entry;
+    return true;
+}
+
+/* (ca): the pool mounted without each dataset whose tree failed its check;
+ * the operator hears which, since every op on them now refuses. */
+static void say_damaged_datasets(const stm_stratumd_opts *opts, stm_fs *fs)
+{
+    size_t n = stm_fs_damaged_count(fs);
+    if (n == 0) return;
+    fprintf(stderr, "stratumd: %s: %zu dataset(s) did not read at mount and are refused; "
+                    "the rest of the pool is served\n", opts->fs_path, n);
+    damaged_list l = { NULL, 0, 0 };
+    if (stm_fs_dataset_iter(fs, collect_entry, &l) == STM_OK) {
+        for (size_t i = 0; i < l.n; i++) {
+            stm_status why = stm_fs_dataset_damaged_why(fs, l.e[i].id);
+            if (why == STM_OK) continue;
+            fprintf(stderr, "stratumd:   dataset %llu (%.*s): %s (rc=%d)\n",
+                    (unsigned long long)l.e[i].id,
+                    (int)l.e[i].name_len, (const char *)l.e[i].name,
+                    why == STM_EIO ? "the device failed a read of its tree"
+                                   : "its tree failed its integrity check",
+                    (int)why);
+        }
+    }
+    free(l.e);
+    fprintf(stderr, "stratumd: to recover a damaged dataset by other means, mount "
+                    "read-only first\n");
+}
+
+/* A bootstrap reconcile that did not complete swept nothing: whatever
+ * stopped it (a damaged tree, a node only a snapshot holds, memory), the
+ * metadata it would have reclaimed stays allocated until a mount
+ * completes it. */
+static void say_reconcile(const stm_stratumd_opts *opts, stm_fs *fs)
+{
+    stm_status rc = stm_fs_reconcile_status(fs);
+    if (rc == STM_OK || rc == STM_EROFS) return;
+    fprintf(stderr, "stratumd: %s: the metadata reconcile did not complete (rc=%d); "
+                    "until a mount completes it, crash orphans, the metadata nodes each "
+                    "mount's last commit freed, and the node frees of every snapshot "
+                    "delete and rollback stay allocated\n",
+            opts->fs_path, (int)rc);
+}
+
 /* A mount that stops rather than roll back past a commit it cannot read, or
  * past a newer build's, or that finds only an older build's pool, or a
  * device smaller than the pool recorded, or an uberblock whose recorded
@@ -1923,6 +1983,8 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
         }
         return rc;
     }
+    say_damaged_datasets(opts, fs);
+    say_reconcile(opts, fs);
 
     int      backlog = opts->backlog > 0 ? opts->backlog
                                           : STM_STRATUMD_DEFAULT_BACKLOG;

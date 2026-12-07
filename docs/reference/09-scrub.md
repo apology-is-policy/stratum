@@ -495,7 +495,11 @@ All green on default + ASan + TSan.
       all three cb outcomes. 19 states / depth 8, clean.
 - [x] **P7-5 production scrub cb**: `stm_sync_scrub_install_production_cb`
       installs an AEAD-decrypt-based cb on a scrub handle. cb logic:
-      (a) `stm_extent_lookup_by_paddr` — match on extent base; (b) on
+      (a) `stm_extent_lookup_by_paddr` — match on extent base (a
+      DAMAGED dataset's records are not walked, OPEN-BUGS (ca), so its
+      blocks resolve to no extent and count OK, as a dataset whose keys
+      are not loaded does: scrub cannot verify them, and the damage is
+      reported by the mount and /ctl/ instead); (b) on
       hit, `stm_pool_device_bdev` + `stm_bdev_read` of the
       ciphertext+tag at the extent's paddr+rec.len+tag_len; (c)
       `stm_extent_decrypt` with the same nonce/AD as the write path

@@ -444,7 +444,8 @@ cover = [a_off, a_end)   (block-aligned, fully contains all stuck-out extents)
 Each fails on its named pre-fix bug, except the ones that witness a guard
 already in place (they were green before their chunk), which a sabotage of
 that guard turns red. `test_fs` holds 294 tests and
-`test_fs_write_path` 39; the full ctest suite is 95 binaries.
+`test_fs_write_path` 39; the full ctest suite is 96 binaries
+(`test_fs_damage`, OPEN-BUGS (ca), added).
 
 ## Error paths
 

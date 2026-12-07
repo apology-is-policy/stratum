@@ -473,6 +473,7 @@ struct stm_fs {
     void *rollback_data_freed_hook_arg;
     stm_fs_rollback_swap_hook rollback_swap_hook;
     void *rollback_swap_hook_arg;
+    stm_status rollback_swap_fail_next;
     stm_fs_write_guard_hook write_guard_hook;
     void *write_guard_hook_arg;
     stm_fs_write_admitted_hook write_admitted_hook;
@@ -1259,7 +1260,15 @@ static void fs_claim_remeasure(stm_fs *fs);
         return STM_EWEDGED;                                                \
 } while (0)
 
-/* A LOCKED dataset -- its CURRENT key sealed by its user and installed by
+/* A DAMAGED dataset -- its live tree failed its check at mount (OPEN-BUGS
+ * (ca)) -- is refused whole with STM_ECORRUPT, as ZFS fails the mount of a
+ * dataset whose objset does not read and serves the rest of the pool: its
+ * records were not validated, and a buffered write into it would fail at
+ * the commit's drain. Fixed for the mount; lock-free. To an op on its
+ * files, a dataset both LOCKED and DAMAGED answers STM_ELOCKED, as the 9P
+ * attach does; the dataset ops below (FS_REFUSE_DAMAGED) answer
+ * STM_ECORRUPT, and stm_fs_dataset_damaged tells anyone.
+ * A LOCKED dataset -- its CURRENT key sealed by its user and installed by
  * no session -- is refused whole, as ZFS refuses a dataset whose key is
  * not loaded: its names, small files, xattrs and symlinks sit in records
  * the pool's own key opens, so only this refusal keeps them from a caller
@@ -1267,9 +1276,19 @@ static void fs_claim_remeasure(stm_fs *fs);
  * the caller holds none. A race with an evict orders the op before the
  * evict; the dirty-buffer insert asks again under fs->global, which the
  * evict's drain excludes. */
-#define FS_GUARD_UNLOCKED_DATASET(fs, ds) do {                             \
+/* A dataset op that would read or write a DAMAGED dataset's tree (a
+ * snapshot, a rollback, a migrate) refuses it whole, before any lock or
+ * mutation: the set is fixed for the mount. */
+#define FS_REFUSE_DAMAGED(fs, ds) do {                                     \
+    if (stm_sync_dataset_damaged((fs)->sync, (ds)))                        \
+        return STM_ECORRUPT;                                               \
+} while (0)
+
+#define FS_GUARD_DATASET_SERVES(fs, ds) do {                               \
     if (stm_sync_dataset_locked((fs)->sync, (ds)))                         \
         return STM_ELOCKED;                                                \
+    if (stm_sync_dataset_damaged((fs)->sync, (ds)))                        \
+        return STM_ECORRUPT;                                               \
 } while (0)
 
 /* CF-4 C: wedge the fs while ALREADY holding fs->global (SH or EX). The
@@ -5124,6 +5143,7 @@ static stm_status fs_buffer_insert_locked(stm_fs *fs, uint64_t ds,
 #endif
     fs_buffer_insert_gap(fs, ds, ino);
     if (stm_sync_dataset_locked(fs->sync, ds)) return STM_ELOCKED;
+    if (stm_sync_dataset_damaged(fs->sync, ds)) return STM_ECORRUPT;
     fs_buf_admit ba = { .fs = fs, .paid = paid };
     stm_status s = stm_dirty_buffer_insert_held(fs->dirty_buffer, ds, ino,
                                                 off, len, data,
@@ -5794,7 +5814,7 @@ static stm_status fs_write(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
 {
     *out_written = 0;
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (fs->write_admitted_hook)
         fs->write_admitted_hook(dataset_id, ino, fs->write_admitted_hook_arg);
@@ -5912,7 +5932,7 @@ static stm_status fs_read(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
      * R57 P3-5 / R58 P3-1 uniform out-param contract. */
     if (out_read) *out_read = 0;
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
 
     /* 9.8-LF-3 port (split-branch):
      *   - synth-ino reads stay on fs->global SH (throwaway-engine
@@ -6246,7 +6266,7 @@ static stm_status fs_lookup(stm_fs *fs, uint64_t dataset_id,
                             struct stm_inode_value *out_child_iv)
 {
     if (!fs || !out_child_ino) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || parent_ino == 0u) return STM_EINVAL;
     stm_status nv = fs_validate_dirent_name(name, name_len);
     if (nv != STM_OK) return nv;
@@ -6593,6 +6613,11 @@ void stm_fs_set_rollback_swap_hook_for_test(stm_fs *fs,
 {
     fs->rollback_swap_hook = fn;
     fs->rollback_swap_hook_arg = arg;
+}
+
+void stm_fs_fail_next_rollback_swap_for_test(stm_fs *fs, stm_status fail)
+{
+    fs->rollback_swap_fail_next = fail;
 }
 
 void stm_fs_set_write_guard_hook_for_test(stm_fs *fs,
@@ -7163,7 +7188,7 @@ static stm_status fs_create_file(stm_fs *fs, uint64_t dataset_id,
                                  struct stm_inode_value *out_child_iv)
 {
     if (!fs || !out_child_ino) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || parent_ino == 0u) return STM_EINVAL;
     if (fs_ino_is_synth(parent_ino)) return STM_EROFS;  /* 9.7-impl-5 */
     stm_status nv = fs_validate_dirent_name(name, name_len);
@@ -7198,6 +7223,7 @@ stm_status stm_fs_init_dataset_root(stm_fs *fs, uint64_t dataset_id,
     /* Uniform out-param contract: zero-init BEFORE arg validation. */
     if (out_root_ino) *out_root_ino = 0;
     if (!fs || !out_root_ino) return STM_EINVAL;
+    FS_REFUSE_DAMAGED(fs, dataset_id);
     if (dataset_id == 0u) return STM_EINVAL;
     uint32_t effective_mode = (mode & 07777u) | (uint32_t)S_IFDIR;
 
@@ -7267,7 +7293,7 @@ stm_status stm_fs_create_anon(stm_fs *fs, uint64_t dataset_id,
     /* Uniform out-param contract: zero-init BEFORE arg validation. */
     if (out_child_ino) *out_child_ino = 0;
     if (!fs || !out_child_ino) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u) return STM_EINVAL;
     /* Same mode-bits contract as stm_fs_create_file. */
     uint32_t mtype = mode & (uint32_t)S_IFMT;
@@ -7373,7 +7399,7 @@ stm_status stm_fs_linkat_anon(stm_fs *fs, uint64_t dataset_id,
                                   const uint8_t *name, uint8_t name_len)
 {
     if (!fs || !name) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || ino == 0u || parent_ino == 0u) return STM_EINVAL;
     /* 9.7-impl-5: refuse if either target is a snap-view inode. */
     if (fs_ino_is_synth(ino) || fs_ino_is_synth(parent_ino)) return STM_EROFS;
@@ -7508,6 +7534,7 @@ stm_status stm_fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
                                   uint64_t ino)
 {
     if (!fs) return STM_EINVAL;
+    FS_REFUSE_DAMAGED(fs, dataset_id);
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
     if (fs_ino_is_synth(ino)) return STM_EROFS;        /* 9.7-impl-5 */
 
@@ -7591,7 +7618,7 @@ static stm_status fs_mkdir(stm_fs *fs, uint64_t dataset_id,
                            struct stm_inode_value *out_child_iv)
 {
     if (!fs || !out_child_ino) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || parent_ino == 0u) return STM_EINVAL;
     if (fs_ino_is_synth(parent_ino)) return STM_EROFS;  /* 9.7-impl-5 */
     stm_status nv = fs_validate_dirent_name(name, name_len);
@@ -8170,7 +8197,7 @@ static stm_status fs_unlink(stm_fs *fs, uint64_t dataset_id,
                             const uint8_t *name, uint8_t name_len)
 {
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || parent_ino == 0u) return STM_EINVAL;
     if (fs_ino_is_synth(parent_ino)) return STM_EROFS;  /* 9.7-impl-5 */
     stm_status nv = fs_validate_dirent_name(name, name_len);
@@ -8185,7 +8212,7 @@ static stm_status fs_rmdir(stm_fs *fs, uint64_t dataset_id,
                            const uint8_t *name, uint8_t name_len)
 {
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (fs_ino_is_synth(parent_ino)) return STM_EROFS;  /* 9.7-impl-5 */
     if (dataset_id == 0u || parent_ino == 0u) return STM_EINVAL;
     stm_status nv = fs_validate_dirent_name(name, name_len);
@@ -8203,7 +8230,7 @@ stm_status stm_fs_stat(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                           struct stm_inode_value *out_value)
 {
     if (!fs || !out_value) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
 
     /* 9.8-LF-3: wait-free read path. Atomic wedge check + EBR pin
@@ -8303,7 +8330,7 @@ static stm_status fs_chmod(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                            const uint64_t *gen, uint32_t mode)
 {
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
 
     /* 9.7-impl-5: snap-view inodes are read-only. */
@@ -8360,7 +8387,7 @@ static stm_status fs_chown(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                            const uint64_t *gen, uint32_t uid, uint32_t gid)
 {
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
     if (fs_ino_is_synth(ino)) return STM_EROFS;        /* 9.7-impl-5 */
 
@@ -8414,7 +8441,7 @@ static stm_status fs_utimens(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
 {
     if (fs_ino_is_synth(ino)) return STM_EROFS;        /* 9.7-impl-5 */
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
     /* R81 P3-6: ctime_nsec arg is now ignored (P8-POSIX-7a auto-stamps
      * ctime to "now"); skip its validation so weird values don't
@@ -8483,7 +8510,7 @@ stm_status stm_fs_link(stm_fs *fs, uint64_t dataset_id,
                           const uint8_t *dst_name, uint8_t dst_name_len)
 {
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || src_parent_ino == 0u || dst_parent_ino == 0u)
         return STM_EINVAL;
     /* 9.7-impl-5: any synth ino in src/dst → EROFS. */
@@ -8743,7 +8770,7 @@ static stm_status fs_link_by_ino(stm_fs *fs, uint64_t dataset_id,
                                  const uint8_t *dst_name, uint8_t dst_name_len)
 {
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || src_ino == 0u || dst_parent_ino == 0u)
         return STM_EINVAL;
     /* 9.7-impl-5: any synth ino → EROFS. */
@@ -8910,7 +8937,7 @@ static stm_status fs_symlink(stm_fs *fs, uint64_t dataset_id,
     if (out_child_ino) *out_child_ino = 0;
 
     if (!fs || !out_child_ino) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || parent_ino == 0u) return STM_EINVAL;
     if (fs_ino_is_synth(parent_ino)) return STM_EROFS;  /* 9.7-impl-5 */
     stm_status nv = fs_validate_dirent_name(name, name_len);
@@ -9066,7 +9093,7 @@ static stm_status fs_readlink(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     if (out_len) *out_len = 0;
 
     if (!fs || !target_buf || !out_len) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
     if (target_max == 0u) return STM_EINVAL;
 
@@ -9209,7 +9236,7 @@ static stm_status fs_truncate(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                               const uint64_t *gen, uint64_t new_size)
 {
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
     if (fs_ino_is_synth(ino)) return STM_EROFS;        /* 9.7-impl-5 */
     if (new_size > STM_FS_FILE_MAX) return STM_EOVERFLOW;
@@ -9430,7 +9457,7 @@ stm_status stm_fs_add_seals(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                                 uint32_t seals)
 {
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
     if (fs_ino_is_synth(ino)) return STM_EROFS;        /* 9.7-impl-5 */
     /* Reject any out-of-mask bit so future format extensions can rely
@@ -9496,7 +9523,7 @@ stm_status stm_fs_get_seals(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
      * defined value (0). */
     if (out_seals) *out_seals = 0;
     if (!fs || !out_seals) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
     /* 9.7-impl-5 R166 P2-1: seal reads on snap-view not surfaced at
      * v1.0 — explicit STM_ENOTSUPPORTED. */
@@ -9546,7 +9573,7 @@ stm_status stm_fs_name_to_handle(stm_fs *fs, uint64_t dataset_id,
     /* Uniform out-param contract — zero-init BEFORE arg validation. */
     if (out_handle) memset(out_handle, 0, sizeof *out_handle);
     if (!fs || !name || !out_handle) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || parent_ino == 0u) return STM_EINVAL;
     /* 9.7-impl-5 R166 P2-3: refuse synth parent up-front for clarity.
      * The downstream `fs_load_parent_dir` against the live iidx
@@ -9711,7 +9738,7 @@ stm_status stm_fs_open_by_handle(stm_fs *fs,
      * post-mount (set in fs_new + never reassigned), so pool_uuid can
      * be read outside any rwlock. */
     FS_GUARD_READ_LOCKLESS(fs);
-    FS_GUARD_UNLOCKED_DATASET(fs, ds);
+    FS_GUARD_DATASET_SERVES(fs, ds);
 
     /* R83 P2-1: cross-pool isolation. */
     {
@@ -9972,7 +9999,7 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
                             uint32_t flags)
 {
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || src_parent_ino == 0u || dst_parent_ino == 0u) {
         return STM_EINVAL;
     }
@@ -10695,7 +10722,7 @@ static stm_status fs_readdir(stm_fs *fs, uint64_t dataset_id,
     if (out_returned) *out_returned = 0;
 
     if (!fs || !cursor || !out_entries || !out_returned) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || dir_ino == 0u || parent_ino == 0u) return STM_EINVAL;
     if (max_entries == 0u) return STM_EINVAL;
     /* Reject unknown flag bits (forward-compat guard). */
@@ -11080,7 +11107,7 @@ static stm_status fs_setxattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     if (out_replaced) *out_replaced = false;
 
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (!name) return STM_EINVAL;
     if (fs_ino_is_synth(ino)) return STM_EROFS;        /* 9.7-impl-5 */
     if (value_len > 0u && !value) return STM_EINVAL;
@@ -11181,7 +11208,7 @@ static stm_status fs_getxattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     if (out_size) *out_size = 0;
 
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (!name || !out_size) return STM_EINVAL;
     if (value_max > 0u && !value_buf) return STM_EINVAL;
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
@@ -11278,7 +11305,7 @@ static stm_status fs_listxattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     if (out_total_len) *out_total_len = 0;
 
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (!out_total_len) return STM_EINVAL;
     if (buf_max > 0u && !name_buf) return STM_EINVAL;
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
@@ -11514,7 +11541,7 @@ static stm_status fs_listxattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
 stm_status stm_fs_removexattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                                  const uint8_t *name, uint8_t name_len) {
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (!name) return STM_EINVAL;
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
     if (fs_ino_is_synth(ino)) return STM_EROFS;        /* 9.7-impl-5 */
@@ -11748,8 +11775,8 @@ static stm_status fs_reflink(stm_fs *fs,
                              const uint64_t *dst_gen)
 {
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, src_dataset_id);
-    FS_GUARD_UNLOCKED_DATASET(fs, dst_dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, src_dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dst_dataset_id);
     if (src_dataset_id == 0u || src_ino == 0u) return STM_EINVAL;
     if (dst_dataset_id == 0u || dst_ino == 0u) return STM_EINVAL;
     /* 9.7-impl-5: any synth ino → EROFS (dst write OR src read deferred). */
@@ -11852,8 +11879,8 @@ stm_status stm_fs_copy_file_range(stm_fs *fs,
     /* Uniform out-param contract. */
     if (out_copied) *out_copied = 0;
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, src_dataset_id);
-    FS_GUARD_UNLOCKED_DATASET(fs, dst_dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, src_dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dst_dataset_id);
     if (src_dataset_id == 0u || src_ino == 0u) return STM_EINVAL;
     if (dst_dataset_id == 0u || dst_ino == 0u) return STM_EINVAL;
     /* 9.7-impl-5: any synth ino → EROFS. */
@@ -12028,6 +12055,7 @@ stm_status stm_fs_migrate_to_cold(stm_fs *fs,
                                      uint64_t dataset_id, uint64_t ino)
 {
     if (!fs) return STM_EINVAL;
+    FS_REFUSE_DAMAGED(fs, dataset_id);
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
     if (fs_ino_is_synth(ino)) return STM_EROFS;        /* 9.7-impl-5 */
 
@@ -12114,6 +12142,7 @@ stm_status stm_fs_migrate_policy_step(stm_fs *fs,
     if (out_stats) *out_stats = (stm_fs_migrate_policy_stats){0};
     if (!fs || !params)         return STM_EINVAL;
     if (dataset_id == 0u)       return STM_EINVAL;
+    FS_REFUSE_DAMAGED(fs, dataset_id);
     /* R58 P3-7: reject non-zero `_reserved0` so the field stays
      * exclusively owned by future-version semantics. A caller passing
      * uninitialized stack memory could otherwise pre-commit to
@@ -12324,6 +12353,14 @@ stm_status stm_fs_migrate_policy_pass_all(
             stats->last_err_dataset_id = ds;
             stats->last_err_ino        = per_stats.last_err_ino;
         }
+        /* A step refused whole (a DAMAGED dataset: STM_ECORRUPT) names no
+         * file of its own; the pass still says which dataset. */
+        if (rc != STM_OK && per_stats.last_err == STM_OK
+            && stats->last_err == STM_OK) {
+            stats->last_err            = rc;
+            stats->last_err_dataset_id = ds;
+            stats->last_err_ino        = 0;
+        }
 
         /* Hard errors abort. R59 P2-1: unconditionally override the
          * last_err slot — the hard error IS the proximate cause of
@@ -12430,6 +12467,7 @@ stm_status stm_fs_promote_to_hot(stm_fs *fs,
                                     uint64_t ino)
 {
     if (!fs)                  return STM_EINVAL;
+    FS_REFUSE_DAMAGED(fs, dataset_id);
     if (dataset_id == 0u)     return STM_EINVAL;
     if (ino == 0u)            return STM_EINVAL;
     if (fs_ino_is_synth(ino)) return STM_EROFS;        /* 9.7-impl-5 */
@@ -12637,6 +12675,7 @@ stm_status stm_fs_promote_sealed_cold(stm_fs *fs, uint64_t dataset_id,
 {
     if (out_stats) *out_stats = (stm_fs_promote_policy_stats){0};
     if (!fs || dataset_id == 0u || max_bytes == 0u) return STM_EINVAL;
+    FS_REFUSE_DAMAGED(fs, dataset_id);
     stm_fs_promote_policy_stats local = {0};
     stm_fs_promote_policy_stats *st = out_stats ? out_stats : &local;
 
@@ -12739,6 +12778,7 @@ stm_status stm_fs_promote_policy_step(stm_fs *fs,
     if (out_stats) *out_stats = (stm_fs_promote_policy_stats){0};
     if (!fs || !params)              return STM_EINVAL;
     if (dataset_id == 0u)            return STM_EINVAL;
+    FS_REFUSE_DAMAGED(fs, dataset_id);
     if (params->_reserved0 != 0u)    return STM_EINVAL;
     if (params->_reserved1 != 0u)    return STM_EINVAL;
 
@@ -12884,6 +12924,14 @@ stm_status stm_fs_promote_policy_pass_all(
             stats->last_err            = per_stats.last_err;
             stats->last_err_dataset_id = ds;
             stats->last_err_ino        = per_stats.last_err_ino;
+        }
+        /* A step refused whole (a DAMAGED dataset: STM_ECORRUPT) names no
+         * file of its own; the pass still says which dataset. */
+        if (rc != STM_OK && per_stats.last_err == STM_OK
+            && stats->last_err == STM_OK) {
+            stats->last_err            = rc;
+            stats->last_err_dataset_id = ds;
+            stats->last_err_ino        = 0;
         }
 
         if (rc == STM_EWEDGED || rc == STM_EROFS || rc == STM_ENOMEM) {
@@ -13280,7 +13328,14 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
         if (janus) stm_janus_client_disconnect(janus);
         return s;
     }
-
+    /* A snapshot of a DAMAGED dataset shares its nodes with the tree that
+     * failed at mount, and a clone of it is never checked (OPEN-BUGS (ca)). */
+    if (stm_sync_dataset_damaged(fs->sync, origin.dataset_id)) {
+        stm_rwlock_unlock(&fs->global);
+        stm_hybrid_keys_wipe(&wk);
+        if (janus) stm_janus_client_disconnect(janus);
+        return STM_ECORRUPT;
+    }
     /* The clone's own writes go under the key provisioned below, which
      * the pool's wk or janus wraps. An origin whose key its user seals
      * (corvus) would have that user's new data in the clone leave the
@@ -13299,6 +13354,17 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
         s = stm_sync_dataset_key_user_sealed(fs->sync, parent_id,
                                              &parent_sealed);
     if (s == STM_OK && parent_sealed) s = STM_ENOTSUPPORTED;
+    /* The clone makes the snapshot's tree live, and nothing checks a
+     * snapshot's tree at mount: walk it now, as a rollback does, so a node
+     * only it holds that does not read refuses the clone before anything is
+     * minted, instead of failing every commit after (review (ca) R1 P1-1).
+     * After the cheap refusals: the walk holds fs->global EX and the
+     * dataset index's lock for the whole tree. */
+    if (s == STM_OK)
+        s = stm_dataset_index_verify_engine_at(didx, origin.dataset_id,
+                                               origin.tree_root_paddr,
+                                               origin.root_gen,
+                                               origin.root_csum, NULL);
     if (s == STM_OK) s = fs_admit_store_ex(fs, 1u, 1u);
     if (s != STM_OK) {
         stm_rwlock_unlock(&fs->global);
@@ -13607,6 +13673,7 @@ stm_status stm_fs_create_snapshot(stm_fs *fs, uint64_t dataset_id,
 {
     if (out_id) *out_id = 0;
     if (!fs || !name || !out_id) return STM_EINVAL;
+    FS_REFUSE_DAMAGED(fs, dataset_id);
     if (dataset_id == 0) return STM_EINVAL;
     if (name_len == 0 || name_len > STM_SNAP_NAME_MAX) return STM_EINVAL;
 
@@ -14014,6 +14081,26 @@ stm_status stm_fs_install_dek(stm_fs *fs, uint64_t dataset_id,
     stm_status s = stm_sync_install_dek(fs->sync, dataset_id, corvus);
     stm_rwlock_unlock(&fs->global);
     return s;
+}
+
+bool stm_fs_dataset_damaged(stm_fs *fs, uint64_t dataset_id)
+{
+    return fs && stm_sync_dataset_damaged(fs->sync, dataset_id);
+}
+
+stm_status stm_fs_dataset_damaged_why(stm_fs *fs, uint64_t dataset_id)
+{
+    return fs ? stm_sync_dataset_damaged_why(fs->sync, dataset_id) : STM_OK;
+}
+
+size_t stm_fs_damaged_count(stm_fs *fs)
+{
+    return fs ? stm_sync_damaged_count(fs->sync) : 0u;
+}
+
+stm_status stm_fs_reconcile_status(stm_fs *fs)
+{
+    return fs ? stm_sync_reconcile_status(fs->sync) : STM_EINVAL;
 }
 
 bool stm_fs_dataset_locked(stm_fs *fs, uint64_t dataset_id)
@@ -15122,6 +15209,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
                                       uint64_t snapshot_id, bool force)
 {
     if (!fs) return STM_EINVAL;
+    FS_REFUSE_DAMAGED(fs, dataset_id);
     if (dataset_id == 0 || snapshot_id == 0) return STM_EINVAL;
 
     stm_rwlock_wrlock(&fs->global);
@@ -15372,15 +15460,6 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
     /* What follows joins the second commit, admitted here: refused, the
      * rollback stops as the refusals below do, at the first commit. */
     s = fs_admit_rollback(fs, dataset_id, restored_res);
-#ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (s == STM_OK) {
-        pthread_mutex_lock(&fs->admit_mu);
-        fs->check_rb_armed = true;
-        fs->check_rb_ds    = dataset_id;
-        fs->check_rb_res   = restored_res;
-        pthread_mutex_unlock(&fs->admit_mu);
-    }
-#endif
     if (s != STM_OK) {
         free(view_data.v);
         free(newer_ids);
@@ -15425,21 +15504,27 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * dataset's live engine holding that lock and no EBR pin, outside the
      * fs, and the set retires that engine. */
     stm_extent_index *eidx_swap = stm_sync_extent_index(fs->sync);
+    s = STM_OK;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (fs->rollback_swap_hook)
         fs->rollback_swap_hook(fs->rollback_swap_hook_arg);
+    s = fs->rollback_swap_fail_next;
+    fs->rollback_swap_fail_next = STM_OK;
 #endif
-    s = eidx_swap
-        ? stm_extent_index_set_engine_root(eidx_swap, dataset_id,
-                                           entry.tree_root_paddr,
-                                           entry.root_gen, entry.root_csum)
-        : stm_dataset_index_set_engine_root(didx, dataset_id,
-                                            entry.tree_root_paddr,
-                                            entry.root_gen,
-                                            entry.root_csum);
+    if (s == STM_OK)
+        s = eidx_swap
+            ? stm_extent_index_set_engine_root(eidx_swap, dataset_id,
+                                               entry.tree_root_paddr,
+                                               entry.root_gen,
+                                               entry.root_csum)
+            : stm_dataset_index_set_engine_root(didx, dataset_id,
+                                                entry.tree_root_paddr,
+                                                entry.root_gen,
+                                                entry.root_csum);
     if (s != STM_OK) {
         /* set_engine_root fails here only with STM_ENOENT (the dataset
-         * is not PRESENT) — and it refuses as a clean no-op (it bails
+         * is not PRESENT) or STM_ECORRUPT (DAMAGED, which the entry
+         * refused first) — and it refuses as a clean no-op (it bails
          * before mutating the slot). No wedge: the tree is as committed. */
         free(view_data.v);
         free(newer_ids);
@@ -15447,6 +15532,16 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         stm_rwlock_unlock(&fs->global);
         return s;
     }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    /* Armed once the restored tree is live: a refusal before the swap
+     * leaves the old tree, which the next epoch reads at its own price;
+     * a failure after it wedges, and no epoch follows. */
+    pthread_mutex_lock(&fs->admit_mu);
+    fs->check_rb_armed = true;
+    fs->check_rb_ds    = dataset_id;
+    fs->check_rb_res   = restored_res;
+    pthread_mutex_unlock(&fs->admit_mu);
+#endif
 
     /* The root swap just discarded the tree the cached inode-alloc seed
      * was derived from — drop it so the next alloc re-seeds from the
@@ -15714,7 +15809,7 @@ static stm_status fs_fallocate(stm_fs *fs,
                                   uint32_t flags)
 {
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
     if (fs_ino_is_synth(ino)) return STM_EROFS;        /* 9.7-impl-5 */
     if (len == 0u) return STM_EINVAL;
@@ -16041,7 +16136,7 @@ static stm_status fs_lock(stm_fs *fs,
                           uint64_t off, uint64_t len)
 {
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     /* 9.7-impl-5 R166 P2-2: advisory locks on snap-view inodes have
      * no semantic meaning — the snap is frozen. Refuse STM_EROFS. */
     if (fs_ino_is_synth(ino)) return STM_EROFS;
@@ -16090,7 +16185,7 @@ static stm_status fs_lock_test(stm_fs *fs,
     if (out_would_grant) *out_would_grant = false;
     if (out_conflict) memset(out_conflict, 0, sizeof *out_conflict);
     if (!fs || !out_would_grant) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     /* 9.7-impl-5 R166 P2-2: synth ino lock-test is meaningless. The
      * RO probe semantically is "would acquire succeed?" — and acquire
      * itself refuses STM_EROFS — so probe surfaces STM_EROFS too for
@@ -16612,7 +16707,7 @@ stm_status stm_fs_fadvise(stm_fs *fs,
     (void)len;
 
     if (!fs) return STM_EINVAL;
-    FS_GUARD_UNLOCKED_DATASET(fs, dataset_id);
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
 
     switch (advice) {

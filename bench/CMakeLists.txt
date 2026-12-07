@@ -10,6 +10,10 @@ add_executable(bench_snapshot bench_snapshot.c)
 target_link_libraries(bench_snapshot
     PRIVATE stratum stm_warnings stm_sanitize)
 
+# These three drive the fs through its _for_test seams, so a production
+# build (-DSTRATUM_BUILD_TESTING_HOOKS=OFF) leaves them out.
+if(STRATUM_BUILD_TESTING_HOOKS)
+
 # P7-VAL-1: dedup ratio benchmark for ROADMAP §10.2 exit criterion 1.
 # Drives full-stack ingest + migrate via stm_fs_*. Uses the
 # stm_fs_sync_for_test seam to install FastCDC override params and to
@@ -57,5 +61,16 @@ target_link_libraries(bench_migrate_policy
     PRIVATE stratum stm_warnings stm_sanitize)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(bench_migrate_policy PRIVATE
+        "$<LINK_GROUP:RESCAN,stm_sync,stm_scrub>")
+endif()
+endif()  # STRATUM_BUILD_TESTING_HOOKS
+
+# Vote 177: write cost against the size of the rest of the pool. Same
+# Linux ld cycle gating.
+add_executable(bench_write_pool bench_write_pool.c)
+target_link_libraries(bench_write_pool
+    PRIVATE stratum stm_warnings stm_sanitize)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(bench_write_pool PRIVATE
         "$<LINK_GROUP:RESCAN,stm_sync,stm_scrub>")
 endif()

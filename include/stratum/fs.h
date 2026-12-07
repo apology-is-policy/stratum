@@ -2143,6 +2143,61 @@ stm_status stm_fs_evict_dek(stm_fs *fs, uint64_t dataset_id);
 bool stm_fs_dataset_locked(stm_fs *fs, uint64_t dataset_id);
 
 /*
+ * A DAMAGED dataset (OPEN-BUGS (ca)): a node of its live tree failed its
+ * check at mount (it did not read, or did not authenticate or decode; the
+ * extent sweep finds it, and a read-write mount's bootstrap reconcile,
+ * which walks every node, finds damage anywhere in the tree), so the pool
+ * mounted without it, as ZFS imports a pool and fails only the mount of a
+ * dataset whose objset does not read. Every op on its files refuses with
+ * STM_ECORRUPT, the same set a LOCKED dataset refuses with STM_ELOCKED (a
+ * dataset both answers STM_ELOCKED), and so do the dataset ops that read
+ * or write its tree: stm_fs_create_snapshot, stm_fs_rollback_snapshot,
+ * stm_fs_init_dataset_root, stm_fs_unlink_anon, the migrate and promote
+ * ops and their policy steps, and stm_fs_create_clone of any of its
+ * snapshots. A clone of any snapshot first walks the snapshot's tree
+ * (nothing checks a snapshot's tree at mount) and refuses with the walk's
+ * error. What needs nothing inside it still works: lookup by name, the
+ * properties, a child dataset, the snapshot list and flags, snapshot
+ * delete (it reads only the snapshot lists), the key verbs, fsync.
+ * Nothing is written about the damage: each mount finds it again.
+ *
+ * Damage that appears after the mount, in a tree the mount read whole,
+ * marks nothing: each op that reads the bad node answers its error, and
+ * a write or reflink in any other dataset goes on, because no write reads
+ * another dataset's tree (the allocator alone decides a block is free).
+ * That rests on one more fact: an op loads every node of its own
+ * dataset's tree that its buffered drain and its commit will read, and an
+ * open engine never drops a node it loaded. A buffered write whose drain
+ * met a node of its own tree that does not read would stay buffered and
+ * fail every commit of the pool (OPEN-BUGS (cn)).
+ *
+ * The cost of keeping one: while a dataset's tree does not walk whole, no
+ * mount's bootstrap reconcile completes, so the metadata nodes each
+ * mount's last commit freed (open rebuilds no pending free), crash
+ * orphans, and the node-list frees of every snapshot delete and rollback
+ * stay allocated for a later mount that never comes: metadata leaks for
+ * as long as the dataset stays damaged, and no op destroys a dataset yet
+ * (OPEN-BUGS (cl)). stm_fs_reconcile_status says how this mount's pass
+ * ended. A read-write mount over a bootstrap
+ * bitmap it could not confirm fails (mount read-only to reach the rest).
+ * Mounting read-write also lets later commits reuse what the damaged
+ * commit's older state held; mount read-only first when the damaged
+ * state is to be recovered by other means.
+ *
+ * stm_fs_dataset_damaged asks whether a dataset is damaged,
+ * stm_fs_dataset_damaged_why what its walk answered (STM_EIO: the device
+ * failed the read; STM_ECORRUPT / STM_EBADTAG: a node or record of the
+ * tree; STM_OK: whole), stm_fs_damaged_count how many are; all three are
+ * lock-free. stm_fs_reconcile_status answers how this mount's bootstrap
+ * reconcile ended (stm_sync_reconcile_status: STM_OK swept, STM_EROFS
+ * not run, else why the pass stopped).
+ */
+bool       stm_fs_dataset_damaged(stm_fs *fs, uint64_t dataset_id);
+stm_status stm_fs_dataset_damaged_why(stm_fs *fs, uint64_t dataset_id);
+size_t     stm_fs_damaged_count(stm_fs *fs);
+stm_status stm_fs_reconcile_status(stm_fs *fs);
+
+/*
  * TLY-A5-impl-2 / 9.7-impl-4: roll the dataset back to a snapshot.
  *
  * Mechanism (9.7-impl-4, validate-then-swap): VALIDATE the snapshot's

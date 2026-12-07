@@ -675,6 +675,10 @@ struct stm_sync {
      * read_only — it's the R/O recovery path — but still refuses
      * on wedged (the handle is no longer trustworthy). */
     bool              read_only;
+    /* The bootstrap reconcile at open: STM_OK it swept, STM_EROFS it did
+     * not run (read-only), else why the pass stopped. Fixed once the sync
+     * is handed out. */
+    stm_status        reconcile_rc;
     /* RC-2: _Atomic so the lock-free read path can check it without
      * s->lock. One-way false->true; setters run under s->lock as
      * before (plain accesses on an _Atomic field are seq_cst). A
@@ -2427,6 +2431,7 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
          * pre-rotation extents. */
     }
 
+    stm_dataset_index_seal_damaged(s->dataset_idx);   /* a fresh pool: none */
     *out_sync = s;
     return STM_OK;
 }
@@ -4214,6 +4219,8 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
          * with no extents the walk is a no-op; for hydrated pools the
          * walk raises s2->extent_idx->current_txg to the persisted
          * max so post-mount writes pass BirthTxgBound. */
+        /* (ca): a dataset whose own tree fails this walk is marked
+         * DAMAGED and the pool mounts without it. */
         stm_status mv = stm_extent_index_mount_validate(s2->extent_idx);
         if (mv != STM_OK) { stm_sync_close(s2); return mv; }
 
@@ -4471,8 +4478,10 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
      * will persist the swept bitmap, and a RO pool issues no reserves to
      * brick on). */
     if (s2->snap_idx) stm_snapshot_index_set_boot_lists_unverified(s2->snap_idx, true);
+    s2->reconcile_rc = STM_EROFS;
     if (!s2->read_only) {
         stm_status rc = sync_reconcile_bootstrap(s2);
+        s2->reconcile_rc = rc;
         if (rc != STM_OK &&
             stm_bootstrap_bitmap_unconfirmed(stm_alloc_bootstrap(s2->alloc))) {
             stm_sync_close(s2);
@@ -4484,6 +4493,9 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         stm_sync_close(s2);
         return STM_EROFS;
     }
+    /* Handed out next: the damaged set is fixed from here, and its readers
+     * take no lock. */
+    stm_dataset_index_seal_damaged(s2->dataset_idx);
     *out_sync = s2;
     return STM_OK;
 }
@@ -7802,6 +7814,26 @@ bool stm_sync_dataset_locked(stm_sync *s, uint64_t dataset_id)
     bool locked = sync_dek_map_locked(dek_map_load(s), dataset_id);
     stm_ebr_exit(ebr);
     return locked;
+}
+
+bool stm_sync_dataset_damaged(stm_sync *s, uint64_t dataset_id)
+{
+    return s && stm_dataset_index_damaged(s->dataset_idx, dataset_id);
+}
+
+stm_status stm_sync_dataset_damaged_why(stm_sync *s, uint64_t dataset_id)
+{
+    return s ? stm_dataset_index_damaged_why(s->dataset_idx, dataset_id) : STM_OK;
+}
+
+size_t stm_sync_damaged_count(stm_sync *s)
+{
+    return s ? stm_dataset_index_damaged_count(s->dataset_idx) : 0u;
+}
+
+stm_status stm_sync_reconcile_status(stm_sync *s)
+{
+    return s ? s->reconcile_rc : STM_EINVAL;
 }
 
 /* P6-clone: callback the snapshot module invokes during delete to

@@ -1549,7 +1549,8 @@ static stm_status materialize_dataset_properties(stm_ctl *c, ctl_session *s)
         "quota: %llu\n"
         "encryption: %llu\n"
         "tiering: %llu\n"
-        "promote-decay-window: %llu\n",
+        "promote-decay-window: %llu\n"
+        "damaged: %u\n",
         (unsigned long long)e.id,
         (int)e.name_len, (const char *)e.name,
         (unsigned long long)e.parent_id,
@@ -1561,7 +1562,10 @@ static stm_status materialize_dataset_properties(stm_ctl *c, ctl_session *s)
         (unsigned long long)quota,
         (unsigned long long)encryption,
         (unsigned long long)tiering,
-        (unsigned long long)promote_decay);
+        (unsigned long long)promote_decay,
+        /* (ca): its live tree failed its check at this mount, and every
+         * op on its files refuses STM_ECORRUPT. */
+        stm_fs_dataset_damaged(c->fs, dsid) ? 1u : 0u);
     if (n < 0) return STM_EIO;
     if ((size_t)n >= sizeof s->buf) return STM_ERANGE;
     s->len = (uint32_t)n;

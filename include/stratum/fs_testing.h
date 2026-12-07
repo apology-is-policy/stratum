@@ -225,6 +225,13 @@ void stm_fs_set_rollback_swap_hook_for_test(stm_fs *fs,
                                             void *arg);
 
 /*
+ * Make the next snapshot rollback's root swap answer `fail` without
+ * swapping, as set_engine_root refuses (it bails before it changes the
+ * slot). One-shot; STM_OK disarms.
+ */
+void stm_fs_fail_next_rollback_swap_for_test(stm_fs *fs, stm_status fail);
+
+/*
  * Call `fn` as stm_fs_write passes its wedge check under fs->global SH,
  * before it pins the inode, with the inode it writes. `fn` may not call
  * the fs. NULL restores it.

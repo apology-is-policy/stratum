@@ -46,8 +46,9 @@
  *                                COLD chunk.
  *   read_hit                  -> upsert at (ino, off).
  *
- * Cross-pool scans (paddr-in-use / cohabit / lookup_by_paddr /
- * count / mount_validate) walk every PRESENT dataset's engine over
+ * Cross-pool scans (lookup_by_paddr / count / mount_validate, and
+ * the write-time paddr-in-use / cohabit oracle of TESTING builds)
+ * walk every PRESENT dataset's engine over
  * its EXTENT subspace via `ex_global_walk_locked`. The walk is
  * 2-phase: phase 1 collects PRESENT dataset ids inside
  * `stm_dataset_iter` (the iter holds dataset_idx's internal mutex
@@ -98,10 +99,13 @@
  *   extent.tla::LengthPositive     → len ≥ 1 check
  *   extent.tla::BirthTxgBound      → write_gen ≤ current_txg check
  *   extent.tla::AllExtentsInBounds → off + len overflow check
- *   extent.tla::PaddrFreshness     → ex_global_walk + allocator.tla
- *                                       ::NoReuseInSameGen
+ *   extent.tla::PaddrFreshness     → allocator.tla::NoDoubleAlloc +
+ *                                       NoReuseInSameGen; checked at
+ *                                       mount (ex_validate_cross_records)
+ *                                       and by the TESTING write oracle
  *   extent.tla::SharedReplicasAreCohabit
- *                                   → cohabit_check via ex_global_walk
+ *                                   → reflink copies its source record;
+ *                                       checked as PaddrFreshness is
  *   extent.tla::OriginConsistentInBounds
  *                                   → encoder + decoder checks.
  */
@@ -617,20 +621,30 @@ static int ex_global_scan_adapter(const void *k, size_t klen,
  *     a transient mid-walk seal re-walks THAT dataset from scratch,
  *     so the callback must accumulate monotonically / idempotently
  *     (ex_check_record_cb qualifies — it only ever sets
- *     collision = true / cohabit_ok = false). For the HOT write-path
- *     checks (any_paddr / cohabit run on EVERY extent insert +
- *     overwrite + reflink), where a serial whole-subspace walk would
- *     suppress the mini-consolidation under the pool. Also
+ *     collision = true / cohabit_ok = false). For the TESTING write
+ *     oracle (any_paddr / cohabit on every extent insert + overwrite +
+ *     reflink), where a serial whole-subspace walk would suppress the
+ *     mini-consolidation under the pool. Also
  *     lookup_by_paddr, whose callback stops at its first match (a
  *     stopped scan returns STM_OK, so a match never comes from an
  *     attempt that went again) and whose caller holds no fs->global.
  *     Each attempt resolves the engine inside the pin that covers its
  *     scan, so the pin alone keeps a concurrently retired engine
  *     alive. */
-static stm_status ex_global_walk_locked(stm_extent_index *idx,
-                                            ex_global_record_cb cb,
-                                            void *ctx,
-                                            bool concurrent_retry) {
+/* Answers STM_OK to go on past dataset `ds`, whose walk failed with
+ * damage `why`, or a status that ends the walk. */
+typedef stm_status (*ex_damage_cb)(uint64_t ds, stm_status why, void *ctx);
+
+/* A DAMAGED dataset (stm_dataset_index_mark_damaged) is never walked:
+ * its tree is not read, and what a walk learns of the pool leaves its
+ * records out. With `on_damage`, a dataset whose walk fails with damage
+ * goes to it instead of ending the walk. */
+static stm_status ex_global_walk_damage_locked(stm_extent_index *idx,
+                                               ex_global_record_cb cb,
+                                               void *ctx,
+                                               bool concurrent_retry,
+                                               ex_damage_cb on_damage,
+                                               void *damage_ctx) {
     if (idx->ds_idx == NULL) return STM_EINVAL;
 
     /* Phase 1: collect PRESENT dataset ids. */
@@ -658,6 +672,7 @@ static stm_status ex_global_walk_locked(stm_extent_index *idx,
 
     for (size_t i = 0; i < dc.n; i++) {
         uint64_t ds = dc.ids[i];
+        if (stm_dataset_index_damaged(idx->ds_idx, ds)) continue;
         ex_global_scan_ctx gc = { .user_cb = cb, .user_ctx = ctx,
                                     .ds = ds, .user_signal = 0,
                                     .err = STM_OK };
@@ -695,8 +710,13 @@ static stm_status ex_global_walk_locked(stm_extent_index *idx,
             if (es == STM_ENOENT) continue;    /* concurrent destroy; skip */
         }
         if (ss != STM_OK || gc.err != STM_OK) {
+            stm_status bad = ss != STM_OK ? ss : gc.err;
+            if (on_damage && stm_dataset_status_is_damage(bad)) {
+                bad = on_damage(ds, bad, damage_ctx);
+                if (bad == STM_OK) continue;
+            }
             free(dc.ids);
-            return ss != STM_OK ? ss : gc.err;
+            return bad;
         }
         if (gc.user_signal != 0) break;        /* user requested stop */
     }
@@ -705,10 +725,58 @@ static stm_status ex_global_walk_locked(stm_extent_index *idx,
     return STM_OK;
 }
 
+static stm_status ex_global_walk_locked(stm_extent_index *idx,
+                                        ex_global_record_cb cb,
+                                        void *ctx,
+                                        bool concurrent_retry) {
+    return ex_global_walk_damage_locked(idx, cb, ctx, concurrent_retry,
+                                        NULL, NULL);
+}
+
 /* ------------------------------------------------------------------ */
 /* Whole-pool paddr / cohabit / lookup_by_paddr helpers built on the   */
 /* cross-pool walk.                                                     */
 /* ------------------------------------------------------------------ */
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+/* The write-time freshness and cohabit oracle: TESTING builds only.
+ *
+ * A production write trusts the allocator for both. The AEAD nonce of
+ * a HOT extent is (paddrs[0], gen) under its dataset's DEK, and it is
+ * the allocator that keeps it unique: stm_alloc_reserve hands out only
+ * a gap (no entry: a block with refcount >= 1, or PENDING at 0, is
+ * never handed out -- allocator.tla NoDoubleAlloc), and a freed block
+ * stays PENDING until a commit past its free gen, so it comes back only
+ * at a later gen (NoReuseInSameGen; NonceNeverReused). Every live
+ * reference holds a count -- the write's reservation, a reflink's
+ * stm_alloc_ref -- or is a clone's record of a block older than its
+ * origin snapshot, whose count the origin's lineage holds while the
+ * clone's snapshot is held (sync_record_holds_count); and a block a
+ * snapshot still names keeps its count past the live drop
+ * (sync_drop_paddr_locked lists or retains it, never frees it). This
+ * walk never guarded
+ * the nonce: sync_write_encrypt_store seals and stores the ciphertext
+ * BEFORE the index insert runs it, so the walk could only find a double
+ * allocation after the bytes were down, and it never saw snapshot
+ * trees at all. Cohabit holds by construction: a reflink copies its
+ * source record (paddrs, gen, key_id, origin) and stays inside one
+ * dataset (stm_sync_reflink answers STM_EXDEV otherwise), and it seals
+ * no bytes. LiveReplicasDisjoint and SharedReplicasAreCohabit are still
+ * checked on every build at every mount (ex_validate_cross_records).
+ *
+ * As an oracle it walks every tree that reads and passes over one that
+ * does not: device damage is not the allocator bug it hunts, and a
+ * write in one dataset must not fail for damage in another. It passes
+ * over the written dataset too: a production write there checks only
+ * the written file's records, and the oracle must not refuse a write
+ * production would land. */
+static stm_status ex_oracle_pass_damage(uint64_t ds, stm_status why,
+                                        void *ctx) {
+    (void)ds;
+    (void)why;
+    (void)ctx;
+    return STM_OK;
+}
 
 typedef struct {
     /* paddr-uniqueness probe. */
@@ -814,8 +882,11 @@ static stm_status any_paddr_in_use_global_locked(stm_extent_index *idx,
     gc.skip_keys    = skip_keys;
     gc.n_skip       = n_skip;
     gc.cohabit_ok   = true;
-    stm_status ss = ex_global_walk_locked(idx, ex_check_record_cb, &gc,
-                                          /*concurrent_retry=*/true);
+    stm_status ss = ex_global_walk_damage_locked(idx, ex_check_record_cb,
+                                                 &gc,
+                                                 /*concurrent_retry=*/true,
+                                                 ex_oracle_pass_damage,
+                                                 NULL);
     if (ss != STM_OK) return ss;
     *out_collision = gc.collision;
     return STM_OK;
@@ -841,12 +912,16 @@ static stm_status cohabit_check_global_locked(stm_extent_index *idx,
     gc.cand_origin_ino    = origin_ino;
     gc.cand_origin_off    = origin_off;
     gc.cohabit_ok         = true;
-    stm_status ss = ex_global_walk_locked(idx, ex_check_record_cb, &gc,
-                                          /*concurrent_retry=*/true);
+    stm_status ss = ex_global_walk_damage_locked(idx, ex_check_record_cb,
+                                                 &gc,
+                                                 /*concurrent_retry=*/true,
+                                                 ex_oracle_pass_damage,
+                                                 NULL);
     if (ss != STM_OK) return ss;
     *out_ok = gc.cohabit_ok;
     return STM_OK;
 }
+#endif /* STRATUM_BUILD_TESTING_HOOKS */
 
 /* ------------------------------------------------------------------ */
 /* Lifecycle.                                                          */
@@ -955,6 +1030,7 @@ stm_status stm_extent_write(stm_extent_index *idx,
         return STM_EINVAL;
     }
 
+#ifdef STRATUM_BUILD_TESTING_HOOKS
     bool collision = false;
     stm_status ps = any_paddr_in_use_global_locked(idx, paddrs, n_paddrs,
                                                     NULL, 0, &collision);
@@ -966,6 +1042,7 @@ stm_status stm_extent_write(stm_extent_index *idx,
         must_unlock(&idx->lock);
         return STM_EEXIST;
     }
+#endif
 
     bool overlap = false;
     stm_status os = overlap_in_ino_locked(idx, dataset_id, ino, off, len,
@@ -1058,7 +1135,8 @@ stm_status stm_extent_overwrite_pieces(stm_extent_index *idx,
     const uint64_t len = pieces[n - 1].off + pieces[n - 1].len - off;
 
     /* Every new block, flattened: checked against itself (no block in two
-     * pieces) and against every other record in the pool. */
+     * pieces) and, in TESTING builds, against every other record in the
+     * pool. */
     uint64_t *new_paddrs = malloc(total_new * sizeof *new_paddrs);
     if (!new_paddrs) return STM_ENOMEM;
     size_t ni = 0;
@@ -1113,7 +1191,6 @@ stm_status stm_extent_overwrite_pieces(stm_extent_index *idx,
         }
     }
 
-    /* Build (ds, ino, off) skip-set for the cross-pool paddr check. */
     size_t total_drops = 0;
     size_t n_drops     = 0;
     for (size_t i = 0; i < c.n; i++) {
@@ -1122,6 +1199,8 @@ stm_status stm_extent_overwrite_pieces(stm_extent_index *idx,
         total_drops += e->n_replicas;
         n_drops++;
     }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    /* The oracle's (ds, ino, off) skip-set: the records being dropped. */
     uint64_t *skip_keys = NULL;
     if (n_drops > 0) {
         skip_keys = malloc(n_drops * 3 * sizeof *skip_keys);
@@ -1142,20 +1221,21 @@ stm_status stm_extent_overwrite_pieces(stm_extent_index *idx,
         }
     }
 
-    /* Cross-pool paddr-uniqueness scan with skip set. */
     bool collision = false;
     stm_status ps = any_paddr_in_use_global_locked(idx, new_paddrs,
                                                     total_new,
                                                     skip_keys, n_drops,
                                                     &collision);
     free(skip_keys);
-    free(new_paddrs);
     if (ps != STM_OK || collision) {
+        free(new_paddrs);
         ex_collect_free(&c);
         must_unlock(&idx->lock);
         if (ps != STM_OK) return ps;
         return STM_EEXIST;
     }
+#endif
+    free(new_paddrs);
 
     uint64_t *out_buf = NULL, *gen_buf = NULL;
     if (total_drops > 0) {
@@ -1725,6 +1805,7 @@ stm_status stm_extent_reflink(stm_extent_index *idx,
         must_unlock(&idx->lock);
         return STM_EEXIST;
     }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
     bool cohabit_ok = true;
     stm_status hs = cohabit_check_global_locked(idx, paddrs, n_paddrs,
                                                   gen, key_id,
@@ -1738,6 +1819,7 @@ stm_status stm_extent_reflink(stm_extent_index *idx,
         must_unlock(&idx->lock);
         return STM_EEXIST;
     }
+#endif
 
     stm_extent_record rec = {
         .dataset_id = dst_dataset_id, .ino = dst_ino,
@@ -3486,6 +3568,28 @@ static stm_status ex_validate_cross_records(const ex_validate_ctx *m) {
     return STM_OK;
 }
 
+/* The mount's answer to a dataset whose tree failed its walk: the pool
+ * mounts without it (OPEN-BUGS (ca)). What it had collected before the
+ * failure leaves the cross-record check, which covers only trees that
+ * walked whole. */
+typedef struct {
+    stm_dataset_index *ds_idx;
+    ex_validate_ctx   *m;
+} ex_validate_damage_ctx;
+
+static stm_status ex_validate_damaged_cb(uint64_t ds, stm_status why,
+                                         void *ctx_) {
+    ex_validate_damage_ctx *dc = ctx_;
+    stm_status ms = stm_dataset_index_mark_damaged(dc->ds_idx, ds, why);
+    if (ms != STM_OK) return ms;
+    size_t w = 0;
+    for (size_t r = 0; r < dc->m->n; r++)
+        if (dc->m->records[r].dataset_id != ds)
+            dc->m->records[w++] = dc->m->records[r];
+    dc->m->n = w;
+    return STM_OK;
+}
+
 stm_status stm_extent_index_mount_validate(stm_extent_index *idx) {
     if (!idx) return STM_EINVAL;
     must_lock(&idx->lock);
@@ -3496,14 +3600,23 @@ stm_status stm_extent_index_mount_validate(stm_extent_index *idx) {
 
     ex_validate_ctx m = { .records = NULL, .n = 0, .cap = 0,
                             .max_write_gen = 0, .err = STM_OK };
-    stm_status ws = ex_global_walk_locked(idx, ex_validate_collect_cb, &m,
-                                           /*concurrent_retry=*/false);
+    ex_validate_damage_ctx dmg = { .ds_idx = idx->ds_idx, .m = &m };
+    stm_status ws = ex_global_walk_damage_locked(idx, ex_validate_collect_cb,
+                                                 &m,
+                                                 /*concurrent_retry=*/false,
+                                                 ex_validate_damaged_cb,
+                                                 &dmg);
     if (ws != STM_OK || m.err != STM_OK) {
         free(m.records);
         must_unlock(&idx->lock);
         return ws != STM_OK ? ws : m.err;
     }
     stm_status vs = ex_validate_cross_records(&m);
+    /* The floor from the records that stayed: a damaged tree's partial
+     * records left with it. */
+    m.max_write_gen = 0;
+    for (size_t r = 0; r < m.n; r++)
+        if (m.records[r].gen > m.max_write_gen) m.max_write_gen = m.records[r].gen;
     free(m.records);
     if (vs != STM_OK) {
         must_unlock(&idx->lock);

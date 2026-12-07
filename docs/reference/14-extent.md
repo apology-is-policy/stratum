@@ -81,7 +81,11 @@ sweep that replaces what `stm_extent_index_load_at` used to do as a
 single tree scan: it walks every PRESENT dataset's engine over its
 EXTENT subspace via `ex_global_walk_locked`, raises current_txg =
 max(write_gen) and validates NoOverlapWithinIno +
-SharedReplicasAreCohabit + per-record invariants).
+SharedReplicasAreCohabit + per-record invariants). A dataset whose own
+walk fails with damage is marked DAMAGED and the sweep goes on without
+its records; the pool mounts without the dataset (OPEN-BUGS (ca),
+12-dataset "Damaged datasets"). Every later walk leaves a damaged
+dataset out.
 
 **UB field retirement**: `ub_extent_root` / `ub_extent_root_gen` /
 `ub_extent_root_csum` stamped ZERO at v30. The `extent_csum` slot in
@@ -94,8 +98,9 @@ pool-global engines (inode, dirent, xattr, extent) are retired
 together.
 
 **Cross-pool walk discipline** (load-bearing new pattern):
-`ex_global_walk_locked` is the single chokepoint for paddr-uniqueness
-/ cohabit-check / lookup_by_paddr / count / mount_validate. Two-phase
+`ex_global_walk_locked` is the single chokepoint for lookup_by_paddr
+/ count / mount_validate and, in TESTING builds only, the write-time
+paddr-uniqueness and cohabit oracle (below). Two-phase
 implementation: phase 1 collects PRESENT dataset_ids via
 `stm_dataset_iter` (the iter holds dataset_idx's internal mutex
 during its callback — we CANNOT call
@@ -106,6 +111,36 @@ resolves + scans each engine over the EXTENT subspace
 extents-per-dataset; acceptable at small-N. A paddr→extent in-RAM
 index is the forward-noted perf optimization, deferred until data
 motivates.
+
+**No write walks the pool (vote 177).** A production build's
+`stm_extent_write`, `stm_extent_overwrite_pieces` and
+`stm_extent_reflink` check only their own file (overlap, the new
+replica sets against each other and against the records they drop).
+The pool-wide paddr-in-use and cohabit scans are compiled only with
+`STRATUM_BUILD_TESTING_HOOKS`, as an oracle that passes over a dataset
+whose tree does not read. The allocator decides a block is free, as in
+ZFS, and it is what keeps the AEAD nonce `(paddrs[0], gen)` unique
+under a dataset's DEK: `stm_alloc_reserve` hands out only a gap
+(allocated and PENDING entries are never handed out:
+`allocator.tla::NoDoubleAlloc`), and a freed block stays PENDING until
+a commit past its free gen, so it returns only at a later gen
+(`NoReuseInSameGen`, `NonceNeverReused`). Every live reference holds a
+count -- the write's reservation, a reflink's `stm_alloc_ref` -- or is
+a clone's record of a block older than its origin snapshot, whose count
+the origin's lineage holds while the clone's snapshot is held
+(`sync_record_holds_count`); and a block a snapshot still names keeps
+its count past the live drop (`sync_drop_paddr_locked` lists or retains
+it). The scan never guarded
+the nonce: `sync_write_encrypt_store` seals and stores the ciphertext
+before the index insert, so the scan could only find a double
+allocation after the bytes were down, and it never read snapshot
+trees. Cohabit holds by construction: `stm_sync_reflink` copies its
+source record and refuses a cross-dataset link (`STM_EXDEV`). Both
+invariants are still checked at every mount on every build
+(`ex_validate_cross_records`; O(N^2) in the pool's extent records, all
+held in RAM: OPEN-BUGS (cp)). What the scan cost: O(extents in the
+pool) per write (`bench/bench_write_pool`), and one node gone bad after
+the mount, in any dataset, failed every write and commit in the pool.
 
 **Pre-1c-v context** (kept for historical reference; pre-1c-v
 context if reading an older audit):
@@ -301,8 +336,8 @@ origin_off)` inserts a NEW extent record at `(dst_ds, dst_ino,
 dst_off)` that REUSES the supplied paddr set + gen + key_id +
 origin tuple. The caller (sync layer's `stm_sync_reflink`) MUST
 have already bumped allocator refcounts on each paddr — this API
-only inserts the record. `cohabit_check_locked` enforces
-extent.tla::SharedReplicasAreCohabit at insert time: a paddr can
+only inserts the record. In TESTING builds `cohabit_check_global_locked`
+checks extent.tla::SharedReplicasAreCohabit at insert time: a paddr can
 appear in another live record ONLY when the whole replica set +
 gen + key_id + origin tuple matches; partial overlap or whole-
 share-with-mismatched-tuple is refused with STM_EEXIST. Refusals
@@ -397,7 +432,7 @@ SPEC-TO-CODE mapping (in `src/extent/extent_index.c`):
 | `NoOverlapWithinIno` | overlap-scan in `_write` / `_overwrite` |
 | `LengthPositive` | `len ≥ 1` arg check |
 | `BirthTxgBound` | `write_gen ≤ current_txg` arg check |
-| `PaddrFreshness` (live-paddr) | `paddr_in_use_locked` scan |
+| `PaddrFreshness` (live-paddr) | allocator (`NoDoubleAlloc`, `NoReuseInSameGen`); checked at mount and by the TESTING write oracle |
 
 Note: `stm_extent_lookup_by_paddr` (P7-5) is a read path used by the
 production scrub cb; it doesn't realize a spec action — it leverages
