@@ -1264,9 +1264,10 @@ static void fs_claim_remeasure(stm_fs *fs);
  * (ca)) -- is refused whole with STM_ECORRUPT, as ZFS fails the mount of a
  * dataset whose objset does not read and serves the rest of the pool: its
  * records were not validated, and a buffered write into it would fail at
- * the commit's drain. Fixed for the mount; lock-free. A dataset both
- * LOCKED and DAMAGED answers STM_ELOCKED, as the 9P attach does: the key
- * gate comes first and says nothing of what lies behind it.
+ * the commit's drain. Fixed for the mount; lock-free. To an op on its
+ * files, a dataset both LOCKED and DAMAGED answers STM_ELOCKED, as the 9P
+ * attach does; the dataset ops below (FS_REFUSE_DAMAGED) answer
+ * STM_ECORRUPT, and stm_fs_dataset_damaged tells anyone.
  * A LOCKED dataset -- its CURRENT key sealed by its user and installed by
  * no session -- is refused whole, as ZFS refuses a dataset whose key is
  * not loaded: its names, small files, xattrs and symlinks sit in records
@@ -13335,21 +13336,6 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
         if (janus) stm_janus_client_disconnect(janus);
         return STM_ECORRUPT;
     }
-    /* The clone makes the snapshot's tree live, and nothing checks a
-     * snapshot's tree at mount: walk it now, as a rollback does, so a node
-     * only it holds that does not read refuses the clone before anything is
-     * minted, instead of failing every commit after (review (ca) R1 P1-1). */
-    s = stm_dataset_index_verify_engine_at(didx, origin.dataset_id,
-                                           origin.tree_root_paddr,
-                                           origin.root_gen, origin.root_csum,
-                                           NULL);
-    if (s != STM_OK) {
-        stm_rwlock_unlock(&fs->global);
-        stm_hybrid_keys_wipe(&wk);
-        if (janus) stm_janus_client_disconnect(janus);
-        return s;
-    }
-
     /* The clone's own writes go under the key provisioned below, which
      * the pool's wk or janus wraps. An origin whose key its user seals
      * (corvus) would have that user's new data in the clone leave the
@@ -13368,6 +13354,17 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
         s = stm_sync_dataset_key_user_sealed(fs->sync, parent_id,
                                              &parent_sealed);
     if (s == STM_OK && parent_sealed) s = STM_ENOTSUPPORTED;
+    /* The clone makes the snapshot's tree live, and nothing checks a
+     * snapshot's tree at mount: walk it now, as a rollback does, so a node
+     * only it holds that does not read refuses the clone before anything is
+     * minted, instead of failing every commit after (review (ca) R1 P1-1).
+     * After the cheap refusals: the walk holds fs->global EX and the
+     * dataset index's lock for the whole tree. */
+    if (s == STM_OK)
+        s = stm_dataset_index_verify_engine_at(didx, origin.dataset_id,
+                                               origin.tree_root_paddr,
+                                               origin.root_gen,
+                                               origin.root_csum, NULL);
     if (s == STM_OK) s = fs_admit_store_ex(fs, 1u, 1u);
     if (s != STM_OK) {
         stm_rwlock_unlock(&fs->global);
@@ -14099,6 +14096,11 @@ stm_status stm_fs_dataset_damaged_why(stm_fs *fs, uint64_t dataset_id)
 size_t stm_fs_damaged_count(stm_fs *fs)
 {
     return fs ? stm_sync_damaged_count(fs->sync) : 0u;
+}
+
+stm_status stm_fs_reconcile_status(stm_fs *fs)
+{
+    return fs ? stm_sync_reconcile_status(fs->sync) : STM_EINVAL;
 }
 
 bool stm_fs_dataset_locked(stm_fs *fs, uint64_t dataset_id)

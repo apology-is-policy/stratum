@@ -1381,9 +1381,10 @@ bool stm_sync_dataset_locked(stm_sync *s, uint64_t dataset_id);
 
 /*
  * Whether `dataset_id` is DAMAGED: its live tree failed its check at
- * this mount (stm_extent_index_mount_validate), so the pool mounted
- * without it and every read or write of its tree refuses STM_ECORRUPT
- * (stm_dataset_index_mark_damaged). Fixed for the sync's life; lock-free.
+ * this mount (stm_extent_index_mount_validate's extent sweep, or a
+ * read-write open's bootstrap reconcile, which walks every node), so the
+ * pool mounted without it and every read or write of its tree refuses
+ * STM_ECORRUPT. Fixed for the sync's life; lock-free.
  * stm_sync_dataset_damaged_why answers the status its walk met (STM_EIO
  * for a read the device failed; STM_OK for a dataset that is whole);
  * stm_sync_damaged_count answers how many there are.
@@ -1391,6 +1392,17 @@ bool stm_sync_dataset_locked(stm_sync *s, uint64_t dataset_id);
 bool       stm_sync_dataset_damaged(stm_sync *s, uint64_t dataset_id);
 stm_status stm_sync_dataset_damaged_why(stm_sync *s, uint64_t dataset_id);
 size_t     stm_sync_damaged_count(stm_sync *s);
+
+/*
+ * How this open's bootstrap reconcile ended: STM_OK it swept the
+ * metadata nodes no tree holds; STM_EROFS it did not run (read-only);
+ * any other status is why the pass stopped, and nothing was swept. Until
+ * an open completes it, the nodes each mount's last commit freed (open
+ * rebuilds no pending free), crash orphans, and the node-list frees of
+ * every snapshot delete and rollback stay allocated. Fixed for the
+ * sync's life.
+ */
+stm_status stm_sync_reconcile_status(stm_sync *s);
 
 /*
  * A count of the evicts (stm_sync_evict_dek) that have taken a key out of

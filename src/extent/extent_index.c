@@ -748,10 +748,13 @@ static stm_status ex_global_walk_locked(stm_extent_index *idx,
  * never handed out -- allocator.tla NoDoubleAlloc), and a freed block
  * stays PENDING until a commit past its free gen, so it comes back only
  * at a later gen (NoReuseInSameGen; NonceNeverReused). Every live
- * reference holds a count: the write's reservation, a reflink's
- * stm_alloc_ref; a block a snapshot still names keeps its count past
- * the live drop (sync_drop_paddr_locked lists or retains it, never
- * frees it). This walk never guarded
+ * reference holds a count -- the write's reservation, a reflink's
+ * stm_alloc_ref -- or is a clone's record of a block older than its
+ * origin snapshot, whose count the origin's lineage holds while the
+ * clone's snapshot is held (sync_record_holds_count); and a block a
+ * snapshot still names keeps its count past the live drop
+ * (sync_drop_paddr_locked lists or retains it, never frees it). This
+ * walk never guarded
  * the nonce: sync_write_encrypt_store seals and stores the ciphertext
  * BEFORE the index insert runs it, so the walk could only find a double
  * allocation after the bytes were down, and it never saw snapshot
@@ -763,7 +766,10 @@ static stm_status ex_global_walk_locked(stm_extent_index *idx,
  *
  * As an oracle it walks every tree that reads and passes over one that
  * does not: device damage is not the allocator bug it hunts, and a
- * write in one dataset must not fail for damage in another. */
+ * write in one dataset must not fail for damage in another. It passes
+ * over the written dataset too: a production write there checks only
+ * the written file's records, and the oracle must not refuse a write
+ * production would land. */
 static stm_status ex_oracle_pass_damage(uint64_t ds, stm_status why,
                                         void *ctx) {
     (void)ds;
@@ -1129,7 +1135,8 @@ stm_status stm_extent_overwrite_pieces(stm_extent_index *idx,
     const uint64_t len = pieces[n - 1].off + pieces[n - 1].len - off;
 
     /* Every new block, flattened: checked against itself (no block in two
-     * pieces) and against every other record in the pool. */
+     * pieces) and, in TESTING builds, against every other record in the
+     * pool. */
     uint64_t *new_paddrs = malloc(total_new * sizeof *new_paddrs);
     if (!new_paddrs) return STM_ENOMEM;
     size_t ni = 0;

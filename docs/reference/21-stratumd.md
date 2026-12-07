@@ -113,7 +113,13 @@ actually accept()'ing) — they're NOT part of the deployment surface.
 2. Mount fs (stm_fs_mount + opts->keyfile_* / opts->janus_socket).
    A pool that mounted without a DAMAGED dataset (OPEN-BUGS (ca),
    12-dataset) gets one stderr line naming the count, then one per
-   dataset (`dataset <id> (<name>) is damaged`); serving goes on.
+   dataset (`dataset <id> (<name>): <reason> (rc=<status>)`, the reason
+   "the device failed a read of its tree" for STM_EIO, else "its tree
+   failed its integrity check"), then advice to mount read-only first to
+   recover one by other means; serving goes on. A read-write mount whose
+   bootstrap reconcile did not complete (stm_fs_reconcile_status: a
+   damaged tree, a node only a snapshot holds, memory) gets a line
+   saying so with its status and what stays allocated until one does.
 3. If opts->ctl_socket_path != NULL:
      a. stm_ctl_create(fs, &ctl).
      b. stm_ctl_attach_pool(ctl, stm_fs_pool(fs)).

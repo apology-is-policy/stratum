@@ -217,8 +217,10 @@ struct stm_dataset_index {
 
     /* Datasets whose live tree failed its check at mount (OPEN-BUGS (ca)):
      * every engine get refuses them, nothing reads or writes their tree.
-     * Written only by stm_dataset_index_mark_damaged while sync open owns
-     * the index alone, and fixed for the index's life after, so readers
+     * Written only by ds_mark_damaged_locked (the mount's extent sweep
+     * through stm_dataset_index_mark_damaged, and the bootstrap reconcile)
+     * while sync open owns the index alone, and sealed for the index's
+     * life after, so readers
      * on other threads read it without the lock (the open hands the sync
      * over after the last write). */
     uint64_t        *damaged;
@@ -693,8 +695,9 @@ stm_status stm_dataset_destroy(stm_dataset_index *idx, uint64_t id) {
      * engine without flushing — uncommitted records in the engine are
      * silently dropped, and any data paddrs referenced by those records
      * leak in the allocator. Today's only callers are the rollback paths
-     * in stm_fs_create_dataset / stm_fs_create_dataset_corvus, where the
-     * dataset has just been created and never had an engine opened — so
+     * in stm_fs_create_dataset / stm_fs_create_dataset_corvus and
+     * stm_fs_create_clone, where the dataset has just been created and
+     * never had an engine opened — so
      * the destroy is safe. A future public stm_fs_destroy_dataset API
      * MUST reconcile this: either refuse when the engine has uncommitted
      * state, OR force-flush first, OR walk the engine's records to free

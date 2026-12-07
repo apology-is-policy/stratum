@@ -1814,14 +1814,28 @@ static void say_damaged_datasets(const stm_stratumd_opts *opts, stm_fs *fs)
                     (unsigned long long)l.e[i].id,
                     (int)l.e[i].name_len, (const char *)l.e[i].name,
                     why == STM_EIO ? "the device failed a read of its tree"
-                                   : "a node of its tree failed its integrity check",
+                                   : "its tree failed its integrity check",
                     (int)why);
         }
     }
     free(l.e);
-    fprintf(stderr, "stratumd: while a dataset is damaged no mount sweeps crash-orphaned "
-                    "metadata, and snapshot deletes leak their metadata nodes; to recover it "
-                    "by other means, mount read-only first\n");
+    fprintf(stderr, "stratumd: to recover a damaged dataset by other means, mount "
+                    "read-only first\n");
+}
+
+/* A bootstrap reconcile that did not complete swept nothing: whatever
+ * stopped it (a damaged tree, a node only a snapshot holds, memory), the
+ * metadata it would have reclaimed stays allocated until a mount
+ * completes it. */
+static void say_reconcile(const stm_stratumd_opts *opts, stm_fs *fs)
+{
+    stm_status rc = stm_fs_reconcile_status(fs);
+    if (rc == STM_OK || rc == STM_EROFS) return;
+    fprintf(stderr, "stratumd: %s: the metadata reconcile did not complete (rc=%d); "
+                    "until a mount completes it, crash orphans, the metadata nodes each "
+                    "mount's last commit freed, and the node frees of every snapshot "
+                    "delete and rollback stay allocated\n",
+            opts->fs_path, (int)rc);
 }
 
 /* A mount that stops rather than roll back past a commit it cannot read, or
@@ -1970,6 +1984,7 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
         return rc;
     }
     say_damaged_datasets(opts, fs);
+    say_reconcile(opts, fs);
 
     int      backlog = opts->backlog > 0 ? opts->backlog
                                           : STM_STRATUMD_DEFAULT_BACKLOG;

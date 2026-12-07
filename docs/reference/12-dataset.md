@@ -379,12 +379,18 @@ nothing of it to commit. Then:
   damaged tree. A dataset marked for a record that does not decode, its
   nodes whole, walks and lets the sweep run. Over a bitmap open could not
   confirm, a read-write mount whose pass fails fails (a read-only mount,
-  which runs no reconcile, serves the rest);
-- while a tree does not walk whole, no mount completes the pass: crash
-  orphans are not swept, and every snapshot delete or rollback lets go of
-  its node-list frees for a later good mount (snapshot.h
-  `boot_lists_unverified`): metadata leaks for as long as the dataset
-  stays damaged;
+  which runs no reconcile, serves the rest). A mark that fails (out of
+  memory) stops the pass like any other reconcile failure: nothing is
+  swept, that tree and the ones after it stay unmarked, and their ops
+  meet the damage one by one, as on a read-only mount.
+  `stm_sync_reconcile_status` keeps how the pass ended, and stratumd
+  reports one that did not complete, whatever stopped it;
+- while a tree does not walk whole, no mount completes the pass, so
+  the metadata nodes each mount's last commit freed (open rebuilds no
+  pending free), crash orphans, and the node-list frees every snapshot
+  delete or rollback lets go of for a later good mount (snapshot.h
+  `boot_lists_unverified`) stay allocated: metadata leaks for as long as
+  the dataset stays damaged;
 - `stm_dataset_destroy` and `stm_dataset_index_set_engine_root` refuse
   it `STM_ECORRUPT`: its tree cannot be walked to free, so its space
   stays allocated. No op destroys a dataset yet: `stm_dataset_destroy`
@@ -399,6 +405,10 @@ marks nothing (the set is sealed): each op that reads the bad node
 answers its error. No write reads another dataset's tree (vote 177: the
 write-time pool walk is a TESTING oracle that passes over a tree that
 does not read, 14-extent), so the rest of the pool writes and commits.
+That also rests on an op loading every node of its own tree that its
+buffered drain and commit will read, with no open engine dropping a
+loaded node: a drain that met an unreadable node of its own tree would
+keep its run and fail every commit of the pool (OPEN-BUGS (cn)).
 
 Nothing is written about the damage: each mount finds it again. The txg
 floor the sweep raises needs none of the damaged tree's records: sync

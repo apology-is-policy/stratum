@@ -125,16 +125,20 @@ under a dataset's DEK: `stm_alloc_reserve` hands out only a gap
 `allocator.tla::NoDoubleAlloc`), and a freed block stays PENDING until
 a commit past its free gen, so it returns only at a later gen
 (`NoReuseInSameGen`, `NonceNeverReused`). Every live reference holds a
-count: the write's reservation, a reflink's `stm_alloc_ref`, and a
-block a snapshot still names keeps its count past the live drop
-(`sync_drop_paddr_locked` lists or retains it). The scan never guarded
+count -- the write's reservation, a reflink's `stm_alloc_ref` -- or is
+a clone's record of a block older than its origin snapshot, whose count
+the origin's lineage holds while the clone's snapshot is held
+(`sync_record_holds_count`); and a block a snapshot still names keeps
+its count past the live drop (`sync_drop_paddr_locked` lists or retains
+it). The scan never guarded
 the nonce: `sync_write_encrypt_store` seals and stores the ciphertext
 before the index insert, so the scan could only find a double
 allocation after the bytes were down, and it never read snapshot
 trees. Cohabit holds by construction: `stm_sync_reflink` copies its
 source record and refuses a cross-dataset link (`STM_EXDEV`). Both
 invariants are still checked at every mount on every build
-(`ex_validate_cross_records`). What the scan cost: O(extents in the
+(`ex_validate_cross_records`; O(N^2) in the pool's extent records, all
+held in RAM: OPEN-BUGS (cp)). What the scan cost: O(extents in the
 pool) per write (`bench/bench_write_pool`), and one node gone bad after
 the mount, in any dataset, failed every write and commit in the pool.
 

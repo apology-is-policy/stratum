@@ -223,6 +223,8 @@ static void dmg_one(bool damage)
     STM_ASSERT_EQ(stm_fs_dataset_damaged(fs, id.b), damage);
     STM_ASSERT(!stm_fs_dataset_damaged(fs, 1));
     STM_ASSERT_EQ(stm_fs_damaged_count(fs), damage ? 1u : 0u);
+    /* The reconcile could not mark b's tree, so it swept nothing. */
+    STM_ASSERT_EQ(stm_fs_reconcile_status(fs), damage ? STM_ECORRUPT : STM_OK);
     /* The set is sealed once the mount hands the fs out. */
     STM_ASSERT_ERR(stm_dataset_index_mark_damaged(
                        stm_sync_dataset_index(stm_fs_sync_for_test(fs)), 1,
@@ -254,6 +256,13 @@ static void dmg_one(bool damage)
     STM_ASSERT_OK(stm_fs_migrate_policy_pass_all(fs, &mp, &ps));
     STM_ASSERT_EQ(ps.last_err, damage ? STM_ECORRUPT : STM_OK);
     if (damage) STM_ASSERT_EQ(ps.last_err_dataset_id, id.b);
+    stm_fs_promote_policy_params pp;
+    memset(&pp, 0, sizeof pp);
+    stm_fs_promote_policy_pass_all_stats pps;
+    memset(&pps, 0, sizeof pps);
+    STM_ASSERT_OK(stm_fs_promote_policy_pass_all(fs, &pp, &pps));
+    STM_ASSERT_EQ(pps.last_err, damage ? STM_ECORRUPT : STM_OK);
+    if (damage) STM_ASSERT_EQ(pps.last_err_dataset_id, id.b);
 
     /* ...and after them it writes and commits: nothing wedged. */
     static const uint8_t later[] = "written after the mount";
@@ -490,29 +499,38 @@ static void dmg_rw_block(uint64_t paddr, uint8_t *buf, bool write)
     close(fd);
 }
 
-/* A node of b's tree that the mount's extent sweep never reads (it holds
- * only names and inodes): the read-only mount, which runs no reconcile,
- * leaves b unmarked; the read-write mount's reconcile walks every node,
- * marks b DAMAGED and sweeps nothing (OPEN-BUGS (ck)). */
-STM_TEST(fs_damage_outside_the_extent_range_is_marked_by_a_read_write_mount)
+/* Smashes a node of dataset `ds`'s tree, not its root, that the mount's
+ * extent sweep never reads (it holds only names and inodes): one a
+ * read-only mount, which runs no reconcile, leaves unmarked. */
+static bool dmg_smash_off_extents(uint64_t ds, uint64_t root)
 {
-    dmg_pool_ids id;
-    dmg_build("dmg_names", 300, &id);
     dmg_paddrs blocks = {0};
-    dmg_tree_blocks(id.b, &blocks);
+    dmg_tree_blocks(ds, &blocks);
     bool found = false;
     static uint8_t keep[4096];
     for (size_t i = 0; i < blocks.n && !found; i++) {
-        if (blocks.p[i] == id.root_b) continue;
+        if (blocks.p[i] == root) continue;
         dmg_rw_block(blocks.p[i], keep, false);
         dmg_smash(blocks.p[i]);
         stm_status ms = STM_OK;
         stm_fs *fs = dmg_mount(true, &ms);
-        bool unmarked = (ms == STM_OK && fs && !stm_fs_dataset_damaged(fs, id.b));
+        bool unmarked = (ms == STM_OK && fs && !stm_fs_dataset_damaged(fs, ds));
         if (fs) STM_ASSERT_OK(stm_fs_unmount(fs));
         if (unmarked) { found = true; break; }
         dmg_rw_block(blocks.p[i], keep, true);      /* not this one: put it back */
     }
+    free(blocks.p);
+    return found;
+}
+
+/* A node of b's tree that the mount's extent sweep never reads: the
+ * read-only mount leaves b unmarked; the read-write mount's reconcile
+ * walks every node, marks b DAMAGED and sweeps nothing (OPEN-BUGS (ck)). */
+STM_TEST(fs_damage_outside_the_extent_range_is_marked_by_a_read_write_mount)
+{
+    dmg_pool_ids id;
+    dmg_build("dmg_names", 300, &id);
+    bool found = dmg_smash_off_extents(id.b, id.root_b);
     STM_ASSERT(found);
     if (found) {
         stm_status ms = STM_OK;
@@ -532,7 +550,52 @@ STM_TEST(fs_damage_outside_the_extent_range_is_marked_by_a_read_write_mount)
             STM_ASSERT_OK(stm_fs_unmount(fs));
         }
     }
-    free(blocks.p);
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* Two datasets damaged outside the extent range: the one read-write
+ * mount's reconcile marks the first and walks on, so one pass names both,
+ * and the rest of the pool serves. */
+STM_TEST(fs_one_reconcile_pass_names_every_damaged_tree)
+{
+    dmg_pool_ids id;
+    dmg_build("dmg_two", 300, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    uint64_t c = 0, rc = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "c", &c));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, c, 0755u, 0, 0, &rc));
+    for (unsigned i = 0; i < 300u; i++) {
+        char nm[40];
+        int n = snprintf(nm, sizeof nm, "another-long-file-name-%04u", i);
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_fs_create_file(fs, c, rc, (const uint8_t *)nm,
+                                         (uint8_t)n, 0644u, 0, 0, &ino));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t root_c = dmg_root_of(fs, c);
+    STM_ASSERT(dmg_root_of(fs, id.b) == id.root_b);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    bool found_b = dmg_smash_off_extents(id.b, id.root_b);
+    bool found_c = dmg_smash_off_extents(c, root_c);
+    STM_ASSERT(found_b && found_c);
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT(stm_fs_dataset_damaged(fs, id.b));
+    STM_ASSERT(stm_fs_dataset_damaged(fs, c));
+    STM_ASSERT(!stm_fs_dataset_damaged(fs, 1));
+    STM_ASSERT_EQ(stm_fs_damaged_count(fs), 2u);
+    STM_ASSERT_EQ(stm_fs_reconcile_status(fs), STM_ECORRUPT);
+    STM_ASSERT(dmg_reads(fs, 1, id.fa, k_bytes_a, sizeof k_bytes_a));
+    STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 0, "N", 1));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);
     unlink(g_key_path);
 }
@@ -634,24 +697,34 @@ STM_TEST(fs_a_clone_of_a_whole_snapshot_is_made)
  * it whole, so it is not marked, and only its own ops meet the fault. A
  * write, a reflink and the commits in dataset 1 go on: no write walks
  * the pool in a production build, and the TESTING build's oracle passes
- * over a tree that does not read. The control is the fault itself: it
- * fired, and b's own read answers it. */
+ * over a tree that does not read. A rollback of b to a fresh snapshot
+ * retires its engine (the mount had read the tree whole) and the epoch
+ * after reads only its internal nodes, so the next walk of its leaves
+ * goes to the device. The control is the fault itself: it fired, and b's
+ * own read answers it. */
 STM_TEST(fs_damage_after_the_mount_spares_the_other_datasets_writes)
 {
     dmg_pool_ids id;
-    dmg_build("dmg_late", 0, &id);
+    dmg_build("dmg_late", 300, &id);
+    dmg_paddrs blocks = {0};
+    dmg_tree_blocks(id.b, &blocks);
+    STM_ASSERT(blocks.n >= 3u && blocks.n <= STM_BDEV_INJECT_READ_RANGES);
     stm_status ms = STM_OK;
     stm_fs *fs = dmg_mount(false, &ms);
     STM_ASSERT_OK(ms);
-    if (!fs) return;
+    if (!fs) { free(blocks.p); return; }
     STM_ASSERT(!stm_fs_dataset_damaged(fs, id.b));
-    /* b's tree was read whole at the mount; drop it so the next walk
-     * goes to the device. */
-    STM_ASSERT_OK(stm_dataset_index_close_engine(
-        stm_sync_dataset_index(stm_fs_sync_for_test(fs)), id.b));
+    uint64_t late = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "late", 1, &late));
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, id.b, late, false));
+    STM_ASSERT_EQ(dmg_root_of(fs, id.b), id.root_b);
     struct stm_bdev *d = stm_fs_bdev_for_test(fs);
-    uint64_t off = stm_paddr_offset(id.root_b) * 4096u;
-    stm_bdev_inject_read_range(d, off, off + 4096u, -1, STM_EIO);
+    for (size_t i = 0; i < blocks.n && blocks.n <= STM_BDEV_INJECT_READ_RANGES; i++) {
+        if (blocks.p[i] == id.root_b) continue;
+        uint64_t off = stm_paddr_offset(blocks.p[i]) * 4096u;
+        stm_bdev_inject_read_range(d, off, off + 4096u, -1, STM_EIO);
+    }
+    free(blocks.p);
 
     static uint8_t data[8192];
     memset(data, 'L', sizeof data);
