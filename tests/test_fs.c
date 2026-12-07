@@ -12067,7 +12067,10 @@ STM_TEST(fs_fsync_reports_a_dropped_run_to_its_incarnation_only) {
     STM_ASSERT_OK(stm_fs_commit(fs));
     const uint64_t other = gen + 1u;
     STM_ASSERT_OK(stm_fs_fsync(fs, 1, g, &other));
-    STM_ASSERT_OK(stm_fs_fsync(fs, 2, g, NULL));         /* another dataset */
+    uint64_t other_ds = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "o", &other_ds));
+    STM_ASSERT_OK(stm_fs_fsync(fs, other_ds, g, NULL));  /* another dataset */
+    STM_ASSERT_ERR(stm_fs_fsync(fs, other_ds + 1u, g, NULL), STM_ENOENT);
     STM_ASSERT_OK(stm_fs_unlink(fs, 1, 1, (const uint8_t *)"g", 1));
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_fsync(fs, 1, g, NULL));          /* no live g */
