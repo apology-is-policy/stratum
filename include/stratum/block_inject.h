@@ -127,16 +127,25 @@ unsigned stm_bdev_iouring_short_for_test(struct stm_bdev *d, size_t max_bytes,
                                          unsigned count);
 
 /*
- * io_uring only, a no-op elsewhere: the next `count` kernel entries that
- * qualify go in as a NOP and complete -ECANCELED, as an entry does when the
- * thread that put it in exits before it starts: they move nothing. With
+ * io_uring only, a no-op answering 0 elsewhere: the next `count` kernel
+ * entries that qualify go in as a NOP, moving nothing, and complete with
+ * -`errnum`, as an entry does that the kernel cancels when the thread that
+ * put it in exits before it starts (ECANCELED), fails for that thread's
+ * absence (EFAULT), interrupts (EINTR) or tells to try again (EAGAIN). With
  * `rests_only`, only entries of an op the kernel did part of qualify; with
  * `in_a_row` > 0, at most that many of an op's entries in a row, counted
  * afresh each time the op moves bytes (the knob's own count, not the
- * backend's).
+ * backend's). Answers how many of the arming it replaces were left.
  */
-void stm_bdev_iouring_cancel_for_test(struct stm_bdev *d, unsigned count,
-                                      bool rests_only, unsigned in_a_row);
+unsigned stm_bdev_iouring_cancel_for_test(struct stm_bdev *d, unsigned count,
+                                          bool rests_only, unsigned in_a_row,
+                                          int errnum);
+
+/*
+ * io_uring only, 0 elsewhere: how many entries since the open went back in
+ * after answering -`errnum` (ECANCELED, EFAULT, EINTR or EAGAIN).
+ */
+uint64_t stm_bdev_iouring_putbacks_for_test(struct stm_bdev *d, int errnum);
 
 /*
  * POSIX only, a no-op elsewhere: from now on the backend makes at most `budget`

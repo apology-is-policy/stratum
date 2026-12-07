@@ -605,15 +605,27 @@ unsigned stm_bdev_iouring_short_for_test(stm_bdev *d, size_t max_bytes, unsigned
     return 0;
 }
 
-void stm_bdev_iouring_cancel_for_test(stm_bdev *d, unsigned count, bool rests_only,
-                                      unsigned in_a_row)
+unsigned stm_bdev_iouring_cancel_for_test(stm_bdev *d, unsigned count, bool rests_only,
+                                          unsigned in_a_row, int errnum)
 {
 #if STM_HAVE_IOURING
     if (d && d->caps.backend == STM_BDEV_BACKEND_IOURING)
-        stm_iouring_cancel_entries(d, count, rests_only, in_a_row);
+        return stm_iouring_cancel_entries(d, count, rests_only, in_a_row, errnum);
 #else
-    (void)d; (void)count; (void)rests_only; (void)in_a_row;
+    (void)d; (void)count; (void)rests_only; (void)in_a_row; (void)errnum;
 #endif
+    return 0;
+}
+
+uint64_t stm_bdev_iouring_putbacks_for_test(stm_bdev *d, int errnum)
+{
+#if STM_HAVE_IOURING
+    if (d && d->caps.backend == STM_BDEV_BACKEND_IOURING)
+        return stm_iouring_putbacks(d, errnum);
+#else
+    (void)d; (void)errnum;
+#endif
+    return 0;
 }
 
 void stm_bdev_posix_alloc_budget_for_test(stm_bdev *d, int budget)

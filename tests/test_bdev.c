@@ -416,33 +416,40 @@ STM_TEST(bdev_iouring_a_failed_entry_that_can_pass_is_waited_out) {
     unlink(g_tmp_path);
 }
 
+/* The answers an entry goes back in for. */
+static const int k_goes_back[] = { ECANCELED, EFAULT, EINTR, EAGAIN };
+
 /* An entry is the thread's that put it in, and the kernel cancels it when that thread exits
- * before it starts: a reaper puts in the rest of other threads' ops. A cancelled entry moved
- * nothing (the knob's is a NOP), so it goes back in: a read, a write and an fsync, and each rest
- * of a write cut to 512-byte entries cancelled once. Counting the cancel as done leaves the
- * bytes unmoved. */
-STM_TEST(bdev_iouring_a_cancelled_entry_goes_back_in) {
+ * before it starts: a reaper puts in the rest of other threads' ops. An entry that answers so,
+ * or one of the other answers that go back in, moved nothing (the knob's is a NOP), so it goes
+ * back in: a read, a write and an fsync, for each answer, and each rest of a write cut to
+ * 512-byte entries. Counting the answer as done leaves the bytes unmoved. */
+STM_TEST(bdev_iouring_an_entry_that_moved_nothing_goes_back_in) {
     stm_bdev *d = NULL;
     if (!open_iouring("uring_cancel", 0, &d)) return;
     STM_ASSERT_OK(stm_bdev_resize(d, 64 * 1024));
     uint8_t w[4096], r[4096];
-    for (unsigned k = 0; k < sizeof w; k++) w[k] = (uint8_t)(k * 7u + k / 512u + 1u);
-
-    stm_bdev_iouring_cancel_for_test(d, 3, false, 0);
-    STM_ASSERT_OK(stm_bdev_write(d, 0, w, sizeof w));
-    stm_bdev_iouring_cancel_for_test(d, 2, false, 0);
-    memset(r, 0, sizeof r);
-    STM_ASSERT_OK(stm_bdev_read(d, 0, r, sizeof r));
-    STM_ASSERT_EQ(memcmp(w, r, sizeof w), 0);
-    stm_bdev_iouring_cancel_for_test(d, 1, false, 0);
-    STM_ASSERT_OK(stm_bdev_fsync(d));
+    for (unsigned e = 0; e < sizeof k_goes_back / sizeof k_goes_back[0]; e++) {
+        int err = k_goes_back[e];
+        for (unsigned k = 0; k < sizeof w; k++) w[k] = (uint8_t)(k * 7u + k / 512u + e + 1u);
+        STM_ASSERT_EQ(stm_bdev_iouring_cancel_for_test(d, 3, false, 0, err), 0u);
+        STM_ASSERT_OK(stm_bdev_write(d, 0, w, sizeof w));
+        STM_ASSERT_EQ(stm_bdev_iouring_cancel_for_test(d, 2, false, 0, err), 0u);
+        memset(r, 0, sizeof r);
+        STM_ASSERT_OK(stm_bdev_read(d, 0, r, sizeof r));
+        STM_ASSERT_EQ(memcmp(w, r, sizeof w), 0);
+        STM_ASSERT_EQ(stm_bdev_iouring_cancel_for_test(d, 1, false, 0, err), 0u);
+        STM_ASSERT_OK(stm_bdev_fsync(d));
+        STM_ASSERT_EQ(stm_bdev_iouring_cancel_for_test(d, 0, false, 0, 0), 0u);
+        STM_ASSERT_EQ(stm_bdev_iouring_putbacks_for_test(d, err), 6u);
+    }
 
     (void)stm_bdev_iouring_short_for_test(d, 512, UINT_MAX);
-    stm_bdev_iouring_cancel_for_test(d, UINT_MAX, true, 1);
+    (void)stm_bdev_iouring_cancel_for_test(d, UINT_MAX, true, 1, ECANCELED);
     for (unsigned k = 0; k < sizeof w; k++) w[k] = (uint8_t)(k * 13u + 1u);
     STM_ASSERT_OK(stm_bdev_write(d, 8192, w, sizeof w));
     /* Seven rests, each cancelled once. */
-    stm_bdev_iouring_cancel_for_test(d, 0, false, 0);
+    STM_ASSERT_EQ(stm_bdev_iouring_cancel_for_test(d, 0, false, 0, 0), UINT_MAX - 7u);
     (void)stm_bdev_iouring_short_for_test(d, 0, 0);
     memset(r, 0, sizeof r);
     STM_ASSERT_OK(stm_bdev_read(d, 8192, r, sizeof r));
@@ -451,25 +458,30 @@ STM_TEST(bdev_iouring_a_cancelled_entry_goes_back_in) {
     unlink(g_tmp_path);
 }
 
-/* An op the kernel will not run fails once its 65th entry in a row moves nothing, instead of
- * going back in for ever, and the device takes ops after it; 64 in a row still complete it. */
-STM_TEST(bdev_iouring_an_op_cancelled_64_times_in_a_row_fails_once) {
+/* 64 entries in a row that move nothing still complete an op; the 65th fails it STM_EIO, for
+ * each answer (so a persistent -EAGAIN reaches no caller as a lock conflict), once, and the
+ * device takes ops after it. */
+STM_TEST(bdev_iouring_64_put_backs_complete_an_op_and_the_65th_fails_it) {
     stm_bdev *d = NULL;
     if (!open_iouring("uring_cancel_cap", 0, &d)) return;
     STM_ASSERT_OK(stm_bdev_resize(d, 64 * 1024));
     uint8_t w[4096], r[4096];
-    memset(w, 0x3c, sizeof w);
-    stm_bdev_iouring_cancel_for_test(d, 64, false, 0);
-    STM_ASSERT_OK(stm_bdev_write(d, 0, w, sizeof w));
-    STM_ASSERT_OK(stm_bdev_read(d, 0, r, sizeof r));
-    STM_ASSERT_EQ(memcmp(w, r, sizeof w), 0);
+    for (unsigned e = 0; e < sizeof k_goes_back / sizeof k_goes_back[0]; e++) {
+        int err = k_goes_back[e];
+        memset(w, 0x3c + (int)e, sizeof w);
+        STM_ASSERT_EQ(stm_bdev_iouring_cancel_for_test(d, 64, false, 0, err), 0u);
+        STM_ASSERT_OK(stm_bdev_write(d, 0, w, sizeof w));
+        STM_ASSERT_OK(stm_bdev_read(d, 0, r, sizeof r));
+        STM_ASSERT_EQ(memcmp(w, r, sizeof w), 0);
 
-    memset(w, 0x5d, sizeof w);
-    stm_bdev_iouring_cancel_for_test(d, 65, false, 0);
-    STM_ASSERT_ERR(stm_bdev_write(d, 4096, w, sizeof w), STM_EIO);
-    STM_ASSERT_OK(stm_bdev_write(d, 8192, w, sizeof w));
-    STM_ASSERT_OK(stm_bdev_read(d, 8192, r, sizeof r));
-    STM_ASSERT_EQ(memcmp(w, r, sizeof w), 0);
+        memset(w, 0x5d + (int)e, sizeof w);
+        STM_ASSERT_EQ(stm_bdev_iouring_cancel_for_test(d, 65, false, 0, err), 0u);
+        STM_ASSERT_ERR(stm_bdev_write(d, 4096, w, sizeof w), STM_EIO);
+        STM_ASSERT_EQ(stm_bdev_iouring_cancel_for_test(d, 0, false, 0, 0), 0u);
+        STM_ASSERT_OK(stm_bdev_write(d, 8192, w, sizeof w));
+        STM_ASSERT_OK(stm_bdev_read(d, 8192, r, sizeof r));
+        STM_ASSERT_EQ(memcmp(w, r, sizeof w), 0);
+    }
     stm_bdev_close(d);
     unlink(g_tmp_path);
 }
@@ -483,9 +495,9 @@ STM_TEST(bdev_iouring_a_part_moved_starts_the_count_again) {
     uint8_t w[4096], r[4096];
     for (unsigned k = 0; k < sizeof w; k++) w[k] = (uint8_t)(k * 5u + 3u);
     (void)stm_bdev_iouring_short_for_test(d, 512, UINT_MAX);
-    stm_bdev_iouring_cancel_for_test(d, UINT_MAX, true, 40);
+    (void)stm_bdev_iouring_cancel_for_test(d, UINT_MAX, true, 40, ECANCELED);
     STM_ASSERT_OK(stm_bdev_write(d, 0, w, sizeof w));
-    stm_bdev_iouring_cancel_for_test(d, 0, false, 0);
+    STM_ASSERT_EQ(stm_bdev_iouring_cancel_for_test(d, 0, false, 0, 0), UINT_MAX - 280u);
     (void)stm_bdev_iouring_short_for_test(d, 0, 0);
     memset(r, 0, sizeof r);
     STM_ASSERT_OK(stm_bdev_read(d, 0, r, sizeof r));
@@ -519,8 +531,9 @@ static void *cold_read_submitter(void *arg)
 }
 
 /* The real path, Linux and a disk only: a read of a file out of the page cache waits for its
- * pages, and the kernel runs that wait's retry as the thread that put the read in. That thread
- * has exited, so the kernel fails it (-EFAULT): it moved nothing and goes back in. */
+ * pages, and the kernel runs that wait's retry as the thread that put the read in. Once that
+ * thread has exited, the kernel fails it (-EFAULT): it moved nothing and goes back in. The note
+ * says how many reads met it; on an SD card most do. */
 STM_TEST(bdev_iouring_a_cold_read_whose_thread_exits_completes) {
     stm_bdev *d = NULL;
     if (!open_iouring("uring_cold", 0, &d)) return;
@@ -542,21 +555,40 @@ STM_TEST(bdev_iouring_a_cold_read_whose_thread_exits_completes) {
     STM_ASSERT_OK(stm_bdev_fsync(d));
     int fd = open(g_tmp_path, O_RDONLY);
     STM_ASSERT(fd >= 0);
-    for (unsigned round = 0; round < 16u && fd >= 0; round++) {
+    bool stuck = false;
+    for (unsigned round = 0; round < 16u && fd >= 0 && !stuck; round++) {
         STM_ASSERT_EQ(posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED), 0);
         memset(r, 0, COLD_LEN);
         cold_read c = { .d = d, .buf = r, .len = COLD_LEN };
         atomic_init(&c.done, false);
         pthread_t th;
-        STM_ASSERT_EQ(pthread_create(&th, NULL, cold_read_submitter, &c), 0);
+        int pc = pthread_create(&th, NULL, cold_read_submitter, &c);
+        STM_ASSERT_EQ(pc, 0);
+        if (pc != 0) break;
         STM_ASSERT_EQ(pthread_join(th, NULL), 0);
         STM_ASSERT_OK(c.submit);
-        while (c.submit == STM_OK && !atomic_load(&c.done))
-            STM_ASSERT(stm_bdev_wait_completion(d, 4) >= 0);
+        if (c.submit != STM_OK) break;
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        while (!atomic_load(&c.done)) {
+            int n = stm_bdev_wait_completion(d, 4);
+            STM_ASSERT(n >= 0);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            if (n < 0 || t1.tv_sec - t0.tv_sec > 20) { stuck = true; break; }
+        }
+        /* A read lost in flight would leave the device's close to drop it under us. */
+        STM_ASSERT_FALSE(stuck);
+        if (stuck) break;
         STM_ASSERT_OK(c.status);
         STM_ASSERT_EQ(memcmp(w, r, COLD_LEN), 0);
     }
     if (fd >= 0) close(fd);
+    /* Whether a read met its gone thread's retry here depends on the host: a page wake after the
+     * thread is gone. Zero says only that this run did not see the path. */
+    uint64_t met = stm_bdev_iouring_putbacks_for_test(d, EFAULT);
+    printf("note: %llu of 16 cold reads met their exited thread's retry (-EFAULT) here%s\n",
+           (unsigned long long)met, met == 0 ? "; the path was not witnessed" : "");
+    if (stuck) return;   /* the kernel may still write r: leave both to the process's end */
     free(w);
     free(r);
     stm_bdev_close(d);
