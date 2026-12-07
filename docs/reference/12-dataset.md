@@ -383,11 +383,16 @@ nothing of it to commit. Then:
 - while a tree does not walk whole, no mount completes the pass: crash
   orphans are not swept, and every snapshot delete or rollback lets go of
   its node-list frees for a later good mount (snapshot.h
-  `boot_lists_unverified`): metadata leaks until the damaged dataset is
-  gone;
+  `boot_lists_unverified`): metadata leaks for as long as the dataset
+  stays damaged;
 - `stm_dataset_destroy` and `stm_dataset_index_set_engine_root` refuse
   it `STM_ECORRUPT`: its tree cannot be walked to free, so its space
-  stays allocated (OPEN-BUGS (cj): destroy-with-leak, vote pending).
+  stays allocated. No op destroys a dataset yet: `stm_dataset_destroy`
+  is the index's own, used only by create-dataset and clone to undo a
+  dataset they have just made empty (OPEN-BUGS (cl)). Votes 178-180 make
+  a dataset destroy the next chunk: it refuses the root, a dataset with
+  children or snapshots, frees what reads of a damaged tree and leaves
+  the rest allocated, and ends the leak above.
 
 Damage that appears after the mount, in a tree the mount read whole,
 marks nothing (the set is sealed): each op that reads the bad node

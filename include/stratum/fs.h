@@ -2169,8 +2169,9 @@ bool stm_fs_dataset_locked(stm_fs *fs, uint64_t dataset_id);
  * The cost of keeping one: while a dataset's tree does not walk whole, no
  * mount's bootstrap reconcile completes, so crash-orphaned metadata nodes
  * are not swept and every snapshot delete or rollback lets go of its
- * node-list frees for a later mount that never comes: metadata leaks
- * until the damaged dataset is gone. A read-write mount over a bootstrap
+ * node-list frees for a later mount that never comes: metadata leaks for
+ * as long as the dataset stays damaged, and no op destroys a dataset yet
+ * (OPEN-BUGS (cl)). A read-write mount over a bootstrap
  * bitmap it could not confirm fails (mount read-only to reach the rest).
  * Mounting read-write also lets later commits reuse what the damaged
  * commit's older state held; mount read-only first when the damaged
