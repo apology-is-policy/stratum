@@ -289,6 +289,8 @@ static wall_fill fill_beside(unsigned k)
     return f;
 }
 
+/* The fill ends within about one xattr of the wall, some 5 nodes, so 40
+ * empty datasets show a node each eight times over. */
 STM_TEST(fs_datasets_nothing_writes_cost_admission_no_node) {
     wall_fill a = fill_beside(0);
     wall_fill b = fill_beside(40);
@@ -560,9 +562,10 @@ STM_TEST(fs_a_rollback_keeps_the_deletes_reserve_for_the_tree_it_restores) {
  * writes its own guard (a dataset or clone create), a create, a
  * snapshot's record (inserted after the snapshot's own commit, which
  * keeps the reserve only for what came before it), a delete in a dataset
- * a snapshot shares nodes with -- and not otherwise: a rollback only
- * frees (its swap follows its first commit, both under fs->global EX),
- * and a delete nothing shares frees what it rewrites. */
+ * a snapshot shares nodes with, a rollback's second commit (it keeps the
+ * reserve for the tree it restores; its first carries only what its epoch
+ * admitted) -- and not otherwise: a delete nothing shares frees what it
+ * rewrites. */
 STM_TEST(fs_each_op_that_grows_the_metadata_floors_its_commit) {
     make_tmp("bn_mark");
     stm_fs_format_opts fopts = default_format_opts();

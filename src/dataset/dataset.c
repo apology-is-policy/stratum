@@ -1760,9 +1760,9 @@ stm_status stm_dataset_index_verify_engine_at(stm_dataset_index *idx,
                                                  uint64_t root_gen,
                                                  const uint8_t root_csum[32],
                                                  stm_btree_engine_debt *out_debt) {
+    if (out_debt) memset(out_debt, 0, sizeof *out_debt);
     if (!idx) return STM_EINVAL;
     if (dataset_id == 0) return STM_EINVAL;
-    if (out_debt) memset(out_debt, 0, sizeof *out_debt);
 
     must_lock(&idx->lock);
     /* Storage + crypt must be bound — same precondition as

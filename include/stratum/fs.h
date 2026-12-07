@@ -2185,7 +2185,11 @@ bool stm_fs_dataset_locked(stm_fs *fs, uint64_t dataset_id);
  * verify, a view naming a free block), STM_EBADTAG (the triple's verify),
  * STM_ENOENT (snapshot unknown / belongs to a different dataset),
  * STM_ECOMPROMISED (marked + not forced), STM_EBUSY (a newer snapshot this
- * rollback would destroy is held or cloned), STM_EWEDGED, STM_EROFS. A post-swap commit failure is
+ * rollback would destroy is held or cloned), STM_EWEDGED, STM_EROFS, and
+ * any error reading the snapshot tree's debt with its verify. After the
+ * first commit: STM_ENOSPC when the second commit cannot keep the deletes'
+ * reserve priced on the restored tree, even after a pressure commit (the
+ * dataset is as if the caller had committed). A post-swap commit failure is
  * crash-equivalent and wedges the fs (R154 Q2).
  */
 STM_MUST_USE

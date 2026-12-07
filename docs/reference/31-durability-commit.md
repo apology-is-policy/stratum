@@ -314,8 +314,8 @@ commit with the name intact (the tombstone never committed).
 first commit carries its drain of the dirty buffer and whatever its
 epoch admitted, as any commit does. Its second carries the swap, the
 inode floors, the view's counts, the newer snapshots' detach, the reclaim
-and the dead lists' clear: no engine node (the first commit drained every
-tree, and nothing writes one since) and every store at most the size it
+and the dead lists' clear: no engine node (nothing writes a tree between
+the two commits, so every engine commits idle) and every store at most the size it
 is (the swap rewrites a dataset entry in place; the rest frees,
 dereferences and drops; `fs_admit_check_stores` checks it). So the second
 commit claims nothing, but is admitted as a growing one after the first
@@ -326,9 +326,10 @@ with the triple's verify before the drain,
 `stm_dataset_index_verify_engine_at`). A snapshot an older pool took can
 hold messages at rest that the live tree has since drained, so its delete
 can cost several times the live tree's. Refused even after the pressure
-commit, the rollback answers `STM_ENOSPC` with only its first commit
-made: that commit made durable what was written, and nothing the rollback
-discards is gone.
+commit, the rollback answers `STM_ENOSPC` with only its first commit and
+that pressure commit made: they made durable what was written, and nothing
+the rollback discards is gone (as INV-4 asks: the refused rollback mutated
+nothing a commit by the caller would not have).
 
 **Trees no op writes.** Admission reads every dataset's debt each epoch,
 which opens its engine. An engine with nothing to commit -- a durable
@@ -359,7 +360,10 @@ commit charges more store units than that reserve held, and when any
 commit after an epoch whose whole deletes' reserve fit what it had
 available leaves the next epoch, pricing its trees afresh, needing a larger
 reserve than is available (`fs_admit_reset`; a pool mounted short of the
-reserve is held to it from the first epoch that has it).
+reserve is held to it from the first epoch that has it, and so is the
+epoch in which a dataset no epoch read since mount first reads), and when
+a rollback priced its dataset's delete otherwise than the next epoch reads
+it on the restored tree.
 Test fixtures that write below the fs claim with
 `stm_fs_claim_raw_for_test`. Early reuse of PENDING nodes is not reached
 through the fs at the wall: about 129 of 504 nodes stay free at an 8 MiB

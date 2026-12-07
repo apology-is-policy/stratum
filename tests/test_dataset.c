@@ -3048,4 +3048,14 @@ STM_TEST(dataset_finalize_goes_on_past_a_failed_engine) {
     stm_ebr_thread_free(me);
 }
 
+STM_TEST(dataset_verify_engine_at_zeroes_the_debt_on_every_error) {
+    stm_btree_engine_debt d;
+    uint8_t csum[32] = {0};
+    memset(&d, 0xAA, sizeof d);
+    STM_ASSERT_ERR(stm_dataset_index_verify_engine_at(NULL, 1, 0, 0, csum, &d),
+                   STM_EINVAL);
+    STM_ASSERT_EQ(d.internal, 0u);
+    STM_ASSERT_EQ(d.msgs, 0u);
+}
+
 STM_TEST_MAIN("dataset")

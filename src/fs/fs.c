@@ -440,6 +440,10 @@ struct stm_fs {
     /* The last epoch's whole deletes' reserve fit what it had available:
      * every commit since must keep it so (INV-2). */
     bool              check_inv2_held;
+    /* A rollback's priced delete for dataset check_rb_ds, which the next
+     * epoch's read of the restored tree must equal. */
+    bool              check_rb_armed;
+    uint64_t          check_rb_ds, check_rb_res;
     /* fs_testing.h's knobs; they die with the fs, so a test that fails
      * while one is armed cannot leave it to the next. */
     stm_status free_fail_next;
@@ -2866,8 +2870,28 @@ static void fs_admit_reset(stm_fs *fs)
 
     pthread_mutex_lock(&fs->admit_mu);
     uint64_t engines = 0;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    bool first_read = false;
+#endif
     for (size_t i = 0; s == STM_OK && i < n; i++) {
         fs_admit_eng_refresh(fs, &tab[i]);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        if (tab[i].err == STM_OK) {
+            const fs_admit_eng *old = fs_admit_find(fs, tab[i].ds);
+            if (old && old->err != STM_OK && old->res == 0u)
+                first_read = true;
+            if (fs->check_rb_armed && tab[i].ds == fs->check_rb_ds &&
+                tab[i].res != fs->check_rb_res) {
+                fprintf(stderr, "STRATUM-FS TESTING: a rollback priced "
+                        "dataset %llu's delete at %llu nodes, its restored "
+                        "tree reads %llu\n",
+                        (unsigned long long)tab[i].ds,
+                        (unsigned long long)fs->check_rb_res,
+                        (unsigned long long)tab[i].res);
+                abort();
+            }
+        }
+#endif
         /* A dataset whose debt did not read commits idle, so its tree is
          * the one the last epoch's entry priced a delete in (a rollback
          * prices the tree it makes live there before its commit,
@@ -2918,11 +2942,16 @@ static void fs_admit_reset(stm_fs *fs)
             abort();
         }
     }
+    fs->check_rb_armed = false;
     /* INV-2 as this epoch prices it, kept by every commit once it held: a
      * tree a commit made live (a rollback's) prices its delete afresh. A
      * pool mounted short of it (an older pool's state, not one admitted
-     * ops reached) is held to it from the first epoch that has it. */
-    if (s == STM_OK) {
+     * ops reached) is held to it from the first epoch that has it, and so
+     * is the epoch a dataset no epoch read since mount first reads in (it
+     * kept no delete until then, 31.2.3). */
+    if (s == STM_OK && first_read) {
+        fs->check_inv2_held = false;
+    } else if (s == STM_OK) {
         uint64_t rn = 0, rg = 0;
         fs_admit_reserve(fs, &fs->admit_growth, fs->admit_engines, false,
                          &rn, &rg, NULL);
@@ -3188,8 +3217,9 @@ static stm_status fs_admit_priced_try(stm_fs *fs, uint64_t ds, uint64_t res)
     return s;
 }
 
-/* A rollback's second commit writes no engine node (the first drained
- * every tree and nothing writes one since) and every store at most the
+/* A rollback's second commit writes no engine node (nothing writes a
+ * tree between its two commits, so every engine commits idle) and every
+ * store at most the
  * size it is (the swap rewrites a dataset entry in place; the reclaim,
  * the detach and the dead lists' clear only free, dereference and drop),
  * so it claims nothing. It keeps the deletes' reserve, with the rolled
@@ -15143,7 +15173,9 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * data blocks -- runs BEFORE the destructive dirty-buffer drain. A
      * refused rollback is
      * therefore a true no-op: no buffered write is touched. Only after
-     * validation passes does drain -> commit -> swap -> commit run; a failed
+     * validation passes does drain -> commit -> swap -> commit run; the
+     * one refusal after the first commit, the second commit's admission
+     * (STM_ENOSPC), leaves only what a commit by the caller would; a failed
      * commit is crash-equivalent and wedges (R154 Q2). Validating
      * after the drain would be silent data loss disguised as a clean
      * refusal — the drain pops buffered writes into the engine in-memory
@@ -15340,6 +15372,15 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
     /* What follows joins the second commit, admitted here: refused, the
      * rollback stops as the refusals below do, at the first commit. */
     s = fs_admit_rollback(fs, dataset_id, restored_res);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (s == STM_OK) {
+        pthread_mutex_lock(&fs->admit_mu);
+        fs->check_rb_armed = true;
+        fs->check_rb_ds    = dataset_id;
+        fs->check_rb_res   = restored_res;
+        pthread_mutex_unlock(&fs->admit_mu);
+    }
+#endif
     if (s != STM_OK) {
         free(view_data.v);
         free(newer_ids);

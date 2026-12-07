@@ -730,8 +730,9 @@ stm_status stm_btree_engine_stats_get(stm_btree_engine *eng,
 typedef struct {
     uint64_t internal;      /* internal nodes                              */
     uint64_t leaves;        /* leaf nodes                                  */
-    uint64_t msgs;          /* messages buffered in internal nodes (0 once */
-                            /* this handle has committed: commits drain)   */
+    uint64_t msgs;          /* messages buffered in internal nodes (a      */
+                            /* commit that writes the tree drains them; an */
+                            /* idle commit keeps them at rest)             */
     uint64_t msg_puts;      /*   of which inserts                          */
     uint64_t msg_put_bytes; /*   leaf bytes those inserts take             */
     uint64_t n_put;         /* inserts prepended since the last commit     */
