@@ -4214,6 +4214,9 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
          * with no extents the walk is a no-op; for hydrated pools the
          * walk raises s2->extent_idx->current_txg to the persisted
          * max so post-mount writes pass BirthTxgBound. */
+        /* (ca): a dataset whose own tree fails this walk is marked
+         * DAMAGED and the pool mounts without it; the reconcile below
+         * then stops at it, so nothing is swept this mount. */
         stm_status mv = stm_extent_index_mount_validate(s2->extent_idx);
         if (mv != STM_OK) { stm_sync_close(s2); return mv; }
 
@@ -7802,6 +7805,16 @@ bool stm_sync_dataset_locked(stm_sync *s, uint64_t dataset_id)
     bool locked = sync_dek_map_locked(dek_map_load(s), dataset_id);
     stm_ebr_exit(ebr);
     return locked;
+}
+
+bool stm_sync_dataset_damaged(stm_sync *s, uint64_t dataset_id)
+{
+    return s && stm_dataset_index_damaged(s->dataset_idx, dataset_id);
+}
+
+size_t stm_sync_damaged_count(stm_sync *s)
+{
+    return s ? stm_dataset_index_damaged_count(s->dataset_idx) : 0u;
 }
 
 /* P6-clone: callback the snapshot module invokes during delete to

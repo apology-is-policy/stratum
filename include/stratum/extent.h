@@ -1324,8 +1324,20 @@ stm_status stm_extent_index_attach_dataset_index(stm_extent_index *idx,
  *   - Length / origin / off+len-overflow per-record invariants from
  *     ex_decode_value.
  *
- * Returns STM_OK on a clean sweep; STM_ECORRUPT on any invariant
- * violation; STM_EINVAL pre-attach.
+ * A dataset whose own walk fails with damage (a node that does not
+ * read or check: STM_ECORRUPT, STM_EBADTAG, STM_EIO; a record that does
+ * not decode) is marked DAMAGED (stm_dataset_index_mark_damaged) and
+ * the sweep goes on without it: its records leave the cross-pool
+ * checks, and the pool mounts without the dataset (OPEN-BUGS (ca)). The
+ * txg floor needs none of its records: the sync raises current_txg to
+ * the pool's current_gen after the load. Every later walk of the index
+ * leaves a damaged dataset out.
+ *
+ * Returns STM_OK on a clean sweep (damaged datasets included);
+ * STM_ECORRUPT when records of trees that walked whole break a
+ * cross-pool invariant (neither tree can be blamed, so the pool is
+ * refused); a mark's own failure (STM_ENOMEM, STM_EBUSY); any other
+ * walk status; STM_EINVAL pre-attach.
  */
 STM_MUST_USE
 stm_status stm_extent_index_mount_validate(stm_extent_index *idx);

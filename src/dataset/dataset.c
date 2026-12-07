@@ -215,6 +215,15 @@ struct stm_dataset_index {
      * soundness violation per R62 + R63 audits). */
     _Atomic uint64_t prop_mutation_gen;
 
+    /* Datasets whose live tree failed its check at mount (OPEN-BUGS (ca)):
+     * every engine get refuses them, nothing reads or writes their tree.
+     * Written only by stm_dataset_index_mark_damaged while sync open owns
+     * the index alone, and fixed for the index's life after, so readers
+     * on other threads read it without the lock (the open hands the sync
+     * over after the last write). */
+    uint64_t        *damaged;
+    size_t           n_damaged;
+
     /*
      * 9.7-impl-1c per-dataset metadata-tree engine substrate (storage
      * + crypt templates).
@@ -480,6 +489,7 @@ void stm_dataset_index_close(stm_dataset_index *idx) {
      * production caller). Always safe: drain reclaims only epoch-safe objects. */
     stm_ebr_drain();
     pthread_mutex_destroy(&idx->lock);
+    free(idx->damaged);
     free(idx->slots);
     free(idx);
 }
@@ -575,6 +585,51 @@ stm_status stm_dataset_create_child(stm_dataset_index *idx,
     return STM_OK;
 }
 
+static bool ds_damaged(const stm_dataset_index *idx, uint64_t id) {
+    for (size_t i = 0; i < idx->n_damaged; i++)
+        if (idx->damaged[i] == id) return true;
+    return false;
+}
+
+bool stm_dataset_index_damaged(const stm_dataset_index *idx, uint64_t id) {
+    return idx != NULL && ds_damaged(idx, id);
+}
+
+size_t stm_dataset_index_damaged_count(const stm_dataset_index *idx) {
+    return idx != NULL ? idx->n_damaged : 0u;
+}
+
+stm_status stm_dataset_index_mark_damaged(stm_dataset_index *idx,
+                                          uint64_t id) {
+    if (!idx || id == 0) return STM_EINVAL;
+    must_lock(&idx->lock);
+    size_t s = find_slot_locked(idx, id);
+    if (s == (size_t)-1 || !idx->slots[s]->present) {
+        must_unlock(&idx->lock);
+        return STM_ENOENT;
+    }
+    if (ds_damaged(idx, id)) {
+        must_unlock(&idx->lock);
+        return STM_OK;
+    }
+    if (slot_engine_pinned(idx->slots[s])) {
+        must_unlock(&idx->lock);
+        return STM_EBUSY;
+    }
+    uint64_t *nd = realloc(idx->damaged, (idx->n_damaged + 1u) * sizeof *nd);
+    if (!nd) {
+        must_unlock(&idx->lock);
+        return STM_ENOMEM;
+    }
+    idx->damaged = nd;
+    idx->damaged[idx->n_damaged++] = id;
+    /* The failed walk's engine holds nodes of a tree that did not read
+     * whole; closed, the commit cascade has nothing of it to commit. */
+    dataset_engine_close_locked(idx->slots[s]);
+    must_unlock(&idx->lock);
+    return STM_OK;
+}
+
 stm_status stm_dataset_destroy(stm_dataset_index *idx, uint64_t id) {
     if (!idx) return STM_EINVAL;
     if (id == STM_DATASET_ROOT_ID) return STM_EINVAL;
@@ -584,6 +639,11 @@ stm_status stm_dataset_destroy(stm_dataset_index *idx, uint64_t id) {
     if (s == (size_t)-1 || !idx->slots[s]->present) {
         must_unlock(&idx->lock);
         return STM_ENOENT;
+    }
+    /* Its tree cannot be walked, so its nodes and blocks cannot be freed. */
+    if (ds_damaged(idx, id)) {
+        must_unlock(&idx->lock);
+        return STM_ECORRUPT;
     }
     if (has_children_locked(idx, id)) {
         must_unlock(&idx->lock);
@@ -1625,6 +1685,7 @@ static stm_status dataset_get_engine_locked(stm_dataset_index *idx,
 #endif
     size_t s = find_slot_locked(idx, dataset_id);
     if (s == (size_t)-1 || !idx->slots[s]->present) return STM_ENOENT;
+    if (ds_damaged(idx, dataset_id)) return STM_ECORRUPT;
     stm_status rc = dataset_engine_open_locked(idx, idx->slots[s]);
     if (rc != STM_OK) return rc;
     *out_engine = idx->slots[s]->engine;
@@ -1713,6 +1774,10 @@ stm_status stm_dataset_index_set_engine_root(stm_dataset_index *idx,
         return STM_ENOENT;
     }
     dataset_slot *slot = idx->slots[s];
+    if (ds_damaged(idx, dataset_id)) {
+        must_unlock(&idx->lock);
+        return STM_ECORRUPT;
+    }
 
     /* An un-finalised commit flush in progress is a caller-sequencing
      * bug — refuse rather than tear an engine down mid-three-phase. A
@@ -2269,6 +2334,9 @@ stm_status stm_dataset_index_reconcile_mark(stm_dataset_index *idx,
         if (!slot->present) continue;
         if (dataset_triple_is_empty(slot->e.di_tree_root, slot->e.di_root_gen))
             continue;
+        /* Its nodes cannot be marked, and a sweep would free them as
+         * orphans for the next allocation to overwrite. */
+        if (ds_damaged(idx, slot->e.id)) { s = STM_ECORRUPT; break; }
         bool was_open = (slot->engine != NULL);
         s = dataset_engine_open_locked(idx, slot);
         if (s != STM_OK) break;

@@ -627,10 +627,27 @@ static int ex_global_scan_adapter(const void *k, size_t klen,
  *     Each attempt resolves the engine inside the pin that covers its
  *     scan, so the pin alone keeps a concurrently retired engine
  *     alive. */
-static stm_status ex_global_walk_locked(stm_extent_index *idx,
-                                            ex_global_record_cb cb,
-                                            void *ctx,
-                                            bool concurrent_retry) {
+/* A walk's answer about one dataset's tree that names damage on disk
+ * (a node that does not read or check, a record that does not decode)
+ * rather than a fault of the walk itself. */
+static bool ex_status_is_damage(stm_status st) {
+    return st == STM_ECORRUPT || st == STM_EBADTAG || st == STM_EIO;
+}
+
+/* Answers STM_OK to go on past dataset `ds`, whose walk failed with
+ * damage `why`, or a status that ends the walk. */
+typedef stm_status (*ex_damage_cb)(uint64_t ds, stm_status why, void *ctx);
+
+/* A DAMAGED dataset (stm_dataset_index_mark_damaged) is never walked:
+ * its tree is not read, and what a walk learns of the pool leaves its
+ * records out. With `on_damage`, a dataset whose walk fails with damage
+ * goes to it instead of ending the walk. */
+static stm_status ex_global_walk_damage_locked(stm_extent_index *idx,
+                                               ex_global_record_cb cb,
+                                               void *ctx,
+                                               bool concurrent_retry,
+                                               ex_damage_cb on_damage,
+                                               void *damage_ctx) {
     if (idx->ds_idx == NULL) return STM_EINVAL;
 
     /* Phase 1: collect PRESENT dataset ids. */
@@ -658,6 +675,7 @@ static stm_status ex_global_walk_locked(stm_extent_index *idx,
 
     for (size_t i = 0; i < dc.n; i++) {
         uint64_t ds = dc.ids[i];
+        if (stm_dataset_index_damaged(idx->ds_idx, ds)) continue;
         ex_global_scan_ctx gc = { .user_cb = cb, .user_ctx = ctx,
                                     .ds = ds, .user_signal = 0,
                                     .err = STM_OK };
@@ -695,14 +713,27 @@ static stm_status ex_global_walk_locked(stm_extent_index *idx,
             if (es == STM_ENOENT) continue;    /* concurrent destroy; skip */
         }
         if (ss != STM_OK || gc.err != STM_OK) {
+            stm_status bad = ss != STM_OK ? ss : gc.err;
+            if (on_damage && ex_status_is_damage(bad)) {
+                bad = on_damage(ds, bad, damage_ctx);
+                if (bad == STM_OK) continue;
+            }
             free(dc.ids);
-            return ss != STM_OK ? ss : gc.err;
+            return bad;
         }
         if (gc.user_signal != 0) break;        /* user requested stop */
     }
 
     free(dc.ids);
     return STM_OK;
+}
+
+static stm_status ex_global_walk_locked(stm_extent_index *idx,
+                                        ex_global_record_cb cb,
+                                        void *ctx,
+                                        bool concurrent_retry) {
+    return ex_global_walk_damage_locked(idx, cb, ctx, concurrent_retry,
+                                        NULL, NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3486,6 +3517,29 @@ static stm_status ex_validate_cross_records(const ex_validate_ctx *m) {
     return STM_OK;
 }
 
+/* The mount's answer to a dataset whose tree failed its walk: the pool
+ * mounts without it (OPEN-BUGS (ca)). What it had collected before the
+ * failure leaves the cross-record check, which covers only trees that
+ * walked whole. */
+typedef struct {
+    stm_dataset_index *ds_idx;
+    ex_validate_ctx   *m;
+} ex_validate_damage_ctx;
+
+static stm_status ex_validate_damaged_cb(uint64_t ds, stm_status why,
+                                         void *ctx_) {
+    (void)why;
+    ex_validate_damage_ctx *dc = ctx_;
+    stm_status ms = stm_dataset_index_mark_damaged(dc->ds_idx, ds);
+    if (ms != STM_OK) return ms;
+    size_t w = 0;
+    for (size_t r = 0; r < dc->m->n; r++)
+        if (dc->m->records[r].dataset_id != ds)
+            dc->m->records[w++] = dc->m->records[r];
+    dc->m->n = w;
+    return STM_OK;
+}
+
 stm_status stm_extent_index_mount_validate(stm_extent_index *idx) {
     if (!idx) return STM_EINVAL;
     must_lock(&idx->lock);
@@ -3496,8 +3550,12 @@ stm_status stm_extent_index_mount_validate(stm_extent_index *idx) {
 
     ex_validate_ctx m = { .records = NULL, .n = 0, .cap = 0,
                             .max_write_gen = 0, .err = STM_OK };
-    stm_status ws = ex_global_walk_locked(idx, ex_validate_collect_cb, &m,
-                                           /*concurrent_retry=*/false);
+    ex_validate_damage_ctx dmg = { .ds_idx = idx->ds_idx, .m = &m };
+    stm_status ws = ex_global_walk_damage_locked(idx, ex_validate_collect_cb,
+                                                 &m,
+                                                 /*concurrent_retry=*/false,
+                                                 ex_validate_damaged_cb,
+                                                 &dmg);
     if (ws != STM_OK || m.err != STM_OK) {
         free(m.records);
         must_unlock(&idx->lock);

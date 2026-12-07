@@ -1380,6 +1380,16 @@ stm_status stm_sync_dataset_key_user_sealed(stm_sync *s, uint64_t dataset_id,
 bool stm_sync_dataset_locked(stm_sync *s, uint64_t dataset_id);
 
 /*
+ * Whether `dataset_id` is DAMAGED: its live tree failed its check at
+ * this mount (stm_extent_index_mount_validate), so the pool mounted
+ * without it and every read or write of its tree refuses STM_ECORRUPT
+ * (stm_dataset_index_mark_damaged). Fixed for the sync's life; lock-free.
+ * stm_sync_damaged_count answers how many there are.
+ */
+bool   stm_sync_dataset_damaged(stm_sync *s, uint64_t dataset_id);
+size_t stm_sync_damaged_count(stm_sync *s);
+
+/*
  * A count of the evicts (stm_sync_evict_dek) that have taken a key out of
  * the DEK map since the mount. Lock-free. With
  * stm_sync_dataset_evicted_since, a holder of keys it copied out can tell
