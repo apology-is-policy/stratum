@@ -365,11 +365,11 @@ nothing of it to commit. Then:
   on the nodes it shares: a send at a snapshot, the `_at` reads; a clone
   walks its snapshot's whole tree first and refuses one that does not
   read);
-- every extent-index walk (`ex_global_walk_locked`: the paddr-freshness
-  and cohabit checks on every write and reflink, `lookup_by_paddr` for
-  scrub, count, verify) leaves it out. The checks lose nothing the
-  allocator does not hold: its blocks stay allocated, so no write is
-  handed one;
+- every extent-index walk (`ex_global_walk_locked`: `lookup_by_paddr`
+  for scrub, count, verify, and the TESTING build's write-time
+  paddr-freshness and cohabit oracle) leaves it out. Nothing is lost
+  that the allocator does not hold: its blocks stay allocated, so no
+  write is handed one;
 - the bootstrap reconcile (`stm_dataset_index_reconcile_mark`) walks
   every tree's every node; a tree that fails with damage cannot be marked
   whole, and a sweep would free its unmarked nodes for the next allocation
@@ -388,6 +388,12 @@ nothing of it to commit. Then:
 - `stm_dataset_destroy` and `stm_dataset_index_set_engine_root` refuse
   it `STM_ECORRUPT`: its tree cannot be walked to free, so its space
   stays allocated (OPEN-BUGS (cj): destroy-with-leak, vote pending).
+
+Damage that appears after the mount, in a tree the mount read whole,
+marks nothing (the set is sealed): each op that reads the bad node
+answers its error. No write reads another dataset's tree (vote 177: the
+write-time pool walk is a TESTING oracle that passes over a tree that
+does not read, 14-extent), so the rest of the pool writes and commits.
 
 Nothing is written about the damage: each mount finds it again. The txg
 floor the sweep raises needs none of the damaged tree's records: sync

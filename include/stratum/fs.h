@@ -2161,6 +2161,11 @@ bool stm_fs_dataset_locked(stm_fs *fs, uint64_t dataset_id);
  * delete (it reads only the snapshot lists), the key verbs, fsync.
  * Nothing is written about the damage: each mount finds it again.
  *
+ * Damage that appears after the mount, in a tree the mount read whole,
+ * marks nothing: each op that reads the bad node answers its error, and
+ * a write or reflink in any other dataset goes on, because no write reads
+ * another dataset's tree (the allocator alone decides a block is free).
+ *
  * The cost of keeping one: while a dataset's tree does not walk whole, no
  * mount's bootstrap reconcile completes, so crash-orphaned metadata nodes
  * are not swept and every snapshot delete or rollback lets go of its

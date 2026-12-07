@@ -630,4 +630,57 @@ STM_TEST(fs_a_clone_of_a_whole_snapshot_is_made)
     dmg_clone_of_bad_snapshot(false);
 }
 
+/* A tree that stops reading AFTER the mount (vote 177): the mount found
+ * it whole, so it is not marked, and only its own ops meet the fault. A
+ * write, a reflink and the commits in dataset 1 go on: no write walks
+ * the pool in a production build, and the TESTING build's oracle passes
+ * over a tree that does not read. The control is the fault itself: it
+ * fired, and b's own read answers it. */
+STM_TEST(fs_damage_after_the_mount_spares_the_other_datasets_writes)
+{
+    dmg_pool_ids id;
+    dmg_build("dmg_late", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT(!stm_fs_dataset_damaged(fs, id.b));
+    /* b's tree was read whole at the mount; drop it so the next walk
+     * goes to the device. */
+    STM_ASSERT_OK(stm_dataset_index_close_engine(
+        stm_sync_dataset_index(stm_fs_sync_for_test(fs)), id.b));
+    struct stm_bdev *d = stm_fs_bdev_for_test(fs);
+    uint64_t off = stm_paddr_offset(id.root_b) * 4096u;
+    stm_bdev_inject_read_range(d, off, off + 4096u, -1, STM_EIO);
+
+    static uint8_t data[8192];
+    memset(data, 'L', sizeof data);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 0, data, sizeof data));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t fe = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, 1, (const uint8_t *)"fe", 2,
+                                     0644u, 0, 0, &fe));
+    STM_ASSERT_OK(stm_fs_reflink(fs, 1, id.fa, 1, fe));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT(stm_bdev_inject_read_range_fired(d) > 0u);
+    uint8_t buf[64];
+    size_t got = 0;
+    STM_ASSERT_ERR(stm_fs_read(fs, id.b, id.fb, 0, buf, sizeof buf, &got),
+                   STM_EIO);
+    STM_ASSERT(!stm_fs_dataset_damaged(fs, id.b));
+    stm_bdev_inject_read_range_clear(d);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT_EQ(stm_fs_damaged_count(fs), 0u);
+    STM_ASSERT(dmg_reads(fs, 1, id.fa, data, 64));
+    STM_ASSERT(dmg_reads(fs, 1, fe, data, 64));
+    STM_ASSERT(dmg_reads(fs, id.b, id.fb, k_bytes_b, sizeof k_bytes_b));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
 STM_TEST_MAIN("fs_damage")
