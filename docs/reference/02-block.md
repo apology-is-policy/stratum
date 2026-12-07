@@ -182,14 +182,19 @@ Four source files under `src/block/`:
   `wait_completion`. The thread reaping a short transfer's CQE, whichever
   thread's op it is, submits its rest, for a sync op as for an async one;
   where the rest cannot go in, the op fails `STM_EIO`, once. An entry
-  belongs to the thread that put it in, and the kernel cancels it
-  (`-ECANCELED`) when that thread exits first: so a reaper that put in
-  another op's rest, or an async op's thread gone before its entry runs.
-  A cancelled or interrupted (`-EINTR`) entry moved nothing (a part done
-  comes back as a short count), so it goes back in like a rest, up to 64
-  in a row, then the op fails `STM_EIO` (OPEN-BUGS (cf): before, the
-  cancel failed the op `STM_EIO`: 8 of 600 hammer runs on a Pi, and once
-  in CI). Buffers can be registered; no op uses them yet. No SQPOLL.
+  belongs to the thread that put it in. When that thread exits first, the
+  kernel cancels its entries not yet started (`-ECANCELED`) and fails one
+  whose retry it would run as that thread, such as a buffered read
+  waiting for a page (`-EFAULT`): so a reaper that put in another op's
+  rest, or an async op's thread gone before its entry runs. Such an
+  entry, or one interrupted (`-EINTR`) or told to try again (`-EAGAIN`),
+  moved nothing (a part done comes back as a short count), so it goes
+  back in like a rest, up to 64 in a row (counted afresh each time the op
+  moves bytes); the 65th fails the op `STM_EIO` with a line on stderr
+  (OPEN-BUGS (cf): before, the cancel failed the op `STM_EIO`: 8 of 600
+  hammer runs on a Pi, and once in CI; `-EAGAIN` reached a sync caller as
+  `STM_EAGAIN`, a lock conflict above this layer). Buffers can be
+  registered; no op uses them yet. No SQPOLL.
 - `bdev_thylacine.c` -- the Thylacine backend, built there in place of
   `posix.c`: an async op runs at its submit, its callback called before
   the submit returns.
@@ -267,7 +272,7 @@ by bdev's contract:
 
 | Suite | Coverage |
 |---|---|
-| `test_bdev` (see `tests/test_bdev.c`) | Sync roundtrip on file-backed bdev; caps sanity; resize; discard (no-op on file); a read past the end of a file cut under the handle, inside the handle's size, `STM_EIO` from the backend (a partial read that then meets the end, and one wholly past it; one ending at the cut read); a read past the handle's size fails `STM_EIO` before the backend though the file holds bytes there (grown under the handle; wholly past, straddling, wrapping past 2^64), reading nothing and observed by no I/O observer, a read ending at the end and one of no bytes past it accepted, an armed read failure not taken, counted or ranged; a write past the end refused `STM_EINVAL` (a new file's 0 bytes, straddling, wholly past, wrapping past 2^64), counted as no write, the file and caps unchanged, a write ending at the end accepted, read-only answering `STM_EROFS` first; on io_uring, an op cut short whose rest cannot go in (its resubmit refused, or the ring ended before the reap) completing once, `STM_EIO` with no bytes, its rest never run and the device failing from then on; an entry the kernel cancels goes back in (a read, a write, an fsync, alone and as a short entry's rest; `stm_bdev_iouring_cancel_for_test`), and an op cancelled 64 times in a row fails `STM_EIO` once with the device still taking ops; eight threads sharing a device with every entry cut to 512 bytes, so one puts in the rest of another's op and may exit with it in flight. |
+| `test_bdev` (see `tests/test_bdev.c`) | Sync roundtrip on file-backed bdev; caps sanity; resize; discard (no-op on file); a read past the end of a file cut under the handle, inside the handle's size, `STM_EIO` from the backend (a partial read that then meets the end, and one wholly past it; one ending at the cut read); a read past the handle's size fails `STM_EIO` before the backend though the file holds bytes there (grown under the handle; wholly past, straddling, wrapping past 2^64), reading nothing and observed by no I/O observer, a read ending at the end and one of no bytes past it accepted, an armed read failure not taken, counted or ranged; a write past the end refused `STM_EINVAL` (a new file's 0 bytes, straddling, wholly past, wrapping past 2^64), counted as no write, the file and caps unchanged, a write ending at the end accepted, read-only answering `STM_EROFS` first; on io_uring, an op cut short whose rest cannot go in (its resubmit refused, or the ring ended before the reap) completing once, `STM_EIO` with no bytes, its rest never run and the device failing from then on; an entry the kernel cancels goes back in (a read, a write and an fsync, and each rest of a write cut to 512-byte entries; `stm_bdev_iouring_cancel_for_test` puts a NOP in the entry's place, so a cancel taken as done leaves the bytes unmoved), 64 entries in a row that move nothing still complete an op and the 65th fails it `STM_EIO` once with the device still taking ops, a part moved starts the count again (280 cancels, 40 per rest); on Linux over a disk (skipped on tmpfs), a read of a file out of the page cache whose thread exits at once completes with its bytes (16 rounds; red without `-EFAULT` going back in); eight threads sharing a device with every entry cut to 512 bytes, so one puts in the rest of another's op and may exit with it in flight. |
 | `test_bdev_async` (see `tests/test_bdev_async.c`) | Async submit + poll_completions on POSIX backend; fsync ordering; submit queue saturation; a submit past the end refused at the call with no callback, one ending at the end completing, a write of no bytes past the end fitting, sync and async; a read past the end of a file cut under the handle reaching the backend (no callback before the submit returns) and failing `STM_EIO` with no bytes on every backend; reads and writes the kernel does 512 bytes at a time (`stm_bdev_iouring_short_for_test`, io_uring) completing once, whole: an async read and write, a sync read and a sync write, every short entry used; an op the posix backend took completing with no allocation left after its submit (`stm_bdev_posix_alloc_budget_for_test`), and a submit with none left refused `STM_ENOMEM`; a read past the handle's size (wholly past, straddling, wrapping past 2^64) completing at once with `STM_EIO`, no bytes and kind `STM_OP_READ`, its callback run once, before the submit returns, its buffer never written, though the file holds bytes there, one ending at the end completing. |
 | `test_crash_inject` (separate module) | Uses `stm_bdev_inject_fail_after` to force write/fsync failures and verify sync's rollback + remount paths converge. ~168 cycles; TSan timeout 180s. |
 

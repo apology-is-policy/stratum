@@ -605,13 +605,14 @@ unsigned stm_bdev_iouring_short_for_test(stm_bdev *d, size_t max_bytes, unsigned
     return 0;
 }
 
-void stm_bdev_iouring_cancel_for_test(stm_bdev *d, unsigned count)
+void stm_bdev_iouring_cancel_for_test(stm_bdev *d, unsigned count, bool rests_only,
+                                      unsigned in_a_row)
 {
 #if STM_HAVE_IOURING
     if (d && d->caps.backend == STM_BDEV_BACKEND_IOURING)
-        stm_iouring_cancel_entries(d, count);
+        stm_iouring_cancel_entries(d, count, rests_only, in_a_row);
 #else
-    (void)d; (void)count;
+    (void)d; (void)count; (void)rests_only; (void)in_a_row;
 #endif
 }
 

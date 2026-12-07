@@ -127,11 +127,16 @@ unsigned stm_bdev_iouring_short_for_test(struct stm_bdev *d, size_t max_bytes,
                                          unsigned count);
 
 /*
- * io_uring only, a no-op elsewhere: the next `count` completions are taken as
- * the kernel's -ECANCELED, as when the thread that put an entry in exits
- * before it runs, whatever the entry did.
+ * io_uring only, a no-op elsewhere: the next `count` kernel entries that
+ * qualify go in as a NOP and complete -ECANCELED, as an entry does when the
+ * thread that put it in exits before it starts: they move nothing. With
+ * `rests_only`, only entries of an op the kernel did part of qualify; with
+ * `in_a_row` > 0, at most that many of an op's entries in a row, counted
+ * afresh each time the op moves bytes (the knob's own count, not the
+ * backend's).
  */
-void stm_bdev_iouring_cancel_for_test(struct stm_bdev *d, unsigned count);
+void stm_bdev_iouring_cancel_for_test(struct stm_bdev *d, unsigned count,
+                                      bool rests_only, unsigned in_a_row);
 
 /*
  * POSIX only, a no-op elsewhere: from now on the backend makes at most `budget`
