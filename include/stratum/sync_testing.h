@@ -311,6 +311,10 @@ stm_status stm_sync_keyschema_insert_for_test(stm_sync *s,
 void stm_sync_fail_next_drop_for_test(stm_sync *s, unsigned drop_n,
                                       stm_status fail);
 
+/* Make the next stm_sync_purge_dataset_keys that has a key in RAM to
+ * remove run out of memory building its map. One-shot. */
+void stm_sync_fail_next_purge_for_test(stm_sync *s);
+
 /* Whether the pool's record of allocator trees (the roots object) holds
  * one for device_id. */
 bool stm_sync_roots_has_for_test(stm_sync *s, uint16_t device_id);

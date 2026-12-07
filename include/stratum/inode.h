@@ -758,6 +758,10 @@ stm_status stm_inode_next_ino(const stm_inode_index *idx,
  */
 void stm_inode_dsstate_invalidate(stm_inode_index *idx, uint64_t dataset_id);
 
+/* Drop dataset `dataset_id`'s allocation state: the dataset is destroyed
+ * and its id is never reused. */
+void stm_inode_dsstate_forget(stm_inode_index *idx, uint64_t dataset_id);
+
 /*
  * Run just before an engine-root swap discards a dataset's tree (the
  * snapshot rollback): scans that tree's INODE subspace and raises the
@@ -870,6 +874,18 @@ stm_status stm_inode_lookup_at_root(const stm_inode_index *idx,
                                        const uint8_t root_csum[32],
                                        uint64_t ino,
                                        struct stm_inode_value *out_value);
+
+/*
+ * Every inode record of `dataset_id`'s tree at an arbitrary triple (a
+ * snapshot's) decodes as a lookup would have it: STM_ECORRUPT at the first
+ * that does not; a node that does not read answers as the scan does. An
+ * all-zero triple is the empty tree (STM_OK). Takes the index's lock, then
+ * the dataset index's.
+ */
+STM_MUST_USE
+stm_status stm_inode_verify_engine_at(stm_inode_index *idx, uint64_t dataset_id,
+                                      uint64_t root_paddr, uint64_t root_gen,
+                                      const uint8_t root_csum[32]);
 
 #ifdef __cplusplus
 }

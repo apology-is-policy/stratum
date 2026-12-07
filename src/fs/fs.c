@@ -474,6 +474,9 @@ struct stm_fs {
     stm_fs_rollback_swap_hook rollback_swap_hook;
     void *rollback_swap_hook_arg;
     stm_status rollback_swap_fail_next;
+    stm_status destroy_commit_fail_next;
+    void (*destroy_between_walks_hook)(void *arg);
+    void *destroy_between_walks_hook_arg;
     stm_fs_write_guard_hook write_guard_hook;
     void *write_guard_hook_arg;
     stm_fs_write_admitted_hook write_admitted_hook;
@@ -1283,6 +1286,14 @@ static void fs_claim_remeasure(stm_fs *fs);
     if (stm_sync_dataset_damaged((fs)->sync, (ds)))                        \
         return STM_ECORRUPT;                                               \
 } while (0)
+
+/* Whether `ds` is known to be gone (destroyed, or never made). */
+static bool fs_dataset_absent(stm_fs *fs, uint64_t ds)
+{
+    stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
+    stm_dataset_entry de;
+    return didx && stm_dataset_lookup(didx, ds, &de) == STM_ENOENT;
+}
 
 #define FS_GUARD_DATASET_SERVES(fs, ds) do {                               \
     if (stm_sync_dataset_locked((fs)->sync, (ds)))                         \
@@ -4147,6 +4158,10 @@ static stm_status stm_fs_commit_inner(stm_fs *fs,
     if (!fs) return STM_EINVAL;
     stm_rwlock_wrlock(&fs->global);
     FS_GUARD_WRITE_NOGROW(fs);
+    if (t && fs_dataset_absent(fs, t->ds)) {
+        stm_rwlock_unlock(&fs->global);
+        return STM_ENOENT;
+    }
     /* SWISS-4q-flush: drain the dirty buffer FIRST so every buffered
      * write becomes a committed extent before the three-phase sync
      * makes everything durable. Per writeback.tla::Commit, this is the
@@ -6170,8 +6185,14 @@ static stm_status fs_read(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
         }
     }
 
-    stm_status s = stm_sync_read_extent(fs->sync, dataset_id, ino, off,
-                                           buf, len, out_read);
+    /* No inode answered. The extent layer reads a dataset that is gone
+     * as a hole, so a destroyed dataset's file would read as zeros. */
+    stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
+    stm_dataset_entry de;
+    stm_status s = didx ? stm_dataset_lookup(didx, dataset_id, &de) : STM_EINVAL;
+    if (s == STM_OK)
+        s = stm_sync_read_extent(fs->sync, dataset_id, ino, off,
+                                 buf, len, out_read);
     stm_rwlock_unlock(&fs->global);
     return s;
 }
@@ -6618,6 +6639,19 @@ void stm_fs_set_rollback_swap_hook_for_test(stm_fs *fs,
 void stm_fs_fail_next_rollback_swap_for_test(stm_fs *fs, stm_status fail)
 {
     fs->rollback_swap_fail_next = fail;
+}
+
+void stm_fs_fail_next_destroy_commit_for_test(stm_fs *fs, stm_status fail)
+{
+    fs->destroy_commit_fail_next = fail;
+}
+
+void stm_fs_set_destroy_between_walks_hook_for_test(stm_fs *fs,
+                                                    void (*fn)(void *arg),
+                                                    void *arg)
+{
+    fs->destroy_between_walks_hook = fn;
+    fs->destroy_between_walks_hook_arg = arg;
 }
 
 void stm_fs_set_write_guard_hook_for_test(stm_fs *fs,
@@ -12094,6 +12128,10 @@ stm_status stm_fs_migrate_to_cold(stm_fs *fs,
     stm_rwlock_unlock(&fs->global);
     stm_rwlock_wrlock(&fs->global);
     FS_GUARD_WRITE(fs);
+    if (fs_dataset_absent(fs, dataset_id)) {
+        stm_rwlock_unlock(&fs->global);
+        return STM_ENOENT;
+    }
     stm_status fr = fs_flush_ino_locked(fs, dataset_id, ino);
     if (fr != STM_OK) {
         stm_rwlock_unlock(&fs->global);
@@ -12166,6 +12204,10 @@ stm_status stm_fs_migrate_policy_step(stm_fs *fs,
      * cutoff, run the collect. Drop fs->lock. */
     stm_rwlock_wrlock(&fs->global);
     FS_GUARD_WRITE(fs);
+    if (fs_dataset_absent(fs, dataset_id)) {
+        stm_rwlock_unlock(&fs->global);
+        return STM_ENOENT;
+    }
 
     uint64_t cur_gen = stm_sync_current_gen(fs->sync);
     /* Saturating subtraction: if min_age >= cur_gen, no live extent's
@@ -12676,6 +12718,7 @@ stm_status stm_fs_promote_sealed_cold(stm_fs *fs, uint64_t dataset_id,
     if (out_stats) *out_stats = (stm_fs_promote_policy_stats){0};
     if (!fs || dataset_id == 0u || max_bytes == 0u) return STM_EINVAL;
     FS_REFUSE_DAMAGED(fs, dataset_id);
+    if (fs_dataset_absent(fs, dataset_id)) return STM_ENOENT;
     stm_fs_promote_policy_stats local = {0};
     stm_fs_promote_policy_stats *st = out_stats ? out_stats : &local;
 
@@ -12787,6 +12830,10 @@ stm_status stm_fs_promote_policy_step(stm_fs *fs,
 
     stm_rwlock_wrlock(&fs->global);
     FS_GUARD_WRITE(fs);
+    if (fs_dataset_absent(fs, dataset_id)) {
+        stm_rwlock_unlock(&fs->global);
+        return STM_ENOENT;
+    }
 
     uint64_t cur_gen = stm_sync_current_gen(fs->sync);
     /* min_recency_txgs == 0 is "no recency filter": cutoff 0, which any
@@ -12952,12 +12999,23 @@ stm_status stm_fs_promote_policy_pass_all(
 /* Dataset creation (P7-13).                                                  */
 /* ========================================================================= */
 
+/* Undoes a create that failed after its entry was minted. The entry was
+ * visible from the mint on (a send can name the id and walk its engine
+ * outside every fs lock), so the engine goes under the extent index's
+ * lock, as a destroy's does. */
+static void fs_unwind_new_dataset(stm_fs *fs, uint64_t id)
+{
+    stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
+    if (eidx) (void)stm_extent_index_destroy_dataset(eidx, id);
+    else      (void)stm_dataset_destroy(stm_sync_dataset_index(fs->sync), id);
+}
+
 /*
  * Composes stm_dataset_create_child + stm_sync_add_dataset_key under
  * fs->lock so the FS observer never sees a half-created dataset
  * (entry minted with no DEK provisioned, or DEK provisioned with no
  * entry). On add_dataset_key failure, the dataset_create_child is
- * rolled back via stm_dataset_destroy. The freshly-created leaf is
+ * rolled back (fs_unwind_new_dataset). The freshly-created leaf is
  * non-root (new_id ≥ 2 since root is id=1), PRESENT (just inserted
  * under fs->lock), and has no children, so the destroy spec's three
  * documented failure modes (STM_EINVAL on root, STM_ENOENT on
@@ -13067,7 +13125,7 @@ stm_status stm_fs_create_dataset(stm_fs *fs, uint64_t parent_id,
     }
     s = fs_admit_enter_new(fs, new_id);
     if (s != STM_OK) {
-        (void)stm_dataset_destroy(didx, new_id);
+        fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
         if (janus) stm_janus_client_disconnect(janus);
@@ -13088,7 +13146,7 @@ stm_status stm_fs_create_dataset(stm_fs *fs, uint64_t parent_id,
          * The return value is unused. If a future spec change adds a
          * failure mode, a regression test on fs_create_dataset's
          * rollback path will catch it. */
-        (void)stm_dataset_destroy(didx, new_id);
+        fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
         if (janus) stm_janus_client_disconnect(janus);
@@ -13172,7 +13230,7 @@ stm_status stm_fs_create_dataset_corvus(stm_fs *fs, uint64_t parent_id,
     }
     s = fs_admit_enter_new(fs, new_id);
     if (s != STM_OK) {
-        (void)stm_dataset_destroy(didx, new_id);
+        fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
         return s;
     }
@@ -13189,7 +13247,7 @@ stm_status stm_fs_create_dataset_corvus(stm_fs *fs, uint64_t parent_id,
          * modes — root-id, not-PRESENT, has-children — are all
          * unreachable here); same argument as stm_fs_create_dataset's
          * R45 P3-2 rollback. */
-        (void)stm_dataset_destroy(didx, new_id);
+        fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
         return s;
     }
@@ -13262,6 +13320,13 @@ stm_status stm_fs_provision_corvus_dataset(stm_fs *fs, uint64_t parent_id,
 /* Clones (9.7-impl-6e).                                                      */
 /* ========================================================================= */
 
+/* The clone's record walk wants each record decoded, not its blocks. */
+static int fs_clone_paddr_ignore(uint64_t paddr, void *ctx)
+{
+    (void)paddr; (void)ctx;
+    return 0;
+}
+
 stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
                                   const char *name,
                                   uint64_t origin_snap_id,
@@ -13328,14 +13393,6 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
         if (janus) stm_janus_client_disconnect(janus);
         return s;
     }
-    /* A snapshot of a DAMAGED dataset shares its nodes with the tree that
-     * failed at mount, and a clone of it is never checked (OPEN-BUGS (ca)). */
-    if (stm_sync_dataset_damaged(fs->sync, origin.dataset_id)) {
-        stm_rwlock_unlock(&fs->global);
-        stm_hybrid_keys_wipe(&wk);
-        if (janus) stm_janus_client_disconnect(janus);
-        return STM_ECORRUPT;
-    }
     /* The clone's own writes go under the key provisioned below, which
      * the pool's wk or janus wraps. An origin whose key its user seals
      * (corvus) would have that user's new data in the clone leave the
@@ -13365,6 +13422,32 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
                                                origin.tree_root_paddr,
                                                origin.root_gen,
                                                origin.root_csum, NULL);
+    /* And every record in it decodes, of every kind: an extent record that
+     * does not is what marks a dataset damaged with its nodes whole, and
+     * the clone would serve whichever does not. With both, a snapshot of a
+     * damaged dataset clones as any other does (vote 182: recover from the
+     * last good snapshot). */
+    if (s == STM_OK) {
+        stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
+        stm_inode_index  *iidx = stm_sync_inode_index(fs->sync);
+        stm_dirent_index *dirx = stm_sync_dirent_index(fs->sync);
+        stm_xattr_index  *xidx = stm_sync_xattr_index(fs->sync);
+        if (!eidx || !iidx || !dirx || !xidx) s = STM_ECORRUPT;
+        if (s == STM_OK)
+            s = stm_extent_index_collect_engine_data_paddrs_at(
+                    eidx, origin.dataset_id, origin.tree_root_paddr,
+                    origin.root_gen, origin.root_csum, fs_clone_paddr_ignore,
+                    NULL);
+        if (s == STM_OK)
+            s = stm_inode_verify_engine_at(iidx, origin.dataset_id,
+                    origin.tree_root_paddr, origin.root_gen, origin.root_csum);
+        if (s == STM_OK)
+            s = stm_dirent_verify_engine_at(dirx, origin.dataset_id,
+                    origin.tree_root_paddr, origin.root_gen, origin.root_csum);
+        if (s == STM_OK)
+            s = stm_xattr_verify_engine_at(xidx, origin.dataset_id,
+                    origin.tree_root_paddr, origin.root_gen, origin.root_csum);
+    }
     if (s == STM_OK) s = fs_admit_store_ex(fs, 1u, 1u);
     if (s != STM_OK) {
         stm_rwlock_unlock(&fs->global);
@@ -13388,6 +13471,15 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
         if (janus) stm_janus_client_disconnect(janus);
         return s;
     }
+    /* Its tree's records carry the origin's id until it rewrites them. */
+    s = stm_dataset_index_set_origin_dataset(didx, new_id, origin.dataset_id);
+    if (s != STM_OK) {
+        fs_unwind_new_dataset(fs, new_id);
+        stm_rwlock_unlock(&fs->global);
+        stm_hybrid_keys_wipe(&wk);
+        if (janus) stm_janus_client_disconnect(janus);
+        return s;
+    }
 
     /* Hold the origin snap so it stays PRESENT for the clone's lifetime.
      * The clone_check_cb installed at mount ALSO gates delete on
@@ -13400,7 +13492,7 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
          * is impossible (snapshot mutators take EX); a hold failure is
          * therefore STM_ECORRUPT or an unexpected internal error. Roll
          * back the freshly-created clone. */
-        (void)stm_dataset_destroy(didx, new_id);
+        fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
         if (janus) stm_janus_client_disconnect(janus);
@@ -13415,14 +13507,14 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
      * refuses STM_EBUSY if a commit-flush is pending on the slot; that
      * cannot happen on a freshly-created PRESENT slot (no engine has
      * opened it yet). */
-    s = stm_dataset_index_set_engine_root(didx, new_id,
-                                             origin.tree_root_paddr,
-                                             origin.root_gen,
-                                             origin.root_csum);
+    s = stm_extent_index_set_engine_root(stm_sync_extent_index(fs->sync), new_id,
+                                         origin.tree_root_paddr,
+                                         origin.root_gen,
+                                         origin.root_csum);
     if (s == STM_OK) s = fs_admit_enter_new(fs, new_id);
     if (s != STM_OK) {
         (void)stm_snapshot_release(sidx, origin_snap_id);
-        (void)stm_dataset_destroy(didx, new_id);
+        fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
         if (janus) stm_janus_client_disconnect(janus);
@@ -13444,7 +13536,7 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
                                     &new_kid);
     if (s != STM_OK) {
         (void)stm_snapshot_release(sidx, origin_snap_id);
-        (void)stm_dataset_destroy(didx, new_id);
+        fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
         if (janus) stm_janus_client_disconnect(janus);
@@ -15739,6 +15831,280 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
     }
 
     stm_rwlock_unlock(&fs->global);
+    return STM_OK;
+}
+
+/* ========================================================================= */
+/* Dataset destroy (OPEN-BUGS (cj)+(cl); votes 178-180, 184, 185).           */
+/* ========================================================================= */
+
+typedef struct {
+    fs_rb_paddr_set set;
+    uint64_t        unreadable;
+    bool            salvage;
+} fs_destroy_nodes;
+
+static int fs_destroy_node_cb(uint64_t paddr, void *ctx)
+{
+    fs_destroy_nodes *d = ctx;
+    return fs_rb_paddr_collect_cb(paddr, &d->set);
+}
+
+/* A node that does not read is not freed, nor anything under it: a block
+ * that fails its check may have been given out again and hold another
+ * tree's node, so a later mount's sweep, which walks every tree, decides
+ * (vote 180). Only a dataset the mount found damaged is salvaged; on one
+ * it found whole a failed read is refused, and the destroy can be tried
+ * again. Anything but damage stops it either way. */
+static int fs_destroy_node_bad(uint64_t paddr, stm_status why, void *ctx)
+{
+    (void)paddr;
+    fs_destroy_nodes *d = ctx;
+    if (!d->salvage || !stm_dataset_status_is_damage(why)) return 1;
+    d->unreadable++;
+    return 0;
+}
+
+typedef struct {
+    stm_sync_hot_ref    *hot;
+    size_t               n_hot, cap_hot;
+    stm_extent_cold_ref *cold;
+    size_t               n_cold, cap_cold;
+    bool                 oom;
+} fs_destroy_recs;
+
+static bool fs_destroy_grow(void **v, size_t *cap, size_t n, size_t elem)
+{
+    if (n < *cap) return true;
+    size_t ncap = *cap ? *cap * 2u : 64u;
+    if (ncap > SIZE_MAX / elem) return false;
+    void *g = realloc(*v, ncap * elem);
+    if (!g) return false;
+    *v = g;
+    *cap = ncap;
+    return true;
+}
+
+static int fs_destroy_rec_cb(const stm_extent_record *r, void *ctx)
+{
+    fs_destroy_recs *d = ctx;
+    if (r->kind == STM_EXTENT_KIND_HOT) {
+        for (uint8_t i = 0; i < r->n_replicas; i++) {
+            if (!fs_destroy_grow((void **)&d->hot, &d->cap_hot, d->n_hot,
+                                 sizeof *d->hot)) {
+                d->oom = true;
+                return 1;
+            }
+            d->hot[d->n_hot++] = (stm_sync_hot_ref){ .paddr = r->paddrs[i],
+                                                     .gen   = r->gen };
+        }
+    } else if (r->kind == STM_EXTENT_KIND_COLD) {
+        if (!fs_destroy_grow((void **)&d->cold, &d->cap_cold, d->n_cold,
+                             sizeof *d->cold)) {
+            d->oom = true;
+            return 1;
+        }
+        stm_extent_cold_ref *c = &d->cold[d->n_cold++];
+        memset(c, 0, sizeof *c);
+        c->ino      = r->ino;
+        c->off      = r->off;
+        memcpy(c->content_hash, r->content_hash, STM_EXTENT_HASH_LEN);
+        c->gen      = r->gen;
+        c->link_gen = r->link_gen;
+    }
+    return 0;
+}
+
+/*
+ * See fs.h. The shape is the rollback's: every refusal first; a flush and
+ * a commit, so the tree on disk holds every record (closing an engine
+ * drops what it holds uncommitted); every read of the tree before the
+ * first change; then the changes, all pending at one gen, and the commit
+ * that makes them durable together with the entry's absence. Past the
+ * first change nothing is durable until that commit, so a failure that is
+ * not a counted leak wedges: a remount finds the dataset as the first
+ * commit left it.
+ */
+stm_status stm_fs_destroy_dataset(stm_fs *fs, uint64_t dataset_id,
+                                  stm_fs_destroy_report *out)
+{
+    stm_fs_destroy_report rep = {0};
+    if (out) *out = rep;
+    if (!fs || dataset_id == 0) return STM_EINVAL;
+    if (dataset_id == STM_DATASET_ROOT_ID) return STM_EINVAL;
+
+    stm_rwlock_wrlock(&fs->global);
+    FS_GUARD_WRITE_NOGROW(fs);
+
+    stm_dataset_index  *didx = stm_sync_dataset_index(fs->sync);
+    stm_snapshot_index *sidx = stm_sync_snapshot_index(fs->sync);
+    stm_extent_index   *eidx = stm_sync_extent_index(fs->sync);
+    if (!didx || !sidx || !eidx) {
+        stm_rwlock_unlock(&fs->global);
+        return STM_ECORRUPT;
+    }
+
+    stm_dataset_entry de;
+    stm_status s = stm_dataset_lookup(didx, dataset_id, &de);
+    size_t n = 0;
+    if (s == STM_OK) s = stm_dataset_children_count(didx, dataset_id, &n);
+    if (s == STM_OK && n > 0) s = STM_EBUSY;
+    /* Its snapshots go first (vote 180): a snapshot shares the tree's
+     * nodes and blocks, and a clone of one holds it. */
+    if (s == STM_OK) s = stm_snapshot_dataset_count(sidx, dataset_id, &n);
+    if (s == STM_OK && n > 0) s = STM_EBUSY;
+    /* A clone gives back the hold it took on its origin snapshot. */
+    stm_snapshot_entry origin = {0};
+    if (s == STM_OK && de.origin_snap_id != STM_DATASET_NO_ORIGIN) {
+        s = stm_snapshot_lookup(sidx, de.origin_snap_id, &origin);
+        if (s == STM_ENOENT || (s == STM_OK && origin.hold_count == 0))
+            s = STM_ECORRUPT;
+    }
+    if (s != STM_OK) {
+        stm_rwlock_unlock(&fs->global);
+        return s;
+    }
+
+    s = fs_flush_all_locked(fs);
+    if (s != STM_OK) {
+        stm_rwlock_unlock(&fs->global);
+        return s;
+    }
+    s = fs_sync_commit(fs);
+    if (s != STM_OK) {
+        fs_mark_wedged_locked(fs);
+        stm_rwlock_unlock(&fs->global);
+        return s;
+    }
+    s = stm_dataset_lookup(didx, dataset_id, &de);
+    if (s != STM_OK) {
+        stm_rwlock_unlock(&fs->global);
+        return s == STM_ENOENT ? STM_ECORRUPT : s;
+    }
+
+    /* Read everything first. A damaged tree gives what reads (vote 178). */
+    fs_destroy_nodes nodes = {0};
+    nodes.salvage = stm_sync_dataset_damaged(fs->sync, dataset_id);
+    fs_rb_paddr_set  view  = {0};
+    fs_destroy_recs  recs  = {0};
+    stm_extent_salvage_stats xs = {0};
+    s = stm_dataset_index_collect_engine_paddrs_salvage_at(
+            didx, dataset_id, de.di_tree_root, de.di_root_gen, de.di_root_csum,
+            fs_destroy_node_cb, fs_destroy_node_bad, &nodes);
+    if (nodes.set.oom) s = STM_ENOMEM;
+    /* A clone's tree shares its origin snapshot's nodes until it rewrites
+     * them: only the ones it wrote are its own. Without the whole view no
+     * node can be told apart, so none is freed; a later mount's sweep
+     * finds the clone's own unreached. */
+    if (s == STM_OK && de.origin_snap_id != STM_DATASET_NO_ORIGIN) {
+        stm_status vs = stm_dataset_index_collect_engine_paddrs_at(
+                didx, origin.dataset_id, origin.tree_root_paddr,
+                origin.root_gen, origin.root_csum, fs_rb_paddr_collect_cb, &view);
+        if (vs == STM_ENOMEM || view.oom)          s = STM_ENOMEM;
+        else if (stm_dataset_status_is_damage(vs)) rep.view_unread = true;
+        else if (vs != STM_OK)                     s = vs;
+    }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (s == STM_OK && fs->destroy_between_walks_hook)
+        fs->destroy_between_walks_hook(fs->destroy_between_walks_hook_arg);
+#endif
+    if (s == STM_OK)
+        s = stm_extent_index_collect_engine_records_salvage_at(
+                eidx, dataset_id, de.di_tree_root, de.di_root_gen,
+                de.di_root_csum, fs_destroy_rec_cb, &recs, &xs);
+    if (s == STM_OK && recs.oom) s = STM_ENOMEM;
+    if (s == STM_OK && !nodes.salvage) {
+        if (xs.unreadable_nodes > 0)         s = xs.first_unreadable;
+        else if (xs.undecodable_records > 0) s = STM_ECORRUPT;
+    }
+    if (s != STM_OK) {
+        free(nodes.set.v);
+        free(view.v);
+        free(recs.hot);
+        free(recs.cold);
+        stm_rwlock_unlock(&fs->global);
+        return s;
+    }
+    rep.unreadable_nodes    = nodes.unreadable;
+    rep.unreadable_record_nodes = xs.unreadable_nodes;
+    rep.undecodable_records = xs.undecodable_records;
+
+    /* The keys first: the purge builds what it needs before it changes
+     * anything, so running out of memory refuses with nothing changed.
+     * Past it a failure wedges. */
+    size_t purged = 0;
+    s = stm_sync_purge_dataset_keys(fs->sync, dataset_id, &purged);
+    if (s != STM_OK) {
+        free(nodes.set.v);
+        free(view.v);
+        free(recs.hot);
+        free(recs.cold);
+        stm_rwlock_unlock(&fs->global);
+        return s;
+    }
+    rep.keys_purged = purged;
+
+    /* The records, while the entry still says whose clone it is. */
+    stm_sync_drop_report dr;
+    s = stm_sync_drop_dataset_records(fs->sync, dataset_id, recs.hot, recs.n_hot,
+                                      recs.cold, recs.n_cold, &dr);
+    free(recs.hot);
+    free(recs.cold);
+    if (s != STM_OK) {
+        free(nodes.set.v);
+        free(view.v);
+        fs_mark_wedged_locked(fs);
+        stm_rwlock_unlock(&fs->global);
+        return s;
+    }
+    rep.blocks_dropped = dr.hot_dropped;
+    rep.cold_dropped   = dr.cold_dropped;
+    rep.drops_failed   = dr.hot_failed + dr.cold_failed;
+
+    if (!rep.view_unread) {
+        if (nodes.set.n > 1)
+            qsort(nodes.set.v, nodes.set.n, sizeof *nodes.set.v, fs_rb_paddr_cmp);
+        if (view.n > 1)
+            qsort(view.v, view.n, sizeof *view.v, fs_rb_paddr_cmp);
+        uint64_t free_gen = stm_sync_current_gen(fs->sync);
+        size_t j = 0;
+        for (size_t i = 0; i < nodes.set.n; i++) {
+            uint64_t p = nodes.set.v[i];
+            if (i > 0 && p == nodes.set.v[i - 1]) continue;
+            while (j < view.n && view.v[j] < p) j++;
+            if (j < view.n && view.v[j] == p) continue;      /* the origin's */
+            stm_alloc *a = stm_sync_alloc(fs->sync, stm_paddr_device(p));
+            stm_bootstrap *boot = a ? stm_alloc_bootstrap(a) : NULL;
+            if (boot && stm_bootstrap_free(boot, p, STM_BOOTSTRAP_NODE_BLOCKS,
+                                           free_gen) == STM_OK)
+                rep.nodes_freed++;
+            else
+                rep.node_frees_failed++;
+        }
+    }
+    free(nodes.set.v);
+    free(view.v);
+
+    if (de.origin_snap_id != STM_DATASET_NO_ORIGIN)
+        s = stm_snapshot_release(sidx, de.origin_snap_id);
+    if (s == STM_OK) {
+        stm_inode_dsstate_forget(stm_sync_inode_index(fs->sync), dataset_id);
+        s = stm_extent_index_destroy_dataset(eidx, dataset_id);
+    }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (s == STM_OK && fs->destroy_commit_fail_next != STM_OK) {
+        s = fs->destroy_commit_fail_next;
+        fs->destroy_commit_fail_next = STM_OK;
+    }
+#endif
+    if (s == STM_OK) s = fs_sync_commit(fs);
+    if (s != STM_OK) {
+        fs_mark_wedged_locked(fs);
+        stm_rwlock_unlock(&fs->global);
+        return s;
+    }
+    stm_rwlock_unlock(&fs->global);
+    if (out) *out = rep;
     return STM_OK;
 }
 

@@ -16,6 +16,7 @@
 #include <stratum/fs.h>
 #include <stratum/fs_testing.h>
 #include <stratum/inode.h>
+#include <stratum/metakey.h>
 #include <stratum/snapshot.h>
 #include <stratum/super.h>
 #include <stratum/sync.h>
@@ -197,12 +198,15 @@ static void dmg_battery(stm_fs *fs, const dmg_pool_ids *id, dmg_rc out[DMG_OPS])
     STM_ASSERT_EQ(k, (unsigned)DMG_OPS);
 }
 
-static void dmg_expect(const dmg_rc rc[DMG_OPS], bool damaged)
+/* `snap_whole`: the battery's snapshot of b reads whole, so its clone is
+ * made even when b is damaged (vote 182). */
+static void dmg_expect(const dmg_rc rc[DMG_OPS], bool damaged, bool snap_whole)
 {
     for (unsigned i = 0; i < DMG_OPS; i++) {
         stm_status want = damaged ? STM_ECORRUPT
                         : (strcmp(rc[i].op, "init-root") == 0 ? STM_EEXIST
                                                                : STM_OK);
+        if (snap_whole && strcmp(rc[i].op, "clone") == 0) want = STM_OK;
         if (rc[i].rc != want)
             fprintf(stderr, "  op %s answered %d, want %d\n",
                     rc[i].op, (int)rc[i].rc, (int)want);
@@ -244,7 +248,8 @@ static void dmg_one(bool damage)
     STM_ASSERT(dmg_reads(fs, 1, id.fa, k_bytes_a, sizeof k_bytes_a));
     dmg_rc rc[DMG_OPS];
     dmg_battery(fs, &id, rc);
-    dmg_expect(rc, damage);
+    /* The snapshot's tree is the live one: the smash reaches it too. */
+    dmg_expect(rc, damage, !damage);
 
     /* A policy pass over the pool says which dataset it could not touch. */
     STM_ASSERT_OK(stm_fs_set_dataset_property(fs, id.b, STM_PROP_TIERING, 1));
@@ -378,12 +383,14 @@ static void dmg_nodes_kept(bool damage)
     stm_sync *s = stm_fs_sync_for_test(fs);
     if (damage) STM_ASSERT_EQ(stm_sync_reconcile_freed_nodes(s), 0u);
     /* With only a leaf gone most of b's records still read: every op
-     * on b is refused all the same. (Whole, the battery's rollback would
-     * free b's nodes; dmg_one runs it on a whole pool.) */
+     * on b is refused all the same, but for a clone of its snapshot,
+     * taken before the 300 files and so reading whole. (Whole, the
+     * battery's rollback would free b's nodes; dmg_one runs it on a
+     * whole pool.) */
     if (damage) {
         dmg_rc rc[DMG_OPS];
         dmg_battery(fs, &id, rc);
-        dmg_expect(rc, true);
+        dmg_expect(rc, true, true);
     }
     for (unsigned i = 0; i < 200; i++) {
         char nm[16];
@@ -691,6 +698,143 @@ STM_TEST(fs_a_clone_of_a_snapshot_whose_tree_does_not_read_is_refused)
 STM_TEST(fs_a_clone_of_a_whole_snapshot_is_made)
 {
     dmg_clone_of_bad_snapshot(false);
+}
+
+/* A damaged dataset's older snapshot, whose tree the damage did not
+ * reach, clones (vote 182: recover from the last good snapshot): the
+ * clone serves the snapshot's files and takes writes, and the pool
+ * commits. The whole twin clones the same. */
+static void dmg_clone_of_damaged_datasets_snapshot(bool damage)
+{
+    dmg_pool_ids id;
+    /* The snapshot is taken before the 300 files: the live tree has
+     * rewritten every node it holds, so smashing the live root leaves
+     * the snapshot whole. */
+    dmg_build(damage ? "dmg_v182" : "dmg_v182_whole", 300, &id);
+    if (damage) dmg_smash(id.root_b);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT_EQ(stm_fs_dataset_damaged(fs, id.b), damage);
+    uint64_t c = 0;
+    STM_ASSERT_OK(stm_fs_create_clone(fs, 1, "c", id.snap, &c));
+    STM_ASSERT(!stm_fs_dataset_damaged(fs, c));
+    STM_ASSERT(dmg_reads(fs, c, id.fb, k_bytes_b, sizeof k_bytes_b));
+    static uint8_t rec[8192];
+    memset(rec, 'R', sizeof rec);
+    STM_ASSERT(dmg_reads(fs, c, id.fr, rec, 16));
+    static const uint8_t mine[] = "the clone's own bytes";
+    STM_ASSERT_OK(stm_fs_write(fs, c, id.fb, 0, mine, sizeof mine));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (fs) {
+        STM_ASSERT_EQ(stm_fs_dataset_damaged(fs, id.b), damage);
+        STM_ASSERT(dmg_reads(fs, c, id.fb, mine, sizeof mine));
+        STM_ASSERT(dmg_reads(fs, c, id.fr, rec, 16));
+        STM_ASSERT(dmg_reads(fs, 1, id.fa, k_bytes_a, sizeof k_bytes_a));
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_damaged_datasets_whole_snapshot_clones)
+{
+    dmg_clone_of_damaged_datasets_snapshot(true);
+}
+
+STM_TEST(fs_a_whole_datasets_snapshot_clones_the_same)
+{
+    dmg_clone_of_damaged_datasets_snapshot(false);
+}
+
+/* A snapshot whose nodes all read but one of whose records does not
+ * decode (a value of the wrong length, put straight into the tree), of
+ * each kind in turn: the clone would serve it, so it is refused and
+ * nothing is made. The mount marks a dataset damaged for an extent record
+ * only; the others the clone's own check finds. The twin, without the
+ * record, clones. Kind 0 is the twin. */
+static void dmg_clone_of_snapshot_with_bad_record(int kind)
+{
+    const bool bad = kind != 0;
+    dmg_pool_ids id;
+    dmg_build(bad ? "dmg_badrec" : "dmg_badrec_whole", 0, &id);
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    if (bad) {
+        stm_btree_engine *eng = NULL;
+        STM_ASSERT_OK(stm_dataset_index_get_engine(
+            stm_sync_dataset_index(stm_fs_sync_for_test(fs)), id.b, &eng));
+        uint8_t body[16], key[32], val[7];
+        /* An extent at a real file's offset 0; the others under an ino
+         * no record names, so only a whole scan meets them. */
+        le64 ino = stm_store_le64(kind == STM_METAKEY_KIND_EXTENT ? id.fd : 999999u);
+        le64 off = stm_store_le64(kind == STM_METAKEY_KIND_EXTENT ? 0u : 77u);
+        memcpy(body, ino.v, 8);
+        memcpy(body + 8, off.v, 8);
+        size_t klen = 0;
+        STM_ASSERT_OK(stm_metakey_compose((stm_metakey_kind)kind, body,
+                                          kind == STM_METAKEY_KIND_INODE ? 8u : sizeof body,
+                                          key, sizeof key, &klen));
+        memset(val, 0x33, sizeof val);
+        STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, id.b, 1u, 0u, NULL));
+        if (eng) STM_ASSERT_OK(stm_btree_engine_insert(eng, key, klen, val, sizeof val));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t snap = 0, c = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "bad", 3, &snap));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    const uint64_t gen = stm_sync_current_gen(s);
+    stm_status cs = stm_fs_create_clone(fs, 1, "c", snap, &c);
+    uint64_t found = 0;
+    if (bad) {
+        STM_ASSERT_ERR(cs, STM_ECORRUPT);
+        STM_ASSERT_EQ(stm_sync_current_gen(s), gen);
+        STM_ASSERT_ERR(stm_fs_lookup_child_dataset(fs, 1, "c", 1, &found), STM_ENOENT);
+    } else {
+        STM_ASSERT_OK(cs);
+        STM_ASSERT_OK(stm_fs_lookup_child_dataset(fs, 1, "c", 1, &found));
+        STM_ASSERT(dmg_reads(fs, c, id.fb, k_bytes_b, sizeof k_bytes_b));
+    }
+    STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 0, k_bytes_a, sizeof k_bytes_a));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_clone_of_a_snapshot_with_a_record_that_does_not_decode_is_refused)
+{
+    dmg_clone_of_snapshot_with_bad_record(STM_METAKEY_KIND_EXTENT);
+}
+
+STM_TEST(fs_a_clone_of_a_snapshot_with_an_inode_that_does_not_decode_is_refused)
+{
+    dmg_clone_of_snapshot_with_bad_record(STM_METAKEY_KIND_INODE);
+}
+
+STM_TEST(fs_a_clone_of_a_snapshot_with_a_dirent_that_does_not_decode_is_refused)
+{
+    dmg_clone_of_snapshot_with_bad_record(STM_METAKEY_KIND_DIRENT);
+}
+
+STM_TEST(fs_a_clone_of_a_snapshot_with_an_xattr_that_does_not_decode_is_refused)
+{
+    dmg_clone_of_snapshot_with_bad_record(STM_METAKEY_KIND_XATTR);
+}
+
+STM_TEST(fs_a_clone_of_the_same_snapshot_without_it_is_made)
+{
+    dmg_clone_of_snapshot_with_bad_record(0);
 }
 
 /* A tree that stops reading AFTER the mount (vote 177): the mount found

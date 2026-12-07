@@ -2049,3 +2049,39 @@ stm_status stm_dirent_readdir_at_root(const stm_dirent_index *idx,
     free(c.arr);
     return STM_OK;
 }
+
+typedef struct { stm_status err; } di_verify_ctx;
+
+static int di_verify_cb(const void *k, size_t klen,
+                        const void *v, size_t vlen, void *ctx_) {
+    di_verify_ctx *c = ctx_;
+    uint64_t dir = 0, probe = 0;
+    stm_status ks = di_decode_key(k, klen, &dir, &probe);
+    if (ks == STM_OK && dir == 0u) ks = STM_ECORRUPT;
+    if (ks == STM_OK) {
+        stm_dirent_record r;
+        memset(&r, 0, sizeof r);
+        ks = di_decode_value(v, vlen, &r);
+    }
+    if (ks != STM_OK) { c->err = ks; return 1; }
+    return 0;
+}
+
+stm_status stm_dirent_verify_engine_at(stm_dirent_index *idx, uint64_t dataset_id,
+                                       uint64_t root_paddr, uint64_t root_gen,
+                                       const uint8_t root_csum[32]) {
+    if (!idx || dataset_id == 0) return STM_EINVAL;
+    uint8_t lo[DI_KEY_LEN], hi[DI_KEY_LEN];
+    stm_status k1 = di_encode_key(0u,         0u,         lo);
+    stm_status k2 = di_encode_key(UINT64_MAX, UINT64_MAX, hi);
+    if (k1 != STM_OK || k2 != STM_OK) return k1 != STM_OK ? k1 : k2;
+    pthread_mutex_t *lk = idx_lock(idx);
+    must_lock(lk);
+    if (idx->ds_idx == NULL) { must_unlock(lk); return STM_EINVAL; }
+    di_verify_ctx c = { STM_OK };
+    stm_status s = stm_dataset_index_scan_engine_range_at(
+            idx->ds_idx, dataset_id, root_paddr, root_gen, root_csum,
+            lo, DI_KEY_LEN, hi, DI_KEY_LEN, di_verify_cb, &c);
+    must_unlock(lk);
+    return s != STM_OK ? s : c.err;
+}

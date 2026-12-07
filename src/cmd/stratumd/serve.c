@@ -1821,6 +1821,12 @@ static void say_damaged_datasets(const stm_stratumd_opts *opts, stm_fs *fs)
     free(l.e);
     fprintf(stderr, "stratumd: to recover a damaged dataset by other means, mount "
                     "read-only first\n");
+    fprintf(stderr, "stratumd: a snapshot of a damaged dataset that reads whole can "
+                    "still be cloned, but the clone keeps that snapshot, and so the "
+                    "dataset, until the clone is destroyed; to discard the dataset, "
+                    "delete its snapshots and write its id to the ctl file "
+                    "datasets/<id>/destroy, and the next mount completes the "
+                    "reconcile\n");
 }
 
 /* A bootstrap reconcile that did not complete swept nothing: whatever

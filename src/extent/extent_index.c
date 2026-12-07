@@ -2925,6 +2925,18 @@ stm_status stm_extent_index_set_engine_root(stm_extent_index *idx,
     return s;
 }
 
+stm_status stm_extent_index_destroy_dataset(stm_extent_index *idx,
+                                            uint64_t dataset_id)
+{
+    if (!idx) return STM_EINVAL;
+    pthread_mutex_t *lock = ex_lock(idx);
+    must_lock(lock);
+    stm_status s = idx->ds_idx ? stm_dataset_destroy(idx->ds_idx, dataset_id)
+                               : STM_EINVAL;
+    must_unlock(lock);
+    return s;
+}
+
 stm_status stm_extent_iter_ds(const stm_extent_index *idx,
                                   uint64_t dataset_id,
                                   stm_extent_iter_cb cb, void *ctx) {
@@ -3817,6 +3829,69 @@ stm_status stm_extent_index_collect_engine_cold_records_at(
     must_unlock(lock);
     if (rc != STM_OK) return rc;
     return gc.err;   /* a per-value decode failure inside the adapter */
+}
+
+/* ------------------------------------------------------------------ */
+/* Dataset destroy: every record of a tree that reads, HOT and COLD.   */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    stm_extent_record_cb      user_cb;
+    void                     *user_ctx;
+    uint64_t                  ds;
+    stm_extent_salvage_stats *stats;
+} ex_salvage_ctx;
+
+static int ex_salvage_adapter(const void *k, size_t klen,
+                              const void *v, size_t vlen, void *ctx_) {
+    ex_salvage_ctx *gc = ctx_;
+    uint64_t ino = 0, off = 0;
+    stm_extent_record r;
+    memset(&r, 0, sizeof r);
+    if (ex_decode_key(k, klen, &ino, &off) != STM_OK ||
+        ex_decode_value(v, vlen, gc->ds, ino, off, &r) != STM_OK) {
+        gc->stats->undecodable_records++;
+        return 0;
+    }
+    return gc->user_cb(&r, gc->user_ctx) != 0;
+}
+
+static int ex_salvage_unreadable(uint64_t paddr, stm_status why, void *ctx_) {
+    (void)paddr;
+    ex_salvage_ctx *gc = ctx_;
+    if (!stm_dataset_status_is_damage(why)) return 1;
+    if (gc->stats->unreadable_nodes++ == 0) gc->stats->first_unreadable = why;
+    return 0;
+}
+
+stm_status stm_extent_index_collect_engine_records_salvage_at(
+        stm_extent_index *idx, uint64_t dataset_id,
+        uint64_t root_paddr, uint64_t root_gen, const uint8_t root_csum[32],
+        stm_extent_record_cb cb, void *cb_ctx, stm_extent_salvage_stats *out) {
+    if (!idx || !cb || !out) return STM_EINVAL;
+    memset(out, 0, sizeof *out);
+    if (dataset_id == 0) return STM_EINVAL;
+    pthread_mutex_t *lock = ex_lock(idx);
+    must_lock(lock);
+    if (idx->ds_idx == NULL) {
+        must_unlock(lock);
+        return STM_EINVAL;
+    }
+    uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
+    stm_status k1 = ex_encode_key(0u,         0u,         lo);
+    stm_status k2 = ex_encode_key(UINT64_MAX, UINT64_MAX, hi);
+    if (k1 != STM_OK || k2 != STM_OK) {
+        must_unlock(lock);
+        return k1 != STM_OK ? k1 : k2;
+    }
+    ex_salvage_ctx gc = { .user_cb = cb, .user_ctx = cb_ctx,
+                          .ds = dataset_id, .stats = out };
+    stm_status rc = stm_dataset_index_scan_engine_range_salvage_at(
+            idx->ds_idx, dataset_id, root_paddr, root_gen, root_csum,
+            lo, EX_KEY_LEN, hi, EX_KEY_LEN,
+            ex_salvage_adapter, ex_salvage_unreadable, &gc);
+    must_unlock(lock);
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */

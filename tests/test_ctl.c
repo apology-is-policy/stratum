@@ -4723,6 +4723,135 @@ STM_TEST(ctl_r107_scrub_trigger_post_admin_refusals_log)
     destroy_scrub_trigger_fixture(f);
 }
 
+/* ── /datasets/<id>/destroy (OPEN-BUGS (cl)) ──────────────────────── */
+
+static void open_destroy(scrub_trigger_fixture *f, uint64_t dataset_id,
+                         uint16_t tag, uint32_t fid)
+{
+    char ds_str[32];
+    snprintf(ds_str, sizeof ds_str, "%llu", (unsigned long long)dataset_id);
+    uint8_t req[RBUF], resp[RBUF];
+    uint32_t rlen = 0;
+    const char *path[] = { "datasets", ds_str, "destroy" };
+    uint32_t sz = build_twalk(req, tag, 10, fid, 3, path);
+    STM_ASSERT_OK(stm_lp9_server_handle(f->s, req, sz, resp, sizeof resp, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_LP9_RWALK);
+    sz = build_topen(req, (uint16_t)(tag + 1), fid, STM_LP9_O_WRONLY);
+    STM_ASSERT_OK(stm_lp9_server_handle(f->s, req, sz, resp, sizeof resp, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_LP9_RLOPEN);
+}
+
+static uint64_t setup_destroy_victim(stm_fs *fs)
+{
+    uint64_t b = 0, rb = 0, ino = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "b", &b));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, b, 0755u, 0, 0, &rb));
+    STM_ASSERT_OK(stm_fs_create_file(fs, b, rb, (const uint8_t *)"f", 1,
+                                     0644u, 0, 0, &ino));
+    static uint8_t rec[8192];
+    memset(rec, 'D', sizeof rec);
+    STM_ASSERT_OK(stm_fs_write(fs, b, ino, 0, rec, sizeof rec));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    return b;
+}
+
+static stm_status ctl_write_body(scrub_trigger_fixture *f, uint16_t tag,
+                                 uint32_t fid, const char *body)
+{
+    uint8_t req[RBUF], resp[RBUF];
+    uint32_t rlen = 0;
+    uint32_t n = (uint32_t)strlen(body);
+    uint32_t sz = build_twrite(req, tag, fid, 0, body, n);
+    STM_ASSERT_OK(stm_lp9_server_handle(f->s, req, sz, resp, sizeof resp, &rlen));
+    if (resp[4] == STM_LP9_RWRITE) {
+        STM_ASSERT_EQ(load_u32(resp + 7), n);
+        return STM_OK;
+    }
+    STM_ASSERT_EQ(resp[4], STM_LP9_RLERROR);
+    return STM_EIO;
+}
+
+/* The dataset's own id confirms: it is destroyed and /events says what
+ * went. */
+STM_TEST(ctl_destroy_admin_with_the_datasets_id_destroys_it)
+{
+    scrub_trigger_fixture f = make_scrub_trigger_fixture("ctl_destroy", 0);
+    uint64_t b = setup_destroy_victim(f.fs);
+    open_destroy(&f, b, 2, 11);
+    char body[32];
+    snprintf(body, sizeof body, "%llu\n", (unsigned long long)b);
+    STM_ASSERT_OK(ctl_write_body(&f, 4, 11, body));
+    stm_dataset_entry e;
+    STM_ASSERT_ERR(stm_fs_dataset_lookup(f.fs, b, &e), STM_ENOENT);
+    char ebody[8192];
+    read_events_log(&f, 5, 12, ebody, sizeof ebody);
+    char want[96];
+    snprintf(want, sizeof want, "destroy uid=0 dataset=%llu result=ok nodes-freed=",
+             (unsigned long long)b);
+    STM_ASSERT(strstr(ebody, want) != NULL);
+    STM_ASSERT(strstr(ebody, "blocks-dropped=1 ") != NULL);
+    destroy_scrub_trigger_fixture(f);
+}
+
+/* Any other body destroys nothing; its twin above destroys. */
+STM_TEST(ctl_destroy_body_not_the_datasets_id_is_refused)
+{
+    scrub_trigger_fixture f = make_scrub_trigger_fixture("ctl_destroy_body", 0);
+    uint64_t b = setup_destroy_victim(f.fs);
+    open_destroy(&f, b, 2, 11);
+    char other[32];
+    snprintf(other, sizeof other, "%llu", (unsigned long long)(b + 1u));
+    STM_ASSERT_ERR(ctl_write_body(&f, 4, 11, other), STM_EIO);
+    STM_ASSERT_ERR(ctl_write_body(&f, 5, 11, "1"), STM_EIO);
+    STM_ASSERT_ERR(ctl_write_body(&f, 6, 11, "yes"), STM_EIO);
+    STM_ASSERT_ERR(ctl_write_body(&f, 7, 11, "\n"), STM_EIO);
+    stm_dataset_entry e;
+    STM_ASSERT_OK(stm_fs_dataset_lookup(f.fs, b, &e));
+    char ebody[8192];
+    read_events_log(&f, 8, 12, ebody, sizeof ebody);
+    char want[96];
+    snprintf(want, sizeof want, "destroy uid=0 dataset=%llu result=err:einval",
+             (unsigned long long)b);
+    STM_ASSERT(strstr(ebody, want) != NULL);
+    STM_ASSERT(strstr(ebody, "result=ok") == NULL);
+    destroy_scrub_trigger_fixture(f);
+}
+
+/* The pool's root dataset: confirmed, and still refused by the fs. */
+STM_TEST(ctl_destroy_of_the_root_dataset_is_refused)
+{
+    scrub_trigger_fixture f = make_scrub_trigger_fixture("ctl_destroy_root", 0);
+    open_destroy(&f, 1, 2, 11);
+    STM_ASSERT_ERR(ctl_write_body(&f, 4, 11, "1"), STM_EIO);
+    stm_dataset_entry e;
+    STM_ASSERT_OK(stm_fs_dataset_lookup(f.fs, 1, &e));
+    char ebody[8192];
+    read_events_log(&f, 5, 12, ebody, sizeof ebody);
+    STM_ASSERT(strstr(ebody, "destroy uid=0 dataset=1 result=err:") != NULL);
+    destroy_scrub_trigger_fixture(f);
+}
+
+/* Not an admin: the open is refused. */
+STM_TEST(ctl_destroy_nonadmin_open_is_refused)
+{
+    scrub_trigger_fixture f = make_scrub_trigger_fixture("ctl_destroy_nadm", 1000);
+    uint64_t b = setup_destroy_victim(f.fs);
+    char ds_str[32];
+    snprintf(ds_str, sizeof ds_str, "%llu", (unsigned long long)b);
+    uint8_t req[RBUF], resp[RBUF];
+    uint32_t rlen = 0;
+    const char *path[] = { "datasets", ds_str, "destroy" };
+    uint32_t sz = build_twalk(req, 2, 10, 11, 3, path);
+    STM_ASSERT_OK(stm_lp9_server_handle(f.s, req, sz, resp, sizeof resp, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_LP9_RWALK);
+    sz = build_topen(req, 3, 11, STM_LP9_O_WRONLY);
+    STM_ASSERT_OK(stm_lp9_server_handle(f.s, req, sz, resp, sizeof resp, &rlen));
+    ASSERT_WALK_FAILED(resp, 3);
+    stm_dataset_entry e;
+    STM_ASSERT_OK(stm_fs_dataset_lookup(f.fs, b, &e));
+    destroy_scrub_trigger_fixture(f);
+}
+
 /* ── P9-CTL-1d-actions-snapshot-hold {hold,release}-snapshot ────── */
 
 /* Walk + open one of the two new triggers — pass kind name as

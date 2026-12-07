@@ -257,15 +257,19 @@ stm_status stm_dataset_create_child(stm_dataset_index *idx,
                                        uint64_t *out_id);
 
 /*
- * Destroy dataset `id`. Refused if:
+ * Destroy dataset `id`'s slot. Refused if:
  *   - id is STM_DATASET_ROOT_ID (root undestroyable; STM_EINVAL).
  *   - id is not PRESENT (STM_ENOENT).
  *   - id has any PRESENT children (STM_EBUSY — caller must destroy
  *     children first).
- *   - id is DAMAGED (STM_ECORRUPT: its tree cannot be walked to free).
+ *   - a commit holds its engine (STM_EBUSY).
  *
- * The slot is marked ABSENT; the id is NOT recycled
- * (next_dataset_id only grows). Models dataset.tla::Destroy.
+ * The slot is marked ABSENT and its engine closed, dropping anything the
+ * engine holds uncommitted; the id is NOT recycled (next_dataset_id only
+ * grows). Its tree's nodes and blocks are the caller's to free first
+ * (stm_fs_destroy_dataset). A DAMAGED dataset is then gone, not damaged:
+ * stm_dataset_index_damaged answers false for it. Models
+ * dataset.tla::Destroy.
  */
 STM_MUST_USE
 stm_status stm_dataset_destroy(stm_dataset_index *idx, uint64_t id);
@@ -473,6 +477,28 @@ stm_status stm_dataset_create_clone(stm_dataset_index *idx,
  */
 STM_MUST_USE
 stm_status stm_dataset_promote(stm_dataset_index *idx, uint64_t id);
+
+/*
+ * A clone's origin dataset: its tree holds that dataset's records, which
+ * carry that dataset's id, until it rewrites them. Kept in RAM; the
+ * caller resolves it from the clone's origin snapshot (at the clone's
+ * creation and at every open). Set refuses a dataset that is not PRESENT
+ * (STM_ENOENT) or is no clone (STM_EINVAL). Get answers 0 for a dataset
+ * that is no clone or was never set.
+ */
+STM_MUST_USE
+stm_status stm_dataset_index_set_origin_dataset(stm_dataset_index *idx,
+                                                uint64_t id, uint64_t origin_ds);
+STM_MUST_USE
+stm_status stm_dataset_index_origin_dataset(const stm_dataset_index *idx,
+                                            uint64_t id, uint64_t *out_origin_ds);
+/* The same, for a caller inside an EBR pin: the pin may be left and
+ * re-entered while it waits for the lock, as get_engine_pinned's. */
+STM_MUST_USE
+stm_status stm_dataset_index_origin_dataset_pinned(stm_dataset_index *idx,
+                                                   stm_ebr_thread *ebr,
+                                                   uint64_t id,
+                                                   uint64_t *out_origin_ds);
 
 /*
  * Count PRESENT clones whose origin_snap_id == snapshot_id. Used by
@@ -971,6 +997,21 @@ stm_status stm_dataset_index_collect_engine_paddrs_at(
                                        stm_btree_engine_paddr_cb cb,
                                        void *cb_ctx);
 
+/* stm_dataset_index_collect_engine_paddrs_at over a tree that may not read
+ * whole (stm_btree_engine_walk_paddrs_salvage): a node that does not read
+ * goes to `on_bad` (non-NULL, else STM_EINVAL), which decides whether the
+ * walk passes it over. A dataset destroy frees what reads this way. */
+STM_MUST_USE
+stm_status stm_dataset_index_collect_engine_paddrs_salvage_at(
+                                       stm_dataset_index *idx,
+                                       uint64_t dataset_id,
+                                       uint64_t root_paddr,
+                                       uint64_t root_gen,
+                                       const uint8_t root_csum[32],
+                                       stm_btree_engine_paddr_cb cb,
+                                       stm_btree_engine_unreadable_cb on_bad,
+                                       void *cb_ctx);
+
 /*
  * 9.7-impl-4c (rollback data-extent reclamation): enumerate every
  * (key, value) pair whose key is in the INCLUSIVE range [lo_key, hi_key]
@@ -1017,6 +1058,22 @@ stm_status stm_dataset_index_scan_engine_range_at(
                                        const void *lo_key, size_t lo_key_len,
                                        const void *hi_key, size_t hi_key_len,
                                        stm_btree_engine_iter_cb cb,
+                                       void *cb_ctx);
+
+/* stm_dataset_index_scan_engine_range_at over a tree that may not read
+ * whole (stm_btree_engine_scan_range_salvage): `on_bad` (non-NULL, else
+ * STM_EINVAL) decides for each node that does not read. */
+STM_MUST_USE
+stm_status stm_dataset_index_scan_engine_range_salvage_at(
+                                       stm_dataset_index *idx,
+                                       uint64_t dataset_id,
+                                       uint64_t root_paddr,
+                                       uint64_t root_gen,
+                                       const uint8_t root_csum[32],
+                                       const void *lo_key, size_t lo_key_len,
+                                       const void *hi_key, size_t hi_key_len,
+                                       stm_btree_engine_iter_cb cb,
+                                       stm_btree_engine_unreadable_cb on_bad,
                                        void *cb_ctx);
 
 /*

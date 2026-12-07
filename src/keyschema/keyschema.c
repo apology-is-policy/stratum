@@ -977,6 +977,26 @@ stm_status stm_keyschema_prune(stm_keyschema *ks,
     return STM_OK;
 }
 
+stm_status stm_keyschema_purge_dataset(stm_keyschema *ks, uint64_t dataset_id,
+                                       size_t *out_removed)
+{
+    if (out_removed) *out_removed = 0;
+    if (!ks) return STM_EINVAL;
+    size_t n = 0;
+    ks_entry **slot = &ks->head;
+    while (*slot) {
+        ks_entry *e = *slot;
+        if (e->dataset_id != dataset_id) { slot = &e->next; continue; }
+        *slot = e->next;
+        entry_free(e);
+        ks->count--;
+        n++;
+    }
+    if (n) ks->dirty = true;
+    if (out_removed) *out_removed = n;
+    return STM_OK;
+}
+
 stm_status stm_keyschema_iter(const stm_keyschema *ks,
                                 stm_keyschema_iter_cb cb, void *ctx)
 {

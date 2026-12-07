@@ -3918,6 +3918,62 @@ stm_status stm_btree_engine_walk_paddrs(stm_btree_engine *eng,
                                          eng->root_csum, 0, cb, ctx, &stopped);
 }
 
+/* engine_walk_paddrs_subtree, putting a node that does not read to
+ * `on_bad` instead of failing the walk. */
+static stm_status engine_walk_paddrs_salvage_subtree(
+        stm_btree_engine *eng, uint64_t paddr, uint64_t gen,
+        const uint8_t csum[STM_BTNODE_CSUM_SIZE], uint32_t depth,
+        stm_btree_engine_paddr_cb cb, stm_btree_engine_unreadable_cb on_bad,
+        void *ctx, bool *stopped)
+{
+    if (*stopped) return STM_OK;
+    eng_node *n = NULL;
+    stm_status s = depth > ENG_MAX_DEPTH ? STM_ECORRUPT
+                                         : eng_node_read(eng, paddr, gen, csum, &n);
+    if (s != STM_OK) return on_bad(paddr, s, ctx) != 0 ? s : STM_OK;
+
+    if (cb(paddr, ctx) != 0) { *stopped = true; eng_node_free(n); return STM_OK; }
+
+    if (n->is_leaf) {
+        for (uint32_t i = 0; i < n->n_entries; i++) {
+            eng_spill *sp = n->entries[i].spill;
+            if (!sp) continue;
+            for (uint32_t j = 0; j < sp->n_blocks; j++) {
+                if (cb(sp->blocks[j], ctx) != 0) {
+                    *stopped = true; eng_node_free(n); return STM_OK;
+                }
+            }
+        }
+        eng_node_free(n);
+        return STM_OK;
+    }
+
+    uint32_t nc = n->n_pivots + 1u;
+    for (uint32_t i = 0; s == STM_OK && i < nc && !*stopped; i++) {
+        s = engine_walk_paddrs_salvage_subtree(eng, n->children[i].paddr,
+                                               n->children[i].gen,
+                                               n->children[i].csum,
+                                               depth + 1u, cb, on_bad, ctx,
+                                               stopped);
+    }
+    eng_node_free(n);
+    return s;
+}
+
+stm_status stm_btree_engine_walk_paddrs_salvage(stm_btree_engine *eng,
+                                                stm_btree_engine_paddr_cb cb,
+                                                stm_btree_engine_unreadable_cb on_bad,
+                                                void *ctx)
+{
+    if (!eng || !cb || !on_bad) return STM_EINVAL;
+    if (eng->pending.active)    return STM_EBUSY;
+    if (!eng->has_durable_root) return STM_EINVAL;
+    bool stopped = false;
+    return engine_walk_paddrs_salvage_subtree(eng, eng->root_paddr,
+                                              eng->root_gen, eng->root_csum, 0,
+                                              cb, on_bad, ctx, &stopped);
+}
+
 /* ========================================================================= */
 /* Scan + stats.                                                                */
 /* ========================================================================= */
@@ -4092,12 +4148,23 @@ static stm_status leaf_merge_emit(const eng_node *leaf, bool concurrent,
  * ancestors' pending messages routed into this subtree, key-sorted
  * and unique per key.
  */
+/* A salvage scan's handler for a node that does not read (serial only). */
+typedef struct {
+    stm_btree_engine_unreadable_cb on_bad;
+    void                          *ctx;
+} eng_salvage;
+
+/* What a passed-over node's keys merge with: nothing, so the window the
+ * ancestors carry for them is all that is known of them. */
+static const eng_node eng_salvage_empty_leaf = { .is_leaf = true };
+
 static stm_status scan_subtree(stm_btree_engine *eng, eng_node *node,
                                bool concurrent, bool bounded,
                                const void *lo, size_t lo_len,
                                const void *hi, size_t hi_len,
                                const eng_msg **win, uint32_t win_n,
                                stm_btree_engine_iter_cb cb, void *ctx,
+                               const eng_salvage *salv,
                                uint32_t depth, bool *stopped, bool *stale)
 {
     if (depth > ENG_MAX_DEPTH) return STM_ECORRUPT;
@@ -4133,12 +4200,21 @@ static stm_status scan_subtree(stm_btree_engine *eng, eng_node *node,
         eng_node *child = NULL;
         s = load_child(eng, node, i, /*use_cache=*/!concurrent, &child,
                        concurrent ? stale : NULL);
+        if (s != STM_OK && salv && !concurrent) {
+            if (salv->on_bad(node->children[i].paddr, s, salv->ctx) != 0) break;
+            s = leaf_merge_emit(&eng_salvage_empty_leaf, false, bounded,
+                                lo, lo_len, hi, hi_len,
+                                win ? win + wbeg : NULL, w - wbeg,
+                                cb, ctx, stopped);
+            if (s != STM_OK || *stopped) break;
+            continue;
+        }
         if (s != STM_OK) break;
         if (concurrent && *stale) break;   /* tombstoned slot — restart */
         s = scan_subtree(eng, child, concurrent, bounded,
                          lo, lo_len, hi, hi_len,
                          win ? win + wbeg : NULL, w - wbeg,
-                         cb, ctx, depth + 1u, stopped, stale);
+                         cb, ctx, salv, depth + 1u, stopped, stale);
         if (s != STM_OK || *stopped || (concurrent && *stale)) break;
     }
     free(merged);
@@ -4234,7 +4310,7 @@ static stm_status scan_tree(stm_btree_engine *eng, eng_node *root,
                             const void *lo, size_t lo_len,
                             const void *hi, size_t hi_len,
                             stm_btree_engine_iter_cb cb, void *ctx,
-                            bool *restart)
+                            const eng_salvage *salv, bool *restart)
 {
     eng_msg        *store = NULL;
     const eng_msg **win   = NULL;
@@ -4248,7 +4324,7 @@ static stm_status scan_tree(stm_btree_engine *eng, eng_node *root,
     if (sealed) { *restart = true; return STM_OK; }
 
     s = scan_subtree(eng, root, concurrent, bounded, lo, lo_len, hi, hi_len,
-                     win, win_n, cb, ctx, 0, &stopped, &stale);
+                     win, win_n, cb, ctx, salv, 0, &stopped, &stale);
     free(store);
     free(win);
     if (s == STM_OK && stale) *restart = true;
@@ -4265,7 +4341,7 @@ static stm_status engine_scan_locked(stm_btree_engine *eng,
     if (s != STM_OK) return s;
     bool restart = false;
     s = scan_tree(eng, root, /*concurrent=*/false, /*bounded=*/false,
-                  NULL, 0, NULL, 0, cb, ctx, &restart);
+                  NULL, 0, NULL, 0, cb, ctx, NULL, &restart);
     if (s == STM_OK && restart) return STM_EBUSY;   /* misuse — see lookup */
     return s;
 }
@@ -4295,7 +4371,7 @@ static stm_status engine_scan_range_locked(stm_btree_engine *eng,
     if (s != STM_OK) return s;
     bool restart = false;
     s = scan_tree(eng, root, /*concurrent=*/false, /*bounded=*/true,
-                  lo_key, lo_key_len, hi_key, hi_key_len, cb, ctx, &restart);
+                  lo_key, lo_key_len, hi_key, hi_key_len, cb, ctx, NULL, &restart);
     if (s == STM_OK && restart) return STM_EBUSY;   /* misuse — see lookup */
     return s;
 }
@@ -4309,6 +4385,38 @@ stm_status stm_btree_engine_scan_range(stm_btree_engine *eng,
     pthread_mutex_lock(&eng->serial_mu);
     stm_status s = engine_scan_range_locked(eng, lo_key, lo_key_len,
                                             hi_key, hi_key_len, cb, ctx);
+    pthread_mutex_unlock(&eng->serial_mu);
+    return s;
+}
+
+stm_status stm_btree_engine_scan_range_salvage(stm_btree_engine *eng,
+                                        const void *lo_key, size_t lo_key_len,
+                                        const void *hi_key, size_t hi_key_len,
+                                        stm_btree_engine_iter_cb cb,
+                                        stm_btree_engine_unreadable_cb on_bad,
+                                        void *ctx)
+{
+    if (!eng || !cb || !on_bad) return STM_EINVAL;
+    if (lo_key_len && !lo_key)  return STM_EINVAL;
+    if (hi_key_len && !hi_key)  return STM_EINVAL;
+    pthread_mutex_lock(&eng->serial_mu);
+    stm_status s = serial_wait_window(eng) != STM_OK ? STM_EBUSY : STM_OK;
+    eng_node *root = NULL;
+    if (s == STM_OK) {
+        s = load_root_locked(eng, &root);
+        /* A root that does not read carries no chain: nothing of the tree
+         * is known. */
+        if (s != STM_OK && eng->has_durable_root)
+            s = on_bad(eng->root_paddr, s, ctx) != 0 ? s : STM_OK;
+        else if (s == STM_OK) {
+            const eng_salvage salv = { .on_bad = on_bad, .ctx = ctx };
+            bool restart = false;
+            s = scan_tree(eng, root, /*concurrent=*/false, /*bounded=*/true,
+                          lo_key, lo_key_len, hi_key, hi_key_len, cb, ctx,
+                          &salv, &restart);
+            if (s == STM_OK && restart) s = STM_EBUSY;
+        }
+    }
     pthread_mutex_unlock(&eng->serial_mu);
     return s;
 }
@@ -4388,7 +4496,7 @@ stm_status stm_btree_engine_scan_range_concurrent(stm_btree_engine *eng,
         bool restart = false;
         s = scan_tree(eng, root, /*concurrent=*/true, /*bounded=*/true,
                       lo, lo_len, hi_key, hi_key_len,
-                      scan_resume_cb, &r, &restart);
+                      scan_resume_cb, &r, NULL, &restart);
         if (r.oom) { s = STM_ENOMEM; break; }
         bool healed = s == STM_ECORRUPT && engine_published_since(eng, seq);
         if (!healed && (s != STM_OK || !restart)) break;
@@ -4460,7 +4568,7 @@ static stm_status engine_stats_get_locked(stm_btree_engine *eng,
     uint64_t n_keys = 0;
     bool restart = false;
     s = scan_tree(eng, root, /*concurrent=*/false, /*bounded=*/false,
-                  NULL, 0, NULL, 0, count_cb, &n_keys, &restart);
+                  NULL, 0, NULL, 0, count_cb, &n_keys, NULL, &restart);
     if (s == STM_OK && restart) return STM_EBUSY;   /* misuse — see lookup */
     if (s != STM_OK) return s;
 

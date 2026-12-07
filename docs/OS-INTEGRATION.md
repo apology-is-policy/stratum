@@ -266,7 +266,8 @@ Stratum's admin surface is itself a synthetic 9P filesystem. Your OS init, your 
 │       ├── create-snapshot        — admin verb (RW, admin)
 │       ├── delete-snapshot        — admin verb (RW, admin)
 │       ├── hold-snapshot          — admin verb (RW, admin)
-│       └── release-snapshot       — admin verb (RW, admin)
+│       ├── release-snapshot       — admin verb (RW, admin)
+│       └── destroy                — admin verb, body = the dataset's own id (RW, admin)
 ├── debug/
 │   └── allocator-state/<device-id>   — diagnostic dump (RO, admin)
 └── admin/
