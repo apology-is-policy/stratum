@@ -13311,6 +13311,20 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
         if (janus) stm_janus_client_disconnect(janus);
         return STM_ECORRUPT;
     }
+    /* The clone makes the snapshot's tree live, and nothing checks a
+     * snapshot's tree at mount: walk it now, as a rollback does, so a node
+     * only it holds that does not read refuses the clone before anything is
+     * minted, instead of failing every commit after (review (ca) R1 P1-1). */
+    s = stm_dataset_index_verify_engine_at(didx, origin.dataset_id,
+                                           origin.tree_root_paddr,
+                                           origin.root_gen, origin.root_csum,
+                                           NULL);
+    if (s != STM_OK) {
+        stm_rwlock_unlock(&fs->global);
+        stm_hybrid_keys_wipe(&wk);
+        if (janus) stm_janus_client_disconnect(janus);
+        return s;
+    }
 
     /* The clone's own writes go under the key provisioned below, which
      * the pool's wk or janus wraps. An origin whose key its user seals

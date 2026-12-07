@@ -15,6 +15,7 @@
 #include <stratum/fs.h>
 #include <stratum/fs_testing.h>
 #include <stratum/inode.h>
+#include <stratum/snapshot.h>
 #include <stratum/super.h>
 #include <stratum/sync.h>
 #include <stratum/types.h>
@@ -411,6 +412,99 @@ STM_TEST(fs_a_damaged_dataset_refuses_only_itself_read_only)
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);
     unlink(g_key_path);
+}
+
+static int dmg_has(const dmg_paddrs *v, uint64_t p)
+{
+    for (size_t i = 0; i < v->n; i++)
+        if (v->p[i] == p) return 1;
+    return 0;
+}
+
+/* A node only a snapshot holds, damaged: the live tree reads whole, so
+ * the dataset is not marked, and nothing checks a snapshot's tree at
+ * mount. A clone of that snapshot would make the node live; it is
+ * refused, and every later commit in the pool still lands. Whole, the
+ * clone is made (review (ca) R1 P1-1). */
+static void dmg_clone_of_bad_snapshot(bool damage)
+{
+    dmg_pool_ids id;
+    dmg_build(damage ? "dmg_snaponly" : "dmg_snaponly_whole", 300, &id);
+    /* A snapshot of the 300-file tree, then names that sort after every
+     * one of them: the live tree rewrites its last leaves, and the
+     * snapshot alone keeps the old ones. */
+    stm_status ms = STM_OK;
+    stm_fs *fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, id.b, "s2", 2, &id.snap));
+    for (unsigned i = 0; i < 200; i++) {
+        char nm[16];
+        int n = snprintf(nm, sizeof nm, "zz%04u", i);
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_fs_create_file(fs, id.b, id.rb, (const uint8_t *)nm,
+                                         (uint8_t)n, 0644u, 0, 0, &ino));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    dmg_paddrs live = {0};
+    dmg_tree_blocks(id.b, &live);
+    fs = dmg_mount(true, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) { free(live.p); return; }
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    stm_snapshot_entry se;
+    memset(&se, 0, sizeof se);
+    STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(s), id.snap, &se));
+    dmg_paddrs snap = {0};
+    STM_ASSERT_OK(stm_dataset_index_collect_engine_paddrs_at(
+        stm_sync_dataset_index(s), id.b, se.tree_root_paddr, se.root_gen,
+        se.root_csum, dmg_collect, &snap));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    /* Not its root: anything that touches the tree reads the root, and
+     * would refuse the clone without the check under test. */
+    uint64_t victim = 0;
+    for (size_t i = 0; i < snap.n; i++)
+        if (!dmg_has(&live, snap.p[i]) && snap.p[i] != se.tree_root_paddr)
+            victim = snap.p[i];
+    STM_ASSERT(snap.n >= 3u);
+    STM_ASSERT(victim != 0u);
+    if (damage && victim) dmg_smash(victim);
+
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) { free(live.p); free(snap.p); return; }
+    STM_ASSERT(!stm_fs_dataset_damaged(fs, id.b));
+    uint64_t clone = 0;
+    stm_status cs = stm_fs_create_clone(fs, 1, "c", id.snap, &clone);
+    if (damage) STM_ASSERT(cs == STM_ECORRUPT || cs == STM_EBADTAG);
+    else        STM_ASSERT_OK(cs);
+    static uint8_t rec[8192];
+    memset(rec, 'K', sizeof rec);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 0, rec, sizeof rec));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = dmg_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (fs) {
+        STM_ASSERT(dmg_reads(fs, 1, id.fa, rec, 16));
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
+    free(live.p);
+    free(snap.p);
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_clone_of_a_snapshot_whose_tree_does_not_read_is_refused)
+{
+    dmg_clone_of_bad_snapshot(true);
+}
+
+STM_TEST(fs_a_clone_of_a_whole_snapshot_is_made)
+{
+    dmg_clone_of_bad_snapshot(false);
 }
 
 STM_TEST_MAIN("fs_damage")
