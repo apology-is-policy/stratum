@@ -6171,8 +6171,14 @@ static stm_status fs_read(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
         }
     }
 
-    stm_status s = stm_sync_read_extent(fs->sync, dataset_id, ino, off,
-                                           buf, len, out_read);
+    /* No inode answered. The extent layer reads a dataset that is gone
+     * as a hole, so a destroyed dataset's file would read as zeros. */
+    stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
+    stm_dataset_entry de;
+    stm_status s = didx ? stm_dataset_lookup(didx, dataset_id, &de) : STM_EINVAL;
+    if (s == STM_OK)
+        s = stm_sync_read_extent(fs->sync, dataset_id, ino, off,
+                                 buf, len, out_read);
     stm_rwlock_unlock(&fs->global);
     return s;
 }
@@ -13400,6 +13406,15 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
     s = stm_dataset_create_clone(didx, parent_id, name, origin_snap_id,
                                     &new_id);
     if (s != STM_OK) {
+        stm_rwlock_unlock(&fs->global);
+        stm_hybrid_keys_wipe(&wk);
+        if (janus) stm_janus_client_disconnect(janus);
+        return s;
+    }
+    /* Its tree's records carry the origin's id until it rewrites them. */
+    s = stm_dataset_index_set_origin_dataset(didx, new_id, origin.dataset_id);
+    if (s != STM_OK) {
+        (void)stm_dataset_destroy(didx, new_id);
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
         if (janus) stm_janus_client_disconnect(janus);

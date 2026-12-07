@@ -479,6 +479,28 @@ STM_MUST_USE
 stm_status stm_dataset_promote(stm_dataset_index *idx, uint64_t id);
 
 /*
+ * A clone's origin dataset: its tree holds that dataset's records, which
+ * carry that dataset's id, until it rewrites them. Kept in RAM; the
+ * caller resolves it from the clone's origin snapshot (at the clone's
+ * creation and at every open). Set refuses a dataset that is not PRESENT
+ * (STM_ENOENT) or is no clone (STM_EINVAL). Get answers 0 for a dataset
+ * that is no clone or was never set.
+ */
+STM_MUST_USE
+stm_status stm_dataset_index_set_origin_dataset(stm_dataset_index *idx,
+                                                uint64_t id, uint64_t origin_ds);
+STM_MUST_USE
+stm_status stm_dataset_index_origin_dataset(const stm_dataset_index *idx,
+                                            uint64_t id, uint64_t *out_origin_ds);
+/* The same, for a caller inside an EBR pin: the pin may be left and
+ * re-entered while it waits for the lock, as get_engine_pinned's. */
+STM_MUST_USE
+stm_status stm_dataset_index_origin_dataset_pinned(stm_dataset_index *idx,
+                                                   stm_ebr_thread *ebr,
+                                                   uint64_t id,
+                                                   uint64_t *out_origin_ds);
+
+/*
  * Count PRESENT clones whose origin_snap_id == snapshot_id. Used by
  * sync layer to enforce clone.tla::SnapWithClonesUndeletable: refuse
  * snapshot delete if any clone references it. Always STM_OK on

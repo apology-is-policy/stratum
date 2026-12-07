@@ -11,6 +11,7 @@
 #include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
 #include <stratum/btree_engine.h>
+#include <stratum/btree_engine_testing.h>
 #include <stratum/cas.h>
 #include <stratum/dataset.h>
 #include <stratum/extent.h>
@@ -141,6 +142,15 @@ static uint32_t ds_cas_refs(stm_fs *fs, const uint8_t hash[STM_EXTENT_HASH_LEN])
     if (stm_cas_lookup(stm_sync_cas_index(stm_fs_sync_for_test(fs)), hash, &cr) != STM_OK)
         return 0;
     return cr.refcount;
+}
+
+static bool ds_node_allocated(stm_fs *fs, uint64_t paddr)
+{
+    stm_alloc *a = stm_sync_alloc(stm_fs_sync_for_test(fs), stm_paddr_device(paddr));
+    bool held = true;
+    if (!a || stm_bootstrap_is_allocated(stm_alloc_bootstrap(a), paddr, &held) != STM_OK)
+        return true;
+    return held;
 }
 
 static stm_fs *ds_mount(bool read_only, stm_status *out)
@@ -293,8 +303,14 @@ STM_TEST(fs_destroy_frees_every_record_node_and_key)
     STM_ASSERT_EQ(ds_cas_refs(fs, recs.cold[0]), 0u);
     ds_expect_gone(fs, &p);
 
+    /* Every node is back in the allocator once a commit has passed the
+     * free: this commit's own nodes are reserved before it sweeps, so
+     * none of them can be one of the tree's yet. (The next mount's sweep
+     * counts what the last commit left pending, any tree's: no witness.) */
     STM_ASSERT_OK(stm_fs_write(fs, 1, p.fa, 64, k_a, sizeof k_a));
     STM_ASSERT_OK(stm_fs_commit(fs));
+    for (size_t i = 0; i < nodes.n; i++)
+        STM_ASSERT(!ds_node_allocated(fs, nodes.p[i]));
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_unmount(fs));
 
@@ -304,10 +320,6 @@ STM_TEST(fs_destroy_frees_every_record_node_and_key)
     if (fs) {
         ds_expect_gone(fs, &p);
         STM_ASSERT_EQ(stm_fs_reconcile_status(fs), STM_OK);
-        /* What the last commit's frees left (open rebuilds no pending
-         * frees), not the tree: the destroy freed it. */
-        STM_ASSERT(stm_sync_reconcile_freed_nodes(stm_fs_sync_for_test(fs)) <
-                   (uint64_t)nodes.n);
         STM_ASSERT(ds_reads(fs, 1, p.fa, 0, k_a, sizeof k_a));
         STM_ASSERT(ds_reads(fs, 1, p.fa, 64, k_a, sizeof k_a));
         STM_ASSERT_OK(stm_fs_unmount(fs));
@@ -588,6 +600,60 @@ STM_TEST(fs_destroy_frees_what_reads_of_a_tree_with_an_unreadable_node)
     free(walk.p);
     free(nodes.p);
     ds_recs_free(&recs);
+    ds_done();
+}
+
+/* A record whose newest word is a message buffered in the root, over a
+ * subtree none of which reads: the destroy lets go of it (the scan hands
+ * on what the root holds for a child it cannot read). The commit leaves
+ * the message at rest, as an older pool's tree holds one; every node
+ * under the root is armed to fail, after a rollback retired the engine. */
+STM_TEST(fs_destroy_lets_go_of_records_buffered_above_an_unreadable_subtree)
+{
+    ds_pool p;
+    stm_fs *fs = ds_build("dst_window", 400, &p);
+    if (!fs) return;
+    ds_recs before = {0}, after = {0};
+    ds_tree(fs, p.b, NULL, &before);
+    memset(g_rec, 'W', sizeof g_rec);
+    STM_ASSERT_OK(stm_fs_write(fs, p.b, p.f1, 12u * sizeof g_rec, g_rec, sizeof g_rec));
+    stm_btree_engine_set_partial_flush_for_test(true);
+    stm_status cs = stm_fs_commit(fs);
+    stm_btree_engine_set_partial_flush_for_test(false);
+    STM_ASSERT_OK(cs);
+    ds_tree(fs, p.b, NULL, &after);
+    ds_set fresh = {0};
+    for (size_t i = 0; i < after.hot.n; i++)
+        if (!ds_has(&before.hot, after.hot.p[i])) ds_collect(after.hot.p[i], &fresh);
+    STM_ASSERT_EQ(fresh.n, 1u);
+    uint64_t late = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, p.b, "late", 1, &late));
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, p.b, late, false));
+    size_t freed = 0;
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, late, &freed));
+    ds_set walk = {0};
+    ds_tree(fs, p.b, &walk, NULL);
+    STM_ASSERT(walk.n >= 3u && walk.n <= STM_BDEV_INJECT_READ_RANGES + 1u);
+    struct stm_bdev *d = stm_fs_bdev_for_test(fs);
+    for (size_t i = 1; i < walk.n && i <= STM_BDEV_INJECT_READ_RANGES; i++) {
+        uint64_t off = stm_paddr_offset(walk.p[i]) * 4096u;
+        stm_bdev_inject_read_range(d, off, off + 4096u, -1, STM_EIO);
+    }
+    STM_ASSERT(fresh.n == 0u || ds_refcount(fs, fresh.p[0]) >= 1u);
+
+    stm_fs_destroy_report rep;
+    STM_ASSERT_OK(stm_fs_destroy_dataset(fs, p.b, &rep));
+    STM_ASSERT(rep.unreadable_nodes >= 1u);
+    STM_ASSERT(rep.unreadable_record_nodes >= 1u);
+    STM_ASSERT(rep.blocks_dropped >= 1u);
+    STM_ASSERT(fresh.n == 0u || ds_refcount(fs, fresh.p[0]) == 0u);
+    stm_bdev_inject_read_range_clear(d);
+    ds_expect_gone(fs, &p);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    free(walk.p);
+    free(fresh.p);
+    ds_recs_free(&before);
+    ds_recs_free(&after);
     ds_done();
 }
 

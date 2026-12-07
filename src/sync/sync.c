@@ -1432,6 +1432,7 @@ static stm_status sync_redundancy_validate(const stm_redundancy_profile *p,
 
 /* P6-clone: forward decl. Defined near stm_sync_dataset_index. */
 static bool sync_clone_check_cb(uint64_t snapshot_id, void *ctx);
+static stm_status sync_resolve_clone_origins(stm_sync *s);
 
 /* Pack a validated profile into the on-disk 1+15 bytes. Caller owns
  * the buffer; writes deterministically so two commits with the same
@@ -4187,6 +4188,8 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         s2->snap_root_paddr = spaddr;
         s2->snap_root_gen   = sgen;
         memcpy(s2->snap_root_csum, ub.ub_snap_root.bp_csum, 32);
+        si = sync_resolve_clone_origins(s2);
+        if (si != STM_OK) { stm_sync_close(s2); return si; }
 
         uint64_t ub_next_sn = stm_load_le64(ub.ub_next_snap_id);
         if (ub_next_sn == 0) ub_next_sn = 1;
@@ -7928,6 +7931,52 @@ stm_status stm_sync_reconcile_status(stm_sync *s)
  * Future code that takes either lock without holding `fs->global`
  * EX MUST classify into one of these three patterns OR document a
  * new one. */
+typedef struct {
+    uint64_t (*v)[2];          /* (clone id, origin snapshot id) */
+    size_t   n, cap;
+    bool     oom;
+} sync_clone_pairs;
+
+static bool sync_clone_pair_cb(const stm_dataset_entry *e, void *ctx)
+{
+    sync_clone_pairs *p = ctx;
+    if (e->origin_snap_id == STM_DATASET_NO_ORIGIN) return true;
+    if (p->n == p->cap) {
+        size_t nc = p->cap ? p->cap * 2u : 8u;
+        void *g = realloc(p->v, nc * sizeof *p->v);
+        if (!g) { p->oom = true; return false; }
+        p->v = g;
+        p->cap = nc;
+    }
+    p->v[p->n][0] = e->id;
+    p->v[p->n][1] = e->origin_snap_id;
+    p->n++;
+    return true;
+}
+
+/* Each clone's origin dataset, read off its origin snapshot, for the
+ * inode index to know the records the clone's tree inherited. The
+ * snapshot lookups run with the dataset index's lock dropped (pattern 3
+ * below). A clone whose snapshot does not resolve keeps 0: its inherited
+ * inodes refuse, it alone. */
+static stm_status sync_resolve_clone_origins(stm_sync *s)
+{
+    sync_clone_pairs p = {0};
+    stm_status rc = stm_dataset_iter(s->dataset_idx, sync_clone_pair_cb, &p);
+    if (rc == STM_OK && p.oom) rc = STM_ENOMEM;
+    for (size_t i = 0; rc == STM_OK && i < p.n; i++) {
+        stm_snapshot_entry se;
+        memset(&se, 0, sizeof se);
+        if (stm_snapshot_lookup(s->snap_idx, p.v[i][1], &se) != STM_OK) continue;
+        stm_status ss = stm_dataset_index_set_origin_dataset(s->dataset_idx,
+                                                             p.v[i][0],
+                                                             se.dataset_id);
+        if (ss != STM_OK && ss != STM_EINVAL) rc = ss;
+    }
+    free(p.v);
+    return rc;
+}
+
 static bool sync_clone_check_cb(uint64_t snapshot_id, void *ctx)
 {
     stm_dataset_index *di = (stm_dataset_index *)ctx;

@@ -179,6 +179,15 @@ static inline pthread_mutex_t *idx_lock(const stm_inode_index *idx) {
     return (pthread_mutex_t *)&idx->lock;
 }
 
+/* The clone origin `ds`'s records may carry, asked only when one carries
+ * another id (in_validate_value); 0 when none answers. */
+static uint64_t in_origin_ds(const stm_inode_index *idx, uint64_t ds) {
+    uint64_t o = 0;
+    if (!idx->ds_idx || stm_dataset_index_origin_dataset(idx->ds_idx, ds, &o) != STM_OK)
+        return 0;
+    return o;
+}
+
 /* ------------------------------------------------------------------ */
 /* dsstate helpers (caller holds idx->lock).                           */
 /* ------------------------------------------------------------------ */
@@ -290,12 +299,20 @@ static stm_status in_decode_key(const void *in, size_t in_len,
  * memory safety: fs.c memcpy's si_data_len bytes out of the 100-byte
  * inline/symlink union slot, so an over-long value would OOB-read.
  */
-static stm_status in_validate_value(const struct stm_inode_value *v,
+static stm_status in_validate_value(struct stm_inode_value *v,
                                     uint64_t expected_ds,
+                                    uint64_t origin_ds,
                                     uint64_t expected_ino) {
-    /* Identity must match the key. */
+    /* Identity must match the key. A clone's tree holds its origin's
+     * records until it rewrites them: `origin_ds` (0 for no clone) is
+     * the one other id a record may carry, and the copy is restamped so
+     * that a caller setting it back writes the clone's own. */
     if (stm_load_le64(v->si_ino) != expected_ino) return STM_ECORRUPT;
-    if (stm_load_le64(v->si_dataset_id) != expected_ds) return STM_ECORRUPT;
+    uint64_t rec_ds = stm_load_le64(v->si_dataset_id);
+    if (rec_ds != expected_ds) {
+        if (origin_ds == 0 || rec_ds != origin_ds) return STM_ECORRUPT;
+        v->si_dataset_id = stm_store_le64(expected_ds);
+    }
 
     /* data_kind must be one of the four known variants. */
     switch (v->si_data_kind) {
@@ -434,7 +451,8 @@ static stm_status in_engine_get(stm_inode_index *idx,
     struct stm_inode_value v;
     memcpy(&v, vbuf, IN_VAL_LEN);
     free(vbuf);
-    stm_status vs = in_validate_value(&v, ds, ino);
+    uint64_t origin = stm_load_le64(v.si_dataset_id) != ds ? in_origin_ds(idx, ds) : 0;
+    stm_status vs = in_validate_value(&v, ds, origin, ino);
     if (vs != STM_OK) return vs;
     *out = v;
     *out_found = true;
@@ -503,6 +521,7 @@ typedef struct {
     uint64_t   ino;
     uint64_t   prior_gen;
     uint32_t   prior_cvers;   /* L1/Larder: freed record's content-version */
+    uint64_t   origin_ds;     /* in_validate_value's */
     stm_status err;
 } in_freed_ctx;
 
@@ -523,7 +542,7 @@ static int in_freed_cb(const void *k, size_t klen,
     /* in_validate_value pins the dataset_id stored in the record's
      * si_dataset_id matches the engine's dataset (defense-in-depth — the
      * AEAD AD already binds them). */
-    if (in_validate_value(&val, c->ds, ino) != STM_OK) {
+    if (in_validate_value(&val, c->ds, c->origin_ds, ino) != STM_OK) {
         c->err = STM_ECORRUPT;
         return 1;
     }
@@ -570,12 +589,13 @@ static stm_status in_find_freed(stm_inode_index *idx, uint64_t ds,
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) return STM_ENOMEM;
     in_freed_ctx c = {0};
+    const uint64_t origin = in_origin_ds(idx, ds);
     stm_status ss = STM_EBUSY;
     for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
          attempt++) {
         c = (in_freed_ctx){ .ds = ds, .found = false, .ino = 0,
                             .prior_gen = 0, .prior_cvers = 0,
-                            .err = STM_OK };
+                            .origin_ds = origin, .err = STM_OK };
         stm_ebr_enter(ebr);
         ss = stm_btree_engine_scan_range_concurrent(eng, ebr,
                                                     lo, IN_KEY_LEN,
@@ -607,6 +627,7 @@ typedef struct {
     bool       any;                /* at least one record */
     uint64_t   max_gen;            /* largest si_gen of any record */
     uint32_t   max_cvers;          /* largest si_cvers of any record */
+    uint64_t   origin_ds;          /* in_validate_value's */
     stm_status err;
 } in_seed_ctx;
 
@@ -623,7 +644,7 @@ static int in_seed_cb(const void *k, size_t klen,
     if (vlen != IN_VAL_LEN) { c->err = STM_ECORRUPT; return 1; }
     struct stm_inode_value val;
     memcpy(&val, v, IN_VAL_LEN);
-    stm_status vs = in_validate_value(&val, c->ds, ino);
+    stm_status vs = in_validate_value(&val, c->ds, c->origin_ds, ino);
     if (vs != STM_OK) { c->err = vs; return 1; }
     if (ino + 1u > c->max_ino_plus_one) c->max_ino_plus_one = ino + 1u;
     if (stm_load_le32(val.si_flags) & STM_INO_FLAG_FREED) {
@@ -683,6 +704,7 @@ static stm_status in_scan_dsstate_locked(stm_inode_index *idx,
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) return STM_ENOMEM;
     in_seed_ctx c = {0};
+    const uint64_t origin = in_origin_ds(idx, s->dataset_id);
     stm_status ss = STM_EBUSY;
     for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
          attempt++) {
@@ -690,7 +712,7 @@ static stm_status in_scan_dsstate_locked(stm_inode_index *idx,
                            .max_ino_plus_one = s->next_ino,
                            .freed_count = 0u, .min_freed = UINT64_MAX,
                            .any = false, .max_gen = 0u, .max_cvers = 0u,
-                           .err = STM_OK };
+                           .origin_ds = origin, .err = STM_OK };
         stm_ebr_enter(ebr);
         ss = stm_btree_engine_scan_range_concurrent(eng, ebr,
                                                     lo, IN_KEY_LEN,
@@ -1176,8 +1198,14 @@ stm_status stm_inode_lookup_concurrent(const stm_inode_index *idx,
     free(vbuf);
 
     /* Full R69/R70/R71/R77/R85 carry — same decoder gates as the
-     * serial in_engine_get path. */
-    stm_status vs = in_validate_value(&v, dataset_id, ino);
+     * serial in_engine_get path. The value is a copy, so the origin may
+     * be asked after a pin gap. */
+    uint64_t origin = 0;
+    if (stm_load_le64(v.si_dataset_id) != dataset_id &&
+        stm_dataset_index_origin_dataset_pinned(midx->ds_idx, ebr, dataset_id,
+                                                &origin) != STM_OK)
+        origin = 0;
+    stm_status vs = in_validate_value(&v, dataset_id, origin, ino);
     if (vs != STM_OK) return vs;
 
     if (stm_load_le32(v.si_flags) & STM_INO_FLAG_FREED) return STM_ENOENT;
@@ -1227,7 +1255,9 @@ stm_status stm_inode_lookup_at_root(const stm_inode_index *idx,
 
     /* Full structural validation against the (dataset_id, ino) key —
      * same R69/R70/R71/R77/R85 carry the live engine_get applies. */
-    stm_status vs = in_validate_value(&v, dataset_id, ino);
+    uint64_t origin = stm_load_le64(v.si_dataset_id) != dataset_id
+                          ? in_origin_ds(midx, dataset_id) : 0;
+    stm_status vs = in_validate_value(&v, dataset_id, origin, ino);
     if (vs != STM_OK) return vs;
 
     /* The FREED filter matches the live stm_inode_lookup: a FREED slot

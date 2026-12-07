@@ -24,6 +24,7 @@
 
 #include <stratum/dataset.h>
 #include <stratum/fs.h>
+#include <stratum/inode.h>
 #include <stratum/snapshot.h>
 #include <stratum/sync.h>
 #include <stratum/types.h>
@@ -618,5 +619,123 @@ STM_TEST(fs_clone_origin_snap_undeletable_clone_check_cb_alone) {
 }
 
 /* ========================================================================= */
+
+/* ========================================================================= */
+/* A clone of a dataset with files: every file it inherits serves and        */
+/* changes (OPEN-BUGS (cr)). Its tree holds the origin's records, which      */
+/* carry the origin's id, before a remount and after one (the origin is      */
+/* known again at open); the origin keeps its own.                           */
+/* ========================================================================= */
+
+static uint8_t g_clone_buf[8192];
+
+static bool clone_reads(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t off,
+                        uint8_t want, size_t len)
+{
+    uint8_t got[64];
+    size_t n = 0;
+    if (len > sizeof got) return false;
+    if (stm_fs_read(fs, ds, ino, off, got, len, &n) != STM_OK || n != len) return false;
+    for (size_t i = 0; i < len; i++)
+        if (got[i] != want) return false;
+    return true;
+}
+
+static uint64_t clone_size(stm_fs *fs, uint64_t ds, uint64_t ino)
+{
+    struct stm_inode_value iv;
+    memset(&iv, 0, sizeof iv);
+    if (stm_fs_stat(fs, ds, ino, &iv) != STM_OK) return UINT64_MAX;
+    return stm_load_le64(iv.si_size);
+}
+
+static bool clone_xattr_is(stm_fs *fs, uint64_t ds, uint64_t ino, char want)
+{
+    uint8_t v[4] = {0};
+    uint32_t n = 0;
+    return stm_fs_getxattr(fs, ds, ino, (const uint8_t *)"user.k", 6, v, sizeof v, &n)
+               == STM_OK && n == 1 && v[0] == (uint8_t)want;
+}
+
+STM_TEST(fs_clone_of_a_dataset_with_files_serves_and_changes_them) {
+    make_tmp("clone_files");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    uint64_t r = 0, b = 0, rb = 0, f[4] = {0};
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1, 0755u, 0, 0, &r));
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "b", &b));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, b, 0755u, 0, 0, &rb));
+    for (unsigned i = 0; i < 4; i++) {
+        char nm[3] = { 'f', (char)('1' + i), 0 };
+        STM_ASSERT_OK(stm_fs_create_file(fs, b, rb, (const uint8_t *)nm, 2,
+                                         0644u, 0, 0, &f[i]));
+    }
+    memset(g_clone_buf, 'A', sizeof g_clone_buf);
+    STM_ASSERT_OK(stm_fs_write(fs, b, f[0], 0, g_clone_buf, sizeof g_clone_buf));
+    STM_ASSERT_OK(stm_fs_write(fs, b, f[3], 0, g_clone_buf, 16));
+    bool replaced = false;
+    STM_ASSERT_OK(stm_fs_setxattr(fs, b, f[1], (const uint8_t *)"user.k", 6,
+                                  (const uint8_t *)"1", 1, 0, &replaced));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t snap = 0, c = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, b, "s", 1, &snap));
+    STM_ASSERT_OK(stm_fs_create_clone(fs, 1, "c", snap, &c));
+
+    /* Inherited, untouched. */
+    STM_ASSERT_EQ(clone_size(fs, c, f[0]), (uint64_t)sizeof g_clone_buf);
+    STM_ASSERT(clone_reads(fs, c, f[0], 8000, 'A', 16));
+    STM_ASSERT(clone_xattr_is(fs, c, f[1], '1'));
+    uint64_t cur = 0;
+    stm_fs_dirent_entry ents[8];
+    size_t nret = 0;
+    STM_ASSERT_OK(stm_fs_readdir(fs, c, rb, rb, 0, &cur, ents, 8, &nret));
+    STM_ASSERT(nret >= 4u);
+
+    /* Changed in the clone. */
+    memset(g_clone_buf, 'N', sizeof g_clone_buf);
+    STM_ASSERT_OK(stm_fs_write(fs, c, f[0], 0, g_clone_buf, sizeof g_clone_buf));
+    STM_ASSERT_OK(stm_fs_truncate(fs, c, f[0], 4096));
+    STM_ASSERT_OK(stm_fs_setxattr(fs, c, f[1], (const uint8_t *)"user.k", 6,
+                                  (const uint8_t *)"2", 1, 0, &replaced));
+    uint64_t fresh = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, c, rb, (const uint8_t *)"new", 3,
+                                     0644u, 0, 0, &fresh));
+    for (unsigned i = 0; i < 4; i++) STM_ASSERT(fresh != f[i]);
+    STM_ASSERT_OK(stm_fs_unlink(fs, c, rb, (const uint8_t *)"f3", 2));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    /* The clone's own changes, and an inherited record it never rewrote. */
+    STM_ASSERT_EQ(clone_size(fs, c, f[0]), 4096u);
+    STM_ASSERT(clone_reads(fs, c, f[0], 0, 'N', 16));
+    STM_ASSERT(clone_xattr_is(fs, c, f[1], '2'));
+    uint64_t found = 0;
+    STM_ASSERT_ERR(stm_fs_lookup(fs, c, rb, (const uint8_t *)"f3", 2, &found), STM_ENOENT);
+    STM_ASSERT_OK(stm_fs_lookup(fs, c, rb, (const uint8_t *)"new", 3, &found));
+    STM_ASSERT_EQ(found, fresh);
+    STM_ASSERT_EQ(clone_size(fs, c, f[3]), 16u);
+    STM_ASSERT(clone_reads(fs, c, f[3], 0, 'A', 16));
+    uint64_t fresh2 = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, c, rb, (const uint8_t *)"new2", 4,
+                                     0644u, 0, 0, &fresh2));
+    /* f3's number is free again in the clone; every other is held. */
+    STM_ASSERT(fresh2 != fresh);
+    STM_ASSERT(fresh2 != f[0] && fresh2 != f[1] && fresh2 != f[3]);
+    /* The origin as it was. */
+    STM_ASSERT_EQ(clone_size(fs, b, f[0]), 8192u);
+    STM_ASSERT(clone_reads(fs, b, f[0], 0, 'A', 16));
+    STM_ASSERT(clone_xattr_is(fs, b, f[1], '1'));
+    STM_ASSERT_OK(stm_fs_lookup(fs, b, rb, (const uint8_t *)"f3", 2, &found));
+    STM_ASSERT_ERR(stm_fs_lookup(fs, b, rb, (const uint8_t *)"new", 3, &found), STM_ENOENT);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
 
 STM_TEST_MAIN("test_fs_clone")

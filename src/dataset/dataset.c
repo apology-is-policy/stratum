@@ -159,6 +159,11 @@ typedef struct {
      * the next engine I/O.)
      */
     stm_engine_store_ctx engine_ctx;
+    /* A clone's origin dataset, whose records its tree holds until it
+     * rewrites them (they carry that dataset's id). In RAM only: set at
+     * the clone's creation and at every open, from its origin snapshot;
+     * 0 for a dataset that is no clone or whose origin did not resolve. */
+    uint64_t origin_ds;
 } dataset_slot;
 
 struct stm_dataset_index {
@@ -1179,6 +1184,58 @@ stm_status stm_dataset_clones_count_for_snap(const stm_dataset_index *idx,
     *out_count = n;
     must_unlock(lock);
     return STM_OK;
+}
+
+stm_status stm_dataset_index_set_origin_dataset(stm_dataset_index *idx,
+                                                uint64_t id, uint64_t origin_ds) {
+    if (!idx || id == 0 || origin_ds == 0 || origin_ds == id) return STM_EINVAL;
+    must_lock(dataset_lock(idx));
+    size_t i = find_slot_locked(idx, id);
+    stm_status rc = STM_OK;
+    if (i == (size_t)-1 || !idx->slots[i]->present)
+        rc = STM_ENOENT;
+    else if (idx->slots[i]->e.origin_snap_id == STM_DATASET_NO_ORIGIN)
+        rc = STM_EINVAL;
+    else
+        idx->slots[i]->origin_ds = origin_ds;
+    must_unlock(dataset_lock(idx));
+    return rc;
+}
+
+stm_status stm_dataset_index_origin_dataset(const stm_dataset_index *idx,
+                                            uint64_t id, uint64_t *out_origin_ds) {
+    if (!idx || !out_origin_ds) return STM_EINVAL;
+    *out_origin_ds = 0;
+    if (id == 0) return STM_EINVAL;
+    must_lock(dataset_lock(idx));
+    size_t i = find_slot_locked(idx, id);
+    stm_status rc = STM_OK;
+    if (i == (size_t)-1 || !idx->slots[i]->present) rc = STM_ENOENT;
+    else *out_origin_ds = idx->slots[i]->origin_ds;
+    must_unlock(dataset_lock(idx));
+    return rc;
+}
+
+stm_status stm_dataset_index_origin_dataset_pinned(stm_dataset_index *idx,
+                                                   stm_ebr_thread *ebr,
+                                                   uint64_t id,
+                                                   uint64_t *out_origin_ds) {
+    if (!idx || !ebr || !out_origin_ds) return STM_EINVAL;
+    *out_origin_ds = 0;
+    if (id == 0) return STM_EINVAL;
+    /* As stm_dataset_index_get_engine_pinned: never block on the lock
+     * while pinned. */
+    if (pthread_mutex_trylock(&idx->lock) != 0) {
+        stm_ebr_exit(ebr);
+        must_lock(&idx->lock);
+        stm_ebr_enter(ebr);
+    }
+    size_t i = find_slot_locked(idx, id);
+    stm_status rc = STM_OK;
+    if (i == (size_t)-1 || !idx->slots[i]->present) rc = STM_ENOENT;
+    else *out_origin_ds = idx->slots[i]->origin_ds;
+    must_unlock(&idx->lock);
+    return rc;
 }
 
 /* =========================================================================
