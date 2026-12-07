@@ -1471,6 +1471,38 @@ stm_status stm_extent_index_collect_engine_cold_records_at(
                                        stm_extent_cold_record_cb cb,
                                        void *cb_ctx);
 
+/* What a salvage walk of a tree's extent records could not read. */
+typedef struct {
+    uint64_t unreadable_nodes;    /* passed over, with every record under them */
+    uint64_t undecodable_records; /* in nodes that read, values that did not decode */
+} stm_extent_salvage_stats;
+
+typedef int (*stm_extent_record_cb)(const stm_extent_record *rec, void *ctx);
+
+/*
+ * Every extent record, HOT and COLD, of the tree at an arbitrary triple
+ * that reads, for a caller that must act on each one there is (a dataset
+ * destroy drops them): a node that does not read with a damage status
+ * (stm_dataset_status_is_damage) is passed over and counted
+ * (stm_dataset_index_scan_engine_range_salvage_at), and so is a record
+ * whose key or value does not decode. Any other failure stops the walk
+ * and is returned. `out` (non-NULL, else STM_EINVAL) is zeroed first. A
+ * nonzero `cb` return stops the walk (STM_OK). An all-zero triple is the
+ * empty dataset (STM_OK, `cb` never invoked).
+ *
+ * Concurrency: takes the extent index's internal lock for the call.
+ */
+STM_MUST_USE
+stm_status stm_extent_index_collect_engine_records_salvage_at(
+                                       stm_extent_index *idx,
+                                       uint64_t dataset_id,
+                                       uint64_t root_paddr,
+                                       uint64_t root_gen,
+                                       const uint8_t root_csum[32],
+                                       stm_extent_record_cb cb,
+                                       void *cb_ctx,
+                                       stm_extent_salvage_stats *out);
+
 /*
  * 9.7-impl-5b (snap-view EXTENT-mode file content reads): look up the
  * single extent record covering (frozen_ino, off) inside the frozen

@@ -198,6 +198,7 @@ typedef enum {
     KIND_DATASET_INSTALL_DEK                  = 32, /* /datasets/<id>/install-dek — SYSTEM write (TLY-A5b) */
     KIND_DATASET_EVICT_DEK                    = 33, /* /datasets/<id>/evict-dek — SYSTEM write (TLY-A5b) */
     KIND_DATASETS_PROVISION_DEK               = 34, /* /datasets/provision-dek — SYSTEM write (TLY-A5b #826c); datasets-LEVEL (creates a dataset; not per-<id>) */
+    KIND_DATASET_DESTROY                      = 35, /* /datasets/<id>/destroy — admin write (OPEN-BUGS (cl)) */
     KIND_MAX
 } ctl_kind;
 
@@ -243,6 +244,7 @@ static const ctl_kind_meta KIND_META[KIND_MAX] = {
     [KIND_DATASET_MARK_SNAPSHOT_COMPROMISED]   = { false, true, 0200, "mark-snapshot-compromised"   }, /* TLY-A5 admin write trigger */
     [KIND_DATASET_UNMARK_SNAPSHOT_COMPROMISED] = { false, true, 0200, "unmark-snapshot-compromised" }, /* TLY-A5 admin write trigger */
     [KIND_DATASET_ROLLBACK_SNAPSHOT] = { false, true, 0200, "rollback-snapshot" }, /* TLY-A5-impl-2 admin write trigger */
+    [KIND_DATASET_DESTROY]           = { false, true, 0200, "destroy" }, /* admin write trigger */
     /* TLY-A5b: SYSTEM-only DEK lifecycle verbs. admin_required gates the
      * surface; the vops_lopen custom branch routes them to the SYSTEM
      * principal (NOT admin/root) -- see ctl_caller_is_system. */
@@ -289,6 +291,7 @@ _Static_assert(sizeof("snapshots") - 1  <= STM_LP9_NAME_MAX, "/ctl/ /datasets/..
 _Static_assert(sizeof("mark-snapshot-compromised") - 1 <= STM_LP9_NAME_MAX, "/ctl/ /datasets/.../mark-snapshot-compromised literal");
 _Static_assert(sizeof("unmark-snapshot-compromised") - 1 <= STM_LP9_NAME_MAX, "/ctl/ /datasets/.../unmark-snapshot-compromised literal");
 _Static_assert(sizeof("rollback-snapshot") - 1 <= STM_LP9_NAME_MAX, "/ctl/ /datasets/.../rollback-snapshot literal");
+_Static_assert(sizeof("destroy") - 1 <= STM_LP9_NAME_MAX, "/ctl/ /datasets/.../destroy literal");
 _Static_assert(sizeof("install-dek") - 1 <= STM_LP9_NAME_MAX, "/ctl/ /datasets/.../install-dek literal");
 _Static_assert(sizeof("evict-dek") - 1   <= STM_LP9_NAME_MAX, "/ctl/ /datasets/.../evict-dek literal");
 _Static_assert(sizeof("provision-dek") - 1 <= STM_LP9_NAME_MAX, "/ctl/ /datasets/provision-dek literal");
@@ -302,7 +305,7 @@ _Static_assert(sizeof("provision-dek") - 1 <= STM_LP9_NAME_MAX, "/ctl/ /datasets
  * KIND_META[] trips this assert at build time, even if a downstream
  * build silently suppresses -Wmissing-field-initializers. Update the
  * literal in lockstep when growing the enum. */
-_Static_assert(KIND_MAX == 35,
+_Static_assert(KIND_MAX == 36,
                "KIND_META[KIND_MAX] sized to enum cardinality; "
                "update both ctl_kind enum + KIND_META[] in lockstep");
 
@@ -2273,6 +2276,7 @@ static stm_status materialize_locked(stm_ctl_conn *cn, ctl_session *s)
     case KIND_DATASET_MARK_SNAPSHOT_COMPROMISED:  /* write-only; no body */
     case KIND_DATASET_UNMARK_SNAPSHOT_COMPROMISED:/* write-only; no body */
     case KIND_DATASET_ROLLBACK_SNAPSHOT:          /* write-only; no body */
+    case KIND_DATASET_DESTROY:
     case KIND_DATASET_INSTALL_DEK:                /* write-only; no body */
     case KIND_DATASET_EVICT_DEK:                  /* write-only; no body */
     case KIND_DATASETS_PROVISION_DEK:             /* write-only; no body */
@@ -2391,16 +2395,15 @@ static stm_status getattr_at(stm_ctl *c, uint64_t qid_path,
             || k == KIND_DATASET_MARK_SNAPSHOT_COMPROMISED
             || k == KIND_DATASET_UNMARK_SNAPSHOT_COMPROMISED
             || k == KIND_DATASET_ROLLBACK_SNAPSHOT
+            || k == KIND_DATASET_DESTROY
             || k == KIND_DATASET_INSTALL_DEK
             || k == KIND_DATASET_EVICT_DEK
             || k == KIND_DATASET_SNAPSHOTS_DIR) {
         if (!c->fs) return STM_ENOENT;
         uint64_t dsid = qid_dataset_id(qid_path);
-        /* Validate the dataset is PRESENT (i.e. not destroyed).
-         * stm_fs_dataset_lookup takes fs->lock briefly. R98 P2-1
-         * lesson: dataset_destroy IS supported, so this gate is
-         * load-bearing — STM_ENOENT here is a real "this id was
-         * destroyed" signal, not defense-in-depth. */
+        /* Validate the dataset is PRESENT (i.e. not destroyed:
+         * stm_fs_destroy_dataset, /datasets/<id>/destroy). STM_ENOENT
+         * here is a real "this id was destroyed" signal. */
         stm_dataset_entry tmp;
         stm_status drc = stm_fs_dataset_lookup(c->fs, dsid, &tmp);
         if (drc != STM_OK) return drc;
@@ -2686,6 +2689,9 @@ static stm_status vops_walk(void *ctx, uint64_t dir_qid_path,
                      KIND_META[KIND_DATASET_ROLLBACK_SNAPSHOT].static_name))
             return walk_to_qid(c,
                 qid_of(KIND_DATASET_ROLLBACK_SNAPSHOT, 0, (uint32_t)dsid), out);
+        if (str_eq(name, name_len, KIND_META[KIND_DATASET_DESTROY].static_name))
+            return walk_to_qid(c,
+                qid_of(KIND_DATASET_DESTROY, 0, (uint32_t)dsid), out);
         if (str_eq(name, name_len,
                      KIND_META[KIND_DATASET_INSTALL_DEK].static_name))
             return walk_to_qid(c,
@@ -2786,6 +2792,7 @@ static stm_status vops_walk(void *ctx, uint64_t dir_qid_path,
     case KIND_DATASET_MARK_SNAPSHOT_COMPROMISED:
     case KIND_DATASET_UNMARK_SNAPSHOT_COMPROMISED:
     case KIND_DATASET_ROLLBACK_SNAPSHOT:
+    case KIND_DATASET_DESTROY:
     case KIND_DATASET_INSTALL_DEK:
     case KIND_DATASET_EVICT_DEK:
     case KIND_DATASETS_PROVISION_DEK:
@@ -2963,9 +2970,8 @@ static stm_status vops_readdir(void *ctx, uint64_t dir_qid_path,
          * re-acquires fs->lock; doing this from inside the iter
          * callback would deadlock.
          *
-         * R98 P2-1 lesson applied correctly: dataset_destroy IS
-         * supported, so dataset_count is NOT monotonic and ids
-         * are sparse. We can't iterate by id from 0 to count — must
+         * Datasets are destroyed (stm_fs_destroy_dataset), so
+         * dataset_count is NOT monotonic and ids are sparse. We can't iterate by id from 0 to count — must
          * use the iter API.
          *
          * The window between collect and emit allows a destroy to
@@ -3024,6 +3030,9 @@ static stm_status vops_readdir(void *ctx, uint64_t dir_qid_path,
         /* TLY-A5-impl-2: rollback-snapshot verb. */
         rc = emit_entry(c, &em,
             qid_of(KIND_DATASET_ROLLBACK_SNAPSHOT, 0, (uint32_t)dsid));
+        if (rc != STM_OK) return rc;
+        rc = emit_entry(c, &em,
+            qid_of(KIND_DATASET_DESTROY, 0, (uint32_t)dsid));
         if (rc != STM_OK) return rc;
         /* TLY-A5b: SYSTEM-only DEK lifecycle verbs (mode 0200; visible
          * in readdir per POSIX, gated at Tlopen). */
@@ -3139,6 +3148,7 @@ static stm_status vops_readdir(void *ctx, uint64_t dir_qid_path,
     case KIND_DATASET_MARK_SNAPSHOT_COMPROMISED:
     case KIND_DATASET_UNMARK_SNAPSHOT_COMPROMISED:
     case KIND_DATASET_ROLLBACK_SNAPSHOT:
+    case KIND_DATASET_DESTROY:
     case KIND_DATASET_INSTALL_DEK:
     case KIND_DATASET_EVICT_DEK:
     case KIND_DATASETS_PROVISION_DEK:
@@ -3184,6 +3194,7 @@ static stm_status vops_lopen(void *ctx, uint32_t fid, uint64_t qid_path,
             || k == KIND_DATASET_MARK_SNAPSHOT_COMPROMISED
             || k == KIND_DATASET_UNMARK_SNAPSHOT_COMPROMISED
             || k == KIND_DATASET_ROLLBACK_SNAPSHOT
+            || k == KIND_DATASET_DESTROY
             || k == KIND_DATASET_INSTALL_DEK
             || k == KIND_DATASET_EVICT_DEK
             || k == KIND_DATASETS_PROVISION_DEK) {
@@ -3264,6 +3275,7 @@ static stm_status vops_lopen(void *ctx, uint32_t fid, uint64_t qid_path,
             || k == KIND_DATASET_MARK_SNAPSHOT_COMPROMISED
             || k == KIND_DATASET_UNMARK_SNAPSHOT_COMPROMISED
             || k == KIND_DATASET_ROLLBACK_SNAPSHOT
+            || k == KIND_DATASET_DESTROY
             || k == KIND_DATASET_INSTALL_DEK
             || k == KIND_DATASET_EVICT_DEK) {
         if (!c->fs) return STM_ENOENT;
@@ -3341,6 +3353,7 @@ static stm_status vops_lopen(void *ctx, uint32_t fid, uint64_t qid_path,
             || k == KIND_DATASET_MARK_SNAPSHOT_COMPROMISED
             || k == KIND_DATASET_UNMARK_SNAPSHOT_COMPROMISED
             || k == KIND_DATASET_ROLLBACK_SNAPSHOT
+            || k == KIND_DATASET_DESTROY
             || k == KIND_DATASET_INSTALL_DEK
             || k == KIND_DATASET_EVICT_DEK
             || k == KIND_DATASETS_PROVISION_DEK) {
@@ -4209,6 +4222,66 @@ static stm_status vops_write(void *ctx, uint32_t fid, uint64_t qid_path,
             rc == STM_OK ? "" : "err:", status_short_name(rc));
         if (rc != STM_OK) return rc;
         /* The rollback commits its own swap. */
+        *out_written = len;
+        return STM_OK;
+    }
+
+    /* KIND_DATASET_DESTROY: destroy the dataset (stm_fs_destroy_dataset;
+     * votes 180, 184). Strict admin. The body is the dataset's own id,
+     * which the path already names: writing anything else to the file
+     * destroys nothing. */
+    if (k == KIND_DATASET_DESTROY) {
+        static const char *verb = "destroy";
+        if (!ctl_caller_is_admin(cn)) return STM_EACCES;
+        if (!c->fs) return STM_EBACKEND;     /* gated at vops_lopen */
+        pthread_mutex_lock(&cn->mu);
+        ctl_session *s = session_get_locked(cn, fid);
+        if (!s || s->qid_path != qid_path) {
+            pthread_mutex_unlock(&cn->mu);
+            return STM_EBACKEND;
+        }
+        pthread_mutex_unlock(&cn->mu);
+
+        uint64_t dsid = qid_dataset_id(qid_path);
+        size_t end = len;
+        while (end > 0) {
+            uint8_t ch = ((const uint8_t *)buf)[end - 1];
+            if (ch != '\n' && ch != '\r' && ch != ' ' && ch != '\t')
+                break;
+            end--;
+        }
+        uint64_t confirm = 0;
+        if (end == 0 || parse_snapshot_id((const char *)buf, end, &confirm) != 0
+                || confirm != dsid) {
+            stm_ctl_log_event(c,
+                "%s uid=%u dataset=%llu result=err:einval (body is not the dataset's id)",
+                verb, (unsigned)cn->caller_uid, (unsigned long long)dsid);
+            return STM_EINVAL;
+        }
+
+        stm_fs_destroy_report r;
+        stm_status rc = stm_fs_destroy_dataset(c->fs, dsid, &r);
+        if (rc != STM_OK) {
+            stm_ctl_log_event(c, "%s uid=%u dataset=%llu result=err:%s",
+                verb, (unsigned)cn->caller_uid, (unsigned long long)dsid,
+                status_short_name(rc));
+            return rc;
+        }
+        stm_ctl_log_event(c,
+            "%s uid=%u dataset=%llu result=ok nodes-freed=%llu blocks-dropped=%llu "
+            "cold-dropped=%llu drops-failed=%llu keys-purged=%llu "
+            "unreadable-nodes=%llu unreadable-record-nodes=%llu "
+            "undecodable-records=%llu view-unread=%d",
+            verb, (unsigned)cn->caller_uid, (unsigned long long)dsid,
+            (unsigned long long)r.nodes_freed,
+            (unsigned long long)r.blocks_dropped,
+            (unsigned long long)r.cold_dropped,
+            (unsigned long long)r.drops_failed,
+            (unsigned long long)r.keys_purged,
+            (unsigned long long)r.unreadable_nodes,
+            (unsigned long long)r.unreadable_record_nodes,
+            (unsigned long long)r.undecodable_records,
+            r.view_unread ? 1 : 0);
         *out_written = len;
         return STM_OK;
     }

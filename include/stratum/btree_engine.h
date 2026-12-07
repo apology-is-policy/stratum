@@ -457,6 +457,31 @@ stm_status stm_btree_engine_scan_range(stm_btree_engine *eng,
                                         const void *hi_key, size_t hi_key_len,
                                         stm_btree_engine_iter_cb cb, void *ctx);
 
+/* A node the salvage walks below could not read: `paddr` is where its
+ * authenticated parent (or the durable root) says it is, `why` what the
+ * read answered. Return 0 to pass over the node and everything under it,
+ * nonzero to stop the walk, which then returns `why`. */
+typedef int (*stm_btree_engine_unreadable_cb)(uint64_t paddr, stm_status why,
+                                              void *ctx);
+
+/*
+ * stm_btree_engine_scan_range over a tree that may not read whole, for a
+ * caller that must act on every pair that does: a node that does not read
+ * is put to `on_bad`, and when it passes the node over, the pending
+ * messages its ancestors hold for its keys are still applied -- each is
+ * newer than anything under it, so an INSERT among them is that key's
+ * pair -- before the scan goes on past it. Keys only the node's subtree
+ * held are not enumerated. Serial path only; same returns as scan_range,
+ * plus `why` from a stopping `on_bad`.
+ */
+STM_MUST_USE
+stm_status stm_btree_engine_scan_range_salvage(stm_btree_engine *eng,
+                                        const void *lo_key, size_t lo_key_len,
+                                        const void *hi_key, size_t hi_key_len,
+                                        stm_btree_engine_iter_cb cb,
+                                        stm_btree_engine_unreadable_cb on_bad,
+                                        void *ctx);
+
 /*
  * Lock-free metadata-read sibling of stm_btree_engine_scan_range — the
  * range-scan counterpart of stm_btree_engine_lookup_concurrent. Phase
@@ -707,6 +732,20 @@ typedef int (*stm_btree_engine_paddr_cb)(uint64_t paddr, void *ctx);
 STM_MUST_USE
 stm_status stm_btree_engine_walk_paddrs(stm_btree_engine *eng,
                                          stm_btree_engine_paddr_cb cb,
+                                         void *ctx);
+
+/*
+ * stm_btree_engine_walk_paddrs over a tree that may not read whole: a
+ * node that does not read (or sits past the depth bound) is put to
+ * `on_bad` with its paddr, NOT to `cb`, and when `on_bad` passes it over
+ * the walk goes on past its subtree. The spill blocks of a leaf that does
+ * not read, and every block under an internal one, are not enumerated.
+ * Same returns as walk_paddrs, plus `why` from a stopping `on_bad`.
+ */
+STM_MUST_USE
+stm_status stm_btree_engine_walk_paddrs_salvage(stm_btree_engine *eng,
+                                         stm_btree_engine_paddr_cb cb,
+                                         stm_btree_engine_unreadable_cb on_bad,
                                          void *ctx);
 
 /* Compute tree stats (key count + height) by an in-order walk.

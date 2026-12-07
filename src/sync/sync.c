@@ -7561,6 +7561,56 @@ stm_status stm_sync_keyschema_sweep(stm_sync *s,
     return STM_OK;
 }
 
+typedef struct {
+    uint64_t    dataset_id;
+    uint64_t   *keys;
+    size_t      n, cap;
+    stm_status  err;
+} purge_collect;
+
+static int purge_collect_cb(uint64_t dataset_id, uint64_t key_id,
+                            stm_keyschema_state state,
+                            stm_keyschema_wrapper wrapper,
+                            const void *wrapped, size_t wrapped_len, void *ctx_)
+{
+    (void)state; (void)wrapper; (void)wrapped; (void)wrapped_len;
+    purge_collect *c = ctx_;
+    if (dataset_id != c->dataset_id) return 0;
+    if (c->n == c->cap) {
+        size_t cap = c->cap ? c->cap * 2u : 8u;
+        uint64_t *g = realloc(c->keys, cap * sizeof *g);
+        if (!g) { c->err = STM_ENOMEM; return 1; }
+        c->keys = g;
+        c->cap = cap;
+    }
+    c->keys[c->n++] = key_id;
+    return 0;
+}
+
+stm_status stm_sync_purge_dataset_keys(stm_sync *s, uint64_t dataset_id,
+                                       size_t *out_purged)
+{
+    if (out_purged) *out_purged = 0;
+    if (!s || dataset_id == 0) return STM_EINVAL;
+    pthread_mutex_lock(&s->lock);
+    if (s->wedged)    { pthread_mutex_unlock(&s->lock); return STM_EWEDGED; }
+    if (s->read_only) { pthread_mutex_unlock(&s->lock); return STM_EROFS;   }
+    /* Collect first: the DEKs are wiped by id once the entries are gone. */
+    purge_collect col = { .dataset_id = dataset_id };
+    stm_status rc = stm_keyschema_iter(s->keyschema, purge_collect_cb, &col);
+    if (col.err != STM_OK) rc = col.err;
+    size_t n = 0;
+    if (rc == STM_OK) rc = stm_keyschema_purge_dataset(s->keyschema, dataset_id, &n);
+    for (size_t i = 0; rc == STM_OK && i < col.n; i++) {
+        stm_status ds = sync_dek_remove(s, dataset_id, col.keys[i]);
+        if (ds != STM_OK && ds != STM_ENOENT) rc = ds;
+    }
+    pthread_mutex_unlock(&s->lock);
+    free(col.keys);
+    if (out_purged) *out_purged = n;
+    return rc;
+}
+
 /* No key in RAM for (dataset_id, key_id). A CURRENT key is missing only
  * while its dataset is locked: the mount defers a user-sealed one when it
  * has no session (sync_unwrap_cb; a CURRENT it cannot unwrap fails the
@@ -8239,13 +8289,12 @@ bool stm_sync_dcache_lookup_for_test(stm_sync *s,
  * dispatch in the snap-aware drop routing (data + cold tiers).
  *
  * Returns 0 (== `STM_DATASET_NO_ORIGIN`, "not a clone") on every
- * non-OK status from `stm_dataset_lookup`. The caller's branch on
- * zero falls through to the legacy `most_recent_locked(dataset_id)`
- * path — the conservative behavior. A genuine "dataset destroyed
- * mid-op" race shouldn't be reachable in practice (sync holds
- * `s->lock` for the entire drop loop, and `stm_fs_destroy_dataset`
- * serializes under `fs->global` EX), but treating any lookup
- * failure as "not a clone" keeps the dispatch defined.
+ * non-OK status from `stm_dataset_lookup`. That answer is NOT safe for a
+ * clone: its records of blocks its origin snapshot holds would spend
+ * counts they never took. So every drop for a dataset runs while it is
+ * PRESENT: stm_fs_destroy_dataset drops its records before the entry goes,
+ * under fs->global EX, and after it every op on the dataset answers
+ * STM_ENOENT before it reaches a drop.
  *
  * A non-zero return is the explicit `snap_id` the engine's free
  * was given via `stm_engine_store_ctx::origin_snap_id` at engine
@@ -8428,6 +8477,39 @@ static stm_status sync_drop_cold_locked(stm_sync *s, uint64_t ds,
                                                             &should_deref);
     if (os != STM_OK) return sync_retain_past_dead_list(s, os);
     return should_deref ? stm_cas_deref(s->cas_idx, hash) : STM_OK;
+}
+
+stm_status stm_sync_drop_dataset_records(stm_sync *s, uint64_t dataset_id,
+                                         const stm_sync_hot_ref *hot,
+                                         size_t n_hot,
+                                         const stm_extent_cold_ref *cold,
+                                         size_t n_cold,
+                                         stm_sync_drop_report *out)
+{
+    if (!out) return STM_EINVAL;
+    memset(out, 0, sizeof *out);
+    if (!s || dataset_id == 0 || (n_hot && !hot) || (n_cold && !cold))
+        return STM_EINVAL;
+    pthread_mutex_lock(&s->lock);
+    if (s->wedged)    { pthread_mutex_unlock(&s->lock); return STM_EWEDGED; }
+    if (s->read_only) { pthread_mutex_unlock(&s->lock); return STM_EROFS;   }
+    for (size_t i = 0; i < n_hot; i++) {
+        if (sync_drop_paddr_locked(s, dataset_id, hot[i].paddr, hot[i].gen) == STM_OK)
+            out->hot_dropped++;
+        else
+            out->hot_failed++;
+    }
+    for (size_t i = 0; i < n_cold; i++) {
+        stm_extent_record r = { .gen = cold[i].gen, .link_gen = cold[i].link_gen };
+        if (s->cas_idx &&
+            sync_drop_cold_locked(s, dataset_id, cold[i].content_hash,
+                                  sync_reference_taken(&r)) == STM_OK)
+            out->cold_dropped++;
+        else
+            out->cold_failed++;
+    }
+    pthread_mutex_unlock(&s->lock);
+    return STM_OK;
 }
 
 /* P7-10: resolve the dataset's CURRENT (key_id, DEK) under sync->lock.

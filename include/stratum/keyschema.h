@@ -341,6 +341,18 @@ stm_status stm_keyschema_prune(stm_keyschema *ks,
                                  uint64_t key_id);
 
 /*
+ * Remove every entry of `dataset_id`, whatever its state, for a dataset
+ * being destroyed: its tree is gone and no record anywhere names its keys
+ * (a dataset with snapshots, and so with clones, is not destroyed), so
+ * key_schema.tla's PruneSafety holds for each. Its id is never reused, so
+ * no later key collides with a burned one. `*out_removed` (may be NULL)
+ * counts them.
+ */
+STM_MUST_USE
+stm_status stm_keyschema_purge_dataset(stm_keyschema *ks, uint64_t dataset_id,
+                                       size_t *out_removed);
+
+/*
  * Callback signature for `stm_keyschema_iter`. Returns 0 to continue,
  * non-zero to stop; iter propagates the non-zero value to its caller.
  *

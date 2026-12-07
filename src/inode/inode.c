@@ -1460,6 +1460,14 @@ stm_status stm_inode_dsstate_raise_floors(stm_inode_index *idx,
     return rc;
 }
 
+void stm_inode_dsstate_forget(stm_inode_index *idx, uint64_t dataset_id) {
+    if (!idx || dataset_id == 0) return;
+    must_lock(idx_lock(idx));
+    stm_inode_dsstate *s = find_dsstate(idx, dataset_id);
+    if (s) *s = idx->dsstate[--idx->n_datasets];
+    must_unlock(idx_lock(idx));
+}
+
 void stm_inode_dsstate_invalidate(stm_inode_index *idx, uint64_t dataset_id) {
     if (!idx || dataset_id == 0) return;
     must_lock(idx_lock(idx));

@@ -758,6 +758,10 @@ stm_status stm_inode_next_ino(const stm_inode_index *idx,
  */
 void stm_inode_dsstate_invalidate(stm_inode_index *idx, uint64_t dataset_id);
 
+/* Drop dataset `dataset_id`'s allocation state: the dataset is destroyed
+ * and its id is never reused. */
+void stm_inode_dsstate_forget(stm_inode_index *idx, uint64_t dataset_id);
+
 /*
  * Run just before an engine-root swap discards a dataset's tree (the
  * snapshot rollback): scans that tree's INODE subspace and raises the

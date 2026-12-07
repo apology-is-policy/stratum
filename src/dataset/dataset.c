@@ -225,6 +225,10 @@ struct stm_dataset_index {
      * over after the last write). */
     uint64_t        *damaged;
     stm_status      *damaged_why;  /* what each one's walk answered */
+    /* Set, under the lock, when the dataset is destroyed: it is then no
+     * longer damaged but gone, and its ops answer STM_ENOENT. Read
+     * lock-free like the rest. */
+    atomic_bool     *damaged_gone;
     size_t           n_damaged;
     bool             damaged_sealed;
 
@@ -495,6 +499,7 @@ void stm_dataset_index_close(stm_dataset_index *idx) {
     pthread_mutex_destroy(&idx->lock);
     free(idx->damaged);
     free(idx->damaged_why);
+    free(idx->damaged_gone);
     free(idx->slots);
     free(idx);
 }
@@ -597,7 +602,9 @@ static size_t ds_damaged_at(const stm_dataset_index *idx, uint64_t id) {
 }
 
 static bool ds_damaged(const stm_dataset_index *idx, uint64_t id) {
-    return ds_damaged_at(idx, id) != (size_t)-1;
+    size_t i = ds_damaged_at(idx, id);
+    return i != (size_t)-1 &&
+           !atomic_load_explicit(&idx->damaged_gone[i], memory_order_acquire);
 }
 
 bool stm_dataset_status_is_damage(stm_status st) {
@@ -613,12 +620,16 @@ bool stm_dataset_index_damaged(const stm_dataset_index *idx, uint64_t id) {
 
 stm_status stm_dataset_index_damaged_why(const stm_dataset_index *idx,
                                          uint64_t id) {
-    size_t i = idx ? ds_damaged_at(idx, id) : (size_t)-1;
-    return i == (size_t)-1 ? STM_OK : idx->damaged_why[i];
+    if (!idx || !ds_damaged(idx, id)) return STM_OK;
+    return idx->damaged_why[ds_damaged_at(idx, id)];
 }
 
 size_t stm_dataset_index_damaged_count(const stm_dataset_index *idx) {
-    return idx != NULL ? idx->n_damaged : 0u;
+    size_t n = 0;
+    for (size_t i = 0; idx != NULL && i < idx->n_damaged; i++)
+        if (!atomic_load_explicit(&idx->damaged_gone[i], memory_order_acquire))
+            n++;
+    return n;
 }
 
 /* Caller holds idx->lock; slot `s` is PRESENT and not yet damaged. */
@@ -633,8 +644,12 @@ static stm_status ds_mark_damaged_locked(stm_dataset_index *idx, size_t s,
     stm_status *nw = realloc(idx->damaged_why, n * sizeof *nw);
     if (!nw) return STM_ENOMEM;
     idx->damaged_why = nw;
+    atomic_bool *ng = realloc(idx->damaged_gone, n * sizeof *ng);
+    if (!ng) return STM_ENOMEM;
+    idx->damaged_gone = ng;
     idx->damaged[idx->n_damaged] = idx->slots[s]->e.id;
     idx->damaged_why[idx->n_damaged] = why;
+    atomic_init(&idx->damaged_gone[idx->n_damaged], false);
     idx->n_damaged = n;
     /* The failed walk's engine holds nodes of a tree that did not read
      * whole; closed, the commit cascade has nothing of it to commit. */
@@ -672,11 +687,6 @@ stm_status stm_dataset_destroy(stm_dataset_index *idx, uint64_t id) {
         must_unlock(&idx->lock);
         return STM_ENOENT;
     }
-    /* Its tree cannot be walked, so its nodes and blocks cannot be freed. */
-    if (ds_damaged(idx, id)) {
-        must_unlock(&idx->lock);
-        return STM_ECORRUPT;
-    }
     if (has_children_locked(idx, id)) {
         must_unlock(&idx->lock);
         return STM_EBUSY;
@@ -685,35 +695,16 @@ stm_status stm_dataset_destroy(stm_dataset_index *idx, uint64_t id) {
         must_unlock(&idx->lock);
         return STM_EBUSY;
     }
-    /* 9.7-impl-1c: drop the per-dataset engine before flipping present.
-     * A future get_engine on a non-PRESENT slot returns STM_ENOENT,
-     * so the engine is unreachable post-flip; closing here keeps the
-     * lifecycle tight and avoids carrying a dangling engine handle
-     * across the destroy.
-     *
-     * R157 P3-3 forward-note: dataset_engine_close_locked destroys the
-     * engine without flushing — uncommitted records in the engine are
-     * silently dropped, and any data paddrs referenced by those records
-     * leak in the allocator. Today's only callers are the rollback paths
-     * in stm_fs_create_dataset / stm_fs_create_dataset_corvus and
-     * stm_fs_create_clone, where the dataset has just been created and
-     * never had an engine opened — so
-     * the destroy is safe. A future public stm_fs_destroy_dataset API
-     * MUST reconcile this: either refuse when the engine has uncommitted
-     * state, OR force-flush first, OR walk the engine's records to free
-     * the referenced data paddrs before destroying.
-     *
-     * #791 forward-note: that same future API MUST ALSO synchronously
-     * bootstrap-free the engine's committed metadata NODES. The mount-time
-     * reconcile (stm_dataset_index_reconcile_mark) walks present slots ONLY,
-     * so a committed dataset's engine nodes, once the slot flips !present,
-     * are reachable from no walked tree -> the next mount's reconcile sweeps
-     * them. That is correct iff they are genuinely dead; if a clone/snapshot
-     * still references shared subtrees, destroy must not have flipped present
-     * while a holder exists (the existing snapshot-hold discipline). */
+    /* The engine goes with the slot: a get on a slot not PRESENT answers
+     * STM_ENOENT. Closing drops whatever it holds uncommitted, so a caller
+     * whose dataset has an engine commits first (stm_fs_destroy_dataset;
+     * the create rollbacks' datasets never opened one). */
     dataset_engine_close_locked(idx->slots[s]);
     idx->slots[s]->present = false;
     idx->dirty = true;
+    size_t d = ds_damaged_at(idx, id);
+    if (d != (size_t)-1)
+        atomic_store_explicit(&idx->damaged_gone[d], true, memory_order_release);
     must_unlock(&idx->lock);
     return STM_OK;
 }
@@ -1911,10 +1902,11 @@ stm_status stm_dataset_index_verify_engine_at(stm_dataset_index *idx,
  * paddrs of the on-disk tree at an arbitrary triple via a throwaway
  * read-only engine. Sibling of verify_engine_at — same throwaway-engine
  * shape, walk_paddrs in place of verify. See the header docstring. */
-stm_status stm_dataset_index_collect_engine_paddrs_at(
+static stm_status ds_collect_engine_paddrs_at(
         stm_dataset_index *idx, uint64_t dataset_id,
         uint64_t root_paddr, uint64_t root_gen, const uint8_t root_csum[32],
-        stm_btree_engine_paddr_cb cb, void *cb_ctx) {
+        stm_btree_engine_paddr_cb cb, stm_btree_engine_unreadable_cb on_bad,
+        void *cb_ctx) {
     if (!idx || !cb) return STM_EINVAL;
     if (dataset_id == 0) return STM_EINVAL;
 
@@ -1948,7 +1940,8 @@ stm_status stm_dataset_index_collect_engine_paddrs_at(
                                              root_paddr, root_gen, root_csum,
                                              &eng);
     if (rc == STM_OK) {
-        rc = stm_btree_engine_walk_paddrs(eng, cb, cb_ctx);
+        rc = on_bad ? stm_btree_engine_walk_paddrs_salvage(eng, cb, on_bad, cb_ctx)
+                    : stm_btree_engine_walk_paddrs(eng, cb, cb_ctx);
         stm_btree_engine_destroy(eng);
     }
 
@@ -1956,17 +1949,36 @@ stm_status stm_dataset_index_collect_engine_paddrs_at(
     return rc;
 }
 
+stm_status stm_dataset_index_collect_engine_paddrs_at(
+        stm_dataset_index *idx, uint64_t dataset_id,
+        uint64_t root_paddr, uint64_t root_gen, const uint8_t root_csum[32],
+        stm_btree_engine_paddr_cb cb, void *cb_ctx) {
+    return ds_collect_engine_paddrs_at(idx, dataset_id, root_paddr, root_gen,
+                                       root_csum, cb, NULL, cb_ctx);
+}
+
+stm_status stm_dataset_index_collect_engine_paddrs_salvage_at(
+        stm_dataset_index *idx, uint64_t dataset_id,
+        uint64_t root_paddr, uint64_t root_gen, const uint8_t root_csum[32],
+        stm_btree_engine_paddr_cb cb, stm_btree_engine_unreadable_cb on_bad,
+        void *cb_ctx) {
+    if (!on_bad) return STM_EINVAL;
+    return ds_collect_engine_paddrs_at(idx, dataset_id, root_paddr, root_gen,
+                                       root_csum, cb, on_bad, cb_ctx);
+}
+
 /* 9.7-impl-4c (rollback data-extent reclamation): scan a bounded
  * key-range of the on-disk tree at an arbitrary triple via a throwaway
  * read-only engine. Sibling of collect_engine_paddrs_at — same
  * throwaway-engine shape, stm_btree_engine_scan_range in place of
  * walk_paddrs. See the header docstring. */
-stm_status stm_dataset_index_scan_engine_range_at(
+static stm_status ds_scan_engine_range_at(
         stm_dataset_index *idx, uint64_t dataset_id,
         uint64_t root_paddr, uint64_t root_gen, const uint8_t root_csum[32],
         const void *lo_key, size_t lo_key_len,
         const void *hi_key, size_t hi_key_len,
-        stm_btree_engine_iter_cb cb, void *cb_ctx) {
+        stm_btree_engine_iter_cb cb, stm_btree_engine_unreadable_cb on_bad,
+        void *cb_ctx) {
     if (!idx || !cb) return STM_EINVAL;
     if (dataset_id == 0) return STM_EINVAL;
     /* Triple-independent key-arg validation: a NULL key with nonzero
@@ -2006,13 +2018,40 @@ stm_status stm_dataset_index_scan_engine_range_at(
                                              root_paddr, root_gen, root_csum,
                                              &eng);
     if (rc == STM_OK) {
-        rc = stm_btree_engine_scan_range(eng, lo_key, lo_key_len,
-                                            hi_key, hi_key_len, cb, cb_ctx);
+        rc = on_bad ? stm_btree_engine_scan_range_salvage(eng, lo_key, lo_key_len,
+                                                          hi_key, hi_key_len,
+                                                          cb, on_bad, cb_ctx)
+                    : stm_btree_engine_scan_range(eng, lo_key, lo_key_len,
+                                                  hi_key, hi_key_len, cb, cb_ctx);
         stm_btree_engine_destroy(eng);
     }
 
     must_unlock(&idx->lock);
     return rc;
+}
+
+stm_status stm_dataset_index_scan_engine_range_at(
+        stm_dataset_index *idx, uint64_t dataset_id,
+        uint64_t root_paddr, uint64_t root_gen, const uint8_t root_csum[32],
+        const void *lo_key, size_t lo_key_len,
+        const void *hi_key, size_t hi_key_len,
+        stm_btree_engine_iter_cb cb, void *cb_ctx) {
+    return ds_scan_engine_range_at(idx, dataset_id, root_paddr, root_gen,
+                                   root_csum, lo_key, lo_key_len, hi_key,
+                                   hi_key_len, cb, NULL, cb_ctx);
+}
+
+stm_status stm_dataset_index_scan_engine_range_salvage_at(
+        stm_dataset_index *idx, uint64_t dataset_id,
+        uint64_t root_paddr, uint64_t root_gen, const uint8_t root_csum[32],
+        const void *lo_key, size_t lo_key_len,
+        const void *hi_key, size_t hi_key_len,
+        stm_btree_engine_iter_cb cb, stm_btree_engine_unreadable_cb on_bad,
+        void *cb_ctx) {
+    if (!on_bad) return STM_EINVAL;
+    return ds_scan_engine_range_at(idx, dataset_id, root_paddr, root_gen,
+                                   root_csum, lo_key, lo_key_len, hi_key,
+                                   hi_key_len, cb, on_bad, cb_ctx);
 }
 
 stm_status stm_dataset_index_lookup_engine_at(

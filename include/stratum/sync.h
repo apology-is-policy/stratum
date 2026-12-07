@@ -1498,6 +1498,48 @@ stm_status stm_sync_keyschema_sweep(stm_sync *s,
                                       size_t *out_pruned_count);
 
 /*
+ * Delete every key of `dataset_id`, whatever its state, and wipe each
+ * in-RAM DEK: the dataset is being destroyed and nothing names them
+ * (stm_keyschema_purge_dataset). A DEK not in RAM (a locked dataset's)
+ * has nothing to wipe. Refuses STM_EWEDGED / STM_EROFS before anything.
+ * `*out_purged` (may be NULL) counts the keys. Lands on the next commit.
+ */
+STM_MUST_USE
+stm_status stm_sync_purge_dataset_keys(stm_sync *s, uint64_t dataset_id,
+                                       size_t *out_purged);
+
+/* A HOT replica a record names, with the record's gen. */
+typedef struct {
+    uint64_t paddr;
+    uint64_t gen;
+} stm_sync_hot_ref;
+
+/* What stm_sync_drop_dataset_records did; a failed drop leaks its block. */
+typedef struct {
+    uint64_t hot_dropped, hot_failed;
+    uint64_t cold_dropped, cold_failed;
+} stm_sync_drop_report;
+
+/*
+ * Let go of each record of `dataset_id`'s tree a dataset destroy found,
+ * exactly as an overwrite lets go of the records it replaces: each HOT
+ * replica through the allocator's count rules and each COLD record's CAS
+ * reference through the snapshot routing, so a clone's record of a block
+ * its origin snapshot holds spends nothing. The dataset must still be
+ * PRESENT: the routing reads its origin from its entry. Every free is
+ * pending at the current gen. A drop that fails is counted and leaks its
+ * block; the rest go on. Refuses STM_EWEDGED / STM_EROFS / STM_EINVAL
+ * before anything. `out` non-NULL.
+ */
+STM_MUST_USE
+stm_status stm_sync_drop_dataset_records(stm_sync *s, uint64_t dataset_id,
+                                         const stm_sync_hot_ref *hot,
+                                         size_t n_hot,
+                                         const stm_extent_cold_ref *cold,
+                                         size_t n_cold,
+                                         stm_sync_drop_report *out);
+
+/*
  * Look up a DEK by (dataset_id, key_id). Copies 32 bytes into
  * `out_dek`. Returns STM_ENOENT if the key is not present in the
  * in-RAM map (never generated, never unwrapped, or swept away).
