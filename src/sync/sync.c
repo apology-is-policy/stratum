@@ -630,6 +630,7 @@ struct stm_sync {
     void             *scrub_rewrite_test_ctx;
     unsigned          drop_fail_n;
     stm_status        drop_fail;
+    bool              purge_alloc_fail;
 #endif
 
     /* Durable mirror of ub_main_root / ub_snap_root state, last-
@@ -7564,32 +7565,6 @@ stm_status stm_sync_keyschema_sweep(stm_sync *s,
     return STM_OK;
 }
 
-typedef struct {
-    uint64_t    dataset_id;
-    uint64_t   *keys;
-    size_t      n, cap;
-    stm_status  err;
-} purge_collect;
-
-static int purge_collect_cb(uint64_t dataset_id, uint64_t key_id,
-                            stm_keyschema_state state,
-                            stm_keyschema_wrapper wrapper,
-                            const void *wrapped, size_t wrapped_len, void *ctx_)
-{
-    (void)state; (void)wrapper; (void)wrapped; (void)wrapped_len;
-    purge_collect *c = ctx_;
-    if (dataset_id != c->dataset_id) return 0;
-    if (c->n == c->cap) {
-        size_t cap = c->cap ? c->cap * 2u : 8u;
-        uint64_t *g = realloc(c->keys, cap * sizeof *g);
-        if (!g) { c->err = STM_ENOMEM; return 1; }
-        c->keys = g;
-        c->cap = cap;
-    }
-    c->keys[c->n++] = key_id;
-    return 0;
-}
-
 stm_status stm_sync_purge_dataset_keys(stm_sync *s, uint64_t dataset_id,
                                        size_t *out_purged)
 {
@@ -7598,20 +7573,41 @@ stm_status stm_sync_purge_dataset_keys(stm_sync *s, uint64_t dataset_id,
     pthread_mutex_lock(&s->lock);
     if (s->wedged)    { pthread_mutex_unlock(&s->lock); return STM_EWEDGED; }
     if (s->read_only) { pthread_mutex_unlock(&s->lock); return STM_EROFS;   }
-    /* Collect first: the DEKs are wiped by id once the entries are gone. */
-    purge_collect col = { .dataset_id = dataset_id };
-    stm_status rc = stm_keyschema_iter(s->keyschema, purge_collect_cb, &col);
-    if (col.err != STM_OK) rc = col.err;
-    size_t n = 0;
-    if (rc == STM_OK) rc = stm_keyschema_purge_dataset(s->keyschema, dataset_id, &n);
-    for (size_t i = 0; rc == STM_OK && i < col.n; i++) {
-        stm_status ds = sync_dek_remove(s, dataset_id, col.keys[i]);
-        if (ds != STM_OK && ds != STM_ENOENT) rc = ds;
+    if (!s->keyschema) { pthread_mutex_unlock(&s->lock); return STM_EINVAL; }
+    /* The map without the dataset's keys is built before the first change:
+     * past it nothing can fail, so a destroy never wedges on this. */
+    sync_dek_map *cur = dek_map_load(s);
+    size_t mine = 0;
+    for (size_t i = 0; cur && i < cur->count; i++)
+        if (cur->slots[i].dataset_id == dataset_id) mine++;
+    sync_dek_map *newm = NULL;
+    if (mine) {
+        newm = dek_map_alloc(cur->cap);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        if (s->purge_alloc_fail) {
+            s->purge_alloc_fail = false;
+            dek_map_destroy(newm);
+            newm = NULL;
+        }
+#endif
+        if (!newm) { pthread_mutex_unlock(&s->lock); return STM_ENOMEM; }
+        size_t w = 0;
+        for (size_t i = 0; i < cur->count; i++) {
+            if (cur->slots[i].dataset_id == dataset_id) continue;
+            if (cur->slots[i].locked) newm->n_locked++;
+            newm->slots[w++] = cur->slots[i];
+        }
+        newm->count = w;
     }
+    size_t n = 0;
+    (void)stm_keyschema_purge_dataset(s->keyschema, dataset_id, &n);
+    if (newm) dek_map_publish_locked(s, newm);
+    /* The decrypted-extent cache holds the dataset's cleartext, and its
+     * key names no dataset (stm_sync_evict_dek). */
+    dcache_drain(s);
     pthread_mutex_unlock(&s->lock);
-    free(col.keys);
     if (out_purged) *out_purged = n;
-    return rc;
+    return STM_OK;
 }
 
 /* No key in RAM for (dataset_id, key_id). A CURRENT key is missing only
@@ -7957,8 +7953,8 @@ static bool sync_clone_pair_cb(const stm_dataset_entry *e, void *ctx)
 /* Each clone's origin dataset, read off its origin snapshot, for the
  * inode index to know the records the clone's tree inherited. The
  * snapshot lookups run with the dataset index's lock dropped (pattern 3
- * below). A clone whose snapshot does not resolve keeps 0: its inherited
- * inodes refuse, it alone. */
+ * below). A clone whose snapshot is not there keeps 0: its inherited
+ * inodes refuse, it alone. Any other failure fails the open. */
 static stm_status sync_resolve_clone_origins(stm_sync *s)
 {
     sync_clone_pairs p = {0};
@@ -7967,7 +7963,9 @@ static stm_status sync_resolve_clone_origins(stm_sync *s)
     for (size_t i = 0; rc == STM_OK && i < p.n; i++) {
         stm_snapshot_entry se;
         memset(&se, 0, sizeof se);
-        if (stm_snapshot_lookup(s->snap_idx, p.v[i][1], &se) != STM_OK) continue;
+        stm_status ls = stm_snapshot_lookup(s->snap_idx, p.v[i][1], &se);
+        if (ls == STM_ENOENT) continue;
+        if (ls != STM_OK) { rc = ls; break; }
         stm_status ss = stm_dataset_index_set_origin_dataset(s->dataset_idx,
                                                              p.v[i][0],
                                                              se.dataset_id);
@@ -8374,6 +8372,14 @@ void stm_sync_fail_next_drop_for_test(stm_sync *s, unsigned drop_n,
     pthread_mutex_lock(&s->lock);
     s->drop_fail_n = drop_n;
     s->drop_fail = fail;
+    pthread_mutex_unlock(&s->lock);
+}
+
+void stm_sync_fail_next_purge_for_test(stm_sync *s)
+{
+    if (!s) return;
+    pthread_mutex_lock(&s->lock);
+    s->purge_alloc_fail = true;
     pthread_mutex_unlock(&s->lock);
 }
 

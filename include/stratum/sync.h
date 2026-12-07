@@ -1501,8 +1501,10 @@ stm_status stm_sync_keyschema_sweep(stm_sync *s,
  * Delete every key of `dataset_id`, whatever its state, and wipe each
  * in-RAM DEK: the dataset is being destroyed and nothing names them
  * (stm_keyschema_purge_dataset). A DEK not in RAM (a locked dataset's)
- * has nothing to wipe. Refuses STM_EWEDGED / STM_EROFS before anything.
- * `*out_purged` (may be NULL) counts the keys. Lands on the next commit.
+ * has nothing to wipe. The decrypted-extent cache is drained. Refuses
+ * STM_EWEDGED / STM_EROFS, and STM_ENOMEM, before anything changes; past
+ * the first change it cannot fail. `*out_purged` (may be NULL) counts the
+ * keys. Lands on the next commit.
  */
 STM_MUST_USE
 stm_status stm_sync_purge_dataset_keys(stm_sync *s, uint64_t dataset_id,

@@ -15,15 +15,22 @@
 #include <stratum/cas.h>
 #include <stratum/dataset.h>
 #include <stratum/extent.h>
+#include <stratum/extent_testing.h>
+#include <stratum/ebr.h>
 #include <stratum/fs.h>
 #include <stratum/fs_testing.h>
 #include <stratum/inode.h>
+#include <stratum/metakey.h>
+#include <stratum/send_recv.h>
 #include <stratum/snapshot.h>
 #include <stratum/super.h>
 #include <stratum/sync.h>
+#include <stratum/sync_testing.h>
 #include <stratum/types.h>
 
 #include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -260,6 +267,46 @@ static void ds_expect_gone(stm_fs *fs, const ds_pool *p)
     size_t nret = 0;
     STM_ASSERT_ERR(stm_fs_readdir(fs, p->b, p->rb, p->rb, 0, &cur, ents, 2, &nret),
                    STM_ENOENT);
+    const uint8_t *f1 = (const uint8_t *)"f1";
+    STM_ASSERT_ERR(stm_fs_chmod(fs, p->b, p->f1, 0600), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_chown(fs, p->b, p->f1, 1, 1), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_utimens(fs, p->b, p->f1, 1, 0, 1, 0, 1, 0), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_mkdir(fs, p->b, p->rb, (const uint8_t *)"d", 1, 0755, 0, 0,
+                                &ino), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_rmdir(fs, p->b, p->rb, (const uint8_t *)"d", 1), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_unlink(fs, p->b, p->rb, f1, 2), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_rename(fs, p->b, p->rb, f1, 2, p->rb, (const uint8_t *)"g", 1,
+                                 0), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_link(fs, p->b, p->rb, f1, 2, p->rb, (const uint8_t *)"h", 1),
+                   STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_symlink(fs, p->b, p->rb, (const uint8_t *)"l", 1,
+                                  (const uint8_t *)"t", 1, 0, 0, &ino), STM_ENOENT);
+    size_t zs = 0;
+    uint32_t xs = 0;
+    STM_ASSERT_ERR(stm_fs_readlink(fs, p->b, p->f1, buf, sizeof buf, &zs), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_lookup(fs, p->b, p->rb, f1, 2, &ino), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_getxattr(fs, p->b, p->f1, (const uint8_t *)"user.k", 6, buf,
+                                   sizeof buf, &xs), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_listxattr(fs, p->b, p->f1, buf, sizeof buf, &zs), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_removexattr(fs, p->b, p->f1, (const uint8_t *)"user.k", 6),
+                   STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_fsync(fs, p->b, p->f1, NULL), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_migrate_to_cold(fs, p->b, p->f1), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_promote_to_hot(fs, p->b, p->fc), STM_ENOENT);
+    stm_fs_promote_policy_stats ps;
+    STM_ASSERT_ERR(stm_fs_promote_sealed_cold(fs, p->b, 1u << 20, &ps), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_evict_dek(fs, p->b), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_set_dataset_property(fs, p->b, STM_PROP_TIERING, 1),
+                   STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_init_dataset_root(fs, p->b, 0755, 0, 0, &ino), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_create_anon(fs, p->b, 0644, 0, 0, &ino), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_reflink(fs, p->b, p->f1, p->b, p->f2), STM_ENOENT);
+    uint64_t made = 0;
+    STM_ASSERT_ERR(stm_fs_create_snapshot(fs, p->b, "s", 1, &made), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_create_dataset(fs, p->b, "x", &made), STM_ENOENT);
+    stm_send_handle *sh = NULL;
+    STM_ASSERT_ERR(stm_send_init(stm_fs_sync_for_test(fs), p->b, 0, 0, &sh), STM_ENOENT);
+    if (sh) stm_send_close(sh);
 }
 
 /* A whole dataset: every record's blocks and references go, every node of
@@ -283,10 +330,20 @@ STM_TEST(fs_destroy_frees_every_record_node_and_key)
     STM_ASSERT_EQ(ds_cas_refs(fs, recs.cold[0]), 1u);
     stm_sync *s = stm_fs_sync_for_test(fs);
     size_t deks = stm_sync_dek_count(s);
+    uint8_t want[64];
+    memset(want, 'A', sizeof want);
+    STM_ASSERT(ds_reads(fs, p.b, p.f1, 0, want, sizeof want));
+    size_t cached = 0;
+    stm_sync_dcache_stats(s, NULL, NULL, &cached);
+    STM_ASSERT(cached > 0u);
 
     stm_fs_destroy_report rep;
     STM_ASSERT_OK(stm_fs_destroy_dataset(fs, p.b, &rep));
+    /* The dataset's cleartext leaves RAM with its keys. */
+    stm_sync_dcache_stats(s, NULL, NULL, &cached);
+    STM_ASSERT_EQ(cached, 0u);
     STM_ASSERT_EQ(rep.nodes_freed, (uint64_t)nodes.n);
+    STM_ASSERT_EQ(rep.node_frees_failed, 0u);
     STM_ASSERT_EQ(rep.blocks_dropped, 6u);
     STM_ASSERT_EQ(rep.cold_dropped, 1u);
     STM_ASSERT_EQ(rep.drops_failed, 0u);
@@ -472,11 +529,12 @@ static void ds_smash(uint64_t paddr)
 }
 
 /* A dataset whose tree's root does not read, marked DAMAGED at mount:
- * its snapshot deletes, then it destroys (vote 178). Nothing under the
- * root reads, so only the root's own block is freed; the dataset is gone,
- * not damaged; the next mount's reconcile walks every tree left whole and
- * sweeps the nodes the destroy could not reach (vote 180). The twin keeps
- * the dataset: the reconcile still cannot finish. */
+ * its snapshot deletes, then it destroys (vote 178). Nothing reads, so no
+ * node is freed, the root's block included (it may have been given out
+ * again); the dataset is gone, not damaged; the next mount's reconcile
+ * walks every tree left whole and sweeps every node of the destroyed one
+ * (vote 180). The twin keeps the dataset: the reconcile still cannot
+ * finish. */
 static void ds_destroy_damaged(bool destroy)
 {
     ds_pool p;
@@ -507,7 +565,8 @@ static void ds_destroy_damaged(bool destroy)
         STM_ASSERT_OK(stm_fs_destroy_dataset(fs, p.b, &rep));
         STM_ASSERT_EQ(rep.unreadable_nodes, 1u);
         STM_ASSERT_EQ(rep.unreadable_record_nodes, 1u);
-        STM_ASSERT_EQ(rep.nodes_freed, 1u);
+        STM_ASSERT_EQ(rep.nodes_freed, 0u);
+        STM_ASSERT_EQ(rep.node_frees_failed, 0u);
         STM_ASSERT_EQ(rep.blocks_dropped, 0u);
         STM_ASSERT(!stm_fs_dataset_damaged(fs, p.b));
         STM_ASSERT_EQ(stm_fs_damaged_count(fs), 0u);
@@ -516,6 +575,8 @@ static void ds_destroy_damaged(bool destroy)
     }
     STM_ASSERT_OK(stm_fs_write(fs, 1, p.fa, 64, k_a, sizeof k_a));
     STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    if (destroy) STM_ASSERT(ds_node_allocated(fs, root));
     STM_ASSERT_OK(stm_fs_unmount(fs));
 
     fs = ds_mount(false, &ms);
@@ -525,7 +586,9 @@ static void ds_destroy_damaged(bool destroy)
             ds_expect_gone(fs, &p);
             STM_ASSERT_EQ(stm_fs_reconcile_status(fs), STM_OK);
             STM_ASSERT(stm_sync_reconcile_freed_nodes(stm_fs_sync_for_test(fs)) >=
-                       (uint64_t)nodes.n - 1u);
+                       (uint64_t)nodes.n);
+            for (size_t i = 0; i < nodes.n; i++)
+                STM_ASSERT(!ds_node_allocated(fs, nodes.p[i]));
         } else {
             STM_ASSERT(stm_fs_dataset_damaged(fs, p.b));
             STM_ASSERT_EQ(stm_fs_reconcile_status(fs), STM_ECORRUPT);
@@ -547,13 +610,12 @@ STM_TEST(fs_a_damaged_dataset_kept_keeps_the_reconcile_from_finishing)
     ds_destroy_damaged(false);
 }
 
-/* A tree one node of which, not its root, does not read, the fault armed
- * after the mount found the tree whole: a rollback to a fresh snapshot
- * retires the engine, so the walks go to the device. The node is the
- * walk's second, the leftmost leaf under a root of leaves: it holds the
- * lowest keys, inodes, and no extent record. The destroy passes over it,
- * frees its block too (its parent named it) and every other node, and
- * lets go of every record. */
+/* A tree one node of which, not its root, does not read: the walk's
+ * second, the leftmost leaf under a root of leaves, holding the lowest
+ * keys, inodes, and no extent record. The mount marks the dataset DAMAGED.
+ * The destroy passes over the node and frees every other node, not it (it
+ * may have been given out again), and lets go of every record; it stays
+ * allocated until the next mount's sweep finds it unreached. */
 STM_TEST(fs_destroy_frees_what_reads_of_a_tree_with_an_unreadable_node)
 {
     ds_pool p;
@@ -561,11 +623,6 @@ STM_TEST(fs_destroy_frees_what_reads_of_a_tree_with_an_unreadable_node)
     if (!fs) return;
     ds_recs recs = {0};
     ds_tree(fs, p.b, NULL, &recs);
-    uint64_t late = 0;
-    STM_ASSERT_OK(stm_fs_create_snapshot(fs, p.b, "late", 1, &late));
-    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, p.b, late, false));
-    size_t freed = 0;
-    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, late, &freed));
     ds_set walk = {0};
     ds_tree(fs, p.b, &walk, NULL);
     STM_ASSERT(walk.n >= 3u);
@@ -573,27 +630,33 @@ STM_TEST(fs_destroy_frees_what_reads_of_a_tree_with_an_unreadable_node)
     ds_set nodes = {0};
     for (size_t i = 0; i < walk.n; i++) ds_collect(walk.p[i], &nodes);
     ds_unique(&nodes);
-    struct stm_bdev *d = stm_fs_bdev_for_test(fs);
-    uint64_t off = stm_paddr_offset(victim) * 4096u;
-    stm_bdev_inject_read_range(d, off, off + 4096u, -1, STM_EIO);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    ds_smash(victim);
+    stm_status ms = STM_OK;
+    fs = ds_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) { free(walk.p); free(nodes.p); ds_recs_free(&recs); return; }
+    STM_ASSERT(stm_fs_dataset_damaged(fs, p.b));
 
     stm_fs_destroy_report rep;
     STM_ASSERT_OK(stm_fs_destroy_dataset(fs, p.b, &rep));
-    STM_ASSERT(stm_bdev_inject_read_range_fired(d) > 0u);
     STM_ASSERT_EQ(rep.unreadable_nodes, 1u);
     STM_ASSERT_EQ(rep.unreadable_record_nodes, 0u);
-    STM_ASSERT_EQ(rep.nodes_freed, (uint64_t)nodes.n);
+    STM_ASSERT_EQ(rep.nodes_freed, (uint64_t)nodes.n - 1u);
+    STM_ASSERT_EQ(rep.node_frees_failed, 0u);
     STM_ASSERT_EQ(rep.blocks_dropped, (uint64_t)recs.hot.n);
     STM_ASSERT_EQ(rep.drops_failed, 0u);
-    stm_bdev_inject_read_range_clear(d);
     ds_expect_gone(fs, &p);
     STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT(ds_node_allocated(fs, victim));
+    STM_ASSERT(!ds_node_allocated(fs, walk.p[0]));
     STM_ASSERT_OK(stm_fs_unmount(fs));
-    stm_status ms = STM_OK;
     fs = ds_mount(false, &ms);
     STM_ASSERT_OK(ms);
     if (fs) {
         STM_ASSERT_EQ(stm_fs_reconcile_status(fs), STM_OK);
+        STM_ASSERT(!ds_node_allocated(fs, victim));
         STM_ASSERT(ds_reads(fs, 1, p.fa, 0, k_a, sizeof k_a));
         STM_ASSERT_OK(stm_fs_unmount(fs));
     }
@@ -605,9 +668,9 @@ STM_TEST(fs_destroy_frees_what_reads_of_a_tree_with_an_unreadable_node)
 
 /* A record whose newest word is a message buffered in the root, over a
  * subtree none of which reads: the destroy lets go of it (the scan hands
- * on what the root holds for a child it cannot read). The commit leaves
+ * on what the root holds for a child it cannot read). The commits leave
  * the message at rest, as an older pool's tree holds one; every node
- * under the root is armed to fail, after a rollback retired the engine. */
+ * under the root is smashed, and the mount marks the dataset DAMAGED. */
 STM_TEST(fs_destroy_lets_go_of_records_buffered_above_an_unreadable_subtree)
 {
     ds_pool p;
@@ -619,26 +682,29 @@ STM_TEST(fs_destroy_lets_go_of_records_buffered_above_an_unreadable_subtree)
     STM_ASSERT_OK(stm_fs_write(fs, p.b, p.f1, 12u * sizeof g_rec, g_rec, sizeof g_rec));
     stm_btree_engine_set_partial_flush_for_test(true);
     stm_status cs = stm_fs_commit(fs);
-    stm_btree_engine_set_partial_flush_for_test(false);
-    STM_ASSERT_OK(cs);
     ds_tree(fs, p.b, NULL, &after);
     ds_set fresh = {0};
     for (size_t i = 0; i < after.hot.n; i++)
         if (!ds_has(&before.hot, after.hot.p[i])) ds_collect(after.hot.p[i], &fresh);
-    STM_ASSERT_EQ(fresh.n, 1u);
-    uint64_t late = 0;
-    STM_ASSERT_OK(stm_fs_create_snapshot(fs, p.b, "late", 1, &late));
-    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, p.b, late, false));
-    size_t freed = 0;
-    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, late, &freed));
     ds_set walk = {0};
     ds_tree(fs, p.b, &walk, NULL);
-    STM_ASSERT(walk.n >= 3u && walk.n <= STM_BDEV_INJECT_READ_RANGES + 1u);
-    struct stm_bdev *d = stm_fs_bdev_for_test(fs);
-    for (size_t i = 1; i < walk.n && i <= STM_BDEV_INJECT_READ_RANGES; i++) {
-        uint64_t off = stm_paddr_offset(walk.p[i]) * 4096u;
-        stm_bdev_inject_read_range(d, off, off + 4096u, -1, STM_EIO);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    stm_btree_engine_set_partial_flush_for_test(false);
+    STM_ASSERT_OK(cs);
+    STM_ASSERT_EQ(fresh.n, 1u);
+    STM_ASSERT(walk.n >= 3u);
+    for (size_t i = 1; i < walk.n; i++) ds_smash(walk.p[i]);
+    stm_status ms = STM_OK;
+    fs = ds_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) {
+        free(walk.p);
+        free(fresh.p);
+        ds_recs_free(&before);
+        ds_recs_free(&after);
+        return;
     }
+    STM_ASSERT(stm_fs_dataset_damaged(fs, p.b));
     STM_ASSERT(fresh.n == 0u || ds_refcount(fs, fresh.p[0]) >= 1u);
 
     stm_fs_destroy_report rep;
@@ -646,14 +712,340 @@ STM_TEST(fs_destroy_lets_go_of_records_buffered_above_an_unreadable_subtree)
     STM_ASSERT(rep.unreadable_nodes >= 1u);
     STM_ASSERT(rep.unreadable_record_nodes >= 1u);
     STM_ASSERT(rep.blocks_dropped >= 1u);
+    STM_ASSERT_EQ(rep.nodes_freed, 1u);
     STM_ASSERT(fresh.n == 0u || ds_refcount(fs, fresh.p[0]) == 0u);
-    stm_bdev_inject_read_range_clear(d);
     ds_expect_gone(fs, &p);
     STM_ASSERT_OK(stm_fs_unmount(fs));
     free(walk.p);
     free(fresh.p);
     ds_recs_free(&before);
     ds_recs_free(&after);
+    ds_done();
+}
+
+/* A dataset the mount found whole, whose nodes fail to read during the
+ * destroy (a fault since the mount): the destroy refuses with the read's
+ * status and changes nothing -- salvaging would leave every block under
+ * the unread nodes allocated for good, since no sweep reclaims data
+ * blocks. Tried again once the fault clears, it frees everything. */
+STM_TEST(fs_destroy_of_a_whole_dataset_refuses_a_failed_read)
+{
+    ds_pool p;
+    stm_fs *fs = ds_build("dst_whole_eio", 400, &p);
+    if (!fs) return;
+    ds_recs recs = {0};
+    ds_tree(fs, p.b, NULL, &recs);
+    STM_ASSERT(recs.hot.n >= 3u);
+    uint64_t late = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, p.b, "late", 1, &late));
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, p.b, late, false));
+    size_t freed = 0;
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, late, &freed));
+    ds_set walk = {0};
+    ds_tree(fs, p.b, &walk, NULL);
+    STM_ASSERT(walk.n >= 3u);
+    ds_set nodes = {0};
+    for (size_t i = 0; i < walk.n; i++) ds_collect(walk.p[i], &nodes);
+    ds_unique(&nodes);
+    struct stm_bdev *d = stm_fs_bdev_for_test(fs);
+    for (size_t i = 1; i < walk.n && i <= STM_BDEV_INJECT_READ_RANGES; i++) {
+        uint64_t off = stm_paddr_offset(walk.p[i]) * 4096u;
+        stm_bdev_inject_read_range(d, off, off + 4096u, -1, STM_EIO);
+    }
+    STM_ASSERT(!stm_fs_dataset_damaged(fs, p.b));
+
+    stm_fs_destroy_report rep;
+    STM_ASSERT_ERR(stm_fs_destroy_dataset(fs, p.b, &rep), STM_EIO);
+    STM_ASSERT(stm_bdev_inject_read_range_fired(d) > 0u);
+    stm_bdev_inject_read_range_clear(d);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_dataset_entry e;
+    STM_ASSERT_OK(stm_fs_dataset_lookup(fs, p.b, &e));
+    for (size_t i = 0; i < recs.hot.n; i++)
+        STM_ASSERT(ds_refcount(fs, recs.hot.p[i]) >= 1u);
+    uint8_t want[64];
+    memset(want, 'A', sizeof want);
+    STM_ASSERT(ds_reads(fs, p.b, p.f1, 0, want, sizeof want));
+
+    STM_ASSERT_OK(stm_fs_destroy_dataset(fs, p.b, &rep));
+    STM_ASSERT_EQ(rep.unreadable_nodes, 0u);
+    STM_ASSERT_EQ(rep.nodes_freed, (uint64_t)nodes.n);
+    STM_ASSERT_EQ(rep.blocks_dropped, (uint64_t)recs.hot.n);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    stm_status ms = STM_OK;
+    fs = ds_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (fs) {
+        STM_ASSERT_EQ(stm_fs_reconcile_status(fs), STM_OK);
+        unsigned held = 0;
+        for (size_t i = 0; i < recs.hot.n; i++) {
+            uint32_t rc = ds_refcount(fs, recs.hot.p[i]);
+            if (rc != 0u && rc != UINT32_MAX) held++;
+        }
+        STM_ASSERT_EQ(held, 0u);
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
+    free(walk.p);
+    free(nodes.p);
+    ds_recs_free(&recs);
+    ds_done();
+}
+
+/* An extent key of `ds`'s tree, (ino, off). */
+static size_t ds_extent_key(uint64_t ino, uint64_t off, uint8_t key[32])
+{
+    uint8_t body[16];
+    le64 i = stm_store_le64(ino), o = stm_store_le64(off);
+    memcpy(body, i.v, 8);
+    memcpy(body + 8, o.v, 8);
+    size_t klen = 0;
+    STM_ASSERT_OK(stm_metakey_compose(STM_METAKEY_KIND_EXTENT, body, sizeof body,
+                                      key, 32, &klen));
+    return klen;
+}
+
+/* Puts `val` straight into `ds`'s live tree under (ino, off). The tree's
+ * engine must not have taken a write since the mount (a serial insert into
+ * one that has is refused). */
+static void ds_raw_put(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t off,
+                       const void *val, size_t len)
+{
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_dataset_index_get_engine(
+        stm_sync_dataset_index(stm_fs_sync_for_test(fs)), ds, &eng));
+    uint8_t key[32];
+    size_t klen = ds_extent_key(ino, off, key);
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, ds, 1u, 0u, NULL));
+    if (eng) STM_ASSERT_OK(stm_btree_engine_insert(eng, key, klen, val, len));
+}
+
+/* A clone whose origin snapshot's tree does not read whole: no node of
+ * the clone's can be told from the view's, so none is freed (a later
+ * mount's sweep finds the clone's own unreached), while every record is
+ * still let go. The node that fails is one only the view holds. */
+STM_TEST(fs_destroy_of_a_clone_whose_view_does_not_read_frees_no_node)
+{
+    ds_pool p;
+    stm_fs *fs = ds_build("dst_clone_view", 300, &p);
+    if (!fs) return;
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    uint64_t snap = 0, c = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, p.b, "s", 1, &snap));
+    stm_snapshot_entry se;
+    memset(&se, 0, sizeof se);
+    STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(s), snap, &se));
+    const uint32_t holds = se.hold_count;
+    STM_ASSERT_OK(stm_fs_create_clone(fs, 1, "c", snap, &c));
+    memset(g_rec, 'N', sizeof g_rec);
+    STM_ASSERT_OK(stm_fs_write(fs, c, p.f1, 0, g_rec, sizeof g_rec));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    ds_set cnodes = {0}, vnodes = {0};
+    ds_recs crecs = {0};
+    ds_tree(fs, c, &cnodes, &crecs);
+    STM_ASSERT_OK(stm_dataset_index_collect_engine_paddrs_at(
+        stm_sync_dataset_index(s), se.dataset_id, se.tree_root_paddr, se.root_gen,
+        se.root_csum, ds_collect, &vnodes));
+    uint64_t view_only = 0;
+    for (size_t i = 0; i < vnodes.n && !view_only; i++)
+        if (!ds_has(&cnodes, vnodes.p[i])) view_only = vnodes.p[i];
+    STM_ASSERT(view_only != 0u);
+    size_t own_nodes = 0;
+    for (size_t i = 0; i < cnodes.n; i++)
+        if (!ds_has(&vnodes, cnodes.p[i])) own_nodes++;
+    STM_ASSERT(own_nodes >= 1u);
+    struct stm_bdev *d = stm_fs_bdev_for_test(fs);
+    uint64_t off = stm_paddr_offset(view_only) * 4096u;
+    stm_bdev_inject_read_range(d, off, off + 4096u, -1, STM_EIO);
+
+    stm_fs_destroy_report rep;
+    STM_ASSERT_OK(stm_fs_destroy_dataset(fs, c, &rep));
+    STM_ASSERT(stm_bdev_inject_read_range_fired(d) > 0u);
+    stm_bdev_inject_read_range_clear(d);
+    STM_ASSERT(rep.view_unread);
+    STM_ASSERT_EQ(rep.nodes_freed, 0u);
+    STM_ASSERT_EQ(rep.unreadable_nodes, 0u);
+    STM_ASSERT_EQ(rep.blocks_dropped, (uint64_t)crecs.hot.n);
+    STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(s), snap, &se));
+    STM_ASSERT_EQ(se.hold_count, holds);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    for (size_t i = 0; i < cnodes.n; i++)
+        STM_ASSERT(ds_node_allocated(fs, cnodes.p[i]));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    stm_status ms = STM_OK;
+    fs = ds_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (fs) {
+        s = stm_fs_sync_for_test(fs);
+        STM_ASSERT_EQ(stm_fs_reconcile_status(fs), STM_OK);
+        for (size_t i = 0; i < cnodes.n; i++)
+            if (!ds_has(&vnodes, cnodes.p[i]))
+                STM_ASSERT(!ds_node_allocated(fs, cnodes.p[i]));
+        STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(s), snap, &se));
+        STM_ASSERT_OK(stm_dataset_index_verify_engine_at(
+            stm_sync_dataset_index(s), se.dataset_id, se.tree_root_paddr,
+            se.root_gen, se.root_csum, NULL));
+        size_t freed = 0;
+        STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, &freed));
+        STM_ASSERT(ds_reads(fs, p.b, p.f1, 0, (const uint8_t *)"AAAA", 4));
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
+    free(cnodes.p);
+    free(vnodes.p);
+    ds_recs_free(&crecs);
+    ds_done();
+}
+
+/* A clone whose origin snapshot holds no hold has lost the count its
+ * creation took: refused before anything moves. */
+STM_TEST(fs_destroy_of_a_clone_whose_origin_holds_no_hold_is_refused)
+{
+    ds_pool p;
+    stm_fs *fs = ds_build("dst_clone_nohold", 0, &p);
+    if (!fs) return;
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    uint64_t snap = 0, c = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, p.b, "s", 1, &snap));
+    STM_ASSERT_OK(stm_fs_create_clone(fs, 1, "c", snap, &c));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_snapshot_release(stm_sync_snapshot_index(s), snap));
+    stm_snapshot_entry se;
+    STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(s), snap, &se));
+    STM_ASSERT_EQ(se.hold_count, 0u);
+    const uint64_t gen = stm_sync_current_gen(s);
+    stm_fs_destroy_report rep;
+    STM_ASSERT_ERR(stm_fs_destroy_dataset(fs, c, &rep), STM_ECORRUPT);
+    STM_ASSERT_EQ(stm_sync_current_gen(s), gen);
+    stm_dataset_entry e;
+    STM_ASSERT_OK(stm_fs_dataset_lookup(fs, c, &e));
+    STM_ASSERT(ds_reads(fs, c, p.f1, 0, (const uint8_t *)"AAAA", 4));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    ds_done();
+}
+
+/* A record that reads but does not decode (a value of the wrong length,
+ * put straight into the tree). On a dataset this mount found whole that
+ * is a fault since the mount: refused, nothing changed. The next mount
+ * marks the dataset DAMAGED, and the destroy then passes over it, counted:
+ * the blocks it named, if any, stay allocated. */
+STM_TEST(fs_destroy_counts_a_record_that_does_not_decode)
+{
+    ds_pool p;
+    stm_fs *fs = ds_build("dst_undecodable", 0, &p);
+    if (!fs) return;
+    ds_recs recs = {0};
+    ds_tree(fs, p.b, NULL, &recs);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    stm_status ms = STM_OK;
+    fs = ds_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) { ds_recs_free(&recs); return; }
+    uint8_t junk[7];
+    memset(junk, 0x33, sizeof junk);
+    ds_raw_put(fs, p.b, p.f1, 40u * sizeof g_rec, junk, sizeof junk);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT(!stm_fs_dataset_damaged(fs, p.b));
+    stm_fs_destroy_report rep;
+    STM_ASSERT_ERR(stm_fs_destroy_dataset(fs, p.b, &rep), STM_ECORRUPT);
+    stm_dataset_entry e;
+    STM_ASSERT_OK(stm_fs_dataset_lookup(fs, p.b, &e));
+    for (size_t i = 0; i < recs.hot.n; i++)
+        STM_ASSERT(ds_refcount(fs, recs.hot.p[i]) >= 1u);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    fs = ds_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (fs) {
+        STM_ASSERT(stm_fs_dataset_damaged(fs, p.b));
+        STM_ASSERT_OK(stm_fs_destroy_dataset(fs, p.b, &rep));
+        STM_ASSERT_EQ(rep.undecodable_records, 1u);
+        STM_ASSERT_EQ(rep.unreadable_nodes, 0u);
+        STM_ASSERT_EQ(rep.blocks_dropped, (uint64_t)recs.hot.n);
+        ds_expect_gone(fs, &p);
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
+    ds_recs_free(&recs);
+    ds_done();
+}
+
+/* A second record naming a block that holds one count fewer than its
+ * records (a record's value copied under another key): the drop past the
+ * count fails and is counted, and the destroy goes on. */
+STM_TEST(fs_destroy_counts_a_reference_that_would_not_go)
+{
+    ds_pool p;
+    stm_fs *fs = ds_build("dst_dropfail", 0, &p);
+    if (!fs) return;
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    stm_status ms = STM_OK;
+    fs = ds_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) return;
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_dataset_index_get_engine(
+        stm_sync_dataset_index(stm_fs_sync_for_test(fs)), p.b, &eng));
+    uint8_t key[32];
+    size_t klen = ds_extent_key(p.f1, 0u, key);
+    bool found = false;
+    void *val = NULL;
+    size_t vlen = 0;
+    if (eng) STM_ASSERT_OK(stm_btree_engine_lookup(eng, key, klen, &found, &val, &vlen));
+    STM_ASSERT(found && val);
+    if (val) ds_raw_put(fs, p.b, p.f1, 40u * sizeof g_rec, val, vlen);
+    free(val);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    ds_recs recs = {0};
+    ds_tree(fs, p.b, NULL, &recs);
+    STM_ASSERT_EQ(recs.hot.n, 7u);
+    stm_fs_destroy_report rep;
+    STM_ASSERT_OK(stm_fs_destroy_dataset(fs, p.b, &rep));
+    STM_ASSERT_EQ(rep.drops_failed, 1u);
+    STM_ASSERT_EQ(rep.blocks_dropped, 6u);
+    for (size_t i = 0; i < recs.hot.n; i++)
+        STM_ASSERT_EQ(ds_refcount(fs, recs.hot.p[i]), 0u);
+    ds_expect_gone(fs, &p);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    ds_recs_free(&recs);
+    ds_done();
+}
+
+/* The key purge, the first change, runs out of memory building its map:
+ * the destroy refuses with nothing changed and no wedge, and goes through
+ * when tried again. */
+STM_TEST(fs_destroy_out_of_memory_in_its_key_purge_changes_nothing)
+{
+    ds_pool p;
+    stm_fs *fs = ds_build("dst_purge_oom", 0, &p);
+    if (!fs) return;
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    ds_recs recs = {0};
+    ds_tree(fs, p.b, NULL, &recs);
+    const size_t deks = stm_sync_dek_count(s);
+    stm_sync_fail_next_purge_for_test(s);
+    stm_fs_destroy_report rep;
+    STM_ASSERT_ERR(stm_fs_destroy_dataset(fs, p.b, &rep), STM_ENOMEM);
+    STM_ASSERT_EQ(stm_sync_dek_count(s), deks);
+    for (size_t i = 0; i < recs.hot.n; i++)
+        STM_ASSERT(ds_refcount(fs, recs.hot.p[i]) >= 1u);
+    stm_dataset_entry e;
+    STM_ASSERT_OK(stm_fs_dataset_lookup(fs, p.b, &e));
+    STM_ASSERT_OK(stm_fs_write(fs, p.b, p.f1, 1, "z", 1));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT(ds_reads(fs, p.b, p.f1, 0, (const uint8_t *)"Az", 2));
+    /* Its keys are still durable: a remount opens and reads the dataset. */
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    stm_status ms = STM_OK;
+    fs = ds_mount(false, &ms);
+    STM_ASSERT_OK(ms);
+    if (!fs) { ds_recs_free(&recs); return; }
+    STM_ASSERT(ds_reads(fs, p.b, p.f1, 0, (const uint8_t *)"Az", 2));
+    STM_ASSERT_OK(stm_fs_destroy_dataset(fs, p.b, &rep));
+    STM_ASSERT(rep.keys_purged >= 1u);
+    ds_expect_gone(fs, &p);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    ds_recs_free(&recs);
     ds_done();
 }
 
@@ -714,6 +1106,106 @@ STM_TEST(fs_destroy_drains_the_datasets_buffered_writes_first)
         ds_expect_gone(fs, &p);
         STM_ASSERT_OK(stm_fs_unmount(fs));
     }
+    ds_done();
+}
+
+/* A live send's collect walks the dataset's engine under the extent index's
+ * lock and no EBR pin, outside every fs lock: the destroy must not retire
+ * that engine under it. */
+typedef struct {
+    stm_sync               *sync;
+    uint64_t                ds;
+    const stm_btree_engine *watched;
+    atomic_bool             stop, destroying, retired, freed, freed_in_walk;
+    atomic_uint             retired_mid_walk, walks_in_destroy, sends;
+    atomic_int              last_send;
+} ds_send_race;
+
+static _Thread_local bool ds_is_sender;
+
+static void ds_race_walk(uint64_t ds, void *arg)
+{
+    ds_send_race *c = arg;
+    if (!ds_is_sender || ds != c->ds) return;
+    bool retired_before = atomic_load(&c->retired);
+    if (atomic_load(&c->destroying)) atomic_fetch_add(&c->walks_in_destroy, 1u);
+    usleep(5000);
+    if (!retired_before && atomic_load(&c->retired))
+        atomic_fetch_add(&c->retired_mid_walk, 1u);
+    if (atomic_load(&c->freed)) atomic_store(&c->freed_in_walk, true);
+}
+
+static void ds_race_life(const stm_btree_engine *eng, bool freed, void *arg)
+{
+    ds_send_race *c = arg;
+    if (eng != c->watched) return;
+    if (freed) atomic_store(&c->freed, true);
+    else       atomic_store(&c->retired, true);
+}
+
+static void *ds_race_sender(void *arg)
+{
+    ds_send_race *c = arg;
+    ds_is_sender = true;
+    while (!atomic_load(&c->stop)) {
+        stm_send_handle *h = NULL;
+        atomic_store(&c->last_send, (int)stm_send_init(c->sync, c->ds, 0, 0, &h));
+        if (h) stm_send_close(h);
+        atomic_fetch_add(&c->sends, 1u);
+    }
+    return NULL;
+}
+
+static void *ds_race_reclaimer(void *arg)
+{
+    ds_send_race *c = arg;
+    while (!atomic_load(&c->stop)) {
+        (void)stm_ebr_try_advance();
+        usleep(200);
+    }
+    return NULL;
+}
+
+STM_TEST(fs_destroy_waits_for_a_live_sends_walk_of_its_engine)
+{
+    ds_pool p;
+    stm_fs *fs = ds_build("dst_send_race", 0, &p);
+    if (!fs) return;
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    static ds_send_race c;
+    memset(&c, 0, sizeof c);
+    c.sync = s;
+    c.ds = p.b;
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_dataset_index_get_engine(stm_sync_dataset_index(s), p.b, &eng));
+    c.watched = eng;
+    stm_btree_engine_set_lifecycle_hook_for_test(ds_race_life, &c);
+    stm_extent_set_serial_walk_hook_for_test(ds_race_walk, &c);
+    pthread_t st, rt;
+    STM_ASSERT(pthread_create(&st, NULL, ds_race_sender, &c) == 0);
+    STM_ASSERT(pthread_create(&rt, NULL, ds_race_reclaimer, &c) == 0);
+    while (atomic_load(&c.sends) < 2u) usleep(1000);
+    atomic_store(&c.destroying, true);
+    stm_fs_destroy_report rep;
+    stm_status drc = stm_fs_destroy_dataset(fs, p.b, &rep);
+    atomic_store(&c.destroying, false);
+    unsigned after = atomic_load(&c.sends);
+    while (atomic_load(&c.sends) < after + 2u) usleep(1000);
+    atomic_store(&c.stop, true);
+    pthread_join(st, NULL);
+    pthread_join(rt, NULL);
+    stm_extent_set_serial_walk_hook_for_test(NULL, NULL);
+    stm_btree_engine_set_lifecycle_hook_for_test(NULL, NULL);
+    STM_ASSERT_OK(drc);
+    /* The sender walked the engine while the destroy ran ... */
+    STM_ASSERT(atomic_load(&c.walks_in_destroy) > 0u);
+    STM_ASSERT(atomic_load(&c.retired));
+    /* ... and no walk saw it retired or freed under it. */
+    STM_ASSERT_EQ(atomic_load(&c.retired_mid_walk), 0u);
+    STM_ASSERT(!atomic_load(&c.freed_in_walk));
+    /* A send after the destroy finds the dataset gone, not empty. */
+    STM_ASSERT_EQ(atomic_load(&c.last_send), (int)STM_ENOENT);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
     ds_done();
 }
 

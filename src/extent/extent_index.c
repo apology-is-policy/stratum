@@ -2925,6 +2925,18 @@ stm_status stm_extent_index_set_engine_root(stm_extent_index *idx,
     return s;
 }
 
+stm_status stm_extent_index_destroy_dataset(stm_extent_index *idx,
+                                            uint64_t dataset_id)
+{
+    if (!idx) return STM_EINVAL;
+    pthread_mutex_t *lock = ex_lock(idx);
+    must_lock(lock);
+    stm_status s = idx->ds_idx ? stm_dataset_destroy(idx->ds_idx, dataset_id)
+                               : STM_EINVAL;
+    must_unlock(lock);
+    return s;
+}
+
 stm_status stm_extent_iter_ds(const stm_extent_index *idx,
                                   uint64_t dataset_id,
                                   stm_extent_iter_cb cb, void *ctx) {
@@ -3848,7 +3860,7 @@ static int ex_salvage_unreadable(uint64_t paddr, stm_status why, void *ctx_) {
     (void)paddr;
     ex_salvage_ctx *gc = ctx_;
     if (!stm_dataset_status_is_damage(why)) return 1;
-    gc->stats->unreadable_nodes++;
+    if (gc->stats->unreadable_nodes++ == 0) gc->stats->first_unreadable = why;
     return 0;
 }
 

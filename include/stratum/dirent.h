@@ -684,6 +684,18 @@ stm_status stm_dirent_readdir_at_root(const stm_dirent_index *idx,
                                          size_t max_entries,
                                          size_t *out_returned);
 
+/*
+ * Every directory entry record of `dataset_id`'s tree at an arbitrary triple (a
+ * snapshot's) decodes as a lookup would have it: STM_ECORRUPT at the first
+ * that does not; a node that does not read answers as the scan does. An
+ * all-zero triple is the empty tree (STM_OK). Takes the index's lock, then
+ * the dataset index's.
+ */
+STM_MUST_USE
+stm_status stm_dirent_verify_engine_at(stm_dirent_index *idx, uint64_t dataset_id,
+                                       uint64_t root_paddr, uint64_t root_gen,
+                                       const uint8_t root_csum[32]);
+
 #ifdef __cplusplus
 }
 #endif

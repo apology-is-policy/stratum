@@ -751,12 +751,15 @@ STM_TEST(fs_a_whole_datasets_snapshot_clones_the_same)
     dmg_clone_of_damaged_datasets_snapshot(false);
 }
 
-/* A snapshot whose nodes all read but one of whose extent records does
- * not decode (a value of the wrong length, put straight into the tree):
- * the clone would serve it, so it is refused and nothing is made. The
- * twin, without the record, clones. */
-static void dmg_clone_of_snapshot_with_bad_record(bool bad)
+/* A snapshot whose nodes all read but one of whose records does not
+ * decode (a value of the wrong length, put straight into the tree), of
+ * each kind in turn: the clone would serve it, so it is refused and
+ * nothing is made. The mount marks a dataset damaged for an extent record
+ * only; the others the clone's own check finds. The twin, without the
+ * record, clones. Kind 0 is the twin. */
+static void dmg_clone_of_snapshot_with_bad_record(int kind)
 {
+    const bool bad = kind != 0;
     dmg_pool_ids id;
     dmg_build(bad ? "dmg_badrec" : "dmg_badrec_whole", 0, &id);
     stm_status ms = STM_OK;
@@ -768,11 +771,15 @@ static void dmg_clone_of_snapshot_with_bad_record(bool bad)
         STM_ASSERT_OK(stm_dataset_index_get_engine(
             stm_sync_dataset_index(stm_fs_sync_for_test(fs)), id.b, &eng));
         uint8_t body[16], key[32], val[7];
-        le64 ino = stm_store_le64(id.fd), off = stm_store_le64(0);
+        /* An extent at a real file's offset 0; the others under an ino
+         * no record names, so only a whole scan meets them. */
+        le64 ino = stm_store_le64(kind == STM_METAKEY_KIND_EXTENT ? id.fd : 999999u);
+        le64 off = stm_store_le64(kind == STM_METAKEY_KIND_EXTENT ? 0u : 77u);
         memcpy(body, ino.v, 8);
         memcpy(body + 8, off.v, 8);
         size_t klen = 0;
-        STM_ASSERT_OK(stm_metakey_compose(STM_METAKEY_KIND_EXTENT, body, sizeof body,
+        STM_ASSERT_OK(stm_metakey_compose((stm_metakey_kind)kind, body,
+                                          kind == STM_METAKEY_KIND_INODE ? 8u : sizeof body,
                                           key, sizeof key, &klen));
         memset(val, 0x33, sizeof val);
         STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, id.b, 1u, 0u, NULL));
@@ -807,12 +814,27 @@ static void dmg_clone_of_snapshot_with_bad_record(bool bad)
 
 STM_TEST(fs_a_clone_of_a_snapshot_with_a_record_that_does_not_decode_is_refused)
 {
-    dmg_clone_of_snapshot_with_bad_record(true);
+    dmg_clone_of_snapshot_with_bad_record(STM_METAKEY_KIND_EXTENT);
+}
+
+STM_TEST(fs_a_clone_of_a_snapshot_with_an_inode_that_does_not_decode_is_refused)
+{
+    dmg_clone_of_snapshot_with_bad_record(STM_METAKEY_KIND_INODE);
+}
+
+STM_TEST(fs_a_clone_of_a_snapshot_with_a_dirent_that_does_not_decode_is_refused)
+{
+    dmg_clone_of_snapshot_with_bad_record(STM_METAKEY_KIND_DIRENT);
+}
+
+STM_TEST(fs_a_clone_of_a_snapshot_with_an_xattr_that_does_not_decode_is_refused)
+{
+    dmg_clone_of_snapshot_with_bad_record(STM_METAKEY_KIND_XATTR);
 }
 
 STM_TEST(fs_a_clone_of_the_same_snapshot_without_it_is_made)
 {
-    dmg_clone_of_snapshot_with_bad_record(false);
+    dmg_clone_of_snapshot_with_bad_record(0);
 }
 
 /* A tree that stops reading AFTER the mount (vote 177): the mount found

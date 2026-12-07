@@ -2010,12 +2010,15 @@ stm_status stm_fs_delete_snapshot(stm_fs *fs, uint64_t snapshot_id,
 /* What a dataset destroy gave back and what it could not read. */
 typedef struct {
     uint64_t nodes_freed;        /* tree nodes and spill blocks, to the bootstrap */
+    uint64_t node_frees_failed;  /* nodes the bootstrap would not take back: a
+                                  * later mount's sweep finds them unreached */
     uint64_t blocks_dropped;     /* HOT replica references let go */
     uint64_t cold_dropped;       /* CAS references let go */
     uint64_t drops_failed;       /* references that would not go: their blocks leak */
     uint64_t keys_purged;        /* the dataset's keys deleted */
-    uint64_t unreadable_nodes;   /* nodes that did not read; under them, nodes
-                                  * a later mount's sweep finds unreached */
+    uint64_t unreadable_nodes;   /* nodes that did not read: neither they nor
+                                  * what is under them is freed; a later
+                                  * mount's sweep finds them unreached */
     uint64_t unreadable_record_nodes; /* of those, the ones holding extent
                                   * records: the blocks they named stay
                                   * allocated, uncounted (vote 184) */
@@ -2033,28 +2036,35 @@ typedef struct {
  * included, or with any snapshot (STM_EBUSY: delete them first; a snapshot
  * delete works on a damaged dataset); a clone whose origin snapshot holds
  * no hold (STM_ECORRUPT); a failed flush of the buffered writes; any read
- * of its tree that fails with something other than damage. Not refused: a
- * DAMAGED dataset, and a LOCKED one (its tree is under the pool's metadata
- * key, and its blocks are freed unread).
+ * of its tree that fails with something other than damage; on a dataset
+ * this mount found whole, any read of its tree that fails, or a record
+ * that does not decode (the read's status, or STM_ECORRUPT: a fault since
+ * the mount; try again, or remount, which marks the dataset DAMAGED). Not
+ * refused: a DAMAGED dataset, and a LOCKED one (its tree is under the
+ * pool's metadata key, and its blocks are freed unread).
  *
  * In order, under fs->global EX: every buffered write of the pool drains
  * and a commit runs, so the tree on disk holds every record; the tree is
  * read whole where it reads -- each node and spill block, and each extent
  * record -- with a node that does not read passed over and counted
  * (stm_dataset_index_collect_engine_paddrs_salvage_at,
- * stm_extent_index_collect_engine_records_salvage_at); then each record
- * is let go as an overwrite lets go of it (stm_sync_drop_dataset_records:
- * a clone's record of a block its origin's snapshot holds spends nothing),
- * each node the tree owns (for a clone, the ones not in its origin
- * snapshot's tree) is freed, the dataset's keys are deleted, a clone's
- * origin hold is released, and the entry goes; a commit makes all of it
- * durable at once. Ops on the dataset's open files answer STM_ENOENT
- * after.
+ * stm_extent_index_collect_engine_records_salvage_at); then the dataset's
+ * keys are deleted (the purge builds what it needs first: out of memory
+ * refuses with nothing changed), each record is let go as an overwrite
+ * lets go of it (stm_sync_drop_dataset_records: a clone's record of a
+ * block its origin's snapshot holds spends nothing), each node the tree
+ * owns (for a clone, the ones not in its origin snapshot's tree) is
+ * freed, a clone's origin hold is released, and the entry goes, under the
+ * extent index's lock (a live send's collect walks the engine under it);
+ * a commit makes all of it durable at once. Ops on the dataset's open
+ * files answer STM_ENOENT after.
  *
- * A damaged tree frees what reads (vote 178): the blocks only an unread
- * node's records named stay allocated, counted by `out` in nodes and
- * records, not blocks (vote 184); the nodes under it are found unreached
- * by the next mount whose reconcile walks every tree whole, and freed.
+ * A tree this mount found DAMAGED frees what reads (vote 178): the blocks
+ * only an unread node's records named stay allocated, counted by `out` in
+ * nodes and records, not blocks (vote 184). An unread node is not freed,
+ * nor anything under it: a block that fails its check may have been given
+ * out again, so the next mount whose reconcile walks every tree whole
+ * decides, and frees the ones it finds unreached.
  *
  * A failure after the first change wedges the fs (STM_EWEDGED after): no
  * change is durable until the last commit, so a remount finds the dataset

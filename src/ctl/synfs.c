@@ -4268,12 +4268,13 @@ static stm_status vops_write(void *ctx, uint32_t fid, uint64_t qid_path,
             return rc;
         }
         stm_ctl_log_event(c,
-            "%s uid=%u dataset=%llu result=ok nodes-freed=%llu blocks-dropped=%llu "
-            "cold-dropped=%llu drops-failed=%llu keys-purged=%llu "
+            "%s uid=%u dataset=%llu result=ok nodes-freed=%llu node-frees-failed=%llu "
+            "blocks-dropped=%llu cold-dropped=%llu drops-failed=%llu keys-purged=%llu "
             "unreadable-nodes=%llu unreadable-record-nodes=%llu "
             "undecodable-records=%llu view-unread=%d",
             verb, (unsigned)cn->caller_uid, (unsigned long long)dsid,
             (unsigned long long)r.nodes_freed,
+            (unsigned long long)r.node_frees_failed,
             (unsigned long long)r.blocks_dropped,
             (unsigned long long)r.cold_dropped,
             (unsigned long long)r.drops_failed,

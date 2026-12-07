@@ -1223,6 +1223,16 @@ stm_status stm_extent_index_set_engine_root(stm_extent_index *idx,
                                             const uint8_t root_csum[32]);
 
 /*
+ * stm_dataset_destroy under this index's lock, for the same reason as the set
+ * above: the destroy retires the dataset's live engine, and a serial walk of
+ * it may be running outside every fs lock (a live send's collect). A walk that
+ * starts after it finds no engine. Same lock order.
+ */
+STM_MUST_USE
+stm_status stm_extent_index_destroy_dataset(stm_extent_index *idx,
+                                            uint64_t dataset_id);
+
+/*
  * The same over a captured tree: what a snapshot's view holds, however the live
  * tree has moved on since. The triple is opened on a throwaway engine.
  */
@@ -1475,6 +1485,7 @@ stm_status stm_extent_index_collect_engine_cold_records_at(
 typedef struct {
     uint64_t unreadable_nodes;    /* passed over, with every record under them */
     uint64_t undecodable_records; /* in nodes that read, values that did not decode */
+    stm_status first_unreadable;  /* what the first passed-over node answered */
 } stm_extent_salvage_stats;
 
 typedef int (*stm_extent_record_cb)(const stm_extent_record *rec, void *ctx);

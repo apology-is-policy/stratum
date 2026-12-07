@@ -1856,3 +1856,42 @@ stm_status stm_inode_pin_many(stm_inode_index *idx,
     }
     return STM_OK;
 }
+
+typedef struct {
+    uint64_t   ds, origin_ds;
+    stm_status err;
+} in_verify_ctx;
+
+static int in_verify_cb(const void *k, size_t klen,
+                        const void *v, size_t vlen, void *ctx_) {
+    in_verify_ctx *c = ctx_;
+    uint64_t ino = 0;
+    stm_status ks = in_decode_key(k, klen, &ino);
+    if (ks == STM_OK && (ino == 0 || ino == UINT64_MAX || vlen != IN_VAL_LEN))
+        ks = STM_ECORRUPT;
+    if (ks == STM_OK) {
+        struct stm_inode_value val;
+        memcpy(&val, v, IN_VAL_LEN);
+        ks = in_validate_value(&val, c->ds, c->origin_ds, ino);
+    }
+    if (ks != STM_OK) { c->err = ks; return 1; }
+    return 0;
+}
+
+stm_status stm_inode_verify_engine_at(stm_inode_index *idx, uint64_t dataset_id,
+                                      uint64_t root_paddr, uint64_t root_gen,
+                                      const uint8_t root_csum[32]) {
+    if (!idx || dataset_id == 0) return STM_EINVAL;
+    uint8_t lo[IN_KEY_LEN], hi[IN_KEY_LEN];
+    stm_status k1 = in_encode_key(0u, lo);
+    stm_status k2 = in_encode_key(UINT64_MAX, hi);
+    if (k1 != STM_OK || k2 != STM_OK) return k1 != STM_OK ? k1 : k2;
+    must_lock(idx_lock(idx));
+    if (idx->ds_idx == NULL) { must_unlock(idx_lock(idx)); return STM_EINVAL; }
+    in_verify_ctx c = { dataset_id, in_origin_ds(idx, dataset_id), STM_OK };
+    stm_status s = stm_dataset_index_scan_engine_range_at(
+            idx->ds_idx, dataset_id, root_paddr, root_gen, root_csum,
+            lo, IN_KEY_LEN, hi, IN_KEY_LEN, in_verify_cb, &c);
+    must_unlock(idx_lock(idx));
+    return s != STM_OK ? s : c.err;
+}

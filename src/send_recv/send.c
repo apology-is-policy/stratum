@@ -33,6 +33,7 @@
 #include <stratum/block.h>
 #include <stratum/cas.h>
 #include <stratum/crypto.h>
+#include <stratum/dataset.h>
 #include <stratum/extent.h>
 #include <stratum/fs.h>
 #include <stratum/hash.h>
@@ -645,6 +646,13 @@ stm_status stm_send_init(stm_sync *sync,
             stm_snapshot_lookup(snap_idx, to_snap_id, &again) == STM_ENOENT)
             rc = STM_ENOENT;
         goto fail;
+    }
+    /* A walk that found no engine found the dataset gone, not empty. */
+    {
+        stm_dataset_index *didx = stm_sync_dataset_index(sync);
+        stm_dataset_entry de;
+        rc = didx ? stm_dataset_lookup(didx, dataset_id, &de) : STM_EINVAL;
+        if (rc != STM_OK) goto fail;
     }
 
     /* P7-CAS-9: resolve CAS chunk paddrs + gen for every captured

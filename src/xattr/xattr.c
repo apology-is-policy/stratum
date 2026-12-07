@@ -1296,3 +1296,40 @@ stm_status stm_xattr_records_for_ino(stm_xattr_index *idx,
     must_unlock(idx_lock(idx));
     return ss;
 }
+
+typedef struct { stm_status err; } xa_verify_ctx;
+
+static int xa_verify_cb(const void *k, size_t klen,
+                        const void *v, size_t vlen, void *ctx_) {
+    xa_verify_ctx *c = ctx_;
+    uint64_t ino = 0, probe = 0;
+    stm_status ks = xa_decode_key(k, klen, &ino, &probe);
+    if (ks == STM_OK && ino == 0u) ks = STM_ECORRUPT;
+    if (ks == STM_OK) {
+        stm_xattr_record r;
+        memset(&r, 0, sizeof r);
+        ks = xa_decode_value(v, vlen, &r);
+        record_clear_value(&r);
+    }
+    if (ks != STM_OK) { c->err = ks; return 1; }
+    return 0;
+}
+
+stm_status stm_xattr_verify_engine_at(stm_xattr_index *idx, uint64_t dataset_id,
+                                      uint64_t root_paddr, uint64_t root_gen,
+                                      const uint8_t root_csum[32]) {
+    if (!idx || dataset_id == 0) return STM_EINVAL;
+    uint8_t lo[XA_KEY_LEN], hi[XA_KEY_LEN];
+    stm_status k1 = xa_encode_key(0u,         0u,         lo);
+    stm_status k2 = xa_encode_key(UINT64_MAX, UINT64_MAX, hi);
+    if (k1 != STM_OK || k2 != STM_OK) return k1 != STM_OK ? k1 : k2;
+    pthread_mutex_t *lk = idx_lock(idx);
+    must_lock(lk);
+    if (idx->ds_idx == NULL) { must_unlock(lk); return STM_EINVAL; }
+    xa_verify_ctx c = { STM_OK };
+    stm_status s = stm_dataset_index_scan_engine_range_at(
+            idx->ds_idx, dataset_id, root_paddr, root_gen, root_csum,
+            lo, XA_KEY_LEN, hi, XA_KEY_LEN, xa_verify_cb, &c);
+    must_unlock(lk);
+    return s != STM_OK ? s : c.err;
+}
