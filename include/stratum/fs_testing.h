@@ -232,6 +232,26 @@ void stm_fs_set_rollback_swap_hook_for_test(stm_fs *fs,
 void stm_fs_fail_next_rollback_swap_for_test(stm_fs *fs, stm_status fail);
 
 /*
+ * Make the next snapshot rollback's first free of a device-0 node it
+ * reclaims answer `fail` without freeing it, as a free out of memory does.
+ * One-shot; STM_OK disarms.
+ */
+void stm_fs_fail_next_rollback_node_free_for_test(stm_fs *fs, stm_status fail);
+
+/*
+ * With `off`, a snapshot rollback's admission credits nothing for the
+ * nodes its commit frees, as before vote 174; false restores the credit.
+ */
+void stm_fs_set_rollback_credit_off_for_test(stm_fs *fs, bool off);
+
+/*
+ * What the last snapshot rollback's admission credited for the nodes its
+ * commit frees (stm_sync_meta_free_credit), as last asked.
+ */
+void stm_fs_rollback_credit_for_test(stm_fs *fs, uint64_t *out_nodes,
+                                     uint64_t *out_groups);
+
+/*
  * Make the next dataset destroy fail with `fail` after every change and
  * before its last commit, as that commit failing would: the fs wedges.
  * One-shot; STM_OK disarms.
