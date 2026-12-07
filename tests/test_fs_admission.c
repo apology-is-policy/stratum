@@ -856,4 +856,56 @@ STM_TEST(fs_an_unreadable_dataset_refuses_only_its_own_writes) {
     unlink(g_key_path);
 }
 
+
+/* A rollback refused between its admission and its swap leaves the old
+ * tree live, and the next epoch reads it at its own price: the TESTING
+ * rollback oracle arms only once the restored tree is live (OPEN-BUGS
+ * (ch)). Armed at the admission, it took this commit for a broken
+ * price and aborted. The trees differ in height, so their prices do. */
+STM_TEST(fs_a_rollback_refused_before_its_swap_leaves_no_price_armed) {
+    make_tmp("rb_swap_refused");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    uint64_t d = 0, droot = 0, ino = 0, snap = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "d", &d));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, d, 0755u, 0, 0, &droot));
+    STM_ASSERT_OK(stm_fs_create_file(fs, d, droot, (const uint8_t *)"a", 1,
+                                     0644u, 0, 0, &ino));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, d, "s", 1, &snap));
+    char nm[16];
+    for (unsigned i = 0; i < 3000u; i++) {
+        int nl = snprintf(nm, sizeof nm, "f%u", i);
+        STM_ASSERT_OK(stm_fs_create_file(fs, d, droot, (const uint8_t *)nm,
+                                         (uint8_t)nl, 0644u, 0, 0, &ino));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t live = stm_fs_dataset_delete_nodes_for_test(fs, d);
+
+    stm_fs_fail_next_rollback_swap_for_test(fs, STM_EBUSY);
+    STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, d, snap, false), STM_EBUSY);
+    uint64_t f0 = 0;
+    STM_ASSERT_OK(stm_fs_lookup(fs, d, droot, (const uint8_t *)"f0", 2, &f0));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_dataset_delete_nodes_for_test(fs, d), live);
+
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, d, snap, false));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_ERR(stm_fs_lookup(fs, d, droot, (const uint8_t *)"f0", 2, &f0),
+                   STM_ENOENT);
+    uint64_t restored = stm_fs_dataset_delete_nodes_for_test(fs, d);
+    fprintf(stderr, "    a delete in d: %llu nodes live, %llu restored\n",
+            (unsigned long long)live, (unsigned long long)restored);
+    STM_ASSERT(restored != live);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
 STM_TEST_MAIN("fs_admission")

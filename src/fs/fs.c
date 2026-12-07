@@ -473,6 +473,7 @@ struct stm_fs {
     void *rollback_data_freed_hook_arg;
     stm_fs_rollback_swap_hook rollback_swap_hook;
     void *rollback_swap_hook_arg;
+    stm_status rollback_swap_fail_next;
     stm_fs_write_guard_hook write_guard_hook;
     void *write_guard_hook_arg;
     stm_fs_write_admitted_hook write_admitted_hook;
@@ -6611,6 +6612,11 @@ void stm_fs_set_rollback_swap_hook_for_test(stm_fs *fs,
 {
     fs->rollback_swap_hook = fn;
     fs->rollback_swap_hook_arg = arg;
+}
+
+void stm_fs_fail_next_rollback_swap_for_test(stm_fs *fs, stm_status fail)
+{
+    fs->rollback_swap_fail_next = fail;
 }
 
 void stm_fs_set_write_guard_hook_for_test(stm_fs *fs,
@@ -15496,18 +15502,23 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * dataset's live engine holding that lock and no EBR pin, outside the
      * fs, and the set retires that engine. */
     stm_extent_index *eidx_swap = stm_sync_extent_index(fs->sync);
+    s = STM_OK;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (fs->rollback_swap_hook)
         fs->rollback_swap_hook(fs->rollback_swap_hook_arg);
+    s = fs->rollback_swap_fail_next;
+    fs->rollback_swap_fail_next = STM_OK;
 #endif
-    s = eidx_swap
-        ? stm_extent_index_set_engine_root(eidx_swap, dataset_id,
-                                           entry.tree_root_paddr,
-                                           entry.root_gen, entry.root_csum)
-        : stm_dataset_index_set_engine_root(didx, dataset_id,
-                                            entry.tree_root_paddr,
-                                            entry.root_gen,
-                                            entry.root_csum);
+    if (s == STM_OK)
+        s = eidx_swap
+            ? stm_extent_index_set_engine_root(eidx_swap, dataset_id,
+                                               entry.tree_root_paddr,
+                                               entry.root_gen,
+                                               entry.root_csum)
+            : stm_dataset_index_set_engine_root(didx, dataset_id,
+                                                entry.tree_root_paddr,
+                                                entry.root_gen,
+                                                entry.root_csum);
     if (s != STM_OK) {
         /* set_engine_root fails here only with STM_ENOENT (the dataset
          * is not PRESENT) or STM_ECORRUPT (DAMAGED, which the entry
