@@ -32,6 +32,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>                  /* (ca): damage a node on disk */
+#include <unistd.h>
 
 #define RBUF 65536
 
@@ -1522,15 +1524,9 @@ STM_TEST(ctl_c1_datasets_readdir_lists_root_dataset)
     STM_ASSERT_OK(stm_fs_unmount(fs));
 }
 
-STM_TEST(ctl_c1_dataset_properties_reports_root_metadata)
+/* The body of /datasets/1/properties as `fs`'s ctl serves it. */
+static void ctl_c1_root_props(stm_fs *fs, char *body, size_t cap)
 {
-    make_tmp("ctl_c1_props");
-    stm_fs_format_opts fopts = default_format_opts();
-    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
-    stm_fs_mount_opts mopts = rw_mount_opts();
-    stm_fs *fs = NULL;
-    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-
     stm_ctl *c = NULL;
     STM_ASSERT_OK(stm_ctl_create(fs, &c));
     stm_ctl_conn *cn = NULL;
@@ -1555,8 +1551,23 @@ STM_TEST(ctl_c1_dataset_properties_reports_root_metadata)
     uint32_t count = load_u32(resp + 7);
     STM_ASSERT(count > 0);
 
+    count = take_body(body, cap, resp, count);
+    stm_lp9_server_destroy(s);
+    stm_ctl_conn_destroy(cn);
+    stm_ctl_destroy(c);
+}
+
+STM_TEST(ctl_c1_dataset_properties_reports_root_metadata)
+{
+    make_tmp("ctl_c1_props");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+
     char body[1024];
-    count = take_body(body, sizeof body, resp, count);
+    ctl_c1_root_props(fs, body, sizeof body);
 
     STM_ASSERT(strstr(body, "dataset-id: 1\n")              != NULL);
     STM_ASSERT(strstr(body, "name: ")                        != NULL);
@@ -1569,9 +1580,46 @@ STM_TEST(ctl_c1_dataset_properties_reports_root_metadata)
     STM_ASSERT(strstr(body, "tiering: ")                     != NULL);
     STM_ASSERT(strstr(body, "promote-decay-window: ")        != NULL);
 
-    stm_lp9_server_destroy(s);
-    stm_ctl_conn_destroy(cn);
-    stm_ctl_destroy(c);
+    STM_ASSERT(strstr(body, "damaged: 0\n")                  != NULL);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+}
+
+/* (ca): a dataset whose tree failed its check at mount says so. */
+STM_TEST(ctl_c1_dataset_properties_reports_a_damaged_dataset)
+{
+    make_tmp("ctl_c1_damaged");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    uint64_t r = 0, f = 0;
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1, 0755u, 0, 0, &r));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, 1, (const uint8_t *)"f", 1,
+                                     0644u, 0, 0, &f));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_dataset_entry e;
+    memset(&e, 0, sizeof e);
+    STM_ASSERT_OK(stm_fs_dataset_lookup(fs, 1, &e));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = NULL;
+    uint8_t junk[4096];
+    memset(junk, 0x5a, sizeof junk);
+    int fd = open(g_tmp_path, O_WRONLY);
+    STM_ASSERT(fd >= 0);
+    if (fd >= 0) {
+        STM_ASSERT_EQ(pwrite(fd, junk, sizeof junk,
+                             (off_t)(stm_paddr_offset(e.di_tree_root) * 4096u)),
+                      (ssize_t)sizeof junk);
+        close(fd);
+    }
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    char body[1024];
+    ctl_c1_root_props(fs, body, sizeof body);
+    STM_ASSERT(strstr(body, "dataset-id: 1\n") != NULL);
+    STM_ASSERT(strstr(body, "damaged: 1\n")    != NULL);
     STM_ASSERT_OK(stm_fs_unmount(fs));
 }
 

@@ -373,9 +373,10 @@ test bootstrap (one op's worst case plus the reserve, a constant).
 Unlink deletes no record, so an unlink-only workload wins back no space at
 the wall (OPEN-BUGS (bw), vote pending). Receive (`src/send_recv/recv.c`)
 writes behind admission; it has no production caller (OPEN-BUGS (by)).
-A node that does not read on a dataset's extent path refuses the whole
-pool's mount (`stm_extent_index_mount_validate`, OPEN-BUGS (ca)), before
-admission sees it.
+A DAMAGED dataset (a node of its tree that did not read at mount,
+OPEN-BUGS (ca), 12-dataset) is refused whole; admission reads no debt
+for it, its entry carries the error and no claim on it is admitted, and
+it keeps no deletes' reserve: it cannot be deleted.
 
 ---
 

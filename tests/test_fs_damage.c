@@ -137,7 +137,7 @@ static bool dmg_reads(stm_fs *fs, uint64_t ds, uint64_t ino,
 
 /* One op of the battery: its name and what it answered. */
 typedef struct { const char *op; stm_status rc; } dmg_rc;
-enum { DMG_OPS = 20 };
+enum { DMG_OPS = 21 };
 
 /* Every kind of op on dataset b, in an order in which each succeeds on a
  * whole b; init_dataset_root on a rooted dataset answers STM_EEXIST. */
@@ -155,7 +155,10 @@ static void dmg_battery(stm_fs *fs, const dmg_pool_ids *id, dmg_rc out[DMG_OPS])
     bool replaced = false;
 #define DMG_OP(name, call) do { out[k].op = (name); out[k].rc = (call); k++; } while (0)
     DMG_OP("read", stm_fs_read(fs, b, fb, 0, buf, sizeof k_bytes_b, &got));
+    static uint8_t rec[8192];
+    memset(rec, 'r', sizeof rec);
     DMG_OP("write", stm_fs_write(fs, b, fb, 0, "W", 1));
+    DMG_OP("write-record", stm_fs_write(fs, b, id->fr, 8192, rec, sizeof rec));
     DMG_OP("stat", stm_fs_stat(fs, b, fb, &iv));
     DMG_OP("lookup", stm_fs_lookup(fs, b, rb, (const uint8_t *)"fb", 2, &ino));
     DMG_OP("readdir", stm_fs_readdir(fs, b, rb, rb, 0, &cur, ents, 4, &nret));
@@ -177,11 +180,16 @@ static void dmg_battery(stm_fs *fs, const dmg_pool_ids *id, dmg_rc out[DMG_OPS])
     DMG_OP("fallocate", stm_fs_fallocate(fs, b, fb, 0, 8, 0));
     DMG_OP("reflink", stm_fs_reflink(fs, b, id->fr, b, id->fc));
     DMG_OP("copy", stm_fs_copy_file_range(fs, b, id->fr, 0, b, id->fd, 0,
-                                          8192, &copied));
+                                          16384, &copied));   /* fr's size */
     DMG_OP("unlink", stm_fs_unlink(fs, b, rb, (const uint8_t *)"l2", 2));
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    const uint64_t gen = stm_sync_current_gen(s);
     DMG_OP("snapshot", stm_fs_create_snapshot(fs, b, "s2", 2, &cur));
     DMG_OP("init-root", stm_fs_init_dataset_root(fs, b, 0755u, 0, 0, &ino));
     DMG_OP("rollback", stm_fs_rollback_snapshot(fs, b, id->snap, true));
+    /* Refused, each answers before it commits anything. */
+    if (stm_fs_dataset_damaged(fs, b))
+        STM_ASSERT_EQ(stm_sync_current_gen(s), gen);
 #undef DMG_OP
     STM_ASSERT_EQ(k, (unsigned)DMG_OPS);
 }
@@ -230,7 +238,10 @@ static void dmg_one(bool damage)
 
     /* ...and after them it writes and commits: nothing wedged. */
     static const uint8_t later[] = "written after the mount";
-    STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 0, later, sizeof later));
+    static uint8_t rec[8192];
+    memset(rec, 'L', sizeof rec);
+    memcpy(rec, later, sizeof later);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, id.fa, 0, rec, sizeof rec));
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT(dmg_reads(fs, 1, id.fa, later, sizeof later));
@@ -274,7 +285,10 @@ STM_TEST(fs_damage_to_the_pools_first_dataset_spares_the_others)
     size_t got = 0;
     STM_ASSERT_ERR(stm_fs_read(fs, 1, id.fa, 0, buf, sizeof buf, &got),
                    STM_ECORRUPT);
-    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fb, 0, "Z", 1));
+    static uint8_t rec[8192];
+    memset(rec, 'Z', sizeof rec);
+    STM_ASSERT_OK(stm_fs_write(fs, id.b, id.fr, 0, rec, sizeof rec));
+    STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);
@@ -335,6 +349,14 @@ static void dmg_nodes_kept(bool damage)
     STM_ASSERT_EQ(stm_fs_dataset_damaged(fs, id.b), damage);
     stm_sync *s = stm_fs_sync_for_test(fs);
     if (damage) STM_ASSERT_EQ(stm_sync_reconcile_freed_nodes(s), 0u);
+    /* With only a leaf gone most of b's records still read: every op
+     * on b is refused all the same. (Whole, the battery's rollback would
+     * free b's nodes; dmg_one runs it on a whole pool.) */
+    if (damage) {
+        dmg_rc rc[DMG_OPS];
+        dmg_battery(fs, &id, rc);
+        dmg_expect(rc, true);
+    }
     for (unsigned i = 0; i < 200; i++) {
         char nm[16];
         int n = snprintf(nm, sizeof nm, "a%04u", i);

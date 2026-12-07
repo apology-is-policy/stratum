@@ -1778,6 +1778,45 @@ static void say_why_mount_failed(const stm_stratumd_opts *opts, stm_status rc)
                     "or it is damaged\n", opts->fs_path);
 }
 
+typedef struct {
+    stm_dataset_entry *e;
+    size_t             n, cap;
+} damaged_list;
+
+static bool collect_entry(const stm_dataset_entry *entry, void *ctx)
+{
+    damaged_list *l = ctx;
+    if (l->n == l->cap) {
+        size_t nc = l->cap ? l->cap * 2u : 16u;
+        stm_dataset_entry *ne = realloc(l->e, nc * sizeof *ne);
+        if (!ne) return false;
+        l->e = ne;
+        l->cap = nc;
+    }
+    l->e[l->n++] = *entry;
+    return true;
+}
+
+/* (ca): the pool mounted without each dataset whose tree failed its check;
+ * the operator hears which, since every op on them now refuses. */
+static void say_damaged_datasets(const stm_stratumd_opts *opts, stm_fs *fs)
+{
+    size_t n = stm_fs_damaged_count(fs);
+    if (n == 0) return;
+    fprintf(stderr, "stratumd: %s: %zu dataset(s) failed their integrity check and are "
+                    "refused; the rest of the pool is served\n", opts->fs_path, n);
+    damaged_list l = { NULL, 0, 0 };
+    if (stm_fs_dataset_iter(fs, collect_entry, &l) == STM_OK) {
+        for (size_t i = 0; i < l.n; i++) {
+            if (!stm_fs_dataset_damaged(fs, l.e[i].id)) continue;
+            fprintf(stderr, "stratumd:   dataset %llu (%.*s) is damaged\n",
+                    (unsigned long long)l.e[i].id,
+                    (int)l.e[i].name_len, (const char *)l.e[i].name);
+        }
+    }
+    free(l.e);
+}
+
 /* A mount that stops rather than roll back past a commit it cannot read, or
  * past a newer build's, or that finds only an older build's pool, or a
  * device smaller than the pool recorded, or an uberblock whose recorded
@@ -1923,6 +1962,7 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
         }
         return rc;
     }
+    say_damaged_datasets(opts, fs);
 
     int      backlog = opts->backlog > 0 ? opts->backlog
                                           : STM_STRATUMD_DEFAULT_BACKLOG;

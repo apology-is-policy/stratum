@@ -81,7 +81,11 @@ sweep that replaces what `stm_extent_index_load_at` used to do as a
 single tree scan: it walks every PRESENT dataset's engine over its
 EXTENT subspace via `ex_global_walk_locked`, raises current_txg =
 max(write_gen) and validates NoOverlapWithinIno +
-SharedReplicasAreCohabit + per-record invariants).
+SharedReplicasAreCohabit + per-record invariants). A dataset whose own
+walk fails with damage is marked DAMAGED and the sweep goes on without
+its records; the pool mounts without the dataset (OPEN-BUGS (ca),
+12-dataset "Damaged datasets"). Every later walk leaves a damaged
+dataset out.
 
 **UB field retirement**: `ub_extent_root` / `ub_extent_root_gen` /
 `ub_extent_root_csum` stamped ZERO at v30. The `extent_csum` slot in

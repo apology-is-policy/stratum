@@ -15407,15 +15407,6 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
     /* What follows joins the second commit, admitted here: refused, the
      * rollback stops as the refusals below do, at the first commit. */
     s = fs_admit_rollback(fs, dataset_id, restored_res);
-#ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (s == STM_OK) {
-        pthread_mutex_lock(&fs->admit_mu);
-        fs->check_rb_armed = true;
-        fs->check_rb_ds    = dataset_id;
-        fs->check_rb_res   = restored_res;
-        pthread_mutex_unlock(&fs->admit_mu);
-    }
-#endif
     if (s != STM_OK) {
         free(view_data.v);
         free(newer_ids);
@@ -15474,7 +15465,8 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
                                             entry.root_csum);
     if (s != STM_OK) {
         /* set_engine_root fails here only with STM_ENOENT (the dataset
-         * is not PRESENT) — and it refuses as a clean no-op (it bails
+         * is not PRESENT) or STM_ECORRUPT (DAMAGED, which the entry
+         * refused first) — and it refuses as a clean no-op (it bails
          * before mutating the slot). No wedge: the tree is as committed. */
         free(view_data.v);
         free(newer_ids);
@@ -15482,6 +15474,16 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         stm_rwlock_unlock(&fs->global);
         return s;
     }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    /* Armed once the restored tree is live: a refusal before the swap
+     * leaves the old tree, which the next epoch reads at its own price;
+     * a failure after it wedges, and no epoch follows. */
+    pthread_mutex_lock(&fs->admit_mu);
+    fs->check_rb_armed = true;
+    fs->check_rb_ds    = dataset_id;
+    fs->check_rb_res   = restored_res;
+    pthread_mutex_unlock(&fs->admit_mu);
+#endif
 
     /* The root swap just discarded the tree the cached inode-alloc seed
      * was derived from — drop it so the next alloc re-seeds from the
