@@ -1860,6 +1860,57 @@ STM_TEST(corvus_locked_home_refuses_every_file_op) {
     seal_pool_close(&sp);
 }
 
+/* A locked home destroys (vote 185): its tree is under the pool's key, so
+ * the destroy walks it and lets go of every block with no user key, and
+ * deletes the keys, the corvus-wrapped one with them. Its files then
+ * answer STM_ENOENT, not STM_ELOCKED; the sibling serves; a remount finds
+ * the pool whole. */
+STM_TEST(corvus_destroy_of_a_locked_home_takes_its_blocks_and_keys) {
+    seal_pool sp;
+    if (!seal_pool_open(&sp, "sealdestroy")) return;
+    stm_fs_file_handle hs;
+    STM_ASSERT_OK(stm_fs_name_to_handle(sp.fs, sp.sib.ds, 1,
+                                        (const uint8_t *)"small", 5, &hs));
+    if (!seal_pool_remount(&sp)) { seal_pool_close(&sp); return; }
+    STM_ASSERT(stm_fs_dataset_locked(sp.fs, sp.home.ds));
+
+    stm_fs_destroy_report rep;
+    STM_ASSERT_OK(stm_fs_destroy_dataset(sp.fs, sp.home.ds, &rep));
+    STM_ASSERT(rep.nodes_freed >= 1u);
+    STM_ASSERT(rep.blocks_dropped >= 2u);         /* "fresh" and "big" */
+    STM_ASSERT_EQ(rep.drops_failed, 0u);
+    STM_ASSERT_EQ(rep.unreadable_nodes, 0u);
+    STM_ASSERT_EQ(rep.undecodable_records, 0u);
+    STM_ASSERT(rep.keys_purged >= 1u);
+    STM_ASSERT(!stm_fs_dataset_locked(sp.fs, sp.home.ds));
+    stm_dataset_entry e;
+    STM_ASSERT_ERR(stm_fs_dataset_lookup(sp.fs, sp.home.ds, &e), STM_ENOENT);
+    struct stm_inode_value iv;
+    uint8_t buf[64];
+    size_t got = 0;
+    STM_ASSERT_ERR(stm_fs_stat(sp.fs, sp.home.ds, sp.home.big, &iv), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_read(sp.fs, sp.home.ds, sp.home.big, 0, buf, sizeof buf,
+                               &got), STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_write(sp.fs, sp.home.ds, sp.home.big, 0, "x", 1),
+                   STM_ENOENT);
+    STM_ASSERT_ERR(stm_fs_install_dek(sp.fs, sp.home.ds, &sp.cc), STM_ENOENT);
+    seal_ops(sp.fs, &sp.sib, &hs, false);
+    STM_ASSERT_OK(stm_fs_commit(sp.fs));
+
+    if (!seal_pool_remount(&sp)) { seal_pool_close(&sp); return; }
+    STM_ASSERT_ERR(stm_fs_dataset_lookup(sp.fs, sp.home.ds, &e), STM_ENOENT);
+    STM_ASSERT(!stm_fs_dataset_locked(sp.fs, sp.home.ds));
+    STM_ASSERT_EQ(stm_fs_reconcile_status(sp.fs), STM_OK);
+    uint64_t found = 0;
+    STM_ASSERT_OK(stm_fs_stat(sp.fs, sp.sib.ds, sp.sib.big, &iv));
+    STM_ASSERT_OK(stm_fs_lookup(sp.fs, sp.sib.ds, 1, (const uint8_t *)"lnk", 3,
+                                &found));
+    STM_ASSERT_EQ(found, sp.sib.lnk);
+    STM_ASSERT_OK(stm_fs_write(sp.fs, sp.sib.ds, sp.sib.big, 0, "y", 1));
+    STM_ASSERT_OK(stm_fs_commit(sp.fs));
+    seal_pool_close(&sp);
+}
+
 /* A write that passed the check just before its user's logout, and buffers
  * after it, would leave a range only that user's key can drain: every
  * commit of every dataset would then fail. The insert refuses it. */

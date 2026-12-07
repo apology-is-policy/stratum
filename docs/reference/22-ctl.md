@@ -26,7 +26,7 @@ Spec: `specs/ctl_conn.tla`.
 
 ## Kind table
 
-29 kinds (KIND_MAX = 29) covering the v2.0 surface:
+36 kinds (KIND_MAX = 36) covering the v2.0 surface:
 
 ```
 KIND_ROOT                      /                                         dir
@@ -53,6 +53,8 @@ KIND_DATASET_HOLD_SNAPSHOT     /datasets/<id>/hold-snapshot      0200    admin-w
 KIND_DATASET_RELEASE_SNAPSHOT  /datasets/<id>/release-snapshot   0200    admin-write
 KIND_DATASET_MARK_SNAPSHOT_COMPROMISED   /datasets/<id>/mark-snapshot-compromised   0200  admin-write (TLY-A5)
 KIND_DATASET_UNMARK_SNAPSHOT_COMPROMISED /datasets/<id>/unmark-snapshot-compromised 0200  admin-write (TLY-A5)
+KIND_DATASET_ROLLBACK_SNAPSHOT /datasets/<id>/rollback-snapshot  0200    admin-write (TLY-A5-impl-2)
+KIND_DATASET_DESTROY           /datasets/<id>/destroy            0200    admin-write (OPEN-BUGS (cl))
 KIND_DATASET_INSTALL_DEK       /datasets/<id>/install-dek        0200    SYSTEM-write (TLY-A5b)
 KIND_DATASET_EVICT_DEK         /datasets/<id>/evict-dek          0200    SYSTEM-write (TLY-A5b)
 KIND_DATASETS_PROVISION_DEK    /datasets/provision-dek           0200    SYSTEM-write (TLY-A5b #826c; datasets-LEVEL)
@@ -327,7 +329,8 @@ Live writable kinds:
 | `KIND_DATASET_RELEASE_SNAPSHOT` | `<snap_id>` | stm_fs_release_snapshot |
 | `KIND_DATASET_MARK_SNAPSHOT_COMPROMISED` | `<snap_id>` | stm_fs_mark_snapshot_compromised (TLY-A5; commits synchronously; admits the corvus principal — see above) |
 | `KIND_DATASET_UNMARK_SNAPSHOT_COMPROMISED` | `force <snap_id>` | stm_fs_unmark_snapshot_compromised (TLY-A5; `force` token required per Q15) |
-| `KIND_DATASET_ROLLBACK_SNAPSHOT` | `<snap_id>` or `force <snap_id>` | stm_fs_rollback_snapshot (TLY-A5-impl-2; strict-admin). The consultation gate refuses a `STM_SNAP_FLAG_ROLLBACK_COMPROMISED` snap with `STM_ECOMPROMISED` unless `force` is given (`snapshot.tla::RollbackBlockedIffCompromised`). The rollback *mechanism* is a Phase 9.7 stub → `STM_ENOTSUPPORTED` on a non-compromised / forced path. |
+| `KIND_DATASET_ROLLBACK_SNAPSHOT` | `<snap_id>` or `force <snap_id>` | stm_fs_rollback_snapshot (TLY-A5-impl-2; strict-admin). The consultation gate refuses a `STM_SNAP_FLAG_ROLLBACK_COMPROMISED` snap with `STM_ECOMPROMISED` unless `force` is given (`snapshot.tla::RollbackBlockedIffCompromised`). |
+| `KIND_DATASET_DESTROY` | the dataset's own id (decimal), as confirmation | stm_fs_destroy_dataset (strict-admin; 12-dataset "Dataset destroy"). Any other body destroys nothing and answers `STM_EINVAL`, logged. The event carries the report: `nodes-freed`, `blocks-dropped`, `cold-dropped`, `drops-failed`, `keys-purged`, `unreadable-nodes`, `unreadable-record-nodes`, `undecodable-records`, `view-unread`. |
 | `KIND_DATASET_INSTALL_DEK` | 33-byte corvus session token (binary) | stm_fs_install_dek (TLY-A5b; SYSTEM-only; F7 connection-binding — see above) |
 | `KIND_DATASET_EVICT_DEK` | any non-empty trigger (ignored) | stm_fs_evict_dek (TLY-A5b; SYSTEM-only; releases owning-conn lease; final lease alone evicts) |
 | `KIND_DATASETS_PROVISION_DEK` | `owner_uid,owner_gid,name,corvus_path,token` (binary) | stm_fs_provision_corvus_dataset (TLY-A5b #826c; SYSTEM-only; datasets-LEVEL; creates the user's encrypted home 0700; idempotent EEXIST->OK; no conn-binding) |

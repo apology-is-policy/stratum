@@ -104,6 +104,27 @@ rollback chains stm_snapshot_release + stm_dataset_destroy (both
 infallible by construction on a freshly-created leaf + a hold-we-
 own).
 
+Before anything is minted the clone walks its snapshot's whole tree
+(`stm_dataset_index_verify_engine_at`) and decodes every extent record
+in it (`stm_extent_index_collect_engine_data_paddrs_at`): nothing checks
+a snapshot's tree at mount, and the clone would make a node that does not
+read, or a record that does not decode, live. With both, a snapshot of a
+DAMAGED dataset clones as any other does (vote 182: recover from the last
+good snapshot, as ZFS clones one).
+
+A clone's tree holds its origin's records until it rewrites them, and an
+inode record carries the id of the dataset that wrote it
+(`si_dataset_id`). The slot keeps the clone's origin dataset in RAM
+(`stm_dataset_index_set_origin_dataset` / `_origin_dataset`, `_pinned`
+for a caller inside an EBR pin): `stm_fs_create_clone` sets it, and sync
+open resolves it for every clone from its origin snapshot (the snapshot
+lookups run with the dataset index's lock dropped: the snapshot index
+orders before it). The inode index accepts a record carrying either id
+and hands the copy back restamped with the clone's, so a set writes the
+clone's own (OPEN-BUGS (cr): before, every inherited inode of every
+clone answered `STM_ECORRUPT`). A clone whose origin snapshot does not
+resolve at open keeps 0, and its inherited inodes refuse, it alone.
+
 `stm_fs_promote_clone` is a v1.0 stub returning STM_ENOTSUPPORTED;
 the full mechanism (ARCH §8.6.2 snap-chain reshuffling) needs per-
 block-birth deadlist tracking deferred to v1.x.
@@ -363,8 +384,8 @@ nothing of it to commit. Then:
   it `STM_ECORRUPT` without opening, so no path reads or writes its live
   tree through its slot (snapshot paths open their own throwaway engines
   on the nodes it shares: a send at a snapshot, the `_at` reads; a clone
-  walks its snapshot's whole tree first and refuses one that does not
-  read);
+  walks its snapshot's whole tree and decodes its records first, and
+  refuses one that does not read);
 - every extent-index walk (`ex_global_walk_locked`: `lookup_by_paddr`
   for scrub, count, verify, and the TESTING build's write-time
   paddr-freshness and cohabit oracle) leaves it out. Nothing is lost
@@ -391,14 +412,13 @@ nothing of it to commit. Then:
   delete or rollback lets go of for a later good mount (snapshot.h
   `boot_lists_unverified`) stay allocated: metadata leaks for as long as
   the dataset stays damaged;
-- `stm_dataset_destroy` and `stm_dataset_index_set_engine_root` refuse
-  it `STM_ECORRUPT`: its tree cannot be walked to free, so its space
-  stays allocated. No op destroys a dataset yet: `stm_dataset_destroy`
-  is the index's own, used only by create-dataset and clone to undo a
-  dataset they have just made empty (OPEN-BUGS (cl)). Votes 178-180 make
-  a dataset destroy the next chunk: it refuses the root, a dataset with
-  children or snapshots, frees what reads of a damaged tree and leaves
-  the rest allocated, and ends the leak above.
+- `stm_dataset_index_set_engine_root` refuses it `STM_ECORRUPT`. The way
+  out is a destroy (below): it frees what reads of the damaged tree,
+  and once no tree that fails is left the next mount's pass completes
+  and sweeps the rest. `stm_dataset_destroy` sets the entry's gone flag
+  (`damaged_gone`, an atomic beside the sealed arrays), so the damaged
+  queries pass over a dataset that is gone and its ops answer
+  `STM_ENOENT`.
 
 Damage that appears after the mount, in a tree the mount read whole,
 marks nothing (the set is sealed): each op that reads the bad node
@@ -419,6 +439,57 @@ reads no debt for it (the engine get refuses, so its entry carries the
 error and claims on it refuse). A read-only mount runs no reconcile, so
 damage outside the extent key range stays unmarked there; its ops meet
 it one by one.
+
+### Dataset destroy (OPEN-BUGS (cj)+(cl), votes 178-180, 184, 185)
+
+```c
+stm_status stm_fs_destroy_dataset(fs, dataset_id, stm_fs_destroy_report *out);
+```
+
+Under `fs->global` EX, as a rollback:
+
+1. Refusals, before anything moves: the root or id 0 (`STM_EINVAL`), a
+   dataset that is not PRESENT (`STM_ENOENT`), one with PRESENT
+   children, clones under it included, or with a snapshot
+   (`STM_EBUSY`: its snapshots go first, vote 180). A clone whose origin
+   snapshot holds no hold answers `STM_ECORRUPT`. A DAMAGED dataset is
+   not refused (vote 178), nor a LOCKED one (vote 185: its tree is under
+   the pool's metadata key and a block needs no key to free).
+2. `fs_flush_all_locked` and a commit, so the tree on disk holds every
+   record (closing an engine drops what it holds uncommitted); a failed
+   commit wedges.
+3. Every read before the first change. The nodes: a salvage walk
+   (`stm_dataset_index_collect_engine_paddrs_salvage_at`) passes over a
+   node that does not read with a damage status, keeping its own paddr
+   (its parent named it) and leaving what is under it to a later
+   mount's sweep; any other error refuses. A clone's own nodes are its
+   tree's minus its origin snapshot's whole walk; if that walk fails no
+   node is freed (`view_unread`). The records: a salvage scan of the
+   extent range (`stm_extent_index_collect_engine_records_salvage_at`)
+   hands on, for a child it cannot read, the messages its ancestors
+   buffer for that child's keys (newest for their keys; a DELETE hides),
+   and counts a record that does not decode.
+4. The changes, pending at one gen: each HOT replica and COLD record
+   dropped while the entry still names the clone's origin
+   (`stm_sync_drop_dataset_records`: a clone's record inside its
+   origin's view holds no count; best-effort, a failed drop is counted
+   and leaks, vote 184), each node `stm_bootstrap_free`d, every key of
+   the dataset purged with its DEK (`stm_sync_purge_dataset_keys`,
+   corvus-wrapped ones too), a clone's hold released, the inode index's
+   per-dataset state forgotten, and the entry made absent
+   (`stm_dataset_destroy`).
+5. One commit makes it all durable together; a failure past the first
+   change wedges, crash-equivalent: a remount finds the dataset as step
+   2 left it.
+
+`stm_fs_destroy_report` counts what went (nodes, HOT drops, COLD
+drops, failed drops, keys) and what could not be read (unreadable
+nodes in each walk, undecodable records, `view_unread`): blocks only
+an unreadable node named stay allocated, reported and not tracked
+(vote 184). A destroyed dataset's open files answer `STM_ENOENT` on
+every op: each resolves the engine, which the absent slot refuses. The
+ctl file `datasets/<id>/destroy` (21-stratumd) is the operator's way
+in.
 
 ## On-disk encoding (v22)
 
@@ -577,7 +648,11 @@ runtime).
   (typically a single fs-writer thread).
 - **Promote MVP semantics**: clone.tla::Promote MVP just clears
   `origin_snap_id`. Full snap-chain reshuffling per ARCH §8.6.2 is
-  deferred (per clone.tla "OUT OF SCOPE" note).
+  deferred (per clone.tla "OUT OF SCOPE" note). `stm_dataset_promote`
+  has no fs caller (`stm_fs_promote_clone` refuses), and is unsound as
+  it stands: the promoted tree still shares its origin snapshot's nodes
+  and blocks, which that snapshot's delete would free, and its origin
+  dataset would no longer resolve at open (OPEN-BUGS (cs)).
 - **No cross-module CloneOriginPresent at load**: a corrupt UB
   could refer to a snapshot id that doesn't exist in the snapshot
   index. The dataset module's load_at validates structural
