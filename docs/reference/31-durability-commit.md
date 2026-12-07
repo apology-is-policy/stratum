@@ -571,12 +571,15 @@ measured data), not part of the FLUSH-correctness fix.
   STM_ENOSPC, not wedged, no hang). `tests/bench_create_many.c` CHURN — the
   extent-unlink collapse (47,000 → 15 µs/file host, gen_delta 888 → 0).
 - `tests/bench_commit.c` (Area G) — the commit-throughput probe (31.7).
-- Metadata admission (§31.2.3): `tests/test_fs_write_path.c` (the
-  buffered appends at the wall, the migrate gate's one-run and
-  refused-then-whole cases, a dataset nothing wrote, a dataset whose debt
-  does not read and its delete kept in the reserve, one nobody writes
-  keeping an older pool's messages, trees at rest costing no drain, empty
-  datasets costing no node), `tests/test_fs_windows.c` (the churn at the
+- Metadata admission (§31.2.3): `tests/test_fs_admission.c` (a dataset
+  nothing wrote, a dataset whose debt does not read and its delete kept in
+  the reserve, one nobody writes keeping an older pool's messages, trees
+  at rest costing no drain, empty datasets costing no node, a rollback
+  keeping the reserve for the tree it restores, each growing op flooring
+  its commit, the buffered claims), `tests/test_fs_admission_wall.c` (a
+  full area cut down, deletes under a snapshot, the buffered appends at
+  the wall), `tests/test_fs_write_path.c` (the migrate gate's one-run and
+  refused-then-whole cases), `tests/test_fs_windows.c` (the churn at the
   area's wall beside a deleted snapshot and a wait-free reader),
   `tests/test_fs_snapshot_lists.c`, `tests/test_corvus_mount.c` (direct
   segments over a big cold record: whole, failing part way, from inside),

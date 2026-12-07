@@ -95,6 +95,8 @@ stm_add_test(test_fs_frag    test_fs_frag.c   test_fs_common.c)
 stm_add_test(test_fs_windows test_fs_windows.c test_fs_common.c)
 stm_add_test(test_fs_identity test_fs_identity.c test_fs_common.c)
 stm_add_test(test_fs_write_path test_fs_write_path.c test_fs_common.c)
+stm_add_test(test_fs_admission test_fs_admission.c test_fs_common.c)
+stm_add_test(test_fs_admission_wall test_fs_admission_wall.c test_fs_common.c)
 stm_add_test(test_fs_snapshot_capacity test_fs_snapshot_capacity.c test_fs_common.c)
 stm_add_test(test_fs_snapshot_lists test_fs_snapshot_lists.c test_fs_common.c)
 stm_add_test(test_sdarray    test_sdarray.c)
@@ -285,14 +287,21 @@ set_tests_properties(test_crash_inject PROPERTIES TIMEOUT 300)
 
 # The fs suites format, mount and unmount per test. They are split by area
 # so each binary stays well inside its budget under the sanitizers;
-# measured in a Debug build, serial ctest: test_fs (234 tests) 39 s,
-# test_fs_phase8 (247) 59 s, test_fs_write_path (33) 22 s,
-# test_fs_identity (39) 10 s, test_fs_windows (5) 3 s.
+# measured in a Debug build, serial ctest (2026-12-03): test_fs (294 tests)
+# 36 s, test_fs_phase8 (260) 50 s, test_fs_identity (40) 7 s. The write
+# path and admission binaries, Debug then macOS ASan, each run alone
+# (2026-12-07): test_fs_write_path (39) 20 s / 30 s, test_fs_admission (13)
+# 4 s / 13 s, test_fs_admission_wall (4) 53 s / 91 s. test_fs_admission_wall
+# fills a 4 MiB metadata area to the wall with directories of files, a
+# commit per directory and nearly one per op at the wall, four times; a
+# thermally throttled host has run such fills 2.5 times slower.
 set_tests_properties(test_fs            PROPERTIES TIMEOUT 180)
 set_tests_properties(test_fs_snapshot_capacity PROPERTIES TIMEOUT 300)
 set_tests_properties(test_fs_snapshot_lists PROPERTIES TIMEOUT 300)
 set_tests_properties(test_fs_phase8     PROPERTIES TIMEOUT 180)
 set_tests_properties(test_fs_write_path PROPERTIES TIMEOUT 180)
+set_tests_properties(test_fs_admission PROPERTIES TIMEOUT 180)
+set_tests_properties(test_fs_admission_wall PROPERTIES TIMEOUT 300)
 set_tests_properties(test_fs_identity   PROPERTIES TIMEOUT 180)
 # One of its tests waits out real commit windows. Under a thread sanitizer in CI
 # the suite has taken 133 s to 172 s and been cut off at 180 s, and a test that is
