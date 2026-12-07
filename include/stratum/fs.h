@@ -2151,7 +2151,9 @@ bool stm_fs_dataset_locked(stm_fs *fs, uint64_t dataset_id);
  * STM_ELOCKED (the damaged answer comes first), and so do the dataset ops
  * that read or write its tree: stm_fs_create_snapshot,
  * stm_fs_rollback_snapshot, stm_fs_init_dataset_root, stm_fs_unlink_anon,
- * the migrate and promote ops and their policy steps; it cannot be
+ * the migrate and promote ops and their policy steps, and
+ * stm_fs_create_clone of any of its snapshots (they share its nodes and a
+ * clone's tree is never checked); it cannot be
  * destroyed (its tree cannot be walked to free, so its space stays
  * allocated). What needs nothing inside it still works: lookup by name,
  * the properties, a child dataset, the snapshot list and flags, the key

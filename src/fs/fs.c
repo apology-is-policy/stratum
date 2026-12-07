@@ -13303,6 +13303,14 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
         if (janus) stm_janus_client_disconnect(janus);
         return s;
     }
+    /* A snapshot of a DAMAGED dataset shares its nodes with the tree that
+     * failed at mount, and a clone of it is never checked (OPEN-BUGS (ca)). */
+    if (stm_sync_dataset_damaged(fs->sync, origin.dataset_id)) {
+        stm_rwlock_unlock(&fs->global);
+        stm_hybrid_keys_wipe(&wk);
+        if (janus) stm_janus_client_disconnect(janus);
+        return STM_ECORRUPT;
+    }
 
     /* The clone's own writes go under the key provisioned below, which
      * the pool's wk or janus wraps. An origin whose key its user seals

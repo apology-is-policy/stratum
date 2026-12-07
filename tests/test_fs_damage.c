@@ -137,7 +137,7 @@ static bool dmg_reads(stm_fs *fs, uint64_t ds, uint64_t ino,
 
 /* One op of the battery: its name and what it answered. */
 typedef struct { const char *op; stm_status rc; } dmg_rc;
-enum { DMG_OPS = 21 };
+enum { DMG_OPS = 22 };
 
 /* Every kind of op on dataset b, in an order in which each succeeds on a
  * whole b; init_dataset_root on a rooted dataset answers STM_EEXIST. */
@@ -187,6 +187,7 @@ static void dmg_battery(stm_fs *fs, const dmg_pool_ids *id, dmg_rc out[DMG_OPS])
     DMG_OP("snapshot", stm_fs_create_snapshot(fs, b, "s2", 2, &cur));
     DMG_OP("init-root", stm_fs_init_dataset_root(fs, b, 0755u, 0, 0, &ino));
     DMG_OP("rollback", stm_fs_rollback_snapshot(fs, b, id->snap, true));
+    DMG_OP("clone", stm_fs_create_clone(fs, 1, "c", id->snap, &ino));
     /* Refused, each answers before it commits anything. */
     if (stm_fs_dataset_damaged(fs, b))
         STM_ASSERT_EQ(stm_sync_current_gen(s), gen);
