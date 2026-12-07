@@ -437,6 +437,13 @@ struct stm_fs {
     bool              check_res_armed;
     uint64_t          check_res_n, check_res_g;
     uint64_t          check_res_units;  /* the store units that reserve held */
+    /* The last epoch's whole deletes' reserve fit what it had available:
+     * every commit since must keep it so (INV-2). */
+    bool              check_inv2_held;
+    /* A rollback's priced delete for dataset check_rb_ds, which the next
+     * epoch's read of the restored tree must equal. */
+    bool              check_rb_armed;
+    uint64_t          check_rb_ds, check_rb_res;
     /* fs_testing.h's knobs; they die with the fs, so a test that fails
      * while one is armed cannot leave it to the next. */
     stm_status free_fail_next;
@@ -777,6 +784,22 @@ static stm_btree_engine_claim fs_admit_eng_eff(const stm_fs *fs,
     return c;
 }
 
+/* A minimal delete's nodes in a tree of debt `snap` after a commit of
+ * claims `c`. A tree no op of the epoch writes commits nothing (an idle
+ * engine), so messages an older pool left at rest are still there after:
+ * the delete then pays their drain too. */
+static uint64_t fs_delete_price(const stm_btree_engine_debt *snap,
+                                const stm_btree_engine_claim *c)
+{
+    stm_btree_engine_claim mn;
+    stm_btree_engine_debt after;
+    fs_delete_min_claim(&mn);
+    stm_btree_engine_debt_after(snap, c, &after);
+    uint64_t res = stm_btree_engine_commit_bound(&after, &mn);
+    uint64_t kept = stm_btree_engine_commit_bound(snap, &mn);
+    return kept > res ? kept : res;
+}
+
 /* An entry whose debt did not read admits nothing, so no op writes its
  * tree and its engine commits idle: no node read, none written. So does
  * a tree nothing wrote since its last commit and no op of the epoch
@@ -790,20 +813,12 @@ static void fs_admit_eng_refresh(const stm_fs *fs, fs_admit_eng *e)
         e->bound = 0;           /* res: what fs_admit_reset carried */
         return;
     }
-    stm_btree_engine_claim mn, c = fs_admit_eng_eff(fs, e);
-    stm_btree_engine_debt after;
-    fs_delete_min_claim(&mn);
+    stm_btree_engine_claim c = fs_admit_eng_eff(fs, e);
     e->bound = stm_btree_engine_commit_bound(&e->snap, &c);
     if (c.puts == 0 && c.dels == 0 && c.spill == 0 && e->snap.n_put == 0 &&
         e->snap.n_del == 0 && e->snap.spill == 0)
         e->bound = 0;
-    stm_btree_engine_debt_after(&e->snap, &c, &after);
-    e->res = stm_btree_engine_commit_bound(&after, &mn);
-    /* A tree no op of the epoch writes commits nothing (an idle engine),
-     * so messages an older pool left at rest are still there after: the
-     * delete then pays their drain too. */
-    uint64_t kept = stm_btree_engine_commit_bound(&e->snap, &mn);
-    if (kept > e->res) e->res = kept;
+    e->res = fs_delete_price(&e->snap, &c);
 }
 
 static uint64_t fs_admit_units(const stm_fs *fs,
@@ -2855,13 +2870,33 @@ static void fs_admit_reset(stm_fs *fs)
 
     pthread_mutex_lock(&fs->admit_mu);
     uint64_t engines = 0;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    bool first_read = false;
+#endif
     for (size_t i = 0; s == STM_OK && i < n; i++) {
         fs_admit_eng_refresh(fs, &tab[i]);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        if (tab[i].err == STM_OK) {
+            const fs_admit_eng *old = fs_admit_find(fs, tab[i].ds);
+            if (old && old->err != STM_OK && old->res == 0u)
+                first_read = true;
+            if (fs->check_rb_armed && tab[i].ds == fs->check_rb_ds &&
+                tab[i].res != fs->check_rb_res) {
+                fprintf(stderr, "STRATUM-FS TESTING: a rollback priced "
+                        "dataset %llu's delete at %llu nodes, its restored "
+                        "tree reads %llu\n",
+                        (unsigned long long)tab[i].ds,
+                        (unsigned long long)fs->check_rb_res,
+                        (unsigned long long)tab[i].res);
+                abort();
+            }
+        }
+#endif
         /* A dataset whose debt did not read commits idle, so its tree is
          * the one the last epoch's entry priced a delete in (a rollback
-         * that replaced it since leaves that price stale). One no epoch
-         * read since mount keeps no delete until one does; its ops are
-         * refused meanwhile. */
+         * prices the tree it makes live there before its commit,
+         * fs_admit_rollback). One no epoch read since mount keeps no
+         * delete until one does; its ops are refused meanwhile. */
         if (tab[i].err != STM_OK) {
             const fs_admit_eng *old = fs_admit_find(fs, tab[i].ds);
             if (old) tab[i].res = old->res;
@@ -2906,6 +2941,32 @@ static void fs_admit_reset(stm_fs *fs)
                     (unsigned long long)fs->check_res_units);
             abort();
         }
+    }
+    fs->check_rb_armed = false;
+    /* INV-2 as this epoch prices it, kept by every commit once it held: a
+     * tree a commit made live (a rollback's) prices its delete afresh. A
+     * pool mounted short of it (an older pool's state, not one admitted
+     * ops reached) is held to it from the first epoch that has it, and so
+     * is the epoch a dataset no epoch read since mount first reads in (it
+     * kept no delete until then, 31.2.3). */
+    if (s == STM_OK && first_read) {
+        fs->check_inv2_held = false;
+    } else if (s == STM_OK) {
+        uint64_t rn = 0, rg = 0;
+        fs_admit_reserve(fs, &fs->admit_growth, fs->admit_engines, false,
+                         &rn, &rg, NULL);
+        bool fits = rn <= avail_n && rg <= avail_g;
+        if (fs->check_inv2_held && !fits) {
+            fprintf(stderr, "STRATUM-FS TESTING: after a commit a minimal "
+                    "delete needs %llu nodes / %llu groups, past the "
+                    "%llu / %llu available\n", (unsigned long long)rn,
+                    (unsigned long long)rg, (unsigned long long)avail_n,
+                    (unsigned long long)avail_g);
+            abort();
+        }
+        fs->check_inv2_held = fits;
+    } else {
+        fs->check_inv2_held = false;
     }
 #endif
     pthread_mutex_unlock(&fs->admit_mu);
@@ -3130,6 +3191,58 @@ static stm_status fs_admit(stm_fs *fs)
     if (s != STM_OK) return s;
     fs_claim_remeasure(fs);
     return fs_admit_try(fs);
+}
+
+/* Admit the op's claim with dataset ds's minimal delete priced at no
+ * less than `res`; a refusal puts the price back, so the pressure commit
+ * keeps only the reserve its own epoch admitted. Caller holds fs->global
+ * and no span. */
+static stm_status fs_admit_priced_try(stm_fs *fs, uint64_t ds, uint64_t res)
+{
+    fs_op_claim *oc = fs_claim_mine(fs);
+    pthread_mutex_lock(&fs->admit_mu);
+    fs_admit_eng *e = NULL;
+    stm_status s = fs->admit_err;
+    if (s == STM_OK) s = fs_admit_entry(fs, ds, &e);
+    if (s == STM_OK) {
+        uint64_t keep = e->res;
+        if (res > keep) e->res = res;
+        s = fs_admit_try_locked(fs, oc);
+        if (s != STM_OK) {
+            e = fs_admit_find(fs, ds);
+            if (e) e->res = keep;
+        }
+    }
+    pthread_mutex_unlock(&fs->admit_mu);
+    return s;
+}
+
+/* A rollback's second commit writes no engine node (nothing writes a
+ * tree between its two commits, so every engine commits idle) and every
+ * store at most the
+ * size it is (the swap rewrites a dataset entry in place; the reclaim,
+ * the detach and the dead lists' clear only free, dereference and drop),
+ * so it claims nothing. It keeps the deletes' reserve, with the rolled
+ * back dataset's minimal delete priced on the tree the swap makes live,
+ * `res`: the next epoch reads that tree's debt and keeps its delete, and
+ * this commit has to leave room for it. Refused, commit once and ask
+ * again, as fs_admit. Caller holds fs->global EX and no span. */
+static stm_status fs_admit_rollback(stm_fs *fs, uint64_t ds, uint64_t res)
+{
+    fs_mark_growing(fs);
+    stm_status s;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs->refuse_admits != 0u) {
+        fs->refuse_admits--;
+        s = STM_ENOSPC;
+    } else
+#endif
+    s = fs_admit_priced_try(fs, ds, res);
+    if (s != STM_ENOSPC) return s;
+    s = fs_pressure_commit_locked(fs);
+    if (s != STM_OK) return s;
+    fs_claim_remeasure(fs);
+    return fs_admit_priced_try(fs, ds, res);
 }
 
 /* Let the epoch's free runs grow by one, as fs_admit_split_locked.
@@ -6340,6 +6453,36 @@ uint64_t stm_fs_deletes_reserve_nodes_for_test(stm_fs *fs)
     uint64_t n = fs_admit_reserve_engines(fs);
     pthread_mutex_unlock(&fs->admit_mu);
     return n;
+}
+
+uint64_t stm_fs_dataset_delete_nodes_for_test(stm_fs *fs, uint64_t ds)
+{
+    if (!fs) return 0;
+    pthread_mutex_lock(&fs->admit_mu);
+    const fs_admit_eng *e = fs_admit_find(fs, ds);
+    uint64_t n = e ? e->res : UINT64_MAX;
+    pthread_mutex_unlock(&fs->admit_mu);
+    return n;
+}
+
+void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve_nodes,
+                                     uint64_t *reserve_groups,
+                                     uint64_t *avail_nodes,
+                                     uint64_t *avail_groups)
+{
+    uint64_t rn = 0, rg = 0, an = 0, ag = 0;
+    if (fs) {
+        pthread_mutex_lock(&fs->admit_mu);
+        fs_admit_reserve(fs, &fs->admit_growth, fs->admit_engines, false,
+                         &rn, &rg, NULL);
+        an = fs->admit_avail_n;
+        ag = fs->admit_avail_g;
+        pthread_mutex_unlock(&fs->admit_mu);
+    }
+    if (reserve_nodes)  *reserve_nodes  = rn;
+    if (reserve_groups) *reserve_groups = rg;
+    if (avail_nodes)    *avail_nodes    = an;
+    if (avail_groups)   *avail_groups   = ag;
 }
 
 void stm_fs_fail_next_inode_free_for_test(stm_fs *fs, stm_status fail)
@@ -15030,7 +15173,9 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * data blocks -- runs BEFORE the destructive dirty-buffer drain. A
      * refused rollback is
      * therefore a true no-op: no buffered write is touched. Only after
-     * validation passes does drain -> commit -> swap -> commit run; a failed
+     * validation passes does drain -> commit -> swap -> commit run; the
+     * one refusal after the first commit, the second commit's admission
+     * (STM_ENOSPC), leaves only what a commit by the caller would; a failed
      * commit is crash-equivalent and wedges (R154 Q2). Validating
      * after the drain would be silent data loss disguised as a clean
      * refusal — the drain pops buffered writes into the engine in-memory
@@ -15140,15 +15285,20 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * impl realisation of dead_list.tla::Rollback's precondition
      * `snap_view_blocks[s] \cap freed = {}` (a snapshot whose tree
      * references reclaimed storage cannot be rolled back to). */
+    stm_btree_engine_debt snap_debt;
     s = stm_dataset_index_verify_engine_at(didx, dataset_id,
                                               entry.tree_root_paddr,
                                               entry.root_gen,
-                                              entry.root_csum);
+                                              entry.root_csum, &snap_debt);
     if (s != STM_OK) {
         free(newer_ids);
         stm_rwlock_unlock(&fs->global);
         return s;
     }
+    /* A delete in the dataset once the swap makes that tree live: what
+     * the next epoch prices it at, from the same debt. */
+    const stm_btree_engine_claim no_claim = { 0 };
+    uint64_t restored_res = fs_delete_price(&snap_debt, &no_claim);
 
     fs_rb_paddr_set view_data = {0};
     stm_extent_index *eidx_view = stm_sync_extent_index(fs->sync);
@@ -15218,6 +15368,26 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
     if (fs->rollback_committed_hook)
         fs->rollback_committed_hook(fs->rollback_committed_hook_arg);
 #endif
+
+    /* What follows joins the second commit, admitted here: refused, the
+     * rollback stops as the refusals below do, at the first commit. */
+    s = fs_admit_rollback(fs, dataset_id, restored_res);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (s == STM_OK) {
+        pthread_mutex_lock(&fs->admit_mu);
+        fs->check_rb_armed = true;
+        fs->check_rb_ds    = dataset_id;
+        fs->check_rb_res   = restored_res;
+        pthread_mutex_unlock(&fs->admit_mu);
+    }
+#endif
+    if (s != STM_OK) {
+        free(view_data.v);
+        free(newer_ids);
+        free(detached);
+        stm_rwlock_unlock(&fs->global);
+        return s;
+    }
 
     /* 9.7-impl-4b: capture the pre-rollback live root triple BEFORE the
      * swap below overwrites the dataset slot -- it is the source tree of

@@ -876,6 +876,10 @@ stm_status stm_dataset_index_set_engine_root(stm_dataset_index *idx,
  * storage/crypt binding and the triple matter; `dataset_id` is used
  * solely as the AEAD `tree_id`.
  *
+ * `out_debt` (may be NULL) receives the tree's engine debt as a dataset
+ * opened at the triple would read it (stm_btree_engine_debt_get; a fresh
+ * engine's for the empty triple), zeroed on any error.
+ *
  * Returns STM_OK if the tree verifies, STM_ECORRUPT on a Merkle
  * mismatch, STM_EBADTAG on an AEAD failure, STM_EINVAL on NULL idx /
  * dataset_id == 0 / storage or crypt ctx unbound, STM_ENOMEM / device
@@ -888,7 +892,8 @@ stm_status stm_dataset_index_verify_engine_at(stm_dataset_index *idx,
                                                  uint64_t dataset_id,
                                                  uint64_t root_paddr,
                                                  uint64_t root_gen,
-                                                 const uint8_t root_csum[32]);
+                                                 const uint8_t root_csum[32],
+                                                 stm_btree_engine_debt *out_debt);
 
 /*
  * 9.7-impl-4b (rollback block reclamation): enumerate every on-disk

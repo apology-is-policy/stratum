@@ -1758,7 +1758,9 @@ stm_status stm_dataset_index_verify_engine_at(stm_dataset_index *idx,
                                                  uint64_t dataset_id,
                                                  uint64_t root_paddr,
                                                  uint64_t root_gen,
-                                                 const uint8_t root_csum[32]) {
+                                                 const uint8_t root_csum[32],
+                                                 stm_btree_engine_debt *out_debt) {
+    if (out_debt) memset(out_debt, 0, sizeof *out_debt);
     if (!idx) return STM_EINVAL;
     if (dataset_id == 0) return STM_EINVAL;
 
@@ -1771,13 +1773,6 @@ stm_status stm_dataset_index_verify_engine_at(stm_dataset_index *idx,
         must_unlock(&idx->lock);
         return STM_EINVAL;
     }
-    /* An all-zero triple is the "empty dataset" sentinel — there is no
-     * on-disk tree, so it verifies trivially. */
-    if (dataset_triple_is_empty(root_paddr, root_gen)) {
-        must_unlock(&idx->lock);
-        return STM_OK;
-    }
-
     /* Throwaway read-only engine. The vt_ctx is a stack-local copy of
      * the index's store-ctx template (boot + bdev), with dataset_id set
      * for the AEAD tree_id and snap_idx NULL — verify never frees a
@@ -1788,15 +1783,27 @@ stm_status stm_dataset_index_verify_engine_at(stm_dataset_index *idx,
     vctx.snap_idx   = NULL;
 
     stm_btree_engine *eng = NULL;
-    stm_status rc = stm_btree_engine_open(&STM_ENGINE_STORE_VT, &vctx,
-                                             &idx->engine_crypt_ctx,
-                                             /*tree_id=*/dataset_id,
-                                             root_paddr, root_gen, root_csum,
-                                             &eng);
-    if (rc == STM_OK) {
-        rc = stm_btree_engine_verify(eng);
-        stm_btree_engine_destroy(eng);
+    stm_status rc;
+    if (dataset_triple_is_empty(root_paddr, root_gen)) {
+        /* The "empty dataset" sentinel: no on-disk tree, so it verifies
+         * trivially; its debt is a fresh engine's, as the dataset opens. */
+        if (!out_debt) {
+            must_unlock(&idx->lock);
+            return STM_OK;
+        }
+        rc = stm_btree_engine_create(&STM_ENGINE_STORE_VT, &vctx,
+                                       &idx->engine_crypt_ctx,
+                                       /*tree_id=*/dataset_id, &eng);
+    } else {
+        rc = stm_btree_engine_open(&STM_ENGINE_STORE_VT, &vctx,
+                                     &idx->engine_crypt_ctx,
+                                     /*tree_id=*/dataset_id,
+                                     root_paddr, root_gen, root_csum, &eng);
+        if (rc == STM_OK) rc = stm_btree_engine_verify(eng);
     }
+    if (rc == STM_OK && out_debt) rc = stm_btree_engine_debt_get(eng, out_debt);
+    if (rc != STM_OK && out_debt) memset(out_debt, 0, sizeof *out_debt);
+    if (eng) stm_btree_engine_destroy(eng);
 
     must_unlock(&idx->lock);
     return rc;

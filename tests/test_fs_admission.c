@@ -1,0 +1,859 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * fs tests of metadata admission (31.2.3): datasets and trees no op
+ * writes cost no room, each op that grows the metadata floors its commit,
+ * a snapshot rollback keeps the deletes' reserve for the tree it restores,
+ * dataset creates stop at the key schema, and buffered writes claim what
+ * their drain rewrites. Pools are filled to the wall with 64 KiB xattrs,
+ * which reach it in tens of ops rather than thousands of creates. Split
+ * from test_fs_write_path so each binary stays inside its budget under
+ * the sanitizers.
+ */
+#include "tharness.h"
+#include "test_fs_common.h"
+#include <sys/stat.h>
+
+#include <stratum/alloc.h>
+#include <stratum/alloc_testing.h>
+#include <stratum/block_inject.h>
+#include <stratum/bootstrap.h>
+#include <stratum/btree_engine_testing.h>
+#include <stratum/cas.h>
+#include <stratum/cdc.h>
+#include <stratum/dataset.h>
+#include <stratum/dataset_testing.h>
+#include <stratum/dirent.h>
+#include <stratum/dirent_testing.h>
+#include <stratum/ebr.h>
+#include <stratum/extent.h>
+#include <stratum/extent_testing.h>
+#include <stratum/fs.h>
+#include <stratum/fs_testing.h>
+#include <stratum/inode.h>
+#include <stratum/keyfile.h>
+#include <stratum/repair_log.h>
+#include <stratum/scrub.h>
+#include <stratum/snapshot.h>
+#include <stratum/snapshot_testing.h>
+#include <stratum/stratumd.h>     /* TLY-A1 R137 P2-1: parse_pool_serial_hex */
+#include <stratum/sync.h>
+#include <stratum/sync_testing.h>
+#include <stratum/types.h>
+#include <stratum/xattr.h>
+
+#include <fcntl.h>
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+/* A directory inode allocated below the fs, as a fixture writes it. */
+static stm_status raw_dir_alloc(stm_fs *fs, stm_inode_index *iidx,
+                                uint64_t *out)
+{
+    stm_status s = stm_fs_claim_raw_for_test(fs, 1, 1u, 0u, NULL);
+    return s != STM_OK ? s
+                       : stm_inode_alloc(iidx, 1, (uint32_t)S_IFDIR | 0755u,
+                                         0, 0, out);
+}
+
+/* Write `len` bytes of `byte` at `off` in dataset 1's file and commit. */
+static bool fs_put_commit(stm_fs *fs, uint64_t ino, uint64_t off, uint64_t len,
+                          uint8_t byte)
+{
+    uint8_t *b = malloc((size_t)len);
+    STM_ASSERT(b != NULL);
+    if (!b) return false;
+    memset(b, byte, (size_t)len);
+    stm_status ws = stm_fs_write(fs, 1, ino, off, b, (size_t)len);
+    STM_ASSERT_OK(ws);
+    free(b);
+    stm_status cs = stm_fs_commit(fs);
+    STM_ASSERT_OK(cs);
+    return ws == STM_OK && cs == STM_OK;
+}
+
+/* The byte at `off` in dataset 1's file. */
+static uint8_t fs_byte_at(stm_fs *fs, uint64_t ino, uint64_t off)
+{
+    uint8_t b[16] = {0};
+    size_t n = 0;
+    STM_ASSERT_OK(stm_fs_read(fs, 1, ino, off, b, sizeof b, &n));
+    STM_ASSERT_TRUE(n > 0u);
+    return b[0];
+}
+
+
+/* The dataset's tree root, 0 while it has none. */
+static uint64_t ds_tree_root(stm_fs *fs, uint64_t ds)
+{
+    stm_dataset_entry de;
+    memset(&de, 0, sizeof de);
+    STM_ASSERT_OK(stm_dataset_lookup(stm_sync_dataset_index(stm_fs_sync(fs)),
+                                     ds, &de));
+    return de.di_tree_root;
+}
+
+/* A dataset nothing has written holds no tree node, though every
+ * commit's admission opens its engine to read its debt, and so does a
+ * remount; a sibling given its root inode holds one. */
+STM_TEST(fs_a_dataset_nothing_wrote_commits_no_tree_node) {
+    make_tmp("empty_ds");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    enum { N = 20 };
+    uint64_t ds[N], rooted = 0, r = 0;
+    char nm[16];
+    for (unsigned i = 0; i < N; i++) {
+        snprintf(nm, sizeof nm, "e%u", i);
+        STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, nm, &ds[i]));
+    }
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "rooted", &rooted));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, rooted, 0755u, 0, 0, &r));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT(ds_tree_root(fs, rooted) != 0u);
+    for (unsigned i = 0; i < N; i++)
+        STM_ASSERT_EQ(ds_tree_root(fs, ds[i]), 0u);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT(ds_tree_root(fs, rooted) != 0u);
+    for (unsigned i = 0; i < N; i++)
+        STM_ASSERT_EQ(ds_tree_root(fs, ds[i]), 0u);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+static stm_fs *bclaim_pool(const char *name, uint64_t *out_x);
+
+/* Messages an older pool's commit left at rest in dataset `ds`'s tree. */
+static uint64_t ds_msgs_at_rest(stm_fs *fs, uint64_t ds)
+{
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_dataset_index_get_engine(
+        stm_sync_dataset_index(stm_fs_sync(fs)), ds, &eng));
+    stm_btree_engine_debt d;
+    memset(&d, 0, sizeof d);
+    if (eng) STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    return d.msgs;
+}
+
+/* A dataset's tree holds messages an older pool left at rest, and no op
+ * writes it: its commit drains none of them, so it writes none of its
+ * tree. With `unread`, the epoch's read of its debt fails, so admission
+ * counts nothing for it; fs_admit_check aborts a commit that writes past
+ * that. */
+static void unwritten_tree_case(const char *name, bool unread)
+{
+    uint64_t x = 0;
+    stm_fs *fs = bclaim_pool(name, &x);
+    if (!fs) return;
+    uint64_t ds = 0, root = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "other", &ds));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds, 0755u, 0, 0, &root));
+    char nm[16];
+    for (unsigned i = 0; i < 800u; i++) {
+        int nl = snprintf(nm, sizeof nm, "f%u", i);
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)nm,
+                                         (uint8_t)nl, 0644u, 0, 0, &ino));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_btree_engine_set_partial_flush_for_test(true);
+    for (unsigned i = 0; i < 3u; i++) {
+        int nl = snprintf(nm, sizeof nm, "g%u", i);
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)nm,
+                                         (uint8_t)nl, 0644u, 0, 0, &ino));
+    }
+    if (unread) stm_fs_fail_debt_reads_for_test(fs, ds, STM_EIO);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_btree_engine_set_partial_flush_for_test(false);
+    stm_fs_fail_debt_reads_for_test(fs, 0, STM_OK);
+    uint64_t m = ds_msgs_at_rest(fs, ds);
+    uint64_t r0 = ds_tree_root(fs, ds);
+    STM_ASSERT(m > 0u);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, 0, "w", 1));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    fprintf(stderr, "    %s: %llu messages at rest, %llu after the commit\n",
+            unread ? "debt unread" : "debt read", (unsigned long long)m,
+            (unsigned long long)ds_msgs_at_rest(fs, ds));
+    STM_ASSERT_EQ(ds_msgs_at_rest(fs, ds), m);
+    STM_ASSERT_EQ(ds_tree_root(fs, ds), r0);
+    /* A write to it drains them. */
+    uint64_t ino = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)"h", 1,
+                                     0644u, 0, 0, &ino));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(ds_msgs_at_rest(fs, ds), 0u);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST(fs_a_dataset_whose_debt_does_not_read_commits_none_of_its_tree) {
+    unwritten_tree_case("unread_debt", true);
+}
+
+STM_TEST(fs_a_dataset_nobody_writes_keeps_older_messages_at_rest) {
+    unwritten_tree_case("unwritten_tree", false);
+}
+
+/* Datasets nothing writes cost admission no node: beside forty of them a
+ * pool fills to the wall with as many creates as beside none. */
+/* What fill_to_the_wall placed before each refusal. */
+typedef struct {
+    unsigned xattrs, creates;
+} wall_fill;
+
+/* Fill dataset w to the wall: 64 KiB xattrs of a file named `prefix`
+ * (each spills into bootstrap nodes) until admission refuses one, then
+ * creates until it refuses one of those. */
+static wall_fill fill_to_the_wall(stm_fs *fs, uint64_t w, uint64_t wroot,
+                                  char prefix)
+{
+    wall_fill f = { 0, 0 };
+    static uint8_t big[STM_XATTR_VALUE_MAX];
+    char nm[24];
+    uint64_t holder = 0;
+    nm[0] = prefix;
+    STM_ASSERT_OK(stm_fs_create_file(fs, w, wroot, (const uint8_t *)nm, 1,
+                                     0644u, 0, 0, &holder));
+    stm_status cs = STM_OK;
+    unsigned k = 0;
+    for (; k < 100000u && cs == STM_OK; k++) {
+        int xl = snprintf(nm, sizeof nm, "user.%u", k);
+        memset(big, (int)(k & 0xffu), sizeof big);
+        bool rep = false;
+        cs = stm_fs_setxattr(fs, w, holder, (const uint8_t *)nm, (uint8_t)xl,
+                             big, sizeof big, 0, &rep);
+        if (cs == STM_OK) f.xattrs++;
+    }
+    STM_ASSERT_ERR(cs, STM_ENOSPC);
+    STM_ASSERT(k > 1u);
+    for (unsigned n = 0; n < 100000u; n++) {
+        int nl = snprintf(nm, sizeof nm, "%c%u", prefix, n);
+        uint64_t ino = 0;
+        cs = stm_fs_create_file(fs, w, wroot, (const uint8_t *)nm,
+                                (uint8_t)nl, 0644u, 0, 0, &ino);
+        if (cs != STM_OK) break;
+        f.creates++;
+    }
+    STM_ASSERT_ERR(cs, STM_ENOSPC);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    return f;
+}
+
+/* Fill a default pool's dataset w to the wall beside `k` empty datasets. */
+static wall_fill fill_beside(unsigned k)
+{
+    char tag[32];
+    snprintf(tag, sizeof tag, "empty_beside_%u", k);
+    make_tmp(tag);
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    wall_fill f = { 0, 0 };
+    if (!fs) return f;
+    uint64_t ds = 0, root = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "w", &ds));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds, 0755u, 0, 0, &root));
+    char nm[16];
+    for (unsigned i = 0; i < k; i++) {
+        uint64_t e = 0;
+        snprintf(nm, sizeof nm, "e%u", i);
+        STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, nm, &e));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    f = fill_to_the_wall(fs, ds, root, 'f');
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+    return f;
+}
+
+/* The fill ends within about one xattr of the wall, some 5 nodes, so 40
+ * empty datasets show a node each eight times over. */
+STM_TEST(fs_datasets_nothing_writes_cost_admission_no_node) {
+    wall_fill a = fill_beside(0);
+    wall_fill b = fill_beside(40);
+    fprintf(stderr, "    to the wall beside 0 empty datasets %u xattrs then "
+            "%u creates, beside 40 %u then %u\n", a.xattrs, a.creates,
+            b.xattrs, b.creates);
+    STM_ASSERT_EQ(b.xattrs, a.xattrs);
+    STM_ASSERT_EQ(b.creates, a.creates);
+}
+
+/* Two datasets of one shape whose trees hold messages an older pool left
+ * at rest. With `drain_one`, one of them is then written once (its
+ * messages drained); otherwise a file of an empty dataset e is written
+ * instead, so w is the same in both. Neither is written while w fills, so
+ * each commits idle in every epoch. Returns w's fill to the wall. */
+static wall_fill fill_beside_trees_at_rest(bool drain_one)
+{
+    const uint64_t MIB = 1024u * 1024u;
+    make_tmp(drain_one ? "rest_one" : "rest_two");
+    stm_fs_format_opts fopts = default_format_opts();
+    fopts.device_size_bytes = 128u * MIB;
+    fopts.bootstrap_size_bytes = 8u * MIB;
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    wall_fill f = { 0, 0 };
+    if (!fs) return f;
+    uint64_t w = 0, wroot = 0, d[2] = { 0, 0 }, droot[2] = { 0, 0 };
+    uint64_t e = 0, eroot = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "w", &w));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, w, 0755u, 0, 0, &wroot));
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "e", &e));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, e, 0755u, 0, 0, &eroot));
+    char nm[16];
+    for (unsigned k = 0; k < 2u; k++) {
+        snprintf(nm, sizeof nm, "d%u", k);
+        STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, nm, &d[k]));
+        STM_ASSERT_OK(stm_fs_init_dataset_root(fs, d[k], 0755u, 0, 0,
+                                               &droot[k]));
+        for (unsigned i = 0; i < 800u; i++) {
+            int nl = snprintf(nm, sizeof nm, "f%u", i);
+            uint64_t ino = 0;
+            STM_ASSERT_OK(stm_fs_create_file(fs, d[k], droot[k],
+                                             (const uint8_t *)nm, (uint8_t)nl,
+                                             0644u, 0, 0, &ino));
+        }
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_btree_engine_set_partial_flush_for_test(true);
+    for (unsigned k = 0; k < 2u; k++) {
+        for (unsigned i = 0; i < 3u; i++) {
+            int nl = snprintf(nm, sizeof nm, "g%u", i);
+            uint64_t ino = 0;
+            STM_ASSERT_OK(stm_fs_create_file(fs, d[k], droot[k],
+                                             (const uint8_t *)nm, (uint8_t)nl,
+                                             0644u, 0, 0, &ino));
+        }
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_btree_engine_set_partial_flush_for_test(false);
+    STM_ASSERT(ds_msgs_at_rest(fs, d[0]) > 0u);
+    STM_ASSERT(ds_msgs_at_rest(fs, d[1]) > 0u);
+    uint64_t ino = 0;
+    if (drain_one)
+        STM_ASSERT_OK(stm_fs_create_file(fs, d[1], droot[1],
+                                         (const uint8_t *)"h", 1, 0644u, 0, 0,
+                                         &ino));
+    else
+        STM_ASSERT_OK(stm_fs_create_file(fs, e, eroot, (const uint8_t *)"h",
+                                         1, 0644u, 0, 0, &ino));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(ds_msgs_at_rest(fs, d[1]) == 0u, drain_one);
+    STM_ASSERT(ds_msgs_at_rest(fs, d[0]) > 0u);
+    f = fill_to_the_wall(fs, w, wroot, 'c');
+    /* Neither tree was written while w filled. */
+    STM_ASSERT(ds_msgs_at_rest(fs, d[0]) > 0u);
+    STM_ASSERT_EQ(ds_msgs_at_rest(fs, d[1]) == 0u, drain_one);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+    return f;
+}
+
+/* A tree no op writes commits idle, so its messages at rest cost the
+ * epoch's bound nothing: the second tree at rest takes no room from w
+ * (the deletes' reserve is the same in both, the other tree's kept
+ * drain), so w fills at least as far beside it. */
+STM_TEST(fs_a_tree_nobody_writes_costs_admission_no_drain) {
+    wall_fill a = fill_beside_trees_at_rest(true);
+    wall_fill b = fill_beside_trees_at_rest(false);
+    fprintf(stderr, "    to the wall: one tree at rest %u xattrs then %u "
+            "creates, two at rest %u then %u\n", a.xattrs, a.creates,
+            b.xattrs, b.creates);
+    STM_ASSERT_TRUE(b.xattrs > a.xattrs ||
+                    (b.xattrs == a.xattrs && b.creates >= a.creates));
+}
+
+/* Dataset x's tree holds messages an older pool left at rest, so a delete
+ * in it pays their drain: the largest delete of the pool, the one the
+ * reserve holds. An epoch whose read of x's debt fails admits nothing in
+ * x, so x commits idle and keeps that tree: the reserve still holds its
+ * delete. */
+STM_TEST(fs_a_dataset_whose_debt_does_not_read_keeps_its_delete_in_the_reserve) {
+    uint64_t x = 0;
+    stm_fs *fs = bclaim_pool("res_unread", &x);
+    if (!fs) return;
+    uint64_t ds = 0, root = 0, ino = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "x", &ds));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds, 0755u, 0, 0, &root));
+    char nm[16];
+    for (unsigned i = 0; i < 800u; i++) {
+        int nl = snprintf(nm, sizeof nm, "f%u", i);
+        STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)nm,
+                                         (uint8_t)nl, 0644u, 0, 0, &ino));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t r_drained = stm_fs_deletes_reserve_nodes_for_test(fs);
+    stm_btree_engine_set_partial_flush_for_test(true);
+    for (unsigned i = 0; i < 3u; i++) {
+        int nl = snprintf(nm, sizeof nm, "g%u", i);
+        STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)nm,
+                                         (uint8_t)nl, 0644u, 0, 0, &ino));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_btree_engine_set_partial_flush_for_test(false);
+    STM_ASSERT(ds_msgs_at_rest(fs, ds) > 0u);
+    uint64_t r_read = stm_fs_deletes_reserve_nodes_for_test(fs);
+    stm_fs_fail_debt_reads_for_test(fs, ds, STM_EIO);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t r_unread = stm_fs_deletes_reserve_nodes_for_test(fs);
+    /* A reservation placed inside a free run splits it: the epoch
+     * recounts every entry. */
+    uint64_t p0 = 0, p1 = 0;
+    STM_ASSERT_OK(stm_fs_reserve(fs, 1u, 0, &p0));
+    STM_ASSERT_OK(stm_fs_reserve(fs, 1u, p0 + 64u, &p1));
+    uint64_t r_split = stm_fs_deletes_reserve_nodes_for_test(fs);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t r_unread2 = stm_fs_deletes_reserve_nodes_for_test(fs);
+    stm_fs_fail_debt_reads_for_test(fs, 0, STM_OK);
+    fprintf(stderr, "    reserve nodes: x drained %llu, at rest %llu, debt "
+            "unread %llu, after a split %llu, next epoch %llu\n",
+            (unsigned long long)r_drained, (unsigned long long)r_read,
+            (unsigned long long)r_unread, (unsigned long long)r_split,
+            (unsigned long long)r_unread2);
+    /* x's messages at rest make its delete the pool's largest. */
+    STM_ASSERT(r_read > r_drained);
+    STM_ASSERT_EQ(r_unread, r_read);
+    STM_ASSERT_EQ(r_split, r_read);
+    STM_ASSERT_EQ(r_unread2, r_read);
+    STM_ASSERT(ds_msgs_at_rest(fs, ds) > 0u);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* Whether the pool holds the whole deletes' reserve the epoch would keep:
+ * a minimal delete in any dataset is admissible. */
+static bool pool_holds_deletes_reserve(stm_fs *fs, const char *when)
+{
+    uint64_t rn = 0, rg = 0, an = 0, ag = 0;
+    stm_fs_deletes_reserve_for_test(fs, &rn, &rg, &an, &ag);
+    fprintf(stderr, "    %s: reserve %llu nodes / %llu groups, available "
+            "%llu / %llu\n", when, (unsigned long long)rn,
+            (unsigned long long)rg, (unsigned long long)an,
+            (unsigned long long)ag);
+    return rn <= an && rg <= ag;
+}
+
+
+/* Dataset d's snapshot holds messages an older pool left at rest, which
+ * d's live tree has since drained, and w fills the pool to the wall. A
+ * rollback of d makes the snapshot's tree live again, and a delete in it
+ * pays their drain: the rollback is admitted only while the pool then
+ * still holds that delete. */
+STM_TEST(fs_a_rollback_keeps_the_deletes_reserve_for_the_tree_it_restores) {
+    const uint64_t MIB = 1024u * 1024u;
+    make_tmp("rb_reserve");
+    stm_fs_format_opts fopts = default_format_opts();
+    fopts.device_size_bytes = 128u * MIB;
+    fopts.bootstrap_size_bytes = 12u * MIB;
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    uint64_t d = 0, droot = 0, w = 0, wroot = 0, ino = 0, snap = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "d", &d));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, d, 0755u, 0, 0, &droot));
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "w", &w));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, w, 0755u, 0, 0, &wroot));
+    /* Enough files for a tree of three levels, whose lower internal
+     * nodes can hold messages at rest too. */
+    char nm[16];
+    for (unsigned i = 0; i < 5000u; i++) {
+        int nl = snprintf(nm, sizeof nm, "f%u", i);
+        STM_ASSERT_OK(stm_fs_create_file(fs, d, droot, (const uint8_t *)nm,
+                                         (uint8_t)nl, 0644u, 0, 0, &ino));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_btree_engine_set_partial_flush_for_test(true);
+    for (unsigned i = 0; i < 200u; i++) {
+        int nl = snprintf(nm, sizeof nm, "g%u", i);
+        STM_ASSERT_OK(stm_fs_create_file(fs, d, droot, (const uint8_t *)nm,
+                                         (uint8_t)nl, 0644u, 0, 0, &ino));
+        if (i % 20u == 19u) STM_ASSERT_OK(stm_fs_commit(fs));
+    }
+    stm_btree_engine_set_partial_flush_for_test(false);
+    /* An older pool's tree is met by a fresh mount, whose first commit
+     * to it drains every buffer. */
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    uint64_t m = ds_msgs_at_rest(fs, d);
+    STM_ASSERT(m > 0u);
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, d, "s", 1, &snap));
+    STM_ASSERT_OK(stm_fs_create_file(fs, d, droot, (const uint8_t *)"h", 1,
+                                     0644u, 0, 0, &ino));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(ds_msgs_at_rest(fs, d), 0u);
+    uint64_t live = stm_fs_dataset_delete_nodes_for_test(fs, d);
+    fill_to_the_wall(fs, w, wroot, 'a');
+    fprintf(stderr, "    %llu messages at rest in the snapshot; a delete in "
+            "d's live tree %llu nodes\n", (unsigned long long)m,
+            (unsigned long long)live);
+    STM_ASSERT(pool_holds_deletes_reserve(fs, "at the wall"));
+
+    stm_status rs = stm_fs_rollback_snapshot(fs, d, snap, false);
+    fprintf(stderr, "    rollback at the wall: %d\n", (int)rs);
+    STM_ASSERT(pool_holds_deletes_reserve(fs, "after it"));
+    STM_ASSERT_ERR(rs, STM_ENOSPC);
+    /* Refused, it changed nothing: d is the live tree, h in it. */
+    STM_ASSERT_EQ(ds_msgs_at_rest(fs, d), 0u);
+    uint64_t h = 0;
+    STM_ASSERT_OK(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h", 1, &h));
+    STM_ASSERT_EQ(stm_fs_dataset_delete_nodes_for_test(fs, d), live);
+
+    /* With room made in w, it goes through and restores the tree. */
+    STM_ASSERT_OK(stm_fs_unlink(fs, w, wroot, (const uint8_t *)"a", 1));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, d, snap, false));
+    STM_ASSERT(pool_holds_deletes_reserve(fs, "after the rollback"));
+    STM_ASSERT_EQ(ds_msgs_at_rest(fs, d), m);
+    STM_ASSERT_ERR(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h", 1, &h),
+                   STM_ENOENT);
+    uint64_t restored = stm_fs_dataset_delete_nodes_for_test(fs, d);
+    fprintf(stderr, "    a delete in the restored tree %llu nodes\n",
+            (unsigned long long)restored);
+    STM_ASSERT(restored > live);
+
+    /* With the snapshot gone, a delete in d frees what it rewrites: at the
+     * wall again, it is admitted, and drains the messages at rest. */
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, NULL));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    fill_to_the_wall(fs, w, wroot, 'b');
+    STM_ASSERT(pool_holds_deletes_reserve(fs, "at the wall again"));
+    STM_ASSERT_OK(stm_fs_unlink(fs, d, droot, (const uint8_t *)"f0", 2));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(ds_msgs_at_rest(fs, d), 0u);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* OPEN-BUGS (bn): a commit keeps the deletes' reserve exactly when it
+ * carries a growing claim admitted since the last commit -- an op that
+ * writes its own guard (a dataset or clone create), a create, a
+ * snapshot's record (inserted after the snapshot's own commit, which
+ * keeps the reserve only for what came before it), a delete in a dataset
+ * a snapshot shares nodes with, a rollback's second commit (it keeps the
+ * reserve for the tree it restores; its first carries only what its epoch
+ * admitted) -- and not otherwise: a delete nothing shares frees what it
+ * rewrites. */
+STM_TEST(fs_each_op_that_grows_the_metadata_floors_its_commit) {
+    make_tmp("bn_mark");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    uint64_t ds = 0, root = 0, f = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "bn", &ds));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds, 0755u, 0, 0, &root));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t n = stm_fs_floored_commits_for_test(fs);
+    STM_ASSERT_TRUE(n >= 1u);
+
+    /* Nothing since the last clear: no floor. */
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n);
+
+    uint64_t ds2 = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "bn2", &ds2));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
+    n++;
+
+    uint64_t snap = 0, s0 = 0, w = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, "s1", 2, &snap));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n);
+    STM_ASSERT_OK(stm_fs_commit(fs));      /* carries the snapshot's record */
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
+    n++;
+    /* A create before the snapshot: its own commit keeps the reserve for
+     * it, and the next one for the record. */
+    STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)"w", 1,
+                                     0100644u, 0, 0, &w));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, "s0", 2, &s0));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 2u);
+    n += 2u;
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, s0, NULL));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n);
+
+    STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)"x", 1,
+                                     0100644u, 0, 0, &f));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
+    n++;
+    /* A rollback's first commit carries what its epoch admitted (here
+     * nothing); its second keeps the reserve. */
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, ds, snap, false));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
+    n++;
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n);
+
+    uint64_t clone = 0;
+    STM_ASSERT_OK(stm_fs_create_clone(fs, 1, "c1", snap, &clone));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
+    n++;
+
+    /* An unlink frees what it rewrites only where no snapshot shares it. */
+    uint64_t root2 = 0, g = 0;
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds2, 0755u, 0, 0, &root2));
+    STM_ASSERT_OK(stm_fs_create_file(fs, ds2, root2, (const uint8_t *)"y", 1,
+                                     0100644u, 0, 0, &g));
+    STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)"z", 1,
+                                     0100644u, 0, 0, &g));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
+    n++;
+    STM_ASSERT_OK(stm_fs_unlink(fs, ds2, root2, (const uint8_t *)"y", 1));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n);
+    STM_ASSERT_OK(stm_fs_unlink(fs, ds, root, (const uint8_t *)"z", 1));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
+
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* A dataset's key goes in the key schema's one leaf. The create past
+ * it refuses, its index entry undone, and the commit lands. */
+STM_TEST(fs_dataset_creates_stop_at_the_key_schema) {
+    make_tmp("bp_ks");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    char name[32];
+    uint64_t ds = 0;
+    stm_status rc = STM_OK;
+    int n = 0;
+    for (; n < 300; n++) {
+        snprintf(name, sizeof name, "d%d", n);
+        rc = stm_fs_create_dataset(fs, 1, name, &ds);
+        if (rc != STM_OK) break;
+    }
+    STM_ASSERT_ERR(rc, STM_ENOSPC);
+    STM_ASSERT_TRUE(n > 50);
+    STM_ASSERT_ERR(stm_fs_lookup_child_dataset(fs, 1, name, strlen(name), &ds),
+                   STM_ENOENT);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    STM_ASSERT_ERR(stm_fs_create_dataset(fs, 1, "past", &ds), STM_ENOSPC);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* A 128 MiB pool and one file in it, for the buffered-claim tests. */
+static stm_fs *bclaim_pool(const char *name, uint64_t *out_x)
+{
+    const uint64_t MIB = 1024u * 1024u;
+    make_tmp(name);
+    stm_fs_format_opts fopts = default_format_opts();
+    fopts.device_size_bytes = 128u * MIB;
+    fopts.bootstrap_size_bytes = 8u * MIB;
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return NULL;
+    uint64_t dir = 0;
+    STM_ASSERT_OK(raw_dir_alloc(fs, stm_sync_inode_index(stm_fs_sync(fs)),
+                                &dir));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"x", 1,
+                                     0644u, 0, 0, out_x));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    return fs;
+}
+
+/* Assert that inode x's record at byte `at` is [off, off + len). */
+static void bclaim_record_is(stm_fs *fs, uint64_t x, uint64_t at,
+                             uint64_t off, uint64_t len)
+{
+    stm_extent_record e;
+    memset(&e, 0, sizeof e);
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(stm_fs_sync(fs)),
+                                       1, x, at, &e));
+    STM_ASSERT_EQ(e.off, off);
+    STM_ASSERT_EQ(e.len, len);
+}
+
+/* Eight adjacent one-block buffered writes drain as one record: one run,
+ * its seven pieces past the first more than any write alone needs. */
+STM_TEST(fs_adjacent_buffered_writes_drain_on_what_they_claimed) {
+    const uint64_t K = 4096u;
+    uint64_t x = 0;
+    stm_fs *fs = bclaim_pool("bclaim_adj", &x);
+    if (!fs) return;
+    uint8_t b[4096];
+    for (unsigned i = 0; i < 8u; i++) {
+        memset(b, 0x30 + (int)i, sizeof b);
+        STM_ASSERT_OK(stm_fs_write(fs, 1, x, (uint64_t)i * K, b, sizeof b));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    bclaim_record_is(fs, x, 0, 0, 8u * K);
+    for (unsigned i = 0; i < 8u; i++)
+        STM_ASSERT_EQ(fs_byte_at(fs, x, (uint64_t)i * K + 7u),
+                      (uint8_t)(0x30 + i));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+static unsigned bclaim_commits;
+
+static void bclaim_count_commit(bool locked, void *arg)
+{
+    (void)arg;
+    if (locked) bclaim_commits++;
+}
+
+/* A buffered write's drain is claimed on the records it meets as it goes
+ * into the buffer. Here its admission finds the epoch full, and the
+ * commit that empties it drains an earlier write first, merging a 4 MiB
+ * record with the 12 KiB one the write straddles: the write drains as a
+ * rewrite of 4 MiB + 24 KiB where its claim first read 24 KiB, in an
+ * epoch that holds nothing else. */
+STM_TEST(fs_a_buffered_write_admitted_across_a_commit_claims_the_merged_record) {
+    const uint64_t K = 4096u, MIB = 1024u * 1024u, M4 = 4u * MIB;
+    uint64_t x = 0;
+    stm_fs *fs = bclaim_pool("bclaim_commit", &x);
+    if (!fs) return;
+    STM_ASSERT_TRUE(fs_put_commit(fs, x, 0, M4, 0x11));
+    STM_ASSERT_TRUE(fs_put_commit(fs, x, M4, 3u * K, 0x22));
+    STM_ASSERT_TRUE(fs_put_commit(fs, x, M4 + 3u * K, 3u * K, 0x33));
+    bclaim_record_is(fs, x, 0, 0, M4);
+    bclaim_record_is(fs, x, M4 + K, M4, 3u * K);
+    bclaim_record_is(fs, x, M4 + 4u * K, M4 + 3u * K, 3u * K);
+
+    uint8_t b[2u * 4096u];
+    memset(b, 0x44, sizeof b);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, M4 - K, b, sizeof b));
+    bclaim_commits = 0;
+    stm_fs_set_pressure_hook_for_test(fs, bclaim_count_commit, NULL);
+    stm_fs_refuse_admissions_for_test(fs, 1u);
+    memset(b, 0x66, sizeof b);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, M4 + 2u * K, b, sizeof b));
+    stm_fs_set_pressure_hook_for_test(fs, NULL, NULL);
+    STM_ASSERT_EQ(bclaim_commits, 1u);
+    bclaim_record_is(fs, x, M4 + 2u * K, 0, M4 + 3u * K);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(fs_byte_at(fs, x, 0), 0x11);
+    STM_ASSERT_EQ(fs_byte_at(fs, x, M4 - K), 0x44);
+    STM_ASSERT_EQ(fs_byte_at(fs, x, M4 + K - 16u), 0x44);
+    STM_ASSERT_EQ(fs_byte_at(fs, x, M4 + K), 0x22);
+    STM_ASSERT_EQ(fs_byte_at(fs, x, M4 + 2u * K), 0x66);
+    STM_ASSERT_EQ(fs_byte_at(fs, x, M4 + 4u * K - 16u), 0x66);
+    STM_ASSERT_EQ(fs_byte_at(fs, x, M4 + 4u * K), 0x33);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* Two one-block buffered writes either side of the boundary between two
+ * whole-recordsize records drain as one run covering both records, which
+ * takes 7 calls where each write alone covers one record in one. */
+STM_TEST(fs_buffered_writes_meeting_two_records_claim_their_merged_calls) {
+    const uint64_t K = 4096u, R = (uint64_t)STM_FS_RECORDSIZE_MAX;
+    uint64_t x = 0;
+    stm_fs *fs = bclaim_pool("bclaim_two", &x);
+    if (!fs) return;
+    STM_ASSERT_TRUE(fs_put_commit(fs, x, 0, R, 0x11));
+    STM_ASSERT_TRUE(fs_put_commit(fs, x, R, R, 0x22));
+    bclaim_record_is(fs, x, 0, 0, R);
+    bclaim_record_is(fs, x, R, R, R);
+    uint8_t b[4096];
+    memset(b, 0x33, sizeof b);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, R - K, b, sizeof b));
+    memset(b, 0x44, sizeof b);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, R, b, sizeof b));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(fs_byte_at(fs, x, 0), 0x11);
+    STM_ASSERT_EQ(fs_byte_at(fs, x, R - K), 0x33);
+    STM_ASSERT_EQ(fs_byte_at(fs, x, R), 0x44);
+    STM_ASSERT_EQ(fs_byte_at(fs, x, R + K), 0x22);
+    STM_ASSERT_EQ(fs_byte_at(fs, x, 2u * R - 16u), 0x22);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* A dataset whose engine debt does not read refuses its own writes for
+ * the epoch, and only those: another dataset still writes, and the next
+ * epoch reads the debt again. */
+STM_TEST(fs_an_unreadable_dataset_refuses_only_its_own_writes) {
+    uint64_t x = 0;
+    stm_fs *fs = bclaim_pool("bclaim_unread", &x);
+    if (!fs) return;
+    uint64_t ds = 0, root = 0, y = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "other", &ds));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds, 0755u, 0, 0, &root));
+    STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)"y", 1,
+                                     0644u, 0, 0, &y));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint8_t b[4096];
+    memset(b, 0x5A, sizeof b);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, 0, b, sizeof b));
+    stm_fs_fail_debt_reads_for_test(fs, ds, STM_EIO);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, 4096u, b, sizeof b));
+    STM_ASSERT_ERR(stm_fs_write(fs, ds, y, 0, b, sizeof b), STM_EIO);
+    stm_fs_fail_debt_reads_for_test(fs, 0, STM_OK);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_write(fs, ds, y, 0, b, sizeof b));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    size_t n = 0;
+    uint8_t r[16] = {0};
+    STM_ASSERT_OK(stm_fs_read(fs, ds, y, 0, r, sizeof r, &n));
+    STM_ASSERT_EQ(n, sizeof r);
+    STM_ASSERT_EQ(r[0], 0x5A);
+    STM_ASSERT_EQ(fs_byte_at(fs, x, 4096u), 0x5A);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+STM_TEST_MAIN("fs_admission")

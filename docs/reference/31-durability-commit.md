@@ -213,10 +213,7 @@ singly or as eight-node units (one bitmap byte, an aligned "group"). A
 commit that cannot reserve fails, and a failed commit is crash-equivalent
 (R154): the filesystem wedges until remount. So no op may leave the next
 commit owing more than the pool holds. `src/fs/fs.c` admits every op
-before it mutates, against a sound bound on what the next commit writes
--- every op but a snapshot rollback (`stm_fs_rollback_snapshot`), whose
-drain, drops, swap and reclaim commit unadmitted and unfloored
-(OPEN-BUGS (cb)): INV-1 and INV-2 hold for states reached by admitted ops.
+before it mutates, against a sound bound on what the next commit writes.
 
 **The invariants** (stated here; the code comments name them where they
 lean on them):
@@ -241,8 +238,10 @@ commit's exclusion. A debt that does not read refuses only its own
 dataset's claims that epoch (`fs_admit_eng.err`), never the pool's: no op
 writes that tree, so its engine commits idle (below) and costs nothing,
 and its entry keeps the minimal delete the last epoch priced in that
-unchanged tree. A dataset whose debt has not read since mount is outside
-the deletes' reserve until it reads (its ops are refused meanwhile).
+tree (a rollback prices the tree it makes live into that entry before
+its commit, below). A dataset whose debt has not read since mount is
+outside the deletes' reserve until it reads (its ops are refused
+meanwhile).
 
 An op claims, before it mutates, an upper bound on what it adds:
 engine messages per dataset (`fs_claim`: puts, deletes, spill blocks, leaf
@@ -311,6 +310,27 @@ puts (`FS_DIRENT_ALLOC_PUTS`) and break the four-put minimal delete. They
 run only after an engine error; a refusal there wedges at the last good
 commit with the name intact (the tombstone never committed).
 
+**A snapshot rollback** (`stm_fs_rollback_snapshot`) commits twice. Its
+first commit carries its drain of the dirty buffer and whatever its
+epoch admitted, as any commit does. Its second carries the swap, the
+inode floors, the view's counts, the newer snapshots' detach, the reclaim
+and the dead lists' clear: no engine node (nothing writes a tree between
+the two commits, so every engine commits idle) and every store at most the size it
+is (the swap rewrites a dataset entry in place; the rest frees,
+dereferences and drops; `fs_admit_check_stores` checks it). So the second
+commit claims nothing, but is admitted as a growing one after the first
+(`fs_admit_rollback`), and keeps the deletes' reserve with the rolled-back
+dataset's minimal delete priced on the tree the swap makes live -- the
+price the next epoch reads (`fs_delete_price` over that tree's debt, read
+with the triple's verify before the drain,
+`stm_dataset_index_verify_engine_at`). A snapshot an older pool took can
+hold messages at rest that the live tree has since drained, so its delete
+can cost several times the live tree's. Refused even after the pressure
+commit, the rollback answers `STM_ENOSPC` with only its first commit and
+that pressure commit made: they made durable what was written, and nothing
+the rollback discards is gone (as INV-4 asks: the refused rollback mutated
+nothing a commit by the caller would not have).
+
 **Trees no op writes.** Admission reads every dataset's debt each epoch,
 which opens its engine. An engine with nothing to commit -- a durable
 tree, no delta minted past what the last finalized commit consumed, the
@@ -335,8 +355,15 @@ pass the epoch's bound for it, when the stores grow past their claims
 its inserts admitted (`fs_iou_spend`; a retry after a drain that failed
 and kept its run is excused up to what that drain took from the IOU),
 when a floored commit leaves less
-than the reserve it kept, and when a minimal delete after a floored
-commit charges more store units than that reserve held (`fs_admit_reset`).
+than the reserve it kept, when a minimal delete after a floored
+commit charges more store units than that reserve held, and when any
+commit after an epoch whose whole deletes' reserve fit what it had
+available leaves the next epoch, pricing its trees afresh, needing a larger
+reserve than is available (`fs_admit_reset`; a pool mounted short of the
+reserve is held to it from the first epoch that has it, and so is the
+epoch in which a dataset no epoch read since mount first reads), and when
+a rollback priced its dataset's delete otherwise than the next epoch reads
+it on the restored tree.
 Test fixtures that write below the fs claim with
 `stm_fs_claim_raw_for_test`. Early reuse of PENDING nodes is not reached
 through the fs at the wall: about 129 of 504 nodes stay free at an 8 MiB
@@ -548,12 +575,15 @@ measured data), not part of the FLUSH-correctness fix.
   STM_ENOSPC, not wedged, no hang). `tests/bench_create_many.c` CHURN — the
   extent-unlink collapse (47,000 → 15 µs/file host, gen_delta 888 → 0).
 - `tests/bench_commit.c` (Area G) — the commit-throughput probe (31.7).
-- Metadata admission (§31.2.3): `tests/test_fs_write_path.c` (the
-  buffered appends at the wall, the migrate gate's one-run and
-  refused-then-whole cases, a dataset nothing wrote, a dataset whose debt
-  does not read and its delete kept in the reserve, one nobody writes
-  keeping an older pool's messages, trees at rest costing no drain, empty
-  datasets costing no node), `tests/test_fs_windows.c` (the churn at the
+- Metadata admission (§31.2.3): `tests/test_fs_admission.c` (a dataset
+  nothing wrote, a dataset whose debt does not read and its delete kept in
+  the reserve, one nobody writes keeping an older pool's messages, trees
+  at rest costing no drain, empty datasets costing no node, a rollback
+  keeping the reserve for the tree it restores, each growing op flooring
+  its commit, the buffered claims), `tests/test_fs_admission_wall.c` (a
+  full area cut down, deletes under a snapshot, the buffered appends at
+  the wall), `tests/test_fs_write_path.c` (the migrate gate's one-run and
+  refused-then-whole cases), `tests/test_fs_windows.c` (the churn at the
   area's wall beside a deleted snapshot and a wait-free reader),
   `tests/test_fs_snapshot_lists.c`, `tests/test_corvus_mount.c` (direct
   segments over a big cold record: whole, failing part way, from inside),
