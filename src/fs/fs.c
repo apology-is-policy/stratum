@@ -475,6 +475,8 @@ struct stm_fs {
     void *rollback_swap_hook_arg;
     stm_status rollback_swap_fail_next;
     stm_status destroy_commit_fail_next;
+    void (*destroy_between_walks_hook)(void *arg);
+    void *destroy_between_walks_hook_arg;
     stm_fs_write_guard_hook write_guard_hook;
     void *write_guard_hook_arg;
     stm_fs_write_admitted_hook write_admitted_hook;
@@ -6644,6 +6646,14 @@ void stm_fs_fail_next_destroy_commit_for_test(stm_fs *fs, stm_status fail)
     fs->destroy_commit_fail_next = fail;
 }
 
+void stm_fs_set_destroy_between_walks_hook_for_test(stm_fs *fs,
+                                                    void (*fn)(void *arg),
+                                                    void *arg)
+{
+    fs->destroy_between_walks_hook = fn;
+    fs->destroy_between_walks_hook_arg = arg;
+}
+
 void stm_fs_set_write_guard_hook_for_test(stm_fs *fs,
                                           stm_fs_write_guard_hook fn,
                                           void *arg)
@@ -12194,6 +12204,10 @@ stm_status stm_fs_migrate_policy_step(stm_fs *fs,
      * cutoff, run the collect. Drop fs->lock. */
     stm_rwlock_wrlock(&fs->global);
     FS_GUARD_WRITE(fs);
+    if (fs_dataset_absent(fs, dataset_id)) {
+        stm_rwlock_unlock(&fs->global);
+        return STM_ENOENT;
+    }
 
     uint64_t cur_gen = stm_sync_current_gen(fs->sync);
     /* Saturating subtraction: if min_age >= cur_gen, no live extent's
@@ -12816,6 +12830,10 @@ stm_status stm_fs_promote_policy_step(stm_fs *fs,
 
     stm_rwlock_wrlock(&fs->global);
     FS_GUARD_WRITE(fs);
+    if (fs_dataset_absent(fs, dataset_id)) {
+        stm_rwlock_unlock(&fs->global);
+        return STM_ENOENT;
+    }
 
     uint64_t cur_gen = stm_sync_current_gen(fs->sync);
     /* min_recency_txgs == 0 is "no recency filter": cutoff 0, which any
@@ -12981,12 +12999,23 @@ stm_status stm_fs_promote_policy_pass_all(
 /* Dataset creation (P7-13).                                                  */
 /* ========================================================================= */
 
+/* Undoes a create that failed after its entry was minted. The entry was
+ * visible from the mint on (a send can name the id and walk its engine
+ * outside every fs lock), so the engine goes under the extent index's
+ * lock, as a destroy's does. */
+static void fs_unwind_new_dataset(stm_fs *fs, uint64_t id)
+{
+    stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
+    if (eidx) (void)stm_extent_index_destroy_dataset(eidx, id);
+    else      (void)stm_dataset_destroy(stm_sync_dataset_index(fs->sync), id);
+}
+
 /*
  * Composes stm_dataset_create_child + stm_sync_add_dataset_key under
  * fs->lock so the FS observer never sees a half-created dataset
  * (entry minted with no DEK provisioned, or DEK provisioned with no
  * entry). On add_dataset_key failure, the dataset_create_child is
- * rolled back via stm_dataset_destroy. The freshly-created leaf is
+ * rolled back (fs_unwind_new_dataset). The freshly-created leaf is
  * non-root (new_id ≥ 2 since root is id=1), PRESENT (just inserted
  * under fs->lock), and has no children, so the destroy spec's three
  * documented failure modes (STM_EINVAL on root, STM_ENOENT on
@@ -13096,7 +13125,7 @@ stm_status stm_fs_create_dataset(stm_fs *fs, uint64_t parent_id,
     }
     s = fs_admit_enter_new(fs, new_id);
     if (s != STM_OK) {
-        (void)stm_dataset_destroy(didx, new_id);
+        fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
         if (janus) stm_janus_client_disconnect(janus);
@@ -13117,7 +13146,7 @@ stm_status stm_fs_create_dataset(stm_fs *fs, uint64_t parent_id,
          * The return value is unused. If a future spec change adds a
          * failure mode, a regression test on fs_create_dataset's
          * rollback path will catch it. */
-        (void)stm_dataset_destroy(didx, new_id);
+        fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
         if (janus) stm_janus_client_disconnect(janus);
@@ -13201,7 +13230,7 @@ stm_status stm_fs_create_dataset_corvus(stm_fs *fs, uint64_t parent_id,
     }
     s = fs_admit_enter_new(fs, new_id);
     if (s != STM_OK) {
-        (void)stm_dataset_destroy(didx, new_id);
+        fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
         return s;
     }
@@ -13218,7 +13247,7 @@ stm_status stm_fs_create_dataset_corvus(stm_fs *fs, uint64_t parent_id,
          * modes — root-id, not-PRESENT, has-children — are all
          * unreachable here); same argument as stm_fs_create_dataset's
          * R45 P3-2 rollback. */
-        (void)stm_dataset_destroy(didx, new_id);
+        fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
         return s;
     }
@@ -13445,7 +13474,7 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
     /* Its tree's records carry the origin's id until it rewrites them. */
     s = stm_dataset_index_set_origin_dataset(didx, new_id, origin.dataset_id);
     if (s != STM_OK) {
-        (void)stm_dataset_destroy(didx, new_id);
+        fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
         if (janus) stm_janus_client_disconnect(janus);
@@ -13463,7 +13492,7 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
          * is impossible (snapshot mutators take EX); a hold failure is
          * therefore STM_ECORRUPT or an unexpected internal error. Roll
          * back the freshly-created clone. */
-        (void)stm_dataset_destroy(didx, new_id);
+        fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
         if (janus) stm_janus_client_disconnect(janus);
@@ -13478,14 +13507,14 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
      * refuses STM_EBUSY if a commit-flush is pending on the slot; that
      * cannot happen on a freshly-created PRESENT slot (no engine has
      * opened it yet). */
-    s = stm_dataset_index_set_engine_root(didx, new_id,
-                                             origin.tree_root_paddr,
-                                             origin.root_gen,
-                                             origin.root_csum);
+    s = stm_extent_index_set_engine_root(stm_sync_extent_index(fs->sync), new_id,
+                                         origin.tree_root_paddr,
+                                         origin.root_gen,
+                                         origin.root_csum);
     if (s == STM_OK) s = fs_admit_enter_new(fs, new_id);
     if (s != STM_OK) {
         (void)stm_snapshot_release(sidx, origin_snap_id);
-        (void)stm_dataset_destroy(didx, new_id);
+        fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
         if (janus) stm_janus_client_disconnect(janus);
@@ -13507,7 +13536,7 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
                                     &new_kid);
     if (s != STM_OK) {
         (void)stm_snapshot_release(sidx, origin_snap_id);
-        (void)stm_dataset_destroy(didx, new_id);
+        fs_unwind_new_dataset(fs, new_id);
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
         if (janus) stm_janus_client_disconnect(janus);
@@ -15975,6 +16004,10 @@ stm_status stm_fs_destroy_dataset(stm_fs *fs, uint64_t dataset_id,
         else if (stm_dataset_status_is_damage(vs)) rep.view_unread = true;
         else if (vs != STM_OK)                     s = vs;
     }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (s == STM_OK && fs->destroy_between_walks_hook)
+        fs->destroy_between_walks_hook(fs->destroy_between_walks_hook_arg);
+#endif
     if (s == STM_OK)
         s = stm_extent_index_collect_engine_records_salvage_at(
                 eidx, dataset_id, de.di_tree_root, de.di_root_gen,

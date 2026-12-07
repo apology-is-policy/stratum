@@ -494,9 +494,15 @@ Under `fs->global` EX, as a rollback:
    index's per-dataset state forgotten, and the entry made absent under
    the extent index's lock (`stm_extent_index_destroy_dataset`): a live
    send's collect walks the live engine under that lock and no EBR pin,
-   outside every fs lock, so the retire waits for it. A send that
-   collected before keeps its blocks by its hold (vote 136); one that
-   starts after finds the dataset gone (`STM_ENOENT`).
+   outside every fs lock, so the retire waits for it. A create that
+   fails after its entry is minted unwinds the same way, and a clone's
+   root is stamped under the same lock: the entry is visible from the
+   mint on. A send that collected before keeps its blocks by its hold
+   (vote 136); one that starts after finds the dataset gone
+   (`STM_ENOENT`). The cost: the extent index's lock is index-wide, so a
+   destroy, like a rollback, waits holding `fs->global` EX for any send's
+   collect of any dataset to end, and every fs op waits with it
+   (OPEN-BUGS (cu): pin the serial walks in EBR instead).
 5. One commit makes it all durable together; a failure past the first
    change wedges, crash-equivalent: a remount finds the dataset as step
    2 left it.
@@ -508,9 +514,17 @@ blocks only an unreadable node named stay allocated, reported and not
 tracked (vote 184). A destroyed dataset's open files answer `STM_ENOENT`
 on every op: each resolves the engine, which the absent slot refuses,
 and the ops that would otherwise answer from no record at all -- fsync,
-migrate to cold, the sealed promote pass -- ask whether the dataset is
-there first. The ctl file `datasets/<id>/destroy` (21-stratumd) is the
+migrate to cold, the migrate and promote policy steps, the sealed
+promote pass -- ask whether the dataset is there first. The ctl file `datasets/<id>/destroy` (21-stratumd) is the
 operator's way in.
+
+What leaves RAM for certain is each of the dataset's DEKs (the displaced
+map is scrubbed when EBR frees it) and the HOT cleartext the decrypted-extent
+cache held. The retired engine's node cache is freed, not scrubbed: the tree
+is under the pool's metadata key, so its inode, directory and xattr records
+were never the dataset's secret. When EBR cannot take a retire (out of
+memory) the displaced map or cache entry is leaked unscrubbed rather than
+zeroed under a reader that may still hold it (the RC-1 posture).
 
 A clone of a damaged dataset's snapshot (vote 182's recovery) holds that
 snapshot, and a dataset with a snapshot is not destroyed, so for as long

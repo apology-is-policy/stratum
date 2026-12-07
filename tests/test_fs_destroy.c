@@ -295,6 +295,13 @@ static void ds_expect_gone(stm_fs *fs, const ds_pool *p)
     STM_ASSERT_ERR(stm_fs_promote_to_hot(fs, p->b, p->fc), STM_ENOENT);
     stm_fs_promote_policy_stats ps;
     STM_ASSERT_ERR(stm_fs_promote_sealed_cold(fs, p->b, 1u << 20, &ps), STM_ENOENT);
+    stm_fs_migrate_policy_params mpp;
+    memset(&mpp, 0, sizeof mpp);
+    stm_fs_migrate_policy_stats mps;
+    STM_ASSERT_ERR(stm_fs_migrate_policy_step(fs, p->b, &mpp, &mps), STM_ENOENT);
+    stm_fs_promote_policy_params ppp;
+    memset(&ppp, 0, sizeof ppp);
+    STM_ASSERT_ERR(stm_fs_promote_policy_step(fs, p->b, &ppp, &ps), STM_ENOENT);
     STM_ASSERT_ERR(stm_fs_evict_dek(fs, p->b), STM_ENOENT);
     STM_ASSERT_ERR(stm_fs_set_dataset_property(fs, p->b, STM_PROP_TIERING, 1),
                    STM_ENOENT);
@@ -1046,6 +1053,211 @@ STM_TEST(fs_destroy_out_of_memory_in_its_key_purge_changes_nothing)
     ds_expect_gone(fs, &p);
     STM_ASSERT_OK(stm_fs_unmount(fs));
     ds_recs_free(&recs);
+    ds_done();
+}
+
+/* As above, but the fault arms after the node walk read every node whole
+ * and before the record scan: the scan passes over what it cannot read,
+ * and on a whole dataset that refuses too, with nothing changed. */
+typedef struct { struct stm_bdev *d; const ds_set *walk; } ds_arm_ctx;
+
+static void ds_arm_between_walks(void *arg)
+{
+    ds_arm_ctx *a = arg;
+    for (size_t i = 1; i < a->walk->n && i <= STM_BDEV_INJECT_READ_RANGES; i++) {
+        uint64_t off = stm_paddr_offset(a->walk->p[i]) * 4096u;
+        stm_bdev_inject_read_range(a->d, off, off + 4096u, -1, STM_EIO);
+    }
+}
+
+STM_TEST(fs_destroy_of_a_whole_dataset_refuses_a_failed_read_in_its_record_scan)
+{
+    ds_pool p;
+    stm_fs *fs = ds_build("dst_whole_scan", 400, &p);
+    if (!fs) return;
+    ds_recs recs = {0};
+    ds_tree(fs, p.b, NULL, &recs);
+    uint64_t late = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, p.b, "late", 1, &late));
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, p.b, late, false));
+    size_t freed = 0;
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, late, &freed));
+    ds_set walk = {0};
+    ds_tree(fs, p.b, &walk, NULL);
+    STM_ASSERT(walk.n >= 3u);
+    struct stm_bdev *d = stm_fs_bdev_for_test(fs);
+    ds_arm_ctx arm = { d, &walk };
+    stm_fs_set_destroy_between_walks_hook_for_test(fs, ds_arm_between_walks, &arm);
+    stm_fs_destroy_report rep;
+    stm_status drc = stm_fs_destroy_dataset(fs, p.b, &rep);
+    stm_fs_set_destroy_between_walks_hook_for_test(fs, NULL, NULL);
+    STM_ASSERT(stm_bdev_inject_read_range_fired(d) > 0u);
+    stm_bdev_inject_read_range_clear(d);
+    STM_ASSERT_ERR(drc, STM_EIO);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_dataset_entry e;
+    STM_ASSERT_OK(stm_fs_dataset_lookup(fs, p.b, &e));
+    for (size_t i = 0; i < recs.hot.n; i++)
+        STM_ASSERT(ds_refcount(fs, recs.hot.p[i]) >= 1u);
+    STM_ASSERT_OK(stm_fs_destroy_dataset(fs, p.b, &rep));
+    STM_ASSERT_EQ(rep.blocks_dropped, (uint64_t)recs.hot.n);
+    ds_expect_gone(fs, &p);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    free(walk.p);
+    ds_recs_free(&recs);
+    ds_done();
+}
+
+/* A clone whose origin view's walk fails with something other than damage
+ * (a fault the view test's EIO is not): refused, nothing changed, where
+ * damage would have freed no node and gone on. */
+STM_TEST(fs_destroy_of_a_clone_refuses_a_view_walk_failure_that_is_not_damage)
+{
+    ds_pool p;
+    stm_fs *fs = ds_build("dst_clone_viewerr", 300, &p);
+    if (!fs) return;
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    uint64_t snap = 0, c = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, p.b, "s", 1, &snap));
+    stm_snapshot_entry se;
+    memset(&se, 0, sizeof se);
+    STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(s), snap, &se));
+    STM_ASSERT_OK(stm_fs_create_clone(fs, 1, "c", snap, &c));
+    memset(g_rec, 'N', sizeof g_rec);
+    STM_ASSERT_OK(stm_fs_write(fs, c, p.f1, 0, g_rec, sizeof g_rec));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    ds_set cnodes = {0}, vnodes = {0};
+    ds_tree(fs, c, &cnodes, NULL);
+    STM_ASSERT_OK(stm_dataset_index_collect_engine_paddrs_at(
+        stm_sync_dataset_index(s), se.dataset_id, se.tree_root_paddr, se.root_gen,
+        se.root_csum, ds_collect, &vnodes));
+    uint64_t view_only = 0;
+    for (size_t i = 0; i < vnodes.n && !view_only; i++)
+        if (!ds_has(&cnodes, vnodes.p[i])) view_only = vnodes.p[i];
+    STM_ASSERT(view_only != 0u);
+    struct stm_bdev *d = stm_fs_bdev_for_test(fs);
+    uint64_t off = stm_paddr_offset(view_only) * 4096u;
+    stm_bdev_inject_read_range(d, off, off + 4096u, -1, STM_EACCES);
+    const uint64_t gen = stm_sync_current_gen(s);
+    stm_fs_destroy_report rep;
+    stm_status drc = stm_fs_destroy_dataset(fs, c, &rep);
+    STM_ASSERT(stm_bdev_inject_read_range_fired(d) > 0u);
+    stm_bdev_inject_read_range_clear(d);
+    STM_ASSERT_ERR(drc, STM_EACCES);
+    STM_ASSERT(stm_sync_current_gen(s) <= gen + 1u);
+    stm_dataset_entry e;
+    STM_ASSERT_OK(stm_fs_dataset_lookup(fs, c, &e));
+    STM_ASSERT(ds_reads(fs, c, p.f1, 0, (const uint8_t *)"NNNN", 4));
+    STM_ASSERT_OK(stm_fs_destroy_dataset(fs, c, &rep));
+    STM_ASSERT(!rep.view_unread);
+    STM_ASSERT(rep.nodes_freed >= 1u);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    free(cnodes.p);
+    free(vnodes.p);
+    ds_done();
+}
+
+/* A create that fails after its entry is minted unwinds it. The entry was
+ * visible: a send can name the id and walk its engine (a clone's is its
+ * origin snapshot's whole tree) outside every fs lock, so the unwind must
+ * not retire that engine under the walk. The clone's key is made to
+ * collide, so each create fails after its root is stamped. */
+typedef struct {
+    stm_sync          *sync;
+    atomic_ullong      target;
+    atomic_bool        stop, in_walk;
+    atomic_uint        retired_mid_walk, walks;
+    _Atomic uintptr_t  walked;
+} ds_unwind_race;
+
+static ds_unwind_race g_unwind;
+static _Thread_local bool ds_unwind_sender;
+
+static void ds_unwind_walk(uint64_t ds, void *arg)
+{
+    ds_unwind_race *c = arg;
+    if (!ds_unwind_sender || ds != (uint64_t)atomic_load(&c->target)) return;
+    atomic_fetch_add(&c->walks, 1u);
+    stm_btree_engine *e = NULL;
+    (void)stm_dataset_index_get_engine(stm_sync_dataset_index(c->sync), ds, &e);
+    atomic_store(&c->walked, (uintptr_t)e);
+    atomic_store(&c->in_walk, true);
+    usleep(3000);
+    atomic_store(&c->in_walk, false);
+}
+
+static void ds_unwind_life(const stm_btree_engine *eng, bool freed, void *arg)
+{
+    ds_unwind_race *c = arg;
+    (void)freed;
+    if (atomic_load(&c->in_walk) && (uintptr_t)eng == atomic_load(&c->walked))
+        atomic_fetch_add(&c->retired_mid_walk, 1u);
+}
+
+static void *ds_unwind_reclaim(void *arg)
+{
+    ds_unwind_race *c = arg;
+    while (!atomic_load(&c->stop)) {
+        (void)stm_ebr_try_advance();
+        usleep(200);
+    }
+    return NULL;
+}
+
+static void *ds_unwind_send(void *arg)
+{
+    ds_unwind_race *c = arg;
+    ds_unwind_sender = true;
+    while (!atomic_load(&c->stop)) {
+        stm_send_handle *h = NULL;
+        (void)stm_send_init(c->sync, (uint64_t)atomic_load(&c->target), 0, 0, &h);
+        if (h) stm_send_close(h);
+    }
+    return NULL;
+}
+
+STM_TEST(fs_a_failed_clone_unwinds_without_retiring_a_walked_engine)
+{
+    ds_pool p;
+    stm_fs *fs = ds_build("dst_unwind", 0, &p);
+    if (!fs) return;
+    stm_sync *s = stm_fs_sync_for_test(fs);
+    uint64_t snap = 0, probe = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, p.b, "s", 1, &snap));
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "probe", &probe));
+    memset(&g_unwind, 0, sizeof g_unwind);
+    g_unwind.sync = s;
+    atomic_store(&g_unwind.target, probe + 1u);
+    stm_btree_engine_set_lifecycle_hook_for_test(ds_unwind_life, &g_unwind);
+    stm_extent_set_serial_walk_hook_for_test(ds_unwind_walk, &g_unwind);
+    pthread_t st, rt;
+    STM_ASSERT(pthread_create(&st, NULL, ds_unwind_send, &g_unwind) == 0);
+    STM_ASSERT(pthread_create(&rt, NULL, ds_unwind_reclaim, &g_unwind) == 0);
+    static const uint8_t blob[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    unsigned failed = 0;
+    for (int k = 0; k < 120 && atomic_load(&g_unwind.retired_mid_walk) == 0u; k++) {
+        uint64_t x = probe + 1u + (uint64_t)k;
+        atomic_store(&g_unwind.target, x);
+        STM_ASSERT_OK(stm_sync_keyschema_insert_for_test(s, x, 0, STM_KS_WRAPPER_LEGACY,
+                                                         blob, sizeof blob, NULL, 0));
+        char nm[16];
+        snprintf(nm, sizeof nm, "c%d", k);
+        uint64_t cid = 0;
+        if (stm_fs_create_clone(fs, 1, nm, snap, &cid) != STM_OK) failed++;
+        usleep(25000);
+    }
+    atomic_store(&g_unwind.stop, true);
+    pthread_join(st, NULL);
+    pthread_join(rt, NULL);
+    stm_extent_set_serial_walk_hook_for_test(NULL, NULL);
+    stm_btree_engine_set_lifecycle_hook_for_test(NULL, NULL);
+    /* Every create failed after its mint, and the sender walked the
+     * minted clones' engines ... */
+    STM_ASSERT(failed > 0u);
+    STM_ASSERT(atomic_load(&g_unwind.walks) > 0u);
+    /* ... and no unwind retired one under the walk. */
+    STM_ASSERT_EQ(atomic_load(&g_unwind.retired_mid_walk), 0u);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
     ds_done();
 }
 

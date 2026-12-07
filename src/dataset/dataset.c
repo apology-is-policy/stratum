@@ -1727,12 +1727,13 @@ static stm_status dataset_engine_open_locked(stm_dataset_index *idx,
  * are excluded by the callers' fs-level EX envelope (rollback / destroy
  * / unmount all hold fs->global EX). One serial op runs outside the fs: a
  * walk of the extent index (a live send's collect) fetches the engine and
- * walks it under the extent index's lock and no EBR pin, so a rollback
- * swaps the root and a destroy retires the engine under that lock
- * (stm_extent_index_set_engine_root, stm_extent_index_destroy_dataset).
- * close_engine, a clone's set_engine_root and the destroy that unwinds a
- * failed create retire under this lock alone; no such walk can be in
- * their engine (a dataset just minted, or no production caller). The
+ * walks it under the extent index's lock and no EBR pin, so every fs
+ * path that retires a live engine does it under that lock too
+ * (stm_extent_index_set_engine_root for a rollback and a clone's root,
+ * stm_extent_index_destroy_dataset for a destroy and for the unwind of a
+ * failed create: an entry is visible from its mint on, and a send can
+ * name it). Only close_engine retires under this lock alone, and it has
+ * no production caller. The
  * scrub's extent lookups (the
  * paddr walk and the second look's concurrent lookup) hold no
  * fs->global: each resolves its engine inside an EBR pin, which keeps a
