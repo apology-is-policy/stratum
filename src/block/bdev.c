@@ -605,6 +605,16 @@ unsigned stm_bdev_iouring_short_for_test(stm_bdev *d, size_t max_bytes, unsigned
     return 0;
 }
 
+void stm_bdev_iouring_cancel_for_test(stm_bdev *d, unsigned count)
+{
+#if STM_HAVE_IOURING
+    if (d && d->caps.backend == STM_BDEV_BACKEND_IOURING)
+        stm_iouring_cancel_entries(d, count);
+#else
+    (void)d; (void)count;
+#endif
+}
+
 void stm_bdev_posix_alloc_budget_for_test(stm_bdev *d, int budget)
 {
 #if !defined(__thylacine__)

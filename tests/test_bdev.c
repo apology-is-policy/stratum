@@ -334,7 +334,8 @@ static void *hammer_thread(void *argp)
 
 /* Each thread's own bytes, on the one device a filesystem shares between threads. Run as written
  * over a backend whose completions are taken by whichever thread looks, this crashes or hangs.
- * `cut` cuts every io_uring entry to 512 bytes, so a thread puts in the rest of another's op. */
+ * `cut` cuts every io_uring entry to 512 bytes, so a thread puts in the rest of another's op,
+ * and may exit with it in flight: the kernel cancels it then. */
 static void hammer(const char *tag, unsigned ops, bool cut)
 {
     make_tmp(tag);
@@ -404,6 +405,55 @@ STM_TEST(bdev_iouring_a_failed_entry_that_can_pass_is_waited_out) {
 
     /* A thread's first entry allocates kernel state, and memory can come back. */
     stm_bdev_iouring_fail_submit_for_test(d, ENOMEM, 3);
+    STM_ASSERT_OK(stm_bdev_write(d, 4096, w, sizeof w));
+    STM_ASSERT_OK(stm_bdev_read(d, 4096, r, sizeof r));
+    STM_ASSERT_EQ(memcmp(w, r, sizeof w), 0);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* An entry is the thread's that put it in, and the kernel cancels it when that thread exits:
+ * a reaper puts in the rest of other threads' ops. A cancelled entry moved nothing, so it goes
+ * back in, alone or as the rest of a short one, for a read, a write and an fsync. */
+STM_TEST(bdev_iouring_a_cancelled_entry_goes_back_in) {
+    stm_bdev *d = NULL;
+    if (!open_iouring("uring_cancel", 0, &d)) return;
+    STM_ASSERT_OK(stm_bdev_resize(d, 64 * 1024));
+    uint8_t w[4096], r[4096];
+    for (unsigned k = 0; k < sizeof w; k++) w[k] = (uint8_t)(k * 7u + k / 512u);
+
+    stm_bdev_iouring_cancel_for_test(d, 3);
+    STM_ASSERT_OK(stm_bdev_write(d, 0, w, sizeof w));
+    stm_bdev_iouring_cancel_for_test(d, 2);
+    memset(r, 0, sizeof r);
+    STM_ASSERT_OK(stm_bdev_read(d, 0, r, sizeof r));
+    STM_ASSERT_EQ(memcmp(w, r, sizeof w), 0);
+    stm_bdev_iouring_cancel_for_test(d, 1);
+    STM_ASSERT_OK(stm_bdev_fsync(d));
+
+    /* Cut to 512 bytes an entry, every rest cancelled once along the way. */
+    (void)stm_bdev_iouring_short_for_test(d, 512, UINT_MAX);
+    stm_bdev_iouring_cancel_for_test(d, 5);
+    for (unsigned k = 0; k < sizeof w; k++) w[k] = (uint8_t)(k * 13u + 1u);
+    STM_ASSERT_OK(stm_bdev_write(d, 8192, w, sizeof w));
+    (void)stm_bdev_iouring_short_for_test(d, 0, 0);
+    memset(r, 0, sizeof r);
+    STM_ASSERT_OK(stm_bdev_read(d, 8192, r, sizeof r));
+    STM_ASSERT_EQ(memcmp(w, r, sizeof w), 0);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* An op the kernel will not run fails after 64 cancelled entries in a row instead of going back
+ * in for ever, and the device takes ops after it. */
+STM_TEST(bdev_iouring_an_op_cancelled_64_times_fails_once) {
+    stm_bdev *d = NULL;
+    if (!open_iouring("uring_cancel_cap", 0, &d)) return;
+    STM_ASSERT_OK(stm_bdev_resize(d, 64 * 1024));
+    uint8_t w[4096], r[4096];
+    memset(w, 0x3c, sizeof w);
+    stm_bdev_iouring_cancel_for_test(d, 65);
+    STM_ASSERT_ERR(stm_bdev_write(d, 0, w, sizeof w), STM_EIO);
     STM_ASSERT_OK(stm_bdev_write(d, 4096, w, sizeof w));
     STM_ASSERT_OK(stm_bdev_read(d, 4096, r, sizeof r));
     STM_ASSERT_EQ(memcmp(w, r, sizeof w), 0);

@@ -127,6 +127,13 @@ unsigned stm_bdev_iouring_short_for_test(struct stm_bdev *d, size_t max_bytes,
                                          unsigned count);
 
 /*
+ * io_uring only, a no-op elsewhere: the next `count` completions are taken as
+ * the kernel's -ECANCELED, as when the thread that put an entry in exits
+ * before it runs, whatever the entry did.
+ */
+void stm_bdev_iouring_cancel_for_test(struct stm_bdev *d, unsigned count);
+
+/*
  * POSIX only, a no-op elsewhere: from now on the backend makes at most `budget`
  * more allocations for async ops, each one past it failing as if memory had
  * run out; a negative `budget` lifts the cap.

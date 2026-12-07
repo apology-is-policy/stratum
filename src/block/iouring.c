@@ -18,6 +18,12 @@
  *     when the reaper's own op has finished.
  *   - So a completion callback must not make a sync call on its own device:
  *     it would wait for the seat it is sitting in.
+ *   - An entry belongs to the thread that put it in: when that thread exits,
+ *     the kernel cancels what it has in flight (-ECANCELED). A reaper puts in
+ *     the rest of other threads' ops, and an async op's thread may be gone
+ *     before its entry runs. A cancelled or interrupted entry moved nothing
+ *     (a part done comes back as a short count), so it goes back in, as a
+ *     short entry's rest does.
  *   - d->lock is held from taking an SQE until the kernel has consumed it, so
  *     at most one SQE is ever unconsumed and an entry's result is about that
  *     one op.
@@ -48,6 +54,7 @@ typedef struct pending {
     uint64_t               off;
     size_t                 len;
     size_t                 done;         /* transferred by the op's earlier entries */
+    unsigned               retries;      /* entries cancelled or interrupted in a row */
     struct pending        *next_free;
     bool                   in_use;
 } pending;
@@ -76,10 +83,16 @@ typedef struct {
     unsigned          fail_submit_count;
     size_t            short_max;           /* under lock; tests only */
     unsigned          short_count;
+    unsigned          cancel_count;        /* under lock; tests only */
 } iouring_bdev;
 
 /* How long a kernel short of memory for requests is waited out. */
 enum { SUBMIT_RETRY_MS = 30000 };
+
+/* Entries of one op cancelled or interrupted in a row before it fails: each
+ * takes a thread's exit or a signal, so this many means the kernel will not
+ * run it. */
+enum { CANCEL_RETRIES = 64 };
 
 static stm_status errno_to_status_ur(int e)
 {
@@ -137,9 +150,9 @@ static unsigned int entry_len_locked(iouring_bdev *d, const pending *p)
     return (unsigned int)rest;
 }
 
-/* Puts the rest of a read or write the kernel did part of back in, as the next
- * round of a pread loop does. Caller holds d->lock. False: it could not, and p
- * is free again. */
+/* Puts the rest of an op back in: a read or write the kernel did part of, as
+ * the next round of a pread loop does, or an entry it cancelled. Caller holds
+ * d->lock. False: it could not, and p is free again. */
 static bool resubmit_rest_locked(iouring_bdev *d, pending *p)
 {
     struct io_uring_sqe *sqe = d->ring_dead ? NULL : io_uring_get_sqe(&d->ring);
@@ -147,7 +160,9 @@ static bool resubmit_rest_locked(iouring_bdev *d, pending *p)
         pending_release(d, p);
         return false;
     }
-    if (p->kind == STM_OP_READ)
+    if (p->kind == STM_OP_FSYNC)
+        io_uring_prep_fsync(sqe, d->fd, 0);
+    else if (p->kind == STM_OP_READ)
         io_uring_prep_read(sqe, d->fd, p->buf + p->done, entry_len_locked(d, p),
                            p->off + p->done);
     else
@@ -162,7 +177,8 @@ static bool resubmit_rest_locked(iouring_bdev *d, pending *p)
  * A read or write completes whole or failed, as posix's does: a short transfer
  * goes back in for the rest (the op keeps its slot and stays in flight), and
  * one that moves nothing with bytes left (the end of a file cut under the
- * handle) fails STM_EIO. */
+ * handle) fails STM_EIO. An entry the kernel cancelled or interrupted goes
+ * back in too, up to CANCEL_RETRIES in a row. */
 static int drain_cqes(iouring_bdev *d, int max_events, bool blocking)
 {
     int delivered = 0;
@@ -193,14 +209,30 @@ static int drain_cqes(iouring_bdev *d, int max_events, bool blocking)
         stm_bdev_completion_cb cb = p->cb;
         atomic_fetch_sub(&d->inflight, 1);
         bool rw = p->kind != STM_OP_FSYNC;
-        if (rw && res > 0 && (size_t)res < p->len - p->done) {
+        if (d->cancel_count > 0) {
+            d->cancel_count--;
+            res = -ECANCELED;
+        }
+        if ((res == -ECANCELED || res == -EINTR) && p->retries < CANCEL_RETRIES) {
+            p->retries++;
+            if (resubmit_rest_locked(d, p)) {
+                pthread_mutex_unlock(&d->lock);
+                continue;
+            }
+            res = -EIO;
+        } else if (rw && res > 0 && (size_t)res < p->len - p->done) {
             p->done += (size_t)res;
+            p->retries = 0;
             if (resubmit_rest_locked(d, p)) {
                 pthread_mutex_unlock(&d->lock);
                 continue;
             }
             res = -EIO;
         } else {
+            if (res == -ECANCELED || res == -EINTR)
+                fprintf(stderr, "stratum: io_uring cancelled or interrupted an op on %s "
+                                "%d times in a row; it fails\n",
+                        d->base.path ? d->base.path : "a device", CANCEL_RETRIES);
             if (rw && res >= 0) p->done += (size_t)res;
             if (rw && res >= 0 && p->done < p->len) res = -EIO;
             result.bytes = rw && res >= 0 ? p->len : 0;
@@ -282,6 +314,7 @@ static stm_status op_begin(iouring_bdev *d, stm_op_kind kind,
     p->user = user;
     p->len  = len;
     p->done = 0;
+    p->retries = 0;
 
     struct io_uring_sqe *sqe = io_uring_get_sqe(&d->ring);
     if (!sqe) { pending_release(d, p); pthread_mutex_unlock(&d->lock); return STM_EAGAIN; }
@@ -619,6 +652,14 @@ void stm_iouring_fail_submit(stm_bdev *base, int errnum, unsigned count)
     pthread_mutex_lock(&d->lock);
     d->fail_submit_errno = errnum;
     d->fail_submit_count = count;
+    pthread_mutex_unlock(&d->lock);
+}
+
+void stm_iouring_cancel_entries(stm_bdev *base, unsigned count)
+{
+    iouring_bdev *d = (iouring_bdev *)base;
+    pthread_mutex_lock(&d->lock);
+    d->cancel_count = count;
     pthread_mutex_unlock(&d->lock);
 }
 
