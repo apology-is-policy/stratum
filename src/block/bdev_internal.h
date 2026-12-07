@@ -104,6 +104,9 @@ stm_status stm_bdev_open_iouring(const char *path, const stm_bdev_open_opts *opt
                                  stm_bdev **out);
 void stm_iouring_fail_submit(stm_bdev *d, int errnum, unsigned count);
 unsigned stm_iouring_short_entries(stm_bdev *d, size_t max_bytes, unsigned count);
+unsigned stm_iouring_cancel_entries(stm_bdev *d, unsigned count, bool rests_only,
+                                    unsigned in_a_row, int errnum);
+uint64_t stm_iouring_putbacks(stm_bdev *d, int errnum);
 #endif
 
 #if defined(__thylacine__)
