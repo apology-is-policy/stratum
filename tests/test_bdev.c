@@ -726,7 +726,7 @@ static pid_t only_thread_named(const char *name)
     struct dirent *e;
     while ((e = readdir(dir)) != NULL) {
         if (e->d_name[0] == '.') continue;
-        char path[64], comm[32] = { 0 };
+        char path[sizeof "/proc/self/task//comm" + sizeof e->d_name], comm[32] = { 0 };
         snprintf(path, sizeof path, "/proc/self/task/%s/comm", e->d_name);
         FILE *f = fopen(path, "r");
         if (!f) continue;
