@@ -3322,29 +3322,23 @@ static void fs_admit_rollback_undo(stm_fs *fs, uint64_t ds, uint64_t keep)
  * this commit cannot take (vote 174; an under-count only refuses). The
  * credit stays with the epoch, so the commit's floor counts it too; a
  * refusal takes it back before the pressure commit, which frees none of
- * them. Refused, commit once and ask again, as fs_admit. Caller holds
- * fs->global EX and no span. */
+ * them. One try (`first` the rollback's first): refused, the caller
+ * commits once and asks again, as fs_admit (fs_rollback_admit). Caller
+ * holds fs->global EX and no span. */
 static stm_status fs_admit_rollback(stm_fs *fs, uint64_t ds, uint64_t res,
                                     const uint64_t *freed, size_t n_freed,
-                                    uint64_t *out_keep)
+                                    bool first, uint64_t *out_keep)
 {
-    fs_mark_growing(fs);
-    uint64_t fn = 0, fg = 0;
-    stm_status s;
+    if (first) {
+        fs_mark_growing(fs);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (fs->refuse_admits != 0u) {
-        fs->refuse_admits--;
-        s = STM_ENOSPC;
-    } else
+        if (fs->refuse_admits != 0u) {
+            fs->refuse_admits--;
+            return STM_ENOSPC;
+        }
 #endif
-    {
-        fs_admit_free_credit(fs, freed, n_freed, &fn, &fg);
-        s = fs_admit_priced_try(fs, ds, res, fn, fg, out_keep);
     }
-    if (s != STM_ENOSPC) return s;
-    s = fs_pressure_commit_locked(fs);
-    if (s != STM_OK) return s;
-    fs_claim_remeasure(fs);
+    uint64_t fn = 0, fg = 0;
     fs_admit_free_credit(fs, freed, n_freed, &fn, &fg);
     return fs_admit_priced_try(fs, ds, res, fn, fg, out_keep);
 }
@@ -14485,6 +14479,50 @@ static stm_status fs_rollback_free_diverged_nodes(stm_fs *fs,
     return first;
 }
 
+/* Dataset ds's live triple, read after a commit into *de_old, and the
+ * nodes of that tree the snapshot's tree (snap_*) does not share, into
+ * *out. False when the lookup misses: that only disables the reclaim (the
+ * leak is nonce-safe); set_engine_root's is the presence refusal. */
+static bool fs_rollback_read_diverged(
+        stm_fs *fs, stm_dataset_index *didx, uint64_t ds,
+        uint64_t snap_paddr, uint64_t snap_gen, const uint8_t snap_csum[32],
+        stm_dataset_entry *de_old, fs_rb_paddr_set *out)
+{
+    free(out->v);
+    *out = (fs_rb_paddr_set){0};
+    if (stm_dataset_lookup(didx, ds, de_old) != STM_OK) return false;
+    fs_rollback_diverged_nodes(fs, didx, ds, de_old->di_tree_root,
+                               de_old->di_root_gen, de_old->di_root_csum,
+                               snap_paddr, snap_gen, snap_csum, out);
+    return true;
+}
+
+/* Admit a rollback's second commit (fs_admit_rollback), counting the nodes
+ * it frees, read here; refused, commit once and ask again, reading them
+ * afresh: the set the credit counts is the set the reclaim frees, read
+ * from the tree as the epoch the commit joins has it. Caller holds
+ * fs->global EX and no span; *diverged is the caller's to free on every
+ * return. */
+static stm_status fs_rollback_admit(
+        stm_fs *fs, stm_dataset_index *didx, uint64_t ds,
+        uint64_t snap_paddr, uint64_t snap_gen, const uint8_t snap_csum[32],
+        uint64_t res, stm_dataset_entry *de_old, bool *have_old,
+        fs_rb_paddr_set *diverged, uint64_t *out_keep)
+{
+    *have_old = fs_rollback_read_diverged(fs, didx, ds, snap_paddr, snap_gen,
+                                          snap_csum, de_old, diverged);
+    stm_status s = fs_admit_rollback(fs, ds, res, diverged->v, diverged->n,
+                                     true, out_keep);
+    if (s != STM_ENOSPC) return s;
+    s = fs_pressure_commit_locked(fs);
+    if (s != STM_OK) return s;
+    fs_claim_remeasure(fs);
+    *have_old = fs_rollback_read_diverged(fs, didx, ds, snap_paddr, snap_gen,
+                                          snap_csum, de_old, diverged);
+    return fs_admit_rollback(fs, ds, res, diverged->v, diverged->n, false,
+                             out_keep);
+}
+
 /*
  * The view's data blocks, one name per record, sorted. A rollback sets their counts
  * from this, and a block left a count short is freed under a record at its sibling's
@@ -15676,31 +15714,20 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         fs->rollback_committed_hook(fs->rollback_committed_hook_arg);
 #endif
 
-    /* 9.7-impl-4b: capture the pre-rollback live root triple BEFORE the
-     * swap below overwrites the dataset slot -- it is the source tree of
-     * the metadata-node divergence walk. A lookup miss here only
-     * disables reclamation (the leak is nonce-safe -- see
-     * fs_rollback_diverged_nodes); the authoritative dataset-
-     * presence refusal is set_engine_root's, below. */
-    stm_dataset_entry de_old;
-    bool have_old_root =
-        (stm_dataset_lookup(didx, dataset_id, &de_old) == STM_OK);
-
-    /* The nodes the second commit frees, read before anything changes:
-     * the admission credits them, and the reclaim below frees exactly
-     * these. */
-    fs_rb_paddr_set diverged = {0};
-    if (have_old_root)
-        fs_rollback_diverged_nodes(fs, didx, dataset_id,
-                de_old.di_tree_root, de_old.di_root_gen, de_old.di_root_csum,
-                entry.tree_root_paddr, entry.root_gen, entry.root_csum,
-                &diverged);
-
     /* What follows joins the second commit, admitted here: refused, the
-     * rollback stops as the refusals below do, at the first commit. */
+     * rollback stops as the refusals below do, at the first commit. The
+     * admission reads the pre-rollback live root triple (9.7-impl-4b: the
+     * source tree of the metadata-node divergence walk) BEFORE the swap
+     * below overwrites the dataset slot, and the nodes the second commit
+     * frees from it, which it credits and the reclaim below frees. */
+    stm_dataset_entry de_old;
+    memset(&de_old, 0, sizeof de_old);
+    bool have_old_root = false;
+    fs_rb_paddr_set diverged = {0};
     uint64_t price_kept = 0;
-    s = fs_admit_rollback(fs, dataset_id, restored_res, diverged.v,
-                          diverged.n, &price_kept);
+    s = fs_rollback_admit(fs, didx, dataset_id, entry.tree_root_paddr,
+                          entry.root_gen, entry.root_csum, restored_res,
+                          &de_old, &have_old_root, &diverged, &price_kept);
     if (s != STM_OK) {
         free(diverged.v);
         free(view_data.v);

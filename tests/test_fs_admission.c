@@ -689,6 +689,30 @@ STM_TEST(fs_a_rollback_at_the_wall_counts_what_its_commit_frees) {
     unlink(g_key_path);
 }
 
+/* Refused once (a pressure commit between the tries), the rollback reads
+ * what its commit frees afresh and counts it again on the retry. */
+STM_TEST(fs_a_rollback_refused_once_counts_its_frees_afresh) {
+    stm_fs *fs = NULL;
+    uint64_t d = 0, droot = 0, w = 0, wroot = 0, snap = 0, m = 0, h = 0;
+    rb_credit_pool(&fs, &d, &droot, &w, &wroot, &snap, &m, "rb_credit_again",
+                   100u, 300u);
+    if (!fs) return;
+    stm_fs_refuse_admissions_for_test(fs, 1u);
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, d, snap, false));
+    uint64_t cn = 0, cg = 0;
+    stm_fs_rollback_credit_for_test(fs, &cn, &cg);
+    fprintf(stderr, "    retried, counting %llu nodes and %llu groups\n",
+            (unsigned long long)cn, (unsigned long long)cg);
+    STM_ASSERT(cn > 0u && cg > 0u);
+    STM_ASSERT_EQ(ds_msgs_at_rest(fs, d), m);
+    STM_ASSERT_ERR(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h0", 2, &h),
+                   STM_ENOENT);
+    STM_ASSERT(pool_holds_deletes_reserve(fs, "after the rollback"));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
 /* The credit counts only what the commit after the rollback's surely finds:
  * a freed node in a group with nodes still allocated, or with one the
  * rollback's own commit may take, gives no whole group. Here the restored
