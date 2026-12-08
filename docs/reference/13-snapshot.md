@@ -177,17 +177,23 @@ The fs-level surface is `stm_fs_{mark,unmark}_snapshot_compromised`
   to "bump before" (the v1 R9-1 doctrine is subsumed by the commit).
 - **Metadata-node reclamation (9.7-impl-4b)** — after the swap +
   dead-list clear, the rollback reclaims the post-snapshot
-  metadata-node divergence: `fs_rollback_reclaim_diverged_nodes` walks
+  metadata-node divergence: `fs_rollback_diverged_nodes` walks
   the pre-rollback live tree and the snapshot tree
   (`stm_dataset_index_collect_engine_paddrs_at` →
-  `stm_btree_engine_walk_paddrs`), set-differences the node + spill
-  paddr sets, and bootstrap-frees `old \ snap` — the boot-tier
-  projection of `dead_list.tla::Rollback`'s live-divergence term. The
-  COW-shared nodes (`old ∩ snap`) ARE the snapshot's tree post-swap
-  and are never freed; if either walk fails the reclaim frees nothing
-  (best-effort — an unreclaimed block leaks, a space cost, never a
-  corruption: it stays allocated so the allocator never reissues it
-  and the AEAD `(paddr, write_gen)` nonce stays unique).
+  `stm_btree_engine_walk_paddrs`) and set-differences the node + spill
+  paddr sets, read-only, after the first commit and before the
+  admission, which credits what freeing the set gives the next epoch
+  (31-durability-commit.md 31.2.3); after the swap
+  `fs_rollback_free_diverged_nodes` bootstrap-frees `old \ snap` — the
+  boot-tier projection of `dead_list.tla::Rollback`'s live-divergence
+  term. The COW-shared nodes (`old ∩ snap`) ARE the snapshot's tree
+  post-swap and are never freed; if either walk fails the set is empty
+  and nothing is freed or credited (best-effort — an unreclaimed block
+  leaks, a space cost, never a corruption: it stays allocated so the
+  allocator never reissues it and the AEAD `(paddr, write_gen)` nonce
+  stays unique). A free that fails leaks its node the same way, unless
+  the admission counted it: then the rollback stops wedged before its
+  second commit.
 - **Data-extent reclamation (9.7-impl-4c)** — the data-tier sibling of
   the above, run in the same pre-commit window:
   `fs_rollback_reclaim_diverged_extents` walks the EXTENT keyspace of
@@ -300,7 +306,8 @@ The fs-level surface is `stm_fs_{mark,unmark}_snapshot_compromised`
     `to_free = (live ∖ s_view) ∪ (snap_dead[s] ∖ s_view) ∪ (newer_dead ∖ s_view)`
     is realised IN FULL. The v1.0 limitation forward-note retires.
   - Flow within the rollback: view's data blocks -> drain -> commit ->
-    floors -> swap -> view's counts -> 4b -> 4c -> 4c-ii -> 4c-iii on target ->
+    4b's walks -> admission -> floors -> swap -> view's counts -> 4b's
+    frees -> 4c -> 4c-ii -> 4c-iii on target ->
     clear_dead_lists on target -> **4d cascade** -> commit.
     Every freed paddr / dereffed cold record rides the second commit,
     deferred via R50 P2-1's strict `free_gen < committed_gen` predicate

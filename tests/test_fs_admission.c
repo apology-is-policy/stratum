@@ -564,6 +564,26 @@ static bool fs_wedged(const stm_fs *fs)
     return stm_fs_stats_get(fs, &st) == STM_OK && st.wedged;
 }
 
+/* Creates in w until one is refused, in the epoch as it stands: how many
+ * went through. */
+static unsigned creates_to_the_wall(stm_fs *fs, uint64_t w, uint64_t wroot,
+                                    char prefix, const char *when)
+{
+    char nm[16];
+    stm_status cs = STM_OK;
+    unsigned n = 0;
+    for (; n < 100000u; n++) {
+        int nl = snprintf(nm, sizeof nm, "%c%u", prefix, n);
+        uint64_t ino = 0;
+        cs = stm_fs_create_file(fs, w, wroot, (const uint8_t *)nm,
+                                (uint8_t)nl, 0644u, 0, 0, &ino);
+        if (cs != STM_OK) break;
+    }
+    STM_ASSERT_ERR(cs, STM_ENOSPC);
+    fprintf(stderr, "    %s the epoch admits %u creates\n", when, n);
+    return n;
+}
+
 /* Vote 174 (OPEN-BUGS (ce)): a rollback's commit frees the nodes the live
  * tree wrote after the snapshot, which the commit after it finds available.
  * d's snapshot holds messages at rest whose delete costs more than the
@@ -680,6 +700,7 @@ STM_TEST(fs_a_rollback_credits_no_group_its_frees_do_not_give_whole) {
     rb_credit_pool(&fs, &d, &droot, &w, &wroot, &snap, &m, "rb_credit_short",
                    200u, 1500u);
     if (!fs) return;
+    STM_ASSERT_EQ(creates_to_the_wall(fs, w, wroot, 'y', "at the wall"), 0u);
     STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, d, snap, false), STM_ENOSPC);
     uint64_t cn = 0, cg = 0;
     stm_fs_rollback_credit_for_test(fs, &cn, &cg);
@@ -687,6 +708,11 @@ STM_TEST(fs_a_rollback_credits_no_group_its_frees_do_not_give_whole) {
             (unsigned long long)cn, (unsigned long long)cg);
     STM_ASSERT(cn > 0u);
     STM_ASSERT_OK(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h0", 2, &h));
+    /* The refusal took the credit back: the epoch admits no create, as at
+     * the wall. */
+    STM_ASSERT_EQ(creates_to_the_wall(fs, w, wroot, 'z', "after the refusal"),
+                  0u);
+    STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT(pool_holds_deletes_reserve(fs, "after the refusal"));
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);
@@ -702,12 +728,18 @@ STM_TEST(fs_a_credited_rollback_refused_at_its_swap_keeps_the_old_price) {
     rb_credit_pool(&fs, &d, &droot, &w, &wroot, &snap, &m, "rb_credit_swap", 100u, 300u);
     if (!fs) return;
     uint64_t live = stm_fs_dataset_delete_nodes_for_test(fs, d);
+    STM_ASSERT_EQ(creates_to_the_wall(fs, w, wroot, 'y', "at the wall"), 0u);
     stm_fs_fail_next_rollback_swap_for_test(fs, STM_ENOENT);
     STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, d, snap, false), STM_ENOENT);
     uint64_t cn = 0, cg = 0;
     stm_fs_rollback_credit_for_test(fs, &cn, &cg);
     STM_ASSERT(cn > 0u && cg > 0u);
     STM_ASSERT_OK(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h0", 2, &h));
+    /* The rollback's first commit had nothing to write and its refused
+     * swap freed nothing, so the epoch admits no create, as at the wall --
+     * unless it still counts the credit the refused rollback counted on. */
+    STM_ASSERT_EQ(creates_to_the_wall(fs, w, wroot, 'z',
+                                      "after the refused swap"), 0u);
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT(!fs_wedged(fs));
     STM_ASSERT(pool_holds_deletes_reserve(fs, "after the refused swap"));

@@ -1639,6 +1639,110 @@ STM_TEST(bootstrap_window_short_last_group) {
     unlink(g_tmp_path);
 }
 
+/* ---- What freeing a set gives the commit after the freeing one (OPEN-BUGS (ce)). ---- */
+
+/* The freeing commit targets generation 2 and stamps its frees 2; the next
+ * targets 3. Group 0 has node 2 PENDING from generation 1 (available to the
+ * freeing commit) and the other seven in the set; group 1 is all in the
+ * set, node 8 twice; group 2 has seven in the set and node 23 allocated;
+ * group 4 is a unit PENDING from generation 1 with one node in the set; the
+ * set also names a clear node, a paddr inside a node, one on another device
+ * and one past the area. The credit counts each of the 22 allocated,
+ * unpended nodes once -- exactly the nodes the next commit's view gains --
+ * and only group 1: the view gains group 0 as well, but only if the
+ * freeing commit leaves node 2, which it may take. Asking changes nothing. */
+STM_TEST(bootstrap_free_credit_counts_what_the_next_commit_gains) {
+    make_tmp("ce_credit");
+    stm_bdev *d = open_fresh_device();
+    stm_bootstrap *a = make_fresh_alloc(d);
+    uint64_t p[32], u = 0;
+    for (uint32_t i = 0; i < 32; i++)
+        STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &p[i]));
+    STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_UNIT_BLOCKS, 0, &u));
+    uint64_t base = p[0];
+    for (uint32_t i = 0; i < 32; i++) STM_ASSERT_EQ(node_of(p[i], base), i);
+    STM_ASSERT_EQ(node_of(u, base), 32u);
+    STM_ASSERT_OK(stm_bootstrap_free(a, p[2], TEST_NODE_BLOCKS, 1));
+    STM_ASSERT_OK(stm_bootstrap_free(a, u, TEST_UNIT_BLOCKS, 1));
+
+    uint64_t set[40];
+    size_t n = 0;
+    for (uint32_t i = 0; i < 23; i++) set[n++] = p[i];
+    set[n++] = p[8];
+    set[n++] = u + 3u * TEST_NODE_BLOCKS;
+    set[n++] = base + 48u * TEST_NODE_BLOCKS;
+    set[n++] = p[9] + 1u;
+    set[n++] = stm_paddr_make(1, stm_paddr_offset(p[24]));
+    set[n++] = base + (uint64_t)TEST_EXPECTED_NODES * TEST_NODE_BLOCKS;
+
+    uint64_t n0 = 0, g0 = 0, h0 = 0, n1 = 0, g1 = 0, h1 = 0;
+    STM_ASSERT_OK(stm_bootstrap_avail(a, 3, &n0, &g0, &h0));
+    uint64_t cn = 0, cg = 0;
+    STM_ASSERT_OK(stm_bootstrap_free_credit(a, set, n, &cn, &cg));
+    STM_ASSERT_EQ(cn, 22u);
+    STM_ASSERT_EQ(cg, 1u);
+    STM_ASSERT_OK(stm_bootstrap_avail(a, 3, &n1, &g1, &h1));
+    STM_ASSERT_EQ(n1, n0);
+    STM_ASSERT_EQ(g1, g0);
+    STM_ASSERT_EQ(h1, h0);
+
+    for (uint32_t i = 0; i < 23; i++)
+        if (i != 2u)
+            STM_ASSERT_OK(stm_bootstrap_free(a, p[i], TEST_NODE_BLOCKS, 2));
+    STM_ASSERT_OK(stm_bootstrap_avail(a, 3, &n1, &g1, &h1));
+    STM_ASSERT_EQ(n1 - n0, cn);
+    STM_ASSERT_EQ(g1 - g0, cg + 1u);          /* group 0, node 2 kept */
+    /* Freed, the set gives nothing more. */
+    STM_ASSERT_OK(stm_bootstrap_free_credit(a, set, n, &cn, &cg));
+    STM_ASSERT_EQ(cn, 0u);
+    STM_ASSERT_EQ(cg, 0u);
+
+    STM_ASSERT_OK(stm_bootstrap_free_credit(a, NULL, 0, &cn, &cg));
+    STM_ASSERT_EQ(cn, 0u);
+    STM_ASSERT_ERR(stm_bootstrap_free_credit(NULL, set, n, &cn, &cg),
+                   STM_EINVAL);
+    STM_ASSERT_ERR(stm_bootstrap_free_credit(a, NULL, 1, &cn, &cg),
+                   STM_EINVAL);
+    STM_ASSERT_ERR(stm_bootstrap_free_credit(a, set, n, NULL, &cg),
+                   STM_EINVAL);
+    STM_ASSERT_ERR(stm_bootstrap_free_credit(a, set, n, &cn, NULL),
+                   STM_EINVAL);
+    stm_bootstrap_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* A short last group (123 nodes: fifteen groups and three) never counts as
+ * a group the frees give, though every node of it is in the set; a whole
+ * group of eight does. */
+STM_TEST(bootstrap_free_credit_counts_no_short_group) {
+    make_tmp("ce_credit_short");
+    stm_bdev *d = open_fresh_device();
+    stm_bootstrap *a = make_alloc_sized(d, TEST_BOOTSTRAP_BYTES +
+                                           3u * TEST_NODE_BLOCKS * 4096u);
+    STM_ASSERT_TRUE(a != NULL);
+    if (!a) return;
+    STM_ASSERT_EQ(stm_bootstrap_total_nodes(a), 123u);
+    uint64_t base = UINT64_MAX, r = 0;
+    for (uint32_t i = 0; i < 123; i++) {
+        STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &r));
+        if (r < base) base = r;
+    }
+    uint64_t q[11];
+    for (uint32_t i = 0; i < 3; i++) q[i] = base + (120u + i) * TEST_NODE_BLOCKS;
+    for (uint32_t i = 3; i < 11; i++) q[i] = base + (i - 3u) * TEST_NODE_BLOCKS;
+    uint64_t cn = 0, cg = 0;
+    STM_ASSERT_OK(stm_bootstrap_free_credit(a, q, 3, &cn, &cg));
+    STM_ASSERT_EQ(cn, 3u);
+    STM_ASSERT_EQ(cg, 0u);
+    STM_ASSERT_OK(stm_bootstrap_free_credit(a, q, 11, &cn, &cg));
+    STM_ASSERT_EQ(cn, 11u);
+    STM_ASSERT_EQ(cg, 1u);
+    stm_bootstrap_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 /* Every node of the area reserved one by one, so p[i] is node i. */
 static void reserve_every_node(stm_bootstrap *a, uint64_t *p)
 {
