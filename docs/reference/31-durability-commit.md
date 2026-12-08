@@ -331,6 +331,42 @@ that pressure commit made: they made durable what was written, and nothing
 the rollback discards is gone (as INV-4 asks: the refused rollback mutated
 nothing a commit by the caller would not have).
 
+**What a rollback's second commit frees** (vote 174, OPEN-BUGS (ce)). The
+second commit frees the old tree's nodes the snapshot does not share,
+stamped at its own target: it cannot take them, and the commit after it
+finds them available. Before its admission the rollback reads that set --
+the reclaim's walks, read-only (`fs_rollback_diverged_nodes`), after the
+first commit and under `fs->global` EX, so nothing writes either tree in
+between -- and asks device 0's bootstrap what freeing it gives
+(`stm_bootstrap_free_credit`): the nodes allocated now and in no PENDING
+entry, each once, and the whole groups every node of which is such a
+node. A group that also holds a node available now is not counted: the
+commit's own reserves may take that node (a unit takes eight holes from
+partly used groups), so only a group made of freed nodes surely comes back
+whole. The counts come off the deletes' reserve term (`fs_admit_reserve`
+with `credit`), never off the op's own need, and stay with the epoch, so
+the commit's floor counts them as the admission did; an under-count only
+refuses. The freed nodes mostly share groups with nodes the restored tree
+keeps, so the credit helps a rollback at the wall mostly when the group
+term does not bind. It is recomputed after the pressure commit and taken
+back on a refusal (`fs_admit_priced_try`). A rollback that stops after its
+admission and before its swap (the floors or the swap refused) leaves the
+tree it would discard live: the credit goes, and so does the restored
+tree's price (`fs_admit_rollback_undo`). A free that fails (out of memory;
+a counted node is allocated and in no PENDING entry, so `STM_EINVAL` cannot
+reach one) leaks its node, as before vote 174. After the frees the
+rollback holds its credit to what they gave (`fs_rollback_frees_stand`).
+With every device-0 free answered OK, each counted node is PENDING at the
+commit's own target and the credit stands. With some failed, it reads the
+gain (`stm_bootstrap_freed_gain`: the set's nodes now PENDING at that
+target, and the whole groups made of them); a read that cannot allocate
+counts the credit less one node and one group per failed free, as a failed
+free keeps at most one counted node and spoils at most one counted group.
+Short of the credit, the credit drops to the gain and the epoch's
+admission is asked again; only if it no longer fits does the rollback stop
+wedged before its second commit, crash-equivalent, since the next epoch
+would be short of the reserve that commit is floored on.
+
 **Trees no op writes.** Admission reads every dataset's debt each epoch,
 which opens its engine. An engine with nothing to commit -- a durable
 tree, no delta minted past what the last finalized commit consumed, the
@@ -355,7 +391,8 @@ pass the epoch's bound for it, when the stores grow past their claims
 its inserts admitted (`fs_iou_spend`; a retry after a drain that failed
 and kept its run is excused up to what that drain took from the IOU),
 when a floored commit leaves less
-than the reserve it kept, when a minimal delete after a floored
+than the whole reserve (crediting neither the store units it holds nor a
+rollback's frees), when a minimal delete after a floored
 commit charges more store units than that reserve held, and when any
 commit after an epoch whose whole deletes' reserve fit what it had
 available leaves the next epoch, pricing its trees afresh, needing a larger
@@ -363,7 +400,8 @@ reserve than is available (`fs_admit_reset`; a pool mounted short of the
 reserve is held to it from the first epoch that has it, and so is the
 epoch in which a dataset no epoch read since mount first reads), and when
 a rollback priced its dataset's delete otherwise than the next epoch reads
-it on the restored tree.
+it on the restored tree, and when a rollback's frees all land but give
+less than its admission credited.
 Test fixtures that write below the fs claim with
 `stm_fs_claim_raw_for_test`. Early reuse of PENDING nodes is not reached
 through the fs at the wall: about 129 of 504 nodes stay free at an 8 MiB

@@ -232,6 +232,49 @@ void stm_fs_set_rollback_swap_hook_for_test(stm_fs *fs,
 void stm_fs_fail_next_rollback_swap_for_test(stm_fs *fs, stm_status fail);
 
 /*
+ * Make `n` of the frees of device-0 nodes snapshot rollbacks reclaim --
+ * one in every `every` (0 or 1: each), from the next -- answer `fail`
+ * without freeing, as a free out of memory does. STM_OK disarms.
+ */
+void stm_fs_fail_rollback_node_frees_for_test(stm_fs *fs, stm_status fail,
+                                              uint32_t n, uint32_t every);
+
+/*
+ * Make the next snapshot rollback's raise of its dataset's floors answer
+ * `fail` without raising them (after its admission, before its swap).
+ * One-shot; STM_OK disarms.
+ */
+void stm_fs_fail_next_rollback_floors_for_test(stm_fs *fs, stm_status fail);
+
+/*
+ * Make the next credited snapshot rollback hold its credit to its frees
+ * without reading what they gave, as when that read cannot allocate.
+ * One-shot.
+ */
+void stm_fs_leave_next_rollback_gain_unread_for_test(stm_fs *fs);
+
+/*
+ * What the last credited snapshot rollback's frees gave (`gain_known`
+ * false: bounded, not read) and the credit it kept after them.
+ */
+void stm_fs_rollback_settle_for_test(stm_fs *fs, bool *gain_known,
+                                     uint64_t *gain_n, uint64_t *gain_g,
+                                     uint64_t *settled_n, uint64_t *settled_g);
+
+/*
+ * With `off`, a snapshot rollback's admission credits nothing for the
+ * nodes its commit frees, as before vote 174; false restores the credit.
+ */
+void stm_fs_set_rollback_credit_off_for_test(stm_fs *fs, bool off);
+
+/*
+ * What the last snapshot rollback's admission credited for the nodes its
+ * commit frees (stm_sync_meta_free_credit), as last asked.
+ */
+void stm_fs_rollback_credit_for_test(stm_fs *fs, uint64_t *out_nodes,
+                                     uint64_t *out_groups);
+
+/*
  * Make the next dataset destroy fail with `fail` after every change and
  * before its last commit, as that commit failing would: the fs wedges.
  * One-shot; STM_OK disarms.

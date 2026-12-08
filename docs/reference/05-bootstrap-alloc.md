@@ -237,6 +237,21 @@ bootstrap states it exactly:
   open and still hold, and how many are aligned -- store copies, each
   freed by the commit that next rewrites its store; admission's reserve
   credits them.
+- `stm_bootstrap_free_credit(a, paddrs, n, &nodes, &groups)`: what
+  freeing the one-node reservations at `paddrs` (duplicates allowed) would
+  give the commit after the one that frees them, beyond what it has
+  anyway -- the nodes allocated now and in no PENDING entry, each once,
+  and the whole groups all eight of whose nodes are such nodes (a short
+  last group never counts). A group that also holds a node available now
+  is not counted, as the freeing commit's own reserves may take that node.
+  Read-only, into scratch bitmaps; `STM_ENOMEM` leaves both counts 0. A
+  snapshot rollback's admission credits its second commit's frees with it
+  (31.2.3).
+- `stm_bootstrap_freed_gain(a, free_gen, paddrs, n, &nodes, &groups)`: the
+  counterpart after the frees -- the nodes of `paddrs` now in a PENDING
+  entry stamped `free_gen`, and the whole groups all eight of whose nodes
+  are such nodes. The rollback holds its credit to this once its frees are
+  done.
 
 ### Mount-time reconcile (#791)
 

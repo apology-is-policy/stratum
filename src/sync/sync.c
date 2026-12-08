@@ -14801,6 +14801,59 @@ stm_status stm_sync_meta_avail(stm_sync *s, uint64_t *out_nodes,
     return rc;
 }
 
+stm_status stm_sync_meta_free_credit(stm_sync *s, const uint64_t *paddrs,
+                                     size_t n, uint64_t *out_nodes,
+                                     uint64_t *out_groups)
+{
+    if (!s || !out_nodes || !out_groups || (n && !paddrs)) return STM_EINVAL;
+    *out_nodes = *out_groups = 0;
+    uint64_t *mine = NULL;
+    size_t m = 0;
+    if (n) {
+        mine = malloc(n * sizeof *mine);
+        if (!mine) return STM_ENOMEM;
+        for (size_t i = 0; i < n; i++)
+            if (stm_paddr_device(paddrs[i]) == 0u) mine[m++] = paddrs[i];
+    }
+    stm_status rc = STM_OK;
+    stm_pool_lock_shared(s->pool);
+    pthread_mutex_lock(&s->lock);
+    if (s->allocs[0] && m)
+        rc = stm_bootstrap_free_credit(stm_alloc_bootstrap(s->allocs[0]),
+                                       mine, m, out_nodes, out_groups);
+    pthread_mutex_unlock(&s->lock);
+    stm_pool_unlock_shared(s->pool);
+    free(mine);
+    return rc;
+}
+
+stm_status stm_sync_meta_freed_gain(stm_sync *s, const uint64_t *paddrs,
+                                    size_t n, uint64_t *out_nodes,
+                                    uint64_t *out_groups)
+{
+    if (!s || !out_nodes || !out_groups || (n && !paddrs)) return STM_EINVAL;
+    *out_nodes = *out_groups = 0;
+    uint64_t *mine = NULL;
+    size_t m = 0;
+    if (n) {
+        mine = malloc(n * sizeof *mine);
+        if (!mine) return STM_ENOMEM;
+        for (size_t i = 0; i < n; i++)
+            if (stm_paddr_device(paddrs[i]) == 0u) mine[m++] = paddrs[i];
+    }
+    stm_status rc = STM_OK;
+    stm_pool_lock_shared(s->pool);
+    pthread_mutex_lock(&s->lock);
+    if (s->allocs[0] && m)
+        rc = stm_bootstrap_freed_gain(stm_alloc_bootstrap(s->allocs[0]),
+                                      s->current_gen, mine, m, out_nodes,
+                                      out_groups);
+    pthread_mutex_unlock(&s->lock);
+    stm_pool_unlock_shared(s->pool);
+    free(mine);
+    return rc;
+}
+
 stm_status stm_sync_meta_held_units(stm_sync *s, uint64_t *out_units,
                                     uint64_t *out_aligned)
 {

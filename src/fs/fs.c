@@ -416,6 +416,9 @@ struct stm_fs {
     stm_status             admit_err;     /* the last epoch's failed read */
     uint64_t               admit_avail_n, admit_avail_g, admit_avail_h;
     uint64_t               admit_held_units, admit_held_aligned;
+    /* What a rollback's commit frees, which the commit after it finds
+     * available: credited against the reserve this epoch keeps. */
+    uint64_t               admit_freed_n, admit_freed_g;
     stm_sync_store_sizes   admit_sizes;
     stm_sync_store_growth  admit_growth;
     uint64_t               admit_engines; /* sum of the entries' bounds */
@@ -474,6 +477,15 @@ struct stm_fs {
     stm_fs_rollback_swap_hook rollback_swap_hook;
     void *rollback_swap_hook_arg;
     stm_status rollback_swap_fail_next;
+    stm_status rollback_node_free_fail;
+    uint32_t   rollback_node_free_fail_n;  /* device-0 frees to fail */
+    uint32_t   rollback_node_free_fail_every, rollback_node_free_seen;
+    stm_status rollback_floors_fail_next;
+    uint64_t   rollback_credit_n, rollback_credit_g;
+    bool       rollback_gain_unread_next, rollback_gain_known;
+    uint64_t   rollback_gain_n, rollback_gain_g;
+    uint64_t   rollback_settled_n, rollback_settled_g;
+    bool       rollback_credit_off;
     stm_status destroy_commit_fail_next;
     void (*destroy_between_walks_hook)(void *arg);
     void *destroy_between_walks_hook_arg;
@@ -840,8 +852,10 @@ static uint64_t fs_admit_units(const stm_fs *fs,
  * rewrites (free to the next commit; a failed free fails the commit), and
  * leaves its charge for the others unwritten (a store it does not rewrite
  * is the size that copy was written at), so each such unit is owed back
- * as eight nodes and each aligned one as a whole group. Without, the
- * reserve as the delete needs it. Caller holds admit_mu. */
+ * as eight nodes and each aligned one as a whole group; and less what a
+ * rollback's commit frees (admit_freed_*), which it cannot take itself
+ * and the next commit finds available. Without, the reserve as the delete
+ * needs it. Caller holds admit_mu. */
 static uint64_t fs_admit_reserve_engines(const stm_fs *fs)
 {
     uint64_t worst = 0;
@@ -864,8 +878,14 @@ static void fs_admit_reserve(const stm_fs *fs, const stm_sync_store_growth *g,
         ug = units > fs->admit_held_aligned
            ? units - fs->admit_held_aligned : 0;
     }
-    *out_n = fs_sat_add(b, fs_sat_mul(un, 8u));
-    *out_g = fs_sat_add(ug, fs_nodes_to_groups(b));
+    uint64_t rn = fs_sat_add(b, fs_sat_mul(un, 8u));
+    uint64_t rg = fs_sat_add(ug, fs_nodes_to_groups(b));
+    if (credit) {
+        rn = rn > fs->admit_freed_n ? rn - fs->admit_freed_n : 0;
+        rg = rg > fs->admit_freed_g ? rg - fs->admit_freed_g : 0;
+    }
+    *out_n = rn;
+    *out_g = rg;
 }
 
 static bool fs_admit_fits(const stm_fs *fs, const stm_sync_store_growth *g,
@@ -2950,6 +2970,7 @@ static void fs_admit_reset(stm_fs *fs)
         memset(&fs->admit_growth, 0, sizeof fs->admit_growth);
     }
     fs->admit_frag = fs->admit_xdrops = 0;
+    fs->admit_freed_n = fs->admit_freed_g = 0;
     if (fs->admit_ino_cap != 0u)
         memset(fs->admit_ino, 0, (size_t)fs->admit_ino_cap * sizeof *fs->admit_ino);
     fs->admit_ino_n = 0;
@@ -3227,7 +3248,9 @@ static stm_status fs_admit(stm_fs *fs)
  * less than `res`; a refusal puts the price back, so the pressure commit
  * keeps only the reserve its own epoch admitted. Caller holds fs->global
  * and no span. */
-static stm_status fs_admit_priced_try(stm_fs *fs, uint64_t ds, uint64_t res)
+static stm_status fs_admit_priced_try(stm_fs *fs, uint64_t ds, uint64_t res,
+                                      uint64_t freed_n, uint64_t freed_g,
+                                      uint64_t *out_keep)
 {
     fs_op_claim *oc = fs_claim_mine(fs);
     pthread_mutex_lock(&fs->admit_mu);
@@ -3236,15 +3259,116 @@ static stm_status fs_admit_priced_try(stm_fs *fs, uint64_t ds, uint64_t res)
     if (s == STM_OK) s = fs_admit_entry(fs, ds, &e);
     if (s == STM_OK) {
         uint64_t keep = e->res;
+        *out_keep = keep;
         if (res > keep) e->res = res;
+        fs->admit_freed_n = freed_n;
+        fs->admit_freed_g = freed_g;
         s = fs_admit_try_locked(fs, oc);
         if (s != STM_OK) {
             e = fs_admit_find(fs, ds);
             if (e) e->res = keep;
+            fs->admit_freed_n = fs->admit_freed_g = 0;
         }
     }
     pthread_mutex_unlock(&fs->admit_mu);
     return s;
+}
+
+/* What freeing `freed` gives the commit after the one that frees it
+ * (stm_sync_meta_free_credit); one that does not read counts nothing.
+ * Taken before admit_mu, as every sync lock is. */
+static void fs_admit_free_credit(stm_fs *fs, const uint64_t *freed, size_t n,
+                                 uint64_t *out_n, uint64_t *out_g)
+{
+    *out_n = *out_g = 0;
+    if (n && stm_sync_meta_free_credit(fs->sync, freed, n, out_n, out_g)
+             != STM_OK)
+        *out_n = *out_g = 0;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs->rollback_credit_off) *out_n = *out_g = 0;
+    fs->rollback_credit_n = *out_n;
+    fs->rollback_credit_g = *out_g;
+    fs->rollback_gain_known = false;
+    fs->rollback_gain_n = fs->rollback_gain_g = 0;
+    fs->rollback_settled_n = *out_n;
+    fs->rollback_settled_g = *out_g;
+#endif
+}
+
+/* Whether this epoch's reserve counts on a rollback's frees. */
+static bool fs_admit_credited(stm_fs *fs)
+{
+    pthread_mutex_lock(&fs->admit_mu);
+    bool c = fs->admit_freed_n != 0u || fs->admit_freed_g != 0u;
+    pthread_mutex_unlock(&fs->admit_mu);
+    return c;
+}
+
+/* A rollback that stops after its admission and before its swap leaves
+ * the tree it would discard live: its frees will not happen and a delete
+ * there costs what it did, so the credit goes and dataset ds's price goes
+ * back to `keep`. Left priced on the tree it did not restore, the epoch's
+ * next commit could be floored on more than the pool holds, which the
+ * credit admitted past. */
+static void fs_admit_rollback_undo(stm_fs *fs, uint64_t ds, uint64_t keep)
+{
+    pthread_mutex_lock(&fs->admit_mu);
+    fs->admit_freed_n = fs->admit_freed_g = 0;
+    fs_admit_eng *e = fs_admit_find(fs, ds);
+    if (e) e->res = keep;
+    pthread_mutex_unlock(&fs->admit_mu);
+}
+
+/* A credited rollback's frees, `fails` of which on device 0 answered an
+ * error: when `known`, they gave `got_n` nodes and `got_g` groups to the
+ * commit after its own (stm_sync_meta_freed_gain). Unread, the gain is the
+ * credit less one node and one group per failed free -- a free that fails
+ * keeps at most one counted node and spoils at most one counted group --
+ * which needs no allocation where one may just have failed; with none
+ * failed, every counted node is PENDING at the commit's target and the
+ * credit stands. Short of the credit, the credit drops to the gain and the
+ * epoch's admission is asked again: false when it no longer fits, as the
+ * commit would be floored on more than the pool can leave. */
+static bool fs_admit_rollback_settle(stm_fs *fs, bool known, uint64_t got_n,
+                                     uint64_t got_g, uint64_t fails)
+{
+    pthread_mutex_lock(&fs->admit_mu);
+    uint64_t fn = fs->admit_freed_n, fg = fs->admit_freed_g;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (known && fails == 0u && (got_n < fn || got_g < fg)) {
+        fprintf(stderr, "STRATUM-FS TESTING: a rollback's frees all landed "
+                "and gave %llu nodes / %llu groups, short of the %llu / %llu "
+                "its admission credited\n", (unsigned long long)got_n,
+                (unsigned long long)got_g, (unsigned long long)fn,
+                (unsigned long long)fg);
+        abort();
+    }
+#endif
+    if (!known) {
+        got_n = fn > fails ? fn - fails : 0;
+        got_g = fg > fails ? fg - fails : 0;
+    }
+    if (got_n < fs->admit_freed_n) fs->admit_freed_n = got_n;
+    if (got_g < fs->admit_freed_g) fs->admit_freed_g = got_g;
+    bool fits = true;
+    if (fs->admit_freed_n != fn || fs->admit_freed_g != fg) {
+        fits = fs->admit_err == STM_OK;
+        if (fits) {
+            uint64_t units = fs_admit_units(fs, &fs->admit_growth,
+                                            fs->admit_engines);
+            fits = fs_admit_fits(fs, &fs->admit_growth, fs->admit_engines,
+                                 units, true);
+        }
+    }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    fs->rollback_gain_known = known;
+    fs->rollback_gain_n = got_n;
+    fs->rollback_gain_g = got_g;
+    fs->rollback_settled_n = fs->admit_freed_n;
+    fs->rollback_settled_g = fs->admit_freed_g;
+#endif
+    pthread_mutex_unlock(&fs->admit_mu);
+    return fits;
 }
 
 /* A rollback's second commit writes no engine node (nothing writes a
@@ -3255,24 +3379,30 @@ static stm_status fs_admit_priced_try(stm_fs *fs, uint64_t ds, uint64_t res)
  * so it claims nothing. It keeps the deletes' reserve, with the rolled
  * back dataset's minimal delete priced on the tree the swap makes live,
  * `res`: the next epoch reads that tree's debt and keeps its delete, and
- * this commit has to leave room for it. Refused, commit once and ask
- * again, as fs_admit. Caller holds fs->global EX and no span. */
-static stm_status fs_admit_rollback(stm_fs *fs, uint64_t ds, uint64_t res)
+ * this commit has to leave room for it -- less what freeing `freed` (the
+ * old tree's nodes the reclaim frees) gives the commit after it, which
+ * this commit cannot take (vote 174; an under-count only refuses). The
+ * credit stays with the epoch, so the commit's floor counts it too; a
+ * refusal takes it back before the pressure commit, which frees none of
+ * them. One try (`first` the rollback's first): refused, the caller
+ * commits once and asks again, as fs_admit (fs_rollback_admit). Caller
+ * holds fs->global EX and no span. */
+static stm_status fs_admit_rollback(stm_fs *fs, uint64_t ds, uint64_t res,
+                                    const uint64_t *freed, size_t n_freed,
+                                    bool first, uint64_t *out_keep)
 {
-    fs_mark_growing(fs);
-    stm_status s;
+    if (first) {
+        fs_mark_growing(fs);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (fs->refuse_admits != 0u) {
-        fs->refuse_admits--;
-        s = STM_ENOSPC;
-    } else
+        if (fs->refuse_admits != 0u) {
+            fs->refuse_admits--;
+            return STM_ENOSPC;
+        }
 #endif
-    s = fs_admit_priced_try(fs, ds, res);
-    if (s != STM_ENOSPC) return s;
-    s = fs_pressure_commit_locked(fs);
-    if (s != STM_OK) return s;
-    fs_claim_remeasure(fs);
-    return fs_admit_priced_try(fs, ds, res);
+    }
+    uint64_t fn = 0, fg = 0;
+    fs_admit_free_credit(fs, freed, n_freed, &fn, &fg);
+    return fs_admit_priced_try(fs, ds, res, fn, fg, out_keep);
 }
 
 /* Let the epoch's free runs grow by one, as fs_admit_split_locked.
@@ -6639,6 +6769,48 @@ void stm_fs_set_rollback_swap_hook_for_test(stm_fs *fs,
 void stm_fs_fail_next_rollback_swap_for_test(stm_fs *fs, stm_status fail)
 {
     fs->rollback_swap_fail_next = fail;
+}
+
+void stm_fs_fail_rollback_node_frees_for_test(stm_fs *fs, stm_status fail,
+                                              uint32_t n, uint32_t every)
+{
+    fs->rollback_node_free_fail = fail;
+    fs->rollback_node_free_fail_n = fail == STM_OK ? 0u : n;
+    fs->rollback_node_free_fail_every = every ? every : 1u;
+    fs->rollback_node_free_seen = 0;
+}
+
+void stm_fs_fail_next_rollback_floors_for_test(stm_fs *fs, stm_status fail)
+{
+    fs->rollback_floors_fail_next = fail;
+}
+
+void stm_fs_leave_next_rollback_gain_unread_for_test(stm_fs *fs)
+{
+    fs->rollback_gain_unread_next = true;
+}
+
+void stm_fs_rollback_settle_for_test(stm_fs *fs, bool *gain_known,
+                                     uint64_t *gain_n, uint64_t *gain_g,
+                                     uint64_t *settled_n, uint64_t *settled_g)
+{
+    *gain_known = fs->rollback_gain_known;
+    *gain_n     = fs->rollback_gain_n;
+    *gain_g     = fs->rollback_gain_g;
+    *settled_n  = fs->rollback_settled_n;
+    *settled_g  = fs->rollback_settled_g;
+}
+
+void stm_fs_set_rollback_credit_off_for_test(stm_fs *fs, bool off)
+{
+    fs->rollback_credit_off = off;
+}
+
+void stm_fs_rollback_credit_for_test(stm_fs *fs, uint64_t *out_nodes,
+                                     uint64_t *out_groups)
+{
+    *out_nodes  = fs->rollback_credit_n;
+    *out_groups = fs->rollback_credit_g;
 }
 
 void stm_fs_fail_next_destroy_commit_for_test(stm_fs *fs, stm_status fail)
@@ -14304,15 +14476,24 @@ static int fs_rb_paddr_cmp(const void *a, const void *b)
  * `free_gen < committed_gen` predicate (R50 P2-1) keeps the block out
  * of reuse until a later commit, so no (paddr, write_gen) is reissued.
  *
+ * Two halves, so that the admission can credit the frees before anything
+ * changes (vote 174): this one reads both trees and leaves the diverged
+ * set in `out`, sorted and without duplicates (empty when either walk
+ * fails); fs_rollback_free_diverged_nodes frees it after the swap.
+ * Nothing writes the old tree in between (fs->global EX).
+ *
  * Caller holds fs->global EX.
  */
-static void fs_rollback_reclaim_diverged_nodes(
+static void fs_rollback_diverged_nodes(
         stm_fs *fs, stm_dataset_index *didx, uint64_t dataset_id,
         uint64_t old_paddr, uint64_t old_gen, const uint8_t old_csum[32],
-        uint64_t snap_paddr, uint64_t snap_gen, const uint8_t snap_csum[32])
+        uint64_t snap_paddr, uint64_t snap_gen, const uint8_t snap_csum[32],
+        fs_rb_paddr_set *out)
 {
+    (void)fs;
     fs_rb_paddr_set old_set  = {0};
     fs_rb_paddr_set snap_set = {0};
+    *out = (fs_rb_paddr_set){0};
 
     /* Snapshot tree first: an incomplete snap_set must abort the whole
      * reclaim — a missing snap paddr would mis-classify a shared node
@@ -14334,28 +14515,133 @@ static void fs_rollback_reclaim_diverged_nodes(
     if (old_set.n > 1)
         qsort(old_set.v,  old_set.n,  sizeof *old_set.v,  fs_rb_paddr_cmp);
 
-    uint64_t free_gen = stm_sync_current_gen(fs->sync);
-    size_t   j = 0;
+    /* The diverged set overwrites old_set in place: it is never longer. */
+    size_t j = 0, k = 0;
     for (size_t i = 0; i < old_set.n; i++) {
         uint64_t p = old_set.v[i];
         if (i > 0 && p == old_set.v[i - 1]) continue;       /* dedup */
         while (j < snap_set.n && snap_set.v[j] < p) j++;
         if (j < snap_set.n && snap_set.v[j] == p) continue; /* shared — KEEP */
-
-        /* p is diverged: bootstrap-class, per-device routed. A free
-         * failure (device gone / no bootstrap) leaks p — best-effort,
-         * continue. */
-        uint16_t did = stm_paddr_device(p);
-        stm_alloc *a = stm_sync_alloc(fs->sync, did);
-        if (!a) continue;
-        stm_bootstrap *boot = stm_alloc_bootstrap(a);
-        if (!boot) continue;
-        (void)stm_bootstrap_free(boot, p, STM_BOOTSTRAP_NODE_BLOCKS, free_gen);
+        old_set.v[k++] = p;
     }
+    out->v   = old_set.v;
+    out->n   = k;
+    out->cap = old_set.cap;
+    old_set.v = NULL;
 
 done:
     free(old_set.v);
     free(snap_set.v);
+}
+
+/* Free the diverged set fs_rollback_diverged_nodes read, each node to
+ * its device's bootstrap at the sync's current gen. A free that fails
+ * (device gone, out of memory) leaks its node -- best-effort, never a
+ * corruption -- and the first failure on device 0, whose space the
+ * admission counts, is returned: the caller stops wedged when the epoch
+ * credited these frees. Caller holds fs->global EX. */
+static stm_status fs_rollback_free_diverged_nodes(stm_fs *fs,
+                                                  const fs_rb_paddr_set *set,
+                                                  uint64_t *out_fails)
+{
+    uint64_t free_gen = stm_sync_current_gen(fs->sync);
+    stm_status first = STM_OK;
+    *out_fails = 0;
+    for (size_t i = 0; i < set->n; i++) {
+        uint64_t p = set->v[i];
+        uint16_t did = stm_paddr_device(p);
+        stm_alloc *a = stm_sync_alloc(fs->sync, did);
+        stm_bootstrap *boot = a ? stm_alloc_bootstrap(a) : NULL;
+        stm_status fr = STM_EINVAL;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        if (did == 0u && fs->rollback_node_free_fail_n != 0u &&
+            fs->rollback_node_free_seen++ %
+                fs->rollback_node_free_fail_every == 0u) {
+            fs->rollback_node_free_fail_n--;
+            fr = fs->rollback_node_free_fail;
+            boot = NULL;
+        }
+#endif
+        if (boot)
+            fr = stm_bootstrap_free(boot, p, STM_BOOTSTRAP_NODE_BLOCKS,
+                                    free_gen);
+        if (fr != STM_OK && did == 0u) {
+            if (first == STM_OK) first = fr;
+            (*out_fails)++;
+        }
+    }
+    return first;
+}
+
+/* Dataset ds's live triple, read after a commit into *de_old, and the
+ * nodes of that tree the snapshot's tree (snap_*) does not share, into
+ * *out. False when the lookup misses: that only disables the reclaim (the
+ * leak is nonce-safe); set_engine_root's is the presence refusal. */
+static bool fs_rollback_read_diverged(
+        stm_fs *fs, stm_dataset_index *didx, uint64_t ds,
+        uint64_t snap_paddr, uint64_t snap_gen, const uint8_t snap_csum[32],
+        stm_dataset_entry *de_old, fs_rb_paddr_set *out)
+{
+    free(out->v);
+    *out = (fs_rb_paddr_set){0};
+    if (stm_dataset_lookup(didx, ds, de_old) != STM_OK) return false;
+    fs_rollback_diverged_nodes(fs, didx, ds, de_old->di_tree_root,
+                               de_old->di_root_gen, de_old->di_root_csum,
+                               snap_paddr, snap_gen, snap_csum, out);
+    return true;
+}
+
+/* Admit a rollback's second commit (fs_admit_rollback), counting the nodes
+ * it frees, read here; refused, commit once and ask again, reading them
+ * afresh: the set the credit counts is the set the reclaim frees, read
+ * from the tree as the epoch the commit joins has it. Caller holds
+ * fs->global EX and no span; *diverged is the caller's to free on every
+ * return. */
+static stm_status fs_rollback_admit(
+        stm_fs *fs, stm_dataset_index *didx, uint64_t ds,
+        uint64_t snap_paddr, uint64_t snap_gen, const uint8_t snap_csum[32],
+        uint64_t res, stm_dataset_entry *de_old, bool *have_old,
+        fs_rb_paddr_set *diverged, uint64_t *out_keep)
+{
+    *have_old = fs_rollback_read_diverged(fs, didx, ds, snap_paddr, snap_gen,
+                                          snap_csum, de_old, diverged);
+    stm_status s = fs_admit_rollback(fs, ds, res, diverged->v, diverged->n,
+                                     true, out_keep);
+    if (s != STM_ENOSPC) return s;
+    s = fs_pressure_commit_locked(fs);
+    if (s != STM_OK) return s;
+    fs_claim_remeasure(fs);
+    *have_old = fs_rollback_read_diverged(fs, didx, ds, snap_paddr, snap_gen,
+                                          snap_csum, de_old, diverged);
+    return fs_admit_rollback(fs, ds, res, diverged->v, diverged->n, false,
+                             out_keep);
+}
+
+/* Whether the epoch stands on what the reclaim's frees of `set` gave,
+ * `fails` of them on device 0 having failed: the credit is held to it
+ * (fs_admit_rollback_settle), read only when a free failed -- TESTING
+ * builds read it always, to hold it to the credit. An epoch that credited
+ * nothing counted on none of them. */
+static bool fs_rollback_frees_stand(stm_fs *fs, const fs_rb_paddr_set *set,
+                                    uint64_t fails)
+{
+    if (!fs_admit_credited(fs)) return true;
+    uint64_t got_n = 0, got_g = 0;
+    bool read = fails != 0u;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    read = true;
+#endif
+    bool known = read &&
+                 (set->n == 0 ||
+                  stm_sync_meta_freed_gain(fs->sync, set->v, set->n, &got_n,
+                                           &got_g) == STM_OK);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs->rollback_gain_unread_next) {
+        fs->rollback_gain_unread_next = false;
+        known = false;
+    }
+#endif
+    return fs_admit_rollback_settle(fs, known, got_n, got_g, fails);
 }
 
 /*
@@ -14436,7 +14722,7 @@ static stm_status fs_rollback_set_view_counts(stm_fs *fs, const fs_rb_paddr_set 
  *
  * SPEC: dead_list.tla::Rollback — the data-tier projection of the
  *       live-divergence term `live_blocks \ snap_view_blocks[s]`. The
- *       siblings fs_rollback_reclaim_diverged_nodes (9.7-impl-4b)
+ *       siblings fs_rollback_free_diverged_nodes (9.7-impl-4b)
  *       cover the metadata-NODE (bootstrap) tier and
  *       fs_rollback_reclaim_diverged_cold (9.7-impl-4c-ii) the
  *       COLD-extent (CAS) tier. Still leaked, forward-noted: the
@@ -14451,7 +14737,7 @@ static stm_status fs_rollback_set_view_counts(stm_fs *fs, const fs_rb_paddr_set 
  * has the counts of the rest.
  *
  * Older and newer snapshots: see the matching note on
- * fs_rollback_reclaim_diverged_nodes.
+ * fs_rollback_free_diverged_nodes.
  *
  * BEST-EFFORT: any walk / collect / per-paddr free failure leaves the
  * unreclaimed remainder LEAKED — a space cost, never a corruption (a
@@ -14589,7 +14875,7 @@ static bool fs_rb_cold_minus(const fs_rb_cold_set *a, const fs_rb_cold_set *b,
  *
  * SPEC: dead_list.tla::Rollback — the cold-tier projection of the
  *       live-divergence term `live_blocks \ snap_view_blocks[s]`. The
- *       siblings fs_rollback_reclaim_diverged_nodes (9.7-impl-4b,
+ *       siblings fs_rollback_free_diverged_nodes (9.7-impl-4b,
  *       bootstrap NODE tier) and fs_rollback_reclaim_diverged_extents
  *       (9.7-impl-4c, stm_alloc HOT-replica tier) cover the two
  *       physical-block tiers. With this tier the rollback reclaims the
@@ -15364,7 +15650,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * Scope — impl-4 shipped the SWAP only. 9.7-impl-4b + 4c + 4c-ii +
      * 4c-iii reclaim the whole post-snapshot live-divergence + the
      * target's own dead-list garbage: 4b the metadata-NODE / spill tier
-     * (fs_rollback_reclaim_diverged_nodes, bootstrap class), 4c the
+     * (fs_rollback_free_diverged_nodes, bootstrap class), 4c the
      * DATA-extent replica tier (fs_rollback_reclaim_diverged_extents,
      * stm_alloc class), 4c-ii the COLD-extent tier
      * (fs_rollback_reclaim_diverged_cold, CAS refcount), 4c-iii the
@@ -15550,9 +15836,21 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
 #endif
 
     /* What follows joins the second commit, admitted here: refused, the
-     * rollback stops as the refusals below do, at the first commit. */
-    s = fs_admit_rollback(fs, dataset_id, restored_res);
+     * rollback stops as the refusals below do, at the first commit. The
+     * admission reads the pre-rollback live root triple (9.7-impl-4b: the
+     * source tree of the metadata-node divergence walk) BEFORE the swap
+     * below overwrites the dataset slot, and the nodes the second commit
+     * frees from it, which it credits and the reclaim below frees. */
+    stm_dataset_entry de_old;
+    memset(&de_old, 0, sizeof de_old);
+    bool have_old_root = false;
+    fs_rb_paddr_set diverged = {0};
+    uint64_t price_kept = 0;
+    s = fs_rollback_admit(fs, didx, dataset_id, entry.tree_root_paddr,
+                          entry.root_gen, entry.root_csum, restored_res,
+                          &de_old, &have_old_root, &diverged, &price_kept);
     if (s != STM_OK) {
+        free(diverged.v);
         free(view_data.v);
         free(newer_ids);
         free(detached);
@@ -15560,24 +15858,21 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         return s;
     }
 
-    /* 9.7-impl-4b: capture the pre-rollback live root triple BEFORE the
-     * swap below overwrites the dataset slot -- it is the source tree of
-     * the metadata-node divergence walk. A lookup miss here only
-     * disables reclamation (the leak is nonce-safe -- see
-     * fs_rollback_reclaim_diverged_nodes); the authoritative dataset-
-     * presence refusal is set_engine_root's, below. */
-    stm_dataset_entry de_old;
-    bool have_old_root =
-        (stm_dataset_lookup(didx, dataset_id, &de_old) == STM_OK);
-
     /* The tree the swap below discards issued every si_gen and si_cvers a
      * live fid or Larder entry may still hold, and the rolled-back tree
      * knows none of them: raise the dataset's floors past them while the
      * tree is still here, so no reuse or content bump after the rollback
      * issues one again. */
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    s = fs->rollback_floors_fail_next;
+    fs->rollback_floors_fail_next = STM_OK;
+    if (s == STM_OK)
+#endif
     s = stm_inode_dsstate_raise_floors(stm_sync_inode_index(fs->sync),
                                        dataset_id);
     if (s != STM_OK) {
+        fs_admit_rollback_undo(fs, dataset_id, price_kept);
+        free(diverged.v);
         free(view_data.v);
         free(newer_ids);
         free(detached);
@@ -15618,6 +15913,8 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
          * is not PRESENT) or STM_ECORRUPT (DAMAGED, which the entry
          * refused first) — and it refuses as a clean no-op (it bails
          * before mutating the slot). No wedge: the tree is as committed. */
+        fs_admit_rollback_undo(fs, dataset_id, price_kept);
+        free(diverged.v);
         free(view_data.v);
         free(newer_ids);
         free(detached);
@@ -15643,6 +15940,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
 
     s = fs_rollback_set_view_counts(fs, &view_data);
     if (s != STM_OK) {
+        free(diverged.v);
         free(view_data.v);
         free(newer_ids);
         free(detached);
@@ -15662,6 +15960,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
     bool newer_gone = n_newer == 0
         || fs_rollback_detach_newer_snaps(sidx, newer_ids, n_newer, detached);
     if (!newer_gone) {
+        free(diverged.v);
         free(view_data.v);
         fs_rb_detached_free(detached, n_newer);
         free(newer_ids);
@@ -15674,7 +15973,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * pre-rollback live tree but not from the snapshot's frozen tree.
      * FOUR tiers run here:
      *   - 9.7-impl-4b: the metadata-NODE / spill blocks (bootstrap
-     *     class) via fs_rollback_reclaim_diverged_nodes;
+     *     class) via fs_rollback_free_diverged_nodes;
      *   - 9.7-impl-4c: the DATA-extent replica blocks (stm_alloc class)
      *     via fs_rollback_reclaim_diverged_extents;
      *   - 9.7-impl-4c-ii: the COLD-extent CAS refcounts via
@@ -15698,9 +15997,25 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * term — which the impl-4d newer-snapshot cascade picks up after the
      * newer-snapshot refusal lifts. */
     if (have_old_root) {
-        fs_rollback_reclaim_diverged_nodes(fs, didx, dataset_id,
-                de_old.di_tree_root, de_old.di_root_gen, de_old.di_root_csum,
-                entry.tree_root_paddr, entry.root_gen, entry.root_csum);
+        /* A free that fails leaks its node. One the admission counted on
+         * comes out of the credit; if the epoch no longer fits without
+         * it, the next would be short of the reserve this commit is
+         * floored on: stop wedged before that commit, crash-equivalent as
+         * above. */
+        uint64_t fails = 0;
+        s = fs_rollback_free_diverged_nodes(fs, &diverged, &fails);
+        bool stands = fs_rollback_frees_stand(fs, &diverged, fails);
+        free(diverged.v);
+        diverged.v = NULL;
+        if (!stands) {
+            free(view_data.v);
+            fs_rb_detached_free(detached, n_newer);
+            free(newer_ids);
+            fs_mark_wedged_locked(fs);
+            stm_rwlock_unlock(&fs->global);
+            return s != STM_OK ? s : STM_ENOMEM;
+        }
+        s = STM_OK;
 
         /* The data-extent reclaim re-opens a throwaway engine at the
          * SAME de_old triple the node reclaim above just walked + freed

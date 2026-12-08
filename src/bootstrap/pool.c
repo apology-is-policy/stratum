@@ -1590,6 +1590,93 @@ uint64_t stm_bootstrap_total_nodes(const stm_bootstrap *a)
     return a ? a->total_nodes : 0;
 }
 
+stm_status stm_bootstrap_free_credit(const stm_bootstrap *a,
+                                     const uint64_t *paddrs, size_t n,
+                                     uint64_t *out_nodes, uint64_t *out_groups)
+{
+    if (!a || !out_nodes || !out_groups || (n && !paddrs)) return STM_EINVAL;
+    *out_nodes = *out_groups = 0;
+    if (n == 0 || a->bitmap_bytes == 0) return STM_OK;
+    uint8_t *pend = calloc(a->bitmap_bytes, 1);
+    uint8_t *gain = calloc(a->bitmap_bytes, 1);
+    if (!pend || !gain) {
+        free(pend);
+        free(gain);
+        return STM_ENOMEM;
+    }
+    /* A PENDING node is out of the reckoning whatever its stamp: one freed
+     * below the commit's target the commit may take itself, and freeing it
+     * again adds nothing. */
+    for (const pending_entry *e = a->pending_head; e; e = e->next) {
+        uint64_t first = 0;
+        if (!paddr_to_node(a, e->paddr, &first)) continue;
+        uint64_t k = e->nblocks / (uint64_t)STM_BOOTSTRAP_NODE_BLOCKS;
+        for (uint64_t i = 0; i < k && first + i < a->total_nodes; i++)
+            bit_set(pend, first + i);
+    }
+    uint64_t nodes = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t node = 0;
+        if (!paddr_to_node(a, paddrs[i], &node)) continue;
+        if (!bit_is_set(a->bitmap, node) || bit_is_set(pend, node) ||
+            bit_is_set(gain, node))
+            continue;
+        bit_set(gain, node);
+        nodes++;
+    }
+    /* Only a group every node of which the frees give: one that also needs
+     * a node available now may lose that node to the commit's own unit
+     * reserves, which take holes before they break a whole group. */
+    uint64_t groups = 0;
+    for (size_t g = 0; g < a->bitmap_bytes; g++)
+        if (group_mask(a, g) == 0xFFu && gain[g] == 0xFFu) groups++;
+    free(pend);
+    free(gain);
+    *out_nodes  = nodes;
+    *out_groups = groups;
+    return STM_OK;
+}
+
+stm_status stm_bootstrap_freed_gain(const stm_bootstrap *a, uint64_t free_gen,
+                                    const uint64_t *paddrs, size_t n,
+                                    uint64_t *out_nodes, uint64_t *out_groups)
+{
+    if (!a || !out_nodes || !out_groups || (n && !paddrs)) return STM_EINVAL;
+    *out_nodes = *out_groups = 0;
+    if (n == 0 || a->bitmap_bytes == 0) return STM_OK;
+    uint8_t *at  = calloc(a->bitmap_bytes, 1);
+    uint8_t *got = calloc(a->bitmap_bytes, 1);
+    if (!at || !got) {
+        free(at);
+        free(got);
+        return STM_ENOMEM;
+    }
+    for (const pending_entry *e = a->pending_head; e; e = e->next) {
+        if (e->free_gen != free_gen) continue;
+        uint64_t first = 0;
+        if (!paddr_to_node(a, e->paddr, &first)) continue;
+        uint64_t k = e->nblocks / (uint64_t)STM_BOOTSTRAP_NODE_BLOCKS;
+        for (uint64_t i = 0; i < k && first + i < a->total_nodes; i++)
+            bit_set(at, first + i);
+    }
+    uint64_t nodes = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t node = 0;
+        if (!paddr_to_node(a, paddrs[i], &node)) continue;
+        if (!bit_is_set(at, node) || bit_is_set(got, node)) continue;
+        bit_set(got, node);
+        nodes++;
+    }
+    uint64_t groups = 0;
+    for (size_t g = 0; g < a->bitmap_bytes; g++)
+        if (group_mask(a, g) == 0xFFu && got[g] == 0xFFu) groups++;
+    free(at);
+    free(got);
+    *out_nodes  = nodes;
+    *out_groups = groups;
+    return STM_OK;
+}
+
 static void avail_end(stm_bootstrap *a)
 {
     a->avail_live   = false;
