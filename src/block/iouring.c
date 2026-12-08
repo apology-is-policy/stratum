@@ -34,6 +34,9 @@
  *     every reaper that exits; from the submitter, an op meets at most one
  *     owner's exit, its first entry's. The reaper hands the op over and waits
  *     for the answer, so callbacks still run only on the reaper.
+ *   - A device is its opener's process's: a child after fork() shares the
+ *     ring but has no submitter, and what it put in or reaped would take the
+ *     parent's completions. Its ops answer STM_EIO and touch nothing.
  *   - d->lock is held from taking an SQE until the kernel has consumed it, so
  *     at most one SQE is ever unconsumed and an entry's result is about that
  *     one op.
@@ -97,6 +100,7 @@ typedef struct {
     pending          *handoff;        /* under lock: the op to put back in */
     bool              handoff_ok;
     bool              submitter_stop;
+    pid_t             opener;         /* the only process that may use the ring */
 
     bool              has_sqpoll;
 
@@ -109,7 +113,7 @@ typedef struct {
     bool              cancel_rests;        /* only entries of an op part done */
     int               cancel_errno;        /* what the knob's NOP answers */
     uint64_t          putbacks[4];         /* under lock; tests only: by errno */
-    uint64_t          rests_in;            /* under lock; tests only: rests and retries */
+    uint64_t          rests_in;            /* under lock; tests only: rests and retries tried */
     uint64_t          rests_astray;        /* under lock; tests only: not the submitter's */
 } iouring_bdev;
 
@@ -118,9 +122,10 @@ enum { SUBMIT_RETRY_MS = 30000 };
 
 /* Entries of one op put back in a row, with no progress between, before it
  * fails STM_EIO. A cancel takes its owner's exit, and only an op's first
- * entry has an owner that can exit; an interrupt takes a signal. So this many
- * means the kernel will not run it, and a persistent -EAGAIN or a bad
- * buffer's -EFAULT ends here too. */
+ * entry has an owner that can exit, or the kernel failing to start a worker
+ * for it; an interrupt takes a signal. So this many means the kernel will
+ * not run it, and a persistent -EAGAIN or a bad buffer's -EFAULT ends here
+ * too. */
 enum { CANCEL_RETRIES = 64 };
 
 /* The answers an entry goes back in for (see the thread model), each with
@@ -159,6 +164,16 @@ static stm_status errno_to_status_ur(int e)
     case EROFS:        return STM_EROFS;
     default:           return STM_EIO;
     }
+}
+
+/* True in a child forked after the open (see the thread model). Checked
+ * before any lock: a lock held by a parent's thread at the fork stays held. */
+static bool forked(const iouring_bdev *d)
+{
+    if (getpid() == d->opener) return false;
+    fprintf(stderr, "stratum: io_uring device %s was opened by process %d; it cannot be used "
+                    "after a fork\n", d->base.path ? d->base.path : "", (int)d->opener);
+    return true;
 }
 
 static pending *pending_alloc(iouring_bdev *d)
@@ -406,6 +421,7 @@ static stm_status op_begin(iouring_bdev *d, stm_op_kind kind,
                            stm_bdev_completion_cb cb, void *user, size_t len,
                            pending **out_p, struct io_uring_sqe **out_sqe)
 {
+    if (forked(d)) return STM_EIO;
     pthread_mutex_lock(&d->lock);
     if (d->ring_dead) { pthread_mutex_unlock(&d->lock); return STM_EIO; }
     pending *p = pending_alloc(d);
@@ -720,6 +736,7 @@ static stm_status op_submit_fsync(stm_bdev *base,
 static int op_poll(stm_bdev *base, int max_events)
 {
     iouring_bdev *d = (iouring_bdev *)base;
+    if (forked(d)) return STM_EIO;
     pthread_mutex_lock(&d->cq_lock);
     bool seat = reap_begin_locked(d);
     pthread_mutex_unlock(&d->cq_lock);
@@ -735,6 +752,7 @@ static int op_poll(stm_bdev *base, int max_events)
 static int op_wait(stm_bdev *base, int max_events)
 {
     iouring_bdev *d = (iouring_bdev *)base;
+    if (forked(d)) return STM_EIO;
     pthread_mutex_lock(&d->cq_lock);
     if (!reap_begin_locked(d)) {
         pthread_cond_wait(&d->cq_cond, &d->cq_lock);
@@ -808,6 +826,7 @@ static stm_status op_register_buffers(stm_bdev *base, void **bufs,
                                       uint32_t nbufs, size_t buf_len)
 {
     iouring_bdev *d = (iouring_bdev *)base;
+    if (forked(d)) return STM_EIO;
     struct iovec *iov = calloc(nbufs, sizeof *iov);
     if (!iov) return STM_ENOMEM;
     for (uint32_t i = 0; i < nbufs; i++) {
@@ -845,6 +864,18 @@ static stm_status op_register_buffers(stm_bdev *base, void **bufs,
 static void op_close(stm_bdev *base)
 {
     iouring_bdev *d = (iouring_bdev *)base;
+
+    /* A forked child's: the in-flight ops and the submitter are the parent's.
+     * Drop this process's mapping and descriptors only; a lock or a condition
+     * a parent's thread held at the fork is not destroyed but left. */
+    if (forked(d)) {
+        io_uring_queue_exit(&d->ring);
+        if (d->fd >= 0) close(d->fd);
+        free(d->ptable);
+        free(d->base.path);
+        free(d);
+        return;
+    }
 
     while (atomic_load(&d->inflight) > 0) {
         struct io_uring_cqe *cqe = NULL;
@@ -949,6 +980,7 @@ stm_status stm_bdev_open_iouring(const char *path,
     d->base.read_only = opts->read_only;
     d->base.path      = strdup(path);
     d->fd             = fd;
+    d->opener         = getpid();
 
     uint32_t qd = opts->queue_depth ? opts->queue_depth : 512;
     d->queue_depth = qd;
@@ -970,15 +1002,19 @@ stm_status stm_bdev_open_iouring(const char *path,
     pthread_cond_init(&d->handed_cond, NULL);
 
     d->ptable = calloc(qd, sizeof *d->ptable);
-    /* The submitter takes no signal meant for the program; the kernel's
+    /* The submitter takes none of the program's signals, only the faults a
+     * bug in it raises, so a crash handler still runs there. The kernel's
      * notice to run an entry's retry is no signal and still reaches it. */
     int pc = EAGAIN;
     if (d->ptable) {
-        sigset_t all, old;
-        sigfillset(&all);
-        pthread_sigmask(SIG_SETMASK, &all, &old);
+        static const int faults[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGSYS };
+        sigset_t mask, old;
+        sigfillset(&mask);
+        for (size_t i = 0; i < sizeof faults / sizeof faults[0]; i++) sigdelset(&mask, faults[i]);
+        pthread_sigmask(SIG_SETMASK, &mask, &old);
         pc = pthread_create(&d->submitter, NULL, submitter_main, d);
         pthread_sigmask(SIG_SETMASK, &old, NULL);
+        if (pc == 0) (void)pthread_setname_np(d->submitter, "stm-uring-sub");
     }
     if (pc != 0) {
         io_uring_queue_exit(&d->ring);

@@ -18,8 +18,11 @@
 #include <time.h>
 #include <unistd.h>
 #if defined(__linux__)
+#include <dirent.h>
 #include <linux/magic.h>
+#include <signal.h>
 #include <sys/vfs.h>
+#include <sys/wait.h>
 #endif
 
 static char g_tmp_path[256];
@@ -550,7 +553,9 @@ static bool reap_with_threads_that_exit(stm_bdev *d, int fd, bool (*done)(void *
     while (!done(arg)) {
         reap_once r = { .d = d, .fd = fd, .n = 0 };
         pthread_t th;
-        STM_ASSERT_EQ(pthread_create(&th, NULL, reap_once_thread, &r), 0);
+        int pc = pthread_create(&th, NULL, reap_once_thread, &r);
+        STM_ASSERT_EQ(pc, 0);
+        if (pc != 0) return false;
         STM_ASSERT_EQ(pthread_join(th, NULL), 0);
         STM_ASSERT(r.n >= 0);
         if (r.n < 0) return false;
@@ -559,7 +564,7 @@ static bool reap_with_threads_that_exit(stm_bdev *d, int fd, bool (*done)(void *
             nanosleep(&t, NULL);
         }
         clock_gettime(CLOCK_MONOTONIC, &t1);
-        if (t1.tv_sec - t0.tv_sec > secs) return false;
+        if (t1.tv_sec - t0.tv_sec > secs) return done(arg);
     }
     return true;
 }
@@ -707,6 +712,110 @@ STM_TEST(bdev_iouring_a_cold_read_whose_thread_exits_completes) {
     if (stuck) return;   /* the kernel may still write r: leave both to the process's end */
     free(w);
     free(r);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* The thread named `name` in this process, one only, or 0. */
+static pid_t only_thread_named(const char *name)
+{
+    DIR *dir = opendir("/proc/self/task");
+    if (!dir) return 0;
+    pid_t found = 0;
+    unsigned n = 0;
+    struct dirent *e;
+    while ((e = readdir(dir)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char path[64], comm[32] = { 0 };
+        snprintf(path, sizeof path, "/proc/self/task/%s/comm", e->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        if (fgets(comm, sizeof comm, f)) comm[strcspn(comm, "\n")] = '\0';
+        fclose(f);
+        if (strcmp(comm, name) == 0) { found = (pid_t)atoi(e->d_name); n++; }
+    }
+    closedir(dir);
+    return n == 1 ? found : 0;
+}
+
+/* The submitter takes none of the program's signals, which a thread the program never made would
+ * otherwise take from it, but the faults a bug in it raises reach it, so a crash handler runs. */
+STM_TEST(bdev_iouring_the_submitter_takes_only_its_own_faults) {
+    stm_bdev *d = NULL;
+    if (!open_iouring("uring_sigmask", 0, &d)) return;
+    pid_t tid = only_thread_named("stm-uring-sub");
+    STM_ASSERT(tid > 0);
+    unsigned long long blk = 0;
+    bool read_it = false;
+    char path[64], line[128];
+    snprintf(path, sizeof path, "/proc/self/task/%d/status", (int)tid);
+    FILE *f = tid > 0 ? fopen(path, "r") : NULL;
+    while (f && fgets(line, sizeof line, f))
+        if (sscanf(line, "SigBlk: %llx", &blk) == 1) { read_it = true; break; }
+    if (f) fclose(f);
+    STM_ASSERT(read_it);
+    static const int blocked[] = { SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE, SIGALRM, SIGUSR1,
+                                   SIGUSR2, SIGCHLD, SIGWINCH };
+    static const int reach[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGSYS };
+    for (size_t i = 0; i < sizeof blocked / sizeof blocked[0]; i++)
+        STM_ASSERT((blk >> (blocked[i] - 1)) & 1u);
+    for (size_t i = 0; i < sizeof reach / sizeof reach[0]; i++)
+        STM_ASSERT_FALSE((blk >> (reach[i] - 1)) & 1u);
+    stm_bdev_close(d);
+    /* The close joins it. */
+    STM_ASSERT_EQ(only_thread_named("stm-uring-sub"), 0);
+    unlink(g_tmp_path);
+}
+
+/* A child after fork() shares its parent's ring but not the submitter, and what it put in or
+ * reaped would take the parent's completions. Every op that would touch the ring answers STM_EIO
+ * there, its close returns, and the parent's device goes on: nothing the child asked for landed. */
+STM_TEST(bdev_iouring_a_forked_child_cannot_use_its_parents_device) {
+    stm_bdev *d = NULL;
+    if (!open_iouring("uring_fork", 0, &d)) return;
+    STM_ASSERT_OK(stm_bdev_resize(d, 64 * 1024));
+    uint8_t w[4096], r[4096], zero[4096];
+    memset(w, 0x6b, sizeof w);
+    memset(zero, 0, sizeof zero);
+    STM_ASSERT_OK(stm_bdev_write(d, 0, w, sizeof w));
+    /* Were an entry to go in from the child, its rest would wait for a submitter it has not. */
+    (void)stm_bdev_iouring_short_for_test(d, 512, UINT_MAX);
+    fflush(NULL);
+    pid_t pid = fork();
+    STM_ASSERT(pid >= 0);
+    if (pid == 0) {
+        alarm(5);
+        int code = 0;
+        uint8_t b[4096];
+        void *bufs[1] = { b };
+        memset(b, 0x2c, sizeof b);
+        if (stm_bdev_write(d, 4096, b, sizeof b) != STM_EIO) code |= 1;
+        if (stm_bdev_read(d, 0, b, sizeof b) != STM_EIO) code |= 2;
+        if (stm_bdev_fsync(d) != STM_EIO) code |= 4;
+        rest_seen s = { .status = STM_EINVAL };
+        atomic_init(&s.hits, 0);
+        if (stm_bdev_submit_write(d, 8192, b, sizeof b, rest_done, &s) != STM_EIO) code |= 8;
+        if (stm_bdev_poll_completions(d, 4) >= 0) code |= 16;
+        if (stm_bdev_wait_completion(d, 4) >= 0) code |= 32;
+        if (stm_bdev_register_buffers(d, bufs, 1, sizeof b) != STM_EIO) code |= 64;
+        stm_bdev_close(d);
+        _exit(code);
+    }
+    int st = 0;
+    STM_ASSERT_EQ(waitpid(pid, &st, 0), pid);
+    STM_ASSERT(WIFEXITED(st));
+    STM_ASSERT_EQ(WIFEXITED(st) ? WEXITSTATUS(st) : -1, 0);
+    STM_ASSERT_OK(stm_bdev_write(d, 12288, w, sizeof w));
+    (void)stm_bdev_iouring_short_for_test(d, 0, 0);
+    memset(r, 0xff, sizeof r);
+    STM_ASSERT_OK(stm_bdev_read(d, 0, r, sizeof r));
+    STM_ASSERT_EQ(memcmp(w, r, sizeof r), 0);
+    STM_ASSERT_OK(stm_bdev_read(d, 4096, r, sizeof r));
+    STM_ASSERT_EQ(memcmp(zero, r, sizeof r), 0);
+    STM_ASSERT_OK(stm_bdev_read(d, 8192, r, sizeof r));
+    STM_ASSERT_EQ(memcmp(zero, r, sizeof r), 0);
+    STM_ASSERT_OK(stm_bdev_read(d, 12288, r, sizeof r));
+    STM_ASSERT_EQ(memcmp(w, r, sizeof r), 0);
     stm_bdev_close(d);
     unlink(g_tmp_path);
 }
