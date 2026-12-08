@@ -21,14 +21,19 @@
  *   - An entry belongs to the thread that put it in: when that thread exits,
  *     the kernel cancels its entries not yet started (-ECANCELED) and fails
  *     one whose retry it would run, such as a buffered read waiting for a
- *     page (-EFAULT). A reaper puts in the rest of other threads' ops, and an
- *     async op's thread may be gone before its entry runs. An entry that
- *     answers so, or is interrupted (-EINTR) or told to try again (-EAGAIN),
- *     goes back in from what the op has done, as a short entry's rest does: a
- *     buffered entry that moved part comes back as a short count, and an
- *     O_DIRECT one that moved bytes and answers an error anyway left the same
- *     bytes a positional read or write of that range writes or reads again
- *     (the kernel's own reissue rests on the same).
+ *     page (-EFAULT). An async op's thread may be gone before its first entry
+ *     runs. An entry that answers so, or is interrupted (-EINTR) or told to
+ *     try again (-EAGAIN), goes back in from what the op has done, as a short
+ *     entry's rest does: a buffered entry that moved part comes back as a
+ *     short count, and an O_DIRECT one that moved bytes and answers an error
+ *     anyway left the same bytes a positional read or write of that range
+ *     writes or reads again (the kernel's own reissue rests on the same).
+ *   - Every entry after an op's first goes in from the device's submitter, a
+ *     thread that lives as long as the device. A reaper may exit as soon as
+ *     it returns, so entries it put in itself could be cancelled once for
+ *     every reaper that exits; from the submitter, an op meets at most one
+ *     owner's exit, its first entry's. The reaper hands the op over and waits
+ *     for the answer, so callbacks still run only on the reaper.
  *   - d->lock is held from taking an SQE until the kernel has consumed it, so
  *     at most one SQE is ever unconsumed and an entry's result is about that
  *     one op.
@@ -41,6 +46,7 @@
 #include <liburing.h>
 #include <linux/fs.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -85,6 +91,13 @@ typedef struct {
 
     atomic_int        inflight;
 
+    pthread_t         submitter;      /* puts in every rest and retry */
+    pthread_cond_t    handoff_cond;   /* the submitter waits here, under lock */
+    pthread_cond_t    handed_cond;    /* a reaper waits here for its answer */
+    pending          *handoff;        /* under lock: the op to put back in */
+    bool              handoff_ok;
+    bool              submitter_stop;
+
     bool              has_sqpoll;
 
     int               fail_submit_errno;   /* under lock; tests only */
@@ -96,15 +109,18 @@ typedef struct {
     bool              cancel_rests;        /* only entries of an op part done */
     int               cancel_errno;        /* what the knob's NOP answers */
     uint64_t          putbacks[4];         /* under lock; tests only: by errno */
+    uint64_t          rests_in;            /* under lock; tests only: rests and retries */
+    uint64_t          rests_astray;        /* under lock; tests only: not the submitter's */
 } iouring_bdev;
 
 /* How long a kernel short of memory for requests is waited out. */
 enum { SUBMIT_RETRY_MS = 30000 };
 
 /* Entries of one op put back in a row, with no progress between, before it
- * fails STM_EIO: a cancel takes a thread's exit and an interrupt a signal,
- * so this many of those means the kernel will not run it, and a persistent
- * -EAGAIN or a bad buffer's -EFAULT ends here too. */
+ * fails STM_EIO. A cancel takes its owner's exit, and only an op's first
+ * entry has an owner that can exit; an interrupt takes a signal. So this many
+ * means the kernel will not run it, and a persistent -EAGAIN or a bad
+ * buffer's -EFAULT ends here too. */
 enum { CANCEL_RETRIES = 64 };
 
 /* The answers an entry goes back in for (see the thread model), each with
@@ -183,10 +199,12 @@ static unsigned int entry_len_locked(iouring_bdev *d, const pending *p)
 
 /* Puts the rest of an op back in: a read or write the kernel did part of, as
  * the next round of a pread loop does, or an entry that goes back in
- * (entry_goes_back). Caller holds d->lock. False: it could not, and p is free
- * again. */
-static bool resubmit_rest_locked(iouring_bdev *d, pending *p)
+ * (entry_goes_back). Only the submitter calls it. Caller holds d->lock. False:
+ * it could not, and p is free again. */
+static bool put_back_locked(iouring_bdev *d, pending *p)
 {
+    d->rests_in++;
+    if (!pthread_equal(pthread_self(), d->submitter)) d->rests_astray++;
     struct io_uring_sqe *sqe = d->ring_dead ? NULL : io_uring_get_sqe(&d->ring);
     if (!sqe) {
         pending_release(d, p);
@@ -203,6 +221,42 @@ static bool resubmit_rest_locked(iouring_bdev *d, pending *p)
     return submit_locked(d, p, sqe) == STM_OK;
 }
 
+/* Has the submitter put the rest of p back in, and waits for its answer, as
+ * put_back_locked's. Only the reaper hands an op over, so there is one at a
+ * time. Caller holds d->lock, which the wait gives up. */
+static bool hand_back_locked(iouring_bdev *d, pending *p)
+{
+    if (d->handoff) {
+        fprintf(stderr, "stratum: io_uring handed two ops to its submitter at once\n");
+        abort();
+    }
+    d->handoff = p;
+    pthread_cond_signal(&d->handoff_cond);
+    while (d->handoff) pthread_cond_wait(&d->handed_cond, &d->lock);
+    return d->handoff_ok;
+}
+
+/* The submitter: one thread for the device's life, so no entry it puts in is
+ * cancelled for its exit while the device is open. It reaps nothing. */
+static void *submitter_main(void *arg)
+{
+    iouring_bdev *d = arg;
+    pthread_mutex_lock(&d->lock);
+    for (;;) {
+        if (d->handoff) {
+            d->handoff_ok = put_back_locked(d, d->handoff);
+            d->handoff = NULL;
+            pthread_cond_signal(&d->handed_cond);
+        } else if (d->submitter_stop) {
+            break;
+        } else {
+            pthread_cond_wait(&d->handoff_cond, &d->lock);
+        }
+    }
+    pthread_mutex_unlock(&d->lock);
+    return NULL;
+}
+
 /* Dispatch CQEs to their registered callbacks. Returns count delivered.
  * Caller must be the reaper, and must NOT hold d->lock.
  *
@@ -210,7 +264,8 @@ static bool resubmit_rest_locked(iouring_bdev *d, pending *p)
  * goes back in for the rest (the op keeps its slot and stays in flight), and
  * one that moves nothing with bytes left (the end of a file cut under the
  * handle) fails STM_EIO. An entry that moved nothing and may go back in
- * (entry_goes_back) does, up to CANCEL_RETRIES in a row. */
+ * (entry_goes_back) does, up to CANCEL_RETRIES in a row. The submitter puts
+ * both back in (hand_back_locked). */
 static int drain_cqes(iouring_bdev *d, int max_events, bool blocking)
 {
     int delivered = 0;
@@ -248,7 +303,7 @@ static int drain_cqes(iouring_bdev *d, int max_events, bool blocking)
         if (entry_goes_back(res) && p->retries < CANCEL_RETRIES) {
             p->retries++;
             d->putbacks[entry_goes_back_index(res)]++;
-            if (resubmit_rest_locked(d, p)) {
+            if (hand_back_locked(d, p)) {
                 pthread_mutex_unlock(&d->lock);
                 continue;
             }
@@ -256,7 +311,7 @@ static int drain_cqes(iouring_bdev *d, int max_events, bool blocking)
         } else if (rw && res > 0 && (size_t)res < p->len - p->done) {
             p->done += (size_t)res;
             p->retries = 0;
-            if (resubmit_rest_locked(d, p)) {
+            if (hand_back_locked(d, p)) {
                 pthread_mutex_unlock(&d->lock);
                 continue;
             }
@@ -729,6 +784,15 @@ uint64_t stm_iouring_putbacks(stm_bdev *base, int errnum)
     return n;
 }
 
+void stm_iouring_rests(stm_bdev *base, uint64_t *in, uint64_t *astray)
+{
+    iouring_bdev *d = (iouring_bdev *)base;
+    pthread_mutex_lock(&d->lock);
+    *in     = d->rests_in;
+    *astray = d->rests_astray;
+    pthread_mutex_unlock(&d->lock);
+}
+
 unsigned stm_iouring_short_entries(stm_bdev *base, size_t max_bytes, unsigned count)
 {
     iouring_bdev *d = (iouring_bdev *)base;
@@ -775,7 +839,8 @@ static stm_status op_register_buffers(stm_bdev *base, void **bufs,
  * buffers after close returns (P1 issue R0 audit). We achieve this by
  * blocking with wait_cqe until inflight reaches zero; callback functions
  * are NOT invoked during close — we just reap the completion and recycle
- * the pending slot.
+ * the pending slot. The submitter stops after that, so no entry it put in
+ * is cancelled for its exit.
  */
 static void op_close(stm_bdev *base)
 {
@@ -800,11 +865,19 @@ static void op_close(stm_bdev *base)
         }
     }
 
+    pthread_mutex_lock(&d->lock);
+    d->submitter_stop = true;
+    pthread_cond_signal(&d->handoff_cond);
+    pthread_mutex_unlock(&d->lock);
+    pthread_join(d->submitter, NULL);
+
     io_uring_queue_exit(&d->ring);
     if (d->fd >= 0) close(d->fd);
     pthread_mutex_destroy(&d->lock);
     pthread_mutex_destroy(&d->cq_lock);
     pthread_cond_destroy(&d->cq_cond);
+    pthread_cond_destroy(&d->handoff_cond);
+    pthread_cond_destroy(&d->handed_cond);
     free(d->ptable);
     free(d->base.path);
     free(d);
@@ -893,17 +966,34 @@ stm_status stm_bdev_open_iouring(const char *path,
     pthread_mutex_init(&d->lock, NULL);
     pthread_mutex_init(&d->cq_lock, NULL);
     pthread_cond_init(&d->cq_cond, NULL);
+    pthread_cond_init(&d->handoff_cond, NULL);
+    pthread_cond_init(&d->handed_cond, NULL);
 
     d->ptable = calloc(qd, sizeof *d->ptable);
-    if (!d->ptable) {
+    /* The submitter takes no signal meant for the program; the kernel's
+     * notice to run an entry's retry is no signal and still reaches it. */
+    int pc = EAGAIN;
+    if (d->ptable) {
+        sigset_t all, old;
+        sigfillset(&all);
+        pthread_sigmask(SIG_SETMASK, &all, &old);
+        pc = pthread_create(&d->submitter, NULL, submitter_main, d);
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+    }
+    if (pc != 0) {
         io_uring_queue_exit(&d->ring);
         pthread_mutex_destroy(&d->lock);
         pthread_mutex_destroy(&d->cq_lock);
         pthread_cond_destroy(&d->cq_cond);
+        pthread_cond_destroy(&d->handoff_cond);
+        pthread_cond_destroy(&d->handed_cond);
+        free(d->ptable);
         free(d->base.path);
         close(fd);
         free(d);
-        return STM_ENOMEM;
+        /* A thread short of memory or of the process's limit: STM_EAGAIN
+         * above this layer means a lock conflict. */
+        return pc == EAGAIN ? STM_ENOMEM : errno_to_status_ur(pc);
     }
     /* Build free list. */
     for (uint32_t i = 0; i < qd; i++) {

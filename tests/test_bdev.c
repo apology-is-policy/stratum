@@ -338,8 +338,8 @@ static void *hammer_thread(void *argp)
 
 /* Each thread's own bytes, on the one device a filesystem shares between threads. Run as written
  * over a backend whose completions are taken by whichever thread looks, this crashes or hangs.
- * `cut` cuts every io_uring entry to 512 bytes, so a thread puts in the rest of another's op,
- * and may exit with it in flight: the kernel cancels it then. */
+ * `cut` cuts every io_uring entry to 512 bytes, so a thread reaps the rest of another's op and
+ * may exit as soon as it returns: the device's submitter puts every rest in, never the reaper. */
 static void hammer(const char *tag, unsigned ops, bool cut)
 {
     make_tmp(tag);
@@ -363,6 +363,10 @@ static void hammer(const char *tag, unsigned ops, bool cut)
     }
     /* The control: entries were cut. */
     if (cut && ur) STM_ASSERT(stm_bdev_iouring_short_for_test(d, 0, 0) < UINT_MAX);
+    uint64_t rests = 0, astray = 0;
+    stm_bdev_iouring_rests_for_test(d, &rests, &astray);
+    if (cut && ur) STM_ASSERT(rests > 0);
+    STM_ASSERT_EQ(astray, 0u);
     stm_bdev_close(d);
     unlink(g_tmp_path);
 }
@@ -506,6 +510,118 @@ STM_TEST(bdev_iouring_a_part_moved_starts_the_count_again) {
     unlink(g_tmp_path);
 }
 
+typedef struct {
+    atomic_int hits;
+    stm_status status;
+    size_t     bytes;
+} rest_seen;
+
+static void rest_done(const stm_op_result *r)
+{
+    rest_seen *s = r->user;
+    s->status = r->status;
+    s->bytes = r->bytes;
+    atomic_fetch_add(&s->hits, 1);
+}
+
+typedef struct {
+    stm_bdev *d;
+    int       fd;      /* >= 0: the file whose pages it drops first */
+    int       n;
+} reap_once;
+
+/* One look at the ring, which returns as soon as the ring is empty; then the thread exits. */
+static void *reap_once_thread(void *arg)
+{
+    reap_once *r = arg;
+#if defined(__linux__)
+    if (r->fd >= 0) (void)posix_fadvise(r->fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+    r->n = stm_bdev_poll_completions(r->d, 16);
+    return NULL;
+}
+
+/* Spawns one-look reapers until `done` reads true or `secs` pass. False: it did not finish. */
+static bool reap_with_threads_that_exit(stm_bdev *d, int fd, bool (*done)(void *), void *arg,
+                                        int secs)
+{
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    while (!done(arg)) {
+        reap_once r = { .d = d, .fd = fd, .n = 0 };
+        pthread_t th;
+        STM_ASSERT_EQ(pthread_create(&th, NULL, reap_once_thread, &r), 0);
+        STM_ASSERT_EQ(pthread_join(th, NULL), 0);
+        STM_ASSERT(r.n >= 0);
+        if (r.n < 0) return false;
+        if (r.n == 0) {
+            const struct timespec t = { 0, 200000 };
+            nanosleep(&t, NULL);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        if (t1.tv_sec - t0.tv_sec > secs) return false;
+    }
+    return true;
+}
+
+typedef struct {
+    rest_seen *s;
+    unsigned   n;
+} all_seen;
+
+static bool all_hit(void *arg)
+{
+    all_seen *a = arg;
+    for (unsigned i = 0; i < a->n; i++)
+        if (atomic_load(&a->s[i].hits) == 0) return false;
+    return true;
+}
+
+/* Every entry after an op's first goes in from the device's submitter, which lives as long as
+ * the device: a reaper may exit with what it put in still in flight, and the kernel cancels that.
+ * Four async writes cut to 512-byte entries, each rest cancelled once, reaped by threads that
+ * each look once and exit: 7 rests and 7 retries an op, all the submitter's. */
+STM_TEST(bdev_iouring_every_rest_and_retry_goes_in_from_its_submitter) {
+    stm_bdev *d = NULL;
+    if (!open_iouring("uring_submitter", 0, &d)) return;
+    STM_ASSERT_OK(stm_bdev_resize(d, 64 * 1024));
+    enum { OPS = 4 };
+    static uint8_t w[OPS][4096];
+    uint8_t r[4096];
+    rest_seen s[OPS];
+    (void)stm_bdev_iouring_short_for_test(d, 512, UINT_MAX);
+    (void)stm_bdev_iouring_cancel_for_test(d, UINT_MAX, true, 1, ECANCELED);
+    for (unsigned i = 0; i < OPS; i++) {
+        for (unsigned k = 0; k < sizeof w[i]; k++) w[i][k] = (uint8_t)(k * 3u + i * 41u + 7u);
+        s[i] = (rest_seen){ .status = STM_EINVAL };
+        atomic_init(&s[i].hits, 0);
+        STM_ASSERT_OK(stm_bdev_submit_write(d, (uint64_t)i * 8192u, w[i], sizeof w[i],
+                                            rest_done, &s[i]));
+    }
+    all_seen a = { .s = s, .n = OPS };
+    bool finished = reap_with_threads_that_exit(d, -1, all_hit, &a, 5);
+    STM_ASSERT(finished);
+    for (unsigned i = 0; i < OPS; i++) {
+        STM_ASSERT_EQ(atomic_load(&s[i].hits), 1);
+        STM_ASSERT_OK(s[i].status);
+        STM_ASSERT_EQ(s[i].bytes, sizeof w[i]);
+    }
+    STM_ASSERT_EQ(stm_bdev_iouring_cancel_for_test(d, 0, false, 0, 0), UINT_MAX - 7u * OPS);
+    (void)stm_bdev_iouring_short_for_test(d, 0, 0);
+    uint64_t rests = 0, astray = 0;
+    stm_bdev_iouring_rests_for_test(d, &rests, &astray);
+    STM_ASSERT_EQ(rests, 14u * OPS);
+    STM_ASSERT_EQ(astray, 0u);
+    for (unsigned i = 0; i < OPS; i++) {
+        memset(r, 0, sizeof r);
+        STM_ASSERT_OK(stm_bdev_read(d, (uint64_t)i * 8192u, r, sizeof r));
+        STM_ASSERT_EQ(memcmp(w[i], r, sizeof r), 0);
+    }
+    if (!finished) return;   /* an op may still be in flight: leave the device to the process's end */
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 #if defined(__linux__)
 typedef struct {
     stm_bdev  *d;
@@ -594,6 +710,72 @@ STM_TEST(bdev_iouring_a_cold_read_whose_thread_exits_completes) {
     stm_bdev_close(d);
     unlink(g_tmp_path);
 }
+
+static bool one_hit(void *arg)
+{
+    return atomic_load(&((rest_seen *)arg)->hits) != 0;
+}
+
+/* The real path, Linux and a disk only: a read of a file out of the page cache, cut into 16 KiB
+ * entries, its first put in by this thread, which lives. Every look at the ring is a thread's
+ * that drops the file's pages, looks once and exits. Each rest waits for its pages, and the
+ * kernel runs that wait's retry as the thread that put the rest in: were that the reaper, gone by
+ * then, the rest would answer -EFAULT, go back in from the next reaper, and again. From the
+ * submitter, no entry meets a gone owner. */
+STM_TEST(bdev_iouring_a_cold_read_reaped_by_threads_that_exit_meets_no_gone_owner) {
+    stm_bdev *d = NULL;
+    if (!open_iouring("uring_cold_rests", 0, &d)) return;
+    struct statfs sf;
+    if (statfs(g_tmp_path, &sf) == 0 && sf.f_type == TMPFS_MAGIC) {
+        printf("note: %s is on tmpfs, which holds every page; the cold rests did not run\n",
+               g_tmp_path);
+        stm_bdev_close(d);
+        unlink(g_tmp_path);
+        return;
+    }
+    enum { COLD_LEN = 256 * 1024, ENTRY = 16 * 1024, ROUNDS = 4 };
+    STM_ASSERT_OK(stm_bdev_resize(d, COLD_LEN));
+    uint8_t *w = malloc(COLD_LEN), *r = malloc(COLD_LEN);
+    STM_ASSERT(w && r);
+    if (!w || !r) { free(w); free(r); stm_bdev_close(d); return; }
+    for (unsigned k = 0; k < COLD_LEN; k++) w[k] = (uint8_t)(k * 13u + k / 4096u);
+    STM_ASSERT_OK(stm_bdev_write(d, 0, w, COLD_LEN));
+    STM_ASSERT_OK(stm_bdev_fsync(d));
+    int fd = open(g_tmp_path, O_RDONLY);
+    STM_ASSERT(fd >= 0);
+    bool stuck = false;
+    for (unsigned round = 0; round < ROUNDS && fd >= 0 && !stuck; round++) {
+        STM_ASSERT_EQ(posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED), 0);
+        memset(r, 0, COLD_LEN);
+        (void)stm_bdev_iouring_short_for_test(d, ENTRY, UINT_MAX);
+        rest_seen s = { .status = STM_EINVAL };
+        atomic_init(&s.hits, 0);
+        STM_ASSERT_OK(stm_bdev_submit_read(d, 0, r, COLD_LEN, rest_done, &s));
+        stuck = !reap_with_threads_that_exit(d, fd, one_hit, &s, 20);
+        (void)stm_bdev_iouring_short_for_test(d, 0, 0);
+        /* A read lost in flight would leave the device's close to drop it under us. */
+        STM_ASSERT_FALSE(stuck);
+        if (stuck) break;
+        STM_ASSERT_EQ(atomic_load(&s.hits), 1);
+        STM_ASSERT_OK(s.status);
+        STM_ASSERT_EQ(s.bytes, (size_t)COLD_LEN);
+        STM_ASSERT_EQ(memcmp(w, r, COLD_LEN), 0);
+    }
+    if (fd >= 0) close(fd);
+    uint64_t rests = 0, astray = 0;
+    stm_bdev_iouring_rests_for_test(d, &rests, &astray);
+    STM_ASSERT(rests >= (uint64_t)ROUNDS * (COLD_LEN / ENTRY - 1));
+    STM_ASSERT_EQ(astray, 0u);
+    STM_ASSERT_EQ(stm_bdev_iouring_putbacks_for_test(d, EFAULT), 0u);
+    STM_ASSERT_EQ(stm_bdev_iouring_putbacks_for_test(d, ECANCELED), 0u);
+    printf("note: %llu rests and retries of %u cold reads, all the submitter's\n",
+           (unsigned long long)rests, (unsigned)ROUNDS);
+    if (stuck) return;   /* the kernel may still write r: leave both to the process's end */
+    free(w);
+    free(r);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
 #endif
 
 /* The op stays queued after a failed entry and nothing can take it back, so if it is reported
@@ -628,20 +810,6 @@ STM_TEST(bdev_iouring_an_op_reported_failed_never_runs) {
 static void count_done(const stm_op_result *r)
 {
     atomic_fetch_add((atomic_int *)r->user, 1);
-}
-
-typedef struct {
-    atomic_int hits;
-    stm_status status;
-    size_t     bytes;
-} rest_seen;
-
-static void rest_done(const stm_op_result *r)
-{
-    rest_seen *s = r->user;
-    s->status = r->status;
-    s->bytes = r->bytes;
-    atomic_fetch_add(&s->hits, 1);
 }
 
 /* An async write of `after` at 8192 over `before`, its first entry cut to 512 bytes; then
