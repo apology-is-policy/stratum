@@ -247,6 +247,21 @@ void stm_fs_fail_rollback_node_frees_for_test(stm_fs *fs, stm_status fail,
 void stm_fs_fail_next_rollback_floors_for_test(stm_fs *fs, stm_status fail);
 
 /*
+ * Make the next credited snapshot rollback hold its credit to its frees
+ * without reading what they gave, as when that read cannot allocate.
+ * One-shot.
+ */
+void stm_fs_leave_next_rollback_gain_unread_for_test(stm_fs *fs);
+
+/*
+ * What the last credited snapshot rollback's frees gave (`gain_known`
+ * false: bounded, not read) and the credit it kept after them.
+ */
+void stm_fs_rollback_settle_for_test(stm_fs *fs, bool *gain_known,
+                                     uint64_t *gain_n, uint64_t *gain_g,
+                                     uint64_t *settled_n, uint64_t *settled_g);
+
+/*
  * With `off`, a snapshot rollback's admission credits nothing for the
  * nodes its commit frees, as before vote 174; false restores the credit.
  */

@@ -355,13 +355,17 @@ tree it would discard live: the credit goes, and so does the restored
 tree's price (`fs_admit_rollback_undo`). A free that fails (out of memory;
 a counted node is allocated and in no PENDING entry, so `STM_EINVAL` cannot
 reach one) leaks its node, as before vote 174. After the frees the
-rollback reads what they gave (`stm_bootstrap_freed_gain`: the set's nodes
-now PENDING at the commit's own target, and the whole groups made of
-them); short of the credit, the credit drops to that and the epoch's
-admission is asked again (`fs_rollback_frees_stand`). Only if it no longer
-fits does the rollback stop wedged before its second commit,
-crash-equivalent, since the next epoch would be short of the reserve that
-commit is floored on.
+rollback holds its credit to what they gave (`fs_rollback_frees_stand`).
+With every device-0 free answered OK, each counted node is PENDING at the
+commit's own target and the credit stands. With some failed, it reads the
+gain (`stm_bootstrap_freed_gain`: the set's nodes now PENDING at that
+target, and the whole groups made of them); a read that cannot allocate
+counts the credit less one node and one group per failed free, as a failed
+free keeps at most one counted node and spoils at most one counted group.
+Short of the credit, the credit drops to the gain and the epoch's
+admission is asked again; only if it no longer fits does the rollback stop
+wedged before its second commit, crash-equivalent, since the next epoch
+would be short of the reserve that commit is floored on.
 
 **Trees no op writes.** Admission reads every dataset's debt each epoch,
 which opens its engine. An engine with nothing to commit -- a durable

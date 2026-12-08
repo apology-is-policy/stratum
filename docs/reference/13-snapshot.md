@@ -310,7 +310,8 @@ The fs-level surface is `stm_fs_{mark,unmark}_snapshot_compromised`
   - Flow within the rollback: view's data blocks -> drain -> commit ->
     4b's walks -> admission (refused: a pressure commit, 4b's walks again,
     admission again) -> floors -> swap -> view's counts -> newer
-    snapshots' detach -> 4b's frees -> 4c -> 4c-ii -> 4c-iii on target ->
+    snapshots' detach -> 4b's frees -> the credit held to what they gave
+    (misfit: wedge) -> 4c -> 4c-ii -> 4c-iii on target ->
     clear_dead_lists on target -> **4d cascade** -> commit.
     Every freed paddr / dereffed cold record rides the second commit,
     deferred via R50 P2-1's strict `free_gen < committed_gen` predicate

@@ -670,6 +670,13 @@ STM_TEST(fs_a_rollback_at_the_wall_counts_what_its_commit_frees) {
     fprintf(stderr, "    rollback at the wall, frees counted: %llu nodes, "
             "%llu groups\n", (unsigned long long)cn, (unsigned long long)cg);
     STM_ASSERT(cn > 0u && cg > 0u);
+    /* Every free landed: they gave at least the credit, which stands. */
+    bool known = false;
+    uint64_t gn = 0, gg = 0, sn = 0, sg = 0;
+    stm_fs_rollback_settle_for_test(fs, &known, &gn, &gg, &sn, &sg);
+    STM_ASSERT(known && gn >= cn && gg >= cg);
+    STM_ASSERT_EQ(sn, cn);
+    STM_ASSERT_EQ(sg, cg);
     STM_ASSERT(pool_holds_deletes_reserve(fs, "after the rollback"));
     STM_ASSERT_EQ(ds_msgs_at_rest(fs, d), m);
     STM_ASSERT_ERR(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h0", 2, &h),
@@ -791,6 +798,14 @@ STM_TEST(fs_a_credited_rollback_whose_frees_fail_wedges) {
     stm_fs_fail_rollback_node_frees_for_test(fs, STM_ENOMEM, UINT32_MAX, 1u);
     STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, d, snap, false), STM_ENOMEM);
     STM_ASSERT(fs_wedged(fs));
+    bool known = false;
+    uint64_t gn = 7, gg = 7, sn = 7, sg = 7;
+    stm_fs_rollback_settle_for_test(fs, &known, &gn, &gg, &sn, &sg);
+    STM_ASSERT(known);
+    STM_ASSERT_EQ(gn, 0u);
+    STM_ASSERT_EQ(gg, 0u);
+    STM_ASSERT_EQ(sn, 0u);
+    STM_ASSERT_EQ(sg, 0u);
     (void)stm_fs_unmount(fs);
     fs = NULL;
     stm_fs_mount_opts mopts = rw_mount_opts();
@@ -821,6 +836,19 @@ STM_TEST(fs_a_credited_rollback_spares_a_free_that_fails) {
     uint64_t cn = 0, cg = 0;
     stm_fs_rollback_credit_for_test(fs, &cn, &cg);
     STM_ASSERT(cn > 1u && cg > 1u);
+    /* The failed free kept one counted node, and its group if that was a
+     * counted one; the credit kept is what the frees gave. */
+    bool known = false;
+    uint64_t gn = 0, gg = 0, sn = 0, sg = 0;
+    stm_fs_rollback_settle_for_test(fs, &known, &gn, &gg, &sn, &sg);
+    fprintf(stderr, "    one failed: credit %llu/%llu, gave %llu/%llu\n",
+            (unsigned long long)cn, (unsigned long long)cg,
+            (unsigned long long)gn, (unsigned long long)gg);
+    STM_ASSERT(known);
+    STM_ASSERT_EQ(gn, cn - 1u);
+    STM_ASSERT(gg <= cg && gg + 1u >= cg);
+    STM_ASSERT_EQ(sn, gn);
+    STM_ASSERT_EQ(sg, gg);
     STM_ASSERT_EQ(ds_msgs_at_rest(fs, d), m);
     STM_ASSERT_ERR(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h0", 2, &h),
                    STM_ENOENT);
@@ -843,6 +871,18 @@ STM_TEST(fs_a_credited_rollback_whose_frees_fail_across_its_groups_wedges) {
     stm_fs_fail_rollback_node_frees_for_test(fs, STM_ENOMEM, UINT32_MAX, 8u);
     STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, d, snap, false), STM_ENOMEM);
     STM_ASSERT(fs_wedged(fs));
+    uint64_t cn = 0, cg = 0, gn = 0, gg = 7, sn = 0, sg = 7;
+    bool known = false;
+    stm_fs_rollback_credit_for_test(fs, &cn, &cg);
+    stm_fs_rollback_settle_for_test(fs, &known, &gn, &gg, &sn, &sg);
+    fprintf(stderr, "    one in eight failed: credit %llu/%llu, gave %llu/%llu\n",
+            (unsigned long long)cn, (unsigned long long)cg,
+            (unsigned long long)gn, (unsigned long long)gg);
+    STM_ASSERT(known && cg > 0u);
+    STM_ASSERT(gn > 0u && gn < cn);
+    STM_ASSERT_EQ(gg, 0u);
+    STM_ASSERT_EQ(sn, gn);
+    STM_ASSERT_EQ(sg, 0u);
     (void)stm_fs_unmount(fs);
     fs = NULL;
     stm_fs_mount_opts mopts = rw_mount_opts();
@@ -850,6 +890,62 @@ STM_TEST(fs_a_credited_rollback_whose_frees_fail_across_its_groups_wedges) {
     if (!fs) return;
     STM_ASSERT_OK(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h0", 2, &h));
     STM_ASSERT(pool_holds_deletes_reserve(fs, "after the remount"));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* What the frees gave cannot always be read (the read allocates). With
+ * every free landed the credit stands unread: the rollback goes through at
+ * the wall. */
+STM_TEST(fs_a_credited_rollback_stands_on_frees_it_cannot_read) {
+    stm_fs *fs = NULL;
+    uint64_t d = 0, droot = 0, w = 0, wroot = 0, snap = 0, m = 0, h = 0;
+    rb_credit_pool(&fs, &d, &droot, &w, &wroot, &snap, &m, "rb_unread_all",
+                   100u, 300u);
+    if (!fs) return;
+    stm_fs_leave_next_rollback_gain_unread_for_test(fs);
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, d, snap, false));
+    STM_ASSERT(!fs_wedged(fs));
+    uint64_t cn = 0, cg = 0, gn = 0, gg = 0, sn = 0, sg = 0;
+    bool known = true;
+    stm_fs_rollback_credit_for_test(fs, &cn, &cg);
+    stm_fs_rollback_settle_for_test(fs, &known, &gn, &gg, &sn, &sg);
+    STM_ASSERT(cn > 0u && cg > 0u && !known);
+    STM_ASSERT_EQ(sn, cn);
+    STM_ASSERT_EQ(sg, cg);
+    STM_ASSERT_EQ(ds_msgs_at_rest(fs, d), m);
+    STM_ASSERT_ERR(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h0", 2, &h),
+                   STM_ENOENT);
+    STM_ASSERT(pool_holds_deletes_reserve(fs, "after the rollback"));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* With one free failed and the gain unread, the credit loses one node and
+ * one group (the most a failed free can cost it) and the rollback still
+ * goes through at the wall. */
+STM_TEST(fs_a_credited_rollback_bounds_a_failed_free_it_cannot_read) {
+    stm_fs *fs = NULL;
+    uint64_t d = 0, droot = 0, w = 0, wroot = 0, snap = 0, m = 0, h = 0;
+    rb_credit_pool(&fs, &d, &droot, &w, &wroot, &snap, &m, "rb_unread_one",
+                   100u, 300u);
+    if (!fs) return;
+    stm_fs_leave_next_rollback_gain_unread_for_test(fs);
+    stm_fs_fail_rollback_node_frees_for_test(fs, STM_ENOMEM, 1u, 1u);
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, d, snap, false));
+    STM_ASSERT(!fs_wedged(fs));
+    uint64_t cn = 0, cg = 0, gn = 0, gg = 0, sn = 0, sg = 0;
+    bool known = true;
+    stm_fs_rollback_credit_for_test(fs, &cn, &cg);
+    stm_fs_rollback_settle_for_test(fs, &known, &gn, &gg, &sn, &sg);
+    STM_ASSERT(cn > 1u && cg > 1u && !known);
+    STM_ASSERT_EQ(sn, cn - 1u);
+    STM_ASSERT_EQ(sg, cg - 1u);
+    STM_ASSERT_ERR(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h0", 2, &h),
+                   STM_ENOENT);
+    STM_ASSERT(pool_holds_deletes_reserve(fs, "after the rollback"));
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);
     unlink(g_key_path);
