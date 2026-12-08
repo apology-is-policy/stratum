@@ -73,6 +73,8 @@
  *     subsystem call (the idx-mutex excludes the writer's torn
  *     window). The user-visible result is a slow-path retry on
  *     contention, not propagation of a spurious STM_ECORRUPT.
+ *     open_by_handle's miss also takes SH, for next_ino: its seed
+ *     reads the dataset's engine borrowed unpinned.
  *
  *     **R171 caller obligation** (P1-3): the wait-free path's atomic
  *     wedge gate does NOT exclude stm_fs_unmount. Embedded callers
@@ -489,6 +491,8 @@ struct stm_fs {
     stm_status destroy_commit_fail_next;
     void (*destroy_between_walks_hook)(void *arg);
     void *destroy_between_walks_hook_arg;
+    void (*destroy_retire_hook)(void *arg);
+    void *destroy_retire_hook_arg;
     stm_fs_write_guard_hook write_guard_hook;
     void *write_guard_hook_arg;
     stm_fs_write_admitted_hook write_admitted_hook;
@@ -6826,6 +6830,14 @@ void stm_fs_set_destroy_between_walks_hook_for_test(stm_fs *fs,
     fs->destroy_between_walks_hook_arg = arg;
 }
 
+void stm_fs_set_destroy_retire_hook_for_test(stm_fs *fs,
+                                             void (*fn)(void *arg),
+                                             void *arg)
+{
+    fs->destroy_retire_hook = fn;
+    fs->destroy_retire_hook_arg = arg;
+}
+
 void stm_fs_set_write_guard_hook_for_test(stm_fs *fs,
                                           stm_fs_write_guard_hook fn,
                                           void *arg)
@@ -9982,10 +9994,19 @@ stm_status stm_fs_open_by_handle(stm_fs *fs,
         stm_rwlock_unlock(&fs->global);
     }
     if (ls == STM_ENOENT) {
-        /* stm_inode_next_ino takes its own subsystem-internal mutex;
-         * safe without fs->global. */
+        /* next_ino may seed the dataset with a scan of its live engine,
+         * borrowed unpinned: fs->global SH keeps a rollback or destroy
+         * from retiring it under the scan. */
         uint64_t next_ino = 0;
+        stm_rwlock_rdlock(&fs->global);
+        FS_GUARD_READ(fs);
+        iidx = stm_sync_inode_index(fs->sync);
+        if (!iidx) {
+            stm_rwlock_unlock(&fs->global);
+            return STM_EINVAL;
+        }
         stm_status ns = stm_inode_next_ino(iidx, ds, &next_ino);
+        stm_rwlock_unlock(&fs->global);
         if (ns == STM_OK && ino < next_ino) return STM_ESTALE;
         return STM_ENOENT;
     }
@@ -13172,14 +13193,12 @@ stm_status stm_fs_promote_policy_pass_all(
 /* ========================================================================= */
 
 /* Undoes a create that failed after its entry was minted. The entry was
- * visible from the mint on (a send can name the id and walk its engine
- * outside every fs lock), so the engine goes under the extent index's
- * lock, as a destroy's does. */
+ * visible from the mint on: a send can name the id and walk its engine
+ * outside every fs lock, inside an EBR pin, so the retire frees the engine
+ * only once that walk has left it. */
 static void fs_unwind_new_dataset(stm_fs *fs, uint64_t id)
 {
-    stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
-    if (eidx) (void)stm_extent_index_destroy_dataset(eidx, id);
-    else      (void)stm_dataset_destroy(stm_sync_dataset_index(fs->sync), id);
+    (void)stm_dataset_destroy(stm_sync_dataset_index(fs->sync), id);
 }
 
 /*
@@ -13679,10 +13698,10 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
      * refuses STM_EBUSY if a commit-flush is pending on the slot; that
      * cannot happen on a freshly-created PRESENT slot (no engine has
      * opened it yet). */
-    s = stm_extent_index_set_engine_root(stm_sync_extent_index(fs->sync), new_id,
-                                         origin.tree_root_paddr,
-                                         origin.root_gen,
-                                         origin.root_csum);
+    s = stm_dataset_index_set_engine_root(stm_sync_dataset_index(fs->sync), new_id,
+                                          origin.tree_root_paddr,
+                                          origin.root_gen,
+                                          origin.root_csum);
     if (s == STM_OK) s = fs_admit_enter_new(fs, new_id);
     if (s != STM_OK) {
         (void)stm_snapshot_release(sidx, origin_snap_id);
@@ -15887,10 +15906,9 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * OPEN — skips this slot, so the stamped triple survives untouched
      * to the dataset_index_commit. The engine stays CLOSED until the
      * next post-rollback access opens it lazily at the swapped root. */
-    /* Under the extent index's lock: a live send's collect walks this
-     * dataset's live engine holding that lock and no EBR pin, outside the
-     * fs, and the set retires that engine. */
-    stm_extent_index *eidx_swap = stm_sync_extent_index(fs->sync);
+    /* A live send's collect may be walking this engine outside the fs; it
+     * walks inside an EBR pin, so the retire frees the engine only once the
+     * walk has left it. */
     s = STM_OK;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (fs->rollback_swap_hook)
@@ -15899,15 +15917,10 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
     fs->rollback_swap_fail_next = STM_OK;
 #endif
     if (s == STM_OK)
-        s = eidx_swap
-            ? stm_extent_index_set_engine_root(eidx_swap, dataset_id,
-                                               entry.tree_root_paddr,
-                                               entry.root_gen,
-                                               entry.root_csum)
-            : stm_dataset_index_set_engine_root(didx, dataset_id,
-                                                entry.tree_root_paddr,
-                                                entry.root_gen,
-                                                entry.root_csum);
+        s = stm_dataset_index_set_engine_root(didx, dataset_id,
+                                              entry.tree_root_paddr,
+                                              entry.root_gen,
+                                              entry.root_csum);
     if (s != STM_OK) {
         /* set_engine_root fails here only with STM_ENOENT (the dataset
          * is not PRESENT) or STM_ECORRUPT (DAMAGED, which the entry
@@ -16404,7 +16417,11 @@ stm_status stm_fs_destroy_dataset(stm_fs *fs, uint64_t dataset_id,
         s = stm_snapshot_release(sidx, de.origin_snap_id);
     if (s == STM_OK) {
         stm_inode_dsstate_forget(stm_sync_inode_index(fs->sync), dataset_id);
-        s = stm_extent_index_destroy_dataset(eidx, dataset_id);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        if (fs->destroy_retire_hook)
+            fs->destroy_retire_hook(fs->destroy_retire_hook_arg);
+#endif
+        s = stm_dataset_destroy(didx, dataset_id);
     }
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (s == STM_OK && fs->destroy_commit_fail_next != STM_OK) {

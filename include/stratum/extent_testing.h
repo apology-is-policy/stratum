@@ -34,16 +34,20 @@ void stm_extent_set_paddr_walk_hook_for_test(stm_extent_paddr_walk_hook fn,
 
 /*
  * Called from the extent index's collect callback for every record it
- * visits: by stm_extent_iter_ds's serial walk of a dataset's live engine
- * (the extent index's lock and the engine's serial lock held, no EBR pin),
- * by the per-ino collect (an EBR pin, no serial lock) and by
- * stm_extent_iter_ds_at's scan of a captured tree. A test parks a walk
- * inside the live engine with it. NULL clears it. Set it only while no walk
- * runs.
+ * visits: by stm_extent_iter_ds's walk of a dataset's live engine and
+ * stm_extent_ds_has_cold's scan of it (the extent index's lock and an EBR
+ * pin held; `engine` is the engine walked),
+ * by the per-ino collect and by stm_extent_iter_ds_at's scan of a captured
+ * tree (`engine` NULL for both). A test parks a walk inside the live engine
+ * with it, or fails the walk: a status other than STM_OK ends it as a scan
+ * error would. It runs pinned: it must not take the dataset index's lock.
+ * NULL clears it. Set it only while no walk runs.
  */
-typedef void (*stm_extent_serial_walk_hook)(uint64_t dataset_id, void *arg);
-void stm_extent_set_serial_walk_hook_for_test(stm_extent_serial_walk_hook fn,
-                                              void *arg);
+struct stm_btree_engine;
+typedef stm_status (*stm_extent_walk_hook)(uint64_t dataset_id,
+                                           const struct stm_btree_engine *engine,
+                                           void *arg);
+void stm_extent_set_walk_hook_for_test(stm_extent_walk_hook fn, void *arg);
 
 /*
  * Make the next stm_extent_shift_range_keys answer `fail` from its

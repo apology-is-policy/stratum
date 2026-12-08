@@ -5031,7 +5031,7 @@ STM_TEST(fs_migrate_to_cold_chunked_basic_roundtrip) {
     stm_sync *sync = stm_fs_sync_for_test(fs);
     stm_extent_index *eidx = stm_sync_extent_index(sync);
     mtc4b_extent_count_t cnt = { .ds = 1, .ino = 1 };
-    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, mtc4b_count_cb, &cnt));
+    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, NULL, mtc4b_count_cb, &cnt));
     STM_ASSERT_EQ(cnt.hot_count,  0u);
     STM_ASSERT_TRUE(cnt.cold_count >= 2u);
 
@@ -5084,7 +5084,7 @@ STM_TEST(fs_migrate_to_cold_chunked_intra_file_dedup) {
     stm_sync *sync = stm_fs_sync_for_test(fs);
     stm_extent_index *eidx = stm_sync_extent_index(sync);
     mtc4b_extent_count_t cnt = { .ds = 1, .ino = 1 };
-    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, mtc4b_count_cb, &cnt));
+    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, NULL, mtc4b_count_cb, &cnt));
     STM_ASSERT_TRUE(cnt.cold_count >= 2u);
 
     /* CAS dedup: at least one chunk from the first half matches one
@@ -5135,7 +5135,7 @@ STM_TEST(fs_migrate_to_cold_chunked_persists_across_mount) {
     stm_sync *sync = stm_fs_sync_for_test(fs);
     stm_extent_index *eidx = stm_sync_extent_index(sync);
     mtc4b_extent_count_t cnt_before = { .ds = 1, .ino = 1 };
-    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, mtc4b_count_cb, &cnt_before));
+    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, NULL, mtc4b_count_cb, &cnt_before));
     stm_cas_index *cas = stm_sync_cas_index(sync);
     size_t n_cas_before = 0;
     STM_ASSERT_OK(stm_cas_count(cas, &n_cas_before));
@@ -5151,7 +5151,7 @@ STM_TEST(fs_migrate_to_cold_chunked_persists_across_mount) {
     eidx = stm_sync_extent_index(sync);
     cas  = stm_sync_cas_index(sync);
     mtc4b_extent_count_t cnt_after = { .ds = 1, .ino = 1 };
-    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, mtc4b_count_cb, &cnt_after));
+    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, NULL, mtc4b_count_cb, &cnt_after));
     STM_ASSERT_EQ(cnt_after.hot_count,  0u);
     STM_ASSERT_EQ(cnt_after.cold_count, cnt_before.cold_count);
     size_t n_cas_after = 0;
@@ -5559,7 +5559,7 @@ STM_TEST(fs_snap_intra_cow_shared_hash_no_leak) {
     /* Sanity: cold extents > 1 (chunked migrate produced ≥2 cold
      * records); CAS count < cold extent count (intra-file dedup hit). */
     mtc4b_extent_count_t cnt = { .ds = 1, .ino = 1 };
-    STM_ASSERT_OK(stm_extent_iter_ds(stm_sync_extent_index(sync), 1,
+    STM_ASSERT_OK(stm_extent_iter_ds(stm_sync_extent_index(sync), 1, NULL,
                                           mtc4b_count_cb, &cnt));
     STM_ASSERT_TRUE(cnt.cold_count >= 2u);
     size_t cas_after_migrate = 0;
@@ -7734,7 +7734,7 @@ STM_TEST(fs_extent_iter_ds_orders_inos_past_a_byte) {
     STM_ASSERT_OK(stm_fs_commit(fs));
     x1_order_ctx c = {0, 0, 0, true};
     STM_ASSERT_OK(stm_extent_iter_ds(stm_sync_extent_index(stm_fs_sync_for_test(fs)),
-                                     ds, x1_order_cb, &c));
+                                     ds, NULL, x1_order_cb, &c));
     STM_ASSERT_EQ(c.n, 300u);
     STM_ASSERT(c.ordered);
     STM_ASSERT_OK(stm_fs_unmount(fs));
@@ -8958,7 +8958,7 @@ STM_TEST(fs_p7cas16_8mib_extent_migrates_with_cdc_subchunking) {
      * if the LCG produces an unusual boundary distribution). */
     stm_extent_index *eidx = stm_sync_extent_index(s);
     mtc4b_extent_count_t cnt = { .ds = 1, .ino = 1 };
-    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, mtc4b_count_cb, &cnt));
+    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, NULL, mtc4b_count_cb, &cnt));
     STM_ASSERT_EQ(cnt.hot_count, 0u);
     STM_ASSERT(cnt.cold_count >= 64u);
 
@@ -9068,12 +9068,12 @@ STM_TEST(fs_p7cas17_cross_file_dedup_with_content_shift) {
     stm_cas_index   *cas   = stm_sync_cas_index(s);
 
     mtc4b_extent_count_t cnt_a = { .ds = 1, .ino = 1 };
-    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, mtc4b_count_cb, &cnt_a));
+    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, NULL, mtc4b_count_cb, &cnt_a));
     STM_ASSERT_EQ(cnt_a.hot_count, 0u);
     STM_ASSERT(cnt_a.cold_count >= 32u);
 
     mtc4b_extent_count_t cnt_b = { .ds = 1, .ino = 2 };
-    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, mtc4b_count_cb, &cnt_b));
+    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, NULL, mtc4b_count_cb, &cnt_b));
     STM_ASSERT_EQ(cnt_b.hot_count, 0u);
     STM_ASSERT(cnt_b.cold_count >= 32u);
 
@@ -9130,7 +9130,7 @@ STM_TEST(fs_p7cas17_sparse_file_falls_back_to_per_extent) {
     stm_sync *s = stm_fs_sync_for_test(fs);
     stm_extent_index *eidx = stm_sync_extent_index(s);
     mtc4b_extent_count_t cnt = { .ds = 1, .ino = 1 };
-    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, mtc4b_count_cb, &cnt));
+    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, NULL, mtc4b_count_cb, &cnt));
     STM_ASSERT_EQ(cnt.hot_count, 0u);
     STM_ASSERT(cnt.cold_count >= 2u);
 
@@ -9230,7 +9230,7 @@ STM_TEST(fs_p7cas17_r68_p0_non_monotone_write_order_no_corruption) {
     /* Assertion 1: ino=1 is all-COLD post-migrate. Pre-fix, this would
      * see hot_count >= 1 (the surviving stale HOT). */
     mtc4b_extent_count_t cnt1 = { .ds = 1, .ino = 1 };
-    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, mtc4b_count_cb, &cnt1));
+    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, NULL, mtc4b_count_cb, &cnt1));
     STM_ASSERT_EQ(cnt1.hot_count, 0u);
     STM_ASSERT(cnt1.cold_count >= 1u);
 
@@ -9239,7 +9239,7 @@ STM_TEST(fs_p7cas17_r68_p0_non_monotone_write_order_no_corruption) {
      * "dead" slot (n_records decremented past it), losing it from
      * the iter walk. */
     mtc4b_extent_count_t cnt2 = { .ds = 1, .ino = 2 };
-    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, mtc4b_count_cb, &cnt2));
+    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, NULL, mtc4b_count_cb, &cnt2));
     STM_ASSERT_EQ(cnt2.hot_count, 1u);
     STM_ASSERT_EQ(cnt2.cold_count, 0u);
 
@@ -9301,7 +9301,7 @@ STM_TEST(fs_p7cas17_partial_migrated_file_falls_back_to_per_extent) {
     stm_sync *s = stm_fs_sync_for_test(fs);
     stm_extent_index *eidx = stm_sync_extent_index(s);
     mtc4b_extent_count_t cnt1 = { .ds = 1, .ino = 1 };
-    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, mtc4b_count_cb, &cnt1));
+    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, NULL, mtc4b_count_cb, &cnt1));
     STM_ASSERT_EQ(cnt1.hot_count, 0u);
     STM_ASSERT(cnt1.cold_count >= 1u);
 
@@ -9312,7 +9312,7 @@ STM_TEST(fs_p7cas17_partial_migrated_file_falls_back_to_per_extent) {
     STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, 1, 1));
 
     mtc4b_extent_count_t cnt2 = { .ds = 1, .ino = 1 };
-    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, mtc4b_count_cb, &cnt2));
+    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, NULL, mtc4b_count_cb, &cnt2));
     STM_ASSERT_EQ(cnt2.hot_count, 0u);
     STM_ASSERT_EQ(cnt2.cold_count, cnt1.cold_count);
 

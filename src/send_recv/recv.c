@@ -226,7 +226,7 @@ static stm_status apply_header(stm_recv_handle *h,
     uint32_t ver   = get_le32(body + 4);
     if (magic != STM_SEND_MAGIC) return STM_EBADVERSION;
     if (ver   != STM_SEND_VERSION) return STM_EBADVERSION;
-    /* pool_uuid + dataset_id + from/to/txg are advisory at recv —
+    /* pool_uuid + dataset_id + from/to are advisory at recv —
      * recv writes into target_dataset_id regardless of source's
      * dataset_id (the caller chose to map the stream onto a target). */
     return STM_OK;

@@ -2054,9 +2054,10 @@ typedef struct {
  * lets go of it (stm_sync_drop_dataset_records: a clone's record of a
  * block its origin's snapshot holds spends nothing), each node the tree
  * owns (for a clone, the ones not in its origin snapshot's tree) is
- * freed, a clone's origin hold is released, and the entry goes, under the
- * extent index's lock (a live send's collect walks the engine under it);
- * a commit makes all of it durable at once. Ops on the dataset's open
+ * freed, a clone's origin hold is released, and the entry goes (a live
+ * send's collect walking the engine meanwhile walks inside an EBR pin, so
+ * the retire frees the engine only once it leaves); a commit makes all of
+ * it durable at once. Ops on the dataset's open
  * files answer STM_ENOENT after.
  *
  * A tree this mount found DAMAGED frees what reads (vote 178): the blocks
@@ -2761,7 +2762,8 @@ stm_status stm_fs_promote_policy_step(stm_fs *fs,
  *
  * Cost: a dataset that is not user-sealed, or that holds no COLD extent,
  * costs a scan of its extents that stops at the first COLD one (no sort,
- * under s->lock). One that holds some is then collected whole under
+ * under s->lock and one EBR pin, which defers every reclamation in the
+ * process while it runs). One that holds some is then collected whole under
  * fs->global SH, and its files moved a step at a time, each step under SH,
  * the file's pin and one hold of s->lock, so a commit or a logout waits
  * for one step. It writes, and does not commit. It drains a file's buffered

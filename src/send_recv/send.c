@@ -121,7 +121,6 @@ struct stm_send_handle {
     uint64_t           dataset_id;
     uint64_t           from_snap_id;
     uint64_t           to_snap_id;
-    uint64_t           to_txg;        /* upper-bound txg for the send */
     uint64_t           gen_min_excl;  /* extents with link_gen > this */
     uint64_t           gen_max_incl;  /* and link_gen <= this */
 
@@ -588,13 +587,13 @@ stm_status stm_send_init(stm_sync *sync,
         if (to_entry.dataset_id != dataset_id) { rc = STM_EINVAL; goto fail_hold; }
         to_txg = to_entry.extent_txg;
         gen_max_incl = to_txg != 0 ? to_txg - 1u : 0u;
-    } else {
-        /* Full or open-ended: cap at the index's current_txg. */
-        stm_extent_index *eidx = stm_sync_extent_index(sync);
-        if (!eidx) { rc = STM_EINVAL; goto fail_hold; }
-        rc = stm_extent_index_current_txg(eidx, &gen_max_incl);
-        if (rc != STM_OK) goto fail_hold;
-        to_txg = gen_max_incl;
+    } else if (!stm_sync_extent_index(sync)) {
+        /* Full or open-ended: the collect caps the window at the txg it reads
+         * under the lock its walk holds. Read apart from the walk, a commit
+         * and an overwrite between the two would leave the new record past
+         * the cap and the old one gone. */
+        rc = STM_EINVAL;
+        goto fail_hold;
     }
     /* From > To is nonsense — incremental send across snaps must have
      * the older snap (from) captured at a strictly LOWER extent_txg
@@ -615,7 +614,6 @@ stm_status stm_send_init(stm_sync *sync,
     h->evict_seq0   = evict_seq0;
     h->from_snap_id = from_snap_id;
     h->to_snap_id   = to_snap_id;
-    h->to_txg       = to_txg;
     h->gen_min_excl = gen_min_excl;
     h->gen_max_incl = gen_max_incl;
 
@@ -634,7 +632,9 @@ stm_status stm_send_init(stm_sync *sync,
         ? stm_extent_iter_ds_at(eidx, dataset_id, to_entry.tree_root_paddr,
                                 to_entry.root_gen, to_entry.root_csum,
                                 send_collect_cb, &cc)
-        : stm_extent_iter_ds(eidx, dataset_id, send_collect_cb, &cc);
+        : stm_extent_iter_ds(eidx, dataset_id,
+                             to_snap_id == 0 ? &h->gen_max_incl : NULL,
+                             send_collect_cb, &cc);
     if (is != STM_OK || cc.err != STM_OK) {
         rc = is != STM_OK ? is : cc.err;
         /* The hold keeps data blocks, not tree nodes: a snapshot deleted

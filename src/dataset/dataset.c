@@ -1725,19 +1725,15 @@ static stm_status dataset_engine_open_locked(stm_dataset_index *idx,
  * the free past its exit; a reader arriving after sees NULL and lazily
  * re-opens from the durable triple. Serial ops and _concurrent writers
  * are excluded by the callers' fs-level EX envelope (rollback / destroy
- * / unmount all hold fs->global EX). One serial op runs outside the fs: a
- * walk of the extent index (a live send's collect) fetches the engine and
- * walks it under the extent index's lock and no EBR pin, so every fs
- * path that retires a live engine does it under that lock too
- * (stm_extent_index_set_engine_root for a rollback and a clone's root,
- * stm_extent_index_destroy_dataset for a destroy and for the unwind of a
- * failed create: an entry is visible from its mint on, and a send can
- * name it). Only close_engine retires under this lock alone, and it has
- * no production caller. The
- * scrub's extent lookups (the
- * paddr walk and the second look's concurrent lookup) hold no
- * fs->global: each resolves its engine inside an EBR pin, which keeps a
- * retired engine alive until it leaves (extent_index.c).
+ * / unmount all hold fs->global EX). The readers that run outside the
+ * fs -- a live send's collect (stm_extent_iter_ds), the scrub's extent
+ * lookups (the paddr walk and the second look's concurrent lookup) and the
+ * login promote's stm_extent_ds_has_cold -- each resolve their engine
+ * inside an EBR pin and read it with the
+ * _concurrent scan, which keeps a retired engine alive until they leave
+ * (extent_index.c). So a rollback, a clone's root stamp, a destroy and a
+ * failed create's unwind (an entry is visible from its mint on, and a
+ * send can name it) retire under this lock alone and wait for no walk.
  */
 static void dataset_engine_close_locked(dataset_slot *slot) {
     if (slot->engine == NULL) return;

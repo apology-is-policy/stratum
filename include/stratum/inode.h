@@ -728,6 +728,11 @@ stm_status stm_inode_count_for_ds(const stm_inode_index *idx,
  * Returns 0 in `*out_next` if no inode has ever been allocated in
  * the dataset.
  *
+ * An unseeded dataset is seeded first, with a scan of its live engine
+ * borrowed from the dataset index: the caller holds fs->global (SH is
+ * enough), which keeps a rollback or destroy from retiring that engine
+ * under the scan.
+ *
  * Refusals:
  *   - NULL idx OR NULL out_next (STM_EINVAL).
  *   - dataset_id == 0 (STM_EINVAL).

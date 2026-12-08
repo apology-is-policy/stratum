@@ -29,6 +29,7 @@
 #include <stratum/fs.h>
 #include <stratum/fs_testing.h>
 #include <stratum/inode.h>
+#include <stratum/inode_testing.h>
 #include <stratum/keyfile.h>
 #include <stratum/repair_log.h>
 #include <stratum/scrub.h>
@@ -1727,9 +1728,9 @@ STM_TEST(fs_a_link_from_a_dead_name_is_absent_whatever_its_ino_became) {
 }
 
 /* The scrub's paddr walk holds no fs->global; inside a dataset's engine it
- * holds the extent index's lock and an EBR pin. A rollback's root swap takes
- * that lock, so it waits for the walk; a retire no lock fences is outlived by
- * the pin, which keeps the engine until the walk leaves. */
+ * holds the extent index's lock and an EBR pin. A retire under it, a
+ * rollback's root swap or a close, is outlived by the pin, which keeps the
+ * engine until the walk leaves. */
 typedef struct {
     pthread_mutex_t          mu;
     pthread_cond_t           cv;
@@ -1784,9 +1785,9 @@ static void *scrub_walk_rollback(void *a_)
     return NULL;
 }
 
-/* A rollback takes the extent lock to read the view, to swap the root and to
- * commit, so a walk it could reach the swap inside is one that starts after its
- * first commit. */
+/* A rollback reads the view under the extent lock, and its first commit (a
+ * dirty one here) waits for that lock at its txg advance, so a walk it could
+ * reach the swap inside is one that starts after that commit. */
 typedef struct {
     scrub_walk_gate *g;
     scrub_walk_arg  *wa;
@@ -1823,11 +1824,11 @@ static bool scrub_walk_wait_paused(scrub_walk_gate *g)
 /* The scrub's paddr walk holds the extent index's lock and an EBR pin while
  * it is inside a dataset's engine. by_rollback: a rollback runs, and the walk
  * begins after its first commit, the one window in which a walk can be inside
- * the engine the rollback's swap retires; the swap waits for the walk and
- * retires the engine only after it. Otherwise the engine is retired under the
- * walk by a close no lock fences (stm_dataset_index_close_engine), and the pin
- * keeps it alive until the walk leaves. Either way it is freed once the walk
- * is gone. */
+ * the engine the rollback's swap retires; the swap retires it under the walk,
+ * and the rollback's commit waits for the walk at its txg advance. Otherwise
+ * a close retires it under the walk (stm_dataset_index_close_engine). Either
+ * way the pin keeps it alive until the walk leaves, and it is freed once the
+ * walk is gone. */
 static void scrub_walk_case(const char *tag, bool by_rollback)
 {
     uint64_t dir = 0;
@@ -1876,11 +1877,10 @@ static void scrub_walk_case(const char *tag, bool by_rollback)
         for (int i = 0; i < 60000 && !atomic_load(&g.at_swap); i++)
             usleep(1000);
         STM_ASSERT_TRUE(atomic_load(&g.at_swap));
-        /* The rollback is at its swap; unfenced, it retires the engine
-         * under the walk at once. */
-        for (int i = 0; i < 1000 && !atomic_load(&g.retired); i++)
+        /* No lock holds the swap back: it retires the engine under the walk. */
+        for (int i = 0; i < 5000 && !atomic_load(&g.retired); i++)
             usleep(1000);
-        STM_ASSERT_TRUE(!atomic_load(&g.retired));
+        STM_ASSERT_TRUE(atomic_load(&g.retired));
     } else {
         late.started = pthread_create(&late.wt, NULL, scrub_walk_lookup,
                                       &wa) == 0;
@@ -1889,16 +1889,16 @@ static void scrub_walk_case(const char *tag, bool by_rollback)
         STM_ASSERT_OK(stm_dataset_index_close_engine(
                           stm_sync_dataset_index(sync), 1));
         STM_ASSERT_TRUE(atomic_load(&g.retired));
-        /* Readers' dcache inserts advance EBR; stand in for them. */
-        for (int i = 0; i < 200; i++) {
-            (void)stm_ebr_try_advance();
-            usleep(1000);
-        }
-        if (atomic_load(&g.freed)) {
-            /* Resuming would walk freed memory. */
-            fprintf(stderr, "  retired engine freed under the walk\n");
-            _exit(3);
-        }
+    }
+    /* Readers' dcache inserts advance EBR; stand in for them. */
+    for (int i = 0; i < 200; i++) {
+        (void)stm_ebr_try_advance();
+        usleep(1000);
+    }
+    if (atomic_load(&g.freed)) {
+        /* Resuming would walk freed memory. */
+        fprintf(stderr, "  retired engine freed under the walk\n");
+        _exit(3);
     }
 
     pthread_mutex_lock(&g.mu);
@@ -1932,7 +1932,7 @@ STM_TEST(fs_scrub_extent_walk_keeps_a_retired_engine_alive) {
     scrub_walk_case("scrub_walk_retire", false);
 }
 
-STM_TEST(fs_rollback_waits_for_the_scrub_extent_walk) {
+STM_TEST(fs_rollback_retires_under_the_scrub_extent_walk_and_frees_after_it) {
     scrub_walk_case("scrub_walk_rbwait", true);
 }
 
@@ -3051,6 +3051,152 @@ static void rollback_unseeded_leg(bool seed_first)
 STM_TEST(fs_rollback_in_an_unseeded_mount_never_reissues_a_discarded_ino) {
     rollback_unseeded_leg(false);
     rollback_unseeded_leg(true);
+}
+
+/* An open by handle that finds no inode asks next_ino whether the handle is
+ * stale, and next_ino may seed the dataset with a scan of its live engine,
+ * borrowed from the dataset index. A rollback retires that engine at its
+ * swap, so the open asks under fs->global: its seed never reads the engine
+ * the swap retires. The swap hook starts the open on a fresh mount (the
+ * rollback's floor raise has just made the dataset's slot, unseeded) and
+ * waits, bounded, for its seed to reach that engine; a seed that does is
+ * held until the retired engine is freed. An open that waits for
+ * fs->global seeds after the rollback, from the engine the swap installed
+ * (an engine resolved once the old one is retired may reuse its address,
+ * so only a resolve before the retire counts as the old one). */
+typedef struct {
+    stm_fs                 *fs;
+    stm_fs_file_handle      h;
+    const stm_btree_engine *watched;
+    atomic_bool             retired, freed, parked, done, stop;
+    atomic_uint             seeds, seeds_before_retire;
+    stm_status              rc;
+    bool                    started;
+    pthread_t               th;
+} obh_seed;
+
+static _Thread_local bool obh_is_opener;
+
+static void obh_seed_note(uint64_t ds, const stm_btree_engine *eng, void *arg)
+{
+    obh_seed *c = arg;
+    if (!obh_is_opener || ds != 1u) return;
+    atomic_fetch_add(&c->seeds, 1u);
+    if (eng != c->watched || atomic_load(&c->retired)) return;
+    atomic_fetch_add(&c->seeds_before_retire, 1u);
+    atomic_store(&c->parked, true);
+    for (int i = 0; i < 10000 && !atomic_load(&c->retired); i++)
+        usleep(1000);
+    for (int i = 0; i < 2000 && atomic_load(&c->retired) &&
+                    !atomic_load(&c->freed); i++)
+        usleep(1000);
+    if (atomic_load(&c->freed)) {
+        /* Resuming would scan freed memory. */
+        fprintf(stderr, "  retired engine freed under the next_ino seed\n");
+        _exit(3);
+    }
+}
+
+static void obh_life(const stm_btree_engine *eng, bool freed, void *arg)
+{
+    obh_seed *c = arg;
+    if (eng != c->watched) return;
+    atomic_store(freed ? &c->freed : &c->retired, true);
+}
+
+static void *obh_opener(void *arg)
+{
+    obh_seed *c = arg;
+    obh_is_opener = true;
+    uint64_t got = 0;
+    c->rc = stm_fs_open_by_handle(c->fs, &c->h, &got);
+    atomic_store(&c->done, true);
+    return NULL;
+}
+
+static void *obh_reclaimer(void *arg)
+{
+    obh_seed *c = arg;
+    while (!atomic_load(&c->stop)) {
+        (void)stm_ebr_try_advance();
+        usleep(200);
+    }
+    return NULL;
+}
+
+/* On the rollback's thread, under fs->global EX, just before its swap. */
+static void obh_at_swap(void *arg)
+{
+    obh_seed *c = arg;
+    c->started = pthread_create(&c->th, NULL, obh_opener, c) == 0;
+    for (int i = 0; i < 1000 && c->started && !atomic_load(&c->parked) &&
+                    !atomic_load(&c->done); i++)
+        usleep(1000);
+}
+
+STM_TEST(fs_open_by_handle_never_seeds_from_an_engine_a_rollback_retires) {
+    make_tmp("obh_seed");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    static obh_seed c;
+    memset(&c, 0, sizeof c);
+    uint64_t dir = 0, a = 0, snap = 0;
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1,
+                                  (uint32_t)S_IFDIR | 0755u, 0, 0, &dir));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+    /* Made and freed after the snapshot, and nothing created after it:
+     * the live tree holds it FREED (a lookup finds no inode) and the
+     * snapshot's not at all. */
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"a", 1,
+                                     0644u, 0, 0, &a));
+    STM_ASSERT_OK(stm_fs_name_to_handle(fs, 1, dir, (const uint8_t *)"a", 1,
+                                        &c.h));
+    STM_ASSERT_OK(stm_fs_unlink(fs, 1, dir, (const uint8_t *)"a", 1));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    fs = NULL;
+
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    c.fs = fs;
+    c.rc = STM_EINVAL;
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_dataset_index_get_engine(
+                      stm_sync_dataset_index(stm_fs_sync(fs)), 1, &eng));
+    c.watched = eng;
+    stm_btree_engine_set_lifecycle_hook_for_test(obh_life, &c);
+    stm_inode_set_seed_hook_for_test(obh_seed_note, &c);
+    stm_fs_set_rollback_swap_hook_for_test(fs, obh_at_swap, &c);
+    pthread_t rt;
+    STM_ASSERT_TRUE(pthread_create(&rt, NULL, obh_reclaimer, &c) == 0);
+    stm_status rrc = stm_fs_rollback_snapshot(fs, 1, snap, false);
+    stm_fs_set_rollback_swap_hook_for_test(fs, NULL, NULL);
+    if (c.started) pthread_join(c.th, NULL);
+    /* Control: nothing holds the retired engine back. */
+    for (int i = 0; i < 2000 && !atomic_load(&c.freed); i++) usleep(1000);
+    atomic_store(&c.stop, true);
+    pthread_join(rt, NULL);
+    stm_inode_set_seed_hook_for_test(NULL, NULL);
+    stm_btree_engine_set_lifecycle_hook_for_test(NULL, NULL);
+    stm_test_info("open by handle beside a rollback: seeds %u, before the "
+                  "retire %u, open rc %d, retired %d, freed after %d",
+                  atomic_load(&c.seeds), atomic_load(&c.seeds_before_retire),
+                  (int)c.rc, (int)atomic_load(&c.retired),
+                  (int)atomic_load(&c.freed));
+    STM_ASSERT_OK(rrc);
+    STM_ASSERT_TRUE(c.started);
+    STM_ASSERT_TRUE(atomic_load(&c.retired));
+    /* The open reached next_ino and seeded, from the swap's engine. */
+    STM_ASSERT_TRUE(atomic_load(&c.seeds) > 0u);
+    STM_ASSERT_EQ(atomic_load(&c.seeds_before_retire), 0u);
+    STM_ASSERT_ERR(c.rc, STM_ESTALE);
+    STM_ASSERT_TRUE(atomic_load(&c.freed));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
 }
 
 STM_TEST_MAIN("fs_identity")

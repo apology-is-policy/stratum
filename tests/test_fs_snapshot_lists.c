@@ -676,7 +676,7 @@ static uint32_t lists_count_at(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t o
 {
     stm_sync *sync = stm_fs_sync_for_test(fs);
     lists_record_query q = { ino, off, 0 };
-    STM_ASSERT_OK(stm_extent_iter_ds(stm_sync_extent_index(sync), ds, lists_record_cb, &q));
+    STM_ASSERT_OK(stm_extent_iter_ds(stm_sync_extent_index(sync), ds, NULL, lists_record_cb, &q));
     STM_ASSERT(q.paddr != 0);
     if (q.paddr == 0) return 0;
     stm_alloc *a = stm_sync_alloc(sync, stm_paddr_device(q.paddr));
@@ -1457,7 +1457,7 @@ STM_TEST(fs_a_rollback_refuses_a_view_naming_a_free_block) {
 
     stm_sync *sync = stm_fs_sync_for_test(fs);
     lists_record_query q = { RAW_Z, 0, 0 };
-    STM_ASSERT_OK(stm_extent_iter_ds(stm_sync_extent_index(sync), 1, lists_record_cb, &q));
+    STM_ASSERT_OK(stm_extent_iter_ds(stm_sync_extent_index(sync), 1, NULL, lists_record_cb, &q));
     STM_ASSERT_TRUE(q.paddr != 0);
     stm_alloc *a = stm_sync_alloc(sync, stm_paddr_device(q.paddr));
     STM_ASSERT_OK(stm_alloc_free(a, q.paddr, stm_sync_current_gen(sync)));

@@ -491,18 +491,18 @@ Under `fs->global` EX, as a rollback:
    and leaks, vote 184), each node `stm_bootstrap_free`d (a free that
    fails is counted; the next mount's sweep finds the node unreached),
    a clone's hold released, the inode
-   index's per-dataset state forgotten, and the entry made absent under
-   the extent index's lock (`stm_extent_index_destroy_dataset`): a live
-   send's collect walks the live engine under that lock and no EBR pin,
-   outside every fs lock, so the retire waits for it. A create that
+   index's per-dataset state forgotten, and the entry made absent
+   (`stm_dataset_destroy`), which retires the live engine. A live
+   send's collect may be walking that engine outside every fs lock; it
+   walks inside an EBR pin (`stm_extent_iter_ds`), so the retire neither
+   waits for it nor frees the engine under it, and a walk that then
+   fails finds the dataset gone and answers no records. A create that
    fails after its entry is minted unwinds the same way, and a clone's
-   root is stamped under the same lock: the entry is visible from the
-   mint on. A send that collected before keeps its blocks by its hold
-   (vote 136); one that starts after finds the dataset gone
-   (`STM_ENOENT`). The cost: the extent index's lock is index-wide, so a
-   destroy, like a rollback, waits holding `fs->global` EX for any send's
-   collect of any dataset to end, and every fs op waits with it
-   (OPEN-BUGS (cu): pin the serial walks in EBR instead).
+   root is stamped the same way: the entry is visible from the mint on.
+   A send that collected before keeps its blocks by its hold (vote 136);
+   one that starts after finds the dataset gone (`STM_ENOENT`). The
+   destroy's last commit still waits at its txg advance for a walk in
+   progress, which holds the extent index's lock (OPEN-BUGS (db)).
 5. One commit makes it all durable together; a failure past the first
    change wedges, crash-equivalent: a remount finds the dataset as step
    2 left it.

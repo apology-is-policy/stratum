@@ -26,11 +26,12 @@
  *     └──────────────────────────────────┘
  *
  *   HEADER body (52 bytes):
- *     0    16   src_pool_uuid   (le64[2])
- *    16     8   dataset_id      (le64)
- *    24     8   from_snap_id    (le64; 0 = full send)
- *    32     8   to_snap_id      (le64)
- *    40     8   to_txg          (le64)
+ *     0     4   magic           (le32)
+ *     4     4   version         (le32)
+ *     8    16   src_pool_uuid   (le64[2])
+ *    24     8   dataset_id      (le64)
+ *    32     8   from_snap_id    (le64; 0 = full send)
+ *    40     8   to_snap_id      (le64)
  *    48     4   reserved        (zero)
  *
  *   CHUNK body (32 + len bytes; P7-CAS-10 — out-of-band chunk store):

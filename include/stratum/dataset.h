@@ -859,9 +859,9 @@ bool       stm_dataset_status_is_damage(stm_status st);
  * stm_dataset_index_get_engine for this dataset re-opens at the triple.
  *
  * No production caller; the rollback swaps through
- * stm_extent_index_set_engine_root. It takes idx's lock only, not the
- * extent index's, so a serial walk of the extent index may be inside the
- * engine it retires.
+ * stm_dataset_index_set_engine_root. A reader outside the fs (a live
+ * send's collect) walks inside an EBR pin, so the retire frees nothing
+ * under it.
  *
  * Refusals:
  *   - NULL idx (STM_EINVAL).
@@ -906,10 +906,9 @@ stm_status stm_dataset_index_close_engine(stm_dataset_index *idx,
  *     a caller-sequencing bug; a legitimate caller holds the fs-wide
  *     write lock with no commit in flight.
  *
- * Concurrency: takes idx's lock only. A serial walk of the extent index
- * walks the live engine under the extent index's lock and no EBR pin, and
- * this retires that engine: a caller that may race one (the rollback) sets
- * through stm_extent_index_set_engine_root.
+ * Concurrency: takes idx's lock only. A live send's collect may be walking
+ * the engine this retires, outside the fs, inside an EBR pin: the retire
+ * defers the free past the pin and does not wait for the walk.
  */
 STM_MUST_USE
 stm_status stm_dataset_index_set_engine_root(stm_dataset_index *idx,

@@ -2168,15 +2168,15 @@ STM_TEST(p7val3_roundtrip_preserves_hot_cold_extent_kinds) {
         stm_sync *s = stm_fs_sync_for_test(src.fs);
         stm_extent_index *idx = stm_sync_extent_index(s);
         p7val3_kind_count_ctx c1 = { .ds = 1, .ino = 1 };
-        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, p7val3_kind_count_cb, &c1));
+        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, NULL, p7val3_kind_count_cb, &c1));
         STM_ASSERT_EQ(c1.n_hot,  0);
         STM_ASSERT_EQ(c1.n_cold, 1);
         p7val3_kind_count_ctx c2 = { .ds = 1, .ino = 2 };
-        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, p7val3_kind_count_cb, &c2));
+        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, NULL, p7val3_kind_count_cb, &c2));
         STM_ASSERT_EQ(c2.n_hot,  1);
         STM_ASSERT_EQ(c2.n_cold, 0);
         p7val3_kind_count_ctx c3 = { .ds = 1, .ino = 3 };
-        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, p7val3_kind_count_cb, &c3));
+        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, NULL, p7val3_kind_count_cb, &c3));
         STM_ASSERT_EQ(c3.n_hot,  0);
         STM_ASSERT_EQ(c3.n_cold, 2);
     }
@@ -2200,15 +2200,15 @@ STM_TEST(p7val3_roundtrip_preserves_hot_cold_extent_kinds) {
         stm_sync *s = stm_fs_sync_for_test(tgt.fs);
         stm_extent_index *idx = stm_sync_extent_index(s);
         p7val3_kind_count_ctx c1 = { .ds = 1, .ino = 1 };
-        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, p7val3_kind_count_cb, &c1));
+        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, NULL, p7val3_kind_count_cb, &c1));
         STM_ASSERT_EQ(c1.n_hot,  0);
         STM_ASSERT_EQ(c1.n_cold, 1);
         p7val3_kind_count_ctx c2 = { .ds = 1, .ino = 2 };
-        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, p7val3_kind_count_cb, &c2));
+        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, NULL, p7val3_kind_count_cb, &c2));
         STM_ASSERT_EQ(c2.n_hot,  1);
         STM_ASSERT_EQ(c2.n_cold, 0);
         p7val3_kind_count_ctx c3 = { .ds = 1, .ino = 3 };
-        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, p7val3_kind_count_cb, &c3));
+        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, NULL, p7val3_kind_count_cb, &c3));
         STM_ASSERT_EQ(c3.n_hot,  0);
         STM_ASSERT_EQ(c3.n_cold, 2);
     }
@@ -3206,25 +3206,34 @@ STM_TEST(rollback_cascade_frees_a_newer_list_block_the_view_lacks) {
 }
 
 /* ---- A live send walking the engine a rollback retires ----
- * A live send's collect walks the dataset's live engine under the extent
- * index's lock and no EBR pin, outside the fs. A rollback of the dataset
- * retires that engine at its root swap; it waits for the walk to end, so the
- * engine is never retired, and then freed, under it. The send starts from the
+ * A live send's collect walks the dataset's live engine outside the fs,
+ * under the extent index's lock and inside an EBR pin. A rollback of the
+ * dataset retires that engine at its root swap without waiting for the walk;
+ * EBR frees it only once the walk has left. The send starts from the
  * rollback's post-commit seam and parks at its first record; the test then
- * waits for the rollback to reach the seam just before its swap. */
+ * waits for the rollback to reach its swap and retire the engine, and asks
+ * EBR to reclaim while the walk is still parked in it. Let go, the walk
+ * finishes its own tree, the one before the rollback. Failed after the swap
+ * instead (as a read of a node the rollback freed would fail), it is walked
+ * again, on the rolled-back tree. */
 #include <stratum/btree_engine_testing.h>
 #include <stratum/dataset.h>
+#include <stratum/ebr.h>
 #include <stratum/extent_testing.h>
 
 typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
-    bool in_walk, release, retired, retired_in_walk, retired_before_walk;
+    bool in_walk, left, release, retired, retired_in_walk, retired_before_walk;
+    bool freed_in_walk;
     bool send_started, send_done, rb_started, at_swap;
+    bool fail_after_swap;
+    int failed;
     const void *live;
     testpool *src;
     uint64_t s1;
-    stm_status rb_rc, init_rc, stream_rc;
+    stm_status rb_rc, init_rc;
+    stm_send_handle *sh;
     pthread_t th_send, th_rb;
 } lw_ctx;
 
@@ -3251,10 +3260,10 @@ static void lw_set(lw_ctx *c, bool *flag)
     pthread_mutex_unlock(&c->mu);
 }
 
-static void lw_walk_hook(uint64_t ds, void *arg)
+static stm_status lw_walk_hook(uint64_t ds, const stm_btree_engine *eng, void *arg)
 {
     lw_ctx *c = arg;
-    if (!lw_is_send || ds != 1) return;
+    if (!lw_is_send || ds != 1 || (const void *)eng != c->live) return STM_OK;
     pthread_mutex_lock(&c->mu);
     bool first = !c->in_walk;
     if (first) {
@@ -3263,16 +3272,29 @@ static void lw_walk_hook(uint64_t ds, void *arg)
         pthread_cond_broadcast(&c->cv);
     }
     pthread_mutex_unlock(&c->mu);
-    if (first) (void)lw_wait(c, &c->release, NULL, 60);
+    if (!first) return STM_OK;
+    (void)lw_wait(c, &c->release, NULL, 60);
+    /* A park that timed out is over: a free after it is not under the walk. */
+    lw_set(c, &c->left);
+    if (c->fail_after_swap) {
+        c->failed++;
+        return STM_ECORRUPT;
+    }
+    return STM_OK;
 }
 
 static void lw_life_hook(const stm_btree_engine *eng, bool freed, void *arg)
 {
     lw_ctx *c = arg;
-    if (freed || (const void *)eng != c->live) return;
+    if ((const void *)eng != c->live) return;
     pthread_mutex_lock(&c->mu);
-    c->retired = true;
-    if (c->in_walk && !c->release) c->retired_in_walk = true;
+    bool parked = c->in_walk && !c->left;
+    if (freed) {
+        if (parked) c->freed_in_walk = true;
+    } else {
+        c->retired = true;
+        if (parked) c->retired_in_walk = true;
+    }
     pthread_cond_broadcast(&c->cv);
     pthread_mutex_unlock(&c->mu);
 }
@@ -3281,10 +3303,7 @@ static void *lw_send_thread(void *arg)
 {
     lw_ctx *c = arg;
     lw_is_send = true;
-    stm_send_handle *sh = NULL;
-    c->init_rc = stm_send_init(stm_fs_sync_for_test(c->src->fs), 1, 0, 0, &sh);
-    c->stream_rc = (c->init_rc == STM_OK && sh) ? hold_drain(sh) : c->init_rc;
-    stm_send_close(c->init_rc == STM_OK ? sh : NULL);
+    c->init_rc = stm_send_init(stm_fs_sync_for_test(c->src->fs), 1, 0, 0, &c->sh);
     lw_set(c, &c->send_done);
     return NULL;
 }
@@ -3312,8 +3331,13 @@ static void *lw_rb_thread(void *arg)
     return NULL;
 }
 
-STM_TEST(rollback_waits_for_a_live_send_walking_the_engine_it_retires) {
-    testpool src; testpool_setup(&src, "hlw", POOL_UUID_SRC);
+static void lw_case(const char *tag, bool fail_after_swap)
+{
+    char st[32], tt[32];
+    snprintf(st, sizeof st, "%s_src", tag);
+    snprintf(tt, sizeof tt, "%s_tgt", tag);
+    testpool src; testpool_setup(&src, st, POOL_UUID_SRC);
+    testpool tgt; testpool_setup(&tgt, tt, POOL_UUID_TGT);
     uint8_t a[4096], b[4096];
     memset(a, 0x44, sizeof a);
     memset(b, 0x55, sizeof b);
@@ -3322,6 +3346,7 @@ STM_TEST(rollback_waits_for_a_live_send_walking_the_engine_it_retires) {
     pthread_mutex_init(&c.mu, NULL);
     pthread_cond_init(&c.cv, NULL);
     c.src = &src;
+    c.fail_after_swap = fail_after_swap;
     for (uint64_t ino = 1; ino <= 8; ino++)
         STM_ASSERT_OK(stm_fs_write(src.fs, 1, ino, 0, a, sizeof a));
     STM_ASSERT_OK(stm_fs_commit(src.fs));
@@ -3335,44 +3360,118 @@ STM_TEST(rollback_waits_for_a_live_send_walking_the_engine_it_retires) {
     c.live = live;
 
     stm_btree_engine_set_lifecycle_hook_for_test(lw_life_hook, &c);
-    stm_extent_set_serial_walk_hook_for_test(lw_walk_hook, &c);
+    stm_extent_set_walk_hook_for_test(lw_walk_hook, &c);
     stm_fs_set_rollback_committed_hook_for_test(src.fs, lw_committed_hook, &c);
     stm_fs_set_rollback_swap_hook_for_test(src.fs, lw_swap_hook, &c);
     if (pthread_create(&c.th_rb, NULL, lw_rb_thread, &c) == 0)
         c.rb_started = true;
     const bool in_walk = c.rb_started && lw_wait(&c, &c.in_walk, NULL, 60);
     const bool at_swap = in_walk && lw_wait(&c, &c.at_swap, NULL, 60);
-    /* The rollback is at its swap: unfenced, it retires the engine at once. */
-    (void)lw_wait(&c, &c.retired, NULL, 1);
+    /* At its swap the rollback retires the engine at once, walk or no walk. */
+    (void)lw_wait(&c, &c.retired, NULL, 5);
+    for (int i = 0; i < 8; i++) (void)stm_ebr_try_advance();
     pthread_mutex_lock(&c.mu);
     const bool retired_in_walk = c.retired_in_walk;
     const bool retired_before_walk = c.retired_before_walk;
+    const bool freed_in_walk = c.freed_in_walk;
     pthread_mutex_unlock(&c.mu);
     lw_set(&c, &c.release);
     if (c.rb_started) pthread_join(c.th_rb, NULL);
     if (c.send_started) pthread_join(c.th_send, NULL);
     stm_fs_set_rollback_committed_hook_for_test(src.fs, NULL, NULL);
     stm_fs_set_rollback_swap_hook_for_test(src.fs, NULL, NULL);
-    stm_extent_set_serial_walk_hook_for_test(NULL, NULL);
+    stm_extent_set_walk_hook_for_test(NULL, NULL);
     stm_btree_engine_set_lifecycle_hook_for_test(NULL, NULL);
-    stm_test_info("live send beside a rollback: parked %d, at its swap %d, "
-                  "engine retired "
-                  "before the walk %d, under it %d, at all %d; rollback %d, "
-                  "init %d, stream %d", (int)in_walk, (int)at_swap,
-                  (int)retired_before_walk,
-                  (int)retired_in_walk, (int)c.retired, (int)c.rb_rc,
-                  (int)c.init_rc, (int)c.stream_rc);
+    stm_test_info("live send beside a rollback (%s): parked %d, at its swap %d, "
+                  "engine retired before the walk %d, under it %d, freed under "
+                  "it %d; walks failed %d; rollback %d, init %d", tag,
+                  (int)in_walk, (int)at_swap, (int)retired_before_walk,
+                  (int)retired_in_walk, (int)freed_in_walk, c.failed,
+                  (int)c.rb_rc, (int)c.init_rc);
     STM_ASSERT(in_walk);
     STM_ASSERT(at_swap);
     STM_ASSERT(!retired_before_walk);
-    STM_ASSERT(!retired_in_walk);
-    STM_ASSERT(c.retired);
+    STM_ASSERT(retired_in_walk);
+    STM_ASSERT(!freed_in_walk);
+    STM_ASSERT_EQ(c.failed, fail_after_swap ? 1 : 0);
     STM_ASSERT_OK(c.rb_rc);
     STM_ASSERT_OK(c.init_rc);
-    STM_ASSERT_OK(c.stream_rc);
+    if (c.init_rc == STM_OK && c.sh) hold_stream_to(c.sh, &tgt);
+    for (uint64_t ino = 1; ino <= 8; ino++)
+        send_expect(&tgt, ino, fail_after_swap ? a : b,
+                    fail_after_swap ? "the rolled-back tree, walked again"
+                                    : "the tree the walk began on");
+    stm_send_close(c.init_rc == STM_OK ? c.sh : NULL);
     pthread_cond_destroy(&c.cv);
     pthread_mutex_destroy(&c.mu);
     testpool_teardown(&src);
+    testpool_teardown(&tgt);
+}
+
+STM_TEST(rollback_retires_a_live_sends_engine_and_frees_it_after_the_walk) {
+    lw_case("hlw", false);
+}
+
+STM_TEST(a_live_send_whose_walk_fails_after_a_rollback_streams_the_new_tree) {
+    lw_case("hlf", true);
+}
+
+/* A live send caps its window at the txg its walk read, under the lock the
+ * walk holds. Read apart from the walk, a commit and an overwrite between
+ * the two would leave the new record past the cap and the old one gone, and
+ * the stream would lack the range. Both land here in the seam before the
+ * collect. */
+typedef struct {
+    testpool      *src;
+    const uint8_t *b, *c3;
+    int            fired;
+    uint64_t       txg_at_seam, txg_of_overwrite;
+} live_cap_ctx;
+
+/* The commit before the overwrite has something to write, or it would not
+ * move the txg and the overwrite would land at the txg read before it. */
+static void live_cap_hook(void *arg, int stage)
+{
+    live_cap_ctx *c = arg;
+    if (stage != STM_SEND_INIT_HOOK_BEFORE_COLLECT) return;
+    c->fired++;
+    stm_extent_index *eidx = stm_sync_extent_index(stm_fs_sync_for_test(c->src->fs));
+    STM_ASSERT_OK(stm_extent_index_current_txg(eidx, &c->txg_at_seam));
+    STM_ASSERT_OK(stm_fs_write(c->src->fs, 1, 3, 0, c->c3, 4096));
+    STM_ASSERT_OK(stm_fs_commit(c->src->fs));
+    STM_ASSERT_OK(stm_extent_index_current_txg(eidx, &c->txg_of_overwrite));
+    STM_ASSERT_OK(stm_fs_write(c->src->fs, 1, 1, 0, c->b, 4096));
+    STM_ASSERT_OK(stm_fs_commit(c->src->fs));
+}
+
+STM_TEST(a_live_send_streams_an_overwrite_that_lands_after_init_began) {
+    testpool src; testpool_setup(&src, "lcap_src", POOL_UUID_SRC);
+    testpool tgt; testpool_setup(&tgt, "lcap_tgt", POOL_UUID_TGT);
+    uint8_t a[4096], b[4096], c3[4096];
+    memset(a, 0xA9, sizeof a);
+    memset(b, 0xB8, sizeof b);
+    memset(c3, 0xC7, sizeof c3);
+    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, a, sizeof a));
+    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 2, 0, a, sizeof a));
+    STM_ASSERT_OK(stm_fs_commit(src.fs));
+    live_cap_ctx c = { .src = &src, .b = b, .c3 = c3 };
+    stm_send_set_init_hook_for_test(live_cap_hook, &c);
+    stm_send_handle *sh = NULL;
+    stm_status is = stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, 0, &sh);
+    stm_send_set_init_hook_for_test(NULL, NULL);
+    STM_ASSERT_EQ(c.fired, 1);
+    stm_test_info("live cap: txg at the seam %llu, overwrite at %llu",
+                  (unsigned long long)c.txg_at_seam,
+                  (unsigned long long)c.txg_of_overwrite);
+    STM_ASSERT(c.txg_of_overwrite > c.txg_at_seam);
+    STM_ASSERT_OK(is);
+    if (is == STM_OK && sh) hold_stream_to(sh, &tgt);
+    send_expect(&tgt, 1, b, "the overwrite that landed after init began");
+    send_expect(&tgt, 2, a, "the file nothing touched");
+    send_expect(&tgt, 3, c3, "the write the seam's commit carried");
+    stm_send_close(is == STM_OK ? sh : NULL);
+    testpool_teardown(&src);
+    testpool_teardown(&tgt);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3418,7 +3517,7 @@ static x5_census x5_count(stm_fs *fs, uint64_t ino)
     c.ino = ino;
     c.contiguous = true;
     stm_extent_index *eidx = stm_sync_extent_index(stm_fs_sync_for_test(fs));
-    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, x5_census_cb, &c));
+    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, NULL, x5_census_cb, &c));
     return c;
 }
 
@@ -3644,7 +3743,7 @@ static stm_extent_record x5_first_big(stm_fs *fs, uint64_t ino)
     memset(&b, 0, sizeof b);
     b.ino = ino;
     STM_ASSERT_OK(stm_extent_iter_ds(stm_sync_extent_index(stm_fs_sync_for_test(fs)),
-                                     1, x5_first_big_cb, &b));
+                                     1, NULL, x5_first_big_cb, &b));
     return b.r;
 }
 

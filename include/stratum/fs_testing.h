@@ -215,7 +215,7 @@ void stm_fs_set_rollback_data_freed_hook_for_test(stm_fs *fs,
 
 /*
  * Call `fn` in a snapshot rollback just before it swaps the dataset's root
- * (stm_extent_index_set_engine_root), after its first commit and its floor
+ * (stm_dataset_index_set_engine_root), after its first commit and its floor
  * raise. Under fs->global EX and no other lock; `fn` may not call the fs.
  * NULL restores it.
  */
@@ -286,6 +286,13 @@ void stm_fs_fail_next_destroy_commit_for_test(stm_fs *fs, stm_status fail);
 void stm_fs_set_destroy_between_walks_hook_for_test(stm_fs *fs,
                                                     void (*fn)(void *arg),
                                                     void *arg);
+
+/* Called by stm_fs_destroy_dataset just before it retires the dataset's
+ * engine, holding fs->global EX and no extent or dataset index lock. NULL
+ * clears it. */
+void stm_fs_set_destroy_retire_hook_for_test(stm_fs *fs,
+                                             void (*fn)(void *arg),
+                                             void *arg);
 
 /*
  * Call `fn` as stm_fs_write passes its wedge check under fs->global SH,

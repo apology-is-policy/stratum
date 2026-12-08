@@ -7442,7 +7442,7 @@ static size_t sync_extent_refs_for_key_locked(stm_sync *s,
 
     /* Live tree first. */
     extent_ref_count_ctx c = { .want_key_id = key_id, .count = 0 };
-    stm_status rc = stm_extent_iter_ds(s->extent_idx, dataset_id,
+    stm_status rc = stm_extent_iter_ds(s->extent_idx, dataset_id, NULL,
                                           extent_ref_count_cb, &c);
     if (rc != STM_OK) return SIZE_MAX;
     size_t total = c.count;
@@ -11282,7 +11282,7 @@ stm_status stm_sync_punch_range(stm_sync *s,
         .saw_cold_in_range = false,
         .saw_crossing = false,
     };
-    stm_status is = stm_extent_iter_ds(eidx, dataset_id,
+    stm_status is = stm_extent_iter_ds(eidx, dataset_id, NULL,
                                              punch_scan_cb, &scan);
     if (is != STM_OK) {
         pthread_mutex_unlock(&s->lock);
@@ -11411,7 +11411,7 @@ stm_status stm_sync_reflink(stm_sync *s,
     reflink_collect_ctx cx = { .src_dataset_id = src_dataset_id,
                                .src_ino        = src_ino,
                                .err            = STM_OK };
-    stm_status its = stm_extent_iter_ds(s->extent_idx, src_dataset_id,
+    stm_status its = stm_extent_iter_ds(s->extent_idx, src_dataset_id, NULL,
                                            reflink_collect_cb, &cx);
     if (its != STM_OK || cx.err != STM_OK) {
         free(cx.records);
@@ -12544,7 +12544,7 @@ stm_status stm_sync_migrate_to_cold_gated(stm_sync *s, uint64_t dataset_id,
     /* Phase 1: collect HOT extents + count COLDs at (ds, ino). */
     migrate_collect_ctx cx = { .ds = dataset_id, .ino = ino,
                                 .err = STM_OK };
-    stm_status its = stm_extent_iter_ds(s->extent_idx, dataset_id,
+    stm_status its = stm_extent_iter_ds(s->extent_idx, dataset_id, NULL,
                                            migrate_collect_cb, &cx);
     if (its != STM_OK || cx.err != STM_OK) {
         free(cx.records);
@@ -13947,7 +13947,7 @@ stm_status stm_sync_promote_policy_collect(stm_sync *s,
         .err                 = STM_OK,
     };
 
-    stm_status its = stm_extent_iter_ds(s->extent_idx, dataset_id,
+    stm_status its = stm_extent_iter_ds(s->extent_idx, dataset_id, NULL,
                                            promote_policy_collect_cb, &cx);
     if (its == STM_OK && cx.err == STM_OK) {
         /* Final flush. */
@@ -14079,7 +14079,7 @@ stm_status stm_sync_migrate_policy_collect(
         .cutoff_link_gen = cutoff_link_gen,
         .err             = STM_OK,
     };
-    stm_status its = stm_extent_iter_ds(s->extent_idx, dataset_id,
+    stm_status its = stm_extent_iter_ds(s->extent_idx, dataset_id, NULL,
                                            migrate_policy_collect_cb, &ctx);
     /* Flush the last in-flight ino if no error stopped us. */
     if (its == STM_OK && ctx.err == STM_OK) {

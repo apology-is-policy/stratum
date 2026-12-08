@@ -1189,52 +1189,39 @@ stm_status stm_extent_iter(const stm_extent_index *idx,
  * inos exist. Same locking + cb-borrowed-pointer rules as
  * `stm_extent_iter`.
  *
- * Returns STM_OK / STM_EINVAL / STM_ENOMEM as for stm_extent_iter.
+ * May run outside every fs lock (a live send's collect): it walks inside
+ * an EBR pin, so a destroy, rollback or create unwind that retires the
+ * engine mid-walk neither waits for it nor frees the engine under it. A
+ * dataset absent at the start, or destroyed under a walk that then fails,
+ * has no records (STM_OK, no callback); a walk that fails after its tree
+ * was replaced walks the new one. `out_txg`, when not NULL, receives the
+ * index's current txg as the walk saw it, before the first callback: no
+ * record the walk delivers has a later link_gen.
+ *
+ * Returns STM_OK, STM_EINVAL, STM_ENOMEM, STM_EBUSY past the bounded
+ * retry, or the scan's error.
  */
 STM_MUST_USE
 stm_status stm_extent_iter_ds(const stm_extent_index *idx,
-                                 uint64_t dataset_id,
+                                 uint64_t dataset_id, uint64_t *out_txg,
                                  stm_extent_iter_cb cb, void *ctx);
 
 /*
  * Whether `dataset_id` holds a COLD extent: `*out_has` is set true at the
  * first one found, in the engine's order, with no sort and no copy of the
- * set. Takes the index's lock. Returns STM_EINVAL on NULL or dataset 0, or
- * the scan's error.
+ * set. Takes the index's lock and reads the engine inside an EBR pin, so a
+ * caller outside fs->global is safe from a retire under the scan. Returns
+ * STM_EINVAL on NULL or dataset 0, STM_ENOMEM, STM_EBUSY past the bounded
+ * retry, or the scan's error.
  */
 STM_MUST_USE
 stm_status stm_extent_ds_has_cold(const stm_extent_index *idx,
                                   uint64_t dataset_id, bool *out_has);
 
 /*
- * stm_dataset_index_set_engine_root under this index's lock. A serial walk
- * of a dataset's live engine (stm_extent_iter_ds, and the other serial
- * reads) fetches the engine and walks it holding this lock and no EBR pin,
- * and may run outside every fs lock (a live send's collect); the set retires
- * the engine it replaces, so it waits for such a walk to end. Lock order:
- * this index's lock, then the dataset index's, as every serial read takes
- * them.
- */
-STM_MUST_USE
-stm_status stm_extent_index_set_engine_root(stm_extent_index *idx,
-                                            uint64_t dataset_id,
-                                            uint64_t root_paddr,
-                                            uint64_t root_gen,
-                                            const uint8_t root_csum[32]);
-
-/*
- * stm_dataset_destroy under this index's lock, for the same reason as the set
- * above: the destroy retires the dataset's live engine, and a serial walk of
- * it may be running outside every fs lock (a live send's collect). A walk that
- * starts after it finds no engine. Same lock order.
- */
-STM_MUST_USE
-stm_status stm_extent_index_destroy_dataset(stm_extent_index *idx,
-                                            uint64_t dataset_id);
-
-/*
- * The same over a captured tree: what a snapshot's view holds, however the live
- * tree has moved on since. The triple is opened on a throwaway engine.
+ * stm_extent_iter_ds over a captured tree: what a snapshot's view holds,
+ * however the live tree has moved on since. The triple is opened on a
+ * throwaway engine.
  */
 STM_MUST_USE
 stm_status stm_extent_iter_ds_at(stm_extent_index *idx, uint64_t dataset_id,

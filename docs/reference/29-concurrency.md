@@ -313,7 +313,13 @@ policies, all sharing `STM_BTREE_ENGINE_EBUSY_RETRY_MAX` = 64
   callers inherit], dirent `drop_for_dir`, xattr `drop_for_ino`) run
   `stm_btree_engine_scan_range_concurrent` in a bounded whole-scan retry:
   fresh EBR pin per attempt, the collect ctx FULLY RESET per attempt,
-  `sched_yield` between, honest `STM_EBUSY` at the bound. ONE deliberate
+  `sched_yield` between, honest `STM_EBUSY` at the bound. The inode,
+  dirent and xattr sites resolve their engine once, before the pins,
+  borrowed under the caller's `fs->global`: each writes, or feeds a write
+  (an alloc, a drop's deletes), and a write into a retired engine would be
+  lost, so `fs->global` must exclude a retire there in any case (the inode
+  index's read of `next_ino` takes SH for the same reason). The extent
+  site resolves inside each attempt's pin. ONE deliberate
   exception: `stm_xattr_list` keeps its serial body — its only production
   caller is the listxattr SH-fallback whose serial walk IS the
   forward-progress guarantee. The fallback holds the inode's shared pin
@@ -336,11 +342,41 @@ policies, all sharing `STM_BTREE_ENGINE_EBUSY_RETRY_MAX` = 64
   (`stm_dataset_index_get_engine_pinned`). Its callback stops at the first
   match, and a stopped scan returns `STM_OK`, so a match never comes from
   an attempt that went again.
+- **`stm_extent_iter_ds`** (a live send's collect, and sync's whole-dataset
+  walks) runs concurrent + retry WITH a ctx reset, each attempt resolving
+  the engine inside its pin, under the extent index's lock (no extent
+  writer runs beside it, so it sees each extent op whole). The send calls
+  it outside every fs lock, so a rollback's swap, a destroy and a create's
+  unwind retire the engine without waiting for it, and the pin keeps it
+  until the walk leaves. A retired engine still reads whole: a node a
+  retirer lets go is stamped with the current gen and can be given out
+  again only by the commit after next, which cannot start while the next
+  one waits at its txg advance for the lock the walk holds. A walk that
+  fails is walked once more (a dataset destroyed under it is then found
+  gone, no records); a second failure is the walk's own read or decode
+  error. The pin is held for the whole walk, and EBR is process-wide: a
+  long collect defers every retire in the process, every pool's included,
+  so memory grows with the metadata write rate for its length, and a full
+  bootstrap reserve that needs held-back entries naps up to 50 ms before
+  it reuses them. Both are latency and memory, not correctness (OPEN-BUGS
+  (db) owns bounding them).
+- **`stm_extent_ds_has_cold`** (asked by the login's promote before it
+  takes `fs->global`) runs the same shape: concurrent + retry with a ctx
+  reset, the engine resolved inside each attempt's pin, under the extent
+  index's lock. Its callback stops at the first COLD record, so an attempt
+  that went again answers the same. It runs at every login of a
+  user-sealed home, where the usual answer is "none": a walk of every
+  extent record, under `s->lock` (every commit waits), the extent lock and
+  one process-wide EBR pin (OPEN-BUGS (db)).
 
 Serial scans (`stm_btree_engine_scan_range`) hold `serial_mu` for the whole
 walk — they cannot EBUSY, but they suppress the mini for the duration (the
-#39/#40 chain-growth family); post-CF-2c only the deliberate exceptions
-above remain on that path.
+#39/#40 chain-growth family). Post-CF-2c the deliberate exceptions above
+remain on that path, with the dirent scans (`di_scan_dir`,
+`stm_dirent_child_dirs`, `stm_dirent_readdir`) and
+`stm_inode_count_for_ds`; each runs under `fs->global` (readdir's SH
+fallback, `fs_dir_holds`, unlink, rename) or at mount, which is what keeps
+its engine alive, or has no production caller (`count_for_ds`).
 
 ## 29.9 — Throughput characterization
 

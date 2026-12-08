@@ -34,10 +34,13 @@
  * handle is BORROWED from the dataset index per call; lifetime is safe
  * because the fs.c layer holds fs->global SH/EX across every inode op,
  * and `stm_dataset_destroy` takes fs->global EX (so a slot's engine
- * cannot be closed mid-op). The per-inode lock pool (handle_buckets[])
+ * cannot be closed mid-op). The _concurrent lookups are the exception:
+ * they take no fs->global and resolve the engine inside the caller's
+ * EBR pin, which outlives a retire. The per-inode lock pool (handle_buckets[])
  * is independent of the persistence layer and untouched by the cutover.
  */
 #include <stratum/inode.h>
+#include <stratum/inode_testing.h>
 #include <stratum/dataset.h>
 #include <stratum/btree_engine.h>
 #include <stratum/ebr.h>            /* 9.8-LF-3: stm_inode_lookup_concurrent */
@@ -686,14 +689,28 @@ static stm_status in_seed_dsstate_locked(stm_inode_index *idx,
     return STM_OK;
 }
 
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+static stm_inode_seed_hook seed_hook;
+static void *seed_hook_arg;
+
+void stm_inode_set_seed_hook_for_test(stm_inode_seed_hook fn, void *arg) {
+    seed_hook = fn;
+    seed_hook_arg = arg;
+}
+#endif
+
 /* One clean pass over the dataset's INODE subspace into *out (the seed's
- * scan; the rollback floors read the same pass). Caller holds idx->lock. */
+ * scan; the rollback floors read the same pass). Caller holds idx->lock,
+ * and fs->global, which keeps the borrowed engine from being retired. */
 static stm_status in_scan_dsstate_locked(stm_inode_index *idx,
                                          const stm_inode_dsstate *s,
                                          in_seed_ctx *out) {
     stm_btree_engine *eng = NULL;
     stm_status es = in_get_engine_locked(idx, s->dataset_id, &eng);
     if (es != STM_OK) return es;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (seed_hook) seed_hook(s->dataset_id, eng, seed_hook_arg);
+#endif
 
     uint8_t lo[IN_KEY_LEN], hi[IN_KEY_LEN];
     stm_status k1 = in_encode_key(0u, lo);
