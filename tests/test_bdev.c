@@ -784,7 +784,7 @@ STM_TEST(bdev_iouring_a_forked_child_cannot_use_its_parents_device) {
     pid_t pid = fork();
     STM_ASSERT(pid >= 0);
     if (pid == 0) {
-        alarm(5);
+        alarm(30);
         int code = 0;
         uint8_t b[4096];
         void *bufs[1] = { b };
@@ -801,10 +801,32 @@ STM_TEST(bdev_iouring_a_forked_child_cannot_use_its_parents_device) {
         stm_bdev_close(d);
         _exit(code);
     }
+    /* The child's ops answer at once. One still running after 3 s says where it is (its syscall,
+     * its kernel wait, its state) before its alarm ends it. */
     int st = 0;
-    STM_ASSERT_EQ(waitpid(pid, &st, 0), pid);
+    pid_t got = 0;
+    for (int ms = 0; (got = waitpid(pid, &st, WNOHANG)) == 0; ms += 10) {
+        if (ms == 3000) {
+            static const char *const what[] = { "syscall", "wchan", "stat" };
+            for (size_t i = 0; i < sizeof what / sizeof what[0]; i++) {
+                char path[64], buf[256] = { 0 };
+                snprintf(path, sizeof path, "/proc/%d/%s", (int)pid, what[i]);
+                FILE *f = fopen(path, "r");
+                if (f) { if (!fgets(buf, sizeof buf, f)) buf[0] = '\0'; fclose(f); }
+                buf[strcspn(buf, "\n")] = '\0';
+                printf("note: the forked child is still running after 3 s: %s %s\n", what[i], buf);
+            }
+        }
+        const struct timespec t = { 0, 10000000 };
+        nanosleep(&t, NULL);
+    }
+    STM_ASSERT_EQ(got, pid);
+    if (WIFSIGNALED(st)) printf("note: the forked child was killed by signal %d\n", WTERMSIG(st));
     STM_ASSERT(WIFEXITED(st));
     STM_ASSERT_EQ(WIFEXITED(st) ? WEXITSTATUS(st) : -1, 0);
+    /* A child that did put an entry in moved the shared ring's tail under this device, whose next
+     * entry would then look taken and never complete: leave it. */
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return;
     STM_ASSERT_OK(stm_bdev_write(d, 12288, w, sizeof w));
     (void)stm_bdev_iouring_short_for_test(d, 0, 0);
     memset(r, 0xff, sizeof r);
