@@ -768,8 +768,8 @@ STM_TEST(bdev_iouring_a_cold_read_reaped_by_threads_that_exit_meets_no_gone_owne
     STM_ASSERT_EQ(astray, 0u);
     STM_ASSERT_EQ(stm_bdev_iouring_putbacks_for_test(d, EFAULT), 0u);
     STM_ASSERT_EQ(stm_bdev_iouring_putbacks_for_test(d, ECANCELED), 0u);
-    printf("note: %llu rests and retries of %u cold reads, all the submitter's\n",
-           (unsigned long long)rests, (unsigned)ROUNDS);
+    printf("note: %llu rests and retries of %u cold reads, %llu of them put in by a thread not the "
+           "submitter\n", (unsigned long long)rests, (unsigned)ROUNDS, (unsigned long long)astray);
     if (stuck) return;   /* the kernel may still write r: leave both to the process's end */
     free(w);
     free(r);
