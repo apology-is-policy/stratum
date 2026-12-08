@@ -18,8 +18,11 @@
 #include <time.h>
 #include <unistd.h>
 #if defined(__linux__)
+#include <dirent.h>
 #include <linux/magic.h>
+#include <signal.h>
 #include <sys/vfs.h>
+#include <sys/wait.h>
 #endif
 
 static char g_tmp_path[256];
@@ -338,8 +341,8 @@ static void *hammer_thread(void *argp)
 
 /* Each thread's own bytes, on the one device a filesystem shares between threads. Run as written
  * over a backend whose completions are taken by whichever thread looks, this crashes or hangs.
- * `cut` cuts every io_uring entry to 512 bytes, so a thread puts in the rest of another's op,
- * and may exit with it in flight: the kernel cancels it then. */
+ * `cut` cuts every io_uring entry to 512 bytes, so a thread reaps the rest of another's op and
+ * may exit as soon as it returns: the device's submitter puts every rest in, never the reaper. */
 static void hammer(const char *tag, unsigned ops, bool cut)
 {
     make_tmp(tag);
@@ -363,6 +366,10 @@ static void hammer(const char *tag, unsigned ops, bool cut)
     }
     /* The control: entries were cut. */
     if (cut && ur) STM_ASSERT(stm_bdev_iouring_short_for_test(d, 0, 0) < UINT_MAX);
+    uint64_t rests = 0, astray = 0;
+    stm_bdev_iouring_rests_for_test(d, &rests, &astray);
+    if (cut && ur) STM_ASSERT(rests > 0);
+    STM_ASSERT_EQ(astray, 0u);
     stm_bdev_close(d);
     unlink(g_tmp_path);
 }
@@ -506,6 +513,120 @@ STM_TEST(bdev_iouring_a_part_moved_starts_the_count_again) {
     unlink(g_tmp_path);
 }
 
+typedef struct {
+    atomic_int hits;
+    stm_status status;
+    size_t     bytes;
+} rest_seen;
+
+static void rest_done(const stm_op_result *r)
+{
+    rest_seen *s = r->user;
+    s->status = r->status;
+    s->bytes = r->bytes;
+    atomic_fetch_add(&s->hits, 1);
+}
+
+typedef struct {
+    stm_bdev *d;
+    int       fd;      /* >= 0: the file whose pages it drops first */
+    int       n;
+} reap_once;
+
+/* One look at the ring, which returns as soon as the ring is empty; then the thread exits. */
+static void *reap_once_thread(void *arg)
+{
+    reap_once *r = arg;
+#if defined(__linux__)
+    if (r->fd >= 0) (void)posix_fadvise(r->fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+    r->n = stm_bdev_poll_completions(r->d, 16);
+    return NULL;
+}
+
+/* Spawns one-look reapers until `done` reads true or `secs` pass. False: it did not finish. */
+static bool reap_with_threads_that_exit(stm_bdev *d, int fd, bool (*done)(void *), void *arg,
+                                        int secs)
+{
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    while (!done(arg)) {
+        reap_once r = { .d = d, .fd = fd, .n = 0 };
+        pthread_t th;
+        int pc = pthread_create(&th, NULL, reap_once_thread, &r);
+        STM_ASSERT_EQ(pc, 0);
+        if (pc != 0) return false;
+        STM_ASSERT_EQ(pthread_join(th, NULL), 0);
+        STM_ASSERT(r.n >= 0);
+        if (r.n < 0) return false;
+        if (r.n == 0) {
+            const struct timespec t = { 0, 200000 };
+            nanosleep(&t, NULL);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        if (t1.tv_sec - t0.tv_sec > secs) return done(arg);
+    }
+    return true;
+}
+
+typedef struct {
+    rest_seen *s;
+    unsigned   n;
+} all_seen;
+
+static bool all_hit(void *arg)
+{
+    all_seen *a = arg;
+    for (unsigned i = 0; i < a->n; i++)
+        if (atomic_load(&a->s[i].hits) == 0) return false;
+    return true;
+}
+
+/* Every entry after an op's first goes in from the device's submitter, which lives as long as
+ * the device: a reaper may exit with what it put in still in flight, and the kernel cancels that.
+ * Four async writes cut to 512-byte entries, each rest cancelled once, reaped by threads that
+ * each look once and exit: 7 rests and 7 retries an op, all the submitter's. */
+STM_TEST(bdev_iouring_every_rest_and_retry_goes_in_from_its_submitter) {
+    stm_bdev *d = NULL;
+    if (!open_iouring("uring_submitter", 0, &d)) return;
+    STM_ASSERT_OK(stm_bdev_resize(d, 64 * 1024));
+    enum { OPS = 4 };
+    static uint8_t w[OPS][4096];
+    uint8_t r[4096];
+    rest_seen s[OPS];
+    (void)stm_bdev_iouring_short_for_test(d, 512, UINT_MAX);
+    (void)stm_bdev_iouring_cancel_for_test(d, UINT_MAX, true, 1, ECANCELED);
+    for (unsigned i = 0; i < OPS; i++) {
+        for (unsigned k = 0; k < sizeof w[i]; k++) w[i][k] = (uint8_t)(k * 3u + i * 41u + 7u);
+        s[i] = (rest_seen){ .status = STM_EINVAL };
+        atomic_init(&s[i].hits, 0);
+        STM_ASSERT_OK(stm_bdev_submit_write(d, (uint64_t)i * 8192u, w[i], sizeof w[i],
+                                            rest_done, &s[i]));
+    }
+    all_seen a = { .s = s, .n = OPS };
+    bool finished = reap_with_threads_that_exit(d, -1, all_hit, &a, 5);
+    STM_ASSERT(finished);
+    for (unsigned i = 0; i < OPS; i++) {
+        STM_ASSERT_EQ(atomic_load(&s[i].hits), 1);
+        STM_ASSERT_OK(s[i].status);
+        STM_ASSERT_EQ(s[i].bytes, sizeof w[i]);
+    }
+    STM_ASSERT_EQ(stm_bdev_iouring_cancel_for_test(d, 0, false, 0, 0), UINT_MAX - 7u * OPS);
+    (void)stm_bdev_iouring_short_for_test(d, 0, 0);
+    uint64_t rests = 0, astray = 0;
+    stm_bdev_iouring_rests_for_test(d, &rests, &astray);
+    STM_ASSERT_EQ(rests, 14u * OPS);
+    STM_ASSERT_EQ(astray, 0u);
+    for (unsigned i = 0; i < OPS; i++) {
+        memset(r, 0, sizeof r);
+        STM_ASSERT_OK(stm_bdev_read(d, (uint64_t)i * 8192u, r, sizeof r));
+        STM_ASSERT_EQ(memcmp(w[i], r, sizeof r), 0);
+    }
+    if (!finished) return;   /* an op may still be in flight: leave the device to the process's end */
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 #if defined(__linux__)
 typedef struct {
     stm_bdev  *d;
@@ -594,6 +715,198 @@ STM_TEST(bdev_iouring_a_cold_read_whose_thread_exits_completes) {
     stm_bdev_close(d);
     unlink(g_tmp_path);
 }
+
+/* The thread named `name` in this process, one only, or 0. */
+static pid_t only_thread_named(const char *name)
+{
+    DIR *dir = opendir("/proc/self/task");
+    if (!dir) return 0;
+    pid_t found = 0;
+    unsigned n = 0;
+    struct dirent *e;
+    while ((e = readdir(dir)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char path[sizeof "/proc/self/task//comm" + sizeof e->d_name], comm[32] = { 0 };
+        snprintf(path, sizeof path, "/proc/self/task/%s/comm", e->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        if (fgets(comm, sizeof comm, f)) comm[strcspn(comm, "\n")] = '\0';
+        fclose(f);
+        if (strcmp(comm, name) == 0) { found = (pid_t)atoi(e->d_name); n++; }
+    }
+    closedir(dir);
+    return n == 1 ? found : 0;
+}
+
+/* The submitter takes none of the program's signals, which a thread the program never made would
+ * otherwise take from it, but the faults a bug in it raises reach it, so a crash handler runs. */
+STM_TEST(bdev_iouring_the_submitter_takes_only_its_own_faults) {
+    stm_bdev *d = NULL;
+    if (!open_iouring("uring_sigmask", 0, &d)) return;
+    pid_t tid = only_thread_named("stm-uring-sub");
+    STM_ASSERT(tid > 0);
+    unsigned long long blk = 0;
+    bool read_it = false;
+    char path[64], line[128];
+    snprintf(path, sizeof path, "/proc/self/task/%d/status", (int)tid);
+    FILE *f = tid > 0 ? fopen(path, "r") : NULL;
+    while (f && fgets(line, sizeof line, f))
+        if (sscanf(line, "SigBlk: %llx", &blk) == 1) { read_it = true; break; }
+    if (f) fclose(f);
+    STM_ASSERT(read_it);
+    static const int blocked[] = { SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE, SIGALRM, SIGUSR1,
+                                   SIGUSR2, SIGCHLD, SIGWINCH };
+    static const int reach[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGSYS };
+    for (size_t i = 0; i < sizeof blocked / sizeof blocked[0]; i++)
+        STM_ASSERT((blk >> (blocked[i] - 1)) & 1u);
+    for (size_t i = 0; i < sizeof reach / sizeof reach[0]; i++)
+        STM_ASSERT_FALSE((blk >> (reach[i] - 1)) & 1u);
+    stm_bdev_close(d);
+    /* The close joins it. */
+    STM_ASSERT_EQ(only_thread_named("stm-uring-sub"), 0);
+    unlink(g_tmp_path);
+}
+
+/* A child after fork() shares its parent's ring but not the submitter, and what it put in or
+ * reaped would take the parent's completions. Every op that would touch the ring answers STM_EIO
+ * there, its close returns, and the parent's device goes on: nothing the child asked for landed. */
+STM_TEST(bdev_iouring_a_forked_child_cannot_use_its_parents_device) {
+    stm_bdev *d = NULL;
+    if (!open_iouring("uring_fork", 0, &d)) return;
+    STM_ASSERT_OK(stm_bdev_resize(d, 64 * 1024));
+    uint8_t w[4096], r[4096], zero[4096];
+    memset(w, 0x6b, sizeof w);
+    memset(zero, 0, sizeof zero);
+    STM_ASSERT_OK(stm_bdev_write(d, 0, w, sizeof w));
+    /* Were an entry to go in from the child, its rest would wait for a submitter it has not. */
+    (void)stm_bdev_iouring_short_for_test(d, 512, UINT_MAX);
+    fflush(NULL);
+    pid_t pid = fork();
+    STM_ASSERT(pid >= 0);
+    if (pid == 0) {
+        alarm(30);
+        int code = 0;
+        uint8_t b[4096];
+        void *bufs[1] = { b };
+        memset(b, 0x2c, sizeof b);
+        if (stm_bdev_write(d, 4096, b, sizeof b) != STM_EIO) code |= 1;
+        if (stm_bdev_read(d, 0, b, sizeof b) != STM_EIO) code |= 2;
+        if (stm_bdev_fsync(d) != STM_EIO) code |= 4;
+        rest_seen s = { .status = STM_EINVAL };
+        atomic_init(&s.hits, 0);
+        if (stm_bdev_submit_write(d, 8192, b, sizeof b, rest_done, &s) != STM_EIO) code |= 8;
+        if (stm_bdev_poll_completions(d, 4) >= 0) code |= 16;
+        if (stm_bdev_wait_completion(d, 4) >= 0) code |= 32;
+        if (stm_bdev_register_buffers(d, bufs, 1, sizeof b) != STM_EIO) code |= 64;
+        stm_bdev_close(d);
+        _exit(code);
+    }
+    /* The child's ops answer at once. One still running after 3 s says where it is (its syscall,
+     * its kernel wait, its state) before its alarm ends it. */
+    int st = 0;
+    pid_t got = 0;
+    for (int ms = 0; (got = waitpid(pid, &st, WNOHANG)) == 0; ms += 10) {
+        if (ms == 3000) {
+            static const char *const what[] = { "syscall", "wchan", "stat" };
+            for (size_t i = 0; i < sizeof what / sizeof what[0]; i++) {
+                char path[64], buf[256] = { 0 };
+                snprintf(path, sizeof path, "/proc/%d/%s", (int)pid, what[i]);
+                FILE *f = fopen(path, "r");
+                if (f) { if (!fgets(buf, sizeof buf, f)) buf[0] = '\0'; fclose(f); }
+                buf[strcspn(buf, "\n")] = '\0';
+                printf("note: the forked child is still running after 3 s: %s %s\n", what[i], buf);
+            }
+        }
+        const struct timespec t = { 0, 10000000 };
+        nanosleep(&t, NULL);
+    }
+    STM_ASSERT_EQ(got, pid);
+    if (WIFSIGNALED(st)) printf("note: the forked child was killed by signal %d\n", WTERMSIG(st));
+    STM_ASSERT(WIFEXITED(st));
+    STM_ASSERT_EQ(WIFEXITED(st) ? WEXITSTATUS(st) : -1, 0);
+    /* A child that did put an entry in moved the shared ring's tail under this device, whose next
+     * entry would then look taken and never complete: leave it. */
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return;
+    STM_ASSERT_OK(stm_bdev_write(d, 12288, w, sizeof w));
+    (void)stm_bdev_iouring_short_for_test(d, 0, 0);
+    memset(r, 0xff, sizeof r);
+    STM_ASSERT_OK(stm_bdev_read(d, 0, r, sizeof r));
+    STM_ASSERT_EQ(memcmp(w, r, sizeof r), 0);
+    STM_ASSERT_OK(stm_bdev_read(d, 4096, r, sizeof r));
+    STM_ASSERT_EQ(memcmp(zero, r, sizeof r), 0);
+    STM_ASSERT_OK(stm_bdev_read(d, 8192, r, sizeof r));
+    STM_ASSERT_EQ(memcmp(zero, r, sizeof r), 0);
+    STM_ASSERT_OK(stm_bdev_read(d, 12288, r, sizeof r));
+    STM_ASSERT_EQ(memcmp(w, r, sizeof r), 0);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+static bool one_hit(void *arg)
+{
+    return atomic_load(&((rest_seen *)arg)->hits) != 0;
+}
+
+/* The real path, Linux and a disk only: a read of a file out of the page cache, cut into 16 KiB
+ * entries, its first put in by this thread, which lives. Every look at the ring is a thread's
+ * that drops the file's pages, looks once and exits. Each rest waits for its pages, and the
+ * kernel runs that wait's retry as the thread that put the rest in: were that the reaper, gone by
+ * then, the rest would answer -EFAULT, go back in from the next reaper, and again. From the
+ * submitter, no entry meets a gone owner. */
+STM_TEST(bdev_iouring_a_cold_read_reaped_by_threads_that_exit_meets_no_gone_owner) {
+    stm_bdev *d = NULL;
+    if (!open_iouring("uring_cold_rests", 0, &d)) return;
+    struct statfs sf;
+    if (statfs(g_tmp_path, &sf) == 0 && sf.f_type == TMPFS_MAGIC) {
+        printf("note: %s is on tmpfs, which holds every page; the cold rests did not run\n",
+               g_tmp_path);
+        stm_bdev_close(d);
+        unlink(g_tmp_path);
+        return;
+    }
+    enum { COLD_LEN = 256 * 1024, ENTRY = 16 * 1024, ROUNDS = 4 };
+    STM_ASSERT_OK(stm_bdev_resize(d, COLD_LEN));
+    uint8_t *w = malloc(COLD_LEN), *r = malloc(COLD_LEN);
+    STM_ASSERT(w && r);
+    if (!w || !r) { free(w); free(r); stm_bdev_close(d); return; }
+    for (unsigned k = 0; k < COLD_LEN; k++) w[k] = (uint8_t)(k * 13u + k / 4096u);
+    STM_ASSERT_OK(stm_bdev_write(d, 0, w, COLD_LEN));
+    STM_ASSERT_OK(stm_bdev_fsync(d));
+    int fd = open(g_tmp_path, O_RDONLY);
+    STM_ASSERT(fd >= 0);
+    bool stuck = false;
+    for (unsigned round = 0; round < ROUNDS && fd >= 0 && !stuck; round++) {
+        STM_ASSERT_EQ(posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED), 0);
+        memset(r, 0, COLD_LEN);
+        (void)stm_bdev_iouring_short_for_test(d, ENTRY, UINT_MAX);
+        rest_seen s = { .status = STM_EINVAL };
+        atomic_init(&s.hits, 0);
+        STM_ASSERT_OK(stm_bdev_submit_read(d, 0, r, COLD_LEN, rest_done, &s));
+        stuck = !reap_with_threads_that_exit(d, fd, one_hit, &s, 20);
+        (void)stm_bdev_iouring_short_for_test(d, 0, 0);
+        /* A read lost in flight would leave the device's close to drop it under us. */
+        STM_ASSERT_FALSE(stuck);
+        if (stuck) break;
+        STM_ASSERT_EQ(atomic_load(&s.hits), 1);
+        STM_ASSERT_OK(s.status);
+        STM_ASSERT_EQ(s.bytes, (size_t)COLD_LEN);
+        STM_ASSERT_EQ(memcmp(w, r, COLD_LEN), 0);
+    }
+    if (fd >= 0) close(fd);
+    uint64_t rests = 0, astray = 0;
+    stm_bdev_iouring_rests_for_test(d, &rests, &astray);
+    STM_ASSERT(rests >= (uint64_t)ROUNDS * (COLD_LEN / ENTRY - 1));
+    STM_ASSERT_EQ(astray, 0u);
+    STM_ASSERT_EQ(stm_bdev_iouring_putbacks_for_test(d, EFAULT), 0u);
+    STM_ASSERT_EQ(stm_bdev_iouring_putbacks_for_test(d, ECANCELED), 0u);
+    printf("note: %llu rests and retries of %u cold reads, %llu of them put in by a thread not the "
+           "submitter\n", (unsigned long long)rests, (unsigned)ROUNDS, (unsigned long long)astray);
+    if (stuck) return;   /* the kernel may still write r: leave both to the process's end */
+    free(w);
+    free(r);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
 #endif
 
 /* The op stays queued after a failed entry and nothing can take it back, so if it is reported
@@ -628,20 +941,6 @@ STM_TEST(bdev_iouring_an_op_reported_failed_never_runs) {
 static void count_done(const stm_op_result *r)
 {
     atomic_fetch_add((atomic_int *)r->user, 1);
-}
-
-typedef struct {
-    atomic_int hits;
-    stm_status status;
-    size_t     bytes;
-} rest_seen;
-
-static void rest_done(const stm_op_result *r)
-{
-    rest_seen *s = r->user;
-    s->status = r->status;
-    s->bytes = r->bytes;
-    atomic_fetch_add(&s->hits, 1);
 }
 
 /* An async write of `after` at 8192 over `before`, its first entry cut to 512 bytes; then

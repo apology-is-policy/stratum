@@ -148,6 +148,13 @@ unsigned stm_bdev_iouring_cancel_for_test(struct stm_bdev *d, unsigned count,
 uint64_t stm_bdev_iouring_putbacks_for_test(struct stm_bdev *d, int errnum);
 
 /*
+ * io_uring only, 0 / 0 elsewhere: how many rests and retries were tried since
+ * the open, whether or not they went in (`in`), and how many of them a thread
+ * other than the device's submitter tried (`astray`).
+ */
+void stm_bdev_iouring_rests_for_test(struct stm_bdev *d, uint64_t *in, uint64_t *astray);
+
+/*
  * POSIX only, a no-op elsewhere: from now on the backend makes at most `budget`
  * more allocations for async ops, each one past it failing as if memory had
  * run out; a negative `budget` lifts the cap.

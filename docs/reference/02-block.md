@@ -179,20 +179,34 @@ Four source files under `src/block/`:
 - `iouring.c` — Linux io_uring backend. Sync ops issue a single SQE,
   for its first entry, and wait for the op to complete. Async ops submit
   + return, driving completion via user-thread `poll_completions` +
-  `wait_completion`. The thread reaping a short transfer's CQE, whichever
-  thread's op it is, submits its rest, for a sync op as for an async one;
-  where the rest cannot go in, the op fails `STM_EIO`, once. An entry
-  belongs to the thread that put it in. When that thread exits first, the
-  kernel cancels its entries not yet started (`-ECANCELED`) and fails one
-  whose retry it would run as that thread, such as a buffered read
-  waiting for a page (`-EFAULT`): so a reaper that put in another op's
-  rest, or an async op's thread gone before its entry runs. Such an
-  entry, or one interrupted (`-EINTR`) or told to try again (`-EAGAIN`),
+  `wait_completion`. A short transfer's rest goes back in, for a sync op
+  as for an async one; where it cannot go in, the op fails `STM_EIO`,
+  once. An entry belongs to the thread that put it in. When that thread
+  exits first, the kernel cancels its entries not yet started
+  (`-ECANCELED`) and fails one whose retry it would run as that thread,
+  such as a buffered read waiting for a page (`-EFAULT`). So every entry
+  after an op's first goes in from the device's submitter, one thread
+  that lives from the open to the close: the thread reaping the CQE,
+  whichever thread's op it is, hands the op over and waits for the
+  answer, and only the reaper runs callbacks. Only an op's first entry,
+  put in by its caller, can meet its owner's exit (an async op's thread
+  gone before the entry runs). Before OPEN-BUGS (cg) the reaper put the
+  rest in itself and could exit with it in flight: on a Pi's SD card a
+  cold read reaped by threads that exit met `-EFAULT` 64 times in a row
+  and failed `STM_EIO`, every time. The submitter takes none of the
+  program's signals, only the faults a bug in it raises (so a crash
+  handler runs there), and reaps nothing; the close drains, then stops
+  it. A device is its opener's process's: in a child after `fork()`,
+  which shares the ring but has no submitter, every op that would touch
+  the ring answers `STM_EIO` and the close drops only the child's
+  mapping and descriptors. An entry
+  cancelled or failed so, or one interrupted (`-EINTR`) or told to try again (`-EAGAIN`),
   goes back in from what the op has done, like a rest: a buffered entry
   that moved part comes back as a short count, and an O_DIRECT one that
   moved bytes and answers an error anyway left bytes that a positional
   read or write of the same range reads or writes again. Up to 64 in a
-  row (counted afresh each time the op moves bytes); the 65th fails the op
+  row (counted afresh each time the op moves bytes; with the submitter,
+  insurance against a persistent answer); the 65th fails the op
   `STM_EIO`, whatever it answered, with a line on stderr
   (OPEN-BUGS (cf): before, the cancel failed the op `STM_EIO`: 8 of 600
   hammer runs on a Pi, and once in CI; `-EAGAIN` reached a sync caller as
@@ -275,7 +289,7 @@ by bdev's contract:
 
 | Suite | Coverage |
 |---|---|
-| `test_bdev` (see `tests/test_bdev.c`) | Sync roundtrip on file-backed bdev; caps sanity; resize; discard (no-op on file); a read past the end of a file cut under the handle, inside the handle's size, `STM_EIO` from the backend (a partial read that then meets the end, and one wholly past it; one ending at the cut read); a read past the handle's size fails `STM_EIO` before the backend though the file holds bytes there (grown under the handle; wholly past, straddling, wrapping past 2^64), reading nothing and observed by no I/O observer, a read ending at the end and one of no bytes past it accepted, an armed read failure not taken, counted or ranged; a write past the end refused `STM_EINVAL` (a new file's 0 bytes, straddling, wholly past, wrapping past 2^64), counted as no write, the file and caps unchanged, a write ending at the end accepted, read-only answering `STM_EROFS` first; on io_uring, an op cut short whose rest cannot go in (its resubmit refused, or the ring ended before the reap) completing once, `STM_EIO` with no bytes, its rest never run and the device failing from then on; an entry answering any of the four goes back in (a read, a write and an fsync for each, and each rest of a write cut to 512-byte entries; `stm_bdev_iouring_cancel_for_test` puts a NOP in the entry's place and answers the count it had left, so a cancel taken as done leaves the bytes unmoved and a knob that stopped firing shows), 64 entries in a row that move nothing still complete an op and the 65th fails it `STM_EIO` for each answer, once, with the device still taking ops, a part moved starts the count again (280 cancels, 40 per rest); on Linux over a disk (skipped on tmpfs), a read of a file out of the page cache whose thread exits at once completes with its bytes, 16 rounds, its note saying how many met the `-EFAULT` path (`stm_bdev_iouring_putbacks_for_test`; 16 of 16 on a Pi's SD card, where it is red without `-EFAULT` going back in; whether a faster disk meets it is the host's); eight threads sharing a device with every entry cut to 512 bytes, so one puts in the rest of another's op and may exit with it in flight. |
+| `test_bdev` (see `tests/test_bdev.c`) | Sync roundtrip on file-backed bdev; caps sanity; resize; discard (no-op on file); a read past the end of a file cut under the handle, inside the handle's size, `STM_EIO` from the backend (a partial read that then meets the end, and one wholly past it; one ending at the cut read); a read past the handle's size fails `STM_EIO` before the backend though the file holds bytes there (grown under the handle; wholly past, straddling, wrapping past 2^64), reading nothing and observed by no I/O observer, a read ending at the end and one of no bytes past it accepted, an armed read failure not taken, counted or ranged; a write past the end refused `STM_EINVAL` (a new file's 0 bytes, straddling, wholly past, wrapping past 2^64), counted as no write, the file and caps unchanged, a write ending at the end accepted, read-only answering `STM_EROFS` first; on io_uring, an op cut short whose rest cannot go in (its resubmit refused, or the ring ended before the reap) completing once, `STM_EIO` with no bytes, its rest never run and the device failing from then on; an entry answering any of the four goes back in (a read, a write and an fsync for each, and each rest of a write cut to 512-byte entries; `stm_bdev_iouring_cancel_for_test` puts a NOP in the entry's place and answers the count it had left, so a cancel taken as done leaves the bytes unmoved and a knob that stopped firing shows), 64 entries in a row that move nothing still complete an op and the 65th fails it `STM_EIO` for each answer, once, with the device still taking ops, a part moved starts the count again (280 cancels, 40 per rest); on Linux over a disk (skipped on tmpfs), a read of a file out of the page cache whose thread exits at once completes with its bytes, 16 rounds, its note saying how many met the `-EFAULT` path (`stm_bdev_iouring_putbacks_for_test`; 16 of 16 on a Pi's SD card, where it is red without `-EFAULT` going back in; whether a faster disk meets it is the host's); every rest and retry put in by the device's submitter (four async writes cut to 512-byte entries, each rest cancelled once, reaped by threads that each look once and exit: 56 rests and retries, none put in by another thread, `stm_bdev_iouring_rests_for_test`); on Linux over a disk, a cold read cut into 16 KiB entries reaped by threads that drop the file's pages, look once and exit, 4 rounds, completing with its bytes and no `-EFAULT` or `-ECANCELED` put-back (on a Pi's SD card, with the reaper putting rests in, every round met `-EFAULT` 64 times and failed `STM_EIO`); the submitter's signal mask (`SigBlk` of the thread named `stm-uring-sub`: the program's signals blocked, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP and SIGSYS not; joined by the close); a child forked after the open answering `STM_EIO` to a write, a read, an fsync, an async write, a poll, a wait and a buffer registration, its close returning, and the parent's device holding none of it; eight threads sharing a device with every entry cut to 512 bytes, so one reaps the rest of another's op and may exit as soon as it returns, every rest the submitter's. |
 | `test_bdev_async` (see `tests/test_bdev_async.c`) | Async submit + poll_completions on POSIX backend; fsync ordering; submit queue saturation; a submit past the end refused at the call with no callback, one ending at the end completing, a write of no bytes past the end fitting, sync and async; a read past the end of a file cut under the handle reaching the backend (no callback before the submit returns) and failing `STM_EIO` with no bytes on every backend; reads and writes the kernel does 512 bytes at a time (`stm_bdev_iouring_short_for_test`, io_uring) completing once, whole: an async read and write, a sync read and a sync write, every short entry used; an op the posix backend took completing with no allocation left after its submit (`stm_bdev_posix_alloc_budget_for_test`), and a submit with none left refused `STM_ENOMEM`; a read past the handle's size (wholly past, straddling, wrapping past 2^64) completing at once with `STM_EIO`, no bytes and kind `STM_OP_READ`, its callback run once, before the submit returns, its buffer never written, though the file holds bytes there, one ending at the end completing. |
 | `test_crash_inject` (separate module) | Uses `stm_bdev_inject_fail_after` to force write/fsync failures and verify sync's rollback + remount paths converge. ~168 cycles; TSan timeout 180s. |
 
@@ -308,8 +322,11 @@ by bdev's contract:
   read there gets a short read's `STM_EIO` from posix); one grown by
   another process is written and read only up to the size the handle
   has.
-- **io_uring polling requires a user thread**. There is no internal
-  thread that drains completions; if the caller stops calling
+- **An io_uring device does not cross `fork()`**: a child's ops on
+  it answer `STM_EIO`; open a device of its own.
+- **io_uring polling requires a user thread**. No internal thread
+  drains completions (the submitter only puts rests and retries in);
+  if the caller stops calling
   `poll_completions` / `wait_completion`, submitted ops accumulate
   in the CQE ring and eventually block on submission.
 - **Discard is a hint**, not a mandate. The backing store may silently

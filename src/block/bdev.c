@@ -628,6 +628,16 @@ uint64_t stm_bdev_iouring_putbacks_for_test(stm_bdev *d, int errnum)
     return 0;
 }
 
+void stm_bdev_iouring_rests_for_test(stm_bdev *d, uint64_t *in, uint64_t *astray)
+{
+    *in = *astray = 0;
+#if STM_HAVE_IOURING
+    if (d && d->caps.backend == STM_BDEV_BACKEND_IOURING) stm_iouring_rests(d, in, astray);
+#else
+    (void)d;
+#endif
+}
+
 void stm_bdev_posix_alloc_budget_for_test(stm_bdev *d, int budget)
 {
 #if !defined(__thylacine__)

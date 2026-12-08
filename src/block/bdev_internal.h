@@ -107,6 +107,7 @@ unsigned stm_iouring_short_entries(stm_bdev *d, size_t max_bytes, unsigned count
 unsigned stm_iouring_cancel_entries(stm_bdev *d, unsigned count, bool rests_only,
                                     unsigned in_a_row, int errnum);
 uint64_t stm_iouring_putbacks(stm_bdev *d, int errnum);
+void stm_iouring_rests(stm_bdev *d, uint64_t *in, uint64_t *astray);
 #endif
 
 #if defined(__thylacine__)
