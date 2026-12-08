@@ -232,11 +232,19 @@ void stm_fs_set_rollback_swap_hook_for_test(stm_fs *fs,
 void stm_fs_fail_next_rollback_swap_for_test(stm_fs *fs, stm_status fail);
 
 /*
- * Make the next snapshot rollback's first free of a device-0 node it
- * reclaims answer `fail` without freeing it, as a free out of memory does.
+ * Make `n` of the frees of device-0 nodes snapshot rollbacks reclaim --
+ * one in every `every` (0 or 1: each), from the next -- answer `fail`
+ * without freeing, as a free out of memory does. STM_OK disarms.
+ */
+void stm_fs_fail_rollback_node_frees_for_test(stm_fs *fs, stm_status fail,
+                                              uint32_t n, uint32_t every);
+
+/*
+ * Make the next snapshot rollback's raise of its dataset's floors answer
+ * `fail` without raising them (after its admission, before its swap).
  * One-shot; STM_OK disarms.
  */
-void stm_fs_fail_next_rollback_node_free_for_test(stm_fs *fs, stm_status fail);
+void stm_fs_fail_next_rollback_floors_for_test(stm_fs *fs, stm_status fail);
 
 /*
  * With `off`, a snapshot rollback's admission credits nothing for the

@@ -477,7 +477,10 @@ struct stm_fs {
     stm_fs_rollback_swap_hook rollback_swap_hook;
     void *rollback_swap_hook_arg;
     stm_status rollback_swap_fail_next;
-    stm_status rollback_node_free_fail_next;
+    stm_status rollback_node_free_fail;
+    uint32_t   rollback_node_free_fail_n;  /* device-0 frees to fail */
+    uint32_t   rollback_node_free_fail_every, rollback_node_free_seen;
+    stm_status rollback_floors_fail_next;
     uint64_t   rollback_credit_n, rollback_credit_g;
     bool       rollback_credit_off;
     stm_status destroy_commit_fail_next;
@@ -3307,6 +3310,45 @@ static void fs_admit_rollback_undo(stm_fs *fs, uint64_t ds, uint64_t keep)
     fs_admit_eng *e = fs_admit_find(fs, ds);
     if (e) e->res = keep;
     pthread_mutex_unlock(&fs->admit_mu);
+}
+
+/* A credited rollback's frees gave `got_n` nodes and `got_g` groups to the
+ * commit after its own (stm_sync_meta_freed_gain). Short of the credit, the
+ * credit drops to what they gave and the epoch's admission is asked again:
+ * false when it no longer fits, as the commit would be floored on more than
+ * the pool can leave. `landed`: every free answered OK, so every credited
+ * node was freed and TESTING builds hold the gain to the credit. */
+static bool fs_admit_rollback_settle(stm_fs *fs, uint64_t got_n,
+                                     uint64_t got_g, bool landed)
+{
+    pthread_mutex_lock(&fs->admit_mu);
+    if (got_n >= fs->admit_freed_n && got_g >= fs->admit_freed_g) {
+        pthread_mutex_unlock(&fs->admit_mu);
+        return true;
+    }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (landed) {
+        fprintf(stderr, "STRATUM-FS TESTING: a rollback's frees all landed "
+                "and gave %llu nodes / %llu groups, short of the %llu / %llu "
+                "its admission credited\n", (unsigned long long)got_n,
+                (unsigned long long)got_g,
+                (unsigned long long)fs->admit_freed_n,
+                (unsigned long long)fs->admit_freed_g);
+        abort();
+    }
+#endif
+    (void)landed;
+    if (got_n < fs->admit_freed_n) fs->admit_freed_n = got_n;
+    if (got_g < fs->admit_freed_g) fs->admit_freed_g = got_g;
+    bool fits = fs->admit_err == STM_OK;
+    if (fits) {
+        uint64_t units = fs_admit_units(fs, &fs->admit_growth,
+                                        fs->admit_engines);
+        fits = fs_admit_fits(fs, &fs->admit_growth, fs->admit_engines,
+                             units, true);
+    }
+    pthread_mutex_unlock(&fs->admit_mu);
+    return fits;
 }
 
 /* A rollback's second commit writes no engine node (nothing writes a
@@ -6709,9 +6751,18 @@ void stm_fs_fail_next_rollback_swap_for_test(stm_fs *fs, stm_status fail)
     fs->rollback_swap_fail_next = fail;
 }
 
-void stm_fs_fail_next_rollback_node_free_for_test(stm_fs *fs, stm_status fail)
+void stm_fs_fail_rollback_node_frees_for_test(stm_fs *fs, stm_status fail,
+                                              uint32_t n, uint32_t every)
 {
-    fs->rollback_node_free_fail_next = fail;
+    fs->rollback_node_free_fail = fail;
+    fs->rollback_node_free_fail_n = fail == STM_OK ? 0u : n;
+    fs->rollback_node_free_fail_every = every ? every : 1u;
+    fs->rollback_node_free_seen = 0;
+}
+
+void stm_fs_fail_next_rollback_floors_for_test(stm_fs *fs, stm_status fail)
+{
+    fs->rollback_floors_fail_next = fail;
 }
 
 void stm_fs_set_rollback_credit_off_for_test(stm_fs *fs, bool off)
@@ -14465,9 +14516,11 @@ static stm_status fs_rollback_free_diverged_nodes(stm_fs *fs,
         stm_bootstrap *boot = a ? stm_alloc_bootstrap(a) : NULL;
         stm_status fr = STM_EINVAL;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-        if (did == 0u && fs->rollback_node_free_fail_next != STM_OK) {
-            fr = fs->rollback_node_free_fail_next;
-            fs->rollback_node_free_fail_next = STM_OK;
+        if (did == 0u && fs->rollback_node_free_fail_n != 0u &&
+            fs->rollback_node_free_seen++ %
+                fs->rollback_node_free_fail_every == 0u) {
+            fs->rollback_node_free_fail_n--;
+            fr = fs->rollback_node_free_fail;
             boot = NULL;
         }
 #endif
@@ -14521,6 +14574,23 @@ static stm_status fs_rollback_admit(
                                           snap_csum, de_old, diverged);
     return fs_admit_rollback(fs, ds, res, diverged->v, diverged->n, false,
                              out_keep);
+}
+
+/* Whether the epoch stands on what the reclaim's frees of `set` gave
+ * (`freed` their first device-0 failure): the credit is held to it
+ * (fs_admit_rollback_settle). An epoch that credited nothing counted on
+ * none of them; a gain that cannot be read counts as nothing. */
+static bool fs_rollback_frees_stand(stm_fs *fs, const fs_rb_paddr_set *set,
+                                    stm_status freed)
+{
+    if (!fs_admit_credited(fs)) return true;
+    uint64_t got_n = 0, got_g = 0;
+    bool known = set->n == 0 ||
+                 stm_sync_meta_freed_gain(fs->sync, set->v, set->n, &got_n,
+                                          &got_g) == STM_OK;
+    if (!known) got_n = got_g = 0;
+    return fs_admit_rollback_settle(fs, got_n, got_g,
+                                    known && freed == STM_OK);
 }
 
 /*
@@ -15742,6 +15812,11 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * knows none of them: raise the dataset's floors past them while the
      * tree is still here, so no reuse or content bump after the rollback
      * issues one again. */
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    s = fs->rollback_floors_fail_next;
+    fs->rollback_floors_fail_next = STM_OK;
+    if (s == STM_OK)
+#endif
     s = stm_inode_dsstate_raise_floors(stm_sync_inode_index(fs->sync),
                                        dataset_id);
     if (s != STM_OK) {
@@ -15871,19 +15946,22 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * term — which the impl-4d newer-snapshot cascade picks up after the
      * newer-snapshot refusal lifts. */
     if (have_old_root) {
-        /* A free the admission counted on that did not land would leave
-         * the next epoch short of the reserve this commit is floored on:
-         * stop wedged before that commit, crash-equivalent as above. */
+        /* A free that fails leaks its node. One the admission counted on
+         * comes out of the credit; if the epoch no longer fits without
+         * it, the next would be short of the reserve this commit is
+         * floored on: stop wedged before that commit, crash-equivalent as
+         * above. */
         s = fs_rollback_free_diverged_nodes(fs, &diverged);
+        bool stands = fs_rollback_frees_stand(fs, &diverged, s);
         free(diverged.v);
         diverged.v = NULL;
-        if (s != STM_OK && fs_admit_credited(fs)) {
+        if (!stands) {
             free(view_data.v);
             fs_rb_detached_free(detached, n_newer);
             free(newer_ids);
             fs_mark_wedged_locked(fs);
             stm_rwlock_unlock(&fs->global);
-            return s;
+            return s != STM_OK ? s : STM_ENOMEM;
         }
         s = STM_OK;
 

@@ -1686,12 +1686,28 @@ STM_TEST(bootstrap_free_credit_counts_what_the_next_commit_gains) {
     STM_ASSERT_EQ(g1, g0);
     STM_ASSERT_EQ(h1, h0);
 
+    uint64_t gn = 7, gg = 7;
+    STM_ASSERT_OK(stm_bootstrap_freed_gain(a, 2, set, n, &gn, &gg));
+    STM_ASSERT_EQ(gn, 0u);
+    STM_ASSERT_EQ(gg, 0u);
     for (uint32_t i = 0; i < 23; i++)
         if (i != 2u)
             STM_ASSERT_OK(stm_bootstrap_free(a, p[i], TEST_NODE_BLOCKS, 2));
     STM_ASSERT_OK(stm_bootstrap_avail(a, 3, &n1, &g1, &h1));
     STM_ASSERT_EQ(n1 - n0, cn);
     STM_ASSERT_EQ(g1 - g0, cg + 1u);          /* group 0, node 2 kept */
+    /* Freed, the set gave at generation 2 exactly what the credit said:
+     * group 0's node 2 went PENDING at generation 1, so group 0 is not one
+     * of them; at generation 1 the set gave node 2 and one node of the
+     * unit, and no group. */
+    STM_ASSERT_OK(stm_bootstrap_freed_gain(a, 2, set, n, &gn, &gg));
+    STM_ASSERT_EQ(gn, cn);
+    STM_ASSERT_EQ(gg, cg);
+    STM_ASSERT_OK(stm_bootstrap_freed_gain(a, 1, set, n, &gn, &gg));
+    STM_ASSERT_EQ(gn, 2u);
+    STM_ASSERT_EQ(gg, 0u);
+    STM_ASSERT_ERR(stm_bootstrap_freed_gain(a, 2, NULL, 1, &gn, &gg),
+                   STM_EINVAL);
     /* Freed, the set gives nothing more. */
     STM_ASSERT_OK(stm_bootstrap_free_credit(a, set, n, &cn, &cg));
     STM_ASSERT_EQ(cn, 0u);
@@ -1736,6 +1752,11 @@ STM_TEST(bootstrap_free_credit_counts_no_short_group) {
     STM_ASSERT_EQ(cn, 3u);
     STM_ASSERT_EQ(cg, 0u);
     STM_ASSERT_OK(stm_bootstrap_free_credit(a, q, 11, &cn, &cg));
+    STM_ASSERT_EQ(cn, 11u);
+    STM_ASSERT_EQ(cg, 1u);
+    for (uint32_t i = 0; i < 11; i++)
+        STM_ASSERT_OK(stm_bootstrap_free(a, q[i], TEST_NODE_BLOCKS, 5));
+    STM_ASSERT_OK(stm_bootstrap_freed_gain(a, 5, q, 11, &cn, &cg));
     STM_ASSERT_EQ(cn, 11u);
     STM_ASSERT_EQ(cg, 1u);
     stm_bootstrap_close(a);

@@ -621,6 +621,17 @@ stm_status stm_sync_meta_free_credit(stm_sync *s, const uint64_t *paddrs,
                                      uint64_t *out_groups);
 
 /*
+ * What the frees of the one-node reservations at `paddrs` stamped with the
+ * sync's current gen gave device 0's bootstrap for the commit after the
+ * next (stm_bootstrap_freed_gain); a paddr on another device counts
+ * nothing. Takes the pool lock shared and s->lock.
+ */
+STM_MUST_USE
+stm_status stm_sync_meta_freed_gain(stm_sync *s, const uint64_t *paddrs,
+                                    size_t n, uint64_t *out_nodes,
+                                    uint64_t *out_groups);
+
+/*
  * Free runs over every data device now (stm_alloc_free_runs). Until the
  * next commit no write can take more pieces beyond the first of each
  * reservation than this: each such piece is a whole run, frees wait for

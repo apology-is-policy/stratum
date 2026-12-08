@@ -247,6 +247,11 @@ bootstrap states it exactly:
   Read-only, into scratch bitmaps; `STM_ENOMEM` leaves both counts 0. A
   snapshot rollback's admission credits its second commit's frees with it
   (31.2.3).
+- `stm_bootstrap_freed_gain(a, free_gen, paddrs, n, &nodes, &groups)`: the
+  counterpart after the frees -- the nodes of `paddrs` now in a PENDING
+  entry stamped `free_gen`, and the whole groups all eight of whose nodes
+  are such nodes. The rollback holds its credit to this once its frees are
+  done.
 
 ### Mount-time reconcile (#791)
 

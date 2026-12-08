@@ -352,12 +352,16 @@ term does not bind. It is recomputed after the pressure commit and taken
 back on a refusal (`fs_admit_priced_try`). A rollback that stops after its
 admission and before its swap (the floors or the swap refused) leaves the
 tree it would discard live: the credit goes, and so does the restored
-tree's price (`fs_admit_rollback_undo`). A free the credit counted on that
-fails (out of memory; a counted node is allocated and in no PENDING entry,
-so `STM_EINVAL` cannot reach one) stops the rollback wedged before its
-second commit, crash-equivalent, since the next epoch could otherwise be
-short of the reserve that commit was floored on. An uncounted free that
-fails stays a best-effort leak.
+tree's price (`fs_admit_rollback_undo`). A free that fails (out of memory;
+a counted node is allocated and in no PENDING entry, so `STM_EINVAL` cannot
+reach one) leaks its node, as before vote 174. After the frees the
+rollback reads what they gave (`stm_bootstrap_freed_gain`: the set's nodes
+now PENDING at the commit's own target, and the whole groups made of
+them); short of the credit, the credit drops to that and the epoch's
+admission is asked again (`fs_rollback_frees_stand`). Only if it no longer
+fits does the rollback stop wedged before its second commit,
+crash-equivalent, since the next epoch would be short of the reserve that
+commit is floored on.
 
 **Trees no op writes.** Admission reads every dataset's debt each epoch,
 which opens its engine. An engine with nothing to commit -- a durable
@@ -392,7 +396,8 @@ reserve than is available (`fs_admit_reset`; a pool mounted short of the
 reserve is held to it from the first epoch that has it, and so is the
 epoch in which a dataset no epoch read since mount first reads), and when
 a rollback priced its dataset's delete otherwise than the next epoch reads
-it on the restored tree.
+it on the restored tree, and when a rollback's frees all land but give
+less than its admission credited.
 Test fixtures that write below the fs claim with
 `stm_fs_claim_raw_for_test`. Early reuse of PENDING nodes is not reached
 through the fs at the wall: about 129 of 504 nodes stay free at an 8 MiB

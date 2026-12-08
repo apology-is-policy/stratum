@@ -437,6 +437,20 @@ stm_status stm_bootstrap_free_credit(const stm_bootstrap *a,
                                      uint64_t *out_nodes, uint64_t *out_groups);
 
 /*
+ * What freeing the one-node reservations at `paddrs` (duplicates allowed)
+ * at `free_gen` gave: the nodes now in a PENDING entry stamped free_gen,
+ * which the commit targeting free_gen cannot take and the one after finds
+ * available, and the whole groups all eight of whose nodes are such nodes.
+ * After the frees, the counterpart of stm_bootstrap_free_credit before
+ * them. Changes nothing; STM_ENOMEM leaves both counts 0. The caller
+ * excludes commits.
+ */
+STM_MUST_USE
+stm_status stm_bootstrap_freed_gain(const stm_bootstrap *a, uint64_t free_gen,
+                                    const uint64_t *paddrs, size_t n,
+                                    uint64_t *out_nodes, uint64_t *out_groups);
+
+/*
  * The units (eight-node runs) commit windows have reserved since open and
  * still hold, and how many of them are aligned groups: store copies, each
  * freed by the commit that next rewrites its store. A cancelled window
