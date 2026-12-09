@@ -6,6 +6,7 @@
 #include "tharness.h"
 
 #include <stratum/host_fs.h>
+#include <stratum/host_fs_testing.h>
 #include <stratum/lp9.h>
 #include <stratum/types.h>
 
@@ -16,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -436,6 +438,320 @@ STM_TEST(host_fs_opens_no_fifo)
     f.v->clunk(f.h, 9, q);
 
     gone(&f, "pipe");
+    stm_host_fs_destroy(f.h);
+    (void)rmdir(f.root);
+}
+
+typedef struct {
+    const char *want;
+    stm_lp9_qid q;
+    int seen;
+} qid_of_name;
+
+static stm_status find_qid(const stm_lp9_dirent *e, void *ctx)
+{
+    qid_of_name *w = ctx;
+    if (strcmp(e->name, w->want) == 0) {
+        w->q = e->qid;
+        w->seen++;
+    }
+    return STM_OK;
+}
+
+static uint64_t ino_of(const fixture *f, const char *rel)
+{
+    char p[256];
+    if (rel) at(f, rel, p, sizeof p);
+    else snprintf(p, sizeof p, "%s", f->root);
+    struct stat st;
+    return lstat(p, &st) == 0 ? (uint64_t)st.st_ino : 0;
+}
+
+static uint64_t dev_of_root(const fixture *f)
+{
+    struct stat st;
+    return lstat(f->root, &st) == 0 ? (uint64_t)st.st_dev : 0;
+}
+
+/* On one device with inode numbers below 2^48, a qid.path is the inode
+ * number: the root's (dev, 0) holds tag 0. */
+STM_TEST(host_fs_a_files_qid_path_is_its_inode_number)
+{
+    fixture f;
+    STM_ASSERT_TRUE(fixture_open(&f));
+    if (!f.h) return;
+    STM_ASSERT_TRUE(put(&f, "a", "x"));
+    STM_ASSERT_TRUE(sub(&f, "d"));
+    uint64_t ia = ino_of(&f, "a"), id = ino_of(&f, "d"), ir = ino_of(&f, NULL);
+    STM_ASSERT_TRUE(ia != 0 && id != 0 && ir != 0);
+    STM_ASSERT_TRUE(ia >> 48 == 0 && id >> 48 == 0 && ir >> 48 == 0);
+
+    uint64_t root = stm_host_fs_root(f.h), qa = 0, qd = 0;
+    STM_ASSERT_EQ(root, ir);
+    STM_ASSERT_OK(walk(&f, root, "a", &qa));
+    STM_ASSERT_EQ(qa, ia);
+    STM_ASSERT_OK(walk(&f, root, "d", &qd));
+    STM_ASSERT_EQ(qd, id);
+    qid_of_name w = { .want = "a" };
+    STM_ASSERT_OK(f.v->readdir(f.h, root, 0, find_qid, &w));
+    STM_ASSERT_EQ(w.seen, 1);
+    STM_ASSERT_EQ(w.q.path, ia);
+
+    gone(&f, "a");
+    gone(&f, "d");
+    stm_host_fs_destroy(f.h);
+    (void)rmdir(f.root);
+}
+
+/* (dev << 32) ^ ino gave a file with inode 2^32 + 7 the qid of inode 7
+ * on the next device; each (dev, ino >> 48) now has a tag of its own. */
+STM_TEST(host_fs_files_the_old_fold_merged_have_qids_of_their_own)
+{
+    fixture f;
+    STM_ASSERT_TRUE(fixture_open(&f));
+    if (!f.h) return;
+    uint64_t d = dev_of_root(&f), wide = (UINT64_C(1) << 32) | 7u;
+    STM_ASSERT_EQ((d << 32) ^ wide, ((d ^ 1u) << 32) ^ UINT64_C(7));
+
+    uint64_t q1 = 0, q2 = 0, q3 = 0, q4 = 0, q5 = 0;
+    STM_ASSERT_OK(stm_host_fs_qid_for_test(f.h, d, wide, &q1));
+    STM_ASSERT_EQ(q1, wide);
+    STM_ASSERT_OK(stm_host_fs_qid_for_test(f.h, d ^ 1u, 7u, &q2));
+    STM_ASSERT_EQ(q2, (UINT64_C(1) << 48) | 7u);
+    STM_ASSERT_OK(stm_host_fs_qid_for_test(f.h, d, (UINT64_C(1) << 48) | 7u, &q3));
+    STM_ASSERT_EQ(q3, (UINT64_C(2) << 48) | 7u);
+    STM_ASSERT_OK(stm_host_fs_qid_for_test(f.h, d, 7u, &q4));
+    STM_ASSERT_EQ(q4, UINT64_C(7));
+    STM_ASSERT_OK(stm_host_fs_qid_for_test(f.h, d ^ 1u, 7u, &q5));
+    STM_ASSERT_EQ(q5, q2);
+    STM_ASSERT_OK(stm_host_fs_qid_for_test(f.h, d, UINT64_MAX, &q5));
+    STM_ASSERT_EQ(q5, (UINT64_C(3) << 48) | ((UINT64_C(1) << 48) - 1u));
+
+    stm_host_fs_destroy(f.h);
+    (void)rmdir(f.root);
+}
+
+STM_TEST(host_fs_a_file_needing_a_tag_past_the_last_answers_enfile)
+{
+    fixture f;
+    STM_ASSERT_TRUE(fixture_open(&f));
+    if (!f.h) return;
+    STM_ASSERT_TRUE(put(&f, "a", "x"));
+    uint64_t d = dev_of_root(&f), q = 0;
+    STM_ASSERT_ERR(stm_host_fs_set_qid_tags_for_test(f.h, 65537u), STM_EINVAL);
+    STM_ASSERT_OK(stm_host_fs_set_qid_tags_for_test(f.h, 2u));
+    STM_ASSERT_OK(stm_host_fs_qid_for_test(f.h, d ^ 1u, 1u, &q));
+    STM_ASSERT_EQ(q, (UINT64_C(1) << 48) | 1u);
+    STM_ASSERT_ERR(stm_host_fs_qid_for_test(f.h, d ^ 2u, 1u, &q), STM_ENFILE);
+    STM_ASSERT_ERR(stm_host_fs_set_qid_tags_for_test(f.h, 1u), STM_EINVAL);
+    /* The tags given still answer, and so does every file they cover. */
+    STM_ASSERT_OK(stm_host_fs_qid_for_test(f.h, d ^ 1u, 99u, &q));
+    STM_ASSERT_EQ(q, (UINT64_C(1) << 48) | 99u);
+    uint64_t root = stm_host_fs_root(f.h);
+    STM_ASSERT_OK(walk(&f, root, "a", &q));
+    STM_ASSERT_EQ(q, ino_of(&f, "a"));
+
+    gone(&f, "a");
+    stm_host_fs_destroy(f.h);
+    (void)rmdir(f.root);
+}
+
+static uint32_t version_of(const fixture *f, uint64_t q)
+{
+    stm_lp9_attr attr;
+    memset(&attr, 0, sizeof attr);
+    return f->v->getattr(f->h, q, 0, &attr) == STM_OK ? attr.qid.version : 0u;
+}
+
+static bool set_mtime(const fixture *f, const char *rel, long sec, long nsec)
+{
+    char p[256];
+    at(f, rel, p, sizeof p);
+    struct timespec ts[2] = { { .tv_sec = 0, .tv_nsec = UTIME_OMIT },
+                              { .tv_sec = sec, .tv_nsec = nsec } };
+    return utimensat(AT_FDCWD, p, ts, AT_SYMLINK_NOFOLLOW) == 0;
+}
+
+/* A client caches a file under (qid.path, qid.version): the version moves
+ * when the file does, by a nanosecond of mtime too, and only then. */
+STM_TEST(host_fs_a_files_version_follows_its_times_and_size)
+{
+    fixture f;
+    STM_ASSERT_TRUE(fixture_open(&f));
+    if (!f.h) return;
+    STM_ASSERT_TRUE(put(&f, "a", "x"));
+    uint64_t root = stm_host_fs_root(f.h), q = 0;
+    stm_lp9_qid wq;
+    memset(&wq, 0, sizeof wq);
+    STM_ASSERT_OK(f.v->walk(f.h, root, "a", 1, &wq));
+    q = wq.path;
+    uint32_t v0 = version_of(&f, q);
+    STM_ASSERT_EQ(version_of(&f, q), v0);
+    STM_ASSERT_EQ(wq.version, v0);
+    qid_of_name w = { .want = "a" };
+    STM_ASSERT_OK(f.v->readdir(f.h, root, 0, find_qid, &w));
+    STM_ASSERT_EQ(w.seen, 1);
+    STM_ASSERT_EQ(w.q.version, v0);
+
+    STM_ASSERT_TRUE(set_mtime(&f, "a", 1000, 1));
+    uint32_t va = version_of(&f, q);
+    STM_ASSERT_TRUE(va != v0);
+    STM_ASSERT_EQ(version_of(&f, q), va);
+    STM_ASSERT_TRUE(set_mtime(&f, "a", 1000, 2));
+    uint32_t vb = version_of(&f, q);
+    STM_ASSERT_TRUE(vb != va);
+    STM_ASSERT_OK(f.v->walk(f.h, root, "a", 1, &wq));
+    STM_ASSERT_EQ(wq.version, vb);
+
+    char p[256];
+    at(&f, "a", p, sizeof p);
+    STM_ASSERT_TRUE(truncate(p, 0) == 0);
+    STM_ASSERT_TRUE(set_mtime(&f, "a", 1000, 2));
+    STM_ASSERT_TRUE(version_of(&f, q) != vb);
+
+    gone(&f, "a");
+    stm_host_fs_destroy(f.h);
+    (void)rmdir(f.root);
+}
+
+typedef struct {
+    uint64_t last_cookie;
+    int entries;
+    int other_dev;          /* entries whose qid.path carries a tag of its own */
+} tally;
+
+static stm_status count_entry(const stm_lp9_dirent *e, void *ctx)
+{
+    tally *t = ctx;
+    t->entries++;
+    t->last_cookie = e->cookie;
+    if (e->qid.path >> 48) t->other_dev++;
+    return STM_OK;
+}
+
+/* "/" holds a mount on another device on every host this runs on (/dev,
+ * /proc, /sys). With no tag left, a listing answers the entries before
+ * the first such entry, then ENFILE, and a resume answers ENFILE. */
+STM_TEST(host_fs_a_listing_stops_at_a_file_needing_a_tag_past_the_last)
+{
+    struct stat rst;
+    STM_ASSERT_TRUE(lstat("/", &rst) == 0);
+    stm_host_fs *h = NULL;
+    STM_ASSERT_OK(stm_host_fs_create("/", &h));
+    if (!h) return;
+    const stm_lp9_vops *v = stm_host_fs_vops();
+    uint64_t root = stm_host_fs_root(h);
+
+    tally all;
+    memset(&all, 0, sizeof all);
+    STM_ASSERT_OK(v->readdir(h, root, 0, count_entry, &all));
+    STM_ASSERT_TRUE(all.other_dev > 0);
+
+    stm_host_fs_destroy(h);
+    h = NULL;
+    STM_ASSERT_OK(stm_host_fs_create("/", &h));
+    if (!h) return;
+    STM_ASSERT_OK(stm_host_fs_set_qid_tags_for_test(h, 1u));
+    tally cut;
+    memset(&cut, 0, sizeof cut);
+    STM_ASSERT_ERR(v->readdir(h, root, 0, count_entry, &cut), STM_ENFILE);
+    STM_ASSERT_EQ(cut.other_dev, 0);
+    STM_ASSERT_TRUE(cut.entries < all.entries);
+    tally rest;
+    memset(&rest, 0, sizeof rest);
+    STM_ASSERT_ERR(v->readdir(h, root, cut.last_cookie, count_entry, &rest),
+                   STM_ENFILE);
+    STM_ASSERT_EQ(rest.entries, 0);
+    stm_host_fs_destroy(h);
+}
+
+static void stat_times(struct stat *st, long cs, long cn, long ms, long mn, off_t size)
+{
+    memset(st, 0, sizeof *st);
+#if defined(__APPLE__)
+    st->st_ctimespec.tv_sec = cs; st->st_ctimespec.tv_nsec = cn;
+    st->st_mtimespec.tv_sec = ms; st->st_mtimespec.tv_nsec = mn;
+#else
+    st->st_ctim.tv_sec = cs; st->st_ctim.tv_nsec = cn;
+    st->st_mtim.tv_sec = ms; st->st_mtim.tv_nsec = mn;
+#endif
+    st->st_size = size;
+}
+
+/* Each of ctime, mtime (seconds and nanoseconds) and size moves the
+ * version alone: a filesystem with coarse times can change a size within
+ * one tick. */
+STM_TEST(host_fs_each_part_of_a_files_version_moves_it)
+{
+    struct stat st;
+    stat_times(&st, 1000, 10, 2000, 20, 300);
+    uint32_t base = stm_host_fs_qid_version_for_test(&st);
+    STM_ASSERT_EQ(stm_host_fs_qid_version_for_test(&st), base);
+    stat_times(&st, 1001, 10, 2000, 20, 300);
+    STM_ASSERT_TRUE(stm_host_fs_qid_version_for_test(&st) != base);
+    stat_times(&st, 1000, 11, 2000, 20, 300);
+    STM_ASSERT_TRUE(stm_host_fs_qid_version_for_test(&st) != base);
+    stat_times(&st, 1000, 10, 2001, 20, 300);
+    STM_ASSERT_TRUE(stm_host_fs_qid_version_for_test(&st) != base);
+    stat_times(&st, 1000, 10, 2000, 21, 300);
+    STM_ASSERT_TRUE(stm_host_fs_qid_version_for_test(&st) != base);
+    stat_times(&st, 1000, 10, 2000, 20, 301);
+    STM_ASSERT_TRUE(stm_host_fs_qid_version_for_test(&st) != base);
+}
+
+/* The control for the test above: with no tag left, a listing of files
+ * the root's tag covers is whole. */
+STM_TEST(host_fs_with_no_tag_left_a_listing_of_one_device_is_whole)
+{
+    fixture f;
+    STM_ASSERT_TRUE(fixture_open(&f));
+    if (!f.h) return;
+    STM_ASSERT_TRUE(put(&f, "a", "x"));
+    STM_ASSERT_TRUE(put(&f, "b", "y"));
+    STM_ASSERT_TRUE(sub(&f, "c"));
+    STM_ASSERT_OK(stm_host_fs_set_qid_tags_for_test(f.h, 1u));
+    tally t;
+    memset(&t, 0, sizeof t);
+    STM_ASSERT_OK(f.v->readdir(f.h, stm_host_fs_root(f.h), 0, count_entry, &t));
+    STM_ASSERT_EQ(t.entries, 3);
+    STM_ASSERT_EQ(t.other_dev, 0);
+
+    gone(&f, "a");
+    gone(&f, "b");
+    gone(&f, "c");
+    stm_host_fs_destroy(f.h);
+    (void)rmdir(f.root);
+}
+
+/* A directory that can be read but not searched names its entries but
+ * cannot stat them: the listing answers EACCES rather than nothing. */
+STM_TEST(host_fs_a_listing_stops_at_an_entry_it_cannot_stat)
+{
+    fixture f;
+    STM_ASSERT_TRUE(fixture_open(&f));
+    if (!f.h) return;
+    STM_ASSERT_TRUE(sub(&f, "locked"));
+    STM_ASSERT_TRUE(put(&f, "locked/f", "x"));
+    uint64_t root = stm_host_fs_root(f.h), q = 0;
+    STM_ASSERT_OK(walk(&f, root, "locked", &q));
+    char p[256];
+    at(&f, "locked", p, sizeof p);
+    STM_ASSERT_TRUE(chmod(p, 0444) == 0);
+    tally t;
+    memset(&t, 0, sizeof t);
+    stm_status rc = f.v->readdir(f.h, q, 0, count_entry, &t);
+    if (geteuid() == 0) {
+        /* Search permission does not bind root: the entry stats. */
+        STM_ASSERT_OK(rc);
+        STM_ASSERT_EQ(t.entries, 1);
+    } else {
+        STM_ASSERT_ERR(rc, STM_EACCES);
+        STM_ASSERT_EQ(t.entries, 0);
+    }
+    STM_ASSERT_TRUE(chmod(p, 0755) == 0);
+
+    gone(&f, "locked/f");
+    gone(&f, "locked");
     stm_host_fs_destroy(f.h);
     (void)rmdir(f.root);
 }

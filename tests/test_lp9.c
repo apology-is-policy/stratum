@@ -88,7 +88,8 @@ static stm_status t_readdir(void *ctx, uint64_t dir_qp,
                               uint64_t cookie_start,
                               stm_lp9_dirent_cb cb, void *cb_ctx)
 {
-    (void)ctx;
+    /* ctx, when set, is the index of an entry that answers an error. */
+    const uint64_t *fail_at = ctx;
     if (dir_qp != QP_ROOT) return STM_ENOTDIR;
     /* Two entries; cookies are 1-indexed. cookie_start = N means
      * "skip the first N entries". */
@@ -100,6 +101,7 @@ static stm_status t_readdir(void *ctx, uint64_t dir_qp,
         { "readme",  QP_README  },
     };
     for (uint64_t i = cookie_start; i < 2; i++) {
+        if (fail_at && *fail_at == i) return STM_ENFILE;
         stm_lp9_dirent e;
         memset(&e, 0, sizeof e);
         e.qid.path = TABLE[i].qp;
@@ -428,6 +430,46 @@ STM_TEST(lp9_readdir_emits_two_entries)
     }
     STM_ASSERT(seen_version);
     STM_ASSERT(seen_readme);
+
+    stm_lp9_server_destroy(s);
+}
+
+/* An error at an entry answers the entries before it; the resume from the
+ * last cookie answers the error. */
+STM_TEST(lp9_readdir_stops_at_an_entry_that_fails)
+{
+    uint64_t fail_at = 1;
+    stm_lp9_server *s = NULL;
+    STM_ASSERT_OK(stm_lp9_server_create(&TEST_VOPS, &fail_at, QP_ROOT, 8192, &s));
+    uint8_t req[BUF], resp[BUF];
+    uint32_t rl = 0;
+
+    uint32_t sz = build_tversion(req, 8192);
+    STM_ASSERT_OK(stm_lp9_server_handle(s, req, sz, resp, BUF, &rl));
+    sz = build_tattach(req, 1, 100);
+    STM_ASSERT_OK(stm_lp9_server_handle(s, req, sz, resp, BUF, &rl));
+    sz = build_twalk(req, 2, 100, 101, NULL);
+    STM_ASSERT_OK(stm_lp9_server_handle(s, req, sz, resp, BUF, &rl));
+    sz = build_tlopen(req, 3, 101, STM_LP9_O_RDONLY);
+    STM_ASSERT_OK(stm_lp9_server_handle(s, req, sz, resp, BUF, &rl));
+    STM_ASSERT_EQ(resp[4], STM_LP9_RLOPEN);
+
+    sz = build_treaddir(req, 4, 101, 0, 4096);
+    STM_ASSERT_OK(stm_lp9_server_handle(s, req, sz, resp, BUF, &rl));
+    STM_ASSERT_EQ(resp[4], STM_LP9_RREADDIR);
+    uint32_t data_bytes = g_u32(resp + 7);
+    STM_ASSERT_EQ(data_bytes, (uint32_t)(STM_LP9_QID_SIZE + 8 + 1 + 2 + 7));
+    const uint8_t *p = resp + 11 + STM_LP9_QID_SIZE;
+    uint64_t cookie = (uint64_t)g_u32(p) | ((uint64_t)g_u32(p + 4) << 32);
+    STM_ASSERT_EQ(cookie, (uint64_t)1);
+    p += 8 + 1;
+    STM_ASSERT_EQ(g_u16(p), (uint16_t)7);
+    STM_ASSERT(memcmp(p + 2, "version", 7) == 0);
+
+    sz = build_treaddir(req, 5, 101, cookie, 4096);
+    STM_ASSERT_OK(stm_lp9_server_handle(s, req, sz, resp, BUF, &rl));
+    STM_ASSERT_EQ(resp[4], STM_LP9_RLERROR);
+    STM_ASSERT_EQ(g_u32(resp + 7), (uint32_t)STM_LP9_ECODE_ENFILE);
 
     stm_lp9_server_destroy(s);
 }

@@ -113,6 +113,7 @@ static uint32_t status_to_ecode(stm_status s)
     case STM_EISDIR:            return STM_LP9_ECODE_EISDIR;
     case STM_ERANGE:            return STM_LP9_ECODE_ERANGE;
     case STM_EOVERFLOW:         return STM_LP9_ECODE_EOVERFLOW;
+    case STM_ENFILE:            return STM_LP9_ECODE_ENFILE;
     case STM_ENOTSUPPORTED:     return STM_LP9_ECODE_ENOSYS;
     case STM_ECOMPROMISED:      return STM_LP9_ECODE_EACCES; /* refusal */
     case STM_ELOCKED:           return STM_LP9_ECODE_EACCES; /* DEK not installed (TLY-A5b) */
@@ -797,8 +798,11 @@ static stm_status h_readdir(stm_lp9_server *s,
                                        readdir_emit_cb, &em);
     /* STM_ENOMEM from emit_cb is the truncation sentinel — not an
      * error from the caller's perspective. The client just reads
-     * the data and resumes from the last cookie next call. */
-    if (rc != STM_OK && !em.truncated)
+     * the data and resumes from the last cookie next call. Any other
+     * error stops at its entry: the entries before it are answered,
+     * and the resume from the last cookie meets the error first (as
+     * Linux's getdents answers a partial count). */
+    if (rc != STM_OK && !em.truncated && em.emitted == 0)
         return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
 
     uint32_t emitted_bytes = (uint32_t)(em.wp - data_start);

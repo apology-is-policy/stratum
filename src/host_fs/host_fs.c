@@ -6,11 +6,15 @@
  *
  *   The lp9 server's per-fid table maps fid → qid_path. Our vops
  *   table is keyed by qid_path (most ops) and by fid (open-state
- *   ops: lopen / read / readdir / clunk). qid_path encodes
- *   `(st_dev, st_ino)` of the host file: high 32 bits = device, low
- *   32 bits = inode. This collides on devices with > 4G inodes
- *   OR > 4G dev numbers — neither realistic on macOS / Linux today,
- *   but worth a forward-note.
+ *   ops: lopen / read / readdir / clunk). qid_path names the host
+ *   file's `(st_dev, st_ino)` as tag << 48 | the low 48 bits of
+ *   st_ino, where the tag is given first-come to each (st_dev,
+ *   st_ino >> 48) seen, so two files never share a qid_path. The
+ *   root's takes tag 0 at create: on an export of one device whose
+ *   inode numbers stay below 2^48, qid_path is st_ino itself, the
+ *   same after a restart (QEMU 9p multidevs=remap heritage, with a
+ *   fixed-width tag). Past HOST_FS_QID_TAGS a file needing a new tag
+ *   answers ENFILE.
  *
  *   We maintain a `paths` map (qid_path -> the absolute host path a
  *   walk last reached the file by, with the file's dev and ino). A
@@ -19,8 +23,8 @@
  *   answers ENOENT when it does not, so a file renamed away is
  *   refused, never served as the file now at its name. Identity is
  *   dev and ino only: a freed inode number reused by a file a later
- *   walk reaches, or two numbers that fold onto one qid, rebinds the
- *   qid, and a fid still held on the old file is served the new one.
+ *   walk reaches rebinds the qid, and a fid still held on the old
+ *   file is served the new one.
  *   The map is a cache of at
  *   most HOST_FS_MAX_PATHS names: when full, names unused for a while
  *   are dropped (never the root's, nor one behind an open fid), and a
@@ -31,6 +35,7 @@
  */
 
 #include <stratum/host_fs.h>
+#include <stratum/host_fs_testing.h>
 #include <stratum/lp9.h>
 #include <stratum/types.h>
 
@@ -51,6 +56,10 @@
 #define HOST_FS_PATH_BUCKETS  256u
 #define HOST_FS_MAX_PATHS     4096u
 #define HOST_FS_PATH_MAX      4095u
+#define HOST_FS_TAG_BUCKETS   1024u
+#define HOST_FS_QID_TAGS      65536u
+#define HOST_FS_QID_INO_BITS  48u
+#define HOST_FS_QID_INO_MASK  ((UINT64_C(1) << HOST_FS_QID_INO_BITS) - 1u)
 
 typedef struct host_fs_path {
     uint64_t qid_path;
@@ -59,6 +68,13 @@ typedef struct host_fs_path {
     char *abs_path;
     struct host_fs_path *next;
 } host_fs_path;
+
+typedef struct host_fs_tag {
+    uint64_t dev;
+    uint64_t ino_hi;        /* st_ino >> HOST_FS_QID_INO_BITS */
+    uint64_t tag;
+    struct host_fs_tag *next;
+} host_fs_tag;
 
 typedef struct host_fs_fid {
     uint32_t fid;
@@ -77,20 +93,73 @@ struct stm_host_fs {
     uint32_t paths_count;
     uint64_t clock;         /* one tick per path store or lookup */
     host_fs_fid *fids[HOST_FS_FID_BUCKETS];
+    host_fs_tag *tags[HOST_FS_TAG_BUCKETS];
+    uint64_t tags_count;
+    uint64_t tags_max;      /* HOST_FS_QID_TAGS, lowered only by a test */
 };
 
 /* ────────────────────────────────────────────────────────────────────── */
 /* qid_path encoding.                                                     */
 /* ────────────────────────────────────────────────────────────────────── */
 
-static uint64_t qid_path_from_stat(const struct stat *st)
+/* Caller holds h->mu. A tag names one (dev, ino_hi) for the life of
+ * the instance, so equal paths mean equal (dev, ino). */
+static stm_status qid_path_locked(stm_host_fs *h, uint64_t dev, uint64_t ino,
+                                  uint64_t *out)
 {
-    /* (dev hi) | (ino lo) — collision-free on every realistic macOS /
-     * Linux deployment. Forward-note: combine with FNV-1a hash for
-     * larger inode spaces. */
-    uint64_t dev = (uint64_t)st->st_dev;
-    uint64_t ino = (uint64_t)st->st_ino;
-    return (dev << 32) ^ ino;
+    uint64_t ino_hi = ino >> HOST_FS_QID_INO_BITS;
+    uint32_t b = (uint32_t)(((dev ^ (ino_hi * 0x9E3779B97F4A7C15ull))
+                             * 0x9E3779B97F4A7C15ull) >> 32) % HOST_FS_TAG_BUCKETS;
+    host_fs_tag *t = h->tags[b];
+    while (t && !(t->dev == dev && t->ino_hi == ino_hi)) t = t->next;
+    if (!t) {
+        if (h->tags_count >= h->tags_max) return STM_ENFILE;
+        t = calloc(1, sizeof *t);
+        if (!t) return STM_ENOMEM;
+        t->dev = dev;
+        t->ino_hi = ino_hi;
+        t->tag = h->tags_count++;
+        t->next = h->tags[b];
+        h->tags[b] = t;
+    }
+    *out = (t->tag << HOST_FS_QID_INO_BITS) | (ino & HOST_FS_QID_INO_MASK);
+    return STM_OK;
+}
+
+static stm_status qid_path_of(stm_host_fs *h, const struct stat *st, uint64_t *out)
+{
+    pthread_mutex_lock(&h->mu);
+    stm_status rc = qid_path_locked(h, (uint64_t)st->st_dev, (uint64_t)st->st_ino, out);
+    pthread_mutex_unlock(&h->mu);
+    return rc;
+}
+
+/* An FNV-1a fold of ctime, mtime and size: it moves when any of them
+ * does, so with nanosecond times two writes within a second differ. A
+ * rewrite of the same size within one tick of the filesystem's clock
+ * (a jiffy on Linux before multigrain times, 1 s on HFS+, 2 s on FAT),
+ * or a store through a mapping that has not yet moved mtime, leaves it
+ * unchanged, as any stat-derived version does. */
+static uint32_t qid_version_from_stat(const struct stat *st)
+{
+#if defined(__APPLE__)
+    const struct timespec *c = &st->st_ctimespec, *m = &st->st_mtimespec;
+#else
+    const struct timespec *c = &st->st_ctim, *m = &st->st_mtim;
+#endif
+    uint64_t v[5] = {
+        (uint64_t)c->tv_sec, (uint64_t)c->tv_nsec,
+        (uint64_t)m->tv_sec, (uint64_t)m->tv_nsec,
+        (uint64_t)st->st_size,
+    };
+    uint64_t hsh = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < 5; i++) {
+        for (unsigned k = 0; k < 64; k += 8) {
+            hsh ^= (v[i] >> k) & 0xFFu;
+            hsh *= 0x100000001b3ull;
+        }
+    }
+    return (uint32_t)(hsh ^ (hsh >> 32));
 }
 
 static uint8_t qid_type_from_mode(mode_t mode)
@@ -171,7 +240,8 @@ static stm_status path_store_locked(stm_host_fs *h, uint64_t qid,
 {
     host_fs_path *p = path_lookup_locked(h, qid);
     if (p && qid == h->root_qid_path && p->abs_path) {
-        /* Another file whose number folds onto the root's cannot be served. */
+        /* The root's number on another file (the root gone and its
+         * number reused) cannot be served. */
         return same_file(st, p->dev, p->ino) ? STM_OK : STM_EIO;
     }
     char *copy = strdup(abs_path);
@@ -308,6 +378,20 @@ static void fids_free_all_locked(stm_host_fs *h)
     }
 }
 
+static void tags_free(stm_host_fs *h)
+{
+    for (uint32_t i = 0; i < HOST_FS_TAG_BUCKETS; i++) {
+        host_fs_tag *t = h->tags[i];
+        while (t) {
+            host_fs_tag *n = t->next;
+            free(t);
+            t = n;
+        }
+        h->tags[i] = NULL;
+    }
+    h->tags_count = 0;
+}
+
 /* ────────────────────────────────────────────────────────────────────── */
 /* Lifecycle.                                                              */
 /* ────────────────────────────────────────────────────────────────────── */
@@ -339,18 +423,22 @@ stm_status stm_host_fs_create(const char *root_path, stm_host_fs **out)
     }
     h->root = resolved;
     h->root_len = strlen(resolved);
-    h->root_qid_path = qid_path_from_stat(&st);
+    h->tags_max = HOST_FS_QID_TAGS;
     if (pthread_mutex_init(&h->mu, NULL) != 0) {
         free(h->root);
         free(h);
         return STM_EIO;
     }
 
-    /* Pre-populate the path map with the root. */
+    /* The root's (dev, ino_hi) takes tag 0; then the path map gets the root. */
     pthread_mutex_lock(&h->mu);
-    stm_status rc = path_store_locked(h, h->root_qid_path, &st, resolved);
+    stm_status rc = qid_path_locked(h, (uint64_t)st.st_dev, (uint64_t)st.st_ino,
+                                    &h->root_qid_path);
+    if (rc == STM_OK) rc = path_store_locked(h, h->root_qid_path, &st, resolved);
     pthread_mutex_unlock(&h->mu);
     if (rc != STM_OK) {
+        tags_free(h);
+        paths_free_locked(h);
         pthread_mutex_destroy(&h->mu);
         free(h->root);
         free(h);
@@ -366,6 +454,7 @@ void stm_host_fs_destroy(stm_host_fs *h)
     pthread_mutex_lock(&h->mu);
     fids_free_all_locked(h);
     paths_free_locked(h);
+    tags_free(h);
     pthread_mutex_unlock(&h->mu);
     pthread_mutex_destroy(&h->mu);
     free(h->root);
@@ -430,7 +519,7 @@ static void fill_attr(stm_lp9_attr *out, const struct stat *st,
 {
     memset(out, 0, sizeof *out);
     out->qid.qtype = qid_type_from_mode(st->st_mode);
-    out->qid.version = 0;
+    out->qid.version = qid_version_from_stat(st);
     out->qid.path = qid_path;
     /* Mode is the full mode word including type bits, per .L. */
     out->mode = st->st_mode;
@@ -543,15 +632,16 @@ static stm_status vops_walk(void *ctx, uint64_t dir_qid_path,
         return STM_EACCES;
     }
 
-    uint64_t cqid = qid_path_from_stat(&st);
+    uint64_t cqid = 0;
     pthread_mutex_lock(&h->mu);
-    stm_status rc = path_store_locked(h, cqid, &st, child);
+    stm_status rc = qid_path_locked(h, (uint64_t)st.st_dev, (uint64_t)st.st_ino, &cqid);
+    if (rc == STM_OK) rc = path_store_locked(h, cqid, &st, child);
     pthread_mutex_unlock(&h->mu);
     free(child);
     if (rc != STM_OK) return rc;
 
     out_qid->qtype = qid_type_from_mode(st.st_mode);
-    out_qid->version = 0;
+    out_qid->version = qid_version_from_stat(&st);
     out_qid->path = cqid;
     return STM_OK;
 }
@@ -611,14 +701,27 @@ static stm_status vops_readdir(void *ctx, uint64_t dir_qid_path,
         size_t name_len = strlen(ent->d_name);
 
         /* No name is stored here: a walk finds a child from its parent's. */
+        /* An entry that cannot be named stops the listing there: lp9
+         * answers the entries before it, and a resume from the last
+         * cookie answered meets the error again. Only one that vanished
+         * since readdir (ENOENT) is passed over. */
         struct stat st;
-        if (fstatat(dirfd(d), ent->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) continue;
-        uint64_t cqid = qid_path_from_stat(&st);
+        if (fstatat(dirfd(d), ent->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+            if (errno == ENOENT) continue;
+            rc = errno == EACCES ? STM_EACCES : STM_EIO;
+            break;
+        }
+        uint64_t cqid = 0;
+        stm_status qrc = qid_path_of(h, &st, &cqid);
+        if (qrc != STM_OK) {
+            rc = qrc;
+            break;
+        }
 
         stm_lp9_dirent dent;
         memset(&dent, 0, sizeof dent);
         dent.qid.qtype = qid_type_from_mode(st.st_mode);
-        dent.qid.version = 0;
+        dent.qid.version = qid_version_from_stat(&st);
         dent.qid.path = cqid;
         dent.cookie = cookie;
         dent.dt_type = ent->d_type;
@@ -777,3 +880,30 @@ const stm_lp9_vops *stm_host_fs_vops(void)
 {
     return &HOST_FS_VOPS;
 }
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+stm_status stm_host_fs_set_qid_tags_for_test(stm_host_fs *h, uint64_t max)
+{
+    if (!h || max > HOST_FS_QID_TAGS) return STM_EINVAL;
+    pthread_mutex_lock(&h->mu);
+    stm_status rc = max < h->tags_count ? STM_EINVAL : STM_OK;
+    if (rc == STM_OK) h->tags_max = max;
+    pthread_mutex_unlock(&h->mu);
+    return rc;
+}
+
+uint32_t stm_host_fs_qid_version_for_test(const struct stat *st)
+{
+    return qid_version_from_stat(st);
+}
+
+stm_status stm_host_fs_qid_for_test(stm_host_fs *h, uint64_t dev, uint64_t ino,
+                                    uint64_t *out)
+{
+    if (!h || !out) return STM_EINVAL;
+    pthread_mutex_lock(&h->mu);
+    stm_status rc = qid_path_locked(h, dev, ino, out);
+    pthread_mutex_unlock(&h->mu);
+    return rc;
+}
+#endif

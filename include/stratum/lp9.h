@@ -140,6 +140,7 @@ enum {
 #define STM_LP9_ECODE_ENOTDIR       20
 #define STM_LP9_ECODE_EISDIR        21
 #define STM_LP9_ECODE_EINVAL        22
+#define STM_LP9_ECODE_ENFILE        23
 #define STM_LP9_ECODE_EFBIG         27
 #define STM_LP9_ECODE_ENOSPC        28
 #define STM_LP9_ECODE_EROFS         30
@@ -258,9 +259,14 @@ typedef struct stm_lp9_vops {
 
     /* Required. Iterate the dir's entries via the cookie cursor. The
      * server passes the client-provided `offset` and emits each
-     * entry to the cb. Backend may stop early if cb returns non-OK
-     * (status propagated). For batched paging, server calls readdir
-     * once per Treaddir; backend resumes from `cookie_start`. */
+     * entry to the cb. For batched paging, server calls readdir once
+     * per Treaddir; backend resumes from `cookie_start`. The backend
+     * owes: cookies strictly increasing and above `cookie_start`; a
+     * stop at the first non-OK return from cb, with that status
+     * returned (STM_ENOMEM is the server's "page full"); and an error
+     * at an entry returned with the entries before it emitted, and met
+     * again by a resume from the last cookie emitted -- the server
+     * answers those entries, then the error (getdents heritage). */
     stm_status (*readdir)(void *ctx, uint64_t dir_qid_path,
                           uint64_t cookie_start,
                           stm_lp9_dirent_cb cb, void *cb_ctx);
