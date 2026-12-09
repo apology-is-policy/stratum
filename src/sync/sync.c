@@ -14794,6 +14794,10 @@ size_t stm_sync_dek_count(const stm_sync *s)
 /* Device 0's bootstrap: what the next commit may reserve there.        */
 /* ------------------------------------------------------------------ */
 
+/* sync->lock keeps a commit out of the pool while these read or build its
+ * views; fs.c's snapshot, rollback and destroy frees do not take it, and
+ * are kept out by the fs->global their callers hold. */
+
 stm_status stm_sync_meta_avail(stm_sync *s, uint64_t *out_nodes,
                                uint64_t *out_groups, uint64_t *out_holes)
 {
