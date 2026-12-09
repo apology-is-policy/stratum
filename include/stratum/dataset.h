@@ -945,7 +945,11 @@ stm_status stm_dataset_index_set_engine_root(stm_dataset_index *idx,
  * dataset_id == 0 / storage or crypt ctx unbound, STM_ENOMEM / device
  * errors otherwise.
  *
- * Concurrency: takes idx's lock for the open→verify→destroy sequence.
+ * Concurrency: takes idx's lock only to copy its storage + crypt context,
+ * and walks unlocked. The caller keeps the triple's nodes from reuse for
+ * the walk: a snapshot's long hold (stm_snapshot_long_hold), or a lock held
+ * across it that keeps out the delete or the commits that would free them
+ * or give them out again (fs->global, the sync's lock, fs->txn).
  */
 STM_MUST_USE
 stm_status stm_dataset_index_verify_engine_at(stm_dataset_index *idx,
@@ -984,7 +988,11 @@ stm_status stm_dataset_index_verify_engine_at(stm_dataset_index *idx,
  * NOT itself an error (STM_OK) — a cb that needs to surface a failure
  * of its own carries it in `cb_ctx`.
  *
- * Concurrency: takes idx's lock for the open->walk->destroy sequence.
+ * Concurrency: takes idx's lock only to copy its storage + crypt context,
+ * and walks unlocked. The caller keeps the triple's nodes from reuse for
+ * the walk: a snapshot's long hold (stm_snapshot_long_hold), or a lock held
+ * across it that keeps out the delete or the commits that would free them
+ * or give them out again (fs->global, the sync's lock, fs->txn).
  */
 STM_MUST_USE
 stm_status stm_dataset_index_collect_engine_paddrs_at(
@@ -1045,7 +1053,11 @@ stm_status stm_dataset_index_collect_engine_paddrs_salvage_at(
  * return stops the scan early and is NOT itself an error (STM_OK) — a
  * cb that needs to surface a failure of its own carries it in `cb_ctx`.
  *
- * Concurrency: takes idx's lock for the open->scan->destroy sequence.
+ * Concurrency: takes idx's lock only to copy its storage + crypt context,
+ * and walks unlocked. The caller keeps the triple's nodes from reuse for
+ * the walk: a snapshot's long hold (stm_snapshot_long_hold), or a lock held
+ * across it that keeps out the delete or the commits that would free them
+ * or give them out again (fs->global, the sync's lock, fs->txn).
  */
 STM_MUST_USE
 stm_status stm_dataset_index_scan_engine_range_at(
@@ -1112,7 +1124,11 @@ stm_status stm_dataset_index_scan_engine_range_salvage_at(
  * STM_EINVAL. Engine open/lookup errors propagated verbatim
  * (STM_ECORRUPT on Merkle / STM_EBADTAG on AEAD).
  *
- * Concurrency: takes idx's lock for the open→lookup→destroy sequence.
+ * Concurrency: takes idx's lock only to copy its storage + crypt context,
+ * and walks unlocked. The caller keeps the triple's nodes from reuse for
+ * the walk: a snapshot's long hold (stm_snapshot_long_hold), or a lock held
+ * across it that keeps out the delete or the commits that would free them
+ * or give them out again (fs->global, the sync's lock, fs->txn).
  */
 STM_MUST_USE
 stm_status stm_dataset_index_lookup_engine_at(

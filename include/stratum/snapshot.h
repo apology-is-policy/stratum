@@ -163,6 +163,7 @@ typedef struct {
     uint64_t prev_snap_id;            /* STM_SNAP_NO_PREV for first */
     uint32_t hold_count;              /* >0 ⇒ Delete refused */
     uint32_t flags;                   /* future: ro / locked / ... */
+    uint32_t long_holds;              /* in RAM only: >0 => Delete refused */
 } stm_snapshot_entry;
 
 struct stm_snapshot_index;
@@ -667,6 +668,40 @@ stm_status stm_snapshot_hold(stm_snapshot_index *idx,
 STM_MUST_USE
 stm_status stm_snapshot_release(stm_snapshot_index *idx,
                                   uint64_t snapshot_id);
+
+/*
+ * A long hold: as stm_snapshot_hold, a reason Delete refuses (STM_EBUSY),
+ * but kept in RAM only. It never dirties the index and is never written,
+ * so a crash or a remount drops it with whatever took it. A reader that
+ * walks the snapshot's tree with no lock takes one for the walk: the tree's
+ * nodes are freed only by a delete. STM_ENOENT if the snapshot is not
+ * PRESENT or a rollback has claimed it (stm_snapshot_claim);
+ * STM_EOVERFLOW at UINT32_MAX holds.
+ */
+STM_MUST_USE
+stm_status stm_snapshot_long_hold(stm_snapshot_index *idx,
+                                  uint64_t snapshot_id);
+
+/* STM_ENOENT if not PRESENT; STM_EINVAL if it holds no long hold. */
+STM_MUST_USE
+stm_status stm_snapshot_long_release(stm_snapshot_index *idx,
+                                     uint64_t snapshot_id);
+
+/*
+ * For a rollback, which deletes `ids` after steps that may fail: checks that
+ * none is held (STM_EBUSY, as is one already claimed) and marks them all,
+ * in one step, so that no hold of either kind is taken on one until it is
+ * deleted or stm_snapshot_unclaim. A long hold is taken with no fs lock, so
+ * without the mark one could land between the check and the delete.
+ * STM_ENOENT if one is not PRESENT. All or none are marked. RAM only.
+ */
+STM_MUST_USE
+stm_status stm_snapshot_claim(stm_snapshot_index *idx,
+                              const uint64_t *ids, size_t n);
+
+/* Drops the mark from each of `ids` still PRESENT. */
+void stm_snapshot_unclaim(stm_snapshot_index *idx,
+                          const uint64_t *ids, size_t n);
 
 /*
  * TLY-A5: set / clear STM_SNAP_FLAG_ROLLBACK_COMPROMISED on a

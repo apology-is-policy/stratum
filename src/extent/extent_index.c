@@ -83,7 +83,8 @@
  * stays alive until it leaves (stm_btree_engine_retire defers the free
  * past the pin), and none of them makes the retire wait. A snapshot
  * send's `stm_extent_iter_ds_at` reads the captured tree through a
- * throwaway engine of its own, which nothing else can retire. Every
+ * throwaway engine of its own, which nothing else can retire, under the
+ * send's long hold on the snapshot and no index lock. Every
  * _concurrent engine call here, writers' too, resolves the engine inside
  * the pin that covers it, so a caller outside fs->global that writes (a
  * receive into a dataset the fs is destroying, against its contract)
@@ -3110,6 +3111,10 @@ stm_status stm_extent_ds_has_cold(const stm_extent_index *idx,
     return STM_OK;
 }
 
+/* A captured tree changes only when its snapshot is deleted, which the
+ * caller keeps out for the walk (a send's long hold), so the walk takes
+ * neither this index's lock nor the dataset index's: extent writers, engine
+ * resolves and commits go on beside it. */
 stm_status stm_extent_iter_ds_at(stm_extent_index *idx, uint64_t dataset_id,
                                  uint64_t root_paddr, uint64_t root_gen,
                                  const uint8_t root_csum[32],
@@ -3119,34 +3124,28 @@ stm_status stm_extent_iter_ds_at(stm_extent_index *idx, uint64_t dataset_id,
 
     pthread_mutex_t *lock = ex_lock(idx);
     must_lock(lock);
-    if (idx->ds_idx == NULL) {
-        must_unlock(lock);
-        return STM_EINVAL;
-    }
+    stm_dataset_index *ds_idx = idx->ds_idx;
+    must_unlock(lock);
+    if (ds_idx == NULL) return STM_EINVAL;
 
     uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
     stm_status k1 = ex_encode_key(0u,         0u,         lo);
     stm_status k2 = ex_encode_key(UINT64_MAX, UINT64_MAX, hi);
-    if (k1 != STM_OK || k2 != STM_OK) {
-        must_unlock(lock);
-        return k1 != STM_OK ? k1 : k2;
-    }
+    if (k1 != STM_OK || k2 != STM_OK) return k1 != STM_OK ? k1 : k2;
 
     ex_collect_ctx c;
     memset(&c, 0, sizeof c);
     c.ds = dataset_id;
     stm_status ss = stm_dataset_index_scan_engine_range_at(
-            idx->ds_idx, dataset_id, root_paddr, root_gen, root_csum,
+            ds_idx, dataset_id, root_paddr, root_gen, root_csum,
             lo, EX_KEY_LEN, hi, EX_KEY_LEN, ex_collect_cb, &c);
     if (ss != STM_OK || c.err != STM_OK) {
         free(c.records);
         free(c.offs);
-        must_unlock(lock);
         return ss != STM_OK ? ss : c.err;
     }
 
     ex_iter_emit_sorted(&c, cb, ctx);
-    must_unlock(lock);
     return STM_OK;
 }
 

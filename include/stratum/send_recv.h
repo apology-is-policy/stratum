@@ -316,15 +316,18 @@ typedef struct stm_send_handle stm_send_handle;
  *     key is a locked dataset's CURRENT key (for a clone's shared record,
  *     its origin's), or if a collected COLD record names a locked dataset
  *     as its origin, until its DEK is installed.
- *   STM_ENOENT also if the snapshot named was deleted after init
- *     found it and its tree could not then be read whole (its nodes
- *     given out again): as if the delete had come first. A tree read
- *     whole streams as found.
  *   STM_ECORRUPT if a collected record names no block the pool's
  *     allocators hold, or its key is a RETIRED one the mount could not
  *     unwrap, among others. Best-effort: a block given out
  *     again since is pinned on the new write's run, and the stream
  *     fails its tag check instead (STM_EBADTAG from stm_send_next).
+ *
+ * A snapshot send walks the snapshot's own tree with no index lock held,
+ * so extent writers, engine resolves and commits go on beside it. For the
+ * walk it holds the snapshot from its delete (stm_snapshot_long_hold, in
+ * RAM only): meanwhile stm_fs_delete_snapshot, and a rollback that would
+ * delete it, answer STM_EBUSY. A snapshot deleted before the walk, or one a
+ * rollback has begun to delete, is not found (STM_ENOENT).
  *
  * Point in time: the stream is the records init collected, whatever
  * is written, overwritten or deleted (snapshots included) after. Their

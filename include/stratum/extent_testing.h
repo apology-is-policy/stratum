@@ -38,9 +38,10 @@ void stm_extent_set_paddr_walk_hook_for_test(stm_extent_paddr_walk_hook fn,
  * stm_extent_ds_has_cold's scan of it (the extent index's lock and an EBR
  * pin held; `engine` is the engine walked),
  * by the per-ino collect and by stm_extent_iter_ds_at's scan of a captured
- * tree (`engine` NULL for both). A test parks a walk inside the live engine
- * with it, or fails the walk: a status other than STM_OK ends it as a scan
- * error would. It runs pinned: it must not take the dataset index's lock.
+ * tree (`engine` NULL for both; the latter holds no lock and no pin). A test
+ * parks a walk inside the live engine with it, or fails the walk: a status
+ * other than STM_OK ends it as a scan error would. On a live engine's walk
+ * it runs pinned: it must not take the dataset index's lock there.
  * NULL clears it. Set it only while no walk runs.
  */
 struct stm_btree_engine;

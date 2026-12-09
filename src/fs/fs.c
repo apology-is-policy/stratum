@@ -15513,7 +15513,9 @@ typedef struct {
  * name, and a send finds a snapshot's records only while the snapshot is in
  * the index: a send that found one began its hold before this, so what the
  * reclaim frees waits for it (sync.h, send holds); one that looks after this
- * finds it gone. Returns whether every one went; if one did not, the caller
+ * finds it gone. None is reading one's tree here: the claim at the
+ * pre-validate refused the rollback if a send held one, and turns away any
+ * send after it. Returns whether every one went; if one did not, the caller
  * stops, wedged. `out` (n entries) gets the lists for
  * fs_rollback_reclaim_newer_snap_cascade. Caller holds fs->global EX. */
 static bool fs_rollback_detach_newer_snaps(stm_snapshot_index *sidx,
@@ -15531,6 +15533,15 @@ static bool fs_rollback_detach_newer_snaps(stm_snapshot_index *sidx,
         out[i] = d;
     }
     return all;
+}
+
+/* An exit before every newer snapshot is deleted: gives back the claim on
+ * those still in the index (stm_snapshot_claim) with the id list. */
+static void fs_rollback_newer_release(stm_snapshot_index *sidx,
+                                      uint64_t *ids, size_t n)
+{
+    stm_snapshot_unclaim(sidx, ids, n);
+    free(ids);
 }
 
 static void fs_rb_detached_free(fs_rb_detached *d, size_t n)
@@ -16009,11 +16020,6 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
             stm_rwlock_unlock(&fs->global);
             return ls == STM_ENOENT ? STM_ECORRUPT : ls;
         }
-        if (ne.hold_count > 0) {
-            free(newer_ids);
-            stm_rwlock_unlock(&fs->global);
-            return STM_EBUSY;
-        }
         /* 9.7-impl-6e clone-refusal: refuse if any PRESENT clone
          * references this newer snap. Fail-closed on count-lookup
          * error (STM_ECORRUPT propagates, NOT silent ALLOW — the
@@ -16035,6 +16041,18 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
             return STM_EBUSY;
         }
     }
+    /* A held newer snapshot refuses the rollback here, a true no-op. The
+     * claim checks them all unheld and keeps any hold off them until the
+     * detach below deletes them: a send takes its long hold with no fs
+     * lock, and one landing after a bare check would stop the detach,
+     * wedged. A send that comes after the claim finds the snapshot gone.
+     * Every exit before the detach gives the claim back. */
+    s = stm_snapshot_claim(sidx, newer_ids, n_newer);
+    if (s != STM_OK) {
+        free(newer_ids);
+        stm_rwlock_unlock(&fs->global);
+        return s == STM_ENOENT ? STM_ECORRUPT : s;
+    }
 
     /* VALIDATE the snapshot's captured triple — BEFORE any destructive
      * step (R160 P1-1). impl-3 stores the triple OPAQUELY (faithful-
@@ -16054,7 +16072,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
                                               entry.root_gen,
                                               entry.root_csum, &snap_debt);
     if (s != STM_OK) {
-        free(newer_ids);
+        fs_rollback_newer_release(sidx, newer_ids, n_newer);
         stm_rwlock_unlock(&fs->global);
         return s;
     }
@@ -16070,7 +16088,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
                                           entry.tree_root_paddr, entry.root_gen,
                                           entry.root_csum, &view_data);
         if (s != STM_OK) {
-            free(newer_ids);
+            fs_rollback_newer_release(sidx, newer_ids, n_newer);
             stm_rwlock_unlock(&fs->global);
             return s;
         }
@@ -16084,7 +16102,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         detached = calloc(n_newer, sizeof *detached);
         if (!detached) {
             free(view_data.v);
-            free(newer_ids);
+            fs_rollback_newer_release(sidx, newer_ids, n_newer);
             stm_rwlock_unlock(&fs->global);
             return STM_ENOMEM;
         }
@@ -16101,7 +16119,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         stm_status fr = fs_flush_all_locked(fs);
         if (fr != STM_OK) {
             free(view_data.v);
-            free(newer_ids);
+            fs_rollback_newer_release(sidx, newer_ids, n_newer);
             free(detached);
             stm_rwlock_unlock(&fs->global);
             return fr;
@@ -16120,7 +16138,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         stm_status cr = fs_sync_commit(fs);
         if (cr != STM_OK) {
             free(view_data.v);
-            free(newer_ids);
+            fs_rollback_newer_release(sidx, newer_ids, n_newer);
             free(detached);
             fs_mark_wedged_locked(fs);
             stm_rwlock_unlock(&fs->global);
@@ -16149,7 +16167,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
     if (s != STM_OK) {
         free(diverged.v);
         free(view_data.v);
-        free(newer_ids);
+        fs_rollback_newer_release(sidx, newer_ids, n_newer);
         free(detached);
         stm_rwlock_unlock(&fs->global);
         return s;
@@ -16171,7 +16189,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         fs_admit_rollback_undo(fs, dataset_id, price_kept);
         free(diverged.v);
         free(view_data.v);
-        free(newer_ids);
+        fs_rollback_newer_release(sidx, newer_ids, n_newer);
         free(detached);
         stm_rwlock_unlock(&fs->global);
         return s;
@@ -16207,7 +16225,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         fs_admit_rollback_undo(fs, dataset_id, price_kept);
         free(diverged.v);
         free(view_data.v);
-        free(newer_ids);
+        fs_rollback_newer_release(sidx, newer_ids, n_newer);
         free(detached);
         stm_rwlock_unlock(&fs->global);
         return s;
@@ -16233,7 +16251,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
     if (s != STM_OK) {
         free(diverged.v);
         free(view_data.v);
-        free(newer_ids);
+        fs_rollback_newer_release(sidx, newer_ids, n_newer);
         free(detached);
         fs_mark_wedged_locked(fs);
         stm_rwlock_unlock(&fs->global);
@@ -16254,7 +16272,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         free(diverged.v);
         free(view_data.v);
         fs_rb_detached_free(detached, n_newer);
-        free(newer_ids);
+        fs_rollback_newer_release(sidx, newer_ids, n_newer);
         fs_mark_wedged_locked(fs);
         stm_rwlock_unlock(&fs->global);
         return STM_EBUSY;

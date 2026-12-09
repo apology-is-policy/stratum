@@ -77,6 +77,10 @@ typedef struct {
     uint64_t          *boot_dead_list;
     size_t             boot_dead_count;
     size_t             boot_dead_capacity;
+
+    /* A rollback that will delete this snapshot has checked it unheld:
+     * no hold may be taken until the delete or stm_snapshot_unclaim. */
+    bool               claimed;
 } snapshot_slot;
 
 struct stm_snapshot_index {
@@ -392,6 +396,7 @@ static stm_status snapshot_create_inner(stm_snapshot_index *idx,
     s->e.prev_snap_id    = prev_snap;
     s->e.hold_count      = 0;
     s->e.flags           = 0;
+    s->e.long_holds      = 0;
     s->present           = true;
 
     *out_id = id;
@@ -569,7 +574,7 @@ static stm_status snapshot_delete_common(stm_snapshot_index *idx,
         must_unlock(&idx->lock);
         return STM_ENOENT;
     }
-    if (idx->slots[s].e.hold_count > 0) {
+    if (idx->slots[s].e.hold_count > 0 || idx->slots[s].e.long_holds > 0) {
         must_unlock(&idx->lock);
         return STM_EBUSY;
     }
@@ -644,6 +649,7 @@ static stm_status snapshot_delete_common(stm_snapshot_index *idx,
     }
 
     slot->present = false;
+    slot->claimed = false;
     idx->dirty    = true;
     must_unlock(&idx->lock);
     return STM_OK;
@@ -1196,7 +1202,7 @@ stm_status stm_snapshot_hold(stm_snapshot_index *idx,
     if (!idx) return STM_EINVAL;
     must_lock(&idx->lock);
     size_t s = find_slot_locked(idx, snapshot_id);
-    if (s == (size_t)-1 || !idx->slots[s].present) {
+    if (s == (size_t)-1 || !idx->slots[s].present || idx->slots[s].claimed) {
         must_unlock(&idx->lock);
         return STM_ENOENT;
     }
@@ -1230,6 +1236,76 @@ stm_status stm_snapshot_release(stm_snapshot_index *idx,
     idx->dirty = true;
     must_unlock(&idx->lock);
     return STM_OK;
+}
+
+stm_status stm_snapshot_long_hold(stm_snapshot_index *idx,
+                                  uint64_t snapshot_id) {
+    if (!idx) return STM_EINVAL;
+    must_lock(&idx->lock);
+    size_t s = find_slot_locked(idx, snapshot_id);
+    if (s == (size_t)-1 || !idx->slots[s].present || idx->slots[s].claimed) {
+        must_unlock(&idx->lock);
+        return STM_ENOENT;
+    }
+    if (idx->slots[s].e.long_holds == UINT32_MAX) {
+        must_unlock(&idx->lock);
+        return STM_EOVERFLOW;
+    }
+    idx->slots[s].e.long_holds++;
+    must_unlock(&idx->lock);
+    return STM_OK;
+}
+
+stm_status stm_snapshot_long_release(stm_snapshot_index *idx,
+                                     uint64_t snapshot_id) {
+    if (!idx) return STM_EINVAL;
+    must_lock(&idx->lock);
+    size_t s = find_slot_locked(idx, snapshot_id);
+    if (s == (size_t)-1 || !idx->slots[s].present) {
+        must_unlock(&idx->lock);
+        return STM_ENOENT;
+    }
+    if (idx->slots[s].e.long_holds == 0) {
+        must_unlock(&idx->lock);
+        return STM_EINVAL;
+    }
+    idx->slots[s].e.long_holds--;
+    must_unlock(&idx->lock);
+    return STM_OK;
+}
+
+stm_status stm_snapshot_claim(stm_snapshot_index *idx,
+                              const uint64_t *ids, size_t n) {
+    if (!idx || (n > 0 && !ids)) return STM_EINVAL;
+    must_lock(&idx->lock);
+    for (size_t i = 0; i < n; i++) {
+        size_t s = find_slot_locked(idx, ids[i]);
+        if (s == (size_t)-1 || !idx->slots[s].present) {
+            must_unlock(&idx->lock);
+            return STM_ENOENT;
+        }
+        if (idx->slots[s].claimed || idx->slots[s].e.hold_count > 0 ||
+            idx->slots[s].e.long_holds > 0) {
+            must_unlock(&idx->lock);
+            return STM_EBUSY;
+        }
+    }
+    for (size_t i = 0; i < n; i++)
+        idx->slots[find_slot_locked(idx, ids[i])].claimed = true;
+    must_unlock(&idx->lock);
+    return STM_OK;
+}
+
+void stm_snapshot_unclaim(stm_snapshot_index *idx,
+                          const uint64_t *ids, size_t n) {
+    if (!idx || !ids) return;
+    must_lock(&idx->lock);
+    for (size_t i = 0; i < n; i++) {
+        size_t s = find_slot_locked(idx, ids[i]);
+        if (s != (size_t)-1 && idx->slots[s].present)
+            idx->slots[s].claimed = false;
+    }
+    must_unlock(&idx->lock);
 }
 
 /* TLY-A5: toggle STM_SNAP_FLAG_ROLLBACK_COMPROMISED. Shared body for

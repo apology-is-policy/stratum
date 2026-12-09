@@ -2015,7 +2015,9 @@ stm_status stm_fs_create_snapshot(stm_fs *fs, uint64_t dataset_id,
  *                  R106 P3-1 fix — docstring previously misclassified
  *                  this case as STM_EINVAL)
  *   STM_ENOENT  — snapshot_id unknown / already-deleted
- *   STM_EBUSY   — hold_count > 0 OR clone-check cb reports a clone
+ *   STM_EBUSY   — hold_count > 0, a long hold (a send's init reading
+ *                 the snapshot's tree; stm_snapshot_long_hold) OR
+ *                 clone-check cb reports a clone
  *
  * Refusals from FS_GUARD_WRITE:
  *   STM_EWEDGED — fs is wedged
@@ -2313,8 +2315,11 @@ stm_status stm_fs_reconcile_status(stm_fs *fs);
  * commit, or a count that cannot be set, wedges: crash-equivalent, and a
  * remount can ask again.
  *
- * A newer snapshot that is held, or that a clone depends on, refuses STM_EBUSY
- * before anything is drained. One whose delete refused only after the swap
+ * A newer snapshot that is held (a long hold too: a send's init reading its
+ * tree), or that a clone depends on, refuses STM_EBUSY before anything is
+ * drained; from that check until their delete the newer snapshots are claimed
+ * (stm_snapshot_claim), so no hold can land on one and a send's init finds it
+ * gone. One whose delete refused only after the swap
  * (none can today: those are the only refusals) answers STM_EBUSY wedged,
  * crash-equivalent: a remount finds the dataset and its snapshots as the
  * first commit left them.

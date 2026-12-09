@@ -1221,7 +1221,9 @@ stm_status stm_extent_ds_has_cold(const stm_extent_index *idx,
 /*
  * stm_extent_iter_ds over a captured tree: what a snapshot's view holds,
  * however the live tree has moved on since. The triple is opened on a
- * throwaway engine.
+ * throwaway engine, and no index lock is held across the walk or the
+ * callbacks: the caller keeps the snapshot from its delete for the call
+ * (stm_snapshot_long_hold), as its delete is what frees the tree's nodes.
  */
 STM_MUST_USE
 stm_status stm_extent_iter_ds_at(stm_extent_index *idx, uint64_t dataset_id,
