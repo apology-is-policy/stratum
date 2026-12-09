@@ -39,14 +39,19 @@
 
 #include <sys/stat.h>
 
+#include <stratum/btree_engine.h>
 #include <stratum/cas.h>
+#include <stratum/dataset.h>
 #include <stratum/dirent.h>
 #include <stratum/dirent_testing.h>
+#include <stratum/ebr.h>
 #include <stratum/extent.h>
 #include <stratum/extent_testing.h>
 #include <stratum/fs.h>
 #include <stratum/fs_testing.h>
 #include <stratum/inode.h>
+#include <stratum/inode_testing.h>
+#include <stratum/metakey.h>
 #include <stratum/snapshot.h>
 #include <stratum/sync.h>
 #include <stratum/types.h>
@@ -5284,6 +5289,145 @@ STM_TEST(fs_p7c_handle_never_existed_is_enoent) {
 
     uint64_t resolved = 0;
     STM_ASSERT_ERR(stm_fs_open_by_handle(fs, &h, &resolved), STM_ENOENT);
+
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path); unlink(g_key_path);
+}
+
+/* A file deleted before a mount is still "was here, gone": the first
+ * open_by_handle of a dataset no op has touched since the mount seeds
+ * its allocator state rather than reading "never issued". */
+STM_TEST(fs_p7c_handle_stale_after_unlink_and_remount_is_estale) {
+    make_tmp("p7c_handle_stale_remount");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+
+    uint64_t root = 0;
+    p2b_alloc_root_dir(fs, &root);
+    uint64_t f = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"f", 1,
+                                          0644u, 0, 0, &f));
+    stm_fs_file_handle h = {0};
+    STM_ASSERT_OK(stm_fs_name_to_handle(fs, 1, root,
+                                              (const uint8_t *)"f", 1, &h));
+    STM_ASSERT_OK(stm_fs_unlink(fs, 1, root, (const uint8_t *)"f", 1));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    uint64_t resolved = 0;
+    STM_ASSERT_ERR(stm_fs_open_by_handle(fs, &h, &resolved), STM_ESTALE);
+    STM_ASSERT_EQ(resolved, 0u);
+    /* One past the highest ino ever issued is still "never existed". */
+    stm_fs_file_handle past = h;
+    past.h_ino = stm_store_le64(f + 1u);
+    STM_ASSERT_ERR(stm_fs_open_by_handle(fs, &past, &resolved), STM_ENOENT);
+
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path); unlink(g_key_path);
+}
+
+/* A handle names its dataset, and a client writes handles: one naming a
+ * dataset that does not exist answers ENOENT and leaves no allocator
+ * state behind, however many there are. */
+STM_TEST(fs_p7c_handle_of_a_missing_dataset_keeps_no_state) {
+    make_tmp("p7c_handle_missing_ds");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+
+    uint64_t root = 0;
+    p2b_alloc_root_dir(fs, &root);
+    uint64_t f = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"f", 1,
+                                          0644u, 0, 0, &f));
+    stm_fs_file_handle h = {0};
+    STM_ASSERT_OK(stm_fs_name_to_handle(fs, 1, root,
+                                              (const uint8_t *)"f", 1, &h));
+    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync_for_test(fs));
+    STM_ASSERT_TRUE(iidx != NULL);
+    if (!iidx) return;
+    size_t before = stm_inode_dsstate_count_for_test(iidx);
+    STM_ASSERT_TRUE(before >= 1u);
+    for (uint64_t ds = 1000u; ds < 1100u; ds++) {
+        stm_fs_file_handle bogus = h;
+        bogus.h_dataset_id = stm_store_le64(ds);
+        uint64_t resolved = 0;
+        STM_ASSERT_ERR(stm_fs_open_by_handle(fs, &bogus, &resolved), STM_ENOENT);
+    }
+    STM_ASSERT_EQ(stm_inode_dsstate_count_for_test(iidx), before);
+    uint64_t resolved = 0;
+    STM_ASSERT_OK(stm_fs_open_by_handle(fs, &h, &resolved));
+    STM_ASSERT_EQ(resolved, f);
+
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path); unlink(g_key_path);
+}
+
+/* A dataset holding a record that fails validation (FREED with a link)
+ * cannot say whether a missing ino was issued: open_by_handle answers
+ * the seed's ECORRUPT rather than "never issued", and keeps no allocator
+ * state for the dataset. */
+STM_TEST(fs_p7c_handle_in_a_dataset_with_a_corrupt_record_answers_ecorrupt) {
+    make_tmp("p7c_handle_corrupt_rec");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+
+    uint64_t root = 0;
+    p2b_alloc_root_dir(fs, &root);
+    uint64_t f = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"f", 1,
+                                          0644u, 0, 0, &f));
+    stm_fs_file_handle h = {0};
+    STM_ASSERT_OK(stm_fs_name_to_handle(fs, 1, root,
+                                              (const uint8_t *)"f", 1, &h));
+    STM_ASSERT_OK(stm_fs_unlink(fs, 1, root, (const uint8_t *)"f", 1));
+
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_dataset_index_get_engine(
+        stm_sync_dataset_index(stm_fs_sync_for_test(fs)), 1, &eng));
+    const uint64_t bad = 1000u;
+    le64 bad_le = stm_store_le64(bad);
+    uint8_t key[16];
+    size_t kl = 0;
+    STM_ASSERT_OK(stm_metakey_compose(STM_METAKEY_KIND_INODE,
+                                         (const uint8_t *)&bad_le, 8,
+                                         key, sizeof key, &kl));
+    struct stm_inode_value v;
+    memset(&v, 0, sizeof v);
+    v.si_ino = stm_store_le64(bad);
+    v.si_dataset_id = stm_store_le64(1u);
+    v.si_mode = stm_store_le32(0100644u);
+    v.si_nlink = stm_store_le32(1u);
+    v.si_flags = stm_store_le32(STM_INO_FLAG_FREED);
+    v.si_data_kind = STM_DATA_INLINE;
+    stm_ebr_thread *ebr = stm_ebr_thread_current();
+    stm_ebr_enter(ebr);
+    stm_status is = stm_btree_engine_insert_concurrent(eng, ebr, key, kl,
+                                                        &v, sizeof v);
+    stm_ebr_exit(ebr);
+    STM_ASSERT_OK(is);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    STM_ASSERT_TRUE(!stm_sync_dataset_damaged(stm_fs_sync_for_test(fs), 1));
+    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync_for_test(fs));
+    STM_ASSERT_TRUE(iidx != NULL);
+    if (!iidx) return;
+    size_t before = stm_inode_dsstate_count_for_test(iidx);
+    uint64_t resolved = 0;
+    STM_ASSERT_ERR(stm_fs_open_by_handle(fs, &h, &resolved), STM_ECORRUPT);
+    STM_ASSERT_EQ(resolved, 0u);
+    STM_ASSERT_EQ(stm_inode_dsstate_count_for_test(iidx), before);
 
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path); unlink(g_key_path);

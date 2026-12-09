@@ -10142,8 +10142,8 @@ stm_status stm_fs_open_by_handle(stm_fs *fs,
         }
         stm_status ns = stm_inode_next_ino(iidx, ds, &next_ino);
         stm_rwlock_unlock(&fs->global);
-        if (ns == STM_OK && ino < next_ino) return STM_ESTALE;
-        return STM_ENOENT;
+        if (ns != STM_OK) return ns;
+        return ino < next_ino ? STM_ESTALE : STM_ENOENT;
     }
     if (ls != STM_OK) return ls;
 

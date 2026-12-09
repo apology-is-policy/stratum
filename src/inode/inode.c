@@ -816,6 +816,13 @@ void stm_inode_set_freed_reserve_for_test(stm_inode_index *idx,
     must_unlock(idx_lock(idx));
 }
 
+size_t stm_inode_dsstate_count_for_test(stm_inode_index *idx) {
+    must_lock(idx_lock(idx));
+    size_t n = idx->n_datasets;
+    must_unlock(idx_lock(idx));
+    return n;
+}
+
 stm_status stm_inode_set_next_ino_for_test(stm_inode_index *idx,
                                            uint64_t dataset_id,
                                            uint64_t next_ino) {
@@ -1735,22 +1742,32 @@ stm_status stm_inode_next_ino(const stm_inode_index *idx,
     stm_inode_index *midx = (stm_inode_index *)idx;
     must_lock(idx_lock(midx));
 
-    /* Lazy seed: if the dataset has a dsstate slot but it's unseeded,
-     * seed it now so the returned value reflects the durable max(ino).
-     * If no dsstate slot exists at all, return 0 (matches pre-cutover
-     * semantics for never-touched datasets). */
+    /* Lazy seed, so the answer reflects the durable max(ino). A dataset
+     * no op has touched since the mount gets its slot here: without one
+     * the answer was 0, and a handle of a file deleted before the mount
+     * read as never issued. The id comes from a client's handle, so a
+     * slot whose seed fails is removed again. */
     stm_inode_dsstate *s = find_dsstate(midx, dataset_id);
-    if (s && !s->seeded && midx->ds_idx != NULL) {
-        /* Best-effort seed; a missing dataset surfaces as STM_ENOENT
-         * here and we pass through it to the caller. */
+    if (!s && midx->ds_idx != NULL) {
+        s = get_or_create_dsstate(midx, dataset_id);
+        if (!s) {
+            must_unlock(idx_lock(midx));
+            return STM_ENOMEM;
+        }
+        stm_status ss = in_seed_dsstate_locked(midx, s);
+        if (ss != STM_OK) {
+            /* get_or_create appended it, and the lock was held since. */
+            midx->n_datasets--;
+            must_unlock(idx_lock(midx));
+            return ss;
+        }
+    } else if (s && !s->seeded && midx->ds_idx != NULL) {
+        /* A slot whose dataset the seed cannot find (STM_ENOENT) answers
+         * its in-RAM high-water mark, unseeded. */
         stm_status ss = in_seed_dsstate_locked(midx, s);
         if (ss != STM_OK && ss != STM_ENOENT) {
             must_unlock(idx_lock(midx));
             return ss;
-        }
-        if (ss == STM_ENOENT) {
-            /* Dataset not present — return the in-RAM water mark; the
-             * caller can interpret 0 as "never touched". */
         }
     }
     s = find_dsstate(midx, dataset_id);

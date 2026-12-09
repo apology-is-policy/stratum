@@ -796,17 +796,25 @@ stm_status stm_inode_count_for_ds(const stm_inode_index *idx,
  * is available for reuse). FREED inos are reused with a bumped gen
  * before next_ino is touched.
  *
- * Returns 0 in `*out_next` if no inode has ever been allocated in
- * the dataset.
- *
- * An unseeded dataset is seeded first, with a scan of its live engine
- * borrowed from the dataset index: the caller holds fs->global (SH is
- * enough), which keeps a rollback or destroy from retiring that engine
- * under the scan.
+ * With no dataset index attached, a dataset no op has touched answers
+ * 0. Otherwise an unseeded dataset is seeded first, with a scan of its
+ * live engine borrowed from the dataset index: the caller holds
+ * fs->global (SH is enough), which keeps a rollback or destroy from
+ * retiring that engine under the scan. The answer is then past every
+ * ino the dataset's records hold and every ino this mount issued in
+ * it. A dataset that holds allocator state but that the seed cannot
+ * find (STM_ENOENT) answers that state's high-water mark.
  *
  * Refusals:
  *   - NULL idx OR NULL out_next (STM_EINVAL).
  *   - dataset_id == 0 (STM_EINVAL).
+ *   - a seed that fails, except with STM_ENOENT for a dataset that
+ *     holds allocator state: the seed's status (STM_ECORRUPT for a
+ *     record that fails validation, STM_EBUSY, STM_ENOMEM, a backend
+ *     error).
+ *   - a dataset no op has touched since the mount, whose seed fails:
+ *     the seed's status (STM_ENOENT for a dataset that does not
+ *     exist), and no state is kept for it.
  */
 STM_MUST_USE
 stm_status stm_inode_next_ino(const stm_inode_index *idx,

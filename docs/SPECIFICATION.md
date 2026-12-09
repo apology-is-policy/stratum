@@ -522,7 +522,7 @@ and nothing reports it.
 safety rule is modelled in `specs/dead_tree.tla` on that branch, and it has been through four audit rounds, the last of which found serious accounting faults. It lands with the move of
 the trees to the engine (section 16).
 
-**Rollback** destroys newer snapshots. **Holds** block deletion. A file handle does not survive a rollback and remount.
+**Rollback** destroys newer snapshots. **Holds** block deletion. A file handle does not survive a rollback and remount, nor a crash before the commit that made its file durable.
 
 **Clones** (Library) share an origin snapshot's frozen tree. Depth 1 only: a clone cannot be snapshotted. Promote always returns `STM_ENOTSUPPORTED`. A clone is destroyed
 like any dataset (`stm_fs_destroy_dataset`, `/ctl` `destroy`), which releases its origin snapshot's hold.

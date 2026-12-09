@@ -1142,6 +1142,12 @@ STM_STATIC_ASSERT(sizeof(stm_fs_file_handle) == STM_FS_HANDLE_BYTES,
  * caller that keeps handles past a remount must drop them across a
  * rollback.
  *
+ * **Nor does it survive a crash before the commit that made its file
+ * durable.** The inos and gens issued since the last commit are lost
+ * with it, so after the remount a handle for a file created since then
+ * answers ENOENT until the ino is issued again, and then opens the new
+ * file.
+ *
  * Refusals:
  *   - NULL fs OR NULL name OR NULL out_handle (STM_EINVAL).
  *   - dataset_id == 0 OR parent_ino == 0 (STM_EINVAL).
@@ -1170,12 +1176,15 @@ stm_status stm_fs_name_to_handle(stm_fs *fs, uint64_t dataset_id,
  * Linux ESTALE-equivalent error semantics (R83 P2-2):
  *   - STM_ESTALE: pool_uuid mismatch (cross-pool handle); inode is
  *     FREED (gone but not reused); inode reused with bumped gen
- *     (same ino, different file). All three resolve to "the file
- *     the handle described no longer exists at this identity" —
- *     caller cache-invalidate-and-retry.
- *   - STM_ENOENT: handle's (ds, ino) never resolved to a real inode
- *     in this pool (e.g., forged-with-bad-tuple, or dataset doesn't
- *     exist). Caller gives up.
+ *     (same ino, different file); no record, and the ino is below the
+ *     dataset's allocator high-water mark (an unlink can delete the
+ *     record). All resolve to "the file the handle described no
+ *     longer exists at this identity" — caller cache-invalidate-and-
+ *     retry.
+ *   - STM_ENOENT: handle's (ds, ino) was never issued in this pool
+ *     (no record, and the ino is at or past the high-water mark; e.g.,
+ *     forged-with-bad-tuple, or dataset doesn't exist). Caller gives
+ *     up.
  *
  * Refusals:
  *   - NULL fs OR NULL handle OR NULL out_ino (STM_EINVAL).
@@ -1192,7 +1201,10 @@ stm_status stm_fs_name_to_handle(stm_fs *fs, uint64_t dataset_id,
  *     handle was issued by a different pool; "stale" semantically
  *     because the handle no longer references a file the caller
  *     has access to in THIS pool).
- *   - inode not found in this dataset (STM_ENOENT — never existed).
+ *   - inode not found in this dataset: STM_ESTALE below the
+ *     high-water mark, STM_ENOENT at or past it (never issued).
+ *   - the high-water mark's seed fails (STM_ECORRUPT for a record that
+ *     fails validation, STM_EBUSY, STM_ENOMEM, a backend error).
  *   - inode found but FREED (STM_ESTALE — the file is gone).
  *   - inode found, ALLOCATED, but si_gen differs from handle's
  *     (STM_ESTALE — ino reused for a different file post-Free).

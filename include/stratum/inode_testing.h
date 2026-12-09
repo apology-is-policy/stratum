@@ -51,6 +51,9 @@ stm_status stm_inode_install_freed_for_test(stm_inode_index *idx,
 stm_status stm_inode_set_next_ino_for_test(stm_inode_index *idx,
                                            uint64_t dataset_id,
                                            uint64_t next_ino);
+
+/* How many datasets hold allocator state (a dsstate slot). */
+size_t stm_inode_dsstate_count_for_test(stm_inode_index *idx);
 #endif
 
 #ifdef __cplusplus
