@@ -2326,23 +2326,28 @@ STM_TEST(bootstrap_stats_read_beside_its_writer) {
         stm_bootstrap_commit_defer_finalize(a);
     }
     STM_ASSERT_OK(stm_bootstrap_commit(a, gen));   /* sweeps the last round */
-    uint64_t q = 0, first = 0, second = 0;
-    STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &first));
-    STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &second));
-    while (stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q) == STM_OK) {}
-    STM_ASSERT_OK(stm_bootstrap_free(a, first, TEST_NODE_BLOCKS, gen));
-    STM_ASSERT_OK(stm_bootstrap_free(a, second, TEST_NODE_BLOCKS, gen));
-    stm_bootstrap_commit_defer_begin(a, gen + 1);
-    STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q));
-    STM_ASSERT_OK(stm_bootstrap_commit(a, gen + 1));
-    STM_ASSERT_OK(stm_bootstrap_commit_defer_stage(a));
-    stm_bootstrap_commit_defer_finalize(a);
-    STM_ASSERT_OK(stm_bootstrap_reconcile_begin(a));
-    STM_ASSERT_OK(stm_bootstrap_reconcile_mark(a, q, TEST_NODE_BLOCKS));
-    STM_ASSERT_OK(stm_bootstrap_reconcile_mark(a, first == q ? second : first,
-                                               TEST_NODE_BLOCKS));
-    uint64_t freed = 0;
-    STM_ASSERT_OK(stm_bootstrap_reconcile_end(a, &freed));
+    /* A sanitizer sees a race only when the reader's access is in its shadow
+     * at the write, so each rare writer runs eight times. */
+    for (int round = 0; round < 8; round++, gen += 2) {
+        uint64_t q = 0, first = 0, second = 0;
+        STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &first));
+        STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &second));
+        while (stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q) == STM_OK) {}
+        STM_ASSERT_OK(stm_bootstrap_free(a, first, TEST_NODE_BLOCKS, gen));
+        STM_ASSERT_OK(stm_bootstrap_free(a, second, TEST_NODE_BLOCKS, gen));
+        stm_bootstrap_commit_defer_begin(a, gen + 1);
+        STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q));
+        STM_ASSERT_OK(stm_bootstrap_commit(a, gen + 1));
+        STM_ASSERT_OK(stm_bootstrap_commit_defer_stage(a));
+        stm_bootstrap_commit_defer_finalize(a);
+        STM_ASSERT_OK(stm_bootstrap_reconcile_begin(a));
+        STM_ASSERT_OK(stm_bootstrap_reconcile_mark(a, q, TEST_NODE_BLOCKS));
+        STM_ASSERT_OK(stm_bootstrap_reconcile_mark(a, first == q ? second : first,
+                                                   TEST_NODE_BLOCKS));
+        uint64_t freed = 0;
+        STM_ASSERT_OK(stm_bootstrap_reconcile_end(a, &freed));
+        STM_ASSERT_EQ(freed, TEST_EXPECTED_NODES - 2u);
+    }
     uint64_t after = atomic_load(&r.reads);
     atomic_store(&r.stop, true);
     pthread_join(t, NULL);
@@ -2351,10 +2356,9 @@ STM_TEST(bootstrap_stats_read_beside_its_writer) {
     STM_ASSERT_EQ(atomic_load(&r.bad), 0);
     stm_bootstrap_stats st;
     STM_ASSERT_OK(stm_bootstrap_stats_get(a, &st));
-    STM_ASSERT_EQ(st.bitmap_gen, 32u);
-    STM_ASSERT_EQ(st.early_reclaimed_nodes, 2u);
-    STM_ASSERT_EQ(freed, TEST_EXPECTED_NODES - 2u);
-    STM_ASSERT_EQ(st.restored_nodes, 1u);
+    STM_ASSERT_EQ(st.bitmap_gen, 39u);
+    STM_ASSERT_EQ(st.early_reclaimed_nodes, 16u);
+    STM_ASSERT_EQ(st.restored_nodes, 8u);
     expect_count_of(a, TEST_EXPECTED_NODES, 2);
     stm_bootstrap_close(a);
     stm_bdev_close(d);
