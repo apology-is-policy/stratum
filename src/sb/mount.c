@@ -423,8 +423,10 @@ static sb_slot_state sb_successor(stm_bdev *d,
  * which is older (sync.c). The writers of the one version the decode
  * accepts stamp it so: a writer that changes the stamp, or a version
  * range that admits another writer, changes this proof. v36 adds the
- * identity record beside the ring and changes no uberblock writer. */
-_Static_assert(STM_UB_VERSION == 36u && STM_UB_VERSION_MIN_COMPAT == 36u,
+ * identity record beside the ring and changes no uberblock writer; v37
+ * changes none either, so the range [36, 37] admits only writers that
+ * stamp so: v36 builds and this one. */
+_Static_assert(STM_UB_VERSION == 37u && STM_UB_VERSION_MIN_COMPAT == 36u,
                "re-check that only a final has ub_repair_log_root_gen == ub_gen");
 
 /* The scan's pick among differing copies of one generation (the first

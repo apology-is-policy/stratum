@@ -2003,8 +2003,8 @@ STM_TEST(inode_unretired_freed_records_are_all_reused) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Votes 189, 190 ((bw) rounds 2-3): 9P's qid.path carries 32 bits of  */
-/* the ino. No ino above STM_INODE_INO_MAX is issued, and a FREED       */
+/* Votes 189, 190, 191: 9P's qid.path carries 48 bits of the ino. No   */
+/* ino above STM_INODE_INO_MAX is issued, and a FREED                   */
 /* reserve sized from the live inodes keeps numbers for reuse.          */
 /* ------------------------------------------------------------------ */
 
@@ -2036,7 +2036,7 @@ STM_TEST(inode_retire_keeps_retiring_near_the_ino_bound) {
  * FREED record or answers STM_ENOSPC, and the refusal changes nothing. */
 STM_TEST(inode_no_fresh_ino_past_the_qid_path_range) {
     stm_inode_index *idx = inode_test_idx();
-    STM_ASSERT_EQ(STM_INODE_INO_MAX, (uint64_t)UINT32_MAX);
+    STM_ASSERT_EQ(STM_INODE_INO_MAX, UINT64_C(0xFFFFFFFFFFFF));
     uint64_t a = bwi_alloc(idx);
     STM_ASSERT_OK(stm_inode_set_next_ino_for_test(idx, 1, STM_INODE_INO_MAX));
     uint64_t top = bwi_alloc(idx);

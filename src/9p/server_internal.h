@@ -49,6 +49,12 @@ void stm_9p_server_set_restat_hook(
 void stm_9p_server_set_xattrwalk_hook(
     void (*xattrwalk)(uint64_t ds, uint64_t ino, void *arg), void *arg);
 
+/* Give each connection only `n` qid slots for datasets with ids >=
+ * STM_9P_QID_DS_FIXED (0 restores STM_9P_QID_SLOTS), so a test reaches
+ * the ENFILE refusal without creating 16,384 datasets. Process-global,
+ * read at each attach; set before traffic. */
+void stm_9p_server_set_qid_slots_for_test(uint32_t n);
+
 #ifdef __cplusplus
 }
 #endif

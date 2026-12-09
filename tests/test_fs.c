@@ -32,6 +32,7 @@
 #include <stratum/fs_testing.h>
 #include <stratum/hash.h>
 #include <stratum/inode.h>
+#include <stratum/inode_testing.h>
 #include <stratum/keyfile.h>
 #include <stratum/repair_log.h>
 #include <stratum/scrub.h>
@@ -10261,6 +10262,58 @@ STM_TEST(snaps_readdir_next_cursor_resume) {
         }
     }
 
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+}
+
+/* A frozen ino of 2^32 or more has no synthetic number: a view's listing
+ * returns the entries before it with the cursor on it, and the next call
+ * answers STM_EOVERFLOW; the entry is never left out of a listing. */
+STM_TEST(snaps_readdir_stops_at_a_wide_frozen_ino) {
+    make_tmp("snaps_wide_frozen");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    uint64_t r = 0, a = 0, w = 0;
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1, 0755u, 0, 0, &r));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, 1, (const uint8_t *)"a", 1,
+                                     0644u, 0, 0, &a));
+    STM_ASSERT_OK(stm_inode_set_next_ino_for_test(
+        stm_sync_inode_index(stm_fs_sync(fs)), 1, (UINT64_C(1) << 32) + 5u));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, 1, (const uint8_t *)"w", 1,
+                                     0644u, 0, 0, &w));
+    STM_ASSERT_EQ(w, (UINT64_C(1) << 32) + 5u);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t snap = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+    uint64_t view = tfs_synth_encode(snap, 1u);
+
+    /* A listing runs in FNV-1a order of names: "a" comes before "w". */
+    STM_ASSERT(stm_dirent_fnv1a64_for_test((const uint8_t *)"a", 1) <
+               stm_dirent_fnv1a64_for_test((const uint8_t *)"w", 1));
+    stm_fs_dirent_entry out[8];
+    uint64_t cursor = 0;
+    size_t got = 0, total = 0;
+    bool seen_a = false;
+    stm_status rc = STM_OK;
+    for (int i = 0; i < 8; i++) {
+        rc = stm_fs_readdir(fs, 1, view, view, STM_FS_READDIR_FLAG_NO_DOTS,
+                            &cursor, out, 8, &got);
+        if (rc != STM_OK || got == 0) break;
+        for (size_t k = 0; k < got; k++) {
+            STM_ASSERT_FALSE(out[k].name_len == 1 && out[k].name[0] == 'w');
+            if (out[k].name_len == 1 && out[k].name[0] == 'a') seen_a = true;
+            total++;
+        }
+    }
+    STM_ASSERT_ERR(rc, STM_EOVERFLOW);
+    STM_ASSERT_EQ(total, (size_t)1);
+    STM_ASSERT_TRUE(seen_a);
+    rc = stm_fs_readdir(fs, 1, view, view, STM_FS_READDIR_FLAG_NO_DOTS,
+                        &cursor, out, 8, &got);
+    STM_ASSERT_ERR(rc, STM_EOVERFLOW);      /* the cursor stayed on w */
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);
 }

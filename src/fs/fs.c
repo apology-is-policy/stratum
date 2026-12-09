@@ -1634,10 +1634,10 @@ static stm_ebr_thread *fs_ebr_thread_current(void)
 /*     This is a SNAP_VIEW inode in snap_id's frozen tree.                   */
 /*                                                                            */
 /* Saturation: snap_id ≥ 2^31 OR frozen_ino ≥ 2^32 cannot be projected;     */
-/* synthesis returns STM_EOVERFLOW. At practical scales (millions of snaps   */
-/* + billions of inodes per dataset) these caps are unreachable; the gates  */
-/* exist so a hypothetical pathological pool surfaces an error rather than  */
-/* silently corrupting the encoding.                                         */
+/* synthesis returns STM_EOVERFLOW, and lookup and readdir answer it at     */
+/* that entry. A frozen ino past 2^32 is reachable: a dataset issues inode  */
+/* numbers up to STM_INODE_INO_MAX (2^48 - 1), and its newer files cannot   */
+/* be reached through .snaps (an error, never an alias or a gap).           */
 /*                                                                            */
 /* Resolution: the fs.c layer recognizes synth inos at the top of each      */
 /* public op, routes reads through throwaway-engine helpers against the     */
@@ -1647,17 +1647,17 @@ static stm_ebr_thread *fs_ebr_thread_current(void)
 /* impl-5b. See docs/phase-9.7-design.md §8.                                 */
 /* ========================================================================= */
 
-#define FS_SYNTH_TAG          (1ULL << 63)
-#define FS_SYNTH_INO_BITS     32u
-#define FS_SYNTH_SNAP_BITS    31u
-#define FS_SYNTH_INO_MASK     ((1ULL << FS_SYNTH_INO_BITS) - 1u)
-#define FS_SYNTH_SNAP_MASK    ((1ULL << FS_SYNTH_SNAP_BITS) - 1u)
-#define FS_SYNTH_SNAP_SHIFT   FS_SYNTH_INO_BITS
+/* The layout is public (fs.h STM_FS_SYNTH_*): the 9P server gives
+ * snapshot views a qid space of their own from it. */
+#define FS_SYNTH_TAG          STM_FS_SYNTH_TAG
+#define FS_SYNTH_INO_MASK     STM_FS_SYNTH_INO_MASK
+#define FS_SYNTH_SNAP_MASK    STM_FS_SYNTH_SNAP_MASK
+#define FS_SYNTH_SNAP_SHIFT   STM_FS_SYNTH_SNAP_SHIFT
 
 /* The SNAPS_PARENT sentinel — synth tag + snap_id=0 + frozen_ino=0.
  * Lookup at (dataset_root_ino, ".snaps") returns this; readdir on it
  * enumerates the dataset's PRESENT snaps. */
-#define FS_SNAPS_PARENT_INO   FS_SYNTH_TAG
+#define FS_SNAPS_PARENT_INO   STM_FS_SNAPS_PARENT_INO
 
 /* The literal ".snaps" name we recognize at every dataset root. The
  * length is 6; longer / shorter names with the same prefix fall through
@@ -1898,11 +1898,10 @@ static bool fs_snaps_readdir_cb(const stm_snapshot_entry *e, void *ctx_) {
     uint64_t synth = 0;
     stm_status es = fs_synth_encode(e->snapshot_id, /*frozen_ino=*/1u, &synth);
     if (es != STM_OK) {
-        /* Saturation — snap_id >= 2^31. Skip this entry; the readdir
-         * surfaces successful entries + the cursor saturates on the
-         * highest emitted id. A future v1.x could expose an explicit
-         * "snap unavailable in .snaps namespace" error to callers. */
-        return true;
+        /* A snapshot id of 2^31 or more has no synthetic number: an
+         * error at this entry, as for a wide frozen ino. */
+        c->err = es;
+        return false;
     }
 
     stm_fs_dirent_entry *o = &c->out[c->out_n];
@@ -1917,6 +1916,8 @@ static bool fs_snaps_readdir_cb(const stm_snapshot_entry *e, void *ctx_) {
     return true;
 }
 
+/* One entry per call (max_entries 1), as fs_readdir's per-entry loop
+ * calls it: an error leaves *cursor and *out_returned as they were. */
 static stm_status fs_snaps_parent_readdir(stm_fs *fs,
                                              uint64_t dataset_id,
                                              uint64_t *cursor,
@@ -1924,6 +1925,7 @@ static stm_status fs_snaps_parent_readdir(stm_fs *fs,
                                              size_t max_entries,
                                              size_t *out_returned) {
     *out_returned = 0;
+    if (max_entries != 1u) return STM_EINVAL;
     stm_snapshot_index *sidx = stm_sync_snapshot_index(fs->sync);
     if (!sidx) return STM_EINVAL;
 
@@ -1954,10 +1956,12 @@ static stm_status fs_snaps_parent_readdir(stm_fs *fs,
     return STM_OK;
 }
 
-/* Readdir of a SNAP_VIEW dir: route the dirent_readdir to the frozen
- * tree, translate each child_ino → SNAP_VIEW(snap_id, child_frozen_ino).
- * The cursor + max_entries semantics carry verbatim from
- * stm_dirent_readdir_at_root. */
+/* Readdir of a SNAP_VIEW dir, one entry per call (max_entries 1): route
+ * the dirent_readdir to the frozen tree, translate the child_ino ->
+ * SNAP_VIEW(snap_id, child_frozen_ino). The cursor semantics are
+ * stm_dirent_readdir_at_root's, which advances *cursor past the entry
+ * before it is translated: on STM_EOVERFLOW the caller keeps the cursor
+ * it passed in (fs_readdir does). */
 static stm_status fs_snap_view_readdir(stm_fs *fs,
                                           uint64_t dataset_id,
                                           uint64_t synth_dir_ino,
@@ -1966,6 +1970,7 @@ static stm_status fs_snap_view_readdir(stm_fs *fs,
                                           size_t max_entries,
                                           size_t *out_returned) {
     *out_returned = 0;
+    if (max_entries != 1u) return STM_EINVAL;
     uint64_t snap_id     = fs_synth_snap_id(synth_dir_ino);
     uint64_t dir_frozen  = fs_synth_frozen_ino(synth_dir_ino);
     if (snap_id == 0u || dir_frozen == 0u) return STM_EINVAL;
@@ -2003,9 +2008,18 @@ static stm_status fs_snap_view_readdir(stm_fs *fs,
         uint64_t synth_child = 0;
         stm_status es = fs_synth_encode(snap_id, batch[k].child_ino,
                                             &synth_child);
+        if (es == STM_EOVERFLOW) {
+            /* A frozen ino of 2^32 or more has no synthetic number: the
+             * listing answers an error at this entry, never leaves it out
+             * (fs_readdir returns the entries before it first). */
+            free(batch);
+            return STM_EOVERFLOW;
+        }
         if (es != STM_OK) {
-            /* Saturation — frozen_ino >= 2^32. Skip this entry. */
-            continue;
+            /* at_root drops whiteouts and the decoder refuses a live
+             * record with ino 0, so only a corrupt record gets here. */
+            free(batch);
+            return STM_ECORRUPT;
         }
         stm_fs_dirent_entry *o = &out_entries[*out_returned];
         memset(o, 0, sizeof *o);
@@ -11151,22 +11165,28 @@ static stm_status fs_readdir(stm_fs *fs, uint64_t dataset_id,
                                                 out_entries + emitted,
                                                 1, &got1);
                 }
+                if (s == STM_EOVERFLOW && emitted > 0u) {
+                    /* An entry with no synthetic number ends this call
+                     * at it: the entries before it are returned, the
+                     * cursor stays on it, and the next call answers
+                     * STM_EOVERFLOW (as getdents gives what it has). */
+                    inner_cursor = pre;
+                    break;
+                }
                 if (s != STM_OK) {
                     stm_rwlock_unlock(&fs->global);
                     return s;
                 }
                 if (got1 == 0) {
-                    /* got1 == 0 with an ADVANCED cursor is a skipped
-                     * entry, not exhaustion: the snap-view translator
-                     * drops a record whose synth encoding saturates
-                     * (frozen_ino >= 2^32) AFTER the at_root layer
-                     * advanced the cursor past it. Step over it and
-                     * keep iterating -- the pre-batch code absorbed
-                     * such skips inside one batched inner call, and
-                     * terminating here would truncate the listing at
-                     * the skipped entry permanently (audit C-3 F1). */
-                    if (inner_cursor == pre) break;    /* exhausted */
-                    continue;                          /* skipped */
+                    /* Exhausted: neither helper moves the cursor
+                     * without returning an entry or an error. A moved
+                     * cursor would mean an entry skipped, a listing
+                     * with a gap (audit C-3 F1), so refuse it. */
+                    if (inner_cursor != pre) {
+                        stm_rwlock_unlock(&fs->global);
+                        return STM_ECORRUPT;
+                    }
+                    break;
                 }
                 out_entries[emitted].next_cursor =
                     (inner_cursor > UINT64_MAX - 2u)

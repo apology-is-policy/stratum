@@ -289,12 +289,11 @@ typedef struct stm_inode_handle stm_inode_handle;
  */
 stm_inode_index *stm_inode_index_create(void);
 
-/* The largest ino a create issues. 9P's qid.path is (dataset_id << 32) |
- * the low 32 bits of the ino (src/9p/server.c qid_path), so a larger ino
- * would share a qid.path with a live one. Retired numbers are never
- * issued again, so a dataset that has taken this many fresh numbers can
- * only reuse FREED records; widening qid.path is OPEN-BUGS (de). */
-#define STM_INODE_INO_MAX 0xFFFFFFFFull
+/* The largest ino a create issues: 9P's qid.path carries 48 bits of it
+ * (9p.h STM_9P_QID_INO_BITS), so a larger ino would have no qid.path.
+ * Retired numbers are never issued again, so a dataset that has taken
+ * this many fresh numbers can only reuse FREED records. */
+#define STM_INODE_INO_MAX 0xFFFFFFFFFFFFull
 
 /* FREED records a dataset keeps for reuse (vote 189): stm_inode_retire
  * deletes a record only while the dataset holds more FREED records than
@@ -322,8 +321,8 @@ void stm_inode_index_close(stm_inode_index *idx);
  * Ino `0` is reserved (caller-rejected at every public API). No ino above
  * STM_INODE_INO_MAX is issued, fresh or reused: once next_ino passes it,
  * alloc answers STM_ENOSPC unless a FREED record at or below it can be
- * reused, so 9P's qid.path, which carries the low 32 bits of the ino,
- * never aliases two inos of one dataset (votes 189, 190).
+ * reused, so 9P's qid.path, which carries 48 bits of the ino, never
+ * aliases two inos of one dataset (votes 189, 190, 191).
  *
  * Allocation policy: prefer reuse of FREED inos (with si_gen bumped
  * by 1 — models inode.tla's AllocReused action and preserves the

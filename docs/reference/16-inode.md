@@ -237,13 +237,15 @@ any number (`<stratum/inode_testing.h>`).
 ### Reserved ino values
 
 - `0` — caller-rejected at every public API. Reserved as "no inode".
-- Above `STM_INODE_INO_MAX` (2^32 - 1) — never issued (vote 189). 9P's
-  `qid.path` is `(dataset_id << 32) | (ino & 0xFFFFFFFF)` (`server.c`
-  `qid_path`, static-asserted against the constant), so a larger ino would
-  alias a live one. Once `next_ino` passes it a fresh alloc answers
-  `STM_ENOSPC`; FREED records at or below it are still reused (one above
-  it, which no Stratum writes, is skipped by the anchor and the scan).
-  Widening `qid.path` is OPEN-BUGS (de).
+- Above `STM_INODE_INO_MAX` (2^48 - 1) — never issued (votes 189, 191).
+  A v36 build stopped at 2^32 - 1, so a pool that may hold more is v37
+  (vote 193), which a v36 build refuses.
+  9P's `qid.path` carries 48 bits of the ino (`20-9p.md` "qid.path";
+  `server.c` static-asserts the constant against `STM_9P_QID_INO_BITS`),
+  so a larger ino would have no qid.path. Once `next_ino` passes it a
+  fresh alloc answers `STM_ENOSPC`; FREED records at or below it are still
+  reused (one above it, which no Stratum writes, is skipped by the anchor
+  and the scan).
 
 ### Hard-link surface
 

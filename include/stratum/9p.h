@@ -350,6 +350,7 @@ enum {
 #define STM_9P_ECODE_ENOTDIR         20u
 #define STM_9P_ECODE_EISDIR          21u
 #define STM_9P_ECODE_EINVAL          22u
+#define STM_9P_ECODE_ENFILE          23u
 #define STM_9P_ECODE_EFBIG           27u
 #define STM_9P_ECODE_ENOSPC          28u
 #define STM_9P_ECODE_EROFS           30u
@@ -363,6 +364,35 @@ enum {
 #define STM_9P_ECODE_EOVERFLOW       75u
 #define STM_9P_ECODE_ENOTSUP         95u
 #define STM_9P_ECODE_ESTALE         116u
+
+/* ────────────────────────────────────────────────────────────────────── */
+/* qid.path layout (votes 190, 191, 192). The top two bits say what the   */
+/* rest names:                                                            */
+/*   0x  a live file of a dataset whose id is below STM_9P_QID_DS_FIXED:  */
+/*       ds << 48 | ino. The same on every connection and after every     */
+/*       restart, as a Plan 9 file server's qid.path is.                  */
+/*   11  a live file of a dataset with a larger id: (STM_9P_QID_SLOT_BASE */
+/*       + slot) << 48 | ino. The slot is the connection's own number for */
+/*       that dataset, given first-come at attach and kept until the      */
+/*       connection ends; past STM_9P_QID_SLOTS an attach answers ENFILE. */
+/*   10  a file of a snapshot's frozen tree (a name under .snaps):        */
+/*       1 << 63 | snap_id << 32 | frozen ino, the same forever. A        */
+/*       snapshot id above STM_9P_QID_SNAP_ID_MAX answers EOVERFLOW.      */
+/* A dataset's .snaps directory is its dataset's ino 0, which no create   */
+/* issues. A whiteout entry in a listing has no inode; it carries         */
+/* STM_9P_QID_WHITEOUT, the snapshot quarter's id 0, which names no       */
+/* snapshot, so no file has it. Each part is exact: no ino above          */
+/* STM_INODE_INO_MAX is issued, and the fs makes no frozen ino wider than */
+/* 32 bits.                                                               */
+/* ────────────────────────────────────────────────────────────────────── */
+
+#define STM_9P_QID_INO_BITS     48u
+#define STM_9P_QID_DS_FIXED     0x8000u
+#define STM_9P_QID_SLOT_BASE    0xC000u
+#define STM_9P_QID_SLOTS        0x4000u
+#define STM_9P_QID_SNAP_TAG     (UINT64_C(1) << 63)
+#define STM_9P_QID_SNAP_ID_MAX  ((UINT64_C(1) << 30) - 1u)
+#define STM_9P_QID_WHITEOUT     STM_9P_QID_SNAP_TAG
 
 /* ────────────────────────────────────────────────────────────────────── */
 /* Server.                                                                */

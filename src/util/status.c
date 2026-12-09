@@ -46,6 +46,7 @@ const char *stm_strerror(stm_status s)
     case STM_EPERM:          return "operation not permitted";
     case STM_ESTALE:         return "stale file handle";
     case STM_ENOLCK:         return "no lock record available";
+    case STM_ENFILE:         return "per-connection table full";
     }
     return "unknown error";
 }

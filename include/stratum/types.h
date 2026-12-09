@@ -146,6 +146,11 @@ typedef enum {
      * which fcntl(F_SETLK) and F_UNLCK both answer when a record cannot
      * be allocated. */
     STM_ENOLCK          =  -37,
+
+    /* A per-connection table is full: the 9P server has no qid prefix
+     * slot left for another dataset on this connection. POSIX's ENFILE,
+     * which QEMU's 9P server answers when its own qid prefixes run out. */
+    STM_ENFILE          =  -23,
 } stm_status;
 
 const char *stm_strerror(stm_status s);

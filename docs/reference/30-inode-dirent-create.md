@@ -63,7 +63,7 @@ probe walk + the per-commit metadata flush, **not** file-data bandwidth (§30.6)
   held by an older pool).
 - **AllocFresh**: `ino = next_ino`, gen 0, bump `next_ino` (the high-water mark,
   lazily seeded past every stored record on first use — `in_seed_dsstate_locked`);
-  `STM_ENOSPC` once `next_ino` passes `STM_INODE_INO_MAX` (2^32 - 1, the
+  `STM_ENOSPC` once `next_ino` passes `STM_INODE_INO_MAX` (2^48 - 1, the
   most 9P's qid.path carries).
 
 **The fix (S-1/S-1b — the O(N²) → O(1) reuse-gate).** Before Area S, *every*

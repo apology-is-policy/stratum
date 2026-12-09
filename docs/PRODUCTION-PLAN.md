@@ -75,7 +75,7 @@ Host sanitizers and a Linux build were not run on that commit. What remains:
 | T0.16 | `fallocate` reserves no space, so a later write can answer ENOSPC | Read | Open |
 | T0.17 | Quota is a stored property that nothing enforces. `IMMUTABLE` and `APPEND` are defined and unused | Read | Open: enforce or remove |
 | T0.18 | `st_blocks` is synthetic, so `du` reports logical size | Read | Open; true figure needs T2.15 |
-| T0.19 | Silent 9P qid collision past 2^32 inodes | Read | Open |
+| T0.19 | Silent 9P qid collision past 2^32 inodes | Read | Closed: qid.path carries 48 bits of the inode, the dataset as a fixed prefix or a per-connection slot, and snapshot views in a space of their own (votes 190-192); the pool is v37, which builds that cut inode numbers to 32 bits refuse (vote 193) |
 | T0.20 | Device replace moves bytes without rewriting extent addresses (library only) | Read | Open |
 | T0.21 | `/events` drops past 8 MiB without saying so | Read | Open |
 | T0.27 | **`O_APPEND` was not atomic.** The 9P server read the size and then wrote there, so two appenders overwrote each other. The end of file is now read under the write's own exclusive pin | Written | **Fixed** `021c41a`; red owed |

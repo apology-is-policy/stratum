@@ -678,11 +678,11 @@ STM_TEST(xattr_op_without_attach_refused) {
 /* Compile-time invariants.                                            */
 /* ------------------------------------------------------------------ */
 
-STM_TEST(xattr_ub_version_is_v36) {
-    /* STM_UB_VERSION 35 -> 36: a device identity record in slot 63 of
-     * each label. The xattr layer's on-disk value format is unchanged
-     * since v26 but rides the latest version constant. */
-    STM_ASSERT_EQ((unsigned)STM_UB_VERSION, (unsigned)36u);
+STM_TEST(xattr_ub_version_is_v37) {
+    /* STM_UB_VERSION 36 -> 37: inode numbers up to 2^48 - 1. The xattr
+     * layer's on-disk value format is unchanged since v26 but rides the
+     * latest version constant. */
+    STM_ASSERT_EQ((unsigned)STM_UB_VERSION, (unsigned)37u);
 }
 
 /* ------------------------------------------------------------------ */

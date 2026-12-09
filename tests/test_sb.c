@@ -1721,8 +1721,8 @@ STM_TEST(sb_ub_is_older_needs_the_magic_an_earlier_version_and_its_csum) {
     STM_ASSERT(!stm_ub_is_older(buf, sizeof buf));
 }
 
-/* A pool an older build wrote (this build has no upgrade path): nothing
- * decodes, and the refusal names the first older uberblock, its version,
+/* A pool a build older than STM_UB_VERSION_MIN_COMPAT wrote (no upgrade
+ * path): nothing decodes, and the refusal names the first older uberblock, its version,
  * label and slot. Control, one variable away: the same uberblock with a
  * csum that fails is no build's, and the answer carries no version. */
 STM_TEST(sb_mount_scan_names_an_older_builds_pool) {

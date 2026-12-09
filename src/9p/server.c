@@ -80,6 +80,7 @@ _Static_assert(STM_9P_ECODE_ENODEV       == ENODEV,       "ENODEV drift");
 _Static_assert(STM_9P_ECODE_ENOTDIR      == ENOTDIR,      "ENOTDIR drift");
 _Static_assert(STM_9P_ECODE_EISDIR       == EISDIR,       "EISDIR drift");
 _Static_assert(STM_9P_ECODE_EINVAL       == EINVAL,       "EINVAL drift");
+_Static_assert(STM_9P_ECODE_ENFILE       == ENFILE,       "ENFILE drift");
 _Static_assert(STM_9P_ECODE_EFBIG        == EFBIG,        "EFBIG drift");
 _Static_assert(STM_9P_ECODE_ENOSPC       == ENOSPC,       "ENOSPC drift");
 _Static_assert(STM_9P_ECODE_EROFS        == EROFS,        "EROFS drift");
@@ -232,6 +233,13 @@ typedef struct p9_binding {
     uint8_t   mode;             /* STM_9P_BIND_REPLACE only at v2.0 */
 } p9_binding;
 
+/* A qid slot of this connection: dataset `ds` has the qid prefix
+ * STM_9P_QID_SLOT_BASE + slot (9p.h's qid.path layout). */
+struct p9_qslot {
+    uint64_t ds;
+    uint16_t slot;
+};
+
 struct stm_9p_server {
     pthread_mutex_t lock;
 
@@ -270,6 +278,15 @@ struct stm_9p_server {
      * client reuses fid numbers across reconnects. Generated at
      * server_create from a process-wide monotonic counter. */
     uint64_t      lock_owner_base;
+
+    /* qid slots of the datasets with ids >= STM_9P_QID_DS_FIXED this
+     * connection has attached, sorted by ds. A slot number is given in
+     * attach order and kept until the connection ends. qslot_lock is a
+     * leaf: the walk fast path encodes qids without s->lock. */
+    pthread_mutex_t  qslot_lock;
+    struct p9_qslot *qslots;
+    uint32_t         qslot_n;
+    uint32_t         qslot_cap;
 };
 
 /* ────────────────────────────────────────────────────────────────────── */
@@ -392,6 +409,7 @@ static uint32_t status_to_errno(stm_status s)
     case STM_EPERM:            return STM_9P_ECODE_EPERM;
     case STM_ESTALE:           return STM_9P_ECODE_ESTALE;
     case STM_ENOLCK:           return STM_9P_ECODE_ENOLCK;
+    case STM_ENFILE:           return STM_9P_ECODE_ENFILE;
     /* Stratum-specific codes fold into POSIX shapes. */
     case STM_ECORRUPT:         return STM_9P_ECODE_EIO;
     case STM_EBADTAG:          return STM_9P_ECODE_EIO;
@@ -410,22 +428,113 @@ static uint32_t status_to_errno(stm_status s)
 /* qid encoding.                                                           */
 /* ────────────────────────────────────────────────────────────────────── */
 
-/* qid.path = (dataset_id << 32) | (ino & 0xFFFFFFFF). Each (ds, ino)
- * pair has a unique 64-bit path while ino fits in 32 bits, and the
- * allocator never issues a larger one (votes 189, 190): past
- * STM_INODE_INO_MAX a create reuses a FREED record or answers
- * STM_ENOSPC. Widening this encoding, so a dataset's fresh numbers last,
- * is OPEN-BUGS (de). The (path, version) tuple is unique-across-time given inode.tla's
- * TupleUniqueAllTime contract. NOTE: qid.version on the wire is the
- * CONTENT-version si_cvers (see qid_version below), not si_gen; both are
- * monotonic-across-ino-reuse (inode.tla CversUniqueAllTime + the si_gen
- * reuse bump), so the (path, version) tuple stays unique-across-time
- * either way. si_gen remains the fid cached_gen staleness key.
+/* qid.path: 9p.h's layout (votes 190, 191, 192). The (path, version)
+ * tuple is unique-across-time given inode.tla's TupleUniqueAllTime
+ * contract. NOTE: qid.version on the wire is the CONTENT-version si_cvers
+ * (see qid_version below), not si_gen; both are monotonic-across-ino-reuse
+ * (inode.tla CversUniqueAllTime + the si_gen reuse bump), so the (path,
+ * version) tuple stays unique-across-time either way. si_gen remains the
+ * fid cached_gen staleness key.
  */
-STM_STATIC_ASSERT(STM_INODE_INO_MAX == 0xFFFFFFFFull,
-                  "qid_path carries 32 bits of ino");
-static inline uint64_t qid_path(uint64_t dataset_id, uint64_t ino) {
-    return (dataset_id << 32) | (ino & 0xFFFFFFFFu);
+STM_STATIC_ASSERT(STM_INODE_INO_MAX ==
+                  (UINT64_C(1) << STM_9P_QID_INO_BITS) - 1u,
+                  "qid.path carries 48 bits of ino");
+STM_STATIC_ASSERT(STM_9P_QID_DS_FIXED == 0x8000u &&
+                  STM_9P_QID_SLOT_BASE == 0xC000u &&
+                  STM_9P_QID_SLOT_BASE + STM_9P_QID_SLOTS == 0x10000u,
+                  "fixed prefixes fill top bit 0, slots fill top bits 11");
+STM_STATIC_ASSERT(STM_9P_QID_SNAP_TAG == STM_FS_SYNTH_TAG &&
+                  STM_FS_SYNTH_SNAP_SHIFT == 32u &&
+                  STM_FS_SYNTH_INO_MASK == 0xFFFFFFFFull &&
+                  STM_9P_QID_SNAP_ID_MAX <= STM_FS_SYNTH_SNAP_MASK &&
+                  (STM_9P_QID_SNAP_ID_MAX << STM_FS_SYNTH_SNAP_SHIFT) <
+                      (UINT64_C(1) << 62),
+                  "a snapshot view's ino is its own qid.path, top bits 10");
+
+/* Test-only: fewer slots per connection than STM_9P_QID_SLOTS (0 = all). */
+static _Atomic uint32_t g_qid_slots_test;
+
+/* The first of s->qslots whose ds is >= `ds`. Caller holds qslot_lock. */
+static uint32_t qslot_find_locked(const stm_9p_server *s, uint64_t ds)
+{
+    uint32_t lo = 0, hi = s->qslot_n;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        if (s->qslots[mid].ds < ds) lo = mid + 1u;
+        else                        hi = mid;
+    }
+    return lo;
+}
+
+/* Gives `ds` its qid prefix on this connection. Attach calls it for the
+ * dataset it roots its fid in, and that is the only way a dataset enters
+ * a connection: a walk, a binding and an xattr fid each take their dataset
+ * from a fid. STM_ENFILE when every slot is given. */
+static stm_status qid_enter(stm_9p_server *s, uint64_t ds)
+{
+    if (ds < STM_9P_QID_DS_FIXED) return STM_OK;
+    uint32_t cap = atomic_load_explicit(&g_qid_slots_test,
+                                        memory_order_relaxed);
+    if (cap == 0u || cap > STM_9P_QID_SLOTS) cap = STM_9P_QID_SLOTS;
+    stm_status rc = STM_OK;
+    must_lock(&s->qslot_lock);
+    uint32_t i = qslot_find_locked(s, ds);
+    if (i < s->qslot_n && s->qslots[i].ds == ds) goto out;
+    if (s->qslot_n >= cap) { rc = STM_ENFILE; goto out; }
+    if (s->qslot_n == s->qslot_cap) {
+        uint32_t nc = s->qslot_cap ? s->qslot_cap * 2u : 4u;
+        if (nc > STM_9P_QID_SLOTS) nc = STM_9P_QID_SLOTS;
+        struct p9_qslot *na = realloc(s->qslots, nc * sizeof *na);
+        if (!na) { rc = STM_ENOMEM; goto out; }
+        s->qslots    = na;
+        s->qslot_cap = nc;
+    }
+    memmove(&s->qslots[i + 1u], &s->qslots[i],
+            (size_t)(s->qslot_n - i) * sizeof s->qslots[0]);
+    s->qslots[i].ds   = ds;
+    s->qslots[i].slot = (uint16_t)s->qslot_n;
+    s->qslot_n++;
+out:
+    must_unlock(&s->qslot_lock);
+    return rc;
+}
+
+/* The qid.path of `ds`'s ino 0, i.e. its prefix << 48. STM_EIO for a
+ * dataset that never entered this connection, which no fid can name. */
+static stm_status qid_base(stm_9p_server *s, uint64_t ds, uint64_t *out)
+{
+    if (ds < STM_9P_QID_DS_FIXED) {
+        *out = ds << STM_9P_QID_INO_BITS;
+        return STM_OK;
+    }
+    must_lock(&s->qslot_lock);
+    uint32_t i = qslot_find_locked(s, ds);
+    bool found = i < s->qslot_n && s->qslots[i].ds == ds;
+    uint32_t slot = found ? s->qslots[i].slot : 0u;
+    must_unlock(&s->qslot_lock);
+    if (!found) return STM_EIO;
+    *out = (uint64_t)(STM_9P_QID_SLOT_BASE + slot) << STM_9P_QID_INO_BITS;
+    return STM_OK;
+}
+
+/* The qid.path of (ds, ino), a live file or a snapshot view. */
+static stm_status qid_path(stm_9p_server *s, uint64_t ds, uint64_t ino,
+                           uint64_t *out)
+{
+    if (ino == STM_FS_SNAPS_PARENT_INO) return qid_base(s, ds, out);
+    if (ino & STM_FS_SYNTH_TAG) {
+        uint64_t snap = (ino >> STM_FS_SYNTH_SNAP_SHIFT) &
+                        STM_FS_SYNTH_SNAP_MASK;
+        if (snap > STM_9P_QID_SNAP_ID_MAX) return STM_EOVERFLOW;
+        *out = ino;
+        return STM_OK;
+    }
+    if (ino > STM_INODE_INO_MAX) return STM_EOVERFLOW;
+    uint64_t base = 0;
+    stm_status rc = qid_base(s, ds, &base);
+    if (rc != STM_OK) return rc;
+    *out = base | ino;
+    return STM_OK;
 }
 
 /* qid.version = the inode's content-version (si_cvers), NOT si_gen. si_gen is
@@ -1322,6 +1431,15 @@ static stm_status h_attach(stm_9p_server *s,
         bound_qt    = qid_type_from_mode(stm_load_le32(root_iv.si_mode));
     }
 
+    uint64_t   bound_qpath = 0;
+    stm_status qrc = qid_enter(s, bound_dataset);
+    if (qrc == STM_OK)
+        qrc = qid_path(s, bound_dataset, bound_ino, &bound_qpath);
+    if (qrc != STM_OK) {
+        fid_release_locked(s, f);
+        return reply_rlerror_status(resp, resp_cap, resp_len, tag, qrc);
+    }
+
     f->dataset_id   = bound_dataset;
     f->ino          = bound_ino;
     f->cached_gen   = bound_gen;
@@ -1366,8 +1484,7 @@ static stm_status h_attach(stm_9p_server *s,
     uint8_t *wp = resp + 4;
     *wp++ = STM_9P_RATTACH;
     p9l_p16(wp, tag); wp += 2;
-    p9l_pqid(wp, f->qid_type, f->cached_cvers,
-              qid_path(f->dataset_id, f->ino));
+    p9l_pqid(wp, f->qid_type, f->cached_cvers, bound_qpath);
     wp += STM_9P_QID_SIZE;
     resp_finish(resp, resp_len, wp);
     return STM_OK;
@@ -1646,6 +1763,9 @@ static stm_status walk_components(stm_9p_server *s, bool consult_bindings,
             if (nwqid == 0) goto stale;
             break;
         }
+        uint64_t qpath = 0;
+        rc = qid_path(s, next_ds, next_ino, &qpath);
+        if (rc != STM_OK) goto failed;
 
         cur->ds    = next_ds;
         cur->ino   = next_ino;
@@ -1657,7 +1777,7 @@ static stm_status walk_components(stm_9p_server *s, bool consult_bindings,
         cur->path_len = new_path_len;
 
         p9l_pqid(qids + nwqid * STM_9P_QID_SIZE,
-                  cur->qt, cur->cvers, qid_path(cur->ds, cur->ino));
+                  cur->qt, cur->cvers, qpath);
         if (ivs_out)
             ivs_out[nwqid] = next_iv;
         nwqid++;
@@ -2189,9 +2309,13 @@ static stm_status h_getattr(stm_9p_server *s,
      * itself packs through pack_getattr_body (shared with Twalkgetattr;
      * iv.si_gen == gen here — verify_fresh_snapshot proved it). */
     uint64_t valid = request_mask & STM_9P_GETATTR_ALL;
+    uint64_t qpath = 0;
+    rc = qid_path(s, ds, ino, &qpath);
+    if (rc != STM_OK)
+        return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
     uint8_t  qid13[STM_9P_QID_SIZE];
     p9l_pqid(qid13, qid_type_from_mode(stm_load_le32(iv.si_mode)),
-              qid_version(&iv), qid_path(ds, ino));
+              qid_version(&iv), qpath);
 
     uint32_t need = STM_9P_HDR_SIZE + STM_9P_GETATTR_BODY_SIZE;
     if (resp_cap < need) { *resp_len = 0; return STM_EINVAL; }
@@ -2242,11 +2366,16 @@ static stm_status h_lopen(stm_9p_server *s,
     if (f->is_open)
         return reply_rlerror(resp, resp_cap, resp_len, tag, STM_9P_ECODE_EINVAL);
 
-    /* (a) snapshot + pin (CF-2b). */
+    /* (a) snapshot + pin (CF-2b). The qid is made first, so no reply
+     * after the open can fail on it. */
     uint64_t ds     = f->dataset_id;
     uint64_t ino    = f->ino;
     uint64_t gen    = f->cached_gen;
     uint64_t iounit = iounit_for_msize(s->msize);
+    uint64_t qpath  = 0;
+    stm_status qrc  = qid_path(s, ds, ino, &qpath);
+    if (qrc != STM_OK)
+        return reply_rlerror_status(resp, resp_cap, resp_len, tag, qrc);
     fid_pin_locked(f);
     phase_b_enter(s, STM_9P_TLOPEN, tag);
 
@@ -2351,7 +2480,7 @@ phase_c:
     uint8_t *wp = resp + 4;
     *wp++ = STM_9P_RLOPEN;
     p9l_p16(wp, tag); wp += 2;
-    p9l_pqid(wp, qid_type_from_mode(mode), reply_cvers, qid_path(ds, ino));
+    p9l_pqid(wp, qid_type_from_mode(mode), reply_cvers, qpath);
     wp += STM_9P_QID_SIZE;
     p9l_p32(wp, (uint32_t)iounit); wp += 4;
     resp_finish(resp, resp_len, wp);
@@ -2704,6 +2833,10 @@ static stm_status h_readdir(stm_9p_server *s,
                                           &cursor,
                                           batch, H_READDIR_BATCH, &got);
         if (rc != STM_OK) {
+            /* An entry with no qid (STM_EOVERFLOW) is an error AT that
+             * entry: a page already holding entries ends before it, and
+             * the client's next Treaddir, which starts there, gets it. */
+            if (rc == STM_EOVERFLOW && wp > data_start) break;
             ecode = status_to_errno(rc);
             goto phase_c;
         }
@@ -2753,8 +2886,19 @@ static stm_status h_readdir(stm_9p_server *s,
             uint8_t qt = STM_9P_QTFILE;
             if (batch[k].child_type == STM_DT_DIR)      qt = STM_9P_QTDIR;
             else if (batch[k].child_type == STM_DT_LNK) qt = STM_9P_QTSYMLINK;
-            p9l_pqid(wp, qt, (uint32_t)batch[k].child_gen,
-                      qid_path(ds, batch[k].child_ino));
+            uint64_t qpath = STM_9P_QID_WHITEOUT;
+            stm_status qrc = STM_OK;
+            if (batch[k].child_type != STM_DT_WHITEOUT)
+                qrc = qid_path(s, ds, batch[k].child_ino, &qpath);
+            if (qrc != STM_OK) {
+                if (qrc == STM_EOVERFLOW && wp > data_start) {
+                    room = false;
+                    break;
+                }
+                ecode = status_to_errno(qrc);
+                goto phase_c;
+            }
+            p9l_pqid(wp, qt, (uint32_t)batch[k].child_gen, qpath);
             wp += STM_9P_QID_SIZE;
             /* offset cookie — this entry's resume point is the next
              * Treaddir's starting point. */
@@ -2850,6 +2994,10 @@ static stm_status h_lcreate(stm_9p_server *s,
     uint64_t parent_ino = f->ino;
     uint64_t gen        = f->cached_gen;
     uint64_t iounit     = iounit_for_msize(s->msize);
+    uint64_t qbase      = 0;
+    stm_status qrc      = qid_base(s, ds, &qbase);
+    if (qrc != STM_OK)
+        return reply_rlerror_status(resp, resp_cap, resp_len, tag, qrc);
     char   parent_ns[STM_9P_NS_PATH_MAX + 1u];
     size_t parent_ns_len = 0;
     bool   have_ns = false;
@@ -2945,13 +3093,17 @@ phase_c:
     free(new_ns);                       /* NULL unless repurpose skipped */
     if (ecode)
         return reply_rlerror(resp, resp_cap, resp_len, tag, ecode);
+    /* A new file is live and issued no higher than STM_INODE_INO_MAX;
+     * a wider one would name another dataset's file. */
+    if (new_ino > STM_INODE_INO_MAX) abort();
+    uint64_t qpath = qbase | new_ino;
 
     uint32_t need = STM_9P_HDR_SIZE + STM_9P_QID_SIZE + 4u;
     if (resp_cap < need) { *resp_len = 0; return STM_EINVAL; }
     uint8_t *wp = resp + 4;
     *wp++ = STM_9P_RLCREATE;
     p9l_p16(wp, tag); wp += 2;
-    p9l_pqid(wp, new_qt, new_cvers, qid_path(ds, new_ino));
+    p9l_pqid(wp, new_qt, new_cvers, qpath);
     wp += STM_9P_QID_SIZE;
     p9l_p32(wp, (uint32_t)iounit); wp += 4;
     resp_finish(resp, resp_len, wp);
@@ -3002,6 +3154,10 @@ static stm_status h_mkdir(stm_9p_server *s,
     uint64_t ds  = f->dataset_id;
     uint64_t ino = f->ino;
     uint64_t gen = f->cached_gen;
+    uint64_t qbase = 0;
+    stm_status qrc = qid_base(s, ds, &qbase);
+    if (qrc != STM_OK)
+        return reply_rlerror_status(resp, resp_cap, resp_len, tag, qrc);
     fid_pin_locked(f);
     phase_b_enter(s, STM_9P_TMKDIR, tag);
 
@@ -3026,13 +3182,17 @@ static stm_status h_mkdir(stm_9p_server *s,
     fid_unpin_locked(s, f);
     if (ecode)
         return reply_rlerror(resp, resp_cap, resp_len, tag, ecode);
+    /* A new file is live and issued no higher than STM_INODE_INO_MAX;
+     * a wider one would name another dataset's file. */
+    if (new_ino > STM_INODE_INO_MAX) abort();
+    uint64_t qpath = qbase | new_ino;
 
     uint32_t need = STM_9P_HDR_SIZE + STM_9P_QID_SIZE;
     if (resp_cap < need) { *resp_len = 0; return STM_EINVAL; }
     uint8_t *wp = resp + 4;
     *wp++ = STM_9P_RMKDIR;
     p9l_p16(wp, tag); wp += 2;
-    p9l_pqid(wp, STM_9P_QTDIR, new_cvers, qid_path(ds, new_ino));
+    p9l_pqid(wp, STM_9P_QTDIR, new_cvers, qpath);
     wp += STM_9P_QID_SIZE;
     resp_finish(resp, resp_len, wp);
     return STM_OK;
@@ -3173,6 +3333,10 @@ static stm_status h_symlink(stm_9p_server *s,
     uint64_t ds  = f->dataset_id;
     uint64_t ino = f->ino;
     uint64_t gen = f->cached_gen;
+    uint64_t qbase = 0;
+    stm_status qrc = qid_base(s, ds, &qbase);
+    if (qrc != STM_OK)
+        return reply_rlerror_status(resp, resp_cap, resp_len, tag, qrc);
     fid_pin_locked(f);
     phase_b_enter(s, STM_9P_TSYMLINK, tag);
 
@@ -3197,13 +3361,17 @@ static stm_status h_symlink(stm_9p_server *s,
     fid_unpin_locked(s, f);
     if (ecode)
         return reply_rlerror(resp, resp_cap, resp_len, tag, ecode);
+    /* A new file is live and issued no higher than STM_INODE_INO_MAX;
+     * a wider one would name another dataset's file. */
+    if (new_ino > STM_INODE_INO_MAX) abort();
+    uint64_t qpath = qbase | new_ino;
 
     uint32_t need = STM_9P_HDR_SIZE + STM_9P_QID_SIZE;
     if (resp_cap < need) { *resp_len = 0; return STM_EINVAL; }
     uint8_t *wp = resp + 4;
     *wp++ = STM_9P_RSYMLINK;
     p9l_p16(wp, tag); wp += 2;
-    p9l_pqid(wp, STM_9P_QTSYMLINK, new_cvers, qid_path(ds, new_ino));
+    p9l_pqid(wp, STM_9P_QTSYMLINK, new_cvers, qpath);
     wp += STM_9P_QID_SIZE;
     resp_finish(resp, resp_len, wp);
     return STM_OK;
@@ -3650,11 +3818,11 @@ static stm_status h_statfs(stm_9p_server *s,
      * for clients that deduplicate by fsid. v2.1+ could use the pool
      * UUID. */
     uint64_t fsid = s->lock_owner_base;
-    /* files / ffree: the inode allocator is unbounded by ino space
-     * size up to UINT64_MAX. Reporting a huge files count + ffree
-     * tracks the spirit of "approximately unlimited" without ever
-     * misleading a `df -i` consumer. */
-    uint64_t files  = UINT64_C(1) << 56;
+    /* files / ffree: a dataset issues inode numbers up to
+     * STM_INODE_INO_MAX, so that is the most it can hold; "nearly all
+     * free" keeps `df -i` from inventing a figure the server does not
+     * count. */
+    uint64_t files  = STM_INODE_INO_MAX;
     uint64_t ffree  = files - 1u;       /* ~all free */
 
     /* hdr + type(4) + bsize(4) + blocks/bfree/bavail/files/ffree/fsid(8x6) + namelen(4) = 60 + hdr. */
@@ -4412,11 +4580,15 @@ static stm_status h_reflink(stm_9p_server *s,
     /* stm_fs_reflink enforces: src and dst are regular files; dst is
      * empty (size == 0 + no extents); same dataset (else STM_EXDEV);
      * etc. */
-    stm_status rc = stm_fs_reflink_if_gen(s->fs,
-                                          sf->dataset_id, sf->ino,
-                                          sf->cached_gen,
-                                          df->dataset_id, df->ino,
-                                          df->cached_gen);
+    uint64_t qpath = 0;
+    stm_status rc = qid_path(s, df->dataset_id, df->ino, &qpath);
+    if (rc != STM_OK)
+        return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
+    rc = stm_fs_reflink_if_gen(s->fs,
+                               sf->dataset_id, sf->ino,
+                               sf->cached_gen,
+                               df->dataset_id, df->ino,
+                               df->cached_gen);
     if (rc != STM_OK)
         return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
 
@@ -4435,8 +4607,7 @@ static stm_status h_reflink(stm_9p_server *s,
     uint8_t *wp = resp + 4;
     *wp++ = STM_9P_RREFLINK;
     p9l_p16(wp, tag); wp += 2;
-    p9l_pqid(wp, df->qid_type, df->cached_cvers,
-              qid_path(df->dataset_id, df->ino));
+    p9l_pqid(wp, df->qid_type, df->cached_cvers, qpath);
     wp += STM_9P_QID_SIZE;
     resp_finish(resp, resp_len, wp);
     return STM_OK;
@@ -4615,6 +4786,12 @@ stm_status stm_9p_server_create(stm_fs *fs,
         free(s);
         return STM_ENOMEM;
     }
+    if (pthread_mutex_init(&s->qslot_lock, NULL) != 0) {
+        pthread_cond_destroy(&s->fid_cv);
+        pthread_mutex_destroy(&s->lock);
+        free(s);
+        return STM_ENOMEM;
+    }
 
     s->fs           = fs;
     s->root_dataset = root_dataset;
@@ -4653,9 +4830,16 @@ void stm_9p_server_destroy(stm_9p_server *s)
     for (size_t i = 0; i < STM_9P_MAX_FIDS; i++)
         fid_release_locked(s, &s->fids[i]);
     ns_bindings_clear(s);
+    free(s->qslots);
+    pthread_mutex_destroy(&s->qslot_lock);
     pthread_cond_destroy(&s->fid_cv);
     pthread_mutex_destroy(&s->lock);
     free(s);
+}
+
+void stm_9p_server_set_qid_slots_for_test(uint32_t n)
+{
+    atomic_store_explicit(&g_qid_slots_test, n, memory_order_relaxed);
 }
 
 stm_status stm_9p_server_handle(stm_9p_server *s,

@@ -649,8 +649,9 @@ within bit 63 = 1:
              snap_id ≥ 1 ∧ frozen_ino ≥ 1 ⇒ SNAP_VIEW inode in snap's frozen tree
 
 saturation: snap_id ≥ 2^31 OR frozen_ino ≥ 2^32 → fs_synth_encode refuses
-            STM_EOVERFLOW (forward-noted; allocator pace makes this
-            unreachable at v1.0 scales).
+            STM_EOVERFLOW. Reachable since (de) raised the inode bound to
+            2^48 - 1: lookup and readdir answer EOVERFLOW at that entry
+            (reference 20-9p.md "qid.path").
 ```
 
 **Path resolution**:

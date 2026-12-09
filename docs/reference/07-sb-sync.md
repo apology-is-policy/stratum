@@ -103,7 +103,7 @@ slot while every record copy survives (they share each label).
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
 | 0 | 8 | `ub_magic` | `0x324d555441525453` (ASCII "STRATUM2"); every version keeps it here (ARCH section 5.4.1). |
-| 8 | 4 | `ub_version` | `STM_UB_VERSION = 35`; `STM_UB_VERSION_MIN_COMPAT = 35`: this build reads its own version only (pools of earlier versions are re-created). Every version keeps it here. |
+| 8 | 4 | `ub_version` | `STM_UB_VERSION = 37`; `STM_UB_VERSION_MIN_COMPAT = 36`: this build reads v36 and v37 and stamps a v36 pool v37 at its first commit, after which a v36 build refuses it (vote 193: v37 issues inode numbers past 2^32 - 1, which a v36 build would put in a qid.path cut to 32 bits); pools of earlier versions are re-created. Every version keeps it here. |
 | 12–20 | 12 | feature flags | `compat` / `ro_compat` / `incompat` (ARCH §5.2). |
 | 24 | 16 | `ub_pool_uuid` | Pool identity. |
 | 40 | 16 | `ub_device_uuid` | This device's identity. |
@@ -295,10 +295,10 @@ zeroes all four labels and v34 reads no earlier pool, so its labels hold
 v34 uberblocks only, and every earlier build answers STM_EBADVERSION
 (nothing decodes and a slot held another version).
 
-An uberblock below `STM_UB_VERSION_MIN_COMPAT` (34: this build reads its
-own version only; on-disk breaks are free until the format freezes,
-operator decision 2026-11-05, so an earlier pool is re-created) is
-skipped like a torn one. When nothing decodes and a copy held one, the
+An uberblock below `STM_UB_VERSION_MIN_COMPAT` (36: this build reads v36,
+which it upgrades at the first commit, and its own v37; on-disk breaks are
+free until the format freezes, operator decision 2026-11-05, so an earlier
+pool is re-created) is skipped like a torn one. When nothing decodes and a copy held one, the
 scan refuses STM_EBADVERSION naming the first (`stm_ub_is_older`: the
 magic, a version below MIN_COMPAT, a csum that verifies), and stratumd
 says the pool was written by an older build and must be re-created.

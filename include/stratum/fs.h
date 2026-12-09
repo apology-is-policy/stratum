@@ -1371,6 +1371,10 @@ typedef struct stm_fs_dirent_entry {
  *   - flags has bits other than STM_FS_READDIR_FLAG_NO_DOTS (STM_EINVAL).
  *   - dir_ino not present OR not a directory (STM_ENOENT / STM_ENOTDIR).
  *   - fs wedged (STM_EWEDGED). RO mounts allowed.
+ *   - an entry of a snapshot view or of .snaps with no synthetic number
+ *     (a frozen ino of 2^32 or more, a snapshot id of 2^31 or more):
+ *     the entries before it are returned with *cursor on it, and the
+ *     call that starts there answers STM_EOVERFLOW.
  */
 STM_MUST_USE
 stm_status stm_fs_readdir(stm_fs *fs, uint64_t dataset_id,
@@ -2972,6 +2976,19 @@ stm_status stm_fs_lock_test_if_gen(stm_fs *fs, uint64_t dataset_id,
                                    uint64_t off, uint64_t len,
                                    bool *out_would_grant,
                                    stm_lock_conflict *out_conflict);
+
+/*
+ * Snapshot views (docs/phase-9.7-design.md section 8). An ino with
+ * STM_FS_SYNTH_TAG set is synthetic: STM_FS_SNAPS_PARENT_INO is a
+ * dataset's .snaps directory, and any other names a file of a snapshot's
+ * frozen tree, STM_FS_SYNTH_TAG | snap_id << STM_FS_SYNTH_SNAP_SHIFT |
+ * frozen ino, both nonzero. Snapshot ids are pool-wide and never reissued.
+ */
+#define STM_FS_SYNTH_TAG         (UINT64_C(1) << 63)
+#define STM_FS_SYNTH_SNAP_SHIFT  32u
+#define STM_FS_SYNTH_SNAP_MASK   ((UINT64_C(1) << 31) - 1u)
+#define STM_FS_SYNTH_INO_MASK    ((UINT64_C(1) << 32) - 1u)
+#define STM_FS_SNAPS_PARENT_INO  STM_FS_SYNTH_TAG
 
 /*
  * The reads below take no lockless leg when given a gen: each reads under

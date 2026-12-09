@@ -444,11 +444,11 @@ STM_TEST(dirent_arg_validation) {
 /* test_fs.                                                            */
 /* ------------------------------------------------------------------ */
 
-STM_TEST(dirent_ub_version_is_v36) {
-    /* STM_UB_VERSION 35 -> 36: a device identity record in slot 63 of
-     * each label. The dirent layer's on-disk format is unchanged since
-     * v25 but rides the latest version constant. */
-    STM_ASSERT_EQ(STM_UB_VERSION, 36u);
+STM_TEST(dirent_ub_version_is_v37) {
+    /* STM_UB_VERSION 36 -> 37: inode numbers up to 2^48 - 1. The dirent
+     * layer's on-disk format is unchanged since v25 but rides the latest
+     * version constant. */
+    STM_ASSERT_EQ(STM_UB_VERSION, 37u);
 }
 
 /* R73 P2-1: stm_dirent_drop_for_dir bulk-removes every record keyed

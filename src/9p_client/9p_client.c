@@ -133,6 +133,8 @@ static stm_status err_map(uint32_t ecode)
     case STM_9P_ECODE_EPERM:        return STM_EPERM;
     case STM_9P_ECODE_EAGAIN:       return STM_EAGAIN;
     case STM_9P_ECODE_ENODEV:       return STM_ENODEV;
+    case STM_9P_ECODE_ENOLCK:       return STM_ENOLCK;
+    case STM_9P_ECODE_ENFILE:       return STM_ENFILE;
     default:                         return STM_EBACKEND;
     }
 }

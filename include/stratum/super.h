@@ -552,11 +552,20 @@ extern "C" {
  * that lost its labels) is missing. Uberblock fields unchanged; no upgrade
  * path, as at v34: a v35 pool holds no identity records.
  *
+ * v36->v37 (vote 193): a dataset issues inode numbers up to
+ * STM_INODE_INO_MAX (2^48 - 1), where a v36 build stopped at 2^32 - 1 and
+ * put only the low 32 bits of one in a 9P qid.path. Nothing in the pool
+ * says whether it holds a wider one, so the version does: a v36 build
+ * refuses a v37 pool, and cannot alias two files' qids. Uberblock fields
+ * and every tree's format unchanged. The first upgrade path since 9.8-BE:
+ * this build mounts a v36 pool, which holds no wider inode, and stamps it
+ * v37 at its first commit (sync.c); a read-only mount leaves it v36.
+ *
  * See `docs/phase-9.7-design.md` section 3.1 / section 3.3 + section 4 + section 5 for the
  * staging. */
-#define STM_UB_VERSION        36u
+#define STM_UB_VERSION        37u
 
-/* The oldest version this build reads: this one alone. */
+/* The oldest version this build reads: v36, upgraded at its first commit. */
 #define STM_UB_VERSION_MIN_COMPAT  36u
 
 /* Fixed sizes. */

@@ -190,8 +190,8 @@ size, kind, flags, change version, and 100 bytes of inline storage used for smal
 targets. `(ino, gen)` is unique over time: once nothing else is keyed to a freed inode, its record is deleted and
 its number retired, except the dataset's highest, which stays FREED and is reused with a bumped generation, so the
 next number a mount derives from the records stays above every retired one. A dataset also keeps a reserve of FREED
-records, the smaller of 4096 and a sixteenth of its live inodes now: while it holds more, each free retires one more. No inode number above `2^32 - 1` is issued (9P's
-qid.path carries 32 bits of it): past it a create reuses a FREED record or fails with `ENOSPC`.
+records, the smaller of 4096 and a sixteenth of its live inodes now: while it holds more, each free retires one more. No inode number above `2^48 - 1` is issued (9P's
+qid.path carries 48 bits of it): past it a create reuses a FREED record or fails with `ENOSPC`.
 
 **Dirent:** key `tag, dir_ino, hash_probe`, where the hash is 64-bit FNV-1a plus an open-addressing probe
 of at most 64. Value: child inode, generation, type, name of at most 255 bytes. A removal deletes the record,
@@ -699,7 +699,7 @@ result.
 | Fids per 9P connection | 4,096 | Implementation | `EBADF` |
 | Walk components | 16 per message | Implementation | Client walks in hops |
 | Locks | 256 per owner, 4,096 per client, 65,536 total | Implementation | `ENOLCK` |
-| 9P qid uniqueness | Low 32 bits of the inode number | Implementation | *By reading*, silent collision past 2^32 inodes |
+| 9P qid.path | 48-bit inode number; dataset ids below 32,768 fixed, 16,384 more per connection; snapshot ids below 2^30, frozen inodes below 2^32 | Implementation | `ENOSPC` past the inode bound, `ENFILE` past the slots, `EOVERFLOW` for a snapshot past either |
 
 ### 16.2 Decided next
 

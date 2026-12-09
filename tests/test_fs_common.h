@@ -17,6 +17,7 @@
 #include <stratum/fs.h>
 
 #include <stdint.h>
+#include <stdlib.h>
 
 #define TEST_DEVICE_BYTES     (UINT64_C(16) * 1024u * 1024u)
 #define TEST_BOOTSTRAP_BYTES  (UINT64_C(8)  * 1024u * 1024u)
@@ -88,13 +89,14 @@ void raw_claim_dir_drop(stm_fs *fs, uint64_t ds, uint64_t dir);
  * forces at least 2 chunks via the loose-region cutoff. */
 stm_status mtc4b_install_test_params(stm_fs *fs);
 
-/* Synth-ino encoding constants -- keep in sync with fs.c FS_SYNTH_* macros.
- * Used by the fs tests; not exported from fs.h. */
-#define TFS_SYNTH_TAG          (1ULL << 63)
-#define TFS_SNAPS_PARENT_INO   TFS_SYNTH_TAG
+/* Synth-ino encoding: fs.h's STM_FS_SYNTH_* layout, for the fs tests. */
+#define TFS_SYNTH_TAG          STM_FS_SYNTH_TAG
+#define TFS_SNAPS_PARENT_INO   STM_FS_SNAPS_PARENT_INO
 
 static inline uint64_t tfs_synth_encode(uint64_t snap_id, uint64_t frozen_ino) {
-    return TFS_SYNTH_TAG | (snap_id << 32) | (frozen_ino & 0xFFFFFFFFu);
+    if (snap_id > STM_FS_SYNTH_SNAP_MASK || frozen_ino > STM_FS_SYNTH_INO_MASK)
+        abort();
+    return STM_FS_SYNTH_TAG | (snap_id << STM_FS_SYNTH_SNAP_SHIFT) | frozen_ino;
 }
 
 #define LATE_WRITE_BYTES (1024u * 1024u)

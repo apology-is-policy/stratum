@@ -21,11 +21,18 @@
 #include <stratum/9p.h>
 #include <stratum/fs.h>
 #include <stratum/fs_testing.h>
+#include <stratum/dataset.h>
+#include <stratum/dirent_testing.h>
 #include <stratum/inode.h>
+#include <stratum/inode_testing.h>
+#include <stratum/snapshot.h>
+#include <stratum/sync.h>
 #include <stratum/types.h>
 
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,6 +66,13 @@ static uint32_t load_u32(const uint8_t *p) {
 }
 static uint64_t load_u64(const uint8_t *p) {
     return (uint64_t)load_u32(p) | ((uint64_t)load_u32(p + 4) << 32);
+}
+
+/* The qid.path of a live file of a dataset whose id is below
+ * STM_9P_QID_DS_FIXED (9p.h's layout). */
+static uint64_t tq(uint64_t ds, uint64_t ino)
+{
+    return (ds << STM_9P_QID_INO_BITS) | ino;
 }
 
 #define RBUF (256u * 1024u)
@@ -698,9 +712,9 @@ STM_TEST(p9_attach_binds_root_qid) {
     /* Rattach: qid[13] — type[1] + version[4] + path[8]. */
     uint8_t qtype = resp[7];
     STM_ASSERT_EQ(qtype, STM_9P_QTDIR);
-    /* qid.path = (ds:32 << 32) | ino:32 = (1 << 32) | 1. */
+    /* qid.path = ds << 48 | ino: dataset 1, ino 1 (9p.h's layout). */
     uint64_t qpath = load_u64(resp + 12);
-    STM_ASSERT_EQ(qpath, ((uint64_t)1 << 32) | 1u);
+    STM_ASSERT_EQ(qpath, tq(1u, 1u));
 
     /* Re-attach with the same fid must Rlerror. */
     STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, RBUF, &rlen));
@@ -3224,7 +3238,7 @@ STM_TEST(p9_bind_walk_routes_to_source) {
     /* Rwalk: nwqid[2] qid*[13]. */
     uint16_t nwqid = load_u16(resp + 7);
     STM_ASSERT_EQ(nwqid, 1u);
-    uint64_t expected_path = ((uint64_t)1u << 32) | (sub_ino & 0xFFFFFFFFu);
+    uint64_t expected_path = tq(1u, sub_ino);
     /* qid layout: type[1] version[4] path[8]. */
     uint64_t got_path = load_u64(resp + 9 + 1 + 4);
     STM_ASSERT_EQ(got_path, expected_path);
@@ -3273,7 +3287,7 @@ STM_TEST(p9_bind_walk_through_into_source_tree) {
     uint64_t got_path =
         load_u64(resp + 9 + STM_9P_QID_SIZE + 1 + 4);
     uint64_t expected =
-        ((uint64_t)1u << 32) | (inner_ino & 0xFFFFFFFFu);
+        tq(1u, inner_ino);
     STM_ASSERT_EQ(got_path, expected);
 
     stm_9p_server_destroy(s);
@@ -3573,7 +3587,7 @@ STM_TEST(p9_bind_replace_overwrites_source) {
     STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, sizeof resp, &rlen));
     STM_ASSERT_EQ(resp[4], STM_9P_RWALK);
     uint64_t got_path = load_u64(resp + 9 + 1 + 4);
-    uint64_t expected = ((uint64_t)1u << 32) | (b_ino & 0xFFFFFFFFu);
+    uint64_t expected = tq(1u, b_ino);
     STM_ASSERT_EQ(got_path, expected);
 
     stm_9p_server_destroy(s);
@@ -3656,7 +3670,7 @@ STM_TEST(p9_walk_double_dot_through_binding) {
     uint64_t got_path =
         load_u64(resp + 9 + 2 * STM_9P_QID_SIZE + 1 + 4);
     uint64_t expected =
-        ((uint64_t)1u << 32) | (sub_ino & 0xFFFFFFFFu);
+        tq(1u, sub_ino);
     STM_ASSERT_EQ(got_path, expected);
 
     stm_9p_server_destroy(s);
@@ -3705,7 +3719,7 @@ STM_TEST(p9_attach_aname_default_slash_is_default) {
     STM_ASSERT_EQ(resp[4], STM_9P_RGETATTR);
     /* Rgetattr's qid is at offset 7 (header) + 8 (valid). */
     uint64_t qid_path_v = load_u64(resp + 7 + 8 + 1 + 4);
-    STM_ASSERT_EQ(qid_path_v, ((uint64_t)1u << 32) | 1u);
+    STM_ASSERT_EQ(qid_path_v, tq(1u, 1u));
 
     stm_9p_server_destroy(s);
     STM_ASSERT_OK(stm_fs_unmount(fs));
@@ -3743,7 +3757,7 @@ STM_TEST(p9_attach_aname_abs_path_chroots) {
     STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, sizeof resp, &rlen));
     STM_ASSERT_EQ(resp[4], STM_9P_RGETATTR);
     uint64_t qid_path_v = load_u64(resp + 7 + 8 + 1 + 4);
-    STM_ASSERT_EQ(qid_path_v, ((uint64_t)1u << 32) | (sub_ino & 0xFFFFFFFFu));
+    STM_ASSERT_EQ(qid_path_v, tq(1u, sub_ino));
 
     /* Twalk("inner") from this fid resolves to inner_ino. */
     const char *path[] = { "inner" };
@@ -3753,7 +3767,7 @@ STM_TEST(p9_attach_aname_abs_path_chroots) {
     uint16_t nwqid = load_u16(resp + 7);
     STM_ASSERT_EQ(nwqid, 1u);
     uint64_t got_path = load_u64(resp + 9 + 1 + 4);
-    STM_ASSERT_EQ(got_path, ((uint64_t)1u << 32) | (inner_ino & 0xFFFFFFFFu));
+    STM_ASSERT_EQ(got_path, tq(1u, inner_ino));
 
     stm_9p_server_destroy(s);
     STM_ASSERT_OK(stm_fs_unmount(fs));
@@ -3792,7 +3806,8 @@ STM_TEST(p9_attach_aname_ds_selects_child_dataset) {
     /* TLY-A5b (#827b-beta): aname = "ds:<name>" binds the connection root to a
      * CHILD dataset's root inode (the per-user encrypted home). Create child
      * "home1", init its root (ino 1), attach "ds:home1" -> the root fid's qid
-     * path must encode (child_ds << 32) | 1, NOT the server root dataset. */
+     * path must encode the child dataset (tq(child_ds, 1)), NOT the server
+     * root dataset. */
     make_tmp("9p_aname_ds");
     stm_fs_format_opts fopts = default_format_opts();
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
@@ -3812,7 +3827,7 @@ STM_TEST(p9_attach_aname_ds_selects_child_dataset) {
     stm_9p_server *s = make_server(fs);
     do_version_attach_aname(s, 100, "ds:home1");
 
-    /* Stat root fid: qid path == (child_ds << 32) | child_root_ino. */
+    /* Stat root fid: qid path == tq(child_ds, child_root_ino). */
     uint8_t req[1024], resp[1024];
     uint32_t rlen = 0;
     uint32_t sz = build_tgetattr(req, 2, 100, STM_9P_GETATTR_INO);
@@ -3820,7 +3835,7 @@ STM_TEST(p9_attach_aname_ds_selects_child_dataset) {
     STM_ASSERT_EQ(resp[4], STM_9P_RGETATTR);
     uint64_t qid_path_v = load_u64(resp + 7 + 8 + 1 + 4);
     STM_ASSERT_EQ(qid_path_v,
-                  (child_ds << 32) | (child_root_ino & 0xFFFFFFFFu));
+                  tq(child_ds, child_root_ino));
 
     stm_9p_server_destroy(s);
     STM_ASSERT_OK(stm_fs_unmount(fs));
@@ -3914,7 +3929,7 @@ STM_TEST(p9_attach_aname_spec_seeds_bindings) {
     STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, sizeof resp, &rlen));
     STM_ASSERT_EQ(resp[4], STM_9P_RWALK);
     uint64_t got_path = load_u64(resp + 9 + 1 + 4);
-    STM_ASSERT_EQ(got_path, ((uint64_t)1u << 32) | (sub_ino & 0xFFFFFFFFu));
+    STM_ASSERT_EQ(got_path, tq(1u, sub_ino));
 
     stm_9p_server_destroy(s);
     STM_ASSERT_OK(stm_fs_unmount(fs));
@@ -3949,14 +3964,14 @@ STM_TEST(p9_attach_aname_spec_multi_entry) {
     STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, sizeof resp, &rlen));
     STM_ASSERT_EQ(resp[4], STM_9P_RWALK);
     STM_ASSERT_EQ(load_u64(resp + 9 + 1 + 4),
-                   ((uint64_t)1u << 32) | (a_ino & 0xFFFFFFFFu));
+                   tq(1u, a_ino));
     /* /y → b_ino. */
     const char *p2[] = { "y" };
     sz = build_twalk(req, 2, 100, 102, 1, p2);
     STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, sizeof resp, &rlen));
     STM_ASSERT_EQ(resp[4], STM_9P_RWALK);
     STM_ASSERT_EQ(load_u64(resp + 9 + 1 + 4),
-                   ((uint64_t)1u << 32) | (b_ino & 0xFFFFFFFFu));
+                   tq(1u, b_ino));
 
     stm_9p_server_destroy(s);
     STM_ASSERT_OK(stm_fs_unmount(fs));
@@ -4199,7 +4214,7 @@ STM_TEST(p9_r93_p2_1_attach_spec_rollback_restores_in_place_replace) {
     STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, sizeof resp, &rlen));
     STM_ASSERT_EQ(resp[4], STM_9P_RWALK);
     uint64_t got_path = load_u64(resp + 9 + 1 + 4);
-    uint64_t expected = ((uint64_t)1u << 32) | (a_ino & 0xFFFFFFFFu);
+    uint64_t expected = tq(1u, a_ino);
     STM_ASSERT_EQ(got_path, expected);
 
     stm_9p_server_destroy(s);
@@ -4234,7 +4249,7 @@ STM_TEST(p9_r93_p3_1_walk_dotdot_at_root_clamps) {
     uint16_t nwqid = load_u16(resp + 7);
     STM_ASSERT_EQ(nwqid, 1u);
     uint64_t got_path = load_u64(resp + 9 + 1 + 4);
-    STM_ASSERT_EQ(got_path, ((uint64_t)1u << 32) | 1u);
+    STM_ASSERT_EQ(got_path, tq(1u, 1u));
 
     /* Twalk("." from root): same. */
     const char *path2[] = { "." };
@@ -4244,7 +4259,7 @@ STM_TEST(p9_r93_p3_1_walk_dotdot_at_root_clamps) {
     nwqid = load_u16(resp + 7);
     STM_ASSERT_EQ(nwqid, 1u);
     got_path = load_u64(resp + 9 + 1 + 4);
-    STM_ASSERT_EQ(got_path, ((uint64_t)1u << 32) | 1u);
+    STM_ASSERT_EQ(got_path, tq(1u, 1u));
 
     stm_9p_server_destroy(s);
     STM_ASSERT_OK(stm_fs_unmount(fs));
@@ -4281,7 +4296,7 @@ STM_TEST(p9_r93_p3_1_walk_dotdot_pops_component) {
     /* Second qid path must equal root. */
     uint64_t got_path =
         load_u64(resp + 9 + STM_9P_QID_SIZE + 1 + 4);
-    STM_ASSERT_EQ(got_path, ((uint64_t)1u << 32) | 1u);
+    STM_ASSERT_EQ(got_path, tq(1u, 1u));
 
     stm_9p_server_destroy(s);
     STM_ASSERT_OK(stm_fs_unmount(fs));
@@ -5827,7 +5842,10 @@ static void *gap_op_run(void *arg)
     return NULL;
 }
 
-static uint64_t qid_ino(const uint8_t *qid) { return load_u64(qid + 5) & 0xFFFFFFFFull; }
+static uint64_t qid_ino(const uint8_t *qid)
+{
+    return load_u64(qid + 5) & ((UINT64_C(1) << STM_9P_QID_INO_BITS) - 1u);
+}
 
 /* Two sessions on one fs; session 1's fid 101 is open RDWR on "x". */
 typedef struct {
@@ -7263,4 +7281,640 @@ STM_TEST(p9_fsync_answers_a_failed_commits_error_on_any_fid) {
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);
     unlink(g_key_path);
+}
+
+/* ── qid.path layout (votes 190, 191, 192) ──────────────────────────── */
+
+/* Walks `n` names from `src` to `newfid` and stores each qid's path.
+ * Returns the reply type; *ecode is the Rlerror ecode, else 0. */
+static uint8_t qt_walk(stm_9p_server *s, uint32_t src, uint32_t newfid,
+                       uint16_t n, const char **names, uint64_t *paths,
+                       uint16_t *nwqid, uint32_t *ecode)
+{
+    uint8_t req[2048], resp[2048];
+    uint32_t rlen = 0;
+    uint32_t sz = build_twalk(req, 7, src, newfid, n, names);
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, sizeof resp, &rlen));
+    *nwqid = 0;
+    *ecode = 0;
+    if (resp[4] == STM_9P_RLERROR) {
+        *ecode = load_u32(resp + 7);
+        return resp[4];
+    }
+    *nwqid = load_u16(resp + 7);
+    for (uint16_t i = 0; i < *nwqid && i < n; i++)
+        paths[i] = load_u64(resp + 9 + (size_t)i * 13u + 5u);
+    return resp[4];
+}
+
+/* The qid.path Rgetattr gives for `fid`. */
+static uint64_t qt_getattr_path(stm_9p_server *s, uint32_t fid)
+{
+    uint8_t req[256], resp[1024];
+    uint32_t rlen = 0;
+    uint32_t sz = build_tgetattr(req, 8, fid, STM_9P_GETATTR_INO);
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, sizeof resp, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_9P_RGETATTR);
+    return load_u64(resp + 7 + 8 + 1 + 4);
+}
+
+/* Attaches `fid` with `aname`; returns the root qid's path, or 0 with
+ * *ecode set when the attach answers Rlerror. */
+static uint64_t qt_attach(stm_9p_server *s, uint32_t fid, const char *aname,
+                          uint32_t *ecode)
+{
+    uint8_t req[1024], resp[1024];
+    uint32_t rlen = 0;
+    uint32_t sz = build_tattach_with_aname(req, 9, fid, aname);
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, sizeof resp, &rlen));
+    *ecode = 0;
+    if (resp[4] == STM_9P_RLERROR) {
+        *ecode = load_u32(resp + 7);
+        return 0;
+    }
+    STM_ASSERT_EQ(resp[4], STM_9P_RATTACH);
+    return load_u64(resp + 12);
+}
+
+static stm_9p_server *qt_version(stm_fs *fs)
+{
+    stm_9p_server *s = make_server(fs);
+    uint8_t req[256], resp[256];
+    uint32_t rlen = 0;
+    uint32_t sz = build_tversion(req, STM_9P_MSIZE_DEFAULT, "9P2000.L");
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, sizeof resp, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_9P_RVERSION);
+    return s;
+}
+
+static stm_fs *qt_mount(const char *tag)
+{
+    make_tmp(tag);
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    uint64_t root = 0;
+    p9_alloc_root_dir(fs, &root);
+    return fs;
+}
+
+static void qt_done(stm_9p_server *s, stm_fs *fs)
+{
+    stm_9p_server_destroy(s);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* A dataset below STM_9P_QID_DS_FIXED is its own prefix and the ino keeps
+ * 48 bits: an ino past 2^32 (refused before (de)) is created and keeps
+ * its high bits, and the last ino a create issues fills the field. */
+STM_TEST(p9_qid_path_is_the_dataset_and_a_48_bit_ino) {
+    stm_fs *fs = qt_mount("9p_qid_layout");
+    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
+    STM_ASSERT_OK(stm_inode_set_next_ino_for_test(iidx, 1,
+                                                  (UINT64_C(1) << 32) + 5u));
+    STM_ASSERT_EQ(mk_file(fs, 1, "wide"), (UINT64_C(1) << 32) + 5u);
+    STM_ASSERT_OK(stm_inode_set_next_ino_for_test(iidx, 1, STM_INODE_INO_MAX));
+    STM_ASSERT_EQ(mk_file(fs, 1, "top"), STM_INODE_INO_MAX);
+
+    stm_9p_server *s = qt_version(fs);
+    uint32_t ec = 0;
+    STM_ASSERT_EQ(qt_attach(s, 100, "", &ec), UINT64_C(0x0001000000000001));
+    const char *wide[] = { "wide" }, *top[] = { "top" };
+    uint64_t p[2] = { 0, 0 };
+    uint16_t n = 0;
+    STM_ASSERT_EQ(qt_walk(s, 100, 101, 1, wide, p, &n, &ec), STM_9P_RWALK);
+    STM_ASSERT_EQ(n, 1u);
+    STM_ASSERT_EQ(p[0], UINT64_C(0x0001000100000005));
+    STM_ASSERT_EQ(qt_getattr_path(s, 101), p[0]);
+    STM_ASSERT_EQ(qt_walk(s, 100, 102, 1, top, p, &n, &ec), STM_9P_RWALK);
+    STM_ASSERT_EQ(p[0], UINT64_C(0x0001FFFFFFFFFFFF));
+    qt_done(s, fs);
+}
+
+/* A dataset id at or past STM_9P_QID_DS_FIXED takes a slot of the
+ * connection, in attach order, and keeps it; another connection numbers
+ * its own slots; a smaller id is the same prefix everywhere. */
+STM_TEST(p9_qid_a_high_dataset_takes_a_slot_of_the_connection) {
+    stm_fs *fs = qt_mount("9p_qid_slots");
+    uint64_t lo = 0, hi1 = 0, hi2 = 0, r = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1u, "lo", &lo));
+    STM_ASSERT_OK(stm_dataset_index_set_next_id(
+        stm_sync_dataset_index(stm_fs_sync(fs)), STM_9P_QID_DS_FIXED));
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1u, "hi1", &hi1));
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1u, "hi2", &hi2));
+    STM_ASSERT_EQ(hi1, (uint64_t)STM_9P_QID_DS_FIXED);
+    STM_ASSERT_EQ(hi2, (uint64_t)STM_9P_QID_DS_FIXED + 1u);
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, lo, 0755u, 0, 0, &r));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, hi1, 0755u, 0, 0, &r));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, hi2, 0755u, 0, 0, &r));
+    uint64_t f1 = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, hi1, 1u, (const uint8_t *)"f", 1u,
+                                     0644u, 0, 0, &f1));
+
+    stm_9p_server *a = qt_version(fs), *b = qt_version(fs);
+    uint32_t ec = 0;
+    STM_ASSERT_EQ(qt_attach(a, 100, "ds:hi2", &ec), UINT64_C(0xC000000000000001));
+    STM_ASSERT_EQ(qt_attach(a, 200, "ds:hi1", &ec), UINT64_C(0xC001000000000001));
+    STM_ASSERT_EQ(qt_attach(a, 300, "ds:hi2", &ec), UINT64_C(0xC000000000000001));
+    STM_ASSERT_EQ(qt_attach(a, 400, "ds:lo", &ec), (lo << 48) | 1u);
+    const char *f[] = { "f" };
+    uint64_t p[1] = { 0 };
+    uint16_t n = 0;
+    STM_ASSERT_EQ(qt_walk(a, 200, 201, 1, f, p, &n, &ec), STM_9P_RWALK);
+    STM_ASSERT_EQ(p[0], UINT64_C(0xC001000000000000) | f1);
+    STM_ASSERT_EQ(qt_getattr_path(a, 201), p[0]);
+
+    STM_ASSERT_EQ(qt_attach(b, 100, "ds:hi1", &ec), UINT64_C(0xC000000000000001));
+    STM_ASSERT_EQ(qt_attach(b, 200, "ds:lo", &ec), (lo << 48) | 1u);
+    STM_ASSERT_EQ(qt_walk(b, 100, 101, 1, f, p, &n, &ec), STM_9P_RWALK);
+    STM_ASSERT_EQ(p[0], UINT64_C(0xC000000000000000) | f1);
+    stm_9p_server_destroy(b);
+    qt_done(a, fs);
+}
+
+/* Past its slots a connection refuses an attach to another high dataset
+ * with ENFILE and keeps no fid for it; the datasets it already numbered
+ * and the fixed ones still attach. */
+STM_TEST(p9_qid_attach_past_the_slots_answers_enfile) {
+    stm_fs *fs = qt_mount("9p_qid_enfile");
+    uint64_t hi1 = 0, hi2 = 0, r = 0;
+    STM_ASSERT_OK(stm_dataset_index_set_next_id(
+        stm_sync_dataset_index(stm_fs_sync(fs)), STM_9P_QID_DS_FIXED));
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1u, "hi1", &hi1));
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1u, "hi2", &hi2));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, hi1, 0755u, 0, 0, &r));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, hi2, 0755u, 0, 0, &r));
+
+    stm_9p_server_set_qid_slots_for_test(1u);
+    stm_9p_server *s = qt_version(fs);
+    uint32_t ec = 0;
+    STM_ASSERT_EQ(qt_attach(s, 100, "ds:hi1", &ec), UINT64_C(0xC000000000000001));
+    STM_ASSERT_EQ(qt_attach(s, 200, "ds:hi2", &ec), (uint64_t)0);
+    STM_ASSERT_EQ(ec, STM_9P_ECODE_ENFILE);
+    STM_ASSERT_EQ(qt_attach(s, 300, "ds:hi1", &ec), UINT64_C(0xC000000000000001));
+    STM_ASSERT_EQ(qt_attach(s, 200, "", &ec), UINT64_C(0x0001000000000001));
+    stm_9p_server_set_qid_slots_for_test(0u);
+    qt_done(s, fs);
+}
+
+/* (di): a snapshot view's files have qid paths of their own, apart from
+ * the live files and from every other snapshot of the dataset: top bits
+ * 10, the snapshot id, the frozen ino. .snaps is its dataset's ino 0. A
+ * readdir gives the walk's path. A snapshot id past STM_9P_QID_SNAP_ID_MAX
+ * answers EOVERFLOW. */
+STM_TEST(p9_qid_snapshot_views_have_paths_of_their_own) {
+    stm_fs *fs = qt_mount("9p_qid_snaps");
+    uint64_t fi = mk_file(fs, 1, "f");
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t s1 = 0, s2 = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s1", 2, &s1));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s2", 2, &s2));
+    STM_ASSERT(s1 != s2);
+
+    stm_9p_server *s = qt_version(fs);
+    uint32_t ec = 0;
+    STM_ASSERT_EQ(qt_attach(s, 100, "", &ec), UINT64_C(0x0001000000000001));
+    const char *live[] = { "f" };
+    const char *v1[] = { ".snaps", "s1", "f" }, *v2[] = { ".snaps", "s2", "f" };
+    uint64_t pl[1] = { 0 }, p1[3] = { 0, 0, 0 }, p2[3] = { 0, 0, 0 };
+    uint16_t n = 0;
+    STM_ASSERT_EQ(qt_walk(s, 100, 101, 1, live, pl, &n, &ec), STM_9P_RWALK);
+    STM_ASSERT_EQ(pl[0], UINT64_C(0x0001000000000000) | fi);
+    STM_ASSERT_EQ(qt_walk(s, 100, 102, 3, v1, p1, &n, &ec), STM_9P_RWALK);
+    STM_ASSERT_EQ(n, 3u);
+    STM_ASSERT_EQ(qt_walk(s, 100, 103, 3, v2, p2, &n, &ec), STM_9P_RWALK);
+    STM_ASSERT_EQ(n, 3u);
+    STM_ASSERT_EQ(p1[0], UINT64_C(0x0001000000000000));
+    STM_ASSERT_EQ(p1[1], STM_9P_QID_SNAP_TAG | (s1 << 32) | 1u);
+    STM_ASSERT_EQ(p1[2], STM_9P_QID_SNAP_TAG | (s1 << 32) | fi);
+    STM_ASSERT_EQ(p2[1], STM_9P_QID_SNAP_TAG | (s2 << 32) | 1u);
+    STM_ASSERT_EQ(p2[2], STM_9P_QID_SNAP_TAG | (s2 << 32) | fi);
+    STM_ASSERT(p1[2] != pl[0] && p2[2] != pl[0] && p1[2] != p2[2]);
+    STM_ASSERT(p1[1] != UINT64_C(0x0001000000000001));
+    STM_ASSERT_EQ(qt_getattr_path(s, 102), p1[2]);
+
+    /* The view root's listing names f with the walk's path. */
+    const char *r1[] = { ".snaps", "s1" };
+    uint64_t pr[2] = { 0, 0 };
+    STM_ASSERT_EQ(qt_walk(s, 100, 104, 2, r1, pr, &n, &ec), STM_9P_RWALK);
+    uint8_t *req = malloc(RBUF), *resp = malloc(RBUF);
+    uint32_t rlen = 0;
+    uint32_t sz = build_tlopen(req, 10, 104, STM_9P_O_RDONLY);
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, RBUF, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_9P_RLOPEN);
+    sz = build_treaddir(req, 11, 104, 0, 8192);
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, RBUF, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_9P_RREADDIR);
+    uint32_t cnt = load_u32(resp + 7);
+    const uint8_t *q = resp + 11, *end = q + cnt;
+    bool seen_f = false;
+    while (end - q >= 13 + 8 + 1 + 2) {
+        const uint8_t *np = q + 13 + 8 + 1;
+        uint16_t nl = load_u16(np);
+        if (nl == 1 && np[2] == 'f') {
+            STM_ASSERT_EQ(load_u64(q + 5), p1[2]);
+            seen_f = true;
+        }
+        q = np + 2 + nl;
+    }
+    STM_ASSERT_TRUE(seen_f);
+
+    /* The last snapshot id with a qid, then the first without: the walk
+     * into it refuses. */
+    STM_ASSERT_OK(stm_snapshot_index_set_next_id(
+        stm_sync_snapshot_index(stm_fs_sync(fs)), STM_9P_QID_SNAP_ID_MAX));
+    uint64_t edge = 0, big = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "edge", 4, &edge));
+    STM_ASSERT_EQ(edge, STM_9P_QID_SNAP_ID_MAX);
+    const char *ve[] = { ".snaps", "edge" };
+    uint64_t pe[2] = { 0, 0 };
+    STM_ASSERT_EQ(qt_walk(s, 100, 106, 2, ve, pe, &n, &ec), STM_9P_RWALK);
+    STM_ASSERT_EQ(n, 2u);
+    STM_ASSERT_EQ(pe[1], UINT64_C(0xBFFFFFFF00000001));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "big", 3, &big));
+    STM_ASSERT_EQ(big, STM_9P_QID_SNAP_ID_MAX + 1u);
+    const char *vb[] = { ".snaps", "big" };
+    uint64_t pb[2] = { 0, 0 };
+    STM_ASSERT_EQ(qt_walk(s, 100, 105, 2, vb, pb, &n, &ec), STM_9P_RLERROR);
+    STM_ASSERT_EQ(ec, STM_9P_ECODE_EOVERFLOW);
+    free(req);
+    free(resp);
+    qt_done(s, fs);
+}
+
+/* Reads one Treaddir page of `fid` from `offset` into names (a '\n'
+ * separated list), the last entry's cookie and the entries' qid paths by
+ * name. Returns the reply type; *ecode on Rlerror. */
+static uint8_t qt_readdir(stm_9p_server *s, uint32_t fid, uint64_t offset,
+                          char *names, size_t names_cap, uint64_t *last_cookie,
+                          uint32_t *nent, uint32_t *ecode,
+                          const char *want, uint64_t *want_path,
+                          uint8_t *want_type)
+{
+    uint8_t *req = malloc(RBUF), *resp = malloc(RBUF);
+    uint32_t rlen = 0;
+    uint32_t sz = build_treaddir(req, 12, fid, offset, 8192);
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, RBUF, &rlen));
+    uint8_t type = resp[4];
+    *nent = 0;
+    *ecode = 0;
+    names[0] = '\0';
+    if (type == STM_9P_RLERROR) {
+        *ecode = load_u32(resp + 7);
+    } else {
+        uint32_t cnt = load_u32(resp + 7);
+        const uint8_t *q = resp + 11, *end = q + cnt;
+        size_t used = 0;
+        while (end - q >= 13 + 8 + 1 + 2) {
+            const uint8_t *np = q + 13 + 8 + 1;
+            uint16_t nl = load_u16(np);
+            *last_cookie = load_u64(q + 13);
+            if (want && strlen(want) == nl && memcmp(np + 2, want, nl) == 0) {
+                *want_path = load_u64(q + 5);
+                *want_type = q[13 + 8];
+            }
+            if (used + nl + 2u < names_cap) {
+                memcpy(names + used, np + 2, nl);
+                used += nl;
+                names[used++] = '\n';
+                names[used] = '\0';
+            }
+            (*nent)++;
+            q = np + 2 + nl;
+        }
+    }
+    free(req);
+    free(resp);
+    return type;
+}
+
+/* A frozen ino of 2^32 or more has no snapshot-view qid: a walk to it
+ * answers EOVERFLOW, and a listing gives the entries before it, then
+ * answers EOVERFLOW at it, never a listing that silently leaves it out. */
+STM_TEST(p9_qid_a_snapshot_of_a_wide_file_answers_an_error_at_it) {
+    stm_fs *fs = qt_mount("9p_qid_wide_snap");
+    (void)mk_file(fs, 1, "a");
+    STM_ASSERT_OK(stm_inode_set_next_ino_for_test(
+        stm_sync_inode_index(stm_fs_sync(fs)), 1, (UINT64_C(1) << 32) + 5u));
+    STM_ASSERT_EQ(mk_file(fs, 1, "w"), (UINT64_C(1) << 32) + 5u);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t snap = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+
+    stm_9p_server *s = qt_version(fs);
+    uint32_t ec = 0;
+    (void)qt_attach(s, 100, "", &ec);
+    const char *vw[] = { ".snaps", "s", "w" }, *va[] = { ".snaps", "s", "a" };
+    uint64_t p[3] = { 0, 0, 0 };
+    uint16_t n = 0;
+    STM_ASSERT_EQ(qt_walk(s, 100, 101, 3, vw, p, &n, &ec), STM_9P_RLERROR);
+    STM_ASSERT_EQ(ec, STM_9P_ECODE_EOVERFLOW);
+    STM_ASSERT_EQ(qt_walk(s, 100, 102, 3, va, p, &n, &ec), STM_9P_RWALK);
+    STM_ASSERT_EQ(n, 3u);
+
+    const char *vr[] = { ".snaps", "s" };
+    STM_ASSERT_EQ(qt_walk(s, 100, 103, 2, vr, p, &n, &ec), STM_9P_RWALK);
+    uint8_t req[256], resp[256];
+    uint32_t rlen = 0;
+    uint32_t sz = build_tlopen(req, 13, 103, STM_9P_O_RDONLY);
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, sizeof resp, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_9P_RLOPEN);
+    /* A listing runs in FNV-1a order of names: "a" comes before "w", so
+     * the first page holds the dots and "a", and the next answers. */
+    STM_ASSERT(stm_dirent_fnv1a64_for_test((const uint8_t *)"a", 1) <
+               stm_dirent_fnv1a64_for_test((const uint8_t *)"w", 1));
+    char names[512];
+    uint64_t cookie = 0, wp = 0;
+    uint32_t nent = 0;
+    uint8_t wt = 0;
+    STM_ASSERT_EQ(qt_readdir(s, 103, 0, names, sizeof names, &cookie, &nent,
+                             &ec, "w", &wp, &wt), STM_9P_RREADDIR);
+    STM_ASSERT_EQ(strcmp(names, ".\n..\na\n"), 0);
+    STM_ASSERT_EQ(wp, (uint64_t)0);
+    STM_ASSERT_EQ(qt_readdir(s, 103, cookie, names, sizeof names, &cookie,
+                             &nent, &ec, "w", &wp, &wt), STM_9P_RLERROR);
+    STM_ASSERT_EQ(ec, STM_9P_ECODE_EOVERFLOW);
+    qt_done(s, fs);
+}
+
+/* `name`'s index in ds 1 root's listing, "." and ".." counted (as
+ * Treaddir lists it); names[] gets the names ahead of it. -1 if absent. */
+static int qt_root_pos(stm_fs *fs, const char *name, char names[][16],
+                       int names_cap)
+{
+    stm_fs_dirent_entry out[16];
+    uint64_t cursor = 0;
+    size_t got = 0;
+    int idx = 0;
+    for (;;) {
+        STM_ASSERT_OK(stm_fs_readdir(fs, 1, 1, 1, 0, &cursor, out, 16, &got));
+        if (got == 0) return -1;
+        for (size_t k = 0; k < got; k++, idx++) {
+            if (strlen(name) == out[k].name_len &&
+                memcmp(out[k].name, name, out[k].name_len) == 0)
+                return idx;
+            if (idx < names_cap) {
+                memcpy(names[idx], out[k].name, out[k].name_len);
+                names[idx][out[k].name_len] = '\0';
+            }
+        }
+    }
+}
+
+/* A wide file that a fetch batch would start at ends the page before it:
+ * the page holds the H_READDIR_BATCH (32) entries ahead of it, and the
+ * next Treaddir answers EOVERFLOW. The file is renamed and narrow names
+ * ahead of it unlinked until 32 entries precede it, whatever the order
+ * of names is. */
+STM_TEST(p9_qid_a_wide_file_at_a_batch_edge_ends_the_page_before_it) {
+    stm_fs *fs = qt_mount("9p_qid_wide_edge");
+    enum { QT_NARROW = 64, QT_EDGE = 32 };
+    char nm[16];
+    for (int i = 0; i < QT_NARROW; i++) {
+        snprintf(nm, sizeof nm, "n%02d", i);
+        (void)mk_file(fs, 1, nm);
+    }
+    STM_ASSERT_OK(stm_inode_set_next_ino_for_test(
+        stm_sync_inode_index(stm_fs_sync(fs)), 1, (UINT64_C(1) << 32) + 5u));
+    STM_ASSERT_EQ(mk_file(fs, 1, "w"), (UINT64_C(1) << 32) + 5u);
+    static char ahead[QT_NARROW + 2][16];
+    char wn[16] = "w";
+    int pos = qt_root_pos(fs, wn, ahead, QT_NARROW + 2);
+    for (int t = 0; pos < QT_EDGE && t < 1000; t++) {
+        char to[16];
+        snprintf(to, sizeof to, "w%d", t);
+        STM_ASSERT_OK(stm_fs_rename(fs, 1, 1, (const uint8_t *)wn,
+                                    (uint8_t)strlen(wn), 1,
+                                    (const uint8_t *)to, (uint8_t)strlen(to),
+                                    0));
+        memcpy(wn, to, sizeof wn);
+        pos = qt_root_pos(fs, wn, ahead, QT_NARROW + 2);
+    }
+    STM_ASSERT_TRUE(pos >= QT_EDGE);
+    for (int i = pos - 1; i >= QT_EDGE; i--)
+        STM_ASSERT_OK(stm_fs_unlink(fs, 1, 1, (const uint8_t *)ahead[i],
+                                    (uint8_t)strlen(ahead[i])));
+    STM_ASSERT_EQ(qt_root_pos(fs, wn, ahead, QT_NARROW + 2), QT_EDGE);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t snap = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+
+    stm_9p_server *s = qt_version(fs);
+    uint32_t ec = 0;
+    (void)qt_attach(s, 100, "", &ec);
+    const char *vr[] = { ".snaps", "s" };
+    uint64_t p[2] = { 0, 0 };
+    uint16_t n = 0;
+    STM_ASSERT_EQ(qt_walk(s, 100, 101, 2, vr, p, &n, &ec), STM_9P_RWALK);
+    uint8_t req[256], resp[256];
+    uint32_t rlen = 0;
+    uint32_t sz = build_tlopen(req, 13, 101, STM_9P_O_RDONLY);
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, sizeof resp, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_9P_RLOPEN);
+    static char names[4096];
+    uint64_t cookie = 0, wp = 0;
+    uint32_t nent = 0;
+    uint8_t wt = 0;
+    STM_ASSERT_EQ(qt_readdir(s, 101, 0, names, sizeof names, &cookie, &nent,
+                             &ec, wn, &wp, &wt), STM_9P_RREADDIR);
+    STM_ASSERT_EQ(nent, (uint32_t)QT_EDGE);
+    STM_ASSERT_EQ(wp, (uint64_t)0);
+    STM_ASSERT_EQ(qt_readdir(s, 101, cookie, names, sizeof names, &cookie,
+                             &nent, &ec, wn, &wp, &wt), STM_9P_RLERROR);
+    STM_ASSERT_EQ(ec, STM_9P_ECODE_EOVERFLOW);
+    qt_done(s, fs);
+}
+
+/* A .snaps listing that meets a snapshot id with no qid (2^30 or more)
+ * ends its page before it, and the next Treaddir answers EOVERFLOW. */
+STM_TEST(p9_qid_a_snaps_listing_ends_its_page_before_a_snapshot_with_no_qid) {
+    stm_fs *fs = qt_mount("9p_qid_snaps_edge");
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t lo = 0, big = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "lo", 2, &lo));
+    STM_ASSERT_OK(stm_snapshot_index_set_next_id(
+        stm_sync_snapshot_index(stm_fs_sync(fs)), STM_9P_QID_SNAP_ID_MAX + 1u));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "big", 3, &big));
+    STM_ASSERT_EQ(big, STM_9P_QID_SNAP_ID_MAX + 1u);
+
+    stm_9p_server *s = qt_version(fs);
+    uint32_t ec = 0;
+    (void)qt_attach(s, 100, "", &ec);
+    const char *sn[] = { ".snaps" };
+    uint64_t p[1] = { 0 };
+    uint16_t n = 0;
+    STM_ASSERT_EQ(qt_walk(s, 100, 101, 1, sn, p, &n, &ec), STM_9P_RWALK);
+    uint8_t req[256], resp[256];
+    uint32_t rlen = 0;
+    uint32_t sz = build_tlopen(req, 13, 101, STM_9P_O_RDONLY);
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, sizeof resp, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_9P_RLOPEN);
+    char names[512];
+    uint64_t cookie = 0, lp = 0;
+    uint32_t nent = 0;
+    uint8_t lt = 0;
+    STM_ASSERT_EQ(qt_readdir(s, 101, 0, names, sizeof names, &cookie, &nent,
+                             &ec, "lo", &lp, &lt), STM_9P_RREADDIR);
+    STM_ASSERT_EQ(nent, 3u);                    /* ".", "..", "lo" */
+    STM_ASSERT_EQ(lp, STM_9P_QID_SNAP_TAG | (lo << 32) | 1u);
+    STM_ASSERT_EQ(strcmp(names, ".\n..\nlo\n"), 0);
+    STM_ASSERT_EQ(qt_readdir(s, 101, cookie, names, sizeof names, &cookie,
+                             &nent, &ec, "lo", &lp, &lt), STM_9P_RLERROR);
+    STM_ASSERT_EQ(ec, STM_9P_ECODE_EOVERFLOW);
+    qt_done(s, fs);
+}
+
+/* Slots are given in attach order whatever the order of the ids (the
+ * table grows past its first allocation), and survive a Tversion, which
+ * clears the fids; a high dataset's .snaps is its slot's ino 0. */
+STM_TEST(p9_qid_slots_grow_and_outlive_tversion) {
+    stm_fs *fs = qt_mount("9p_qid_grow");
+    STM_ASSERT_OK(stm_dataset_index_set_next_id(
+        stm_sync_dataset_index(stm_fs_sync(fs)), STM_9P_QID_DS_FIXED));
+    uint64_t ids[6], r = 0;
+    char nm[8];
+    for (int i = 0; i < 6; i++) {
+        snprintf(nm, sizeof nm, "h%d", i);
+        STM_ASSERT_OK(stm_fs_create_dataset(fs, 1u, nm, &ids[i]));
+        STM_ASSERT_EQ(ids[i], (uint64_t)STM_9P_QID_DS_FIXED + (uint64_t)i);
+        STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ids[i], 0755u, 0, 0, &r));
+    }
+    static const int order[6] = { 3, 0, 5, 1, 4, 2 };
+    char an[16];
+    stm_9p_server *s = qt_version(fs);
+    uint32_t ec = 0;
+    for (int k = 0; k < 6; k++) {
+        snprintf(an, sizeof an, "ds:h%d", order[k]);
+        STM_ASSERT_EQ(qt_attach(s, 100u + (uint32_t)k, an, &ec),
+                      ((uint64_t)(STM_9P_QID_SLOT_BASE + (unsigned)k) << 48) | 1u);
+    }
+    const char *snaps[] = { ".snaps" };
+    uint64_t p[1] = { 0 };
+    uint16_t n = 0;
+    STM_ASSERT_EQ(qt_walk(s, 100, 200, 1, snaps, p, &n, &ec), STM_9P_RWALK);
+    STM_ASSERT_EQ(p[0], UINT64_C(0xC000000000000000));
+
+    uint8_t req[256], resp[256];
+    uint32_t rlen = 0;
+    uint32_t sz = build_tversion(req, STM_9P_MSIZE_DEFAULT, "9P2000.L");
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, sizeof resp, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_9P_RVERSION);
+    STM_ASSERT_EQ(qt_attach(s, 100, "ds:h2", &ec), UINT64_C(0xC005000000000001));
+    STM_ASSERT_EQ(qt_attach(s, 101, "ds:h3", &ec), UINT64_C(0xC000000000000001));
+    qt_done(s, fs);
+}
+
+/* A whiteout entry has no inode: it lists with STM_9P_QID_WHITEOUT,
+ * which no file and no .snaps directory has. */
+STM_TEST(p9_qid_a_whiteout_lists_with_its_own_path) {
+    stm_fs *fs = qt_mount("9p_qid_whiteout");
+    (void)mk_file(fs, 1, "old");
+    STM_ASSERT_OK(stm_fs_rename(fs, 1, 1, (const uint8_t *)"old", 3,
+                                1, (const uint8_t *)"new", 3,
+                                STM_FS_RENAME_WHITEOUT));
+    stm_9p_server *s = qt_version(fs);
+    uint32_t ec = 0;
+    (void)qt_attach(s, 100, "", &ec);
+    const char *snaps[] = { ".snaps" };
+    uint64_t p[1] = { 0 };
+    uint16_t n = 0;
+    STM_ASSERT_EQ(qt_walk(s, 100, 101, 1, snaps, p, &n, &ec), STM_9P_RWALK);
+    uint8_t req[256], resp[256];
+    uint32_t rlen = 0;
+    uint32_t sz = build_tlopen(req, 13, 100, STM_9P_O_RDONLY);
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, sizeof resp, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_9P_RLOPEN);
+    char names[512];
+    uint64_t cookie = 0, wpath = 0;
+    uint32_t nent = 0;
+    uint8_t wtype = 0;
+    STM_ASSERT_EQ(qt_readdir(s, 100, 0, names, sizeof names, &cookie, &nent,
+                             &ec, "old", &wpath, &wtype), STM_9P_RREADDIR);
+    STM_ASSERT_EQ(wtype, (uint8_t)STM_DT_WHITEOUT);
+    STM_ASSERT_EQ(wpath, STM_9P_QID_WHITEOUT);
+    STM_ASSERT(wpath != p[0]);
+    qt_done(s, fs);
+}
+
+/* Attaches that grow the slot table race walks that read it from the
+ * unlocked fast path; the walked file's qid never changes. Two walkers
+ * run from before the first attach until after the last. The walked
+ * dataset has the highest id and every later attach a lower one, so each
+ * insert moves its entry. TSan reports a missing lock; without TSan only
+ * a read that tears shows, as a wrong qid. (A pool's key schema holds
+ * about a hundred datasets.) */
+enum { QT_RACE_DS = 96, QT_RACE_WALKERS = 2, QT_RACE_MIN_WALKS = 50 };
+struct qt_race {
+    stm_9p_server *s;
+    uint64_t       want;
+    uint32_t       newfid;
+    int            bad;
+    atomic_int    *started;
+    atomic_int    *done;
+};
+static void *qt_race_walker(void *arg)
+{
+    struct qt_race *r = arg;
+    const char *f[] = { "f" };
+    atomic_fetch_add(r->started, 1);
+    for (int i = 0; i < QT_RACE_MIN_WALKS || !atomic_load(r->done); i++) {
+        uint64_t p[1] = { 0 };
+        uint16_t n = 0;
+        uint32_t ec = 0;
+        if (qt_walk(r->s, 100, r->newfid, 1, f, p, &n, &ec) != STM_9P_RWALK ||
+            p[0] != r->want)
+            r->bad++;
+        uint8_t req[64], resp[64];
+        uint32_t rlen = 0;
+        uint32_t sz = build_tclunk(req, 14, r->newfid);
+        if (stm_9p_server_handle(r->s, req, sz, resp, sizeof resp, &rlen) !=
+                STM_OK || resp[4] != STM_9P_RCLUNK)
+            r->bad++;
+    }
+    return NULL;
+}
+STM_TEST(p9_qid_attach_and_walk_race_on_the_slots) {
+    stm_fs *fs = qt_mount("9p_qid_race");
+    STM_ASSERT_OK(stm_dataset_index_set_next_id(
+        stm_sync_dataset_index(stm_fs_sync(fs)), STM_9P_QID_DS_FIXED));
+    uint64_t r = 0, f = 0, id = 0;
+    char nm[16];
+    for (int i = 0; i < QT_RACE_DS; i++) {
+        snprintf(nm, sizeof nm, "r%d", i);
+        STM_ASSERT_OK(stm_fs_create_dataset(fs, 1u, nm, &id));
+        STM_ASSERT_OK(stm_fs_init_dataset_root(fs, id, 0755u, 0, 0, &r));
+        if (i == QT_RACE_DS - 1)
+            STM_ASSERT_OK(stm_fs_create_file(fs, id, 1u, (const uint8_t *)"f",
+                                             1u, 0644u, 0, 0, &f));
+    }
+    stm_9p_server *s = qt_version(fs);
+    uint32_t ec = 0;
+    char an[16];
+    snprintf(an, sizeof an, "ds:r%d", QT_RACE_DS - 1);
+    STM_ASSERT_EQ(qt_attach(s, 100, an, &ec), UINT64_C(0xC000000000000001));
+    atomic_int started = 0, done = 0;
+    struct qt_race race[QT_RACE_WALKERS];
+    pthread_t th[QT_RACE_WALKERS];
+    for (int w = 0; w < QT_RACE_WALKERS; w++) {
+        race[w] = (struct qt_race){ s, UINT64_C(0xC000000000000000) | f,
+                                    900u + (uint32_t)w, 0, &started, &done };
+        STM_ASSERT_EQ(pthread_create(&th[w], NULL, qt_race_walker, &race[w]),
+                      0);
+    }
+    while (atomic_load(&started) < QT_RACE_WALKERS) sched_yield();
+    for (int k = 1; k < QT_RACE_DS; k++) {
+        snprintf(an, sizeof an, "ds:r%d", QT_RACE_DS - 1 - k);
+        STM_ASSERT_EQ(qt_attach(s, 100u + (uint32_t)k, an, &ec),
+                      ((uint64_t)(STM_9P_QID_SLOT_BASE + (unsigned)k) << 48) | 1u);
+    }
+    atomic_store(&done, 1);
+    for (int w = 0; w < QT_RACE_WALKERS; w++) {
+        STM_ASSERT_EQ(pthread_join(th[w], NULL), 0);
+        STM_ASSERT_EQ(race[w].bad, 0);
+    }
+    qt_done(s, fs);
 }

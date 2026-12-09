@@ -220,9 +220,9 @@ static const char *status_explain(stm_status rc)
     case STM_EINVAL:           return "EINVAL: invalid argument or unsupported flag";
     case STM_ENOMEM:           return "ENOMEM: out of memory";
     case STM_ENOSPC:           return "ENOSPC: no space left on the volume";
-    case STM_EOVERFLOW:        return "EOVERFLOW: extent or metadata budget exhausted "
-                                       "(SWISS-4q is the architectural fix; "
-                                       "for now: shrink the file or grow the volume)";
+    case STM_EOVERFLOW:        return "EOVERFLOW: a value does not fit its field "
+                                       "(a file's extents, or a snapshot view of a file "
+                                       "numbered 2^32 or above)";
     case STM_ERANGE:           return "ERANGE: value out of range";
     case STM_EIO:              return "EIO: backend I/O error";
     case STM_ENOENT:           return "ENOENT: no such file or directory";
@@ -242,6 +242,7 @@ static const char *status_explain(stm_status rc)
     case STM_EPERM:            return "EPERM: operation not permitted";
     case STM_ESTALE:           return "ESTALE: stale handle (file was unlinked or replaced)";
     case STM_ENOLCK:           return "ENOLCK: the lock table is full";
+    case STM_ENFILE:           return "ENFILE: this connection names too many datasets";
     case STM_ECORRUPT:         return "ECORRUPT: on-disk integrity check failed";
     case STM_EBADTAG:          return "EBADTAG: AEAD tag verification failed "
                                        "(wrong key or corruption)";

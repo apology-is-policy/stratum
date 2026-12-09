@@ -396,30 +396,30 @@ slate's per-connection workers), each driver opens its own
 ### Linux errno mapping table (`err_map`)
 
 ```
-EPERM   → STM_EPERM        EBUSY      → STM_EBUSY
-ENOENT  → STM_ENOENT       EEXIST     → STM_EEXIST
-EIO     → STM_EIO          EXDEV      → STM_EXDEV
-EBADF   → STM_EBADF        ENOTDIR    → STM_ENOTDIR
-EAGAIN  → STM_EAGAIN       EISDIR     → STM_EISDIR
-ENOMEM  → STM_ENOMEM       EINVAL     → STM_EINVAL
-EACCES  → STM_EACCES       EROFS      → STM_EROFS
-                           ENOSPC     → STM_ENOSPC
-                           ERANGE     → STM_ERANGE
-                           ENAMETOOLONG → STM_ENAMETOOLONG
-                           ENOSYS     → STM_ENOTSUPPORTED
-                           ENOTEMPTY  → STM_EBUSY
-                           ENODATA    → STM_ENOENT
-                           EPROTO     → STM_EPROTOCOL
-                           EOVERFLOW  → STM_EOVERFLOW
-                           ENOTSUP    → STM_ENOTSUPPORTED
-                           ESTALE     → STM_ESTALE
+EPERM   → STM_EPERM        EBUSY        → STM_EBUSY
+ENOENT  → STM_ENOENT       EEXIST       → STM_EEXIST
+EIO     → STM_EIO          EXDEV        → STM_EXDEV
+EBADF   → STM_EINVAL       ENOTDIR      → STM_ENOTDIR
+EAGAIN  → STM_EAGAIN       EISDIR       → STM_EISDIR
+ENOMEM  → STM_ENOMEM       EINVAL       → STM_EINVAL
+EACCES  → STM_EACCES       EROFS        → STM_EROFS
+ENODEV  → STM_ENODEV       ENOSPC       → STM_ENOSPC
+ENOLCK  → STM_ENOLCK       ERANGE       → STM_ERANGE
+ENFILE  → STM_ENFILE       ENAMETOOLONG → STM_ENAMETOOLONG
+EFBIG   → STM_EOVERFLOW    ENOSYS       → STM_ENOTSUPPORTED
+                           ENOTEMPTY    → STM_ENOTEMPTY
+                           ENODATA      → STM_ENODATA
+                           EPROTO       → STM_EPROTOCOL
+                           EOVERFLOW    → STM_EOVERFLOW
+                           ENOTSUP      → STM_ENOTSUPPORTED
+                           ESTALE       → STM_ESTALE
 (default)                  → STM_EBACKEND
 ```
 
-The mapping is intentionally lossy (e.g., ENOTEMPTY → EBUSY) but
-**closed**: every Linux errno maps to a known stm_status, and any
-ecode the lib doesn't recognise becomes STM_EBACKEND so callers
-never see undefined status values.
+Each ecode the server sends maps to its own stm_status where one exists
+(EBADF has none and reads as STM_EINVAL; EFBIG and ENOSYS fold into the
+nearest). Any ecode the lib does not recognise becomes STM_EBACKEND, so
+callers never see undefined status values.
 
 ## Spec composition
 
