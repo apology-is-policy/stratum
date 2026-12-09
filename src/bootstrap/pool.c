@@ -173,9 +173,9 @@ struct stm_bootstrap {
      * because the target only grows. 0 = no commit armed yet, nothing is
      * reusable early. */
     uint64_t   reuse_below_gen;
-    _Atomic uint64_t early_reclaimed_nodes;   /* monotone; stats */
+    uint64_t early_reclaimed_nodes;   /* monotone; stats */
     _Atomic uint64_t early_forced_nodes;      /* monotone; stats */
-    _Atomic uint64_t restored_nodes;          /* monotone; stats */
+    uint64_t restored_nodes;          /* monotone; stats */
 
     /* What an armed commit may still reserve: a node is available when its
      * bit is clear or it is PENDING below the armed target, which the
@@ -960,7 +960,7 @@ static uint64_t bootstrap_reclaim_settled(stm_bootstrap *a, bool force,
         e = next;
     }
     if (reclaimed) {
-        atomic_fetch_add_explicit(&a->early_reclaimed_nodes, reclaimed, memory_order_relaxed);
+        a->early_reclaimed_nodes += reclaimed;
         atomic_fetch_add_explicit(&a->early_forced_nodes, forced, memory_order_relaxed);
         atomic_store_explicit(&a->dirty, true, memory_order_relaxed);
     }
@@ -1932,7 +1932,7 @@ stm_status stm_bootstrap_reconcile_end(stm_bootstrap *a, uint64_t *out_freed_nod
             restored++;
         }
     }
-    atomic_fetch_add_explicit(&a->restored_nodes, restored, memory_order_relaxed);
+    a->restored_nodes += restored;
     live_check(a, "reconcile");
     if (freed > 0 || restored > 0)
         atomic_store_explicit(&a->dirty, true, memory_order_relaxed);
@@ -1983,11 +1983,10 @@ stm_status stm_bootstrap_stats_get(const stm_bootstrap *a, stm_bootstrap_stats *
     out->header_slot_live      = atomic_load_explicit(&a->hdr_slot_live, memory_order_relaxed);
     out->bitmap_slot_live      = atomic_load_explicit(&a->bitmap_slot_live, memory_order_relaxed);
     out->bitmap_gen            = atomic_load_explicit(&a->bitmap_gen, memory_order_relaxed);
-    out->early_reclaimed_nodes = atomic_load_explicit(&a->early_reclaimed_nodes,
-                                                      memory_order_relaxed);
+    out->early_reclaimed_nodes = a->early_reclaimed_nodes;
     out->early_forced_nodes    = atomic_load_explicit(&a->early_forced_nodes,
                                                       memory_order_relaxed);
-    out->restored_nodes        = atomic_load_explicit(&a->restored_nodes, memory_order_relaxed);
+    out->restored_nodes        = a->restored_nodes;
     return STM_OK;
 }
 
