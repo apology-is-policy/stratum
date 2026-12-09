@@ -27,6 +27,7 @@
 #include <stratum/super.h>
 
 #include <pthread.h>
+#include <sched.h>
 #include <time.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -2114,6 +2115,251 @@ STM_TEST(bootstrap_avail_counts_pending_below_the_target) {
     STM_ASSERT_ERR(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q),
                    STM_ENOSPC);
     stm_bootstrap_commit_defer_cancel(a);
+    stm_bootstrap_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* Node 0's paddr, from the public layout. */
+static uint64_t test_node0(void)
+{
+    return stm_paddr_make(0, STM_BOOTSTRAP_OFFSET / STM_UB_SIZE +
+                             STM_BOOTSTRAP_DATA_START_BLOCK);
+}
+
+/* The bitmap's own count over all `nodes`: a node past the pool fails. */
+static uint64_t count_bitmap(stm_bootstrap *a, uint64_t nodes)
+{
+    uint64_t n = 0;
+    for (uint64_t i = 0; i < nodes; i++) {
+        bool al = false;
+        STM_ASSERT_OK(stm_bootstrap_is_allocated(
+            a, test_node0() + i * TEST_NODE_BLOCKS, &al));
+        if (al) n++;
+    }
+    return n;
+}
+
+/* The stats count allocated nodes without reading the bitmap. */
+static void expect_count_of(stm_bootstrap *a, uint64_t nodes, uint64_t want)
+{
+    uint64_t n = count_bitmap(a, nodes);
+    STM_ASSERT_EQ(n, want);
+    stm_bootstrap_stats st;
+    STM_ASSERT_OK(stm_bootstrap_stats_get(a, &st));
+    STM_ASSERT_EQ(st.total_nodes, nodes);
+    STM_ASSERT_EQ(st.allocated_nodes, n);
+    STM_ASSERT_EQ(st.free_nodes, nodes - n);
+}
+
+static void expect_count_matches_bitmap(stm_bootstrap *a, uint64_t base,
+                                        uint64_t want)
+{
+    STM_ASSERT_EQ(base, test_node0());
+    expect_count_of(a, TEST_EXPECTED_NODES, want);
+}
+
+/* Each way the live bitmap changes: a reserve outside and inside a commit
+ * window, a commit's sweep, an early reuse, an open, and a reconcile that
+ * frees one node and restores another. */
+STM_TEST(bootstrap_stats_count_follows_every_bitmap_change) {
+    make_tmp("count");
+    stm_bdev *d = open_fresh_device();
+    stm_bootstrap *a = make_fresh_alloc(d);
+
+    uint64_t p[TEST_EXPECTED_NODES];
+    STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &p[0]));
+    uint64_t base = p[0];
+    for (uint32_t i = 1; i < 10; i++)
+        STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &p[i]));
+    expect_count_matches_bitmap(a, base, 10);
+
+    for (uint32_t i = 0; i < 3; i++)
+        STM_ASSERT_OK(stm_bootstrap_free(a, p[i], TEST_NODE_BLOCKS, 3));
+    expect_count_matches_bitmap(a, base, 10);   /* PENDING keeps its bits */
+
+    stm_bootstrap_commit_defer_begin(a, 5);
+    uint64_t w = 0;
+    STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_UNIT_BLOCKS, 0, &w));
+    expect_count_matches_bitmap(a, base, 18);
+    STM_ASSERT_OK(stm_bootstrap_commit(a, 5));
+    STM_ASSERT_OK(stm_bootstrap_commit_defer_stage(a));
+    stm_bootstrap_commit_defer_finalize(a);
+    expect_count_matches_bitmap(a, base, 15);   /* the sweep */
+
+    uint32_t filled = 0;
+    uint64_t q = 0;
+    while (stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q) == STM_OK)
+        filled++;
+    STM_ASSERT_EQ(filled, TEST_EXPECTED_NODES - 15u);
+    expect_count_matches_bitmap(a, base, TEST_EXPECTED_NODES);
+    STM_ASSERT_OK(stm_bootstrap_free(a, p[3], TEST_NODE_BLOCKS, 6));
+    STM_ASSERT_OK(stm_bootstrap_free(a, p[4], TEST_NODE_BLOCKS, 6));
+    stm_bootstrap_commit_defer_begin(a, 7);
+    STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q));
+    STM_ASSERT_TRUE(q == p[3] || q == p[4]);
+    expect_count_matches_bitmap(a, base, TEST_EXPECTED_NODES - 1u);
+    stm_bootstrap_commit_defer_cancel(a);
+    stm_bootstrap_stats st;
+    STM_ASSERT_OK(stm_bootstrap_stats_get(a, &st));
+    STM_ASSERT_EQ(st.early_reclaimed_nodes, 2u);
+
+    STM_ASSERT_OK(stm_bootstrap_commit(a, 8));
+    stm_bootstrap_close(a);
+    stm_bdev_close(d);
+    d = reopen_device();
+    a = NULL;
+    STM_ASSERT_OK(stm_bootstrap_open(d, &a));
+    expect_count_matches_bitmap(a, base, TEST_EXPECTED_NODES - 1u);
+
+    /* Two orphans freed and one free node restored, so neither direction
+     * can hide behind the other. */
+    uint64_t gone = (q == p[3]) ? p[4] : p[3];
+    STM_ASSERT_OK(stm_bootstrap_reconcile_begin(a));
+    for (uint32_t i = 0; i < TEST_EXPECTED_NODES; i++) {
+        uint64_t pi = base + (uint64_t)i * TEST_NODE_BLOCKS;
+        if (pi != p[5] && pi != p[6])
+            STM_ASSERT_OK(stm_bootstrap_reconcile_mark(a, pi, TEST_NODE_BLOCKS));
+    }
+    uint64_t freed = 0;
+    STM_ASSERT_OK(stm_bootstrap_reconcile_end(a, &freed));
+    STM_ASSERT_EQ(freed, 2u);
+    STM_ASSERT_OK(stm_bootstrap_stats_get(a, &st));
+    STM_ASSERT_EQ(st.restored_nodes, 1u);   /* `gone`, free but marked */
+    bool al = false;
+    STM_ASSERT_OK(stm_bootstrap_is_allocated(a, gone, &al));
+    STM_ASSERT_TRUE(al);
+    expect_count_matches_bitmap(a, base, TEST_EXPECTED_NODES - 2u);
+
+    stm_bootstrap_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* A pool whose last bitmap byte is short: the recount at a commit and at
+ * an open must count the nodes in it. */
+STM_TEST(bootstrap_stats_count_covers_a_short_last_byte) {
+    make_tmp("counttail");
+    stm_bdev *d = open_fresh_device();
+    stm_bootstrap *a = make_alloc_sized(d, TEST_BOOTSTRAP_BYTES +
+                                           3u * TEST_NODE_BLOCKS * 4096u);
+    STM_ASSERT_TRUE(a != NULL);
+    if (!a) return;
+    const uint64_t nodes = 123u;
+    uint64_t q = 0;
+    STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q));
+    STM_ASSERT_EQ(q, test_node0());
+    uint64_t tail = test_node0() + 121u * TEST_NODE_BLOCKS;
+    STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, tail, &q));
+    STM_ASSERT_EQ(q, tail);
+    expect_count_of(a, nodes, 2);
+    STM_ASSERT_OK(stm_bootstrap_commit(a, 1));
+    expect_count_of(a, nodes, 2);
+    stm_bootstrap_close(a);
+    stm_bdev_close(d);
+
+    d = reopen_device();
+    a = NULL;
+    STM_ASSERT_OK(stm_bootstrap_open(d, &a));
+    expect_count_of(a, nodes, 2);
+    stm_bootstrap_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+typedef struct {
+    stm_bootstrap   *a;
+    atomic_bool      stop;
+    atomic_uint_fast64_t reads;
+    atomic_int       bad;
+} stats_reader;
+
+/* stm_fs_stats_get reads the pool's stats holding none of the locks that
+ * serialize its writers. */
+static void *stats_reader_thread(void *arg)
+{
+    stats_reader *r = arg;
+    uint64_t last_gen = 0;
+    while (!atomic_load(&r->stop)) {
+        stm_bootstrap_stats st;
+        if (stm_bootstrap_stats_get(r->a, &st) != STM_OK ||
+            st.allocated_nodes > st.total_nodes ||
+            st.allocated_nodes + st.free_nodes != st.total_nodes ||
+            st.header_slot_live > 1u || st.bitmap_slot_live > 1u ||
+            st.bitmap_gen < last_gen)
+            atomic_fetch_add(&r->bad, 1);
+        last_gen = st.bitmap_gen;
+        atomic_fetch_add(&r->reads, 1u);
+    }
+    return NULL;
+}
+
+/* Under a thread sanitizer this is the witness: the reader must not race
+ * the writer's reserve, free and commit. */
+STM_TEST(bootstrap_stats_read_beside_its_writer) {
+    make_tmp("statsrace");
+    stm_bdev *d = open_fresh_device();
+    stm_bootstrap *a = make_fresh_alloc(d);
+
+    stats_reader r = { .a = a };
+    atomic_init(&r.stop, false);
+    atomic_init(&r.reads, 0u);
+    atomic_init(&r.bad, 0);
+    pthread_t t;
+    STM_ASSERT_EQ(pthread_create(&t, NULL, stats_reader_thread, &r), 0);
+    while (atomic_load(&r.reads) == 0u) sched_yield();
+
+    uint64_t before = atomic_load(&r.reads);
+    /* Every writer of what stats_get reports: a reserve in a commit window
+     * (avail_take, as every metadata reserve on a mount is), a free, a
+     * finalize, an early reuse and a reconcile. */
+    uint64_t gen = 2;
+    for (int round = 0; round < 30; round++, gen += 2) {
+        stm_bootstrap_commit_defer_begin(a, gen);
+        uint64_t q[4];
+        for (int i = 0; i < 4; i++)
+            STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q[i]));
+        for (int i = 0; i < 4; i++)
+            STM_ASSERT_OK(stm_bootstrap_free(a, q[i], TEST_NODE_BLOCKS, gen));
+        STM_ASSERT_OK(stm_bootstrap_commit(a, gen));
+        STM_ASSERT_OK(stm_bootstrap_commit_defer_stage(a));
+        stm_bootstrap_commit_defer_finalize(a);
+    }
+    STM_ASSERT_OK(stm_bootstrap_commit(a, gen));   /* sweeps the last round */
+    /* A sanitizer sees a race only when the reader's access is in its shadow
+     * at the write, so each rare writer runs eight times. */
+    for (int round = 0; round < 8; round++, gen += 2) {
+        uint64_t q = 0, first = 0, second = 0;
+        STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &first));
+        STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &second));
+        while (stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q) == STM_OK) {}
+        STM_ASSERT_OK(stm_bootstrap_free(a, first, TEST_NODE_BLOCKS, gen));
+        STM_ASSERT_OK(stm_bootstrap_free(a, second, TEST_NODE_BLOCKS, gen));
+        stm_bootstrap_commit_defer_begin(a, gen + 1);
+        STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q));
+        STM_ASSERT_OK(stm_bootstrap_commit(a, gen + 1));
+        STM_ASSERT_OK(stm_bootstrap_commit_defer_stage(a));
+        stm_bootstrap_commit_defer_finalize(a);
+        STM_ASSERT_OK(stm_bootstrap_reconcile_begin(a));
+        STM_ASSERT_OK(stm_bootstrap_reconcile_mark(a, q, TEST_NODE_BLOCKS));
+        STM_ASSERT_OK(stm_bootstrap_reconcile_mark(a, first == q ? second : first,
+                                                   TEST_NODE_BLOCKS));
+        uint64_t freed = 0;
+        STM_ASSERT_OK(stm_bootstrap_reconcile_end(a, &freed));
+        STM_ASSERT_EQ(freed, TEST_EXPECTED_NODES - 2u);
+    }
+    uint64_t after = atomic_load(&r.reads);
+    atomic_store(&r.stop, true);
+    pthread_join(t, NULL);
+
+    STM_ASSERT_TRUE(after > before);
+    STM_ASSERT_EQ(atomic_load(&r.bad), 0);
+    stm_bootstrap_stats st;
+    STM_ASSERT_OK(stm_bootstrap_stats_get(a, &st));
+    STM_ASSERT_EQ(st.bitmap_gen, 39u);
+    STM_ASSERT_EQ(st.early_reclaimed_nodes, 16u);
+    STM_ASSERT_EQ(st.restored_nodes, 8u);
+    expect_count_of(a, TEST_EXPECTED_NODES, 2);
     stm_bootstrap_close(a);
     stm_bdev_close(d);
     unlink(g_tmp_path);

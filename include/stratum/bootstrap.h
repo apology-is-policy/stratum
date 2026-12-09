@@ -532,6 +532,11 @@ void stm_bootstrap_reconcile_abort(stm_bootstrap *a);
 /* Inspection.                                                                */
 /* ========================================================================= */
 
+/* Takes no lock and may run beside the pool's writers: it is called under
+ * the allocator's mutex, which a commit takes inside sync->lock, so it cannot
+ * take the locks that serialize them. Each field is a value it held during
+ * the call; two fields need not be from the same instant, but free_nodes is
+ * always total_nodes - allocated_nodes. */
 STM_MUST_USE
 stm_status stm_bootstrap_stats_get(const stm_bootstrap *a, stm_bootstrap_stats *out);
 
