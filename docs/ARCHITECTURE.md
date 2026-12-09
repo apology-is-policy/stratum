@@ -2655,6 +2655,19 @@ Users or operations can "hold" a snapshot to prevent accidental deletion:
 
 Holds are stored in a list attached to the snapshot entry.
 
+As built: a hold is a count on the entry (`hold_count`, written with the
+index; `stm_fs_hold_snapshot`), untagged. A send holds the snapshot it
+streams only while it walks the snapshot's tree, with a long hold kept in
+RAM only (`stm_snapshot_long_hold`; a crash drops it), which refuses the
+delete as a hold does: the walk takes no index lock, and only the delete
+frees the tree's nodes (OpenZFS's send long-holds its snapshot,
+`dsl_dataset_long_hold`, and a destroy of a long-held snapshot answers
+EBUSY). Past the walk the stream needs only its blocks, which the send's
+block hold keeps, so the snapshot may then be deleted while the stream
+runs. A rollback claims the newer snapshots it will delete
+(`stm_snapshot_claim`), so no hold of either kind lands on one between its
+check and the delete.
+
 ### 8.6 Clone mechanics
 
 Clones are writable snapshots. Creating a clone:
