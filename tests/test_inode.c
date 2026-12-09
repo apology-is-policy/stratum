@@ -31,6 +31,7 @@
 #include <stratum/crypto.h>
 #include <stratum/dataset.h>
 #include <stratum/inode.h>
+#include <stratum/inode_testing.h>
 #include <stratum/types.h>
 
 #include <pthread.h>
@@ -271,40 +272,41 @@ STM_TEST(inode_double_free_refused) {
 }
 
 STM_TEST(inode_alloc_prefers_reuse_with_gen_bump) {
-    /* P8-POSIX-1b AllocReused: free a slot then alloc — same ino
-     * comes back with si_gen += 1. next_ino unchanged across the
-     * reuse cycle. After all FREED slots are exhausted, alloc
-     * falls back to fresh at next_ino. Models inode.tla's
-     * AllocReused → AllocFresh fallback. */
+    /* AllocReused on the anchor: the highest record, freed, stays FREED
+     * and the next alloc takes it back with si_gen += 1, leaving next_ino
+     * alone; then alloc falls back to fresh at next_ino. A free below the
+     * highest record may be retired (vote 186; inode.tla Retire). */
     stm_inode_index *idx = inode_test_idx();
 
     uint64_t a = 0, b = 0, c = 0;
     STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &a));
     STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &b));
     STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &c));
-    STM_ASSERT_OK(stm_inode_free(idx, 1, b));
+    STM_ASSERT_OK(stm_inode_free(idx, 1, c));
 
-    /* next_ino remains 4 — alloc-reused does not bump it. */
     uint64_t next = 0;
     STM_ASSERT_OK(stm_inode_next_ino(idx, 1, &next));
     STM_ASSERT_EQ(next, (uint64_t)4);
 
-    /* Next alloc reuses ino=2 with si_gen=1. */
     uint64_t d = 0;
     STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &d));
-    STM_ASSERT_EQ(d, (uint64_t)2);
-
+    STM_ASSERT_EQ(d, (uint64_t)3);
     struct stm_inode_value v = {0};
     STM_ASSERT_OK(stm_inode_lookup(idx, 1, d, &v));
     STM_ASSERT_EQ(stm_load_le64(v.si_gen), (uint64_t)1);
 
-    /* No more FREED slots — next alloc falls back to fresh at 4. */
     uint64_t e = 0;
     STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &e));
     STM_ASSERT_EQ(e, (uint64_t)4);
-
     STM_ASSERT_OK(stm_inode_lookup(idx, 1, e, &v));
     STM_ASSERT_EQ(stm_load_le64(v.si_gen), (uint64_t)0);  /* fresh → gen=0 */
+
+    /* b is below the highest record: retired, not reused. */
+    STM_ASSERT_OK(stm_inode_free(idx, 1, b));
+    STM_ASSERT_OK(stm_inode_retire(idx, 1, b));
+    uint64_t f = 0;
+    STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &f));
+    STM_ASSERT_EQ(f, (uint64_t)5);
 
     inode_test_idx_close(idx);
 }
@@ -343,6 +345,7 @@ STM_TEST(inode_reuse_gen_monotonic_across_cycles) {
  * freed behind it. */
 STM_TEST(inode_reuse_scattered_lowest_first) {
     stm_inode_index *idx = inode_test_idx();
+    /* Freed and not retired: FREED records, reused by the scan. */
 
     /* Fresh inos 1..10 (gen 0). */
     for (unsigned i = 0; i < 10u; i++) {
@@ -1675,12 +1678,18 @@ STM_TEST(inode_cf2d_put_funnel_honest_ebusy_at_bound) {
  * ctx, fresh pin) and the alloc still reuses the freed ino. */
 STM_TEST(inode_cf2d_freed_scan_retries_injected_ebusy) {
     stm_inode_index *idx = inode_test_idx();
+    /* b freed and not retired; c, the anchor, is taken first by point
+     * lookup, so b is left to the scan. */
 
     uint64_t a = 0, b = 0, c = 0;
     STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &a));
     STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &b));
     STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &c));
     STM_ASSERT_OK(stm_inode_free(idx, 1, b));
+    STM_ASSERT_OK(stm_inode_free(idx, 1, c));
+    uint64_t again = 0;
+    STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &again));
+    STM_ASSERT_EQ(again, c);
 
     atomic_store(&eng_test_busy_countdown, 0);
     uint64_t d = 0;
@@ -1811,8 +1820,10 @@ STM_TEST(inode_cvers_reuse_is_monotonic) {
 STM_TEST(inode_reuse_after_raise_floors_starts_past_both_floors) {
     stm_inode_index *idx = inode_test_idx();
 
+    /* Each reuse here is of the anchor, the dataset's highest record
+     * (vote 186): a cycles while it is the highest, then b, made after
+     * it, is freed as the highest and reused. */
     uint64_t b = 0, a = 0;
-    STM_ASSERT_OK(stm_inode_alloc(idx, 4, 0100644, 0, 0, &b));
     STM_ASSERT_OK(stm_inode_alloc(idx, 4, 0100644, 0, 0, &a));
     for (int i = 0; i < 3; i++) {                       /* a: gen 3, cvers 3 */
         uint64_t again = 0;
@@ -1830,6 +1841,7 @@ STM_TEST(inode_reuse_after_raise_floors_starts_past_both_floors) {
     }
     uint32_t a_cvers = stm_load_le32(v.si_cvers);
     STM_ASSERT_EQ(a_cvers, (uint32_t)7);
+    STM_ASSERT_OK(stm_inode_alloc(idx, 4, 0100644, 0, 0, &b));
     STM_ASSERT_OK(stm_inode_free(idx, 4, b));           /* FREED, gen 0, cvers 0 */
     STM_ASSERT_OK(stm_inode_dsstate_raise_floors(idx, 4));
 
@@ -1841,6 +1853,351 @@ STM_TEST(inode_reuse_after_raise_floors_starts_past_both_floors) {
     STM_ASSERT_EQ(stm_load_le64(rv.si_gen), (uint64_t)4);
     STM_ASSERT_EQ(stm_load_le32(rv.si_cvers), a_cvers + 1u);
 
+    inode_test_idx_close(idx);
+}
+
+/* ------------------------------------------------------------------ */
+/* Vote 186 (OPEN-BUGS (bw); inode.tla Retire): a FREED record below   */
+/* the dataset's highest is deleted by stm_inode_retire and its ino     */
+/* never issued again; the highest stays FREED as the anchor, so the    */
+/* next_ino a mount derives stays above every retired ino.              */
+/* ------------------------------------------------------------------ */
+
+static void bwi_records(stm_inode_index *idx, size_t want_total,
+                        size_t want_freed)
+{
+    size_t total = 99, freed = 99;
+    STM_ASSERT_OK(stm_inode_records_for_test(idx, 1, &total, &freed));
+    STM_ASSERT_EQ(total, want_total);
+    STM_ASSERT_EQ(freed, want_freed);
+}
+
+static void bwi_free_retire(stm_inode_index *idx, uint64_t ino)
+{
+    STM_ASSERT_OK(stm_inode_free(idx, 1, ino));
+    STM_ASSERT_OK(stm_inode_retire(idx, 1, ino));
+}
+
+STM_TEST(inode_retire_below_the_highest_record_deletes_it) {
+    stm_inode_index *idx = inode_test_idx();
+    for (uint64_t i = 1; i <= 10u; i++) {
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &ino));
+        STM_ASSERT_EQ(ino, i);
+    }
+    for (uint64_t i = 1; i <= 9u; i++)
+        STM_ASSERT_OK(stm_inode_free(idx, 1, i));
+    bwi_records(idx, 10, 9);                /* freed, not yet retired */
+    for (uint64_t i = 1; i <= 9u; i++)
+        STM_ASSERT_OK(stm_inode_retire(idx, 1, i));
+    bwi_records(idx, 1, 0);
+    bwi_free_retire(idx, 10u);              /* the highest: the anchor */
+    bwi_records(idx, 1, 1);
+
+    for (uint64_t i = 0; i < 20u; i++) {
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &ino));
+        STM_ASSERT_EQ(ino, 10u + i);
+    }
+    bwi_records(idx, 20, 0);
+    inode_test_idx_close(idx);
+}
+
+STM_TEST(inode_retire_refuses_a_record_that_is_not_freed) {
+    stm_inode_index *idx = inode_test_idx();
+    uint64_t a = 0, b = 0;
+    STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &a));
+    STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &b));
+    STM_ASSERT_ERR(stm_inode_retire(idx, 1, a), STM_ENOENT);
+    STM_ASSERT_ERR(stm_inode_retire(idx, 1, 99u), STM_ENOENT);
+    STM_ASSERT_ERR(stm_inode_retire(idx, 0, a), STM_EINVAL);
+    STM_ASSERT_ERR(stm_inode_retire(NULL, 1, a), STM_EINVAL);
+    bwi_free_retire(idx, a);
+    STM_ASSERT_ERR(stm_inode_retire(idx, 1, a), STM_ENOENT);
+    bwi_records(idx, 1, 0);
+    inode_test_idx_close(idx);
+}
+
+/* The anchor is what keeps a retired ino from coming back after a
+ * remount re-derives next_ino from the records left. */
+STM_TEST(inode_retired_inos_stay_retired_across_a_remount) {
+    stm_inode_index *idx = inode_test_idx();
+    for (uint64_t i = 1; i <= 10u; i++) {
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &ino));
+    }
+    for (uint64_t i = 1; i <= 10u; i++)
+        bwi_free_retire(idx, i);
+    bwi_records(idx, 1, 1);
+    stm_inode_dsstate_invalidate(idx, 1);
+
+    uint64_t ino = 0;
+    STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &ino));
+    STM_ASSERT_EQ(ino, (uint64_t)10);
+    struct stm_inode_value v = {0};
+    STM_ASSERT_OK(stm_inode_lookup(idx, 1, ino, &v));
+    STM_ASSERT_EQ(stm_load_le64(v.si_gen), (uint64_t)1);
+    STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &ino));
+    STM_ASSERT_EQ(ino, (uint64_t)11);
+
+    /* Freed highest first: 11 anchors, then 10 retires below it. */
+    bwi_free_retire(idx, 11u);
+    bwi_free_retire(idx, 10u);
+    bwi_records(idx, 1, 1);
+    stm_inode_dsstate_invalidate(idx, 1);
+    for (unsigned i = 0; i < 3u; i++) {
+        STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &ino));
+        STM_ASSERT_TRUE(ino >= 11u);
+    }
+    inode_test_idx_close(idx);
+}
+
+/* The last link's unlink frees the record; a retire then deletes it. */
+STM_TEST(inode_unlink_to_zero_links_then_retire_deletes_it) {
+    stm_inode_index *idx = inode_test_idx();
+    uint64_t a = 0, b = 0, c = 0;
+    STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &a));
+    STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &b));
+    STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &c));
+    bool freed = false;
+    STM_ASSERT_OK(stm_inode_unlink(idx, 1, b, &freed));
+    STM_ASSERT_TRUE(freed);
+    bwi_records(idx, 3, 1);
+    STM_ASSERT_OK(stm_inode_retire(idx, 1, b));
+    bwi_records(idx, 2, 0);
+    struct stm_inode_value v = {0};
+    STM_ASSERT_ERR(stm_inode_lookup(idx, 1, b, &v), STM_ENOENT);
+    inode_test_idx_close(idx);
+}
+
+/* FREED records left unretired are found by the reuse scan in key
+ * order. Keys are le64, so 256 sorts below 1: a cursor kept in numeric
+ * order started the scan past 256 and never reused it. */
+STM_TEST(inode_unretired_freed_records_are_all_reused) {
+    stm_inode_index *idx = inode_test_idx();
+    for (uint64_t i = 1; i <= 300u; i++) {
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &ino));
+    }
+    STM_ASSERT_OK(stm_inode_free(idx, 1, 1u));
+    STM_ASSERT_OK(stm_inode_free(idx, 1, 256u));
+    stm_inode_dsstate_invalidate(idx, 1);
+    bwi_records(idx, 300, 2);
+
+    bool got1 = false, got256 = false;
+    for (unsigned i = 0; i < 2u; i++) {
+        uint64_t ino = 0;
+        STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &ino));
+        if (ino == 1u) got1 = true;
+        if (ino == 256u) got256 = true;
+        struct stm_inode_value v = {0};
+        STM_ASSERT_OK(stm_inode_lookup(idx, 1, ino, &v));
+        STM_ASSERT_EQ(stm_load_le64(v.si_gen), (uint64_t)1);
+    }
+    STM_ASSERT_TRUE(got1 && got256);
+    uint64_t fresh = 0;
+    STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &fresh));
+    STM_ASSERT_EQ(fresh, (uint64_t)301);
+    bwi_records(idx, 301, 0);
+    inode_test_idx_close(idx);
+}
+
+/* ------------------------------------------------------------------ */
+/* Votes 189, 190 ((bw) rounds 2-3): 9P's qid.path carries 32 bits of  */
+/* the ino. No ino above STM_INODE_INO_MAX is issued, and a FREED       */
+/* reserve sized from the live inodes keeps numbers for reuse.          */
+/* ------------------------------------------------------------------ */
+
+static uint64_t bwi_alloc(stm_inode_index *idx)
+{
+    uint64_t ino = 0;
+    STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &ino));
+    return ino;
+}
+
+/* Vote 190: retiring does not stop as next_ino nears the bound (a
+ * dataset that kept every freed record there walled its pool shut). One
+ * below STM_INODE_INO_MAX, a free below the highest is still deleted. */
+STM_TEST(inode_retire_keeps_retiring_near_the_ino_bound) {
+    stm_inode_index *idx = inode_test_idx();
+    uint64_t a = bwi_alloc(idx), b = bwi_alloc(idx);
+    STM_ASSERT_OK(stm_inode_set_next_ino_for_test(idx, 1,
+                                                  STM_INODE_INO_MAX - 1u));
+    STM_ASSERT_EQ(bwi_alloc(idx), STM_INODE_INO_MAX - 1u);
+    bwi_free_retire(idx, a);
+    bwi_records(idx, 2, 0);                         /* a deleted */
+    STM_ASSERT_EQ(bwi_alloc(idx), STM_INODE_INO_MAX);
+    bwi_free_retire(idx, b);
+    bwi_records(idx, 2, 0);                         /* b deleted */
+    inode_test_idx_close(idx);
+}
+
+/* The last fresh ino is STM_INODE_INO_MAX; past it a create reuses a
+ * FREED record or answers STM_ENOSPC, and the refusal changes nothing. */
+STM_TEST(inode_no_fresh_ino_past_the_qid_path_range) {
+    stm_inode_index *idx = inode_test_idx();
+    STM_ASSERT_EQ(STM_INODE_INO_MAX, (uint64_t)UINT32_MAX);
+    uint64_t a = bwi_alloc(idx);
+    STM_ASSERT_OK(stm_inode_set_next_ino_for_test(idx, 1, STM_INODE_INO_MAX));
+    uint64_t top = bwi_alloc(idx);
+    STM_ASSERT_EQ(top, STM_INODE_INO_MAX);
+    uint64_t ino = 77;
+    STM_ASSERT_ERR(stm_inode_alloc(idx, 1, 0100644, 0, 0, &ino), STM_ENOSPC);
+    STM_ASSERT_EQ(ino, (uint64_t)0);
+    STM_ASSERT_ERR(stm_inode_alloc_anon(idx, 1, 0100644, 0, 0, &ino),
+                   STM_ENOSPC);
+    bwi_records(idx, 2, 0);
+    uint64_t next = 0;
+    STM_ASSERT_OK(stm_inode_next_ino(idx, 1, &next));
+    STM_ASSERT_EQ(next, STM_INODE_INO_MAX + 1u);
+
+    /* Below 16 live inodes nothing is kept: a is retired, and with no
+     * FREED record and no fresh number the create is refused. */
+    bwi_free_retire(idx, a);
+    bwi_records(idx, 1, 0);
+    STM_ASSERT_ERR(stm_inode_alloc(idx, 1, 0100644, 0, 0, &ino), STM_ENOSPC);
+
+    bwi_free_retire(idx, top);                      /* the anchor */
+    STM_ASSERT_EQ(bwi_alloc(idx), top);
+    STM_ASSERT_ERR(stm_inode_alloc(idx, 1, 0100644, 0, 0, &ino), STM_ENOSPC);
+    inode_test_idx_close(idx);
+}
+
+/* A FREED record above STM_INODE_INO_MAX (none is written by Stratum; a
+ * damaged or foreign pool) is never reused: not as the anchor, not by the
+ * scan. */
+STM_TEST(inode_a_freed_record_past_the_bound_is_never_reused) {
+    stm_inode_index *idx = inode_test_idx();
+    (void)bwi_alloc(idx);
+    STM_ASSERT_OK(stm_inode_install_freed_for_test(idx, 1,
+                                                   STM_INODE_INO_MAX + 2u, 3u));
+    uint64_t ino = 77;
+    STM_ASSERT_ERR(stm_inode_alloc(idx, 1, 0100644, 0, 0, &ino), STM_ENOSPC);
+    STM_ASSERT_OK(stm_inode_install_freed_for_test(idx, 1,
+                                                   STM_INODE_INO_MAX + 1u, 3u));
+    STM_ASSERT_ERR(stm_inode_alloc(idx, 1, 0100644, 0, 0, &ino), STM_ENOSPC);
+    bwi_records(idx, 3, 2);
+    inode_test_idx_close(idx);
+}
+
+/* At the default cap, 40 live inodes keep 40 / 16 = 2 FREED records as
+ * frees go below the highest; the rest are deleted. The next two creates
+ * take the kept two back, the third is fresh. */
+STM_TEST(inode_reserve_keeps_a_share_of_the_live_inodes) {
+    stm_inode_index *idx = inode_test_idx();
+    for (uint64_t i = 1; i <= 40u; i++) STM_ASSERT_EQ(bwi_alloc(idx), i);
+    for (uint64_t i = 1; i <= 10u; i++) bwi_free_retire(idx, i);
+    bwi_records(idx, 32, 2);
+    STM_ASSERT_EQ(bwi_alloc(idx), (uint64_t)1);
+    STM_ASSERT_EQ(bwi_alloc(idx), (uint64_t)2);
+    STM_ASSERT_EQ(bwi_alloc(idx), (uint64_t)41);
+    bwi_records(idx, 33, 0);
+    inode_test_idx_close(idx);
+}
+
+/* The cap bounds the reserve however many inodes are live; a cap of 0
+ * keeps nothing. */
+STM_TEST(inode_reserve_never_outgrows_its_cap) {
+    stm_inode_index *idx = inode_test_idx();
+    stm_inode_set_freed_reserve_for_test(idx, 3u);
+    for (uint64_t i = 1; i <= 200u; i++) STM_ASSERT_EQ(bwi_alloc(idx), i);
+    for (uint64_t i = 1; i <= 10u; i++) bwi_free_retire(idx, i);
+    bwi_records(idx, 193, 3);
+    stm_inode_set_freed_reserve_for_test(idx, 0u);
+    bwi_free_retire(idx, 11u);
+    bwi_records(idx, 192, 3);                       /* 11 deleted */
+    inode_test_idx_close(idx);
+}
+
+/* The bound's exact edges: a FREED anchor at STM_INODE_INO_MAX + 1 is
+ * never taken, a FREED record at STM_INODE_INO_MAX is (2^32 would share
+ * the dataset's .snaps qid.path). */
+STM_TEST(inode_the_ino_bound_holds_at_its_exact_edges) {
+    stm_inode_index *idx = inode_test_idx();
+    (void)bwi_alloc(idx);
+    STM_ASSERT_OK(stm_inode_install_freed_for_test(idx, 1,
+                                                   STM_INODE_INO_MAX, 3u));
+    STM_ASSERT_OK(stm_inode_install_freed_for_test(idx, 1,
+                                                   STM_INODE_INO_MAX + 1u, 3u));
+    STM_ASSERT_EQ(bwi_alloc(idx), STM_INODE_INO_MAX);
+    uint64_t ino = 77;
+    STM_ASSERT_ERR(stm_inode_alloc(idx, 1, 0100644, 0, 0, &ino), STM_ENOSPC);
+    inode_test_idx_close(idx);
+}
+
+/* Vote 190: once the dataset holds more FREED records than its share, a
+ * record the reserve kept while it was larger is offered as a free's
+ * surplus -- never the anchor nor the ino the caller skips, and the one
+ * offered last only when no other is left, so one that cannot go does
+ * not stop the others and is offered again once it is alone. */
+STM_TEST(inode_a_kept_record_is_offered_once_the_share_shrinks) {
+    stm_inode_index *idx = inode_test_idx();
+    for (uint64_t i = 1; i <= 40u; i++) STM_ASSERT_EQ(bwi_alloc(idx), i);
+    bwi_free_retire(idx, 1u);
+    bwi_free_retire(idx, 2u);                       /* 38 live: both kept */
+    bwi_records(idx, 40, 2);
+    uint64_t v = 99, w = 99;
+    STM_ASSERT_OK(stm_inode_freed_surplus(idx, 1, 0, &v));
+    STM_ASSERT_EQ(v, (uint64_t)0);                  /* within the share */
+    for (uint64_t i = 3; i <= 24u; i++) bwi_free_retire(idx, i);
+    bwi_records(idx, 18, 2);                        /* 16 live: share 1 */
+    STM_ASSERT_OK(stm_inode_freed_surplus(idx, 1, 0, &v));
+    STM_ASSERT_TRUE(v == 1u || v == 2u);
+    STM_ASSERT_OK(stm_inode_freed_surplus(idx, 1, 0, &w));
+    STM_ASSERT_TRUE((w == 1u || w == 2u) && w != v);
+    uint64_t x = 99;
+    STM_ASSERT_OK(stm_inode_freed_surplus(idx, 1, v, &x));
+    STM_ASSERT_EQ(x, w);                /* v skipped: w, alone, again */
+    STM_ASSERT_OK(stm_inode_retire(idx, 1, w));
+    bwi_records(idx, 17, 1);
+    STM_ASSERT_OK(stm_inode_freed_surplus(idx, 1, 0, &x));
+    STM_ASSERT_EQ(x, (uint64_t)0);                  /* within it again */
+    bwi_free_retire(idx, 40u);                      /* the anchor */
+    bwi_records(idx, 17, 2);                        /* 15 live: share 0 */
+    STM_ASSERT_OK(stm_inode_freed_surplus(idx, 1, 0, &x));
+    STM_ASSERT_EQ(x, v);
+    STM_ASSERT_OK(stm_inode_freed_surplus(idx, 1, v, &x));
+    STM_ASSERT_EQ(x, (uint64_t)0);                  /* never the anchor */
+    inode_test_idx_close(idx);
+}
+
+struct bwi_pin_try {
+    stm_inode_index *idx;
+    uint64_t         ino;
+    stm_status       rc;
+};
+
+static void *bwi_pin_freed_try_thread(void *arg)
+{
+    struct bwi_pin_try *p = arg;
+    stm_inode_handle *h = NULL;
+    p->rc = stm_inode_pin_freed_try(p->idx, 1, p->ino, &h);
+    if (p->rc == STM_OK) stm_inode_unpin(p->idx, h);
+    return NULL;
+}
+
+/* The surplus retire's pin: held on a FREED record only, refused on an
+ * allocated one or none, STM_EBUSY to another thread while held (the
+ * holder's own retry is the platform's: EDEADLK on macOS); the usual pin
+ * refuses a FREED record. */
+STM_TEST(inode_pin_freed_try_holds_only_a_freed_record) {
+    stm_inode_index *idx = inode_test_idx();
+    STM_ASSERT_EQ(bwi_alloc(idx), (uint64_t)1);
+    STM_ASSERT_EQ(bwi_alloc(idx), (uint64_t)2);
+    STM_ASSERT_OK(stm_inode_free(idx, 1, 1u));
+    stm_inode_handle *h = NULL, *h2 = NULL;
+    STM_ASSERT_OK(stm_inode_pin_freed_try(idx, 1, 1u, &h));
+    struct bwi_pin_try p = { .idx = idx, .ino = 1u, .rc = STM_OK };
+    pthread_t t;
+    STM_ASSERT_EQ(pthread_create(&t, NULL, bwi_pin_freed_try_thread, &p), 0);
+    STM_ASSERT_EQ(pthread_join(t, NULL), 0);
+    STM_ASSERT_ERR(p.rc, STM_EBUSY);
+    STM_ASSERT_ERR(stm_inode_pin_freed_try(idx, 1, 2u, &h2), STM_ENOENT);
+    STM_ASSERT_ERR(stm_inode_pin_freed_try(idx, 1, 77u, &h2), STM_ENOENT);
+    STM_ASSERT_ERR(stm_inode_pin_try(idx, 1, 1u, &h2), STM_ENOENT);
+    stm_inode_unpin(idx, h);
+    STM_ASSERT_OK(stm_inode_pin_freed_try(idx, 1, 1u, &h));
+    stm_inode_unpin(idx, h);
     inode_test_idx_close(idx);
 }
 

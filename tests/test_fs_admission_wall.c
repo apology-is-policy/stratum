@@ -53,8 +53,7 @@
 
 /* The fill tests' files: BN_PER_DIR to a directory "s<k>" under `root`,
  * each holding one extent, so that deleting a directory's files and then
- * the directory removes records from the tree (an unlink alone leaves a
- * freed inode and a tombstone, which later creates reuse). */
+ * the directory removes inode, dirent and extent records from the tree. */
 #define BN_PER_DIR   16u
 #define BN_FILE_LEN  4096u
 
@@ -175,8 +174,7 @@ STM_TEST(fs_a_full_metadata_area_can_still_be_cut_down) {
         if (!fs) return;
     }
     /* The space the deletes gave back takes creates again: at least half
-     * as many files (the freed inode records stay, and the creates reuse
-     * them). */
+     * as many files. */
     unsigned again = 0, more = 0;
     STM_ASSERT_OK(bn_fill(fs, ds, root, dirs, files / 2u, &more, &again));
     STM_ASSERT_TRUE(again >= files / 2u);

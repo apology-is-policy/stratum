@@ -19,9 +19,12 @@
  * decrypt rather than relying on the key prefix.
  *
  * Values (256 bytes): the full `struct stm_inode_value`. FREED state is
- * encoded inline via `STM_INO_FLAG_FREED` in si_flags; a FREED record
- * is upserted, never engine-deleted, so AllocReused can re-issue the
- * ino with a bumped gen.
+ * encoded inline via `STM_INO_FLAG_FREED` in si_flags. A free upserts
+ * the record FREED; stm_inode_retire deletes a FREED record below the
+ * dataset's highest record, retiring the ino for good, so the next_ino
+ * a mount derives from the highest record stays past every retired ino;
+ * AllocReused re-issues a FREED record with a bumped gen (vote 186,
+ * inode.tla EnableRetireModel; OPEN-BUGS (bw)).
  *
  * inode.tla's allocator state machine — alloc / free / link / unlink /
  * materialize, the (ino, si_gen) tuple-uniqueness invariant — is
@@ -104,22 +107,24 @@ typedef struct {
      * keeps the max (in_seed_dsstate_locked), so AllocFresh never
      * re-issues an ino the discarded tree handed out. */
     uint64_t  freed_count;
-    /* Lower bound on the ino of any FREED record (invariant: no FREED
-     * record has ino < freed_scan_lo). The AllocReused scan starts here
+    /* Lower bound, in the engine's key order (in_key_order: inos are
+     * keyed little-endian), on every FREED record (invariant: no FREED
+     * record sorts before freed_scan_lo). The AllocReused scan starts here
      * instead of ino 0, so consuming freed inos in key order does not
      * re-walk the consumed prefix. Always >= 1 and <= every freed ino, so
      * the scan is STRICTLY never broader than the old from-0 scan.
      * Amortized-O(1) for the sequential / storm reuse patterns (the common
      * case); the worst case -- an adversarial free-high-while-cursor-low
      * interleave -- is bounded by, and never worse than, the pre-fix from-0
-     * O(N) scan. Maintained: lowered to `ino` on a free below it; advanced
-     * to the consumed ino on reuse. Only meaningful when freed_count > 0
-     * (else the scan is gated off). */
+     * O(N) scan. Maintained: set to `ino` on a free that sorts before it
+     * (or is the only FREED record); advanced to the ino the scan consumed.
+     * Only meaningful when freed_count > 0 (else the scan is gated off). */
     uint64_t  freed_scan_lo;
     /* What a snapshot rollback leaves behind for the rest of the mount
      * (stm_inode_dsstate_raise_floors): one past every si_gen and
-     * si_cvers the discarded tree held, and next_ino past every ino it
-     * held. A reuse stamps a gen of at least gen_floor and every cvers
+     * si_cvers the discarded tree held or a retire deleted this mount
+     * (retired_gen_floor, retired_cvers_floor), and next_ino past every
+     * ino it held. A reuse stamps a gen of at least gen_floor and every cvers
      * stamp is at least cvers_floor, so no (ino, si_gen) a 9P fid may
      * still hold and no (ino, si_cvers) a Larder entry may still hold is
      * issued again (inode.tla Rollback).
@@ -127,6 +132,33 @@ typedef struct {
      * is enough. 0 until a rollback; monotone; the re-seed keeps them. */
     uint64_t  gen_floor;
     uint64_t  cvers_floor;
+    /* Vote 186: one past the largest si_gen and si_cvers stm_inode_retire
+     * deleted this mount (0: none). The rollback's scan cannot see a
+     * deleted record, and a retired ino the rolled-back tree still holds
+     * would otherwise be stamped again with a value a holder of the
+     * retired incarnation has; raise_floors folds these in. Monotone;
+     * the re-seed keeps them; RAM, like the floors. */
+    uint64_t  retired_gen_floor;
+    uint64_t  retired_cvers_floor;
+    /* Vote 186: the highest ino a record exists for (0: none), and that
+     * record's ino when it is FREED (the anchor; 0: none). A free at or
+     * above max_rec makes the record the anchor; stm_inode_retire deletes
+     * a FREED record only below it. A record exists at max_rec whenever
+     * it is nonzero: only a fresh alloc raises it, to the record it just
+     * wrote, and a retire never deletes the record there -- so the highest
+     * record, and the next_ino a mount derives from it, never fall below
+     * a retired ino. Seeded with the highest record's ino. */
+    uint64_t  max_rec;
+    uint64_t  anchor_ino;
+    /* Vote 189: records in the subspace, FREED included; seeded by the
+     * scan, ++ on a fresh alloc, -- on a retire. Less freed_count it is
+     * the live inodes the FREED reserve is sized from (stm_inode_retire). */
+    uint64_t  rec_count;
+    /* Vote 190: where stm_inode_freed_surplus looks next, in key order:
+     * the FREED record it last offered, which the next look passes over
+     * so one that cannot go (busy, or something still keyed to it) does
+     * not stop the others (0: start at freed_scan_lo). */
+    uint64_t  surplus_lo;
 } stm_inode_dsstate;
 
 /* P9.5-PARALLEL-3 impl-1: per-inode lock slot. Refcounted; lives in a
@@ -176,6 +208,10 @@ struct stm_inode_index {
      * stm_inode_index_attach_dataset_index; alive for the inode index's
      * lifetime. NULL pre-attach — every op refuses with STM_EINVAL. */
     stm_dataset_index  *ds_idx;
+
+    /* The cap on each dataset's FREED reserve, STM_INODE_FREED_RESERVE; a
+     * test hook may change it. Under lock. */
+    uint64_t            freed_reserve;
 };
 
 static inline pthread_mutex_t *idx_lock(const stm_inode_index *idx) {
@@ -229,6 +265,12 @@ static stm_inode_dsstate *get_or_create_dsstate(stm_inode_index *idx,
     s->freed_scan_lo = 1u;        /* lowest valid ino */
     s->gen_floor     = 0u;
     s->cvers_floor   = 0u;
+    s->retired_gen_floor   = 0u;
+    s->retired_cvers_floor = 0u;
+    s->max_rec       = 0u;
+    s->anchor_ino    = 0u;
+    s->rec_count     = 0u;
+    s->surplus_lo    = 0u;
     return s;
 }
 
@@ -508,6 +550,42 @@ static stm_status in_engine_put(stm_inode_index *idx,
     return rc;
 }
 
+/* Engine delete of the record at (ds, ino). Caller holds idx->lock. */
+static stm_status in_engine_del(stm_inode_index *idx, uint64_t ds,
+                                uint64_t ino) {
+    stm_btree_engine *eng = NULL;
+    stm_status es = in_get_engine_locked(idx, ds, &eng);
+    if (es != STM_OK) return es;
+
+    uint8_t key[IN_KEY_LEN];
+    stm_status ks = in_encode_key(ino, key);
+    if (ks != STM_OK) return ks;
+
+    stm_ebr_thread *ebr = stm_ebr_thread_current();
+    if (!ebr) return STM_ENOMEM;
+    stm_status rc = STM_EBUSY;
+    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
+         attempt++) {
+        stm_ebr_enter(ebr);
+        rc = stm_btree_engine_delete_concurrent(eng, ebr, key, IN_KEY_LEN);
+        stm_ebr_exit(ebr);
+        if (rc != STM_EBUSY) break;
+        sched_yield();
+    }
+    return rc;
+}
+
+/* An ino's place in the engine's bytewise key order: the key holds it
+ * little-endian, so the order is that of its byte-reversed value. */
+static uint64_t in_key_order(uint64_t ino) {
+    uint64_t r = 0;
+    for (int i = 0; i < 8; i++) {
+        r = (r << 8) | (ino & 0xffu);
+        ino >>= 8;
+    }
+    return r;
+}
+
 /*
  * AllocReused FREED-ino scan (inode.tla AllocReused). scan_range over
  * [tag||0 .. tag||UINT64_MAX] (the full INODE subspace, since the per-
@@ -526,6 +604,11 @@ typedef struct {
     uint32_t   prior_cvers;   /* L1/Larder: freed record's content-version */
     uint64_t   origin_ds;     /* in_validate_value's */
     stm_status err;
+    /* stm_inode_freed_surplus: any FREED record below `below` but the two
+     * skipped, reusable or not. */
+    bool       surplus;
+    uint64_t   below;
+    uint64_t   skip_a, skip_b;
 } in_freed_ctx;
 
 static int in_freed_cb(const void *k, size_t klen,
@@ -551,8 +634,16 @@ static int in_freed_cb(const void *k, size_t klen,
     }
     uint32_t flags = stm_load_le32(val.si_flags);
     if (!(flags & STM_INO_FLAG_FREED)) return 0;         /* ALLOCATED — skip */
+    if (c->surplus) {
+        if (ino >= c->below || ino == c->skip_a || ino == c->skip_b)
+            return 0;
+        c->found = true;
+        c->ino   = ino;
+        return 1;
+    }
     uint64_t prior_gen = stm_load_le64(val.si_gen);
     if (prior_gen == UINT64_MAX) return 0;               /* would wrap — skip */
+    if (ino > STM_INODE_INO_MAX) return 0;               /* past qid.path — skip */
     c->found      = true;
     c->ino        = ino;
     c->prior_gen  = prior_gen;
@@ -561,8 +652,9 @@ static int in_freed_cb(const void *k, size_t klen,
 }
 
 /* Caller holds idx->lock. Scans the INODE subspace from `lo_ino` upward for
- * the first FREED record (the dsstate freed_scan_lo cursor bounds the start
- * so a reuse burst does not re-walk consumed inos).
+ * the first FREED record `c`'s mode takes (a reuse's, or with c->surplus
+ * stm_inode_freed_surplus's); the dsstate freed_scan_lo cursor bounds the
+ * start so a reuse burst does not re-walk consumed inos.
  *
  * CF-2c: EBR-pinned concurrent scan (no serial_mu — a FREED scan on the
  * alloc path must not suppress the mini-consolidation under the pool;
@@ -570,15 +662,8 @@ static int in_freed_cb(const void *k, size_t klen,
  * writer on the shared per-dataset engine surfaces STM_EBUSY; bounded
  * whole-scan retry with a fresh pin + reset ctx per attempt, honest
  * STM_EBUSY at the bound (STM_BTREE_ENGINE_EBUSY_RETRY_MAX contract). */
-static stm_status in_find_freed(stm_inode_index *idx, uint64_t ds,
-                                uint64_t lo_ino,
-                                bool *out_found, uint64_t *out_ino,
-                                uint64_t *out_prior_gen,
-                                uint32_t *out_prior_cvers) {
-    *out_found       = false;
-    *out_ino         = 0;
-    *out_prior_gen   = 0;
-    *out_prior_cvers = 0;
+static stm_status in_scan_freed(stm_inode_index *idx, uint64_t ds,
+                                uint64_t lo_ino, in_freed_ctx *c) {
     stm_btree_engine *eng = NULL;
     stm_status es = in_get_engine_locked(idx, ds, &eng);
     if (es != STM_OK) return es;
@@ -591,25 +676,43 @@ static stm_status in_find_freed(stm_inode_index *idx, uint64_t ds,
 
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) return STM_ENOMEM;
-    in_freed_ctx c = {0};
-    const uint64_t origin = in_origin_ds(idx, ds);
+    in_freed_ctx base = *c;
+    base.ds          = ds;
+    base.found       = false;
+    base.ino         = 0;
+    base.prior_gen   = 0;
+    base.prior_cvers = 0;
+    base.origin_ds   = in_origin_ds(idx, ds);
+    base.err         = STM_OK;
     stm_status ss = STM_EBUSY;
     for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
          attempt++) {
-        c = (in_freed_ctx){ .ds = ds, .found = false, .ino = 0,
-                            .prior_gen = 0, .prior_cvers = 0,
-                            .origin_ds = origin, .err = STM_OK };
+        *c = base;
         stm_ebr_enter(ebr);
         ss = stm_btree_engine_scan_range_concurrent(eng, ebr,
                                                     lo, IN_KEY_LEN,
                                                     hi, IN_KEY_LEN,
-                                                    in_freed_cb, &c);
+                                                    in_freed_cb, c);
         stm_ebr_exit(ebr);
         if (ss != STM_EBUSY) break;
         sched_yield();
     }
     if (ss != STM_OK) return ss;
-    if (c.err != STM_OK) return c.err;
+    return c->err;
+}
+
+static stm_status in_find_freed(stm_inode_index *idx, uint64_t ds,
+                                uint64_t lo_ino,
+                                bool *out_found, uint64_t *out_ino,
+                                uint64_t *out_prior_gen,
+                                uint32_t *out_prior_cvers) {
+    *out_found       = false;
+    *out_ino         = 0;
+    *out_prior_gen   = 0;
+    *out_prior_cvers = 0;
+    in_freed_ctx c = {0};
+    stm_status ss = in_scan_freed(idx, ds, lo_ino, &c);
+    if (ss != STM_OK) return ss;
     *out_found       = c.found;
     *out_ino         = c.ino;
     *out_prior_gen   = c.prior_gen;
@@ -626,7 +729,10 @@ typedef struct {
     uint64_t   ds;
     uint64_t   max_ino_plus_one;   /* next_ino candidate */
     uint64_t   freed_count;        /* FREED records seen during the seed scan */
-    uint64_t   min_freed;          /* lowest FREED ino (UINT64_MAX if none) */
+    uint64_t   records;            /* every record seen */
+    uint64_t   min_freed;          /* first FREED ino in key order (UINT64_MAX if none) */
+    uint64_t   max_rec;            /* highest ino with a record (0 if none) */
+    bool       max_rec_freed;      /* ... and that record is FREED */
     bool       any;                /* at least one record */
     uint64_t   max_gen;            /* largest si_gen of any record */
     uint32_t   max_cvers;          /* largest si_cvers of any record */
@@ -650,9 +756,15 @@ static int in_seed_cb(const void *k, size_t klen,
     stm_status vs = in_validate_value(&val, c->ds, c->origin_ds, ino);
     if (vs != STM_OK) { c->err = vs; return 1; }
     if (ino + 1u > c->max_ino_plus_one) c->max_ino_plus_one = ino + 1u;
-    if (stm_load_le32(val.si_flags) & STM_INO_FLAG_FREED) {
+    c->records++;
+    bool is_freed = (stm_load_le32(val.si_flags) & STM_INO_FLAG_FREED) != 0;
+    if (is_freed) {
         c->freed_count++;
-        if (ino < c->min_freed) c->min_freed = ino;
+        if (in_key_order(ino) < in_key_order(c->min_freed)) c->min_freed = ino;
+    }
+    if (ino > c->max_rec) {
+        c->max_rec = ino;
+        c->max_rec_freed = is_freed;
     }
     uint64_t g  = stm_load_le64(val.si_gen);
     uint32_t cv = stm_load_le32(val.si_cvers);
@@ -684,7 +796,11 @@ static stm_status in_seed_dsstate_locked(stm_inode_index *idx,
     if (ss != STM_OK) return ss;
     s->next_ino      = c.max_ino_plus_one;
     s->freed_count   = c.freed_count;
+    s->rec_count     = c.records;
     s->freed_scan_lo = (c.freed_count > 0u) ? c.min_freed : 1u;
+    s->max_rec       = c.max_rec;
+    s->anchor_ino    = c.max_rec_freed ? c.max_rec : 0u;
+    s->surplus_lo    = 0u;
     s->seeded        = true;
     return STM_OK;
 }
@@ -692,6 +808,39 @@ static stm_status in_seed_dsstate_locked(stm_inode_index *idx,
 #ifdef STRATUM_BUILD_TESTING_HOOKS
 static stm_inode_seed_hook seed_hook;
 static void *seed_hook_arg;
+
+void stm_inode_set_freed_reserve_for_test(stm_inode_index *idx,
+                                          uint64_t reserve) {
+    must_lock(idx_lock(idx));
+    idx->freed_reserve = reserve;
+    must_unlock(idx_lock(idx));
+}
+
+stm_status stm_inode_set_next_ino_for_test(stm_inode_index *idx,
+                                           uint64_t dataset_id,
+                                           uint64_t next_ino) {
+    must_lock(idx_lock(idx));
+    stm_inode_dsstate *s = get_or_create_dsstate(idx, dataset_id);
+    stm_status rc = s ? STM_OK : STM_ENOMEM;
+    if (rc == STM_OK && !s->seeded) rc = in_seed_dsstate_locked(idx, s);
+    if (rc == STM_OK && next_ino < s->next_ino) rc = STM_EINVAL;
+    if (rc == STM_OK) s->next_ino = next_ino;
+    must_unlock(idx_lock(idx));
+    return rc;
+}
+
+stm_status stm_inode_install_freed_for_test(stm_inode_index *idx,
+                                            uint64_t dataset_id,
+                                            uint64_t ino, uint64_t gen) {
+    struct stm_inode_value v;
+    in_init_value(&v, dataset_id, ino, gen, 0100644u, 0u, 0u, 0u,
+                  (uint32_t)STM_INO_FLAG_FREED);
+    must_lock(idx_lock(idx));
+    stm_status rc = in_engine_put(idx, dataset_id, ino, &v);
+    must_unlock(idx_lock(idx));
+    if (rc == STM_OK) stm_inode_dsstate_invalidate(idx, dataset_id);
+    return rc;
+}
 
 void stm_inode_set_seed_hook_for_test(stm_inode_seed_hook fn, void *arg) {
     seed_hook = fn;
@@ -727,7 +876,9 @@ static stm_status in_scan_dsstate_locked(stm_inode_index *idx,
          attempt++) {
         c = (in_seed_ctx){ .ds = s->dataset_id,
                            .max_ino_plus_one = s->next_ino,
-                           .freed_count = 0u, .min_freed = UINT64_MAX,
+                           .freed_count = 0u, .records = 0u,
+                           .min_freed = UINT64_MAX,
+                           .max_rec = 0u, .max_rec_freed = false,
                            .any = false, .max_gen = 0u, .max_cvers = 0u,
                            .origin_ds = origin, .err = STM_OK };
         stm_ebr_enter(ebr);
@@ -791,6 +942,7 @@ stm_inode_index *stm_inode_index_create(void) {
         free(idx);
         return NULL;
     }
+    idx->freed_reserve = STM_INODE_FREED_RESERVE;
     return idx;
 }
 
@@ -880,7 +1032,30 @@ static stm_status in_alloc_common(stm_inode_index *idx, uint64_t dataset_id,
     bool     freed = false;
     uint64_t freed_ino = 0, freed_prior_gen = 0;
     uint32_t freed_prior_cvers = 0;   /* L1/Larder: reuse seeds cvers=prior+1 */
-    if (s->freed_count > 0u) {
+    bool     by_scan = false;
+    if (s->anchor_ino != 0u) {
+        /* Vote 186: the anchor is the one FREED record frees still make;
+         * a point lookup, not the scan. */
+        struct stm_inode_value av;
+        bool af = false;
+        stm_status as = in_engine_get(idx, dataset_id, s->anchor_ino,
+                                      &av, &af);
+        if (as != STM_OK) {
+            must_unlock(idx_lock(idx));
+            return as;
+        }
+        if (af && (stm_load_le32(av.si_flags) & STM_INO_FLAG_FREED) &&
+            stm_load_le64(av.si_gen) != UINT64_MAX &&
+            s->anchor_ino <= STM_INODE_INO_MAX) {
+            freed             = true;
+            freed_ino         = s->anchor_ino;
+            freed_prior_gen   = stm_load_le64(av.si_gen);
+            freed_prior_cvers = stm_load_le32(av.si_cvers);
+        } else {
+            s->anchor_ino = 0u;
+        }
+    }
+    if (!freed && s->freed_count > 0u) {
         stm_status fs = in_find_freed(idx, dataset_id, s->freed_scan_lo,
                                       &freed, &freed_ino, &freed_prior_gen,
                                       &freed_prior_cvers);
@@ -888,6 +1063,7 @@ static stm_status in_alloc_common(stm_inode_index *idx, uint64_t dataset_id,
             must_unlock(idx_lock(idx));
             return fs;
         }
+        by_scan = freed;
     }
 
     uint32_t nlink = anon ? 0u : 1u;
@@ -907,9 +1083,9 @@ static stm_status in_alloc_common(stm_inode_index *idx, uint64_t dataset_id,
          * memset seeded cvers=0 (correct for AllocFresh); reuse bumps. */
         v.si_cvers = stm_store_le32(in_cvers_next(s, freed_prior_cvers));
     } else {
-        /* AllocFresh path: ino = next_ino[ds]. UINT64_MAX is reserved
-         * as the saturation sentinel (inode.h R69 P3-1). */
-        if (s->next_ino == UINT64_MAX) {
+        /* AllocFresh path: ino = next_ino[ds], never past what 9P's
+         * qid.path can carry (inode.h STM_INODE_INO_MAX). */
+        if (s->next_ino > STM_INODE_INO_MAX) {
             must_unlock(idx_lock(idx));
             return STM_ENOSPC;
         }
@@ -929,9 +1105,12 @@ static stm_status in_alloc_common(stm_inode_index *idx, uint64_t dataset_id,
     if (!freed) {
         s->next_ino = chosen + 1u;            /* bump only on the fresh
                                                * path, only after success */
-    } else if (s->freed_count > 0u) {
-        s->freed_count--;                     /* a FREED record was reused */
-        s->freed_scan_lo = chosen;            /* skip the consumed prefix next scan */
+        if (chosen > s->max_rec) s->max_rec = chosen;
+        s->rec_count++;
+    } else {
+        if (s->freed_count > 0u) s->freed_count--;  /* a FREED record was reused */
+        if (by_scan) s->freed_scan_lo = chosen;     /* skip the consumed prefix */
+        if (chosen == s->anchor_ino) s->anchor_ino = 0u;
     }
     *out_ino = chosen;
     must_unlock(idx_lock(idx));
@@ -991,6 +1170,128 @@ stm_status stm_inode_materialize(stm_inode_index *idx, uint64_t dataset_id,
     return ps;
 }
 
+/* Free the record of `ino`, whose FREED value is *v: it stays FREED, for
+ * AllocReused, until stm_inode_retire deletes it (vote 186, OPEN-BUGS
+ * (bw); inode.tla Free, Retire). Only the dataset's highest record
+ * becomes the anchor: it can never be retired. An unseeded slot whose
+ * seed fails is counted by the later seed. Caller holds idx->lock. */
+static stm_status in_free_record_locked(stm_inode_index *idx, uint64_t ds,
+                                        uint64_t ino,
+                                        const struct stm_inode_value *v) {
+    stm_inode_dsstate *s = get_or_create_dsstate(idx, ds);
+    if (s && !s->seeded) (void)in_seed_dsstate_locked(idx, s);
+    stm_status ps = in_engine_put(idx, ds, ino, v);
+    if (ps == STM_OK && s && s->seeded) {
+        if (s->freed_count == 0u ||
+            in_key_order(ino) < in_key_order(s->freed_scan_lo))
+            s->freed_scan_lo = ino;
+        s->freed_count++;
+        if (ino >= s->max_rec) {
+            s->max_rec = ino;
+            s->anchor_ino = ino;
+        }
+    }
+    return ps;
+}
+
+/* Votes 189, 190: the FREED records dataset `s` keeps for reuse, sized
+ * from its live inodes now because a kept record holds its space at a
+ * full pool. Caller holds idx->lock; s is seeded. */
+static uint64_t in_reserve_keep(const stm_inode_index *idx,
+                                const stm_inode_dsstate *s) {
+    uint64_t live = s->rec_count > s->freed_count
+                  ? s->rec_count - s->freed_count : 0u;
+    uint64_t keep = live / STM_INODE_FREED_RESERVE_DIV;
+    return keep > idx->freed_reserve ? idx->freed_reserve : keep;
+}
+
+stm_status stm_inode_retire(stm_inode_index *idx, uint64_t dataset_id,
+                            uint64_t ino) {
+    if (!idx) return STM_EINVAL;
+    if (dataset_id == 0 || ino == 0) return STM_EINVAL;
+
+    must_lock(idx_lock(idx));
+    if (idx->ds_idx == NULL) { must_unlock(idx_lock(idx)); return STM_EINVAL; }
+    stm_inode_dsstate *s = get_or_create_dsstate(idx, dataset_id);
+    if (!s) { must_unlock(idx_lock(idx)); return STM_ENOMEM; }
+    if (!s->seeded) {
+        stm_status ss = in_seed_dsstate_locked(idx, s);
+        if (ss != STM_OK) { must_unlock(idx_lock(idx)); return ss; }
+    }
+    struct stm_inode_value v;
+    bool found = false;
+    stm_status gs = in_engine_get(idx, dataset_id, ino, &v, &found);
+    if (gs != STM_OK) { must_unlock(idx_lock(idx)); return gs; }
+    if (!found || !(stm_load_le32(v.si_flags) & STM_INO_FLAG_FREED)) {
+        must_unlock(idx_lock(idx));
+        return STM_ENOENT;
+    }
+    /* A record above it outlives it, so the next_ino a mount derives stays
+     * past the retired ino; the highest stays, the anchor. The reserve
+     * keeps numbers for reuse (inode.h). */
+    if (ino >= s->max_rec || s->freed_count <= in_reserve_keep(idx, s)) {
+        must_unlock(idx_lock(idx));
+        return STM_OK;
+    }
+    stm_status d = in_engine_del(idx, dataset_id, ino);
+    if (d == STM_OK) {
+        if (s->freed_count > 0u) s->freed_count--;
+        if (s->rec_count > 0u) s->rec_count--;
+        if (s->anchor_ino == ino) s->anchor_ino = 0u;
+        uint64_t g = stm_load_le64(v.si_gen);
+        g = g == UINT64_MAX ? UINT64_MAX : g + 1u;
+        if (g > s->retired_gen_floor) s->retired_gen_floor = g;
+        uint64_t cv = (uint64_t)stm_load_le32(v.si_cvers) + 1u;
+        if (cv > s->retired_cvers_floor) s->retired_cvers_floor = cv;
+    }
+    must_unlock(idx_lock(idx));
+    return d;
+}
+
+stm_status stm_inode_freed_surplus(stm_inode_index *idx, uint64_t dataset_id,
+                                   uint64_t skip_ino, uint64_t *out_ino) {
+    if (!idx || !out_ino) return STM_EINVAL;
+    *out_ino = 0u;
+    if (dataset_id == 0) return STM_EINVAL;
+
+    must_lock(idx_lock(idx));
+    if (idx->ds_idx == NULL) { must_unlock(idx_lock(idx)); return STM_EINVAL; }
+    stm_inode_dsstate *s = get_or_create_dsstate(idx, dataset_id);
+    if (!s) { must_unlock(idx_lock(idx)); return STM_ENOMEM; }
+    if (!s->seeded) {
+        stm_status ss = in_seed_dsstate_locked(idx, s);
+        if (ss != STM_OK) { must_unlock(idx_lock(idx)); return ss; }
+    }
+    /* The anchor is no candidate, so a dataset whose only FREED record it
+     * is skips the scan. */
+    uint64_t anchors = s->anchor_ino != 0u ? 1u : 0u;
+    if (s->freed_count <= anchors ||
+        s->freed_count <= in_reserve_keep(idx, s)) {
+        must_unlock(idx_lock(idx));
+        return STM_OK;
+    }
+    /* Past the last record offered, then from the start (every FREED
+     * record sorts at or after freed_scan_lo). The first scan passes
+     * over the one offered last, so a record that stays keyed or busy
+     * cannot hold back the others; the second reaches it only when no
+     * other candidate is left, and then offers it again. */
+    in_freed_ctx c = { .surplus = true, .below = s->max_rec,
+                       .skip_a = skip_ino, .skip_b = s->surplus_lo };
+    stm_status fs = STM_OK;
+    if (s->surplus_lo != 0u)
+        fs = in_scan_freed(idx, dataset_id, s->surplus_lo, &c);
+    if (fs == STM_OK && !c.found) {
+        c.skip_b = 0u;
+        fs = in_scan_freed(idx, dataset_id, s->freed_scan_lo, &c);
+    }
+    if (fs == STM_OK && c.found) {
+        s->surplus_lo = c.ino;
+        *out_ino = c.ino;
+    }
+    must_unlock(idx_lock(idx));
+    return fs;
+}
+
 stm_status stm_inode_free(stm_inode_index *idx, uint64_t dataset_id,
                              uint64_t ino) {
     if (!idx) return STM_EINVAL;
@@ -1011,7 +1312,8 @@ stm_status stm_inode_free(stm_inode_index *idx, uint64_t dataset_id,
 
     /* Encode FREED state in si_flags so the on-disk record carries
      * the lifecycle bit. Clear nlink (a freed inode has zero links);
-     * gen is preserved for the next AllocReused's bump.
+     * gen is preserved for the next AllocReused's bump (when the record
+     * is kept: in_free_record_locked).
      *
      * R85 P0-1: ALSO clear STM_INO_FLAG_ORPHAN — the decoder enforces
      * FREED+ORPHAN as structurally inconsistent (orphans are an
@@ -1022,17 +1324,7 @@ stm_status stm_inode_free(stm_inode_index *idx, uint64_t dataset_id,
             ~(uint32_t)STM_INO_FLAG_ORPHAN;
     v.si_flags = stm_store_le32(flags);
     v.si_nlink = stm_store_le32(0u);
-    stm_status ps = in_engine_put(idx, dataset_id, ino, &v);
-    if (ps == STM_OK) {
-        /* A record became FREED -> recyclable by AllocReused. Count it so
-         * the alloc scan-gate sees it (find_dsstate, not get_or_create:
-         * if unseeded, the lazy seed tallies this record when it runs). */
-        stm_inode_dsstate *s = find_dsstate(idx, dataset_id);
-        if (s && s->seeded) {
-            s->freed_count++;
-            if (ino < s->freed_scan_lo) s->freed_scan_lo = ino;
-        }
-    }
+    stm_status ps = in_free_record_locked(idx, dataset_id, ino, &v);
     must_unlock(idx_lock(idx));
     return ps;
 }
@@ -1118,18 +1410,9 @@ stm_status stm_inode_unlink(stm_inode_index *idx, uint64_t dataset_id,
     } else {
         v.si_nlink = stm_store_le32(new_nlink);
     }
-    stm_status ps = in_engine_put(idx, dataset_id, ino, &v);
-    if (ps == STM_OK) {
-        if (out_freed) *out_freed = cascade;
-        if (cascade) {
-            /* Cascade-free transitioned the record to FREED -- recyclable. */
-            stm_inode_dsstate *s = find_dsstate(idx, dataset_id);
-            if (s && s->seeded) {
-                s->freed_count++;
-                if (ino < s->freed_scan_lo) s->freed_scan_lo = ino;
-            }
-        }
-    }
+    stm_status ps = cascade ? in_free_record_locked(idx, dataset_id, ino, &v)
+                            : in_engine_put(idx, dataset_id, ino, &v);
+    if (ps == STM_OK && out_freed) *out_freed = cascade;
     must_unlock(idx_lock(idx));
     return ps;
 }
@@ -1503,6 +1786,11 @@ stm_status stm_inode_dsstate_raise_floors(stm_inode_index *idx,
         uint64_t cv = (uint64_t)c.max_cvers + 1u;
         if (cv > s->cvers_floor) s->cvers_floor = cv;
     }
+    /* The records retired this mount are not in the scan. */
+    if (s->retired_gen_floor > s->gen_floor)
+        s->gen_floor = s->retired_gen_floor;
+    if (s->retired_cvers_floor > s->cvers_floor)
+        s->cvers_floor = s->retired_cvers_floor;
     must_unlock(idx_lock(idx));
     return rc;
 }
@@ -1624,9 +1912,11 @@ static void handle_release_locked(stm_inode_index *idx,
  * The existence pre-check + TOCTOU re-validate are identical for both
  * modes: a reader pinning a freed inode gets STM_ENOENT exactly like a
  * writer. `try_only` (exclusive only) refuses a held lock with
- * STM_EBUSY instead of waiting for it. */
+ * STM_EBUSY instead of waiting for it. `freed` pins a FREED record
+ * instead, and refuses an allocated one (stm_inode_pin_freed_try). */
 static stm_status inode_pin_mode(stm_inode_index *idx, uint64_t dataset_id,
                                     uint64_t ino, bool shared, bool try_only,
+                                    bool freed,
                                     stm_inode_handle **out_handle) {
     if (!idx || !out_handle) return STM_EINVAL;
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
@@ -1646,7 +1936,8 @@ static stm_status inode_pin_mode(stm_inode_index *idx, uint64_t dataset_id,
         must_unlock(idx_lock(idx));
         return gs;
     }
-    if (!found || (stm_load_le32(v.si_flags) & STM_INO_FLAG_FREED)) {
+    if (!found ||
+        ((stm_load_le32(v.si_flags) & STM_INO_FLAG_FREED) != 0u) != freed) {
         must_unlock(idx_lock(idx));
         return STM_ENOENT;
     }
@@ -1678,7 +1969,7 @@ static stm_status inode_pin_mode(stm_inode_index *idx, uint64_t dataset_id,
     found = false;
     gs = in_engine_get(idx, dataset_id, ino, &v, &found);
     if (gs != STM_OK || !found ||
-        (stm_load_le32(v.si_flags) & STM_INO_FLAG_FREED)) {
+        ((stm_load_le32(v.si_flags) & STM_INO_FLAG_FREED) != 0u) != freed) {
         stm_status rc = (gs != STM_OK) ? gs : STM_ENOENT;
         must_unlock(idx_lock(idx));
         stm_rwlock_unlock(&h->rw);
@@ -1696,20 +1987,27 @@ static stm_status inode_pin_mode(stm_inode_index *idx, uint64_t dataset_id,
 stm_status stm_inode_pin(stm_inode_index *idx, uint64_t dataset_id,
                             uint64_t ino, stm_inode_handle **out_handle) {
     return inode_pin_mode(idx, dataset_id, ino, /*shared=*/false,
-                          /*try_only=*/false, out_handle);
+                          /*try_only=*/false, /*freed=*/false, out_handle);
 }
 
 stm_status stm_inode_pin_try(stm_inode_index *idx, uint64_t dataset_id,
                                 uint64_t ino, stm_inode_handle **out_handle) {
     return inode_pin_mode(idx, dataset_id, ino, /*shared=*/false,
-                          /*try_only=*/true, out_handle);
+                          /*try_only=*/true, /*freed=*/false, out_handle);
+}
+
+stm_status stm_inode_pin_freed_try(stm_inode_index *idx, uint64_t dataset_id,
+                                   uint64_t ino,
+                                   stm_inode_handle **out_handle) {
+    return inode_pin_mode(idx, dataset_id, ino, /*shared=*/false,
+                          /*try_only=*/true, /*freed=*/true, out_handle);
 }
 
 stm_status stm_inode_pin_shared(stm_inode_index *idx, uint64_t dataset_id,
                                    uint64_t ino,
                                    stm_inode_handle **out_handle) {
     return inode_pin_mode(idx, dataset_id, ino, /*shared=*/true,
-                          /*try_only=*/false, out_handle);
+                          /*try_only=*/false, /*freed=*/false, out_handle);
 }
 
 void stm_inode_unpin(stm_inode_index *idx, stm_inode_handle *handle) {
@@ -1912,3 +2210,59 @@ stm_status stm_inode_verify_engine_at(stm_inode_index *idx, uint64_t dataset_id,
     must_unlock(idx_lock(idx));
     return s != STM_OK ? s : c.err;
 }
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+typedef struct {
+    size_t     total;
+    size_t     freed;
+    stm_status err;
+} in_rec_ctx;
+
+static int in_rec_cb(const void *k, size_t klen,
+                     const void *v, size_t vlen, void *ctx_) {
+    in_rec_ctx *c = ctx_;
+    uint64_t ino = 0;
+    if (in_decode_key(k, klen, &ino) != STM_OK || vlen != IN_VAL_LEN) {
+        c->err = STM_ECORRUPT;
+        return 1;
+    }
+    struct stm_inode_value val;
+    memcpy(&val, v, IN_VAL_LEN);
+    c->total++;
+    if (stm_load_le32(val.si_flags) & STM_INO_FLAG_FREED) c->freed++;
+    return 0;
+}
+
+stm_status stm_inode_records_for_test(stm_inode_index *idx,
+                                      uint64_t dataset_id,
+                                      size_t *out_total, size_t *out_freed) {
+    if (!idx || !out_total || !out_freed || dataset_id == 0)
+        return STM_EINVAL;
+    *out_total = 0;
+    *out_freed = 0;
+    must_lock(idx_lock(idx));
+    stm_btree_engine *eng = NULL;
+    stm_status es = in_get_engine_locked(idx, dataset_id, &eng);
+    if (es != STM_OK) {
+        must_unlock(idx_lock(idx));
+        return es;
+    }
+    uint8_t lo[IN_KEY_LEN], hi[IN_KEY_LEN];
+    stm_status k1 = in_encode_key(0u, lo);
+    stm_status k2 = in_encode_key(UINT64_MAX, hi);
+    if (k1 != STM_OK || k2 != STM_OK) {
+        must_unlock(idx_lock(idx));
+        return k1 != STM_OK ? k1 : k2;
+    }
+    in_rec_ctx c = { .total = 0, .freed = 0, .err = STM_OK };
+    stm_status ss = stm_btree_engine_scan_range(eng, lo, IN_KEY_LEN,
+                                                hi, IN_KEY_LEN,
+                                                in_rec_cb, &c);
+    must_unlock(idx_lock(idx));
+    if (ss != STM_OK) return ss;
+    if (c.err != STM_OK) return c.err;
+    *out_total = c.total;
+    *out_freed = c.freed;
+    return STM_OK;
+}
+#endif /* STRATUM_BUILD_TESTING_HOOKS */

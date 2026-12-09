@@ -92,10 +92,16 @@ in place — POSIX default). `flags` selects POSIX shape:
 `STM_XATTR_FLAG_CREATE` refuses if exists; `STM_XATTR_FLAG_REPLACE`
 refuses if absent. Models `xattr.tla::Set`.
 
-`stm_xattr_remove` walks for the live match, replaces the slot with a
-**TOMBSTONE** (NOT EMPTY — that would break colliding names at higher
-probe indices per `xattr.tla::BuggyUnlinkUsesEmpty`). Models
-`xattr.tla::Remove`.
+`stm_xattr_remove` walks for the live match and removes it by the
+dirent rule (vote 186, OPEN-BUGS (bw); 17-dirent.md): **deleted**,
+with the tombstones that leaves dead, when the forward walk meets
+EMPTY; a **TOMBSTONE** when a live record comes first (EMPTY would
+cut off a colliding name further on,
+`xattr.tla::BuggyUnlinkUsesEmpty`). A slot the walk cannot read
+counts as one that guards. The record's own delete is first;
+a failed trim after it is counted (`trims_abandoned`) and the remove
+answers OK. `stm_xattr_remove_bounded` caps the trims; fs removexattr
+passes 2. Models `xattr.tla::Remove` / `RemoveFail`.
 
 `stm_xattr_drop_for_ino` is the inode-free hook: drops EVERY record
 (live + tombstone) keyed at `(dataset_id, ino, *)`. The key carries no
@@ -230,8 +236,11 @@ Value (variable-length, 16 + name_len + value_len):
 
 - `BuggyUnlinkUsesEmpty`: Remove writes EMPTY instead of TOMBSTONE
   → colliding name at higher probe becomes unreachable (Lookup stops
-  at first EMPTY). Refused at write-site: Remove always writes
-  TOMBSTONE.
+  at first EMPTY). Refused at write-site: Remove deletes only when
+  the forward walk meets EMPTY.
+- `BuggyRemoveKeepsDeadTombstone` (pre-vote-186) → `NoDeadTombstone`;
+  `BuggyTrimWhenGuarded` and `BuggyTrimBeforeDelete` →
+  `LookupAgreesWithPairs`.
 - `BuggyCreateOverwritesNoProbe`: Set installs at probe 0 without
   walking the chain → silent overwrite of colliding occupant.
   Refused at write-site: Set walks the chain from probe 0.
@@ -287,7 +296,8 @@ concern, not a chain-integrity invariant.
   Set on an existing name replaces in place (no chain growth).
 
 Spec actions: `Set` (with `flags ∈ {0, CREATE, REPLACE}`), `Remove`
-(writes TOMBSTONE), `LookupWalk` (read), `DropForIno` (cascade-free).
+(delete or TOMBSTONE, plus trims), `RemoveFail`, `LookupWalk` (read),
+`DropForIno` (cascade-free).
 
 Buggy variants enumerate the three canonical chain-integrity failure
 modes (UnlinkUsesEmpty / CreateOverwritesNoProbe /
@@ -299,7 +309,8 @@ LookupStopsOnTombstone) — each trips its targeted invariant within
 | Spec action | Impl function | File |
 |---|---|---|
 | `Set` | `stm_xattr_set` | `src/xattr/xattr.c` |
-| `Remove` | `stm_xattr_remove` | same |
+| `Remove` | `stm_xattr_remove_bounded` (`xa_plan_remove_locked`, `xa_remove_at_locked`) | same |
+| `RemoveFail` | `xa_remove_at_locked`'s failed delete / abandoned trims | same |
 | `LookupWalk` | `stm_xattr_get` | same |
 | `DropForIno` | `stm_xattr_drop_for_ino` | same |
 | `Reachable` invariant | chain walk in `stm_xattr_get` | same |
@@ -310,7 +321,10 @@ LookupStopsOnTombstone) — each trips its targeted invariant within
 - `tests/test_xattr.c` — direct unit coverage. Set / Get / Remove /
   List / DropForIno happy paths + every refusal + the canonical
   chain-integrity scenarios (collide-on-hash + tombstone-preserves-
-  reachability + replace-in-place + listxattr-skips-tombstones).
+  reachability + replace-in-place + listxattr-skips-tombstones) + the
+  vote-186 remove (unique-name churn, a whole chain, a failed remove
+  or trim, trims after the record, the cap, a slot that cannot be
+  read).
   9.7-impl-1c-iv: persistence-roundtrip tests retired (the
   persistence path is now the dataset_index's). Four new
   attach-lifecycle tests added: `xattr_routes_via_dataset_engine`

@@ -307,9 +307,15 @@ stm_status stm_dirent_lookup_concurrent(const stm_dirent_index *idx,
 /*
  * Unlink `name` from directory `dir_ino`. Models `dirent.tla::Unlink`.
  *
- * Walks the chain to find the live record matching `name`, replaces
- * the slot with a TOMBSTONE (NOT EMPTY — that would break colliding
- * names at higher probe indices per dirent.tla::BuggyUnlinkUsesEmpty).
+ * Walks the chain to find the live record matching `name`. When a
+ * record or whiteout follows it before an EMPTY (within
+ * STM_DIRENT_PROBE_MAX slots), the slot becomes a TOMBSTONE (NOT EMPTY —
+ * that would break colliding names at higher probe indices per
+ * dirent.tla::BuggyUnlinkUsesEmpty). Otherwise the record is deleted,
+ * and so are the tombstones its delete leaves dead: the run directly
+ * before it, and the run after it when that run ends at an EMPTY
+ * (vote 186). The record goes first; a failed trim after it leaves a
+ * dead tombstone and still answers STM_OK.
  *
  * Refusals:
  *   - NULL idx OR NULL name (STM_EINVAL).
@@ -321,6 +327,18 @@ STM_MUST_USE
 stm_status stm_dirent_unlink(stm_dirent_index *idx,
                                  uint64_t dataset_id, uint64_t dir_ino,
                                  const uint8_t *name, uint8_t name_len);
+
+/*
+ * stm_dirent_unlink with at most `max_trims` tombstone deletes past the
+ * record's own (the run before it first). The rest stay: dead, which no
+ * lookup or listing notices. A caller that admits writes up front
+ * claims the cap. Same refusals.
+ */
+STM_MUST_USE
+stm_status stm_dirent_unlink_bounded(stm_dirent_index *idx,
+                                     uint64_t dataset_id, uint64_t dir_ino,
+                                     const uint8_t *name, uint8_t name_len,
+                                     uint32_t max_trims);
 
 /*
  * P8-POSIX-9b: atomically swap the (child_ino, child_gen, child_type)

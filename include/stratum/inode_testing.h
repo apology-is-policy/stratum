@@ -10,6 +10,7 @@
 #define STRATUM_V2_INODE_TESTING_H
 
 #include <stratum/types.h>
+#include <stratum/inode.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -29,6 +30,27 @@ typedef void (*stm_inode_seed_hook)(uint64_t dataset_id,
                                     const struct stm_btree_engine *engine,
                                     void *arg);
 void stm_inode_set_seed_hook_for_test(stm_inode_seed_hook fn, void *arg);
+
+/* Change the cap on how many FREED records each dataset keeps before
+ * stm_inode_retire deletes any (STM_INODE_FREED_RESERVE; the live-inode
+ * share still applies). 0: every retire below the highest record
+ * deletes. */
+void stm_inode_set_freed_reserve_for_test(stm_inode_index *idx,
+                                          uint64_t reserve);
+
+/* Write a FREED record for `ino` at `gen` directly, whatever its number
+ * (as a damaged or foreign pool might hold), then drop the dataset's
+ * cached seed so the next alloc reads it. */
+stm_status stm_inode_install_freed_for_test(stm_inode_index *idx,
+                                            uint64_t dataset_id,
+                                            uint64_t ino, uint64_t gen);
+
+/* Seed the dataset's allocator if it is not, then raise its next_ino to
+ * `next_ino`, as if that many inos had been issued. STM_EINVAL if that
+ * would lower it; the seed's errors verbatim. */
+stm_status stm_inode_set_next_ino_for_test(stm_inode_index *idx,
+                                           uint64_t dataset_id,
+                                           uint64_t next_ino);
 #endif
 
 #ifdef __cplusplus

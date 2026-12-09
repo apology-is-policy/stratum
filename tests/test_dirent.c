@@ -465,6 +465,11 @@ STM_TEST(dirent_r73_p2_1_drop_for_dir_clears_records_and_tombstones) {
     STM_ASSERT_OK(stm_dirent_alloc(idx, 1, 2, (const uint8_t *)"c", 1,
                                        102, 0, STM_DT_REG));
     STM_ASSERT_OK(stm_dirent_unlink(idx, 1, 2, (const uint8_t *)"b", 1));
+    /* An unlink deletes now (vote 186); the tombstone at b's home is one
+     * a pool written before it holds. */
+    STM_ASSERT_OK(stm_dirent_install_at_probe_for_test(
+            idx, 1, 2, stm_dirent_fnv1a64_for_test((const uint8_t *)"b", 1),
+            NULL, 0, 0, 0, 0, STM_DIRENT_FLAG_TOMBSTONE));
     STM_ASSERT_OK(stm_dirent_alloc(idx, 1, 3, (const uint8_t *)"x", 1,
                                        200, 0, STM_DT_REG));
 
@@ -1773,6 +1778,339 @@ STM_TEST(dirent_a_create_over_its_own_whiteouts_leaves_one_slot) {
     uint64_t ino = 0;
     STM_ASSERT_ERR(stm_dirent_lookup(idx, 1, 100, (const uint8_t *)"baz", 3,
                                      &ino, NULL, NULL), STM_ENOENT);
+    di_test_idx_close(idx);
+}
+
+/* ------------------------------------------------------------------ */
+/* Vote 186 (OPEN-BUGS (bw)): an unlink deletes its record, keeping a  */
+/* tombstone only where a record past it is reached through it, and   */
+/* trims the tombstones its delete leaves dead (dirent.tla Unlink).    */
+/* Collision chains use the forced hash, as dirent_collide3.cfg's      */
+/* HashABC_0; its low byte 0xff puts head+1 below head bytewise.       */
+/* ------------------------------------------------------------------ */
+
+#define BW_H 0x12345678abcdefffull
+
+static stm_dirent_slot bw_slot(stm_dirent_index *idx, uint64_t dir,
+                               uint64_t probe)
+{
+    stm_dirent_slot k = STM_DIRENT_SLOT_EMPTY;
+    STM_ASSERT_OK(stm_dirent_slot_for_test(idx, 1, dir, probe, &k));
+    return k;
+}
+
+static void bw_alloc(stm_dirent_index *idx, uint64_t dir, const char *nm,
+                     uint64_t ino)
+{
+    STM_ASSERT_OK(stm_dirent_alloc(idx, 1, dir, (const uint8_t *)nm,
+                                   (uint8_t)strlen(nm), ino, 0, STM_DT_REG));
+}
+
+static stm_status bw_unlink(stm_dirent_index *idx, uint64_t dir,
+                            const char *nm)
+{
+    return stm_dirent_unlink(idx, 1, dir, (const uint8_t *)nm,
+                             (uint8_t)strlen(nm));
+}
+
+static uint64_t bw_lookup(stm_dirent_index *idx, uint64_t dir, const char *nm)
+{
+    uint64_t ino = 0;
+    stm_status s = stm_dirent_lookup(idx, 1, dir, (const uint8_t *)nm,
+                                     (uint8_t)strlen(nm), &ino, NULL, NULL);
+    return s == STM_OK ? ino : 0u;
+}
+
+static size_t bw_records(stm_dirent_index *idx, uint64_t dir)
+{
+    size_t n = 0;
+    STM_ASSERT_OK(stm_dirent_records_for_dir(idx, 1, dir, &n));
+    return n;
+}
+
+/* a, b, c on one chain, then a and b unlinked: two guarding tombstones
+ * before c. */
+static void bw_two_tombstones_then_c(stm_dirent_index *idx, uint64_t dir)
+{
+    bw_alloc(idx, dir, "a", 11);
+    bw_alloc(idx, dir, "b", 12);
+    bw_alloc(idx, dir, "c", 13);
+    STM_ASSERT_OK(bw_unlink(idx, dir, "a"));
+    STM_ASSERT_OK(bw_unlink(idx, dir, "b"));
+    STM_ASSERT_EQ(bw_slot(idx, dir, BW_H),      STM_DIRENT_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(bw_slot(idx, dir, BW_H + 1u), STM_DIRENT_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(bw_slot(idx, dir, BW_H + 2u), STM_DIRENT_SLOT_LIVE);
+    STM_ASSERT_EQ(bw_lookup(idx, dir, "c"), (uint64_t)13);
+}
+
+/* The leak itself: create-and-unlink of unique names left one tombstone
+ * per name, so a long-lived directory grew without bound. */
+STM_TEST(dirent_unique_name_churn_leaves_no_records) {
+    stm_dirent_index *idx = di_test_idx();
+    char nm[32];
+    for (unsigned i = 0; i < 8u; i++) {
+        snprintf(nm, sizeof nm, "keep%u", i);
+        bw_alloc(idx, 2, nm, 100u + i);
+    }
+    for (unsigned i = 0; i < 512u; i++) {
+        snprintf(nm, sizeof nm, "churn-%u", i);
+        bw_alloc(idx, 2, nm, 1000u + i);
+        STM_ASSERT_OK(bw_unlink(idx, 2, nm));
+    }
+    STM_ASSERT_EQ(bw_records(idx, 2), (size_t)8);
+    for (unsigned i = 0; i < 8u; i++) {
+        snprintf(nm, sizeof nm, "keep%u", i);
+        STM_ASSERT_EQ(bw_lookup(idx, 2, nm), (uint64_t)(100u + i));
+    }
+    di_test_idx_close(idx);
+}
+
+/* dirent_collide3: the last unlink of a chain deletes its record and the
+ * two tombstones before it, which nothing reaches any more. */
+STM_TEST(dirent_unlinking_a_whole_chain_empties_it) {
+    stm_dirent_index *idx = di_test_idx();
+    stm_dirent_force_hash_for_test(idx, true, BW_H);
+    bw_two_tombstones_then_c(idx, 2);
+    STM_ASSERT_OK(bw_unlink(idx, 2, "c"));
+    for (uint64_t k = 0; k < 3u; k++)
+        STM_ASSERT_EQ(bw_slot(idx, 2, BW_H + k), STM_DIRENT_SLOT_EMPTY);
+    STM_ASSERT_EQ(bw_records(idx, 2), (size_t)0);
+    STM_ASSERT_EQ(stm_dirent_trims_abandoned_for_test(idx), (uint64_t)0);
+    di_test_idx_close(idx);
+}
+
+/* A tombstone that guards c stays, and so does the one before it: the
+ * unlink of b becomes a tombstone and trims nothing
+ * (dirent_trim_when_guarded_buggy.cfg). */
+STM_TEST(dirent_a_guarding_tombstone_survives_the_next_unlink) {
+    stm_dirent_index *idx = di_test_idx();
+    stm_dirent_force_hash_for_test(idx, true, BW_H);
+    bw_two_tombstones_then_c(idx, 2);
+    STM_ASSERT_EQ(bw_records(idx, 2), (size_t)3);
+    di_test_idx_close(idx);
+}
+
+/* The record's own delete goes first. When it fails the name is intact:
+ * the tombstones before it, which it is reached through, are untouched
+ * (dirent_trim_before_delete_buggy.cfg). */
+STM_TEST(dirent_a_failed_unlink_leaves_the_name_reachable) {
+    stm_dirent_index *idx = di_test_idx();
+    stm_dirent_force_hash_for_test(idx, true, BW_H);
+    bw_two_tombstones_then_c(idx, 2);
+    stm_dirent_fail_next_unlink_for_test(idx, STM_EIO, 0, STM_OK);
+    STM_ASSERT_ERR(bw_unlink(idx, 2, "c"), STM_EIO);
+    STM_ASSERT_EQ(bw_lookup(idx, 2, "c"), (uint64_t)13);
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H),      STM_DIRENT_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H + 1u), STM_DIRENT_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H + 2u), STM_DIRENT_SLOT_LIVE);
+    STM_ASSERT_OK(bw_unlink(idx, 2, "c"));
+    STM_ASSERT_EQ(bw_records(idx, 2), (size_t)0);
+    di_test_idx_close(idx);
+}
+
+/* A trim that fails after the name is gone answers OK and leaves a dead
+ * tombstone, counted; the trims go nearest first; a later unlink whose
+ * walk reaches a dead tombstone clears it. */
+STM_TEST(dirent_a_failed_trim_leaves_a_counted_dead_tombstone) {
+    stm_dirent_index *idx = di_test_idx();
+    stm_dirent_force_hash_for_test(idx, true, BW_H);
+
+    bw_two_tombstones_then_c(idx, 2);
+    stm_dirent_fail_next_unlink_for_test(idx, STM_OK, 0, STM_EIO);
+    STM_ASSERT_OK(bw_unlink(idx, 2, "c"));
+    STM_ASSERT_EQ(bw_lookup(idx, 2, "c"), (uint64_t)0);
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H + 2u), STM_DIRENT_SLOT_EMPTY);
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H + 1u), STM_DIRENT_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H),      STM_DIRENT_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(stm_dirent_trims_abandoned_for_test(idx), (uint64_t)2);
+
+    bw_two_tombstones_then_c(idx, 3);
+    stm_dirent_fail_next_unlink_for_test(idx, STM_OK, 1, STM_EIO);
+    STM_ASSERT_OK(bw_unlink(idx, 3, "c"));
+    STM_ASSERT_EQ(bw_slot(idx, 3, BW_H + 2u), STM_DIRENT_SLOT_EMPTY);
+    STM_ASSERT_EQ(bw_slot(idx, 3, BW_H + 1u), STM_DIRENT_SLOT_EMPTY);
+    STM_ASSERT_EQ(bw_slot(idx, 3, BW_H),      STM_DIRENT_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(stm_dirent_trims_abandoned_for_test(idx), (uint64_t)3);
+
+    /* d reuses the dead tombstone at the head; its unlink then empties
+     * the chain. */
+    bw_alloc(idx, 3, "d", 14);
+    STM_ASSERT_EQ(bw_slot(idx, 3, BW_H), STM_DIRENT_SLOT_LIVE);
+    STM_ASSERT_OK(bw_unlink(idx, 3, "d"));
+    STM_ASSERT_EQ(bw_records(idx, 3), (size_t)0);
+    di_test_idx_close(idx);
+}
+
+/* Tombstones an older writer left past the record, before an EMPTY,
+ * guard nothing: the unlink trims them too. */
+STM_TEST(dirent_unlink_trims_dead_tombstones_after_it) {
+    stm_dirent_index *idx = di_test_idx();
+    stm_dirent_force_hash_for_test(idx, true, BW_H);
+    bw_alloc(idx, 2, "a", 11);
+    for (uint64_t k = 1; k <= 2u; k++)
+        STM_ASSERT_OK(stm_dirent_install_at_probe_for_test(
+                idx, 1, 2, BW_H + k, NULL, 0, 0, 0, 0,
+                STM_DIRENT_FLAG_TOMBSTONE));
+    STM_ASSERT_EQ(bw_records(idx, 2), (size_t)3);
+    STM_ASSERT_OK(bw_unlink(idx, 2, "a"));
+    STM_ASSERT_EQ(bw_records(idx, 2), (size_t)0);
+    di_test_idx_close(idx);
+}
+
+/* A run of tombstones that fills the rest of the window may guard past
+ * it: the record goes, the run stays. */
+STM_TEST(dirent_unlink_keeps_a_full_window_of_tombstones) {
+    stm_dirent_index *idx = di_test_idx();
+    stm_dirent_force_hash_for_test(idx, true, BW_H);
+    bw_alloc(idx, 2, "a", 11);
+    for (uint64_t k = 1; k < STM_DIRENT_PROBE_MAX; k++)
+        STM_ASSERT_OK(stm_dirent_install_at_probe_for_test(
+                idx, 1, 2, BW_H + k, NULL, 0, 0, 0, 0,
+                STM_DIRENT_FLAG_TOMBSTONE));
+    STM_ASSERT_OK(bw_unlink(idx, 2, "a"));
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H), STM_DIRENT_SLOT_EMPTY);
+    STM_ASSERT_EQ(bw_records(idx, 2), (size_t)(STM_DIRENT_PROBE_MAX - 1u));
+    di_test_idx_close(idx);
+}
+
+/* The run that stays may be the only way to a record past the window:
+ * "far" hashes one past the record and sits at its last probe, behind 63
+ * tombstones, one past the record's own window. */
+STM_TEST(dirent_a_full_window_of_tombstones_still_reaches_past_it) {
+    stm_dirent_index *idx = di_test_idx();
+    const uint64_t far_slot = BW_H + STM_DIRENT_PROBE_MAX;
+    STM_ASSERT_OK(stm_dirent_install_at_probe_for_test(
+            idx, 1, 2, far_slot, (const uint8_t *)"far", 3, 77, 0,
+            STM_DT_REG, 0));
+    for (uint64_t k = 1; k < STM_DIRENT_PROBE_MAX; k++)
+        STM_ASSERT_OK(stm_dirent_install_at_probe_for_test(
+                idx, 1, 2, BW_H + k, NULL, 0, 0, 0, 0,
+                STM_DIRENT_FLAG_TOMBSTONE));
+    stm_dirent_force_hash_for_test(idx, true, BW_H + 1u);
+    STM_ASSERT_EQ(bw_lookup(idx, 2, "far"), (uint64_t)77);
+    stm_dirent_force_hash_for_test(idx, true, BW_H);
+    bw_alloc(idx, 2, "a", 11);
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H), STM_DIRENT_SLOT_LIVE);
+    STM_ASSERT_OK(bw_unlink(idx, 2, "a"));
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H), STM_DIRENT_SLOT_EMPTY);
+    STM_ASSERT_EQ(bw_records(idx, 2), (size_t)STM_DIRENT_PROBE_MAX);
+    stm_dirent_force_hash_for_test(idx, true, BW_H + 1u);
+    STM_ASSERT_EQ(bw_lookup(idx, 2, "far"), (uint64_t)77);
+    di_test_idx_close(idx);
+}
+
+/* The bounded unlink spends its trims on the run before the record
+ * first, then after it; the rest stay, dead and harmless. */
+STM_TEST(dirent_bounded_unlink_trims_at_most_its_cap) {
+    stm_dirent_index *idx = di_test_idx();
+    stm_dirent_force_hash_for_test(idx, true, BW_H);
+
+    bw_two_tombstones_then_c(idx, 2);
+    for (uint64_t k = 3; k <= 4u; k++)
+        STM_ASSERT_OK(stm_dirent_install_at_probe_for_test(
+                idx, 1, 2, BW_H + k, NULL, 0, 0, 0, 0,
+                STM_DIRENT_FLAG_TOMBSTONE));
+    STM_ASSERT_OK(stm_dirent_unlink_bounded(idx, 1, 2,
+                                            (const uint8_t *)"c", 1, 2));
+    for (uint64_t k = 0; k < 3u; k++)
+        STM_ASSERT_EQ(bw_slot(idx, 2, BW_H + k), STM_DIRENT_SLOT_EMPTY);
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H + 3u), STM_DIRENT_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H + 4u), STM_DIRENT_SLOT_TOMBSTONE);
+
+    bw_two_tombstones_then_c(idx, 3);
+    STM_ASSERT_OK(stm_dirent_unlink_bounded(idx, 1, 3,
+                                            (const uint8_t *)"c", 1, 0));
+    STM_ASSERT_EQ(bw_slot(idx, 3, BW_H + 2u), STM_DIRENT_SLOT_EMPTY);
+    STM_ASSERT_EQ(bw_records(idx, 3), (size_t)2);
+    STM_ASSERT_EQ(stm_dirent_trims_abandoned_for_test(idx), (uint64_t)0);
+    di_test_idx_close(idx);
+}
+
+/* Whiteouts guard like live records and are never trimmed. */
+STM_TEST(dirent_whiteouts_guard_and_are_never_trimmed) {
+    stm_dirent_index *idx = di_test_idx();
+    stm_dirent_force_hash_for_test(idx, true, BW_H);
+
+    bw_alloc(idx, 2, "a", 11);
+    bw_alloc(idx, 2, "b", 12);
+    STM_ASSERT_OK(stm_dirent_whiteout(idx, 1, 2, (const uint8_t *)"b", 1));
+    STM_ASSERT_OK(bw_unlink(idx, 2, "a"));
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H),      STM_DIRENT_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H + 1u), STM_DIRENT_SLOT_WHITEOUT);
+
+    bw_alloc(idx, 3, "a", 11);
+    bw_alloc(idx, 3, "b", 12);
+    STM_ASSERT_OK(stm_dirent_whiteout(idx, 1, 3, (const uint8_t *)"a", 1));
+    STM_ASSERT_OK(bw_unlink(idx, 3, "b"));
+    STM_ASSERT_EQ(bw_slot(idx, 3, BW_H),      STM_DIRENT_SLOT_WHITEOUT);
+    STM_ASSERT_EQ(bw_slot(idx, 3, BW_H + 1u), STM_DIRENT_SLOT_EMPTY);
+    di_test_idx_close(idx);
+}
+
+/* A name hidden by its whiteout has no live record to unlink, even one
+ * of the same name past the whiteout. */
+STM_TEST(dirent_unlink_of_a_whited_out_name_is_enoent) {
+    stm_dirent_index *idx = di_test_idx();
+    stm_dirent_force_hash_for_test(idx, true, BW_H);
+    bw_alloc(idx, 2, "a", 11);
+    STM_ASSERT_OK(stm_dirent_whiteout(idx, 1, 2, (const uint8_t *)"a", 1));
+    STM_ASSERT_OK(stm_dirent_install_at_probe_for_test(
+            idx, 1, 2, BW_H + 1u, (const uint8_t *)"a", 1, 12, 0, STM_DT_REG,
+            0));
+    STM_ASSERT_ERR(bw_unlink(idx, 2, "a"), STM_ENOENT);
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H), STM_DIRENT_SLOT_WHITEOUT);
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H + 1u), STM_DIRENT_SLOT_LIVE);
+    di_test_idx_close(idx);
+}
+
+/* The slots around the record only decide whether it can go: one that
+ * cannot be read counts as one that guards. Ahead of the record it leaves
+ * a tombstone; behind it, it ends the run of trims. Either way the unlink
+ * answers OK, whatever another name's record holds. */
+STM_TEST(dirent_an_unreadable_slot_ahead_leaves_a_tombstone) {
+    stm_dirent_index *idx = di_test_idx();
+    stm_dirent_force_hash_for_test(idx, true, BW_H);
+    bw_alloc(idx, 2, "a", 11);
+    stm_dirent_fail_get_at_for_test(idx, 2, BW_H + 1u, STM_EIO);
+    STM_ASSERT_OK(bw_unlink(idx, 2, "a"));
+    stm_dirent_fail_get_at_for_test(idx, 2, BW_H + 1u, STM_OK);
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H), STM_DIRENT_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(bw_lookup(idx, 2, "a"), (uint64_t)0);
+    STM_ASSERT_EQ(bw_records(idx, 2), (size_t)1);
+    STM_ASSERT_EQ(stm_dirent_trims_abandoned_for_test(idx), (uint64_t)1);
+    di_test_idx_close(idx);
+}
+
+/* Back-pressure is read again, not taken for an unreadable slot: three
+ * STM_EBUSY answers, then the EMPTY slot, and the record goes. */
+STM_TEST(dirent_a_busy_slot_ahead_is_read_again) {
+    stm_dirent_index *idx = di_test_idx();
+    stm_dirent_force_hash_for_test(idx, true, BW_H);
+    bw_alloc(idx, 2, "a", 11);
+    stm_dirent_fail_get_at_times_for_test(idx, 2, BW_H + 1u, STM_EBUSY, 3u);
+    STM_ASSERT_OK(bw_unlink(idx, 2, "a"));
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H), STM_DIRENT_SLOT_EMPTY);
+    STM_ASSERT_EQ(bw_records(idx, 2), (size_t)0);
+    STM_ASSERT_EQ(stm_dirent_trims_abandoned_for_test(idx), (uint64_t)0);
+    di_test_idx_close(idx);
+}
+
+STM_TEST(dirent_an_unreadable_slot_behind_ends_the_trims) {
+    stm_dirent_index *idx = di_test_idx();
+    stm_dirent_force_hash_for_test(idx, true, BW_H + 2u);
+    bw_alloc(idx, 2, "c", 13);                       /* its own chain */
+    for (uint64_t k = 0; k < 2u; k++)
+        STM_ASSERT_OK(stm_dirent_install_at_probe_for_test(
+                idx, 1, 2, BW_H + k, NULL, 0, 0, 0, 0,
+                STM_DIRENT_FLAG_TOMBSTONE));
+    stm_dirent_fail_get_at_for_test(idx, 2, BW_H + 1u, STM_EIO);
+    STM_ASSERT_OK(bw_unlink(idx, 2, "c"));
+    stm_dirent_fail_get_at_for_test(idx, 2, BW_H + 1u, STM_OK);
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H + 2u), STM_DIRENT_SLOT_EMPTY);
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H + 1u), STM_DIRENT_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(bw_slot(idx, 2, BW_H),      STM_DIRENT_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(bw_records(idx, 2), (size_t)2);
+    STM_ASSERT_EQ(stm_dirent_trims_abandoned_for_test(idx), (uint64_t)0);
     di_test_idx_close(idx);
 }
 

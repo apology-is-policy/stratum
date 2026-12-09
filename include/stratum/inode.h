@@ -166,7 +166,11 @@ typedef struct stm_ebr_thread stm_ebr_thread;
 
 /*
  * Reserved internal flag — set on a record whose ino has been freed
- * and is eligible for AllocReused. Encodes the inode.tla FREED state
+ * and is eligible for AllocReused. Since vote 186 the fs retires a
+ * freed ino (stm_inode_retire deletes its record) once nothing is keyed
+ * to it, except the dataset's highest, which stays FREED as the anchor;
+ * a freed ino whose cleanup left a record, and pools from before vote
+ * 186, keep more. Encodes the inode.tla FREED state
  * inline within the existing 256-byte struct (no separate state byte
  * in the persisted format). Distinct from si_nlink == 0 which can
  * also represent "unlinked but still open" — the FREED flag is set
@@ -285,6 +289,26 @@ typedef struct stm_inode_handle stm_inode_handle;
  */
 stm_inode_index *stm_inode_index_create(void);
 
+/* The largest ino a create issues. 9P's qid.path is (dataset_id << 32) |
+ * the low 32 bits of the ino (src/9p/server.c qid_path), so a larger ino
+ * would share a qid.path with a live one. Retired numbers are never
+ * issued again, so a dataset that has taken this many fresh numbers can
+ * only reuse FREED records; widening qid.path is OPEN-BUGS (de). */
+#define STM_INODE_INO_MAX 0xFFFFFFFFull
+
+/* FREED records a dataset keeps for reuse (vote 189): stm_inode_retire
+ * deletes a record only while the dataset holds more FREED records than
+ * min(STM_INODE_FREED_RESERVE, live inodes / STM_INODE_FREED_RESERVE_DIV),
+ * so in a dataset of 16 or more live inodes a create-and-replace save
+ * reuses a number instead of taking a fresh one; below 16 the reserve is
+ * 0. Sized from the live inodes now because a kept record holds its
+ * space, at any next_ino (vote 190): while a dataset holds more than its
+ * share, each free retires one more (stm_inode_freed_surplus), so the
+ * reserve shrinks as the dataset does, and an emptied dataset gives its
+ * records back to the pool. */
+#define STM_INODE_FREED_RESERVE     4096u
+#define STM_INODE_FREED_RESERVE_DIV 16u
+
 /* Close + free the index. Safe with NULL. */
 void stm_inode_index_close(stm_inode_index *idx);
 
@@ -295,13 +319,11 @@ void stm_inode_index_close(stm_inode_index *idx);
  * at 0 (caller is expected to stamp them on the next set), data_kind
  * = STM_DATA_INLINE with len=0 (empty inline file).
  *
- * Reserved sentinel ino values: `0` (caller-rejected at every public
- * API) and `UINT64_MAX` (saturation guard — when next_ino reaches
- * UINT64_MAX, alloc returns STM_ENOSPC rather than wrap on the
- * subsequent bump). Practical ceiling is therefore UINT64_MAX-1
- * issued inodes per dataset. [R69 P3-1: sentinel previously
- * undocumented; future callers using UINT64_MAX as a "no inode"
- * marker now have authoritative coverage.]
+ * Ino `0` is reserved (caller-rejected at every public API). No ino above
+ * STM_INODE_INO_MAX is issued, fresh or reused: once next_ino passes it,
+ * alloc answers STM_ENOSPC unless a FREED record at or below it can be
+ * reused, so 9P's qid.path, which carries the low 32 bits of the ino,
+ * never aliases two inos of one dataset (votes 189, 190).
  *
  * Allocation policy: prefer reuse of FREED inos (with si_gen bumped
  * by 1 — models inode.tla's AllocReused action and preserves the
@@ -380,11 +402,12 @@ stm_status stm_inode_materialize(stm_inode_index *idx, uint64_t dataset_id,
                                     uint64_t ino);
 
 /*
- * Free the inode at (dataset_id, ino). Sets `STM_INO_FLAG_FREED`
- * in `si_flags` and clears `si_nlink` to 0. The record's `si_gen`
- * is preserved so the next AllocReused at this ino bumps it by 1
- * — preserving the (ino, gen) tuple-uniqueness invariant from
- * inode.tla. Models inode.tla's Free action.
+ * Free the inode at (dataset_id, ino): sets `STM_INO_FLAG_FREED` in
+ * `si_flags` and clears `si_nlink` to 0, the record's `si_gen`
+ * preserved so the next AllocReused at this ino bumps it by 1 —
+ * preserving the (ino, gen) tuple-uniqueness invariant from inode.tla
+ * (Free). A free at or above the dataset's highest record makes it the
+ * anchor; stm_inode_retire may delete a FREED record below it later.
  *
  * Refusals:
  *   - NULL idx OR dataset_id == 0 OR ino == 0 (STM_EINVAL).
@@ -409,10 +432,8 @@ stm_status stm_inode_link(stm_inode_index *idx, uint64_t dataset_id,
 /*
  * Decrement nlink on (dataset_id, ino). Models inode.tla's `Unlink`
  * action: ALLOCATED + nlink ≥ 1 → nlink := nlink - 1. If nlink
- * reaches 0, the record atomically transitions to FREED via the
- * cascade-free path (sets STM_INO_FLAG_FREED in si_flags + zeros
- * si_nlink); the `si_gen` is preserved so the next AllocReused
- * bumps it. Caller can detect the cascade-free via *out_freed (if
+ * reaches 0, the inode is freed as stm_inode_free frees it (the
+ * record kept FREED with `si_gen` preserved). Caller can detect the cascade-free via *out_freed (if
  * non-NULL) — true iff this unlink was the last reference.
  *
  * Refusals:
@@ -428,6 +449,46 @@ stm_status stm_inode_unlink(stm_inode_index *idx, uint64_t dataset_id,
 STM_MUST_USE
 stm_status stm_inode_free(stm_inode_index *idx, uint64_t dataset_id,
                              uint64_t ino);
+
+/*
+ * Retire the FREED record of (dataset_id, ino): delete it, so the ino is
+ * never issued again (vote 186, OPEN-BUGS (bw); inode.tla Retire). Call
+ * it only once nothing else is keyed to the ino (xattrs, dirents,
+ * extents): an unretired FREED record is reused, and the create that
+ * reuses it clears what is left.
+ * The record stays FREED, and this answers STM_OK, when any of these
+ * holds (vote 189):
+ *   - it is the dataset's highest record, the anchor the next alloc
+ *     takes: next_ino is derived from the highest record at mount, so it
+ *     must outlive every retired ino;
+ *   - the dataset holds at most min(STM_INODE_FREED_RESERVE, live
+ *     inodes / STM_INODE_FREED_RESERVE_DIV) FREED records, this one
+ *     included.
+ * A retire raises the dataset's retired floors past the record's si_gen
+ * and si_cvers; stm_inode_dsstate_raise_floors folds them in, because
+ * the scan of a tree a rollback discards cannot see a deleted record.
+ * Refusals: NULL idx, dataset_id or ino 0, no dataset index (STM_EINVAL);
+ * no FREED record (STM_ENOENT); engine errors verbatim.
+ */
+STM_MUST_USE
+stm_status stm_inode_retire(stm_inode_index *idx, uint64_t dataset_id,
+                            uint64_t ino);
+
+/*
+ * The FREED record of dataset_id a free should retire beyond its own,
+ * while the dataset holds more FREED records than its reserve (above):
+ * one below the highest record, never `skip_ino`, reusable or not, in
+ * key order from past the one offered last, so a record that cannot go
+ * does not hold back the others; that one again once no other is left.
+ * *out_ino 0: none (within the reserve, or no candidate). The caller pins it (stm_inode_pin_freed_try),
+ * checks nothing is keyed to it, and calls stm_inode_retire, which
+ * decides again under the index lock.
+ * Refusals: NULL idx or out_ino, dataset_id 0, no dataset index
+ * (STM_EINVAL); engine errors verbatim.
+ */
+STM_MUST_USE
+stm_status stm_inode_freed_surplus(stm_inode_index *idx, uint64_t dataset_id,
+                                   uint64_t skip_ino, uint64_t *out_ino);
 
 /*
  * Look up the inode at (dataset_id, ino). Returns the 256-byte value
@@ -574,6 +635,17 @@ stm_status stm_inode_pin(stm_inode_index *idx, uint64_t dataset_id,
 STM_MUST_USE
 stm_status stm_inode_pin_try(stm_inode_index *idx, uint64_t dataset_id,
                                 uint64_t ino, stm_inode_handle **out_handle);
+
+/*
+ * stm_inode_pin_try for a FREED record: the same per-inode lock, held
+ * while the record is FREED, so a create that reuses the ino waits for it
+ * before touching what is keyed to the ino. STM_ENOENT when there is no
+ * FREED record (an allocated one included), STM_EBUSY when held.
+ */
+STM_MUST_USE
+stm_status stm_inode_pin_freed_try(stm_inode_index *idx, uint64_t dataset_id,
+                                   uint64_t ino,
+                                   stm_inode_handle **out_handle);
 
 /*
  * RC-2: acquire the per-inode lock SHARED for (dataset_id, ino).
@@ -779,11 +851,15 @@ void stm_inode_dsstate_forget(stm_inode_index *idx, uint64_t dataset_id);
  * discarded tree issued, which a live 9P fid or a Larder entry may still
  * hold, is issued again. The floors live in RAM only (a remount ends the 9P
  * sessions that hold either) and only ever rise. A tree with no records
- * raises nothing.
+ * raises nothing from the scan.
+ * The retired floors (stm_inode_retire) are folded in on every call that
+ * reaches the dataset's state, whatever the scan finds or answers: the
+ * scan cannot see a record a retire deleted this mount.
  *
  * Returns STM_EINVAL on NULL idx / dataset_id 0 / no dataset index,
  * STM_ENOMEM, or the scan's error (STM_EBUSY past the retry bound,
- * STM_ECORRUPT on a bad record); on any error the floors are unchanged.
+ * STM_ECORRUPT on a bad record); on a scan error only the retired floors
+ * have been folded in.
  */
 STM_MUST_USE
 stm_status stm_inode_dsstate_raise_floors(stm_inode_index *idx,
@@ -798,9 +874,9 @@ stm_status stm_inode_dsstate_raise_floors(stm_inode_index *idx,
 /*                                                                            */
 /*   key (9 bytes): le8 STM_METAKEY_KIND_INODE || le64 ino                  */
 /*   value (256 bytes): the full struct stm_inode_value (FREED state         */
-/*   inline via STM_INO_FLAG_FREED in si_flags; FREED records are upserted,  */
-/*   never engine-deleted, so AllocReused can re-issue the ino with a        */
-/*   bumped gen).                                                             */
+/*   inline via STM_INO_FLAG_FREED in si_flags; a free upserts the FREED     */
+/*   record, so AllocReused can re-issue the ino with a bumped gen, and only */
+/*   stm_inode_retire engine-deletes one).                                    */
 /*                                                                            */
 /* The dataset id is folded into the engine's AEAD additional-data via the   */
 /* engine's tree_id; cross-dataset substitution attacks fail decrypt.        */
@@ -891,6 +967,15 @@ STM_MUST_USE
 stm_status stm_inode_verify_engine_at(stm_inode_index *idx, uint64_t dataset_id,
                                       uint64_t root_paddr, uint64_t root_gen,
                                       const uint8_t root_csum[32]);
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+/* Every inode record of the dataset (*out_total) and the FREED ones
+ * among them (*out_freed), from a scan of its INODE subspace. */
+STM_MUST_USE
+stm_status stm_inode_records_for_test(stm_inode_index *idx,
+                                      uint64_t dataset_id,
+                                      size_t *out_total, size_t *out_freed);
+#endif
 
 #ifdef __cplusplus
 }

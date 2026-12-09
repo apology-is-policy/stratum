@@ -268,6 +268,23 @@ void stm_fs_rollback_settle_for_test(stm_fs *fs, bool *gain_known,
 void stm_fs_set_rollback_credit_off_for_test(stm_fs *fs, bool off);
 
 /*
+ * With `off`, a freed inode is never retired, as when every free's cleanup
+ * leaves a record keyed to the ino: each stays FREED for a create to
+ * reuse, the dataset's highest or not. false restores retiring.
+ */
+void stm_fs_set_retire_off_for_test(stm_fs *fs, bool off);
+
+/*
+ * Call `fn` when a free has picked a surplus FREED record to retire
+ * (stm_inode_freed_surplus) and found nothing keyed to it, before its
+ * delete is claimed: fs->global SH, the freeing op's pins and the
+ * record's FREED pin held. `fn` may read the indexes and try pins, not
+ * call the fs. NULL restores it.
+ */
+void stm_fs_set_surplus_hook_for_test(stm_fs *fs, stm_fs_free_cleanup_hook fn,
+                                      void *arg);
+
+/*
  * What the last snapshot rollback's admission credited for the nodes its
  * commit frees (stm_sync_meta_free_credit), as last asked.
  */

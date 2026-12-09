@@ -79,7 +79,7 @@ in the code, not measurements.
 | 9P2000.L server with extensions | Available | Unix sockets only |
 | `/ctl` administrative tree, Prometheus metrics | Available | |
 | File manager and encrypted containers (`stratum`) | Partial | See section 14 |
-| Clones | Library | Depth 1; cannot be destroyed; promote is a stub |
+| Clones | Library | Depth 1; destroyed like any dataset; promote is a stub |
 | Send and receive | Library | Plaintext stream; extents only, no names or metadata. A send streams the records it found at init, and keeps their blocks (in RAM) until it closes |
 | Cold tier, content-defined chunking, dedup | Library | Offline only, never on hot writes |
 | Multi-device, mirror, device replace | Library | Metadata on device 0 only |
@@ -187,11 +187,16 @@ section 16.
 
 **Inode, 256 bytes:** id, dataset, generation, mode, uid, gid, nlink, four timestamps with nanoseconds,
 size, kind, flags, change version, and 100 bytes of inline storage used for small files and symlink
-targets. `(ino, gen)` is unique over time: a freed inode number is reused with a bumped generation.
+targets. `(ino, gen)` is unique over time: once nothing else is keyed to a freed inode, its record is deleted and
+its number retired, except the dataset's highest, which stays FREED and is reused with a bumped generation, so the
+next number a mount derives from the records stays above every retired one. A dataset also keeps a reserve of FREED
+records, the smaller of 4096 and a sixteenth of its live inodes now: while it holds more, each free retires one more. No inode number above `2^32 - 1` is issued (9P's
+qid.path carries 32 bits of it): past it a create reuses a FREED record or fails with `ENOSPC`.
 
 **Dirent:** key `tag, dir_ino, hash_probe`, where the hash is 64-bit FNV-1a plus an open-addressing probe
-of at most 64. Value: child inode, generation, type, name of at most 255 bytes. A removal leaves a
-tombstone so probe chains stay intact.
+of at most 64. Value: child inode, generation, type, name of at most 255 bytes. A removal deletes the record,
+and the tombstones its delete leaves reaching nothing; it leaves a tombstone only where a record past it may be
+reached through it, so probe chains stay intact. Xattrs use the same scheme.
 
 **Extent, 108 bytes:** kind (hot or cold), up to 4 replica addresses or a content hash, write generation,
 length, key id, the origin dataset, inode and offset used as AEAD associated data, and link generation.
@@ -219,9 +224,9 @@ chain into the root's message buffer, down one level per size-triggered flush, a
 - **Delete and merge:** after its drain, a commit merges each node it rewrites that is under a quarter full into an
   adjacent sibling when the pair fits in three quarters (an empty node folds into any sibling it fits), and a root
   left with one child gives way to it, so a tree's node count and height fall as its keys go. A merge writes its
-  product in place of a node the commit writes anyway, so the commit bound is unchanged. Dirents, xattrs and inodes
-  use tombstones and flags above the engine, and those slots are reused rather than removed: only extents, and a
-  removed directory's dirent records, delete keys structurally.
+  product in place of a node the commit writes anyway, so the commit bound is unchanged. Dirent and xattr removals
+  delete their records (a tombstone stays only where it guards a probe chain), and a freed inode's record goes
+  unless it is the dataset's highest, so every tree shrinks as its records go.
 - **No node eviction.** A tree's resident nodes stay in memory until its engine closes.
 
 ### 4.2 Trade-offs against the peers (analysis)
@@ -519,8 +524,8 @@ the trees to the engine (section 16).
 
 **Rollback** destroys newer snapshots. **Holds** block deletion. A file handle does not survive a rollback and remount.
 
-**Clones** (Library) share an origin snapshot's frozen tree. Depth 1 only: a clone cannot be snapshotted. Promote always returns `STM_ENOTSUPPORTED`. No path destroys a
-clone, so its origin snapshot can never be deleted.
+**Clones** (Library) share an origin snapshot's frozen tree. Depth 1 only: a clone cannot be snapshotted. Promote always returns `STM_ENOTSUPPORTED`. A clone is destroyed
+like any dataset (`stm_fs_destroy_dataset`, `/ctl` `destroy`), which releases its origin snapshot's hold.
 
 No per-snapshot used or referenced space accounting exists.
 
@@ -571,8 +576,8 @@ Reflink shares hot extents through the allocator's refcount and cold ones throug
 and `Twalkgetattr`, a fused walk and getattr. `Tpin` and `Tunpin` are reserved and return `ENOSYS`. Transport is Unix sockets; there is no TCP listener. On a host a daemon's socket takes its path only once it listens, so a path that exists can be dialed; until then it is bound as the path, a dot and the pid, the path must leave room for that in the socket address, and a policy that confines the daemon to its socket's path must allow that name and its rename to the path. `stratumd`'s FS socket takes its path last, after its `/ctl/` socket listens. On a host a daemon started on a path where a running daemon's socket is refuses; a socket no process holds is removed, and a file there is left and refused. The look that tells the two apart is a datagram socket and its connect() to the name, which such a policy must allow as well: a look that is refused refuses the start. Daemons started at once on one path take turns at the look and the removal, by a lock on the path's directory held only for them and asked for only where a socket is found, which such a policy must allow too (a read-only open of the directory, and a lock on it); where the lock cannot be had, or somebody has kept it for a tenth of a second, each looks without a turn. A daemon's end removes its path only while the file there is still its own. On Thylacine the socket is bound in place, and a socket found at the path is removed whoever holds it.
 
 **`/ctl`.** A synthetic administrative tree on a second socket. Status, datasets and snapshots to read. Verbs for snapshot create, delete, hold, release, rollback, compromise
-marking, DEK install and evict, and scrub control. Prometheus text at `/pools/<uuid>/metrics/prometheus`. No verbs for clones, send, receive, tiering, devices, setting
-properties or destroying datasets. `/events` is RAM-only, capped at 8 MiB, and silently drops past that.
+marking, DEK install and evict, scrub control, and dataset destroy. Prometheus text at `/pools/<uuid>/metrics/prometheus`. No verbs for clones, send, receive, tiering, devices, setting
+properties. `/events` is RAM-only, capped at 8 MiB, and silently drops past that.
 
 **Other.** `libstratum-9p`, the stable C client ABI. `stratum-slate`, TUI state served as a 9P tree. A read-only host directory server. Platforms: Linux, macOS, and
 aarch64 Thylacine with a virtio-blk backend; io_uring on Linux, POSIX elsewhere. On Thylacine a stop wakes no client, since `shutdown` on a `/srv` stream does nothing there, so a stop waits for each client to leave (T0.60).
@@ -700,7 +705,7 @@ result.
 
 **All trees on the engine.** The allocator, allocator roots, dataset, snapshot and CAS indexes, key schema and repair log move off the whole-tree store. Nothing then needs adjacent nodes, which removes
 the metadata fragmentation of section 7, the commit's whole-allocator rewrite, and the caps on allocator ranges and datasets. This is a format change, with no upgrade path (section 1). In the same model as section
-7 it reaches 1220, 773, 586, 453 commits per cycle and stops near 0% free, with the caveat that the model assumes trees shrink as records go: the engine merges (section 4), but dirent, xattr and inode slots are reused rather than removed.
+7 it reaches 1220, 773, 586, 453 commits per cycle and stops near 0% free, assuming trees shrink as records go, which they do: the engine merges (section 4), and dirent, xattr and inode removals delete their records.
 
 **Unbounded dead lists** arrive with it (section 10).
 

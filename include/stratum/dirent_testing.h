@@ -102,6 +102,51 @@ stm_status stm_dirent_count_for_dir(const stm_dirent_index *idx,
 
 /* Records the index's count and emptiness scans have visited so far. */
 uint64_t stm_dirent_records_visited_for_test(stm_dirent_index *idx);
+
+/*
+ * Arm the next stm_dirent_unlink that deletes: its record's own delete
+ * answers `del_fail` (STM_OK leaves it alone); then, past `trims_after`
+ * trims, the next trim answers `trim_fail` (STM_OK disarms). One-shot.
+ */
+void stm_dirent_fail_next_unlink_for_test(stm_dirent_index *idx,
+                                          stm_status del_fail,
+                                          uint32_t trims_after,
+                                          stm_status trim_fail);
+
+/* Tombstones left so far that may be dead: a failed trim's, or one an
+ * unreadable slot kept. */
+uint64_t stm_dirent_trims_abandoned_for_test(stm_dirent_index *idx);
+
+/* Every read of the record at (dir, probe) answers `fail` until a call
+ * with STM_OK; every other key reads as usual. */
+void stm_dirent_fail_get_at_for_test(stm_dirent_index *idx, uint64_t dir,
+                                     uint64_t probe, stm_status fail);
+/* The same for the next `times` reads of that record only. */
+void stm_dirent_fail_get_at_times_for_test(stm_dirent_index *idx,
+                                           uint64_t dir, uint64_t probe,
+                                           stm_status fail, uint32_t times);
+
+/* What one probe slot holds. */
+typedef enum {
+    STM_DIRENT_SLOT_EMPTY = 0,
+    STM_DIRENT_SLOT_LIVE,
+    STM_DIRENT_SLOT_TOMBSTONE,
+    STM_DIRENT_SLOT_WHITEOUT
+} stm_dirent_slot;
+
+/*
+ * While `on`, every name hashes to `value` (dirent.tla's HashABC_0), so a
+ * test's names share one chain through the real alloc, lookup and unlink
+ * paths. Set before any concurrent use.
+ */
+void stm_dirent_force_hash_for_test(stm_dirent_index *idx, bool on,
+                                    uint64_t value);
+
+/* The record at the exact (dataset_id, dir_ino, probe) key, by kind. */
+STM_MUST_USE
+stm_status stm_dirent_slot_for_test(stm_dirent_index *idx,
+                                    uint64_t dataset_id, uint64_t dir_ino,
+                                    uint64_t probe, stm_dirent_slot *out);
 #endif /* STRATUM_BUILD_TESTING_HOOKS */
 
 #ifdef __cplusplus

@@ -42,7 +42,13 @@
 \*
 \*   (1) Unlink leaves a TOMBSTONE marker, not EMPTY → so colliding
 \*       names at higher probe indices stay reachable. Buggy:
-\*       BuggyUnlinkUsesEmpty.
+\*       BuggyUnlinkUsesEmpty. Since vote 186 (OPEN-BUGS (bw)) only
+\*       where a record may be reached through the slot: otherwise the
+\*       slot and the tombstones its delete leaves dead become EMPTY,
+\*       as in dirent.tla. Buggy: BuggyRemoveKeepsDeadTombstone
+\*       (NoDeadTombstone), BuggyTrimWhenGuarded and, with
+\*       EnableRemoveFailModel, BuggyTrimBeforeDelete (both
+\*       LookupAgreesWithPairs).
 \*
 \*   (2) Create locates the install slot via a full chain walk →
 \*       overwrites of colliding occupants are excluded. Buggy:
@@ -83,7 +89,12 @@ CONSTANTS
     NONE,                      \* sentinel for "Lookup returned no result"
     BuggyUnlinkUsesEmpty,
     BuggyCreateOverwritesNoProbe,
-    BuggyLookupStopsOnTombstone
+    BuggyLookupStopsOnTombstone,
+    \* Vote 186 trim; see dirent.tla for the four.
+    BuggyRemoveKeepsDeadTombstone,
+    BuggyTrimWhenGuarded,
+    BuggyTrimBeforeDelete,
+    EnableRemoveFailModel
 
 ASSUME /\ Inos # {}
        /\ Names # {}
@@ -93,6 +104,10 @@ ASSUME /\ Inos # {}
        /\ BuggyUnlinkUsesEmpty \in BOOLEAN
        /\ BuggyCreateOverwritesNoProbe \in BOOLEAN
        /\ BuggyLookupStopsOnTombstone \in BOOLEAN
+       /\ BuggyRemoveKeepsDeadTombstone \in BOOLEAN
+       /\ BuggyTrimWhenGuarded \in BOOLEAN
+       /\ BuggyTrimBeforeDelete \in BOOLEAN
+       /\ EnableRemoveFailModel \in BOOLEAN
 
 \* --------------------------------------------------------------------------
 \* Hash function override target — mirrors dirent.tla's HashAB_C.
@@ -103,6 +118,10 @@ HashAB_C ==
         IF n = "n_a" THEN 0
         ELSE IF n = "n_b" THEN 0
         ELSE 1]
+
+\* All three names collide at slot 0.
+HashABC_0 ==
+    [n \in Names |-> 0]
 
 \* --------------------------------------------------------------------------
 \* Slot encoding. Same shape as dirent.tla.
@@ -180,6 +199,37 @@ LiveRecordSlot(i, name, k) ==
             ELSE IF IsRecord(s) /\ s.name = name THEN idx
             ELSE LiveRecordSlot(i, name, k + 1)
 
+\* Trim helpers (vote 186), as dirent.tla's.
+RECURSIVE FwdWalk(_, _, _)
+FwdWalk(i, j, k) ==
+    IF k >= MaxProbe THEN "exhausted"
+    ELSE LET s == slots[i][(j + k) % MaxProbe]
+         IN IF s = EMPTY THEN "empty"
+            ELSE IF s = TOMBSTONE THEN FwdWalk(i, j, k + 1)
+            ELSE "guard"
+
+FwdRun(i, j) ==
+    {(j + k) % MaxProbe :
+        k \in {kk \in 1..(MaxProbe - 1) :
+                \A m \in 1..kk : slots[i][(j + m) % MaxProbe] = TOMBSTONE}}
+
+BackRun(i, j) ==
+    {(j - k + MaxProbe) % MaxProbe :
+        k \in {kk \in 1..(MaxProbe - 1) :
+                \A m \in 1..kk :
+                    slots[i][(j - m + MaxProbe) % MaxProbe] = TOMBSTONE}}
+
+Deletable(i, j) == FwdWalk(i, j, 1) \in {"empty", "exhausted"}
+
+DeadAfter(i, j) ==
+    (IF FwdWalk(i, j, 1) = "empty" THEN FwdRun(i, j) ELSE {})
+        \cup BackRun(i, j)
+
+TrimSets(D) == IF EnableRemoveFailModel THEN SUBSET D ELSE {D}
+
+Emptied(i, E) ==
+    [k \in 0..(MaxProbe - 1) |-> IF k \in E THEN EMPTY ELSE slots[i][k]]
+
 \* --------------------------------------------------------------------------
 \* Init.
 \* --------------------------------------------------------------------------
@@ -216,25 +266,57 @@ Set(i, name, val) ==
 
 \* Remove — drop `name` from inode `i`'s xattr table.
 \*
-\* Healthy: walk the chain to the live record, replace with TOMBSTONE.
-\* BuggyUnlinkUsesEmpty: replace with EMPTY — breaks chain integrity
-\* for colliding names at higher probe indices.
+\* Healthy (vote 186): walk the chain to the live record at j; a
+\* TOMBSTONE when a record may be reached through j, else EMPTY together
+\* with every tombstone its delete leaves dead (dirent.tla's Unlink).
+\* BuggyUnlinkUsesEmpty: EMPTY whatever follows -- breaks chain
+\* integrity for colliding names at higher probe indices.
 Remove(i, name) ==
     /\ \E p \in pairs[i] : p[1] = name
     /\ LiveRecordSlot(i, name, 0) # -1
-    /\ LET marker == IF BuggyUnlinkUsesEmpty THEN EMPTY ELSE TOMBSTONE
-       IN slots' = [slots EXCEPT
-                       ![i][LiveRecordSlot(i, name, 0)] = marker]
+    /\ LET j == LiveRecordSlot(i, name, 0)
+       IN \/ /\ BuggyUnlinkUsesEmpty
+             /\ slots' = [slots EXCEPT ![i][j] = EMPTY]
+          \/ /\ ~BuggyUnlinkUsesEmpty
+             /\ BuggyRemoveKeepsDeadTombstone
+             /\ slots' = [slots EXCEPT ![i][j] = TOMBSTONE]
+          \/ /\ ~BuggyUnlinkUsesEmpty
+             /\ ~BuggyRemoveKeepsDeadTombstone
+             /\ Deletable(i, j)
+             /\ \E S \in TrimSets(DeadAfter(i, j)) :
+                    slots' = [slots EXCEPT ![i] = Emptied(i, S \cup {j})]
+          \/ /\ ~BuggyUnlinkUsesEmpty
+             /\ ~BuggyRemoveKeepsDeadTombstone
+             /\ ~Deletable(i, j)
+             /\ LET back == IF BuggyTrimWhenGuarded THEN BackRun(i, j)
+                            ELSE {}
+                IN slots' = [slots EXCEPT ![i] =
+                                [k \in 0..(MaxProbe - 1) |->
+                                    IF k = j THEN TOMBSTONE
+                                    ELSE IF k \in back THEN EMPTY
+                                    ELSE slots[i][k]]]
     /\ pairs' = [pairs EXCEPT
                     ![i] = {p \in pairs[i] : p[1] # name}]
 
-\* --------------------------------------------------------------------------
-\* Next.
+\* RemoveFail (fail model) -- the record's own delete fails; the C impl
+\* deletes it before any trim, so nothing changed.
+RemoveFail(i, name) ==
+    /\ EnableRemoveFailModel
+    /\ \E p \in pairs[i] : p[1] = name
+    /\ LiveRecordSlot(i, name, 0) # -1
+    /\ LET j == LiveRecordSlot(i, name, 0)
+       IN /\ Deletable(i, j)
+          /\ slots' = IF BuggyTrimBeforeDelete
+                      THEN [slots EXCEPT ![i] = Emptied(i, BackRun(i, j))]
+                      ELSE slots
+    /\ UNCHANGED pairs
+
 \* --------------------------------------------------------------------------
 
 Next ==
     \/ \E i \in Inos, name \in Names, val \in Values : Set(i, name, val)
     \/ \E i \in Inos, name \in Names : Remove(i, name)
+    \/ \E i \in Inos, name \in Names : RemoveFail(i, name)
 
 Spec == Init /\ [][Next]_vars
 
@@ -281,10 +363,17 @@ SlotsAgreeWithPairs ==
 \* Bundle.
 \* --------------------------------------------------------------------------
 
+\* Vote 186: every tombstone guards a record reachable through it. Not
+\* asserted under the fail model (a trim may stop part way).
+NoDeadTombstone ==
+    \A i \in Inos, k \in 0..(MaxProbe - 1) :
+        slots[i][k] = TOMBSTONE => FwdWalk(i, k, 1) = "guard"
+
 Invariants ==
     /\ TypeOK
     /\ LookupAgreesWithPairs
     /\ NoDuplicateRecord
     /\ SlotsAgreeWithPairs
+    /\ (EnableRemoveFailModel \/ NoDeadTombstone)
 
 =============================================================================

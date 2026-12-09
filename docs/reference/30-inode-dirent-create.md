@@ -53,9 +53,18 @@ probe walk + the per-commit metadata flush, **not** file-data bandwidth (§30.6)
 
 - **AllocReused** (preferred): reuse a FREED ino, `si_gen += 1` (preserves the
   `(ino, gen)` tuple-uniqueness invariant; a `gen == UINT64_MAX` slot is
-  skipped — `in_freed_cb` — so the +1 never wraps).
+  skipped — `in_freed_cb` — so the +1 never wraps). Since vote 186 the fs
+  retires a freed inode below the dataset's highest (`max_rec`) once nothing
+  is keyed to it, keeping the highest FREED, the **anchor**, and a reserve
+  (votes 189, 190: up to min(4096, live / 16) FREED records, at any
+  `next_ino`, shrinking with the dataset as each free retires one more while
+  it holds more; none below 16 live inodes) (16-inode.md): the anchor is tried first
+  by point lookup; the scan below finds the rest (freed and not retired, or
+  held by an older pool).
 - **AllocFresh**: `ino = next_ino`, gen 0, bump `next_ino` (the high-water mark,
-  lazily seeded past every stored record on first use — `in_seed_dsstate_locked`).
+  lazily seeded past every stored record on first use — `in_seed_dsstate_locked`);
+  `STM_ENOSPC` once `next_ino` passes `STM_INODE_INO_MAX` (2^32 - 1, the
+  most 9P's qid.path carries).
 
 **The fix (S-1/S-1b — the O(N²) → O(1) reuse-gate).** Before Area S, *every*
 alloc called `in_find_freed`, a `stm_btree_engine_scan_range` over the WHOLE
@@ -70,16 +79,19 @@ per-dataset (`stm_inode_dsstate`) fields close it:
   would find nothing anyway, so the gate is behavior-identical, just O(1).
   Seeded by the existing mount scan (`in_seed_cb` counts FREED records for
   free); `++` on free / cascade-unlink; `--` on AllocReused.
-- **`freed_scan_lo`** — a cursor with the invariant **"no FREED record has
-  ino < freed_scan_lo."** `in_find_freed` starts the scan here instead of ino 0,
-  so consuming freed inos in key order does not re-walk the consumed prefix.
-  Lowered to `ino` on a free below it; advanced to the consumed ino on reuse;
-  seeded to the min FREED ino. Always ≥ 1 and ≤ every FREED ino, so the scan is
-  **never broader than the old from-0 scan** (strictly never worse).
+- **`freed_scan_lo`** — a cursor with the invariant **"no FREED record's KEY
+  sorts below freed_scan_lo's."** `in_find_freed` starts the scan here instead
+  of ino 0, so consuming freed inos in key order does not re-walk the consumed
+  prefix. Keys are le64, so key order is byte-reversed numeric order
+  (`in_key_order`): 256 sorts below 1. Lowered on a free whose key sorts below
+  it; advanced to an ino the scan consumed; seeded to the FREED ino first in
+  key order. (Until vote 186's chunk it was kept in numeric order, so a scan
+  from it could pass over a FREED ino whose key sorted lower -- 256 after 1 --
+  until a remount: a missed reuse, never a wrong one.)
 
-**Behavior preservation.** `freed_scan_lo ≤` every FREED ino, so the scan from
-the cursor returns the *same lowest FREED ino* the old from-0 scan did — reuse
-order (lowest-first) is byte-identical. The gate skips the scan only when
+**Behavior preservation.** `freed_scan_lo`'s key sorts at or below every FREED
+record's, so the scan from the cursor returns the *same first FREED record in
+key order* the old from-0 scan did. The gate skips the scan only when
 `freed_count == 0` ⟺ no FREED record exists ⟺ the scan would find nothing
 ⟺ AllocFresh, which `inode.tla` always permits. **A stale count/cursor is
 safe-degraded**: the only failure mode is "skip a possible reuse" → AllocFresh
@@ -101,10 +113,13 @@ btree-engine keyed `(dir_ino, hash_probe)`; entries use **open addressing**:
 PROBE_MAX=64)`. The walk tracks the first install-eligible slot (EMPTY /
 TOMBSTONE / same-name WHITEOUT) but keeps walking to detect EEXIST; it
 **early-terminates only at an EMPTY slot**. A tombstone is a reusable install
-slot but a chain-occupying slot for lookup (no compaction back to EMPTY).
+slot but a chain-occupying slot for lookup. Since vote 186 an unlink deletes
+its record and the tombstones that leaves dead, keeping a tombstone only where
+a record past it may be reached through it (17-dirent.md), so churn no longer
+fills a window with tombstones.
 
-**Throughput + ceiling caveats** (§30.7): a heavily-churned directory (many
-tombstones, no EMPTY within a 64-probe window) makes every alloc walk all 64
+**Throughput + ceiling caveats** (§30.7): a directory with many guarding
+tombstones (no EMPTY within a 64-probe window) makes every alloc walk all 64
 `di_engine_get` probes; and 64 *simultaneously-live* different-named entries
 colliding in one window return STM_ENOSPC. For non-adversarial names (the
 go-build's `_pkg_.a` / `go_asm.h` / `importcfg`) FNV-1a over 2⁶⁴ makes both

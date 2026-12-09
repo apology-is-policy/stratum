@@ -103,10 +103,27 @@ name's whiteout is walked past and kept. Existing same-name returns
 `STM_EEXIST`. Chain exhaustion (`STM_DIRENT_PROBE_MAX = 64`) returns
 `STM_ENOSPC`. Models `dirent.tla::Create` (`InstallSlot`).
 
-`stm_dirent_unlink` walks for the live match, replaces the slot with
-a **TOMBSTONE** (NOT EMPTY — would break colliding names at higher
-probe indices per `dirent.tla::BuggyUnlinkUsesEmpty`). Models
-`dirent.tla::Unlink`.
+`stm_dirent_unlink` walks for the live match (a matching whiteout
+hides the name: ENOENT) and, at its probe `j` (vote 186, OPEN-BUGS
+(bw)), walks forward up to 63 slots. An EMPTY first: nothing past `j`
+is reached through it, so `j` is **deleted**, with the tombstones
+passed (dead too) and the run of tombstones just before `j` (dead
+once `j` is gone). A live record or whiteout first: `j` becomes a
+**TOMBSTONE** (EMPTY would cut off a colliding name further on,
+`dirent.tla::BuggyUnlinkUsesEmpty`). 63 tombstones: `j` goes, they
+stay. A slot the walk cannot read counts as one that guards: ahead of
+`j` it leaves `j` a tombstone, behind it ends the run, so another
+name's unreadable record never fails the unlink. `j`'s own delete is first (the unlink's linearization point; a
+failure leaves the name intact), then the back run nearest first,
+then the forward run; a trim that fails after `j` is gone leaves a
+dead tombstone, counts it (`trims_abandoned`) and answers OK.
+Nothing sweeps dead tombstones (vote 188): one written before vote 186,
+or left by a cap or a failed trim, goes only when a later unlink's walk
+reaches it.
+`stm_dirent_unlink_bounded(..., max_trims)` caps the trims, the back
+run first; the fs layer passes 2 (`FS_UNLINK_TRIMS`, claimed as 2
+deletes per unlink) and 0 on a create's or rename's rollback. Models
+`dirent.tla::Unlink` / `UnlinkFail` (`DeadAfter`, `NoDeadTombstone`).
 
 `stm_dirent_swap_two` atomically swaps the `(ino, gen, type)` triples
 of two live dirents in-place (slots don't move; chain integrity
@@ -238,7 +255,16 @@ type.
 
 - `BuggyUnlinkUsesEmpty`: Unlink writes EMPTY instead of TOMBSTONE
   → colliding name at higher probe becomes unreachable. Refused at
-  write-site: Unlink always writes TOMBSTONE.
+  write-site: Unlink deletes only when the forward walk meets EMPTY.
+- `BuggyUnlinkKeepsDeadTombstone` (the pre-vote-186 behaviour): every
+  unlink leaves a tombstone, so unique-name churn grows a directory
+  without bound → `NoDeadTombstone`.
+- `BuggyTrimWhenGuarded`: the back run is trimmed although `j` stayed
+  a tombstone → a name past `j` becomes unreachable
+  (`LookupAgreesWithLinks`).
+- `BuggyTrimBeforeDelete`: the back run is trimmed before `j`'s own
+  delete, which fails → the name stays linked but unreachable
+  (`LookupAgreesWithLinks`, under `EnableUnlinkFailModel`).
 - `BuggyCreateOverwritesNoProbe`: Create installs at probe 0
   without walking → silent overwrite of colliding occupant.
   Refused at write-site: Create walks the chain from probe 0.
@@ -297,14 +323,18 @@ Spec actions: `Create`, `Unlink`, `Swap`, `Whiteout`, `LookupWalk`,
 
 Buggy variants enumerate the canonical chain-integrity failure
 modes (UnlinkUsesEmpty / CreateOverwritesNoProbe /
-LookupStopsOnTombstone). Each trips its targeted invariant.
+LookupStopsOnTombstone / UnlinkKeepsDeadTombstone / TrimWhenGuarded /
+TrimBeforeDelete). Each trips its targeted invariant. `dirent_collide3`
+puts three names on one chain (`HashABC_0`); `dirent_unlink_fail` lets
+any subset of an unlink's trims fail after its delete.
 
 ## SPEC-TO-CODE mapping
 
 | Spec action | Impl function | File |
 |---|---|---|
 | `Create` | `stm_dirent_alloc` | `src/dirent/dirent.c` |
-| `Unlink` | `stm_dirent_unlink` | same |
+| `Unlink` | `stm_dirent_unlink_bounded` (`di_plan_unlink_locked`, `di_unlink_at_locked`) | same |
+| `UnlinkFail` | `di_unlink_at_locked`'s failed delete / abandoned trims | same |
 | `Swap` | `stm_dirent_swap_two` | same |
 | `SwapFail` | `stm_dirent_swap_two`'s failed-put path (`*out_torn`) | same |
 | `Whiteout` | `stm_dirent_whiteout` | same |
@@ -318,7 +348,18 @@ LookupStopsOnTombstone). Each trips its targeted invariant.
 - `tests/test_dirent.c` — direct unit coverage. Every action + the
   canonical chain-integrity scenarios + readdir cursor stability +
   swap atomicity + whiteout vs tombstone semantic split +
-  load_at / commit roundtrip preserving tombstones + whiteouts.
+  load_at / commit roundtrip preserving tombstones + whiteouts + the
+  vote-186 unlink on collision chains built with a forced hash (a
+  guarding tombstone kept, a whole chain emptied, trims after the
+  record, the cap, a failed unlink or trim, whiteouts, a slot that
+  cannot be read, a full window still reaching a record past it) +
+  (cy)'s snapshot lookup down a chain.
+- `tests/test_fs_bw.c` — vote 186 through the fs: unique-name churn
+  gives its space back over three fill cycles, rename-over churn,
+  removexattr churn, retired inos never come back after a remount, a
+  rollback never stamps a retired ino's gen or cvers again, a freed
+  inode with records left is not retired, a snapshot lookup down a
+  probe chain.
 - `tests/test_fs.c` — composes with fs.c wrappers (`stm_fs_lookup` /
   `_create_file` / `_mkdir` / `_unlink` / `_rmdir` / `_rename` /
   `_link` / `_readdir`).

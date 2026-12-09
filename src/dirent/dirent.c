@@ -37,7 +37,10 @@
  *                     engine_insert at the chosen probe (upsert
  *                     overwrites a tombstone or same-name whiteout)
  *   lookup         -> chain-walk via engine_lookup per probe
- *   unlink         -> chain-walk + engine_insert (tombstone-flavored)
+ *   unlink         -> chain-walk, then engine_delete of the record and
+ *                     of the tombstones that leaves dead, or (when a
+ *                     record past it may be reached through it)
+ *                     engine_insert of a tombstone -- vote 186
  *   whiteout       -> chain-walk + engine_insert (whiteout-flavored)
  *   swap_two       -> two chain-walks + two engine_inserts (atomic
  *                     under idx->lock — single critical section)
@@ -51,11 +54,12 @@
  *
  * dirent.tla's chain-integrity invariants are UNCHANGED; only the
  * storage under it swapped from the pool-global engine to a per-
- * dataset engine. Tombstones + whiteouts remain reachable as
- * engine_inserted records (no engine_delete is issued for an Unlink
- * — the slot must persist so a colliding name at a higher probe
- * stays reachable per dirent.tla::BuggyUnlinkUsesEmpty).
- * engine_delete is only used by drop_for_dir's bulk cleanup.
+ * dataset engine. A tombstone stays only where a colliding name at a
+ * higher probe may still be reached through it
+ * (dirent.tla::BuggyUnlinkUsesEmpty); elsewhere an unlink deletes the
+ * slot and the tombstones its delete leaves dead (dirent.tla
+ * NoDeadTombstone, vote 186), so records track live names: with a 64-bit
+ * hash a tombstone is reused only by its own name.
  *
  * Concurrency: a single mutex (idx->lock) guards dsstate AND every
  * engine call — the btree_engine is single-threaded (one handle,
@@ -146,10 +150,22 @@ struct stm_dirent_index {
      * index's lifetime. NULL pre-attach — every op refuses with
      * STM_EINVAL. */
     stm_dataset_index   *ds_idx;
+    uint64_t             trims_abandoned;   /* tombstones left that may be dead:
+                                             * a failed trim's, or one an
+                                             * unreadable slot kept */
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     unsigned             swap_fail_mask;
     stm_status           swap_fail;
     uint64_t             records_visited;   /* by count and emptiness scans */
+    stm_status           unlink_del_fail;   /* the next unlink's own delete */
+    uint32_t             trim_fail_after;   /* trims let through, then fail */
+    stm_status           trim_fail;
+    bool                 hash_forced;       /* every name hashes to hash_force */
+    uint64_t             hash_force;
+    stm_status           get_fail;          /* a read of (get_fail_dir, */
+    uint64_t             get_fail_dir;      /*   get_fail_probe) answers it */
+    uint64_t             get_fail_probe;
+    uint32_t             get_fail_left;     /* reads left to fail; 0: all */
 #endif
 };
 
@@ -192,6 +208,17 @@ static uint64_t fnv1a64(const uint8_t *data, size_t len) {
         h *= 0x100000001B3ull;                  /* FNV prime */
     }
     return h;
+}
+
+/* The chain start of `name`; a test may force every name onto one chain. */
+static uint64_t di_hash(const stm_dirent_index *idx, const uint8_t *name,
+                        uint8_t len) {
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (idx->hash_forced) return idx->hash_force;
+#else
+    (void)idx;
+#endif
+    return fnv1a64(name, (size_t)len);
 }
 
 /* ------------------------------------------------------------------ */
@@ -378,6 +405,15 @@ static stm_status di_engine_get(stm_dirent_index *idx,
                                 uint64_t ds, uint64_t dir, uint64_t probe,
                                 stm_dirent_record *out, bool *out_found) {
     *out_found = false;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (idx->get_fail != STM_OK && dir == idx->get_fail_dir &&
+        probe == idx->get_fail_probe) {
+        stm_status f = idx->get_fail;
+        if (idx->get_fail_left != 0u && --idx->get_fail_left == 0u)
+            idx->get_fail = STM_OK;
+        return f;
+    }
+#endif
     stm_btree_engine *eng = NULL;
     stm_status es = di_get_engine_locked(idx, ds, &eng);
     if (es != STM_OK) return es;
@@ -450,8 +486,7 @@ static stm_status di_engine_put(stm_dirent_index *idx,
 }
 
 /* engine_delete at exact (ds, dir, probe). Caller holds idx->lock.
- * Used ONLY by drop_for_dir's bulk cleanup; Unlink does NOT delete —
- * it engine_inserts a tombstone (chain integrity per dirent.tla). */
+ * drop_for_dir's bulk cleanup, and an unlink's delete and trims. */
 static stm_status di_engine_del(stm_dirent_index *idx,
                                 uint64_t ds, uint64_t dir, uint64_t probe) {
     stm_btree_engine *eng = NULL;
@@ -577,7 +612,7 @@ stm_status stm_dirent_alloc_peek(const stm_dirent_index *idx,
     }
     /* stm_dirent_alloc's walk, writing nothing; the name's own live
      * record counts as a slot it may take, as after a rename's unlink. */
-    uint64_t hash_base = fnv1a64(name, (size_t)name_len);
+    uint64_t hash_base = di_hash(m, name, name_len);
     bool have_install_slot = false, own_whiteout = false;
     uint32_t n_later = 0;
     for (uint32_t k = 0; k < STM_DIRENT_PROBE_MAX; k++) {
@@ -629,7 +664,7 @@ stm_status stm_dirent_alloc(stm_dirent_index *idx,
         return STM_EINVAL;
     }
 
-    uint64_t hash_base = fnv1a64(name, (size_t)name_len);
+    uint64_t hash_base = di_hash(idx, name, name_len);
 
     /* Walk the chain. Track the FIRST install-eligible slot (EMPTY or
      * TOMBSTONE) but keep walking to verify the name isn't already
@@ -777,7 +812,7 @@ stm_status stm_dirent_lookup(const stm_dirent_index *idx,
         return STM_EINVAL;
     }
 
-    uint64_t hash_base = fnv1a64(name, (size_t)name_len);
+    uint64_t hash_base = di_hash(m, name, name_len);
 
     for (uint32_t k = 0; k < STM_DIRENT_PROBE_MAX; k++) {
         uint64_t probe = hash_base + (uint64_t)k;
@@ -859,7 +894,7 @@ stm_status stm_dirent_lookup_concurrent(const stm_dirent_index *idx,
                                                         dataset_id, &eng);
     if (es != STM_OK) return es;
 
-    uint64_t hash_base = fnv1a64(name, (size_t)name_len);
+    uint64_t hash_base = di_hash(m, name, name_len);
 
     for (uint32_t k = 0; k < STM_DIRENT_PROBE_MAX; k++) {
         uint64_t probe = hash_base + (uint64_t)k;
@@ -901,69 +936,6 @@ stm_status stm_dirent_lookup_concurrent(const stm_dirent_index *idx,
     return STM_ENOENT;
 }
 
-stm_status stm_dirent_unlink(stm_dirent_index *idx,
-                                 uint64_t dataset_id, uint64_t dir_ino,
-                                 const uint8_t *name, uint8_t name_len) {
-    if (!idx || !name) return STM_EINVAL;
-    if (dataset_id == 0u || dir_ino == 0u) return STM_EINVAL;
-    if (name_len == 0u || name_len > STM_DIRENT_NAME_MAX) return STM_EINVAL;
-
-    must_lock(idx_lock(idx));
-    if (idx->ds_idx == NULL) {
-        must_unlock(idx_lock(idx));
-        return STM_EINVAL;
-    }
-
-    uint64_t hash_base = fnv1a64(name, (size_t)name_len);
-
-    for (uint32_t k = 0; k < STM_DIRENT_PROBE_MAX; k++) {
-        uint64_t probe = hash_base + (uint64_t)k;
-        stm_dirent_record r;
-        bool found = false;
-        stm_status gs = di_engine_get(idx, dataset_id, dir_ino, probe,
-                                      &r, &found);
-        if (gs != STM_OK) {
-            must_unlock(idx_lock(idx));
-            return gs;
-        }
-        if (!found) {
-            must_unlock(idx_lock(idx));
-            return STM_ENOENT;
-        }
-        if (record_is_tombstone(&r)) continue;
-        if (record_is_whiteout(&r)) {
-            /* P8-POSIX-9b: a matching whiteout name has no live
-             * record to unlink — return ENOENT. Non-matching
-             * whiteouts preserve chain integrity (continue probing). */
-            if (record_name_eq(&r, name, name_len)) {
-                must_unlock(idx_lock(idx));
-                return STM_ENOENT;
-            }
-            continue;
-        }
-        if (record_name_eq(&r, name, name_len)) {
-            /* Replace with TOMBSTONE via engine_insert — preserves
-             * chain integrity for colliding names at higher probe
-             * indices (dirent.tla::BuggyUnlinkUsesEmpty). The slot
-             * is NOT engine_deleted; the tombstone IS the marker. */
-            stm_dirent_record tomb;
-            memset(&tomb, 0, sizeof tomb);
-            tomb.dataset_id = dataset_id;
-            tomb.dir_ino    = dir_ino;
-            tomb.hash_probe = probe;
-            tomb.flags      = STM_DIRENT_FLAG_TOMBSTONE;
-            /* child_ino / child_gen / child_type / name_len / name all
-             * zero — matches the decoder's tombstone invariants. */
-            stm_status ps = di_engine_put(idx, &tomb);
-            must_unlock(idx_lock(idx));
-            return ps;
-        }
-    }
-
-    must_unlock(idx_lock(idx));
-    return STM_ENOENT;
-}
-
 /* P8-POSIX-9b: helper that walks the chain to locate the live
  * record at (dataset_id, dir_ino, name). Returns STM_OK with
  * `*out_found = true` AND the decoded record on hit; STM_OK with
@@ -977,7 +949,7 @@ static stm_status find_live_record(stm_dirent_index *idx,
                                    const uint8_t *name, uint8_t name_len,
                                    stm_dirent_record *out, bool *out_found) {
     *out_found = false;
-    uint64_t hash_base = fnv1a64(name, (size_t)name_len);
+    uint64_t hash_base = di_hash(idx, name, name_len);
     for (uint32_t k = 0; k < STM_DIRENT_PROBE_MAX; k++) {
         uint64_t probe = hash_base + (uint64_t)k;
         stm_dirent_record r;
@@ -998,6 +970,185 @@ static stm_status find_live_record(stm_dirent_index *idx,
         }
     }
     return STM_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Unlink (vote 186, OPEN-BUGS (bw); dirent.tla Unlink / DeadAfter).   */
+/* ------------------------------------------------------------------ */
+
+/* What unlinking the live record at probe j does: a tombstone when a
+ * record past j may be reached through it (`del` false), else a delete
+ * of j, then of `fwd` tombstones after it and `back` before it. */
+typedef struct {
+    bool     del;
+    uint32_t fwd;
+    uint32_t back;
+    bool     unread;     /* j kept a tombstone because a slot ahead could
+                          * not be read: it may be dead */
+} di_unlink_plan;
+
+/* A plan's read of slot `probe`, retrying the engine's STM_EBUSY
+ * back-pressure as the scans do. Caller holds idx->lock. */
+static stm_status di_plan_get(stm_dirent_index *idx, uint64_t ds, uint64_t dir,
+                              uint64_t probe, stm_dirent_record *r, bool *found)
+{
+    stm_status gs = STM_EBUSY;
+    for (uint32_t a = 0;
+         a < STM_BTREE_ENGINE_EBUSY_RETRY_MAX && gs == STM_EBUSY; a++) {
+        if (a) sched_yield();
+        gs = di_engine_get(idx, ds, dir, probe, r, found);
+    }
+    return gs;
+}
+
+/* A record that slot j guards has its chain start at or before j and is
+ * at most STM_DIRENT_PROBE_MAX long, so it lies within j+1 ..
+ * j+PROBE_MAX-1 and walking those slots decides j. Past an EMPTY nothing
+ * is reached through j, and the tombstones passed are dead too; past only
+ * tombstones j guards nothing, but they may guard beyond the window. With
+ * j gone, each tombstone directly before it is dead (its window starts at
+ * an EMPTY). Live records and whiteouts both guard. A slot that cannot be
+ * read counts as one that guards: ahead of j it leaves j a tombstone,
+ * behind it ends the run, so another name's unreadable record never fails
+ * this unlink. Caller holds idx->lock. */
+static void di_plan_unlink_locked(stm_dirent_index *idx, uint64_t ds,
+                                  uint64_t dir, uint64_t j,
+                                  di_unlink_plan *out)
+{
+    *out = (di_unlink_plan){ .del = true, .fwd = 0u, .back = 0u,
+                             .unread = false };
+    uint32_t run = 0;
+    bool to_empty = false;
+    for (uint32_t k = 1; k < STM_DIRENT_PROBE_MAX; k++) {
+        stm_dirent_record r;
+        bool found = false;
+        stm_status gs = di_plan_get(idx, ds, dir, j + (uint64_t)k,
+                                    &r, &found);
+        if (gs != STM_OK) {
+            out->del = false;
+            out->unread = true;
+            return;
+        }
+        if (!found) {
+            to_empty = true;
+            break;
+        }
+        if (!record_is_tombstone(&r)) {
+            out->del = false;
+            return;
+        }
+        run++;
+    }
+    if (to_empty) out->fwd = run;
+    for (uint32_t k = 1; k < STM_DIRENT_PROBE_MAX; k++) {
+        stm_dirent_record r;
+        bool found = false;
+        stm_status gs = di_plan_get(idx, ds, dir, j - (uint64_t)k,
+                                    &r, &found);
+        if (gs != STM_OK || !found || !record_is_tombstone(&r)) break;
+        out->back++;
+    }
+}
+
+static stm_status di_unlink_del(stm_dirent_index *idx, uint64_t ds,
+                                uint64_t dir, uint64_t probe, bool trim)
+{
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (!trim && idx->unlink_del_fail != STM_OK) {
+        stm_status f = idx->unlink_del_fail;
+        idx->unlink_del_fail = STM_OK;
+        return f;
+    }
+    if (trim && idx->trim_fail != STM_OK) {
+        if (idx->trim_fail_after == 0u) {
+            stm_status f = idx->trim_fail;
+            idx->trim_fail = STM_OK;
+            return f;
+        }
+        idx->trim_fail_after--;
+    }
+#else
+    (void)trim;
+#endif
+    return di_engine_del(idx, ds, dir, probe);
+}
+
+/* Carry out `p` on the live record at probe j: j, the back run nearest
+ * first, then the forward run. Lockless readers see each engine op, so j
+ * goes first: it is the unlink, and a failure there
+ * leaves the name as it was. The tombstones before j may lie on j's own
+ * chain; emptied first, they would hide a record readdir still lists. A
+ * trim that fails after j is gone leaves a dead tombstone, which no
+ * lookup or listing notices: counted, not answered. Caller holds
+ * idx->lock. */
+static stm_status di_unlink_at_locked(stm_dirent_index *idx, uint64_t ds,
+                                      uint64_t dir, uint64_t j,
+                                      const di_unlink_plan *p)
+{
+    if (!p->del) {
+        stm_dirent_record tomb;
+        memset(&tomb, 0, sizeof tomb);
+        tomb.dataset_id = ds;
+        tomb.dir_ino    = dir;
+        tomb.hash_probe = j;
+        tomb.flags      = STM_DIRENT_FLAG_TOMBSTONE;
+        stm_status ps = di_engine_put(idx, &tomb);
+        if (ps == STM_OK && p->unread) idx->trims_abandoned++;
+        return ps;
+    }
+    stm_status d = di_unlink_del(idx, ds, dir, j, false);
+    if (d != STM_OK) return d;
+    uint32_t left = p->fwd + p->back;
+    for (uint32_t k = 1; k <= p->back; k++, left--)
+        if (di_unlink_del(idx, ds, dir, j - (uint64_t)k, true) != STM_OK)
+            goto abandon;
+    for (uint32_t k = 1; k <= p->fwd; k++, left--)
+        if (di_unlink_del(idx, ds, dir, j + (uint64_t)k, true) != STM_OK)
+            goto abandon;
+    return STM_OK;
+abandon:
+    idx->trims_abandoned += left;
+    return STM_OK;
+}
+
+stm_status stm_dirent_unlink_bounded(stm_dirent_index *idx,
+                                     uint64_t dataset_id, uint64_t dir_ino,
+                                     const uint8_t *name, uint8_t name_len,
+                                     uint32_t max_trims) {
+    if (!idx || !name) return STM_EINVAL;
+    if (dataset_id == 0u || dir_ino == 0u) return STM_EINVAL;
+    if (name_len == 0u || name_len > STM_DIRENT_NAME_MAX) return STM_EINVAL;
+
+    must_lock(idx_lock(idx));
+    if (idx->ds_idx == NULL) {
+        must_unlock(idx_lock(idx));
+        return STM_EINVAL;
+    }
+    /* A matching whiteout hides the name: no live record to unlink. */
+    stm_dirent_record r;
+    bool found = false;
+    stm_status s = find_live_record(idx, dataset_id, dir_ino, name, name_len,
+                                    &r, &found);
+    if (s == STM_OK && !found) s = STM_ENOENT;
+    di_unlink_plan p;
+    if (s == STM_OK) {
+        di_plan_unlink_locked(idx, dataset_id, dir_ino, r.hash_probe, &p);
+        /* The back run first: its tombstones are the ones this unlink
+         * leaves dead; a forward run predates it. Those over the cap stay,
+         * dead and harmless. */
+        if (p.back > max_trims) p.back = max_trims;
+        if (p.fwd > max_trims - p.back) p.fwd = max_trims - p.back;
+        s = di_unlink_at_locked(idx, dataset_id, dir_ino, r.hash_probe, &p);
+    }
+    must_unlock(idx_lock(idx));
+    return s;
+}
+
+stm_status stm_dirent_unlink(stm_dirent_index *idx,
+                                 uint64_t dataset_id, uint64_t dir_ino,
+                                 const uint8_t *name, uint8_t name_len) {
+    return stm_dirent_unlink_bounded(idx, dataset_id, dir_ino, name,
+                                     name_len, UINT32_MAX);
 }
 
 /* One record put of a swap; `step` names it for an armed test (0 and 1
@@ -1819,88 +1970,114 @@ void stm_dirent_fail_next_swap_puts_for_test(stm_dirent_index *idx,
 uint64_t stm_dirent_fnv1a64_for_test(const uint8_t *name, size_t len) {
     return fnv1a64(name, len);
 }
+
+void stm_dirent_fail_next_unlink_for_test(stm_dirent_index *idx,
+                                          stm_status del_fail,
+                                          uint32_t trims_after,
+                                          stm_status trim_fail)
+{
+    if (!idx) return;
+    must_lock(idx_lock(idx));
+    idx->unlink_del_fail = del_fail;
+    idx->trim_fail_after = trims_after;
+    idx->trim_fail = trim_fail;
+    must_unlock(idx_lock(idx));
+}
+
+uint64_t stm_dirent_trims_abandoned_for_test(stm_dirent_index *idx)
+{
+    if (!idx) return 0;
+    must_lock(idx_lock(idx));
+    uint64_t n = idx->trims_abandoned;
+    must_unlock(idx_lock(idx));
+    return n;
+}
+
+void stm_dirent_fail_get_at_for_test(stm_dirent_index *idx, uint64_t dir,
+                                     uint64_t probe, stm_status fail)
+{
+    if (!idx) return;
+    must_lock(idx_lock(idx));
+    idx->get_fail       = fail;
+    idx->get_fail_dir   = dir;
+    idx->get_fail_probe = probe;
+    idx->get_fail_left  = 0u;
+    must_unlock(idx_lock(idx));
+}
+
+void stm_dirent_fail_get_at_times_for_test(stm_dirent_index *idx,
+                                           uint64_t dir, uint64_t probe,
+                                           stm_status fail, uint32_t times)
+{
+    if (!idx) return;
+    must_lock(idx_lock(idx));
+    idx->get_fail       = times ? fail : STM_OK;
+    idx->get_fail_dir   = dir;
+    idx->get_fail_probe = probe;
+    idx->get_fail_left  = times;
+    must_unlock(idx_lock(idx));
+}
+
+void stm_dirent_force_hash_for_test(stm_dirent_index *idx, bool on,
+                                    uint64_t value)
+{
+    if (!idx) return;
+    must_lock(idx_lock(idx));
+    idx->hash_forced = on;
+    idx->hash_force = value;
+    must_unlock(idx_lock(idx));
+}
+
+stm_status stm_dirent_slot_for_test(stm_dirent_index *idx,
+                                    uint64_t dataset_id, uint64_t dir_ino,
+                                    uint64_t probe, stm_dirent_slot *out)
+{
+    if (!idx || !out) return STM_EINVAL;
+    *out = STM_DIRENT_SLOT_EMPTY;
+    if (dataset_id == 0u || dir_ino == 0u) return STM_EINVAL;
+    must_lock(idx_lock(idx));
+    if (idx->ds_idx == NULL) {
+        must_unlock(idx_lock(idx));
+        return STM_EINVAL;
+    }
+    stm_dirent_record r;
+    bool found = false;
+    stm_status gs = di_engine_get(idx, dataset_id, dir_ino, probe, &r, &found);
+    must_unlock(idx_lock(idx));
+    if (gs != STM_OK) return gs;
+    if (!found)                     *out = STM_DIRENT_SLOT_EMPTY;
+    else if (record_is_tombstone(&r)) *out = STM_DIRENT_SLOT_TOMBSTONE;
+    else if (record_is_whiteout(&r))  *out = STM_DIRENT_SLOT_WHITEOUT;
+    else                            *out = STM_DIRENT_SLOT_LIVE;
+    return STM_OK;
+}
 #endif /* STRATUM_BUILD_TESTING_HOOKS */
 
 /* ========================================================================= */
 /* 9.7-impl-5: readable .snaps support — frozen-tree lookup + readdir.        */
 /*                                                                            */
-/* Both helpers below resolve key/value records through a SINGLE throwaway   */
-/* read-only engine opened at the snapshot's captured tree root, walking     */
-/* the engine's keyspace via stm_dataset_index_scan_engine_range_at. The     */
-/* live `stm_dirent_lookup` per-probe loop is replaced by an in-memory       */
-/* chain scan over the result set — same chain-end-at-EMPTY semantics, but   */
-/* O(1) engine opens per call instead of O(PROBE_MAX).                       */
+/* Both helpers below read through a throwaway read-only engine opened at   */
+/* the snapshot's captured tree root (stm_dataset_index_scan_engine_range_at).*/
+/* Lookup reads one exact key per probe, as the live stm_dirent_lookup does: */
+/* keys are le64, so bytewise order is not probe order and a range scan's   */
+/* next key is not the chain's next slot. Chains are nearly always one slot. */
 /* ========================================================================= */
 
 typedef struct {
-    uint64_t        hash_base;
-    uint64_t        next_probe;            /* expected next probe in chain */
-    uint32_t        probes_walked;         /* bounded by STM_DIRENT_PROBE_MAX */
-    const uint8_t  *name;
-    uint8_t         name_len;
-    bool            chain_ended;           /* gap or PROBE_MAX hit */
-    bool            found;
-    bool            hidden_by_whiteout;
-    uint64_t        child_ino;
-    uint64_t        child_gen;
-    uint8_t         child_type;
-    stm_status      err;
+    bool              present;
+    stm_dirent_record r;
+    stm_status        err;
 } di_lookup_at_ctx;
 
 static int di_lookup_at_cb(const void *k, size_t klen,
                               const void *v, size_t vlen, void *ctx_) {
+    (void)k; (void)klen;
     di_lookup_at_ctx *c = ctx_;
-    if (c->found || c->hidden_by_whiteout || c->chain_ended) return 1;
-
-    uint64_t kdir = 0, kprobe = 0;
-    stm_status ks = di_decode_key(k, klen, &kdir, &kprobe);
-    if (ks != STM_OK) { c->err = ks; return 1; }
-
-    /* The scan range bracket is exact-dir prefix, so kdir matches by
-     * construction; defense-in-depth assert. */
-    (void)kdir;
-
-    /* Records before our chain start (impossible per the bracket) or out
-     * of order are silently skipped. */
-    if (kprobe < c->next_probe) return 0;
-    if (kprobe > c->next_probe) {
-        /* Gap = EMPTY slot = chain end (live `stm_dirent_lookup` stops
-         * at the first non-present probe). */
-        c->chain_ended = true;
-        return 1;
-    }
-
-    /* kprobe == c->next_probe — walk one chain step. */
-    stm_dirent_record r;
-    memset(&r, 0, sizeof r);
-    stm_status vs = di_decode_value(v, vlen, &r);
-    if (vs != STM_OK) { c->err = vs; return 1; }
-
-    c->next_probe++;
-    c->probes_walked++;
-
-    if (record_is_tombstone(&r)) {
-        /* Tombstone keeps the chain alive but doesn't match anything. */
-    } else if (record_is_whiteout(&r)) {
-        if (record_name_eq(&r, c->name, c->name_len)) {
-            c->hidden_by_whiteout = true;
-            return 1;
-        }
-        /* Non-matching whiteout preserves chain integrity for collisions. */
-    } else if (record_name_eq(&r, c->name, c->name_len)) {
-        c->found = true;
-        c->child_ino  = r.child_ino;
-        c->child_gen  = r.child_gen;
-        c->child_type = r.child_type;
-        return 1;
-    }
-
-    /* PROBE_MAX cap — same as live `stm_dirent_lookup`. */
-    if (c->probes_walked >= STM_DIRENT_PROBE_MAX) {
-        c->chain_ended = true;
-        return 1;
-    }
-    return 0;
+    memset(&c->r, 0, sizeof c->r);
+    stm_status vs = di_decode_value(v, vlen, &c->r);
+    if (vs != STM_OK) c->err = vs;
+    else c->present = true;
+    return 1;
 }
 
 stm_status stm_dirent_lookup_at_root(const stm_dirent_index *idx,
@@ -1924,36 +2101,33 @@ stm_status stm_dirent_lookup_at_root(const stm_dirent_index *idx,
     stm_dirent_index *m = (stm_dirent_index *)idx;
     if (m->ds_idx == NULL) return STM_EINVAL;
 
-    uint64_t hash_base = fnv1a64(name, (size_t)name_len);
-
-    /* Range [encode(dir, hash_base), encode(dir, UINT64_MAX)] — the cb
-     * caps the walk at STM_DIRENT_PROBE_MAX records OR the first gap.
-     * The cb's early-stop return terminates scan_range cheaply. */
-    uint8_t lo[DI_KEY_LEN], hi[DI_KEY_LEN];
-    stm_status k1 = di_encode_key(dir_ino, hash_base,   lo);
-    stm_status k2 = di_encode_key(dir_ino, UINT64_MAX,  hi);
-    if (k1 != STM_OK || k2 != STM_OK) return k1 != STM_OK ? k1 : k2;
-
-    di_lookup_at_ctx c = {0};
-    c.hash_base  = hash_base;
-    c.next_probe = hash_base;
-    c.name       = name;
-    c.name_len   = name_len;
-    c.err        = STM_OK;
-
-    stm_status ss = stm_dataset_index_scan_engine_range_at(
-                          m->ds_idx, dataset_id,
-                          root_paddr, root_gen, root_csum,
-                          lo, DI_KEY_LEN, hi, DI_KEY_LEN,
-                          di_lookup_at_cb, &c);
-    if (ss != STM_OK) return ss;
-    if (c.err != STM_OK) return c.err;
-    if (c.hidden_by_whiteout || !c.found) return STM_ENOENT;
-
-    *out_child_ino = c.child_ino;
-    if (out_child_gen)  *out_child_gen  = c.child_gen;
-    if (out_child_type) *out_child_type = c.child_type;
-    return STM_OK;
+    uint64_t hash_base = di_hash(m, name, name_len);
+    for (uint32_t k = 0; k < STM_DIRENT_PROBE_MAX; k++) {
+        uint8_t key[DI_KEY_LEN];
+        stm_status ks = di_encode_key(dir_ino, hash_base + (uint64_t)k, key);
+        if (ks != STM_OK) return ks;
+        di_lookup_at_ctx c = { .present = false, .err = STM_OK };
+        stm_status ss = stm_dataset_index_scan_engine_range_at(
+                              m->ds_idx, dataset_id,
+                              root_paddr, root_gen, root_csum,
+                              key, DI_KEY_LEN, key, DI_KEY_LEN,
+                              di_lookup_at_cb, &c);
+        if (ss != STM_OK) return ss;
+        if (c.err != STM_OK) return c.err;
+        if (!c.present) return STM_ENOENT;      /* EMPTY: the chain ends */
+        if (record_is_tombstone(&c.r)) continue;
+        if (record_is_whiteout(&c.r)) {
+            if (record_name_eq(&c.r, name, name_len)) return STM_ENOENT;
+            continue;
+        }
+        if (record_name_eq(&c.r, name, name_len)) {
+            *out_child_ino = c.r.child_ino;
+            if (out_child_gen)  *out_child_gen  = c.r.child_gen;
+            if (out_child_type) *out_child_type = c.r.child_type;
+            return STM_OK;
+        }
+    }
+    return STM_ENOENT;
 }
 
 /* di_readdir_cb (top of this file) is reused for the at_root variant —

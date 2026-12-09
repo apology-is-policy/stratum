@@ -6342,16 +6342,21 @@ STM_TEST(p9_walk_never_steps_into_a_dir_freed_mid_walk) {
     gap_fix_down(&gf);
 }
 
-/* "a/b/c" and session 1's fid 104 on "c". */
+/* "a/b/c" and session 1's fid 104 on "c". "a" is made last and "b" moved
+ * into it, so "a" holds the highest ino: its rmdir keeps it FREED for the
+ * next create, where a free below it would retire it. */
 static void gap_fix_abc(gap_fix *gf)
 {
     uint64_t b = 0, c = 0;
-    STM_ASSERT_OK(stm_fs_mkdir(gf->fs, 1, 1, (const uint8_t *)"a", 1, 0755u,
-                               0, 0, &gf->ino_tgt));
-    STM_ASSERT_OK(stm_fs_mkdir(gf->fs, 1, gf->ino_tgt, (const uint8_t *)"b",
-                               1, 0755u, 0, 0, &b));
+    STM_ASSERT_OK(stm_fs_mkdir(gf->fs, 1, 1, (const uint8_t *)"b", 1, 0755u,
+                               0, 0, &b));
     STM_ASSERT_OK(stm_fs_mkdir(gf->fs, 1, b, (const uint8_t *)"c", 1, 0755u,
                                0, 0, &c));
+    STM_ASSERT_OK(stm_fs_mkdir(gf->fs, 1, 1, (const uint8_t *)"a", 1, 0755u,
+                               0, 0, &gf->ino_tgt));
+    STM_ASSERT_OK(stm_fs_rename(gf->fs, 1, 1, (const uint8_t *)"b", 1,
+                                gf->ino_tgt, (const uint8_t *)"b", 1, 0u));
+    STM_ASSERT_TRUE(gf->ino_tgt > c);
     uint8_t *req = malloc(RBUF), *resp = malloc(RBUF);
     uint32_t rlen = 0;
     const char *path[] = { "a", "b", "c" };
@@ -6553,6 +6558,7 @@ STM_TEST(p9_reflink_from_a_fid_freed_in_the_gap_answers_estale) {
     gap_fix gf;
     gap_fix_up(&gf, "9p_gap_reflink_from");
     uint64_t z = gap_open_new(&gf, 105, "z", -1);
+    stm_fs_set_retire_off_for_test(gf.fs, true);    /* x is below z */
     gap_op *op = calloc(1, sizeof *op);
     op->sz = build_treflink(op->req, 4, 101, 105);
     gap_run(&gf, op, gap_grow_y);
@@ -6567,6 +6573,7 @@ STM_TEST(p9_reflink_into_a_fid_freed_in_the_gap_answers_estale) {
     gap_fix gf;
     gap_fix_up(&gf, "9p_gap_reflink_into");
     (void)gap_open_new(&gf, 105, "w", 'W');
+    stm_fs_set_retire_off_for_test(gf.fs, true);    /* x is below w */
     gap_op *op = calloc(1, sizeof *op);
     op->sz = build_treflink(op->req, 4, 105, 101);
     gap_run_at(&gf, op, gf.ino_x, GAP_AT_FRESH, gap_swap_x_for_empty_y,
@@ -6652,6 +6659,7 @@ STM_TEST(p9_reflink_never_adopts_the_file_that_replaced_its_dst) {
     gap_fix gf;
     gap_fix_up(&gf, "9p_restat_reflink");
     (void)gap_open_new(&gf, 105, "w", 'W');
+    stm_fs_set_retire_off_for_test(gf.fs, true);    /* x is below w */
     gap_op *op = calloc(1, sizeof *op);
     op->sz = build_treflink(op->req, 4, 105, 101);
     gap_run_at(&gf, op, gf.ino_x, GAP_AT_RESTAT, gap_swap_x_for_y, NULL);
@@ -6835,6 +6843,7 @@ static void root_fix_up(bind_fix *bf, const char *name)
 STM_TEST(p9_dotdot_to_a_replaced_connection_root_answers_estale) {
     bind_fix bf;
     root_fix_up(&bf, "9p_root_replaced");
+    stm_fs_set_retire_off_for_test(bf.fs, true);    /* src is below a */
     bind_swap_src_for_other(&bf);
     uint8_t req[1024], resp[1024];
     uint32_t rlen = 0;

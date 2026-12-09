@@ -8,7 +8,7 @@
  * where `hash_probe = fnv1a64(name) + probe_offset`. Per ARCH §11.5.
  *
  * Structurally isomorphic to dirent.c (P8-POSIX-2): same probe-walk,
- * same tombstone-leaves-on-Remove, same writer/decoder symmetric
+ * same tombstone-only-where-it-guards Remove, same writer/decoder symmetric
  * guards (R71 P1-1 + R77 P1-1 lessons). Differences:
  *   - Keyed at `ino` instead of `dir_ino` (a dir is just a special
  *     inode at the namespace layer; the key field is the same shape).
@@ -50,7 +50,9 @@
  *                     tombstone OR a same-name live record per POSIX
  *                     setxattr default semantics)
  *   get            -> chain-walk via engine_lookup per probe
- *   remove         -> chain-walk + engine_insert (tombstone-flavored)
+ *   remove         -> chain-walk, then engine_delete of the record and
+ *                     of the tombstones that leaves dead, or engine_insert
+ *                     of a tombstone where it guards -- vote 186
  *   list           -> engine_scan_range over the (ino, *) prefix,
  *                     count + copy out live records (no sort —
  *                     POSIX listxattr doesn't promise order)
@@ -59,11 +61,10 @@
  *
  * xattr.tla's chain-integrity invariants are UNCHANGED; only the
  * storage under it swapped from the pool-global engine to a per-
- * dataset engine. Tombstones remain reachable as engine_inserted
- * records (no engine_delete is issued for a Remove — the slot must
- * persist so a colliding name at a higher probe stays reachable
- * per xattr.tla's tombstone-leaves-on-Remove invariant).
- * engine_delete is only used by drop_for_ino's bulk cleanup.
+ * dataset engine. A tombstone stays only where a colliding name at a
+ * higher probe may still be reached through it; elsewhere a Remove
+ * deletes the slot and the tombstones its delete leaves dead
+ * (xattr.tla NoDeadTombstone, vote 186).
  *
  * Concurrency: a single mutex (idx->lock) guards the ds_idx pointer
  * AND every engine call — the btree_engine is single-threaded (one
@@ -160,6 +161,20 @@ struct stm_xattr_index {
      * index's lifetime. NULL pre-attach — every op refuses with
      * STM_EINVAL. */
     stm_dataset_index   *ds_idx;
+    uint64_t             trims_abandoned;   /* tombstones left that may be dead:
+                                             * a failed trim's, or one an
+                                             * unreadable slot kept */
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    stm_status           remove_del_fail;   /* the next remove's own delete */
+    uint32_t             trim_fail_after;   /* trims let through, then fail */
+    stm_status           trim_fail;
+    bool                 hash_forced;       /* every name hashes to hash_force */
+    uint64_t             hash_force;
+    stm_status           get_fail;          /* a read of (get_fail_ino, */
+    uint64_t             get_fail_ino;      /*   get_fail_probe) answers it */
+    uint64_t             get_fail_probe;
+    uint32_t             get_fail_left;     /* reads left to fail; 0: all */
+#endif
 };
 
 static inline pthread_mutex_t *idx_lock(const stm_xattr_index *idx) {
@@ -198,6 +213,17 @@ static uint64_t fnv1a64(const uint8_t *data, size_t len) {
         h *= 0x100000001B3ull;                  /* FNV prime */
     }
     return h;
+}
+
+/* The chain start of `name`; a test may force every name onto one chain. */
+static uint64_t xa_hash(const stm_xattr_index *idx, const uint8_t *name,
+                        uint8_t len) {
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (idx->hash_forced) return idx->hash_force;
+#else
+    (void)idx;
+#endif
+    return fnv1a64(name, (size_t)len);
 }
 
 /* ------------------------------------------------------------------ */
@@ -397,6 +423,15 @@ static stm_status xa_engine_get(stm_xattr_index *idx,
                                 stm_xattr_record *out, bool *out_found) {
     *out_found = false;
     memset(out, 0, sizeof *out);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (idx->get_fail != STM_OK && ino == idx->get_fail_ino &&
+        probe == idx->get_fail_probe) {
+        stm_status f = idx->get_fail;
+        if (idx->get_fail_left != 0u && --idx->get_fail_left == 0u)
+            idx->get_fail = STM_OK;
+        return f;
+    }
+#endif
 
     stm_btree_engine *eng = NULL;
     stm_status es = xa_get_engine_locked(idx, ds, &eng);
@@ -483,8 +518,7 @@ static stm_status xa_engine_put(stm_xattr_index *idx,
 }
 
 /* engine_delete at exact (ds, ino, probe). Caller holds idx->lock.
- * Used ONLY by drop_for_ino's bulk cleanup; Remove does NOT delete —
- * it engine_inserts a tombstone (chain integrity per xattr.tla). */
+ * drop_for_ino's bulk cleanup, and a Remove's delete and trims. */
 static stm_status xa_engine_del(stm_xattr_index *idx,
                                 uint64_t ds, uint64_t ino, uint64_t probe) {
     stm_btree_engine *eng = NULL;
@@ -608,7 +642,7 @@ stm_status stm_xattr_set(stm_xattr_index *idx,
         return STM_EINVAL;
     }
 
-    uint64_t hash_base = fnv1a64(name, (size_t)name_len);
+    uint64_t hash_base = xa_hash(idx, name, name_len);
 
     /* Walk the chain. Track the FIRST install-eligible slot (EMPTY or
      * TOMBSTONE) but keep walking to verify whether the name is
@@ -745,7 +779,7 @@ stm_status stm_xattr_get(const stm_xattr_index *idx,
         return STM_EINVAL;
     }
 
-    uint64_t hash_base = fnv1a64(name, (size_t)name_len);
+    uint64_t hash_base = xa_hash(m, name, name_len);
 
     for (uint32_t k = 0; k < STM_XATTR_PROBE_MAX; k++) {
         uint64_t probe = hash_base + (uint64_t)k;
@@ -841,7 +875,7 @@ stm_status stm_xattr_get_concurrent(const stm_xattr_index *idx,
         return es;
     }
 
-    uint64_t hash_base = fnv1a64(name, (size_t)name_len);
+    uint64_t hash_base = xa_hash(m, name, name_len);
 
     for (uint32_t k = 0; k < STM_XATTR_PROBE_MAX; k++) {
         uint64_t probe = hash_base + (uint64_t)k;
@@ -897,9 +931,167 @@ stm_status stm_xattr_get_concurrent(const stm_xattr_index *idx,
     return STM_ENODATA;
 }
 
-stm_status stm_xattr_remove(stm_xattr_index *idx,
-                               uint64_t dataset_id, uint64_t ino,
-                               const uint8_t *name, uint8_t name_len) {
+/* Remove (vote 186, OPEN-BUGS (bw); xattr.tla Remove), as dirent.c's
+ * unlink: a tombstone when a record past the slot may be reached through
+ * it, else a delete of the slot and of the tombstones that leaves dead
+ * (the run before it, and the run after it when that ends at an EMPTY). */
+typedef struct {
+    bool     del;
+    uint32_t fwd;
+    uint32_t back;
+    bool     unread;     /* j kept a tombstone because a slot ahead could
+                          * not be read: it may be dead */
+} xa_remove_plan;
+
+/* The live record of `name` under (ds, ino): *out_probe and *out_found.
+ * Caller holds idx->lock. A dataset not present answers STM_ENODATA. */
+static stm_status xa_find_live_probe(stm_xattr_index *idx, uint64_t ds,
+                                     uint64_t ino, const uint8_t *name,
+                                     uint8_t name_len, uint64_t *out_probe,
+                                     bool *out_found)
+{
+    *out_found = false;
+    uint64_t hash_base = xa_hash(idx, name, name_len);
+    for (uint32_t k = 0; k < STM_XATTR_PROBE_MAX; k++) {
+        uint64_t probe = hash_base + (uint64_t)k;
+        stm_xattr_record r;
+        bool found = false;
+        stm_status gs = xa_engine_get(idx, ds, ino, probe, &r, &found);
+        if (gs != STM_OK) return gs == STM_ENOENT ? STM_ENODATA : gs;
+        if (!found) return STM_OK;
+        if (record_is_tombstone(&r)) continue;     /* no heap to free */
+        bool match = record_name_eq(&r, name, name_len);
+        record_clear_value(&r);
+        if (match) {
+            *out_probe = probe;
+            *out_found = true;
+            return STM_OK;
+        }
+    }
+    return STM_OK;
+}
+
+/* A plan's read of slot `probe`, retrying the engine's STM_EBUSY
+ * back-pressure as the scans do. Caller holds idx->lock. */
+static stm_status xa_plan_get(stm_xattr_index *idx, uint64_t ds, uint64_t ino,
+                              uint64_t probe, stm_xattr_record *r, bool *found)
+{
+    stm_status gs = STM_EBUSY;
+    for (uint32_t a = 0;
+         a < STM_BTREE_ENGINE_EBUSY_RETRY_MAX && gs == STM_EBUSY; a++) {
+        if (a) sched_yield();
+        gs = xa_engine_get(idx, ds, ino, probe, r, found);
+    }
+    return gs;
+}
+
+/* A record slot j guards lies within j+1 .. j+PROBE_MAX-1, and a slot
+ * that cannot be read counts as one that guards; see dirent.c
+ * di_plan_unlink_locked. Caller holds idx->lock. */
+static void xa_plan_remove_locked(stm_xattr_index *idx, uint64_t ds,
+                                  uint64_t ino, uint64_t j,
+                                  xa_remove_plan *out)
+{
+    *out = (xa_remove_plan){ .del = true, .fwd = 0u, .back = 0u,
+                             .unread = false };
+    uint32_t run = 0;
+    bool to_empty = false;
+    for (uint32_t k = 1; k < STM_XATTR_PROBE_MAX; k++) {
+        stm_xattr_record r;
+        bool found = false;
+        stm_status gs = xa_plan_get(idx, ds, ino, j + (uint64_t)k,
+                                    &r, &found);
+        if (gs != STM_OK) {
+            out->del = false;
+            out->unread = true;
+            return;
+        }
+        if (!found) {
+            to_empty = true;
+            break;
+        }
+        bool tomb = record_is_tombstone(&r);
+        record_clear_value(&r);
+        if (!tomb) {
+            out->del = false;
+            return;
+        }
+        run++;
+    }
+    if (to_empty) out->fwd = run;
+    for (uint32_t k = 1; k < STM_XATTR_PROBE_MAX; k++) {
+        stm_xattr_record r;
+        bool found = false;
+        stm_status gs = xa_plan_get(idx, ds, ino, j - (uint64_t)k,
+                                    &r, &found);
+        if (gs != STM_OK || !found) break;
+        bool tomb = record_is_tombstone(&r);
+        record_clear_value(&r);
+        if (!tomb) break;
+        out->back++;
+    }
+}
+
+static stm_status xa_remove_del(stm_xattr_index *idx, uint64_t ds,
+                                uint64_t ino, uint64_t probe, bool trim)
+{
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (!trim && idx->remove_del_fail != STM_OK) {
+        stm_status f = idx->remove_del_fail;
+        idx->remove_del_fail = STM_OK;
+        return f;
+    }
+    if (trim && idx->trim_fail != STM_OK) {
+        if (idx->trim_fail_after == 0u) {
+            stm_status f = idx->trim_fail;
+            idx->trim_fail = STM_OK;
+            return f;
+        }
+        idx->trim_fail_after--;
+    }
+#else
+    (void)trim;
+#endif
+    return xa_engine_del(idx, ds, ino, probe);
+}
+
+/* The record goes first (it is the remove; the tombstones before it may
+ * lie on its own chain); a failed trim after it leaves a dead tombstone,
+ * counted, not answered. Caller holds idx->lock. */
+static stm_status xa_remove_at_locked(stm_xattr_index *idx, uint64_t ds,
+                                      uint64_t ino, uint64_t j,
+                                      const xa_remove_plan *p)
+{
+    if (!p->del) {
+        stm_xattr_record tomb;
+        memset(&tomb, 0, sizeof tomb);
+        tomb.dataset_id = ds;
+        tomb.ino        = ino;
+        tomb.hash_probe = j;
+        tomb.flags      = STM_XATTR_FLAG_TOMBSTONE;
+        stm_status ps = xa_engine_put(idx, &tomb);
+        if (ps == STM_OK && p->unread) idx->trims_abandoned++;
+        return ps;
+    }
+    stm_status d = xa_remove_del(idx, ds, ino, j, false);
+    if (d != STM_OK) return d;
+    uint32_t left = p->fwd + p->back;
+    for (uint32_t k = 1; k <= p->back; k++, left--)
+        if (xa_remove_del(idx, ds, ino, j - (uint64_t)k, true) != STM_OK)
+            goto abandon;
+    for (uint32_t k = 1; k <= p->fwd; k++, left--)
+        if (xa_remove_del(idx, ds, ino, j + (uint64_t)k, true) != STM_OK)
+            goto abandon;
+    return STM_OK;
+abandon:
+    idx->trims_abandoned += left;
+    return STM_OK;
+}
+
+stm_status stm_xattr_remove_bounded(stm_xattr_index *idx,
+                                    uint64_t dataset_id, uint64_t ino,
+                                    const uint8_t *name, uint8_t name_len,
+                                    uint32_t max_trims) {
     if (!idx || !name) return STM_EINVAL;
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
     if (name_len == 0u || name_len > STM_XATTR_NAME_MAX) return STM_EINVAL;
@@ -909,51 +1101,28 @@ stm_status stm_xattr_remove(stm_xattr_index *idx,
         must_unlock(idx_lock(idx));
         return STM_EINVAL;
     }
-
-    uint64_t hash_base = fnv1a64(name, (size_t)name_len);
-
-    for (uint32_t k = 0; k < STM_XATTR_PROBE_MAX; k++) {
-        uint64_t probe = hash_base + (uint64_t)k;
-        stm_xattr_record r;
-        bool found = false;
-        stm_status gs = xa_engine_get(idx, dataset_id, ino, probe,
-                                      &r, &found);
-        if (gs != STM_OK) {
-            must_unlock(idx_lock(idx));
-            /* Dataset not present → nothing to remove. POSIX
-             * removexattr maps to ENODATA. */
-            if (gs == STM_ENOENT) return STM_ENODATA;
-            return gs;
-        }
-        if (!found) {
-            must_unlock(idx_lock(idx));
-            return STM_ENODATA;
-        }
-        if (record_is_tombstone(&r)) continue;     /* no heap to free */
-        if (record_name_eq(&r, name, name_len)) {
-            /* Free the live record's heap value before constructing
-             * the tombstone (tombstones have no value). */
-            record_clear_value(&r);
-            /* Replace with TOMBSTONE via engine_insert — preserves
-             * chain integrity for colliding names at higher probe
-             * indices. */
-            stm_xattr_record tomb;
-            memset(&tomb, 0, sizeof tomb);
-            tomb.dataset_id = dataset_id;
-            tomb.ino        = ino;
-            tomb.hash_probe = probe;
-            tomb.flags      = STM_XATTR_FLAG_TOMBSTONE;
-            /* name_len / name / value_len / value all zero. */
-            stm_status ps = xa_engine_put(idx, &tomb);
-            must_unlock(idx_lock(idx));
-            return ps;
-        }
-        /* Different live name → continue, free heap value. */
-        record_clear_value(&r);
+    /* POSIX removexattr of an absent name (or dataset) is ENODATA. */
+    uint64_t j = 0;
+    bool found = false;
+    stm_status s = xa_find_live_probe(idx, dataset_id, ino, name, name_len,
+                                      &j, &found);
+    if (s == STM_OK && !found) s = STM_ENODATA;
+    xa_remove_plan p;
+    if (s == STM_OK) {
+        xa_plan_remove_locked(idx, dataset_id, ino, j, &p);
+        if (p.back > max_trims) p.back = max_trims;
+        if (p.fwd > max_trims - p.back) p.fwd = max_trims - p.back;
+        s = xa_remove_at_locked(idx, dataset_id, ino, j, &p);
     }
-
     must_unlock(idx_lock(idx));
-    return STM_ENODATA;
+    return s;
+}
+
+stm_status stm_xattr_remove(stm_xattr_index *idx,
+                               uint64_t dataset_id, uint64_t ino,
+                               const uint8_t *name, uint8_t name_len) {
+    return stm_xattr_remove_bounded(idx, dataset_id, ino, name, name_len,
+                                    UINT32_MAX);
 }
 
 /* listxattr: scan_range over [tag||ino||0 .. tag||ino||UINT64_MAX]
@@ -1333,3 +1502,125 @@ stm_status stm_xattr_verify_engine_at(stm_xattr_index *idx, uint64_t dataset_id,
     must_unlock(lk);
     return s != STM_OK ? s : c.err;
 }
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+stm_status stm_xattr_install_at_probe_for_test(stm_xattr_index *idx,
+                                               uint64_t dataset_id,
+                                               uint64_t ino,
+                                               uint64_t hash_probe,
+                                               const uint8_t *name,
+                                               uint8_t name_len,
+                                               const uint8_t *value,
+                                               uint32_t value_len,
+                                               uint8_t flags)
+{
+    if (!idx) return STM_EINVAL;
+    if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
+    if (name_len > STM_XATTR_NAME_MAX) return STM_EINVAL;
+    must_lock(idx_lock(idx));
+    if (idx->ds_idx == NULL) {
+        must_unlock(idx_lock(idx));
+        return STM_EINVAL;
+    }
+    stm_xattr_record r;
+    memset(&r, 0, sizeof r);
+    r.dataset_id = dataset_id;
+    r.ino        = ino;
+    r.hash_probe = hash_probe;
+    r.name_len   = name_len;
+    r.flags      = flags;
+    if (name && name_len > 0u) memcpy(r.name, name, name_len);
+    r.value_len  = value_len;
+    r.value      = (uint8_t *)value;
+    stm_status ps = xa_engine_put(idx, &r);
+    must_unlock(idx_lock(idx));
+    return ps;
+}
+
+uint64_t stm_xattr_fnv1a64_for_test(const uint8_t *name, size_t len)
+{
+    return fnv1a64(name, len);
+}
+
+void stm_xattr_fail_next_remove_for_test(stm_xattr_index *idx,
+                                         stm_status del_fail,
+                                         uint32_t trims_after,
+                                         stm_status trim_fail)
+{
+    if (!idx) return;
+    must_lock(idx_lock(idx));
+    idx->remove_del_fail = del_fail;
+    idx->trim_fail_after = trims_after;
+    idx->trim_fail = trim_fail;
+    must_unlock(idx_lock(idx));
+}
+
+uint64_t stm_xattr_trims_abandoned_for_test(stm_xattr_index *idx)
+{
+    if (!idx) return 0;
+    must_lock(idx_lock(idx));
+    uint64_t n = idx->trims_abandoned;
+    must_unlock(idx_lock(idx));
+    return n;
+}
+
+void stm_xattr_fail_get_at_for_test(stm_xattr_index *idx, uint64_t ino,
+                                    uint64_t probe, stm_status fail)
+{
+    if (!idx) return;
+    must_lock(idx_lock(idx));
+    idx->get_fail       = fail;
+    idx->get_fail_ino   = ino;
+    idx->get_fail_probe = probe;
+    idx->get_fail_left  = 0u;
+    must_unlock(idx_lock(idx));
+}
+
+void stm_xattr_fail_get_at_times_for_test(stm_xattr_index *idx, uint64_t ino,
+                                          uint64_t probe, stm_status fail,
+                                          uint32_t times)
+{
+    if (!idx) return;
+    must_lock(idx_lock(idx));
+    idx->get_fail       = times ? fail : STM_OK;
+    idx->get_fail_ino   = ino;
+    idx->get_fail_probe = probe;
+    idx->get_fail_left  = times;
+    must_unlock(idx_lock(idx));
+}
+
+void stm_xattr_force_hash_for_test(stm_xattr_index *idx, bool on,
+                                   uint64_t value)
+{
+    if (!idx) return;
+    must_lock(idx_lock(idx));
+    idx->hash_forced = on;
+    idx->hash_force = value;
+    must_unlock(idx_lock(idx));
+}
+
+stm_status stm_xattr_slot_for_test(stm_xattr_index *idx, uint64_t dataset_id,
+                                   uint64_t ino, uint64_t probe,
+                                   stm_xattr_slot *out)
+{
+    if (!idx || !out) return STM_EINVAL;
+    *out = STM_XATTR_SLOT_EMPTY;
+    if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
+    must_lock(idx_lock(idx));
+    if (idx->ds_idx == NULL) {
+        must_unlock(idx_lock(idx));
+        return STM_EINVAL;
+    }
+    stm_xattr_record r;
+    bool found = false;
+    stm_status gs = xa_engine_get(idx, dataset_id, ino, probe, &r, &found);
+    must_unlock(idx_lock(idx));
+    if (gs != STM_OK) return gs;
+    if (found) {
+        *out = record_is_tombstone(&r) ? STM_XATTR_SLOT_TOMBSTONE
+                                       : STM_XATTR_SLOT_LIVE;
+        record_clear_value(&r);
+    }
+    return STM_OK;
+}
+#endif /* STRATUM_BUILD_TESTING_HOOKS */

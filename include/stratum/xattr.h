@@ -321,9 +321,12 @@ stm_status stm_xattr_get_concurrent(const stm_xattr_index *idx,
 /*
  * Remove `name` from inode `ino`. Models `xattr.tla::Remove`.
  *
- * Walks the chain to find the live record matching `name`, replaces
- * the slot with a TOMBSTONE (NOT EMPTY — that would break colliding
+ * Walks the chain to find the live record matching `name`. When a
+ * record follows it before an EMPTY (within STM_XATTR_PROBE_MAX slots),
+ * the slot becomes a TOMBSTONE (NOT EMPTY — that would break colliding
  * names at higher probe indices per xattr.tla::BuggyUnlinkUsesEmpty).
+ * Otherwise the record is deleted, and so are the tombstones its delete
+ * leaves dead (vote 186; dirent.h stm_dirent_unlink).
  *
  * Refusals:
  *   - NULL idx OR NULL name (STM_EINVAL).
@@ -335,6 +338,61 @@ STM_MUST_USE
 stm_status stm_xattr_remove(stm_xattr_index *idx,
                                uint64_t dataset_id, uint64_t ino,
                                const uint8_t *name, uint8_t name_len);
+
+/*
+ * stm_xattr_remove with at most `max_trims` tombstone deletes past the
+ * record's own (dirent.h stm_dirent_unlink_bounded). Same refusals.
+ */
+STM_MUST_USE
+stm_status stm_xattr_remove_bounded(stm_xattr_index *idx,
+                                    uint64_t dataset_id, uint64_t ino,
+                                    const uint8_t *name, uint8_t name_len,
+                                    uint32_t max_trims);
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+/* Install a record at the EXACT probe, bypassing the chain walk (test
+ * chain layouts; production callers MUST NOT). Flags verbatim. */
+STM_MUST_USE
+stm_status stm_xattr_install_at_probe_for_test(stm_xattr_index *idx,
+                                               uint64_t dataset_id,
+                                               uint64_t ino,
+                                               uint64_t hash_probe,
+                                               const uint8_t *name,
+                                               uint8_t name_len,
+                                               const uint8_t *value,
+                                               uint32_t value_len,
+                                               uint8_t flags);
+/* The chain walker's hash. */
+uint64_t stm_xattr_fnv1a64_for_test(const uint8_t *name, size_t len);
+/* As stm_dirent_fail_next_unlink_for_test, for the next deleting remove. */
+void stm_xattr_fail_next_remove_for_test(stm_xattr_index *idx,
+                                         stm_status del_fail,
+                                         uint32_t trims_after,
+                                         stm_status trim_fail);
+/* Tombstones left so far that may be dead: a failed trim's, or one an
+ * unreadable slot kept. */
+uint64_t stm_xattr_trims_abandoned_for_test(stm_xattr_index *idx);
+/* As stm_dirent_fail_get_at_for_test, for the record at (ino, probe). */
+void stm_xattr_fail_get_at_for_test(stm_xattr_index *idx, uint64_t ino,
+                                    uint64_t probe, stm_status fail);
+void stm_xattr_fail_get_at_times_for_test(stm_xattr_index *idx, uint64_t ino,
+                                          uint64_t probe, stm_status fail,
+                                          uint32_t times);
+/* What one probe slot holds. */
+typedef enum {
+    STM_XATTR_SLOT_EMPTY = 0,
+    STM_XATTR_SLOT_LIVE,
+    STM_XATTR_SLOT_TOMBSTONE
+} stm_xattr_slot;
+/* As stm_dirent_force_hash_for_test, for xattr names. */
+void stm_xattr_force_hash_for_test(stm_xattr_index *idx, bool on,
+                                   uint64_t value);
+/* The record at the exact (dataset_id, ino, probe) key, by kind. */
+STM_MUST_USE
+stm_status stm_xattr_slot_for_test(stm_xattr_index *idx, uint64_t dataset_id,
+                                   uint64_t ino, uint64_t probe,
+                                   stm_xattr_slot *out);
+#endif
 
 /*
  * On-the-wire entry returned by stm_xattr_list. The `hash_probe` field

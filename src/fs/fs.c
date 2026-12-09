@@ -458,6 +458,8 @@ struct stm_fs {
     atomic_uint data_iset_failures;
     stm_fs_free_cleanup_hook free_cleanup_hook;
     void *free_cleanup_hook_arg;
+    stm_fs_free_cleanup_hook surplus_hook;
+    void *surplus_hook_arg;
     stm_fs_step_gap_hook step_gap_hook;
     void *step_gap_hook_arg;
     stm_fs_xattr_read_gap_hook xattr_read_gap_hook;
@@ -488,6 +490,7 @@ struct stm_fs {
     uint64_t   rollback_gain_n, rollback_gain_g;
     uint64_t   rollback_settled_n, rollback_settled_g;
     bool       rollback_credit_off;
+    bool       retire_off;
     stm_status destroy_commit_fail_next;
     void (*destroy_between_walks_hook)(void *arg);
     void *destroy_between_walks_hook_arg;
@@ -593,8 +596,18 @@ struct stm_fs {
 
 /* A minimal delete: unlinking a name whose inode has no xattr and no
  * extent writes its dirent tombstone, the inode's unlink and free, and
- * the parent's stamp. */
+ * the parent's stamp (a survivor's stamp instead of the free). Since vote
+ * 186 the tombstone is mostly a delete (the record goes) and a freed
+ * inode's record is retired (deleted) after its free unless it is the
+ * dataset's highest: a delete spends an unused put claim (fs_admit_check),
+ * and a freed inode leaves the survivor's stamp unused, so the puts cover
+ * them. */
 #define FS_DELETE_MIN_PUTS   4u
+/* The dead tombstones an fs unlink or xattr remove trims past its own
+ * record's delete, claimed as deletes (stm_dirent_unlink_bounded). With
+ * a 64-bit name hash a trim needs a collision; more than the cap stay,
+ * dead and harmless. */
+#define FS_UNLINK_TRIMS      2u
 /* A name's install: its record and a tombstone on every slot of its
  * probe chain the walk passed (stm_dirent_alloc). */
 #define FS_DIRENT_ALLOC_PUTS STM_DIRENT_PROBE_MAX
@@ -762,6 +775,7 @@ static void fs_delete_min_claim(stm_btree_engine_claim *c)
 {
     memset(c, 0, sizeof *c);
     c->puts      = FS_DELETE_MIN_PUTS;
+    c->dels      = FS_UNLINK_TRIMS;
     c->put_bytes = FS_DELETE_MIN_PUTS * FS_NS_PUT_BYTES;
 }
 
@@ -1416,6 +1430,8 @@ bool stm_fs_global_on_rp_for_test(stm_fs *fs)
     (fs_txn_note_mutation(), stm_dirent_alloc(__VA_ARGS__))
 #define stm_dirent_unlink(...) \
     (fs_txn_note_mutation(), stm_dirent_unlink(__VA_ARGS__))
+#define stm_dirent_unlink_bounded(...) \
+    (fs_txn_note_mutation(), stm_dirent_unlink_bounded(__VA_ARGS__))
 #define stm_dirent_whiteout(...) \
     (fs_txn_note_mutation(), stm_dirent_whiteout(__VA_ARGS__))
 #define stm_dirent_swap_two(...) \
@@ -1428,6 +1444,8 @@ bool stm_fs_global_on_rp_for_test(stm_fs *fs)
     (fs_txn_note_mutation(), stm_inode_alloc_anon(__VA_ARGS__))
 #define stm_inode_free(...) \
     (fs_txn_note_mutation(), stm_inode_free(__VA_ARGS__))
+#define stm_inode_retire(...) \
+    (fs_txn_note_mutation(), stm_inode_retire(__VA_ARGS__))
 #define stm_inode_link(...) \
     (fs_txn_note_mutation(), stm_inode_link(__VA_ARGS__))
 #define stm_inode_unlink(...) \
@@ -2294,6 +2312,7 @@ static bool fs_freed_inode_cleanup_locked(stm_fs *fs, uint64_t ds,
                                           uint64_t ino,
                                           const struct stm_inode_value *cv,
                                           size_t e_claimed);
+static void fs_retire_freed_ino_locked(stm_fs *fs, uint64_t ds, uint64_t ino);
 static stm_status fs_claim_free_drops(stm_fs *fs, uint64_t ds, uint64_t ino,
                                       const struct stm_inode_value *cv,
                                       size_t *out_e);
@@ -3084,7 +3103,13 @@ static void fs_admit_check(stm_fs *fs, bool after)
         uint64_t dels  = d.n_del - e->snap.n_del;
         uint64_t bytes = d.n_put_bytes - e->snap.n_put_bytes;
         uint64_t spill = d.spill - e->snap.spill;
-        if (puts > c.puts || dels > c.dels ||
+        /* A delete may spend a put the op claimed and did not make: in
+         * stm_btree_engine_commit_bound a delete reaches a receiver as a
+         * put does and adds no split, byte or spill, so the bound of the
+         * claims covers it (vote 186: a free or an unlink claims the put
+         * it makes when its record stays, and deletes it otherwise). */
+        uint64_t spare = puts <= c.puts ? c.puts - puts : 0u;
+        if (puts > c.puts || dels > fs_sat_add(c.dels, spare) ||
             bytes > c.put_bytes || spill > c.spill) {
             fprintf(stderr, "fs admission broken: dataset %llu took "
                     "%llu puts %llu dels %llu bytes %llu spill, claimed "
@@ -6810,6 +6835,18 @@ void stm_fs_set_rollback_credit_off_for_test(stm_fs *fs, bool off)
     fs->rollback_credit_off = off;
 }
 
+void stm_fs_set_retire_off_for_test(stm_fs *fs, bool off)
+{
+    fs->retire_off = off;
+}
+
+void stm_fs_set_surplus_hook_for_test(stm_fs *fs, stm_fs_free_cleanup_hook fn,
+                                      void *arg)
+{
+    fs->surplus_hook = fn;
+    fs->surplus_hook_arg = arg;
+}
+
 void stm_fs_rollback_credit_for_test(stm_fs *fs, uint64_t *out_nodes,
                                      uint64_t *out_groups)
 {
@@ -7127,7 +7164,9 @@ static stm_status fs_clean_reused_ino_locked(stm_fs *fs, uint64_t dataset_id,
  * orphan is leak-not-corruption (the dirent prepend is CAS-atomic, so
  * nothing references the child) and reclaimable by a future
  * orphan-record kind + scrub pass — the named seam in
- * docs/cf-4-design.md section 7. */
+ * docs/cf-4-design.md section 7. Caller holds the child's pin: a free
+ * runs under it, so a by-number pin of the child never holds a record
+ * freed under it. */
 static void fs_rollback_inode_free(stm_inode_index *iidx, uint64_t dataset_id,
                                     uint64_t child_ino)
 {
@@ -7331,8 +7370,8 @@ static stm_status fs_create_inode_and_link(stm_fs *fs,
     stm_status cs = stm_inode_lookup(iidx, dataset_id, child_ino, &cv);
     if (cs != STM_OK) {
         /* Defensive: should never happen right after alloc. Roll back. */
-        stm_inode_unpin(iidx, h_child);
         fs_rollback_inode_free(iidx, dataset_id, child_ino);
+        stm_inode_unpin(iidx, h_child);
         stm_inode_unpin(iidx, h_parent);
         fs_txn_unlock_global(fs, &tx);
         return cs;
@@ -7341,8 +7380,8 @@ static stm_status fs_create_inode_and_link(stm_fs *fs,
     stm_status xd = fs_clean_reused_ino_locked(fs, dataset_id, child_ino,
                                                  child_gen);
     if (xd != STM_OK) {
-        stm_inode_unpin(iidx, h_child);
         fs_rollback_inode_free(iidx, dataset_id, child_ino);
+        stm_inode_unpin(iidx, h_child);
         stm_inode_unpin(iidx, h_parent);
         fs_txn_unlock_global(fs, &tx);
         return xd;
@@ -7366,8 +7405,8 @@ static stm_status fs_create_inode_and_link(stm_fs *fs,
     if (sealed_bytes) fs_iv_make_extent(&cv);
     stm_status ts = stm_inode_set(iidx, dataset_id, child_ino, &cv);
     if (ts != STM_OK) {
-        stm_inode_unpin(iidx, h_child);
         fs_rollback_inode_free(iidx, dataset_id, child_ino);
+        stm_inode_unpin(iidx, h_child);
         stm_inode_unpin(iidx, h_parent);
         fs_txn_unlock_global(fs, &tx);
         return ts;
@@ -7378,8 +7417,8 @@ static stm_status fs_create_inode_and_link(stm_fs *fs,
                                           name, name_len,
                                           child_ino, child_gen, child_dt_type);
     if (ds != STM_OK) {
-        stm_inode_unpin(iidx, h_child);
         fs_rollback_inode_free(iidx, dataset_id, child_ino);
+        stm_inode_unpin(iidx, h_child);
         stm_inode_unpin(iidx, h_parent);
         fs_txn_unlock_global(fs, &tx);
         return ds;
@@ -7596,8 +7635,8 @@ stm_status stm_fs_create_anon(stm_fs *fs, uint64_t dataset_id,
         fs, dataset_id, new_ino,
         ls == STM_OK ? stm_load_le64(iv.si_gen) : UINT64_MAX);
     if (xd != STM_OK) {
-        stm_inode_unpin(iidx, h_child);
         (void)stm_inode_free(iidx, dataset_id, new_ino);
+        stm_inode_unpin(iidx, h_child);
         fs_txn_unlock_global(fs, &tx);
         return xd;
     }
@@ -7720,8 +7759,8 @@ stm_status stm_fs_linkat_anon(stm_fs *fs, uint64_t dataset_id,
     stm_status ms = stm_inode_materialize(iidx, dataset_id, ino);
     if (ms != STM_OK) {
         /* Defense-in-depth — best-effort rollback (should never fire). */
-        (void)stm_dirent_unlink(didx, dataset_id, parent_ino,
-                                     name, name_len);
+        (void)stm_dirent_unlink_bounded(didx, dataset_id, parent_ino,
+                                        name, name_len, 0u);
         fs_mark_wedged_locked(fs);
         stm_inode_unpin(iidx, h_parent);
         stm_inode_unpin(iidx, h_child);
@@ -7800,7 +7839,7 @@ stm_status stm_fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
      * records keyed by the ino go once it is freed, under its pin
      * (R128 P1-2); a free that fails keeps them with the orphan. */
     size_t e_claimed = 0;
-    stm_status cl = fs_claim_ns(fs, dataset_id, 1u, 0u);
+    stm_status cl = fs_claim_ns(fs, dataset_id, 1u, 1u);    /* free, retire */
     if (cl == STM_OK)
         cl = fs_claim_free_drops(fs, dataset_id, ino, &iv, &e_claimed);
     if (cl == STM_OK) cl = fs_txn_begin_claim(fs, &tx);
@@ -7811,9 +7850,11 @@ stm_status stm_fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
     }
     stm_status fs_free = fs_free_injected_failure(fs);
     if (fs_free == STM_OK) fs_free = stm_inode_free(iidx, dataset_id, ino);
-    if (fs_free == STM_OK)
+    if (fs_free == STM_OK) {
         (void)fs_freed_inode_cleanup_locked(fs, dataset_id, ino, &iv,
                                             e_claimed);
+        fs_retire_freed_ino_locked(fs, dataset_id, ino);
+    }
 
     /* CF-4 C: no eager reclaim. The cleanup dropped this inode's
      * extents to PENDING (free_gen=current_gen); they return to FREE
@@ -7946,6 +7987,82 @@ static bool fs_freed_inode_cleanup_locked(stm_fs *fs,
         return true;
     }
     return false;
+}
+
+/* Whether no xattr, dirent or extent record is keyed to freed inode
+ * `ino` -- what a create reusing it would clear
+ * (fs_clean_reused_ino_locked). False when a count cannot be read. The
+ * extents of a file whose drop was refused can be many, and a surplus
+ * record is looked at again on later frees, so they are counted to one.
+ * Caller holds the ino's pin. */
+static bool fs_freed_ino_unkeyed(stm_fs *fs, uint64_t ds, uint64_t ino)
+{
+    stm_xattr_index *xidx = stm_sync_xattr_index(fs->sync);
+    stm_dirent_index *didx = stm_sync_dirent_index(fs->sync);
+    stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
+    if (!xidx || !didx || !eidx) return false;
+    size_t nx = 1, nd = 1, ne = 1;
+    if (stm_xattr_records_for_ino(xidx, ds, ino, &nx) != STM_OK ||
+        stm_dirent_records_for_dir(didx, ds, ino, &nd) != STM_OK ||
+        stm_extent_count_for_ino_upto(eidx, ds, ino, 1u, &ne) != STM_OK)
+        return false;
+    return nx == 0u && nd == 0u && ne == 0u;
+}
+
+/* Vote 190: the reserve follows the live inodes down. While the dataset
+ * holds more FREED records than its share, a free retires one more than
+ * its own (stm_inode_freed_surplus): a record kept while the dataset was
+ * larger would otherwise hold its space until that dataset creates
+ * again, and emptied datasets would add up against the pool. Under the
+ * record's pin, which a create reusing the ino waits for, and only once
+ * nothing is keyed to it. Its delete is admitted on its own and skipped,
+ * claim and all, when the epoch has no room for it: the op's own claims
+ * cover what it must write, and this one can wait for the next free.
+ * Caller holds the freed ino's pin (skipped here). */
+static void fs_retire_surplus_locked(stm_fs *fs, uint64_t ds,
+                                     uint64_t freed_ino)
+{
+    stm_inode_index *iidx = stm_sync_inode_index(fs->sync);
+    if (!iidx) return;
+    uint64_t v = 0;
+    if (stm_inode_freed_surplus(iidx, ds, freed_ino, &v) != STM_OK ||
+        v == 0u)
+        return;
+    stm_inode_handle *h = NULL;
+    if (stm_inode_pin_freed_try(iidx, ds, v, &h) != STM_OK) return;
+    if (fs_freed_ino_unkeyed(fs, ds, v)) {
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        if (fs->surplus_hook) fs->surplus_hook(ds, v, fs->surplus_hook_arg);
+#endif
+        /* No caller admits again after this today; the restore keeps a
+         * later admission in the op from carrying the refused delete. */
+        fs_op_claim *oc = fs_claim_mine(fs);
+        fs_op_claim keep = *oc;
+        stm_status cs = fs_claim_ns(fs, ds, 0u, 1u);
+        if (cs == STM_OK) cs = fs_admit_in_span(fs);
+        if (cs == STM_OK) (void)stm_inode_retire(iidx, ds, v);
+        else *oc = keep;
+    }
+    stm_inode_unpin(iidx, h);
+}
+
+/* Vote 186 (OPEN-BUGS (bw)): retire freed inode `ino` once nothing is
+ * keyed to it any more. A cleanup that left any keeps the FREED record,
+ * so the create that reuses the ino still clears them; a retire that
+ * fails does the same. Its delete spends the claim the op made for the
+ * survivor's stamp, which a freed inode does not get (fs_admit_check),
+ * or its own. Then one surplus record, as the reserve shrinks. Caller
+ * holds the ino's pin. */
+static void fs_retire_freed_ino_locked(stm_fs *fs, uint64_t ds, uint64_t ino)
+{
+    stm_inode_index *iidx = stm_sync_inode_index(fs->sync);
+    if (!iidx) return;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs->retire_off) return;
+#endif
+    if (fs_freed_ino_unkeyed(fs, ds, ino))
+        (void)stm_inode_retire(iidx, ds, ino);
+    fs_retire_surplus_locked(fs, ds, ino);
 }
 
 /* Claim what freeing inode `ino` (its record `cv`) drops: its xattrs, a
@@ -8249,12 +8366,13 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
         stm_status ts = STM_OK;
         if (expect_dir && child_dtype != STM_DT_DIR) ts = STM_ENOTDIR;
         else if (!expect_dir && child_dtype == STM_DT_DIR) ts = STM_EISDIR;
-        /* Its tombstone and the parent's stamp. */
-        if (ts == STM_OK) ts = fs_claim_ns(fs, dataset_id, 2u, 0u);
+        /* Its tombstone (or delete and trims) and the parent's stamp. */
+        if (ts == STM_OK)
+            ts = fs_claim_ns(fs, dataset_id, 2u, FS_UNLINK_TRIMS);
         if (ts == STM_OK) ts = fs_txn_begin_claim(fs, &tx);
         if (ts == STM_OK) {
-            ts = stm_dirent_unlink(didx, dataset_id, parent_ino, name,
-                                   name_len);
+            ts = stm_dirent_unlink_bounded(didx, dataset_id, parent_ino, name,
+                                           name_len, FS_UNLINK_TRIMS);
             if (ts == STM_OK)
                 fs_stamp_parent_dir_locked(iidx, dataset_id, parent_ino, &pv);
         }
@@ -8297,7 +8415,8 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
     /* The tombstone, the decrement, the survivor's stamp (or the freed
      * inode's drops) and the parent's stamp. */
     size_t e_claimed = 0;
-    stm_status cl = fs_claim_ns(fs, dataset_id, FS_DELETE_MIN_PUTS, 0u);
+    stm_status cl = fs_claim_ns(fs, dataset_id, FS_DELETE_MIN_PUTS,
+                                FS_UNLINK_TRIMS);
     if (cl == STM_OK && (child_is_dir || stm_load_le32(cv.si_nlink) <= 1u))
         cl = fs_claim_free_drops(fs, dataset_id, child_ino, &cv, &e_claimed);
     if (cl == STM_OK) cl = fs_txn_begin_claim(fs, &tx);
@@ -8317,8 +8436,8 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
      * (stm_fs_link) bump nlink past 1; unlinking one dirent
      * decrements but keeps the inode reachable via the other
      * dirent(s) until they too unlink. */
-    stm_status us = stm_dirent_unlink(didx, dataset_id, parent_ino,
-                                          name, name_len);
+    stm_status us = stm_dirent_unlink_bounded(didx, dataset_id, parent_ino,
+                                              name, name_len, FS_UNLINK_TRIMS);
     if (us != STM_OK) {
         stm_inode_unpin(iidx, h_parent);
         stm_inode_unpin(iidx, h_child);
@@ -8368,9 +8487,11 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
         fs_txn_unlock_global(fs, &tx);
         return ius;
     }
-    if (freed)
+    if (freed) {
         (void)fs_freed_inode_cleanup_locked(fs, dataset_id, child_ino, &cv,
                                             e_claimed);
+        fs_retire_freed_ino_locked(fs, dataset_id, child_ino);
+    }
 
     /* P8-POSIX-7a: unlink that decrements nlink without cascade-freeing
      * is a metadata change → ctime auto-stamps to "now" on the
@@ -9243,8 +9364,8 @@ static stm_status fs_symlink(stm_fs *fs, uint64_t dataset_id,
     struct stm_inode_value cv = {0};
     stm_status cs = stm_inode_lookup(iidx, dataset_id, child_ino, &cv);
     if (cs != STM_OK) {
-        stm_inode_unpin(iidx, h_child);
         fs_rollback_inode_free(iidx, dataset_id, child_ino);
+        stm_inode_unpin(iidx, h_child);
         stm_inode_unpin(iidx, h_parent);
         fs_txn_unlock_global(fs, &tx);
         return cs;
@@ -9252,8 +9373,8 @@ static stm_status fs_symlink(stm_fs *fs, uint64_t dataset_id,
     stm_status xd = fs_clean_reused_ino_locked(fs, dataset_id, child_ino,
                                                  stm_load_le64(cv.si_gen));
     if (xd != STM_OK) {
-        stm_inode_unpin(iidx, h_child);
         fs_rollback_inode_free(iidx, dataset_id, child_ino);
+        stm_inode_unpin(iidx, h_child);
         stm_inode_unpin(iidx, h_parent);
         fs_txn_unlock_global(fs, &tx);
         return xd;
@@ -9267,8 +9388,8 @@ static stm_status fs_symlink(stm_fs *fs, uint64_t dataset_id,
     fs_stamp_create_times(&cv);
     stm_status sse = stm_inode_set(iidx, dataset_id, child_ino, &cv);
     if (sse != STM_OK) {
-        stm_inode_unpin(iidx, h_child);
         fs_rollback_inode_free(iidx, dataset_id, child_ino);
+        stm_inode_unpin(iidx, h_child);
         stm_inode_unpin(iidx, h_parent);
         fs_txn_unlock_global(fs, &tx);
         return sse;
@@ -9281,8 +9402,8 @@ static stm_status fs_symlink(stm_fs *fs, uint64_t dataset_id,
                                           name, name_len,
                                           child_ino, child_gen, STM_DT_LNK);
     if (ds != STM_OK) {
-        stm_inode_unpin(iidx, h_child);
         fs_rollback_inode_free(iidx, dataset_id, child_ino);
+        stm_inode_unpin(iidx, h_child);
         stm_inode_unpin(iidx, h_parent);
         fs_txn_unlock_global(fs, &tx);
         return ds;
@@ -10621,7 +10742,8 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
     /* An exchange: the swap and a revert, both inodes' stamps and both
      * parents'. Otherwise: dst's tombstone and decrement (with its drops
      * when that frees it), the install, src's tombstone and three
-     * stamps; a rollback that restores dst claims its own. */
+     * stamps, and each unlink's trims; a rollback that restores dst
+     * claims its own. */
     struct stm_inode_value dcv = {0};
     size_t dst_e_claimed = 0;
     stm_status cl;
@@ -10632,7 +10754,7 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
                          6u + fs_dirent_alloc_puts(fs, dataset_id,
                                                    dst_parent_ino, dst_name,
                                                    dst_name_len),
-                         0u);
+                         2u * FS_UNLINK_TRIMS + 1u);     /* + dst's retire */
         /* R128 P1-1: dst's value, read under its pin (pin_many above),
          * for the cleanup that follows its free; a dst that cannot be
          * read refuses before anything changes. */
@@ -10749,24 +10871,28 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
     }
 
     /* If dst exists: drop dst dirent + drop dst inode (cascade-free
-     * if nlink reaches 0). The dirent_unlink turns the slot into a
-     * tombstone in the chain (R79 P3-2: dirent_alloc below walks
+     * if nlink reaches 0). The dirent_unlink empties the slot or turns it
+     * into a tombstone in the chain (R79 P3-2: dirent_alloc below walks
      * the chain from Hash[dst_name] and may pick this slot OR an
      * earlier install-eligible slot — either is correct because
      * the chain probes deterministically by hash, so subsequent
      * lookups of dst_name will find the new record). */
     bool dst_freed_unused = false;
     if (dst_exists && !dst_live) {
-        stm_status du = stm_dirent_unlink(didx, dataset_id, dst_parent_ino,
-                                          dst_name, dst_name_len);
+        stm_status du = stm_dirent_unlink_bounded(didx, dataset_id,
+                                                  dst_parent_ino, dst_name,
+                                                  dst_name_len,
+                                                  FS_UNLINK_TRIMS);
         if (du != STM_OK) {
             FS_RENAME_UNPIN_ALL();
             fs_txn_unlock_global(fs, &tx);
             return du;
         }
     } else if (dst_exists) {
-        stm_status du = stm_dirent_unlink(didx, dataset_id, dst_parent_ino,
-                                                dst_name, dst_name_len);
+        stm_status du = stm_dirent_unlink_bounded(didx, dataset_id,
+                                                  dst_parent_ino, dst_name,
+                                                  dst_name_len,
+                                                  FS_UNLINK_TRIMS);
         if (du != STM_OK) {
             /* Should not happen — we just looked up the entry under
              * the parent's pin AND re-verified it under pin. */
@@ -10780,8 +10906,9 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
                                   &dst_freed_unused);
         if (iu != STM_OK) {
             /* Rollback: re-create dst dirent. Under dst_parent's pin
-             * the slot is still a tombstone we just created; alloc
-             * reuses it. A name that cannot come back leaves dst an
+             * its chain is as the unlink left it, so alloc finds a slot
+             * (the one it emptied or tombstoned, or an earlier one its
+             * trims emptied). A name that cannot come back leaves dst an
              * orphan: wedge, as the rollbacks below do. */
             stm_status nb = fs_name_back_injected_failure(fs);
             if (nb == STM_OK)
@@ -10796,9 +10923,11 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
         }
         /* The records keyed by dst's ino go once it is freed, still under
          * its pin; the failed free above kept them, and a whole file. */
-        if (dst_freed_unused)
+        if (dst_freed_unused) {
             (void)fs_freed_inode_cleanup_locked(fs, dataset_id, dst_ino,
                                                 &dcv, dst_e_claimed);
+            fs_retire_freed_ino_locked(fs, dataset_id, dst_ino);
+        }
     }
 
     /* Install dirent at dst pointing at src_ino. */
@@ -10834,14 +10963,16 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
         su = stm_dirent_whiteout(didx, dataset_id, src_parent_ino,
                                        src_name, src_name_len);
     } else if (su == STM_OK) {
-        su = stm_dirent_unlink(didx, dataset_id, src_parent_ino,
-                                     src_name, src_name_len);
+        su = stm_dirent_unlink_bounded(didx, dataset_id, src_parent_ino,
+                                       src_name, src_name_len,
+                                       FS_UNLINK_TRIMS);
     }
     if (su != STM_OK) {
         /* Defensive rollback (R79 P3-1): drop the dst dirent just
          * installed, then restore the original dst as above. */
-        stm_status r0 = stm_dirent_unlink(didx, dataset_id, dst_parent_ino,
-                                                dst_name, dst_name_len);
+        stm_status r0 = stm_dirent_unlink_bounded(didx, dataset_id,
+                                                  dst_parent_ino, dst_name,
+                                                  dst_name_len, 0u);
         if (r0 != STM_OK) should_wedge = true;
         else if (dst_exists)
             should_wedge = !fs_rename_restore_claimed(fs, dataset_id) ||
@@ -11790,11 +11921,12 @@ stm_status stm_fs_removexattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
         stm_rwlock_unlock(&fs->global);
         return STM_EINVAL;
     }
-    /* Its tombstone and the inode's stamp. */
-    stm_status s = fs_claim_ns(fs, dataset_id, 2u, 0u);
+    /* Its tombstone (or delete and trims) and the inode's stamp. */
+    stm_status s = fs_claim_ns(fs, dataset_id, 2u, FS_UNLINK_TRIMS);
     if (s == STM_OK) s = fs_admit(fs);
     if (s == STM_OK)
-        s = stm_xattr_remove(xidx, dataset_id, ino, name, name_len);
+        s = stm_xattr_remove_bounded(xidx, dataset_id, ino, name, name_len,
+                                     FS_UNLINK_TRIMS);
     /* P8-POSIX-7a: removexattr is a metadata change → ctime auto-stamps
      * to "now". Best-effort, same shape as setxattr's stamp above. */
     if (s == STM_OK) {

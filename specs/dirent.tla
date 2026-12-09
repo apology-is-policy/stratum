@@ -18,8 +18,12 @@
 \* three cursor-stability invariants (P8-POSIX-4) must hold:
 \*
 \*   (1) Unlink leaves a TOMBSTONE marker in the slot — not EMPTY —
-\*       so a colliding name living at a higher probe index is still
-\*       reachable.
+\*       when a colliding name living at a higher probe index may
+\*       still be reached through it (a live record or whiteout before
+\*       the next EMPTY). Otherwise the slot guards nothing: Unlink
+\*       empties it, and the tombstones run up against it (before it,
+\*       and after it up to an EMPTY) are dead and are emptied too, so
+\*       records track live names (OPEN-BUGS (bw), vote 186).
 \*   (2) Create locates the install slot via a full chain walk
 \*       (first EMPTY/TOMBSTONE/same-name entry from `Hash(name)`).
 \*       A bug that writes blindly at slot `Hash(name)` overwrites
@@ -43,6 +47,23 @@
 \* currently-linked entries (over a stable directory).
 \*
 \* Buggy variants — each maps to one of the six integrity rules:
+\*
+\*   BuggyUnlinkKeepsDeadTombstone
+\*       Unlink always writes a TOMBSTONE (the behaviour before vote
+\*       186). Fires NoDeadTombstone: a name with no collision leaves
+\*       a tombstone that guards nothing, which no create of another
+\*       name ever reuses.
+\*
+\*   BuggyTrimWhenGuarded
+\*       Unlink keeps the slot as a tombstone (a live record follows)
+\*       but still empties the tombstones before it. They guard that
+\*       record too: fires LookupAgreesWithLinks.
+\*
+\*   BuggyTrimBeforeDelete (with EnableUnlinkFailModel)
+\*       The tombstones before the slot are emptied before the slot's
+\*       own delete, and that delete fails. They are on the name's own
+\*       chain, so the name is still linked but lookup cannot reach
+\*       it: fires LookupAgreesWithLinks.
 \*
 \*   BuggyUnlinkUsesEmpty
 \*       Unlink writes EMPTY to the slot instead of TOMBSTONE. Fires
@@ -169,7 +190,16 @@ CONSTANTS
 
     \* Create installs at the first EMPTY/TOMBSTONE even when its own
     \* name's whiteout sits further along the chain.
-    BuggyCreateLeavesOwnWhiteout
+    BuggyCreateLeavesOwnWhiteout,
+
+    \* Vote 186 trim (OPEN-BUGS (bw)). EnableUnlinkFailModel lets an
+    \* unlink's trims stop part way (any subset of the dead tombstones
+    \* emptied -- also every state a lockless reader can see between
+    \* the C impl's deletes) and lets the slot's own delete fail.
+    BuggyUnlinkKeepsDeadTombstone,
+    BuggyTrimWhenGuarded,
+    BuggyTrimBeforeDelete,
+    EnableUnlinkFailModel
 
 ASSUME /\ Dirs # {}
        /\ Names # {}
@@ -189,6 +219,10 @@ ASSUME /\ Dirs # {}
        /\ EnableSwapFailModel \in BOOLEAN
        /\ BuggySwapHalfUnreported \in BOOLEAN
        /\ BuggyCreateLeavesOwnWhiteout \in BOOLEAN
+       /\ BuggyUnlinkKeepsDeadTombstone \in BOOLEAN
+       /\ BuggyTrimWhenGuarded \in BOOLEAN
+       /\ BuggyTrimBeforeDelete \in BOOLEAN
+       /\ EnableUnlinkFailModel \in BOOLEAN
 
 \* --------------------------------------------------------------------------
 \* Hash function override target.
@@ -206,6 +240,11 @@ HashAB_C ==
         IF n = "n_a" THEN 0
         ELSE IF n = "n_b" THEN 0
         ELSE 1]
+
+\* HashABC_0: all three names collide at slot 0, so n_c's record sits
+\* behind two others and a tombstone run of two can stand before it.
+HashABC_0 ==
+    [n \in Names |-> 0]
 
 \* --------------------------------------------------------------------------
 \* Slot encoding.
@@ -425,6 +464,56 @@ LiveRecordSlot(d, name, k) ==
             ELSE LiveRecordSlot(d, name, k + 1)
 
 \* --------------------------------------------------------------------------
+\* Trim helpers (vote 186). A record a slot can guard lies within the
+\* MaxProbe-1 slots after it (its chain starts at or before the slot
+\* and is at most MaxProbe long), so walking those slots decides it:
+\*   "guard"     -- a live record or whiteout before any EMPTY: keep a
+\*                  tombstone here;
+\*   "empty"     -- an EMPTY first: nothing past it is reached through
+\*                  here, and the tombstones passed are dead too;
+\*   "exhausted" -- only tombstones: nothing is guarded, but the
+\*                  tombstones passed may guard past the window.
+\* --------------------------------------------------------------------------
+
+RECURSIVE FwdWalk(_, _, _)
+FwdWalk(d, j, k) ==
+    IF k >= MaxProbe THEN "exhausted"
+    ELSE LET s == slots[d][(j + k) % MaxProbe]
+         IN IF s = EMPTY THEN "empty"
+            ELSE IF s = TOMBSTONE THEN FwdWalk(d, j, k + 1)
+            ELSE "guard"
+
+\* The tombstones directly after slot j, up to the first other slot.
+FwdRun(d, j) ==
+    {(j + k) % MaxProbe :
+        k \in {kk \in 1..(MaxProbe - 1) :
+                \A m \in 1..kk : slots[d][(j + m) % MaxProbe] = TOMBSTONE}}
+
+\* The tombstones directly before slot j.
+BackRun(d, j) ==
+    {(j - k + MaxProbe) % MaxProbe :
+        k \in {kk \in 1..(MaxProbe - 1) :
+                \A m \in 1..kk :
+                    slots[d][(j - m + MaxProbe) % MaxProbe] = TOMBSTONE}}
+
+\* Unlinking the record at j empties it when nothing past it can be
+\* reached through it.
+Deletable(d, j) == FwdWalk(d, j, 1) \in {"empty", "exhausted"}
+
+\* The tombstones j's delete leaves dead: the run before it, and the run
+\* after it when that run ends at an EMPTY.
+DeadAfter(d, j) ==
+    (IF FwdWalk(d, j, 1) = "empty" THEN FwdRun(d, j) ELSE {})
+        \cup BackRun(d, j)
+
+\* The trims an unlink completes: all of them, or (fail model) any part.
+TrimSets(D) == IF EnableUnlinkFailModel THEN SUBSET D ELSE {D}
+
+\* slots[d] with every slot in E set EMPTY.
+Emptied(d, E) ==
+    [k \in 0..(MaxProbe - 1) |-> IF k \in E THEN EMPTY ELSE slots[d][k]]
+
+\* --------------------------------------------------------------------------
 \* Initial state — all slots EMPTY, no links, no readdir in flight.
 \* --------------------------------------------------------------------------
 
@@ -475,22 +564,61 @@ Create(d, name, ino, g) ==
 \* Precondition: `name` is currently linked in `d`, AND no readdir
 \* is in flight (P8-POSIX-4: stable-iteration model).
 \*
-\* Healthy: walk the chain to the live record, replace the slot
-\* with TOMBSTONE.
+\* Healthy (vote 186): walk the chain to the live record at j. When a
+\* record or whiteout may be reached through j (FwdWalk = "guard"), j
+\* becomes a TOMBSTONE. Otherwise j becomes EMPTY and so does every
+\* tombstone its delete leaves dead (DeadAfter), all in one step here;
+\* the C impl deletes j first and trims after, and the fail model's
+\* partial trims are every state in between.
 \*
-\* BuggyUnlinkUsesEmpty: replace with EMPTY instead — breaks
-\* chain integrity for any colliding name living at a higher
-\* probe index.
+\* BuggyUnlinkUsesEmpty: EMPTY whatever follows -- breaks chain
+\* integrity for any colliding name living at a higher probe index.
+\* BuggyUnlinkKeepsDeadTombstone: TOMBSTONE whatever follows.
+\* BuggyTrimWhenGuarded: j kept as a tombstone, its back run emptied.
 Unlink(d, name) ==
     /\ ~iter_active[d]
     /\ \E t \in links[d] : t[1] = name
     /\ LiveRecordSlot(d, name, 0) # -1
-    /\ LET marker == IF BuggyUnlinkUsesEmpty THEN EMPTY ELSE TOMBSTONE
-       IN slots' = [slots EXCEPT
-                       ![d][LiveRecordSlot(d, name, 0)] = marker]
+    /\ LET j == LiveRecordSlot(d, name, 0)
+       IN \/ /\ BuggyUnlinkUsesEmpty
+             /\ slots' = [slots EXCEPT ![d][j] = EMPTY]
+          \/ /\ ~BuggyUnlinkUsesEmpty
+             /\ BuggyUnlinkKeepsDeadTombstone
+             /\ slots' = [slots EXCEPT ![d][j] = TOMBSTONE]
+          \/ /\ ~BuggyUnlinkUsesEmpty
+             /\ ~BuggyUnlinkKeepsDeadTombstone
+             /\ Deletable(d, j)
+             /\ \E S \in TrimSets(DeadAfter(d, j)) :
+                    slots' = [slots EXCEPT ![d] = Emptied(d, S \cup {j})]
+          \/ /\ ~BuggyUnlinkUsesEmpty
+             /\ ~BuggyUnlinkKeepsDeadTombstone
+             /\ ~Deletable(d, j)
+             /\ LET back == IF BuggyTrimWhenGuarded THEN BackRun(d, j)
+                            ELSE {}
+                IN slots' = [slots EXCEPT ![d] =
+                                [k \in 0..(MaxProbe - 1) |->
+                                    IF k = j THEN TOMBSTONE
+                                    ELSE IF k \in back THEN EMPTY
+                                    ELSE slots[d][k]]]
     /\ links' = [links EXCEPT
                     ![d] = {t \in links[d] : t[1] # name}]
     /\ UNCHANGED <<iter, emit_log, iter_active, whited>>
+
+\* UnlinkFail (fail model) -- the delete of the record at j fails. The C
+\* impl deletes j before any trim, so nothing changed and the name is
+\* still linked. BuggyTrimBeforeDelete trimmed j's back run first: those
+\* tombstones are on the name's own chain.
+UnlinkFail(d, name) ==
+    /\ EnableUnlinkFailModel
+    /\ ~iter_active[d]
+    /\ \E t \in links[d] : t[1] = name
+    /\ LiveRecordSlot(d, name, 0) # -1
+    /\ LET j == LiveRecordSlot(d, name, 0)
+       IN /\ Deletable(d, j)
+          /\ slots' = IF BuggyTrimBeforeDelete
+                      THEN [slots EXCEPT ![d] = Emptied(d, BackRun(d, j))]
+                      ELSE slots
+    /\ UNCHANGED <<links, iter, emit_log, iter_active, whited>>
 
 \* P8-POSIX-9b: Swap — atomically swap the (ino, gen) values of two
 \* live dirents. Models renameat2(2) RENAME_EXCHANGE.
@@ -736,6 +864,8 @@ IndexNext ==
            Create(d, name, ino, g)
     \/ \E d \in Dirs, name \in Names :
            Unlink(d, name)
+    \/ \E d \in Dirs, name \in Names :
+           UnlinkFail(d, name)
     \/ \E d1, d2 \in Dirs, name1, name2 \in Names :
            Swap(d1, name1, d2, name2)
     \/ \E d \in Dirs, name \in Names :
@@ -914,6 +1044,14 @@ WhiteoutsAgreeWithOracle ==
         {slots[d][k].name : k \in {kk \in 0..MaxProbe-1 :
                                      IsWhiteout(slots[d][kk])}} = whited[d]
 
+\* Vote 186: every tombstone guards a record or whiteout reachable
+\* through it. Fires BuggyUnlinkKeepsDeadTombstone. Not asserted under
+\* the fail model, where a trim may stop part way (a dead tombstone is
+\* harmless; the other invariants say so).
+NoDeadTombstone ==
+    \A d \in Dirs, k \in 0..(MaxProbe - 1) :
+        slots[d][k] = TOMBSTONE => FwdWalk(d, k, 1) = "guard"
+
 \* --------------------------------------------------------------------------
 \* All invariants bundle.
 \* --------------------------------------------------------------------------
@@ -929,5 +1067,6 @@ Invariants ==
     /\ ReaddirEmitsWhiteoutsAtEnd
     /\ WhiteoutSlotShape
     /\ WhiteoutsAgreeWithOracle
+    /\ (EnableUnlinkFailModel \/ NoDeadTombstone)
 
 =============================================================================

@@ -3813,7 +3813,7 @@ For FIFOs and sockets, `si_mode` encodes the file type; `si_data_kind` is `STM_D
 
 #### 11.3.2 Generation number
 
-`si_gen` tracks inode number reuse. When an inode is deleted and its number is later reused for a new file, `si_gen` increments. Used for:
+`si_gen` tracks inode number reuse. When an inode is deleted and its number is later reused for a new file, `si_gen` increments. A freed number is retired once nothing else is keyed to it, unless it is the dataset's highest or falls within the dataset's reserve of freed numbers (§11.3.4); those, and a freed number whose cleanup left a record, are reused. Used for:
 
 - Disambiguating `nfs_fh_t` (NFS file handles) across reboots.
 - Detecting stale fids in 9P when a client holds an inode pointer across a delete-and-reuse.
@@ -3853,7 +3853,11 @@ Reverse direction (truncate from large to tiny): the inode could migrate back to
 
 #### 11.3.4 Per-dataset inode numbering
 
-Each dataset has its own inode number space starting at a reserved root (`STM_ROOT_INO = 1`). Dataset's `di_next_ino` in the dataset index (§8.3.2) is the next to assign. Monotonic within a dataset; inode numbers are not globally unique across datasets (they're unique within the dataset's tree).
+Each dataset has its own inode number space starting at a reserved root (`STM_ROOT_INO = 1`). The next number to assign is not stored: a mount derives it as one past the highest inode record. Monotonic within a dataset; inode numbers are not globally unique across datasets (they're unique within the dataset's tree).
+
+**Freeing (vote 186).** A freed inode below the dataset's highest record has its record deleted and its number retired once nothing else is keyed to it (xattrs, dirents, extents; until then it stays FREED, and the create that reuses it clears them): a record above it outlives it, so the derived next number stays past it across any remount. The highest record, freed, stays as a FREED record, the anchor, and the next allocation takes it back with `si_gen` and the change version bumped. Only a fresh allocation raises the highest record, so the inode table holds the live inodes and the anchor, besides the FREED records a cleanup left records for, a failed create's or link's rollback freed, or a pool written before this rule still holds (each reused by a scan in key order after the anchor).
+
+**The number space (votes 189, 190).** 9P's `qid.path` is `(dataset_id << 32) | ino`, so an inode number above `2^32 - 1` would share a qid with a live one. No number is issued past `STM_INODE_INO_MAX` (`2^32 - 1`): a create then reuses a FREED record at or below it or answers `ENOSPC`. Retiring spends a fresh number on the next create, so a dataset keeps a reserve of FREED records, the smaller of 4096 and a sixteenth of its live inodes: in a dataset of 16 or more live inodes a create-then-rename save takes a kept number back instead of a fresh one (below 16 the reserve is 0). The reserve is bounded at every `next_ino` and follows the live inodes down, because a kept record holds its space and only its own dataset's creates can reuse it: while a dataset holds more FREED records than its share now, each free retires one more, so an emptied dataset keeps only its anchor and the pool gets the rest back (a reserve kept without bound walled every dataset of the pool off from creating, and reserves kept at each dataset's peak added up across datasets emptied in turn). A dataset that has taken `2^32 - 1` fresh numbers can therefore only reuse; widening `qid.path`, so that never happens in practice, is OPEN-BUGS (de), next after this. A snapshot rollback raises the gen and change-version floors past the discarded tree's records and past every record retired this mount (the scan cannot see those), so a handle to a retired file stays stale. Modelled in `specs/inode.tla` (`Retire`, `EnableRetireModel`, `inode_retire_max_buggy.cfg`, `inode_retire_rollback*.cfg`).
 
 AD binding (§7.6.1) includes `dataset_id` so inodes with the same number in different datasets don't collide cryptographically.
 
@@ -3894,7 +3898,9 @@ The `hash_probe` field is `fnv1a(name)` for the first attempt. On hash collision
 3. At each hit, compare stored `name` to query `name` byte-for-byte.
 4. Match → return `child_ino`. No match after bounded probe count (e.g., 64) → return `ENOENT`.
 
-Most names have unique fnv1a hashes; probe chain almost always terminates at probe 0 or 1. Pathological collision cases still work correctly, just slower.
+Most names have unique fnv1a hashes; probe chain almost always terminates at probe 0 or 1. Pathological collision cases still work correctly, just slower. The chain ends at the first empty slot; a tombstone keeps it going. Keys are little-endian, so key order is not probe order: every probe is a point lookup, the snapshot lookup's included.
+
+**Removal (vote 186).** Unlinking the live record at probe `j` deletes it when no record past it can be reached through it, and leaves a tombstone otherwise. A record that `j` could be on the way to lies within `j+1 .. j+63` (its chain starts at or before `j` and is at most 64 long), so a walk forward from `j` decides: an empty slot first means `j` guards nothing and the tombstones passed are dead too; a live record or a whiteout first means `j` becomes a tombstone; 63 tombstones mean `j` goes but they stay (they may guard further on). With `j` deleted, the run of tombstones just before it is dead. `j`'s own delete comes first: it is the unlink, and a failure leaves the name as it was; the tombstones before `j` may be on `j`'s own chain. A trim that fails afterwards leaves a dead tombstone, which no lookup or listing notices; the unlink still succeeds. Whiteouts are never trimmed. A slot the walk cannot read counts as one that guards, so another name's unreadable record never fails an unlink. The fs layer trims at most two tombstones per unlink, the run before `j` first. Nothing sweeps the rest (vote 188): a tombstone written before vote 186, or left by a trim's cap or failure, goes only when a later unlink's walk reaches it. Modelled in `specs/dirent.tla` (`NoDeadTombstone`, the trim buggy cfgs).
 
 #### 11.4.3 Directory scaling
 
@@ -3926,7 +3932,7 @@ Normalization uses the Unicode 16.0 table (libunistring or embedded).
 
 ### 11.5 Extended attributes (xattr)
 
-Stored in the main tree using `STM_KEY_XATTR`. Structure identical to dirents but different keyspace:
+Stored in the main tree using `STM_KEY_XATTR`. Structure identical to dirents but different keyspace; a remove follows the dirent removal rule of §11.4.2 (`specs/xattr.tla`):
 
 ```c
 struct stm_xattr_key {

@@ -116,12 +116,13 @@ STM_TEST(fs_reused_ino_starts_without_the_old_xattrs) {
     STM_ASSERT_EQ(d2, d1);
     assert_no_old_xattr(fs, d2);
 
-    /* rename over an existing file frees the one it replaces */
+    /* rename over an existing file frees the one it replaces (ra made
+     * last, the highest ino: a free below it would retire the ino) */
     uint64_t ra = 0, rb = 0, rc = 0;
-    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"ra", 2,
-                                        0644u, 0, 0, &ra));
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"rb", 2,
                                         0644u, 0, 0, &rb));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"ra", 2,
+                                        0644u, 0, 0, &ra));
     set_old_xattr(fs, ra);
     STM_ASSERT_OK(stm_fs_rename(fs, 1, dir, (const uint8_t *)"rb", 2,
                                 dir, (const uint8_t *)"ra", 2, 0));
@@ -230,6 +231,10 @@ STM_TEST(fs_freed_dir_leaves_no_dirent_records) {
     uint64_t root = 0;
     stm_fs *fs = reuse_fs("reuse_dir_records", &root);
     if (!fs) return;
+    /* The churn's files sit above the directory, so the directory's free
+     * would retire its ino; keep it FREED, as a cleanup that left a record
+     * would, for the create that reuses it. */
+    stm_fs_set_retire_off_for_test(fs, true);
     uint64_t other = 0;
     STM_ASSERT_OK(stm_fs_mkdir(fs, 1, root, (const uint8_t *)"O", 1, 0755u,
                                   0, 0, &other));
@@ -254,6 +259,11 @@ STM_TEST(fs_freed_dir_leaves_no_dirent_records) {
                                   0, 0, &r));
     churn_dir(fs, r, other);
     STM_ASSERT_OK(stm_fs_rmdir(fs, 1, root, (const uint8_t *)"R", 1));
+    /* A create reuses the highest freed ino first: the churn's. */
+    uint64_t t = 0;
+    STM_ASSERT_OK(stm_fs_mkdir(fs, 1, root, (const uint8_t *)"T", 1, 0755u,
+                                  0, 0, &t));
+    STM_ASSERT_TRUE(t > r);
     STM_ASSERT_OK(stm_fs_mkdir(fs, 1, root, (const uint8_t *)"H", 1, 0755u,
                                   0, 0, &h));
     STM_ASSERT_EQ(h, r);
@@ -1045,6 +1055,9 @@ static void fresh_pin_leg(fresh_kind kind)
     uint64_t top = 0, v = 0, p = 0;
     stm_fs *fs = reuse_fs("fresh_pin", &top);
     if (!fs) return;
+    /* v's free, below p, keeps v FREED (as a cleanup that left a record
+     * would) instead of retiring it. */
+    stm_fs_set_retire_off_for_test(fs, true);
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, top, TXN_NAME("v"), 0644u, 0, 0,
                                         &v));
     STM_ASSERT_OK(stm_fs_mkdir(fs, 1, top, TXN_NAME("p"), 0755u, 0, 0, &p));

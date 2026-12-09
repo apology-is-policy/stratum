@@ -518,6 +518,12 @@ STM_TEST(xattr_drop_for_ino) {
     STM_ASSERT_OK(stm_xattr_set(idx, 1, 1, (const uint8_t *)"user.c", 6,
                                    (const uint8_t *)"x", 1, 0, NULL));
     STM_ASSERT_OK(stm_xattr_remove(idx, 1, 1, (const uint8_t *)"user.b", 6));
+    /* A remove deletes now (vote 186); the tombstone at user.b's home is
+     * one a pool written before it holds. */
+    STM_ASSERT_OK(stm_xattr_install_at_probe_for_test(
+            idx, 1, 1,
+            stm_xattr_fnv1a64_for_test((const uint8_t *)"user.b", 6),
+            NULL, 0, NULL, 0, STM_XATTR_FLAG_TOMBSTONE));
     STM_ASSERT_OK(stm_xattr_set(idx, 1, 2, (const uint8_t *)"user.x", 6,
                                    (const uint8_t *)"y", 1, 0, NULL));
     STM_ASSERT_OK(stm_xattr_set(idx, 1, 2, (const uint8_t *)"user.y", 6,
@@ -799,6 +805,194 @@ STM_TEST(xattr_cf2d_put_funnel_retries_injected_ebusy) {
     STM_ASSERT_EQ(sz, (uint32_t)2);
     STM_ASSERT_EQ(0, memcmp(buf, "vv", 2));
 
+    xa_test_idx_close(idx);
+}
+
+/* ------------------------------------------------------------------ */
+/* Vote 186 (OPEN-BUGS (bw)): a remove deletes its record, keeping a   */
+/* tombstone only where a record past it is reached through it, and   */
+/* trims the tombstones its delete leaves dead (xattr.tla Remove).     */
+/* ------------------------------------------------------------------ */
+
+#define BWX_H 0x0badc0ffee0000ffull
+
+static stm_xattr_slot bwx_slot(stm_xattr_index *idx, uint64_t ino,
+                               uint64_t probe)
+{
+    stm_xattr_slot k = STM_XATTR_SLOT_EMPTY;
+    STM_ASSERT_OK(stm_xattr_slot_for_test(idx, 1, ino, probe, &k));
+    return k;
+}
+
+static void bwx_set(stm_xattr_index *idx, uint64_t ino, const char *nm)
+{
+    bool replaced = false;
+    STM_ASSERT_OK(stm_xattr_set(idx, 1, ino, (const uint8_t *)nm,
+                                (uint8_t)strlen(nm), (const uint8_t *)nm,
+                                (uint32_t)strlen(nm), 0, &replaced));
+}
+
+static stm_status bwx_remove(stm_xattr_index *idx, uint64_t ino,
+                             const char *nm)
+{
+    return stm_xattr_remove(idx, 1, ino, (const uint8_t *)nm,
+                            (uint8_t)strlen(nm));
+}
+
+static bool bwx_has(stm_xattr_index *idx, uint64_t ino, const char *nm)
+{
+    uint8_t buf[64];
+    uint32_t n = 0;
+    return stm_xattr_get(idx, 1, ino, (const uint8_t *)nm,
+                         (uint8_t)strlen(nm), buf, sizeof buf, &n) == STM_OK &&
+           n == strlen(nm) && memcmp(buf, nm, n) == 0;
+}
+
+static size_t bwx_records(stm_xattr_index *idx, uint64_t ino)
+{
+    size_t n = 0;
+    STM_ASSERT_OK(stm_xattr_records_for_ino(idx, 1, ino, &n));
+    return n;
+}
+
+static void bwx_two_tombstones_then_c(stm_xattr_index *idx, uint64_t ino)
+{
+    bwx_set(idx, ino, "user.a");
+    bwx_set(idx, ino, "user.b");
+    bwx_set(idx, ino, "user.c");
+    STM_ASSERT_OK(bwx_remove(idx, ino, "user.a"));
+    STM_ASSERT_OK(bwx_remove(idx, ino, "user.b"));
+    STM_ASSERT_EQ(bwx_slot(idx, ino, BWX_H),      STM_XATTR_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(bwx_slot(idx, ino, BWX_H + 1u), STM_XATTR_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(bwx_slot(idx, ino, BWX_H + 2u), STM_XATTR_SLOT_LIVE);
+    STM_ASSERT_TRUE(bwx_has(idx, ino, "user.c"));
+}
+
+STM_TEST(xattr_unique_name_churn_leaves_no_records) {
+    stm_xattr_index *idx = xa_test_idx();
+    char nm[32];
+    bwx_set(idx, 100, "user.keep");
+    for (unsigned i = 0; i < 256u; i++) {
+        snprintf(nm, sizeof nm, "user.churn-%u", i);
+        bwx_set(idx, 100, nm);
+        STM_ASSERT_OK(bwx_remove(idx, 100, nm));
+    }
+    STM_ASSERT_EQ(bwx_records(idx, 100), (size_t)1);
+    STM_ASSERT_TRUE(bwx_has(idx, 100, "user.keep"));
+    xa_test_idx_close(idx);
+}
+
+STM_TEST(xattr_removing_a_whole_chain_empties_it) {
+    stm_xattr_index *idx = xa_test_idx();
+    stm_xattr_force_hash_for_test(idx, true, BWX_H);
+    bwx_two_tombstones_then_c(idx, 100);
+    STM_ASSERT_OK(bwx_remove(idx, 100, "user.c"));
+    STM_ASSERT_EQ(bwx_records(idx, 100), (size_t)0);
+    STM_ASSERT_EQ(stm_xattr_trims_abandoned_for_test(idx), (uint64_t)0);
+    xa_test_idx_close(idx);
+}
+
+STM_TEST(xattr_a_failed_remove_leaves_the_name_readable) {
+    stm_xattr_index *idx = xa_test_idx();
+    stm_xattr_force_hash_for_test(idx, true, BWX_H);
+    bwx_two_tombstones_then_c(idx, 100);
+    stm_xattr_fail_next_remove_for_test(idx, STM_EIO, 0, STM_OK);
+    STM_ASSERT_ERR(bwx_remove(idx, 100, "user.c"), STM_EIO);
+    STM_ASSERT_TRUE(bwx_has(idx, 100, "user.c"));
+    STM_ASSERT_EQ(bwx_records(idx, 100), (size_t)3);
+    STM_ASSERT_OK(bwx_remove(idx, 100, "user.c"));
+    STM_ASSERT_EQ(bwx_records(idx, 100), (size_t)0);
+    xa_test_idx_close(idx);
+}
+
+STM_TEST(xattr_a_failed_trim_leaves_a_counted_dead_tombstone) {
+    stm_xattr_index *idx = xa_test_idx();
+    stm_xattr_force_hash_for_test(idx, true, BWX_H);
+    bwx_two_tombstones_then_c(idx, 100);
+    stm_xattr_fail_next_remove_for_test(idx, STM_OK, 1, STM_EIO);
+    STM_ASSERT_OK(bwx_remove(idx, 100, "user.c"));
+    STM_ASSERT_TRUE(!bwx_has(idx, 100, "user.c"));
+    STM_ASSERT_EQ(bwx_slot(idx, 100, BWX_H + 2u), STM_XATTR_SLOT_EMPTY);
+    STM_ASSERT_EQ(bwx_slot(idx, 100, BWX_H + 1u), STM_XATTR_SLOT_EMPTY);
+    STM_ASSERT_EQ(bwx_slot(idx, 100, BWX_H),      STM_XATTR_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(stm_xattr_trims_abandoned_for_test(idx), (uint64_t)1);
+    bwx_set(idx, 100, "user.d");
+    STM_ASSERT_OK(bwx_remove(idx, 100, "user.d"));
+    STM_ASSERT_EQ(bwx_records(idx, 100), (size_t)0);
+    xa_test_idx_close(idx);
+}
+
+STM_TEST(xattr_remove_trims_dead_tombstones_after_it) {
+    stm_xattr_index *idx = xa_test_idx();
+    stm_xattr_force_hash_for_test(idx, true, BWX_H);
+    bwx_set(idx, 100, "user.a");
+    for (uint64_t k = 1; k <= 2u; k++)
+        STM_ASSERT_OK(stm_xattr_install_at_probe_for_test(
+                idx, 1, 100, BWX_H + k, NULL, 0, NULL, 0,
+                STM_XATTR_FLAG_TOMBSTONE));
+    STM_ASSERT_EQ(bwx_records(idx, 100), (size_t)3);
+    STM_ASSERT_OK(bwx_remove(idx, 100, "user.a"));
+    STM_ASSERT_EQ(bwx_records(idx, 100), (size_t)0);
+    xa_test_idx_close(idx);
+}
+
+STM_TEST(xattr_bounded_remove_trims_at_most_its_cap) {
+    stm_xattr_index *idx = xa_test_idx();
+    stm_xattr_force_hash_for_test(idx, true, BWX_H);
+    bwx_two_tombstones_then_c(idx, 100);
+    STM_ASSERT_OK(stm_xattr_remove_bounded(idx, 1, 100,
+                                           (const uint8_t *)"user.c", 6, 1));
+    STM_ASSERT_EQ(bwx_slot(idx, 100, BWX_H + 2u), STM_XATTR_SLOT_EMPTY);
+    STM_ASSERT_EQ(bwx_slot(idx, 100, BWX_H + 1u), STM_XATTR_SLOT_EMPTY);
+    STM_ASSERT_EQ(bwx_slot(idx, 100, BWX_H),      STM_XATTR_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(stm_xattr_trims_abandoned_for_test(idx), (uint64_t)0);
+    xa_test_idx_close(idx);
+}
+
+/* As in test_dirent: an unreadable slot around the record counts as one
+ * that guards, and the remove answers OK. */
+STM_TEST(xattr_an_unreadable_slot_ahead_leaves_a_tombstone) {
+    stm_xattr_index *idx = xa_test_idx();
+    stm_xattr_force_hash_for_test(idx, true, BWX_H);
+    bwx_set(idx, 100, "user.a");
+    stm_xattr_fail_get_at_for_test(idx, 100, BWX_H + 1u, STM_EIO);
+    STM_ASSERT_OK(bwx_remove(idx, 100, "user.a"));
+    stm_xattr_fail_get_at_for_test(idx, 100, BWX_H + 1u, STM_OK);
+    STM_ASSERT_EQ(bwx_slot(idx, 100, BWX_H), STM_XATTR_SLOT_TOMBSTONE);
+    STM_ASSERT_FALSE(bwx_has(idx, 100, "user.a"));
+    STM_ASSERT_EQ(bwx_records(idx, 100), (size_t)1);
+    STM_ASSERT_EQ(stm_xattr_trims_abandoned_for_test(idx), (uint64_t)1);
+    xa_test_idx_close(idx);
+}
+
+STM_TEST(xattr_a_busy_slot_ahead_is_read_again) {
+    stm_xattr_index *idx = xa_test_idx();
+    stm_xattr_force_hash_for_test(idx, true, BWX_H);
+    bwx_set(idx, 100, "user.a");
+    stm_xattr_fail_get_at_times_for_test(idx, 100, BWX_H + 1u, STM_EBUSY, 3u);
+    STM_ASSERT_OK(bwx_remove(idx, 100, "user.a"));
+    STM_ASSERT_EQ(bwx_slot(idx, 100, BWX_H), STM_XATTR_SLOT_EMPTY);
+    STM_ASSERT_EQ(bwx_records(idx, 100), (size_t)0);
+    STM_ASSERT_EQ(stm_xattr_trims_abandoned_for_test(idx), (uint64_t)0);
+    xa_test_idx_close(idx);
+}
+
+STM_TEST(xattr_an_unreadable_slot_behind_ends_the_trims) {
+    stm_xattr_index *idx = xa_test_idx();
+    stm_xattr_force_hash_for_test(idx, true, BWX_H + 2u);
+    bwx_set(idx, 100, "user.c");                     /* its own chain */
+    for (uint64_t k = 0; k < 2u; k++)
+        STM_ASSERT_OK(stm_xattr_install_at_probe_for_test(
+                idx, 1, 100, BWX_H + k, NULL, 0, NULL, 0,
+                STM_XATTR_FLAG_TOMBSTONE));
+    stm_xattr_fail_get_at_for_test(idx, 100, BWX_H + 1u, STM_EIO);
+    STM_ASSERT_OK(bwx_remove(idx, 100, "user.c"));
+    stm_xattr_fail_get_at_for_test(idx, 100, BWX_H + 1u, STM_OK);
+    STM_ASSERT_EQ(bwx_slot(idx, 100, BWX_H + 2u), STM_XATTR_SLOT_EMPTY);
+    STM_ASSERT_EQ(bwx_slot(idx, 100, BWX_H + 1u), STM_XATTR_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(bwx_slot(idx, 100, BWX_H),      STM_XATTR_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(bwx_records(idx, 100), (size_t)2);
+    STM_ASSERT_EQ(stm_xattr_trims_abandoned_for_test(idx), (uint64_t)0);
     xa_test_idx_close(idx);
 }
 

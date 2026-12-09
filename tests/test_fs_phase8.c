@@ -7619,8 +7619,9 @@ STM_TEST(fs_a_walk_takes_a_reused_number_for_a_new_directory) {
     STM_ASSERT_OK(stm_fs_mkdir(fs, 1, root, (const uint8_t *)"x", 1, 0755u, 0, 0, &x));
     STM_ASSERT_OK(stm_fs_mkdir(fs, 1, root, (const uint8_t *)"e", 1, 0755u, 0, 0, &e));
     STM_ASSERT_OK(stm_fs_mkdir(fs, 1, x, (const uint8_t *)"q", 1, 0755u, 0, 0, &q));
-    STM_ASSERT_OK(stm_fs_mkdir(fs, 1, q, (const uint8_t *)"a", 1, 0755u, 0, 0, &a));
+    /* w first: a is the highest ino, so its rmdir keeps it FREED for n */
     STM_ASSERT_OK(stm_fs_mkdir(fs, 1, q, (const uint8_t *)"w", 1, 0755u, 0, 0, &w));
+    STM_ASSERT_OK(stm_fs_mkdir(fs, 1, q, (const uint8_t *)"a", 1, 0755u, 0, 0, &a));
 
     struct fs_reuse r = { .fs = fs, .q = q, .w = w, .rm = STM_EIO, .mk = STM_EIO, .mk2 = STM_EIO };
     stm_fs_set_rename_walk_hook_for_test(fs, fs_reuse_hook, &r);

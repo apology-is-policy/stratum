@@ -411,24 +411,19 @@ static uint32_t status_to_errno(stm_status s)
 /* ────────────────────────────────────────────────────────────────────── */
 
 /* qid.path = (dataset_id << 32) | (ino & 0xFFFFFFFF). Each (ds, ino)
- * pair has a unique 64-bit path while ino fits in 32 bits. The
- * (path, version) tuple is unique-across-time given inode.tla's
+ * pair has a unique 64-bit path while ino fits in 32 bits, and the
+ * allocator never issues a larger one (votes 189, 190): past
+ * STM_INODE_INO_MAX a create reuses a FREED record or answers
+ * STM_ENOSPC. Widening this encoding, so a dataset's fresh numbers last,
+ * is OPEN-BUGS (de). The (path, version) tuple is unique-across-time given inode.tla's
  * TupleUniqueAllTime contract. NOTE: qid.version on the wire is the
  * CONTENT-version si_cvers (see qid_version below), not si_gen; both are
  * monotonic-across-ino-reuse (inode.tla CversUniqueAllTime + the si_gen
  * reuse bump), so the (path, version) tuple stays unique-across-time
  * either way. si_gen remains the fid cached_gen staleness key.
- *
- * (R92 P3-3) Limitation: the inode allocator allows ino up to
- * UINT64_MAX, but this encoding truncates to 32 bits. Distinct
- * inos with identical low-32-bit values would collide in qid.path
- * for clients that compare paths directly. Mitigation: in v2.0
- * the inode allocator's monotonic next_ino starts at 1 and
- * increments, so a single mounted dataset would need 4B+ ino
- * allocations (with reuse) before risking collision. Forward-
- * note: bound the inode allocator at UINT32_MAX OR widen qid.path
- * encoding (e.g., by hashing) — deferred to post-v2.0.
  */
+STM_STATIC_ASSERT(STM_INODE_INO_MAX == 0xFFFFFFFFull,
+                  "qid_path carries 32 bits of ino");
 static inline uint64_t qid_path(uint64_t dataset_id, uint64_t ino) {
     return (dataset_id << 32) | (ino & 0xFFFFFFFFu);
 }

@@ -1675,7 +1675,8 @@ STM_TEST(fs_rollback_restores_snapshot_view) {
 
 /* chunk 9b (Area-S F1): the rollback engine-root swap invalidates the
  * cached per-dataset inode-alloc seed, so the freed-reuse gate
- * re-derives from the ROLLED-BACK tree. Scenario: free an ino, snapshot
+ * re-derives from the ROLLED-BACK tree. Scenario: free the highest ino
+ * (a free below it retires the ino, which no create reuses), snapshot
  * (the captured tree holds the FREED record), reuse it (the in-RAM gate
  * drops to 0), roll back (the tree holds the FREED record again).
  * Pre-9b the stale in-RAM gate (freed_count==0) skipped reuse and the
@@ -1704,21 +1705,22 @@ STM_TEST(fs_rollback_reseeds_inode_alloc_gate) {
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"f3", 2,
                                         0644u, 0, 0, &i3));
 
-    /* FREE i2, then freeze exactly that state. */
-    STM_ASSERT_OK(stm_fs_unlink(fs, 1, dir, (const uint8_t *)"f2", 2));
+    /* FREE i3, then freeze exactly that state. */
+    STM_ASSERT_OK(stm_fs_unlink(fs, 1, dir, (const uint8_t *)"f3", 2));
     uint64_t snap_id = 0;
     STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "with-freed", 10, &snap_id));
 
-    /* The live gate sees the FREED slot — the next create REUSES i2. */
+    /* The live gate sees the FREED slot — the next create REUSES i3. */
+    STM_ASSERT_TRUE(i1 < i2 && i2 < i3);
     uint64_t i4 = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"f4", 2,
                                         0644u, 0, 0, &i4));
-    STM_ASSERT_EQ(i4, i2);
+    STM_ASSERT_EQ(i4, i3);
 
     uint64_t next_before = 0;
     STM_ASSERT_OK(stm_inode_next_ino(iidx, 1, &next_before));
 
-    /* Roll back: the tree again holds i2 FREED, but the in-RAM gate
+    /* Roll back: the tree again holds i3 FREED, but the in-RAM gate
      * said freed_count==0 after i4 consumed it. The 9b invalidation
      * makes the next alloc re-seed from the rolled-back tree. */
     STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, 1, snap_id, /*force=*/false));
@@ -1726,7 +1728,7 @@ STM_TEST(fs_rollback_reseeds_inode_alloc_gate) {
     uint64_t i5 = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"f5", 2,
                                         0644u, 0, 0, &i5));
-    STM_ASSERT_EQ(i5, i2);          /* pre-9b: a fresh ino > i3 */
+    STM_ASSERT_EQ(i5, i3);          /* pre-9b: a fresh ino > i3 */
 
     /* Monotone across the re-seed: the high water never went down. */
     uint64_t next_after = 0;
@@ -13297,9 +13299,10 @@ STM_TEST(fs_a_copy_of_a_new_file_at_a_dropped_files_ino_answers_ok) {
     stm_fs *fs = x6_fresh("o1_copy_gen");
     if (!fs) return;
     uint64_t inos[1], dst = 0, y = 0;
-    x6_make_files(fs, inos, 1);
+    /* dst first: x0 is the highest ino, which its free keeps FREED */
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, 1, (const uint8_t *)"dst", 3,
                                      0644u, 0, 0, &dst));
+    x6_make_files(fs, inos, 1);
     STM_ASSERT_OK(stm_fs_commit(fs));
     x6_dirty(fs, inos, 0, 1, 'r');
     stm_fs_fail_drains_for_test(fs, STM_ECORRUPT);

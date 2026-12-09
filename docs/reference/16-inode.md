@@ -169,9 +169,12 @@ stm_status stm_inode_free         (idx, ds, ino);
 ```
 
 `stm_inode_alloc` allocates a fresh inode in `dataset_id`. **Allocation
-policy**: prefer reuse of FREED inos (with `si_gen` bumped by 1 —
-models `inode.tla::AllocReused`); fall back to a fresh ino at
-`next_ino[dataset_id]++` when no FREED slot is available (models
+policy**: prefer reuse of a FREED record (with `si_gen` bumped by 1 —
+models `inode.tla::AllocReused`): first the anchor (`anchor_ino`, a
+point lookup), then any FREED record a pool written before vote 186
+holds (a scan from `freed_scan_lo`, kept in KEY order: keys are le64,
+so 256 sorts below 1); fall back to a fresh ino at
+`next_ino[dataset_id]++` when no FREED record is available (models
 `inode.tla::AllocFresh` with `si_gen = 0`). Caller cannot select
 between paths.
 
@@ -188,14 +191,59 @@ orphan state (`STM_EINVAL`). Models `inode.tla::Materialize`. The
 `si_nlink`. `si_gen` is PRESERVED so the next AllocReused at this
 ino bumps it by 1. Models `inode.tla::Free`.
 
+`stm_inode_retire` (vote 186, OPEN-BUGS (bw); `inode.tla::Retire`)
+deletes a FREED record below the dataset's highest record
+(`max_rec`): the ino is retired, never issued again, because a record
+above it outlives it and the `next_ino` a mount derives (max record +
+1) stays past it. The highest record stays FREED, the **anchor** the
+next alloc takes back (retire answers OK and changes nothing). So does
+any record while the dataset holds no more FREED records than its
+reserve, min(`STM_INODE_FREED_RESERVE` = 4096, live /
+`STM_INODE_FREED_RESERVE_DIV` = 16) (live = `rec_count` - `freed_count`
+in the dsstate) (votes 189, 190: in a dataset of 16 or more live inodes
+the reserve keeps a create-then-rename save from spending a fresh number;
+sized from the live inodes, and bounded at every `next_ino`, because a
+kept record holds its space. Keeping every freed record past a retire
+limit, as vote 189 first had it, walled the whole pool off from
+creating, round 3 P1). The reserve follows the live inodes down: while
+the dataset holds more FREED records than its share now, a free retires
+one more beyond its own (`fs_retire_surplus_locked`, round 4 P2-1:
+records kept at each dataset's peak, reusable only by that dataset,
+added up across datasets emptied in turn). `stm_inode_freed_surplus`
+offers one below the highest, never the free's own ino, in key order
+from past the one it offered last (`surplus_lo`), so one that cannot go
+does not hold back the others, and that one again once no other is
+left (round 5 P3-1: a record refused once, its pin busy, was otherwise
+never offered again); the fs pins it with
+`stm_inode_pin_freed_try` (the per-inode lock, held only on a FREED
+record, which a create reusing the ino waits for) from the keyed check
+to the retire, checks nothing is keyed to it, and admits its delete on
+its own, skipping it when the epoch has no room. An emptied dataset
+keeps only its anchor. The fs
+retires a freed inode only once no xattr, dirent or extent record is
+keyed to it (`fs_retire_freed_ino_locked`; extents are counted to one,
+since a file whose drop was refused can keep many): a cleanup that left any
+keeps the FREED record, and the create that reuses the ino clears them
+(`fs_clean_reused_ino_locked`). Only a fresh alloc raises `max_rec`.
+An alloc takes the anchor first, then a FREED record below it (the
+scan), then a fresh ino. Tests that need a reused ino below the highest
+turn retiring off (`stm_fs_set_retire_off_for_test`), which leaves every
+freed inode FREED, as when each cleanup leaves a record. Below 16 live
+inodes the reserve is 0; `stm_inode_set_freed_reserve_for_test` changes the
+cap, `stm_inode_set_next_ino_for_test` raises `next_ino` to reach the
+bound, and `stm_inode_install_freed_for_test` writes a FREED record at
+any number (`<stratum/inode_testing.h>`).
+
 ### Reserved ino values
 
 - `0` — caller-rejected at every public API. Reserved as "no inode".
-- `UINT64_MAX` — allocator saturation guard. When `next_ino` reaches
-  `UINT64_MAX`, alloc returns `STM_ENOSPC` rather than wrap. Practical
-  ceiling: `UINT64_MAX - 1` issued inodes per dataset. (R69 P3-1
-  doctrine: future callers using `UINT64_MAX` as a "no inode" marker
-  have authoritative coverage.)
+- Above `STM_INODE_INO_MAX` (2^32 - 1) — never issued (vote 189). 9P's
+  `qid.path` is `(dataset_id << 32) | (ino & 0xFFFFFFFF)` (`server.c`
+  `qid_path`, static-asserted against the constant), so a larger ino would
+  alias a live one. Once `next_ino` passes it a fresh alloc answers
+  `STM_ENOSPC`; FREED records at or below it are still reused (one above
+  it, which no Stratum writes, is skipped by the anchor and the scan).
+  Widening `qid.path` is OPEN-BUGS (de).
 
 ### Hard-link surface
 
@@ -248,7 +296,7 @@ cached. Modeled by `inode.tla`'s cvers model (`CversUniqueAllTime` +
 (excludes FREED).
 
 `stm_inode_next_ino` returns the high-water mark — the value the NEXT
-fresh alloc would return. FREED inos reused before next_ino bumps.
+fresh alloc would return. A FREED record is reused before next_ino bumps.
 
 `stm_inode_dsstate_invalidate(idx, ds)` (9.8-BE chunk 9b — the Area-S
 F1 closure) drops the cached per-dataset alloc seed (`seeded=false`
@@ -277,7 +325,12 @@ against its `qid.version`). The rollback calls it just before
 pass over the INODE subspace (the seed's scan) records the largest
 `si_gen` and `si_cvers` and raises the dataset's `gen_floor` /
 `cvers_floor` to one past them, and `next_ino` to one past the
-largest ino, seeded or not. For the rest of the mount a reuse
+largest ino, seeded or not. A retired ino's record is not in that
+scan, and the rolled-back tree may hold the ino again (FREED, or live
+as the snapshot had it), so `stm_inode_retire` raises
+`retired_gen_floor` / `retired_cvers_floor` to one past the deleted
+record's `si_gen` / `si_cvers`, and the rollback folds them into the
+floors (vote 186). For the rest of the mount a reuse
 stamps `max(prior + 1, gen_floor)` and every cvers stamp, at reuse or
 in `stm_inode_set`, `max(cur + 1, cvers_floor)`. The floors are RAM
 only, since both holders (fids and the Larder) belong to a 9P session
@@ -287,7 +340,11 @@ floors do not cover them.
 `inode.tla` models it (`TakeSnapshot` / `Rollback`, `inode_rollback.cfg`
 green; `inode_rollback_no_gen_floor_buggy`,
 `inode_rollback_no_cvers_floor_buggy` and
-`inode_rollback_rewinds_next_ino_buggy` each fire their invariant).
+`inode_rollback_rewinds_next_ino_buggy` each fire their invariant;
+`inode_retire_rollback.cfg` green with retire and rollback together,
+`inode_retire_rollback_gen.cfg` green with room for a reuse after the
+rollback, `inode_retire_rollback_ignores_retired_gen_buggy` and
+`..._cvers_buggy` each fire their invariant).
 Tests `fs_rollback_never_reissues_a_discarded_identity`,
 `p9_stale_fid_stays_stale_across_a_rollback`, and their unseeded-mount
 twins `fs_rollback_in_an_unseeded_mount_never_reissues_a_discarded_ino`,
@@ -357,10 +414,11 @@ public op maps onto it — `lookup` → `engine_lookup`; `set` →
 `engine_insert` (upsert); `alloc` / `free` / `link` / `unlink` /
 `materialize` → `engine_lookup`, mutate the 256-byte value, then
 `engine_insert`; `count_for_ds` → `engine_scan_range` over
-`[ds‖0 .. ds‖UINT64_MAX]`. A FREED record is an upsert of a
-FREED-flagged value, never an engine delete — the record must persist
-so AllocReused can re-issue the ino with a bumped gen. AllocReused's
-FREED-ino scan is an `engine_scan_range` early-stop callback.
+`[ds‖0 .. ds‖UINT64_MAX]`. A free is an upsert of a FREED-flagged
+value; a retire is an engine delete, refused at `max_rec` (the anchor
+must persist so the derived `next_ino` stays above every retired ino).
+AllocReused's FREED-ino scan (records freed and not retired) is an
+`engine_scan_range` early-stop callback.
 
 Per-dataset `next_ino` lives in a small in-RAM array
 (`stm_inode_dsstate`) keyed by dataset_id; it is not file-count-
@@ -596,7 +654,12 @@ Spec actions: `AllocFresh`, `AllocReused`, `AllocAnon`, `Link`,
 
 ## Tests
 
-- `tests/test_inode.c` — direct unit coverage (69 cases). Every action
+- `tests/test_inode.c` — direct unit coverage (82 cases; vote 186:
+  retire below the highest, never the highest, refused unless FREED,
+  retired inos stay retired across a remount, the key-order scan; vote
+  189/190: retiring continues near the bound, no ino past the qid.path
+  range fresh or reused, the reserve's live share and its cap).
+  Every action
   + the canonical (Alloc → Free → AllocReused → check gen bumped)
   scenarios + orphan lifecycle (alloc_anon → materialize → unlink →
   cascade-free) + hard-link nlink arithmetic + cascade-free at nlink=0
