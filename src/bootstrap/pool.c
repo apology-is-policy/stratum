@@ -109,20 +109,26 @@ struct stm_bootstrap {
     uint64_t   pool_uuid[2];
     uint64_t   device_uuid[2];
 
+    /* What stm_bootstrap_stats_get reports is atomic: the callers' locks
+     * serialize the writers, but stm_fs_stats_get reads holding none of
+     * them (it is wait-free). Each field read is a value it held during the
+     * call; two fields need not be from the same instant. */
+
     /* Which slots are live. A commit flips to the other slot. */
-    uint32_t   hdr_slot_live;       /* 0 or 1 (STM_BOOTSTRAP_HDR_SLOT_A/B)   */
-    uint32_t   bitmap_slot_live;    /* 0 or 1                            */
-    uint64_t   bitmap_gen;
+    _Atomic uint32_t hdr_slot_live;    /* 0 or 1 (STM_BOOTSTRAP_HDR_SLOT_A/B) */
+    _Atomic uint32_t bitmap_slot_live; /* 0 or 1                              */
+    _Atomic uint64_t bitmap_gen;
     bool       bitmap_unconfirmed;  /* stm_bootstrap_bitmap_unconfirmed */
 
     /* In-RAM bitmap: bit i = 1 iff node i is allocated (or PENDING). */
     uint8_t   *bitmap;
     size_t     bitmap_bytes;        /* = ceil(total_nodes / 8)           */
+    _Atomic uint64_t allocated_nodes;  /* bits set below total_nodes      */
 
     /* Deferred-free list. Head is the most-recently-freed entry. */
     pending_entry *pending_head;
     uint64_t       pending_count;   /* #entries                          */
-    uint64_t       pending_nodes;   /* total nodes across all entries    */
+    _Atomic uint64_t pending_nodes; /* total nodes across all entries    */
 
     /* Roving allocation cursor (in nodes). */
     uint64_t   rove_next_node;
@@ -163,9 +169,9 @@ struct stm_bootstrap {
      * because the target only grows. 0 = no commit armed yet, nothing is
      * reusable early. */
     uint64_t   reuse_below_gen;
-    uint64_t   early_reclaimed_nodes;   /* monotone; stats */
-    uint64_t   early_forced_nodes;      /* monotone; stats */
-    uint64_t   restored_nodes;          /* monotone; stats */
+    _Atomic uint64_t early_reclaimed_nodes;   /* monotone; stats */
+    _Atomic uint64_t early_forced_nodes;      /* monotone; stats */
+    _Atomic uint64_t restored_nodes;          /* monotone; stats */
 
     /* What an armed commit may still reserve: a node is available when its
      * bit is clear or it is PENDING below the armed target, which the
@@ -276,6 +282,35 @@ static inline void bit_set(uint8_t *bm, uint64_t idx)
 static inline void bit_clear(uint8_t *bm, uint64_t idx)
 {
     bm[idx >> 3] &= (uint8_t)~(1u << (idx & 7u));
+}
+
+/* The live bitmap's accessors keep allocated_nodes equal to its count. */
+static inline void live_set(stm_bootstrap *a, uint64_t idx)
+{
+    if (bit_is_set(a->bitmap, idx)) return;
+    bit_set(a->bitmap, idx);
+    atomic_fetch_add_explicit(&a->allocated_nodes, 1u, memory_order_relaxed);
+}
+static inline void live_clear(stm_bootstrap *a, uint64_t idx)
+{
+    if (!bit_is_set(a->bitmap, idx)) return;
+    bit_clear(a->bitmap, idx);
+    atomic_fetch_sub_explicit(&a->allocated_nodes, 1u, memory_order_relaxed);
+}
+
+/* After the live bitmap is replaced whole. Bits past total_nodes in the
+ * last byte are not nodes. */
+static void live_recount(stm_bootstrap *a)
+{
+    uint64_t n = 0;
+    uint64_t whole = a->total_nodes / 8u;
+    for (uint64_t i = 0; i < whole; i++) {
+        unsigned b = a->bitmap[i];
+        while (b) { b &= b - 1u; n++; }
+    }
+    for (uint64_t i = whole * 8u; i < a->total_nodes; i++)
+        if (bit_is_set(a->bitmap, i)) n++;
+    atomic_store_explicit(&a->allocated_nodes, n, memory_order_relaxed);
 }
 
 /* BLAKE3 of the full bitmap region (STM_BOOTSTRAP_BITMAP_BLOCKS × 4 KiB). */
@@ -717,6 +752,7 @@ stm_status stm_bootstrap_open(stm_bdev *d, stm_bootstrap **out_alloc)
     if (bit_count != a->total_nodes) { rc = STM_ECORRUPT; goto done; }
 
     memcpy(a->bitmap, bitmap_region, a->bitmap_bytes);
+    live_recount(a);
     memcpy(a->user_data, chosen_hdr->h_user_data,
            STM_BOOTSTRAP_USER_DATA_SIZE);
 
@@ -884,7 +920,7 @@ static uint64_t bootstrap_reclaim_settled(stm_bootstrap *a, bool force,
          * it as STM_ECORRUPT. */
         if (settled && paddr_to_node(a, e->paddr, &first_node)) {
             for (uint64_t i = 0; i < nnodes; i++)
-                bit_clear(a->bitmap, first_node + i);
+                live_clear(a, first_node + i);
             a->pending_count--;
             a->pending_nodes -= nnodes;
             reclaimed += nnodes;
@@ -1206,7 +1242,7 @@ static void avail_take(stm_bootstrap *a, uint64_t first, uint64_t nnodes)
         bool was_partial = group_partial(a, g);
         if (group_whole(a, g)) a->avail_groups--;
         for (; i < gend; i++) {
-            bit_set(a->bitmap, i);
+            live_set(a, i);
             bit_clear(a->avail, i);
             a->avail_nodes--;
         }
@@ -1288,7 +1324,7 @@ stm_status stm_bootstrap_reserve(stm_bootstrap *a, uint32_t nblocks,
             !bootstrap_reuse_settled(a, start, nnodes, &first_node))
             return STM_ENOSPC;
         for (uint64_t i = 0; i < nnodes; i++)
-            bit_set(a->bitmap, first_node + i);
+            live_set(a, first_node + i);
     }
     atomic_store_explicit(&a->dirty, true, memory_order_relaxed);
 
@@ -1500,6 +1536,7 @@ static void bootstrap_cow_finalize(stm_bootstrap *a)
     }
 
     memcpy(a->bitmap, a->staged_region, a->bitmap_bytes);
+    live_recount(a);
     a->bitmap_slot_live = a->staged_bitmap_slot;
     a->hdr_slot_live    = a->staged_hdr_slot;
     a->bitmap_gen      += 1;
@@ -1857,13 +1894,13 @@ stm_status stm_bootstrap_reconcile_end(stm_bootstrap *a, uint64_t *out_freed_nod
         bool named = bit_is_set(a->reconcile_marked, node) ||
                      (a->reconcile_live && bit_is_set(a->reconcile_live, node));
         if (bit_is_set(a->bitmap, node) && !named) {
-            bit_clear(a->bitmap, node);   /* orphan -> free; durable on next commit */
+            live_clear(a, node);   /* orphan -> free; durable on next commit */
             freed++;
         } else if (!bit_is_set(a->bitmap, node) && named) {
             /* A durable tree never names a free node on this code. An older mount's sweep
              * and an older delete could leave one, its bytes whole until the allocator
              * comes round. A wrong guess here costs a node until the next pass. */
-            bit_set(a->bitmap, node);
+            live_set(a, node);
             restored++;
         }
     }
@@ -1905,23 +1942,22 @@ stm_status stm_bootstrap_stats_get(const stm_bootstrap *a, stm_bootstrap_stats *
 {
     if (!a || !out) return STM_EINVAL;
 
-    uint64_t allocated = 0;
-    for (uint64_t i = 0; i < a->total_nodes; i++) {
-        if (bit_is_set(a->bitmap, i)) allocated++;
-    }
+    /* No lock: see the struct. The geometry is fixed at open. */
+    const memory_order r = memory_order_relaxed;
+    uint64_t allocated = atomic_load_explicit(&a->allocated_nodes, r);
 
     out->bootstrap_size_blocks = a->bootstrap_size_blocks;
     out->data_node_blocks      = STM_BOOTSTRAP_NODE_BLOCKS;
     out->total_nodes           = a->total_nodes;
     out->allocated_nodes       = allocated;
-    out->pending_nodes         = a->pending_nodes;
+    out->pending_nodes         = atomic_load_explicit(&a->pending_nodes, r);
     out->free_nodes            = a->total_nodes - allocated;
-    out->header_slot_live      = a->hdr_slot_live;
-    out->bitmap_slot_live      = a->bitmap_slot_live;
-    out->bitmap_gen            = a->bitmap_gen;
-    out->early_reclaimed_nodes = a->early_reclaimed_nodes;
-    out->early_forced_nodes    = a->early_forced_nodes;
-    out->restored_nodes        = a->restored_nodes;
+    out->header_slot_live      = atomic_load_explicit(&a->hdr_slot_live, r);
+    out->bitmap_slot_live      = atomic_load_explicit(&a->bitmap_slot_live, r);
+    out->bitmap_gen            = atomic_load_explicit(&a->bitmap_gen, r);
+    out->early_reclaimed_nodes = atomic_load_explicit(&a->early_reclaimed_nodes, r);
+    out->early_forced_nodes    = atomic_load_explicit(&a->early_forced_nodes, r);
+    out->restored_nodes        = atomic_load_explicit(&a->restored_nodes, r);
     return STM_OK;
 }
 
