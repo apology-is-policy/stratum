@@ -5433,6 +5433,351 @@ STM_TEST(fs_p7c_handle_in_a_dataset_with_a_corrupt_record_answers_ecorrupt) {
     unlink(g_tmp_path); unlink(g_key_path);
 }
 
+/* A crash: the device keeps what it holds now and nothing after (the
+ * unmount's commit is discarded with the copy restored over it). */
+static void p7c_crash_and_remount(stm_fs **fs, const stm_fs_mount_opts *mopts)
+{
+    char crash[300];
+    snprintf(crash, sizeof crash, "%s.crash", g_tmp_path);
+    char cmd[700];
+    snprintf(cmd, sizeof cmd, "cp '%s' '%s'", g_tmp_path, crash);
+    STM_ASSERT_TRUE(system(cmd) == 0);
+    STM_ASSERT_OK(stm_fs_unmount(*fs));
+    *fs = NULL;
+    snprintf(cmd, sizeof cmd, "cp '%s' '%s'", crash, g_tmp_path);
+    STM_ASSERT_TRUE(system(cmd) == 0);
+    unlink(crash);
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, mopts, fs));
+}
+
+/* A crash keeps every handle's file: taking a handle of a file newer
+ * than the last commit commits it, so the device's bytes right after the
+ * handle was taken name the file, and no later file takes its (ino, gen). */
+STM_TEST(fs_p7c_handle_survives_a_crash_after_it_is_taken) {
+    make_tmp("p7c_handle_crash");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+
+    uint64_t root = 0;
+    p2b_alloc_root_dir(fs, &root);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t f = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"f", 1,
+                                          0644u, 0, 0, &f));
+    stm_fs_file_handle h = {0};
+    STM_ASSERT_OK(stm_fs_name_to_handle(fs, 1, root,
+                                              (const uint8_t *)"f", 1, &h));
+    p7c_crash_and_remount(&fs, &mopts);
+    uint64_t resolved = 0;
+    STM_ASSERT_OK(stm_fs_open_by_handle(fs, &h, &resolved));
+    STM_ASSERT_EQ(resolved, f);
+    uint64_t g = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"g", 1,
+                                          0644u, 0, 0, &g));
+    STM_ASSERT_TRUE(g != f);
+    resolved = 0;
+    STM_ASSERT_OK(stm_fs_open_by_handle(fs, &h, &resolved));
+    STM_ASSERT_EQ(resolved, f);
+
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path); unlink(g_key_path);
+}
+
+/* A handle of a file the last commit holds writes nothing, even while
+ * the pool holds uncommitted changes (a commit then would move the
+ * generation); one of a newer file commits (the control: the generation
+ * does move when it should). */
+STM_TEST(fs_p7c_handle_of_a_committed_file_writes_nothing) {
+    make_tmp("p7c_handle_no_commit");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+
+    uint64_t root = 0;
+    p2b_alloc_root_dir(fs, &root);
+    uint64_t f = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"f", 1,
+                                          0644u, 0, 0, &f));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t f2 = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"f2", 2,
+                                          0644u, 0, 0, &f2));
+    stm_sync *sy = stm_fs_sync_for_test(fs);
+    uint64_t g0 = stm_sync_current_gen(sy);
+    stm_fs_file_handle h = {0};
+    STM_ASSERT_OK(stm_fs_name_to_handle(fs, 1, root,
+                                              (const uint8_t *)"f", 1, &h));
+    STM_ASSERT_EQ(stm_sync_current_gen(sy), g0);
+    STM_ASSERT_EQ(stm_load_le64(h.h_ino), f);
+
+    STM_ASSERT_OK(stm_fs_name_to_handle(fs, 1, root,
+                                              (const uint8_t *)"f2", 2, &h));
+    STM_ASSERT_TRUE(stm_sync_current_gen(sy) > g0);
+    STM_ASSERT_EQ(stm_load_le64(h.h_ino), f2);
+
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path); unlink(g_key_path);
+}
+
+typedef struct {
+    uint64_t   root;
+    unsigned   before, after;
+    unsigned   repoint_until;   /* re-point "f" after commits below this */
+    stm_status rc;
+} handle_hook_ctx;
+
+/* Unlink "f" before the first commit: the file the name resolved to is
+ * gone before the commit could take it. */
+static void handle_hook_unlink_before(stm_fs *fs, unsigned commits,
+                                      bool after, void *arg)
+{
+    handle_hook_ctx *c = arg;
+    if (after) { c->after++; return; }
+    c->before++;
+    if (commits == 0u)
+        c->rc = stm_fs_unlink(fs, 1, c->root, (const uint8_t *)"f", 1);
+}
+
+/* After each commit, point "f" at a file newer than it. */
+static void handle_hook_repoint_after(stm_fs *fs, unsigned commits,
+                                      bool after, void *arg)
+{
+    handle_hook_ctx *c = arg;
+    if (!after) { c->before++; return; }
+    c->after++;
+    if (commits >= c->repoint_until || c->rc != STM_OK) return;
+    uint64_t n = 0;
+    c->rc = stm_fs_create_file(fs, 1, c->root, (const uint8_t *)"n", 1,
+                                  0644u, 0, 0, &n);
+    if (c->rc == STM_OK)
+        c->rc = stm_fs_rename(fs, 1, c->root, (const uint8_t *)"n", 1,
+                                 c->root, (const uint8_t *)"f", 1, 0u);
+}
+
+/* A file freed before the commit that would have taken it gets no handle:
+ * after the commit the name is resolved again, and it is gone. */
+STM_TEST(fs_p7c_handle_of_a_file_unlinked_before_its_commit_is_refused) {
+    make_tmp("p7c_handle_unlinked");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+
+    uint64_t root = 0;
+    p2b_alloc_root_dir(fs, &root);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t f = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"f", 1,
+                                          0644u, 0, 0, &f));
+    handle_hook_ctx c = { .root = root, .rc = STM_OK };
+    stm_fs_set_handle_commit_hook_for_test(fs, handle_hook_unlink_before, &c);
+    stm_fs_file_handle h;
+    memset(&h, 0xA5, sizeof h);
+    stm_status rc = stm_fs_name_to_handle(fs, 1, root,
+                                          (const uint8_t *)"f", 1, &h);
+    stm_fs_set_handle_commit_hook_for_test(fs, NULL, NULL);
+    STM_ASSERT_OK(c.rc);
+    STM_ASSERT_EQ(c.before, 1u);
+    STM_ASSERT_EQ(c.after, 1u);
+    STM_ASSERT_ERR(rc, STM_ENOENT);
+    STM_ASSERT_EQ(stm_load_le64(h.h_ino), 0u);
+
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path); unlink(g_key_path);
+}
+
+/* A name pointed at a newer file after each commit gives up after three
+ * commits; once it holds still, the next handle is given. */
+STM_TEST(fs_p7c_handle_of_a_name_that_never_holds_still_is_ebusy) {
+    make_tmp("p7c_handle_repoint");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+
+    uint64_t root = 0;
+    p2b_alloc_root_dir(fs, &root);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t f = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"f", 1,
+                                          0644u, 0, 0, &f));
+    handle_hook_ctx c = { .root = root, .repoint_until = 16u, .rc = STM_OK };
+    stm_fs_set_handle_commit_hook_for_test(fs, handle_hook_repoint_after, &c);
+    stm_fs_file_handle h = {0};
+    stm_status rc = stm_fs_name_to_handle(fs, 1, root,
+                                          (const uint8_t *)"f", 1, &h);
+    STM_ASSERT_OK(c.rc);
+    STM_ASSERT_ERR(rc, STM_EBUSY);
+    STM_ASSERT_EQ(c.after, 3u);
+    STM_ASSERT_EQ(stm_load_le64(h.h_ino), 0u);
+
+    /* The control: a name re-pointed once settles after one more commit. */
+    c = (handle_hook_ctx){ .root = root, .repoint_until = 1u, .rc = STM_OK };
+    rc = stm_fs_name_to_handle(fs, 1, root, (const uint8_t *)"f", 1, &h);
+    stm_fs_set_handle_commit_hook_for_test(fs, NULL, NULL);
+    STM_ASSERT_OK(c.rc);
+    STM_ASSERT_OK(rc);
+    STM_ASSERT_EQ(c.after, 2u);
+    uint64_t now = 0;
+    STM_ASSERT_OK(stm_fs_lookup(fs, 1, root, (const uint8_t *)"f", 1, &now));
+    STM_ASSERT_EQ(stm_load_le64(h.h_ino), now);
+
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path); unlink(g_key_path);
+}
+
+/* A clone made since the last commit is lost by a crash, and its dataset
+ * id given out again; its engine opens at the origin snapshot's root, so
+ * an inherited file looks committed. Taking a handle in it commits. */
+STM_TEST(fs_p7c_handle_in_an_uncommitted_clone_survives_a_crash) {
+    make_tmp("p7c_handle_clone_crash");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+
+    uint64_t root = 0;
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+                                  &root));
+    uint64_t a = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"a", 1,
+                                          0644u, 0, 0, &a));
+    STM_ASSERT_OK(stm_fs_write(fs, 1, a, 0, "A", 1));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t snap = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+    uint64_t clone = 0;
+    STM_ASSERT_OK(stm_fs_create_clone(fs, 1, "c", snap, &clone));
+    stm_fs_file_handle h = {0};
+    STM_ASSERT_OK(stm_fs_name_to_handle(fs, clone, root,
+                                              (const uint8_t *)"a", 1, &h));
+    p7c_crash_and_remount(&fs, &mopts);
+
+    stm_dataset_entry de;
+    STM_ASSERT_OK(stm_fs_dataset_lookup(fs, clone, &de));
+    uint64_t fresh = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "fresh", &fresh));
+    STM_ASSERT_TRUE(fresh != clone);
+    uint64_t r2 = 0;
+    STM_ASSERT_OK(raw_inode_alloc(fs, fresh, (uint32_t)S_IFDIR | 0755u, 0, 0,
+                                  &r2));
+    uint64_t b = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, fresh, r2, (const uint8_t *)"b", 1,
+                                          0644u, 0, 0, &b));
+    uint64_t resolved = 0;
+    STM_ASSERT_OK(stm_fs_open_by_handle(fs, &h, &resolved));
+    /* The file itself, not just its number: b in the new dataset is empty. */
+    char got[2] = {0};
+    size_t nread = 0;
+    STM_ASSERT_OK(stm_fs_read(fs, stm_load_le64(h.h_dataset_id), resolved, 0,
+                              got, sizeof got, &nread));
+    STM_ASSERT_EQ(nread, 1u);
+    STM_ASSERT_EQ(got[0], 'A');
+
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path); unlink(g_key_path);
+}
+
+/* A dataset whose tree was never committed (dataset 1 of a pool just
+ * formatted) holds nothing a crash keeps: its first file's handle
+ * commits. */
+STM_TEST(fs_p7c_handle_of_a_fresh_pools_first_file_survives_a_crash) {
+    make_tmp("p7c_handle_fresh");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    uint64_t root = 0;
+    p2b_alloc_root_dir(fs, &root);
+    uint64_t f = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"f", 1,
+                                          0644u, 0, 0, &f));
+    stm_fs_file_handle h = {0};
+    STM_ASSERT_OK(stm_fs_name_to_handle(fs, 1, root,
+                                              (const uint8_t *)"f", 1, &h));
+    p7c_crash_and_remount(&fs, &mopts);
+    uint64_t resolved = 0;
+    STM_ASSERT_OK(stm_fs_open_by_handle(fs, &h, &resolved));
+    STM_ASSERT_EQ(resolved, f);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path); unlink(g_key_path);
+}
+
+/* The same through a dataset committed while empty, then filled. */
+STM_TEST(fs_p7c_handle_in_a_dataset_committed_empty_survives_a_crash) {
+    make_tmp("p7c_handle_emptyds");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    uint64_t root = 0;
+    p2b_alloc_root_dir(fs, &root);
+    uint64_t ds = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "e", &ds));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    uint64_t r2 = 0;
+    STM_ASSERT_OK(raw_inode_alloc(fs, ds, (uint32_t)S_IFDIR | 0755u, 0, 0,
+                                  &r2));
+    uint64_t f = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, ds, r2, (const uint8_t *)"f", 1,
+                                          0644u, 0, 0, &f));
+    stm_fs_file_handle h = {0};
+    STM_ASSERT_OK(stm_fs_name_to_handle(fs, ds, r2,
+                                              (const uint8_t *)"f", 1, &h));
+    p7c_crash_and_remount(&fs, &mopts);
+    uint64_t resolved = 0;
+    STM_ASSERT_OK(stm_fs_open_by_handle(fs, &h, &resolved));
+    STM_ASSERT_EQ(resolved, f);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path); unlink(g_key_path);
+}
+
+/* A reused ino whose durable record is live at the old gen: the handle
+ * of the new tenant commits, so a crash cannot give its (ino, gen) to a
+ * third file. */
+STM_TEST(fs_p7c_handle_of_a_reused_ino_survives_a_crash) {
+    make_tmp("p7c_handle_reuse_crash");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    uint64_t root = 0;
+    p2b_alloc_root_dir(fs, &root);
+    uint64_t f = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"f", 1,
+                                          0644u, 0, 0, &f));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unlink(fs, 1, root, (const uint8_t *)"f", 1));
+    uint64_t g = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"g", 1,
+                                          0644u, 0, 0, &g));
+    STM_ASSERT_EQ(g, f);   /* the reuse this test is about */
+    stm_fs_file_handle h = {0};
+    STM_ASSERT_OK(stm_fs_name_to_handle(fs, 1, root,
+                                              (const uint8_t *)"g", 1, &h));
+    STM_ASSERT_TRUE(stm_load_le64(h.h_si_gen) > 0u);
+    p7c_crash_and_remount(&fs, &mopts);
+    uint64_t resolved = 0;
+    STM_ASSERT_OK(stm_fs_open_by_handle(fs, &h, &resolved));
+    STM_ASSERT_EQ(resolved, g);
+    uint64_t now = 0;
+    STM_ASSERT_OK(stm_fs_lookup(fs, 1, root, (const uint8_t *)"g", 1, &now));
+    STM_ASSERT_EQ(now, g);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path); unlink(g_key_path);
+}
+
 STM_TEST(fs_p7c_handle_stale_after_reuse_with_gen_bump_is_estale) {
     /* R83 P2-2 update: AllocReused-after-Free → STM_ESTALE (Linux
      * ESTALE). Handle captured at gen=N, then unlink + new file

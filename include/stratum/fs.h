@@ -1142,11 +1142,16 @@ STM_STATIC_ASSERT(sizeof(stm_fs_file_handle) == STM_FS_HANDLE_BYTES,
  * caller that keeps handles past a remount must drop them across a
  * rollback.
  *
- * **Nor does it survive a crash before the commit that made its file
- * durable.** The inos and gens issued since the last commit are lost
- * with it, so after the remount a handle for a file created since then
- * answers ENOENT until the ino is issued again, and then opens the new
- * file.
+ * **A handle survives a crash.** A crash loses the inos and gens issued
+ * since the last commit and issues them again after it, so a handle
+ * names only an incarnation the dataset's last commit holds: when the
+ * name resolves to a newer file, or to one in a dataset made since the
+ * last commit, this commits first (stm_fs_commit), as an NFS server
+ * makes a create durable before its client sees the handle. When the
+ * file is already committed it writes nothing, but every call takes
+ * fs->global SH and reads the dataset's durable tree from the device to
+ * find out (no longer wait-free); a call that commits waits for
+ * fs->global EX.
  *
  * Refusals:
  *   - NULL fs OR NULL name OR NULL out_handle (STM_EINVAL).
@@ -1154,10 +1159,19 @@ STM_STATIC_ASSERT(sizeof(stm_fs_file_handle) == STM_FS_HANDLE_BYTES,
  *   - name validation failure (same shape as stm_fs_lookup).
  *   - parent inode not found OR not a directory (STM_ENOTDIR / STM_ENOENT).
  *   - name not linked in parent (STM_ENOENT).
- *   - fs wedged (STM_EWEDGED). RO mounts allowed (read-only op).
+ *   - fs wedged (STM_EWEDGED). RO mounts allowed.
+ *   - the durable tree's read fails (STM_ECORRUPT, STM_EBADTAG, STM_EIO).
+ *   - the file is newer than the dataset's last commit and the commit
+ *     fails: its status (STM_EROFS, STM_ENOSPC, STM_EQUORUM, STM_ERANGE,
+ *     a device error). As with any stm_fs_commit, a failure flushing the
+ *     buffered writes keeps them buffered, unless reclaiming freed space
+ *     for them fails, which wedges the fs; a failure of the commit
+ *     itself wedges it.
+ *   - the name points at a newer file after each of three commits
+ *     (STM_EBUSY).
  *
  * Uniform out-param contract: `*out_handle` is zero-initialized BEFORE
- * arg validation runs (R57 P3-5 / R58 P3-1).
+ * arg validation runs (R57 P3-5 / R58 P3-1), and again on any refusal.
  */
 STM_MUST_USE
 stm_status stm_fs_name_to_handle(stm_fs *fs, uint64_t dataset_id,

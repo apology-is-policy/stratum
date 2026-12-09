@@ -62,8 +62,8 @@
  *
  *   - 9.8-LF-3 wait-free pure-read ops (stm_fs_read INLINE / stat /
  *     lookup / readlink / readdir / get_seals / getxattr / listxattr /
- *     fadvise / name_to_handle / open_by_handle / dataset getters /
- *     aggregate getters): take FS_GUARD_READ_LOCKLESS (atomic wedge
+ *     fadvise / name_to_handle's resolve / open_by_handle / dataset
+ *     getters / aggregate getters): take FS_GUARD_READ_LOCKLESS (atomic wedge
  *     check, NO rwlock) + per-thread EBR pin around the engine
  *     descent. A wait-free read issues a concurrent inode/dirent/xattr
  *     lookup that descends mvcc_root via atomic-acquire-load.
@@ -74,7 +74,10 @@
  *     window). The user-visible result is a slow-path retry on
  *     contention, not propagation of a spurious STM_ECORRUPT.
  *     open_by_handle's miss also takes SH, for next_ino: its seed
- *     reads the dataset's engine borrowed unpinned.
+ *     reads the dataset's engine borrowed unpinned. name_to_handle is
+ *     not wait-free: after its resolve it takes SH and an fs->txn span
+ *     to read the dataset's durable tree, and commits (EX) when that
+ *     tree does not hold the file.
  *
  *     **R171 caller obligation** (P1-3): the wait-free path's atomic
  *     wedge gate does NOT exclude stm_fs_unmount. Embedded callers
@@ -273,7 +276,7 @@ struct stm_fs {
     /* The transaction lock: what the reclaim-on-ENOSPC commit family,
      * the only committer that runs under fs->global SH, waits for
      * (stm_fs_commit / snapshot / unmount hold EX, which excludes every
-     * SH op wholesale). Three kinds of span hold it SHARED, each a run of
+     * SH op wholesale). Four kinds of span hold it SHARED, each a run of
      * steps no commit may land inside:
      *   - a writer's {dirty-buffer insert or extent write; inode iset}
      *     two-step (C-2-F2-audit R2-F1; the transition, buffered and
@@ -287,7 +290,11 @@ struct stm_fs {
      *     it (fallocate's range ops, truncate, reflink, a write's sparse
      *     cutover; fs_txn): inside
      *     them a commit makes shifted, cut or shared extents durable
-     *     under the old size or kind.
+     *     under the old size or kind;
+     *   - name_to_handle's read of a dataset's durable root and its lookup
+     *     in that tree (no mutation; device reads under the dataset index
+     *     lock): inside it a commit moves the root and frees the nodes
+     *     being read.
      * Reclaim WRLOCKs its whole drain->commit sequence. Order:
      * fs->global -> per-inode pin -> txn -> dbuf->mu -> sync locks. No
      * span waits for a pin (a pinned writer waits for txn, and the lock
@@ -465,6 +472,10 @@ struct stm_fs {
     stm_fs_xattr_read_gap_hook xattr_read_gap_hook;
     void *xattr_read_gap_hook_arg;
     bool name_to_handle_locked_only;
+    stm_fs_handle_commit_hook handle_commit_hook;
+    void *handle_commit_hook_arg;
+    stm_fs_handle_read_hook handle_read_hook;
+    void *handle_read_hook_arg;
     bool listxattr_force_fallback;
     stm_fs_listxattr_fallback_hook listxattr_fallback_hook;
     void *listxattr_fallback_hook_arg;
@@ -6753,6 +6764,22 @@ void stm_fs_force_name_to_handle_fallback_for_test(stm_fs *fs, bool force)
     fs->name_to_handle_locked_only = force;
 }
 
+void stm_fs_set_handle_commit_hook_for_test(stm_fs *fs,
+                                            stm_fs_handle_commit_hook fn,
+                                            void *arg)
+{
+    fs->handle_commit_hook = fn;
+    fs->handle_commit_hook_arg = arg;
+}
+
+void stm_fs_set_handle_read_hook_for_test(stm_fs *fs,
+                                          stm_fs_handle_read_hook fn,
+                                          void *arg)
+{
+    fs->handle_read_hook = fn;
+    fs->handle_read_hook_arg = arg;
+}
+
 void stm_fs_fail_next_rename_install_for_test(stm_fs *fs, stm_status fail)
 {
     fs->rename_install_fail_next = fail;
@@ -9918,10 +9945,11 @@ stm_status stm_fs_get_seals(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
 /* P8-POSIX-7c: file handles (name_to_handle_at + open_by_handle_at).         */
 /* ========================================================================= */
 
-stm_status stm_fs_name_to_handle(stm_fs *fs, uint64_t dataset_id,
-                                       uint64_t parent_ino,
-                                       const uint8_t *name, uint8_t name_len,
-                                       stm_fs_file_handle *out_handle)
+static stm_status fs_name_to_handle_resolve(stm_fs *fs, uint64_t dataset_id,
+                                            uint64_t parent_ino,
+                                            const uint8_t *name,
+                                            uint8_t name_len,
+                                            stm_fs_file_handle *out_handle)
 {
     /* Uniform out-param contract — zero-init BEFORE arg validation. */
     if (out_handle) memset(out_handle, 0, sizeof *out_handle);
@@ -10053,6 +10081,104 @@ stm_status stm_fs_name_to_handle(stm_fs *fs, uint64_t dataset_id,
     out_handle->h_ino        = stm_store_le64(child_ino);
     out_handle->h_si_gen     = stm_store_le64(child_gen);
     return STM_OK;
+}
+
+/* Whether the dataset's last commit holds `ino` at `gen`. Inos and gens
+ * issued since are lost by a crash and issued again after it, so only a
+ * committed incarnation may be named by a handle. fs->global SH keeps out
+ * the commits that take it EX, and an fs->txn span the reclaim commits
+ * that run under SH (they take fs->txn WRLOCK), so the durable root and
+ * its nodes stay put for the read. */
+static stm_status fs_incarnation_committed(stm_fs *fs, uint64_t ds,
+                                           uint64_t ino, uint64_t gen,
+                                           bool *out_committed)
+{
+    *out_committed = false;
+    stm_rwlock_rdlock(&fs->global);
+    FS_GUARD_READ(fs);
+    stm_inode_index   *iidx = stm_sync_inode_index(fs->sync);
+    stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
+    if (!iidx || !didx) {
+        stm_rwlock_unlock(&fs->global);
+        return STM_EINVAL;
+    }
+    fs_txn_rd(fs);
+    stm_status rc = STM_OK;
+    /* A dataset made since the last commit is lost by a crash with every
+     * file in it, and its id is given out again. A clone's engine opens
+     * at its origin snapshot's root, which the check below would read as
+     * durable. */
+    if (ds >= stm_sync_durable_next_dataset_id(fs->sync)) goto out;
+    stm_btree_engine *eng = NULL;
+    rc = stm_dataset_index_get_engine(didx, ds, &eng);
+    uint64_t rp = 0, rg = 0;
+    uint8_t rcs[32] = {0};
+    if (rc == STM_OK) {
+        rc = stm_btree_engine_get_root(eng, &rp, &rg, rcs);
+        /* A tree never committed holds nothing a crash keeps. */
+        if (rc == STM_EINVAL) {
+            rc = STM_OK;
+            goto out;
+        }
+    }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (rc == STM_OK && fs->handle_read_hook)
+        fs->handle_read_hook(fs->handle_read_hook_arg);
+#endif
+    struct stm_inode_value v;
+    if (rc == STM_OK)
+        rc = stm_inode_lookup_at_root(iidx, ds, rp, rg, rcs, ino, &v);
+    if (rc == STM_OK)
+        *out_committed = stm_load_le64(v.si_gen) == gen;
+    else if (rc == STM_ENOENT)
+        rc = STM_OK;
+out:
+    fs_txn_rd_end(fs);
+    stm_rwlock_unlock(&fs->global);
+    return rc;
+}
+
+/* A name re-pointed at a newer file after each commit gives up here. */
+#define FS_HANDLE_COMMITS_MAX 3u
+
+stm_status stm_fs_name_to_handle(stm_fs *fs, uint64_t dataset_id,
+                                       uint64_t parent_ino,
+                                       const uint8_t *name, uint8_t name_len,
+                                       stm_fs_file_handle *out_handle)
+{
+    stm_status rc = fs_name_to_handle_resolve(fs, dataset_id, parent_ino,
+                                              name, name_len, out_handle);
+    for (unsigned commits = 0; rc == STM_OK; commits++) {
+        bool committed = false;
+        rc = fs_incarnation_committed(fs, dataset_id,
+                                      stm_load_le64(out_handle->h_ino),
+                                      stm_load_le64(out_handle->h_si_gen),
+                                      &committed);
+        if (rc != STM_OK) break;
+        if (committed) return STM_OK;
+        if (commits == FS_HANDLE_COMMITS_MAX) {
+            rc = STM_EBUSY;
+            break;
+        }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        if (fs->handle_commit_hook)
+            fs->handle_commit_hook(fs, commits, false,
+                                   fs->handle_commit_hook_arg);
+#endif
+        rc = stm_fs_commit(fs);
+        if (rc != STM_OK) break;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        if (fs->handle_commit_hook)
+            fs->handle_commit_hook(fs, commits, true,
+                                   fs->handle_commit_hook_arg);
+#endif
+        /* The file may have been freed before the commit took it, and the
+         * name given to a newer one: resolve it again. */
+        rc = fs_name_to_handle_resolve(fs, dataset_id, parent_ino,
+                                       name, name_len, out_handle);
+    }
+    if (out_handle) memset(out_handle, 0, sizeof *out_handle);
+    return rc;
 }
 
 stm_status stm_fs_open_by_handle(stm_fs *fs,

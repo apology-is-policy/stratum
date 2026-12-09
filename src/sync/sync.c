@@ -5425,6 +5425,16 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16])
     pthread_mutex_unlock(&ms->lock);
 }
 
+uint64_t stm_sync_durable_next_dataset_id(const stm_sync *s)
+{
+    if (!s) return 0;
+    stm_sync *ms = (stm_sync *)s;
+    pthread_mutex_lock(&ms->lock);
+    uint64_t id = s->next_dataset_id;
+    pthread_mutex_unlock(&ms->lock);
+    return id;
+}
+
 uint64_t stm_sync_current_gen(const stm_sync *s)
 {
     if (!s) return 0;

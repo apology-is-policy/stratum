@@ -878,6 +878,10 @@ const uint8_t *stm_sync_metadata_key(const stm_sync *s);
  */
 uint64_t stm_sync_current_gen(const stm_sync *s);
 
+/* The next dataset id the last commit recorded: every dataset with a
+ * lower id is in it, and one made since has this id or a higher one. */
+uint64_t stm_sync_durable_next_dataset_id(const stm_sync *s);
+
 /* #791: count of crash-orphaned bootstrap (metadata) nodes the mount-time
  * reconcile reclaimed at stm_sync_open. 0 on a cleanly-unmounted pool (every
  * allocated node was reachable from the durable UB). Diagnostic + the

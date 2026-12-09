@@ -581,6 +581,99 @@ STM_TEST(fs_a_truncate_that_reclaims_moves_an_inline_file_whole) {
     unlink(g_key_path);
 }
 
+typedef struct {
+    stm_fs      *fs;
+    uint64_t     x;
+    pthread_t    th;
+    bool         started;
+    atomic_uint  waiting;      /* reclaim about to take fs->txn WRLOCK */
+    atomic_uint  holding;      /* reclaim holding it */
+    unsigned     holding_in_read;
+    stm_status   trc;
+} handle_read_ctx;
+
+static void handle_read_count_reclaim(bool locked, void *arg)
+{
+    handle_read_ctx *c = arg;
+    atomic_fetch_add(locked ? &c->holding : &c->waiting, 1u);
+}
+
+static void *handle_read_truncate(void *arg)
+{
+    handle_read_ctx *c = arg;
+    c->trc = stm_fs_truncate(c->fs, 1, c->x, 1024u * 1024u);
+    return NULL;
+}
+
+/* Inside name_to_handle's durable read: start a truncate that must
+ * reclaim, see its commit reach fs->txn, and give it 200 ms to get in. */
+static void handle_read_start_reclaim(void *arg)
+{
+    handle_read_ctx *c = arg;
+    if (c->started) return;
+    c->started = true;
+    if (pthread_create(&c->th, NULL, handle_read_truncate, c) != 0) {
+        c->started = false;
+        return;
+    }
+    for (int i = 0; i < 10000 && atomic_load(&c->waiting) == 0u; i++)
+        usleep(1000);
+    usleep(200000);
+    c->holding_in_read = atomic_load(&c->holding);
+}
+
+/* A reclaim commit runs under fs->global SH; name_to_handle's read of the
+ * durable tree keeps it out with an fs->txn span, or the commit could
+ * move the root and free the nodes being read. */
+STM_TEST(fs_a_reclaim_commit_waits_for_a_handles_durable_read) {
+    const uint64_t MIB = 1024u * 1024u;
+    make_tmp("handle_read_reclaim");
+    stm_fs_format_opts fopts = default_format_opts();
+    fopts.device_size_bytes = 32u * MIB;
+    fopts.bootstrap_size_bytes = 8u * MIB;
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    if (!fs) return;
+    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
+    uint64_t dir = 0, x = 0, d = 0, f = 0;
+    STM_ASSERT_OK(raw_dir_alloc(fs, iidx, &dir));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"x", 1,
+                                     0644u, 0, 0, &x));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"d", 1,
+                                     0644u, 0, 0, &d));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"f", 1,
+                                     0644u, 0, 0, &f));
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, 0, "0123456789", 10));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    mid_op_put(fs, d, 0, MIB, 0x5A);
+    mid_op_fill(fs, f);
+    STM_ASSERT_OK(stm_fs_unlink(fs, 1, dir, (const uint8_t *)"d", 1));
+
+    handle_read_ctx c = { .fs = fs, .x = x, .trc = STM_EINVAL };
+    atomic_init(&c.waiting, 0u);
+    atomic_init(&c.holding, 0u);
+    stm_fs_set_reclaim_hook_for_test(fs, handle_read_count_reclaim, &c);
+    stm_fs_set_handle_read_hook_for_test(fs, handle_read_start_reclaim, &c);
+    stm_fs_file_handle h = {0};
+    STM_ASSERT_OK(stm_fs_name_to_handle(fs, 1, dir,
+                                        (const uint8_t *)"x", 1, &h));
+    stm_fs_set_handle_read_hook_for_test(fs, NULL, NULL);
+    STM_ASSERT_TRUE(c.started);
+    if (c.started) STM_ASSERT_EQ(pthread_join(c.th, NULL), 0);
+    stm_fs_set_reclaim_hook_for_test(fs, NULL, NULL);
+    STM_ASSERT_TRUE(atomic_load(&c.waiting) > 0u);
+    STM_ASSERT_EQ(c.holding_in_read, 0u);
+    STM_ASSERT_TRUE(atomic_load(&c.holding) > 0u);
+    STM_ASSERT_OK(c.trc);
+    STM_ASSERT_EQ(stm_load_le64(h.h_ino), x);
+
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
 /* A pool whose file x holds n 1 MiB extents, the k-th of byte 0x10 + k,
  * committed. */
 static stm_fs *partial_index_pool(const char *name, unsigned n,

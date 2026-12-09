@@ -163,6 +163,30 @@ void stm_fs_fail_next_reused_ino_drop_for_test(stm_fs *fs, stm_status fail);
 void stm_fs_force_name_to_handle_fallback_for_test(stm_fs *fs, bool force);
 
 /*
+ * Call `fn` in stm_fs_name_to_handle just before each commit it makes
+ * (`after` false) and just after each that succeeds (`after` true), with
+ * no fs lock held, so it may change the namespace. `commits` counts the
+ * commits made before the one in question. NULL restores it. Set it only
+ * while no name_to_handle runs on `fs`.
+ */
+typedef void (*stm_fs_handle_commit_hook)(stm_fs *fs, unsigned commits,
+                                          bool after, void *arg);
+void stm_fs_set_handle_commit_hook_for_test(stm_fs *fs,
+                                            stm_fs_handle_commit_hook fn,
+                                            void *arg);
+
+/*
+ * Call `fn` in stm_fs_name_to_handle's durable check between its read of
+ * the dataset's durable root and its lookup in that tree: fs->global SH
+ * and an fs->txn span are held. `fn` may not call the fs (it may start a
+ * thread that does). NULL restores it.
+ */
+typedef void (*stm_fs_handle_read_hook)(void *arg);
+void stm_fs_set_handle_read_hook_for_test(stm_fs *fs,
+                                          stm_fs_handle_read_hook fn,
+                                          void *arg);
+
+/*
  * Make the next dirent an overwriting or plain rename installs at its
  * destination, or the next drop (or whiteout) of its source name, answer
  * `fail` instead. One-shot each; STM_OK disarms.
