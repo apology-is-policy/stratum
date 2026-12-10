@@ -1732,8 +1732,8 @@ static stm_status dataset_engine_open_locked(stm_dataset_index *idx,
  * inside an EBR pin and read it with the
  * _concurrent scan, which keeps a retired engine alive until they leave
  * (extent_index.c). So a rollback, a clone's root stamp, a destroy and a
- * failed create's unwind (an entry is visible from its mint on, and a
- * send can name it) retire under this lock alone and wait for no walk.
+ * failed create's unwind (an entry is visible from its mint on) retire
+ * under this lock alone and wait for no walk.
  */
 static void dataset_engine_close_locked(dataset_slot *slot) {
     if (slot->engine == NULL) return;

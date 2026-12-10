@@ -659,7 +659,10 @@ stm_status stm_send_init(stm_sync *sync,
         rc = is != STM_OK ? is : cc.err;
         goto fail;
     }
-    /* A walk that found no engine found the dataset gone, not empty. */
+    /* Once the walk lets its snapshot go, the snapshot can be deleted and
+     * then its dataset destroyed (a destroy refuses a dataset with a
+     * snapshot): that dataset is not found, rather than sent as empty. */
+    SEND_INIT_HOOK(STM_SEND_INIT_HOOK_AFTER_COLLECT);
     {
         stm_dataset_index *didx = stm_sync_dataset_index(sync);
         stm_dataset_entry de;

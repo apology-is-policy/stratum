@@ -492,15 +492,16 @@ Under `fs->global` EX, as a rollback:
    fails is counted; the next mount's sweep finds the node unreached),
    a clone's hold released, the inode
    index's per-dataset state forgotten, and the entry made absent
-   (`stm_dataset_destroy`), which retires the live engine. A live
-   send's collect may be walking that engine outside every fs lock; it
-   walks inside an EBR pin (`stm_extent_iter_ds`), so the retire neither
-   waits for it nor frees the engine under it, and a walk that then
-   fails finds the dataset gone and answers no records. A create that
+   (`stm_dataset_destroy`), which retires the live engine. A walk
+   outside every fs lock -- the scrub's, or the login's has_cold -- may
+   be in that engine; it walks inside an EBR pin, so the retire neither
+   waits for it nor frees the engine under it. No send is: a send names
+   a snapshot, and a dataset with one refuses the destroy. A create that
    fails after its entry is minted unwinds the same way, and a clone's
    root is stamped the same way: the entry is visible from the mint on.
    A send that collected before keeps its blocks by its hold (vote 136);
-   one that starts after finds the dataset gone (`STM_ENOENT`). The
+   one whose snapshot is deleted and its dataset destroyed after its
+   walk finds the dataset gone (`STM_ENOENT`). The
    destroy's last commit still waits at its txg advance for a walk in
    progress, which holds the extent index's lock (OPEN-BUGS (db)).
 5. One commit makes it all durable together; a failure past the first

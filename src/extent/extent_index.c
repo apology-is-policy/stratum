@@ -2950,8 +2950,10 @@ static void ex_iter_emit_sorted(ex_collect_ctx *c, stm_extent_iter_cb cb, void *
     free(c->offs);
 }
 
-/* A send's collect runs outside every fs lock, so a destroy, a rollback or a
- * create's unwind can retire the engine mid-walk. Each attempt resolves the
+/* A tree-less snapshot's send walks outside every fs lock, so a rollback's
+ * swap can retire the engine mid-walk (a destroy refuses a dataset with a
+ * snapshot, and an unwound create has none; the walk would survive their
+ * retires alike, and the race tests drive them). Each attempt resolves the
  * engine inside the pin that covers its scan, and the retire frees it only
  * past that pin; the index's lock keeps extent writers out, so the walk sees
  * every extent op whole. A retired engine still reads whole: a node a retirer

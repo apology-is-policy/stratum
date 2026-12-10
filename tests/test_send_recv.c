@@ -106,9 +106,8 @@ static stm_status sr_snapshot_create(stm_snapshot_index *sidx, uint64_t ds,
                                txg, out);
 }
 
-/* The snapshot a send names, taken now: through the pool's fs where one owns
- * the sync (a flush, a commit, then the dataset's tree), else a commit and the
- * dataset's committed root, as the fs captures it. */
+/* The snapshot a send names, taken now through the pool's fs (a flush, a
+ * commit, then the dataset's tree). Every sync a send test uses is a pool's. */
 static uint64_t sr_send_snap(stm_sync *s, uint64_t ds)
 {
     static atomic_uint seq;
@@ -117,18 +116,9 @@ static uint64_t sr_send_snap(stm_sync *s, uint64_t ds)
                              atomic_fetch_add(&seq, 1u) + 1u);
     uint64_t id = 0;
     stm_fs *fs = sr_fs_of(s);
-    if (fs) {
+    STM_ASSERT(fs != NULL);
+    if (fs)
         STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, name, (size_t)len, &id));
-        return id;
-    }
-    STM_ASSERT_OK(stm_sync_commit(s));
-    stm_dataset_entry de;
-    memset(&de, 0, sizeof de);
-    STM_ASSERT_OK(stm_dataset_lookup(stm_sync_dataset_index(s), ds, &de));
-    STM_ASSERT_OK(sr_snapshot_create(stm_sync_snapshot_index(s), ds, name,
-                                     de.di_tree_root, de.di_root_gen,
-                                     de.di_root_csum, stm_sync_current_gen(s),
-                                     &id));
     return id;
 }
 
@@ -2563,8 +2553,9 @@ static void hold_expect_none_left(testpool *p)
     STM_ASSERT_ERR(stm_alloc_lookup(hold_alloc(p, old), old, NULL, NULL), STM_ENOENT);
 }
 
-/* A send's snapshot deleted under it, so that only the send's hold keeps
- * the blocks the delete frees. */
+/* A send's snapshot deleted under it, before the overwrite: with no snapshot
+ * left, the overwrite frees the block itself, and only the send's hold keeps
+ * it. */
 static void hold_drop_snap(testpool *p, uint64_t snap)
 {
     size_t freed = 0;
@@ -2584,8 +2575,8 @@ STM_TEST(send_streams_what_it_collected_over_an_overwrite) {
     stm_send_handle *sh = NULL;
     const uint64_t snap = sr_send_snap(stm_fs_sync_for_test(src.fs), 1);
     STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, snap, &sh));
-    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, b, sizeof b));
     hold_drop_snap(&src, snap);
+    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, b, sizeof b));
     hold_commit2(&src);
     STM_ASSERT(hold_rec(&src, 1).paddrs[0] != old);
     uint64_t len = hold_expect_waiting(&src, old);
@@ -2658,8 +2649,8 @@ STM_TEST(send_streams_a_cold_chunk_over_an_overwrite) {
     stm_send_handle *sh = NULL;
     const uint64_t snap = sr_send_snap(stm_fs_sync_for_test(src.fs), 1);
     STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, snap, &sh));
-    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, b, sizeof b));
     hold_drop_snap(&src, snap);
+    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, b, sizeof b));
     hold_commit2(&src);
     STM_ASSERT_ERR(stm_cas_lookup(stm_sync_cas_index(stm_fs_sync_for_test(src.fs)),
                                   r.content_hash, &cr), STM_ENOENT);
@@ -2676,7 +2667,7 @@ STM_TEST(send_streams_a_cold_chunk_over_an_overwrite) {
 }
 
 /* Between the collect and the pins, only the barrier keeps a collected
- * run: an overwrite, the snapshot's delete, two commits and a write wanting
+ * run: the snapshot's delete, an overwrite, two commits and a write wanting
  * the block, all in that window. */
 typedef struct {
     testpool *src;
@@ -2694,8 +2685,8 @@ static void hold_window_hook(void *arg, int stage)
     c->fired++;
     uint8_t b[4096];
     memset(b, 0xBD, sizeof b);
-    STM_ASSERT_OK(stm_fs_write(c->src->fs, 1, 1, 0, b, sizeof b));
     hold_drop_snap(c->src, c->snap);
+    STM_ASSERT_OK(stm_fs_write(c->src->fs, 1, 1, 0, b, sizeof b));
     hold_commit2(c->src);
     STM_ASSERT_EQ(hold_expect_waiting(c->src, c->old), c->len);
     c->took = hold_take(c->src, c->old, c->len);
@@ -2819,8 +2810,8 @@ STM_TEST(send_shared_run_waits_for_both_sends) {
     const uint64_t snap = sr_send_snap(stm_fs_sync_for_test(src.fs), 1);
     STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, snap, &first));
     STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, snap, &second));
-    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, b, sizeof b));
     hold_drop_snap(&src, snap);
+    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, b, sizeof b));
     hold_commit2(&src);
     uint64_t len = hold_expect_waiting(&src, old);
     stm_send_close(first);
@@ -2850,8 +2841,8 @@ STM_TEST(send_held_blocks_are_not_counted_reclaimable) {
     stm_send_handle *sh = NULL;
     const uint64_t snap = sr_send_snap(stm_fs_sync_for_test(src.fs), 1);
     STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, snap, &sh));
-    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, b, sizeof b));
     hold_drop_snap(&src, snap);
+    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, b, sizeof b));
     uint64_t len = hold_expect_waiting(&src, old);
     stm_sync *s = stm_fs_sync_for_test(src.fs);
     uint64_t held = stm_sync_pending_free_blocks(s);
@@ -3498,8 +3489,18 @@ STM_TEST(a_live_walk_that_fails_after_a_rollback_reads_the_new_tree) {
 }
 
 /* A send names a snapshot: a live one (no to-snapshot), full or incremental,
- * is refused before it takes anything, so a block freed after it is swept as
- * ever. The control, one variable away: the same send naming the snapshot. */
+ * is refused before it takes anything -- no init stage runs, not even the
+ * one after the lock check -- so a block freed after it is swept as ever.
+ * The control, one variable away: the same send naming the snapshot. */
+static atomic_int g_lsr_stages;
+
+static void lsr_hook(void *arg, int stage)
+{
+    (void)arg;
+    (void)stage;
+    atomic_fetch_add(&g_lsr_stages, 1);
+}
+
 STM_TEST(a_live_send_is_refused) {
     testpool src; testpool_setup(&src, "lsr_src", POOL_UUID_SRC);
     uint8_t a[4096];
@@ -3509,20 +3510,77 @@ STM_TEST(a_live_send_is_refused) {
     uint64_t snap = 0;
     STM_ASSERT_OK(stm_fs_create_snapshot(src.fs, 1, "s", 1, &snap));
     stm_sync *s = stm_fs_sync_for_test(src.fs);
+    atomic_store(&g_lsr_stages, 0);
+    stm_send_set_init_hook_for_test(lsr_hook, NULL);
     stm_send_handle *sh = (stm_send_handle *)&src;
     const stm_status full = stm_send_init(s, 1, 0, 0, &sh);
     STM_ASSERT(sh == NULL);
     sh = (stm_send_handle *)&src;
     const stm_status incr = stm_send_init(s, 1, snap, 0, &sh);
     STM_ASSERT(sh == NULL);
+    const int refused_stages = atomic_load(&g_lsr_stages);
     sh = NULL;
     const stm_status named = stm_send_init(s, 1, 0, snap, &sh);
-    stm_test_info("live full send %d, live incremental %d, send of the snapshot %d",
-                  (int)full, (int)incr, (int)named);
+    stm_send_set_init_hook_for_test(NULL, NULL);
+    const int named_stages = atomic_load(&g_lsr_stages) - refused_stages;
+    stm_test_info("live full send %d, live incremental %d, send of the snapshot %d; "
+                  "init stages run %d refused, %d named",
+                  (int)full, (int)incr, (int)named, refused_stages, named_stages);
     STM_ASSERT_ERR(full, STM_EINVAL);
     STM_ASSERT_ERR(incr, STM_EINVAL);
+    STM_ASSERT_EQ(refused_stages, 0);
     STM_ASSERT_OK(named);
+    STM_ASSERT_EQ(named_stages, 4);
     stm_send_close(sh);
+    hold_expect_none_left(&src);
+    testpool_teardown(&src);
+}
+
+/* A send whose snapshot is deleted, and whose dataset is then destroyed, once
+ * the walk has let the snapshot go finds the dataset gone (STM_ENOENT), not
+ * an empty dataset, and keeps no hold. Both run in the seam after the
+ * collect. */
+typedef struct {
+    testpool  *src;
+    uint64_t   ds;
+    uint64_t   snap;
+    int        fired;
+    stm_status del, des;
+} dag_ctx;
+
+static void dag_hook(void *arg, int stage)
+{
+    dag_ctx *c = arg;
+    if (stage != STM_SEND_INIT_HOOK_AFTER_COLLECT) return;
+    c->fired++;
+    size_t freed = 0;
+    c->del = stm_fs_delete_snapshot(c->src->fs, c->snap, &freed);
+    stm_fs_destroy_report rep;
+    c->des = stm_fs_destroy_dataset(c->src->fs, c->ds, &rep);
+}
+
+STM_TEST(send_of_a_dataset_destroyed_after_its_walk_is_not_found) {
+    testpool src; testpool_setup(&src, "dag_src", POOL_UUID_SRC);
+    uint8_t a[4096];
+    memset(a, 0xDA, sizeof a);
+    dag_ctx c = { .src = &src };
+    STM_ASSERT_OK(stm_fs_create_dataset(src.fs, 1u, "dag", &c.ds));
+    STM_ASSERT_OK(stm_fs_write(src.fs, c.ds, 1, 0, a, sizeof a));
+    STM_ASSERT_OK(stm_fs_commit(src.fs));
+    c.snap = sr_send_snap(stm_fs_sync_for_test(src.fs), c.ds);
+    stm_send_set_init_hook_for_test(dag_hook, &c);
+    stm_send_handle *sh = NULL;
+    const stm_status is = stm_send_init(stm_fs_sync_for_test(src.fs), c.ds, 0,
+                                        c.snap, &sh);
+    stm_send_set_init_hook_for_test(NULL, NULL);
+    stm_test_info("send of a dataset destroyed after its walk: init %d "
+                  "(snapshot delete %d, destroy %d)", (int)is, (int)c.del,
+                  (int)c.des);
+    STM_ASSERT_EQ(c.fired, 1);
+    STM_ASSERT_OK(c.del);
+    STM_ASSERT_OK(c.des);
+    STM_ASSERT_ERR(is, STM_ENOENT);
+    STM_ASSERT(sh == NULL);
     hold_expect_none_left(&src);
     testpool_teardown(&src);
 }
@@ -3861,8 +3919,8 @@ STM_TEST(x5_the_hold_keeps_a_long_parents_blocks_over_an_overwrite) {
         stm_send_handle *sh = NULL;
         const uint64_t snap = sr_send_snap(stm_fs_sync_for_test(src.fs), 1);
         STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, snap, &sh));
-        x5_write_file(src.fs, 1, other);
         hold_drop_snap(&src, snap);
+        x5_write_file(src.fs, 1, other);
         hold_commit2(&src);
         STM_ASSERT_ERR(stm_cas_lookup(ci, r.content_hash, &cr), STM_ENOENT);
         uint64_t len = hold_expect_waiting(&src, old);

@@ -1189,9 +1189,11 @@ stm_status stm_extent_iter(const stm_extent_index *idx,
  * inos exist. Same locking + cb-borrowed-pointer rules as
  * `stm_extent_iter`.
  *
- * May run outside every fs lock (a tree-less snapshot's send): it walks inside
- * an EBR pin, so a destroy, rollback or create unwind that retires the
- * engine mid-walk neither waits for it nor frees the engine under it. A
+ * May run outside every fs lock (a tree-less snapshot's send, which of the
+ * retires only a rollback's swap can meet: a destroy refuses a dataset with
+ * a snapshot): it walks inside an EBR pin, so a destroy, rollback or create
+ * unwind that retires the engine mid-walk neither waits for it nor frees
+ * the engine under it. A
  * dataset absent at the start, or destroyed under a walk that then fails,
  * has no records (STM_OK, no callback); a walk that fails after its tree
  * was replaced walks the new one.

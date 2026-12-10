@@ -859,9 +859,9 @@ bool       stm_dataset_status_is_damage(stm_status st);
  * stm_dataset_index_get_engine for this dataset re-opens at the triple.
  *
  * No production caller; the rollback swaps through
- * stm_dataset_index_set_engine_root. A reader outside the fs (a live
- * send's collect) walks inside an EBR pin, so the retire frees nothing
- * under it.
+ * stm_dataset_index_set_engine_root. A reader outside the fs (a
+ * tree-less snapshot's send, the scrub, the login's has_cold) walks inside
+ * an EBR pin, so the retire frees nothing under it.
  *
  * Refusals:
  *   - NULL idx (STM_EINVAL).

@@ -552,6 +552,10 @@ STM_TEST(corvus_install_evict_dek_roundtrip) {
         stm_send_handle *sh = NULL;
         STM_ASSERT_ERR(stm_send_init(s2, ds_ev, 0u, snap_ev, &sh), STM_ELOCKED);
         STM_ASSERT(sh == NULL);
+        /* A send naming no snapshot is refused as such before the lock
+         * check: the refusal is the first gate. */
+        STM_ASSERT_ERR(stm_send_init(s2, ds_ev, 0u, 0u, &sh), STM_EINVAL);
+        STM_ASSERT(sh == NULL);
     }
 
     /* evict_dek removes + zeroes the DEK -> the dataset re-locks. */

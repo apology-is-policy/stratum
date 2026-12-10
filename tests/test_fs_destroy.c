@@ -1157,8 +1157,8 @@ STM_TEST(fs_destroy_of_a_clone_refuses_a_view_walk_failure_that_is_not_damage)
 
 /* A create that fails after its entry is minted unwinds it. The entry was
  * visible: a walk of the live tree outside every fs lock (stm_extent_iter_ds,
- * as a tree-less snapshot's send walks) can name the id and walk its engine
- * (a clone's is its origin snapshot's whole tree). The walk is pinned,
+ * driven directly: no send can name an unwound id) can name it and walk its
+ * engine (a clone's is its origin snapshot's whole tree). The walk is pinned,
  * so the unwind retires that engine without waiting for it, and EBR frees
  * the engine only once the walk has left. Each walk parks in the engine it
  * walks until that engine is retired, 500 ms at most: an unwind that waited
@@ -1185,6 +1185,7 @@ static stm_status ds_unwind_walk(uint64_t ds, const stm_btree_engine *eng, void 
     if ((uintptr_t)eng == ds_unwind_last) return STM_OK;   /* parked once already */
     ds_unwind_last = (uintptr_t)eng;
     atomic_fetch_add(&c->walks, 1u);
+    atomic_store(&c->retired, (uintptr_t)0);
     atomic_store(&c->parked_in, (uintptr_t)eng);
     for (int i = 0; i < 500 && atomic_load(&c->retired) != (uintptr_t)eng; i++)
         usleep(1000);
@@ -1201,12 +1202,14 @@ static stm_status ds_unwind_walk(uint64_t ds, const stm_btree_engine *eng, void 
     return STM_OK;
 }
 
+/* Only the engine a walk is parked in: it is pinned, so no other engine can
+ * share its address, as one freed earlier could. */
 static void ds_unwind_life(const stm_btree_engine *eng, bool freed, void *arg)
 {
     ds_unwind_race *c = arg;
+    if ((uintptr_t)eng != atomic_load(&c->parked_in)) return;
     if (!freed) atomic_store(&c->retired, (uintptr_t)eng);
-    else if ((uintptr_t)eng == atomic_load(&c->parked_in))
-        atomic_fetch_add(&c->freed_in_walk, 1u);
+    else atomic_fetch_add(&c->freed_in_walk, 1u);
 }
 
 static void *ds_unwind_reclaim(void *arg)
@@ -1348,10 +1351,11 @@ STM_TEST(fs_destroy_drains_the_datasets_buffered_writes_first)
     ds_done();
 }
 
-/* A walk of the live tree (stm_extent_iter_ds, as a tree-less snapshot's
- * send walks) runs outside every fs lock, inside an EBR pin: the destroy
- * retires that engine without waiting for the walk, and EBR frees it only
- * once the walk has left. Just before its retire the destroy waits (bounded)
+/* A walk of the live tree (stm_extent_iter_ds) inside an EBR pin, outside
+ * every fs lock: the destroy retires that engine without waiting for the
+ * walk, and EBR frees it only once the walk has left. No send can be this
+ * walk (a dataset with a snapshot refuses the destroy); the test drives the
+ * pin's contract directly. Just before its retire the destroy waits (bounded)
  * for a walk to park in the engine, and that walk waits for the retire. */
 typedef struct {
     stm_sync               *sync;
@@ -1461,6 +1465,7 @@ STM_TEST(fs_destroy_frees_no_engine_under_a_live_walk)
     STM_ASSERT(pthread_create(&st, NULL, ds_race_walker, &c) == 0);
     STM_ASSERT(pthread_create(&rt, NULL, ds_race_reclaimer, &c) == 0);
     while (atomic_load(&c.walk_rounds) < 2u) usleep(1000);
+    const unsigned records_before = atomic_load(&c.last_records);
     atomic_store(&c.destroying, true);
     stm_fs_destroy_report rep;
     stm_status drc = stm_fs_destroy_dataset(fs, p.b, &rep);
@@ -1485,7 +1490,9 @@ STM_TEST(fs_destroy_frees_no_engine_under_a_live_walk)
     STM_ASSERT(atomic_load(&c.retired_mid_walk) > 0u);
     /* ... and no walk had it freed under it. */
     STM_ASSERT(!atomic_load(&c.freed_in_walk));
-    /* A walk after the destroy finds the dataset gone: no records. */
+    /* A walk after the destroy finds the dataset gone: no records, where a
+     * walk before it found some. */
+    STM_ASSERT(records_before > 0u);
     STM_ASSERT_OK(atomic_load(&c.last_walk));
     STM_ASSERT_EQ(atomic_load(&c.last_records), 0u);
     STM_ASSERT_OK(stm_fs_unmount(fs));

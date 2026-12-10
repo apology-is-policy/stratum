@@ -325,7 +325,8 @@ typedef struct stm_send_handle stm_send_handle;
  *     call stops the stream at stm_send_next), if a collected record's
  *     key is a locked dataset's CURRENT key (for a clone's shared record,
  *     its origin's), or if a collected COLD record names a locked dataset
- *     as its origin, until its DEK is installed.
+ *     as its origin, until its DEK is installed. (The origin cases are
+ *     dormant: a clone cannot be sent until it can be snapshotted, (ds).)
  *   STM_ECORRUPT if a collected record names no block the pool's
  *     allocators hold, or its key is a RETIRED one the mount could not
  *     unwrap, among others. Best-effort: a block given out
@@ -391,7 +392,8 @@ stm_status stm_send_init(stm_sync *sync,
  *   STM_EBADTAG / STM_EIO / STM_EPROTOCOL on internal verify failures
  *     (couldn't decrypt a source extent — corruption mid-send).
  *   STM_ELOCKED -- the sent dataset, or a dataset that wrote one of its
- *     records (a clone's origin), was logged out of (stm_sync_evict_dek)
+ *     records (a clone's origin; dormant until a clone can be sent, (ds)),
+ *     was logged out of (stm_sync_evict_dek)
  *     after init, even if a login followed: the handle's keys are wiped,
  *     and every later call answers the same. Only stm_send_close remains.
  *     The keys stay in the handle until that call or the close, as do
@@ -409,14 +411,16 @@ stm_status stm_send_next(stm_send_handle *h,
 void stm_send_close(stm_send_handle *h);
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-/* Runs inside stm_send_init with no lock held, three times: after the
+/* Runs inside stm_send_init with no lock held, four times: after the
  * evict baseline is read and the dataset found unlocked, before the hold;
  * with the hold's barriers up, after the snapshot lookups, before the
- * collect; and after the collect and the key capture, before the pins.
+ * collect; after the collect has let its snapshot go, before the dataset
+ * is looked up again; and after the key capture, before the pins.
  * Process-wide; NULL clears it. */
 #define STM_SEND_INIT_HOOK_BEFORE_COLLECT    0
 #define STM_SEND_INIT_HOOK_BEFORE_PINS       1
 #define STM_SEND_INIT_HOOK_AFTER_LOCK_CHECK  2
+#define STM_SEND_INIT_HOOK_AFTER_COLLECT     3
 void stm_send_set_init_hook_for_test(void (*hook)(void *ctx, int stage),
                                      void *ctx);
 /* True once the handle captured keys and every byte of them is zero. */
