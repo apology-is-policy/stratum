@@ -21,7 +21,6 @@
 #include <stratum/fs_testing.h>
 #include <stratum/inode.h>
 #include <stratum/metakey.h>
-#include <stratum/send_recv.h>
 #include <stratum/snapshot.h>
 #include <stratum/super.h>
 #include <stratum/sync.h>
@@ -311,9 +310,8 @@ static void ds_expect_gone(stm_fs *fs, const ds_pool *p)
     uint64_t made = 0;
     STM_ASSERT_ERR(stm_fs_create_snapshot(fs, p->b, "s", 1, &made), STM_ENOENT);
     STM_ASSERT_ERR(stm_fs_create_dataset(fs, p->b, "x", &made), STM_ENOENT);
-    stm_send_handle *sh = NULL;
-    STM_ASSERT_ERR(stm_send_init(stm_fs_sync_for_test(fs), p->b, 0, 0, &sh), STM_ENOENT);
-    if (sh) stm_send_close(sh);
+    /* No send: a send names a snapshot, and a destroy refuses while the
+     * dataset has one. */
 }
 
 /* A whole dataset: every record's blocks and references go, every node of
@@ -1158,8 +1156,9 @@ STM_TEST(fs_destroy_of_a_clone_refuses_a_view_walk_failure_that_is_not_damage)
 }
 
 /* A create that fails after its entry is minted unwinds it. The entry was
- * visible: a send can name the id and walk its engine (a clone's is its
- * origin snapshot's whole tree) outside every fs lock. The walk is pinned,
+ * visible: a walk of the live tree outside every fs lock (stm_extent_iter_ds,
+ * as a tree-less snapshot's send walks) can name the id and walk its engine
+ * (a clone's is its origin snapshot's whole tree). The walk is pinned,
  * so the unwind retires that engine without waiting for it, and EBR frees
  * the engine only once the walk has left. Each walk parks in the engine it
  * walks until that engine is retired, 500 ms at most: an unwind that waited
@@ -1175,13 +1174,13 @@ typedef struct {
 } ds_unwind_race;
 
 static ds_unwind_race g_unwind;
-static _Thread_local bool ds_unwind_sender;
+static _Thread_local bool ds_unwind_walker;
 static _Thread_local uintptr_t ds_unwind_last;
 
 static stm_status ds_unwind_walk(uint64_t ds, const stm_btree_engine *eng, void *arg)
 {
     ds_unwind_race *c = arg;
-    if (!ds_unwind_sender || !eng || ds != (uint64_t)atomic_load(&c->target))
+    if (!ds_unwind_walker || !eng || ds != (uint64_t)atomic_load(&c->target))
         return STM_OK;
     if ((uintptr_t)eng == ds_unwind_last) return STM_OK;   /* parked once already */
     ds_unwind_last = (uintptr_t)eng;
@@ -1215,15 +1214,21 @@ static void *ds_unwind_reclaim(void *arg)
     return NULL;
 }
 
-static void *ds_unwind_send(void *arg)
+static bool ds_unwind_record(const stm_extent_record *e, void *arg)
+{
+    (void)e;
+    (void)arg;
+    return true;
+}
+
+static void *ds_unwind_walk_thread(void *arg)
 {
     ds_unwind_race *c = arg;
-    ds_unwind_sender = true;
-    while (!atomic_load(&c->stop)) {
-        stm_send_handle *h = NULL;
-        (void)stm_send_init(c->sync, (uint64_t)atomic_load(&c->target), 0, 0, &h);
-        if (h) stm_send_close(h);
-    }
+    ds_unwind_walker = true;
+    while (!atomic_load(&c->stop))
+        (void)stm_extent_iter_ds(stm_sync_extent_index(c->sync),
+                                 (uint64_t)atomic_load(&c->target),
+                                 ds_unwind_record, NULL);
     return NULL;
 }
 
@@ -1242,7 +1247,7 @@ STM_TEST(fs_a_failed_clone_unwinds_without_freeing_a_walked_engine)
     stm_btree_engine_set_lifecycle_hook_for_test(ds_unwind_life, &g_unwind);
     stm_extent_set_walk_hook_for_test(ds_unwind_walk, &g_unwind);
     pthread_t st, rt;
-    STM_ASSERT(pthread_create(&st, NULL, ds_unwind_send, &g_unwind) == 0);
+    STM_ASSERT(pthread_create(&st, NULL, ds_unwind_walk_thread, &g_unwind) == 0);
     STM_ASSERT(pthread_create(&rt, NULL, ds_unwind_reclaim, &g_unwind) == 0);
     static const uint8_t blob[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
     unsigned failed = 0;
@@ -1262,11 +1267,11 @@ STM_TEST(fs_a_failed_clone_unwinds_without_freeing_a_walked_engine)
     pthread_join(rt, NULL);
     stm_extent_set_walk_hook_for_test(NULL, NULL);
     stm_btree_engine_set_lifecycle_hook_for_test(NULL, NULL);
-    stm_test_info("clone unwinds beside a send: %u failed creates, %u walks parked, "
+    stm_test_info("clone unwinds beside a walk: %u failed creates, %u walks parked, "
                   "%u retired under a walk, %u freed under one", failed,
                   atomic_load(&g_unwind.walks), atomic_load(&g_unwind.retired_in_walk),
                   atomic_load(&g_unwind.freed_in_walk));
-    /* Every create failed after its mint, and the sender walked the
+    /* Every create failed after its mint, and the walker walked the
      * minted clones' engines ... */
     STM_ASSERT(failed > 0u);
     STM_ASSERT(atomic_load(&g_unwind.walks) > 0u);
@@ -1338,27 +1343,28 @@ STM_TEST(fs_destroy_drains_the_datasets_buffered_writes_first)
     ds_done();
 }
 
-/* A live send's collect walks the dataset's engine outside every fs lock,
- * inside an EBR pin: the destroy retires that engine without waiting for the
- * walk, and EBR frees it only once the walk has left. Just before its retire
- * the destroy waits (bounded) for a walk to park in the engine, and that walk
- * waits for the retire. */
+/* A walk of the live tree (stm_extent_iter_ds, as a tree-less snapshot's
+ * send walks) runs outside every fs lock, inside an EBR pin: the destroy
+ * retires that engine without waiting for the walk, and EBR frees it only
+ * once the walk has left. Just before its retire the destroy waits (bounded)
+ * for a walk to park in the engine, and that walk waits for the retire. */
 typedef struct {
     stm_sync               *sync;
     uint64_t                ds;
     const stm_btree_engine *watched;
     atomic_bool             stop, destroying, armed, parked;
     atomic_bool             retired, freed, freed_in_walk;
-    atomic_uint             retired_mid_walk, walks_in_destroy, sends;
-    atomic_int              last_send;
+    atomic_uint             retired_mid_walk, walks_in_destroy, walk_rounds;
+    atomic_int              last_walk;
+    atomic_uint             last_records;
 } ds_send_race;
 
-static _Thread_local bool ds_is_sender;
+static _Thread_local bool ds_is_walker;
 
 static stm_status ds_race_walk(uint64_t ds, const stm_btree_engine *eng, void *arg)
 {
     ds_send_race *c = arg;
-    if (!ds_is_sender || ds != c->ds || eng != c->watched) return STM_OK;
+    if (!ds_is_walker || ds != c->ds || eng != c->watched) return STM_OK;
     if (atomic_load(&c->destroying)) atomic_fetch_add(&c->walks_in_destroy, 1u);
     if (!atomic_load(&c->armed) || atomic_load(&c->retired)) return STM_OK;
     atomic_store(&c->parked, true);
@@ -1394,15 +1400,24 @@ static void ds_race_at_retire(void *arg)
         usleep(1000);
 }
 
-static void *ds_race_sender(void *arg)
+static bool ds_race_record(const stm_extent_record *e, void *arg)
+{
+    (void)e;
+    (*(unsigned *)arg)++;
+    return true;
+}
+
+static void *ds_race_walker(void *arg)
 {
     ds_send_race *c = arg;
-    ds_is_sender = true;
+    ds_is_walker = true;
     while (!atomic_load(&c->stop)) {
-        stm_send_handle *h = NULL;
-        atomic_store(&c->last_send, (int)stm_send_init(c->sync, c->ds, 0, 0, &h));
-        if (h) stm_send_close(h);
-        atomic_fetch_add(&c->sends, 1u);
+        unsigned records = 0;
+        atomic_store(&c->last_walk,
+                     (int)stm_extent_iter_ds(stm_sync_extent_index(c->sync), c->ds,
+                                             ds_race_record, &records));
+        atomic_store(&c->last_records, records);
+        atomic_fetch_add(&c->walk_rounds, 1u);
     }
     return NULL;
 }
@@ -1417,7 +1432,7 @@ static void *ds_race_reclaimer(void *arg)
     return NULL;
 }
 
-STM_TEST(fs_destroy_frees_no_engine_under_a_live_sends_walk)
+STM_TEST(fs_destroy_frees_no_engine_under_a_live_walk)
 {
     ds_pool p;
     stm_fs *fs = ds_build("dst_send_race", 0, &p);
@@ -1434,35 +1449,36 @@ STM_TEST(fs_destroy_frees_no_engine_under_a_live_sends_walk)
     stm_extent_set_walk_hook_for_test(ds_race_walk, &c);
     stm_fs_set_destroy_retire_hook_for_test(fs, ds_race_at_retire, &c);
     pthread_t st, rt;
-    STM_ASSERT(pthread_create(&st, NULL, ds_race_sender, &c) == 0);
+    STM_ASSERT(pthread_create(&st, NULL, ds_race_walker, &c) == 0);
     STM_ASSERT(pthread_create(&rt, NULL, ds_race_reclaimer, &c) == 0);
-    while (atomic_load(&c.sends) < 2u) usleep(1000);
+    while (atomic_load(&c.walk_rounds) < 2u) usleep(1000);
     atomic_store(&c.destroying, true);
     stm_fs_destroy_report rep;
     stm_status drc = stm_fs_destroy_dataset(fs, p.b, &rep);
     atomic_store(&c.destroying, false);
     stm_fs_set_destroy_retire_hook_for_test(fs, NULL, NULL);
-    unsigned after = atomic_load(&c.sends);
-    while (atomic_load(&c.sends) < after + 2u) usleep(1000);
+    unsigned after = atomic_load(&c.walk_rounds);
+    while (atomic_load(&c.walk_rounds) < after + 2u) usleep(1000);
     atomic_store(&c.stop, true);
     pthread_join(st, NULL);
     pthread_join(rt, NULL);
     stm_extent_set_walk_hook_for_test(NULL, NULL);
     stm_btree_engine_set_lifecycle_hook_for_test(NULL, NULL);
-    stm_test_info("destroy beside a send: %u walks during it, retired under "
+    stm_test_info("destroy beside a live walk: %u walks during it, retired under "
                   "a walk %u times, freed under one %d",
                   atomic_load(&c.walks_in_destroy), atomic_load(&c.retired_mid_walk),
                   (int)atomic_load(&c.freed_in_walk));
     STM_ASSERT_OK(drc);
-    /* The sender walked the engine while the destroy ran ... */
+    /* The walker walked the engine while the destroy ran ... */
     STM_ASSERT(atomic_load(&c.walks_in_destroy) > 0u);
     STM_ASSERT(atomic_load(&c.retired));
     /* ... retired the engine under one ... */
     STM_ASSERT(atomic_load(&c.retired_mid_walk) > 0u);
     /* ... and no walk had it freed under it. */
     STM_ASSERT(!atomic_load(&c.freed_in_walk));
-    /* A send after the destroy finds the dataset gone, not empty. */
-    STM_ASSERT_EQ(atomic_load(&c.last_send), (int)STM_ENOENT);
+    /* A walk after the destroy finds the dataset gone: no records. */
+    STM_ASSERT_OK(atomic_load(&c.last_walk));
+    STM_ASSERT_EQ(atomic_load(&c.last_records), 0u);
     STM_ASSERT_OK(stm_fs_unmount(fs));
     ds_done();
 }
@@ -1661,7 +1677,7 @@ static void ds_refail_case(const char *tag, int mode, stm_status *out_rc,
     c.ds = p.b;
     c.mode = mode;
     unsigned before = 0;
-    STM_ASSERT_OK(stm_extent_iter_ds(stm_sync_extent_index(s), p.b, NULL,
+    STM_ASSERT_OK(stm_extent_iter_ds(stm_sync_extent_index(s), p.b,
                                      ds_refail_count, &before));
     STM_ASSERT(before >= 3u);
     pthread_t dt;
@@ -1670,7 +1686,7 @@ static void ds_refail_case(const char *tag, int mode, stm_status *out_rc,
         started = pthread_create(&dt, NULL, ds_refail_destroyer, &c) == 0;
     stm_extent_set_walk_hook_for_test(ds_refail_walk, &c);
     unsigned recs = 0;
-    *out_rc = stm_extent_iter_ds(stm_sync_extent_index(s), p.b, NULL,
+    *out_rc = stm_extent_iter_ds(stm_sync_extent_index(s), p.b,
                                  ds_refail_count, &recs);
     stm_extent_set_walk_hook_for_test(NULL, NULL);
     if (started) pthread_join(dt, NULL);

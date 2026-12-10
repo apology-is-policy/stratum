@@ -411,19 +411,17 @@ order. Returning false from cb terminates iteration. cb runs with the
 index lock held; cb MUST NOT call back into `stm_extent_*` (deadlock
 — ERRORCHECK aborts).
 
-`iter_ds(idx, ds, out_txg, cb, ctx)` walks a whole dataset, in
-`(ino, off)` order. A live send calls it outside every fs lock
+`iter_ds(idx, ds, cb, ctx)` walks a whole dataset, in
+`(ino, off)` order. A tree-less snapshot's send calls it outside every fs lock
 (`29-concurrency.md`), so each attempt resolves the engine inside an
 EBR pin and reads it with the concurrent scan, under the index lock: a
 rollback's swap, a destroy or a create's unwind retires the engine
 without waiting for the walk, and the pin keeps it until the walk
 leaves. A walk that fails is walked once more before its error stands:
 on the tree that replaced its own, or finding the dataset gone, which
-answers no records, as for a dataset absent at the start. `out_txg`
-receives the index's current txg as the walk saw it, before the first
-callback; a live send caps its window there, so no record the walk
-saw falls outside it (OPEN-BUGS (dc): a cap read apart from the walk
-dropped an overwrite that landed between the two).
+answers no records, as for a dataset absent at the start. (Its
+`out_txg`, the txg a live send capped its window at, OPEN-BUGS (dc),
+went with live sends.)
 
 ## Spec cross-reference
 

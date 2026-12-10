@@ -1726,7 +1726,7 @@ static stm_status dataset_engine_open_locked(stm_dataset_index *idx,
  * re-opens from the durable triple. Serial ops and _concurrent writers
  * are excluded by the callers' fs-level EX envelope (rollback / destroy
  * / unmount all hold fs->global EX). The readers that run outside the
- * fs -- a live send's collect (stm_extent_iter_ds), the scrub's extent
+ * fs -- a tree-less snapshot's send (stm_extent_iter_ds), the scrub's extent
  * lookups (the paddr walk and the second look's concurrent lookup) and the
  * login promote's stm_extent_ds_has_cold -- each resolve their engine
  * inside an EBR pin and read it with the

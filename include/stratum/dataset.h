@@ -906,7 +906,7 @@ stm_status stm_dataset_index_close_engine(stm_dataset_index *idx,
  *     a caller-sequencing bug; a legitimate caller holds the fs-wide
  *     write lock with no commit in flight.
  *
- * Concurrency: takes idx's lock only. A live send's collect may be walking
+ * Concurrency: takes idx's lock only. A tree-less snapshot's send may be walking
  * the engine this retires, outside the fs, inside an EBR pin: the retire
  * defers the free past the pin and does not wait for the walk.
  */

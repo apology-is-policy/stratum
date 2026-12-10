@@ -182,8 +182,8 @@ another write has the block, the pin lands on that write's run and the
 stream's tag check refuses it instead.
 
 The hold keeps data blocks, not tree nodes (the bootstrap tier). A
-live send's collect, and a tree-less snapshot's send, walks the live
-engine, which loads nodes from disk as it goes, holding the extent
+tree-less snapshot's send walks the live engine for its window, which
+loads nodes from disk as it goes, holding the extent
 index's lock and an EBR pin throughout (`stm_extent_iter_ds`). The pin
 keeps the engine and every node it holds in memory, even after a
 rollback's swap, a destroy or a create's unwind retires it mid-walk:

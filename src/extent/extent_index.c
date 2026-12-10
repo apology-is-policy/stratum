@@ -76,7 +76,7 @@
  * rollback, a clone's root stamp and a create's unwind, which retire a
  * dataset's engine, hold fs->global EX. Four callers run outside
  * fs->global: the scrub's `stm_extent_lookup_by_paddr` and its second
- * look's `stm_extent_lookup_at_concurrent`, a live send's collect,
+ * look's `stm_extent_lookup_at_concurrent`, a tree-less snapshot's send,
  * `stm_extent_iter_ds`, and the login's promote asking
  * `stm_extent_ds_has_cold`. Each resolves its engine inside an EBR pin and
  * reads it with the _concurrent scan, so an engine retired under it
@@ -2963,7 +2963,7 @@ static void ex_iter_emit_sorted(ex_collect_ctx *c, stm_extent_iter_cb cb, void *
  * replaced under it is read whole. A second failure is a read or decode error
  * of the walk's own, and stands. A busy engine retries apart from that. */
 stm_status stm_extent_iter_ds(const stm_extent_index *idx,
-                                  uint64_t dataset_id, uint64_t *out_txg,
+                                  uint64_t dataset_id,
                                   stm_extent_iter_cb cb, void *ctx) {
     if (!idx || !cb) return STM_EINVAL;
     if (dataset_id == 0) return STM_EINVAL;
@@ -3028,9 +3028,6 @@ stm_status stm_extent_iter_ds(const stm_extent_index *idx,
         must_unlock(lock);
         return ss;
     }
-    /* No record of the walk is newer: a write stamps the txg current under
-     * this lock. */
-    if (out_txg) *out_txg = m->current_txg;
     ex_iter_emit_sorted(&c, cb, ctx);
     must_unlock(lock);
     return STM_OK;

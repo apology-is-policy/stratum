@@ -535,6 +535,11 @@ STM_TEST(corvus_install_evict_dek_roundtrip) {
                           &rgot));
         STM_ASSERT_EQ(rgot, sizeof buf);
         STM_ASSERT_MEM_EQ(rout, buf, sizeof buf);
+        uint64_t snap_ev = 0;
+        STM_ASSERT_OK(stm_snapshot_create(stm_sync_snapshot_index(s2), ds_ev, "ev",
+                                          de_ev.di_tree_root, de_ev.di_root_gen,
+                                          de_ev.di_root_csum,
+                                          stm_sync_current_gen(s2), &snap_ev));
         STM_ASSERT_OK(stm_sync_evict_dek(s2, ds_ev));
         rgot = 0;
         stm_status rrs = stm_sync_read_extent(s2, ds_ev, 1u, 0u,
@@ -545,7 +550,7 @@ STM_TEST(corvus_install_evict_dek_roundtrip) {
                            de_ev.di_root_csum, 1u, 0u, rout, sizeof rout,
                            &rgot), STM_ELOCKED);
         stm_send_handle *sh = NULL;
-        STM_ASSERT_ERR(stm_send_init(s2, ds_ev, 0u, 0u, &sh), STM_ELOCKED);
+        STM_ASSERT_ERR(stm_send_init(s2, ds_ev, 0u, snap_ev, &sh), STM_ELOCKED);
         STM_ASSERT(sh == NULL);
     }
 
@@ -2054,7 +2059,13 @@ static stm_status seal_send_recv(stm_fs *fs, uint64_t src, uint64_t dst,
     *failed_type = 0;
     stm_send_handle *sh = NULL;
     stm_recv_handle *rh = NULL;
-    stm_status rc = stm_send_init(sync, src, 0, 0, &sh);
+    static unsigned seq;
+    char name[24];
+    const int len = snprintf(name, sizeof name, "send-%u", ++seq);
+    uint64_t snap = 0;
+    stm_status rc = stm_fs_create_snapshot(fs, src, name, (size_t)len, &snap);
+    if (rc != STM_OK) return rc;
+    rc = stm_send_init(sync, src, 0, snap, &sh);
     if (rc != STM_OK) return rc;
     rc = stm_recv_init(sync, dst, &rh);
     if (rc != STM_OK) { stm_send_close(sh); return rc; }
@@ -2206,6 +2217,9 @@ STM_TEST(corvus_legacy_cold_file_of_a_locked_home_is_served_by_no_path) {
     STM_ASSERT_EQ(seal_extent_kind(sp.fs, sp.home.ds, sp.home.fresh),
                   STM_EXTENT_KIND_COLD);
     STM_ASSERT_OK(stm_fs_commit(sp.fs));
+    uint64_t snap[2] = {0, 0};
+    for (int i = 0; i < 2; i++)
+        STM_ASSERT_OK(stm_fs_create_snapshot(sp.fs, ts[i]->ds, "s", 1, &snap[i]));
     STM_ASSERT_OK(stm_fs_evict_dek(sp.fs, sp.home.ds));    /* logout */
 
     uint8_t want[4096], got[4096];
@@ -2224,7 +2238,7 @@ STM_TEST(corvus_legacy_cold_file_of_a_locked_home_is_served_by_no_path) {
             sync, t->ds, de.di_tree_root, de.di_root_gen, de.di_root_csum,
             t->big, 0, got, sizeof got, &n);
         stm_send_handle *sh = NULL;
-        stm_status r3 = stm_send_init(sync, t->ds, 0, 0, &sh);
+        stm_status r3 = stm_send_init(sync, t->ds, 0, snap[i], &sh);
         if (sh) stm_send_close(sh);
         if (locked) {
             STM_ASSERT_ERR(r1, STM_ELOCKED);
@@ -2739,35 +2753,30 @@ STM_TEST(corvus_login_moves_a_homes_legacy_cold_file_to_the_hot_tier) {
 
 /* A send opened before the logout stops at it: the home's next record
  * answers STM_ELOCKED, and every call after, and the handle's keys are wiped.
- * So does a stream of a pool-keyed clone of the home (a pool written before
- * such clones were refused may hold one; the seam makes it), whose shared
- * extents read under the home's key. The sibling's stream, opened alike, one
- * variable away, runs to its end with its keys. */
+ * The sibling's stream, opened alike, one variable away, runs to its end with
+ * its keys. */
 STM_TEST(corvus_send_opened_before_logout_stops_at_it) {
     seal_pool sp;
     if (!seal_pool_open(&sp, "sealsend")) return;
     stm_sync *sync = stm_fs_sync(sp.fs);
-    uint64_t snap = 0, clone = 0;
-    STM_ASSERT_OK(stm_fs_create_snapshot(sp.fs, sp.home.ds, "s", 1, &snap));
-    stm_fs_set_clone_of_sealed_for_test(sp.fs, true);
-    STM_ASSERT_OK(stm_fs_create_clone(sp.fs, 1, "c", snap, &clone));
-    stm_fs_set_clone_of_sealed_for_test(sp.fs, false);
-    STM_ASSERT_OK(stm_fs_commit(sp.fs));
-    uint64_t ds[3] = {sp.home.ds, clone, sp.sib.ds};
-    stm_send_handle *sh[3] = {NULL, NULL, NULL};
+    uint64_t ds[2] = {sp.home.ds, sp.sib.ds};
+    uint64_t snap[2] = {0, 0};
+    for (int i = 0; i < 2; i++)
+        STM_ASSERT_OK(stm_fs_create_snapshot(sp.fs, ds[i], "s", 1, &snap[i]));
+    stm_send_handle *sh[2] = {NULL, NULL};
     size_t cap = (size_t)1 << 16;
     uint8_t *buf = malloc(cap);
     STM_ASSERT(buf != NULL);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 2; i++) {
         size_t n = 0, need = 0;
-        STM_ASSERT_OK(stm_send_init(sync, ds[i], 0, 0, &sh[i]));
+        STM_ASSERT_OK(stm_send_init(sync, ds[i], 0, snap[i], &sh[i]));
         STM_ASSERT(!stm_send_keys_wiped_for_test(sh[i]));
         STM_ASSERT_OK(stm_send_next(sh[i], buf, cap, &n, &need));  /* HEADER */
         STM_ASSERT_OK(stm_send_next(sh[i], buf, cap, &n, &need));
     }
     STM_ASSERT_OK(stm_fs_evict_dek(sp.fs, sp.home.ds));            /* logout */
-    for (int i = 0; i < 3; i++) {
-        bool stops = (i < 2);
+    for (int i = 0; i < 2; i++) {
+        bool stops = (i == 0);
         size_t n = 0, need = 0;
         int records = 0;
         stm_status r;
@@ -2787,9 +2796,9 @@ STM_TEST(corvus_send_opened_before_logout_stops_at_it) {
     }
     /* A stopped stream stays stopped across the next login. */
     STM_ASSERT_OK(stm_fs_install_dek(sp.fs, sp.home.ds, &sp.cc));
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 2; i++) {
         size_t n = 0, need = 0;
-        if (i < 2)
+        if (i == 0)
             STM_ASSERT_ERR(stm_send_next(sh[i], buf, cap, &n, &need),
                            STM_ELOCKED);
         stm_send_close(sh[i]);
@@ -2965,7 +2974,9 @@ STM_TEST(corvus_send_stops_at_a_logout_a_login_followed) {
     STM_ASSERT(buf != NULL);
     for (int i = 0; i < 2; i++) {
         size_t n = 0, need = 0;
-        STM_ASSERT_OK(stm_send_init(sync, ds[i], 0, 0, &sh[i]));
+        uint64_t snap = 0;
+        STM_ASSERT_OK(stm_fs_create_snapshot(sp.fs, ds[i], "s", 1, &snap));
+        STM_ASSERT_OK(stm_send_init(sync, ds[i], 0, snap, &sh[i]));
         STM_ASSERT_OK(stm_send_next(sh[i], buf, cap, &n, &need));  /* HEADER */
     }
     STM_ASSERT_OK(stm_fs_evict_dek(sp.fs, sp.home.ds));            /* logout */
@@ -3012,7 +3023,9 @@ STM_TEST(corvus_send_of_a_cold_only_home_stops_at_logout) {
     STM_ASSERT_OK(stm_fs_commit(sp.fs));
     for (int i = 0; i < 2; i++) {
         size_t n = 0, need = 0;
-        STM_ASSERT_OK(stm_send_init(sync, ts[i]->ds, 0, 0, &sh[i]));
+        uint64_t snap = 0;
+        STM_ASSERT_OK(stm_fs_create_snapshot(sp.fs, ts[i]->ds, "s", 1, &snap));
+        STM_ASSERT_OK(stm_send_init(sync, ts[i]->ds, 0, snap, &sh[i]));
         STM_ASSERT_OK(stm_send_next(sh[i], buf, cap, &n, &need));  /* HEADER */
     }
     STM_ASSERT_OK(stm_fs_evict_dek(sp.fs, sp.home.ds));            /* logout */
@@ -3065,11 +3078,10 @@ STM_TEST(corvus_first_write_to_an_empty_older_inline_home_file_moves_it_out) {
 }
 
 /* An older pool's pool-keyed clone of a home (the seam makes one) shares the
- * home's cold records, which name the home as their origin (all its files
- * cold, so the clone's send captures no key of the home's): while the home
- * is locked, the clone's open stream stops, a new one is refused, and a read
- * of the shared file is refused; once logged in, all three serve. A clone of
- * the sibling, one variable away, serves throughout. */
+ * home's cold records, which name the home as their origin: while the home is
+ * locked, a read of the shared file is refused; once logged in, it serves. A
+ * clone of the sibling, one variable away, serves throughout. (A clone cannot
+ * be sent: a send names a snapshot, and a clone has none.) */
 STM_TEST(corvus_clone_of_a_home_serves_its_cold_records_only_while_logged_in) {
     seal_pool sp;
     if (!seal_pool_open(&sp, "sealclc")) return;
@@ -3089,32 +3101,11 @@ STM_TEST(corvus_clone_of_a_home_serves_its_cold_records_only_while_logged_in) {
     }
     stm_sync_set_cas_admits_sealed_for_test(sync, false);
     STM_ASSERT_OK(stm_fs_commit(sp.fs));
-    size_t cap = (size_t)1 << 16;
-    uint8_t *buf = malloc(cap);
-    STM_ASSERT(buf != NULL);
     uint8_t want[4096], got[4096];
     memset(want, 0x5a, sizeof want);
-    stm_send_handle *sh[2] = {NULL, NULL};
-    for (int i = 0; i < 2; i++) {
-        size_t n = 0, need = 0;
-        STM_ASSERT_OK(stm_send_init(sync, clone[i], 0, 0, &sh[i]));
-        STM_ASSERT_OK(stm_send_next(sh[i], buf, cap, &n, &need));  /* HEADER */
-    }
     STM_ASSERT_OK(stm_fs_evict_dek(sp.fs, sp.home.ds));            /* logout */
     for (int i = 0; i < 2; i++) {
         bool home = (i == 0);
-        size_t n = 0, need = 0;
-        int records = 0;
-        stm_status r;
-        while ((r = stm_send_next(sh[i], buf, cap, &n, &need)) == STM_OK)
-            records++;
-        STM_ASSERT_ERR(r, home ? STM_ELOCKED : STM_ENOENT);
-        STM_ASSERT(home ? records == 0 : records > 0);
-        stm_send_close(sh[i]);
-        stm_send_handle *h2 = NULL;
-        stm_status ri = stm_send_init(sync, clone[i], 0, 0, &h2);
-        STM_ASSERT_ERR(ri, home ? STM_ELOCKED : STM_OK);
-        if (h2) stm_send_close(h2);
         size_t g = 0;
         memset(got, 0, sizeof got);
         stm_status rr = stm_fs_read(sp.fs, clone[i], ts[i]->big, 0, got,
@@ -3136,11 +3127,7 @@ STM_TEST(corvus_clone_of_a_home_serves_its_cold_records_only_while_logged_in) {
                                   sizeof got, &g));
         STM_ASSERT_EQ(g, sizeof got);
         STM_ASSERT_MEM_EQ(got, want, sizeof got);
-        stm_send_handle *h2 = NULL;
-        STM_ASSERT_OK(stm_send_init(sync, clone[0], 0, 0, &h2));
-        stm_send_close(h2);
     }
-    free(buf);
     seal_pool_close(&sp);
 }
 
@@ -3151,6 +3138,7 @@ STM_TEST(corvus_clone_of_a_home_serves_its_cold_records_only_while_logged_in) {
 typedef struct {
     stm_sync        *sync;
     uint64_t         ds[2];
+    uint64_t         snap[2];     /* mode 0: the snapshot each send names */
     int              mode;        /* 0: stm_send_init; 1: the sealed answer */
     int              fired;
     pthread_t        th[2];
@@ -3175,7 +3163,7 @@ static void *seal_seam_thread(void *a_)
     seal_evict_seam *z = a->z;
     int i = a->i;
     if (z->mode == 0)
-        z->rc[i] = stm_send_init(z->sync, z->ds[i], 0, 0, &z->h[i]);
+        z->rc[i] = stm_send_init(z->sync, z->ds[i], 0, z->snap[i], &z->h[i]);
     else
         z->rc[i] = stm_sync_dataset_key_user_sealed(z->sync, z->ds[i],
                                                     &z->sealed[i]);
@@ -3232,6 +3220,8 @@ STM_TEST(corvus_send_init_inside_a_logout_is_refused) {
     z.sync = sync;
     z.ds[0] = sp.home.ds;
     z.ds[1] = sp.sib.ds;
+    for (int i = 0; i < 2; i++)
+        STM_ASSERT_OK(stm_fs_create_snapshot(sp.fs, z.ds[i], "s", 1, &z.snap[i]));
     seal_evict_seam_run(&sp, &z);
     STM_ASSERT_ERR(z.rc[0], STM_ELOCKED);
     STM_ASSERT(z.h[0] == NULL);
@@ -4104,9 +4094,11 @@ static void r3_relog_send(int stage)
     g_relog_stage = stage;
     g_relog_fired = 0;
     g_relog_out = g_relog_in = STM_EINVAL;
+    uint64_t snap = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(sp.fs, sp.home.ds, "s", 1, &snap));
     stm_send_set_init_hook_for_test(r3_relog_hook, NULL);
     stm_send_handle *h = NULL;
-    stm_status ir = stm_send_init(sync, sp.home.ds, 0, 0, &h);
+    stm_status ir = stm_send_init(sync, sp.home.ds, 0, snap, &h);
     stm_send_set_init_hook_for_test(NULL, NULL);
     STM_ASSERT_OK(ir);
     STM_ASSERT_EQ(g_relog_fired, 1);
@@ -4124,7 +4116,7 @@ static void r3_relog_send(int stage)
         stm_send_close(h);
     }
     /* The control: with no relogin the same home sends records. */
-    STM_ASSERT_OK(stm_send_init(sync, sp.home.ds, 0, 0, &h));
+    STM_ASSERT_OK(stm_send_init(sync, sp.home.ds, 0, snap, &h));
     if (h) {
         size_t cap = (size_t)1 << 16, n = 0, need = 0;
         uint8_t *buf = malloc(cap);
@@ -4484,7 +4476,9 @@ STM_TEST(corvus_a_send_at_logout_wipes_a_long_cold_records_bytes) {
         STM_ASSERT(a.len > STM_SEND_CHUNK_PLAIN_MAX);
 
         size_t n = 0, need = 0;
-        STM_ASSERT_OK(stm_send_init(sync, ds[i], 0, 0, &sh[i]));
+        uint64_t snap = 0;
+        STM_ASSERT_OK(stm_fs_create_snapshot(sp.fs, ds[i], "s", 1, &snap));
+        STM_ASSERT_OK(stm_send_init(sync, ds[i], 0, snap, &sh[i]));
         if (!sh[i]) continue;
         STM_ASSERT_OK(stm_send_next(sh[i], rec, cap, &n, &need));  /* HEADER */
         STM_ASSERT_OK(stm_send_next(sh[i], rec, cap, &n, &need));
@@ -4886,11 +4880,13 @@ static void x5r_case(int logout)
     g_x5r_logout = logout;
     g_x5r_fired = 0;
     g_x5r_out = STM_EINVAL;
+    uint64_t snap = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(sp.fs, sp.home.ds, "s", 1, &snap));
     struct stm_bdev *d = stm_fs_bdev_for_test(sp.fs);
     uint32_t fired0 = stm_bdev_inject_read_fired_count(d);
     stm_send_set_init_hook_for_test(x5r_hook, NULL);
     stm_send_handle *h = NULL;
-    stm_status ir = stm_send_init(sync, sp.home.ds, 0, 0, &h);
+    stm_status ir = stm_send_init(sync, sp.home.ds, 0, snap, &h);
     stm_send_set_init_hook_for_test(NULL, NULL);
     stm_bdev_inject_read_fail_after(d, 0);
     uint32_t fired = stm_bdev_inject_read_fired_count(d) - fired0;
