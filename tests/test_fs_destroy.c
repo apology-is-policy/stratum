@@ -1190,7 +1190,12 @@ static stm_status ds_unwind_walk(uint64_t ds, const stm_btree_engine *eng, void 
         usleep(1000);
     if (atomic_load(&c->retired) == (uintptr_t)eng) {
         atomic_fetch_add(&c->retired_in_walk, 1u);
-        usleep(3000);   /* the reclaimer's turns, with the walk still in */
+        /* The reclaimer's turns, with the walk still in. A pinned walk keeps
+         * the engine, so this runs out; an unpinned one would see it freed
+         * within a few of the reclaimer's advances. */
+        const unsigned freed0 = atomic_load(&c->freed_in_walk);
+        for (int i = 0; i < 200 && atomic_load(&c->freed_in_walk) == freed0; i++)
+            usleep(1000);
     }
     atomic_store(&c->parked_in, (uintptr_t)0);
     return STM_OK;
@@ -1372,7 +1377,11 @@ static stm_status ds_race_walk(uint64_t ds, const stm_btree_engine *eng, void *a
         usleep(1000);
     if (atomic_load(&c->retired)) {
         atomic_fetch_add(&c->retired_mid_walk, 1u);
-        usleep(5000);   /* the reclaimer's turns, with the walk still in */
+        /* The reclaimer's turns, with the walk still in. A pinned walk keeps
+         * the engine, so this runs out; an unpinned one would see it freed
+         * within a few of the reclaimer's advances. */
+        for (int i = 0; i < 200 && !atomic_load(&c->freed); i++)
+            usleep(1000);
     }
     if (atomic_load(&c->freed)) atomic_store(&c->freed_in_walk, true);
     atomic_store(&c->parked, false);
