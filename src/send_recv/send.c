@@ -277,6 +277,14 @@ unsigned stm_send_parent_wipes_for_test(void)
 }
 #endif
 
+/* Held, the snapshot cannot be deleted, so its release cannot find it gone
+ * or unheld. */
+static void send_long_release(stm_snapshot_index *si, uint64_t snap_id)
+{
+    stm_status rs = stm_snapshot_long_release(si, snap_id);
+    (void)rs;
+}
+
 static void send_handle_free(stm_send_handle *h)
 {
     if (!h) return;
@@ -624,27 +632,39 @@ stm_status stm_send_init(stm_sync *sync,
     stm_extent_index *eidx = stm_sync_extent_index(sync);
     if (!eidx) { rc = STM_EINVAL; goto fail; }
     /* A snapshot's stream comes from its own tree: a record overwritten since is in
-     * no live tree, and its blocks stay while the snapshot does. A zero root is an
-     * empty capture, where the window above leaves nothing of the live tree. */
+     * no live tree, and its blocks stay while the snapshot does. A snapshot with no
+     * tree (a zero root: an empty dataset's capture, or one made at the sync level
+     * without a tree) streams the live tree, cut to its window.
+     * A captured tree's walk takes no index lock: the long hold keeps the
+     * snapshot's delete, the only thing that frees the tree's nodes, out for the
+     * walk, so a failed walk is damage or a read error, never the snapshot gone. A
+     * tree-less snapshot's walk is a full send's, under the extent lock; the long
+     * hold is taken all the same, so a claim answers alike. A snapshot deleted since its
+     * lookup is not found; one a rollback has claimed is busy. Once the records are
+     * copied the snapshot may go: the send hold keeps their blocks, and a CAS entry
+     * or a key that goes with it before its lookup below answers the retryable
+     * STM_EBUSY. */
     SEND_INIT_HOOK(STM_SEND_INIT_HOOK_BEFORE_COLLECT);
     send_collect_ctx cc = { .h = h, .err = STM_OK };
-    stm_status is = (to_snap_id != 0 && to_entry.tree_root_paddr != 0)
-        ? stm_extent_iter_ds_at(eidx, dataset_id, to_entry.tree_root_paddr,
-                                to_entry.root_gen, to_entry.root_csum,
-                                send_collect_cb, &cc)
-        : stm_extent_iter_ds(eidx, dataset_id,
-                             to_snap_id == 0 ? &h->gen_max_incl : NULL,
-                             send_collect_cb, &cc);
+    stm_status is = STM_OK;
+    if (to_snap_id == 0) {
+        is = stm_extent_iter_ds(eidx, dataset_id, &h->gen_max_incl,
+                                send_collect_cb, &cc);
+    } else {
+        is = stm_snapshot_long_hold(snap_idx, to_snap_id);
+        if (is == STM_OK) {
+            is = to_entry.tree_root_paddr != 0
+                ? stm_extent_iter_ds_at(eidx, dataset_id,
+                                        to_entry.tree_root_paddr,
+                                        to_entry.root_gen, to_entry.root_csum,
+                                        send_collect_cb, &cc)
+                : stm_extent_iter_ds(eidx, dataset_id, NULL,
+                                     send_collect_cb, &cc);
+            send_long_release(snap_idx, to_snap_id);
+        }
+    }
     if (is != STM_OK || cc.err != STM_OK) {
         rc = is != STM_OK ? is : cc.err;
-        /* The hold keeps data blocks, not tree nodes: a snapshot deleted
-         * after its lookup, and two commits before the scan begins, can
-         * give its tree's nodes out again, and the scan then fails their
-         * check. That is the snapshot gone, not damage. */
-        stm_snapshot_entry again;
-        if (is != STM_OK && to_snap_id != 0 &&
-            stm_snapshot_lookup(snap_idx, to_snap_id, &again) == STM_ENOENT)
-            rc = STM_ENOENT;
         goto fail;
     }
     /* A walk that found no engine found the dataset gone, not empty. */

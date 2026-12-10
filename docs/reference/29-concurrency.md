@@ -342,8 +342,8 @@ policies, all sharing `STM_BTREE_ENGINE_EBUSY_RETRY_MAX` = 64
   (`stm_dataset_index_get_engine_pinned`). Its callback stops at the first
   match, and a stopped scan returns `STM_OK`, so a match never comes from
   an attempt that went again.
-- **`stm_extent_iter_ds`** (a live send's collect, and sync's whole-dataset
-  walks) runs concurrent + retry WITH a ctx reset, each attempt resolving
+- **`stm_extent_iter_ds`** (a live send's collect, a tree-less snapshot's
+  send inside that snapshot's long hold, and sync's whole-dataset walks) runs concurrent + retry WITH a ctx reset, each attempt resolving
   the engine inside its pin, under the extent index's lock (no extent
   writer runs beside it, so it sees each extent op whole). The send calls
   it outside every fs lock, so a rollback's swap, a destroy and a create's
@@ -368,6 +368,25 @@ policies, all sharing `STM_BTREE_ENGINE_EBUSY_RETRY_MAX` = 64
   user-sealed home, where the usual answer is "none": a walk of every
   extent record, under `s->lock` (every commit waits), the extent lock and
   one process-wide EBR pin (OPEN-BUGS (db)).
+- **Walks of a captured triple** -- `stm_extent_iter_ds_at` (a snapshot
+  send's collect), the extent index's `stm_extent_index_collect_engine_*_at`,
+  `_lookup_at_root`, `_lookup_or_next_at_root` and `_count_key_id_refs_at`,
+  and the dataset index's verify, collect paddrs, scan range and lookup --
+  open a throwaway engine of their own, from a copy of the dataset index's
+  storage + crypt context taken under its lock, and walk it holding no index
+  lock and no EBR pin: extent writers, engine resolves and commits go on
+  beside them. The caller keeps the tree's nodes from reuse. A snapshot send
+  holds the snapshot's long hold for its walk (`stm_snapshot_long_hold`, RAM
+  only), so its delete and a rollback that would delete it answer
+  `STM_EBUSY` meanwhile; the other callers hold `fs->global` (rollback,
+  clone and destroy EX; the `.snaps` views and file reads SH, a `.snaps`
+  extent read included), the sync's lock (the keyschema sweep, which holds
+  back every commit) or `fs->txn` RD (a file handle's incarnation check). A
+  send takes its long hold with no fs lock, so a rollback claims the newer
+  snapshots it will delete at its pre-validate (`stm_snapshot_claim`): no
+  hold lands on one between that check and the delete. One asked for
+  meanwhile answers `STM_EBUSY`, since the rollback may still refuse and
+  keep the snapshot; once the rollback has deleted it, `STM_ENOENT`.
 
 Serial scans (`stm_btree_engine_scan_range`) hold `serial_mu` for the whole
 walk — they cannot EBUSY, but they suppress the mini for the duration (the

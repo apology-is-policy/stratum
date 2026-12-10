@@ -251,6 +251,84 @@ STM_TEST(snap_hold_on_unknown_id_rejected) {
     stm_snapshot_index_close(idx);
 }
 
+/* A long hold refuses both deletes as a hold does, counts as holds do, and
+ * shows in the entry beside hold_count, which it leaves alone. */
+static stm_status snap_delete_past_rollback_simple(stm_snapshot_index *idx,
+                                                   uint64_t id) {
+    uint64_t *freed = NULL, *boot = NULL;
+    uint8_t  *cold = NULL;
+    size_t    n = 0, cold_n = 0, boot_n = 0;
+    stm_status rs = stm_snapshot_delete_past_rollback(idx, id, &freed, &n,
+                                                      &cold, &cold_n,
+                                                      &boot, &boot_n);
+    free(freed);
+    free(cold);
+    free(boot);
+    return rs;
+}
+
+STM_TEST(snap_long_hold_refuses_both_deletes) {
+    stm_snapshot_index *idx = NULL;
+    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
+    uint64_t s = 0;
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &s));
+    STM_ASSERT_OK(stm_snapshot_long_hold(idx, s));
+    STM_ASSERT_OK(stm_snapshot_long_hold(idx, s));
+    stm_snapshot_entry e;
+    STM_ASSERT_OK(stm_snapshot_lookup(idx, s, &e));
+    STM_ASSERT_EQ(e.long_holds, 2u);
+    STM_ASSERT_EQ(e.hold_count, 0u);
+    STM_ASSERT_ERR(snap_delete_simple(idx, s), STM_EBUSY);
+    STM_ASSERT_ERR(snap_delete_past_rollback_simple(idx, s), STM_EBUSY);
+    STM_ASSERT_OK(stm_snapshot_long_release(idx, s));
+    STM_ASSERT_ERR(snap_delete_simple(idx, s), STM_EBUSY);
+    STM_ASSERT_OK(stm_snapshot_long_release(idx, s));
+    STM_ASSERT_ERR(stm_snapshot_long_release(idx, s), STM_EINVAL);
+    STM_ASSERT_OK(snap_delete_simple(idx, s));
+    STM_ASSERT_ERR(stm_snapshot_long_hold(idx, s), STM_ENOENT);
+    STM_ASSERT_ERR(stm_snapshot_long_release(idx, s), STM_ENOENT);
+    STM_ASSERT_ERR(stm_snapshot_long_hold(idx, 9999u), STM_ENOENT);
+    stm_snapshot_index_close(idx);
+}
+
+/* A claim checks every id unheld and marks them all, or marks none; while
+ * marked a hold of either kind answers STM_EBUSY, and the delete of a
+ * rollback still goes through. */
+STM_TEST(snap_claim_is_all_or_none_and_turns_holds_away) {
+    stm_snapshot_index *idx = NULL;
+    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
+    uint64_t ids[2] = {0, 0};
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &ids[0]));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "b", 0, 0, NULL, 0, &ids[1]));
+
+    /* Either kind of hold on one refuses the claim, and leaves the other
+     * unmarked. */
+    STM_ASSERT_OK(stm_snapshot_hold(idx, ids[1]));
+    STM_ASSERT_ERR(stm_snapshot_claim(idx, ids, 2), STM_EBUSY);
+    STM_ASSERT_OK(stm_snapshot_long_hold(idx, ids[0]));
+    STM_ASSERT_OK(stm_snapshot_long_release(idx, ids[0]));
+    STM_ASSERT_OK(stm_snapshot_release(idx, ids[1]));
+    STM_ASSERT_OK(stm_snapshot_long_hold(idx, ids[1]));
+    STM_ASSERT_ERR(stm_snapshot_claim(idx, ids, 2), STM_EBUSY);
+    STM_ASSERT_OK(stm_snapshot_long_hold(idx, ids[0]));
+    STM_ASSERT_OK(stm_snapshot_long_release(idx, ids[0]));
+    STM_ASSERT_OK(stm_snapshot_long_release(idx, ids[1]));
+
+    STM_ASSERT_OK(stm_snapshot_claim(idx, ids, 2));
+    STM_ASSERT_ERR(stm_snapshot_long_hold(idx, ids[0]), STM_EBUSY);
+    STM_ASSERT_ERR(stm_snapshot_hold(idx, ids[1]), STM_EBUSY);
+    STM_ASSERT_ERR(stm_snapshot_claim(idx, ids, 1), STM_EBUSY);
+    STM_ASSERT_OK(snap_delete_past_rollback_simple(idx, ids[0]));
+    stm_snapshot_unclaim(idx, ids, 2);
+    STM_ASSERT_OK(stm_snapshot_long_hold(idx, ids[1]));
+    STM_ASSERT_OK(stm_snapshot_long_release(idx, ids[1]));
+    STM_ASSERT_OK(stm_snapshot_hold(idx, ids[1]));
+    STM_ASSERT_OK(stm_snapshot_release(idx, ids[1]));
+    STM_ASSERT_ERR(stm_snapshot_claim(idx, ids, 2), STM_ENOENT);
+    STM_ASSERT_OK(stm_snapshot_claim(idx, NULL, 0));
+    stm_snapshot_index_close(idx);
+}
+
 /* ------------------------------------------------------------------ */
 /* TLY-A5 — rollback-compromised marker.                               */
 /* ------------------------------------------------------------------ */
@@ -888,6 +966,60 @@ STM_TEST(snapshot_persist_commit_idempotent_on_clean) {
     STM_ASSERT(paddr3 != paddr1);
 
     stm_snapshot_index_close(idx);
+    stm_bootstrap_close(b);
+    stm_bdev_close(d);
+    unlink(spp_tmp_path);
+}
+
+/* A long hold never dirties the index and is never written: a commit after
+ * one alone writes nothing new, and an index loaded from a commit made with
+ * one held, beside a hold that persists, comes back without it. */
+STM_TEST(snapshot_persist_long_hold_is_never_written) {
+    spp_make_tmp("lh");
+    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
+    spp_open_fresh(&d, &b);
+
+    stm_snapshot_index *idx = NULL;
+    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
+    STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY,
+                                                      SPP_POOL_UUID,
+                                                      SPP_DEVICE_UUID));
+    uint64_t a = 0;
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "snap1", 0x1000, 0, NULL, 0, &a));
+    uint64_t paddr1 = 0; uint8_t cs1[32];
+    STM_ASSERT_OK(stm_snapshot_index_commit(idx, 1u, &paddr1, cs1));
+
+    STM_ASSERT_OK(stm_snapshot_long_hold(idx, a));
+    uint64_t paddr2 = 0; uint8_t cs2[32];
+    STM_ASSERT_OK(stm_snapshot_index_commit(idx, 2u, &paddr2, cs2));
+    STM_ASSERT_EQ(paddr2, paddr1);
+    STM_ASSERT_EQ(memcmp(cs2, cs1, 32), 0);
+
+    /* The control, one variable away: a hold dirties, and is written. */
+    STM_ASSERT_OK(stm_snapshot_hold(idx, a));
+    uint64_t paddr3 = 0; uint8_t cs3[32];
+    STM_ASSERT_OK(stm_snapshot_index_commit(idx, 3u, &paddr3, cs3));
+    STM_ASSERT(paddr3 != paddr1);
+    stm_snapshot_index_close(idx);
+    stm_bootstrap_close(b);
+    stm_bdev_close(d);
+
+    spp_reopen(&d, &b);
+    stm_snapshot_index *idx2 = NULL;
+    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx2));
+    STM_ASSERT_OK(stm_snapshot_index_set_storage(idx2, d, b));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, SPP_KEY,
+                                                       SPP_POOL_UUID,
+                                                       SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_load_at(idx2, paddr3, 3u, cs3));
+    stm_snapshot_entry e;
+    STM_ASSERT_OK(stm_snapshot_lookup(idx2, a, &e));
+    STM_ASSERT_EQ(e.hold_count, 1u);
+    STM_ASSERT_EQ(e.long_holds, 0u);
+    STM_ASSERT_OK(stm_snapshot_release(idx2, a));
+    STM_ASSERT_OK(snap_delete_simple(idx2, a));
+    stm_snapshot_index_close(idx2);
     stm_bootstrap_close(b);
     stm_bdev_close(d);
     unlink(spp_tmp_path);

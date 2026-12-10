@@ -1221,7 +1221,9 @@ stm_status stm_extent_ds_has_cold(const stm_extent_index *idx,
 /*
  * stm_extent_iter_ds over a captured tree: what a snapshot's view holds,
  * however the live tree has moved on since. The triple is opened on a
- * throwaway engine.
+ * throwaway engine, and no index lock is held across the walk or the
+ * callbacks: the caller keeps the snapshot from its delete for the call
+ * (stm_snapshot_long_hold), as its delete is what frees the tree's nodes.
  */
 STM_MUST_USE
 stm_status stm_extent_iter_ds_at(stm_extent_index *idx, uint64_t dataset_id,
@@ -1389,7 +1391,9 @@ typedef int (*stm_extent_paddr_cb)(uint64_t paddr, void *ctx);
  * failure, STM_ENOMEM / device errors otherwise. A nonzero `cb`
  * return stops the walk early and is NOT itself an error (STM_OK).
  *
- * Concurrency: takes the extent index's internal lock for the call.
+ * Concurrency: takes the extent index's lock only to read its dataset index,
+ * and walks unlocked. The caller keeps the triple's nodes from reuse for the
+ * walk, as for stm_dataset_index_scan_engine_range_at.
  */
 STM_MUST_USE
 stm_status stm_extent_index_collect_engine_data_paddrs_at(
@@ -1456,7 +1460,9 @@ typedef int (*stm_extent_cold_record_cb)(const stm_extent_cold_ref *rec,
  * failure, STM_ENOMEM / device errors otherwise. A nonzero `cb`
  * return stops the walk early and is NOT itself an error (STM_OK).
  *
- * Concurrency: takes the extent index's internal lock for the call.
+ * Concurrency: takes the extent index's lock only to read its dataset index,
+ * and walks unlocked. The caller keeps the triple's nodes from reuse for the
+ * walk, as for stm_dataset_index_scan_engine_range_at.
  */
 STM_MUST_USE
 stm_status stm_extent_index_collect_engine_cold_records_at(
@@ -1488,7 +1494,9 @@ typedef int (*stm_extent_record_cb)(const stm_extent_record *rec, void *ctx);
  * nonzero `cb` return stops the walk (STM_OK). An all-zero triple is the
  * empty dataset (STM_OK, `cb` never invoked).
  *
- * Concurrency: takes the extent index's internal lock for the call.
+ * Concurrency: takes the extent index's lock only to read its dataset index,
+ * and walks unlocked. The caller keeps the triple's nodes from reuse for the
+ * walk, as for stm_dataset_index_scan_engine_range_at.
  */
 STM_MUST_USE
 stm_status stm_extent_index_collect_engine_records_salvage_at(
@@ -1525,7 +1533,9 @@ stm_status stm_extent_index_collect_engine_records_salvage_at(
  * on a Merkle / AEAD / value-decode failure, STM_ENOMEM / device
  * errors otherwise.
  *
- * Concurrency: takes the extent index's internal lock for the call.
+ * Concurrency: takes the extent index's lock only to read its dataset index,
+ * and walks unlocked. The caller keeps the triple's nodes from reuse for the
+ * walk, as for stm_dataset_index_scan_engine_range_at.
  */
 STM_MUST_USE
 stm_status stm_extent_index_lookup_at_root(stm_extent_index *idx,
@@ -1578,7 +1588,9 @@ stm_status stm_extent_index_lookup_or_next_at_root(stm_extent_index *idx,
  * dataset index unattached, STM_ECORRUPT / STM_EBADTAG on a Merkle /
  * AEAD / value-decode failure, STM_ENOMEM / device errors otherwise.
  *
- * Concurrency: takes the extent index's internal lock for the call.
+ * Concurrency: takes the extent index's lock only to read its dataset index,
+ * and walks unlocked. The caller keeps the triple's nodes from reuse for the
+ * walk, as for stm_dataset_index_scan_engine_range_at.
  */
 STM_MUST_USE
 stm_status stm_extent_index_count_key_id_refs_at(stm_extent_index *idx,

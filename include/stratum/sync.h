@@ -2017,9 +2017,10 @@ stm_status stm_sync_read_extent_ex(stm_sync *s, uint64_t dataset_id,
  * otherwise.
  *
  * Thread safety: as the live read (RC-2), it holds no sync lock on its
- * common path (the frozen-tree lookup takes the extent index's own lock);
- * with no EBR handle or no extent index it reads under sync's internal
- * mutex.
+ * common path, and the frozen-tree lookup holds no lock across its walk:
+ * the caller keeps the snapshot from its delete for the call (fs_read
+ * holds fs->global SH). With no EBR handle or no extent index it reads
+ * under sync's internal mutex.
  */
 STM_MUST_USE
 stm_status stm_sync_read_extent_at_snap(stm_sync *s, uint64_t dataset_id,

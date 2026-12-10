@@ -83,7 +83,8 @@
  * stays alive until it leaves (stm_btree_engine_retire defers the free
  * past the pin), and none of them makes the retire wait. A snapshot
  * send's `stm_extent_iter_ds_at` reads the captured tree through a
- * throwaway engine of its own, which nothing else can retire. Every
+ * throwaway engine of its own, which nothing else can retire, under the
+ * send's long hold on the snapshot and no index lock. Every
  * _concurrent engine call here, writers' too, resolves the engine inside
  * the pin that covers it, so a caller outside fs->global that writes (a
  * receive into a dataset the fs is destroying, against its contract)
@@ -190,6 +191,16 @@ struct stm_extent_index {
 
 static inline pthread_mutex_t *ex_lock(const stm_extent_index *idx) {
     return (pthread_mutex_t *)&idx->lock;
+}
+
+/* The dataset index is attached once, before any walk; a captured-tree walk
+ * reads it under the lock and walks with none. */
+static stm_dataset_index *ex_ds_idx(const stm_extent_index *idx) {
+    pthread_mutex_t *lock = ex_lock(idx);
+    must_lock(lock);
+    stm_dataset_index *d = idx->ds_idx;
+    must_unlock(lock);
+    return d;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3110,6 +3121,10 @@ stm_status stm_extent_ds_has_cold(const stm_extent_index *idx,
     return STM_OK;
 }
 
+/* A captured tree changes only when its snapshot is deleted, which the
+ * caller keeps out for the walk (a send's long hold), so the walk takes
+ * neither this index's lock nor the dataset index's: extent writers, engine
+ * resolves and commits go on beside it. */
 stm_status stm_extent_iter_ds_at(stm_extent_index *idx, uint64_t dataset_id,
                                  uint64_t root_paddr, uint64_t root_gen,
                                  const uint8_t root_csum[32],
@@ -3117,36 +3132,27 @@ stm_status stm_extent_iter_ds_at(stm_extent_index *idx, uint64_t dataset_id,
     if (!idx || !cb) return STM_EINVAL;
     if (dataset_id == 0) return STM_EINVAL;
 
-    pthread_mutex_t *lock = ex_lock(idx);
-    must_lock(lock);
-    if (idx->ds_idx == NULL) {
-        must_unlock(lock);
-        return STM_EINVAL;
-    }
+    stm_dataset_index *ds_idx = ex_ds_idx(idx);
+    if (ds_idx == NULL) return STM_EINVAL;
 
     uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
     stm_status k1 = ex_encode_key(0u,         0u,         lo);
     stm_status k2 = ex_encode_key(UINT64_MAX, UINT64_MAX, hi);
-    if (k1 != STM_OK || k2 != STM_OK) {
-        must_unlock(lock);
-        return k1 != STM_OK ? k1 : k2;
-    }
+    if (k1 != STM_OK || k2 != STM_OK) return k1 != STM_OK ? k1 : k2;
 
     ex_collect_ctx c;
     memset(&c, 0, sizeof c);
     c.ds = dataset_id;
     stm_status ss = stm_dataset_index_scan_engine_range_at(
-            idx->ds_idx, dataset_id, root_paddr, root_gen, root_csum,
+            ds_idx, dataset_id, root_paddr, root_gen, root_csum,
             lo, EX_KEY_LEN, hi, EX_KEY_LEN, ex_collect_cb, &c);
     if (ss != STM_OK || c.err != STM_OK) {
         free(c.records);
         free(c.offs);
-        must_unlock(lock);
         return ss != STM_OK ? ss : c.err;
     }
 
     ex_iter_emit_sorted(&c, cb, ctx);
-    must_unlock(lock);
     return STM_OK;
 }
 
@@ -3770,33 +3776,24 @@ stm_status stm_extent_index_collect_engine_data_paddrs_at(
     if (!idx || !cb) return STM_EINVAL;
     if (dataset_id == 0) return STM_EINVAL;
 
-    pthread_mutex_t *lock = ex_lock(idx);
-    must_lock(lock);
-    if (idx->ds_idx == NULL) {
-        must_unlock(lock);
-        return STM_EINVAL;
-    }
+    stm_dataset_index *ds_idx = ex_ds_idx(idx);
+    if (ds_idx == NULL) return STM_EINVAL;
 
     /* EXTENT subspace bounds: [tag||0||0 .. tag||MAX||MAX] — the same
      * inclusive prefix range ex_global_walk_locked scans. */
     uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
     stm_status k1 = ex_encode_key(0u,         0u,         lo);
     stm_status k2 = ex_encode_key(UINT64_MAX, UINT64_MAX, hi);
-    if (k1 != STM_OK || k2 != STM_OK) {
-        must_unlock(lock);
-        return k1 != STM_OK ? k1 : k2;
-    }
+    if (k1 != STM_OK || k2 != STM_OK) return k1 != STM_OK ? k1 : k2;
 
     ex_collect_data_ctx gc = { .user_cb = cb, .user_ctx = cb_ctx,
                                  .ds = dataset_id, .err = STM_OK };
     /* Delegate the throwaway-engine open + bounded scan to the dataset
-     * index. Lock order: extent idx->lock (held) -> dataset idx->lock
-     * (taken inside) — the same order ex_global_walk_locked uses. */
+     * index; no lock is held across it (the caller keeps the tree). */
     stm_status rc = stm_dataset_index_scan_engine_range_at(
-            idx->ds_idx, dataset_id, root_paddr, root_gen, root_csum,
+            ds_idx, dataset_id, root_paddr, root_gen, root_csum,
             lo, EX_KEY_LEN, hi, EX_KEY_LEN,
             ex_collect_data_adapter, &gc);
-    must_unlock(lock);
     if (rc != STM_OK) return rc;
     return gc.err;   /* a per-value decode failure inside the adapter */
 }
@@ -3856,33 +3853,24 @@ stm_status stm_extent_index_collect_engine_cold_records_at(
     if (!idx || !cb) return STM_EINVAL;
     if (dataset_id == 0) return STM_EINVAL;
 
-    pthread_mutex_t *lock = ex_lock(idx);
-    must_lock(lock);
-    if (idx->ds_idx == NULL) {
-        must_unlock(lock);
-        return STM_EINVAL;
-    }
+    stm_dataset_index *ds_idx = ex_ds_idx(idx);
+    if (ds_idx == NULL) return STM_EINVAL;
 
     /* EXTENT subspace bounds: [tag||0||0 .. tag||MAX||MAX] — the same
      * inclusive prefix range ex_global_walk_locked scans. */
     uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
     stm_status k1 = ex_encode_key(0u,         0u,         lo);
     stm_status k2 = ex_encode_key(UINT64_MAX, UINT64_MAX, hi);
-    if (k1 != STM_OK || k2 != STM_OK) {
-        must_unlock(lock);
-        return k1 != STM_OK ? k1 : k2;
-    }
+    if (k1 != STM_OK || k2 != STM_OK) return k1 != STM_OK ? k1 : k2;
 
     ex_collect_cold_ctx gc = { .user_cb = cb, .user_ctx = cb_ctx,
                                  .ds = dataset_id, .err = STM_OK };
     /* Delegate the throwaway-engine open + bounded scan to the dataset
-     * index. Lock order: extent idx->lock (held) -> dataset idx->lock
-     * (taken inside) — the same order ex_global_walk_locked uses. */
+     * index; no lock is held across it (the caller keeps the tree). */
     stm_status rc = stm_dataset_index_scan_engine_range_at(
-            idx->ds_idx, dataset_id, root_paddr, root_gen, root_csum,
+            ds_idx, dataset_id, root_paddr, root_gen, root_csum,
             lo, EX_KEY_LEN, hi, EX_KEY_LEN,
             ex_collect_cold_adapter, &gc);
-    must_unlock(lock);
     if (rc != STM_OK) return rc;
     return gc.err;   /* a per-value decode failure inside the adapter */
 }
@@ -3927,26 +3915,18 @@ stm_status stm_extent_index_collect_engine_records_salvage_at(
     if (!idx || !cb || !out) return STM_EINVAL;
     memset(out, 0, sizeof *out);
     if (dataset_id == 0) return STM_EINVAL;
-    pthread_mutex_t *lock = ex_lock(idx);
-    must_lock(lock);
-    if (idx->ds_idx == NULL) {
-        must_unlock(lock);
-        return STM_EINVAL;
-    }
+    stm_dataset_index *ds_idx = ex_ds_idx(idx);
+    if (ds_idx == NULL) return STM_EINVAL;
     uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
     stm_status k1 = ex_encode_key(0u,         0u,         lo);
     stm_status k2 = ex_encode_key(UINT64_MAX, UINT64_MAX, hi);
-    if (k1 != STM_OK || k2 != STM_OK) {
-        must_unlock(lock);
-        return k1 != STM_OK ? k1 : k2;
-    }
+    if (k1 != STM_OK || k2 != STM_OK) return k1 != STM_OK ? k1 : k2;
     ex_salvage_ctx gc = { .user_cb = cb, .user_ctx = cb_ctx,
                           .ds = dataset_id, .stats = out };
     stm_status rc = stm_dataset_index_scan_engine_range_salvage_at(
-            idx->ds_idx, dataset_id, root_paddr, root_gen, root_csum,
+            ds_idx, dataset_id, root_paddr, root_gen, root_csum,
             lo, EX_KEY_LEN, hi, EX_KEY_LEN,
             ex_salvage_adapter, ex_salvage_unreadable, &gc);
-    must_unlock(lock);
     return rc;
 }
 
@@ -3976,6 +3956,12 @@ static int ex_lookup_at_adapter(const void *k, size_t klen,
                                   const void *v, size_t vlen,
                                   void *ctx_) {
     ex_lookup_at_ctx *gc = ctx_;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (walk_hook) {
+        stm_status hs = walk_hook(gc->ds, NULL, walk_hook_arg);
+        if (hs != STM_OK) { gc->err = hs; return 1; }
+    }
+#endif
     uint64_t ino = 0, off = 0;
     stm_status ks = ex_decode_key(k, klen, &ino, &off);
     if (ks != STM_OK) { gc->err = ks; return 1; }
@@ -4013,12 +3999,8 @@ static stm_status ex_lookup_at_root_impl(stm_extent_index *idx,
     if (!idx || !out_extent || !root_csum) return STM_EINVAL;
     if (dataset_id == 0 || ino == 0) return STM_EINVAL;
 
-    pthread_mutex_t *lock = ex_lock(idx);
-    must_lock(lock);
-    if (idx->ds_idx == NULL) {
-        must_unlock(lock);
-        return STM_EINVAL;
-    }
+    stm_dataset_index *ds_idx = ex_ds_idx(idx);
+    if (ds_idx == NULL) return STM_EINVAL;
 
     /* Bound the scan to the per-ino EXTENT subspace. The key encoding
      * is `kind_tag || ino_le || off_le` — lex compare of the off_le
@@ -4033,10 +4015,7 @@ static stm_status ex_lookup_at_root_impl(stm_extent_index *idx,
     uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
     stm_status k1 = ex_encode_key(ino, 0u,         lo);
     stm_status k2 = ex_encode_key(ino, UINT64_MAX, hi);
-    if (k1 != STM_OK || k2 != STM_OK) {
-        must_unlock(lock);
-        return k1 != STM_OK ? k1 : k2;
-    }
+    if (k1 != STM_OK || k2 != STM_OK) return k1 != STM_OK ? k1 : k2;
 
     ex_lookup_at_ctx gc = {
         .probe_off = off,
@@ -4047,17 +4026,15 @@ static stm_status ex_lookup_at_root_impl(stm_extent_index *idx,
         .next      = UINT64_MAX,
     };
     /* Delegate the throwaway-engine open + bounded scan to the dataset
-     * index. Lock order: extent idx->lock (held) -> dataset idx->lock
-     * (taken inside) — matches the _collect_*_at siblings.
+     * index; no lock is held across it (the caller keeps the tree).
      *
      * An all-zero triple lands in the "empty dataset" path inside the
      * dataset-index helper: the scan returns STM_OK with no callback
      * invocations → gc.found stays false → STM_ENOENT below. */
     stm_status rc = stm_dataset_index_scan_engine_range_at(
-            idx->ds_idx, dataset_id, root_paddr, root_gen, root_csum,
+            ds_idx, dataset_id, root_paddr, root_gen, root_csum,
             lo, EX_KEY_LEN, hi, EX_KEY_LEN,
             ex_lookup_at_adapter, &gc);
-    must_unlock(lock);
     if (rc != STM_OK) return rc;
     if (gc.err != STM_OK) return gc.err;
     if (!gc.found) {
@@ -4136,22 +4113,15 @@ stm_status stm_extent_index_count_key_id_refs_at(stm_extent_index *idx,
     if (dataset_id == 0) return STM_EINVAL;
     *out_count = 0;
 
-    pthread_mutex_t *lock = ex_lock(idx);
-    must_lock(lock);
-    if (idx->ds_idx == NULL) {
-        must_unlock(lock);
-        return STM_EINVAL;
-    }
+    stm_dataset_index *ds_idx = ex_ds_idx(idx);
+    if (ds_idx == NULL) return STM_EINVAL;
 
     /* Whole-EXTENT-subspace bound — same shape as
      * `_collect_engine_data_paddrs_at`. */
     uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
     stm_status k1 = ex_encode_key(0u,         0u,         lo);
     stm_status k2 = ex_encode_key(UINT64_MAX, UINT64_MAX, hi);
-    if (k1 != STM_OK || k2 != STM_OK) {
-        must_unlock(lock);
-        return k1 != STM_OK ? k1 : k2;
-    }
+    if (k1 != STM_OK || k2 != STM_OK) return k1 != STM_OK ? k1 : k2;
 
     ex_key_id_refs_ctx gc = {
         .want_key_id = want_key_id,
@@ -4163,10 +4133,9 @@ stm_status stm_extent_index_count_key_id_refs_at(stm_extent_index *idx,
      * dataset-index helper; the scan returns STM_OK with no callback
      * invocations → gc.count stays 0. */
     stm_status rc = stm_dataset_index_scan_engine_range_at(
-            idx->ds_idx, dataset_id, root_paddr, root_gen, root_csum,
+            ds_idx, dataset_id, root_paddr, root_gen, root_csum,
             lo, EX_KEY_LEN, hi, EX_KEY_LEN,
             ex_key_id_refs_adapter, &gc);
-    must_unlock(lock);
     if (rc != STM_OK) return rc;
     if (gc.err != STM_OK) return gc.err;
     *out_count = gc.count;

@@ -1895,6 +1895,36 @@ stm_status stm_dataset_index_set_engine_root(stm_dataset_index *idx,
     return STM_OK;
 }
 
+/* A throwaway engine at a captured triple reads only nodes its caller keeps
+ * from reuse: a snapshot's long hold, or fs->global, s->lock or fs->txn held
+ * across the walk, which keep out the delete or the commits that would free or
+ * give them out again. So it opens from a copy of the index's context and runs
+ * with the index unlocked, and an engine resolve on any dataset does not wait
+ * for its walk. The crypt context is set once, when the sync opens, and its key
+ * is borrowed for the sync's life, as every engine's is. */
+static stm_status ds_throwaway_ctx(stm_dataset_index *idx, uint64_t dataset_id,
+                                   stm_engine_store_ctx *vctx,
+                                   stm_btree_crypt_ctx *cctx)
+{
+    must_lock(&idx->lock);
+    /* Storage + crypt must be bound -- same precondition as
+     * dataset_engine_open_locked. */
+    if (idx->engine_store_ctx.boot == NULL ||
+        idx->engine_store_ctx.bdev == NULL ||
+        idx->engine_crypt_ctx.metadata_key == NULL) {
+        must_unlock(&idx->lock);
+        return STM_EINVAL;
+    }
+    *vctx = idx->engine_store_ctx;
+    *cctx = idx->engine_crypt_ctx;
+    must_unlock(&idx->lock);
+    /* dataset_id is the AEAD tree_id; snap_idx NULL because a read-only
+     * engine never frees a node, so vt->free is never reached. */
+    vctx->dataset_id = dataset_id;
+    vctx->snap_idx   = NULL;
+    return STM_OK;
+}
+
 /* 9.7-impl-4 (rollback, R160 P1-1): verify the on-disk tree at an
  * arbitrary triple via a throwaway read-only engine — no dataset slot
  * touched. See the header docstring for the rollback rationale. */
@@ -1908,39 +1938,21 @@ stm_status stm_dataset_index_verify_engine_at(stm_dataset_index *idx,
     if (!idx) return STM_EINVAL;
     if (dataset_id == 0) return STM_EINVAL;
 
-    must_lock(&idx->lock);
-    /* Storage + crypt must be bound — same precondition as
-     * dataset_engine_open_locked. */
-    if (idx->engine_store_ctx.boot == NULL ||
-        idx->engine_store_ctx.bdev == NULL ||
-        idx->engine_crypt_ctx.metadata_key == NULL) {
-        must_unlock(&idx->lock);
-        return STM_EINVAL;
-    }
-    /* Throwaway read-only engine. The vt_ctx is a stack-local copy of
-     * the index's store-ctx template (boot + bdev), with dataset_id set
-     * for the AEAD tree_id and snap_idx NULL — verify never frees a
-     * node, so vt->free is never reached. The local outlives the
-     * open→verify→destroy sequence below. */
-    stm_engine_store_ctx vctx = idx->engine_store_ctx;
-    vctx.dataset_id = dataset_id;
-    vctx.snap_idx   = NULL;
+    /* The copies outlive the open->verify->destroy sequence below. */
+    stm_engine_store_ctx vctx;
+    stm_btree_crypt_ctx  cctx;
+    stm_status rc = ds_throwaway_ctx(idx, dataset_id, &vctx, &cctx);
+    if (rc != STM_OK) return rc;
 
     stm_btree_engine *eng = NULL;
-    stm_status rc;
     if (dataset_triple_is_empty(root_paddr, root_gen)) {
         /* The "empty dataset" sentinel: no on-disk tree, so it verifies
          * trivially; its debt is a fresh engine's, as the dataset opens. */
-        if (!out_debt) {
-            must_unlock(&idx->lock);
-            return STM_OK;
-        }
-        rc = stm_btree_engine_create(&STM_ENGINE_STORE_VT, &vctx,
-                                       &idx->engine_crypt_ctx,
+        if (!out_debt) return STM_OK;
+        rc = stm_btree_engine_create(&STM_ENGINE_STORE_VT, &vctx, &cctx,
                                        /*tree_id=*/dataset_id, &eng);
     } else {
-        rc = stm_btree_engine_open(&STM_ENGINE_STORE_VT, &vctx,
-                                     &idx->engine_crypt_ctx,
+        rc = stm_btree_engine_open(&STM_ENGINE_STORE_VT, &vctx, &cctx,
                                      /*tree_id=*/dataset_id,
                                      root_paddr, root_gen, root_csum, &eng);
         if (rc == STM_OK) rc = stm_btree_engine_verify(eng);
@@ -1948,8 +1960,6 @@ stm_status stm_dataset_index_verify_engine_at(stm_dataset_index *idx,
     if (rc == STM_OK && out_debt) rc = stm_btree_engine_debt_get(eng, out_debt);
     if (rc != STM_OK && out_debt) memset(out_debt, 0, sizeof *out_debt);
     if (eng) stm_btree_engine_destroy(eng);
-
-    must_unlock(&idx->lock);
     return rc;
 }
 
@@ -1965,42 +1975,24 @@ static stm_status ds_collect_engine_paddrs_at(
     if (!idx || !cb) return STM_EINVAL;
     if (dataset_id == 0) return STM_EINVAL;
 
-    must_lock(&idx->lock);
-    /* Storage + crypt must be bound — same precondition as
-     * dataset_engine_open_locked / verify_engine_at. */
-    if (idx->engine_store_ctx.boot == NULL ||
-        idx->engine_store_ctx.bdev == NULL ||
-        idx->engine_crypt_ctx.metadata_key == NULL) {
-        must_unlock(&idx->lock);
-        return STM_EINVAL;
-    }
+    /* The copies outlive the open->walk->destroy sequence below. */
+    stm_engine_store_ctx vctx;
+    stm_btree_crypt_ctx  cctx;
+    stm_status rc = ds_throwaway_ctx(idx, dataset_id, &vctx, &cctx);
+    if (rc != STM_OK) return rc;
     /* An all-zero triple is the "empty dataset" sentinel — there is no
      * on-disk tree, so there is nothing to enumerate. */
-    if (dataset_triple_is_empty(root_paddr, root_gen)) {
-        must_unlock(&idx->lock);
-        return STM_OK;
-    }
-
-    /* Throwaway read-only engine — stack-local store-ctx copy, snap_idx
-     * NULL (the walk never frees a node, so vt->free is never reached).
-     * The local outlives the open->walk->destroy sequence below. */
-    stm_engine_store_ctx vctx = idx->engine_store_ctx;
-    vctx.dataset_id = dataset_id;
-    vctx.snap_idx   = NULL;
+    if (dataset_triple_is_empty(root_paddr, root_gen)) return STM_OK;
 
     stm_btree_engine *eng = NULL;
-    stm_status rc = stm_btree_engine_open(&STM_ENGINE_STORE_VT, &vctx,
-                                             &idx->engine_crypt_ctx,
-                                             /*tree_id=*/dataset_id,
-                                             root_paddr, root_gen, root_csum,
-                                             &eng);
+    rc = stm_btree_engine_open(&STM_ENGINE_STORE_VT, &vctx, &cctx,
+                                 /*tree_id=*/dataset_id,
+                                 root_paddr, root_gen, root_csum, &eng);
     if (rc == STM_OK) {
         rc = on_bad ? stm_btree_engine_walk_paddrs_salvage(eng, cb, on_bad, cb_ctx)
                     : stm_btree_engine_walk_paddrs(eng, cb, cb_ctx);
         stm_btree_engine_destroy(eng);
     }
-
-    must_unlock(&idx->lock);
     return rc;
 }
 
@@ -2043,35 +2035,19 @@ static stm_status ds_scan_engine_range_at(
         return STM_EINVAL;
     }
 
-    must_lock(&idx->lock);
-    /* Storage + crypt must be bound — same precondition as
-     * dataset_engine_open_locked / collect_engine_paddrs_at. */
-    if (idx->engine_store_ctx.boot == NULL ||
-        idx->engine_store_ctx.bdev == NULL ||
-        idx->engine_crypt_ctx.metadata_key == NULL) {
-        must_unlock(&idx->lock);
-        return STM_EINVAL;
-    }
+    /* The copies outlive the open->scan->destroy sequence below. */
+    stm_engine_store_ctx vctx;
+    stm_btree_crypt_ctx  cctx;
+    stm_status rc = ds_throwaway_ctx(idx, dataset_id, &vctx, &cctx);
+    if (rc != STM_OK) return rc;
     /* An all-zero triple is the "empty dataset" sentinel — there is no
      * on-disk tree, so there is nothing to scan. */
-    if (dataset_triple_is_empty(root_paddr, root_gen)) {
-        must_unlock(&idx->lock);
-        return STM_OK;
-    }
-
-    /* Throwaway read-only engine — stack-local store-ctx copy, snap_idx
-     * NULL (the scan never frees a node, so vt->free is never reached).
-     * The local outlives the open->scan->destroy sequence below. */
-    stm_engine_store_ctx vctx = idx->engine_store_ctx;
-    vctx.dataset_id = dataset_id;
-    vctx.snap_idx   = NULL;
+    if (dataset_triple_is_empty(root_paddr, root_gen)) return STM_OK;
 
     stm_btree_engine *eng = NULL;
-    stm_status rc = stm_btree_engine_open(&STM_ENGINE_STORE_VT, &vctx,
-                                             &idx->engine_crypt_ctx,
-                                             /*tree_id=*/dataset_id,
-                                             root_paddr, root_gen, root_csum,
-                                             &eng);
+    rc = stm_btree_engine_open(&STM_ENGINE_STORE_VT, &vctx, &cctx,
+                                 /*tree_id=*/dataset_id,
+                                 root_paddr, root_gen, root_csum, &eng);
     if (rc == STM_OK) {
         rc = on_bad ? stm_btree_engine_scan_range_salvage(eng, lo_key, lo_key_len,
                                                           hi_key, hi_key_len,
@@ -2080,8 +2056,6 @@ static stm_status ds_scan_engine_range_at(
                                                   hi_key, hi_key_len, cb, cb_ctx);
         stm_btree_engine_destroy(eng);
     }
-
-    must_unlock(&idx->lock);
     return rc;
 }
 
@@ -2124,46 +2098,26 @@ stm_status stm_dataset_index_lookup_engine_at(
     if (dataset_id == 0) return STM_EINVAL;
     if (key == NULL && key_len != 0) return STM_EINVAL;
 
-    must_lock(&idx->lock);
-    /* Storage + crypt must be bound — same precondition as
-     * verify_engine_at / collect_engine_paddrs_at / scan_engine_range_at. */
-    if (idx->engine_store_ctx.boot == NULL ||
-        idx->engine_store_ctx.bdev == NULL ||
-        idx->engine_crypt_ctx.metadata_key == NULL) {
-        must_unlock(&idx->lock);
-        return STM_EINVAL;
-    }
+    /* The copies outlive the open->lookup->destroy sequence below. */
+    stm_engine_store_ctx vctx;
+    stm_btree_crypt_ctx  cctx;
+    stm_status rc = ds_throwaway_ctx(idx, dataset_id, &vctx, &cctx);
+    if (rc != STM_OK) return rc;
     /* All-zero triple = "empty dataset" sentinel; the empty tree has
      * no records. */
-    if (dataset_triple_is_empty(root_paddr, root_gen)) {
-        must_unlock(&idx->lock);
-        return STM_ENOENT;
-    }
-
-    /* Throwaway read-only engine — stack-local store-ctx copy,
-     * snap_idx NULL (the lookup never frees a node). The local
-     * outlives the open->lookup->destroy sequence below. */
-    stm_engine_store_ctx vctx = idx->engine_store_ctx;
-    vctx.dataset_id = dataset_id;
-    vctx.snap_idx   = NULL;
+    if (dataset_triple_is_empty(root_paddr, root_gen)) return STM_ENOENT;
 
     stm_btree_engine *eng = NULL;
-    stm_status rc = stm_btree_engine_open(&STM_ENGINE_STORE_VT, &vctx,
-                                             &idx->engine_crypt_ctx,
-                                             /*tree_id=*/dataset_id,
-                                             root_paddr, root_gen, root_csum,
-                                             &eng);
-    if (rc != STM_OK) {
-        must_unlock(&idx->lock);
-        return rc;
-    }
+    rc = stm_btree_engine_open(&STM_ENGINE_STORE_VT, &vctx, &cctx,
+                                 /*tree_id=*/dataset_id,
+                                 root_paddr, root_gen, root_csum, &eng);
+    if (rc != STM_OK) return rc;
 
     bool found = false;
     void *vbuf = NULL;
     size_t vlen = 0;
     rc = stm_btree_engine_lookup(eng, key, key_len, &found, &vbuf, &vlen);
     stm_btree_engine_destroy(eng);
-    must_unlock(&idx->lock);
 
     if (rc != STM_OK) {
         /* engine_lookup may have allocated vbuf on a path that still

@@ -10815,9 +10815,10 @@ stm_status stm_sync_read_extent_at_snap(stm_sync *s, uint64_t dataset_id,
     *out_read = 0;
 
     /* RC-2: the snap read drops s->lock on the same dispatch as the
-     * live path. The frozen-root lookup is self-locked (ex_lock(idx)
-     * inside stm_extent_index_lookup_at_root — serial throwaway-engine
-     * machinery, no EBUSY); the probe runs under a short pin; the miss
+     * live path. The frozen-root lookup takes no lock across its walk
+     * (a private throwaway engine, no EBUSY); the caller's fs->global SH
+     * keeps the snapshot, and so its tree, from the delete. The probe runs
+     * under a short pin; the miss
      * fetch is the shared unlocked body. No promote bump (frozen view;
      * the pre-RC contract). The !ebr fallback keeps the locked body. */
     stm_ebr_thread *ebr = stm_ebr_thread_current();

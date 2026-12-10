@@ -179,8 +179,9 @@ fence is in enter; never remove or weaken it.
   exhaustion falls back to the serial locked path (different lookup
   machinery — cannot EBUSY), so a read never surfaces EBUSY.
 - **The snap read** (`stm_sync_read_extent_at_snap`) went lock-free on the
-  same dispatch: the frozen-root lookup is self-locked (`ex_lock(idx)`
-  inside `stm_extent_index_lookup_at_root`), then the shared probe + fetch.
+  same dispatch: the frozen-root lookup holds no lock across its walk (a
+  private throwaway engine; the caller's `fs->global` SH keeps the snapshot
+  from its delete), then the shared probe + fetch.
 - **The under-lock decrypt entry survives**: truncate / migrate / snap-view
   / send compounds keep `sync_decrypt_extent_record_locked` (slice bounds →
   self-pinned probe → `sync_extent_fetch_decrypt(ebr=NULL)`), byte-
