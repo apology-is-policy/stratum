@@ -4453,24 +4453,29 @@ STM_TEST(rollback_refused_late_gives_its_claim_back) {
 /* A long-held newer snapshot refuses the rollback before its drain, the first
  * step that changes anything: with every drain failing, the refusal is still
  * STM_EBUSY. The control, one variable away: with the hold released, the
- * rollback reaches the drain and answers its failure. The buffered write
- * survives both. */
+ * rollback reaches the drain and answers its failure, which it can only do
+ * if the write is in the buffer -- so the file is a regular file with an
+ * inode (an ino without one writes straight through, and the drain has
+ * nothing to fail on). The buffered write survives both. */
 STM_TEST(rollback_refused_by_a_long_hold_drains_nothing) {
     testpool src; testpool_setup(&src, "rld_src", POOL_UUID_SRC);
     uint8_t a[4096], b[4096], fresh[4096];
     memset(a, 0xA5, sizeof a);
     memset(b, 0xB5, sizeof b);
     memset(fresh, 0xF5, sizeof fresh);
-    uint64_t target = 0, newer = 0;
-    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, a, sizeof a));
+    uint64_t root = 0, ino = 0, target = 0, newer = 0;
+    STM_ASSERT_OK(stm_fs_init_dataset_root(src.fs, 1u, 0755u, 0, 0, &root));
+    STM_ASSERT_OK(stm_fs_create_file(src.fs, 1u, root, (const uint8_t *)"f", 1,
+                                     0644u, 0, 0, &ino));
+    STM_ASSERT_OK(stm_fs_write(src.fs, 1, ino, 0, a, sizeof a));
     STM_ASSERT_OK(stm_fs_commit(src.fs));
     STM_ASSERT_OK(stm_fs_create_snapshot(src.fs, 1, "t", 1, &target));
-    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, b, sizeof b));
+    STM_ASSERT_OK(stm_fs_write(src.fs, 1, ino, 0, b, sizeof b));
     STM_ASSERT_OK(stm_fs_commit(src.fs));
     STM_ASSERT_OK(stm_fs_create_snapshot(src.fs, 1, "n", 1, &newer));
     stm_snapshot_index *sidx = stm_sync_snapshot_index(stm_fs_sync_for_test(src.fs));
     STM_ASSERT_OK(stm_snapshot_long_hold(sidx, newer));
-    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, fresh, sizeof fresh));
+    STM_ASSERT_OK(stm_fs_write(src.fs, 1, ino, 0, fresh, sizeof fresh));
 
     stm_fs_fail_drains_for_test(src.fs, STM_EIO);
     const stm_status held = stm_fs_rollback_snapshot(src.fs, 1, target, false);
@@ -4483,7 +4488,7 @@ STM_TEST(rollback_refused_by_a_long_hold_drains_nothing) {
     STM_ASSERT_ERR(reached, STM_EIO);
     uint8_t got[4096];
     size_t n = 0;
-    STM_ASSERT_OK(stm_fs_read(src.fs, 1, 1, 0, got, sizeof got, &n));
+    STM_ASSERT_OK(stm_fs_read(src.fs, 1, ino, 0, got, sizeof got, &n));
     STM_ASSERT_EQ(n, sizeof got);
     STM_ASSERT(memcmp(got, fresh, sizeof fresh) == 0);
     STM_ASSERT_OK(stm_fs_commit(src.fs));
