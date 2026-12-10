@@ -25,6 +25,7 @@
 #include <stratum/sync.h>
 #include <stratum/dataset.h>
 #include <stratum/send_recv.h>
+#include <stratum/snapshot.h>
 
 #include "../src/janus/backend.h"
 #include "../src/janus/daemon.h"
@@ -818,6 +819,22 @@ STM_TEST(retired_key_that_will_not_unwrap_reads_as_damage_not_locked) {
                                               &nid, &oid));
     STM_ASSERT_EQ(oid, kid);
     STM_ASSERT_OK(stm_sync_commit(s));
+    /* The snapshots the sends below name: each dataset's committed tree. */
+    uint64_t snap = 0, snap_ok = 0;
+    {
+        const uint64_t ids[2] = {ds, ds_ok};
+        uint64_t *out[2] = {&snap, &snap_ok};
+        for (int i = 0; i < 2; i++) {
+            stm_dataset_entry de;
+            memset(&de, 0, sizeof de);
+            STM_ASSERT_OK(stm_dataset_lookup(stm_sync_dataset_index(s), ids[i], &de));
+            STM_ASSERT_OK(stm_snapshot_create(stm_sync_snapshot_index(s), ids[i],
+                                              i ? "ok" : "rt", de.di_tree_root,
+                                              de.di_root_gen, de.di_root_csum,
+                                              stm_sync_current_gen(s), out[i]));
+        }
+        STM_ASSERT_OK(stm_sync_commit(s));
+    }
     teardown(a, s, pool);
     stm_bdev_close(d);
     stm_hybrid_keys_wipe(&other);
@@ -844,9 +861,9 @@ STM_TEST(retired_key_that_will_not_unwrap_reads_as_damage_not_locked) {
                    STM_ENOENT);
     STM_ASSERT_OK(stm_sync_get_dek_or_locked(s2, ds, nid, dek));
     stm_send_handle *sh = NULL;
-    STM_ASSERT_ERR(stm_send_init(s2, ds, 0u, 0u, &sh), STM_ECORRUPT);
+    STM_ASSERT_ERR(stm_send_init(s2, ds, 0u, snap, &sh), STM_ECORRUPT);
     STM_ASSERT(sh == NULL);
-    STM_ASSERT_OK(stm_send_init(s2, ds_ok, 0u, 0u, &sh));
+    STM_ASSERT_OK(stm_send_init(s2, ds_ok, 0u, snap_ok, &sh));
     STM_ASSERT(sh != NULL);
     stm_send_close(sh);
 

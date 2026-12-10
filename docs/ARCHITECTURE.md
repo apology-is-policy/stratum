@@ -2664,8 +2664,10 @@ the delete frees the tree's nodes (OpenZFS's send long-holds its snapshot,
 `dsl_dataset_long_hold`, and a destroy of a long-held snapshot answers
 EBUSY). A snapshot with no tree (a zero root: made by
 `stm_snapshot_create` without one, or an empty dataset's capture) streams
-the live tree cut to its window, walked as a full send's is, under the
-extent index's lock. Past the walk the send's block hold keeps the stream's blocks, so
+the live tree cut to its window, under the extent index's lock. There is
+no live send: a send names a snapshot, as btrfs send does, since a live
+tree changes under the walk and only an index-wide lock held for the
+whole walk made one consistent. Past the walk the send's block hold keeps the stream's blocks, so
 the snapshot may then be deleted while the stream runs; a COLD record's
 CAS entry or a key that goes with it before init has looked it up makes
 init answer `STM_EBUSY`, to be asked again. A rollback claims the newer

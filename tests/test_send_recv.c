@@ -22,6 +22,7 @@
 #include "tharness.h"
 
 #include <stratum/crypto.h>
+#include <stratum/dataset.h>
 #include <stratum/extent.h>
 #include <stratum/fs.h>
 #include <stratum/fs_testing.h>
@@ -33,6 +34,7 @@
 #include <stratum/sync_testing.h>   /* dcache drain: on-disk decrypt proof */
 #include <stratum/types.h>
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,6 +104,22 @@ static stm_status sr_snapshot_create(stm_snapshot_index *sidx, uint64_t ds,
     }
     return stm_snapshot_create(sidx, ds, name, root, root_gen, root_csum,
                                txg, out);
+}
+
+/* The snapshot a send names, taken now through the pool's fs (a flush, a
+ * commit, then the dataset's tree). Every sync a send test uses is a pool's. */
+static uint64_t sr_send_snap(stm_sync *s, uint64_t ds)
+{
+    static atomic_uint seq;
+    char name[32];
+    const int len = snprintf(name, sizeof name, "send-%u",
+                             atomic_fetch_add(&seq, 1u) + 1u);
+    uint64_t id = 0;
+    stm_fs *fs = sr_fs_of(s);
+    STM_ASSERT(fs != NULL);
+    if (fs)
+        STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, name, (size_t)len, &id));
+    return id;
 }
 
 /* Each receive's target, so each record it applies is admitted first: an
@@ -244,7 +262,7 @@ static stm_status pipe_send_to_recv(stm_send_handle *sh, stm_recv_handle *rh)
 
 STM_TEST(send_init_rejects_null_args) {
     stm_send_handle *h = NULL;
-    STM_ASSERT_ERR(stm_send_init(NULL, 1, 0, 0, &h), STM_EINVAL);
+    STM_ASSERT_ERR(stm_send_init(NULL, 1, 0, 1, &h), STM_EINVAL);
     STM_ASSERT_TRUE(h == NULL);
 }
 
@@ -252,7 +270,7 @@ STM_TEST(send_init_rejects_zero_dataset_id) {
     testpool src; testpool_setup(&src, "send_init_zero_ds", POOL_UUID_SRC);
     stm_sync *s = stm_fs_sync_for_test(src.fs);
     stm_send_handle *h = NULL;
-    STM_ASSERT_ERR(stm_send_init(s, 0, 0, 0, &h), STM_EINVAL);
+    STM_ASSERT_ERR(stm_send_init(s, 0, 0, 1, &h), STM_EINVAL);
     STM_ASSERT_TRUE(h == NULL);
     testpool_teardown(&src);
 }
@@ -292,7 +310,7 @@ STM_TEST(full_send_roundtrip_three_extents) {
     stm_sync *s_tgt = stm_fs_sync_for_test(tgt.fs);
 
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(s_src, /*ds=*/1, /*from=*/0, /*to=*/0, &sh));
+    STM_ASSERT_OK(stm_send_init(s_src, /*ds=*/1, 0, sr_send_snap(s_src, 1), &sh));
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(s_tgt, /*target_ds=*/1, &rh));
 
@@ -328,10 +346,12 @@ STM_TEST(full_send_roundtrip_three_extents) {
 
 /* A clone shares its origin's extents, and each keeps the key it was
  * written under: the origin's. The clone has a key of its own, of the
- * same number, for what it writes after. A send of the clone carries
- * both kinds; each must be read under the key of the dataset that
- * wrote it, as the read path does. */
-STM_TEST(send_clone_shared_and_own_extents) {
+ * same number, for what it writes after. A send names a snapshot, and a
+ * clone cannot be snapshotted yet (that needs per-block-birth dead
+ * lists), so a clone cannot be sent: every way in is refused. The
+ * control, one variable away: the origin's snapshot, sent from the
+ * origin, streams the shared bytes. */
+STM_TEST(send_of_a_clone_is_refused) {
     testpool src; testpool_setup(&src, "clone_src", POOL_UUID_SRC);
     testpool tgt; testpool_setup(&tgt, "clone_tgt", POOL_UUID_TGT);
 
@@ -364,24 +384,36 @@ STM_TEST(send_clone_shared_and_own_extents) {
     STM_ASSERT_OK(stm_sync_get_dek(s_src, clone_id, ro.key_id, kc));
     STM_ASSERT(memcmp(k1, kc, sizeof k1) != 0);
 
+    uint64_t clone_snap = 0;
+    const stm_status snap_rc = stm_fs_create_snapshot(src.fs, clone_id, "cs", 2,
+                                                      &clone_snap);
+    stm_send_handle *sh = (stm_send_handle *)&src;
+    const stm_status live_rc = stm_send_init(s_src, clone_id, 0, 0, &sh);
+    STM_ASSERT(sh == NULL);
+    sh = (stm_send_handle *)&src;
+    const stm_status other_rc = stm_send_init(s_src, clone_id, 0, snap_id, &sh);
+    STM_ASSERT(sh == NULL);
+    stm_test_info("a clone: snapshot %d, live send %d, its origin's snapshot "
+                  "under the clone's id %d", (int)snap_rc, (int)live_rc,
+                  (int)other_rc);
+    STM_ASSERT_ERR(snap_rc, STM_ENOTSUPPORTED);
+    STM_ASSERT_ERR(live_rc, STM_EINVAL);
+    STM_ASSERT_ERR(other_rc, STM_EINVAL);
+
     stm_sync *s_tgt = stm_fs_sync_for_test(tgt.fs);
-    stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(s_src, clone_id, 0, 0, &sh));
+    sh = NULL;
+    STM_ASSERT_OK(stm_send_init(s_src, 1, 0, snap_id, &sh));
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     stm_send_close(sh);
     sr_recv_close(rh);
-
     stm_sync_dcache_drain_for_test(s_tgt);
     uint8_t out[4096] = {0};
     size_t got = 0;
     STM_ASSERT_OK(stm_fs_read(tgt.fs, 1, 1, 0, out, sizeof out, &got));
     STM_ASSERT_EQ(got, (size_t)4096);
     STM_ASSERT_MEM_EQ(shared, out, sizeof shared);
-    STM_ASSERT_OK(stm_fs_read(tgt.fs, 1, 2, 0, out, sizeof out, &got));
-    STM_ASSERT_EQ(got, (size_t)4096);
-    STM_ASSERT_MEM_EQ(own, out, sizeof own);
 
     stm_ct_memzero(k1, sizeof k1);
     stm_ct_memzero(kc, sizeof kc);
@@ -696,7 +728,7 @@ STM_TEST(recv_rejects_tampered_csum) {
 
     stm_sync *s_src = stm_fs_sync_for_test(src.fs);
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(s_src, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(s_src, 1, 0, sr_send_snap(s_src, 1), &sh));
 
     /* Capture every record into a buffer chain. */
     typedef struct rec { uint8_t *bytes; size_t len; struct rec *next; } rec;
@@ -768,7 +800,7 @@ STM_TEST(recv_finish_without_end_returns_eprotocol) {
     stm_sync *s_tgt = stm_fs_sync_for_test(tgt.fs);
 
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(s_src, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(s_src, 1, 0, sr_send_snap(s_src, 1), &sh));
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
 
@@ -800,7 +832,7 @@ STM_TEST(send_next_buffer_too_small_returns_erange_with_needed) {
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, data, 4096));
 
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(s_src, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(s_src, 1, 0, sr_send_snap(s_src, 1), &sh));
 
     /* Big enough for HEADER. */
     uint8_t small[64];   /* < HEADER framing+body=68 */
@@ -917,7 +949,7 @@ STM_TEST(p7cas9_cold_extent_roundtrip) {
 
     /* Send → recv. */
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, sr_send_snap(src_sync, 1), &sh));
     stm_recv_handle *rh = NULL;
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
@@ -965,7 +997,7 @@ STM_TEST(p7cas9_cold_dedup_preserved_on_target) {
     STM_ASSERT_EQ(n, (size_t)1);  /* Source dedup: 1 chunk refcount=2. */
 
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, sr_send_snap(src_sync, 1), &sh));
     stm_recv_handle *rh = NULL;
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
@@ -1010,7 +1042,7 @@ STM_TEST(p7cas9_mixed_hot_cold_roundtrip) {
 
     stm_sync *src_sync = stm_fs_sync_for_test(src.fs);
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, sr_send_snap(src_sync, 1), &sh));
 
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
     stm_recv_handle *rh = NULL;
@@ -1073,7 +1105,7 @@ STM_TEST(p7cas9_recv_cold_rejects_hash_mismatch) {
     testpool src; testpool_setup(&src, "p7cas9_mismatch_src", POOL_UUID_SRC);
     stm_sync *src_sync = stm_fs_sync_for_test(src.fs);
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, sr_send_snap(src_sync, 1), &sh));
 
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
@@ -1140,7 +1172,7 @@ STM_TEST(p7cas9_recv_cold_into_pre_populated_target) {
      * ino 99 — but both reference the same CAS chunk. */
     stm_sync *src_sync = stm_fs_sync_for_test(src.fs);
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, sr_send_snap(src_sync, 1), &sh));
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
@@ -1186,7 +1218,7 @@ STM_TEST(p7cas9_recv_cold_unprovisioned_target_dataset_rollback) {
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
 
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, sr_send_snap(src_sync, 1), &sh));
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(tgt_sync, /*target_ds=*/999, &rh));
 
@@ -1244,7 +1276,7 @@ STM_TEST(p7cas9_recv_cold_hash_mismatch_leaves_state_clean) {
     testpool src; testpool_setup(&src, "p7cas9_mm_src", POOL_UUID_SRC);
     stm_sync *src_sync = stm_fs_sync_for_test(src.fs);
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, sr_send_snap(src_sync, 1), &sh));
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     uint8_t hbuf[256];
@@ -1315,7 +1347,7 @@ STM_TEST(p7cas9_send_cold_replica_fallback_on_corrupt_primary) {
     stm_sync *src_sync = stm_fs_sync_for_test(src.fs);
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, sr_send_snap(src_sync, 1), &sh));
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
@@ -1386,7 +1418,7 @@ STM_TEST(p7cas10_chunk_store_roundtrip_single_cold_extent) {
     stm_sync *src_sync = stm_fs_sync_for_test(src.fs);
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, sr_send_snap(src_sync, 1), &sh));
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
 
@@ -1432,7 +1464,7 @@ STM_TEST(p7cas10_dedupes_three_cold_extents_to_one_chunk) {
     stm_sync *src_sync = stm_fs_sync_for_test(src.fs);
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, sr_send_snap(src_sync, 1), &sh));
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
 
@@ -1493,7 +1525,7 @@ STM_TEST(p7cas10_mixed_hot_and_cold_with_dedup) {
     stm_sync *src_sync = stm_fs_sync_for_test(src.fs);
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, sr_send_snap(src_sync, 1), &sh));
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
 
@@ -1541,7 +1573,7 @@ STM_TEST(p7cas10_recv_refuses_cold_extent_without_prior_chunk) {
 
     /* HEADER prep via a real send → recv. */
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, sr_send_snap(src_sync, 1), &sh));
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     uint8_t hbuf[256];
@@ -1585,7 +1617,7 @@ STM_TEST(p7cas10_recv_refuses_duplicate_chunk_in_stream) {
     stm_sync *tgt_sync = stm_fs_sync_for_test(tgt.fs);
 
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, sr_send_snap(src_sync, 1), &sh));
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     uint8_t hbuf[256];
@@ -1649,7 +1681,7 @@ STM_TEST(p7cas10_orphan_chunk_reclaimed_after_close_and_commit) {
     testpool src; testpool_setup(&src, "p7cas10_orphan_src", POOL_UUID_SRC);
     stm_sync *src_sync = stm_fs_sync_for_test(src.fs);
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, sr_send_snap(src_sync, 1), &sh));
     uint8_t hbuf[256];
     size_t hlen = 0, needed = 0;
     STM_ASSERT_OK(stm_send_next(sh, hbuf, sizeof hbuf, &hlen, &needed));
@@ -1720,7 +1752,7 @@ STM_TEST(p7cas10_pre_populated_target_chunk_bumps_then_balances) {
 
     stm_sync *src_sync = stm_fs_sync_for_test(src.fs);
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, sr_send_snap(src_sync, 1), &sh));
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
     STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
@@ -1828,7 +1860,7 @@ STM_TEST(p7cas10_chunk_record_refuses_unknown_flag_bits) {
     testpool src; testpool_setup(&src, "p7cas10_chunk_flag_src", POOL_UUID_SRC);
     stm_sync *src_sync = stm_fs_sync_for_test(src.fs);
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, sr_send_snap(src_sync, 1), &sh));
     uint8_t hbuf[256];
     size_t hlen = 0, needed = 0;
     STM_ASSERT_OK(stm_send_next(sh, hbuf, sizeof hbuf, &hlen, &needed));
@@ -1918,7 +1950,7 @@ STM_TEST(p7cas16_1mib_hot_extent_roundtrip) {
     STM_ASSERT_OK(stm_fs_commit(src.fs));
 
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(src_sync, 1, 0, sr_send_snap(src_sync, 1), &sh));
     stm_recv_handle *rh = NULL;
     STM_ASSERT_OK(sr_recv_init(tgt_sync, 1, &rh));
 
@@ -2007,7 +2039,7 @@ STM_TEST(p7val3_full_then_chained_incremental_roundtrip) {
      */
     {
         stm_send_handle *sh = NULL;
-        STM_ASSERT_OK(stm_send_init(s_src, 1, 0, 0, &sh));
+        STM_ASSERT_OK(stm_send_init(s_src, 1, 0, sr_send_snap(s_src, 1), &sh));
         stm_recv_handle *rh = NULL;
         STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
         STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
@@ -2168,15 +2200,15 @@ STM_TEST(p7val3_roundtrip_preserves_hot_cold_extent_kinds) {
         stm_sync *s = stm_fs_sync_for_test(src.fs);
         stm_extent_index *idx = stm_sync_extent_index(s);
         p7val3_kind_count_ctx c1 = { .ds = 1, .ino = 1 };
-        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, NULL, p7val3_kind_count_cb, &c1));
+        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, p7val3_kind_count_cb, &c1));
         STM_ASSERT_EQ(c1.n_hot,  0);
         STM_ASSERT_EQ(c1.n_cold, 1);
         p7val3_kind_count_ctx c2 = { .ds = 1, .ino = 2 };
-        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, NULL, p7val3_kind_count_cb, &c2));
+        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, p7val3_kind_count_cb, &c2));
         STM_ASSERT_EQ(c2.n_hot,  1);
         STM_ASSERT_EQ(c2.n_cold, 0);
         p7val3_kind_count_ctx c3 = { .ds = 1, .ino = 3 };
-        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, NULL, p7val3_kind_count_cb, &c3));
+        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, p7val3_kind_count_cb, &c3));
         STM_ASSERT_EQ(c3.n_hot,  0);
         STM_ASSERT_EQ(c3.n_cold, 2);
     }
@@ -2186,7 +2218,7 @@ STM_TEST(p7val3_roundtrip_preserves_hot_cold_extent_kinds) {
         stm_sync *s_src = stm_fs_sync_for_test(src.fs);
         stm_sync *s_tgt = stm_fs_sync_for_test(tgt.fs);
         stm_send_handle *sh = NULL;
-        STM_ASSERT_OK(stm_send_init(s_src, 1, 0, 0, &sh));
+        STM_ASSERT_OK(stm_send_init(s_src, 1, 0, sr_send_snap(s_src, 1), &sh));
         stm_recv_handle *rh = NULL;
         STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
         STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
@@ -2200,15 +2232,15 @@ STM_TEST(p7val3_roundtrip_preserves_hot_cold_extent_kinds) {
         stm_sync *s = stm_fs_sync_for_test(tgt.fs);
         stm_extent_index *idx = stm_sync_extent_index(s);
         p7val3_kind_count_ctx c1 = { .ds = 1, .ino = 1 };
-        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, NULL, p7val3_kind_count_cb, &c1));
+        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, p7val3_kind_count_cb, &c1));
         STM_ASSERT_EQ(c1.n_hot,  0);
         STM_ASSERT_EQ(c1.n_cold, 1);
         p7val3_kind_count_ctx c2 = { .ds = 1, .ino = 2 };
-        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, NULL, p7val3_kind_count_cb, &c2));
+        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, p7val3_kind_count_cb, &c2));
         STM_ASSERT_EQ(c2.n_hot,  1);
         STM_ASSERT_EQ(c2.n_cold, 0);
         p7val3_kind_count_ctx c3 = { .ds = 1, .ino = 3 };
-        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, NULL, p7val3_kind_count_cb, &c3));
+        STM_ASSERT_OK(stm_extent_iter_ds(idx, 1, p7val3_kind_count_cb, &c3));
         STM_ASSERT_EQ(c3.n_hot,  0);
         STM_ASSERT_EQ(c3.n_cold, 2);
     }
@@ -2264,7 +2296,7 @@ STM_TEST(p7val3_roundtrip_preserves_cross_ino_cold_dedup) {
         stm_sync *s_src = stm_fs_sync_for_test(src.fs);
         stm_sync *s_tgt = stm_fs_sync_for_test(tgt.fs);
         stm_send_handle *sh = NULL;
-        STM_ASSERT_OK(stm_send_init(s_src, 1, 0, 0, &sh));
+        STM_ASSERT_OK(stm_send_init(s_src, 1, 0, sr_send_snap(s_src, 1), &sh));
         stm_recv_handle *rh = NULL;
         STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
         STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
@@ -2521,6 +2553,15 @@ static void hold_expect_none_left(testpool *p)
     STM_ASSERT_ERR(stm_alloc_lookup(hold_alloc(p, old), old, NULL, NULL), STM_ENOENT);
 }
 
+/* A send's snapshot deleted under it, before the overwrite: with no snapshot
+ * left, the overwrite frees the block itself, and only the send's hold keeps
+ * it. */
+static void hold_drop_snap(testpool *p, uint64_t snap)
+{
+    size_t freed = 0;
+    STM_ASSERT_OK(stm_fs_delete_snapshot(p->fs, snap, &freed));
+}
+
 STM_TEST(send_streams_what_it_collected_over_an_overwrite) {
     testpool src; testpool_setup(&src, "hov_src", POOL_UUID_SRC);
     testpool tgt; testpool_setup(&tgt, "hov_tgt", POOL_UUID_TGT);
@@ -2532,7 +2573,9 @@ STM_TEST(send_streams_what_it_collected_over_an_overwrite) {
     const uint64_t old = hold_rec(&src, 1).paddrs[0];
 
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, 0, &sh));
+    const uint64_t snap = sr_send_snap(stm_fs_sync_for_test(src.fs), 1);
+    STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, snap, &sh));
+    hold_drop_snap(&src, snap);
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, b, sizeof b));
     hold_commit2(&src);
     STM_ASSERT(hold_rec(&src, 1).paddrs[0] != old);
@@ -2584,8 +2627,9 @@ STM_TEST(send_of_a_snapshot_streams_it_after_its_delete) {
     testpool_teardown(&tgt);
 }
 
-/* A COLD extent's bytes come from its CAS chunk: overwritten, the chunk
- * loses its last reference and the next commit's GC frees it. */
+/* A COLD extent's bytes come from its CAS chunk: overwritten, and the
+ * snapshot that kept it deleted, the chunk loses its last reference and the
+ * next commit's GC frees it. */
 STM_TEST(send_streams_a_cold_chunk_over_an_overwrite) {
     testpool src; testpool_setup(&src, "hcc_src", POOL_UUID_SRC);
     testpool tgt; testpool_setup(&tgt, "hcc_tgt", POOL_UUID_TGT);
@@ -2603,7 +2647,9 @@ STM_TEST(send_streams_a_cold_chunk_over_an_overwrite) {
     const uint64_t old = cr.paddrs[0];
 
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, 0, &sh));
+    const uint64_t snap = sr_send_snap(stm_fs_sync_for_test(src.fs), 1);
+    STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, snap, &sh));
+    hold_drop_snap(&src, snap);
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, b, sizeof b));
     hold_commit2(&src);
     STM_ASSERT_ERR(stm_cas_lookup(stm_sync_cas_index(stm_fs_sync_for_test(src.fs)),
@@ -2621,10 +2667,11 @@ STM_TEST(send_streams_a_cold_chunk_over_an_overwrite) {
 }
 
 /* Between the collect and the pins, only the barrier keeps a collected
- * run: an overwrite, two commits and a write wanting the block, all in
- * that window. */
+ * run: the snapshot's delete, an overwrite, two commits and a write wanting
+ * the block, all in that window. */
 typedef struct {
     testpool *src;
+    uint64_t  snap;
     uint64_t  old;
     uint64_t  len;
     uint64_t  took;
@@ -2638,6 +2685,7 @@ static void hold_window_hook(void *arg, int stage)
     c->fired++;
     uint8_t b[4096];
     memset(b, 0xBD, sizeof b);
+    hold_drop_snap(c->src, c->snap);
     STM_ASSERT_OK(stm_fs_write(c->src->fs, 1, 1, 0, b, sizeof b));
     hold_commit2(c->src);
     STM_ASSERT_EQ(hold_expect_waiting(c->src, c->old), c->len);
@@ -2654,9 +2702,10 @@ STM_TEST(send_collected_run_is_kept_until_it_is_pinned) {
     hold_window_ctx c = { .src = &src, .old = hold_rec(&src, 1).paddrs[0] };
     STM_ASSERT_OK(stm_alloc_lookup(hold_alloc(&src, c.old), c.old, &c.len, NULL));
 
+    c.snap = sr_send_snap(stm_fs_sync_for_test(src.fs), 1);
     stm_send_set_init_hook_for_test(hold_window_hook, &c);
     stm_send_handle *sh = NULL;
-    stm_status is = stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, 0, &sh);
+    stm_status is = stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, c.snap, &sh);
     stm_send_set_init_hook_for_test(NULL, NULL);
     STM_ASSERT_OK(is);
     STM_ASSERT_EQ(c.fired, 1);
@@ -2758,8 +2807,10 @@ STM_TEST(send_shared_run_waits_for_both_sends) {
     STM_ASSERT_OK(stm_fs_commit(src.fs));
     const uint64_t old = hold_rec(&src, 1).paddrs[0];
     stm_send_handle *first = NULL, *second = NULL;
-    STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, 0, &first));
-    STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, 0, &second));
+    const uint64_t snap = sr_send_snap(stm_fs_sync_for_test(src.fs), 1);
+    STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, snap, &first));
+    STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, snap, &second));
+    hold_drop_snap(&src, snap);
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, b, sizeof b));
     hold_commit2(&src);
     uint64_t len = hold_expect_waiting(&src, old);
@@ -2788,7 +2839,9 @@ STM_TEST(send_held_blocks_are_not_counted_reclaimable) {
     STM_ASSERT_OK(stm_fs_commit(src.fs));
     const uint64_t old = hold_rec(&src, 1).paddrs[0];
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, 0, &sh));
+    const uint64_t snap = sr_send_snap(stm_fs_sync_for_test(src.fs), 1);
+    STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, snap, &sh));
+    hold_drop_snap(&src, snap);
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, b, sizeof b));
     uint64_t len = hold_expect_waiting(&src, old);
     stm_sync *s = stm_fs_sync_for_test(src.fs);
@@ -2832,7 +2885,8 @@ STM_TEST(send_of_a_record_naming_a_freed_block_is_refused) {
     STM_ASSERT_EQ(hold_rec(&src, 1).paddrs[0], old);
     STM_ASSERT_ERR(stm_alloc_lookup(hold_alloc(&src, old), old, NULL, NULL), STM_ENOENT);
     stm_send_handle *sh = (stm_send_handle *)&src;
-    STM_ASSERT_ERR(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, 0, &sh),
+    const uint64_t snap = sr_send_snap(stm_fs_sync_for_test(src.fs), 1);
+    STM_ASSERT_ERR(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, snap, &sh),
                    STM_ECORRUPT);
     STM_ASSERT(sh == NULL);
     /* The record still names the block, and the next write would be given
@@ -2873,6 +2927,10 @@ STM_TEST(send_of_a_record_naming_a_given_out_block_fails_closed) {
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, a, sizeof a));
     STM_ASSERT_OK(stm_fs_commit(src.fs));
     const uint64_t old = hold_rec(&src, 1).paddrs[0];
+    /* Taken before the free and the reservation behind the fs: a commit
+     * after the reservation would find the allocator's store grown past
+     * every claim. */
+    const uint64_t snap = sr_send_snap(stm_fs_sync_for_test(src.fs), 1);
     uint64_t len = 0;
     STM_ASSERT_OK(stm_alloc_lookup(hold_alloc(&src, old), old, &len, NULL));
     STM_ASSERT_OK(stm_alloc_free(hold_alloc(&src, old), old, 0u));
@@ -2880,7 +2938,7 @@ STM_TEST(send_of_a_record_naming_a_given_out_block_fails_closed) {
     const uint64_t took = hold_take(&src, old, len);
     STM_ASSERT_EQ(took, old);
     stm_send_handle *sh = NULL;
-    STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, snap, &sh));
     if (sh) STM_ASSERT_ERR(hold_drain(sh), STM_EBADTAG);
     stm_send_close(sh);
     /* The record still names the block: the reservation stays, out of the
@@ -3209,17 +3267,18 @@ STM_TEST(rollback_cascade_frees_a_newer_list_block_the_view_lacks) {
     rb_refusal_case("hrr_made", false);
 }
 
-/* ---- A live send walking the engine a rollback retires ----
- * A live send's collect walks the dataset's live engine outside the fs,
- * under the extent index's lock and inside an EBR pin. A rollback of the
- * dataset retires that engine at its root swap without waiting for the walk;
- * EBR frees it only once the walk has left. The send starts from the
- * rollback's post-commit seam and parks at its first record; the test then
- * waits for the rollback to reach its swap and retire the engine, and asks
- * EBR to reclaim while the walk is still parked in it. Let go, the walk
- * finishes its own tree, the one before the rollback. Failed after the swap
- * instead (as a read of a node the rollback freed would fail), it is walked
- * again, on the rolled-back tree. */
+/* ---- A live-tree walk on the engine a rollback retires ----
+ * stm_extent_iter_ds walks a dataset's live engine outside the fs (a
+ * tree-less snapshot's send does), under the extent index's lock and inside
+ * an EBR pin. A rollback of the dataset retires that engine at its root swap
+ * without waiting for the walk; EBR frees it only once the walk has left. The
+ * walk starts from the rollback's post-commit seam and parks at its first
+ * record; the test then waits for the rollback to reach its swap and retire
+ * the engine, and asks EBR to reclaim while the walk is still parked in it.
+ * Let go, the walk finishes its own tree, the one before the rollback. Failed
+ * after the swap instead (as a read of a node the rollback freed would fail),
+ * it is walked again, on the rolled-back tree. Which tree each record came
+ * from shows in its link_gen: below s1's extent_txg, the rolled-back one. */
 #include <stratum/btree_engine_testing.h>
 #include <stratum/dataset.h>
 #include <stratum/ebr.h>
@@ -3230,18 +3289,25 @@ typedef struct {
     pthread_cond_t cv;
     bool in_walk, left, release, retired, retired_in_walk, retired_before_walk;
     bool freed_in_walk;
-    bool send_started, send_done, rb_started, at_swap;
+    bool walk_started, walk_done, rb_started, at_swap;
     bool fail_after_swap;
     int failed;
     const void *live;
     testpool *src;
     uint64_t s1;
     stm_status rb_rc, init_rc;
-    stm_send_handle *sh;
-    pthread_t th_send, th_rb;
+    uint64_t link_gen[9];
+    pthread_t th_walk, th_rb;
 } lw_ctx;
 
-static _Thread_local bool lw_is_send;
+static _Thread_local bool lw_is_walker;
+
+static bool lw_record_cb(const stm_extent_record *e, void *arg)
+{
+    lw_ctx *c = arg;
+    if (e->ino >= 1 && e->ino <= 8) c->link_gen[e->ino] = e->link_gen;
+    return true;
+}
 
 static bool lw_wait(lw_ctx *c, const bool *a, const bool *b, int secs)
 {
@@ -3267,7 +3333,7 @@ static void lw_set(lw_ctx *c, bool *flag)
 static stm_status lw_walk_hook(uint64_t ds, const stm_btree_engine *eng, void *arg)
 {
     lw_ctx *c = arg;
-    if (!lw_is_send || ds != 1 || (const void *)eng != c->live) return STM_OK;
+    if (!lw_is_walker || ds != 1 || (const void *)eng != c->live) return STM_OK;
     pthread_mutex_lock(&c->mu);
     bool first = !c->in_walk;
     if (first) {
@@ -3303,12 +3369,13 @@ static void lw_life_hook(const stm_btree_engine *eng, bool freed, void *arg)
     pthread_mutex_unlock(&c->mu);
 }
 
-static void *lw_send_thread(void *arg)
+static void *lw_walk_thread(void *arg)
 {
     lw_ctx *c = arg;
-    lw_is_send = true;
-    c->init_rc = stm_send_init(stm_fs_sync_for_test(c->src->fs), 1, 0, 0, &c->sh);
-    lw_set(c, &c->send_done);
+    lw_is_walker = true;
+    c->init_rc = stm_extent_iter_ds(stm_sync_extent_index(stm_fs_sync_for_test(c->src->fs)),
+                                    1, lw_record_cb, c);
+    lw_set(c, &c->walk_done);
     return NULL;
 }
 
@@ -3316,9 +3383,9 @@ static void *lw_send_thread(void *arg)
 static void lw_committed_hook(void *arg)
 {
     lw_ctx *c = arg;
-    if (pthread_create(&c->th_send, NULL, lw_send_thread, c) != 0) return;
-    c->send_started = true;
-    (void)lw_wait(c, &c->in_walk, &c->send_done, 60);
+    if (pthread_create(&c->th_walk, NULL, lw_walk_thread, c) != 0) return;
+    c->walk_started = true;
+    (void)lw_wait(c, &c->in_walk, &c->walk_done, 60);
 }
 
 /* On the rollback thread, just before the swap. */
@@ -3337,11 +3404,9 @@ static void *lw_rb_thread(void *arg)
 
 static void lw_case(const char *tag, bool fail_after_swap)
 {
-    char st[32], tt[32];
+    char st[32];
     snprintf(st, sizeof st, "%s_src", tag);
-    snprintf(tt, sizeof tt, "%s_tgt", tag);
     testpool src; testpool_setup(&src, st, POOL_UUID_SRC);
-    testpool tgt; testpool_setup(&tgt, tt, POOL_UUID_TGT);
     uint8_t a[4096], b[4096];
     memset(a, 0x44, sizeof a);
     memset(b, 0x55, sizeof b);
@@ -3381,12 +3446,12 @@ static void lw_case(const char *tag, bool fail_after_swap)
     pthread_mutex_unlock(&c.mu);
     lw_set(&c, &c.release);
     if (c.rb_started) pthread_join(c.th_rb, NULL);
-    if (c.send_started) pthread_join(c.th_send, NULL);
+    if (c.walk_started) pthread_join(c.th_walk, NULL);
     stm_fs_set_rollback_committed_hook_for_test(src.fs, NULL, NULL);
     stm_fs_set_rollback_swap_hook_for_test(src.fs, NULL, NULL);
     stm_extent_set_walk_hook_for_test(NULL, NULL);
     stm_btree_engine_set_lifecycle_hook_for_test(NULL, NULL);
-    stm_test_info("live send beside a rollback (%s): parked %d, at its swap %d, "
+    stm_test_info("live-tree walk beside a rollback (%s): parked %d, at its swap %d, "
                   "engine retired before the walk %d, under it %d, freed under "
                   "it %d; walks failed %d; rollback %d, init %d", tag,
                   (int)in_walk, (int)at_swap, (int)retired_before_walk,
@@ -3400,82 +3465,124 @@ static void lw_case(const char *tag, bool fail_after_swap)
     STM_ASSERT_EQ(c.failed, fail_after_swap ? 1 : 0);
     STM_ASSERT_OK(c.rb_rc);
     STM_ASSERT_OK(c.init_rc);
-    if (c.init_rc == STM_OK && c.sh) hold_stream_to(c.sh, &tgt);
-    for (uint64_t ino = 1; ino <= 8; ino++)
-        send_expect(&tgt, ino, fail_after_swap ? a : b,
-                    fail_after_swap ? "the rolled-back tree, walked again"
-                                    : "the tree the walk began on");
-    stm_send_close(c.init_rc == STM_OK ? c.sh : NULL);
+    stm_snapshot_entry s1e;
+    memset(&s1e, 0, sizeof s1e);
+    STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(stm_fs_sync_for_test(src.fs)),
+                                      c.s1, &s1e));
+    for (uint64_t ino = 1; ino <= 8; ino++) {
+        STM_ASSERT(c.link_gen[ino] != 0);
+        /* the rolled-back tree, walked again; or the tree the walk began on */
+        if (fail_after_swap) STM_ASSERT(c.link_gen[ino] < s1e.extent_txg);
+        else                 STM_ASSERT(c.link_gen[ino] >= s1e.extent_txg);
+    }
     pthread_cond_destroy(&c.cv);
     pthread_mutex_destroy(&c.mu);
     testpool_teardown(&src);
-    testpool_teardown(&tgt);
 }
 
-STM_TEST(rollback_retires_a_live_sends_engine_and_frees_it_after_the_walk) {
+STM_TEST(rollback_retires_a_live_walks_engine_and_frees_it_after_the_walk) {
     lw_case("hlw", false);
 }
 
-STM_TEST(a_live_send_whose_walk_fails_after_a_rollback_streams_the_new_tree) {
+STM_TEST(a_live_walk_that_fails_after_a_rollback_reads_the_new_tree) {
     lw_case("hlf", true);
 }
 
-/* A live send caps its window at the txg its walk read, under the lock the
- * walk holds. Read apart from the walk, a commit and an overwrite between
- * the two would leave the new record past the cap and the old one gone, and
- * the stream would lack the range. Both land here in the seam before the
- * collect. */
-typedef struct {
-    testpool      *src;
-    const uint8_t *b, *c3;
-    int            fired;
-    uint64_t       txg_at_seam, txg_of_overwrite;
-} live_cap_ctx;
+/* A send names a snapshot: a live one (no to-snapshot), full or incremental,
+ * is refused before it takes anything -- no init stage runs, not even the
+ * one after the lock check -- so a block freed after it is swept as ever.
+ * The control, one variable away: the same send naming the snapshot. */
+static atomic_int g_lsr_stages;
 
-/* The commit before the overwrite has something to write, or it would not
- * move the txg and the overwrite would land at the txg read before it. */
-static void live_cap_hook(void *arg, int stage)
+static void lsr_hook(void *arg, int stage)
 {
-    live_cap_ctx *c = arg;
-    if (stage != STM_SEND_INIT_HOOK_BEFORE_COLLECT) return;
-    c->fired++;
-    stm_extent_index *eidx = stm_sync_extent_index(stm_fs_sync_for_test(c->src->fs));
-    STM_ASSERT_OK(stm_extent_index_current_txg(eidx, &c->txg_at_seam));
-    STM_ASSERT_OK(stm_fs_write(c->src->fs, 1, 3, 0, c->c3, 4096));
-    STM_ASSERT_OK(stm_fs_commit(c->src->fs));
-    STM_ASSERT_OK(stm_extent_index_current_txg(eidx, &c->txg_of_overwrite));
-    STM_ASSERT_OK(stm_fs_write(c->src->fs, 1, 1, 0, c->b, 4096));
-    STM_ASSERT_OK(stm_fs_commit(c->src->fs));
+    (void)arg;
+    (void)stage;
+    atomic_fetch_add(&g_lsr_stages, 1);
 }
 
-STM_TEST(a_live_send_streams_an_overwrite_that_lands_after_init_began) {
-    testpool src; testpool_setup(&src, "lcap_src", POOL_UUID_SRC);
-    testpool tgt; testpool_setup(&tgt, "lcap_tgt", POOL_UUID_TGT);
-    uint8_t a[4096], b[4096], c3[4096];
+STM_TEST(a_live_send_is_refused) {
+    testpool src; testpool_setup(&src, "lsr_src", POOL_UUID_SRC);
+    uint8_t a[4096];
     memset(a, 0xA9, sizeof a);
-    memset(b, 0xB8, sizeof b);
-    memset(c3, 0xC7, sizeof c3);
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, a, sizeof a));
-    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 2, 0, a, sizeof a));
     STM_ASSERT_OK(stm_fs_commit(src.fs));
-    live_cap_ctx c = { .src = &src, .b = b, .c3 = c3 };
-    stm_send_set_init_hook_for_test(live_cap_hook, &c);
-    stm_send_handle *sh = NULL;
-    stm_status is = stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, 0, &sh);
+    uint64_t snap = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(src.fs, 1, "s", 1, &snap));
+    stm_sync *s = stm_fs_sync_for_test(src.fs);
+    atomic_store(&g_lsr_stages, 0);
+    stm_send_set_init_hook_for_test(lsr_hook, NULL);
+    stm_send_handle *sh = (stm_send_handle *)&src;
+    const stm_status full = stm_send_init(s, 1, 0, 0, &sh);
+    STM_ASSERT(sh == NULL);
+    sh = (stm_send_handle *)&src;
+    const stm_status incr = stm_send_init(s, 1, snap, 0, &sh);
+    STM_ASSERT(sh == NULL);
+    const int refused_stages = atomic_load(&g_lsr_stages);
+    sh = NULL;
+    const stm_status named = stm_send_init(s, 1, 0, snap, &sh);
     stm_send_set_init_hook_for_test(NULL, NULL);
-    STM_ASSERT_EQ(c.fired, 1);
-    stm_test_info("live cap: txg at the seam %llu, overwrite at %llu",
-                  (unsigned long long)c.txg_at_seam,
-                  (unsigned long long)c.txg_of_overwrite);
-    STM_ASSERT(c.txg_of_overwrite > c.txg_at_seam);
-    STM_ASSERT_OK(is);
-    if (is == STM_OK && sh) hold_stream_to(sh, &tgt);
-    send_expect(&tgt, 1, b, "the overwrite that landed after init began");
-    send_expect(&tgt, 2, a, "the file nothing touched");
-    send_expect(&tgt, 3, c3, "the write the seam's commit carried");
-    stm_send_close(is == STM_OK ? sh : NULL);
+    const int named_stages = atomic_load(&g_lsr_stages) - refused_stages;
+    stm_test_info("live full send %d, live incremental %d, send of the snapshot %d; "
+                  "init stages run %d refused, %d named",
+                  (int)full, (int)incr, (int)named, refused_stages, named_stages);
+    STM_ASSERT_ERR(full, STM_EINVAL);
+    STM_ASSERT_ERR(incr, STM_EINVAL);
+    STM_ASSERT_EQ(refused_stages, 0);
+    STM_ASSERT_OK(named);
+    STM_ASSERT_EQ(named_stages, 4);
+    stm_send_close(sh);
+    hold_expect_none_left(&src);
     testpool_teardown(&src);
-    testpool_teardown(&tgt);
+}
+
+/* A send whose snapshot is deleted, and whose dataset is then destroyed, once
+ * the walk has let the snapshot go finds the dataset gone (STM_ENOENT), not
+ * an empty dataset, and keeps no hold. Both run in the seam after the
+ * collect. */
+typedef struct {
+    testpool  *src;
+    uint64_t   ds;
+    uint64_t   snap;
+    int        fired;
+    stm_status del, des;
+} dag_ctx;
+
+static void dag_hook(void *arg, int stage)
+{
+    dag_ctx *c = arg;
+    if (stage != STM_SEND_INIT_HOOK_AFTER_COLLECT) return;
+    c->fired++;
+    size_t freed = 0;
+    c->del = stm_fs_delete_snapshot(c->src->fs, c->snap, &freed);
+    stm_fs_destroy_report rep;
+    c->des = stm_fs_destroy_dataset(c->src->fs, c->ds, &rep);
+}
+
+STM_TEST(send_of_a_dataset_destroyed_after_its_walk_is_not_found) {
+    testpool src; testpool_setup(&src, "dag_src", POOL_UUID_SRC);
+    uint8_t a[4096];
+    memset(a, 0xDA, sizeof a);
+    dag_ctx c = { .src = &src };
+    STM_ASSERT_OK(stm_fs_create_dataset(src.fs, 1u, "dag", &c.ds));
+    STM_ASSERT_OK(stm_fs_write(src.fs, c.ds, 1, 0, a, sizeof a));
+    STM_ASSERT_OK(stm_fs_commit(src.fs));
+    c.snap = sr_send_snap(stm_fs_sync_for_test(src.fs), c.ds);
+    stm_send_set_init_hook_for_test(dag_hook, &c);
+    stm_send_handle *sh = NULL;
+    const stm_status is = stm_send_init(stm_fs_sync_for_test(src.fs), c.ds, 0,
+                                        c.snap, &sh);
+    stm_send_set_init_hook_for_test(NULL, NULL);
+    stm_test_info("send of a dataset destroyed after its walk: init %d "
+                  "(snapshot delete %d, destroy %d)", (int)is, (int)c.del,
+                  (int)c.des);
+    STM_ASSERT_EQ(c.fired, 1);
+    STM_ASSERT_OK(c.del);
+    STM_ASSERT_OK(c.des);
+    STM_ASSERT_ERR(is, STM_ENOENT);
+    STM_ASSERT(sh == NULL);
+    hold_expect_none_left(&src);
+    testpool_teardown(&src);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3521,7 +3628,7 @@ static x5_census x5_count(stm_fs *fs, uint64_t ino)
     c.ino = ino;
     c.contiguous = true;
     stm_extent_index *eidx = stm_sync_extent_index(stm_fs_sync_for_test(fs));
-    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, NULL, x5_census_cb, &c));
+    STM_ASSERT_OK(stm_extent_iter_ds(eidx, 1, x5_census_cb, &c));
     return c;
 }
 
@@ -3566,7 +3673,8 @@ static void x5_send(testpool *src, testpool *tgt)
 {
     stm_send_handle *sh = NULL;
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src->fs), 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src->fs), 1, 0,
+                                sr_send_snap(stm_fs_sync_for_test(src->fs), 1), &sh));
     STM_ASSERT_OK(sr_recv_init(stm_fs_sync_for_test(tgt->fs), 1, &rh));
     if (sh && rh) STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
     if (sh) stm_send_close(sh);
@@ -3594,6 +3702,7 @@ STM_TEST(x5_a_cold_record_over_the_wire_cap_sends_in_pieces) {
         STM_ASSERT(s.n_over >= 2u);
         STM_ASSERT_EQ(s.n_cold, s.n);
         x5_check_file(src.fs, 1, all);
+        const uint64_t snap = sr_send_snap(stm_fs_sync_for_test(src.fs), 1);
 
         /* The parent's bytes stay in the handle while its pieces'
          * CHUNKs go (the first is A's first piece), not past them. The
@@ -3603,7 +3712,7 @@ STM_TEST(x5_a_cold_record_over_the_wire_cap_sends_in_pieces) {
             stm_send_handle *sh = NULL;
             const unsigned wi = stm_send_parent_wipes_for_test();
             STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0,
-                                        0, &sh));
+                                        snap, &sh));
             STM_ASSERT_EQ(stm_send_parent_wipes_for_test(), wi + 1u);
             uint8_t *rec = malloc(STM_SEND_RECORD_MAX_LEN);
             STM_ASSERT(rec != NULL);
@@ -3636,7 +3745,7 @@ STM_TEST(x5_a_cold_record_over_the_wire_cap_sends_in_pieces) {
         {
             stm_send_handle *sh = NULL;
             STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0,
-                                        0, &sh));
+                                        snap, &sh));
             uint8_t *rec = malloc(STM_SEND_RECORD_MAX_LEN);
             STM_ASSERT(rec != NULL);
             if (sh && rec) {
@@ -3747,7 +3856,7 @@ static stm_extent_record x5_first_big(stm_fs *fs, uint64_t ino)
     memset(&b, 0, sizeof b);
     b.ino = ino;
     STM_ASSERT_OK(stm_extent_iter_ds(stm_sync_extent_index(stm_fs_sync_for_test(fs)),
-                                     1, NULL, x5_first_big_cb, &b));
+                                     1, x5_first_big_cb, &b));
     return b.r;
 }
 
@@ -3757,7 +3866,8 @@ static void x5_send_checking_the_parent_buffer(testpool *src, testpool *tgt)
 {
     stm_send_handle *sh = NULL;
     stm_recv_handle *rh = NULL;
-    STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src->fs), 1, 0, 0, &sh));
+    STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src->fs), 1, 0,
+                                sr_send_snap(stm_fs_sync_for_test(src->fs), 1), &sh));
     STM_ASSERT_OK(sr_recv_init(stm_fs_sync_for_test(tgt->fs), 1, &rh));
     uint8_t *rec = malloc(STM_SEND_RECORD_MAX_LEN);
     STM_ASSERT(rec != NULL);
@@ -3785,7 +3895,8 @@ static void x5_send_checking_the_parent_buffer(testpool *src, testpool *tgt)
 }
 
 /* The parent's blocks stay kept for its pieces' CHUNKs (read after the
- * replan) over an overwrite, two commits and a write that wants its run. */
+ * replan) over an overwrite, the snapshot's delete, two commits and a write
+ * that wants its run. */
 STM_TEST(x5_the_hold_keeps_a_long_parents_blocks_over_an_overwrite) {
     testpool src; testpool_setup_sz(&src, "x5r_hold", POOL_UUID_SRC,
                                     UINT64_C(256) << 20);
@@ -3806,7 +3917,9 @@ STM_TEST(x5_the_hold_keeps_a_long_parents_blocks_over_an_overwrite) {
         STM_ASSERT_OK(stm_cas_lookup(ci, r.content_hash, &cr));
         const uint64_t old = cr.paddrs[0];
         stm_send_handle *sh = NULL;
-        STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, 0, &sh));
+        const uint64_t snap = sr_send_snap(stm_fs_sync_for_test(src.fs), 1);
+        STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, snap, &sh));
+        hold_drop_snap(&src, snap);
         x5_write_file(src.fs, 1, other);
         hold_commit2(&src);
         STM_ASSERT_ERR(stm_cas_lookup(ci, r.content_hash, &cr), STM_ENOENT);
@@ -3857,7 +3970,8 @@ STM_TEST(x5_a_long_parent_the_init_cannot_read_fails_the_init) {
             STM_ASSERT_EQ(close(fd), 0);
         }
         stm_send_handle *sh = NULL;
-        stm_status rc = stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, 0, &sh);
+        stm_status rc = stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0,
+                                      sr_send_snap(stm_fs_sync_for_test(src.fs), 1), &sh);
         stm_test_info("x5 damaged parent: init answered %d", (int)rc);
         STM_ASSERT_ERR(rc, STM_EBADTAG);
         STM_ASSERT(sh == NULL);
@@ -3961,47 +4075,6 @@ STM_TEST(x5_a_send_to_a_snapshot_cuts_a_long_record_overwritten_since) {
     }
     free(all);
     free(other);
-    testpool_teardown(&src);
-    testpool_teardown(&tgt);
-}
-
-/* A clone's long COLD records name their origin; the clone's send cuts
- * them like its own. */
-STM_TEST(x5_a_clones_send_cuts_its_origins_long_records) {
-    testpool src; testpool_setup_sz(&src, "x5r_cln", POOL_UUID_SRC,
-                                    UINT64_C(256) << 20);
-    testpool tgt; testpool_setup_sz(&tgt, "x5r_cln_tgt", POOL_UUID_TGT,
-                                    UINT64_C(128) << 20);
-    uint8_t *all = malloc(X5_LEN);
-    STM_ASSERT(all != NULL);
-    if (all) {
-        x5_noise(all, X5_LEN);
-        x5_write_file(src.fs, 1, all);
-        x5_migrate(src.fs, 1, true);
-        uint64_t snap = 0, clone_id = 0;
-        STM_ASSERT_OK(stm_fs_create_snapshot(src.fs, 1, "origin", 6, &snap));
-        STM_ASSERT_OK(stm_fs_create_clone(src.fs, 1, "c_x5", snap, &clone_id));
-        STM_ASSERT_OK(stm_fs_commit(src.fs));
-        stm_extent_record r;
-        memset(&r, 0, sizeof r);
-        STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(stm_fs_sync_for_test(src.fs)),
-                                           clone_id, 1, 0, &r));
-        stm_test_info("x5 clone: record at 0 len %llu kind %d origin ds %llu",
-                      (unsigned long long)r.len, (int)r.kind,
-                      (unsigned long long)r.origin_dataset_id);
-        stm_send_handle *sh = NULL;
-        STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), clone_id, 0, 0, &sh));
-        stm_recv_handle *rh = NULL;
-        STM_ASSERT_OK(sr_recv_init(stm_fs_sync_for_test(tgt.fs), 1, &rh));
-        if (sh && rh) STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
-        if (sh) stm_send_close(sh);
-        if (rh) sr_recv_close(rh);
-        x5_census t = x5_count(tgt.fs, 1);
-        STM_ASSERT_EQ(t.n_over, (size_t)0);
-        STM_ASSERT_EQ(t.next_off, (uint64_t)X5_LEN);
-        x5_check_file(tgt.fs, 1, all);
-    }
-    free(all);
     testpool_teardown(&src);
     testpool_teardown(&tgt);
 }

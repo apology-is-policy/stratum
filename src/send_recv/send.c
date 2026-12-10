@@ -7,10 +7,11 @@
  *
  * Design notes:
  *
- *   - At init time, we snapshot the current set of (ds, ino, off, len,
- *     gen, paddr_0) tuples for the requested dataset, filtered by the
- *     gen range derived from from_snap_id / to_snap_id, sorted by
- *     (ino, off). Sending plays back the snapshot via repeated
+ *   - At init time, we collect the (ds, ino, off, len, gen, paddr_0)
+ *     tuples of the to-snapshot's captured tree (a tree-less snapshot:
+ *     the live tree's), filtered by the gen range derived from
+ *     from_snap_id / to_snap_id, sorted by (ino, off). A send always
+ *     names a snapshot. Sending plays back the snapshot via repeated
  *     `stm_send_next` calls. Init also reads and decrypts each
  *     distinct COLD record longer than the wire's CHUNK cap once, to
  *     hash the pieces it is cut into (send_split_big_cold).
@@ -543,6 +544,10 @@ stm_status stm_send_init(stm_sync *sync,
     if (!sync || !out_handle) return STM_EINVAL;
     if (dataset_id == 0) return STM_EINVAL;
     *out_handle = NULL;
+    /* A send names a snapshot, as btrfs send does: a live tree changes under
+     * its walk, and only an index-wide lock held for the whole walk made one
+     * consistent. */
+    if (to_snap_id == 0) return STM_EINVAL;
     /* Read before the lock check and every key copy below. An evict
      * publishes the locked slot before it moves the count, so an evict
      * this read missed shows the dataset locked to the check below, and
@@ -589,26 +594,19 @@ stm_status stm_send_init(stm_sync *sync,
         from_txg = from_entry.extent_txg;
         gen_min_excl = from_txg != 0 ? from_txg - 1u : 0u;
     }
-    if (to_snap_id != 0) {
+    {
         stm_status ls = stm_snapshot_lookup(snap_idx, to_snap_id, &to_entry);
         if (ls != STM_OK) { rc = STM_ENOENT; goto fail_hold; }
         if (to_entry.dataset_id != dataset_id) { rc = STM_EINVAL; goto fail_hold; }
         to_txg = to_entry.extent_txg;
         gen_max_incl = to_txg != 0 ? to_txg - 1u : 0u;
-    } else if (!stm_sync_extent_index(sync)) {
-        /* Full or open-ended: the collect caps the window at the txg it reads
-         * under the lock its walk holds. Read apart from the walk, a commit
-         * and an overwrite between the two would leave the new record past
-         * the cap and the old one gone. */
-        rc = STM_EINVAL;
-        goto fail_hold;
     }
     /* From > To is nonsense — incremental send across snaps must have
      * the older snap (from) captured at a strictly LOWER extent_txg
      * than the newer (to). Equal extent_txg means no Write happened
      * between the two — empty diff, but still rejected here as a
      * caller bug rather than silently producing zero EXTENT records. */
-    if (from_snap_id != 0 && to_snap_id != 0 && from_txg >= to_txg) {
+    if (from_snap_id != 0 && from_txg >= to_txg) {
         rc = STM_EINVAL;
         goto fail_hold;
     }
@@ -638,7 +636,7 @@ stm_status stm_send_init(stm_sync *sync,
      * A captured tree's walk takes no index lock: the long hold keeps the
      * snapshot's delete, the only thing that frees the tree's nodes, out for the
      * walk, so a failed walk is damage or a read error, never the snapshot gone. A
-     * tree-less snapshot's walk is a full send's, under the extent lock; the long
+     * tree-less snapshot's walk reads the live tree under the extent lock; the long
      * hold is taken all the same, so a claim answers alike. A snapshot deleted since its
      * lookup is not found; one a rollback has claimed is busy. Once the records are
      * copied the snapshot may go: the send hold keeps their blocks, and a CAS entry
@@ -646,28 +644,25 @@ stm_status stm_send_init(stm_sync *sync,
      * STM_EBUSY. */
     SEND_INIT_HOOK(STM_SEND_INIT_HOOK_BEFORE_COLLECT);
     send_collect_ctx cc = { .h = h, .err = STM_OK };
-    stm_status is = STM_OK;
-    if (to_snap_id == 0) {
-        is = stm_extent_iter_ds(eidx, dataset_id, &h->gen_max_incl,
-                                send_collect_cb, &cc);
-    } else {
-        is = stm_snapshot_long_hold(snap_idx, to_snap_id);
-        if (is == STM_OK) {
-            is = to_entry.tree_root_paddr != 0
-                ? stm_extent_iter_ds_at(eidx, dataset_id,
-                                        to_entry.tree_root_paddr,
-                                        to_entry.root_gen, to_entry.root_csum,
-                                        send_collect_cb, &cc)
-                : stm_extent_iter_ds(eidx, dataset_id, NULL,
-                                     send_collect_cb, &cc);
-            send_long_release(snap_idx, to_snap_id);
-        }
+    stm_status is = stm_snapshot_long_hold(snap_idx, to_snap_id);
+    if (is == STM_OK) {
+        is = to_entry.tree_root_paddr != 0
+            ? stm_extent_iter_ds_at(eidx, dataset_id,
+                                    to_entry.tree_root_paddr,
+                                    to_entry.root_gen, to_entry.root_csum,
+                                    send_collect_cb, &cc)
+            : stm_extent_iter_ds(eidx, dataset_id,
+                                 send_collect_cb, &cc);
+        send_long_release(snap_idx, to_snap_id);
     }
     if (is != STM_OK || cc.err != STM_OK) {
         rc = is != STM_OK ? is : cc.err;
         goto fail;
     }
-    /* A walk that found no engine found the dataset gone, not empty. */
+    /* Once the walk lets its snapshot go, the snapshot can be deleted and
+     * then its dataset destroyed (a destroy refuses a dataset with a
+     * snapshot): that dataset is not found, rather than sent as empty. */
+    SEND_INIT_HOOK(STM_SEND_INIT_HOOK_AFTER_COLLECT);
     {
         stm_dataset_index *didx = stm_sync_dataset_index(sync);
         stm_dataset_entry de;

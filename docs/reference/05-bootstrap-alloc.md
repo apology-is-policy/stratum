@@ -182,20 +182,20 @@ another write has the block, the pin lands on that write's run and the
 stream's tag check refuses it instead.
 
 The hold keeps data blocks, not tree nodes (the bootstrap tier). A
-live send's collect, and a tree-less snapshot's send, walks the live
-engine, which loads nodes from disk as it goes, holding the extent
+tree-less snapshot's send walks the live engine for its window, which
+loads nodes from disk as it goes, holding the extent
 index's lock and an EBR pin throughout (`stm_extent_iter_ds`). The pin
 keeps the engine and every node it holds in memory, even after a
-rollback's swap, a destroy or a create's unwind retires it mid-walk:
-the retire defers the free past the pin and does not wait for the walk.
-The lock keeps nodes on disk from being given out again: a node a
-commit supersedes, or one a rollback or a destroy lets go, is freed at
+rollback's swap retires it mid-walk (a destroy or a create's unwind
+cannot reach a dataset with a snapshot): the retire defers the free past
+the pin and does not wait for the walk. The lock keeps nodes on disk
+from being given out again: a node a commit supersedes, or one a
+rollback lets go, is freed at
 the gen of a commit that waits at its txg advance for that lock, so
 neither that commit nor the later one that could reuse the node
 finishes before the walk does. A walk begun after a swap reads the
 rolled-back tree, which no tier of the rollback frees. A walk that
-fails anyway is walked once more: on the tree that replaced its own, or
-finding the dataset gone.
+fails anyway is walked once more, on the tree that replaced its own.
 
 A send of a snapshot with a tree reads the snapshot's nodes from disk
 in its collect and holds no index lock (`stm_extent_iter_ds_at`): its

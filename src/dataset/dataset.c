@@ -1726,14 +1726,14 @@ static stm_status dataset_engine_open_locked(stm_dataset_index *idx,
  * re-opens from the durable triple. Serial ops and _concurrent writers
  * are excluded by the callers' fs-level EX envelope (rollback / destroy
  * / unmount all hold fs->global EX). The readers that run outside the
- * fs -- a live send's collect (stm_extent_iter_ds), the scrub's extent
+ * fs -- a tree-less snapshot's send (stm_extent_iter_ds), the scrub's extent
  * lookups (the paddr walk and the second look's concurrent lookup) and the
  * login promote's stm_extent_ds_has_cold -- each resolve their engine
  * inside an EBR pin and read it with the
  * _concurrent scan, which keeps a retired engine alive until they leave
  * (extent_index.c). So a rollback, a clone's root stamp, a destroy and a
- * failed create's unwind (an entry is visible from its mint on, and a
- * send can name it) retire under this lock alone and wait for no walk.
+ * failed create's unwind (an entry is visible from its mint on) retire
+ * under this lock alone and wait for no walk.
  */
 static void dataset_engine_close_locked(dataset_slot *slot) {
     if (slot->engine == NULL) return;

@@ -13471,9 +13471,9 @@ stm_status stm_fs_promote_policy_pass_all(
 /* ========================================================================= */
 
 /* Undoes a create that failed after its entry was minted. The entry was
- * visible from the mint on: a send can name the id and walk its engine
- * outside every fs lock, inside an EBR pin, so the retire frees the engine
- * only once that walk has left it. */
+ * visible from the mint on: a walk outside every fs lock that reaches its
+ * engine does so inside an EBR pin, so the retire frees the engine only
+ * once that walk has left it. */
 static void fs_unwind_new_dataset(stm_fs *fs, uint64_t id)
 {
     (void)stm_dataset_destroy(stm_sync_dataset_index(fs->sync), id);
@@ -16205,7 +16205,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * OPEN — skips this slot, so the stamped triple survives untouched
      * to the dataset_index_commit. The engine stays CLOSED until the
      * next post-rollback access opens it lazily at the swapped root. */
-    /* A live send's collect may be walking this engine outside the fs; it
+    /* A tree-less snapshot's send may be walking this engine outside the fs; it
      * walks inside an EBR pin, so the retire frees the engine only once the
      * walk has left it. */
     s = STM_OK;

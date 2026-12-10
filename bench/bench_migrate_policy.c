@@ -264,7 +264,7 @@ static int count_kind_for_ino(stm_fs *fs, uint64_t ds, uint64_t ino,
     stm_sync *s = stm_fs_sync_for_test(fs);
     stm_extent_index *idx = stm_sync_extent_index(s);
     kind_count_ctx c = { .ds = ds, .ino = ino };
-    stm_status it = stm_extent_iter_ds(idx, ds, NULL, kind_count_cb, &c);
+    stm_status it = stm_extent_iter_ds(idx, ds, kind_count_cb, &c);
     if (it != STM_OK) return -1;
     *out_hot  = c.n_hot;
     *out_cold = c.n_cold;

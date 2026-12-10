@@ -2086,9 +2086,11 @@ typedef struct {
  * lets go of it (stm_sync_drop_dataset_records: a clone's record of a
  * block its origin's snapshot holds spends nothing), each node the tree
  * owns (for a clone, the ones not in its origin snapshot's tree) is
- * freed, a clone's origin hold is released, and the entry goes (a live
- * send's collect walking the engine meanwhile walks inside an EBR pin, so
- * the retire frees the engine only once it leaves); a commit makes all of
+ * freed, a clone's origin hold is released, and the entry goes (a walk
+ * outside the fs in the engine meanwhile, the scrub's or the login's
+ * has_cold, walks inside an EBR pin, so the retire frees the engine only
+ * once it leaves; no send walks it, since a dataset with a snapshot
+ * refuses); a commit makes all of
  * it durable at once. Ops on the dataset's open
  * files answer STM_ENOENT after.
  *

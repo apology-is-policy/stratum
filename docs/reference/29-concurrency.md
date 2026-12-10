@@ -342,13 +342,14 @@ policies, all sharing `STM_BTREE_ENGINE_EBUSY_RETRY_MAX` = 64
   (`stm_dataset_index_get_engine_pinned`). Its callback stops at the first
   match, and a stopped scan returns `STM_OK`, so a match never comes from
   an attempt that went again.
-- **`stm_extent_iter_ds`** (a live send's collect, a tree-less snapshot's
-  send inside that snapshot's long hold, and sync's whole-dataset walks) runs concurrent + retry WITH a ctx reset, each attempt resolving
+- **`stm_extent_iter_ds`** (a tree-less snapshot's send inside that
+  snapshot's long hold, and sync's whole-dataset walks) runs concurrent + retry WITH a ctx reset, each attempt resolving
   the engine inside its pin, under the extent index's lock (no extent
   writer runs beside it, so it sees each extent op whole). The send calls
-  it outside every fs lock, so a rollback's swap, a destroy and a create's
-  unwind retire the engine without waiting for it, and the pin keeps it
-  until the walk leaves. A retired engine still reads whole: a node a
+  it outside every fs lock, so a rollback's swap retires the engine
+  without waiting for it, and the pin keeps it until the walk leaves (a
+  destroy's or a create's unwind's retire alike, though neither reaches a
+  dataset with a snapshot). A retired engine still reads whole: a node a
   retirer lets go is stamped with the current gen and can be given out
   again only by the commit after next, which cannot start while the next
   one waits at its txg advance for the lock the walk holds. A walk that

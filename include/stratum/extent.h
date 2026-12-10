@@ -1189,21 +1189,21 @@ stm_status stm_extent_iter(const stm_extent_index *idx,
  * inos exist. Same locking + cb-borrowed-pointer rules as
  * `stm_extent_iter`.
  *
- * May run outside every fs lock (a live send's collect): it walks inside
- * an EBR pin, so a destroy, rollback or create unwind that retires the
- * engine mid-walk neither waits for it nor frees the engine under it. A
+ * May run outside every fs lock (a tree-less snapshot's send, which of the
+ * retires only a rollback's swap can meet: a destroy refuses a dataset with
+ * a snapshot): it walks inside an EBR pin, so a destroy, rollback or create
+ * unwind that retires the engine mid-walk neither waits for it nor frees
+ * the engine under it. A
  * dataset absent at the start, or destroyed under a walk that then fails,
  * has no records (STM_OK, no callback); a walk that fails after its tree
- * was replaced walks the new one. `out_txg`, when not NULL, receives the
- * index's current txg as the walk saw it, before the first callback: no
- * record the walk delivers has a later link_gen.
+ * was replaced walks the new one.
  *
  * Returns STM_OK, STM_EINVAL, STM_ENOMEM, STM_EBUSY past the bounded
  * retry, or the scan's error.
  */
 STM_MUST_USE
 stm_status stm_extent_iter_ds(const stm_extent_index *idx,
-                                 uint64_t dataset_id, uint64_t *out_txg,
+                                 uint64_t dataset_id,
                                  stm_extent_iter_cb cb, void *ctx);
 
 /*

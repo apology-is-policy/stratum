@@ -120,7 +120,11 @@
  *   stm_send_close()             stm_recv_close()
  *
  * MVP scope:
- *   - Full sends (from_snap_id == to_snap_id == 0).
+ *   - Every send names a snapshot (to_snap_id != 0): full from it
+ *     (from_snap_id == 0) or incremental between two. There is no live
+ *     send, as in btrfs: a live tree changes under the walk, and only an
+ *     index-wide lock held for the whole walk made one consistent. A
+ *     clone cannot be snapshotted yet, so a clone cannot be sent.
  *   - Single-dataset send (no nested ds children).
  *   - Plaintext on the wire (caller wraps for transport).
  *   - In-process tests pipe send → recv directly.
@@ -289,20 +293,20 @@ typedef struct stm_send_handle stm_send_handle;
 /*
  * Open a send handle over `sync`. Caller selects:
  *   - dataset_id: the source dataset to send.
- *   - from_snap_id: 0 means "full send" (every extent in the dataset's
- *                    current state). Non-zero means "incremental from
+ *   - from_snap_id: 0 means "full send" (every extent of to_snap_id's
+ *                    view). Non-zero means "incremental from
  *                    that snapshot": only extents with link_gen >=
  *                    from_snap.extent_txg are included (P7-8;
  *                    `extent_txg` is in the same counter space as
  *                    `extent.gen`, unlike the prior `created_txg`).
- *   - to_snap_id: 0 means "current state" (no upper bound). Non-zero
- *                  means "up to this snapshot": the extents of its
- *                  captured tree (of the live tree, for a snapshot with
- *                  no tree), link_gen < to_snap.extent_txg.
+ *   - to_snap_id: the snapshot to send, never 0 (STM_EINVAL): the
+ *                  extents of its captured tree (of the live tree, for a
+ *                  snapshot with no tree), link_gen < to_snap.extent_txg.
  *
  * Returns:
  *   STM_OK on success; *out_handle is the opaque handle.
- *   STM_EINVAL on NULL args, dataset_id == 0, or invalid snap pair.
+ *   STM_EINVAL on NULL args, dataset_id == 0, to_snap_id == 0 (no live
+ *     send), or an invalid snap pair.
  *   STM_ENOENT if the dataset doesn't exist or a referenced snap
  *     doesn't exist as PRESENT.
  *   STM_ENOMEM on allocation failure.
@@ -314,14 +318,15 @@ typedef struct stm_send_handle stm_send_handle;
  *     one is on a device the pool has no handle for.
  *   STM_EBUSY, a transient: a COLD extent's CAS record or a key was
  *     dropped between the collect and its lookup, a rollback has
- *     to_snap_id claimed, or a walk of the live tree (a full send's, or a
- *     snapshot's with no tree) stayed busy past its retries (retry).
+ *     to_snap_id claimed, or a tree-less snapshot's walk of the live
+ *     tree stayed busy past its retries (retry).
  *   STM_ELOCKED if the dataset is locked (a logout under way shows it
  *     locked before it moves the evict count; one that lands after this
  *     call stops the stream at stm_send_next), if a collected record's
  *     key is a locked dataset's CURRENT key (for a clone's shared record,
  *     its origin's), or if a collected COLD record names a locked dataset
- *     as its origin, until its DEK is installed.
+ *     as its origin, until its DEK is installed. (The origin cases are
+ *     dormant: a clone cannot be sent until it can be snapshotted, (ds).)
  *   STM_ECORRUPT if a collected record names no block the pool's
  *     allocators hold, or its key is a RETIRED one the mount could not
  *     unwrap, among others. Best-effort: a block given out
@@ -330,7 +335,7 @@ typedef struct stm_send_handle stm_send_handle;
  *
  * A send of a snapshot with a tree walks that tree with no index lock
  * held, so extent writers, engine resolves and commits go on beside it; a
- * snapshot with no tree is walked as a full send's live tree is, under the
+ * snapshot with no tree has its window cut from the live tree, under the
  * extent index's lock and an EBR pin. Either way, for the walk it holds
  * the snapshot from its delete (stm_snapshot_long_hold, in
  * RAM only): meanwhile stm_fs_delete_snapshot, and a rollback that would
@@ -387,7 +392,8 @@ stm_status stm_send_init(stm_sync *sync,
  *   STM_EBADTAG / STM_EIO / STM_EPROTOCOL on internal verify failures
  *     (couldn't decrypt a source extent — corruption mid-send).
  *   STM_ELOCKED -- the sent dataset, or a dataset that wrote one of its
- *     records (a clone's origin), was logged out of (stm_sync_evict_dek)
+ *     records (a clone's origin; dormant until a clone can be sent, (ds)),
+ *     was logged out of (stm_sync_evict_dek)
  *     after init, even if a login followed: the handle's keys are wiped,
  *     and every later call answers the same. Only stm_send_close remains.
  *     The keys stay in the handle until that call or the close, as do
@@ -405,14 +411,16 @@ stm_status stm_send_next(stm_send_handle *h,
 void stm_send_close(stm_send_handle *h);
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-/* Runs inside stm_send_init with no lock held, three times: after the
+/* Runs inside stm_send_init with no lock held, four times: after the
  * evict baseline is read and the dataset found unlocked, before the hold;
  * with the hold's barriers up, after the snapshot lookups, before the
- * collect; and after the collect and the key capture, before the pins.
+ * collect; after the collect has let its snapshot go, before the dataset
+ * is looked up again; and after the key capture, before the pins.
  * Process-wide; NULL clears it. */
 #define STM_SEND_INIT_HOOK_BEFORE_COLLECT    0
 #define STM_SEND_INIT_HOOK_BEFORE_PINS       1
 #define STM_SEND_INIT_HOOK_AFTER_LOCK_CHECK  2
+#define STM_SEND_INIT_HOOK_AFTER_COLLECT     3
 void stm_send_set_init_hook_for_test(void (*hook)(void *ctx, int stage),
                                      void *ctx);
 /* True once the handle captured keys and every byte of them is zero. */
