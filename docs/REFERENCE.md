@@ -2465,7 +2465,7 @@ checkpoint records below remain historical.
   with-mismatched-tuple); new `OriginConsistentInBounds`
   (origin_off + len ≤ MaxFileBlocks). New extent.tla::Reflink
   action, new `BuggyReflinkRotatesOrigin` variant, new
-  `reflink_rotates_origin_buggy.cfg` (fires at depth 4 / 595
+  `extent_reflink_rotates_origin_buggy.cfg` (fires at depth 4 / 595
   states). New `DisableReflink` cfg toggle keeps extent.cfg's
   bumped bounds (838,164 states / ~1m wall) tractable;
   extent_keyids.cfg now exercises Reflink with MaxDatasets=2
@@ -2657,7 +2657,7 @@ checkpoint records below remain historical.
   → v13). Phase 5 tagged `phase-5-complete` at `461e68e`.
   Spec posture: **21 modules / 25 fixed configs / 31 buggy demos**
   (P7-CAS adds `cas.tla` + `cas.cfg` + 6 cas_*_buggy.cfg variants;
-  prior P7-16 added `reflink_rotates_origin_buggy.cfg`; the prior
+  prior P7-16 added `extent_reflink_rotates_origin_buggy.cfg`; the prior
   `extent_keyids.cfg` fixed cfg is unchanged).
 - **Phases**: 1–5 complete; Phase 6 namespace layer feature-
   complete; **Phase 7 progressing**.
