@@ -1660,11 +1660,21 @@ static stm_status dataset_engine_open_locked(stm_dataset_index *idx,
      * branches on zero / non-zero. Each engine inherits its slot's
      * clone-link automatically — no fs-side wiring required.
      */
-    slot->engine_ctx.boot           = idx->engine_store_ctx.boot;
-    slot->engine_ctx.bdev           = idx->engine_store_ctx.bdev;
-    slot->engine_ctx.snap_idx       = idx->snap_idx;
-    slot->engine_ctx.dataset_id     = slot->e.id;
-    slot->engine_ctx.origin_snap_id = slot->e.origin_snap_id;
+    /* Each field is stored only when it changes: an engine retired from
+     * this slot can still be read by a pinned reader outside every lock,
+     * through this same ctx (its bdev), and a reopen must not store over
+     * what that reader loads. */
+    stm_engine_store_ctx *ec = &slot->engine_ctx;
+    if (ec->boot != idx->engine_store_ctx.boot)
+        ec->boot = idx->engine_store_ctx.boot;
+    if (ec->bdev != idx->engine_store_ctx.bdev)
+        ec->bdev = idx->engine_store_ctx.bdev;
+    if (ec->snap_idx != idx->snap_idx)
+        ec->snap_idx = idx->snap_idx;
+    if (ec->dataset_id != slot->e.id)
+        ec->dataset_id = slot->e.id;
+    if (ec->origin_snap_id != slot->e.origin_snap_id)
+        ec->origin_snap_id = slot->e.origin_snap_id;
 
     stm_btree_engine *eng = NULL;
     stm_status rc;
@@ -2686,6 +2696,7 @@ static int ds_load_iter(const void *k, size_t klen,
         return 0;
     }
     dataset_slot tmp;
+    memset(&tmp, 0, sizeof tmp);        /* engine_ctx is compared at open */
     stm_status dr = ds_decode_dataset_value(key, v, vlen, &tmp);
     if (dr != STM_OK) { lc->err = dr; return 1; }
     if (key == STM_DATASET_ROOT_ID) lc->saw_root = true;

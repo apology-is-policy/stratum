@@ -204,12 +204,14 @@ void stm_btree_engine_destroy(stm_btree_engine *eng);
 void stm_btree_engine_retire(stm_btree_engine *eng);
 
 /* Whether stm_btree_engine_retire has run on `eng`; the caller's EBR pin
- * keeps `eng` readable. A retirer frees the engine's nodes only after the
- * retire, so a _concurrent read of it that failed STM_ECORRUPT while this
- * answers false failed on the engine's own tree: a reused node of a live
- * engine is healed inside the read (publish_seq). One that answers true
- * may have met a node freed with the engine: resolve the engine again.
- * NULL answers false. */
+ * keeps `eng` readable. No node a retirer frees with the engine can be
+ * given out again before the retire: the pool hands a freed node out from
+ * the commit after next, and a rollback frees after its retire, a destroy
+ * before it with no commit between under fs->global EX. So a _concurrent
+ * read that failed STM_ECORRUPT while this answers false failed on the
+ * engine's own tree (a live engine heals a node its own commits reused,
+ * inside the read: publish_seq). One that answers true may have met a node
+ * freed with the engine: resolve the engine again. NULL answers false. */
 bool stm_btree_engine_retired(const stm_btree_engine *eng);
 
 /* ========================================================================= */

@@ -67,10 +67,10 @@
  * verbatim — the writer-side checks now consult one engine per
  * dataset rather than the single pool-global engine.
  *
- * Concurrency: a single mutex (idx->lock) guards the ds_idx
- * pointer AND every engine call — the btree_engine is single-
- * threaded (one handle, one thread at a time), and idx->lock IS
- * that serialization. The engine handle is BORROWED from the
+ * Concurrency: idx->lock serialises the extent writers, so each sees
+ * an extent op whole, and the ds_idx pointer is set once under it at
+ * the sync's open, before the index is shared (readers outside the
+ * lock read it after). The engine handle is BORROWED from the
  * dataset index per call; lifetime is safe because the fs.c layer
  * holds fs->global SH/EX across every extent op, and a destroy, a
  * rollback, a clone's root stamp and a create's unwind, which retire a
@@ -3107,12 +3107,15 @@ static bool ex_key_after(uint8_t k[EX_KEY_LEN]) {
  * key after the last one the slice before it read past; so the pin is short
  * however large the dataset, and an engine retired under one slice is read
  * no further than that slice's end. A retired engine's nodes go back to the
- * pool, which hands one out again only once every pin from its free has gone
- * (or at once under ENOSPC), and a read of one that was rewritten fails the
- * node's checksum: STM_ECORRUPT from a retired engine resolves the engine
- * again and reads on from where it was, and from a live one (which heals a
- * rewritten node inside its read) stands. A dataset that is gone holds no
- * COLD record. */
+ * pool, which can give one out again from the commit after next, with no
+ * regard for pins (only a full reserve's early reuse waits for them, and
+ * not past 50 ms), so a slice that spans two commits after the retire can
+ * meet one rewritten. Every node a read loads is checked against the
+ * checksum its parent (or the root pointer) holds before it is decrypted,
+ * so that read fails STM_ECORRUPT: from a retired engine the scan resolves
+ * the engine again and reads on from where it was, and from a live one
+ * (which heals a rewritten node inside its read) the failure stands. A
+ * dataset that is gone holds no COLD record. */
 stm_status stm_extent_ds_has_cold(const stm_extent_index *idx,
                                   uint64_t dataset_id, bool *out_has) {
     if (out_has) *out_has = false;

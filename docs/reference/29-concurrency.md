@@ -371,10 +371,13 @@ policies, all sharing `STM_BTREE_ENGINE_EBUSY_RETRY_MAX` = 64
   extent writer or retire waits for it, and the pin is short however
   large the dataset. An engine retired under a slice (a rollback's swap, a
   destroy, a close) is read no further than that slice's end. Its nodes
-  go back to the pool, which hands one out again only once every pin from
-  its free has gone, or at once under ENOSPC; a read of one that was
-  rewritten fails its checksum, and since a retired engine publishes
-  nothing more, the engine's own heal (`publish_seq`) cannot see it: a
+  go back to the pool, which can give one out again from the commit after
+  next with no regard for pins (only a full reserve's early reuse waits
+  for them, up to 50 ms), so a slice spanning two commits after the retire
+  can meet one rewritten. Every node read is checked against the checksum
+  its parent or the root pointer holds, before it is decrypted, so that
+  read fails `STM_ECORRUPT`, and since a retired engine publishes nothing
+  more, the engine's own heal (`publish_seq`) cannot see it: a
   slice that fails `STM_ECORRUPT` asks `stm_btree_engine_retired` under
   its pin, and on a retired engine resolves the engine again and reads on
   from where it was; on a live one the failure is the tree's and stands.

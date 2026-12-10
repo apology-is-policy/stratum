@@ -1003,7 +1003,7 @@ static bool boot_now_ns(uint64_t *out)
 
 /* How long a full reserve waits, on the monotonic clock, for pinned
  * readers before it reuses their nodes anyway. A reader still pinned past
- * it (a long cold scan, a stopped thread) reads a rewritten node and goes
+ * it (a long live walk, a stopped thread) reads a rewritten node and goes
  * again from the current root, so the wait only spares it that restart,
  * while the commit making the reserve stalls every writer for its length. */
 #define BOOT_REUSE_WAIT_NS       50000000ull
