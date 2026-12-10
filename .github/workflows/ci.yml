@@ -213,6 +213,8 @@ jobs:
           - { tla: quorum,              cfg: quorum_retry }
           - { tla: quorum,              cfg: quorum_faults_retry }
           - { tla: quorum,              cfg: quorum_pick }
+          - { tla: snapshot,            cfg: snapshot }
+          - { tla: dead_list,           cfg: dead_list }
     steps:
       - uses: actions/checkout@v4
 
