@@ -2936,6 +2936,10 @@ STM_TEST(send_of_a_record_naming_a_given_out_block_fails_closed) {
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, a, sizeof a));
     STM_ASSERT_OK(stm_fs_commit(src.fs));
     const uint64_t old = hold_rec(&src, 1).paddrs[0];
+    /* Taken before the free and the reservation behind the fs: a commit
+     * after the reservation would find the allocator's store grown past
+     * every claim. */
+    const uint64_t snap = sr_send_snap(stm_fs_sync_for_test(src.fs), 1);
     uint64_t len = 0;
     STM_ASSERT_OK(stm_alloc_lookup(hold_alloc(&src, old), old, &len, NULL));
     STM_ASSERT_OK(stm_alloc_free(hold_alloc(&src, old), old, 0u));
@@ -2943,7 +2947,6 @@ STM_TEST(send_of_a_record_naming_a_given_out_block_fails_closed) {
     const uint64_t took = hold_take(&src, old, len);
     STM_ASSERT_EQ(took, old);
     stm_send_handle *sh = NULL;
-    const uint64_t snap = sr_send_snap(stm_fs_sync_for_test(src.fs), 1);
     STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, snap, &sh));
     if (sh) STM_ASSERT_ERR(hold_drain(sh), STM_EBADTAG);
     stm_send_close(sh);
