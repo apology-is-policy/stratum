@@ -2318,8 +2318,8 @@ stm_status stm_fs_reconcile_status(stm_fs *fs);
  * A newer snapshot that is held (a long hold too: a send's init reading its
  * tree), or that a clone depends on, refuses STM_EBUSY before anything is
  * drained; from that check until their delete the newer snapshots are claimed
- * (stm_snapshot_claim), so no hold can land on one and a send's init finds it
- * gone. One whose delete refused only after the swap
+ * (stm_snapshot_claim), so no hold can land on one: a send's init answers
+ * STM_EBUSY, and STM_ENOENT once the rollback has deleted it. One whose delete refused only after the swap
  * (none can today: those are the only refusals) answers STM_EBUSY wedged,
  * crash-equivalent: a remount finds the dataset and its snapshots as the
  * first commit left them.

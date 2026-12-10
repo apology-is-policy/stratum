@@ -1538,8 +1538,9 @@ stm_status stm_inode_lookup_at_root(const stm_inode_index *idx,
 
     /* The idx->ds_idx pointer is read without taking idx's lock: it's
      * set once at attach_dataset_index time and never rewritten. The
-     * downstream stm_dataset_index_lookup_engine_at takes ds_idx's own
-     * lock for the throwaway open/lookup/destroy sequence. */
+     * downstream stm_dataset_index_lookup_engine_at copies ds_idx's
+     * storage + crypt context under its lock and looks up unlocked; the
+     * caller keeps the triple's nodes. */
     stm_inode_index *midx = (stm_inode_index *)idx;
     if (midx->ds_idx == NULL) return STM_EINVAL;
 

@@ -2662,11 +2662,13 @@ RAM only (`stm_snapshot_long_hold`; a crash drops it), which refuses the
 delete as a hold does: the walk takes no index lock, and only the delete
 frees the tree's nodes (OpenZFS's send long-holds its snapshot,
 `dsl_dataset_long_hold`, and a destroy of a long-held snapshot answers
-EBUSY). Past the walk the stream needs only its blocks, which the send's
-block hold keeps, so the snapshot may then be deleted while the stream
-runs. A rollback claims the newer snapshots it will delete
-(`stm_snapshot_claim`), so no hold of either kind lands on one between its
-check and the delete.
+EBUSY). Past the walk the send's block hold keeps the stream's blocks, so
+the snapshot may then be deleted while the stream runs; a COLD record's
+CAS entry or a key that goes with it before init has looked it up makes
+init answer `STM_EBUSY`, to be asked again. A rollback claims the newer
+snapshots it will delete (`stm_snapshot_claim`), so no hold of either kind
+lands on one between its check and the delete: one asked for meanwhile
+answers `STM_EBUSY`, since the rollback may still refuse and keep it.
 
 ### 8.6 Clone mechanics
 

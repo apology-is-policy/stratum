@@ -650,7 +650,8 @@ stm_status stm_snapshot_cold_dead_list_get(stm_snapshot_index *idx,
                                               size_t *out_count);
 
 /*
- * Increment snapshot's hold count. STM_ENOENT if not PRESENT.
+ * Increment snapshot's hold count. STM_ENOENT if not PRESENT; STM_EBUSY
+ * while a rollback has it claimed (stm_snapshot_claim).
  *
  * Holds prevent Delete (snapshot.tla::HoldPreventsDelete). Multiple
  * agents (operators, send/recv, replication) can hold the same
@@ -675,8 +676,9 @@ stm_status stm_snapshot_release(stm_snapshot_index *idx,
  * so a crash or a remount drops it with whatever took it. A reader that
  * walks the snapshot's tree with no lock takes one for the walk: the tree's
  * nodes are freed only by a delete. STM_ENOENT if the snapshot is not
- * PRESENT or a rollback has claimed it (stm_snapshot_claim);
- * STM_EOVERFLOW at UINT32_MAX holds.
+ * PRESENT; STM_EBUSY while a rollback has it claimed (stm_snapshot_claim):
+ * the rollback may yet refuse and leave it, so ask again; STM_EOVERFLOW at
+ * UINT32_MAX holds.
  */
 STM_MUST_USE
 stm_status stm_snapshot_long_hold(stm_snapshot_index *idx,
@@ -690,8 +692,8 @@ stm_status stm_snapshot_long_release(stm_snapshot_index *idx,
 /*
  * For a rollback, which deletes `ids` after steps that may fail: checks that
  * none is held (STM_EBUSY, as is one already claimed) and marks them all,
- * in one step, so that no hold of either kind is taken on one until it is
- * deleted or stm_snapshot_unclaim. A long hold is taken with no fs lock, so
+ * in one step, so that a hold of either kind refuses STM_EBUSY on one until
+ * it is deleted or stm_snapshot_unclaim. A long hold is taken with no fs lock, so
  * without the mark one could land between the check and the delete.
  * STM_ENOENT if one is not PRESENT. All or none are marked. RAM only.
  */

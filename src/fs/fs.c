@@ -13884,8 +13884,8 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
      * snapshot's tree at mount: walk it now, as a rollback does, so a node
      * only it holds that does not read refuses the clone before anything is
      * minted, instead of failing every commit after (review (ca) R1 P1-1).
-     * After the cheap refusals: the walk holds fs->global EX and the
-     * dataset index's lock for the whole tree. */
+     * After the cheap refusals: fs->global EX, held across the walk, keeps
+     * the snapshot and its tree. */
     if (s == STM_OK)
         s = stm_dataset_index_verify_engine_at(didx, origin.dataset_id,
                                                origin.tree_root_paddr,
@@ -15513,9 +15513,11 @@ typedef struct {
  * name, and a send finds a snapshot's records only while the snapshot is in
  * the index: a send that found one began its hold before this, so what the
  * reclaim frees waits for it (sync.h, send holds); one that looks after this
- * finds it gone. None is reading one's tree here: the claim at the
+ * finds it gone. No send is reading one's tree here: the claim at the
  * pre-validate refused the rollback if a send held one, and turns away any
- * send after it. Returns whether every one went; if one did not, the caller
+ * send after it. A keyschema sweep may be (it walks under the sync's lock,
+ * not fs->global); its lock holds back the commit that would let the freed
+ * nodes go out again. Returns whether every one went; if one did not, the caller
  * stops, wedged. `out` (n entries) gets the lists for
  * fs_rollback_reclaim_newer_snap_cascade. Caller holds fs->global EX. */
 static bool fs_rollback_detach_newer_snaps(stm_snapshot_index *sidx,

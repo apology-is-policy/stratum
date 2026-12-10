@@ -85,8 +85,8 @@ snap-bounded send for those snaps but leaves all other lifecycle
 behavior unchanged. See `snapshot.tla::ExtentTxgBoundedBySync`
 and `ChainExtentTxgOrdered` for the spec-level invariants.
 
-`Delete` refuses with `STM_EBUSY` if `hold_count > 0` or if a
-registered clone-check cb returns true (`clone.tla::SnapWith-
+`Delete` refuses with `STM_EBUSY` if `hold_count > 0`, if
+`long_holds > 0`, or if a registered clone-check cb returns true (`clone.tla::SnapWith-
 ClonesUndeletable`). With an older PRESENT snapshot of the dataset,
 the lists move to it and nothing comes back: that snapshot may name
 anything on them. A snapshot with none older hands them to the caller:
@@ -116,6 +116,19 @@ NULL with their counts 0.
 `Hold` / `Release` increment / decrement `hold_count`. Holds
 persist across mount (matches ZFS semantics). Release of a
 zero-count slot is `STM_EINVAL`.
+
+`stm_snapshot_long_hold` / `_long_release` count `long_holds`, a hold
+kept in RAM only: never encoded, never dirtying the index, zero after
+every load, so a crash drops it with its taker. It refuses `Delete` as
+`hold_count` does. A snapshot send takes one for its walk of the
+snapshot's tree, which holds no index lock (OpenZFS's
+`dsl_dataset_long_hold`).
+
+`stm_snapshot_claim` marks a set of snapshots for a rollback that will
+delete them, all or none, refusing `STM_EBUSY` if any is held (either
+kind) or already claimed; while marked, both `Hold` and the long hold
+answer `STM_EBUSY`. `stm_snapshot_unclaim` drops the mark; the delete
+clears it. RAM only.
 
 ### Rollback-compromise marker (TLY-A5)
 
@@ -269,9 +282,10 @@ The fs-level surface is `stm_fs_{mark,unmark}_snapshot_compromised`
   list of PRESENT snap_ids strictly greater than the target. New
   helper `fs_rollback_reclaim_newer_snap_cascade` (fs.c):
   - Pre-validate (R160 P1-1 doctrine): every newer snap is
-    `stm_snapshot_lookup`'d BEFORE the destructive drain; if any
-    `hold_count > 0`, the rollback refuses `STM_EBUSY` as a true
-    no-op.
+    `stm_snapshot_lookup`'d BEFORE the destructive drain, then claimed
+    (`stm_snapshot_claim`); if any is held (`hold_count` or
+    `long_holds`), the rollback refuses `STM_EBUSY` as a true no-op.
+    Every exit before the newer snapshots' delete unclaims them.
   - Walks s.view's bootstrap paddrs + data paddrs + cold records +
     OLD-live's cold records ONCE (same APIs the 4b/4c/4c-ii reclaims
     use); computes `snap_unique` (records in s.view with no partner of

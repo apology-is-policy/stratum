@@ -4088,7 +4088,9 @@ static stm_status lh_walk_hook(uint64_t ds, const struct stm_btree_engine *eng,
 
 /* From inside the walk, the snapshot's delete and a rollback past it answer
  * STM_EBUSY, and the walk reads the tree whole. Past the walk the long hold is
- * gone: the snapshot is deleted while its stream runs, which still streams it. */
+ * gone: the snapshot, the oldest once "o" goes, is deleted while its stream
+ * runs, which frees its block of "a" to the send hold, and commits that
+ * overwrite again do not take it: the stream still carries "a". */
 STM_TEST(send_walk_of_a_snapshot_keeps_its_delete_off) {
     testpool src; testpool_setup(&src, "lhw_src", POOL_UUID_SRC);
     testpool tgt; testpool_setup(&tgt, "lhw_tgt", POOL_UUID_TGT);
@@ -4119,7 +4121,15 @@ STM_TEST(send_walk_of_a_snapshot_keeps_its_delete_off) {
     STM_ASSERT_OK(stm_snapshot_lookup(sidx, c.snap, &e));
     STM_ASSERT_EQ(e.long_holds, 0u);
     size_t freed = 0;
+    STM_ASSERT_OK(stm_fs_delete_snapshot(src.fs, c.older, &freed));
+    freed = 0;
     STM_ASSERT_OK(stm_fs_delete_snapshot(src.fs, c.snap, &freed));
+    stm_test_info("the walked snapshot's delete, after the walk, freed %zu", freed);
+    STM_ASSERT(freed > 0);
+    for (int r = 0; r < 3; r++) {
+        STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, r & 1 ? a : b, sizeof a));
+        STM_ASSERT_OK(stm_fs_commit(src.fs));
+    }
     if (sh) hold_stream_to(sh, &tgt);
     send_expect(&tgt, 1, a, "the snapshot, its delete kept off for the walk");
     stm_send_close(sh);
@@ -4304,7 +4314,8 @@ static void cl_committed_hook(void *arg)
 /* A send takes its long hold with no fs lock, so it can come between a
  * rollback's check that a newer snapshot is unheld and that snapshot's
  * delete. The claim turns it away: a long hold, a hold and a send's init all
- * find the newer snapshot gone, and the rollback goes through, not wedged. */
+ * answer STM_EBUSY, and the rollback goes through, not wedged; the snapshot
+ * is then gone. */
 STM_TEST(rollback_claim_turns_away_a_hold_after_its_check) {
     testpool src; testpool_setup(&src, "clm_src", POOL_UUID_SRC);
     uint8_t a[4096], b[4096];
@@ -4325,9 +4336,9 @@ STM_TEST(rollback_claim_turns_away_a_hold_after_its_check) {
                   "rollback %d", (int)c.long_newer, (int)c.hold_newer,
                   (int)c.send_newer, (int)c.long_target, (int)rb);
     STM_ASSERT_EQ(c.fired, 1);
-    STM_ASSERT_ERR(c.long_newer, STM_ENOENT);
-    STM_ASSERT_ERR(c.hold_newer, STM_ENOENT);
-    STM_ASSERT_ERR(c.send_newer, STM_ENOENT);
+    STM_ASSERT_ERR(c.long_newer, STM_EBUSY);
+    STM_ASSERT_ERR(c.hold_newer, STM_EBUSY);
+    STM_ASSERT_ERR(c.send_newer, STM_EBUSY);
     STM_ASSERT_OK(c.long_target);
     STM_ASSERT_OK(rb);
     stm_snapshot_entry e;
@@ -4391,6 +4402,357 @@ STM_TEST(rollback_refused_after_its_claim_gives_it_back) {
     STM_ASSERT_OK(stm_fs_delete_snapshot(src.fs, newer, &freed));
     testpool_teardown(&src);
     testpool_teardown(&tgt);
+}
+
+/* A rollback that stops after its first commit, at its floors or at its swap
+ * (both clean refusals), leaves the newer snapshot: a send that came while it
+ * was claimed answered STM_EBUSY, not "gone", and after the refusal the claim
+ * is given back, so the snapshot takes a long hold and a send again. */
+STM_TEST(rollback_refused_late_gives_its_claim_back) {
+    for (int leg = 0; leg < 2; leg++) {
+        testpool src; testpool_setup(&src, leg ? "clw_src" : "clf_src", POOL_UUID_SRC);
+        testpool tgt; testpool_setup(&tgt, leg ? "clw_tgt" : "clf_tgt", POOL_UUID_TGT);
+        uint8_t a[4096], b[4096];
+        memset(a, 0xA4, sizeof a);
+        memset(b, 0xB4, sizeof b);
+        cl_ctx c = { .src = &src };
+        STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, a, sizeof a));
+        STM_ASSERT_OK(stm_fs_commit(src.fs));
+        STM_ASSERT_OK(stm_fs_create_snapshot(src.fs, 1, "t", 1, &c.target));
+        STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, b, sizeof b));
+        STM_ASSERT_OK(stm_fs_commit(src.fs));
+        STM_ASSERT_OK(stm_fs_create_snapshot(src.fs, 1, "n", 1, &c.newer));
+        stm_snapshot_index *sidx = stm_sync_snapshot_index(stm_fs_sync_for_test(src.fs));
+
+        if (leg == 0) stm_fs_fail_next_rollback_floors_for_test(src.fs, STM_EIO);
+        else          stm_fs_fail_next_rollback_swap_for_test(src.fs, STM_EIO);
+        stm_fs_set_rollback_committed_hook_for_test(src.fs, cl_committed_hook, &c);
+        const stm_status rb = stm_fs_rollback_snapshot(src.fs, 1, c.target, false);
+        stm_fs_set_rollback_committed_hook_for_test(src.fs, NULL, NULL);
+        stm_test_info("rollback refused at its %s: %d; while claimed: long hold %d, "
+                      "send %d", leg ? "swap" : "floors", (int)rb,
+                      (int)c.long_newer, (int)c.send_newer);
+        STM_ASSERT_EQ(c.fired, 1);
+        STM_ASSERT_ERR(rb, STM_EIO);
+        STM_ASSERT_ERR(c.long_newer, STM_EBUSY);
+        STM_ASSERT_ERR(c.send_newer, STM_EBUSY);
+        STM_ASSERT_OK(stm_snapshot_long_hold(sidx, c.newer));
+        STM_ASSERT_OK(stm_snapshot_long_release(sidx, c.newer));
+        stm_send_handle *sh = NULL;
+        STM_ASSERT_OK(stm_send_init(stm_fs_sync_for_test(src.fs), 1, 0, c.newer, &sh));
+        if (sh) hold_stream_to(sh, &tgt);
+        send_expect(&tgt, 1, b, "the newer snapshot, after a late refusal");
+        stm_send_close(sh);
+        size_t freed = 0;
+        STM_ASSERT_OK(stm_fs_delete_snapshot(src.fs, c.newer, &freed));
+        STM_ASSERT_OK(stm_fs_write(src.fs, 1, 3, 0, a, sizeof a));
+        STM_ASSERT_OK(stm_fs_commit(src.fs));
+        testpool_teardown(&src);
+        testpool_teardown(&tgt);
+    }
+}
+
+/* A long-held newer snapshot refuses the rollback before its drain, the first
+ * step that changes anything: with every drain failing, the refusal is still
+ * STM_EBUSY. The control, one variable away: with the hold released, the
+ * rollback reaches the drain and answers its failure. The buffered write
+ * survives both. */
+STM_TEST(rollback_refused_by_a_long_hold_drains_nothing) {
+    testpool src; testpool_setup(&src, "rld_src", POOL_UUID_SRC);
+    uint8_t a[4096], b[4096], fresh[4096];
+    memset(a, 0xA5, sizeof a);
+    memset(b, 0xB5, sizeof b);
+    memset(fresh, 0xF5, sizeof fresh);
+    uint64_t target = 0, newer = 0;
+    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, a, sizeof a));
+    STM_ASSERT_OK(stm_fs_commit(src.fs));
+    STM_ASSERT_OK(stm_fs_create_snapshot(src.fs, 1, "t", 1, &target));
+    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, b, sizeof b));
+    STM_ASSERT_OK(stm_fs_commit(src.fs));
+    STM_ASSERT_OK(stm_fs_create_snapshot(src.fs, 1, "n", 1, &newer));
+    stm_snapshot_index *sidx = stm_sync_snapshot_index(stm_fs_sync_for_test(src.fs));
+    STM_ASSERT_OK(stm_snapshot_long_hold(sidx, newer));
+    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, fresh, sizeof fresh));
+
+    stm_fs_fail_drains_for_test(src.fs, STM_EIO);
+    const stm_status held = stm_fs_rollback_snapshot(src.fs, 1, target, false);
+    STM_ASSERT_OK(stm_snapshot_long_release(sidx, newer));
+    const stm_status reached = stm_fs_rollback_snapshot(src.fs, 1, target, false);
+    stm_fs_fail_drains_for_test(src.fs, STM_OK);
+    stm_test_info("every drain failing: rollback past a held snapshot %d, "
+                  "past a free one %d", (int)held, (int)reached);
+    STM_ASSERT_ERR(held, STM_EBUSY);
+    STM_ASSERT_ERR(reached, STM_EIO);
+    uint8_t got[4096];
+    size_t n = 0;
+    STM_ASSERT_OK(stm_fs_read(src.fs, 1, 1, 0, got, sizeof got, &n));
+    STM_ASSERT_EQ(n, sizeof got);
+    STM_ASSERT(memcmp(got, fresh, sizeof fresh) == 0);
+    STM_ASSERT_OK(stm_fs_commit(src.fs));
+    testpool_teardown(&src);
+}
+
+/* A .snaps read's lookup in the snapshot's tree holds no index lock either:
+ * from inside it, a stat, a write and a commit all finish. */
+STM_TEST(snapshot_read_lookup_holds_no_index_lock) {
+    testpool src; testpool_setup(&src, "nlr_src", POOL_UUID_SRC);
+    uint8_t a[4096], b[4096];
+    memset(a, 0xA6, sizeof a);
+    memset(b, 0xB6, sizeof b);
+    nl_walk_ctx c;
+    memset(&c, 0, sizeof c);
+    c.src = &src;
+    pthread_mutex_init(&c.mu, NULL);
+    pthread_cond_init(&c.cv, NULL);
+    uint64_t snap = 0;
+    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, a, sizeof a));
+    STM_ASSERT_OK(stm_fs_commit(src.fs));
+    STM_ASSERT_OK(stm_fs_create_snapshot(src.fs, 1, "s", 1, &snap));
+    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, b, sizeof b));
+    STM_ASSERT_OK(stm_fs_commit(src.fs));
+    stm_sync *sync = stm_fs_sync_for_test(src.fs);
+    stm_snapshot_entry e;
+    STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(sync), snap, &e));
+
+    uint8_t got[4096];
+    memset(got, 0, sizeof got);
+    size_t n = 0;
+    stm_extent_set_walk_hook_for_test(nl_walk_hook, &c);
+    const stm_status rs = stm_sync_read_extent_at_snap(sync, 1, e.tree_root_paddr,
+                                                       e.root_gen, e.root_csum,
+                                                       1, 0, got, sizeof got, &n);
+    stm_extent_set_walk_hook_for_test(NULL, NULL);
+    if (c.started) pthread_join(c.th, NULL);
+    stm_test_info("beside the lookup: stat %s (%d), write + commit %s (%d, %d); "
+                  "read %d", c.stat_in_walk ? "done" : "waited", (int)c.stat_rc,
+                  c.write_in_walk ? "done" : "waited", (int)c.write_rc,
+                  (int)c.commit_rc, (int)rs);
+    STM_ASSERT_OK(rs);
+    STM_ASSERT(c.started);
+    STM_ASSERT(c.stat_in_walk);
+    STM_ASSERT(c.write_in_walk);
+    STM_ASSERT_OK(c.write_rc);
+    STM_ASSERT_OK(c.commit_rc);
+    STM_ASSERT_EQ(n, sizeof got);
+    STM_ASSERT(memcmp(got, a, sizeof a) == 0);
+    pthread_cond_destroy(&c.cv);
+    pthread_mutex_destroy(&c.mu);
+    testpool_teardown(&src);
+}
+
+/* ---- The walked tree's nodes outlive commits that free and reuse ----
+ * With no lock held, commits run beside a snapshot's walk, freeing nodes and
+ * giving them out again. Beside the walk: the oldest snapshot is deleted, a
+ * newer one is taken and deleted (its lists move down onto the walked one),
+ * and four rounds overwrite every extent and commit. Every node of the walked
+ * snapshot's tree stays allocated, and the stream is the snapshot. The
+ * control, one variable away: the hook drops the walk's long hold and deletes
+ * the walked snapshot too, and some of its nodes are then free. */
+#include <stratum/bootstrap.h>
+
+#define NR_EXTENTS 300u
+
+typedef struct {
+    testpool   *src;
+    uint64_t    snap, older;
+    bool        control;
+    int         fired;
+    stm_status  rc;
+    uint64_t   *nodes;
+    size_t      n_nodes, cap, gone;
+} nr_ctx;
+
+static void nr_fill(uint8_t *buf, uint32_t i, uint32_t round)
+{
+    memset(buf, (int)(uint8_t)(i * 7u + round * 61u + 1u), 4096);
+}
+
+static void nr_note(nr_ctx *c, stm_status s)
+{
+    if (c->rc == STM_OK && s != STM_OK) c->rc = s;
+}
+
+static stm_status nr_write_all(stm_fs *fs, uint32_t round, bool even_only)
+{
+    uint8_t buf[4096];
+    for (uint32_t i = 0; i < NR_EXTENTS; i++) {
+        if (even_only && (i & 1u)) continue;
+        nr_fill(buf, i, round);
+        stm_status s = stm_fs_write(fs, 1, 1, (uint64_t)i * 8192u, buf, sizeof buf);
+        if (s != STM_OK) return s;
+    }
+    return STM_OK;
+}
+
+static int nr_node_cb(uint64_t paddr, void *arg)
+{
+    nr_ctx *c = arg;
+    if (c->n_nodes == c->cap) {
+        size_t cap = c->cap ? c->cap * 2u : 16u;
+        uint64_t *v = realloc(c->nodes, cap * sizeof *v);
+        if (!v) return 1;
+        c->nodes = v;
+        c->cap = cap;
+    }
+    c->nodes[c->n_nodes++] = paddr;
+    return 0;
+}
+
+static stm_status nr_walk_hook(uint64_t ds, const struct stm_btree_engine *eng,
+                               void *arg)
+{
+    nr_ctx *c = arg;
+    (void)ds;
+    if (eng != NULL || c->fired++ != 0) return STM_OK;
+    stm_fs *fs = c->src->fs;
+    stm_sync *sync = stm_fs_sync_for_test(fs);
+    size_t freed = 0;
+    uint64_t later = 0;
+    nr_note(c, stm_fs_delete_snapshot(fs, c->older, &freed));
+    nr_note(c, stm_fs_create_snapshot(fs, 1, "later", 5, &later));
+    nr_note(c, stm_fs_delete_snapshot(fs, later, &freed));
+    if (c->control) {
+        nr_note(c, stm_snapshot_long_release(stm_sync_snapshot_index(sync), c->snap));
+        nr_note(c, stm_fs_delete_snapshot(fs, c->snap, &freed));
+    }
+    for (uint32_t r = 0; r < 4u; r++) {
+        nr_note(c, nr_write_all(fs, 3u + r, false));
+        nr_note(c, stm_fs_commit(fs));
+    }
+    stm_bootstrap *boot = stm_alloc_bootstrap(stm_sync_alloc(sync, 0));
+    for (size_t k = 0; k < c->n_nodes; k++) {
+        bool al = true;
+        nr_note(c, stm_bootstrap_is_allocated(boot, c->nodes[k], &al));
+        if (!al) c->gone++;
+    }
+    return STM_OK;
+}
+
+STM_TEST(send_walk_keeps_its_tree_through_commits_that_reuse_nodes) {
+    for (int leg = 0; leg < 2; leg++) {
+        const bool control = leg == 1;
+        testpool src;
+        testpool_setup_sz(&src, control ? "nrc_src" : "nrw_src", POOL_UUID_SRC,
+                          UINT64_C(64) * 1024u * 1024u);
+        testpool tgt;
+        testpool_setup_sz(&tgt, control ? "nrc_tgt" : "nrw_tgt", POOL_UUID_TGT,
+                          UINT64_C(64) * 1024u * 1024u);
+        nr_ctx c;
+        memset(&c, 0, sizeof c);
+        c.src = &src;
+        c.control = control;
+        STM_ASSERT_OK(nr_write_all(src.fs, 0u, false));
+        STM_ASSERT_OK(stm_fs_commit(src.fs));
+        STM_ASSERT_OK(stm_fs_create_snapshot(src.fs, 1, "o", 1, &c.older));
+        STM_ASSERT_OK(nr_write_all(src.fs, 1u, true));
+        STM_ASSERT_OK(stm_fs_commit(src.fs));
+        STM_ASSERT_OK(stm_fs_create_snapshot(src.fs, 1, "s", 1, &c.snap));
+        STM_ASSERT_OK(nr_write_all(src.fs, 2u, false));
+        STM_ASSERT_OK(stm_fs_commit(src.fs));
+        stm_sync *sync = stm_fs_sync_for_test(src.fs);
+        stm_snapshot_entry e;
+        STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(sync), c.snap, &e));
+        STM_ASSERT_OK(stm_dataset_index_collect_engine_paddrs_at(
+            stm_sync_dataset_index(sync), 1, e.tree_root_paddr, e.root_gen,
+            e.root_csum, nr_node_cb, &c));
+
+        stm_extent_set_walk_hook_for_test(nr_walk_hook, &c);
+        stm_send_handle *sh = NULL;
+        const stm_status is = stm_send_init(sync, 1, 0, c.snap, &sh);
+        stm_extent_set_walk_hook_for_test(NULL, NULL);
+        stm_test_info("%s: the walked tree has %zu nodes, %zu free after the "
+                      "commits beside the walk; hook %d, init %d",
+                      control ? "control" : "held", c.n_nodes, c.gone,
+                      (int)c.rc, (int)is);
+        STM_ASSERT(c.n_nodes >= 3u);
+        STM_ASSERT(c.fired >= 1);
+        STM_ASSERT_OK(c.rc);
+        if (!control) {
+            STM_ASSERT_EQ(c.gone, (size_t)0);
+            STM_ASSERT_OK(is);
+            if (sh) hold_stream_to(sh, &tgt);
+            stm_send_close(sh);
+            uint8_t want[4096], got[4096];
+            size_t bad = 0;
+            for (uint32_t i = 0; i < NR_EXTENTS; i++) {
+                size_t n = 0;
+                nr_fill(want, i, (i & 1u) ? 0u : 1u);
+                if (stm_fs_read(tgt.fs, 1, 1, (uint64_t)i * 8192u, got, sizeof got,
+                                &n) != STM_OK || n != sizeof got ||
+                    memcmp(got, want, sizeof want) != 0)
+                    bad++;
+            }
+            STM_ASSERT_EQ(bad, (size_t)0);
+        } else {
+            STM_ASSERT(c.gone > 0u);
+            stm_send_close(is == STM_OK ? sh : NULL);
+        }
+        free(c.nodes);
+        testpool_teardown(&src);
+        testpool_teardown(&tgt);
+    }
+}
+
+/* Snapshot walks run side by side now that no index lock serialises them:
+ * four sends of two snapshots at once, beside writes and commits, each walk
+ * its own throwaway engine. All succeed, and no long hold is left. Under TSan
+ * a race in the private engines' path shows here. */
+typedef struct {
+    stm_sync   *sync;
+    uint64_t    snap;
+    stm_status  rc;
+} cw_arg;
+
+static void *cw_thread(void *arg)
+{
+    cw_arg *a = arg;
+    for (int k = 0; k < 4 && a->rc == STM_OK; k++) {
+        stm_send_handle *sh = NULL;
+        a->rc = stm_send_init(a->sync, 1, 0, a->snap, &sh);
+        stm_send_close(a->rc == STM_OK ? sh : NULL);
+    }
+    return NULL;
+}
+
+STM_TEST(snapshot_sends_walk_side_by_side) {
+    testpool src;
+    testpool_setup_sz(&src, "cws_src", POOL_UUID_SRC, UINT64_C(64) * 1024u * 1024u);
+    uint64_t s1 = 0, s2 = 0;
+    STM_ASSERT_OK(nr_write_all(src.fs, 0u, false));
+    STM_ASSERT_OK(stm_fs_commit(src.fs));
+    STM_ASSERT_OK(stm_fs_create_snapshot(src.fs, 1, "s1", 2, &s1));
+    STM_ASSERT_OK(nr_write_all(src.fs, 1u, true));
+    STM_ASSERT_OK(stm_fs_commit(src.fs));
+    STM_ASSERT_OK(stm_fs_create_snapshot(src.fs, 1, "s2", 2, &s2));
+    stm_sync *sync = stm_fs_sync_for_test(src.fs);
+    cw_arg args[4];
+    pthread_t th[4];
+    bool started[4] = { false, false, false, false };
+    for (int i = 0; i < 4; i++) {
+        args[i] = (cw_arg){ .sync = sync, .snap = (i & 1) ? s2 : s1, .rc = STM_OK };
+        started[i] = pthread_create(&th[i], NULL, cw_thread, &args[i]) == 0;
+    }
+    stm_status wr = STM_OK;
+    for (uint32_t r = 0; r < 3u && wr == STM_OK; r++) {
+        wr = nr_write_all(src.fs, 2u + r, true);
+        if (wr == STM_OK) wr = stm_fs_commit(src.fs);
+    }
+    for (int i = 0; i < 4; i++)
+        if (started[i]) pthread_join(th[i], NULL);
+    stm_test_info("side by side: sends %d %d %d %d, writes + commits %d",
+                  (int)args[0].rc, (int)args[1].rc, (int)args[2].rc,
+                  (int)args[3].rc, (int)wr);
+    for (int i = 0; i < 4; i++) {
+        STM_ASSERT(started[i]);
+        STM_ASSERT_OK(args[i].rc);
+    }
+    STM_ASSERT_OK(wr);
+    stm_snapshot_entry e;
+    STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(sync), s1, &e));
+    STM_ASSERT_EQ(e.long_holds, 0u);
+    STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(sync), s2, &e));
+    STM_ASSERT_EQ(e.long_holds, 0u);
+    testpool_teardown(&src);
 }
 
 STM_TEST_MAIN("send_recv")

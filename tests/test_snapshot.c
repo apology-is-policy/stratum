@@ -292,8 +292,8 @@ STM_TEST(snap_long_hold_refuses_both_deletes) {
 }
 
 /* A claim checks every id unheld and marks them all, or marks none; while
- * marked no hold of either kind is taken, and the delete of a rollback still
- * goes through. */
+ * marked a hold of either kind answers STM_EBUSY, and the delete of a
+ * rollback still goes through. */
 STM_TEST(snap_claim_is_all_or_none_and_turns_holds_away) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
@@ -315,8 +315,8 @@ STM_TEST(snap_claim_is_all_or_none_and_turns_holds_away) {
     STM_ASSERT_OK(stm_snapshot_long_release(idx, ids[1]));
 
     STM_ASSERT_OK(stm_snapshot_claim(idx, ids, 2));
-    STM_ASSERT_ERR(stm_snapshot_long_hold(idx, ids[0]), STM_ENOENT);
-    STM_ASSERT_ERR(stm_snapshot_hold(idx, ids[1]), STM_ENOENT);
+    STM_ASSERT_ERR(stm_snapshot_long_hold(idx, ids[0]), STM_EBUSY);
+    STM_ASSERT_ERR(stm_snapshot_hold(idx, ids[1]), STM_EBUSY);
     STM_ASSERT_ERR(stm_snapshot_claim(idx, ids, 1), STM_EBUSY);
     STM_ASSERT_OK(snap_delete_past_rollback_simple(idx, ids[0]));
     stm_snapshot_unclaim(idx, ids, 2);

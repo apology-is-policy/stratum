@@ -1202,9 +1202,13 @@ stm_status stm_snapshot_hold(stm_snapshot_index *idx,
     if (!idx) return STM_EINVAL;
     must_lock(&idx->lock);
     size_t s = find_slot_locked(idx, snapshot_id);
-    if (s == (size_t)-1 || !idx->slots[s].present || idx->slots[s].claimed) {
+    if (s == (size_t)-1 || !idx->slots[s].present) {
         must_unlock(&idx->lock);
         return STM_ENOENT;
+    }
+    if (idx->slots[s].claimed) {
+        must_unlock(&idx->lock);
+        return STM_EBUSY;
     }
     /* hold_count is uint32_t; saturate at UINT32_MAX rather than wrap.
      * Realistic deployments will never approach 4B holds; guard
@@ -1243,9 +1247,13 @@ stm_status stm_snapshot_long_hold(stm_snapshot_index *idx,
     if (!idx) return STM_EINVAL;
     must_lock(&idx->lock);
     size_t s = find_slot_locked(idx, snapshot_id);
-    if (s == (size_t)-1 || !idx->slots[s].present || idx->slots[s].claimed) {
+    if (s == (size_t)-1 || !idx->slots[s].present) {
         must_unlock(&idx->lock);
         return STM_ENOENT;
+    }
+    if (idx->slots[s].claimed) {
+        must_unlock(&idx->lock);
+        return STM_EBUSY;
     }
     if (idx->slots[s].e.long_holds == UINT32_MAX) {
         must_unlock(&idx->lock);
