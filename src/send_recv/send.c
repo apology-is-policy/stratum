@@ -635,9 +635,11 @@ stm_status stm_send_init(stm_sync *sync,
      * no live tree, and its blocks stay while the snapshot does. A snapshot with no
      * tree (a zero root: an empty dataset's capture, or one made at the sync level
      * without a tree) streams the live tree, cut to its window.
-     * A snapshot's walk takes no index lock: its long hold keeps its delete, the
-     * only thing that frees the tree's nodes, out for the walk, so a failed walk is
-     * damage or a read error, never the snapshot gone. A snapshot deleted since its
+     * A captured tree's walk takes no index lock: the long hold keeps the
+     * snapshot's delete, the only thing that frees the tree's nodes, out for the
+     * walk, so a failed walk is damage or a read error, never the snapshot gone. A
+     * tree-less snapshot's walk is a full send's, under the extent lock; the long
+     * hold is taken all the same, so a claim answers alike. A snapshot deleted since its
      * lookup is not found; one a rollback has claimed is busy. Once the records are
      * copied the snapshot may go: the send hold keeps their blocks, and a CAS entry
      * or a key that goes with it before its lookup below answers the retryable

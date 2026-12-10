@@ -2657,12 +2657,15 @@ Holds are stored in a list attached to the snapshot entry.
 
 As built: a hold is a count on the entry (`hold_count`, written with the
 index; `stm_fs_hold_snapshot`), untagged. A send holds the snapshot it
-streams only while it walks the snapshot's tree, with a long hold kept in
-RAM only (`stm_snapshot_long_hold`; a crash drops it), which refuses the
-delete as a hold does: the walk takes no index lock, and only the delete
-frees the tree's nodes (OpenZFS's send long-holds its snapshot,
+streams only while it walks for it, with a long hold kept in RAM only
+(`stm_snapshot_long_hold`; a crash drops it), which refuses the delete as
+a hold does: the walk of the snapshot's tree takes no index lock, and only
+the delete frees the tree's nodes (OpenZFS's send long-holds its snapshot,
 `dsl_dataset_long_hold`, and a destroy of a long-held snapshot answers
-EBUSY). Past the walk the send's block hold keeps the stream's blocks, so
+EBUSY). A snapshot with no tree (a zero root: made by
+`stm_snapshot_create` without one, or an empty dataset's capture) streams
+the live tree cut to its window, walked as a full send's is, under the
+extent index's lock. Past the walk the send's block hold keeps the stream's blocks, so
 the snapshot may then be deleted while the stream runs; a COLD record's
 CAS entry or a key that goes with it before init has looked it up makes
 init answer `STM_EBUSY`, to be asked again. A rollback claims the newer

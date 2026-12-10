@@ -2015,8 +2015,8 @@ stm_status stm_fs_create_snapshot(stm_fs *fs, uint64_t dataset_id,
  *                  R106 P3-1 fix — docstring previously misclassified
  *                  this case as STM_EINVAL)
  *   STM_ENOENT  — snapshot_id unknown / already-deleted
- *   STM_EBUSY   — hold_count > 0, a long hold (a send's init reading
- *                 the snapshot's tree; stm_snapshot_long_hold) OR
+ *   STM_EBUSY   — hold_count > 0, a long hold (a send's init walking
+ *                 for the snapshot; stm_snapshot_long_hold) OR
  *                 clone-check cb reports a clone
  *
  * Refusals from FS_GUARD_WRITE:
@@ -2315,8 +2315,8 @@ stm_status stm_fs_reconcile_status(stm_fs *fs);
  * commit, or a count that cannot be set, wedges: crash-equivalent, and a
  * remount can ask again.
  *
- * A newer snapshot that is held (a long hold too: a send's init reading its
- * tree), or that a clone depends on, refuses STM_EBUSY before anything is
+ * A newer snapshot that is held (a long hold too: a send's init walking for
+ * it), or that a clone depends on, refuses STM_EBUSY before anything is
  * drained; from that check until their delete the newer snapshots are claimed
  * (stm_snapshot_claim), so no hold can land on one: a send's init answers
  * STM_EBUSY, and STM_ENOENT once the rollback has deleted it. One whose delete refused only after the swap
