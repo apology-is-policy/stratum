@@ -1185,7 +1185,6 @@ static stm_status ds_unwind_walk(uint64_t ds, const stm_btree_engine *eng, void 
     if ((uintptr_t)eng == ds_unwind_last) return STM_OK;   /* parked once already */
     ds_unwind_last = (uintptr_t)eng;
     atomic_fetch_add(&c->walks, 1u);
-    atomic_store(&c->retired, (uintptr_t)0);
     atomic_store(&c->parked_in, (uintptr_t)eng);
     for (int i = 0; i < 500 && atomic_load(&c->retired) != (uintptr_t)eng; i++)
         usleep(1000);
@@ -1202,14 +1201,20 @@ static stm_status ds_unwind_walk(uint64_t ds, const stm_btree_engine *eng, void 
     return STM_OK;
 }
 
-/* Only the engine a walk is parked in: it is pinned, so no other engine can
- * share its address, as one freed earlier could. */
+/* A retire stands until that engine is freed: an engine at a recycled
+ * address comes only after the free, so it never matches a stale retire. A
+ * retire before the walk's first record is still one under the walk: the
+ * walk resolved the engine inside its pin. */
 static void ds_unwind_life(const stm_btree_engine *eng, bool freed, void *arg)
 {
     ds_unwind_race *c = arg;
-    if ((uintptr_t)eng != atomic_load(&c->parked_in)) return;
-    if (!freed) atomic_store(&c->retired, (uintptr_t)eng);
-    else atomic_fetch_add(&c->freed_in_walk, 1u);
+    uintptr_t e = (uintptr_t)eng;
+    if (!freed) {
+        atomic_store(&c->retired, e);
+        return;
+    }
+    if (e == atomic_load(&c->parked_in)) atomic_fetch_add(&c->freed_in_walk, 1u);
+    (void)atomic_compare_exchange_strong(&c->retired, &e, (uintptr_t)0);
 }
 
 static void *ds_unwind_reclaim(void *arg)
