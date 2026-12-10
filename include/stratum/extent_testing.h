@@ -40,7 +40,8 @@ void stm_extent_set_paddr_walk_hook_for_test(stm_extent_paddr_walk_hook fn,
  * by the per-ino collect, by stm_extent_iter_ds_at's scan of a captured
  * tree and by the captured-tree lookups (stm_extent_index_lookup_at_root,
  * _lookup_or_next_at_root) (`engine` NULL for all three; the last two hold
- * no lock and no pin). A test
+ * no lock and no pin of their own, though stm_sync_read_extent_at_snap's
+ * fallback with no EBR handle calls the lookup under the sync's lock). A test
  * parks a walk inside the live engine with it, or fails the walk: a status
  * other than STM_OK ends it as a scan error would. On a live engine's walk
  * it runs pinned: it must not take the dataset index's lock there.

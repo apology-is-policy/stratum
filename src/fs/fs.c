@@ -16047,8 +16047,9 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * claim checks them all unheld and keeps any hold off them until the
      * detach below deletes them: a send takes its long hold with no fs
      * lock, and one landing after a bare check would stop the detach,
-     * wedged. A send that comes after the claim finds the snapshot gone.
-     * Every exit before the detach gives the claim back. */
+     * wedged. A send that comes after the claim answers STM_EBUSY, until
+     * the detach deletes the snapshot (STM_ENOENT after) or an exit gives
+     * the claim back: every exit before the detach does. */
     s = stm_snapshot_claim(sidx, newer_ids, n_newer);
     if (s != STM_OK) {
         free(newer_ids);

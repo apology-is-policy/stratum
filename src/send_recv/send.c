@@ -632,27 +632,32 @@ stm_status stm_send_init(stm_sync *sync,
     stm_extent_index *eidx = stm_sync_extent_index(sync);
     if (!eidx) { rc = STM_EINVAL; goto fail; }
     /* A snapshot's stream comes from its own tree: a record overwritten since is in
-     * no live tree, and its blocks stay while the snapshot does. A zero root is an
-     * empty capture: the snapshot's tree holds nothing, so neither does its stream.
-     * The walk takes no index lock: the snapshot's long hold keeps its delete, the
+     * no live tree, and its blocks stay while the snapshot does. A snapshot with no
+     * tree (a zero root: an empty dataset's capture, or one made at the sync level
+     * without a tree) streams the live tree, cut to its window.
+     * A snapshot's walk takes no index lock: its long hold keeps its delete, the
      * only thing that frees the tree's nodes, out for the walk, so a failed walk is
      * damage or a read error, never the snapshot gone. A snapshot deleted since its
-     * lookup is not found. Once the records are copied the snapshot may go: the
-     * send hold keeps their blocks, and a CAS entry or a key that goes with it
-     * before its lookup below answers the retryable STM_EBUSY. */
+     * lookup is not found; one a rollback has claimed is busy. Once the records are
+     * copied the snapshot may go: the send hold keeps their blocks, and a CAS entry
+     * or a key that goes with it before its lookup below answers the retryable
+     * STM_EBUSY. */
     SEND_INIT_HOOK(STM_SEND_INIT_HOOK_BEFORE_COLLECT);
     send_collect_ctx cc = { .h = h, .err = STM_OK };
     stm_status is = STM_OK;
     if (to_snap_id == 0) {
         is = stm_extent_iter_ds(eidx, dataset_id, &h->gen_max_incl,
                                 send_collect_cb, &cc);
-    } else if (to_entry.tree_root_paddr != 0) {
+    } else {
         is = stm_snapshot_long_hold(snap_idx, to_snap_id);
         if (is == STM_OK) {
-            is = stm_extent_iter_ds_at(eidx, dataset_id,
-                                       to_entry.tree_root_paddr,
-                                       to_entry.root_gen, to_entry.root_csum,
-                                       send_collect_cb, &cc);
+            is = to_entry.tree_root_paddr != 0
+                ? stm_extent_iter_ds_at(eidx, dataset_id,
+                                        to_entry.tree_root_paddr,
+                                        to_entry.root_gen, to_entry.root_csum,
+                                        send_collect_cb, &cc)
+                : stm_extent_iter_ds(eidx, dataset_id, NULL,
+                                     send_collect_cb, &cc);
             send_long_release(snap_idx, to_snap_id);
         }
     }
