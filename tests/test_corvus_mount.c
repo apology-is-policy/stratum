@@ -2061,9 +2061,9 @@ static stm_status seal_send_recv(stm_fs *fs, uint64_t src, uint64_t dst,
     stm_recv_handle *rh = NULL;
     static unsigned seq;
     char name[24];
-    const int len = snprintf(name, sizeof name, "send-%u", ++seq);
+    const int nlen = snprintf(name, sizeof name, "send-%u", ++seq);
     uint64_t snap = 0;
-    stm_status rc = stm_fs_create_snapshot(fs, src, name, (size_t)len, &snap);
+    stm_status rc = stm_fs_create_snapshot(fs, src, name, (size_t)nlen, &snap);
     if (rc != STM_OK) return rc;
     rc = stm_send_init(sync, src, 0, snap, &sh);
     if (rc != STM_OK) return rc;
