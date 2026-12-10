@@ -516,8 +516,8 @@ Rollback(s) ==
             /\ cold_dereffed' = cold_dereffed
                                 \union (live_cold_extents \ c_view)
                                 \union (snap_cold_dead[s] \ c_view)
-                                \union (UNION { snap_cold_dead[s2] : s2 \in newer_snaps }
-                                        \ c_view)
+                                \union ((UNION { snap_cold_dead[s2] : s2 \in newer_snaps })
+                                         \ c_view)
             /\ snap_cold_dead' = [s2 \in SnapIds |->
                                    IF s2 = s \/ s2 \in newer_snaps
                                    THEN {}
