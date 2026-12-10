@@ -2116,11 +2116,12 @@ STM_TEST(login_cold_scan_of_a_dataset_destroyed_between_slices_finds_none)
 
 /* A real rewritten node on a retired engine. The scan opens a fresh engine
  * (its root not yet read) and parks in its slow root load, inside its pin;
- * a rollback retires that engine, and the old root's next device read comes
- * back with a byte inverted, as a node the pool gave out again and another
- * write rewrote would. The root fails its checksum on the retired engine;
- * the slice resolves the engine again and reads the restored tree's COLD
- * record. */
+ * the engine is then retired (closed: a rollback's or a destroy's commit
+ * would read the root itself first, as any commit of an open engine does),
+ * and the old root's next device read comes back with a byte inverted, as
+ * a node the pool gave out again and another write rewrote would. The root
+ * fails its checksum on the retired engine; the slice resolves the engine
+ * again and reads the tree's COLD record. */
 typedef struct {
     stm_sync                         *sync;
     uint64_t                          ds;
@@ -2160,49 +2161,48 @@ static void *ds_rr_scanner(void *arg)
 STM_TEST(login_cold_scan_reading_a_retired_engines_rewritten_root_resolves_it_again)
 {
     ds_pool p;
-    uint64_t snap = 0;
-    stm_fs *fs = ds_cs_build_rollback("dst_cold_reread", &p, &snap);
+    stm_fs *fs = ds_build("dst_cold_reread", 0, &p);
     if (!fs) return;
     stm_sync *s = stm_fs_sync_for_test(fs);
+    stm_dataset_index *didx = stm_sync_dataset_index(s);
     stm_dataset_entry e;
     STM_ASSERT_OK(stm_fs_dataset_lookup(fs, p.b, &e));
-    const uint64_t old_root = e.di_tree_root;
-    STM_ASSERT(old_root != 0u);
+    const uint64_t root = e.di_tree_root;
+    STM_ASSERT(root != 0u);
     /* The scan's resolve opens a new engine, whose root nothing has read. */
-    STM_ASSERT_OK(stm_dataset_index_close_engine(stm_sync_dataset_index(s), p.b));
+    STM_ASSERT_OK(stm_dataset_index_close_engine(didx, p.b));
     static ds_rr_scan c;
     memset(&c, 0, sizeof c);
     c.sync = s;
     c.ds = p.b;
     c.rc = STM_EINVAL;
-    stm_extent_set_cold_slice_for_test(1u);
     stm_btree_engine_set_lifecycle_hook_for_test(ds_rr_life, &c);
     stm_btree_engine_set_cold_root_hook_for_test(ds_rr_cold_root, &c);
     c.started = pthread_create(&c.th, NULL, ds_rr_scanner, &c) == 0;
     for (int i = 0; i < 10000 && c.started && !atomic_load(&c.parked); i++)
         usleep(1000);
-    stm_status rb = atomic_load(&c.parked)
-                  ? stm_fs_rollback_snapshot(fs, p.b, snap, false) : STM_EINVAL;
+    stm_status cl = atomic_load(&c.parked)
+                  ? stm_dataset_index_close_engine(didx, p.b) : STM_EINVAL;
     struct stm_bdev *d = stm_fs_bdev_for_test(fs);
-    const uint64_t off = stm_paddr_offset(old_root) * 4096u;
-    if (rb == STM_OK) stm_bdev_inject_read_range(d, off, off + 4096u, 1, STM_OK);
+    const uint64_t off = stm_paddr_offset(root) * 4096u;
+    if (cl == STM_OK) stm_bdev_inject_read_range(d, off, off + 4096u, 1, STM_OK);
     atomic_store(&c.go, true);
     if (c.started) pthread_join(c.th, NULL);
     const uint32_t fired = stm_bdev_inject_read_range_fired(d);
     stm_bdev_inject_read_range_clear(d);
     stm_btree_engine_set_cold_root_hook_for_test(NULL, NULL);
     stm_btree_engine_set_lifecycle_hook_for_test(NULL, NULL);
-    stm_extent_set_cold_slice_for_test(0u);
     stm_test_info("cold scan over a retired engine's rewritten root: parked "
-                  "%d, retired %d, rewritten reads %u; rollback %d, scan %d, "
+                  "%d, retired %d, rewritten reads %u; close %d, scan %d, "
                   "cold %d", (int)atomic_load(&c.parked),
-                  (int)atomic_load(&c.retired), fired, (int)rb, (int)c.rc,
+                  (int)atomic_load(&c.retired), fired, (int)cl, (int)c.rc,
                   (int)c.has);
     STM_ASSERT(c.started);
     STM_ASSERT(atomic_load(&c.parked));
-    STM_ASSERT_OK(rb);
+    STM_ASSERT_OK(cl);
     STM_ASSERT(atomic_load(&c.retired));
-    /* The parked scan read the old root itself, after the retire. */
+    /* The parked scan read the root itself, after the retire, and the
+     * engine it resolved next read it whole. */
     STM_ASSERT_EQ(fired, 1u);
     STM_ASSERT_OK(c.rc);
     STM_ASSERT(c.has);
