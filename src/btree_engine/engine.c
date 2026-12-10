@@ -159,6 +159,7 @@ static stm_status engine_alloc(const stm_btree_store_vtable *vt, void *vt_ctx,
      * stm_btree_engine_lookup_concurrent) — publishes via load_root. */
     atomic_init(&eng->mvcc_root, (eng_node *)NULL);
     atomic_init(&eng->publish_seq, (uint64_t)0);
+    atomic_init(&eng->retired, false);
     /* 9.8-BE-prepend: the sticky concurrent-regime latch (see
      * engine_internal.h). */
     atomic_init(&eng->concurrent_regime, false);
@@ -304,6 +305,7 @@ void stm_btree_engine_retire(stm_btree_engine *eng)
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     lifecycle_note(eng, false);
 #endif
+    atomic_store_explicit(&eng->retired, true, memory_order_seq_cst);
     engine_implicit_abort_pending(eng);
     if (stm_ebr_retire(eng, engine_free_ram_cb) != STM_OK) {
         /* Retire-record OOM (~32 bytes): leak the engine rather than
@@ -312,6 +314,15 @@ void stm_btree_engine_retire(stm_btree_engine *eng)
         return;
     }
     (void)stm_ebr_try_advance();
+}
+
+/* The fence orders the caller's device read before the load, as
+ * engine_published_since's does. */
+bool stm_btree_engine_retired(const stm_btree_engine *eng)
+{
+    if (!eng) return false;
+    atomic_thread_fence(memory_order_seq_cst);
+    return atomic_load_explicit(&eng->retired, memory_order_acquire);
 }
 
 /* ========================================================================= */

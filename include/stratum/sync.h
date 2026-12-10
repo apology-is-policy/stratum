@@ -1451,9 +1451,10 @@ bool stm_sync_dataset_evicted_since(stm_sync *s, uint64_t dataset_id,
                                     uint64_t seq);
 
 /*
- * Whether `dataset_id` holds any COLD extent: a scan of its extents that
- * stops at the first, with no sort. Takes s->lock. Returns STM_EINVAL on
- * NULL or dataset 0, or the extent index's error.
+ * Whether `dataset_id` holds any COLD extent: stm_extent_ds_has_cold on the
+ * sync's extent index, which takes no lock (not s->lock either), so a
+ * commit or an extent writer never waits for it. Returns STM_EINVAL on NULL
+ * or dataset 0, or the extent index's error.
  */
 STM_MUST_USE
 stm_status stm_sync_dataset_has_cold(stm_sync *s, uint64_t dataset_id,

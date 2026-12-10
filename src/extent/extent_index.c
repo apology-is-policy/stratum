@@ -67,10 +67,10 @@
  * verbatim — the writer-side checks now consult one engine per
  * dataset rather than the single pool-global engine.
  *
- * Concurrency: a single mutex (idx->lock) guards the ds_idx
- * pointer AND every engine call — the btree_engine is single-
- * threaded (one handle, one thread at a time), and idx->lock IS
- * that serialization. The engine handle is BORROWED from the
+ * Concurrency: idx->lock serialises the extent writers, so each sees
+ * an extent op whole, and the ds_idx pointer is set once under it at
+ * the sync's open, before the index is shared (readers outside the
+ * lock read it after). The engine handle is BORROWED from the
  * dataset index per call; lifetime is safe because the fs.c layer
  * holds fs->global SH/EX across every extent op, and a destroy, a
  * rollback, a clone's root stamp and a create's unwind, which retire a
@@ -81,7 +81,11 @@
  * `stm_extent_ds_has_cold`. Each resolves its engine inside an EBR pin and
  * reads it with the _concurrent scan, so an engine retired under it
  * stays alive until it leaves (stm_btree_engine_retire defers the free
- * past the pin), and none of them makes the retire wait. A snapshot
+ * past the pin), and none of them makes the retire wait. The COLD scan
+ * takes no index lock at all: it reads in slices, each under its own pin
+ * and a fresh resolve, so no extent writer, commit or retire waits for it
+ * either, and it takes an answer that may miss a record moved beside it
+ * (stm_extent_ds_has_cold). A snapshot
  * send's `stm_extent_iter_ds_at` reads the captured tree through a
  * throwaway engine of its own, which nothing else can retire, under the
  * send's long hold on the snapshot and no index lock. Every
@@ -134,6 +138,7 @@
 
 #include <pthread.h>
 #include <sched.h>               /* sched_yield: CF-2c EBUSY retry */
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3035,9 +3040,26 @@ stm_status stm_extent_iter_ds(const stm_extent_index *idx,
     return STM_OK;
 }
 
+/* Records one slice of the COLD scan reads inside its EBR pin; the next
+ * slice takes a fresh pin and resolves the engine again. */
+#define EX_COLD_SLICE_RECORDS 256u
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+static _Atomic(uint32_t) cold_slice_for_test;
+
+void stm_extent_set_cold_slice_for_test(uint32_t records)
+{
+    atomic_store(&cold_slice_for_test, records);
+}
+#endif
+
 typedef struct {
     uint64_t   ds;
+    uint32_t   slice;        /* records the slice may read */
+    uint32_t   n;            /* records it read past */
     bool       found;
+    bool       have_last;
+    uint8_t    last[EX_KEY_LEN];
     stm_status err;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     const stm_btree_engine *eng;
@@ -3060,15 +3082,40 @@ static int ex_find_cold_cb(const void *k, size_t klen,
     memset(&r, 0, sizeof r);
     stm_status vs = ex_decode_value(v, vlen, c->ds, ino, off, &r);
     if (vs != STM_OK) { c->err = vs; return 1; }
-    if (r.kind != STM_EXTENT_KIND_COLD) return 0;
-    c->found = true;
-    return 1;
+    if (r.kind == STM_EXTENT_KIND_COLD) {
+        c->found = true;
+        return 1;
+    }
+    memcpy(c->last, k, EX_KEY_LEN);
+    c->have_last = true;
+    return ++c->n >= c->slice;
 }
 
-/* The login's promote asks this before it takes fs->global, so a destroy or
- * a rollback can retire the engine under the scan: as the send's walk, it
- * resolves the engine inside the pin that covers the scan. A scan that stops
- * at the first COLD record is safe to run again. */
+/* The key after `k` among keys of its length, in the engine's order (bytes
+ * compared as unsigned); false past the last. */
+static bool ex_key_after(uint8_t k[EX_KEY_LEN]) {
+    for (size_t i = EX_KEY_LEN; i-- > 0;) {
+        if (++k[i] != 0u) return true;
+    }
+    return false;
+}
+
+/* The login's promote asks this with no fs lock, and it takes no index lock
+ * either: extent writers, commits and the engine's retirers (a destroy, a
+ * rollback's swap, a close) never wait for it. It reads the engine in slices,
+ * each inside an EBR pin of its own that it resolves the engine in, from the
+ * key after the last one the slice before it read past; so the pin is short
+ * however large the dataset, and an engine retired under one slice is read
+ * no further than that slice's end. A retired engine's nodes go back to the
+ * pool, which can give one out again from the commit after next, with no
+ * regard for pins (only a full reserve's early reuse waits for them, and
+ * not past 50 ms), so a slice that spans two commits after the retire can
+ * meet one rewritten. Every node a read loads is checked against the
+ * checksum its parent (or the root pointer) holds before it is decrypted,
+ * so that read fails STM_ECORRUPT: from a retired engine the scan resolves
+ * the engine again and reads on from where it was, and from a live one
+ * (which heals a rewritten node inside its read) the failure stands. A
+ * dataset that is gone holds no COLD record. */
 stm_status stm_extent_ds_has_cold(const stm_extent_index *idx,
                                   uint64_t dataset_id, bool *out_has) {
     if (out_has) *out_has = false;
@@ -3080,20 +3127,24 @@ stm_status stm_extent_ds_has_cold(const stm_extent_index *idx,
     if (k1 != STM_OK || k2 != STM_OK) return k1 != STM_OK ? k1 : k2;
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) return STM_ENOMEM;
-
-    pthread_mutex_t *lock = ex_lock(idx);
-    must_lock(lock);
+    /* Bound once, at the sync's open, before the index is shared. */
     stm_extent_index *m = (stm_extent_index *)idx;
-    if (m->ds_idx == NULL) {
-        must_unlock(lock);
-        return STM_EINVAL;
-    }
-    ex_find_cold_ctx c;
-    stm_status ss = STM_EBUSY;
-    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
+    if (m->ds_idx == NULL) return STM_EINVAL;
+    uint32_t slice = EX_COLD_SLICE_RECORDS;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    uint32_t ts = atomic_load(&cold_slice_for_test);
+    if (ts != 0u) slice = ts;
+#endif
+
+    /* Failures in a row with no record read past between them. */
+    uint32_t busy = 0, stale = 0;
+    for (;;) {
+        ex_find_cold_ctx c;
         memset(&c, 0, sizeof c);
         c.ds = dataset_id;
+        c.slice = slice;
+        bool retired = false;
+        stm_status ss;
         stm_ebr_enter(ebr);
         stm_btree_engine *eng = NULL;
         stm_status es = ex_get_engine_pinned(m, ebr, dataset_id, &eng);
@@ -3105,19 +3156,35 @@ stm_status stm_extent_ds_has_cold(const stm_extent_index *idx,
                                                         lo, EX_KEY_LEN,
                                                         hi, EX_KEY_LEN,
                                                         ex_find_cold_cb, &c);
+            if (ss == STM_OK) ss = c.err;
+            if (ss == STM_ECORRUPT) retired = stm_btree_engine_retired(eng);
         } else {
             ss = es;
         }
         stm_ebr_exit(ebr);
-        if (es == STM_ENOENT) { must_unlock(lock); return STM_OK; }
-        if (ss != STM_EBUSY) break;
+        if (es == STM_ENOENT) return STM_OK;
+        if (c.found) {
+            *out_has = true;
+            return STM_OK;
+        }
+        if (c.have_last) {
+            memcpy(lo, c.last, EX_KEY_LEN);
+            if (!ex_key_after(lo)) return STM_OK;
+            busy = 0;
+            stale = 0;
+        }
+        if (ss == STM_OK) {
+            if (c.n < slice) return STM_OK;
+            continue;
+        }
+        if (ss == STM_EBUSY) {
+            if (++busy >= STM_BTREE_ENGINE_EBUSY_RETRY_MAX) return ss;
+        } else if (!retired ||
+                   ++stale >= STM_BTREE_ENGINE_EBUSY_RETRY_MAX) {
+            return ss;
+        }
         sched_yield();
     }
-    must_unlock(lock);
-    if (ss != STM_OK) return ss;
-    if (c.err != STM_OK) return c.err;
-    *out_has = c.found;
-    return STM_OK;
 }
 
 /* A captured tree changes only when its snapshot is deleted, which the

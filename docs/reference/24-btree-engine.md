@@ -85,6 +85,7 @@ stm_status stm_btree_engine_open  (const stm_btree_store_vtable *vt,
                                     stm_btree_engine **out_eng);
 void       stm_btree_engine_destroy(stm_btree_engine *eng);
 void       stm_btree_engine_retire(stm_btree_engine *eng);
+bool       stm_btree_engine_retired(const stm_btree_engine *eng);
 ```
 
 `create` starts with an in-memory empty-leaf root (dirty); nothing
@@ -710,7 +711,13 @@ unsafety). A pinned reader racing the paddr's DISK lifecycle
 with `STM_ECORRUPT`; when the engine's `publish_seq` moved since the
 descent began, a lookup restarts and a scan resumes from the current
 root (`engine_published_since`; on the legacy arm too,
-`engine_legacy_lookup_survives_a_reused_node`). On the clone arm the
+`engine_legacy_lookup_survives_a_reused_node`). A RETIRED engine
+publishes nothing more, so a node freed with it (a rollback's diverged
+nodes, a destroy's tree) that the pool gave out again surfaces as that
+`STM_ECORRUPT` with the count unmoved: the read is left to its caller,
+which asks `stm_btree_engine_retired` under its pin (set at retire,
+before any such node can be given out again) and, if it answers true,
+resolves the engine again (`stm_extent_ds_has_cold`). On the clone arm the
 finalize seals the old root's chain before it publishes and counts, so
 a descent that sees the new count restarts at the seal before it reads
 a node.

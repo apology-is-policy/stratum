@@ -768,6 +768,12 @@ struct stm_btree_engine {
      * the same root pointer, so the pointer cannot tell. */
     _Atomic(uint64_t)     publish_seq;
 
+    /* Set by stm_btree_engine_retire, before any node freed with the
+     * engine can be given out again (stm_btree_engine_retired). A retired
+     * engine publishes nothing more, so publish_seq cannot tell a pinned
+     * descent that a node it read was reused; this can. */
+    atomic_bool           retired;
+
     /* 9.8-BE-prepend (chunk 9): sticky concurrent-regime latch. Set
      * (release) by the first insert/delete_concurrent and never
      * cleared; read (acquire) by commit_flush to pick the CLONE commit

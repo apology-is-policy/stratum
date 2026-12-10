@@ -258,7 +258,7 @@ void stm_bootstrap_close(stm_bootstrap *a);
  * epoch a pinned reader has not yet left is waited for: the reserve
  * advances EBR (stm_ebr_try_advance) and naps for up to 50 ms on the
  * monotonic clock, then takes it anyway. A descent still pinned past that
- * (a long cold scan, a stopped thread) reads the rewritten node, fails its
+ * (a long live walk, a stopped thread) reads the rewritten node, fails its
  * Merkle gate and goes again from the current root (a lookup restarts, a
  * scan resumes after its last key), so the wait only spares it that
  * restart. There is no wait when even the held-back nodes could not

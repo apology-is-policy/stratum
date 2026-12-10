@@ -2797,10 +2797,12 @@ stm_status stm_fs_promote_policy_step(stm_fs *fs,
  * The /ctl/ driver calls it after each login's install, once the lease is
  * published, outside its lease lock, and logs what could not move.
  *
- * Cost: a dataset that is not user-sealed, or that holds no COLD extent,
- * costs a scan of its extents that stops at the first COLD one (no sort,
- * under s->lock and one EBR pin, which defers every reclamation in the
- * process while it runs). One that holds some is then collected whole under
+ * Cost: a dataset that is not user-sealed costs the seal check. A sealed
+ * one that holds no COLD extent costs a scan of its extents that stops at
+ * the first COLD one (stm_sync_dataset_has_cold: no sort and no lock, in
+ * slices each under a short EBR pin of its own; under extents changing
+ * beside it the scan can miss a record, which the next login takes up).
+ * One that holds some is then collected whole under
  * fs->global SH, and its files moved a step at a time, each step under SH,
  * the file's pin and one hold of s->lock, so a commit or a logout waits
  * for one step. It writes, and does not commit. It drains a file's buffered

@@ -495,7 +495,8 @@ Under `fs->global` EX, as a rollback:
    (`stm_dataset_destroy`), which retires the live engine. A walk
    outside every fs lock -- the scrub's, or the login's has_cold -- may
    be in that engine; it walks inside an EBR pin, so the retire neither
-   waits for it nor frees the engine under it. No send is: a send names
+   waits for it nor frees the engine under it (has_cold's next slice finds
+   the dataset gone, and answers none). No send is: a send names
    a snapshot, and a dataset with one refuses the destroy. A create that
    fails after its entry is minted unwinds the same way, and a clone's
    root is stamped the same way: the entry is visible from the mint on.

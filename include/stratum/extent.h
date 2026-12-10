@@ -1209,10 +1209,17 @@ stm_status stm_extent_iter_ds(const stm_extent_index *idx,
 /*
  * Whether `dataset_id` holds a COLD extent: `*out_has` is set true at the
  * first one found, in the engine's order, with no sort and no copy of the
- * set. Takes the index's lock and reads the engine inside an EBR pin, so a
- * caller outside fs->global is safe from a retire under the scan. Returns
- * STM_EINVAL on NULL or dataset 0, STM_ENOMEM, STM_EBUSY past the bounded
- * retry, or the scan's error.
+ * set. Takes no lock: it reads the engine in bounded slices, each inside an
+ * EBR pin it resolves the engine in, so a caller outside fs->global is safe
+ * from a retire under the scan, and no writer, commit or retire waits for
+ * it. The answer is the tree's as the scan passed it: true means a COLD
+ * record was there; false while extents change beside it can miss one that
+ * moved behind the scan (a shift of keys, a rollback's older tree), which
+ * the login's promote, the only caller, takes up at the next login. A
+ * dataset absent, or destroyed under the scan, holds none (STM_OK, false).
+ * Returns STM_EINVAL on NULL or dataset 0, STM_ENOMEM, STM_EBUSY past the
+ * bounded retry, or the scan's error (STM_ECORRUPT from a live engine;
+ * from a retired one the scan resolves the engine again).
  */
 STM_MUST_USE
 stm_status stm_extent_ds_has_cold(const stm_extent_index *idx,

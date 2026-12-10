@@ -423,6 +423,15 @@ more before its error stands: on the tree that replaced its own, or
 finding the dataset gone, which answers no records, as for a dataset
 absent at the start.
 
+`ds_has_cold(idx, ds, &has)` asks whether a dataset holds a COLD record
+(the login's promote, outside every fs lock) and takes no lock at all: it
+reads the engine in slices, each inside its own EBR pin and a fresh
+resolve, so no writer, commit or retire waits for it. A slice that fails
+`STM_ECORRUPT` on an engine retired under it resolves the engine again; on
+a live engine the failure stands. "None" under concurrent change may miss
+a record moved behind the scan; the promote takes it up at the next
+login (`29-concurrency.md`).
+
 ## Spec cross-reference
 
 | Spec | Pins |
