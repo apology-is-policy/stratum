@@ -3956,6 +3956,8 @@ static int ex_lookup_at_adapter(const void *k, size_t klen,
                                   const void *v, size_t vlen,
                                   void *ctx_) {
     ex_lookup_at_ctx *gc = ctx_;
+    static volatile unsigned long ex_lookup_visits;
+    ex_lookup_visits++;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (walk_hook) {
         stm_status hs = walk_hook(gc->ds, NULL, walk_hook_arg);
