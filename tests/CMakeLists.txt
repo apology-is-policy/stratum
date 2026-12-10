@@ -343,18 +343,62 @@ else()
                     "are not registered")
 endif()
 
-# ThreadSanitizer runs these binaries several times slower, and on macOS each
-# test's fork and exit cost a further ~180 ms (test_fs_phase8: 35 s in one
-# process, 88 s isolated, macOS tsan). Every TIMEOUT above is the hang bound for
-# the other builds; a tsan build scales each by one factor, read off the test
-# itself, so a timeout added later is scaled too.
+# Every TIMEOUT above is the hang bound on a CPU with AES instructions and no
+# sanitizer. Two things run these binaries several times slower, and each scales
+# every timeout by one factor, read off the test itself, so a timeout added
+# later is scaled too:
+# - a CPU without AES instructions: every metadata node is sealed with
+#   AEGIS-256, which libsodium then runs in software AES. Measured on a Pi 400
+#   (Cortex-A72) at ctest -j3, the slowest test against its cap was
+#   test_corvus_mount, 919 s = 5.1 x its 180 s; the factor below leaves that
+#   1.5 x. STM_TEST_TIMEOUT_SCALE=auto asks libsodium on the build host; a
+#   cross build cannot ask, and takes 1 unless given a number, as does a slow
+#   CPU that has AES instructions;
+# - ThreadSanitizer, and on macOS each test's fork and exit cost a further
+#   ~180 ms (test_fs_phase8: 35 s in one process, 88 s isolated, macOS tsan).
+set(STM_TEST_TIMEOUT_SCALE "auto" CACHE STRING
+    "Multiply every test TIMEOUT: auto (more on a CPU without AES instructions) or a whole number")
+set(STM_SOFT_AES_TIMEOUT_SCALE 8)
+set(_stm_scale 1)
+if(STM_TEST_TIMEOUT_SCALE STREQUAL "auto")
+    if(CMAKE_CROSSCOMPILING)
+        message(STATUS "test timeouts: a cross build cannot probe AES")
+    else()
+        unset(STM_AES_PROBE_RUN CACHE)
+        unset(STM_AES_PROBE_COMPILE CACHE)
+        try_run(STM_AES_PROBE_RUN STM_AES_PROBE_COMPILE
+                ${CMAKE_CURRENT_BINARY_DIR}/aes_probe
+                ${CMAKE_CURRENT_SOURCE_DIR}/aes_probe.c
+                LINK_LIBRARIES PkgConfig::LIBSODIUM
+                RUN_OUTPUT_VARIABLE _stm_hw_aes)
+        if(NOT STM_AES_PROBE_COMPILE OR NOT STM_AES_PROBE_RUN EQUAL 0)
+            message(FATAL_ERROR "test timeouts: the AES probe did not run; "
+                    "set STM_TEST_TIMEOUT_SCALE to a number")
+        endif()
+        string(STRIP "${_stm_hw_aes}" _stm_hw_aes)
+        if(_stm_hw_aes STREQUAL "0")
+            set(_stm_scale ${STM_SOFT_AES_TIMEOUT_SCALE})
+        elseif(NOT _stm_hw_aes STREQUAL "1")
+            message(FATAL_ERROR "test timeouts: the AES probe printed '${_stm_hw_aes}'")
+        endif()
+        message(STATUS "test timeouts: hardware AES ${_stm_hw_aes}")
+    endif()
+elseif(STM_TEST_TIMEOUT_SCALE MATCHES "^[1-9][0-9]*$")
+    set(_stm_scale ${STM_TEST_TIMEOUT_SCALE})
+else()
+    message(FATAL_ERROR "STM_TEST_TIMEOUT_SCALE must be auto or a whole number, "
+            "not '${STM_TEST_TIMEOUT_SCALE}'")
+endif()
 if(STM_SANITIZE STREQUAL "tsan")
-    set(STM_TSAN_TIMEOUT_SCALE 3)
+    math(EXPR _stm_scale "${_stm_scale} * 3")
+endif()
+message(STATUS "test timeouts: scale ${_stm_scale}")
+if(NOT _stm_scale EQUAL 1)
     get_property(_stm_tests DIRECTORY PROPERTY TESTS)
     foreach(_t IN LISTS _stm_tests)
         get_test_property(${_t} TIMEOUT _to)
         if(_to)
-            math(EXPR _to "${_to} * ${STM_TSAN_TIMEOUT_SCALE}")
+            math(EXPR _to "${_to} * ${_stm_scale}")
             set_tests_properties(${_t} PROPERTIES TIMEOUT ${_to})
         endif()
     endforeach()
