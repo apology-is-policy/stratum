@@ -13843,10 +13843,8 @@ stm_status stm_sync_dataset_has_cold(stm_sync *s, uint64_t dataset_id,
 {
     if (out_has) *out_has = false;
     if (!s || !out_has || dataset_id == 0) return STM_EINVAL;
-    pthread_mutex_lock(&s->lock);
-    stm_status rc = stm_extent_ds_has_cold(s->extent_idx, dataset_id, out_has);
-    pthread_mutex_unlock(&s->lock);
-    return rc;
+    /* extent_idx is set once at the open; the scan takes no lock. */
+    return stm_extent_ds_has_cold(s->extent_idx, dataset_id, out_has);
 }
 
 /* Per-ino aggregator state for the promote-policy collect pass.

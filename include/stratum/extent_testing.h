@@ -34,9 +34,9 @@ void stm_extent_set_paddr_walk_hook_for_test(stm_extent_paddr_walk_hook fn,
 
 /*
  * Called from the extent index's collect callback for every record it
- * visits: by stm_extent_iter_ds's walk of a dataset's live engine and
- * stm_extent_ds_has_cold's scan of it (the extent index's lock and an EBR
- * pin held; `engine` is the engine walked),
+ * visits: by stm_extent_iter_ds's walk of a dataset's live engine (the
+ * extent index's lock and an EBR pin held) and stm_extent_ds_has_cold's
+ * scan of it (an EBR pin and no lock held) (`engine` is the engine walked),
  * by the per-ino collect, by stm_extent_iter_ds_at's scan of a captured
  * tree and by the captured-tree lookups (stm_extent_index_lookup_at_root,
  * _lookup_or_next_at_root) (`engine` NULL for all three; the last two hold
@@ -52,6 +52,13 @@ typedef stm_status (*stm_extent_walk_hook)(uint64_t dataset_id,
                                            const struct stm_btree_engine *engine,
                                            void *arg);
 void stm_extent_set_walk_hook_for_test(stm_extent_walk_hook fn, void *arg);
+
+/*
+ * Make each slice of stm_extent_ds_has_cold's scan read at most `records`
+ * records past (0 restores the default), so a test can span slices with a
+ * small dataset.
+ */
+void stm_extent_set_cold_slice_for_test(uint32_t records);
 
 /*
  * Make the next stm_extent_shift_range_keys answer `fail` from its

@@ -1757,4 +1757,355 @@ STM_TEST(fs_a_walk_whose_dataset_is_destroyed_under_it_finds_it_gone)
     STM_ASSERT_EQ(fails, 1u);
 }
 
+/* The login's COLD scan holds no lock across its walk: parked in the walk
+ * at its first record, it waits up to 20 s for another thread to write a
+ * file of the dataset and commit. With the extent index's lock or the sync's
+ * held across the scan, the write or the commit waits for the scan, and the
+ * wait runs out. */
+typedef struct {
+    stm_fs         *fs;
+    const ds_pool  *p;
+    int             fired;
+    bool            started, write_done, write_in_scan;
+    stm_status      write_rc, commit_rc;
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    pthread_t       th;
+} ds_nl_scan;
+
+static _Thread_local bool ds_is_nl_scanner;
+
+static void *ds_nl_writer(void *arg)
+{
+    ds_nl_scan *c = arg;
+    uint8_t x[8192];
+    memset(x, 0x5A, sizeof x);
+    c->write_rc  = stm_fs_write(c->fs, c->p->b, c->p->f1, 9u * sizeof x, x,
+                                sizeof x);
+    c->commit_rc = stm_fs_commit(c->fs);
+    pthread_mutex_lock(&c->mu);
+    c->write_done = true;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+    return NULL;
+}
+
+static stm_status ds_nl_walk(uint64_t ds, const stm_btree_engine *eng, void *arg)
+{
+    ds_nl_scan *c = arg;
+    if (!ds_is_nl_scanner || ds != c->p->b || eng == NULL || c->fired++ != 0)
+        return STM_OK;
+    if (pthread_create(&c->th, NULL, ds_nl_writer, c) != 0) return STM_OK;
+    c->started = true;
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 20;
+    pthread_mutex_lock(&c->mu);
+    while (!c->write_done)
+        if (pthread_cond_timedwait(&c->cv, &c->mu, &until) != 0) break;
+    c->write_in_scan = c->write_done;
+    pthread_mutex_unlock(&c->mu);
+    return STM_OK;
+}
+
+STM_TEST(login_cold_scan_holds_no_lock_across_its_walk)
+{
+    ds_pool p;
+    stm_fs *fs = ds_build("dst_cold_nolock", 0, &p);
+    if (!fs) return;
+    static ds_nl_scan c;
+    memset(&c, 0, sizeof c);
+    c.fs = fs;
+    c.p = &p;
+    pthread_mutex_init(&c.mu, NULL);
+    pthread_cond_init(&c.cv, NULL);
+    stm_extent_set_walk_hook_for_test(ds_nl_walk, &c);
+    ds_is_nl_scanner = true;
+    bool has = false;
+    stm_status rc = stm_sync_dataset_has_cold(stm_fs_sync_for_test(fs), p.b, &has);
+    ds_is_nl_scanner = false;
+    stm_extent_set_walk_hook_for_test(NULL, NULL);
+    if (c.started) pthread_join(c.th, NULL);
+    stm_test_info("beside the cold scan: write + commit %s (%d, %d); scan %d, "
+                  "cold %d", c.write_in_scan ? "done" : "waited",
+                  (int)c.write_rc, (int)c.commit_rc, (int)rc, (int)has);
+    STM_ASSERT(c.started);
+    STM_ASSERT(c.write_in_scan);
+    STM_ASSERT_OK(c.write_rc);
+    STM_ASSERT_OK(c.commit_rc);
+    STM_ASSERT_OK(rc);
+    STM_ASSERT(has);
+    pthread_cond_destroy(&c.cv);
+    pthread_mutex_destroy(&c.mu);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    ds_done();
+}
+
+/* Each slice of the COLD scan pins EBR afresh: one record a slice, and at
+ * the k-th record the scan waits (up to 2 s) for the epoch to reach k past
+ * the one it read at the first, while another thread drives the advance. A
+ * pin held across the slices lets the epoch move one past it, no further. */
+typedef struct {
+    uint64_t    ds;
+    uint64_t    first;
+    unsigned    visits, reached;
+    atomic_bool stop;
+} ds_ep_scan;
+
+static _Thread_local bool ds_is_ep_scanner;
+
+static stm_status ds_ep_walk(uint64_t ds, const stm_btree_engine *eng, void *arg)
+{
+    ds_ep_scan *c = arg;
+    if (!ds_is_ep_scanner || ds != c->ds || eng == NULL) return STM_OK;
+    if (c->visits++ == 0u) c->first = stm_ebr_current_epoch();
+    uint64_t want = c->first + c->visits;
+    for (int i = 0; i < 2000 && stm_ebr_current_epoch() < want; i++)
+        usleep(1000);
+    if (stm_ebr_current_epoch() >= want) c->reached++;
+    return STM_OK;
+}
+
+static void *ds_ep_advancer(void *arg)
+{
+    ds_ep_scan *c = arg;
+    while (!atomic_load(&c->stop)) {
+        (void)stm_ebr_try_advance();
+        usleep(200);
+    }
+    return NULL;
+}
+
+STM_TEST(login_cold_scan_lets_the_epoch_advance_between_slices)
+{
+    ds_pool p;
+    stm_fs *fs = ds_build("dst_cold_epoch", 0, &p);
+    if (!fs) return;
+    static ds_ep_scan c;
+    memset(&c, 0, sizeof c);
+    c.ds = p.b;
+    pthread_t at;
+    STM_ASSERT(pthread_create(&at, NULL, ds_ep_advancer, &c) == 0);
+    stm_extent_set_cold_slice_for_test(1u);
+    stm_extent_set_walk_hook_for_test(ds_ep_walk, &c);
+    ds_is_ep_scanner = true;
+    bool has = false;
+    stm_status rc = stm_sync_dataset_has_cold(stm_fs_sync_for_test(fs), p.b, &has);
+    ds_is_ep_scanner = false;
+    stm_extent_set_walk_hook_for_test(NULL, NULL);
+    stm_extent_set_cold_slice_for_test(0u);
+    atomic_store(&c.stop, true);
+    pthread_join(at, NULL);
+    stm_test_info("cold scan of one record a slice: %u records, the epoch "
+                  "moved on at %u; scan %d, cold %d", c.visits, c.reached,
+                  (int)rc, (int)has);
+    STM_ASSERT_OK(rc);
+    STM_ASSERT(has);
+    STM_ASSERT(c.visits >= 3u);
+    STM_ASSERT_EQ(c.reached, c.visits);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    ds_done();
+}
+
+/* A COLD scan of one record a slice, run on its own thread and parked at its
+ * first record in the dataset's engine until the test lets it go (bounded),
+ * so a rollback or a destroy can retire that engine between its slices. */
+enum { DS_CS_PLAIN, DS_CS_FAIL_RETIRED, DS_CS_FAIL_LIVE };
+
+typedef struct {
+    stm_sync               *sync;
+    uint64_t                ds;
+    const stm_btree_engine *watched;
+    int                     mode;
+    atomic_bool             parked, go, retired, freed, saw_other, failed;
+    stm_status              rc;
+    bool                    has, started;
+    pthread_t               th;
+} ds_cs_scan;
+
+static _Thread_local bool ds_is_cs_scanner;
+
+static stm_status ds_cs_walk(uint64_t ds, const stm_btree_engine *eng, void *arg)
+{
+    ds_cs_scan *c = arg;
+    if (!ds_is_cs_scanner || ds != c->ds || eng == NULL) return STM_OK;
+    /* Once the watched engine is freed its address can come back on
+     * another. */
+    if (eng != c->watched || atomic_load(&c->freed)) {
+        atomic_store(&c->saw_other, true);
+        return STM_OK;
+    }
+    if (c->mode == DS_CS_FAIL_LIVE) {
+        if (atomic_exchange(&c->failed, true)) return STM_OK;
+        return STM_ECORRUPT;
+    }
+    if (atomic_exchange(&c->parked, true)) return STM_OK;
+    for (int i = 0; i < 10000 && !atomic_load(&c->go); i++)
+        usleep(1000);
+    if (c->mode == DS_CS_FAIL_RETIRED && atomic_load(&c->retired) &&
+        !atomic_exchange(&c->failed, true))
+        return STM_ECORRUPT;
+    return STM_OK;
+}
+
+static void ds_cs_life(const stm_btree_engine *eng, bool freed, void *arg)
+{
+    ds_cs_scan *c = arg;
+    if (eng != c->watched) return;
+    atomic_store(freed ? &c->freed : &c->retired, true);
+}
+
+static void *ds_cs_scanner(void *arg)
+{
+    ds_cs_scan *c = arg;
+    ds_is_cs_scanner = true;
+    c->rc = stm_sync_dataset_has_cold(c->sync, c->ds, &c->has);
+    return NULL;
+}
+
+/* Arms the scan on dataset `ds` of `fs`, starts it and waits (bounded) for
+ * it to park. */
+static void ds_cs_start(ds_cs_scan *c, stm_fs *fs, uint64_t ds, int mode)
+{
+    memset(c, 0, sizeof *c);
+    c->sync = stm_fs_sync_for_test(fs);
+    c->ds = ds;
+    c->mode = mode;
+    c->rc = STM_EINVAL;
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_dataset_index_get_engine(stm_sync_dataset_index(c->sync),
+                                               ds, &eng));
+    c->watched = eng;
+    stm_extent_set_cold_slice_for_test(1u);
+    stm_btree_engine_set_lifecycle_hook_for_test(ds_cs_life, c);
+    stm_extent_set_walk_hook_for_test(ds_cs_walk, c);
+    c->started = pthread_create(&c->th, NULL, ds_cs_scanner, c) == 0;
+    if (mode == DS_CS_FAIL_LIVE) return;
+    for (int i = 0; i < 10000 && c->started && !atomic_load(&c->parked); i++)
+        usleep(1000);
+}
+
+static void ds_cs_finish(ds_cs_scan *c)
+{
+    atomic_store(&c->go, true);
+    if (c->started) pthread_join(c->th, NULL);
+    stm_extent_set_walk_hook_for_test(NULL, NULL);
+    stm_btree_engine_set_lifecycle_hook_for_test(NULL, NULL);
+    stm_extent_set_cold_slice_for_test(0u);
+}
+
+/* Dataset b's COLD record kept in a snapshot and gone from the live tree. */
+static stm_fs *ds_cs_build_rollback(const char *tag, ds_pool *p, uint64_t *snap)
+{
+    stm_fs *fs = ds_build(tag, 0, p);
+    if (!fs) return NULL;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, p->b, "keep", 4, snap));
+    STM_ASSERT_OK(stm_fs_unlink(fs, p->b, p->rb, (const uint8_t *)"fc", 2));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    bool has = true;
+    STM_ASSERT_OK(stm_sync_dataset_has_cold(stm_fs_sync_for_test(fs), p->b, &has));
+    /* The live tree holds no COLD record, or the scan below would find
+     * one without reading the restored tree. */
+    STM_ASSERT(!has);
+    return fs;
+}
+
+static void ds_cs_rollback_case(const char *tag, int mode)
+{
+    ds_pool p;
+    uint64_t snap = 0;
+    stm_fs *fs = ds_cs_build_rollback(tag, &p, &snap);
+    if (!fs) return;
+    static ds_cs_scan c;
+    ds_cs_start(&c, fs, p.b, mode);
+    stm_status rb = atomic_load(&c.parked)
+                  ? stm_fs_rollback_snapshot(fs, p.b, snap, false) : STM_EINVAL;
+    ds_cs_finish(&c);
+    stm_test_info("cold scan across a rollback: parked %d, retired %d, failed "
+                  "%d, read the new tree %d; rollback %d, scan %d, cold %d",
+                  (int)atomic_load(&c.parked), (int)atomic_load(&c.retired),
+                  (int)atomic_load(&c.failed), (int)atomic_load(&c.saw_other),
+                  (int)rb, (int)c.rc, (int)c.has);
+    STM_ASSERT(c.started);
+    STM_ASSERT(atomic_load(&c.parked));
+    STM_ASSERT_OK(rb);
+    STM_ASSERT(atomic_load(&c.retired));
+    if (mode == DS_CS_FAIL_RETIRED) STM_ASSERT(atomic_load(&c.failed));
+    /* The slices after the swap read the restored tree, and its COLD. */
+    STM_ASSERT_OK(c.rc);
+    STM_ASSERT(atomic_load(&c.saw_other));
+    STM_ASSERT(c.has);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    ds_done();
+}
+
+STM_TEST(login_cold_scan_reads_the_restored_tree_after_a_rollback_between_slices)
+{
+    ds_cs_rollback_case("dst_cold_rb", DS_CS_PLAIN);
+}
+
+/* A slice that fails STM_ECORRUPT on an engine retired under it, as a read
+ * of a node the pool gave out again would, resolves the engine again. */
+STM_TEST(login_cold_scan_failing_on_a_retired_engine_resolves_it_again)
+{
+    ds_cs_rollback_case("dst_cold_rbfail", DS_CS_FAIL_RETIRED);
+}
+
+/* The same failure on the dataset's live engine is the tree's own: it
+ * stands, though a second read would pass. */
+STM_TEST(login_cold_scan_failing_on_a_live_engine_answers_it)
+{
+    ds_pool p;
+    stm_fs *fs = ds_build("dst_cold_livefail", 0, &p);
+    if (!fs) return;
+    static ds_cs_scan c;
+    ds_cs_start(&c, fs, p.b, DS_CS_FAIL_LIVE);
+    ds_cs_finish(&c);
+    bool has = false;
+    stm_status again = stm_sync_dataset_has_cold(stm_fs_sync_for_test(fs), p.b,
+                                                 &has);
+    stm_test_info("cold scan failing on the live engine: scan %d (cold %d), "
+                  "retired %d; again %d (cold %d)", (int)c.rc, (int)c.has,
+                  (int)atomic_load(&c.retired), (int)again, (int)has);
+    STM_ASSERT(c.started);
+    STM_ASSERT(atomic_load(&c.failed));
+    STM_ASSERT(!atomic_load(&c.retired));
+    STM_ASSERT_ERR(c.rc, STM_ECORRUPT);
+    STM_ASSERT(!c.has);
+    STM_ASSERT_OK(again);
+    STM_ASSERT(has);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    ds_done();
+}
+
+/* A dataset destroyed between two slices of the scan holds no COLD record:
+ * the next slice finds it gone. */
+STM_TEST(login_cold_scan_of_a_dataset_destroyed_between_slices_finds_none)
+{
+    ds_pool p;
+    stm_fs *fs = ds_build("dst_cold_gone", 0, &p);
+    if (!fs) return;
+    static ds_cs_scan c;
+    ds_cs_start(&c, fs, p.b, DS_CS_PLAIN);
+    stm_fs_destroy_report rep;
+    stm_status drc = atomic_load(&c.parked)
+                   ? stm_fs_destroy_dataset(fs, p.b, &rep) : STM_EINVAL;
+    ds_cs_finish(&c);
+    stm_test_info("cold scan across a destroy: parked %d, retired %d, read "
+                  "another engine %d; destroy %d, scan %d, cold %d",
+                  (int)atomic_load(&c.parked), (int)atomic_load(&c.retired),
+                  (int)atomic_load(&c.saw_other), (int)drc, (int)c.rc,
+                  (int)c.has);
+    STM_ASSERT(c.started);
+    STM_ASSERT(atomic_load(&c.parked));
+    STM_ASSERT_OK(drc);
+    STM_ASSERT(atomic_load(&c.retired));
+    STM_ASSERT_OK(c.rc);
+    STM_ASSERT(!c.has);
+    STM_ASSERT(!atomic_load(&c.saw_other));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    ds_done();
+}
+
 STM_TEST_MAIN("fs_destroy")

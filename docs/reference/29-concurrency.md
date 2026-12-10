@@ -362,13 +362,27 @@ policies, all sharing `STM_BTREE_ENGINE_EBUSY_RETRY_MAX` = 64
   it reuses them. Both are latency and memory, not correctness (OPEN-BUGS
   (db) owns bounding them).
 - **`stm_extent_ds_has_cold`** (asked by the login's promote before it
-  takes `fs->global`) runs the same shape: concurrent + retry with a ctx
-  reset, the engine resolved inside each attempt's pin, under the extent
-  index's lock. Its callback stops at the first COLD record, so an attempt
-  that went again answers the same. It runs at every login of a
-  user-sealed home, where the usual answer is "none": a walk of every
-  extent record, under `s->lock` (every commit waits), the extent lock and
-  one process-wide EBR pin (OPEN-BUGS (db)).
+  takes `fs->global`, at every login of a user-sealed home, where the
+  usual answer is "none": a walk of every extent record) takes no lock:
+  not `s->lock`, not the extent index's. It reads the engine in slices of
+  at most 256 records, each inside an EBR pin of its own that it resolves
+  the engine in (`stm_dataset_index_get_engine_pinned`), from the key
+  after the last record the slice before it read past; so no commit,
+  extent writer or retire waits for it, and the pin is short however
+  large the dataset. An engine retired under a slice (a rollback's swap, a
+  destroy, a close) is read no further than that slice's end. Its nodes
+  go back to the pool, which hands one out again only once every pin from
+  its free has gone, or at once under ENOSPC; a read of one that was
+  rewritten fails its checksum, and since a retired engine publishes
+  nothing more, the engine's own heal (`publish_seq`) cannot see it: a
+  slice that fails `STM_ECORRUPT` asks `stm_btree_engine_retired` under
+  its pin, and on a retired engine resolves the engine again and reads on
+  from where it was; on a live one the failure is the tree's and stands.
+  A dataset gone at a slice's resolve holds no COLD record. The answer is
+  the tree's as the scan passed it: "found" means a COLD record was there;
+  "none" while extents change beside it can miss one that moved behind
+  the scan (a shift of keys across a slice boundary, a rollback's older
+  tree below the cursor), which only defers the promote to the next login.
 - **Walks of a captured triple** -- `stm_extent_iter_ds_at` (a snapshot
   send's collect), the extent index's `stm_extent_index_collect_engine_*_at`,
   `_lookup_at_root`, `_lookup_or_next_at_root` and `_count_key_id_refs_at`,
