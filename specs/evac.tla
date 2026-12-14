@@ -69,7 +69,7 @@ CONSTANTS
     MirrorN,                \* replication factor: mirror_n
     AtomicEvacuation,       \* BOOLEAN: TRUE = fixed impl; FALSE = bug demo
                             \*   (release-before-write models R17 P2-3).
-    DrainCheckOnRemove      \* BOOLEAN: TRUE = R17 P1-2 fix (safe-remove
+    DrainCheckOnRemove,     \* BOOLEAN: TRUE = R17 P1-2 fix (safe-remove
                             \*   wrapper enforces drained); FALSE = buggy
                             \*   (caller removes data-bearing device and
                             \*   loses replicas silently).
