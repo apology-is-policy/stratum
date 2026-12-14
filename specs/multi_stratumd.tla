@@ -275,7 +275,7 @@ Spec == Init /\ [][Next]_vars
 
 \* (1) Bilateral auth: every (c, ds) in attached satisfies both layers.
 TattachPatternEnforced ==
-    \A c \in Clients, ds \in attached[c] : BothAdmit(c, ds)
+    \A c \in Clients : \A ds \in attached[c] : BothAdmit(c, ds)
 
 \* (2) Per-client isolation: every observed op records the firing
 \*     client as the binding-owner.
