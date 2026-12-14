@@ -37,6 +37,10 @@ jobs:
 
       - name: install deps
         run: |
+          # The runner image's Microsoft source, which nothing here uses, has
+          # failed apt-get update before any test ran (OPEN-BUGS (ec)).
+          { sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d || true; } \
+              | sudo xargs -r rm -f
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
               build-essential pkg-config cmake ninja-build \
@@ -136,6 +140,10 @@ jobs:
       - name: install deps (Linux)
         if: runner.os == 'Linux'
         run: |
+          # The runner image's Microsoft source, which nothing here uses, has
+          # failed apt-get update before any test ran (OPEN-BUGS (ec)).
+          { sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d || true; } \
+              | sudo xargs -r rm -f
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
               build-essential pkg-config cmake liburing-dev
@@ -220,6 +228,10 @@ jobs:
 
       - name: install java + tla2tools
         run: |
+          # The runner image's Microsoft source, which nothing here uses, has
+          # failed apt-get update before any test ran (OPEN-BUGS (ec)).
+          { sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d || true; } \
+              | sudo xargs -r rm -f
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends default-jre curl
           curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
