@@ -73,6 +73,7 @@ The Rust crate links the static libraries from a prior CMake build. `STM_BUILD_D
 | `STM_BUILD_FUZZERS` | `OFF` | Reserved; there are no fuzz targets yet |
 | `STM_COVERAGE` | `OFF` | gcov instrumentation |
 | `STM_WERROR` | `ON` | Warnings are errors |
+| `STM_TEST_TIMEOUT_SCALE` | `auto` | Multiplies every test's time cap: `auto` scales by 8 on a CPU without AES instructions (asked of libsodium at configure time; a cross build takes 1), or give a whole number. TSan multiplies by a further 3 |
 
 ## Layout
 

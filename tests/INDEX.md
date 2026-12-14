@@ -85,5 +85,7 @@ top of this file — they're only used here.
   avoid cross-test interference.
 - All tests format/mount/unmount per test (~150ms wall under
   ASan/TSan); a full single-suite run is ~40-50s wall.
-- ctest timeout default is 60s; `test_fs`, `test_fs_phase8`, and
-  `test_crash_inject` have explicit timeout extensions.
+- ctest timeout default is 60s; tests/CMakeLists.txt sets longer caps
+  for the slow suites. Each cap is the hang bound on a CPU with AES
+  instructions and no sanitizer: STM_TEST_TIMEOUT_SCALE (default auto)
+  scales every cap on a CPU without them, and a tsan build by 3 more.
