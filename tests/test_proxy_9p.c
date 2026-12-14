@@ -216,9 +216,9 @@ static char g_proxy_sock[256];
 static void build_paths(const char *tag)
 {
     snprintf(g_coord_sock, sizeof g_coord_sock,
-             "/tmp/stm_proxy_coord_%d_%s.sock", (int)getpid(), tag);
+             "%s/stm_proxy_coord_%d_%s.sock", stm_test_dir(), (int)getpid(), tag);
     snprintf(g_proxy_sock, sizeof g_proxy_sock,
-             "/tmp/stm_proxy_up_%d_%s.sock", (int)getpid(), tag);
+             "%s/stm_proxy_up_%d_%s.sock", stm_test_dir(), (int)getpid(), tag);
     (void)unlink(g_coord_sock);
     (void)unlink(g_proxy_sock);
 }

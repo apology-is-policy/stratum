@@ -490,7 +490,7 @@ STM_TEST(slate_attach_invalid_path_einval)
     STM_ASSERT_EQ(stm_slate_attach(s, big, sizeof big), STM_EINVAL);
 
     /* Embedded NUL. */
-    char nul_path[16] = "/tmp/x\0extra";
+    char nul_path[16] = "nopath\0extra";
     STM_ASSERT_EQ(stm_slate_attach(s, nul_path, 12u), STM_EINVAL);
 
     /* NULL path with non-zero len. */
@@ -518,7 +518,7 @@ STM_TEST(slate_attach_nonexistent_socket_returns_io_or_backend)
     stm_slate *s = NULL;
     STM_ASSERT_OK(stm_slate_create(&s));
 
-    const char *bogus = "/tmp/stm_slate_does_not_exist_test.sock";
+    const char *bogus = stm_test_path("stm_slate_does_not_exist_test.sock");
     /* Just be defensive: any error status is acceptable; what we
      * really want to verify is that state STAYS disconnected after
      * the failure (no half-attach). */
@@ -965,8 +965,8 @@ STM_TEST(slate_panel_cursor_unchanged_on_failed_attach)
     v->clunk(s, 77u, cqp);
 
     /* Attach with bogus path — fails. */
-    stm_status arc = stm_slate_attach(s, "/tmp/stm_slate_no_such_dgkjs.sock",
-                                          strlen("/tmp/stm_slate_no_such_dgkjs.sock"));
+    stm_status arc = stm_slate_attach(s, stm_test_path("stm_slate_no_such_dgkjs.sock"),
+                                          strlen(stm_test_path("stm_slate_no_such_dgkjs.sock")));
     STM_ASSERT(arc != STM_OK);
 
     /* Cursor still 10 (failed attach left state untouched). The

@@ -50,7 +50,8 @@
 
 static char *tmp_dir(void)
 {
-    char tmpl[] = "/tmp/janus-test-XXXXXX";
+    char tmpl[256];
+    snprintf(tmpl, sizeof tmpl, "%s/janus-test-XXXXXX", stm_test_dir());
     char *dup = strdup(tmpl);
     if (!dup) return NULL;
     if (!mkdtemp(dup)) { free(dup); return NULL; }

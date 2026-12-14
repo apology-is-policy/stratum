@@ -87,7 +87,7 @@ static char g_tmp_path[256];
 
 static void make_tmp(const char *tag)
 {
-    snprintf(g_tmp_path, sizeof g_tmp_path, "/tmp/stm_v2_cvmnt_%s_%d.bin",
+    snprintf(g_tmp_path, sizeof g_tmp_path, "%s/stm_v2_cvmnt_%s_%d.bin", stm_test_dir(),
              tag, (int)getpid());
     unlink(g_tmp_path);
 }
@@ -245,7 +245,7 @@ static void fake_corvus_start(fake_corvus *fc, const char *tag,
     fc->status = status;
     if (dek) memcpy(fc->dek, dek, 32);
     snprintf(fc->sock_path, sizeof fc->sock_path,
-             "/tmp/stm_cvmnt_unwrap_%d_%s.sock", (int)getpid(), tag);
+             "%s/stm_cvmnt_unwrap_%d_%s.sock", stm_test_dir(), (int)getpid(), tag);
     (void)unlink(fc->sock_path);
 
     fc->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -617,7 +617,7 @@ STM_TEST(corvus_mount_fails_fast_on_unreachable_corvus) {
      * test fast (single attempt, no backoff). */
     char dead_sock[128];
     snprintf(dead_sock, sizeof dead_sock,
-             "/tmp/stm_cvmnt_dead_%d.sock", (int)getpid());
+             "%s/stm_cvmnt_dead_%d.sock", stm_test_dir(), (int)getpid());
     (void)unlink(dead_sock);
 
     stm_bdev *d = open_fresh_device();
@@ -732,12 +732,12 @@ STM_TEST(corvus_provision_refuses_bad_args) {
     /* Every call below fails arg validation BEFORE the lock + WRAP,
      * so socket_path is never dialed. */
     stm_corvus_mount_cfg cc = {
-        .socket_path   = "/tmp/stm_cvmnt_unused.sock",
+        .socket_path   = stm_test_path("stm_cvmnt_unused.sock"),
         .session_token = TEST_TOKEN,
         .n_retries     = 0,
     };
     stm_corvus_mount_cfg cc_no_token = {
-        .socket_path   = "/tmp/stm_cvmnt_unused.sock",
+        .socket_path   = stm_test_path("stm_cvmnt_unused.sock"),
         .session_token = NULL,
         .n_retries     = 0,
     };

@@ -181,9 +181,9 @@ static void testpool_setup_sz(testpool *p, const char *tag,
                               const uint64_t pool_uuid[2],
                               uint64_t dev_bytes)
 {
-    snprintf(p->path,    sizeof p->path,    "/tmp/stm_v2_sr_%s_%d.bin",
+    snprintf(p->path,    sizeof p->path,    "%s/stm_v2_sr_%s_%d.bin", stm_test_dir(),
              tag, (int)getpid());
-    snprintf(p->keyfile, sizeof p->keyfile, "/tmp/stm_v2_sr_%s_%d.key",
+    snprintf(p->keyfile, sizeof p->keyfile, "%s/stm_v2_sr_%s_%d.key", stm_test_dir(),
              tag, (int)getpid());
     unlink(p->path);
     unlink(p->keyfile);

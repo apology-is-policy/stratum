@@ -65,7 +65,7 @@ static char g_dev_path[256];
 
 static void rc3_make_path(const char *tag)
 {
-    snprintf(g_dev_path, sizeof g_dev_path, "/tmp/stm_v2_rc3_%s_%d.bin",
+    snprintf(g_dev_path, sizeof g_dev_path, "%s/stm_v2_rc3_%s_%d.bin", stm_test_dir(),
              tag, (int)getpid());
     unlink(g_dev_path);
 }

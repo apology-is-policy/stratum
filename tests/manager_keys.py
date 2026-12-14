@@ -5652,7 +5652,9 @@ def helper_checks():
     if sys.platform == 'darwin':
         user = subprocess.run(['getconf', 'DARWIN_USER_TEMP_DIR'], capture_output=True, text=True).stdout.strip()
     else:
-        user = '/tmp'
+        # check-test-tmp: std's own default, and the name of a live session's directory, which
+        # the runner's sweep must never take; the finally below removes it.
+        user = '/tmp'  # check-test-tmp: see above
     fake = 4_000_000 + os.getpid()
     made = f"{user.rstrip('/')}/stratum-{fake}-aB3xYz"
     since = time.time()

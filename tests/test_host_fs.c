@@ -29,7 +29,7 @@ typedef struct {
 static bool fixture_open(fixture *f)
 {
     memset(f, 0, sizeof *f);
-    snprintf(f->root, sizeof f->root, "/tmp/host-fs-test-XXXXXX");
+    snprintf(f->root, sizeof f->root, "%s/host-fs-test-XXXXXX", stm_test_dir());
     if (!mkdtemp(f->root)) return false;
     f->v = stm_host_fs_vops();
     return stm_host_fs_create(f->root, &f->h) == STM_OK;

@@ -167,21 +167,22 @@ static int recv_msg(int fd, uint8_t *buf, uint32_t cap, uint32_t *out_len)
     return 0;
 }
 
-/* The tests' sockets, in a directory of this program's own: a lock that anyone
- * may keep on /tmp is then nothing to its listeners. */
-static char g_sock_dir[32];
-static void remove_sock_dir(void) { (void)rmdir(g_sock_dir); }
+/* The tests' sockets, in a directory of the test's own: a lock that anyone
+ * may keep on a shared directory is then nothing to its listeners. The
+ * runner removes it with the test's directory. */
+static char g_sock_dir[128];
 
 static char g_sock_path[256];
 static void build_sock_path(const char *tag)
 {
-    if (!g_sock_dir[0]) {
-        snprintf(g_sock_dir, sizeof g_sock_dir, "/tmp/stm_socktest_XXXXXX");
+    size_t dl = strlen(stm_test_dir());
+    if (!g_sock_dir[0] || strncmp(g_sock_dir, stm_test_dir(), dl) != 0 ||
+        g_sock_dir[dl] != '/') {
+        snprintf(g_sock_dir, sizeof g_sock_dir, "%s/stm_socktest_XXXXXX", stm_test_dir());
         if (!mkdtemp(g_sock_dir)) {
             perror("mkdtemp");
             exit(1);
         }
-        atexit(remove_sock_dir);
     }
     snprintf(g_sock_path, sizeof g_sock_path, "%s/%s.sock", g_sock_dir, tag);
     /* Pre-clean any stale socket. */
@@ -788,9 +789,10 @@ static unsigned g_turns_asked;
 static void count_turn(void) { g_turns_asked++; }
 
 STM_TEST(p9_socket_listen_takes_its_turn_at_a_socket_alone_and_gives_it_up) {
-    char dir[] = "/tmp/stm_socktest_turn_XXXXXX";
+    char dir[256];
+    snprintf(dir, sizeof dir, "%s/stm_socktest_turn_XXXXXX", stm_test_dir());
     STM_ASSERT_TRUE(mkdtemp(dir) != NULL);
-    char path[64];
+    char path[sizeof dir + 16];
     snprintf(path, sizeof path, "%s/s.sock", dir);
     int held = open(dir, O_RDONLY | O_DIRECTORY);
     STM_ASSERT_TRUE(held >= 0);
@@ -881,9 +883,10 @@ static void try_the_turn(void)
 }
 
 STM_TEST(p9_socket_turn_is_kept_from_the_look_to_the_removal) {
-    char dir[] = "/tmp/stm_socktest_kept_XXXXXX";
+    char dir[256];
+    snprintf(dir, sizeof dir, "%s/stm_socktest_kept_XXXXXX", stm_test_dir());
     STM_ASSERT_TRUE(mkdtemp(dir) != NULL);
-    char path[64];
+    char path[sizeof dir + 16];
     snprintf(path, sizeof path, "%s/s.sock", dir);
     leave_dead_socket(path);
 
@@ -945,9 +948,10 @@ STM_TEST(p9_socket_stratumd_whose_start_fails_past_its_ctl_ends) {
     make_tmp("9p_sock_failing");
     stm_fs_format_opts fopts = default_format_opts();
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
-    char dir[] = "/tmp/stm_socktest_fail_XXXXXX";
+    char dir[256];
+    snprintf(dir, sizeof dir, "%s/stm_socktest_fail_XXXXXX", stm_test_dir());
     STM_ASSERT_TRUE(mkdtemp(dir) != NULL);
-    char fs_path[64], ctl_path[64];
+    char fs_path[sizeof dir + 16], ctl_path[sizeof dir + 16];
     snprintf(fs_path, sizeof fs_path, "%s/fs.sock", dir);
     snprintf(ctl_path, sizeof ctl_path, "%s/ctl.sock", dir);
     struct stat st;
@@ -978,7 +982,7 @@ STM_TEST(p9_socket_stratumd_whose_start_fails_past_its_ctl_ends) {
     /* The same with a corvus consumer running, waiting for a corvus that is not
      * there. The consumer is stopped too, and its stop is what sets the daemon's
      * flag: the one sign of it to be had from here. */
-    char corvus_path[64];
+    char corvus_path[sizeof dir + 16];
     snprintf(corvus_path, sizeof corvus_path, "%s/no-corvus", dir);
     r.opts.corvus_user          = "michael";
     r.opts.corvus_notify_socket = corvus_path;
@@ -1015,7 +1019,8 @@ STM_TEST(p9_socket_stratumd_whose_start_fails_past_its_ctl_ends) {
 static void stratumd_stderr_of(failing_run *r, const char *what,
                                stm_status *rc, char *out, size_t cap)
 {
-    char path[] = "/tmp/stm_socktest_err_XXXXXX";
+    char path[256];
+    snprintf(path, sizeof path, "%s/stm_socktest_err_XXXXXX", stm_test_dir());
     int fd = mkstemp(path);
     STM_ASSERT_TRUE(fd >= 0);
     out[0] = 0;
@@ -1083,9 +1088,10 @@ static void stamp_pool_version(uint32_t version, bool every)
  * order is gen 1's copy in label 0 slot 1). Control: every uberblock at
  * version 0, no build's, refuses with the same status and gets that line. */
 STM_TEST(p9_socket_stratumd_names_another_builds_pool) {
-    char dir[] = "/tmp/stm_socktest_newer_XXXXXX";
+    char dir[256];
+    snprintf(dir, sizeof dir, "%s/stm_socktest_newer_XXXXXX", stm_test_dir());
     STM_ASSERT_TRUE(mkdtemp(dir) != NULL);
-    char fs_path[64];
+    char fs_path[sizeof dir + 16];
     snprintf(fs_path, sizeof fs_path, "%s/fs.sock", dir);
     static char err[65536];
     char newer_line[160], older_line[160];
@@ -1150,9 +1156,10 @@ static stm_uberblock pool_newest_ub(uint32_t *slot)
  * uberblock moved out of its slot refuses with the second's status
  * (STM_ECORRUPT) and without its line. */
 STM_TEST(p9_socket_stratumd_names_a_pool_its_device_does_not_fit) {
-    char dir[] = "/tmp/stm_socktest_fit_XXXXXX";
+    char dir[256];
+    snprintf(dir, sizeof dir, "%s/stm_socktest_fit_XXXXXX", stm_test_dir());
     STM_ASSERT_TRUE(mkdtemp(dir) != NULL);
-    char fs_path[64];
+    char fs_path[sizeof dir + 16];
     snprintf(fs_path, sizeof fs_path, "%s/fs.sock", dir);
     static char err[65536];
     static const char *const what[] = { "shrunk", "tail size", "misplaced" };
@@ -1274,7 +1281,7 @@ STM_TEST(p9_socket_listen_clears_only_a_socket_from_its_staged_name) {
  * refused, with nothing made at it. */
 STM_TEST(p9_socket_listen_path_with_no_room_to_stage_rejected) {
     char path[sizeof ((struct sockaddr_un *)0)->sun_path];
-    int n = snprintf(path, sizeof path, "/tmp/stm_socktest_%d_", (int)getpid());
+    int n = snprintf(path, sizeof path, "%s/stm_socktest_%d_", stm_test_dir(), (int)getpid());
     STM_ASSERT_TRUE(n > 0 && (size_t)n < sizeof path - 1);
     memset(path + n, 'a', sizeof path - 1 - (size_t)n);
     path[sizeof path - 1] = '\0';

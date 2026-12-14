@@ -85,7 +85,7 @@ static char g_sock_path[256];
 static void build_sock_path(const char *tag)
 {
     snprintf(g_sock_path, sizeof g_sock_path,
-             "/tmp/stm_9pclient_%d_%s.sock",
+             "%s/stm_9pclient_%d_%s.sock", stm_test_dir(),
              (int)getpid(), tag);
     (void)unlink(g_sock_path);
 }
@@ -172,22 +172,22 @@ static stm_status retry_dial(const char *path, const stm_9p_dial_opts *opts,
 STM_TEST(p9_client_dial_null_args_einval)
 {
     /* NULL out → EINVAL. */
-    STM_ASSERT_EQ(stm_9p_dial_unix("/tmp/nope.sock", NULL, NULL),
+    STM_ASSERT_EQ(stm_9p_dial_unix(stm_test_path("nope.sock"), NULL, NULL),
                     STM_EINVAL);
     /* NULL opts → EINVAL. */
     stm_9p_client *c = NULL;
-    STM_ASSERT_EQ(stm_9p_dial_unix("/tmp/nope.sock", NULL, &c),
+    STM_ASSERT_EQ(stm_9p_dial_unix(stm_test_path("nope.sock"), NULL, &c),
                     STM_EINVAL);
     STM_ASSERT(c == NULL);
     /* NOFID root_fid → EINVAL. */
     stm_9p_dial_opts o = default_dial_opts(STM_9P_NOFID);
-    STM_ASSERT_EQ(stm_9p_dial_unix("/tmp/nope.sock", &o, &c),
+    STM_ASSERT_EQ(stm_9p_dial_unix(stm_test_path("nope.sock"), &o, &c),
                     STM_EINVAL);
     STM_ASSERT(c == NULL);
     /* msize too small → EINVAL. */
     o = default_dial_opts(100);
     o.msize = 16;
-    STM_ASSERT_EQ(stm_9p_dial_unix("/tmp/nope.sock", &o, &c),
+    STM_ASSERT_EQ(stm_9p_dial_unix(stm_test_path("nope.sock"), &o, &c),
                     STM_EINVAL);
     STM_ASSERT(c == NULL);
 }
@@ -209,7 +209,7 @@ STM_TEST(p9_client_dial_no_listener_eio)
 {
     char nope[256];
     snprintf(nope, sizeof nope,
-             "/tmp/stm_9pclient_nope_%d.sock", (int)getpid());
+             "%s/stm_9pclient_nope_%d.sock", stm_test_dir(), (int)getpid());
     (void)unlink(nope);
     stm_9p_dial_opts o = default_dial_opts(100);
     stm_9p_client *c = NULL;
@@ -3017,7 +3017,7 @@ STM_TEST(p9_client_dial_refuses_a_wait_that_cannot_wait)
         stm_9p_dial_opts o = default_dial_opts(100);
         o.wait = bad[i];
         stm_9p_client *c = NULL;
-        STM_ASSERT_EQ(stm_9p_dial_unix("/tmp/nope.sock", &o, &c), STM_EINVAL);
+        STM_ASSERT_EQ(stm_9p_dial_unix(stm_test_path("nope.sock"), &o, &c), STM_EINVAL);
         STM_ASSERT(c == NULL);
     }
 }

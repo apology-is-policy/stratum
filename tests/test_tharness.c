@@ -1,10 +1,18 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "tharness.h"
 
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -156,6 +164,766 @@ STM_TEST(tharness_an_isolated_failure_fails_it) {
     int st = 0;
     STM_ASSERT(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st));
     STM_ASSERT_EQ(WEXITSTATUS(st), RESULT_BASE + 1);
+}
+
+/* Where a nested test notes the directory it was given, once it has filled
+ * it: in the outer test's own directory. */
+static char g_note[256];
+
+static bool put_file(const char *path)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) return false;
+    bool ok = fputs("x", f) >= 0;
+    return fclose(f) == 0 && ok;
+}
+
+/* A file, and a file in a directory of its own, then the note. */
+static void fills_its_dir(void)
+{
+    char p[512];
+    snprintf(p, sizeof p, "%s/f.bin", stm_test_dir());
+    if (!put_file(p)) return;
+    snprintf(p, sizeof p, "%s/sub", stm_test_dir());
+    if (mkdir(p, 0700) != 0) return;
+    snprintf(p, sizeof p, "%s/sub/g.bin", stm_test_dir());
+    if (!put_file(p)) return;
+    FILE *n = fopen(g_note, "w");
+    if (!n) return;
+    (void)fputs(stm_test_dir(), n);
+    (void)fclose(n);
+}
+
+static void fills_its_dir_and_crashes(void)
+{
+    fills_its_dir();
+    crashes();
+}
+
+/* The directory the nested test noted; "" if it noted none. */
+static void noted_dir(char *out, size_t cap)
+{
+    out[0] = '\0';
+    FILE *n = fopen(g_note, "r");
+    if (!n) return;
+    if (!fgets(out, (int)cap, n)) out[0] = '\0';
+    (void)fclose(n);
+}
+
+/* fn run as a test from a child, isolated or in place, its report muted:
+ * the runner's verdict, or -1. */
+static int nested(stm_test_fn fn, bool isolated)
+{
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (!freopen("/dev/null", "w", stderr)) _exit(255);
+        stm_test_entry e = { .t_label = "nested", .t_func = fn, .t_next = NULL };
+        _exit(RESULT_BASE + (isolated ? stm_test_run_isolated(&e)
+                                      : stm_test_run_one(&e)));
+    }
+    int st = 0;
+    if (pid < 0 || waitpid(pid, &st, 0) != pid || !WIFEXITED(st)) return -1;
+    return WEXITSTATUS(st) - RESULT_BASE;
+}
+
+static bool gone(const char *path)
+{
+    struct stat st;
+    return lstat(path, &st) != 0 && errno == ENOENT;
+}
+
+/* The holder of a test's directory: `dir` without its last "/w"; "" if it
+ * does not end so. */
+static void top_of(const char *dir, char *out, size_t cap)
+{
+    size_t n = strlen(dir);
+    out[0] = '\0';
+    if (n < 2 || strcmp(dir + n - 2, "/w") != 0 || n - 2 >= cap) return;
+    memcpy(out, dir, n - 2);
+    out[n - 2] = '\0';
+}
+
+/* A test's directory, filled and then left by a crash, by a pass, or by a
+ * test run in place, is gone once the runner has its verdict. The note
+ * shows the directory was there and filled; it is a test directory as the
+ * outer test's own is (the same root and prefix), and not that one. */
+STM_TEST(tharness_a_tests_directory_goes_however_the_test_ends) {
+    static const struct { stm_test_fn fn; bool isolated; int verdict; } c[] = {
+        { fills_its_dir_and_crashes, true,  1 },
+        { fills_its_dir,             true,  0 },
+        { fills_its_dir,             false, 0 },
+    };
+    const char *own = stm_test_dir();
+    char own_top[256];
+    top_of(own, own_top, sizeof own_top);
+    const char *slash = strrchr(own_top, '/');
+    STM_ASSERT(slash != NULL);
+    size_t prefix = (size_t)(slash - own_top) + 1 + strlen("stm_t");
+    snprintf(g_note, sizeof g_note, "%s/note", own);
+    for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) {
+        (void)unlink(g_note);
+        STM_ASSERT_EQ(nested(c[i].fn, c[i].isolated), c[i].verdict);
+        char dir[256], top[256];
+        noted_dir(dir, sizeof dir);
+        top_of(dir, top, sizeof top);
+        stm_test_info("case %zu: the nested test was given %s", i, dir);
+        STM_ASSERT(top[0] != '\0');
+        STM_ASSERT(strncmp(top, own_top, prefix) == 0);
+        STM_ASSERT(strcmp(top, own_top) != 0);
+        STM_ASSERT(gone(top));
+    }
+}
+
+static bool make_aged(const char *path, long secs)
+{
+    struct timeval tv[2];
+    (void)gettimeofday(&tv[0], NULL);
+    tv[0].tv_sec -= secs;
+    tv[1] = tv[0];
+    return utimes(path, tv) == 0;
+}
+
+static bool make_old(const char *path) { return make_aged(path, 7 * 60 * 60); }
+
+/* A link's own times, not its target's. */
+static bool make_old_link(const char *path)
+{
+    struct timespec ts[2];
+    (void)clock_gettime(CLOCK_REALTIME, &ts[0]);
+    ts[0].tv_sec -= 7 * 60 * 60;
+    ts[1] = ts[0];
+    return utimensat(AT_FDCWD, path, ts, AT_SYMLINK_NOFOLLOW) == 0;
+}
+
+/* A directory holding a file, under a directory holding `dir`. */
+static bool dir_with_file(const char *dir)
+{
+    char f[600];
+    snprintf(f, sizeof f, "%s/f.bin", dir);
+    return mkdir(dir, 0700) == 0 && put_file(f);
+}
+
+/* What a crash in a test's chmod window leaves: a subdirectory that can
+ * be read but not searched, and one that can be neither, each with a file. */
+static bool locked_subdirs(const char *dir)
+{
+    char ro[600], none[600];
+    snprintf(ro, sizeof ro, "%s/ro", dir);
+    snprintf(none, sizeof none, "%s/none", dir);
+    return dir_with_file(ro) && dir_with_file(none) &&
+           chmod(ro, 0444) == 0 && chmod(none, 0000) == 0;
+}
+
+/* Whether some other open of `dir` holds its lock. */
+static bool held_by_another(const char *dir)
+{
+    int fd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return false;
+    bool held = flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+    close(fd);
+    return held;
+}
+
+enum { DEEP_LEVELS = 70 };
+
+/* "<base>/d/d/.../d", `levels` deep. */
+static void deep_path(char *out, size_t cap, const char *base, int levels)
+{
+    int w = snprintf(out, cap, "%s", base);
+    for (int i = 0; i < levels && w > 0 && (size_t)w < cap; i++)
+        w += snprintf(out + w, cap - (size_t)w, "/d");
+}
+
+/* The start sweep, on a root of the test's own. Removed: an unlocked test
+ * directory a minute and more old (one a crash left 0444 and 0000 inside),
+ * one with a "_<n>" name, a 7 h old stm_* file, a 7 h old stm-* directory
+ * with a file and a link in it, a 7 h old stm_* link and stm_aside_
+ * directory, a holder a crash left 0000, and a 7 h old temporary
+ * directory and file of names mkdtemp and Python's tempfile make, each
+ * named as the tests name theirs. Kept, each one variable from one removed: a
+ * test directory locked by a live process though 7 h old, an unlocked one
+ * made just now, a fresh stm_* file, one 5 h 50 min old, a 7 h old file of
+ * another name, a 7 h old stm- directory and stm_ file of names a person
+ * picks, three 7 h old entries one character off a temporary name (one
+ * too long, one not a letter or digit, one without its suffix), two of a
+ * temporary name's length all in lower case -- and the
+ * file both links lead to, which a walk that followed a
+ * link would remove. A 7 h old stm_* directory deeper than the walk goes
+ * is counted as stuck. */
+STM_TEST(tharness_the_start_sweep_removes_only_stale_entries) {
+    const char *root = stm_test_dir();
+    char unlocked[512], unlocked_n[512], locked[512], fresh_dir[512];
+    char old_file[512], fresh_file[512], almost[512], other_old[512];
+    char old_dir[512], outside[512], old_link[512];
+    char old_dir_file[600], kept[600], inner_link[600];
+    char person[512], person_file[512];
+    char unreadable[512], old_aside[512], deep[1024];
+    char old_tmpl[512], long_tmpl[512], odd_tmpl[512];
+    char old_py[512], no_suffix[512], word_mk[512], word_py[512];
+    snprintf(unlocked, sizeof unlocked, "%s/stm_t2147483646", root);
+    snprintf(unlocked_n, sizeof unlocked_n, "%s/stm_t2147483646_3", root);
+    snprintf(locked, sizeof locked, "%s/stm_t%ld_7", root, (long)getpid());
+    snprintf(fresh_dir, sizeof fresh_dir, "%s/stm_t2147483645", root);
+    snprintf(old_file, sizeof old_file, "%s/stm_v2_sweep_old.bin", root);
+    snprintf(fresh_file, sizeof fresh_file, "%s/stm_v2_sweep_fresh.bin", root);
+    snprintf(almost, sizeof almost, "%s/stm_v2_sweep_almost.bin", root);
+    snprintf(other_old, sizeof other_old, "%s/other_old.bin", root);
+    snprintf(old_dir, sizeof old_dir, "%s/stm-accept-sweep-old", root);
+    snprintf(old_dir_file, sizeof old_dir_file, "%s/f.bin", old_dir);
+    snprintf(outside, sizeof outside, "%s/outside", root);
+    snprintf(kept, sizeof kept, "%s/kept.bin", outside);
+    snprintf(old_link, sizeof old_link, "%s/stm_v2_sweep_old_link", root);
+    snprintf(person, sizeof person, "%s/stm-repro", root);
+    snprintf(person_file, sizeof person_file, "%s/stm_notes.bin", root);
+    snprintf(inner_link, sizeof inner_link, "%s/out", old_dir);
+    snprintf(unreadable, sizeof unreadable, "%s/stm_t2147483643", root);
+    snprintf(old_aside, sizeof old_aside, "%s/stm_aside_1_2_3", root);
+    snprintf(old_tmpl, sizeof old_tmpl, "%s/ksr-Ab12Cd", root);
+    snprintf(long_tmpl, sizeof long_tmpl, "%s/ksr-Ab12Cd7", root);
+    snprintf(odd_tmpl, sizeof odd_tmpl, "%s/ksr-Ab.2Cd", root);
+    snprintf(old_py, sizeof old_py, "%s/sample.ab_12cd3.txt", root);
+    snprintf(no_suffix, sizeof no_suffix, "%s/sample.ab_12cd3", root);
+    snprintf(word_mk, sizeof word_mk, "%s/ksr-backup", root);
+    snprintf(word_py, sizeof word_py, "%s/stm-stop.original", root);
+
+    STM_ASSERT_TRUE(dir_with_file(unlocked));
+    STM_ASSERT_TRUE(locked_subdirs(unlocked));
+    STM_ASSERT_TRUE(make_aged(unlocked, 120));
+    STM_ASSERT_TRUE(dir_with_file(unlocked_n));
+    STM_ASSERT_TRUE(make_aged(unlocked_n, 120));
+    STM_ASSERT_TRUE(dir_with_file(locked));
+    int hold = open(locked, O_RDONLY | O_DIRECTORY);
+    STM_ASSERT_TRUE(hold >= 0);
+    STM_ASSERT_EQ(flock(hold, LOCK_EX | LOCK_NB), 0);
+    STM_ASSERT_TRUE(make_old(locked));
+    STM_ASSERT_TRUE(dir_with_file(fresh_dir));
+    STM_ASSERT_TRUE(put_file(old_file));
+    STM_ASSERT_TRUE(make_old(old_file));
+    STM_ASSERT_TRUE(put_file(fresh_file));
+    STM_ASSERT_TRUE(put_file(almost));
+    STM_ASSERT_TRUE(make_aged(almost, 5 * 60 * 60 + 50 * 60));
+    STM_ASSERT_TRUE(put_file(other_old));
+    STM_ASSERT_TRUE(make_old(other_old));
+    STM_ASSERT_EQ(mkdir(old_dir, 0700), 0);
+    STM_ASSERT_TRUE(put_file(old_dir_file));
+    STM_ASSERT_EQ(mkdir(outside, 0700), 0);
+    STM_ASSERT_TRUE(put_file(kept));
+    STM_ASSERT_EQ(symlink(outside, inner_link), 0);
+    STM_ASSERT_TRUE(make_old(old_dir));
+    STM_ASSERT_EQ(symlink(outside, old_link), 0);
+    STM_ASSERT_TRUE(make_old_link(old_link));
+    STM_ASSERT_TRUE(dir_with_file(person));
+    STM_ASSERT_TRUE(make_old(person));
+    STM_ASSERT_TRUE(put_file(person_file));
+    STM_ASSERT_TRUE(make_old(person_file));
+    STM_ASSERT_TRUE(dir_with_file(unreadable));
+    STM_ASSERT_TRUE(make_aged(unreadable, 120));
+    STM_ASSERT_EQ(chmod(unreadable, 0), 0);
+    STM_ASSERT_TRUE(dir_with_file(old_aside));
+    STM_ASSERT_TRUE(make_old(old_aside));
+    STM_ASSERT_TRUE(dir_with_file(old_tmpl));
+    STM_ASSERT_TRUE(make_old(old_tmpl));
+    STM_ASSERT_TRUE(dir_with_file(long_tmpl));
+    STM_ASSERT_TRUE(make_old(long_tmpl));
+    STM_ASSERT_TRUE(dir_with_file(odd_tmpl));
+    STM_ASSERT_TRUE(make_old(odd_tmpl));
+    STM_ASSERT_TRUE(put_file(old_py));
+    STM_ASSERT_TRUE(make_old(old_py));
+    STM_ASSERT_TRUE(put_file(no_suffix));
+    STM_ASSERT_TRUE(make_old(no_suffix));
+    STM_ASSERT_TRUE(dir_with_file(word_mk));
+    STM_ASSERT_TRUE(make_old(word_mk));
+    STM_ASSERT_TRUE(dir_with_file(word_py));
+    STM_ASSERT_TRUE(make_old(word_py));
+    char deep_top[512];
+    snprintf(deep_top, sizeof deep_top, "%s/stm_v2_sweep_deep", root);
+    for (int i = 0; i <= DEEP_LEVELS; i++) {
+        deep_path(deep, sizeof deep, deep_top, i);
+        STM_ASSERT_EQ(mkdir(deep, 0700), 0);
+    }
+    STM_ASSERT_TRUE(make_old(deep_top));
+
+    STM_ASSERT_EQ(stm_test_sweep_stale(root), 9);
+    STM_ASSERT_EQ(stm_test_sweep_stuck(), 1);
+    for (int i = DEEP_LEVELS; i >= 0; i--) {
+        deep_path(deep, sizeof deep, deep_top, i);
+        (void)rmdir(deep);
+    }
+    close(hold);
+    STM_ASSERT(gone(unlocked));
+    STM_ASSERT(gone(unlocked_n));
+    STM_ASSERT(gone(old_file));
+    STM_ASSERT(gone(old_dir));
+    STM_ASSERT(gone(old_link));
+    STM_ASSERT(gone(unreadable));
+    STM_ASSERT(gone(old_aside));
+    STM_ASSERT(gone(old_tmpl));
+    STM_ASSERT(gone(old_py));
+    STM_ASSERT_FALSE(gone(locked));
+    STM_ASSERT_FALSE(gone(fresh_dir));
+    STM_ASSERT_FALSE(gone(fresh_file));
+    STM_ASSERT_FALSE(gone(almost));
+    STM_ASSERT_FALSE(gone(other_old));
+    STM_ASSERT_FALSE(gone(kept));
+    STM_ASSERT_FALSE(gone(person));
+    STM_ASSERT_FALSE(gone(person_file));
+    STM_ASSERT_FALSE(gone(long_tmpl));
+    STM_ASSERT_FALSE(gone(odd_tmpl));
+    STM_ASSERT_FALSE(gone(no_suffix));
+    STM_ASSERT_FALSE(gone(word_mk));
+    STM_ASSERT_FALSE(gone(word_py));
+    STM_ASSERT(gone(deep_top));
+}
+
+/* Whether the test's holder is locked and its own directory is not. */
+static bool holder_locked_dir_free(void)
+{
+    char top[256];
+    top_of(stm_test_dir(), top, sizeof top);
+    return top[0] && held_by_another(top) && !held_by_another(stm_test_dir());
+}
+
+/* Notes "1" if holder_locked_dir_free(), else "0". */
+static void notes_whether_locked(void)
+{
+    FILE *n = fopen(g_note, "w");
+    if (!n) return;
+    (void)fputs(holder_locked_dir_free() ? "1" : "0", n);
+    (void)fclose(n);
+}
+
+/* While a test runs, its holder is locked, so no sweep takes it, in
+ * whichever way it is run -- and the directory the test is given is not,
+ * so a lock the test takes there (listen.c's turn) is its own. */
+STM_TEST(tharness_a_tests_directory_is_locked_while_it_runs) {
+    STM_ASSERT_TRUE(holder_locked_dir_free());
+    snprintf(g_note, sizeof g_note, "%s/note", stm_test_dir());
+    for (int isolated = 0; isolated < 2; isolated++) {
+        (void)unlink(g_note);
+        STM_ASSERT_EQ(nested(notes_whether_locked, isolated != 0), 0);
+        char got[8];
+        noted_dir(got, sizeof got);
+        stm_test_info("isolated %d: locked %s", isolated, got);
+        STM_ASSERT_EQ(strcmp(got, "1"), 0);
+    }
+}
+
+/* Notes "E <dir>" if its directory is empty, "N <dir>" if not. */
+static void notes_its_dir_and_whether_empty(void)
+{
+    DIR *d = opendir(stm_test_dir());
+    bool empty = d != NULL;
+    for (struct dirent *de; d && (de = readdir(d)) != NULL; )
+        if (strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0)
+            empty = false;
+    if (d) closedir(d);
+    FILE *n = fopen(g_note, "w");
+    if (!n) return;
+    fprintf(n, "%c %s", empty ? 'E' : 'N', stm_test_dir());
+    (void)fclose(n);
+}
+
+static void notes_its_dir(void)
+{
+    FILE *n = fopen(g_note, "w");
+    if (!n) return;
+    (void)fputs(stm_test_dir(), n);
+    (void)fclose(n);
+}
+
+/* Whether no stm_aside_<pid>_<n>_* stands for the holder `top`
+ * (".../stm_t<pid>_<n>"). */
+static bool no_aside_of(const char *top)
+{
+    const char *base = strrchr(top, '/');
+    if (!base || strncmp(base + 1, "stm_t", 5) != 0) return false;
+    for (int k = 0; k < 8; k++) {
+        char aside[400];
+        snprintf(aside, sizeof aside, "%.*s/stm_aside_%s_%d",
+                 (int)(base - top), top, base + 6, k);
+        if (!gone(aside)) return false;
+    }
+    return true;
+}
+
+/* In a child: the name the next test run in place gets, learnt by running
+ * one first ("..._<k>" -> "..._<k+1>"). */
+static bool next_in_place_dir(char *out, size_t cap)
+{
+    (void)unlink(g_note);
+    if (stm_test_run_one(&(stm_test_entry){ .t_label = "probe",
+                                            .t_func = notes_its_dir }) != 0)
+        return false;
+    char noted[256], dir[256];
+    noted_dir(noted, sizeof noted);
+    top_of(noted, dir, sizeof dir);
+    char *us = strrchr(dir, '_');
+    if (!us) return false;
+    long k = strtol(us + 1, NULL, 10);
+    *us = '\0';
+    int w = snprintf(out, cap, "%s_%ld", dir, k + 1);
+    return w > 0 && (size_t)w < cap;
+}
+
+/* A leftover at a test directory's name (a dead process of the same pid,
+ * whose test crashed in a chmod window, itself left 0000) is cleared, and
+ * the test runs in an empty directory; one a live process holds locked
+ * (another pid namespace sharing /tmp) is left whole and the test fails
+ * instead; one locked for a moment (a sweep removing it) is waited on. */
+STM_TEST(tharness_a_leftover_at_the_name_is_cleared_unless_in_use) {
+    snprintf(g_note, sizeof g_note, "%s/note", stm_test_dir());
+    for (int in_use = 0; in_use < 3; in_use++) {
+        fflush(stderr);
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (!freopen("/dev/null", "w", stderr)) _exit(2);
+            char next[256], mark[300];
+            if (!next_in_place_dir(next, sizeof next)) _exit(3);
+            snprintf(mark, sizeof mark, "%s/f.bin", next);
+            if (!dir_with_file(next) || !locked_subdirs(next)) _exit(4);
+            int hold = -1;
+            pid_t briefly = -1;
+            if (in_use == 0 && chmod(next, 0) != 0) _exit(5);
+            if (in_use == 1) {
+                hold = open(next, O_RDONLY | O_DIRECTORY);
+                if (hold < 0 || flock(hold, LOCK_EX | LOCK_NB) != 0) _exit(5);
+            }
+            if (in_use == 2) {
+                int ready[2];
+                if (pipe(ready) != 0) _exit(6);
+                briefly = fork();
+                if (briefly == 0) {
+                    int h = open(next, O_RDONLY | O_DIRECTORY);
+                    if (h < 0 || flock(h, LOCK_EX | LOCK_NB) != 0) _exit(1);
+                    ssize_t wr = write(ready[1], "x", 1);
+                    (void)wr;
+                    (void)usleep(300 * 1000);
+                    _exit(0);
+                }
+                char c;
+                if (briefly < 0 || read(ready[0], &c, 1) != 1) _exit(7);
+            }
+            (void)unlink(g_note);
+            int failed = stm_test_run_one(&(stm_test_entry){
+                .t_label = "after", .t_func = notes_its_dir_and_whether_empty });
+            char got[300];
+            noted_dir(got, sizeof got);
+            if (briefly > 0) (void)waitpid(briefly, NULL, 0);
+            if (in_use != 1) {
+                char want[300];
+                snprintf(want, sizeof want, "%s/w", next);
+                if (failed) _exit(10);
+                if (got[0] != 'E' || strcmp(got + 2, want) != 0) _exit(11);
+                if (!gone(next)) _exit(12);
+                /* Cleared, not set aside. */
+                if (!no_aside_of(next)) _exit(13);
+                _exit(0);
+            }
+            if (!failed) _exit(20);
+            if (got[0] != '\0') _exit(21);
+            if (gone(mark)) _exit(22);
+            close(hold);
+            /* The leftover is this test's own making: it removes it. */
+            static const char *const sub[] = { "ro", "none" };
+            for (size_t i = 0; i < 2; i++) {
+                char d[300], f[320];
+                snprintf(d, sizeof d, "%s/%s", next, sub[i]);
+                snprintf(f, sizeof f, "%s/f.bin", d);
+                if (chmod(d, 0700) != 0 || unlink(f) != 0 || rmdir(d) != 0)
+                    _exit(23);
+            }
+            if (unlink(mark) != 0 || rmdir(next) != 0) _exit(24);
+            _exit(0);
+        }
+        int st = 0;
+        STM_ASSERT_EQ(waitpid(pid, &st, 0), pid);
+        STM_ASSERT_TRUE(WIFEXITED(st));
+        stm_test_info("in use %d: child status %d", in_use, WEXITSTATUS(st));
+        STM_ASSERT_EQ(WEXITSTATUS(st), 0);
+    }
+}
+
+/* A run sweeps the root before its first test: an unlocked test directory
+ * left there by a run that died is gone once a run starts, even one that
+ * then runs nothing. */
+STM_TEST(tharness_a_run_sweeps_before_its_first_test) {
+    char own[256];
+    top_of(stm_test_dir(), own, sizeof own);
+    const char *slash = strrchr(own, '/');
+    STM_ASSERT(slash != NULL);
+    char planted[512];
+    snprintf(planted, sizeof planted, "%.*s/stm_t%ld_99999",
+             (int)(slash - own), own, (long)getpid());
+    STM_ASSERT_TRUE(dir_with_file(planted));
+    STM_ASSERT_TRUE(make_aged(planted, 120));
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (!freopen("/dev/null", "w", stderr)) _exit(2);
+        (void)setenv("STM_TEST_ONLY", "no_test_has_this_name", 1);
+        _exit(RESULT_BASE + stm_test_run_all("swept"));
+    }
+    int st = 0;
+    STM_ASSERT_EQ(waitpid(pid, &st, 0), pid);
+    STM_ASSERT_TRUE(WIFEXITED(st));
+    bool swept = gone(planted);
+    if (!swept) {
+        char f[600];
+        snprintf(f, sizeof f, "%s/f.bin", planted);
+        (void)unlink(f);
+        (void)rmdir(planted);
+    }
+    STM_ASSERT_TRUE(swept);
+}
+
+/* Takes its holder's name for a directory of its own making: the runner,
+ * which removes the holder its child made, must leave this one. */
+static void replaces_its_holder(void)
+{
+    char top[256], moved[300], mark[300];
+    top_of(stm_test_dir(), top, sizeof top);
+    snprintf(moved, sizeof moved, "%s.moved", top);
+    snprintf(mark, sizeof mark, "%s/mark", top);
+    if (!top[0] || rename(top, moved) != 0 || mkdir(top, 0700) != 0 ||
+        !put_file(mark))
+        return;
+    FILE *n = fopen(g_note, "w");
+    if (!n) return;
+    (void)fputs(top, n);
+    (void)fclose(n);
+}
+
+/* After a test the runner removes the holder the test's process made and
+ * nothing else at that name (another pid namespace's live directory), in
+ * either mode. */
+STM_TEST(tharness_the_runner_removes_only_the_holder_its_child_made) {
+    snprintf(g_note, sizeof g_note, "%s/note", stm_test_dir());
+    for (int isolated = 0; isolated < 2; isolated++) {
+        (void)unlink(g_note);
+        STM_ASSERT_EQ(nested(replaces_its_holder, isolated != 0), 0);
+        char top[256], moved[300], mark[300], moved_w[320];
+        noted_dir(top, sizeof top);
+        STM_ASSERT(top[0] != '\0');
+        snprintf(moved, sizeof moved, "%s.moved", top);
+        snprintf(mark, sizeof mark, "%s/mark", top);
+        snprintf(moved_w, sizeof moved_w, "%s/w", moved);
+        bool kept = !gone(mark);
+        (void)unlink(mark);
+        (void)rmdir(top);
+        (void)rmdir(moved_w);
+        (void)rmdir(moved);
+        stm_test_info("isolated %d: kept %d", isolated, kept);
+        STM_ASSERT_TRUE(kept);
+        STM_ASSERT(gone(moved));
+    }
+}
+
+static int g_hook_calls;
+
+/* As a sweep that judged the holder stale before its maker locked it, and
+ * then a maker that made a directory at the name: the holder goes, and an
+ * unlocked directory with a file in it stands in its place. */
+static void replaces_before_lock(const char *top)
+{
+    if (g_hook_calls++ != 0) return;
+    char mark[300];
+    snprintf(mark, sizeof mark, "%s/stranger", top);
+    if (rmdir(top) == 0 && mkdir(top, 0700) == 0) (void)put_file(mark);
+}
+
+/* A holder removed between its making and its lock, a directory made at
+ * its name meanwhile: the test's directory is made again and locked by
+ * the test, in either mode. */
+STM_TEST(tharness_a_holder_replaced_before_its_lock_is_made_again) {
+    snprintf(g_note, sizeof g_note, "%s/note", stm_test_dir());
+    for (int isolated = 0; isolated < 2; isolated++) {
+        (void)unlink(g_note);
+        g_hook_calls = 0;
+        stm_test_dir_lock_hook = replaces_before_lock;
+        int verdict = nested(notes_whether_locked, isolated != 0);
+        stm_test_dir_lock_hook = NULL;
+        char got[8];
+        noted_dir(got, sizeof got);
+        stm_test_info("isolated %d: verdict %d, locked %s", isolated, verdict,
+                      got);
+        STM_ASSERT_EQ(verdict, 0);
+        STM_ASSERT_EQ(strcmp(got, "1"), 0);
+    }
+    /* After a leftover at the name was cleared: the clearing is not
+     * counted against the makings. */
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (!freopen("/dev/null", "w", stderr)) _exit(2);
+        char next[256];
+        if (!next_in_place_dir(next, sizeof next) || mkdir(next, 0700) != 0)
+            _exit(3);
+        g_hook_calls = 0;
+        stm_test_dir_lock_hook = replaces_before_lock;
+        (void)unlink(g_note);
+        int failed = stm_test_run_one(&(stm_test_entry){
+            .t_label = "after", .t_func = notes_whether_locked });
+        stm_test_dir_lock_hook = NULL;
+        char got[8];
+        noted_dir(got, sizeof got);
+        _exit(failed ? 10 : strcmp(got, "1") != 0 ? 11 : 0);
+    }
+    int st = 0;
+    STM_ASSERT_EQ(waitpid(pid, &st, 0), pid);
+    STM_ASSERT_TRUE(WIFEXITED(st));
+    stm_test_info("after a leftover: child status %d", WEXITSTATUS(st));
+    STM_ASSERT_EQ(WEXITSTATUS(st), 0);
+}
+
+/* A file or a link at a test directory's name (never a holder, so never
+ * in use) is removed -- the link, not what it leads to -- and the test
+ * runs. */
+STM_TEST(tharness_a_file_or_link_at_the_name_goes) {
+    snprintf(g_note, sizeof g_note, "%s/note", stm_test_dir());
+    char target[300];
+    snprintf(target, sizeof target, "%s/target.bin", stm_test_dir());
+    STM_ASSERT_TRUE(put_file(target));
+    for (int link = 0; link < 2; link++) {
+        fflush(stderr);
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (!freopen("/dev/null", "w", stderr)) _exit(2);
+            char next[256], want[300], got[300];
+            if (!next_in_place_dir(next, sizeof next)) _exit(3);
+            if (link ? symlink(target, next) != 0 : !put_file(next)) _exit(4);
+            (void)unlink(g_note);
+            int failed = stm_test_run_one(&(stm_test_entry){
+                .t_label = "after", .t_func = notes_its_dir_and_whether_empty });
+            noted_dir(got, sizeof got);
+            snprintf(want, sizeof want, "%s/w", next);
+            int rc = failed ? 10
+                   : got[0] != 'E' || strcmp(got + 2, want) != 0 ? 11
+                   : !gone(next) ? 12 : 0;
+            (void)unlink(next);
+            _exit(rc);
+        }
+        int st = 0;
+        STM_ASSERT_EQ(waitpid(pid, &st, 0), pid);
+        STM_ASSERT_TRUE(WIFEXITED(st));
+        stm_test_info("link %d: child status %d", link, WEXITSTATUS(st));
+        STM_ASSERT_EQ(WEXITSTATUS(st), 0);
+        STM_ASSERT_FALSE(gone(target));
+    }
+}
+
+/* A directory at a test directory's name that will not open (here no
+ * descriptor is left for it) is neither removed nor moved aside: the test
+ * fails, and the directory stays. */
+STM_TEST(tharness_a_leftover_that_will_not_open_fails_the_test) {
+    snprintf(g_note, sizeof g_note, "%s/note", stm_test_dir());
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (!freopen("/dev/null", "w", stderr)) _exit(2);
+        char next[256], mark[300], aside[400], aside_mark[420];
+        if (!next_in_place_dir(next, sizeof next)) _exit(3);
+        snprintf(mark, sizeof mark, "%s/f.bin", next);
+        const char *base = strrchr(next, '/');
+        snprintf(aside, sizeof aside, "%.*s/stm_aside_%s_0",
+                 (int)(base - next), next, base + 6);
+        snprintf(aside_mark, sizeof aside_mark, "%s/f.bin", aside);
+        if (!dir_with_file(next)) _exit(4);
+        /* One descriptor free: the runner's open of the root takes it, and
+         * the leftover's open finds none. */
+        int first = -1, second = -1;
+        for (int fd = 0; fd < 4096 && second < 0; fd++) {
+            if (fcntl(fd, F_GETFD) >= 0 || errno != EBADF) continue;
+            if (first < 0) first = fd;
+            else second = fd;
+        }
+        struct rlimit was, cut;
+        if (second < 0 || getrlimit(RLIMIT_NOFILE, &was) != 0) _exit(5);
+        cut = was;
+        cut.rlim_cur = (rlim_t)second;
+        if (setrlimit(RLIMIT_NOFILE, &cut) != 0) _exit(6);
+        int failed = stm_test_run_one(&(stm_test_entry){
+            .t_label = "after", .t_func = notes_its_dir });
+        (void)setrlimit(RLIMIT_NOFILE, &was);
+        int rc = !failed ? 10 : gone(mark) ? 11 : !no_aside_of(next) ? 12 : 0;
+        /* The leftover is this test's own making: it removes it. */
+        (void)unlink(mark);
+        (void)rmdir(next);
+        (void)unlink(aside_mark);
+        (void)rmdir(aside);
+        _exit(rc);
+    }
+    int st = 0;
+    STM_ASSERT_EQ(waitpid(pid, &st, 0), pid);
+    STM_ASSERT_TRUE(WIFEXITED(st));
+    stm_test_info("child status %d", WEXITSTATUS(st));
+    STM_ASSERT_EQ(WEXITSTATUS(st), 0);
+}
+
+/* A leftover the runner cannot remove (deeper than its walk goes) is set
+ * aside, and the test given that name runs anyway. */
+STM_TEST(tharness_a_leftover_that_will_not_go_is_set_aside) {
+    snprintf(g_note, sizeof g_note, "%s/note", stm_test_dir());
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (!freopen("/dev/null", "w", stderr)) _exit(2);
+        char next[256], p[1024], aside[400];
+        if (!next_in_place_dir(next, sizeof next)) _exit(3);
+        for (int i = 0; i <= DEEP_LEVELS; i++) {
+            deep_path(p, sizeof p, next, i);
+            if (mkdir(p, 0700) != 0) _exit(4);
+        }
+        (void)unlink(g_note);
+        int failed = stm_test_run_one(&(stm_test_entry){
+            .t_label = "after", .t_func = notes_its_dir_and_whether_empty });
+        char got[300];
+        noted_dir(got, sizeof got);
+        const char *base = strrchr(next, '/');
+        snprintf(aside, sizeof aside, "%.*s/stm_aside_%s_0",
+                 (int)(base - next), next, base + 6);
+        int rc = failed ? 10 : got[0] != 'E' ? 11 : gone(aside) ? 12 : 0;
+        /* The leftover is this test's own making: it removes it. */
+        for (int i = DEEP_LEVELS; i >= 0; i--) {
+            deep_path(p, sizeof p, gone(aside) ? next : aside, i);
+            (void)rmdir(p);
+        }
+        _exit(rc);
+    }
+    int st = 0;
+    STM_ASSERT_EQ(waitpid(pid, &st, 0), pid);
+    STM_ASSERT_TRUE(WIFEXITED(st));
+    stm_test_info("child status %d", WEXITSTATUS(st));
+    STM_ASSERT_EQ(WEXITSTATUS(st), 0);
+}
+
+static void asks_for_b(void) { (void)stm_test_path("b"); }
+
+/* Paths the outer test asked for, before and after a test run in place
+ * from within it that asks for paths of its own: asked again in another
+ * order, each is the same storage naming the same path, and a name only
+ * the inner test asked for is the outer test's own. */
+static void keeps_a_across_a_nested_run(void)
+{
+    const char *a = stm_test_path("a");
+    const char *x = stm_test_path("x");
+    char before[400];
+    snprintf(before, sizeof before, "%s", a ? a : "");
+    STM_ASSERT_EQ(stm_test_run_one(&(stm_test_entry){
+        .t_label = "inner", .t_func = asks_for_b }), 0);
+    STM_ASSERT(stm_test_path("x") == x);
+    STM_ASSERT(a != NULL && strcmp(a, before) == 0);
+    STM_ASSERT(stm_test_path("a") == a);
+    const char *b = stm_test_path("b");
+    const char *dir = stm_test_dir();
+    size_t n = strlen(dir);
+    STM_ASSERT(b != NULL && strncmp(b, dir, n) == 0 && strcmp(b + n, "/b") == 0);
+}
+
+/* stm_test_path's storage holds until the test ends, a test run in place
+ * from within it included. */
+STM_TEST(tharness_an_outer_tests_paths_hold_across_a_nested_run) {
+    STM_ASSERT_EQ(nested(keeps_a_across_a_nested_run, false), 0);
 }
 
 STM_TEST_MAIN("tharness")

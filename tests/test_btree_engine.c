@@ -2398,7 +2398,7 @@ STM_TEST(engine_store_vt_bootstrap_roundtrip) {
      * durable root, full lookup, and an incremental commit — all through
      * the bootstrap-backed vtable rather than the in-RAM memstore. */
     char path[256];
-    snprintf(path, sizeof path, "/tmp/stm_v2_engine_store_%d.bin", (int)getpid());
+    snprintf(path, sizeof path, "%s/stm_v2_engine_store_%d.bin", stm_test_dir(), (int)getpid());
     unlink(path);
 
     STM_ASSERT_OK(stm_crypto_init());

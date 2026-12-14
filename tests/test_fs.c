@@ -131,7 +131,7 @@ STM_TEST(fs_format_and_mount_use_the_keys_and_the_descriptor_given) {
      * came any later would be the missing pool's. */
     unlink(moved);
     mopts.keyfile_path = NULL;
-    mopts.janus_socket = "/tmp/stm_v2_fs_no_such_janus.sock";
+    mopts.janus_socket = stm_test_path("stm_v2_fs_no_such_janus.sock");
     STM_ASSERT_ERR(stm_fs_mount(moved, &mopts, &fs), STM_EINVAL);
     stm_hybrid_keys_wipe(&keys);
 }

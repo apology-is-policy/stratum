@@ -37,6 +37,7 @@ endfunction()
 
 stm_add_test(test_types      test_types.c)
 stm_add_test(test_tharness   test_tharness.c)
+stm_add_test(test_tharness_own_dir test_tharness_own_dir.c)
 # The runner's canary, judged by ctest: its exit status must be a failure,
 # and its count must show five failures and the pass after them. Isolated
 # whatever the environment says (the in-process run would die at its
@@ -338,9 +339,13 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME check_rwlocks
              COMMAND ${Python3_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check-rwlocks.py)
+    # Every path a test makes is in its own directory (stm_test_dir()).
+    add_test(NAME check_test_tmp
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check-test-tmp.py)
 else()
-    message(WARNING "python3 not found: test_dek_leases and check_rwlocks "
-                    "are not registered")
+    message(WARNING "python3 not found: test_dek_leases, check_rwlocks and "
+                    "check_test_tmp are not registered")
 endif()
 
 # Every TIMEOUT above is the hang bound on a CPU with AES instructions and no

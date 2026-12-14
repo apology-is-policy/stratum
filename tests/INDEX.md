@@ -4,6 +4,80 @@ Quick reference for which test file covers which feature. Optimized
 for context efficiency: when you need to read tests for a feature,
 read just the file pointed at here.
 
+## The runner
+
+`tests/tharness.{h,c}` runs each test in a child process of its own
+(`STM_TEST_NOFORK=1` runs them in place), and gives it a directory of its
+own: `stm_test_dir()` is `/tmp/stm_t<pid>/w` (`/tmp/stm_t<pid>_<n>/w` in
+place), made before the test starts and removed with everything in it
+when the test ends -- by the parent, after the child is gone, so a test
+that crashes or is killed leaves nothing either. Its holder
+`/tmp/stm_t<pid>` is locked (`flock`) for the test's life and never
+handed out, so a lock a test takes on its own directory (`listen.c`'s
+turn) is never the harness's. Every file, socket and directory a test
+makes goes there: `snprintf(buf, sizeof buf, "%s/name", stm_test_dir())`,
+or `stm_test_path("name")` where a literal path would do (storage that
+holds until the test ends, a test nested in place included). A program
+that runs no test through the runner gets `/tmp/stm_t<pid>/w` at its
+first `stm_test_dir()`, removed at its exit, and reads
+`stm_test_failures()` for its exit status.
+
+At its start a run removes what earlier runs left in `/tmp`
+(`stm_test_sweep_stale`): a holder no process holds locked (60 s after it
+was made at the earliest), and any entry 6 h old whose name starts as the
+old C tests' names did (`stm_v2_`, `stm_socktest_`, `stm-accept-`, ... --
+the closed set from before each test had a directory, plus
+`stm_aside_`; a name a person picks, `/tmp/stm-repro`, is not one) or is
+a temporary name test code makes outside a test's directory with
+`mkdtemp`, `mktemp` or Python's `tempfile` (`ksr-` and six letters or
+digits, `stm-stop.` and eight, ...: matched whole, and not all lower
+case, which is a word a person picks: `/tmp/ksr-backup` stays). The
+lock, not the pid, says a holder is in use: it goes with the last process
+holding it however that process ends, a test that runs for hours keeps
+its directory, and a reused pid or another pid namespace changes nothing
+-- the isolated runner removes only the holder its child made (the child
+sends its identity). Only what this user owns, on `/tmp`'s device, is
+removed; a link is removed, never followed (each directory is opened from
+the one above it, must be the directory just looked at, and is made 0700
+before it is read, which also empties one a crash left 0444 or 0000; a
+mode is changed by a call that could follow a link only inside a
+directory the walk has made 0700). A leftover at a new test's name is
+cleared, or set aside as `stm_aside_*` if it will not go -- only while
+the runner holds its lock, so a live holder made at the name meanwhile
+never moves; one a live process holds is waited on for 2 s and then
+left whole (the test fails instead). A holder removed or replaced
+between its making and its lock is made again. An entry the sweep cannot
+remove is named at the run's start ("will not go"): remove it by hand.
+
+Limits: one pid namespace per `/tmp` (two containers sharing it can be
+given the same name; the lock makes that a failed test, never a removed
+live directory); on a host with several users, another user's leftover
+at a holder's name fails that test. The owner and device checks and the
+defences against an entry swapped mid-walk stand on the code's argument:
+no test constructs them yet (a `geteuid` interposer as
+`tests/plant_at_look.c` uses, or a hook between `fstatat` and `openat`,
+would). So do: a leftover set aside only while it is held (a race inside
+the clearing), the sweep's age judged on the directory it holds open (a
+file system that reuses inode numbers; APFS does not), and a mode changed
+by a following call only inside the walk's own directories (Linux). Tests run in place must not leave threads that use their
+directory.
+
+The `check_test_tmp` ctest (`tools/check-test-tmp.py`) fails on a string
+literal in `tests/` that starts with `/tmp`; and, in a test script
+(`tests/*.py`, `tests/*.sh`, `tools/test-*`), on a temporary name made in
+the temporary directory that the sweep does not know, on one it cannot
+read (no prefix of its own, a prefix that is not a constant), and on a
+`/tmp` literal whose line does not say why (`check-test-tmp: <reason>`).
+Witnesses: the `tharness_*` tests in `test_tharness` (a directory goes
+however its test ends; the sweep's removed, kept and stuck sets; the
+holder locked while a test runs; a leftover cleared, set aside, waited
+on, or refused while in use; a file or link at the name removed, its
+target kept; a leftover that will not open fails the test and stays; a
+run's start sweep; the runner removes only the holder its test made, in
+either mode; a holder replaced before its lock made again, after a
+leftover was cleared too; an outer test's paths hold across a nested
+run), and `test_tharness_own_dir`.
+
 ## fs-layer suites
 
 `tests/test_fs_common.{h,c}` — shared lifecycle helpers

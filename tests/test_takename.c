@@ -22,7 +22,7 @@ static char g_to[128];
 
 static void make_names(void)
 {
-    snprintf(g_dir, sizeof g_dir, "/tmp/stm-takename-XXXXXX");
+    snprintf(g_dir, sizeof g_dir, "%s/stm-takename-XXXXXX", stm_test_dir());
     STM_ASSERT(mkdtemp(g_dir) != NULL);
     snprintf(g_from, sizeof g_from, "%s/from", g_dir);
     snprintf(g_to, sizeof g_to, "%s/to", g_dir);

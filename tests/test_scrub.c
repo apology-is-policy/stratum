@@ -69,7 +69,7 @@ static char g_path[256];
 
 static void make_path(const char *tag)
 {
-    snprintf(g_path, sizeof g_path, "/tmp/stm_v2_scrub_%s_%d.bin",
+    snprintf(g_path, sizeof g_path, "%s/stm_v2_scrub_%s_%d.bin", stm_test_dir(),
              tag, (int)getpid());
     unlink(g_path);
 }
@@ -955,7 +955,7 @@ STM_TEST(scrub_multi_device_covers_every_attached_alloc) {
     char paths[MDEV][256];
     for (size_t i = 0; i < MDEV; i++) {
         snprintf(paths[i], sizeof paths[i],
-                 "/tmp/stm_v2_scrub_mdev_%d_%zu.bin", (int)getpid(), i);
+                 "%s/stm_v2_scrub_mdev_%d_%zu.bin", stm_test_dir(), (int)getpid(), i);
         unlink(paths[i]);
     }
 
@@ -1054,7 +1054,7 @@ STM_TEST(scrub_skips_faulted_devices) {
     char paths[MDEV][256];
     for (size_t i = 0; i < MDEV; i++) {
         snprintf(paths[i], sizeof paths[i],
-                 "/tmp/stm_v2_scrub_faulted_%d_%zu.bin", (int)getpid(), i);
+                 "%s/stm_v2_scrub_faulted_%d_%zu.bin", stm_test_dir(), (int)getpid(), i);
         unlink(paths[i]);
     }
 
@@ -1482,7 +1482,7 @@ STM_TEST(scrub_concurrent_with_fail_rejoin_stress) {
     char paths[N_DEV][256];
     for (int i = 0; i < N_DEV; i++) {
         snprintf(paths[i], sizeof paths[i],
-                 "/tmp/stm_v2_scrub_stress_%d_%d.bin", (int)getpid(), i);
+                 "%s/stm_v2_scrub_stress_%d_%d.bin", stm_test_dir(), (int)getpid(), i);
         unlink(paths[i]);
     }
 
@@ -1635,7 +1635,7 @@ STM_TEST(scrub_cb_invoked_across_multiple_devices) {
     char paths[MDEV][256];
     for (size_t i = 0; i < MDEV; i++) {
         snprintf(paths[i], sizeof paths[i],
-                 "/tmp/stm_v2_scrub_cb_mdev_%d_%zu.bin", (int)getpid(), i);
+                 "%s/stm_v2_scrub_cb_mdev_%d_%zu.bin", stm_test_dir(), (int)getpid(), i);
         unlink(paths[i]);
     }
 
@@ -1759,7 +1759,7 @@ typedef struct {
 static void mirror2_extent_setup(mirror2_extent_fx *fx, const char *tag) {
     for (size_t i = 0; i < MDEV; i++) {
         snprintf(fx->paths[i], sizeof fx->paths[i],
-                 "/tmp/stm_v2_scrub_p7_6_%s_%d_%zu.bin", tag, (int)getpid(), i);
+                 "%s/stm_v2_scrub_p7_6_%s_%d_%zu.bin", stm_test_dir(), tag, (int)getpid(), i);
         unlink(fx->paths[i]);
         stm_bdev_open_opts bo = stm_bdev_open_opts_default();
         STM_ASSERT_OK(stm_bdev_open(fx->paths[i], &bo, &fx->bds[i]));
@@ -2956,7 +2956,7 @@ static void t87_evac_case(const char *tag, bool exact)
     char paths[3][256];
     stm_bdev *bds[3];
     for (size_t i = 0; i < 3; i++) {
-        snprintf(paths[i], sizeof paths[i], "/tmp/stm_v2_scrub_t87_%s_%d_%zu.bin",
+        snprintf(paths[i], sizeof paths[i], "%s/stm_v2_scrub_t87_%s_%d_%zu.bin", stm_test_dir(),
                  tag, (int)getpid(), i);
         unlink(paths[i]);
         stm_bdev_open_opts bo = stm_bdev_open_opts_default();

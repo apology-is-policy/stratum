@@ -49,7 +49,7 @@ static char g_tmp_path[256];
 
 static void make_tmp(const char *tag)
 {
-    snprintf(g_tmp_path, sizeof g_tmp_path, "/tmp/stm_v2_pool_%s_%d.bin",
+    snprintf(g_tmp_path, sizeof g_tmp_path, "%s/stm_v2_pool_%s_%d.bin", stm_test_dir(),
              tag, (int)getpid());
     unlink(g_tmp_path);
 }
@@ -433,7 +433,7 @@ STM_TEST(pool_fs_roundtrip_populates_roster) {
      * and verify roster fields are non-zero + internally consistent. */
     make_tmp("fsrt");
     char kf[256];
-    snprintf(kf, sizeof kf, "/tmp/stm_v2_pool_fsrt_kf_%d.bin", (int)getpid());
+    snprintf(kf, sizeof kf, "%s/stm_v2_pool_fsrt_kf_%d.bin", stm_test_dir(), (int)getpid());
     unlink(kf);
     make_keyfile(kf);
 
@@ -541,7 +541,7 @@ STM_TEST(pool_sync_open_refuses_wrong_pool_uuid) {
      * a pool whose pool_uuid differs — sync_open must refuse. */
     make_tmp("wrongpool");
     char kf[256];
-    snprintf(kf, sizeof kf, "/tmp/stm_v2_pool_wpool_kf_%d.bin", (int)getpid());
+    snprintf(kf, sizeof kf, "%s/stm_v2_pool_wpool_kf_%d.bin", stm_test_dir(), (int)getpid());
     unlink(kf);
     make_keyfile(kf);
 
@@ -677,7 +677,7 @@ static void mutate_device_id_out_of_range(stm_uberblock *ub) {
 STM_TEST(pool_mount_refuses_a_pool_older_than_it_reads) {
     make_tmp("prev_ub");
     char kf[256];
-    snprintf(kf, sizeof kf, "/tmp/stm_v2_pool_prev_kf_%d.bin", (int)getpid());
+    snprintf(kf, sizeof kf, "%s/stm_v2_pool_prev_kf_%d.bin", stm_test_dir(), (int)getpid());
     unlink(kf);
     make_keyfile(kf);
 
@@ -721,7 +721,7 @@ STM_TEST(pool_mount_upgrades_a_pool_of_the_previous_version) {
     STM_ASSERT_EQ(STM_UB_VERSION_MIN_COMPAT, STM_UB_VERSION - 1u);
     make_tmp("up_ub");
     char kf[256];
-    snprintf(kf, sizeof kf, "/tmp/stm_v2_pool_up_kf_%d.bin", (int)getpid());
+    snprintf(kf, sizeof kf, "%s/stm_v2_pool_up_kf_%d.bin", stm_test_dir(), (int)getpid());
     unlink(kf);
     make_keyfile(kf);
 
@@ -759,7 +759,7 @@ STM_TEST(pool_mount_upgrades_a_pool_of_the_previous_version) {
 STM_TEST(pool_commit_stamps_current_version) {
     make_tmp("cur_stamp");
     char kf[256];
-    snprintf(kf, sizeof kf, "/tmp/stm_v2_pool_curst_kf_%d.bin", (int)getpid());
+    snprintf(kf, sizeof kf, "%s/stm_v2_pool_curst_kf_%d.bin", stm_test_dir(), (int)getpid());
     unlink(kf);
     make_keyfile(kf);
 
@@ -808,7 +808,7 @@ STM_TEST(pool_commit_stamps_current_version) {
 STM_TEST(pool_mount_refuses_a_ub_from_the_future) {
     make_tmp("next_ub");
     char kf[256];
-    snprintf(kf, sizeof kf, "/tmp/stm_v2_pool_next_kf_%d.bin", (int)getpid());
+    snprintf(kf, sizeof kf, "%s/stm_v2_pool_next_kf_%d.bin", stm_test_dir(), (int)getpid());
     unlink(kf);
     make_keyfile(kf);
 
@@ -831,7 +831,7 @@ STM_TEST(pool_mount_refuses_a_ub_from_the_future) {
 STM_TEST(pool_mount_refuses_v4_ub_with_bad_version) {
     make_tmp("v4_ub");
     char kf[256];
-    snprintf(kf, sizeof kf, "/tmp/stm_v2_pool_v4_kf_%d.bin", (int)getpid());
+    snprintf(kf, sizeof kf, "%s/stm_v2_pool_v4_kf_%d.bin", stm_test_dir(), (int)getpid());
     unlink(kf);
     make_keyfile(kf);
 
@@ -855,7 +855,7 @@ STM_TEST(pool_mount_refuses_v4_ub_with_bad_version) {
 STM_TEST(pool_mount_refuses_v5_ub_with_bad_version) {
     make_tmp("v5_ub");
     char kf[256];
-    snprintf(kf, sizeof kf, "/tmp/stm_v2_pool_v5_kf_%d.bin", (int)getpid());
+    snprintf(kf, sizeof kf, "%s/stm_v2_pool_v5_kf_%d.bin", stm_test_dir(), (int)getpid());
     unlink(kf);
     make_keyfile(kf);
 
@@ -879,7 +879,7 @@ STM_TEST(pool_mount_refuses_v5_ub_with_bad_version) {
 STM_TEST(pool_mount_refuses_v6_ub_with_bad_version) {
     make_tmp("v6_ub");
     char kf[256];
-    snprintf(kf, sizeof kf, "/tmp/stm_v2_pool_v6_kf_%d.bin", (int)getpid());
+    snprintf(kf, sizeof kf, "%s/stm_v2_pool_v6_kf_%d.bin", stm_test_dir(), (int)getpid());
     unlink(kf);
     make_keyfile(kf);
 
@@ -904,7 +904,7 @@ STM_TEST(pool_mount_refuses_v6_ub_with_bad_version) {
 STM_TEST(pool_mount_refuses_v7_ub_with_bad_version) {
     make_tmp("v7_ub");
     char kf[256];
-    snprintf(kf, sizeof kf, "/tmp/stm_v2_pool_v7_kf_%d.bin", (int)getpid());
+    snprintf(kf, sizeof kf, "%s/stm_v2_pool_v7_kf_%d.bin", stm_test_dir(), (int)getpid());
     unlink(kf);
     make_keyfile(kf);
 
@@ -925,7 +925,7 @@ STM_TEST(pool_mount_refuses_v7_ub_with_bad_version) {
 STM_TEST(pool_mount_refuses_zero_device_count_on_disk) {
     make_tmp("dc_zero");
     char kf[256];
-    snprintf(kf, sizeof kf, "/tmp/stm_v2_pool_dc0_kf_%d.bin", (int)getpid());
+    snprintf(kf, sizeof kf, "%s/stm_v2_pool_dc0_kf_%d.bin", stm_test_dir(), (int)getpid());
     unlink(kf);
     make_keyfile(kf);
 
@@ -946,7 +946,7 @@ STM_TEST(pool_mount_refuses_zero_device_count_on_disk) {
 STM_TEST(pool_mount_refuses_device_count_over_cap_on_disk) {
     make_tmp("dc_over");
     char kf[256];
-    snprintf(kf, sizeof kf, "/tmp/stm_v2_pool_dcX_kf_%d.bin", (int)getpid());
+    snprintf(kf, sizeof kf, "%s/stm_v2_pool_dcX_kf_%d.bin", stm_test_dir(), (int)getpid());
     unlink(kf);
     make_keyfile(kf);
 
@@ -967,7 +967,7 @@ STM_TEST(pool_mount_refuses_device_count_over_cap_on_disk) {
 STM_TEST(pool_mount_refuses_device_id_out_of_range_on_disk) {
     make_tmp("did_oor");
     char kf[256];
-    snprintf(kf, sizeof kf, "/tmp/stm_v2_pool_did_kf_%d.bin", (int)getpid());
+    snprintf(kf, sizeof kf, "%s/stm_v2_pool_did_kf_%d.bin", stm_test_dir(), (int)getpid());
     unlink(kf);
     make_keyfile(kf);
 
@@ -989,7 +989,7 @@ STM_TEST(pool_sync_open_refuses_wrong_device_uuid) {
      * → sync_open refuses. */
     make_tmp("wrongdev");
     char kf[256];
-    snprintf(kf, sizeof kf, "/tmp/stm_v2_pool_wdev_kf_%d.bin", (int)getpid());
+    snprintf(kf, sizeof kf, "%s/stm_v2_pool_wdev_kf_%d.bin", stm_test_dir(), (int)getpid());
     unlink(kf);
     make_keyfile(kf);
 
@@ -1046,7 +1046,7 @@ static stm_bdev *open_companion_device(const char *suffix)
 {
     char companion_path[256];
     snprintf(companion_path, sizeof companion_path,
-             "/tmp/stm_v2_pool_%s_%d_companion.bin",
+             "%s/stm_v2_pool_%s_%d_companion.bin", stm_test_dir(),
              suffix, (int)getpid());
     unlink(companion_path);
     stm_bdev_open_opts opts = stm_bdev_open_opts_default();
@@ -1203,7 +1203,7 @@ static uint64_t mount_commit_unmount(const char *kf)
 STM_TEST(pool_a_grown_device_keeps_its_layout_and_a_shrunk_one_refuses) {
     make_tmp("grow_shrink");
     char kf[256];
-    snprintf(kf, sizeof kf, "/tmp/stm_v2_pool_grow_kf_%d.bin", (int)getpid());
+    snprintf(kf, sizeof kf, "%s/stm_v2_pool_grow_kf_%d.bin", stm_test_dir(), (int)getpid());
     unlink(kf);
     make_keyfile(kf);
     stm_fs_format_opts fopts;
@@ -2341,7 +2341,7 @@ STM_TEST(pool_replace_claim_blocks_mutators_on_claimed_slot) {
      * target of mutators that refuse dev-0; using a non-zero slot
      * exercises the claim check directly). */
     char path2[256];
-    snprintf(path2, sizeof path2, "/tmp/stm_v2_pool_claim_%d_2.bin",
+    snprintf(path2, sizeof path2, "%s/stm_v2_pool_claim_%d_2.bin", stm_test_dir(),
              (int)getpid());
     unlink(path2);
     stm_bdev_open_opts bo = stm_bdev_open_opts_default();
@@ -2391,7 +2391,7 @@ STM_TEST(pool_replace_claim_blocks_mutators_on_claimed_slot) {
      * same bdev would silently corrupt data if the test were ever
      * extended to do I/O on slot 2. */
     char path3[256];
-    snprintf(path3, sizeof path3, "/tmp/stm_v2_pool_claim_%d_3.bin",
+    snprintf(path3, sizeof path3, "%s/stm_v2_pool_claim_%d_3.bin", stm_test_dir(),
              (int)getpid());
     unlink(path3);
     stm_bdev *d3 = NULL;
@@ -2460,7 +2460,7 @@ STM_TEST(pool_replace_claim_locked_bypasses_check) {
 
     /* Add slot 1 so we have something to test against. */
     char path2[256];
-    snprintf(path2, sizeof path2, "/tmp/stm_v2_pool_claim_locked_%d_2.bin",
+    snprintf(path2, sizeof path2, "%s/stm_v2_pool_claim_locked_%d_2.bin", stm_test_dir(),
              (int)getpid());
     unlink(path2);
     stm_bdev_open_opts bo = stm_bdev_open_opts_default();

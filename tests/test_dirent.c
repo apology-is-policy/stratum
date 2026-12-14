@@ -72,7 +72,7 @@ static char di_tmp_path[256];
 
 static void di_make_tmp(const char *tag) {
     snprintf(di_tmp_path, sizeof di_tmp_path,
-             "/tmp/stm_v2_dirent_persist_%s_%d.bin", tag, (int)getpid());
+             "%s/stm_v2_dirent_persist_%s_%d.bin", stm_test_dir(), tag, (int)getpid());
     unlink(di_tmp_path);
 }
 

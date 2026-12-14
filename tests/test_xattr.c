@@ -76,7 +76,7 @@ static char xa_tmp_path[256];
 
 static void xa_make_tmp(const char *tag) {
     snprintf(xa_tmp_path, sizeof xa_tmp_path,
-             "/tmp/stm_v2_xattr_persist_%s_%d.bin", tag, (int)getpid());
+             "%s/stm_v2_xattr_persist_%s_%d.bin", stm_test_dir(), tag, (int)getpid());
     unlink(xa_tmp_path);
 }
 

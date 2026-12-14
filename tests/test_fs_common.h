@@ -27,7 +27,7 @@ extern char g_key_path[256];
 
 /*
  * make_tmp: refresh g_tmp_path / g_key_path with a unique
- * "/tmp/stm_v2_fs_<tag>_<pid>.bin" pair + regenerate the
+ * "<stm_test_dir()>/stm_v2_fs_<tag>_<pid>.bin" pair + regenerate the
  * keyfile. MUST be called at the top of every test that uses
  * stm_fs_format / stm_fs_mount.
  */

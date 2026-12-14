@@ -1494,7 +1494,7 @@ static char dsp_tmp_path[256];
 
 static void dsp_make_tmp(const char *tag) {
     snprintf(dsp_tmp_path, sizeof dsp_tmp_path,
-             "/tmp/stm_v2_dataset_persist_%s_%d.bin", tag, (int)getpid());
+             "%s/stm_v2_dataset_persist_%s_%d.bin", stm_test_dir(), tag, (int)getpid());
     unlink(dsp_tmp_path);
 }
 

@@ -79,7 +79,7 @@ static void make_paths(const char *tag)
 {
     for (size_t i = 0; i < NDEV; i++) {
         snprintf(g_paths[i], sizeof g_paths[i],
-                 "/tmp/stm_v2_sync_multi_%s_%d_%zu.bin",
+                 "%s/stm_v2_sync_multi_%s_%d_%zu.bin", stm_test_dir(),
                  tag, (int)getpid(), i);
         unlink(g_paths[i]);
     }
@@ -2413,7 +2413,7 @@ STM_TEST(sync_multi_replace_device_online_happy_path) {
 
     /* Prepare a 4th device: new bdev + new alloc. Fresh UUID. */
     char path4[256];
-    snprintf(path4, sizeof path4, "/tmp/stm_v2_sync_multi_replace_happy_%d_3.bin",
+    snprintf(path4, sizeof path4, "%s/stm_v2_sync_multi_replace_happy_%d_3.bin", stm_test_dir(),
              (int)getpid());
     unlink(path4);
     stm_bdev_open_opts bo = stm_bdev_open_opts_default();
@@ -2584,7 +2584,7 @@ STM_TEST(sync_multi_replace_resumes_after_step3_commit_failure) {
     /* Prepare a 4th device, fresh UUID. */
     char path4[256];
     snprintf(path4, sizeof path4,
-             "/tmp/stm_v2_sync_multi_replace_resume_s3_%d_3.bin",
+             "%s/stm_v2_sync_multi_replace_resume_s3_%d_3.bin", stm_test_dir(),
              (int)getpid());
     unlink(path4);
     stm_bdev_open_opts bo = stm_bdev_open_opts_default();
@@ -2709,7 +2709,7 @@ STM_TEST(sync_multi_replace_resumed_at_its_drain_releases_its_claim) {
     stm_bdev *bd4 = NULL; stm_alloc *a4 = NULL;
     char path4[256];
     snprintf(path4, sizeof path4,
-             "/tmp/stm_v2_sync_multi_replace_resume_drain_%d_3.bin",
+             "%s/stm_v2_sync_multi_replace_resume_drain_%d_3.bin", stm_test_dir(),
              (int)getpid());
     stm_pool_device new_dev = {
         .uuid   = { 0x7e57eeULL, DEV_UUID_HI },
@@ -2780,7 +2780,7 @@ STM_TEST(sync_multi_replace_claim_blocks_concurrent_mutators) {
 
     char path4[256];
     snprintf(path4, sizeof path4,
-             "/tmp/stm_v2_sync_multi_replace_claim_blocks_%d_3.bin",
+             "%s/stm_v2_sync_multi_replace_claim_blocks_%d_3.bin", stm_test_dir(),
              (int)getpid());
     unlink(path4);
     stm_bdev_open_opts bo = stm_bdev_open_opts_default();
@@ -2867,7 +2867,7 @@ STM_TEST(sync_multi_replace_multi_retry_converges) {
 
     char path4[256];
     snprintf(path4, sizeof path4,
-             "/tmp/stm_v2_sync_multi_replace_multi_retry_%d_3.bin",
+             "%s/stm_v2_sync_multi_replace_multi_retry_%d_3.bin", stm_test_dir(),
              (int)getpid());
     unlink(path4);
     stm_bdev_open_opts bo = stm_bdev_open_opts_default();
@@ -2992,7 +2992,7 @@ STM_TEST(sync_multi_replace_refuses_same_uuid_different_alloc) {
      * via inject, so we reach the "UUID already in roster" path. */
     char path4[256];
     snprintf(path4, sizeof path4,
-             "/tmp/stm_v2_sync_multi_replace_resume_conflict_%d_3.bin",
+             "%s/stm_v2_sync_multi_replace_resume_conflict_%d_3.bin", stm_test_dir(),
              (int)getpid());
     unlink(path4);
     stm_bdev_open_opts bo = stm_bdev_open_opts_default();
@@ -3063,7 +3063,7 @@ static void replace_rollback_leg(const char *tag, size_t floor,
     stm_pool *pool = NULL; stm_sync *s = NULL;
     setup_mirror_pool(2, tag, bds, as, &pool, &s);
     char path4[256];
-    snprintf(path4, sizeof path4, "/tmp/stm_v2_sync_multi_%s_%d_3.bin", tag,
+    snprintf(path4, sizeof path4, "%s/stm_v2_sync_multi_%s_%d_3.bin", stm_test_dir(), tag,
              (int)getpid());
     unlink(path4);
     stm_bdev_open_opts bo = stm_bdev_open_opts_default();
@@ -3317,7 +3317,7 @@ STM_TEST(sync_multi_pool_lock_writer_serializes_with_readers) {
         stm_bdev_open_opts bo = stm_bdev_open_opts_default();
         char path[256];
         snprintf(path, sizeof path,
-                 "/tmp/stm_v2_sync_multi_beta_wr_readd_%d_%d.bin",
+                 "%s/stm_v2_sync_multi_beta_wr_readd_%d_%d.bin", stm_test_dir(),
                  (int)getpid(), i);
         unlink(path);
         stm_bdev *new_bd = NULL;
@@ -4604,7 +4604,7 @@ static void q4_leg(int x, int c, bool orphan, bool reuse, int torn,
     memset(r, 0, sizeof *r);
     for (int i = 0; i < Q4; i++) {
         snprintf(g_q4_paths[i], sizeof g_q4_paths[i],
-                 "/tmp/stm_v2_sync_multi_q4_%s_%d_%d.bin", tag, (int)getpid(),
+                 "%s/stm_v2_sync_multi_q4_%s_%d_%d.bin", stm_test_dir(), tag, (int)getpid(),
                  i);
         unlink(g_q4_paths[i]);
     }
@@ -5552,7 +5552,7 @@ static void q4_paths(const char *tag)
 {
     for (int i = 0; i < Q4; i++) {
         snprintf(g_q4_paths[i], sizeof g_q4_paths[i],
-                 "/tmp/stm_v2_sync_multi_q4_%s_%d_%d.bin", tag, (int)getpid(),
+                 "%s/stm_v2_sync_multi_q4_%s_%d_%d.bin", stm_test_dir(), tag, (int)getpid(),
                  i);
         unlink(g_q4_paths[i]);
     }
@@ -5616,7 +5616,7 @@ static void rw_leg(const char *tag, int mode, bool pending, bool add)
         if (!pending) STM_ASSERT_OK(stm_sync_commit(s));          /* 4, 5 */
         if (add) {
             snprintf(g_q4_fifth, sizeof g_q4_fifth,
-                     "/tmp/stm_v2_sync_multi_q4_%s_%d_4.bin", tag, (int)getpid());
+                     "%s/stm_v2_sync_multi_q4_%s_%d_4.bin", stm_test_dir(), tag, (int)getpid());
             unlink(g_q4_fifth);
             stm_bdev_open_opts bo = stm_bdev_open_opts_default();
             STM_ASSERT_OK(stm_bdev_open(g_q4_fifth, &bo, &b4));
@@ -5814,7 +5814,7 @@ static void rw_replace_leg(const char *tag)
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
     STM_ASSERT_ERR(rq_commit_failing(s, b, 0xEu), STM_EQUORUM);
     snprintf(g_q4_fifth, sizeof g_q4_fifth,
-             "/tmp/stm_v2_sync_multi_q4_%s_%d_4.bin", tag, (int)getpid());
+             "%s/stm_v2_sync_multi_q4_%s_%d_4.bin", stm_test_dir(), tag, (int)getpid());
     unlink(g_q4_fifth);
     stm_bdev *b4 = NULL;
     stm_bdev_open_opts bo = stm_bdev_open_opts_default();
@@ -5879,7 +5879,7 @@ static void rw_fresh_leg(const char *tag, bool add)
     stm_bdev *b4 = NULL;
     if (add) {
         snprintf(g_q4_fifth, sizeof g_q4_fifth,
-                 "/tmp/stm_v2_sync_multi_q4_%s_%d_4.bin", tag, (int)getpid());
+                 "%s/stm_v2_sync_multi_q4_%s_%d_4.bin", stm_test_dir(), tag, (int)getpid());
         unlink(g_q4_fifth);
         stm_bdev_open_opts bo = stm_bdev_open_opts_default();
         STM_ASSERT_OK(stm_bdev_open(g_q4_fifth, &bo, &b4));
@@ -7378,7 +7378,7 @@ static void v5_open(const char *tag, size_t nd, stm_bdev *b[])
 {
     for (size_t i = 0; i < nd; i++) {
         snprintf(g_v5_paths[i], sizeof g_v5_paths[i],
-                 "/tmp/stm_v2_sync_multi_v5_%s_%d_%zu.bin", tag, (int)getpid(),
+                 "%s/stm_v2_sync_multi_v5_%s_%d_%zu.bin", stm_test_dir(), tag, (int)getpid(),
                  i);
         unlink(g_v5_paths[i]);
         stm_bdev_open_opts bo = stm_bdev_open_opts_default();

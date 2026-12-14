@@ -77,7 +77,7 @@ static int fake_corvus_start(fake_corvus *fc, const char *tag)
 {
     memset(fc, 0, sizeof *fc);
     snprintf(fc->sock_path, sizeof fc->sock_path,
-             "/tmp/stm_corvus_%d_%s.sock", (int)getpid(), tag);
+             "%s/stm_corvus_%d_%s.sock", stm_test_dir(), (int)getpid(), tag);
     (void)unlink(fc->sock_path);
 
     fc->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -334,7 +334,7 @@ STM_TEST(corvus_consumer_cross_user_noop)
 STM_TEST(corvus_consumer_initial_offline_strict_fails)
 {
     char path[128];
-    snprintf(path, sizeof path, "/tmp/stm_corvus_%d_offline.sock",
+    snprintf(path, sizeof path, "%s/stm_corvus_%d_offline.sock", stm_test_dir(),
              (int)getpid());
     (void)unlink(path);
 
@@ -358,7 +358,7 @@ STM_TEST(corvus_consumer_initial_offline_strict_fails)
 STM_TEST(corvus_consumer_tolerant_timeout)
 {
     char path[128];
-    snprintf(path, sizeof path, "/tmp/stm_corvus_%d_tolerant.sock",
+    snprintf(path, sizeof path, "%s/stm_corvus_%d_tolerant.sock", stm_test_dir(),
              (int)getpid());
     (void)unlink(path);
 
@@ -528,11 +528,11 @@ STM_TEST(corvus_start_arg_validation)
     STM_ASSERT_ERR(stm_corvus_notify_start(&o, &cnc), STM_EINVAL);
 
     memset(&o, 0, sizeof o);
-    o.socket_path = "/tmp/whatever";
+    o.socket_path = stm_test_path("whatever");
     STM_ASSERT_ERR(stm_corvus_notify_start(&o, &cnc), STM_EINVAL);
 
     memset(&o, 0, sizeof o);
-    o.socket_path = "/tmp/whatever";
+    o.socket_path = stm_test_path("whatever");
     o.corvus_user = "michael\nthe-injector";
     o.stop_flag   = &stop;
     STM_ASSERT_ERR(stm_corvus_notify_start(&o, &cnc), STM_EINVAL);
@@ -541,7 +541,7 @@ STM_TEST(corvus_start_arg_validation)
     memset(too_long, 'a', sizeof too_long);
     too_long[sizeof too_long - 1] = '\0';
     memset(&o, 0, sizeof o);
-    o.socket_path = "/tmp/whatever";
+    o.socket_path = stm_test_path("whatever");
     o.corvus_user = too_long;
     o.stop_flag   = &stop;
     STM_ASSERT_ERR(stm_corvus_notify_start(&o, &cnc), STM_EINVAL);

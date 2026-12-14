@@ -22,11 +22,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* Named per process: two suites running at once on one host must not share a file. */
+/* In the test's own directory: two suites running at once on one host must
+ * not share a file. */
 static const char *tmp_path(int moved)
 {
-    static char path[2][64];
-    snprintf(path[moved], sizeof path[moved], "/tmp/stm_v2_kfp_%s_%d.bin",
+    static char path[2][256];
+    snprintf(path[moved], sizeof path[moved], "%s/stm_v2_kfp_%s_%d.bin", stm_test_dir(),
              moved ? "moved" : "key", (int)getpid());
     return path[moved];
 }
@@ -128,7 +129,7 @@ STM_TEST(kfp1_tampered_ciphertext_returns_ebadtag)
 /* A link at a key's name would hand the key to whoever planted it. */
 STM_TEST(keyfile_generate_refuses_a_link_at_its_name)
 {
-    char link_path[256], target[256];
+    char link_path[272], target[272];
     snprintf(link_path, sizeof link_path, "%s.link", TMP);
     snprintf(target, sizeof target, "%s.target", TMP);
     unlink(link_path);
@@ -160,7 +161,7 @@ STM_TEST(keyfile_generate_refuses_a_link_at_its_name)
 STM_TEST(keyfile_generate_takes_a_name_of_255_bytes)
 {
     char dir[64], path[64 + 1 + 256];
-    snprintf(dir, sizeof dir, "/tmp/stm-keyname-XXXXXX");
+    snprintf(dir, sizeof dir, "%s/stm-keyname-XXXXXX", stm_test_dir());
     STM_ASSERT(mkdtemp(dir) != NULL);
     char name[256];
     memset(name, 'k', 255);

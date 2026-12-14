@@ -64,7 +64,7 @@ static char g_path[256];
 
 static void make_path(const char *tag)
 {
-    snprintf(g_path, sizeof g_path, "/tmp/stm_v2_dcache_%s_%d.bin",
+    snprintf(g_path, sizeof g_path, "%s/stm_v2_dcache_%s_%d.bin", stm_test_dir(),
              tag, (int)getpid());
     unlink(g_path);
 }

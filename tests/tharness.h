@@ -68,6 +68,54 @@ int  stm_test_run_one(const stm_test_entry *e);
 /* As stm_test_run_one, in a child process: 1 also if the child died. */
 int  stm_test_run_isolated(const stm_test_entry *e);
 
+/* The running test's own directory, /tmp/stm_t<pid>/w (/tmp/stm_t<pid>_<n>/w
+ * when tests share a process): made before the test starts, its holder
+ * /tmp/stm_t<pid> locked (flock) for the test's life, and removed with
+ * everything in it once the test ends, by the runner, so a test that
+ * crashed or was killed leaves nothing either. A lock the test takes on
+ * its directory is its own (the harness's is on the holder).
+ * Every file, socket and directory a test makes goes in it. A program
+ * that runs no test through the runner gets one of its own process,
+ * removed at its exit. Aborts if no directory can be made: an empty name
+ * would put paths at the root. Tests run in place (STM_TEST_NOFORK) must
+ * not leave threads running that use it: the next test's name replaces
+ * it (the isolated runner fails a test that leaves threads). */
+const char *stm_test_dir(void);
+
+/* "<stm_test_dir()>/<name>", in storage that holds the same name's path
+ * until the test ends; NULL, failing the test, past 32 names, for a name
+ * of 64 bytes or more, or a path that does not fit. For a path a test
+ * passes as a literal. */
+const char *stm_test_path(const char *name);
+
+/* Removes from `root` what earlier runs left there: a test's holder no
+ * process holds locked (once it is 60 s old: a holder is locked a moment
+ * after it is made), and any entry (file, socket or directory) older than
+ * 6 h whose name starts as the tests' names did before each test had a
+ * directory (stm_v2_, stm_socktest_, stm-accept-, ...; not a name a
+ * person picks) or is a temporary name the tests make with mkdtemp,
+ * mktemp or Python's tempfile outside a test's directory (ksr- and six
+ * letters or digits, stm-stop. and eight, ...; not all lower case, which
+ * is a word a person picks). Only what this user
+ * owns, on root's device, goes; a link is removed, never followed; a
+ * directory a crash left unsearchable is made searchable to be emptied.
+ * stm_test_run_all runs it on /tmp first. `root` must be sticky or this
+ * user's alone. The number of entries it removed; -1 if root won't open. */
+int  stm_test_sweep_stale(const char *root);
+
+/* How many entries the last sweep judged stale but could not remove. */
+int  stm_test_sweep_stuck(void);
+
+/* For the runner's own tests: called with a holder's name after it is
+ * made and opened, before it is locked -- where a sweep that judged a
+ * holder stale (a suspended maker, a clock step, a leftover whose inode
+ * number the new holder reuses) can remove it. */
+extern void (*stm_test_dir_lock_hook)(const char *top);
+
+/* The assertions failed so far in this process: for a program that runs
+ * no test through the runner, whose exit status must say so itself. */
+unsigned stm_test_failures(void);
+
 #define STM_TEST(name_)                                                          \
     static void stm_test_##name_(void);                                          \
     static stm_test_entry stm_test_entry_##name_ = {                             \

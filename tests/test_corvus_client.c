@@ -316,7 +316,7 @@ STM_TEST(corvus_load_token_happy_path)
 {
     char path[256];
     snprintf(path, sizeof path,
-             "/tmp/stm_corvus_token_%d.bin", (int)getpid());
+             "%s/stm_corvus_token_%d.bin", stm_test_dir(), (int)getpid());
     uint8_t src[STM_CORVUS_TOKEN_LEN];
     for (unsigned i = 0; i < STM_CORVUS_TOKEN_LEN; i++) src[i] = (uint8_t)(0x20 + i);
     write_token_file(path, src, sizeof src);
@@ -333,7 +333,7 @@ STM_TEST(corvus_load_token_refuses_short_file)
 {
     char path[256];
     snprintf(path, sizeof path,
-             "/tmp/stm_corvus_short_%d.bin", (int)getpid());
+             "%s/stm_corvus_short_%d.bin", stm_test_dir(), (int)getpid());
     uint8_t src[16] = {0};
     write_token_file(path, src, sizeof src);
 
@@ -347,7 +347,7 @@ STM_TEST(corvus_load_token_refuses_long_file)
 {
     char path[256];
     snprintf(path, sizeof path,
-             "/tmp/stm_corvus_long_%d.bin", (int)getpid());
+             "%s/stm_corvus_long_%d.bin", stm_test_dir(), (int)getpid());
     uint8_t src[64] = {0};
     write_token_file(path, src, sizeof src);
 
@@ -360,21 +360,21 @@ STM_TEST(corvus_load_token_refuses_long_file)
 STM_TEST(corvus_load_token_refuses_missing_file)
 {
     uint8_t dst[STM_CORVUS_TOKEN_LEN];
-    STM_ASSERT_EQ(stm_corvus_load_token("/tmp/stm_corvus_nonexistent_999",
+    STM_ASSERT_EQ(stm_corvus_load_token(stm_test_path("stm_corvus_nonexistent_999"),
                                               dst), STM_ENOENT);
 }
 
 STM_TEST(corvus_load_token_refuses_directory)
 {
     uint8_t dst[STM_CORVUS_TOKEN_LEN];
-    STM_ASSERT_EQ(stm_corvus_load_token("/tmp", dst), STM_ENOENT);
+    STM_ASSERT_EQ(stm_corvus_load_token(stm_test_dir(), dst), STM_ENOENT);
 }
 
 STM_TEST(corvus_load_token_refuses_null_args)
 {
     uint8_t dst[STM_CORVUS_TOKEN_LEN];
     STM_ASSERT_EQ(stm_corvus_load_token(NULL, dst), STM_EINVAL);
-    STM_ASSERT_EQ(stm_corvus_load_token("/tmp/x", NULL), STM_EINVAL);
+    STM_ASSERT_EQ(stm_corvus_load_token(stm_test_path("x"), NULL), STM_EINVAL);
 }
 
 /* ────────────────────────────────────────────────────────────────────── */
@@ -516,7 +516,7 @@ static int fake_corvus_unwrap_start(fake_corvus_unwrap *fc, const char *tag)
     atomic_init(&fc->n_accepts, 0);
     atomic_init(&fc->stop, false);
     snprintf(fc->sock_path, sizeof fc->sock_path,
-             "/tmp/stm_corvus_unwrap_%d_%s.sock", (int)getpid(), tag);
+             "%s/stm_corvus_unwrap_%d_%s.sock", stm_test_dir(), (int)getpid(), tag);
     (void)unlink(fc->sock_path);
 
     fc->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -624,7 +624,7 @@ STM_TEST(corvus_unwrap_once_happy_path)
 
 STM_TEST(corvus_unwrap_once_refuses_null_args)
 {
-    stm_corvus_transport_opts t = { .socket_path = "/tmp/x", .connect_timeout_ms = 100, .io_timeout_ms = 100 };
+    stm_corvus_transport_opts t = { .socket_path = stm_test_path("x"), .connect_timeout_ms = 100, .io_timeout_ms = 100 };
     uint8_t token[STM_CORVUS_TOKEN_LEN] = { 0 };
     uint8_t dek[STM_CORVUS_DEK_LEN] = { 0 };
     stm_corvus_status status = STM_CORVUS_STATUS_OK;
@@ -649,7 +649,7 @@ STM_TEST(corvus_unwrap_once_dial_refused_is_ebackend)
     /* Socket path that doesn't exist → connect ECONNREFUSED/ENOENT
      * → STM_EBACKEND (retry-eligible class). */
     stm_corvus_transport_opts t = {
-        .socket_path        = "/tmp/stm_corvus_does_not_exist.sock",
+        .socket_path        = stm_test_path("stm_corvus_does_not_exist.sock"),
         .connect_timeout_ms = 100,
         .io_timeout_ms      = 100,
         .n_retries          = 0,
@@ -1021,7 +1021,7 @@ STM_TEST(corvus_unwrap_dial_failure_propagates_as_ebackend)
     /* No fake corvus running → dial fails on every attempt → after
      * retries-exhausted, surface STM_EBACKEND. */
     stm_corvus_transport_opts t = {
-        .socket_path        = "/tmp/stm_corvus_no_listener_at_all.sock",
+        .socket_path        = stm_test_path("stm_corvus_no_listener_at_all.sock"),
         .connect_timeout_ms = 50,
         .io_timeout_ms      = 50,
         .n_retries          = 1,
@@ -1529,7 +1529,7 @@ STM_TEST(corvus_wrap_once_happy_path)
 
 STM_TEST(corvus_wrap_once_refuses_null_args)
 {
-    stm_corvus_transport_opts t = { .socket_path = "/tmp/x",
+    stm_corvus_transport_opts t = { .socket_path = stm_test_path("x"),
                                        .connect_timeout_ms = 100,
                                        .io_timeout_ms = 100 };
     uint8_t token[STM_CORVUS_TOKEN_LEN] = { 0 };
@@ -1580,7 +1580,7 @@ STM_TEST(corvus_wrap_once_refuses_null_args)
 STM_TEST(corvus_wrap_once_dial_refused_is_ebackend)
 {
     stm_corvus_transport_opts t = {
-        .socket_path        = "/tmp/stm_corvus_wrap_no_such.sock",
+        .socket_path        = stm_test_path("stm_corvus_wrap_no_such.sock"),
         .connect_timeout_ms = 100,
         .io_timeout_ms      = 100,
         .n_retries          = 0,
@@ -1961,7 +1961,7 @@ STM_TEST(corvus_wrap_dial_failure_propagates_as_ebackend)
     /* No fake corvus running → dial fails on every attempt → after
      * retries-exhausted, surface STM_EBACKEND. */
     stm_corvus_transport_opts t = {
-        .socket_path        = "/tmp/stm_corvus_wrap_no_listener.sock",
+        .socket_path        = stm_test_path("stm_corvus_wrap_no_listener.sock"),
         .connect_timeout_ms = 50,
         .io_timeout_ms      = 50,
         .n_retries          = 1,

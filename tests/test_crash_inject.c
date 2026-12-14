@@ -58,11 +58,11 @@ static char g_key_path[256];
 static void make_tmp(uint64_t iter)
 {
     snprintf(g_tmp_path, sizeof g_tmp_path,
-             "/tmp/stm_v2_crash_%d_%llu.bin",
+             "%s/stm_v2_crash_%d_%llu.bin", stm_test_dir(),
              (int)getpid(), (unsigned long long)iter);
     unlink(g_tmp_path);
     snprintf(g_key_path, sizeof g_key_path,
-             "/tmp/stm_v2_crash_%d_%llu.key",
+             "%s/stm_v2_crash_%d_%llu.key", stm_test_dir(),
              (int)getpid(), (unsigned long long)iter);
     unlink(g_key_path);
     STM_ASSERT_OK(stm_keyfile_generate(g_key_path));

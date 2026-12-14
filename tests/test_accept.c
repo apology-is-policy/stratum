@@ -26,7 +26,7 @@ static atomic_bool g_stop;
 
 static int listening(void)
 {
-    snprintf(g_dir, sizeof g_dir, "/tmp/stm-accept-XXXXXX");
+    snprintf(g_dir, sizeof g_dir, "%s/stm-accept-XXXXXX", stm_test_dir());
     if (!mkdtemp(g_dir)) return -1;
     snprintf(g_path, sizeof g_path, "%s/s", g_dir);
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);

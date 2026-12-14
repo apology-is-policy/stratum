@@ -70,7 +70,7 @@ static char inp_tmp_path[256];
 
 static void inp_make_tmp(const char *tag) {
     snprintf(inp_tmp_path, sizeof inp_tmp_path,
-             "/tmp/stm_v2_inode_persist_%s_%d.bin", tag, (int)getpid());
+             "%s/stm_v2_inode_persist_%s_%d.bin", stm_test_dir(), tag, (int)getpid());
     unlink(inp_tmp_path);
 }
 

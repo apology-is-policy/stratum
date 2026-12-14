@@ -71,7 +71,7 @@ static char g_sock_path[256];
 static void build_sock_path(const char *tag)
 {
     snprintf(g_sock_path, sizeof g_sock_path,
-             "/tmp/stm_udp_%d_%s.sock", (int)getpid(), tag);
+             "%s/stm_udp_%d_%s.sock", stm_test_dir(), (int)getpid(), tag);
     (void)unlink(g_sock_path);
 }
 

@@ -201,7 +201,7 @@ static char g_sock_path[256];
 static void build_sock_path(const char *tag)
 {
     snprintf(g_sock_path, sizeof g_sock_path,
-             "/tmp/stm_slate_%d_%s.sock",
+             "%s/stm_slate_%d_%s.sock", stm_test_dir(),
              (int)getpid(), tag);
     (void)unlink(g_sock_path);
 }
@@ -577,7 +577,7 @@ static void setup_backend_fixture(slate_backend_fixture *f, const char *tag)
     memset(f, 0, sizeof *f);
     fixture_ignores_sigpipe();
     snprintf(f->sock_path, sizeof f->sock_path,
-             "/tmp/stm_slate_be_%d_%s.sock", (int)getpid(), tag);
+             "%s/stm_slate_be_%d_%s.sock", stm_test_dir(), (int)getpid(), tag);
     (void)unlink(f->sock_path);
     STM_ASSERT_OK(stm_slate_create(&f->slate));
     f->listen_fd = stm_stratumd_listen_unix(f->sock_path, 4, 0600, 0);

@@ -53,7 +53,7 @@ static char g_tmp_path[256];
 static void make_tmp(const char *tag)
 {
     snprintf(g_tmp_path, sizeof g_tmp_path,
-             "/tmp/stm_v2_alloc_roots_%s_%d.bin", tag, (int)getpid());
+             "%s/stm_v2_alloc_roots_%s_%d.bin", stm_test_dir(), tag, (int)getpid());
     unlink(g_tmp_path);
 }
 

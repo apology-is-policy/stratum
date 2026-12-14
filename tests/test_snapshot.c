@@ -736,7 +736,7 @@ static stm_status snap_delete_helper_links(stm_snapshot_index *idx, uint64_t id)
 
 static void spp_make_tmp(const char *tag) {
     snprintf(spp_tmp_path, sizeof spp_tmp_path,
-             "/tmp/stm_v2_snapshot_persist_%s_%d.bin", tag, (int)getpid());
+             "%s/stm_v2_snapshot_persist_%s_%d.bin", stm_test_dir(), tag, (int)getpid());
     unlink(spp_tmp_path);
 }
 

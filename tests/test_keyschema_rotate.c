@@ -53,7 +53,7 @@ static char g_tmp_path[256];
 
 static void make_tmp(const char *tag)
 {
-    snprintf(g_tmp_path, sizeof g_tmp_path, "/tmp/stm_v2_ksr_%s_%d.bin",
+    snprintf(g_tmp_path, sizeof g_tmp_path, "%s/stm_v2_ksr_%s_%d.bin", stm_test_dir(),
              tag, (int)getpid());
     unlink(g_tmp_path);
 }
@@ -487,7 +487,8 @@ static void *daemon_main(void *arg)
 
 static char *mkd_tmpdir(void)
 {
-    char tmpl[] = "/tmp/ksr-XXXXXX";
+    char tmpl[256];
+    snprintf(tmpl, sizeof tmpl, "%s/ksr-XXXXXX", stm_test_dir());
     char *dup = strdup(tmpl);
     if (!dup) return NULL;
     if (!mkdtemp(dup)) { free(dup); return NULL; }

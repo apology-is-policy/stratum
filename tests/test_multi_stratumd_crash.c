@@ -307,10 +307,10 @@ static void crash_fixture_paths(crash_fixture *f, const char *tag)
     snprintf(f->fs_path, sizeof f->fs_path, "%s", g_tmp_path);
     snprintf(f->key_path, sizeof f->key_path, "%s", g_key_path);
     snprintf(f->coord_sock, sizeof f->coord_sock,
-             "/tmp/stm_crash_%d_%s_coord.sock", (int)getpid(), tag);
+             "%s/stm_crash_%d_%s_coord.sock", stm_test_dir(), (int)getpid(), tag);
     for (size_t i = 0; i < MAX_CLIENTS; i++) {
         snprintf(f->client_sock[i], sizeof f->client_sock[i],
-                 "/tmp/stm_crash_%d_%s_c%zu.sock",
+                 "%s/stm_crash_%d_%s_c%zu.sock", stm_test_dir(),
                  (int)getpid(), tag, i);
     }
     unlink(f->coord_sock);

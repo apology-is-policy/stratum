@@ -129,7 +129,7 @@ static void fake_corvus_start(fake_corvus *fc, const char *tag,
     atomic_init(&fc->stop, false);
     fc->status = status;
     snprintf(fc->sock_path, sizeof fc->sock_path,
-             "/tmp/stm_cvprov_%d_%s.sock", (int)getpid(), tag);
+             "%s/stm_cvprov_%d_%s.sock", stm_test_dir(), (int)getpid(), tag);
     (void)unlink(fc->sock_path);
 
     fc->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -171,7 +171,7 @@ static const uint8_t TEST_TOKEN[STM_CORVUS_TOKEN_LEN] = {
  * exact-33-byte regular file. */
 static void write_token_file(char *out, size_t out_cap, const char *tag)
 {
-    snprintf(out, out_cap, "/tmp/stm_cvprov_token_%d_%s.bin",
+    snprintf(out, out_cap, "%s/stm_cvprov_token_%d_%s.bin", stm_test_dir(),
              (int)getpid(), tag);
     int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     STM_ASSERT(fd >= 0);
@@ -202,7 +202,7 @@ STM_TEST(provision_via_stratumd_run) {
     memset(&opts, 0, sizeof opts);
     opts.fs_path                   = g_tmp_path;
     opts.keyfile_path              = g_key_path;
-    opts.socket_path               = "/tmp/stm_cvprov_unused.sock";
+    opts.socket_path               = stm_test_path("stm_cvprov_unused.sock");
     opts.corvus_unwrap_socket      = fc.sock_path;
     opts.corvus_session_token_file = token_path;
     opts.provision_corvus          = true;
@@ -265,11 +265,11 @@ STM_TEST(provision_refuses_bad_args) {
      * field to an invalid shape. */
     stm_stratumd_opts base;
     memset(&base, 0, sizeof base);
-    base.fs_path                   = "/tmp/stm_cvprov_norun.bin";
-    base.keyfile_path              = "/tmp/stm_cvprov_nokey.bin";
-    base.socket_path               = "/tmp/stm_cvprov_unused.sock";
-    base.corvus_unwrap_socket      = "/tmp/stm_cvprov_nocorvus.sock";
-    base.corvus_session_token_file = "/tmp/stm_cvprov_notoken.bin";
+    base.fs_path                   = stm_test_path("stm_cvprov_norun.bin");
+    base.keyfile_path              = stm_test_path("stm_cvprov_nokey.bin");
+    base.socket_path               = stm_test_path("stm_cvprov_unused.sock");
+    base.corvus_unwrap_socket      = stm_test_path("stm_cvprov_nocorvus.sock");
+    base.corvus_session_token_file = stm_test_path("stm_cvprov_notoken.bin");
     base.provision_corvus          = true;
     base.provision_dataset_name    = "alice";
     base.provision_corvus_path     = "users/alice";
@@ -301,7 +301,7 @@ STM_TEST(provision_refuses_bad_args) {
     /* --ctl-listen is rejected in one-shot mode. */
     {
         stm_stratumd_opts o = base;
-        o.ctl_socket_path = "/tmp/stm_cvprov_ctl.sock";
+        o.ctl_socket_path = stm_test_path("stm_cvprov_ctl.sock");
         STM_ASSERT_EQ((int)stm_stratumd_run(&o), (int)STM_EINVAL);
     }
     /* Control byte in the corvus dataset path (line-injection
@@ -432,7 +432,7 @@ static stm_fs *provision_and_remount_locked(fake_corvus *fc, const char *tag,
     memset(&opts, 0, sizeof opts);
     opts.fs_path                   = g_tmp_path;
     opts.keyfile_path              = g_key_path;
-    opts.socket_path               = "/tmp/stm_dekctl_unused.sock";
+    opts.socket_path               = stm_test_path("stm_dekctl_unused.sock");
     opts.corvus_unwrap_socket      = fc->sock_path;
     opts.corvus_session_token_file = token_path;
     opts.provision_corvus          = true;

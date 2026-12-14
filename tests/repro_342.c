@@ -156,6 +156,8 @@ int main(int argc, char **argv)
     int bad = 0;
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
         bad |= run_variant(all[i]);
+    /* An assertion that failed without ending the variant. */
+    if (stm_test_failures() != 0) bad = 1;
     printf(bad ? "repro_342: FAIL\n" : "repro_342: ALL VARIANTS CLEAN\n");
     return bad;
 }

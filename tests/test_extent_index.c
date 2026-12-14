@@ -98,7 +98,7 @@ static stm_dataset_index *ex_g_fx_ds_idx;
 
 static void ex_fx_make_tmp(const char *tag) {
     snprintf(ex_fx_tmp_path, sizeof ex_fx_tmp_path,
-             "/tmp/stm_v2_extent_fx_%s_%d.bin", tag, (int)getpid());
+             "%s/stm_v2_extent_fx_%s_%d.bin", stm_test_dir(), tag, (int)getpid());
     unlink(ex_fx_tmp_path);
 }
 
