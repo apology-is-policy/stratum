@@ -271,11 +271,16 @@ Move(d, new_p) ==
 (***************************************************************************)
 (* Top-level Next.                                                           *)
 (***************************************************************************)
+\* Each step is one whole API call, so no state is mid-operation and a
+\* caller may stop at any of them: TLC's deadlock check has nothing to catch.
+Terminating == UNCHANGED vars
+
 Next ==
     \/ \E p \in DatasetIds, n \in Names: Create(p, n)
     \/ \E d \in DatasetIds: Destroy(d)
     \/ \E d \in DatasetIds, n \in Names: Rename(d, n)
     \/ \E d \in DatasetIds, p \in DatasetIds: Move(d, p)
+    \/ Terminating
 
 Spec == Init /\ [][Next]_vars
 

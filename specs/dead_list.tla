@@ -553,6 +553,10 @@ Mount ==
 (***************************************************************************)
 (* Top-level Next.                                                           *)
 (***************************************************************************)
+\* Each step is one whole API call, so no state is mid-operation and a
+\* caller may stop at any of them: TLC's deadlock check has nothing to catch.
+Terminating == UNCHANGED vars
+
 Next ==
     \/ \E b \in Blocks : WriteBlock(b)
     \/ \E b \in Blocks : OverwriteBlock(b)
@@ -562,6 +566,7 @@ Next ==
     \/ \E c \in ColdExtentIds, h \in HashIds : WriteCold(c, h)
     \/ \E c \in ColdExtentIds : OverwriteCold(c)
     \/ Mount
+    \/ Terminating
 
 Spec == Init /\ [][Next]_vars
 

@@ -158,11 +158,16 @@ Sweep(k) ==
 
 \* --------------------------------------------------------------------------
 
+\* Every writer has committed: the one state TLC may stop in. A writer with
+\* no step left is stuck, and TLC reports it as a deadlock.
+Terminating == w_done = Writers /\ UNCHANGED vars
+
 Next ==
     \/ \E w \in Writers : Resolve(w) \/ CommitChecked(w)
                           \/ RetryDeadKey(w) \/ CommitBuggy(w)
     \/ Rotate
     \/ \E k \in KeyIds : Sweep(k)
+    \/ Terminating
 
 \* Weak fairness on the writer actions only: the schema churn (Rotate /
 \* Sweep) is finite by construction (next_key <= MaxKeys), so the
