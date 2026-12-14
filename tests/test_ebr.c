@@ -64,6 +64,29 @@ STM_TEST(ebr_enter_exit) {
     stm_ebr_thread_free(t);
 }
 
+STM_TEST(ebr_pin_gen_names_each_pin) {
+    reset_and_init();
+    stm_ebr_thread *t = stm_ebr_register();
+    STM_ASSERT_EQ(stm_ebr_pin_gen(t), 0u);
+    stm_ebr_enter(t);
+    uint64_t a = stm_ebr_pin_gen(t);
+    STM_ASSERT_NE(a, 0u);
+    STM_ASSERT_EQ(stm_ebr_pin_gen(t), a);
+    stm_ebr_heartbeat(t);
+    uint64_t b = stm_ebr_pin_gen(t);
+    STM_ASSERT_NE(b, 0u);
+    STM_ASSERT_NE(b, a);
+    stm_ebr_exit(t);
+    STM_ASSERT_EQ(stm_ebr_pin_gen(t), 0u);
+    stm_ebr_enter(t);
+    uint64_t c = stm_ebr_pin_gen(t);
+    STM_ASSERT_NE(c, 0u);
+    STM_ASSERT_NE(c, a);
+    STM_ASSERT_NE(c, b);
+    stm_ebr_exit(t);
+    stm_ebr_thread_free(t);
+}
+
 STM_TEST(ebr_retire_single) {
     reset_and_init();
     stm_ebr_thread *t = stm_ebr_register();

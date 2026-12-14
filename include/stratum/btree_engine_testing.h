@@ -4,7 +4,9 @@
  *
  * This header exposes internal hooks useful ONLY for tests. Production
  * binaries have no legitimate reason to pierce these abstractions;
- * callers outside the test tree should not include this header.
+ * callers outside the test tree should not include this header (the one
+ * exception is the dataset index, which feeds the pin check below in a
+ * testing build).
  *
  * Same gate convention as <stratum/dataset_testing.h>: every symbol is
  * behind the STRATUM_BUILD_TESTING_HOOKS compile flag, set PUBLIC on
@@ -47,6 +49,28 @@ void stm_btree_engine_set_heal_hook_for_test(stm_btree_engine_heal_hook fn,
 /* Replaces STM_BTREE_ENGINE_WINDOW_WAIT_MS for every engine with `ns`
  * nanoseconds; 0 restores it. */
 void stm_btree_engine_set_window_wait_for_test(uint64_t ns);
+
+/* The pin check (engine.c). An engine stm_dataset_index_get_engine_pinned
+ * resolved may be read only under the EBR pin it was resolved under; every
+ * concurrent entry point (lookup, insert, delete, scan) reports a call
+ * under no pin, a call by a handle that noted the engine under an earlier
+ * pin than the calling one (notes are per handle), a call for a retired
+ * engine under a pin whose epoch is later than the epoch read at the
+ * retire (a pin begun in the retire's own epoch is not caught), and a scan
+ * whose callback ends or renews its pin. A breach calls
+ * `fn` with what was wrong; with no hook it prints and aborts. NULL
+ * restores the abort.
+ *
+ * The dataset index calls the two note functions from library code in a
+ * testing build (and only there): a pinned resolve notes (engine, handle,
+ * pin); a resolve under the index's lock drops the engine's note. */
+typedef void (*stm_btree_engine_pin_breach_hook)(const stm_btree_engine *eng,
+                                                 const char *what, void *arg);
+void stm_btree_engine_set_pin_breach_hook_for_test(
+    stm_btree_engine_pin_breach_hook fn, void *arg);
+void stm_btree_engine_note_pinned_resolve(const stm_btree_engine *eng,
+                                          const stm_ebr_thread *ebr);
+void stm_btree_engine_note_unpinned_resolve(const stm_btree_engine *eng);
 
 /* Called as an engine is retired (`freed` false) and again as EBR frees
  * it (`freed` true, from whichever thread reclaims it). NULL clears it. */

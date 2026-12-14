@@ -103,6 +103,19 @@ void stm_ebr_exit(stm_ebr_thread *t);
  */
 void stm_ebr_heartbeat(stm_ebr_thread *t);
 
+/*
+ * The calling thread's own pin, by number: 0 while `t` (a live handle)
+ * holds none, and a number not used before at every stm_ebr_enter (a
+ * heartbeat makes a new pin). An object reached under one pin may be used
+ * only while that same pin lasts; comparing two readings tells whether it
+ * did.
+ */
+uint64_t stm_ebr_pin_gen(const stm_ebr_thread *t);
+
+/* The epoch the calling thread's pin holds (the one stm_ebr_enter read),
+ * 0 while `t` (a live handle) holds none. */
+uint64_t stm_ebr_pin_epoch(const stm_ebr_thread *t);
+
 /* ------------------------------------------------------------------------- */
 /* Retirement + reclamation.                                                  */
 /* ------------------------------------------------------------------------- */

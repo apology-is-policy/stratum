@@ -2327,4 +2327,226 @@ STM_TEST(login_cold_scan_counts_busy_tries_from_its_last_progress)
     ds_done();
 }
 
+/* The testing build's pin check (engine.c). Nothing else runs in this
+ * process during the test and nothing retires but the close it makes, so
+ * the reads it makes outside a pin's protection touch live engines. */
+typedef struct {
+    int  n;
+    char what[8][96];      /* the first eight */
+    char last[96];
+} ds_pin_breaches;
+
+static void ds_pin_breach(const stm_btree_engine *eng, const char *what,
+                          void *arg)
+{
+    ds_pin_breaches *b = arg;
+    if (!eng) return;
+    if (b->n < 8) snprintf(b->what[b->n], sizeof b->what[0], "%s", what);
+    snprintf(b->last, sizeof b->last, "%s", what);
+    b->n++;
+}
+
+typedef struct {
+    int             n;
+    stm_ebr_thread *renew;     /* heartbeat this handle at the first record */
+} ds_pin_count;
+
+static int ds_pin_count_cb(const void *k, size_t kl, const void *v, size_t vl,
+                           void *ctx)
+{
+    (void)k; (void)kl; (void)v; (void)vl;
+    ds_pin_count *c = ctx;
+    if (c->n++ == 0 && c->renew) stm_ebr_heartbeat(c->renew);
+    return 0;
+}
+
+static const stm_btree_engine *ds_pin_watch;
+static bool ds_pin_watch_freed;
+
+static void ds_pin_life(const stm_btree_engine *eng, bool freed, void *arg)
+{
+    (void)arg;
+    if (freed && eng == ds_pin_watch) ds_pin_watch_freed = true;
+}
+
+static stm_status ds_pin_scan(stm_btree_engine *eng, stm_ebr_thread *t,
+                              ds_pin_count *c)
+{
+    uint8_t hi[32];
+    memset(hi, 0xff, sizeof hi);
+    return stm_btree_engine_scan_range_concurrent(eng, t, NULL, 0, hi,
+                                                  sizeof hi, ds_pin_count_cb, c);
+}
+
+static stm_status ds_pin_lookup(stm_btree_engine *eng, stm_ebr_thread *t,
+                                const uint8_t *key, size_t klen)
+{
+    bool found = false;
+    void *val = NULL;
+    size_t vlen = 0;
+    stm_status s = stm_btree_engine_lookup_concurrent(eng, t, key, klen,
+                                                      &found, &val, &vlen);
+    if (s == STM_OK && found) free(val);
+    return s;
+}
+
+/* An engine resolved under one EBR pin and read under the next is reported,
+ * and so is a read under no pin; a read under the resolve's own pin, after
+ * a fresh resolve, or after a resolve under the index's lock, is not. */
+STM_TEST(engine_read_under_another_pin_than_its_resolve_is_reported)
+{
+    ds_pool p;
+    stm_fs *fs = ds_build("dst_pin_check", 0, &p);
+    if (!fs) return;
+    static ds_pin_breaches b;
+    memset(&b, 0, sizeof b);
+    stm_dataset_index *di = stm_sync_dataset_index(stm_fs_sync_for_test(fs));
+    stm_ebr_thread *t = stm_ebr_thread_current();
+    stm_btree_engine *eng = NULL, *e1 = NULL;
+    ds_pin_count seen = {0}, again = {0}, fresh = {0}, locked = {0};
+    uint8_t key[32];
+    size_t klen = ds_extent_key(p.f1, 0, key);
+    int n[6];
+    stm_status st[8];
+    stm_btree_engine_set_pin_breach_hook_for_test(ds_pin_breach, &b);
+    stm_ebr_enter(t);
+    stm_status r1 = stm_dataset_index_get_engine_pinned(di, t, p.b, &eng);
+    st[0] = r1 == STM_OK ? ds_pin_scan(eng, t, &seen) : r1;
+    n[0] = b.n;                     /* under the resolve's pin: none */
+    stm_ebr_heartbeat(t);           /* a new pin: the resolve's has ended */
+    st[1] = ds_pin_scan(eng, t, &again);
+    n[1] = b.n;                     /* +1 "later pin" */
+    stm_ebr_exit(t);
+    st[2] = ds_pin_lookup(eng, t, key, klen);
+    n[2] = b.n;                     /* +1 "no EBR pin" */
+    stm_ebr_enter(t);
+    stm_status r4 = stm_dataset_index_get_engine_pinned(di, t, p.b, &eng);
+    st[3] = r4 == STM_OK ? ds_pin_scan(eng, t, &fresh) : r4;
+    stm_ebr_exit(t);
+    /* Taken under the index's lock (kept by the fs's own lock, as the inode
+     * and dirent paths keep theirs): any pin will do. */
+    stm_btree_engine *le = NULL;
+    st[4] = stm_dataset_index_get_engine(di, p.b, &le);
+    stm_ebr_enter(t);
+    if (st[4] == STM_OK) st[4] = ds_pin_scan(le, t, &locked);
+    stm_ebr_exit(t);
+    n[3] = b.n;                     /* fresh and locked: none */
+    /* Two engines: the second resolve renews the pin, the first is read. */
+    stm_ebr_enter(t);
+    stm_status r5 = stm_dataset_index_get_engine_pinned(di, t, 1, &e1);
+    stm_ebr_heartbeat(t);
+    stm_status r6 = stm_dataset_index_get_engine_pinned(di, t, p.b, &eng);
+    st[5] = r5 == STM_OK && r6 == STM_OK
+        ? ds_pin_lookup(e1, t, key, klen) : (r5 != STM_OK ? r5 : r6);
+    n[4] = b.n;                     /* +1 "later pin" for the first engine */
+    /* A scan whose callback renews its pin. */
+    ds_pin_count renewed = { .renew = t };
+    st[6] = ds_pin_scan(eng, t, &renewed);
+    n[5] = b.n;                     /* +1 "callback" (at least once) */
+    stm_ebr_exit(t);
+    /* An engine retired before a pin began: closed, the epoch past its
+     * retire, read by a second handle (no note of its own) under a pin
+     * entered after. Freed only three advances past the retire. */
+    int before_retire = b.n;
+    stm_ebr_enter(t);
+    stm_status r7 = stm_dataset_index_get_engine_pinned(di, t, p.b, &eng);
+    stm_ebr_exit(t);
+    ds_pin_watch = eng;
+    ds_pin_watch_freed = false;
+    stm_btree_engine_set_lifecycle_hook_for_test(ds_pin_life, NULL);
+    stm_status rc7 = r7 == STM_OK ? stm_dataset_index_close_engine(di, p.b) : r7;
+    uint64_t retired_at = rc7 == STM_OK ? eng->retire_epoch : 0;
+    for (int i = 0; i < 2 && stm_ebr_current_epoch() <= retired_at; i++)
+        (void)stm_ebr_try_advance();
+    stm_ebr_thread *h2 = stm_ebr_register();
+    stm_ebr_enter(h2);
+    bool freed_before_read = ds_pin_watch_freed;
+    uint64_t h2_epoch = stm_ebr_pin_epoch(h2);
+    st[7] = rc7 == STM_OK ? ds_pin_lookup(eng, h2, key, klen) : rc7;
+    int after_retire = b.n;
+    stm_ebr_exit(h2);
+    stm_ebr_thread_free(h2);
+    stm_btree_engine_set_lifecycle_hook_for_test(NULL, NULL);
+    stm_btree_engine_set_pin_breach_hook_for_test(NULL, NULL);
+    stm_test_info("breaches %d %d %d %d %d %d, retire %d -> %d (retired at %llu, "
+                  "read at %llu); records %d %d %d %d %d",
+                  n[0], n[1], n[2], n[3], n[4], n[5], before_retire,
+                  after_retire, (unsigned long long)retired_at,
+                  (unsigned long long)h2_epoch, seen.n, again.n, fresh.n,
+                  locked.n, renewed.n);
+    for (int i = 0; i < b.n && i < 8; i++) stm_test_info("breach %d: %s", i, b.what[i]);
+    for (int i = 0; i < 8; i++) STM_ASSERT_OK(st[i]);
+    STM_ASSERT(seen.n > 1);
+    STM_ASSERT_EQ(again.n, seen.n);
+    STM_ASSERT_EQ(fresh.n, seen.n);
+    STM_ASSERT_EQ(locked.n, seen.n);
+    STM_ASSERT_EQ(renewed.n, seen.n);
+    STM_ASSERT_EQ(n[0], 0);
+    STM_ASSERT_EQ(n[1], 1);
+    STM_ASSERT(strstr(b.what[0], "later pin") != NULL);
+    STM_ASSERT_EQ(n[2], 2);
+    STM_ASSERT(strstr(b.what[1], "no EBR pin") != NULL);
+    STM_ASSERT_EQ(n[3], 2);
+    STM_ASSERT_EQ(n[4], 3);
+    STM_ASSERT(strstr(b.what[2], "later pin") != NULL);
+    STM_ASSERT(n[5] >= 4);
+    STM_ASSERT(strstr(b.what[3], "callback") != NULL);
+    STM_ASSERT(!freed_before_read);
+    STM_ASSERT(h2_epoch > retired_at);
+    STM_ASSERT_EQ(after_retire, before_retire + 1);
+    STM_ASSERT(strstr(b.last, "began after its retire") != NULL);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    ds_done();
+}
+
+/* The backstop's quiet side: an engine resolved under pin P and retired
+ * while P stands is still held by P, so reads under P are not reported --
+ * in the retire's own epoch, and after the epoch moves past it. */
+STM_TEST(engine_read_under_its_resolving_pin_after_its_retire_is_not_reported)
+{
+    ds_pool p;
+    stm_fs *fs = ds_build("dst_pin_quiet", 0, &p);
+    if (!fs) return;
+    static ds_pin_breaches b;
+    memset(&b, 0, sizeof b);
+    stm_dataset_index *di = stm_sync_dataset_index(stm_fs_sync_for_test(fs));
+    stm_ebr_thread *t = stm_ebr_thread_current();
+    stm_btree_engine *eng = NULL;
+    uint8_t key[32];
+    size_t klen = ds_extent_key(p.f1, 0, key);
+    stm_status st[4];
+    int n[3];
+    stm_btree_engine_set_pin_breach_hook_for_test(ds_pin_breach, &b);
+    stm_ebr_enter(t);
+    uint64_t pin_e = stm_ebr_pin_epoch(t);
+    st[0] = stm_dataset_index_get_engine_pinned(di, t, p.b, &eng);
+    st[1] = st[0] == STM_OK ? ds_pin_lookup(eng, t, key, klen) : st[0];
+    n[0] = b.n;
+    st[2] = st[0] == STM_OK ? stm_dataset_index_close_engine(di, p.b) : st[0];
+    uint64_t ret_e = st[2] == STM_OK ? eng->retire_epoch : 0;
+    if (st[2] == STM_OK) st[2] = ds_pin_lookup(eng, t, key, klen);
+    n[1] = b.n;                     /* in the retire's epoch */
+    for (int i = 0; i < 2 && stm_ebr_current_epoch() <= ret_e; i++)
+        (void)stm_ebr_try_advance();
+    uint64_t cur = stm_ebr_current_epoch();
+    st[3] = st[0] == STM_OK ? ds_pin_lookup(eng, t, key, klen) : st[0];
+    n[2] = b.n;                     /* the epoch past the retire */
+    stm_ebr_exit(t);
+    stm_btree_engine_set_pin_breach_hook_for_test(NULL, NULL);
+    stm_test_info("pin epoch %llu, retire epoch %llu, then %llu; breaches %d %d %d",
+                  (unsigned long long)pin_e, (unsigned long long)ret_e,
+                  (unsigned long long)cur, n[0], n[1], n[2]);
+    for (int i = 0; i < b.n && i < 8; i++) stm_test_info("breach %d: %s", i, b.what[i]);
+    for (int i = 0; i < 4; i++) STM_ASSERT_OK(st[i]);
+    /* The premises that make the two legs discriminate: a retire in the
+     * resolving pin's own epoch, then a current epoch past it. */
+    STM_ASSERT_EQ(pin_e, ret_e);
+    STM_ASSERT(cur > ret_e);
+    STM_ASSERT_EQ(n[0], 0);
+    STM_ASSERT_EQ(n[1], 0);
+    STM_ASSERT_EQ(n[2], 0);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    ds_done();
+}
+
 STM_TEST_MAIN("fs_destroy")

@@ -2854,8 +2854,10 @@ STM_TEST(engine_lf1_concurrent_lookup_args) {
     uint64_t fp = 0, fg = 0;
     uint8_t  fc[32];
     STM_ASSERT_OK(stm_btree_engine_commit_flush(eng, 1, &fp, &fg, fc));
+    stm_ebr_enter(me);
     STM_ASSERT_OK(stm_btree_engine_lookup_concurrent(eng, me, "k", 1,
                                                       &f, &v, &vl));
+    stm_ebr_exit(me);
     STM_ASSERT_TRUE(f);
     STM_ASSERT(v != NULL && vl == 1 && memcmp(v, "v", 1) == 0);
     free(v);
@@ -2864,8 +2866,10 @@ STM_TEST(engine_lf1_concurrent_lookup_args) {
     /* And after finalize the same lookup still succeeds — the
      * mvcc_root republish at finalize is reader-transparent (same
      * pointer at LF-2; LF-BE-prepend will COW the dirty path). */
+    stm_ebr_enter(me);
     STM_ASSERT_OK(stm_btree_engine_lookup_concurrent(eng, me, "k", 1,
                                                       &f, &v, &vl));
+    stm_ebr_exit(me);
     STM_ASSERT_TRUE(f);
     STM_ASSERT(v != NULL && vl == 1 && memcmp(v, "v", 1) == 0);
     free(v);
@@ -8972,6 +8976,121 @@ static void leaf_key_splits(uint32_t lk)
 
 STM_TEST(engine_commit_bound_holds_when_every_split_promotes_a_key_at_the_cap) {
     leaf_key_splits(STM_BTNODE_MSG_KEY_MAX);
+}
+
+/* The pin check's write legs and its serial (engine.c): a concurrent insert
+ * or delete under no pin is reported; one on an engine this thread noted,
+ * under a later pin than the note's, is reported; one whose note names
+ * another serial (a later engine at the same address) or was dropped by a
+ * locked resolve is not. */
+typedef struct {
+    int  n;
+    char what[4][96];
+} pin_breaches;
+
+static void pin_breach_cb(const stm_btree_engine *eng, const char *what,
+                          void *arg)
+{
+    pin_breaches *b = arg;
+    if (!eng) return;
+    if (b->n < 4) snprintf(b->what[b->n], sizeof b->what[0], "%s", what);
+    b->n++;
+}
+
+STM_TEST(engine_concurrent_writes_outside_their_pin_are_reported) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    static pin_breaches b;
+    memset(&b, 0, sizeof b);
+    int n[7];
+    stm_status st[7];
+    stm_btree_engine_set_pin_breach_hook_for_test(pin_breach_cb, &b);
+    st[0] = stm_btree_engine_insert_concurrent(eng, me, "a", 1, "1", 1);
+    n[0] = b.n;                                   /* no pin */
+    st[1] = stm_btree_engine_delete_concurrent(eng, me, "a", 1);
+    n[1] = b.n;                                   /* no pin */
+    stm_ebr_enter(me);
+    stm_btree_engine_note_pinned_resolve(eng, me);
+    st[2] = stm_btree_engine_insert_concurrent(eng, me, "b", 1, "2", 1);
+    n[2] = b.n;                                   /* the note's pin: none */
+    stm_ebr_heartbeat(me);
+    st[3] = stm_btree_engine_insert_concurrent(eng, me, "c", 1, "3", 1);
+    n[3] = b.n;                                   /* later pin */
+    st[4] = stm_btree_engine_delete_concurrent(eng, me, "c", 1);
+    n[4] = b.n;                                   /* later pin */
+    eng->serial++;                                /* as a later engine here */
+    st[5] = stm_btree_engine_insert_concurrent(eng, me, "d", 1, "4", 1);
+    n[5] = b.n;                                   /* another serial: none */
+    eng->serial--;
+    stm_btree_engine_note_unpinned_resolve(eng);
+    st[6] = stm_btree_engine_insert_concurrent(eng, me, "e", 1, "5", 1);
+    n[6] = b.n;                                   /* note dropped: none */
+    stm_ebr_exit(me);
+    stm_btree_engine_set_pin_breach_hook_for_test(NULL, NULL);
+    stm_test_info("breaches %d %d %d %d %d %d %d", n[0], n[1], n[2], n[3],
+                  n[4], n[5], n[6]);
+    for (int i = 0; i < 7; i++) STM_ASSERT_OK(st[i]);
+    STM_ASSERT_EQ(n[0], 1);
+    STM_ASSERT(strstr(b.what[0], "no EBR pin") != NULL);
+    STM_ASSERT_EQ(n[1], 2);
+    STM_ASSERT(strstr(b.what[1], "no EBR pin") != NULL);
+    STM_ASSERT_EQ(n[2], 2);
+    STM_ASSERT_EQ(n[3], 3);
+    STM_ASSERT(strstr(b.what[2], "later pin") != NULL);
+    STM_ASSERT_EQ(n[4], 4);
+    STM_ASSERT(strstr(b.what[3], "later pin") != NULL);
+    STM_ASSERT_EQ(n[5], 4);
+    STM_ASSERT_EQ(n[6], 4);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+}
+
+/* Each engine carries its own serial, so a note a destroyed engine left is
+ * not taken for a later engine the allocator puts at the same address. */
+STM_TEST(engine_a_stale_note_at_a_reused_address_is_not_reported) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *other = NULL, *e1 = NULL, *e2 = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &other));
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &e1));
+    static pin_breaches b;
+    memset(&b, 0, sizeof b);
+    stm_btree_engine_set_pin_breach_hook_for_test(pin_breach_cb, &b);
+    stm_ebr_enter(me);
+    stm_btree_engine_note_pinned_resolve(e1, me);
+    stm_ebr_exit(me);
+    uintptr_t a1 = (uintptr_t)e1;
+    uint64_t s1 = e1->serial;
+    stm_btree_engine_destroy(e1);
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &e2));
+    bool same = (uintptr_t)e2 == a1;
+    stm_ebr_enter(me);
+    stm_status st = stm_btree_engine_insert_concurrent(e2, me, "z", 1, "9", 1);
+    stm_ebr_exit(me);
+    stm_btree_engine_set_pin_breach_hook_for_test(NULL, NULL);
+    stm_test_info("serials %llu %llu %llu, same address %d, breaches %d%s%s",
+                  (unsigned long long)other->serial, (unsigned long long)s1,
+                  (unsigned long long)e2->serial, (int)same, b.n,
+                  b.n ? ": " : "", b.n ? b.what[0] : "");
+    STM_ASSERT_OK(st);
+    STM_ASSERT(other->serial != 0 && s1 != 0 && e2->serial != 0);
+    STM_ASSERT(other->serial != s1 && s1 != e2->serial &&
+               other->serial != e2->serial);
+    STM_ASSERT_EQ(b.n, 0);
+    stm_btree_engine_note_unpinned_resolve(e2);
+    stm_btree_engine_destroy(e2);
+    stm_btree_engine_destroy(other);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
 }
 
 STM_TEST_MAIN("btree_engine")

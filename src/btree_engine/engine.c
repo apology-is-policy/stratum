@@ -113,6 +113,10 @@ static int window_cv_init(pthread_cond_t *cv)
 /* Lifecycle.                                                                  */
 /* ========================================================================= */
 
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+static _Atomic(uint64_t) engine_serial_next;   /* the pin check's serials */
+#endif
+
 static stm_status engine_alloc(const stm_btree_store_vtable *vt, void *vt_ctx,
                                 const stm_btree_crypt_ctx *cx, uint64_t tree_id,
                                 stm_btree_engine **out)
@@ -160,6 +164,10 @@ static stm_status engine_alloc(const stm_btree_store_vtable *vt, void *vt_ctx,
     atomic_init(&eng->mvcc_root, (eng_node *)NULL);
     atomic_init(&eng->publish_seq, (uint64_t)0);
     atomic_init(&eng->retired, false);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    eng->serial = atomic_fetch_add_explicit(&engine_serial_next, 1,
+                                            memory_order_relaxed) + 1;
+#endif
     /* 9.8-BE-prepend: the sticky concurrent-regime latch (see
      * engine_internal.h). */
     atomic_init(&eng->concurrent_regime, false);
@@ -234,6 +242,113 @@ stm_status stm_btree_engine_open(const stm_btree_store_vtable *vt,
 }
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
+/* An engine stm_dataset_index_get_engine_pinned resolved may be read under
+ * that resolve's EBR pin only: once the pin ends, nothing keeps a retire of
+ * the engine from being freed. (An engine taken under the dataset index's
+ * lock, stm_dataset_index_get_engine, is kept by the caller's fs lock
+ * instead, and may be read under any pin.) Each thread notes its last few
+ * pinned resolves; every concurrent entry point then reports a call
+ *  - under no pin;
+ *  - for a noted engine, by the noting handle, under a later pin than the
+ *    resolve's (a locked resolve of the engine drops its note);
+ *  - for a retired engine, under a pin whose epoch is later than the epoch
+ *    read at the retire: such a pin does not hold the engine (a reader that
+ *    resolved it published entered no later than that read). A pin begun
+ *    in the retire's own epoch is not caught;
+ * and a scan whose callback ends or renews the pin it scans under. */
+#define PIN_NOTES 8
+typedef struct {
+    const stm_btree_engine *eng;
+    uint64_t                serial;
+    const stm_ebr_thread   *ebr;
+    uint64_t                gen;
+    uint64_t                used;
+} pin_note;
+static _Thread_local pin_note pin_notes[PIN_NOTES];
+static _Thread_local uint64_t pin_note_clock;
+static _Atomic(stm_btree_engine_pin_breach_hook) pin_breach_hook;
+static _Atomic(void *) pin_breach_hook_arg;
+
+void stm_btree_engine_set_pin_breach_hook_for_test(
+    stm_btree_engine_pin_breach_hook fn, void *arg)
+{
+    if (fn) {
+        atomic_store(&pin_breach_hook_arg, arg);
+        atomic_store(&pin_breach_hook, fn);
+    } else {
+        atomic_store(&pin_breach_hook, fn);
+        atomic_store(&pin_breach_hook_arg, arg);
+    }
+}
+
+static pin_note *pin_note_find(const stm_btree_engine *eng)
+{
+    for (size_t i = 0; i < PIN_NOTES; i++)
+        if (pin_notes[i].eng == eng) return &pin_notes[i];
+    return NULL;
+}
+
+void stm_btree_engine_note_pinned_resolve(const stm_btree_engine *eng,
+                                          const stm_ebr_thread *ebr)
+{
+    if (!eng) return;
+    pin_note *n = pin_note_find(eng);
+    if (!n) {
+        n = &pin_notes[0];
+        for (size_t i = 1; i < PIN_NOTES; i++)
+            if (pin_notes[i].used < n->used) n = &pin_notes[i];
+    }
+    n->eng    = eng;
+    n->serial = eng->serial;
+    n->ebr    = ebr;
+    n->gen    = stm_ebr_pin_gen(ebr);
+    n->used   = ++pin_note_clock;
+}
+
+void stm_btree_engine_note_unpinned_resolve(const stm_btree_engine *eng)
+{
+    pin_note *n = eng ? pin_note_find(eng) : NULL;
+    if (n) memset(n, 0, sizeof *n);
+}
+
+static void engine_pin_breach(const stm_btree_engine *eng, const char *what,
+                              const char *entry)
+{
+    stm_btree_engine_pin_breach_hook fn = atomic_load(&pin_breach_hook);
+    if (fn) {
+        fn(eng, what, atomic_load(&pin_breach_hook_arg));
+        return;
+    }
+    fprintf(stderr, "%s: engine %p read %s\n", entry, (const void *)eng, what);
+    abort();
+}
+
+/* In a real breach `eng` may already be freed, and the reads below are then
+ * the first use after free (an ASan build reports it there); the pin legs
+ * report without a retire, so most breaches are caught before any free. */
+static void engine_pin_check(const stm_btree_engine *eng,
+                             const stm_ebr_thread *ebr, const char *entry)
+{
+    uint64_t g = stm_ebr_pin_gen(ebr);
+    if (g == 0) {
+        engine_pin_breach(eng, "with no EBR pin", entry);
+        return;
+    }
+    const pin_note *n = pin_note_find(eng);
+    if (n && n->serial == eng->serial && n->ebr == ebr && n->gen != g) {
+        engine_pin_breach(eng, "under a later pin than the one it was "
+                          "resolved under", entry);
+        return;
+    }
+    if (atomic_load(&eng->retired) && stm_ebr_pin_epoch(ebr) > eng->retire_epoch)
+        engine_pin_breach(eng, "under a pin that began after its retire", entry);
+}
+#define ENGINE_PIN_CHECK(eng, ebr) engine_pin_check((eng), (ebr), __func__)
+#else
+#define ENGINE_PIN_CHECK(eng, ebr) ((void)0)
+#endif
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
 static _Atomic(stm_btree_engine_lifecycle_hook) lifecycle_hook;
 static _Atomic(void *) lifecycle_hook_arg;
 
@@ -304,6 +419,9 @@ void stm_btree_engine_retire(stm_btree_engine *eng)
     if (!eng) return;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     lifecycle_note(eng, false);
+    /* Read after the unpublish: every reader that resolved the engine
+     * published pinned no later than this (the pin check's bound). */
+    eng->retire_epoch = stm_ebr_current_epoch();
 #endif
     atomic_store_explicit(&eng->retired, true, memory_order_seq_cst);
     engine_implicit_abort_pending(eng);
@@ -1228,10 +1346,10 @@ stm_status stm_btree_engine_lookup_concurrent(stm_btree_engine *eng,
     if (!eng || !ebr || !out_found || !out_value || !out_value_len)
         return STM_EINVAL;
     if (key_len && !key) return STM_EINVAL;
-    /* `ebr` value is documentation at LF-1: caller's pre-`enter`
-     * keeps every node we touch alive. Suppress unused-arg under
-     * compilers that don't see through the validation check. */
+    /* The caller's pin keeps every node we touch alive; the testing
+     * build checks the call (the pin check above). */
     (void)ebr;
+    ENGINE_PIN_CHECK(eng, ebr);
 
     /* 9.8-LF-2: enter via the atomically-published mvcc_root; restart
      * on a seal (9.8-BE-prepend — the replacement root is published
@@ -1984,6 +2102,7 @@ stm_status stm_btree_engine_insert_concurrent(stm_btree_engine *eng,
     if (key_len   && !key)          return STM_EINVAL;
     if (value_len && !value)        return STM_EINVAL;
     (void)ebr;                             /* caller's pre-enter contract */
+    ENGINE_PIN_CHECK(eng, ebr);
 
     /* The serial insert's bounds, its key cap among them (a delta must
      * be expressible as an on-disk message — key_len:2 on the wire,
@@ -2007,6 +2126,7 @@ stm_status stm_btree_engine_delete_concurrent(stm_btree_engine *eng,
     if (!eng || !ebr)      return STM_EINVAL;
     if (key_len && !key)   return STM_EINVAL;
     (void)ebr;
+    ENGINE_PIN_CHECK(eng, ebr);
     if (key_len > STM_BTNODE_MSG_KEY_MAX) return STM_ERANGE;
 
     if (eng_test_busy_fire()) return STM_EBUSY;   /* CF-2d injection */
@@ -4443,6 +4563,11 @@ typedef struct {
     size_t                   last_cap;
     bool                     have_last;
     bool                     oom;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    const stm_btree_engine  *eng;
+    const stm_ebr_thread    *ebr;
+    uint64_t                 pin_gen;
+#endif
 } scan_resume;
 
 static int scan_resume_cb(const void *key, size_t key_len,
@@ -4461,7 +4586,15 @@ static int scan_resume_cb(const void *key, size_t key_len,
     if (key_len) memcpy(r->last, key, key_len);
     r->last_len  = key_len;
     r->have_last = true;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    int rc = r->cb(key, key_len, val, val_len, r->ctx);
+    if (stm_ebr_pin_gen(r->ebr) != r->pin_gen)
+        engine_pin_breach(r->eng, "on after its scan's callback ended or "
+                          "renewed the pin", "scan_resume_cb");
+    return rc;
+#else
     return r->cb(key, key_len, val, val_len, r->ctx);
+#endif
 }
 
 /* 9.8-LF-3b: concurrent (EBR-pinned) range scan.
@@ -4482,9 +4615,10 @@ stm_status stm_btree_engine_scan_range_concurrent(stm_btree_engine *eng,
     if (!eng || !ebr || !cb)    return STM_EINVAL;
     if (lo_key_len && !lo_key)  return STM_EINVAL;
     if (hi_key_len && !hi_key)  return STM_EINVAL;
-    /* `ebr` value is documentation at LF-3b: caller's pre-`enter`
-     * keeps every node we touch alive (per the EBR contract). */
+    /* The caller's pin keeps every node we touch alive (per the EBR
+     * contract); the testing build checks the call (the pin check). */
     (void)ebr;
+    ENGINE_PIN_CHECK(eng, ebr);
 
     /* Acquire-load the published root (slow-warm under commit_mu via
      * concurrent_root); merged view = chain window + buffers + base.
@@ -4494,6 +4628,11 @@ stm_status stm_btree_engine_scan_range_concurrent(stm_btree_engine *eng,
      * drops what was already delivered, and a scan longer than the gap
      * between minis or reusing commits still finishes. */
     scan_resume r = { .cb = cb, .ctx = ctx };
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    r.eng     = eng;
+    r.ebr     = ebr;
+    r.pin_gen = stm_ebr_pin_gen(ebr);
+#endif
     uint8_t    *lo_buf = NULL;
     const void *lo     = lo_key;
     size_t      lo_len = lo_key_len;

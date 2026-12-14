@@ -51,19 +51,25 @@
  * robust to the best-effort pending_retires counter's skew. */
 #define STM_EBR_DRAIN_ROUNDS 16
 
-/* 64-byte cache line pad to avoid false sharing between threads. */
-#define STM_CACHELINE_PAD 64
+/* Each thread's record owns 128 bytes, so no two threads' records share a
+ * line: an Apple M line is 128 bytes, and x86's adjacent-line prefetcher
+ * pairs 64-byte lines (src/util/rwlock.c's stripes use the same size). */
+#define STM_CACHELINE_PAD 128
 
 struct stm_ebr_thread {
     _Atomic uint64_t  local_epoch;
-    _Atomic bool      alive;
+    uint64_t          pin_gen;     /* the owner's alone: no other thread reads it */
     struct stm_ebr_thread *next;
-    /* Pad to a full cache line. */
+    _Atomic bool      alive;       /* last, so no alignment gap precedes the pad */
+    /* Pad to the full stride. */
     char _pad[STM_CACHELINE_PAD
               - sizeof(_Atomic uint64_t)
-              - sizeof(_Atomic bool)
-              - sizeof(struct stm_ebr_thread *)];
+              - sizeof(uint64_t)
+              - sizeof(struct stm_ebr_thread *)
+              - sizeof(_Atomic bool)];
 };
+_Static_assert(sizeof(struct stm_ebr_thread) == STM_CACHELINE_PAD,
+               "an EBR thread record fills its whole stride");
 
 typedef struct retired_obj {
     void                  *ptr;
@@ -190,6 +196,7 @@ stm_ebr_thread *stm_ebr_thread_current(void)
 void stm_ebr_enter(stm_ebr_thread *t)
 {
     uint64_t e = atomic_load(&g.current_epoch);
+    t->pin_gen++;
     /* Seq-cst store ensures a later retirer's load sees our local_epoch. */
     atomic_store(&t->local_epoch, e);
     /* RC-1 audit F1: the pin-publish is a same-thread StoreLoad edge --
@@ -215,6 +222,18 @@ void stm_ebr_heartbeat(stm_ebr_thread *t)
 {
     stm_ebr_exit(t);
     stm_ebr_enter(t);
+}
+
+uint64_t stm_ebr_pin_gen(const stm_ebr_thread *t)
+{
+    if (atomic_load_explicit(&t->local_epoch, memory_order_relaxed) == INACTIVE)
+        return 0;
+    return t->pin_gen;
+}
+
+uint64_t stm_ebr_pin_epoch(const stm_ebr_thread *t)
+{
+    return atomic_load_explicit(&t->local_epoch, memory_order_relaxed);
 }
 
 /* ========================================================================= */

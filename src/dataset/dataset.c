@@ -23,6 +23,9 @@
 #include <stratum/btnode.h>
 #include <stratum/btree.h>
 #include <stratum/btree_engine.h>     /* 9.7-impl-1c per-dataset engine */
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+#include <stratum/btree_engine_testing.h>
+#endif
 #include <stratum/btree_store.h>
 #include <stratum/ebr.h>              /* stm_ebr_drain -- terminal reclaim at close */
 #include <stratum/engine_store.h>     /* 9.7-impl-1c STM_ENGINE_STORE_VT */
@@ -1791,6 +1794,9 @@ stm_status stm_dataset_index_get_engine(stm_dataset_index *idx,
     must_lock(&idx->lock);
     stm_status rc = dataset_get_engine_locked(idx, dataset_id, out_engine);
     must_unlock(&idx->lock);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (rc == STM_OK) stm_btree_engine_note_unpinned_resolve(*out_engine);
+#endif
     return rc;
 }
 
@@ -1812,6 +1818,9 @@ stm_status stm_dataset_index_get_engine_pinned(stm_dataset_index *idx,
     }
     stm_status rc = dataset_get_engine_locked(idx, dataset_id, out_engine);
     must_unlock(&idx->lock);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (rc == STM_OK) stm_btree_engine_note_pinned_resolve(*out_engine, ebr);
+#endif
     return rc;
 }
 

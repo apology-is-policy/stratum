@@ -773,6 +773,15 @@ struct stm_btree_engine {
      * engine publishes nothing more, so publish_seq cannot tell a pinned
      * descent that a node it read was reused; this can. */
     atomic_bool           retired;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    /* The testing build's pin check (engine.c): `serial` is unique among
+     * the engines this process creates, so a note naming an engine by
+     * address cannot be taken for a later engine at the same address;
+     * `retire_epoch` is the EBR epoch read at the retire, before
+     * `retired` is set (whose seq_cst store publishes it). */
+    uint64_t              serial;
+    uint64_t              retire_epoch;
+#endif
 
     /* 9.8-BE-prepend (chunk 9): sticky concurrent-regime latch. Set
      * (release) by the first insert/delete_concurrent and never
