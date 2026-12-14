@@ -48,6 +48,7 @@
 
 /* CF-2d: the injected-seal knob (eng_test_busy_countdown). */
 #include "../src/btree_engine/engine_internal.h"
+#include <stratum/btree_engine_testing.h>
 
 #define DI_DEVICE_BYTES        (UINT64_C(64) * 1024u * 1024u)
 #define DI_BOOTSTRAP_BYTES     (UINT64_C(8)  * 1024u * 1024u)
@@ -1641,15 +1642,37 @@ STM_TEST(dirent_op_without_attach_refused) {
     stm_dirent_index_close(idx);
 }
 
-/* ── CF-2d: injected-seal retry (the deterministic EBUSY legs) ─────── */
+/* ── CF-2d: the injected seal (the deterministic EBUSY legs) ───────── */
 
-/* The CF-2c drop_for_dir phase-1 collect absorbs an injected MID-WALK
- * EBUSY with the probe list PARTIALLY FILLED: arm N=1 so the SECOND
- * emitted record fires (1 probe already collected). The scan-site
- * retry must reset the list and re-walk — a non-reset retry would
- * carry the stale probe (4 collected -> a double-delete + dropped==4).
- * out_dropped == 3 EXACT + the knob's -1 post-state are the asserts. */
-STM_TEST(dirent_cf2d_drop_scan_retries_mid_emit_reset) {
+/* Locked legs the blocking forms have started since leg_count_arm(). */
+static atomic_int g_legs;
+
+static void leg_count_hook(stm_btree_engine *eng, void *arg)
+{
+    (void)eng; (void)arg;
+    atomic_fetch_add(&g_legs, 1);
+}
+
+static void leg_count_arm(void)
+{
+    atomic_store(&g_legs, 0);
+    stm_btree_engine_set_locked_leg_hook_for_test(leg_count_hook, NULL);
+}
+
+static int leg_count_disarm(void)
+{
+    stm_btree_engine_set_locked_leg_hook_for_test(NULL, NULL);
+    return atomic_load(&g_legs);
+}
+
+/* The CF-2c drop_for_dir phase-1 collect meets an injected seal MID-WALK
+ * with the probe list PARTIALLY FILLED: arm N=1 so the SECOND emitted
+ * record fires (1 probe already collected). The blocking scan's locked
+ * leg resumes after the last key it delivered, so each record reaches the
+ * collector once; a re-delivery would carry a probe twice (4 collected ->
+ * a double delete + dropped == 4). out_dropped == 3 EXACT, the knob's -1
+ * post-state and one locked leg are the asserts. */
+STM_TEST(dirent_cf2d_drop_scan_resumes_after_a_mid_emit_seal) {
     stm_dirent_index *idx = di_test_idx();
 
     STM_ASSERT_OK(stm_dirent_alloc(idx, 1, 2, (const uint8_t *)"a", 1,
@@ -1659,11 +1682,13 @@ STM_TEST(dirent_cf2d_drop_scan_retries_mid_emit_reset) {
     STM_ASSERT_OK(stm_dirent_alloc(idx, 1, 2, (const uint8_t *)"c", 1,
                                        102, 0, STM_DT_REG));
 
+    leg_count_arm();
     atomic_store(&eng_test_busy_countdown, 1);
     size_t dropped = 0;
     STM_ASSERT_OK(stm_dirent_drop_for_dir(idx, 1, 2, &dropped));
     STM_ASSERT_EQ((long long)atomic_load(&eng_test_busy_countdown),
                   (long long)-1);
+    STM_ASSERT_EQ(leg_count_disarm(), 1);
     STM_ASSERT_EQ(dropped, (size_t)3);
 
     size_t n = 0;
@@ -1673,11 +1698,11 @@ STM_TEST(dirent_cf2d_drop_scan_retries_mid_emit_reset) {
     di_test_idx_close(idx);
 }
 
-/* The DELETE funnel's bounded retry: arm N=3 so the drop's phase-1
- * collect consumes crossings 1..3 (its three emits) and the fire
- * lands on crossing 4 — the FIRST di_engine_del. The funnel retries;
- * the drop completes exactly. */
-STM_TEST(dirent_cf2d_del_funnel_retries_injected_ebusy) {
+/* The DELETE funnel: arm N=3 so the drop's phase-1 collect consumes
+ * crossings 1..3 (its three emits) and the fire lands on crossing 4 —
+ * the FIRST di_engine_del. Its locked leg lands the delete; the drop
+ * completes exactly. */
+STM_TEST(dirent_cf2d_del_funnel_lands_an_injected_seal) {
     stm_dirent_index *idx = di_test_idx();
 
     STM_ASSERT_OK(stm_dirent_alloc(idx, 1, 2, (const uint8_t *)"a", 1,
@@ -1687,11 +1712,13 @@ STM_TEST(dirent_cf2d_del_funnel_retries_injected_ebusy) {
     STM_ASSERT_OK(stm_dirent_alloc(idx, 1, 2, (const uint8_t *)"c", 1,
                                        102, 0, STM_DT_REG));
 
+    leg_count_arm();
     atomic_store(&eng_test_busy_countdown, 3);
     size_t dropped = 0;
     STM_ASSERT_OK(stm_dirent_drop_for_dir(idx, 1, 2, &dropped));
     STM_ASSERT_EQ((long long)atomic_load(&eng_test_busy_countdown),
                   (long long)-1);
+    STM_ASSERT_EQ(leg_count_disarm(), 1);
     STM_ASSERT_EQ(dropped, (size_t)3);
 
     size_t n = 0;
@@ -1701,16 +1728,19 @@ STM_TEST(dirent_cf2d_del_funnel_retries_injected_ebusy) {
     di_test_idx_close(idx);
 }
 
-/* The INSERT funnel's bounded retry: arm N=0 so di_engine_put's first
- * insert_concurrent EBUSYs; the alloc still lands + resolves. */
-STM_TEST(dirent_cf2d_put_funnel_retries_injected_ebusy) {
+/* The INSERT funnel: arm N=0 so di_engine_put's first insert_concurrent
+ * meets the injected seal; the locked leg lands the alloc and it
+ * resolves. */
+STM_TEST(dirent_cf2d_put_funnel_lands_an_injected_seal) {
     stm_dirent_index *idx = di_test_idx();
 
+    leg_count_arm();
     atomic_store(&eng_test_busy_countdown, 0);
     STM_ASSERT_OK(stm_dirent_alloc(idx, 1, 2, (const uint8_t *)"z", 1,
                                        900, 0, STM_DT_REG));
     STM_ASSERT_EQ((long long)atomic_load(&eng_test_busy_countdown),
                   (long long)-1);
+    STM_ASSERT_EQ(leg_count_disarm(), 1);
 
     uint64_t ci = 0;
     STM_ASSERT_OK(stm_dirent_lookup(idx, 1, 2, (const uint8_t *)"z", 1,
@@ -2081,14 +2111,20 @@ STM_TEST(dirent_an_unreadable_slot_ahead_leaves_a_tombstone) {
     di_test_idx_close(idx);
 }
 
-/* Back-pressure is read again, not taken for an unreadable slot: three
- * STM_EBUSY answers, then the EMPTY slot, and the record goes. */
-STM_TEST(dirent_a_busy_slot_ahead_is_read_again) {
+/* Back-pressure is waited out, not taken for an unreadable slot: every
+ * wait-free read is busy, the reads under serial_mu find the EMPTY slot,
+ * and the record goes. */
+STM_TEST(dirent_a_busy_slot_ahead_is_waited_out) {
     stm_dirent_index *idx = di_test_idx();
     stm_dirent_force_hash_for_test(idx, true, BW_H);
     bw_alloc(idx, 2, "a", 11);
-    stm_dirent_fail_get_at_times_for_test(idx, 2, BW_H + 1u, STM_EBUSY, 3u);
-    STM_ASSERT_OK(bw_unlink(idx, 2, "a"));
+    leg_count_arm();
+    atomic_store(&eng_test_lookup_busy_countdown, -2);
+    stm_status us = bw_unlink(idx, 2, "a");
+    atomic_store(&eng_test_lookup_busy_countdown, -1);
+    int legs = leg_count_disarm();
+    STM_ASSERT_OK(us);
+    STM_ASSERT_TRUE(legs >= 1);
     STM_ASSERT_EQ(bw_slot(idx, 2, BW_H), STM_DIRENT_SLOT_EMPTY);
     STM_ASSERT_EQ(bw_records(idx, 2), (size_t)0);
     STM_ASSERT_EQ(stm_dirent_trims_abandoned_for_test(idx), (uint64_t)0);

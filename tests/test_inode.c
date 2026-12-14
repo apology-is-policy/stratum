@@ -43,6 +43,7 @@
 
 /* CF-2d: the injected-seal knob (eng_test_busy_countdown). */
 #include "../src/btree_engine/engine_internal.h"
+#include <stratum/btree_engine_testing.h>
 
 /* ------------------------------------------------------------------ */
 /* Storage fixture.                                                    */
@@ -1614,14 +1615,35 @@ STM_TEST(inode_op_without_attach_refused) {
     stm_inode_index_close(idx);
 }
 
-/* ── CF-2d: injected-seal retry (the deterministic EBUSY legs) ─────── */
+/* ── CF-2d: the injected seal (the deterministic EBUSY legs) ───────── */
 
-/* The PUT funnel absorbs a single injected transient STM_EBUSY: arm
- * N=0 so in_engine_put's FIRST insert_concurrent returns EBUSY; the
- * funnel's bounded retry re-drives it (fresh EBR pin) and the op
- * succeeds. The knob's -1 post-state proves the injection actually
- * fired (a vacuous run would leave it at 0). */
-STM_TEST(inode_cf2d_put_funnel_retries_injected_ebusy) {
+/* Locked legs the blocking forms have started since leg_count_arm(). */
+static atomic_int g_legs;
+
+static void leg_count_hook(stm_btree_engine *eng, void *arg)
+{
+    (void)eng; (void)arg;
+    atomic_fetch_add(&g_legs, 1);
+}
+
+static void leg_count_arm(void)
+{
+    atomic_store(&g_legs, 0);
+    stm_btree_engine_set_locked_leg_hook_for_test(leg_count_hook, NULL);
+}
+
+static int leg_count_disarm(void)
+{
+    stm_btree_engine_set_locked_leg_hook_for_test(NULL, NULL);
+    return atomic_load(&g_legs);
+}
+
+/* The PUT funnel lands an op whose wait-free try meets an injected seal:
+ * arm N=0 so in_engine_put's FIRST insert_concurrent returns EBUSY; the
+ * blocking form runs it again under serial_mu and it lands. The knob's -1
+ * post-state proves the injection fired (a vacuous run leaves it at 0);
+ * one locked leg, not one per op, shows the wait-free try came first. */
+STM_TEST(inode_cf2d_put_funnel_lands_an_injected_seal) {
     stm_inode_index *idx = inode_test_idx();
 
     uint64_t a = 0;
@@ -1635,10 +1657,12 @@ STM_TEST(inode_cf2d_put_funnel_retries_injected_ebusy) {
     memset(&v.si_data, 0, sizeof v.si_data);
     v.si_size      = stm_store_le64(4096ULL);
 
+    leg_count_arm();
     atomic_store(&eng_test_busy_countdown, 0);
     STM_ASSERT_OK(stm_inode_set(idx, 1, a, &v));
     STM_ASSERT_EQ((long long)atomic_load(&eng_test_busy_countdown),
                   (long long)-1);
+    STM_ASSERT_EQ(leg_count_disarm(), 1);
 
     struct stm_inode_value back = {0};
     STM_ASSERT_OK(stm_inode_lookup(idx, 1, a, &back));
@@ -1647,11 +1671,9 @@ STM_TEST(inode_cf2d_put_funnel_retries_injected_ebusy) {
     inode_test_idx_close(idx);
 }
 
-/* The honest-EBUSY-at-the-bound leg: -2 fires on EVERY crossing, so
- * the funnel's 64 retries all EBUSY and the op surfaces the honest
- * residue (a genuinely wedged seal must stay visible). Reset to -1
- * and the same op succeeds. */
-STM_TEST(inode_cf2d_put_funnel_honest_ebusy_at_bound) {
+/* -2 fires on EVERY wait-free crossing: the funnel's write lands in its
+ * locked leg, which no seal (and so no injection) can reach. */
+STM_TEST(inode_cf2d_put_funnel_lands_when_every_wait_free_try_is_busy) {
     stm_inode_index *idx = inode_test_idx();
 
     uint64_t a = 0;
@@ -1663,20 +1685,26 @@ STM_TEST(inode_cf2d_put_funnel_honest_ebusy_at_bound) {
     memset(&v.si_data, 0, sizeof v.si_data);
     v.si_size      = stm_store_le64(8192ULL);
 
+    leg_count_arm();
     atomic_store(&eng_test_busy_countdown, -2);
-    STM_ASSERT_ERR(stm_inode_set(idx, 1, a, &v), STM_EBUSY);
+    stm_status ss = stm_inode_set(idx, 1, a, &v);
     atomic_store(&eng_test_busy_countdown, -1);
+    int legs = leg_count_disarm();
+    STM_ASSERT_OK(ss);
+    STM_ASSERT_TRUE(legs >= 1);
 
-    STM_ASSERT_OK(stm_inode_set(idx, 1, a, &v));
+    struct stm_inode_value back = {0};
+    STM_ASSERT_OK(stm_inode_lookup(idx, 1, a, &back));
+    STM_ASSERT_EQ(stm_load_le64(back.si_size), (uint64_t)8192u);
 
     inode_test_idx_close(idx);
 }
 
-/* The CF-2c find_freed scan absorbs an injected mid-walk EBUSY: with
- * a FREED slot present, arm N=0 so the scan's FIRST emitted record
- * returns EBUSY mid-walk; the scan-site bounded retry re-walks (reset
- * ctx, fresh pin) and the alloc still reuses the freed ino. */
-STM_TEST(inode_cf2d_freed_scan_retries_injected_ebusy) {
+/* The CF-2c find_freed scan meets an injected seal mid-walk: with a
+ * FREED slot present, arm N=0 so the scan's FIRST emitted record returns
+ * EBUSY; the blocking scan's locked leg resumes after the last key it
+ * delivered (none yet), and the alloc still reuses the freed ino. */
+STM_TEST(inode_cf2d_freed_scan_resumes_after_an_injected_seal) {
     stm_inode_index *idx = inode_test_idx();
     /* b freed and not retired; c, the anchor, is taken first by point
      * lookup, so b is left to the scan. */
@@ -1691,12 +1719,14 @@ STM_TEST(inode_cf2d_freed_scan_retries_injected_ebusy) {
     STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &again));
     STM_ASSERT_EQ(again, c);
 
+    leg_count_arm();
     atomic_store(&eng_test_busy_countdown, 0);
     uint64_t d = 0;
     STM_ASSERT_OK(stm_inode_alloc(idx, 1, 0100644, 0, 0, &d));
     STM_ASSERT_EQ((long long)atomic_load(&eng_test_busy_countdown),
                   (long long)-1);
-    STM_ASSERT_EQ(d, b);                    /* AllocReused survived the retry */
+    STM_ASSERT_EQ(leg_count_disarm(), 1);
+    STM_ASSERT_EQ(d, b);                    /* AllocReused survived the leg */
 
     inode_test_idx_close(idx);
 }

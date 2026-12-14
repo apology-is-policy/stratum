@@ -84,7 +84,6 @@
 #include <stratum/types.h>
 
 #include <pthread.h>
-#include <sched.h>               /* sched_yield: CF-2c EBUSY retry */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -173,7 +172,6 @@ struct stm_xattr_index {
     stm_status           get_fail;          /* a read of (get_fail_ino, */
     uint64_t             get_fail_ino;      /*   get_fail_probe) answers it */
     uint64_t             get_fail_probe;
-    uint32_t             get_fail_left;     /* reads left to fail; 0: all */
 #endif
 };
 
@@ -426,10 +424,7 @@ static stm_status xa_engine_get(stm_xattr_index *idx,
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (idx->get_fail != STM_OK && ino == idx->get_fail_ino &&
         probe == idx->get_fail_probe) {
-        stm_status f = idx->get_fail;
-        if (idx->get_fail_left != 0u && --idx->get_fail_left == 0u)
-            idx->get_fail = STM_OK;
-        return f;
+        return idx->get_fail;
     }
 #endif
 
@@ -450,11 +445,8 @@ static stm_status xa_engine_get(stm_xattr_index *idx,
     bool found = false;
     void *vbuf = NULL;
     size_t vlen = 0;
-    stm_ebr_enter(ebr);
-    stm_status ls = stm_btree_engine_lookup_concurrent(eng, ebr, key,
-                                                       XA_KEY_LEN,
-                                                       &found, &vbuf, &vlen);
-    stm_ebr_exit(ebr);
+    stm_status ls = stm_btree_engine_lookup_or_lock(eng, ebr, key, XA_KEY_LEN,
+                                                    &found, &vbuf, &vlen);
     if (ls != STM_OK) return ls;
     if (!found) return STM_OK;                  /* *out_found stays false */
 
@@ -497,22 +489,12 @@ static stm_status xa_engine_put(stm_xattr_index *idx,
     size_t vlen = 0;
     xa_encode_value(r, val, &vlen);
 
-    /* 9.8-BE-fs-port (chunk 10): CAS-prepend via _concurrent insert;
-     * self-entered EBR pin; non-reentrant caller contract. CF-2d:
-     * bounded whole-op retry on transient STM_EBUSY (fresh pin per
-     * attempt; see in_engine_put's rationale in inode.c). */
+    /* A CAS-prepend that waits out a seal; see in_engine_put in
+     * inode.c. */
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) { free(val); return STM_ENOMEM; }
-    stm_status is = STM_EBUSY;
-    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
-        stm_ebr_enter(ebr);
-        is = stm_btree_engine_insert_concurrent(eng, ebr, key,
-                                                XA_KEY_LEN, val, vlen);
-        stm_ebr_exit(ebr);
-        if (is != STM_EBUSY) break;
-        sched_yield();
-    }
+    stm_status is = stm_btree_engine_insert_or_lock(eng, ebr, key, XA_KEY_LEN,
+                                                    val, vlen);
     free(val);
     return is;
 }
@@ -531,21 +513,11 @@ static stm_status xa_engine_del(stm_xattr_index *idx,
 
     /* 9.8-BE-fs-port (chunk 10): CAS-prepend a DELETE delta via
      * _concurrent delete; self-entered EBR pin; non-reentrant caller
-     * contract. CF-2d: bounded whole-op retry on transient STM_EBUSY
-     * (fresh pin per attempt; see in_engine_put in inode.c). */
+     * contract. A seal that outlasts the wait-free budget is waited out
+     * under serial_mu (the blocking form). */
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) return STM_ENOMEM;
-    stm_status rc = STM_EBUSY;
-    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
-        stm_ebr_enter(ebr);
-        rc = stm_btree_engine_delete_concurrent(eng, ebr, key,
-                                                XA_KEY_LEN);
-        stm_ebr_exit(ebr);
-        if (rc != STM_EBUSY) break;
-        sched_yield();
-    }
-    return rc;
+    return stm_btree_engine_delete_or_lock(eng, ebr, key, XA_KEY_LEN);
 }
 
 /* ------------------------------------------------------------------ */
@@ -971,20 +943,6 @@ static stm_status xa_find_live_probe(stm_xattr_index *idx, uint64_t ds,
     return STM_OK;
 }
 
-/* A plan's read of slot `probe`, retrying the engine's STM_EBUSY
- * back-pressure as the scans do. Caller holds idx->lock. */
-static stm_status xa_plan_get(stm_xattr_index *idx, uint64_t ds, uint64_t ino,
-                              uint64_t probe, stm_xattr_record *r, bool *found)
-{
-    stm_status gs = STM_EBUSY;
-    for (uint32_t a = 0;
-         a < STM_BTREE_ENGINE_EBUSY_RETRY_MAX && gs == STM_EBUSY; a++) {
-        if (a) sched_yield();
-        gs = xa_engine_get(idx, ds, ino, probe, r, found);
-    }
-    return gs;
-}
-
 /* A record slot j guards lies within j+1 .. j+PROBE_MAX-1, and a slot
  * that cannot be read counts as one that guards; see dirent.c
  * di_plan_unlink_locked. Caller holds idx->lock. */
@@ -999,7 +957,7 @@ static void xa_plan_remove_locked(stm_xattr_index *idx, uint64_t ds,
     for (uint32_t k = 1; k < STM_XATTR_PROBE_MAX; k++) {
         stm_xattr_record r;
         bool found = false;
-        stm_status gs = xa_plan_get(idx, ds, ino, j + (uint64_t)k,
+        stm_status gs = xa_engine_get(idx, ds, ino, j + (uint64_t)k,
                                     &r, &found);
         if (gs != STM_OK) {
             out->del = false;
@@ -1022,7 +980,7 @@ static void xa_plan_remove_locked(stm_xattr_index *idx, uint64_t ds,
     for (uint32_t k = 1; k < STM_XATTR_PROBE_MAX; k++) {
         stm_xattr_record r;
         bool found = false;
-        stm_status gs = xa_plan_get(idx, ds, ino, j - (uint64_t)k,
+        stm_status gs = xa_engine_get(idx, ds, ino, j - (uint64_t)k,
                                     &r, &found);
         if (gs != STM_OK || !found) break;
         bool tomb = record_is_tombstone(&r);
@@ -1341,8 +1299,8 @@ static int xa_drop_cb(const void *k, size_t klen,
     return 0;
 }
 
-/* Collect every record keyed under (ds, ino, *) into `c` (reset per
- * attempt). Caller holds the index lock. On a failure `c` holds no
+/* Collect every record keyed under (ds, ino, *) into `c`. Caller
+ * holds the index lock. On a failure `c` holds no
  * buffer. */
 static stm_status xa_collect_locked(stm_btree_engine *eng, uint64_t ino,
                                    xa_drop_ctx *c)
@@ -1354,30 +1312,21 @@ static stm_status xa_collect_locked(stm_btree_engine *eng, uint64_t ino,
         return k1 != STM_OK ? k1 : k2;
     }
 
-    /* CF-2c: EBR-pinned concurrent scan for the phase-1 collect (no
-     * serial_mu; cf-2-design.md section 6a — the dirent drop_for_dir
-     * twin). A mid-walk seal surfaces STM_EBUSY; bounded whole-scan
-     * retry with a fresh EBR pin + a reset probe list per attempt,
-     * honest STM_EBUSY at the bound. Phase 2's deletes go through the
-     * (already _concurrent) xa_engine_del funnel. */
+    /* CF-2c: the phase-1 collect is wait-free first (the dirent drop_for_dir twin;
+     * cf-2-design.md section 6a), and waits out seals under serial_mu only
+     * past the wait-free budget (stm_btree_engine_scan_range_or_lock, which
+     * delivers each record once). Phase 2's deletes go through the
+     * xa_engine_del funnel. */
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) {
         return STM_ENOMEM;
     }
-    stm_status ss = STM_EBUSY;
-    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
-        free(c->probes);
-        *c = (xa_drop_ctx){ .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
-        stm_ebr_enter(ebr);
-        ss = stm_btree_engine_scan_range_concurrent(eng, ebr,
-                                                    lo, XA_KEY_LEN,
-                                                    hi, XA_KEY_LEN,
-                                                    xa_drop_cb, c);
-        stm_ebr_exit(ebr);
-        if (ss != STM_EBUSY) break;
-        sched_yield();
-    }
+    free(c->probes);
+    *c = (xa_drop_ctx){ .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
+    stm_status ss = stm_btree_engine_scan_range_or_lock(eng, ebr,
+                                                        lo, XA_KEY_LEN,
+                                                        hi, XA_KEY_LEN,
+                                                        xa_drop_cb, c);
     if (ss != STM_OK || c->err != STM_OK) {
         free(c->probes);
         c->probes = NULL;
@@ -1572,20 +1521,6 @@ void stm_xattr_fail_get_at_for_test(stm_xattr_index *idx, uint64_t ino,
     idx->get_fail       = fail;
     idx->get_fail_ino   = ino;
     idx->get_fail_probe = probe;
-    idx->get_fail_left  = 0u;
-    must_unlock(idx_lock(idx));
-}
-
-void stm_xattr_fail_get_at_times_for_test(stm_xattr_index *idx, uint64_t ino,
-                                          uint64_t probe, stm_status fail,
-                                          uint32_t times)
-{
-    if (!idx) return;
-    must_lock(idx_lock(idx));
-    idx->get_fail       = times ? fail : STM_OK;
-    idx->get_fail_ino   = ino;
-    idx->get_fail_probe = probe;
-    idx->get_fail_left  = times;
     must_unlock(idx_lock(idx));
 }
 

@@ -43,6 +43,19 @@ static void compute_ct_csum(const uint8_t *buf,
     memcpy(out, h.bytes, STM_BTNODE_CSUM_SIZE);
 }
 
+/* One node-sized block from the device. Inside the engine STM_EBUSY means
+ * a seal, and the blocking forms take it so; a device that answers busy is
+ * answered as its try-again, STM_EAGAIN, which is neither a seal nor damage
+ * (stm_dataset_status_is_damage), so a mount refuses rather than marking
+ * the dataset. */
+static stm_status eng_dev_read(stm_btree_engine *eng, uint64_t paddr,
+                               void *buf)
+{
+    stm_status s = eng->vt->read(eng->vt_ctx, paddr, buf,
+                                 STM_BTREE_ENGINE_NODE_SIZE);
+    return s == STM_EBUSY ? STM_EAGAIN : s;
+}
+
 static stm_status check_merkle_link(const uint8_t *buf,
                                      const uint8_t expected[STM_BTNODE_CSUM_SIZE])
 {
@@ -209,8 +222,7 @@ static stm_status eng_spill_block_read(stm_btree_engine *eng,
                                         uint64_t *out_next_gen,
                                         uint8_t out_next_csum[STM_BTNODE_CSUM_SIZE])
 {
-    stm_status s = eng->vt->read(eng->vt_ctx, paddr, scratch,
-                                 STM_BTREE_ENGINE_NODE_SIZE);
+    stm_status s = eng_dev_read(eng, paddr, scratch);
     if (s != STM_OK) return s;
     s = check_merkle_link(scratch, expect);
     if (s != STM_OK) return s;
@@ -686,8 +698,7 @@ stm_status eng_node_read(stm_btree_engine *eng,
     uint8_t *buf = malloc(STM_BTREE_ENGINE_NODE_SIZE);
     if (!buf) return STM_ENOMEM;
 
-    stm_status s = eng->vt->read(eng->vt_ctx, paddr, buf,
-                                 STM_BTREE_ENGINE_NODE_SIZE);
+    stm_status s = eng_dev_read(eng, paddr, buf);
     if (s != STM_OK) { free(buf); return s; }
     atomic_fetch_add_explicit(&eng->stat_node_reads, 1u,
                               memory_order_relaxed);
@@ -916,8 +927,7 @@ stm_status eng_verify_subtree(stm_btree_engine *eng,
     uint8_t *buf = malloc(STM_BTREE_ENGINE_NODE_SIZE);
     if (!buf) return STM_ENOMEM;
 
-    stm_status s = eng->vt->read(eng->vt_ctx, paddr, buf,
-                                 STM_BTREE_ENGINE_NODE_SIZE);
+    stm_status s = eng_dev_read(eng, paddr, buf);
     if (s != STM_OK) { free(buf); return s; }
     s = check_merkle_link(buf, expected_csum);
     if (s != STM_OK) { free(buf); return s; }

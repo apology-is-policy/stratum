@@ -248,9 +248,8 @@ stm_status stm_btree_engine_insert(stm_btree_engine *eng,
  * is a hit with *out_value == NULL and *out_value_len == 0. On a miss,
  * *out_found is FALSE, *out_value == NULL, *out_value_len == 0.
  *
- * Returns STM_EINVAL on NULL arguments, STM_EBUSY if a commit window
- * outlasts STM_BTREE_ENGINE_WINDOW_WAIT_MS or its finalize failed,
- * STM_ENOMEM / STM_ECORRUPT / device errors otherwise.
+ * Returns STM_EINVAL on NULL arguments, STM_ENOMEM / STM_ECORRUPT / device
+ * errors otherwise. It reads through an open commit window.
  */
 STM_MUST_USE
 stm_status stm_btree_engine_lookup(stm_btree_engine *eng,
@@ -313,12 +312,12 @@ stm_status stm_btree_engine_lookup(stm_btree_engine *eng,
  *
  * Returns STM_EINVAL on NULL `eng` / `ebr` / out params or a NULL
  * `key` with nonzero key_len, STM_ENOMEM / STM_ECORRUPT / device
- * errors otherwise. STM_EBUSY signals transient consolidation
- * contention: seal windows are retried internally (with periodic
- * yields) and are invisible in the common case, but a sustained
- * adversarial write burst can outlast the retry budget — callers
- * treat STM_EBUSY as retriable back-pressure (the fs-layer fallback
- * shape), never as corruption.
+ * errors otherwise. STM_EBUSY when seals outlast the retry budget: seal
+ * windows are retried internally (with periodic yields), but the budget
+ * counts attempts, so a sealer off the CPU inside its window runs it
+ * out. A pinned caller cannot wait for the sealer; it hands STM_EBUSY to
+ * an unpinned fallback, which reads through stm_btree_engine_lookup_or_lock
+ * (below). Never corruption.
  *
  * Spec composition:
  *   bepsilon.tla::PerKeyNewestWins — chain walk is LIFO; first
@@ -435,9 +434,10 @@ typedef int (*stm_btree_engine_iter_cb)(const void *key, size_t key_len,
                                          const void *value, size_t value_len,
                                          void *ctx);
 
-/* Enumerate every (key, value) pair in ascending key order. STM_EBUSY
- * if a commit window outlasts STM_BTREE_ENGINE_WINDOW_WAIT_MS or its
- * finalize failed. */
+/* Enumerate every (key, value) pair in ascending key order. It reads
+ * through an open commit window. `cb` runs under the engine's serial_mu
+ * and must not call this engine's serial ops or blocking forms: a locked
+ * leg would wait on the caller's own serial_mu. */
 STM_MUST_USE
 stm_status stm_btree_engine_scan(stm_btree_engine *eng,
                                   stm_btree_engine_iter_cb cb, void *ctx);
@@ -458,9 +458,9 @@ stm_status stm_btree_engine_scan(stm_btree_engine *eng,
  * stm_btree_engine_scan.
  *
  * Returns STM_EINVAL on NULL `eng` / `cb` or a NULL key with nonzero
- * length, STM_EBUSY if a commit window outlasts
- * STM_BTREE_ENGINE_WINDOW_WAIT_MS or its finalize failed, STM_ENOMEM /
- * STM_ECORRUPT / device errors otherwise.
+ * length, STM_ENOMEM / STM_ECORRUPT / device errors otherwise. It reads
+ * through an open commit window. `cb` runs under serial_mu, as for
+ * stm_btree_engine_scan.
  */
 STM_MUST_USE
 stm_status stm_btree_engine_scan_range(stm_btree_engine *eng,
@@ -527,16 +527,12 @@ stm_status stm_btree_engine_scan_range_salvage(stm_btree_engine *eng,
  * Returns STM_EINVAL on NULL `eng` / `ebr` / `cb` or a NULL key with
  * nonzero length, STM_ENOMEM / STM_ECORRUPT / device errors otherwise.
  *
- * STM_EBUSY (transient by construction — the R174-F2 retriable
- * contract): a seal/fold/tombstone, or a node a commit reused, goes
+ * STM_EBUSY: a seal/fold/tombstone, or a node a commit reused, goes
  * again internally from the fresh root after the last delivered key,
  * up to ENG_SEAL_RETRY_MAX attempts, so no key is delivered twice;
  * STM_EBUSY surfaces past that bound (and from the CF-2d injection
- * hook). Callers either propagate it into an SH-fallback
- * (the R175-F2 read legs) or wrap the whole scan in a bounded retry
- * that RESETS the callback ctx per attempt and re-enters a FRESH EBR
- * pin per attempt (the CF-2c write-path scan legs;
- * STM_BTREE_ENGINE_EBUSY_RETRY_MAX below).
+ * hook). A pinned caller hands it to an unpinned fallback; an unpinned
+ * caller scans through stm_btree_engine_scan_range_or_lock instead.
  *
  * Spec composition:
  *   concurrency_mvcc.tla::ReaderObservesCoherentTree — EBR pin bounds
@@ -552,21 +548,59 @@ stm_status stm_btree_engine_scan_range_concurrent(stm_btree_engine *eng,
                                                    stm_btree_engine_iter_cb cb, void *ctx);
 
 /*
- * Bounded caller-retry policy for transient STM_EBUSY from the
- * _concurrent engine surface (CF-2c/2d). A mid-walk seal or a
- * seal-retry-exhausted prepend is transient by construction (the
- * sealer's serial_mu critical section completes independently of the
- * retrier), so callers that cannot surface EBUSY to their own caller
- * (the write-path scan + funnel legs, where the 9P wire would turn it
- * into a spurious EAGAIN on a blocking POSIX op) retry the WHOLE op up
- * to this bound: fresh stm_ebr_enter/exit per attempt (no epoch pinned
- * across yields), callback ctx fully reset per attempt (re-emission is
- * safe only from a clean slate), sched_yield between attempts, honest
- * STM_EBUSY when the bound expires (a genuinely wedged seal must stay
- * visible). 64 whole-op retries with yields covers any realistic seal
- * cadence; the residue is the documented retriable contract.
+ * The blocking forms of the four _concurrent ops, for a caller that may
+ * wait: the caller holds NO EBR pin, and `ebr` is its own handle, which
+ * these enter and exit. Each runs the wait-free op first; when that gives
+ * up on seals (STM_EBUSY, a budget of attempts a sealer off the CPU runs
+ * out) it runs the op once more holding the engine's serial_mu, which
+ * each sealer holds across its seal and the publish that ends it, so it
+ * waits for the sealer to finish and cannot meet a seal. None returns
+ * STM_EBUSY: inside the engine STM_EBUSY means only a seal (a device that
+ * answers busy reads as STM_EAGAIN), and one under serial_mu
+ * would mean a seal made outside it, answered as STM_ECORRUPT. A genuinely stuck sealer shows as a wait here, not an
+ * error. The caller must hold no lock a sealer or a commit takes while it
+ * holds serial_mu (the store's and the allocator's; see commit_flush).
+ *
+ * scan_range_or_lock gives the caller each key once, in order: its locked
+ * leg goes on after the last key the wait-free leg delivered. `cb` may run
+ * under serial_mu and must not call this engine's serial or blocking ops.
+ * Otherwise each has its _concurrent op's contract and returns.
+ */
+/*
+ * The bounded whole-op retry of the callers whose engine only their own
+ * pin keeps alive (the extent index's, sync's read and scrub paths): they
+ * cannot wait for serial_mu while pinned, so they retry the op with a
+ * fresh pin per attempt, sched_yield between, and answer STM_EBUSY at the
+ * bound (OPEN-BUGS (dz), its second part).
  */
 #define STM_BTREE_ENGINE_EBUSY_RETRY_MAX 64u
+
+STM_MUST_USE
+stm_status stm_btree_engine_lookup_or_lock(stm_btree_engine *eng,
+                                           stm_ebr_thread *ebr,
+                                           const void *key, size_t key_len,
+                                           bool *out_found,
+                                           void **out_value,
+                                           size_t *out_value_len);
+STM_MUST_USE
+stm_status stm_btree_engine_insert_or_lock(stm_btree_engine *eng,
+                                           stm_ebr_thread *ebr,
+                                           const void *key, size_t key_len,
+                                           const void *value,
+                                           size_t value_len);
+STM_MUST_USE
+stm_status stm_btree_engine_delete_or_lock(stm_btree_engine *eng,
+                                           stm_ebr_thread *ebr,
+                                           const void *key, size_t key_len);
+STM_MUST_USE
+stm_status stm_btree_engine_scan_range_or_lock(stm_btree_engine *eng,
+                                               stm_ebr_thread *ebr,
+                                               const void *lo_key,
+                                               size_t lo_key_len,
+                                               const void *hi_key,
+                                               size_t hi_key_len,
+                                               stm_btree_engine_iter_cb cb,
+                                               void *ctx);
 
 /* ========================================================================= */
 /* Commit + inspection.                                                       */
@@ -609,7 +643,7 @@ stm_status stm_btree_engine_commit(stm_btree_engine *eng, uint64_t gen,
                                     uint64_t *out_root_paddr,
                                     uint8_t out_root_csum[32]);
 
-/* How long a serial operation waits for an open commit window to close
+/* How long a serial write waits for an open commit window to close
  * before it returns STM_EBUSY (see stm_btree_engine_commit_flush). */
 #define STM_BTREE_ENGINE_WINDOW_WAIT_MS 5000u
 
@@ -629,16 +663,17 @@ stm_status stm_btree_engine_commit(stm_btree_engine *eng, uint64_t gen,
  *     (a crash, or a sync that fails after this flush).
  *
  * Between a successful flush and its finalize/abort the engine is in a
- * pending-commit window. The serial operations (insert, lookup, delete,
- * scan, scan_range, stats_get) wait for it to close, and return STM_EBUSY
- * if it is still open after STM_BTREE_ENGINE_WINDOW_WAIT_MS, or at once if
- * a finalize of it has failed; commit,
- * commit_flush, get_root, verify and walk_paddrs return STM_EBUSY at once;
- * the _concurrent operations go on through it. A caller of a serial
- * operation must not hold a lock that the thread closing the window takes
- * on its way to finalize or abort (for stm_sync_commit: the dataset,
- * snapshot, CAS and repair-log index locks, the allocator's and the
- * devices'), or its wait runs to the bound.
+ * pending-commit window. The serial writes (insert, delete) wait for it
+ * to close, and return STM_EBUSY if it is still open after
+ * STM_BTREE_ENGINE_WINDOW_WAIT_MS, or at once if a finalize of it has
+ * failed; commit, commit_flush, get_root, verify and walk_paddrs return
+ * STM_EBUSY at once; the serial reads (lookup, scan, scan_range,
+ * scan_range_salvage, stats_get) and the _concurrent and blocking
+ * operations go on through it (a flush changes no field a reader walks).
+ * A caller of a serial write must not hold a lock that the thread closing
+ * the window takes on its way to finalize or abort (for stm_sync_commit:
+ * the dataset, snapshot, CAS and repair-log index locks, the allocator's
+ * and the devices'), or its wait runs to the bound.
  *
  * `gen` MUST strictly exceed the previous commit's gen (STM_EINVAL
  * otherwise) and is the write gen of every flushed node. A flush that
@@ -759,9 +794,8 @@ stm_status stm_btree_engine_walk_paddrs_salvage(stm_btree_engine *eng,
                                          stm_btree_engine_unreadable_cb on_bad,
                                          void *ctx);
 
-/* Compute tree stats (key count + height) by an in-order walk.
- * STM_EBUSY if a commit window outlasts STM_BTREE_ENGINE_WINDOW_WAIT_MS or
- * its finalize failed. */
+/* Compute tree stats (key count + height) by an in-order walk. It reads
+ * through an open commit window. */
 STM_MUST_USE
 stm_status stm_btree_engine_stats_get(stm_btree_engine *eng,
                                        stm_btree_engine_stats *out);

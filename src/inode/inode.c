@@ -53,7 +53,6 @@
 
 #include <errno.h>
 #include <pthread.h>
-#include <sched.h>               /* sched_yield: CF-2c EBUSY retry */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -446,20 +445,18 @@ static stm_status in_get_engine_locked(stm_inode_index *idx,
  * (FREED or not — the caller applies the FREED filter). A device /
  * engine / corruption error propagates verbatim.
  *
- * 9.8-BE-fs-port (chunk 10): resolves through the wait-free
- * _concurrent lookup. NOTE the serial stm_btree_engine_lookup is ITSELF
- * chain-aware (chain_resolve_for_key) and memory-safe on a latched
- * engine under serial_mu + the fs->global SH envelope, so this is NOT a
- * chain-visibility fix -- the read moves to _concurrent to AVOID holding
- * serial_mu (which the mini-consolidation trylocks; a serial_mu-holding
- * validation read would suppress consolidation under CF-2's worker pool)
- * and to keep one EBR-pin safety model across all fs-driven engine
- * access. The funnel enters its OWN EBR pin (the value is copied out of
- * the tree under the pin, so it is safe to use after the exit).
- * CONTRACT: the caller must NOT already hold an EBR pin (stm_ebr_enter
- * is non-reentrant) -- every caller (the serial reads + the write
- * setters) reaches it from an unpinned context; the wait-free read ops
- * use the independent stm_inode_lookup_concurrent, never this funnel.
+ * Reads through stm_btree_engine_lookup_or_lock: wait-free first, so it
+ * does not hold serial_mu (which the mini-consolidation trylocks; a
+ * serial_mu-holding read on every validation would suppress consolidation
+ * under CF-2's worker pool), and under serial_mu only when seals outlast
+ * the wait-free budget, so it never answers STM_EBUSY (OPEN-BUGS (dz)). The
+ * engine came from the index's lock, so the caller's fs lock keeps it
+ * across the unpinned gap between the two. The value is copied out under
+ * each pin. CONTRACT: the caller must NOT already hold an EBR pin
+ * (stm_ebr_enter is non-reentrant) -- every caller (the serial reads +
+ * the write setters) reaches it from an unpinned context; the wait-free
+ * read ops use the independent stm_inode_lookup_concurrent, never this
+ * funnel.
  */
 static stm_status in_engine_get(stm_inode_index *idx,
                                 uint64_t ds, uint64_t ino,
@@ -480,11 +477,8 @@ static stm_status in_engine_get(stm_inode_index *idx,
     bool found = false;
     void *vbuf = NULL;
     size_t vlen = 0;
-    stm_ebr_enter(ebr);
-    stm_status ls = stm_btree_engine_lookup_concurrent(eng, ebr, key,
-                                                       IN_KEY_LEN,
-                                                       &found, &vbuf, &vlen);
-    stm_ebr_exit(ebr);
+    stm_status ls = stm_btree_engine_lookup_or_lock(eng, ebr, key, IN_KEY_LEN,
+                                                    &found, &vbuf, &vlen);
     if (ls != STM_OK) return ls;
     if (!found) return STM_OK;                  /* *out_found stays false */
     /* An inode value is always exactly 256 bytes — a short / NULL / over
@@ -508,18 +502,12 @@ static stm_status in_engine_get(stm_inode_index *idx,
  * insert is failure-atomic — a failed put never loses the prior value
  * at this key.
  *
- * 9.8-BE-fs-port (chunk 10): CAS-prepends a delta via the _concurrent
- * insert (the serial in-place upsert is the R171 P0-1 UAF). The funnel
- * enters its OWN EBR pin; same non-reentrant caller contract as
- * in_engine_get.
- *
- * CF-2d: STM_EBUSY (seal-retry back-pressure, R174 F2) is REACHABLE
- * under the worker pool (a cross-subsystem writer's seal/fold on the
- * shared per-dataset engine) and transient by construction, so the
- * funnel retries the whole insert — fresh EBR pin per attempt (no
- * epoch pinned across yields), sched_yield between, honest STM_EBUSY
- * at the bound. A serial-write fallback is structurally impossible
- * (the serial APIs refuse a chained root). */
+ * 9.8-BE-fs-port (chunk 10): CAS-prepends a delta (the serial in-place
+ * upsert is the R171 P0-1 UAF), through stm_btree_engine_insert_or_lock:
+ * a seal another subsystem's writer holds on the shared per-dataset
+ * engine is waited out under serial_mu once the wait-free budget is
+ * spent, so the write never answers STM_EBUSY (OPEN-BUGS (dz)). Same
+ * non-reentrant caller contract as in_engine_get. */
 static stm_status in_engine_put(stm_inode_index *idx,
                                 uint64_t ds, uint64_t ino,
                                 const struct stm_inode_value *v) {
@@ -536,18 +524,8 @@ static stm_status in_engine_put(stm_inode_index *idx,
 
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) return STM_ENOMEM;
-    stm_status rc = STM_EBUSY;
-    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
-        stm_ebr_enter(ebr);
-        rc = stm_btree_engine_insert_concurrent(eng, ebr, key,
-                                                IN_KEY_LEN,
-                                                val, IN_VAL_LEN);
-        stm_ebr_exit(ebr);
-        if (rc != STM_EBUSY) break;
-        sched_yield();
-    }
-    return rc;
+    return stm_btree_engine_insert_or_lock(eng, ebr, key, IN_KEY_LEN, val,
+                                           IN_VAL_LEN);
 }
 
 /* Engine delete of the record at (ds, ino). Caller holds idx->lock. */
@@ -563,16 +541,7 @@ static stm_status in_engine_del(stm_inode_index *idx, uint64_t ds,
 
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) return STM_ENOMEM;
-    stm_status rc = STM_EBUSY;
-    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
-        stm_ebr_enter(ebr);
-        rc = stm_btree_engine_delete_concurrent(eng, ebr, key, IN_KEY_LEN);
-        stm_ebr_exit(ebr);
-        if (rc != STM_EBUSY) break;
-        sched_yield();
-    }
-    return rc;
+    return stm_btree_engine_delete_or_lock(eng, ebr, key, IN_KEY_LEN);
 }
 
 /* An ino's place in the engine's bytewise key order: the key holds it
@@ -656,12 +625,11 @@ static int in_freed_cb(const void *k, size_t klen,
  * stm_inode_freed_surplus's); the dsstate freed_scan_lo cursor bounds the
  * start so a reuse burst does not re-walk consumed inos.
  *
- * CF-2c: EBR-pinned concurrent scan (no serial_mu — a FREED scan on the
- * alloc path must not suppress the mini-consolidation under the pool;
- * cf-2-design.md section 6a). A mid-walk seal from a cross-subsystem
- * writer on the shared per-dataset engine surfaces STM_EBUSY; bounded
- * whole-scan retry with a fresh pin + reset ctx per attempt, honest
- * STM_EBUSY at the bound (STM_BTREE_ENGINE_EBUSY_RETRY_MAX contract). */
+ * CF-2c: wait-free first (a FREED scan on the alloc path must not suppress
+ * the mini-consolidation under the pool; cf-2-design.md section 6a); a
+ * cross-subsystem writer's seals that outlast the wait-free budget are
+ * waited out under serial_mu (stm_btree_engine_scan_range_or_lock, which
+ * delivers each record once). */
 static stm_status in_scan_freed(stm_inode_index *idx, uint64_t ds,
                                 uint64_t lo_ino, in_freed_ctx *c) {
     stm_btree_engine *eng = NULL;
@@ -676,27 +644,17 @@ static stm_status in_scan_freed(stm_inode_index *idx, uint64_t ds,
 
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) return STM_ENOMEM;
-    in_freed_ctx base = *c;
-    base.ds          = ds;
-    base.found       = false;
-    base.ino         = 0;
-    base.prior_gen   = 0;
-    base.prior_cvers = 0;
-    base.origin_ds   = in_origin_ds(idx, ds);
-    base.err         = STM_OK;
-    stm_status ss = STM_EBUSY;
-    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
-        *c = base;
-        stm_ebr_enter(ebr);
-        ss = stm_btree_engine_scan_range_concurrent(eng, ebr,
-                                                    lo, IN_KEY_LEN,
-                                                    hi, IN_KEY_LEN,
-                                                    in_freed_cb, c);
-        stm_ebr_exit(ebr);
-        if (ss != STM_EBUSY) break;
-        sched_yield();
-    }
+    c->ds          = ds;
+    c->found       = false;
+    c->ino         = 0;
+    c->prior_gen   = 0;
+    c->prior_cvers = 0;
+    c->origin_ds   = in_origin_ds(idx, ds);
+    c->err         = STM_OK;
+    stm_status ss = stm_btree_engine_scan_range_or_lock(eng, ebr,
+                                                        lo, IN_KEY_LEN,
+                                                        hi, IN_KEY_LEN,
+                                                        in_freed_cb, c);
     if (ss != STM_OK) return ss;
     return c->err;
 }
@@ -780,11 +738,11 @@ static int in_seed_cb(const void *k, size_t klen,
  * STM_OK, s->seeded is TRUE and s->next_ino == max(stored ino) + 1
  * (or unchanged from its in-RAM default if the engine has no records).
  *
- * CF-2c: EBR-pinned concurrent scan + bounded retry — the full-subspace
- * seed walk is the LONGEST inode-side scan, exactly the walk that must
- * not hold serial_mu under the pool (see in_find_freed). The dsstate
- * fields are written only after a fully-clean walk, so an EBUSY'd
- * attempt leaves s untouched (still !seeded — the next alloc re-seeds). */
+ * CF-2c: wait-free first, as in_scan_freed — the full-subspace seed walk is
+ * the LONGEST inode-side scan, exactly the walk that must not hold
+ * serial_mu under the pool. The dsstate fields are written only after a
+ * clean walk, so a failed one leaves s untouched (still !seeded — the
+ * next alloc re-seeds). */
 static stm_status in_scan_dsstate_locked(stm_inode_index *idx,
                                          const stm_inode_dsstate *s,
                                          in_seed_ctx *out);
@@ -876,27 +834,18 @@ static stm_status in_scan_dsstate_locked(stm_inode_index *idx,
 
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) return STM_ENOMEM;
-    in_seed_ctx c = {0};
     const uint64_t origin = in_origin_ds(idx, s->dataset_id);
-    stm_status ss = STM_EBUSY;
-    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
-        c = (in_seed_ctx){ .ds = s->dataset_id,
-                           .max_ino_plus_one = s->next_ino,
-                           .freed_count = 0u, .records = 0u,
-                           .min_freed = UINT64_MAX,
-                           .max_rec = 0u, .max_rec_freed = false,
-                           .any = false, .max_gen = 0u, .max_cvers = 0u,
-                           .origin_ds = origin, .err = STM_OK };
-        stm_ebr_enter(ebr);
-        ss = stm_btree_engine_scan_range_concurrent(eng, ebr,
-                                                    lo, IN_KEY_LEN,
-                                                    hi, IN_KEY_LEN,
-                                                    in_seed_cb, &c);
-        stm_ebr_exit(ebr);
-        if (ss != STM_EBUSY) break;
-        sched_yield();
-    }
+    in_seed_ctx c = { .ds = s->dataset_id,
+                      .max_ino_plus_one = s->next_ino,
+                      .freed_count = 0u, .records = 0u,
+                      .min_freed = UINT64_MAX,
+                      .max_rec = 0u, .max_rec_freed = false,
+                      .any = false, .max_gen = 0u, .max_cvers = 0u,
+                      .origin_ds = origin, .err = STM_OK };
+    stm_status ss = stm_btree_engine_scan_range_or_lock(eng, ebr,
+                                                        lo, IN_KEY_LEN,
+                                                        hi, IN_KEY_LEN,
+                                                        in_seed_cb, &c);
     if (ss != STM_OK) return ss;
     if (c.err != STM_OK) return c.err;
     *out = c;

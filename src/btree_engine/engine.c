@@ -695,6 +695,16 @@ void stm_btree_engine_set_window_wait_hook_for_test(
     window_wait_hook_arg = arg;
 }
 
+static stm_btree_engine_window_wait_hook window_read_hook;
+static void *window_read_hook_arg;
+
+void stm_btree_engine_set_window_read_hook_for_test(
+    stm_btree_engine_window_wait_hook fn, void *arg)
+{
+    window_read_hook = fn;
+    window_read_hook_arg = arg;
+}
+
 static stm_btree_engine_finalize_hook finalize_hook;
 static void *finalize_hook_arg;
 
@@ -703,6 +713,26 @@ void stm_btree_engine_set_finalize_hook_for_test(
 {
     finalize_hook = fn;
     finalize_hook_arg = arg;
+}
+
+static stm_btree_engine_seal_hook mini_seal_hook;
+static void *mini_seal_hook_arg;
+
+void stm_btree_engine_set_mini_seal_hook_for_test(
+    stm_btree_engine_seal_hook fn, void *arg)
+{
+    mini_seal_hook = fn;
+    mini_seal_hook_arg = arg;
+}
+
+static stm_btree_engine_seal_hook locked_leg_hook;
+static void *locked_leg_hook_arg;
+
+void stm_btree_engine_set_locked_leg_hook_for_test(
+    stm_btree_engine_seal_hook fn, void *arg)
+{
+    locked_leg_hook = fn;
+    locked_leg_hook_arg = arg;
 }
 
 uint64_t stm_btree_engine_take_commit_reserves_for_test(stm_btree_engine *eng)
@@ -722,14 +752,17 @@ static bool window_now_ns(uint64_t *out)
 }
 
 /*
- * A serial op that meets an open commit window (flushed, not yet finalized
- * or aborted) waits for it to close rather than refuse: under fs->global SH
- * the window is a CF-4 C reclaim commit beside the caller, and a refusal
- * would reach the 9P client. STM_EBUSY past the bound, when the clock or
- * the wait itself fails, and at once for a window whose finalize failed,
- * which nothing may ever close (eng_pending). The caller holds serial_mu
- * and nothing the thread closing the window takes first (btree_engine.h,
- * commit_flush).
+ * A serial WRITE that meets an open commit window (flushed, not yet
+ * finalized or aborted) waits for it to close rather than refuse: under
+ * fs->global SH the window is a CF-4 C reclaim commit beside the caller,
+ * and a refusal would reach the 9P client. STM_EBUSY past the bound, when
+ * the clock or the wait itself fails, and at once for a window whose
+ * finalize failed, which nothing may ever close (eng_pending). The caller
+ * holds serial_mu and nothing the thread closing the window takes first
+ * (btree_engine.h, commit_flush). The serial READS go on through the
+ * window, as the wait-free ones do: a flush changes only paddr, gen, csum,
+ * dirty and the spill bookkeeping of the nodes a reader walks (the clone
+ * arm only a private shadow), and both window ends run under serial_mu.
  */
 static stm_status serial_wait_window(stm_btree_engine *eng)
 {
@@ -761,6 +794,18 @@ static stm_status serial_wait_window(stm_btree_engine *eng)
         if (!window_now_ns(&now)) break;
     }
     return eng->pending.active ? STM_EBUSY : STM_OK;
+}
+
+/* A serial read reads on through an open window (above); the test hook
+ * counts the windows it met. */
+static void serial_read_window(stm_btree_engine *eng)
+{
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (eng->pending.active && window_read_hook)
+        window_read_hook(eng, window_read_hook_arg);
+#else
+    (void)eng;
+#endif
 }
 
 /* ========================================================================= */
@@ -937,7 +982,7 @@ static stm_status engine_lookup_locked(stm_btree_engine *eng,
     *out_found     = false;
     *out_value     = NULL;
     *out_value_len = 0;
-    if (serial_wait_window(eng) != STM_OK) return STM_EBUSY;
+    serial_read_window(eng);
 
     eng_node *node = NULL;
     stm_status s = load_root_locked(eng, &node);
@@ -1203,6 +1248,34 @@ static stm_status concurrent_root(stm_btree_engine *eng, eng_node **out)
     return STM_OK;
 }
 
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+/* Set while this thread runs a blocking form's locked leg. The CF-2d knobs
+ * stand for a seal, and none can be seen under serial_mu. */
+static _Thread_local bool eng_in_locked_leg;
+
+static bool eng_test_fire(_Atomic(int) *knob)
+{
+    if (eng_in_locked_leg) return false;
+    int v = atomic_load_explicit(knob, memory_order_relaxed);
+    if (v == -2) return true;
+    if (v >= 0 &&
+        atomic_fetch_sub_explicit(knob, 1, memory_order_relaxed) == 0)
+        return true;
+    return false;
+}
+
+_Atomic(int) eng_test_lookup_busy_countdown = -1;
+#endif
+
+static bool eng_test_lookup_busy_fire(void)
+{
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    return eng_test_fire(&eng_test_lookup_busy_countdown);
+#else
+    return false;
+#endif
+}
+
 /* Bound on published-root reloads when a seal is observed. A seal
  * window does no I/O and is bounded by the deltas that arrived during
  * one unsealed fold pass (the mini) or one commit flush (the finalize
@@ -1210,8 +1283,9 @@ static stm_status concurrent_root(stm_btree_engine *eng, eng_node **out)
  * instructions" under an adversarial burst, so the spin yields the
  * CPU every ENG_SEAL_YIELD_EVERY attempts (the sealer may be
  * preempted on this very core) and surfaces STM_EBUSY only past the
- * cap. Callers treat that as a transient contention signal and retry
- * at their level (the fs-layer fallback shape), not as corruption. */
+ * cap: a transient contention signal, not corruption. The cap counts
+ * attempts, not the sealer's progress, so a caller that may block takes
+ * the blocking forms, which wait the sealer out under serial_mu. */
 #define ENG_SEAL_RETRY_MAX   65536u
 #define ENG_SEAL_YIELD_EVERY 1024u
 
@@ -1350,6 +1424,8 @@ stm_status stm_btree_engine_lookup_concurrent(stm_btree_engine *eng,
      * build checks the call (the pin check above). */
     (void)ebr;
     ENGINE_PIN_CHECK(eng, ebr);
+    if (eng_test_lookup_busy_fire())
+        return STM_EBUSY;                  /* CF-2d injection */
 
     /* 9.8-LF-2: enter via the atomically-published mvcc_root; restart
      * on a seal (9.8-BE-prepend — the replacement root is published
@@ -1858,6 +1934,9 @@ static void engine_try_mini_consolidate(stm_btree_engine *eng)
      * appends; a still-leaf top applies in memory). */
     detached = atomic_exchange_explicit(&root->chain_head, ENG_CHAIN_SEALED,
                                         memory_order_acq_rel);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (mini_seal_hook) mini_seal_hook(eng, mini_seal_hook_arg);
+#endif
     if (detached != snap &&
         shadow_consolidate(eng, &top, detached, snap, &ctx) != STM_OK) {
         /* Failure mid-suffix: restore the detached chain (no other
@@ -2077,19 +2156,19 @@ static stm_status engine_prepend_op(stm_btree_engine *eng, eng_delta_op op,
  * contract. Same countdown idiom as eng_test_oom_countdown (the
  * fetch_sub that returns 0 fires AND lands the value on -1 =
  * disabled, so skip-N-fire-once needs no explicit re-arm), plus the
- * -2 fire-always sentinel for the honest-EBUSY-at-the-bound leg. */
+ * -2 fire-always sentinel: every wait-free attempt busy, so only a
+ * blocking form's locked leg lands the op. */
+#ifdef STRATUM_BUILD_TESTING_HOOKS
 _Atomic(int) eng_test_busy_countdown = -1;
+#endif
 
 static bool eng_test_busy_fire(void)
 {
-    int v = atomic_load_explicit(&eng_test_busy_countdown,
-                                 memory_order_relaxed);
-    if (v == -2) return true;
-    if (v >= 0 &&
-        atomic_fetch_sub_explicit(&eng_test_busy_countdown, 1,
-                                  memory_order_relaxed) == 0)
-        return true;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    return eng_test_fire(&eng_test_busy_countdown);
+#else
     return false;
+#endif
 }
 
 stm_status stm_btree_engine_insert_concurrent(stm_btree_engine *eng,
@@ -4466,7 +4545,7 @@ static stm_status engine_scan_locked(stm_btree_engine *eng,
                                   stm_btree_engine_iter_cb cb, void *ctx)
 {
     if (!eng || !cb) return STM_EINVAL;
-    if (serial_wait_window(eng) != STM_OK) return STM_EBUSY;
+    serial_read_window(eng);
     eng_node *root = NULL;
     stm_status s = load_root_locked(eng, &root);
     if (s != STM_OK) return s;
@@ -4495,7 +4574,7 @@ static stm_status engine_scan_range_locked(stm_btree_engine *eng,
     if (!eng || !cb)            return STM_EINVAL;
     if (lo_key_len && !lo_key)  return STM_EINVAL;
     if (hi_key_len && !hi_key)  return STM_EINVAL;
-    if (serial_wait_window(eng) != STM_OK) return STM_EBUSY;
+    serial_read_window(eng);
 
     eng_node *root = NULL;
     stm_status s = load_root_locked(eng, &root);
@@ -4531,22 +4610,20 @@ stm_status stm_btree_engine_scan_range_salvage(stm_btree_engine *eng,
     if (lo_key_len && !lo_key)  return STM_EINVAL;
     if (hi_key_len && !hi_key)  return STM_EINVAL;
     pthread_mutex_lock(&eng->serial_mu);
-    stm_status s = serial_wait_window(eng) != STM_OK ? STM_EBUSY : STM_OK;
+    serial_read_window(eng);
     eng_node *root = NULL;
-    if (s == STM_OK) {
-        s = load_root_locked(eng, &root);
-        /* A root that does not read carries no chain: nothing of the tree
-         * is known. */
-        if (s != STM_OK && eng->has_durable_root)
-            s = on_bad(eng->root_paddr, s, ctx) != 0 ? s : STM_OK;
-        else if (s == STM_OK) {
-            const eng_salvage salv = { .on_bad = on_bad, .ctx = ctx };
-            bool restart = false;
-            s = scan_tree(eng, root, /*concurrent=*/false, /*bounded=*/true,
-                          lo_key, lo_key_len, hi_key, hi_key_len, cb, ctx,
-                          &salv, &restart);
-            if (s == STM_OK && restart) s = STM_EBUSY;
-        }
+    stm_status s = load_root_locked(eng, &root);
+    /* A root that does not read carries no chain: nothing of the tree is
+     * known. */
+    if (s != STM_OK && eng->has_durable_root)
+        s = on_bad(eng->root_paddr, s, ctx) != 0 ? s : STM_OK;
+    else if (s == STM_OK) {
+        const eng_salvage salv = { .on_bad = on_bad, .ctx = ctx };
+        bool restart = false;
+        s = scan_tree(eng, root, /*concurrent=*/false, /*bounded=*/true,
+                      lo_key, lo_key_len, hi_key, hi_key_len, cb, ctx,
+                      &salv, &restart);
+        if (s == STM_OK && restart) s = STM_EBUSY;
     }
     pthread_mutex_unlock(&eng->serial_mu);
     return s;
@@ -4675,6 +4752,173 @@ stm_status stm_btree_engine_scan_range_concurrent(stm_btree_engine *eng,
     return s;
 }
 
+/* ========================================================================= */
+/* The blocking forms (OPEN-BUGS (dz)).                                      */
+/* ========================================================================= */
+
+/*
+ * A wait-free op that keeps meeting seals gives up after ENG_SEAL_RETRY_MAX
+ * attempts. That bound counts attempts, not the sealer's progress, so a
+ * sealer preempted inside its seal window (no I/O there, but a scheduler
+ * quantum or more off the CPU under load) runs it out. A caller that may
+ * block runs the op again holding serial_mu, which the mini and the
+ * finalize hold across every seal, and every publish, they make: it waits
+ * for the sealer to finish and then cannot meet a seal. Linux pairs its
+ * optimistic readers the same way (read_seqbegin_or_lock; path walk drops
+ * from RCU-walk to REF-walk). An STM_EBUSY from the locked leg would mean
+ * a seal made outside serial_mu, so it is answered as corruption.
+ *
+ * Lock order: serial_mu, then the EBR pin. The caller holds no pin (it is
+ * the caller's own handle, entered and exited here), so no thread waits
+ * for serial_mu while pinned; a commit holding serial_mu that waits for
+ * pins to drain (the pool's reserve) cannot be waiting on this one.
+ */
+/* Returns the thread's previous in-leg state, for locked_leg_exit to put
+ * back: a leg's scan callback may run another engine's blocking form. */
+static bool locked_leg_enter(stm_btree_engine *eng)
+{
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (locked_leg_hook) locked_leg_hook(eng, locked_leg_hook_arg);
+#endif
+    pthread_mutex_lock(&eng->serial_mu);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    bool outer = eng_in_locked_leg;
+    eng_in_locked_leg = true;
+    return outer;
+#else
+    return false;
+#endif
+}
+
+static stm_status locked_leg_exit(stm_btree_engine *eng, bool outer,
+                                  stm_status s)
+{
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    eng_in_locked_leg = outer;
+#else
+    (void)outer;
+#endif
+    pthread_mutex_unlock(&eng->serial_mu);
+    return s == STM_EBUSY ? STM_ECORRUPT : s;
+}
+
+stm_status stm_btree_engine_lookup_or_lock(stm_btree_engine *eng,
+                                           stm_ebr_thread *ebr,
+                                           const void *key, size_t key_len,
+                                           bool *out_found,
+                                           void **out_value,
+                                           size_t *out_value_len)
+{
+    if (!eng || !ebr) return STM_EINVAL;
+    stm_ebr_enter(ebr);
+    stm_status s = stm_btree_engine_lookup_concurrent(eng, ebr, key, key_len,
+                                                      out_found, out_value,
+                                                      out_value_len);
+    stm_ebr_exit(ebr);
+    if (s != STM_EBUSY) return s;
+    bool outer = locked_leg_enter(eng);
+    stm_ebr_enter(ebr);
+    s = stm_btree_engine_lookup_concurrent(eng, ebr, key, key_len, out_found,
+                                           out_value, out_value_len);
+    stm_ebr_exit(ebr);
+    return locked_leg_exit(eng, outer, s);
+}
+
+stm_status stm_btree_engine_insert_or_lock(stm_btree_engine *eng,
+                                           stm_ebr_thread *ebr,
+                                           const void *key, size_t key_len,
+                                           const void *value,
+                                           size_t value_len)
+{
+    if (!eng || !ebr) return STM_EINVAL;
+    stm_ebr_enter(ebr);
+    stm_status s = stm_btree_engine_insert_concurrent(eng, ebr, key, key_len,
+                                                      value, value_len);
+    stm_ebr_exit(ebr);
+    if (s != STM_EBUSY) return s;
+    bool outer = locked_leg_enter(eng);
+    stm_ebr_enter(ebr);
+    s = stm_btree_engine_insert_concurrent(eng, ebr, key, key_len, value,
+                                           value_len);
+    stm_ebr_exit(ebr);
+    return locked_leg_exit(eng, outer, s);
+}
+
+stm_status stm_btree_engine_delete_or_lock(stm_btree_engine *eng,
+                                           stm_ebr_thread *ebr,
+                                           const void *key, size_t key_len)
+{
+    if (!eng || !ebr) return STM_EINVAL;
+    stm_ebr_enter(ebr);
+    stm_status s = stm_btree_engine_delete_concurrent(eng, ebr, key, key_len);
+    stm_ebr_exit(ebr);
+    if (s != STM_EBUSY) return s;
+    bool outer = locked_leg_enter(eng);
+    stm_ebr_enter(ebr);
+    s = stm_btree_engine_delete_concurrent(eng, ebr, key, key_len);
+    stm_ebr_exit(ebr);
+    return locked_leg_exit(eng, outer, s);
+}
+
+/* The outer filter remembers the last key the caller was given, so the
+ * locked leg goes on after it and the caller sees each key once, in order,
+ * as one wait-free scan's resumes already give it. */
+stm_status stm_btree_engine_scan_range_or_lock(stm_btree_engine *eng,
+                                               stm_ebr_thread *ebr,
+                                               const void *lo_key,
+                                               size_t lo_key_len,
+                                               const void *hi_key,
+                                               size_t hi_key_len,
+                                               stm_btree_engine_iter_cb cb,
+                                               void *ctx)
+{
+    if (!eng || !ebr || !cb) return STM_EINVAL;
+    scan_resume out = { .cb = cb, .ctx = ctx };
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    out.eng = eng;
+    out.ebr = ebr;
+#endif
+    stm_ebr_enter(ebr);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    out.pin_gen = stm_ebr_pin_gen(ebr);
+#endif
+    stm_status s = stm_btree_engine_scan_range_concurrent(
+        eng, ebr, lo_key, lo_key_len, hi_key, hi_key_len, scan_resume_cb, &out);
+    stm_ebr_exit(ebr);
+    if (out.oom || s != STM_EBUSY) {
+        free(out.last);
+        return out.oom ? STM_ENOMEM : s;
+    }
+    /* The bound gets its own copy: the filter's buffer can be reallocated
+     * by the locked leg's callbacks while the walk still reads the bound. */
+    uint8_t    *lo_buf = NULL;
+    const void *lo     = lo_key;
+    size_t      lo_len = lo_key_len;
+    if (out.have_last) {
+        lo_buf = malloc(out.last_len ? out.last_len : 1u);
+        if (!lo_buf) {
+            free(out.last);
+            return STM_ENOMEM;
+        }
+        if (out.last_len) memcpy(lo_buf, out.last, out.last_len);
+        lo     = lo_buf;
+        lo_len = out.last_len;
+    }
+    bool outer = locked_leg_enter(eng);
+    stm_ebr_enter(ebr);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    out.pin_gen = stm_ebr_pin_gen(ebr);
+#endif
+    s = stm_btree_engine_scan_range_concurrent(eng, ebr, lo, lo_len, hi_key,
+                                               hi_key_len, scan_resume_cb,
+                                               &out);
+    stm_ebr_exit(ebr);
+    if (out.oom) s = STM_ENOMEM;
+    free(lo_buf);
+    free(out.last);
+    return locked_leg_exit(eng, outer, s);
+}
+
 static int count_cb(const void *k, size_t kl, const void *v, size_t vl,
                      void *ctx)
 {
@@ -4687,7 +4931,7 @@ static stm_status engine_stats_get_locked(stm_btree_engine *eng,
                                        stm_btree_engine_stats *out)
 {
     if (!eng || !out) return STM_EINVAL;
-    if (serial_wait_window(eng) != STM_OK) return STM_EBUSY;
+    serial_read_window(eng);
 
     /* Snapshot the node-I/O counters BEFORE the walk below, so the
      * getter's own load_root/load_child/scan reads do not count into

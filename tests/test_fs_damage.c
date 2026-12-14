@@ -449,7 +449,7 @@ STM_TEST(fs_a_damaged_dataset_refuses_only_itself_read_only)
 
 /* A read of b's root that the device fails, armed as the mount opens the
  * pool: an I/O error marks b DAMAGED and the rest mounts; an answer that
- * is not damage (the walk's own fault) still refuses the pool. */
+ * is not damage still refuses the pool, with `refused`. */
 typedef struct { uint64_t off; stm_status answer; } dmg_fault;
 
 static void dmg_fault_hook(struct stm_bdev *d, int phase, void *arg)
@@ -459,7 +459,7 @@ static void dmg_fault_hook(struct stm_bdev *d, int phase, void *arg)
         stm_bdev_inject_read_range(d, f->off, f->off + 4096u, -1, f->answer);
 }
 
-static void dmg_read_fault(stm_status answer)
+static void dmg_read_fault(stm_status answer, stm_status refused)
 {
     dmg_pool_ids id;
     dmg_build(answer == STM_EIO ? "dmg_eio" : "dmg_busy", 0, &id);
@@ -477,7 +477,7 @@ static void dmg_read_fault(stm_status answer)
         STM_ASSERT(dmg_reads(fs, 1, id.fa, k_bytes_a, sizeof k_bytes_a));
         STM_ASSERT_OK(stm_fs_unmount(fs));
     } else {
-        STM_ASSERT_EQ(ms, answer);
+        STM_ASSERT_EQ(ms, refused);
         STM_ASSERT(fs == NULL);
         if (fs) (void)stm_fs_unmount(fs);
     }
@@ -487,12 +487,14 @@ static void dmg_read_fault(stm_status answer)
 
 STM_TEST(fs_a_read_the_device_fails_marks_the_dataset_damaged)
 {
-    dmg_read_fault(STM_EIO);
+    dmg_read_fault(STM_EIO, STM_OK);
 }
 
+/* A device that answers busy is not damage: the engine reads it as the
+ * device's try-again, and the mount refuses the pool with it. */
 STM_TEST(fs_a_walk_fault_that_is_not_damage_still_refuses_the_pool)
 {
-    dmg_read_fault(STM_EBUSY);
+    dmg_read_fault(STM_EBUSY, STM_EAGAIN);
 }
 
 static void dmg_rw_block(uint64_t paddr, uint8_t *buf, bool write)

@@ -80,7 +80,6 @@
 #include <stratum/types.h>
 
 #include <pthread.h>
-#include <sched.h>               /* sched_yield: CF-2c EBUSY retry */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -165,7 +164,7 @@ struct stm_dirent_index {
     stm_status           get_fail;          /* a read of (get_fail_dir, */
     uint64_t             get_fail_dir;      /*   get_fail_probe) answers it */
     uint64_t             get_fail_probe;
-    uint32_t             get_fail_left;     /* reads left to fail; 0: all */
+    stm_status           scan_fail;         /* the next directory scan's */
 #endif
 };
 
@@ -408,10 +407,7 @@ static stm_status di_engine_get(stm_dirent_index *idx,
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (idx->get_fail != STM_OK && dir == idx->get_fail_dir &&
         probe == idx->get_fail_probe) {
-        stm_status f = idx->get_fail;
-        if (idx->get_fail_left != 0u && --idx->get_fail_left == 0u)
-            idx->get_fail = STM_OK;
-        return f;
+        return idx->get_fail;
     }
 #endif
     stm_btree_engine *eng = NULL;
@@ -431,11 +427,8 @@ static stm_status di_engine_get(stm_dirent_index *idx,
     bool found = false;
     void *vbuf = NULL;
     size_t vlen = 0;
-    stm_ebr_enter(ebr);
-    stm_status ls = stm_btree_engine_lookup_concurrent(eng, ebr, key,
-                                                       DI_KEY_LEN,
-                                                       &found, &vbuf, &vlen);
-    stm_ebr_exit(ebr);
+    stm_status ls = stm_btree_engine_lookup_or_lock(eng, ebr, key, DI_KEY_LEN,
+                                                    &found, &vbuf, &vlen);
     if (ls != STM_OK) return ls;
     if (!found) return STM_OK;                  /* *out_found stays false */
 
@@ -466,23 +459,11 @@ static stm_status di_engine_put(stm_dirent_index *idx,
     if (ks != STM_OK) return ks;
     di_encode_value(r, val, &vlen);
 
-    /* 9.8-BE-fs-port (chunk 10): CAS-prepend via _concurrent insert;
-     * self-entered EBR pin; non-reentrant caller contract. CF-2d:
-     * bounded whole-op retry on transient STM_EBUSY (fresh pin per
-     * attempt; see in_engine_put's rationale in inode.c). */
+    /* A CAS-prepend that waits out a seal; see in_engine_put in
+     * inode.c. */
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) return STM_ENOMEM;
-    stm_status rc = STM_EBUSY;
-    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
-        stm_ebr_enter(ebr);
-        rc = stm_btree_engine_insert_concurrent(eng, ebr, key,
-                                                DI_KEY_LEN, val, vlen);
-        stm_ebr_exit(ebr);
-        if (rc != STM_EBUSY) break;
-        sched_yield();
-    }
-    return rc;
+    return stm_btree_engine_insert_or_lock(eng, ebr, key, DI_KEY_LEN, val, vlen);
 }
 
 /* engine_delete at exact (ds, dir, probe). Caller holds idx->lock.
@@ -497,23 +478,11 @@ static stm_status di_engine_del(stm_dirent_index *idx,
     stm_status ks = di_encode_key(dir, probe, key);
     if (ks != STM_OK) return ks;
 
-    /* 9.8-BE-fs-port (chunk 10): CAS-prepend a DELETE delta via
-     * _concurrent delete; self-entered EBR pin; non-reentrant caller
-     * contract. CF-2d: bounded whole-op retry on transient STM_EBUSY
-     * (fresh pin per attempt; see in_engine_put in inode.c). */
+    /* A DELETE delta that waits out a seal; see in_engine_put in
+     * inode.c. */
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) return STM_ENOMEM;
-    stm_status rc = STM_EBUSY;
-    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
-        stm_ebr_enter(ebr);
-        rc = stm_btree_engine_delete_concurrent(eng, ebr, key,
-                                                DI_KEY_LEN);
-        stm_ebr_exit(ebr);
-        if (rc != STM_EBUSY) break;
-        sched_yield();
-    }
-    return rc;
+    return stm_btree_engine_delete_or_lock(eng, ebr, key, DI_KEY_LEN);
 }
 
 /* ------------------------------------------------------------------ */
@@ -987,20 +956,6 @@ typedef struct {
                           * not be read: it may be dead */
 } di_unlink_plan;
 
-/* A plan's read of slot `probe`, retrying the engine's STM_EBUSY
- * back-pressure as the scans do. Caller holds idx->lock. */
-static stm_status di_plan_get(stm_dirent_index *idx, uint64_t ds, uint64_t dir,
-                              uint64_t probe, stm_dirent_record *r, bool *found)
-{
-    stm_status gs = STM_EBUSY;
-    for (uint32_t a = 0;
-         a < STM_BTREE_ENGINE_EBUSY_RETRY_MAX && gs == STM_EBUSY; a++) {
-        if (a) sched_yield();
-        gs = di_engine_get(idx, ds, dir, probe, r, found);
-    }
-    return gs;
-}
-
 /* A record that slot j guards has its chain start at or before j and is
  * at most STM_DIRENT_PROBE_MAX long, so it lies within j+1 ..
  * j+PROBE_MAX-1 and walking those slots decides j. Past an EMPTY nothing
@@ -1022,7 +977,7 @@ static void di_plan_unlink_locked(stm_dirent_index *idx, uint64_t ds,
     for (uint32_t k = 1; k < STM_DIRENT_PROBE_MAX; k++) {
         stm_dirent_record r;
         bool found = false;
-        stm_status gs = di_plan_get(idx, ds, dir, j + (uint64_t)k,
+        stm_status gs = di_engine_get(idx, ds, dir, j + (uint64_t)k,
                                     &r, &found);
         if (gs != STM_OK) {
             out->del = false;
@@ -1043,7 +998,7 @@ static void di_plan_unlink_locked(stm_dirent_index *idx, uint64_t ds,
     for (uint32_t k = 1; k < STM_DIRENT_PROBE_MAX; k++) {
         stm_dirent_record r;
         bool found = false;
-        stm_status gs = di_plan_get(idx, ds, dir, j - (uint64_t)k,
+        stm_status gs = di_engine_get(idx, ds, dir, j - (uint64_t)k,
                                     &r, &found);
         if (gs != STM_OK || !found || !record_is_tombstone(&r)) break;
         out->back++;
@@ -1321,6 +1276,14 @@ static stm_status di_scan_dir(const stm_dirent_index *idx, uint64_t dataset_id,
         must_unlock(lk);
         return STM_EINVAL;
     }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (m->scan_fail != STM_OK) {
+        stm_status f = m->scan_fail;
+        m->scan_fail = STM_OK;
+        must_unlock(lk);
+        return f;
+    }
+#endif
     stm_btree_engine *eng = NULL;
     stm_status es = di_get_engine_locked(m, dataset_id, &eng);
     if (es != STM_OK) {
@@ -1782,8 +1745,8 @@ static int di_drop_cb(const void *k, size_t klen,
     return 0;
 }
 
-/* Collect every record keyed under (ds, dir_ino, *) into `c` (reset per
- * attempt). Caller holds the index lock. On a failure `c` holds no
+/* Collect every record keyed under (ds, dir_ino, *) into `c`. Caller
+ * holds the index lock. On a failure `c` holds no
  * buffer. */
 static stm_status di_collect_locked(stm_btree_engine *eng, uint64_t dir_ino,
                                    di_drop_ctx *c)
@@ -1795,32 +1758,21 @@ static stm_status di_collect_locked(stm_btree_engine *eng, uint64_t dir_ino,
         return k1 != STM_OK ? k1 : k2;
     }
 
-    /* CF-2c: EBR-pinned concurrent scan for the phase-1 collect (no
-     * serial_mu — a whole-dir sweep is unbounded-length, exactly the
-     * walk that must not suppress the mini-consolidation under the
-     * pool; cf-2-design.md section 6a). A mid-walk seal surfaces
-     * STM_EBUSY; bounded whole-scan retry with a fresh EBR pin + a
-     * reset probe list per attempt (an EBUSY'd walk leaves a partial
-     * collect), honest STM_EBUSY at the bound. Phase 2's deletes go
-     * through the (already _concurrent) di_engine_del funnel. */
+    /* CF-2c: the phase-1 collect is wait-free first (a whole-dir sweep is unbounded-length, exactly the walk that must not suppress the mini-consolidation under the pool;
+     * cf-2-design.md section 6a), and waits out seals under serial_mu only
+     * past the wait-free budget (stm_btree_engine_scan_range_or_lock, which
+     * delivers each record once). Phase 2's deletes go through the
+     * di_engine_del funnel. */
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) {
         return STM_ENOMEM;
     }
-    stm_status ss = STM_EBUSY;
-    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
-        free(c->probes);
-        *c = (di_drop_ctx){ .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
-        stm_ebr_enter(ebr);
-        ss = stm_btree_engine_scan_range_concurrent(eng, ebr,
-                                                    lo, DI_KEY_LEN,
-                                                    hi, DI_KEY_LEN,
-                                                    di_drop_cb, c);
-        stm_ebr_exit(ebr);
-        if (ss != STM_EBUSY) break;
-        sched_yield();
-    }
+    free(c->probes);
+    *c = (di_drop_ctx){ .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
+    stm_status ss = stm_btree_engine_scan_range_or_lock(eng, ebr,
+                                                        lo, DI_KEY_LEN,
+                                                        hi, DI_KEY_LEN,
+                                                        di_drop_cb, c);
     if (ss != STM_OK || c->err != STM_OK) {
         free(c->probes);
         c->probes = NULL;
@@ -1993,6 +1945,15 @@ uint64_t stm_dirent_trims_abandoned_for_test(stm_dirent_index *idx)
     return n;
 }
 
+void stm_dirent_fail_next_scan_for_test(stm_dirent_index *idx,
+                                        stm_status fail)
+{
+    if (!idx) return;
+    must_lock(idx_lock(idx));
+    idx->scan_fail = fail;
+    must_unlock(idx_lock(idx));
+}
+
 void stm_dirent_fail_get_at_for_test(stm_dirent_index *idx, uint64_t dir,
                                      uint64_t probe, stm_status fail)
 {
@@ -2001,20 +1962,6 @@ void stm_dirent_fail_get_at_for_test(stm_dirent_index *idx, uint64_t dir,
     idx->get_fail       = fail;
     idx->get_fail_dir   = dir;
     idx->get_fail_probe = probe;
-    idx->get_fail_left  = 0u;
-    must_unlock(idx_lock(idx));
-}
-
-void stm_dirent_fail_get_at_times_for_test(stm_dirent_index *idx,
-                                           uint64_t dir, uint64_t probe,
-                                           stm_status fail, uint32_t times)
-{
-    if (!idx) return;
-    must_lock(idx_lock(idx));
-    idx->get_fail       = times ? fail : STM_OK;
-    idx->get_fail_dir   = dir;
-    idx->get_fail_probe = probe;
-    idx->get_fail_left  = times;
     must_unlock(idx_lock(idx));
 }
 

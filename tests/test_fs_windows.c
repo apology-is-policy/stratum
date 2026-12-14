@@ -199,11 +199,151 @@ STM_TEST(fs_churn_at_the_wall_beside_a_wait_free_reader) {
     churn_at_the_wall("churn_wall_reader", true);
 }
 
+/* OPEN-BUGS (dz) at the API: a stat beside an xattr writer whose mini-
+ * consolidation is held inside its seal window, as a sealer preempted there
+ * is. The inode, dirent and xattr indexes share a dataset's engine, and
+ * each index's writers hold only their own index lock, so the inode
+ * reader's fallback (under the inode index lock) meets the xattr writer's
+ * seal. Its wait-free read gives up on the seal; its locked leg (whose
+ * hook lets the mini go) waits for it and answers. Before the blocking
+ * forms the fallback made the same wait-free attempts and answered
+ * STM_EBUSY, which fs_churn_at_the_wall_beside_a_wait_free_reader's reader
+ * met under load. */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             sealed, legs;
+    bool            released;   /* the first mini parks until this */
+    bool            timed_out;  /* a wait gave up at its 10 s bound */
+} stat_park;
+
+static struct timespec stat_park_deadline(void)
+{
+    struct timespec at = { 0 };
+    (void)clock_gettime(CLOCK_REALTIME, &at);
+    at.tv_sec += 10;
+    return at;
+}
+
+static void stat_park_seal_hook(stm_btree_engine *eng, void *arg)
+{
+    (void)eng;
+    stat_park *p = arg;
+    pthread_mutex_lock(&p->mu);
+    p->sealed++;
+    pthread_cond_broadcast(&p->cv);
+    struct timespec at = stat_park_deadline();
+    while (!p->released) {
+        if (pthread_cond_timedwait(&p->cv, &p->mu, &at) == ETIMEDOUT) {
+            p->timed_out = true;
+            p->released = true;
+        }
+    }
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void stat_park_leg_hook(stm_btree_engine *eng, void *arg)
+{
+    (void)eng;
+    stat_park *p = arg;
+    pthread_mutex_lock(&p->mu);
+    p->legs++;
+    p->released = true;
+    pthread_cond_broadcast(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+}
+
+typedef struct {
+    stm_fs          *fs;
+    stm_xattr_index *xa;
+    uint64_t         ds, ino;
+    stat_park       *p;
+    stm_status       rc;
+} stat_park_writer;
+
+/* Fresh names through the xattr index (its lock only, each put claimed
+ * as admission would) until a mini parks. */
+static void *stat_park_writer_thread(void *arg)
+{
+    stat_park_writer *w = arg;
+    w->rc = STM_OK;
+    char nm[24];
+    for (int i = 0; i < 4096 && w->rc == STM_OK; i++) {
+        pthread_mutex_lock(&w->p->mu);
+        bool done = w->p->sealed > 0;
+        pthread_mutex_unlock(&w->p->mu);
+        if (done) break;
+        int l = snprintf(nm, sizeof nm, "user.pk%d", i);
+        bool replaced = false;
+        w->rc = stm_fs_claim_raw_for_test(w->fs, w->ds, 1u, 0u, NULL);
+        if (w->rc == STM_OK)
+            w->rc = stm_xattr_set(w->xa, w->ds, w->ino, (const uint8_t *)nm,
+                                  (uint8_t)l, (const uint8_t *)"v", 1, 0,
+                                  &replaced);
+    }
+    return NULL;
+}
+
+STM_TEST(fs_stat_waits_out_a_parked_seal) {
+    make_tmp("stat_parked_seal");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    uint64_t ds = 0, root = 0, a = 0, b = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "stpk", &ds));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, ds, 0755u, 0, 0, &root));
+    STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)"a", 1,
+                                     0100644u, 0, 0, &a));
+    STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)"b", 1,
+                                     0100640u, 0, 0, &b));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+
+    stat_park p = { .mu = PTHREAD_MUTEX_INITIALIZER,
+                    .cv = PTHREAD_COND_INITIALIZER };
+    stm_btree_engine_set_mini_seal_hook_for_test(stat_park_seal_hook, &p);
+    stm_btree_engine_set_locked_leg_hook_for_test(stat_park_leg_hook, &p);
+    stat_park_writer w = {
+        .fs = fs, .xa = stm_sync_xattr_index(stm_fs_sync(fs)), .ds = ds,
+        .ino = a, .p = &p };
+    pthread_t t;
+    STM_ASSERT_EQ(pthread_create(&t, NULL, stat_park_writer_thread, &w), 0);
+    pthread_mutex_lock(&p.mu);
+    struct timespec at = stat_park_deadline();
+    while (p.sealed == 0) {
+        if (pthread_cond_timedwait(&p.cv, &p.mu, &at) == ETIMEDOUT) break;
+    }
+    bool parked = p.sealed > 0;
+    pthread_mutex_unlock(&p.mu);
+    struct stm_inode_value v;
+    memset(&v, 0, sizeof v);
+    stm_status rc = stm_fs_stat(fs, ds, b, &v);
+    pthread_mutex_lock(&p.mu);
+    p.released = true;          /* a stat that never reached a locked leg */
+    pthread_cond_broadcast(&p.cv);
+    pthread_mutex_unlock(&p.mu);
+    pthread_join(t, NULL);
+    stm_btree_engine_set_mini_seal_hook_for_test(NULL, NULL);
+    stm_btree_engine_set_locked_leg_hook_for_test(NULL, NULL);
+    printf("  stat beside a parked seal: rc=%d seals=%d locked legs=%d\n",
+           (int)rc, p.sealed, p.legs);
+
+    STM_ASSERT_TRUE(parked);
+    STM_ASSERT_OK(rc);
+    STM_ASSERT_EQ(stm_load_le32(v.si_mode) & 07777u, 0640u);
+    STM_ASSERT_TRUE(p.legs >= 1);
+    STM_ASSERT_FALSE(p.timed_out);
+    STM_ASSERT_OK(w.rc);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
 /* rename over an existing directory may replace it only when it is empty.
- * A commit window that outlasts the serial engine ops' wait (cut short
- * here) makes the destination's entry count fail with STM_EBUSY; rename
- * must refuse with that error rather than read the failure as "empty" and
- * replace the directory and its entries. */
+ * When the destination's emptiness check fails, rename must refuse with
+ * that error rather than read the failure as "empty" and replace the
+ * directory and its entries. */
 STM_TEST(fs_rename_refuses_when_the_dst_count_fails) {
     make_tmp("rename_count_fails");
     stm_fs_format_opts fopts = default_format_opts();
@@ -222,25 +362,20 @@ STM_TEST(fs_rename_refuses_when_the_dst_count_fails) {
                                      0100644u, 0, 0, &kid));
     STM_ASSERT_OK(stm_fs_commit(fs));
 
-    /* Control: outside the window the count succeeds and rename says
-     * the destination is not empty. */
+    /* Control: the check succeeds and rename says the destination is not
+     * empty. */
     STM_ASSERT_EQ(stm_fs_rename(fs, ds, root, (const uint8_t *)"src", 3,
                                 root, (const uint8_t *)"dst", 3, 0),
                   STM_ENOTEMPTY);
-
-    stm_sync *sync = stm_fs_sync(fs);
-    stm_dataset_index *di = stm_sync_dataset_index(sync);
-    STM_ASSERT_OK(stm_dataset_index_commit_engines_flush(
-        di, stm_sync_current_gen(sync)));
-    stm_btree_engine_set_window_wait_for_test(1000000u);
-    size_t n = 0;
-    STM_ASSERT_EQ(stm_dirent_count_for_dir(stm_sync_dirent_index(sync), ds,
-                                           dst, &n), STM_EBUSY);
+    stm_dirent_fail_next_scan_for_test(stm_sync_dirent_index(stm_fs_sync(fs)),
+                                       STM_EIO);
     STM_ASSERT_EQ(stm_fs_rename(fs, ds, root, (const uint8_t *)"src", 3,
                                 root, (const uint8_t *)"dst", 3, 0),
-                  STM_EBUSY);
-    stm_btree_engine_set_window_wait_for_test(0);
-    (void)stm_dataset_index_commit_engines_abort(di);
+                  STM_EIO);
+    /* The rename spent the one-shot failure on its check. */
+    STM_ASSERT_EQ(stm_fs_rename(fs, ds, root, (const uint8_t *)"src", 3,
+                                root, (const uint8_t *)"dst", 3, 0),
+                  STM_ENOTEMPTY);
 
     uint64_t got = 0, k = 0;
     STM_ASSERT_OK(stm_fs_lookup(fs, ds, root, (const uint8_t *)"dst", 3, &got));
@@ -255,41 +390,21 @@ STM_TEST(fs_rename_refuses_when_the_dst_count_fails) {
 }
 
 /* Beside an open commit window (CF-4 C runs its reclaim commits under
- * fs->global SH, beside an SH rename) rename waits for the window to close
- * and answers from the tree the close left: the destination still holds
- * its entry, so STM_ENOTEMPTY, not the window's STM_EBUSY. The bound is
- * set long, so an abort that wakes nobody fails on time. */
-static uint64_t fs_mono_ns(void)
-{
-    struct timespec ts = { 0 };
-    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
+ * fs->global SH, beside an SH rename) rename's emptiness check reads on
+ * through the window and answers from the tree: STM_ENOTEMPTY, with no
+ * wait. The window-read hook shows the check met the open window; the wait
+ * bound is set long, so a check that waited would hold rename for 60 s and
+ * then fail it. */
+static _Thread_local bool fs_window_hooks_count;
 
-typedef struct {
-    stm_fs    *fs;
-    uint64_t   ds, root;
-    stm_status rc;
-    uint64_t   done_ns;
-} rename_in_window;
-
-static void *rename_in_window_thread(void *arg)
-{
-    rename_in_window *r = arg;
-    r->rc = stm_fs_rename(r->fs, r->ds, r->root, (const uint8_t *)"src", 3,
-                          r->root, (const uint8_t *)"dst", 3, 0);
-    r->done_ns = fs_mono_ns();
-    return NULL;
-}
-
-static void fs_window_wait_hook(stm_btree_engine *eng, void *arg)
+static void fs_window_hook(stm_btree_engine *eng, void *arg)
 {
     (void)eng;
-    atomic_fetch_add((atomic_int *)arg, 1);
+    if (fs_window_hooks_count) atomic_fetch_add((atomic_int *)arg, 1);
 }
 
-STM_TEST(fs_rename_waits_out_a_commit_window) {
-    make_tmp("rename_window_wait");
+STM_TEST(fs_rename_reads_through_a_commit_window) {
+    make_tmp("rename_window_read");
     stm_fs_format_opts fopts = default_format_opts();
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
     stm_fs_mount_opts mopts = rw_mount_opts();
@@ -311,26 +426,24 @@ STM_TEST(fs_rename_waits_out_a_commit_window) {
     STM_ASSERT_OK(stm_dataset_index_commit_engines_flush(
         di, stm_sync_current_gen(sync)));
 
-    atomic_int waits;
+    atomic_int waits, reads;
     atomic_init(&waits, 0);
-    stm_btree_engine_set_window_wait_hook_for_test(fs_window_wait_hook,
-                                                   &waits);
+    atomic_init(&reads, 0);
+    stm_btree_engine_set_window_wait_hook_for_test(fs_window_hook, &waits);
+    stm_btree_engine_set_window_read_hook_for_test(fs_window_hook, &reads);
     stm_btree_engine_set_window_wait_for_test(60ull * 1000000000ull);
-    rename_in_window r = { .fs = fs, .ds = ds, .root = root };
-    pthread_t t;
-    STM_ASSERT_EQ(pthread_create(&t, NULL, rename_in_window_thread, &r), 0);
-    for (int i = 0; i < 5000 && atomic_load(&waits) == 0; i++) usleep(1000);
-    bool parked = atomic_load(&waits) != 0;
-    uint64_t closed_ns = fs_mono_ns();
-    STM_ASSERT_OK(stm_dataset_index_commit_engines_abort(di));
-    pthread_join(t, NULL);
+    fs_window_hooks_count = true;
+    stm_status rc = stm_fs_rename(fs, ds, root, (const uint8_t *)"src", 3,
+                                  root, (const uint8_t *)"dst", 3, 0);
+    fs_window_hooks_count = false;
     stm_btree_engine_set_window_wait_hook_for_test(NULL, NULL);
+    stm_btree_engine_set_window_read_hook_for_test(NULL, NULL);
     stm_btree_engine_set_window_wait_for_test(0);
+    STM_ASSERT_OK(stm_dataset_index_commit_engines_abort(di));
 
-    STM_ASSERT_TRUE(parked);
-    STM_ASSERT_EQ(r.rc, STM_ENOTEMPTY);
-    STM_ASSERT_TRUE(r.done_ns >= closed_ns);
-    STM_ASSERT_TRUE(r.done_ns - closed_ns < 10ull * 1000000000ull);
+    STM_ASSERT_EQ(rc, STM_ENOTEMPTY);
+    STM_ASSERT_EQ(atomic_load(&waits), 0);
+    STM_ASSERT_TRUE(atomic_load(&reads) > 0);
     uint64_t got = 0, k = 0;
     STM_ASSERT_OK(stm_fs_lookup(fs, ds, root, (const uint8_t *)"dst", 3, &got));
     STM_ASSERT_EQ(got, dst);
@@ -343,11 +456,11 @@ STM_TEST(fs_rename_waits_out_a_commit_window) {
     unlink(g_key_path);
 }
 
-/* The window wait against real closers: stm_sync_commit runs with no
+/* The serial reads against real windows: stm_sync_commit runs with no
  * fs->global (CF-4 C commits under SH) beside an SH creator and two serial
- * dirent counts. At the production bound every window a count meets is
- * waited out; at 1 us the same run refuses, so the counts did meet open
- * windows. */
+ * dirent counts. Every count answers, none waits, and the window-read hook
+ * shows the counts met open windows. The wait bound does not touch a
+ * read: at 1 us the same run answers the same. */
 typedef struct {
     stm_fs      *fs;
     uint64_t     dir;
@@ -359,6 +472,7 @@ static void *real_window_counter(void *arg)
 {
     real_window_ctx *c = arg;
     stm_dirent_index *di = stm_sync_dirent_index(stm_fs_sync(c->fs));
+    fs_window_hooks_count = true;
     while (!atomic_load(&c->stop)) {
         size_t n = 0;
         stm_status s = stm_dirent_count_for_dir(di, 1, c->dir, &n);
@@ -368,7 +482,7 @@ static void *real_window_counter(void *arg)
          * lock and hold the creator off: with a yield between counts the
          * test took 89 s under Linux asan and 196 s under tsan. A 50 us
          * pause lets the creator in (~1 s) while the counts still meet the
-         * commits' windows (29-177 waits per run across the CI builds). */
+         * commits' windows. */
         usleep(50);
     }
     return NULL;
@@ -395,10 +509,10 @@ static void *real_window_committer(void *arg)
 }
 
 static void real_windows_run(uint64_t bound_ns, const char *tag,
-                             int *out_waits, unsigned *out_ebusy,
-                             unsigned *out_other)
+                             int *out_waits, int *out_reads,
+                             unsigned *out_ebusy, unsigned *out_other)
 {
-    *out_waits = 0;
+    *out_waits = *out_reads = 0;
     *out_ebusy = *out_other = 0;
     make_tmp(tag);
     stm_fs_format_opts fopts = default_format_opts();
@@ -413,10 +527,11 @@ static void real_windows_run(uint64_t bound_ns, const char *tag,
     atomic_init(&c.stop, false);
     atomic_init(&c.ebusy, 0);
     atomic_init(&c.other, 0);
-    atomic_int waits;
+    atomic_int waits, reads;
     atomic_init(&waits, 0);
-    stm_btree_engine_set_window_wait_hook_for_test(fs_window_wait_hook,
-                                                   &waits);
+    atomic_init(&reads, 0);
+    stm_btree_engine_set_window_wait_hook_for_test(fs_window_hook, &waits);
+    stm_btree_engine_set_window_read_hook_for_test(fs_window_hook, &reads);
     stm_btree_engine_set_window_wait_for_test(bound_ns);
     pthread_t r1, r2, w, k;
     STM_ASSERT_EQ(pthread_create(&r1, NULL, real_window_counter, &c), 0);
@@ -429,8 +544,10 @@ static void real_windows_run(uint64_t bound_ns, const char *tag,
     pthread_join(r1, NULL);
     pthread_join(r2, NULL);
     stm_btree_engine_set_window_wait_hook_for_test(NULL, NULL);
+    stm_btree_engine_set_window_read_hook_for_test(NULL, NULL);
     stm_btree_engine_set_window_wait_for_test(0);
     *out_waits = atomic_load(&waits);
+    *out_reads = atomic_load(&reads);
     *out_ebusy = atomic_load(&c.ebusy);
     *out_other = atomic_load(&c.other);
     STM_ASSERT_OK(stm_fs_unmount(fs));
@@ -438,20 +555,23 @@ static void real_windows_run(uint64_t bound_ns, const char *tag,
     unlink(g_key_path);
 }
 
-STM_TEST(fs_serial_counts_wait_out_real_commit_windows) {
-    int waits = 0;
-    unsigned ebusy = 0, other = 0;
-    real_windows_run(0, "real_windows", &waits, &ebusy, &other);
-    printf("  production bound: waits=%d ebusy=%u other=%u\n", waits, ebusy,
-           other);
-    STM_ASSERT_TRUE(waits > 0);
-    STM_ASSERT_EQ(ebusy, 0u);
-    STM_ASSERT_EQ(other, 0u);
-    real_windows_run(1000, "real_windows_1us", &waits, &ebusy, &other);
-    printf("  1 us bound: waits=%d ebusy=%u other=%u\n", waits, ebusy, other);
-    STM_ASSERT_TRUE(waits > 0);
-    STM_ASSERT_TRUE(ebusy > 0);
-    STM_ASSERT_EQ(other, 0u);
+STM_TEST(fs_serial_counts_read_through_real_commit_windows) {
+    static const struct { uint64_t bound_ns; const char *tag, *what; } leg[] = {
+        { 0,    "real_windows",     "production bound" },
+        { 1000, "real_windows_1us", "1 us bound" },
+    };
+    for (size_t i = 0; i < sizeof leg / sizeof leg[0]; i++) {
+        int waits = 0, reads = 0;
+        unsigned ebusy = 0, other = 0;
+        real_windows_run(leg[i].bound_ns, leg[i].tag, &waits, &reads, &ebusy,
+                         &other);
+        printf("  %s: reads in a window=%d waits=%d ebusy=%u other=%u\n",
+               leg[i].what, reads, waits, ebusy, other);
+        STM_ASSERT_TRUE(reads > 0);
+        STM_ASSERT_EQ(waits, 0);
+        STM_ASSERT_EQ(ebusy, 0u);
+        STM_ASSERT_EQ(other, 0u);
+    }
 }
 
 STM_TEST_MAIN("fs_windows")

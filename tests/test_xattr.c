@@ -52,6 +52,7 @@
 
 /* CF-2d: the injected-seal knob (eng_test_busy_countdown). */
 #include "../src/btree_engine/engine_internal.h"
+#include <stratum/btree_engine_testing.h>
 
 #define XA_DEVICE_BYTES        (UINT64_C(64) * 1024u * 1024u)
 #define XA_BOOTSTRAP_BYTES     (UINT64_C(8)  * 1024u * 1024u)
@@ -757,13 +758,35 @@ STM_TEST(xattr_r80_p0_1_install_failure_no_zombie_record) {
  * is structurally identical to the dirent layer's tested path; the
  * symmetry argument carries the soundness through. */
 
-/* ── CF-2d: injected-seal retry (the deterministic EBUSY legs) ─────── */
+/* ── CF-2d: the injected seal (the deterministic EBUSY legs) ───────── */
 
-/* The CF-2c drop_for_ino phase-1 collect absorbs an injected MID-WALK
- * EBUSY with the probe list partially filled (arm N=1 — fire on the
- * second emitted record); the scan-site retry resets + re-walks and
- * the drop completes exactly (the dirent drop test's twin). */
-STM_TEST(xattr_cf2d_drop_scan_retries_mid_emit_reset) {
+/* Locked legs the blocking forms have started since leg_count_arm(). */
+static atomic_int g_legs;
+
+static void leg_count_hook(stm_btree_engine *eng, void *arg)
+{
+    (void)eng; (void)arg;
+    atomic_fetch_add(&g_legs, 1);
+}
+
+static void leg_count_arm(void)
+{
+    atomic_store(&g_legs, 0);
+    stm_btree_engine_set_locked_leg_hook_for_test(leg_count_hook, NULL);
+}
+
+static int leg_count_disarm(void)
+{
+    stm_btree_engine_set_locked_leg_hook_for_test(NULL, NULL);
+    return atomic_load(&g_legs);
+}
+
+/* The CF-2c drop_for_ino phase-1 collect meets an injected seal MID-WALK
+ * with the probe list partially filled (arm N=1 — fire on the second
+ * emitted record); the blocking scan's locked leg resumes after the last
+ * key it delivered and the drop completes exactly (the dirent drop test's
+ * twin). */
+STM_TEST(xattr_cf2d_drop_scan_resumes_after_a_mid_emit_seal) {
     stm_xattr_index *idx = xa_test_idx();
 
     STM_ASSERT_OK(stm_xattr_set(idx, 1, 1, (const uint8_t *)"user.a", 6,
@@ -773,11 +796,13 @@ STM_TEST(xattr_cf2d_drop_scan_retries_mid_emit_reset) {
     STM_ASSERT_OK(stm_xattr_set(idx, 1, 1, (const uint8_t *)"user.c", 6,
                                    (const uint8_t *)"x", 1, 0, NULL));
 
+    leg_count_arm();
     atomic_store(&eng_test_busy_countdown, 1);
     size_t dropped = 0;
     STM_ASSERT_OK(stm_xattr_drop_for_ino(idx, 1, 1, &dropped));
     STM_ASSERT_EQ((long long)atomic_load(&eng_test_busy_countdown),
                   (long long)-1);
+    STM_ASSERT_EQ(leg_count_disarm(), 1);
     STM_ASSERT_EQ(dropped, (size_t)3);
 
     size_t total = 0;
@@ -787,16 +812,19 @@ STM_TEST(xattr_cf2d_drop_scan_retries_mid_emit_reset) {
     xa_test_idx_close(idx);
 }
 
-/* The xattr INSERT funnel's bounded retry: arm N=0 so xa_engine_put's
- * first insert_concurrent EBUSYs; the set still lands + reads back. */
-STM_TEST(xattr_cf2d_put_funnel_retries_injected_ebusy) {
+/* The xattr INSERT funnel: arm N=0 so xa_engine_put's first
+ * insert_concurrent meets the injected seal; the locked leg lands the
+ * set and it reads back. */
+STM_TEST(xattr_cf2d_put_funnel_lands_an_injected_seal) {
     stm_xattr_index *idx = xa_test_idx();
 
+    leg_count_arm();
     atomic_store(&eng_test_busy_countdown, 0);
     STM_ASSERT_OK(stm_xattr_set(idx, 1, 1, (const uint8_t *)"user.q", 6,
                                    (const uint8_t *)"vv", 2, 0, NULL));
     STM_ASSERT_EQ((long long)atomic_load(&eng_test_busy_countdown),
                   (long long)-1);
+    STM_ASSERT_EQ(leg_count_disarm(), 1);
 
     uint8_t  buf[8] = { 0 };
     uint32_t sz = 0;
@@ -965,12 +993,18 @@ STM_TEST(xattr_an_unreadable_slot_ahead_leaves_a_tombstone) {
     xa_test_idx_close(idx);
 }
 
-STM_TEST(xattr_a_busy_slot_ahead_is_read_again) {
+/* As dirent_a_busy_slot_ahead_is_waited_out. */
+STM_TEST(xattr_a_busy_slot_ahead_is_waited_out) {
     stm_xattr_index *idx = xa_test_idx();
     stm_xattr_force_hash_for_test(idx, true, BWX_H);
     bwx_set(idx, 100, "user.a");
-    stm_xattr_fail_get_at_times_for_test(idx, 100, BWX_H + 1u, STM_EBUSY, 3u);
-    STM_ASSERT_OK(bwx_remove(idx, 100, "user.a"));
+    leg_count_arm();
+    atomic_store(&eng_test_lookup_busy_countdown, -2);
+    stm_status rs = bwx_remove(idx, 100, "user.a");
+    atomic_store(&eng_test_lookup_busy_countdown, -1);
+    int legs = leg_count_disarm();
+    STM_ASSERT_OK(rs);
+    STM_ASSERT_TRUE(legs >= 1);
     STM_ASSERT_EQ(bwx_slot(idx, 100, BWX_H), STM_XATTR_SLOT_EMPTY);
     STM_ASSERT_EQ(bwx_records(idx, 100), (size_t)0);
     STM_ASSERT_EQ(stm_xattr_trims_abandoned_for_test(idx), (uint64_t)0);

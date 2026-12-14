@@ -117,14 +117,15 @@ void stm_dirent_fail_next_unlink_for_test(stm_dirent_index *idx,
  * unreadable slot kept. */
 uint64_t stm_dirent_trims_abandoned_for_test(stm_dirent_index *idx);
 
+/* The next directory scan (a count or an emptiness check) answers `fail`
+ * without reading; STM_OK disarms. One-shot. */
+void stm_dirent_fail_next_scan_for_test(stm_dirent_index *idx,
+                                        stm_status fail);
+
 /* Every read of the record at (dir, probe) answers `fail` until a call
  * with STM_OK; every other key reads as usual. */
 void stm_dirent_fail_get_at_for_test(stm_dirent_index *idx, uint64_t dir,
                                      uint64_t probe, stm_status fail);
-/* The same for the next `times` reads of that record only. */
-void stm_dirent_fail_get_at_times_for_test(stm_dirent_index *idx,
-                                           uint64_t dir, uint64_t probe,
-                                           stm_status fail, uint32_t times);
 
 /* What one probe slot holds. */
 typedef enum {

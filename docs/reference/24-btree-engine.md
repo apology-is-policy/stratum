@@ -575,7 +575,11 @@ commit flush (the finalize migration; non-empty beside CF-4 C's SH
 commits);
 `ENG_SEAL_RETRY_MAX` surfaces `STM_EBUSY` past the budget — a
 retriable back-pressure signal callers handle at their level, never
-corruption. `ENG_CHILD_TOMBSTONE` (xchg'd into every husk child
+corruption. The budget counts attempts, not the sealer's progress: a
+sealer preempted inside its window (a scheduler quantum or more under
+load) outlasts 65536 fast attempts, so a caller that may block uses the
+blocking forms (§"The blocking forms"), which wait the sealer out under
+`serial_mu` (OPEN-BUGS (dz)). `ENG_CHILD_TOMBSTONE` (xchg'd into every husk child
 slot post-publish by the mini) closes the late-link leak: a pinned
 cold descent that CAS-links a freshly-loaded child into a husk slot
 either lands before the sweep (the xchg returns it; the clone adopts
@@ -876,22 +880,24 @@ the durable uberblock): the fs wedges, and
 `stm_dataset_index_commit_engines_finalize` still finalizes every other
 dataset's engine and returns the first failure.
 
-During the pending-commit window the six serial ops (`insert` /
-`lookup` / `delete` / `scan` / `scan_range` / `stats_get`) wait for it
-to close on the engine's `window_cv`, which `commit_finalize` and
+During the pending-commit window the two serial writes (`insert` /
+`delete`) wait for it to close on the engine's `window_cv`, which `commit_finalize` and
 `commit_abort` broadcast under `serial_mu`, and return `STM_EBUSY` when
 it is still open after `STM_BTREE_ENGINE_WINDOW_WAIT_MS` (5 s, on the
 monotonic clock). A window whose finalize failed is refused at once,
 since nothing may ever close it: the failed finalize marks it
 (`eng_pending.finalize_failed`, cleared with the window) and still
-broadcasts, so a waiter already parked leaves too. `commit`,
-`commit_flush`, `get_root`, `verify` and
-`walk_paddrs` return `STM_EBUSY` at once; the `_concurrent` ops go on
-through the window. The wait exists because a commit runs under
-`fs->global` SH as well as EX: CF-4 C's reclaim pair commits beside SH
-callers, whose serial `scan_range` calls (the dirent count and readdir,
-the inode count, the xattr list, the extent walks) would otherwise
-refuse, and the 9P servers hand `STM_EBUSY` to the client. It cannot
+broadcasts, so a waiter already parked leaves too. The serial reads
+(`lookup` / `scan` / `scan_range` / `scan_range_salvage` / `stats_get`)
+go on through the window, as the `_concurrent` ops and the blocking
+forms do: a flush changes only the paddr, gen, csum, dirty and spill
+bookkeeping of the nodes a reader walks (the clone arm only a private
+shadow), and both ends of the window run under `serial_mu` (LF-2's
+argument, §"9.8-LF-2"). `commit`, `commit_flush`, `get_root`, `verify` and
+`walk_paddrs` return `STM_EBUSY` at once. The wait exists because a
+commit runs under `fs->global` SH as well as EX: CF-4 C's reclaim pair
+commits beside SH callers, whose serial writes would otherwise refuse,
+and the 9P servers hand `STM_EBUSY` to the client. It cannot
 deadlock: the waiter gives up `serial_mu`, and between flush and
 finalize `stm_sync_commit` takes only the dataset, snapshot, CAS and
 repair-log index locks, the allocator's and the devices', none of which
@@ -905,19 +911,23 @@ them (it holds the pool's read lock itself, taken before the flush),
 and that lookup walks wait-free (`stm_extent_lookup_by_paddr`, each
 engine read inside its EBR pin), so the scrub no longer meets a window
 at all. The header states this as the caller's obligation. Tests: the four
-`engine_serial_*_waits_for_a_*` legs (scan and lookup, clone and legacy
-arm, finalize and abort; the bound set to 60 s, so a close that wakes
-nobody fails on time),
-`engine_serial_ops_refuse_a_window_that_outlasts_the_wait` (all six,
-each only after the bound),
-`engine_serial_ops_refuse_a_failed_finalize_window_at_once` (a parked
-waiter and a fresh op leave at once; a retried finalize closes the
-window and the next window is waited out again),
+`engine_serial_{scan,lookup}_reads_through_a_*` legs (clone and legacy
+arm, finalize and abort: the read answers with no wait while a serial
+insert beside it parks until the close; the bound set to 60 s, so a
+close that wakes nobody fails on time),
+`engine_serial_writes_refuse_a_window_that_outlasts_the_wait` (the
+writes only after the bound, the reads at once with no wait),
+`engine_serial_writes_refuse_a_failed_finalize_window_at_once` (a parked
+writer and a fresh one leave at once; a read answers; a retried
+finalize closes the window),
 `engine_one_shot_commit_aborts_a_failed_finalize`,
-`dataset_finalize_goes_on_past_a_failed_engine` and
-`fs_rename_waits_out_a_commit_window`
-(rename answers `STM_ENOTEMPTY` after the abort lands from another
-thread).
+`dataset_finalize_goes_on_past_a_failed_engine`,
+`fs_rename_reads_through_a_commit_window` (rename answers
+`STM_ENOTEMPTY` with no wait; a window-read hook shows its check met the
+open window) and `fs_serial_counts_read_through_real_commit_windows`
+(two dirent counters beside real commits: tens of thousands of reads in
+a window, no wait, no `STM_EBUSY`, at the production bound and at
+1 us).
 `destroy` of an engine with an un-finalized flush implicitly aborts —
 the flushed-but-unrooted paddrs are reclaimed, never leaked on disk.
 
@@ -1052,14 +1062,17 @@ children whose key-ranges overlap `[lo, hi]` — `child(lo) ..
 child(hi)` inclusive — so the cost is O(matched entries + height),
 not O(tree). It is a pure read (no commit, no `btree.tla`
 implication). The serial form holds `serial_mu` for the entire walk —
-which excludes sealers (it cannot EBUSY, the forward-progress property
-the fs-layer SH-fallbacks rely on) but also suppresses the trylock
-mini-consolidation for the walk's duration. As of CF-2c its remaining
-production caller is the listxattr SH-fallback (fs.c, R172 P1-1);
-every other scan — the LF-3b read listings AND the four write-path
-scan families (inode seed / find_freed, extent collect/overlap, dirent
-drop_for_dir, xattr drop_for_ino) — goes through
-`stm_btree_engine_scan_range_concurrent`.
+which excludes sealers (it cannot EBUSY) but also suppresses the
+trylock mini-consolidation for the walk's duration. Its production
+callers are the module-locked listings and counts (the dirent count and
+emptiness check, `child_dirs`, the readdir and listxattr SH-fallbacks,
+the inode count, the extent damage walk) and the dataset index's
+throwaway engines. The LF-3b read listings go through
+`stm_btree_engine_scan_range_concurrent`; the write-path scans of the
+inode, dirent and xattr indexes (find_freed, the dataset-state scan,
+drop_for_dir, drop_for_ino) through `stm_btree_engine_scan_range_or_lock`
+(§"The blocking forms"); the extent index's through the concurrent form
+with a bounded retry.
 
 `stm_btree_engine_scan_range_concurrent` (EBR-pinned, no `serial_mu`)
 walks the merged chain + buffer + base view. Its STM_EBUSY contract
@@ -1067,15 +1080,60 @@ walks the merged chain + buffer + base view. Its STM_EBUSY contract
 sends the walk again from the fresh root, resuming after the last key
 it delivered, so no key is delivered twice (up to `ENG_SEAL_RETRY_MAX`
 attempts); STM_EBUSY surfaces only past that bound or from the CF-2d
-injection. Callers either
-propagate into an SH-fallback (the R175-F2 read legs) or wrap the
-whole scan in a bounded retry that resets the callback ctx and
-re-enters a fresh EBR pin per attempt
-(`STM_BTREE_ENGINE_EBUSY_RETRY_MAX` = 64, `sched_yield` between
-attempts, honest STM_EBUSY at the bound — the CF-2c write-path legs).
-The write funnels (`in/di/xa/ex_engine_put/del`) carry the same
-bounded retry around `insert_concurrent`/`delete_concurrent` (CF-2d).
-Caller retry loops are tested deterministically against
+injection. Callers propagate it into an SH-fallback (the R175-F2 read
+legs), use the blocking form (the inode, dirent and xattr funnels and
+scans), or, where only their own pin keeps the engine alive (the extent
+index, sync's read and scrub paths), wrap the whole op in a bounded
+retry that resets the callback ctx and re-enters a fresh EBR pin per
+attempt (`STM_BTREE_ENGINE_EBUSY_RETRY_MAX` = 64, `sched_yield` between
+attempts, STM_EBUSY at the bound; OPEN-BUGS (dz), its second part, will
+replace it with a pinned wait).
+
+### The blocking forms
+
+`stm_btree_engine_{lookup,insert,delete,scan_range}_or_lock(eng, ebr,
+...)` are for a caller that may wait. The caller holds no EBR pin; `ebr`
+is its own handle, which the form enters and exits. Each runs the
+wait-free op first; when that answers `STM_EBUSY` it runs the op once
+more holding `serial_mu`. Both sealers (`engine_try_mini_consolidate`
+and `commit_finalize_clone`) hold `serial_mu` and `commit_mu` across the
+seal and the publish, and `publish_seq` moves only in the finalize, so
+the locked leg waits for the sealer to finish and then cannot meet a
+seal: none of the forms returns `STM_EBUSY`, and an `STM_EBUSY` under
+`serial_mu` is answered `STM_ECORRUPT`. Inside the engine `STM_EBUSY`
+means only a seal: a device read that answers busy is `STM_EAGAIN`
+(`eng_dev_read`), its try-again, which is not damage either, so a mount
+refuses the pool rather than marking the dataset damaged. This is Linux's pairing of an
+optimistic reader with a locked pass (`read_seqbegin_or_lock`; path
+walk's RCU-walk falling back to REF-walk). Lock order: `serial_mu`, then
+the pin. Nothing may block on `serial_mu` while pinned: a commit holding
+`serial_mu` waits for pins to drain (the pool's reserve, bounded at
+50 ms), so a pinned waiter would cost it that bound. `scan_range_or_lock` wraps the caller's callback in a filter
+that remembers the last key delivered, and its locked leg starts there,
+so the caller sees each key once, in order. `cb` may run under
+`serial_mu` and must not call this engine's serial or blocking ops; the
+same holds for the callbacks of the serial `scan` and `scan_range`,
+which run under `serial_mu`, where a locked leg would wait on the
+caller's own lock. The
+CF-2d knob is never fired in a locked leg: it stands for a seal, and
+none can be seen under `serial_mu`.
+
+Tests: `engine_blocking_forms_wait_out_a_parked_seal` (the mini seal
+hook parks a writer's mini with the root sealed; each of the four forms
+answers through exactly one locked leg, whose hook lets the mini go),
+`engine_scan_range_or_lock_resumes_after_the_last_key_given` (an
+injected seal after ten keys; 200 keys once each, in order),
+`fs_stat_waits_out_a_parked_seal` (the inode reader's fallback beside an
+xattr writer's parked mini on the shared engine: the original
+`STM_EBUSY` from `stm_fs_stat`), and the funnel legs
+`inode_cf2d_put_funnel_lands_when_every_wait_free_try_is_busy`,
+`dirent_a_busy_slot_ahead_is_waited_out` and
+`xattr_a_busy_slot_ahead_is_waited_out` (every wait-free try busy),
+which count the locked legs, and
+`engine_a_busy_device_is_a_try_again_not_a_seal`.
+
+The blocking forms and the extent index's retry loops are tested
+deterministically against
 `eng_test_busy_countdown` (engine_internal.h — the injected-seal knob:
 skip-N-then-fire-STM_EBUSY-once self-disabling to -1, or -2
 fire-always; hooked at the `_concurrent` insert/delete tops and at
@@ -1401,7 +1459,7 @@ crash-revert path); one (9.6-impl-4b-i) runs against the production
 | Many entries | 3000 keys inserted ascending / descending / shuffled — scan is strictly sorted, every key looks up, commit + reopen + verify round-trips. `engine_many_descending` also pins the byte-balanced-split performance fix |
 | Multi-level | 150 large-key entries force `height >= 3` (the 2-level cap is gone); deep tree commits, reopens, verifies, spot-checks |
 | Commit | re-commit of a clean tree is a no-op (same root, no new nodes); the published gen stays the root's real write gen and the triple reopens; a non-monotonic commit gen → `STM_EINVAL`; incremental commit COWs the root to a new paddr and shares unchanged subtrees — the prior root stays intact and readable |
-| Three-phase commit | deferred-free — a second commit hands back exactly the superseded paddrs (the rewritten leaf + the old root), stamped with the commit gen, and never the shared subtrees (`FreedNodesNotReachable`); a three-commit chain confirms no paddr is freed twice; `commit_flush` + `commit_finalize` publishes the flushed root, and inside the pending-commit window every other op answers `STM_EBUSY`, the serial ones after their wait; `commit_abort` reverts to the last durable root and reclaims the flushed nodes — on both a committed tree and a never-committed one; a mid-flush device write error reverts identically (durable root intact, partial nodes reclaimed, engine usable); `destroy` of an un-finalized flush implicitly aborts; phased-API NULL + no-pending argument validation |
+| Three-phase commit | deferred-free — a second commit hands back exactly the superseded paddrs (the rewritten leaf + the old root), stamped with the commit gen, and never the shared subtrees (`FreedNodesNotReachable`); a three-commit chain confirms no paddr is freed twice; `commit_flush` + `commit_finalize` publishes the flushed root, and inside the pending-commit window the serial reads answer from the tree and every other op except finalize/abort answers `STM_EBUSY`, the serial writes after their wait; `commit_abort` reverts to the last durable root and reclaims the flushed nodes — on both a committed tree and a never-committed one; a mid-flush device write error reverts identically (durable root intact, partial nodes reclaimed, engine usable); `destroy` of an un-finalized flush implicitly aborts; phased-API NULL + no-pending argument validation |
 | Large-value spill | a small-inline + single-block + multi-block (~200 KiB) value commits / reopens / verifies / round-trips; a value upserted inline→spilled→spilled→inline round-trips each way; **per-value COW** — changing a sibling entry does NOT rewrite an unchanged spilled value's chain (exactly the leaf node superseded), changing the value itself rewrites + supersedes the chain; `commit_abort` of a flush with a fresh multi-block chain reclaims every spill block; a mid-chain device write failure reverts cleanly — durable root intact, every started spill block reclaimed exactly once, no double-free; a tampered spill block is caught by `verify` + `lookup` (`STM_ECORRUPT`); 40 spilled values commit / reopen / verify / look up |
 | Delete (impl-4a) | delete removes a key, siblings survive, a miss is a benign no-op, the delete reopens durable; deleting a spilled-value key supersedes its chain — the next commit frees exactly the chain blocks + the COWed leaf, once each; `commit_abort` after a delete-flush reverts it (the entry returns, the chain is NOT freed); deleting every key of a multi-leaf tree leaves well-formed empty leaves that commit / reopen / verify; deleting one key COWs exactly `height` nodes — the path, never a shared sibling; deleting the only key of a height-1 tree leaves an empty leaf as the durable root — it commits, reopens, verifies, and accepts a fresh insert |
 | Range scan (impl-4a) | `scan_range` over `[lo, hi]` yields exactly the in-range keys ascending, bounds inclusive; a two-prefix tree scanned by prefix yields only that prefix's keys; a multi-level sub-range exercises the child pruning; an empty range (`lo > hi`), a no-match range, and an early-stopping callback all behave; NULL-argument matrix |

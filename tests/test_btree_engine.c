@@ -30,6 +30,7 @@
 #include <stratum/crypto.h>
 #include <stratum/ebr.h>           /* 9.8-LF-1: concurrent-lookup harness */
 
+#include <errno.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -76,6 +77,10 @@ typedef struct {
     void     *hook_arg;
     uint32_t  hook_skip;
     uint64_t  hook_pass;
+
+    /* The next read_fail_left reads answer read_fail and serve nothing. */
+    stm_status read_fail;
+    uint32_t   read_fail_left;
 } memstore;
 
 static void memstore_init(memstore *ms)
@@ -187,6 +192,10 @@ static stm_status memstore_read(void *ctx, uint64_t paddr,
     memstore *ms = ctx;
     if (paddr == 0 || paddr > ms->n) return STM_EINVAL;
     if (len > STM_BTREE_ENGINE_NODE_SIZE) return STM_EINVAL;
+    if (ms->read_fail_left) {
+        ms->read_fail_left--;
+        return ms->read_fail;
+    }
     if (ms->hook && paddr != ms->hook_pass) {
         if (ms->hook_skip) {
             ms->hook_skip--;
@@ -1031,9 +1040,10 @@ STM_TEST(engine_commit_deferred_free) {
 
 STM_TEST(engine_commit_phased_flush_finalize) {
     /* The three-phase commit: flush returns the prospective root and
-     * opens a pending-commit window in which every op except finalize/
-     * abort is STM_EBUSY (the serial ones once their wait runs out, cut
-     * short here); finalize publishes the flushed root. */
+     * opens a pending-commit window in which the serial reads go on and
+     * every other op except finalize/abort is STM_EBUSY (the serial
+     * writes once their wait runs out, cut short here); finalize
+     * publishes the flushed root. */
     memstore ms; memstore_init(&ms);
     stm_btree_crypt_ctx cx = test_cx();
     stm_btree_engine *eng = NULL;
@@ -1049,7 +1059,8 @@ STM_TEST(engine_commit_phased_flush_finalize) {
     STM_ASSERT_OK(stm_btree_engine_commit_flush(eng, 7, &fp, &fgg, fc));
     STM_ASSERT_EQ(fgg, UINT64_C(7));
 
-    /* The window: every op except finalize/abort is STM_EBUSY. */
+    /* The window: the reads go on, every other op except finalize/abort
+     * is STM_EBUSY. */
     stm_btree_engine_set_window_wait_for_test(1000000u);
     uint64_t gp = 0, gg = 0;
     uint8_t  gc[32];
@@ -1059,13 +1070,21 @@ STM_TEST(engine_commit_phased_flush_finalize) {
     bool found = false;
     void *val = NULL;
     size_t vlen = 0;
-    STM_ASSERT_ERR(stm_btree_engine_lookup(eng, "alpha", 5,
-                                            &found, &val, &vlen), STM_EBUSY);
+    STM_ASSERT_OK(stm_btree_engine_lookup(eng, "alpha", 5,
+                                           &found, &val, &vlen));
+    STM_ASSERT_TRUE(found);
+    STM_ASSERT_EQ(vlen, (size_t)3);
+    STM_ASSERT_TRUE(val && memcmp(val, "one", 3) == 0);
+    free(val);
+    val = NULL;
     scan_ctx sc = { .sorted = true };
-    STM_ASSERT_ERR(stm_btree_engine_scan(eng, scan_check_cb, &sc), STM_EBUSY);
+    STM_ASSERT_OK(stm_btree_engine_scan(eng, scan_check_cb, &sc));
+    STM_ASSERT_EQ(sc.count, (size_t)2);
+    STM_ASSERT_TRUE(sc.sorted);
     scan_ctx_free(&sc);
     stm_btree_engine_stats st;
-    STM_ASSERT_ERR(stm_btree_engine_stats_get(eng, &st), STM_EBUSY);
+    STM_ASSERT_OK(stm_btree_engine_stats_get(eng, &st));
+    STM_ASSERT_EQ(st.n_keys, (uint64_t)2);
     uint64_t xp = 0, xg = 0;
     uint8_t  xc[32];
     STM_ASSERT_ERR(stm_btree_engine_commit(eng, 8, &xp, xc), STM_EBUSY);
@@ -4804,6 +4823,287 @@ STM_TEST(engine_prepend_mini_consolidates) {
     while (stm_ebr_try_advance() > 0) { }
 }
 
+/* OPEN-BUGS (dz): the blocking forms beside a sealer held inside its seal
+ * window. The mini seal hook parks a writer's mini with the root's chain
+ * sealed; the reader's wait-free leg spends its attempts on the seal and
+ * gives up, and its locked leg (whose hook lets the mini go as it starts)
+ * waits for the mini on serial_mu and answers. Each op answers, and each
+ * ran its locked leg exactly once. */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             sealed;     /* minis parked so far */
+    int             released;   /* minis let go so far */
+    int             legs;       /* locked legs started */
+    bool            timed_out;  /* a wait gave up at its 10 s bound */
+} dz_park;
+
+static struct timespec dz_deadline(void)
+{
+    struct timespec at = { 0 };
+    (void)clock_gettime(CLOCK_REALTIME, &at);
+    at.tv_sec += 10;
+    return at;
+}
+
+static void dz_park_seal_hook(stm_btree_engine *eng, void *arg)
+{
+    (void)eng;
+    dz_park *p = arg;
+    pthread_mutex_lock(&p->mu);
+    int mine = ++p->sealed;
+    pthread_cond_broadcast(&p->cv);
+    struct timespec at = dz_deadline();
+    while (p->released < mine) {
+        if (pthread_cond_timedwait(&p->cv, &p->mu, &at) == ETIMEDOUT) {
+            p->timed_out = true;
+            p->released = mine;
+        }
+    }
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void dz_park_leg_hook(stm_btree_engine *eng, void *arg)
+{
+    (void)eng;
+    dz_park *p = arg;
+    pthread_mutex_lock(&p->mu);
+    p->legs++;
+    p->released = p->sealed;
+    pthread_cond_broadcast(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+}
+
+/* Waits until `n` minis have parked; false at the 10 s bound. */
+static bool dz_park_wait_sealed(dz_park *p, int n)
+{
+    pthread_mutex_lock(&p->mu);
+    struct timespec at = dz_deadline();
+    while (p->sealed < n) {
+        if (pthread_cond_timedwait(&p->cv, &p->mu, &at) == ETIMEDOUT) break;
+    }
+    bool ok = p->sealed >= n;
+    if (!ok) p->timed_out = true;
+    pthread_mutex_unlock(&p->mu);
+    return ok;
+}
+
+typedef struct {
+    stm_btree_engine *eng;
+    dz_park          *p;
+    int               round;
+    uint32_t          base;     /* the round's first writer key */
+    stm_status        rc;
+} dz_writer;
+
+/* Fresh keys until the writer's own mini has parked: the chain's depth at
+ * the start of a round depends on the reader's writes before it, so a
+ * fixed count could cross the threshold twice. */
+static void *dz_writer_thread(void *arg)
+{
+    dz_writer *w = arg;
+    stm_ebr_thread *me = stm_ebr_register();
+    w->rc = me ? STM_OK : STM_ENOMEM;
+    for (uint32_t i = 0; me && w->rc == STM_OK &&
+                         i < 4u * ENG_CONSOLIDATE_THRESHOLD; i++) {
+        pthread_mutex_lock(&w->p->mu);
+        bool done = w->p->sealed >= w->round;
+        pthread_mutex_unlock(&w->p->mu);
+        if (done) break;
+        char k[32];
+        int kl = snprintf(k, sizeof k, "dz-w-%06u", w->base + i);
+        stm_ebr_enter(me);
+        w->rc = stm_btree_engine_insert_concurrent(w->eng, me, k, (size_t)kl,
+                                                   "w", 1);
+        stm_ebr_exit(me);
+    }
+    if (me) stm_ebr_thread_free(me);
+    return NULL;
+}
+
+typedef struct {
+    uint32_t n;
+    char     last[32];
+    bool     in_order;
+} dz_scan;
+
+static int dz_scan_cb(const void *k, size_t kl, const void *v, size_t vl,
+                      void *ctx)
+{
+    (void)v; (void)vl;
+    dz_scan *c = ctx;
+    char key[32] = { 0 };
+    memcpy(key, k, kl < sizeof key - 1 ? kl : sizeof key - 1);
+    if (c->n && strcmp(key, c->last) <= 0) c->in_order = false;
+    memcpy(c->last, key, sizeof c->last);
+    c->n++;
+    return 0;
+}
+
+STM_TEST(engine_blocking_forms_wait_out_a_parked_seal) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    be9_build_tree(eng, 1000u, 1);
+
+    dz_park p = { .mu = PTHREAD_MUTEX_INITIALIZER,
+                  .cv = PTHREAD_COND_INITIALIZER };
+    stm_btree_engine_set_mini_seal_hook_for_test(dz_park_seal_hook, &p);
+    stm_btree_engine_set_locked_leg_hook_for_test(dz_park_leg_hook, &p);
+    static const char *const what[] = { "lookup", "insert", "delete",
+                                        "scan_range" };
+    for (int round = 1; round <= 4; round++) {
+        dz_writer w = { .eng = eng, .p = &p, .round = round,
+                        .base = (uint32_t)round * 1000u };
+        pthread_t t;
+        STM_ASSERT_EQ(pthread_create(&t, NULL, dz_writer_thread, &w), 0);
+        bool parked = dz_park_wait_sealed(&p, round);
+        stm_status rc = STM_EINVAL;
+        bool found = false; void *val = NULL; size_t vl = 0;
+        dz_scan sc = { .in_order = true };
+        switch (round) {
+        case 1:
+            rc = stm_btree_engine_lookup_or_lock(eng, me, "be9-key-00007", 13,
+                                                 &found, &val, &vl);
+            break;
+        case 2:
+            rc = stm_btree_engine_insert_or_lock(eng, me, "dz-ins", 6, "v", 1);
+            break;
+        case 3:
+            rc = stm_btree_engine_delete_or_lock(eng, me, "be9-key-00008", 13);
+            break;
+        default:
+            rc = stm_btree_engine_scan_range_or_lock(eng, me, "be9-key-00000",
+                                                     13, "be9-key-00099", 13,
+                                                     dz_scan_cb, &sc);
+            break;
+        }
+        pthread_join(t, NULL);
+        pthread_mutex_lock(&p.mu);
+        int legs = p.legs, sealed = p.sealed;
+        bool late = p.timed_out;
+        pthread_mutex_unlock(&p.mu);
+        printf("  %s beside a parked seal: rc=%d seals=%d locked legs=%d\n",
+               what[round - 1], (int)rc, sealed, legs);
+        STM_ASSERT_TRUE(parked);
+        STM_ASSERT_OK(rc);
+        STM_ASSERT_OK(w.rc);
+        STM_ASSERT_EQ(sealed, round);
+        STM_ASSERT_EQ(legs, round);
+        STM_ASSERT_FALSE(late);
+        if (round == 1) {
+            STM_ASSERT_TRUE(found);
+            STM_ASSERT_TRUE(vl == 10 && memcmp(val, "base-00007", 10) == 0);
+        }
+        free(val);
+        if (round == 4) {
+            STM_ASSERT_EQ(sc.n, 99u);   /* 00000..00099, 00008 deleted */
+            STM_ASSERT_TRUE(sc.in_order);
+        }
+    }
+    stm_btree_engine_set_mini_seal_hook_for_test(NULL, NULL);
+    stm_btree_engine_set_locked_leg_hook_for_test(NULL, NULL);
+    expect_value(eng, me, "dz-ins", "v");
+    expect_value(eng, me, "be9-key-00008", NULL);
+    expect_value(eng, me, "dz-w-001000", "w");
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+/* A scan whose wait-free leg gives up mid-range: the injected seal lets 10
+ * keys out and then fails the eleventh, which ends the wait-free scan; the
+ * locked leg goes on after the tenth, so the caller sees each key once, in
+ * order. */
+STM_TEST(engine_scan_range_or_lock_resumes_after_the_last_key_given) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    be9_build_tree(eng, 1000u, 1);
+
+    dz_park p = { .mu = PTHREAD_MUTEX_INITIALIZER,
+                  .cv = PTHREAD_COND_INITIALIZER };
+    stm_btree_engine_set_locked_leg_hook_for_test(dz_park_leg_hook, &p);
+    atomic_store(&eng_test_busy_countdown, 10);
+    dz_scan sc = { .in_order = true };
+    stm_status rc = stm_btree_engine_scan_range_or_lock(
+        eng, me, "be9-key-00000", 13, "be9-key-00199", 13, dz_scan_cb, &sc);
+    int knob = atomic_load(&eng_test_busy_countdown);
+    atomic_store(&eng_test_busy_countdown, -1);
+    stm_btree_engine_set_locked_leg_hook_for_test(NULL, NULL);
+
+    STM_ASSERT_OK(rc);
+    STM_ASSERT_EQ(knob, -1);            /* the injection fired */
+    STM_ASSERT_EQ(p.legs, 1);
+    STM_ASSERT_EQ(sc.n, 200u);
+    STM_ASSERT_TRUE(sc.in_order);
+    STM_ASSERT_EQ(strcmp(sc.last, "be9-key-00199"), 0);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+/* A device that answers busy is its try-again: a blocking lookup on a cold
+ * engine reports STM_EAGAIN and runs no locked leg. Were the device's busy
+ * passed up, the lookup would take it for a seal, read again under
+ * serial_mu, meet busy again and answer STM_ECORRUPT. A read after the
+ * device recovers finds the key. */
+STM_TEST(engine_a_busy_device_is_a_try_again_not_a_seal) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    for (uint32_t i = 0; i < 1000u; i++) {
+        char k[32], v[32];
+        int kl = snprintf(k, sizeof k, "be9-key-%05u", i);
+        int vl = snprintf(v, sizeof v, "base-%05u", i);
+        STM_ASSERT_OK(stm_btree_engine_insert(eng, k, (size_t)kl,
+                                              v, (size_t)vl));
+    }
+    uint64_t rp = 0; uint8_t rc[32];
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 1, &rp, rc));
+    stm_btree_engine_destroy(eng);
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                         rp, 1, rc, &eng));
+
+    dz_park p = { .mu = PTHREAD_MUTEX_INITIALIZER,
+                  .cv = PTHREAD_COND_INITIALIZER };
+    stm_btree_engine_set_locked_leg_hook_for_test(dz_park_leg_hook, &p);
+    ms.read_fail = STM_EBUSY;
+    ms.read_fail_left = 2;
+    bool found = true;
+    void *val = NULL;
+    size_t vlen = 0;
+    stm_status s = stm_btree_engine_lookup_or_lock(eng, me, "be9-key-00007",
+                                                   13, &found, &val, &vlen);
+    uint32_t left = ms.read_fail_left;
+    ms.read_fail_left = 0;
+    stm_btree_engine_set_locked_leg_hook_for_test(NULL, NULL);
+
+    STM_ASSERT_ERR(s, STM_EAGAIN);
+    STM_ASSERT_TRUE(left < 2u);             /* the device was asked */
+    STM_ASSERT_EQ(p.legs, 0);
+    free(val);
+    expect_value(eng, me, "be9-key-00007", "base-00007");
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
 /* #367 (design 5.3.1) — the leaf-root mini fold. Pre-#367 the mini
  * structurally bailed on a leaf root, so a fresh (never-committed)
  * engine's chain held EVERY uncommitted delta and each lookup scanned
@@ -7076,6 +7376,7 @@ static int window_count_cb(const void *key, size_t key_len,
 typedef struct {
     stm_btree_engine *eng;
     bool              scan;
+    bool              insert;      /* a serial write of key 5 instead */
     stm_status        rc;
     bool              found;
     uint64_t          seen;
@@ -7085,7 +7386,11 @@ typedef struct {
 static void *window_op_thread(void *arg)
 {
     window_op *w = arg;
-    if (w->scan) {
+    if (w->insert) {
+        uint8_t key[4];
+        be32_key(5u, key);
+        w->rc = stm_btree_engine_insert(w->eng, key, 4, "w", 1);
+    } else if (w->scan) {
         uint8_t lo[4], hi[4];
         be32_key(0u, lo);
         be32_key(UINT32_MAX, hi);
@@ -7103,8 +7408,10 @@ static void *window_op_thread(void *arg)
     return NULL;
 }
 
-static void serial_op_waits_out_the_window(bool latched, bool finalize,
-                                           bool scan)
+/* A serial read in the window goes on at once and sees the tree as the
+ * flush left it (key 1 is there, whichever arm); a serial write parks until
+ * the window closes, then runs (a latched engine refuses it then). */
+static void serial_ops_meet_the_window(bool latched, bool finalize, bool scan)
 {
     STM_ASSERT_OK(stm_ebr_init());
     stm_ebr_thread *me = stm_ebr_register();
@@ -7145,7 +7452,11 @@ static void serial_op_waits_out_the_window(bool latched, bool finalize,
                                                    &waits);
     stm_btree_engine_set_window_wait_for_test(60ull * 1000000000ull);
 
-    window_op w = { .eng = eng, .scan = scan };
+    window_op r = { .eng = eng, .scan = scan };
+    (void)window_op_thread(&r);
+    int read_waits = atomic_load(&waits);
+
+    window_op w = { .eng = eng, .insert = true };
     pthread_t t;
     STM_ASSERT_EQ(pthread_create(&t, NULL, window_op_thread, &w), 0);
     for (int i = 0; i < 5000 && atomic_load(&waits) == 0; i++) usleep(1000);
@@ -7157,41 +7468,49 @@ static void serial_op_waits_out_the_window(bool latched, bool finalize,
     stm_btree_engine_set_window_wait_hook_for_test(NULL, NULL);
     stm_btree_engine_set_window_wait_for_test(0);
 
+    STM_ASSERT_OK(r.rc);
+    STM_ASSERT_EQ(read_waits, 0);
+    if (scan) STM_ASSERT_EQ(r.seen, (uint64_t)65);
+    else      STM_ASSERT_TRUE(r.found);
     STM_ASSERT_TRUE(parked);
-    STM_ASSERT_OK(w.rc);
+    STM_ASSERT_ERR(w.rc, latched ? STM_ENOTSUPPORTED : STM_OK);
     STM_ASSERT_TRUE(w.done_ns >= closed_ns);
     STM_ASSERT_TRUE(w.done_ns - closed_ns < 10ull * 1000000000ull);
-    /* A legacy abort drops the uncommitted insert with the in-memory tree;
-     * a clone abort leaves its delta live. */
+    /* After the window: a legacy abort dropped the uncommitted insert with
+     * the in-memory tree; a clone abort leaves its delta live. */
     bool kept = finalize || latched;
-    if (scan) STM_ASSERT_EQ(w.seen, (uint64_t)(kept ? 65 : 64));
-    else      STM_ASSERT_TRUE(w.found == kept);
+    window_op after = { .eng = eng, .scan = scan };
+    (void)window_op_thread(&after);
+    STM_ASSERT_OK(after.rc);
+    if (scan) STM_ASSERT_EQ(after.seen, (uint64_t)(kept ? 65 : 64) +
+                                        (latched ? 0u : 1u));
+    else      STM_ASSERT_TRUE(after.found == kept);
 
     stm_btree_engine_destroy(eng);
     memstore_destroy(&ms);
     stm_ebr_thread_free(me);
 }
 
-STM_TEST(engine_serial_scan_waits_for_a_clone_finalize) {
-    serial_op_waits_out_the_window(true, true, true);
+STM_TEST(engine_serial_scan_reads_through_a_clone_finalize_window) {
+    serial_ops_meet_the_window(true, true, true);
 }
 
-STM_TEST(engine_serial_lookup_waits_for_a_clone_abort) {
-    serial_op_waits_out_the_window(true, false, false);
+STM_TEST(engine_serial_lookup_reads_through_a_clone_abort_window) {
+    serial_ops_meet_the_window(true, false, false);
 }
 
-STM_TEST(engine_serial_lookup_waits_for_a_legacy_finalize) {
-    serial_op_waits_out_the_window(false, true, false);
+STM_TEST(engine_serial_lookup_reads_through_a_legacy_finalize_window) {
+    serial_ops_meet_the_window(false, true, false);
 }
 
-STM_TEST(engine_serial_scan_waits_for_a_legacy_abort) {
-    serial_op_waits_out_the_window(false, false, true);
+STM_TEST(engine_serial_scan_reads_through_a_legacy_abort_window) {
+    serial_ops_meet_the_window(false, false, true);
 }
 
-/* A window that outlasts the bound still answers STM_EBUSY, from every
- * serial op and only once the wait has run out; outside a window nothing
- * waits. */
-STM_TEST(engine_serial_ops_refuse_a_window_that_outlasts_the_wait) {
+/* A window that outlasts the bound still answers STM_EBUSY to the serial
+ * writes, and only once the wait has run out; the serial reads go on at
+ * once, and outside a window nothing waits. */
+STM_TEST(engine_serial_writes_refuse_a_window_that_outlasts_the_wait) {
     memstore ms; memstore_init(&ms);
     stm_btree_crypt_ctx cx = test_cx();
     stm_btree_engine *eng = NULL;
@@ -7252,13 +7571,24 @@ STM_TEST(engine_serial_ops_refuse_a_window_that_outlasts_the_wait) {
             break;
         }
         uint64_t waited = window_mono_ns() - t0;
-        STM_ASSERT_ERR(s, STM_EBUSY);
-        STM_ASSERT_TRUE(waited >= bound);
-        STM_ASSERT_TRUE(waited < 100u * bound);
-        STM_ASSERT_TRUE(atomic_load(&waits) > before);
+        if (op == 0 || op == 2) {
+            STM_ASSERT_ERR(s, STM_EBUSY);
+            STM_ASSERT_TRUE(waited >= bound);
+            STM_ASSERT_TRUE(waited < 100u * bound);
+            STM_ASSERT_TRUE(atomic_load(&waits) > before);
+        } else {
+            STM_ASSERT_OK(s);
+            STM_ASSERT_EQ(atomic_load(&waits), before);
+        }
+        if (op == 1) {
+            STM_ASSERT_TRUE(found);
+            STM_ASSERT_TRUE(val && vlen == 3 && memcmp(val, "one", 3) == 0);
+            free(val);
+            val = NULL;
+        }
     }
-    STM_ASSERT_TRUE(val == NULL);
-    STM_ASSERT_EQ(n, (uint64_t)0);
+    STM_ASSERT_EQ(n, (uint64_t)4);           /* alpha and gamma, twice */
+    STM_ASSERT_EQ(st.n_keys, (uint64_t)2);
     stm_btree_engine_set_window_wait_hook_for_test(NULL, NULL);
     stm_btree_engine_set_window_wait_for_test(0);
 
@@ -7302,11 +7632,12 @@ static stm_btree_engine *failed_finalize_engine(memstore *ms,
     return eng;
 }
 
-/* A window whose finalize failed has nothing to close it: a serial op
+/* A window whose finalize failed has nothing to close it: a serial write
  * already waiting leaves when the failure broadcasts, and a new one
- * refuses without waiting at all. The failure lost nothing, a retried
- * finalize closes the window, and the next window is waited out again. */
-STM_TEST(engine_serial_ops_refuse_a_failed_finalize_window_at_once) {
+ * refuses without waiting at all, while the serial reads go on. The
+ * failure lost nothing, a retried finalize closes the window, and the
+ * next window is waited out again. */
+STM_TEST(engine_serial_writes_refuse_a_failed_finalize_window_at_once) {
     STM_ASSERT_OK(stm_ebr_init());
     stm_ebr_thread *me = stm_ebr_register();
     STM_ASSERT_TRUE(me != NULL);
@@ -7328,7 +7659,7 @@ STM_TEST(engine_serial_ops_refuse_a_failed_finalize_window_at_once) {
                                                    &waits);
     stm_btree_engine_set_window_wait_for_test(20ull * 1000000000ull);
 
-    window_op w = { .eng = eng, .scan = false };
+    window_op w = { .eng = eng, .insert = true };
     pthread_t t;
     STM_ASSERT_EQ(pthread_create(&t, NULL, window_op_thread, &w), 0);
     for (int i = 0; i < 5000 && atomic_load(&waits) == 0; i++) usleep(1000);
@@ -7348,8 +7679,11 @@ STM_TEST(engine_serial_ops_refuse_a_failed_finalize_window_at_once) {
     void *v = NULL;
     size_t vl = 0;
     int before = atomic_load(&waits);
-    STM_ASSERT_ERR(stm_btree_engine_lookup(eng, ck, 4, &found, &v, &vl),
-                   STM_EBUSY);
+    STM_ASSERT_OK(stm_btree_engine_lookup(eng, ck, 4, &found, &v, &vl));
+    STM_ASSERT_TRUE(found);
+    free(v);
+    v = NULL;
+    found = false;
     STM_ASSERT_ERR(stm_btree_engine_insert(eng, ck, 4, "c", 1), STM_EBUSY);
     STM_ASSERT_EQ(atomic_load(&waits), before);
     uint64_t gp = 0, gg = 0;
@@ -7379,7 +7713,7 @@ STM_TEST(engine_serial_ops_refuse_a_failed_finalize_window_at_once) {
     stm_ebr_exit(me);
     STM_ASSERT_OK(stm_btree_engine_commit_flush(eng, 3, &rp, &rg, rc));
     atomic_store(&waits, 0);
-    window_op w2 = { .eng = eng, .scan = true };
+    window_op w2 = { .eng = eng, .insert = true };
     STM_ASSERT_EQ(pthread_create(&t, NULL, window_op_thread, &w2), 0);
     for (int i = 0; i < 5000 && atomic_load(&waits) == 0; i++) usleep(1000);
     bool parked2 = atomic_load(&waits) != 0;
@@ -7388,8 +7722,11 @@ STM_TEST(engine_serial_ops_refuse_a_failed_finalize_window_at_once) {
     stm_btree_engine_set_window_wait_hook_for_test(NULL, NULL);
     stm_btree_engine_set_window_wait_for_test(0);
     STM_ASSERT_TRUE(parked2);
-    STM_ASSERT_OK(w2.rc);
-    STM_ASSERT_EQ(w2.seen, (uint64_t)66);
+    STM_ASSERT_ERR(w2.rc, STM_ENOTSUPPORTED);   /* latched: after the wait */
+    window_op r2 = { .eng = eng, .scan = true };
+    (void)window_op_thread(&r2);
+    STM_ASSERT_OK(r2.rc);
+    STM_ASSERT_EQ(r2.seen, (uint64_t)66);
 
     stm_btree_engine_destroy(eng);
     memstore_destroy(&ms);

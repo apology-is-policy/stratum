@@ -7193,10 +7193,9 @@ static stm_status fs_clean_reused_ino_locked(stm_fs *fs, uint64_t dataset_id,
 }
 
 /* #369 (R176 F1, CF-4 B rider): the create/link rollback's inode free.
- * The rollback path used to `(void)`-discard the free's status; under a
- * doubly-wedged engine (CF-2d makes STM_EBUSY reachable from BOTH the
- * failing forward op AND the rollback free, each after 64 whole-op
- * retries) the just-allocated child inode then leaks SILENTLY — an
+ * The rollback path used to `(void)`-discard the free's status; when the
+ * free fails as well as the forward op (out of memory, a read that fails)
+ * the just-allocated child inode then leaks SILENTLY — an
  * unreferenced orphan no dirent names. The repair log cannot carry it
  * (its record is replica-rewrite-shaped: paddr pair + replica indices,
  * no dataset/inode fields — repair_log.h:94), so surface it loudly on
@@ -8657,18 +8656,19 @@ stm_status stm_fs_stat(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
      * back-pressure from the mini-consolidation as STM_EBUSY (the
      * R174-F2 retriable contract). What the SH fallback excludes
      * (round-2 F2 precision): the subsystem idx->lock excludes
-     * SAME-subsystem writers and their inline minis, and SH-vs-EX
-     * excludes the commit finalize + pending.active. The GET-shaped
-     * fallbacks re-read through the chunk-10 _concurrent funnels (no
-     * serial_mu), so a CROSS-subsystem writer's mini on the shared
-     * engine can still seal mid-fallback: the fallback NARROWS the
-     * EBUSY leak to a 65536-consecutive-seal bounded-retry residue
-     * rather than eliminating it, and a residual EBUSY stays within
-     * the retriable contract. The deterministic no-seal claim holds
-     * only for the scan-shaped legs (readdir / listxattr), whose
-     * serial scan_range holds serial_mu for the whole walk.
-     * Unreachable single-connection (the mini runs inline in the
-     * writer's own call); load-bearing under the CF-2 pool. */
+     * SAME-subsystem writers and their inline minis; SH excludes no
+     * commit (CF-4 C commits under SH). A CROSS-subsystem writer's mini
+     * on the shared engine can still seal mid-fallback, so no fallback
+     * leg may give up on a seal. The GET-shaped legs read through the
+     * engine's blocking forms (stm_btree_engine_*_or_lock), which past
+     * the wait-free budget run the op again under serial_mu, which
+     * every seal is made under; the scan-shaped legs (readdir,
+     * listxattr) take the serial scan, which holds serial_mu for the
+     * whole walk. Either way the fallback waits for the sealer instead
+     * of answering STM_EBUSY (OPEN-BUGS (dz); the 65536-attempt budget
+     * counts attempts, which a sealer preempted in its window outlasts
+     * under load). Unreachable single-connection (the mini runs inline
+     * in the writer's own call); load-bearing under the CF-2 pool. */
     stm_rwlock_rdlock(&fs->global);
     FS_GUARD_READ(fs);
     iidx = stm_sync_inode_index(fs->sync);

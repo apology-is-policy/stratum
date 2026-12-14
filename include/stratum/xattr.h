@@ -375,9 +375,6 @@ uint64_t stm_xattr_trims_abandoned_for_test(stm_xattr_index *idx);
 /* As stm_dirent_fail_get_at_for_test, for the record at (ino, probe). */
 void stm_xattr_fail_get_at_for_test(stm_xattr_index *idx, uint64_t ino,
                                     uint64_t probe, stm_status fail);
-void stm_xattr_fail_get_at_times_for_test(stm_xattr_index *idx, uint64_t ino,
-                                          uint64_t probe, stm_status fail,
-                                          uint32_t times);
 /* What one probe slot holds. */
 typedef enum {
     STM_XATTR_SLOT_EMPTY = 0,

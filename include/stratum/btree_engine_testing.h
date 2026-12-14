@@ -86,6 +86,11 @@ typedef void (*stm_btree_engine_window_wait_hook)(stm_btree_engine *eng,
 void stm_btree_engine_set_window_wait_hook_for_test(
     stm_btree_engine_window_wait_hook fn, void *arg);
 
+/* Called by a serial read that meets an open commit window and reads on
+ * through it, holding serial_mu. */
+void stm_btree_engine_set_window_read_hook_for_test(
+    stm_btree_engine_window_wait_hook fn, void *arg);
+
 /* Called by a clone-arm finalize after it seals the old root and before it
  * copies the residue; a status other than STM_OK fails the finalize there,
  * as the copy running out of memory does. NULL clears it. */
@@ -93,6 +98,16 @@ typedef stm_status (*stm_btree_engine_finalize_hook)(stm_btree_engine *eng,
                                                      void *arg);
 void stm_btree_engine_set_finalize_hook_for_test(
     stm_btree_engine_finalize_hook fn, void *arg);
+
+/* The mini seal hook is called by a mini-consolidation inside its seal
+ * window (the root's chain sealed, serial_mu and commit_mu held); the
+ * locked-leg hook by a blocking form as it starts its locked leg, before it
+ * takes serial_mu. NULL clears either. */
+typedef void (*stm_btree_engine_seal_hook)(stm_btree_engine *eng, void *arg);
+void stm_btree_engine_set_mini_seal_hook_for_test(
+    stm_btree_engine_seal_hook fn, void *arg);
+void stm_btree_engine_set_locked_leg_hook_for_test(
+    stm_btree_engine_seal_hook fn, void *arg);
 
 /* Called by a concurrent write between its CAS onto the chain and its
  * count in the totals a commit reads before its head. NULL clears it. */
