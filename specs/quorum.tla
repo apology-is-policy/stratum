@@ -664,6 +664,11 @@ Crash ==
 (* Next-state.                                                              *)
 (***************************************************************************)
 
+\* An idle, unmounted pool: the one state TLC may stop in (the commit and
+\* gen budgets run out there). Whether such a pool must mount is the
+\* MountNotStuck invariants' question. In flight, Crash is always enabled.
+Terminating == ~mounted /\ coord_phase = "Idle" /\ UNCHANGED vars
+
 Next ==
     \/ Mount
     \/ \E d \in Devices : WriteClaim(d)
@@ -683,6 +688,7 @@ Next ==
     \/ \E d \in Devices : DeviceRejoin(d)
     \/ \E d \in Devices : Reconcile(d)
     \/ Crash
+    \/ Terminating
 
 Spec == Init /\ [][Next]_vars
 

@@ -694,6 +694,10 @@ Swap(d) ==
                    opens, commits, pub_g, pub_c, damaged, faulted, faults, dead, s_dead, back,
                    quiet, bad_lost, bad_damaged>>
 
+\* No session open: the one state TLC may stop in (the open budget runs out
+\* there). In a session, Crash is always enabled.
+Terminating == phase = "Down" /\ UNCHANGED vars
+
 Next ==
     \/ CheckRes \/ NewDone \/ CheckFin
     \/ \E d \in Dev : \/ BeginAdd(d) \/ BeginRemove(d)
@@ -705,6 +709,7 @@ Next ==
     \/ \E X \in Rosters : PlainOpen(X) \/ DeadOpen(X)
     \/ \E H \in SUBSET (Dev \ faulted) : H # {} /\ ScanOpen(H)
     \/ CheckLevel \/ CheckClaim \/ BeginCommit \/ CheckCRes \/ CheckCFin
+    \/ Terminating
 
 Spec == Init /\ [][Next]_vars
 

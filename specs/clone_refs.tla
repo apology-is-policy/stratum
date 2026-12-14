@@ -209,6 +209,10 @@ Rollback(s) ==
                /\ freed' = (freed \/ (gone > 0 /\ rc - gone = 0))
     /\ UNCHANGED <<next, view, cloneOf, cloned, recs, own, bornAt>>
 
+\* Each step is one whole API call, so no state is mid-operation and a
+\* caller may stop at any of them: TLC's deadlock check has nothing to catch.
+Terminating == UNCHANGED vars
+
 Next ==
     \/ Birth
     \/ OriginReflink
@@ -221,6 +225,7 @@ Next ==
     \/ CloneDestroy
     \/ \E s \in Snaps: SnapDelete(s)
     \/ \E s \in Snaps: Rollback(s)
+    \/ Terminating
 
 Spec == Init /\ [][Next]_vars
 

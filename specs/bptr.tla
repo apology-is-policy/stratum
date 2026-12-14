@@ -264,15 +264,20 @@ RewriteComplete ==
 (***************************************************************************)
 (* Top-level next.                                                           *)
 (***************************************************************************)
+Done == phase = "DONE"
+
+\* The cb has returned: the one state TLC may stop in. Any other state with
+\* no step left is a cb stuck mid-walk, and TLC reports it as a deadlock.
+Terminating == Done /\ UNCHANGED vars
+
 Next ==
     \/ \E i \in 1..NReplicas: ScanRead(i)
     \/ ScanComplete
     \/ \E j \in 1..NReplicas: RewriteReplica(j)
     \/ RewriteComplete
+    \/ Terminating
 
 Spec == Init /\ [][Next]_vars
-
-Done == phase = "DONE"
 
 (***************************************************************************)
 (* Invariants.                                                               *)

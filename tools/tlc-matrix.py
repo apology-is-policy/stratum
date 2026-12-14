@@ -14,7 +14,8 @@ mutant: TLC must stop on the violation its EXPECT line names, in TLC's words:
     \\* EXPECT: Invariant SendBlocksKept is violated
 
 Every other cfg must end "Model checking completed. No error has been found."
-No -deadlock flag: a cfg states CHECK_DEADLOCK itself.
+No -deadlock flag: a cfg states CHECK_DEADLOCK itself, or its module's Next
+holds a Terminating step naming the states a run may stop in.
 """
 import json
 import os

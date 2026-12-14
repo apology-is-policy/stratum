@@ -217,12 +217,20 @@ EnvEvict ==
 
 \* --------------------------------------------------------------------------
 
+\* Every populator and the evictor have finished: the one state TLC may stop
+\* in. Any other state with no step left is stuck, and TLC reports it.
+Terminating ==
+    /\ \A p \in Populators : p_pc[p] = "done"
+    /\ evict_pc = "done"
+    /\ UNCHANGED vars
+
 Next ==
     \/ \E p \in Populators :
            Resolve(p) \/ Refuse(p) \/ Insert(p)
            \/ PublishFlip(p) \/ PublishKill(p)
            \/ PublishCheck(p) \/ PublishApply(p)
     \/ EvictRemoveSlot \/ EvictDrain \/ WriteInsert \/ EnvEvict
+    \/ Terminating
 
 \* Weak fairness on the populator actions: the environment (evict / LRU /
 \* the write path) is finite-churn by construction here (one evict cycle;

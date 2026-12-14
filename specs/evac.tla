@@ -73,6 +73,9 @@ CONSTANTS
                             \*   wrapper enforces drained); FALSE = buggy
                             \*   (caller removes data-bearing device and
                             \*   loses replicas silently).
+    RemoveRefusesDuringEvac \* BOOLEAN: TRUE = R17 P2-2 (pool.c refuses a
+                            \*   remove while any slot is EVACUATING);
+                            \*   FALSE = a remove can strand an evacuation.
 
 ASSUME /\ AllDevices # {}
        /\ Blocks # {}
@@ -80,6 +83,7 @@ ASSUME /\ AllDevices # {}
        /\ Cardinality(AllDevices) >= MirrorN + 1
        /\ AtomicEvacuation \in BOOLEAN
        /\ DrainCheckOnRemove \in BOOLEAN
+       /\ RemoveRefusesDuringEvac \in BOOLEAN
 
 (***************************************************************************)
 (* Per-device state (subset of device_lifecycle's DevState for this spec). *)
@@ -205,17 +209,25 @@ CompleteEvacuation(d) ==
 \*      a REMOVED device; replicas[b] ∩ LiveDevices has cardinality
 \*      MirrorN-1.
 \*
-\* There is no additional "refuse during evac" gate: under the
-\* DrainCheckOnRemove precondition, concurrent remove + evacuation is
-\* SAFE at the spec level (the pool.c P2-2 guard is defense-in-depth
-\* against operator confusion, not a spec obligation).
+\* `RemoveRefusesDuringEvac` is the pool.c P2-2 guard. The invariants hold
+\* without it, but progress does not: evacuate 1 of {1,2,3} with MirrorN 2,
+\* remove the empty 3, and 1's replicas have no ONLINE target left, so the
+\* evacuation can never finish (evac_remove_during_evac_buggy.cfg).
 RemoveDirectly(d) ==
     /\ device_state[d] = "ONLINE"
+    /\ RemoveRefusesDuringEvac =>
+           ~(\E e \in AllDevices : device_state[e] = "EVACUATING")
     /\ IF DrainCheckOnRemove
        THEN \A b \in Blocks : d \notin replicas[b]
        ELSE TRUE
     /\ device_state' = [device_state EXCEPT ![d] = "REMOVED"]
     /\ UNCHANGED replicas
+
+\* No evacuation in flight: the one state TLC may stop in. An EVACUATING slot
+\* with no step left is a stranded evacuation, and TLC reports it.
+Terminating ==
+    /\ \A d \in AllDevices : device_state[d] # "EVACUATING"
+    /\ UNCHANGED vars
 
 Next ==
     \/ \E d \in AllDevices : BeginEvacuation(d)
@@ -224,6 +236,7 @@ Next ==
     \/ \E s \in AllDevices, b \in Blocks : WriteSurvivor(s, b)
     \/ \E d \in AllDevices : CompleteEvacuation(d)
     \/ \E d \in AllDevices : RemoveDirectly(d)
+    \/ Terminating
 
 Spec == Init /\ [][Next]_vars
 
