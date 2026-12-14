@@ -114,7 +114,7 @@
 \* but NOT separately enabled here — that bug class is already proved by
 \* the parent spec's cfg and doesn't interact with the per-inode refinement.
 
-EXTENDS Naturals, FiniteSets, Sequences, TLC
+EXTENDS Integers, FiniteSets, Sequences, TLC
 
 CONSTANTS
     Writers,                    \* finite set of writer IDs (e.g. {w1, w2})
