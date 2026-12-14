@@ -35,12 +35,15 @@
 #include <stratum/ebr.h>
 #include <stratum/extent.h>
 #include <stratum/extent_testing.h>
+#include <stratum/btree_engine_testing.h>
 #include <stratum/types.h>
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <stdatomic.h>
 
@@ -1608,31 +1611,45 @@ STM_TEST(ex_collect_engine_cold_records_empty_triple) {
     ex_test_idx_close(idx);
 }
 
-/* ── CF-2d: injected-seal retry (the deterministic EBUSY legs) ─────── */
+/* ── CF-2d: injected seals, landed by the trylocked legs ───────────── */
 
-/* The CF-2c ex_collect_in_ino_locked scan absorbs an injected MID-WALK
- * EBUSY with the collect ctx PARTIALLY FILLED: arm N=1 so the SECOND
- * emitted record fires (1 record already collected). The scan-site
- * retry must fully reset the ctx and re-walk — a non-reset retry would
- * carry the stale record into the second attempt (4 collected -> a
- * duplicate paddr in the drop set / n == 4). The overwrite's
- * out_n_dropped == 3 EXACT + the knob's -1 post-state (the injection
- * provably fired) are the assertions; the overwrite's collect is the
- * FIRST hooked crossing in the op (deterministic placement). */
-STM_TEST(ex_cf2d_collect_scan_retries_mid_emit_reset) {
+/* The extent index resolves its engine inside an EBR pin that alone keeps
+ * it alive, so it waits out a seal with the engine's trylocked forms and
+ * its backoff (OPEN-BUGS (dz), its second part). The locked-leg hook
+ * counts the legs that landed an op. */
+static atomic_int ex_legs;
+
+static void ex_leg_count(stm_btree_engine *eng, void *arg)
+{
+    (void)eng;
+    (void)arg;
+    atomic_fetch_add(&ex_legs, 1);
+}
+
+/* The per-ino collect's wait-free scan meets an injected seal at its
+ * SECOND emission, one record already collected; its trylocked leg goes on
+ * after that record, so the overwrite drops each of the three exactly once
+ * (a leg that started over, or a try that kept a partial collect, would
+ * collect four). The knob's -1 post-state shows the injection fired; the
+ * overwrite's collect is the FIRST hooked crossing in the op. */
+STM_TEST(ex_cf2d_collect_scan_resumes_after_a_mid_emit_seal) {
     stm_extent_index *idx = ex_test_idx(0);
 
     STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 0,        4096, 0xAA, 0));
     STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 4096,     4096, 0xBB, 0));
     STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 4096 * 2, 4096, 0xCC, 0));
 
+    atomic_store(&ex_legs, 0);
+    stm_btree_engine_set_locked_leg_hook_for_test(ex_leg_count, NULL);
     atomic_store(&eng_test_busy_countdown, 1);
     uint64_t *dropped = NULL;
     size_t    n = 0;
     STM_ASSERT_OK(EX_OVERWRITE1(idx, 1, 1, 0, 4096 * 3, 0xDD, 0,
                                           &dropped, &n));
+    stm_btree_engine_set_locked_leg_hook_for_test(NULL, NULL);
     STM_ASSERT_EQ((long long)atomic_load(&eng_test_busy_countdown),
                   (long long)-1);
+    STM_ASSERT_EQ(atomic_load(&ex_legs), 1);
     STM_ASSERT_EQ(n, (size_t)3);
     bool seen_aa = false, seen_bb = false, seen_cc = false;
     for (size_t i = 0; i < n; i++) {
@@ -1652,23 +1669,308 @@ STM_TEST(ex_cf2d_collect_scan_retries_mid_emit_reset) {
     ex_test_idx_close(idx);
 }
 
-/* The extent INSERT funnel's bounded retry: on an EMPTY dataset the
- * insert's pre-check walks (cross-pool paddr + per-ino overlap) emit
- * nothing, so the FIRST hooked crossing is ex_engine_put's insert —
- * arm N=0 lands the fire there deterministically. The insert still
- * lands + counts. */
-STM_TEST(ex_cf2d_put_funnel_retries_injected_ebusy) {
+/* On an EMPTY dataset the insert's pre-check walks (cross-pool paddr +
+ * per-ino overlap) emit nothing, so the FIRST hooked crossing is
+ * ex_engine_put's insert: arm N=0 and the seal lands there; the trylocked
+ * leg lands the insert. */
+STM_TEST(ex_cf2d_put_funnel_lands_an_injected_seal) {
     stm_extent_index *idx = ex_test_idx(0);
 
+    atomic_store(&ex_legs, 0);
+    stm_btree_engine_set_locked_leg_hook_for_test(ex_leg_count, NULL);
     atomic_store(&eng_test_busy_countdown, 0);
     STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 0, 4096, 0xAA, 0));
+    stm_btree_engine_set_locked_leg_hook_for_test(NULL, NULL);
     STM_ASSERT_EQ((long long)atomic_load(&eng_test_busy_countdown),
                   (long long)-1);
+    STM_ASSERT_EQ(atomic_load(&ex_legs), 1);
 
     size_t cnt = 0;
     STM_ASSERT_OK(stm_extent_count_for_ino(idx, 1, 1, &cnt));
     STM_ASSERT_EQ(cnt, (size_t)1);
 
+    ex_test_idx_close(idx);
+}
+
+static bool ex_count_iter(const stm_extent_record *e, void *ctx)
+{
+    (void)e;
+    (*(size_t *)ctx)++;
+    return true;
+}
+
+/* Every wait-free try busy (both CF-2d knobs at -2): each engine op the
+ * index makes lands in a trylocked leg, and every answer is the one a
+ * quiet engine gives. Before the fix each answered STM_EBUSY at its bound. */
+STM_TEST(ex_cf2d_every_op_lands_when_every_wait_free_try_is_busy) {
+    stm_extent_index *idx = ex_test_idx(0);
+    stm_ebr_thread *ebr = stm_ebr_thread_current();
+    STM_ASSERT(ebr != NULL);
+
+    atomic_store(&ex_legs, 0);
+    stm_btree_engine_set_locked_leg_hook_for_test(ex_leg_count, NULL);
+    atomic_store(&eng_test_busy_countdown, -2);
+    atomic_store(&eng_test_lookup_busy_countdown, -2);
+    stm_status w1 = EX_WRITE1(idx, 1, 1, 0,    4096, 0xAA, 0);
+    stm_status w2 = EX_WRITE1(idx, 1, 1, 4096, 4096, 0xBB, 0);
+    stm_status w3 = EX_WRITE1(idx, 1, 2, 0,    4096, 0xCC, 0);
+    uint64_t *dropped = NULL;
+    size_t n = 0;
+    stm_status ow = EX_OVERWRITE1(idx, 1, 1, 4096, 4096, 0xDD, 0,
+                                  &dropped, &n);
+    uint64_t ow_dropped = n == 1 ? dropped[0] : 0;
+    free_dropped(&dropped, &n);
+    stm_extent_record a, b, c;
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    memset(&c, 0, sizeof c);
+    stm_status la = stm_extent_lookup_at(idx, 1, 1, 4096 + 10, &a);
+    stm_ebr_enter(ebr);
+    stm_status lc = stm_extent_lookup_at_concurrent(idx, ebr, 1, 1, 10, &b);
+    stm_ebr_exit(ebr);
+    stm_status lp = stm_extent_lookup_by_paddr(idx, 0xCC, &c);
+    size_t cnt = 0, upto = 0, iter = 0;
+    stm_status cf = stm_extent_count_for_ino(idx, 1, 1, &cnt);
+    stm_status cu = stm_extent_count_for_ino_upto(idx, 1, 1, 10, &upto);
+    stm_status it = stm_extent_iter_ds(idx, 1, ex_count_iter, &iter);
+    bool cold = true;
+    stm_status hc = stm_extent_ds_has_cold(idx, 1, &cold);
+    stm_status df = stm_extent_delete_file(idx, 1, 2, &dropped, &n);
+    size_t df_n = n;
+    free_dropped(&dropped, &n);
+    atomic_store(&eng_test_busy_countdown, -1);
+    atomic_store(&eng_test_lookup_busy_countdown, -1);
+    stm_btree_engine_set_locked_leg_hook_for_test(NULL, NULL);
+    int legs = atomic_load(&ex_legs);
+    stm_test_info("every wait-free try busy: %d legs", legs);
+
+    STM_ASSERT_OK(w1);
+    STM_ASSERT_OK(w2);
+    STM_ASSERT_OK(w3);
+    STM_ASSERT_OK(ow);
+    STM_ASSERT_EQ(ow_dropped, (uint64_t)0xBB);
+    STM_ASSERT_OK(la);
+    STM_ASSERT_EQ(a.paddrs[0], (uint64_t)0xDD);
+    STM_ASSERT_OK(lc);
+    STM_ASSERT_EQ(b.paddrs[0], (uint64_t)0xAA);
+    STM_ASSERT_OK(lp);
+    STM_ASSERT_EQ(c.ino, (uint64_t)2);
+    STM_ASSERT_OK(cf);
+    STM_ASSERT_EQ(cnt, (size_t)2);
+    STM_ASSERT_OK(cu);
+    STM_ASSERT_EQ(upto, (size_t)2);
+    STM_ASSERT_OK(it);
+    STM_ASSERT_EQ(iter, (size_t)3);
+    STM_ASSERT_OK(hc);
+    STM_ASSERT_FALSE(cold);
+    STM_ASSERT_OK(df);
+    STM_ASSERT_EQ(df_n, (size_t)1);
+    STM_ASSERT(legs >= 11);
+    ex_test_idx_close(idx);
+}
+
+/* A seal holds the engine's serial_mu; here a thread holds it. With every
+ * wait-free try busy, each try finds serial_mu held and answers STM_EBUSY,
+ * and the index backs off and goes again rather than answering; the
+ * second such answer lets serial_mu go, and the op lands. One hold per op,
+ * so the op's FIRST waiting loop is the one that waits: the write and
+ * overwrite rows first reach the testing build's global-walk oracle (the
+ * lookup_by_paddr row's loop), the count and delete_file rows the per-ino
+ * collect, migrate_to_cold ex_engine_get; the put and del loops wait in
+ * ex_cf2d_put_and_del_loops_wait_while_serial_mu_is_held. */
+typedef struct {
+    pthread_mutex_t   mu;
+    pthread_cond_t    cv;
+    stm_btree_engine *eng;
+    bool              holding;
+    bool              release;
+    bool              timed_out;
+    int               busy;
+    int               release_at;
+} ex_holder;
+
+static struct timespec ex_deadline(void)
+{
+    struct timespec at = { 0 };
+    (void)clock_gettime(CLOCK_REALTIME, &at);
+    at.tv_sec += 10;
+    return at;
+}
+
+static void *ex_hold_thread(void *arg)
+{
+    ex_holder *h = arg;
+    pthread_mutex_lock(&h->eng->serial_mu);
+    pthread_mutex_lock(&h->mu);
+    h->holding = true;
+    pthread_cond_broadcast(&h->cv);
+    struct timespec at = ex_deadline();
+    while (!h->release) {
+        if (pthread_cond_timedwait(&h->cv, &h->mu, &at) == ETIMEDOUT) {
+            h->timed_out = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&h->mu);
+    pthread_mutex_unlock(&h->eng->serial_mu);
+    return NULL;
+}
+
+static void ex_busy_hook(stm_btree_engine *eng, void *arg)
+{
+    ex_holder *h = arg;
+    pthread_mutex_lock(&h->mu);
+    if (eng == h->eng && ++h->busy >= h->release_at) {
+        h->release = true;
+        pthread_cond_broadcast(&h->cv);
+    }
+    pthread_mutex_unlock(&h->mu);
+}
+
+/* serial_mu held by a thread of its own until the busy hook has seen
+ * `release_at` answers; false if it never took hold. */
+static bool ex_hold_begin(ex_holder *h, pthread_t *t, stm_btree_engine *eng,
+                          int release_at)
+{
+    memset(h, 0, sizeof *h);
+    pthread_mutex_init(&h->mu, NULL);
+    pthread_cond_init(&h->cv, NULL);
+    h->eng = eng;
+    h->release_at = release_at;
+    if (pthread_create(t, NULL, ex_hold_thread, h) != 0) return false;
+    pthread_mutex_lock(&h->mu);
+    struct timespec at = ex_deadline();
+    while (!h->holding) {
+        if (pthread_cond_timedwait(&h->cv, &h->mu, &at) == ETIMEDOUT) break;
+    }
+    bool held = h->holding;
+    pthread_mutex_unlock(&h->mu);
+    stm_btree_engine_set_trylock_busy_hook_for_test(ex_busy_hook, h);
+    return held;
+}
+
+static void ex_hold_end(ex_holder *h, pthread_t t)
+{
+    pthread_mutex_lock(&h->mu);
+    h->release = true;
+    pthread_cond_broadcast(&h->cv);
+    pthread_mutex_unlock(&h->mu);
+    pthread_join(t, NULL);
+    stm_btree_engine_set_trylock_busy_hook_for_test(NULL, NULL);
+    pthread_cond_destroy(&h->cv);
+    pthread_mutex_destroy(&h->mu);
+}
+
+STM_TEST(ex_cf2d_every_loop_waits_while_serial_mu_is_held) {
+    stm_extent_index *idx = ex_test_idx(0);
+    STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 0, 4096, 0xAA, 0));
+    STM_ASSERT_OK(EX_WRITE1(idx, 1, 2, 0, 4096, 0xCC, 0));
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_dataset_index_get_engine(ex_g_fx_ds_idx, 1, &eng));
+
+    static const char *const what[] = {
+        "write", "overwrite", "count_upto", "iter_ds", "has_cold",
+        "lookup_by_paddr", "count", "migrate_to_cold", "delete_file" };
+    const int n_ops = (int)(sizeof what / sizeof what[0]);
+    for (int op = 0; op < n_ops; op++) {
+        ex_holder h;
+        pthread_t t;
+        bool held = ex_hold_begin(&h, &t, eng, 2);
+        atomic_store(&eng_test_busy_countdown, -2);
+        atomic_store(&eng_test_lookup_busy_countdown, -2);
+        stm_status rc = STM_EINVAL;
+        uint64_t *dropped = NULL;
+        size_t n = 0, cnt = 0;
+        bool cold = true;
+        stm_extent_record e;
+        memset(&e, 0, sizeof e);
+        uint64_t paddrs[STM_EXTENT_MAX_REPLICAS] = { 0 };
+        uint8_t n_rep = 0;
+        static const uint8_t hash[STM_EXTENT_HASH_LEN] = { 0x5A };
+        switch (op) {
+        case 0: rc = EX_WRITE1(idx, 1, 1, 4096, 4096, 0xBB, 0); break;
+        case 1: rc = EX_OVERWRITE1(idx, 1, 1, 4096, 4096, 0xDD, 0,
+                                   &dropped, &n);
+                break;
+        case 2: rc = stm_extent_count_for_ino_upto(idx, 1, 1, 10, &cnt);
+                break;
+        case 3: rc = stm_extent_iter_ds(idx, 1, ex_count_iter, &cnt); break;
+        case 4: rc = stm_extent_ds_has_cold(idx, 1, &cold); break;
+        case 5: rc = stm_extent_lookup_by_paddr(idx, 0xCC, &e); break;
+        case 6: rc = stm_extent_count_for_ino(idx, 1, 1, &cnt); break;
+        case 7: rc = stm_extent_migrate_to_cold(idx, 1, 2, 0, 4096, hash, 0,
+                                                0, 1, 2, 0, 0, paddrs,
+                                                &n_rep);
+                break;
+        default: rc = stm_extent_delete_file(idx, 1, 2, &dropped, &n); break;
+        }
+        atomic_store(&eng_test_busy_countdown, -1);
+        atomic_store(&eng_test_lookup_busy_countdown, -1);
+        ex_hold_end(&h, t);
+        free_dropped(&dropped, &n);
+        stm_test_info("%s beside a held serial_mu: rc %d, busy answers %d",
+                      what[op], (int)rc, h.busy);
+        STM_ASSERT_TRUE(held);
+        STM_ASSERT_OK(rc);
+        STM_ASSERT(h.busy >= 2);
+        STM_ASSERT_FALSE(h.timed_out);
+        if (op == 5) STM_ASSERT_EQ(e.ino, (uint64_t)2);
+        if (op == 6) STM_ASSERT_EQ(cnt, (size_t)2);
+    }
+    stm_extent_record e;
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, 1, 1, 4096, &e));
+    STM_ASSERT_EQ(e.paddrs[0], (uint64_t)0xDD);
+    ex_test_idx_close(idx);
+}
+
+/* The insert and delete loops come after an op's walks, so each is given
+ * the one seal of the op: on an empty pool the write's walks emit nothing
+ * and its insert is the knob's first crossing; a one-record ino's delete
+ * comes after the collect's one emission. The single busy answer is waited
+ * out with serial_mu held, and the op lands on its next try. */
+STM_TEST(ex_cf2d_put_and_del_loops_wait_while_serial_mu_is_held) {
+    stm_extent_index *idx = ex_test_idx(0);
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_dataset_index_get_engine(ex_g_fx_ds_idx, 1, &eng));
+
+    ex_holder h;
+    pthread_t t;
+    bool held = ex_hold_begin(&h, &t, eng, 1);
+    atomic_store(&eng_test_busy_countdown, 0);
+    stm_status wr = EX_WRITE1(idx, 1, 1, 0, 4096, 0xAA, 0);
+    int wr_knob = atomic_load(&eng_test_busy_countdown);
+    atomic_store(&eng_test_busy_countdown, -1);
+    ex_hold_end(&h, t);
+    int wr_busy = h.busy;
+    bool wr_late = h.timed_out;
+
+    bool held2 = ex_hold_begin(&h, &t, eng, 1);
+    atomic_store(&eng_test_busy_countdown, 1);
+    uint64_t *dropped = NULL;
+    size_t n = 0;
+    stm_status df = stm_extent_delete_file(idx, 1, 1, &dropped, &n);
+    int df_knob = atomic_load(&eng_test_busy_countdown);
+    atomic_store(&eng_test_busy_countdown, -1);
+    ex_hold_end(&h, t);
+    size_t df_n = n;
+    free_dropped(&dropped, &n);
+    stm_test_info("insert: rc %d busy %d knob %d; delete: rc %d busy %d "
+                  "knob %d dropped %zu", (int)wr, wr_busy, wr_knob, (int)df,
+                  h.busy, df_knob, df_n);
+
+    STM_ASSERT_TRUE(held && held2);
+    STM_ASSERT_OK(wr);
+    STM_ASSERT_EQ(wr_busy, 1);
+    STM_ASSERT_EQ(wr_knob, -1);
+    STM_ASSERT_FALSE(wr_late);
+    STM_ASSERT_OK(df);
+    STM_ASSERT_EQ(h.busy, 1);
+    STM_ASSERT_EQ(df_knob, -1);
+    STM_ASSERT_FALSE(h.timed_out);
+    STM_ASSERT_EQ(df_n, (size_t)1);
+    size_t cnt = 9;
+    STM_ASSERT_OK(stm_extent_count_for_ino(idx, 1, 1, &cnt));
+    STM_ASSERT_EQ(cnt, (size_t)0);
     ex_test_idx_close(idx);
 }
 

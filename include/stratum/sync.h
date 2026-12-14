@@ -2767,8 +2767,7 @@ stm_status stm_sync_promote_policy_collect(stm_sync *s,
  * mid-step). All six transient modes -- a buffer `malloc` failing,
  * bdev_read non-OK, NULL bdev from `stm_pool_device_bdev`, zero
  * `stm_aead_tag_len`, and the second look's lookup failing (no EBR
- * handle, the engine busy past its retry bound, or an error such as
- * ENOMEM, EIO or ECORRUPT) -- charge to
+ * handle, or an error such as ENOMEM, EIO or ECORRUPT) -- charge to
  * STM_SCRUB_VERIFY_UNREPAIRABLE,
  * which is semantically a permanent data-loss attestation per ARCH
  * section 7.16.2. Operators MUST NOT alert solely on `blocks_unrepairable`

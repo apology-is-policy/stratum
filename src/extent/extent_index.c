@@ -137,7 +137,6 @@
 #include <stratum/types.h>
 
 #include <pthread.h>
-#include <sched.h>               /* sched_yield: CF-2c EBUSY retry */
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -295,8 +294,9 @@ static stm_status ex_engine_get(stm_extent_index *idx,
     stm_status ks = ex_encode_key(ino, off, key);
     if (ks != STM_OK) return ks;
 
-    /* 9.8-BE-fs-port (chunk 10): chain-aware _concurrent lookup + a
-     * self-entered EBR pin (value copied out under the pin).
+    /* The engine is resolved inside a self-entered EBR pin, which alone
+     * keeps it alive, so a seal is waited out by the trylocked form and
+     * the backoff (btree_engine.h); the value is copied out under the pin.
      * Non-reentrant caller contract -- see inode.c in_engine_get. */
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) return STM_ENOMEM;
@@ -304,14 +304,20 @@ static stm_status ex_engine_get(stm_extent_index *idx,
     bool found = false;
     void *vbuf = NULL;
     size_t vlen = 0;
-    stm_ebr_enter(ebr);
-    stm_btree_engine *eng = NULL;
-    stm_status es = ex_get_engine_pinned(idx, ebr, ds, &eng);
-    stm_status ls = STM_OK;
-    if (es == STM_OK)
-        ls = stm_btree_engine_lookup_concurrent(eng, ebr, key, EX_KEY_LEN,
-                                                &found, &vbuf, &vlen);
-    stm_ebr_exit(ebr);
+    stm_status es, ls;
+    uint32_t round = 0;
+    for (;;) {
+        stm_ebr_enter(ebr);
+        stm_btree_engine *eng = NULL;
+        es = ex_get_engine_pinned(idx, ebr, ds, &eng);
+        ls = STM_OK;
+        if (es == STM_OK)
+            ls = stm_btree_engine_lookup_or_trylock(eng, ebr, key, EX_KEY_LEN,
+                                                    &found, &vbuf, &vlen);
+        stm_ebr_exit(ebr);
+        if (es != STM_OK || ls != STM_EBUSY) break;
+        stm_btree_engine_backoff(&round);
+    }
     if (es == STM_ENOENT) return STM_OK;        /* dataset not present */
     if (es != STM_OK) return es;
     if (ls != STM_OK) return ls;
@@ -346,25 +352,24 @@ static stm_status ex_engine_put(stm_extent_index *idx,
     stm_status vs = ex_encode_value(r, val);
     if (vs != STM_OK) return vs;
 
-    /* 9.8-BE-fs-port (chunk 10): CAS-prepend via _concurrent insert;
-     * self-entered EBR pin; non-reentrant caller contract. CF-2d:
-     * bounded whole-op retry on transient STM_EBUSY (fresh pin per
-     * attempt; see in_engine_put's rationale in inode.c). */
+    /* CAS-prepend through the trylocked insert, the engine resolved
+     * inside a self-entered EBR pin per try (as ex_engine_get);
+     * non-reentrant caller contract. */
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) return STM_ENOMEM;
-    stm_status rc = STM_EBUSY;
-    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
+    stm_status rc;
+    uint32_t round = 0;
+    for (;;) {
         stm_ebr_enter(ebr);
         stm_btree_engine *eng = NULL;
         rc = ex_get_engine_pinned(idx, ebr, r->dataset_id, &eng);
         if (rc == STM_OK)
-            rc = stm_btree_engine_insert_concurrent(eng, ebr, key,
+            rc = stm_btree_engine_insert_or_trylock(eng, ebr, key,
                                                     EX_KEY_LEN,
                                                     val, EX_VAL_LEN);
         stm_ebr_exit(ebr);
         if (rc != STM_EBUSY) break;
-        sched_yield();
+        stm_btree_engine_backoff(&round);
     }
     return rc;
 }
@@ -391,23 +396,22 @@ static stm_status ex_engine_del(stm_extent_index *idx,
      * contract. Extent needs STRUCTURAL removal (a stale extent record
      * would read back as a live extent -> data corruption); the flush
      * of a DELETE delta annihilates the base record, matching the
-     * serial delete's structural semantics (chunk-8 flush). CF-2d:
-     * bounded whole-op retry on transient STM_EBUSY (fresh pin per
-     * attempt; see in_engine_put's rationale in inode.c). */
+     * serial delete's structural semantics (chunk-8 flush). A seal is
+     * waited out as in ex_engine_put. */
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) return STM_ENOMEM;
-    stm_status rc = STM_EBUSY;
-    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
+    stm_status rc;
+    uint32_t round = 0;
+    for (;;) {
         stm_ebr_enter(ebr);
         stm_btree_engine *eng = NULL;
         rc = ex_get_engine_pinned(idx, ebr, ds, &eng);
         if (rc == STM_OK)
-            rc = stm_btree_engine_delete_concurrent(eng, ebr, key,
+            rc = stm_btree_engine_delete_or_trylock(eng, ebr, key,
                                                     EX_KEY_LEN);
         stm_ebr_exit(ebr);
         if (rc != STM_EBUSY) break;
-        sched_yield();
+        stm_btree_engine_backoff(&round);
     }
     return rc;
 }
@@ -479,12 +483,11 @@ static int ex_collect_cb(const void *k, size_t klen,
  * CF-2c: EBR-pinned concurrent scan (no serial_mu — the per-ino collect
  * runs on EVERY RMW write/truncate, the hottest of the four write-path
  * scan families; a serial walk here suppresses the mini-consolidation
- * under the pool; cf-2-design.md section 6a). A mid-walk seal surfaces
- * STM_EBUSY; bounded whole-scan retry with a fresh EBR pin + a fully
- * reset collect ctx per attempt (an EBUSY'd walk leaves a PARTIAL
- * collect — re-emitting into it would duplicate records), honest
- * STM_EBUSY at the bound. Every caller (read- and write-shaped) already
- * propagates non-OK. */
+ * under the pool; cf-2-design.md section 6a). A seal the wait-free walk
+ * gives up on is waited out by the trylocked scan and the backoff, with a
+ * fresh EBR pin and a fully reset collect ctx per try (a try that answers
+ * STM_EBUSY may leave a PARTIAL collect, and re-emitting into it would
+ * duplicate records). */
 static stm_status ex_collect_in_ino_locked(stm_extent_index *idx,
                                             uint64_t ds, uint64_t ino,
                                             ex_collect_ctx *out_ctx) {
@@ -501,9 +504,9 @@ static stm_status ex_collect_in_ino_locked(stm_extent_index *idx,
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) return STM_ENOMEM;
     stm_status ss = STM_EBUSY;
-    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
-        /* Reset any partial collect from an EBUSY'd prior walk. */
+    uint32_t round = 0;
+    for (;;) {
+        /* Reset any partial collect from a busy prior try. */
         free(out_ctx->records);
         free(out_ctx->offs);
         memset(out_ctx, 0, sizeof *out_ctx);
@@ -512,7 +515,7 @@ static stm_status ex_collect_in_ino_locked(stm_extent_index *idx,
         stm_btree_engine *eng = NULL;
         stm_status es = ex_get_engine_pinned(idx, ebr, ds, &eng);
         if (es == STM_OK)
-            ss = stm_btree_engine_scan_range_concurrent(eng, ebr,
+            ss = stm_btree_engine_scan_range_or_trylock(eng, ebr,
                                                         lo, EX_KEY_LEN,
                                                         hi, EX_KEY_LEN,
                                                         ex_collect_cb, out_ctx);
@@ -520,7 +523,7 @@ static stm_status ex_collect_in_ino_locked(stm_extent_index *idx,
         if (es == STM_ENOENT) return STM_OK;    /* empty — no records */
         if (es != STM_OK) return es;
         if (ss != STM_EBUSY) break;
-        sched_yield();
+        stm_btree_engine_backoff(&round);
     }
     if (ss != STM_OK) {
         free(out_ctx->records);
@@ -664,9 +667,10 @@ static int ex_global_scan_adapter(const void *k, size_t klen,
  *     stm_xattr_list-fallback trade. Their callers hold fs->global or
  *     run at mount, which is what keeps the engine alive.
  *
- *   true — the CF-2c EBR-pinned concurrent scan + bounded whole-scan
- *     EBUSY retry, PER DATASET. REQUIRES a re-emission-safe callback:
- *     a transient mid-walk seal re-walks THAT dataset from scratch,
+ *   true — the CF-2c EBR-pinned trylocked scan, PER DATASET, a busy
+ *     try backed off and gone again with no bound (btree_engine.h).
+ *     REQUIRES a re-emission-safe callback: a try that finds serial_mu
+ *     held re-walks THAT dataset from scratch,
  *     so the callback must accumulate monotonically / idempotently
  *     (ex_check_record_cb qualifies — it only ever sets
  *     collision = true / cohabit_ok = false). For the TESTING write
@@ -736,9 +740,8 @@ static stm_status ex_global_walk_damage_locked(stm_extent_index *idx,
                                              &gc);
         } else {
             stm_status es = STM_OK;
-            ss = STM_EBUSY;
-            for (uint32_t attempt = 0;
-                 attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX; attempt++) {
+            uint32_t round = 0;
+            for (;;) {
                 gc = (ex_global_scan_ctx){ .user_cb = cb, .user_ctx = ctx,
                                              .ds = ds, .user_signal = 0,
                                              .err = STM_OK };
@@ -747,13 +750,13 @@ static stm_status ex_global_walk_damage_locked(stm_extent_index *idx,
                 es = stm_dataset_index_get_engine_pinned(idx->ds_idx, ebr,
                                                          ds, &eng);
                 ss = (es == STM_OK)
-                   ? stm_btree_engine_scan_range_concurrent(
+                   ? stm_btree_engine_scan_range_or_trylock(
                          eng, ebr, lo, EX_KEY_LEN, hi, EX_KEY_LEN,
                          ex_global_scan_adapter, &gc)
                    : es;
                 stm_ebr_exit(ebr);
                 if (ss != STM_EBUSY) break;
-                sched_yield();
+                stm_btree_engine_backoff(&round);
             }
             if (es == STM_ENOENT) continue;    /* concurrent destroy; skip */
         }
@@ -2769,7 +2772,7 @@ static stm_status ex_lookup_at_concurrent_impl(const stm_extent_index *idx,
         .ds = dataset_id, .target_off = off,
         .hit = {0}, .found = false, .err = STM_OK, .next = UINT64_MAX,
     };
-    stm_status ss = stm_btree_engine_scan_range_concurrent(
+    stm_status ss = stm_btree_engine_scan_range_or_trylock(
         eng, ebr, lo, EX_KEY_LEN, hi, EX_KEY_LEN,
         ex_concurrent_lookup_cb, &c);
     if (ss != STM_OK) return ss;
@@ -2968,7 +2971,8 @@ static void ex_iter_emit_sorted(ex_collect_ctx *c, stm_extent_iter_cb cb, void *
  * error stands: a dataset destroyed under it is found gone, which is a
  * dataset with no records, as one destroyed before the walk began, and a tree
  * replaced under it is read whole. A second failure is a read or decode error
- * of the walk's own, and stands. A busy engine retries apart from that. */
+ * of the walk's own, and stands. A seal is waited out apart from that, by
+ * the trylocked scan and the backoff, with no bound. */
 stm_status stm_extent_iter_ds(const stm_extent_index *idx,
                                   uint64_t dataset_id,
                                   stm_extent_iter_cb cb, void *ctx) {
@@ -2993,7 +2997,7 @@ stm_status stm_extent_iter_ds(const stm_extent_index *idx,
     ex_collect_ctx c;
     memset(&c, 0, sizeof c);
     stm_status ss = STM_EBUSY;
-    uint32_t busy = 0;
+    uint32_t round = 0;
     unsigned failed = 0;
     bool gone = false;
     for (;;) {
@@ -3009,7 +3013,7 @@ stm_status stm_extent_iter_ds(const stm_extent_index *idx,
 #ifdef STRATUM_BUILD_TESTING_HOOKS
             c.eng = eng;
 #endif
-            ss = stm_btree_engine_scan_range_concurrent(eng, ebr,
+            ss = stm_btree_engine_scan_range_or_trylock(eng, ebr,
                                                         lo, EX_KEY_LEN,
                                                         hi, EX_KEY_LEN,
                                                         ex_collect_cb, &c);
@@ -3018,12 +3022,8 @@ stm_status stm_extent_iter_ds(const stm_extent_index *idx,
         stm_ebr_exit(ebr);
         if (rs != STM_OK) { ss = rs; gone = rs == STM_ENOENT; break; }
         if (ss == STM_OK) break;
-        if (ss == STM_EBUSY) {
-            if (++busy >= STM_BTREE_ENGINE_EBUSY_RETRY_MAX) break;
-        } else if (++failed > 1u) {
-            break;
-        }
-        sched_yield();
+        if (ss != STM_EBUSY && ++failed > 1u) break;
+        stm_btree_engine_backoff(&round);
     }
     if (gone) {
         memset(&c, 0, sizeof c);
@@ -3043,6 +3043,10 @@ stm_status stm_extent_iter_ds(const stm_extent_index *idx,
 /* Records one slice of the COLD scan reads inside its EBR pin; the next
  * slice takes a fresh pin and resolves the engine again. */
 #define EX_COLD_SLICE_RECORDS 256u
+
+/* Slices of stm_extent_ds_has_cold in a row that met a retired engine's
+ * reused node with no record read past between them. */
+#define EX_COLD_STALE_MAX 64u
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
 static _Atomic(uint32_t) cold_slice_for_test;
@@ -3136,8 +3140,8 @@ stm_status stm_extent_ds_has_cold(const stm_extent_index *idx,
     if (ts != 0u) slice = ts;
 #endif
 
-    /* Failures in a row with no record read past between them. */
-    uint32_t busy = 0, stale = 0;
+    /* Waits, and stale reads, since the last record read past. */
+    uint32_t round = 0, stale = 0;
     for (;;) {
         ex_find_cold_ctx c;
         memset(&c, 0, sizeof c);
@@ -3152,7 +3156,7 @@ stm_status stm_extent_ds_has_cold(const stm_extent_index *idx,
 #ifdef STRATUM_BUILD_TESTING_HOOKS
             c.eng = eng;
 #endif
-            ss = stm_btree_engine_scan_range_concurrent(eng, ebr,
+            ss = stm_btree_engine_scan_range_or_trylock(eng, ebr,
                                                         lo, EX_KEY_LEN,
                                                         hi, EX_KEY_LEN,
                                                         ex_find_cold_cb, &c);
@@ -3170,20 +3174,16 @@ stm_status stm_extent_ds_has_cold(const stm_extent_index *idx,
         if (c.have_last) {
             memcpy(lo, c.last, EX_KEY_LEN);
             if (!ex_key_after(lo)) return STM_OK;
-            busy = 0;
+            round = 0;
             stale = 0;
         }
         if (ss == STM_OK) {
             if (c.n < slice) return STM_OK;
             continue;
         }
-        if (ss == STM_EBUSY) {
-            if (++busy >= STM_BTREE_ENGINE_EBUSY_RETRY_MAX) return ss;
-        } else if (!retired ||
-                   ++stale >= STM_BTREE_ENGINE_EBUSY_RETRY_MAX) {
+        if (ss != STM_EBUSY && (!retired || ++stale >= EX_COLD_STALE_MAX))
             return ss;
-        }
-        sched_yield();
+        stm_btree_engine_backoff(&round);
     }
 }
 
@@ -3300,18 +3300,18 @@ stm_status stm_extent_count_for_ino_upto(const stm_extent_index *idx,
         must_unlock(lock);
         return STM_ENOMEM;
     }
-    /* As ex_collect_in_ino_locked: a fresh pin and count per attempt. */
+    /* As ex_collect_in_ino_locked: a fresh pin and count per try. */
     ex_count_upto_ctx c = { .n = 0, .limit = limit, .err = STM_OK };
-    stm_status ss = STM_EBUSY;
-    for (uint32_t attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
+    stm_status ss;
+    uint32_t round = 0;
+    for (;;) {
         c.n = 0;
         c.err = STM_OK;
         stm_ebr_enter(ebr);
         stm_btree_engine *eng = NULL;
         stm_status es = ex_get_engine_pinned(m, ebr, dataset_id, &eng);
         ss = es == STM_OK
-           ? stm_btree_engine_scan_range_concurrent(eng, ebr,
+           ? stm_btree_engine_scan_range_or_trylock(eng, ebr,
                                                     lo, EX_KEY_LEN,
                                                     hi, EX_KEY_LEN,
                                                     ex_count_upto_cb, &c)
@@ -3319,7 +3319,7 @@ stm_status stm_extent_count_for_ino_upto(const stm_extent_index *idx,
         stm_ebr_exit(ebr);
         if (es == STM_ENOENT) { must_unlock(lock); return STM_OK; }
         if (ss != STM_EBUSY) break;
-        sched_yield();
+        stm_btree_engine_backoff(&round);
     }
     must_unlock(lock);
     if (ss != STM_OK) return ss;

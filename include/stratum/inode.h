@@ -627,8 +627,8 @@ stm_status stm_inode_pin(stm_inode_index *idx, uint64_t dataset_id,
 /*
  * stm_inode_pin that never waits for the per-inode lock: when another
  * holder has it, returns STM_EBUSY with nothing pinned. Every other
- * refusal is stm_inode_pin's, so STM_EBUSY can also come from the index
- * (its seal-retry bound). For a caller that may hold what the lock's
+ * refusal is stm_inode_pin's (whose index waits a seal out, so STM_EBUSY
+ * means only the held lock). For a caller that may hold what the lock's
  * holder waits for.
  */
 STM_MUST_USE
@@ -864,8 +864,8 @@ void stm_inode_dsstate_forget(stm_inode_index *idx, uint64_t dataset_id);
  * scan cannot see a record a retire deleted this mount.
  *
  * Returns STM_EINVAL on NULL idx / dataset_id 0 / no dataset index,
- * STM_ENOMEM, or the scan's error (STM_EBUSY past the retry bound,
- * STM_ECORRUPT on a bad record); on a scan error only the retired floors
+ * STM_ENOMEM, or the scan's error (STM_ECORRUPT on a bad record; a seal
+ * is waited out); on a scan error only the retired floors
  * have been folded in.
  */
 STM_MUST_USE

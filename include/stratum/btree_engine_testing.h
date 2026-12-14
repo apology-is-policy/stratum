@@ -108,6 +108,11 @@ void stm_btree_engine_set_mini_seal_hook_for_test(
     stm_btree_engine_seal_hook fn, void *arg);
 void stm_btree_engine_set_locked_leg_hook_for_test(
     stm_btree_engine_seal_hook fn, void *arg);
+/* The trylock-busy hook is called by a trylocked form that finds serial_mu
+ * held, before it answers STM_EBUSY; a trylocked form that takes serial_mu
+ * calls the locked-leg hook while holding it. NULL clears it. */
+void stm_btree_engine_set_trylock_busy_hook_for_test(
+    stm_btree_engine_seal_hook fn, void *arg);
 
 /* Called by a concurrent write between its CAS onto the chain and its
  * count in the totals a commit reads before its head. NULL clears it. */

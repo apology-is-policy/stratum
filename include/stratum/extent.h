@@ -564,9 +564,9 @@ stm_status stm_extent_shift_range_keys(stm_extent_index *idx,
  *
  * Peek-then-allocate-then-into under one outer lock (stm_sync_truncate's
  * pattern) cannot fail for want of a buffer. Each record's delete still
- * prepends a delta in the engine, which can fail (STM_ENOMEM, or
- * STM_EBUSY past the retry bound): before any record went the index is
- * unchanged; after, the call answers STM_EWEDGED.
+ * prepends a delta in the engine, which can fail (STM_ENOMEM; a seal is
+ * waited out): before any record went the index is unchanged; after, the
+ * call answers STM_EWEDGED.
  *
  * Returns:
  *   STM_OK         — drops committed; *out_n_dropped populated;
@@ -1099,6 +1099,11 @@ stm_status stm_extent_lookup_or_next(const stm_extent_index *idx,
  *     dataset engine (stm_dataset_index_get_engine_pinned), so hold
  *     no EBR-protected pointer across it.
  *
+ *   - A seal the wait-free scan gives up on is met by a TRY of the
+ *     engine's serial_mu (stm_btree_engine_scan_range_or_trylock), so
+ *     STM_EBUSY means only that serial_mu was held: leave the pin, wait
+ *     in stm_btree_engine_backoff, and call again.
+ *
  *   - No internal lock is taken on the extent index. Concurrency-safety
  *     of the lookup rests on the engine's MVCC publish (LF-2) and the
  *     EBR pin; same writer-vs-base-node tear caveat as the other
@@ -1198,8 +1203,8 @@ stm_status stm_extent_iter(const stm_extent_index *idx,
  * has no records (STM_OK, no callback); a walk that fails after its tree
  * was replaced walks the new one.
  *
- * Returns STM_OK, STM_EINVAL, STM_ENOMEM, STM_EBUSY past the bounded
- * retry, or the scan's error.
+ * Returns STM_OK, STM_EINVAL, STM_ENOMEM, or the scan's error (a seal is
+ * waited out).
  */
 STM_MUST_USE
 stm_status stm_extent_iter_ds(const stm_extent_index *idx,
@@ -1217,9 +1222,9 @@ stm_status stm_extent_iter_ds(const stm_extent_index *idx,
  * moved behind the scan (a shift of keys, a rollback's older tree), which
  * the login's promote, the only caller, takes up at the next login. A
  * dataset absent, or destroyed under the scan, holds none (STM_OK, false).
- * Returns STM_EINVAL on NULL or dataset 0, STM_ENOMEM, STM_EBUSY past the
- * bounded retry, or the scan's error (STM_ECORRUPT from a live engine;
- * from a retired one the scan resolves the engine again).
+ * Returns STM_EINVAL on NULL or dataset 0, STM_ENOMEM, or the scan's error
+ * (STM_ECORRUPT from a live engine; from a retired one the scan resolves
+ * the engine again; a seal is waited out).
  */
 STM_MUST_USE
 stm_status stm_extent_ds_has_cold(const stm_extent_index *idx,

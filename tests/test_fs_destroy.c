@@ -2252,11 +2252,12 @@ STM_TEST(login_cold_scan_resumes_at_the_next_key_in_the_engines_order)
     ds_done();
 }
 
-/* A slice that answers STM_EBUSY goes again, at most
- * STM_BTREE_ENGINE_EBUSY_RETRY_MAX times in a row with no record read past
- * between them: past ~70 records, one record a slice and one busy answer
- * before each, the scan still finds the COLD record at the end; with every
- * emission busy it answers STM_EBUSY. */
+/* A slice whose wait-free scan meets a seal is read in the trylocked leg
+ * (OPEN-BUGS (dz), its second part), so the scan goes on to the COLD
+ * record at the end: with one injected seal before each of ~70 records,
+ * every slice lands in a leg; with every wait-free emission busy, the same.
+ * The migrate that makes the COLD record runs with every wait-free try
+ * busy too, through the extent index's lookup, collect, put and delete. */
 typedef struct {
     uint64_t ds;
     unsigned visits;
@@ -2264,6 +2265,7 @@ typedef struct {
 } ds_busy_scan;
 
 static _Thread_local bool ds_is_busy_scanner;
+static atomic_int ds_legs;
 
 static stm_status ds_count_walk(uint64_t ds, const stm_btree_engine *eng,
                                 void *arg)
@@ -2275,7 +2277,14 @@ static stm_status ds_count_walk(uint64_t ds, const stm_btree_engine *eng,
     return STM_OK;
 }
 
-STM_TEST(login_cold_scan_counts_busy_tries_from_its_last_progress)
+static void ds_leg_count(stm_btree_engine *eng, void *arg)
+{
+    (void)eng;
+    (void)arg;
+    if (ds_is_busy_scanner) atomic_fetch_add(&ds_legs, 1);
+}
+
+STM_TEST(login_cold_scan_lands_every_busy_slice)
 {
     ds_pool p;
     stm_fs *fs = ds_build("dst_cold_busy", 0, &p);
@@ -2293,7 +2302,17 @@ STM_TEST(login_cold_scan_counts_busy_tries_from_its_last_progress)
     memset(g_rec, 'Z', sizeof g_rec);
     STM_ASSERT_OK(stm_fs_write(fs, p.b, z, 0, g_rec, sizeof g_rec));
     STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, p.b, z));
+    stm_btree_engine_set_locked_leg_hook_for_test(ds_leg_count, NULL);
+    ds_is_busy_scanner = true;
+    atomic_store(&ds_legs, 0);
+    atomic_store(&eng_test_busy_countdown, -2);
+    atomic_store(&eng_test_lookup_busy_countdown, -2);
+    stm_status mig = stm_fs_migrate_to_cold(fs, p.b, z);
+    atomic_store(&eng_test_busy_countdown, -1);
+    atomic_store(&eng_test_lookup_busy_countdown, -1);
+    const int mig_legs = atomic_load(&ds_legs);
+    ds_is_busy_scanner = false;
+    STM_ASSERT_OK(mig);
     STM_ASSERT_OK(stm_fs_commit(fs));
     stm_sync *s = stm_fs_sync_for_test(fs);
     static ds_busy_scan c;
@@ -2303,26 +2322,39 @@ STM_TEST(login_cold_scan_counts_busy_tries_from_its_last_progress)
     stm_extent_set_cold_slice_for_test(1u);
     stm_extent_set_walk_hook_for_test(ds_count_walk, &c);
     ds_is_busy_scanner = true;
+    atomic_store(&ds_legs, 0);
     atomic_store(&eng_test_busy_countdown, 0);
     bool has = false;
     stm_status rc = stm_sync_dataset_has_cold(s, p.b, &has);
     const unsigned visits = c.visits;
+    const int legs = atomic_load(&ds_legs);
     atomic_store(&eng_test_busy_countdown, -2);
     c.rearm = false;
-    bool has_busy = true;
+    c.visits = 0;
+    atomic_store(&ds_legs, 0);
+    bool has_busy = false;
     stm_status rc_busy = stm_sync_dataset_has_cold(s, p.b, &has_busy);
+    const unsigned visits_busy = c.visits;
+    const int legs_busy = atomic_load(&ds_legs);
     atomic_store(&eng_test_busy_countdown, -1);
     ds_is_busy_scanner = false;
     stm_extent_set_walk_hook_for_test(NULL, NULL);
     stm_extent_set_cold_slice_for_test(0u);
-    stm_test_info("cold scan, one busy answer before each record: %u records, "
-                  "scan %d, cold %d; every emission busy: scan %d, cold %d",
-                  visits, (int)rc, (int)has, (int)rc_busy, (int)has_busy);
-    STM_ASSERT(visits > STM_BTREE_ENGINE_EBUSY_RETRY_MAX);
+    stm_btree_engine_set_locked_leg_hook_for_test(NULL, NULL);
+    stm_test_info("migrate, every try busy: %d legs; cold scan, one seal "
+                  "before each record: %u records, %d legs, scan %d, cold "
+                  "%d; every emission busy: %u records, %d legs, scan %d, "
+                  "cold %d", mig_legs, visits, legs, (int)rc, (int)has,
+                  visits_busy, legs_busy, (int)rc_busy, (int)has_busy);
+    STM_ASSERT(mig_legs > 0);
+    STM_ASSERT(visits > 70u);
+    STM_ASSERT_EQ(legs, (int)visits);
     STM_ASSERT_OK(rc);
     STM_ASSERT(has);
-    STM_ASSERT_ERR(rc_busy, STM_EBUSY);
-    STM_ASSERT(!has_busy);
+    STM_ASSERT_EQ(visits_busy, visits);
+    STM_ASSERT_EQ(legs_busy, (int)visits_busy);
+    STM_ASSERT_OK(rc_busy);
+    STM_ASSERT(has_busy);
     STM_ASSERT_OK(stm_fs_unmount(fs));
     ds_done();
 }

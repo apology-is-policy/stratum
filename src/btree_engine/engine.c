@@ -735,6 +735,16 @@ void stm_btree_engine_set_locked_leg_hook_for_test(
     locked_leg_hook_arg = arg;
 }
 
+static stm_btree_engine_seal_hook trylock_busy_hook;
+static void *trylock_busy_hook_arg;
+
+void stm_btree_engine_set_trylock_busy_hook_for_test(
+    stm_btree_engine_seal_hook fn, void *arg)
+{
+    trylock_busy_hook = fn;
+    trylock_busy_hook_arg = arg;
+}
+
 uint64_t stm_btree_engine_take_commit_reserves_for_test(stm_btree_engine *eng)
 {
     return eng ? atomic_exchange_explicit(&eng->test_commit_reserves, 0u,
@@ -4917,6 +4927,152 @@ stm_status stm_btree_engine_scan_range_or_lock(stm_btree_engine *eng,
     free(lo_buf);
     free(out.last);
     return locked_leg_exit(eng, outer, s);
+}
+
+/* ========================================================================= */
+/* The trylocked forms (OPEN-BUGS (dz), its second part).                    */
+/* ========================================================================= */
+
+/*
+ * For a caller pinned around the call because only its pin keeps the
+ * engine alive (btree_engine.h). Holding serial_mu while pinned is the
+ * blocking forms' locked leg, reached in the other order; only WAITING for
+ * serial_mu while pinned is barred, and a trylock never waits. False when
+ * serial_mu is held: the caller backs off unpinned and goes again.
+ */
+static bool trylocked_leg_enter(stm_btree_engine *eng, bool *outer)
+{
+    if (pthread_mutex_trylock(&eng->serial_mu) != 0) {
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        if (trylock_busy_hook) trylock_busy_hook(eng, trylock_busy_hook_arg);
+#endif
+        return false;
+    }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    *outer = eng_in_locked_leg;
+    eng_in_locked_leg = true;
+    if (locked_leg_hook) locked_leg_hook(eng, locked_leg_hook_arg);
+#else
+    *outer = false;
+#endif
+    return true;
+}
+
+stm_status stm_btree_engine_lookup_or_trylock(stm_btree_engine *eng,
+                                              stm_ebr_thread *ebr,
+                                              const void *key, size_t key_len,
+                                              bool *out_found,
+                                              void **out_value,
+                                              size_t *out_value_len)
+{
+    if (!eng || !ebr) return STM_EINVAL;
+    stm_status s = stm_btree_engine_lookup_concurrent(eng, ebr, key, key_len,
+                                                      out_found, out_value,
+                                                      out_value_len);
+    if (s != STM_EBUSY) return s;
+    bool outer = false;
+    if (!trylocked_leg_enter(eng, &outer)) return STM_EBUSY;
+    s = stm_btree_engine_lookup_concurrent(eng, ebr, key, key_len, out_found,
+                                           out_value, out_value_len);
+    return locked_leg_exit(eng, outer, s);
+}
+
+stm_status stm_btree_engine_insert_or_trylock(stm_btree_engine *eng,
+                                              stm_ebr_thread *ebr,
+                                              const void *key, size_t key_len,
+                                              const void *value,
+                                              size_t value_len)
+{
+    if (!eng || !ebr) return STM_EINVAL;
+    stm_status s = stm_btree_engine_insert_concurrent(eng, ebr, key, key_len,
+                                                      value, value_len);
+    if (s != STM_EBUSY) return s;
+    bool outer = false;
+    if (!trylocked_leg_enter(eng, &outer)) return STM_EBUSY;
+    s = stm_btree_engine_insert_concurrent(eng, ebr, key, key_len, value,
+                                           value_len);
+    return locked_leg_exit(eng, outer, s);
+}
+
+stm_status stm_btree_engine_delete_or_trylock(stm_btree_engine *eng,
+                                              stm_ebr_thread *ebr,
+                                              const void *key, size_t key_len)
+{
+    if (!eng || !ebr) return STM_EINVAL;
+    stm_status s = stm_btree_engine_delete_concurrent(eng, ebr, key, key_len);
+    if (s != STM_EBUSY) return s;
+    bool outer = false;
+    if (!trylocked_leg_enter(eng, &outer)) return STM_EBUSY;
+    s = stm_btree_engine_delete_concurrent(eng, ebr, key, key_len);
+    return locked_leg_exit(eng, outer, s);
+}
+
+/* Both legs run under the caller's one pin, so the filter's pin check
+ * holds the generation taken at the start. */
+stm_status stm_btree_engine_scan_range_or_trylock(stm_btree_engine *eng,
+                                                  stm_ebr_thread *ebr,
+                                                  const void *lo_key,
+                                                  size_t lo_key_len,
+                                                  const void *hi_key,
+                                                  size_t hi_key_len,
+                                                  stm_btree_engine_iter_cb cb,
+                                                  void *ctx)
+{
+    if (!eng || !ebr || !cb) return STM_EINVAL;
+    scan_resume out = { .cb = cb, .ctx = ctx };
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    out.eng     = eng;
+    out.ebr     = ebr;
+    out.pin_gen = stm_ebr_pin_gen(ebr);
+#endif
+    stm_status s = stm_btree_engine_scan_range_concurrent(
+        eng, ebr, lo_key, lo_key_len, hi_key, hi_key_len, scan_resume_cb, &out);
+    if (out.oom || s != STM_EBUSY) {
+        free(out.last);
+        return out.oom ? STM_ENOMEM : s;
+    }
+    /* The bound gets its own copy: the filter's buffer can be reallocated
+     * by the locked leg's callbacks while the walk still reads the bound. */
+    uint8_t    *lo_buf = NULL;
+    const void *lo     = lo_key;
+    size_t      lo_len = lo_key_len;
+    if (out.have_last) {
+        lo_buf = malloc(out.last_len ? out.last_len : 1u);
+        if (!lo_buf) {
+            free(out.last);
+            return STM_ENOMEM;
+        }
+        if (out.last_len) memcpy(lo_buf, out.last, out.last_len);
+        lo     = lo_buf;
+        lo_len = out.last_len;
+    }
+    bool outer = false;
+    if (!trylocked_leg_enter(eng, &outer)) {
+        free(lo_buf);
+        free(out.last);
+        return STM_EBUSY;
+    }
+    s = stm_btree_engine_scan_range_concurrent(eng, ebr, lo, lo_len, hi_key,
+                                               hi_key_len, scan_resume_cb,
+                                               &out);
+    if (out.oom) s = STM_ENOMEM;
+    free(lo_buf);
+    free(out.last);
+    return locked_leg_exit(eng, outer, s);
+}
+
+void stm_btree_engine_backoff(uint32_t *round)
+{
+    uint32_t r = *round;
+    if (r < UINT32_MAX) *round = r + 1u;
+    if (r == 0u) {
+        sched_yield();
+        return;
+    }
+    long ns = 50000L << (r - 1u < 5u ? r - 1u : 5u);
+    if (ns > 1000000L) ns = 1000000L;
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = ns };
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) { }
 }
 
 static int count_cb(const void *k, size_t kl, const void *v, size_t vl,

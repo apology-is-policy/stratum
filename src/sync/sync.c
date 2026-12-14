@@ -10638,17 +10638,17 @@ stm_status stm_sync_read_extent_ex(stm_sync *s, uint64_t dataset_id,
      *                   short pin over the published COW map);
      *   promote bump  — promote_lock (own leaf) + idx->lock (self-
      *                   locked), current_gen a relaxed snapshot.
-     * STM_EBUSY from the lookup (a mid-walk engine seal) retries whole
-     * with a FRESH pin per attempt (the CF-2c contract); exhaustion
-     * falls back to the serial locked path, which does not touch the
-     * seal machinery -- a read never surfaces EBUSY. A miss whose
+     * STM_EBUSY from the lookup (its trylocked scan gave up on a seal and
+     * found the engine's serial_mu held) goes again whole with
+     * a FRESH pin after the engine's backoff, with no bound: the wait is
+     * on the sealer's progress, and a read never surfaces EBUSY. A miss whose
      * unlocked fetch FAILS falls back the same way: the fetch works
      * from a copy of the record, which a rotate + overwrite + sweep
      * can outdate between the lookup's pin and the key's, so only the
      * locked path's error is one about the data.
      *
      * The !ebr fallback (thread-handle registration OOM) and the
-     * EBUSY-exhaustion fallback keep the pre-RC locked body verbatim
+     * failed-fetch fallback keep the pre-RC locked body verbatim
      * below — also the honest wait-measurement point (the concurrent
      * path reports zero lock wait by construction). */
     stm_ebr_thread *ebr = stm_ebr_thread_current();
@@ -10659,8 +10659,8 @@ stm_status stm_sync_read_extent_ex(stm_sync *s, uint64_t dataset_id,
         if (atomic_load_explicit(&s->wedged, memory_order_relaxed))
             return STM_EWEDGED;
 
-        for (unsigned attempt = 0;
-             attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX; attempt++) {
+        uint32_t round = 0;
+        for (;;) {
             stm_extent_record rec;
             uint64_t slice_off = 0;
             size_t   slice_len = 0;
@@ -10681,8 +10681,8 @@ stm_status stm_sync_read_extent_ex(stm_sync *s, uint64_t dataset_id,
             stm_ebr_exit(ebr);
 
             if (ls == STM_EBUSY) {
-                sched_yield();
-                continue;                      /* fresh pin per attempt */
+                stm_btree_engine_backoff(&round);
+                continue;                      /* fresh pin per try */
             }
             if (ls == STM_ENOENT) {
                 /* A hole: zeros up to the next extent (the locked path's
@@ -10741,9 +10741,8 @@ stm_status stm_sync_read_extent_ex(stm_sync *s, uint64_t dataset_id,
             }
             return rc;
         }
-        /* EBUSY retries exhausted, or the unlocked fetch failed -- fall
-         * through to the serial locked path (different lookup machinery;
-         * cannot EBUSY, and its record cannot go stale under it). */
+        /* The unlocked fetch failed -- fall through to the serial locked
+         * path (its record cannot go stale under it). */
     }
 
     pthread_mutex_lock(&s->lock);
@@ -14440,16 +14439,18 @@ static bool scrub_same_write(const stm_extent_record *a,
  * paddr walk does, since this caller holds no fs->global, and scans the
  * inode's records until one covers the offset, copying none (keys are
  * not in offset order, so the scan is bounded by the inode's extent
- * count, not by the tree's height). STM_EBUSY when no EBR handle can be
- * had or the engine stays busy past the retry bound, yielding between
- * attempts as the bound's contract asks. */
+ * count, not by the tree's height). STM_EBUSY only when no EBR handle can
+ * be had. A seal is waited out, unpinned, in the engine's backoff: the
+ * caller's s->lock keeps every commit out, so serial_mu is held only by a
+ * mini, a serial op or another caller's locked leg, none of which takes
+ * s->lock or the pool's lock. */
 static stm_status scrub_lookup_now(stm_sync *s, const stm_extent_record *rec,
                                    stm_extent_record *now)
 {
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) return STM_EBUSY;
-    for (unsigned attempt = 0; attempt < STM_BTREE_ENGINE_EBUSY_RETRY_MAX;
-         attempt++) {
+    uint32_t round = 0;
+    for (;;) {
         stm_ebr_enter(ebr);
         stm_status ls = stm_extent_lookup_at_concurrent(s->extent_idx, ebr,
                                                         rec->dataset_id,
@@ -14457,9 +14458,8 @@ static stm_status scrub_lookup_now(stm_sync *s, const stm_extent_record *rec,
                                                         now);
         stm_ebr_exit(ebr);
         if (ls != STM_EBUSY) return ls;
-        sched_yield();
+        stm_btree_engine_backoff(&round);
     }
-    return STM_EBUSY;
 }
 
 /* Whether the block a rewrite would write is still the record's. Its

@@ -471,7 +471,7 @@ that guard turns red. `test_fs` holds 294 tests and
   inode, so the fs wedges inside the op's span and no commit makes it durable
   (`fs_an_extent_change_whose_inode_update_fails_commits_nothing`). The update's
   checks pass for a value loaded under the pin, but its engine can still fail
-  (memory, a busy retry bound, I/O, corruption).
+  (memory, I/O, corruption).
   An op that changed no extent (a punch or zero over a hole, a shrink with
   nothing past the new size, a shift with nothing to move, a reflink of an
   extent-less source) only answers the error: the truncate, punch, reflink

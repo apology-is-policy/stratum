@@ -687,8 +687,8 @@ Deferred (γ-scope / future):
   including transient `malloc` failures, `bdev_read` STM_EIO,
   `stm_pool_device_bdev` returning NULL (mid-replace race), zero
   `stm_aead_tag_len`, and the second look's lookup failing (no EBR
-  handle, the engine busy past its retry bound, or an error such as
-  ENOMEM, EIO or ECORRUPT). Operators MUST NOT auto-replace devices
+  handle, or an error such as ENOMEM, EIO or ECORRUPT; a seal is waited
+  out). Operators MUST NOT auto-replace devices
   on a single `blocks_unrepairable` reading; a near-OOM scrub run
   will libel healthy blocks. A future API extension (transient
   outcome enum + separate `blocks_skipped_transient` counter) will

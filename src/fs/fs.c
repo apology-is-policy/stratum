@@ -5564,7 +5564,7 @@ static stm_status fs_write_regular_locked(stm_fs *fs, stm_inode_index *iidx,
          * R76 P3-1: `stm_inode_set`'s checks pass here (the value was
          * loaded under the pin; only the allocator and the free path
          * change gen, FREED or nlink), but its engine can still fail
-         * (memory, a busy retry bound, I/O, corruption). The flip is
+         * (memory, I/O, corruption). The flip is
          * built in a copy that reaches *iv only once stored: after a
          * failure that does not wedge, the stored inode is still
          * INLINE, and fs_write's reclaim retry reuses iv. */

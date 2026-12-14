@@ -32,6 +32,7 @@
 #include <stratum/alloc.h>
 #include <stratum/block.h>
 #include <stratum/crypto.h>
+#include <stratum/dataset.h>
 #include <stratum/hash.h>
 #include <stratum/keyfile.h>
 #include <stratum/pool.h>
@@ -39,6 +40,10 @@
 #include <stratum/super.h>
 #include <stratum/sync.h>
 #include <stratum/sync_testing.h>   /* dcache drain: disk-path reads */
+#include <stratum/btree_engine_testing.h>
+
+/* The CF-2d knobs (eng_test_busy_countdown, the lookup's). */
+#include "../src/btree_engine/engine_internal.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -1914,6 +1919,242 @@ STM_TEST(scrub_p7_6_replica_walk_repairs_one_corrupt_replica) {
         STM_ASSERT_EQ((int)out[i], (int)(i & 0xFF));
     }
 
+    stm_scrub_close(sc);
+    mirror2_extent_teardown(&fx);
+}
+
+/* The scrub's lookups resolve the dataset engine inside an EBR pin that
+ * alone keeps it alive (no fs->global), so they wait out a seal with the
+ * engine's trylocked forms (OPEN-BUGS (dz), its second part). With every
+ * wait-free try busy, the paddr walk and the rewrite's look again land in
+ * trylocked legs and the corrupt replica is repaired; before the fix the
+ * walk answered STM_EBUSY at its bound and the block went unjudged. */
+static atomic_int scrub_legs;
+
+static void scrub_leg_count(stm_btree_engine *eng, void *arg)
+{
+    (void)eng;
+    (void)arg;
+    atomic_fetch_add(&scrub_legs, 1);
+}
+
+STM_TEST(scrub_repairs_a_replica_while_every_wait_free_try_is_busy) {
+    mirror2_extent_fx fx;
+    mirror2_extent_setup(&fx, "busy");
+    corrupt_replica_on_disk(fx.paths[1], fx.extent_rec.paddrs[1]);
+
+    stm_scrub *sc = NULL;
+    STM_ASSERT_OK(stm_scrub_create(fx.s, &sc));
+    STM_ASSERT_OK(stm_sync_scrub_install_production_cb(fx.s, sc));
+    atomic_store(&scrub_legs, 0);
+    stm_btree_engine_set_locked_leg_hook_for_test(scrub_leg_count, NULL);
+    atomic_store(&eng_test_busy_countdown, -2);
+    atomic_store(&eng_test_lookup_busy_countdown, -2);
+    STM_ASSERT_OK(stm_scrub_start(sc));
+    run_scrub_done(sc);
+    atomic_store(&eng_test_busy_countdown, -1);
+    atomic_store(&eng_test_lookup_busy_countdown, -1);
+    stm_btree_engine_set_locked_leg_hook_for_test(NULL, NULL);
+
+    stm_scrub_status st;
+    STM_ASSERT_OK(stm_scrub_status_get(sc, &st));
+    int legs = atomic_load(&scrub_legs);
+    stm_test_info("scrub, every wait-free try busy: %d legs, repaired %llu, "
+                  "unrepairable %llu", legs,
+                  (unsigned long long)st.blocks_repaired,
+                  (unsigned long long)st.blocks_unrepairable);
+    STM_ASSERT_EQ((int)st.state,         (int)STM_SCRUB_STATE_COMPLETED);
+    STM_ASSERT_EQ(st.blocks_failed,      0u);
+    STM_ASSERT_EQ(st.blocks_unrepairable,0u);
+    STM_ASSERT_EQ(st.blocks_repaired,    1u);
+    STM_ASSERT(legs >= 2);
+
+    stm_sync_dcache_drain_for_test(fx.s);
+    uint8_t out[4096] = {0};
+    size_t got = 0;
+    STM_ASSERT_OK(stm_sync_read_extent(fx.s, 1, 1, 0, out, sizeof out, &got));
+    STM_ASSERT_EQ(got, (size_t)4096);
+    for (size_t i = 0; i < sizeof out; i++) {
+        STM_ASSERT_EQ((int)out[i], (int)(i & 0xFF));
+    }
+
+    stm_scrub_close(sc);
+    mirror2_extent_teardown(&fx);
+}
+
+/* The lock-free read's extent lookup waits out a seal the same way: with
+ * dataset 1's serial_mu held by another thread and every wait-free try
+ * busy, the read backs off and tries again until the hold lets go (at its
+ * third busy answer), and reads the data, every busy answer given outside
+ * s->lock: the read never falls to the locked body, which would hold
+ * s->lock across the wait. Before the fix the read's tries ran out, it fell
+ * to the locked body, and that body's lookup (the per-ino collect) ran out
+ * of its own bounded tries and answered STM_EBUSY, which the read
+ * returned. */
+typedef struct {
+    pthread_mutex_t   mu;
+    pthread_cond_t    cv;
+    stm_btree_engine *eng;
+    stm_sync         *s;
+    bool              holding, release, timed_out;
+    int               busy;
+    int               under_lock;      /* busy answers given while s->lock was held */
+    int               release_at;
+} scrub_holder;
+
+/* serial_mu of dataset 1's engine held by a thread of its own until the
+ * busy hook has seen `release_at` answers; false if it never took hold. */
+static bool scrub_hold_begin(scrub_holder *h, pthread_t *t, stm_sync *s,
+                             int release_at);
+static void scrub_hold_end(scrub_holder *h, pthread_t t);
+
+static struct timespec scrub_deadline(void)
+{
+    struct timespec at = { 0 };
+    (void)clock_gettime(CLOCK_REALTIME, &at);
+    at.tv_sec += 10;
+    return at;
+}
+
+static void *scrub_hold_thread(void *arg)
+{
+    scrub_holder *h = arg;
+    pthread_mutex_lock(&h->eng->serial_mu);
+    pthread_mutex_lock(&h->mu);
+    h->holding = true;
+    pthread_cond_broadcast(&h->cv);
+    struct timespec at = scrub_deadline();
+    while (!h->release) {
+        if (pthread_cond_timedwait(&h->cv, &h->mu, &at) == ETIMEDOUT) {
+            h->timed_out = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&h->mu);
+    pthread_mutex_unlock(&h->eng->serial_mu);
+    return NULL;
+}
+
+static void scrub_busy_hook(stm_btree_engine *eng, void *arg)
+{
+    scrub_holder *h = arg;
+    pthread_mutex_lock(&h->mu);
+    if (eng == h->eng) {
+        if (stm_sync_trylock_for_test(h->s) != 0) h->under_lock++;
+        if (++h->busy >= h->release_at) {
+            h->release = true;
+            pthread_cond_broadcast(&h->cv);
+        }
+    }
+    pthread_mutex_unlock(&h->mu);
+}
+
+static bool scrub_hold_begin(scrub_holder *h, pthread_t *t, stm_sync *s,
+                             int release_at)
+{
+    memset(h, 0, sizeof *h);
+    pthread_mutex_init(&h->mu, NULL);
+    pthread_cond_init(&h->cv, NULL);
+    h->release_at = release_at;
+    h->s = s;
+    if (stm_dataset_index_get_engine(stm_sync_dataset_index(s), 1,
+                                     &h->eng) != STM_OK)
+        return false;
+    if (pthread_create(t, NULL, scrub_hold_thread, h) != 0) return false;
+    pthread_mutex_lock(&h->mu);
+    struct timespec at = scrub_deadline();
+    while (!h->holding) {
+        if (pthread_cond_timedwait(&h->cv, &h->mu, &at) == ETIMEDOUT) break;
+    }
+    bool held = h->holding;
+    pthread_mutex_unlock(&h->mu);
+    stm_btree_engine_set_trylock_busy_hook_for_test(scrub_busy_hook, h);
+    return held;
+}
+
+static void scrub_hold_end(scrub_holder *h, pthread_t t)
+{
+    pthread_mutex_lock(&h->mu);
+    h->release = true;
+    pthread_cond_broadcast(&h->cv);
+    pthread_mutex_unlock(&h->mu);
+    pthread_join(t, NULL);
+    stm_btree_engine_set_trylock_busy_hook_for_test(NULL, NULL);
+    pthread_cond_destroy(&h->cv);
+    pthread_mutex_destroy(&h->mu);
+}
+
+STM_TEST(sync_read_waits_out_a_held_serial_mu) {
+    mirror2_extent_fx fx;
+    mirror2_extent_setup(&fx, "readwait");
+    stm_sync_dcache_drain_for_test(fx.s);
+    scrub_holder h;
+    pthread_t t;
+    bool held = scrub_hold_begin(&h, &t, fx.s, 3);
+    atomic_store(&eng_test_busy_countdown, -2);
+    atomic_store(&eng_test_lookup_busy_countdown, -2);
+    uint8_t out[4096] = {0};
+    size_t got = 0;
+    stm_status rc = stm_sync_read_extent(fx.s, 1, 1, 0, out, sizeof out, &got);
+    atomic_store(&eng_test_busy_countdown, -1);
+    atomic_store(&eng_test_lookup_busy_countdown, -1);
+    scrub_hold_end(&h, t);
+    stm_test_info("read beside a held serial_mu: rc %d, busy answers %d "
+                  "(%d under s->lock), hold timed out %d", (int)rc, h.busy,
+                  h.under_lock, (int)h.timed_out);
+
+    STM_ASSERT_TRUE(held);
+    STM_ASSERT_OK(rc);
+    STM_ASSERT_EQ(got, (size_t)4096);
+    for (size_t i = 0; i < sizeof out; i++)
+        STM_ASSERT_EQ((int)out[i], (int)(i & 0xFF));
+    STM_ASSERT(h.busy >= 3);
+    STM_ASSERT_EQ(h.under_lock, 0);
+    STM_ASSERT_FALSE(h.timed_out);
+    mirror2_extent_teardown(&fx);
+}
+
+/* The repair's second look at the record (scrub_lookup_now, under s->lock)
+ * waits out a seal too. The paddr walk's one emission passes the knob, and
+ * the look's emission is the knob's second crossing: with serial_mu held
+ * its try answers busy once, the look goes again after the hold lets go,
+ * and the replica is repaired. Answering the busy would leave the block
+ * unjudged (unrepairable). The look holds s->lock and the paddr walk before
+ * it does not, so the one busy answer counted under s->lock is the look's,
+ * whichever block the scrub visits first; it is also the positive control
+ * for the read's zero. */
+STM_TEST(scrub_repair_look_waits_out_a_held_serial_mu) {
+    mirror2_extent_fx fx;
+    mirror2_extent_setup(&fx, "lookwait");
+    corrupt_replica_on_disk(fx.paths[1], fx.extent_rec.paddrs[1]);
+    stm_scrub *sc = NULL;
+    STM_ASSERT_OK(stm_scrub_create(fx.s, &sc));
+    STM_ASSERT_OK(stm_sync_scrub_install_production_cb(fx.s, sc));
+    scrub_holder h;
+    pthread_t t;
+    bool held = scrub_hold_begin(&h, &t, fx.s, 1);
+    atomic_store(&eng_test_busy_countdown, 1);
+    STM_ASSERT_OK(stm_scrub_start(sc));
+    run_scrub_done(sc);
+    int knob = atomic_load(&eng_test_busy_countdown);
+    atomic_store(&eng_test_busy_countdown, -1);
+    scrub_hold_end(&h, t);
+
+    stm_scrub_status st;
+    STM_ASSERT_OK(stm_scrub_status_get(sc, &st));
+    stm_test_info("repair look beside a held serial_mu: busy answers %d "
+                  "(%d under s->lock), knob %d, repaired %llu, unrepairable "
+                  "%llu", h.busy, h.under_lock, knob,
+                  (unsigned long long)st.blocks_repaired,
+                  (unsigned long long)st.blocks_unrepairable);
+    STM_ASSERT_TRUE(held);
+    STM_ASSERT_EQ(knob, -1);
+    STM_ASSERT_EQ(h.busy, 1);
+    STM_ASSERT_EQ(h.under_lock, 1);
+    STM_ASSERT_FALSE(h.timed_out);
+    STM_ASSERT_EQ((int)st.state,         (int)STM_SCRUB_STATE_COMPLETED);
+    STM_ASSERT_EQ(st.blocks_unrepairable,0u);
+    STM_ASSERT_EQ(st.blocks_repaired,    1u);
     stm_scrub_close(sc);
     mirror2_extent_teardown(&fx);
 }

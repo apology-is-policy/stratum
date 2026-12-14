@@ -298,41 +298,57 @@ exited its epoch; `stm_ebr_shutdown` is process-teardown-only (R175-F6).
 internal retry restarts only a seal observed BEFORE any callback fired; a
 MID-WALK seal/tombstone returns `STM_EBUSY` **immediately** (restarting
 after emission would duplicate entries — only the caller can reset its
-accumulation state). `STM_EBUSY` from any `_concurrent` API is retriable
-back-pressure under adversarial bursts, never corruption. The caller
-policies, all sharing `STM_BTREE_ENGINE_EBUSY_RETRY_MAX` = 64
-(btree_engine.h:531):
+accumulation state). `STM_EBUSY` from a `_concurrent` API means only that
+the wait-free op gave up on seals (`ENG_SEAL_RETRY_MAX` attempts), never
+corruption. A bound on attempts runs out exactly when a sealer is off the
+CPU under load, so no caller answers `STM_EBUSY` past its own bound any
+more (OPEN-BUGS (dz)); each waits on the sealer's progress, as Linux pairs
+an optimistic reader with a locked pass (`read_seqbegin_or_lock`):
 
-- **Read ops (fs.c):** 13 wait-free sites fall back to a serial re-read
-  under `fs->global` SH on `STM_ECORRUPT || STM_EBUSY` (R175-F2). The
-  scan-shaped fallbacks are deterministic (the serial scan holds `serial_mu`
-  — it cannot EBUSY); the GET-shaped ones narrow the residue to a
-  bounded-retry within the retriable contract.
-- **Write-path scans (CF-2c):** the 5 scan sites (`in_seed_dsstate_locked`,
-  `in_find_freed`, `ex_collect_in_ino_locked` [+ overlap + 15 collect
-  callers inherit], dirent `drop_for_dir`, xattr `drop_for_ino`) run
-  `stm_btree_engine_scan_range_concurrent` in a bounded whole-scan retry:
-  fresh EBR pin per attempt, the collect ctx FULLY RESET per attempt,
-  `sched_yield` between, honest `STM_EBUSY` at the bound. The inode,
-  dirent and xattr sites resolve their engine once, before the pins,
-  borrowed under the caller's `fs->global`: each writes, or feeds a write
-  (an alloc, a drop's deletes), and a write into a retired engine would be
-  lost, so `fs->global` must exclude a retire there in any case (the inode
-  index's read of `next_ino` takes SH for the same reason). The extent
-  site resolves inside each attempt's pin. ONE deliberate
-  exception: `stm_xattr_list` keeps its serial body — its only production
-  caller is the listxattr SH-fallback whose serial walk IS the
-  forward-progress guarantee. The fallback holds the inode's shared pin
-  across its two passes, because the xattr drops of an inode free or a
-  reusing create run under SH (each with the inode's exclusive pin).
-- **Write funnels (CF-2d):** all 7 write funnels (`in_engine_put`;
-  `di_engine_put/del`; `xa_engine_put/del`; `ex_engine_put/del`) wrap their
-  `_concurrent` call in the same bounded retry, so a transient seal never
-  surfaces to the public `stm_fs_*` API as a spurious failure; a genuinely
-  wedged seal still surfaces as `STM_EBUSY` after 64 attempts.
+- **Read ops (fs.c):** the wait-free sites fall back to a serial re-read
+  under `fs->global` SH on `STM_ECORRUPT || STM_EBUSY` (R175-F2). The GET
+  legs read through the blocking forms; the scan legs take the serial scan
+  (it holds `serial_mu`, so it cannot meet a seal).
+- **The blocking forms** (`stm_btree_engine_*_or_lock`, (dz) part a): the
+  inode, dirent and xattr funnels (`in/di/xa_engine_get/put/del`) and
+  write-path scans (`in_find_freed`, the dataset-state scan, dirent
+  `drop_for_dir`, xattr `drop_for_ino`). The wait-free op runs first; on
+  `STM_EBUSY` the op runs again holding `serial_mu`, which every sealer
+  holds across its seal and publish, so it waits for the sealer and
+  cannot meet a seal. These resolve their engine before the pin, borrowed
+  under the caller's `fs->global` or index lock: each writes, or feeds a
+  write, and a write into a retired engine would be lost, so `fs->global`
+  must exclude a retire there in any case (the inode index's read of
+  `next_ino` takes SH for the same reason). ONE deliberate exception:
+  `stm_xattr_list` keeps its serial body -- its only production caller is
+  the listxattr SH-fallback whose serial walk IS the forward-progress
+  guarantee. The fallback holds the inode's shared pin across its two
+  passes, because the xattr drops of an inode free or a reusing create
+  run under SH (each with the inode's exclusive pin).
+- **The trylocked forms** (`stm_btree_engine_*_or_trylock`, (dz) part b):
+  every caller whose engine only its own EBR pin keeps alive -- the extent
+  index (its funnels `ex_engine_get/put/del`, the per-ino collect, the
+  global walk's concurrent mode, `stm_extent_iter_ds`,
+  `stm_extent_ds_has_cold`, `stm_extent_count_for_ino_upto`), sync's
+  lock-free read and the scrub's lookups. Such a caller may not wait for
+  `serial_mu` (unpinned, the engine could be retired; pinned, it would hold
+  up a commit draining pins), so the form TRIES it under the pin: taken,
+  the op runs there; held, it answers `STM_EBUSY`, and the caller leaves
+  its pin, waits in `stm_btree_engine_backoff` (a yield, then naps from
+  50 us doubling to 1 ms), resolves the engine again and goes again, with
+  no bound. The caller may hold only locks ordered before `serial_mu`
+  (the extent index lock; the scrub's `s->lock`, the pool's shared lock
+  and `sc.lock`; `fs->global` and inode pins). A scan's callers reset
+  what a busy try collected, or have a re-emission-safe callback (below).
+  The trylocked scan's locked leg, like the blocking one's, holds
+  `serial_mu` to the end of its range, so a commit's flush waits for the
+  rest of the walk; its forward-progress justification is in
+  24-btree-engine.md ("The trylocked forms"): it runs only after a seal
+  stayed visible across the wait-free leg's restarts, and a sliced leg
+  could fail its next try and start the scan over.
 - **`ex_global_walk_locked`** (the cross-pool paddr/cohabit walk on every
   extent insert/overwrite/reflink): the two HOT write-path checks run
-  concurrent + retry WITHOUT a ctx reset — their shared callback is MONOTONE
+  the trylocked scan, going again per dataset WITHOUT a ctx reset — their shared callback is MONOTONE
   (it only ever sets `collision`/`cohabit_ok`), so re-emission is
   idempotent; the three COLD accumulating walkers (count, validate-collect
   ×2) keep the serial scan, documented at the helper. `lookup_by_paddr`
@@ -341,9 +357,10 @@ policies, all sharing `STM_BTREE_ENGINE_EBUSY_RETRY_MAX` = 64
   it alive, and each attempt resolves the engine inside that pin
   (`stm_dataset_index_get_engine_pinned`). Its callback stops at the first
   match, and a stopped scan returns `STM_OK`, so a match never comes from
-  an attempt that went again.
+  a try that went again.
 - **`stm_extent_iter_ds`** (a tree-less snapshot's send inside that
-  snapshot's long hold, and sync's whole-dataset walks) runs concurrent + retry WITH a ctx reset, each attempt resolving
+  snapshot's long hold, and sync's whole-dataset walks) runs the trylocked
+  scan, going again WITH a ctx reset, each try resolving
   the engine inside its pin, under the extent index's lock (no extent
   writer runs beside it, so it sees each extent op whole). The send calls
   it outside every fs lock, so a rollback's swap retires the engine
@@ -488,9 +505,12 @@ in-flight tags — is real but not yet demonstrated by this workload.
   test_extent_index.c`, driven by `eng_test_busy_countdown`
   (engine_internal.h; skip-N-fire-once self-disabling / −2 fire-always;
   hooked at `insert/delete_concurrent` tops + per-emission in the CONCURRENT
-  `leaf_merge_emit`) — funnel retry-absorbs, honest-EBUSY-at-the-bound, and
-  the mid-emission partial-ctx reset per scan family. REVERT-PROVEN: bound=1
-  fails exactly the 9 retry-dependent tests.
+  `leaf_merge_emit`) -- each form's leg lands an injected seal, a scan's
+  leg resumes after the last key delivered, and with every wait-free try
+  busy (-2) every op lands in a leg. The (dz) part b tests add a thread
+  that holds `serial_mu`, so each waiting loop of the extent index, the
+  lock-free read and the scrub's repair look is seen to go around and
+  land; each was run against a mutant that answers the first busy try.
 - `tests/test_concurrent_lf_read.c` + `tests/bench_concurrent_write.c`
   (Area D) — the wait-free-read stress + the §29.9 core scaling probe.
 - `tests/test_rwlock.c`, `test_rwlock_under.c`, `test_rwlock_fs.c` --
@@ -534,9 +554,12 @@ points).
 - The per-inode mutex is released between `stm_inode_lookup` and
   `stm_inode_set`, but the caller's per-inode PIN excludes any other writer
   across that window — do not remove the pin.
-- The CF-2c/2d retry loops hold their subsystem `idx->lock` across up to 64
-  yields — bounded starvation by design; do NOT widen the bound without
-  re-deriving the seal-holder's progress argument.
+- The extent index's waiting loops hold its `idx->lock` while they wait for
+  a sealer (or another holder) to let `serial_mu` go, with no bound: the
+  lock order (`idx->lock`, then `serial_mu`) is what keeps that a wait and
+  not a deadlock. Never take the extent index lock, `s->lock` or the
+  pool's lock while holding a `serial_mu`, nor call into the extent index
+  from a callback of a serial scan.
 - A serial scan under `serial_mu` suppresses the mini for its duration; do
   not add new serial-scan callers without the `stm_xattr_list`-style
   forward-progress justification.
@@ -576,8 +599,9 @@ stages:
   `sync_extent_fetch_decrypt` UNPINNED (the CAS index self-locks, the bdev
   self-locks, the decrypt is thread-local; a pin must never span device
   I/O) with a SHORT own pin around the DEK-map copy → RC-1 dcache insert.
-  STM_EBUSY (mid-walk seal) retries whole with a fresh pin, then falls back
-  to the serial locked path; so does a thread with no EBR handle. The snap
+  STM_EBUSY (a seal, with `serial_mu` held) goes again whole with a fresh
+  pin after the engine's backoff; a thread with no EBR handle, and a miss
+  whose unpinned fetch failed, fall back to the serial locked path. The snap
   read went lock-free on the same dispatch (its frozen-root lookup is
   self-locked). The under-lock decrypt entry
   (`sync_decrypt_extent_record_locked`) survives byte-equivalent for the

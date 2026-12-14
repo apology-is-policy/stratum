@@ -5104,6 +5104,250 @@ STM_TEST(engine_a_busy_device_is_a_try_again_not_a_seal) {
     while (stm_ebr_try_advance() > 0) { }
 }
 
+/* OPEN-BUGS (dz), its second part: the trylocked forms, for a caller whose
+ * pin alone keeps the engine alive. The caller below is pinned around each
+ * call and goes again after the backoff while the form answers STM_EBUSY,
+ * as the extent index does. */
+typedef struct {
+    dz_park *p;
+    int      busy;          /* STM_EBUSY answers for a held serial_mu */
+    int      release_at;    /* the busy answer that lets the mini go */
+} dzb_busy;
+
+static void dzb_busy_hook(stm_btree_engine *eng, void *arg)
+{
+    (void)eng;
+    dzb_busy *b = arg;
+    pthread_mutex_lock(&b->p->mu);
+    if (++b->busy >= b->release_at && b->release_at > 0) {
+        b->p->released = b->p->sealed;
+        pthread_cond_broadcast(&b->p->cv);
+    }
+    pthread_mutex_unlock(&b->p->mu);
+}
+
+/* One op through its trylocked form, pinned per try, until it answers
+ * other than STM_EBUSY. A busy try may have delivered keys or a value, so
+ * each try starts from nothing. */
+static stm_status dzb_run(stm_btree_engine *eng, stm_ebr_thread *me, int op,
+                          bool *found, void **val, size_t *vl, dz_scan *sc)
+{
+    uint32_t round = 0;
+    for (;;) {
+        *found = false;
+        free(*val);
+        *val = NULL;
+        *vl = 0;
+        *sc = (dz_scan){ .in_order = true };
+        stm_status rc;
+        stm_ebr_enter(me);
+        switch (op) {
+        case 1:
+            rc = stm_btree_engine_lookup_or_trylock(eng, me, "be9-key-00007",
+                                                    13, found, val, vl);
+            break;
+        case 2:
+            rc = stm_btree_engine_insert_or_trylock(eng, me, "dz-ins", 6,
+                                                    "v", 1);
+            break;
+        case 3:
+            rc = stm_btree_engine_delete_or_trylock(eng, me, "be9-key-00008",
+                                                    13);
+            break;
+        default:
+            rc = stm_btree_engine_scan_range_or_trylock(eng, me,
+                                                        "be9-key-00000", 13,
+                                                        "be9-key-00099", 13,
+                                                        dz_scan_cb, sc);
+            break;
+        }
+        stm_ebr_exit(me);
+        if (rc != STM_EBUSY) return rc;
+        stm_btree_engine_backoff(&round);
+    }
+}
+
+/* Beside a mini parked in its seal window (holding serial_mu), each op's
+ * wait-free leg gives up on the seal and its trylock finds serial_mu held,
+ * so it answers STM_EBUSY; the caller backs off and goes again. The second
+ * such answer lets the mini go, and the op then lands. */
+STM_TEST(engine_trylocked_forms_wait_out_a_parked_seal) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    be9_build_tree(eng, 1000u, 1);
+
+    dz_park p = { .mu = PTHREAD_MUTEX_INITIALIZER,
+                  .cv = PTHREAD_COND_INITIALIZER };
+    dzb_busy b = { .p = &p };
+    stm_btree_engine_set_mini_seal_hook_for_test(dz_park_seal_hook, &p);
+    stm_btree_engine_set_trylock_busy_hook_for_test(dzb_busy_hook, &b);
+    static const char *const what[] = { "lookup", "insert", "delete",
+                                        "scan_range" };
+    for (int round = 1; round <= 4; round++) {
+        pthread_mutex_lock(&p.mu);
+        b.release_at = b.busy + 2;
+        pthread_mutex_unlock(&p.mu);
+        dz_writer w = { .eng = eng, .p = &p, .round = round,
+                        .base = (uint32_t)round * 1000u };
+        pthread_t t;
+        STM_ASSERT_EQ(pthread_create(&t, NULL, dz_writer_thread, &w), 0);
+        bool parked = dz_park_wait_sealed(&p, round);
+        int busy0 = b.busy;
+        bool found = false; void *val = NULL; size_t vl = 0;
+        dz_scan sc = { .in_order = true };
+        stm_status rc = dzb_run(eng, me, round, &found, &val, &vl, &sc);
+        pthread_join(t, NULL);
+        pthread_mutex_lock(&p.mu);
+        int busy = b.busy - busy0, sealed = p.sealed;
+        bool late = p.timed_out;
+        pthread_mutex_unlock(&p.mu);
+        printf("  %s beside a parked seal: rc=%d seals=%d busy answers=%d\n",
+               what[round - 1], (int)rc, sealed, busy);
+        STM_ASSERT_TRUE(parked);
+        STM_ASSERT_OK(rc);
+        STM_ASSERT_OK(w.rc);
+        STM_ASSERT_EQ(sealed, round);
+        STM_ASSERT_TRUE(busy >= 2);
+        STM_ASSERT_FALSE(late);
+        if (round == 1) {
+            STM_ASSERT_TRUE(found);
+            STM_ASSERT_TRUE(vl == 10 && memcmp(val, "base-00007", 10) == 0);
+        }
+        free(val);
+        if (round == 4) {
+            STM_ASSERT_EQ(sc.n, 99u);   /* 00000..00099, 00008 deleted */
+            STM_ASSERT_TRUE(sc.in_order);
+        }
+    }
+    stm_btree_engine_set_mini_seal_hook_for_test(NULL, NULL);
+    stm_btree_engine_set_trylock_busy_hook_for_test(NULL, NULL);
+    expect_value(eng, me, "dz-ins", "v");
+    expect_value(eng, me, "be9-key-00008", NULL);
+    expect_value(eng, me, "dz-w-001000", "w");
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+/* Every wait-free try busy (the CF-2d knobs at -2): with serial_mu held
+ * elsewhere each trylocked form answers STM_EBUSY and runs no leg; with it
+ * free each lands in its leg, where the knobs are quiet. */
+STM_TEST(engine_trylocked_forms_answer_busy_only_while_serial_mu_is_held) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    be9_build_tree(eng, 1000u, 1);
+
+    dz_park p = { .mu = PTHREAD_MUTEX_INITIALIZER,
+                  .cv = PTHREAD_COND_INITIALIZER };
+    dzb_busy b = { .p = &p };
+    stm_btree_engine_set_trylock_busy_hook_for_test(dzb_busy_hook, &b);
+    stm_btree_engine_set_locked_leg_hook_for_test(dz_park_leg_hook, &p);
+    atomic_store(&eng_test_busy_countdown, -2);
+    atomic_store(&eng_test_lookup_busy_countdown, -2);
+    stm_status held[5], freed[5];
+    bool found = false; void *val = NULL; size_t vl = 0;
+    dz_scan sc = { .in_order = true };
+
+    pthread_mutex_lock(&eng->serial_mu);
+    for (int op = 1; op <= 4; op++) {
+        stm_ebr_enter(me);
+        switch (op) {
+        case 1:
+            held[op] = stm_btree_engine_lookup_or_trylock(
+                eng, me, "be9-key-00007", 13, &found, &val, &vl);
+            break;
+        case 2:
+            held[op] = stm_btree_engine_insert_or_trylock(eng, me, "dz-ins",
+                                                          6, "v", 1);
+            break;
+        case 3:
+            held[op] = stm_btree_engine_delete_or_trylock(
+                eng, me, "be9-key-00008", 13);
+            break;
+        default:
+            held[op] = stm_btree_engine_scan_range_or_trylock(
+                eng, me, "be9-key-00000", 13, "be9-key-00099", 13,
+                dz_scan_cb, &sc);
+            break;
+        }
+        stm_ebr_exit(me);
+    }
+    pthread_mutex_unlock(&eng->serial_mu);
+    int busy_held = b.busy, legs_held = p.legs;
+    for (int op = 1; op <= 4; op++)
+        freed[op] = dzb_run(eng, me, op, &found, &val, &vl, &sc);
+    atomic_store(&eng_test_busy_countdown, -1);
+    atomic_store(&eng_test_lookup_busy_countdown, -1);
+    stm_btree_engine_set_trylock_busy_hook_for_test(NULL, NULL);
+    stm_btree_engine_set_locked_leg_hook_for_test(NULL, NULL);
+
+    for (int op = 1; op <= 4; op++) {
+        STM_ASSERT_ERR(held[op], STM_EBUSY);
+        STM_ASSERT_OK(freed[op]);
+    }
+    STM_ASSERT_EQ(busy_held, 4);
+    STM_ASSERT_EQ(legs_held, 0);
+    STM_ASSERT_EQ(b.busy, 4);
+    STM_ASSERT_EQ(p.legs, 4);
+    STM_ASSERT_EQ(sc.n, 99u);
+    STM_ASSERT_TRUE(sc.in_order);
+    free(val);
+    expect_value(eng, me, "dz-ins", "v");
+    expect_value(eng, me, "be9-key-00008", NULL);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+/* The trylocked scan's leg goes on after the last key its wait-free leg
+ * delivered, under the caller's one pin: each key once, in order. */
+STM_TEST(engine_scan_range_or_trylock_resumes_after_the_last_key_given) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    be9_build_tree(eng, 1000u, 1);
+
+    dz_park p = { .mu = PTHREAD_MUTEX_INITIALIZER,
+                  .cv = PTHREAD_COND_INITIALIZER };
+    stm_btree_engine_set_locked_leg_hook_for_test(dz_park_leg_hook, &p);
+    atomic_store(&eng_test_busy_countdown, 10);
+    dz_scan sc = { .in_order = true };
+    stm_ebr_enter(me);
+    stm_status rc = stm_btree_engine_scan_range_or_trylock(
+        eng, me, "be9-key-00000", 13, "be9-key-00199", 13, dz_scan_cb, &sc);
+    stm_ebr_exit(me);
+    int knob = atomic_load(&eng_test_busy_countdown);
+    atomic_store(&eng_test_busy_countdown, -1);
+    stm_btree_engine_set_locked_leg_hook_for_test(NULL, NULL);
+
+    STM_ASSERT_OK(rc);
+    STM_ASSERT_EQ(knob, -1);            /* the injection fired */
+    STM_ASSERT_EQ(p.legs, 1);
+    STM_ASSERT_EQ(sc.n, 200u);
+    STM_ASSERT_TRUE(sc.in_order);
+    STM_ASSERT_EQ(strcmp(sc.last, "be9-key-00199"), 0);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
 /* #367 (design 5.3.1) — the leaf-root mini fold. Pre-#367 the mini
  * structurally bailed on a leaf root, so a fresh (never-committed)
  * engine's chain held EVERY uncommitted delta and each lookup scanned

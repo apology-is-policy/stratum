@@ -566,15 +566,6 @@ stm_status stm_btree_engine_scan_range_concurrent(stm_btree_engine *eng,
  * under serial_mu and must not call this engine's serial or blocking ops.
  * Otherwise each has its _concurrent op's contract and returns.
  */
-/*
- * The bounded whole-op retry of the callers whose engine only their own
- * pin keeps alive (the extent index's, sync's read and scrub paths): they
- * cannot wait for serial_mu while pinned, so they retry the op with a
- * fresh pin per attempt, sched_yield between, and answer STM_EBUSY at the
- * bound (OPEN-BUGS (dz), its second part).
- */
-#define STM_BTREE_ENGINE_EBUSY_RETRY_MAX 64u
-
 STM_MUST_USE
 stm_status stm_btree_engine_lookup_or_lock(stm_btree_engine *eng,
                                            stm_ebr_thread *ebr,
@@ -601,6 +592,73 @@ stm_status stm_btree_engine_scan_range_or_lock(stm_btree_engine *eng,
                                                size_t hi_key_len,
                                                stm_btree_engine_iter_cb cb,
                                                void *ctx);
+
+/*
+ * The trylocked forms of the four _concurrent ops, for a caller whose
+ * engine only its own EBR pin keeps alive (it resolved the engine inside
+ * that pin): the caller holds the pin across the call, as for the
+ * _concurrent op. Such a caller may not wait for serial_mu: unpinned, the
+ * engine could be retired under it, and pinned, it would hold up a commit
+ * that waits for pins to drain while holding serial_mu (the pool's
+ * reserve). So each runs the wait-free op and, when that gives up on
+ * seals, only TRIES serial_mu. Taken, the op runs once more under it and
+ * cannot meet a seal, as in the blocking forms (an STM_EBUSY there is
+ * answered as STM_ECORRUPT). Not taken, the form answers STM_EBUSY, which
+ * here means only that serial_mu was held: the caller leaves its pin,
+ * waits in stm_btree_engine_backoff, resolves the engine again and goes
+ * again, with no bound on the tries. A seal is visible only while its
+ * sealer holds serial_mu, and any holder (a sealer, a serial op, a commit's
+ * flush, another caller's locked leg) can fail the try; the next wait-free
+ * try then succeeds unless a new sealer is stuck. So the caller waits on
+ * the holders' progress, not a count of attempts, and a stuck sealer shows
+ * as a wait. The caller must hold no lock a holder of serial_mu takes (as
+ * for the blocking forms), since its loop waits for that holder.
+ *
+ * scan_range_or_trylock gives each key once, in order, within a call: its
+ * locked leg goes on after the last key the wait-free leg delivered and
+ * holds serial_mu to the end of the range, which a commit's flush waits
+ * for. It is taken only after a seal stayed visible across the wait-free
+ * leg's restarts, and it is what makes the scan finish: a slice that let
+ * serial_mu go could fail its next try, and a busy call starts over. A
+ * call that answers STM_EBUSY may have delivered some keys, so the caller
+ * resets what it collected before it goes again. `cb` may run under
+ * serial_mu, and must not call this engine's serial or blocking ops nor
+ * any blocking form (the caller is pinned). Otherwise each has its
+ * _concurrent op's contract and returns.
+ */
+STM_MUST_USE
+stm_status stm_btree_engine_lookup_or_trylock(stm_btree_engine *eng,
+                                              stm_ebr_thread *ebr,
+                                              const void *key, size_t key_len,
+                                              bool *out_found,
+                                              void **out_value,
+                                              size_t *out_value_len);
+STM_MUST_USE
+stm_status stm_btree_engine_insert_or_trylock(stm_btree_engine *eng,
+                                              stm_ebr_thread *ebr,
+                                              const void *key, size_t key_len,
+                                              const void *value,
+                                              size_t value_len);
+STM_MUST_USE
+stm_status stm_btree_engine_delete_or_trylock(stm_btree_engine *eng,
+                                              stm_ebr_thread *ebr,
+                                              const void *key, size_t key_len);
+STM_MUST_USE
+stm_status stm_btree_engine_scan_range_or_trylock(stm_btree_engine *eng,
+                                                  stm_ebr_thread *ebr,
+                                                  const void *lo_key,
+                                                  size_t lo_key_len,
+                                                  const void *hi_key,
+                                                  size_t hi_key_len,
+                                                  stm_btree_engine_iter_cb cb,
+                                                  void *ctx);
+
+/*
+ * The wait between a trylocked form's STM_EBUSY and the next try, taken
+ * with no pin held. `*round` starts at 0 and counts the waits: the first
+ * yields the CPU, the next sleep 50 us, doubling to 1 ms each.
+ */
+void stm_btree_engine_backoff(uint32_t *round);
 
 /* ========================================================================= */
 /* Commit + inspection.                                                       */

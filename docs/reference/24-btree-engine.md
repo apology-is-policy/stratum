@@ -1071,8 +1071,8 @@ throwaway engines. The LF-3b read listings go through
 `stm_btree_engine_scan_range_concurrent`; the write-path scans of the
 inode, dirent and xattr indexes (find_freed, the dataset-state scan,
 drop_for_dir, drop_for_ino) through `stm_btree_engine_scan_range_or_lock`
-(§"The blocking forms"); the extent index's through the concurrent form
-with a bounded retry.
+(§"The blocking forms"); the extent index's through
+`stm_btree_engine_scan_range_or_trylock` (§"The trylocked forms").
 
 `stm_btree_engine_scan_range_concurrent` (EBR-pinned, no `serial_mu`)
 walks the merged chain + buffer + base view. Its STM_EBUSY contract
@@ -1083,11 +1083,9 @@ attempts); STM_EBUSY surfaces only past that bound or from the CF-2d
 injection. Callers propagate it into an SH-fallback (the R175-F2 read
 legs), use the blocking form (the inode, dirent and xattr funnels and
 scans), or, where only their own pin keeps the engine alive (the extent
-index, sync's read and scrub paths), wrap the whole op in a bounded
-retry that resets the callback ctx and re-enters a fresh EBR pin per
-attempt (`STM_BTREE_ENGINE_EBUSY_RETRY_MAX` = 64, `sched_yield` between
-attempts, STM_EBUSY at the bound; OPEN-BUGS (dz), its second part, will
-replace it with a pinned wait).
+index, sync's read and scrub paths), use the trylocked form and go
+again after `stm_btree_engine_backoff` while it answers `STM_EBUSY`.
+No caller bounds its tries: each waits on the sealer's progress.
 
 ### The blocking forms
 
@@ -1132,7 +1130,87 @@ xattr writer's parked mini on the shared engine: the original
 which count the locked legs, and
 `engine_a_busy_device_is_a_try_again_not_a_seal`.
 
-The blocking forms and the extent index's retry loops are tested
+### The trylocked forms
+
+`stm_btree_engine_{lookup,insert,delete,scan_range}_or_trylock(eng, ebr,
+...)` are for a caller whose engine only its own EBR pin keeps alive: it
+resolved the engine inside the pin
+(`stm_dataset_index_get_engine_pinned`), so it holds the pin across the
+call, and may not wait for `serial_mu` either unpinned (the engine could
+be retired) or pinned (a commit holding `serial_mu` waits for pins to
+drain). Each runs the wait-free op; on `STM_EBUSY` it TRIES `serial_mu`
+under the caller's pin. Taken, the op runs once more there, as in a
+blocking form's locked leg (holding `serial_mu` while pinned is that
+leg's state, reached in the other order; only waiting is barred), and an
+`STM_EBUSY` there is `STM_ECORRUPT`. Not taken, the form answers
+`STM_EBUSY`, which now means only that `serial_mu` was held: the caller
+leaves its pin, calls `stm_btree_engine_backoff(&round)` (a yield, then
+naps from 50 us doubling to 1 ms), resolves the engine again and goes
+again, with no bound on the tries. A seal is visible only while its
+sealer holds `serial_mu`, and any holder (a sealer, a serial op, a
+commit's flush, another caller's locked leg) can fail the try; the next
+wait-free try then succeeds unless a new sealer is stuck. So the caller
+waits on the holders' progress, not on a count of attempts; a stuck
+sealer shows as a wait, as under the blocking forms. The waiting caller
+may hold only locks ordered before `serial_mu`: the extent index lock
+(its own serial walks take `serial_mu` under it), `s->lock` and the
+pool's shared lock (the scrub's look: every commit holds both across its
+engine work, and no other holder of `serial_mu` takes either), the
+scrub's `sc.lock`, `fs->global` and inode pins. Nothing a holder of
+`serial_mu` takes after it (`commit_mu`, the snapshot index lock, device
+I/O, EBR's own) is held by a waiter. `scan_range_or_trylock` resumes its
+leg after the last key its wait-free leg delivered, under the caller's
+one pin; a call that answers `STM_EBUSY` may have delivered keys, so the
+callers reset what they collected before going again (the global walk's
+callbacks are re-emission-safe instead; `stm_extent_ds_has_cold` goes on
+after its last record read, a search). `cb` must not call this engine's
+serial ops nor any blocking form.
+
+Each try runs the wait-free op's full restart budget before it tries
+`serial_mu`, so a waiter spins (yielding every `ENG_SEAL_YIELD_EVERY`
+restarts) for as long as a seal stays visible, which happens only while
+a sealer is off the CPU inside its seal window. A smaller budget after a busy try was
+weighed and not taken: a long scan meets ordinary minis, and running out
+early would put it in the locked leg for the rest of its range;
+trying `serial_mu` first would wait out the sealer's whole `serial_mu`
+section, which outlasts its seal, where the wait-free try reads through
+once the seal clears.
+
+The scan's locked leg holds `serial_mu` to the end of the range, so a
+commit's flush (which takes `serial_mu` holding `s->lock` and the pool's
+shared lock) waits for the rest of the walk. The leg runs only after a
+seal stayed visible across the wait-free leg's restarts, and it is the
+scan's forward-progress guarantee: a slice that let `serial_mu` go could
+fail its next try, a busy call starts over (its caller resets what it
+collected, and cannot resume, since the engine can be replaced between
+pins), and a scan of a large dataset could then never finish.
+
+Callers: the extent index's funnels (`ex_engine_get`, `_put`, `_del`),
+its per-ino collect, the global walk's concurrent mode,
+`stm_extent_iter_ds`, `stm_extent_ds_has_cold`,
+`stm_extent_count_for_ino_upto` and `stm_extent_lookup_at_concurrent`
+(whose callers, sync's lock-free read and the scrub's repair look, run
+the backoff loop).
+
+Tests: `engine_trylocked_forms_wait_out_a_parked_seal` (a pinned caller
+beside a parked mini: each form answers busy, the caller backs off, and
+the second busy answer lets the mini go),
+`engine_trylocked_forms_answer_busy_only_while_serial_mu_is_held`,
+`engine_scan_range_or_trylock_resumes_after_the_last_key_given`;
+`ex_cf2d_every_op_lands_when_every_wait_free_try_is_busy`,
+`ex_cf2d_every_loop_waits_while_serial_mu_is_held` and
+`ex_cf2d_put_and_del_loops_wait_while_serial_mu_is_held` (a thread holds
+the dataset engine's `serial_mu`; each waiting loop of the extent index
+goes around and lands); `login_cold_scan_lands_every_busy_slice`;
+`scrub_repairs_a_replica_while_every_wait_free_try_is_busy`,
+`scrub_repair_look_waits_out_a_held_serial_mu` and
+`sync_read_waits_out_a_held_serial_mu` (the read's busy answers all come
+outside `s->lock`, so it never falls to its locked body; the look's one
+comes under it, the positive control). A trylocked form calls the
+locked-leg hook once it holds `serial_mu`, and the trylock-busy hook
+(`stm_btree_engine_set_trylock_busy_hook_for_test`) when it does not.
+
+The blocking and trylocked forms are tested
 deterministically against
 `eng_test_busy_countdown` (engine_internal.h — the injected-seal knob:
 skip-N-then-fire-STM_EBUSY-once self-disabling to -1, or -2

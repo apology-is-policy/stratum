@@ -457,8 +457,7 @@ zero, the slot is removed from the chain + freed.
 `stm_inode_pin_try` is `stm_inode_pin` that never waits for the lock:
 when another holder has it (either mode) it returns `STM_EBUSY` with
 nothing pinned and the slot reference dropped; its other refusals are
-`stm_inode_pin`'s, so the index's seal-retry bound can answer
-`STM_EBUSY` too. Its caller is fs.c's `fs_txn_pin_fresh`: a create pins
+`stm_inode_pin`'s. Its caller is fs.c's `fs_txn_pin_fresh`: a create pins
 the inode it just allocated while holding its parent's pin and its
 `fs->txn` span, where a wait could close a cycle (29-concurrency.md
 section 29.5).
