@@ -22,7 +22,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static const char *TMP = "/tmp/stratum-keyfile-passphrase-test.bin";
+/* Named per process: two suites running at once on one host must not share a file. */
+static const char *tmp_path(int moved)
+{
+    static char path[2][64];
+    snprintf(path[moved], sizeof path[moved], "/tmp/stm_v2_kfp_%s_%d.bin",
+             moved ? "moved" : "key", (int)getpid());
+    return path[moved];
+}
+#define TMP tmp_path(0)
 
 STM_TEST(kfp1_generate_load_roundtrip)
 {
@@ -240,7 +248,7 @@ STM_TEST(keyfile_generate_fd_writes_a_loadable_key)
  * then. */
 STM_TEST(keyfile_load_fd_reads_the_file_the_descriptor_has_open)
 {
-    static const char *MOVED = "/tmp/stratum-keyfile-passphrase-test-moved.bin";
+    const char *MOVED = tmp_path(1);
     for (int form = 0; form < 2; form++) {
         unlink(TMP);
         unlink(MOVED);

@@ -684,6 +684,7 @@ STM_TEST(sb_mount_scan_a_device_that_reads_no_slot_is_eio_not_fresh) {
     stm_bdev_inject_read_range_clear(d);
     /* Control: a blank device is still "nothing here". */
     stm_bdev_close(d);
+    unlink(g_tmp_path);
     d = open_test_device("f1blank", 16 * 1024 * 1024);
     STM_ASSERT(d != NULL);
     STM_ASSERT_ERR(stm_sb_mount_scan(d, &found, NULL, NULL), STM_ENOENT);

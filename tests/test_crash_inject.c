@@ -68,6 +68,12 @@ static void make_tmp(uint64_t iter)
     STM_ASSERT_OK(stm_keyfile_generate(g_key_path));
 }
 
+static void drop_tmp(void)
+{
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
 static stm_fs_format_opts default_format_opts(void)
 {
     return (stm_fs_format_opts){
@@ -190,14 +196,14 @@ STM_TEST(crash_inject_during_commit_recovers_clean) {
 
         if (fired == 0u) {
             if (first_unfired_n == 0u) first_unfired_n = n;
-            unlink(g_tmp_path);
+            drop_tmp();
             break;
         }
         injected_points++;
 
         verify_recovery();
 
-        unlink(g_tmp_path);
+        drop_tmp();
     }
 
     fprintf(stderr,
@@ -265,14 +271,14 @@ STM_TEST(crash_inject_free_commit_sweep_recovers_clean) {
 
         if (fired == 0u) {
             if (first_unfired_n == 0u) first_unfired_n = n;
-            unlink(g_tmp_path);
+            drop_tmp();
             break;
         }
         injected_points++;
 
         verify_recovery();
 
-        unlink(g_tmp_path);
+        drop_tmp();
     }
 
     fprintf(stderr,
@@ -335,8 +341,7 @@ STM_TEST(r154_failed_commit_wedges_fs) {
     STM_ASSERT_ERR(stm_fs_commit(fs), STM_EWEDGED);
 
     (void)stm_fs_unmount(fs);
-    unlink(g_tmp_path);
-    unlink(g_key_path);
+    drop_tmp();
 }
 
 STM_TEST_MAIN("crash_inject")
