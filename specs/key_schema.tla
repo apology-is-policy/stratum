@@ -71,7 +71,10 @@
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
-    Datasets,     \* finite set of dataset ids, e.g. {0, 1, 2}
+    Datasets,     \* finite set of dataset ids, as model values (e.g.
+                  \* {d0, d1}): unwrap_path mixes them with the string
+                  \* sentinels, and TLC refuses to compare a number
+                  \* with a string
     MaxKeyId,     \* upper bound on key ids per dataset (state-space bound)
     MaxRefs,      \* upper bound on simultaneous references per key
     \* TLY-A3-keyslot buggy variant — FALSE in the fixed config; TRUE in
