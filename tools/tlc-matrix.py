@@ -34,6 +34,9 @@ A cfg too slow for every push carries one HEAVY line saying why:
 
     \\* HEAVY: no verdict in 300 s on 4 cores
 
+Each module keeps at least one clean cfg off the HEAVY list, so every push
+checks its clean model at some bounds (lint enforces it).
+
 The weekly workflow tlc-heavy.yml runs each HEAVY cfg as its own job (GitHub
 allows 6 h a job). One slower than that carries a RELEASE line too, saying
 how far GitHub got:
@@ -123,6 +126,9 @@ def cfgs():
                 bad.append(f"{f}: a witness needs exactly one EXPECT line, has {len(exp)}")
                 continue
             out.append((c, m, exp[0] if exp else None, heavy, release))
+    for mod in sorted({m for _, m, _, _, _ in out}):
+        if not any(m == mod and e is None and h is None for _, m, e, h, _ in out):
+            bad.append(f"{mod}: no clean cfg runs per push (each clean one is HEAVY, or it has none)")
     return out, bad
 
 

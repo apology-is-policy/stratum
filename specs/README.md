@@ -18,6 +18,9 @@ runs to its end ("Running in CI").
 - A cfg too slow for every push carries one `\* HEAVY: <why>` line; one
   too slow for a GitHub job carries a `\* RELEASE: <how far GitHub got>`
   line too.
+- Each module keeps a clean cfg off the HEAVY list (lint checks it): a clean
+  model too big for every push gets a smaller twin that is not, as
+  `extent_small.cfg` is `extent.cfg`'s.
 
 ## Running TLC locally
 
