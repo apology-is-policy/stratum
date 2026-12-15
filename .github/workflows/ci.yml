@@ -5,7 +5,8 @@
 #   build-macos   — clang × off/asan/tsan; POSIX backend only.
 #   manager       -- dist/stratum, the manager's tests, a volume end to end,
 #                    the manager's keys in a terminal; Linux and macOS.
-#   tlc-specs     -- TLC on all specs/*.tla with matching .cfg.
+#   tlc-specs     -- TLC on every cfg in specs/ but the HEAVY, one job per
+#                    module (tools/tlc-matrix.py); tlc-heavy.yml runs the HEAVY.
 #
 name: ci
 
@@ -193,53 +194,45 @@ jobs:
       - name: the manager's keys in a terminal
         run: python3 tests/manager_keys.py dist/stratum
 
-  tlc-specs:
-    name: TLC / ${{ matrix.cfg }}
+  tlc-matrix:
+    name: TLC / matrix
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        # Each entry runs `cfg` against `tla`. Most cfgs have a 1:1
-        # name match with a tla file; namespace_multi_bind is a second
-        # cfg sharing namespace.tla (added at P9-9P-2c for atomicity
-        # coverage).
-        include:
-          - { tla: sync,                cfg: sync }
-          - { tla: concurrency,         cfg: concurrency }
-          - { tla: structural,          cfg: structural }
-          - { tla: balanced,            cfg: balanced }
-          - { tla: merge,               cfg: merge }
-          - { tla: allocator,           cfg: allocator }
-          - { tla: namespace,           cfg: namespace }
-          - { tla: namespace,           cfg: namespace_multi_bind }
-          - { tla: inode,               cfg: inode }
-          - { tla: fid,                 cfg: fid }
-          - { tla: dcache_ebr,          cfg: dcache_ebr }
-          - { tla: dek_guard,           cfg: dek_guard }
-          - { tla: quorum,              cfg: quorum }
-          - { tla: quorum,              cfg: quorum_faults }
-          - { tla: quorum,              cfg: quorum_retry }
-          - { tla: quorum,              cfg: quorum_faults_retry }
-          - { tla: quorum,              cfg: quorum_pick }
-          - { tla: snapshot,            cfg: snapshot }
-          - { tla: dead_list,           cfg: dead_list }
+    outputs:
+      modules: ${{ steps.m.outputs.modules }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: install java + tla2tools
-        run: |
-          # The runner image's Microsoft source, which nothing here uses, has
-          # failed apt-get update before any test ran (OPEN-BUGS (ec)).
-          { sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d || true; } \
-              | sudo xargs -r rm -f
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends default-jre curl
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
-              https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+      - name: every cfg has a module and well-formed EXPECT and HEAVY lines
+        run: python3 tools/tlc-matrix.py lint
 
-      - name: check ${{ matrix.cfg }}.cfg against ${{ matrix.tla }}.tla
+      - id: m
+        name: the modules with a cfg run per push
+        run: echo "modules=$(python3 tools/tlc-matrix.py matrix)" >> "$GITHUB_OUTPUT"
+
+  tlc-specs:
+    name: TLC / ${{ matrix.module }}
+    needs: tlc-matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.tlc-matrix.outputs.modules) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: tla2tools v1.7.4
         run: |
-          cd specs
-          java -cp /tmp/tla2tools.jar tlc2.TLC \
-              -workers auto -deadlock \
-              -config ${{ matrix.cfg }}.cfg ${{ matrix.tla }}.tla
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
+              https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla2tools.jar" \
+              | sha256sum -c -
+
+      # 900 s a cfg: the slowest light cfg took 285 s on 4 cores. One past
+      # the cap fails here until it is marked HEAVY.
+      - name: every cfg of ${{ matrix.module }} but the HEAVY
+        run: python3 tools/tlc-matrix.py run /tmp/tla2tools.jar ${{ matrix.module }} 900
