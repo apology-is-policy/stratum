@@ -36,8 +36,8 @@ jobs:
     needs: matrix
     if: needs.matrix.outputs.count != '0'
     runs-on: ubuntu-24.04
-    # GitHub's limit for a job. A cfg that needs longer is run elsewhere
-    # before a release; its job fails here with the states it reached.
+    # GitHub's limit for a job. A cfg that needs longer carries a RELEASE
+    # line, is left out of this matrix and runs before each release instead.
     timeout-minutes: 360
     strategy:
       fail-fast: false

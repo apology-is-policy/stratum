@@ -14,7 +14,9 @@ every cfg in CI.
   witness that a state is reachable.
 - No `-deadlock` flag: a cfg states `CHECK_DEADLOCK` itself, or its module's
   `Next` holds a `Terminating` step naming the states a run may stop in.
-- A cfg too slow for every push carries one `\* HEAVY: <why>` line.
+- A cfg too slow for every push carries one `\* HEAVY: <why>` line; one
+  too slow for a GitHub job carries a `\* RELEASE: <how far GitHub got>`
+  line too.
 
 ## Running TLC locally
 
@@ -23,7 +25,7 @@ CI pins TLC v1.7.4 (sha256 `936a2620...0e88`, checked in the workflows):
 ```
 curl -fsSLo /tmp/tla2tools.jar \
     https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-python3 tools/tlc-matrix.py lint                             # modules, EXPECT and HEAVY lines
+python3 tools/tlc-matrix.py lint                             # modules, EXPECT, HEAVY and RELEASE lines
 python3 tools/tlc-matrix.py run /tmp/tla2tools.jar sync 900  # every cfg of sync.tla but the HEAVY
 python3 tools/tlc-matrix.py run-one /tmp/tla2tools.jar quorum_pick
 python3 tools/tlc-matrix.py probe /tmp/tla2tools.jar 300     # every cfg, verdicts unjudged
@@ -38,8 +40,10 @@ temporal failure "Temporal properties were violated.").
 - `.github/workflows/ci.yml`, on every push: one job per module, every cfg
   but the HEAVY, at most 900 s a cfg.
 - `.github/workflows/tlc-heavy.yml`, weekly on `main`, by hand, or on a push
-  to `tlc-heavy/<name>`: one job per HEAVY cfg, GitHub's 6 h a job. A cfg
-  slower than that is run on a bigger machine before a release.
+  to `tlc-heavy/<name>`: one job per HEAVY cfg but the RELEASE, GitHub's
+  6 h a job.
+- Before each release, on a bigger machine: each RELEASE cfg
+  (`tlc-matrix.py release` lists them), with `run-one` and no cap.
 
 ## SPEC-TO-CODE mapping
 
