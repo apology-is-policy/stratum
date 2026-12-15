@@ -153,6 +153,9 @@ static int rm_open_dir(int dfd, const char *name, bool parent_private)
     return openat(dfd, name, how);
 }
 
+void (*stm_test_rm_looked)(int dfd, const char *name, struct stat *st);
+void (*stm_test_rm_opening)(int dfd, const char *name);
+
 /* `name` in the directory `dfd`, and everything under it, removing only
  * what this user owns on the device `dev`; with `expect`, only if `name`
  * is still that file. /tmp is anyone's to write in, and a walk by path
@@ -166,6 +169,7 @@ static void rm_at(int dfd, const char *name, dev_t dev, int depth,
 {
     struct stat st;
     if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return;
+    if (stm_test_rm_looked) stm_test_rm_looked(dfd, name, &st);
     if (expect && (st.st_dev != expect->st_dev || st.st_ino != expect->st_ino))
         return;
     if (st.st_uid != geteuid() || st.st_dev != dev) return;
@@ -174,6 +178,7 @@ static void rm_at(int dfd, const char *name, dev_t dev, int depth,
         return;
     }
     if (depth >= RM_DEPTH_MAX) return;
+    if (stm_test_rm_opening) stm_test_rm_opening(dfd, name);
     int fd = rm_open_dir(dfd, name, depth > 0);
     if (fd < 0) return;
     struct stat opened;

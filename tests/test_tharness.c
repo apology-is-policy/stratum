@@ -480,6 +480,108 @@ STM_TEST(tharness_the_start_sweep_removes_only_stale_entries) {
     STM_ASSERT(gone(deep_top));
 }
 
+/* What no test can make, shown to the removal's look: a file of another
+ * user's, and a file on another device. */
+static void looks_foreign(int dfd, const char *name, struct stat *st)
+{
+    (void)dfd;
+    if (strcmp(name, "theirs.bin") == 0) st->st_uid = geteuid() + 1;
+    if (strcmp(name, "elsewhere.bin") == 0) st->st_dev += 1;
+}
+
+/* A stale directory holding a file of this user's, one of another user's
+ * and one on another device: the sweep removes only the first, so the
+ * directory stays, counted as stuck. */
+STM_TEST(tharness_a_sweep_removes_only_this_users_files_on_its_device) {
+    char top[512], mine[600], theirs[600], elsewhere[600];
+    snprintf(top, sizeof top, "%s/stm_v2_sweep_mixed", stm_test_dir());
+    snprintf(mine, sizeof mine, "%s/mine.bin", top);
+    snprintf(theirs, sizeof theirs, "%s/theirs.bin", top);
+    snprintf(elsewhere, sizeof elsewhere, "%s/elsewhere.bin", top);
+    STM_ASSERT_EQ(mkdir(top, 0700), 0);
+    STM_ASSERT_TRUE(put_file(mine));
+    STM_ASSERT_TRUE(put_file(theirs));
+    STM_ASSERT_TRUE(put_file(elsewhere));
+    STM_ASSERT_TRUE(make_old(top));
+    stm_test_rm_looked = looks_foreign;
+    int removed = stm_test_sweep_stale(stm_test_dir());
+    stm_test_rm_looked = NULL;
+    STM_ASSERT_EQ(removed, 0);
+    STM_ASSERT_EQ(stm_test_sweep_stuck(), 1);
+    STM_ASSERT(gone(mine));
+    STM_ASSERT_FALSE(gone(theirs));
+    STM_ASSERT_FALSE(gone(elsewhere));
+}
+
+static int g_swaps;
+static const char *g_swap_link;
+
+/* Between the removal's look at the stale directory and its open: the
+ * directory is moved to "away", and at its name a directory of this
+ * user's holding planted.bin is made -- with g_swap_link, a link to that
+ * instead. */
+static void swaps_before_open(int dfd, const char *name)
+{
+    if (strcmp(name, "stm_v2_sweep_swapped") != 0 || g_swaps++ != 0) return;
+    if (renameat(dfd, name, dfd, "away") != 0) return;
+    if (g_swap_link) {
+        (void)symlinkat(g_swap_link, dfd, name);
+        return;
+    }
+    if (mkdirat(dfd, name, 0700) != 0) return;
+    int fd = openat(dfd, "stm_v2_sweep_swapped/planted.bin",
+                    O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd >= 0) (void)close(fd);
+}
+
+/* A stale directory the sweep removes (round 0) stays, and so does what
+ * is at its name, when between the removal's look and its open the
+ * directory is moved away and another directory of this user's is made at
+ * its name (round 1), or a link to one (round 2): the removal walks only
+ * the directory it looked at. */
+STM_TEST(tharness_a_sweep_walks_only_the_directory_it_looked_at) {
+    char outside[512], kept[600];
+    snprintf(outside, sizeof outside, "%s/outside", stm_test_dir());
+    snprintf(kept, sizeof kept, "%s/kept.bin", outside);
+    STM_ASSERT_EQ(mkdir(outside, 0700), 0);
+    STM_ASSERT_TRUE(put_file(kept));
+    for (int round = 0; round < 3; round++) {
+        char root[512], top[600], away[600], planted[700];
+        snprintf(root, sizeof root, "%s/r%d", stm_test_dir(), round);
+        snprintf(top, sizeof top, "%s/stm_v2_sweep_swapped", root);
+        snprintf(away, sizeof away, "%s/away/f.bin", root);
+        snprintf(planted, sizeof planted, "%s/planted.bin", top);
+        STM_ASSERT_EQ(mkdir(root, 0700), 0);
+        STM_ASSERT_TRUE(dir_with_file(top));
+        STM_ASSERT_TRUE(make_old(top));
+        g_swaps = 0;
+        g_swap_link = round == 2 ? outside : NULL;
+        stm_test_rm_opening = round > 0 ? swaps_before_open : NULL;
+        int removed = stm_test_sweep_stale(root);
+        stm_test_rm_opening = NULL;
+        stm_test_info("round %d: removed %d, swaps %d", round, removed,
+                      g_swaps);
+        if (round == 0) {
+            STM_ASSERT_EQ(removed, 1);
+            STM_ASSERT(gone(top));
+            continue;
+        }
+        STM_ASSERT_EQ(g_swaps, 1);
+        STM_ASSERT_EQ(removed, 0);
+        STM_ASSERT_EQ(stm_test_sweep_stuck(), 1);
+        STM_ASSERT_FALSE(gone(away));
+        struct stat st;
+        STM_ASSERT_EQ(lstat(top, &st), 0);
+        if (round == 1) {
+            STM_ASSERT_TRUE(S_ISDIR(st.st_mode));
+            STM_ASSERT_FALSE(gone(planted));
+        } else {
+            STM_ASSERT_TRUE(S_ISLNK(st.st_mode));
+        }
+    }
+    STM_ASSERT_FALSE(gone(kept));
+}
+
 /* Whether the test's holder is locked and its own directory is not. */
 static bool holder_locked_dir_free(void)
 {
