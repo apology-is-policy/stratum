@@ -321,8 +321,9 @@ claim at the mount's gen, and the mount picks the orphan.
 
 The ring (OPEN-BUGS (ah)): `dev_ring` keeps each device's uberblock of
 every gen in that gen's slot (`MaxGen < 63`, so the model's ring never
-comes round; the code counts a ring come round as a slot it could not
-read, and reads no gen whose slot a later lap could hold), and a device
+comes round; in the code a slot another lap holds reads as nothing, and
+no gen the open reads can hold one: the handle bound above, the
+step-down's floor below), and a device
 moved past a gen still holds it there. The claim is written device by
 device (`WriteClaim`) and acknowledged once a quorum holds it
 (`CheckClaimQuorum`), so a crash leaves it on fewer. A content names a
@@ -330,9 +331,12 @@ tree: a final a new one, a claim the tree its open mounted, a reservation
 the last acknowledged one's. A reservation's bytes are never a claim's of
 the same tree (`ResTwin`): it stamps the session's allocator statistics
 (OPEN-BUGS (ej)). With `RingRead`, a content held at a gen could have
-been acknowledged there when its holders, moved-on devices whose slot
-the mount could not read (`hid`, any subset, chosen by TLC) and unknown
-votes reach a quorum; one held only on slots it cannot read could have
+been acknowledged there when its holders, the devices whose slot of
+that gen the mount could not read (`hid`: any device read but one whose
+newest is the gen, its scan's, chosen by TLC per gen, a read error at
+the open included; review (ej) F3, where one set among the devices moved
+past `VisibleQuorumGen` left the step-down's gens out) and unknown votes
+reach a quorum; one held only on slots it cannot read could have
 been when `hid` and the unknown votes alone reach one (`UnseenCompetes`,
 vote 208). The mount takes a gen (`TopGen`), then mounts the tree of the
 newest gen at or below it where a content could have been acknowledged
@@ -380,13 +384,12 @@ code writes a retried reservation's bytes again, short of a device
 added between the attempts, OPEN-BUGS (ak)), and with every device read
 and every copy settled blank or valid no content but a quorum's is
 possible, so the code mounts there too. The model has no torn
-slots: the code counts a device whose slot of the gen has a copy torn or
-unreadable, and none of the gen, as hidden wherever its newest sits
-(below the gen too, where a confirmed gen torn on every copy leaves its
-scan), and one whose every copy settles blank or as another lap as having
-taken nothing there; a device more than one gen past the mount's is a
-rollback's or a fault's (`NewestNearAuth`), so the code's ring come round
-is defensive.
+slots, only `hid`: the code counts a device whose slot of the gen has a
+copy torn or unreadable, and none of the gen, as hidden wherever its
+newest sits (below the gen too, where a confirmed gen torn on every copy
+leaves its scan), and one whose every copy settles blank or as another
+lap as having taken nothing there; a device more than one gen past the
+mount's is a rollback's or a fault's (`NewestNearAuth`).
 
 Lost trees: `damaged` records the trees an acknowledged claim frees
 (every tree but the one its open mounted) and an acknowledged final
@@ -554,7 +557,19 @@ and without the joint ack `roster_q1ack_buggy`),
 (`roster_swap_ubplace_buggy`), `NewestPossible` (`roster_stall_buggy`),
 `OwnRoster` (`roster_dead_ownx_buggy`), `DeadCounted`
 (`roster_dead_uncounted_buggy`) and `DeadLevels`
-(`roster_dead_nolevel_buggy`).
+(`roster_dead_nolevel_buggy`), and `StepDown` (vote 207, OPEN-BUGS (ej):
+a guided trace only, the free-choice trace of four devices, five opens
+and two commits, too deep for a BFS here; FALSE mounts a freed tree at
+depth 29, TRUE is clean through it). Under `StepDown` seven of the
+mutants above exhaust clean, each with its liveness invariant where it
+has one: `roster_largest_buggy`, `roster_oldscan_buggy`,
+`roster_plain_buggy`, `roster_strict_tie_buggy`,
+`roster_preferown_rmtoday_buggy`, `roster_rm_today_buggy` and
+`roster_rm_code`. `StepDown` changes the pick only where no content at
+its gen could have been acknowledged, so each failure needs that free
+choice; each cfg sets `StepDown=FALSE`, the pick it refutes, and records
+its clean run. `TiePossible` is moot under `StepDown` by construction:
+each answer could have been acknowledged at its own gen.
 `ScanReadsAll` (review round 1 F5): TRUE, the design, the scan's pick
 of a roster X counts every placed handle toward a content's own roster;
 FALSE, the code's count, a device of the content's roster outside X is an
@@ -631,8 +646,9 @@ read-only, where vote 153 refused it), and for the dead open
 `roster_dead_ownx_buggy` trace) and
 `a_dead_open_leaves_ghosts_of_the_dead_devices_blocks`. Each rule switched off
 in the code turns at least one of them red (mutation runs through
-review round 5 of vote 164 and on each vote 166 commit, 2026-12-01), but two: `TiePossible` (every tie the code reaches is refused first by
-the poison, so `roster_strict_tie_buggy.cfg` is its regression) and the
+review round 5 of vote 164 and on each vote 166 commit, 2026-12-01), but two: `TiePossible` (every tie the code reaches was refused first by
+the poison, so `roster_strict_tie_buggy.cfg` was its regression; since
+the step-down the code refuses every tie) and the
 poison counting a device whose copies of a gen read neither blank nor
 valid as an unknown vote (as the pick counts a hidden device; no state
 was built where that alone tips the count).

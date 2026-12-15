@@ -441,8 +441,8 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
  * is the newest accepted, the one whose pick takes the highest gen: the
  * roster a quorum acknowledged a commit under last picks at least as
  * high (quorum.tla NewestNearAuth, per roster). Of several uberblocks
- * accepted at that gen, the one that could have been acknowledged in its
- * own roster answers; none could: the first tried. A roster whose pick
+ * accepted at that gen the scan refuses STM_EIO: each pick takes only one
+ * that could have been acknowledged in its own roster. A roster whose pick
  * refuses refuses the scan only when it could hold a commit at the
  * answer's gen: an uberblock carrying it, other than the answer, could
  * have been acknowledged at that gen or the next, and a handle's newest

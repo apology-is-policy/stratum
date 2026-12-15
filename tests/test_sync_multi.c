@@ -5678,11 +5678,19 @@ typedef struct {
     uint64_t   auth;          /* its auth_gen once open */
     uint64_t   claimed[Q4];   /* each device's gen-5 root (0: none) */
     uint64_t   writes;        /* device writes the open made */
+    uint64_t   committed;     /* with commit: the auth_gen after it */
+    uint64_t   final_root;    /* and its final's alloc root */
+    stm_status reopen;        /* the open after that session */
+    uint64_t   reopen_took;   /* the alloc root it mounted */
+    uint64_t   reopen_auth;   /* its auth_gen once open */
 } ej_result;
 
 /* The open of b after the arrangement, device 1's slot of 3 unreadable
- * for good when `unseen` (its scan refuses: an unknown vote). */
-static void ej_open_final(stm_bdev *b[Q4], bool unseen, ej_result *r)
+ * for good when `unseen` (its scan refuses: an unknown vote). With
+ * `commit`, the session reserves and commits, and the pool is opened
+ * again. */
+static void ej_open_final(stm_bdev *b[Q4], bool unseen, bool commit,
+                          ej_result *r)
 {
     memset(r, 0, sizeof *r);
     q4_close(b);
@@ -5700,12 +5708,38 @@ static void ej_open_final(stm_bdev *b[Q4], bool unseen, ej_result *r)
         STM_ASSERT_OK(stm_sync_info_get(s, &si));
         r->took = si.alloc_root_paddr;
         r->auth = si.auth_gen;
+        if (commit) {
+            uint64_t dp = 0;
+            STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+            STM_ASSERT_OK(stm_sync_commit(s));
+            STM_ASSERT_OK(stm_sync_info_get(s, &si));
+            r->committed = si.auth_gen;
+            r->final_root = q4_root(b[0], si.auth_gen);
+        }
         stm_sync_close(s);
     }
     if (unseen) stm_bdev_inject_read_range_clear(b[1]);
     stm_alloc_close(a);
     stm_pool_close(p);
     for (int i = 0; i < Q4; i++) r->claimed[i] = q4_root(b[i], 5);
+    if (commit && r->open == STM_OK) {
+        q4_close(b);
+        q4_open(b);
+        p = q4_pool(b);
+        a = NULL;
+        STM_ASSERT_OK(stm_alloc_open_blank(b[0], &a));
+        s = NULL;
+        r->reopen = stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
+        if (r->reopen == STM_OK) {
+            stm_sync_info si;
+            STM_ASSERT_OK(stm_sync_info_get(s, &si));
+            r->reopen_took = si.alloc_root_paddr;
+            r->reopen_auth = si.auth_gen;
+            stm_sync_close(s);
+        }
+        stm_alloc_close(a);
+        stm_pool_close(p);
+    }
     q4_close(b);
     q4_unlink();
 }
@@ -5717,9 +5751,11 @@ static void ej_open_final(stm_bdev *b[Q4], bool unseen, ej_result *r)
  * the largest group there, device 0's on the tie: X's claim of the freed
  * t2, whose claim would have made t2 the pool's. It mounts the content of
  * 3, the newest gen where one could have been, and claims at 5 naming t1
- * on all four. A reservation's bytes are not a claim's of its tree (it
- * stamps the session's allocator statistics), so Y's reservation and Z's
- * claim at 4 are two groups. */
+ * on all four. A reservation's bytes are not a claim's of its tree here
+ * (it stamps the session's allocator statistics, and Y allocated), so Y's
+ * reservation and Z's claim at 4 are two groups. The session then
+ * commits (reservation 6, final 7) on the tree it stepped down to, and
+ * the next open mounts that final (review (ej) F5). */
 STM_TEST(sync_multi_open_steps_down_past_a_gen_nothing_acknowledged) {
     stm_bdev *b[Q4] = {0};
     ej_build("ejfree", b);
@@ -5728,11 +5764,16 @@ STM_TEST(sync_multi_open_steps_down_past_a_gen_nothing_acknowledged) {
     q4_copy_gen(b[1], 4, false, g_ej.r4[1]);
     q4_copy_gen(b[2], 4, false, g_ej.z4[2]);
     ej_result r;
-    ej_open_final(b, false, &r);
+    ej_open_final(b, false, true, &r);
     STM_ASSERT_OK(r.open);
     STM_ASSERT_EQ(r.took, g_ej.t1);
     STM_ASSERT_EQ(r.auth, 5u);
     for (int i = 0; i < Q4; i++) STM_ASSERT_EQ(r.claimed[i], g_ej.t1);
+    STM_ASSERT_EQ(r.committed, 7u);
+    STM_ASSERT(r.final_root != 0 && r.final_root != g_ej.t1);
+    STM_ASSERT_OK(r.reopen);
+    STM_ASSERT_EQ(r.reopen_took, r.final_root);
+    STM_ASSERT_EQ(r.reopen_auth, 8u);
 }
 
 /* Vote 208: device 1's ring does not read (an unknown vote); at 3 device
@@ -5759,7 +5800,7 @@ STM_TEST(sync_multi_open_refuses_where_unreadable_slots_could_hold_the_acknowled
             tear_gen(b[3], 3);
         }
         ej_result r;
-        ej_open_final(b, true, &r);
+        ej_open_final(b, true, false, &r);
         if (torn) {
             STM_ASSERT_ERR(r.open, STM_EIO);
             STM_ASSERT_EQ(r.writes, 0u);
@@ -5768,6 +5809,104 @@ STM_TEST(sync_multi_open_refuses_where_unreadable_slots_could_hold_the_acknowled
             STM_ASSERT_EQ(r.took, g_ej.t1);
             STM_ASSERT_EQ(r.auth, 4u);
         }
+    }
+}
+
+/* The alloc root d holds at gen g (0: none). */
+static uint64_t gen_root(stm_bdev *d, uint64_t g)
+{
+    stm_uberblock u;
+    if (stm_sb_gen_read(d, g, &u, NULL) != STM_OK) return 0;
+    return stm_load_le64(u.ub_alloc_root.bp_paddr);
+}
+
+/* Review (ej) F5: the step-down reads no lower than every device's ring
+ * still holds. Three devices; one commit, then opens whose claims take
+ * the pool to gen 69, every gen naming one tree. Device 2 put back as it
+ * was at gen 6 (its slot of 6 as then, 7-68 wiped), device 1's slot of 69
+ * (gen 6's slot) torn, so its
+ * newest reads 68, and device 1's gens from 8 to 68 split from device 0's
+ * (an alloc root csum flipped): nothing from 8 to 68 could have been
+ * acknowledged. Gen 7 intact: the open steps down to it and claims at 69.
+ * Gen 7 split too: STM_EIO, writing nothing. Reading on, gen 6 would hold
+ * device 2's uberblock beside device 1's torn slot, possible (2 of 3),
+ * while device 0's vote there, a later lap, reads as none. */
+STM_TEST(sync_multi_open_steps_down_no_lower_than_the_ring_holds) {
+    static uint8_t gen6[STM_UB_COPIES][STM_UB_SIZE];
+    for (int leg = 0; leg < 2; leg++) {
+        uint64_t from = leg ? 7u : 8u;
+        make_paths(leg ? "ejlow" : "ejlowc");
+        stm_bdev *bds[NDEV] = {0};
+        open_bdevs(bds);
+        stm_pool *pool = make_multi_pool(bds);
+        stm_alloc *a = NULL;
+        STM_ASSERT_OK(stm_alloc_create(bds[0], POOL_UUID,
+                                       (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
+                                       TEST_BOOTSTRAP_BYTES, &a));
+        stm_sync *s = NULL;
+        STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+        STM_ASSERT_OK(stm_sync_commit(s));                         /* 1 */
+        stm_sync_info si;
+        STM_ASSERT_OK(stm_sync_info_get(s, &si));
+        stm_sync_close(s);
+        stm_alloc_close(a);
+        stm_pool_close(pool);
+        close_bdevs(bds);
+        while (si.auth_gen < 69u) {                                /* +1 */
+            open_bdevs(bds);
+            pool = make_multi_pool(bds);
+            a = NULL;
+            STM_ASSERT_OK(stm_alloc_open_blank(bds[0], &a));
+            s = NULL;
+            STM_ASSERT_OK(stm_sync_open(pool, a, make_wk(), NULL, NULL, &s));
+            STM_ASSERT_OK(stm_sync_info_get(s, &si));
+            stm_sync_close(s);
+            stm_alloc_close(a);
+            stm_pool_close(pool);
+            if (si.auth_gen == 6u) q4_copy_gen(bds[2], 6, true, gen6);
+            close_bdevs(bds);
+        }
+        STM_ASSERT_EQ(si.auth_gen, 69u);
+        open_bdevs(bds);
+        uint64_t tree = gen_root(bds[0], 7);
+        STM_ASSERT(tree != 0);
+        STM_ASSERT_EQ(gen_root(bds[0], 69), tree);
+        q4_copy_gen(bds[2], 6, false, gen6);
+        for (uint64_t g = 7; g <= 68u; g++) q4_zero_gen(bds[2], g);
+        STM_ASSERT_EQ(gen_root(bds[2], 6), tree);
+        tear_gen(bds[1], 69);
+        for (uint64_t g = from; g <= 68u; g++) {
+            stm_uberblock ub;
+            STM_ASSERT_OK(stm_sb_gen_read(bds[1], g, &ub, NULL));
+            ub.ub_alloc_root.bp_csum[0] ^= 0x01u;
+            STM_ASSERT_OK(stm_sb_ub_write_copies(
+                bds[1], stm_sb_ring_slot_for_gen(g), &ub));
+        }
+        close_bdevs(bds);
+
+        open_bdevs(bds);
+        pool = make_multi_pool(bds);
+        a = NULL;
+        STM_ASSERT_OK(stm_alloc_open_blank(bds[0], &a));
+        uint64_t w0 = 0, w1 = 0;
+        for (size_t i = 0; i < NDEV; i++) w0 += total_writes1(bds[i]);
+        s = NULL;
+        stm_status st = stm_sync_open(pool, a, make_wk(), NULL, NULL, &s);
+        for (size_t i = 0; i < NDEV; i++) w1 += total_writes1(bds[i]);
+        if (leg) {
+            STM_ASSERT_ERR(st, STM_EIO);
+            STM_ASSERT_EQ(w1 - w0, 0u);
+        } else {
+            STM_ASSERT_OK(st);
+            STM_ASSERT_OK(stm_sync_info_get(s, &si));
+            STM_ASSERT_EQ(si.alloc_root_paddr, tree);
+            STM_ASSERT_EQ(si.auth_gen, 69u);
+            stm_sync_close(s);
+        }
+        stm_alloc_close(a);
+        stm_pool_close(pool);
+        close_bdevs(bds);
+        unlink_paths();
     }
 }
 

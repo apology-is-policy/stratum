@@ -17,7 +17,8 @@
 (* and refused when a device read is more than one gen past it (the       *)
 (* NewestNearAuth bound); at that gen the content no other content held   *)
 (* there could have been acknowledged beside, and of several the largest  *)
-(* group of holders, the lowest slot on a tie (sync_pick_canonical). The  *)
+(* group of holders, the lowest slot on a tie (with StepDown never: the   *)
+(* gen below instead, see StepDown) (sync_pick_canonical). The            *)
 (* open accepts only an uberblock carrying its own roster. It then claims *)
 (* the next gen under its roster, and the session may commit again.       *)
 (*                                                                         *)
@@ -70,7 +71,8 @@
 (*   TiePossible   (NewestFirst) of two rosters' contents at the newest   *)
 (*                 gen, the one that could have been acknowledged in its  *)
 (*                 roster answers (both: refuse; neither: either); FALSE: *)
-(*                 any two refuse.                                        *)
+(*                 any two refuse. Moot under StepDown: each answer could *)
+(*                 have been acknowledged at its own gen, so two refuse.  *)
 (*   Poison        (NewestFirst) when a roster whose pick refuses refuses *)
 (*                 the scan: "none" never; "all" when its unknown votes   *)
 (*                 could reach the answer's gen; "named" that, and a      *)
@@ -381,7 +383,7 @@ Answer(H) ==
                  ELSE IF \E Y \in refusers, t \in pick :
                            Poisons(SH, Y, amax, t[3]) THEN {}
                  \* (neither content of a tie possibly acknowledged: either
-                 \* may answer, so both are offered)
+                 \* may answer, so both are offered; never under StepDown)
                  ELSE pick
         ELSE IF Cardinality(ok) = 1 THEN ok ELSE {}
 

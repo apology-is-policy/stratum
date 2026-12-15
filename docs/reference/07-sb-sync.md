@@ -779,29 +779,49 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      missing device that crashed with its final on one device read that
      final as possibly acknowledged through the missing vote, which the
      final's own roster no longer holds, and no roster's pick ever took
-     its own content again (roster_dead_ownx_buggy.cfg). One such group is
-     canonical (a group of quorum holders is one, and then no other
-     is); two: STM_EIO, writing nothing, the hidden devices and the
-     unknown votes could decide it; none: nothing at auth_gen was
-     acknowledged, and the largest group whose uberblock carries the
-     pick's own roster, or one it picks as (the same pool, device count
-     and slot uuids, the same slots REMOVED), is canonical, else the
-     largest group (the lowest device index on a tie on both). Vote 164,
-     roster.tla PreferOwn: a remove's final on one device beside the
-     claim an open of the three-device roster wrote on another at the
-     same gen made the largest-group rule take the final, carrying the
-     remove's roster, whose own pick refuses a device past it, and no
-     roster was the pool's (roster_largest_buggy.cfg; test
-     pick_prefers_its_own_roster).
-     The fallback's tree is whole (quorum.tla MountIntact): an open
-     frees nodes of trees but the one it mounts only once its claim is
-     acknowledged (and the trees it never saw are free to it), and a
-     node a commit frees goes back only at a commit after its final was
-     acknowledged (stm_alloc_commit's free_gen < committed_gen; an
-     evacuation step's frees go back sooner, on a device that takes no
-     reservation again), so a content that lost nodes sits beside a
-     claim acknowledged at
-     auth_gen, which could have been, or below a gen acknowledged above.
+     its own content again (roster_dead_ownx_buggy.cfg). A content no
+     device read holds could have been too when the hidden devices and
+     the unknown votes reach a quorum of the roster picked
+     (sync_unseen_may_ack, vote 208): the step-2 climb stops at such a
+     gen. At a gen: one group that could have been is canonical (a group
+     of quorum holders is one, and then no other is); two, or an unseen
+     quorum: STM_EIO, writing nothing, the slots the pick cannot read
+     could decide it (counting only the contents it read, the pick
+     mounted the one orphan it could read, read-write, beside a claim
+     acknowledged on slots it could not: quorum_unseen_buggy.cfg). None:
+     nothing at that gen was acknowledged, and the pick reads the gen
+     below, gen by gen, to the newest where one group could have been
+     (vote 207, quorum.tla TreeGen), no lower than every device's ring
+     still holds (newest - 62; below, a slot is a later lap's and a vote
+     would read as none: STM_EIO), and mounts that tree re-stamped at
+     auth_gen (ub_gen, ub_txg); the claim goes to auth_gen + 1 as
+     before. A gen step 2 took above vqg had a content that could have
+     been; one found with none on the second read refuses STM_EIO (the
+     reads changed between). The price is liveness where reads fail: a
+     three-device pool with one device missing and another whose newest
+     slot is torn refuses even a read-only open (the torn slot and the
+     missing vote make the quorum).
+     Before (ej), with none possible the largest group (of those
+     carrying the pick's own roster first, vote 164, roster.tla
+     PreferOwn; roster_largest_buggy.cfg, test
+     pick_prefers_its_own_roster) was canonical, on the argument that its
+     tree was whole: an open frees nodes of trees but the one it mounts
+     only once its claim is acknowledged, and a node a commit frees goes
+     back only at a commit after its final was acknowledged
+     (stm_alloc_commit's free_gen < committed_gen; an evacuation step's
+     frees go back sooner, on a device that takes no reservation
+     again), so a content that lost nodes sat beside a claim
+     acknowledged at auth_gen or below a gen acknowledged above. The
+     case it missed: a stale claim an open left ABOVE the gen a later
+     open's acknowledged claim took, naming the tree that claim freed; a
+     reservation stamps the session's allocator statistics, so it groups
+     apart from a claim of its tree whenever the session allocated
+     between, and the largest group was that stale claim
+     (quorum_free_buggy.cfg; tests
+     open_steps_down_past_a_gen_nothing_acknowledged and
+     open_refuses_where_unreadable_slots_could_hold_the_acknowledged,
+     each failing STM_ECORRUPT against the old pick: it mounted the
+     freed tree, whose nodes the acknowledged session had reused).
      Every device read and every copy settled blank or valid, the open
      mounts (MountNotStuck). Before, the check read only the devices whose
      newest was auth_gen: a quorum of them had to agree, and fewer all
@@ -919,13 +939,17 @@ than one roster was accepted refused opens the design must answer
 (roster_oldscan_buggy.cfg). Of the uberblocks accepted at that gen:
 
 - one: it answers;
-- several: the one that could have been acknowledged in its own roster
-  (its holders, the hidden devices and the unknown votes reach that
-  roster's quorum) answers; none could: nothing at that gen was
-  acknowledged, and the first tried answers; two could: STM_EIO, whether
-  the final of an add or a remove some devices hold was acknowledged,
-  which no device handed in shows (roster.tla TiePossible; refusing every
-  tie wedged the pool, roster_strict_tie_buggy.cfg).
+- several: STM_EIO. Each pick takes only an uberblock that could have
+  been acknowledged in its own roster (its holders, the hidden devices
+  and the unknown votes reach that roster's quorum) at the gen it read it
+  at (vote 207, OPEN-BUGS (ej)), so whether the final of an add or a
+  remove some devices hold was acknowledged no device handed in shows.
+  Before the step-down a pick could take one nothing could have
+  acknowledged, and the scan let the one that could answer, or of two
+  that could not the first tried; refusing every tie then wedged the pool
+  (roster_strict_tie_buggy.cfg, which keeps that pick). roster.tla's
+  `TiePossible` is moot under `StepDown`: each answer is possible at its
+  own gen by construction.
 
 A device handed in more than one gen past the answer's gen holds a write
 no roster read takes: STM_EIO. No write puts a device more than one gen
