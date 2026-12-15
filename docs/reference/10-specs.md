@@ -345,17 +345,38 @@ claim at the mount's gen, and the mount picks the orphan.
 The ring (OPEN-BUGS (ah)): `dev_ring` keeps each device's uberblock of
 every gen in that gen's slot (`MaxGen < 63`, so the model's ring never
 comes round; the code counts a ring come round as a slot it could not
-read), and a device moved past a gen still holds it there. The claim is
-written device by device (`WriteClaim`) and acknowledged once a quorum
-holds it (`CheckClaimQuorum`), so a crash leaves it on fewer. A content
-names a tree: a final a new one, a claim the tree its open mounted, a
-reservation the last acknowledged one's. With `RingRead`, the mount takes
-a content held in the slot of the gen it mounts such that no other held
-there could have been acknowledged: holders, moved-on devices whose slot
-it could not read (`hid`, any subset, chosen by TLC) and unknown votes
-reaching a quorum (`RingPick`); a content a quorum holds is one, and with
-none possible any held there mounts. `MountNotStuck`: every device online
-and every slot readable, no coordinator in flight, the mount can pick.
+read, and reads no gen whose slot a later lap could hold), and a device
+moved past a gen still holds it there. The claim is written device by
+device (`WriteClaim`) and acknowledged once a quorum holds it
+(`CheckClaimQuorum`), so a crash leaves it on fewer. A content names a
+tree: a final a new one, a claim the tree its open mounted, a reservation
+the last acknowledged one's. A reservation's bytes are never a claim's of
+the same tree (`ResTwin`): it stamps the session's allocator statistics
+(OPEN-BUGS (ej)). With `RingRead`, a content held at a gen could have
+been acknowledged there when its holders, moved-on devices whose slot
+the mount could not read (`hid`, any subset, chosen by TLC) and unknown
+votes reach a quorum; one held only on slots it cannot read could have
+been when `hid` and the unknown votes alone reach one (`UnseenCompetes`,
+vote 208). The mount takes a gen (`TopGen`), then mounts the tree of the
+newest gen at or below it where a content could have been acknowledged
+(`TreeGen`, `StepDown`, vote 207): the one content there that could have
+been (`RingPick`), refusing when two could or an unseen one could. Its
+claim goes one above the gen it took. A content a quorum holds is one.
+`MountNotStuck`: every device online and every slot readable, no
+coordinator in flight, the mount can pick.
+
+With nothing possibly acknowledged at the gen taken, the mount took any
+content held there (`StepDown=FALSE`), and `quorum_free_buggy.cfg` fails
+`MountIntact`: an open leaves its claim above the gen on one device, a
+later open that cannot read that device takes a lower gen, and its
+claim, acknowledged, frees the tree the stale claim names; the stale
+claim is then a content held where nothing was acknowledged. Taking the
+largest group there (the code before (ej)) fails too once a reservation
+has its own bytes (a guided trace, OPEN-BUGS (ej)). Ignoring a content
+it cannot see (`UnseenCompetes=FALSE`), `quorum_unseen_buggy.cfg` fails
+`MountKeepsPublished`: the claim acknowledged at the gen sits on slots
+the mount cannot read, beside an unknown vote, and the mount takes the
+one orphan it reads.
 `RingRead=FALSE` is the newest-only open (`NewestPick`, with
 `MinorityMustAgree`). `quorum_pick.cfg` (four devices, quorum 3, two
 commits) holds every invariant; `quorum_pick_buggy.cfg`, the newest-only
@@ -374,9 +395,10 @@ can ever mount (15 states); `quorum_hidden_buggy.cfg`
 (`RingCountsHidden=FALSE`) fails `MountKeepsPublished`: the acknowledged
 claim's device moved on, its slot unread, beside an orphan final, and
 the mount takes the orphan (20 states). The code groups by bytes, which
-also record allocator statistics, so its groups can only split the
-model's: the pick's safety holds for any grouping in which a slot holds
-one content and an acknowledged content is one its quorum shares (the
+also record allocator statistics, so two writes of one tree can be two
+groups; the model before (ej) merged a reservation with the claim of its
+tree, which hid the free choice's failure, and now gives each its own
+content. An acknowledged content is still one its quorum shares (the
 code writes a retried reservation's bytes again, short of a device
 added between the attempts, OPEN-BUGS (ak)), and with every device read
 and every copy settled blank or valid no content but a quorum's is
@@ -391,8 +413,10 @@ is defensive.
 
 Lost trees: `damaged` records the trees an acknowledged claim frees
 (every tree but the one its open mounted) and an acknowledged final
-frees (its base); `MountIntact`: no mount picks one, so the fallback's
-content, which nothing acknowledged, has its tree whole.
+frees (its base); `MountIntact`: no mount picks one. A content held
+where nothing could have been acknowledged need not name a whole tree
+(`quorum_free_buggy.cfg`), so no mount takes one; one that could have
+been, acknowledged or not, it takes, and `MountIntact` checks its tree.
 `quorum_intact_buggy.cfg` (`RingCountsHidden=FALSE`, `MountIntact` its
 only invariant) fails it (20 states).
 
