@@ -2781,8 +2781,7 @@ static bool sync_unseen_may_ack(uint64_t hidden, uint64_t unk, size_t quorum)
  * pool or device refuses STM_ECORRUPT; a newer build's identity record
  * STM_EBADVERSION.
  * *out_past, if not NULL: the refusal is a device more than one gen past
- * the gen taken. *out_possible, if not NULL: the uberblock taken could
- * have been acknowledged at the gen it was read at. *out_missing, if not NULL: the
+ * the gen taken. *out_missing, if not NULL: the
  * live slots with no device or one it does not place. *out_above, if not
  * NULL: the gen taken is above the one a quorum of the devices read
  * reaches, so the pick leans on an unknown vote. */
@@ -2792,14 +2791,12 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                                       const stm_pool_device own_dev[],
                                       stm_sb_scan_refusal *why,
                                       bool *out_past,
-                                      bool *out_possible,
                                       uint64_t *out_missing,
                                       bool *out_above,
                                       uint64_t *out_auth_gen,
                                       stm_uberblock *out_ub)
 {
     if (out_past) *out_past = false;
-    if (out_possible) *out_possible = false;
     if (out_missing) *out_missing = 0;
     if (out_above) *out_above = false;
     if (!own || !own_dev) return STM_EINVAL;
@@ -3078,7 +3075,8 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * tree the stale claim names (#791 below frees every tree but the one
      * mounted) -- then the largest group at auth_gen is that stale claim
      * beside the later opens' one-device writes (a reservation's bytes are
-     * never a claim's: it stamps the session's allocator statistics), and
+     * a claim's of its tree only when the session allocated nothing
+     * between them: it stamps the session's allocator statistics), and
      * the open mounted a freed tree, its claim making it the pool's
      * (quorum_free_buggy.cfg and roster.tla StepDown, MountIntact). The
      * tree taken below is re-stamped at auth_gen: the session stands at
@@ -3120,8 +3118,12 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                 continue;
             if (possible++ == 0) canonical_idx = groups[g].rep;
         }
+        /* Phase 2 took a gen above vqg only where a content could have
+         * been acknowledged; reading it again and finding none, the reads
+         * changed between (a transient read error): refuse rather than
+         * step down from a gen the open leans on unknown votes for. */
         if (possible > 1 || sync_unseen_may_ack(hidden, unk, quorum) ||
-            (possible == 0 && tree_gen <= lowest)) {
+            (possible == 0 && (tree_gen <= lowest || tree_gen > vqg))) {
             free(held);
             free(scans);
             return STM_EIO;
@@ -3129,7 +3131,6 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
         if (possible == 1) break;
         tree_gen--;
     }
-    if (out_possible) *out_possible = true;
 
     *out_ub = held[canonical_idx];
     if (tree_gen != auth_gen) {
@@ -3221,7 +3222,6 @@ typedef struct {
     bool                past;       /* its refusal: a device past its gen */
     bool                accepted;   /* its pick takes an uberblock carrying
                                      * a roster it picks as */
-    bool                possible;   /* which could have been acknowledged */
     uint64_t            auth;
     stm_sb_scan_refusal why;
     stm_uberblock       ub;
@@ -3370,12 +3370,14 @@ done:
  * quorum (a final), so the roster a quorum acknowledged a commit under
  * last is one whose pick lands at least as high (quorum.tla
  * NewestNearAuth, per roster). Of the uberblocks accepted at that gen,
- * one answers; else the one that could have been acknowledged in its
- * roster; none could: either, the first tried (nothing at that gen was
- * acknowledged); two could: STM_EIO, whether the final of an add or a
- * remove some devices hold was acknowledged, which no device handed in
- * shows (roster.tla TiePossible; refusing every tie wedged the pool,
- * roster_strict_tie_buggy.cfg). A handle more than one gen past the
+ * one answers; two: STM_EIO. Each could have been acknowledged in its
+ * roster at the gen its pick read it at (a pick takes no other, vote 207),
+ * so whether the final of an add or a remove some devices hold was
+ * acknowledged no device handed in shows. (When a pick could take an
+ * uberblock nothing could have acknowledged, the one that could answered,
+ * and of two that could not either did: refusing every tie then wedged
+ * the pool, roster_strict_tie_buggy.cfg; the step-down took that choice
+ * away, OPEN-BUGS (ej) review F1.) A handle more than one gen past the
  * answer shows a write no roster read takes: STM_EIO.
  *
  * A roster whose pick refuses (a device read is past it, two of its
@@ -3543,7 +3545,7 @@ static stm_status sync_scan_run(stm_bdev *const devs[], size_t ndevs,
         sync_roster_map(t->r.pool_uuid, dev, t->r.device_count, devs, w->ids,
                         ndevs, map, state);
         t->st = sync_pick_canonical(t->r.device_count, map, state, &t->r, dev,
-                                    &t->why, &t->past, &t->possible, NULL,
+                                    &t->why, &t->past, NULL,
                                     NULL, &t->auth, &t->ub);
         if (t->st == STM_EIO || t->st == STM_EQUORUM || t->st == STM_ENOENT)
             continue;
@@ -3593,24 +3595,15 @@ static stm_status sync_scan_run(stm_bdev *const devs[], size_t ndevs,
         if (w->tried[c].accepted && w->tried[c].auth > w->amax)
             w->amax = w->tried[c].auth;
     size_t top[2u * STM_POOL_DEVICES_MAX], ntop = 0;
-    size_t poss[2u * STM_POOL_DEVICES_MAX], nposs = 0;
     for (size_t c = 0; c < w->ntried; c++) {
         if (!w->tried[c].accepted || w->tried[c].auth != w->amax) continue;
         top[ntop++] = c;
-        if (w->tried[c].possible) poss[nposs++] = c;
     }
     const size_t *pick = top;
     size_t npick = ntop;
     if (sync_distinct(w, top, ntop) > 1) {
-        size_t dp = sync_distinct(w, poss, nposs);
-        if (dp > 1) {
-            st = STM_EIO;
-            goto fail;
-        }
-        if (dp == 1) {
-            pick = poss;
-            npick = nposs;
-        }
+        st = STM_EIO;
+        goto fail;
     }
     if (sync_newest_past(w->best, ndevs, w->amax)) {
         st = STM_EIO;
@@ -3779,7 +3772,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     bool above = false;
     stm_uberblock ub;
     stm_status pk = sync_pick_canonical(n, pick_bdev, pick_state, &own,
-                                        own_dev, why, NULL, NULL, &missing,
+                                        own_dev, why, NULL, &missing,
                                         &above, &auth_gen, &ub);
     if (pk != STM_OK) return pk;
     /* A slot not REMOVED whose device is missing (vote 163 Q1, (an)): gone
