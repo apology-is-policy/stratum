@@ -116,6 +116,14 @@
 (* attempt's bytes (it rebuilds after a failed final): quorum_retry.cfg   *)
 (* pairs IdempotentRetry FALSE with StrictFinal TRUE.                     *)
 (*                                                                         *)
+(* CONSTANT StrictReservation: TRUE = a reservation is confirmed when a   *)
+(* quorum holds its bytes at its gen, as write_ub_to_all_devices and      *)
+(* sync_write_change count one write's confirmations; FALSE = when a      *)
+(* quorum reached its gen, whatever each holds there                     *)
+(* (quorum_resloose_buggy.cfg: a final above a reservation two devices of *)
+(* four hold lets an open hide them there and take an older claim's freed *)
+(* tree, MountIntact; found by quorum_pick_faults on (ej)'s model).       *)
+(*                                                                         *)
 (* Invariants proved:                                                       *)
 (*   * TypeOK                — variable domains stable.                    *)
 (*   * QuorumSafety           — phase=Published ⇒ quorum at target_gen.   *)
@@ -164,6 +172,8 @@ CONSTANTS
                       \* the gen it mounts; FALSE = its newest only (before (ah))
     StrictFinal,      \* BOOLEAN: TRUE = a final is acknowledged on a quorum
                       \* holding its content; FALSE = on a quorum at its gen
+    StrictReservation, \* BOOLEAN: TRUE = a reservation is confirmed on a
+                      \* quorum holding its bytes; FALSE = on a quorum at its gen
     RingCountsHidden, \* BOOLEAN: TRUE = a moved-on device whose slot the open
                       \* could not read may have confirmed; FALSE = buggy impl
     MountNewestPossible, \* BOOLEAN: TRUE = the mount takes the newest gen a
@@ -182,6 +192,7 @@ ASSUME /\ Devices # {}
        /\ MaxRetries \in Nat
        /\ IdempotentRetry \in BOOLEAN
        /\ StrictFinal \in BOOLEAN
+       /\ StrictReservation \in BOOLEAN
        /\ MountCountsUnknown \in BOOLEAN
        /\ MinorityMustAgree \in BOOLEAN
        /\ RingRead \in BOOLEAN
@@ -575,9 +586,19 @@ WriteReservation(d) ==
                     coord_commit_content, commits_done, retry_count,
                     next_content, fault_count, mounted>>
 
+\* A reservation's confirmation: StrictReservation counts the devices holding
+\* its bytes at its gen (the code counts one write's confirmations), else
+\* every device that reached its gen.
+ResConfirmed ==
+    IF StrictReservation
+    THEN Cardinality({ d \in Devices :
+                         dev_ring[d][coord_target_gen - 1] = ResTwin(pub_content) })
+             >= QuorumN
+    ELSE Cardinality(DevicesAtLeastGen(coord_target_gen - 1)) >= QuorumN
+
 CheckReservationQuorum ==
     /\ coord_phase = "Reserving"
-    /\ Cardinality(DevicesAtLeastGen(coord_target_gen - 1)) >= QuorumN
+    /\ ResConfirmed
     /\ coord_phase' = "Flushing"
     /\ UNCHANGED <<damaged, mount_damaged, mount_wrong, pub_gen, pub_content, mount_lost, dev_ring, dev_state, coord_target_gen, coord_commit_content,
                     commits_done, retry_count, next_content, fault_count, mounted>>
