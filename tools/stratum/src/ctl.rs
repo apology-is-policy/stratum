@@ -337,7 +337,7 @@ mod tests {
     #[test]
     fn dial_fails_on_nonexistent_socket() {
         // Nothing at this path, in a directory of its own; dial should return Err.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_dir();
         let p = tmp.path().join("none.sock");
         let r = CtlClient::dial(&p);
         let err = r.err().expect("dial of non-existent socket should fail");
@@ -353,7 +353,7 @@ mod tests {
         // API and we don't want to expose it), but we CAN verify
         // that two failed dials are both reflected as errors (the
         // counter advanced past the first one's reservation).
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_dir();
         let p = tmp.path().join("none.sock");
         assert!(CtlClient::dial(&p).is_err());
         assert!(CtlClient::dial(&p).is_err());

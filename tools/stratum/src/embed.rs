@@ -727,7 +727,7 @@ fn shell_quote(s: &str) -> String {
 fn make_session_dir() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(std::env::temp_dir); // check-test-tmp: the session's base; SessionDir removes what is made in it
     // XDG_RUNTIME_DIR is usually made by systemd-logind, and $TMPDIR always is: only the
     // session's own directory is made here.
     if !base.exists() {
@@ -781,7 +781,7 @@ mod tests {
     /// leaves behind, does not stop the next one; each gets a 0700 directory of its own.
     #[test]
     fn a_session_directory_left_behind_is_no_obstacle() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_dir();
         let base = tmp.path().to_path_buf();
         let left = base.join(format!("stratum-{}", std::process::id()));
         std::fs::create_dir(&left).unwrap();
@@ -800,7 +800,7 @@ mod tests {
 
     #[test]
     fn a_panic_still_removes_the_session_directory() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::test_dir();
         let dir = tmp.path().join("session");
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("slate.log"), b"a daemon's log\n").unwrap();

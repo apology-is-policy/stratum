@@ -843,7 +843,7 @@ mod tests {
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_dir();
         let none = dir.path().join("none.sock");
         let log = dir.path().join("helper.log");
         let mut child = Command::new("/bin/sh")
@@ -932,8 +932,8 @@ mod tests {
     }
 
     /// A name in a directory of its own, which goes when the guard drops, a panic included.
-    fn a_place() -> (tempfile::TempDir, std::path::PathBuf) {
-        let dir = tempfile::tempdir().expect("a directory");
+    fn a_place() -> (tempfile::TempDir, std::path::PathBuf) { // check-test-tmp: the guard's type, from test_dir()
+        let dir = crate::test_dir();
         let place = dir.path().join("place");
         (dir, place)
     }
@@ -966,7 +966,7 @@ mod tests {
             yes
         }
         let (_dir, place) = a_place();
-        let script = format!("echo $$ > {0}; sleep 30 & echo $! >> {0}; wait", place.display());
+        let script = format!("echo $$ > '{0}'; sleep 30 & echo $! >> '{0}'; wait", place.display());
         let lead = Duration::from_millis(400);
         let began = Instant::now();
         ASKED_FROM.set(began + lead).unwrap();
@@ -1016,9 +1016,10 @@ mod tests {
     #[test]
     fn no_helper_is_started_once_asked() {
         let (_dir, place) = a_place();
-        let end = output_until(&mut helper(&format!("echo started > {}", place.display())), TICK, LIMIT, || true);
+        let end = output_until(&mut helper(&format!("echo started > '{}'", place.display())), TICK, LIMIT, || true);
         assert_eq!(end.as_ref().err().map(|e| e.kind()), Some(std::io::ErrorKind::TimedOut), "ended {end:?}");
         std::thread::sleep(Duration::from_millis(200));
+        assert!(place.parent().is_some_and(|d| d.is_dir()), "the place's directory is gone: the check below would prove nothing");
         assert!(!place.exists(), "a helper ran all the same");
     }
 

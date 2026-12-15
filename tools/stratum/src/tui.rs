@@ -6154,7 +6154,7 @@ mod tests {
         if std::env::var(CHILD).is_ok() {
             return watcher_exit();
         }
-        let tmp = tempfile::tempdir().expect("a directory");
+        let tmp = crate::test_dir();
         let path = tmp.path().join("watch-diag.txt");
         let (ended, status, said) =
             run_leading_a_pty_env("the_watchers_exit_names_what_it_found", "watch", &[("STM_MGR_DIAG", path.as_os_str())]);
@@ -7299,7 +7299,7 @@ mod tests {
     #[test]
     fn a_volume_name_leaves_room_for_its_key() {
         use crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
-        let tmp = tempfile::tempdir().expect("a directory");
+        let tmp = crate::test_dir();
         let dir = tmp.path();
         let key_of = |leaf: &str| dir.join(format!("{leaf}.key.new.{}", u32::MAX));
         let fits = std::fs::write(key_of(&"a".repeat(VOLUME_LEAF_MAX)), b"");

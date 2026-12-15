@@ -409,7 +409,7 @@ mod tests {
     /// Asked or not, the files it left are named, the temporary key where mkfs made it.
     #[test]
     fn a_stop_during_mkfs_says_what_it_left() {
-        let tmp = tempfile::tempdir().expect("a directory");
+        let tmp = crate::test_dir();
         let dir = tmp.path();
         let vol = dir.join("v.stm");
         let pid = 4242;

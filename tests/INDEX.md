@@ -68,6 +68,13 @@ literal in `tests/` that starts with `/tmp`; and, in a test script
 the temporary directory that the sweep does not know, on one it cannot
 read (no prefix of its own, a prefix that is not a constant), and on a
 `/tmp` literal whose line does not say why (`check-test-tmp: <reason>`).
+In the manager's Rust (`tools/stratum/src`, `tools/stratum/tests`) it fails
+on a `/tmp`, `/private/tmp` or `/var/tmp` literal, a `"TMPDIR"` literal, any
+use of `temp_dir`, and a guard defeated (`.keep()`, `into_path()`,
+`disable_cleanup`, `mem::forget`); a unit test makes its directory with
+`test_dir()` (main.rs), whose `TEST_DIR_PREFIX` must be in the sweep's
+table, and any other `tempfile::` use in `src` fails; each unless its line
+says why.
 Witnesses: the `tharness_*` tests in `test_tharness` (a directory goes
 however its test ends; the sweep's removed, kept and stuck sets; the
 holder locked while a test runs; a leftover cleared, set aside, waited
