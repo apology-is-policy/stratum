@@ -453,7 +453,9 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
  * the open reads it as the roster the answer carries: OPEN-BUGS (an));
  * read_only false, the caller's to set; a handle no slot matches is left
  * out. out_auth_gen, if
- * not NULL: the gen the open would mount. why: as stm_sync_open_ex's, for
+ * not NULL: the gen the open would take (the session's; the tree it mounts
+ * may be a lower gen's, sync_pick_canonical's step-down). why: as
+ * stm_sync_open_ex's, for
  * the refusal returned.
  *   STM_EINVAL   devs or out NULL, ndevs 0 or over STM_POOL_DEVICES_MAX, a
  *                NULL handle, handles of two pools or two of one device.

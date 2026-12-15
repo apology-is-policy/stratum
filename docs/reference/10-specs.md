@@ -255,7 +255,8 @@ only; each FAULTED device is an unknown vote, as high as any. It takes
 the highest gen a quorum of the devices read reaches (`VisibleQuorumGen`)
 and, with `MountCountsUnknown`, refuses while the unknown votes could put
 the authoritative gen above it (`MountHigh`). `MountAtAuthoritative`: a
-mount takes `AuthoritativeGen`. Before, Mount read every device, FAULTED
+mount takes `AuthoritativeGen` (vote 153's open) or no gen below
+`ContentAuthoritativeGen` (the newest-possible open). Before, Mount read every device, FAULTED
 ones too, an oracle the implementation cannot read.
 `quorum_faults.cfg` (MaxFaults 1) holds every invariant, and so does
 `quorum_retry.cfg` (`IdempotentRetry=FALSE`, `StrictFinal=TRUE`: a
@@ -289,8 +290,11 @@ holders, the hidden slots and the unknown votes reaching a quorum
 none above `VisibleQuorumGen` it reads that gen as before. A device read
 more than one gen past the gen taken refuses it, as the code's handle
 bound does. `MountAtAuthoritative` now reads: no mount takes a gen below
-`AuthoritativeGen`; it may take a commit nothing acknowledged above it,
-which loses nothing. An open that takes a gen above `VisibleQuorumGen`
+`ContentAuthoritativeGen`; it may take a commit nothing acknowledged
+above it, which loses nothing. The model's open cannot fail it (`TakesGen`
+stops at that gen or above, and vote 153's takes `VisibleQuorumGen` =
+`MountHigh`); `quorum_mount_auth_buggy.cfg`, the open without vote 153's
+refusal, fails it. An open that takes a gen above `VisibleQuorumGen`
 leans on an unknown vote and is read-only: it writes no claim (vote 163
 Q1, OPEN-BUGS (an)). The model found the need: writable, such an open
 claimed on the devices it read, each open one gen higher, until the
@@ -321,9 +325,11 @@ claim at the mount's gen, and the mount picks the orphan.
 
 The ring (OPEN-BUGS (ah)): `dev_ring` keeps each device's uberblock of
 every gen in that gen's slot (`MaxGen < 63`, so the model's ring never
-comes round; in the code a slot another lap holds reads as nothing, and
-no gen the open reads can hold one: the handle bound above, the
-step-down's floor below), and a device
+comes round; in the code a slot another lap holds reads as nothing. A
+lagging device's slot of a gen the open reads may hold an earlier lap,
+which is a slot the device never wrote at that gen, as in the model; none
+can hold a later lap: the handle bound above, the step-down's floor
+below), and a device
 moved past a gen still holds it there. The claim is written device by
 device (`WriteClaim`) and acknowledged once a quorum holds it
 (`CheckClaimQuorum`), so a crash leaves it on fewer. A content names a
@@ -400,10 +406,12 @@ been, acknowledged or not, it takes, and `MountIntact` checks its tree.
 `quorum_intact_buggy.cfg` (`RingCountsHidden=FALSE`, `MountIntact` its
 only invariant) fails it (20 states).
 
-The state space: a slot below `AuthoritativeGen` is read by nothing but
+The state space: a slot below `ContentAuthoritativeGen` is read by nothing but
 `DevGen`, as the device's newest, unless it is `pub_gen`'s, and stays so
-(cfg `VIEW View` zeroes those; a cfg with `MountCountsUnknown=FALSE`
-mounts below `AuthoritativeGen` and does without it; with `MaxRetries` at
+(cfg `VIEW View` zeroes those: every open takes a gen at or above it and
+mounts a tree at or above it, since its content is possible there with
+nothing hidden; a cfg with `MountCountsUnknown=FALSE`
+mounts below it and does without the view; with `MaxRetries` at
 most 1, as in every cfg here, a retry's reservation slot is never below
 it), and nothing tells one device from another but its state (`SYMMETRY
 Symmetry`, devices as model values). With both, TLC picks a state's

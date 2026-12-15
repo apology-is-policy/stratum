@@ -248,7 +248,9 @@ VARIABLES
     fault_count,       \* 0..MaxFaults
     mounted,           \* BOOLEAN
     mount_wrong,       \* BOOLEAN: a mount took another gen than
-                       \* AuthoritativeGen (history; never cleared)
+                       \* AuthoritativeGen (vote 153's open) or one below
+                       \* ContentAuthoritativeGen (MountNewestPossible)
+                       \* (history; never cleared)
     pub_gen,           \* 0..MaxGen: the gen of the last acknowledged
                        \* final or claim
     pub_content,       \* 0..MaxContent: its content; mounted, the tree the
@@ -762,9 +764,14 @@ Spec == Init /\ [][Next]_vars
 (* The state space without what no step can read (cfg VIEW View). A ring  *)
 (* slot below ContentAuthoritativeGen (CAG) is read by nothing but DevGen, *)
 (* and only as the device's newest, unless it is pub_gen's. Every open    *)
-(* takes a gen >= CAG and mounts the tree of one >= CAG (at CAG one       *)
-(* content is possible for any hid, so TopGen stops there at the lowest   *)
-(* and TreeGen too), and what it takes depends only on slots at and above *)
+(* takes a gen >= CAG and mounts the tree of one >= CAG: CAG's content is *)
+(* possible there with nothing hidden (QuorumN devices hold it and an     *)
+(* online one does, QuorumN being online of at most 2 * QuorumN - 1), so  *)
+(* TopGen, TakesGen and the gens TreeAt passes stop there at the lowest;  *)
+(* at CAG itself, with any hidden set, it is still possible, or the hidden *)
+(* slots and the unknown votes make a quorum (UnseenCompetes; without it,  *)
+(* quorum_unseen_buggy may step below CAG, a mutant seen to fail). What    *)
+(* the open takes depends only on slots at and above                       *)
 (* its tree's gen: TopGen reads AnyPossible above its answer and at it,   *)
 (* TreeGen from its answer down to its own, the pick the slots of the     *)
 (* tree's gen, and the vote-153 open takes VisibleQuorumGen =             *)
@@ -884,11 +891,19 @@ ContentAgreementAtGen ==
         => DevContent(d) = DevContent(e)
 
 \* Vote 153: what a mount takes is what a quorum holds -- never an older
-\* gen read past an unreadable device that may hold a newer commit.
+\* gen read past an unreadable device that may hold a newer commit. A
+\* check of the model's own open, which cannot fail it: MountHigh >= CAG
+\* (a quorum holds CAG's content, and the online holders and the unknown
+\* votes reach it), CAG's content is possible there with nothing hidden
+\* (an online device holds it: QuorumN online of at most 2 * QuorumN - 1),
+\* so TakesGen stops at CAG or above; and vote 153's open takes
+\* VisibleQuorumGen = MountHigh, between which AuthoritativeGen lies. It
+\* fails without vote 153's refusal (quorum_mount_auth_buggy.cfg, review
+\* (dt) P3-1).
 MountAtAuthoritative == ~mount_wrong
 
 \* Round 1 F2/F5: what a mount loses. MountAtAuthoritative forbids every
-\* mount below AuthoritativeGen, a rollback past a reservation (which
+\* mount below the gen a quorum holds, a rollback past a reservation (which
 \* loses nothing) included; this names the loss itself: an acknowledged
 \* final or claim mounted past, or at its gen another content picked.
 MountKeepsPublished == ~mount_lost
