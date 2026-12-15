@@ -781,8 +781,8 @@ mod tests {
     /// leaves behind, does not stop the next one; each gets a 0700 directory of its own.
     #[test]
     fn a_session_directory_left_behind_is_no_obstacle() {
-        let base = std::env::temp_dir().join(format!("stratum-base-test-{}", std::process::id()));
-        std::fs::create_dir(&base).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().to_path_buf();
         let left = base.join(format!("stratum-{}", std::process::id()));
         std::fs::create_dir(&left).unwrap();
         let made = (make_session_dir_in(&base), make_session_dir_in(&base));
@@ -791,7 +791,6 @@ mod tests {
             .filter_map(|m| m.as_ref().ok())
             .map(|d| std::fs::metadata(d).map_or(0, |m| m.permissions().mode() & 0o777))
             .collect();
-        let _ = std::fs::remove_dir_all(&base);
         let (one, two) = (made.0.expect("a session directory"), made.1.expect("a second one"));
         assert_ne!(one, two, "two sessions shared a directory");
         assert_eq!(modes, [0o700, 0o700]);
@@ -801,7 +800,8 @@ mod tests {
 
     #[test]
     fn a_panic_still_removes_the_session_directory() {
-        let dir = std::env::temp_dir().join(format!("stratum-guard-test-{}", std::process::id()));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("session");
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("slate.log"), b"a daemon's log\n").unwrap();
         assert!(dir.join("slate.log").exists());
@@ -825,7 +825,7 @@ mod tests {
             let said = super::refuse_unprintable("volume", bad).expect_err("taken").to_string();
             assert!(!said.chars().any(char::is_control), "{said:?}");
         }
-        for good in ["plain.stm", "caf\u{e9}.stm", "/tmp/a b/v.stm"] {
+        for good in ["plain.stm", "caf\u{e9}.stm", "/tmp/a b/v.stm"] { // check-test-tmp: a name only read, never made
             assert!(super::refuse_unprintable("volume", Path::new(good)).is_ok(), "{good:?} refused");
         }
     }

@@ -6154,11 +6154,11 @@ mod tests {
         if std::env::var(CHILD).is_ok() {
             return watcher_exit();
         }
-        let path = watch_diag_path(std::process::id());
-        let _ = std::fs::remove_file(&path);
-        let (ended, status, said) = run_leading_a_pty("the_watchers_exit_names_what_it_found", "watch");
+        let tmp = tempfile::tempdir().expect("a directory");
+        let path = tmp.path().join("watch-diag.txt");
+        let (ended, status, said) =
+            run_leading_a_pty_env("the_watchers_exit_names_what_it_found", "watch", &[("STM_MGR_DIAG", path.as_os_str())]);
         let lines = std::fs::read_to_string(&path).unwrap_or_default();
-        let _ = std::fs::remove_file(&path);
         assert!(ended, "the child did not end in 20 s: {said}");
         assert_eq!(status.code(), Some(129), "the child ended {status:?}:\n{said}\n{lines}");
         let exit = lines.lines().find(|l| l.contains("WATCHER EXIT 129: fd")).unwrap_or_else(|| panic!("no watcher line: {lines:?}"));
@@ -6166,14 +6166,9 @@ mod tests {
         assert!(exit.contains(by), "the watcher line does not say {by:?}: {exit}");
     }
 
-    fn watch_diag_path(parent: u32) -> PathBuf {
-        std::env::temp_dir().join(format!("stm-watch-diag-{parent}.txt"))
-    }
-
     /// The child's half: a pty of its own whose other end it closes, watched with the
-    /// diagnostic on, and a wait the watcher's exit has to end.
+    /// diagnostic on (its file named by the parent), and a wait the watcher's exit has to end.
     fn watcher_exit() {
-        std::env::set_var("STM_MGR_DIAG", watch_diag_path(unsafe { libc::getppid() } as u32));
         let (mut m, mut s) = (0, 0);
         let rc = unsafe {
             libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
@@ -6359,6 +6354,15 @@ mod tests {
     /// its own with a fresh pty for its controlling terminal, whose name it finds in
     /// STM_TEST_PTY: whether it ended within 20 s, how, and what it said.
     fn run_leading_a_pty(test: &str, case: &str) -> (bool, std::process::ExitStatus, String) {
+        run_leading_a_pty_env(test, case, &[])
+    }
+
+    /// The same, with `env` set in the child as well.
+    fn run_leading_a_pty_env(
+        test: &str,
+        case: &str,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> (bool, std::process::ExitStatus, String) {
         use std::os::unix::process::CommandExt as _;
         let (mut m, mut s) = (0, 0);
         let mut size = libc::winsize { ws_row: CHILD_PTY_ROWS, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
@@ -6378,6 +6382,7 @@ mod tests {
         run.args([test, "--nocapture", "--test-threads=1"])
             .env(CHILD, case)
             .env("STM_TEST_PTY", &name)
+            .envs(env.iter().copied())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -7294,12 +7299,11 @@ mod tests {
     #[test]
     fn a_volume_name_leaves_room_for_its_key() {
         use crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
-        let dir = std::env::temp_dir().join(format!("stratum-leaf-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a directory");
+        let tmp = tempfile::tempdir().expect("a directory");
+        let dir = tmp.path();
         let key_of = |leaf: &str| dir.join(format!("{leaf}.key.new.{}", u32::MAX));
         let fits = std::fs::write(key_of(&"a".repeat(VOLUME_LEAF_MAX)), b"");
         let over = std::fs::write(key_of(&"a".repeat(VOLUME_LEAF_MAX + 1)), b"");
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(fits.is_ok(), "the longest key name for the longest volume name was refused: {fits:?}");
         assert_eq!(over.map_err(|e| e.raw_os_error()), Err(Some(libc::ENAMETOOLONG)), "one byte more was a name");
 

@@ -831,7 +831,7 @@ mod tests {
     fn a_path_that_begins_with_a_dash_is_no_option() {
         assert_eq!(super::operand(Path::new("-h")), Path::new("./-h"));
         assert_eq!(super::operand(Path::new("--help.stm")), Path::new("./--help.stm"));
-        for as_it_is in ["v.stm", "/tmp/-h", "./-h", "dir/-h"] {
+        for as_it_is in ["v.stm", "/tmp/-h", "./-h", "dir/-h"] { // check-test-tmp: a name only read, never made
             assert_eq!(super::operand(Path::new(as_it_is)), Path::new(as_it_is));
         }
     }
@@ -931,9 +931,11 @@ mod tests {
         unsafe { libc::kill(pid, 0) == 0 }
     }
 
-    fn a_place() -> std::path::PathBuf {
-        static N: AtomicU32 = AtomicU32::new(0);
-        std::env::temp_dir().join(format!("stratum-helper-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
+    /// A name in a directory of its own, which goes when the guard drops, a panic included.
+    fn a_place() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("a directory");
+        let place = dir.path().join("place");
+        (dir, place)
     }
 
     /// With nothing asked a helper is waited for as long as it takes: three limits here,
@@ -963,7 +965,7 @@ mod tests {
             }
             yes
         }
-        let place = a_place();
+        let (_dir, place) = a_place();
         let script = format!("echo $$ > {0}; sleep 30 & echo $! >> {0}; wait", place.display());
         let lead = Duration::from_millis(400);
         let began = Instant::now();
@@ -975,7 +977,6 @@ mod tests {
             .lines()
             .map(|l| l.trim().parse().unwrap())
             .collect();
-        let _ = std::fs::remove_file(&place);
         assert_eq!(end.as_ref().err().map(|e| e.kind()), Some(std::io::ErrorKind::TimedOut), "ended {end:?}");
         assert!(took >= lead + LIMIT, "given up after {took:?}, before a limit from the asking");
         // The first look that says yes ends a wait that began before the asking, and the
@@ -1014,7 +1015,7 @@ mod tests {
     /// Once asked, no helper is started.
     #[test]
     fn no_helper_is_started_once_asked() {
-        let place = a_place();
+        let (_dir, place) = a_place();
         let end = output_until(&mut helper(&format!("echo started > {}", place.display())), TICK, LIMIT, || true);
         assert_eq!(end.as_ref().err().map(|e| e.kind()), Some(std::io::ErrorKind::TimedOut), "ended {end:?}");
         std::thread::sleep(Duration::from_millis(200));
