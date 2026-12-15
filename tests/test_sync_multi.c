@@ -5695,7 +5695,13 @@ static void ej_open_final(stm_bdev *b[Q4], bool unseen, bool commit,
     memset(r, 0, sizeof *r);
     q4_close(b);
     q4_open(b);
-    if (unseen) fault_gen_copies(b[1], 3);
+    if (unseen) {
+        fault_gen_copies(b[1], 3);
+        stm_uberblock u;
+        STM_ASSERT(stm_sb_mount_scan_ex(b[1], false, &u, NULL, NULL, NULL)
+                   != STM_OK);
+        STM_ASSERT_ERR(stm_sb_gen_read(b[1], 3, &u, NULL), STM_EIO);
+    }
     stm_pool *p = q4_pool(b);
     stm_alloc *a = NULL;
     STM_ASSERT_OK(stm_alloc_open_blank(b[0], &a));
@@ -5799,6 +5805,12 @@ STM_TEST(sync_multi_open_refuses_where_unreadable_slots_could_hold_the_acknowled
             tear_gen(b[2], 3);
             tear_gen(b[3], 3);
         }
+        for (size_t i = 2; i < Q4; i++) {
+            stm_uberblock u;
+            stm_status gs = stm_sb_gen_read(b[i], 3, &u, NULL);
+            if (torn) STM_ASSERT_ERR(gs, STM_EIO);
+            else STM_ASSERT_OK(gs);
+        }
         ej_result r;
         ej_open_final(b, true, false, &r);
         if (torn) {
@@ -5823,16 +5835,18 @@ static uint64_t gen_root(stm_bdev *d, uint64_t g)
 /* Review (ej) F5: the step-down reads no lower than every device's ring
  * still holds. Three devices; one commit, then opens whose claims take
  * the pool to gen 69, every gen naming one tree. Device 2 put back as it
- * was at gen 6 (its slot of 6 as then, 7-68 wiped), device 1's slot of 69
- * (gen 6's slot) torn, so its
- * newest reads 68, and device 1's gens from 8 to 68 split from device 0's
- * (an alloc root csum flipped): nothing from 8 to 68 could have been
- * acknowledged. Gen 7 intact: the open steps down to it and claims at 69.
- * Gen 7 split too: STM_EIO, writing nothing. Reading on, gen 6 would hold
- * device 2's uberblock beside device 1's torn slot, possible (2 of 3),
- * while device 0's vote there, a later lap, reads as none. */
+ * was at gen 6 (its slot of 6 as then, 7-68 wiped), device 1 as if it
+ * missed 69 (its slot of 69, gen 6's, as at gen 6: its newest is 68), and
+ * device 1's gens from 8 to 68 split from device 0's (an alloc root csum
+ * flipped): nothing from 8 to 69 could have been acknowledged. Gen 7
+ * intact: the open steps down to it and claims at 69. Gen 7 split too:
+ * STM_EIO, writing nothing. Reading on, gen 6 would hold devices 1 and
+ * 2's uberblocks, possible (2 of 3), while device 0's slot there, a later
+ * lap, reads as none. (Review (ej) r2 F1: a torn slot of 69 made device
+ * 1's newest read 68 only through OPEN-BUGS (ai)'s wrong-low vote.) */
 STM_TEST(sync_multi_open_steps_down_no_lower_than_the_ring_holds) {
     static uint8_t gen6[STM_UB_COPIES][STM_UB_SIZE];
+    static uint8_t gen6b[STM_UB_COPIES][STM_UB_SIZE];
     for (int leg = 0; leg < 2; leg++) {
         uint64_t from = leg ? 7u : 8u;
         make_paths(leg ? "ejlow" : "ejlowc");
@@ -5863,7 +5877,10 @@ STM_TEST(sync_multi_open_steps_down_no_lower_than_the_ring_holds) {
             stm_sync_close(s);
             stm_alloc_close(a);
             stm_pool_close(pool);
-            if (si.auth_gen == 6u) q4_copy_gen(bds[2], 6, true, gen6);
+            if (si.auth_gen == 6u) {
+                q4_copy_gen(bds[2], 6, true, gen6);
+                q4_copy_gen(bds[1], 6, true, gen6b);
+            }
             close_bdevs(bds);
         }
         STM_ASSERT_EQ(si.auth_gen, 69u);
@@ -5874,7 +5891,16 @@ STM_TEST(sync_multi_open_steps_down_no_lower_than_the_ring_holds) {
         q4_copy_gen(bds[2], 6, false, gen6);
         for (uint64_t g = 7; g <= 68u; g++) q4_zero_gen(bds[2], g);
         STM_ASSERT_EQ(gen_root(bds[2], 6), tree);
-        tear_gen(bds[1], 69);
+        q4_copy_gen(bds[1], 6, false, gen6b);
+        STM_ASSERT_EQ(gen_root(bds[1], 6), tree);
+        {
+            stm_uberblock nub;
+            STM_ASSERT_OK(stm_sb_mount_scan_ex(bds[1], false, &nub, NULL,
+                                               NULL, NULL));
+            STM_ASSERT_EQ(stm_load_le64(nub.ub_gen), 68u);
+            STM_ASSERT_ERR(stm_sb_gen_read(bds[1], 69, &nub, NULL),
+                           STM_ENOENT);
+        }
         for (uint64_t g = from; g <= 68u; g++) {
             stm_uberblock ub;
             STM_ASSERT_OK(stm_sb_gen_read(bds[1], g, &ub, NULL));
