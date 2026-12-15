@@ -1,5 +1,7 @@
 # TLC on each HEAVY cfg in specs/ (a cfg too slow for every push; see
-# tools/tlc-matrix.py), one job a cfg. Weekly on main; by hand; or on a push
+# tools/tlc-matrix.py), one job a cfg: to its end, or for a RELEASE cfg (too
+# slow for a job) TLC's random simulation for the job's time, which the
+# release then runs to its end. Weekly on main; by hand; or on a push
 # to tlc-heavy/<name>, to hear what a branch's heavy cfgs say before it lands
 # (a dispatch needs the workflow on main already, a push does not).
 name: tlc-heavy
@@ -32,12 +34,12 @@ jobs:
           echo "count=$(echo "$m" | jq '.include | length')" >> "$GITHUB_OUTPUT"
 
   tlc:
-    name: TLC heavy / ${{ matrix.cfg }}
+    name: TLC heavy / ${{ matrix.cfg }}${{ matrix.mode == 'simulate' && ' (simulated)' || '' }}
     needs: matrix
     if: needs.matrix.outputs.count != '0'
     runs-on: ubuntu-24.04
     # GitHub's limit for a job. A cfg that needs longer carries a RELEASE
-    # line, is left out of this matrix and runs before each release instead.
+    # line: simulated here, run to its end before each release.
     timeout-minutes: 360
     strategy:
       fail-fast: false
@@ -62,5 +64,5 @@ jobs:
 
       # 20700 s = 5 h 45 min: the cap ends TLC before the job's limit does,
       # so a cfg that runs out of time still reports the states it reached.
-      - name: ${{ matrix.cfg }}.cfg against ${{ matrix.module }}.tla
-        run: python3 tools/tlc-matrix.py run-one /tmp/tla2tools.jar ${{ matrix.cfg }} 20700
+      - name: ${{ matrix.cfg }}.cfg against ${{ matrix.module }}.tla (${{ matrix.mode }})
+        run: python3 tools/tlc-matrix.py ${{ matrix.mode }} /tmp/tla2tools.jar ${{ matrix.cfg }} 20700

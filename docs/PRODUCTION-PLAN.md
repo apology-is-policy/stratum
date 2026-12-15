@@ -307,7 +307,7 @@ Stratum as a modern alternative to VeraCrypt: a file-based volume and a manager 
 | T6.1 | Format freeze, a version policy, feature flags for later additions, and from then on an upgrade path, tested on stored old images |
 | T6.2 | External review of the cryptography, on a written design, with the threat model's remaining items accepted or fixed |
 | T6.3 | Published benchmarks, with T1.10's method |
-| T6.4 | Release process: versions, signed builds, a security policy and a way to report |
+| T6.4 | Release process: versions, signed builds, a security policy and a way to report. Each release also runs every RELEASE TLC cfg to its end (`tools/tlc-matrix.py release JAR`, on a machine with more cores than GitHub's): those four are only simulated weekly |
 | T6.5 | The licence settled. **Done** `25526db`: GPL-3.0-or-later. `LICENSE` was the GPL's text while 265 source files said ISC; they say GPL-3.0-or-later now, and so does the manager's manifest |
 
 ---

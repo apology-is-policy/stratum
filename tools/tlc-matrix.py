@@ -2,11 +2,17 @@
 """TLC over specs/: the CI matrices derived from the files, and each cfg's verdict.
 
   tlc-matrix.py matrix                 JSON for a GitHub matrix: each module with a cfg run per push
-  tlc-matrix.py heavy                  JSON for a GitHub matrix: one entry per HEAVY cfg but RELEASE
+  tlc-matrix.py heavy                  JSON for a GitHub matrix: one entry per HEAVY cfg, its mode
+                                       run-one, or simulate for a RELEASE cfg
   tlc-matrix.py release                each RELEASE cfg and its module, one a line
+  tlc-matrix.py release JAR [CAP]      TLC on every RELEASE cfg to its end (no cap unless CAP);
+                                       exit 1 on a wrong verdict
   tlc-matrix.py lint                   every cfg has a module; its EXPECT, HEAVY and RELEASE lines are well formed
   tlc-matrix.py run JAR MODULE [CAP]   TLC on every cfg of MODULE but the HEAVY; exit 1 on a wrong verdict
   tlc-matrix.py run-one JAR CFG [CAP]  TLC on one cfg, HEAVY or not, judged the same way
+  tlc-matrix.py simulate JAR CFG SECS  TLC's random simulation of one cfg for SECS seconds:
+                                       a violation fails it, and so does a run that checked
+                                       no state; a mutant or witness must stop on its EXPECT
   tlc-matrix.py probe JAR [CAP]        TLC on every cfg of every module; print each verdict
                                        unjudged (how an EXPECT line is measured)
 
@@ -34,9 +40,10 @@ how far GitHub got:
 
     \\* RELEASE: no verdict in 5 h 45 min on GitHub (tlc-heavy run 49492270349)
 
-and runs on a bigger machine before each release instead (the list:
-tlc-matrix.py release). Every cfg is run somewhere: HEAVY and RELEASE move
-a cfg, they never drop it.
+The weekly run simulates it instead (random behaviours for the job's
+time: evidence, not a proof), and each release runs it to its end on a
+bigger machine (tlc-matrix.py release JAR). Every cfg is run somewhere:
+HEAVY and RELEASE move a cfg, they never drop it.
 """
 import json
 import os
@@ -132,15 +139,53 @@ def cmd_matrix():
 
 
 def cmd_heavy():
-    print(json.dumps({"include": [{"cfg": c, "module": m}
+    print(json.dumps({"include": [{"cfg": c, "module": m,
+                                   "mode": "simulate" if r is not None else "run-one"}
                                   for c, m, _, h, r in checked_rows()
-                                  if h is not None and r is None]}))
+                                  if h is not None]}))
 
 
 def cmd_release():
     for c, m, _, _, r in checked_rows():
         if r is not None:
             print(f"{c} {m}")
+
+
+def cmd_release_run(jar, cap):
+    rel = [row for row in checked_rows() if row[4] is not None]
+    fails = sum(0 if judge(jar, c, m, exp, cap) else 1 for c, m, exp, _, _ in rel)
+    print(f"release: {len(rel) - fails}/{len(rel)} RELEASE cfgs as expected")
+    sys.exit(1 if fails else 0)
+
+
+def cmd_simulate(jar, cfg, secs):
+    row = [r for r in checked_rows() if r[0] == cfg]
+    if not row:
+        sys.exit(f"no cfg {cfg}")
+    c, m, exp, _, _ = row[0]
+    text, rc, took, _ = tlc(jar, c, m, secs, ["-simulate"])
+    seen = re.findall(r"Progress: ([\d,]+) states checked", text)
+    seen += re.findall(r"The number of states generated: ([\d,]+)", text)
+    n = max((int(x.replace(",", "")) for x in seen), default=0)
+    seed = re.search(r"with seed (-?\d+)", text)
+    err = first_error(text)
+    violated = err != "no error line and no clean end"
+    if exp is not None:
+        ok = rc not in (None, 0) and exp in text
+        why = f"stops on: {exp}" if ok else f"wanted '{exp}', got: {err}"
+    elif violated:
+        ok, why = False, err
+    elif n == 0:
+        ok, why = False, "no Progress line: no state is known checked"
+    elif rc not in (None, 0):
+        ok, why = False, f"TLC exited {rc} with no violation"
+    else:
+        ok, why = True, "no violation"
+    print(f"{'ok  ' if ok else 'FAIL'} {c}.cfg  simulated {took:7.1f}s  {n} states checked"
+          f"  seed {seed.group(1) if seed else '?'}  {why}", flush=True)
+    if not ok:
+        print(text[-4000:])
+    sys.exit(0 if ok else 1)
 
 
 def cmd_lint():
@@ -198,14 +243,14 @@ def cmd_run_one(jar, cfg, cap):
     sys.exit(0 if judge(jar, c, m, exp, cap) else 1)
 
 
-def tlc(jar, c, m, cap):
+def tlc(jar, c, m, cap, flags=()):
     """TLC on cfg c of module m: (output, rc or None on timeout, secs, states)."""
     with tempfile.TemporaryDirectory() as meta:
         t0 = time.time()
         try:
             p = subprocess.run(
                 ["java", "-XX:+UseParallelGC", "-cp", jar, "tlc2.TLC",
-                 "-workers", "auto", "-metadir", meta,
+                 "-workers", "auto", "-metadir", meta, *flags,
                  "-config", c + ".cfg", m + ".tla"],
                 cwd=SPECS, capture_output=True, text=True, timeout=cap)
             text, rc = p.stdout + p.stderr, p.returncode
@@ -248,6 +293,10 @@ def main(argv):
         cmd_heavy()
     elif len(argv) == 2 and argv[1] == "release":
         cmd_release()
+    elif len(argv) in (3, 4) and argv[1] == "release":
+        cmd_release_run(argv[2], int(argv[3]) if len(argv) == 4 else None)
+    elif len(argv) == 5 and argv[1] == "simulate":
+        cmd_simulate(argv[2], argv[3], int(argv[4]))
     elif len(argv) == 2 and argv[1] == "lint":
         cmd_lint()
     elif len(argv) in (4, 5) and argv[1] == "run":

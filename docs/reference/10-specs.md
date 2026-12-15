@@ -31,10 +31,10 @@ chapter as specs get wider cross-reference tables).
 | `merkle.tla` | 4 | Per-node Merkle chain. | bounded | — |
 | `key_schema.tla` | 7 / TLY-A3 | Per-dataset key state machine + TLY-A3-keyslot mount machine (`wrapper_identity` + mount FSM + `MountResolvesKeyBeforeData`) + TLY-A3-keyslot-wrap UNWRAP-binding: `unwrap_path` tracking + `UnwrapUsesWrapBinding` — a mount that resolves a CORVUS slot sends corvus the same dataset-path binding the slot's WRAP recorded; a mismatch makes corvus reject the envelope → unmountable pool. | bounded | `key_schema_mount_serve_before_resolve_buggy.cfg`, `key_schema_unwrap_wrong_path_buggy.cfg` |
 | `quorum.tla` | 5 | Multi-device commit + mount-claim; the mount reads the ONLINE devices (vote 153) and picks content from each device's ring slot of the gen it takes (OPEN-BUGS (ah)). | 46473 distinct states; `quorum_faults.cfg` (one fault) 231200; `quorum_retry.cfg` (the code's retry) 164938; `quorum_faults_retry.cfg` (one fault, the divergent retry) 841565; `quorum_pick.cfg` (four devices, two commits) 227801; `quorum_pick_faults.cfg` (four devices, one fault, three commits; outside CI) no violation in 13410453 distinct states to depth 53; the run was killed (SIGKILL, not by its runner) after about 35 h with 400644 states queued, so it is unfinished (each under the dead-slot VIEW and SYMMETRY) | `quorum_buggy.cfg`, `quorum_mount_buggy.cfg`, `quorum_pick_buggy.cfg`, `quorum_ring_buggy.cfg`, `quorum_hidden_buggy.cfg`, `quorum_intact_buggy.cfg` |
-| `roster.tla` | 5 | Roster changes, one device added or removed per commit, across a crash, and the pool to open from any set of devices: the pick (PreferOwn), the scan's answer (newest accepted roster, the tie rule, the acknamed poison, the handle bound) and the plain open's check (vote 164; OPEN-BUGS (s), (aq), (as), (aw)). | Votes 165 and 166 and the dead open (the file as of review round 3, 2026-12-01/02): `roster_dead.cfg` 26178100 distinct states, depth 34; `roster_dead_swap.cfg` 23149548, depth 32; `roster_faults.cfg` 33960582, depth 34, and `roster_faults_noj.cfg` the same (with the final written to the added device first, a quorum of the new roster holds the added device and a quorum of the old, so the joint ack adds nothing there); `roster_swap.cfg` (a blank disk swapped in) 29268647, depth 33; `roster_cc.cfg` (the code's scan count, `ScanReadsAll` FALSE) 5660097, depth 32; `roster_1p1_cc` 1436, `roster_2p1_cc` 19304, `roster_rm4_cc` 965579 (depth 26), `roster_rm_cc` 2044816; `roster_rm_ack` 2048848 and `roster_rm_noj` 2075344 hold. No violation to a cap: `roster_dead_back.cfg` to depth 21 (46178488 distinct, 3 h; `roster_dead_back_reach` reaches its case at depth 15), `roster_dead5.cfg` to depth 12 (19437241, 2 h), `roster_dead_cc` to depth 24 (16662460, 1 h), `roster_rmadd_cc` to depth 26 (8414923, 1 h), `roster_swap_cc` and `roster_faults_cc` to depth 25 (13483088 and 14278279, 1 h each), `roster_3p1_noj` (3792720, 40 min); TLC's simulation mode (random behaviours to depth 40, 40 min each): `roster_dead5` 236666 traces (5703589 states, mean length 8), `roster_dead_back` 577523 traces (8794211 states, mean length 6), no violation in either. Vote 164's model (2026-11-30): `roster_rm.cfg` (3 -> 2 -> 1) 492628 distinct states, depth 29; `roster.cfg` (3+1) 1278340, depth 32; `roster_rmadd.cfg` (a remove, an add) 5071464, depth 36; `roster_faults.cfg` (3+1, one fault) 7670040, depth 34; `roster_rm4.cfg` (4 -> 3) 181401, depth 26; `roster_1p1.cfg` 1436 and `roster_2p1.cfg` 16284 (2026-11-30, the spec before its faster rewrite, which was checked equivalent); `roster_rm1.cfg` no violation to depth 24 (530152 distinct, capped); `roster_4p1.cfg` no violation to depth 27 (10789186 distinct, capped). Without the joint ack (one device per change): `roster_rmadd_noj` 5623368, `roster_faults_noj` 7670040, `roster_rm4_noj` 201141, `roster_rm_noj` 498964, `roster_3p1_noj` 1278340 hold; so does `roster_rm_ack` 492628 (its case needs five devices); `roster_4p1_noj` no violation to depth 26 (10366053, capped) | `roster_today_buggy`, `roster_rm_today_buggy`, `roster_rm_code`, `roster_q1ack_buggy`, `roster_k2_buggy`, `roster_oldfirst_buggy`, `roster_oldscan_buggy`, `roster_strict_tie_buggy`, `roster_nopoison_buggy`, `roster_plain_buggy`, `roster_named_buggy`, `roster_largest_buggy`, `roster_preferown_rmtoday_buggy`, `roster_leaverfirst_buggy`, `roster_leaverfirst_noj_buggy` (`roster_4p1_q1ack_buggy`: no violation to its cap); votes 165 and 166: `roster_noident_buggy`, `roster_stall_buggy`, `roster_swap_ubplace_buggy`; the dead open: `roster_dead_nolevel_buggy`, `roster_dead_uncounted_buggy`, `roster_dead_ownx_buggy`; witnesses that must fail: `roster_dead_reach`, `roster_dead_back_reach` |
+| `roster.tla` | 5 | Roster changes, one device added or removed per commit, across a crash, and the pool to open from any set of devices: the pick (PreferOwn), the scan's answer (newest accepted roster, the tie rule, the acknamed poison, the handle bound) and the plain open's check (vote 164; OPEN-BUGS (s), (aq), (as), (aw)). | Votes 165 and 166 and the dead open (the file as of review round 3, 2026-12-01/02): `roster_dead.cfg` 26178100 distinct states, depth 34; `roster_dead_swap.cfg` 23149548, depth 32; `roster_faults.cfg` 33960582, depth 34, and `roster_faults_noj.cfg` the same (with the final written to the added device first, a quorum of the new roster holds the added device and a quorum of the old, so the joint ack adds nothing there); `roster_swap.cfg` (a blank disk swapped in) 29268647, depth 33; `roster_cc.cfg` (the code's scan count, `ScanReadsAll` FALSE) 5660097, depth 32; `roster_1p1_cc` 1436, `roster_2p1_cc` 19304, `roster_rm4_cc` 965579 (depth 26), `roster_rm_cc` 2044816; `roster_rm_ack` 2048848 and `roster_rm_noj` 2075344 hold. No violation to a cap: `roster_dead_back.cfg` to depth 21 (46178488 distinct, 3 h; `roster_dead_back_reach` reaches its case at depth 15), `roster_dead5.cfg` to depth 12 (19437241, 2 h), `roster_dead_cc` to depth 24 (16662460, 1 h), `roster_rmadd_cc` to depth 26 (8414923, 1 h), `roster_swap_cc` and `roster_faults_cc` to depth 25 (13483088 and 14278279, 1 h each); TLC's simulation mode (random behaviours to depth 40, 40 min each): `roster_dead5` 236666 traces (5703589 states, mean length 8), `roster_dead_back` 577523 traces (8794211 states, mean length 6), no violation in either. Vote 164's model (2026-11-30): `roster_rm.cfg` (3 -> 2 -> 1) 492628 distinct states, depth 29; `roster.cfg` (3+1) 1278340, depth 32; `roster_rmadd.cfg` (a remove, an add) 5071464, depth 36; `roster_faults.cfg` (3+1, one fault) 7670040, depth 34; `roster_rm4.cfg` (4 -> 3) 181401, depth 26; `roster_1p1.cfg` 1436 and `roster_2p1.cfg` 16284 (2026-11-30, the spec before its faster rewrite, which was checked equivalent); `roster_rm1.cfg` no violation to depth 24 (530152 distinct, capped); `roster_4p1.cfg` no violation to depth 27 (10789186 distinct, capped). Without the joint ack (one device per change): `roster_rmadd_noj` 5623368, `roster_faults_noj` 7670040, `roster_rm4_noj` 201141, `roster_rm_noj` 498964 hold (one device added to three cannot test it: the new device holds the final before it is checked, so three of the four holding means two of the three old ones do; `roster_3p1_noj` had `roster.cfg`'s state graph, 5636673 states each on GitHub 2026-12-15, and is gone); so does `roster_rm_ack` 492628 (its case needs five devices); `roster_4p1_noj` no violation to depth 26 (10366053, capped) | `roster_today_buggy`, `roster_rm_today_buggy`, `roster_rm_code`, `roster_q1ack_buggy`, `roster_k2_buggy`, `roster_oldfirst_buggy`, `roster_oldscan_buggy`, `roster_strict_tie_buggy`, `roster_nopoison_buggy`, `roster_plain_buggy`, `roster_named_buggy`, `roster_largest_buggy`, `roster_preferown_rmtoday_buggy`, `roster_leaverfirst_buggy`, `roster_leaverfirst_noj_buggy`; votes 165 and 166: `roster_noident_buggy`, `roster_stall_buggy`, `roster_swap_ubplace_buggy`; the dead open: `roster_dead_nolevel_buggy`, `roster_dead_uncounted_buggy`, `roster_dead_ownx_buggy`; witnesses that must fail: `roster_dead_reach`, `roster_dead_back_reach` |
 | `metadata_nonce.tla` | 5 | Per-device paddr-stamping for nonces. | 51939 states | `metadata_nonce_buggy.cfg` |
 | `device_lifecycle.tla` | 5 | Roster state machine (add/remove/fail/rejoin). | large cfg: 10.6M states at depth 21 | `device_lifecycle_buggy.cfg` |
-| `evac.tla` | 5 | Per-block evacuation atomicity. | 13 states, depth 5 | `evac_buggy.cfg`, `evac_remove_no_drain_buggy.cfg` |
+| `evac.tla` | 5 | Per-block evacuation atomicity; no evacuation left with no step (a remove waits while one runs). | 13 states, depth 5 | `evac_buggy.cfg`, `evac_remove_no_drain_buggy.cfg`, `evac_remove_during_evac_buggy.cfg` |
 | `scrub.tla` | 5 | Scrub state machine + β cb-classification + γ durable cursor. | small (each of α + β + γ configs; γ adds durable shadow + Persist/Crash/Mount) | `scrub_buggy.cfg` |
 | `bptr.tla` | 6 | Production scrub β cb protocol — replica-walk + csum-gate + rewrite-bad + verify-writeback + log. | 29 states, depth 8 (NReplicas=3) | `bptr_accept_corrupt_buggy.cfg`, `bptr_no_verify_writeback_buggy.cfg` |
 | `dataset.tla` | 6 | Pool-wide dataset hierarchy — forest structure + atomic create/destroy/rename/move + sibling-name uniqueness + id monotonicity + birth-txg. | 43 states, depth 7 (MaxDatasets=3, 2 names) | `dataset_cycles_buggy.cfg`, `dataset_dup_name_buggy.cfg`, `dataset_destroy_non_leaf_buggy.cfg` |
@@ -564,8 +564,11 @@ cfgs' bounds; any violation would be a commit the code's scan loses.
 (965579, depth 26) and `roster_rm_cc` (2044816) pass; the rest are in
 the results table when run.
 `JointAck` is refuted by no run with one device per change and is kept
-(vote 164): `roster_rm_noj`, `roster_3p1_noj`, `roster_rm4_noj` and
-`roster_rmadd_noj` hold, and `roster_4p1_noj` to its bound. The Poison "acknamed" rule's handle condition matters only
+(vote 164): `roster_rm_noj`, `roster_rm4_noj` and `roster_rmadd_noj`
+hold, and `roster_4p1_noj` to its bound. One device added to three cannot
+refute it: the added device holds the final before it is checked
+(`FinalNewFirst`), so three of the four holding means two of the three
+old ones do, and the joint ack asks nothing more. The Poison "acknamed" rule's handle condition matters only
 with five devices or more (`roster_rm_ack` holds at three), argued by
 hand and tested (`scan_roster_answers_a_pool_that_removed_four`).
 `roster_rm_code.cfg` is the code before vote 164 under the safety
@@ -692,8 +695,13 @@ fail_device, rejoin_device`.
 - `NoTargetReplicasAfterComplete` — REMOVED slots hold no
   replicas for any block.
 
+- No deadlock: the module's `Terminating` step is enabled only where no
+  slot is EVACUATING, so TLC reports an evacuation left with no step as
+  a deadlock.
+
 Fixed config: 13 states at depth 5 for `(AllDevices={1,2,3}, Blocks={1,2},
-MirrorN=2, AtomicEvacuation=TRUE, DrainCheckOnRemove=TRUE)`.
+MirrorN=2, AtomicEvacuation=TRUE, DrainCheckOnRemove=TRUE,
+RemoveRefusesDuringEvac=TRUE)`.
 
 Buggy configs:
 - `evac_buggy.cfg` (`AtomicEvacuation = FALSE`): release-before-write
@@ -702,6 +710,12 @@ Buggy configs:
 - `evac_remove_no_drain_buggy.cfg` (`DrainCheckOnRemove = FALSE`):
   `stm_pool_remove_device` on data-bearing slot strips replicas
   silently. Violated at State 2.
+- `evac_remove_during_evac_buggy.cfg` (`RemoveRefusesDuringEvac = FALSE`):
+  `stm_pool_remove_device` without the R17 P2-2 guard (`pool.c` answers
+  `STM_EBUSY` while any slot is EVACUATING). The invariants hold, progress
+  does not: evacuate 1, remove the empty 3, and 2, the only ONLINE
+  survivor, already holds both blocks, so 1 has no target and stays
+  EVACUATING. TLC: "Deadlock reached".
 
 Spec-to-code: `src/sync/sync.c::stm_sync_evacuation_step` +
 safe-removal wrappers.
@@ -2241,96 +2255,32 @@ again.
 
 ## Running TLC
 
+CI pins TLC 1.7.4 (`tla2tools.jar`, sha256 `936a2620...0e88`; the download
+step in `.github/workflows/ci.yml`). `tools/tlc-matrix.py` runs it and judges
+each cfg the way CI does: a mutant must stop on the violation its EXPECT
+line names, a clean cfg must end "Model checking completed. No error has
+been found.", and a cfg with no verdict by the cap has failed.
+
 ```bash
-export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"     # macOS brew path
-cd specs
-
-# Single spec:
-java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-    -config scrub.cfg scrub.tla
-
-# Full sweep — fixed configs (one per module; scrub has 3 extra configs).
-for s in sync concurrency structural balanced merge allocator merkle \
-         key_schema quorum metadata_nonce device_lifecycle evac scrub \
-         bptr dataset snapshot property clone dead_list extent cas \
-         namespace inode; do
-  echo "== $s ==" && \
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config $s.cfg $s.tla 2>&1 | tail -3
-done
-for cfg in scrub_beta scrub_durable scrub_beta_durable; do
-  echo "== scrub ($cfg) ==" && \
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg scrub.tla 2>&1 | tail -3
-done
-java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-    -config quorum_faults.cfg quorum.tla 2>&1 | tail -3
-for cfg in quorum_retry quorum_faults_retry; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg quorum.tla 2>&1 | tail -3
-done
-
-# Buggy-config sanity (each must VIOLATE as expected):
-for cfg in quorum_buggy metadata_nonce_buggy device_lifecycle_buggy \
-           evac_buggy evac_remove_no_drain_buggy scrub_buggy; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg ${cfg%_buggy}.tla 2>&1 | \
-      grep -E "Invariant|Error:" | head -2
-done
-for cfg in bptr_accept_corrupt_buggy bptr_no_verify_writeback_buggy; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg bptr.tla 2>&1 | \
-      grep -E "Invariant|Error:" | head -2
-done
-for cfg in dataset_cycles_buggy dataset_dup_name_buggy dataset_destroy_non_leaf_buggy; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg dataset.tla 2>&1 | \
-      grep -E "Invariant|Error:" | head -2
-done
-for cfg in snapshot_delete_held_buggy snapshot_chain_disorder_buggy; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg snapshot.tla 2>&1 | \
-      grep -E "Invariant|Error:" | head -2
-done
-for cfg in property_inherit_non_inh_buggy property_mutate_immutable_buggy; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg property.tla 2>&1 | \
-      grep -E "Invariant|Error:" | head -2
-done
-java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-    -config clone_delete_snap_with_clones_buggy.cfg clone.tla 2>&1 | \
-    grep -E "Invariant|Error:" | head -2
-java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-    -config quorum_mount_buggy.cfg quorum.tla 2>&1 | \
-    grep -E "Invariant|Error:" | head -2
-java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-    -config quorum_pick.cfg quorum.tla 2>&1 | tail -3
-# Hours, outside CI:
-java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-    -config quorum_pick_faults.cfg quorum.tla 2>&1 | tail -3
-java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-    -config quorum_pick_buggy.cfg quorum.tla 2>&1 | \
-    grep -E "Invariant|Error:" | head -2
-for cfg in quorum_ring_buggy quorum_hidden_buggy quorum_intact_buggy; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg quorum.tla 2>&1 | \
-      grep -E "Invariant|Error:" | head -2
-done
-for cfg in namespace_global_bindings_buggy namespace_detach_leaks_buggy \
-           namespace_unbind_crosstalk_buggy namespace_lookup_crosstalk_buggy; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg namespace.tla 2>&1 | \
-      grep -E "Invariant|Error:" | head -2
-done
-for cfg in inode_reuse_no_gen_bump_buggy inode_double_allocate_buggy; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg inode.tla 2>&1 | \
-      grep -E "Invariant|Error:" | head -2
-done
+JAR=/path/to/tla2tools.jar                 # v1.7.4, the pinned jar
+python3 tools/tlc-matrix.py lint           # every cfg has a module; its EXPECT, HEAVY, RELEASE lines well formed
+python3 tools/tlc-matrix.py run $JAR evac 900        # one module's cfgs but the HEAVY, as each push runs them
+python3 tools/tlc-matrix.py run-one $JAR quorum_pick # one cfg, HEAVY or not; no cap given, none applied
+python3 tools/tlc-matrix.py probe $JAR 300           # every cfg, each verdict printed unjudged
+python3 tools/tlc-matrix.py release $JAR             # each RELEASE cfg, no cap (before a release)
 ```
 
-CI runs TLC per spec on every PR touching `specs/` or `src/`.
-See `ci/github-actions.yml`.
+Never pass `-deadlock`: it turns TLC's deadlock check off, and
+`evac_remove_during_evac_buggy.cfg`, whose verdict is "Deadlock reached",
+then ends clean (measured, 15 states). A cfg whose module has no state to
+stop in says `CHECK_DEADLOCK FALSE`; any other module's `Next` holds a
+`Terminating` step naming the states a run may stop in.
+
+Where each cfg runs (`specs/README.md`): every push runs each module's cfgs
+but the HEAVY (`.github/workflows/ci.yml`, 900 s a cfg); the weekly
+`.github/workflows/tlc-heavy.yml` runs each HEAVY cfg but the RELEASE in a
+job of its own, and simulates each RELEASE cfg; the release runs every
+RELEASE cfg to its end.
 
 ## Adding a new spec
 

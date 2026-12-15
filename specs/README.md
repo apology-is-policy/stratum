@@ -1,8 +1,9 @@
 # Stratum v2 formal specs
 
 TLA+ models of load-bearing invariants. Each `<module>.tla` opens with what it
-models; its cfgs are `<module>.cfg` and `<module>_<variant>.cfg`. TLC checks
-every cfg in CI.
+models; its cfgs are `<module>.cfg` and `<module>_<variant>.cfg`. CI runs
+every cfg to its end but four, which it simulates weekly and each release
+runs to its end ("Running in CI").
 
 ## The cfgs
 
@@ -29,6 +30,8 @@ python3 tools/tlc-matrix.py lint                             # modules, EXPECT, 
 python3 tools/tlc-matrix.py run /tmp/tla2tools.jar sync 900  # every cfg of sync.tla but the HEAVY
 python3 tools/tlc-matrix.py run-one /tmp/tla2tools.jar quorum_pick
 python3 tools/tlc-matrix.py probe /tmp/tla2tools.jar 300     # every cfg, verdicts unjudged
+python3 tools/tlc-matrix.py simulate /tmp/tla2tools.jar roster_dead5 600  # random behaviours, 600 s
+python3 tools/tlc-matrix.py release /tmp/tla2tools.jar       # every RELEASE cfg to its end
 ```
 
 `probe` is how an EXPECT line is measured: TLC's wording differs between
@@ -40,10 +43,12 @@ temporal failure "Temporal properties were violated.").
 - `.github/workflows/ci.yml`, on every push: one job per module, every cfg
   but the HEAVY, at most 900 s a cfg.
 - `.github/workflows/tlc-heavy.yml`, weekly on `main`, by hand, or on a push
-  to `tlc-heavy/<name>`: one job per HEAVY cfg but the RELEASE, GitHub's
-  6 h a job.
-- Before each release, on a bigger machine: each RELEASE cfg
-  (`tlc-matrix.py release` lists them), with `run-one` and no cap.
+  to `tlc-heavy/<name>`: one job per HEAVY cfg, GitHub's 6 h a job. A
+  RELEASE cfg's job is TLC's random simulation (`simulate`) for that time:
+  any violation fails it, but a clean simulation is evidence, not a proof.
+- Before each release, on a bigger machine: `tlc-matrix.py release JAR`
+  runs every RELEASE cfg to its end, with no cap (docs/PRODUCTION-PLAN.md
+  T6.4).
 
 ## SPEC-TO-CODE mapping
 
