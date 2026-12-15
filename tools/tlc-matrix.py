@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""TLC over specs/: the CI matrix derived from the files, and each cfg's verdict.
+"""TLC over specs/: the CI matrices derived from the files, and each cfg's verdict.
 
-  tlc-matrix.py matrix               JSON for a GitHub matrix, one entry per module
-  tlc-matrix.py lint                 every cfg has a module; every mutant names its violation
-  tlc-matrix.py run JAR MODULE [CAP] TLC on every cfg of MODULE; exit 1 on a wrong verdict
-  tlc-matrix.py probe JAR [CAP]      TLC on every cfg of every module; print each verdict
-                                     unjudged (how an EXPECT line is measured)
+  tlc-matrix.py matrix                 JSON for a GitHub matrix: each module with a cfg run per push
+  tlc-matrix.py heavy                  JSON for a GitHub matrix: one entry per HEAVY cfg
+  tlc-matrix.py lint                   every cfg has a module; its EXPECT and HEAVY lines are well formed
+  tlc-matrix.py run JAR MODULE [CAP]   TLC on every cfg of MODULE but the HEAVY; exit 1 on a wrong verdict
+  tlc-matrix.py run-one JAR CFG [CAP]  TLC on one cfg, HEAVY or not, judged the same way
+  tlc-matrix.py probe JAR [CAP]        TLC on every cfg of every module; print each verdict
+                                       unjudged (how an EXPECT line is measured)
+
+CAP is seconds per cfg: a cfg with no verdict by then has failed.
 
 A cfg belongs to the module of its own name, else to the module named by the
 longest '_'-joined prefix of its name. A cfg whose name holds "_buggy" is a
@@ -18,6 +22,14 @@ reachable, judged the same way. Without one, a cfg must end
 "Model checking completed. No error has been found."
 No -deadlock flag: a cfg states CHECK_DEADLOCK itself, or its module's Next
 holds a Terminating step naming the states a run may stop in.
+
+A cfg too slow for every push carries one HEAVY line saying why:
+
+    \\* HEAVY: no verdict in 300 s on 4 cores
+
+The weekly workflow tlc-heavy.yml runs each HEAVY cfg as its own job (GitHub
+allows 6 h a job); one slower than that is run on a bigger machine before a
+release. Every cfg is run somewhere: HEAVY moves a cfg, it never drops it.
 """
 import json
 import os
@@ -29,7 +41,11 @@ import time
 
 SPECS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "specs")
 CLEAN = "Model checking completed. No error has been found."
-EXPECT = re.compile(r"^\s*\\\*\s*EXPECT:\s*(\S.*?)\s*$", re.M)
+# [ \t], never \s: \s matches a newline, and a bare "EXPECT:" would take the next line.
+EXPECT = re.compile(r"^[ \t]*\\\*[ \t]*EXPECT:[ \t]*(\S.*?)[ \t]*$", re.M)
+EXPECT_ANY = re.compile(r"^[ \t]*\\\*[ \t]*EXPECT\b", re.M)
+HEAVY = re.compile(r"^[ \t]*\\\*[ \t]*HEAVY:[ \t]*(\S.*?)[ \t]*$", re.M)
+HEAVY_ANY = re.compile(r"^[ \t]*\\\*[ \t]*HEAVY\b", re.M)
 
 
 def modules():
@@ -48,9 +64,10 @@ def owner(cfg, mods):
 
 
 def cfgs():
-    """[(cfg, module, expect)], problems: expect is None for a clean cfg and
-    "" for a mutant without exactly one EXPECT line (a problem too); a
-    witness is a cfg with no "_buggy" in its name and one EXPECT line."""
+    """[(cfg, module, expect, heavy)], problems: expect is None for a clean cfg
+    and "" for a mutant without exactly one EXPECT line (a problem too); a
+    witness is a cfg with no "_buggy" in its name and one EXPECT line. heavy is
+    the HEAVY line's reason, or None."""
     mods = modules()
     out, bad = [], []
     for f in sorted(os.listdir(SPECS)):
@@ -63,26 +80,43 @@ def cfgs():
             continue
         text = open(os.path.join(SPECS, f)).read()
         exp = EXPECT.findall(text)
+        hv = HEAVY.findall(text)
+        if len(EXPECT_ANY.findall(text)) != len(exp):
+            bad.append(f"{f}: an EXPECT line needs TLC's words after 'EXPECT:'")
+        if len(HEAVY_ANY.findall(text)) != len(hv):
+            bad.append(f"{f}: a HEAVY line needs a reason after 'HEAVY:'")
+        if len(hv) > 1:
+            bad.append(f"{f}: more than one HEAVY line ({len(hv)})")
+        heavy = hv[0] if hv else None
         if "_buggy" in c:
             if len(exp) != 1:
                 bad.append(f"{f}: a mutant needs exactly one EXPECT line, has {len(exp)}")
-                out.append((c, m, ""))
+                out.append((c, m, "", heavy))
                 continue
-            out.append((c, m, exp[0]))
+            out.append((c, m, exp[0], heavy))
         else:
             if len(exp) > 1:
                 bad.append(f"{f}: a witness needs exactly one EXPECT line, has {len(exp)}")
                 continue
-            out.append((c, m, exp[0] if exp else None))
+            out.append((c, m, exp[0] if exp else None, heavy))
     return out, bad
 
 
-def cmd_matrix():
+def checked_rows():
     rows, bad = cfgs()
     if bad:
         sys.exit("\n".join(bad))
-    mods = sorted({m for _, m, _ in rows})
+    return rows
+
+
+def cmd_matrix():
+    mods = sorted({m for _, m, _, h in checked_rows() if h is None})
     print(json.dumps({"include": [{"module": m} for m in mods]}))
+
+
+def cmd_heavy():
+    print(json.dumps({"include": [{"cfg": c, "module": m}
+                                  for c, m, _, h in checked_rows() if h is not None]}))
 
 
 def cmd_lint():
@@ -90,35 +124,53 @@ def cmd_lint():
     for b in bad:
         print(b)
     n_mut = sum(1 for r in rows if r[2] is not None)
-    print(f"{len(rows)} cfgs ({len(rows) - n_mut} clean, {n_mut} mutants and witnesses) over "
-          f"{len({r[1] for r in rows})} modules; {len(bad)} problems")
+    n_heavy = sum(1 for r in rows if r[3] is not None)
+    per_push = {r[1] for r in rows if r[3] is None}
+    print(f"{len(rows)} cfgs ({len(rows) - n_mut} clean, {n_mut} mutants and witnesses; "
+          f"{n_heavy} HEAVY) over {len({r[1] for r in rows})} modules "
+          f"({len(per_push)} run per push); {len(bad)} problems")
     sys.exit(1 if bad else 0)
 
 
+def judge(jar, c, m, exp, cap):
+    """Run cfg c, print its verdict line; True when TLC said what the cfg expects."""
+    text, rc, secs, st = tlc(jar, c, m, cap)
+    if rc is None:
+        ok, why = False, f"no verdict in {cap}s"
+    elif exp is None:
+        ok = rc == 0 and CLEAN in text
+        why = "clean" if ok else first_error(text)
+    else:
+        ok = rc != 0 and exp in text
+        why = f"stops on: {exp}" if ok else f"wanted '{exp}', got: {first_error(text)}"
+    print(f"{'ok  ' if ok else 'FAIL'} {c}.cfg  {secs:7.1f}s  {st} states  {why}", flush=True)
+    if not ok:
+        print(text[-4000:])
+    return ok
+
+
 def cmd_run(jar, module, cap):
-    rows, bad = cfgs()
-    if bad:
-        sys.exit("\n".join(bad))
-    mine = [r for r in rows if r[1] == module]
+    mine = [r for r in checked_rows() if r[1] == module]
     if not mine:
         sys.exit(f"no cfg belongs to {module}")
-    fails = 0
-    for c, m, exp in mine:
-        text, rc, secs, st = tlc(jar, c, m, cap)
-        if rc is None:
-            ok, why = False, f"no verdict in {cap}s"
-        elif exp is None:
-            ok = rc == 0 and CLEAN in text
-            why = "clean" if ok else first_error(text)
-        else:
-            ok = rc != 0 and exp in text
-            why = f"stops on: {exp}" if ok else f"wanted '{exp}', got: {first_error(text)}"
-        print(f"{'ok  ' if ok else 'FAIL'} {c}.cfg  {secs:7.1f}s  {st} states  {why}", flush=True)
-        if not ok:
-            fails += 1
-            print(text[-4000:])
-    print(f"{module}: {len(mine) - fails}/{len(mine)} cfgs as expected")
+    light = [r for r in mine if r[3] is None]
+    for c, _, _, h in mine:
+        if h is not None:
+            print(f"skip {c}.cfg  HEAVY: {h}")
+    if not light:
+        sys.exit(f"every cfg of {module} is HEAVY: tlc-heavy.yml runs them")
+    fails = sum(0 if judge(jar, c, m, exp, cap) else 1 for c, m, exp, _ in light)
+    print(f"{module}: {len(light) - fails}/{len(light)} cfgs as expected"
+          f" ({len(mine) - len(light)} HEAVY skipped)")
     sys.exit(1 if fails else 0)
+
+
+def cmd_run_one(jar, cfg, cap):
+    row = [r for r in checked_rows() if r[0] == cfg]
+    if not row:
+        sys.exit(f"no cfg {cfg}")
+    c, m, exp, _ = row[0]
+    sys.exit(0 if judge(jar, c, m, exp, cap) else 1)
 
 
 def tlc(jar, c, m, cap):
@@ -145,7 +197,7 @@ def cmd_probe(jar, cap):
     nomod = [b for b in bad if "no module" in b]
     if nomod:
         sys.exit("\n".join(nomod))
-    for c, m, exp in rows:
+    for c, m, exp, _ in rows:
         text, rc, secs, st = tlc(jar, c, m, cap)
         if rc is None:
             why = f"no verdict in {cap}s"
@@ -167,10 +219,14 @@ def first_error(text):
 def main(argv):
     if len(argv) == 2 and argv[1] == "matrix":
         cmd_matrix()
+    elif len(argv) == 2 and argv[1] == "heavy":
+        cmd_heavy()
     elif len(argv) == 2 and argv[1] == "lint":
         cmd_lint()
     elif len(argv) in (4, 5) and argv[1] == "run":
         cmd_run(argv[2], argv[3], int(argv[4]) if len(argv) == 5 else None)
+    elif len(argv) in (4, 5) and argv[1] == "run-one":
+        cmd_run_one(argv[2], argv[3], int(argv[4]) if len(argv) == 5 else None)
     elif len(argv) in (3, 4) and argv[1] == "probe":
         cmd_probe(argv[2], int(argv[3]) if len(argv) == 4 else None)
     else:

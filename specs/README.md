@@ -1,52 +1,49 @@
 # Stratum v2 formal specs
 
-TLA+ models of load-bearing invariants. Each spec accompanies a subsystem and
-is exercised by TLC in CI.
+TLA+ models of load-bearing invariants. Each `<module>.tla` opens with what it
+models; its cfgs are `<module>.cfg` and `<module>_<variant>.cfg`. TLC checks
+every cfg in CI.
 
-## Current specs
+## The cfgs
 
-| File             | Spec                  | Status  | Phase | Subject of ARCH |
-|------------------|-----------------------|---------|-------|-----------------|
-| `sync.tla`       | four-phase commit     | landed  | P1    | §3.7, §5.6      |
-| `concurrency.tla`| MVCC + EBR + deltas   | landed  | P2    | §3.3, §3.4, §3.6|
-| `nonce.tla`      | AEAD nonce uniqueness | stub    | P3    | §7.4            |
-| `allocator.tla`  | refcount MVCC         | stub    | P3    | §6.4            |
-| `merkle.tla`     | hash propagation      | stub    | P4    | §7.11, §7.12    |
-| `quorum.tla`     | multi-device commit   | stub    | P5    | §5.6            |
-| `structural.tla` | split atomicity + cascade | landed | P2 | §3.5         |
-| `balanced.tla`   | parent-pivot update   | landed  | P2    | §3.5            |
-| `merge.tla`      | empty-leaf reabsorb   | landed  | P2    | §3.5            |
-| `allocator.tla`  | refcount + deferred-free | landed | P3 | §6.4, §6.7      |
-| `namespace.tla`  | per-conn isolation    | stub    | P8    | §8.8            |
-| `writeback.tla`  | dirty buffer + flush  | landed (v1) | SWISS-4q-flush | (forward-note in ARCH) |
-| `dcache_ebr.tla` | EBR-pinned dcache (lock-free readers; evict retires) | landed (spec-first; impl at RC-1) | RC | `docs/rc-design.md` §4/§6 |
-| `dek_guard.tla`  | DEK-map COW snapshots + EBR (NoTornDEK; fail-closed evict) | landed (spec-first; impl at RC-2) | RC | `docs/rc-design.md` §4/§6 |
+`tools/tlc-matrix.py` judges each cfg's run (its docstring is the full rule):
+
+- A clean cfg must end "Model checking completed. No error has been found."
+- A mutant (`_buggy` in its name) carries one `\* EXPECT: <TLC's words>`
+  line and must stop on that error. Any other cfg may carry one too: a
+  witness that a state is reachable.
+- No `-deadlock` flag: a cfg states `CHECK_DEADLOCK` itself, or its module's
+  `Next` holds a `Terminating` step naming the states a run may stop in.
+- A cfg too slow for every push carries one `\* HEAVY: <why>` line.
 
 ## Running TLC locally
 
-1. Install TLA+ toolbox or just the command-line TLC:
-   ```
-   brew install tla-plus-tools         # macOS
-   # or download tla2tools.jar: https://github.com/tlaplus/tlaplus/releases
-   ```
+CI pins TLC v1.7.4 (sha256 `936a2620...0e88`, checked in the workflows):
 
-2. Check a spec:
-   ```
-   tlc -config sync.cfg sync.tla
-   ```
+```
+curl -fsSLo /tmp/tla2tools.jar \
+    https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+python3 tools/tlc-matrix.py lint                             # modules, EXPECT and HEAVY lines
+python3 tools/tlc-matrix.py run /tmp/tla2tools.jar sync 900  # every cfg of sync.tla but the HEAVY
+python3 tools/tlc-matrix.py run-one /tmp/tla2tools.jar quorum_pick
+python3 tools/tlc-matrix.py probe /tmp/tla2tools.jar 300     # every cfg, verdicts unjudged
+```
 
-3. Interpret output. Green = all invariants hold across all explored states.
-   Red = a counter-example trace; fix the spec or the implementation.
+`probe` is how an EXPECT line is measured: TLC's wording differs between
+releases (v1.7.4 names the violated conjunct of an invariant, and words any
+temporal failure "Temporal properties were violated.").
+
+## Running in CI
+
+- `.github/workflows/ci.yml`, on every push: one job per module, every cfg
+  but the HEAVY, at most 900 s a cfg.
+- `.github/workflows/tlc-heavy.yml`, weekly on `main`, by hand, or on a push
+  to `tlc-heavy/<name>`: one job per HEAVY cfg, GitHub's 6 h a job. A cfg
+  slower than that is run on a bigger machine before a release.
 
 ## SPEC-TO-CODE mapping
 
 Specs are the source of truth for protocol-level invariants. The
 implementation is an instance of the spec. The mapping from spec variables
-to code structures lives in `../docs/specs/SPEC-TO-CODE.md` and is updated
-in the same PR as the corresponding code changes.
-
-## Running in CI
-
-`ci/github-actions.yml` installs TLC and runs `tlc -config <spec>.cfg <spec>.tla`
-on every PR touching `specs/` or the code under the spec's scope (per the
-audit-trigger table).
+to code structures lives in `../docs/SPEC-TO-CODE.md` and is updated in the
+same change as the corresponding code.
