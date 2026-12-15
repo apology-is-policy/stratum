@@ -50,6 +50,19 @@
 (*                 acknowledged, the pick takes the largest group         *)
 (*                 carrying its own roster if there is one; FALSE: the    *)
 (*                 largest group whatever it carries (the code before).   *)
+(*                 Under StepDown no such choice is left: moot.           *)
+(*   StepDown      ((ej), vote 207) when nothing at the pick's gen could  *)
+(*                 have been acknowledged, the open mounts the content of *)
+(*                 the newest gen below it where one could have been      *)
+(*                 (refusing when two could), claiming at the gen above   *)
+(*                 the pick's as before. FALSE: the largest group there   *)
+(*                 (PreferOwn), whose tree an acknowledged claim at a     *)
+(*                 lower gen may have freed (quorum_free_buggy.cfg; here  *)
+(*                 a guided trace only: the BFS is too wide).             *)
+(*                 quorum.tla's UnseenCompetes ((ej), vote 208) has no    *)
+(*                 counterpart: this model hides no slot and the pick     *)
+(*                 reads a quorum of its roster, so its unknown votes     *)
+(*                 alone are never one.                                   *)
 (*   AddMany       FALSE: an add commit adds one device; TRUE: every New  *)
 (*                 device at once.                                        *)
 (*   NewestFirst   the scan answers its newest accepted roster (vote 163  *)
@@ -158,7 +171,7 @@ CONSTANTS Old, New, MaxGen, MaxOpens, MaxCommits, MaxAdds,
           AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
           LeaverLast, PreferOwn, NewestFirst, TiePossible, Poison,
           PlainChecks, OwnRoster, MaxDead, DeadCounted, DeadLevels,
-          ScanReadsAll
+          ScanReadsAll, StepDown
 
 Dev == Old \cup New
 
@@ -169,6 +182,7 @@ ASSUME /\ Old # {} /\ Old \cap New = {} /\ Dev \subseteq Nat
             MaxSwaps, MaxDead } \subseteq Nat
        /\ OwnRoster \in BOOLEAN /\ DeadCounted \in BOOLEAN
        /\ DeadLevels \in BOOLEAN /\ ScanReadsAll \in BOOLEAN
+       /\ StepDown \in BOOLEAN
        /\ IdentityPlaces \in BOOLEAN /\ QuorumInit \in BOOLEAN
        /\ PlaceByUb \in BOOLEAN /\ NewestPossible \in BOOLEAN
        /\ { AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
@@ -271,32 +285,42 @@ TopG(X, H) ==
     MaxOf({ g \in VQG(X, H)..High(X, H) :
               g = VQG(X, H) \/ PossAt(X, H, g) # {} })
 PickGen(X, H) == IF NewestPossible THEN TopG(X, H) ELSE VQG(X, H)
+\* (ej) The gen whose content the open mounts: a when a content there
+\* could have been acknowledged, else the newest gen below a where one
+\* could have been (0: none, the pick refuses).
+TreeG(X, H, a) ==
+    IF ~StepDown THEN a
+    ELSE MaxOf({ g \in 0..a : g = 0 \/ PossAt(X, H, g) # {} })
+\* The gen content c was written at: each write is its own content.
+CGen(c) == CHOOSE g \in 1..MaxGen : \E d \in Dev : ring[d][g] = c
 
-\* The pick <<gen, content>>, or NONE. The ring read admits a content no
+\* The pick <<gen, content>>, or NONE: the gen the claim goes above, and
+\* the content mounted, read at TreeG. The ring read admits a content no
 \* other content held there could have been acknowledged beside; of several
-\* (none possibly acknowledged) the largest group of holders, the lowest
-\* slot on a tie.
+\* (none possibly acknowledged; never under StepDown) the largest group of
+\* holders, the lowest slot on a tie.
 RingOK(X, H, a) ==
     { c1 \in HeldAt(X, H, a) :
         \A c2 \in HeldAt(X, H, a) \ {c1} : ~MayAck(X, H, a, c2) }
 Pick(X, H) ==
     LET a == PickGen(X, H)
+        tg == TreeG(X, H, a)
         okq == /\ Cardinality(Rd(X, H)) >= Q(X)
                /\ (NewestPossible \/ a = High(X, H))
-               /\ a > 0
+               /\ tg > 0
                /\ \A d \in Rd(X, H) : DevGen(d) <= a + 1
     IN
     IF ~okq THEN NONE
-    ELSE LET ok == RingOK(X, H, a)
+    ELSE LET ok == RingOK(X, H, tg)
              own == { c \in ok : croster[c] = X }
              cs  == IF PreferOwn /\ own # {} THEN own ELSE ok
          IN  IF ok = {} THEN NONE
-             ELSE LET n   == MaxOf({ Cardinality(HoldersOf(X, H, a, c)) :
+             ELSE LET n   == MaxOf({ Cardinality(HoldersOf(X, H, tg, c)) :
                                        c \in cs })
-                      big == { c \in cs : Cardinality(HoldersOf(X, H, a, c))
+                      big == { c \in cs : Cardinality(HoldersOf(X, H, tg, c))
                                             = n }
                       rep == [c \in big |->
-                                MinOf(HoldersOf(X, H, a, c))]
+                                MinOf(HoldersOf(X, H, tg, c))]
                   IN  <<a, CHOOSE c \in big :
                                 \A c2 \in big : rep[c] <= rep[c2]>>
 
@@ -347,7 +371,7 @@ Answer(H) ==
         THEN LET amax == MaxOf({ t[2] : t \in ok })
                  top  == { t \in ok : t[2] = amax }
                  poss == { t \in top :
-                           Possible(t[1], SH, t[2], t[3]) >= Q(t[1]) }
+                           Possible(t[1], SH, CGen(t[3]), t[3]) >= Q(t[1]) }
                  pick == IF Cardinality({ t[3] : t \in top }) = 1 THEN top
                          ELSE IF ~TiePossible THEN {}
                          ELSE IF poss = {} THEN top
@@ -510,7 +534,8 @@ Crash ==
 \* unknown vote, and the open is read-only (quorum.tla Mount).
 MountAs(X, a, c, ro) ==
     /\ a + 1 <= MaxGen
-    /\ bad_lost' = (bad_lost \/ a < pub_g \/ (a = pub_g /\ c # pub_c))
+    /\ bad_lost' = (bad_lost \/ a < pub_g \/ CGen(c) < pub_g
+                    \/ (CGen(c) = pub_g /\ c # pub_c))
     /\ bad_damaged' = (bad_damaged \/ ctree[c] \in damaged)
     /\ opens' = opens + 1
     /\ IF ro
@@ -544,7 +569,8 @@ ScanOpen(H) ==
 \* The leveling: the session takes <<a, c>> under X and writes c at a.
 LevelAs(X, a, c) ==
     /\ a + 1 <= MaxGen
-    /\ bad_lost' = (bad_lost \/ a < pub_g \/ (a = pub_g /\ c # pub_c))
+    /\ bad_lost' = (bad_lost \/ a < pub_g \/ CGen(c) < pub_g
+                    \/ (CGen(c) = pub_g /\ c # pub_c))
     /\ bad_damaged' = (bad_damaged \/ ctree[c] \in damaged)
     /\ opens' = opens + 1
     /\ s_roster' = X /\ s_next' = X /\ s_auth' = a /\ s_tree' = ctree[c]
@@ -764,10 +790,11 @@ ScanAnswersCurrent ==
 \* declared device that came back is read). A remove of a dead device that
 \* crashed mid-change included (OwnRoster). A declared device that came
 \* back and is lost again is an ordinary fault until a dead open declares
-\* it again (back): the model gives a cut claim and a cut reservation at
-\* one gen two contents, where the code's, built from one tree and roster,
-\* are one (review round 3 R3-F1), and a lost vote between them is the
-\* documented true tie.
+\* it again (back): a cut claim and a cut reservation at one gen are two
+\* contents (review round 3 R3-F1), in the code too unless the session
+\* allocated nothing between them (a reservation stamps the session's
+\* allocator statistics, OPEN-BUGS (ej)), and a lost vote between them is
+\* the documented true tie.
 DeadNotStuck ==
     (/\ phase = "Down" /\ faulted \subseteq dead \ back
      /\ \A d \in (Old \cup added) \ dead : ident[d])

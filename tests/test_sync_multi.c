@@ -777,64 +777,71 @@ STM_TEST(sync_multi_mount_detects_alloc_root_gen_tamper) {
     unlink_paths();
 }
 
-STM_TEST(sync_multi_mount_takes_the_largest_group_when_none_has_quorum) {
-    /* Three devices at auth_gen, three contents (two devices' alloc
-     * root csums flipped, each another way). Every device was read and
-     * each holds its own content there, so a content acknowledged there
-     * would hold a quorum of them: none was, and the open takes the largest group,
-     * the lowest device index on a tie (OPEN-BUGS (ah), quorum.tla
-     * RingPick). Device 0's is the untampered one, and it mounts. The
-     * open refused STM_EQUORUM, R14 P1's answer: what R14 P1 needs is
-     * that a commit is acknowledged only when a quorum holds one content
-     * (quorum.tla ContentQuorumAtGen). */
-    make_paths("noq");
-    stm_bdev *bds[NDEV] = {0};
-    open_bdevs(bds);
-    stm_pool *pool = make_multi_pool(bds);
+STM_TEST(sync_multi_mount_refuses_when_nothing_in_the_ring_could_have_been_acknowledged) {
+    /* Three devices at auth_gen, the pool's first gen, three contents (two
+     * devices' alloc root csums flipped, each another way). Every device
+     * was read and each holds its own content there, so a content
+     * acknowledged there would hold a quorum of them: none was, and no gen
+     * below holds anything, so nothing the ring holds could have been
+     * acknowledged and the open refuses STM_EIO (vote 207; quorum.tla
+     * TreeGen). It took the largest group, the lowest device index on a
+     * tie (OPEN-BUGS (ah)), whose tree need not be whole (OPEN-BUGS (ej)),
+     * and before that refused STM_EQUORUM (R14 P1). Control, one variable
+     * away: device 2 untampered, devices 0 and 2 are a quorum at the gen,
+     * and the open mounts it and claims the next. */
+    for (int flips = 1; flips <= 2; flips++) {
+        make_paths(flips == 2 ? "noq" : "noqc");
+        stm_bdev *bds[NDEV] = {0};
+        open_bdevs(bds);
+        stm_pool *pool = make_multi_pool(bds);
 
-    stm_alloc *a = NULL;
-    STM_ASSERT_OK(stm_alloc_create(bds[0], POOL_UUID,
-                                     (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
-                                     TEST_BOOTSTRAP_BYTES, &a));
-    stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
-    STM_ASSERT_OK(stm_sync_commit(s));
-    stm_sync_close(s);
-    stm_alloc_close(a);
-    stm_pool_close(pool);
-    close_bdevs(bds);
+        stm_alloc *a = NULL;
+        STM_ASSERT_OK(stm_alloc_create(bds[0], POOL_UUID,
+                                         (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
+                                         TEST_BOOTSTRAP_BYTES, &a));
+        stm_sync *s = NULL;
+        STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+        STM_ASSERT_OK(stm_sync_commit(s));
+        stm_sync_close(s);
+        stm_alloc_close(a);
+        stm_pool_close(pool);
+        close_bdevs(bds);
 
-    /* Tamper dev 1 with xor 0x01, dev 2 with xor 0x02.
-     * Three distinct contents: dev 0 (original), dev 1 (flip1),
-     * dev 2 (flip2). No content has quorum (=2). */
-    for (size_t i = 1; i < NDEV; i++) {
-        stm_bdev_open_opts bo = stm_bdev_open_opts_default();
-        stm_bdev *d = NULL;
-        STM_ASSERT_OK(stm_bdev_open(g_paths[i], &bo, &d));
-        stm_uberblock ub;
-        uint32_t lbl, slot;
-        STM_ASSERT_OK(stm_sb_mount_scan(d, &ub, &lbl, &slot));
-        ub.ub_alloc_root.bp_csum[0] ^= (uint8_t)i;   /* 0x01 for i=1, 0x02 for i=2 */
-        (void)lbl;
-        STM_ASSERT_OK(stm_sb_ub_write_copies(d, slot, &ub));
-        stm_bdev_close(d);
+        /* Device i's alloc root csum xor i, for i in 1..flips. */
+        for (size_t i = 1; i <= (size_t)flips; i++) {
+            stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+            stm_bdev *d = NULL;
+            STM_ASSERT_OK(stm_bdev_open(g_paths[i], &bo, &d));
+            stm_uberblock ub;
+            uint32_t lbl, slot;
+            STM_ASSERT_OK(stm_sb_mount_scan(d, &ub, &lbl, &slot));
+            ub.ub_alloc_root.bp_csum[0] ^= (uint8_t)i;
+            (void)lbl;
+            STM_ASSERT_OK(stm_sb_ub_write_copies(d, slot, &ub));
+            stm_bdev_close(d);
+        }
+
+        open_bdevs(bds);
+        pool = make_multi_pool(bds);
+        stm_alloc *a2 = NULL;
+        STM_ASSERT_OK(stm_alloc_open_blank(bds[0], &a2));
+        stm_sync *s2 = NULL;
+        stm_status st = stm_sync_open(pool, a2, make_wk(), NULL, NULL, &s2);
+        if (flips == 2) {
+            STM_ASSERT_ERR(st, STM_EIO);
+        } else {
+            STM_ASSERT_OK(st);
+            stm_sync_info si;
+            STM_ASSERT_OK(stm_sync_info_get(s2, &si));
+            STM_ASSERT_EQ(si.auth_gen, 2u);
+            stm_sync_close(s2);
+        }
+
+        stm_alloc_close(a2);
+        stm_pool_close(pool);
+        close_bdevs(bds);
+        unlink_paths();
     }
-
-    open_bdevs(bds);
-    pool = make_multi_pool(bds);
-    stm_alloc *a2 = NULL;
-    STM_ASSERT_OK(stm_alloc_open_blank(bds[0], &a2));
-    stm_sync *s2 = NULL;
-    STM_ASSERT_OK(stm_sync_open(pool, a2, make_wk(), NULL, NULL, &s2));
-    stm_sync_info si;
-    STM_ASSERT_OK(stm_sync_info_get(s2, &si));
-    STM_ASSERT_EQ(si.auth_gen, 2u);
-    stm_sync_close(s2);
-
-    stm_alloc_close(a2);
-    stm_pool_close(pool);
-    close_bdevs(bds);
-    unlink_paths();
 }
 
 STM_TEST(sync_multi_keyschema_commit_idempotent_on_clean) {
@@ -4914,32 +4921,33 @@ STM_TEST(sync_multi_open_reads_a_claim_a_device_moved_past) {
  * device c alone and the open failed; the third device holds neither.
  * Every device online, the two at auth_gen disagree, and neither was
  * acknowledged (two holders of one each, every device read): the open
- * refused STM_EQUORUM, every open. Now it takes the largest group, the
- * lowest device index on a tie: x's orphan when x = 0, c's claim when
- * c = 0. quorum_ring_buggy.cfg's shortest trace. And with the third device
- * moved past 5 by an open's claim at 6 that reached it alone, its slot of
- * 5 never written: it confirmed nothing at 5 and counts nothing, and the
- * open still takes x's (counted hidden, both could have been: STM_EIO).
- * And with device 0 lagging at 3 (it missed 4 and 5), x = 1: its slot of
- * 5 blank, it counts nothing, and its own uberblock is no candidate:
- * device 1's orphan, the lower index of the two at 5, mounts. */
+ * mounts the tree of 4, where one could have been (vote 207), the tree the
+ * claim names, by either device order. quorum_ring_buggy.cfg's shortest
+ * trace. It refused STM_EQUORUM, every open, then took the largest group,
+ * the lowest device index on a tie: x's orphan when x = 0 (OPEN-BUGS (ej):
+ * such a pick can name a freed tree). And with the third device moved past
+ * 5 by an open's claim at 6 that reached it alone, its slot of 5 never
+ * written: it confirmed nothing at 5 and counts nothing, and the open
+ * still mounts 4's tree. And with device 0 lagging at 3 (it missed 4 and
+ * 5), x = 1: its slots of 4 and 5 blank, it counts nothing, and devices 1
+ * and 2 hold 4, a quorum: 4's tree mounts. */
 STM_TEST(sync_multi_open_takes_a_content_when_none_was_acknowledged) {
     t3_result r;
     t3_leg(0, 0x2u, 0x0u, false, 2, T3_NONE, "ahnone0", &r);
     STM_ASSERT(r.orphan_root != 0 && r.claim_root != 0);
     STM_ASSERT(r.orphan_root != r.claim_root);
     STM_ASSERT_OK(r.open);
-    STM_ASSERT_EQ(r.took, r.orphan_root);
+    STM_ASSERT_EQ(r.took, r.claim_root);
     t3_leg(1, 0x1u, 0x0u, false, 2, T3_NONE, "ahnone1", &r);
     STM_ASSERT_OK(r.open);
     STM_ASSERT_EQ(r.took, r.claim_root);
     t3_leg(0, 0x2u, 0x0u, false, 2, T3_AHEAD, "ahskip", &r);
     STM_ASSERT_OK(r.open);
-    STM_ASSERT_EQ(r.took, r.orphan_root);
+    STM_ASSERT_EQ(r.took, r.claim_root);
     t3_leg(1, 0x4u, 0x0u, false, 0, T3_LAG3, "ahlag", &r);
     STM_ASSERT(r.orphan_root != 0 && r.claim_root != 0);
     STM_ASSERT_OK(r.open);
-    STM_ASSERT_EQ(r.took, r.orphan_root);
+    STM_ASSERT_EQ(r.took, r.claim_root);
 }
 
 /* Review round 1 F1: the claim at 5 acknowledged on devices 1 and 2,
@@ -5561,6 +5569,206 @@ static void q4_paths(const char *tag)
 static void q4_unlink(void)
 {
     for (int i = 0; i < Q4; i++) unlink(g_q4_paths[i]);
+}
+
+/* ========================================================================= */
+/* OPEN-BUGS (ej): the pick where nothing it sees could have been            */
+/* acknowledged (vote 207), and where unreadable slots could hold what was   */
+/* (vote 208). Four devices, quorum 3.                                       */
+/* ========================================================================= */
+
+/* Each device's copies of the uberblocks the traces place, as written. */
+static struct {
+    uint8_t f3[Q4][STM_UB_COPIES][STM_UB_SIZE];  /* K's final at 3 (tree t2) */
+    uint8_t x4[Q4][STM_UB_COPIES][STM_UB_SIZE];  /* X's claim at 4, of f3 */
+    uint8_t c3[Q4][STM_UB_COPIES][STM_UB_SIZE];  /* Y's claim at 3 (tree t1) */
+    uint8_t r4[Q4][STM_UB_COPIES][STM_UB_SIZE];  /* Y's reservation at 4 */
+    uint8_t z4[Q4][STM_UB_COPIES][STM_UB_SIZE];  /* Z's claim at 4, of c3 */
+    uint64_t t1, t2;                              /* their alloc roots */
+} g_ej;
+
+static stm_sync *ej_open(stm_bdev *b[Q4], stm_pool **p, stm_alloc **a,
+                         uint64_t want_auth)
+{
+    *p = q4_pool(b);
+    *a = NULL;
+    STM_ASSERT_OK(stm_alloc_open_blank(b[0], a));
+    stm_sync *s = NULL;
+    STM_ASSERT_OK(stm_sync_open(*p, *a, make_wk(), NULL, NULL, &s));
+    stm_sync_info si;
+    STM_ASSERT_OK(stm_sync_info_get(s, &si));
+    STM_ASSERT_EQ(si.auth_gen, want_auth);
+    return s;
+}
+
+static void ej_close(stm_sync *s, stm_pool *p, stm_alloc *a)
+{
+    stm_sync_close(s);
+    stm_alloc_close(a);
+    stm_pool_close(p);
+}
+
+static void ej_save(stm_bdev *b[Q4], uint64_t gen,
+                    uint8_t dst[Q4][STM_UB_COPIES][STM_UB_SIZE])
+{
+    for (int i = 0; i < Q4; i++) q4_copy_gen(b[i], gen, true, dst[i]);
+}
+
+/* The uberblocks of g_ej, made by real sessions on devices b (open on
+ * return, every device holding gens 1-3 with c3 at 3): commit K reserves
+ * and writes its reservation at 2 and final at 3; X opens f3 and claims
+ * at 4; Y, with 3 and 4 wiped, opens K's reservation, claims at 3, frees
+ * t2 and commits a reservation at 4 (its final at 5 wiped), taking blocks
+ * t2's sweep handed back; Z, with 4 wiped, opens c3 and claims at 4. */
+static void ej_build(const char *tag, stm_bdev *b[Q4])
+{
+    q4_paths(tag);
+    q4_open(b);
+    stm_pool *p = q4_pool(b);
+    stm_alloc *a = NULL;
+    uint64_t du[2] = { 1, DEV_UUID_HI };
+    STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES,
+                                   &a));
+    stm_sync *s = NULL;
+    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_commit(s));                             /* 1 */
+    uint64_t dp = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+    STM_ASSERT_OK(stm_sync_commit(s));                             /* 2, 3 */
+    stm_sync_info si;
+    STM_ASSERT_OK(stm_sync_info_get(s, &si));
+    STM_ASSERT_EQ(si.auth_gen, 3u);
+    ej_close(s, p, a);
+    ej_save(b, 3, g_ej.f3);
+    g_ej.t2 = q4_root(b[0], 3);
+
+    s = ej_open(b, &p, &a, 4u);                                    /* X */
+    ej_close(s, p, a);
+    ej_save(b, 4, g_ej.x4);
+    STM_ASSERT_EQ(q4_root(b[0], 4), g_ej.t2);
+    for (int i = 0; i < Q4; i++) {
+        q4_zero_gen(b[i], 4);
+        q4_zero_gen(b[i], 3);
+    }
+
+    s = ej_open(b, &p, &a, 3u);                                    /* Y */
+    ej_save(b, 3, g_ej.c3);
+    g_ej.t1 = q4_root(b[0], 3);
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+    STM_ASSERT_OK(stm_sync_commit(s));                             /* 4, 5 */
+    ej_close(s, p, a);
+    ej_save(b, 4, g_ej.r4);
+    STM_ASSERT_EQ(q4_root(b[0], 4), g_ej.t1);
+    for (int i = 0; i < Q4; i++) {
+        q4_zero_gen(b[i], 5);
+        q4_zero_gen(b[i], 4);
+    }
+
+    s = ej_open(b, &p, &a, 4u);                                    /* Z */
+    ej_close(s, p, a);
+    ej_save(b, 4, g_ej.z4);
+    STM_ASSERT_EQ(q4_root(b[0], 4), g_ej.t1);
+    for (int i = 0; i < Q4; i++) q4_zero_gen(b[i], 4);
+    STM_ASSERT(g_ej.t1 != 0 && g_ej.t2 != 0 && g_ej.t1 != g_ej.t2);
+}
+
+typedef struct {
+    stm_status open;
+    uint64_t   took;          /* the alloc root the open mounted */
+    uint64_t   auth;          /* its auth_gen once open */
+    uint64_t   claimed[Q4];   /* each device's gen-5 root (0: none) */
+    uint64_t   writes;        /* device writes the open made */
+} ej_result;
+
+/* The open of b after the arrangement, device 1's slot of 3 unreadable
+ * for good when `unseen` (its scan refuses: an unknown vote). */
+static void ej_open_final(stm_bdev *b[Q4], bool unseen, ej_result *r)
+{
+    memset(r, 0, sizeof *r);
+    q4_close(b);
+    q4_open(b);
+    if (unseen) fault_gen_copies(b[1], 3);
+    stm_pool *p = q4_pool(b);
+    stm_alloc *a = NULL;
+    STM_ASSERT_OK(stm_alloc_open_blank(b[0], &a));
+    uint64_t w0 = q4_writes(b);
+    stm_sync *s = NULL;
+    r->open = stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
+    r->writes = q4_writes(b) - w0;
+    if (r->open == STM_OK) {
+        stm_sync_info si;
+        STM_ASSERT_OK(stm_sync_info_get(s, &si));
+        r->took = si.alloc_root_paddr;
+        r->auth = si.auth_gen;
+        stm_sync_close(s);
+    }
+    if (unseen) stm_bdev_inject_read_range_clear(b[1]);
+    stm_alloc_close(a);
+    stm_pool_close(p);
+    for (int i = 0; i < Q4; i++) r->claimed[i] = q4_root(b[i], 5);
+    q4_close(b);
+    q4_unlink();
+}
+
+/* Vote 207: at 4, X's claim of f3 (device 0), Y's reservation (device 1)
+ * and Z's claim (device 2), the others' one-device writes; at 3 device 0
+ * holds f3 and devices 1-3 Y's claim, acknowledged, which freed t2. Every
+ * device read: nothing at 4 could have been acknowledged. The pick took
+ * the largest group there, device 0's on the tie: X's claim of the freed
+ * t2, whose claim would have made t2 the pool's. It mounts the content of
+ * 3, the newest gen where one could have been, and claims at 5 naming t1
+ * on all four. A reservation's bytes are not a claim's of its tree (it
+ * stamps the session's allocator statistics), so Y's reservation and Z's
+ * claim at 4 are two groups. */
+STM_TEST(sync_multi_open_steps_down_past_a_gen_nothing_acknowledged) {
+    stm_bdev *b[Q4] = {0};
+    ej_build("ejfree", b);
+    q4_copy_gen(b[0], 3, false, g_ej.f3[0]);
+    q4_copy_gen(b[0], 4, false, g_ej.x4[0]);
+    q4_copy_gen(b[1], 4, false, g_ej.r4[1]);
+    q4_copy_gen(b[2], 4, false, g_ej.z4[2]);
+    ej_result r;
+    ej_open_final(b, false, &r);
+    STM_ASSERT_OK(r.open);
+    STM_ASSERT_EQ(r.took, g_ej.t1);
+    STM_ASSERT_EQ(r.auth, 5u);
+    for (int i = 0; i < Q4; i++) STM_ASSERT_EQ(r.claimed[i], g_ej.t1);
+}
+
+/* Vote 208: device 1's ring does not read (an unknown vote); at 3 device
+ * 0 holds f3 and devices 2 and 3 Y's claim, acknowledged with device 1's,
+ * which freed t2, but every copy of their slots of 3 is torn (hidden); at
+ * 4 device 2 holds Y's reservation and device 3 Z's claim. Nothing at 4
+ * could have been acknowledged (one holder and one unknown vote each), so
+ * the pick takes 3, where the only content it reads is f3, which could
+ * have been (one holder, two hidden slots, one unknown vote): it mounted
+ * t2 read-write. The hidden slots and the unknown vote make a quorum, so
+ * the content acknowledged there may be one it cannot read: STM_EIO,
+ * nothing written. Control, one variable away: the slots of 3 on devices
+ * 2 and 3 not torn, Y's claim has two holders and the unknown vote, and
+ * mounts. */
+STM_TEST(sync_multi_open_refuses_where_unreadable_slots_could_hold_the_acknowledged) {
+    for (int torn = 0; torn < 2; torn++) {
+        stm_bdev *b[Q4] = {0};
+        ej_build(torn ? "ejunseen" : "ejunseenc", b);
+        q4_copy_gen(b[0], 3, false, g_ej.f3[0]);
+        q4_copy_gen(b[2], 4, false, g_ej.r4[2]);
+        q4_copy_gen(b[3], 4, false, g_ej.z4[3]);
+        if (torn) {
+            tear_gen(b[2], 3);
+            tear_gen(b[3], 3);
+        }
+        ej_result r;
+        ej_open_final(b, true, &r);
+        if (torn) {
+            STM_ASSERT_ERR(r.open, STM_EIO);
+            STM_ASSERT_EQ(r.writes, 0u);
+        } else {
+            STM_ASSERT_OK(r.open);
+            STM_ASSERT_EQ(r.took, g_ej.t1);
+            STM_ASSERT_EQ(r.auth, 4u);
+        }
+    }
 }
 
 /* Four devices (quorum 3) acknowledge gen 3; then a commit whose
