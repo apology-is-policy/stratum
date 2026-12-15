@@ -112,6 +112,17 @@ int  stm_test_sweep_stuck(void);
  * number the new holder reuses) can remove it. */
 extern void (*stm_test_dir_lock_hook)(const char *top);
 
+/* For the runner's own tests: what a removal sees, where no test can make
+ * the real thing. stm_test_rm_looked is called with what each look a
+ * removal (the sweep, a leftover's clearing, the walk) takes at `name` in
+ * the directory `dfd` found, and may change it (another user's file, a
+ * file on another device) or what is at the name (an entry replaced
+ * between two looks); stm_test_rm_opening just before the walk opens the
+ * directory `name` (a swap between its look and its open). */
+struct stat;
+extern void (*stm_test_rm_looked)(int dfd, const char *name, struct stat *st);
+extern void (*stm_test_rm_opening)(int dfd, const char *name);
+
 /* The assertions failed so far in this process: for a program that runs
  * no test through the runner, whose exit status must say so itself. */
 unsigned stm_test_failures(void);
