@@ -41,6 +41,9 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
+      # Hours a job: at most ten at once, so the account's other runs
+      # (every push's CI) still find runners.
+      max-parallel: 10
       matrix: ${{ fromJSON(needs.matrix.outputs.cfgs) }}
     steps:
       - uses: actions/checkout@v4
