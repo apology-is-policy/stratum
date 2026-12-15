@@ -360,7 +360,7 @@ STM_TEST(tharness_the_start_sweep_removes_only_stale_entries) {
     char person[512], person_file[512];
     char unreadable[512], old_aside[512], deep[1024];
     char old_tmpl[512], long_tmpl[512], odd_tmpl[512];
-    char old_py[512], no_suffix[512], word_mk[512], word_py[512];
+    char old_py[512], no_suffix[512], word_mk[512], word_py[512], old_mgr[512];
     snprintf(unlocked, sizeof unlocked, "%s/stm_t2147483646", root);
     snprintf(unlocked_n, sizeof unlocked_n, "%s/stm_t2147483646_3", root);
     snprintf(locked, sizeof locked, "%s/stm_t%ld_7", root, (long)getpid());
@@ -383,6 +383,7 @@ STM_TEST(tharness_the_start_sweep_removes_only_stale_entries) {
     snprintf(long_tmpl, sizeof long_tmpl, "%s/ksr-Ab12Cd7", root);
     snprintf(odd_tmpl, sizeof odd_tmpl, "%s/ksr-Ab.2Cd", root);
     snprintf(old_py, sizeof old_py, "%s/sample.ab_12cd3.txt", root);
+    snprintf(old_mgr, sizeof old_mgr, "%s/stratum-mgr-test-Ab1cDe", root);
     snprintf(no_suffix, sizeof no_suffix, "%s/sample.ab_12cd3", root);
     snprintf(word_mk, sizeof word_mk, "%s/ksr-backup", root);
     snprintf(word_py, sizeof word_py, "%s/stm-stop.original", root);
@@ -430,6 +431,8 @@ STM_TEST(tharness_the_start_sweep_removes_only_stale_entries) {
     STM_ASSERT_TRUE(make_old(odd_tmpl));
     STM_ASSERT_TRUE(put_file(old_py));
     STM_ASSERT_TRUE(make_old(old_py));
+    STM_ASSERT_TRUE(dir_with_file(old_mgr));
+    STM_ASSERT_TRUE(make_old(old_mgr));
     STM_ASSERT_TRUE(put_file(no_suffix));
     STM_ASSERT_TRUE(make_old(no_suffix));
     STM_ASSERT_TRUE(dir_with_file(word_mk));
@@ -444,7 +447,7 @@ STM_TEST(tharness_the_start_sweep_removes_only_stale_entries) {
     }
     STM_ASSERT_TRUE(make_old(deep_top));
 
-    STM_ASSERT_EQ(stm_test_sweep_stale(root), 9);
+    STM_ASSERT_EQ(stm_test_sweep_stale(root), 10);
     STM_ASSERT_EQ(stm_test_sweep_stuck(), 1);
     for (int i = DEEP_LEVELS; i >= 0; i--) {
         deep_path(deep, sizeof deep, deep_top, i);
@@ -460,6 +463,7 @@ STM_TEST(tharness_the_start_sweep_removes_only_stale_entries) {
     STM_ASSERT(gone(old_aside));
     STM_ASSERT(gone(old_tmpl));
     STM_ASSERT(gone(old_py));
+    STM_ASSERT(gone(old_mgr));
     STM_ASSERT_FALSE(gone(locked));
     STM_ASSERT_FALSE(gone(fresh_dir));
     STM_ASSERT_FALSE(gone(fresh_file));

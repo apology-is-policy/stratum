@@ -308,7 +308,6 @@ pub fn read_lines(client: &mut CtlClient, path: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn path_components_strips_leading_slash() {
@@ -337,8 +336,9 @@ mod tests {
 
     #[test]
     fn dial_fails_on_nonexistent_socket() {
-        // No actual socket file at this path; dial should return Err.
-        let p = PathBuf::from("/tmp/stratum-ctl-nonexistent-test-socket.sock");
+        // Nothing at this path, in a directory of its own; dial should return Err.
+        let tmp = crate::test_dir();
+        let p = tmp.path().join("none.sock");
         let r = CtlClient::dial(&p);
         let err = r.err().expect("dial of non-existent socket should fail");
         let msg = format!("{}", err);
@@ -353,7 +353,8 @@ mod tests {
         // API and we don't want to expose it), but we CAN verify
         // that two failed dials are both reflected as errors (the
         // counter advanced past the first one's reservation).
-        let p = PathBuf::from("/tmp/stratum-ctl-nonexistent-2.sock");
+        let tmp = crate::test_dir();
+        let p = tmp.path().join("none.sock");
         assert!(CtlClient::dial(&p).is_err());
         assert!(CtlClient::dial(&p).is_err());
         // No assertion on counter value — but the test confirms two

@@ -12,11 +12,40 @@ its name is in the sweep's table (tharness.c g_temp_names). So a script's
 temporary name missing there fails; so does one the check cannot read (no
 prefix of its own, a prefix or suffix that is not a constant, a call it
 cannot parse) and a "/tmp" literal in a script's code, unless its line
-says why with "check-test-tmp: <reason>"."""
-import ast, pathlib, re, sys
+says why with "check-test-tmp: <reason>".
+
+The manager's Rust (tools/stratum/src and tests) makes a test's names in
+test_dir() (main.rs), a tempdir that goes when its guard drops, a panic
+included, named with TEST_DIR_PREFIX, which the sweep's table must hold so
+a killed run's leftover goes too. A "/tmp", "/private/tmp", "/var/tmp" or
+"TMPDIR" literal, any use of temp_dir, a guard defeated (.keep(),
+into_path(), disable_cleanup, mem::forget) and, in src, any other
+tempfile:: use fail there unless the line says why the same way. A fixture
+with a known answer checks the Rust lexer first."""
+import ast, bisect, pathlib, re, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GATE = {ROOT / 'tests/tharness.c'}
+RS_SRC = ROOT / 'tools/stratum/src'
+RS_DIRS = (RS_SRC, ROOT / 'tools/stratum/tests')
+RS_MIN = 10
+# The characters Rust's tempfile puts after a prefix.
+RS_CHARS = 6
+RS_RAW = re.compile(r'[bc]?r(#*)"')
+RS_CHAR = re.compile(r"b?'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^\\'\n])'")
+RS_CODE = re.compile(r'\btemp_dir\b|\.keep\s*\(|\binto_path\s*\(|\bdisable_cleanup\b|\bmem::forget\b')
+RS_TEMPFILE = re.compile(r'\btempfile::')
+RS_PREFIX = re.compile(r'const TEST_DIR_PREFIX: &str = "([^"]*)";')
+# Tokens a lexer could lose step on, each checked alone before one "/tmp"
+# literal and one temp_dir: a lexer that loses step hides them or finds others.
+RS_FIXTURES = [
+    r'''let a = r#"say "hi"#;''', r'''let b = cr#"say "hi"#;''', r'''let c = br#"say "hi"#;''',
+    r'''let d = br"z\";''', r'''let e = b'"';''', r'''let f = '\'';''', r'''let g = '"';''',
+    r'''let h = '\\';''', r'''let i = '\u{1F600}';''', r'''let j = "a\\";''', r'''let k = c"a\"b";''',
+    r'''fn l<'a>(x: &'a str) -> &'a str { 'm: loop { break 'm x; } }''',
+    r'''/* /* " */ " */''', r'''// "''', r'''/// a "doc" "''', r'''let n = "\"/tmp/no";''',
+]
+RS_FIXTURE_TAIL = '\nlet o = "/tmp/yes"; let p = std::env::temp_dir;\n'
 # Python's tempfile puts eight characters after the prefix.
 PY_CHARS = 8
 # Each tempfile call that leaves a name, and its positional parameters.
@@ -68,15 +97,104 @@ def uses():
         if p.suffix not in ('.c', '.h') or p in GATE:
             continue
         scanned += 1
-        for line, text in literals(p.read_text(errors='replace')):
+        for line, text in literals(p.read_text(encoding='utf-8', errors='replace')):
             if re.match(r'/tmp(/|$)', text):
                 found.append('%s:%d: "%s"' % (p.relative_to(ROOT), line, text))
     return found, scanned
 
 
+def rs_lex(src):
+    """src with comments and string literals blanked, newlines kept, and the
+    (offset, text) of each string literal. A ' starts a char literal only
+    where one parses; otherwise it is a lifetime."""
+    out, lits, i, n = [], [], 0, len(src)
+    blank = lambda t: re.sub(r'[^\n]', ' ', t)
+    ident = lambda k: k > 0 and (src[k - 1].isalnum() or src[k - 1] == '_')
+    while i < n:
+        if src.startswith('//', i):
+            j = src.find('\n', i)
+            j = n if j < 0 else j
+        elif src.startswith('/*', i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if src.startswith('/*', j):
+                    depth, j = depth + 1, j + 2
+                elif src.startswith('*/', j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+        elif RS_RAW.match(src, i) and not ident(i):
+            m = RS_RAW.match(src, i)
+            end = src.find('"' + m.group(1), m.end())
+            end = n if end < 0 else end
+            lits.append((m.end(), src[m.end():end]))
+            j = min(n, end + 1 + len(m.group(1)))
+        elif src[i] == '"' or (src.startswith('b"', i) and not ident(i)):
+            start = i + 1 if src[i] == '"' else i + 2
+            j = start
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == '\\' else 1
+            lits.append((start, src[start:j]))
+            j += 1
+        elif src[i] == "'" and RS_CHAR.match(src, i):
+            j = RS_CHAR.match(src, i).end()
+        else:
+            out.append(src[i])
+            i += 1
+            continue
+        out.append(blank(src[i:j]))
+        i = j
+    return ''.join(out), lits
+
+
+def rs_tmp(text):
+    return (is_tmp(text) or text == 'TMPDIR' or
+            any(text == r or text.startswith(r + '/') for r in ('/private/tmp', '/var/tmp')))
+
+
+def rs_hits(src, in_src):
+    """(line, what) of each /tmp name, temp_dir, defeated guard and, in src,
+    tempfile:: use in Rust source src."""
+    nl = [k for k, ch in enumerate(src) if ch == '\n']
+    line_of = lambda off: bisect.bisect_left(nl, off) + 1
+    code, lits = rs_lex(src)
+    hits = [(line_of(off), '"%s"' % text) for off, text in lits if rs_tmp(text)]
+    hits += [(line_of(m.start()), m.group(0)) for m in RS_CODE.finditer(code)]
+    if in_src:
+        hits += [(line_of(m.start()), m.group(0)) for m in RS_TEMPFILE.finditer(code)]
+    return sorted(hits)
+
+
+def rs_selftest():
+    """The first fixture the lexer misreads and its answer, or None."""
+    want = [(2, '"/tmp/yes"'), (2, 'temp_dir')]
+    for f in RS_FIXTURES:
+        got = rs_hits(f + RS_FIXTURE_TAIL, False)
+        if got != want:
+            return f, got
+    return None
+
+
+def rs_uses():
+    """Each hit in the manager's Rust whose line does not say why; the number
+    of files read; TEST_DIR_PREFIX, or None when main.rs names none."""
+    found, scanned, prefix = [], 0, None
+    for p in sorted(f for d in RS_DIRS for f in d.rglob('*.rs')):
+        src = p.read_text(encoding='utf-8')
+        scanned += 1
+        rel, lines = p.relative_to(ROOT), src.split('\n')
+        if p == RS_SRC / 'main.rs':
+            m = RS_PREFIX.search(src)
+            prefix = m.group(1) if m else None
+        found += ['%s:%d: %s' % (rel, ln, what)
+                  for ln, what in rs_hits(src, p.is_relative_to(RS_SRC))
+                  if not WAIVER.search(lines[ln - 1])]
+    return found, scanned, prefix
+
+
 def swept_names():
     """(word, chars, suffix) of each temporary name the sweep knows."""
-    src = (ROOT / 'tests/tharness.c').read_text()
+    src = (ROOT / 'tests/tharness.c').read_text(encoding='utf-8')
     m = re.search(r'g_temp_names\[\] = \{(.*?)\n\};', src, re.S)
     if not m:
         return set()
@@ -192,7 +310,7 @@ def script_names():
     makes in the temporary directory, and what the check cannot read."""
     out, bad = [], []
     for p in scripts():
-        src = p.read_text(errors='replace')
+        src = p.read_text(encoding='utf-8', errors='replace')
         rel = p.relative_to(ROOT)
         if p.suffix == '.py':
             py_names(rel, src, out, bad)
@@ -213,6 +331,26 @@ def main():
         print('check-test-tmp: a test path outside the test\'s own directory '
               '(use stm_test_dir() or stm_test_path()):')
         print('\n'.join(found))
+        return 1
+    bad_lex = rs_selftest()
+    if bad_lex is not None:
+        print('check-test-tmp: the Rust lexer misread its fixture %r: found %r' % bad_lex)
+        return 1
+    rs_found, rs_scanned, prefix = rs_uses()
+    if rs_scanned < RS_MIN:
+        print('check-test-tmp: scanned only %d files under %s' %
+              (rs_scanned, ', '.join(str(d) for d in RS_DIRS)))
+        return 1
+    if rs_found:
+        print('check-test-tmp: a /tmp name in the manager\'s Rust (a test '
+              'uses test_dir() in main.rs, which goes when it drops, a panic '
+              'included; or say why with "check-test-tmp: <reason>"):')
+        print('\n'.join(rs_found))
+        return 1
+    if prefix is None or (prefix, RS_CHARS, '') not in swept_names():
+        print('check-test-tmp: the manager\'s TEST_DIR_PREFIX (%r, main.rs) '
+              'is not in the sweep\'s table (g_temp_names in tests/tharness.c) '
+              'with %d characters' % (prefix, RS_CHARS))
         return 1
     known, (made, unread) = swept_names(), script_names()
     if unread:
@@ -236,7 +374,8 @@ def main():
         return 1
     print('check-test-tmp: %d files, every test path is in the test\'s '
           'own directory; %d temporary names test scripts make, each one '
-          'the sweep knows' % (scanned, len(made)))
+          'the sweep knows; %d Rust files of the manager, no /tmp name '
+          'unexplained' % (scanned, len(made), rs_scanned))
     return 0
 
 

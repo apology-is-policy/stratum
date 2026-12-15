@@ -409,8 +409,8 @@ mod tests {
     /// Asked or not, the files it left are named, the temporary key where mkfs made it.
     #[test]
     fn a_stop_during_mkfs_says_what_it_left() {
-        let dir = std::env::temp_dir().join(format!("stratum-landing-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("a directory");
+        let tmp = crate::test_dir();
+        let dir = tmp.path();
         let vol = dir.join("v.stm");
         let pid = 4242;
         let key = format!("{}.key", vol.display());
@@ -436,7 +436,6 @@ mod tests {
         let far_temp = format!("{}.new.{pid}", far.display());
         fs::write(&far_temp, b"").expect("the temporary key, where the link points");
         let linked = mkfs_end_message(&vol, int, "", pid, false, true);
-        let _ = fs::remove_dir_all(&dir);
         assert!(before.contains("is not a volume") && before.contains(&temp), "{before}");
         assert!(killed.contains("signal 9 ended mkfs before it finished") && killed.contains(&temp)
             && !killed.contains("asked to stop"), "{killed}");

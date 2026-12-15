@@ -42,6 +42,18 @@ mod tui;
 mod ui;
 mod volmap;
 
+/// The prefix of a test's own directory: the test runner's sweep knows it (tests/tharness.c
+/// g_temp_names), so one a killed run leaves in /tmp goes too.
+#[cfg(test)]
+const TEST_DIR_PREFIX: &str = "stratum-mgr-test-";
+
+/// A test's own directory, gone when its guard drops, a panic included.
+#[cfg(test)]
+pub(crate) fn test_dir() -> tempfile::TempDir { // check-test-tmp: the guard's type
+    let made = tempfile::Builder::new().prefix(TEST_DIR_PREFIX).tempdir(); // check-test-tmp: the one maker of a test's directory
+    made.expect("a test directory")
+}
+
 fn main() {
     no_core_dumps();
     children_waited_for();

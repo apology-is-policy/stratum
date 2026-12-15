@@ -456,8 +456,9 @@ static const char *const g_legacy_prefixes[] = {
 };
 
 /* The temporary names test code makes outside a test's directory with
- * mkdtemp, mktemp or Python's tempfile: the old C tests' and the scripts'
- * (check_test_tmp fails on a script's name missing here). Matched whole --
+ * mkdtemp, mktemp, Python's tempfile or Rust's: the old C tests', the
+ * scripts' and the manager's tests' (check_test_tmp fails on a script's
+ * name or the manager's TEST_DIR_PREFIX missing here). Matched whole --
  * the word, the characters the call puts after it, the suffix -- and
  * those characters not all lower-case letters, so a name a person picks
  * (ksr-notes, ksr-backup, stratum-disk.failed) is none of them. mktemp
@@ -474,6 +475,7 @@ static const struct { const char *word; int chars; const char *suffix; }
     { "stm-stop.", 8, "" },
     { "stratum-keys.", 8, "" },
     { "sample.", 8, ".txt" },
+    { "stratum-mgr-test-", 6, "" },
 };
 
 /* A character mkdtemp or mktemp (letters, digits) or Python (lower case
