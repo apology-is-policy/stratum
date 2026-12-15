@@ -29,12 +29,12 @@ chapter as specs get wider cross-reference tables).
 | `merge.tla` | 2 | Three-CAS MERGE (under PurgeSplitOnL). | 65536 states at depth 18 | — |
 | `allocator.tla` | 3 | Refcount + deferred-free; unreserve; a send's hold on its blocks. | 24501221 distinct states, depth 29 (3 ranges, 3 owners, MaxGen 3) | `allocator_unreserve_after_write_buggy.cfg`, `allocator_send_sweep_ignores_pins_buggy.cfg`, `allocator_send_sweep_ignores_barrier_buggy.cfg`, `allocator_send_barrier_by_free_gen_buggy.cfg`, `allocator_send_free_before_deindex_buggy.cfg` |
 | `merkle.tla` | 4 | Per-node Merkle chain. | bounded | — |
-| `key_schema.tla` | 7 / TLY-A3 | Per-dataset key state machine + TLY-A3-keyslot mount machine (`wrapper_identity` + mount FSM + `MountResolvesKeyBeforeData`) + TLY-A3-keyslot-wrap UNWRAP-binding: `unwrap_path` tracking + `UnwrapUsesWrapBinding` — a mount that resolves a CORVUS slot sends corvus the same dataset-path binding the slot's WRAP recorded; a mismatch makes corvus reject the envelope → unmountable pool. | bounded | `key_schema_mount_serve_before_resolve_buggy.cfg`, `key_schema_unwrap_wrong_path_buggy.cfg` |
+| `key_schema.tla` | 7 / TLY-A3 | Per-dataset key state machine + TLY-A3-keyslot mount machine (`wrapper_identity` + mount FSM + `MountResolvesKeyBeforeData`) + TLY-A3-keyslot-wrap UNWRAP-binding: `unwrap_path` tracking + `UnwrapUsesWrapBinding` — a mount that resolves a CORVUS slot sends corvus the same dataset-path binding the slot's WRAP recorded; a mismatch makes corvus reject the envelope → unmountable pool. | Every push: key_schema_small.cfg 1904400 states (Datasets={d0,d1}, MaxKeyId=2, MaxRefs=2: both mutants' bounds). Weekly (HEAVY): key_schema.cfg (MaxKeyId=3) 407151684 states in 12005 s, GitHub 2026-12-15 (tlc-heavy run 49598257624). | `key_schema_mount_serve_before_resolve_buggy.cfg`, `key_schema_unwrap_wrong_path_buggy.cfg` |
 | `quorum.tla` | 5 | Multi-device commit + mount-claim; the mount reads the ONLINE devices (vote 153) and picks content from each device's ring slot of the gen it takes (OPEN-BUGS (ah)). | 46473 distinct states; `quorum_faults.cfg` (one fault) 231200; `quorum_retry.cfg` (the code's retry) 164938; `quorum_faults_retry.cfg` (one fault, the divergent retry) 841565; `quorum_pick.cfg` (four devices, two commits) 227801; `quorum_pick_faults.cfg` (four devices, one fault, three commits; outside CI) no violation in 13410453 distinct states to depth 53; the run was killed (SIGKILL, not by its runner) after about 35 h with 400644 states queued, so it is unfinished (each under the dead-slot VIEW and SYMMETRY) | `quorum_buggy.cfg`, `quorum_mount_buggy.cfg`, `quorum_pick_buggy.cfg`, `quorum_ring_buggy.cfg`, `quorum_hidden_buggy.cfg`, `quorum_intact_buggy.cfg` |
-| `roster.tla` | 5 | Roster changes, one device added or removed per commit, across a crash, and the pool to open from any set of devices: the pick (PreferOwn), the scan's answer (newest accepted roster, the tie rule, the acknamed poison, the handle bound) and the plain open's check (vote 164; OPEN-BUGS (s), (aq), (as), (aw)). | Votes 165 and 166 and the dead open (the file as of review round 3, 2026-12-01/02): `roster_dead.cfg` 26178100 distinct states, depth 34; `roster_dead_swap.cfg` 23149548, depth 32; `roster_faults.cfg` 33960582, depth 34, and `roster_faults_noj.cfg` the same (with the final written to the added device first, a quorum of the new roster holds the added device and a quorum of the old, so the joint ack adds nothing there); `roster_swap.cfg` (a blank disk swapped in) 29268647, depth 33; `roster_cc.cfg` (the code's scan count, `ScanReadsAll` FALSE) 5660097, depth 32; `roster_1p1_cc` 1436, `roster_2p1_cc` 19304, `roster_rm4_cc` 965579 (depth 26), `roster_rm_cc` 2044816; `roster_ack_buggy` 2048848 and `roster_rm_nojoint_buggy` 2075344 hold. No violation to a cap: `roster_dead_back.cfg` to depth 21 (46178488 distinct, 3 h; `roster_dead_back_reach` reaches its case at depth 15), `roster_dead5.cfg` to depth 12 (19437241, 2 h), `roster_dead_cc` to depth 24 (16662460, 1 h), `roster_rmadd_cc` to depth 26 (8414923, 1 h), `roster_swap_cc` and `roster_faults_cc` to depth 25 (13483088 and 14278279, 1 h each), `roster_q1ack1_buggy` (3792720, 40 min); TLC's simulation mode (random behaviours to depth 40, 40 min each): `roster_dead5` 236666 traces (5703589 states, mean length 8), `roster_dead_back` 577523 traces (8794211 states, mean length 6), no violation in either. Vote 164's model (2026-11-30): `roster_rm.cfg` (3 -> 2 -> 1) 492628 distinct states, depth 29; `roster.cfg` (3+1) 1278340, depth 32; `roster_rmadd.cfg` (a remove, an add) 5071464, depth 36; `roster_faults.cfg` (3+1, one fault) 7670040, depth 34; `roster_rm4.cfg` (4 -> 3) 181401, depth 26; `roster_1p1.cfg` 1436 and `roster_2p1.cfg` 16284 (2026-11-30, the spec before its faster rewrite, which was checked equivalent); `roster_rm1.cfg` no violation to depth 24 (530152 distinct, capped); `roster_4p1.cfg` no violation to depth 27 (10789186 distinct, capped). Without the joint ack (one device per change): `roster_rmadd_noj` 5623368, `roster_faults_noj` 7670040, `roster_rm4_noj` 201141, `roster_rm_nojoint_buggy` 498964, `roster_q1ack1_buggy` 1278340 hold (the last two named before their results); so does `roster_ack_buggy` 492628 (its case needs five devices); `roster_4p1_noj` no violation to depth 26 (10366053, capped) | `roster_today_buggy`, `roster_rm_today_buggy`, `roster_rm_code`, `roster_q1ack_buggy`, `roster_k2_buggy`, `roster_oldfirst_buggy`, `roster_oldscan_buggy`, `roster_strict_tie_buggy`, `roster_nopoison_buggy`, `roster_plain_buggy`, `roster_named_buggy`, `roster_largest_buggy`, `roster_preferown_rmtoday_buggy`, `roster_leaverfirst_buggy`, `roster_leaverfirst_noj_buggy` (`roster_4p1_q1ack_buggy`: no violation to its cap); votes 165 and 166: `roster_noident_buggy`, `roster_stall_buggy`, `roster_swap_ubplace_buggy`; the dead open: `roster_dead_nolevel_buggy`, `roster_dead_uncounted_buggy`, `roster_dead_ownx_buggy`; witnesses that must fail: `roster_dead_reach`, `roster_dead_back_reach` |
+| `roster.tla` | 5 | Roster changes, one device added or removed per commit, across a crash, and the pool to open from any set of devices: the pick (PreferOwn), the scan's answer (newest accepted roster, the tie rule, the acknamed poison, the handle bound) and the plain open's check (vote 164; OPEN-BUGS (s), (aq), (as), (aw)). | Votes 165 and 166 and the dead open (the file as of review round 3, 2026-12-01/02): `roster_dead.cfg` 26178100 distinct states, depth 34; `roster_dead_swap.cfg` 23149548, depth 32; `roster_faults.cfg` 33960582, depth 34 (`roster_faults_noj.cfg`, the joint ack off, had its state graph: with the final written to the added device first, a quorum of the new roster holds the added device and a quorum of the old, so the joint ack adds nothing there; it is gone); `roster_swap.cfg` (a blank disk swapped in) 29268647, depth 33; `roster_cc.cfg` (the code's scan count, `ScanReadsAll` FALSE) 5660097, depth 32; `roster_1p1_cc` 1436, `roster_2p1_cc` 19304, `roster_rm4_cc` 965579 (depth 26), `roster_rm_cc` 2044816; `roster_rm_ack` 2048848 and `roster_rm_noj` 2075344 hold. No violation to a cap: `roster_dead_back.cfg` to depth 21 (46178488 distinct, 3 h; `roster_dead_back_reach` reaches its case at depth 15), `roster_dead5.cfg` to depth 12 (19437241, 2 h), `roster_dead_cc` to depth 24 (16662460, 1 h), `roster_rmadd_cc` to depth 26 (8414923, 1 h), `roster_swap_cc` and `roster_faults_cc` to depth 25 (13483088 and 14278279, 1 h each); TLC's simulation mode (random behaviours to depth 40, 40 min each): `roster_dead5` 236666 traces (5703589 states, mean length 8), `roster_dead_back` 577523 traces (8794211 states, mean length 6), no violation in either. Vote 164's model (2026-11-30): `roster_rm.cfg` (3 -> 2 -> 1) 492628 distinct states, depth 29; `roster.cfg` (3+1) 1278340, depth 32; `roster_rmadd.cfg` (a remove, an add) 5071464, depth 36; `roster_faults.cfg` (3+1, one fault) 7670040, depth 34; `roster_rm4.cfg` (4 -> 3) 181401, depth 26; `roster_1p1.cfg` 1436 and `roster_2p1.cfg` 16284 (2026-11-30, the spec before its faster rewrite, which was checked equivalent); `roster_rm1.cfg` no violation to depth 24 (530152 distinct, capped); `roster_4p1.cfg` no violation to depth 27 (10789186 distinct, capped). Without the joint ack (one device per change): `roster_rmadd_noj` 5623368, `roster_rm4_noj` 201141, `roster_rm_noj` 498964 hold (one device added to three cannot test it: the new device holds the final before it is checked, so three of the four holding means two of the three old ones do; `roster_3p1_noj` and `roster_faults_noj` had `roster.cfg`'s and `roster_faults.cfg`'s state graphs and are gone: 5636673 states each on GitHub 2026-12-15, and 33820038 each in that day's tlc-heavy run 49598257624, which checked a later roster.tla); so does `roster_rm_ack` 492628 (its case needs five devices); `roster_4p1_noj` no violation to depth 26 (10366053, capped) | `roster_today_buggy`, `roster_rm_today_buggy`, `roster_rm_code`, `roster_q1ack_buggy`, `roster_k2_buggy`, `roster_oldfirst_buggy`, `roster_oldscan_buggy`, `roster_strict_tie_buggy`, `roster_nopoison_buggy`, `roster_plain_buggy`, `roster_named_buggy`, `roster_largest_buggy`, `roster_preferown_rmtoday_buggy`, `roster_leaverfirst_buggy`, `roster_leaverfirst_noj_buggy`; votes 165 and 166: `roster_noident_buggy`, `roster_stall_buggy`, `roster_swap_ubplace_buggy`; the dead open: `roster_dead_nolevel_buggy`, `roster_dead_uncounted_buggy`, `roster_dead_ownx_buggy`; witnesses that must fail: `roster_dead_reach`, `roster_dead_back_reach` |
 | `metadata_nonce.tla` | 5 | Per-device paddr-stamping for nonces. | 51939 states | `metadata_nonce_buggy.cfg` |
 | `device_lifecycle.tla` | 5 | Roster state machine (add/remove/fail/rejoin). | large cfg: 10.6M states at depth 21 | `device_lifecycle_buggy.cfg` |
-| `evac.tla` | 5 | Per-block evacuation atomicity. | 13 states, depth 5 | `evac_buggy.cfg`, `evac_remove_no_drain_buggy.cfg` |
+| `evac.tla` | 5 | Per-block evacuation atomicity; no evacuation left with no step (a remove waits while one runs). | 13 states, depth 5 | `evac_buggy.cfg`, `evac_remove_no_drain_buggy.cfg`, `evac_remove_during_evac_buggy.cfg` |
 | `scrub.tla` | 5 | Scrub state machine + β cb-classification + γ durable cursor. | small (each of α + β + γ configs; γ adds durable shadow + Persist/Crash/Mount) | `scrub_buggy.cfg` |
 | `bptr.tla` | 6 | Production scrub β cb protocol — replica-walk + csum-gate + rewrite-bad + verify-writeback + log. | 29 states, depth 8 (NReplicas=3) | `bptr_accept_corrupt_buggy.cfg`, `bptr_no_verify_writeback_buggy.cfg` |
 | `dataset.tla` | 6 | Pool-wide dataset hierarchy — forest structure + atomic create/destroy/rename/move + sibling-name uniqueness + id monotonicity + birth-txg. | 43 states, depth 7 (MaxDatasets=3, 2 names) | `dataset_cycles_buggy.cfg`, `dataset_dup_name_buggy.cfg`, `dataset_destroy_non_leaf_buggy.cfg` |
@@ -44,7 +44,7 @@ chapter as specs get wider cross-reference tables).
 | `dead_list.tla` | 6 + P7-CAS-4c | Block-level reachability + per-snapshot dead-list incremental maintenance during COW + ZFS-style SnapDelete (free-unique + merge-surviving-into-pred). P7-CAS-4c extends with parallel cold-tier model: `WriteCold(c, h)` + `OverwriteCold(c)` actions + `snap_cold_dead`, `cold_dereffed`, `used_cold_extents` variables; SnapDelete drains snap_cold_dead → cold_dereffed; new invariants `ColdExtentsTrackedSomewhere`, `LiveColdDisjointFromDead`, `LiveColdDisjointFromDereffed`, `DereffedColdDisjointFromDead`, `ColdSingleOwnership`. | 4.11M states, depth 21 (MaxBlocks=4, MaxSnaps=3, MaxColdExtents=3, MaxHashIds=2) — was 5656 / 15 pre-P7-CAS-4c | `dead_list_overwrite_forgets_buggy.cfg`, `dead_list_delete_forgets_free_buggy.cfg`, `dead_list_merge_includes_freed_buggy.cfg`, `dead_list_overwrite_cold_forgets_buggy.cfg`, `dead_list_delete_cold_forgets_deref_buggy.cfg` |
 | `clone_refs.tla` | snapshot lists | The allocator count of a block shared by an origin, its snapshots and a clone: inherited records hold no count, a clone's reflink does and may be the last. |
 | `cold_rollback.tla` | snapshot lists | How a rollback pays for cold records, by the code's own mechanism: the old tree is the tree after every drop (a commit precedes the walks), a record's partner is the same record wherever COLLAPSE or INSERT moved it, and each hash derefs by count. Buggy: walks from the last committed root, partner by key. |
-| `extent.tla` | 7 | Per-(dataset, ino) extent layout — Write / Overwrite / Truncate / DeleteFile / AdvanceTxg + Reflink (P7-16) + no-overlap-within-ino + length-positive + birth-txg-bound + paddr-freshness + replica sets per extent (P7-6) + Truncate partial-shrink under fresh replicas (P7-9) + key_id stamp on every extent (P7-10) + origin triple per extent + SharedReplicasAreCohabit + OriginConsistentInBounds (P7-16). | extent.cfg: 838164 states, depth 7 (MaxDatasets=1, MaxInos=2, MaxFileBlocks=3, MaxPaddrs=5, MaxTxg=1, MaxReplicasPerExtent=2, MaxKeyIds=1, DisableReflink=TRUE; preserves P7-9 partial-shrink coverage). extent_keyids.cfg: ~8.7M states, depth 18 (MaxDatasets=2, MaxFileBlocks=2, MaxPaddrs=4, MaxKeyIds=2, DisableReflink=FALSE; P7-10 spanning-rotation × P7-16 reflink coverage including link_gen). | `extent_overlap_buggy.cfg`, `extent_zero_length_buggy.cfg`, `extent_overwrite_forgets_drop_buggy.cfg`, `extent_replica_collision_buggy.cfg`, `reflink_rotates_origin_buggy.cfg` (P7-16) |
+| `extent.tla` | 7 | Per-(dataset, ino) extent layout — Write / Overwrite / Truncate / DeleteFile / AdvanceTxg + Reflink (P7-16) + no-overlap-within-ino + length-positive + birth-txg-bound + paddr-freshness + replica sets per extent (P7-6) + Truncate partial-shrink under fresh replicas (P7-9) + key_id stamp on every extent (P7-10) + origin triple per extent + SharedReplicasAreCohabit + OriginConsistentInBounds (P7-16). | Every push: extent_small.cfg 39050 states (MaxDatasets=1, MaxInos=2, MaxFileBlocks=2, MaxPaddrs=4, MaxTxg=1, MaxReplicasPerExtent=2, MaxKeyIds=1, DisableReflink=TRUE: the four no-reflink mutants' bounds); extent_keyids_small.cfg 261416 (the same with MaxKeyIds=2); extent_reflink.cfg 235696 (MaxDatasets=2, MaxFileBlocks=1, MaxPaddrs=3, reflink on: the rotates mutant's bounds); extent_reflink_blocks.cfg 231334 (MaxDatasets=1, MaxFileBlocks=2, MaxPaddrs=3, reflink on); extent_keyids_reflink.cfg 1327624 (that with MaxKeyIds=2). Weekly (HEAVY), GitHub 2026-12-15, tlc-heavy run 49598257624: extent.cfg 16659884 states in 2799 s (MaxFileBlocks=3, MaxPaddrs=5, MaxKeyIds=1, DisableReflink=TRUE; P7-9 partial-shrink coverage); extent_keyids.cfg 16793912 in 2814 s (MaxDatasets=1, MaxFileBlocks=2, MaxPaddrs=4, MaxKeyIds=2, DisableReflink=FALSE; P7-10 spanning rotation x P7-16 reflink, link_gen included). | `extent_overlap_buggy.cfg`, `extent_zero_length_buggy.cfg`, `extent_overwrite_forgets_drop_buggy.cfg`, `extent_replica_collision_buggy.cfg`, `extent_reflink_rotates_origin_buggy.cfg` (P7-16) |
 | `cas.tla` | 10 | Content-addressed cold-tier index lifecycle (P7-CAS / NOVEL #3) — WriteHot / MigrateToCold / ChunkedMigrateToColdK2 (P7-CAS-4b) / RehydrateOnWrite / DeleteFile / GC (P7-CAS-4 reorder: atomic remove-and-mark-freed) / BuggyGcOldOrderFreePaddrs + BuggyGcOldOrderTryRemove (P7-CAS-4) / AdvanceTxg + RefcountConsistent + NoDanglingColdRef + HotColdReplicasDisjoint + CASReplicasDisjoint + NoOverlapWithinIno + LengthPositive + BirthTxgBound + PaddrFreshness + CASIndexUnique + LiveCASEntriesNotFreed (P7-CAS-4: live cas entries' replicas don't overlap freed_paddrs, modulo the `gc_in_flight` in-flight-GC tolerance). P7-CAS-4b also closed a pre-existing clamp/invariant inconsistency in MigrateToCold's CAS-hit branch via new `EntryAt(h).refcount < MaxRef` precondition. | cas.cfg: 3.23M states, depth 10 / ~5:33 wall (MaxDatasets=2, MaxInos=2, MaxFileBlocks=2, MaxPaddrs=4, MaxHashes=2, MaxTxg=2, MaxReplicasPerEntry=1, MaxKeyIds=1, MaxRef=4). | `cas_migrate_forgets_refbump_buggy.cfg`, `cas_migrate_without_drop_buggy.cfg`, `cas_gc_race_buggy.cfg`, `cas_rehydrate_no_deref_buggy.cfg`, `cas_delete_forgets_deref_buggy.cfg`, `cas_migrate_reuses_hot_paddr_buggy.cfg`, `cas_gc_old_order_silent_skip_buggy.cfg` (P7-CAS-4) |
 | `namespace.tla` | 9 | Per-connection 9P namespaces (P8-NS-1 / NOVEL #8 + P9-9P-2c multi-bind atomicity) — Attach / Detach / Bind / Unbind / ObserveLookup + StartBatch / ApplyNextInBatch / CommitBatch / AbortBatch. Cross-connection mutation isolation: bindings table for connection c only mutates via c's OWN actions (BindingsMatchAuthored). Cross-connection observation isolation: every captured Lookup observation matches the connection's own bindings at observation time (LookupReflectsOwnBindings). Detach clears bindings (DetachClears). Bind cap bounded (BindCapBound). **P9-9P-2c** adds a multi-bind state machine modeling the impl's apply_attach_spec semantics — `EnableMultiBind`-gated action set with snapshot/restore atomicity-on-failure semantics. Two new buggy variants enumerate the canonical rollback failure modes: BuggyMultiBindNoRollback (abort doesn't restore bindings) + BuggyMultiBindTruncateOnly (abort restores only paths that were NONE pre-batch — directly models R93 P2-1). | namespace.cfg: 73984 distinct states / depth 17 (Connections={c1,c2}, Paths={p_root,p_home}, Sources=3, MaxBindsPerConn=2, EnableMultiBind=FALSE — preserved). namespace_multi_bind.cfg: 12560 distinct states / depth 12 (Connections={c1}, EnableMultiBind=TRUE; healthy multi-bind lifecycle). | `namespace_global_bindings_buggy.cfg`, `namespace_detach_leaks_buggy.cfg`, `namespace_unbind_crosstalk_buggy.cfg`, `namespace_lookup_crosstalk_buggy.cfg`, `namespace_multi_bind_no_rollback_buggy.cfg` (depth 7; AbortBatch leaves bindings while authored reverts — fires BindingsMatchAuthored), `namespace_multi_bind_truncate_only_buggy.cfg` (depth 7; AbortBatch restores only NONE-snapshot paths, leaving in-place REPLACE — fires BindingsMatchAuthored on REPLACE'd entries; models R93 P2-1) |
 | `inode.tla` | 8 | Inode allocator state machine (P8-POSIX-1 / ARCH §11.3.2) + nlink (P8-POSIX-3) + inline-data layout (P8-POSIX-5 / ARCH §11.3.3) — AllocFresh / AllocReused / Free across an Inos space with per-ino state ∈ {NEVER_USED, ALLOCATED, FREED} + monotonic generation counter. Headline invariant TupleUniqueAllTime: every (ino, gen) tuple appearing in the audit history is unique across the full execution — the foundation for stale-fid detection in 9P (ARCH §11.3.2), per-file derived keys (§7.3.3), and NFS file handles. GenMonotonicAcrossAllocations / AllocatedReflectedInHistory / LinkedAllocatedHasPositiveNlink / FreedHasZeroNlink. **P8-POSIX-5** adds `data_kind` (NONE/INLINE/EXTENT) + `data_len` + `ever_extent` (one-way latch) shadow vars gated by `EnableInlineDataModel`; 5 new actions (WriteInline / TransitionToExtent / WriteExtent / TruncateInline / TruncateExtent); 3 new invariants — `DataKindMatchesState` (NONE iff non-ALLOCATED), `InlineLenBounded` (data_kind=INLINE ⇒ data_len ≤ MaxInline), `OneWayInlineToExtent` (ever_extent=TRUE ⇒ data_kind=EXTENT). **Vote 186 (OPEN-BUGS (bw))**: `EnableRetireModel` adds a RETIRED state and an explicit `next_ino` (`AllocFreshNext`; `Remount` re-derives it as one past the highest record and clears the floors): a FREED record below the highest may be retired (`Retire`), the highest stays FREED; `BuggyRetireMax` retires the highest too → `TupleUniqueAllTime` after a Remount. A rollback's floors take the records (`RecFloor`) and the retired floors each `Retire` raises; with rollback on, `Remount` is off (a handle does not survive a rollback and remount); `BuggyRollbackIgnoresRetiredGen` / `...Cvers` take that floor from the records alone → a retired ino's gen (resp. cvers) stamped again. **Votes 189, 190**: a retire attempt keeps the record (`KeepFreed`, history var `kept`) while the dataset holds no more FREED records than `ReserveNow` = `Min(FreedReserve, live \div ReserveDiv)` at any next_ino, else `Retire` deletes it (a kept record is not attempted again for itself, but `Retire` takes it while the dataset holds more FREED records than its share: the surplus a later free retires, C's `fs_retire_surplus_locked`, round 4 P2-1; every healthy count stayed the same, because those retires reach only states other orders reach, and an invariant that no kept record is ever retirable is violated in 7 states, so the transition is live); `AllocFreshNext` issues nothing above `InoMax`; invariants `InoInRange` (no ino above InoMax) and `ReserveBounded` (|kept| <= Min(FreedReserve, peak_live \div ReserveDiv), `peak_live` the most inodes ever ALLOCATED); `BuggyFreshPastInoMax` → InoInRange, `BuggyFlatReserve` (reserve = FreedReserve whatever is live) → ReserveBounded, `BuggyUncappedReserve` (the live share alone, no cap) → ReserveBounded. The surplus's purpose is a liveness property (round 5 P3-2): `FairSpec` adds weak fairness on `Retire` (with `ReserveTrack`, as Next has it), and `ReserveDrains` says FREED records below the highest (`Retirable`) beyond `ReserveNow` always come down to it; `BuggyNoSurplus` (a kept record is never retired, the shape before the surplus) → ReserveDrains. C's one surplus per free and its cursor are not modelled. | inode_retire.cfg: 24,305 distinct states (Inos={1,2,3}, the cvers model on; healthy); inode_retire_max_buggy.cfg fires TupleUniqueAllTime. inode_retire_rollback.cfg: 525,511 distinct states (Inos={1,2,3}, MaxGen=2, MaxCvers=1, retire and rollback in one mount; healthy); inode_retire_rollback_gen.cfg: 176,773 (Inos={1,2}, MaxGen=2, MaxCvers=2, so a reuse after the rollback is possible and only the gen fold stops it; healthy); inode_retire_rollback_ignores_retired_gen_buggy.cfg fires TupleUniqueAllTime (CversUniqueAllTime holds), inode_retire_rollback_ignores_retired_cvers_buggy.cfg fires CversUniqueAllTime. inode_retire_reserve.cfg: 135,881 distinct states (Inos={1,2,3,4}, FreedReserve=3, ReserveDiv=2: the live share binds before the cap; healthy); inode_retire_flat_reserve_buggy.cfg fires ReserveBounded only. inode_retire_reserve_cap.cfg: 138,262 distinct states / depth 21 (FreedReserve=1, ReserveDiv=1: the cap binds before the share; healthy); inode_retire_uncapped_reserve_buggy.cfg fires ReserveBounded only. inode_retire_reserve_drains.cfg: the cap cfg under FairSpec with PROPERTY ReserveDrains, 138,262 distinct states / depth 21, the cap cfg's (healthy); inode_retire_no_surplus_buggy.cfg violates ReserveDrains. inode_ino_max.cfg: 2,840,243 (Inos=1..6, InoMax=5, MaxGen=1; healthy); inode_fresh_past_max_buggy.cfg fires InoInRange. The retire cfgs' counts include the kept/peak_live history; the cfgs without the retire model are unchanged. inode.cfg: 2.96M distinct states / depth 25 (Inos={i1,i2,i3}, MaxGen=3, MaxNlink=2; data-kind tracking gated OFF). inode_inline.cfg: 9 distinct states (Inos={i1}, MaxGen=1, MaxFileLen=3, MaxInline=1; full data_kind transition coverage). inode_rollback.cfg: 1.61M distinct states (Inos={i1,i2}, MaxGen=2, MaxNlink=1, MaxCvers=3; the cvers model on; TakeSnapshot / Rollback with the gen and cvers floors, history kept across the rollback). | `inode_reuse_no_gen_bump_buggy.cfg`, `inode_double_allocate_buggy.cfg`, `inode_unlink_leaves_zero_nlink_buggy.cfg` (P8-POSIX-3), `inode_truncate_reinlines_buggy.cfg` (P8-POSIX-5; reverts to INLINE on TruncateExtent — fires OneWayInlineToExtent), `inode_inline_write_spills_buggy.cfg` (P8-POSIX-5; data_len > MaxInline without transitioning — fires InlineLenBounded), `inode_rollback_no_gen_floor_buggy.cfg` (a rollback that leaves gen_floor alone — a reuse after it re-issues a discarded (ino, gen): fires TupleUniqueAllTime), `inode_rollback_no_cvers_floor_buggy.cfg` (cvers_floor left alone — fires CversUniqueAllTime), `inode_rollback_rewinds_next_ino_buggy.cfg` (AllocFresh re-issues an ino only the discarded state used — fires TupleUniqueAllTime) |
@@ -53,43 +53,12 @@ chapter as specs get wider cross-reference tables).
 | `locks.tla` | 8 | Per-inode advisory lock table (P8-POSIX-7d / ARCH section 11.8; POSIX byte ranges) -- Acquire / Release / ReleaseOwner across `Inos x Owners` with a byte-range overlap predicate. Acquire is non-blocking (refused iff another owner's lock conflicts, the stm_fs_lock STM_EAGAIN primitive; the client retries, 9P2000.L) and REPLACES what its owner held over its range, keeping the pieces of a record it cuts (`CutOut` / `Pieces`): an upgrade, a downgrade or a split. Release trims and splits the owner's records the same way. Invariants: `NoConflictingLocks` (two locks conflict iff they overlap in the same ino, have different owners and at least one is EXCLUSIVE; never both held), `ExclusiveExcludesDifferentOwner`, `OwnLocksNeverRefuse`, `DifferentInosNeverInteract` and `OwnRecordsDisjoint` (one owner's records never overlap). The action property `HeldBytesExact` (replacing `DropsAreReleases`) judges every step at byte level, reading the history variable `last`: after an Acquire the owner holds exactly the asked type on every byte of the range, after a Release nothing there, after a ReleaseOwner nothing anywhere, and every other (ino, owner, byte) holds what it held. No deadlock detection (a waiting client never gets EDEADLK). | locks.cfg: 2,355 distinct states (Inos={i1}, Owners={o1,o2}, MaxOff=2: nesting, partial and abutting ranges). locks_two_inos.cfg: 10,531 distinct (Inos={i1,i2}, MaxOff=1). Both measured 2026-10-29; both fell from the stacking table's 49,152 and 20,992, since an owner's records no longer pile up over one range. An inode is one incarnation: the impl keys records by (dataset_id, ino, si_gen). The earlier bound (two inos, MaxOff=4) never finished (16.6M distinct at 10 minutes, queue growing). | Acquire's buggy variants change only its check (`AcquireRefuses`) and the invariants judge by the healthy `Conflicts`: `locks_owner_check_missing_buggy.cfg` fires `OwnLocksNeverRefuse` (runtime twin test_locks's `locks_same_owner_overlapping_admitted`); `locks_shared_excl_granted_buggy.cfg` fires `NoConflictingLocks`; `locks_ino_blind_buggy.cfg` fires `DifferentInosNeverInteract` (runtime twin `locks_acquire_different_inos_admitted`). `locks_acquire_stacks_buggy.cfg` (Acquire adds its record beside the owner's overlapping ones, the earlier table) fires `OwnRecordsDisjoint` in 2 steps, an exclusive then a shared lock of one owner over one byte: SQLite's EXCLUSIVE-to-SHARED downgrade; runtime twins `locks_downgrade_admits_other_readers` and `locks_sqlite_lock_sequence`. Four change Release, which no invariant can see (a removal never makes a conflict), and fire `HeldBytesExact`: `locks_release_owner_blind_buggy.cfg` (one owner's unlock frees another's lock), `locks_release_ino_blind_buggy.cfg` (the owner's range on every inode), `locks_release_drops_nothing_buggy.cfg` (an unlock leaves the lock held) and `locks_release_exact_only_buggy.cfg` (only a record with exactly the unlock's range goes, the earlier table: SQLite's one two-byte unlock of PENDING and RESERVED); runtime twins `locks_release_drops_only_its_owners_lock_there` and `locks_release_trims_and_splits`. The impl's Release matches without the gen, which only the table's bounds can observe (19-locks, Incarnations). |
 | `fid.tla` | 9 | 9P fid lifecycle (P9-9P-0 / ARCH §10.3 + §11.3.2 stale-fid detection / ROADMAP §12.1). Models the per-connection fid table state machine: Attach / Walk / IOSuccess / IOReject / Clunk / Detach + Free / ReuseAlloc on the inode side. Composes against `inode.tla`'s TupleUniqueAllTime invariant — the spec ASSUMES `(ino, gen)` tuple-uniqueness as a contract (gen strictly increases on ReuseAlloc) and uses it to pin the runtime gate. Headline invariant `IOOnlyAgainstCurrentGen` (BICONDITIONAL): every recorded IO observation has `observed_ok = (cached_gen = current_gen ∧ alive)` AT THE MOMENT OF OBSERVATION — catches BOTH false-positive IOSuccess (confused-deputy attack) AND false-negative IOReject (DoS class). Companion `WalkBindsWithCurrentGen` (every Walk/Attach binds with cached_at_bind = current_at_bind), `ClunkClears` + `DetachClears` (connection-hygiene). audit_io / audit_walk / pending_clear shadows capture the relevant observations atomically so invariants are stable per-record checks. Out of scope: Twalk multi-component partial-resolution semantics (wire-level invariant; the per-component composition assumes the impl atomically commits OR aborts the entire multi-component walk — partial-bind violation is impl-level, not modelable in the per-component spec); per-connection namespace composition (lives in namespace.tla); lock-release-on-clunk (composes against locks.tla's ReleaseOwner). | fid.cfg: 1.35M distinct states / depth 19 / 14s wall (Connections={c1,c2}, Fids={f1,f2}, Inos={i_root,i_other}, RootIno=i_root, MaxGen=2). | `fid_io_skips_gen_check_buggy.cfg` (depth 7; IOSuccess admits stale-gen or dead-ino bindings — fires IOOnlyAgainstCurrentGen via either gen-mismatch or alive=FALSE chain), `fid_walk_snapshots_stale_gen_buggy.cfg` (depth 5; Walk binds cached_gen=0 instead of current_gen — fires WalkBindsWithCurrentGen on the audit_walk record), `fid_clunk_leaks_buggy.cfg` (depth 4; Clunk sets pending_clear but leaks the fid — fires ClunkClears), `fid_detach_leaks_buggy.cfg` (depth 4; Detach drops attached but leaks the fid table — fires DetachClears), `fid_io_reject_false_alarm_buggy.cfg` (R91 P2-2; depth 5; IOReject admits cached=current /\ alive — false-negative ESTALE DoS class — fires IOOnlyAgainstCurrentGen via the symmetric direction of the biconditional) |
 
-All 35 fixed configs green (one per module + `scrub_beta` +
-`scrub_durable` + `scrub_beta_durable` extending `scrub.tla` +
-`extent_keyids.cfg` extending `extent.tla`; +1 with P8-NS-1's
-`namespace.cfg`; +1 with P8-POSIX-1's `inode.cfg`; +1 with
-P8-POSIX-2's `dirent.cfg`; +1 with P8-POSIX-5's `inode_inline.cfg`;
-+1 with P8-POSIX-6's `xattr.cfg`; +1 with P8-POSIX-7d's `locks.cfg`;
-+1 with P9-9P-0's `fid.cfg`; +1 with P9-9P-2c's `namespace_multi_bind.cfg`).
-All 86 buggy configs reproduce their designed invariant
-violations (the itemized progression below is the P8/P9-era
-trace; later P9-CTL / P9-SLATE / SWISS / P9.5-PARALLEL / TLY
-chunks added the remainder — most recently TLY-A3-keyslot-wrap's
-`key_schema_unwrap_wrong_path_buggy` firing UnwrapUsesWrapBinding)
-(was 40 → +3 P8-POSIX-2 write-side chain-integrity
-→ +1 P8-POSIX-3 inode_unlink_leaves_zero_nlink → +3 P8-POSIX-4
-readdir cursor-stability buggy variants → +2 P8-POSIX-5 inline-
-data buggy variants → +3 P8-POSIX-6 xattr chain-integrity buggy
-variants (`xattr_unlink_uses_empty_buggy`,
-`xattr_create_overwrites_no_probe_buggy`,
-`xattr_lookup_stops_on_tombstone_buggy` — same shape as the
-dirent write-side trio, only renamed Set/Remove for POSIX
-vocabulary) → +2 P8-POSIX-7d locks chain-integrity buggy variants
-(`locks_owner_check_missing_buggy` fires OwnLocksNeverRefuse,
-`locks_shared_excl_granted_buggy` fires NoConflictingLocks) → +4
-P9-9P-0 fid lifecycle buggy variants
-(`fid_io_skips_gen_check_buggy` fires IOOnlyAgainstCurrentGen,
-`fid_walk_snapshots_stale_gen_buggy` fires WalkBindsWithCurrentGen,
-`fid_clunk_leaks_buggy` fires ClunkClears,
-`fid_detach_leaks_buggy` fires DetachClears)
-→ +1 R91 P2-2 fid_io_reject_false_alarm_buggy fires
-IOOnlyAgainstCurrentGen via the symmetric biconditional direction
-→ +2 P9-9P-2c multi-bind atomicity buggy variants
-(`namespace_multi_bind_no_rollback_buggy` fires
-BindingsMatchAuthored on bindings ≠ authored after AbortBatch
-that doesn't restore bindings;
-`namespace_multi_bind_truncate_only_buggy` fires
-BindingsMatchAuthored on REPLACE'd entries that AbortBatch
-fails to restore — the R93 P2-1 bug shape modeled directly)).
+The live inventory is what `python3 tools/tlc-matrix.py lint` prints
+(2026-12-15: 298 cfgs over 44 modules, 108 clean and 190 mutants and
+witnesses; 34 HEAVY, 4 of them RELEASE). Each push runs every cfg but
+the HEAVY: a mutant must stop on its EXPECT line, a clean cfg must end
+clean. The weekly `tlc-heavy.yml` runs the HEAVY ones, and each release
+runs the RELEASE ones to their end ("Running TLC" below).
 
 ## Per-module invariants
 
@@ -233,10 +202,18 @@ TLY-A3-keyslot extension (`docs/thylacine-keyslot-design.md` section 8):
   successful CURRENT-keyslot resolve (UNWRAP for a CORVUS slot). A
   CORVUS slot corvus cannot unwrap aborts the mount with no data
   served — fail-fast, never a half-mount (STRATUM-API-V1.md §5.3).
+- `UnwrapUsesWrapBinding` (TLY-A3-keyslot-wrap) — a mount that
+  resolves a CORVUS slot sends corvus the dataset-path binding the
+  slot's WRAP recorded.
 
-Buggy config: `key_schema_mount_serve_before_resolve_buggy.cfg`
+Buggy configs, each one flag from `key_schema_small.cfg` (MaxKeyId=2,
+every push; `key_schema.cfg`, MaxKeyId=3, runs weekly):
+`key_schema_mount_serve_before_resolve_buggy.cfg`
 (`BuggyServeBeforeResolve = TRUE`) — a mount serves data while still
 RESOLVING; trips `MountResolvesKeyBeforeData`.
+`key_schema_unwrap_wrong_path_buggy.cfg` (`BuggyUnwrapWrongPath =
+TRUE`) — a mount resolves with a path other than the WRAP's binding;
+trips `UnwrapUsesWrapBinding`.
 
 Spec-to-code: `src/keyschema/keyschema.c` + `src/crypto/hybrid_wrap.c`;
 the mount machine composes against the TLY-A3-keyslot-impl mount path
@@ -564,8 +541,12 @@ cfgs' bounds; any violation would be a commit the code's scan loses.
 (965579, depth 26) and `roster_rm_cc` (2044816) pass; the rest are in
 the results table when run.
 `JointAck` is refuted by no run with one device per change and is kept
-(vote 164). The Poison "acknamed" rule's handle condition matters only
-with five devices or more (`roster_ack_buggy` holds at three), argued by
+(vote 164): `roster_rm_noj`, `roster_rm4_noj` and `roster_rmadd_noj`
+hold, and `roster_4p1_noj` to its bound. One device added to three cannot
+refute it: the added device holds the final before it is checked
+(`FinalNewFirst`), so three of the four holding means two of the three
+old ones do, and the joint ack asks nothing more. The Poison "acknamed" rule's handle condition matters only
+with five devices or more (`roster_rm_ack` holds at three), argued by
 hand and tested (`scan_roster_answers_a_pool_that_removed_four`).
 `roster_rm_code.cfg` is the code before vote 164 under the safety
 invariants alone, vote 153's pick and possibility rule included
@@ -691,8 +672,13 @@ fail_device, rejoin_device`.
 - `NoTargetReplicasAfterComplete` — REMOVED slots hold no
   replicas for any block.
 
+- No deadlock: the module's `Terminating` step is enabled only where no
+  slot is EVACUATING, so TLC reports an evacuation left with no step as
+  a deadlock.
+
 Fixed config: 13 states at depth 5 for `(AllDevices={1,2,3}, Blocks={1,2},
-MirrorN=2, AtomicEvacuation=TRUE, DrainCheckOnRemove=TRUE)`.
+MirrorN=2, AtomicEvacuation=TRUE, DrainCheckOnRemove=TRUE,
+RemoveRefusesDuringEvac=TRUE)`.
 
 Buggy configs:
 - `evac_buggy.cfg` (`AtomicEvacuation = FALSE`): release-before-write
@@ -701,6 +687,12 @@ Buggy configs:
 - `evac_remove_no_drain_buggy.cfg` (`DrainCheckOnRemove = FALSE`):
   `stm_pool_remove_device` on data-bearing slot strips replicas
   silently. Violated at State 2.
+- `evac_remove_during_evac_buggy.cfg` (`RemoveRefusesDuringEvac = FALSE`):
+  `stm_pool_remove_device` without the R17 P2-2 guard (`pool.c` answers
+  `STM_EBUSY` while any slot is EVACUATING). The invariants hold, progress
+  does not: evacuate 1, remove the empty 3, and 2, the only ONLINE
+  survivor, already holds both blocks, so 1 has no target and stays
+  EVACUATING. TLC: "Deadlock reached".
 
 Spec-to-code: `src/sync/sync.c::stm_sync_evacuation_step` +
 safe-removal wrappers.
@@ -1455,9 +1447,10 @@ CONSTANTS (bounded TLC scope):
   `MaxKeyIds ≥ 1` (P7-10).
 - `DisableReflink` (P7-16) — when TRUE, the `Reflink` action is
   excluded from `Next`. Used to keep state-space-bumped cfgs
-  (e.g., `extent.cfg`'s P7-9 partial-shrink coverage at 838,164
-  states) tractable. Set FALSE in `extent_keyids.cfg` to
-  exercise Reflink alongside key_id rotation.
+  (e.g., `extent.cfg`'s P7-9 partial-shrink coverage) tractable.
+  Set FALSE in `extent_keyids.cfg`, `extent_reflink.cfg`,
+  `extent_reflink_blocks.cfg` and `extent_keyids_reflink.cfg` to
+  exercise Reflink, alongside key_id rotation in the keyids two.
 - `BuggyWriteAllowsOverlap` — Write skips no-overlap
   precondition. `NoOverlapWithinIno` fires.
 - `BuggyZeroLength` — Write allows `len = 0`. `LengthPositive`
@@ -1473,10 +1466,11 @@ CONSTANTS (bounded TLC scope):
   with the same `replicas` but mismatched `origin_*`.
   `SharedReplicasAreCohabit` fires.
 
-P7-10: every extent stamps `key_id ∈ KeyIds` (default `MaxKeyIds=1`
-in extent.cfg keeps the P7-9 partial-shrink coverage at 838164
-states; the new `extent_keyids.cfg` runs `MaxKeyIds=2` at the
-pre-P7-9 bound for spanning-rotation coverage). The field has
+P7-10: every extent stamps `key_id ∈ KeyIds` (`MaxKeyIds=1` in
+extent.cfg keeps the P7-9 partial-shrink coverage tractable;
+`extent_keyids.cfg` runs `MaxKeyIds=2` at the pre-P7-9 bound for
+spanning-rotation coverage, weekly, and `extent_keyids_small.cfg`
+and `extent_keyids_reflink.cfg` at smaller bounds on every push). The field has
 `TypeOK` closure only — load-bearing rotation invariants live in
 `key_schema.tla` (`PruneSafety`, `MonotonicKeyIds`); the
 composition between extent.tla's `extents` set and key_schema.tla's
@@ -2240,96 +2234,32 @@ again.
 
 ## Running TLC
 
+CI pins TLC 1.7.4 (`tla2tools.jar`, sha256 `936a2620...0e88`; the download
+step in `.github/workflows/ci.yml`). `tools/tlc-matrix.py` runs it and judges
+each cfg the way CI does: a mutant must stop on the violation its EXPECT
+line names, a clean cfg must end "Model checking completed. No error has
+been found.", and a cfg with no verdict by the cap has failed.
+
 ```bash
-export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"     # macOS brew path
-cd specs
-
-# Single spec:
-java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-    -config scrub.cfg scrub.tla
-
-# Full sweep — fixed configs (one per module; scrub has 3 extra configs).
-for s in sync concurrency structural balanced merge allocator merkle \
-         key_schema quorum metadata_nonce device_lifecycle evac scrub \
-         bptr dataset snapshot property clone dead_list extent cas \
-         namespace inode; do
-  echo "== $s ==" && \
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config $s.cfg $s.tla 2>&1 | tail -3
-done
-for cfg in scrub_beta scrub_durable scrub_beta_durable; do
-  echo "== scrub ($cfg) ==" && \
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg scrub.tla 2>&1 | tail -3
-done
-java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-    -config quorum_faults.cfg quorum.tla 2>&1 | tail -3
-for cfg in quorum_retry quorum_faults_retry; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg quorum.tla 2>&1 | tail -3
-done
-
-# Buggy-config sanity (each must VIOLATE as expected):
-for cfg in quorum_buggy metadata_nonce_buggy device_lifecycle_buggy \
-           evac_buggy evac_remove_no_drain_buggy scrub_buggy; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg ${cfg%_buggy}.tla 2>&1 | \
-      grep -E "Invariant|Error:" | head -2
-done
-for cfg in bptr_accept_corrupt_buggy bptr_no_verify_writeback_buggy; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg bptr.tla 2>&1 | \
-      grep -E "Invariant|Error:" | head -2
-done
-for cfg in dataset_cycles_buggy dataset_dup_name_buggy dataset_destroy_non_leaf_buggy; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg dataset.tla 2>&1 | \
-      grep -E "Invariant|Error:" | head -2
-done
-for cfg in snapshot_delete_held_buggy snapshot_chain_disorder_buggy; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg snapshot.tla 2>&1 | \
-      grep -E "Invariant|Error:" | head -2
-done
-for cfg in property_inherit_non_inh_buggy property_mutate_immutable_buggy; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg property.tla 2>&1 | \
-      grep -E "Invariant|Error:" | head -2
-done
-java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-    -config clone_delete_snap_with_clones_buggy.cfg clone.tla 2>&1 | \
-    grep -E "Invariant|Error:" | head -2
-java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-    -config quorum_mount_buggy.cfg quorum.tla 2>&1 | \
-    grep -E "Invariant|Error:" | head -2
-java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-    -config quorum_pick.cfg quorum.tla 2>&1 | tail -3
-# Hours, outside CI:
-java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-    -config quorum_pick_faults.cfg quorum.tla 2>&1 | tail -3
-java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-    -config quorum_pick_buggy.cfg quorum.tla 2>&1 | \
-    grep -E "Invariant|Error:" | head -2
-for cfg in quorum_ring_buggy quorum_hidden_buggy quorum_intact_buggy; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg quorum.tla 2>&1 | \
-      grep -E "Invariant|Error:" | head -2
-done
-for cfg in namespace_global_bindings_buggy namespace_detach_leaks_buggy \
-           namespace_unbind_crosstalk_buggy namespace_lookup_crosstalk_buggy; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg namespace.tla 2>&1 | \
-      grep -E "Invariant|Error:" | head -2
-done
-for cfg in inode_reuse_no_gen_bump_buggy inode_double_allocate_buggy; do
-  java -cp /tmp/tla2tools.jar tlc2.TLC -workers auto -deadlock \
-      -config ${cfg}.cfg inode.tla 2>&1 | \
-      grep -E "Invariant|Error:" | head -2
-done
+JAR=/path/to/tla2tools.jar                 # v1.7.4, the pinned jar
+python3 tools/tlc-matrix.py lint           # every cfg has a module; its EXPECT, HEAVY, RELEASE lines well formed
+python3 tools/tlc-matrix.py run $JAR evac 900        # one module's cfgs but the HEAVY, as each push runs them
+python3 tools/tlc-matrix.py run-one $JAR quorum_pick # one cfg, HEAVY or not; no cap given, none applied
+python3 tools/tlc-matrix.py probe $JAR 300           # every cfg, each verdict printed unjudged
+python3 tools/tlc-matrix.py release $JAR             # each RELEASE cfg, no cap (before a release)
 ```
 
-CI runs TLC per spec on every PR touching `specs/` or `src/`.
-See `ci/github-actions.yml`.
+Never pass `-deadlock`: it turns TLC's deadlock check off, and
+`evac_remove_during_evac_buggy.cfg`, whose verdict is "Deadlock reached",
+then ends clean (measured, 15 states). A cfg whose module has no state to
+stop in says `CHECK_DEADLOCK FALSE`; any other module's `Next` holds a
+`Terminating` step naming the states a run may stop in.
+
+Where each cfg runs (`specs/README.md`): every push runs each module's cfgs
+but the HEAVY (`.github/workflows/ci.yml`, 900 s a cfg); the weekly
+`.github/workflows/tlc-heavy.yml` runs each HEAVY cfg but the RELEASE in a
+job of its own, and simulates each RELEASE cfg; the release runs every
+RELEASE cfg to its end.
 
 ## Adding a new spec
 

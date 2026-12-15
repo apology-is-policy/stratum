@@ -158,6 +158,12 @@ Rollback(s) ==
     /\ retained' = retained \ view[s]
     /\ UNCHANGED <<hash, next, view, viewKey>>
 
+\* Each step is one whole API call, so no state is mid-operation and a
+\* caller may stop at any of them. This step turns TLC's deadlock check off
+\* for the module: a call wedged while its budgets remain shows only
+\* through an invariant.
+Terminating == UNCHANGED vars
+
 Next ==
     \/ \E r \in Records, h \in Hashes: Write(r, h)
     \/ \E r \in Records: Move(r)
@@ -166,6 +172,7 @@ Next ==
     \/ TakeSnap
     \/ \E s \in Snaps: SnapDelete(s)
     \/ \E s \in Snaps: Rollback(s)
+    \/ Terminating
 
 Spec == Init /\ [][Next]_vars
 

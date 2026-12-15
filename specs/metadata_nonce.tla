@@ -155,9 +155,16 @@ BumpGen ==
     /\ current_gen' = current_gen + 1
     /\ UNCHANGED <<next_local_paddr, writes, per_dev_writes>>
 
+\* Each step is one whole API call, so no state is mid-operation and a
+\* caller may stop at any of them. This step turns TLC's deadlock check off
+\* for the module: a call wedged while its budgets remain shows only
+\* through an invariant.
+Terminating == UNCHANGED vars
+
 Next ==
     \/ \E d \in Devices : ReserveAndWrite(d)
     \/ BumpGen
+    \/ Terminating
 
 Spec == Init /\ [][Next]_vars
 

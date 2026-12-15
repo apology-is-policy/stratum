@@ -369,11 +369,14 @@ NoDeadTombstone ==
     \A i \in Inos, k \in 0..(MaxProbe - 1) :
         slots[i][k] = TOMBSTONE => FwdWalk(i, k, 1) = "guard"
 
+\* NoDeadTombstone as the bundle asserts it, named so a cfg can list it.
+NoDeadTombstoneOutsideFailModel == EnableRemoveFailModel \/ NoDeadTombstone
+
 Invariants ==
     /\ TypeOK
     /\ LookupAgreesWithPairs
     /\ NoDuplicateRecord
     /\ SlotsAgreeWithPairs
-    /\ (EnableRemoveFailModel \/ NoDeadTombstone)
+    /\ NoDeadTombstoneOutsideFailModel
 
 =============================================================================

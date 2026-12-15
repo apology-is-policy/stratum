@@ -284,7 +284,12 @@ Next ==
     \/ UnmountWithoutDrain
     \/ Exit
 
+\* The consumer acts on an EOF it can act on: without fairness a behaviour
+\* may stutter forever and the liveness property below fails in every
+\* cfg, the good one included.
 Spec == Init /\ [][Next]_vars
+        /\ WF_vars(ConsumerTolerantEscalate)
+        /\ WF_vars(ConsumerStrictEofEscalate)
 
 \* ── invariants ─────────────────────────────────────────────────────
 

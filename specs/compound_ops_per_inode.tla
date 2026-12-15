@@ -114,7 +114,7 @@
 \* but NOT separately enabled here — that bug class is already proved by
 \* the parent spec's cfg and doesn't interact with the per-inode refinement.
 
-EXTENDS Naturals, FiniteSets, Sequences, TLC
+EXTENDS Integers, FiniteSets, Sequences, TLC
 
 CONSTANTS
     Writers,                    \* finite set of writer IDs (e.g. {w1, w2})
@@ -227,12 +227,15 @@ Init ==
 
 \* CompoundOpStart(w, T): writer w begins a fresh compound op with target
 \* inode set T. No locks acquired yet; held[w] starts empty.
-\* Pre: ~InFlight(w), T \in NonEmptyTargets, MaxOps not yet reached.
+\* Pre: ~InFlight(w), T \in NonEmptyTargets, and fewer than MaxOps ops
+\* admitted. Two writers can be in flight at once, so the bound counts the
+\* ops already admitted as well as those committed; counting only commits
+\* lets ops_completed pass MaxOps and break TypeOK.
 CompoundOpStart(w, T) ==
     /\ w \in Writers
     /\ T \in NonEmptyTargets
     /\ ~InFlight(w)
-    /\ ops_completed < MaxOps
+    /\ ops_completed + Cardinality({x \in Writers : InFlight(x)}) < MaxOps
     /\ op_targets' = [op_targets EXCEPT ![w] = T]
     /\ in_flight_op' = [in_flight_op EXCEPT ![w] = 1]
     /\ UNCHANGED <<inode_lock_holder, counter, held, in_flight_delta,

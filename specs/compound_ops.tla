@@ -100,7 +100,7 @@
 \*       (mimics a missed pre-flush — extent freed before allocator
 \*       knows about it).
 
-EXTENDS Naturals, FiniteSets, Sequences, TLC
+EXTENDS Integers, FiniteSets, Sequences, TLC
 
 CONSTANTS
     Writers,                    \* finite set of writer IDs (e.g. {w1})

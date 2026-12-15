@@ -608,7 +608,7 @@ PaddrFreshness ==
 (* not) or share-with-different-origin is forbidden — only legitimate    *)
 (* whole-extent reflink-style sharing is permitted. Buggy demos          *)
 (* `extent_replica_collision_buggy.cfg` (partial overlap) and            *)
-(* `reflink_rotates_origin_buggy.cfg` (whole share but different origin)  *)
+(* `extent_reflink_rotates_origin_buggy.cfg` (whole share but different origin)  *)
 (* fire this.                                                               *)
 SharedReplicasAreCohabit ==
     \A e1, e2 \in extents :

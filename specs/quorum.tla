@@ -263,6 +263,21 @@ AuthoritativeGen ==
         ELSE CHOOSE g \in committed :
                   \A g2 \in committed : g2 <= g
 
+\* The newest gen whose slots hold one content on a quorum of the devices,
+\* the unreadable ones included (OPEN-BUGS (ed)). AuthoritativeGen counts
+\* devices by their newest gen whatever they hold there, so a minority
+\* final and a minority claim at one gen count together; this does not.
+\* A content a quorum holds at g is possible there for every open (its
+\* holders, hidden or not, and the unknown votes count), so every open
+\* takes a gen >= this one under either pick, no claim lands at or below
+\* it, and it never falls.
+ContentAuthoritativeGen ==
+    LET ok == { g \in 1..MaxGen :
+                  \E c \in { dev_ring[d][g] : d \in Devices } \ {0} :
+                      Cardinality({ d \in Devices : dev_ring[d][g] = c })
+                          >= QuorumN }
+    IN  IF ok = {} THEN 0 ELSE CHOOSE g \in ok : \A g2 \in ok : g2 <= g
+
 (***************************************************************************)
 (* What a mount can know (vote 153). It reads the ONLINE devices; each    *)
 (* FAULTED device is an unknown vote, as high as any gen.                  *)
@@ -409,7 +424,7 @@ Mount ==
            /\ coord_phase' = IF ro THEN coord_phase ELSE "Claiming"
            /\ mount_wrong' = (mount_wrong \/
                               IF MountNewestPossible
-                              THEN auth < AuthoritativeGen
+                              THEN auth < ContentAuthoritativeGen
                               ELSE auth # AuthoritativeGen)
     /\ UNCHANGED <<damaged, dev_ring, dev_state, commits_done, retry_count,
                     next_content, fault_count, mounted, pub_gen, pub_content>>
@@ -649,6 +664,11 @@ Crash ==
 (* Next-state.                                                              *)
 (***************************************************************************)
 
+\* An idle, unmounted pool: the one state TLC may stop in (the commit and
+\* gen budgets run out there). Whether such a pool must mount is the
+\* MountNotStuck invariants' question. In flight, Crash is always enabled.
+Terminating == ~mounted /\ coord_phase = "Idle" /\ UNCHANGED vars
+
 Next ==
     \/ Mount
     \/ \E d \in Devices : WriteClaim(d)
@@ -668,25 +688,32 @@ Next ==
     \/ \E d \in Devices : DeviceRejoin(d)
     \/ \E d \in Devices : Reconcile(d)
     \/ Crash
+    \/ Terminating
 
 Spec == Init /\ [][Next]_vars
 
 (***************************************************************************)
 (* The state space without what no step can read (cfg VIEW View). A ring  *)
-(* slot below AuthoritativeGen is read by nothing but DevGen, and only as  *)
-(* the device's newest, unless it is pub_gen's: the mount reads the slot  *)
-(* of VisibleQuorumGen, which MountCountsUnknown makes AuthoritativeGen   *)
-(* (MountHigh >= AuthoritativeGen >= VisibleQuorumGen), and every write   *)
-(* and its guard is at the claim gen, the reservation's or the final's,   *)
-(* none below AuthoritativeGen, or at pub_gen (Reconcile). Neither        *)
-(* AuthoritativeGen nor a newest falls, and pub_gen moves only to a gen   *)
-(* being written, so a slot read by nothing stays so. Two states that      *)
-(* differ only there have the same futures and the same invariants. A cfg *)
-(* with MountCountsUnknown = FALSE mounts below AuthoritativeGen and must *)
-(* not use the view.                                                       *)
+(* slot below ContentAuthoritativeGen (CAG) is read by nothing but DevGen, *)
+(* and only as the device's newest, unless it is pub_gen's. Every open    *)
+(* takes a gen >= CAG (at CAG one content is possible for any hid), and   *)
+(* what it takes depends only on slots at and above what it takes: TopGen *)
+(* reads PossibleAt above its answer and at it, the pick reads the slots  *)
+(* of its answer, and the vote-153 open takes VisibleQuorumGen =          *)
+(* MountHigh >= CAG. Every write and its guard is at the claim gen (above *)
+(* the open's), the reservation's or the final's (above AuthoritativeGen  *)
+(* >= CAG), or at pub_gen (Reconcile). Neither CAG nor a newest falls,    *)
+(* and pub_gen moves only to a gen being written, so a slot read by       *)
+(* nothing stays so. Two states that differ only there have the same      *)
+(* futures and the same invariants. Keyed on AuthoritativeGen, as before   *)
+(* (ed), the view zeroed slots a newest-possible open reads (its answer   *)
+(* may lie below AuthoritativeGen). A cfg with MountCountsUnknown = FALSE  *)
+(* and MountNewestPossible = FALSE mounts below CAG and must not use the  *)
+(* view. A mutant whose open can may miss its case under the view, so    *)
+(* each mutant must be seen to fail.                                       *)
 (***************************************************************************)
 
-LiveSlot(d, g) == g >= AuthoritativeGen \/ g = pub_gen \/ g = DevGen(d)
+LiveSlot(d, g) == g >= ContentAuthoritativeGen \/ g = pub_gen \/ g = DevGen(d)
 
 \* Nothing in the spec tells one device from another but its state (cfg
 \* SYMMETRY Symmetry, Devices a set of model values).
@@ -834,11 +861,13 @@ MountNotStuckUnknown ==
               MountPick(MountGen({}), {}, c)
 
 \* Every write of a gen comes from a session whose open took the gen below
-\* it or more, and every open that writes takes AuthoritativeGen: vote
-\* 153's took VisibleQuorumGen only when the unknown votes could not raise
-\* it; vote 166's writes only when it takes VisibleQuorumGen, and then no
-\* gen above it could have been acknowledged, so none was. No device is
-\* more than one gen past it. (Vote 166's open writing at a gen above
+\* it or more, and every open that writes takes VisibleQuorumGen, which is
+\* AuthoritativeGen or below: vote 153's took it only when the unknown votes
+\* could not raise it; vote 166's writes only when it takes it, and then no
+\* gen above it could have been acknowledged, so none was (devices there
+\* may still hold contents none of which was, enough of them to raise
+\* AuthoritativeGen: OPEN-BUGS (ed)). No device is more than one gen past
+\* AuthoritativeGen. (Vote 166's open writing at a gen above
 \* VisibleQuorumGen climbed one device's ring with claims while the unknown
 \* vote stayed away; once it was read again, every open refused by the
 \* handle bound: quorum_faults, 2026-12-01.)

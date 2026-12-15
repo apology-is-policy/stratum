@@ -1052,6 +1052,9 @@ NoDeadTombstone ==
     \A d \in Dirs, k \in 0..(MaxProbe - 1) :
         slots[d][k] = TOMBSTONE => FwdWalk(d, k, 1) = "guard"
 
+\* NoDeadTombstone as the bundle asserts it, named so a cfg can list it.
+NoDeadTombstoneOutsideFailModel == EnableUnlinkFailModel \/ NoDeadTombstone
+
 \* --------------------------------------------------------------------------
 \* All invariants bundle.
 \* --------------------------------------------------------------------------
@@ -1067,6 +1070,6 @@ Invariants ==
     /\ ReaddirEmitsWhiteoutsAtEnd
     /\ WhiteoutSlotShape
     /\ WhiteoutsAgreeWithOracle
-    /\ (EnableUnlinkFailModel \/ NoDeadTombstone)
+    /\ NoDeadTombstoneOutsideFailModel
 
 =============================================================================
