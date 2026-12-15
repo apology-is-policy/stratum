@@ -53,18 +53,26 @@ Limits: one pid namespace per `/tmp` (two containers sharing it can be
 given the same name; the lock makes that a failed test, never a removed
 live directory); on a host with several users, another user's leftover
 at a holder's name fails that test. What no test can make -- another
-user's file, a file on another device, an entry swapped between the
-removal's look and its open -- is shown to the removal through two hooks
-of the runner's own (`stm_test_rm_looked`, `stm_test_rm_opening`). Two
-checks stand behind a later one, so deleting either alone fails no test:
-the sweep's owner check (the removal checks again) and `O_NOFOLLOW` on a
-directory's open (the directory opened must be the one looked at; with
-both gone the link round fails). These stand on the code's argument: a
-leftover set aside only while it is held (a race inside the clearing),
-the sweep's age judged on the directory it holds open (a file system that
-reuses inode numbers; APFS does not), and a mode changed by a following
-call only inside the walk's own directories (Linux). Tests run in place
-must not leave threads that use their directory.
+user's file, a file on another device, an entry replaced between two
+looks, or between the walk's look and its open -- is shown to the
+removal through two hooks of the runner's own (`stm_test_rm_looked`, at
+every look a removal takes; `stm_test_rm_opening`). Each check is a
+mutant that fails a test: the owner checks (the sweep's and the walk's),
+the device checks (against the root's device, at the top and below),
+`O_NOFOLLOW` and `O_DIRECTORY` on a directory's open (a link to a
+directory, a FIFO), the opened directory's inode against the look's, the
+identity each removal is handed (the sweep's, the clearing's), and an
+entry gone before the sweep's open. `O_NOFOLLOW` in the walk stands
+behind the inode check on macOS (deleting it alone fails only the
+clearing's leg there); on Linux, where a link's mode cannot be changed,
+it also keeps the following mode change off a link swapped in mid-walk.
+These stand on the code's argument: a leftover set aside only while it
+is held (a race inside the clearing), the sweep's age judged on the
+directory it holds open (a file system that reuses inode numbers; APFS
+does not), the opened directory's device against the look's (a swap
+across devices keeping the inode number), and a mode changed by a
+following call only inside the walk's own directories (Linux). Tests run
+in place must not leave threads that use their directory.
 
 The `check_test_tmp` ctest (`tools/check-test-tmp.py`) fails on a string
 literal in `tests/` that starts with `/tmp`; and, in a test script
@@ -87,9 +95,12 @@ target kept; a leftover that will not open fails the test and stays; a
 run's start sweep; the runner removes only the holder its test made, in
 either mode; a holder replaced before its lock made again, after a
 leftover was cleared too; an outer test's paths hold across a nested
-run; another user's file and one on another device stay; a directory or
-a link put at a stale directory's name between the look and the open
-stays, with what it holds), and `test_tharness_own_dir`.
+run; another user's file and one on another device stay, at the top
+and below; a directory, a link or a FIFO put at a stale directory's name
+between the look and the open stays, with what it holds; a link swapped
+in mid-walk changes no mode; what replaced a judged entry or a leftover
+before the removal's own look stays; a file, a link to a file or to a
+directory, or a FIFO at a test's name goes), and `test_tharness_own_dir`.
 
 ## fs-layer suites
 

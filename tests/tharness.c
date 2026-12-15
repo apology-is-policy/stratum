@@ -156,6 +156,16 @@ static int rm_open_dir(int dfd, const char *name, bool parent_private)
 void (*stm_test_rm_looked)(int dfd, const char *name, struct stat *st);
 void (*stm_test_rm_opening)(int dfd, const char *name);
 
+/* A look at `name` in `dfd` that does not follow a link; every look a
+ * removal takes is this one, so what a test shows it is seen alike at
+ * each. */
+static int rm_look(int dfd, const char *name, struct stat *st)
+{
+    if (fstatat(dfd, name, st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
+    if (stm_test_rm_looked) stm_test_rm_looked(dfd, name, st);
+    return 0;
+}
+
 /* `name` in the directory `dfd`, and everything under it, removing only
  * what this user owns on the device `dev`; with `expect`, only if `name`
  * is still that file. /tmp is anyone's to write in, and a walk by path
@@ -168,8 +178,7 @@ static void rm_at(int dfd, const char *name, dev_t dev, int depth,
                   const struct stat *expect)
 {
     struct stat st;
-    if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return;
-    if (stm_test_rm_looked) stm_test_rm_looked(dfd, name, &st);
+    if (rm_look(dfd, name, &st) != 0) return;
     if (expect && (st.st_dev != expect->st_dev || st.st_ino != expect->st_ino))
         return;
     if (st.st_uid != geteuid() || st.st_dev != dev) return;
@@ -206,7 +215,7 @@ static void rm_at(int dfd, const char *name, dev_t dev, int depth,
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
                 continue;
             struct stat cst;
-            if (fstatat(fd, de->d_name, &cst, AT_SYMLINK_NOFOLLOW) != 0)
+            if (rm_look(fd, de->d_name, &cst) != 0)
                 continue;
             if (S_ISDIR(cst.st_mode)) {
                 bool seen = false;
@@ -321,12 +330,12 @@ static bool leftover_clear(const char *top, long pid, long n)
         if (fd < 0) {
             int err = errno;
             struct stat st;
-            if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) break;
+            if (rm_look(dfd, name, &st) != 0) break;
             if (!S_ISDIR(st.st_mode)) {
                 /* A file or a link, never a holder: it goes if it is this
                  * user's. */
                 rm_at(dfd, name, root_st.st_dev, 0, &st);
-                if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                if (rm_look(dfd, name, &st) == 0 &&
                     !S_ISDIR(st.st_mode)) {
                     fprintf(stderr, "  FAIL the leftover %s will not go\n", top);
                     ok = false;
@@ -342,7 +351,7 @@ static bool leftover_clear(const char *top, long pid, long n)
         bool mine = dir_lock(fd) && fstat(fd, &st) == 0;
         if (mine) {
             rm_at(dfd, name, root_st.st_dev, 0, &st);
-            if (fstatat(dfd, name, &left, AT_SYMLINK_NOFOLLOW) == 0 &&
+            if (rm_look(dfd, name, &left) == 0 &&
                 same_file(&left, &st))
                 ok = set_aside(dfd, name, top, pid, n);
         }
@@ -537,7 +546,7 @@ int stm_test_sweep_stale(const char *root)
         bool test_named = test_dir_named(name);
         if (!test_named && !swept_when_old(name)) continue;
         struct stat st;
-        if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (rm_look(dfd, name, &st) != 0) continue;
         if (st.st_uid != geteuid()) continue;
         if (test_named && S_ISDIR(st.st_mode)) {
             /* Gone with its process however it ended: the lock goes with
@@ -564,7 +573,7 @@ int stm_test_sweep_stale(const char *root)
             if (now - st.st_mtime < STALE_SECS) continue;
             rm_at(dfd, name, root_st.st_dev, 0, &st);
         }
-        if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 &&
+        if (rm_look(dfd, name, &st) != 0 &&
             errno == ENOENT) {
             removed++;
         } else if (g_sweep_stuck++ == 0) {
