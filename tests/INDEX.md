@@ -52,15 +52,19 @@ remove is named at the run's start ("will not go"): remove it by hand.
 Limits: one pid namespace per `/tmp` (two containers sharing it can be
 given the same name; the lock makes that a failed test, never a removed
 live directory); on a host with several users, another user's leftover
-at a holder's name fails that test. The owner and device checks and the
-defences against an entry swapped mid-walk stand on the code's argument:
-no test constructs them yet (a `geteuid` interposer as
-`tests/plant_at_look.c` uses, or a hook between `fstatat` and `openat`,
-would). So do: a leftover set aside only while it is held (a race inside
-the clearing), the sweep's age judged on the directory it holds open (a
-file system that reuses inode numbers; APFS does not), and a mode changed
-by a following call only inside the walk's own directories (Linux). Tests run in place must not leave threads that use their
-directory.
+at a holder's name fails that test. What no test can make -- another
+user's file, a file on another device, an entry swapped between the
+removal's look and its open -- is shown to the removal through two hooks
+of the runner's own (`stm_test_rm_looked`, `stm_test_rm_opening`). Two
+checks stand behind a later one, so deleting either alone fails no test:
+the sweep's owner check (the removal checks again) and `O_NOFOLLOW` on a
+directory's open (the directory opened must be the one looked at; with
+both gone the link round fails). These stand on the code's argument: a
+leftover set aside only while it is held (a race inside the clearing),
+the sweep's age judged on the directory it holds open (a file system that
+reuses inode numbers; APFS does not), and a mode changed by a following
+call only inside the walk's own directories (Linux). Tests run in place
+must not leave threads that use their directory.
 
 The `check_test_tmp` ctest (`tools/check-test-tmp.py`) fails on a string
 literal in `tests/` that starts with `/tmp`; and, in a test script
@@ -83,7 +87,9 @@ target kept; a leftover that will not open fails the test and stays; a
 run's start sweep; the runner removes only the holder its test made, in
 either mode; a holder replaced before its lock made again, after a
 leftover was cleared too; an outer test's paths hold across a nested
-run), and `test_tharness_own_dir`.
+run; another user's file and one on another device stay; a directory or
+a link put at a stale directory's name between the look and the open
+stays, with what it holds), and `test_tharness_own_dir`.
 
 ## fs-layer suites
 
