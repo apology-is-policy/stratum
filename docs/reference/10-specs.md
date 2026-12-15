@@ -270,12 +270,22 @@ the attempts, or the first commit after an open (which serializes the
 dataset index again), makes it differ (`quorum_retry.cfg`, and with a
 fault `quorum_faults_retry.cfg`); each is checked up to one retry
 (`MaxRetries=1`). The reservation the retry writes is the first
-attempt's, byte for byte, as `WriteReservation` writes `pub_content`; the
+attempt's, byte for byte, as `WriteReservation` writes `ResTwin(pub_content)`; the
 code rebuilt it before review round 2 F1, and still does after a device
 is added between the attempts (OPEN-BUGS (ak)), which the model, having
 no roster, does not have.
 `quorum_buggy.cfg` is the same retry acknowledged on a quorum at the
 gen, whatever it holds (`StrictFinal=FALSE`).
+A reservation is confirmed the same way (`StrictReservation=TRUE`: on a
+quorum holding its bytes, as `write_ub_to_all_devices` and
+`sync_write_change` count one write's confirmations). Confirmed instead on
+a quorum at its gen, whatever each holds there
+(`quorum_resloose_buggy.cfg`, `quorum_pick_faults`'s bounds), the
+step-down mounts a freed tree (`MountIntact`, depth 37): a reservation two
+devices of four hold, counted with a third device's older claim at that
+gen, lets its final reach those two; after a crash the open may not read
+their slots of the reservation's gen (their newest is above it) and takes
+the older claim, possible there, whose tree an acknowledged final freed.
 `quorum_mount_buggy.cfg` (`MountCountsUnknown=FALSE`, the open
 before vote 153) fails `MountKeepsPublished`: a final two devices of three
 acknowledged, one faulted at the next mount, which takes the gen before
