@@ -56,23 +56,39 @@ at a holder's name fails that test. What no test can make -- another
 user's file, a file on another device, an entry replaced between two
 looks, or between the walk's look and its open -- is shown to the
 removal through two hooks of the runner's own (`stm_test_rm_looked`, at
-every look a removal takes; `stm_test_rm_opening`). Each check is a
-mutant that fails a test: the owner checks (the sweep's and the walk's),
-the device checks (against the root's device, at the top and below),
-`O_NOFOLLOW` and `O_DIRECTORY` on a directory's open (a link to a
-directory, a FIFO), the opened directory's inode against the look's, the
-identity each removal is handed (the sweep's, the clearing's), and an
-entry gone before the sweep's open. `O_NOFOLLOW` in the walk stands
-behind the inode check on macOS (deleting it alone fails only the
-clearing's leg there); on Linux, where a link's mode cannot be changed,
-it also keeps the following mode change off a link swapped in mid-walk.
-These stand on the code's argument: a leftover set aside only while it
-is held (a race inside the clearing), the sweep's age judged on the
-directory it holds open (a file system that reuses inode numbers; APFS
-does not), the opened directory's device against the look's (a swap
-across devices keeping the inode number), and a mode changed by a
-following call only inside the walk's own directories (Linux). Tests run
-in place must not leave threads that use their directory.
+every look a removal takes; `stm_test_rm_opening`). Each of these checks
+has a mutant that fails the named test:
+- the walk's owner and device checks, the sweep's owner check, and the
+  root's device passed by the walk and by the sweep: another user's file
+  and files on another device, at the top and below
+  (`tharness_a_sweep_removes_only_this_users_files_on_its_device`);
+- `O_DIRECTORY` on a directory's open: a FIFO at a test's name or
+  swapped in mid-walk; `O_NOFOLLOW`: a link to a directory at a test's
+  name (`tharness_a_file_or_link_at_the_name_goes`), and on Linux a link
+  swapped in mid-walk to a directory that denies everyone
+  (`tharness_a_link_swapped_in_mid_walk_changes_no_mode`; on macOS the
+  link's own mode changes instead, so that test cannot tell);
+- the opened directory's inode against the walk's look
+  (`tharness_a_sweep_walks_only_the_directory_it_looked_at`);
+- what the sweep hands the removal, inode and device, and the test
+  directory it holds open; the sweep's opened directory against its look,
+  and its age judged on the one it opened; an entry gone before the
+  sweep's open, not counted (`tharness_a_sweep_removes_only_what_it_judged`);
+- what a leftover's clearing hands the removal, and the root's device it
+  passes (`tharness_a_leftover_replaced_before_its_removal_stays`);
+- a file at a test directory's name ages as any entry
+  (`tharness_the_start_sweep_removes_only_stale_entries`).
+Three mutants fail no test and guard no removal: the clearing's two
+"not a directory" tests on a leftover that will not open (they choose
+the failure's message) and `O_CLOEXEC`. These stand on the code's
+argument: a leftover set aside only while it
+is held (a race inside the clearing), the opened directory's device
+against the look's (a swap across devices keeping the inode number), the
+root's device the clearing and the sweep pass for a directory they hold
+open (the same as its own without a mount), and a mode changed by a
+following call only inside the walk's own directories (Linux, an older
+glibc). Tests run in place must not leave threads that use their
+directory.
 
 The `check_test_tmp` ctest (`tools/check-test-tmp.py`) fails on a string
 literal in `tests/` that starts with `/tmp`; and, in a test script
@@ -99,7 +115,8 @@ run; another user's file and one on another device stay, at the top
 and below; a directory, a link or a FIFO put at a stale directory's name
 between the look and the open stays, with what it holds; a link swapped
 in mid-walk changes no mode; what replaced a judged entry or a leftover
-before the removal's own look stays; a file, a link to a file or to a
+before the removal's own look stays, and so does one the sweep's look
+saw otherwise than what it opened; a file, a link to a file or to a
 directory, or a FIFO at a test's name goes), and `test_tharness_own_dir`.
 
 ## fs-layer suites

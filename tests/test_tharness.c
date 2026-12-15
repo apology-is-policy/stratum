@@ -337,8 +337,9 @@ static void deep_path(char *out, size_t cap, const char *base, int levels)
 
 /* The start sweep, on a root of the test's own. Removed: an unlocked test
  * directory a minute and more old (one a crash left 0444 and 0000 inside),
- * one with a "_<n>" name, a 7 h old stm_* file, a 7 h old stm-* directory
- * with a file and a link in it, a 7 h old stm_* link and stm_aside_
+ * one with a "_<n>" name, a 7 h old file at a test directory's name (a
+ * file is never a holder: it ages as any stm_* entry), a 7 h old stm_*
+ * file, a 7 h old stm-* directory with a file and a link in it, a 7 h old stm_* link and stm_aside_
  * directory, a holder a crash left 0000, and a 7 h old temporary
  * directory and file of names mkdtemp and Python's tempfile make, each
  * named as the tests name theirs. Kept, each one variable from one removed: a
@@ -361,6 +362,7 @@ STM_TEST(tharness_the_start_sweep_removes_only_stale_entries) {
     char unreadable[512], old_aside[512], deep[1024];
     char old_tmpl[512], long_tmpl[512], odd_tmpl[512];
     char old_py[512], no_suffix[512], word_mk[512], word_py[512], old_mgr[512];
+    char named_file[512];
     snprintf(unlocked, sizeof unlocked, "%s/stm_t2147483646", root);
     snprintf(unlocked_n, sizeof unlocked_n, "%s/stm_t2147483646_3", root);
     snprintf(locked, sizeof locked, "%s/stm_t%ld_7", root, (long)getpid());
@@ -384,6 +386,7 @@ STM_TEST(tharness_the_start_sweep_removes_only_stale_entries) {
     snprintf(odd_tmpl, sizeof odd_tmpl, "%s/ksr-Ab.2Cd", root);
     snprintf(old_py, sizeof old_py, "%s/sample.ab_12cd3.txt", root);
     snprintf(old_mgr, sizeof old_mgr, "%s/stratum-mgr-test-Ab1cDe", root);
+    snprintf(named_file, sizeof named_file, "%s/stm_t2147483640", root);
     snprintf(no_suffix, sizeof no_suffix, "%s/sample.ab_12cd3", root);
     snprintf(word_mk, sizeof word_mk, "%s/ksr-backup", root);
     snprintf(word_py, sizeof word_py, "%s/stm-stop.original", root);
@@ -433,6 +436,8 @@ STM_TEST(tharness_the_start_sweep_removes_only_stale_entries) {
     STM_ASSERT_TRUE(make_old(old_py));
     STM_ASSERT_TRUE(dir_with_file(old_mgr));
     STM_ASSERT_TRUE(make_old(old_mgr));
+    STM_ASSERT_TRUE(put_file(named_file));
+    STM_ASSERT_TRUE(make_old(named_file));
     STM_ASSERT_TRUE(put_file(no_suffix));
     STM_ASSERT_TRUE(make_old(no_suffix));
     STM_ASSERT_TRUE(dir_with_file(word_mk));
@@ -447,7 +452,7 @@ STM_TEST(tharness_the_start_sweep_removes_only_stale_entries) {
     }
     STM_ASSERT_TRUE(make_old(deep_top));
 
-    STM_ASSERT_EQ(stm_test_sweep_stale(root), 10);
+    STM_ASSERT_EQ(stm_test_sweep_stale(root), 11);
     STM_ASSERT_EQ(stm_test_sweep_stuck(), 1);
     for (int i = DEEP_LEVELS; i >= 0; i--) {
         deep_path(deep, sizeof deep, deep_top, i);
@@ -464,6 +469,7 @@ STM_TEST(tharness_the_start_sweep_removes_only_stale_entries) {
     STM_ASSERT(gone(old_tmpl));
     STM_ASSERT(gone(old_py));
     STM_ASSERT(gone(old_mgr));
+    STM_ASSERT(gone(named_file));
     STM_ASSERT_FALSE(gone(locked));
     STM_ASSERT_FALSE(gone(fresh_dir));
     STM_ASSERT_FALSE(gone(fresh_file));
@@ -539,27 +545,29 @@ static const char *g_swap_name;
 static const char *g_swap_path;
 static const char *g_swap_link;
 static enum swap_kind g_swap_kind;
+static bool g_swap_tried;
 static int g_swaps;
 
-/* Between a removal's look at g_swap_name and its open: the directory is
- * moved to "away", and at its name (g_swap_path) is made a directory of
- * this user's holding planted.bin, a link to g_swap_link, or a FIFO. */
+/* Between a removal's look at g_swap_name and its open, once: the
+ * directory is moved to "away", and at its name (g_swap_path) is made a
+ * directory of this user's holding planted.bin, a link to g_swap_link, or
+ * a FIFO. g_swaps counts the swaps made whole. */
 static void swaps_before_open(int dfd, const char *name)
 {
-    if (strcmp(name, g_swap_name) != 0 || g_swaps++ != 0) return;
+    if (strcmp(name, g_swap_name) != 0 || g_swap_tried) return;
+    g_swap_tried = true;
     if (renameat(dfd, name, dfd, "away") != 0) return;
+    bool made;
     if (g_swap_kind == SWAP_LINK) {
-        (void)symlinkat(g_swap_link, dfd, name);
-        return;
+        made = symlinkat(g_swap_link, dfd, name) == 0;
+    } else if (g_swap_kind == SWAP_FIFO) {
+        made = mkfifo(g_swap_path, 0600) == 0;
+    } else {
+        char planted[600];
+        snprintf(planted, sizeof planted, "%s/planted.bin", g_swap_path);
+        made = mkdirat(dfd, name, 0700) == 0 && put_file(planted);
     }
-    if (g_swap_kind == SWAP_FIFO) {
-        (void)mkfifo(g_swap_path, 0600);
-        return;
-    }
-    if (mkdirat(dfd, name, 0700) != 0) return;
-    char planted[600];
-    snprintf(planted, sizeof planted, "%s/planted.bin", g_swap_path);
-    (void)put_file(planted);
+    if (made) g_swaps++;
 }
 
 /* A stale directory the sweep removes (round 0) stays, and so does what
@@ -584,6 +592,7 @@ STM_TEST(tharness_a_sweep_walks_only_the_directory_it_looked_at) {
         STM_ASSERT_TRUE(dir_with_file(top));
         STM_ASSERT_TRUE(make_old(top));
         g_swaps = 0;
+        g_swap_tried = false;
         g_swap_name = "stm_v2_sweep_swapped";
         g_swap_path = top;
         g_swap_link = outside;
@@ -619,18 +628,23 @@ STM_TEST(tharness_a_sweep_walks_only_the_directory_it_looked_at) {
     STM_ASSERT_FALSE(gone(kept));
 }
 
-/* Where the system cannot change a link's own mode (Linux), a call that
- * follows the link is made only in a directory the walk has made 0700,
- * where no one else can have put one. A stale directory's subdirectory
- * swapped, between the look and the open, for a link to a directory of
- * this user's that denies everyone leaves that directory's mode alone. */
+/* A stale directory's subdirectory swapped, between the walk's look and
+ * its open, for a link to a directory of this user's that denies everyone
+ * leaves that directory's mode alone: the open does not follow the link,
+ * so the removal never asks to change a mode. Without O_NOFOLLOW the
+ * open would follow it and fail on its mode, and where the system cannot
+ * change a link's own mode (Linux) the removal's fallback, which follows,
+ * would open the directory up; on macOS the link's own mode changes
+ * instead, so there this test cannot tell the two apart. */
 STM_TEST(tharness_a_link_swapped_in_mid_walk_changes_no_mode) {
     char root[512], top[600], sub[700], shut[512], shut_file[600];
+    char moved[700];
     snprintf(root, sizeof root, "%s/r", stm_test_dir());
     snprintf(top, sizeof top, "%s/stm_v2_sweep_deeper", root);
     snprintf(sub, sizeof sub, "%s/sub", top);
     snprintf(shut, sizeof shut, "%s/shut", stm_test_dir());
     snprintf(shut_file, sizeof shut_file, "%s/f.bin", shut);
+    snprintf(moved, sizeof moved, "%s/away/f.bin", top);
     STM_ASSERT_EQ(mkdir(root, 0700), 0);
     STM_ASSERT_EQ(mkdir(top, 0700), 0);
     STM_ASSERT_TRUE(dir_with_file(sub));
@@ -638,6 +652,7 @@ STM_TEST(tharness_a_link_swapped_in_mid_walk_changes_no_mode) {
     STM_ASSERT_TRUE(dir_with_file(shut));
     STM_ASSERT_EQ(chmod(shut, 0), 0);
     g_swaps = 0;
+    g_swap_tried = false;
     g_swap_name = "sub";
     g_swap_path = sub;
     g_swap_link = shut;
@@ -652,39 +667,77 @@ STM_TEST(tharness_a_link_swapped_in_mid_walk_changes_no_mode) {
     stm_test_info("removed %d, swaps %d, mode %o", removed, g_swaps,
                   (unsigned)(st.st_mode & 07777));
     STM_ASSERT_EQ(g_swaps, 1);
+    STM_ASSERT_FALSE(gone(moved));
     STM_ASSERT_EQ(looked, 0);
     STM_ASSERT_EQ(st.st_mode & 07777, 0);
     STM_ASSERT_FALSE(gone(shut_file));
 }
 
-enum { ACT_REPLACE, ACT_REMOVE };
+enum act { ACT_REPLACE, ACT_REMOVE, ACT_INO, ACT_DEV, ACT_AGE };
 
 static const char *g_act_name;
-static int g_act;
+static enum act g_act;
 static int g_act_at;
 static int g_act_looks;
 static bool g_act_done;
 static bool g_act_lock;
+static bool g_act_held_first;
+static const char *g_act_away;
 static int g_act_lock_fd = -1;
 
-/* At the g_act_at-th look a removal takes at g_act_name: what is there is
- * moved to "away-<name>" and a file, or a directory holding planted.bin
- * (held locked with g_act_lock, as its maker would), is made at the name,
- * which the look then finds -- or what is there (a directory holding
- * f.bin) is removed. */
+/* Whether another open of the directory `name` in `dfd` holds its lock. */
+static bool held_at(int dfd, const char *name)
+{
+    int fd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool held = flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+    (void)close(fd);
+    return held;
+}
+
+/* At the g_act_at-th look a removal takes at g_act_name (at every look if
+ * g_act_at is 0), one change, which the look then finds:
+ *   ACT_INO, ACT_DEV, ACT_AGE: the look says another inode, another
+ *     device, or an hour old; nothing on disk changes;
+ *   ACT_REMOVE: what is there (a directory holding f.bin) goes;
+ *   ACT_REPLACE: what is there moves to "away-<name>" (in g_act_away, or
+ *     beside it) and a file, or a directory holding planted.bin, is made
+ *     at the name: held locked with g_act_lock, as its maker would, and
+ *     only once the runner holds the old one's lock with g_act_held_first. */
 static void acts_at_a_look(int dfd, const char *name, struct stat *st)
 {
-    if (strcmp(name, g_act_name) != 0 || ++g_act_looks != g_act_at) return;
-    bool dir = S_ISDIR(st->st_mode);
-    char path[600];
-    if (g_act == ACT_REMOVE) {
+    if (strcmp(name, g_act_name) != 0) return;
+    g_act_looks++;
+    if (g_act_at != 0 && g_act_looks != g_act_at) return;
+    char away[600], path[600];
+    switch (g_act) {
+    case ACT_INO:
+        st->st_ino += 1;
+        g_act_done = true;
+        return;
+    case ACT_DEV:
+        st->st_dev += 1;
+        g_act_done = true;
+        return;
+    case ACT_AGE:
+        st->st_mtime = time(NULL) - 3600;
+        g_act_done = true;
+        return;
+    case ACT_REMOVE:
         snprintf(path, sizeof path, "%s/f.bin", name);
         g_act_done = unlinkat(dfd, path, 0) == 0 &&
                      unlinkat(dfd, name, AT_REMOVEDIR) == 0;
         return;
+    case ACT_REPLACE:
+        break;
     }
-    snprintf(path, sizeof path, "away-%s", name);
-    if (renameat(dfd, name, dfd, path) != 0) return;
+    if (g_act_held_first && !held_at(dfd, name)) return;
+    bool dir = S_ISDIR(st->st_mode);
+    if (g_act_away)
+        snprintf(away, sizeof away, "%s/away-%s", g_act_away, name);
+    else
+        snprintf(away, sizeof away, "away-%s", name);
+    if (renameat(dfd, name, g_act_away ? AT_FDCWD : dfd, away) != 0) return;
     if (dir) {
         if (mkdirat(dfd, name, 0700) != 0) return;
         snprintf(path, sizeof path, "%s/planted.bin", name);
@@ -708,13 +761,31 @@ static void acts_at_a_look(int dfd, const char *name, struct stat *st)
 }
 
 /* A stale file and an unlocked test directory a minute old, which the
- * sweep removes (round 0), stay as what is at their names when it is
- * replaced after the sweep judged it and before the removal's own look:
- * the file (round 1), the test directory, after the sweep locked it
- * (round 2). A test directory gone between the sweep's look and its open
- * (round 3) is not counted as removed. */
+ * sweep removes (round 0), stay, as what is at their names, when the
+ * file is replaced after the sweep judged it and before the removal's own
+ * look (round 1), as is the test directory after the sweep locked it
+ * (round 2); a test directory gone between the sweep's look and its open
+ * (round 3) is not counted as removed. What the removal is handed is what
+ * the sweep judged, device and all: a file the sweep's look saw on
+ * another device stays (round 4). The sweep removes a test directory only
+ * if the one it opened is the one it looked at (round 5), judged by the
+ * age of the one it opened: a fresh one its look saw as an hour old stays
+ * (round 6). */
 STM_TEST(tharness_a_sweep_removes_only_what_it_judged) {
-    for (int round = 0; round < 4; round++) {
+    static const struct {
+        const char *name;
+        enum act act;
+        int at;
+    } rounds[] = {
+        { NULL, ACT_REPLACE, 0 },
+        { "stm_v2_sweep_judged.bin", ACT_REPLACE, 2 },
+        { "stm_t2147483646", ACT_REPLACE, 2 },
+        { "stm_t2147483646", ACT_REMOVE, 1 },
+        { "stm_v2_sweep_judged.bin", ACT_DEV, 1 },
+        { "stm_t2147483646", ACT_INO, 1 },
+        { "stm_t2147483646", ACT_AGE, 1 },
+    };
+    for (int round = 0; round < 7; round++) {
         char root[512], file[600], holder[600], planted[700];
         snprintf(root, sizeof root, "%s/r%d", stm_test_dir(), round);
         snprintf(file, sizeof file, "%s/stm_v2_sweep_judged.bin", root);
@@ -724,23 +795,28 @@ STM_TEST(tharness_a_sweep_removes_only_what_it_judged) {
         STM_ASSERT_TRUE(put_file(file));
         STM_ASSERT_TRUE(make_old(file));
         STM_ASSERT_TRUE(dir_with_file(holder));
-        STM_ASSERT_TRUE(make_aged(holder, 120));
-        g_act_name = round == 1 ? "stm_v2_sweep_judged.bin" : "stm_t2147483646";
-        g_act = round == 3 ? ACT_REMOVE : ACT_REPLACE;
-        g_act_at = round == 3 ? 1 : 2;
+        if (round != 6) STM_ASSERT_TRUE(make_aged(holder, 120));
+        g_act_name = rounds[round].name;
+        g_act = rounds[round].act;
+        g_act_at = rounds[round].at;
         g_act_looks = 0;
         g_act_done = false;
         g_act_lock = false;
-        stm_test_rm_looked = round > 0 ? acts_at_a_look : NULL;
+        g_act_held_first = false;
+        g_act_away = NULL;
+        stm_test_rm_looked = g_act_name ? acts_at_a_look : NULL;
         int removed = stm_test_sweep_stale(root);
         int stuck = stm_test_sweep_stuck();
         stm_test_rm_looked = NULL;
         stm_test_info("round %d: removed %d, stuck %d, acted %d", round,
                       removed, stuck, g_act_done);
+        bool file_stays = round == 1 || round == 4;
+        bool holder_stays = round == 2 || round == 5 || round == 6;
         STM_ASSERT_EQ(round > 0, g_act_done);
         STM_ASSERT_EQ(removed, round == 0 ? 2 : 1);
-        STM_ASSERT_EQ(stuck, round == 1 || round == 2 ? 1 : 0);
-        STM_ASSERT_EQ(gone(file), round != 1);
+        STM_ASSERT_EQ(stuck, round == 1 || round == 2 || round == 4 ? 1 : 0);
+        STM_ASSERT_EQ(gone(file), !file_stays);
+        STM_ASSERT_EQ(gone(holder), !holder_stays);
         STM_ASSERT_EQ(gone(planted), round != 2);
     }
 }
@@ -1095,36 +1171,38 @@ STM_TEST(tharness_a_file_or_link_at_the_name_goes) {
 static void does_nothing(void) {}
 
 /* A test run in place from a child whose report goes nowhere, with
- * acts_at_a_look set on the name its directory takes, where a file, or a
- * directory holding f.bin, is first: 1 if the test failed, 0 if it ran,
- * else what went wrong in the child; and whether what the hook made at
- * the name (the file, or planted.bin) stayed. */
-static int replaced_leftover(bool dir, bool *stayed)
+ * acts_at_a_look (`act` at look `at`) set on the name its directory
+ * takes, where a file, or a directory holding f.bin, is first; what a
+ * replacement moves away goes into this test's directory. 1 if the test
+ * failed, 0 if it ran, else what went wrong in the child; and whether
+ * what the leftover's removal must leave (the file at the name, or
+ * planted.bin) stayed. */
+static int leftover_leg(bool dir, enum act act, int at, bool *stayed)
 {
-    char flag[300];
+    char flag[300], away_dir[256];
     snprintf(flag, sizeof flag, "%s/stayed", stm_test_dir());
     snprintf(g_note, sizeof g_note, "%s/note", stm_test_dir());
+    snprintf(away_dir, sizeof away_dir, "%s", stm_test_dir());
     (void)unlink(flag);
     fflush(stderr);
     pid_t pid = fork();
     if (pid == 0) {
         if (!freopen("/dev/null", "w", stderr)) _exit(2);
-        char next[256], away[300], kept[300];
+        char next[256], kept[300];
         if (!next_in_place_dir(next, sizeof next)) _exit(3);
         if (dir ? !dir_with_file(next) : !put_file(next)) _exit(4);
-        const char *base = strrchr(next, '/') + 1;
-        snprintf(away, sizeof away, "%.*saway-%s", (int)(base - next), next,
-                 base);
         if (dir)
             snprintf(kept, sizeof kept, "%s/planted.bin", next);
         else
             snprintf(kept, sizeof kept, "%s", next);
-        g_act_name = base;
-        g_act = ACT_REPLACE;
-        g_act_at = dir ? 1 : 2;
+        g_act_name = strrchr(next, '/') + 1;
+        g_act = act;
+        g_act_at = at;
         g_act_looks = 0;
         g_act_done = false;
         g_act_lock = dir;
+        g_act_held_first = dir;
+        g_act_away = away_dir;
         g_act_lock_fd = -1;
         stm_test_rm_looked = acts_at_a_look;
         int failed = stm_test_run_one(&(stm_test_entry){
@@ -1134,11 +1212,6 @@ static int replaced_leftover(bool dir, bool *stayed)
         if (g_act_lock_fd >= 0) (void)close(g_act_lock_fd);
         (void)unlink(kept);
         if (dir) (void)rmdir(next);
-        char f[320];
-        snprintf(f, sizeof f, "%s/f.bin", away);
-        (void)unlink(f);
-        (void)rmdir(away);
-        (void)unlink(away);
         _exit(!g_act_done ? 5 : failed ? 1 : 0);
     }
     int st = 0;
@@ -1147,15 +1220,27 @@ static int replaced_leftover(bool dir, bool *stayed)
     return WEXITSTATUS(st);
 }
 
-/* A leftover at a test directory's name -- a file, or a directory the
- * runner has locked -- replaced before the removal's own look: what
- * replaced it stays, and the test fails (the file will not go; the
- * directory is in use by whoever holds it). */
+/* A leftover at a test directory's name replaced before the removal's
+ * own look -- a file (leg 0), or a directory, once the runner holds its
+ * lock (leg 1) -- stays as what replaced it, and the test fails (the file
+ * will not go; the directory is in use by whoever holds it). A file the
+ * looks see on another device (leg 2) stays: the removal is handed the
+ * root's device, not the file's. */
 STM_TEST(tharness_a_leftover_replaced_before_its_removal_stays) {
-    for (int dir = 0; dir < 2; dir++) {
+    static const struct {
+        bool dir;
+        enum act act;
+        int at;
+    } legs[] = {
+        { false, ACT_REPLACE, 2 },
+        { true, ACT_REPLACE, 1 },
+        { false, ACT_DEV, 0 },
+    };
+    for (int leg = 0; leg < 3; leg++) {
         bool stayed = false;
-        int verdict = replaced_leftover(dir != 0, &stayed);
-        stm_test_info("dir %d: verdict %d, stayed %d", dir, verdict, stayed);
+        int verdict = leftover_leg(legs[leg].dir, legs[leg].act, legs[leg].at,
+                                   &stayed);
+        stm_test_info("leg %d: verdict %d, stayed %d", leg, verdict, stayed);
         STM_ASSERT_EQ(verdict, 1);
         STM_ASSERT_TRUE(stayed);
     }
