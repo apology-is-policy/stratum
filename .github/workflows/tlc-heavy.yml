@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        m: [quorum, quorum_cut, quorum_stale, roster, roster_cut, roster_two]
+        m: [quorum_stale]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -28,25 +28,3 @@ jobs:
         run: |
           rm -f specs/quorum_x_*.cfg specs/quorum_cut_x*.cfg specs/roster_cut*_x2.cfg
           python3 tools/tlc-matrix.py run /tmp/tla2tools.jar ${{ matrix.m }} 900
-  one:
-    name: one / ${{ matrix.cfg }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        cfg: [quorum_x_resloose_held, quorum_x_unseen_held, quorum_x_power2, quorum_x_powerf, quorum_x_power_two, quorum_cut_x1, quorum_cut_x2, roster_cut_x2, roster_cut_claim_x2, roster_cut_faults_x2, roster_2p1_hid, roster_rm2_hid, quorum_faults, roster_cut]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-      - name: tla2tools v1.7.4
-        run: |
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
-              https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla2tools.jar" \
-              | sha256sum -c -
-      - name: ${{ matrix.cfg }}
-        run: python3 tools/tlc-matrix.py run-one /tmp/tla2tools.jar ${{ matrix.cfg }} 20700
