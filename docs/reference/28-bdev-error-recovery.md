@@ -230,6 +230,14 @@ r154_failed_commit_wedges_fs` pins it. There is **no in-process
 clear_wedged/resume**; recovery is by **remount** (the UB-ring rollback picks
 the last-good gen; `crash_inject_during_commit_recovers_clean`).
 
+A flush that failed is not made good by the next one, on any backend: the
+system tells of a lost write once. So the block layer fails every later data
+barrier of that device (`stm_bdev_barrier_defer_end`, ref 02), and a library
+caller that commits again on the same handle, with no `stm_fs` to wedge, is
+refused `STM_EIO` each time. On a mirrored pool the caller takes the device out
+(`stm_pool_fail_device`) and commits without it; it comes back stale
+(`stm_pool_rejoin_device`).
+
 For the single-device boot pool, Layer 1 makes a transient hiccup on a read
 or write unreachable here (a re-init, or a re-submit, heals it before the
 commit sees it). A flush that fails, a read or write the device fails three

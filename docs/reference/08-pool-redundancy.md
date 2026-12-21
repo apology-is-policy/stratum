@@ -141,7 +141,9 @@ stm_status stm_pool_rejoin_device_locked    (...);
 **`fail_device`** / **`rejoin_device`** (P5-4d-α, ARCH §4.7.4):
 - `fail`: ONLINE → FAULTED. bdev pointer **preserved** (unlike
   remove's NULL-clear) — a subsequent rejoin can reuse it.
-- `rejoin`: FAULTED → ONLINE.
+- `rejoin`: FAULTED → ONLINE. A flush of the device that failed no longer fails
+  the commits (`stm_bdev_flush_loss_known`, ref 02): what it lost is stale
+  content, as the writes it missed while FAULTED are.
 - Dev 0 guard (R17 P1-1): refuses `device_id == 0`.
 - RO refuses.
 - A FAULTED slot's device may be gone: `stm_pool_open` admits the slot
