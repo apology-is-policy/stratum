@@ -11,13 +11,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cfg: [ubcopies_absent,ubcopies_cache_buggy,ubcopies_claim_whole_buggy,ubcopies_cuts,ubcopies_fault,ubcopies_five,ubcopies_holders_buggy,ubcopies_keep_buggy,ubcopies_lap_absent,ubcopies_lap_fault,ubcopies_lap,ubcopies_one_bad,ubcopies_res_whole_buggy,ubcopies_retry,ubcopies_same_half_buggy,ubcopies_two_retry,ubcopies_two_rewrite,ubcopies_two,ubcopies]
+        cfg: [ubcopies, ubcopies_absent, ubcopies_cache_buggy, ubcopies_claim_whole_buggy, ubcopies_cuts, ubcopies_fails_twice, ubcopies_fault, ubcopies_five, ubcopies_holders_buggy, ubcopies_keep_buggy, ubcopies_lap, ubcopies_lap_absent, ubcopies_lap_fault, ubcopies_lap_retry, ubcopies_one_bad, ubcopies_order_back, ubcopies_order_buggy, ubcopies_res_whole_buggy, ubcopies_retry, ubcopies_rivals_buggy, ubcopies_same_half_buggy, ubcopies_two, ubcopies_two_lap_retry, ubcopies_two_retry, ubcopies_two_rewrite]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '21' }
       - run: |
-          curl -fsSL --retry 5 -o /tmp/t.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          curl -fsSL --retry 5 -o /tmp/t.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
           cd specs; a=$(date +%s); set +e
           java -XX:+UseParallelGC -Xmx12g -cp /tmp/t.jar tlc2.TLC -workers 4 -config ${{ matrix.cfg }}.cfg ubcopies.tla > /tmp/o 2>&1; r=$?
           echo "TLC ${{ matrix.cfg }} rc=$r $(( $(date +%s) - a )) s; $(grep -E 'is violated|No error has' /tmp/o | head -1); $(grep 'distinct states found' /tmp/o | tail -1)"
