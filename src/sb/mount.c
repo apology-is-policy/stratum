@@ -162,7 +162,8 @@ stm_status stm_sb_ub_choose_half(stm_bdev *d, uint32_t slot_idx,
         const bool read = stm_bdev_read(d, off, have, sizeof have) == STM_OK;
         if (read && memcmp(have, buf, sizeof have) == 0)
             rank[li] = HOLDS;
-        else if (read && stm_ub_decode(have, sizeof have, &was) == STM_OK)
+        else if (read && stm_ub_decode(have, sizeof have, &was) == STM_OK &&
+                 stm_sb_ring_slot_for_gen(stm_load_le64(was.ub_gen)) == slot_idx)
             rank[li] = LACKS;        /* a slot the ring came round to: one read */
         else
             rank[li] = sb_copy_settles(d, li, slot_idx) ? LACKS : UNSETTLED;

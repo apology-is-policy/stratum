@@ -1673,8 +1673,8 @@ STM_TEST(sb_a_level_cut_in_either_round_leaves_a_slot_that_reads) {
 
 /* Any write or flush of it failing fails it, and one of the first round's
  * leaves the copies of the second unwritten: they may be the only ones on the
- * medium. Copy 0 lacks the bytes, so the ops are the writes of copies 0 and 1,
- * a flush, the writes of 2 and 3, a flush. */
+ * medium. Copy 0 alone lacks the bytes, so the ops are its write, a flush, the
+ * writes of the other three, a flush. */
 STM_TEST(sb_ub_level_copies_stops_at_a_failed_round) {
     for (int64_t bad = 1; bad <= 7; bad++) {
         stm_bdev *d = open_test_device("f1clvf", 16 * 1024 * 1024);
@@ -1695,7 +1695,7 @@ STM_TEST(sb_ub_level_copies_stops_at_a_failed_round) {
         stm_bdev_inject_fail_after(d, 0);
         stm_bdev_set_io_observer_for_test(d, NULL);
         STM_ASSERT_EQ((int)s, bad <= 6 ? (int)STM_EIO : (int)STM_OK);
-        STM_ASSERT_EQ(o.n, bad <= 3 ? 2 : 4);
+        STM_ASSERT_EQ(o.n, bad <= 2 ? 1 : 4);
         for (uint32_t li = 1; li < STM_UB_COPIES; li++) {
             stm_uberblock back;
             STM_ASSERT_OK(stm_sb_label_read(d, li, 42u, &back));
@@ -1710,42 +1710,46 @@ STM_TEST(sb_ub_level_copies_stops_at_a_failed_round) {
  * (a set of 0), it takes those that lack the bytes, a torn one before one that
  * settles; handed the set, it writes that one again, though its copies hold
  * the bytes by then; `other` writes the copies the set leaves. */
-/* Every state of a slot's four copies: torn, blank, of an older gen, holding.
+/* Every state of a slot's four copies: torn, of a gen that belongs in another
+ * slot (no better: neither settles), blank, a lap older, holding.
  * What is written first is two at most, torn copies before those that lack
  * the bytes, and holders only when all four are. With it torn by a power loss
  * the slot answers, or `hides` said it might not. A set handed in is kept. */
 STM_TEST(sb_ub_choose_half_says_when_a_slot_may_hide) {
-    enum { TORN, BLANK, OLDER, HOLDS, STATES };
+    enum { TORN, MISPLACED, BLANK, OLDER, HOLDS, STATES };
     static const unsigned order[STM_UB_COPIES] = { 0, 2, 1, 3 };
     stm_bdev *d = open_test_device("f1chs", 16 * 1024 * 1024);
     STM_ASSERT(d != NULL);
     if (!d) return;
     sb_put_gen_m(d, 42, 2);
-    stm_uberblock ub, older;
-    STM_ASSERT_OK(stm_sb_gen_read(d, 42, &ub, NULL));
-    older = ub;
-    older.ub_gen = stm_store_le64(41u);
+    stm_uberblock ub, older, misplaced;
+    STM_ASSERT_OK(stm_sb_gen_read(d, 42, &older, NULL));
+    ub = misplaced = older;
+    ub.ub_gen        = stm_store_le64(42u + STM_UB_SLOTS_PER_LABEL);
+    misplaced.ub_gen = stm_store_le64(41u);
     uint8_t junk[STM_UB_SIZE], zero[STM_UB_SIZE] = {0};
     memset(junk, 0xA7, sizeof junk);
     unsigned hid = 0;
-    for (unsigned at = 0; at < 256u; at++) {
+    for (unsigned at = 0; at < 625u; at++) {
         unsigned st[STM_UB_COPIES], n[STATES] = {0};
-        for (uint32_t li = 0; li < STM_UB_COPIES; li++) n[st[li] = at >> (2u * li) & 3u]++;
+        for (uint32_t li = 0, q = at; li < STM_UB_COPIES; li++, q /= STATES)
+            n[st[li] = q % STATES]++;
         for (int kept = 0; kept < 2; kept++) {
             for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
-                if (st[li] <= BLANK)
+                if (st[li] == TORN || st[li] == BLANK)
                     STM_ASSERT_OK(stm_bdev_write(d, sb_copy_off(d, 42, li),
                                                  st[li] == TORN ? junk : zero,
                                                  sizeof junk));
                 else
-                    STM_ASSERT_OK(stm_sb_label_write(d, li, 42u, st[li] == HOLDS
-                                                                 ? &ub : &older));
+                    STM_ASSERT_OK(stm_sb_label_write(d, li, 42u, st[li] == HOLDS   ? &ub
+                                                         : st[li] == OLDER ? &older
+                                                                           : &misplaced));
             }
             unsigned want = 0, k = 0;
             for (unsigned r = 0; r < 3u && (r < 2u || k == 0); r++)
                 for (unsigned j = 0; j < STM_UB_COPIES && k < 2u; j++) {
                     const unsigned s = st[order[j]];
-                    if ((s == TORN ? 0u : s == HOLDS ? 2u : 1u) != r) continue;
+                    if ((s < BLANK ? 0u : s == HOLDS ? 2u : 1u) != r) continue;
                     want |= 1u << order[j];
                     k++;
                 }
@@ -1761,17 +1765,18 @@ STM_TEST(sb_ub_choose_half_says_when_a_slot_may_hide) {
                     STM_ASSERT_OK(stm_bdev_write(d, sb_copy_off(d, 42, li), junk,
                                                  sizeof junk));
             stm_uberblock got;
-            const stm_status s = stm_sb_gen_read(d, 42, &got, NULL);
+            const stm_status s = stm_sb_gen_read(d, 42u + STM_UB_SLOTS_PER_LABEL, &got,
+                                                 NULL);
             bool holder = false;
             for (uint32_t li = 0; li < STM_UB_COPIES; li++)
                 holder |= !(want >> li & 1u) && st[li] == HOLDS;
             if (!hides) STM_ASSERT(s != STM_EIO);
             else        STM_ASSERT_EQ(s == STM_EIO, !holder);
-            if (!kept) STM_ASSERT_EQ(hides, n[TORN] > 2u);
+            if (!kept) STM_ASSERT_EQ(hides, n[TORN] + n[MISPLACED] > 2u);
             hid += hides;
         }
     }
-    stm_test_info("%u of 512 may hide", hid);
+    stm_test_info("%u of 1250 may hide", hid);
     uint8_t half = 0;
     STM_ASSERT_ERR(stm_sb_ub_choose_half(d, 42u, &ub, NULL, NULL), STM_EINVAL);
     STM_ASSERT_ERR(stm_sb_ub_choose_half(d, 42u, NULL, &half, NULL), STM_EINVAL);
@@ -1788,9 +1793,9 @@ STM_TEST(sb_ub_write_half_keeps_to_its_half) {
         if (!d) return;
         sb_put_gen_m(d, 42, 2);
         stm_uberblock ub, older;
-        STM_ASSERT_OK(stm_sb_gen_read(d, 42, &ub, NULL));
-        older = ub;
-        older.ub_gen = stm_store_le64(41u);
+        STM_ASSERT_OK(stm_sb_gen_read(d, 42, &older, NULL));
+        ub = older;
+        ub.ub_gen = stm_store_le64(42u + STM_UB_SLOTS_PER_LABEL);
         uint8_t junk[STM_UB_SIZE];
         memset(junk, 0xA7, sizeof junk);
         for (uint32_t li = 0; li < STM_UB_COPIES; li++)

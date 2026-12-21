@@ -2211,8 +2211,8 @@ STM_TEST(sync_multi_a_flush_that_failed_before_a_commit_fails_it) {
     }
     stm_test_info("a commit with one write or flush lost: %u taken, %u refused",
                   taken, refused);
-    /* The final's four copies, the reservation's other two, their flush. */
-    STM_ASSERT_EQ(taken, 7u);
+    /* The reservation's four copies, the final's four, the flush of those. */
+    STM_ASSERT_EQ(taken, 9u);
     STM_ASSERT(refused > 0);
     teardown_mirror_pool(bds, as, pool, s);
 }

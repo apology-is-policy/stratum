@@ -344,7 +344,9 @@ would overwrite it for good. So the scan settles each copy of such a slot
 ring came round) or read back blank: a generation this device confirmed
 is in `STM_UB_COPIES_REQUIRED` copies, all four, so one copy without it
 proves the device never confirmed it (on a multi-device pool the others
-may have, by quorum: this device then votes behind). While the slot is not settled and a copy stays
+may have, by quorum: this device then votes behind). Not so a reservation
+whose final did not follow: a barrier confirms two copies of it, and nothing
+is acknowledged by a reservation alone. While the slot is not settled and a copy stays
 unreadable, the scan refuses (STM_EIO). It settles every copy even once one
 settles the slot, since another may hold a newer build's uberblock or a
 later generation. A copy that decodes a newer generation moves the best,
@@ -620,17 +622,18 @@ third, and the next open's claim at that gen, on the third, was the second
 content.
 
 The rule is that a gen another content may stand at has at most two copies
-of a slot in flight on a device: whatever a power loss does to them, two are
-left that settle, and the slot says what it held or that it never took the
+of a slot in flight on a device: a power loss then leaves two that settle,
+if they did before, and the slot says what it held or that it never took the
 gen (`STM_UB_UNWRITTEN_COPIES`). By writer (`sync_ub_how`):
 
 | Written | How | Flushes a device |
 |---|---|---|
-| An open's level and its claim | a half, a flush, the other, a flush | 2 each |
-| A reservation | a half before the data barrier, the other with the final | none of its own |
+| An open's level and its claim | the first copies, a flush, the others, a flush | 2 each |
+| A reservation | two copies before the data barrier, two with the final | none of its own |
+| A reservation where a device's slot may hide a vote, or a device is FAULTED | the same, one device after another | 1 |
 | A final | four copies, one flush | 1, as before |
-| A final behind a device that did not take it, or is FAULTED | halves | 2 |
-| Every final of a roster change | halves | 2 |
+| A final behind a device that did not take it, or is FAULTED | as a claim | 2 |
+| Every final of a roster change | as a claim | 2 |
 
 A final in device order needs no halves: each device's is flushed before
 the next one's is written, so a cut leaves one torn slot, and every whole
@@ -638,34 +641,77 @@ one is the final. Behind a device without it the claim of the next open
 lands there first, beside the finals after it, and a torn one is the vote
 both lack.
 
-The first half is the copies that are torn or do not read, then those that
-lack the bytes. A commit tried again writes the half the first attempt chose
-(`res_half`): a barrier that failed may have left it off the medium while it
-reads right, and the other two would then be in flight beside it.
+**What is written first** (`stm_sb_ub_choose_half`): two copies at most, those
+that are torn or do not read, then those that lack the bytes. Copies that hold
+them are written first only when all four do, for then one that was bad is
+good, and flushed, before any good one is written again. Of equals, one at
+each end of the disk: a reservation stands on its first two copies until its
+final, and damage to one end must not take both.
 
-All of it takes what an open read to be what the medium holds. Pages a
-process killed before its flush left in the cache are written by the next
-flush; pages a flush failed on are not, by any (Linux marks them clean). So
-an open for writing, and the scan before it, first flush each device and drop
-its cached pages (`sync_read_the_medium`, `stm_bdev_drop_cached`). A device
-opened read-only is asked for neither: nothing is written over what it shows.
+**A commit tried again** writes the two its first attempt chose (`res_half`): a
+barrier that failed may have left them off the medium while they read right,
+and the other two would then be in flight beside them. Two that a barrier
+confirmed it leaves alone (`res_on_medium`), for the other two, which went with
+a final that failed, are the ones in doubt.
 
-The cost over a build before (eq): an open one flush a device more, and one
-in the scan before it; a commit none, or one a device behind a failed one;
-and a commit reads the four copies it is about to write over, 4 KiB each,
-on every device.
+**A slot torn before.** The ring has 63 slots, and a device whose write failed
+while the others were a quorum keeps that slot torn until the ring is back at
+it, some 31 commits later. It then counts for any content before the gen is
+written anywhere. A reservation is in flight on every device at once, so a cut
+could leave it on one device, the next open's claim on another, and that vote
+between them. So each device's slot is read before a reservation is written
+(`sync_choose_halves`), and where one would not settle with its first copies
+torn, the reservation goes to one device after another as finals do: what
+stands before the slot that hides is one content, or a quorum's. A FAULTED
+device is not read, since it may hang, and counts as one that hides.
 
-One device of three that fails any of its writes and flushes, is out of a
-session, or both, cannot leave such a pool. Two can: two that each fail a
-write or a flush, or one that does and another out of a session, with the
-power lost twice around them, which is past what three tolerate. Models:
-`ubcopies.tla` (10-specs). Tests:
+**The medium, not the cache.** All of it takes what was read to be what the
+medium holds. Pages a process killed before its flush left in the cache are
+written by the next flush; pages a flush failed on are not, by any (Linux marks
+them clean). So whatever opens a device to write settles it before its first
+read (`stm_bdev_settle`: a flush, a second if that fails, and the cached pages
+dropped; `stm_fs_mount`, `stm_bootstrap_open`, `stm_sync_scan_roster` and
+`stm_sync_open` each ask, and it happens once until something is written). The
+bootstrap is one of those: the header and bitmap pair it takes for live is the
+one a commit does not write, and taken from the cache alone it could be a pair
+no medium has. A flush that fails later drops the cache too. A device opened
+read-only is asked for neither: nothing is written over what it shows. Limits:
+macOS is asked to drop nothing, and a guest cannot drop what the host of its
+virtual disk caches, so there a flush that failed can still be read as done.
+
+**The cost** over a build before (eq). An open: one flush a device more, or
+two on a pool of one live device, which has no level; and each writable open
+drops what the system caches of the device. A commit: none; one a device
+behind a device that failed; one on every device of a roster change; with a
+FAULTED device in the pool one on every device, and one more on those behind
+it. And a commit reads the four copies it is about to write over, 4 KiB each,
+on every device (up to three times each while the ring's slots are still blank,
+the first 31 commits of a pool): no difference measured, 35.6 to 35.7 ms a
+metadata commit with and without, on one file of a Raspberry Pi's card.
+
+**What it covers.** Of three devices, one that fails any of its writes and
+flushes, now or a lap ago, is out of a session, or all of these, cannot leave
+such a pool. Two can: two that each fail a write or a flush, or one that does
+and another out of a session, with the power lost twice around them, which is
+past what three tolerate. Models: `ubcopies.tla` (10-specs). Tests:
 no_two_power_losses_leave_a_pool_without_an_answer, which cuts a commit and
-the open after it at every flush with every outcome;
+the open after it before every flush, each slot in flight whole, not there or
+torn, also from a slot torn a lap ago (it fails no flush: the tests of the
+retry and of the cache do); a_reservation_beside_a_slot_that_hides_goes_one_by_one,
+a_retry_leaves_a_half_its_barrier_kept,
 a_final_behind_a_gap_is_written_in_halves, a_claim_is_written_in_halves,
 a_retried_reservation_writes_the_same_half_first,
 an_add_writes_its_finals_in_halves, a_half_of_a_reservation_that_fails,
-an_open_judges_the_medium_not_the_cache.
+an_open_judges_the_medium_not_the_cache, and
+fs_a_mount_reads_nothing_before_it_settles_the_device.
+
+**A flush outside a commit** (OPEN-BUGS (eu)). A system tells of a lost write
+once, to the first flush after it. An evacuation's step flushes the survivor
+itself, and could take the answer meant for the commit's barrier. So a flush
+that failed fails the next barrier too (`stm_bdev_barrier_defer_end`), unless
+what it lost is known: the uberblocks of a commit past its barrier, which the
+quorum answers for, and whatever an open is about to read again
+(`stm_bdev_flush_loss_known`).
 
 ### Extent / inode / dirent / xattr indices — three-phase commit (9.6-impl-4b-iii + 4c + 4d)
 

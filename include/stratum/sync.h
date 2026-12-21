@@ -436,7 +436,9 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
 
 /*
  * The pool to open on devs[0..ndevs) (stm_pool_open, then stm_sync_open),
- * writing nothing (specs/roster.tla Answer, vote 164). Each device's
+ * writing nothing (specs/roster.tla Answer, vote 164), though a handle opened
+ * for writing is flushed first, which can put a dead process's last writes on
+ * its medium, and has its cached pages dropped (stm_bdev_settle). Each device's
  * newest uberblock names a roster, tried newest first, and so does the
  * uberblock each roster's pick takes; with each roster the open's pick
  * runs over the devices, a slot matched to the device whose identity
@@ -493,8 +495,10 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
 /*
  * Commit. Writes Phase 1 reservation UB at auth+1, flushes, writes
  * Phase 3 final UB at auth+2, to every pool device in parallel.
- * Each phase requires quorum (⌊N/2⌋+1) of fsync confirmations; if
- * either phase lacks quorum, the commit aborts with STM_EQUORUM.
+ * Each phase requires quorum (⌊N/2⌋+1) of fsync confirmations, of two
+ * copies a device for the reservation (the other two go with the final) and
+ * of all four for the final; if either phase lacks quorum, the commit aborts
+ * with STM_EQUORUM.
  * What a mount would take is unchanged (auth_gen, current_gen, the
  * roots); the attempt's allocator and engine effects stay in RAM, and
  * the reservation it wrote or tried is kept for the retry.
