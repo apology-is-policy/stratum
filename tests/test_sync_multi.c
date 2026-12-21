@@ -12077,8 +12077,8 @@ STM_TEST(sync_multi_a_device_is_named_with_a_tree_its_medium_has) {
                 STM_ASSERT_OK(stm_pool_fail_device(pool, gone));
                 STM_ASSERT_OK(stm_sync_commit(s));
                 if (how & TWO_WITHOUT) {
-                    uint64_t two[2];
-                    STM_ASSERT_OK(stm_sync_reserve_mirror(s, 1u, 2u, two));
+                    uint64_t more = 0;
+                    STM_ASSERT_OK(stm_alloc_reserve(as[0], 1u, 0, &more));
                     STM_ASSERT_OK(stm_sync_commit(s));
                 }
                 if (how & BACK)
