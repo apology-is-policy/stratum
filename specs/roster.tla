@@ -168,6 +168,10 @@
 (*                 ScanNotStuck, roster_cut_nolevel_freed_buggy           *)
 (*                 MountIntact). (What it does for a content in caches     *)
 (*                 alone: quorum.tla PowerLoss.)                           *)
+(*   ClaimRulesOutFinal (OPEN-BUGS (ex)) a final beside a claim, a level   *)
+(*                 or a reservation of its gen, on any device the pick     *)
+(*                 reads, was not acknowledged; and of the others, those   *)
+(*                 of one tree count as one content (quorum.tla).          *)
 (*   MaxHid        slots that do not read at once, each its device's past  *)
 (*                 or future gen, never its newest (as quorum.tla's hid);  *)
 (*                 between sessions one stops reading or reads again.      *)
@@ -193,7 +197,8 @@ CONSTANTS Old, New, MaxGen, MaxOpens, MaxCommits, MaxAdds,
           AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
           LeaverLast, PreferOwn, NewestFirst, TiePossible, Poison,
           PlainChecks, OwnRoster, MaxDead, DeadCounted, DeadLevels,
-          ScanReadsAll, StepDown, LevelLeans, MaxHid, MaxTorn
+          ScanReadsAll, StepDown, LevelLeans, ClaimRulesOutFinal,
+          MaxHid, MaxTorn
 
 Dev == Old \cup New
 
@@ -205,6 +210,7 @@ ASSUME /\ Old # {} /\ Old \cap New = {} /\ Dev \subseteq Nat
        /\ OwnRoster \in BOOLEAN /\ DeadCounted \in BOOLEAN
        /\ DeadLevels \in BOOLEAN /\ ScanReadsAll \in BOOLEAN
        /\ StepDown \in BOOLEAN /\ LevelLeans \in BOOLEAN
+       /\ ClaimRulesOutFinal \in BOOLEAN
        /\ MaxHid \in Nat /\ MaxTorn \in Nat /\ (MaxHid = 0 \/ MaxTorn = 0)
        /\ IdentityPlaces \in BOOLEAN /\ QuorumInit \in BOOLEAN
        /\ PlaceByUb \in BOOLEAN /\ NewestPossible \in BOOLEAN
@@ -301,9 +307,21 @@ High(X, H) ==
 HoldersOf(X, H, a, c) == { d \in Rd(X, H) : Slot(d, a) = c }
 HeldAt(X, H, a) ==
     { Slot(d, a) : d \in { e \in Rd(X, H) : Slot(e, a) # 0 } }
+\* A final is the first content of its tree: every other names one written
+\* before it.
+SameTree(c, c2) == ctree[c] = ctree[c2] /\ croster[c] = croster[c2]
+IsFinal(c) == \A c2 \in 1..(c - 1) : ctree[c2] # ctree[c]
+OneTree(c, c2) ==
+    \/ c = c2
+    \/ ClaimRulesOutFinal /\ ~IsFinal(c) /\ ~IsFinal(c2) /\ SameTree(c, c2)
+RuledOut(H, a, c) ==
+    /\ ClaimRulesOutFinal
+    /\ IsFinal(c)
+    /\ \E c2 \in HeldAt(H, H, a) : ~IsFinal(c2)
 Possible(X, H, a, c) ==
-    Cardinality(HoldersOf(X, H, a, c)) + Cardinality(Unk(X, H))
-        + Cardinality(HidAt(X, H, a))
+    IF RuledOut(H, a, c) THEN 0
+    ELSE Cardinality({ d \in Rd(X, H) : Slot(d, a) # 0 /\ OneTree(Slot(d, a), c) })
+         + Cardinality(Unk(X, H)) + Cardinality(HidAt(X, H, a))
 
 NONE == <<0, 0>>
 
@@ -351,15 +369,21 @@ CGen(c) == CHOOSE g \in 1..MaxGen : \E d \in Dev : ring[d][g] = c
 \* other content held there could have been acknowledged beside; of several
 \* (none possibly acknowledged; never under StepDown) the largest group of
 \* holders, the lowest slot on a tie.
+\* A content no device read holds could have been acknowledged there: not
+\* beside one that is no final (it rules a final out, and a claim there is
+\* one of its tree).
 RingOK(X, H, a) ==
     { c1 \in HeldAt(X, H, a) :
-        \A c2 \in HeldAt(X, H, a) \ {c1} : ~MayAck(X, H, a, c2) }
+        /\ ~RuledOut(IF ScanReadsAll THEN H ELSE H \cap X, a, c1)
+        /\ Unseen(X, H, a) => (ClaimRulesOutFinal /\ ~IsFinal(c1))
+        /\ \A c2 \in HeldAt(X, H, a) \ {c1} :
+              OneTree(c1, c2) \/ ~MayAck(X, H, a, c2) }
 Pick(X, H) ==
     LET a == PickGen(X, H)
         tg == TreeG(X, H, a)
         okq == /\ Cardinality(Rd(X, H)) >= Q(X)
                /\ (NewestPossible \/ a = High(X, H))
-               /\ tg > 0 /\ ~Unseen(X, H, tg) /\ ~Unsure(X, H, tg)
+               /\ tg > 0 /\ ~Unsure(X, H, tg)
                /\ \A d \in Rd(X, H) : DevGen(d) <= a + 1
     IN
     IF ~okq THEN NONE
@@ -400,7 +424,8 @@ NamedAt(SH, Y) ==
 MayAckAt(Y, SH, g, c) ==
     \/ Cardinality(Unk(Y, SH)) + Cardinality(HidAt(Y, SH, g)) >= Q(Y)
     \/ \E c2 \in HeldAt(Y, SH, g) :
-          c2 # c /\ croster[c2] = Y /\ Possible(Y, SH, g, c2) >= Q(Y)
+          /\ croster[c2] = Y /\ Possible(Y, SH, g, c2) >= Q(Y)
+          /\ IF c = 0 THEN TRUE ELSE ~OneTree(c2, c)
 MayAckFrom(Y, SH, amax, c) ==
     \E g \in amax..MaxGen : MayAckAt(Y, SH, g, IF g = amax THEN c ELSE 0)
 NamedNear(SH, Y, amax) == \E g \in NamedAt(SH, Y) : g + 1 >= amax
@@ -590,7 +615,7 @@ Crash ==
 MountAs(X, a, c, ro) ==
     /\ a + 1 <= MaxGen
     /\ bad_lost' = (bad_lost \/ a < pub_g \/ CGen(c) < pub_g
-                    \/ (CGen(c) = pub_g /\ c # pub_c))
+                    \/ (CGen(c) = pub_g /\ ~SameTree(c, pub_c)))
     /\ bad_damaged' = (bad_damaged \/ ctree[c] \in damaged)
     /\ opens' = opens + 1
     /\ IF ro
@@ -608,7 +633,7 @@ MountAs(X, a, c, ro) ==
 LevelAs(X, a, c) ==
     /\ a + 1 <= MaxGen
     /\ bad_lost' = (bad_lost \/ a < pub_g \/ CGen(c) < pub_g
-                    \/ (CGen(c) = pub_g /\ c # pub_c))
+                    \/ (CGen(c) = pub_g /\ ~SameTree(c, pub_c)))
     /\ bad_damaged' = (bad_damaged \/ ctree[c] \in damaged)
     /\ opens' = opens + 1
     /\ s_roster' = X /\ s_next' = X /\ s_auth' = a /\ s_tree' = ctree[c]
@@ -853,7 +878,7 @@ TypeOK ==
     /\ ident \in [Dev -> BOOLEAN]
 
 \* No mount loses the last acknowledged final or claim: not below its gen,
-\* and at its gen only its content.
+\* and at its gen only its tree, under its roster.
 MountKeepsPublished == ~bad_lost
 
 \* No mount picks a tree an acknowledged claim or final freed.
@@ -865,6 +890,13 @@ MountIntact == ~bad_damaged
 ScanNotStuck ==
     (phase = "Down" /\ faulted = {} /\ swaps = 0 /\ SlotsRead)
         => Answer(Dev) # {}
+
+\* (ex): as many devices gone as every roster a content carries can do
+\* without, the others read, no disk swapped: the scan answers.
+ScanNotStuckGone ==
+    (/\ phase = "Down" /\ swaps = 0 /\ SlotsRead
+     /\ \A X \in Rosters : Cardinality(X \ faulted) >= Q(X))
+        => Answer(Dev \ faulted) # {}
 
 \* Vote 166: after a crash, the session's roster read without one of its
 \* devices (faulted, or a disk swapped in), the others placed, one
