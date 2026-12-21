@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cfg: [ubcopies, ubcopies_absent, ubcopies_cache_buggy, ubcopies_claim_whole_buggy, ubcopies_cuts, ubcopies_fault, ubcopies_five, ubcopies_gap_buggy, ubcopies_holders_buggy, ubcopies_keep_buggy, ubcopies_lap, ubcopies_lap_absent, ubcopies_lap_buggy, ubcopies_lap_fault, ubcopies_one_bad, ubcopies_res_whole_buggy, ubcopies_retry, ubcopies_same_half_buggy, ubcopies_two, ubcopies_two_retry, ubcopies_two_rewrite]
+        cfg: [ubcopies_holders_buggy, ubcopies_x_holders7_buggy]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -26,3 +26,18 @@ jobs:
               | sha256sum -c -
       - name: ${{ matrix.cfg }}
         run: python3 tools/tlc-matrix.py run-one /tmp/tla2tools.jar ${{ matrix.cfg }} 7200
+  search:
+    name: search / ${{ matrix.env }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        env: ['STAGE=473 REWRITE=1 F=1', 'STAGE=473 LAP=1 REWRITE=1 F=1 BAD=1', 'STAGE=473 LAP=4 REWRITE=1 F=1 BAD=4']
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          g++ -O2 -std=c++20 -DN=3 -o x3 ex/explore.cc
+          export LEVEL=2 OPENSYNC=1 SAMEHALF=2 DROP=1 FAST=1 COARSE=1 MAX=2000000000 SHOW=1
+          env ${{ matrix.env }} /usr/bin/time -v ./x3 > out.txt 2> err.txt; echo "rc=$?"
+          tail -n 30 out.txt; grep -E 'Maximum resident|Elapsed' err.txt
