@@ -16,6 +16,8 @@ struct stm_bdev_ops {
     stm_status (*fsync)      (stm_bdev *d);
     stm_status (*fdatasync)  (stm_bdev *d);
     stm_status (*discard)    (stm_bdev *d, uint64_t off, uint64_t len);
+    /* stm_bdev_drop_cached; NULL where there is nothing to ask. */
+    void       (*drop_cached)(stm_bdev *d);
     stm_status (*resize)     (stm_bdev *d, uint64_t new_size);
     /* The device's size now; NULL answers caps.size_bytes (a device that
      * refuses a write past its end rather than growing to take it). */

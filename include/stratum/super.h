@@ -1248,20 +1248,31 @@ stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
                                   const stm_uberblock *ub);
 
 /*
- * stm_sb_ub_write_copies over a generation this device may already hold,
- * and may be the last to hold: every copy is written, in two rounds of half
- * of them with an fsync before the first and after each: first the copies
- * that are torn or do not read, then those that lack `ub`'s bytes, then
- * those that hold them. So a power loss that cuts the first round never
- * makes a slot stm_sb_gen_read could judge one it answers STM_EIO for, and
- * one that cuts the second leaves two copies of `ub`. A copy that reads back
- * right is written too: the process that wrote it may have died before its
- * fsync, or had that fsync fail, after which the page cache can hold bytes
- * the medium never took and answer the next fsync with nothing to do. After
- * such a failure the two copies the first round leaves can be the ones the
- * medium never took, and a power loss in it can tear the slot whole.
- * STM_OK only when both rounds were written and flushed; a first round that
- * failed leaves the other copies as they were, a failed fsync before it all.
+ * Write one half of the slot's copies, two of the four, and flush nothing: a
+ * power loss that has one half of a slot in flight never makes a slot
+ * stm_sb_gen_read could judge one it answers STM_EIO for. `*half` is the set of
+ * labels of the first half: 0 has it chosen here, first the copies that are
+ * torn or do not read, then those that lack `ub`'s bytes, then those that hold
+ * them; a caller that tries again before the first half was flushed passes the
+ * set it got, or the other two would be in flight beside it. `other` writes
+ * the copies the set leaves, once the first half is on the medium. STM_OK when
+ * both copies were written; both are attempted.
+ */
+STM_MUST_USE
+stm_status stm_sb_ub_write_half(stm_bdev *d, uint32_t slot_idx,
+                                const stm_uberblock *ub, uint8_t *half,
+                                bool other);
+
+/*
+ * Every copy, half after half (stm_sb_ub_write_half), with an fsync before the
+ * first and after each: for a slot this device may already hold, and may be
+ * the last to hold, or that another content of its generation may stand beside
+ * on another device. A power loss that cuts the first half leaves the slot
+ * readable, and one that cuts the second leaves two copies of `ub`. A copy that
+ * reads back right is written too: the process that wrote it may have died
+ * before its fsync. STM_OK only when both halves were written and flushed; a
+ * first half that failed leaves the other copies as they were, a failed fsync
+ * before it all.
  */
 STM_MUST_USE
 stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot_idx,

@@ -304,6 +304,11 @@ stm_status stm_bdev_fdatasync(stm_bdev *d)
     return d->ops->fdatasync(d);
 }
 
+void stm_bdev_drop_cached(stm_bdev *d)
+{
+    if (d && d->ops->drop_cached) d->ops->drop_cached(d);
+}
+
 void stm_bdev_barrier_defer_begin(stm_bdev *d)
 {
     if (!d || d->read_only) return;

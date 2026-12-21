@@ -747,6 +747,11 @@ struct stm_sync {
     stm_uberblock     res_ub;
     uint64_t          res_ub_gen;
     bool              have_res_ub;
+    /* Of that reservation, by slot of the pool: the copies written first (a
+     * set of labels, 0 for none tried; stm_sb_ub_write_half), kept for a
+     * retry, and whether this attempt wrote them. */
+    uint8_t           res_half[STM_POOL_DEVICES_MAX];
+    bool              res_begun[STM_POOL_DEVICES_MAX];
 
     /* The roster of the last uberblock this session saw a quorum
      * acknowledge (its claim's, then each final's): a commit whose pool
@@ -1764,9 +1769,58 @@ static bool sync_stash_roster_kept(const stm_sync *s, const stm_uberblock *ub)
     return true;
 }
 
+/* How a device's four copies of a slot reach its medium (OPEN-BUGS (eq);
+ * specs/ubcopies.tla). A slot torn in all four counts at a later open as one
+ * that may have confirmed any content, so two contents of one generation can
+ * each lack its vote alone, and no open mounts again. So a generation another
+ * content may stand at has two copies in flight at most. */
+typedef enum {
+    /* A half, a flush, the other, a flush (stm_sb_ub_level_copies): an open's
+     * level and its claim, and every write of a roster change's final. */
+    SYNC_UB_HALVES,
+    /* A half, its flush left to the commit's data barrier: a reservation. All
+     * devices have it in flight at once, so any of them alone can keep it. */
+    SYNC_UB_RESERVE,
+    /* The reservation's other half and the final's four copies, one flush: a
+     * final. Device by device, each after the last one's flush, so a cut
+     * leaves one torn slot above finals alone. Not behind a device that failed
+     * or is not there, which may hold another content: halves again. */
+    SYNC_UB_FINAL,
+} sync_ub_how;
+
+/* Slot i's uberblock to `d`, `ub` with its per-device fields filled; `gap`:
+ * a live device before it did not take the generation. */
+static stm_status sync_put_copies(stm_sync *s, stm_bdev *d, size_t i,
+                                  const stm_uberblock *ub, uint32_t slot,
+                                  sync_ub_how how, bool gap)
+{
+    if (how == SYNC_UB_RESERVE) {
+        stm_status w = stm_sb_ub_write_half(d, slot, ub, &s->res_half[i], false);
+        /* The barrier's flush is this half's too. */
+        if (w == STM_OK) w = stm_bdev_fsync(d);
+        s->res_begun[i] = w == STM_OK;
+        return w;
+    }
+    stm_status rest = STM_OK;
+    if (how == SYNC_UB_FINAL && s->have_res_ub && s->res_begun[i]) {
+        stm_uberblock res = s->res_ub;
+        res.ub_device_uuid[0] = ub->ub_device_uuid[0];
+        res.ub_device_uuid[1] = ub->ub_device_uuid[1];
+        res.ub_device_class   = ub->ub_device_class;
+        res.ub_device_role    = ub->ub_device_role;
+        res.ub_device_id      = ub->ub_device_id;
+        rest = stm_sb_ub_write_half(d, stm_sb_ring_slot_for_gen(s->res_ub_gen),
+                                    &res, &s->res_half[i], true);
+    }
+    stm_status w = how == SYNC_UB_HALVES || gap
+                       ? stm_sb_ub_level_copies(d, slot, ub)
+                       : stm_sb_ub_write_copies(d, slot, ub);
+    return w != STM_OK ? w : rest;
+}
+
 /* Write an uberblock carrying `shared` content to every device in the
- * pool at ring slot `slot`, every copy (stm_sb_ub_write_copies: a device
- * confirms only when STM_UB_COPIES_REQUIRED copies are durable). The
+ * pool at ring slot `slot`. A device confirms only when every copy it was
+ * given is durable (a reservation's half: with the barrier). The
  * per-device ub_device_id / ub_device_uuid
  * / class / role fields are filled from the pool's roster entry for
  * each target. Returns STM_OK if ≥ quorum devices confirmed the write
@@ -1782,14 +1836,14 @@ static bool sync_stash_roster_kept(const stm_sync *s, const stm_uberblock *ub)
  * roster, etc.); this function overwrites only the per-device fields
  * before writing each device's UB.
  *
- * `level` (an open's, over a gen its devices may hold already): each device's
- * copies in two flushed rounds, after a flush (stm_sb_ub_level_copies). */
+ * `how`: the order of each device's copies and their flushes. */
 static stm_status write_ub_to_all_devices(stm_sync *s,
                                             const stm_uberblock *prototype_ub,
-                                            uint32_t slot, bool level)
+                                            uint32_t slot, sync_ub_how how)
 {
     size_t n = stm_pool_device_count(s->pool);
     size_t confirmed = 0;
+    bool gap = false;
     size_t ro_skipped = 0;
     size_t attempted = 0;                /* devices written; not REMOVED or FAULTED */
     stm_status last_hard_err = STM_OK;   /* R14 P3-5: for diag propagation */
@@ -1798,7 +1852,12 @@ static stm_status write_ub_to_all_devices(stm_sync *s,
     (void)stm_alloc_get_device_id(s->alloc, &primary);
     for (size_t i = 0; i < n; i++) {
         stm_bdev *d = stm_pool_device_bdev(s->pool, (uint16_t)i);
-        if (!d) continue;
+        if (!d) {
+            const stm_pool_device *gone =
+                stm_pool_device_info(s->pool, (uint16_t)i);
+            if (gone && gone->state != STM_DEV_STATE_REMOVED) gap = true;
+            continue;
+        }
 
         /* R21 (P5-6 P1): skip FAULTED slots. A FAULTED bdev stays
          * non-NULL (P5-4d-α preserves the pointer for rejoin), so the
@@ -1809,7 +1868,10 @@ static stm_status write_ub_to_all_devices(stm_sync *s,
          * for write paths" semantic, aligned with mirror_read's
          * P5-4d-α skip. */
         const stm_pool_device *di = stm_pool_device_info(s->pool, (uint16_t)i);
-        if (di && di->state == STM_DEV_STATE_FAULTED) continue;
+        if (di && di->state == STM_DEV_STATE_FAULTED) {
+            gap = true;
+            continue;
+        }
         attempted++;
 
         /* Copy shared bytes, then overwrite per-device fields. */
@@ -1822,8 +1884,8 @@ static stm_status write_ub_to_all_devices(stm_sync *s,
         }
         ub.ub_device_id = stm_store_le16((uint16_t)i);
 
-        stm_status sw = level ? stm_sb_ub_level_copies(d, slot, &ub)
-                              : stm_sb_ub_write_copies(d, slot, &ub);
+        stm_status sw = sync_put_copies(s, d, i, &ub, slot, how, gap);
+        if (sw != STM_OK) gap = true;
         if (sw == STM_OK) {
             confirmed++;
         } else if (sw == STM_EROFS) {
@@ -1944,10 +2006,10 @@ static bool sync_change_pending(const stm_sync *s)
 }
 
 /* Slot i's uberblock, its per-device fields from the pool's roster entry
- * (a REMOVED slot keeps its device's), every copy to `d`. */
+ * (a REMOVED slot keeps its device's), to `d`. */
 static stm_status sync_write_ub_one(stm_sync *s, stm_bdev *d, uint16_t i,
                                     const stm_uberblock *prototype_ub,
-                                    uint32_t slot)
+                                    uint32_t slot, bool final)
 {
     stm_uberblock ub = *prototype_ub;
     const stm_pool_device *di = stm_pool_device_info(s->pool, i);
@@ -1958,7 +2020,8 @@ static stm_status sync_write_ub_one(stm_sync *s, stm_bdev *d, uint16_t i,
         ub.ub_device_role    = (uint8_t)di->role;
     }
     ub.ub_device_id = stm_store_le16(i);
-    return stm_sb_ub_write_copies(d, slot, &ub);
+    return sync_put_copies(s, d, i, &ub, slot,
+                           final ? SYNC_UB_FINAL : SYNC_UB_RESERVE, final);
 }
 
 /* Whether the devices a change commit can write reach both quorums its
@@ -2005,7 +2068,9 @@ static bool sync_change_reachable(const stm_sync *s, const sync_change *ch)
  * once the added device, a quorum of the old roster and a quorum of the
  * new hold it (JointAck, kept by vote 164: no run TLC reached with one
  * device per change needs it; adding two at once one does,
- * roster_q1ack_buggy.cfg). A FAULTED device takes no write. */
+ * roster_q1ack_buggy.cfg). A FAULTED device takes no write. Every final is
+ * written in halves (sync_put_copies): the order above leaves the reservation,
+ * which another roster picks, beside it. */
 static stm_status sync_write_change(stm_sync *s, const sync_change *ch,
                                     bool final,
                                     const stm_uberblock *prototype_ub,
@@ -2023,7 +2088,7 @@ static stm_status sync_write_change(stm_sync *s, const sync_change *ch,
     if (ch->kind == SYNC_CHANGE_ADD && final) {
         stm_bdev *d = stm_pool_device_bdev(s->pool, ch->slot);
         stm_status sw = d ? sync_write_ub_one(s, d, ch->slot, prototype_ub,
-                                              slot)
+                                              slot, final)
                           : STM_EIO;
         if (sw != STM_OK) return sw;
         in_new++;
@@ -2036,7 +2101,7 @@ static stm_status sync_write_change(stm_sync *s, const sync_change *ch,
             di->state == STM_DEV_STATE_FAULTED)
             continue;
         stm_status sw = sync_write_ub_one(s, d, (uint16_t)i, prototype_ub,
-                                          slot);
+                                          slot, final);
         if (sw == STM_OK) {
             in_old++;
             in_new++;
@@ -2048,7 +2113,7 @@ static stm_status sync_write_change(stm_sync *s, const sync_change *ch,
     if (ch->kind == SYNC_CHANGE_REMOVE && s->leaver_bdev &&
         s->leaver_slot == ch->slot && (!final || in_new >= q_new)) {
         stm_status sw = sync_write_ub_one(s, s->leaver_bdev, ch->slot,
-                                          prototype_ub, slot);
+                                          prototype_ub, slot, final);
         if (sw == STM_OK) in_old++;
         else last_hard_err = sw;
     }
@@ -3466,6 +3531,22 @@ done:
     return st;
 }
 
+/* What a process that died before its flush left in the page cache reads as
+ * written, and so does what a flush that failed left there, which no later one
+ * writes. An open that writes over what it read must have read what a power
+ * loss leaves (specs/ubcopies.tla, OpenReadsMedium): flush each device opened
+ * for writing, then have the system forget what it caches of it. A flush that
+ * fails is no answer here: what it did not write is forgotten too. */
+static void sync_read_the_medium(stm_bdev *const dev[], size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (!dev[i] || stm_bdev_is_read_only(dev[i])) continue;
+        stm_status f = stm_bdev_fsync(dev[i]);
+        (void)f;
+        stm_bdev_drop_cached(dev[i]);
+    }
+}
+
 /* OPEN-BUGS (s), (aq), (as), vote 164 (specs/roster.tla Answer). Each
  * roster tried is a pool the open could be handed: those the handles'
  * newest uberblocks carry, newest first, then each one a pick takes
@@ -3537,6 +3618,7 @@ static stm_status sync_scan_run(stm_bdev *const devs[], size_t ndevs,
         goto fail;
     }
 
+    sync_read_the_medium(devs, ndevs);
     for (size_t k = 0; k < ndevs; k++) {
         uint32_t lbl = 0, slot = 0;
         w->bst[k] = stm_sb_mount_scan_ex(devs[k], false, &w->best[k].ub, &lbl,
@@ -3879,6 +3961,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     uint64_t missing = 0;
     bool above = false;
     stm_uberblock ub;
+    sync_read_the_medium(pick_bdev, n);
     stm_status pk = sync_pick_canonical(n, pick_bdev, pick_state, &own,
                                         own_dev, why, NULL, &missing,
                                         &above, &auth_gen, &ub);
@@ -4527,7 +4610,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     if (writable && stm_pool_live_device_count(p) > 1u)
         cw = write_ub_to_all_devices(s2, &ub,
                                      stm_sb_ring_slot_for_gen(auth_gen),
-                                     true);
+                                     SYNC_UB_HALVES);
     {
         stm_alloc_stats astats_claim;
         stm_status gs = stm_alloc_stats_get(a, &astats_claim);
@@ -4566,7 +4649,8 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         /* A level no quorum took is the claim's answer too: none is
          * written. */
         if (cw == STM_OK)
-            cw = write_ub_to_all_devices(s2, &claim_prototype, slot, false);
+            cw = write_ub_to_all_devices(s2, &claim_prototype, slot,
+                                         SYNC_UB_HALVES);
         if (cw == STM_OK) {
             s2->auth_gen       = auth_gen + 1;
             s2->current_gen    = auth_gen + 3;
@@ -5272,13 +5356,17 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
      * the old position (reservation durable-before final, quorum.tla). */
     if (!is_fresh) {
         uint32_t res_slot  = stm_sb_ring_slot_for_gen(reservation_gen);
+        if (!s->have_res_ub || s->res_ub_gen != reservation_gen)
+            memset(s->res_half, 0, sizeof s->res_half);
+        memset(s->res_begun, 0, sizeof s->res_begun);
         s->res_ub      = res_prototype;
         s->res_ub_gen  = reservation_gen;
         s->have_res_ub = true;
         change_written = ch.kind != SYNC_CHANGE_NONE;
         stm_status rw = change_written
             ? sync_write_change(s, &ch, false, &res_prototype, res_slot)
-            : write_ub_to_all_devices(s, &res_prototype, res_slot, false);
+            : write_ub_to_all_devices(s, &res_prototype, res_slot,
+                                      SYNC_UB_RESERVE);
         if (rw != STM_OK) {
             (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
             { out_rc = rw; goto out_cancel; }
@@ -5359,7 +5447,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
     uint32_t fin_slot  = stm_sb_ring_slot_for_gen(target_gen);
     stm_status fw = ch.kind != SYNC_CHANGE_NONE
         ? sync_write_change(s, &ch, true, &fin_prototype, fin_slot)
-        : write_ub_to_all_devices(s, &fin_prototype, fin_slot, false);
+        : write_ub_to_all_devices(s, &fin_prototype, fin_slot, SYNC_UB_FINAL);
     if (fw != STM_OK) {
         (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
         { out_rc = fw; goto out_cancel; }
