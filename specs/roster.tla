@@ -158,6 +158,24 @@
 (*                 counts such a device an unknown vote (review round 1   *)
 (*                 F5); the *_cc cfgs check it.                           *)
 (*                                                                         *)
+(*   LevelLeans    (OPEN-BUGS (ej)) an open whose content is held by fewer *)
+(*                 slots read than its quorum, a vote it cannot read       *)
+(*                 making it possible, first writes it at the gen it took  *)
+(*                 until a quorum holds it, then claims. FALSE: it claims  *)
+(*                 at once, and a claim cut on one device outlives the     *)
+(*                 vote it was made on (roster_cut_nolevel_buggy fails     *)
+(*                 ScanNotStuck, roster_cut_nolevel_freed_buggy           *)
+(*                 MountIntact).                                           *)
+(*   MaxHid        slots that do not read at once, each its device's past  *)
+(*                 or future gen, never its newest (as quorum.tla's hid);  *)
+(*                 between sessions one stops reading or reads again.      *)
+(*   MaxTorn       crashes that tear one of a slot's copies, the slot then *)
+(*                 read as one that may hold the gen. 0: as the code reads *)
+(*                 it, a slot whose other copies are as they were did not  *)
+(*                 take the gen (STM_UB_UNWRITTEN_COPIES, OPEN-BUGS (en)). *)
+(*                 1: the read before it (roster_cut_torn_buggy fails      *)
+(*                 ScanNotStuck: no fault, two crashes).                   *)
+(*                                                                         *)
 (* A Swap puts a blank disk in a member's slot: its uberblocks and its    *)
 (* identity are gone. A session still writes to the slot; the disk then   *)
 (* holds uberblocks but no identity, and stays unknown to the scan and to *)
@@ -173,7 +191,7 @@ CONSTANTS Old, New, MaxGen, MaxOpens, MaxCommits, MaxAdds,
           AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
           LeaverLast, PreferOwn, NewestFirst, TiePossible, Poison,
           PlainChecks, OwnRoster, MaxDead, DeadCounted, DeadLevels,
-          ScanReadsAll, StepDown
+          ScanReadsAll, StepDown, LevelLeans, MaxHid, MaxTorn
 
 Dev == Old \cup New
 
@@ -184,7 +202,8 @@ ASSUME /\ Old # {} /\ Old \cap New = {} /\ Dev \subseteq Nat
             MaxSwaps, MaxDead } \subseteq Nat
        /\ OwnRoster \in BOOLEAN /\ DeadCounted \in BOOLEAN
        /\ DeadLevels \in BOOLEAN /\ ScanReadsAll \in BOOLEAN
-       /\ StepDown \in BOOLEAN
+       /\ StepDown \in BOOLEAN /\ LevelLeans \in BOOLEAN
+       /\ MaxHid \in Nat /\ MaxTorn \in Nat /\ (MaxHid = 0 \/ MaxTorn = 0)
        /\ IdentityPlaces \in BOOLEAN /\ QuorumInit \in BOOLEAN
        /\ PlaceByUb \in BOOLEAN /\ NewestPossible \in BOOLEAN
        /\ { AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
@@ -194,7 +213,7 @@ ASSUME /\ Old # {} /\ Old \cap New = {} /\ Dev \subseteq Nat
 
 Q(r) == Cardinality(r) \div 2 + 1
 
-MaxC == 2 + MaxOpens + 2 * (MaxCommits + MaxAdds + MaxRemoves)
+MaxC == 2 + 2 * MaxOpens + 2 * (MaxCommits + MaxAdds + MaxRemoves)
 MaxT == 2 + MaxCommits + MaxAdds + MaxRemoves
 
 MaxOf(S) == CHOOSE x \in S : \A y \in S : y <= x
@@ -237,11 +256,14 @@ vars == <<ring, croster, ctree, next_c, next_t, phase, s_roster, s_next,
           bad_damaged>>
 
 -----------------------------------------------------------------------------
+\* A slot that does not read holds MaxC + 1 + c, c what it holds.
+Hid(d, g) == g # 0 /\ ring[d][g] > MaxC
+Hids == { x \in Dev \X (1..MaxGen) : Hid(x[1], x[2]) }
+Slot(d, g) == IF g = 0 THEN 0 ELSE IF Hid(d, g) THEN 0 ELSE ring[d][g]
 DevGen(d) ==
-    LET held == { g \in 1..MaxGen : ring[d][g] # 0 }
+    LET held == { g \in 1..MaxGen : Slot(d, g) # 0 }
     IN  IF held = {} THEN 0 ELSE MaxOf(held)
 
-Slot(d, g) == IF g = 0 THEN 0 ELSE ring[d][g]
 Newest(d) == ring[d][DevGen(d)]   \* only where DevGen(d) > 0
 HasUb(d) == DevGen(d) > 0
 \* Where the scan and the plain open can place d: v35 by its uberblocks;
@@ -254,8 +276,18 @@ Placed(d) == IF IdentityPlaces THEN ident[d] \/ (PlaceByUb /\ HasUb(d))
 
 \* The pick of roster X over the devices read H. X's devices not read are
 \* unknown votes.
-Rd(X, H) == X \cap H
-Unk(X, H) == X \ H
+\* sync.c: a device whose slot one or two past its newest does not read
+\* (stm_sb_mount_scan_ex) is an unknown vote; one whose slot of another gen
+\* does not is hidden at that gen. A torn copy beside blank ones
+\* (MaxTorn) leaves its scan reading.
+RingReads(d) ==
+    \/ MaxHid = 0
+    \/ /\ HasUb(d) \/ \A g \in 1..MaxGen : ~Hid(d, g)
+       /\ \A g \in { DevGen(d) + 1, DevGen(d) + 2 } \cap (1..MaxGen) :
+              ~Hid(d, g)
+Rd(X, H) == { d \in X \cap H : RingReads(d) }
+Unk(X, H) == X \ Rd(X, H)
+HidAt(X, H, a) == { d \in Rd(X, H) : Hid(d, a) }
 AtLeast(X, H, g) == Cardinality({ d \in Rd(X, H) : DevGen(d) >= g })
 VQG(X, H) ==
     MaxOf({ g \in 0..MaxGen : g = 0 \/ AtLeast(X, H, g) >= Q(X) })
@@ -269,6 +301,7 @@ HeldAt(X, H, a) ==
     { Slot(d, a) : d \in { e \in Rd(X, H) : Slot(e, a) # 0 } }
 Possible(X, H, a, c) ==
     Cardinality(HoldersOf(X, H, a, c)) + Cardinality(Unk(X, H))
+        + Cardinality(HidAt(X, H, a))
 
 NONE == <<0, 0>>
 
@@ -283,16 +316,27 @@ MayAck(X, H, g, c) ==
            >= Q(croster[c])
     ELSE Possible(X, H, g, c) >= Q(X)
 PossAt(X, H, g) == { c \in HeldAt(X, H, g) : MayAck(X, H, g, c) }
+\* Votes 208 and 213 (quorum.tla UnseenPossible, Unsure).
+Unseen(X, H, g) ==
+    g # 0 /\ Cardinality(Unk(X, H)) + Cardinality(HidAt(X, H, g)) >= Q(X)
+Unsure(X, H, g) ==
+    /\ Cardinality(Unk(X, H)) + Cardinality(HidAt(X, H, g))
+           > Cardinality(X) - Q(X)
+    /\ \E c \in PossAt(X, H, g) :
+          LET R == croster[c]
+              I == IF ScanReadsAll THEN H ELSE H \cap X
+          IN  Possible(R, I, g, c) - Cardinality(HidAt(R, I, g)) < Q(R)
+AnyAt(X, H, g) == PossAt(X, H, g) # {} \/ Unseen(X, H, g)
 TopG(X, H) ==
     MaxOf({ g \in VQG(X, H)..High(X, H) :
-              g = VQG(X, H) \/ PossAt(X, H, g) # {} })
+              g = VQG(X, H) \/ AnyAt(X, H, g) })
 PickGen(X, H) == IF NewestPossible THEN TopG(X, H) ELSE VQG(X, H)
 \* (ej) The gen whose content the open mounts: a when a content there
 \* could have been acknowledged, else the newest gen below a where one
 \* could have been (0: none, the pick refuses).
 TreeG(X, H, a) ==
     IF ~StepDown THEN a
-    ELSE MaxOf({ g \in 0..a : g = 0 \/ PossAt(X, H, g) # {} })
+    ELSE MaxOf({ g \in 0..a : g = 0 \/ AnyAt(X, H, g) })
 \* The gen content c was written at: each write is its own content.
 CGen(c) == CHOOSE g \in 1..MaxGen : \E d \in Dev : ring[d][g] = c
 
@@ -309,7 +353,7 @@ Pick(X, H) ==
         tg == TreeG(X, H, a)
         okq == /\ Cardinality(Rd(X, H)) >= Q(X)
                /\ (NewestPossible \/ a = High(X, H))
-               /\ tg > 0
+               /\ tg > 0 /\ ~Unseen(X, H, tg) /\ ~Unsure(X, H, tg)
                /\ \A d \in Rd(X, H) : DevGen(d) <= a + 1
     IN
     IF ~okq THEN NONE
@@ -328,6 +372,13 @@ Pick(X, H) ==
 
 Accepts(X, H) == Pick(X, H) # NONE /\ croster[Pick(X, H)[2]] = X
 
+\* The gen the pick p takes leans on an unknown vote (vote 163).
+Leans(X, H, p) == p[1] > VQG(X, H)
+\* So does its content: the devices read that hold it are short of a
+\* quorum, and one that does not read made it possible.
+Short(X, H, p) ==
+    Cardinality(HoldersOf(X, H, CGen(p[2]), p[2])) < Q(X)
+
 \* The scan over handles H: a device it cannot place names no slot.
 \* SH = ScanH(H). Only a device holding an uberblock names a roster.
 ScanH(H) == { d \in H : Placed(d) }
@@ -345,7 +396,7 @@ NamedAt(SH, Y) ==
 \* A content carrying Y other than c could be acknowledged at gen g: one
 \* no handle read holds (the unknown votes alone a quorum), or one held.
 MayAckAt(Y, SH, g, c) ==
-    \/ Cardinality(Unk(Y, SH)) >= Q(Y)
+    \/ Cardinality(Unk(Y, SH)) + Cardinality(HidAt(Y, SH, g)) >= Q(Y)
     \/ \E c2 \in HeldAt(Y, SH, g) :
           c2 # c /\ croster[c2] = Y /\ Possible(Y, SH, g, c2) >= Q(Y)
 MayAckFrom(Y, SH, amax, c) ==
@@ -551,23 +602,6 @@ MountAs(X, a, c, ro) ==
     /\ UNCHANGED <<ring, next_t, s_fc, added, adds, removes, commits, pub_g,
                    pub_c, damaged, faults, ident, swaps, quiet>>
 
-\* A plain open handed any roster an uberblock ever carried.
-PlainOpen(X) ==
-    /\ phase = "Down" /\ opens < MaxOpens
-    /\ LET H == { d \in X \ faulted : Placed(d) \/ ~IdentityPlaces }
-           p == Pick(X, H)
-       IN  /\ Accepts(X, H)
-           /\ PlainChecks => <<X, p[1], p[2]>> \in Answer(H)
-           /\ MountAs(X, p[1], p[2], p[1] > VQG(X, H))
-           /\ UNCHANGED <<faulted, dead, s_dead, back>>
-
-\* The scan over any devices the caller hands in.
-ScanOpen(H) ==
-    /\ phase = "Down" /\ opens < MaxOpens
-    /\ \E t \in Answer(H) :
-          MountAs(t[1], t[2], t[3], t[2] > VQG(t[1], ScanH(H)))
-    /\ UNCHANGED <<faulted, dead, s_dead, back>>
-
 \* The leveling: the session takes <<a, c>> under X and writes c at a.
 LevelAs(X, a, c) ==
     /\ a + 1 <= MaxGen
@@ -576,10 +610,39 @@ LevelAs(X, a, c) ==
     /\ bad_damaged' = (bad_damaged \/ ctree[c] \in damaged)
     /\ opens' = opens + 1
     /\ s_roster' = X /\ s_next' = X /\ s_auth' = a /\ s_tree' = ctree[c]
-    /\ s_gen' = a /\ s_c' = c /\ phase' = "Level"
-    /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_fc, added, adds,
+    /\ s_gen' = a /\ phase' = "Level"
+    /\ IF CGen(c) = a THEN s_c' = c /\ UNCHANGED <<croster, ctree, next_c>>
+       ELSE /\ s_c' = next_c /\ next_c' = next_c + 1
+            /\ croster' = [croster EXCEPT ![next_c] = X]
+            /\ ctree' = [ctree EXCEPT ![next_c] = ctree[c]]
+    /\ UNCHANGED <<ring, next_t, s_fc, added, adds,
                    removes, commits, pub_g, pub_c, damaged, faults, ident,
                    swaps, quiet>>
+
+\* An open that takes the pick p of X over H. Read-only where the gen
+\* leans; where the content does, a quorum holds it before the claim
+\* (LevelLeans): claimed at once, a claim cut on one device outlived the
+\* vote its content was mounted on.
+OpenAs(X, H, p) ==
+    IF LevelLeans /\ ~Leans(X, H, p) /\ Short(X, H, p)
+    THEN LevelAs(X, p[1], p[2])
+    ELSE MountAs(X, p[1], p[2], Leans(X, H, p))
+
+\* A plain open handed any roster an uberblock ever carried.
+PlainOpen(X) ==
+    /\ phase = "Down" /\ opens < MaxOpens
+    /\ LET H == { d \in X \ faulted : Placed(d) \/ ~IdentityPlaces }
+           p == Pick(X, H)
+       IN  /\ Accepts(X, H)
+           /\ PlainChecks => <<X, p[1], p[2]>> \in Answer(H)
+           /\ OpenAs(X, H, p)
+           /\ UNCHANGED <<faulted, dead, s_dead, back>>
+
+\* The scan over any devices the caller hands in.
+ScanOpen(H) ==
+    /\ phase = "Down" /\ opens < MaxOpens
+    /\ \E t \in Answer(H) : OpenAs(t[1], ScanH(H), <<t[2], t[3]>>)
+    /\ UNCHANGED <<faulted, dead, s_dead, back>>
 
 \* Vote 163 Q1 ((ap)): an open that declares devices of X it cannot read
 \* dead (MaxDead): any of the unknown votes (the code: every missing slot,
@@ -606,7 +669,8 @@ DeadOpen(X) ==
                      <<X, p[1], p[2]>> \in Answer(H)
                /\ s_dead' = D /\ faulted' = faulted \cup D
                /\ UNCHANGED <<dead, back>>
-               /\ IF DeadLevels /\ p[1] > VQG(X, H)
+               /\ IF \/ DeadLevels /\ Leans(X, H, p)
+                     \/ LevelLeans /\ Short(X, H, p)
                   THEN LevelAs(X, p[1], p[2])
                   ELSE MountAs(X, p[1], p[2], FALSE)
 
@@ -722,6 +786,41 @@ Swap(d) ==
                    opens, commits, pub_g, pub_c, damaged, faulted, faults, dead, s_dead, back,
                    quiet, bad_lost, bad_damaged>>
 
+WriteTargets ==
+    CASE phase = "Res"    -> croster[s_c]
+      [] phase = "FinNew" -> s_next \ s_roster
+      [] phase = "Fin"    -> FinTargets
+      [] phase \in {"Level", "Claim", "CRes", "CFin"} -> s_roster
+      [] OTHER            -> {}
+
+\* A crash in the write of one of a slot's copies (MaxTorn), the slot read
+\* as one that could hold the gen: refuted.
+Tear(d) ==
+    /\ Cardinality(Hids) < MaxTorn
+    /\ d \in WriteTargets \ faulted /\ ring[d][s_gen] = 0
+    /\ ring' = [ring EXCEPT ![d][s_gen] = MaxC + 1]
+    /\ phase' = "Down" /\ quiet' = FALSE /\ s_dead' = {}
+    /\ UNCHANGED <<croster, ctree, next_c, next_t, s_roster, s_next,
+                   s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes,
+                   opens, commits, pub_g, pub_c, damaged, faulted, faults, dead, back, ident,
+                   swaps, bad_lost, bad_damaged>>
+
+\* Between sessions a slot other than its device's newest stops reading, or
+\* reads again (MaxHid at once).
+HideSet(d, g, v) ==
+    /\ phase = "Down" /\ ring' = [ring EXCEPT ![d][g] = v]
+    /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_next,
+                   s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes,
+                   opens, commits, pub_g, pub_c, damaged, faulted, faults, dead, s_dead, back,
+                   ident, swaps, quiet, bad_lost, bad_damaged>>
+Hide(d, g) ==
+    /\ Cardinality(Hids) < MaxHid /\ ~Hid(d, g) /\ HasUb(d)
+    /\ g # DevGen(d) /\ g <= MaxOf({ DevGen(e) : e \in Dev })
+    /\ HideSet(d, g, MaxC + 1 + ring[d][g])
+Unhide(d, g) == MaxHid > 0 /\ Hid(d, g) /\ HideSet(d, g, ring[d][g] - MaxC - 1)
+\* Nothing hidden but what a crash tore.
+SlotsRead == MaxHid = 0 \/ Hids = {}
+
 \* No session open: the one state TLC may stop in (the open budget runs out
 \* there). In a session, Crash is always enabled.
 Terminating == phase = "Down" /\ UNCHANGED vars
@@ -732,7 +831,8 @@ Next ==
                       \/ WriteRes(d) \/ WriteFin(d) \/ WriteClaim(d)
                       \/ WriteCommit(d) \/ Fault(d) \/ Rejoin(d)
                       \/ WriteLevel(d)
-                      \/ Swap(d)
+                      \/ Swap(d) \/ Tear(d)
+                      \/ \E g \in 1..MaxGen : Hide(d, g) \/ Unhide(d, g)
     \/ Crash
     \/ \E X \in Rosters : PlainOpen(X) \/ DeadOpen(X)
     \/ \E H \in SUBSET (Dev \ faulted) : H # {} /\ ScanOpen(H)
@@ -743,7 +843,7 @@ Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
 TypeOK ==
-    /\ ring \in [Dev -> [1..MaxGen -> 0..MaxC]]
+    /\ ring \in [Dev -> [1..MaxGen -> 0..(2 * MaxC + 1)]]
     /\ croster \in [1..MaxC -> SUBSET Dev]
     /\ phase \in Phase /\ s_roster \in SUBSET Dev /\ s_roster # {}
     /\ faulted \subseteq Dev /\ dead \subseteq Dev /\ s_dead \subseteq faulted
@@ -761,7 +861,8 @@ MountIntact == ~bad_damaged
 \* swapped, the scan answers (a member holding only its identity
 \* included: vote 165).
 ScanNotStuck ==
-    (phase = "Down" /\ faulted = {} /\ swaps = 0) => Answer(Dev) # {}
+    (phase = "Down" /\ faulted = {} /\ swaps = 0 /\ SlotsRead)
+        => Answer(Dev) # {}
 
 \* Vote 166: after a crash, the session's roster read without one of its
 \* devices (faulted, or a disk swapped in), the others placed, one
@@ -772,7 +873,7 @@ PickNotStuckUnknown ==
     LET X == s_roster
         H == { d \in Dev \ faulted : Placed(d) }
         t == TopG(X, H)
-    IN  (/\ phase = "Down"
+    IN  (/\ phase = "Down" /\ SlotsRead
          /\ Cardinality(Unk(X, H)) = 1
          /\ Cardinality(Rd(X, H)) >= Q(X)
          /\ t > 0
@@ -784,7 +885,7 @@ PickNotStuckUnknown ==
 \* acknowledged commit is on any device), handed every device of the
 \* session's roster and any others, the scan answers.
 ScanAnswersCurrent ==
-    (phase = "Down" /\ faulted = {} /\ swaps = 0 /\ quiet) =>
+    (phase = "Down" /\ faulted = {} /\ swaps = 0 /\ quiet /\ SlotsRead) =>
         \A S \in SUBSET (Dev \ s_roster) : Answer(s_roster \cup S) # {}
 
 \* (ap): every device read but the dead, every disk swapped in among them
@@ -798,7 +899,7 @@ ScanAnswersCurrent ==
 \* allocator statistics, OPEN-BUGS (ej)), and a lost vote between them is
 \* the documented true tie.
 DeadNotStuck ==
-    (/\ phase = "Down" /\ faulted \subseteq dead \ back
+    (/\ phase = "Down" /\ faulted \subseteq dead \ back /\ SlotsRead
      /\ \A d \in (Old \cup added) \ dead : ident[d])
         => Answer(Dev \ faulted) # {}
 

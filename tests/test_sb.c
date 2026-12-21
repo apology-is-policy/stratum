@@ -2441,7 +2441,9 @@ STM_TEST(sb_gen_read_takes_gens_uberblock_from_any_copy) {
  * unreadable or torn answers STM_EIO, beside a blank copy too (a confirmer
  * whose copies were each damaged): unreadable, torn, read back zero once
  * and then failing, one copy blank and the rest unreadable or torn.
- * Controls: gen itself, and one copy readable. */
+ * Beside two copies blank or of another lap it answers STM_ENOENT, one or
+ * two copies torn or unreadable (a power loss while the copies were
+ * written, OPEN-BUGS (en)). Controls: gen itself, and one copy readable. */
 STM_TEST(sb_gen_read_tells_a_slot_gen_never_reached_from_one_unread) {
     stm_bdev *d = open_test_device("genno", 16 * 1024 * 1024);
     STM_ASSERT(d != NULL);
@@ -2484,6 +2486,22 @@ STM_TEST(sb_gen_read_tells_a_slot_gen_never_reached_from_one_unread) {
     STM_ASSERT_ERR(stm_sb_gen_read(d, 44, &u, NULL), STM_EIO);
     sb_put_gen_m(d, 44, 4);
     STM_ASSERT_OK(stm_sb_gen_read(d, 44, &u, NULL));
+    uint8_t torn[STM_UB_SIZE];
+    for (int lap = 0; lap < 2; lap++) {
+        uint64_t g = lap ? 44u + 63u : 45u;     /* another lap's, or blank */
+        for (uint32_t t = 1; t < STM_UB_COPIES; t++) {
+            memset(torn, 0xa5, sizeof torn);
+            STM_ASSERT_OK(stm_bdev_write(d, sb_copy_off(d, g, t - 1), torn,
+                                         sizeof torn));
+            stm_status want = t < 3 ? STM_ENOENT : STM_EIO;
+            STM_ASSERT_ERR(stm_sb_gen_read(d, g, &u, NULL), want);
+        }
+    }
+    for (uint32_t li = 0; li < 3; li++) {
+        sb_fault_copy(d, 46, li, -1);
+        STM_ASSERT_ERR(stm_sb_gen_read(d, 46, &u, NULL),
+                       li < 2 ? STM_ENOENT : STM_EIO);
+    }
     stm_bdev_close(d);
     unlink(g_tmp_path);
 }

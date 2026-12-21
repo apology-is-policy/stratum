@@ -892,6 +892,7 @@ stm_status stm_sb_gen_read(stm_bdev *d, uint64_t gen, stm_uberblock *out_ub,
     uint32_t si = stm_sb_ring_slot_for_gen(gen);
     bool found = false;
     bool unsettled = false;
+    uint32_t without = 0;
     bool newer = false;
     uint32_t newer_label = 0, newer_version = 0;
     for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
@@ -912,7 +913,9 @@ stm_status stm_sb_gen_read(stm_bdev *d, uint64_t gen, stm_uberblock *out_ub,
         } else if (c == SB_SLOT_VALID && stm_load_le64(ub.ub_gen) == gen) {
             if (!found) *out_ub = ub;
             found = true;
-        } else if (c != SB_SLOT_VALID && c != SB_SLOT_BLANK) {
+        } else if (c == SB_SLOT_VALID || c == SB_SLOT_BLANK) {
+            without++;
+        } else {
             unsettled = true;
         }
     }
@@ -921,5 +924,6 @@ stm_status stm_sb_gen_read(stm_bdev *d, uint64_t gen, stm_uberblock *out_ub,
         return sb_refuse_version(d, newer_label, si, newer_version, 0, why);
     }
     if (found) return STM_OK;
-    return unsettled ? STM_EIO : STM_ENOENT;
+    return unsettled && without < STM_UB_UNWRITTEN_COPIES ? STM_EIO
+                                                          : STM_ENOENT;
 }

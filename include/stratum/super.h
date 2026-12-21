@@ -606,6 +606,15 @@ static inline uint32_t stm_sb_ring_slot_for_gen(uint64_t gen) {
  * STM_UB_COPIES - STM_UB_COPIES_REQUIRED copies without it. */
 #define STM_UB_SETTLE_COPIES  (STM_UB_COPIES - STM_UB_COPIES_REQUIRED + 1u)
 
+/* Copies of a gen's slot that must settle blank, or as another gen, before
+ * stm_sb_gen_read takes it, beside copies torn or unreadable, that this
+ * device never confirmed the gen. Two: a power loss while the copies are
+ * written tears one and leaves the ones after it as they were, so no
+ * healthy device reads as one that may have confirmed the gen; one blank
+ * beside three unreadable may still be a confirmer whose every copy was
+ * damaged, one of them read back as zero. */
+#define STM_UB_UNWRITTEN_COPIES  2u
+
 /* Minimum device size: 4 × labels + some user-data breathing room.
  * Labels are 2 × 256 KiB at head + 2 × 256 KiB at tail, so 1 MiB each
  * end. 8 MiB minimum is conservative. */
@@ -1362,12 +1371,13 @@ stm_status stm_sb_mount_scan_ex(stm_bdev *d, bool one_device,
 /*
  * The uberblock of generation `gen` on `d`, from gen's ring slot, each copy
  * read until it settles: STM_OK with `*out_ub`, the first copy in label
- * order that decodes as gen; STM_ENOENT when none does and every copy
- * settles blank or as another generation of that slot (gen's write never
- * reached this device: a confirmed write replaces every copy, so only a
- * fault on each of them leaves that after one; unless the ring has come
- * round since, which the caller knows from the device's newest); STM_EIO
- * when none does and a copy does not settle or settles torn; STM_EBADVERSION
+ * order that decodes as gen; STM_ENOENT when none does and every copy, or
+ * STM_UB_UNWRITTEN_COPIES of them, settles blank or as another generation
+ * of that slot (this device never confirmed gen: a confirmed write replaces
+ * every copy, so only a fault on each of those leaves that after one;
+ * unless the ring has come round since, which the caller knows from the
+ * device's newest); STM_EIO when none does, fewer settle so, and a copy
+ * does not settle or settles torn; STM_EBADVERSION
  * at a newer build's uberblock, `why`, if not NULL, zeroed and then naming
  * the first such copy in label order as stm_sb_mount_scan_ex's does
  * (best_gen 0). Read by the layout `d`'s mount
