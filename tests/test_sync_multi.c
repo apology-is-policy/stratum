@@ -10800,9 +10800,9 @@ static void count_obs(void *ctx_, bool is_write, uint64_t off, size_t len)
 }
 
 /* The one device that holds the content levelled may hold the last copies of
- * an acknowledged one: the level writes each copy of every device once, two
- * before a flush and two after it, and on a holder never all that held it
- * before that flush. */
+ * an acknowledged one: the level flushes, then writes each copy of every device
+ * once, two before a flush and two after it, and on a holder never all that
+ * held it before that flush. */
 STM_TEST(sync_multi_a_level_never_risks_every_copy_of_a_holder) {
     for (uint32_t torn = 0; torn < STM_UB_COPIES; torn++) {
         stm_bdev *b[3] = {0};
@@ -10837,7 +10837,8 @@ STM_TEST(sync_multi_a_level_never_risks_every_copy_of_a_holder) {
         for (int i = 0; i < 3; i++) {
             uint32_t first = 0;
             for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
-                if (c[i].round[li] != 0) continue;
+                STM_ASSERT(c[i].round[li] == 1u || c[i].round[li] == 2u);
+                if (c[i].round[li] != 1u) continue;
                 first++;
                 if (i == 0 && li < torn) torn_first++;
                 else if (i == 0) held_first++;

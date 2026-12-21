@@ -835,7 +835,10 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      itself, at auth_gen and to every device it writes, until a quorum has
      it written and flushed, and claims after (roster.tla LevelLeans; a dead
      open too, DeadLevels). Each device's copies go down in two rounds of
-     two with a flush after each, those that lack the bytes first
+     two with a flush after each, and one before the first for what a process
+     killed in its own level left in the page cache (all four would be in
+     flight at once): first those that are torn or do not read,
+     then those that lack the bytes, the holders last
      (stm_sb_ub_level_copies): the holders read may be the only ones left of
      an acknowledged content, and a power loss during a rewrite of all four
      copies could take them (test a_level_never_risks_every_copy_of_a_holder);
@@ -844,7 +847,8 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      votes refused every open (test
      sb_a_level_cut_in_either_round_leaves_a_slot_that_reads). One label sector
      that refuses writes at that slot keeps its device from confirming the
-     level: a pool with no device to spare stays read-only until it is replaced.
+     level: a pool with no device to spare stays read-only until that disk's
+     contents are copied to a sound one (a replace needs a writable pool).
      A copy that reads back right is written all the same, and only what the
      open flushed counts (test a_level_counts_only_what_it_flushed): it may
      be a killed process's, or one whose flush failed, in the page cache
@@ -852,7 +856,7 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      first device when the power failed, that device stood two gens past the
      others, and every open refused though no disk had failed
      (quorum_power_buggy.cfg, test a_claim_waits_for_a_quorum_flushed). It
-     costs a mount two flushes a device; one device needs none, its claim's
+     costs a mount three flushes a device; one device needs none, its claim's
      flush covering what came before.
      A slot or a device that did not read can make a content possible too.
      Claimed at once, a claim cut on one device outlived the vote it was
