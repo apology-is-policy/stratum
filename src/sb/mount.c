@@ -126,16 +126,17 @@ stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
 /* Whether copy (li, si) settles, whatever it holds: not torn, nor unreadable. */
 static bool sb_copy_settles(stm_bdev *d, uint32_t li, uint32_t si);
 
-/* Two rounds of half of the copies, each written and then flushed: first those
- * that do not settle, then those that lack `ub`'s bytes, then the holders. So
- * every copy is written here, whatever it read as, and a power loss has at most
- * half of them in flight. Torn in the first round, they leave two that say what
- * the slot said: both settle, or, where three did not, one is the fourth. Torn
- * in the second, two that hold the bytes. Without the first rank a cut could
- * take two copies that settled beside two that did not, and with all four in
- * flight the slot of a device that held none of the bytes; either then counts
- * as one that may have confirmed, and two contents that its vote could each
- * complete refuse every open. A first round that fails leaves the others. */
+/* A flush, then two rounds of half of the copies, each written and flushed:
+ * first those that do not settle, then those that lack `ub`'s bytes, then the
+ * holders. So every copy is written here, whatever it read as, and a power loss
+ * has at most half of them in flight: the flush is for the copies a process
+ * killed in this function left in the page cache, where they read as written.
+ * Torn in the first round, they leave two that say what the slot said: both
+ * settle, or, where three did not, one is the fourth. Torn in the second, two
+ * that hold the bytes. A cut that took two copies that settled beside two that
+ * did not, or all four, would leave a slot that counts as one that may have
+ * confirmed, and two contents that its vote could each complete refuse every
+ * open. A first round that fails leaves the others. */
 _Static_assert(STM_UB_COPIES_REQUIRED == STM_UB_COPIES,
                "a round that lost a copy could still confirm");
 _Static_assert(STM_UB_COPIES - STM_UB_COPIES / 2u >= STM_UB_UNWRITTEN_COPIES,
@@ -150,6 +151,8 @@ stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot_idx,
 
     uint8_t buf[STM_UB_SIZE];
     s = stm_ub_encode(ub, buf, sizeof buf);
+    if (s != STM_OK) return s;
+    s = stm_bdev_fsync(d);
     if (s != STM_OK) return s;
 
     enum { UNSETTLED, LACKS, HOLDS, RANKS };
