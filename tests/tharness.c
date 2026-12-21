@@ -648,7 +648,10 @@ int stm_test_run_one(const stm_test_entry *e)
     g_paths_base = g_paths_n;
     pthread_mutex_unlock(&g_paths_mu);
     if (test_dir_make((long)getpid(), n_in_place++)) {
+        /* In place a failure is counted, within an isolated test too. */
+        const bool ends = atomic_exchange(&g_ends_at_failure, false);
         e->t_func();
+        atomic_store(&g_ends_at_failure, ends);
         test_dir_drop();
     } else {
         atomic_fetch_add(&g_failures, 1u);
