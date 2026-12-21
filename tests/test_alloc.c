@@ -1365,6 +1365,54 @@ STM_TEST(alloc_a_loaded_tree_keeps_its_single_blocks_out_of_the_room) {
     unlink(g_tmp_path);
 }
 
+/* A load replaces what the handle holds: one attached or opened again has its
+ * last session's content still. One that fails changes nothing. */
+STM_TEST(alloc_a_load_replaces_what_the_handle_holds) {
+    make_tmp("reload");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    uint64_t r1 = 0, r2 = 0, r3 = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &r1));
+    STM_ASSERT_OK(stm_alloc_reserve(a, 16u, 0, &r2));
+    STM_ASSERT_OK(stm_alloc_free(a, r2, 2));
+    STM_ASSERT_OK(stm_alloc_commit(a, 1));
+    uint64_t root = 0;
+    uint8_t  root_csum[32] = { 0 };
+    STM_ASSERT_OK(stm_alloc_get_tree_root(a, &root, root_csum));
+    stm_alloc_stats at_commit, st, tree;
+    STM_ASSERT_OK(stm_alloc_stats_get(a, &at_commit));
+    STM_ASSERT_EQ(at_commit.data_allocated_blocks, 8u);
+    STM_ASSERT_EQ(at_commit.data_pending_blocks, 16u);
+
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &r3));     /* in no commit */
+    uint8_t wrong[32];
+    memset(wrong, 0x5A, sizeof wrong);
+    STM_ASSERT(stm_alloc_load_tree_at(a, root, /*gen=*/ 1, wrong) != STM_OK);
+    STM_ASSERT_OK(stm_alloc_stats_get(a, &st));
+    STM_ASSERT_EQ(st.data_allocated_blocks, 12u);
+    STM_ASSERT_EQ(st.data_pending_blocks, 16u);
+
+    for (int i = 0; i < 2; i++) {
+        STM_ASSERT_OK(stm_alloc_load_tree_at(a, root, /*gen=*/ 1, root_csum));
+        STM_ASSERT_OK(stm_alloc_stats_get(a, &st));
+        STM_ASSERT_OK(stm_alloc_stats_scan_for_test(a, &tree));
+        STM_ASSERT_EQ(tree.data_allocated_blocks, 8u);
+        STM_ASSERT_EQ(st.data_allocated_blocks, 8u);
+        STM_ASSERT_EQ(st.data_pending_blocks, 16u);
+        STM_ASSERT_EQ(st.n_allocated_ranges, 1u);
+        STM_ASSERT_EQ(st.n_pending_ranges, 1u);
+        STM_ASSERT_EQ(st.data_free_blocks, at_commit.data_free_blocks);
+    }
+    /* Listed once, the pending run is swept once. */
+    STM_ASSERT_OK(stm_alloc_commit(a, 3));
+    STM_ASSERT_OK(stm_alloc_stats_get(a, &st));
+    STM_ASSERT_EQ(st.data_pending_blocks, 0u);
+    STM_ASSERT_EQ(st.data_free_blocks, (uint64_t)TEST_DATA_TOTAL_BLOCKS - 8u);
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 /* Holds (stm_alloc_pin, stm_alloc_barrier_raise). A pin keeps a PENDING
  * run from the sweep until its last unpin; the first commit after that
  * sweeps it. */

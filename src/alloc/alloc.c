@@ -942,6 +942,22 @@ static int alloc_pending_rebuild_cb(const void *key, size_t key_len,
     return 0;
 }
 
+/* No pending range and nothing counted: what a load fills in. */
+static void alloc_counts_drop_locked(stm_alloc *a)
+{
+    pending_entry *e = a->pending_head;
+    while (e) {
+        pending_entry *next = e->next;
+        free(e);
+        e = next;
+    }
+    a->pending_head     = NULL;
+    a->pending_count    = 0;
+    a->pending_blocks   = 0;
+    a->allocated_blocks = 0;
+    a->allocated_ranges = 0;
+}
+
 stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
                                     uint64_t root_gen,
                                     const uint8_t expected_root_csum[32])
@@ -965,11 +981,26 @@ stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
         alloc_unlock(a);
         return STM_EINVAL;    /* no key installed — mandatory in v2 */
     }
+    /* The tree read is the whole content. A handle attached or opened again
+     * still has its last session's, and read on top of that each range would
+     * be counted twice, with one pending entry more. */
+    stm_btree_mt *loaded = NULL;
+    stm_btree_opts opts = stm_btree_opts_default();
+    stm_status s = stm_btree_mt_new(&opts, &loaded);
+    if (s != STM_OK) {
+        alloc_unlock(a);
+        return s;
+    }
     store_ctx scx = { .boot = a->boot, .bdev = a->bdev, .device_id = a->device_id };
-    stm_status s = stm_btree_store_deserialize(a->tree, root_paddr, root_gen,
+    s = stm_btree_store_deserialize(loaded, root_paddr, root_gen,
                                                  expected_root_csum,
                                                  &ALLOC_STORE_VT, &scx, &cx);
-    if (s == STM_OK) {
+    if (s != STM_OK) {
+        stm_btree_mt_free(loaded);
+    } else {
+        stm_btree_mt_free(a->tree);
+        a->tree = loaded;
+        alloc_counts_drop_locked(a);
         a->current_tree_root = root_paddr;
         a->current_tree_gen  = root_gen;
         memcpy(a->current_tree_csum, expected_root_csum, 32);
@@ -1004,17 +1035,7 @@ stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
              * pending list is in an inconsistent state — caller
              * (typically stm_sync_open) treats this as a mount
              * failure and discards the handle. */
-            pending_entry *e = a->pending_head;
-            while (e) {
-                pending_entry *next = e->next;
-                free(e);
-                e = next;
-            }
-            a->pending_head   = NULL;
-            a->pending_count  = 0;
-            a->pending_blocks = 0;
-            a->allocated_blocks = 0;
-            a->allocated_ranges = 0;
+            alloc_counts_drop_locked(a);
             alloc_unlock(a);
             return rs;
         }
@@ -1026,7 +1047,7 @@ stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
         alloc_check_counters_locked(a, "load");
 #endif
 
-        /* Accel was empty (new handle); rebuild on first query. */
+        /* Rebuilt on first query. */
         accel_invalidate_locked(a);
     }
     alloc_unlock(a);

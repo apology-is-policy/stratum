@@ -158,6 +158,8 @@ stm_status stm_alloc_open_blank(stm_bdev *d, stm_alloc **out_alloc);
  * pool_uuid + device_uuid; otherwise STM_EINVAL. The load drives
  * AEAD decryption of every node under that ctx.
  *
+ * What the handle held is replaced; a load that fails changes nothing.
+ *
  * Returns STM_ECORRUPT on node read / csum / Merkle / ordering
  * failures, STM_EBADTAG on AEAD tag verification failure,
  * STM_ENOTSUPPORTED if the on-disk tree exceeds two levels.
