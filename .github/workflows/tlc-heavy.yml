@@ -12,15 +12,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {cfg: ubcopies_cache_buggy, how: sim1}
-          - {cfg: ubcopies_cache_buggy, how: sim2}
-          - {cfg: ubcopies_cache_buggy, how: sim3}
-          - {cfg: cb_f2, how: sim1}
-          - {cfg: cb_opens4, how: sim1}
-          - {cfg: cb_lap, how: sim1}
-          - {cfg: cb_absent, how: sim1}
-          - {cfg: cb_two, how: bfs}
-          - {cfg: cb_whole, how: bfs}
+          - {cfg: cb2w_f0, how: bfs}
+          - {cfg: cb2w_f1, how: bfs}
+          - {cfg: cb2w_retry, how: bfs}
+          - {cfg: cb2w_retry, how: sim1}
+          - {cfg: cb2w_lap, how: sim1}
+          - {cfg: cb3w, how: bfs}
     steps:
       - uses: actions/checkout@v4
       - run: |
@@ -31,4 +28,4 @@ jobs:
           a=$(date +%s)
           timeout 1200 java -XX:+UseParallelGC -Xmx12g -cp /tmp/t.jar tlc2.TLC $x -workers 4 -config $c.cfg ubcopies.tla > /tmp/o 2>&1; r=$?
           echo "TLC $c $h rc=$r $(( $(date +%s) - a )) s; $(grep -E 'is violated|No error has|rror:' /tmp/o | head -1); $(grep -E 'states (found|checked|generated)|Progress' /tmp/o | tail -1)"
-          grep -A900 'is violated' /tmp/o | grep -E '^State' | tail -1
+          grep -A2000 'is violated' /tmp/o | grep -vE '^$' | cut -c1-900 | head -420
