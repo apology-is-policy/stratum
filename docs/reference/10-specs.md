@@ -428,22 +428,26 @@ With the level on `quorum_stale.cfg` holds (456 states), and
 `quorum_stale_free_buggy` and `quorum_stale_unsure_buggy`, one constant away
 each, fail `MountIntact` at the first mount. Over two rosters no cfg turns
 the step down off alone.
-`ClaimRulesOutFinal` (OPEN-BUGS (ex)): a final beside a claim, a level or a
-reservation of its gen (`RuledOut`) was never acknowledged (07-sb-sync, "Mount
-flow", has the argument; it rests on `NewestNearAuth`'s bound, not on the level:
-`quorum_ex3_nolevel.cfg`); and contents that are no final count together where
-they name one tree (`OneTree`). A final is a content of its own
-(`FinTwin`), as its bytes tell it in the code. `MountNotStuckGone`: with as many
-devices gone as leave a quorum, and every other slot read, the mount can pick;
-`MountNotStuckWithin`: with slots of the tree's gen unread too, gone and unread
-within the tolerance. The `quorum_ex3*` cfgs (three devices) and
-`quorum_ex5*` (five) hold both; `quorum_ex3_off_buggy` and
-`quorum_ex5_cut_off_buggy`, without the rule, fail `MountNotStuckGone`: a final
-and a claim cut over it, each with one holder, and the devices gone make a quorum
-for either. `quorum_ex3_apart_buggy`, which counts a claim and a reservation of one
-tree apart, fails it too: the mount need not choose between them, and could not.
-`quorum_ex3_claim_buggy`, which rules out the claim and not the final, fails
+`SettleTies` (OPEN-BUGS (ex)): of contents of one gen that could each have been
+acknowledged, a final is not the one beside a claim, a level or a reservation, and
+the others are one where they name one tree (`Tied`, `OneTree`; 07-sb-sync, "Mount
+flow", has the argument, which needs no level: `quorum_ex3_nolevel.cfg`). A final is
+a content of its own (`FinTwin`), as its bytes tell it in the code.
+`MountNotStuckGone`: with as many devices gone as leave a quorum, and every other
+slot read, the mount can pick; `MountNotStuckWithin`: with slots of the tree's gen
+unread too, gone and unread within the tolerance. The `quorum_ex3*` cfgs (three
+devices) and `quorum_ex5*` (five) hold both. Without the rule `quorum_ex3_off_buggy`
+and `quorum_ex5_cut_off_buggy` fail `MountNotStuckGone`: a final and a claim cut
+over it, each with one holder, and the devices gone make a quorum for either.
+`quorum_ex3_apart_buggy`, for which a claim and a reservation of one tree are two,
+fails it too. `quorum_ex3_claim_buggy`, which settles a tie for the final, fails
 `MountKeepsPublished`: the claim was acknowledged over a final no quorum held.
+`DeadOpens`: an open may declare the devices it cannot read dead, writes at a gen
+that leans on them, and they may come back (`stm_sync_open_dead`). `quorum_ex5_dead`
+starts where `quorum_cut.tla` does and holds; `quorum_ex5_dead_struck_buggy`, which
+puts every final beside a claim out and not only one in a tie, fails
+`MountNotStuckGone` (review ex r1 P1-1): the dead open had put the final on a quorum,
+the next open went on from the older tree, and their claims are two trees at one gen.
 `PowerLoss` puts every write in a cache until its device is flushed
 (`disk`, `WriteBack`): a crash keeps what is readable, `PowerCut` only the
 media, and a write counts once flushed. `quorum_power.cfg` (three devices),
@@ -749,10 +753,9 @@ each answer could have been acknowledged at its own gen.
 `LevelLeans` (OPEN-BUGS (ej)): a writable open of a roster of more than one
 device writes its content at the gen it took until a quorum holds it, then
 claims.
-`ClaimRulesOutFinal` (OPEN-BUGS (ex)) is `quorum.tla`'s rule, the contents
-read on the devices the pick reads: a final is the first content of its tree, and
-two contents are one where the roster is one too (`SameTree`), which is what
-`MountKeepsPublished` asks of a mount at the published gen.
+`SettleTies` (OPEN-BUGS (ex)) is `quorum.tla`'s rule: a final is the first content
+of its tree, and two contents are one where the roster is one too (`SameTree`), which
+is what `MountKeepsPublished` asks of a mount at the published gen.
 `ScanNotStuckGone`: with as many devices gone as every roster written can do
 without, the scan answers.
 `MaxHid` slots do not read at once (never a device's newest, as in

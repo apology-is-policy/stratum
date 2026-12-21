@@ -10866,6 +10866,13 @@ static void five_cut(stm_bdev *b[5], uint64_t g, bool claimed, uint64_t *dp)
     stm_alloc *a = NULL;
     stm_sync *s = v5_sync(5, b, &p, &a);                           /* 1 */
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, dp));
+    if (g == 2) {
+        /* All that a reservation may have changed since the last final. */
+        uint8_t scrub[64];
+        memset(scrub, 0x5A, sizeof scrub);
+        STM_ASSERT_OK(stm_sync_set_scrub_durable_bytes(s, scrub));
+        STM_ASSERT_OK(stm_pool_fail_device(p, 4));
+    }
     STM_ASSERT_ERR(commit_failing_on(s, b, 5, g, 0x19u), STM_EQUORUM);
     drop_sync(&s);
     drop_alloc(&a);
@@ -10880,7 +10887,10 @@ static void five_cut(stm_bdev *b[5], uint64_t g, bool claimed, uint64_t *dp)
         STM_ASSERT(g == 3 ? stm_load_le64(u1.ub_repair_log_root_gen) != g &&
                             stm_load_le64(u2.ub_repair_log_root_gen) == g
                           : stm_load_le64(u1.ub_free_blocks) !=
-                            stm_load_le64(u2.ub_free_blocks));
+                            stm_load_le64(u2.ub_free_blocks) &&
+                            memcmp(u1.ub_scrub_state, u2.ub_scrub_state, 64) != 0 &&
+                            memcmp(u1.ub_roster, u2.ub_roster,
+                                   sizeof u1.ub_roster) != 0);
     }
     for (size_t i = 0; i < 5; i++)
         STM_ASSERT_EQ(holds_gen(b[i], g), i == 1 || i == 2);

@@ -920,11 +920,10 @@ ScanAnswersCurrent ==
 \* declared device that came back is read). A remove of a dead device that
 \* crashed mid-change included (OwnRoster). A declared device that came
 \* back and is lost again is an ordinary fault until a dead open declares
-\* it again (back): a cut claim and a cut reservation at one gen are two
-\* contents (review round 3 R3-F1), in the code too unless the session
-\* allocated nothing between them (a reservation stamps the session's
-\* allocator statistics, OPEN-BUGS (ej)), and a lost vote between them is
-\* the documented true tie.
+\* it again (back): two trees cut at one gen are two contents, and a lost
+\* vote between them is the documented true tie. (A cut claim and a cut
+\* reservation of one tree were one too, review round 3 R3-F1, until
+\* SettleTies.)
 DeadNotStuck ==
     (/\ phase = "Down" /\ faulted \subseteq dead \ back /\ SlotsRead
      /\ \A d \in (Old \cup added) \ dead : ident[d])

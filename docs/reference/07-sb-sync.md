@@ -747,11 +747,11 @@ Two devices can leave such a pool: two that each fail a write or a
 flush, or one that does and another out of a session, with the power lost twice
 around them, which is past what three tolerate.
 
-Five that lose two at once are not among them, by what the pick knows of a claim
-rather than by an order of writes (OPEN-BUGS (ex), "Mount flow" below): a crash
-leaves a commit's reservation or final on two devices, the next open dies when its
-claim has taken over the first, and two that never took the gen are gone. Each
+Five that lose two at once need more than an order of writes (OPEN-BUGS (ex)): a
+crash leaves a commit's reservation or final on two devices, the next open dies when
+its claim has taken over the first, and two that never took the gen are gone. Each
 content has one holder and two votes nobody can read, a quorum of three for either.
+What the pick knows of a claim settles it ("Mount flow" below).
 
 Models: `ubcopies.tla` (10-specs), one roster of two, three and five devices, one
 of them lost (`OneGone`). Tests:
@@ -1017,26 +1017,30 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      final as possibly acknowledged through the missing vote, which the
      final's own roster no longer holds, and no roster's pick ever took
      its own content again (roster_dead_ownx_buggy.cfg).
-     Two things are known without a count (OPEN-BUGS (ex), quorum.tla and
-     roster.tla ClaimRulesOutFinal). A final beside a claim, a level or a
-     reservation of its gen g, on any device read, was never acknowledged.
-     Those are written at g only while a quorum holds g - 1 or a newer gen.
-     So the final is the older: a later open that writes reads one of those
-     devices and refuses unless it takes g - 2 or more (step 2's bound), and
-     its session's first final is three gens above the gen it takes. And the
-     open whose session wrote the other read a quorum and mounted no content
-     of g, where an acknowledged final is one that could have been. (Every
-     build whose pools this one opens has the bound; the level below is not
-     needed.) A final is told by its bytes: it alone
-     stamps ub_repair_log_root_gen with its own gen (sync_ub_is_final;
-     sb/mount.c holds the proof to the versions decoded). And a claim, a
-     level and a reservation that name the same trees under rosters a pick
-     reads alike count together (sync_ub_counts_as): they differ in the
-     allocator's totals, the scrub's state and a slot's state that is no
-     vote, so either is the tree to mount. Without either of the two, five
-     devices that lost two after two crashes refused every open for good
-     (quorum_ex5_cut_off_buggy.cfg, quorum_ex3_apart_buggy.cfg, test
-     five_devices_two_crashes_and_two_gone_still_open).
+     Two groups that could each have been are a tie, and some ties settle
+     (`sync_settle_tie`, OPEN-BUGS (ex), quorum.tla and roster.tla
+     SettleTies). A final is not the one beside a claim, a level or a
+     reservation of that gen: the session that wrote the other there first
+     read a quorum and mounted no content of the gen, and an acknowledged
+     final would have been possible to it. The bytes tell a final: it alone
+     stamps ub_repair_log_root_gen with its own gen (`sync_ub_is_final`;
+     sb/mount.c holds the proof to the versions decoded). The others are one
+     where they name the same trees under rosters a pick reads alike
+     (`sync_ub_same_trees`): a reservation and a claim over one base differ in
+     the allocator's totals, the scrub's state and a slot's state that is no
+     vote, and the one more devices hold is taken. Two trees still refuse.
+     Without this, five devices that lost two after two crashes refused every
+     open for good (quorum_ex5_cut_off_buggy.cfg,
+     quorum_ex3_apart_buggy.cfg, test
+     five_devices_two_crashes_and_two_gone_still_open). It asks nothing where
+     one group alone could have been, so it changes a refusal and no other
+     pick. Asked of every final beside a claim, it dropped one that a dead
+     open had since put on a quorum; the next open went on from the older
+     tree, and its claim and the dead open's were two trees at one gen
+     (quorum_ex5_dead_struck_buggy.cfg, test
+     a_final_a_dead_open_levelled_stands). Past the tolerance a tie that
+     settles mounts where a refusal stood, by the accident of the tie: three
+     devices of five impaired can bring back a tree a later claim freed.
      A content no
      device read holds could have been too when the hidden devices and
      the unknown votes reach a quorum of the roster picked
@@ -1183,9 +1187,10 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      A pool whose live devices sit at different gens (a write some took
      and others missed, then a crash) with a slot missing opens
      read-only at the newest gen at which one content could have been
-     acknowledged (step 2; roster.tla PickNotStuckUnknown), and refuses
-     every open (STM_EIO) when two could have been there: the missing
-     slot is an unknown vote that could decide between them.
+     acknowledged (step 2; roster.tla PickNotStuckUnknown), or two that
+     settle (step 3), and refuses every open (STM_EIO) when two that do
+     not could have been there: the missing slot is an unknown vote that
+     could decide between them.
      If quorum confirmed it, and every device the claim needs did:
          auth_gen := claim_gen.
          current_gen := claim_gen + 2            // next commit's target
@@ -1283,8 +1288,7 @@ commit at the answer's gen or above (roster.tla Poison "acknamed",
   acknowledged at the answer's gen or the one above: its unknown votes
   alone are a quorum of it, or devices read hold one at that gen and,
   with the unknown votes and the devices whose copies of that gen read
-  neither blank nor valid, reach its quorum (contents counted, and a final
-  beside a claim left out, as the pick does, over that roster's devices); and
+  neither blank nor valid, reach its quorum; and
 - a handle's newest uberblock carries it at the answer's gen less one or
   above.
 
