@@ -10638,30 +10638,144 @@ STM_TEST(sync_multi_one_live_device_whose_uberblocks_name_another_slot_is_refuse
     }
 }
 
-/* An open of o's pool with every copy of gen's uberblock failing on the
- * devices of `mask` (bit i: b[i]), then closed: a crash after the claim
- * the others took. */
+/* The writes of up to five devices in the order they were made, each with the
+ * bytes it replaced and every device's flushes before it. A write of fail_gen's
+ * copies fails on the devices of fail_mask, from each one's fail_from-th (0 the
+ * first), fail_times of them (0: every one). `late`: logged from the first write
+ * of from_gen's on. */
+enum { CUT_DEVS = 5, CUT_WRITES = 1024, CUT_GENS = 16 };
+typedef struct {
+    size_t   dev, len;
+    uint64_t off, gen;                 /* the gen of a copy's slot, else 0 */
+    uint32_t li;
+    uint64_t flushes[CUT_DEVS];
+    uint8_t *was, *now;
+} cut_write;
+typedef struct {
+    stm_bdev *const *b;
+    size_t    nd, n, made;             /* logged; of those, in the files now */
+    cut_write w[CUT_WRITES];
+    uint64_t  start[CUT_DEVS], end[CUT_DEVS];
+    uint64_t  from_gen;                /* cut_each: once this gen is begun */
+    uint64_t  fail_gen;
+    unsigned  fail_mask, fail_from, fail_times, met[CUT_DEVS];
+    bool      late, full;
+} cut_log;
+typedef struct { cut_log *l; size_t dev; } cut_dev;
+
+static void cut_flushes(const cut_log *l, uint64_t f[CUT_DEVS])
+{
+    for (size_t i = 0; i < CUT_DEVS; i++) {
+        f[i] = 0;
+        if (i < l->nd && l->b[i]) stm_bdev_io_stats(l->b[i], NULL, NULL, &f[i]);
+    }
+}
+
+static void cut_seen(void *ctx_, bool is_write, uint64_t off, size_t len)
+{
+    const cut_dev *c = ctx_;
+    cut_log *l = c->l;
+    if (!is_write) return;
+    uint64_t gen = 0;
+    uint32_t at = 0;
+    for (uint64_t g = 1; g < CUT_GENS; g++)
+        for (uint32_t li = 0; li < STM_UB_COPIES; li++)
+            if (off == gen_copy_off(g, li)) {
+                gen = g;
+                at = li;
+            }
+    if (gen != 0 && gen == l->fail_gen && (l->fail_mask >> c->dev & 1u)) {
+        const unsigned nth = l->met[c->dev]++;
+        if (nth >= l->fail_from &&
+            (l->fail_times == 0 || nth - l->fail_from < l->fail_times)) {
+            stm_bdev_inject_fail_after(l->b[c->dev], 1);
+            return;
+        }
+    }
+    if (l->late && l->n == 0 && gen != l->from_gen) return;
+    if (l->n == CUT_WRITES) {
+        l->full = true;
+        return;
+    }
+    cut_write *w = &l->w[l->n++];
+    *w = (cut_write){ .dev = c->dev, .len = len, .off = off, .gen = gen, .li = at };
+    cut_flushes(l, w->flushes);
+    w->was = malloc(len);
+    w->now = malloc(len);
+    STM_ASSERT(w->was && w->now);
+    STM_ASSERT_OK(stm_bdev_read(l->b[c->dev], off, w->was, len));
+}
+
+static void cut_log_begin(cut_log *l, stm_bdev *const b[], size_t nd,
+                          cut_dev c[CUT_DEVS], stm_bdev_io_observer o[CUT_DEVS])
+{
+    l->b = b;
+    l->nd = nd;
+    l->n = l->made = 0;
+    l->full = false;
+    STM_ASSERT(nd <= CUT_DEVS);
+    cut_flushes(l, l->start);
+    for (size_t i = 0; i < nd; i++) {
+        c[i] = (cut_dev){ l, i };
+        o[i] = (stm_bdev_io_observer){ cut_seen, &c[i] };
+        if (b[i]) stm_bdev_set_io_observer_for_test(b[i], &o[i]);
+    }
+}
+
+static void cut_log_end(cut_log *l)
+{
+    for (size_t i = 0; i < l->nd; i++)
+        if (l->b[i]) stm_bdev_set_io_observer_for_test(l->b[i], NULL);
+    cut_flushes(l, l->end);
+    l->made = l->n;
+    STM_ASSERT(!l->full);
+}
+
+static void cut_log_free(cut_log *l)
+{
+    for (size_t j = 0; j < l->n; j++) {
+        free(l->w[j].was);
+        free(l->w[j].now);
+    }
+    l->n = l->made = 0;
+}
+
+static void cut_unwrite(cut_log *l, cut_write *w)
+{
+    STM_ASSERT_OK(stm_bdev_read(l->b[w->dev], w->off, w->now, w->len));
+    STM_ASSERT_OK(stm_bdev_write(l->b[w->dev], w->off, w->was, w->len));
+}
+
+/* An open of o's pool, then closed, that a crash cut in its claim, at `gen`: the
+ * claim is on the devices out of `mask` (bit i: b[i]) alone, and nothing it wrote
+ * after is on any. An open writes the devices in an order of its own and stops
+ * where no quorum is left; one of a build before that did neither, and pools it
+ * left are about. So it is let through, and what a crash took is put back. Gen 0:
+ * an open that no crash cut. */
 static stm_status cut_open(stm_pool_open_opts *o, stm_bdev *b[], size_t nd,
                            uint64_t gen, unsigned mask)
 {
-    gens_obs_ctx c[8];
-    stm_bdev_io_observer ob[8];
-    STM_ASSERT(nd <= 8);
-    for (size_t i = 0; i < nd; i++) {
-        c[i] = (gens_obs_ctx){ gen, gen, b[i] };
-        ob[i] = (stm_bdev_io_observer){ gens_obs, &c[i] };
-        if ((mask >> i) & 1u) stm_bdev_set_io_observer_for_test(b[i], &ob[i]);
-    }
+    static cut_log l;
+    memset(&l, 0, sizeof l);
+    l.late = true;
+    l.from_gen = gen;
+    cut_dev d[CUT_DEVS];
+    stm_bdev_io_observer ob[CUT_DEVS];
     stm_pool *p = NULL;
     stm_alloc *a = NULL;
     stm_sync *s = NULL;
     reopen_pool(o, &p, &a);
+    if (gen != 0) cut_log_begin(&l, b, nd, d, ob);
     stm_status st = stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
-    for (size_t i = 0; i < nd; i++)
-        if ((mask >> i) & 1u) stm_bdev_set_io_observer_for_test(b[i], NULL);
     drop_sync(&s);
     drop_alloc(&a);
     drop_pool(&p);
+    if (gen == 0) return st;
+    cut_log_end(&l);
+    STM_ASSERT(l.n >= nd * STM_UB_COPIES);
+    for (size_t j = l.n; j-- > 0;)
+        if (l.w[j].gen != gen || ((mask >> l.w[j].dev) & 1u)) cut_unwrite(&l, &l.w[j]);
+    cut_log_free(&l);
     return st;
 }
 
@@ -10695,9 +10809,9 @@ static void cut_add_ex(const char *tag, stm_bdev *b[5], unsigned claim_fail)
         STM_ASSERT_EQ(holds_gen(b[i], 3), i == 1 || i == 4);
     stm_pool_open_opts old;
     optsn(&old, b, 4);
-    STM_ASSERT(cut_open(&old, b, 4, 3, claim_fail) != STM_OK);
+    STM_ASSERT_OK(cut_open(&old, b, 4, 3, claim_fail));
     for (size_t i = 0; i < 4; i++)
-        if (!((claim_fail >> i) & 1u)) STM_ASSERT(holds_gen(b[i], 3));
+        STM_ASSERT_EQ(holds_gen(b[i], 3), i == 1 || !((claim_fail >> i) & 1u));
 }
 
 static void cut_add(const char *tag, stm_bdev *b[5])
@@ -11307,112 +11421,6 @@ STM_TEST(sync_multi_two_devices_never_open_a_final_another_roster_freed) {
 /* ========================================================================= */
 /* OPEN-BUGS (eq), specs/ubcopies.tla: a slot's copies in flight.              */
 /* ========================================================================= */
-
-/* The writes of up to five devices in the order they were made, each with the
- * bytes it replaced and every device's flushes before it. A write of fail_gen's
- * copies fails on the devices of fail_mask, from each one's fail_from-th (0 the
- * first), fail_times of them (0: every one). */
-enum { CUT_DEVS = 5, CUT_WRITES = 1024, CUT_GENS = 16 };
-typedef struct {
-    size_t   dev, len;
-    uint64_t off, gen;                 /* the gen of a copy's slot, else 0 */
-    uint32_t li;
-    uint64_t flushes[CUT_DEVS];
-    uint8_t *was, *now;
-} cut_write;
-typedef struct {
-    stm_bdev *const *b;
-    size_t    nd, n, made;             /* logged; of those, in the files now */
-    cut_write w[CUT_WRITES];
-    uint64_t  start[CUT_DEVS], end[CUT_DEVS];
-    uint64_t  from_gen;                /* cut_each: once this gen is begun */
-    uint64_t  fail_gen;
-    unsigned  fail_mask, fail_from, fail_times, met[CUT_DEVS];
-    bool      full;
-} cut_log;
-typedef struct { cut_log *l; size_t dev; } cut_dev;
-
-static void cut_flushes(const cut_log *l, uint64_t f[CUT_DEVS])
-{
-    for (size_t i = 0; i < CUT_DEVS; i++) {
-        f[i] = 0;
-        if (i < l->nd && l->b[i]) stm_bdev_io_stats(l->b[i], NULL, NULL, &f[i]);
-    }
-}
-
-static void cut_seen(void *ctx_, bool is_write, uint64_t off, size_t len)
-{
-    const cut_dev *c = ctx_;
-    cut_log *l = c->l;
-    if (!is_write) return;
-    uint64_t gen = 0;
-    uint32_t at = 0;
-    for (uint64_t g = 1; g < CUT_GENS; g++)
-        for (uint32_t li = 0; li < STM_UB_COPIES; li++)
-            if (off == gen_copy_off(g, li)) {
-                gen = g;
-                at = li;
-            }
-    if (gen != 0 && gen == l->fail_gen && (l->fail_mask >> c->dev & 1u)) {
-        const unsigned nth = l->met[c->dev]++;
-        if (nth >= l->fail_from &&
-            (l->fail_times == 0 || nth - l->fail_from < l->fail_times)) {
-            stm_bdev_inject_fail_after(l->b[c->dev], 1);
-            return;
-        }
-    }
-    if (l->n == CUT_WRITES) {
-        l->full = true;
-        return;
-    }
-    cut_write *w = &l->w[l->n++];
-    *w = (cut_write){ .dev = c->dev, .len = len, .off = off, .gen = gen, .li = at };
-    cut_flushes(l, w->flushes);
-    w->was = malloc(len);
-    w->now = malloc(len);
-    STM_ASSERT(w->was && w->now);
-    STM_ASSERT_OK(stm_bdev_read(l->b[c->dev], off, w->was, len));
-}
-
-static void cut_log_begin(cut_log *l, stm_bdev *const b[], size_t nd,
-                          cut_dev c[CUT_DEVS], stm_bdev_io_observer o[CUT_DEVS])
-{
-    l->b = b;
-    l->nd = nd;
-    l->n = l->made = 0;
-    l->full = false;
-    STM_ASSERT(nd <= CUT_DEVS);
-    cut_flushes(l, l->start);
-    for (size_t i = 0; i < nd; i++) {
-        c[i] = (cut_dev){ l, i };
-        o[i] = (stm_bdev_io_observer){ cut_seen, &c[i] };
-        if (b[i]) stm_bdev_set_io_observer_for_test(b[i], &o[i]);
-    }
-}
-
-static void cut_log_end(cut_log *l)
-{
-    for (size_t i = 0; i < l->nd; i++)
-        if (l->b[i]) stm_bdev_set_io_observer_for_test(l->b[i], NULL);
-    cut_flushes(l, l->end);
-    l->made = l->n;
-    STM_ASSERT(!l->full);
-}
-
-static void cut_log_free(cut_log *l)
-{
-    for (size_t j = 0; j < l->n; j++) {
-        free(l->w[j].was);
-        free(l->w[j].now);
-    }
-    l->n = l->made = 0;
-}
-
-static void cut_unwrite(cut_log *l, cut_write *w)
-{
-    STM_ASSERT_OK(stm_bdev_read(l->b[w->dev], w->off, w->now, w->len));
-    STM_ASSERT_OK(stm_bdev_write(l->b[w->dev], w->off, w->was, w->len));
-}
 
 /* The files as they were after the log's first k writes. */
 static void cut_back_to(cut_log *l, size_t k)
