@@ -11679,10 +11679,10 @@ static void cut_after_op(void *ctx, bool ended)
     c->then = then0;
 }
 
-enum { CUT_PLAIN, CUT_PLAIN_2, CUT_PLAIN_4, CUT_FINAL_FAILS, CUT_FAULTED_1,
-       CUT_LAP_1, CUT_LAP_2, CUT_LAP_FAULTED_1, CUT_ADD, CUT_ADD_FAILS,
-       CUT_REMOVE_2, CUT_REMOVE_FAULTED_2, CUT_REMOVE_1_FINAL,
-       CUT_REMOVE_1_RESERVATION, CUT_REMOVE_1_OF_5, CUT_DEAD, CUT_LEGS };
+enum { CUT_PLAIN, CUT_PLAIN_2, CUT_PLAIN_4, CUT_DEAD, CUT_FINAL_FAILS,
+       CUT_FAULTED_1, CUT_LAP_1, CUT_LAP_2, CUT_LAP_FAULTED_1, CUT_ADD,
+       CUT_ADD_FAILS, CUT_REMOVE_2, CUT_REMOVE_FAULTED_2, CUT_REMOVE_1_FINAL,
+       CUT_REMOVE_1_RESERVATION, CUT_REMOVE_1_OF_5, CUT_LEGS };
 
 /* The first operation is a commit, on two devices, three or four; on three, one
  * whose final fails on device 0, or one with device 1 FAULTED; or one whose
@@ -11713,6 +11713,7 @@ static void cut_twice(int leg)
         [CUT_PLAIN]            = { 3, 6, 0, true, 0 },
         [CUT_PLAIN_2]          = { 2, 0, 0, false, 0 },
         [CUT_PLAIN_4]          = { 4, 10, 3, true, 0 },
+        [CUT_DEAD]             = { 3, 4, 0, true, 4 },
         [CUT_FINAL_FAILS]      = { 3, 1, 0, false, 0 },
         [CUT_FAULTED_1]        = { 3, 6, 0, false, 0 },
         [CUT_LAP_1]            = { 3, 2, 0, false, 0 },
@@ -11725,7 +11726,6 @@ static void cut_twice(int leg)
         [CUT_REMOVE_1_FINAL]   = { 3, 0, 0, false, 0 },
         [CUT_REMOVE_1_RESERVATION] = { 3, 0, 0, false, 0 },
         [CUT_REMOVE_1_OF_5]    = { 5, 1, 3, false, 0 },
-        [CUT_DEAD]             = { 3, 4, 0, true, 4 },
     };
     static cut_log op;
     static cut_ctx c;
