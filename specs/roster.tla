@@ -287,6 +287,12 @@ TopG(X, H) ==
     MaxOf({ g \in VQG(X, H)..High(X, H) :
               g = VQG(X, H) \/ PossAt(X, H, g) # {} })
 PickGen(X, H) == IF NewestPossible THEN TopG(X, H) ELSE VQG(X, H)
+\* PROTOTYPE C: a handle read (of X or not) more than one gen past the
+\* pick's gen raises the gen taken to that handle's less one, so the claim
+\* reaches every handle's newest; the step-down finds the content.
+NewestAll(H) == MaxOf({ DevGen(d) : d \in H } \cup {0})
+Raised(X, H) == StepDown /\ OwnRoster /\ NewestAll(H) > PickGen(X, H) + 1
+TakeGen(X, H) == IF Raised(X, H) THEN NewestAll(H) - 1 ELSE PickGen(X, H)
 \* (ej) The gen whose content the open mounts: a when a content there
 \* could have been acknowledged, else the newest gen below a where one
 \* could have been (0: none, the pick refuses).
@@ -305,7 +311,7 @@ RingOK(X, H, a) ==
     { c1 \in HeldAt(X, H, a) :
         \A c2 \in HeldAt(X, H, a) \ {c1} : ~MayAck(X, H, a, c2) }
 Pick(X, H) ==
-    LET a == PickGen(X, H)
+    LET a == TakeGen(X, H)
         tg == TreeG(X, H, a)
         okq == /\ Cardinality(Rd(X, H)) >= Q(X)
                /\ (NewestPossible \/ a = High(X, H))
@@ -326,7 +332,15 @@ Pick(X, H) ==
                   IN  <<a, CHOOSE c \in big :
                                 \A c2 \in big : rep[c] <= rep[c2]>>
 
-Accepts(X, H) == Pick(X, H) # NONE /\ croster[Pick(X, H)[2]] = X
+\* A raised answer stands only when no other content any handle holds, at
+\* the gen of c or above, could have been acknowledged in its own roster.
+Above(H, c) ==
+    \E g \in CGen(c)..MaxGen : \E d \in H :
+        LET c2 == ring[d][g]
+        IN  /\ c2 # 0 /\ c2 # c
+            /\ Possible(croster[c2], H, g, c2) >= Q(croster[c2])
+Stands(X, H, c) == croster[c] = X /\ (Raised(X, H) => ~Above(H, c))
+Accepts(X, H) == Pick(X, H) # NONE /\ Stands(X, H, Pick(X, H)[2])
 
 \* The scan over handles H: a device it cannot place names no slot.
 \* SH = ScanH(H). Only a device holding an uberblock names a roster.
@@ -366,7 +380,7 @@ Answer(H) ==
         N0 == Named0(SH)
         PK == { <<Y, Pick(Y, SH)>> : Y \in Close(SH, N0, N0, 4) }
         ok == { <<u[1], u[2][1], u[2][2]>> :
-                  u \in { v \in PK : v[2] # NONE /\ croster[v[2][2]] = v[1] } }
+                  u \in { v \in PK : v[2] # NONE /\ Stands(v[1], SH, v[2][2]) } }
         refusers == { v[1] : v \in { u \in PK : u[2] = NONE } }
     IN  IF ok = {} THEN {}
         ELSE IF NewestFirst
@@ -558,14 +572,14 @@ PlainOpen(X) ==
            p == Pick(X, H)
        IN  /\ Accepts(X, H)
            /\ PlainChecks => <<X, p[1], p[2]>> \in Answer(H)
-           /\ MountAs(X, p[1], p[2], p[1] > VQG(X, H))
+           /\ MountAs(X, p[1], p[2], PickGen(X, H) > VQG(X, H))
            /\ UNCHANGED <<faulted, dead, s_dead, back>>
 
 \* The scan over any devices the caller hands in.
 ScanOpen(H) ==
     /\ phase = "Down" /\ opens < MaxOpens
     /\ \E t \in Answer(H) :
-          MountAs(t[1], t[2], t[3], t[2] > VQG(t[1], ScanH(H)))
+          MountAs(t[1], t[2], t[3], PickGen(t[1], ScanH(H)) > VQG(t[1], ScanH(H)))
     /\ UNCHANGED <<faulted, dead, s_dead, back>>
 
 \* The leveling: the session takes <<a, c>> under X and writes c at a.
@@ -606,7 +620,7 @@ DeadOpen(X) ==
                      <<X, p[1], p[2]>> \in Answer(H)
                /\ s_dead' = D /\ faulted' = faulted \cup D
                /\ UNCHANGED <<dead, back>>
-               /\ IF DeadLevels /\ p[1] > VQG(X, H)
+               /\ IF DeadLevels /\ (IF DeadCounted THEN PickGen(X, H) ELSE PickGen(X \ D, H)) > VQG(X, H)
                   THEN LevelAs(X, p[1], p[2])
                   ELSE MountAs(X, p[1], p[2], FALSE)
 
