@@ -2391,12 +2391,12 @@ stm_status stm_snapshot_index_verify(const stm_snapshot_index *idx) {
         must_unlock(lock);
         return STM_OK;
     }
-    stm_tree_home *home = &((stm_snapshot_index *)idx)->home;
-    stm_tree_home_begin(home, idx->boot, idx->bdev, 0);
+    stm_tree_home home = { 0 };
+    stm_tree_home_begin(&home, idx->boot, idx->bdev, 0);
     stm_btree_crypt_ctx cx = sp_make_crypt_ctx(idx);
     stm_status vs = stm_btree_store_verify(idx->root_paddr, idx->root_gen,
                                               idx->root_csum,
-                                              &STM_TREE_HOME_VT, home, &cx);
+                                              &STM_TREE_HOME_VT, &home, &cx);
     must_unlock(lock);
     return vs;
 }

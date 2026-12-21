@@ -2918,14 +2918,12 @@ stm_status stm_dataset_index_verify(const stm_dataset_index *idx) {
         must_unlock(lock);
         return STM_OK;   /* no commit yet */
     }
-    /* The store-context structs aren't const-friendly; we hold the lock
-     * for the duration so the cast is benign. */
-    stm_tree_home *home = &((stm_dataset_index *)idx)->home;
-    stm_tree_home_begin(home, idx->boot, idx->bdev, 0);
+    stm_tree_home home = { 0 };
+    stm_tree_home_begin(&home, idx->boot, idx->bdev, 0);
     stm_btree_crypt_ctx cx = ds_make_crypt_ctx(idx);
     stm_status vs = stm_btree_store_verify(idx->root_paddr, idx->root_gen,
                                               idx->root_csum,
-                                              &STM_TREE_HOME_VT, home, &cx);
+                                              &STM_TREE_HOME_VT, &home, &cx);
     must_unlock(lock);
     return vs;
 }

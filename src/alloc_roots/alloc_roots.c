@@ -496,10 +496,10 @@ stm_status stm_alloc_roots_verify(const stm_alloc_roots *r)
     if (!r->crypt_set) return STM_EINVAL;
     if (r->root_paddr == 0) return STM_OK;   /* no commit yet */
 
-    stm_tree_home *home = &((stm_alloc_roots *)r)->home;
-    stm_tree_home_begin(home, r->boot, r->bdev, 0);
+    stm_tree_home home = { 0 };
+    stm_tree_home_begin(&home, r->boot, r->bdev, 0);
     stm_btree_crypt_ctx cx = make_crypt_ctx(r);
     return stm_btree_store_verify(r->root_paddr, r->root_gen,
                                      r->root_csum,
-                                     &STM_TREE_HOME_VT, home, &cx);
+                                     &STM_TREE_HOME_VT, &home, &cx);
 }

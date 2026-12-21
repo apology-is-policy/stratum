@@ -42,8 +42,9 @@ typedef struct {
 } stm_tree_home;
 
 /* The vtable of a commit or a verify, and that of a load, whose every read
- * is a node of the tree (btree_store reads each once). Both take the home
- * as their context. */
+ * is a node of the tree (btree_store reads each once). Both take a home as
+ * their context: a commit and a load the index's, a verify one of its own
+ * on the stack, which lists nothing and has nothing to close. */
 extern const stm_btree_store_vtable STM_TREE_HOME_VT;
 extern const stm_btree_store_vtable STM_TREE_HOME_LOAD_VT;
 
@@ -55,8 +56,16 @@ void stm_tree_home_begin(stm_tree_home *h, stm_bootstrap *boot, stm_bdev *bdev,
 void stm_tree_home_take(stm_tree_home *h);
 
 /* Defer-free the committed tree, or the fresh one, at `free_gen`. Every node
- * is tried; the first refusal is answered. Freeing a node again answers OK
- * (bootstrap.h), so a commit's retry may free the committed tree once more. */
+ * is tried; the first refusal is answered.
+ *
+ * A commit that failed after its frees keeps the tree it had, and its retry
+ * frees that tree again. That answers OK (bootstrap.h) as long as the nodes
+ * are still pending, and nothing here can tell: a unit the pool has handed
+ * out since would be freed from under its new owner. So the retry is at the
+ * same gen, below which nothing freed at it is reused; a pool's gen moves
+ * only when a commit lands, so stm_sync_commit's always is. At a later gen
+ * only an index alone on its bootstrap may, freeing before it reserves: a
+ * device's allocator, when the device missed the commits between. */
 STM_MUST_USE
 stm_status stm_tree_home_free_nodes(stm_tree_home *h, uint64_t free_gen);
 STM_MUST_USE

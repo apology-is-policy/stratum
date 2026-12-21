@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * The indexes that keep their content in RAM and write it as one tree
- * (tree_home.h), each through the same two cases: a commit over a tree that
- * no longer reads, and a commit that fails at each write in turn. What the
- * bootstrap pool holds is counted after every commit: one tree, no more.
- * The key schema, the sixth of them, has these in test_keyschema_tree.c.
+ * (tree_home.h), each through the same cases: a commit over a tree that no
+ * longer reads, a commit that fails at each write in turn, one whose free of
+ * the old tree is refused, and a load after a load that failed. After every
+ * commit the bootstrap pool holds the nodes the index names as its tree's,
+ * and no other. The key schema, the sixth of them, has its own such cases in
+ * test_keyschema_tree.c.
  */
 #include "tharness.h"
 
@@ -44,6 +46,7 @@ typedef struct {
     const char *name;
     uint32_t    n;            /* entries before the first commit */
     uint64_t    nodes;        /* at least so many nodes hold them */
+    uint16_t    device;       /* in its paddrs */
     void       (*make)(th_env *e, bool fresh);
     stm_status (*add)(void *x, uint32_t i);
     stm_status (*commit)(void *x, uint64_t gen, uint64_t *paddr, uint8_t csum[32]);
@@ -271,15 +274,25 @@ static uint64_t al_count(const void *x)
 }
 static void al_close(th_env *e) { stm_alloc_close(e->x); }
 
-static const th_kind DATASETS  = { "dataset",  1500u, 3u, ds_make, ds_add, ds_commit,
+/* ---- and one on a pool's second device ---- */
+
+static void al1_make(th_env *e, bool fresh)
+{
+    al_make(e, fresh);
+    STM_ASSERT_OK(stm_alloc_set_device_id(e->x, 1));
+}
+
+static const th_kind DATASETS  = { "dataset",  1500u, 3u, 0, ds_make, ds_add, ds_commit,
     ds_verify, ds_load, ds_mark, ds_count, ds_close };
-static const th_kind SNAPSHOTS = { "snapshot", 2500u, 3u, sp_make, sp_add, sp_commit,
+static const th_kind SNAPSHOTS = { "snapshot", 2500u, 3u, 0, sp_make, sp_add, sp_commit,
     sp_verify, sp_load, sp_mark, sp_count, sp_close };
-static const th_kind CAS       = { "cas",      3000u, 3u, cas_make, cas_add, cas_commit,
+static const th_kind CAS       = { "cas",      3000u, 3u, 0, cas_make, cas_add, cas_commit,
     cas_verify, cas_load, cas_mark, cas_count, cas_close };
-static const th_kind ROOTS     = { "roots",      40u, 1u, ar_make, ar_add, ar_commit,
+static const th_kind ROOTS     = { "roots",      40u, 1u, 0, ar_make, ar_add, ar_commit,
     ar_verify, ar_load, ar_mark, ar_count, ar_close };
-static const th_kind ALLOC     = { "alloc",     200u, 1u, al_make, al_add, al_commit,
+static const th_kind ALLOC     = { "alloc",     200u, 1u, 0, al_make, al_add, al_commit,
+    al_verify, al_load, al_mark, al_count, al_close };
+static const th_kind ALLOC1    = { "alloc1",    200u, 1u, 1, al1_make, al_add, al_commit,
     al_verify, al_load, al_mark, al_count, al_close };
 
 /* ------------------------------------------------------------------ */
@@ -314,17 +327,59 @@ static uint64_t th_held(const th_env *e)
     return st.allocated_nodes - st.pending_nodes;
 }
 
-static void th_wreck(th_env *e, uint64_t paddr)
+/* Put junk over a node, what was there in `was` if not NULL. */
+static void th_wreck(th_env *e, uint64_t paddr, uint8_t *was)
 {
     static uint8_t junk[STM_BTNODE_SIZE];
+    const uint64_t off = stm_paddr_offset(paddr) * STM_UB_SIZE;
     memset(junk, 0x5a, sizeof junk);
-    STM_ASSERT_OK(stm_bdev_write(e->d, stm_paddr_offset(paddr) * STM_UB_SIZE,
-                                 junk, sizeof junk));
+    if (was) STM_ASSERT_OK(stm_bdev_read(e->d, off, was, STM_BTNODE_SIZE));
+    STM_ASSERT_OK(stm_bdev_write(e->d, off, junk, sizeof junk));
 }
 
+/* The pool knows its nodes as device 0's. */
 static void th_mark(void *ctx, uint64_t paddr, uint32_t nblocks)
 {
-    STM_ASSERT_OK(stm_bootstrap_reconcile_mark(ctx, paddr, nblocks));
+    STM_ASSERT_OK(stm_bootstrap_reconcile_mark(
+        ctx, stm_paddr_make(0, stm_paddr_offset(paddr)), nblocks));
+}
+
+/* The nodes an index names as its tree's. */
+enum { TH_NODES_MAX = 32 };
+typedef struct {
+    uint16_t device;
+    size_t   n;
+    uint64_t p[TH_NODES_MAX];
+} th_nodes;
+
+static void th_tally(void *ctx, uint64_t paddr, uint32_t nblocks)
+{
+    th_nodes *v = ctx;
+    STM_ASSERT_EQ(nblocks, STM_BOOTSTRAP_UNIT_BLOCKS);
+    STM_ASSERT_EQ(stm_paddr_device(paddr), v->device);
+    STM_ASSERT(v->n < TH_NODES_MAX);
+    v->p[v->n++] = paddr;
+}
+
+static void th_named(const th_kind *k, th_env *e, th_nodes *v)
+{
+    memset(v, 0, sizeof *v);
+    v->device = k->device;
+    STM_ASSERT_OK(stm_bootstrap_reconcile_begin(e->b));
+    STM_ASSERT_OK(k->mark(e, th_tally, v));
+    stm_bootstrap_reconcile_abort(e->b);
+}
+
+#define TH_UNIT (STM_BOOTSTRAP_UNIT_BLOCKS / STM_BOOTSTRAP_NODE_BLOCKS)
+
+/* The pool holds the nodes the index names, and no other: `none` of its
+ * nodes were held before the first commit. */
+static void th_one_tree(const th_kind *k, th_env *e, uint64_t none)
+{
+    th_nodes v;
+    th_named(k, e, &v);
+    STM_ASSERT(v.n >= 1u);
+    STM_ASSERT_EQ(th_held(e) - none, v.n * TH_UNIT);
 }
 
 /* A commit reads nothing of the tree it replaces: with that tree's root
@@ -341,19 +396,20 @@ static void th_commit_over_damage(const th_kind *k)
     STM_ASSERT_OK(k->commit(e.x, 1u, &root, cs));
     STM_ASSERT_OK(k->verify(e.x));
     const uint64_t one = th_held(&e);
-    const uint64_t unit = STM_BOOTSTRAP_UNIT_BLOCKS / STM_BOOTSTRAP_NODE_BLOCKS;
-    STM_ASSERT(one >= none + k->nodes * unit);
+    STM_ASSERT(one >= none + k->nodes * TH_UNIT);
+    th_one_tree(k, &e, none);
 
     uint32_t n = k->n;
     for (uint64_t gen = 2; gen < 4; gen++) {
         const uint64_t was = root;
-        th_wreck(&e, was);
+        th_wreck(&e, was, NULL);
         STM_ASSERT(k->verify(e.x) != STM_OK);
         STM_ASSERT_OK(k->add(e.x, n++));
         STM_ASSERT_OK(k->commit(e.x, gen, &root, cs));
         STM_ASSERT_NE(root, was);
         STM_ASSERT_OK(k->verify(e.x));
         STM_ASSERT_EQ(th_held(&e), one);
+        th_one_tree(k, &e, none);
     }
     th_shut(k, &e);
 
@@ -367,32 +423,38 @@ static void th_commit_over_damage(const th_kind *k)
     STM_ASSERT_OK(k->mark(&e, th_mark, e.b));
     STM_ASSERT_OK(stm_bootstrap_reconcile_end(e.b, &freed));
     STM_ASSERT_EQ(th_held(&e), one);
+    th_one_tree(k, &e, none);
     STM_ASSERT_OK(k->verify(e.x));
 
-    th_wreck(&e, root);
+    th_wreck(&e, root, NULL);
     STM_ASSERT_OK(k->add(e.x, n++));
     STM_ASSERT_OK(k->commit(e.x, 4u, &root, cs));
     STM_ASSERT_EQ(th_held(&e), one);
+    th_one_tree(k, &e, none);
     STM_ASSERT_OK(k->verify(e.x));
     th_shut(k, &e);
     unlink(th_path);
 }
 
 /* A commit that fails at any one of its writes keeps the tree it had, and
- * its retry leaves one tree: neither attempt's nodes stay claimed. */
-static void th_commit_failing_at_each_write(const th_kind *k)
+ * its retry leaves one tree: neither attempt's nodes stay claimed. From
+ * `first` entries on. */
+static void th_failing_from(const th_kind *k, uint32_t first, uint64_t nodes)
 {
     th_env e;
     th_open(k, &e, true, "retry");
+    const uint64_t none = th_held(&e);
     uint64_t root = 0;
     uint8_t  cs[32] = { 0 };
     uint32_t n = 0, retries = 0;
-    while (n < 4u) STM_ASSERT_OK(k->add(e.x, n++));
+    while (n < first) STM_ASSERT_OK(k->add(e.x, n++));
     STM_ASSERT_OK(k->commit(e.x, 1u, &root, cs));
-    const uint64_t one = th_held(&e);
+    STM_ASSERT(th_held(&e) >= none + nodes * TH_UNIT);
 
     bool fired = true;
     for (uint32_t at = 1; fired && at < 64u; at++) {
+        th_nodes had, has;
+        th_named(k, &e, &had);
         STM_ASSERT_OK(k->add(e.x, n++));
         const uint32_t before = stm_bdev_inject_fired_count(e.d);
         stm_bdev_inject_fail_after(e.d, at);
@@ -403,14 +465,86 @@ static void th_commit_failing_at_each_write(const th_kind *k)
         if (s != STM_OK) {
             retries++;
             STM_ASSERT_OK(k->verify(e.x));
+            th_named(k, &e, &has);
+            STM_ASSERT(has.n == had.n &&
+                       memcmp(has.p, had.p, had.n * sizeof had.p[0]) == 0);
             STM_ASSERT_OK(k->commit(e.x, 1u + at, &root, cs));
         }
-        STM_ASSERT_EQ(th_held(&e), one);
+        th_one_tree(k, &e, none);
         STM_ASSERT_OK(k->verify(e.x));
     }
     STM_ASSERT(!fired);
-    STM_ASSERT(retries >= 2u);
-    stm_test_info("%s: %u retries", k->name, retries);
+    STM_ASSERT(retries > nodes);      /* each node's write, and the pool's */
+    stm_test_info("%s, %u entries: %u retries", k->name, first, retries);
+    th_shut(k, &e);
+    unlink(th_path);
+}
+
+static void th_commit_failing_at_each_write(const th_kind *k)
+{
+    th_failing_from(k, 4u, 1u);
+    th_failing_from(k, k->n, k->nodes);
+}
+
+/* A commit whose free of a node of the old tree is refused (half of it is
+ * pending already) fails, frees the others and gives back the new tree. */
+static void th_commit_that_cannot_free(const th_kind *k)
+{
+    th_env e;
+    th_open(k, &e, true, "nofree");
+    uint64_t root = 0;
+    uint8_t  cs[32] = { 0 };
+    for (uint32_t i = 0; i < k->n; i++) STM_ASSERT_OK(k->add(e.x, i));
+    STM_ASSERT_OK(k->commit(e.x, 1u, &root, cs));
+    th_nodes had, has;
+    th_named(k, &e, &had);
+    STM_ASSERT(had.n >= k->nodes);
+    STM_ASSERT_OK(stm_bootstrap_free(
+        e.b, stm_paddr_make(0, stm_paddr_offset(had.p[had.n / 2u])),
+        STM_BOOTSTRAP_NODE_BLOCKS, 1u));
+    const uint64_t held = th_held(&e);
+
+    STM_ASSERT_OK(k->add(e.x, k->n));
+    STM_ASSERT_ERR(k->commit(e.x, 2u, &root, cs), STM_EINVAL);
+    STM_ASSERT_EQ(th_held(&e), held - (had.n - 1u) * TH_UNIT);
+    th_named(k, &e, &has);
+    STM_ASSERT_EQ(has.n, had.n);
+    STM_ASSERT_OK(k->verify(e.x));
+    th_shut(k, &e);
+    unlink(th_path);
+}
+
+/* A load that fails part way leaves nothing of what it read: a load after it
+ * on the same handle names the tree's nodes once. */
+static void th_load_after_a_failed_load(const th_kind *k)
+{
+    static uint8_t was[STM_BTNODE_SIZE];
+    th_env e;
+    th_open(k, &e, true, "reload");
+    const uint64_t none = th_held(&e);
+    uint64_t root = 0;
+    uint8_t  cs[32] = { 0 };
+    for (uint32_t i = 0; i < k->n; i++) STM_ASSERT_OK(k->add(e.x, i));
+    STM_ASSERT_OK(k->commit(e.x, 1u, &root, cs));
+    th_nodes had;
+    th_named(k, &e, &had);
+    uint64_t bad = root;    /* a leaf, if the tree has one below its root */
+    for (size_t i = 0; i < had.n && bad == root; i++) bad = had.p[i];
+    STM_ASSERT(bad != root || had.n == 1u);
+    th_shut(k, &e);
+
+    th_open(k, &e, false, "reload");
+    th_wreck(&e, bad, was);
+    STM_ASSERT(k->load(e.x, root, 1u, cs) != STM_OK);
+    STM_ASSERT_OK(stm_bdev_write(e.d, stm_paddr_offset(bad) * STM_UB_SIZE, was,
+                                 sizeof was));
+    STM_ASSERT_OK(k->load(e.x, root, 1u, cs));
+    STM_ASSERT_EQ(k->count(e.x), k->n);
+    th_one_tree(k, &e, none);
+    STM_ASSERT_OK(k->add(e.x, k->n));
+    STM_ASSERT_OK(k->commit(e.x, 2u, &root, cs));
+    th_one_tree(k, &e, none);
+    STM_ASSERT_OK(k->verify(e.x));
     th_shut(k, &e);
     unlink(th_path);
 }
@@ -420,11 +554,27 @@ STM_TEST(tree_home_snapshots_commit_over_damage) { th_commit_over_damage(&SNAPSH
 STM_TEST(tree_home_cas_commit_over_damage)       { th_commit_over_damage(&CAS); }
 STM_TEST(tree_home_roots_commit_over_damage)     { th_commit_over_damage(&ROOTS); }
 STM_TEST(tree_home_alloc_commit_over_damage)     { th_commit_over_damage(&ALLOC); }
+STM_TEST(tree_home_alloc1_commit_over_damage)    { th_commit_over_damage(&ALLOC1); }
 
 STM_TEST(tree_home_datasets_retry)  { th_commit_failing_at_each_write(&DATASETS); }
 STM_TEST(tree_home_snapshots_retry) { th_commit_failing_at_each_write(&SNAPSHOTS); }
 STM_TEST(tree_home_cas_retry)       { th_commit_failing_at_each_write(&CAS); }
 STM_TEST(tree_home_roots_retry)     { th_commit_failing_at_each_write(&ROOTS); }
 STM_TEST(tree_home_alloc_retry)     { th_commit_failing_at_each_write(&ALLOC); }
+STM_TEST(tree_home_alloc1_retry)    { th_commit_failing_at_each_write(&ALLOC1); }
+
+STM_TEST(tree_home_datasets_free_refused)  { th_commit_that_cannot_free(&DATASETS); }
+STM_TEST(tree_home_snapshots_free_refused) { th_commit_that_cannot_free(&SNAPSHOTS); }
+STM_TEST(tree_home_cas_free_refused)       { th_commit_that_cannot_free(&CAS); }
+STM_TEST(tree_home_roots_free_refused)     { th_commit_that_cannot_free(&ROOTS); }
+STM_TEST(tree_home_alloc_free_refused)     { th_commit_that_cannot_free(&ALLOC); }
+STM_TEST(tree_home_alloc1_free_refused)    { th_commit_that_cannot_free(&ALLOC1); }
+
+STM_TEST(tree_home_datasets_load_again)  { th_load_after_a_failed_load(&DATASETS); }
+STM_TEST(tree_home_snapshots_load_again) { th_load_after_a_failed_load(&SNAPSHOTS); }
+STM_TEST(tree_home_cas_load_again)       { th_load_after_a_failed_load(&CAS); }
+STM_TEST(tree_home_roots_load_again)     { th_load_after_a_failed_load(&ROOTS); }
+STM_TEST(tree_home_alloc_load_again)     { th_load_after_a_failed_load(&ALLOC); }
+STM_TEST(tree_home_alloc1_load_again)    { th_load_after_a_failed_load(&ALLOC1); }
 
 STM_TEST_MAIN("tree_home")

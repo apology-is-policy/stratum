@@ -1552,8 +1552,7 @@ STM_TEST(sync_multi_ub_points_at_alloc_roots) {
 /* Multi-cycle commit + remount: verifies that across several
  * reserve→commit→remount cycles, the roots object tracks each
  * commit's alloc tree root correctly and the pool remains mountable.
- * Specifically checks the free_tree-on-old-roots path exercised at
- * every non-first commit. */
+ * Every commit but the first frees the roots tree before it. */
 STM_TEST(sync_multi_alloc_roots_multi_commit_cycle) {
     make_paths("roots_multi");
     stm_bdev *bds[NDEV] = {0};
@@ -1568,9 +1567,8 @@ STM_TEST(sync_multi_alloc_roots_multi_commit_cycle) {
     STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
 
     /* 5 reserve+commit cycles. Each commit frees the prior roots
-     * object's node + writes a new one. Errors in free_tree's Merkle
-     * decrypt under a wrong gen/key would surface as STM_ECORRUPT
-     * / STM_EBADTAG and fail the test. */
+     * object's node and writes a new one; the remount below reads the
+     * last, and fails on a wrong gen or key. */
     for (int i = 0; i < 5; i++) {
         uint64_t p = 0;
         STM_ASSERT_OK(stm_alloc_reserve(a, 4u + (uint64_t)i, 0, &p));
@@ -1584,7 +1582,7 @@ STM_TEST(sync_multi_alloc_roots_multi_commit_cycle) {
 
     /* Remount, reserve once more, commit — the roots-object's load_at
      * chain must succeed; the subsequent commit frees the just-loaded
-     * roots root (exercising free_tree at the post-mount-claim gen). */
+     * roots root, at the gen after the mount's claim. */
     open_bdevs(bds);
     pool = make_multi_pool(bds);
     stm_alloc *a2 = NULL;
@@ -1683,7 +1681,7 @@ STM_TEST(sync_multi_mount_refuses_v5_ub) {
  * per-device alloc trees. Pre-fix, the first tree-node paddr on
  * each device would be IDENTICAL (bootstrap stamps device=0
  * unconditionally), producing (paddr, gen, pool_uuid) nonce reuse
- * under the shared metadata_key. Post-fix, alloc's store_reserve
+ * under the shared metadata_key. Post-fix, tree_home.c's reserve
  * stamps device_id into the top 16 paddr bits. This test verifies
  * the on-disk bootstrap bitmaps on different devices are reachable
  * by their own device-stamped paddrs and that the alloc trees
@@ -4321,7 +4319,7 @@ static size_t tree_nodes_free(stm_alloc *a)
 /* Device 1's allocator tree, grown past one node (some 5400 entries to a
  * node: the devices must be larger than TEST_DEVICE_BYTES), then one more
  * commit. The alloc writes its tree whole at a commit that changes it
- * (stm_alloc_commit: free_tree, serialize). */
+ * (stm_alloc_commit). */
 static void grow_dev1_tree(stm_alloc *a1, stm_sync *s)
 {
     for (int round = 0; round < 40; round++) {
