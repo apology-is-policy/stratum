@@ -1625,7 +1625,7 @@ STM_TEST(ctl_datasets_listing_is_whole_past_a_thousand_and_a_destroy)
     STM_ASSERT(pages > 3);
     size_t wrong = 0;
     for (uint64_t id = 1; id <= N + 1u; id++) {
-        const uint8_t want = id == 900u ? 0u : 1u;
+        const unsigned want = id == 900u ? 0u : 1u;
         if (seen[id] != want && wrong++ < 4u)
             printf("  info: dataset %u listed %u times\n", (unsigned)id,
                    (unsigned)seen[id]);
