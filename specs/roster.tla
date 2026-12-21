@@ -369,13 +369,9 @@ CGen(c) == CHOOSE g \in 1..MaxGen : \E d \in Dev : ring[d][g] = c
 \* other content held there could have been acknowledged beside; of several
 \* (none possibly acknowledged; never under StepDown) the largest group of
 \* holders, the lowest slot on a tie.
-\* A content no device read holds could have been acknowledged there: not
-\* beside one that is no final (it rules a final out, and a claim there is
-\* one of its tree).
 RingOK(X, H, a) ==
     { c1 \in HeldAt(X, H, a) :
         /\ ~RuledOut(IF ScanReadsAll THEN H ELSE H \cap X, a, c1)
-        /\ Unseen(X, H, a) => (ClaimRulesOutFinal /\ ~IsFinal(c1))
         /\ \A c2 \in HeldAt(X, H, a) \ {c1} :
               OneTree(c1, c2) \/ ~MayAck(X, H, a, c2) }
 Pick(X, H) ==
@@ -383,7 +379,7 @@ Pick(X, H) ==
         tg == TreeG(X, H, a)
         okq == /\ Cardinality(Rd(X, H)) >= Q(X)
                /\ (NewestPossible \/ a = High(X, H))
-               /\ tg > 0 /\ ~Unsure(X, H, tg)
+               /\ tg > 0 /\ ~Unseen(X, H, tg) /\ ~Unsure(X, H, tg)
                /\ \A d \in Rd(X, H) : DevGen(d) <= a + 1
     IN
     IF ~okq THEN NONE
@@ -419,12 +415,14 @@ Close(SH, P, F, k) ==
          IN  Close(SH, P \cup new, new, k - 1)
 NamedAt(SH, Y) ==
     { DevGen(d) : d \in { e \in SH : HasUb(e) /\ croster[Newest(e)] = Y } }
+\* The handles a pick of Y reads its contents from.
+ReadOf(Y, SH) == IF ScanReadsAll THEN SH ELSE SH \cap Y
 \* A content carrying Y other than c could be acknowledged at gen g: one
 \* no handle read holds (the unknown votes alone a quorum), or one held.
 MayAckAt(Y, SH, g, c) ==
     \/ Cardinality(Unk(Y, SH)) + Cardinality(HidAt(Y, SH, g)) >= Q(Y)
     \/ \E c2 \in HeldAt(Y, SH, g) :
-          /\ croster[c2] = Y /\ Possible(Y, SH, g, c2) >= Q(Y)
+          /\ croster[c2] = Y /\ Possible(Y, ReadOf(Y, SH), g, c2) >= Q(Y)
           /\ IF c = 0 THEN TRUE ELSE ~OneTree(c2, c)
 MayAckFrom(Y, SH, amax, c) ==
     \E g \in amax..MaxGen : MayAckAt(Y, SH, g, IF g = amax THEN c ELSE 0)
@@ -451,7 +449,8 @@ Answer(H) ==
         THEN LET amax == MaxOf({ t[2] : t \in ok })
                  top  == { t \in ok : t[2] = amax }
                  poss == { t \in top :
-                           Possible(t[1], SH, CGen(t[3]), t[3]) >= Q(t[1]) }
+                           Possible(t[1], ReadOf(t[1], SH), CGen(t[3]), t[3])
+                               >= Q(t[1]) }
                  pick == IF Cardinality({ t[3] : t \in top }) = 1 THEN top
                          ELSE IF ~TiePossible THEN {}
                          ELSE IF poss = {} THEN top
