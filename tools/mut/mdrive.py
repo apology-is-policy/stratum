@@ -17,6 +17,7 @@ def run(T, suite, only=None, limit=300):
             try: p.communicate(timeout=10); break
             except subprocess.TimeoutExpired: pass
         return ['%s TIMEOUT' % (only or suite)]
+    if only and 'no test in' in out: sys.exit('NO SUCH TEST: %s in %s' % (only, suite))   # not a red
     hit = re.findall(r'^FAIL +(\S+)', out, re.M)
     if p.returncode and not hit:
         hit = ['%s rc=%d %s' % (only or suite, p.returncode, (out.strip().split('\n') or [''])[-1][:110])]

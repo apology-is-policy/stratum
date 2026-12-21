@@ -1,5 +1,5 @@
 # eq-mut.py TREE [NAME...]: (eq)'s variants, each against the tests that should see it, then the whole programs
-import os, subprocess, sys, time
+import os, re, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mdrive
 Y, M, X, H = 'src/sync/sync.c', 'src/sb/mount.c', 'src/block/posix.c', 'include/stratum/super.h'
@@ -95,6 +95,11 @@ V = V[K::OF]
 if os.environ.get('URING'):        # a build with STM_ENABLE_IOURING, whose test_bdev opens that backend
     V = [('uring_drops_nothing', 'src/block/iouring.c', '    (void)posix_fadvise(((iouring_bdev *)base)->fd, 0, 0, POSIX_FADV_DONTNEED);\n', '    (void)base;\n', [bd('bdev_drop_cached')])]
 S = ['test_sb', 'test_bdev', 'test_sync_multi', 'test_fs']
+def full(prog, part):          # STM_TEST_ONLY takes a whole name: the one test of `prog` whose name has `part`
+    hit = [n for n in re.findall(r'^STM_TEST\((\w+)\)', open(T + '/tests/' + prog + '.c').read(), re.M) if part in n]
+    if len(hit) != 1: sys.exit('%s in %s: %d tests' % (part, prog, len(hit)))
+    return hit[0]
+V = [(n, f, o, w, [(p, full(p, t)) for p, t in ts]) for n, f, o, w, ts in V]
 def build(): return subprocess.run(['cmake', '--build', T + '/build', '--target'] + S + ['-j%s' % os.environ.get('JOBS', '3')], capture_output=True, text=True)
 b = build(); print('BASELINE BUILT rc=%d' % b.returncode, flush=True)
 if b.returncode: print(b.stdout[-1500:]); sys.exit(1)
@@ -113,7 +118,7 @@ for name, f, old, new, tests in V:
         by, green = [], []
         for prog, t in tests:
             hit = mdrive.run(T, prog, t, limit=300)
-            (by if hit else green).append(t); 
+            (by if hit else green).append(t)
         how = 'targeted'
         if not by:
             how = 'whole programs'
