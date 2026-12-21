@@ -758,7 +758,7 @@ stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
                                                  expected_root_csum,
                                                  &STM_TREE_HOME_LOAD_VT, &a->home, &cx);
     if (s == STM_OK) {
-        stm_tree_home_take(&a->home);
+        stm_tree_home_take_loaded(&a->home);
         a->current_tree_root = root_paddr;
         a->current_tree_gen  = root_gen;
         memcpy(a->current_tree_csum, expected_root_csum, 32);

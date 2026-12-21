@@ -55,6 +55,11 @@ void stm_tree_home_begin(stm_tree_home *h, stm_bootstrap *boot, stm_bdev *bdev,
 /* The fresh tree is the committed one. */
 void stm_tree_home_take(stm_tree_home *h);
 
+/* So is a loaded one, and the pool takes back the frees of its nodes. A handle
+ * kept over a commit that failed past the index's own has them pending: the
+ * next commit of the bootstrap would release the units of the tree it names. */
+void stm_tree_home_take_loaded(stm_tree_home *h);
+
 /* Defer-free the committed tree, or the fresh one, at `free_gen`. Every node
  * is tried; the first refusal is answered.
  *
@@ -62,10 +67,12 @@ void stm_tree_home_take(stm_tree_home *h);
  * frees that tree again. That answers OK (bootstrap.h) as long as the nodes
  * are still pending, and nothing here can tell: a unit the pool has handed
  * out since would be freed from under its new owner. So the retry is at the
- * same gen, below which nothing freed at it is reused; a pool's gen moves
- * only when a commit lands, so stm_sync_commit's always is. At a later gen
- * only an index alone on its bootstrap may, freeing before it reserves: a
- * device's allocator, when the device missed the commits between. */
+ * same gen: a unit freed at a gen is reused only by a commit with a later
+ * target. A pool's gen moves when a commit lands, and when an open claims one,
+ * which loads the tree first (stm_tree_home_take_loaded): stm_sync_commit's
+ * retry is always at the same gen. At a later one only an index alone on its
+ * bootstrap may free again, and before it reserves: a device's allocator, when
+ * the device missed the commits between. */
 STM_MUST_USE
 stm_status stm_tree_home_free_nodes(stm_tree_home *h, uint64_t free_gen);
 STM_MUST_USE

@@ -372,7 +372,7 @@ stm_status stm_alloc_roots_load_at(stm_alloc_roots *r,
                                                    &STM_TREE_HOME_LOAD_VT, &r->home, &cx);
     if (ds != STM_OK) return ds;
 
-    stm_tree_home_take(&r->home);
+    stm_tree_home_take_loaded(&r->home);
     r->root_paddr = root_paddr;
     r->root_gen   = root_gen;
     memcpy(r->root_csum, expected_csum, 32);

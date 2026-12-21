@@ -100,6 +100,15 @@ void stm_tree_home_take(stm_tree_home *h)
     h->fresh.n = 0;
 }
 
+void stm_tree_home_take_loaded(stm_tree_home *h)
+{
+    stm_tree_home_take(h);
+    for (size_t i = 0; i < h->nodes.n; i++)
+        stm_bootstrap_unfree(h->boot,
+                             stm_paddr_make(0, stm_paddr_offset(h->nodes.v[i])),
+                             STM_BOOTSTRAP_UNIT_BLOCKS);
+}
+
 static stm_status nodes_free(stm_tree_home *h, const stm_tree_nodes *l,
                              uint64_t free_gen)
 {

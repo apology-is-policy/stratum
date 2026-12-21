@@ -434,6 +434,11 @@ Deferred-free follows `allocator.tla`, with the refinement in item 3:
 
 1. `stm_bootstrap_free(paddr, nblocks, free_gen)` — stamps PENDING
    entry. Bitmap bit stays set; in-RAM list remembers `free_gen`.
+   `stm_bootstrap_unfree` drops the entry again: an index that loads a
+   tree takes back the frees of its nodes, which a commit that failed past
+   the index's own had left in a handle kept over it
+   (`stm_tree_home_take_loaded`; test
+   `sync_multi_attach_takes_back_the_frees_of_a_failed_commit`).
 2. `stm_bootstrap_commit(committed_gen)` — sweeps every PENDING
    with `free_gen < committed_gen`; clears bitmap bit; drops entry;
    COWs bitmap to the other slot; writes new header to the other
@@ -610,7 +615,7 @@ carries a dirty flag; a clean-state commit returns the cached
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_bootstrap` | 37 | Bootstrap-pool format (v2), open-roundtrip, node- and 8-node-unit reserve/free/commit, bitmap ping-pong, torn-write recovery (incl. a flip in the last block of the 14-block region), capacity boundaries, the widened bitmap region carrying a >32768-node pool (high-index bit round-trip), and `STM_ENOTSUPPORTED` past `STM_BOOTSTRAP_MAX_NODES`; the mount-time reconcile frees unmarked nodes, keeps marked runs whole, and keeps a pending free's node allocated for the commit that releases it (control: not freed, the node is an orphan and swept). |
+| `test_bootstrap` | 38 | Bootstrap-pool format (v2), open-roundtrip, node- and 8-node-unit reserve/free/commit, bitmap ping-pong, torn-write recovery (incl. a flip in the last block of the 14-block region), capacity boundaries, the widened bitmap region carrying a >32768-node pool (high-index bit round-trip), and `STM_ENOTSUPPORTED` past `STM_BOOTSTRAP_MAX_NODES`; the mount-time reconcile frees unmarked nodes, keeps marked runs whole, and keeps a pending free's node allocated for the commit that releases it (control: not freed, the node is an orphan and swept); a free taken back leaves its range allocated, and no other. |
 | `test_alloc` | 50 | The geometry check against `stm_alloc_create` at each rule's edge (a refused create leaves the device's bytes alone); tree insertion order, gap-scan reserve, free-then-pending, commit-sweeps-pending, refcount transitions, double-free rejected, full-tree scan, stats, accel is_allocated consistency, device_id stamping, set_device_id-refused-after-reserve, first_allocated + first_allocated_from basic cases, corrupt-tree-entry -> STM_ECORRUPT, **first_allocated_from boundary cases** (R20 P3-2 close: NULL args; `min_start_block >= 2^48` -> STM_EINVAL; empty tree; inclusive lower bound at exact start_block; cursor past end-of-range -> next entry; cursor mid-range -> next entry by start_block; PENDING-skip; cursor below first entry returns leftmost). |
 | `test_alloc_roots` | 11 | Roots-object set/get/count/iter/commit/load roundtrip; idempotent commit; tamper detection (wrong csum / wrong key / wrong gen); removing a device's entry (the dead open's removal). |
 | `test_sync_multi` (indirectly) | — | Exercises `stm_alloc_set_device_id`, multi-alloc attach, roots-object load, mirror reservation across devices. |

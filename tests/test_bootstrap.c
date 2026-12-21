@@ -1517,6 +1517,45 @@ STM_TEST(bootstrap_reconcile_keeps_a_pending_free) {
     }
 }
 
+/* A free taken back: the commits that would have released its range leave it
+ * allocated, and it can be freed again. Only the entry of that very range goes:
+ * one of another length at the same place, and one beside it, stay. */
+STM_TEST(bootstrap_unfree_takes_back_one_free) {
+    make_tmp("unfree");
+    stm_bdev *d = open_fresh_device();
+    stm_bootstrap *a = make_fresh_alloc(d);
+    uint64_t p[3];
+    for (int i = 0; i < 3; i++)
+        STM_ASSERT_OK(stm_bootstrap_reserve(a, STM_BOOTSTRAP_UNIT_BLOCKS, 0, &p[i]));
+    for (int i = 0; i < 3; i++)
+        STM_ASSERT_OK(stm_bootstrap_free(a, p[i], STM_BOOTSTRAP_UNIT_BLOCKS, 1));
+    const uint64_t unit = STM_BOOTSTRAP_UNIT_BLOCKS / TEST_NODE_BLOCKS;
+    stm_bootstrap_stats st;
+    stm_bootstrap_unfree(a, p[1], TEST_NODE_BLOCKS);
+    stm_bootstrap_unfree(a, p[1] + TEST_NODE_BLOCKS, STM_BOOTSTRAP_UNIT_BLOCKS);
+    STM_ASSERT_OK(stm_bootstrap_stats_get(a, &st));
+    STM_ASSERT_EQ(st.pending_nodes, 3u * unit);
+    stm_bootstrap_unfree(a, p[1], STM_BOOTSTRAP_UNIT_BLOCKS);
+    stm_bootstrap_unfree(a, p[1], STM_BOOTSTRAP_UNIT_BLOCKS);
+    STM_ASSERT_OK(stm_bootstrap_stats_get(a, &st));
+    STM_ASSERT_EQ(st.pending_nodes, 2u * unit);
+    STM_ASSERT_EQ(st.allocated_nodes, 3u * unit);
+    STM_ASSERT_OK(stm_bootstrap_commit(a, 2));
+    for (int i = 0; i < 3; i++) {
+        bool al = false;
+        STM_ASSERT_OK(stm_bootstrap_is_allocated(a, p[i], &al));
+        STM_ASSERT_EQ(al, i == 1);
+    }
+    STM_ASSERT_OK(stm_bootstrap_free(a, p[1], STM_BOOTSTRAP_UNIT_BLOCKS, 2));
+    STM_ASSERT_OK(stm_bootstrap_commit(a, 3));
+    STM_ASSERT_OK(stm_bootstrap_stats_get(a, &st));
+    STM_ASSERT_EQ(st.pending_nodes, 0u);
+    STM_ASSERT_EQ(st.allocated_nodes, 0u);
+    stm_bootstrap_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 /* ---- A commit's available view, group placement and floor (OPEN-BUGS (bn)). ---- */
 
 static uint64_t node_of(uint64_t paddr, uint64_t base)

@@ -453,7 +453,7 @@ stm_status stm_keyschema_load_at(stm_keyschema *ks, uint64_t root_paddr,
         return s;
     }
 
-    stm_tree_home_take(&ks->home);
+    stm_tree_home_take_loaded(&ks->home);
     ks->root_paddr   = root_paddr;
     ks->root_version = version;
     memcpy(ks->root_csum, expected_csum, 32);
