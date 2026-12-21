@@ -3288,36 +3288,19 @@ STM_TEST(engine_lf2_invalidate_with_durable_root_rewarms_from_disk) {
     stm_ebr_thread_free(me);
 }
 
-/* The headline LF-2 deliverable: concurrent readers run safely against
- * a concurrent writer that DOES exercise the in-place commit-node
- * mutation arm.
+/* Wait-free readers beside a writer that inserts and commits. The writer
+ * puts one fresh key ("lf2-w-NNNNN") in before each commit, so every
+ * commit has dirty nodes to write; the readers look up 300 keys that were
+ * there before it, each of which must be found, with STM_OK, whatever the
+ * writer has published in between (concurrency_mvcc.tla:
+ * RootAlwaysReachable, ReaderObservesCoherentTree).
  *
- * R170 P2-1 carry: the prior version of this test had the writer
- * loop on (gen++, commit_flush, commit_finalize) over a CLEAN tree —
- * count_dirty returned 0, commit_node short-circuited, eng_node_write
- * was never called. That demonstrated only the trivial same-pointer
- * republish, not the load-bearing claim ("commit_node mutates
- * paddr/gen/csum/dirty on resident nodes that readers concurrently
- * traverse"). Fixed by inserting one fresh key per writer iteration
- * before each commit, so commit_node walks a dirty leaf (and the
- * dirty root) on every iteration — readers concurrently descend the
- * SAME nodes whose paddr/gen/csum the writer is mid-mutating.
- *
- * Pre-warmed tree has 300 fixed keys ("lf2-key-NNNNN") that readers
- * loop over; the writer inserts disjoint "lf2-w-NNNNN" keys. Reader
- * lookups for the pre-warmed keys must always succeed even as the
- * writer's inserts COW the root-to-leaf path of unrelated leaves.
- *
- * Spec composition realised:
- *   - concurrency_mvcc.tla::RootAlwaysReachable: the publish at every
- *     finalize names a coherent tree. Verified by every reader
- *     lookup returning STM_OK + found=true.
- *   - concurrency_mvcc.tla::ReaderObservesCoherentTree: trivially
- *     at LF-2 (no retire — in-place mutation has no superseded
- *     pointers); the spec invariant exists in the API plumbing, will
- *     be load-bearing at LF-BE-prepend.
- *   - "concurrent reads survive concurrent commits without ECORRUPT"
- *     (the LF-2 design-doc deliverable). */
+ * The writer's first _concurrent insert latches the engine's concurrent
+ * regime, so each commit here writes a private clone and no node a reader
+ * can reach changes. The arm that stamps paddr, gen and csum into the
+ * published nodes runs only in an engine that has seen serial calls alone,
+ * which no production path makes; engine_legacy_lookup_survives_a_reused_node
+ * and commit_step_waits_for_serial_op cover it. */
 typedef struct {
     stm_btree_engine        *eng;
     const char             **keys;
@@ -3380,14 +3363,9 @@ static void *lf2_writer_thread(void *arg)
     while (atomic_load_explicit(c->go, memory_order_acquire) == 0u)
         ;
     for (uint32_t i = 0; i < c->iters; i++) {
-        /* R170 P2-1: insert one fresh key per iteration so commit_node
-         * actually walks dirty nodes + calls eng_node_write — readers
-         * concurrently descend nodes whose paddr/gen/csum the writer
-         * is mid-mutating, which is the load-bearing claim of LF-2
-         * (commit_node fields are reader-irrelevant for resident
-         * descents). By the concurrent insert, as every production write
-         * is: the serial one moves a leaf's entries in place, under the
-         * readers. */
+        /* A commit of a clean tree writes no node. The concurrent insert,
+         * as every production write is: the serial one moves a leaf's
+         * entries in place, under the readers. */
         char kbuf[32], vbuf[32];
         int kl = snprintf(kbuf, sizeof kbuf, "lf2-w-%05u", i);
         int vl = snprintf(vbuf, sizeof vbuf, "w-%05u", i);

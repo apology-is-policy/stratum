@@ -38,6 +38,7 @@
  *     EBR pin, beside one another and beside one commit: a write prepends
  *     a message, a commit builds its nodes apart and publishes them by a
  *     release store of `mvcc_root`, and what it supersedes is retired.
+ *     (An engine that has seen no _concurrent write commits in place.)
  *     The preconditions are stated at stm_btree_engine_lookup_concurrent.
  */
 #ifndef STRATUM_V2_BTREE_ENGINE_H

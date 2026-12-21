@@ -108,9 +108,10 @@ Invariants:
   records. `thread_free` marks it VACANT and leaves it listed (an
   unlink would race a `try_advance` walking past it); `register` takes
   over a vacant one by CAS, and allocates and CAS-prepends only when it
-  finds none. So the list `try_advance` walks is as long as the most
-  threads there were at once, however many connections a daemon has
-  served. The pin count goes on over a record's owners, so a handle and
+  finds none. So the list `try_advance` walks is about as long as the
+  most threads there were at once (a register whose walk has passed a
+  record just before its owner leaves it adds one), however many
+  connections a daemon has served. The pin count goes on over a record's owners, so a handle and
   a `stm_ebr_pin_gen` never name two pins.
 - `struct ebr_retire_ring[3]` — one per epoch. CAS-prepended head
   of retire records.

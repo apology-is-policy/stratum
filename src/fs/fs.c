@@ -522,12 +522,12 @@ struct stm_fs {
     void *name_read_hook_arg;
     stm_fs_buffer_insert_hook buffer_insert_hook;
     void *buffer_insert_hook_arg;
-    stm_status fail_drains;
-    uint32_t fail_drains_skip;   /* drain writes run before it */
-    uint32_t refuse_admits;      /* admissions to refuse, each once */
-    uint32_t refuse_migrate_asks; /* cold migrate gate asks to refuse */
-    stm_status fail_debt;        /* answer of dataset fail_debt_ds's debt reads */
-    uint64_t fail_debt_ds;
+    _Atomic(stm_status) fail_drains;
+    atomic_uint fail_drains_skip;    /* drain writes run before it */
+    atomic_uint refuse_admits;       /* admissions to refuse, each once */
+    atomic_uint refuse_migrate_asks; /* cold migrate gate asks to refuse */
+    _Atomic(stm_status) fail_debt;   /* answer of dataset fail_debt_ds's debt reads */
+    _Atomic(uint64_t) fail_debt_ds;
     void (*promote_step_hook)(uint64_t ino, uint64_t got, void *arg);
     void *promote_step_hook_arg;
     bool inline_in_sealed_for_test;
@@ -970,8 +970,10 @@ static stm_status fs_admit_debt(stm_fs *fs, uint64_t ds,
                                 stm_btree_engine_debt *out)
 {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (fs->fail_debt != STM_OK && fs->fail_debt_ds == ds)
-        return fs->fail_debt;
+    stm_status fail = atomic_load_explicit(&fs->fail_debt, memory_order_acquire);
+    if (fail != STM_OK && atomic_load_explicit(&fs->fail_debt_ds,
+                                               memory_order_relaxed) == ds)
+        return fail;
 #endif
     stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
     stm_btree_engine *eng = NULL;
@@ -1568,6 +1570,18 @@ static void fs_iv_make_extent(struct stm_inode_value *iv)
 static stm_status fs_take_fail_next(_Atomic(stm_status) *f)
 {
     return atomic_exchange_explicit(f, STM_OK, memory_order_relaxed);
+}
+
+/* One of the `*n` times a knob has left; false once none is. */
+static bool fs_take_count(atomic_uint *n)
+{
+    unsigned left = atomic_load_explicit(n, memory_order_relaxed);
+    while (left != 0u)
+        if (atomic_compare_exchange_weak_explicit(n, &left, left - 1u,
+                                                  memory_order_relaxed,
+                                                  memory_order_relaxed))
+            return true;
+    return false;
 }
 #endif
 
@@ -3293,8 +3307,7 @@ static stm_status fs_admit(stm_fs *fs)
 {
     stm_status s;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (fs->refuse_admits != 0u) {
-        fs->refuse_admits--;
+    if (fs_take_count(&fs->refuse_admits)) {
         s = STM_ENOSPC;
     } else
 #endif
@@ -3456,10 +3469,7 @@ static stm_status fs_admit_rollback(stm_fs *fs, uint64_t ds, uint64_t res,
     if (first) {
         fs_mark_growing(fs);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-        if (fs->refuse_admits != 0u) {
-            fs->refuse_admits--;
-            return STM_ENOSPC;
-        }
+        if (fs_take_count(&fs->refuse_admits)) return STM_ENOSPC;
 #endif
     }
     uint64_t fn = 0, fg = 0;
@@ -5078,15 +5088,12 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
     bool unw = false, spent_failed = false;
     fs_ext_claim taken = { .ds = ds, .ino = ino };
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (fs->fail_drains != STM_OK && fs->fail_drains_skip == 0u) {
-        drc = fs->fail_drains;
+    drc = atomic_load_explicit(&fs->fail_drains, memory_order_acquire);
+    if (drc != STM_OK && !fs_take_count(&fs->fail_drains_skip)) {
         unw = (drc == STM_EBADTAG || drc == STM_ECORRUPT);
     } else
 #endif
     {
-#ifdef STRATUM_BUILD_TESTING_HOOKS
-        if (fs->fail_drains != STM_OK) fs->fail_drains_skip--;
-#endif
         /* The write spends what its inserts admitted, and the blocks its
          * ranges hold in the reservation. */
         uint64_t lo = 0, hi = 0;
@@ -6987,32 +6994,31 @@ void stm_fs_set_promote_step_hook_for_test(stm_fs *fs,
 
 void stm_fs_fail_drains_for_test(stm_fs *fs, stm_status fail)
 {
-    fs->fail_drains = fail;
-    fs->fail_drains_skip = 0u;
+    stm_fs_fail_drains_after_for_test(fs, fail, 0u);
 }
 
 void stm_fs_refuse_admissions_for_test(stm_fs *fs, uint32_t n)
 {
-    fs->refuse_admits = n;
+    atomic_store_explicit(&fs->refuse_admits, n, memory_order_relaxed);
 }
 
 void stm_fs_refuse_migrate_asks_for_test(stm_fs *fs, uint32_t n)
 {
-    fs->refuse_migrate_asks = n;
+    atomic_store_explicit(&fs->refuse_migrate_asks, n, memory_order_relaxed);
 }
 
 void stm_fs_fail_debt_reads_for_test(stm_fs *fs, uint64_t ds,
                                      stm_status fail)
 {
-    fs->fail_debt_ds = ds;
-    fs->fail_debt = fail;
+    atomic_store_explicit(&fs->fail_debt_ds, ds, memory_order_relaxed);
+    atomic_store_explicit(&fs->fail_debt, fail, memory_order_release);
 }
 
 void stm_fs_fail_drains_after_for_test(stm_fs *fs, stm_status fail,
                                        uint32_t skip)
 {
-    fs->fail_drains = fail;
-    fs->fail_drains_skip = skip;
+    atomic_store_explicit(&fs->fail_drains_skip, skip, memory_order_relaxed);
+    atomic_store_explicit(&fs->fail_drains, fail, memory_order_release);
 }
 
 bool stm_fs_event_sink_for_test(stm_fs *fs)
@@ -12507,8 +12513,7 @@ static stm_status fs_migrate_gate(void *arg, const stm_extent_record *recs,
                        .pieces = chunks, .dels = n, .drops = n };
     stm_status s = fs_claim_ext(fs, x);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (s == STM_OK && fs->refuse_migrate_asks != 0u) {
-        fs->refuse_migrate_asks--;
+    if (s == STM_OK && fs_take_count(&fs->refuse_migrate_asks)) {
         s = STM_ENOSPC;
     } else
 #endif
