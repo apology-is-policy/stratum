@@ -1,0 +1,51 @@
+# THROWAWAY: how often ThreadSanitizer reports the two races this tree plants, by history_size.
+name: dqm
+on:
+  push:
+    branches: ['ci/dqm-**']
+jobs:
+  one:
+    name: ${{ matrix.os }} / ${{ matrix.cc }} / ${{ matrix.part }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+        os: [ubuntu-24.04, macos-15]
+        cc: [gcc, clang]
+        exclude: [{os: macos-15, cc: gcc}]
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          { sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d || true; } | sudo xargs -r rm -f
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential clang ninja-build pkg-config cmake
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/s.tgz https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz
+          tar xzf /tmp/s.tgz -C /tmp && cd /tmp/libsodium-1.0.20 && ./configure --prefix=/usr/local --disable-debug >/dev/null && make -j"$(nproc)" >/dev/null && sudo make install >/dev/null && sudo ldconfig
+      - name: deps (macOS)
+        if: runner.os == 'macOS'
+        run: brew update >/dev/null && brew install cmake ninja pkg-config libsodium
+      - name: build
+        run: |
+          CC=${{ matrix.cc }} cmake -B build -S . -GNinja -DSTM_SANITIZE=tsan -DSTM_ENABLE_IOURING=OFF -DSTM_ENABLE_PQ=OFF
+          cmake --build build --target test_bootstrap stratumd
+          ctest --test-dir build -R tsan_keeps_a_long_history --output-on-failure
+      - name: measure
+        shell: bash
+        run: |
+          T=bootstrap_stats_read_beside_its_writer
+          # the runtime's own default (0), then what the build has in it (7)
+          for i in $(seq 1 40); do
+            for o in history_size=0 built-in; do
+              if [ $o = built-in ]; then unset TSAN_OPTIONS; else export TSAN_OPTIONS=$o; fi
+              s=$SECONDS; STM_TEST_NOFORK=1 STM_TEST_ONLY=$T build/tests/test_bootstrap > one.log 2>&1; rc=$?
+              e=0; r=0; grep -q 'SUMMARY.*reclaim_settled' one.log && e=1; grep -q 'SUMMARY.*reconcile_end' one.log && r=1
+              echo "ONE $o rc=$rc early=$e restored=$r s=$((SECONDS-s))"
+              [ $i = 1 ] && grep SUMMARY one.log | sort | uniq -c
+            done
+          done | tee all.log
+          for o in history_size=0 built-in; do
+            echo "RESULT ${{ matrix.os }} ${{ matrix.cc }} $o runs=$(grep -c "ONE $o " all.log) early=$(grep -c "ONE $o .*early=1" all.log) restored=$(grep -c "ONE $o .*restored=1" all.log) both=$(grep -c "ONE $o .*early=1 restored=1" all.log)"
+          done
