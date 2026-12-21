@@ -11083,8 +11083,10 @@ STM_TEST(sync_multi_a_level_and_a_claim_of_one_tree_count_as_one) {
     STM_ASSERT_OK(stm_sb_gen_read(b[3], 3, &c, NULL));
     STM_ASSERT_OK(stm_sb_gen_read(b[4], 3, &l, NULL));
     STM_ASSERT_OK(stm_sb_gen_read(b[4], 2, &below, NULL));
-    STM_ASSERT(l.ub_free_blocks == below.ub_free_blocks);
-    STM_ASSERT(l.ub_free_blocks != c.ub_free_blocks);
+    STM_ASSERT(stm_load_le64(l.ub_free_blocks) ==
+               stm_load_le64(below.ub_free_blocks));
+    STM_ASSERT(stm_load_le64(l.ub_free_blocks) !=
+               stm_load_le64(c.ub_free_blocks));
     uint8_t scrub[64];
     five_take(b, 3, scrub);
     v5_close(5, b);
