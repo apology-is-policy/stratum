@@ -454,9 +454,10 @@ HeldAt(a, hid) == { Slot(d, a) : d \in Holders(a, hid) }
 \* above. And the open whose session wrote the other read a quorum and mounted
 \* no content of a, where an acknowledged final would have been possible. It
 \* needs no level (quorum_ex3_nolevel.cfg).
-\* Of the others, those of one tree are one content for the count: a level of
-\* the one over the other, cut, leaves a quorum of the two together, each of
-\* them short of one (quorum_ex3_apart_buggy.cfg puts SameBytes for OneTree).
+\* Of the others, those of one tree are one content for the count, and the
+\* mount may take either: counted apart, a reservation and a claim cut over it
+\* could each be a quorum's (quorum_ex3_apart_buggy.cfg puts SameBytes for
+\* OneTree).
 SameBytes(c, c2) == c = c2
 OneTree(c, c2) ==
     \/ c = c2
@@ -466,6 +467,10 @@ RuledOut(a, hid, c) ==
     /\ ClaimRulesOutFinal
     /\ IsFinal(c)
     /\ \E c2 \in HeldAt(a, hid) : ~IsFinal(c2)
+\* The wrong one of the two (quorum_ex3_claim_buggy.cfg): it loses a claim that
+\* was acknowledged over a final no quorum held.
+ClaimRuledOut(a, hid, c) ==
+    ~IsFinal(c) /\ \E c2 \in HeldAt(a, hid) : IsFinal(c2)
 Possible(a, hid, c) ==
     IF RuledOut(a, hid, c) THEN 0
     ELSE Cardinality(OfTree(a, hid, c))

@@ -1033,10 +1033,9 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      level and a reservation that name the same trees under rosters a pick
      reads alike count together (sync_ub_counts_as): they differ in the
      allocator's totals, the scrub's state and a slot's state that is no
-     vote, and an open's level of the one over the other, cut, leaves a
-     quorum of the two together. Counted without the first, five devices
-     that lost two after two crashes refused every open for good
-     (quorum_ex5_cut_off_buggy.cfg, test
+     vote, so either is the tree to mount. Without either of the two, five
+     devices that lost two after two crashes refused every open for good
+     (quorum_ex5_cut_off_buggy.cfg, quorum_ex3_apart_buggy.cfg, test
      five_devices_two_crashes_and_two_gone_still_open).
      A content no
      device read holds could have been too when the hidden devices and

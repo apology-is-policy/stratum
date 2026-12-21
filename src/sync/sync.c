@@ -2836,9 +2836,8 @@ static bool sync_ub_is_final(const stm_uberblock *ub)
  * neither is a final, and they name the same trees under rosters a pick reads
  * alike. A reservation and a claim over one base differ in the allocator's
  * totals (no open reads them), the scrub's state (each a state it had) and a
- * slot's state that is no vote. Counted apart, an open's level of the one
- * over the other, cut, left each a vote short of a quorum that the two
- * together are. */
+ * slot's state that is no vote, so an open may take either. Counted apart, each
+ * could be a quorum's with the votes it cannot read, and it took neither. */
 static bool sync_ub_counts_as(const stm_uberblock *a, const stm_uberblock *b)
 {
     if (sync_ub_shared_bytes_match(a, b)) return true;
