@@ -461,9 +461,9 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
  * accepted at that gen the scan refuses STM_EIO: each pick takes only one
  * that could have been acknowledged in its own roster. A roster whose pick
  * refuses refuses the scan only when it could hold a commit at the
- * answer's gen: an uberblock carrying it, other than the answer, could
- * have been acknowledged at that gen or the next, and a handle's newest
- * uberblock carries it at that gen less one or above.
+ * answer's gen or above: an uberblock carrying it, other than the answer,
+ * could have been acknowledged at that gen or one of the next two, and a
+ * handle's newest uberblock carries it at that gen less one or above.
  * out: the pool uuid, the device count and the devices of the answer's
  * roster, each bdev the matched handle, or NULL with a live slot presented
  * FAULTED (stm_pool_open admits a live slot without a device only so, and

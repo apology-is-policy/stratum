@@ -3780,7 +3780,10 @@ static stm_status sync_cut_by_a_handle(const sync_scan_work *w, uint64_t g,
  * gen that does not read (torn, unsettled) is an unknown vote at that gen,
  * and with the unknown votes such slots can hold a commit no device shows:
  * at amax + 2 too, and one above it left the same there (sync_pick_canonical,
- * Phase 2, which has why one live device is not asked).
+ * Phase 2, which has why one live device is not asked). The gen below does not
+ * always say so: what the writer of such a commit confirmed there can be a final
+ * cut before, which counts for nothing once some of its holders are gone (test
+ * sync_multi_a_claim_made_on_a_cut_final_is_never_passed_over).
  *
  * Not a final short of its quorum as read where a handle holds a content of its
  * gen, of another roster, that is none (OPEN-BUGS (ex), sync_final_was_cut): a

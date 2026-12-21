@@ -11633,6 +11633,43 @@ STM_TEST(sync_multi_claims_of_two_rosters_do_not_cut_each_other) {
     v5_close(4, b);
 }
 
+/* A roster whose pick refuses refuses the scan by a commit two gens above the answer
+ * (sync_poisons). The same cut remove and cut claim; without device 1 a dead open of
+ * the three puts the final (3) on device 2, has its claim (4) acknowledged there and
+ * on device 0, and dies. Then device 0's slot of 4 is damaged and device 2 goes. The
+ * three's pick refuses: 4 may be on both. The four's answers at 2, and at 3, one
+ * above, the three show only their final, cut by the claim on device 1: it does not
+ * count there, and the scan answered the four, below an acknowledged claim. */
+STM_TEST(sync_multi_a_claim_made_on_a_cut_final_is_never_passed_over) {
+    stm_bdev *b[6] = {0};
+    uint64_t dp = 0, auth = 0;
+    STM_ASSERT(roster_change("cutclaimed", b, 4, false, 0xEu, &dp) != STM_OK);
+    stm_pool_open_opts o;
+    STM_ASSERT_OK(stm_sync_scan_roster(b, 4, NULL, &o, &auth));
+    STM_ASSERT_OK(cut_open(&o, b, 4, 3, 0xDu));
+    optsn(&o, b, 4);
+    o.devices[1].bdev  = o.devices[3].bdev = NULL;
+    o.devices[1].state = STM_DEV_STATE_FAULTED;
+    o.devices[3].state = STM_DEV_STATE_REMOVED;
+    STM_ASSERT_OK(cut_open_dead(&o, b, 3, 4, 0u, 0x2u));
+    for (size_t i = 0; i < 4; i++) {
+        STM_ASSERT_EQ(holds_gen(b[i], 3), i != 3);
+        STM_ASSERT_EQ(holds_gen(b[i], 4), i == 0 || i == 2);
+    }
+    tear_gen(b[0], 4);
+    stm_bdev *h[3] = { b[0], b[1], b[3] };
+    stm_status st = stm_sync_scan_roster(h, 3, NULL, &o, &auth);
+    stm_test_info("without device 2: the scan %d, gen %llu", (int)st,
+                  st == STM_OK ? (unsigned long long)auth : 0ull);
+    STM_ASSERT_ERR(st, STM_EIO);
+    STM_ASSERT_OK(stm_sync_scan_roster(b, 4, NULL, &o, &auth));
+    STM_ASSERT(auth == 4u && o.devices[3].state == STM_DEV_STATE_REMOVED);
+    unsigned seen = 0;
+    damaged_opens(&o, b, 4, 4, dp, &seen);
+    STM_ASSERT_EQ(seen, 0x7u);
+    v5_close(4, b);
+}
+
 /* OPEN-BUGS (em), guided/gT1: a claim is never acknowledged below a stale one.
  * After cut_add every device reads, and nothing of gen 3 could have been
  * acknowledged: the five's open does not take the add's final (vote 207), and
