@@ -101,7 +101,16 @@ ones become tombstones before the install, so the name keeps one slot
 and a failure part way leaves it whited out as it was. A different
 name's whiteout is walked past and kept. Existing same-name returns
 `STM_EEXIST`. Chain exhaustion (`STM_DIRENT_PROBE_MAX = 64`) returns
-`STM_ENOSPC`. Models `dirent.tla::Create` (`InstallSlot`).
+`STM_ENOSPC`. So does a chain that reaches the end of the probe space:
+no create takes a slot past `STM_DIRENT_PROBE_LAST` (`UINT64_MAX - 3`),
+because a listing's cursor is the probe after the last entry, plus 2 for
+"." and "..", with `UINT64_MAX` for done, so the entries past it would
+follow a cursor nothing can resume from. FNV-1a can be run backwards, so
+such names were easy to make: whoever made two could keep one out of
+every one-at-a-time listing (OPEN-BUGS (dk)). An entry an older build put
+there is still found, unlinked and refused as a duplicate; a same-name
+whiteout there is taken again in place. Models `dirent.tla::Create`
+(`InstallSlot`, `LastProbe`; `dirent_create_past_last_buggy.cfg`).
 
 `stm_dirent_unlink` walks for the live match (a matching whiteout
 hides the name: ENOENT) and, at its probe `j` (vote 186, OPEN-BUGS

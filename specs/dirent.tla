@@ -101,6 +101,11 @@
 \*       steps via TLC's exhaustive search. Userspace would see the
 \*       same dirent returned over and over.
 \*
+\*   BuggyCreatePastLast
+\*       Create takes a slot past LastProbe. Listed one entry at a time,
+\*       the entry at LastProbe ends the listing and the one after it is
+\*       missing: fires ReaddirCompleteAtEnd.
+\*
 \*   BuggyReaddirSkipsLiveRecord
 \*       Readdir advances the cursor past a live slot without emitting
 \*       its record. Fires ReaddirCompleteAtEnd — when iteration
@@ -199,7 +204,15 @@ CONSTANTS
     BuggyUnlinkKeepsDeadTombstone,
     BuggyTrimWhenGuarded,
     BuggyTrimBeforeDelete,
-    EnableUnlinkFailModel
+    EnableUnlinkFailModel,
+
+    \* The last slot a create gives (STM_DIRENT_PROBE_LAST; OPEN-BUGS
+    \* (dk)). The code's cursor names the probe after the last entry
+    \* listed, and its largest value says the listing is done: past an
+    \* entry at LastProbe no cursor resumes. MaxProbe - 1 takes the rule
+    \* out: every slot has a cursor.
+    LastProbe,
+    BuggyCreatePastLast
 
 ASSUME /\ Dirs # {}
        /\ Names # {}
@@ -223,6 +236,8 @@ ASSUME /\ Dirs # {}
        /\ BuggyTrimWhenGuarded \in BOOLEAN
        /\ BuggyTrimBeforeDelete \in BOOLEAN
        /\ EnableUnlinkFailModel \in BOOLEAN
+       /\ LastProbe \in 0..(MaxProbe - 1)
+       /\ BuggyCreatePastLast \in BOOLEAN
 
 \* --------------------------------------------------------------------------
 \* Hash function override target.
@@ -243,6 +258,11 @@ HashAB_C ==
 
 \* HashABC_0: all three names collide at slot 0, so n_c's record sits
 \* behind two others and a tombstone run of two can stand before it.
+\* n_a and n_b start at slot 1 and n_c at 2: with LastProbe = 2 of four
+\* slots, three names want the two slots a create gives there.
+HashAB1_C2 ==
+    [n \in Names |-> IF n = "n_c" THEN 2 ELSE 1]
+
 HashABC_0 ==
     [n \in Names |-> 0]
 
@@ -413,19 +433,23 @@ LookupWalk(d, name, k) ==
 \*   - first record whose `name` matches (overwrite-update path —
 \*     unused in healthy Create because of the precondition that
 \*     `name` is not already in links).
-\* Returns -1 if no such slot exists in the bounded chain.
+\* Returns -1 if no such slot exists in the bounded chain, or none that
+\* is EMPTY or TOMBSTONE up to LastProbe.
 \* Different-name whiteouts (and live records of different names)
 \* are skipped past — they preserve the chain for the matching
 \* name's slot location, just like in lookup.
+MayTake(idx) == BuggyCreatePastLast \/ idx <= LastProbe
+
 RECURSIVE FirstInstallSlot(_, _, _)
 FirstInstallSlot(d, name, k) ==
     IF k >= MaxProbe THEN -1
     ELSE LET idx == ChainIdx(name, k)
              s   == slots[d][idx]
-         IN IF \/ s = EMPTY
-               \/ s = TOMBSTONE
-               \/ (IsWhiteout(s) /\ s.name = name)
-               \/ (IsRecord(s) /\ s.name = name)
+         IN IF s = EMPTY /\ ~MayTake(idx) THEN -1
+            ELSE IF \/ s = EMPTY
+                    \/ (s = TOMBSTONE /\ MayTake(idx))
+                    \/ (IsWhiteout(s) /\ s.name = name)
+                    \/ (IsRecord(s) /\ s.name = name)
             THEN idx
             ELSE FirstInstallSlot(d, name, k + 1)
 
@@ -776,6 +800,9 @@ ReaddirReset(d) ==
     /\ iter_active' = [iter_active EXCEPT ![d] = TRUE]
     /\ UNCHANGED <<slots, links, whited>>
 
+\* The cursor after an entry emitted at k: the next slot, or "done".
+AfterEmit(k) == IF k >= LastProbe THEN MaxProbe ELSE k + 1
+
 \* Advance the cursor by one slot. Three cases on slots[d][iter[d]]:
 \*
 \*   - record: emit + advance cursor. Buggy variants:
@@ -800,7 +827,7 @@ ReaddirStep(d) ==
              /\ IsRecord(s)
              /\ \/ /\ ~BuggyReaddirNoCursorAdvance
                    /\ ~BuggyReaddirSkipsLiveRecord
-                   /\ iter'     = [iter EXCEPT ![d] = k + 1]
+                   /\ iter'     = [iter EXCEPT ![d] = AfterEmit(k)]
                    /\ emit_log' = [emit_log EXCEPT
                                        ![d] = Append(emit_log[d],
                                                      [probe |-> k,
@@ -837,7 +864,7 @@ ReaddirStep(d) ==
              \* skips it — same observable as "readdir doesn't emit
              \* whiteouts" but the bug is in the write path).
              /\ IsWhiteout(s)
-             /\ iter'     = [iter EXCEPT ![d] = k + 1]
+             /\ iter'     = [iter EXCEPT ![d] = AfterEmit(k)]
              /\ emit_log' = [emit_log EXCEPT
                                  ![d] = Append(emit_log[d],
                                                [probe |-> k,

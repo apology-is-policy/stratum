@@ -1920,6 +1920,93 @@ STM_TEST(dirent_a_guarding_tombstone_survives_the_next_unlink) {
     di_test_idx_close(idx);
 }
 
+/* The names listed one a call from the start, in order. */
+static void bw_list(stm_dirent_index *idx, uint64_t dir, char *out, size_t cap)
+{
+    uint64_t cursor = 0;
+    out[0] = '\0';
+    for (unsigned calls = 0; calls < 64u; calls++) {
+        stm_dirent_entry e;
+        size_t got = 0;
+        STM_ASSERT_OK(stm_dirent_readdir(idx, 1, dir, &cursor, &e, 1, &got));
+        if (got == 0) return;
+        const size_t have = strlen(out);
+        snprintf(out + have, cap - have, "%.*s ", (int)e.name_len,
+                 (const char *)e.name);
+    }
+}
+
+/* A create gives no probe past STM_DIRENT_PROBE_LAST, where a listing's
+ * cursor could not tell one entry from the next
+ * (dirent_create_past_last_buggy.cfg). */
+STM_TEST(dirent_a_create_stops_at_the_last_probe_a_listing_can_name) {
+    stm_dirent_index *idx = di_test_idx();
+    const uint64_t last = STM_DIRENT_PROBE_LAST;
+    const uint8_t *c = (const uint8_t *)"c";
+    char names[64];
+    uint32_t puts = 0;
+
+    stm_dirent_force_hash_for_test(idx, true, last - 1u);
+    bw_alloc(idx, 2, "a", 11);
+    bw_alloc(idx, 2, "b", 12);
+    STM_ASSERT_ERR(stm_dirent_alloc_peek(idx, 1, 2, c, 1, &puts), STM_ENOSPC);
+    STM_ASSERT_ERR(stm_dirent_alloc(idx, 1, 2, c, 1, 13, 1, STM_DT_REG),
+                   STM_ENOSPC);
+    STM_ASSERT_EQ(bw_records(idx, 2), (size_t)2);
+    /* A slot freed below it is taken again. */
+    STM_ASSERT_OK(bw_unlink(idx, 2, "a"));
+    STM_ASSERT_OK(stm_dirent_alloc_peek(idx, 1, 2, c, 1, &puts));
+    bw_alloc(idx, 2, "c", 13);
+    STM_ASSERT_EQ(bw_lookup(idx, 2, "c"), (uint64_t)13);
+    STM_ASSERT_EQ(bw_lookup(idx, 2, "b"), (uint64_t)12);
+    bw_list(idx, 2, names, sizeof names);
+    STM_ASSERT_TRUE(strcmp(names, "c b ") == 0);
+    for (uint64_t h = last + 1u; h != 0; h++) {
+        stm_dirent_force_hash_for_test(idx, true, h);
+        STM_ASSERT_ERR(stm_dirent_alloc_peek(idx, 1, 3, c, 1, &puts),
+                       STM_ENOSPC);
+        STM_ASSERT_ERR(stm_dirent_alloc(idx, 1, 3, c, 1, 13, 1, STM_DT_REG),
+                       STM_ENOSPC);
+    }
+    STM_ASSERT_EQ(bw_records(idx, 3), (size_t)0);
+    di_test_idx_close(idx);
+}
+
+/* Entries an older build put past it are found, refused as duplicates and
+ * unlinked, and a name behind them is reached. */
+STM_TEST(dirent_entries_past_the_last_probe_still_serve) {
+    stm_dirent_index *idx = di_test_idx();
+    const uint8_t *old = (const uint8_t *)"old", *n = (const uint8_t *)"new";
+    uint32_t puts = 0;
+    stm_dirent_force_hash_for_test(idx, true, UINT64_MAX - 1u);
+    stm_dirent_take_past_last_for_test(idx, true);
+    bw_alloc(idx, 2, "old", 11);
+    bw_alloc(idx, 2, "old2", 12);
+    stm_dirent_take_past_last_for_test(idx, false);
+    STM_ASSERT_EQ(bw_slot(idx, 2, UINT64_MAX), STM_DIRENT_SLOT_LIVE);
+
+    STM_ASSERT_EQ(bw_lookup(idx, 2, "old2"), (uint64_t)12);
+    STM_ASSERT_ERR(stm_dirent_alloc(idx, 1, 2, old, 3, 13, 1, STM_DT_REG),
+                   STM_EEXIST);
+    /* Past both the chain comes round to probe 0, which a create may take. */
+    STM_ASSERT_OK(stm_dirent_alloc_peek(idx, 1, 2, n, 3, &puts));
+    bw_alloc(idx, 2, "new", 14);
+    STM_ASSERT_EQ(bw_slot(idx, 2, 0), STM_DIRENT_SLOT_LIVE);
+    STM_ASSERT_OK(bw_unlink(idx, 2, "old"));
+    STM_ASSERT_EQ(bw_slot(idx, 2, UINT64_MAX - 1u), STM_DIRENT_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(bw_lookup(idx, 2, "old2"), (uint64_t)12);
+    STM_ASSERT_EQ(bw_lookup(idx, 2, "new"), (uint64_t)14);
+    /* The dead slot past the last probe is not given again. */
+    bw_alloc(idx, 2, "old", 15);
+    STM_ASSERT_EQ(bw_slot(idx, 2, UINT64_MAX - 1u), STM_DIRENT_SLOT_TOMBSTONE);
+    STM_ASSERT_EQ(bw_slot(idx, 2, 1), STM_DIRENT_SLOT_LIVE);
+    STM_ASSERT_OK(bw_unlink(idx, 2, "old"));
+    STM_ASSERT_OK(bw_unlink(idx, 2, "new"));
+    STM_ASSERT_OK(bw_unlink(idx, 2, "old2"));
+    STM_ASSERT_EQ(bw_records(idx, 2), (size_t)0);
+    di_test_idx_close(idx);
+}
+
 /* The record's own delete goes first. When it fails the name is intact:
  * the tombstones before it, which it is reached through, are untouched
  * (dirent_trim_before_delete_buggy.cfg). */

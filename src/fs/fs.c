@@ -11207,6 +11207,8 @@ static void fs_readdir_synth_dot(stm_fs_dirent_entry *out_entry,
  * equivalent max_entries==1 call sequence would have produced. */
 static inline uint64_t fs_readdir_next_cursor(uint64_t p)
 {
+    _Static_assert(STM_DIRENT_PROBE_LAST + 3u == UINT64_MAX,
+                   "every probe a create gives has a cursor of its own");
     return (p > UINT64_MAX - 3u) ? UINT64_MAX : p + 3u;
 }
 

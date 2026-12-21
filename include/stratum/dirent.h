@@ -99,6 +99,15 @@ typedef struct stm_ebr_thread stm_ebr_thread;
  * reviewer assert termination without unbounded scan. */
 #define STM_DIRENT_PROBE_MAX 64u
 
+/* The last probe a create gives. A listing's cursor names the probe after
+ * the last entry listed, plus 2 at the fs layer for "." and "..", and
+ * UINT64_MAX says it is done: entries past this probe could not be told
+ * apart by one, and whoever chose their names could keep them out of every
+ * listing. A chain that reaches it has no slot further on (STM_ENOSPC, for
+ * about 1 name in 2^62). An entry an older build put there is still found,
+ * unlinked and refused as a duplicate. */
+#define STM_DIRENT_PROBE_LAST (UINT64_MAX - 3u)
+
 /* Tombstone flag — set in the value's `flags` byte to mark a dirent
  * record whose name has been Unlinked but whose slot must remain
  * present in the chain so a colliding name at a higher probe index
@@ -233,7 +242,7 @@ stm_status stm_dirent_index_attach_dataset_index(stm_dirent_index *idx,
  *     _SOCK} (STM_EINVAL — STM_DT_UNKNOWN=0 is reserved for tombstones).
  *   - name already linked in (dataset_id, dir_ino) (STM_EEXIST).
  *   - chain exhausted (STM_DIRENT_PROBE_MAX probes consumed without finding
- *     an install slot) → STM_ENOSPC.
+ *     an install slot, or none up to STM_DIRENT_PROBE_LAST) → STM_ENOSPC.
  */
 /*
  * The puts stm_dirent_alloc of `name` in dir_ino would write now -- its

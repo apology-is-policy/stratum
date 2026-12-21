@@ -1958,7 +1958,10 @@ Actions:
 - `Create(d, name, ino, g)` — link `name`. Precondition: `name` not
   already in `links[d]`. Healthy: install at `FirstInstallSlot`.
   `BuggyCreateOverwritesNoProbe`: install at `Hash[name]`
-  unconditionally, overwriting any colliding occupant.
+  unconditionally, overwriting any colliding occupant. No EMPTY or
+  TOMBSTONE past `LastProbe` is given, where the code's cursor says done
+  (`dirent_last_probe`; `BuggyCreatePastLast` gives one, and a listing
+  misses it: `ReaddirCompleteAtEnd`).
 - `Unlink(d, name)` — remove `name`. Precondition: `name` linked.
   Healthy (vote 186): delete the slot, the tombstones walked past to the
   first EMPTY and the tombstone run before it, when the forward walk

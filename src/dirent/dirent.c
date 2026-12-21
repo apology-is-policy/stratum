@@ -165,6 +165,7 @@ struct stm_dirent_index {
     uint64_t             get_fail_dir;      /*   get_fail_probe) answers it */
     uint64_t             get_fail_probe;
     stm_status           scan_fail;         /* the next directory scan's */
+    bool                 past_last;         /* creates as older builds did */
 #endif
 };
 
@@ -218,6 +219,16 @@ static uint64_t di_hash(const stm_dirent_index *idx, const uint8_t *name,
     (void)idx;
 #endif
     return fnv1a64(name, (size_t)len);
+}
+
+/* Whether a create may take an empty or dead slot at `probe`. */
+static bool di_may_take(const stm_dirent_index *idx, uint64_t probe) {
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (idx->past_last) return true;
+#else
+    (void)idx;
+#endif
+    return probe <= STM_DIRENT_PROBE_LAST;
 }
 
 /* ------------------------------------------------------------------ */
@@ -585,20 +596,22 @@ stm_status stm_dirent_alloc_peek(const stm_dirent_index *idx,
     bool have_install_slot = false, own_whiteout = false;
     uint32_t n_later = 0;
     for (uint32_t k = 0; k < STM_DIRENT_PROBE_MAX; k++) {
+        const uint64_t probe = hash_base + (uint64_t)k;
+        const bool may_take = di_may_take(m, probe);
         stm_dirent_record r;
         bool found = false;
-        stm_status gs = di_engine_get(m, dataset_id, dir_ino,
-                                      hash_base + (uint64_t)k, &r, &found);
+        stm_status gs = di_engine_get(m, dataset_id, dir_ino, probe, &r,
+                                      &found);
         if (gs != STM_OK) {
             must_unlock(idx_lock(m));
             return gs;
         }
         if (!found) {
-            have_install_slot = true;
+            if (may_take) have_install_slot = true;
             break;
         }
         if (record_is_tombstone(&r)) {
-            have_install_slot = true;
+            if (may_take) have_install_slot = true;
             continue;
         }
         if (record_is_whiteout(&r)) {
@@ -609,7 +622,8 @@ stm_status stm_dirent_alloc_peek(const stm_dirent_index *idx,
             }
             continue;
         }
-        if (record_name_eq(&r, name, name_len)) have_install_slot = true;
+        if (record_name_eq(&r, name, name_len) && may_take)
+            have_install_slot = true;
     }
     must_unlock(idx_lock(m));
     if (!have_install_slot) return STM_ENOSPC;
@@ -672,14 +686,14 @@ stm_status stm_dirent_alloc(stm_dirent_index *idx,
         if (!found) {
             /* EMPTY — chain ends here. Install at first install slot
              * (this EMPTY if none earlier was found). */
-            if (!have_install_slot) {
+            if (!have_install_slot && di_may_take(idx, probe)) {
                 install_probe     = probe;
                 have_install_slot = true;
             }
             break;
         }
         if (record_is_tombstone(&r)) {
-            if (!have_install_slot) {
+            if (!have_install_slot && di_may_take(idx, probe)) {
                 install_probe     = probe;
                 have_install_slot = true;
             }
@@ -1962,6 +1976,14 @@ void stm_dirent_fail_get_at_for_test(stm_dirent_index *idx, uint64_t dir,
     idx->get_fail       = fail;
     idx->get_fail_dir   = dir;
     idx->get_fail_probe = probe;
+    must_unlock(idx_lock(idx));
+}
+
+void stm_dirent_take_past_last_for_test(stm_dirent_index *idx, bool on)
+{
+    if (!idx) return;
+    must_lock(idx_lock(idx));
+    idx->past_last = on;
     must_unlock(idx_lock(idx));
 }
 

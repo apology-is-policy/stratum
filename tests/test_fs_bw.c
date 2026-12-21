@@ -275,6 +275,39 @@ STM_TEST(fs_snapshot_lookup_walks_a_probe_chain) {
     bw_done(fs);
 }
 
+/* (dk): every name a directory takes is listed, one a call, up to the last
+ * probe; the next one on that chain is refused and leaves nothing. */
+STM_TEST(fs_every_name_taken_near_the_last_probe_is_listed) {
+    uint64_t ds = 0, root = 0;
+    stm_fs *fs = bw_mount_fresh("bw_lastprobe", 0, &ds, &root);
+    stm_dirent_index *didx = stm_sync_dirent_index(stm_fs_sync(fs));
+    stm_dirent_force_hash_for_test(didx, true, 7u);
+    STM_ASSERT_OK(bw_create(fs, ds, root, "low", NULL));
+    stm_dirent_force_hash_for_test(didx, true, STM_DIRENT_PROBE_LAST - 1u);
+    STM_ASSERT_OK(bw_create(fs, ds, root, "a", NULL));
+    STM_ASSERT_OK(bw_create(fs, ds, root, "b", NULL));
+    STM_ASSERT_ERR(bw_create(fs, ds, root, "c", NULL), STM_ENOSPC);
+    STM_ASSERT_ERR(stm_fs_rename(fs, ds, root, (const uint8_t *)"a", 1, root,
+                                 (const uint8_t *)"c", 1, 0), STM_ENOSPC);
+    char names[64] = { 0 };
+    uint64_t cursor = 0;
+    for (unsigned calls = 0; calls < 16u; calls++) {
+        stm_fs_dirent_entry e;
+        size_t got = 0;
+        STM_ASSERT_OK(stm_fs_readdir(fs, ds, root, root,
+                                     STM_FS_READDIR_FLAG_NO_DOTS, &cursor, &e,
+                                     1, &got));
+        if (got == 0) break;
+        const size_t have = strlen(names);
+        snprintf(names + have, sizeof names - have, "%.*s ", (int)e.name_len,
+                 (const char *)e.name);
+        STM_ASSERT_EQ(e.next_cursor, cursor);
+    }
+    STM_ASSERT_TRUE(strcmp(names, "low a b ") == 0);
+    stm_dirent_force_hash_for_test(didx, false, 0);
+    bw_done(fs);
+}
+
 /* removexattr of unique names leaves only the attributes still set. */
 STM_TEST(fs_removexattr_churn_leaves_no_records) {
     uint64_t ds = 0, root = 0;
