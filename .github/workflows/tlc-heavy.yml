@@ -1,47 +1,53 @@
-# THROWAWAY (eq): the changed programs under the sanitizers, timed; not to land.
+# THROWAWAY (eq): test_sync_multi test by test under gcc's thread sanitizer, with stacks of what is slow; not to land.
 name: eq-san
 on:
   push:
     branches: ['tlc-heavy/**']
 jobs:
   san:
-    name: san / ${{ matrix.cfg }} / ${{ matrix.part }}
+    name: slow / ${{ matrix.cc }} / ${{ matrix.part }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        part: [multi, rest]
-        cfg: [clang tsan, gcc tsan, clang asan, gcc off]
+        cc: [gcc, clang]
+        part: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
       - name: deps
         run: |
           { sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d || true; } | sudo xargs -r rm -f
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends build-essential clang pkg-config cmake ninja-build liburing-dev
+          sudo apt-get install -y -qq --no-install-recommends build-essential clang pkg-config cmake ninja-build liburing-dev gdb
           curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/s.tgz https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz
           tar xzf /tmp/s.tgz -C /tmp && cd /tmp/libsodium-1.0.20
           ./configure --prefix=/usr/local --disable-debug > /dev/null && make -s -j$(nproc) > /dev/null && sudo make -s install > /dev/null && sudo ldconfig
       - name: build
         run: |
-          set -- ${{ matrix.cfg }}; export CC=$1
-          cmake -B build -S . -GNinja -DSTM_SANITIZE=$2 -DSTM_ENABLE_PQ=OFF -DSTM_WERROR=ON -DSTM_ENABLE_IOURING=ON > /dev/null
-          cmake --build build --target test_sync_multi test_bdev test_sb test_tree_home test_pool test_alloc test_sync test_bootstrap | tail -3
+          export CC=${{ matrix.cc }}
+          cmake -B build -S . -GNinja -DSTM_SANITIZE=tsan -DSTM_ENABLE_PQ=OFF -DSTM_WERROR=ON -DSTM_ENABLE_IOURING=ON > /dev/null
+          cmake --build build --target test_sync_multi | tail -1
       - name: run
-        env: { UBSAN_OPTIONS: 'halt_on_error=1:print_stacktrace=1', CUT: sync_multi_no_two_power_losses_leave_a_pool_without_an_answer }
         run: |
           set +e
-          part() {
-            a=$(date +%s); if [ -n "$2" ]; then export STM_TEST_ONLY=$2; fi
-            timeout 3000 build/tests/$1 > $1.log 2>&1; r=$?
-            echo "RESULT ${{ matrix.cfg }} ${{ matrix.part }} $1 rc=$r $(( $(date +%s) - a )) s $(tail -1 $1.log) $(grep -E '^FAIL|SUMMARY|WARNING: Thr' $1.log | sort -u | head -5 | tr '\n' ' ')"
-            [ $r = 0 ] || bad=1
-          }
-          bad=0
-          case ${{ matrix.part }} in
-          multi) part test_sync_multi ;;
-          rest)  for t in test_bdev test_sb test_tree_home test_pool test_alloc test_sync test_bootstrap; do part $t; done ;;
-          esac
-          grep -h -A25 -E '^FAIL|  FAIL|SUMMARY|WARNING: Thr' *.log | head -120
-          exit $bad
+          grep -ho '^STM_TEST([a-z0-9A-Z_]*' tests/test_sync_multi.c | cut -d'(' -f2 > all
+          { grep two_power_losses all; grep -v two_power_losses all; } | awk 'NR%3==${{ matrix.part }}' > todo
+          one() { a=$(date +%s%3N); STM_TEST_ONLY=$1 timeout 500 build/tests/test_sync_multi > log.$1 2>&1; r=$?
+            grep -q -- '^-- 1 passed, 0 failed' log.$1 || r="$r NOT-ONE-PASS"
+            echo "TIME $(( $(date +%s%3N) - a )) ms $1 rc=$r $(grep -h '\] [0-9]* writes' log.$1 | cut -c1-150)"; }
+          export -f one
+          ( while sleep 45; do
+              for p in $(pgrep -x test_sync_multi); do
+                [ $(ps -o etimes= -p $p) -gt 40 ] || continue
+                n=$(sudo tr '\0' '\n' < /proc/$p/environ | grep STM_TEST_ONLY=); echo "== $(date +%T) $p $n cpu $(ps -o time= -p $p) up $(ps -o etimes= -p $p)"
+                sudo timeout 40 gdb -p $p -batch -ex 'thread apply all bt 14' 2>/dev/null | grep -E '^(#|Thread)' | cut -c1-150
+              done >> stacks
+            done ) &
+          w=$!
+          xargs -P 4 -L 1 bash -c 'one $0' < todo > res
+          kill $w
+          sort -k2 -rn res | head -14
+          echo "BAD $(grep -v 'rc=0 ' res | head -20)"
+          echo "SUM $(awk '{t+=$2} END{print NR, t/1000}' res)"
+          tail -260 stacks
