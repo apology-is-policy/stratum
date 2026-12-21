@@ -600,6 +600,11 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
  * Returns 0 for a NULL sync. */
 uint64_t stm_sync_pending_free_blocks(stm_sync *s);
 
+/* Device 0's room for an ordinary allocation (stm_alloc_avail_blocks), with no
+ * commit part way: one under way holds s->lock from its first store to its
+ * last, and what it frees in between is counted when this answers. */
+uint64_t stm_sync_avail_blocks(stm_sync *s);
+
 /*
  * Device 0's bootstrap, where every metadata tree reserves: the nodes,
  * whole eight-node groups and clear nodes of groups not whole a commit
@@ -791,16 +796,15 @@ void stm_sync_close(stm_sync *s);
  * briefly to memcpy the bytes; sync_commit reads from its buffer
  * with no further coordination. Avoids the lock inversion that a
  * sync→scrub callback would create (sync_commit holds sync.lock
- * and would need scrub's lock; scrub_step holds sc.lock and uses
- * stm_sync_alloc which briefly takes sync.lock).
+ * and would need scrub's lock; scrub_step holds sc.lock and calls
+ * sync functions that take sync.lock).
  *
  * Caller must already hold its own scrub-side lock (if any) when
  * computing the bytes; this function does not coordinate with the
  * scrub side.
  *
  * Lock order: sc.lock (caller-held) OUTER → sync.lock INNER (taken
- * briefly by this setter). Symmetric with stm_scrub_step's existing
- * use of stm_sync_alloc.
+ * briefly by this setter).
  *
  * Returns STM_EINVAL on NULL args.
  */
@@ -823,6 +827,10 @@ void stm_sync_get_scrub_durable_bytes(const stm_sync *s,
 /* Inspection.                                                                */
 /* ========================================================================= */
 
+/*
+ * The fields of one moment: as the last commit to finish left them, or the
+ * create or open before it. Waits for no commit.
+ */
 STM_MUST_USE
 stm_status stm_sync_info_get(const stm_sync *s, stm_sync_info *out);
 
@@ -845,7 +853,7 @@ stm_status stm_sync_redundancy_get(const stm_sync *s,
  * `stm_sync_pool`  — the pool handle (always non-NULL post-create/open).
  * `stm_sync_alloc` — the alloc attached at `device_id`, or NULL if none
  *                     is attached (REMOVED slot, or never attached).
- *                     Safe against concurrent sync_commit (allocs[] is
+ *                     Takes no lock and waits for no commit (allocs[] is
  *                     stable between attach/detach events; the caller
  *                     is responsible for handling transient NULLs in a
  *                     concurrent remove scenario).
@@ -1852,8 +1860,8 @@ typedef struct stm_scrub stm_scrub;
  *
  * Lock posture: each underlying call takes its own locks
  * sequentially; no nested holding. `stm_scrub_step` takes
- * `sc->lock + pool->rdlock`; `stm_scrub_status_get` takes
- * `sc->lock` briefly; `stm_sync_cas_gc_sweep` takes
+ * `sc->lock + pool->rdlock`; `stm_scrub_status_get` takes only
+ * its copy's leaf lock; `stm_sync_cas_gc_sweep` takes
  * `pool.rdlock + sync.lock`. All released between calls — no
  * lock-graph cycle.
  *
