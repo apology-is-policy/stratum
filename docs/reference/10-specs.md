@@ -405,20 +405,25 @@ next mount's claim; `quorum_cut.cfg` has found no violation, unfinished in
 (vote 209: five devices, two lost before anything was written) does not
 reach it. A mount that levels leaves no such claim, so `StepDown` and
 `RefuseUnsure` have nothing to catch on a pool written under it: they guard
-pools written before. `quorum_stale.tla` starts from one, a claim of a freed
-tree on one device of four, with the level on: `quorum_stale.cfg` holds, and
+pools written before. `quorum_stale.tla` starts from one the build at c2175cfe
+could leave, which claimed at once and took the largest group where nothing
+could have been acknowledged: a claim of a freed tree on one device of four.
+With the level on `quorum_stale.cfg` holds (513 states), and
 `quorum_stale_free_buggy` and `quorum_stale_unsure_buggy`, one constant away
-each, fail `MountIntact`. That such a pool is written at all is
-`quorum_free_buggy` and `quorum_unsure_buggy`, from an empty pool with
-`LevelLeans=FALSE`.
+each, fail `MountIntact` at the first mount. Over two rosters no cfg turns
+the step down off alone.
 `PowerLoss` puts every write in a cache until its device is flushed
 (`disk`, `WriteBack`): a crash keeps what is readable, `PowerCut` only the
-media, and a write counts once flushed. `quorum_power.cfg` (three devices)
-holds; `quorum_power_buggy.cfg`, whose mount levels only a content short of a
+media, and a write counts once flushed. `quorum_power.cfg` (three devices),
+`quorum_power_two.cfg` (two, two commits) and `quorum_power_faults.cfg` (three,
+one failing) hold; `quorum_power_buggy.cfg`, whose mount levels only a content short of a
 quorum on the slots it reads (`LevelAll=FALSE`, the code before review round
 4), fails `MountNotStuck` with no fault: it claims above a reservation a
 quorum holds in caches alone, and the power fails with that claim durable on
-one device.
+one device. The media keep a slot whole or not at all here: that a power loss
+tears no slot past reading is the level's to keep (two copies a flush,
+07-sb-sync), and a reservation's four copies still go down together (OPEN-BUGS
+(eq)). `roster.tla` has no `PowerLoss`.
 `ReservationHeld` is what `StrictReservation` is for: a final is written over
 a reservation a quorum holds. `quorum_resloose_buggy.cfg` fails it, counting
 a device that kept a failed commit's final at the reservation's gen.
@@ -696,8 +701,9 @@ the new roster beside the old roster's acknowledged claim
 content always could have been, and none of the four fails: each exhausts its state
 space or runs out its time cap clean, and turning `OwnRoster` off alone
 brings each violation back while turning `NewestPossible` off alone does
-not (attribution probes, 2026-12-01). The rules that guarded them stay
-(defense in depth, vote 164), and those buggy cfgs set `OwnRoster`
+not (attribution probes, 2026-12-01). The rules that guarded them stay: the
+poison and the plain open's checks are needed with `OwnRoster` on
+(`roster_two.tla`, above), the others are defense in depth (vote 164). And those buggy cfgs set `OwnRoster`
 FALSE so each still shows what its rule guards. `roster_noident_buggy`
 and `roster_named_buggy` set `NewestPossible` FALSE instead: those are
 liveness traces (a member that missed the first commit; the "named"
