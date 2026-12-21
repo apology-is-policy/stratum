@@ -28,7 +28,7 @@ static stm_test_entry *g_head;
 /* What a test's processes tell its runner: memory they share, so it arrives
  * whatever a process closed and however it ends. The test may be several
  * processes and threads, the runner one more. */
-typedef struct {
+typedef struct test_shared {
     atomic_uint failures;
     /* The test function returned, in the process it was called in: a test
      * that ends inside it (an exit(0) on a path of its own) did not pass. */
@@ -37,11 +37,17 @@ typedef struct {
     atomic_bool made;
     dev_t dev;
     ino_t ino;
+    /* The runner's: a test run in place, and its failures at the verdict. */
+    const char *label;
+    unsigned judged;
+    struct test_shared *next;
 } test_shared;
 
 /* The running test's; `g_alone` in a program that runs none. */
 static test_shared g_alone;
 static _Atomic(test_shared *) g_shared = &g_alone;
+/* The pages of the tests run in place, the last first. */
+static test_shared *g_in_place;
 
 static test_shared *shared_make(void)
 {
@@ -683,7 +689,8 @@ static void test_call(const stm_test_entry *e)
 int stm_test_run_one(const stm_test_entry *e)
 {
     static long n_in_place;
-    /* Never unmapped: a thread the test left may still count in it. */
+    /* Never unmapped: what the test left may still count in it, and the
+     * run's end looks again (failures_after_verdicts). */
     test_shared *sh = shared_make();
     if (!sh) {
         fprintf(stderr, "FAIL  %s (mmap: %s)\n", e->t_label, strerror(errno));
@@ -726,12 +733,31 @@ int stm_test_run_one(const stm_test_entry *e)
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0
               + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
-    if (atomic_load(&sh->failures) != 0) {
+    sh->label = e->t_label;
+    sh->judged = atomic_load(&sh->failures);
+    sh->next = g_in_place;
+    g_in_place = sh;
+    if (sh->judged != 0) {
         fprintf(stderr, "FAIL  %s (%.1f ms)\n", e->t_label, ms);
         return 1;
     }
     fprintf(stderr, "ok    %s (%.1f ms)\n", e->t_label, ms);
     return 0;
+}
+
+/* The tests run in place that passed and had a failure since: of a process
+ * they forked. A thread they left counts for the test that runs when it
+ * fails, or, between two, in g_alone. */
+static int failures_after_verdicts(void)
+{
+    int n = 0;
+    for (const test_shared *sh = g_in_place; sh; sh = sh->next) {
+        unsigned since = atomic_load(&sh->failures) - sh->judged;
+        if (since == 0) continue;
+        fprintf(stderr, "FAIL  %s (%u after it returned)\n", sh->label, since);
+        if (sh->judged == 0) n++;
+    }
+    return n;
 }
 
 /* How long a test's own threads may take to end once it returns: a
@@ -844,6 +870,11 @@ static int threads_left(int before)
  * (a test gives up its copy before it starts): at its end the runner is
  * gone, however it went. */
 static struct { pid_t owner; int fd; } g_guard = { .owner = 0, .fd = -1 };
+
+int stm_test_guard_fd(void)
+{
+    return g_guard.owner == getpid() ? g_guard.fd : -1;
+}
 
 static _Noreturn void guard_run(int fd)
 {
@@ -1118,6 +1149,14 @@ int stm_test_run_all(const char *suite_name)
         if (only && strcmp(only, e->t_label) != 0) continue;
         if (isolate ? stm_test_run_isolated(e) : stm_test_run_one(e)) nfail++;
         else npass++;
+    }
+    const int late = failures_after_verdicts();
+    npass -= late;
+    nfail += late;
+    const unsigned alone = atomic_load(&g_alone.failures);
+    if (alone != 0) {
+        fprintf(stderr, "FAIL  (%u while no test ran)\n", alone);
+        nfail++;
     }
     fprintf(stderr, "-- %d passed, %d failed\n", npass, nfail);
     if (only && npass + nfail == 0) {

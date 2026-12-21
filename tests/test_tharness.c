@@ -365,6 +365,28 @@ STM_TEST(tharness_a_failure_in_place_is_its_tests) {
     STM_ASSERT_EQ(nested(runs_one_in_place_that_fails, true), 0);
 }
 
+/* In place a process that fails once its test has its verdict fails the run:
+ * the next test waits for it, and passes. */
+STM_TEST(tharness_a_failure_in_place_after_the_verdict_fails_the_run) {
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        stm_test_entry e[] = {
+            { .t_label = "two", .t_func = forks_one_that_fails_late },
+            { .t_label = "two", .t_func = waits_for_the_late_one },
+        };
+        stm_test_register(&e[0]);
+        stm_test_register(&e[1]);
+        (void)setenv("STM_TEST_ONLY", "two", 1);
+        (void)setenv("STM_TEST_NOFORK", "1", 1);
+        if (!freopen("/dev/null", "w", stderr)) _exit(255);
+        _exit(RESULT_BASE + stm_test_run_all("late"));
+    }
+    int st = 0;
+    STM_ASSERT(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st));
+    STM_ASSERT_EQ(WEXITSTATUS(st), RESULT_BASE + 1);
+}
+
 static void prints_part_of_a_line_and_fails(void)
 {
     (void)printf("part of a line");
@@ -513,31 +535,13 @@ STM_TEST(tharness_a_test_starts_once_its_guard_knows_of_it) {
     }
 }
 
-/* The number the next descriptor will have. */
-static int next_fd(void)
-{
-    int fd = dup(STDERR_FILENO);
-    if (fd >= 0) (void)close(fd);
-    return fd;
-}
-
-/* The guard's pipe is what a first isolated test leaves open. With nobody
- * at its other end, as when the guard was killed, the next test gets
- * another guard and passes. */
+/* With nobody at the other end of the guard's pipe, as when the guard was
+ * killed, the next test gets another guard and passes. */
 STM_TEST(tharness_a_lost_guard_is_replaced) {
     stm_test_entry p = { .t_label = "p", .t_func = passes, .t_next = NULL };
-    const int first = next_fd();
-    STM_ASSERT(first > STDERR_FILENO);
     STM_ASSERT_EQ(stm_test_run_isolated(&p), 0);
-    int to_guard = -1, n = 0;
-    for (int fd = first; fd < first + 8; fd++) {
-        struct stat st;
-        if (fstat(fd, &st) != 0) continue;
-        STM_ASSERT(S_ISFIFO(st.st_mode));
-        to_guard = fd;
-        n++;
-    }
-    STM_ASSERT_EQ(n, 1);
+    const int to_guard = stm_test_guard_fd();
+    STM_ASSERT(to_guard > STDERR_FILENO);
     int q[2];
     STM_ASSERT_EQ(pipe(q), 0);
     (void)close(q[0]);

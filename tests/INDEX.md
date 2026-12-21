@@ -38,7 +38,8 @@ group or with its children (ctest, at a test's timeout) leaves it; what
 kills by name or command line (`pkill -f`) takes the runner, the test and
 the guard, and leaves a process the test started under another name. In
 place a test goes on after a failure, and its failures are counted, a forked
-process's too.
+process's too, up to the end of the run: one that comes after its test's
+verdict fails the run.
 
 At its start a run removes what earlier runs left in `/tmp`
 (`stm_test_sweep_stale`): a holder no process holds locked (60 s after it
@@ -123,7 +124,8 @@ table, and any other `tempfile::` use in `src` fails; each unless its line
 says why.
 Witnesses: the `tharness_*` tests in `test_tharness` (each way a test can go
 wrong fails it, and the next runs; a failure ends an isolated test, loses
-nothing it printed, and counts for its own test in place; what a test
+nothing it printed, and counts for its own test in place, or, after its
+verdict, for the run; what a test
 started ends with it; a runner that dies, by any signal, takes the test and
 what it started along; a test starts once its guard knows of it; a lost
 guard is replaced, and is no child of the runner's; a run needs none of 0,
