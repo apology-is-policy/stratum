@@ -8,6 +8,7 @@ def sm(n): return ('test_sync_multi', n)
 def sb(n): return ('test_sb', n)
 B, A, H2 = 'src/block/bdev.c', 'src/alloc/alloc.c', 'src/btree_store/tree_home.c'
 def bd(n): return ('test_bdev', n)
+def th(n): return ('test_tree_home', n)
 V = [
  ('other_half_uncounted', Y, 'return w != STM_OK ? w : rest;', '(void)rest;\n    return w;', [sm('a_half_of_a_reservation')]),
  ('other_half_after_a_failed_first', Y, 's->have_res_ub && s->res_begun[i])', 's->have_res_ub)', [sm('a_half_of_a_reservation')]),
@@ -82,10 +83,10 @@ V = [
  ('tree_never_confirmed', Y, '            if (i < STM_POOL_DEVICES_MAX) stm_alloc_tree_confirmed(s->allocs[i]);\n', '', [sm('named_with_a_tree')]),
  ('tree_confirmed_before_the_barrier', Y, '            stm_status bs = stm_bdev_barrier_defer_end(bd);', '            if (i < STM_POOL_DEVICES_MAX) stm_alloc_tree_confirmed(s->allocs[i]);\n            stm_status bs = stm_bdev_barrier_defer_end(bd);', [sm('named_with_a_tree')]),
  ('unconfirmed_tree_kept', A, 'if (a->tree_sure || a->current_tree_root == 0) {', 'if (a->tree_sure || a->current_tree_root != UINT64_MAX) {', [sm('named_with_a_tree')]),
- ('loaded_tree_unsure', A, '    a->tree_sure = true;\n    /* A loaded tree', '    /* A loaded tree', [sm('named_with_a_tree')]),
- ('undone_tree_clean', A, '            a->tree_dirty = true;\n        }\n    }\n    alloc_unlock(a);\n    return s;\n}\n\n/* ====', '        }\n    }\n    alloc_unlock(a);\n    return s;\n}\n\n/* ====', [sm('named_with_a_tree')]),
- ('undone_tree_keeps_its_nodes', A, '            stm_tree_home_back(&a->home);\n', '', [sm('named_with_a_tree')]),
- ('nodes_back_yet_free', H2, '    h->kept.n = 0;\n    nodes_unfree(h);\n', '    h->kept.n = 0;\n', [sm('named_with_a_tree')]),
+ ('loaded_tree_unsure', A, '    a->tree_sure = true;\n    /* A loaded tree', '    /* A loaded tree', [th('alloc1_undone_commit')]),
+ ('undone_tree_clean', A, '            a->tree_dirty = true;\n        }\n    }\n    alloc_unlock(a);\n    return s;\n}\n\n/* ====', '        }\n    }\n    alloc_unlock(a);\n    return s;\n}\n\n/* ====', [th('alloc1_undone_commit')]),
+ ('undone_tree_keeps_its_nodes', A, '            stm_tree_home_back(&a->home);\n', '', [th('alloc1_undone_commit')]),
+ ('nodes_back_yet_free', H2, '    h->kept.n = 0;\n    nodes_unfree(h);\n', '    h->kept.n = 0;\n', [th('alloc1_undone_commit')]),
  ('left_out_without_a_tree_is_named', Y, '        if (faulted && ti_paddr == 0) { ', '        if (faulted && ti_paddr == 0 && ti_csum[0] != ti_csum[0]) { ', [sm('named_with_a_tree')]),
  ('left_out_tree_is_committed', Y, 'if (s_alloc == STM_OK && !faulted)', 'if (s_alloc == STM_OK)', [sm('named_with_a_tree')]),
 ]
@@ -94,7 +95,7 @@ K, OF = (int(x) for x in os.environ.get('SHARD', '0/1').split('/'))          # e
 V = V[K::OF]
 if os.environ.get('URING'):        # a build with STM_ENABLE_IOURING, whose test_bdev opens that backend
     V = [('uring_drops_nothing', 'src/block/iouring.c', '    (void)posix_fadvise(((iouring_bdev *)base)->fd, 0, 0, POSIX_FADV_DONTNEED);\n', '    (void)base;\n', [bd('bdev_drop_cached')])]
-S = ['test_sb', 'test_bdev', 'test_sync_multi', 'test_fs']
+S = ['test_sb', 'test_bdev', 'test_tree_home', 'test_sync_multi', 'test_fs']
 def full(prog, part):          # STM_TEST_ONLY takes a whole name: the one test of `prog` whose name has `part`
     hit = [n for n in re.findall(r'^STM_TEST\((\w+)\)', open(T + '/tests/' + prog + '.c').read(), re.M) if part in n]
     if len(hit) != 1: sys.exit('%s in %s: %d tests' % (part, prog, len(hit)))
