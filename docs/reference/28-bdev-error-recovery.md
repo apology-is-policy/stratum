@@ -236,7 +236,9 @@ barrier of that device (`stm_bdev_barrier_defer_end`, ref 02), and a library
 caller that commits again on the same handle, with no `stm_fs` to wedge, is
 refused `STM_EIO` each time. On a mirrored pool the caller takes the device out
 (`stm_pool_fail_device`) and commits without it; it comes back stale
-(`stm_pool_rejoin_device`).
+(`stm_pool_rejoin_device`), named with an allocator tree it has (07-sb-sync, "A
+flush that failed"). Device 0 cannot be taken out (`STM_ENOTSUPPORTED`), nor one
+being evacuated (`STM_EINVAL`): there the pool is opened again.
 
 For the single-device boot pool, Layer 1 makes a transient hiccup on a read
 or write unreachable here (a re-init, or a re-submit, heals it before the
