@@ -32,15 +32,12 @@
  *      the caller's count parameter; readlink() output is bounded
  *      by the caller's buf_cap.
  *
- *   4. **Per-fid state lifecycle**: each fid that walks to a path
- *      gets a host_fs_fid entry holding the absolute host path +
- *      optional open fd (file) or DIR* and the names last read from
- *      it (dir): a listing pages through those names, about 30 bytes
- *      each, so a change to the directory between two Treaddirs hides
- *      no other entry. Tclunk frees both.
- *      The fd / DIR* close BEFORE the path string frees so a
- *      late-arriving syscall on a closed fd doesn't reach into
- *      freed memory.
+ *   4. **Per-fid state lifecycle**: a fid's Tlopen makes its
+ *      host_fs_fid entry, holding the open fd (file) or the DIR* and
+ *      the names last read from it (dir): a listing pages through
+ *      those names, about 30 bytes each, so a change to the directory
+ *      between two Treaddirs hides no other entry. Tclunk closes the
+ *      one and frees the other.
  *
  *   5. **NUL in path**: paths are always NUL-terminated host strings.
  *      Walk components arrive with explicit length; we copy into

@@ -1524,13 +1524,30 @@ STM_TEST(sb_ub_write_copies_fails_when_a_copy_fails) {
     }
 }
 
-/* stm_sb_ub_fill_copies writes the copies that lack the bytes and no other,
- * and syncs even with none to write. A copy that cannot be read is written;
- * one of another uberblock of the gen too. A failed write or fsync fails it,
- * as stm_sb_ub_write_copies. */
-STM_TEST(sb_ub_fill_copies_writes_only_what_is_missing) {
+/* The writes of gen 42's copies, each with the flushes made before it. */
+typedef struct { stm_bdev *d; uint64_t f0; int n; uint32_t li[16]; uint64_t round[16]; } sb_level_obs;
+static void sb_level_seen(void *ctx, bool is_write, uint64_t off, size_t len)
+{
+    sb_level_obs *o = ctx;
+    (void)len;
+    if (!is_write) return;
+    uint64_t f = 0;
+    stm_bdev_io_stats(o->d, NULL, NULL, &f);
+    for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
+        if (off != sb_copy_off(o->d, 42, li) || o->n >= 16) continue;
+        o->li[o->n] = li;
+        o->round[o->n++] = f - o->f0;
+    }
+}
+
+/* stm_sb_ub_level_copies writes every copy once, the ones it finds right too
+ * (they may be in a cache alone), and never has a write in flight to every
+ * copy that held the bytes: those that lack them go down first, and the rest
+ * after a flush. A copy that cannot be read lacks them, as does one of another
+ * uberblock of the gen. With every copy held the first round is half of them. */
+STM_TEST(sb_ub_level_copies_writes_the_missing_first) {
     for (unsigned lack = 0; lack < 1u << STM_UB_COPIES; lack++) {
-        stm_bdev *d = open_test_device("f1cfill", 16 * 1024 * 1024);
+        stm_bdev *d = open_test_device("f1clvl", 16 * 1024 * 1024);
         STM_ASSERT(d != NULL);
         if (!d) return;
         sb_put_gen_m(d, 42, 2);
@@ -1538,31 +1555,76 @@ STM_TEST(sb_ub_fill_copies_writes_only_what_is_missing) {
         STM_ASSERT_OK(stm_sb_gen_read(d, 42, &ub, NULL));
         other = ub;
         memset(other.ub_merkle_root, 7, sizeof other.ub_merkle_root);
-        uint64_t n = 0;
         for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
             if (!(lack >> li & 1u)) continue;
-            n++;
             if (li & 1u) {
                 sb_fault_copy(d, 42, li, -1);
             } else {
                 STM_ASSERT_OK(stm_sb_label_write(d, li, 42u, &other));
             }
         }
-        uint64_t w0 = 0, f0 = 0, w1 = 0, f1 = 0;
-        stm_bdev_io_stats(d, &w0, NULL, &f0);
-        STM_ASSERT_OK(stm_sb_ub_fill_copies(d, 42u, &ub));
+        sb_level_obs o = { .d = d };
+        uint64_t w0 = 0, w1 = 0, f1 = 0;
+        stm_bdev_io_stats(d, &w0, NULL, &o.f0);
+        stm_bdev_io_observer ob = { sb_level_seen, &o };
+        stm_bdev_set_io_observer_for_test(d, &ob);
+        STM_ASSERT_OK(stm_sb_ub_level_copies(d, 42u, &ub));
+        stm_bdev_set_io_observer_for_test(d, NULL);
         stm_bdev_io_stats(d, &w1, NULL, &f1);
-        STM_ASSERT_EQ(w1 - w0, n);
-        STM_ASSERT_EQ(f1 - f0, 1u);
+        const unsigned all = (1u << STM_UB_COPIES) - 1u;
+        unsigned first = 0, seen = 0;
+        STM_ASSERT_EQ(o.n, (int)STM_UB_COPIES);
+        for (int i = 0; i < o.n; i++) {
+            seen |= 1u << o.li[i];
+            if (o.round[i] == 0) first |= 1u << o.li[i];
+            STM_ASSERT(o.round[i] <= 1u);
+        }
+        STM_ASSERT_EQ(w1 - w0, (uint64_t)STM_UB_COPIES);
+        STM_ASSERT_EQ(seen, all);
+        STM_ASSERT_EQ(first & lack, lack);
+        if (lack != all) STM_ASSERT((first & ~lack & all) != (~lack & all));
+        STM_ASSERT_EQ(f1 - o.f0, lack == all ? 1u : 2u);
         stm_bdev_inject_read_range_clear(d);
         for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
             stm_uberblock back;
             STM_ASSERT_OK(stm_sb_label_read(d, li, 42u, &back));
             STM_ASSERT_EQ(back.ub_merkle_root[0], 2u);
         }
-        /* Every copy held: the one op left to fail is the fsync. */
-        stm_bdev_inject_fail_after(d, 1);
-        STM_ASSERT_ERR(stm_sb_ub_fill_copies(d, 42u, &ub), STM_EIO);
+        stm_bdev_close(d);
+        unlink(g_tmp_path);
+    }
+}
+
+/* Any write or flush of it failing fails it, and one of the first round's
+ * leaves the copies of the second unwritten: they may be the only ones on the
+ * medium. Copy 0 lacks the bytes, so the ops are the writes of copies 0 and 1,
+ * a flush, the writes of 2 and 3, a flush. */
+STM_TEST(sb_ub_level_copies_stops_at_a_failed_round) {
+    for (int64_t bad = 1; bad <= 7; bad++) {
+        stm_bdev *d = open_test_device("f1clvf", 16 * 1024 * 1024);
+        STM_ASSERT(d != NULL);
+        if (!d) return;
+        sb_put_gen_m(d, 42, 2);
+        stm_uberblock ub, other;
+        STM_ASSERT_OK(stm_sb_gen_read(d, 42, &ub, NULL));
+        other = ub;
+        memset(other.ub_merkle_root, 7, sizeof other.ub_merkle_root);
+        STM_ASSERT_OK(stm_sb_label_write(d, 0, 42u, &other));
+        sb_level_obs o = { .d = d };
+        stm_bdev_io_stats(d, NULL, NULL, &o.f0);
+        stm_bdev_io_observer ob = { sb_level_seen, &o };
+        stm_bdev_set_io_observer_for_test(d, &ob);
+        stm_bdev_inject_fail_after(d, bad);
+        stm_status s = stm_sb_ub_level_copies(d, 42u, &ub);
+        stm_bdev_inject_fail_after(d, 0);
+        stm_bdev_set_io_observer_for_test(d, NULL);
+        STM_ASSERT_EQ((int)s, bad <= 6 ? (int)STM_EIO : (int)STM_OK);
+        STM_ASSERT_EQ(o.n, bad <= 3 ? 2 : 4);
+        for (uint32_t li = 1; li < STM_UB_COPIES; li++) {
+            stm_uberblock back;
+            STM_ASSERT_OK(stm_sb_label_read(d, li, 42u, &back));
+            STM_ASSERT_EQ(back.ub_merkle_root[0], 2u);
+        }
         stm_bdev_close(d);
         unlink(g_tmp_path);
     }

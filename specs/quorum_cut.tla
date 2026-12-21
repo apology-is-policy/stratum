@@ -3,7 +3,9 @@
 (* quorum.tla from five devices of one roster and two writes cut short: a  *)
 (* commit's final (gen 3, tree 2) on two devices, then the next open's     *)
 (* claim (gen 3, tree 1) on a third. Only opens from there, at most two    *)
-(* devices lost at a time (what five tolerate).                            *)
+(* devices lost at a time (what five tolerate). (The code writes devices   *)
+(* in slot order, so a write cut by a crash alone is on the first slots:   *)
+(* this start takes a write of the final that failed on slot 0 as well.)  *)
 (*                                                                         *)
 (* What LevelLeans is for, over one roster: an open that cannot read a     *)
 (* fourth device counts the final possible and mounts it; claiming at      *)
@@ -27,7 +29,7 @@ CutInit ==
     /\ commits_done = MaxCommits /\ retry_count = 0 /\ next_content = 2
     /\ fault_count = 0 /\ mounted = FALSE /\ mount_wrong = FALSE
     /\ pub_gen = 1 /\ pub_content = 1 /\ mount_lost = FALSE
-    /\ damaged = {} /\ mount_damaged = FALSE
+    /\ damaged = {} /\ mount_damaged = FALSE /\ disk = dev_ring
 CutSpec == CutInit /\ [][Next]_vars
 TwoAtATime == Cardinality(Devices \ OnlineDevices) <= 2
 ====
