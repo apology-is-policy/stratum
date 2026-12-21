@@ -10772,7 +10772,7 @@ static stm_status cut_open(stm_pool_open_opts *o, stm_bdev *b[], size_t nd,
     drop_pool(&p);
     if (gen == 0) return st;
     cut_log_end(&l);
-    STM_ASSERT(l.n >= nd * STM_UB_COPIES);
+    STM_ASSERT_EQ(l.n >= nd * STM_UB_COPIES, st == STM_OK);     /* or it refused */
     for (size_t j = l.n; j-- > 0;)
         if (l.w[j].gen != gen || ((mask >> l.w[j].dev) & 1u)) cut_unwrite(&l, &l.w[j]);
     cut_log_free(&l);
