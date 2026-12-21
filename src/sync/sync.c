@@ -1784,7 +1784,7 @@ typedef enum {
     /* The reservation's other half and the final's four copies, one flush: a
      * final. Device by device, each after the last one's flush, so a cut
      * leaves one torn slot above finals alone. Not behind a device that failed
-     * or is not there, which may hold another content: halves again. */
+     * or is FAULTED, which may hold another content: halves again. */
     SYNC_UB_FINAL,
 } sync_ub_how;
 
@@ -1852,12 +1852,7 @@ static stm_status write_ub_to_all_devices(stm_sync *s,
     (void)stm_alloc_get_device_id(s->alloc, &primary);
     for (size_t i = 0; i < n; i++) {
         stm_bdev *d = stm_pool_device_bdev(s->pool, (uint16_t)i);
-        if (!d) {
-            const stm_pool_device *gone =
-                stm_pool_device_info(s->pool, (uint16_t)i);
-            if (gone && gone->state != STM_DEV_STATE_REMOVED) gap = true;
-            continue;
-        }
+        if (!d) continue;
 
         /* R21 (P5-6 P1): skip FAULTED slots. A FAULTED bdev stays
          * non-NULL (P5-4d-α preserves the pointer for rejoin), so the
@@ -3618,7 +3613,6 @@ static stm_status sync_scan_run(stm_bdev *const devs[], size_t ndevs,
         goto fail;
     }
 
-    sync_read_the_medium(devs, ndevs);
     for (size_t k = 0; k < ndevs; k++) {
         uint32_t lbl = 0, slot = 0;
         w->bst[k] = stm_sb_mount_scan_ex(devs[k], false, &w->best[k].ub, &lbl,
@@ -3829,6 +3823,7 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
 {
     if (why) memset(why, 0, sizeof *why);
     if (!out) return STM_EINVAL;
+    if (devs && ndevs <= STM_POOL_DEVICES_MAX) sync_read_the_medium(devs, ndevs);
     sync_scan_work *w = NULL;
     stm_status st = sync_scan_run(devs, ndevs, why, &w);
     if (st != STM_OK) return st;
