@@ -127,6 +127,28 @@ static void forks_one_that_returns(void)
     exit(0);
 }
 
+/* The process fails once the test has returned, and is waited for as the
+ * test's own process exits: with status 0, judged before the failure. */
+static pid_t g_late_one;
+
+static void waits_for_the_late_one(void)
+{
+    while (waitpid(g_late_one, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+static void forks_one_that_fails_late(void)
+{
+    g_late_one = fork();
+    if (g_late_one == 0) {
+        struct timespec t = { 0, 100 * 1000 * 1000 };
+        (void)nanosleep(&t, NULL);
+        fails();
+        _exit(0);
+    }
+    STM_ASSERT(g_late_one > 0);
+    (void)atexit(waits_for_the_late_one);
+}
+
 static void *fails_late(void *arg)
 {
     (void)arg;
@@ -165,6 +187,7 @@ static const struct { const char *label; stm_test_fn fn; int fail; }
     { "forked",  forks_one_that_fails,    1 },
     { "closed",  forks_one_that_closes_all_and_fails, 1 },
     { "returns", forks_one_that_returns,  1 },
+    { "forkedlate", forks_one_that_fails_late, 1 },
     { "late",    fails_after_returning,   1 },
     { "running", leaves_a_thread_running, 1 },
     { "pass",    passes_on_a_helper,      0 },
