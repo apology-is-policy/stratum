@@ -1436,7 +1436,10 @@ STM_TEST(bdev_settle_flushes_and_drops_once) {
     for (unsigned go = 0; go < 5u; go++) {
         if (go == 1) STM_ASSERT_OK(stm_bdev_write(d, 0, w, sizeof w));
         if (go == 2) STM_ASSERT_OK(stm_bdev_resize(d, 1u << 21));
-        if (go == 3) STM_ASSERT_OK(stm_bdev_discard(d, 0, sizeof w));
+        if (go == 3) {                  /* asked for is enough: not every OS can */
+            const stm_status ds = stm_bdev_discard(d, 0, sizeof w);
+            STM_ASSERT(ds == STM_OK || ds == STM_ENOTSUPPORTED);
+        }
         if (go == 4) {
             unsigned done = 0;
             STM_ASSERT_OK(stm_bdev_submit_write(d, 0, w, sizeof w, lost_test_done, &done));
