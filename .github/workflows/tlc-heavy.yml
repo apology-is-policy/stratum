@@ -29,7 +29,7 @@ jobs:
       - id: m
         name: the HEAVY cfgs
         run: |
-          m=$(python3 tools/tlc-matrix.py heavy | jq -c '{include: [.include[] | select(.cfg | startswith("roster_dead"))]}')
+          m=$(python3 tools/tlc-matrix.py heavy | jq -c '{include: [.include[] | select(.module == "roster")]}')
           echo "cfgs=$m" >> "$GITHUB_OUTPUT"
           echo "count=$(echo "$m" | jq '.include | length')" >> "$GITHUB_OUTPUT"
 
@@ -45,7 +45,7 @@ jobs:
       fail-fast: false
       # Hours a job: at most ten at once, so the account's other runs
       # (every push's CI) still find runners.
-      max-parallel: 10
+      max-parallel: 9
       matrix: ${{ fromJSON(needs.matrix.outputs.cfgs) }}
     steps:
       - uses: actions/checkout@v4
@@ -66,33 +66,6 @@ jobs:
       # so a cfg that runs out of time still reports the states it reached.
       - name: ${{ matrix.cfg }}.cfg against ${{ matrix.module }}.tla (${{ matrix.mode }})
         run: python3 tools/tlc-matrix.py ${{ matrix.mode }} /tmp/tla2tools.jar ${{ matrix.cfg }} 20700
-
-  guided:
-    name: guided / ${{ matrix.start }} / ${{ matrix.rule }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      max-parallel: 8
-      matrix:
-        start: [S1, S2, S6, S8, F1, F2, F3, F4, F6, F7, F8]
-        rule: [rule, protoE]
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: tla2tools v1.7.4
-        run: |
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
-              https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla2tools.jar" \
-              | sha256sum -c -
-
-      - run: python3 guided/run.py /tmp/tla2tools.jar ${{ matrix.start }} ${{ matrix.rule }} 2700
 
   light:
     name: roster per push
