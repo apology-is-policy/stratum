@@ -428,6 +428,21 @@ With the level on `quorum_stale.cfg` holds (456 states), and
 `quorum_stale_free_buggy` and `quorum_stale_unsure_buggy`, one constant away
 each, fail `MountIntact` at the first mount. Over two rosters no cfg turns
 the step down off alone.
+`ClaimRulesOutFinal` (OPEN-BUGS (ex)): a final beside a claim, a level or a
+reservation of its gen (`RuledOut`) was never acknowledged, for the open whose
+session wrote the other took a gen below, and by the level every later open
+takes that gen or a newer one; and contents that are no final count together
+where they name one tree (`OneTree`). A final is a content of its own
+(`FinTwin`), as its bytes tell it in the code. `MountNotStuckGone`: with as many
+devices gone as leave a quorum, and every other slot read, the mount can pick;
+`MountNotStuckWithin`: with slots of the tree's gen unread too, gone and unread
+within the tolerance. The `quorum_ex3*` cfgs (three devices) and
+`quorum_ex5*` (five) hold both; `quorum_ex3_off_buggy` and
+`quorum_ex5_cut_off_buggy`, without the rule, fail `MountNotStuckGone`: a final
+and a claim cut over it, each with one holder, and the devices gone make a quorum
+for either. A first form of the rule, which counted a claim and a level of one
+tree apart, failed `MountKeepsPublished` with a power loss: a level of the one
+over the other, cut, left each a vote short.
 `PowerLoss` puts every write in a cache until its device is flushed
 (`disk`, `WriteBack`): a crash keeps what is readable, `PowerCut` only the
 media, and a write counts once flushed. `quorum_power.cfg` (three devices),
@@ -733,6 +748,12 @@ each answer could have been acknowledged at its own gen.
 `LevelLeans` (OPEN-BUGS (ej)): a writable open of a roster of more than one
 device writes its content at the gen it took until a quorum holds it, then
 claims.
+`ClaimRulesOutFinal` (OPEN-BUGS (ex)) is `quorum.tla`'s rule, the contents
+read on the devices the pick reads: a final is the first content of its tree, and
+two contents are one where the roster is one too (`SameTree`), which is what
+`MountKeepsPublished` asks of a mount at the published gen.
+`ScanNotStuckGone`: with as many devices gone as every roster written can do
+without, the scan answers.
 `MaxHid` slots do not read at once (never a device's newest, as in
 `quorum.tla`), the pick counting them as `quorum.tla` does (`Unseen`,
 `Unsure`, votes 208 and 213, the second not on a roster of two);
