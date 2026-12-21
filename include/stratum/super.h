@@ -598,7 +598,8 @@ static inline uint32_t stm_sb_ring_slot_for_gen(uint64_t gen) {
  * or final lands on its slot, and every writable open whose level or claim
  * does (stm_sb_ub_level_copies): a commit's retry stands at the same gen and
  * an open cannot get past its own, so a pool that tolerates no device lost
- * (one of two) stays read-only until the device is replaced. A whole label
+ * (one of two) stays read-only until that disk's contents are copied to a sound
+ * one (a replace needs a writable pool). A whole label
  * that refuses writes leaves the device unmountable read-write. */
 #define STM_UB_COPIES_REQUIRED  STM_UB_COPIES
 
@@ -1249,12 +1250,15 @@ stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
 /*
  * stm_sb_ub_write_copies over a generation this device may already hold, and
  * may be the last to hold: every copy is written, in two rounds of half of them
- * with an fsync after each, the copies that lack `ub`'s bytes first, so a power
- * loss leaves two copies whole whichever round it cuts. A copy that reads back right is written too: the
- * process that wrote it may have died before its fsync, or had that fsync fail,
- * after which the page cache can hold bytes the medium never took and answer
- * the next fsync with nothing to do. STM_OK only when both rounds were written
- * and flushed; a first round that failed leaves the other copies as they were.
+ * with an fsync before the first and after each: first the copies that are torn or do not read, then
+ * those that lack `ub`'s bytes, then those that hold them. So a power loss that
+ * cuts the first round never makes a slot stm_sb_gen_read could judge one it
+ * answers STM_EIO for, and one that cuts the second leaves two copies of `ub`. A
+ * copy that reads back right is written too: the process that wrote it may have
+ * died before its fsync, or had that fsync fail, after which the page cache can
+ * hold bytes the medium never took and answer the next fsync with nothing to
+ * do. STM_OK only when both rounds were written and flushed; a first round that
+ * failed leaves the other copies as they were, a failed fsync before it all.
  */
 STM_MUST_USE
 stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot_idx,

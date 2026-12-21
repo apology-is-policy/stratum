@@ -612,7 +612,7 @@ Confirmed(g, c) ==
 
 \* The content taken, at the gen taken, on one device the open reaches. (A
 \* device that holds it already is written again in the code, copy by copy
-\* under two flushes: no change here but the flush, WriteBack.)
+\* after a flush and under two more: no change here but the flush, WriteBack.)
 WriteLevel(d) ==
     /\ coord_phase = "Leveling"
     /\ dev_state[d] = "ONLINE"
