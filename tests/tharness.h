@@ -28,6 +28,9 @@
  *   - A test's threads end before it returns: one still running two
  *     seconds later fails the test, as does a child that exits 0 before
  *     the test returned.
+ *   - The first failed assertion, on any thread, ends its test, and what
+ *     the test started ends with it. In process (STM_TEST_NOFORK=1) the
+ *     test goes on and the failures are counted.
  *   - Exit status: 0 if all pass, 1 otherwise.
  */
 #ifndef STRATUM_V2_TEST_HARNESS_H

@@ -26,6 +26,12 @@ static stm_test_entry *g_head;
 /* Process-wide, so a failure on a test's helper thread fails the test. */
 static atomic_uint g_failures;
 
+/* An isolated test's process, while the test runs: a failed assertion ends
+ * it there. The test would go on without what the failed step should have
+ * given it, and a hang or a crash would hide the failure. */
+static atomic_bool g_ends_at_failure;
+enum { CHILD_ASSERTS_FAILED = 3 };
+
 #define TEST_TMP_ROOT   "/tmp"
 #define TEST_DIR_PREFIX "stm_t"
 #define STALE_SECS      (6 * 60 * 60)
@@ -604,6 +610,12 @@ void stm_test_fail(const char *file, int line, const char *fmt, ...)
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fputc('\n', stderr);
+    if (atomic_load(&g_ends_at_failure)) {
+        /* stdout alone: another thread may sit in a read with its stream
+         * locked. No leak check: the test had no chance to clean up. */
+        (void)fflush(stdout);
+        _exit(CHILD_ASSERTS_FAILED);
+    }
 }
 
 __attribute__((format(printf, 1, 2)))
@@ -636,7 +648,10 @@ int stm_test_run_one(const stm_test_entry *e)
     g_paths_base = g_paths_n;
     pthread_mutex_unlock(&g_paths_mu);
     if (test_dir_make((long)getpid(), n_in_place++)) {
+        /* In place a failure is counted, within an isolated test too. */
+        const bool ends = atomic_exchange(&g_ends_at_failure, false);
         e->t_func();
+        atomic_store(&g_ends_at_failure, ends);
         test_dir_drop();
     } else {
         atomic_fetch_add(&g_failures, 1u);
@@ -662,7 +677,6 @@ int stm_test_run_one(const stm_test_entry *e)
 
 /* A child's exit status for a test whose assertions failed: not 1, which
  * is AddressSanitizer's own, so the verdict tells them apart. */
-enum { CHILD_ASSERTS_FAILED = 3 };
 
 /* How long a test's own threads may take to end once it returns: a
  * detached thread told to stop may still be on its way out. */
@@ -767,6 +781,39 @@ static int threads_left(int before)
     }
 }
 
+/* The test that runs now, and what is sent the runner to end it: the test
+ * has a process group of its own, which a terminal's interrupt or a
+ * timeout's signal to the runner's does not reach. */
+static volatile sig_atomic_t g_test_pid;
+static const int g_end_signals[] = { SIGINT, SIGTERM, SIGHUP };
+enum { N_END_SIGNALS = sizeof g_end_signals / sizeof g_end_signals[0] };
+
+static void end_the_test_too(int sig)
+{
+    if (g_test_pid > 0) (void)kill(-(pid_t)g_test_pid, SIGKILL);
+    (void)signal(sig, SIG_DFL);
+    (void)raise(sig);
+}
+
+static void end_signals_catch(struct sigaction old[N_END_SIGNALS])
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = end_the_test_too;
+    (void)sigemptyset(&sa.sa_mask);
+    for (int i = 0; i < N_END_SIGNALS; i++) {
+        (void)sigaction(g_end_signals[i], NULL, &old[i]);
+        if (old[i].sa_handler != SIG_IGN)
+            (void)sigaction(g_end_signals[i], &sa, NULL);
+    }
+}
+
+static void end_signals_restore(const struct sigaction old[N_END_SIGNALS])
+{
+    for (int i = 0; i < N_END_SIGNALS; i++)
+        (void)sigaction(g_end_signals[i], &old[i], NULL);
+}
+
 int stm_test_run_isolated(const stm_test_entry *e)
 {
     struct timespec t0;
@@ -791,6 +838,7 @@ int stm_test_run_isolated(const stm_test_entry *e)
         return 1;
     }
     if (pid == 0) {
+        (void)setpgid(0, 0);
         close(done[0]);
         int threads = threads_before();
         unsigned before = atomic_load(&g_failures);
@@ -811,7 +859,9 @@ int stm_test_run_isolated(const stm_test_entry *e)
                 ssize_t wi = write(done[1], msg, sizeof msg);
                 (void)wi;
             }
+            atomic_store(&g_ends_at_failure, true);
             e->t_func();
+            atomic_store(&g_ends_at_failure, false);
         } else {
             atomic_fetch_add(&g_failures, 1u);
         }
@@ -829,6 +879,18 @@ int stm_test_run_isolated(const stm_test_entry *e)
         exit(rc);
     }
     close(done[1]);
+    (void)setpgid(pid, pid);
+    g_test_pid = pid;
+    struct sigaction old[N_END_SIGNALS];
+    end_signals_catch(old);
+    /* What the test started and did not end goes with it. The test is not
+     * reaped yet, so its pid is still its group's and no one else's. */
+    siginfo_t si;
+    while (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT) < 0 &&
+           errno == EINTR) {}
+    (void)kill(-pid, SIGKILL);
+    g_test_pid = 0;
+    end_signals_restore(old);
     int st = 0;
     pid_t w;
     while ((w = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}

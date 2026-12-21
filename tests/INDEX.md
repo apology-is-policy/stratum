@@ -22,6 +22,13 @@ that runs no test through the runner gets `/tmp/stm_t<pid>/w` at its
 first `stm_test_dir()`, removed at its exit, and reads
 `stm_test_failures()` for its exit status.
 
+The first failed assertion, on any thread, ends its test: what follows it
+would run without what the failed step should have given it. A test is a
+process group of its own, and what is left of the group when the test ends
+-- a daemon a failed test had no chance to stop -- is killed; so is the
+test when the runner is told to end (SIGINT, SIGTERM, SIGHUP). In place a
+test goes on after a failure, and its failures are counted.
+
 At its start a run removes what earlier runs left in `/tmp`
 (`stm_test_sweep_stale`): a holder no process holds locked (60 s after it
 was made at the earliest), and any entry 6 h old whose name starts as the
