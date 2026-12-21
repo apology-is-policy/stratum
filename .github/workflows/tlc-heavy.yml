@@ -5,14 +5,13 @@ on:
     branches: ['tlc-heavy/**']
 jobs:
   san:
-    name: slow / ${{ matrix.cc }} / ${{ matrix.part }}
+    name: whole / ${{ matrix.cc }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         cc: [gcc, clang]
-        part: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
       - name: deps
@@ -31,23 +30,7 @@ jobs:
       - name: run
         run: |
           set +e
-          grep -ho '^STM_TEST([a-z0-9A-Z_]*' tests/test_sync_multi.c | cut -d'(' -f2 > all
-          { grep two_power_losses all; grep -v two_power_losses all; } | awk 'NR%3==${{ matrix.part }}' > todo
-          one() { a=$(date +%s%3N); STM_TEST_ONLY=$1 timeout 500 build/tests/test_sync_multi > log.$1 2>&1; r=$?
-            grep -q -- '^-- 1 passed, 0 failed' log.$1 || r="$r NOT-ONE-PASS"
-            echo "TIME $(( $(date +%s%3N) - a )) ms $1 rc=$r $(grep -h '\] [0-9]* writes' log.$1 | cut -c1-150)"; }
-          export -f one
-          ( while sleep 45; do
-              for p in $(pgrep -x test_sync_multi); do
-                [ $(ps -o etimes= -p $p) -gt 40 ] || continue
-                n=$(sudo tr '\0' '\n' < /proc/$p/environ | grep STM_TEST_ONLY=); echo "== $(date +%T) $p $n cpu $(ps -o time= -p $p) up $(ps -o etimes= -p $p)"
-                sudo timeout 40 gdb -p $p -batch -ex 'thread apply all bt 14' 2>/dev/null | grep -E '^(#|Thread)' | cut -c1-150
-              done >> stacks
-            done ) &
-          w=$!
-          xargs -P 4 -L 1 bash -c 'one $0' < todo > res
-          kill $w
-          sort -k2 -rn res | head -14
-          echo "BAD $(grep -v 'rc=0 ' res | head -20)"
-          echo "SUM $(awk '{t+=$2} END{print NR, t/1000}' res)"
-          tail -260 stacks
+          a=$(date +%s); timeout 2400 build/tests/test_sync_multi > log 2>&1; r=$?
+          echo "RESULT whole ${{ matrix.cc }} rc=$r $(( $(date +%s) - a )) s $(tail -1 log)"
+          grep -A25 -E '^FAIL|  FAIL|SUMMARY|WARNING: Thr' log | head -60
+          exit $r
