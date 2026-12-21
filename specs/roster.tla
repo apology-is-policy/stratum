@@ -797,7 +797,11 @@ PickNotStuckUnknown ==
          /\ Cardinality(Rd(X, H)) >= Q(X)
          /\ t > 0
          /\ Cardinality(PossAt(X, H, t)) = 1
-         /\ \A d \in Rd(X, H) : DevGen(d) <= t + 1)
+         /\ \A d \in Rd(X, H) : DevGen(d) <= t + 1
+         \* E: a cut remove's final whose roster lacks a quorum among the
+         \* devices read refuses, as the scan did.
+         /\ \A c \in PossAt(X, H, t) :
+                Cardinality(croster[c] \cap H) >= Q(croster[c]))
         => AnswerE(H) # {}
 
 \* (as): after a crash with no write in flight (so nothing past the last

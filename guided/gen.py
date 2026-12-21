@@ -3,6 +3,13 @@
 opens reset), their counters given room; and T1, main's reachability."""
 import os, re, sys
 src = sys.argv[1]; HERE = os.path.dirname(os.path.abspath(__file__))
+FSPEC = r"""WritesAsCode ==
+    (phase = "Down" /\ phase' # "Down") =>
+        \E X \in Rosters :
+            LET un == { d \in X : d \in faulted \/ ~Placed(d) }
+            IN  \/ un = {} /\ PlainOpen(X)
+                \/ un # {} /\ s_dead' = un /\ DeadOpen(X)
+GSpec == GInit /\ [][Next /\ WritesAsCode]_vars"""
 G, O = 11, 3                                  # MaxGen, opens from the start
 for t in ("1", "2", "3", "4", "6", "7", "8"):
     m = open(f"{src}/gS{t}.tla").read(); c = open(f"{src}/gS{t}.cfg").read()
@@ -24,6 +31,12 @@ for t in ("1", "2", "3", "4", "6", "7", "8"):
     safe = re.sub(r"(?m)^[ \t]*(ScanNotStuck|ScanAnswersCurrent)[ \t]*\n?", "", c)
     for d, cfg in (("rule", safe), ("protoE", c)):
         open(f"{HERE}/{d}/gS{t}.tla", "w").write(m); open(f"{HERE}/{d}/gS{t}.cfg", "w").write(cfg)
+    # F<t>: the same start, a writing open only as the code lets one write:
+    # every device of its roster read, or every missing one declared dead
+    f = m.replace(f"MODULE gS{t} ", f"MODULE gF{t} ").replace("GSpec == GInit /\\ [][Next]_vars", FSPEC)
+    assert "WritesAsCode" in f
+    for d, cfg in (("rule", safe), ("protoE", c)):
+        open(f"{HERE}/{d}/gF{t}.tla", "w").write(f); open(f"{HERE}/{d}/gF{t}.cfg", "w").write(cfg)
 # T1: from Init, four opens, only the contents the bad mount needs, and a
 # writing open only through PlainOpen (the code: every device of the roster in)
 T = r"""---- MODULE gT1 ----

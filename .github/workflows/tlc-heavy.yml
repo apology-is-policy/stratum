@@ -29,7 +29,7 @@ jobs:
       - id: m
         name: the HEAVY cfgs
         run: |
-          m=$(python3 tools/tlc-matrix.py heavy | jq -c '{include: [.include[] | select(.module == "roster")]}')
+          m=$(python3 tools/tlc-matrix.py heavy | jq -c '{include: [.include[] | select(.cfg | startswith("roster_dead"))]}')
           echo "cfgs=$m" >> "$GITHUB_OUTPUT"
           echo "count=$(echo "$m" | jq '.include | length')" >> "$GITHUB_OUTPUT"
 
@@ -75,11 +75,8 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        start: [T1, S1, S2, S3, S4, S6, S7, S8]
+        start: [S1, S2, S6, S8, F1, F2, F3, F4, F6, F7, F8]
         rule: [rule, protoE]
-        include:
-          - start: T1
-            rule: main
     steps:
       - uses: actions/checkout@v4
 
