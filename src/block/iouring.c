@@ -176,6 +176,11 @@ static bool forked(const iouring_bdev *d)
     return true;
 }
 
+static bool op_usable(const stm_bdev *base)
+{
+    return !forked((const iouring_bdev *)base);
+}
+
 static pending *pending_alloc(iouring_bdev *d)
 {
     pending *p = d->free_list;
@@ -581,6 +586,16 @@ static stm_status op_write(stm_bdev *base, uint64_t off, const void *buf, size_t
     return sync_one((iouring_bdev *)base, STM_OP_WRITE, off, (void *)buf, len);
 }
 
+/* Whole device: a clean page goes, a dirty one stays. */
+static void op_drop_cached(stm_bdev *base)
+{
+#if defined(__linux__)
+    (void)posix_fadvise(((iouring_bdev *)base)->fd, 0, 0, POSIX_FADV_DONTNEED);
+#else
+    (void)base;
+#endif
+}
+
 static stm_status op_fsync(stm_bdev *base)
 {
     return sync_one((iouring_bdev *)base, STM_OP_FSYNC, 0, NULL, 0);
@@ -921,11 +936,13 @@ static void op_close(stm_bdev *base)
 static const struct stm_bdev_ops g_iouring_ops = {
     .read              = op_read,
     .write             = op_write,
+    .usable            = op_usable,
     .fsync             = op_fsync,
     .fdatasync         = op_fdatasync,
     .discard           = op_discard,
     .resize            = op_resize,
     .current_size      = op_current_size,
+    .drop_cached       = op_drop_cached,
     .submit_read       = op_submit_read,
     .submit_write      = op_submit_write,
     .submit_fsync      = op_submit_fsync,

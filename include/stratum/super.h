@@ -588,7 +588,15 @@ static inline uint32_t stm_sb_ring_slot_for_gen(uint64_t gen) {
  * before the final is written). All of them. Then a successful write
  * leaves no other bytes at its slot, so copies of one generation differ
  * only after a write of it that failed, after which the fs writes nothing
- * until a remount (a device of a multi-device pool is outvoted instead);
+ * until a remount (a device of a multi-device pool is outvoted instead).
+ * Not so a reservation: the barrier confirms two copies of it, and the other
+ * two are durable with the final (stm_sb_ub_write_half). A device that lost
+ * both to damage before its final reads as one that never took it. Where the
+ * others are a quorum that costs nothing, for a reservation names the tree
+ * acknowledged a gen below. In a pool that needs every device, power lost once
+ * the other device has the final leaves that final a gen past what a quorum
+ * shows, and every open refuses. So the two are one at each end of the disk,
+ * which one damaged end does not take (stm_sb_ub_write_half);
  * the scan takes the first of differing copies and trusts that a final's
  * copies agree (mount.c asserts this value: fewer would need a
  * same-generation discriminator in the uberblock), and one copy that
@@ -616,11 +624,15 @@ static inline uint32_t stm_sb_ring_slot_for_gen(uint64_t gen) {
  * of its copies held the gen, and a later write of the gen writes the same
  * bytes; it takes a fault on each of two copies that reads back blank or as
  * another gen. Not one: a confirmer whose every copy was damaged, one of
- * them read back as zero, still counts. Not three, for liveness: the four
- * copies are written before one flush, so a power loss can leave any mix of
- * them torn and untouched, and a healthy device with two untouched did not
- * take the gen. One with three torn, or four, still reads as one that may
- * have (OPEN-BUGS (eq)). */
+ * them read back as zero, still counts. Not three, for liveness: a slot is
+ * written two copies a flush wherever another content may stand beside it
+ * (stm_sb_ub_write_half), so a power loss there tears two and leaves two that
+ * settle, if they did before. A write that failed a lap of the ring ago may
+ * have left three torn: a slot like that counts for any content before the
+ * gen is written to it, so an open leaves no second content for it to count
+ * for (stm_sb_ub_slot_class). A pool of one device or two writes a final four a
+ * flush, one device after another: torn whole it reads as one that may have
+ * confirmed, and no content but that final stands at the gen. */
 #define STM_UB_UNWRITTEN_COPIES  2u
 
 /* Minimum device size: 4 × labels + some user-data breathing room.
@@ -1248,20 +1260,31 @@ stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
                                   const stm_uberblock *ub);
 
 /*
- * stm_sb_ub_write_copies over a generation this device may already hold,
- * and may be the last to hold: every copy is written, in two rounds of half
- * of them with an fsync before the first and after each: first the copies
- * that are torn or do not read, then those that lack `ub`'s bytes, then
- * those that hold them. So a power loss that cuts the first round never
- * makes a slot stm_sb_gen_read could judge one it answers STM_EIO for, and
- * one that cuts the second leaves two copies of `ub`. A copy that reads back
- * right is written too: the process that wrote it may have died before its
- * fsync, or had that fsync fail, after which the page cache can hold bytes
- * the medium never took and answer the next fsync with nothing to do. After
- * such a failure the two copies the first round leaves can be the ones the
- * medium never took, and a power loss in it can tear the slot whole.
- * STM_OK only when both rounds were written and flushed; a first round that
- * failed leaves the other copies as they were, a failed fsync before it all.
+ * Write the first copies of the slot, and flush nothing. `*half` is the set of
+ * their labels: 0 has them chosen here, two always: those that are torn or do not
+ * read before those that lack `ub`'s bytes, and those before the ones that hold
+ * them; of equals, one at each end of the disk. A caller that tries again before they were flushed passes the set it got, or
+ * the other two would be in flight beside them. `other` writes the copies the
+ * set leaves, once the first are on the medium. STM_OK when each was written;
+ * each is attempted.
+ *
+ * What it chooses by must be on the medium: copies a process that died, or a
+ * flush that failed, left in the page cache alone read as written, and would be
+ * in flight beside the half (stm_bdev_settle).
+ */
+STM_MUST_USE
+stm_status stm_sb_ub_write_half(stm_bdev *d, uint32_t slot_idx,
+                                const stm_uberblock *ub, uint8_t *half,
+                                bool other);
+
+/*
+ * Every copy, the first ones and then the others (stm_sb_ub_write_half), with
+ * an fsync after each: for a slot this device may already hold, and may be the
+ * last to hold, or that another content of its generation may stand beside on
+ * another device. A power loss that cuts the first leaves the slot readable,
+ * and one that cuts the second leaves the first with `ub`. A copy that reads
+ * back right is written too. STM_OK only when all were written and flushed;
+ * first copies that failed leave the others as they were.
  */
 STM_MUST_USE
 stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot_idx,
@@ -1276,7 +1299,9 @@ stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot_idx,
  * crash before the second fsync leaves a device the open counts missing,
  * never one holding another pool's uberblocks beside this pool's identity.
  * STM_OK only when every write and both fsyncs succeeded; else the first
- * failure (STM_EROFS on a read-only device). STM_EINVAL on a zero uuid.
+ * failure (STM_EROFS on a read-only device), and the caller may join it again:
+ * a flush of it that failed before fails no commit (stm_bdev_flush_loss_known).
+ * STM_EINVAL on a zero uuid.
  */
 STM_MUST_USE
 stm_status stm_sb_join_device(stm_bdev *d, const uint64_t pool_uuid[2],
@@ -1338,7 +1363,8 @@ stm_status stm_sb_label_read(stm_bdev *d, uint32_t label_idx,
  * the older generation would roll back an acknowledged commit. The slot
  * settles when STM_UB_SETTLE_COPIES of its copies hold an older
  * generation or read back blank (a generation this device confirmed is in
- * STM_UB_COPIES_REQUIRED of them). This is the strict rule, for a device
+ * STM_UB_COPIES_REQUIRED of them, a reservation the crash came before the
+ * final of in two). This is the strict rule, for a device
  * whose pool may have others: stm_sb_mount_scan_ex(d, false). Such a
  * device can miss writes while quorum holds, so its newest generation
  * can be in any slot: the strict rule refuses at any slot that does not
@@ -1423,6 +1449,21 @@ stm_status stm_sb_mount_scan_ex(stm_bdev *d, bool one_device,
 STM_MUST_USE
 stm_status stm_sb_gen_read(stm_bdev *d, uint64_t gen, stm_uberblock *out_ub,
                            stm_sb_scan_refusal *why);
+
+/*
+ * What `d`'s slot of `ub`'s generation holds beside `ub`, by which an open
+ * orders the devices it writes (sync.c, write_ub_to_all_devices): a copy of
+ * another uberblock of that generation; or none, but stm_sb_gen_read answers
+ * STM_EIO of it, so that it counts for any content; or neither.
+ */
+typedef enum {
+    STM_UB_SLOT_RIVAL,
+    STM_UB_SLOT_MAY_HIDE,
+    STM_UB_SLOT_CLEAR,
+} stm_ub_slot_class;
+#define STM_UB_SLOT_CLASSES 3
+
+stm_ub_slot_class stm_sb_ub_slot_class(stm_bdev *d, const stm_uberblock *ub);
 
 #ifdef __cplusplus
 }

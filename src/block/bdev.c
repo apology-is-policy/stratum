@@ -52,9 +52,8 @@ int stm_bdev_dup_claimed(int fd, bool read_only)
 }
 #endif
 
-stm_status stm_bdev_open(const char *path,
-                         const stm_bdev_open_opts *opts,
-                         stm_bdev **out_dev)
+static stm_status open_backend(const char *path, const stm_bdev_open_opts *opts,
+                               stm_bdev **out_dev)
 {
     if (!path || !out_dev) return STM_EINVAL;
 
@@ -97,9 +96,27 @@ stm_status stm_bdev_open(const char *path,
     }
 }
 
+stm_status stm_bdev_open(const char *path,
+                         const stm_bdev_open_opts *opts,
+                         stm_bdev **out_dev)
+{
+    stm_status s = open_backend(path, opts, out_dev);
+    if (s != STM_OK || pthread_mutex_init(&(*out_dev)->flush_lock, NULL) == 0)
+        return s;
+    (*out_dev)->ops->close(*out_dev);
+    *out_dev = NULL;
+    return STM_EBACKEND;
+}
+
+static bool usable(const stm_bdev *d)
+{
+    return !d->ops->usable || d->ops->usable(d);
+}
+
 void stm_bdev_close(stm_bdev *d)
 {
     if (!d) return;
+    if (usable(d)) pthread_mutex_destroy(&d->flush_lock);
     d->ops->close(d);
     /* Backend's close frees the struct. */
 }
@@ -255,18 +272,112 @@ static inline bool inject_should_fail(stm_bdev *d)
     return true;
 }
 
-static stm_status do_fsync(stm_bdev *d)
+/* A flush, and what follows from its answer. The caller holds flush_lock: a
+ * system tells of a lost write once, and between that and the account of it here
+ * no other flush of the device may answer.
+ *
+ * Passed, it has the writes that ended before it began; one still being made may
+ * miss it, so then no more are safe than were. `ended` is read first, or a write
+ * that began and ended in between would hide one that has not. Failed: what it
+ * did not write reads as written, and no later flush writes it. Forget it, so
+ * that a read from here on is the medium's. */
+static stm_status flush_locked(stm_bdev *d, bool data_alone)
 {
-    if (inject_should_fail(d)) return STM_EIO;
-    atomic_fetch_add_explicit(&d->io_fsyncs, 1, memory_order_relaxed);
-    return d->ops->fsync(d);
+    const uint64_t safe  = d->data_safe;
+    const uint64_t ended = atomic_load_explicit(&d->data_ended, memory_order_acquire);
+    const uint64_t begun = atomic_load_explicit(&d->data_begun, memory_order_acquire);
+    stm_status s = STM_EIO;
+    if (!inject_should_fail(d)) {
+        atomic_fetch_add_explicit(&d->io_fsyncs, 1, memory_order_relaxed);
+        s = data_alone ? d->ops->fdatasync(d) : d->ops->fsync(d);
+    }
+    if (s == STM_OK) {
+        if (ended == begun) d->data_safe = begun;
+        return s;
+    }
+    atomic_fetch_add_explicit(&d->flush_fails, 1, memory_order_relaxed);
+    if (atomic_load_explicit(&d->data_begun, memory_order_acquire) != safe) {
+        atomic_fetch_add_explicit(&d->flush_losses, 1, memory_order_relaxed);
+        d->flush_lost = true;
+    }
+    d->settled_at = 0;
+    stm_bdev_drop_cached(d);
+    return s;
 }
 
-stm_status stm_bdev_write(stm_bdev *d, uint64_t offset, const void *buf, size_t len)
+static stm_status flush(stm_bdev *d, bool data_alone)
+{
+    if (!usable(d)) return STM_EIO;
+    pthread_mutex_lock(&d->flush_lock);
+    stm_status s = flush_locked(d, data_alone);
+    pthread_mutex_unlock(&d->flush_lock);
+    return s;
+}
+
+static void loss_known_locked(stm_bdev *d)
+{
+    /* A write still being made is none of those: the next flush has it. */
+    const uint64_t ended =
+        atomic_load_explicit(&d->data_ended, memory_order_acquire) +
+        atomic_load_explicit(&d->data_submitted, memory_order_acquire);
+    const uint64_t begun = atomic_load_explicit(&d->data_begun, memory_order_acquire);
+    if (ended == begun) d->data_safe = begun;
+    d->flush_lost = false;
+}
+
+void stm_bdev_flush_loss_known(stm_bdev *d)
+{
+    if (!d || !usable(d)) return;
+    pthread_mutex_lock(&d->flush_lock);
+    loss_known_locked(d);
+    pthread_mutex_unlock(&d->flush_lock);
+}
+
+uint64_t stm_bdev_flush_losses(const stm_bdev *d)
+{
+    return d ? (uint64_t)atomic_load_explicit(&d->flush_losses,
+                                              memory_order_relaxed) : 0;
+}
+
+uint64_t stm_bdev_flush_fails(const stm_bdev *d)
+{
+    return d ? (uint64_t)atomic_load_explicit(&d->flush_fails,
+                                              memory_order_relaxed) : 0;
+}
+
+void stm_bdev_settle(stm_bdev *d)
+{
+    if (!d || d->read_only || !usable(d)) return;
+    pthread_mutex_lock(&d->flush_lock);
+    /* A write counts as it begins and as it ends, so one made meanwhile leaves
+     * the device unsettled. */
+    const uint64_t at = atomic_load_explicit(&d->changes, memory_order_acquire) + 1u;
+    if (d->settled_at != at) {
+        /* Twice: the first may answer for a write of a process long dead, and a
+         * page it left dirty is not dropped. */
+        if (flush_locked(d, false) != STM_OK) {
+            stm_status again = flush_locked(d, false);
+            (void)again;
+        }
+        loss_known_locked(d);
+        stm_bdev_drop_cached(d);
+        d->settled_at = at;
+    }
+    pthread_mutex_unlock(&d->flush_lock);
+}
+
+static void changed(stm_bdev *d)
+{
+    atomic_fetch_add_explicit(&d->changes, 1, memory_order_release);
+}
+
+static stm_status write_sync(stm_bdev *d, uint64_t offset, const void *buf,
+                             size_t len, bool vouched)
 {
     if (!d || !buf) return STM_EINVAL;
     if (len == 0) return STM_OK;
     if (d->read_only) return STM_EROFS;
+    changed(d);
     if (!span_fits(d, offset, len)) return STM_EINVAL;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     io_observe(d, true, offset, len);
@@ -277,7 +388,22 @@ stm_status stm_bdev_write(stm_bdev *d, uint64_t offset, const void *buf, size_t 
     atomic_fetch_add_explicit(&d->io_writes, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&d->io_write_bytes, (uint_fast64_t)len,
                               memory_order_relaxed);
-    return d->ops->write(d, offset, buf, len);
+    if (!vouched) atomic_fetch_add_explicit(&d->data_begun, 1, memory_order_acq_rel);
+    stm_status s = d->ops->write(d, offset, buf, len);
+    if (!vouched) atomic_fetch_add_explicit(&d->data_ended, 1, memory_order_release);
+    changed(d);
+    return s;
+}
+
+stm_status stm_bdev_write(stm_bdev *d, uint64_t offset, const void *buf, size_t len)
+{
+    return write_sync(d, offset, buf, len, false);
+}
+
+stm_status stm_bdev_write_vouched(stm_bdev *d, uint64_t offset, const void *buf,
+                                  size_t len)
+{
+    return write_sync(d, offset, buf, len, true);
 }
 
 stm_status stm_bdev_fsync(stm_bdev *d)
@@ -288,7 +414,7 @@ stm_status stm_bdev_fsync(stm_bdev *d)
         atomic_store_explicit(&d->barrier_pending, true, memory_order_relaxed);
         return STM_OK;
     }
-    return do_fsync(d);
+    return flush(d, false);
 }
 
 stm_status stm_bdev_fdatasync(stm_bdev *d)
@@ -299,9 +425,16 @@ stm_status stm_bdev_fdatasync(stm_bdev *d)
         atomic_store_explicit(&d->barrier_pending, true, memory_order_relaxed);
         return STM_OK;
     }
-    if (inject_should_fail(d)) return STM_EIO;
-    atomic_fetch_add_explicit(&d->io_fsyncs, 1, memory_order_relaxed);
-    return d->ops->fdatasync(d);
+    return flush(d, true);
+}
+
+void stm_bdev_drop_cached(stm_bdev *d)
+{
+    if (!d) return;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    io_observe(d, false, 0, 0);
+#endif
+    if (d->ops->drop_cached) d->ops->drop_cached(d);
 }
 
 void stm_bdev_barrier_defer_begin(stm_bdev *d)
@@ -311,6 +444,8 @@ void stm_bdev_barrier_defer_begin(stm_bdev *d)
      * commit — structurally excluded by s->lock; keep the flag monotone
      * rather than asserting on a dying box. Pending is guaranteed false
      * here (_end and _cancel both clear it). */
+    atomic_store_explicit(&d->barrier_fails, stm_bdev_flush_fails(d),
+                          memory_order_relaxed);
     atomic_store_explicit(&d->barrier_defer, true, memory_order_relaxed);
 }
 
@@ -320,8 +455,21 @@ stm_status stm_bdev_barrier_defer_end(stm_bdev *d)
     atomic_store_explicit(&d->barrier_defer, false, memory_order_relaxed);
     bool pending = atomic_exchange_explicit(&d->barrier_pending, false,
                                               memory_order_relaxed);
-    if (!pending || d->read_only) return STM_OK;
-    return do_fsync(d);
+    if (d->read_only) return STM_OK;
+    if (!usable(d)) return STM_EIO;
+    pthread_mutex_lock(&d->flush_lock);
+    stm_status s = pending ? flush_locked(d, false) : STM_OK;
+    /* One of this window's own, or one before it that took the error of a
+     * write this window's flush says nothing of. Nor does the next one's. And a
+     * flush of another thread's since the window opened was told, in this one's
+     * stead, even of writes somebody vouched for. */
+    if (s == STM_OK &&
+        (d->flush_lost ||
+         stm_bdev_flush_fails(d) !=
+             atomic_load_explicit(&d->barrier_fails, memory_order_relaxed)))
+        s = STM_EIO;
+    pthread_mutex_unlock(&d->flush_lock);
+    return s;
 }
 
 void stm_bdev_barrier_defer_cancel(stm_bdev *d)
@@ -673,6 +821,7 @@ stm_status stm_bdev_discard(stm_bdev *d, uint64_t offset, uint64_t len)
 {
     if (!d) return STM_EINVAL;
     if (d->read_only) return STM_EROFS;
+    changed(d);
     if (!d->ops->discard) return STM_ENOTSUPPORTED;
     return d->ops->discard(d, offset, len);
 }
@@ -681,6 +830,7 @@ stm_status stm_bdev_resize(stm_bdev *d, uint64_t new_size)
 {
     if (!d) return STM_EINVAL;
     if (d->read_only) return STM_EROFS;
+    changed(d);
     if (!d->ops->resize) return STM_ENOTSUPPORTED;
     return d->ops->resize(d, new_size);
 }
@@ -705,7 +855,12 @@ stm_status stm_bdev_submit_write(stm_bdev *d, uint64_t offset, const void *buf,
 {
     if (!d || !buf || !cb) return STM_EINVAL;
     if (d->read_only) return STM_EROFS;
+    changed(d);
     if (!span_fits(d, offset, len)) return STM_EINVAL;
+    /* Its end is not counted: a flush of this handle that fails is remembered
+     * from here on, whatever was in flight. */
+    atomic_fetch_add_explicit(&d->data_begun, 1, memory_order_acq_rel);
+    atomic_fetch_add_explicit(&d->data_submitted, 1, memory_order_release);
     return d->ops->submit_write(d, offset, buf, len, cb, user);
 }
 

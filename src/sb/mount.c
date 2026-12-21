@@ -113,7 +113,7 @@ stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
         uint64_t byte_offset = 0;
         stm_status w = compute_offset(d, li, slot_idx, &byte_offset);
         if (w == STM_OK)
-            w = stm_bdev_write(d, byte_offset, buf, sizeof buf);
+            w = stm_bdev_write_vouched(d, byte_offset, buf, sizeof buf);
         if (w == STM_OK) written++;
         else if (first == STM_OK) first = w;
     }
@@ -126,69 +126,108 @@ stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
 /* Whether copy (li, si) settles, whatever it holds: not torn, nor unreadable. */
 static bool sb_copy_settles(stm_bdev *d, uint32_t li, uint32_t si);
 
-/* A flush, then two rounds of half of the copies, each written and flushed:
- * first those that do not settle, then those that lack `ub`'s bytes, then the
- * holders. So every copy is written here, whatever it read as, and a power loss
- * has at most half of them in flight: the flush is for the copies a process
- * killed in this function left in the page cache, where they read as written.
- * Torn in the first round, they leave two that settle, or, where three did not,
- * the fourth: one with `ub`'s bytes if there was one, and one of any content
- * the slot held three of. Torn in the second, two that hold the bytes. That is
- * short of a flush that failed before: the copies it was for can read right
- * and be on no medium. A cut that took two copies that settled beside two that
- * did not, or all four, would leave a slot that counts as one that may have
- * confirmed, and two contents that its vote could each complete refuse every
- * open. A first round that fails leaves the others. */
 _Static_assert(STM_UB_COPIES_REQUIRED == STM_UB_COPIES,
                "a round that lost a copy could still confirm");
 _Static_assert(STM_UB_COPIES - STM_UB_COPIES / 2u >= STM_UB_UNWRITTEN_COPIES,
-               "a slot torn in the first round would not settle");
-stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot_idx,
-                                  const stm_uberblock *ub)
+               "a slot torn in the first half would not settle");
+
+/* The two copies to write first, as a set of labels: those that do not settle,
+ * then those that lack `ub`'s bytes, then those that hold them. Torn by a power
+ * loss, they leave two that settle, or, where three did not, the fourth; and the
+ * second round, two as well, leaves these. So a cut leaves two torn at most
+ * where none was. A cut that took two copies that settled beside two that did
+ * not, or all four, would leave a slot that counts as one that may have
+ * confirmed, and two contents that its vote could each complete refuse every
+ * open.
+ * Of equals a head label and a tail one: a reservation stands on these two
+ * alone until its final, and damage to one end of the disk takes one. */
+static stm_status sb_choose_half(stm_bdev *d, uint32_t slot_idx,
+                                 const uint8_t buf[STM_UB_SIZE], uint8_t *half)
+{
+    static const uint8_t order[STM_UB_COPIES] = { 0, 2, 1, 3 };
+    enum { UNSETTLED, LACKS, HOLDS, RANKS };
+    int rank[STM_UB_COPIES];
+    for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
+        uint64_t off = 0;
+        stm_status s = compute_offset(d, li, slot_idx, &off);
+        if (s != STM_OK) return s;
+        uint8_t have[STM_UB_SIZE];
+        stm_uberblock was;
+        const bool read = stm_bdev_read(d, off, have, sizeof have) == STM_OK;
+        if (read && memcmp(have, buf, sizeof have) == 0)
+            rank[li] = HOLDS;
+        else if (read && stm_ub_decode(have, sizeof have, &was) == STM_OK &&
+                 stm_sb_ring_slot_for_gen(stm_load_le64(was.ub_gen)) == slot_idx)
+            rank[li] = LACKS;        /* a slot the ring came round to: one read */
+        else
+            rank[li] = sb_copy_settles(d, li, slot_idx) ? LACKS : UNSETTLED;
+    }
+    uint32_t n = 0;
+    uint8_t set = 0;
+    for (int r = UNSETTLED; r < RANKS; r++)
+        for (uint32_t k = 0; k < STM_UB_COPIES && n < STM_UB_COPIES / 2u; k++)
+            if (rank[order[k]] == r) {
+                set |= (uint8_t)(1u << order[k]);
+                n++;
+            }
+    *half = set;
+    return STM_OK;
+}
+
+/* Every copy of the set is attempted; the first failure. */
+static stm_status sb_write_set(stm_bdev *d, uint32_t slot_idx,
+                               const uint8_t buf[STM_UB_SIZE], uint8_t set)
+{
+    stm_status s = STM_OK;
+    for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
+        if (!(set & (1u << li))) continue;
+        uint64_t off = 0;
+        stm_status w = compute_offset(d, li, slot_idx, &off);
+        if (w == STM_OK) w = stm_bdev_write_vouched(d, off, buf, STM_UB_SIZE);
+        if (s == STM_OK) s = w;
+    }
+    return s;
+}
+
+/* What each writer of a half asks first; `ub` encoded to `buf`. */
+static stm_status sb_half_begin(stm_bdev *d, uint32_t slot_idx,
+                                const stm_uberblock *ub,
+                                uint8_t buf[STM_UB_SIZE])
 {
     if (!ub || slot_idx >= STM_UB_SLOTS_PER_LABEL) return STM_EINVAL;
     if (stm_bdev_is_read_only(d)) return STM_EROFS;
     stm_status s = sb_device_short(d);
-    if (s != STM_OK) return s;
+    return s != STM_OK ? s : stm_ub_encode(ub, buf, STM_UB_SIZE);
+}
 
+stm_status stm_sb_ub_write_half(stm_bdev *d, uint32_t slot_idx,
+                                const stm_uberblock *ub, uint8_t *half,
+                                bool other)
+{
+    if (!half || (other && *half == 0)) return STM_EINVAL;
     uint8_t buf[STM_UB_SIZE];
-    s = stm_ub_encode(ub, buf, sizeof buf);
+    stm_status s = sb_half_begin(d, slot_idx, ub, buf);
+    if (s == STM_OK && *half == 0)
+        s = sb_choose_half(d, slot_idx, buf, half);
     if (s != STM_OK) return s;
-    s = stm_bdev_fsync(d);
-    if (s != STM_OK) return s;
+    const uint8_t every = (uint8_t)((1u << STM_UB_COPIES) - 1u);
+    s = sb_write_set(d, slot_idx, buf,
+                     other ? (uint8_t)(every & ~*half) : *half);
+    return s != STM_OK ? s : sb_device_short(d);
+}
 
-    enum { UNSETTLED, LACKS, HOLDS, RANKS };
-    uint64_t off[STM_UB_COPIES];
-    int rank[STM_UB_COPIES];
-    bool in_first[STM_UB_COPIES] = { false };
-    for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
-        s = compute_offset(d, li, slot_idx, &off[li]);
-        if (s != STM_OK) return s;
-        uint8_t have[STM_UB_SIZE];
-        rank[li] = stm_bdev_read(d, off[li], have, sizeof have) == STM_OK &&
-                           memcmp(have, buf, sizeof buf) == 0 ? HOLDS
-                   : sb_copy_settles(d, li, slot_idx)         ? LACKS
-                                                              : UNSETTLED;
-    }
-    uint32_t n = 0;
-    for (int r = UNSETTLED; r < RANKS; r++) {
-        for (uint32_t li = 0; li < STM_UB_COPIES && n < STM_UB_COPIES / 2u; li++) {
-            if (rank[li] != r) continue;
-            in_first[li] = true;
-            n++;
-        }
-    }
-    for (int round = 0; round < 2; round++) {
-        for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
-            if (in_first[li] != (round == 0)) continue;
-            stm_status w = stm_bdev_write(d, off[li], buf, sizeof buf);
-            if (s == STM_OK) s = w;
-        }
+/* A half that fails leaves the other as it was. */
+stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot_idx,
+                                  const stm_uberblock *ub)
+{
+    uint8_t buf[STM_UB_SIZE], half = 0;
+    stm_status s = sb_half_begin(d, slot_idx, ub, buf);
+    for (int other = 0; other < 2 && s == STM_OK; other++) {
+        s = stm_sb_ub_write_half(d, slot_idx, ub, &half, other != 0);
         stm_status f = stm_bdev_fsync(d);
         if (s == STM_OK) s = f;
-        if (s != STM_OK) return s;
     }
-    return sb_device_short(d);
+    return s != STM_OK ? s : sb_device_short(d);
 }
 
 static bool sb_uuid_zero(const uint64_t uuid[2])
@@ -208,6 +247,9 @@ stm_status stm_sb_join_device(stm_bdev *d, const uint64_t pool_uuid[2],
     if (stm_bdev_is_read_only(d)) return STM_EROFS;
     stm_status s = sb_device_short(d);
     if (s != STM_OK) return s;
+    /* The pool names nothing on it yet, and an attempt that failed is written
+     * again whole here. */
+    stm_bdev_flush_loss_known(d);
     uint64_t layout = stm_bdev_layout_bytes(d);
     uint64_t lo[STM_LABELS_PER_DEVICE];
     s = stm_label_offsets(layout, lo);
@@ -325,9 +367,9 @@ static stm_status label_read_ex(stm_bdev *d, uint32_t label_idx,
         return s;
     }
 
-    uint8_t any = 0;
-    for (size_t i = 0; i < sizeof buf; i++) any |= buf[i];
-    *out_zero = any == 0;
+    /* In one call: gcc's ThreadSanitizer checks a loop here byte by byte, and
+     * a scan reads every slot there is. */
+    *out_zero = buf[0] == 0 && memcmp(buf, buf + 1, sizeof buf - 1) == 0;
     s = stm_ub_decode(buf, sizeof buf, out_ub);
     if (out_version && s == STM_EBADVERSION &&
         (stm_ub_is_newer(buf, sizeof buf) || stm_ub_is_older(buf, sizeof buf)))
@@ -1011,4 +1053,22 @@ stm_status stm_sb_gen_read(stm_bdev *d, uint64_t gen, stm_uberblock *out_ub,
     if (found) return STM_OK;
     return unsettled && without < STM_UB_UNWRITTEN_COPIES ? STM_EIO
                                                           : STM_ENOENT;
+}
+
+stm_ub_slot_class stm_sb_ub_slot_class(stm_bdev *d, const stm_uberblock *ub)
+{
+    const uint64_t gen = stm_load_le64(ub->ub_gen);
+    uint8_t mine[STM_UB_SIZE], its[STM_UB_SIZE];
+    stm_uberblock was;
+    uint32_t v = 0;
+    const bool ok = stm_ub_encode(ub, mine, sizeof mine) == STM_OK;
+    for (uint32_t li = 0; ok && li < STM_UB_COPIES; li++)
+        if (sb_copy_read(d, li, stm_sb_ring_slot_for_gen(gen), &was, &v) ==
+                SB_SLOT_VALID &&
+            stm_load_le64(was.ub_gen) == gen &&
+            stm_ub_encode(&was, its, sizeof its) == STM_OK &&
+            memcmp(mine, its, sizeof mine) != 0)
+            return STM_UB_SLOT_RIVAL;
+    return stm_sb_gen_read(d, gen, &was, NULL) == STM_EIO ? STM_UB_SLOT_MAY_HIDE
+                                                          : STM_UB_SLOT_CLEAR;
 }
