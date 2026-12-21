@@ -18,12 +18,12 @@
 EXTENDS quorum
 CONSTANT d1, d2, d3, d4, d5,
          Failing  \* the devices that may fail, ever
-CutInit ==
+CutStart(finals, claims) ==
     /\ dev_ring = [d \in Devices |-> [g \in 1..MaxGen |->
           CASE g = 1 -> 1
             [] g = 2 -> ResTwin(1)
-            [] g = 3 /\ d \in {d1, d4} -> FinTwin(2)
-            [] g = 3 /\ d = d2 -> 1
+            [] g = 3 /\ d \in finals -> FinTwin(2)
+            [] g = 3 /\ d \in claims -> 1
             [] OTHER -> 0]]
     /\ dev_state = [d \in Devices |-> "ONLINE"]
     /\ coord_phase = "Idle" /\ coord_target_gen = 0 /\ coord_commit_content = 0
@@ -31,11 +31,18 @@ CutInit ==
     /\ fault_count = 0 /\ mounted = FALSE /\ mount_wrong = FALSE
     /\ pub_gen = 1 /\ pub_content = 1 /\ mount_lost = FALSE
     /\ damaged = {} /\ mount_damaged = FALSE /\ disk = dev_ring
+CutInit == CutStart({d1, d4}, {d2})
+\* Two crashes and no device failing: the final on two devices, and the claim over
+\* one of them, where the code's order puts it first (RivalsFirst).
+OverInit == CutStart({d4}, {d1})
+OverSpec == OverInit /\ [][Next]_vars
 CutSpec == CutInit /\ [][Next]_vars
 TwoAtATime == Cardinality(Devices \ OnlineDevices) <= 2
 \* What the pool tolerates is one set of devices for good, gone or with slots
-\* unread. Three that take turns, two at a time, can leave two trees at one gen
-\* that no open tells apart, the settled tie or not.
+\* unread, and it takes the code's order of writes. Three that take turns, two at a
+\* time, can leave two trees at one gen that no open tells apart, the settled tie
+\* or not; so can one pair where an open writes before the rivals the devices that
+\* hold nothing of the gen (quorum_ex5_order_buggy.cfg).
 OnlyFailing == Devices \ OnlineDevices \subseteq Failing
 HideableFailing(g) == { d \in OnlineDevices \cap Failing : DevGen(d) # g }
 \* (Asked so, not by the CONSTRAINT alone: TLC judges the states a constraint cuts
