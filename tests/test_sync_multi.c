@@ -10960,9 +10960,9 @@ STM_TEST(sync_multi_a_claim_waits_for_a_quorum_flushed) {
         c.nd = nd;
         c.gen = 3;
         for (size_t i = 0; i < nd; i++) {
-            snprintf(c.platter[i], sizeof c.platter[i], "%s.platter",
+            snprintf(c.platter[i], sizeof c.platter[i], "%.255s.platter",
                      g_v5_paths[i]);
-            snprintf(c.image[i], sizeof c.image[i], "%s.image", g_v5_paths[i]);
+            snprintf(c.image[i], sizeof c.image[i], "%.255s.image", g_v5_paths[i]);
             STM_ASSERT(copy_file(g_v5_paths[i], c.platter[i]));
         }
         uint64_t dp = 0;
