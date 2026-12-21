@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -227,6 +228,107 @@ static int nested(stm_test_fn fn, bool isolated)
     return WEXITSTATUS(st) - RESULT_BASE;
 }
 
+static void fails_and_goes_on(void)
+{
+    STM_ASSERT_TRUE(false);
+    (void)put_file(g_note);
+}
+
+static void *fails_and_then_waits(void *arg)
+{
+    STM_ASSERT_TRUE(false);
+    return runs_on(arg);
+}
+
+static void waits_for_a_helper_that_failed(void)
+{
+    on_a_helper(fails_and_then_waits);
+    (void)put_file(g_note);
+}
+
+/* The first failure ends an isolated test, whichever thread it is on. */
+STM_TEST(tharness_a_failure_ends_an_isolated_test) {
+    snprintf(g_note, sizeof g_note, "%s/note", stm_test_dir());
+    struct stat st;
+    STM_ASSERT_EQ(nested(fails_and_goes_on, true), 1);
+    STM_ASSERT(lstat(g_note, &st) != 0 && errno == ENOENT);
+    STM_ASSERT_EQ(nested(waits_for_a_helper_that_failed, true), 1);
+    STM_ASSERT(lstat(g_note, &st) != 0 && errno == ENOENT);
+    STM_ASSERT_EQ(nested(fails_and_goes_on, false), 1);
+    STM_ASSERT(lstat(g_note, &st) == 0);
+}
+
+/* A pipe whose write end every process under the nested runner holds: it
+ * ends when the last of them has. */
+static int g_held[2];
+
+static bool held_ends_within(int seconds)
+{
+    struct pollfd p = { .fd = g_held[0], .events = POLLIN, .revents = 0 };
+    char c;
+    return poll(&p, 1, seconds * 1000) == 1 && read(g_held[0], &c, 1) == 0;
+}
+
+static void starts_a_process(void)
+{
+    pid_t pid = fork();
+    if (pid == 0) (void)runs_on(NULL);
+    STM_ASSERT(pid > 0);
+}
+
+static void starts_a_process_and_fails(void)
+{
+    starts_a_process();
+    STM_ASSERT_TRUE(false);
+}
+
+STM_TEST(tharness_what_a_test_started_ends_with_it) {
+    static const struct { stm_test_fn fn; int verdict; } c[] = {
+        { starts_a_process, 0 }, { starts_a_process_and_fails, 1 },
+    };
+    for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) {
+        STM_ASSERT_EQ(pipe(g_held), 0);
+        STM_ASSERT_EQ(nested(c[i].fn, true), c[i].verdict);
+        (void)close(g_held[1]);
+        STM_ASSERT(held_ends_within(20));
+        (void)close(g_held[0]);
+    }
+}
+
+static void says_it_runs_and_waits(void)
+{
+    STM_ASSERT_EQ(write(g_held[1], "r", 1), 1);
+    (void)runs_on(NULL);
+}
+
+/* A signal that ends the runner ends its test: a timeout's, an interrupt. */
+STM_TEST(tharness_a_runner_told_to_end_takes_its_test_along) {
+    static const int sigs[] = { SIGINT, SIGTERM, SIGHUP };
+    for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) {
+        STM_ASSERT_EQ(pipe(g_held), 0);
+        fflush(stderr);
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (!freopen("/dev/null", "w", stderr)) _exit(255);
+            (void)signal(sigs[i], SIG_DFL);
+            stm_test_entry e = { .t_label = "waits",
+                                 .t_func = says_it_runs_and_waits,
+                                 .t_next = NULL };
+            _exit(stm_test_run_isolated(&e));
+        }
+        STM_ASSERT(pid > 0);
+        (void)close(g_held[1]);
+        char c = 0;
+        STM_ASSERT_EQ(read(g_held[0], &c, 1), 1);
+        STM_ASSERT_EQ(kill(pid, sigs[i]), 0);
+        int st = 0;
+        STM_ASSERT_EQ(waitpid(pid, &st, 0), pid);
+        STM_ASSERT(WIFSIGNALED(st) && WTERMSIG(st) == sigs[i]);
+        STM_ASSERT(held_ends_within(20));
+        (void)close(g_held[0]);
+    }
+}
+
 static bool gone(const char *path)
 {
     struct stat st;
@@ -300,8 +402,8 @@ static bool make_old_link(const char *path)
 static bool dir_with_file(const char *dir)
 {
     char f[600];
-    snprintf(f, sizeof f, "%s/f.bin", dir);
-    return mkdir(dir, 0700) == 0 && put_file(f);
+    const int n = snprintf(f, sizeof f, "%s/f.bin", dir);
+    return n > 0 && (size_t)n < sizeof f && mkdir(dir, 0700) == 0 && put_file(f);
 }
 
 /* What a crash in a test's chmod window leaves: a subdirectory that can
