@@ -1,9 +1,48 @@
-# THROWAWAY (eq): ubcopies' cfgs measured, not to land.
+# THROWAWAY (eq): the final rules, searched and model checked, not to land.
 name: tlc-eq
 on:
   push:
     branches: ['tlc-heavy/**']
 jobs:
+  search:
+    name: search / ${{ matrix.env }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        env:
+          - 'N=3 STAGE=651 LAP=1 F=1 A=1 BAD=1 OUT=1 COARSE=1 DEAD=1'
+          - 'N=3 STAGE=651 LAP=1 F=1 A=1 BAD=1 OUT=1 COARSE=1 DEAD=1 UNIQ=1'
+          - 'N=3 STAGE=651 LAP=1 F=1 A=1 BAD=1 OUT=1 COARSE=1 DEAD=1 REWRITE=1'
+          - 'N=3 STAGE=651 LAP=1 F=2 A=1 BAD=1 OUT=1 COARSE=1 DEAD=1'
+          - 'N=3 STAGE=651 LAP=2 F=1 A=1 BAD=2 OUT=2 COARSE=1 DEAD=1'
+          - 'N=3 STAGE=651 LAP=2 F=1 A=1 BAD=2 OUT=2 COARSE=1 DEAD=1 UNIQ=1'
+          - 'N=3 STAGE=651 LAP=2 F=1 A=1 BAD=2 OUT=2 COARSE=1 DEAD=1 REWRITE=1'
+          - 'N=3 STAGE=651 LAP=2 F=2 A=1 BAD=2 OUT=2 COARSE=1 DEAD=1'
+          - 'N=3 STAGE=651 LAP=4 F=1 A=1 BAD=4 OUT=4 COARSE=1 DEAD=1'
+          - 'N=3 STAGE=651 LAP=4 F=1 A=1 BAD=4 OUT=4 COARSE=1 DEAD=1 UNIQ=1'
+          - 'N=3 STAGE=651 LAP=4 F=1 A=1 BAD=4 OUT=4 COARSE=1 DEAD=1 REWRITE=1'
+          - 'N=3 STAGE=651 LAP=4 F=2 A=1 BAD=4 OUT=4 COARSE=1 DEAD=1'
+          - 'N=3 STAGE=651 LAP=2 F=1 BAD=2 OUT=2 DEAD=1'
+          - 'N=3 STAGE=651 DEAD=1 REWRITE=1'
+          - 'N=4 STAGE=651 LAP=1 F=1 A=1 BAD=1 OUT=1 COARSE=1 DEAD=1'
+          - 'N=4 STAGE=651 LAP=4 F=1 A=1 BAD=4 OUT=4 COARSE=1 DEAD=1'
+          - 'N=5 STAGE=651 COARSE=1 DEAD=1'
+          - 'N=5 STAGE=651 LAP=1 BAD=1 OUT=1 COARSE=1 DEAD=1'
+          - 'N=5 STAGE=651 F=1 BAD=2 OUT=2 COARSE=1 DEAD=1'
+          - 'N=2 STAGE=649 LAP=1 F=1 A=0 BAD=1 REWRITE=1'
+          - 'N=2 STAGE=649 LAP=2 F=1 A=0 BAD=2 REWRITE=1'
+          - 'N=3 STAGE=139 LAP=2 F=1 A=1 BAD=2 OUT=2 COARSE=1 DEAD=1'
+          - 'N=3 STAGE=649 COARSE=1 DEAD=1'
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          export ${{ matrix.env }}
+          g++ -O2 -std=c++20 -DN=$N -o x ex/explore.cc
+          export LEVEL=2 OPENSYNC=1 SAMEHALF=2 DROP=1 FAST=1 MAX=2000000000 SHOW=1
+          timeout 19800 /usr/bin/time -v ./x > out.txt 2> err.txt; echo "rc=$?"
+          tail -n 30 out.txt; tail -n 3 err.txt; grep -E 'Maximum resident|Elapsed' err.txt
   tlc:
     name: tlc / ${{ matrix.cfg }}
     runs-on: ubuntu-24.04
@@ -11,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cfg: [ubcopies, ubcopies_absent, ubcopies_cache_buggy, ubcopies_claim_whole_buggy, ubcopies_cuts, ubcopies_fails_twice, ubcopies_fault, ubcopies_five, ubcopies_holders_buggy, ubcopies_keep_buggy, ubcopies_lap, ubcopies_lap_absent, ubcopies_lap_fault, ubcopies_lap_retry, ubcopies_one_bad, ubcopies_order_back, ubcopies_order_buggy, ubcopies_res_whole_buggy, ubcopies_retry, ubcopies_final_whole_buggy, ubcopies_same_half_buggy, ubcopies_two, ubcopies_two_lap_retry, ubcopies_two_retry, ubcopies_two_rewrite]
+        cfg: [ubcopies, ubcopies_absent, ubcopies_cache_buggy, ubcopies_claim_whole_buggy, ubcopies_cuts, ubcopies_fails_twice, ubcopies_fault, ubcopies_five, ubcopies_keep_buggy, ubcopies_lap, ubcopies_lap_absent, ubcopies_lap_fault, ubcopies_lap_retry, ubcopies_one_bad, ubcopies_order_back, ubcopies_order_buggy, ubcopies_res_whole_buggy, ubcopies_retry, ubcopies_final_whole_buggy, ubcopies_same_half_buggy, ubcopies_two, ubcopies_two_lap_retry, ubcopies_two_retry, ubcopies_two_rewrite]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4

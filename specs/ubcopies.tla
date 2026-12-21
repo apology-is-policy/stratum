@@ -30,7 +30,7 @@
 (*    cached pages before it reads, so what it reads is on the medium.     *)
 (*  - ClaimInRounds: an open's claim is written in two rounds of two       *)
 (*    copies, each flushed, as the level's (stm_sb_ub_level_copies): the   *)
-(*    copies that do not settle first, the holders last.                   *)
+(*    copies that do not settle first, the holders last, two and two.      *)
 (*  - HalfReservation: a commit writes two copies of its reservation       *)
 (*    before the data barrier, and the other two after it, flushed with    *)
 (*    the final. No flush more.                                            *)
@@ -42,15 +42,15 @@
 (*  - FinalInRounds: a commit's final is written as an open's claim is.    *)
 (*    The code does on three devices or more. In one round, on a pool that  *)
 (*    can do without a device, a cut tears the slot of the one written, and *)
-(*    the pool may lose one that has the final before the next open.        *)
+(*    the pool may lose another that has the final before the next open.    *)
 (*  - OpenOrder: the order in which an open's level, and then its claim,   *)
-(*    go through the devices: "rivals", those whose slot of the gen holds  *)
-(*    another content before the first is written (stm_sb_ub_slot_rival),  *)
-(*    then the rest, each in slot order. "rivals back" takes the rest from *)
-(*    the last slot, as nothing hangs on it. "slots" is slot order alone.  *)
-(*    A commit goes through them in slot order.                            *)
-(*  - HoldersAlone: a copy that holds the bytes is in a first round only   *)
-(*    when all four do (mount.c, sb_choose_half).                          *)
+(*    go through the devices, by what each one's slot of the gen reads as  *)
+(*    before the first is written (stm_sb_ub_slot_class): "classes", those *)
+(*    that hold another content, those that may hide one, the rest, each   *)
+(*    in slot order. "classes back" takes the rest from the last slot, as  *)
+(*    nothing hangs on it. "slots" is slot order alone. The second class is *)
+(*    for an add, whose final a device outside the old roster may hold; one *)
+(*    roster has no such device. A commit goes through them in slot order. *)
 (* The ring is not modelled as one: with MaxLap = 1 a device starts with   *)
 (* every slot but gen 0's torn, as writes that failed a lap ago left them. *)
 (* RewriteTears: a write of the bytes a copy holds can tear it.            *)
@@ -68,7 +68,7 @@ EXTENDS Integers, FiniteSets, Sequences
 
 CONSTANTS N, MaxOpens, MaxCommits, MaxFaults, MaxAbsent, MaxGen,
           OpenReadsMedium, ClaimInRounds, HalfReservation, SameHalf,
-          KeepHalf, HoldersAlone, FinalInRounds, OpenOrder,
+          KeepHalf, FinalInRounds, OpenOrder,
           MaxLap, RewriteTears,
           SlotTogether      \* a cut's copies of one slot fare alike (a smaller model)
 
@@ -250,16 +250,16 @@ First(d, g, x) ==
     LET slot == disk[d].c[g]
         Rank(i) == IF slot[i] = x THEN 2 ELSE IF slot[i] = Torn THEN 0 ELSE 1
         Before(i, e) == Rank(i) < Rank(e) \/ (Rank(i) = Rank(e) /\ Place[i] < Place[e])
-        Of == IF HoldersAlone /\ \E i \in Copy : Rank(i) < 2
-              THEN {i \in Copy : Rank(i) < 2} ELSE Copy
-    IN  {i \in Of : Cardinality({e \in Of : Before(e, i)}) < 2}
+    IN  {i \in Copy : Cardinality({e \in Copy : Before(e, i)}) < 2}
 
 \* The devices in the order an open that is to write x at gen g takes them.
-Rival(d, g, x) == \E i \in Copy : Held(disk[d].c[g][i]) /\ disk[d].c[g][i] # x
+Class(d, g, x) == IF \E i \in Copy : Held(disk[d].c[g][i]) /\ disk[d].c[g][i] # x THEN 0
+                  ELSE IF SlotRead(d, g) = Torn THEN 1 ELSE 2
 OrderOf(g, x) ==
-    LET K(d) == IF OpenOrder # "slots" /\ Rival(d, g, x) THEN 0 ELSE 1
+    LET K(d) == IF OpenOrder = "slots" THEN 0 ELSE Class(d, g, x)
+        Back == OpenOrder = "classes back"
         Before(e, d) == \/ K(e) < K(d)
-                        \/ K(e) = K(d) /\ (IF OpenOrder = "rivals back" /\ K(d) = 1 THEN e > d ELSE e < d)
+                        \/ K(e) = K(d) /\ (IF Back /\ K(d) = 2 THEN e > d ELSE e < d)
     IN  [k \in Dev |-> CHOOSE d \in Dev : Cardinality({e \in Dev : Before(e, d)}) = k - 1]
 
 InRounds(d, g, x) == LET S == First(d, g, x)
