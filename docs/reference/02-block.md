@@ -129,8 +129,12 @@ A flush and the account of it are one step to every other thread
 answer to one and the latch, another's flush would pass over the lost write.
 `stm_bdev_flush_fails` counts every flush that failed, whatever was in flight. A
 barrier fails if any did since its `_begin`, though somebody vouched for all that
-was written: it was told in the barrier's stead. A caller that writes and
-flushes with no barrier compares the count from before its first write.
+was written: it was told in the barrier's stead. An uberblock's copies are
+written with no barrier, so their writer compares the count from before its first
+(`sync_copies_answer`). The other flushes outside a commit's window
+(`stm_sync_mirror_write`, `stm_sync_evacuation_step`, a join, a bootstrap's
+create) need not: their device has an allocator attached, or no pool names it, so
+nothing settles it beside them.
 
 - *Vouched* writes (`stm_bdev_write_vouched`) are an uberblock's copies: a
   quorum of the devices stands for those, and the caller hears of the flush that
@@ -143,8 +147,9 @@ flushes with no barrier compares the count from before its first write.
 - Two calls take the latch back: `stm_bdev_settle`, for an opener reads the
   medium anew; and `stm_bdev_flush_loss_known`, for a caller that knows each write
   the flush may have lost and answers for them. `stm_pool_rejoin_device` does,
-  since a device that comes back may hold stale content anyway and is named with
-  an allocator tree it has; and `stm_sb_join_device`, since no pool names
+  and `stm_pool_begin_evacuation` of a FAULTED slot, since a device that comes
+  back may hold stale content anyway and is named with an allocator tree it has;
+  and `stm_sb_join_device`, since no pool names
   anything on a device before it joins.
 
 A flush submitted with `stm_bdev_submit_fsync` latches nothing and drops
@@ -252,8 +257,9 @@ Four source files under `src/block/`:
   handler runs there), and reaps nothing; the close drains, then stops
   it. A device is its opener's process's: in a child after `fork()`,
   which shares the ring but has no submitter, every op that would touch
-  the ring answers `STM_EIO` and the close drops only the child's
-  mapping and descriptors. An entry
+  the ring answers `STM_EIO`, before any lock a thread of the parent's may
+  have held at the fork (`usable`, for `flush_lock`), and the close drops only
+  the child's mapping and descriptors. An entry
   cancelled or failed so, or one interrupted (`-EINTR`) or told to try again (`-EAGAIN`),
   goes back in from what the op has done, like a rest: a buffered entry
   that moved part comes back as a short count, and an O_DIRECT one that
@@ -377,7 +383,9 @@ by bdev's contract:
   another process is written and read only up to the size the handle
   has.
 - **An io_uring device does not cross `fork()`**: a child's ops on
-  it answer `STM_EIO`; open a device of its own.
+  it answer `STM_EIO`; open a device of its own. Nor does another
+  backend's when a thread of the parent was in a flush of it: the
+  child's next flush waits for that thread's lock for good.
 - **io_uring polling requires a user thread**. No internal thread
   drains completions (the submitter only puts rests and retries in);
   if the caller stops calling

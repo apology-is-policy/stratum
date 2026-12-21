@@ -210,11 +210,11 @@ stm_status stm_bdev_discard  (stm_bdev *d, uint64_t offset, uint64_t len);
  * It fails STM_EIO once an fsync or fdatasync has failed, its own or another's,
  * with a write in flight that nobody vouched for (stm_bdev_write_vouched): a
  * system says once that a write was lost, to the flush that comes first, so no
- * later flush can speak for the writes before that one (OPEN-BUGS (eu)). And it
- * fails when any flush failed since _begin, though somebody vouched for all that
- * was in flight: it was told of this window's writes, and this one was not.
- * Every _end after it fails too (OPEN-BUGS (ev)), until stm_bdev_settle or
- * stm_bdev_flush_loss_known.
+ * later flush can speak for the writes before that one (OPEN-BUGS (eu)). Every
+ * _end after it fails too (OPEN-BUGS (ev)), until stm_bdev_settle or
+ * stm_bdev_flush_loss_known. And this one alone fails when any flush failed since
+ * _begin, though somebody vouched for all that was in flight: that flush was told
+ * of this window's writes, and this one's was not.
  * _cancel disarms without I/O (correct only when nothing the caller wrote
  * inside the window can be named by durable state — the commit error path,
  * where the final uberblock never lands and the fs wedges).
@@ -320,6 +320,8 @@ stm_status stm_bdev_submit_write(stm_bdev *d, uint64_t offset,
                                  const void *buf, size_t len,
                                  stm_bdev_completion_cb cb, void *user);
 
+/* A failure of it is told to its callback alone: no later barrier fails for it
+ * (stm_bdev_barrier_defer_end), and nothing cached is dropped. */
 STM_MUST_USE
 stm_status stm_bdev_submit_fsync(stm_bdev *d,
                                  stm_bdev_completion_cb cb, void *user);
