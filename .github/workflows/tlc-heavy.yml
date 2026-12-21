@@ -4,74 +4,15 @@ on:
   push:
     branches: ['tlc-heavy/**']
 jobs:
-  search:
-    name: search / ${{ matrix.env }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      max-parallel: 3
-      matrix:
-        env:
-          - 'N=3 LAP=1 F=1 A=1 BAD=1 OUT=1 DEAD=1'
-          - 'N=3 LAP=2 F=2 A=1 BAD=2 OUT=2 DEAD=1'
-          - 'N=3 LAP=4 F=1 A=1 BAD=4 OUT=4 DEAD=1 REWRITE=1'
-          - 'N=5 DEAD=2 OUT=31'
-          - 'N=5 F=1 BAD=2 OUT=2 DEAD=1'
-          - 'N=3 A=1 OUT=1 DEAD=1 DO=1 F=1 BAD=1'
-          - 'N=3 A=1 OUT=2 DEAD=1 DO=1 F=1 BAD=2'
-          - 'N=3 A=1 OUT=4 DEAD=1 DO=1 F=1 BAD=4'
-          - 'N=5 A=2 OUT=10 DEAD=2 DO=1 START=1 NOC=1 MAX=60000000'
-    steps:
-      - uses: actions/checkout@v4
-      - run: |
-          export RULE=5 STAGE=651 COARSE=1 LEVEL=2 OPENSYNC=1 SAMEHALF=2 DROP=1 FAST=1 MAX=400000000 SHOW=1
-          export ${{ matrix.env }}
-          g++ -O2 -std=c++20 -DN=$N -o x ex/explore.cc
-          timeout 6600 /usr/bin/time -v ./x > out.txt 2> err.txt; echo "rc=$?"
-          tail -n 30 out.txt; tail -n 3 err.txt; grep -E 'Maximum resident|Elapsed' err.txt
-  rules:
-    name: rules / ${{ matrix.set }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { set: 'five, pairs 1', b: '5 8', p: 2, max: 25000000, legs: 'OUT=24 OUT=12 OUT=20 OUT=10 OUT=3', env: 'A=2 GONE=2 SK=2 COMMITS=2' }
-          - { set: 'five, pairs 2', b: '5 8', p: 2, max: 25000000, legs: 'OUT=5 OUT=6 OUT=9 OUT=17 OUT=18', env: 'A=2 GONE=2 SK=2 COMMITS=2' }
-          - { set: 'seven', b: '7 6', p: 2, max: 20000000, legs: 'OUT=112 OUT=42 OUT=7', env: 'A=3 GONE=3 SK=1 COMMITS=1' }
-          - { set: 'five, any device', b: '5 6', p: 1, max: 50000000, legs: 'OUT=31', env: 'A=2 GONE=2 SK=1 COMMITS=1' }
-          - { set: 'three and four, any device', b: '4 8', p: 1, max: 50000000, legs: 'OUT=15', env: 'A=1 GONE=1 SK=1 COMMITS=2' }
-    steps:
-      - uses: actions/checkout@v4
-      - run: |
-          set -- ${{ matrix.b }}; g++ -O2 -std=c++17 -DN=$1 -DW=$2 ex/rules.cc -o r
-          export RULE=5 DO=1 SHOW=0 MAX=${{ matrix.max }} ${{ matrix.env }}
-          printf '%s\n' ${{ matrix.legs }} | xargs -P ${{ matrix.p }} -I{} sh -c 'env {} timeout 6600 ./r || echo "FAIL {} rc=$?"'
-  matrix:
-    name: matrix / ${{ matrix.module }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        module: [quorum, quorum_cut, quorum_stale, roster, roster_cut, roster_two]
-    steps:
-      - uses: actions/checkout@v4
-      - run: |
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/t.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          rm -f specs/roster_x*.cfg specs/roster_cut_x*.cfg specs/quorum_ex5*.cfg
-          python3 tools/tlc-matrix.py run /tmp/t.jar ${{ matrix.module }} 900
   tlc:
     name: tlc / ${{ matrix.cfg }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 7
       matrix:
-        cfg: [quorum_ex5, quorum_ex5_dead, quorum_ex5_cut, quorum_ex5_apart_buggy, quorum_ex5_dead_struck_buggy, quorum_ex3_nolevel, roster_x2, roster_x3, roster_x4, roster_cut_x1, roster_x2_off, roster_x3_off, roster_x4_off, roster_cut_x1_off]
+        cfg: [quorum_ex5_dead, quorum_ex5_dead_final, quorum_ex5_dead_none, quorum_ex5_dead_cross, quorum_ex5_dead_mixed, quorum_ex5_dead_struck_buggy, quorum_ex5_cut]
     steps:
       - uses: actions/checkout@v4
       - run: |
