@@ -8,6 +8,7 @@
 #include <stratum/block.h>
 #include <stratum/block_inject.h>
 
+#include <pthread.h>
 #include <stdatomic.h>
 
 struct stm_bdev_ops {
@@ -16,6 +17,12 @@ struct stm_bdev_ops {
     stm_status (*fsync)      (stm_bdev *d);
     stm_status (*fdatasync)  (stm_bdev *d);
     stm_status (*discard)    (stm_bdev *d, uint64_t off, uint64_t len);
+    /* False in a process that may not use the device (a fork's child): asked
+     * before flush_lock, which a thread of the parent's may have held at the
+     * fork. NULL: every process may. */
+    bool       (*usable)     (const stm_bdev *d);
+    /* stm_bdev_drop_cached; NULL where there is nothing to ask. */
+    void       (*drop_cached)(stm_bdev *d);
     stm_status (*resize)     (stm_bdev *d, uint64_t new_size);
     /* The device's size now; NULL answers caps.size_bytes (a device that
      * refuses a write past its end rather than growing to take it). */
@@ -50,6 +57,26 @@ struct stm_bdev {
      * only under stm_sync_commit's lock envelope; atomics for visibility. */
     atomic_bool                barrier_defer;
     atomic_bool                barrier_pending;
+    atomic_uint_fast64_t       barrier_fails;    /* flush_fails as it was armed */
+    /* Held over a flush and the account of it. Taken last of all, with no lock
+     * but the backend's own under it. It guards flush_lost, data_safe and
+     * settled_at. */
+    pthread_mutex_t            flush_lock;
+    /* A flush failed, and nothing has answered for what it lost (block.h). */
+    bool                       flush_lost;
+    /* The writes nobody vouched for (all but stm_bdev_write_vouched's), begun
+     * and ended, and those of them submitted, whose end is not counted; of
+     * those begun, how many are on the medium or answered for; the flushes that
+     * failed, and those of them that did with one that was not. */
+    atomic_uint_fast64_t       data_begun, data_ended, data_submitted;
+    uint64_t                   data_safe;
+    atomic_uint_fast64_t       flush_fails, flush_losses;
+    /* What the device reads is what its medium holds (stm_bdev_settle), and
+     * nothing was written through this handle since: settled_at is one more than
+     * `changes`, which every write counts in twice, as it begins and as it ends,
+     * and every discard, resize and submission once. */
+    atomic_uint_fast64_t       changes;
+    uint64_t                   settled_at;
 
     /* Fault injection (block_inject.h). Armed, each state-changing sync op
      * decrements the countdown, and the one that takes it from 1 to 0 answers

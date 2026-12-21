@@ -631,6 +631,9 @@ static stm_status load_bitmap_for_hdr(stm_bdev *d, const stm_bootstrap_hdr *hdr,
 stm_status stm_bootstrap_open(stm_bdev *d, stm_bootstrap **out_alloc)
 {
     if (!d || !out_alloc) return STM_EINVAL;
+    /* The pair taken for live here is the one no commit writes: it has to be
+     * on the medium. */
+    stm_bdev_settle(d);
 
     /* Read both header slots. */
     uint8_t hdr_buf_a[STM_UB_SIZE];

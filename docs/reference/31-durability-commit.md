@@ -75,7 +75,10 @@ final UB never landed, COW discipline keeps the auth state intact, and the
 fs wedges per R154 wherever an engine flushed. The bootstrap cancel keeps
 the dirty taint and never promotes, so a retry re-COWs into the same
 still-non-live pair (regression: `sync_cf4b_inject_fail_then_retry`, an
-injected-failure sweep over every device op with in-process retries).
+injected-failure sweep over every device op with in-process retries). A retry
+after a write that failed can be acknowledged; after a data barrier that failed
+none is on that handle (OPEN-BUGS (ev)), since no later flush tells what the
+failed one lost.
 
 The durability hinge is the ordering **{all data + bitmap + header +
 reservation durable} → {final UB durable}** — one barrier instead of ~8,
@@ -430,7 +433,8 @@ it keeps no deletes' reserve: it cannot be deleted.
 - **Ring rotation:** `slot = gen % 63`. A commit never overwrites the
   most-recent-prior UB until a full ring cycle (63 generations), so the prior
   durable state always survives a single torn UB write; a device confirms a
-  write only when all four copies were written and flushed.
+  final or a claim only when all four copies were written and flushed, a
+  reservation with two (07-sb-sync, "A slot's copies in flight").
 - **Selection (`stm_sb_mount_scan`):** scan all 4x63 copies, decode each
   (a BLAKE3 csum mismatch = torn/partial -> skipped), pick the **highest valid
   `ub_gen`**. A torn final UB fails its MAC and is skipped, so mount falls back
@@ -449,15 +453,25 @@ give torn-write recovery without a separate journal.
 ## 31.4 Write-ordering barriers (the bdev flush primitive)
 
 Every durability barrier is `stm_bdev_fsync`. Since CF-4 B a dirty commit
-issues exactly **two real barriers per device**: the pre-final-UB data
-barrier (`stm_bdev_barrier_defer_end` — covering the reservation UB, the
-staged bootstrap pair, and every phase-3 node write) and the final-UB fsync
-(`stm_sb_ub_write_copies`: the four copies, then one fsync). All intermediate fsyncs issued inside the commit's
+issues exactly **two real barriers per device**, or three where the pool has
+three live devices or more: the pre-final-UB data
+barrier (`stm_bdev_barrier_defer_end` — covering the reservation UB's first
+two copies, the staged bootstrap pair, and every phase-3 node write) and the
+final-UB fsync (the reservation's other two copies and the final's four, then
+one fsync; on three live devices or more, and for every final of a roster
+change, two of the final's with the reservation's, an fsync, the other two, an
+fsync; whatever another device did:
+07-sb-sync, "A slot's copies in flight"). `_end` fails once a flush of the
+device has failed with data in flight, until the pool is opened again or the
+device was out and back, and when any flush of it failed since the window opened
+(OPEN-BUGS (eu), (ev); 07-sb-sync, "A flush that failed"). All intermediate fsyncs issued inside the commit's
 armed window (bootstrap COW fsyncs, reservation-UB fsyncs) are recorded and
 folded into the data barrier; a clean commit issues zero. Outside a commit
 (`stm_sync_mirror_write`, `stm_sync_evacuation_step`, mount/format) fsyncs
 are immediate as before — the window is armed only inside `stm_sync_commit`,
-under the same lock envelope that excludes every other fsync caller. The
+under the lock envelope that excludes every other fsync caller but one: an
+allocator opened to be attached settles its device under no lock of the pool's
+(07-sb-sync, "A flush that failed"). The
 barrier's strength is the backend's:
 
 ### POSIX backend (`src/block/posix.c`) — host tests
@@ -595,7 +609,8 @@ measured data), not part of the FLUSH-correctness fix.
   `sync_cf4b_clean_commit_skips` (0 writes / 0 fsyncs / gens unchanged +
   remount verify), `sync_cf4b_first_commit_of_session_writes`,
   `sync_cf4b_inject_fail_then_retry` (the fsyncgate axis: injected failure at
-  every device op + in-process retry + remount verify).
+  every device op + in-process retry, refused after the data barrier's alone, +
+  remount verify).
 - CF-4 B (`tests/test_bootstrap.c`): `bootstrap_cf4b_defer_single_cow`,
   `bootstrap_cf4b_defer_cancel_then_retry`,
   `bootstrap_cf4b_plain_commit_inside_bdev_window_refused`, and

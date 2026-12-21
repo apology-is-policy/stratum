@@ -14038,3 +14038,43 @@ STM_TEST(fs_mount_read_write_refuses_a_medium_refusing_writes) {
     unlink(g_tmp_path);
     unlink(g_key_path);
 }
+
+/* A mount for writing reads nothing of its device before it has flushed it and
+ * dropped what is cached of it: the bootstrap pair it takes for live, and writes
+ * beside, would be one a barrier that failed left in the page cache alone. */
+typedef struct { unsigned drops, early, reads; stm_bdev_io_observer ob; } settle_seen;
+static void settle_obs(void *ctx, bool is_write, uint64_t off, size_t len)
+{
+    settle_seen *c = ctx;
+    (void)off;
+    if (len == 0) c->drops++;
+    else if (c->drops == 0) c->early++;
+    else if (!is_write) c->reads++;
+}
+static void settle_hook(struct stm_bdev *d, int phase, void *arg)
+{
+    settle_seen *c = arg;
+    if (phase != STM_FS_MOUNT_HOOK_PEEK) return;
+    c->ob = (stm_bdev_io_observer){ settle_obs, c };
+    stm_bdev_set_io_observer_for_test(d, &c->ob);
+}
+STM_TEST(fs_a_mount_reads_nothing_before_it_settles_the_device) {
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    r3_make_written_pool("settle", &mopts);
+    for (int ro = 0; ro < 2; ro++) {
+        static settle_seen c;
+        memset(&c, 0, sizeof c);
+        mopts.read_only = ro != 0;
+        stm_fs_set_mount_open_hook_for_test(settle_hook, &c);
+        stm_fs *fs = NULL;
+        STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+        stm_fs_set_mount_open_hook_for_test(NULL, NULL);
+        stm_test_info("[%s] %u drops, %u reads and writes before, %u reads after",
+                      ro ? "read-only" : "writable", c.drops, c.early, c.reads);
+        STM_ASSERT_EQ(c.drops, ro ? 0u : 1u);
+        if (!ro) STM_ASSERT_EQ(c.early, 0u);
+        if (!ro) STM_ASSERT(c.reads > 0u);
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+    }
+    unlink(g_tmp_path);
+}

@@ -100,13 +100,38 @@ void stm_tree_home_take(stm_tree_home *h)
     h->fresh.n = 0;
 }
 
-void stm_tree_home_take_loaded(stm_tree_home *h)
+static void nodes_unfree(stm_tree_home *h)
 {
-    stm_tree_home_take(h);
     for (size_t i = 0; i < h->nodes.n; i++)
         stm_bootstrap_unfree(h->boot,
                              stm_paddr_make(0, stm_paddr_offset(h->nodes.v[i])),
                              STM_BOOTSTRAP_UNIT_BLOCKS);
+}
+
+void stm_tree_home_take_loaded(stm_tree_home *h)
+{
+    stm_tree_home_take(h);
+    nodes_unfree(h);
+}
+
+static void nodes_swap(stm_tree_nodes *a, stm_tree_nodes *b)
+{
+    stm_tree_nodes was = *a;
+    *a = *b;
+    *b = was;
+}
+
+void stm_tree_home_keep(stm_tree_home *h)
+{
+    nodes_swap(&h->kept, &h->nodes);
+    h->nodes.n = 0;
+}
+
+void stm_tree_home_back(stm_tree_home *h)
+{
+    nodes_swap(&h->kept, &h->nodes);
+    h->kept.n = 0;
+    nodes_unfree(h);
 }
 
 static stm_status nodes_free(stm_tree_home *h, const stm_tree_nodes *l,
@@ -141,5 +166,6 @@ void stm_tree_home_close(stm_tree_home *h)
 {
     free(h->nodes.v);
     free(h->fresh.v);
-    h->nodes = h->fresh = (stm_tree_nodes){ 0 };
+    free(h->kept.v);
+    h->nodes = h->fresh = h->kept = (stm_tree_nodes){ 0 };
 }

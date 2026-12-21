@@ -184,6 +184,16 @@ static stm_status op_fsync(stm_bdev *base)
 #endif
 }
 
+/* Whole device: a clean page goes, a dirty one stays. */
+static void op_drop_cached(stm_bdev *base)
+{
+#if defined(__linux__)
+    (void)posix_fadvise(((posix_bdev *)base)->fd, 0, 0, POSIX_FADV_DONTNEED);
+#else
+    (void)base;
+#endif
+}
+
 static stm_status op_fdatasync(stm_bdev *base)
 {
     posix_bdev *d = (posix_bdev *)base;
@@ -535,6 +545,7 @@ static const struct stm_bdev_ops g_posix_ops = {
     .discard           = op_discard,
     .resize            = op_resize,
     .current_size      = op_current_size,
+    .drop_cached       = op_drop_cached,
     .submit_read       = op_submit_read,
     .submit_write      = op_submit_write,
     .submit_fsync      = op_submit_fsync,
