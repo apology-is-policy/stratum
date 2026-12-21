@@ -1440,6 +1440,8 @@ bool stm_fs_global_on_rp_for_test(stm_fs *fs)
  * EX write path, need no span. */
 #define stm_dirent_alloc(...) \
     (fs_txn_note_mutation(), stm_dirent_alloc(__VA_ARGS__))
+#define stm_dirent_alloc_replacing(...) \
+    (fs_txn_note_mutation(), stm_dirent_alloc_replacing(__VA_ARGS__))
 #define stm_dirent_unlink(...) \
     (fs_txn_note_mutation(), stm_dirent_unlink(__VA_ARGS__))
 #define stm_dirent_unlink_bounded(...) \
@@ -8522,9 +8524,9 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
             nb = fs_claim_ns(fs, dataset_id, FS_DIRENT_ALLOC_PUTS, 0u);
         if (nb == STM_OK) nb = fs_admit_in_span(fs);
         if (nb == STM_OK)
-            nb = stm_dirent_alloc(didx, dataset_id, parent_ino, name,
-                                  name_len, child_ino, child_dgen,
-                                  child_dtype);
+            nb = stm_dirent_alloc_replacing(didx, dataset_id, parent_ino,
+                                            name, name_len, child_ino,
+                                            child_dgen, child_dtype);
         if (nb != STM_OK) fs_mark_wedged_locked(fs);
         stm_inode_unpin(iidx, h_parent);
         stm_inode_unpin(iidx, h_child);
@@ -10320,8 +10322,9 @@ static bool fs_rename_restore_dst_locked(stm_inode_index *iidx,
                                          bool dst_freed)
 {
     if (dst_freed) return false;
-    if (stm_dirent_alloc(didx, dataset_id, dst_parent_ino, dst_name,
-                         dst_name_len, dst_ino, dst_gen, dst_type) != STM_OK)
+    if (stm_dirent_alloc_replacing(didx, dataset_id, dst_parent_ino, dst_name,
+                                   dst_name_len, dst_ino, dst_gen,
+                                   dst_type) != STM_OK)
         return false;
     return !dst_live || stm_inode_link(iidx, dataset_id, dst_ino) == STM_OK;
 }
@@ -11050,15 +11053,16 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
                                   &dst_freed_unused);
         if (iu != STM_OK) {
             /* Rollback: re-create dst dirent. Under dst_parent's pin
-             * its chain is as the unlink left it, so alloc finds a slot
-             * (the one it emptied or tombstoned, or an earlier one its
-             * trims emptied). A name that cannot come back leaves dst an
+             * its chain is as the unlink left it, so there is a slot (the
+             * one it emptied or tombstoned, or an earlier one its trims
+             * emptied). A name that cannot come back leaves dst an
              * orphan: wedge, as the rollbacks below do. */
             stm_status nb = fs_name_back_injected_failure(fs);
             if (nb == STM_OK)
-                nb = stm_dirent_alloc(didx, dataset_id, dst_parent_ino,
-                                      dst_name, dst_name_len,
-                                      dst_ino, dst_gen, dst_type);
+                nb = stm_dirent_alloc_replacing(didx, dataset_id,
+                                                dst_parent_ino, dst_name,
+                                                dst_name_len, dst_ino,
+                                                dst_gen, dst_type);
             if (nb != STM_OK) fs_mark_wedged_locked(fs);
             fs_rename_rollback_ends(fs);
             FS_RENAME_UNPIN_ALL();
@@ -11074,9 +11078,15 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
         }
     }
 
-    /* Install dirent at dst pointing at src_ino. */
+    /* Install dirent at dst pointing at src_ino: over dst's own entry, the
+     * slot that had it will do, wherever an older build put it. Refused
+     * there, a rename that had freed dst could not be undone. */
     stm_status as = fs_rename_install_injected_failure(fs);
-    if (as == STM_OK)
+    if (as == STM_OK && dst_exists)
+        as = stm_dirent_alloc_replacing(didx, dataset_id, dst_parent_ino,
+                                        dst_name, dst_name_len,
+                                        src_ino, src_gen, src_type);
+    else if (as == STM_OK)
         as = stm_dirent_alloc(didx, dataset_id, dst_parent_ino,
                               dst_name, dst_name_len,
                               src_ino, src_gen, src_type);

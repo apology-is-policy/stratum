@@ -590,8 +590,9 @@ stm_status stm_dirent_alloc_peek(const stm_dirent_index *idx,
         must_unlock(idx_lock(m));
         return STM_EINVAL;
     }
-    /* stm_dirent_alloc's walk, writing nothing; the name's own live
-     * record counts as a slot it may take, as after a rename's unlink. */
+    /* stm_dirent_alloc's walk, writing nothing. The name's own live record
+     * counts as a slot wherever it is: a rename over it installs with
+     * stm_dirent_alloc_replacing. */
     uint64_t hash_base = di_hash(m, name, name_len);
     bool have_install_slot = false, own_whiteout = false;
     uint32_t n_later = 0;
@@ -622,7 +623,7 @@ stm_status stm_dirent_alloc_peek(const stm_dirent_index *idx,
             }
             continue;
         }
-        if (record_name_eq(&r, name, name_len) && may_take)
+        if (record_name_eq(&r, name, name_len))
             have_install_slot = true;
     }
     must_unlock(idx_lock(m));
@@ -631,11 +632,13 @@ stm_status stm_dirent_alloc_peek(const stm_dirent_index *idx,
     return STM_OK;
 }
 
-stm_status stm_dirent_alloc(stm_dirent_index *idx,
-                                uint64_t dataset_id, uint64_t dir_ino,
-                                const uint8_t *name, uint8_t name_len,
-                                uint64_t child_ino, uint64_t child_gen,
-                                uint8_t child_type) {
+/* `replacing`: the caller has just removed the name's own entry, so the slot
+ * it had, or an earlier one of its chain, is free whatever its probe. */
+static stm_status di_alloc(stm_dirent_index *idx, uint64_t dataset_id,
+                           uint64_t dir_ino, const uint8_t *name,
+                           uint8_t name_len, uint64_t child_ino,
+                           uint64_t child_gen, uint8_t child_type,
+                           bool replacing) {
     if (!idx) return STM_EINVAL;
     stm_status av = alloc_validate_args(dataset_id, dir_ino, name, name_len,
                                           child_ino, child_type);
@@ -686,14 +689,14 @@ stm_status stm_dirent_alloc(stm_dirent_index *idx,
         if (!found) {
             /* EMPTY — chain ends here. Install at first install slot
              * (this EMPTY if none earlier was found). */
-            if (!have_install_slot && di_may_take(idx, probe)) {
+            if (!have_install_slot && (replacing || di_may_take(idx, probe))) {
                 install_probe     = probe;
                 have_install_slot = true;
             }
             break;
         }
         if (record_is_tombstone(&r)) {
-            if (!have_install_slot && di_may_take(idx, probe)) {
+            if (!have_install_slot && (replacing || di_may_take(idx, probe))) {
                 install_probe     = probe;
                 have_install_slot = true;
             }
@@ -771,6 +774,24 @@ stm_status stm_dirent_alloc(stm_dirent_index *idx,
     stm_status ps = di_engine_put(idx, &r);
     must_unlock(idx_lock(idx));
     return ps;
+}
+
+stm_status stm_dirent_alloc(stm_dirent_index *idx,
+                                uint64_t dataset_id, uint64_t dir_ino,
+                                const uint8_t *name, uint8_t name_len,
+                                uint64_t child_ino, uint64_t child_gen,
+                                uint8_t child_type) {
+    return di_alloc(idx, dataset_id, dir_ino, name, name_len, child_ino,
+                    child_gen, child_type, false);
+}
+
+stm_status stm_dirent_alloc_replacing(stm_dirent_index *idx,
+                                      uint64_t dataset_id, uint64_t dir_ino,
+                                      const uint8_t *name, uint8_t name_len,
+                                      uint64_t child_ino, uint64_t child_gen,
+                                      uint8_t child_type) {
+    return di_alloc(idx, dataset_id, dir_ino, name, name_len, child_ino,
+                    child_gen, child_type, true);
 }
 
 stm_status stm_dirent_lookup(const stm_dirent_index *idx,

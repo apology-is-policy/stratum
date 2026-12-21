@@ -10765,21 +10765,32 @@ STM_TEST(sync_multi_a_level_no_quorum_takes_leaves_no_claim) {
     }
 }
 
-/* Writes of a copy of gen's slot on one device. */
-typedef struct { uint64_t gen; int copies; } count_obs_ctx;
+/* Writes of the copies of gen's slot on one device, each with the flushes made
+ * before it since arming. fail_at > 0: the flush after the fail_at-th fails. */
+typedef struct {
+    stm_bdev *d;
+    uint64_t  gen, f0;
+    int       copies, fail_at;
+    uint64_t  round[STM_UB_COPIES];
+} count_obs_ctx;
 static void count_obs(void *ctx_, bool is_write, uint64_t off, size_t len)
 {
     (void)len;
     count_obs_ctx *c = ctx_;
     if (!is_write) return;
-    for (uint32_t li = 0; li < STM_UB_COPIES; li++)
-        if (off == gen_copy_off(c->gen, li)) c->copies++;
+    for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
+        if (off != gen_copy_off(c->gen, li)) continue;
+        uint64_t f = 0;
+        stm_bdev_io_stats(c->d, NULL, NULL, &f);
+        c->round[li] = f - c->f0;
+        if (++c->copies == c->fail_at) stm_bdev_inject_fail_after(c->d, 2);
+    }
 }
 
-/* The one device that holds the content levelled may hold the last copies
- * of an acknowledged one: the level writes the others, not it, and of a
- * holder with copies torn only those. */
-STM_TEST(sync_multi_a_level_leaves_the_holders_alone) {
+/* The one device that holds the content levelled may hold the last copies of
+ * an acknowledged one: the level writes each copy of every device once, and on
+ * a holder never all that held it before a flush. */
+STM_TEST(sync_multi_a_level_never_risks_every_copy_of_a_holder) {
     for (uint32_t torn = 0; torn < STM_UB_COPIES; torn++) {
         stm_bdev *b[3] = {0};
         level_state("lvlhold", b);
@@ -10793,7 +10804,8 @@ STM_TEST(sync_multi_a_level_leaves_the_holders_alone) {
         count_obs_ctx c[3];
         stm_bdev_io_observer o[3];
         for (int i = 0; i < 3; i++) {
-            c[i] = (count_obs_ctx){ 3, 0 };
+            c[i] = (count_obs_ctx){ .d = b[i], .gen = 3 };
+            stm_bdev_io_stats(b[i], NULL, NULL, &c[i].f0);
             o[i] = (stm_bdev_io_observer){ count_obs, &c[i] };
             stm_bdev_set_io_observer_for_test(b[i], &o[i]);
         }
@@ -10804,13 +10816,19 @@ STM_TEST(sync_multi_a_level_leaves_the_holders_alone) {
         optsn(&po, b, 3);
         reopen_pool(&po, &p, &a);
         STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < 3; i++) {
             stm_bdev_set_io_observer_for_test(b[i], NULL);
-        stm_test_info("[%u torn] copies of 3 written: %d %d %d",
-                      (unsigned)torn, c[0].copies, c[1].copies, c[2].copies);
-        STM_ASSERT_EQ(c[0].copies, (int)torn);
-        STM_ASSERT_EQ(c[1].copies, (int)STM_UB_COPIES);
-        STM_ASSERT_EQ(c[2].copies, (int)STM_UB_COPIES);
+            STM_ASSERT_EQ(c[i].copies, (int)STM_UB_COPIES);
+        }
+        uint32_t held_first = 0;
+        for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
+            if (li < torn) STM_ASSERT_EQ(c[0].round[li], 0u);
+            else if (c[0].round[li] == 0) held_first++;
+        }
+        stm_test_info("[%u torn] %u of %u holding copies in the first round",
+                      (unsigned)torn, (unsigned)held_first,
+                      (unsigned)(STM_UB_COPIES - torn));
+        STM_ASSERT(held_first < STM_UB_COPIES - torn);
         for (int i = 0; i < 3; i++)
             for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
                 stm_uberblock u;
@@ -10821,6 +10839,172 @@ STM_TEST(sync_multi_a_level_leaves_the_holders_alone) {
         drop_alloc(&a);
         drop_pool(&p);
         v5_close(3, b);
+    }
+}
+
+/* A device whose flush fails confirms nothing, though it reads every copy
+ * back. Three healthy devices; the flush after the second or the fourth copy
+ * of the level fails on those of `mask`. On one of them, the other two are a
+ * quorum and the claim lands at 2; on two, the open fails STM_EQUORUM and no
+ * device holds a claim. Asked again, it opens. */
+STM_TEST(sync_multi_a_level_counts_only_what_it_flushed) {
+    for (int leg = 0; leg < 4; leg++) {
+        const unsigned mask = (leg & 1) ? 0x6u : 0x2u;
+        const int at = (leg & 2) ? 4 : 2;
+        stm_bdev *b[3] = {0};
+        v5_open("lvlflush", 3, b);
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = v5_sync(3, b, &p, &a);                       /* 1 */
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        count_obs_ctx c[3];
+        stm_bdev_io_observer o[3];
+        for (int i = 0; i < 3; i++) {
+            c[i] = (count_obs_ctx){ .d = b[i], .gen = 1,
+                                    .fail_at = ((mask >> i) & 1u) ? at : 0 };
+            stm_bdev_io_stats(b[i], NULL, NULL, &c[i].f0);
+            o[i] = (stm_bdev_io_observer){ count_obs, &c[i] };
+            stm_bdev_set_io_observer_for_test(b[i], &o[i]);
+        }
+        stm_pool_open_opts po;
+        optsn(&po, b, 3);
+        reopen_pool(&po, &p, &a);
+        stm_status st = stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
+        for (int i = 0; i < 3; i++) {
+            stm_bdev_set_io_observer_for_test(b[i], NULL);
+            STM_ASSERT_EQ(c[i].copies, ((mask >> i) & 1u) ? at : 4);
+            STM_ASSERT_EQ(stm_bdev_inject_fired_count(b[i]),
+                          (mask >> i) & 1u);
+        }
+        const bool two = (leg & 1) != 0;
+        STM_ASSERT_EQ((int)st, two ? (int)STM_EQUORUM : (int)STM_OK);
+        for (int i = 0; i < 3; i++) STM_ASSERT_EQ(holds_gen(b[i], 2), !two);
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        reopen_pool(&po, &p, &a);
+        STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        v5_close(3, b);
+    }
+}
+
+static bool copy_file(const char *from, const char *to)
+{
+    FILE *in = fopen(from, "rb"), *out = fopen(to, "wb");
+    char *buf = malloc(1u << 20);
+    bool ok = in && out && buf;
+    size_t n = 0;
+    while (ok && (n = fread(buf, 1, 1u << 20, in)) > 0)
+        ok = fwrite(buf, 1, n, out) == n;
+    if (in) ok = !ferror(in) && ok;
+    if (in) fclose(in);
+    if (out) ok = fclose(out) == 0 && ok;
+    free(buf);
+    return ok;
+}
+
+/* The disks as a power loss leaves them at the first write of gen's copies on
+ * d: each device flushed since the arming as it is, each other as its
+ * platter file. */
+typedef struct {
+    stm_bdev *const *b;
+    size_t    nd;
+    uint64_t  gen, f0[5];
+    char      platter[5][300], image[5][300];
+    bool      taken, ok;
+    unsigned  flushed;
+} power_obs_ctx;
+static void power_obs(void *ctx_, bool is_write, uint64_t off, size_t len)
+{
+    (void)len;
+    power_obs_ctx *c = ctx_;
+    if (!is_write || c->taken) return;
+    for (uint32_t li = 0; li < STM_UB_COPIES; li++)
+        if (off == gen_copy_off(c->gen, li)) c->taken = true;
+    if (!c->taken) return;
+    c->ok = true;
+    for (size_t i = 0; i < c->nd; i++) {
+        uint64_t f = 0;
+        stm_bdev_io_stats(c->b[i], NULL, NULL, &f);
+        bool fl = f > c->f0[i];
+        if (fl) c->flushed |= 1u << i;
+        c->ok = copy_file(fl ? g_v5_paths[i] : c->platter[i], c->image[i]) &&
+                c->ok;
+    }
+}
+
+/* An open claims one past a gen a quorum of the disks has, not of their
+ * caches. A commit's reservation at 2 reaches every device and the process is
+ * killed before the barrier that flushes it: the gen reads back on all and is
+ * on no medium. The next open takes it; the power fails once its claim at 3 is
+ * durable on device 0 and before device 1 takes it. With the reservation then
+ * on device 0 alone, that device is two gens past every other and every open
+ * refuses, no disk having failed (quorum_power_buggy.cfg). */
+STM_TEST(sync_multi_a_claim_waits_for_a_quorum_flushed) {
+    static const size_t sizes[] = { 2, 3, 5 };
+    for (size_t k = 0; k < sizeof sizes / sizeof sizes[0]; k++) {
+        const size_t nd = sizes[k];
+        stm_bdev *b[5] = {0};
+        v5_open("lvlpower", nd, b);
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = v5_sync(nd, b, &p, &a);                      /* 1 */
+        static power_obs_ctx c;
+        memset(&c, 0, sizeof c);
+        c.b = b;
+        c.nd = nd;
+        c.gen = 3;
+        for (size_t i = 0; i < nd; i++) {
+            snprintf(c.platter[i], sizeof c.platter[i], "%.255s.platter",
+                     g_v5_paths[i]);
+            snprintf(c.image[i], sizeof c.image[i], "%.255s.image", g_v5_paths[i]);
+            STM_ASSERT(copy_file(g_v5_paths[i], c.platter[i]));
+        }
+        uint64_t dp = 0;
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+        STM_ASSERT(commit_failing_on(s, b, nd, 3, 0x1fu) != STM_OK);
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        for (size_t i = 0; i < nd; i++) {
+            STM_ASSERT(holds_gen(b[i], 2) && !holds_gen(b[i], 3));
+            stm_bdev_io_stats(b[i], NULL, NULL, &c.f0[i]);
+        }
+        stm_bdev_io_observer o = { power_obs, &c };
+        stm_bdev_set_io_observer_for_test(b[1], &o);
+        stm_pool_open_opts po;
+        optsn(&po, b, nd);
+        reopen_pool(&po, &p, &a);
+        STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+        stm_bdev_set_io_observer_for_test(b[1], NULL);
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        STM_ASSERT(c.taken && c.ok && (c.flushed & 1u));
+        for (size_t i = 0; i < nd; i++) {
+            stm_bdev_close(b[i]);
+            STM_ASSERT(copy_file(c.image[i], g_v5_paths[i]));
+            unlink(c.image[i]);
+            unlink(c.platter[i]);
+            stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+            STM_ASSERT_OK(stm_bdev_open(g_v5_paths[i], &bo, &b[i]));
+        }
+        STM_ASSERT(holds_gen(b[0], 3) && !holds_gen(b[1], 3));
+        optsn(&po, b, nd);
+        reopen_pool(&po, &p, &a);
+        stm_status st = stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
+        stm_test_info("[%zu devices] flushed before the claim 0x%x, the open "
+                      "after the power loss %d", nd, c.flushed, (int)st);
+        STM_ASSERT_OK(st);
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        v5_close(nd, b);
     }
 }
 
@@ -10900,6 +11084,82 @@ STM_TEST(sync_multi_two_devices_and_one_damaged_slot_open) {
         STM_ASSERT_EQ(holds_gen(b[1], 3), ro == 0);
         STM_ASSERT_EQ(holds_gen(b[0], 4), ro == 0);
         v5_close(2, b);
+    }
+}
+
+/* A pool of two tolerates no slot unread, and vote 213's rule is not asked of
+ * it: within one roster no open there leaves an older claim above a freed
+ * tree. Over two it can. A remove of device 2 is cut, its final at 3 (roster
+ * of devices 0 and 1) on device 0 alone; the three then acknowledge a claim at
+ * 3 on devices 1 and 2, which frees the final's tree, and the next reservation
+ * at 4 reaches device 1 alone. Devices 0 and 1 handed in without 2, device 1's
+ * slot of 3 unreadable: the final has one holder and one hidden slot of a
+ * quorum of two, and the pick takes it. The open must refuse, writing nothing:
+ * the scan of its handles answers the roster of three (hide4 false), and where
+ * device 0's slot of 4 does not read either, no roster of three answers and
+ * its refusal, which could be over a commit, refuses the scan (sync_poisons;
+ * roster_two_nopoison_buggy.cfg). Control: the remove acknowledged, the same
+ * two open. */
+STM_TEST(sync_multi_two_devices_never_open_a_final_another_roster_freed) {
+    for (int leg = 0; leg < 3; leg++) {
+        const bool control = leg == 2, hide4 = leg == 1;
+        stm_bdev *b[3] = {0};
+        v5_open("tworoster", 3, b);
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = v5_sync(3, b, &p, &a);                       /* 1 */
+        STM_ASSERT_OK(stm_sync_remove_device(s, 2, 1));
+        stm_status rm = control ? stm_sync_commit(s)               /* 2, 3 */
+                                : commit_failing_on(s, b, 3, 3, 0x6u);
+        STM_ASSERT_EQ(rm == STM_OK, control);
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        STM_ASSERT(holds_gen(b[0], 3) && holds_gen(b[1], 3) == control);
+        stm_pool_open_opts o;
+        if (!control) {
+            gens_obs_ctx c = { 3, 3, b[0] };
+            stm_bdev_io_observer ob = { gens_obs, &c };
+            stm_bdev_set_io_observer_for_test(b[0], &ob);
+            optsn(&o, b, 3);
+            reopen_pool(&o, &p, &a);
+            STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+            stm_bdev_set_io_observer_for_test(b[0], NULL);
+            uint64_t dp = 0;
+            STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+            STM_ASSERT(commit_failing_on(s, b, 3, 4, 0x5u) != STM_OK);
+            drop_sync(&s);
+            drop_alloc(&a);
+            drop_pool(&p);
+            STM_ASSERT(holds_gen(b[1], 3) && holds_gen(b[2], 3));
+            STM_ASSERT(q4_root(b[0], 3) != q4_root(b[1], 3));
+            STM_ASSERT(!holds_gen(b[0], 4) && holds_gen(b[1], 4) &&
+                       !holds_gen(b[2], 4));
+            fault_gen_copies(b[1], 3);
+        }
+        /* Copy 0 blank, the others unreadable: device 0's scan settles at 3
+         * and its slot of 4 is hidden (as T3_ZERO1). */
+        for (uint32_t li = 1; li < STM_UB_COPIES && hide4; li++)
+            stm_bdev_inject_read_range(b[0], gen_copy_off(4, li),
+                                       gen_copy_off(4, li) + STM_UB_SIZE, -1,
+                                       STM_EIO);
+        optsn(&o, b, 3);
+        o.devices[2].state = STM_DEV_STATE_REMOVED;
+        o.devices[2].bdev = NULL;
+        reopen_pool(&o, &p, &a);
+        uint64_t w0 = v5_writes(3, b);
+        stm_status st = stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
+        stm_test_info("[leg %d] the two of three open %d", leg, (int)st);
+        if (control) {
+            STM_ASSERT_OK(st);
+        } else {
+            STM_ASSERT_ERR(st, STM_EIO);
+            STM_ASSERT_EQ(v5_writes(3, b) - w0, 0u);
+        }
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        v5_close(3, b);
     }
 }
 

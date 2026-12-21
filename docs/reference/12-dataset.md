@@ -211,8 +211,7 @@ P2-1 parallel — load-bearing for `quorum.tla::ContentQuorumAtGen`).
 yields its little-endian keys in byte order, 256 before 1; iteration
 promises id order, `dataset_ids_come_in_order_after_a_load`), validates structural
 invariants (`ds_validate_shadow`: root has parent=0 + origin=0; no
-orphan parents; no cycles; sibling-name uniqueness; clone origin
-≠ own id), then atomically swaps into the live index. A failed
+orphan parents; no cycles; sibling-name uniqueness), then atomically swaps into the live index. A failed
 load leaves the index unchanged.
 
 `set_next_id` is used at mount to seed from `ub_next_dataset_id`;

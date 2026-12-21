@@ -99,13 +99,16 @@ typedef struct stm_ebr_thread stm_ebr_thread;
  * reviewer assert termination without unbounded scan. */
 #define STM_DIRENT_PROBE_MAX 64u
 
-/* The last probe a create gives. A listing's cursor names the probe after
- * the last entry listed, plus 2 at the fs layer for "." and "..", and
- * UINT64_MAX says it is done: entries past this probe could not be told
- * apart by one, and whoever chose their names could keep them out of every
- * listing. A chain that reaches it has no slot further on (STM_ENOSPC, for
- * about 1 name in 2^62). An entry an older build put there is still found,
- * unlinked and refused as a duplicate. */
+/* The last probe a create gives a name new to its directory. A listing's
+ * cursor names the probe after the last entry listed, plus 2 at the fs layer
+ * for "." and "..", and UINT64_MAX says it is done: entries past this probe
+ * could not be told apart by one, and whoever chose their names could keep
+ * them out of every listing. A chain that reaches it has no slot further on
+ * (STM_ENOSPC, for about 1 name in 2^62). A name an older build put there is
+ * still found, unlinked, refused as a duplicate and replaced, and keeps the
+ * slot it has: a rename over it and a rollback that puts it back
+ * (stm_dirent_alloc_replacing), and a create over its whiteout, may take that
+ * slot. Two of them can still hide one another from a listing. */
 #define STM_DIRENT_PROBE_LAST (UINT64_MAX - 3u)
 
 /* Tombstone flag — set in the value's `flags` byte to mark a dirent
@@ -245,10 +248,11 @@ stm_status stm_dirent_index_attach_dataset_index(stm_dirent_index *idx,
  *     an install slot, or none up to STM_DIRENT_PROBE_LAST) → STM_ENOSPC.
  */
 /*
- * The puts stm_dirent_alloc of `name` in dir_ino would write now -- its
- * record and a tombstone on each later whiteout of the name -- were the
- * name's own live record (if any) removed first, as a rename does.
- * STM_ENOSPC: no slot in the probe chain. Writes nothing.
+ * The puts installing `name` in dir_ino would write now: stm_dirent_alloc's,
+ * its record and a tombstone on each later whiteout of the name, or, where
+ * the name has a live record, stm_dirent_alloc_replacing's with that record
+ * removed first, as a rename does. STM_ENOSPC: no slot in the probe chain,
+ * which a name with a live record never answers. Writes nothing.
  */
 STM_MUST_USE
 stm_status stm_dirent_alloc_peek(const stm_dirent_index *idx,
@@ -262,6 +266,20 @@ stm_status stm_dirent_alloc(stm_dirent_index *idx,
                                 const uint8_t *name, uint8_t name_len,
                                 uint64_t child_ino, uint64_t child_gen,
                                 uint8_t child_type);
+
+/*
+ * stm_dirent_alloc for a name whose own live entry the caller has just removed
+ * (stm_dirent_unlink) under pins it still holds: a rename over it, or a
+ * rollback that puts it back. Any slot of the chain may be taken, past
+ * STM_DIRENT_PROBE_LAST too, so it never answers STM_ENOSPC there, and the
+ * entry lands no further along the chain than the one removed.
+ */
+STM_MUST_USE
+stm_status stm_dirent_alloc_replacing(stm_dirent_index *idx,
+                                      uint64_t dataset_id, uint64_t dir_ino,
+                                      const uint8_t *name, uint8_t name_len,
+                                      uint64_t child_ino, uint64_t child_gen,
+                                      uint8_t child_type);
 
 /*
  * Lookup `name` in directory `dir_ino`. Models `dirent.tla::LookupWalk`.
