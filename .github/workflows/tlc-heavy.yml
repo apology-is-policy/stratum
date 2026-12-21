@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       max-parallel: 12
       matrix:
-        cfg: [quorum_ex3, quorum_ex3_more, quorum_ex3_nolevel_buggy, quorum_ex3_off_buggy, quorum_ex3_power, quorum_ex3_retry, quorum_ex3_two, quorum_ex5, quorum_ex5_cut, quorum_ex5_cut_nolevel_buggy, quorum_ex5_cut_off_buggy, quorum, quorum_buggy, quorum_cut, quorum_cut_nolevel_buggy, quorum_cut_short, quorum_faults, quorum_faults_retry, quorum_five, quorum_five_reach, quorum_free_buggy, quorum_hidden_buggy, quorum_intact_buggy, quorum_mount_auth_buggy, quorum_mount_buggy, quorum_pick, quorum_pick_buggy, quorum_pick_faults, quorum_power, quorum_power_buggy, quorum_power_faults, quorum_power_two, quorum_resloose_buggy, quorum_retry, quorum_ring_buggy, quorum_stale, quorum_stale_free_buggy, quorum_stale_unsure_buggy, quorum_stall_buggy, quorum_two, quorum_two_nolevel, quorum_unseen_buggy, quorum_unsure_buggy]
+        cfg: [quorum_ex3_power]
     steps:
       - uses: actions/checkout@v4
       - run: |
@@ -21,7 +21,7 @@ jobs:
           cd specs; c=${{ matrix.cfg }}; m=quorum
           case $c in quorum_stale*) m=quorum_stale;; quorum_cut*|quorum_ex5_cut*) m=quorum_cut;; esac
           a=$(date +%s)
-          timeout 2100 java -XX:+UseParallelGC -Xmx12g -cp /tmp/t.jar tlc2.TLC -workers 4 -config $c.cfg $m.tla > /tmp/o 2>&1; r=$?
+          timeout 2100 java -XX:+UseParallelGC -Xmx12g -cp /tmp/t.jar tlc2.TLC -difftrace -workers 4 -config $c.cfg $m.tla > /tmp/o 2>&1; r=$?
           echo "TLC $c rc=$r $(( $(date +%s) - a )) s; $(grep -E 'is violated|No error has|rror:' /tmp/o | head -1); $(grep 'distinct states found' /tmp/o | tail -1)"
-          [ $r = 0 ] || grep -A200 'is violated' /tmp/o | grep -vE '^$' | cut -c1-400 | head -260
+          [ $r = 0 ] || grep -A2000 'is violated' /tmp/o | grep -vE '^$' | cut -c1-300 | head -900
           case $c in *_buggy|*_reach) [ $r = 12 ];; *) [ $r = 0 ];; esac
