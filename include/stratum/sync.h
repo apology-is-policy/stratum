@@ -279,9 +279,9 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  * the wrong kind (tampering indicator). Returns STM_ERANGE if the
  * durable gen is UINT64_MAX or UINT64_MAX-1 (cannot MountGenBump).
  *
- * On ANY failure, `*a` may be in a partially-loaded state (if the
- * failure was in stm_alloc_load_tree_at); callers should discard
- * the handle via stm_alloc_close and not reuse it.
+ * On ANY failure, `*a` may hold the tree this open read (a load that fails
+ * changes nothing, one that did not is not taken back); callers should
+ * discard the handle via stm_alloc_close and not reuse it.
  */
 /*
  * TLY-A3-keyslot: optional corvus key-agent config for the mount-time
