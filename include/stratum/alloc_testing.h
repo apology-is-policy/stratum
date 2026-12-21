@@ -27,6 +27,14 @@ stm_status stm_alloc_reserve_first_fit_for_test(stm_alloc *a, uint64_t nblocks,
                                                 uint64_t *out_paddr);
 
 /*
+ * What stm_alloc_stats_get reports of the data area, counted from the
+ * tree itself; the bootstrap's fields and the two room figures are 0.
+ */
+STM_MUST_USE
+stm_status stm_alloc_stats_scan_for_test(const stm_alloc *a,
+                                         stm_alloc_stats *out);
+
+/*
  * Make the n-th stm_alloc_free from now on (1-based; 0 for none) answer
  * `fail`, changing nothing. One-shot.
  */

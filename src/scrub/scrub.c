@@ -51,6 +51,13 @@
 struct stm_scrub {
     pthread_mutex_t lock;
 
+    /* The status as of the last release of `lock`, copied out by
+     * scrub_unlock, the only release: a step holds `lock` across its reads
+     * and repairs, and stm_scrub_status_get waits for none of them.
+     * pub_lock is a leaf held for the copy alone. */
+    pthread_mutex_t  pub_lock;
+    stm_scrub_status pub;
+
     stm_sync       *sync;        /* borrowed; caller-owned lifecycle */
     stm_pool       *pool;        /* cached at create — sync->pool is
                                     immutable after sync_create/open */
@@ -125,11 +132,33 @@ static void scrub_reset_counters_locked(stm_scrub *sc)
     sc->ranges_processed    = 0;
 }
 
+static void scrub_publish_locked(stm_scrub *sc)
+{
+    const stm_scrub_status st = {
+        .state               = sc->state,
+        .cursor_device_id    = sc->cursor_device_id,
+        .cursor_start_block  = sc->cursor_start_block,
+        .blocks_verified     = sc->blocks_verified,
+        .blocks_failed       = sc->blocks_failed,
+        .blocks_repaired     = sc->blocks_repaired,
+        .blocks_unrepairable = sc->blocks_unrepairable,
+        .ranges_processed    = sc->ranges_processed,
+    };
+    pthread_mutex_lock(&sc->pub_lock);
+    sc->pub = st;
+    pthread_mutex_unlock(&sc->pub_lock);
+}
+
+static void scrub_unlock(stm_scrub *sc)
+{
+    scrub_publish_locked(sc);
+    pthread_mutex_unlock(&sc->lock);
+}
+
 /* P5-durable-cursors: pack the live scrub state into the on-disk
  * 64-byte form and push it into sync's durable buffer. Caller must
  * hold sc->lock; the push takes sync.lock briefly (lock order:
- * sc.lock OUTER → sync.lock INNER, symmetric with stm_scrub_step's
- * use of stm_sync_alloc). */
+ * sc.lock OUTER → sync.lock INNER). */
 static void scrub_push_durable_locked(stm_scrub *sc)
 {
     stm_ub_scrub_state st = {
@@ -161,6 +190,11 @@ stm_status stm_scrub_create(stm_sync *sync, stm_scrub **out_scrub)
     stm_scrub *sc = calloc(1, sizeof(*sc));
     if (!sc) return STM_ENOMEM;
     if (pthread_mutex_init(&sc->lock, NULL) != 0) {
+        free(sc);
+        return STM_ENOMEM;
+    }
+    if (pthread_mutex_init(&sc->pub_lock, NULL) != 0) {
+        pthread_mutex_destroy(&sc->lock);
         free(sc);
         return STM_ENOMEM;
     }
@@ -216,6 +250,7 @@ stm_status stm_scrub_create(stm_sync *sync, stm_scrub **out_scrub)
         sc->ranges_processed    = 0;
     }
 
+    scrub_publish_locked(sc);
     *out_scrub = sc;
     return STM_OK;
 }
@@ -223,6 +258,7 @@ stm_status stm_scrub_create(stm_sync *sync, stm_scrub **out_scrub)
 void stm_scrub_close(stm_scrub *sc)
 {
     if (!sc) return;
+    pthread_mutex_destroy(&sc->pub_lock);
     pthread_mutex_destroy(&sc->lock);
     free(sc);
 }
@@ -234,7 +270,7 @@ stm_status stm_scrub_start(stm_scrub *sc)
 
     if (sc->state != STM_SCRUB_STATE_IDLE &&
         sc->state != STM_SCRUB_STATE_COMPLETED) {
-        pthread_mutex_unlock(&sc->lock);
+        scrub_unlock(sc);
         return STM_EINVAL;
     }
 
@@ -242,7 +278,7 @@ stm_status stm_scrub_start(stm_scrub *sc)
     sc->state = STM_SCRUB_STATE_RUNNING;
     scrub_push_durable_locked(sc);
 
-    pthread_mutex_unlock(&sc->lock);
+    scrub_unlock(sc);
     return STM_OK;
 }
 
@@ -252,13 +288,13 @@ stm_status stm_scrub_pause(stm_scrub *sc)
     pthread_mutex_lock(&sc->lock);
 
     if (sc->state != STM_SCRUB_STATE_RUNNING) {
-        pthread_mutex_unlock(&sc->lock);
+        scrub_unlock(sc);
         return STM_EINVAL;
     }
     sc->state = STM_SCRUB_STATE_PAUSED;
     scrub_push_durable_locked(sc);
 
-    pthread_mutex_unlock(&sc->lock);
+    scrub_unlock(sc);
     return STM_OK;
 }
 
@@ -268,7 +304,7 @@ stm_status stm_scrub_resume(stm_scrub *sc)
     pthread_mutex_lock(&sc->lock);
 
     if (sc->state != STM_SCRUB_STATE_PAUSED) {
-        pthread_mutex_unlock(&sc->lock);
+        scrub_unlock(sc);
         return STM_EINVAL;
     }
     /* Spec's PauseResumeIdempotent: cursor + counters must survive a
@@ -276,7 +312,7 @@ stm_status stm_scrub_resume(stm_scrub *sc)
     sc->state = STM_SCRUB_STATE_RUNNING;
     scrub_push_durable_locked(sc);
 
-    pthread_mutex_unlock(&sc->lock);
+    scrub_unlock(sc);
     return STM_OK;
 }
 
@@ -286,14 +322,14 @@ stm_status stm_scrub_reset(stm_scrub *sc)
     pthread_mutex_lock(&sc->lock);
 
     if (sc->state != STM_SCRUB_STATE_COMPLETED) {
-        pthread_mutex_unlock(&sc->lock);
+        scrub_unlock(sc);
         return STM_EINVAL;
     }
     scrub_reset_counters_locked(sc);
     sc->state = STM_SCRUB_STATE_IDLE;
     scrub_push_durable_locked(sc);
 
-    pthread_mutex_unlock(&sc->lock);
+    scrub_unlock(sc);
     return STM_OK;
 }
 
@@ -301,18 +337,9 @@ stm_status stm_scrub_status_get(const stm_scrub *sc, stm_scrub_status *out)
 {
     if (!sc || !out) return STM_EINVAL;
     stm_scrub *ms = (stm_scrub *)sc;
-    pthread_mutex_lock(&ms->lock);
-
-    out->state               = sc->state;
-    out->cursor_device_id    = sc->cursor_device_id;
-    out->cursor_start_block  = sc->cursor_start_block;
-    out->blocks_verified     = sc->blocks_verified;
-    out->blocks_failed       = sc->blocks_failed;
-    out->blocks_repaired     = sc->blocks_repaired;
-    out->blocks_unrepairable = sc->blocks_unrepairable;
-    out->ranges_processed    = sc->ranges_processed;
-
-    pthread_mutex_unlock(&ms->lock);
+    pthread_mutex_lock(&ms->pub_lock);
+    *out = ms->pub;
+    pthread_mutex_unlock(&ms->pub_lock);
     return STM_OK;
 }
 
@@ -380,14 +407,14 @@ stm_status stm_scrub_set_verify_cb(stm_scrub          *sc,
         bool alpha_committed = (sc->blocks_failed > 0);
         bool ok = installing_cb && !already_have_cb && !alpha_committed;
         if (!ok) {
-            pthread_mutex_unlock(&sc->lock);
+            scrub_unlock(sc);
             return STM_EINVAL;
         }
     }
 
     sc->verify_cb  = cb;
     sc->verify_ctx = ctx;
-    pthread_mutex_unlock(&sc->lock);
+    scrub_unlock(sc);
     return STM_OK;
 }
 
@@ -470,7 +497,7 @@ stm_status stm_scrub_step(stm_scrub *sc)
 
     /* Quiescent states: Start / Resume must precede step work. */
     if (sc->state != STM_SCRUB_STATE_RUNNING) {
-        pthread_mutex_unlock(&sc->lock);
+        scrub_unlock(sc);
         return STM_OK;
     }
 
@@ -484,7 +511,7 @@ stm_status stm_scrub_step(stm_scrub *sc)
      * before stepping. */
     if (sc->verify_cb == NULL &&
         (sc->blocks_repaired > 0 || sc->blocks_unrepairable > 0)) {
-        pthread_mutex_unlock(&sc->lock);
+        scrub_unlock(sc);
         return STM_EINVAL;
     }
 
@@ -496,8 +523,8 @@ stm_status stm_scrub_step(stm_scrub *sc)
      *                 contract). Excludes concurrent add/remove/
      *                 finish_evacuation so our device pointer + bdev
      *                 can't be freed underneath the bdev_read calls.
-     *   sync->lock — briefly, inside stm_sync_alloc, while pool.rdlock
-     *                 is held. Ordering matches POOL OUTER SYNC INNER.
+     *   sync->lock — inside a verify cb and the durable-state push.
+     *                 Ordering matches POOL OUTER SYNC INNER.
      *   alloc.lock — internally, LEAF.
      *
      * Holding pool.rdlock across multi-block bdev reads is the same
@@ -526,7 +553,7 @@ stm_status stm_scrub_step(stm_scrub *sc)
             atomic_store_explicit(&sc->pending_completion_signal,
                                      true, memory_order_relaxed);
             scrub_push_durable_locked(sc);
-            pthread_mutex_unlock(&sc->lock);
+            scrub_unlock(sc);
             return STM_OK;
         }
 
@@ -593,7 +620,7 @@ stm_status stm_scrub_step(stm_scrub *sc)
         sc->cursor_start_block = start_block + length;
         stm_pool_unlock_shared(sc->pool);
         scrub_push_durable_locked(sc);
-        pthread_mutex_unlock(&sc->lock);
+        scrub_unlock(sc);
         return STM_OK;
     }
 }

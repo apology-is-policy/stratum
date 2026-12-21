@@ -140,6 +140,9 @@ fs->global                  (stm_rwlock; EX compound, SH per-inode +
                              dataset_idx slow path or any other lock)
    -> alloc->lock           (src/alloc/alloc.c:77)
    -> alloc's btree rwlock
+   -> sync->info_lock, alloc->pub_lock, scrub->pub_lock
+                            (leaves over the copies the stats read; no I/O
+                             and no other lock under them; section 29.6)
 ```
 
 Plus the per-dataset `extent_index->lock` (`src/extent/extent_index.c`) and
@@ -212,6 +215,24 @@ the one-in-flight `bdev d->lock` (invariant B-2). Deadlock-avoidance rules:
 | Compound ops (commit, snapshot, unmount, rollback) | `fs->global` **EX** | fully serialized |
 | Single-inode mutators (chmod/chown/utimens/unlink/rename/reflink/truncate/write) | `fs->global` **SH** + per-inode pin(s) | parallel on disjoint inodes; serialized per inode |
 | Pure reads (stat/read-INLINE/lookup/readlink/readdir/getxattr/...) | **none** (LF-3 wait-free): atomic wedge gate + EBR pin | fully wait-free |
+
+**What statfs and the ctl stats read waits for no commit.** `sync->lock` is
+held across a whole commit, its fsyncs included, and `alloc->lock` and the
+index locks across the writes of their trees, so `stm_fs_stats_get`,
+`stm_fs_alloc_stats_get`, `stm_fs_alloc_attached` and
+`stm_fs_dataset_count` take none of them: a device that is slow, or that
+stops answering, holds up the commit and not the report of it. The sync
+copies its info under `info_lock` where it changes (create, open, a
+commit's publish), the allocator its counters under `pub_lock` at every
+release of `alloc->lock`; the attach table's slots, the dataset count and
+the snapshot lists' flag are atomics. A commit's changes show as each
+module releases them: the space figures move when the allocator's own part
+returns, its sweep done, and the sync's gen and roots at the publish, once
+the uberblocks are written. A scrub's status is copied out the same way, since a step holds
+the scrub's lock across its reads (`scrub_status_waits_for_no_read_of_a_step`).
+`fs_stats_wait_for_no_io_of_a_commit` (`test_fs_windows.c`)
+stops a commit before each of its reads and writes until a second thread
+has every answer.
 
 A single-inode write holds `fs->global` SH; a commit takes EX, which drains
 SH holders first — writes and commit are mutually exclusive, no quiesce

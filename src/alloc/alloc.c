@@ -63,6 +63,7 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -86,8 +87,22 @@ struct alloc_barrier {
     alloc_barrier *next;
 };
 
+/* What stm_alloc_stats_get reports of the data area. */
+typedef struct {
+    uint64_t allocated_blocks, pending_blocks;
+    uint64_t allocated_ranges, pending_ranges;
+    uint64_t dirty_reserved, avail_blocks;
+} alloc_pub;
+
 struct stm_alloc {
     pthread_mutex_t lock;
+
+    /* A copy of what the stats report as of the last release of `lock`, so
+     * that reading them waits for no commit, which holds `lock` while it
+     * writes the tree. Written under both locks by alloc_unlock, the only
+     * release; pub_lock is a leaf held for the copy alone. */
+    pthread_mutex_t pub_lock;
+    alloc_pub       pub;
 
     stm_bdev       *bdev;           /* device underlying boot + tree I/O */
     stm_bootstrap  *boot;           /* internal node storage             */
@@ -120,8 +135,10 @@ struct stm_alloc {
     uint64_t        serial;         /* unique per allocator in the process */
     /* O(1) mirror of the sum of refcount>=1 range lengths, so the free-block
      * count (total - allocated - pending) is a counter read, not a B-tree
-     * scan. Maintained at reserve (+), unref-to-0 (-), recovery-rebuild, init. */
+     * scan. Maintained at reserve (+), unref-to-0 (-), recovery-rebuild, init.
+     * allocated_ranges counts those ranges at the same places. */
     uint64_t        allocated_blocks;
+    uint64_t        allocated_ranges;
 
     /* The dirty reservation (stm_alloc_dirty_reserve): blocks the dirty
      * buffer's drains will spend, held out of every other allocation once
@@ -208,6 +225,32 @@ struct stm_alloc {
 #endif
 };
 
+static uint64_t alloc_avail_locked(const stm_alloc *a);
+
+static void alloc_publish_locked(stm_alloc *a)
+{
+    const alloc_pub p = {
+        .allocated_blocks = a->allocated_blocks,
+        .pending_blocks   = a->pending_blocks,
+        .allocated_ranges = a->allocated_ranges,
+        .pending_ranges   = a->pending_count,
+        .dirty_reserved   = a->dirty_reserved,
+        .avail_blocks     = alloc_avail_locked(a),
+    };
+    if (memcmp(&p, &a->pub, sizeof p) == 0) return;
+    pthread_mutex_lock(&a->pub_lock);
+    a->pub = p;
+    pthread_mutex_unlock(&a->pub_lock);
+}
+
+/* Every release of a->lock: a change made under it cannot leave the stats
+ * behind. */
+static void alloc_unlock(stm_alloc *a)
+{
+    alloc_publish_locked(a);
+    pthread_mutex_unlock(&a->lock);
+}
+
 /* ========================================================================= */
 /* Key / value codec.                                                         */
 /* ========================================================================= */
@@ -247,6 +290,89 @@ static inline void decode_val(const uint8_t in[8],
     *out_length   = stm_load_le32(l);
     *out_refcount = stm_load_le32(r);
 }
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+/* ========================================================================= */
+/* The counters' oracle: the tree they count.                                 */
+/* ========================================================================= */
+
+typedef struct {
+    uint64_t allocated_blocks;
+    uint64_t pending_blocks;
+    uint64_t n_allocated;
+    uint64_t n_pending;
+    bool     saw_bad_entry;
+} stats_ctx;
+
+static int stats_scan_cb(const void *key, size_t key_len,
+                          const void *value, size_t value_len, void *ctx_)
+{
+    stats_ctx *ctx = ctx_;
+    (void)key;
+    if (key_len != 8 || value_len != 8) {
+        ctx->saw_bad_entry = true;
+        return 1;
+    }
+    uint32_t length = 0, refcount = 0;
+    decode_val(value, &length, &refcount);
+    if (refcount > 0) {
+        ctx->allocated_blocks += length;
+        ctx->n_allocated++;
+    } else {
+        ctx->pending_blocks += length;
+        ctx->n_pending++;
+    }
+    return 0;
+}
+
+static void alloc_check_counters_locked(stm_alloc *a, const char *at)
+{
+    stats_ctx sc = { 0 };
+    if (stm_btree_mt_scan(a->tree, NULL, 0, NULL, 0, stats_scan_cb, &sc)
+            != STM_OK || sc.saw_bad_entry)
+        return;
+    if (sc.allocated_blocks == a->allocated_blocks &&
+        sc.pending_blocks == a->pending_blocks &&
+        sc.n_allocated == a->allocated_ranges &&
+        sc.n_pending == a->pending_count)
+        return;
+    fprintf(stderr, "allocator counters drifted at a %s: allocated %llu in "
+            "%llu ranges, tree %llu in %llu; pending %llu in %llu, tree %llu "
+            "in %llu\n", at,
+            (unsigned long long)a->allocated_blocks,
+            (unsigned long long)a->allocated_ranges,
+            (unsigned long long)sc.allocated_blocks,
+            (unsigned long long)sc.n_allocated,
+            (unsigned long long)a->pending_blocks,
+            (unsigned long long)a->pending_count,
+            (unsigned long long)sc.pending_blocks,
+            (unsigned long long)sc.n_pending);
+    abort();
+}
+
+stm_status stm_alloc_stats_scan_for_test(const stm_alloc *a,
+                                         stm_alloc_stats *out)
+{
+    if (!a || !out) return STM_EINVAL;
+    memset(out, 0, sizeof *out);
+    stm_alloc *ma = (stm_alloc *)a;
+    stats_ctx sc = { 0 };
+    pthread_mutex_lock(&ma->lock);
+    stm_status s = stm_btree_mt_scan(ma->tree, NULL, 0, NULL, 0,
+                                     stats_scan_cb, &sc);
+    alloc_unlock(ma);
+    if (s != STM_OK) return s;
+    if (sc.saw_bad_entry) return STM_ECORRUPT;
+    out->data_total_blocks     = a->data_total_blocks;
+    out->data_allocated_blocks = sc.allocated_blocks;
+    out->data_pending_blocks   = sc.pending_blocks;
+    out->data_free_blocks      = a->data_total_blocks - sc.allocated_blocks -
+                                 sc.pending_blocks;
+    out->n_allocated_ranges    = sc.n_allocated;
+    out->n_pending_ranges      = sc.n_pending;
+    return STM_OK;
+}
+#endif
 
 /* The bootstrap's 256-byte user_data slot is currently unused. Chunk 5d
  * stored an allocator-tree root there; R7d's P0-1 fix retired that
@@ -583,6 +709,11 @@ static stm_alloc *alloc_new(stm_bdev *d,
         free(a);
         return NULL;
     }
+    if (pthread_mutex_init(&a->pub_lock, NULL) != 0) {
+        pthread_mutex_destroy(&a->lock);
+        free(a);
+        return NULL;
+    }
 
     /* Chunk 4b MVP uses stm_btree_mt's default opts. Production sizing
      * (ARCH §6.3.1 targets ~5000 entries per 128 KiB node) will be set
@@ -591,6 +722,7 @@ static stm_alloc *alloc_new(stm_bdev *d,
     stm_btree_opts opts = stm_btree_opts_default();
     stm_btree_mt *tree = NULL;
     if (stm_btree_mt_new(&opts, &tree) != STM_OK) {
+        pthread_mutex_destroy(&a->pub_lock);
         pthread_mutex_destroy(&a->lock);
         free(a);
         return NULL;
@@ -599,6 +731,7 @@ static stm_alloc *alloc_new(stm_bdev *d,
     stm_btree_mt *pins = NULL;
     if (stm_btree_mt_new(&opts, &pins) != STM_OK) {
         stm_btree_mt_free(tree);
+        pthread_mutex_destroy(&a->pub_lock);
         pthread_mutex_destroy(&a->lock);
         free(a);
         return NULL;
@@ -614,6 +747,7 @@ static stm_alloc *alloc_new(stm_bdev *d,
     a->data_first_block  = data_first;
     a->data_last_block   = data_last;
     a->data_total_blocks = data_last - data_first + 1;
+    alloc_publish_locked(a);
     return a;
 }
 
@@ -716,7 +850,7 @@ stm_status stm_alloc_set_crypt_ctx(stm_alloc *a,
     memcpy(a->crypt_pool_uuid,   pool_uuid,    sizeof a->crypt_pool_uuid);
     memcpy(a->crypt_device_uuid, device_uuid,  sizeof a->crypt_device_uuid);
     a->crypt_key_present = true;
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
     return STM_OK;
 }
 
@@ -752,12 +886,13 @@ static bool build_crypt_ctx_locked(const stm_alloc *a, stm_btree_crypt_ctx *out)
  *
  * Caller holds a->lock. */
 typedef struct {
-    pending_entry **head;          /* &a->pending_head */
+    pending_entry **head;          /* the pending list */
     uint64_t        root_gen;      /* free_gen to stamp on emitted entries */
-    uint64_t       *count_out;     /* &a->pending_count */
-    uint64_t       *blocks_out;    /* &a->pending_blocks */
+    uint64_t       *count_out;     /* its entries */
+    uint64_t       *blocks_out;    /* and their blocks */
     uint64_t       *seq_io;        /* &a->pending_seq */
-    uint64_t       *allocated_out; /* &a->allocated_blocks (refcount>=1 sum) */
+    uint64_t       *allocated_out; /* blocks of the refcount>=1 entries */
+    uint64_t       *ranges_out;    /* and how many there are */
     uint64_t        cursor;        /* first block past the previous entry */
     uint64_t        singletons;    /* 1-block gaps + 1-block entries */
     stm_status      err;
@@ -790,6 +925,7 @@ static int alloc_pending_rebuild_cb(const void *key, size_t key_len,
     ctx->cursor = start + length_blocks;
     if (refcount != 0) {               /* live (allocated) entry */
         *ctx->allocated_out += length_blocks;
+        *ctx->ranges_out    += 1;
         return 0;
     }
 
@@ -804,6 +940,15 @@ static int alloc_pending_rebuild_cb(const void *key, size_t key_len,
     *ctx->count_out  += 1;
     *ctx->blocks_out += length_blocks;
     return 0;
+}
+
+static void pending_entries_free(pending_entry *e)
+{
+    while (e) {
+        pending_entry *next = e->next;
+        free(e);
+        e = next;
+    }
 }
 
 stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
@@ -826,70 +971,82 @@ stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
     pthread_mutex_lock(&a->lock);
     stm_btree_crypt_ctx cx;
     if (!build_crypt_ctx_locked(a, &cx)) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return STM_EINVAL;    /* no key installed — mandatory in v2 */
     }
+    /* The tree read is the whole content. A handle attached or opened again
+     * still has its last session's, and read on top of that each range would
+     * be counted twice, with one pending entry more. */
+    stm_btree_mt *loaded = NULL;
+    stm_btree_opts opts = stm_btree_opts_default();
+    stm_status s = stm_btree_mt_new(&opts, &loaded);
+    if (s != STM_OK) {
+        alloc_unlock(a);
+        return s;
+    }
     store_ctx scx = { .boot = a->boot, .bdev = a->bdev, .device_id = a->device_id };
-    stm_status s = stm_btree_store_deserialize(a->tree, root_paddr, root_gen,
+    s = stm_btree_store_deserialize(loaded, root_paddr, root_gen,
                                                  expected_root_csum,
                                                  &ALLOC_STORE_VT, &scx, &cx);
-    if (s == STM_OK) {
-        a->current_tree_root = root_paddr;
-        a->current_tree_gen  = root_gen;
-        memcpy(a->current_tree_csum, expected_root_csum, 32);
-        /* A loaded tree is NOT dirty — on-disk matches RAM. */
-        a->tree_dirty = false;
-
-        /* P7-CAS-3 R51 P1-1: rebuild pending_head from on-disk
-         * refcount=0 entries. Without this, alloc_commit's sweep
-         * (which walks pending_head only) cannot reclaim PENDING
-         * ranges that survived a prior unmount (e.g., paddrs freed
-         * by the prior cycle's auto-GC sweep, which persisted them
-         * as refcount=0 in the alloc tree but lost the in-RAM
-         * pending_entry on unmount). */
-        alloc_pending_rebuild_ctx rctx = {
-            .head       = &a->pending_head,
-            .root_gen   = root_gen,
-            .count_out  = &a->pending_count,
-            .blocks_out = &a->pending_blocks,
-            .seq_io     = &a->pending_seq,
-            .allocated_out = &a->allocated_blocks,
-            .cursor     = a->data_first_block,
-            .singletons = 0,
-            .err        = STM_OK,
-        };
-        stm_status rs = stm_btree_mt_scan(a->tree, NULL, 0, NULL, 0,
-                                             alloc_pending_rebuild_cb, &rctx);
-        if (rs == STM_OK) rs = rctx.err;
-        if (rs != STM_OK) {
-            /* Free any partially-rebuilt entries; surface the error
-             * to the caller. The tree is still loaded but the
-             * pending list is in an inconsistent state — caller
-             * (typically stm_sync_open) treats this as a mount
-             * failure and discards the handle. */
-            pending_entry *e = a->pending_head;
-            while (e) {
-                pending_entry *next = e->next;
-                free(e);
-                e = next;
-            }
-            a->pending_head   = NULL;
-            a->pending_count  = 0;
-            a->pending_blocks = 0;
-            a->allocated_blocks = 0;
-            pthread_mutex_unlock(&a->lock);
-            return rs;
-        }
-        if (rctx.cursor <= a->data_last_block &&
-            a->data_last_block - rctx.cursor == 0u)
-            rctx.singletons++;
-        a->singletons = rctx.singletons;
-
-        /* Accel was empty (new handle); rebuild on first query. */
-        accel_invalidate_locked(a);
+    /* The pending list and the counters are taken from the tree read before
+     * anything of the handle's is replaced: an entry that cannot be right, or
+     * no memory for one more, fails the load and changes nothing.
+     *
+     * P7-CAS-3 R51 P1-1: the pending ranges are the refcount=0 entries.
+     * alloc_commit's sweep walks the list only, and could not reclaim a range
+     * that survived a prior unmount (one freed by that cycle's auto-GC sweep,
+     * persisted as refcount=0, its in-RAM entry lost). */
+    pending_entry *pending = NULL;
+    uint64_t n_pending = 0, pending_blocks = 0;
+    uint64_t allocated_blocks = 0, allocated_ranges = 0;
+    alloc_pending_rebuild_ctx rctx = {
+        .head       = &pending,
+        .root_gen   = root_gen,
+        .count_out  = &n_pending,
+        .blocks_out = &pending_blocks,
+        .seq_io     = &a->pending_seq,
+        .allocated_out = &allocated_blocks,
+        .ranges_out = &allocated_ranges,
+        .cursor     = a->data_first_block,
+        .singletons = 0,
+        .err        = STM_OK,
+    };
+    if (s == STM_OK)
+        s = stm_btree_mt_scan(loaded, NULL, 0, NULL, 0,
+                              alloc_pending_rebuild_cb, &rctx);
+    if (s == STM_OK) s = rctx.err;
+    if (s != STM_OK) {
+        pending_entries_free(pending);
+        stm_btree_mt_free(loaded);
+        alloc_unlock(a);
+        return s;
     }
-    pthread_mutex_unlock(&a->lock);
-    return s;
+
+    stm_btree_mt_free(a->tree);
+    a->tree = loaded;
+    pending_entries_free(a->pending_head);
+    a->pending_head     = pending;
+    a->pending_count    = n_pending;
+    a->pending_blocks   = pending_blocks;
+    a->allocated_blocks = allocated_blocks;
+    a->allocated_ranges = allocated_ranges;
+    if (rctx.cursor <= a->data_last_block &&
+        a->data_last_block - rctx.cursor == 0u)
+        rctx.singletons++;
+    a->singletons = rctx.singletons;
+    a->whole_n    = 0;      /* reserves the tree read does not have */
+    a->current_tree_root = root_paddr;
+    a->current_tree_gen  = root_gen;
+    memcpy(a->current_tree_csum, expected_root_csum, 32);
+    /* A loaded tree is NOT dirty — on-disk matches RAM. */
+    a->tree_dirty = false;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    alloc_check_counters_locked(a, "load");
+#endif
+    /* Rebuilt on first query. */
+    accel_invalidate_locked(a);
+    alloc_unlock(a);
+    return STM_OK;
 }
 
 stm_status stm_alloc_get_tree_root(const stm_alloc *a,
@@ -901,7 +1058,7 @@ stm_status stm_alloc_get_tree_root(const stm_alloc *a,
     pthread_mutex_lock(&ma->lock);
     *out_root_paddr = a->current_tree_root;
     if (out_root_csum) memcpy(out_root_csum, a->current_tree_csum, 32);
-    pthread_mutex_unlock(&ma->lock);
+    alloc_unlock(ma);
     return STM_OK;
 }
 
@@ -924,7 +1081,7 @@ stm_status stm_alloc_reconcile_mark(stm_alloc *a,
     if (a->current_tree_root != 0) {
         stm_btree_crypt_ctx cx;
         if (!build_crypt_ctx_locked(a, &cx)) {
-            pthread_mutex_unlock(&a->lock);
+            alloc_unlock(a);
             return STM_EINVAL;
         }
         store_ctx scx = { .boot = a->boot, .bdev = a->bdev,
@@ -934,7 +1091,7 @@ stm_status stm_alloc_reconcile_mark(stm_alloc *a,
                                           a->current_tree_csum, &ALLOC_STORE_VT,
                                           &scx, &cx, alloc_recon_cb, &relay);
     }
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
     return s;
 }
 
@@ -944,7 +1101,7 @@ stm_status stm_alloc_get_tree_gen(const stm_alloc *a, uint64_t *out_root_gen)
     stm_alloc *ma = (stm_alloc *)a;
     pthread_mutex_lock(&ma->lock);
     *out_root_gen = a->current_tree_gen;
-    pthread_mutex_unlock(&ma->lock);
+    alloc_unlock(ma);
     return STM_OK;
 }
 
@@ -990,11 +1147,11 @@ stm_status stm_alloc_set_device_id(stm_alloc *a, uint16_t device_id)
      * covers load_tree_at (mount-time rehydrate). Together they
      * cover every code path that produces or observes a paddr. */
     if (a->tree_dirty || a->current_tree_root != 0) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return STM_EBUSY;
     }
     a->device_id = device_id;
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
     return STM_OK;
 }
 
@@ -1004,7 +1161,7 @@ stm_status stm_alloc_get_device_id(const stm_alloc *a, uint16_t *out_device_id)
     stm_alloc *ma = (stm_alloc *)a;
     pthread_mutex_lock(&ma->lock);
     *out_device_id = a->device_id;
-    pthread_mutex_unlock(&ma->lock);
+    alloc_unlock(ma);
     return STM_OK;
 }
 
@@ -1026,7 +1183,7 @@ stm_status stm_alloc_check_layout(const stm_alloc *a, const stm_bdev *dev)
     if (s == STM_OK)
         s = first == a->data_first_block && last == a->data_last_block
                 ? STM_OK : STM_EINVAL;
-    pthread_mutex_unlock(&ma->lock);
+    alloc_unlock(ma);
     return s;
 }
 
@@ -1054,6 +1211,7 @@ void stm_alloc_close(stm_alloc *a)
      * cannot-optimize-away variant; uuids are public so ordinary
      * memset is fine. */
     stm_ct_memzero(a->crypt_key, sizeof a->crypt_key);
+    pthread_mutex_destroy(&a->pub_lock);
     pthread_mutex_destroy(&a->lock);
     free(a);
 }
@@ -1213,7 +1371,7 @@ static stm_status alloc_take_or_peek(stm_alloc *a, uint64_t nblocks,
     pthread_mutex_lock(&a->lock);
     uint64_t room = alloc_room_locked(a, cls);
     if (room < (upto ? 2u : nblocks)) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return STM_ENOSPC;
     }
 
@@ -1244,11 +1402,11 @@ static stm_status alloc_take_or_peek(stm_alloc *a, uint64_t nblocks,
     stm_status s = stm_btree_mt_scan(a->tree, NULL, 0, NULL, 0,
                                       reserve_scan_cb, &ctx);
     if (s != STM_OK) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return s;
     }
     if (ctx.saw_bad_entry) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return STM_ECORRUPT;
     }
 
@@ -1265,12 +1423,12 @@ static stm_status alloc_take_or_peek(stm_alloc *a, uint64_t nblocks,
     }
 
     if (!ctx.found) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return STM_ENOSPC;
     }
     if (peek) {
         if (out_got) *out_got = ctx.found_len;
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return STM_OK;
     }
 
@@ -1287,13 +1445,13 @@ static stm_status alloc_take_or_peek(stm_alloc *a, uint64_t nblocks,
     if (s == STM_OK) {
         /* Gap-finder produced a slot that already has an entry.
          * Not a recoverable state — surface as corruption. */
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return STM_ECORRUPT;
     }
     if (s != STM_ENOENT) {
         /* Any error other than "key absent" is a real I/O / format
          * error; surface it. */
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return s;
     }
 
@@ -1303,10 +1461,11 @@ static stm_status alloc_take_or_peek(stm_alloc *a, uint64_t nblocks,
 
     s = stm_btree_mt_insert(a->tree, key_buf, 8, val_buf, 8);
     if (s != STM_OK) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return s;
     }
     a->allocated_blocks += ctx.found_len;   /* new refcount=1 range enters allocated */
+    a->allocated_ranges += 1;
     if (cls == ALLOC_DRAIN) a->drain_inflight += ctx.found_len;
 
     /* P5-3c: stamp this alloc's device_id into the top 16 bits of
@@ -1332,7 +1491,7 @@ static stm_status alloc_take_or_peek(stm_alloc *a, uint64_t nblocks,
     }
     a->tree_dirty = true;
     accel_invalidate_locked(a);    /* new start_block added to the set */
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
     return STM_OK;
 }
 
@@ -1412,7 +1571,7 @@ void stm_alloc_fail_next_free_for_test(stm_alloc *a, unsigned n,
     pthread_mutex_lock(&a->lock);
     a->free_fail_n = n;
     a->free_fail = fail;
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
 }
 
 void stm_alloc_fail_next_ref_for_test(stm_alloc *a, unsigned n,
@@ -1422,7 +1581,7 @@ void stm_alloc_fail_next_ref_for_test(stm_alloc *a, unsigned n,
     pthread_mutex_lock(&a->lock);
     a->ref_fail_n = n;
     a->ref_fail = fail;
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
 }
 #endif
 
@@ -1463,17 +1622,17 @@ static stm_status alloc_unreserve(stm_alloc *a, uint64_t paddr, bool drain,
     stm_status s = stm_btree_mt_lookup(a->tree, key_buf, 8,
                                         val_buf, sizeof val_buf, &val_len);
     if (s != STM_OK) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return s == STM_ERANGE ? STM_ECORRUPT : s;
     }
     if (val_len != 8) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return STM_ECORRUPT;
     }
     uint32_t length = 0, refcount = 0;
     decode_val(val_buf, &length, &refcount);
     if (refcount != 1u) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return STM_EINVAL;
     }
     if (joining) {
@@ -1485,29 +1644,30 @@ static stm_status alloc_unreserve(stm_alloc *a, uint64_t paddr, bool drain,
         if (s == STM_OK && end <= a->data_last_block)
             s = alloc_block_taken_locked(a, end, &right);
         if (s != STM_OK) {
-            pthread_mutex_unlock(&a->lock);
+            alloc_unlock(a);
             return s;
         }
         bool whole = false;
         for (size_t i = 0; i < a->whole_n && !whole; i++)
             whole = a->whole_starts[i] == start;
         if (left && right && !whole) {
-            pthread_mutex_unlock(&a->lock);
+            alloc_unlock(a);
             return STM_EBUSY;
         }
     }
     s = stm_btree_mt_delete(a->tree, key_buf, 8);
     if (s != STM_OK) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return s;
     }
     a->allocated_blocks -= length;
+    a->allocated_ranges -= 1;
     if (drain)
         a->drain_inflight = a->drain_inflight > length
                           ? a->drain_inflight - length : 0;
     a->tree_dirty = true;
     accel_invalidate_locked(a);
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
     return STM_OK;
 }
 
@@ -1557,7 +1717,7 @@ void stm_alloc_set_guarded(stm_alloc *a, bool guarded)
     if (!a) return;
     pthread_mutex_lock(&a->lock);
     a->guarded = guarded;
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
 }
 
 stm_status stm_alloc_dirty_reserve(stm_alloc *a, uint64_t nblocks)
@@ -1567,7 +1727,7 @@ stm_status stm_alloc_dirty_reserve(stm_alloc *a, uint64_t nblocks)
     stm_status s = STM_OK;
     if (a->guarded && alloc_avail_locked(a) < nblocks) s = STM_ENOSPC;
     else a->dirty_reserved += nblocks;
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
     return s;
 }
 
@@ -1578,7 +1738,7 @@ void stm_alloc_dirty_release(stm_alloc *a, uint64_t nblocks)
     a->dirty_reserved = nblocks < a->dirty_reserved
                       ? a->dirty_reserved - nblocks : 0;
     a->drain_inflight = 0;
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
 }
 
 void stm_alloc_dirty_set(stm_alloc *a, uint64_t nblocks)
@@ -1587,7 +1747,7 @@ void stm_alloc_dirty_set(stm_alloc *a, uint64_t nblocks)
     pthread_mutex_lock(&a->lock);
     a->dirty_reserved = nblocks;
     a->drain_inflight = 0;
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
 }
 
 uint64_t stm_alloc_dirty_reserved(const stm_alloc *a)
@@ -1596,7 +1756,7 @@ uint64_t stm_alloc_dirty_reserved(const stm_alloc *a)
     stm_alloc *ma = (stm_alloc *)a;
     pthread_mutex_lock(&ma->lock);
     uint64_t n = ma->dirty_reserved;
-    pthread_mutex_unlock(&ma->lock);
+    alloc_unlock(ma);
     return n;
 }
 
@@ -1606,7 +1766,7 @@ uint64_t stm_alloc_slop_blocks(const stm_alloc *a)
     stm_alloc *ma = (stm_alloc *)a;
     pthread_mutex_lock(&ma->lock);
     uint64_t n = alloc_slop_locked(ma);
-    pthread_mutex_unlock(&ma->lock);
+    alloc_unlock(ma);
     return n;
 }
 
@@ -1616,7 +1776,7 @@ uint64_t stm_alloc_avail_blocks(const stm_alloc *a)
     stm_alloc *ma = (stm_alloc *)a;
     pthread_mutex_lock(&ma->lock);
     uint64_t n = alloc_avail_locked(ma);
-    pthread_mutex_unlock(&ma->lock);
+    alloc_unlock(ma);
     return n;
 }
 
@@ -1626,7 +1786,7 @@ uint64_t stm_alloc_avail_netfree_blocks(const stm_alloc *a)
     stm_alloc *ma = (stm_alloc *)a;
     pthread_mutex_lock(&ma->lock);
     uint64_t n = alloc_room_locked(ma, ALLOC_NETFREE);
-    pthread_mutex_unlock(&ma->lock);
+    alloc_unlock(ma);
     return n;
 }
 
@@ -1646,7 +1806,7 @@ stm_status stm_alloc_free(stm_alloc *a, uint64_t paddr, uint64_t free_gen)
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (a->free_fail_n != 0u && --a->free_fail_n == 0u) {
         stm_status f = a->free_fail;
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return f;
     }
 #endif
@@ -1659,14 +1819,14 @@ stm_status stm_alloc_free(stm_alloc *a, uint64_t paddr, uint64_t free_gen)
     stm_status s = stm_btree_mt_lookup(a->tree, key_buf, 8,
                                         val_buf, sizeof val_buf, &val_len);
     if (s != STM_OK) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         /* R7b P3-3: btree returned STM_ERANGE only if the stored value
          * exceeded our 8-byte buffer — impossible for well-formed
          * allocator entries. Surface as corruption. */
         return s == STM_ERANGE ? STM_ECORRUPT : s;
     }
     if (val_len != 8) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return STM_ECORRUPT;
     }
 
@@ -1674,7 +1834,7 @@ stm_status stm_alloc_free(stm_alloc *a, uint64_t paddr, uint64_t free_gen)
     decode_val(val_buf, &length, &refcount);
     if (refcount == 0) {
         /* Already PENDING → double free. */
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return STM_EINVAL;
     }
 
@@ -1688,7 +1848,7 @@ stm_status stm_alloc_free(stm_alloc *a, uint64_t paddr, uint64_t free_gen)
     if (new_refcount == 0) {
         new_entry = calloc(1, sizeof *new_entry);
         if (!new_entry) {
-            pthread_mutex_unlock(&a->lock);
+            alloc_unlock(a);
             return STM_ENOMEM;
         }
     }
@@ -1697,7 +1857,7 @@ stm_status stm_alloc_free(stm_alloc *a, uint64_t paddr, uint64_t free_gen)
     s = stm_btree_mt_insert(a->tree, key_buf, 8, val_buf, 8);
     if (s != STM_OK) {
         free(new_entry);
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return s;
     }
 
@@ -1711,10 +1871,11 @@ stm_status stm_alloc_free(stm_alloc *a, uint64_t paddr, uint64_t free_gen)
         a->pending_count++;
         a->pending_blocks += length;
         a->allocated_blocks -= length;   /* refcount hit 0: allocated -> pending */
+        a->allocated_ranges -= 1;
     }
 
     a->tree_dirty = true;
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
     return STM_OK;
 }
 
@@ -1728,7 +1889,7 @@ stm_status stm_alloc_ref(stm_alloc *a, uint64_t paddr)
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (a->ref_fail_n != 0u && --a->ref_fail_n == 0u) {
         stm_status f = a->ref_fail;
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return f;
     }
 #endif
@@ -1741,11 +1902,11 @@ stm_status stm_alloc_ref(stm_alloc *a, uint64_t paddr)
     stm_status s = stm_btree_mt_lookup(a->tree, key_buf, 8,
                                         val_buf, sizeof val_buf, &val_len);
     if (s != STM_OK) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return s == STM_ERANGE ? STM_ECORRUPT : s;   /* R7b P3-3 */
     }
     if (val_len != 8) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return STM_ECORRUPT;
     }
 
@@ -1753,14 +1914,14 @@ stm_status stm_alloc_ref(stm_alloc *a, uint64_t paddr)
     decode_val(val_buf, &length, &refcount);
     if (refcount == 0) {
         /* Can't Ref a PENDING entry — its owners have all unref'd. */
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return STM_EINVAL;
     }
     /* R7b P2-3: saturate at UINT32_MAX - 1 so UINT32_MAX stays free
      * for the ARCH §6.4.2 sentinel. Inputs at or above the penultimate
      * value refuse the Ref rather than encoding the sentinel. */
     if (refcount >= UINT32_MAX - 1u) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return STM_ERANGE;
     }
 
@@ -1768,7 +1929,7 @@ stm_status stm_alloc_ref(stm_alloc *a, uint64_t paddr)
     s = stm_btree_mt_insert(a->tree, key_buf, 8, val_buf, 8);
     if (s == STM_OK) a->tree_dirty = true;
 
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
     return s;
 }
 
@@ -1814,7 +1975,7 @@ stm_status stm_alloc_barrier_raise(stm_alloc *a, uint64_t *out_token)
     b->next  = a->barriers;
     a->barriers = b;
     *out_token = b->token;
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
     return STM_OK;
 }
 
@@ -1826,11 +1987,11 @@ stm_status stm_alloc_barrier_drop(stm_alloc *a, uint64_t token)
         alloc_barrier *b = *link;
         if (b->token != token) continue;
         *link = b->next;
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         free(b);
         return STM_OK;
     }
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
     return STM_ENOENT;
 }
 
@@ -1847,20 +2008,20 @@ stm_status stm_alloc_pin(stm_alloc *a, uint64_t paddr)
     stm_status s = stm_btree_mt_lookup(a->tree, key_buf, 8, val_buf,
                                        sizeof val_buf, &val_len);
     if (s != STM_OK || val_len != 8) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         if (s == STM_OK || s == STM_ERANGE) return STM_ECORRUPT;
         return s;
     }
     uint32_t count = 0;
     bool was_pinned = alloc_pin_count_locked(a, start_block, &count);
     if (count >= UINT32_MAX - 1u) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return STM_ERANGE;
     }
     encode_val(0, count + 1, val_buf);
     s = stm_btree_mt_insert(a->pins, key_buf, 8, val_buf, 8);
     if (s == STM_OK && !was_pinned) a->n_pinned++;
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
     return s;
 }
 
@@ -1875,7 +2036,7 @@ stm_status stm_alloc_unpin(stm_alloc *a, uint64_t paddr)
     pthread_mutex_lock(&a->lock);
     uint32_t count = 0;
     if (!alloc_pin_count_locked(a, start_block, &count)) {
-        pthread_mutex_unlock(&a->lock);
+        alloc_unlock(a);
         return STM_ENOENT;
     }
     stm_status s;
@@ -1886,7 +2047,7 @@ stm_status stm_alloc_unpin(stm_alloc *a, uint64_t paddr)
         encode_val(0, count - 1, val_buf);
         s = stm_btree_mt_insert(a->pins, key_buf, 8, val_buf, 8);
     }
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
     return s;
 }
 
@@ -1906,7 +2067,7 @@ uint64_t stm_alloc_pending_unheld_blocks(const stm_alloc *a)
         for (const pending_entry *e = ma->pending_head; e; e = e->next)
             if (!alloc_held_locked(ma, e)) n += e->length_blocks;
     }
-    pthread_mutex_unlock(&ma->lock);
+    alloc_unlock(ma);
     return n;
 }
 
@@ -1944,7 +2105,7 @@ stm_status stm_alloc_commit(stm_alloc *a, uint64_t committed_gen)
                     a->tree_dirty = true;
                     accel_invalidate_locked(a);
                 }
-                pthread_mutex_unlock(&a->lock);
+                alloc_unlock(a);
                 return ds;
             }
             *link = next;
@@ -1961,6 +2122,9 @@ stm_status stm_alloc_commit(stm_alloc *a, uint64_t committed_gen)
         a->tree_dirty = true;
         accel_invalidate_locked(a);  /* deleted start_blocks from the set */
     }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    alloc_check_counters_locked(a, "commit");
+#endif
 
     /* R7c P2-5: skip the tree rewrite when nothing logical has
      * changed since the last commit. The bootstrap pool still
@@ -1980,7 +2144,7 @@ stm_status stm_alloc_commit(stm_alloc *a, uint64_t committed_gen)
          * it, sync was misused. */
         stm_btree_crypt_ctx cx;
         if (!build_crypt_ctx_locked(a, &cx)) {
-            pthread_mutex_unlock(&a->lock);
+            alloc_unlock(a);
             return STM_EINVAL;
         }
 
@@ -1998,7 +2162,7 @@ stm_status stm_alloc_commit(stm_alloc *a, uint64_t committed_gen)
                                                         &ALLOC_STORE_VT, &scx,
                                                         &cx);
             if (fs != STM_OK) {
-                pthread_mutex_unlock(&a->lock);
+                alloc_unlock(a);
                 return fs;
             }
         }
@@ -2009,7 +2173,7 @@ stm_status stm_alloc_commit(stm_alloc *a, uint64_t committed_gen)
                                                     &cx,
                                                     &new_root, new_csum);
         if (ss != STM_OK) {
-            pthread_mutex_unlock(&a->lock);
+            alloc_unlock(a);
             return ss;
         }
         new_gen = committed_gen;
@@ -2030,44 +2194,13 @@ stm_status stm_alloc_commit(stm_alloc *a, uint64_t committed_gen)
         a->tree_dirty        = false;
     }
 
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
     return s;
 }
 
 /* ========================================================================= */
 /* Inspection.                                                                */
 /* ========================================================================= */
-
-typedef struct {
-    uint64_t allocated_blocks;
-    uint64_t pending_blocks;
-    uint64_t n_allocated;
-    uint64_t n_pending;
-    bool     saw_bad_entry;   /* R7b P2-2 */
-} stats_ctx;
-
-static int stats_scan_cb(const void *key, size_t key_len,
-                          const void *value, size_t value_len, void *ctx_)
-{
-    stats_ctx *ctx = ctx_;
-    if (key_len != 8 || value_len != 8) {
-        /* R7b P2-2: don't silently skip. A malformed entry could hide
-         * blocks from `data_free_blocks` and let a reserve overlap it. */
-        ctx->saw_bad_entry = true;
-        return 1;
-    }
-    (void)key;
-    uint32_t length = 0, refcount = 0;
-    decode_val(value, &length, &refcount);
-    if (refcount > 0) {
-        ctx->allocated_blocks += length;
-        ctx->n_allocated++;
-    } else {
-        ctx->pending_blocks += length;
-        ctx->n_pending++;
-    }
-    return 0;
-}
 
 uint64_t stm_alloc_pending_blocks(const stm_alloc *a)
 {
@@ -2078,7 +2211,7 @@ uint64_t stm_alloc_pending_blocks(const stm_alloc *a)
     stm_alloc *ma = (stm_alloc *)a;
     pthread_mutex_lock(&ma->lock);
     uint64_t n = ma->pending_blocks;
-    pthread_mutex_unlock(&ma->lock);
+    alloc_unlock(ma);
     return n;
 }
 
@@ -2086,18 +2219,18 @@ uint64_t stm_alloc_data_free_blocks(const stm_alloc *a)
 {
     if (!a) return 0;
     /* O(1) free-block count: total - allocated - pending, all counter reads
-     * under a->lock -- the admission fast path's read, without the full
-     * B-tree scan stm_alloc_stats_get does. allocated_blocks + pending_blocks
+     * under a->lock. allocated_blocks + pending_blocks
      * are maintained at the same reserve / unref-to-0 / commit-sweep sites, so
-     * this agrees exactly with stm_alloc_stats_get(...).data_free_blocks (the
-     * alloc.free_blocks_counter_matches_scan test is the drift guard). The
-     * subtraction is clamped defensively; a healthy allocator never wraps. */
+     * this is the tree's own count (alloc_check_counters_locked, in a test
+     * build, compares them at each load and commit). It waits out a commit,
+     * whose sweep frees blocks: the admission asks for what is free after it.
+     * The subtraction is clamped defensively; a healthy allocator never wraps. */
     stm_alloc *ma = (stm_alloc *)a;
     pthread_mutex_lock(&ma->lock);
     uint64_t used = ma->allocated_blocks + ma->pending_blocks;
     uint64_t n = (used <= ma->data_total_blocks)
                ? (ma->data_total_blocks - used) : 0;
-    pthread_mutex_unlock(&ma->lock);
+    alloc_unlock(ma);
     return n;
 }
 
@@ -2105,29 +2238,14 @@ stm_status stm_alloc_stats_get(const stm_alloc *a, stm_alloc_stats *out)
 {
     if (!a || !out) return STM_EINVAL;
 
-    /* Cast away const for the mutex + rwlock calls. Our own rules are
-     * honored: we don't mutate the logical data. */
-    stm_alloc *ma = (stm_alloc *)a;
-    pthread_mutex_lock(&ma->lock);
-
-    stats_ctx sc = { 0 };
-    stm_status s = stm_btree_mt_scan(ma->tree, NULL, 0, NULL, 0,
-                                      stats_scan_cb, &sc);
-    if (s != STM_OK) {
-        pthread_mutex_unlock(&ma->lock);
-        return s;
-    }
-    if (sc.saw_bad_entry) {
-        pthread_mutex_unlock(&ma->lock);
-        return STM_ECORRUPT;
-    }
-
     stm_bootstrap_stats bstats;
-    s = stm_bootstrap_stats_get(a->boot, &bstats);
-    if (s != STM_OK) {
-        pthread_mutex_unlock(&ma->lock);
-        return s;
-    }
+    stm_status s = stm_bootstrap_stats_get(a->boot, &bstats);
+    if (s != STM_OK) return s;
+
+    stm_alloc *ma = (stm_alloc *)a;
+    pthread_mutex_lock(&ma->pub_lock);
+    const alloc_pub p = ma->pub;
+    pthread_mutex_unlock(&ma->pub_lock);
 
     out->bootstrap_size_blocks      = bstats.bootstrap_size_blocks;
     out->bootstrap_total_nodes      = bstats.total_nodes;
@@ -2137,15 +2255,15 @@ stm_status stm_alloc_stats_get(const stm_alloc *a, stm_alloc_stats *out)
     out->data_first_block       = a->data_first_block;
     out->data_last_block        = a->data_last_block;
     out->data_total_blocks      = a->data_total_blocks;
-    out->data_allocated_blocks  = sc.allocated_blocks;
-    out->data_pending_blocks    = sc.pending_blocks;
+    out->data_allocated_blocks  = p.allocated_blocks;
+    out->data_pending_blocks    = p.pending_blocks;
     out->data_free_blocks       = a->data_total_blocks -
-                                  sc.allocated_blocks -
-                                  sc.pending_blocks;
-    out->n_allocated_ranges     = sc.n_allocated;
-    out->n_pending_ranges       = sc.n_pending;
-
-    pthread_mutex_unlock(&ma->lock);
+                                  p.allocated_blocks -
+                                  p.pending_blocks;
+    out->n_allocated_ranges     = p.allocated_ranges;
+    out->n_pending_ranges       = p.pending_ranges;
+    out->data_dirty_reserved_blocks = p.dirty_reserved;
+    out->data_avail_blocks          = p.avail_blocks;
     return STM_OK;
 }
 
@@ -2177,12 +2295,12 @@ stm_status stm_alloc_lookup(const stm_alloc *a, uint64_t paddr,
     stm_status rs = accel_ensure_fresh_locked(ma);
     if (rs == STM_OK) {
         if (ma->accel_count == 0u) {
-            pthread_mutex_unlock(&ma->lock);
+            alloc_unlock(ma);
             return STM_ENOENT;   /* empty tree: no entry can exist */
         }
         if (ma->accel_xor &&
             !stm_xor_filter_contains(ma->accel_xor, start_block)) {
-            pthread_mutex_unlock(&ma->lock);
+            alloc_unlock(ma);
             return STM_ENOENT;
         }
     }
@@ -2199,11 +2317,11 @@ stm_status stm_alloc_lookup(const stm_alloc *a, uint64_t paddr,
     stm_status s = stm_btree_mt_lookup(ma->tree, key_buf, 8,
                                         val_buf, sizeof val_buf, &val_len);
     if (s != STM_OK) {
-        pthread_mutex_unlock(&ma->lock);
+        alloc_unlock(ma);
         return s == STM_ERANGE ? STM_ECORRUPT : s;   /* R7b P3-3 */
     }
     if (val_len != 8) {
-        pthread_mutex_unlock(&ma->lock);
+        alloc_unlock(ma);
         return STM_ECORRUPT;
     }
 
@@ -2212,7 +2330,7 @@ stm_status stm_alloc_lookup(const stm_alloc *a, uint64_t paddr,
     if (out_length_blocks) *out_length_blocks = length;
     if (out_refcount)      *out_refcount      = refcount;
 
-    pthread_mutex_unlock(&ma->lock);
+    alloc_unlock(ma);
     return STM_OK;
 }
 
@@ -2228,13 +2346,13 @@ stm_status stm_alloc_verify(const stm_alloc *a)
 
     /* No tree committed yet: trivially clean. */
     if (a->current_tree_root == 0) {
-        pthread_mutex_unlock(&ma->lock);
+        alloc_unlock(ma);
         return STM_OK;
     }
 
     stm_btree_crypt_ctx cx;
     if (!build_crypt_ctx_locked(a, &cx)) {
-        pthread_mutex_unlock(&ma->lock);
+        alloc_unlock(ma);
         return STM_EINVAL;
     }
 
@@ -2243,7 +2361,7 @@ stm_status stm_alloc_verify(const stm_alloc *a)
                                             a->current_tree_gen,
                                             a->current_tree_csum,
                                             &ALLOC_STORE_VT, &scx, &cx);
-    pthread_mutex_unlock(&ma->lock);
+    alloc_unlock(ma);
     return s;
 }
 
@@ -2293,7 +2411,7 @@ stm_status stm_alloc_first_allocated(const stm_alloc *a,
     first_allocated_ctx ctx = { 0 };
     stm_status s = stm_btree_mt_scan(ma->tree, NULL, 0, NULL, 0,
                                       first_allocated_cb, &ctx);
-    pthread_mutex_unlock(&ma->lock);
+    alloc_unlock(ma);
 
     if (s != STM_OK) return s;
     if (ctx.saw_corruption) return STM_ECORRUPT;
@@ -2326,7 +2444,7 @@ stm_status stm_alloc_first_allocated_from(const stm_alloc *a,
     first_allocated_ctx ctx = { 0 };
     stm_status s = stm_btree_mt_scan(ma->tree, lo, 8, NULL, 0,
                                       first_allocated_cb, &ctx);
-    pthread_mutex_unlock(&ma->lock);
+    alloc_unlock(ma);
 
     if (s != STM_OK) return s;
     if (ctx.saw_corruption) return STM_ECORRUPT;
@@ -2350,11 +2468,11 @@ stm_status stm_alloc_is_allocated(const stm_alloc *a, uint64_t paddr,
 
     stm_status s = accel_ensure_fresh_locked(ma);
     if (s != STM_OK) {
-        pthread_mutex_unlock(&ma->lock);
+        alloc_unlock(ma);
         return s;
     }
     if (ma->accel_count == 0u) {
-        pthread_mutex_unlock(&ma->lock);
+        alloc_unlock(ma);
         return STM_OK;  /* *out_allocated stays false */
     }
 
@@ -2370,7 +2488,7 @@ stm_status stm_alloc_is_allocated(const stm_alloc *a, uint64_t paddr,
     } else if (r > 0u) {
         idx = r - 1u;
     } else {
-        pthread_mutex_unlock(&ma->lock);
+        alloc_unlock(ma);
         return STM_OK;  /* no predecessor; not allocated */
     }
 
@@ -2380,7 +2498,7 @@ stm_status stm_alloc_is_allocated(const stm_alloc *a, uint64_t paddr,
         *out_allocated = true;
     }
 
-    pthread_mutex_unlock(&ma->lock);
+    alloc_unlock(ma);
     return STM_OK;
 }
 
@@ -2409,7 +2527,7 @@ stm_status stm_alloc_free_runs(stm_alloc *a, uint64_t *out_n)
     stm_status s = stm_btree_mt_scan(a->tree, NULL, 0, NULL, 0,
                                      alloc_runs_cb, &ctx);
     if (s == STM_OK && ctx.cursor <= a->data_last_block) ctx.runs++;
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
     if (s != STM_OK) return s;
     *out_n = ctx.runs;
     return STM_OK;
@@ -2430,7 +2548,7 @@ stm_status stm_alloc_tree_entries(stm_alloc *a, uint64_t *out_n)
     pthread_mutex_lock(&a->lock);
     stm_status s = stm_btree_mt_scan(a->tree, NULL, 0, NULL, 0,
                                      alloc_count_cb, &n);
-    pthread_mutex_unlock(&a->lock);
+    alloc_unlock(a);
     if (s != STM_OK) return s;
     *out_n = n;
     return STM_OK;

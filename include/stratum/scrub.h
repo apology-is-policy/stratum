@@ -82,7 +82,8 @@
  *
  * Thread safety: every API holds an internal mutex around state
  * mutations. Multiple threads may call step + status_get + pause from
- * different threads; ordering is serialized.
+ * different threads; ordering is serialized. status_get waits for none of
+ * them: during a step it answers as of before the step.
  *
  * Lifecycle: callers create a scrub handle via stm_scrub_create, drive
  * step-by-step via stm_scrub_step, inspect progress via

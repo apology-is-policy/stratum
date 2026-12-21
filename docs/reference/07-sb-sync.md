@@ -1234,7 +1234,7 @@ corvus UNWRAP verb (`sync_unwrap_cb`). Strictly "new dataset" — same
 
 ```c
 stm_pool  *stm_sync_pool (const stm_sync *s);        // P5-5-α scrub
-stm_alloc *stm_sync_alloc(const stm_sync *s, uint16_t dev);
+stm_alloc *stm_sync_alloc(const stm_sync *s, uint16_t dev);  // no lock
 
 stm_status stm_sync_evacuation_step (s, target, survivor, &old_paddr, &new_paddr);
 stm_status stm_sync_remove_device   (s, device_id, redundancy_floor);
