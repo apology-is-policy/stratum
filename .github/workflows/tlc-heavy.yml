@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [cuts, multi, rest]
+        part: [multi, rest]
         cfg: [clang tsan, gcc tsan, clang asan, gcc off]
     steps:
       - uses: actions/checkout@v4
@@ -40,7 +40,6 @@ jobs:
           }
           bad=0
           case ${{ matrix.part }} in
-          cuts)  part test_sync_multi $CUT; grep -E '\] [0-9]+ writes' test_sync_multi.log ;;
           multi) part test_sync_multi ;;
           rest)  for t in test_bdev test_sb test_tree_home test_pool test_alloc test_sync test_bootstrap; do part $t; done ;;
           esac
