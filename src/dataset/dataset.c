@@ -298,14 +298,6 @@ static inline pthread_mutex_t *dataset_lock(const stm_dataset_index *idx) {
 /* Internal helpers (caller must hold idx->lock).                     */
 /* ------------------------------------------------------------------ */
 
-/*
- * Find the slot for id, returning the slot index or SIZE_MAX if id is
- * not allocated. Linear scan is acceptable for MVP scale.
- *
- * Note: an "allocated" slot may be PRESENT or ABSENT; lookup callers
- * should additionally check slot->present for PRESENT semantics.
- */
-
 /* 9.7-impl-1c: forward decls — definitions sit alongside the public
  * stm_dataset_index_get_engine / _close_engine API below set_crypt_ctx.
  * Forward-declared here so the early users (close / destroy / load_at
@@ -322,11 +314,24 @@ static bool slot_engine_pinned(const dataset_slot *slot)
     return slot->pending_flush || slot->engine_busy;
 }
 
-static size_t find_slot_locked(const stm_dataset_index *idx, uint64_t id) {
-    for (size_t i = 0; i < idx->slots_len; i++) {
-        if (idx->slots[i]->e.id == id) return i;
+/* The index of id's slot among `n`, or SIZE_MAX. Slots ascend by id: a
+ * new one takes next_id, above them all, and a load sorts them. */
+static size_t slot_index(dataset_slot *const *slots, size_t n, uint64_t id) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        if (slots[mid]->e.id < id) lo = mid + 1u;
+        else hi = mid;
     }
-    return (size_t)-1;
+    return lo < n && slots[lo]->e.id == id ? lo : (size_t)-1;
+}
+
+/*
+ * Note: an "allocated" slot may be PRESENT or ABSENT; lookup callers
+ * should additionally check slot->present for PRESENT semantics.
+ */
+static size_t find_slot_locked(const stm_dataset_index *idx, uint64_t id) {
+    return slot_index(idx->slots, idx->slots_len, id);
 }
 
 /*
@@ -2480,14 +2485,10 @@ stm_status stm_dataset_index_set_next_id(stm_dataset_index *idx,
                                             uint64_t next_id) {
     if (!idx) return STM_EINVAL;
     must_lock(&idx->lock);
-    /* Refuse to push next_id below any present id + 1 — would break
-     * IdMonotonic on subsequent creates. Equal-or-greater advance is OK. */
-    uint64_t max_present = 0;
-    for (size_t i = 0; i < idx->slots_len; i++) {
-        if (!idx->slots[i]->present) continue;
-        if (idx->slots[i]->e.id > max_present) max_present = idx->slots[i]->e.id;
-    }
-    if (next_id <= max_present) {
+    /* Refuse to push next_id below any slot's id + 1, destroyed or not —
+     * would break IdMonotonic on subsequent creates, and the slots' order.
+     * Equal-or-greater advance is OK. */
+    if (next_id <= idx->slots[idx->slots_len - 1u]->e.id) {
         must_unlock(&idx->lock);
         return STM_EINVAL;
     }
@@ -2725,12 +2726,23 @@ static int ds_load_iter(const void *k, size_t klen,
     return 0;
 }
 
-/* R31 P2-2 + P2-3: structural validation of the load-at shadow.
+/* By parent, then name: siblings of one name come together. */
+static int ds_slot_by_name(const void *a, const void *b)
+{
+    const stm_dataset_entry *x = &(*(dataset_slot *const *)a)->e;
+    const stm_dataset_entry *y = &(*(dataset_slot *const *)b)->e;
+    if (x->parent_id != y->parent_id) return x->parent_id < y->parent_id ? -1 : 1;
+    if (x->name_len != y->name_len) return x->name_len < y->name_len ? -1 : 1;
+    return memcmp(x->name, y->name, x->name_len);
+}
+
+/* R31 P2-2 + P2-3: structural validation of the load-at shadow, whose
+ * slots ascend by id.
  * Catches trees that decode byte-clean but violate dataset.tla
  * invariants — orphan parent, sibling-name collision, cycle in parent
  * chain, root with non-zero parent_id. Returns STM_ECORRUPT on any
  * violation; STM_OK if every present slot honors ForestStructure +
- * SiblingNameUnique + RootInvariant. O(N²); fine for MVP scale. */
+ * SiblingNameUnique + RootInvariant. */
 static stm_status ds_validate_shadow(const ds_load_ctx *lc) {
     /* Pass 1: per-slot local checks. */
     for (size_t i = 0; i < lc->shadow_len; i++) {
@@ -2768,55 +2780,48 @@ static stm_status ds_validate_shadow(const ds_load_ctx *lc) {
          * registered at sync_open + sync_create); the check here
          * never carried correctness weight, only a flawed sanity
          * gate. */
-        /* Parent must reference an existing shadow slot. */
-        bool parent_found = false;
-        for (size_t j = 0; j < lc->shadow_len; j++) {
-            if (lc->shadow_slots[j]->e.id == si->e.parent_id) {
-                parent_found = true;
+    }
+
+    dataset_slot **byname = malloc((lc->shadow_len + 1u) * sizeof *byname);
+    uint8_t *rooted = calloc(lc->shadow_len + 1u, 1u);
+    stm_status rc = byname && rooted ? STM_OK : STM_ENOMEM;
+
+    /* Pass 2: every present slot's parent chain must reach root within
+     * ≤ shadow_len steps, over slots that exist. One that does marks its
+     * slots, where a later chain may end, so each slot is stepped over
+     * twice at most. */
+    for (size_t i = 0; rc == STM_OK && i < lc->shadow_len; i++) {
+        if (!lc->shadow_slots[i]->present) continue;
+        size_t at = i, hops = 0;
+        while (!rooted[at]) {
+            const stm_dataset_entry *e = &lc->shadow_slots[at]->e;
+            if (e->id == STM_DATASET_ROOT_ID) break;
+            at = slot_index(lc->shadow_slots, lc->shadow_len, e->parent_id);
+            if (at == (size_t)-1 || ++hops > lc->shadow_len) {
+                rc = STM_ECORRUPT;             /* no parent, or a cycle */
                 break;
             }
         }
-        if (!parent_found) return STM_ECORRUPT;
-    }
-
-    /* Pass 2: cycle detection — every present slot's parent chain must
-     * reach root within ≤ shadow_len steps. */
-    for (size_t i = 0; i < lc->shadow_len; i++) {
-        const dataset_slot *si = lc->shadow_slots[i];
-        if (!si->present) continue;
-        uint64_t cur = si->e.id;
-        bool reached_root = false;
-        for (size_t hops = 0; hops <= lc->shadow_len; hops++) {
-            if (cur == STM_DATASET_ROOT_ID) { reached_root = true; break; }
-            if (cur == STM_DATASET_NO_PARENT) return STM_ECORRUPT;
-            bool found = false;
-            for (size_t j = 0; j < lc->shadow_len; j++) {
-                if (lc->shadow_slots[j]->e.id == cur) {
-                    cur = lc->shadow_slots[j]->e.parent_id;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return STM_ECORRUPT;
+        for (size_t k = i; rc == STM_OK && !rooted[k]; ) {
+            const stm_dataset_entry *e = &lc->shadow_slots[k]->e;
+            rooted[k] = 1u;
+            if (e->id == STM_DATASET_ROOT_ID) break;
+            k = slot_index(lc->shadow_slots, lc->shadow_len, e->parent_id);
         }
-        if (!reached_root) return STM_ECORRUPT;  /* cycle */
     }
 
     /* Pass 3: sibling-name uniqueness (per parent_id). */
-    for (size_t i = 0; i < lc->shadow_len; i++) {
-        const dataset_slot *si = lc->shadow_slots[i];
-        if (!si->present) continue;
-        for (size_t j = i + 1; j < lc->shadow_len; j++) {
-            const dataset_slot *sj = lc->shadow_slots[j];
-            if (!sj->present) continue;
-            if (si->e.parent_id != sj->e.parent_id) continue;
-            if (si->e.name_len != sj->e.name_len) continue;
-            if (memcmp(si->e.name, sj->e.name, si->e.name_len) == 0)
-                return STM_ECORRUPT;
-        }
-    }
+    size_t n = 0;
+    for (size_t i = 0; rc == STM_OK && i < lc->shadow_len; i++)
+        if (lc->shadow_slots[i]->present) byname[n++] = lc->shadow_slots[i];
+    if (n > 1u) qsort(byname, n, sizeof *byname, ds_slot_by_name);
+    for (size_t i = 1; i < n; i++)
+        if (ds_slot_by_name(&byname[i - 1u], &byname[i]) == 0)
+            rc = STM_ECORRUPT;
 
-    return STM_OK;
+    free(byname);
+    free(rooted);
+    return rc;
 }
 
 stm_status stm_dataset_index_load_at(stm_dataset_index *idx,
@@ -2880,6 +2885,9 @@ stm_status stm_dataset_index_load_at(stm_dataset_index *idx,
         return STM_ECORRUPT;
     }
 
+    qsort(lc.shadow_slots, lc.shadow_len, sizeof *lc.shadow_slots,
+          ds_slot_by_id);
+
     /* R31 P2-2 + P2-3: full structural validation against dataset.tla
      * invariants before committing to in-RAM state. */
     stm_status vs = ds_validate_shadow(&lc);
@@ -2888,8 +2896,6 @@ stm_status stm_dataset_index_load_at(stm_dataset_index *idx,
         must_unlock(&idx->lock);
         return vs;
     }
-    qsort(lc.shadow_slots, lc.shadow_len, sizeof *lc.shadow_slots,
-          ds_slot_by_id);
 
     /* Atomic swap: replace in-RAM slots[] with the validated shadow.
      * 9.7-impl-1c: defense-in-depth — close any engines on existing

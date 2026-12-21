@@ -53,8 +53,8 @@ struct stm_btree_mt; typedef struct stm_btree_mt stm_btree_mt;
  * the key schema, which holds the metadata key itself (ARCH 7.7.3); that
  * one goes through the _plain functions at the end of this header.
  *
- *   metadata_key  — 32-byte pool key generated at sync_create and
- *                    persisted in ub_key_schema[0..32] (P4-3a). Borrowed.
+ *   metadata_key  — 32-byte pool key generated at sync_create and kept,
+ *                    wrapped, in the key schema. Borrowed.
  *   pool_uuid     — bound into both the nonce (uniqueness across pools)
  *                    and the AD (cross-pool replay rejection).
  *   device_uuid   — bound into the AD so a node written to device X
@@ -321,13 +321,15 @@ stm_status stm_btree_store_walk_paddrs(uint64_t root_paddr, uint64_t root_gen,
  *
  * serialize takes the entries themselves, in strictly ascending key order
  * (STM_EINVAL otherwise); deserialize hands them to `cb` in that order,
- * STM_ECORRUPT where a tree's are not. A nonzero return of `cb` ends the
- * entries, and deserialize then answers STM_OK. A tree that fits one leaf
+ * STM_ECORRUPT where a tree's are not, or where its shape is one serialize
+ * never writes: an internal root over fewer than two leaves, or over an
+ * empty one. A nonzero return of `cb` ends the load there, and deserialize
+ * then answers STM_OK. A tree that fits one leaf
  * is that leaf, byte for byte what stm_btnode_leaf_encode gives.
  * `*out_internal` (may be NULL; set on STM_OK) says whether the root is an
  * internal node. No gen is asked for: it is bound to nothing here.
- * deserialize reads each node once and serialize reserves each once, so
- * the caller's vtable sees the whole tree: its owner keeps that list to
+ * A load to the end reads each node once and serialize reserves each once,
+ * so the caller's vtable sees the whole tree: its owner keeps that list to
  * free the tree by, and needs no walk.
  */
 STM_MUST_USE

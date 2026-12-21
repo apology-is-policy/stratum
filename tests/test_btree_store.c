@@ -16,6 +16,7 @@
 #include <stratum/btnode.h>
 #include <stratum/btree_store.h>
 #include <stratum/crypto.h>
+#include <stratum/super.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,6 +57,8 @@ typedef struct {
     size_t   max;          /* reserve returns ENOSPC when next >= max */
     size_t   fail_write;   /* the write to refuse, from 1; 0 none */
     size_t   writes;
+    size_t   reads;
+    size_t   bad_read;     /* the paddr + 1 whose read fails; 0 none */
     size_t   frees;
     uint8_t  freed[16];    /* times each of the first paddrs was freed */
 } mem_store;
@@ -104,6 +107,8 @@ static stm_status mem_read(void *ctx, uint64_t paddr,
     mem_store *m = ctx;
     if (paddr >= m->next)                return STM_EINVAL;
     if (len   != STM_BTNODE_SIZE)        return STM_EINVAL;
+    m->reads++;
+    if (paddr + 1u == m->bad_read)       return STM_EIO;
     memcpy(buf, m->slots + paddr * STM_BTNODE_SIZE, len);
     return STM_OK;
 }
@@ -611,12 +616,6 @@ STM_TEST(bstore_plain_two_levels_round_trip)
     STM_ASSERT(internal && !s.bad);
     STM_ASSERT_EQ(s.n, 300u);
 
-    /* Stopped in the first leaf: no entry of a later one either. */
-    plain_seen part = { .want = &p, .stop_at = 5 };
-    STM_ASSERT_OK(stm_btree_store_deserialize_plain(root, csum, &MEM_VT, &m,
-                                                      plain_cb, &part, NULL));
-    STM_ASSERT_EQ(part.n, 5u);
-
     /* A wrong root csum hands out nothing. */
     csum[0] ^= 1u;
     plain_seen none = { .want = &p };
@@ -625,6 +624,132 @@ STM_TEST(bstore_plain_two_levels_round_trip)
                    STM_ECORRUPT);
     STM_ASSERT_EQ(none.n, 0u);
     STM_ASSERT_EQ(m.frees, 0u);
+    plain_free(&p);
+    mem_store_destroy(&m);
+}
+
+/* A load whose callback stops it reads no later leaf, so that one's error
+ * cannot stand in for the callback's; a load that wants them all meets it. */
+STM_TEST(bstore_a_stopped_load_reads_no_later_leaf)
+{
+    mem_store m = { .max = 16 };
+    plain_set p = plain_make(300, 1200);
+    uint64_t root = 0;
+    uint8_t csum[32];
+    STM_ASSERT_OK(stm_btree_store_serialize_plain(p.e, 300, 77, 0, &MEM_VT, &m,
+                                                    &root, csum, NULL));
+    STM_ASSERT_EQ(m.next, 4u);
+    m.bad_read = 3;                     /* the last leaf */
+    plain_seen all = { .want = &p };
+    STM_ASSERT_ERR(stm_btree_store_deserialize_plain(root, csum, &MEM_VT, &m,
+                                                       plain_cb, &all, NULL),
+                   STM_EIO);
+    STM_ASSERT_EQ(m.reads, 4u);
+    const size_t first = all.n / 2u;    /* an even fill: two whole leaves */
+    for (size_t leaf = 1; leaf <= 2; leaf++) {
+        /* At a leaf's last entry, and past the first of the next. */
+        plain_seen part = { .want = &p, .stop_at = first * leaf };
+        m.reads = 0;
+        STM_ASSERT_OK(stm_btree_store_deserialize_plain(root, csum, &MEM_VT,
+                                                          &m, plain_cb, &part,
+                                                          NULL));
+        STM_ASSERT_EQ(part.n, first * leaf);
+        STM_ASSERT_EQ(m.reads, 1u + leaf);
+    }
+    plain_free(&p);
+    mem_store_destroy(&m);
+}
+
+/* A leaf of `n` entries written at the next slot: its paddr. */
+static uint64_t plain_leaf(mem_store *m, const stm_btnode_entry *e, uint32_t n)
+{
+    uint64_t at = 0;
+    STM_ASSERT_OK(mem_reserve(m, &at));
+    STM_ASSERT_OK(stm_btnode_leaf_encode(e, n, 77, 0,
+                                           m->slots + at * STM_BTNODE_SIZE,
+                                           STM_BTNODE_SIZE));
+    return at;
+}
+
+/* An internal root over the `n` nodes at `kid`, each named with `kind` and
+ * the csum it has: loads it, counting the entries handed out. */
+static stm_status plain_load_over(mem_store *m, const uint64_t *kid,
+                                  uint32_t n, stm_bptr_kind kind, size_t *seen)
+{
+    uint8_t kids[4 * STM_BTNODE_CHILD_BPTR_SIZE], keys[4][16] = { { 0 } };
+    stm_btnode_pivot piv[4];
+    memset(piv, 0, sizeof piv);
+    STM_ASSERT(n >= 1u && n <= 4u);
+    for (uint32_t i = 0; i < n; i++) {
+        stm_bptr bp;
+        memset(&bp, 0, sizeof bp);
+        bp.bp_paddr = stm_store_le64(kid[i]);
+        bp.bp_kind  = (uint8_t)kind;
+        memcpy(bp.bp_csum, m->slots + (kid[i] + 1u) * STM_BTNODE_SIZE - 32u, 32);
+        memcpy(kids + i * sizeof bp, &bp, sizeof bp);
+        be32(i + 1u, keys[i] + 12);
+        piv[i].key     = keys[i];
+        piv[i].key_len = 16;
+    }
+    uint64_t root = 0;
+    uint8_t csum[32];
+    STM_ASSERT_OK(mem_reserve(m, &root));
+    uint8_t *img = m->slots + root * STM_BTNODE_SIZE;
+    STM_ASSERT_OK(stm_btnode_internal_encode(piv, n - 1u, kids, n * sizeof(stm_bptr),
+                                               77, 0, img, STM_BTNODE_SIZE));
+    memcpy(csum, img + STM_BTNODE_SIZE - 32u, 32);
+    bool internal = false;
+    *seen = 0;
+    stm_status s = stm_btree_store_deserialize_plain(root, csum, &MEM_VT, m,
+                                                       count_cb, seen, &internal);
+    STM_ASSERT_EQ(internal, s == STM_OK);
+    return s;
+}
+
+/* Trees sound node by node that serialize never writes: each is refused,
+ * and the one shape it does write, made by the same hands, loads. */
+STM_TEST(bstore_plain_refuses_a_shape_no_serialize_writes)
+{
+    mem_store m = { .max = 64 };
+    plain_set p = plain_make(6, 100);
+    size_t seen = 0;
+    const uint64_t a = plain_leaf(&m, p.e, 3), b = plain_leaf(&m, p.e + 3, 3);
+    const uint64_t empty = plain_leaf(&m, NULL, 0);
+
+    uint64_t kid[4] = { a, b };
+    STM_ASSERT_OK(plain_load_over(&m, kid, 2, STM_BPTR_KIND_LEAF, &seen));
+    STM_ASSERT_EQ(seen, 6u);
+    const uint64_t inner = m.next - 1u;         /* that root, a sound node */
+
+    STM_ASSERT_ERR(plain_load_over(&m, kid, 1, STM_BPTR_KIND_LEAF, &seen),
+                   STM_ECORRUPT);
+    kid[2] = empty;
+    STM_ASSERT_ERR(plain_load_over(&m, kid, 3, STM_BPTR_KIND_LEAF, &seen),
+                   STM_ECORRUPT);
+    kid[2] = inner;
+    STM_ASSERT_ERR(plain_load_over(&m, kid, 3, STM_BPTR_KIND_LEAF, &seen),
+                   STM_ECORRUPT);
+    STM_ASSERT_ERR(plain_load_over(&m, kid, 2, STM_BPTR_KIND_INTERNAL, &seen),
+                   STM_ENOTSUPPORTED);
+    STM_ASSERT_EQ(seen, 0u);
+
+    /* Out of key order: across leaves, one leaf twice, within one. */
+    kid[0] = b;
+    kid[1] = a;
+    STM_ASSERT_ERR(plain_load_over(&m, kid, 2, STM_BPTR_KIND_LEAF, &seen),
+                   STM_ECORRUPT);
+    STM_ASSERT_EQ(seen, 3u);
+    kid[0] = a;
+    STM_ASSERT_ERR(plain_load_over(&m, kid, 2, STM_BPTR_KIND_LEAF, &seen),
+                   STM_ECORRUPT);
+    STM_ASSERT_EQ(seen, 3u);
+    stm_btnode_entry t = p.e[4];
+    p.e[4] = p.e[5];
+    p.e[5] = t;
+    kid[1] = plain_leaf(&m, p.e + 3, 3);
+    STM_ASSERT_ERR(plain_load_over(&m, kid, 2, STM_BPTR_KIND_LEAF, &seen),
+                   STM_ECORRUPT);
+    STM_ASSERT_EQ(seen, 5u);
     plain_free(&p);
     mem_store_destroy(&m);
 }

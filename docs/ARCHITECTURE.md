@@ -1770,7 +1770,7 @@ Decisions taken in this section:
 - **Support both AEAD modes** — AEGIS-256 by default on hardware with AES acceleration (x86-64 + AES-NI, ARMv8 + crypto extensions); XChaCha20-SIV as fallback and as explicit-override option. Detected at pool creation, settable per-dataset.
 - **Three-level logical key hierarchy**: (1) wrap key at agent, (2) dataset key stored wrapped in the key-schema sub-tree, (3) per-object logical key derived from dataset key + AD context. Only (1) and (2) are physical keys; (3) is derivation at encrypt/decrypt time.
 - **Key agent named `janus`** (§7.9) — separate process, 9P synthetic FS, one binary, pluggable backends.
-- **Key-schema is its own Merkle-chained sub-tree** (§7.7.3) — not inlined in the uberblock. 1192-byte PQ-hybrid wrapped keys don't fit the 512-byte `ub_key_schema` field; a dedicated tree scales to arbitrary dataset + rotation counts and reuses the existing btree_store / AEAD / Merkle machinery.
+- **Key-schema is its own Merkle-chained sub-tree** (§7.7.3) — not inlined in the uberblock. 1192-byte PQ-hybrid wrapped keys don't fit the 512-byte `ub_key_schema` field; a dedicated tree holds about 160 000 of them and reuses the existing btree_store and Merkle machinery, its nodes in plaintext.
 - **AD struct layout** extends v1's to multi-device + dataset: see §7.6.
 - **Retired-key list** in the sub-tree: old dataset keys kept for reading historical data without forcing re-encryption on rotation.
 - **Merkle over ALL metadata**: every metadata block is in the Merkle tree, rooted at the uberblock. Key-schema is the fifth root after main / alloc / snap / cas.
@@ -1825,7 +1825,7 @@ Three-level logical structure:
   wrapped_D_i = HPKE-seal(wrap_key_pk, D_i)
   ```
   Where HPKE (RFC 9180) is instantiated with the hybrid KEM: X25519 || ML-KEM-768, plus XChaCha20-Poly1305 AEAD for the wrapping. Wrapped form is ~1192 bytes per key (32-byte dek + 1160-byte overhead).
-- Stored in the **key-schema sub-tree** (§7.7.3), rooted from `ub_key_schema`. The tree scales to arbitrary dataset counts and rotation histories; the 512-byte uberblock field itself only holds a header + bptr to the tree root.
+- Stored in the **key-schema sub-tree** (§7.7.3), rooted from `ub_key_schema`. The tree holds about 160 000 keys over every dataset and its rotations; the 512-byte uberblock field itself only holds a header + bptr to the tree root.
 - Key rotation generates a new D_i, marks the old as "retired" (§7.7).
 
 #### 7.3.3 Per-object logical key
@@ -2036,8 +2036,8 @@ Wrapped PQ-hybrid keys are ~1192 bytes each, which is too large to store directl
 
 - Same on-disk node format as the allocator tree (§6.3) — reuses `stm_btnode` and `stm_btree_store`, in the store's plaintext form (no AEGIS-256 wrapping; see "Node-level confidentiality" below).
 - Key: 16-byte composite `(be64 dataset_id, be64 key_id)`, big-endian so that byte order is numeric order. `key_id` monotonically increases per dataset; rotation inserts a new `(dataset_id, key_id+1)` entry and marks the previous one retired via a state byte in the value.
-- Value: `state(1) || flags(1) || reserved(6) || wrapped_key(~1192 bytes)`. `state ∈ {CURRENT, RETIRED, PRUNING}`; `CURRENT` entries are the active encryption key for new writes; `RETIRED` entries remain unwrappable for reading historical data; `PRUNING` marks a retired key undergoing re-encryption-sweep before deletion.
-- Scale: at `STM_BTNODE_PAYLOAD_MAX = 130912` bytes per leaf ÷ (~16 + ~1200) ≈ 107 wrapped keys per leaf. An internal root holds a 64-byte bptr per leaf and a 16-byte pivot between each two, so up to 1558 leaves: about 160 000 PQ-wrapped keys in two levels, which is where the tree stops (`STM_ENOSPC` to the operation that would add the next key). Real pools (dozens of datasets × a few rotations each) stay inside one leaf. A commit that finds the schema changed writes the whole tree anew.
+- Value: `state(1) || flags(1) || wrapper(1) || corvus_path_len(1) || reserved(4) || corvus_path(0..255) || wrapped_key(~1192 bytes)`. `state ∈ {CURRENT, RETIRED, PRUNING}`; `CURRENT` entries are the active encryption key for new writes; `RETIRED` entries remain unwrappable for reading historical data; `PRUNING` marks a retired key undergoing re-encryption-sweep before deletion.
+- Scale: at `STM_BTNODE_PAYLOAD_MAX = 130912` bytes per leaf ÷ 1224 (an 8-byte entry header, a 16-byte key, a 1200-byte value) = 106 wrapped keys per leaf. An internal root holds a 64-byte bptr per leaf and a 16-byte pivot between each two, so up to 1558 leaves: about 160 000 PQ-wrapped keys in two levels, which is where the tree stops (`STM_ENOSPC` to the operation that would add the next key). Real pools (dozens of datasets × a few rotations each) stay inside one leaf. A commit that finds the schema changed writes the whole tree anew.
 
 **Merkle integration**: the key-schema root's `bp_csum` is the fifth input to `ub_merkle_root` (§7.11.3). Tamper on any wrapped key → mount-time Merkle check fails.
 

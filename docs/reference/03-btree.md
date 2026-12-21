@@ -255,7 +255,7 @@ Spec-to-code:
 | `test_btree_mt` | ~10 | Wrapper sanity + concurrent-read / writer-exclusion stress. |
 | `test_btree_lf` | 26 | INSERT / DELETE / BASE delta chain; CAS contention; helping consolidation; multi-leaf concurrent stress; SPLIT 3-CAS protocol; MERGE 4-CAS protocol; MERGE-then-reinsert; rightmost-merge edge cases; bounded stress under TSan; observability accessors under EBR. The long stress variant runs `STM_BT_LF_LONG_SEC` seconds (default 2s; operators run hours). |
 | `test_btnode` | 20 | On-disk 4 KiB node encoding: leaf entry layout, internal pivot layout, common header, csum/AEAD-tag slot. |
-| `test_btree_store` | 17 | AEAD-encrypted tree serialize + verify + Merkle walk; tampered ciphertext detected; tampered paddr detected; cross-pool key refuses. |
+| `test_btree_store` | 19 | AEAD-encrypted tree serialize + verify + Merkle walk; tampered ciphertext detected; tampered paddr detected; cross-pool key refuses. The plaintext form: byte for byte the leaf encoding, two levels, the largest tree; a stopped load reads no later leaf; a shape or a key order no serialize writes refuses; a failed serialize frees each node it reserved. |
 
 ## Status
 

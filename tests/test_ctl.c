@@ -1524,6 +1524,171 @@ STM_TEST(ctl_c1_datasets_readdir_lists_root_dataset)
     STM_ASSERT_OK(stm_fs_unmount(fs));
 }
 
+/* A server on `fs`'s ctl with the directory `path` open at fid 11. */
+typedef struct { stm_ctl *c; stm_ctl_conn *cn; stm_lp9_server *s; } ctl_dir;
+
+static void ctl_dir_open(ctl_dir *d, stm_fs *fs, uint16_t n, const char **path)
+{
+    d->c = NULL;
+    d->cn = NULL;
+    STM_ASSERT_OK(stm_ctl_create(fs, &d->c));
+    d->s = make_ctl_server(d->c, &d->cn);
+    do_handshake(d->s, 10);
+    uint8_t req[RBUF], resp[RBUF];
+    uint32_t rlen = 0;
+    uint32_t sz = build_twalk(req, 2, 10, 11, n, path);
+    STM_ASSERT_OK(stm_lp9_server_handle(d->s, req, sz, resp, sizeof resp, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_LP9_RWALK);
+    sz = build_topen(req, 3, 11, STM_LP9_O_RDONLY);
+    STM_ASSERT_OK(stm_lp9_server_handle(d->s, req, sz, resp, sizeof resp, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_LP9_RLOPEN);
+}
+
+static void ctl_dir_close(ctl_dir *d)
+{
+    stm_lp9_server_destroy(d->s);
+    stm_ctl_conn_destroy(d->cn);
+    stm_ctl_destroy(d->c);
+}
+
+/* One reply of the open directory's listing, from `*cookie`, which it moves
+ * to the last entry's: counts each name that is a number below `cap` in
+ * `seen` and the others in `*other`. False once the listing is at its end. */
+static bool ctl_dir_page(ctl_dir *d, uint64_t *cookie, uint8_t *seen,
+                         uint64_t cap, uint32_t *other)
+{
+    uint8_t req[64];
+    static uint8_t resp[RBUF];
+    uint32_t rlen = 0;
+    uint32_t sz = build_treaddir(req, 4, 11, *cookie, 8192);
+    STM_ASSERT_OK(stm_lp9_server_handle(d->s, req, sz, resp, sizeof resp, &rlen));
+    STM_ASSERT_EQ(resp[4], STM_LP9_RREADDIR);
+    const uint32_t count = load_u32(resp + 7);
+    const uint8_t *q = resp + 11, *end = q + count;
+    while (q < end) {
+        const uint64_t at = load_u64(q + STM_LP9_QID_SIZE);
+        const uint8_t *np = q + STM_LP9_QID_SIZE + 8u + 1u;
+        const uint16_t nl = load_u16(np);
+        uint64_t id = 0;
+        bool digits = nl > 0;
+        for (uint16_t i = 0; i < nl; i++) {
+            const uint8_t ch = np[2 + i];
+            if (ch < '0' || ch > '9') digits = false;
+            else id = id * 10u + (uint64_t)(ch - '0');
+        }
+        STM_ASSERT(at > *cookie && at <= (uint64_t)INT64_MAX);
+        *cookie = at;
+        if (digits && id < cap) seen[id]++;
+        else (*other)++;
+        q = np + 2 + nl;
+    }
+    return count > 0;
+}
+
+/* Every dataset is listed, however many there are, and one destroyed while
+ * a client is between two replies takes no other's name with it. */
+STM_TEST(ctl_datasets_listing_is_whole_past_a_thousand_and_a_destroy)
+{
+    enum { N = 1100 };                          /* ids 1 to N */
+    make_tmp("ctl_many_ds");
+    stm_fs_format_opts fopts = default_format_opts();
+    fopts.device_size_bytes    = UINT64_C(256) << 20;
+    fopts.bootstrap_size_bytes = UINT64_C(128) << 20;
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    char name[16];
+    for (uint64_t i = 2; i <= N; i++) {
+        uint64_t id = 0;
+        snprintf(name, sizeof name, "d%u", (unsigned)i);
+        STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, name, &id));
+        STM_ASSERT_EQ(id, i);
+    }
+
+    static uint8_t seen[N + 2];
+    memset(seen, 0, sizeof seen);
+    uint32_t other = 0;
+    uint64_t cookie = 0, late = 0;
+    ctl_dir d;
+    const char *path[] = { "datasets" };
+    ctl_dir_open(&d, fs, 1, path);
+    STM_ASSERT(ctl_dir_page(&d, &cookie, seen, sizeof seen, &other));
+    STM_ASSERT_EQ(seen[5], 1u);
+    STM_ASSERT_EQ(seen[900], 0u);
+    STM_ASSERT_OK(stm_fs_destroy_dataset(fs, 5, NULL));
+    STM_ASSERT_OK(stm_fs_destroy_dataset(fs, 900, NULL));
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "late", &late));
+    STM_ASSERT_EQ(late, (uint64_t)N + 1u);
+    int pages = 1;
+    while (ctl_dir_page(&d, &cookie, seen, sizeof seen, &other)) pages++;
+    STM_ASSERT(pages > 3);
+    size_t wrong = 0;
+    for (uint64_t id = 1; id <= N + 1u; id++) {
+        const uint8_t want = id == 900u ? 0u : 1u;
+        if (seen[id] != want && wrong++ < 4u)
+            printf("  info: dataset %u listed %u times\n", (unsigned)id,
+                   (unsigned)seen[id]);
+    }
+    STM_ASSERT_EQ(wrong, 0u);
+    STM_ASSERT_EQ(other, 1u);                   /* provision-dek */
+    ctl_dir_close(&d);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+}
+
+/* The same of a dataset's snapshots, among another dataset's. */
+STM_TEST(ctl_snapshots_listing_is_whole_past_a_thousand_and_a_delete)
+{
+    enum { N = 2400 };                          /* odd ids are dataset 1's */
+    make_tmp("ctl_many_snaps");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    uint64_t two = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "two", &two));
+    stm_snapshot_index *sidx = stm_sync_snapshot_index(stm_fs_sync(fs));
+    STM_ASSERT(sidx != NULL);
+    char name[16];
+    for (uint64_t i = 1; i <= N; i++) {
+        uint64_t id = 0;
+        snprintf(name, sizeof name, "s%u", (unsigned)i);
+        STM_ASSERT_OK(stm_snapshot_create(sidx, i % 2u ? 1u : two, name, 0, 0,
+                                          NULL, 0, &id));
+        STM_ASSERT_EQ(id, i);
+    }
+
+    static uint8_t seen[N + 1];
+    memset(seen, 0, sizeof seen);
+    uint32_t other = 0;
+    uint64_t cookie = 0;
+    ctl_dir d;
+    const char *path[] = { "datasets", CTL_TEST_DATASET_ROOT_ID, "snapshots" };
+    ctl_dir_open(&d, fs, 3, path);
+    STM_ASSERT(ctl_dir_page(&d, &cookie, seen, sizeof seen, &other));
+    STM_ASSERT_EQ(seen[5], 1u);
+    uint64_t *freed = NULL;
+    uint8_t *chunks = NULL;
+    size_t nf = 0, nc = 0;
+    STM_ASSERT_OK(stm_snapshot_delete(sidx, 5, &freed, &nf, &chunks, &nc, NULL,
+                                      NULL));
+    free(freed);
+    free(chunks);
+    while (ctl_dir_page(&d, &cookie, seen, sizeof seen, &other)) { }
+    size_t wrong = 0;
+    for (uint64_t id = 1; id <= N; id++)
+        if (seen[id] != id % 2u && wrong++ < 4u)
+            printf("  info: snapshot %u listed %u times\n", (unsigned)id,
+                   (unsigned)seen[id]);
+    STM_ASSERT_EQ(wrong, 0u);
+    STM_ASSERT_EQ(other, 0u);
+    ctl_dir_close(&d);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+}
+
 /* The body of /datasets/1/properties as `fs`'s ctl serves it. */
 static void ctl_c1_root_props(stm_fs *fs, char *body, size_t cap)
 {

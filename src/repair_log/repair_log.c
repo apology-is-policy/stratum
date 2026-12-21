@@ -6,7 +6,7 @@
  *   see ARCHITECTURE §7.15.4 for the design intent.
  *   see specs/bptr.tla `LogIntegrity` for the formal invariant.
  *
- * Single-leaf MVP modeled on stm_keyschema:
+ * One leaf:
  *   - Plaintext + Merkle-covered btnode (the trailing 32 bytes
  *     hold the BLAKE3 self-csum, which IS the bp_csum recorded in
  *     the uberblock).
@@ -22,8 +22,7 @@
  * Single-leaf cap: STM_BTNODE_PAYLOAD_MAX (~131 KiB) accommodates
  * ~3200 entries at 8-byte key + 32-byte value + per-entry
  * encoding overhead. Operators that overflow hit STM_ERANGE at
- * commit; multi-leaf graduation is future work (matches
- * keyschema's MVP).
+ * commit; multi-leaf graduation is future work.
  */
 
 #include <stratum/repair_log.h>

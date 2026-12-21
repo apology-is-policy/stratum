@@ -11,7 +11,7 @@
  *   - Holds the pool's wrapped dataset keys. Each entry is a
  *     (dataset_id, key_id) → (state, wrapped_blob) mapping.
  *   - Persists as a plaintext stm_btree_store tree: one leaf up to about
- *     107 entries, an internal root over leaves past that.
+ *     106 entries, an internal root over leaves past that.
  *   - Nodes are plaintext + Merkle-covered via bp_csum; sensitive
  *     bytes (wrapped keys) are AEAD-wrapped by stm_hybrid inside
  *     each entry, so no plaintext key material hits disk.
@@ -205,8 +205,8 @@ stm_status stm_keyschema_reconcile_mark(stm_keyschema *ks,
  * doctrine — the path travels the corvus wire + /ctl/events logs).
  * UTF-8 multi-byte (>= 0x80) is permitted. STM_EINVAL on any
  * violation. STM_ENOSPC, with nothing changed, when the entry would
- * not fit the schema's tree beside the others (about 160 000 of the
- * largest wrapped keys).
+ * not fit the schema's tree beside the others (about 160 000 keys of
+ * 1192 wrapped bytes, 128 000 of the largest entry).
  */
 STM_MUST_USE
 stm_status stm_keyschema_insert_wrapped(stm_keyschema *ks,

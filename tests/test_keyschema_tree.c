@@ -10,6 +10,7 @@
 
 #include <stratum/alloc.h>
 #include <stratum/block.h>
+#include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
 #include <stratum/btnode.h>
 #include <stratum/btree_store.h>
@@ -395,6 +396,38 @@ STM_TEST(ks_tree_commit_that_cannot_free_gives_back_the_new_tree)
     kt_end(&e);
 }
 
+/* The retry of such a commit, once it can free that node, frees again the
+ * three the first one freed: the old tree goes whole, and one tree stays. */
+STM_TEST(ks_tree_retry_frees_what_the_failed_commit_had_freed)
+{
+    kt_env e;
+    kt_nodes v;
+    kt_begin(&e, "kt_refree", TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES);
+    for (uint64_t ds = 1; ds <= 300; ds++) STM_ASSERT_OK(kt_add(e.ks, ds));
+    STM_ASSERT_OK(kt_commit(&e));
+    kt_marked(e.ks, &v);
+    STM_ASSERT_EQ(v.n, 4u);
+    const uint64_t live = kt_live_nodes(&e);
+    STM_ASSERT_OK(stm_bootstrap_free(e.boot, v.p[1], STM_BOOTSTRAP_NODE_BLOCKS,
+                                     e.gen));
+    STM_ASSERT_OK(kt_add(e.ks, 301));
+    STM_ASSERT_ERR(kt_commit(&e), STM_EINVAL);
+
+    /* The sweep takes that part, and a reserve brings it back: the unit is
+     * the old tree's again, whole. */
+    uint64_t x = 0;
+    STM_ASSERT_OK(stm_bootstrap_commit(e.boot, e.gen));
+    STM_ASSERT_OK(stm_bootstrap_reserve(e.boot, STM_BOOTSTRAP_NODE_BLOCKS,
+                                        v.p[1], &x));
+    STM_ASSERT_EQ(x, v.p[1]);
+    STM_ASSERT_OK(kt_commit(&e));
+    kt_reads_back(&e, 1, 1, 301);
+    STM_ASSERT_OK(stm_bootstrap_commit(e.boot, ++e.gen));
+    STM_ASSERT_EQ(kt_held(&e, &v), 0u);
+    STM_ASSERT_EQ(kt_live_nodes(&e), live);
+    kt_end(&e);
+}
+
 /* A commit the bootstrap pool has no room for keeps the root it had and
  * gives back every node it took; the next one, with room, lands. */
 STM_TEST(ks_tree_commit_out_of_space_keeps_the_old_root)
@@ -481,6 +514,12 @@ STM_TEST(ks_tree_full_refuses_the_add_not_the_commit)
                                           sizeof w, path, sizeof path,
                                           &old_id), STM_ENOSPC);
     STM_ASSERT_EQ(old_id, 99u);
+    /* One of the same size in another's place takes no room. */
+    w[0] = 1u;
+    STM_ASSERT_OK(stm_keyschema_insert_wrapped(e.ks, 1, 0, STM_KS_STATE_CURRENT,
+                                                 STM_KS_WRAPPER_CORVUS, w,
+                                                 sizeof w, path, sizeof path));
+    STM_ASSERT_EQ(stm_keyschema_count(e.ks), n);
     STM_ASSERT_OK(kt_commit(&e));
     size_t back = 0;
     STM_ASSERT_OK(kt_load(&e, STM_UB_KEY_SCHEMA_VERSION_TREE, &back));
@@ -679,6 +718,15 @@ STM_TEST(sync_each_uberblock_names_its_schemas_own_version)
     STM_ASSERT(stm_sync_get_dek(k.s, 10, 0, dek) != STM_OK);
     kt_sync_add(k.s, 10, 200);
     STM_ASSERT_OK(stm_sync_commit(k.s));
+    /* The reservation of the commit after that one, in the same session. */
+    kt_sync_add(k.s, 500, 1);
+    STM_ASSERT_OK(stm_sync_commit(k.s));
+    kt_pool_close(&k);
+    kt_drop_newest();
+    STM_ASSERT_EQ(kt_disk_version(), STM_UB_KEY_SCHEMA_VERSION_TREE);
+    kt_pool_open(&k, false);
+    STM_ASSERT_OK(stm_sync_get_dek(k.s, 209, 0, dek));
+    STM_ASSERT(stm_sync_get_dek(k.s, 500, 0, dek) != STM_OK);
     kt_pool_close(&k);
 
     /* The claim of an open that wrote nothing else: the tree. */
@@ -702,8 +750,99 @@ STM_TEST(sync_each_uberblock_names_its_schemas_own_version)
     kt_pool_open(&k, false);
     for (uint64_t i = 0; i < 200; i++)
         STM_ASSERT_OK(stm_sync_get_dek(k.s, 10u + i, 0, dek));
+    /* And of the commit after the one that shrinks it: one leaf. */
+    for (uint64_t i = 1; i < 200; i++) {
+        size_t gone = 0;
+        STM_ASSERT_OK(stm_sync_purge_dataset_keys(k.s, 10u + i, &gone));
+        STM_ASSERT_EQ(gone, 1u);
+    }
+    STM_ASSERT_OK(stm_sync_commit(k.s));
+    kt_sync_add(k.s, 500, 1);
     STM_ASSERT_OK(stm_sync_commit(k.s));
     kt_pool_close(&k);
+    kt_drop_newest();
+    STM_ASSERT_EQ(kt_disk_version(), STM_UB_KEY_SCHEMA_VERSION);
+    kt_pool_open(&k, false);
+    STM_ASSERT_OK(stm_sync_get_dek(k.s, 10, 0, dek));
+    STM_ASSERT(stm_sync_get_dek(k.s, 11, 0, dek) != STM_OK);
+    STM_ASSERT(stm_sync_get_dek(k.s, 500, 0, dek) != STM_OK);
+    STM_ASSERT_OK(stm_sync_commit(k.s));
+    kt_pool_close(&k);
+    unlink(g_tmp_path);
+}
+
+/* The keys 10 to 129 are there, or are not. */
+static void kt_expect(stm_sync *s, bool there)
+{
+    uint8_t dek[32];
+    for (uint64_t ds = 10; ds < 130; ds++)
+        STM_ASSERT_EQ(stm_sync_get_dek(s, ds, 0, dek) == STM_OK, there);
+}
+
+/* The commit that changes the schema's shape, failed at each of its writes
+ * and flushes in turn, then made again in the same session: the pool holds
+ * the new schema; and the uberblock before the last names the old one,
+ * under its own version, whichever try wrote it. */
+static void kt_fail_at_each_write(bool grow)
+{
+    const uint32_t was = grow ? STM_UB_KEY_SCHEMA_VERSION
+                              : STM_UB_KEY_SCHEMA_VERSION_TREE;
+    const uint32_t is  = grow ? STM_UB_KEY_SCHEMA_VERSION_TREE
+                              : STM_UB_KEY_SCHEMA_VERSION;
+    uint32_t retried = 0;
+    bool fired = true;
+    for (int64_t at = 1; fired; at++) {
+        STM_ASSERT(at < 200);
+        if (at >= 200) return;
+        kt_pool k;
+        kt_pool_open(&k, false);
+        kt_expect(k.s, !grow);
+        if (grow) kt_sync_add(k.s, 10, 120);
+        for (uint64_t ds = 10; !grow && ds < 130; ds++) {
+            size_t gone = 0;
+            STM_ASSERT_OK(stm_sync_purge_dataset_keys(k.s, ds, &gone));
+        }
+        stm_bdev_inject_fail_after(k.d, at);
+        stm_status s = stm_sync_commit(k.s);
+        fired = stm_bdev_inject_fired_count(k.d) != 0;
+        stm_bdev_inject_fail_after(k.d, 0);
+        if (s != STM_OK) {
+            STM_ASSERT(fired);
+            s = stm_sync_commit(k.s);
+            STM_ASSERT(s == STM_OK || s == STM_EWEDGED);
+            if (s == STM_OK) retried++;
+        }
+        kt_pool_close(&k);
+        if (s != STM_OK) continue;      /* the next open reads what it left */
+
+        STM_ASSERT_EQ(kt_disk_version(), is);
+        kt_pool_open(&k, false);
+        kt_expect(k.s, grow);
+        kt_pool_close(&k);
+        kt_drop_newest();               /* that open's claim */
+        kt_drop_newest();               /* the commit */
+        STM_ASSERT_EQ(kt_disk_version(), was);
+    }
+    printf("  info: %s: %u retries\n", grow ? "grown" : "shrunk", retried);
+    STM_ASSERT(retried > 4u);
+}
+
+STM_TEST(sync_a_retried_commit_that_changes_the_shape_names_each_schema_right)
+{
+    make_tmp("kt_retry");
+    STM_ASSERT_OK(stm_crypto_init());
+    STM_ASSERT_OK(stm_hybrid_keygen(g_kt_wk.pk, g_kt_wk.sk));
+    kt_pool k;
+    kt_pool_open(&k, true);
+    STM_ASSERT_OK(stm_sync_commit(k.s));
+    kt_pool_close(&k);
+    kt_fail_at_each_write(true);
+
+    kt_pool_open(&k, false);
+    kt_sync_add(k.s, 10, 120);
+    STM_ASSERT_OK(stm_sync_commit(k.s));
+    kt_pool_close(&k);
+    kt_fail_at_each_write(false);
     unlink(g_tmp_path);
 }
 

@@ -7,7 +7,7 @@
  *
  * On disk the schema is a stm_btree_store tree in its plaintext form,
  * rewritten whole by each commit that finds it changed: one leaf of about
- * 107 PQ-wrapped keys, or an internal root over up to
+ * 106 PQ-wrapped keys, or an internal root over up to
  * STM_BTREE_STORE_LEAVES_MAX leaves (about 160 000 keys). In RAM it is an
  * array sorted by (dataset_id, key_id).
  *
@@ -393,8 +393,8 @@ void stm_keyschema_close(stm_keyschema *ks)
 
 /* ========================================================================= */
 /* Store: the schema's nodes, whole bootstrap units on device 0. A load      */
-/* reads each node of its tree once and a commit reserves each once, so       */
-/* `fresh` ends as the tree's nodes.                                          */
+/* reads each node of its tree once (btree_store.h) and a commit reserves     */
+/* each once, so `fresh` ends as the tree's nodes.                            */
 /* ========================================================================= */
 
 /* Make room for one more node, so that the add after it cannot fail. */

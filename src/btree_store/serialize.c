@@ -289,7 +289,7 @@ static stm_status emit_node(uint64_t gen, const stm_btree_store_vtable *vt,
  * image. The Merkle check runs before the decrypt: it catches a changed
  * ciphertext, and a well-formed node put in another's place; a changed
  * tag alone is the decrypt's to catch. A plaintext node's trailing 32
- * bytes are its self-csum and must be `expected` too. */
+ * bytes are its self-csum, which its decode checks. */
 static stm_status load_node(uint64_t paddr, uint64_t gen,
                               const uint8_t expected[32],
                               const stm_btree_store_vtable *vt, void *ctx,
@@ -306,8 +306,6 @@ static stm_status load_node(uint64_t paddr, uint64_t gen,
         s = stm_btree_node_decrypt(cx, paddr, gen, buf, STM_BTNODE_SIZE);
         if (s != STM_OK) return s;
         restore_plaintext_self_csum(buf);
-    } else if (memcmp(buf + CT_LEN, expected, 32) != 0) {
-        return STM_ECORRUPT;
     }
     return stm_btnode_peek(buf, STM_BTNODE_SIZE, out_info);
 }
@@ -522,9 +520,13 @@ static stm_status load_root(uint64_t paddr, uint64_t gen,
 }
 
 /* Every leaf of the tree in key order, each loaded into the walk's buffer
- * and handed to `leaf` (NULL: loaded, and so verified, only). A leaf of
- * an internal root that is not one is STM_ECORRUPT. */
-typedef stm_status (*leaf_fn)(const uint8_t *buf, void *ctx);
+ * and handed to `leaf` (NULL: loaded, and so verified, only), until it
+ * sets `*stop`: no later leaf is read then, so none can answer for the
+ * walk. A leaf of an internal root that is not one is STM_ECORRUPT, and
+ * so is a plaintext tree of a shape serialize never writes, an internal
+ * root over fewer than two leaves or over an empty one: each node of a
+ * tree that loads is then read once, by the key order. */
+typedef stm_status (*leaf_fn)(const uint8_t *buf, void *ctx, bool *stop);
 
 static stm_status walk_leaves(uint64_t root_paddr, uint64_t gen,
                                 const uint8_t expected[32],
@@ -536,18 +538,20 @@ static stm_status walk_leaves(uint64_t root_paddr, uint64_t gen,
     uint8_t *buf = malloc(STM_BTNODE_SIZE);
     if (!buf) return STM_ENOMEM;
     child_list kids;
-    bool internal = false;
+    bool internal = false, stop = false;
     stm_status s = load_root(root_paddr, gen, expected, vt, vt_ctx, cx, buf,
                                &kids, &internal);
-    if (s == STM_OK && !internal && leaf) s = leaf(buf, leaf_ctx);
+    if (s == STM_OK && !cx && internal && kids.n < 2u) s = STM_ECORRUPT;
+    if (s == STM_OK && !internal && leaf) s = leaf(buf, leaf_ctx, &stop);
     /* Every node of a tree carries the one gen its serialize was given. */
-    for (uint32_t i = 0; s == STM_OK && i < kids.n; i++) {
+    for (uint32_t i = 0; s == STM_OK && !stop && i < kids.n; i++) {
         stm_btnode_info info;
         s = load_node(kids.paddrs[i], gen, &kids.csums[(size_t)i * 32u], vt,
                         vt_ctx, cx, buf, &info);
-        if (s == STM_OK && info.kind != STM_BTNODE_KIND_LEAF)
+        if (s == STM_OK && (info.kind != STM_BTNODE_KIND_LEAF ||
+                            (!cx && info.n_entries == 0)))
             s = STM_ECORRUPT;
-        if (s == STM_OK && leaf) s = leaf(buf, leaf_ctx);
+        if (s == STM_OK && leaf) s = leaf(buf, leaf_ctx, &stop);
     }
     if (s == STM_OK && out_internal) *out_internal = internal;
     child_list_free(&kids);
@@ -594,12 +598,12 @@ static int entry_walk_cb(const void *key, size_t key_len,
     return 0;
 }
 
-static stm_status entry_walk_leaf(const uint8_t *buf, void *ctx_)
+static stm_status entry_walk_leaf(const uint8_t *buf, void *ctx_, bool *stop)
 {
     entry_walk *w = ctx_;
-    if (w->stopped) return STM_OK;
     stm_status s = stm_btnode_leaf_decode(buf, STM_BTNODE_SIZE, NULL,
                                             entry_walk_cb, w);
+    *stop = w->stopped;
     return s != STM_OK ? s : w->err;
 }
 

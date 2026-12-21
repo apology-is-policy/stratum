@@ -22,12 +22,15 @@
 #include "tharness.h"
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
+#include <stratum/btree.h>
 #include <stratum/btree_engine.h>     /* 9.7-impl-1c engine substrate tests */
 #include <stratum/btree_engine_testing.h>
+#include <stratum/btree_store.h>
 #include <stratum/crypto.h>
 #include <stratum/dataset.h>
 #include <stratum/dataset_testing.h>
 #include <stratum/ebr.h>              /* chunk 9b engine-retire tests */
+#include <stratum/super.h>
 
 #include <pthread.h>
 #include <sched.h>
@@ -3114,6 +3117,131 @@ STM_TEST(dataset_ids_come_in_order_after_a_load) {
     stm_dataset_index_close(idx);
     stm_bootstrap_close(b);
     stm_bdev_close(d);
+    unlink(dsp_tmp_path);
+}
+
+typedef struct { uint64_t id, parent; const char *name; } dsp_node;
+typedef struct { stm_bdev *d; stm_bootstrap *b; } dsp_store;
+
+static stm_status dsp_reserve(void *ctx, uint64_t *out_paddr)
+{
+    dsp_store *st = ctx;
+    return stm_bootstrap_reserve(st->b, STM_BOOTSTRAP_UNIT_BLOCKS, 0,
+                                 out_paddr);
+}
+
+static stm_status dsp_write(void *ctx, uint64_t paddr, const void *buf,
+                            size_t len)
+{
+    dsp_store *st = ctx;
+    return stm_bdev_write(st->d, stm_paddr_offset(paddr) * (uint64_t)STM_UB_SIZE,
+                          buf, len);
+}
+
+/* An index tree of these datasets, put on the device by hand: what loading
+ * it answers, into `*out_idx` (the caller closes it). */
+static stm_status dsp_load_forest(dsp_store *st, const dsp_node *v, size_t n,
+                                  stm_dataset_index **out_idx)
+{
+    static const stm_btree_store_vtable vt = { .reserve = dsp_reserve,
+                                               .write   = dsp_write };
+    stm_btree_crypt_ctx cx;
+    memset(&cx, 0, sizeof cx);
+    cx.metadata_key = DSP_KEY;
+    memcpy(cx.pool_uuid, DSP_POOL_UUID, sizeof cx.pool_uuid);
+    memcpy(cx.device_uuid, DSP_DEVICE_UUID, sizeof cx.device_uuid);
+    stm_btree_opts opts = stm_btree_opts_default();
+    stm_btree_mt *t = NULL;
+    STM_ASSERT_OK(stm_btree_mt_new(&opts, &t));
+    for (size_t i = 0; i < n; i++) {
+        /* parent at 0, the name's length at 30, the name past 128. */
+        uint8_t val[128 + 16] = { 0 };
+        size_t len = strlen(v[i].name);
+        STM_ASSERT(len <= 16u);
+        le64 k = stm_store_le64(v[i].id), p = stm_store_le64(v[i].parent);
+        memcpy(val, p.v, 8);
+        val[30] = (uint8_t)len;
+        memcpy(val + 128, v[i].name, len);
+        STM_ASSERT_OK(stm_btree_mt_insert(t, k.v, 8, val, 128u + len));
+    }
+    uint64_t paddr = 0;
+    uint8_t cs[32];
+    STM_ASSERT_OK(stm_btree_store_serialize(t, 1u, 0, &vt, st, &cx, &paddr, cs));
+    stm_btree_mt_free(t);
+    STM_ASSERT_OK(stm_dataset_index_create(0, out_idx));
+    STM_ASSERT_OK(stm_dataset_index_set_storage(*out_idx, st->d, st->b));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(*out_idx, DSP_KEY,
+                                                  DSP_POOL_UUID,
+                                                  DSP_DEVICE_UUID));
+    return stm_dataset_index_load_at(*out_idx, paddr, 1u, cs);
+}
+
+/* A load takes a forest and nothing else: each parent there, every chain
+ * ending at the root, no two siblings of one name. */
+STM_TEST(dataset_load_takes_a_forest_and_nothing_else)
+{
+    static const struct { stm_status want; size_t n; dsp_node v[6]; } c[] = {
+        /* A name is taken once under one parent, not once in the pool; a
+         * Move can put a dataset under a younger one. */
+        { STM_OK, 5, { { 1, 0, "" }, { 2, 300, "a" }, { 3, 2, "a" },
+                       { 4, 1, "b" }, { 300, 1, "a" } } },
+        { STM_ECORRUPT, 2, { { 2, 1, "a" }, { 3, 2, "a" } } },    /* no root */
+        { STM_ECORRUPT, 2, { { 1, 2, "" }, { 2, 1, "a" } } },
+        { STM_ECORRUPT, 3, { { 1, 0, "" }, { 2, 0, "a" }, { 3, 1, "b" } } },
+        { STM_ECORRUPT, 3, { { 1, 0, "" }, { 2, 1, "a" }, { 3, 9, "b" } } },
+        { STM_ECORRUPT, 3, { { 1, 0, "" }, { 2, 2, "a" }, { 3, 1, "b" } } },
+        { STM_ECORRUPT, 4, { { 1, 0, "" }, { 2, 3, "a" }, { 3, 2, "b" },
+                             { 4, 1, "c" } } },
+        /* A chain that runs into a cycle it is no part of. */
+        { STM_ECORRUPT, 5, { { 1, 0, "" }, { 2, 3, "a" }, { 3, 4, "b" },
+                             { 4, 5, "c" }, { 5, 4, "d" } } },
+        /* Two of one name, apart in id and in key order. */
+        { STM_ECORRUPT, 6, { { 1, 0, "" }, { 2, 1, "x" }, { 3, 1, "y" },
+                             { 4, 3, "x" }, { 256, 1, "z" }, { 257, 1, "x" } } },
+    };
+    dsp_make_tmp("forest");
+    dsp_store st = { NULL, NULL };
+    dsp_open_fresh(&st.d, &st.b);
+    for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) {
+        stm_dataset_index *idx = NULL;
+        stm_status s = dsp_load_forest(&st, c[i].v, c[i].n, &idx);
+        if (s != c[i].want) printf("  info: forest %zu\n", i);
+        STM_ASSERT_EQ(s, c[i].want);
+        size_t n = 0;
+        STM_ASSERT_OK(stm_dataset_count(idx, &n));
+        STM_ASSERT_EQ(n, s == STM_OK ? c[i].n : 1u);
+        stm_dataset_index_close(idx);
+    }
+
+    /* 400 deep, each under the next id: every one is found by its id, and
+     * no other is. */
+    enum { DEEP = 400 };
+    static dsp_node deep[DEEP + 1];
+    static char name[DEEP + 1][8];
+    deep[0] = (dsp_node){ 1, 0, "" };
+    for (uint64_t i = 1; i <= DEEP; i++) {
+        snprintf(name[i], sizeof name[i], "d%u", (unsigned)i);
+        deep[i] = (dsp_node){ 2u * i, i < DEEP ? 2u * i + 2u : 1u, name[i] };
+    }
+    stm_dataset_index *idx = NULL;
+    STM_ASSERT_OK(dsp_load_forest(&st, deep, DEEP + 1u, &idx));
+    for (uint64_t id = 0; id <= 2u * DEEP + 3u; id++) {
+        stm_dataset_entry e;
+        const bool there = id == 1u || (id && id % 2u == 0 && id <= 2u * DEEP);
+        stm_status s = stm_dataset_lookup(idx, id, &e);
+        STM_ASSERT_EQ(s == STM_OK, there);
+        if (there) STM_ASSERT_EQ(e.id, id);
+    }
+    /* A destroyed dataset keeps its id: no later one goes below it. */
+    uint64_t id = 0;
+    STM_ASSERT_OK(stm_dataset_create_child(idx, 1, "last", &id));
+    STM_ASSERT_EQ(id, 2u * DEEP + 1u);
+    STM_ASSERT_OK(stm_dataset_destroy(idx, id));
+    STM_ASSERT_ERR(stm_dataset_index_set_next_id(idx, id), STM_EINVAL);
+    STM_ASSERT_OK(stm_dataset_index_set_next_id(idx, id + 1u));
+    stm_dataset_index_close(idx);
+    stm_bootstrap_close(st.b);
+    stm_bdev_close(st.d);
     unlink(dsp_tmp_path);
 }
 

@@ -259,7 +259,7 @@ leaf, or an internal root over leaves.
 - **Key** (16 bytes): `be64 dataset_id || be64 key_id`, so byte order is numeric order.
 - **Value** (8 + path + ≤1280 bytes): `le8 state || le8 flags || le8 wrapper_identity || le8 corvus_path_len || reserved[4] || corvus_dataset_path[0..255] || wrapped[]` — `KS_VAL_HDR_LEN` is the 8-byte fixed header; the length is implicit in the btnode value-length (no `wrapped_len` field).
 
-About 107 PQ-wrapped keys (1192 bytes) fit a leaf. An internal root
+106 PQ-wrapped keys (1192 bytes) fit a leaf. An internal root
 names up to 1558 leaves (`STM_BTREE_STORE_LEAVES_MAX`), so the
 schema holds about 160 000 of them. `insert_wrapped` and `rotate`
 answer `STM_ENOSPC` where the tree would need a third level: the
@@ -288,7 +288,7 @@ key.
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_keyschema_tree` | 11 | The tree past one leaf: the version, the reconcile's marks and the frees follow its shape both ways; an idle commit returns the same root; a version that is not the shape, a damaged node and a misplaced leaf refuse; a commit out of space keeps the old root; a commit mends a tree gone bad on the device; the largest schema commits; keys and files after mounts of a pool past one leaf. |
+| `test_keyschema_tree` | 13 | The tree past one leaf: the version, the reconcile's marks and the frees follow its shape both ways; an idle commit returns the same root; a version that is not the shape, a damaged node and a misplaced leaf refuse; a commit out of space keeps the old root, and a retry frees what a failed commit had; a commit mends a tree gone bad on the device; the largest schema commits and takes a replacement; each uberblock names its own schema's version, after a crash and after a retry at each write; keys and files after mounts of a pool past one leaf. |
 | `test_keyschema_rotate` | 18 | Full rotate / sweep / lookup lifecycle; multiple datasets coexisting; retired-blob not swappable into CURRENT slot (AD binding); sweep refuses until PRUNING; idempotent commit produces byte-identical bytes; tamper detection (wrong csum / wrong key / wrong pool_uuid in AD); `dataset_id == 0` rejected for rotate. |
 | `test_alloc_roots` + `test_sync_multi` | several | End-to-end integration: rotate at commit time; ub_key_schema header roundtrips; remount decodes schema; sync_get_dek pulls correct DEK after rotate. |
 
@@ -303,7 +303,7 @@ key.
 - [x] AD-binding (`pool_uuid || dataset_id || key_id`) via R10 P2-2.
 - [x] On-disk Merkle-covered, plaintext-node + wrapped-value format.
 - [x] Dataset_id = 0 refused for rotate (metadata key).
-- [x] Two-level schema tree past one leaf (~107 entries), through
+- [x] Two-level schema tree past one leaf (106 entries), through
       `btree_store`'s plaintext form.
 - [ ] Extent-refcount-aware PRUNING → deletable transition
       (Phase 6 extent manager).
@@ -314,7 +314,9 @@ key.
   dataset and its unswept rotations. The dataset index has a cap of
   its own.
 - **Every key is in RAM**: a mount holds each entry, wrapped blob and
-  all, about 1.5 KiB a key, and unwraps each one.
+  all, about 1.5 KiB a key, and unwraps each one. A commit that writes
+  the schema holds a second copy of every entry while it does, about
+  1.25 KiB a key; with no memory for it the commit fails.
 - **DEK in RAM for retired keys**: `stm_sync` keeps every unwrapped
   DEK in its `sync_dek_slot` map so readers of extents encrypted
   under retired keys can still decrypt. The map only shrinks on
@@ -322,6 +324,6 @@ key.
   `(dataset_id, key_id)`, and every read and write searches it by
   halves; an install, an evict, a rotation or a new dataset copies it.
 - **Format is not rolling**: a commit that finds the schema changed
-  writes the whole tree anew, one 128-KiB node per ~107 keys, and
+  writes the whole tree anew, one 128-KiB node per 106 keys, and
   holds the old one until the commit after. A commit that finds it
   unchanged writes nothing.

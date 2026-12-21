@@ -1342,6 +1342,7 @@ stm_status stm_sync_replace_device_online(
  *
  * Returns STM_EEXIST if a CURRENT entry already exists for
  * `dataset_id` (use `stm_sync_rotate_dataset_key` to advance key_id).
+ * STM_ENOSPC, with nothing changed, when the schema is full.
  */
 STM_MUST_USE
 stm_status stm_sync_add_dataset_key(stm_sync *s,
@@ -1500,7 +1501,7 @@ stm_status stm_sync_dataset_has_cold(stm_sync *s, uint64_t dataset_id,
  * On success `*out_new_key_id` is set to 0 (a dataset's first key).
  * Returns STM_EINVAL on NULL / out-of-range path / missing token,
  * STM_ERANGE if `dataset_id` exceeds the janus qid cap, STM_EEXIST if
- * a slot already exists, STM_EWEDGED / STM_EROFS on a non-writable
+ * a slot already exists, STM_ENOSPC if the schema is full, STM_EWEDGED / STM_EROFS on a non-writable
  * handle, STM_ECORVUS* / STM_EBACKEND / STM_EPROTOCOL if the corvus
  * WRAP fails, or a keyschema-layer error.
  */

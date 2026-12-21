@@ -15,12 +15,12 @@
  *
  *   - Persists an append-only log of repair events to a single-leaf
  *     btnode rooted at `ub_repair_log_root`. Plaintext + Merkle-
- *     covered (the bptr's bp_csum is the btnode self-csum); same
- *     shape as the keyschema sub-tree.
+ *     covered (the bptr's bp_csum is the btnode self-csum), as each
+ *     node of the keyschema sub-tree is.
  *   - Allocates a monotonic `seq_id` per emit. Entries never
  *     mutate or delete (audit-trail semantics); growth is bounded
  *     only by the single-leaf payload until a future multi-leaf
- *     graduation (matches keyschema's MVP).
+ *     graduation.
  *   - Composes with sync_commit's idempotent retry: a clean (no
  *     emit since last commit) repair-log returns the cached
  *     (root_paddr, root_csum) without re-persisting, preserving
@@ -120,7 +120,7 @@ typedef struct {
  * absorbs the STM_ERANGE; only the audit-trail entry is lost,
  * the repair itself still lands.
  *
- * Multi-leaf graduation is future work; matches keyschema MVP. */
+ * Multi-leaf graduation is future work. */
 #define STM_REPAIR_LOG_MAX_ENTRIES  2048u
 
 /* ========================================================================= */

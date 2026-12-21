@@ -748,9 +748,6 @@ its bytes are whole. The count is in the bootstrap stats as restored_nodes.
 
 ## Known caveats
 
-- **Single-leaf cap**: ~430 snapshot entries fit per 128-KiB leaf
-  at ~300 byte average. Pools with many active snapshots need the
-  multi-level extension.
 - **Dead-list cap**: `STM_SNAP_DEAD_LIST_MAX = 256` paddrs per
   snap (in-line tail). Any snapshot whose lifetime spans more than
   256 COW events on its dataset hits STM_ENOSPC at append time.
