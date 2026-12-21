@@ -11659,6 +11659,11 @@ static void cut_after_op(void *ctx, bool ended)
     c->then = then0;
 }
 
+enum { CUT_PLAIN, CUT_PLAIN_2, CUT_PLAIN_4, CUT_FINAL_FAILS, CUT_FAULTED_1,
+       CUT_LAP_1, CUT_LAP_2, CUT_LAP_FAULTED_1, CUT_ADD, CUT_ADD_FAILS,
+       CUT_REMOVE_2, CUT_REMOVE_FAULTED_2, CUT_REMOVE_1_FINAL,
+       CUT_REMOVE_1_RESERVATION, CUT_REMOVE_1_OF_5, CUT_LEGS };
+
 /* The first operation is a commit, on two devices, three or four; on three, one
  * whose final fails on device 0, or one with device 1 FAULTED; or one whose
  * reservation comes to a slot a write that failed a lap of the ring ago left
@@ -11678,114 +11683,127 @@ static void cut_after_op(void *ctx, bool ended)
  * metadata: with a final written whole, not where a cut tears that one and another
  * that has it is gone. Not asked of a remove that leaves two, of which none can
  * be spared, but for the device removed. */
-STM_TEST(sync_multi_no_two_power_losses_leave_a_pool_without_an_answer) {
-    enum { PLAIN, PLAIN_2, PLAIN_4, FINAL_FAILS, FAULTED_1, LAP_1, LAP_2,
-           LAP_FAULTED_1, ADD, ADD_FAILS, REMOVE_2, REMOVE_FAULTED_2, REMOVE_1_FINAL,
-           REMOVE_1_RESERVATION, REMOVE_1_OF_5, LEGS };
+static void cut_twice(int leg)
+{
     /* The devices, those lost (bits), the first gen cut, and whether they are
      * lost after the open's cut too. */
-    static const struct { uint8_t devs, lose, from; bool twice; } legs[LEGS] = {
-        [PLAIN]            = { 3, 6, 0, true },
-        [PLAIN_2]          = { 2, 0, 0, false },
-        [PLAIN_4]          = { 4, 10, 3, true },
-        [FINAL_FAILS]      = { 3, 1, 0, false },
-        [FAULTED_1]        = { 3, 2, 0, false },
-        [LAP_1]            = { 3, 2, 0, false },
-        [LAP_2]            = { 3, 4, 0, false },
-        [LAP_FAULTED_1]    = { 3, 2, 0, false },
-        [ADD]              = { 3, 0, 0, false },
-        [ADD_FAILS]        = { 3, 0, 0, false },
-        [REMOVE_2]         = { 3, 4, 0, false },
-        [REMOVE_FAULTED_2] = { 3, 4, 0, false },
-        [REMOVE_1_FINAL]   = { 3, 0, 0, false },
-        [REMOVE_1_RESERVATION] = { 3, 0, 0, false },
-        [REMOVE_1_OF_5]    = { 5, 1, 3, false },
+    static const struct { uint8_t devs, lose, from; bool twice; } legs[CUT_LEGS] = {
+        [CUT_PLAIN]            = { 3, 6, 0, true },
+        [CUT_PLAIN_2]          = { 2, 0, 0, false },
+        [CUT_PLAIN_4]          = { 4, 10, 3, true },
+        [CUT_FINAL_FAILS]      = { 3, 1, 0, false },
+        [CUT_FAULTED_1]        = { 3, 2, 0, false },
+        [CUT_LAP_1]            = { 3, 2, 0, false },
+        [CUT_LAP_2]            = { 3, 4, 0, false },
+        [CUT_LAP_FAULTED_1]    = { 3, 2, 0, false },
+        [CUT_ADD]              = { 3, 0, 0, false },
+        [CUT_ADD_FAILS]        = { 3, 0, 0, false },
+        [CUT_REMOVE_2]         = { 3, 4, 0, false },
+        [CUT_REMOVE_FAULTED_2] = { 3, 4, 0, false },
+        [CUT_REMOVE_1_FINAL]   = { 3, 0, 0, false },
+        [CUT_REMOVE_1_RESERVATION] = { 3, 0, 0, false },
+        [CUT_REMOVE_1_OF_5]    = { 5, 1, 3, false },
     };
     static cut_log op;
     static cut_ctx c;
-    for (int leg = 0; leg < LEGS; leg++) {
-        const size_t nd = legs[leg].devs;
-        const bool adds = leg == ADD || leg == ADD_FAILS;
-        stm_bdev *b[CUT_DEVS] = {0};
-        v5_open("cuts", nd, b);
-        stm_pool *p = NULL;
-        stm_alloc *a = NULL;
-        stm_alloc *added = NULL;
-        stm_sync *s = v5_sync(nd - adds, b, &p, &a);               /* 1 */
-        memset(&c, 0, sizeof c);
-        memset(&op, 0, sizeof op);
-        c.b = b;
-        c.nd = nd;
-        c.lose = legs[leg].lose;
-        c.twice = legs[leg].twice;
-        c.acked = 1;
-        for (size_t i = 0; i < nd; i++) {
-            stm_bdev_open_opts bo = stm_bdev_open_opts_default();
-            bo.read_only = true;
-            STM_ASSERT_OK(stm_bdev_open(g_v5_paths[i], &bo, &c.ro[i]));
-        }
-        cut_dev d[CUT_DEVS];
-        stm_bdev_io_observer o[CUT_DEVS];
-        const bool by_0 = leg >= REMOVE_1_FINAL;
-        op.fail_gen  = leg == REMOVE_1_RESERVATION   ? 2u
-                       : by_0 || leg == FINAL_FAILS ? 3u : 0u;
-        op.from_gen  = legs[leg].from;
-        op.fail_mask = 1u;
-        c.open.fail_mask = adds ? 2u : 1u;
-        c.open.fail_gen  = leg == ADD_FAILS ? 3u : by_0 ? op.fail_gen : 0u;
-        if (by_0) tear_copies(b[0], op.fail_gen, STM_UB_COPIES);
-        else if (adds) tear_copies(b[1], 3, STM_UB_COPIES);
-        else if (leg >= LAP_1 && leg != REMOVE_2)
-            tear_copies(b[leg == LAP_2 || leg == REMOVE_FAULTED_2 ? 2 : 1], 2,
-                        STM_UB_COPIES);
-        if (leg == FAULTED_1 || leg == LAP_FAULTED_1)
-            STM_ASSERT_OK(stm_pool_fail_device(p, 1));
-        if (leg == REMOVE_FAULTED_2) STM_ASSERT_OK(stm_pool_fail_device(p, 2));
-        if (leg >= REMOVE_2)
-            STM_ASSERT_OK(stm_sync_remove_device(s, by_0 ? 1 : 2, 1));
-        if (adds) {
-            uint64_t du[2] = { nd, DEV_UUID_HI };
-            STM_ASSERT_OK(stm_alloc_create(b[nd - 1], POOL_UUID, du,
-                                           TEST_BOOTSTRAP_BYTES, &added));
-            STM_ASSERT_OK(stm_alloc_set_device_id(added, (uint16_t)(nd - 1)));
-            stm_pool_device ad = {
-                .uuid = { nd, DEV_UUID_HI }, .size_bytes = TEST_DEVICE_BYTES,
-                .role = STM_DEV_ROLE_DATA, .class_ = STM_DEV_CLASS_SSD,
-                .state = STM_DEV_STATE_ONLINE, .bdev = b[nd - 1],
-            };
-            STM_ASSERT_OK(stm_pool_add_device(p, &ad));
-            STM_ASSERT_OK(stm_sync_attach_alloc(s, (uint16_t)(nd - 1), added));
-        }
-        cut_log_begin(&op, b, nd, d, o);
-        uint64_t dp = 0;
-        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
-        const stm_status done = stm_sync_commit(s);
-        STM_ASSERT_EQ((int)done, leg == REMOVE_1_FINAL ? (int)STM_EQUORUM : (int)STM_OK);
-        cut_log_end(&op);
-        stm_sync_info si;
-        STM_ASSERT_OK(stm_sync_info_get(s, &si));
-        c.then = si.auth_gen;
-        drop_sync(&s);
-        drop_alloc(&a);
-        drop_alloc(&added);
-        drop_pool(&p);
-        cut_each(&op, cut_after_op, &c);
-        const size_t writes = op.n;
-        cut_log_free(&op);
-        stm_test_info("[leg %d] %zu writes, gen %llu; %u opens, %u refused, %u "
-                      "states: %u without an answer, %u with one older than was "
-                      "acknowledged; a device gone %u times, %u without an answer",
-                      leg, writes, (unsigned long long)c.then, c.opens, c.refused,
-                      c.states, c.stuck, c.older, c.lost, c.lost_stuck);
-        STM_ASSERT(c.opens > 8u && c.states > 40u);
-        STM_ASSERT_EQ(c.stuck, 0u);
-        STM_ASSERT_EQ(c.refused != 0, leg == ADD_FAILS);
-        STM_ASSERT_EQ(c.older, 0u);
-        STM_ASSERT_EQ(c.lost_stuck, 0u);
-        for (size_t i = 0; i < nd; i++) stm_bdev_close(c.ro[i]);
-        v5_close(nd, b);
+    const size_t nd = legs[leg].devs;
+    const bool adds = leg == CUT_ADD || leg == CUT_ADD_FAILS;
+    stm_bdev *b[CUT_DEVS] = {0};
+    v5_open("cuts", nd, b);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_alloc *added = NULL;
+    stm_sync *s = v5_sync(nd - adds, b, &p, &a);               /* 1 */
+    memset(&c, 0, sizeof c);
+    memset(&op, 0, sizeof op);
+    c.b = b;
+    c.nd = nd;
+    c.lose = legs[leg].lose;
+    c.twice = legs[leg].twice;
+    c.acked = 1;
+    for (size_t i = 0; i < nd; i++) {
+        stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+        bo.read_only = true;
+        STM_ASSERT_OK(stm_bdev_open(g_v5_paths[i], &bo, &c.ro[i]));
     }
+    cut_dev d[CUT_DEVS];
+    stm_bdev_io_observer o[CUT_DEVS];
+    const bool by_0 = leg >= CUT_REMOVE_1_FINAL;
+    op.fail_gen  = leg == CUT_REMOVE_1_RESERVATION   ? 2u
+                   : by_0 || leg == CUT_FINAL_FAILS ? 3u : 0u;
+    op.from_gen  = legs[leg].from;
+    op.fail_mask = 1u;
+    c.open.fail_mask = adds ? 2u : 1u;
+    c.open.fail_gen  = leg == CUT_ADD_FAILS ? 3u : by_0 ? op.fail_gen : 0u;
+    if (by_0) tear_copies(b[0], op.fail_gen, STM_UB_COPIES);
+    else if (adds) tear_copies(b[1], 3, STM_UB_COPIES);
+    else if (leg >= CUT_LAP_1 && leg != CUT_REMOVE_2)
+        tear_copies(b[leg == CUT_LAP_2 || leg == CUT_REMOVE_FAULTED_2 ? 2 : 1], 2,
+                    STM_UB_COPIES);
+    if (leg == CUT_FAULTED_1 || leg == CUT_LAP_FAULTED_1)
+        STM_ASSERT_OK(stm_pool_fail_device(p, 1));
+    if (leg == CUT_REMOVE_FAULTED_2) STM_ASSERT_OK(stm_pool_fail_device(p, 2));
+    if (leg >= CUT_REMOVE_2)
+        STM_ASSERT_OK(stm_sync_remove_device(s, by_0 ? 1 : 2, 1));
+    if (adds) {
+        uint64_t du[2] = { nd, DEV_UUID_HI };
+        STM_ASSERT_OK(stm_alloc_create(b[nd - 1], POOL_UUID, du,
+                                       TEST_BOOTSTRAP_BYTES, &added));
+        STM_ASSERT_OK(stm_alloc_set_device_id(added, (uint16_t)(nd - 1)));
+        stm_pool_device ad = {
+            .uuid = { nd, DEV_UUID_HI }, .size_bytes = TEST_DEVICE_BYTES,
+            .role = STM_DEV_ROLE_DATA, .class_ = STM_DEV_CLASS_SSD,
+            .state = STM_DEV_STATE_ONLINE, .bdev = b[nd - 1],
+        };
+        STM_ASSERT_OK(stm_pool_add_device(p, &ad));
+        STM_ASSERT_OK(stm_sync_attach_alloc(s, (uint16_t)(nd - 1), added));
+    }
+    cut_log_begin(&op, b, nd, d, o);
+    uint64_t dp = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+    const stm_status done = stm_sync_commit(s);
+    STM_ASSERT_EQ((int)done, leg == CUT_REMOVE_1_FINAL ? (int)STM_EQUORUM : (int)STM_OK);
+    cut_log_end(&op);
+    stm_sync_info si;
+    STM_ASSERT_OK(stm_sync_info_get(s, &si));
+    c.then = si.auth_gen;
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_alloc(&added);
+    drop_pool(&p);
+    cut_each(&op, cut_after_op, &c);
+    const size_t writes = op.n;
+    cut_log_free(&op);
+    stm_test_info("[leg %d] %zu writes, gen %llu; %u opens, %u refused, %u "
+                  "states: %u without an answer, %u with one older than was "
+                  "acknowledged; a device gone %u times, %u without an answer",
+                  leg, writes, (unsigned long long)c.then, c.opens, c.refused,
+                  c.states, c.stuck, c.older, c.lost, c.lost_stuck);
+    STM_ASSERT(c.opens > 8u && c.states > 40u);
+    STM_ASSERT_EQ(c.stuck, 0u);
+    STM_ASSERT_EQ(c.refused != 0, leg == CUT_ADD_FAILS);
+    STM_ASSERT_EQ(c.older, 0u);
+    STM_ASSERT_EQ(c.lost_stuck, 0u);
+    for (size_t i = 0; i < nd; i++) stm_bdev_close(c.ro[i]);
+    v5_close(nd, b);
 }
+
+/* A test a leg: they share nothing. */
+STM_TEST(sync_multi_two_power_losses_plain) { cut_twice(CUT_PLAIN); }
+STM_TEST(sync_multi_two_power_losses_plain_2) { cut_twice(CUT_PLAIN_2); }
+STM_TEST(sync_multi_two_power_losses_plain_4) { cut_twice(CUT_PLAIN_4); }
+STM_TEST(sync_multi_two_power_losses_final_fails) { cut_twice(CUT_FINAL_FAILS); }
+STM_TEST(sync_multi_two_power_losses_faulted_1) { cut_twice(CUT_FAULTED_1); }
+STM_TEST(sync_multi_two_power_losses_lap_1) { cut_twice(CUT_LAP_1); }
+STM_TEST(sync_multi_two_power_losses_lap_2) { cut_twice(CUT_LAP_2); }
+STM_TEST(sync_multi_two_power_losses_lap_faulted_1) { cut_twice(CUT_LAP_FAULTED_1); }
+STM_TEST(sync_multi_two_power_losses_add) { cut_twice(CUT_ADD); }
+STM_TEST(sync_multi_two_power_losses_add_fails) { cut_twice(CUT_ADD_FAILS); }
+STM_TEST(sync_multi_two_power_losses_remove_2) { cut_twice(CUT_REMOVE_2); }
+STM_TEST(sync_multi_two_power_losses_remove_faulted_2) { cut_twice(CUT_REMOVE_FAULTED_2); }
+STM_TEST(sync_multi_two_power_losses_remove_1_final) { cut_twice(CUT_REMOVE_1_FINAL); }
+STM_TEST(sync_multi_two_power_losses_remove_1_reservation) { cut_twice(CUT_REMOVE_1_RESERVATION); }
+STM_TEST(sync_multi_two_power_losses_remove_1_of_5) { cut_twice(CUT_REMOVE_1_OF_5); }
 
 /* An open writes no device once those left cannot make a quorum: what it would
  * leave there no quorum could take, and beside the final of an add, which another
