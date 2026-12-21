@@ -1983,15 +1983,45 @@ STM_TEST(dirent_entries_past_the_last_probe_still_serve) {
     bw_alloc(idx, 2, "old", 11);
     bw_alloc(idx, 2, "old2", 12);
     bw_alloc(idx, 4, "old", 11);
+    bw_alloc(idx, 5, "old", 11);
+    bw_alloc(idx, 5, "old2", 12);
     stm_dirent_take_past_last_for_test(idx, false);
     STM_ASSERT_EQ(bw_slot(idx, 2, UINT64_MAX), STM_DIRENT_SLOT_LIVE);
 
     STM_ASSERT_EQ(bw_lookup(idx, 2, "old2"), (uint64_t)12);
     STM_ASSERT_ERR(stm_dirent_alloc(idx, 1, 2, old, 3, 13, 1, STM_DT_REG),
                    STM_EEXIST);
-    /* Its own slot would not be given back: a rename onto it is refused
-     * before it removes the name. */
+    /* A name there keeps its slot when it is replaced, the peek says so, and
+     * a create of it once it is gone does not get one there. */
+    STM_ASSERT_OK(stm_dirent_alloc_peek(idx, 1, 4, old, 3, &puts));
+    STM_ASSERT_EQ(puts, 1u);
+    STM_ASSERT_OK(bw_unlink(idx, 4, "old"));
     STM_ASSERT_ERR(stm_dirent_alloc_peek(idx, 1, 4, old, 3, &puts), STM_ENOSPC);
+    STM_ASSERT_ERR(stm_dirent_alloc(idx, 1, 4, old, 3, 21, 1, STM_DT_REG),
+                   STM_ENOSPC);
+    STM_ASSERT_OK(stm_dirent_alloc_replacing(idx, 1, 4, old, 3, 21, 1,
+                                             STM_DT_REG));
+    STM_ASSERT_EQ(bw_slot(idx, 4, UINT64_MAX - 1u), STM_DIRENT_SLOT_LIVE);
+    STM_ASSERT_EQ(bw_lookup(idx, 4, "old"), (uint64_t)21);
+    /* The last probe of all: emptied, it ends the chain. */
+    STM_ASSERT_OK(stm_dirent_alloc_peek(idx, 1, 5, (const uint8_t *)"old2", 4,
+                                        &puts));
+    STM_ASSERT_OK(bw_unlink(idx, 5, "old2"));
+    STM_ASSERT_OK(stm_dirent_alloc_replacing(idx, 1, 5,
+                                             (const uint8_t *)"old2", 4, 22, 1,
+                                             STM_DT_REG));
+    STM_ASSERT_EQ(bw_slot(idx, 5, UINT64_MAX), STM_DIRENT_SLOT_LIVE);
+    STM_ASSERT_ERR(stm_dirent_alloc_replacing(idx, 1, 5, old, 3, 23, 1,
+                                              STM_DT_REG), STM_EEXIST);
+    /* An earlier slot of the chain is taken first. */
+    STM_ASSERT_OK(bw_unlink(idx, 5, "old"));
+    STM_ASSERT_EQ(bw_slot(idx, 5, UINT64_MAX - 1u), STM_DIRENT_SLOT_TOMBSTONE);
+    STM_ASSERT_OK(bw_unlink(idx, 5, "old2"));
+    STM_ASSERT_OK(stm_dirent_alloc_replacing(idx, 1, 5,
+                                             (const uint8_t *)"old2", 4, 24, 1,
+                                             STM_DT_REG));
+    STM_ASSERT_EQ(bw_slot(idx, 5, UINT64_MAX - 1u), STM_DIRENT_SLOT_LIVE);
+    STM_ASSERT_EQ(bw_records(idx, 5), (size_t)1);
     /* Past both the chain comes round to probe 0, which a create may take. */
     STM_ASSERT_OK(stm_dirent_alloc_peek(idx, 1, 2, n, 3, &puts));
     bw_alloc(idx, 2, "new", 14);

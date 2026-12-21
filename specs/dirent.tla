@@ -256,13 +256,13 @@ HashAB_C ==
         ELSE IF n = "n_b" THEN 0
         ELSE 1]
 
-\* HashABC_0: all three names collide at slot 0, so n_c's record sits
-\* behind two others and a tombstone run of two can stand before it.
 \* n_a and n_b start at slot 1 and n_c at 2: with LastProbe = 2 of four
 \* slots, three names want the two slots a create gives there.
 HashAB1_C2 ==
     [n \in Names |-> IF n = "n_c" THEN 2 ELSE 1]
 
+\* HashABC_0: all three names collide at slot 0, so n_c's record sits
+\* behind two others and a tombstone run of two can stand before it.
 HashABC_0 ==
     [n \in Names |-> 0]
 
@@ -438,6 +438,9 @@ LookupWalk(d, name, k) ==
 \* Different-name whiteouts (and live records of different names)
 \* are skipped past — they preserve the chain for the matching
 \* name's slot location, just like in lookup.
+\* (No record starts past LastProbe here. In the code an older build may
+\* have left one; a rename over it and a rollback that puts it back take the
+\* slot it had, stm_dirent_alloc_replacing, which this rule does not bind.)
 MayTake(idx) == BuggyCreatePastLast \/ idx <= LastProbe
 
 RECURSIVE FirstInstallSlot(_, _, _)
