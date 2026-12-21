@@ -68,7 +68,12 @@
 (* content may be among them, and the open refuses there (UnseenCompetes,  *)
 (* Stratum vote 208; FALSE mounted the content it saw,                     *)
 (* quorum_unseen_buggy.cfg fails MountKeepsPublished). Vote 207 chose the  *)
-(* step down.                                                              *)
+(* step down. With more slots unread at a gen (hidden or unknown) than the *)
+(* pool tolerates, a content there may count as possibly acknowledged on   *)
+(* the hidden ones alone: an older claim, its tree since freed, whose      *)
+(* other slots a later open wrote over. Where the count turns on them the  *)
+(* open refuses (Unsure, RefuseUnsure, Stratum votes 210 and 213; FALSE    *)
+(* mounts the freed tree, quorum_unsure_buggy.cfg fails MountIntact).      *)
 (* RingRead FALSE is the open before (ah): of the newest uberblocks at    *)
 (* exactly the gen, a quorum's content, and fewer must all agree          *)
 (* (MinorityMustAgree; FALSE takes any, the implementation before (r)     *)
@@ -182,8 +187,11 @@ CONSTANTS
     StepDown,         \* BOOLEAN: TRUE = with none possibly acknowledged at the
                       \* gen taken, the tree of the newest gen below where one
                       \* could have been (vote 207); FALSE = any content there
-    UnseenCompetes    \* BOOLEAN: TRUE = a content only unreadable slots could
+    UnseenCompetes,   \* BOOLEAN: TRUE = a content only unreadable slots could
                       \* hold competes (vote 208); FALSE = buggy impl
+    RefuseUnsure      \* BOOLEAN: TRUE = past the pool's tolerance the open
+                      \* refuses a gen whose hidden slots decide what could
+                      \* have been acknowledged (vote 213); FALSE = buggy impl
 
 ASSUME /\ Devices # {}
        /\ Cardinality(Devices) >= 1
@@ -200,6 +208,7 @@ ASSUME /\ Devices # {}
        /\ MountNewestPossible \in BOOLEAN
        /\ StepDown \in BOOLEAN
        /\ UnseenCompetes \in BOOLEAN
+       /\ RefuseUnsure \in BOOLEAN
 
 (***************************************************************************)
 (* Quorum threshold: ⌊N/2⌋+1.                                              *)
@@ -431,6 +440,17 @@ UnseenPossible(g, hid) ==
 AnyPossible(g, hid) ==
     PossibleAt(g, hid) # {} \/ (UnseenCompetes /\ UnseenPossible(g, hid))
 
+\* Vote 213: more slots of g unread (hid and the unknown votes) than the
+\* pool tolerates, and a content held there possibly acknowledged with the
+\* hidden ones counted and not without: how they read decides the mount.
+Unsure(g, hid) ==
+    LET unk == Cardinality(Devices \ OnlineDevices)
+    IN  /\ RefuseUnsure
+        /\ Cardinality(hid) + unk > Cardinality(Devices) - QuorumN
+        /\ \E c \in HeldAt(g, hid) :
+              LET lo == Cardinality(HoldersOf(g, hid, c)) + unk
+              IN  lo < QuorumN /\ lo + Cardinality(hid) >= QuorumN
+
 \* Every slot read: the newest gen from VisibleQuorumGen to MountHigh at
 \* which a content could have been acknowledged (VisibleQuorumGen when none
 \* above it could), and the gen whose tree the open mounts.
@@ -487,11 +507,13 @@ Mount ==
     /\ Cardinality(OnlineDevices) >= QuorumN
     /\ \E auth \in VisibleQuorumGen..MountHigh : \E hA \in SUBSET Hideable(auth) :
        /\ TakesGen(auth, hA)
+       /\ ~Unsure(auth, hA)
        /\ MountMayTake(auth)
        /\ auth + 1 <= MaxGen
        /\ \E tg \in 0..auth : \E hid \in SUBSET Hideable(tg) :
           LET ro == auth > VisibleQuorumGen
           IN  /\ TreeAt(auth, hA, tg, hid)
+              /\ ~Unsure(tg, hid)
               /\ \E c \in HeldAt(tg, {}) \cup {0} :
                    /\ MountPick(tg, hid, c)
                    /\ mount_lost' = (mount_lost \/ auth < pub_gen \/ tg < pub_gen
