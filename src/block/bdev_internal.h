@@ -17,6 +17,10 @@ struct stm_bdev_ops {
     stm_status (*fsync)      (stm_bdev *d);
     stm_status (*fdatasync)  (stm_bdev *d);
     stm_status (*discard)    (stm_bdev *d, uint64_t off, uint64_t len);
+    /* False in a process that may not use the device (a fork's child): asked
+     * before flush_lock, which a thread of the parent's may have held at the
+     * fork. NULL: every process may. */
+    bool       (*usable)     (const stm_bdev *d);
     /* stm_bdev_drop_cached; NULL where there is nothing to ask. */
     void       (*drop_cached)(stm_bdev *d);
     stm_status (*resize)     (stm_bdev *d, uint64_t new_size);
