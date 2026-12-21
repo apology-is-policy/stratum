@@ -753,6 +753,12 @@ its claim has taken over the first, and two that never took the gen are gone. Ea
 content has one holder and two votes nobody can read, a quorum of three for either.
 What the pick knows of a claim settles it ("Mount flow" below).
 
+The two are one pair for good. Three devices that take turns, no more than two of
+them gone or unread at any time, can still leave two claims of two trees at one gen,
+each a quorum's with the votes that do not read, and then every open refuses until
+one of those reads again. No count of what the devices hold tells such claims apart.
+No commit is lost by it.
+
 Models: `ubcopies.tla` (10-specs), one roster of two, three and five devices, one
 of them lost (`OneGone`). Tests:
 two_power_losses_*, a test a first operation, each of which cuts it and the
@@ -1023,6 +1029,9 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      over one base they differ in the allocator's totals, the scrub's state
      and a slot's state that is no vote. An open takes any one of them, the
      one most of the group's devices hold, and writes it over the others.
+     A device that does not read is a vote for the group, so a reservation on
+     one device and a claim on another can make a plain open read-only until
+     that device reads or is declared dead, as two holders of one of them do.
      Counted apart, a claim a quorum had acknowledged and a reservation
      levelled over part of it had two holders each on five devices; neither
      could have been, and the pick went below the acknowledged gen
@@ -1409,14 +1418,13 @@ way out: `stm_sync_open_dead`, an open that names the missing slots dead
   removal; before that, after a dead open that failed or crashed, it may
   come back as itself.
 - A documented limit (review round 3, probe R3-PE): a declared disk that
-  comes back holding a write the claim's quorum never acknowledged at the
-  claim's gen, with another device lost, is a true tie between that write
-  and the claim, and every open refuses until the removal's reservation
-  lands on a device the open reads. The model's `DeadNotStuck` treats a
-  declared device that came back and is lost again as an ordinary fault
-  (`back`) for the same reason: it gives a cut claim and a cut reservation
-  at one gen two contents, where the code's, built from one tree and
-  roster, are one (R3-F1, probe R3-PD).
+  comes back holding a claim of another tree at the claim's gen, which no
+  quorum acknowledged, with another device lost, is a true tie between the
+  two, and every open refuses until the removal's reservation lands on a
+  device the open reads. (A final there gives way to the claim, and a
+  reservation or a claim of its tree is one content with it: "Mount flow",
+  step 3.) The model's `DeadNotStuck` treats a declared device that came
+  back and is lost again as an ordinary fault (`back`) for that reason.
 
 ### Uberblock build helper
 

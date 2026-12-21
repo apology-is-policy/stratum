@@ -667,9 +667,9 @@ too broad twice over: `MaxDead` bounded every declaration ever
 acknowledged, so a declared device back as itself and then another lost,
 the case round 2's fix was made for, was out of reach (R3-F2); and
 `DeadNotStuck` asked an answer once a declared device that came back was
-lost again, where the model gives a cut claim and a cut reservation at
+lost again, where the model gave a cut claim and a cut reservation at
 one gen two contents and the code's, built from one tree and roster, are
-one (R3-F1). `back` holds the dead devices that came back since their
+one (R3-F1; in the model too since `Alike`). `back` holds the dead devices that came back since their
 last acknowledged declaration: `MaxDead` bounds `dead \ back` with the
 new declaration, `DeadNotStuck` treats a device in `back` as an ordinary
 fault, and `roster_dead_back.cfg` (three devices, two faults, two
