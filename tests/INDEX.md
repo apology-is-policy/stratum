@@ -25,13 +25,20 @@ first `stm_test_dir()`, removed at its exit, and reads
 The first failed assertion, on any thread, ends its test: what follows it
 would run without what the failed step should have given it. In a process
 the test forked it ends that process, and the test fails whether or not it
-looks at the status. A test is a process group of its own, and what is left
-of the group when the test ends -- a daemon a failed test had no chance to
-stop -- is killed. So is the test when the runner ends first, however it
-does (SIGKILL included): a guard process, in a group of its own, learns the
-test's pid before the test may start, and sees the runner go by a pipe only
-the runner can write. In place a test goes on after a failure, and its
-failures are counted.
+looks at the status: a test, the processes it forked and the runner share a
+page that counts the failures, which no process can close. One that returns
+from the test function fails it too. A test is a process group of its own,
+and what is left of the group when the test ends -- a daemon a failed test
+had no chance to stop -- is killed. So is the group when the runner ends
+first, SIGKILL included: a guard process learns the test's pid before the
+test may start, and sees the runner go by a pipe that only the runner writes
+(a test gives up its copy before it starts). The guard is in a session of
+its own and no child of the runner's, so what kills the runner with its
+group or with its children (ctest, at a test's timeout) leaves it; what
+kills by name or command line (`pkill -f`) takes the runner, the test and
+the guard, and leaves a process the test started under another name. In
+place a test goes on after a failure, and its failures are counted, a forked
+process's too.
 
 At its start a run removes what earlier runs left in `/tmp`
 (`stm_test_sweep_stale`): a holder no process holds locked (60 s after it
@@ -47,7 +54,7 @@ lock, not the pid, says a holder is in use: it goes with the last process
 holding it however that process ends, a test that runs for hours keeps
 its directory, and a reused pid or another pid namespace changes nothing
 -- the isolated runner removes only the holder its child made (the child
-sends its identity). Only what this user owns, on `/tmp`'s device, is
+notes its identity in the page they share). Only what this user owns, on `/tmp`'s device, is
 removed; a link is removed, never followed (each directory is opened from
 the one above it, must be the directory just looked at, and is made 0700
 before it is read, which also empties one a crash left 0444 or 0000; a
@@ -114,7 +121,13 @@ use of `temp_dir`, and a guard defeated (`.keep()`, `into_path()`,
 `test_dir()` (main.rs), whose `TEST_DIR_PREFIX` must be in the sweep's
 table, and any other `tempfile::` use in `src` fails; each unless its line
 says why.
-Witnesses: the `tharness_*` tests in `test_tharness` (a directory goes
+Witnesses: the `tharness_*` tests in `test_tharness` (each way a test can go
+wrong fails it, and the next runs; a failure ends an isolated test, loses
+nothing it printed, and counts for its own test in place; what a test
+started ends with it; a runner that dies, by any signal, takes the test and
+what it started along; a test starts once its guard knows of it; a lost
+guard is replaced, and is no child of the runner's; a run needs none of 0,
+1 and 2 open; a directory goes
 however its test ends; the sweep's removed, kept and stuck sets; the
 holder locked while a test runs; a leftover cleared, set aside, waited
 on, or refused while in use; a file or link at the name removed, its

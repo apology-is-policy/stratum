@@ -106,6 +106,27 @@ static void forks_one_that(stm_test_fn fn)
 
 static void forks_one_that_fails(void) { forks_one_that(fails); }
 
+/* As a daemon does. */
+static void closes_all_and_fails(void)
+{
+    for (int fd = 0; fd < 256; fd++) (void)close(fd);
+    fails();
+}
+
+static void forks_one_that_closes_all_and_fails(void)
+{
+    forks_one_that(closes_all_and_fails);
+}
+
+/* The process it forked returns from the test function; it does not. */
+static void forks_one_that_returns(void)
+{
+    pid_t pid = fork();
+    if (pid == 0) return;
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    exit(0);
+}
+
 static void *fails_late(void *arg)
 {
     (void)arg;
@@ -142,6 +163,8 @@ static const struct { const char *label; stm_test_fn fn; int fail; }
     { "exit0",   exits_0_early,           1 },
     { "atexit",  fails_as_it_exits,       1 },
     { "forked",  forks_one_that_fails,    1 },
+    { "closed",  forks_one_that_closes_all_and_fails, 1 },
+    { "returns", forks_one_that_returns,  1 },
     { "late",    fails_after_returning,   1 },
     { "running", leaves_a_thread_running, 1 },
     { "pass",    passes_on_a_helper,      0 },
@@ -295,6 +318,30 @@ STM_TEST(tharness_a_failure_ends_an_isolated_test) {
     STM_ASSERT(lstat(g_note, &st) == 0);
 }
 
+static void forks_one_that_returns_and_waits(void)
+{
+    pid_t pid = fork();
+    if (pid == 0) return;
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+static void runs_one_in_place_that_fails(void)
+{
+    stm_test_entry e = { .t_label = "in", .t_func = fails, .t_next = NULL };
+    STM_ASSERT_EQ(stm_test_run_one(&e), 1);
+}
+
+/* In place too, where the processes a test forked count for it, and a test
+ * run from within it for itself. */
+STM_TEST(tharness_a_failure_in_place_is_its_tests) {
+    STM_ASSERT_EQ(nested(passes, false), 0);
+    STM_ASSERT_EQ(nested(forks_one_that_fails, false), 1);
+    STM_ASSERT_EQ(nested(forks_one_that_closes_all_and_fails, false), 1);
+    STM_ASSERT_EQ(nested(forks_one_that_returns_and_waits, false), 1);
+    STM_ASSERT_EQ(nested(runs_one_in_place_that_fails, false), 0);
+    STM_ASSERT_EQ(nested(runs_one_in_place_that_fails, true), 0);
+}
+
 static void prints_part_of_a_line_and_fails(void)
 {
     (void)printf("part of a line");
@@ -363,8 +410,10 @@ STM_TEST(tharness_what_a_test_started_ends_with_it) {
     }
 }
 
+/* With a process of its own, which its runner's death ends as well. */
 static void says_it_runs_and_waits(void)
 {
+    starts_a_process();
     STM_ASSERT_EQ(write(g_held[1], "r", 1), 1);
     (void)runs_on(NULL);
 }
@@ -379,7 +428,7 @@ static pid_t runner_of_a_test_that_waits(void (*hook)(void))
     if (pid == 0) {
         if (setpgid(0, 0) != 0 || !freopen("/dev/null", "w", stderr))
             _exit(255);
-        stm_test_fork_hook = hook;
+        stm_test_start_hook = hook;
         stm_test_entry e = { .t_label = "waits",
                              .t_func = says_it_runs_and_waits,
                              .t_next = NULL };
@@ -419,17 +468,84 @@ STM_TEST(tharness_a_runner_that_dies_takes_its_test_along) {
     }
 }
 
-static void dies(void) { (void)raise(SIGKILL); }
+static int g_calls_to_live;
+
+static void dies_in_time(void)
+{
+    if (g_calls_to_live-- == 0) (void)raise(SIGKILL);
+}
 
 /* A runner that dies before its guard knows of the test leaves one that
- * never starts: it would say so before the pipe ends. */
+ * never starts, and so does one that dies before it said so to the test:
+ * a test that runs would write before the pipe ends. */
 STM_TEST(tharness_a_test_starts_once_its_guard_knows_of_it) {
-    pid_t pid = runner_of_a_test_that_waits(dies);
+    for (int after = 0; after < 2; after++) {
+        g_calls_to_live = after;
+        pid_t pid = runner_of_a_test_that_waits(dies_in_time);
+        int st = 0;
+        STM_ASSERT_EQ(waitpid(pid, &st, 0), pid);
+        STM_ASSERT(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
+        STM_ASSERT(held_ends_within(20));
+        (void)close(g_held[0]);
+    }
+}
+
+/* The number the next descriptor will have. */
+static int next_fd(void)
+{
+    int fd = dup(STDERR_FILENO);
+    if (fd >= 0) (void)close(fd);
+    return fd;
+}
+
+/* The guard's pipe is what a first isolated test leaves open. With nobody
+ * at its other end, as when the guard was killed, the next test gets
+ * another guard and passes. */
+STM_TEST(tharness_a_lost_guard_is_replaced) {
+    stm_test_entry p = { .t_label = "p", .t_func = passes, .t_next = NULL };
+    const int first = next_fd();
+    STM_ASSERT(first > STDERR_FILENO);
+    STM_ASSERT_EQ(stm_test_run_isolated(&p), 0);
+    int to_guard = -1, n = 0;
+    for (int fd = first; fd < first + 8; fd++) {
+        struct stat st;
+        if (fstat(fd, &st) != 0) continue;
+        STM_ASSERT(S_ISFIFO(st.st_mode));
+        to_guard = fd;
+        n++;
+    }
+    STM_ASSERT_EQ(n, 1);
+    int q[2];
+    STM_ASSERT_EQ(pipe(q), 0);
+    (void)close(q[0]);
+    STM_ASSERT_EQ(dup2(q[1], to_guard), to_guard);
+    (void)close(q[1]);
+    STM_ASSERT_EQ(stm_test_run_isolated(&p), 0);
+}
+
+/* The guard is no child of its runner's: what ends a process with all its
+ * children ends the test and the runner alone. */
+STM_TEST(tharness_a_runner_has_no_child_but_its_test) {
+    stm_test_entry p = { .t_label = "p", .t_func = passes, .t_next = NULL };
+    STM_ASSERT_EQ(stm_test_run_isolated(&p), 0);
+    STM_ASSERT(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+}
+
+/* A run started with 0, 1 and 2 closed: a pipe of the runner's at 2 would
+ * read what the test prints. */
+STM_TEST(tharness_a_run_needs_no_open_descriptor) {
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        stm_test_entry p = { .t_label = "p", .t_func = passes, .t_next = NULL };
+        stm_test_register(&p);
+        (void)setenv("STM_TEST_ONLY", p.t_label, 1);
+        for (int fd = 0; fd <= 2; fd++) (void)close(fd);
+        _exit(RESULT_BASE + stm_test_run_all("closed"));
+    }
     int st = 0;
-    STM_ASSERT_EQ(waitpid(pid, &st, 0), pid);
-    STM_ASSERT(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
-    STM_ASSERT(held_ends_within(20));
-    (void)close(g_held[0]);
+    STM_ASSERT(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st));
+    STM_ASSERT_EQ(WEXITSTATUS(st), RESULT_BASE + 0);
 }
 
 static bool gone(const char *path)
