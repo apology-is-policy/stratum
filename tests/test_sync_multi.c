@@ -10802,8 +10802,9 @@ static void count_obs(void *ctx_, bool is_write, uint64_t off, size_t len)
 }
 
 /* The one device that holds the content levelled may hold the last copies of
- * an acknowledged one: the level writes each copy of every device once, and on
- * a holder never all that held it before a flush. */
+ * an acknowledged one: the level writes each copy of every device once, two
+ * before a flush and two after it, and on a holder never all that held it
+ * before that flush. */
 STM_TEST(sync_multi_a_level_never_risks_every_copy_of_a_holder) {
     for (uint32_t torn = 0; torn < STM_UB_COPIES; torn++) {
         stm_bdev *b[3] = {0};
@@ -10834,14 +10835,21 @@ STM_TEST(sync_multi_a_level_never_risks_every_copy_of_a_holder) {
             stm_bdev_set_io_observer_for_test(b[i], NULL);
             STM_ASSERT_EQ(c[i].copies, (int)STM_UB_COPIES);
         }
-        uint32_t held_first = 0;
-        for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
-            if (li < torn) STM_ASSERT_EQ(c[0].round[li], 0u);
-            else if (c[0].round[li] == 0) held_first++;
+        uint32_t held_first = 0, torn_first = 0;
+        for (int i = 0; i < 3; i++) {
+            uint32_t first = 0;
+            for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
+                if (c[i].round[li] != 0) continue;
+                first++;
+                if (i == 0 && li < torn) torn_first++;
+                else if (i == 0) held_first++;
+            }
+            STM_ASSERT_EQ(first, STM_UB_COPIES / 2u);
         }
-        stm_test_info("[%u torn] %u of %u holding copies in the first round",
-                      (unsigned)torn, (unsigned)held_first,
-                      (unsigned)(STM_UB_COPIES - torn));
+        stm_test_info("[%u torn] %u torn and %u of %u holding copies in the "
+                      "first round", (unsigned)torn, (unsigned)torn_first,
+                      (unsigned)held_first, (unsigned)(STM_UB_COPIES - torn));
+        STM_ASSERT_EQ(torn_first, torn < 2u ? torn : 2u);
         STM_ASSERT(held_first < STM_UB_COPIES - torn);
         for (int i = 0; i < 3; i++)
             for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
