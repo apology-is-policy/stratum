@@ -500,6 +500,12 @@ stm_status stm_snapshot_index_get_next_id    (idx, *out_next_id);
 stm_status stm_snapshot_index_set_next_id    (idx, next_id);
 ```
 
+A load sorts the slots by id: the tree yields its little-endian keys in
+byte order, 256 before 1. Every iteration promises id order and
+`.snapshots` lists from a cursor, the smallest id not shown; unsorted, a
+mount of a pool past 255 snapshots left the older ones out of it
+(OPEN-BUGS (er); `fs_snaps_parent_readdir_lists_every_snapshot_after_a_mount`).
+
 Same shape + semantics as the dataset module's persistence API.
 `load_at` runs the structural validator (`sp_validate_shadow`;
 R31 P2-2): rejects zero ids, forward-pointing prev_snap_id,

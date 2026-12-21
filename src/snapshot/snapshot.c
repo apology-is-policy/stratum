@@ -156,9 +156,7 @@ static bool name_taken_in_dataset_locked(const stm_snapshot_index *idx,
 }
 
 /*
- * Find the highest-id PRESENT snapshot for a dataset. Walks the
- * slots array; since slots are append-only and id-ascending, the
- * most-recent is the last PRESENT slot with matching dataset_id.
+ * Find the highest-id PRESENT snapshot for a dataset.
  * Returns STM_SNAP_NO_PREV if none.
  *
  * R29 P2-1: divergence from snapshot.tla. The spec persists a single
@@ -1410,8 +1408,7 @@ stm_status stm_snapshot_most_recent(const stm_snapshot_index *idx,
 
 /* 9.7-impl-4d: enumerate PRESENT snapshots of `dataset_id` whose id is
  * STRICTLY GREATER than `target_snapshot_id`. Two-pass under the lock:
- * count, malloc, fill. Slots are appended in id-ascending order so the
- * linear walk emits id-ascending too — no sort needed. */
+ * count, malloc, fill. The slots are in id order, so the ids are. */
 stm_status stm_snapshot_collect_newer(const stm_snapshot_index *idx,
                                          uint64_t dataset_id,
                                          uint64_t target_snapshot_id,
@@ -1469,8 +1466,8 @@ stm_status stm_snapshot_iter(const stm_snapshot_index *idx,
     if (!idx || !cb) return STM_EINVAL;
     pthread_mutex_t *lock = snap_lock(idx);
     must_lock(lock);
-    /* Slots are appended in id-ascending order; linear walk is
-     * already id-ordered. */
+    /* The slots are in id order: Create appends the next id, and a load
+     * sorts (sp_slot_by_id). */
     for (size_t i = 0; i < idx->slots_len; i++) {
         if (!idx->slots[i].present) continue;
         if (!cb(&idx->slots[i].e, ctx)) break;
@@ -2199,11 +2196,20 @@ static void sp_shadow_free(sp_load_ctx *lc) {
     for (size_t i = 0; i < lc->shadow_len; i++) {
         free(lc->shadow_slots[i].dead_list);
         free(lc->shadow_slots[i].cold_dead_list);
+        free(lc->shadow_slots[i].boot_dead_list);
     }
     free(lc->shadow_slots);
     lc->shadow_slots = NULL;
     lc->shadow_len   = 0;
     lc->shadow_cap   = 0;
+}
+
+/* The tree yields its keys, little-endian ids, in byte order: 256 before 1. */
+static int sp_slot_by_id(const void *a, const void *b)
+{
+    uint64_t x = ((const snapshot_slot *)a)->e.snapshot_id;
+    uint64_t y = ((const snapshot_slot *)b)->e.snapshot_id;
+    return (x > y) - (x < y);
 }
 
 static int sp_load_iter(const void *k, size_t klen,
@@ -2229,10 +2235,10 @@ static int sp_load_iter(const void *k, size_t klen,
     }
     stm_status as = sp_shadow_append(lc, &tmp);
     if (as != STM_OK) {
-        /* Append failed; ownership of tmp.dead_list / tmp.cold_dead_list
-         * never transferred, so we own them and must free here. */
+        /* Append failed: tmp still owns its lists. */
         free(tmp.dead_list);
         free(tmp.cold_dead_list);
+        free(tmp.boot_dead_list);
         lc->err = as;
         return 1;
     }
@@ -2407,6 +2413,9 @@ stm_status stm_snapshot_index_load_at(stm_snapshot_index *idx,
         must_unlock(&idx->lock);
         return vs;
     }
+    if (lc.shadow_len > 1)
+        qsort(lc.shadow_slots, lc.shadow_len, sizeof *lc.shadow_slots,
+              sp_slot_by_id);
 
     /* Atomic swap. P6-deadlist + P7-CAS-4c + 9.7-impl-2-routing: free
      * OLD slots' dead-list arrays (paddr-tier + cold-tier + bootstrap-
