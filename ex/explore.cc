@@ -9,7 +9,8 @@
 // 64 a reservation device by device, each half flushed, when a device's slot of its gen would not settle with its first
 // half torn (or the device is absent, so unread); 128 a commit tried again leaves a half its barrier confirmed alone.
 // 512 an open's level and claim go first to the devices whose slot of that gen holds another content, then to those whose
-// slot may count for any, then to the rest (1024: the holders only, the rest in index order).
+// slot may count for any, then to the rest (1024: the holders only, the rest in index order);
+// 2048 not the level, 4096 not the claim.
 // 256 a copy that holds the bytes is in the first round only when every copy does.
 // LAP: devices whose slots a lap of the ring left torn in the copies LAPM; REWRITE: writing a copy its own bytes can tear
 // it; DROP: a flush that failed has the page cache dropped; SAMEHALF 2: the half kept as sync.c keeps it (res_half).
@@ -113,7 +114,7 @@ static void round_(St s,int d,int g,int v,int in,bool fl,CB&cb,KD next,int d2g=-
 static int resin(const St&s,int d){ return SAMEHALF==2&&s.hf[d]?s.hf[d]:ranks(s,d,s.pubg+1,s.rcont); }
 static bool hides(const St&s){ for(int d=0;d<N;d++){ if(s.abs>>d&1) return true; int in=s.hf[d]?s.hf[d]:resin(s,d); for(int i=0;i<4;i++) if(!(in>>i&1)&&s.x[d][s.pubg+1][i].c==TN) return true; } return false; }
 static void order_(St&s){ int n=0; memset(s.ord,0,N); int cl[N]; for(int d=0;d<N;d++){ int v=0; bool other=false; for(int i=0;i<4;i++){int x=s.x[d][s.g][i].c; other|=x>1&&x!=s.cont;}
-    cl[d]= !(STAGE&(512|1024))||(s.abs>>d&1)?2 : other?0 : (STAGE&512)&&genread(s,d,s.g,v)<0?1 : 2; }
+    cl[d]= !(STAGE&(512|1024))||(s.abs>>d&1)||((STAGE&2048)&&s.pc==LEVEL_)||((STAGE&4096)&&s.pc==CLAIM)?2 : other?0 : (STAGE&512)&&genread(s,d,s.g,v)<0?1 : 2; }
   for(int c=0;c<3;c++)for(int d=0;d<N;d++) if(cl[d]==c) s.ord[n++]=d; }
 static void step(const St&s,CB&cb){
   auto devdone=[&](Pc pc){ return [&,pc](St&t,bool ok){ t.pc=pc; t.dev=s.dev+1; t.k=s.k+(ok?1:0); cb(t,ok?"device done":"device FAILED"); }; };
