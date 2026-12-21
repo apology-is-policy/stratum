@@ -452,18 +452,21 @@ HeldAt(a, hid) == { Slot(d, a) : d \in Holders(a, hid) }
 \* other read a quorum and took a gen below a. It is older because that open
 \* first had the gen it took on a quorum (LevelLeans), so every later open
 \* takes that or more, and its finals are above a.
+\* Of the others, those of one tree are one content for the count: a level of
+\* the one over the other, cut, leaves a quorum of the two together.
+OneTree(c, c2) ==
+    \/ c = c2
+    \/ ClaimRulesOutFinal /\ ~IsFinal(c) /\ ~IsFinal(c2) /\ TreeOf(c) = TreeOf(c2)
+OfTree(a, hid, c) == { d \in Holders(a, hid) : OneTree(c, Slot(d, a)) }
 RuledOut(a, hid, c) ==
     /\ ClaimRulesOutFinal
     /\ IsFinal(c)
     /\ \E c2 \in HeldAt(a, hid) : ~IsFinal(c2)
 Possible(a, hid, c) ==
     IF RuledOut(a, hid, c) THEN 0
-    ELSE Cardinality(HoldersOf(a, hid, c))
+    ELSE Cardinality(OfTree(a, hid, c))
          + (IF RingCountsHidden THEN Cardinality(hid) ELSE 0)
          + Cardinality(Devices \ OnlineDevices)
-\* Two contents at a gen of which neither is a final name one tree.
-OneTree(c, c2) ==
-    ClaimRulesOutFinal /\ ~IsFinal(c) /\ ~IsFinal(c2) /\ TreeOf(c) = TreeOf(c2)
 
 \* The ring read: a content held at a, and no other held there could have
 \* been acknowledged. A content a quorum holds is one (any other's holders,
@@ -532,7 +535,7 @@ Unsure(g, hid) ==
         /\ Cardinality(Devices) > QuorumN
         /\ Cardinality(hid) + unk > Cardinality(Devices) - QuorumN
         /\ \E c \in HeldAt(g, hid) :
-              LET lo == Cardinality(HoldersOf(g, hid, c)) + unk
+              LET lo == Cardinality(OfTree(g, hid, c)) + unk
               IN  lo < QuorumN /\ lo + Cardinality(hid) >= QuorumN
 
 \* Every slot read: the newest gen from VisibleQuorumGen to MountHigh at
