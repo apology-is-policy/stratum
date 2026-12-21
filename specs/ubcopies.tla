@@ -33,8 +33,24 @@
 (*    the final. No flush more.                                            *)
 (*  - SameHalf: a commit that is tried again writes the same two first:    *)
 (*    a barrier that failed may have left them off the medium.             *)
+(*  - KeepHalf: a commit tried again does not write the half a barrier     *)
+(*    confirmed (sync.c, res_on_medium): the other two copies went with a  *)
+(*    final that failed, and are the ones in doubt.                        *)
 (*  - FinalAfterGap: a device after one that failed, or that the session   *)
 (*    does not write, gets its final in two rounds.                        *)
+(*  - HoldersAlone: a copy that holds the bytes is in a first round only   *)
+(*    when all four do (stm_sb_ub_choose_half).                            *)
+(*  - HideApart: where a device's slot of the reservation's gen would not  *)
+(*    settle with its first half torn, or the session does not read the    *)
+(*    device, the reservation goes to one device after another, a flush    *)
+(*    after each (sync.c, sync_choose_halves).                             *)
+(* The ring is not modelled as one: with MaxLap = 1 a device starts with   *)
+(* every slot but gen 0's torn, as writes that failed a lap ago left them. *)
+(* RewriteTears: a write of the bytes a copy holds can tear it.            *)
+(* With a fault or a lap there is one bad device: it alone fails, is       *)
+(* absent, and starts torn. Without, any device may be the absent one.     *)
+(* A flush that failed leaves the copies reading as written, which is the  *)
+(* harder case: the code drops the cache then, where the system lets it.   *)
 (* A device in `absent` is one a session neither reads nor writes: the     *)
 (* code's is FAULTED (a pool short of a device opens read-only), and reads *)
 (* it, so the model's opens know less.                                     *)
@@ -43,7 +59,8 @@ EXTENDS Integers, FiniteSets, Sequences
 
 CONSTANTS N, MaxOpens, MaxCommits, MaxFaults, MaxAbsent, MaxGen,
           OpenReadsMedium, ClaimInRounds, HalfReservation, SameHalf,
-          FinalAfterGap,
+          FinalAfterGap, KeepHalf, HoldersAlone, HideApart,
+          MaxLap, RewriteTears,
           SlotTogether      \* a cut's copies of one slot fare alike (a smaller model)
 
 Dev    == 1 .. N
@@ -63,25 +80,38 @@ VARIABLES
     at,         \* the session, and what it does next
     pub,        \* the newest acknowledged [gen, tree]
     freed,      \* trees whose nodes were given back
-    opens, commits, faults
+    opens, commits,
+    faults      \* how many, and the bad device (0: none yet)
 
 vars == <<disk, at, pub, freed, opens, commits, faults>>
 
 NoHalf == [d \in Dev |-> {}]
 Down == [pc |-> "down", d |-> 1, ok |-> 0, gen |-> 0, tree |-> 0,
-         what |-> Blank, absent |-> {}, half |-> NoHalf, resok |-> {}]
+         what |-> Blank, absent |-> {}, half |-> NoHalf, resok |-> {},
+         kept |-> {}, apart |-> FALSE, lost |-> FALSE]
+
+\* What device d, of which `lap` is the one a lap left torn, starts with.
+Start(d, lap, g) == IF g = 0 THEN <<"final", 0, 0>> ELSE IF d = lap THEN Torn ELSE Blank
 
 Init ==
-    /\ disk = [d \in Dev |->
-                 [c |-> [g \in Gen |-> [i \in Copy |->
-                           IF g = 0 THEN <<"final", 0, 0>> ELSE Blank]],
-                  m |-> [g \in Gen |-> [i \in Copy |->
-                           IF g = 0 THEN {<<"final", 0, 0>>} ELSE {Blank}]],
-                  y |-> {}]]
+    /\ \E lap \in (IF MaxLap = 0 THEN {0} ELSE Dev) :
+         /\ disk = [d \in Dev |->
+                      [c |-> [g \in Gen |-> [i \in Copy |-> Start(d, lap, g)]],
+                       m |-> [g \in Gen |-> [i \in Copy |-> {Start(d, lap, g)}]],
+                       y |-> {}]]
+         /\ faults = [n |-> 0, dev |-> lap]
     /\ at = [Down EXCEPT !.pc = "run"]
     /\ pub = [gen |-> 0, tree |-> 0]
     /\ freed = {}
-    /\ opens = 0 /\ commits = 0 /\ faults = 0
+    /\ opens = 0 /\ commits = 0
+
+May(d) == faults.n < MaxFaults /\ faults.dev \in {0, d}
+Fault(d) == faults' = [n |-> faults.n + 1, dev |-> d]
+
+\* The devices one session may be without.
+Tied == MaxFaults + MaxLap > 0
+Absences == {A \in SUBSET Dev : /\ Cardinality(A) <= MaxAbsent
+                                /\ Tied /\ faults.dev # 0 => A \subseteq {faults.dev}}
 
 -----------------------------------------------------------------------------
 \* The open's pick (sync_pick_canonical), over the devices not in `absent`.
@@ -136,7 +166,7 @@ Pick(absent) ==
 
 Put(D, w) ==
     LET g == w[1] S == w[2] x == w[3]
-        N1 == {i \in S : D.m[g][i] # {x}}      \* those the medium lacks
+        N1 == {i \in S : RewriteTears \/ D.m[g][i] # {x}}   \* those the medium may lack
     IN  [c |-> [D.c EXCEPT ![g] = [i \in Copy |-> IF i \in S THEN x ELSE @[i]]],
          m |-> [D.m EXCEPT ![g] = [i \in Copy |-> IF i \in N1 THEN @[i] \cup {x, Torn} ELSE @[i]]],
          y |-> D.y \cup {<<g, i>> : i \in N1}]
@@ -201,12 +231,19 @@ Ends(K) == /\ at' = Down
 
 -----------------------------------------------------------------------------
 \* The order: of slot g the copies that do not settle, then those that lack
-\* x, then the holders (stm_sb_ub_level_copies).
+\* x, then the holders (stm_sb_ub_choose_half). Labels 1 and 2 are at the head
+\* of the disk, 3 and 4 at its tail: of equals, one of each.
+Place == <<1, 3, 2, 4>>
 First(d, g, x) ==
     LET slot == disk[d].c[g]
         Rank(i) == IF slot[i] = x THEN 2 ELSE IF slot[i] = Torn THEN 0 ELSE 1
-        Before(i, e) == Rank(i) < Rank(e) \/ (Rank(i) = Rank(e) /\ i < e)
-    IN  {i \in Copy : Cardinality({e \in Copy : Before(e, i)}) < 2}
+        Before(i, e) == Rank(i) < Rank(e) \/ (Rank(i) = Rank(e) /\ Place[i] < Place[e])
+        Of == IF HoldersAlone /\ \E i \in Copy : Rank(i) < 2
+              THEN {i \in Copy : Rank(i) < 2} ELSE Copy
+    IN  {i \in Of : Cardinality({e \in Of : Before(e, i)}) < 2}
+
+\* With `half` of it torn, slot g could count for any content.
+Hides(d, g, half) == Cardinality({i \in Copy \ half : disk[d].c[g][i] # Torn}) < 2
 
 InRounds(d, g, x) == LET S == First(d, g, x)
                      IN  <<{<<g, S, x>>}, {<<g, Copy \ S, x>>}>>
@@ -228,7 +265,7 @@ Rounds(d) ==
 
 Writing == at.pc \in {"level", "claim", "barrier", "final"} /\ at.d <= N
 Next_(ok) == [at EXCEPT !.d = @ + 1, !.ok = @ + (IF ok THEN 1 ELSE 0)]
-Tries == [at EXCEPT !.pc = "failed", !.d = 1, !.ok = 0]
+Tries == [at EXCEPT !.pc = "failed", !.d = 1, !.ok = 0, !.lost = FALSE]
 
 Skip == /\ at.pc \in {"level", "claim", "reserve", "barrier", "final"} /\ at.d \in at.absent
         /\ at' = Next_(FALSE)
@@ -238,33 +275,39 @@ Write ==
     /\ Writing /\ at.d \notin at.absent
     /\ LET d == at.d R == Rounds(d) D == disk[d] IN
        \/ /\ disk' = [disk EXCEPT ![d] = After(D, R, Len(R))]
-          /\ at' = Next_(TRUE)
+          /\ at' = IF at.pc = "barrier" THEN [Next_(TRUE) EXCEPT !.kept = @ \cup ({d} \cap at.resok)]
+                   ELSE Next_(TRUE)
           /\ UNCHANGED <<pub, freed, opens, commits, faults>>
        \/ \E E \in InRound(D, R) : Ends([disk EXCEPT ![d] = E])
        \/ ~OpenReadsMedium /\ \E E \in Killed(D, R) :
              /\ disk' = [disk EXCEPT ![d] = E] /\ at' = Down
              /\ UNCHANGED <<pub, freed, opens, commits, faults>>
-       \/ /\ faults < MaxFaults
-          /\ faults' = faults + 1
+       \/ /\ May(d) /\ Fault(d)
           /\ \E E \in Failed(D, R) : disk' = [disk EXCEPT ![d] = E]
           /\ at' = IF at.pc = "barrier" THEN Tries ELSE Next_(FALSE)
           /\ UNCHANGED <<pub, freed, opens, commits>>
 
-\* The reservation, its flush left to the barrier.
+\* The reservation, its flush left to the barrier, or made at once where a slot
+\* may hide: one that fails there fails the barrier too.
 Reserve ==
     /\ at.pc = "reserve" /\ at.d <= N /\ at.d \notin at.absent
     /\ LET d == at.d
-           half == IF ~HalfReservation THEN Copy
-                   ELSE IF SameHalf /\ at.half[d] # {} THEN at.half[d]
-                   ELSE First(d, at.gen, at.what)
-       IN \/ /\ disk' = [disk EXCEPT ![d] = Put(@, <<at.gen, half, at.what>>)]
-             /\ at' = [Next_(TRUE) EXCEPT !.half[d] = half, !.resok = @ \cup {d}]
-             /\ UNCHANGED faults
-          \/ /\ faults < MaxFaults /\ faults' = faults + 1
-             /\ \E W \in Parts({<<at.gen, half, at.what>>}) :
-                   disk' = [disk EXCEPT ![d] = PutAll(@, W)]
-             /\ at' = [Next_(FALSE) EXCEPT !.half[d] = half, !.resok = @ \ {d}]
-    /\ UNCHANGED <<pub, freed, opens, commits>>
+           W == {<<at.gen, at.half[d], at.what>>}
+           D == PutAll(disk[d], W)
+           took == [Next_(TRUE) EXCEPT !.resok = @ \cup {d}]
+       IN IF KeepHalf /\ d \in at.kept
+          THEN /\ at' = took
+               /\ UNCHANGED <<disk, pub, freed, opens, commits, faults>>
+          ELSE \/ /\ disk' = [disk EXCEPT ![d] = IF at.apart THEN Flushed(D) ELSE D]
+                  /\ at' = IF at.apart THEN [took EXCEPT !.kept = @ \cup {d}] ELSE took
+                  /\ UNCHANGED <<pub, freed, opens, commits, faults>>
+               \/ at.apart /\ Ends([disk EXCEPT ![d] = D])
+               \/ /\ May(d) /\ Fault(d)
+                  /\ \/ /\ \E V \in Parts(W) : disk' = [disk EXCEPT ![d] = PutAll(@, V)]
+                        /\ at' = Next_(FALSE)
+                     \/ /\ at.apart /\ disk' = [disk EXCEPT ![d] = FlushFailed(D)]
+                        /\ at' = [Next_(FALSE) EXCEPT !.lost = TRUE]
+                  /\ UNCHANGED <<pub, freed, opens, commits>>
 
 AllTrees == 0 .. commits
 
@@ -288,29 +331,37 @@ Asked ==
               /\ at' = [at EXCEPT !.pc = "final", !.d = 1, !.ok = 0, !.gen = @ + 1]
               /\ UNCHANGED <<pub, freed>>
          [] OTHER ->
-              /\ at' = IF at.pc = "reserve" /\ q
+              /\ at' = IF at.pc = "reserve" /\ q /\ ~at.lost
                        THEN [at EXCEPT !.pc = "barrier", !.d = 1, !.ok = 0]
                        ELSE [Tries EXCEPT !.gen = pub.gen + 1]
               /\ UNCHANGED <<pub, freed>>
 
 \* A commit, or one that failed tried again: the same reservation, a final
-\* of its own.
+\* of its own. Each device's half is chosen before anything is written.
 Commit ==
     /\ at.pc \in {"run", "failed"} /\ commits < MaxCommits
     /\ pub.gen + 2 <= MaxGen
     /\ commits' = commits + 1
-    /\ at' = [at EXCEPT !.pc = "reserve", !.d = 1, !.ok = 0, !.gen = pub.gen + 1,
-                        !.tree = commits + 1, !.resok = {},
-                        !.what = IF at.pc = "failed" THEN @
-                                 ELSE <<"reservation", pub.tree, commits + 1>>]
+    /\ LET g == pub.gen + 1
+           x == IF at.pc = "failed" THEN at.what
+                ELSE <<"reservation", pub.tree, commits + 1>>
+           half == [d \in Dev |-> IF d \in at.absent THEN {}
+                                  ELSE IF ~HalfReservation THEN Copy
+                                  ELSE IF SameHalf /\ at.half[d] # {} THEN at.half[d]
+                                  ELSE First(d, g, x)]
+       IN at' = [at EXCEPT !.pc = "reserve", !.d = 1, !.ok = 0, !.gen = g, !.what = x,
+                           !.tree = commits + 1, !.resok = {}, !.half = half,
+                           !.apart = /\ HideApart /\ HalfReservation
+                                     /\ \E d \in Dev : d \in at.absent \/ Hides(d, g, half[d])]
     /\ UNCHANGED <<disk, pub, freed, opens, faults>>
 
 Close == /\ at.pc \in {"run", "failed", "closing"} /\ Ends(disk)
 
 Open ==
     /\ at.pc = "down" /\ opens < MaxOpens
-    /\ \E A \in SUBSET Dev :
-         /\ Cardinality(A) <= MaxAbsent
+    /\ \E A \in Absences :
+         /\ faults' = IF Tied /\ A # {} THEN [faults EXCEPT !.dev = CHOOSE d \in A : TRUE]
+                      ELSE faults
          /\ LET p == Pick(A) IN
             /\ p.ok /\ p.auth + 1 <= MaxGen
             /\ at' = [Down EXCEPT !.pc = "level", !.absent = A, !.gen = p.auth,
@@ -318,7 +369,7 @@ Open ==
                                   !.what = IF p.gen = p.auth THEN p.what
                                            ELSE <<"level", p.what[2], 0>>]
     /\ opens' = opens + 1
-    /\ UNCHANGED <<disk, pub, freed, commits, faults>>
+    /\ UNCHANGED <<disk, pub, freed, commits>>
 
 \* The power goes while no process has the pool.
 PowerLoss == ~OpenReadsMedium /\ at.pc = "down" /\ Ends(disk)
@@ -338,7 +389,8 @@ TypeOK ==
     /\ \A d \in Dev : \A g \in Gen : \A i \in Copy :
          \/ disk[d].m[g][i] = {disk[d].c[g][i]}
          \/ Cardinality(disk[d].m[g][i]) > 1
-    /\ opens \in 0 .. MaxOpens /\ commits \in 0 .. MaxCommits /\ faults \in 0 .. MaxFaults
+    /\ opens \in 0 .. MaxOpens /\ commits \in 0 .. MaxCommits
+    /\ faults.n \in 0 .. MaxFaults /\ faults.dev \in 0 .. N
     /\ pub.gen \in Gen /\ pub.tree \notin freed
 
 \* With every device there, an open mounts: nothing the pool's own writes
@@ -348,18 +400,12 @@ NeverStuck == at.pc = "down" => Pick({}).ok
 \* Whatever device is absent, an open that mounts takes a whole tree, and
 \* nothing older than what was acknowledged.
 MountIntact ==
-    at.pc = "down" => \A A \in SUBSET Dev : Cardinality(A) <= MaxAbsent =>
+    at.pc = "down" => \A A \in Absences :
         LET p == Pick(A) IN p.ok => p.what[2] \notin freed
 MountKeepsAcked ==
-    at.pc = "down" => \A A \in SUBSET Dev : Cardinality(A) <= MaxAbsent =>
+    at.pc = "down" => \A A \in Absences :
         LET p == Pick(A) IN
         p.ok => /\ p.auth >= pub.gen /\ p.gen >= pub.gen
                 /\ (p.gen = pub.gen => p.what[2] = pub.tree)
-
-\* At most two copies of a slot are in flight at once, or not surely on the
-\* medium: whatever the power loses, two are left that settle.
-TwoAtMost ==
-    \A d \in Dev : \A g \in Gen :
-        Cardinality({i \in Copy : Cardinality(disk[d].m[g][i]) > 1}) <= 2
 
 =============================================================================

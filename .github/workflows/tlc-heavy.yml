@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cfg: [ubcopies_x_two_f1c2, ubcopies_x_two_f2c2, ubcopies_x_two_a1, ubcopies_x_two_f1a1, ubcopies_x_c2f1]
+        cfg: [ubcopies, ubcopies_absent, ubcopies_cache_buggy, ubcopies_claim_whole_buggy, ubcopies_cuts, ubcopies_fault, ubcopies_five, ubcopies_gap_buggy, ubcopies_holders_buggy, ubcopies_keep_buggy, ubcopies_lap, ubcopies_lap_absent, ubcopies_lap_buggy, ubcopies_lap_fault, ubcopies_one_bad, ubcopies_res_whole_buggy, ubcopies_retry, ubcopies_same_half_buggy, ubcopies_two, ubcopies_two_retry, ubcopies_two_rewrite]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
