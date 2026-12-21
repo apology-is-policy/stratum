@@ -217,13 +217,16 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  *   - the content: the one held at that gen that could have been
  *     acknowledged, counted as above (its holders: each device whose
  *     newest is that gen, and each other whose ring slot of it decodes as
- *     it; the devices whose slot of it has a copy torn or unreadable and
- *     none of it count as high as any); refuses STM_EIO, writing nothing,
- *     when two could have been; with none (at VQG only), the largest
- *     group carrying the pool's own roster, else the largest, the lowest
- *     device index on a tie (roster.tla PreferOwn; quorum.tla RingPick,
- *     MountNotStuck); refuses STM_EBADVERSION when a slot it
- *     reads holds a newer build's uberblock;
+ *     it; a device whose slot of it stm_sb_gen_read cannot tell, STM_EIO,
+ *     counts as high as any). With none (at VQG only), the tree of the
+ *     newest gen below where one could have been, no lower than every ring
+ *     still holds (vote 207, quorum.tla TreeGen). Refuses STM_EIO, writing
+ *     nothing, when two could have been; when the slots of that gen it
+ *     cannot read are a quorum by themselves, so an acknowledged content
+ *     may be one it does not see (vote 208); or when they are more than the
+ *     roster tolerates and whether a content could have been turns on them
+ *     (vote 213; not on a roster that tolerates none). Refuses
+ *     STM_EBADVERSION when a slot it reads holds a newer build's uberblock;
  *   - refuses STM_EIO, writing nothing, when a device's newest is more
  *     than one gen past the gen it takes: no write puts a device there
  *     past a quorum of the roster it was written under (quorum.tla
@@ -250,6 +253,11 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  *     vote stayed away, and once it read again every open would refuse
  *     (quorum.tla NewestNearAuth); stm_sync_open_dead is the way back to
  *     a writable pool;
+ *   - on a pool of more than one live device, first writes the content at
+ *     the gen taken to every device not REMOVED or FAULTED, and requires a
+ *     quorum of them written and flushed (quorum.tla LevelLeans, PowerLoss):
+ *     what it read may have been made possible by a slot that did not read,
+ *     or be in caches alone. No quorum takes it: as for the claim, below;
  *   - writes a claim at authoritative_gen + 1 to every device not REMOVED
  *     or FAULTED, per the MountGenBump invariant (sync.tla). With quorum,
  *     auth_gen becomes the claim's gen and current_gen the claim's + 2.
@@ -338,9 +346,9 @@ stm_status stm_sync_open(stm_pool *p, stm_alloc *a,
  * disk left behind could otherwise mount below a commit another
  * roster's quorum acknowledged. An uberblock could have been acknowledged
  * only by a quorum of the roster it carries (roster.tla OwnRoster). When
- * nothing at the gen it takes could have been, the pick takes the largest
- * group carrying the pool's own roster, else the largest (roster.tla
- * PreferOwn). A live slot without a device may be presented FAULTED where
+ * nothing at the gen it takes could have been, the pick mounts the tree of
+ * the newest gen below where one could have been, stamped with the gen it
+ * takes (vote 207). A live slot without a device may be presented FAULTED where
  * the canonical uberblock records another state (stm_sync_scan_roster's
  * answer does): the pool is that roster still, the slot an unknown vote,
  * and the open read-only (OPEN-BUGS (an)); stm_sync_open_dead removes it.
@@ -441,8 +449,8 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
  * is the newest accepted, the one whose pick takes the highest gen: the
  * roster a quorum acknowledged a commit under last picks at least as
  * high (quorum.tla NewestNearAuth, per roster). Of several uberblocks
- * accepted at that gen, the one that could have been acknowledged in its
- * own roster answers; none could: the first tried. A roster whose pick
+ * accepted at that gen the scan refuses STM_EIO: each pick takes only one
+ * that could have been acknowledged in its own roster. A roster whose pick
  * refuses refuses the scan only when it could hold a commit at the
  * answer's gen: an uberblock carrying it, other than the answer, could
  * have been acknowledged at that gen or the next, and a handle's newest
@@ -453,7 +461,9 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
  * the open reads it as the roster the answer carries: OPEN-BUGS (an));
  * read_only false, the caller's to set; a handle no slot matches is left
  * out. out_auth_gen, if
- * not NULL: the gen the open would mount. why: as stm_sync_open_ex's, for
+ * not NULL: the gen the open would take (the session's; the tree it mounts
+ * may be a lower gen's, sync_pick_canonical's step-down). why: as
+ * stm_sync_open_ex's, for
  * the refusal returned.
  *   STM_EINVAL   devs or out NULL, ndevs 0 or over STM_POOL_DEVICES_MAX, a
  *                NULL handle, handles of two pools or two of one device.

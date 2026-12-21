@@ -595,8 +595,12 @@ static inline uint32_t stm_sb_ring_slot_for_gen(uint64_t gen) {
  * holds an older generation or reads back blank proves this device never
  * confirmed the slot's generation (STM_UB_SETTLE_COPIES). The cost: a
  * label sector that refuses writes fails every commit whose reservation
- * or final lands on its slot, and a whole label that refuses writes
- * leaves the device unmountable read-write. */
+ * or final lands on its slot, and every writable open whose level or claim
+ * does (stm_sb_ub_level_copies): a commit's retry stands at the same gen and
+ * an open cannot get past its own, so a pool that tolerates no device lost
+ * (one of two) stays read-only until that disk's contents are copied to a sound
+ * one (a replace needs a writable pool). A whole label
+ * that refuses writes leaves the device unmountable read-write. */
 #define STM_UB_COPIES_REQUIRED  STM_UB_COPIES
 
 /* Copies at a slot that must hold an older generation, or read back
@@ -605,6 +609,19 @@ static inline uint32_t stm_sb_ring_slot_for_gen(uint64_t gen) {
  * quorum: this device then votes behind): a confirmed one left at most
  * STM_UB_COPIES - STM_UB_COPIES_REQUIRED copies without it. */
 #define STM_UB_SETTLE_COPIES  (STM_UB_COPIES - STM_UB_COPIES_REQUIRED + 1u)
+
+/* Copies of a gen's slot that must settle blank, or as another gen, before
+ * stm_sb_gen_read takes it, beside copies torn or unreadable, that this
+ * device never confirmed the gen. No crash makes a confirmer read so: each
+ * of its copies held the gen, and a later write of the gen writes the same
+ * bytes; it takes a fault on each of two copies that reads back blank or as
+ * another gen. Not one: a confirmer whose every copy was damaged, one of
+ * them read back as zero, still counts. Not three, for liveness: the four
+ * copies are written before one flush, so a power loss can leave any mix of
+ * them torn and untouched, and a healthy device with two untouched did not
+ * take the gen. One with three torn, or four, still reads as one that may
+ * have (OPEN-BUGS (eq)). */
+#define STM_UB_UNWRITTEN_COPIES  2u
 
 /* Minimum device size: 4 × labels + some user-data breathing room.
  * Labels are 2 × 256 KiB at head + 2 × 256 KiB at tail, so 1 MiB each
@@ -1222,6 +1239,26 @@ stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
                                   const stm_uberblock *ub);
 
 /*
+ * stm_sb_ub_write_copies over a generation this device may already hold,
+ * and may be the last to hold: every copy is written, in two rounds of half
+ * of them with an fsync before the first and after each: first the copies
+ * that are torn or do not read, then those that lack `ub`'s bytes, then
+ * those that hold them. So a power loss that cuts the first round never
+ * makes a slot stm_sb_gen_read could judge one it answers STM_EIO for, and
+ * one that cuts the second leaves two copies of `ub`. A copy that reads back
+ * right is written too: the process that wrote it may have died before its
+ * fsync, or had that fsync fail, after which the page cache can hold bytes
+ * the medium never took and answer the next fsync with nothing to do. After
+ * such a failure the two copies the first round leaves can be the ones the
+ * medium never took, and a power loss in it can tear the slot whole.
+ * STM_OK only when both rounds were written and flushed; a first round that
+ * failed leaves the other copies as they were, a failed fsync before it all.
+ */
+STM_MUST_USE
+stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot_idx,
+                                  const stm_uberblock *ub);
+
+/*
  * Make `d` a member: zero every slot of its four labels (its layout must be
  * set: labels 2 and 3 lie at stm_bdev_layout_bytes, the size it joins
  * with), fsync, then write its identity record (pool_uuid, device_uuid,
@@ -1362,12 +1399,13 @@ stm_status stm_sb_mount_scan_ex(stm_bdev *d, bool one_device,
 /*
  * The uberblock of generation `gen` on `d`, from gen's ring slot, each copy
  * read until it settles: STM_OK with `*out_ub`, the first copy in label
- * order that decodes as gen; STM_ENOENT when none does and every copy
- * settles blank or as another generation of that slot (gen's write never
- * reached this device: a confirmed write replaces every copy, so only a
- * fault on each of them leaves that after one; unless the ring has come
- * round since, which the caller knows from the device's newest); STM_EIO
- * when none does and a copy does not settle or settles torn; STM_EBADVERSION
+ * order that decodes as gen; STM_ENOENT when none does and every copy, or
+ * STM_UB_UNWRITTEN_COPIES of them, settles blank or as another generation
+ * of that slot (this device never confirmed gen: a confirmed write replaces
+ * every copy, so only a fault on each of those leaves that after one;
+ * unless the ring has come round since, which the caller knows from the
+ * device's newest); STM_EIO when none does, fewer settle so, and a copy
+ * does not settle or settles torn; STM_EBADVERSION
  * at a newer build's uberblock, `why`, if not NULL, zeroed and then naming
  * the first such copy in label order as stm_sb_mount_scan_ex's does
  * (best_gen 0). Read by the layout `d`'s mount
