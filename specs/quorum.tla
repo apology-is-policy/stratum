@@ -224,8 +224,13 @@ CONSTANTS
     RefuseUnsure,     \* BOOLEAN: TRUE = past the pool's tolerance the open
                       \* refuses a gen whose hidden slots decide what could
                       \* have been acknowledged (vote 213); FALSE = buggy impl
-    ClaimRulesOutFinal, \* BOOLEAN: TRUE = a final beside a claim, a level or a
-                      \* reservation of its gen was not acknowledged (ex)
+    SettleTies,       \* BOOLEAN: TRUE = of two contents that could each have
+                      \* been acknowledged, a final is not the one beside a
+                      \* claim, a level or a reservation ((ex), Tied); FALSE =
+                      \* the mount refuses both
+    DeadOpens,        \* BOOLEAN: TRUE = an open may declare the devices it
+                      \* cannot read dead, and writes at a gen that leans on
+                      \* them; they may come back (stm_sync_open_dead)
     LevelLeans,       \* BOOLEAN: TRUE = the open writes its content to a
                       \* quorum at the gen it takes before it claims; FALSE =
                       \* it claims at once
@@ -447,35 +452,30 @@ HeldAt(a, hid) == { Slot(d, a) : d \in Holders(a, hid) }
 \* claim or a commit writes a only from an open below a, which
 \* MountKeepsPublished excludes, and an open that takes a levels the one
 \* content possible there, which is then c.
-\* (ex) A final at a beside a claim, a level or a reservation there was never
-\* acknowledged. Those are written at a only while a quorum holds a - 1 or a
-\* newer gen. So the final is the older: a later open reads one of those
-\* devices and takes a - 2 or more (MountMayTake), its first final three gens
-\* above. And the open whose session wrote the other read a quorum and mounted
-\* no content of a, where an acknowledged final would have been possible. It
-\* needs no level (quorum_ex3_nolevel.cfg).
-\* Of the others, those of one tree are one content for the count, and the
-\* mount may take either: counted apart, a reservation and a claim cut over it
-\* could each be a quorum's (quorum_ex3_apart_buggy.cfg puts SameBytes for
-\* OneTree).
+\* (ex) Of contents of a that could each have been acknowledged (Tied), a final
+\* is not the one beside a claim, a level or a reservation: the session that
+\* wrote the other there first read a quorum and mounted no content of a, and an
+\* acknowledged final would have been possible to it. The others are one content
+\* where they name one tree: a reservation and a claim over it. Asked only of a
+\* tie, it changes no pick but a refusal. (Asked of every final beside a claim,
+\* StruckAlways, it drops one a dead open has put on a quorum since:
+\* quorum_ex5_dead_struck_buggy.cfg.)
 SameBytes(c, c2) == c = c2
-OneTree(c, c2) ==
-    \/ c = c2
-    \/ ClaimRulesOutFinal /\ ~IsFinal(c) /\ ~IsFinal(c2) /\ TreeOf(c) = TreeOf(c2)
-OfTree(a, hid, c) == { d \in Holders(a, hid) : OneTree(c, Slot(d, a)) }
-RuledOut(a, hid, c) ==
-    /\ ClaimRulesOutFinal
-    /\ IsFinal(c)
-    /\ \E c2 \in HeldAt(a, hid) : ~IsFinal(c2)
-\* The wrong one of the two (quorum_ex3_claim_buggy.cfg): it loses a claim that
-\* was acknowledged over a final no quorum held.
-ClaimRuledOut(a, hid, c) ==
-    ~IsFinal(c) /\ \E c2 \in HeldAt(a, hid) : IsFinal(c2)
+OneTree(c, c2) == TreeOf(c) = TreeOf(c2)
+Later(c) == ~IsFinal(c)
+Struck(a, hid, c) == FALSE
+StruckAlways(a, hid, c) ==
+    IsFinal(c) /\ \E c2 \in HeldAt(a, hid) : ~IsFinal(c2)
 Possible(a, hid, c) ==
-    IF RuledOut(a, hid, c) THEN 0
-    ELSE Cardinality(OfTree(a, hid, c))
+    IF Struck(a, hid, c) THEN 0
+    ELSE Cardinality(HoldersOf(a, hid, c))
          + (IF RingCountsHidden THEN Cardinality(hid) ELSE 0)
          + Cardinality(Devices \ OnlineDevices)
+Tied(a, hid) ==
+    LET P == { c \in HeldAt(a, hid) : Possible(a, hid, c) >= QuorumN }
+        L == { c \in P : Later(c) }
+    IN  IF SettleTies /\ Cardinality(P) > 1 /\ \A c, c2 \in L : OneTree(c, c2)
+        THEN L ELSE {}
 
 \* The ring read: a content held at a, and no other held there could have
 \* been acknowledged. A content a quorum holds is one (any other's holders,
@@ -484,11 +484,10 @@ Possible(a, hid, c) ==
 \* admitted (the free choice; under StepDown the open reads no such gen).
 RingPick(a, hid, c) ==
     /\ c \in HeldAt(a, hid)
-    /\ ~RuledOut(a, hid, c)
     /\ UnseenCompetes =>
           Cardinality(hid) + Cardinality(Devices \ OnlineDevices) < QuorumN
-    /\ \A c2 \in HeldAt(a, hid) \ {c} :
-          Possible(a, hid, c2) < QuorumN \/ OneTree(c, c2)
+    /\ \/ \A c2 \in HeldAt(a, hid) \ {c} : Possible(a, hid, c2) < QuorumN
+       \/ c \in Tied(a, hid)
 
 \* Before (ah): the newest uberblocks at exactly gen a; a quorum of them
 \* must agree, fewer all.
@@ -543,7 +542,7 @@ Unsure(g, hid) ==
         /\ Cardinality(Devices) > QuorumN
         /\ Cardinality(hid) + unk > Cardinality(Devices) - QuorumN
         /\ \E c \in HeldAt(g, hid) :
-              LET lo == Cardinality(OfTree(g, hid, c)) + unk
+              LET lo == Cardinality(HoldersOf(g, hid, c)) + unk
               IN  lo < QuorumN /\ lo + Cardinality(hid) >= QuorumN
 
 \* Every slot read: the newest gen from VisibleQuorumGen to MountHigh at
@@ -614,8 +613,8 @@ Mount ==
        /\ MountMayTake(auth)
        /\ auth + 1 <= MaxGen
        /\ \E tg \in 0..auth : \E hid \in SUBSET Hideable(tg) :
-          LET ro == auth > VisibleQuorumGen
-          IN  /\ TreeAt(auth, hA, tg, hid)
+          \E ro \in IF auth > VisibleQuorumGen THEN {TRUE, ~DeadOpens} ELSE {FALSE} :
+              /\ TreeAt(auth, hA, tg, hid)
               /\ ~Unsure(tg, hid)
               /\ \E c \in HeldAt(tg, {}) \cup {0} :
                    /\ MountPick(tg, hid, c)
