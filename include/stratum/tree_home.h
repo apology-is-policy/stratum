@@ -39,6 +39,7 @@ typedef struct {
     uint16_t       device_id;   /* stamped into every paddr (R15 F1) */
     stm_tree_nodes nodes;       /* the committed root's tree */
     stm_tree_nodes fresh;       /* the one a load reads or a commit writes */
+    stm_tree_nodes kept;        /* stm_tree_home_keep's */
 } stm_tree_home;
 
 /* The vtable of a commit or a verify, and that of a load, whose every read
@@ -54,6 +55,12 @@ void stm_tree_home_begin(stm_tree_home *h, stm_bootstrap *boot, stm_bdev *bdev,
 
 /* The fresh tree is the committed one. */
 void stm_tree_home_take(stm_tree_home *h);
+
+/* Before a take: the tree it replaces is kept by its nodes, and _back makes it
+ * the committed one again, taking back the frees of its nodes. The caller frees
+ * the nodes of the one it goes back from first. */
+void stm_tree_home_keep(stm_tree_home *h);
+void stm_tree_home_back(stm_tree_home *h);
 
 /* So is a loaded one, and the pool takes back the frees of its nodes. A handle
  * kept over a commit that failed past the index's own has them pending: the
@@ -82,7 +89,7 @@ stm_status stm_tree_home_free_fresh(stm_tree_home *h, uint64_t free_gen);
 void stm_tree_home_mark(const stm_tree_home *h, stm_reconcile_mark_fn fn,
                         void *ctx);
 
-/* The two lists; the tree on the device stays. */
+/* The lists; the trees on the device stay. */
 void stm_tree_home_close(stm_tree_home *h);
 
 #ifdef __cplusplus

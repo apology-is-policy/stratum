@@ -118,9 +118,9 @@ with magic `STRATUM2` and a BLAKE3-256 self-checksum.
 - Each label holds 63 ring slots. Generation `g` goes to slot `g % 63` of all four labels (four copies,
   since v34), which gives 63 positions. A commit spends two generations, so a device retains about 31
   commits of history (*derived*).
-- A device confirms an uberblock write only when all four copies were written and flushed, so one copy
-  holding an older generation, or reading back blank, proves the device never confirmed the slot's
-  generation. One unreadable copy does not hide a generation. A label region that refuses writes leaves
+- A device confirms a claim or a final only when all four copies were written and flushed, so one copy
+  holding an older generation, or reading back blank, proves the device never confirmed one there (a
+  reservation is confirmed with two copies, and has four with its final). One unreadable copy does not hide a generation. A label region that refuses writes leaves
   the device unmountable read-write (read-only mounts still work).
 - Mount scans every slot and takes the highest valid generation per device, reading labels 0 and 1
   first: labels 2 and 3 are read where the size the newest of them records puts them. Across devices, the

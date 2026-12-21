@@ -133,7 +133,9 @@ stm_status stm_pool_rejoin_device_locked    (...);
 
 **`begin_evacuation`** / **`finish_evacuation`** (P5-4b-ii):
 - `begin`: ONLINE or FAULTED → EVACUATING. Enforces AtMostOneEvacuating +
-  redundancy floor.
+  redundancy floor. From FAULTED it answers for what a failed flush of the device
+  lost, as a rejoin does (02-block, `stm_bdev_flush_loss_known`): else no commit
+  would pass that device's barrier again.
 - `finish`: EVACUATING → REMOVED. No floor re-check (happened at begin).
 - Same drain-check warning as remove; sync-attached callers use
   `stm_sync_finish_evacuation`.
@@ -141,7 +143,10 @@ stm_status stm_pool_rejoin_device_locked    (...);
 **`fail_device`** / **`rejoin_device`** (P5-4d-α, ARCH §4.7.4):
 - `fail`: ONLINE → FAULTED. bdev pointer **preserved** (unlike
   remove's NULL-clear) — a subsequent rejoin can reuse it.
-- `rejoin`: FAULTED → ONLINE.
+- `rejoin`: FAULTED → ONLINE. A flush of the device that failed no longer fails
+  the commits (`stm_bdev_flush_loss_known`, ref 02): the file data it lost is
+  stale content, as the writes it missed while FAULTED are, and the pool names
+  the device with an allocator tree it has (07, "A flush that failed").
 - Dev 0 guard (R17 P1-1): refuses `device_id == 0`.
 - RO refuses.
 - A FAULTED slot's device may be gone: `stm_pool_open` admits the slot
@@ -390,7 +395,7 @@ EVACUATING / REMOVED transitions are implemented.
 | Suite | Count | Coverage |
 |---|---|---|
 | `test_pool` | 57 | open validation (zero count / duplicate UUID / malformed / a recorded size no layout fits; a FAULTED slot without its device admitted, the roster hash the same, rejoin and evacuation then refused STM_ENODEV, every other live state without one refused); roster encode/decode + hash determinism + identity-change sensitivity; fs format/mount roundtrip; v4/v5 version refusals; a pool older than `STM_UB_VERSION_MIN_COMPAT` refuses STM_EBADVERSION; a v36 pool mounts, stays v36 read-only, and a read-write commit stamps v37 in every copy (vote 193); pool-mismatch refused; add_device; remove floor + burned-UUID; begin/finish evacuation guards; device-0 refusals across all mutators; fail/rejoin cycle + mirror_read FAULTED skip; RO pool refuses every mutator; replace-in-flight claim mechanics (set/clear/idempotent same-slot/refuse different-slot/expected_slot authorization/_locked-bypass; **R23 P3-2: add_device collision-only**, succeeds at non-claimed tail); the recorded-size layout (v35): add_device lays a device out at its size, and a grown device keeps its data area RW and RO while a shrunk one refuses the mount, RW and RO; the dead open's primitives: a declaration from ONLINE, EVACUATING and FAULTED, and of a slot a roster records UNSET, in memory alone (the roster encoded and its hash keep the recorded state; a second declaration naming another state refused; the declared slot refuses rejoin and evacuation; removed either way it encodes REMOVED), and its removal beside an evacuation, which counts as leaving against the floor. |
-| `test_sync_multi` | 89 | (See [07-sb-sync.md](07-sb-sync.md).) Multi-device quorum commit, mirror reservation, replace_device_online happy path + unsupported-paths, evacuation step happy path + non-evacuating-refused, safe-removal drain check, concurrent-reader/writer TSan stress, replace-resume-from-ADDED-ONLINE, replace-claim-blocks-concurrent-mutators, replace-multi-retry-converges, sync-wrapper-bypass closed. |
+| `test_sync_multi` | 176 | (See [07-sb-sync.md](07-sb-sync.md).) Multi-device quorum commit, mirror reservation, replace_device_online happy path + unsupported-paths, evacuation step happy path + non-evacuating-refused, safe-removal drain check, concurrent-reader/writer TSan stress, replace-resume-from-ADDED-ONLINE, replace-claim-blocks-concurrent-mutators, replace-multi-retry-converges, sync-wrapper-bypass closed. |
 
 ## Status
 

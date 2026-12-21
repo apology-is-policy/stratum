@@ -801,6 +801,9 @@ stm_status stm_pool_begin_evacuation_locked(stm_pool *p, uint16_t device_id,
     if (live == 0) return STM_EINVAL;   /* impossible: slot is live */
     if ((live - 1) < redundancy_floor) return STM_EINVAL;
 
+    /* From FAULTED it is written again from here on, and what it lost meanwhile
+     * is known, as at a rejoin. */
+    if (slot->state == STM_DEV_STATE_FAULTED) stm_bdev_flush_loss_known(slot->bdev);
     slot->state = STM_DEV_STATE_EVACUATING;
     pool_rehash(p);
     return STM_OK;
@@ -1003,6 +1006,10 @@ stm_status stm_pool_rejoin_device_locked(stm_pool *p, uint16_t device_id)
     /* Its device is gone: an ONLINE slot has one (stm_pool_open). */
     if (!slot->bdev) return STM_ENODEV;
 
+    /* The file data a flush of it lost reads as stale too: known, as the writes
+     * it missed are, and no commit fails for it from here on. The allocator's
+     * tree it may have lost is the next commit's to undo (stm_alloc_tree_undo). */
+    stm_bdev_flush_loss_known(slot->bdev);
     slot->state = STM_DEV_STATE_ONLINE;
     pool_rehash(p);
     return STM_OK;

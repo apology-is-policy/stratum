@@ -2077,10 +2077,13 @@ STM_TEST(sync_cf4b_first_commit_of_session_writes) {
 }
 
 /* Injected-failure sweep over EVERY device op of a dirty commit, with an
- * IN-PROCESS retry after each failure (the fsyncgate axis: a transient
- * fsync/write failure followed by a retry WITHOUT remount must still
- * produce a durable, consistent commit — the staged bootstrap COW must
- * not have been promoted by the failed attempt). The final remount
+ * IN-PROCESS retry after each failure. A write that failed is written again:
+ * the retry WITHOUT remount must produce a durable, consistent commit (the
+ * staged bootstrap COW must not have been promoted by the failed attempt). A
+ * data barrier that failed may have lost any write before it, and no later
+ * flush tells: no retry is acknowledged (OPEN-BUGS (ev)) until the loss is
+ * answered for, here because the injected flush lost nothing. The final's
+ * flush lost only uberblocks, which its retry writes again. The final remount
  * verifies every reserve the sweep committed. */
 STM_TEST(sync_cf4b_inject_fail_then_retry) {
     make_tmp("cf4b_retry");
@@ -2094,7 +2097,7 @@ STM_TEST(sync_cf4b_inject_fail_then_retry) {
 
     enum { N_INJECT = 40 };
     uint64_t paddrs[N_INJECT];
-    unsigned n_failed = 0;
+    unsigned n_failed = 0, n_lost = 0;
     for (unsigned k = 1; k <= N_INJECT; k++) {
         uint64_t p = 0;
         STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &p));
@@ -2106,10 +2109,17 @@ STM_TEST(sync_cf4b_inject_fail_then_retry) {
 
         if (cs != STM_OK) {
             n_failed++;
-            /* The in-process retry must succeed and be durable. */
-            STM_ASSERT_OK(stm_sync_commit(s));
+            cs = stm_sync_commit(s);
+            if (cs != STM_OK) {
+                STM_ASSERT_ERR(cs, STM_EIO);
+                STM_ASSERT_ERR(stm_sync_commit(s), STM_EIO);
+                n_lost++;
+                stm_bdev_flush_loss_known(d);
+                STM_ASSERT_OK(stm_sync_commit(s));
+            }
         }
     }
+    STM_ASSERT_EQ(n_lost, 1u);                              /* the barrier */
     /* The sweep must have actually exercised failures (k=1 always fails
      * the first phase-2 write). */
     STM_ASSERT_TRUE(n_failed > 0);
