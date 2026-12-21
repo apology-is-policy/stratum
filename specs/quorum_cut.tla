@@ -16,7 +16,8 @@
 (* quorum_five.cfg does not reach it: its faults come first.               *)
 (***************************************************************************)
 EXTENDS quorum
-CONSTANT d1, d2, d3, d4, d5
+CONSTANT d1, d2, d3, d4, d5,
+         Failing  \* the devices that may fail, ever
 CutInit ==
     /\ dev_ring = [d \in Devices |-> [g \in 1..MaxGen |->
           CASE g = 1 -> 1
@@ -32,6 +33,10 @@ CutInit ==
     /\ damaged = {} /\ mount_damaged = FALSE /\ disk = dev_ring
 CutSpec == CutInit /\ [][Next]_vars
 TwoAtATime == Cardinality(Devices \ OnlineDevices) <= 2
-OnlyTwoFail == Devices \ OnlineDevices \subseteq {d2, d3}
+\* What the pool tolerates is one set of devices for good, gone or with slots
+\* unread. Three that take turns, two at a time, can leave two trees at one gen
+\* that no open tells apart, the settled tie or not.
+OnlyFailing == Devices \ OnlineDevices \subseteq Failing
+HideableFailing(g) == { d \in OnlineDevices \cap Failing : DevGen(d) # g }
 CutMaxGen == 5
 ====
