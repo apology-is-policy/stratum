@@ -2,8 +2,10 @@
 import os, re, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mdrive
+from concurrent.futures import ThreadPoolExecutor
+POOL = ThreadPoolExecutor(int(os.environ.get('JOBS', '3')))
 Y, M, X, H = 'src/sync/sync.c', 'src/sb/mount.c', 'src/block/posix.c', 'include/stratum/super.h'
-CUT = ('test_sync_multi', 'no_two_power_losses')
+CUT = ('test_sync_multi', 'two_power_losses')          # fifteen, a test a leg
 def sm(n): return ('test_sync_multi', n)
 def sb(n): return ('test_sb', n)
 B, A, H2 = 'src/block/bdev.c', 'src/alloc/alloc.c', 'src/btree_store/tree_home.c'
@@ -107,17 +109,18 @@ V = V[K::OF]
 if os.environ.get('URING'):        # a build with STM_ENABLE_IOURING, whose test_bdev opens that backend
     V = [('uring_drops_nothing', 'src/block/iouring.c', '    (void)posix_fadvise(((iouring_bdev *)base)->fd, 0, 0, POSIX_FADV_DONTNEED);\n', '    (void)base;\n', [bd('bdev_drop_cached')])]
 S = ['test_sb', 'test_bdev', 'test_tree_home', 'test_sync_multi', 'test_fs']
-def full(prog, part):          # STM_TEST_ONLY takes a whole name: the one test of `prog` whose name has `part`
+def full(prog, part):          # STM_TEST_ONLY takes a whole name: the one test of `prog` whose name has `part`, or the cut's legs
     hit = [n for n in re.findall(r'^STM_TEST\((\w+)\)', open(T + '/tests/' + prog + '.c').read(), re.M) if part in n]
-    if len(hit) != 1: sys.exit('%s in %s: %d tests' % (part, prog, len(hit)))
-    return hit[0]
-V = [(n, f, o, w, [(p, full(p, t)) for p, t in ts]) for n, f, o, w, ts in V]
+    if len(hit) != (15 if part == CUT[1] else 1): sys.exit('%s in %s: %d tests' % (part, prog, len(hit)))
+    return hit
+V = [(n, f, o, w, [(p, x) for p, t in ts for x in full(p, t)]) for n, f, o, w, ts in V]
 def build(): return subprocess.run(['cmake', '--build', T + '/build', '--target'] + S + ['-j%s' % os.environ.get('JOBS', '3')], capture_output=True, text=True)
 b = build(); print('BASELINE BUILT rc=%d' % b.returncode, flush=True)
 if b.returncode: print(b.stdout[-1500:]); sys.exit(1)
-for prog, t in sorted({x for v in V if not only or v[0] in only for x in v[4]}):
-    hit = mdrive.run(T, prog, t, limit=600)
-    if hit: print('BASELINE RED', prog, t, hit, flush=True); sys.exit(1)
+def hints(ts): return list(POOL.map(lambda x: mdrive.run(T, x[0], x[1], limit=600), ts))
+base = sorted({x for v in V if not only or v[0] in only for x in v[4]})
+red = [(x, h) for x, h in zip(base, hints(base)) if h]
+if red: print('BASELINE RED', red, flush=True); sys.exit(1)
 print('BASELINE green, %d variants' % len(V), flush=True)
 for name, f, old, new, tests in V:
     if only and name not in only: continue
@@ -128,14 +131,13 @@ for name, f, old, new, tests in V:
         b = build()
         if b.returncode: print('VARIANT %-32s DOES NOT BUILD %s' % (name, [l for l in b.stdout.split('\n') if 'error' in l][:2]), flush=True); bad += 1; continue
         by, green = [], []
-        for prog, t in tests:
-            hit = mdrive.run(T, prog, t, limit=300)
-            (by if hit else green).append(t)
+        for (prog, t), hit in zip(tests, hints(tests)): (by if hit else green).append(t + (' TIMEOUT' if any('TIMEOUT' in h for h in hit) else ''))
+        if any(CUT[1] in t for t in by): green = [t for t in green if CUT[1] not in t]
         how = 'targeted'
         if not by:
             how = 'whole programs'
-            for prog in S: by += mdrive.run(T, prog, limit=900)
+            for hit in POOL.map(lambda q: mdrive.run(T, q, limit=1500), S): by += hit
         bad += not by
-        print('VARIANT %-32s %s (%s, %.0f s): %s%s' % (name, 'red' if by else 'SURVIVED', how, time.time() - t0, ', '.join(by)[:200], ' -- GREEN: ' + ', '.join(green) if green else ''), flush=True)
+        print('VARIANT %-32s %s (%s, %.0f s): %s%s' % (name, 'red' if by else 'SURVIVED', how, time.time() - t0, ', '.join(by)[:400], ' -- GREEN: ' + ', '.join(green)[:300] if green else ''), flush=True)
     finally: open(p, 'w').write(s)
 build(); print('END eq-mut, %d to look at' % bad, flush=True)
