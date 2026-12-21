@@ -5641,6 +5641,15 @@ void stm_sync_drain_end(stm_sync *s)
     pthread_mutex_unlock(&s->lock);
 }
 
+uint64_t stm_sync_avail_blocks(stm_sync *s)
+{
+    if (!s) return 0;
+    pthread_mutex_lock(&s->lock);
+    const uint64_t n = stm_alloc_avail_blocks(s->alloc);
+    pthread_mutex_unlock(&s->lock);
+    return n;
+}
+
 uint64_t stm_sync_pending_free_blocks(stm_sync *s)
 {
     if (!s) return 0;

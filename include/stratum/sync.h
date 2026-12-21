@@ -590,6 +590,11 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
  * Returns 0 for a NULL sync. */
 uint64_t stm_sync_pending_free_blocks(stm_sync *s);
 
+/* Device 0's room for an ordinary allocation (stm_alloc_avail_blocks), with no
+ * commit part way: one under way holds s->lock from its first store to its
+ * last, and what it frees in between is counted when this answers. */
+uint64_t stm_sync_avail_blocks(stm_sync *s);
+
 /*
  * Device 0's bootstrap, where every metadata tree reserves: the nodes,
  * whole eight-node groups and clear nodes of groups not whole a commit

@@ -25,6 +25,8 @@
 #include <stratum/alloc_testing.h>
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
+#include <stratum/btree.h>
+#include <stratum/btree_store.h>
 #include <stratum/super.h>
 
 #include <stdio.h>
@@ -1411,6 +1413,126 @@ STM_TEST(alloc_a_load_replaces_what_the_handle_holds) {
     stm_alloc_close(a);
     stm_bdev_close(d);
     unlink(g_tmp_path);
+}
+
+typedef struct { stm_bootstrap *b; stm_bdev *d; } bad_tree_home;
+static stm_status bad_tree_reserve(void *ctx, uint64_t *out_paddr)
+{
+    return stm_bootstrap_reserve(((bad_tree_home *)ctx)->b,
+                                 STM_BOOTSTRAP_UNIT_BLOCKS, 0, out_paddr);
+}
+static stm_status bad_tree_write(void *ctx, uint64_t paddr, const void *buf, size_t len)
+{
+    return stm_bdev_write(((bad_tree_home *)ctx)->d,
+                          stm_paddr_offset(paddr) * STM_UB_SIZE, buf, len);
+}
+
+/* An allocator tree that seals and reads, of three ranges: one allocated, one
+ * pending, and one of no length, which no reserve writes. */
+static void put_bad_tree(stm_alloc *a, stm_bdev *d, uint64_t gen,
+                         uint64_t *root, uint8_t csum[32])
+{
+    static const struct { uint64_t start; uint32_t len, refs; } e[] = {
+        { TEST_DATA_FIRST_BLOCK + 100u, 4u, 1u },
+        { TEST_DATA_FIRST_BLOCK + 200u, 8u, 0u },
+        { TEST_DATA_FIRST_BLOCK + 300u, 0u, 0u },
+    };
+    stm_btree_opts o = stm_btree_opts_default();
+    stm_btree_mt *t = NULL;
+    STM_ASSERT_OK(stm_btree_mt_new(&o, &t));
+    for (size_t i = 0; i < sizeof e / sizeof e[0]; i++) {
+        uint8_t key[8], val[8];
+        for (int k = 0; k < 8; k++) key[k] = (uint8_t)(e[i].start >> ((7 - k) * 8));
+        le32 l = stm_store_le32(e[i].len), r = stm_store_le32(e[i].refs);
+        memcpy(val, l.v, 4);
+        memcpy(val + 4, r.v, 4);
+        STM_ASSERT_OK(stm_btree_mt_insert(t, key, sizeof key, val, sizeof val));
+    }
+    stm_btree_crypt_ctx cx = {
+        .metadata_key = TEST_ALLOC_KEY,
+        .pool_uuid    = { 0xA1A1A1A1A1A1A1A1ULL, 0xB2B2B2B2B2B2B2B2ULL },
+        .device_uuid  = { 0xC3C3C3C3C3C3C3C3ULL, 0xD4D4D4D4D4D4D4D4ULL },
+    };
+    static const stm_btree_store_vtable vt = { .reserve = bad_tree_reserve,
+                                               .write = bad_tree_write };
+    bad_tree_home h = { stm_alloc_bootstrap(a), d };
+    STM_ASSERT_OK(stm_btree_store_serialize(t, gen, /*tree_id=*/ 0, &vt, &h, &cx,
+                                            root, csum));
+    stm_btree_mt_free(t);
+}
+
+/* A tree whose entries cannot all be right fails the load after its nodes were
+ * read, and the handle has what it had: the ranges, the pending run, the
+ * counters, the tree it would commit over. */
+STM_TEST(alloc_a_load_that_meets_a_bad_entry_changes_nothing) {
+    make_tmp("badload");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    uint64_t r1 = 0, r2 = 0, r3 = 0, root = 0, now = 0, bad = 0;
+    uint8_t csum[32] = { 0 }, now_csum[32], bad_csum[32] = { 0 };
+    STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &r1));
+    STM_ASSERT_OK(stm_alloc_reserve(a, 16u, 0, &r2));
+    STM_ASSERT_OK(stm_alloc_free(a, r2, 2));
+    STM_ASSERT_OK(stm_alloc_commit(a, 1));
+    STM_ASSERT_OK(stm_alloc_get_tree_root(a, &root, csum));
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &r3));     /* in no commit */
+    put_bad_tree(a, d, 1, &bad, bad_csum);
+    STM_ASSERT_ERR(stm_alloc_load_tree_at(a, bad, 1, bad_csum), STM_ECORRUPT);
+
+    stm_alloc_stats st, tree;
+    STM_ASSERT_OK(stm_alloc_stats_get(a, &st));
+    STM_ASSERT_OK(stm_alloc_stats_scan_for_test(a, &tree));
+    STM_ASSERT_EQ(st.data_allocated_blocks, 12u);
+    STM_ASSERT_EQ(st.data_pending_blocks, 16u);
+    STM_ASSERT_EQ(st.n_allocated_ranges, 2u);
+    STM_ASSERT_EQ(st.n_pending_ranges, 1u);
+    STM_ASSERT_EQ(tree.data_allocated_blocks, 12u);
+    STM_ASSERT_EQ(tree.data_pending_blocks, 16u);
+    STM_ASSERT_OK(stm_alloc_get_tree_root(a, &now, now_csum));
+    STM_ASSERT(now == root && memcmp(now_csum, csum, sizeof csum) == 0);
+    STM_ASSERT_OK(stm_alloc_verify(a));
+    STM_ASSERT_OK(stm_alloc_commit(a, 3));
+    STM_ASSERT_OK(stm_alloc_stats_get(a, &st));
+    STM_ASSERT_EQ(st.data_allocated_blocks, 12u);
+    STM_ASSERT_EQ(st.data_pending_blocks, 0u);
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* A reserve that took a whole free run may be given back though it is fenced
+ * on both sides (stm_alloc_unreserve_joining), until its commit. A load ends
+ * that: the range at the same place is another one, and giving it back would
+ * cut a run. Control: without the load, the run's own reserve is given back. */
+STM_TEST(alloc_a_load_forgets_the_whole_runs_reserved) {
+    for (int load = 0; load < 2; load++) {
+        make_tmp("wholes");
+        stm_bdev *d = open_fresh_device();
+        stm_alloc *a = make_fresh_alloc(d);
+        uint64_t l = 0, gap = 0, r = 0, p = 0, q = 0, root = 0;
+        uint8_t csum[32] = { 0 };
+        STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &l));
+        STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &gap));
+        STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &r));
+        STM_ASSERT_OK(stm_alloc_commit(a, 1));
+        STM_ASSERT_OK(stm_alloc_free(a, gap, 1));
+        STM_ASSERT_OK(stm_alloc_commit(a, 2));
+        STM_ASSERT_OK(stm_alloc_get_tree_root(a, &root, csum));
+        STM_ASSERT_OK(stm_alloc_reserve(a, 8u, gap, &p));
+        STM_ASSERT_EQ(p, gap);
+        if (!load) {
+            STM_ASSERT_OK(stm_alloc_unreserve_joining(a, p));
+        } else {
+            STM_ASSERT_OK(stm_alloc_load_tree_at(a, root, 2, csum));
+            STM_ASSERT_OK(stm_alloc_reserve(a, 4u, gap, &p));
+            STM_ASSERT_OK(stm_alloc_reserve(a, 4u, gap + 4u, &q));
+            STM_ASSERT(p == gap && q == gap + 4u);
+            STM_ASSERT_ERR(stm_alloc_unreserve_joining(a, p), STM_EBUSY);
+        }
+        stm_alloc_close(a);
+        stm_bdev_close(d);
+        unlink(g_tmp_path);
+    }
 }
 
 /* Holds (stm_alloc_pin, stm_alloc_barrier_raise). A pin keeps a PENDING

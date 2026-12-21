@@ -359,9 +359,10 @@ copies the counters, if any changed, to a second place under a leaf mutex
 that no I/O runs under, and `stm_alloc_stats_get` reads them there, all of
 one moment. During a commit it answers with the state before that commit's
 sweep. `stm_alloc_data_free_blocks`, `_avail_blocks` and
-`_pending_blocks`, which the admission and the login's promote pass ask,
-take `alloc->lock` and do wait the commit out: what its sweep frees is what
-they are asked for. A test
+`_pending_blocks`, which the admission asks, take `alloc->lock` and wait the
+allocator's part of a commit out: what its sweep frees is what they are asked
+for. The admission asks under the sync's lock, and so does the login's promote
+pass (`stm_sync_avail_blocks`), which no commit holds part way. A test
 build compares the counters with the tree's entries at each load and
 commit and aborts on a difference.
 
@@ -626,7 +627,7 @@ carries a dirty flag; a clean-state commit returns the cached
 | Suite | Count | Coverage |
 |---|---|---|
 | `test_bootstrap` | 37 | Bootstrap-pool format (v2), open-roundtrip, node- and 8-node-unit reserve/free/commit, bitmap ping-pong, torn-write recovery (incl. a flip in the last block of the 14-block region), capacity boundaries, the widened bitmap region carrying a >32768-node pool (high-index bit round-trip), and `STM_ENOTSUPPORTED` past `STM_BOOTSTRAP_MAX_NODES`; the mount-time reconcile frees unmarked nodes, keeps marked runs whole, and keeps a pending free's node allocated for the commit that releases it (control: not freed, the node is an orphan and swept). |
-| `test_alloc` | 50 | The geometry check against `stm_alloc_create` at each rule's edge (a refused create leaves the device's bytes alone); tree insertion order, gap-scan reserve, free-then-pending, commit-sweeps-pending, refcount transitions, double-free rejected, full-tree scan, stats, accel is_allocated consistency, device_id stamping, set_device_id-refused-after-reserve, first_allocated + first_allocated_from basic cases, corrupt-tree-entry -> STM_ECORRUPT, **first_allocated_from boundary cases** (R20 P3-2 close: NULL args; `min_start_block >= 2^48` -> STM_EINVAL; empty tree; inclusive lower bound at exact start_block; cursor past end-of-range -> next entry; cursor mid-range -> next entry by start_block; PENDING-skip; cursor below first entry returns leftmost). |
+| `test_alloc` | 53 | The geometry check against `stm_alloc_create` at each rule's edge (a refused create leaves the device's bytes alone); tree insertion order, gap-scan reserve, free-then-pending, commit-sweeps-pending, refcount transitions, double-free rejected, full-tree scan, stats, accel is_allocated consistency, device_id stamping, set_device_id-refused-after-reserve, first_allocated + first_allocated_from basic cases, corrupt-tree-entry -> STM_ECORRUPT, **first_allocated_from boundary cases** (R20 P3-2 close: NULL args; `min_start_block >= 2^48` -> STM_EINVAL; empty tree; inclusive lower bound at exact start_block; cursor past end-of-range -> next entry; cursor mid-range -> next entry by start_block; PENDING-skip; cursor below first entry returns leftmost). A load replaces the content, the list and the counters of the handle, forgets the whole runs it had reserved, and changes nothing when it fails, at an entry that cannot be right too. |
 | `test_alloc_roots` | 11 | Roots-object set/get/count/iter/commit/load roundtrip; idempotent commit; tamper detection (wrong csum / wrong key / wrong gen); removing a device's entry (the dead open's removal). |
 | `test_sync_multi` (indirectly) | — | Exercises `stm_alloc_set_device_id`, multi-alloc attach, roots-object load, mirror reservation across devices. |
 
