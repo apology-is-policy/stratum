@@ -21,6 +21,7 @@
 #include <dirent.h>
 #include <linux/magic.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #endif
@@ -64,6 +65,66 @@ STM_TEST(bdev_grow_and_write_read_roundtrip) {
     STM_ASSERT_MEM_EQ(wbuf, rbuf, N);
 
     free(wbuf); free(rbuf);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* Pages of the file at g_tmp_path in the page cache; -1 where the answer says
+ * nothing (tmpfs has no medium below it, and other systems are not asked). */
+static long cached_pages(size_t bytes)
+{
+#if defined(__linux__)
+    struct statfs fs;
+    if (statfs(g_tmp_path, &fs) != 0 || fs.f_type == TMPFS_MAGIC) return -1;
+    int fd = open(g_tmp_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    void *m = mmap(NULL, bytes, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return -1;
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE), n = (bytes + page - 1) / page;
+    unsigned char *in = calloc(n, 1);
+    long sum = -1;
+    if (in && mincore(m, bytes, in) == 0) {
+        sum = 0;
+        for (size_t i = 0; i < n; i++) sum += in[i] & 1;
+    }
+    free(in);
+    munmap(m, bytes);
+    return sum;
+#else
+    (void)bytes;
+    return -1;
+#endif
+}
+
+/* stm_bdev_drop_cached loses nothing that was written, flushed or not, and
+ * after a flush leaves nothing cached: the next read is the medium's. */
+STM_TEST(bdev_drop_cached_forgets_the_cache_and_no_write) {
+    enum { N = 1u << 20 };
+    make_tmp("drop");
+    stm_bdev_open_opts opts = stm_bdev_open_opts_default();
+    stm_bdev *d = NULL;
+    STM_ASSERT_OK(stm_bdev_open(g_tmp_path, &opts, &d));
+    STM_ASSERT_OK(stm_bdev_resize(d, N));
+    uint8_t *w = malloc(N), *r = malloc(N);
+    STM_ASSERT(w && r);
+    stm_prop_seed(1);
+    stm_prop_fill(w, N);
+    STM_ASSERT_OK(stm_bdev_write(d, 0, w, N));
+    stm_bdev_drop_cached(d);
+    STM_ASSERT_OK(stm_bdev_read(d, 0, r, N));
+    STM_ASSERT_MEM_EQ(w, r, N);
+    STM_ASSERT_OK(stm_bdev_fsync(d));
+    const long before = cached_pages(N);
+    stm_bdev_drop_cached(d);
+    const long after = cached_pages(N);
+    stm_test_info("pages cached before the drop %ld, after it %ld", before, after);
+    if (before > 0) STM_ASSERT_EQ(after, 0);
+    STM_ASSERT_OK(stm_bdev_read(d, 0, r, N));
+    STM_ASSERT_MEM_EQ(w, r, N);
+    stm_bdev_drop_cached(NULL);
+    free(w);
+    free(r);
     stm_bdev_close(d);
     unlink(g_tmp_path);
 }

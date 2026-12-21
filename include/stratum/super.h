@@ -1257,6 +1257,11 @@ stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
  * set it got, or the other two would be in flight beside it. `other` writes
  * the copies the set leaves, once the first half is on the medium. STM_OK when
  * both copies were written; both are attempted.
+ *
+ * What it reads must be on the medium: copies a process that died, or a flush
+ * that failed, left in the page cache alone read as written, and would be in
+ * flight beside the half. Whoever opens the device for writing flushes it and
+ * drops its cache first (stm_bdev_drop_cached).
  */
 STM_MUST_USE
 stm_status stm_sb_ub_write_half(stm_bdev *d, uint32_t slot_idx,
@@ -1264,15 +1269,13 @@ stm_status stm_sb_ub_write_half(stm_bdev *d, uint32_t slot_idx,
                                 bool other);
 
 /*
- * Every copy, half after half (stm_sb_ub_write_half), with an fsync before the
- * first and after each: for a slot this device may already hold, and may be
- * the last to hold, or that another content of its generation may stand beside
- * on another device. A power loss that cuts the first half leaves the slot
- * readable, and one that cuts the second leaves two copies of `ub`. A copy that
- * reads back right is written too: the process that wrote it may have died
- * before its fsync. STM_OK only when both halves were written and flushed; a
- * first half that failed leaves the other copies as they were, a failed fsync
- * before it all.
+ * Every copy, half after half (stm_sb_ub_write_half), with an fsync after
+ * each: for a slot this device may already hold, and may be the last to hold,
+ * or that another content of its generation may stand beside on another device.
+ * A power loss that cuts the first half leaves the slot readable, and one that
+ * cuts the second leaves two copies of `ub`. A copy that reads back right is
+ * written too. STM_OK only when both halves were written and flushed; a first
+ * half that failed leaves the other copies as they were.
  */
 STM_MUST_USE
 stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot_idx,

@@ -306,7 +306,11 @@ stm_status stm_bdev_fdatasync(stm_bdev *d)
 
 void stm_bdev_drop_cached(stm_bdev *d)
 {
-    if (d && d->ops->drop_cached) d->ops->drop_cached(d);
+    if (!d) return;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    io_observe(d, false, 0, 0);
+#endif
+    if (d->ops->drop_cached) d->ops->drop_cached(d);
 }
 
 void stm_bdev_barrier_defer_begin(stm_bdev *d)

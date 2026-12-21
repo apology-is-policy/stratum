@@ -148,10 +148,14 @@ static stm_status sb_first_half(stm_bdev *d, uint32_t slot_idx,
         stm_status s = compute_offset(d, li, slot_idx, &off);
         if (s != STM_OK) return s;
         uint8_t have[STM_UB_SIZE];
-        rank[li] = stm_bdev_read(d, off, have, sizeof have) == STM_OK &&
-                           memcmp(have, buf, sizeof have) == 0 ? HOLDS
-                   : sb_copy_settles(d, li, slot_idx)          ? LACKS
-                                                               : UNSETTLED;
+        stm_uberblock was;
+        const bool read = stm_bdev_read(d, off, have, sizeof have) == STM_OK;
+        if (read && memcmp(have, buf, sizeof have) == 0)
+            rank[li] = HOLDS;
+        else if (read && stm_ub_decode(have, sizeof have, &was) == STM_OK)
+            rank[li] = LACKS;        /* a slot the ring came round to: one read */
+        else
+            rank[li] = sb_copy_settles(d, li, slot_idx) ? LACKS : UNSETTLED;
     }
     uint32_t n = 0;
     uint8_t set = 0;
@@ -206,15 +210,12 @@ stm_status stm_sb_ub_write_half(stm_bdev *d, uint32_t slot_idx,
     return s != STM_OK ? s : sb_device_short(d);
 }
 
-/* The first flush is for the copies a process killed in here left in the page
- * cache, where they read as written: without it they would be in flight beside
- * a round's. A half that fails leaves the other. */
+/* A half that fails leaves the other as it was. */
 stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot_idx,
                                   const stm_uberblock *ub)
 {
     uint8_t buf[STM_UB_SIZE], half = 0;
     stm_status s = sb_half_begin(d, slot_idx, ub, buf);
-    if (s == STM_OK) s = stm_bdev_fsync(d);
     for (int other = 0; other < 2 && s == STM_OK; other++) {
         s = stm_sb_ub_write_half(d, slot_idx, ub, &half, other != 0);
         stm_status f = stm_bdev_fsync(d);
