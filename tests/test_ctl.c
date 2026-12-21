@@ -1651,6 +1651,9 @@ STM_TEST(ctl_snapshots_listing_is_whole_past_a_thousand_and_a_delete)
     STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "two", &two));
     stm_snapshot_index *sidx = stm_sync_snapshot_index(stm_fs_sync(fs));
     STM_ASSERT(sidx != NULL);
+    /* Made in the index, behind the fs: admit them. */
+    const stm_sync_store_growth g = { .snapshots = N };
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
     char name[16];
     for (uint64_t i = 1; i <= N; i++) {
         uint64_t id = 0;
