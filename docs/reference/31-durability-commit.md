@@ -75,7 +75,10 @@ final UB never landed, COW discipline keeps the auth state intact, and the
 fs wedges per R154 wherever an engine flushed. The bootstrap cancel keeps
 the dirty taint and never promotes, so a retry re-COWs into the same
 still-non-live pair (regression: `sync_cf4b_inject_fail_then_retry`, an
-injected-failure sweep over every device op with in-process retries).
+injected-failure sweep over every device op with in-process retries). A retry
+after a write that failed can be acknowledged; after a data barrier that failed
+none is on that handle (OPEN-BUGS (ev)), since no later flush tells what the
+failed one lost.
 
 The durability hinge is the ordering **{all data + bitmap + header +
 reservation durable} → {final UB durable}** — one barrier instead of ~8,
@@ -457,8 +460,9 @@ final-UB fsync (the reservation's other two copies and the final's four, then
 one fsync; two fsyncs behind a device that did not take the final or is
 FAULTED, and for every final of a roster change; and a third barrier, for the
 reservation, where a device is FAULTED or a slot may hide a vote: 07-sb-sync,
-"A slot's copies in flight"). `_end` fails when any flush of the device failed
-since the last one (OPEN-BUGS (eu)). All intermediate fsyncs issued inside the commit's
+"A slot's copies in flight"). `_end` fails once any flush of the device has
+failed, until the pool is opened again or the device was out and back
+(OPEN-BUGS (eu), (ev)). All intermediate fsyncs issued inside the commit's
 armed window (bootstrap COW fsyncs, reservation-UB fsyncs) are recorded and
 folded into the data barrier; a clean commit issues zero. Outside a commit
 (`stm_sync_mirror_write`, `stm_sync_evacuation_step`, mount/format) fsyncs
@@ -601,7 +605,8 @@ measured data), not part of the FLUSH-correctness fix.
   `sync_cf4b_clean_commit_skips` (0 writes / 0 fsyncs / gens unchanged +
   remount verify), `sync_cf4b_first_commit_of_session_writes`,
   `sync_cf4b_inject_fail_then_retry` (the fsyncgate axis: injected failure at
-  every device op + in-process retry + remount verify).
+  every device op + in-process retry, refused after the data barrier's alone, +
+  remount verify).
 - CF-4 B (`tests/test_bootstrap.c`): `bootstrap_cf4b_defer_single_cow`,
   `bootstrap_cf4b_defer_cancel_then_retry`,
   `bootstrap_cf4b_plain_commit_inside_bdev_window_refused`, and

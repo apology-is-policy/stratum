@@ -257,6 +257,9 @@ stm_status stm_sb_join_device(stm_bdev *d, const uint64_t pool_uuid[2],
     if (stm_bdev_is_read_only(d)) return STM_EROFS;
     stm_status s = sb_device_short(d);
     if (s != STM_OK) return s;
+    /* The pool names nothing on it yet, and an attempt that failed is written
+     * again whole here. */
+    stm_bdev_flush_loss_known(d);
     uint64_t layout = stm_bdev_layout_bytes(d);
     uint64_t lo[STM_LABELS_PER_DEVICE];
     s = stm_label_offsets(layout, lo);

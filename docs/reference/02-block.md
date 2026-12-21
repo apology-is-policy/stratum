@@ -122,8 +122,9 @@ commit's data barrier can speak for writes from before it (OPEN-BUGS (eu),
 (ev)). Two calls take the latch back: `stm_bdev_settle`, for an opener reads the
 medium anew; and `stm_bdev_flush_loss_known`, for a caller that knows each write
 the flush may have lost and answers for them. A commit does for its uberblocks,
-which a quorum of the devices stands for, and `stm_pool_rejoin_device` for all
-of it, since a device that comes back may hold stale content anyway. A flush
+which a quorum of the devices stands for; `stm_pool_rejoin_device` for all of
+it, since a device that comes back may hold stale content anyway; and
+`stm_sb_join_device`, since no pool names anything on a device before it joins. A flush
 submitted with `stm_bdev_submit_fsync` latches nothing and drops nothing: its
 status is its callback's, and nothing in `src/` submits one.
 

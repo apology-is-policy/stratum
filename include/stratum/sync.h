@@ -1237,6 +1237,10 @@ stm_status stm_sync_finish_evacuation(stm_sync *s, uint16_t device_id);
  *   supported via the R19 EVACUATING-resume path. Re-invoke with
  *   same `old_device_id` + same `new_alloc`; the wrapper detects
  *   EVACUATING + already-attached alloc and resumes from step 6.
+ * - Failure of a flush, at any step from 3 on: what it lost no later flush
+ *   tells, so each retry on this handle fails STM_EIO at its next commit
+ *   (stm_sync_commit; the claim keeps the new device from being taken out).
+ *   Reopen and re-invoke.
  * - STM_EBUSY at step 6 after a reopen whose caller did not attach the
  *   old device's allocator: the old device cannot be shown drained, and
  *   nothing past step 5 is durable. Attach it (stm_sync_attach_alloc)

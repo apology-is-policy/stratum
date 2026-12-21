@@ -1311,7 +1311,9 @@ stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot_idx,
  * crash before the second fsync leaves a device the open counts missing,
  * never one holding another pool's uberblocks beside this pool's identity.
  * STM_OK only when every write and both fsyncs succeeded; else the first
- * failure (STM_EROFS on a read-only device). STM_EINVAL on a zero uuid.
+ * failure (STM_EROFS on a read-only device), and the caller may join it again:
+ * a flush of it that failed before fails no commit (stm_bdev_flush_loss_known).
+ * STM_EINVAL on a zero uuid.
  */
 STM_MUST_USE
 stm_status stm_sb_join_device(stm_bdev *d, const uint64_t pool_uuid[2],

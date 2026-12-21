@@ -3092,6 +3092,11 @@ STM_TEST(sb_join_device_failing_at_each_step) {
              * copy was written. */
             if (k > 5) STM_ASSERT_ERR(sub, STM_ENOENT);
             else STM_ASSERT_ERR(sid, STM_ENOENT);
+            /* Joined again, it fails no commit for the flush that failed. */
+            STM_ASSERT_OK(stm_sb_join_device(d, ID_POOL, ID_DEV));
+            stm_bdev_barrier_defer_begin(d);
+            STM_ASSERT_OK(stm_bdev_fsync(d));
+            STM_ASSERT_OK(stm_bdev_barrier_defer_end(d));
         } else {
             STM_ASSERT_OK(s);
             STM_ASSERT_EQ(stm_bdev_inject_fired_count(d) - f0, 0u);
