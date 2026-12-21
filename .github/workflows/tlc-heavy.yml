@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cc: [gcc, clang]
+        cc: [gcc, clang, gcc-again]
     steps:
       - uses: actions/checkout@v4
       - name: deps
@@ -24,7 +24,7 @@ jobs:
           ./configure --prefix=/usr/local --disable-debug > /dev/null && make -s -j$(nproc) > /dev/null && sudo make -s install > /dev/null && sudo ldconfig
       - name: build
         run: |
-          export CC=${{ matrix.cc }}
+          CC=${{ matrix.cc }}; export CC=${CC%-again}
           cmake -B build -S . -GNinja -DSTM_SANITIZE=tsan -DSTM_ENABLE_PQ=OFF -DSTM_WERROR=ON -DSTM_ENABLE_IOURING=ON > /dev/null
           cmake --build build --target test_sync_multi | tail -1
       - name: run
