@@ -12,12 +12,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {cfg: cb2w_f0, how: bfs}
-          - {cfg: cb2w_f1, how: bfs}
-          - {cfg: cb2w_retry, how: bfs}
-          - {cfg: cb2w_retry, how: sim1}
-          - {cfg: cb2w_lap, how: sim1}
-          - {cfg: cb3w, how: bfs}
+          - {cfg: ns3_f0, how: bfs}
+          - {cfg: ns3_f0o4, how: bfs}
+          - {cfg: ns3_f0c2, how: bfs}
+          - {cfg: ns2_f0, how: bfs}
+          - {cfg: ns3_f0five, how: bfs}
     steps:
       - uses: actions/checkout@v4
       - run: |
