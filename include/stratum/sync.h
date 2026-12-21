@@ -514,6 +514,13 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
  * nothing, wedges the handle and answers STM_EWEDGED. While a retry
  * waits, a commit takes no clean-commit skip.
  *
+ * A device whose flush failed before a commit's final (the barrier, or a
+ * flush of file data since the last commit) may have lost writes that no
+ * later flush tells of. Every commit fails STM_EIO at its barrier from then on,
+ * a retry too, until the device is out (stm_pool_fail_device: its barrier is
+ * not asked for; stm_pool_rejoin_device then takes it back, stale) or the
+ * pool is opened again.
+ *
  * A roster change (specs/roster.tla, vote 164): the pool's live slots
  * against the roster last acknowledged (the open's claim, each final).
  * More than one slot added, removed or given another device: STM_EBUSY,

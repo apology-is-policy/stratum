@@ -1209,32 +1209,34 @@ STM_TEST(bdev_a_flush_that_failed_is_not_forgotten) {
     STM_ASSERT_OK(barrier(d, false));
     STM_ASSERT_EQ(drops, 0u);
 
-    /* Each kind of flush: the next barrier fails, with a flush of its own or
-     * without, and the one after it does not. */
-    for (int kind = 0; kind < 4; kind++) {
+    /* Each kind of flush, a barrier's own too: every barrier after it fails,
+     * with a flush of its own or without, though that flush does not, until
+     * the caller answers for the loss. */
+    for (int kind = 0; kind < 6; kind++) {
         stm_bdev_inject_fail_after(d, 1);
-        STM_ASSERT_ERR(kind & 1 ? stm_bdev_fdatasync(d) : stm_bdev_fsync(d), STM_EIO);
+        STM_ASSERT_ERR(kind >= 4 ? barrier(d, true)
+                       : kind & 1 ? stm_bdev_fdatasync(d) : stm_bdev_fsync(d),
+                       STM_EIO);
         STM_ASSERT_EQ(drops, (unsigned)kind + 1u);
         STM_ASSERT_OK(stm_bdev_fsync(d));
         STM_ASSERT_ERR(barrier(d, (kind & 2) != 0), STM_EIO);
+        STM_ASSERT_ERR(barrier(d, true), STM_EIO);
+        /* A window given up answers for nothing. */
+        stm_bdev_barrier_defer_begin(d);
+        stm_bdev_barrier_defer_cancel(d);
+        STM_ASSERT_ERR(barrier(d, true), STM_EIO);
+        stm_bdev_flush_loss_known(d);
         STM_ASSERT_OK(barrier(d, true));
+        STM_ASSERT_OK(barrier(d, false));
+        STM_ASSERT_EQ(drops, (unsigned)kind + 1u);
     }
-    /* A barrier's own, once. */
+    /* Or the device is settled, as an open does. */
+    uint8_t byte = 1;
+    STM_ASSERT_OK(stm_bdev_write(d, 0, &byte, sizeof byte));
     stm_bdev_inject_fail_after(d, 1);
     STM_ASSERT_ERR(barrier(d, true), STM_EIO);
-    STM_ASSERT_EQ(drops, 5u);
+    stm_bdev_settle(d);
     STM_ASSERT_OK(barrier(d, true));
-    /* One whose caller answers for it. */
-    stm_bdev_inject_fail_after(d, 1);
-    STM_ASSERT_ERR(stm_bdev_fsync(d), STM_EIO);
-    stm_bdev_flush_loss_known(d);
-    STM_ASSERT_OK(barrier(d, true));
-    /* A window given up keeps what came before it. */
-    stm_bdev_inject_fail_after(d, 1);
-    STM_ASSERT_ERR(stm_bdev_fsync(d), STM_EIO);
-    stm_bdev_barrier_defer_begin(d);
-    stm_bdev_barrier_defer_cancel(d);
-    STM_ASSERT_ERR(barrier(d, true), STM_EIO);
     stm_bdev_flush_loss_known(NULL);
 
     stm_bdev_set_io_observer_for_test(d, NULL);

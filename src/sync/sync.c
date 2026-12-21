@@ -1849,18 +1849,17 @@ static stm_status sync_put_copies(stm_sync *s, stm_bdev *d, size_t i,
     stm_uberblock ub;
     sync_ub_of(s, shared, i, &ub);
     if (how == SYNC_UB_RESERVE) {
-        stm_status w;
-        if (s->res_on_medium[i]) {
-            /* The barrier is owed all the same: data written since. */
-            w = stm_bdev_fsync(d);
-        } else {
-            const bool now = s->res_apart || !stm_bdev_barrier_defer_armed(d);
-            w = stm_sb_ub_write_half(d, slot, &ub, &s->res_half[i], false);
-            /* Else the barrier's flush is this half's too. One that fails here
-             * fails the barrier (stm_bdev_barrier_defer_end). */
-            if (w == STM_OK) w = now ? stm_bdev_fsync_now(d) : stm_bdev_fsync(d);
-            s->res_on_medium[i] = now && w == STM_OK;
-        }
+        const bool kept = s->res_on_medium[i];
+        const bool now  = !kept &&
+                          (s->res_apart || !stm_bdev_barrier_defer_armed(d));
+        stm_status w = kept ? STM_OK
+                            : stm_sb_ub_write_half(d, slot, &ub, &s->res_half[i], false);
+        /* Whatever became of the half: the commit's data on this device is owed
+         * the barrier, whose flush is the half's too unless it is made now. One
+         * that fails here fails the barrier (stm_bdev_barrier_defer_end). */
+        stm_status f = now ? stm_bdev_fsync_now(d) : stm_bdev_fsync(d);
+        if (w == STM_OK) w = f;
+        if (!kept) s->res_on_medium[i] = now && w == STM_OK;
         s->res_begun[i] = w == STM_OK;
         return w;
     }

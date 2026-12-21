@@ -377,9 +377,8 @@ stm_status stm_bdev_barrier_defer_end(stm_bdev *d)
     if (d->read_only) return STM_OK;
     stm_status s = pending ? do_fsync(d) : STM_OK;
     /* One of this window's own, or one before it that took the error of a
-     * write this window's flush says nothing of. */
-    if (atomic_exchange_explicit(&d->flush_lost, false, memory_order_relaxed) &&
-        s == STM_OK)
+     * write this window's flush says nothing of. Nor does the next one's. */
+    if (s == STM_OK && atomic_load_explicit(&d->flush_lost, memory_order_relaxed))
         s = STM_EIO;
     return s;
 }

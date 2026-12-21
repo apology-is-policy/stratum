@@ -2164,10 +2164,20 @@ STM_TEST(sync_multi_add_device_mid_session_survives_remount) {
 /* P5-4b-ii-α: evacuation happy path.                                         */
 /* ========================================================================= */
 
+/* The device out and back: what a flush of it lost is stale content from here
+ * on, which the replicas answer for. */
+static void out_and_back(stm_pool *pool, uint16_t dev)
+{
+    STM_ASSERT_OK(stm_pool_fail_device(pool, dev));
+    STM_ASSERT_OK(stm_pool_rejoin_device(pool, dev));
+}
+
 /* An evacuation's step flushes the survivor itself. An error that flush got
- * can be of a write before it, which the commit's barrier then says nothing
- * of: the commit must not be acknowledged (OPEN-BUGS (eu)). A flush that lost
- * uberblocks alone is the quorum's to answer for: the next commit stands. */
+ * can be of a write before it, which no barrier after it says anything of: no
+ * commit is acknowledged from then on (OPEN-BUGS (eu), (ev)), nor after a
+ * barrier of a commit's own that failed, until the device has been out. A
+ * flush that lost uberblocks alone is the quorum's to answer for: the next
+ * commit stands. */
 STM_TEST(sync_multi_a_flush_that_failed_before_a_commit_fails_it) {
     stm_bdev *bds[NDEV] = {0};
     stm_alloc *as[NDEV] = {0};
@@ -2187,12 +2197,14 @@ STM_TEST(sync_multi_a_flush_that_failed_before_a_commit_fails_it) {
     STM_ASSERT_ERR(stm_sync_evacuation_step(s, 1, 2, &from, &to), STM_EIO);
     STM_ASSERT_EQ(stm_bdev_inject_fired_count(bds[2]), 1u);
     STM_ASSERT_ERR(stm_sync_commit(s), STM_EIO);
+    STM_ASSERT_ERR(stm_sync_commit(s), STM_EIO);
+    out_and_back(pool, 2);
     STM_ASSERT_OK(stm_sync_commit(s));
     STM_ASSERT_OK(stm_sync_evacuation_step(s, 1, 2, &from, &to));
     STM_ASSERT_OK(stm_sync_commit(s));
 
     /* Device 2 fails each write and flush of a commit in turn. */
-    unsigned taken = 0, refused = 0;
+    unsigned taken = 0, refused = 0, lost = 0;
     for (int64_t n = 1;; n++) {
         const uint32_t fired = stm_bdev_inject_fired_count(bds[2]);
         STM_ASSERT_OK(stm_sync_reserve_mirror(s, 1u, 2u, pa));
@@ -2206,14 +2218,23 @@ STM_TEST(sync_multi_a_flush_that_failed_before_a_commit_fails_it) {
         if (c == STM_OK) taken++;
         else refused++;
         STM_ASSERT_OK(stm_sync_reserve_mirror(s, 1u, 2u, pa));
-        STM_ASSERT_OK(stm_sync_commit(s));
+        const stm_status again = stm_sync_commit(s);
+        if (again != STM_OK) {
+            STM_ASSERT_ERR(c, STM_EIO);
+            STM_ASSERT_ERR(again, STM_EIO);
+            STM_ASSERT_ERR(stm_sync_commit(s), STM_EIO);
+            out_and_back(pool, 2);
+            STM_ASSERT_OK(stm_sync_commit(s));
+            lost++;
+        }
         STM_ASSERT(n < 200);
     }
-    stm_test_info("a commit with one write or flush lost: %u taken, %u refused",
-                  taken, refused);
+    stm_test_info("a commit with one write or flush lost: %u taken, %u refused, "
+                  "%u of those for good", taken, refused, lost);
     /* The reservation's four copies, the final's four, the flush of those. */
     STM_ASSERT_EQ(taken, 9u);
-    STM_ASSERT(refused > 0);
+    STM_ASSERT(refused > lost);
+    STM_ASSERT_EQ(lost, 1u);                                /* the barrier */
     teardown_mirror_pool(bds, as, pool, s);
 }
 
@@ -11857,6 +11878,12 @@ STM_TEST(sync_multi_a_half_of_a_reservation_that_fails) {
         STM_ASSERT_EQ((int)st, leg == OTHER_ON_TWO ? (int)STM_EQUORUM
                                                    : (int)STM_OK);
         STM_ASSERT_EQ(wrote, leg == FIRST ? 1u : 3u);
+        /* The commit's data has its barrier there though the half failed. */
+        unsigned before_final = 0;
+        for (size_t j = 0; j < l.n; j++)
+            if (l.w[j].dev == 1 && l.w[j].gen == 3 && before_final == 0)
+                before_final = (unsigned)(l.w[j].flushes[1] - l.start[1]);
+        STM_ASSERT_EQ(before_final, 1u);
         cut_log_free(&l);
         drop_sync(&s);
         drop_alloc(&a);
@@ -11934,6 +11961,9 @@ STM_TEST(sync_multi_a_retried_reservation_writes_the_same_half_first) {
         /* The commit before said how many writes device 1 makes before its
          * barrier: the op after them is the flush. */
         if (go == 1) stm_bdev_inject_fail_after(b[1], at_barrier + 1);
+        /* Nothing was lost: the injected failure flushed nothing, and the
+         * retry's own flush takes it all. */
+        if (go == 2) stm_bdev_flush_loss_known(b[1]);
         cut_log_begin(&l, b, 3, d, o);
         stm_status st = stm_sync_commit(s);
         cut_log_end(&l);

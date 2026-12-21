@@ -51,6 +51,8 @@
 (* absent, and starts torn. Without, any device may be the absent one.     *)
 (* A flush that failed leaves the copies reading as written, which is the  *)
 (* harder case: the code drops the cache then, where the system lets it.   *)
+(* A commit whose barrier failed may pass when it is tried again, which the *)
+(* code allows only once the device was out and back (OPEN-BUGS (ev)).     *)
 (* A device in `absent` is one a session neither reads nor writes: the     *)
 (* code's is FAULTED (a pool short of a device opens read-only), and reads *)
 (* it, so the model's opens know less.                                     *)

@@ -487,7 +487,9 @@ stm_status stm_pool_fail_device(stm_pool *p, uint16_t device_id);
  * reached this one. Pre-β mirror_read fails csum on the stale
  * content and falls through to the up-to-date replicas; P5-4d-β
  * adds an explicit reconcile step that catches the rejoined device
- * up by copying current-auth content.
+ * up by copying current-auth content. What a failed flush of it lost is
+ * stale content like any other from here on: the flush that failed fails no
+ * commit any more (stm_bdev_flush_loss_known).
  *
  * Preconditions:
  *   - Slot state is FAULTED.

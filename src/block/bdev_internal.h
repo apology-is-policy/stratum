@@ -52,7 +52,7 @@ struct stm_bdev {
      * only under stm_sync_commit's lock envelope; atomics for visibility. */
     atomic_bool                barrier_defer;
     atomic_bool                barrier_pending;
-    /* A flush failed and no barrier has answered for it (block.h). */
+    /* A flush failed, and nothing has answered for what it lost (block.h). */
     atomic_bool                flush_lost;
     /* What the device reads is what its medium holds (stm_bdev_settle), and
      * nothing was written through this handle since. */
