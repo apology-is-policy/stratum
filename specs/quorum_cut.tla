@@ -21,7 +21,7 @@ CutInit ==
     /\ dev_ring = [d \in Devices |-> [g \in 1..MaxGen |->
           CASE g = 1 -> 1
             [] g = 2 -> ResTwin(1)
-            [] g = 3 /\ d \in {d1, d4} -> 2
+            [] g = 3 /\ d \in {d1, d4} -> FinTwin(2)
             [] g = 3 /\ d = d2 -> 1
             [] OTHER -> 0]]
     /\ dev_state = [d \in Devices |-> "ONLINE"]

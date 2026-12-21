@@ -224,6 +224,8 @@ CONSTANTS
     RefuseUnsure,     \* BOOLEAN: TRUE = past the pool's tolerance the open
                       \* refuses a gen whose hidden slots decide what could
                       \* have been acknowledged (vote 213); FALSE = buggy impl
+    ClaimRulesOutFinal, \* BOOLEAN: TRUE = a final beside a claim, a level or a
+                      \* reservation of its gen was not acknowledged (ex)
     LevelLeans,       \* BOOLEAN: TRUE = the open writes its content to a
                       \* quorum at the gen it takes before it claims; FALSE =
                       \* it claims at once
@@ -299,7 +301,13 @@ MaxContent == 1 + (MaxCommits + MaxFaults + MaxGen + 1) * (MaxRetries + 1)
 
 ResTwin(t) == t + MaxContent
 LevTwin(t) == t + 2 * MaxContent
-TreeOf(c) == IF c > 2 * MaxContent THEN c - 2 * MaxContent
+\* A final is told from a claim by its bytes alone (it stamps its own gen as
+\* the repair log's root gen; a claim, a level and a reservation carry the
+\* older one of the content they copy).
+FinTwin(t) == t + 3 * MaxContent
+IsFinal(c) == c > 3 * MaxContent
+TreeOf(c) == IF c > 3 * MaxContent THEN c - 3 * MaxContent
+             ELSE IF c > 2 * MaxContent THEN c - 2 * MaxContent
              ELSE IF c > MaxContent THEN c - MaxContent ELSE c
 
 VARIABLES
@@ -439,10 +447,23 @@ HeldAt(a, hid) == { Slot(d, a) : d \in Holders(a, hid) }
 \* claim or a commit writes a only from an open below a, which
 \* MountKeepsPublished excludes, and an open that takes a levels the one
 \* content possible there, which is then c.
+\* (ex) A final at a beside a claim, a level or a reservation there is the
+\* older of them and was never acknowledged: the open whose session wrote the
+\* other read a quorum and took a gen below a. It is older because that open
+\* first had the gen it took on a quorum (LevelLeans), so every later open
+\* takes that or more, and its finals are above a.
+RuledOut(a, hid, c) ==
+    /\ ClaimRulesOutFinal
+    /\ IsFinal(c)
+    /\ \E c2 \in HeldAt(a, hid) : ~IsFinal(c2)
 Possible(a, hid, c) ==
-    Cardinality(HoldersOf(a, hid, c))
-    + (IF RingCountsHidden THEN Cardinality(hid) ELSE 0)
-    + Cardinality(Devices \ OnlineDevices)
+    IF RuledOut(a, hid, c) THEN 0
+    ELSE Cardinality(HoldersOf(a, hid, c))
+         + (IF RingCountsHidden THEN Cardinality(hid) ELSE 0)
+         + Cardinality(Devices \ OnlineDevices)
+\* Two contents at a gen of which neither is a final name one tree.
+OneTree(c, c2) ==
+    ClaimRulesOutFinal /\ ~IsFinal(c) /\ ~IsFinal(c2) /\ TreeOf(c) = TreeOf(c2)
 
 \* The ring read: a content held at a, and no other held there could have
 \* been acknowledged. A content a quorum holds is one (any other's holders,
@@ -451,9 +472,12 @@ Possible(a, hid, c) ==
 \* admitted (the free choice; under StepDown the open reads no such gen).
 RingPick(a, hid, c) ==
     /\ c \in HeldAt(a, hid)
-    /\ UnseenCompetes =>
+    /\ ~RuledOut(a, hid, c)
+    \* One that is no final leaves no other tree to be there unseen.
+    /\ (UnseenCompetes /\ ~(ClaimRulesOutFinal /\ ~IsFinal(c))) =>
           Cardinality(hid) + Cardinality(Devices \ OnlineDevices) < QuorumN
-    /\ \A c2 \in HeldAt(a, hid) \ {c} : Possible(a, hid, c2) < QuorumN
+    /\ \A c2 \in HeldAt(a, hid) \ {c} :
+          Possible(a, hid, c2) < QuorumN \/ OneTree(c, c2)
 
 \* Before (ah): the newest uberblocks at exactly gen a; a quorum of them
 \* must agree, fewer all.
@@ -690,7 +714,7 @@ BeginCommit ==
            /\ coord_target_gen' = next_gen
            /\ coord_phase' = "Reserving"
            /\ next_content' = next_content + 1
-           /\ coord_commit_content' = next_content + 1
+           /\ coord_commit_content' = FinTwin(next_content + 1)
            /\ retry_count' = 0
     /\ UNCHANGED <<damaged, mount_damaged, mount_wrong, pub_gen, pub_content, mount_lost, dev_ring, dev_state, commits_done, fault_count, mounted>>
 
@@ -785,7 +809,7 @@ CheckFinalQuorum ==
     /\ coord_phase' = "Published"
     /\ commits_done' = commits_done + 1
     /\ pub_gen' = coord_target_gen
-    /\ pub_content' = coord_commit_content
+    /\ pub_content' = TreeOf(coord_commit_content)
     /\ UNCHANGED <<mount_damaged, mount_wrong, mount_lost, dev_ring, dev_state, coord_target_gen, coord_commit_content,
                     retry_count, next_content, fault_count, mounted>>
 
@@ -816,7 +840,7 @@ RetryPhase3 ==
     /\ IF IdempotentRetry
        THEN /\ coord_commit_content' = coord_commit_content
             /\ next_content' = next_content
-       ELSE /\ coord_commit_content' = next_content + 1
+       ELSE /\ coord_commit_content' = FinTwin(next_content + 1)
             /\ next_content' = next_content + 1
     /\ UNCHANGED <<damaged, mount_damaged, mount_wrong, pub_gen, pub_content, mount_lost, dev_ring, dev_state, coord_target_gen, commits_done,
                     fault_count, mounted>>
@@ -859,7 +883,9 @@ Reconcile(d) ==
     /\ coord_phase = "Idle"
     /\ pub_gen > 0
     /\ DevGen(d) < pub_gen
-    /\ dev_ring' = [dev_ring EXCEPT ![d][pub_gen] = pub_content]
+    /\ \E e \in Devices :
+          /\ TreeOf(Slot(e, pub_gen)) = pub_content
+          /\ dev_ring' = [dev_ring EXCEPT ![d][pub_gen] = Slot(e, pub_gen)]
     /\ UNCHANGED <<damaged, mount_damaged, mount_wrong, pub_gen, pub_content, mount_lost, dev_state, coord_phase, coord_target_gen, coord_commit_content,
                     commits_done, retry_count, next_content, fault_count, mounted>>
 
@@ -983,12 +1009,12 @@ View == <<[d \in Devices |-> [g \in 1..MaxGen |->
 (***************************************************************************)
 
 TypeOK ==
-    /\ dev_ring \in [Devices -> [1..MaxGen -> 0..(3 * MaxContent)]]
-    /\ disk \in [Devices -> [1..MaxGen -> 0..(3 * MaxContent)]]
+    /\ dev_ring \in [Devices -> [1..MaxGen -> 0..(4 * MaxContent)]]
+    /\ disk \in [Devices -> [1..MaxGen -> 0..(4 * MaxContent)]]
     /\ dev_state \in [Devices -> DevState]
     /\ coord_phase \in Phase
     /\ coord_target_gen \in 0..MaxGen
-    /\ coord_commit_content \in 0..(3 * MaxContent)
+    /\ coord_commit_content \in 0..(4 * MaxContent)
     /\ commits_done \in 0..MaxCommits
     /\ retry_count \in 0..MaxRetries
     /\ next_content \in 0..MaxContent
@@ -1093,7 +1119,7 @@ MountIntact == ~mount_damaged
 
 ContentQuorumAtGen ==
     pub_gen > 0 =>
-        Cardinality({ d \in Devices : Slot(d, pub_gen) = pub_content })
+        Cardinality({ d \in Devices : TreeOf(Slot(d, pub_gen)) = pub_content })
             >= QuorumN
 
 \* A final is written over a reservation a quorum holds: what a later open
@@ -1133,6 +1159,31 @@ MountNotStuckUnknown ==
     => /\ MountMayTake(MountGen)
        /\ \E c \in HeldAt(TreeGen(MountGen), {}) :
               MountPick(TreeGen(MountGen), {}, c)
+
+\* (ex) As many devices gone as leave a quorum, every other slot readable: the
+\* open mounts, whatever crashes left.
+MountNotStuckGone ==
+    (/\ ~mounted
+     /\ coord_phase = "Idle"
+     /\ Cardinality(OnlineDevices) >= QuorumN
+     /\ MountHigh + 1 <= MaxGen)
+    => /\ MountMayTake(MountGen)
+       /\ \E c \in HeldAt(TreeGen(MountGen), {}) \cup {0} :
+              MountPick(TreeGen(MountGen), {}, c)
+
+\* The same with slots of the tree's gen unread too, gone and unread together
+\* within the tolerance.
+MountNotStuckWithin ==
+    (/\ ~mounted
+     /\ coord_phase = "Idle"
+     /\ Cardinality(OnlineDevices) >= QuorumN
+     /\ MountHigh + 1 <= MaxGen)
+    => LET tg == TreeGen(MountGen)
+       IN  \A hid \in SUBSET Hideable(tg) :
+              (tg > 0 /\ Cardinality(hid) + Cardinality(Devices \ OnlineDevices)
+                            <= Cardinality(Devices) - QuorumN)
+              => /\ ~Unsure(tg, hid)
+                 /\ \E c \in HeldAt(tg, hid) : MountPick(tg, hid, c)
 
 \* One slot damaged, every device online, no coordinator in flight: the open
 \* mounts where one content could have been acknowledged and no unseen one.
