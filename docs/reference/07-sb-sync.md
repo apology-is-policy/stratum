@@ -1017,26 +1017,32 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      final as possibly acknowledged through the missing vote, which the
      final's own roster no longer holds, and no roster's pick ever took
      its own content again (roster_dead_ownx_buggy.cfg).
-     Two groups that could each have been are a tie, and some ties settle
-     (`sync_settle_tie`, OPEN-BUGS (ex), quorum.tla and roster.tla
-     SettleTies). A final is not the one beside a claim, a level or a
-     reservation of that gen: the session that wrote the other there first
-     read a quorum and mounted no content of the gen, and an acknowledged
-     final would have been possible to it. The bytes tell a final: it alone
-     stamps ub_repair_log_root_gen with its own gen (`sync_ub_is_final`;
-     sb/mount.c holds the proof to the versions decoded). The others are one
-     where they name the same trees under rosters a pick reads alike
-     (`sync_ub_same_trees`): a reservation and a claim over one base differ in
-     the allocator's totals, the scrub's state and a slot's state that is no
-     vote, and the one more devices hold is taken. Two trees still refuse.
-     Without this, five devices that lost two after two crashes refused every
-     open for good (quorum_ex5_cut_off_buggy.cfg,
+     Claims, levels and reservations of one gen are one group where they
+     name the same trees under rosters a pick reads alike
+     (`sync_ub_counts_as`, OPEN-BUGS (ex), quorum.tla and roster.tla `Alike`):
+     over one base they differ in the allocator's totals, the scrub's state
+     and a slot's state that is no vote. An open takes any one of them, the
+     one most of the group's devices hold, and writes it over the others.
+     Counted apart, a claim a quorum had acknowledged and another cut over
+     part of it had two holders each on five devices; neither could have
+     been, and the pick went below the acknowledged gen
+     (quorum_ex5_apart_buggy.cfg), where with two slots unread it mounted a
+     freed tree (test two_claims_of_one_tree_count_as_one). A final is a
+     group of its own. The bytes tell it: it alone stamps
+     ub_repair_log_root_gen with its own gen (`sync_ub_is_final`; sb/mount.c
+     holds the proof to the versions decoded).
+     Two groups that could each have been are a tie. A final is not the one
+     beside a claim, a level or a reservation of that gen
+     (`sync_settle_tie`, `Tied`): the session that wrote the other there
+     first read a quorum and mounted no content of the gen, and an
+     acknowledged final would have been possible to it. Two trees that are no
+     final still refuse. Without this, five devices that lost two after two
+     crashes refused every open for good (quorum_ex5_cut_off_buggy.cfg,
      quorum_ex3_apart_buggy.cfg, test
-     five_devices_two_crashes_and_two_gone_still_open). It asks nothing where
-     one group alone could have been, so it changes a refusal and no other
-     pick. Asked of every final beside a claim, it dropped one that a dead
-     open had since put on a quorum; the next open went on from the older
-     tree, and its claim and the dead open's were two trees at one gen
+     five_devices_two_crashes_and_two_gone_still_open). A final gives way in
+     a tie only. Put out beside every claim, one that a dead open had since
+     put on a quorum was dropped; the next open went on from the older tree,
+     and its claim and the dead open's were two trees at one gen
      (quorum_ex5_dead_struck_buggy.cfg, test
      a_final_a_dead_open_levelled_stands). Past the tolerance a tie that
      settles mounts where a refusal stood, by the accident of the tie: three

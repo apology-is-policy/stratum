@@ -168,11 +168,12 @@
 (*                 ScanNotStuck, roster_cut_nolevel_freed_buggy           *)
 (*                 MountIntact). (What it does for a content in caches     *)
 (*                 alone: quorum.tla PowerLoss.)                           *)
-(*   SettleTies    (OPEN-BUGS (ex)) of contents of one gen that could each  *)
-(*                 have been acknowledged, a final is not the one beside a *)
-(*                 claim, a level or a reservation, and the others are one *)
-(*                 where they name one tree under one roster (Tied).       *)
-(*                 FALSE: the pick refuses them all.                       *)
+(*   SettleTies    (OPEN-BUGS (ex)) a claim, a level and a reservation of   *)
+(*                 one gen count as one content where they name one tree   *)
+(*                 under one roster (Alike), and of contents that could    *)
+(*                 each have been acknowledged a final is not the one      *)
+(*                 beside one of those (Tied). FALSE: each content counts  *)
+(*                 apart, and the pick refuses a tie.                      *)
 (*   MaxHid        slots that do not read at once, each its device's past  *)
 (*                 or future gen, never its newest (as quorum.tla's hid);  *)
 (*                 between sessions one stops reading or reads again.      *)
@@ -312,8 +313,14 @@ HeldAt(X, H, a) ==
 \* before it.
 SameTree(c, c2) == ctree[c] = ctree[c2] /\ croster[c] = croster[c2]
 IsFinal(c) == \A c2 \in 1..(c - 1) : ctree[c2] # ctree[c]
+\* Those that are no final and name one tree count as one (quorum.tla Alike).
+Alike(c, c2) ==
+    \/ c = c2
+    \/ SettleTies /\ ~IsFinal(c) /\ ~IsFinal(c2) /\ SameTree(c, c2)
+AlikeHolders(X, H, a, c) ==
+    { d \in Rd(X, H) : Slot(d, a) # 0 /\ Alike(c, Slot(d, a)) }
 Possible(X, H, a, c) ==
-    Cardinality(HoldersOf(X, H, a, c)) + Cardinality(Unk(X, H))
+    Cardinality(AlikeHolders(X, H, a, c)) + Cardinality(Unk(X, H))
         + Cardinality(HidAt(X, H, a))
 
 NONE == <<0, 0>>
@@ -370,7 +377,8 @@ Tied(X, H, a) ==
         THEN L ELSE {}
 RingOK(X, H, a) ==
     { c1 \in HeldAt(X, H, a) :
-        \A c2 \in HeldAt(X, H, a) \ {c1} : ~MayAck(X, H, a, c2) }
+        \A c2 \in HeldAt(X, H, a) \ {c1} :
+            ~MayAck(X, H, a, c2) \/ Alike(c1, c2) }
     \cup Tied(X, H, a)
 Pick(X, H) ==
     LET a == PickGen(X, H)
@@ -418,7 +426,8 @@ NamedAt(SH, Y) ==
 MayAckAt(Y, SH, g, c) ==
     \/ Cardinality(Unk(Y, SH)) + Cardinality(HidAt(Y, SH, g)) >= Q(Y)
     \/ \E c2 \in HeldAt(Y, SH, g) :
-          c2 # c /\ croster[c2] = Y /\ Possible(Y, SH, g, c2) >= Q(Y)
+          /\ IF c = 0 THEN TRUE ELSE ~Alike(c2, c)
+          /\ croster[c2] = Y /\ Possible(Y, SH, g, c2) >= Q(Y)
 MayAckFrom(Y, SH, amax, c) ==
     \E g \in amax..MaxGen : MayAckAt(Y, SH, g, IF g = amax THEN c ELSE 0)
 NamedNear(SH, Y, amax) == \E g \in NamedAt(SH, Y) : g + 1 >= amax

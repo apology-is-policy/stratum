@@ -11000,6 +11000,58 @@ STM_TEST(sync_multi_a_final_a_dead_open_levelled_stands) {
     v5_close(5, b);
 }
 
+/* A claim a quorum acknowledged outlasts a level cut over part of it. The final
+ * of the commit is on devices 0, 2, 3 and 4 and the old claim beside it on 1. A
+ * dead open without 1 and 3 dies with its claim of that final on device 0 alone;
+ * one without 1 then has its own, which differs in a slot's state, on 2, 3 and 4:
+ * acknowledged, the older tree freed. A dead open without 2 and 3 takes device
+ * 0's of the two and dies once it is on device 4 as well. Counted apart, two and
+ * two of five, neither had been acknowledged, and the open read the gen below:
+ * where two slots of it do not read, the final and the old claim are a tie, which
+ * goes to the claim, and the freed tree was mounted. */
+STM_TEST(sync_multi_two_claims_of_one_tree_count_as_one) {
+    stm_bdev *b[5] = {0};
+    uint64_t dp = 0;
+    five_cut(b, 3, true, &dp);
+    const struct { unsigned dead, cut, at4; } opens[] = {
+        { 0xAu, 0x1Eu, 0x01u }, { 0x2u, 0x03u, 0x1Du }, { 0xCu, 0x0Fu, 0x1Du },
+    };
+    stm_pool_open_opts o;
+    for (size_t k = 0; k < 3; k++) {
+        optsn(&o, b, 5);
+        for (size_t i = 0; i < 5; i++) {
+            if (!((opens[k].dead >> i) & 1u)) continue;
+            o.devices[i].bdev  = NULL;
+            o.devices[i].state = STM_DEV_STATE_FAULTED;
+        }
+        STM_ASSERT_OK(cut_open_dead(&o, b, 5, 4, opens[k].cut, opens[k].dead));
+        for (size_t i = 0; i < 5; i++)
+            STM_ASSERT_EQ(holds_gen(b[i], 4), ((opens[k].at4 >> i) & 1u) != 0);
+    }
+    stm_uberblock u[5];
+    for (size_t i = 0; i < 5; i++)
+        if (i != 1) STM_ASSERT_OK(stm_sb_gen_read(b[i], 4, &u[i], NULL));
+    STM_ASSERT_MEM_EQ(u[0].ub_roster, u[4].ub_roster, sizeof u[0].ub_roster);
+    STM_ASSERT_MEM_EQ(u[2].ub_roster, u[3].ub_roster, sizeof u[0].ub_roster);
+    STM_ASSERT(memcmp(u[0].ub_roster, u[2].ub_roster, sizeof u[0].ub_roster) != 0);
+
+    fault_gen_copies(b[2], 3);
+    fault_gen_copies(b[3], 3);
+    optsn(&o, b, 5);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = NULL;
+    reopen_pool(&o, &p, &a);
+    STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+    bool has = false;
+    STM_ASSERT_OK(stm_alloc_is_allocated(a, dp, &has));
+    STM_ASSERT(has);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    v5_close(5, b);
+}
+
 /* OPEN-BUGS (em), guided/gT1: a claim is never acknowledged below a stale
  * one. After cut_add, the five open and crash with their claim on device 4
  * alone; the old four then open, every write landing, and the claim

@@ -428,11 +428,11 @@ With the level on `quorum_stale.cfg` holds (456 states), and
 `quorum_stale_free_buggy` and `quorum_stale_unsure_buggy`, one constant away
 each, fail `MountIntact` at the first mount. Over two rosters no cfg turns
 the step down off alone.
-`SettleTies` (OPEN-BUGS (ex)): of contents of one gen that could each have been
-acknowledged, a final is not the one beside a claim, a level or a reservation, and
-the others are one where they name one tree (`Tied`, `OneTree`; 07-sb-sync, "Mount
-flow", has the argument, which needs no level: `quorum_ex3_nolevel.cfg`). A final is
-a content of its own (`FinTwin`), as its bytes tell it in the code.
+`SettleTies` (OPEN-BUGS (ex)): a claim, a level and a reservation of one gen count as
+one content where they name one tree (`Alike`), and of contents that could each have
+been acknowledged a final is not the one beside one of those (`Tied`; 07-sb-sync,
+"Mount flow", has the argument, which needs no level: `quorum_ex3_nolevel.cfg`). A
+final is a content of its own (`FinTwin`), as its bytes tell it in the code.
 `MountNotStuckGone`: with as many devices gone as leave a quorum, and every other
 slot read, the mount can pick; `MountNotStuckWithin`: with slots of the tree's gen
 unread too, gone and unread within the tolerance. The `quorum_ex3*` cfgs (three
@@ -440,7 +440,11 @@ devices) and `quorum_ex5*` (five) hold both. Without the rule `quorum_ex3_off_bu
 and `quorum_ex5_cut_off_buggy` fail `MountNotStuckGone`: a final and a claim cut
 over it, each with one holder, and the devices gone make a quorum for either.
 `quorum_ex3_apart_buggy`, for which a claim and a reservation of one tree are two,
-fails it too. `quorum_ex3_claim_buggy`, which settles a tie for the final, fails
+fails it too. `quorum_ex5_apart_buggy` keeps the settled tie and counts by bytes: a
+level cut over part of an acknowledged claim leaves neither a quorum, the mount goes
+below that gen, and `MountKeepsPublished` fails. Three devices do not show it: the
+level there is one write, which leaves the claim its quorum or gives the other one.
+`quorum_ex3_claim_buggy`, which settles a tie for the final, fails
 `MountKeepsPublished`: the claim was acknowledged over a final no quorum held.
 `DeadOpens`: an open may declare the devices it cannot read dead, writes at a gen
 that leans on them, and they may come back (`stm_sync_open_dead`). `quorum_ex5_dead`
@@ -753,9 +757,10 @@ each answer could have been acknowledged at its own gen.
 `LevelLeans` (OPEN-BUGS (ej)): a writable open of a roster of more than one
 device writes its content at the gen it took until a quorum holds it, then
 claims.
-`SettleTies` (OPEN-BUGS (ex)) is `quorum.tla`'s rule: a final is the first content
-of its tree, and two contents are one where the roster is one too (`SameTree`), which
-is what `MountKeepsPublished` asks of a mount at the published gen.
+`SettleTies` (OPEN-BUGS (ex)) is `quorum.tla`'s rule, in the pick, the scan and its
+poison: a final is the first content of its tree, and two contents that are none are
+one where the roster is one too (`Alike`, `SameTree`), which is what
+`MountKeepsPublished` asks of a mount at the published gen.
 `ScanNotStuckGone`: with as many devices gone as every roster written can do
 without, the scan answers.
 `MaxHid` slots do not read at once (never a device's newest, as in
