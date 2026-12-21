@@ -13,8 +13,11 @@
  *   - Each STM_TEST(name) registers a test function.
  *   - STM_ASSERT_* macros log and mark current test as failed, from any
  *     thread: a helper thread's failure fails the test it runs in.
- *   - Test continues after assert failures (soft-assert) so that a single
- *     run surfaces as many broken invariants as possible.
+ *   - The first failed assertion, on any thread and in any process the
+ *     test forked, ends that process and fails the test. In process
+ *     (STM_TEST_NOFORK=1) the test goes on and the failures are counted,
+ *     a forked process's too. A forked process that returns from the test
+ *     function fails the test.
  *   - Each test runs in a child process of its own, so a test that crashes
  *     (a pointer asserted, then used) fails by name and the rest still run,
  *     and a sanitizer's exit report names the test it came from.
@@ -28,6 +31,10 @@
  *   - A test's threads end before it returns: one still running two
  *     seconds later fails the test, as does a child that exits 0 before
  *     the test returned.
+ *   - A test leads a process group. What is left of the group when the
+ *     test ends, or when the runner does (killed, interrupted), is killed;
+ *     a process the test puts in another group (setsid) is not, and the
+ *     test must end it.
  *   - Exit status: 0 if all pass, 1 otherwise.
  */
 #ifndef STRATUM_V2_TEST_HARNESS_H
@@ -112,6 +119,15 @@ int  stm_test_sweep_stuck(void);
  * number the new holder reuses) can remove it. */
 extern void (*stm_test_dir_lock_hook)(const char *top);
 
+/* For the runner's own tests: called in the runner twice for each test's
+ * process, before the guard that would end it knows of it, and once the
+ * guard does, before the test may start. */
+extern void (*stm_test_start_hook)(void);
+
+/* For the runner's own tests: this process's end of its guard's pipe, -1
+ * before its first isolated test. */
+int stm_test_guard_fd(void);
+
 /* For the runner's own tests: what a removal sees, where no test can make
  * the real thing. stm_test_rm_looked is called with what each look a
  * removal (the sweep, a leftover's clearing, the walk) takes at `name` in
@@ -123,8 +139,9 @@ struct stat;
 extern void (*stm_test_rm_looked)(int dfd, const char *name, struct stat *st);
 extern void (*stm_test_rm_opening)(int dfd, const char *name);
 
-/* The assertions failed so far in this process: for a program that runs
- * no test through the runner, whose exit status must say so itself. */
+/* The assertions failed so far, in the running test and every process it
+ * forked, or in this process: for a program that runs no test through the
+ * runner, whose exit status must say so itself. */
 unsigned stm_test_failures(void);
 
 #define STM_TEST(name_)                                                          \
