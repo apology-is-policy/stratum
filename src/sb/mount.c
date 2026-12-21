@@ -123,13 +123,19 @@ stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
     return first != STM_OK ? first : f;
 }
 
-/* Two rounds of half of the copies, each written and then flushed, those that
- * do not read back as `ub`'s bytes first. So every copy is written here,
- * whatever it read as, and a power loss has at most half of them in flight:
- * two stay whole, as they were in the first round and `ub`'s in the second.
- * With all four in flight it could tear the slot of a device that held none of
- * the bytes, which then counts as one that may have confirmed: two contents that
- * its vote could each complete refuse every open. The first round failing leaves the others as they were. */
+/* Whether copy (li, si) settles, whatever it holds: not torn, nor unreadable. */
+static bool sb_copy_settles(stm_bdev *d, uint32_t li, uint32_t si);
+
+/* Two rounds of half of the copies, each written and then flushed: first those
+ * that do not settle, then those that lack `ub`'s bytes, then the holders. So
+ * every copy is written here, whatever it read as, and a power loss has at most
+ * half of them in flight. Torn in the first round, they leave two that say what
+ * the slot said: both settle, or, where three did not, one is the fourth. Torn
+ * in the second, two that hold the bytes. Without the first rank a cut could
+ * take two copies that settled beside two that did not, and with all four in
+ * flight the slot of a device that held none of the bytes; either then counts
+ * as one that may have confirmed, and two contents that its vote could each
+ * complete refuse every open. A first round that fails leaves the others. */
 _Static_assert(STM_UB_COPIES_REQUIRED == STM_UB_COPIES,
                "a round that lost a copy could still confirm");
 _Static_assert(STM_UB_COPIES - STM_UB_COPIES / 2u >= STM_UB_UNWRITTEN_COPIES,
@@ -146,19 +152,23 @@ stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot_idx,
     s = stm_ub_encode(ub, buf, sizeof buf);
     if (s != STM_OK) return s;
 
+    enum { UNSETTLED, LACKS, HOLDS, RANKS };
     uint64_t off[STM_UB_COPIES];
-    bool lacks[STM_UB_COPIES], in_first[STM_UB_COPIES] = { false };
+    int rank[STM_UB_COPIES];
+    bool in_first[STM_UB_COPIES] = { false };
     for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
         s = compute_offset(d, li, slot_idx, &off[li]);
         if (s != STM_OK) return s;
         uint8_t have[STM_UB_SIZE];
-        lacks[li] = stm_bdev_read(d, off[li], have, sizeof have) != STM_OK ||
-                    memcmp(have, buf, sizeof buf) != 0;
+        rank[li] = stm_bdev_read(d, off[li], have, sizeof have) == STM_OK &&
+                           memcmp(have, buf, sizeof buf) == 0 ? HOLDS
+                   : sb_copy_settles(d, li, slot_idx)         ? LACKS
+                                                              : UNSETTLED;
     }
     uint32_t n = 0;
-    for (int held = 0; held < 2; held++) {
+    for (int r = UNSETTLED; r < RANKS; r++) {
         for (uint32_t li = 0; li < STM_UB_COPIES && n < STM_UB_COPIES / 2u; li++) {
-            if (lacks[li] == (held != 0)) continue;
+            if (rank[li] != r) continue;
             in_first[li] = true;
             n++;
         }
@@ -939,6 +949,27 @@ stm_status stm_sb_mount_scan(stm_bdev *d, stm_uberblock *out_ub,
 /* Every copy is read, so a newer build's uberblock in any of them refuses
  * as the scan would; of differing copies of gen the first in label order
  * is taken. */
+/* One copy read until it settles, or does not: SB_SLOT_UNDECODED or
+ * SB_SLOT_UNREADABLE. */
+static sb_slot_state sb_copy_read(stm_bdev *d, uint32_t li, uint32_t si,
+                                  stm_uberblock *ub, uint32_t *version)
+{
+    sb_slot_state c = sb_slot_read(d, li, si, ub, NULL, version);
+    if (c != SB_SLOT_READ_ZERO && c != SB_SLOT_READ_WRONG &&
+        c != SB_SLOT_READ_FAILED)
+        return c;
+    uint8_t st = (uint8_t)c;
+    return sb_copy_settle(d, &st, li, si, ub, version);
+}
+
+static bool sb_copy_settles(stm_bdev *d, uint32_t li, uint32_t si)
+{
+    stm_uberblock ub;
+    uint32_t version = 0;
+    sb_slot_state c = sb_copy_read(d, li, si, &ub, &version);
+    return c != SB_SLOT_UNDECODED && c != SB_SLOT_UNREADABLE;
+}
+
 stm_status stm_sb_gen_read(stm_bdev *d, uint64_t gen, stm_uberblock *out_ub,
                            stm_sb_scan_refusal *why)
 {
@@ -952,12 +983,7 @@ stm_status stm_sb_gen_read(stm_bdev *d, uint64_t gen, stm_uberblock *out_ub,
     for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
         stm_uberblock ub;
         uint32_t v = 0;
-        sb_slot_state c = sb_slot_read(d, li, si, &ub, NULL, &v);
-        if (c == SB_SLOT_READ_ZERO || c == SB_SLOT_READ_WRONG ||
-            c == SB_SLOT_READ_FAILED) {
-            uint8_t st = (uint8_t)c;
-            c = sb_copy_settle(d, &st, li, si, &ub, &v);
-        }
+        sb_slot_state c = sb_copy_read(d, li, si, &ub, &v);
         if (c == SB_SLOT_NEWER) {
             if (!newer) {
                 newer_label   = li;
