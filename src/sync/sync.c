@@ -3728,8 +3728,9 @@ static void sync_read_the_medium(stm_bdev *const dev[], size_t n)
  * quorum, or held by devices read, with the unknown votes, reaching its
  * quorum), and a handle's newest uberblock carries it at that gen less one
  * or above (sync_poisons). Ignoring every refusal lost an acknowledged
- * commit before the own-roster rule (roster_nopoison_buggy.cfg sets
- * OwnRoster FALSE); with that rule it mounts a freed tree on a pool of two
+ * commit before the own-roster rule and the settled tie
+ * (roster_nopoison_buggy.cfg sets OwnRoster and SettleTies FALSE); with
+ * them it mounts a freed tree on a pool of two
  * whose slots of the newest gens do not read (roster_two_nopoison_buggy.cfg,
  * sync_unsure). Refusing on any, the scan refused every open
  * of a pool that removed a device while another was absent (OPEN-BUGS

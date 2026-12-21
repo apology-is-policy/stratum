@@ -1308,7 +1308,8 @@ commit at the answer's gen or above (roster.tla Poison "acknamed",
   above.
 
 Ignoring every refusal lost an acknowledged commit before the own-roster
-rule (roster_nopoison_buggy.cfg, which sets `OwnRoster` FALSE). With it, a
+rule and the settled tie (roster_nopoison_buggy.cfg, which sets `OwnRoster`
+and `SettleTies` FALSE). With them, a
 pool of two, two slots of it unread, still mounted a final a larger roster
 had freed (roster_two_nopoison_buggy.cfg; test
 two_devices_never_open_a_final_another_roster_freed). Refusing on any, the scan refused every open
