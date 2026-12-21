@@ -1849,8 +1849,11 @@ static stm_status sync_put_copies(stm_sync *s, stm_bdev *d, size_t i,
     stm_uberblock ub;
     sync_ub_of(s, shared, i, &ub);
     if (how == SYNC_UB_RESERVE) {
-        stm_status w = STM_OK;
-        if (!s->res_on_medium[i]) {
+        stm_status w;
+        if (s->res_on_medium[i]) {
+            /* The barrier is owed all the same: data written since. */
+            w = stm_bdev_fsync(d);
+        } else {
             const bool now = s->res_apart || !stm_bdev_barrier_defer_armed(d);
             w = stm_sb_ub_write_half(d, slot, &ub, &s->res_half[i], false);
             /* Else the barrier's flush is this half's too. One that fails here

@@ -652,7 +652,8 @@ final, and damage to one end must not take both.
 barrier that failed may have left them off the medium while they read right,
 and the other two would then be in flight beside them. Two that a barrier
 confirmed it leaves alone (`res_on_medium`), for the other two, which went with
-a final that failed, are the ones in doubt.
+a final that failed, are the ones in doubt. The barrier it asks for all the
+same: file data may have been written since.
 
 **A slot torn before.** The ring has 63 slots, and a device whose write failed
 while the others were a quorum keeps that slot torn until the ring is back at
@@ -683,8 +684,8 @@ virtual disk caches, so there a flush that failed can still be read as done.
 two on a pool of one live device, which has no level; and each writable open
 drops what the system caches of the device. A commit: none; one a device
 behind a device that failed; one on every device of a roster change; with a
-FAULTED device in the pool one on every device, and one more on those behind
-it. And a commit reads the four copies it is about to write over, 4 KiB each,
+FAULTED device in the pool one on each device that has more than the
+reservation for its barrier, and one more on those behind it. And a commit reads the four copies it is about to write over, 4 KiB each,
 on every device (up to three times each while the ring's slots are still blank,
 the first 31 commits of a pool): no difference measured, 35.6 to 35.7 ms a
 metadata commit with and without, on one file of a Raspberry Pi's card.

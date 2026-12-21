@@ -10935,7 +10935,8 @@ STM_TEST(sync_multi_a_level_never_risks_every_copy_of_a_holder) {
                 if (i == 0 && li < torn) torn_first++;
                 else if (i == 0) held_first++;
             }
-            STM_ASSERT_EQ(first, STM_UB_COPIES / 2u);
+            /* One torn beside three that hold goes down alone. */
+            STM_ASSERT_EQ(first, i == 0 && torn == 1 ? 1u : STM_UB_COPIES / 2u);
         }
         stm_test_info("[%u torn] %u torn and %u of %u holding copies in the "
                       "first round", (unsigned)torn, (unsigned)torn_first,
@@ -11660,7 +11661,8 @@ STM_TEST(sync_multi_a_reservation_beside_a_slot_that_hides_goes_one_by_one) {
         cut_log_end(&l);
         const uint64_t apart = torn > STM_UB_COPIES / 2u;
         for (size_t i = 0; i < 3; i++) {
-            STM_ASSERT_EQ(l.end[i] - l.start[i], 2u + apart);
+            /* Device 0 alone has more for its barrier: the bitmap. */
+            STM_ASSERT_EQ(l.end[i] - l.start[i], 2u + (i == 0 ? apart : 0u));
             unsigned first = 0;
             for (size_t j = 0; j < l.n; j++) {
                 const cut_write *w = &l.w[j];
@@ -11755,8 +11757,8 @@ static unsigned cut_in_round(const uint64_t round[STM_UB_COPIES], uint64_t r)
  * than with a slot written whole. Behind a device that did not take the final
  * (its writes fail, or it is FAULTED) the final's are two and two, a flush after
  * each: one more. A FAULTED one's slots are not read and may hide a vote, so
- * the reservation's first half has a flush of its own then: one more again. A
- * device removed is no gap. Every copy of the reservation is that device's own. */
+ * the reservation's first half has a flush of its own then: one more again on
+ * device 0, whose bitmap needs the barrier too. A device removed is no gap. Every copy of the reservation is that device's own. */
 STM_TEST(sync_multi_a_final_behind_a_gap_is_written_in_halves) {
     enum { NO_GAP, FAILS, FAULTED, REMOVED, LEGS };
     static cut_log l;
@@ -11791,7 +11793,7 @@ STM_TEST(sync_multi_a_final_behind_a_gap_is_written_in_halves) {
             uint64_t r[STM_UB_COPIES], f[STM_UB_COPIES];
             STM_ASSERT(cut_rounds(&l, i, res, r) && cut_rounds(&l, i, fin, f));
             const bool behind = i == 2 && leg != NO_GAP && leg != REMOVED;
-            const uint64_t own = leg == FAULTED;
+            const uint64_t own = leg == FAULTED && i == 0;
             stm_test_info("[leg %d] device %zu: %llu flushes, the final's copies "
                           "%u and %u", leg, i,
                           (unsigned long long)(l.end[i] - l.start[i]),
@@ -11909,7 +11911,8 @@ STM_TEST(sync_multi_a_claim_is_written_in_halves) {
 /* A commit whose data barrier failed on device 1 may have left the half it
  * wrote off that medium, and no later flush writes those pages: the retry puts
  * the same copies down first, though they read right and the others lack the
- * reservation. */
+ * reservation; and on device 2, whose barrier was never asked for. Device 0's
+ * held, and its half is left alone. */
 STM_TEST(sync_multi_a_retried_reservation_writes_the_same_half_first) {
     static cut_log l;
     stm_bdev *b[3] = {0};
@@ -11953,8 +11956,13 @@ STM_TEST(sync_multi_a_retried_reservation_writes_the_same_half_first) {
         if (go == 2)
             for (size_t i = 0; i < 3; i++) {
                 uint64_t r[STM_UB_COPIES];
-                STM_ASSERT(cut_rounds(&l, i, res, r));
-                STM_ASSERT_EQ(half[1][i], half[0][i]);
+                unsigned wrote = 0;
+                for (size_t j = 0; j < l.n; j++)
+                    if (l.w[j].dev == i && l.w[j].gen == res)
+                        wrote |= 1u << l.w[j].li;
+                STM_ASSERT_EQ(cut_rounds(&l, i, res, r), i != 0);
+                STM_ASSERT_EQ(wrote, i ? 0xFu : 0xFu & ~half[0][0]);
+                STM_ASSERT_EQ(half[1][i], i ? half[0][i] : 0u);
             }
         cut_log_free(&l);
     }
