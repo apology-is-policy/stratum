@@ -2772,6 +2772,31 @@ static bool sync_unseen_may_ack(uint64_t hidden, uint64_t unk, size_t quorum)
     return c >= quorum;
 }
 
+/* Whether the slots of a gen the pick cannot read decide what it takes
+ * there (votes 210, 213; quorum.tla Unsure): more of them, hidden or
+ * unknown, than the roster picked tolerates, and a group that could have
+ * been acknowledged with the hidden ones counted and not without. Within
+ * the tolerance such a group is a claim or a final a crash may have cut;
+ * past it, an older claim whose tree a later claim freed, its other slots
+ * written over since, counted as possible too, and the pick mounted it. */
+static bool sync_unsure(const stm_uberblock held[], const size_t gid[],
+                        const sync_group groups[], size_t ngroups, size_t n,
+                        uint64_t hidden, uint64_t unk, size_t live,
+                        size_t quorum, const stm_device_state state[],
+                        const stm_pool_device own_dev[])
+{
+    size_t c = 0;
+    for (uint64_t m = hidden | unk; m != 0; m &= m - 1u) c++;
+    if (c <= live - quorum) return false;
+    for (size_t k = 0; k < ngroups; k++)
+        if (sync_group_may_ack(held, gid, groups, k, n, hidden, unk, state,
+                               own_dev) &&
+            !sync_group_may_ack(held, gid, groups, k, n, 0, unk, state,
+                                own_dev))
+            return true;
+    return false;
+}
+
 /* The open's pick: the authoritative gen and the canonical uberblock of
  * devices bdev[0..n), whose roster states are state[], of roster `own`,
  * slots own_dev[0..n). A slot not REMOVED is an unknown vote when it has
@@ -3065,6 +3090,9 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * STM_EIO. Weighing only the contents it saw, the pick mounted the one
      * orphan it could read, read-write, beside a claim acknowledged on
      * slots it could not (quorum_unseen_buggy.cfg, MountKeepsPublished).
+     * So too when more slots there cannot be read than the pool tolerates
+     * and a group could have been only by counting the hidden ones
+     * (sync_unsure, vote 213; quorum_unsure_buggy.cfg, MountIntact).
      * One: it is canonical, its tree mounted and the claim made one past
      * auth_gen. None: nothing at g was acknowledged, and the pick reads
      * the gen below (vote 207). It took the largest group at auth_gen (the
@@ -3123,6 +3151,8 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
          * changed between (a transient read error): refuse rather than
          * step down from a gen the open leans on unknown votes for. */
         if (possible > 1 || sync_unseen_may_ack(hidden, unk, quorum) ||
+            sync_unsure(held, gid, groups, ngroups, n, hidden, unk, live,
+                        quorum, state, own_dev) ||
             (possible == 0 && (tree_gen <= lowest || tree_gen > vqg))) {
             free(held);
             free(scans);
