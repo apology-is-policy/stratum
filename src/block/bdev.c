@@ -255,11 +255,19 @@ static inline bool inject_should_fail(stm_bdev *d)
     return true;
 }
 
+/* A flush that failed: what it did not write reads as written, and no later
+ * flush writes it. Forget it, so that a read from here on is the medium's. */
+static stm_status flush_ended(stm_bdev *d, stm_status s)
+{
+    if (s != STM_OK) stm_bdev_drop_cached(d);
+    return s;
+}
+
 static stm_status do_fsync(stm_bdev *d)
 {
-    if (inject_should_fail(d)) return STM_EIO;
+    if (inject_should_fail(d)) return flush_ended(d, STM_EIO);
     atomic_fetch_add_explicit(&d->io_fsyncs, 1, memory_order_relaxed);
-    return d->ops->fsync(d);
+    return flush_ended(d, d->ops->fsync(d));
 }
 
 stm_status stm_bdev_write(stm_bdev *d, uint64_t offset, const void *buf, size_t len)
@@ -299,9 +307,9 @@ stm_status stm_bdev_fdatasync(stm_bdev *d)
         atomic_store_explicit(&d->barrier_pending, true, memory_order_relaxed);
         return STM_OK;
     }
-    if (inject_should_fail(d)) return STM_EIO;
+    if (inject_should_fail(d)) return flush_ended(d, STM_EIO);
     atomic_fetch_add_explicit(&d->io_fsyncs, 1, memory_order_relaxed);
-    return d->ops->fdatasync(d);
+    return flush_ended(d, d->ops->fdatasync(d));
 }
 
 void stm_bdev_drop_cached(stm_bdev *d)

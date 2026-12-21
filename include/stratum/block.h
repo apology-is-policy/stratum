@@ -177,9 +177,9 @@ stm_status stm_bdev_fdatasync(stm_bdev *d);
 
 /* Ask the system to forget what it caches of the device, so that the next
  * read is the medium's: pages an fsync failed on read as written, and no later
- * fsync writes them. After an fsync, for a page not written yet stays. A hint:
- * done on Linux; elsewhere nothing is asked, and there is no cache below this
- * layer on Thylacine. */
+ * fsync writes them. After an fsync, for a page not written yet stays; an fsync
+ * or fdatasync that fails does it itself. A hint: done on Linux; elsewhere
+ * nothing is asked, and there is no cache below this layer on Thylacine. */
 void stm_bdev_drop_cached(stm_bdev *d);
 
 STM_MUST_USE
