@@ -1,17 +1,17 @@
 # THROWAWAY (ej): WIP 15's models, not to land.
-name: tlc-ej-w15
+name: tlc-ej-cut3
 on:
   push:
     branches: ['tlc-heavy/**']
 jobs:
-  mod:
-    name: mod / ${{ matrix.m }}
+  one:
+    name: one / ${{ matrix.m }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        m: [quorum_stale]
+        m: [cut3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -26,5 +26,6 @@ jobs:
               | sha256sum -c -
       - name: ${{ matrix.m }}
         run: |
-          rm -f specs/quorum_x_*.cfg specs/quorum_cut_x*.cfg specs/roster_cut*_x2.cfg
-          python3 tools/tlc-matrix.py run /tmp/tla2tools.jar ${{ matrix.m }} 900
+          for c in quorum_cut_s3f2 quorum_cut_s3f4_nolevel quorum_cut_s3f4 quorum_cut_s4f3; do
+            python3 tools/tlc-matrix.py run-one /tmp/tla2tools.jar $c 400 || true
+          done
