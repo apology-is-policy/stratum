@@ -124,6 +124,10 @@ extern void (*stm_test_dir_lock_hook)(const char *top);
  * guard does, before the test may start. */
 extern void (*stm_test_start_hook)(void);
 
+/* For the runner's own tests: this process's end of its guard's pipe, -1
+ * before its first isolated test. */
+int stm_test_guard_fd(void);
+
 /* For the runner's own tests: what a removal sees, where no test can make
  * the real thing. stm_test_rm_looked is called with what each look a
  * removal (the sweep, a leftover's clearing, the walk) takes at `name` in
