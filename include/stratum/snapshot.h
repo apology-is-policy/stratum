@@ -215,9 +215,10 @@ stm_status stm_snapshot_index_current_txg(const stm_snapshot_index *idx,
  * all-zero csum, the convenient form for an empty dataset's snapshot.
  * An all-zero triple means exactly that, the dataset held nothing, to
  * every reader: a send of it has no records, a rollback to it empties
- * the dataset, a clone and a .snaps read of it are empty. Only a
- * dataset no write has reached has such a triple, so a caller passes
- * the entry's own, never a zero for a root it has not looked up.
+ * the dataset, a clone and a .snaps read of it are empty. Only an
+ * empty dataset has such a triple (one no write has reached, or one
+ * rolled back to an empty capture), so a caller passes the entry's
+ * own, never a zero for a root it has not looked up.
  *
  * `extent_txg` (P7-8): the sync.current_gen value at the moment of
  * Create. Captured into the entry as `extent_txg`. Used by send/
