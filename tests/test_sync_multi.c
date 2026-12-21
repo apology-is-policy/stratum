@@ -11010,6 +11010,27 @@ STM_TEST(sync_multi_a_final_a_dead_open_levelled_stands) {
     v5_close(5, b);
 }
 
+/* A writable open of the five by the scanned roster, which must take gen g though
+ * three devices no longer read their slots of the gen below: what they hold of g
+ * is enough. The scrub bytes it took. */
+static void five_take(stm_bdev *b[5], uint64_t g, uint8_t scrub[64])
+{
+    for (size_t i = 1; i < 4; i++) tear_gen(b[i], g - 1);
+    stm_pool_open_opts o;
+    uint64_t auth = 0;
+    STM_ASSERT_OK(stm_sync_scan_roster(b, 5, NULL, &o, &auth));
+    STM_ASSERT_EQ(auth, g);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = NULL;
+    reopen_pool(&o, &p, &a);
+    STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+    stm_sync_get_scrub_durable_bytes(s, scrub);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+}
+
 /* A claim a quorum acknowledged outlasts a level cut over part of it. A commit's
  * reservation is on device 1 and the claim acknowledged over it on 2, 3 and 4.
  * Without 3 and 4 the two are a tie of one tree, so a dead open takes the
@@ -11036,19 +11057,36 @@ STM_TEST(sync_multi_a_claim_and_a_reservation_of_one_tree_count_as_one) {
     STM_ASSERT(memcmp(u[2].ub_scrub_state, u[3].ub_scrub_state, 64) != 0);
     STM_ASSERT(!holds_gen(b[0], 2));
 
-    for (size_t i = 1; i < 4; i++) tear_gen(b[i], 1);
-    optsn(&o, b, 5);
-    stm_pool *p = NULL;
-    stm_alloc *a = NULL;
-    stm_sync *s = NULL;
-    reopen_pool(&o, &p, &a);
-    STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
     uint8_t scrub[64];
-    stm_sync_get_scrub_durable_bytes(s, scrub);
+    five_take(b, 2, scrub);
     STM_ASSERT_MEM_EQ(scrub, u[1].ub_scrub_state, 64);
-    drop_sync(&s);
-    drop_alloc(&a);
-    drop_pool(&p);
+    v5_close(5, b);
+}
+
+/* A level is one content with a claim of its tree too. A commit's final is on
+ * device 2, and claims of the next two opens, each cut, on 1 and 3: three devices
+ * at that gen and nothing there acknowledged. The open after steps down to the
+ * reservation below and dies with it re-stamped on device 4 alone. The three are a
+ * quorum of one tree, though the level has the reservation's allocator totals. */
+STM_TEST(sync_multi_a_level_and_a_claim_of_one_tree_count_as_one) {
+    stm_bdev *b[5] = {0};
+    uint64_t dp = 0;
+    five_cut(b, 3, true, &dp);
+    const unsigned cut[] = { 0x17u, 0x0Fu };
+    stm_pool_open_opts o;
+    for (size_t k = 0; k < 2; k++) {
+        optsn(&o, b, 5);
+        STM_ASSERT_OK(cut_open(&o, b, 5, 3, cut[k]));
+        STM_ASSERT(holds_gen(b[3], 3) && holds_gen(b[4], 3) == (k == 1));
+    }
+    stm_uberblock c, l, below;
+    STM_ASSERT_OK(stm_sb_gen_read(b[3], 3, &c, NULL));
+    STM_ASSERT_OK(stm_sb_gen_read(b[4], 3, &l, NULL));
+    STM_ASSERT_OK(stm_sb_gen_read(b[4], 2, &below, NULL));
+    STM_ASSERT(l.ub_free_blocks == below.ub_free_blocks);
+    STM_ASSERT(l.ub_free_blocks != c.ub_free_blocks);
+    uint8_t scrub[64];
+    five_take(b, 3, scrub);
     v5_close(5, b);
 }
 
