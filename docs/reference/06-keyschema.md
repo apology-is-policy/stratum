@@ -313,6 +313,8 @@ key.
 - **Two-level cap**: about 160 000 PQ-wrapped keys, over every
   dataset and its unswept rotations. The dataset index has a cap of
   its own.
+- **Every key is in RAM**: a mount holds each entry, wrapped blob and
+  all, about 1.5 KiB a key, and unwraps each one.
 - **DEK in RAM for retired keys**: `stm_sync` keeps every unwrapped
   DEK in its `sync_dek_slot` map so readers of extents encrypted
   under retired keys can still decrypt. The map only shrinks on

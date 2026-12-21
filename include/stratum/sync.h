@@ -1370,6 +1370,10 @@ stm_status stm_sync_add_dataset_key(stm_sync *s,
  * refused with STM_ENOTSUPPORTED: this path wraps with wk or janus, which
  * would take the new key out of its user's seal.
  *
+ * It grows the key schema by one entry. An fs op that calls this claims
+ * that first (stm_sync_store_growth's `keys`), as the dataset creates do;
+ * none does yet. STM_ENOSPC, with nothing changed, when the schema is full.
+ *
  * On success, `*out_new_key_id` and `*out_old_key_id` are populated.
  */
 STM_MUST_USE
