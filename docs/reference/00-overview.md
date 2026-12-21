@@ -82,6 +82,9 @@ at depth 5.
     BTREE (rwlock)    ← leaf
 ```
 
+A device's `flush_lock` (02-block) is taken under any of these, and nothing of
+theirs under it.
+
 Any reversal is a deadlock. The contract is codified in
 `include/stratum/pool.h` "Per-pool lock" section. Key implications:
 

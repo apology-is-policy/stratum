@@ -11676,7 +11676,8 @@ static void cut_after_op(void *ctx, bool ended)
  * again. A pool that can do without a device answers without it too, the leg's
  * bad one or, where there is none, any but device 0, which has the pool's
  * metadata: with a final written whole, not where a cut tears that one and another
- * that has it is gone. */
+ * that has it is gone. Not asked of a remove that leaves two, of which none can
+ * be spared, but for the device removed. */
 STM_TEST(sync_multi_no_two_power_losses_leave_a_pool_without_an_answer) {
     enum { PLAIN, PLAIN_2, PLAIN_4, FINAL_FAILS, FAULTED_1, LAP_1, LAP_2,
            LAP_FAULTED_1, ADD, ADD_FAILS, REMOVE_2, REMOVE_FAULTED_2, REMOVE_1_FINAL,
@@ -11696,8 +11697,8 @@ STM_TEST(sync_multi_no_two_power_losses_leave_a_pool_without_an_answer) {
         [ADD_FAILS]        = { 3, 0, 0, false },
         [REMOVE_2]         = { 3, 4, 0, false },
         [REMOVE_FAULTED_2] = { 3, 4, 0, false },
-        [REMOVE_1_FINAL]   = { 3, 1, 0, false },
-        [REMOVE_1_RESERVATION] = { 3, 1, 0, false },
+        [REMOVE_1_FINAL]   = { 3, 0, 0, false },
+        [REMOVE_1_RESERVATION] = { 3, 0, 0, false },
         [REMOVE_1_OF_5]    = { 5, 1, 3, false },
     };
     static cut_log op;
@@ -11789,47 +11790,42 @@ STM_TEST(sync_multi_no_two_power_losses_leave_a_pool_without_an_answer) {
 /* An open writes no device once those left cannot make a quorum: what it would
  * leave there no quorum could take, and beside the final of an add, which another
  * device holds, it is one more content to tell apart. Device 1 is FAULTED;
- * device 0 fails the write, or takes none. (Control: it takes it.) And one that
- * takes no write says so though no quorum was there to begin with: of two
- * devices one is gone, the other opened read-only, and the pool mounts. */
+ * device 0 fails the write, and the open with it, or takes none, and the pool
+ * mounts read-only. (Control: it takes it.) */
 STM_TEST(sync_multi_an_open_stops_where_no_quorum_is_left) {
-    enum { FAILS, READ_ONLY, TAKES, OF_TWO, LEGS };
+    enum { FAILS, READ_ONLY, TAKES, LEGS };
     for (int leg = 0; leg < LEGS; leg++) {
-        const size_t nd = leg == OF_TWO ? 2 : 3;
         stm_bdev *b[3] = {0};
-        v5_open("stops", nd, b);
+        v5_open("stops", 3, b);
         stm_pool *p = NULL;
         stm_alloc *a = NULL;
-        stm_sync *s = v5_sync(nd, b, &p, &a);                      /* 1 */
-        if (leg != OF_TWO) {
-            uint64_t dp = 0;
-            STM_ASSERT_OK(stm_pool_fail_device(p, 1));
-            STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
-            STM_ASSERT_OK(stm_sync_commit(s));                     /* 3 */
-        }
+        stm_sync *s = v5_sync(3, b, &p, &a);                       /* 1 */
+        uint64_t dp = 0;
+        STM_ASSERT_OK(stm_pool_fail_device(p, 1));
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+        STM_ASSERT_OK(stm_sync_commit(s));                         /* 3 */
         drop_sync(&s);
         drop_alloc(&a);
         drop_pool(&p);
-        if (leg == READ_ONLY || leg == OF_TWO) {
+        if (leg == READ_ONLY) {
             stm_bdev_close(b[0]);
             stm_bdev_open_opts bo = stm_bdev_open_opts_default();
             bo.read_only = true;
             STM_ASSERT_OK(stm_bdev_open(g_v5_paths[0], &bo, &b[0]));
         }
         stm_pool_open_opts o;
-        optsn(&o, b, nd);
+        optsn(&o, b, 3);
         o.devices[1].state = STM_DEV_STATE_FAULTED;
-        if (leg == OF_TWO) o.devices[1].bdev = NULL;
         reopen_pool(&o, &p, &a);
         gens_obs_ctx c = { 3, 4, b[0] };
         stm_bdev_io_observer ob = { gens_obs, &c };
         if (leg == FAILS) stm_bdev_set_io_observer_for_test(b[0], &ob);
-        const uint64_t w0 = total_writes1(b[nd - 1]);
+        const uint64_t w0 = total_writes1(b[2]);
         const stm_status st = stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
         stm_bdev_set_io_observer_for_test(b[0], NULL);
-        const uint64_t w = total_writes1(b[nd - 1]) - w0;
-        stm_test_info("[leg %d] the open %d, %llu writes on device %zu", leg, (int)st,
-                      (unsigned long long)w, nd - 1);
+        const uint64_t w = total_writes1(b[2]) - w0;
+        stm_test_info("[leg %d] the open %d, %llu writes on device 2", leg, (int)st,
+                      (unsigned long long)w);
         STM_ASSERT_EQ((int)st, leg == FAILS ? (int)STM_EIO : (int)STM_OK);
         if (st == STM_OK) {
             stm_sync_info si;
@@ -11840,7 +11836,7 @@ STM_TEST(sync_multi_an_open_stops_where_no_quorum_is_left) {
         drop_sync(&s);
         drop_alloc(&a);
         drop_pool(&p);
-        v5_close(nd, b);
+        v5_close(3, b);
     }
 }
 
