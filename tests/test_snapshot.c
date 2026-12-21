@@ -1981,4 +1981,71 @@ STM_TEST(snapshot_persist_a_delete_repoints_the_next_link) {
     unlink(spp_tmp_path);
 }
 
+typedef struct { uint64_t v[32]; size_t n; } spp_ids;
+
+static bool spp_ids_cb(const stm_snapshot_entry *e, void *ctx)
+{
+    spp_ids *l = ctx;
+    if (l->n < 32u) l->v[l->n] = e->snapshot_id;
+    l->n++;
+    return true;
+}
+
+/* The index is keyed by little-endian id, so its tree yields 256 before
+ * 250. A load keeps the slots in id order all the same: an iteration, and
+ * the snapshots newer than one, come ascending on both sides of it. */
+STM_TEST(snapshot_ids_come_in_order_after_a_load) {
+    spp_make_tmp("order");
+    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
+    spp_open_fresh(&d, &b);
+    stm_snapshot_index *idx = NULL;
+    STM_ASSERT_OK(stm_snapshot_index_create(100, &idx));
+    STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY,
+                                                   SPP_POOL_UUID,
+                                                   SPP_DEVICE_UUID));
+    char name[16];
+    for (uint64_t i = 1; i <= 260; i++) {
+        uint64_t id = 0;
+        snprintf(name, sizeof name, "s%u", (unsigned)i);
+        STM_ASSERT_OK(stm_snapshot_create(idx, 1, name, 0xfeed00u + i, 0, NULL,
+                                          i, &id));
+        STM_ASSERT_EQ(id, i);
+    }
+    for (uint64_t i = 1; i < 250; i++)
+        STM_ASSERT_OK(snap_delete_simple(idx, i));
+    uint64_t paddr = 0; uint8_t cs[32];
+    STM_ASSERT_OK(stm_snapshot_index_commit(idx, 1u, &paddr, cs));
+
+    for (int loaded = 0; loaded < 2; loaded++) {
+        spp_ids l = { .n = 0 };
+        STM_ASSERT_OK(stm_snapshot_iter(idx, spp_ids_cb, &l));
+        STM_ASSERT_EQ(l.n, (size_t)11);
+        for (size_t i = 0; i < l.n && i < 32u; i++)
+            STM_ASSERT_EQ(l.v[i], 250u + i);
+        uint64_t *newer = NULL;
+        size_t n = 0;
+        STM_ASSERT_OK(stm_snapshot_collect_newer(idx, 1, 252, &newer, &n));
+        STM_ASSERT_EQ(n, (size_t)8);
+        for (size_t i = 0; i < n; i++) STM_ASSERT_EQ(newer[i], 253u + i);
+        free(newer);
+        if (loaded) break;
+        stm_snapshot_index_close(idx);
+        stm_bootstrap_close(b);
+        stm_bdev_close(d);
+        spp_reopen(&d, &b);
+        idx = NULL;
+        STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
+        STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
+        STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY,
+                                                       SPP_POOL_UUID,
+                                                       SPP_DEVICE_UUID));
+        STM_ASSERT_OK(stm_snapshot_index_load_at(idx, paddr, 1u, cs));
+    }
+    stm_snapshot_index_close(idx);
+    stm_bootstrap_close(b);
+    stm_bdev_close(d);
+    unlink(spp_tmp_path);
+}
+
 STM_TEST_MAIN("snapshot")
