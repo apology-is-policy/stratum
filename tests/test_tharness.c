@@ -246,6 +246,14 @@ static void waits_for_a_helper_that_failed(void)
     (void)put_file(g_note);
 }
 
+static void passes(void) {}
+
+static void runs_one_in_place_then_fails_and_goes_on(void)
+{
+    stm_test_entry e = { .t_label = "in", .t_func = passes, .t_next = NULL };
+    if (stm_test_run_one(&e) == 0) fails_and_goes_on();
+}
+
 /* The first failure ends an isolated test, whichever thread it is on. */
 STM_TEST(tharness_a_failure_ends_an_isolated_test) {
     snprintf(g_note, sizeof g_note, "%s/note", stm_test_dir());
@@ -253,6 +261,8 @@ STM_TEST(tharness_a_failure_ends_an_isolated_test) {
     STM_ASSERT_EQ(nested(fails_and_goes_on, true), 1);
     STM_ASSERT(lstat(g_note, &st) != 0 && errno == ENOENT);
     STM_ASSERT_EQ(nested(waits_for_a_helper_that_failed, true), 1);
+    STM_ASSERT(lstat(g_note, &st) != 0 && errno == ENOENT);
+    STM_ASSERT_EQ(nested(runs_one_in_place_then_fails_and_goes_on, true), 1);
     STM_ASSERT(lstat(g_note, &st) != 0 && errno == ENOENT);
     STM_ASSERT_EQ(nested(fails_and_goes_on, false), 1);
     STM_ASSERT(lstat(g_note, &st) == 0);
@@ -301,9 +311,17 @@ static void says_it_runs_and_waits(void)
     (void)runs_on(NULL);
 }
 
-/* A signal that ends the runner ends its test: a timeout's, an interrupt. */
+/* A signal that ends the runner ends its test: a timeout's, an interrupt.
+ * One it ignored (SIGHUP under nohup) it still ignores, and once the test is
+ * over its signals are its own again. */
 STM_TEST(tharness_a_runner_told_to_end_takes_its_test_along) {
     static const int sigs[] = { SIGINT, SIGTERM, SIGHUP };
+    struct sigaction before, after;
+    STM_ASSERT_EQ(sigaction(SIGTERM, NULL, &before), 0);
+    stm_test_entry p = { .t_label = "p", .t_func = passes, .t_next = NULL };
+    STM_ASSERT_EQ(stm_test_run_isolated(&p), 0);
+    STM_ASSERT_EQ(sigaction(SIGTERM, NULL, &after), 0);
+    STM_ASSERT(before.sa_handler == after.sa_handler);
     for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) {
         STM_ASSERT_EQ(pipe(g_held), 0);
         fflush(stderr);
@@ -311,6 +329,7 @@ STM_TEST(tharness_a_runner_told_to_end_takes_its_test_along) {
         if (pid == 0) {
             if (!freopen("/dev/null", "w", stderr)) _exit(255);
             (void)signal(sigs[i], SIG_DFL);
+            if (sigs[i] == SIGTERM) (void)signal(SIGHUP, SIG_IGN);
             stm_test_entry e = { .t_label = "waits",
                                  .t_func = says_it_runs_and_waits,
                                  .t_next = NULL };
@@ -320,6 +339,7 @@ STM_TEST(tharness_a_runner_told_to_end_takes_its_test_along) {
         (void)close(g_held[1]);
         char c = 0;
         STM_ASSERT_EQ(read(g_held[0], &c, 1), 1);
+        if (sigs[i] == SIGTERM) STM_ASSERT_EQ(kill(pid, SIGHUP), 0);
         STM_ASSERT_EQ(kill(pid, sigs[i]), 0);
         int st = 0;
         STM_ASSERT_EQ(waitpid(pid, &st, 0), pid);
