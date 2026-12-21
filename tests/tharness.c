@@ -972,7 +972,7 @@ int stm_test_run_isolated(const stm_test_entry *e)
     close(done[1]);
     close(go[0]);
     if (!test_let_go(pid, go[1])) {
-        fprintf(stderr, "FAIL  %s (guard: %s)\n", e->t_label, strerror(errno));
+        fprintf(stderr, "FAIL  %s (not started: %s)\n", e->t_label, strerror(errno));
         close(go[1]);
         close(done[0]);
         guard_let_go();
