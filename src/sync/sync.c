@@ -1820,16 +1820,14 @@ static stm_status sync_put_copies(stm_sync *s, stm_bdev *d, size_t i,
     stm_uberblock ub;
     sync_ub_of(s, shared, i, &ub);
     if (how == SYNC_UB_RESERVE) {
-        const bool kept = s->res_on_medium[i];
-        /* The device a remove leaves is in no window: its flush is made now. */
-        const bool now  = !kept && !stm_bdev_barrier_defer_armed(d);
-        stm_status w = kept ? STM_OK
-                            : stm_sb_ub_write_half(d, slot, &ub, &s->res_half[i], false);
+        stm_status w = s->res_on_medium[i]
+            ? STM_OK
+            : stm_sb_ub_write_half(d, slot, &ub, &s->res_half[i], false);
         /* Whatever became of the half: the commit's data on this device is owed
-         * the barrier, whose flush is the half's too. */
+         * the barrier, whose flush is the half's too. The device a remove
+         * leaves is in no window: this is its flush. */
         stm_status f = stm_bdev_fsync(d);
         if (w == STM_OK) w = f;
-        if (!kept) s->res_on_medium[i] = now && w == STM_OK;
         s->res_begun[i] = w == STM_OK;
         return w;
     }

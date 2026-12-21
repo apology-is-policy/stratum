@@ -1240,28 +1240,35 @@ STM_TEST(bdev_a_flush_that_failed_is_not_forgotten) {
     }
     STM_ASSERT_EQ(stm_bdev_flush_losses(d), 6u);
     /* Vouched writes alone in flight, one nobody vouched for beside them, one
-     * that a flush passed over first, one made asynchronously. */
-    enum { ALONE, BESIDE, FLUSHED, ASYNC, LEGS };
+     * that a flush passed over first, one made asynchronously, which no flush
+     * is known to have waited for. */
+    enum { ALONE, BESIDE, FLUSHED, ASYNC, ASYNC_FLUSHED, LEGS };
     for (int leg = 0; leg < LEGS; leg++) {
         const uint64_t was = stm_bdev_flush_losses(d);
         const unsigned dropped = drops;
         uint8_t w[4096] = { 7 };
         unsigned done = 0;
-        if (leg == ASYNC) {
+        if (leg >= ASYNC) {
             STM_ASSERT_OK(stm_bdev_submit_write(d, 0, w, sizeof w, lost_test_done, &done));
             while (done == 0) STM_ASSERT(stm_bdev_wait_completion(d, 1) >= 0);
         } else if (leg != ALONE) {
             STM_ASSERT_OK(stm_bdev_write(d, 0, &byte, sizeof byte));
         }
-        if (leg == FLUSHED) STM_ASSERT_OK(stm_bdev_fsync(d));
+        if (leg == FLUSHED || leg == ASYNC_FLUSHED) STM_ASSERT_OK(stm_bdev_fsync(d));
         STM_ASSERT_OK(stm_bdev_write_vouched(d, 4096, w, sizeof w));
         stm_bdev_inject_fail_after(d, 1);
         STM_ASSERT_ERR(stm_bdev_fsync(d), STM_EIO);
-        const bool kept = leg == BESIDE || leg == ASYNC;
+        const bool kept = leg == BESIDE || leg >= ASYNC;
         STM_ASSERT_EQ(stm_bdev_flush_losses(d) - was, kept ? 1u : 0u);
         STM_ASSERT_EQ(drops, dropped + 1u);
         STM_ASSERT_EQ(barrier(d, true) == STM_OK, !kept);
+        /* What was in flight is answered for: it is no loss of the next one's. */
+        if (kept) STM_ASSERT_OK(stm_bdev_write(d, 0, &byte, sizeof byte));
         stm_bdev_flush_loss_known(d);
+        STM_ASSERT_OK(stm_bdev_write_vouched(d, 4096, w, sizeof w));
+        stm_bdev_inject_fail_after(d, 1);
+        STM_ASSERT_ERR(stm_bdev_fsync(d), STM_EIO);
+        STM_ASSERT_EQ(stm_bdev_flush_losses(d) - was, kept ? 1u : 0u);
         STM_ASSERT_OK(barrier(d, true));
     }
     STM_ASSERT_EQ(stm_bdev_flush_losses(NULL), 0u);
@@ -1292,10 +1299,15 @@ STM_TEST(bdev_settle_flushes_and_drops_once) {
     uint8_t w[4096];
     memset(w, 0x5A, sizeof w);
     uint64_t f0 = 0, f = 0;
-    for (unsigned go = 0; go < 4u; go++) {
+    for (unsigned go = 0; go < 5u; go++) {
         if (go == 1) STM_ASSERT_OK(stm_bdev_write(d, 0, w, sizeof w));
         if (go == 2) STM_ASSERT_OK(stm_bdev_resize(d, 1u << 21));
         if (go == 3) STM_ASSERT_OK(stm_bdev_discard(d, 0, sizeof w));
+        if (go == 4) {
+            unsigned done = 0;
+            STM_ASSERT_OK(stm_bdev_submit_write(d, 0, w, sizeof w, lost_test_done, &done));
+            while (done == 0) STM_ASSERT(stm_bdev_wait_completion(d, 1) >= 0);
+        }
         stm_bdev_io_stats(d, NULL, NULL, &f0);
         stm_bdev_settle(d);
         stm_bdev_settle(d);
