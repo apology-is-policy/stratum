@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       max-parallel: 12
       matrix:
-        cfg: [quorum_ex3_power]
+        cfg: [quorum_ex5]
     steps:
       - uses: actions/checkout@v4
       - run: |
