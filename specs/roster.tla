@@ -436,6 +436,9 @@ Leans(X, H, p) ==
     /\ p[1] > VQG(X, H)
     /\ Cardinality(AlikeHolders(X, H, p[1], p[2]))
          + Cardinality(HidAt(X, H, p[1])) < Q(X)
+\* The open before (ez), with LookToVotes; the builds before the level had no other
+\* (quorum.tla LeansAbove).
+LeansAbove(X, H, p) == p[1] > VQG(X, H)
 
 \* The scan over handles H: a device it cannot place names no slot.
 \* SH = ScanH(H). Only a device holding an uberblock names a roster.

@@ -660,6 +660,12 @@ LeansUnknown(a, hid, c, W) ==
     /\ a > ShownQuorumGen(W)
     /\ Cardinality(AlikeHolders(a, hid, c))
          + (IF RingCountsHidden THEN Cardinality(hid) ELSE 0) < QuorumN
+\* The open before (ez), with LookToVotes: read-only wherever it takes a gen above
+\* that one. The builds before the level had no other (LevelLeans FALSE): written
+\* there and claimed at once, a claim stays on one device, above every gen a quorum
+\* held, and a final acknowledged at its gen later is taken for the one it cut
+\* (quorum_writes_nolevel_buggy.cfg).
+LeansAbove(a, hid, c, W) == a > ShownQuorumGen(W)
 
 Mount ==
     /\ ~mounted

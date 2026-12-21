@@ -67,7 +67,7 @@ chapter as specs get wider cross-reference tables).
 | `slate.tla` | 9 | The slate daemon's synthetic files (`docs/SLATE-DESIGN.md`): `/version` only grows, events are dispatched in the order written (`EventFIFO`), and `connected`, the socket and each panel's path change together (`ConnectionAtomic`, `PanelPathConsistent`). | 153 distinct states | `slate_version_decrements_buggy.cfg`, `slate_event_reorder_buggy.cfg`, `slate_connection_split_buggy.cfg`, `slate_disconnect_keeps_path_buggy.cfg` |
 
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
-(2026-12-21: 388 cfgs over 50 modules, 157 clean and 231 mutants and
+(2026-12-21: 389 cfgs over 50 modules, 157 clean and 232 mutants and
 witnesses; 41 HEAVY, 4 of them RELEASE). Each push runs every cfg but
 the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
 names and `TypeOK` alone, so the workers' order picks no other; a "fires X
@@ -438,13 +438,17 @@ devices of three, one of them damaged there. `quorum_top.cfg` damages any device
 newest slots at any mount, with a fault, and holds `MountKeepsPublished` and
 `MountIntact`. `quorum_hidtop_buggy`, which looks only as high as the unknown votes
 reach (`LookToVotes`, the open before), and `quorum_above_buggy`, which looks no
-higher than what a device shows (`LookToNewest`), fail `MountKeepsPublished`.
+higher than what a device shows (`LookToNewest`), fail `MountKeepsPublished`. So does
+`quorum_writes_nolevel_buggy`: what damaged slots make possible may be written
+because the level puts it on a quorum first. The cfgs with `LevelLeans=FALSE` have the
+open of the builds before it, read-only there (`LeansAbove`, `LookToVotes`).
 `MountNotStuckDamaged`: gone, unread and damaged within the tolerance, the mount can
 pick. The `quorum_ex5_dead*` cfgs ask it of the pair that fails (`TopsFailing`).
 `SettleTies` (OPEN-BUGS (ex)): a claim, a level and a reservation of one gen count as
 one content where they name one tree (`Alike`), and of contents that could each have
 been acknowledged a final is not the one beside one of those (`Tied`; 07-sb-sync,
-"Mount flow", has the argument, which needs no level: `quorum_ex3_nolevel.cfg`). A
+"Mount flow", has the argument, which holds for the opens before the level too:
+`quorum_ex3_nolevel.cfg`). A
 final is a content of its own (`FinTwin`), as its bytes tell it in the code.
 `MountNotStuckGone`: with as many devices gone as leave a quorum, and every other
 slot read, the mount can pick; `MountNotStuckWithin`: with slots of the tree's gen

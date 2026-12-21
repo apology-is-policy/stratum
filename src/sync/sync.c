@@ -3356,7 +3356,8 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * it was read again the handle bound refused every open (quorum.tla
      * NewestNearAuth). One the damaged slots of devices read make possible
      * is written: the level puts it on a quorum, those slots among it,
-     * before the claim goes above it.
+     * before the claim goes above it (quorum_writes_nolevel_buggy.cfg:
+     * claimed at once, a commit acknowledged later was passed over).
      *
      * Only gens from newest_max - 1 up can pass the handle bound below, so
      * at most three are read; a lower one refuses there either way. */
