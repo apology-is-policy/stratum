@@ -4030,6 +4030,20 @@ static void fault_gen_copies(stm_bdev *d, uint64_t gen)
     }
 }
 
+/* d's slot of gen neither reads nor settles, while its scan settles past
+ * it: copy 0 blank, the others unreadable. With every copy unreadable the
+ * slot could hold a newer gen and the whole device is an unknown vote. */
+static void hide_gen(stm_bdev *d, uint64_t gen)
+{
+    uint8_t z[STM_UB_SIZE];
+    memset(z, 0, sizeof z);
+    STM_ASSERT_OK(stm_bdev_write(d, gen_copy_off(gen, 0), z, sizeof z));
+    for (uint32_t li = 1; li < STM_UB_COPIES; li++)
+        stm_bdev_inject_read_range(d, gen_copy_off(gen, li),
+                                   gen_copy_off(gen, li) + STM_UB_SIZE, -1,
+                                   STM_EIO);
+}
+
 static uint64_t total_writes(stm_bdev *bds[NDEV])
 {
     uint64_t sum = 0;
@@ -5277,7 +5291,7 @@ static void rr_leg(const char *tag, int mode)
                   (unsigned long long)took, (unsigned long long)w);
     STM_ASSERT_OK(st);
     STM_ASSERT_EQ(took, stm_load_le64(R1.ub_alloc_root.bp_paddr));
-    STM_ASSERT_EQ(w, (uint64_t)NDEV * STM_UB_COPIES);
+    STM_ASSERT_EQ(w, (uint64_t)2u * NDEV * STM_UB_COPIES);  /* level, claim */
     STM_ASSERT(same);
     close_bdevs(b);
     unlink_paths();
@@ -5334,7 +5348,7 @@ static void rr_res_leg(const char *tag)
                   (unsigned long long)took, (unsigned long long)w);
     STM_ASSERT_OK(st);
     STM_ASSERT_EQ(took, stm_load_le64(R1.ub_alloc_root.bp_paddr));
-    STM_ASSERT_EQ(w, (uint64_t)NDEV * STM_UB_COPIES);
+    STM_ASSERT_EQ(w, (uint64_t)2u * NDEV * STM_UB_COPIES);  /* level, claim */
     STM_ASSERT(same);
     close_bdevs(b);
     unlink_paths();
@@ -11093,7 +11107,7 @@ STM_TEST(sync_multi_two_devices_and_one_damaged_slot_open) {
  * of devices 0 and 1) on device 0 alone; the three then acknowledge a claim at
  * 3 on devices 1 and 2, which frees the final's tree, and the next reservation
  * at 4 reaches device 1 alone. Devices 0 and 1 handed in without 2, device 1's
- * slot of 3 unreadable: the final has one holder and one hidden slot of a
+ * slot of 3 hidden: the final has one holder and one hidden slot of a
  * quorum of two, and the pick takes it. The open must refuse, writing nothing:
  * the scan of its handles answers the roster of three (hide4 false), and where
  * device 0's slot of 4 does not read either, no roster of three answers and
@@ -11108,6 +11122,8 @@ STM_TEST(sync_multi_two_devices_never_open_a_final_another_roster_freed) {
         stm_pool *p = NULL;
         stm_alloc *a = NULL;
         stm_sync *s = v5_sync(3, b, &p, &a);                       /* 1 */
+        uint64_t dp = 0;
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
         STM_ASSERT_OK(stm_sync_remove_device(s, 2, 1));
         stm_status rm = control ? stm_sync_commit(s)               /* 2, 3 */
                                 : commit_failing_on(s, b, 3, 3, 0x6u);
@@ -11125,7 +11141,6 @@ STM_TEST(sync_multi_two_devices_never_open_a_final_another_roster_freed) {
             reopen_pool(&o, &p, &a);
             STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
             stm_bdev_set_io_observer_for_test(b[0], NULL);
-            uint64_t dp = 0;
             STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
             STM_ASSERT(commit_failing_on(s, b, 3, 4, 0x5u) != STM_OK);
             drop_sync(&s);
@@ -11135,14 +11150,9 @@ STM_TEST(sync_multi_two_devices_never_open_a_final_another_roster_freed) {
             STM_ASSERT(q4_root(b[0], 3) != q4_root(b[1], 3));
             STM_ASSERT(!holds_gen(b[0], 4) && holds_gen(b[1], 4) &&
                        !holds_gen(b[2], 4));
-            fault_gen_copies(b[1], 3);
+            hide_gen(b[1], 3);
+            if (hide4) hide_gen(b[0], 4);
         }
-        /* Copy 0 blank, the others unreadable: device 0's scan settles at 3
-         * and its slot of 4 is hidden (as T3_ZERO1). */
-        for (uint32_t li = 1; li < STM_UB_COPIES && hide4; li++)
-            stm_bdev_inject_read_range(b[0], gen_copy_off(4, li),
-                                       gen_copy_off(4, li) + STM_UB_SIZE, -1,
-                                       STM_EIO);
         optsn(&o, b, 3);
         o.devices[2].state = STM_DEV_STATE_REMOVED;
         o.devices[2].bdev = NULL;
