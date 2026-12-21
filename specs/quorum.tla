@@ -74,6 +74,11 @@
 (* other slots a later open wrote over. Where the count turns on them the  *)
 (* open refuses (Unsure, RefuseUnsure, Stratum votes 210 and 213; FALSE    *)
 (* mounts the freed tree, quorum_unsure_buggy.cfg fails MountIntact).      *)
+(* An open whose content the slots read hold on fewer than a quorum, a    *)
+(* hidden or an unknown one making it possible, first writes it at the    *)
+(* gen it took until a quorum holds it, then claims (Leveling,             *)
+(* LevelLeans, OPEN-BUGS (ej); its mutants are roster_cut's, whose        *)
+(* failures need a second roster).                                         *)
 (* RingRead FALSE is the open before (ah): of the newest uberblocks at    *)
 (* exactly the gen, a quorum's content, and fewer must all agree          *)
 (* (MinorityMustAgree; FALSE takes any, the implementation before (r)     *)
@@ -189,9 +194,12 @@ CONSTANTS
                       \* could have been (vote 207); FALSE = any content there
     UnseenCompetes,   \* BOOLEAN: TRUE = a content only unreadable slots could
                       \* hold competes (vote 208); FALSE = buggy impl
-    RefuseUnsure      \* BOOLEAN: TRUE = past the pool's tolerance the open
+    RefuseUnsure,     \* BOOLEAN: TRUE = past the pool's tolerance the open
                       \* refuses a gen whose hidden slots decide what could
                       \* have been acknowledged (vote 213); FALSE = buggy impl
+    LevelLeans        \* BOOLEAN: TRUE = a content short of its quorum on the
+                      \* slots read is written to one before the claim; FALSE
+                      \* = the open claims at once
 
 ASSUME /\ Devices # {}
        /\ Cardinality(Devices) >= 1
@@ -209,6 +217,7 @@ ASSUME /\ Devices # {}
        /\ StepDown \in BOOLEAN
        /\ UnseenCompetes \in BOOLEAN
        /\ RefuseUnsure \in BOOLEAN
+       /\ LevelLeans \in BOOLEAN
 
 (***************************************************************************)
 (* Quorum threshold: ⌊N/2⌋+1.                                              *)
@@ -223,7 +232,7 @@ QuorumN == (Cardinality(Devices) \div 2) + 1
 
 DevState == {"ONLINE", "FAULTED"}
 
-Phase == {"Idle", "Claiming", "Reserving", "Flushing", "Finalizing", "Published"}
+Phase == {"Idle", "Leveling", "Claiming", "Reserving", "Flushing", "Finalizing", "Published"}
 
 (***************************************************************************)
 (* Content space. A content names a tree. Each commit attempt gets a     *)
@@ -233,7 +242,9 @@ Phase == {"Idle", "Claiming", "Reserving", "Flushing", "Finalizing", "Published"
 (* it stamps the session's allocator statistics (ub_free_blocks) when it  *)
 (* is written, so it is ResTwin of its tree, never the claim of that tree *)
 (* at the same gen (OPEN-BUGS (ej): merged, the two hid a freed tree's    *)
-(* mount). TreeOf maps either back to the tree. 0 is an empty slot.       *)
+(* mount). A tree taken below the gen the open takes and levelled there   *)
+(* is a third (LevTwin): that gen's stamp on the older bytes. TreeOf maps *)
+(* each back to the tree. 0 is an empty slot.                              *)
 (***************************************************************************)
 
 FormatContent == 1  \* the tree a fresh pool starts with
@@ -252,7 +263,9 @@ MaxGen == 2 * (MaxCommits + 1)
 MaxContent == 1 + (MaxCommits + MaxFaults + MaxGen + 1) * (MaxRetries + 1)
 
 ResTwin(t) == t + MaxContent
-TreeOf(c) == IF c > MaxContent THEN c - MaxContent ELSE c
+LevTwin(t) == t + 2 * MaxContent
+TreeOf(c) == IF c > 2 * MaxContent THEN c - 2 * MaxContent
+             ELSE IF c > MaxContent THEN c - MaxContent ELSE c
 
 VARIABLES
     dev_ring,          \* [Devices -> [1..MaxGen -> 0..MaxContent]]: each
@@ -499,6 +512,11 @@ MountMayTake(a) ==
     THEN \A d \in OnlineDevices : DevGen(d) <= a + 1
     ELSE MountCountsUnknown => VisibleQuorumGen = MountHigh
 
+\* The slots read that hold the content are short of a quorum: one that
+\* did not read made it possible.
+Short(tg, hid, c) ==
+    LevelLeans /\ tg > 0 /\ Cardinality(HoldersOf(tg, hid, c)) < QuorumN
+
 \* Vote 163 Q1 ((an)): an open that takes a gen above VisibleQuorumGen
 \* leans on an unknown vote and is read-only: it writes no claim.
 Mount ==
@@ -518,17 +536,47 @@ Mount ==
                    /\ MountPick(tg, hid, c)
                    /\ mount_lost' = (mount_lost \/ auth < pub_gen \/ tg < pub_gen
                                      \/ (tg = pub_gen /\ TreeOf(c) # pub_content))
-                   /\ coord_commit_content' = IF ro THEN coord_commit_content
-                                               ELSE MountTree(tg, c)
+                   /\ coord_commit_content' =
+                          IF ro THEN coord_commit_content
+                          ELSE IF ~Short(tg, hid, c) THEN MountTree(tg, c)
+                          ELSE IF tg = auth THEN c ELSE LevTwin(TreeOf(c))
+                   /\ coord_target_gen' = IF ro THEN coord_target_gen
+                                          ELSE IF Short(tg, hid, c) THEN auth
+                                          ELSE auth + 1
+                   /\ coord_phase' = IF ro THEN coord_phase
+                                     ELSE IF Short(tg, hid, c) THEN "Leveling"
+                                     ELSE "Claiming"
                    /\ mount_damaged' = (mount_damaged \/ (tg > 0 /\ TreeOf(c) \in damaged))
-              /\ coord_target_gen' = IF ro THEN coord_target_gen ELSE auth + 1
-              /\ coord_phase' = IF ro THEN coord_phase ELSE "Claiming"
               /\ mount_wrong' = (mount_wrong \/
                                  IF MountNewestPossible
                                  THEN auth < ContentAuthoritativeGen
                                  ELSE auth # AuthoritativeGen)
     /\ UNCHANGED <<damaged, dev_ring, dev_state, commits_done, retry_count,
                     next_content, fault_count, mounted, pub_gen, pub_content>>
+
+\* The content taken, at the gen taken, on one device the open reaches.
+WriteLevel(d) ==
+    /\ coord_phase = "Leveling"
+    /\ dev_state[d] = "ONLINE"
+    /\ dev_ring[d][coord_target_gen] # coord_commit_content
+    /\ dev_ring' = [dev_ring EXCEPT ![d][coord_target_gen] = coord_commit_content]
+    /\ UNCHANGED <<damaged, mount_damaged, dev_state, coord_phase, coord_target_gen,
+                    coord_commit_content, commits_done, retry_count,
+                    next_content, fault_count, mounted, mount_wrong,
+                    pub_gen, pub_content, mount_lost>>
+
+\* A quorum holds it: the claim, of its tree, one gen up.
+CheckLevelQuorum ==
+    /\ coord_phase = "Leveling"
+    /\ Cardinality({ d \in Devices :
+                       dev_ring[d][coord_target_gen] = coord_commit_content })
+           >= QuorumN
+    /\ coord_phase' = "Claiming"
+    /\ coord_target_gen' = coord_target_gen + 1
+    /\ coord_commit_content' = TreeOf(coord_commit_content)
+    /\ UNCHANGED <<damaged, mount_damaged, dev_ring, dev_state, commits_done, retry_count,
+                    next_content, fault_count, mounted, mount_wrong,
+                    pub_gen, pub_content, mount_lost>>
 
 \* write_ub_to_all_devices: the claim on one device the open reaches,
 \* over whatever that device's slot of the claim gen held (an orphan final
@@ -561,7 +609,7 @@ CheckClaimQuorum ==
 
 \* Too few devices online to take it: the open fails, nothing mounted.
 AbortClaim ==
-    /\ coord_phase = "Claiming"
+    /\ coord_phase \in {"Leveling", "Claiming"}
     /\ Cardinality(OnlineDevices) < QuorumN
     /\ coord_phase' = "Idle"
     /\ coord_target_gen' = 0
@@ -761,9 +809,9 @@ Reconcile(d) ==
     /\ UNCHANGED <<damaged, mount_damaged, mount_wrong, pub_gen, pub_content, mount_lost, dev_state, coord_phase, coord_target_gen, coord_commit_content,
                     commits_done, retry_count, next_content, fault_count, mounted>>
 
-\* A crash, of a mounted session or of an open mid-claim.
+\* A crash, of a mounted session or of an open mid-level or mid-claim.
 Crash ==
-    /\ mounted \/ coord_phase = "Claiming"
+    /\ mounted \/ coord_phase \in {"Leveling", "Claiming"}
     /\ coord_phase'          = "Idle"
     /\ coord_target_gen'     = 0
     /\ coord_commit_content' = 0
@@ -782,6 +830,8 @@ Terminating == ~mounted /\ coord_phase = "Idle" /\ UNCHANGED vars
 
 Next ==
     \/ Mount
+    \/ \E d \in Devices : WriteLevel(d)
+    \/ CheckLevelQuorum
     \/ \E d \in Devices : WriteClaim(d)
     \/ CheckClaimQuorum
     \/ AbortClaim
@@ -818,9 +868,11 @@ Spec == Init /\ [][Next]_vars
 (* its tree's gen: TopGen reads AnyPossible above its answer and at it,   *)
 (* TreeGen from its answer down to its own, the pick the slots of the     *)
 (* tree's gen, and the vote-153 open takes VisibleQuorumGen =             *)
-(* MountHigh >= CAG. Every write and its guard is at the claim gen (above *)
-(* the open's), the reservation's or the final's (above AuthoritativeGen  *)
-(* >= CAG), or at pub_gen (Reconcile). Neither CAG nor a newest falls,    *)
+(* MountHigh >= CAG. Every write and its guard is at the gen the open     *)
+(* takes (its level: CAG's own content when that gen is CAG, the one      *)
+(* possible there), at the claim gen (above it), the reservation's or the *)
+(* final's (above AuthoritativeGen >= CAG), or at pub_gen (Reconcile).    *)
+(* Neither CAG nor a newest falls,                                         *)
 (* and pub_gen moves only to a gen being written, so a slot read by       *)
 (* nothing stays so. Two states that differ only there have the same      *)
 (* futures and the same invariants. Keyed on AuthoritativeGen, as before   *)
@@ -848,11 +900,11 @@ View == <<[d \in Devices |-> [g \in 1..MaxGen |->
 (***************************************************************************)
 
 TypeOK ==
-    /\ dev_ring \in [Devices -> [1..MaxGen -> 0..(2 * MaxContent)]]
+    /\ dev_ring \in [Devices -> [1..MaxGen -> 0..(3 * MaxContent)]]
     /\ dev_state \in [Devices -> DevState]
     /\ coord_phase \in Phase
     /\ coord_target_gen \in 0..MaxGen
-    /\ coord_commit_content \in 0..MaxContent
+    /\ coord_commit_content \in 0..(3 * MaxContent)
     /\ commits_done \in 0..MaxCommits
     /\ retry_count \in 0..MaxRetries
     /\ next_content \in 0..MaxContent
@@ -1017,5 +1069,25 @@ Invariants ==
     /\ MountNotStuckUnknown
     /\ MountIntact
     /\ NewestNearAuth
+
+(***************************************************************************)
+(* Vote 209: five devices tolerate two faults, and a search from an empty  *)
+(* pool stops short of two commits beside two devices that saw neither.   *)
+(* FaultsFirst (a cfg CONSTRAINT) makes the faults the first steps.        *)
+(***************************************************************************)
+
+FaultsFirst ==
+    \/ fault_count = MaxFaults
+    \/ /\ ~mounted /\ coord_phase = "Idle"
+       /\ \A d \in Devices : DevGen(d) = 0
+
+\* Reachability witness, expected VIOLATED (quorum_five_reach.cfg): the
+\* devices that failed first saw none of two acknowledged commits, and an
+\* open takes a gen above the one a quorum of the others reaches.
+FiveUnreached ==
+    ~(/\ ~mounted /\ coord_phase = "Idle" /\ commits_done >= 2
+      /\ Cardinality(Devices \ OnlineDevices) = 2
+      /\ \A d \in Devices \ OnlineDevices : DevGen(d) < pub_gen
+      /\ MountGen > VisibleQuorumGen)
 
 =============================================================================

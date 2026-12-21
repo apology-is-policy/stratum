@@ -1,81 +1,52 @@
+# TLC on each HEAVY cfg in specs/ (a cfg too slow for every push; see
+# tools/tlc-matrix.py), one job a cfg: to its end, or for a RELEASE cfg (too
+# slow for a job) TLC's random simulation for the job's time, which the
+# release then runs to its end. Weekly on main; by hand; or on a push
+# to tlc-heavy/<name>, to hear what a branch's heavy cfgs say before it lands
+# (a dispatch needs the workflow on main already, a push does not).
 name: tlc-heavy (prototype)
 
 on:
+  schedule:
+    - cron: '17 3 * * 0'
+  workflow_dispatch:
   push:
     branches: ['tlc-heavy/**']
 
 jobs:
-  ctest:
-    name: C / ${{ matrix.v }}
+  matrix:
+    name: TLC heavy / matrix
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        v: [main, k, g3, new]
+    outputs:
+      cfgs: ${{ steps.m.outputs.cfgs }}
+      count: ${{ steps.m.outputs.count }}
     steps:
       - uses: actions/checkout@v4
-      - name: install deps
-        run: |
-          # The runner image's Microsoft source, which nothing here uses, has
-          # failed apt-get update before any test ran (OPEN-BUGS (ec)).
-          { sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d || true; } \
-              | sudo xargs -r rm -f
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-              build-essential pkg-config cmake ninja-build \
-              liburing-dev
 
-      - name: install libsodium
-        run: |
-          # ubuntu-24.04's apt ships libsodium 1.0.18; we need 1.0.19+ for
-          # AEGIS-256. Build from source if apt's version is too old.
-          if apt list --installed 2>/dev/null | grep -q libsodium; then
-              sudo apt-get remove -y libsodium-dev libsodium23 || true
-          fi
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/libsodium.tar.gz \
-              https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz
-          tar xzf /tmp/libsodium.tar.gz -C /tmp
-          cd /tmp/libsodium-1.0.20
-          ./configure --prefix=/usr/local --disable-debug
-          make -j$(nproc)
-          sudo make install
-          sudo ldconfig
-          pkg-config --modversion libsodium
+      - name: every cfg has a module and well-formed EXPECT and HEAVY lines
+        run: python3 tools/tlc-matrix.py lint
 
-      - name: install liboqs
+      - id: m
+        name: the HEAVY cfgs
         run: |
-          sudo apt-get install -y --no-install-recommends liboqs-dev || true
-          if ! pkg-config --exists liboqs; then
-              echo "liboqs not available via apt; building from source"
-              # 0.11.0 uses the final FIPS 203 symbol names
-              # (OQS_KEM_ml_kem_768_*); 0.10.0 had them as _ipd_ only.
-              git clone --depth 1 --branch 0.11.0 https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs
-              cmake -S /tmp/liboqs -B /tmp/liboqs/build -GNinja \
-                    -DCMAKE_INSTALL_PREFIX=/usr/local \
-                    -DOQS_BUILD_ONLY_LIB=ON -DOQS_USE_OPENSSL=OFF
-              sudo cmake --build /tmp/liboqs/build --target install
-          fi
+          m=$(python3 tools/tlc-matrix.py heavy | jq -c '{include: ([.include[] | select(.module == "quorum")] | sort_by(.mode))}')
+          echo "cfgs=$m" >> "$GITHUB_OUTPUT"
+          echo "count=$(echo "$m" | jq '.include | length')" >> "$GITHUB_OUTPUT"
 
-      - name: build and run
-        run: |
-          cp guided/ctest/sync.c.${{ matrix.v }} src/sync/sync.c
-          cp guided/ctest/test_sync_multi.c tests/test_sync_multi.c
-          if [ -f guided/ctest/mount.c.${{ matrix.v }} ]; then cp guided/ctest/mount.c.${{ matrix.v }} src/sb/mount.c; fi
-          cp guided/ctest/super.h include/stratum/super.h
-          CC=gcc cmake -B build -S . -GNinja -DSTM_SANITIZE=off -DSTM_ENABLE_IOURING=ON -DSTM_ENABLE_PQ=ON -DSTM_WERROR=ON
-          cmake --build build --target test_sync_multi
-          ./build/tests/test_sync_multi 2>&1 | tee out.log | grep "FAIL\|passed\|failed\|\[fork" || true
-          echo "RESULT ${{ matrix.v }}: $(tail -1 out.log)"
-
-  cut:
-    name: cut / ${{ matrix.s }}
+  tlc:
+    name: TLC heavy / ${{ matrix.cfg }}${{ matrix.mode == 'simulate' && ' (simulated)' || '' }}
+    needs: matrix
+    if: needs.matrix.outputs.count != '0'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # GitHub's limit for a job. A cfg that needs longer carries a RELEASE
+    # line: simulated here, run to its end before each release.
+    timeout-minutes: 360
     strategy:
       fail-fast: false
-      matrix:
-        s: [roster_cut, roster_cut_faults, roster_cut_claim, roster_cut_claim_faults, roster_cut_nolevel_buggy, roster_cut_nolevel_freed_buggy, roster_cut_freed_buggy, roster_cut_torn_buggy]
+      # Hours a job: at most ten at once, so the account's other runs
+      # (every push's CI) still find runners.
+      max-parallel: 8
+      matrix: ${{ fromJSON(needs.matrix.outputs.cfgs) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -91,5 +62,29 @@ jobs:
           echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla2tools.jar" \
               | sha256sum -c -
 
-      - run: python3 tools/tlc-matrix.py run-one /tmp/tla2tools.jar ${{ matrix.s }}
+      # 20700 s = 5 h 45 min: the cap ends TLC before the job's limit does,
+      # so a cfg that runs out of time still reports the states it reached.
+      - name: ${{ matrix.cfg }}.cfg against ${{ matrix.module }}.tla (${{ matrix.mode }})
+        run: python3 tools/tlc-matrix.py ${{ matrix.mode }} /tmp/tla2tools.jar ${{ matrix.cfg }} ${{ matrix.mode == 'simulate' && 5400 || 20700 }}
+
+  light:
+    name: quorum per push
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: tla2tools v1.7.4
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
+              https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla2tools.jar" \
+              | sha256sum -c -
+
+      - run: python3 tools/tlc-matrix.py run /tmp/tla2tools.jar quorum 900
 
