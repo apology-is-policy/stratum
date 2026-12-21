@@ -131,9 +131,11 @@ static bool sb_copy_settles(stm_bdev *d, uint32_t li, uint32_t si);
  * holders. So every copy is written here, whatever it read as, and a power loss
  * has at most half of them in flight: the flush is for the copies a process
  * killed in this function left in the page cache, where they read as written.
- * Torn in the first round, they leave two that say what the slot said: both
- * settle, or, where three did not, one is the fourth. Torn in the second, two
- * that hold the bytes. A cut that took two copies that settled beside two that
+ * Torn in the first round, they leave two that settle, or, where three did not,
+ * the fourth: one with `ub`'s bytes if there was one, and one of any content
+ * the slot held three of. Torn in the second, two that hold the bytes. That is
+ * short of a flush that failed before: the copies it was for can read right
+ * and be on no medium. A cut that took two copies that settled beside two that
  * did not, or all four, would leave a slot that counts as one that may have
  * confirmed, and two contents that its vote could each complete refuse every
  * open. A first round that fails leaves the others. */
@@ -949,9 +951,6 @@ stm_status stm_sb_mount_scan(stm_bdev *d, stm_uberblock *out_ub,
                                 out_slot_idx, NULL);
 }
 
-/* Every copy is read, so a newer build's uberblock in any of them refuses
- * as the scan would; of differing copies of gen the first in label order
- * is taken. */
 /* One copy read until it settles, or does not: SB_SLOT_UNDECODED or
  * SB_SLOT_UNREADABLE. */
 static sb_slot_state sb_copy_read(stm_bdev *d, uint32_t li, uint32_t si,
@@ -973,6 +972,9 @@ static bool sb_copy_settles(stm_bdev *d, uint32_t li, uint32_t si)
     return c != SB_SLOT_UNDECODED && c != SB_SLOT_UNREADABLE;
 }
 
+/* Every copy is read, so a newer build's uberblock in any of them refuses
+ * as the scan would; of differing copies of gen the first in label order
+ * is taken. */
 stm_status stm_sb_gen_read(stm_bdev *d, uint64_t gen, stm_uberblock *out_ub,
                            stm_sb_scan_refusal *why)
 {
