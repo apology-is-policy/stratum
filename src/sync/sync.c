@@ -2856,6 +2856,19 @@ static bool sync_ub_same_trees(const stm_uberblock *a, const stm_uberblock *b)
     return sync_ub_shared_bytes_match(&ca, &cb);
 }
 
+/* OPEN-BUGS (ex), quorum.tla Alike: whether two uberblocks of one gen are one
+ * content for a pick's count: the same shared bytes, or neither is a final and
+ * they name one tree. An open takes any one of those and writes it over the
+ * others (LevelLeans). Counted apart, a claim a quorum had acknowledged and a
+ * reservation written over part of it had a quorum neither, and the next open
+ * went below the acknowledged gen (quorum_ex5_apart_buggy.cfg). */
+static bool sync_ub_counts_as(const stm_uberblock *a, const stm_uberblock *b)
+{
+    if (sync_ub_shared_bytes_match(a, b)) return true;
+    return !sync_ub_is_final(a) && !sync_ub_is_final(b) &&
+           sync_ub_same_trees(a, b);
+}
+
 /* Whether `d` is the device of slot `uuid` of pool `pool_uuid` by its
  * identity record (vote 165): STM_OK when it names them; STM_ECORRUPT
  * when it names another pool or device (not the device the roster names
@@ -2881,8 +2894,8 @@ static stm_status sync_device_placed(stm_bdev *d, const uint64_t pool_uuid[2],
     return STM_OK;
 }
 
-/* The devices read whose slot of one gen holds the same shared bytes
- * (sync_ub_shared_bytes_match): rep, the first of them. */
+/* The devices read whose slot of one gen holds one content
+ * (sync_ub_counts_as): rep, the first of them whose bytes most of them hold. */
 typedef struct { size_t rep; size_t count; } sync_group;
 
 /* The uberblocks the devices read (scans[i].valid) hold at gen g, grouped
@@ -2919,7 +2932,7 @@ static stm_status sync_groups_at(size_t n, stm_bdev *const bdev[],
         has[i] = true;
         size_t gi = 0;
         while (gi < ngroups &&
-               !sync_ub_shared_bytes_match(&held[i], &held[groups[gi].rep]))
+               !sync_ub_counts_as(&held[i], &held[groups[gi].rep]))
             gi++;
         if (gi == ngroups) {
             groups[ngroups].rep = i;
@@ -2928,6 +2941,20 @@ static stm_status sync_groups_at(size_t n, stm_bdev *const bdev[],
         }
         groups[gi].count++;
         gid[i] = gi;
+    }
+    for (size_t gi = 0; gi < ngroups; gi++) {
+        size_t most = 0;
+        for (size_t i = groups[gi].rep; i < n && most < groups[gi].count; i++) {
+            if (gid[i] != gi) continue;
+            size_t alike = 0;
+            for (size_t j = i; j < n; j++)
+                if (gid[j] == gi && sync_ub_shared_bytes_match(&held[i], &held[j]))
+                    alike++;
+            if (alike > most) {
+                most = alike;
+                groups[gi].rep = i;
+            }
+        }
     }
     *out_ngroups = ngroups;
     *out_hidden = hidden;
@@ -3027,8 +3054,8 @@ static bool sync_unsure(const stm_uberblock held[], const size_t gid[],
  * acknowledged that final. The session that wrote the other there first did so
  * under an open that read a quorum and mounted no content of that gen, and one
  * a quorum had acknowledged was on a device it read, or could have been by
- * those it did not. Of the others any will do where all name one tree: the one
- * most devices hold, of two the lower slot's. Two trees: nothing tells.
+ * those it did not. The others are one group where they name one tree
+ * (sync_ub_counts_as); two trees: nothing tells.
  *
  * Only a tie asks: a final alone in what the votes allow stands, also when a
  * dead open has put it on a quorum after the claim. Left out there, the open
@@ -3042,19 +3069,13 @@ static size_t sync_settle_tie(const stm_uberblock held[],
                               const sync_group groups[], const size_t tied[],
                               size_t n)
 {
-    size_t best = SIZE_MAX;
+    size_t one = SIZE_MAX;
     for (size_t k = 0; k < n; k++) {
-        const sync_group *g = &groups[tied[k]];
-        if (sync_ub_is_final(&held[g->rep])) continue;
-        if (best == SIZE_MAX) {
-            best = tied[k];
-            continue;
-        }
-        if (!sync_ub_same_trees(&held[g->rep], &held[groups[best].rep]))
-            return SIZE_MAX;
-        if (g->count > groups[best].count) best = tied[k];
+        if (sync_ub_is_final(&held[groups[tied[k]].rep])) continue;
+        if (one != SIZE_MAX) return SIZE_MAX;
+        one = tied[k];
     }
-    return best;
+    return one;
 }
 
 /* The open's pick: the authoritative gen and the canonical uberblock of
@@ -3316,7 +3337,8 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * slot of g decodes as that generation (stm_sb_gen_read), grouped by
      * shared bytes: every byte of the uberblock but the per-device region
      * (ub_device_uuid, ub_device_id, ub_device_class, ub_device_role) and
-     * ub_csum (sync_ub_shared_bytes_match). A device below g whose slot
+     * ub_csum (sync_ub_shared_bytes_match), or by their trees where neither
+     * is a final (sync_ub_counts_as, OPEN-BUGS (ex)). A device below g whose slot
      * decodes as it (any misread in its scan: copies read back zero, or one
      * settled beside unreadable ones) holds it too: a holder that confirmed
      * nothing can only add a group that could have been, never take one
@@ -3647,7 +3669,7 @@ static stm_status sync_poisons(const sync_scan_work *w, size_t y,
             }
             size_t gi = 0;
             while (gi < ngroups &&
-                   !sync_ub_shared_bytes_match(&held[nheld], &held[rep[gi]]))
+                   !sync_ub_counts_as(&held[nheld], &held[rep[gi]]))
                 gi++;
             if (gi == ngroups) {
                 rep[ngroups] = nheld;
@@ -3659,7 +3681,7 @@ static stm_status sync_poisons(const sync_scan_work *w, size_t y,
         if (unread + hidden >= quorum) *out = true;
         for (size_t gi = 0; gi < ngroups && !*out; gi++) {
             const stm_uberblock *u = &held[rep[gi]];
-            if (g == amax && sync_ub_shared_bytes_match(u, c)) continue;
+            if (g == amax && sync_ub_counts_as(u, c)) continue;
             if (!sync_ub_picks_as(u, &t->r, dev)) continue;
             if (count[gi] + unread + hidden >= quorum) *out = true;
         }

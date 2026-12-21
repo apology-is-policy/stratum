@@ -224,10 +224,11 @@ CONSTANTS
     RefuseUnsure,     \* BOOLEAN: TRUE = past the pool's tolerance the open
                       \* refuses a gen whose hidden slots decide what could
                       \* have been acknowledged (vote 213); FALSE = buggy impl
-    SettleTies,       \* BOOLEAN: TRUE = of two contents that could each have
-                      \* been acknowledged, a final is not the one beside a
-                      \* claim, a level or a reservation ((ex), Tied); FALSE =
-                      \* the mount refuses both
+    SettleTies,       \* BOOLEAN: TRUE = a claim, a level and a reservation of
+                      \* one tree count as one content (Alike), and of two that
+                      \* could each have been acknowledged a final is not the
+                      \* one beside one of those ((ex), Tied); FALSE = each
+                      \* content counts apart and the mount refuses both
     DeadOpens,        \* BOOLEAN: TRUE = an open may declare the devices it
                       \* cannot read dead, and writes at a gen that leans on
                       \* them; they may come back (stm_sync_open_dead)
@@ -452,23 +453,29 @@ HeldAt(a, hid) == { Slot(d, a) : d \in Holders(a, hid) }
 \* claim or a commit writes a only from an open below a, which
 \* MountKeepsPublished excludes, and an open that takes a levels the one
 \* content possible there, which is then c.
-\* (ex) Of contents of a that could each have been acknowledged (Tied), a final
-\* is not the one beside a claim, a level or a reservation: the session that
-\* wrote the other there first read a quorum and mounted no content of a, and an
-\* acknowledged final would have been possible to it. The others are one content
-\* where they name one tree: a reservation and a claim over it. Asked only of a
-\* tie, it changes no pick but a refusal. (Asked of every final beside a claim,
+\* (ex) A claim, a level and a reservation of one gen that name one tree are one
+\* content for the count (Alike): a mount takes any of them and writes it over
+\* the others. Counted apart, a claim a quorum had acknowledged and a reservation
+\* written over part of it had a quorum neither, and the mount went below the
+\* acknowledged gen (quorum_ex5_apart_buggy.cfg, Alike <- SameBytes).
+\* Of contents that could each have been acknowledged (Tied), a final is not the
+\* one beside one of those: the session that wrote the other there first read a
+\* quorum and mounted no content of a, and an acknowledged final would have been
+\* possible to it. Asked only of a tie. (Asked of every final beside a claim,
 \* StruckAlways, it drops one a dead open has put on a quorum since:
 \* quorum_ex5_dead_struck_buggy.cfg.)
 SameBytes(c, c2) == c = c2
 OneTree(c, c2) == TreeOf(c) = TreeOf(c2)
 Later(c) == ~IsFinal(c)
+Alike(c, c2) == \/ c = c2
+                \/ SettleTies /\ Later(c) /\ Later(c2) /\ OneTree(c, c2)
+AlikeHolders(a, hid, c) == { d \in Holders(a, hid) : Alike(c, Slot(d, a)) }
 Struck(a, hid, c) == FALSE
 StruckAlways(a, hid, c) ==
     IsFinal(c) /\ \E c2 \in HeldAt(a, hid) : ~IsFinal(c2)
 Possible(a, hid, c) ==
     IF Struck(a, hid, c) THEN 0
-    ELSE Cardinality(HoldersOf(a, hid, c))
+    ELSE Cardinality(AlikeHolders(a, hid, c))
          + (IF RingCountsHidden THEN Cardinality(hid) ELSE 0)
          + Cardinality(Devices \ OnlineDevices)
 Tied(a, hid) ==
@@ -486,7 +493,8 @@ RingPick(a, hid, c) ==
     /\ c \in HeldAt(a, hid)
     /\ UnseenCompetes =>
           Cardinality(hid) + Cardinality(Devices \ OnlineDevices) < QuorumN
-    /\ \/ \A c2 \in HeldAt(a, hid) \ {c} : Possible(a, hid, c2) < QuorumN
+    /\ \/ \A c2 \in HeldAt(a, hid) \ {c} :
+              Possible(a, hid, c2) < QuorumN \/ Alike(c, c2)
        \/ c \in Tied(a, hid)
 
 \* Before (ah): the newest uberblocks at exactly gen a; a quorum of them
@@ -542,7 +550,7 @@ Unsure(g, hid) ==
         /\ Cardinality(Devices) > QuorumN
         /\ Cardinality(hid) + unk > Cardinality(Devices) - QuorumN
         /\ \E c \in HeldAt(g, hid) :
-              LET lo == Cardinality(HoldersOf(g, hid, c)) + unk
+              LET lo == Cardinality(AlikeHolders(g, hid, c)) + unk
               IN  lo < QuorumN /\ lo + Cardinality(hid) >= QuorumN
 
 \* Every slot read: the newest gen from VisibleQuorumGen to MountHigh at

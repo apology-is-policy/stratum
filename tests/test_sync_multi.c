@@ -10866,6 +10866,13 @@ static void five_cut(stm_bdev *b[5], uint64_t g, bool claimed, uint64_t *dp)
     stm_alloc *a = NULL;
     stm_sync *s = v5_sync(5, b, &p, &a);                           /* 1 */
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, dp));
+    if (g == 2) {
+        /* All that a reservation may have changed since the last final. */
+        uint8_t scrub[64];
+        memset(scrub, 0x5A, sizeof scrub);
+        STM_ASSERT_OK(stm_sync_set_scrub_durable_bytes(s, scrub));
+        STM_ASSERT_OK(stm_pool_fail_device(p, 4));
+    }
     STM_ASSERT_ERR(commit_failing_on(s, b, 5, g, 0x19u), STM_EQUORUM);
     drop_sync(&s);
     drop_alloc(&a);
@@ -10880,7 +10887,10 @@ static void five_cut(stm_bdev *b[5], uint64_t g, bool claimed, uint64_t *dp)
         STM_ASSERT(g == 3 ? stm_load_le64(u1.ub_repair_log_root_gen) != g &&
                             stm_load_le64(u2.ub_repair_log_root_gen) == g
                           : stm_load_le64(u1.ub_free_blocks) !=
-                            stm_load_le64(u2.ub_free_blocks));
+                            stm_load_le64(u2.ub_free_blocks) &&
+                            memcmp(u1.ub_scrub_state, u2.ub_scrub_state, 64) != 0 &&
+                            memcmp(u1.ub_roster, u2.ub_roster,
+                                   sizeof u1.ub_roster) != 0);
     }
     for (size_t i = 0; i < 5; i++)
         STM_ASSERT_EQ(holds_gen(b[i], g), i == 1 || i == 2);
@@ -10987,6 +10997,48 @@ STM_TEST(sync_multi_a_final_a_dead_open_levelled_stands) {
         STM_ASSERT(five_without(b, gone[k], false, dp, &at));
         STM_ASSERT_EQ(at, 4u);
     }
+    v5_close(5, b);
+}
+
+/* A claim a quorum acknowledged outlasts a level cut over part of it. A commit's
+ * reservation is on device 1 and the claim acknowledged over it on 2, 3 and 4.
+ * Without 3 and 4 the two are a tie of one tree, so a dead open takes the
+ * reservation and dies once it is on device 2 as well. Counted apart, two and two
+ * of five, neither had been acknowledged: the next open went below that gen, to
+ * slots three devices no longer read, and refused, though four hold the tree. */
+STM_TEST(sync_multi_a_claim_and_a_reservation_of_one_tree_count_as_one) {
+    stm_bdev *b[5] = {0};
+    uint64_t dp = 0;
+    five_cut(b, 2, false, &dp);
+    stm_pool_open_opts o;
+    optsn(&o, b, 5);
+    STM_ASSERT_OK(cut_open(&o, b, 5, 2, 0x03u));
+    for (size_t i = 0; i < 5; i++) STM_ASSERT_EQ(holds_gen(b[i], 2), i != 0);
+    optsn(&o, b, 5);
+    o.devices[3].bdev  = o.devices[4].bdev  = NULL;
+    o.devices[3].state = o.devices[4].state = STM_DEV_STATE_FAULTED;
+    STM_ASSERT_OK(cut_open_dead(&o, b, 5, 2, 0x1Du, 0x18u));
+    stm_uberblock u[5];
+    for (size_t i = 1; i < 5; i++)
+        STM_ASSERT_OK(stm_sb_gen_read(b[i], 2, &u[i], NULL));
+    STM_ASSERT_MEM_EQ(u[1].ub_scrub_state, u[2].ub_scrub_state, 64);
+    STM_ASSERT_MEM_EQ(u[3].ub_scrub_state, u[4].ub_scrub_state, 64);
+    STM_ASSERT(memcmp(u[2].ub_scrub_state, u[3].ub_scrub_state, 64) != 0);
+    STM_ASSERT(!holds_gen(b[0], 2));
+
+    for (size_t i = 1; i < 4; i++) fault_gen_copies(b[i], 1);
+    optsn(&o, b, 5);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = NULL;
+    reopen_pool(&o, &p, &a);
+    STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+    uint8_t scrub[64];
+    stm_sync_get_scrub_durable_bytes(s, scrub);
+    STM_ASSERT_MEM_EQ(scrub, u[1].ub_scrub_state, 64);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
     v5_close(5, b);
 }
 
