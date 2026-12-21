@@ -2896,8 +2896,6 @@ stm_status stm_dataset_index_load_at(stm_dataset_index *idx,
         must_unlock(&idx->lock);
         return vs;
     }
-    qsort(lc.shadow_slots, lc.shadow_len, sizeof *lc.shadow_slots,
-          ds_slot_by_id);
 
     /* Atomic swap: replace in-RAM slots[] with the validated shadow.
      * 9.7-impl-1c: defense-in-depth — close any engines on existing
