@@ -1244,15 +1244,18 @@ stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
                                   const stm_uberblock *ub);
 
 /*
- * stm_sb_ub_write_copies, but a copy that already reads back as `ub`'s bytes
- * is left alone and counts as written: for a generation the pool may have
- * acknowledged on this device alone, whose copies a power loss during a
- * rewrite could take. The fsync is issued all the same: a copy read back may
- * have been written by a process that died before its own.
+ * stm_sb_ub_write_copies over a generation this device may already hold, and
+ * may be the last to hold: every copy is written, in two rounds with an fsync
+ * after each, the copies that lack `ub`'s bytes first, so no power loss takes
+ * every copy that held them. A copy that reads back right is written too: the
+ * process that wrote it may have died before its fsync, or had that fsync fail,
+ * after which the page cache can hold bytes the medium never took and answer
+ * the next fsync with nothing to do. STM_OK only when both rounds were written
+ * and flushed; a first round that failed leaves the other copies as they were.
  */
 STM_MUST_USE
-stm_status stm_sb_ub_fill_copies(stm_bdev *d, uint32_t slot_idx,
-                                 const stm_uberblock *ub);
+stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot_idx,
+                                  const stm_uberblock *ub);
 
 /*
  * Make `d` a member: zero every slot of its four labels (its layout must be

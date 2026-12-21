@@ -94,10 +94,9 @@ static stm_status sb_device_short(stm_bdev *d)
  * and copies in labels 0 and 1 would be read as this generation's vote if
  * its tail came back. Asked again after the copies, so a cut made while
  * they were written does not confirm: they reach at most the end of label
- * 3's last ring slot, STM_UB_SIZE short of the layout. With `fill` a copy
- * that reads back as these bytes is not written again. */
-static stm_status sb_ub_put_copies(stm_bdev *d, uint32_t slot_idx,
-                                   const stm_uberblock *ub, bool fill)
+ * 3's last ring slot, STM_UB_SIZE short of the layout. */
+stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
+                                  const stm_uberblock *ub)
 {
     if (!ub || slot_idx >= STM_UB_SLOTS_PER_LABEL) return STM_EINVAL;
     if (stm_bdev_is_read_only(d)) return STM_EROFS;
@@ -113,11 +112,7 @@ static stm_status sb_ub_put_copies(stm_bdev *d, uint32_t slot_idx,
     for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
         uint64_t byte_offset = 0;
         stm_status w = compute_offset(d, li, slot_idx, &byte_offset);
-        uint8_t have[STM_UB_SIZE];
-        bool held = fill && w == STM_OK &&
-                    stm_bdev_read(d, byte_offset, have, sizeof have) == STM_OK &&
-                    memcmp(have, buf, sizeof buf) == 0;
-        if (w == STM_OK && !held)
+        if (w == STM_OK)
             w = stm_bdev_write(d, byte_offset, buf, sizeof buf);
         if (w == STM_OK) written++;
         else if (first == STM_OK) first = w;
@@ -128,16 +123,54 @@ static stm_status sb_ub_put_copies(stm_bdev *d, uint32_t slot_idx,
     return first != STM_OK ? first : f;
 }
 
-stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
+/* Two rounds, each written and then flushed: the copies that do not read back
+ * as `ub`'s bytes, with as many of the others as make half of the copies; then
+ * the rest. So every copy is written here, whatever it read as, and at no
+ * instant is a write in flight to every copy that held the bytes: a power loss
+ * leaves one of those whole, or one written and flushed before it. The first
+ * round failing leaves the others as they were. */
+_Static_assert(STM_UB_COPIES_REQUIRED == STM_UB_COPIES,
+               "a round that lost a copy could still confirm");
+stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot_idx,
                                   const stm_uberblock *ub)
 {
-    return sb_ub_put_copies(d, slot_idx, ub, false);
-}
+    if (!ub || slot_idx >= STM_UB_SLOTS_PER_LABEL) return STM_EINVAL;
+    if (stm_bdev_is_read_only(d)) return STM_EROFS;
+    stm_status s = sb_device_short(d);
+    if (s != STM_OK) return s;
 
-stm_status stm_sb_ub_fill_copies(stm_bdev *d, uint32_t slot_idx,
-                                 const stm_uberblock *ub)
-{
-    return sb_ub_put_copies(d, slot_idx, ub, true);
+    uint8_t buf[STM_UB_SIZE];
+    s = stm_ub_encode(ub, buf, sizeof buf);
+    if (s != STM_OK) return s;
+
+    uint64_t off[STM_UB_COPIES];
+    bool in_first[STM_UB_COPIES];
+    uint32_t n = 0;
+    for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
+        s = compute_offset(d, li, slot_idx, &off[li]);
+        if (s != STM_OK) return s;
+        uint8_t have[STM_UB_SIZE];
+        in_first[li] = stm_bdev_read(d, off[li], have, sizeof have) != STM_OK ||
+                       memcmp(have, buf, sizeof buf) != 0;
+        if (in_first[li]) n++;
+    }
+    for (uint32_t li = 0; li < STM_UB_COPIES && n < STM_UB_COPIES / 2u; li++) {
+        if (in_first[li]) continue;
+        in_first[li] = true;
+        n++;
+    }
+    for (int round = 0; round < 2; round++) {
+        if (round == 1 && n == STM_UB_COPIES) break;
+        for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
+            if (in_first[li] != (round == 0)) continue;
+            stm_status w = stm_bdev_write(d, off[li], buf, sizeof buf);
+            if (s == STM_OK) s = w;
+        }
+        stm_status f = stm_bdev_fsync(d);
+        if (s == STM_OK) s = f;
+        if (s != STM_OK) return s;
+    }
+    return sb_device_short(d);
 }
 
 static bool sb_uuid_zero(const uint64_t uuid[2])

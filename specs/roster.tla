@@ -149,9 +149,8 @@
 (*                 claims. FALSE: it claims at once, and a claim cut on   *)
 (*                 one device leaves it two gens past every other once    *)
 (*                 the unknown votes read again (roster_dead_nolevel_buggy*)
-(*                 fails ScanNotStuck). LevelLeans covers it: fewer than  *)
-(*                 a quorum of the devices read hold a content above VQG, *)
-(*                 so that mutant sets both FALSE.                        *)
+(*                 fails ScanNotStuck). LevelLeans covers it (every open  *)
+(*                 that writes levels), so that mutant sets both FALSE.   *)
 (*   ScanReadsAll  the scan's pick of a roster reads every handle placed: *)
 (*                 a content's possibility (OwnRoster) counts a device of *)
 (*                 its roster outside the roster picked as the handle    *)
@@ -160,14 +159,15 @@
 (*                 counts such a device an unknown vote (review round 1   *)
 (*                 F5); the *_cc cfgs check it.                           *)
 (*                                                                         *)
-(*   LevelLeans    (OPEN-BUGS (ej)) an open whose content is held by fewer *)
-(*                 slots read than its quorum, a vote it cannot read       *)
-(*                 making it possible, first writes it at the gen it took  *)
+(*   LevelLeans    (OPEN-BUGS (ej)) an open of a roster of more than one   *)
+(*                 device first writes its content at the gen it took       *)
 (*                 until a quorum holds it, then claims. FALSE: it claims  *)
-(*                 at once, and a claim cut on one device outlives the     *)
-(*                 vote it was made on (roster_cut_nolevel_buggy fails     *)
+(*                 at once, and where a vote it could not read made the    *)
+(*                 content possible, a claim cut on one device outlives    *)
+(*                 the vote it was made on (roster_cut_nolevel_buggy fails *)
 (*                 ScanNotStuck, roster_cut_nolevel_freed_buggy           *)
-(*                 MountIntact).                                           *)
+(*                 MountIntact). (What it does for a content in caches     *)
+(*                 alone: quorum.tla PowerLoss.)                           *)
 (*   MaxHid        slots that do not read at once, each its device's past  *)
 (*                 or future gen, never its newest (as quorum.tla's hid);  *)
 (*                 between sessions one stops reading or reads again.      *)
@@ -319,7 +319,9 @@ MayAck(X, H, g, c) ==
     ELSE Possible(X, H, g, c) >= Q(X)
 PossAt(X, H, g) == { c \in HeldAt(X, H, g) : MayAck(X, H, g, c) }
 \* Votes 208 and 213 (quorum.tla UnseenPossible, Unsure): the second not on
-\* a roster that tolerates none unread.
+\* a roster that tolerates none unread. A device of such a roster can hold
+\* what a larger one had acknowledged since; PlainChecks and Poison refuse
+\* there (roster_two.tla).
 Unseen(X, H, g) ==
     g # 0 /\ Cardinality(Unk(X, H)) + Cardinality(HidAt(X, H, g)) >= Q(X)
 Unsure(X, H, g) ==
@@ -378,10 +380,6 @@ Accepts(X, H) == Pick(X, H) # NONE /\ croster[Pick(X, H)[2]] = X
 
 \* The gen the pick p takes leans on an unknown vote (vote 163).
 Leans(X, H, p) == p[1] > VQG(X, H)
-\* So does its content: the devices read that hold it are short of a
-\* quorum, and one that does not read made it possible.
-Short(X, H, p) ==
-    Cardinality(HoldersOf(X, H, CGen(p[2]), p[2])) < Q(X)
 
 \* The scan over handles H: a device it cannot place names no slot.
 \* SH = ScanH(H). Only a device holding an uberblock names a roster.
@@ -624,11 +622,11 @@ LevelAs(X, a, c) ==
                    swaps, quiet>>
 
 \* An open that takes the pick p of X over H. Read-only where the gen
-\* leans; where the content does, a quorum holds it before the claim
-\* (LevelLeans): claimed at once, a claim cut on one device outlived the
-\* vote its content was mounted on.
+\* leans; else a quorum holds its content before the claim (LevelLeans):
+\* claimed at once, a claim cut on one device outlived the vote its content
+\* was mounted on. A roster of one has no other device to level.
 OpenAs(X, H, p) ==
-    IF LevelLeans /\ ~Leans(X, H, p) /\ Short(X, H, p)
+    IF LevelLeans /\ ~Leans(X, H, p) /\ Cardinality(X) > 1
     THEN LevelAs(X, p[1], p[2])
     ELSE MountAs(X, p[1], p[2], Leans(X, H, p))
 
@@ -674,7 +672,7 @@ DeadOpen(X) ==
                /\ s_dead' = D /\ faulted' = faulted \cup D
                /\ UNCHANGED <<dead, back>>
                /\ IF \/ DeadLevels /\ Leans(X, H, p)
-                     \/ LevelLeans /\ Short(X, H, p)
+                     \/ LevelLeans /\ Cardinality(X) > 1
                   THEN LevelAs(X, p[1], p[2])
                   ELSE MountAs(X, p[1], p[2], FALSE)
 
