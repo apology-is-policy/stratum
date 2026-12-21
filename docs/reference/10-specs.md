@@ -409,7 +409,8 @@ gen it takes, until a quorum holds it, then claims (`LevelLeans`,
 `WriteLevel`, `CheckLevelQuorum`, OPEN-BUGS (ej); a tree taken from below
 under that gen's stamp, `LevTwin`). Without it a claim cut on one device
 outlives the slot its content was mounted on, and a later mount's claim, a
-gen below, frees its tree. Over one roster that takes five devices:
+gen below, frees its tree. Over one roster that was found at five devices
+(over four, a search of 5056053 states, not finished, found none):
 `quorum_cut.tla` starts from two writes cut short, a commit's final and the
 next mount's claim; `quorum_cut.cfg` has found no violation, unfinished in
 990923 states, `quorum_cut_short.cfg` (four devices) holds, and
