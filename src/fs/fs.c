@@ -458,10 +458,10 @@ struct stm_fs {
     uint64_t          check_rb_ds, check_rb_res;
     /* fs_testing.h's knobs; they die with the fs, so a test that fails
      * while one is armed cannot leave it to the next. */
-    stm_status free_fail_next;
-    stm_status name_back_fail_next;
-    stm_status reuse_drop_fail_next;
-    stm_status data_iset_fail_next;
+    _Atomic(stm_status) free_fail_next;
+    _Atomic(stm_status) name_back_fail_next;
+    _Atomic(stm_status) reuse_drop_fail_next;
+    _Atomic(stm_status) data_iset_fail_next;
     atomic_uint data_iset_failures;
     stm_fs_free_cleanup_hook free_cleanup_hook;
     void *free_cleanup_hook_arg;
@@ -479,8 +479,8 @@ struct stm_fs {
     bool listxattr_force_fallback;
     stm_fs_listxattr_fallback_hook listxattr_fallback_hook;
     void *listxattr_fallback_hook_arg;
-    stm_status rename_install_fail_next;
-    stm_status rename_src_drop_fail_next;
+    _Atomic(stm_status) rename_install_fail_next;
+    _Atomic(stm_status) rename_src_drop_fail_next;
     stm_fs_rename_rollback_hook rename_rollback_hook;
     void *rename_rollback_hook_arg;
     stm_fs_rename_walk_hook rename_walk_hook;
@@ -491,18 +491,18 @@ struct stm_fs {
     void *rollback_data_freed_hook_arg;
     stm_fs_rollback_swap_hook rollback_swap_hook;
     void *rollback_swap_hook_arg;
-    stm_status rollback_swap_fail_next;
+    _Atomic(stm_status) rollback_swap_fail_next;
     stm_status rollback_node_free_fail;
     uint32_t   rollback_node_free_fail_n;  /* device-0 frees to fail */
     uint32_t   rollback_node_free_fail_every, rollback_node_free_seen;
-    stm_status rollback_floors_fail_next;
+    _Atomic(stm_status) rollback_floors_fail_next;
     uint64_t   rollback_credit_n, rollback_credit_g;
     bool       rollback_gain_unread_next, rollback_gain_known;
     uint64_t   rollback_gain_n, rollback_gain_g;
     uint64_t   rollback_settled_n, rollback_settled_g;
     bool       rollback_credit_off;
     bool       retire_off;
-    stm_status destroy_commit_fail_next;
+    _Atomic(stm_status) destroy_commit_fail_next;
     void (*destroy_between_walks_hook)(void *arg);
     void *destroy_between_walks_hook_arg;
     void (*destroy_retire_hook)(void *arg);
@@ -522,12 +522,12 @@ struct stm_fs {
     void *name_read_hook_arg;
     stm_fs_buffer_insert_hook buffer_insert_hook;
     void *buffer_insert_hook_arg;
-    stm_status fail_drains;
-    uint32_t fail_drains_skip;   /* drain writes run before it */
-    uint32_t refuse_admits;      /* admissions to refuse, each once */
-    uint32_t refuse_migrate_asks; /* cold migrate gate asks to refuse */
-    stm_status fail_debt;        /* answer of dataset fail_debt_ds's debt reads */
-    uint64_t fail_debt_ds;
+    _Atomic(stm_status) fail_drains;
+    atomic_uint fail_drains_skip;    /* drain writes run before it */
+    atomic_uint refuse_admits;       /* admissions to refuse, each once */
+    atomic_uint refuse_migrate_asks; /* cold migrate gate asks to refuse */
+    _Atomic(stm_status) fail_debt;   /* answer of dataset fail_debt_ds's debt reads */
+    _Atomic(uint64_t) fail_debt_ds;
     void (*promote_step_hook)(uint64_t ino, uint64_t got, void *arg);
     void *promote_step_hook_arg;
     bool inline_in_sealed_for_test;
@@ -971,8 +971,10 @@ static stm_status fs_admit_debt(stm_fs *fs, uint64_t ds,
                                 stm_btree_engine_debt *out)
 {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (fs->fail_debt != STM_OK && fs->fail_debt_ds == ds)
-        return fs->fail_debt;
+    stm_status fail = atomic_load_explicit(&fs->fail_debt, memory_order_acquire);
+    if (fail != STM_OK && atomic_load_explicit(&fs->fail_debt_ds,
+                                               memory_order_relaxed) == ds)
+        return fail;
 #endif
     stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
     stm_btree_engine *eng = NULL;
@@ -1565,6 +1567,27 @@ static void fs_iv_make_extent(struct stm_inode_value *iv)
     memset(&iv->si_data, 0, sizeof iv->si_data);
 }
 
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+/* An armed failure, handed to one taker: ops under fs->global SH reach
+ * the same knob at once. */
+static stm_status fs_take_fail_next(_Atomic(stm_status) *f)
+{
+    return atomic_exchange_explicit(f, STM_OK, memory_order_relaxed);
+}
+
+/* One of the `*n` times a knob has left; false once none is. */
+static bool fs_take_count(atomic_uint *n)
+{
+    unsigned left = atomic_load_explicit(n, memory_order_relaxed);
+    while (left != 0u)
+        if (atomic_compare_exchange_weak_explicit(n, &left, left - 1u,
+                                                  memory_order_relaxed,
+                                                  memory_order_relaxed))
+            return true;
+    return false;
+}
+#endif
+
 /* The inode update that completes a data op. After the op changed
  * extents (extents_changed), a failure leaves them under the old inode, so
  * the fs wedges before the op's span ends and no commit makes that durable.
@@ -1576,8 +1599,7 @@ static stm_status fs_data_iset_locked(stm_fs *fs, stm_inode_index *iidx,
 {
     stm_status s = STM_OK;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    s = fs->data_iset_fail_next;
-    fs->data_iset_fail_next = STM_OK;
+    s = fs_take_fail_next(&fs->data_iset_fail_next);
     if (s != STM_OK)
         atomic_fetch_add_explicit(&fs->data_iset_failures, 1u,
                                   memory_order_release);
@@ -3291,8 +3313,7 @@ static stm_status fs_admit(stm_fs *fs)
 {
     stm_status s;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (fs->refuse_admits != 0u) {
-        fs->refuse_admits--;
+    if (fs_take_count(&fs->refuse_admits)) {
         s = STM_ENOSPC;
     } else
 #endif
@@ -3454,10 +3475,7 @@ static stm_status fs_admit_rollback(stm_fs *fs, uint64_t ds, uint64_t res,
     if (first) {
         fs_mark_growing(fs);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-        if (fs->refuse_admits != 0u) {
-            fs->refuse_admits--;
-            return STM_ENOSPC;
-        }
+        if (fs_take_count(&fs->refuse_admits)) return STM_ENOSPC;
 #endif
     }
     uint64_t fn = 0, fg = 0;
@@ -5076,15 +5094,12 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
     bool unw = false, spent_failed = false;
     fs_ext_claim taken = { .ds = ds, .ino = ino };
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (fs->fail_drains != STM_OK && fs->fail_drains_skip == 0u) {
-        drc = fs->fail_drains;
+    drc = atomic_load_explicit(&fs->fail_drains, memory_order_acquire);
+    if (drc != STM_OK && !fs_take_count(&fs->fail_drains_skip)) {
         unw = (drc == STM_EBADTAG || drc == STM_ECORRUPT);
     } else
 #endif
     {
-#ifdef STRATUM_BUILD_TESTING_HOOKS
-        if (fs->fail_drains != STM_OK) fs->fail_drains_skip--;
-#endif
         /* The write spends what its inserts admitted, and the blocks its
          * ranges hold in the reservation. */
         uint64_t lo = 0, hi = 0;
@@ -6718,17 +6733,17 @@ void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve_nodes,
 
 void stm_fs_fail_next_inode_free_for_test(stm_fs *fs, stm_status fail)
 {
-    fs->free_fail_next = fail;
+    atomic_store_explicit(&fs->free_fail_next, fail, memory_order_relaxed);
 }
 
 void stm_fs_fail_next_name_back_for_test(stm_fs *fs, stm_status fail)
 {
-    fs->name_back_fail_next = fail;
+    atomic_store_explicit(&fs->name_back_fail_next, fail, memory_order_relaxed);
 }
 
 void stm_fs_fail_next_data_iset_for_test(stm_fs *fs, stm_status fail)
 {
-    fs->data_iset_fail_next = fail;
+    atomic_store_explicit(&fs->data_iset_fail_next, fail, memory_order_relaxed);
 }
 
 unsigned stm_fs_data_iset_failures_for_test(stm_fs *fs)
@@ -6739,7 +6754,7 @@ unsigned stm_fs_data_iset_failures_for_test(stm_fs *fs)
 
 void stm_fs_fail_next_reused_ino_drop_for_test(stm_fs *fs, stm_status fail)
 {
-    fs->reuse_drop_fail_next = fail;
+    atomic_store_explicit(&fs->reuse_drop_fail_next, fail, memory_order_relaxed);
 }
 
 void stm_fs_set_step_gap_hook_for_test(stm_fs *fs, stm_fs_step_gap_hook fn,
@@ -6788,12 +6803,12 @@ void stm_fs_set_handle_read_hook_for_test(stm_fs *fs,
 
 void stm_fs_fail_next_rename_install_for_test(stm_fs *fs, stm_status fail)
 {
-    fs->rename_install_fail_next = fail;
+    atomic_store_explicit(&fs->rename_install_fail_next, fail, memory_order_relaxed);
 }
 
 void stm_fs_fail_next_rename_src_drop_for_test(stm_fs *fs, stm_status fail)
 {
-    fs->rename_src_drop_fail_next = fail;
+    atomic_store_explicit(&fs->rename_src_drop_fail_next, fail, memory_order_relaxed);
 }
 
 void stm_fs_set_mount_open_hook_for_test(stm_fs_mount_open_hook fn, void *arg)
@@ -6844,7 +6859,7 @@ void stm_fs_set_rollback_swap_hook_for_test(stm_fs *fs,
 
 void stm_fs_fail_next_rollback_swap_for_test(stm_fs *fs, stm_status fail)
 {
-    fs->rollback_swap_fail_next = fail;
+    atomic_store_explicit(&fs->rollback_swap_fail_next, fail, memory_order_relaxed);
 }
 
 void stm_fs_fail_rollback_node_frees_for_test(stm_fs *fs, stm_status fail,
@@ -6858,7 +6873,7 @@ void stm_fs_fail_rollback_node_frees_for_test(stm_fs *fs, stm_status fail,
 
 void stm_fs_fail_next_rollback_floors_for_test(stm_fs *fs, stm_status fail)
 {
-    fs->rollback_floors_fail_next = fail;
+    atomic_store_explicit(&fs->rollback_floors_fail_next, fail, memory_order_relaxed);
 }
 
 void stm_fs_leave_next_rollback_gain_unread_for_test(stm_fs *fs)
@@ -6903,7 +6918,7 @@ void stm_fs_rollback_credit_for_test(stm_fs *fs, uint64_t *out_nodes,
 
 void stm_fs_fail_next_destroy_commit_for_test(stm_fs *fs, stm_status fail)
 {
-    fs->destroy_commit_fail_next = fail;
+    atomic_store_explicit(&fs->destroy_commit_fail_next, fail, memory_order_relaxed);
 }
 
 void stm_fs_set_destroy_between_walks_hook_for_test(stm_fs *fs,
@@ -6985,32 +7000,31 @@ void stm_fs_set_promote_step_hook_for_test(stm_fs *fs,
 
 void stm_fs_fail_drains_for_test(stm_fs *fs, stm_status fail)
 {
-    fs->fail_drains = fail;
-    fs->fail_drains_skip = 0u;
+    stm_fs_fail_drains_after_for_test(fs, fail, 0u);
 }
 
 void stm_fs_refuse_admissions_for_test(stm_fs *fs, uint32_t n)
 {
-    fs->refuse_admits = n;
+    atomic_store_explicit(&fs->refuse_admits, n, memory_order_relaxed);
 }
 
 void stm_fs_refuse_migrate_asks_for_test(stm_fs *fs, uint32_t n)
 {
-    fs->refuse_migrate_asks = n;
+    atomic_store_explicit(&fs->refuse_migrate_asks, n, memory_order_relaxed);
 }
 
 void stm_fs_fail_debt_reads_for_test(stm_fs *fs, uint64_t ds,
                                      stm_status fail)
 {
-    fs->fail_debt_ds = ds;
-    fs->fail_debt = fail;
+    atomic_store_explicit(&fs->fail_debt_ds, ds, memory_order_relaxed);
+    atomic_store_explicit(&fs->fail_debt, fail, memory_order_release);
 }
 
 void stm_fs_fail_drains_after_for_test(stm_fs *fs, stm_status fail,
                                        uint32_t skip)
 {
-    fs->fail_drains = fail;
-    fs->fail_drains_skip = skip;
+    atomic_store_explicit(&fs->fail_drains_skip, skip, memory_order_relaxed);
+    atomic_store_explicit(&fs->fail_drains, fail, memory_order_release);
 }
 
 bool stm_fs_event_sink_for_test(stm_fs *fs)
@@ -7044,9 +7058,7 @@ void stm_fs_set_fresh_pin_hook_for_test(stm_fs *fs, stm_fs_fresh_pin_hook fn,
 static stm_status fs_free_injected_failure(stm_fs *fs)
 {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    stm_status s = fs->free_fail_next;
-    fs->free_fail_next = STM_OK;
-    return s;
+    return fs_take_fail_next(&fs->free_fail_next);
 #else
     (void)fs;
     return STM_OK;
@@ -7058,9 +7070,7 @@ static stm_status fs_free_injected_failure(stm_fs *fs)
 static stm_status fs_name_back_injected_failure(stm_fs *fs)
 {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    stm_status s = fs->name_back_fail_next;
-    fs->name_back_fail_next = STM_OK;
-    return s;
+    return fs_take_fail_next(&fs->name_back_fail_next);
 #else
     (void)fs;
     return STM_OK;
@@ -7071,9 +7081,7 @@ static stm_status fs_name_back_injected_failure(stm_fs *fs)
 static stm_status fs_reuse_drop_injected_failure(stm_fs *fs)
 {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    stm_status s = fs->reuse_drop_fail_next;
-    fs->reuse_drop_fail_next = STM_OK;
-    return s;
+    return fs_take_fail_next(&fs->reuse_drop_fail_next);
 #else
     (void)fs;
     return STM_OK;
@@ -7085,9 +7093,7 @@ static stm_status fs_reuse_drop_injected_failure(stm_fs *fs)
 static stm_status fs_rename_install_injected_failure(stm_fs *fs)
 {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    stm_status s = fs->rename_install_fail_next;
-    fs->rename_install_fail_next = STM_OK;
-    return s;
+    return fs_take_fail_next(&fs->rename_install_fail_next);
 #else
     (void)fs;
     return STM_OK;
@@ -7097,9 +7103,7 @@ static stm_status fs_rename_install_injected_failure(stm_fs *fs)
 static stm_status fs_rename_src_drop_injected_failure(stm_fs *fs)
 {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    stm_status s = fs->rename_src_drop_fail_next;
-    fs->rename_src_drop_fail_next = STM_OK;
-    return s;
+    return fs_take_fail_next(&fs->rename_src_drop_fail_next);
 #else
     (void)fs;
     return STM_OK;
@@ -12525,8 +12529,7 @@ static stm_status fs_migrate_gate(void *arg, const stm_extent_record *recs,
                        .pieces = chunks, .dels = n, .drops = n };
     stm_status s = fs_claim_ext(fs, x);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (s == STM_OK && fs->refuse_migrate_asks != 0u) {
-        fs->refuse_migrate_asks--;
+    if (s == STM_OK && fs_take_count(&fs->refuse_migrate_asks)) {
         s = STM_ENOSPC;
     } else
 #endif
@@ -16198,8 +16201,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * tree is still here, so no reuse or content bump after the rollback
      * issues one again. */
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    s = fs->rollback_floors_fail_next;
-    fs->rollback_floors_fail_next = STM_OK;
+    s = fs_take_fail_next(&fs->rollback_floors_fail_next);
     if (s == STM_OK)
 #endif
     s = stm_inode_dsstate_raise_floors(stm_sync_inode_index(fs->sync),
@@ -16228,8 +16230,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (fs->rollback_swap_hook)
         fs->rollback_swap_hook(fs->rollback_swap_hook_arg);
-    s = fs->rollback_swap_fail_next;
-    fs->rollback_swap_fail_next = STM_OK;
+    s = fs_take_fail_next(&fs->rollback_swap_fail_next);
 #endif
     if (s == STM_OK)
         s = stm_dataset_index_set_engine_root(didx, dataset_id,
@@ -16739,10 +16740,7 @@ stm_status stm_fs_destroy_dataset(stm_fs *fs, uint64_t dataset_id,
         s = stm_dataset_destroy(didx, dataset_id);
     }
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (s == STM_OK && fs->destroy_commit_fail_next != STM_OK) {
-        s = fs->destroy_commit_fail_next;
-        fs->destroy_commit_fail_next = STM_OK;
-    }
+    if (s == STM_OK) s = fs_take_fail_next(&fs->destroy_commit_fail_next);
 #endif
     if (s == STM_OK) s = fs_sync_commit(fs);
     if (s != STM_OK) {

@@ -1466,7 +1466,9 @@ node via `stm_ebr_retire(node, eng_node_free_recursive)`.
   LF-BE-prepend:** the reader-vs-in-place-writer torn read for the
   wait-free `*_concurrent` EBR readers (which intentionally do NOT
   take serial_mu) — the writer-side chain prepend (CAS on
-  `chain_head`, no base mutation) closes that.
+  `chain_head`, no base mutation) closes that. The serial `insert` and
+  `delete` change nodes in place to this day; no production path calls
+  them, and a test that does keeps `*_concurrent` readers off the engine.
 - **Concurrent `commit_abort` / failed flush** invalidates the
   in-memory tree without EBR-retire; a reader pinned during the
   abort would UAF. LF-2 contract: `invalidate_memtree` runs only
@@ -1487,9 +1489,10 @@ node via `stm_ebr_retire(node, eng_node_free_recursive)`.
 - `_invalidate_clears_then_serial_rewarms` — failed flush →
   serial-path recovery → concurrent lookup succeeds.
 - `_concurrent_reader_vs_commit` — 4-thread × 2000-iter readers
-  concurrent with 100-iter writer doing gen-bump commits on a
-  pre-warmed 300-key tree; no STM_ECORRUPT, no STM_EBUSY,
-  every-lookup-finds-its-key.
+  concurrent with a 100-iter writer doing `insert_concurrent` and a
+  gen-bump commit each on a pre-warmed 300-key tree; no STM_ECORRUPT,
+  no STM_EBUSY, every-lookup-finds-its-key, and every key written is
+  there after.
 
 ## Spec cross-reference
 

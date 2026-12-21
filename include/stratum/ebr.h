@@ -20,8 +20,9 @@
  *     ...
  *     stm_ebr_thread_free(me);                   // at thread shutdown
  *
- * Thread registrations are cheap (one alloc, one atomic list prepend) and
- * should happen once per real thread. Entering the epoch is a single
+ * A registration takes over the record of a thread that has gone, else
+ * allocates one, and should happen once per real thread. Entering the
+ * epoch is a single
  * atomic store; exiting likewise. Both are wait-free.
  *
  * Retire is lock-free (CAS prepend to a Treiber stack). Try-advance is
@@ -59,7 +60,9 @@ stm_ebr_thread *stm_ebr_register(void);
 
 /*
  * Release a thread registration. The thread must not be inside an
- * enter/exit pair when this is called.
+ * enter/exit pair when this is called. The handle may be another thread's
+ * as soon as this returns: a use of it after, a second free included, is
+ * a use of that thread's.
  */
 void stm_ebr_thread_free(stm_ebr_thread *t);
 
@@ -180,7 +183,8 @@ bool stm_ebr_epoch_reclaimable(uint64_t retire_epoch);
 /* Approximate — reads atomics without locking. */
 uint64_t stm_ebr_pending_retires(void);
 
-/* Number of threads currently registered (alive or inactive). */
+/* Thread records allocated: about the most threads ever registered at
+ * once, since each register takes over a record left behind. */
 uint32_t stm_ebr_thread_count(void);
 
 /* ------------------------------------------------------------------------- */

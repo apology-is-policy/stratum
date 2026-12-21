@@ -21,7 +21,7 @@ modeled in `specs/concurrency.tla`.
 ```c
 // Global lifecycle
 stm_status stm_ebr_init(void);        // idempotent; safe under concurrent callers
-void       stm_ebr_shutdown(void);    // panics if threads still registered
+void       stm_ebr_shutdown(void);    // process teardown: frees every record, owned or not
 
 // Per-thread
 stm_ebr_thread *stm_ebr_register(void);        // one per real thread
@@ -83,9 +83,8 @@ unfreed; retire initializing first rules that out
 `try_advance` does a non-blocking scan:
 
 1. Read all threads' local epochs.
-2. If every in-epoch thread is at `current` or `current - 1`, it's
-   safe to advance to `current + 1` (two-epochs-ago retires
-   guaranteed observed).
+2. If every in-epoch thread is at `current`, it's safe to advance to
+   `current + 1`: no pin is older than the epoch left behind.
 3. CAS the global epoch to bump.
 4. Drain the `(current - 2) mod 3` retire ring — every retire there
    is safe to destruct.
@@ -105,8 +104,15 @@ Invariants:
 ### Structures
 
 - `struct stm_ebr_thread` — per-thread record: local-epoch atomic,
-  next-pointer for the registered-threads singly-linked list. CAS-
-  prepended at `register`; unlinked at `thread_free`.
+  the count of its pins, next-pointer for the singly-linked list of
+  records. `thread_free` marks it VACANT and leaves it listed (an
+  unlink would race a `try_advance` walking past it); `register` takes
+  over a vacant one by CAS, and allocates and CAS-prepends only when it
+  finds none. So the list `try_advance` walks is about as long as the
+  most threads there were at once (a register whose walk has passed a
+  record just before its owner leaves it adds one), however many
+  connections a daemon has served. The pin count goes on over a record's owners, so a handle and
+  a `stm_ebr_pin_gen` never name two pins.
 - `struct ebr_retire_ring[3]` — one per epoch. CAS-prepended head
   of retire records.
 - Global atomic `current_epoch_u64`.
@@ -130,9 +136,12 @@ or threads are involved.
 
 ## Tests
 
-`tests/test_ebr.c` (~15 tests):
+`tests/test_ebr.c` (12 tests):
 
 - Single-thread register + enter + exit + thread_free roundtrip.
+- A record a thread left: taken over by the next register, by one of
+  several at once, its pin count going on, holding no epoch back while
+  nobody owns it.
 - Multiple threads (pthread stress, short loops).
 - Retire + advance + dtor invocation.
 - Advance blocked by a lagging reader; proceeds after its exit.
@@ -160,7 +169,7 @@ primary consumer).
 - [x] Retire (CAS Treiber-stack prepend).
 - [x] Try-advance (non-blocking scan + ring drain).
 - [x] Observability accessors.
-- [x] Init / shutdown with panic-if-threads-still-registered.
+- [x] Init / shutdown.
 
 Phase 2 feature-complete. No planned changes.
 

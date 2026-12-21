@@ -9,9 +9,10 @@
  *   global.retired[3]           three Treiber stacks, keyed by (epoch % 3)
  *
  *   thread_state.local_epoch    atomic uint64; INACTIVE (0) when not in an op,
- *                               or the global_epoch value they entered at.
- *   thread_state.alive          atomic bool; false after stm_ebr_thread_free.
- *   thread_state.next           singly-linked next pointer.
+ *                               the global_epoch value they entered at, or
+ *                               VACANT while no thread owns the record.
+ *   thread_state.next           singly-linked next pointer; a record stays
+ *                               listed, and the next thread takes it over.
  *
  *   retired_object.ptr          pointer to reclaim.
  *   retired_object.destructor   called once when reclamation fires.
@@ -42,7 +43,7 @@
 #include <string.h>
 
 #define INACTIVE          0u
-#define DEAD_SENTINEL     (~(uint64_t)0)
+#define VACANT            (~(uint64_t)0)       /* above every epoch */
 
 /* Bounded rounds for stm_ebr_drain. Each round's try_advance moves the epoch
  * +1 when quiescent and reclaims two epochs back, so a handful clears anything
@@ -58,15 +59,15 @@
 
 struct stm_ebr_thread {
     _Atomic uint64_t  local_epoch;
-    uint64_t          pin_gen;     /* the owner's alone: no other thread reads it */
+    /* The owner's alone: no other thread reads it. It counts on from one
+     * owner to the next, so a handle and a number never name two pins. */
+    uint64_t          pin_gen;
     struct stm_ebr_thread *next;
-    _Atomic bool      alive;       /* last, so no alignment gap precedes the pad */
     /* Pad to the full stride. */
     char _pad[STM_CACHELINE_PAD
               - sizeof(_Atomic uint64_t)
               - sizeof(uint64_t)
-              - sizeof(struct stm_ebr_thread *)
-              - sizeof(_Atomic bool)];
+              - sizeof(struct stm_ebr_thread *)];
 };
 _Static_assert(sizeof(struct stm_ebr_thread) == STM_CACHELINE_PAD,
                "an EBR thread record fills its whole stride");
@@ -121,6 +122,16 @@ stm_ebr_thread *stm_ebr_register(void)
         if (s != STM_OK) return NULL;
     }
 
+    /* A record a thread has left, if there is one: a daemon starts a thread
+     * per connection, and each would otherwise leave its record on the list
+     * every advance walks. */
+    for (stm_ebr_thread *t = atomic_load(&g.threads); t; t = t->next) {
+        uint64_t left = VACANT;
+        if (atomic_load(&t->local_epoch) == VACANT &&
+            atomic_compare_exchange_strong(&t->local_epoch, &left, INACTIVE))
+            return t;
+    }
+
     /* C11 aligned_alloc requires size to be a multiple of alignment; macOS
      * libc enforces this strictly. Use posix_memalign which has no such
      * constraint. */
@@ -130,7 +141,6 @@ stm_ebr_thread *stm_ebr_register(void)
     stm_ebr_thread *t = raw;
     memset(t, 0, sizeof *t);
     atomic_init(&t->local_epoch, INACTIVE);
-    atomic_init(&t->alive, true);
 
     /* CAS prepend onto g.threads. */
     stm_ebr_thread *old_head = atomic_load(&g.threads);
@@ -145,13 +155,10 @@ stm_ebr_thread *stm_ebr_register(void)
 void stm_ebr_thread_free(stm_ebr_thread *t)
 {
     if (!t) return;
-    /* Must not be in an epoch when freeing. Assertion via DEAD sentinel:
-     * after this, enter/exit on this handle are undefined. */
-    atomic_store(&t->alive, false);
-    atomic_store(&t->local_epoch, DEAD_SENTINEL);
-    /* Memory is leaked until shutdown. Acceptable: thread counts are
-     * bounded in our use case. Aggressive unlink would race with a
-     * concurrent try_advance walking the list. */
+    /* The record stays listed (an unlink would race a try_advance walking
+     * past it) for the next register: once this store is made it may be
+     * another thread's, so nothing of it is touched after. */
+    atomic_store(&t->local_epoch, VACANT);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -270,8 +277,8 @@ stm_status stm_ebr_retire(void *ptr, stm_ebr_destructor destructor)
 }
 
 /*
- * Examine all thread entries; if every alive thread's local_epoch is
- * either INACTIVE or ≥ global_epoch, it's safe to advance.
+ * Examine all thread records; if every local_epoch is INACTIVE, VACANT or
+ * ≥ global_epoch, it's safe to advance.
  *
  * Uses a single walk (no double-sampling). A thread entering during the
  * walk may publish local_epoch == current_epoch after we've read their
@@ -281,10 +288,8 @@ stm_status stm_ebr_retire(void *ptr, stm_ebr_destructor destructor)
 static bool can_advance(uint64_t current)
 {
     for (stm_ebr_thread *t = atomic_load(&g.threads); t; t = t->next) {
-        if (!atomic_load(&t->alive)) continue;
         uint64_t le = atomic_load(&t->local_epoch);
-        if (le == INACTIVE || le == DEAD_SENTINEL) continue;
-        if (le < current) return false;
+        if (le != INACTIVE && le < current) return false;
     }
     return true;
 }
@@ -445,7 +450,7 @@ void stm_ebr_shutdown(void)
         (void)drain_list_all(head);
     }
 
-    /* Free EVERY thread entry, alive or dead -- shutdown is
+    /* Free EVERY thread entry, owned or vacant -- shutdown is
      * process-teardown-only (see ebr.h); there is no liveness check,
      * and a surviving thread's TLS-cached handle dangles after this
      * (R175 F6 / round-2 F1). */

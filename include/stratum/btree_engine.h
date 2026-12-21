@@ -29,28 +29,17 @@
  * is refused with STM_ERANGE.
  *
  * Concurrency:
- *   - The serial APIs (lookup / insert / delete / scan / commit) are
- *     NOT thread-safe — one engine handle is used by one thread at a
- *     time on these paths.
- *   - The `_concurrent` API (Phase 9.8-LF-1 + LF-2) IS safe to call
- *     from multiple readers concurrently, AND safely descends the
- *     in-memory tree CONCURRENT with a single writer's three-phase
- *     commit (`commit_flush` → `commit_finalize`). At LF-2 the
- *     publish at `commit_finalize` is an atomic-store-release of
- *     `mvcc_root`; readers atomic-acquire-load it. Cache-warming
- *     caveat (load_child not yet thread-safe at LF-2) still applies:
- *     the working set must be resident in RAM before the concurrent
- *     phase opens, OR the caller serialises descents via fs->global
- *     SH against writer EX. LF-BE-prepend lifts the load_child
- *     constraint.
- *   - Concurrent WRITES (insert / delete) and concurrent commit_abort
- *     remain unsafe at LF-2 — base-node mutation is still in place,
- *     and invalidate_memtree free's the tree. Production callers
- *     serialise via fs->global EX; LF-BE-prepend lands chain-prepend
- *     writes that close this gap.
- *   - Full read-side concurrency lands at 9.8-LF-3 — fs.c's pure-read
- *     ops drop `fs->global` SH and pin EBR instead, against the
- *     `mvcc_root` atomic.
+ *   - The serial APIs (lookup / insert / delete / scan) take the engine's
+ *     serial_mu, so they exclude one another. insert and delete change
+ *     nodes in place: the caller keeps every _concurrent call off the
+ *     engine while one runs, readers included, or a reader meets a leaf
+ *     whose entries are moving. No production path calls them.
+ *   - The _concurrent API runs from any number of threads, each inside its
+ *     EBR pin, beside one another and beside one commit: a write prepends
+ *     a message, a commit builds its nodes apart and publishes them by a
+ *     release store of `mvcc_root`, and what it supersedes is retired.
+ *     (An engine that has seen no _concurrent write commits in place.)
+ *     The preconditions are stated at stm_btree_engine_lookup_concurrent.
  */
 #ifndef STRATUM_V2_BTREE_ENGINE_H
 #define STRATUM_V2_BTREE_ENGINE_H

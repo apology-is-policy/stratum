@@ -8,11 +8,13 @@
  *     proceeds.
  *   - Multi-threaded stress: mixed writers retiring + readers entering +
  *     a periodic advancer. Exercises the TSan check.
+ *   - A record a thread leaves is the next register's, and no other's.
  */
 #include "tharness.h"
 #include <stratum/ebr.h>
 
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -357,6 +359,95 @@ STM_TEST(ebr_concurrent_stress) {
 
     /* Every retire must eventually be freed. */
     STM_ASSERT_EQ(retires, frees);
+}
+
+/* stratumd starts a thread per connection: the records kept are as many as
+ * the threads at once, not as many as there ever were. A record taken over
+ * holds no pin, counts its pins on from its last owner's, and pins as a
+ * new one does. */
+STM_TEST(ebr_a_record_left_is_taken_over) {
+    reset_and_init();
+    stm_ebr_thread *stays = stm_ebr_register();
+    stm_ebr_thread *goes  = stm_ebr_register();
+    STM_ASSERT(stays && goes && stays != goes);
+    STM_ASSERT_EQ(stm_ebr_thread_count(), 2u);
+    uint64_t last = 0;
+    for (int i = 0; i < 1000; i++) {
+        stm_ebr_enter(goes);
+        uint64_t now = stm_ebr_pin_gen(goes);
+        STM_ASSERT(now > last);
+        last = now;
+        stm_ebr_exit(goes);
+        stm_ebr_thread_free(goes);
+        stm_ebr_thread *next = stm_ebr_register();
+        STM_ASSERT(next == goes);
+        STM_ASSERT_EQ(stm_ebr_pin_gen(next), 0u);
+    }
+    STM_ASSERT_EQ(stm_ebr_thread_count(), 2u);
+
+    stm_ebr_enter(goes);
+    int *obj = malloc(sizeof *obj);
+    STM_ASSERT(obj != NULL);
+    STM_ASSERT_OK(stm_ebr_retire(obj, count_destroy));
+    advance_until_reclaimed(8);
+    STM_ASSERT_EQ(atomic_load(&g_freed), 0);
+    stm_ebr_exit(goes);
+    stm_ebr_thread_free(goes);
+    /* A record nobody owns holds nothing back. */
+    advance_until_reclaimed(8);
+    STM_ASSERT_EQ(atomic_load(&g_freed), 1);
+    stm_ebr_thread_free(stays);
+}
+
+/* Threads that register at the same moment over records left behind each
+ * get one of their own. */
+enum { TAKERS = 8, TAKE_ROUNDS = 400 };
+
+typedef struct {
+    int               id;
+    atomic_int       *met;
+    stm_ebr_thread **got;
+    atomic_int       *shared;
+} taker_arg;
+
+static void taker_meet(atomic_int *met)
+{
+    int round = atomic_fetch_add(met, 1) / TAKERS;
+    while (atomic_load(met) / TAKERS == round) sched_yield();
+}
+
+static void *taker_worker(void *arg_)
+{
+    taker_arg *a = arg_;
+    for (int r = 0; r < TAKE_ROUNDS; r++) {
+        taker_meet(a->met);
+        a->got[a->id] = stm_ebr_register();
+        taker_meet(a->met);
+        for (int i = 0; i < TAKERS; i++)
+            if (!a->got[a->id] ||
+                (i != a->id && a->got[i] == a->got[a->id]))
+                atomic_fetch_add(a->shared, 1);
+        taker_meet(a->met);
+        stm_ebr_thread_free(a->got[a->id]);
+    }
+    return NULL;
+}
+
+STM_TEST(ebr_a_record_left_goes_to_one_thread) {
+    reset_and_init();
+    atomic_int met = 0, shared = 0;
+    stm_ebr_thread *got[TAKERS] = { 0 };
+    taker_arg args[TAKERS];
+    pthread_t th[TAKERS];
+    for (int i = 0; i < TAKERS; i++) {
+        args[i] = (taker_arg){ .id = i, .met = &met, .got = got,
+                               .shared = &shared };
+        STM_ASSERT_EQ(pthread_create(&th[i], NULL, taker_worker, &args[i]), 0);
+    }
+    for (int i = 0; i < TAKERS; i++) pthread_join(th[i], NULL);
+    STM_ASSERT_EQ(atomic_load(&shared), 0);
+    /* No round starts before the last one's records are all left. */
+    STM_ASSERT_EQ(stm_ebr_thread_count(), (uint32_t)TAKERS);
 }
 
 STM_TEST_MAIN("ebr")
