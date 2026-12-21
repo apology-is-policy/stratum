@@ -10838,13 +10838,12 @@ static void cut_add(const char *tag, stm_bdev *b[5])
     cut_add_ex(tag, b, 0xBu);
 }
 
-/* The same add, the old roster's claim on no device, and then a dead open of the
- * five without devices 2 and 3, which may have taken the final: it crashes with
- * its claim, gen 4, on device 4 alone. (Beside the old roster's claim no open
- * takes that final: sync_final_was_cut.) */
-static void cut_add_dead_open(const char *tag, stm_bdev *b[5])
+/* The same add, the old roster's claim on device 2 alone or (!claimed) on none,
+ * and then a dead open of the five without devices 2 and 3, which may have taken
+ * the final: it crashes with its claim, gen 4, on device 4 alone. */
+static void cut_add_dead_open(const char *tag, stm_bdev *b[5], bool claimed)
 {
-    cut_add_ex(tag, b, 0xFu);
+    cut_add_ex(tag, b, claimed ? 0xBu : 0xFu);
     stm_pool_open_opts o;
     optsn(&o, b, 5);
     o.devices[2].bdev  = o.devices[3].bdev  = NULL;
@@ -10858,10 +10857,12 @@ static void cut_add_dead_open(const char *tag, stm_bdev *b[5])
  * once, the claim on device 4 alone was two gens past the old roster's pick (2),
  * and the new roster's stepped down onto the reservation, which carries the old
  * one: every open refused STM_EIO, for good. The final written to a quorum first,
- * the five answer. */
-STM_TEST(sync_multi_a_cut_add_and_a_cut_dead_open_leave_a_pool_that_opens) {
+ * the five answer; it stands though the old roster's claim is beside it, back on
+ * device 2 (OPEN-BUGS (ex)). Passed over there, the old four answered, and their
+ * claim and the five's were two trees at gen 4. */
+STM_TEST(sync_multi_a_cut_add_and_two_cut_claims_leave_a_pool_that_opens) {
     stm_bdev *b[5] = {0};
-    cut_add_dead_open("forkstall", b);
+    cut_add_dead_open("forkstall", b, true);
     stm_pool_open_opts po;
     uint64_t auth = 0;
     stm_status st = stm_sync_scan_roster(b, 5, NULL, &po, &auth);
@@ -11318,7 +11319,7 @@ STM_TEST(sync_multi_a_scan_never_answers_a_tree_a_later_claim_freed) {
  * LevelLeans), the final outlasts their absence: the old four refuse. */
 STM_TEST(sync_multi_devices_that_come_back_never_bring_back_a_freed_tree) {
     stm_bdev *b[5] = {0};
-    cut_add_dead_open("forkback", b);
+    cut_add_dead_open("forkback", b, false);
     stm_pool_open_opts old;
     optsn(&old, b, 4);
     stm_status three = cut_open(&old, b, 4, 0, 0u);
