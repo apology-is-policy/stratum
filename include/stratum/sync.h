@@ -1837,8 +1837,8 @@ typedef struct stm_scrub stm_scrub;
  *
  * Lock posture: each underlying call takes its own locks
  * sequentially; no nested holding. `stm_scrub_step` takes
- * `sc->lock + pool->rdlock`; `stm_scrub_status_get` takes
- * `sc->lock` briefly; `stm_sync_cas_gc_sweep` takes
+ * `sc->lock + pool->rdlock`; `stm_scrub_status_get` takes only
+ * its copy's leaf lock; `stm_sync_cas_gc_sweep` takes
  * `pool.rdlock + sync.lock`. All released between calls — no
  * lock-graph cycle.
  *

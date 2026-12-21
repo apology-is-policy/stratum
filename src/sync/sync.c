@@ -14768,7 +14768,7 @@ stm_status stm_sync_scrub_install_production_cb(stm_sync *sync, stm_scrub *sc)
  *
  * No nested locks: each underlying call takes its locks then
  * releases. stm_scrub_step takes sc->lock + pool->rdlock for the
- * step duration; stm_scrub_status_get takes sc->lock briefly; the
+ * step duration; stm_scrub_status_get only its copy's leaf lock; the
  * sweep takes pool.rdlock + sync.lock. All released between calls.
  *
  * Best-effort sweep error reporting: a sweep failure (e.g.,

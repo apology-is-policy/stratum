@@ -420,7 +420,7 @@ SPEC-TO-CODE:
 
 ## Tests
 
-`tests/test_scrub.c` (53 tests), among them:
+`tests/test_scrub.c`, among them:
 
 - Lifecycle: `scrub_create_initial_state_is_idle`,
   `scrub_create_rejects_null_args`, `scrub_status_get_rejects_null_args`.

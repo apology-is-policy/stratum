@@ -1765,8 +1765,8 @@ static stm_status materialize_admin_peer(stm_ctl_conn *cn, ctl_session *s)
  * — ~3.7× headroom (R103 P3-4: tightened from earlier "~400 bytes"
  * estimate to the actual computed ceiling).
  *
- * stm_scrub_status_get takes sc's internal mutex; safe to call
- * without external coordination. The status snapshot reflects the
+ * stm_scrub_status_get reads a copy the scrub leaves at every release of
+ * its lock, so it waits for no step's read. The status snapshot reflects the
  * scrub at the moment of the call; subsequent steps mutate it. */
 static stm_status materialize_pool_scrub(stm_ctl *c, ctl_session *s)
 {
@@ -1881,11 +1881,9 @@ static stm_status materialize_debug_alloc(stm_ctl *c, ctl_session *s)
  * each take their own internal lock SERIALLY (one at a time, none
  * nested). Pool roster snapshot via stm_pool_lock_shared (released
  * before the format pass), fs stats via stm_fs_stats_get +
- * stm_fs_dataset_count (each takes fs's internal lock briefly),
- * scrub status via stm_scrub_status_get (takes scrub's internal
- * mutex). The fs / scrub internal locks are not part of the public
- * surface; the names below are descriptive only. Output is computed
- * from the captured snapshots after every subsystem lock is
+ * stm_fs_dataset_count, scrub status via stm_scrub_status_get (copies
+ * and atomics: they wait for no commit and no scrub step). Output is
+ * computed from the captured snapshots after every subsystem lock is
  * released, so format-time errors don't pin contended state.
  *
  * Trust boundaries:
@@ -2453,10 +2451,9 @@ static stm_status getattr_at(stm_ctl *c, uint64_t qid_path,
     if (k == KIND_DEBUG_ALLOC_DIR && !c->fs) return STM_ENOENT;
     if (k == KIND_DEBUG_ALLOC) {
         if (!c->fs) return STM_ENOENT;
-        /* R102 P3-1: use the cheap is-attached predicate, NOT the
-         * full stats_get tree-scan, since getattr_at runs once per
-         * emit_entry in the readdir loop (64× per readdir). The
-         * range-check is inside stm_fs_alloc_attached (STM_EINVAL on
+        /* R102 P3-1: the is-attached predicate, one atomic read, since
+         * getattr_at runs once per emit_entry in the readdir loop (64×
+         * per readdir). The range-check is inside stm_fs_alloc_attached (STM_EINVAL on
          * device_id ≥ STM_POOL_DEVICES_MAX); we treat that as
          * ENOENT at the synfs boundary so wire ops see "no such
          * file" not "invalid argument" for an out-of-range id. */
@@ -3298,9 +3295,8 @@ static stm_status vops_lopen(void *ctx, uint32_t fid, uint64_t qid_path,
         if (!c->fs) return STM_ENOENT;
         uint32_t did = qid_device_id(qid_path);
         if (did >= STM_POOL_DEVICES_MAX) return STM_ENOENT;
-        /* R102 P3-1: cheap is-attached predicate; the materialize
-         * call below runs the full stats_get tree-scan on the OK
-         * path. Avoids two scans on every Tlopen.
+        /* R102 P3-1: the is-attached predicate; the materialize call
+         * below reads the stats.
          *
          * Re-probe at Tlopen — between Twalk and Tlopen the device
          * could have been removed (forward-noted: today the sync

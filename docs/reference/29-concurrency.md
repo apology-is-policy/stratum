@@ -225,8 +225,10 @@ stops answering, holds up the commit and not the report of it. The sync
 copies its info under `info_lock` where it changes (create, open, a
 commit's publish), the allocator its counters under `pub_lock` at every
 release of `alloc->lock`; the attach table's slots, the dataset count and
-the snapshot lists' flag are atomics. During a commit they answer as of
-before it. A scrub's status is copied out the same way, since a step holds
+the snapshot lists' flag are atomics. A commit's changes show as each
+module releases them: the space figures move when the allocator's own part
+returns, its sweep done, and the sync's gen and roots at the publish, once
+the uberblocks are written. A scrub's status is copied out the same way, since a step holds
 the scrub's lock across its reads (`scrub_status_waits_for_no_read_of_a_step`).
 `fs_stats_wait_for_no_io_of_a_commit` (`test_fs_windows.c`)
 stops a commit before each of its reads and writes until a second thread

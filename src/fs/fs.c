@@ -13233,9 +13233,12 @@ stm_status stm_fs_promote_sealed_cold(stm_fs *fs, uint64_t dataset_id,
     for (size_t k = 0; k < n_cands && due < max_bytes; k++)
         due += cands[(start + k) % n_cands].bytes;
     if (due > max_bytes) due = max_bytes;
+    /* The stats give the total; the room is asked of the allocator, which
+     * waits a commit out: the stats would answer without what its sweep
+     * frees, and the pass would refuse until another login. */
     stm_fs_stats fst;
     rc = stm_fs_stats_get(fs, &fst);
-    if (rc == STM_OK && fst.data_avail_blocks <=
+    if (rc == STM_OK && stm_alloc_avail_blocks(fs->alloc) <=
             fst.data_total_blocks / 16u + (due / 4096u + 1u) * 2u)
         rc = STM_ENOSPC;
     if (rc != STM_OK) {

@@ -359,8 +359,9 @@ copies the counters, if any changed, to a second place under a leaf mutex
 that no I/O runs under, and `stm_alloc_stats_get` reads them there, all of
 one moment. During a commit it answers with the state before that commit's
 sweep. `stm_alloc_data_free_blocks`, `_avail_blocks` and
-`_pending_blocks`, which the admission asks, take `alloc->lock` and do wait
-the commit out: what its sweep frees is what they are asked for. A test
+`_pending_blocks`, which the admission and the login's promote pass ask,
+take `alloc->lock` and do wait the commit out: what its sweep frees is what
+they are asked for. A test
 build compares the counters with the tree's entries at each load and
 commit and aborts on a difference.
 
