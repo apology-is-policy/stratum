@@ -1189,16 +1189,13 @@ stm_status stm_extent_iter(const stm_extent_index *idx,
 
 /*
  * Iterate every live extent of `dataset_id` (any ino) in
- * (ino, off)-ascending order. Used by send/recv (P7-7) to enumerate
- * a dataset's complete extent set without prior knowledge of which
- * inos exist. Same locking + cb-borrowed-pointer rules as
- * `stm_extent_iter`.
+ * (ino, off)-ascending order, for a caller that does not know which
+ * inos exist. A snapshot's set is stm_extent_iter_ds_at's. Same locking +
+ * cb-borrowed-pointer rules as `stm_extent_iter`.
  *
- * May run outside every fs lock (a tree-less snapshot's send, which of the
- * retires only a rollback's swap can meet: a destroy refuses a dataset with
- * a snapshot): it walks inside an EBR pin, so a destroy, rollback or create
- * unwind that retires the engine mid-walk neither waits for it nor frees
- * the engine under it. A
+ * May run outside every fs lock (no caller does today): it walks inside an
+ * EBR pin, so a destroy, rollback or create unwind that retires the engine
+ * mid-walk neither waits for it nor frees the engine under it. A
  * dataset absent at the start, or destroyed under a walk that then fails,
  * has no records (STM_OK, no callback); a walk that fails after its tree
  * was replaced walks the new one.
@@ -1232,7 +1229,8 @@ stm_status stm_extent_ds_has_cold(const stm_extent_index *idx,
 
 /*
  * stm_extent_iter_ds over a captured tree: what a snapshot's view holds,
- * however the live tree has moved on since. The triple is opened on a
+ * however the live tree has moved on since. An all-zero triple is an empty
+ * dataset's capture and holds nothing. The triple is opened on a
  * throwaway engine, and no index lock is held across the walk or the
  * callbacks: the caller keeps the snapshot from its delete for the call
  * (stm_snapshot_long_hold), as its delete is what frees the tree's nodes.

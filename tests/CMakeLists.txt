@@ -142,9 +142,9 @@ stm_add_test(test_cdc        test_cdc.c)
 stm_add_test(test_dataset    test_dataset.c)
 stm_add_test(test_snapshot   test_snapshot.c)
 stm_add_test(test_send_recv  test_send_recv.c)
-# Its wall time is fsync wait (about 10 s of CPU), which tracks the host's
-# I/O load: measured 15 to 62 s on a loaded mac, origin/main the same.
-set_tests_properties(test_send_recv PROPERTIES TIMEOUT 180)
+# About 10 s of CPU and 1900 full flushes, which one drive serves one at a
+# time: 22 s alone on a mac, 170 s and once past 180 s there at ctest -j6.
+set_tests_properties(test_send_recv PROPERTIES TIMEOUT 360)
 stm_add_test(test_repair_log test_repair_log.c)
 stm_add_test(test_inode      test_inode.c)
 stm_add_test(test_dirent     test_dirent.c)

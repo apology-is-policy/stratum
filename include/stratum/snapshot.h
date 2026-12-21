@@ -212,8 +212,13 @@ stm_status stm_snapshot_index_current_txg(const stm_snapshot_index *idx,
  * module never interprets it; stm_btree_engine_open (9.7-impl-4 /
  * 9.7-impl-5) is where the triple is validated against the root
  * node ciphertext. `root_csum` may be NULL — treated as a 32-byte
- * all-zero csum (the convenient form for the "empty dataset"
- * snapshot and for callers with no engine root to capture).
+ * all-zero csum, the convenient form for an empty dataset's snapshot.
+ * An all-zero triple means exactly that, the dataset held nothing, to
+ * every reader: a send of it has no records, a rollback to it empties
+ * the dataset, a clone and a .snaps read of it are empty. Only an
+ * empty dataset has such a triple (one no write has reached, or one
+ * rolled back to an empty capture), so a caller passes the entry's
+ * own, never a zero for a root it has not looked up.
  *
  * `extent_txg` (P7-8): the sync.current_gen value at the moment of
  * Create. Captured into the entry as `extent_txg`. Used by send/
