@@ -4,28 +4,6 @@ on:
   push:
     branches: ['tlc-heavy/**']
 jobs:
-  one:
-    name: one / ${{ matrix.cfg }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        cfg: [ubcopies_holders_buggy, ubcopies_x_holders7_buggy]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-      - name: tla2tools v1.7.4
-        run: |
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
-              https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla2tools.jar" \
-              | sha256sum -c -
-      - name: ${{ matrix.cfg }}
-        run: python3 tools/tlc-matrix.py run-one /tmp/tla2tools.jar ${{ matrix.cfg }} 7200
   search:
     name: search / ${{ matrix.env }}
     runs-on: ubuntu-24.04
@@ -33,11 +11,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        env: ['STAGE=473 REWRITE=1 F=1', 'STAGE=473 LAP=1 REWRITE=1 F=1 BAD=1', 'STAGE=473 LAP=4 REWRITE=1 F=1 BAD=4']
+        env:
+          - 'N=3 STAGE=905 REWRITE=1 F=1 A=1 BAD=1 OUT=1 LAP=1 COARSE=1'
+          - 'N=3 STAGE=905 REWRITE=1 F=1 A=1 BAD=2 OUT=2 LAP=2 COARSE=1'
+          - 'N=3 STAGE=905 REWRITE=1 F=1 A=1 BAD=4 OUT=4 LAP=4 COARSE=1'
+          - 'N=3 STAGE=921 REWRITE=1 F=1 A=1 BAD=1 OUT=1 LAP=1 COARSE=1'
+          - 'N=3 STAGE=905 REWRITE=1 COARSE=1'
+          - 'N=3 STAGE=905 LAP=1 F=2 A=1 BAD=1 OUT=1 COARSE=1'
+          - 'N=3 STAGE=905 LAP=2 F=2 A=1 BAD=2 OUT=2 COARSE=1'
+          - 'N=3 STAGE=905 LAP=4 F=2 A=1 BAD=4 OUT=4 COARSE=1'
+          - 'N=3 STAGE=905 LAP=1 F=1 BAD=1'
+          - 'N=3 STAGE=905 LAP=4 F=1 BAD=4'
+          - 'N=4 STAGE=905 LAP=1 F=1 A=1 BAD=1 OUT=1 COARSE=1'
+          - 'N=5 STAGE=905 LAP=1 F=1 A=1 BAD=1 OUT=1 COARSE=1'
+          - 'N=5 STAGE=905 LAP=4 F=1 A=1 BAD=4 OUT=4 COARSE=1'
+          - 'N=2 STAGE=905 REWRITE=1 F=1 A=1 BAD=1 OUT=1 LAP=1'
+          - 'N=2 STAGE=905 REWRITE=1 F=1 A=1 BAD=2 OUT=2 LAP=2'
+          - 'N=3 STAGE=393 LAP=1 F=1 A=1 BAD=1 OUT=1 COARSE=1'
     steps:
       - uses: actions/checkout@v4
       - run: |
-          g++ -O2 -std=c++20 -DN=3 -o x3 ex/explore.cc
-          export LEVEL=2 OPENSYNC=1 SAMEHALF=2 DROP=1 FAST=1 COARSE=1 MAX=2000000000 SHOW=1
-          env ${{ matrix.env }} /usr/bin/time -v ./x3 > out.txt 2> err.txt; echo "rc=$?"
-          tail -n 30 out.txt; grep -E 'Maximum resident|Elapsed' err.txt
+          export ${{ matrix.env }}
+          g++ -O2 -std=c++20 -DN=$N -o x ex/explore.cc
+          export LEVEL=2 OPENSYNC=1 SAMEHALF=2 DROP=1 FAST=1 MAX=2000000000 SHOW=1
+          timeout 19800 /usr/bin/time -v ./x > out.txt 2> err.txt; echo "rc=$?"
+          tail -n 30 out.txt; tail -n 3 err.txt; grep -E 'Maximum resident|Elapsed' err.txt

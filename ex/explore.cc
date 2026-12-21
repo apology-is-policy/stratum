@@ -8,9 +8,13 @@
 // 16 a final in two flushed rounds behind a device that failed or is absent, 32 every final of a commit tried again so.
 // 64 a reservation device by device, each half flushed, when a device's slot of its gen would not settle with its first
 // half torn (or the device is absent, so unread); 128 a commit tried again leaves a half its barrier confirmed alone.
+// 512 an open's level and claim go first to the devices whose slot of that gen holds another content, then to those whose
+// slot may count for any, then to the rest (1024: the holders only, the rest in index order).
 // 256 a copy that holds the bytes is in the first round only when every copy does.
 // LAP: devices whose slots a lap of the ring left torn in the copies LAPM; REWRITE: writing a copy its own bytes can tear
 // it; DROP: a flush that failed has the page cache dropped; SAMEHALF 2: the half kept as sync.c keeps it (res_half).
+// UNDER: gens kept below the lowest a pick stops at: a slot of two contents can read as the other once a level tore a
+// copy, and the pick falls to the gen below.
 // LEVEL: 0 as before (index order, no leading flush), 1 as it lands (flush; torn, lacking, holding).
 #include <cstdio>
 #include <cstdlib>
@@ -32,8 +36,8 @@ enum {BL=0,TN=1};                    // blank, torn; 2.. contents
 enum {KF=1,KC,KL,KR};
 enum Pc {BOUND,LEVEL_,CLAIM,RUN,RES,BAR,FIN,FAILED};
 struct Copy{uint8_t c; uint8_t dirty; uint16_t m;};
-struct St{ uint8_t pc,dev,k,g,cont,tree,rcont,ftree; uint8_t pubg,pubt; uint16_t dmg; uint8_t flt,abs,re,mb; uint8_t hf[N]; uint8_t kind[MC],gen[MC],tr[MC]; Copy x[N][W][4]; };
-static int STAGE=0,LEVEL=1,H=0,F=0,RETRY=1,COARSE=0,OPENSYNC=0,SAMEHALF=0,A=0,LAP=0,LAPM=15,REWRITE=0,DROP=0,BAD=-1,OUT=-1; static long hidopens=0,hiddiff=0,opens_=0; static long MAXS=40000000;
+struct St{ uint8_t pc,dev,k,g,cont,tree,rcont,ftree; uint8_t pubg,pubt; uint16_t dmg; uint8_t flt,abs,re,mb; uint8_t hf[N]; uint8_t ord[N]; uint8_t kind[MC],gen[MC],tr[MC]; Copy x[N][W][4]; };
+static int STAGE=0,LEVEL=1,H=0,F=0,RETRY=1,COARSE=0,OPENSYNC=0,SAMEHALF=0,A=0,LAP=0,LAPM=15,REWRITE=0,DROP=0,BAD=-1,OUT=-1,UNDER=1; static long hidopens=0,hiddiff=0,opens_=0; static long MAXS=40000000;
 static const int NONE=255;
 static bool mayf(const St&s,int d){ return s.flt<F&&(BAD>>d&1); } // BAD: the devices whose writes and flushes may fail
 
@@ -87,7 +91,7 @@ static string dump(const St&s){ static const char*pn[]={"dead","level","claim","
   for(int d=0;d<N;d++){ o+="\n     "; int nw=0; for(int w=0;w<W;w++)for(int i=0;i<4;i++) if(s.x[d][w][i].m!=1)nw=w; for(int w=0;w<=nw;w++){ o+=" ["; for(int i=0;i<4;i++){const Copy&c=s.x[d][w][i]; o+=nm(s,c.c); if(!certain(c)){o+="{";for(int v=0;v<MC;v++)if((c.m>>v&1)&&v!=c.c)o+=nm(s,v)+" ";o+=c.dirty?"}":"!}";} if(i<3)o+=" ";} o+="]"; } } return o; }
 
 typedef function<void(St&,const char*)> CB;
-static void dead(St s,CB&cb,const char*a){ s.pc=BOUND;s.dev=s.k=0;s.abs=0;s.re=0;s.mb=0;memset(s.hf,0,N);s.g=s.cont=s.tree=s.rcont=s.ftree=NONE; cb(s,a); }
+static void dead(St s,CB&cb,const char*a){ s.pc=BOUND;s.dev=s.k=0;s.abs=0;s.re=0;s.mb=0;memset(s.hf,0,N);memset(s.ord,0,N);s.g=s.cont=s.tree=s.rcont=s.ftree=NONE; cb(s,a); }
 static void outcomes(const St&s0,int devs,const function<void(St&)>&out){
   St s=s0; vector<Copy*> u; for(int d=0;d<N;d++) if(devs>>d&1) for(int w=0;w<W;w++)for(int i=0;i<4;i++) if(!certain(s.x[d][w][i])) u.push_back(&s.x[d][w][i]);
   if(COARSE){ vector<pair<int,int>> sl; for(int d=0;d<N;d++) if(devs>>d&1) for(int w=0;w<W;w++){ bool a_=false; for(int i=0;i<4;i++)a_|=!certain(s.x[d][w][i]); if(a_)sl.push_back({d,w}); }
@@ -108,19 +112,22 @@ static void round_(St s,int d,int g,int v,int in,bool fl,CB&cb,KD next,int d2g=-
       if(sub!=all){ St q=t; if(fl) flush(q,d); next(q,false); } if(fl) lostflush(t,d,[&](St&q){ next(q,false); }); } } }
 static int resin(const St&s,int d){ return SAMEHALF==2&&s.hf[d]?s.hf[d]:ranks(s,d,s.pubg+1,s.rcont); }
 static bool hides(const St&s){ for(int d=0;d<N;d++){ if(s.abs>>d&1) return true; int in=s.hf[d]?s.hf[d]:resin(s,d); for(int i=0;i<4;i++) if(!(in>>i&1)&&s.x[d][s.pubg+1][i].c==TN) return true; } return false; }
+static void order_(St&s){ int n=0; memset(s.ord,0,N); int cl[N]; for(int d=0;d<N;d++){ int v=0; bool other=false; for(int i=0;i<4;i++){int x=s.x[d][s.g][i].c; other|=x>1&&x!=s.cont;}
+    cl[d]= !(STAGE&(512|1024))||(s.abs>>d&1)?2 : other?0 : (STAGE&512)&&genread(s,d,s.g,v)<0?1 : 2; }
+  for(int c=0;c<3;c++)for(int d=0;d<N;d++) if(cl[d]==c) s.ord[n++]=d; }
 static void step(const St&s,CB&cb){
   auto devdone=[&](Pc pc){ return [&,pc](St&t,bool ok){ t.pc=pc; t.dev=s.dev+1; t.k=s.k+(ok?1:0); cb(t,ok?"device done":"device FAILED"); }; };
-  int d=s.dev;
-  if(d<N&&(s.abs>>d&1)&&(s.pc==LEVEL_||s.pc==CLAIM||s.pc==RES||s.pc==BAR||s.pc==FIN)){ St t=s; t.dev=d+1; cb(t,"device absent"); return; }
+  const bool open_=s.pc==LEVEL_||s.pc==CLAIM; int d=s.dev; if(open_&&d<N) d=s.ord[d];
+  if(s.dev<N&&(s.abs>>d&1)&&(open_||s.pc==RES||s.pc==BAR||s.pc==FIN)){ St t=s; t.dev=s.dev+1; cb(t,"device absent"); return; }
   switch(s.pc){
   case BOUND:{ bool unc=false; for(int d=0;d<N;d++)for(int w=0;w<W;w++)for(int i=0;i<4;i++) unc|=!certain(s.x[d][w][i]);
     if(OPENSYNC&&unc){ cut(s,cb,"the open flushes, drops the cache (or a POWER CUT)"); break; } if(F&&unc) cut(s,cb,"POWER CUT while down");
     for(const Ch&ch:choices()){ uint32_t h=ch.h; if(h){ bool use=true; for(int a=0;a<N*W;a++) if(h>>a&1){ int dd=a/W,g=a%W,v; if(newest(s,dd)==g||genread(s,dd,g,v)==-1||(ch.a>>dd&1)) use=false; int mx=0; for(int e=0;e<N;e++) if(newest(s,e)>mx)mx=newest(s,e); if(g>mx)use=false; } if(!use) continue; }
-      Pick p=pick(s,h,ch.a); if(!p.ok) continue; opens_++; if(h){hidopens++; Pick z=pick(s,0); hiddiff+=!z.ok||z.auth!=p.auth||z.tg!=p.tg||z.c!=p.c;} St t=s; t.abs=ch.a; int tr=s.tr[p.c]; t.pc=LEVEL_; t.dev=0;t.k=0; t.g=p.auth; t.tree=tr; t.cont= p.tg==p.auth?p.c:content(t,KL,p.auth,tr); cb(t,ch.a?"open, a device absent":h?"open, slots hidden":"open"); } break; }
-  case LEVEL_:{ if(d==N){ if(s.k<Q){dead(s,cb,"level refused");break;} St t=s; t.pc=CLAIM;t.dev=0;t.k=0;t.g=s.g+1;if(t.g>=W){fprintf(stderr,"window\n");exit(3);} t.cont=content(t,KC,t.g,s.tree); cb(t,"claim"); break; }
+      Pick p=pick(s,h,ch.a); if(!p.ok) continue; opens_++; if(h){hidopens++; Pick z=pick(s,0); hiddiff+=!z.ok||z.auth!=p.auth||z.tg!=p.tg||z.c!=p.c;} St t=s; t.abs=ch.a; int tr=s.tr[p.c]; t.pc=LEVEL_; t.dev=0;t.k=0; t.g=p.auth; t.tree=tr; t.cont= p.tg==p.auth?p.c:content(t,KL,p.auth,tr); order_(t); cb(t,ch.a?"open, a device absent":h?"open, slots hidden":"open"); } break; }
+  case LEVEL_:{ if(s.dev==N){ if(s.k<Q){dead(s,cb,"level refused");break;} St t=s; t.pc=CLAIM;t.dev=0;t.k=0;t.g=s.g+1;if(t.g>=W){fprintf(stderr,"window\n");exit(3);} t.cont=content(t,KC,t.g,s.tree); order_(t); cb(t,"claim"); break; }
     KD fin=devdone(LEVEL_); auto rounds=[&](St a){ int in=ranks(a,d,s.g,s.cont); round_(a,d,s.g,s.cont,in,true,cb,[&,in](St&b,bool ok){ if(!ok){fin(b,false);return;} round_(b,d,s.g,s.cont,15&~in,true,cb,fin); }); };
     if(LEVEL==1){ cut(s,cb,"POWER CUT in the leading flush"); St t=s; flush(t,d); rounds(t); if(mayf(s,d)){ St q=s; q.flt++; fin(q,false); q=s; q.flt++; lostflush(q,d,[&](St&z){ fin(z,false); });} } else rounds(s); break; }
-  case CLAIM:{ if(d==N){ if(s.k<Q){dead(s,cb,"claim refused");break;} St t=s; t.pubg=s.g;t.pubt=s.tree; t.dmg=(uint16_t)~(1u<<s.tree); t.pc=RUN;t.dev=t.k=0;t.g=t.cont=t.tree=NONE; cb(t,"claim acknowledged"); break; }
+  case CLAIM:{ if(s.dev==N){ if(s.k<Q){dead(s,cb,"claim refused");break;} St t=s; t.pubg=s.g;t.pubt=s.tree; t.dmg=(uint16_t)~(1u<<s.tree); t.pc=RUN;t.dev=t.k=0;t.g=t.cont=t.tree=NONE; memset(t.ord,0,N); cb(t,"claim acknowledged"); break; }
     KD fin=devdone(CLAIM); if(STAGE&1){ int in=ranks(s,d,s.g,s.cont); round_(s,d,s.g,s.cont,in,true,cb,[&,in](St&b,bool ok){ if(!ok){fin(b,false);return;} round_(b,d,s.g,s.cont,15&~in,true,cb,fin); }); } else round_(s,d,s.g,s.cont,15,true,cb,fin); break; }
   case RUN: case FAILED:{ dead(s,cb,"closed or killed"); St t=s; if(s.pc==RUN){ t.rcont=content(t,KR,s.pubg+1,s.pubt); t.mb=0; memset(t.hf,0,N); } else if(SAMEHALF!=2) memset(t.hf,0,N); else if(!RETRY) break; t.ftree=NONE; t.ftree=newtree(t); t.pc=RES; t.dev=t.k=0; t.re=(STAGE&32)&&s.pc==FAILED; cb(t,s.pc==RUN?"commit":"commit again"); break; }
   case RES:{ int g=s.pubg+1; auto fail=[&](const char*a){ St t=s; t.pc=FAILED;t.dev=t.k=0;t.ftree=NONE; cb(t,a); };
@@ -138,13 +145,13 @@ static void step(const St&s,CB&cb){
   } }
 static void settle(St&s){ // drop what no later pick reads; nothing while a copy is not settled on its medium (a cut may bring a lower gen back)
   if(s.pc==RUN) trim(s,s.pubg); else if(s.pc==CLAIM&&s.dev==0&&s.k==0) trim(s,s.g-1); /* levelled: a quorum holds it on the medium; a later pick below it answers UNDER */ else if(s.pc==BOUND){ bool all=true; for(int d=0;d<N;d++)for(int w=0;w<W;w++)for(int i=0;i<4;i++) all&=certain(s.x[d][w][i]);
-    if(all){ int b=W; for(const Ch&ch:choices()){ Pick p=pick(s,ch.h,ch.a); if(!strcmp(p.why,"above, read-only")) p.tg=0; if(p.tg<b)b=p.tg; } trim(s,b); } } canon(s); }
+    if(all){ int b=W; for(const Ch&ch:choices()){ Pick p=pick(s,ch.h,ch.a); if(!strcmp(p.why,"above, read-only")) p.tg=0; if(p.tg<b)b=p.tg; } trim(s,b-UNDER); } } canon(s); }
 struct Hs{uint64_t a,b; bool operator==(const Hs&o)const{return a==o.a&&b==o.b;}};
 // FAST: 8 bytes a state and no traces
 struct Tab{ vector<uint64_t> t; size_t n=0,mask=0; Tab(){t.assign(1<<20,0);mask=t.size()-1;} bool add(uint64_t h){ if(!h)h=1; if(n*10>t.size()*7){ vector<uint64_t> o; o.swap(t); t.assign(o.size()*2,0); mask=t.size()-1; for(uint64_t x:o) if(x){size_t i=(x*0x9e3779b97f4a7c15ull>>20)&mask; while(t[i])i=(i+1)&mask; t[i]=x;} } size_t i=(h*0x9e3779b97f4a7c15ull>>20)&mask; while(t[i]){ if(t[i]==h)return false; i=(i+1)&mask; } t[i]=h; n++; return true; } };
 struct HH{size_t operator()(const Hs&h)const{return h.a;}};
 static Hs hash_(const St&s){ const uint8_t*p=(const uint8_t*)&s; uint64_t a=0x9e3779b97f4a7c15ull,b=0xc2b2ae3d27d4eb4full; for(size_t i=0;i+8<=sizeof s;i+=8){uint64_t x;memcpy(&x,p+i,8); a=(a^x)*0xff51afd7ed558ccdull; a^=a>>32; b=(b+x)*0x9fb21c651e98df25ull; b^=b>>29;} for(size_t i=sizeof s/8*8;i<sizeof s;i++){a=(a^p[i])*0x100000001b3ull;b=(b+p[i])*0xff51afd7ed558ccdull;} return {a^(a>>31),b^(b>>33)}; }
-int main(){ auto e=[](const char*n,int d){const char*v=getenv(n);return v?atoi(v):d;}; STAGE=e("STAGE",0);LEVEL=e("LEVEL",1);H=e("H",0);F=e("F",0);RETRY=e("RETRY",1);COARSE=e("COARSE",0);OPENSYNC=e("OPENSYNC",0);SAMEHALF=e("SAMEHALF",0);A=e("A",0); BAD=e("BAD",-1); OUT=e("OUT",-1); LAP=e("LAP",0); LAPM=e("LAPM",15); REWRITE=e("REWRITE",0); DROP=e("DROP",0); /* the devices a session may be without */ if(getenv("MAX"))MAXS=atol(getenv("MAX")); int show=e("SHOW",1);
+int main(){ auto e=[](const char*n,int d){const char*v=getenv(n);return v?atoi(v):d;}; STAGE=e("STAGE",0);LEVEL=e("LEVEL",1);H=e("H",0);F=e("F",0);RETRY=e("RETRY",1);COARSE=e("COARSE",0);OPENSYNC=e("OPENSYNC",0);SAMEHALF=e("SAMEHALF",0);A=e("A",0); BAD=e("BAD",-1); OUT=e("OUT",-1); LAP=e("LAP",0); LAPM=e("LAPM",15); REWRITE=e("REWRITE",0); DROP=e("DROP",0); UNDER=e("UNDER",1); /* the devices a session may be without */ if(getenv("MAX"))MAXS=atol(getenv("MAX")); int show=e("SHOW",1);
   unordered_map<Hs,uint32_t,HH> seen; vector<uint32_t> par; vector<const char*> act; vector<St> q0,q1; vector<uint32_t> i0,i1; // breadth first by layers
   vector<Hs> hs; map<string,long> bad; map<string,int> shown; long picks=0; bool capped=false; const bool fast=e("FAST",0); Tab tab; size_t total=0;
   St z; memset(&z,0,sizeof z); for(int d=0;d<N;d++)for(int w=0;w<W;w++)for(int i=0;i<4;i++)z.x[d][w][i]=w?fresh(d,i):Copy{BL,0,1};
