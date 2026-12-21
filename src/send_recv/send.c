@@ -8,10 +8,10 @@
  * Design notes:
  *
  *   - At init time, we collect the (ds, ino, off, len, gen, paddr_0)
- *     tuples of the to-snapshot's captured tree (a tree-less snapshot:
- *     the live tree's), filtered by the gen range derived from
- *     from_snap_id / to_snap_id, sorted by (ino, off). A send always
- *     names a snapshot. Sending plays back the snapshot via repeated
+ *     tuples of the to-snapshot's captured tree, filtered by the gen
+ *     range derived from from_snap_id / to_snap_id, sorted by (ino,
+ *     off). A send always names a snapshot. Sending plays back the
+ *     snapshot via repeated
  *     `stm_send_next` calls. Init also reads and decrypts each
  *     distinct COLD record longer than the wire's CHUNK cap once, to
  *     hash the pieces it is cut into (send_split_big_cold).
@@ -629,15 +629,13 @@ stm_status stm_send_init(stm_sync *sync,
     /* Snapshot the matching extent set. */
     stm_extent_index *eidx = stm_sync_extent_index(sync);
     if (!eidx) { rc = STM_EINVAL; goto fail; }
-    /* A snapshot's stream comes from its own tree: a record overwritten since is in
-     * no live tree, and its blocks stay while the snapshot does. A snapshot with no
-     * tree (a zero root: an empty dataset's capture, or one made at the sync level
-     * without a tree) streams the live tree, cut to its window.
-     * A captured tree's walk takes no index lock: the long hold keeps the
-     * snapshot's delete, the only thing that frees the tree's nodes, out for the
-     * walk, so a failed walk is damage or a read error, never the snapshot gone. A
-     * tree-less snapshot's walk reads the live tree under the extent lock; the long
-     * hold is taken all the same, so a claim answers alike. A snapshot deleted since its
+    /* A snapshot's stream comes from its own tree, never the live one: a record
+     * overwritten since is in no live tree, and its blocks stay while the snapshot
+     * does. A zero root is an empty dataset's capture: a stream with no records, as
+     * a rollback to it, a clone of it and its .snaps view are empty.
+     * The walk takes no index lock: the long hold keeps the snapshot's delete, the
+     * only thing that frees the tree's nodes, out for the walk, so a failed walk is
+     * damage or a read error, never the snapshot gone. A snapshot deleted since its
      * lookup is not found; one a rollback has claimed is busy. Once the records are
      * copied the snapshot may go: the send hold keeps their blocks, and a CAS entry
      * or a key that goes with it before its lookup below answers the retryable
@@ -646,13 +644,9 @@ stm_status stm_send_init(stm_sync *sync,
     send_collect_ctx cc = { .h = h, .err = STM_OK };
     stm_status is = stm_snapshot_long_hold(snap_idx, to_snap_id);
     if (is == STM_OK) {
-        is = to_entry.tree_root_paddr != 0
-            ? stm_extent_iter_ds_at(eidx, dataset_id,
-                                    to_entry.tree_root_paddr,
-                                    to_entry.root_gen, to_entry.root_csum,
-                                    send_collect_cb, &cc)
-            : stm_extent_iter_ds(eidx, dataset_id,
-                                 send_collect_cb, &cc);
+        is = stm_extent_iter_ds_at(eidx, dataset_id, to_entry.tree_root_paddr,
+                                   to_entry.root_gen, to_entry.root_csum,
+                                   send_collect_cb, &cc);
         send_long_release(snap_idx, to_snap_id);
     }
     if (is != STM_OK || cc.err != STM_OK) {

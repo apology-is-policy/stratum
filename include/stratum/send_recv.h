@@ -147,9 +147,8 @@
  *
  * With a to_snap_id the stream comes from that snapshot's captured
  * tree, not the live one, so what was overwritten since is still sent.
- * A snapshot with no tree (a zero root: one stm_snapshot_create made
- * without one, or an empty dataset's capture) streams the live tree cut
- * to its window instead, so what was overwritten since is not sent.
+ * A snapshot with a zero root is an empty dataset's capture, and its
+ * stream has no records.
  *
  * Long sends (R39 P3-1, R60 P3-2, both closed by the send hold): init
  * pins every block the stream will read (each HOT record's replicas
@@ -300,8 +299,8 @@ typedef struct stm_send_handle stm_send_handle;
  *                    `extent_txg` is in the same counter space as
  *                    `extent.gen`, unlike the prior `created_txg`).
  *   - to_snap_id: the snapshot to send, never 0 (STM_EINVAL): the
- *                  extents of its captured tree (of the live tree, for a
- *                  snapshot with no tree), link_gen < to_snap.extent_txg.
+ *                  extents of its captured tree (none, for a zero root),
+ *                  link_gen < to_snap.extent_txg.
  *
  * Returns:
  *   STM_OK on success; *out_handle is the opaque handle.
@@ -317,9 +316,8 @@ typedef struct stm_send_handle stm_send_handle;
  *     grows with those chunks' bytes; STM_EINVAL if every replica of
  *     one is on a device the pool has no handle for.
  *   STM_EBUSY, a transient: a COLD extent's CAS record or a key was
- *     dropped between the collect and its lookup, a rollback has
- *     to_snap_id claimed, or a tree-less snapshot's walk of the live
- *     tree stayed busy past its retries (retry).
+ *     dropped between the collect and its lookup, or a rollback has
+ *     to_snap_id claimed (retry).
  *   STM_ELOCKED if the dataset is locked (a logout under way shows it
  *     locked before it moves the evict count; one that lands after this
  *     call stops the stream at stm_send_next), if a collected record's
@@ -333,12 +331,10 @@ typedef struct stm_send_handle stm_send_handle;
  *     again since is pinned on the new write's run, and the stream
  *     fails its tag check instead (STM_EBADTAG from stm_send_next).
  *
- * A send of a snapshot with a tree walks that tree with no index lock
- * held, so extent writers, engine resolves and commits go on beside it; a
- * snapshot with no tree has its window cut from the live tree, under the
- * extent index's lock and an EBR pin. Either way, for the walk it holds
- * the snapshot from its delete (stm_snapshot_long_hold, in
- * RAM only): meanwhile stm_fs_delete_snapshot, and a rollback that would
+ * A send walks its snapshot's tree with no index lock held, so extent
+ * writers, engine resolves and commits go on beside it. For the walk it
+ * holds the snapshot from its delete (stm_snapshot_long_hold, in RAM
+ * only): meanwhile stm_fs_delete_snapshot, and a rollback that would
  * delete it, answer STM_EBUSY. A snapshot deleted before the walk is not
  * found (STM_ENOENT); one a rollback has claimed to delete answers
  * STM_EBUSY until the rollback ends: gone if it went through, there to send
