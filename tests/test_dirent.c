@@ -1982,12 +1982,16 @@ STM_TEST(dirent_entries_past_the_last_probe_still_serve) {
     stm_dirent_take_past_last_for_test(idx, true);
     bw_alloc(idx, 2, "old", 11);
     bw_alloc(idx, 2, "old2", 12);
+    bw_alloc(idx, 4, "old", 11);
     stm_dirent_take_past_last_for_test(idx, false);
     STM_ASSERT_EQ(bw_slot(idx, 2, UINT64_MAX), STM_DIRENT_SLOT_LIVE);
 
     STM_ASSERT_EQ(bw_lookup(idx, 2, "old2"), (uint64_t)12);
     STM_ASSERT_ERR(stm_dirent_alloc(idx, 1, 2, old, 3, 13, 1, STM_DT_REG),
                    STM_EEXIST);
+    /* Its own slot would not be given back: a rename onto it is refused
+     * before it removes the name. */
+    STM_ASSERT_ERR(stm_dirent_alloc_peek(idx, 1, 4, old, 3, &puts), STM_ENOSPC);
     /* Past both the chain comes round to probe 0, which a create may take. */
     STM_ASSERT_OK(stm_dirent_alloc_peek(idx, 1, 2, n, 3, &puts));
     bw_alloc(idx, 2, "new", 14);
