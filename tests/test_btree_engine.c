@@ -3372,6 +3372,11 @@ typedef struct {
 static void *lf2_writer_thread(void *arg)
 {
     lf2_writer_ctx *c = arg;
+    stm_ebr_thread *me = stm_ebr_thread_current();
+    if (!me) {
+        atomic_compare_exchange_strong(c->first_err, &(int){0}, (int)STM_ENOMEM);
+        return NULL;
+    }
     while (atomic_load_explicit(c->go, memory_order_acquire) == 0u)
         ;
     for (uint32_t i = 0; i < c->iters; i++) {
@@ -3380,12 +3385,17 @@ static void *lf2_writer_thread(void *arg)
          * concurrently descend nodes whose paddr/gen/csum the writer
          * is mid-mutating, which is the load-bearing claim of LF-2
          * (commit_node fields are reader-irrelevant for resident
-         * descents). */
+         * descents). By the concurrent insert, as every production write
+         * is: the serial one moves a leaf's entries in place, under the
+         * readers. */
         char kbuf[32], vbuf[32];
         int kl = snprintf(kbuf, sizeof kbuf, "lf2-w-%05u", i);
         int vl = snprintf(vbuf, sizeof vbuf, "w-%05u", i);
-        stm_status s = stm_btree_engine_insert(c->eng, kbuf, (size_t)kl,
-                                                vbuf, (size_t)vl);
+        stm_ebr_enter(me);
+        stm_status s = stm_btree_engine_insert_concurrent(c->eng, me, kbuf,
+                                                           (size_t)kl, vbuf,
+                                                           (size_t)vl);
+        stm_ebr_exit(me);
         if (s != STM_OK) {
             atomic_compare_exchange_strong(c->first_err, &(int){0}, (int)s);
             return NULL;
@@ -3464,6 +3474,16 @@ STM_TEST(engine_lf2_concurrent_reader_vs_commit) {
     pthread_join(writer, NULL);
 
     STM_ASSERT_EQ(atomic_load(&ferr), (int)STM_OK);
+    for (uint32_t i = 0; i < WRITER_ITERS; i++) {
+        char kbuf[32], want[32];
+        int kl = snprintf(kbuf, sizeof kbuf, "lf2-w-%05u", i);
+        int wl = snprintf(want, sizeof want, "w-%05u", i);
+        bool found = false; void *val = NULL; size_t vl = 0;
+        STM_ASSERT_OK(stm_btree_engine_lookup(eng, kbuf, (size_t)kl, &found,
+                                              &val, &vl));
+        STM_ASSERT(found && vl == (size_t)wl && memcmp(val, want, vl) == 0);
+        free(val);
+    }
 
     for (uint32_t i = 0; i < N_KEYS; i++) free(keys[i]);
     free(keys);
