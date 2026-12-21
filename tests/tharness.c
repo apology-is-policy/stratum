@@ -30,7 +30,15 @@ static atomic_uint g_failures;
  * it there. The test would go on without what the failed step should have
  * given it, and a hang or a crash would hide the failure. */
 static atomic_bool g_ends_at_failure;
+/* The exit status of a process that ends so: not 1, which is
+ * AddressSanitizer's own, so the verdict tells them apart. */
 enum { CHILD_ASSERTS_FAILED = 3 };
+
+/* Where the test's processes tell the runner of a failed assertion, and
+ * what is open there: one the test forked may have closed it, and opened
+ * something else at its number. */
+static int g_done_fd = -1;
+static struct stat g_done_is;
 
 #define TEST_TMP_ROOT   "/tmp"
 #define TEST_DIR_PREFIX "stm_t"
@@ -611,6 +619,13 @@ void stm_test_fail(const char *file, int line, const char *fmt, ...)
     va_end(ap);
     fputc('\n', stderr);
     if (atomic_load(&g_ends_at_failure)) {
+        /* This may be a process the test forked, whose exit status nobody
+         * looks at. */
+        struct stat now;
+        if (fstat(g_done_fd, &now) == 0 && same_file(&now, &g_done_is)) {
+            ssize_t w = write(g_done_fd, "F", 1);
+            (void)w;
+        }
         /* stdout alone: another thread may sit in a read with its stream
          * locked. No leak check: the test had no chance to clean up. */
         (void)fflush(stdout);
@@ -674,9 +689,6 @@ int stm_test_run_one(const stm_test_entry *e)
     fprintf(stderr, "ok    %s (%.1f ms)\n", e->t_label, ms);
     return 0;
 }
-
-/* A child's exit status for a test whose assertions failed: not 1, which
- * is AddressSanitizer's own, so the verdict tells them apart. */
 
 /* How long a test's own threads may take to end once it returns: a
  * detached thread told to stop may still be on its way out. */
@@ -781,49 +793,120 @@ static int threads_left(int before)
     }
 }
 
-/* The test that runs now, and what is sent the runner to end it: the test
- * has a process group of its own, which a terminal's interrupt or a
- * timeout's signal to the runner's does not reach. */
-static volatile sig_atomic_t g_test_pid;
-static const int g_end_signals[] = { SIGINT, SIGTERM, SIGHUP };
-enum { N_END_SIGNALS = sizeof g_end_signals / sizeof g_end_signals[0] };
+/* The guard ends the test a dead runner left. The test is a process group
+ * of its own, which no signal sent to the runner's group reaches, and a
+ * runner that SIGKILL ends can pass nothing on. The guard, in a group of
+ * its own too, reads the running test's pid, or 0 once it is over, from a
+ * pipe that the runner alone can write: at its end the runner is gone,
+ * however it went. */
+static struct { pid_t owner; int fd; } g_guard = { .owner = 0, .fd = -1 };
 
-static void end_the_test_too(int sig)
+static _Noreturn void guard_run(int from)
 {
-    if (g_test_pid > 0) (void)kill(-(pid_t)g_test_pid, SIGKILL);
-    (void)signal(sig, SIG_DFL);
-    (void)raise(sig);
-}
-
-static void end_signals_catch(struct sigaction old[N_END_SIGNALS])
-{
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = end_the_test_too;
-    (void)sigemptyset(&sa.sa_mask);
-    for (int i = 0; i < N_END_SIGNALS; i++) {
-        (void)sigaction(g_end_signals[i], NULL, &old[i]);
-        if (old[i].sa_handler != SIG_IGN)
-            (void)sigaction(g_end_signals[i], &sa, NULL);
+    /* Its number may be one of the three (a runner started with stdin
+     * closed), which the guard gives up: a runner's reader waits for the
+     * last process that holds its output. */
+    int fd = fcntl(from, F_DUPFD, 3);
+    int null = open("/dev/null", O_RDWR);
+    for (int i = 0; i <= 2; i++)
+        if (null < 0 || dup2(null, i) < 0) (void)close(i);
+    pid_t test = 0;
+    for (;;) {
+        pid_t next = 0;
+        ssize_t r = read(fd, &next, sizeof next);
+        if (r < 0 && errno == EINTR) continue;
+        if (r != (ssize_t)sizeof next) break;
+        test = next;
     }
+    if (test > 0) (void)kill(-test, SIGKILL);
+    _exit(0);
 }
 
-static void end_signals_restore(const struct sigaction old[N_END_SIGNALS])
+static void guard_let_go(void)
 {
-    for (int i = 0; i < N_END_SIGNALS; i++)
-        (void)sigaction(g_end_signals[i], &old[i], NULL);
+    if (g_guard.fd >= 0) (void)close(g_guard.fd);
+    g_guard.fd = -1;
+    g_guard.owner = 0;
+}
+
+/* One guard for each process that runs isolated tests: one a fork brought
+ * along watches the process that made it. */
+static bool guard_start(void)
+{
+    if (g_guard.fd >= 0 && g_guard.owner == getpid()) return true;
+    guard_let_go();
+    int p[2];
+    if (pipe(p) != 0) return false;
+    (void)fcntl(p[1], F_SETFD, FD_CLOEXEC);
+    pid_t pid = fork();
+    if (pid == 0) {
+        (void)close(p[1]);
+        guard_run(p[0]);
+    }
+    int err = errno;
+    (void)close(p[0]);
+    if (pid < 0 || setpgid(pid, pid) != 0) {
+        if (pid >= 0) err = errno;
+        (void)close(p[1]);
+        errno = err;
+        return false;
+    }
+    g_guard.fd = p[1];
+    g_guard.owner = getpid();
+    return true;
+}
+
+static bool guard_tell(pid_t test)
+{
+    ssize_t w;
+    while ((w = write(g_guard.fd, &test, sizeof test)) < 0 && errno == EINTR) {}
+    return w == (ssize_t)sizeof test;
+}
+
+void (*stm_test_fork_hook)(void);
+
+/* The runner's side of a test's start: its group, then the guard, then the
+ * byte it waits for. A runner killed before that byte leaves a test that
+ * never starts; one killed after it, a test its guard knows. */
+static bool test_let_go(pid_t pid, int go)
+{
+    if (stm_test_fork_hook) stm_test_fork_hook();
+    if (setpgid(pid, pid) != 0 || !guard_tell(pid)) return false;
+    ssize_t w;
+    while ((w = write(go, "g", 1)) < 0 && errno == EINTR) {}
+    return w == 1;
+}
+
+/* The test's side; no return if the runner died first. */
+static void test_wait_to_go(int go)
+{
+    char c;
+    ssize_t r;
+    while ((r = read(go, &c, 1)) < 0 && errno == EINTR) {}
+    if (r != 1) _exit(CHILD_ASSERTS_FAILED);
 }
 
 int stm_test_run_isolated(const stm_test_entry *e)
 {
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    /* The child writes one byte once the test has returned: a child that
-     * ends inside the test (an exit(0) after a failed assertion) never
-     * writes it. */
-    int done[2];
+    if (!guard_start()) {
+        fprintf(stderr, "FAIL  %s (guard: %s)\n", e->t_label, strerror(errno));
+        return 1;
+    }
+    /* What the test's process tells the runner: 'I' and its directory's
+     * identity; 'R' once the test has returned, so one that ends inside it
+     * (an exit(0) on a path of its own) is told from one that passed; and
+     * 'F' for each assertion that failed, in any process of the test. */
+    int done[2], go[2];
     if (pipe(done) != 0) {
         fprintf(stderr, "FAIL  %s (pipe: %s)\n", e->t_label, strerror(errno));
+        return 1;
+    }
+    if (pipe(go) != 0) {
+        fprintf(stderr, "FAIL  %s (pipe: %s)\n", e->t_label, strerror(errno));
+        close(done[0]);
+        close(done[1]);
         return 1;
     }
     (void)fcntl(done[0], F_SETFD, FD_CLOEXEC);
@@ -835,11 +918,21 @@ int stm_test_run_isolated(const stm_test_entry *e)
         fprintf(stderr, "FAIL  %s (fork: %s)\n", e->t_label, strerror(errno));
         close(done[0]);
         close(done[1]);
+        close(go[0]);
+        close(go[1]);
         return 1;
     }
     if (pid == 0) {
-        (void)setpgid(0, 0);
+        guard_let_go();
         close(done[0]);
+        close(go[1]);
+        test_wait_to_go(go[0]);
+        close(go[0]);
+        g_done_fd = done[1];
+        (void)fstat(g_done_fd, &g_done_is);
+        /* To the process's end: a thread it left and an exit handler can
+         * fail an assertion too. */
+        atomic_store(&g_ends_at_failure, true);
         int threads = threads_before();
         unsigned before = atomic_load(&g_failures);
         fprintf(stderr, "RUN   %s\n", e->t_label);
@@ -859,9 +952,7 @@ int stm_test_run_isolated(const stm_test_entry *e)
                 ssize_t wi = write(done[1], msg, sizeof msg);
                 (void)wi;
             }
-            atomic_store(&g_ends_at_failure, true);
             e->t_func();
-            atomic_store(&g_ends_at_failure, false);
         } else {
             atomic_fetch_add(&g_failures, 1u);
         }
@@ -879,18 +970,25 @@ int stm_test_run_isolated(const stm_test_entry *e)
         exit(rc);
     }
     close(done[1]);
-    (void)setpgid(pid, pid);
-    g_test_pid = pid;
-    struct sigaction old[N_END_SIGNALS];
-    end_signals_catch(old);
+    close(go[0]);
+    if (!test_let_go(pid, go[1])) {
+        fprintf(stderr, "FAIL  %s (not started: %s)\n", e->t_label, strerror(errno));
+        close(go[1]);
+        close(done[0]);
+        guard_let_go();
+        (void)kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        return 1;
+    }
+    close(go[1]);
     /* What the test started and did not end goes with it. The test is not
-     * reaped yet, so its pid is still its group's and no one else's. */
+     * reaped yet, so its pid is still its group's and no one else's; the
+     * guard forgets it before that changes. */
     siginfo_t si;
     while (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT) < 0 &&
            errno == EINTR) {}
     (void)kill(-pid, SIGKILL);
-    g_test_pid = 0;
-    end_signals_restore(old);
+    (void)guard_tell(0);
     int st = 0;
     pid_t w;
     while ((w = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
@@ -904,19 +1002,29 @@ int stm_test_run_isolated(const stm_test_entry *e)
     /* After the child is gone: what it wrote is in the pipe or never will
      * be (a process the test started may still hold the write end). */
     uint64_t ident[2];
-    unsigned char msg[1 + sizeof ident + 1];
-    size_t got = 0;
+    unsigned char id[sizeof ident], buf[64];
+    size_t id_got = 0;
+    bool id_next = false, returned = false, failed = false;
     (void)fcntl(done[0], F_SETFL, O_NONBLOCK);
-    for (ssize_t r; got < sizeof msg &&
-         (r = read(done[0], msg + got, sizeof msg - got)) > 0; )
-        got += (size_t)r;
+    for (ssize_t r; (r = read(done[0], buf, sizeof buf)) > 0; ) {
+        for (ssize_t i = 0; i < r; i++) {
+            if (id_next) {
+                id[id_got++] = buf[i];
+                id_next = id_got < sizeof id;
+            } else if (buf[i] == 'I') {
+                id_next = id_got == 0;
+            } else if (buf[i] == 'R') {
+                returned = true;
+            } else {
+                failed = true;
+            }
+        }
+    }
     close(done[0]);
-    bool made = got >= 1 + sizeof ident && msg[0] == 'I';
-    size_t at = made ? 1 + sizeof ident : 0;
-    bool returned = got > at && msg[at] == 'R';
+    bool made = id_got == sizeof id;
     /* The child is gone: the holder it made goes too, however it ended. */
     if (made) {
-        memcpy(ident, msg + 1, sizeof ident);
+        memcpy(ident, id, sizeof ident);
         struct stat expect;
         memset(&expect, 0, sizeof expect);
         expect.st_dev = (dev_t)ident[0];
@@ -924,11 +1032,14 @@ int stm_test_run_isolated(const stm_test_entry *e)
         char top[sizeof g_test_top];
         if (test_dir_name(top, sizeof top, (long)pid, -1)) rm_path(top, &expect);
     }
-    if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && returned) {
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && returned && !failed) {
         fprintf(stderr, "ok    %s (%.1f ms)\n", e->t_label, ms);
         return 0;
     }
-    if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && returned)
+        fprintf(stderr, "FAIL  %s (%.1f ms; an assertion failed in a process "
+                "it started)\n", e->t_label, ms);
+    else if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
         fprintf(stderr, "FAIL  %s (%.1f ms; exit 0 before the test returned)\n",
                 e->t_label, ms);
     else if (WIFEXITED(st) && WEXITSTATUS(st) == CHILD_ASSERTS_FAILED)

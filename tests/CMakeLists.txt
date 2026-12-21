@@ -39,7 +39,7 @@ stm_add_test(test_types      test_types.c)
 stm_add_test(test_tharness   test_tharness.c)
 stm_add_test(test_tharness_own_dir test_tharness_own_dir.c)
 # The runner's canary, judged by ctest: its exit status must be a failure,
-# and its count must show five failures and the pass after them. Isolated
+# and its count must show six failures and the pass after them. Isolated
 # whatever the environment says (the in-process run would die at its
 # signal test).
 add_executable(tharness_canary tharness_canary.c)
@@ -50,7 +50,7 @@ set_tests_properties(tharness_canary_fails PROPERTIES
     WILL_FAIL TRUE TIMEOUT 60 ENVIRONMENT "STM_TEST_NOFORK=0")
 add_test(NAME tharness_canary_counts COMMAND tharness_canary)
 set_tests_properties(tharness_canary_counts PROPERTIES
-    PASS_REGULAR_EXPRESSION "-- 1 passed, 5 failed" TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "-- 1 passed, 6 failed" TIMEOUT 60
     ENVIRONMENT "STM_TEST_NOFORK=0")
 # And the in-process runner's (STM_TEST_NOFORK=1), with the cases one
 # process survives.

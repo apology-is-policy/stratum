@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* The runner's canary, judged by ctest rather than by the runner: five
+/* The runner's canary, judged by ctest rather than by the runner: six
  * tests that must fail, each a different way, and one after them that
  * must pass. A runner whose exit status or isolation broke would read
  * every suite green, test_tharness's own included. */
@@ -18,10 +18,11 @@ STM_TEST(canary_a_death_by_a_signal) {
     (void)raise(SIGTERM);
 }
 
-STM_TEST(canary_an_exit_0_after_a_failed_assertion) {
-    STM_ASSERT_TRUE(false);
-    exit(0);
-}
+STM_TEST(canary_an_exit_0_before_the_test_returned) { exit(0); }
+
+static void fails(void) { STM_ASSERT_TRUE(false); }
+
+STM_TEST(canary_a_failure_as_its_process_exits) { (void)atexit(fails); }
 
 static void *fails_late(void *arg)
 {
