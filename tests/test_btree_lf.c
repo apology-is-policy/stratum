@@ -1279,6 +1279,7 @@ static void *reader_hot(void *a_)
 
     uint64_t s = (uint64_t)a->seed;
     while (!atomic_load(a->stop)) {
+        (void)stm_plant_read();
         s += 0x9E3779B97F4A7C15ull;
         uint32_t key_i = (uint32_t)((s >> 3) & 0x1F);
         char kbuf[8];
@@ -1302,6 +1303,7 @@ static void *writer_hot(void *a_)
 
     uint64_t s = (uint64_t)a->seed;
     for (int i = 0; i < 2000 && !atomic_load(a->stop); i++) {
+        if (i == 1000 && a->seed == 99) stm_plant_write();
         s += 0x9E3779B97F4A7C15ull;
         uint32_t key_i = (uint32_t)((s >> 3) & 0x1F);
         char kbuf[8];

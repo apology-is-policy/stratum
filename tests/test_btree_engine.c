@@ -3322,6 +3322,7 @@ static void *lf2_reader_thread(void *arg)
         ;
     stm_ebr_enter(me);
     for (uint32_t i = 0; i < c->iters; i++) {
+        (void)stm_plant_read();
         const char *k = c->keys[i % c->n_keys];
         bool   found = false; void *val = NULL; size_t vl = 0;
         stm_status s = stm_btree_engine_lookup_concurrent(c->eng, me, k,
@@ -3364,6 +3365,7 @@ static void *lf2_writer_thread(void *arg)
     while (atomic_load_explicit(c->go, memory_order_acquire) == 0u)
         ;
     for (uint32_t i = 0; i < c->iters; i++) {
+        if (i == 10u) stm_plant_write();
         /* A commit of a clean tree writes no node. The concurrent insert,
          * as every production write is: the serial one moves a leaf's
          * entries in place, under the readers. */

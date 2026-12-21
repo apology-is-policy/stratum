@@ -1258,6 +1258,7 @@ static void *rc6_reader_main(void *arg)
     rc6_reader_arg *a = arg;
     uint8_t out[4096];
     while (!atomic_load(a->stop)) {
+        (void)stm_plant_read();
         uint64_t p0 = atomic_load(a->phase);
         size_t   got = 0;
         stm_status rc = stm_sync_read_extent(a->s, a->ds, 1u, 0u,
@@ -1319,6 +1320,7 @@ STM_TEST(corvus_rc6_readers_vs_evict_hammer) {
     }
 
     for (int c = 0; c < RC6_CYCLES; c++) {
+        if (c == RC6_CYCLES / 2) stm_plant_write();
         STM_ASSERT_OK(stm_sync_evict_dek(s2, ds_ev));
         atomic_fetch_add(&phase, 1);      /* ODD: evicted AND returned */
         usleep(200);

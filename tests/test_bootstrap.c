@@ -2320,6 +2320,7 @@ static void *stats_reader_thread(void *arg)
     stats_reader *r = arg;
     uint64_t last_gen = 0;
     while (!atomic_load(&r->stop)) {
+        (void)stm_plant_read();
         stm_bootstrap_stats st;
         if (stm_bootstrap_stats_get(r->a, &st) != STM_OK ||
             st.allocated_nodes > st.total_nodes ||
@@ -2365,6 +2366,7 @@ STM_TEST(bootstrap_stats_read_beside_its_writer) {
         STM_ASSERT_OK(stm_bootstrap_commit_defer_stage(a));
         stm_bootstrap_commit_defer_finalize(a);
     }
+    stm_plant_write();
     STM_ASSERT_OK(stm_bootstrap_commit(a, gen));   /* sweeps the last round */
     /* A sanitizer sees a race only when the reader's access is in its shadow
      * at the write, so each rare writer runs eight times. */

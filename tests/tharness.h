@@ -74,6 +74,8 @@ void stm_test_info  (const char *fmt, ...);
  * Linux and by clang on macOS). Nothing in any other build, where a denser loop
  * meets more of the writer's states. */
 void stm_test_race_pause(void);
+int stm_plant_read(void);
+void stm_plant_write(void);
 int  stm_test_run_all(const char *suite_name);
 
 /* Run one test and report it; 1 if it failed. */

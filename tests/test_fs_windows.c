@@ -77,6 +77,7 @@ static void *churn_reader_thread(void *arg)
 {
     churn_reader *r = arg;
     while (!atomic_load(&r->stop)) {
+        (void)stm_plant_read();
         struct stm_inode_value v;
         stm_status s = stm_fs_stat(r->fs, r->ds, r->ino, &v);
         uint64_t got = 0;
@@ -137,6 +138,7 @@ static void churn_at_the_wall(const char *name, bool reader)
     STM_ASSERT_EQ(churn_fill(fs, ds, root, 'f', N, &last), (unsigned)N);
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, "s", 1, &snap));
+    stm_plant_write();
     char nm[16];
     for (unsigned i = 0; i < N; i++) {
         int nl = snprintf(nm, sizeof nm, "f%u", i);

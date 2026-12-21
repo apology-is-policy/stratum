@@ -1242,6 +1242,7 @@ static void *ds_unwind_walk_thread(void *arg)
     ds_unwind_race *c = arg;
     ds_unwind_walker = true;
     while (!atomic_load(&c->stop)) {
+        (void)stm_plant_read();
         (void)stm_extent_iter_ds(stm_sync_extent_index(c->sync),
                                  (uint64_t)atomic_load(&c->target),
                                  ds_unwind_record, NULL);
@@ -1277,6 +1278,7 @@ STM_TEST(fs_a_failed_clone_unwinds_without_freeing_a_walked_engine)
         char nm[16];
         snprintf(nm, sizeof nm, "c%d", k);
         uint64_t cid = 0;
+        if (k == 1) stm_plant_write();
         if (stm_fs_create_clone(fs, 1, nm, snap, &cid) != STM_OK) failed++;
         usleep(25000);
     }
@@ -1435,6 +1437,7 @@ static void *ds_race_walker(void *arg)
     ds_send_race *c = arg;
     ds_is_walker = true;
     while (!atomic_load(&c->stop)) {
+        (void)stm_plant_read();
         unsigned records = 0;
         atomic_store(&c->last_walk,
                      (int)stm_extent_iter_ds(stm_sync_extent_index(c->sync), c->ds,
@@ -1477,6 +1480,7 @@ STM_TEST(fs_destroy_frees_no_engine_under_a_live_walk)
     STM_ASSERT(pthread_create(&rt, NULL, ds_race_reclaimer, &c) == 0);
     while (atomic_load(&c.walk_rounds) < 2u) usleep(1000);
     const unsigned records_before = atomic_load(&c.last_records);
+    stm_plant_write();
     atomic_store(&c.destroying, true);
     stm_fs_destroy_report rep;
     stm_status drc = stm_fs_destroy_dataset(fs, p.b, &rep);

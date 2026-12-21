@@ -1,0 +1,54 @@
+# THROWAWAY: how often ThreadSanitizer reports one plain write beside each witness's reading loop, with and without its pause.
+name: dqm
+on:
+  push:
+    branches: ['ci/dqm-**']
+jobs:
+  one:
+    name: ${{ matrix.os }} / ${{ matrix.cc }} / ${{ matrix.part }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [a, b]
+        os: [ubuntu-24.04, macos-15]
+        cc: [gcc, clang]
+        exclude: [{os: macos-15, cc: gcc}]
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          { sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d || true; } | sudo xargs -r rm -f
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential clang ninja-build pkg-config cmake
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/s.tgz https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz
+          tar xzf /tmp/s.tgz -C /tmp && cd /tmp/libsodium-1.0.20 && ./configure --prefix=/usr/local --disable-debug >/dev/null && make -j"$(nproc)" >/dev/null && sudo make install >/dev/null && sudo ldconfig
+      - name: deps (macOS)
+        if: runner.os == 'macOS'
+        run: brew update >/dev/null && brew install cmake ninja pkg-config libsodium
+      - name: build
+        run: |
+          CC=${{ matrix.cc }} cmake -B build -S . -GNinja -DSTM_SANITIZE=tsan -DSTM_ENABLE_IOURING=OFF -DSTM_ENABLE_PQ=OFF
+          cmake --build build --target test_bootstrap test_fs_windows test_corvus_mount test_fs_destroy test_sync_multi test_btree_engine test_btree_lf
+      - name: measure
+        shell: bash
+        run: |
+          set +e +o pipefail   # a report ends the program with 66
+          A="test_bootstrap:bootstrap_stats_read_beside_its_writer:20 test_corvus_mount:corvus_rc6_readers_vs_evict_hammer:20 test_fs_destroy:fs_destroy_frees_no_engine_under_a_live_walk:20 test_btree_lf:btree_lf_reader_heavy_stress:20"
+          B="test_fs_destroy:fs_a_failed_clone_unwinds_without_freeing_a_walked_engine:20 test_sync_multi:sync_multi_pool_lock_rwlock_concurrent_readers:20 test_btree_engine:engine_lf2_concurrent_reader_vs_commit:20 test_fs_windows:fs_churn_at_the_wall_beside_a_wait_free_reader:5"
+          [ ${{ matrix.part }} = a ] && L=$A || L=$B
+          for w in $L; do
+            IFS=: read -r x t n <<< "$w"
+            for o in 0 1; do
+              rep=0; bad=0; none=0; s=$SECONDS
+              for i in $(seq 1 $n); do
+                DQ_PAUSE=$o STM_TEST_ONLY=$t TSAN_OPTIONS=exitcode=0 build/tests/$x > one.log 2>&1; rc=$?
+                grep -q 'SUMMARY.*\(plant\|stm_plant\)' one.log && rep=$((rep+1))
+                [ $rc != 0 ] && { bad=$((bad+1)); grep -E 'FAIL|no test in|SUMMARY' one.log | head -4; }
+                grep -q '1 passed' one.log || none=$((none+1))
+                [ $i -le 3 ] && grep -E 'info:' one.log | head -2
+              done
+              echo "RESULT ${{ matrix.os }} ${{ matrix.cc }} $t pause=$o runs=$n reported=$rep rc_not_0=$bad not_passed=$none s=$((SECONDS-s))"
+            done
+          done

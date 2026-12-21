@@ -674,10 +674,13 @@ void stm_test_fail(const char *file, int line, const char *fmt, ...)
 
 void stm_test_race_pause(void)
 {
-#ifdef THARNESS_TSAN
-    (void)usleep(1);
-#endif
+    const char *k = getenv("DQ_PAUSE");
+    if (k && *k == '1') (void)usleep(1);
 }
+
+static int g_plant;
+int stm_plant_read(void) { return g_plant; }
+void stm_plant_write(void) { g_plant++; }
 
 __attribute__((format(printf, 1, 2)))
 void stm_test_info(const char *fmt, ...)

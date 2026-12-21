@@ -3321,6 +3321,7 @@ static void *stress_commit_thread(void *arg) {
 static void *stress_reserve_thread(void *arg) {
     stress_ctx *c = arg;
     while (!atomic_load(&c->stop)) {
+        (void)stm_plant_read();
         uint64_t paddrs[2] = { 0 };
         stm_status rs = stm_sync_reserve_mirror(c->s, 1u, 2u, paddrs);
         if (rs == STM_OK) {
@@ -3355,8 +3356,9 @@ STM_TEST(sync_multi_pool_lock_rwlock_concurrent_readers) {
     STM_ASSERT_EQ(pthread_create(&t_reserve, NULL,
                                     stress_reserve_thread, &c), 0);
 
-    /* Burn ~200ms — enough cycles to surface race hazards under TSan. */
-    usleep(200 * 1000);
+    usleep(100 * 1000);
+    stm_plant_write();
+    usleep(100 * 1000);
 
     atomic_store(&c.stop, 1);
     pthread_join(t_commit, NULL);
