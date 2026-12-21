@@ -14,7 +14,10 @@
 (* as sync.c does, and asks of every state a kill, a power loss, a failed  *)
 (* write or flush, or an absent device can leave whether an open that      *)
 (* reads every device still mounts, a whole tree, and no older one than    *)
-(* was acknowledged.                                                       *)
+(* was acknowledged. And, of a pool that tolerates one, whether an open    *)
+(* still answers, read-only at least, once a device is gone for good       *)
+(* (OneGone): its vote counts for any content too, and with a slot torn    *)
+(* on another it makes the two that refuse a pool of three.                *)
 (*                                                                         *)
 (* One roster of N devices. A copy is what it reads as (c) and the set of  *)
 (* what its medium may hold (m): a write adds its content and "torn" to    *)
@@ -36,15 +39,16 @@
 (*  - KeepHalf: a commit tried again does not write the half a barrier     *)
 (*    confirmed (sync.c, res_on_medium): the other two copies went with a  *)
 (*    final that failed, and are the ones in doubt.                        *)
+(*  - FinalInRounds: a commit's final is written as an open's claim is.    *)
+(*    The code does on three devices or more. In one round, on a pool that  *)
+(*    can do without a device, a cut tears the slot of the one written, and *)
+(*    the pool may lose one that has the final before the next open.        *)
 (*  - OpenOrder: the order in which an open's level, and then its claim,   *)
-(*    go through the devices, by what each one's slot of the gen reads as  *)
-(*    before the first is written (stm_sb_ub_slot_class): "classes", those *)
-(*    that hold another content, those that may hide one, the rest, each   *)
-(*    in slot order. "classes back" takes the rest from the last slot, as  *)
-(*    nothing hangs on it. "rivals" is that without the second class, and  *)
-(*    "slots" is slot order alone; both leave a stuck pool.                *)
-(*    A commit goes through them in slot order, and its final is one round *)
-(*    whatever another device did.                                         *)
+(*    go through the devices: "rivals", those whose slot of the gen holds  *)
+(*    another content before the first is written (stm_sb_ub_slot_rival),  *)
+(*    then the rest, each in slot order. "rivals back" takes the rest from *)
+(*    the last slot, as nothing hangs on it. "slots" is slot order alone.  *)
+(*    A commit goes through them in slot order.                            *)
 (*  - HoldersAlone: a copy that holds the bytes is in a first round only   *)
 (*    when all four do (mount.c, sb_choose_half).                          *)
 (* The ring is not modelled as one: with MaxLap = 1 a device starts with   *)
@@ -64,7 +68,7 @@ EXTENDS Integers, FiniteSets, Sequences
 
 CONSTANTS N, MaxOpens, MaxCommits, MaxFaults, MaxAbsent, MaxGen,
           OpenReadsMedium, ClaimInRounds, HalfReservation, SameHalf,
-          KeepHalf, HoldersAlone, OpenOrder,
+          KeepHalf, HoldersAlone, FinalInRounds, OpenOrder,
           MaxLap, RewriteTears,
           SlotTogether      \* a cut's copies of one slot fare alike (a smaller model)
 
@@ -137,7 +141,9 @@ SlotRead(d, g) ==
 
 Refuse(why) == [ok |-> FALSE, why |-> why]
 
-Pick(absent) ==
+\* `lean`: an open that writes nothing may take a gen the absent devices could
+\* have confirmed.
+Pick(absent, lean) ==
     LET Read   == Dev \ absent
         unk    == Cardinality(absent)
         new    == [d \in Read |-> Newest(d)]
@@ -152,18 +158,19 @@ Pick(absent) ==
         Unseen(g) == Hid(g) >= Quorum
         Unsure(g) == /\ N # Quorum /\ Hid(g) > N - Quorum
                      /\ \E x \in Possible(g) : Votes(g, x) + unk < Quorum
-        Stops  == {g \in 0 .. vqg : Possible(g) # {} \/ Unseen(g)}
+        Above  == {g \in vqg + 1 .. Reach(Quorum - unk) :
+                     g >= top - 1 /\ (Possible(g) # {} \/ Unseen(g))}
+        auth   == IF unk > 0 /\ Above # {} THEN Max(Above) ELSE vqg
+        Stops  == {g \in 0 .. auth : Possible(g) # {} \/ Unseen(g)}
         tg     == Max(Stops)
     IN  IF vqg < 0 THEN Refuse("no quorum")
-        ELSE IF /\ unk > 0
-                /\ \E g \in vqg + 1 .. Reach(Quorum - unk) :
-                      g >= top - 1 /\ (Possible(g) # {} \/ Unseen(g))
+        ELSE IF auth > vqg /\ ~lean
              THEN Refuse("read-only: leans on an absent device")
-        ELSE IF top > vqg + 1 THEN Refuse("a device is past the quorum")
+        ELSE IF top > auth + 1 THEN Refuse("a device is past the quorum")
         ELSE IF Stops = {} THEN Refuse("nothing was acknowledged")
         ELSE IF Cardinality(Possible(tg)) > 1 THEN Refuse("two contents")
         ELSE IF Unseen(tg) \/ Unsure(tg) THEN Refuse("the hidden slots decide")
-        ELSE [ok |-> TRUE, auth |-> vqg, gen |-> tg,
+        ELSE [ok |-> TRUE, auth |-> auth, gen |-> tg,
               what |-> CHOOSE x \in Possible(tg) : TRUE]
 
 -----------------------------------------------------------------------------
@@ -248,14 +255,11 @@ First(d, g, x) ==
     IN  {i \in Of : Cardinality({e \in Of : Before(e, i)}) < 2}
 
 \* The devices in the order an open that is to write x at gen g takes them.
-Class(d, g, x) == IF \E i \in Copy : Held(disk[d].c[g][i]) /\ disk[d].c[g][i] # x THEN 0
-                  ELSE IF SlotRead(d, g) = Torn THEN 1 ELSE 2
+Rival(d, g, x) == \E i \in Copy : Held(disk[d].c[g][i]) /\ disk[d].c[g][i] # x
 OrderOf(g, x) ==
-    LET K(d) == IF OpenOrder = "slots" THEN 0
-                ELSE IF OpenOrder = "rivals" /\ Class(d, g, x) = 1 THEN 2 ELSE Class(d, g, x)
-        Back == OpenOrder \in {"rivals", "classes back"}
+    LET K(d) == IF OpenOrder # "slots" /\ Rival(d, g, x) THEN 0 ELSE 1
         Before(e, d) == \/ K(e) < K(d)
-                        \/ K(e) = K(d) /\ (IF Back /\ K(d) = 2 THEN e > d ELSE e < d)
+                        \/ K(e) = K(d) /\ (IF OpenOrder = "rivals back" /\ K(d) = 1 THEN e > d ELSE e < d)
     IN  [k \in Dev |-> CHOOSE d \in Dev : Cardinality({e \in Dev : Before(e, d)}) = k - 1]
 
 InRounds(d, g, x) == LET S == First(d, g, x)
@@ -272,7 +276,9 @@ Rounds(d) ==
            LET x == <<"final", at.tree, 0>>
                rest == IF HalfReservation /\ d \in at.resok
                        THEN {<<at.gen - 1, Copy \ at.half[d], at.what>>} ELSE {}
-           IN  <<{<<at.gen, Copy, x>>} \cup rest>>
+               R == InRounds(d, at.gen, x)
+           IN  IF FinalInRounds THEN <<R[1] \cup rest, R[2]>>
+               ELSE <<{<<at.gen, Copy, x>>} \cup rest>>
 
 Writing == at.pc \in {"level", "claim", "barrier", "final"} /\ at.d <= N
 Next_(ok) == [at EXCEPT !.d = @ + 1, !.ok = @ + (IF ok THEN 1 ELSE 0)]
@@ -368,7 +374,7 @@ Open ==
     /\ \E A \in Absences :
          /\ faults' = IF Tied /\ A # {} THEN [faults EXCEPT !.dev = CHOOSE d \in A : TRUE]
                       ELSE faults
-         /\ LET p == Pick(A) IN
+         /\ LET p == Pick(A, FALSE) IN
             /\ p.ok /\ p.auth + 1 <= MaxGen
             /\ LET x == IF p.gen = p.auth THEN p.what ELSE <<"level", p.what[2], 0>>
                IN  at' = [Down EXCEPT !.pc = "level", !.absent = A, !.gen = p.auth,
@@ -382,7 +388,7 @@ PowerLoss == ~OpenReadsMedium /\ at.pc = "down" /\ Ends(disk)
 \* The model's end: its opens are used up, or its generations.
 Terminating ==
     /\ at.pc = "down"
-    /\ opens = MaxOpens \/ LET p == Pick({}) IN p.ok /\ p.auth = MaxGen
+    /\ opens = MaxOpens \/ LET p == Pick({}, FALSE) IN p.ok /\ p.auth = MaxGen
     /\ UNCHANGED vars
 
 Next == Skip \/ Write \/ Reserve \/ Asked \/ Commit \/ Close \/ Open \/ PowerLoss \/ Terminating
@@ -401,17 +407,24 @@ TypeOK ==
 
 \* With every device there, an open mounts: nothing the pool's own writes
 \* left refuses every later open.
-NeverStuck == at.pc = "down" => Pick({}).ok
+NeverStuck == at.pc = "down" => Pick({}, FALSE).ok
+
+Whole(p) == p.what[2] \notin freed
+Newer(p) == /\ p.auth >= pub.gen /\ p.gen >= pub.gen
+            /\ (p.gen = pub.gen => p.what[2] = pub.tree)
+
+\* With one gone for good, the bad one if there is one, an open answers: the
+\* pool's data can be read, and copied off or the device replaced.
+OneGone ==
+    at.pc = "down" /\ N > Quorum =>
+        \A d \in {e \in Dev : faults.dev \in {0, e}} :
+            LET p == Pick({d}, TRUE) IN p.ok /\ Whole(p) /\ Newer(p)
 
 \* Whatever device is absent, an open that mounts takes a whole tree, and
 \* nothing older than what was acknowledged.
 MountIntact ==
-    at.pc = "down" => \A A \in Absences :
-        LET p == Pick(A) IN p.ok => p.what[2] \notin freed
+    at.pc = "down" => \A A \in Absences : LET p == Pick(A, FALSE) IN p.ok => Whole(p)
 MountKeepsAcked ==
-    at.pc = "down" => \A A \in Absences :
-        LET p == Pick(A) IN
-        p.ok => /\ p.auth >= pub.gen /\ p.gen >= pub.gen
-                /\ (p.gen = pub.gen => p.what[2] = pub.tree)
+    at.pc = "down" => \A A \in Absences : LET p == Pick(A, FALSE) IN p.ok => Newer(p)
 
 =============================================================================
