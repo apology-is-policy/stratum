@@ -108,10 +108,15 @@ stm_status stm_bdev_open(const char *path,
     return STM_EBACKEND;
 }
 
+static bool usable(const stm_bdev *d)
+{
+    return !d->ops->usable || d->ops->usable(d);
+}
+
 void stm_bdev_close(stm_bdev *d)
 {
     if (!d) return;
-    pthread_mutex_destroy(&d->flush_lock);
+    if (usable(d)) pthread_mutex_destroy(&d->flush_lock);
     d->ops->close(d);
     /* Backend's close frees the struct. */
 }
@@ -302,6 +307,7 @@ static stm_status flush_locked(stm_bdev *d, bool data_alone)
 
 static stm_status flush(stm_bdev *d, bool data_alone)
 {
+    if (!usable(d)) return STM_EIO;
     pthread_mutex_lock(&d->flush_lock);
     stm_status s = flush_locked(d, data_alone);
     pthread_mutex_unlock(&d->flush_lock);
@@ -321,7 +327,7 @@ static void loss_known_locked(stm_bdev *d)
 
 void stm_bdev_flush_loss_known(stm_bdev *d)
 {
-    if (!d) return;
+    if (!d || !usable(d)) return;
     pthread_mutex_lock(&d->flush_lock);
     loss_known_locked(d);
     pthread_mutex_unlock(&d->flush_lock);
@@ -341,7 +347,7 @@ uint64_t stm_bdev_flush_fails(const stm_bdev *d)
 
 void stm_bdev_settle(stm_bdev *d)
 {
-    if (!d || d->read_only) return;
+    if (!d || d->read_only || !usable(d)) return;
     pthread_mutex_lock(&d->flush_lock);
     /* A write counts as it begins and as it ends, so one made meanwhile leaves
      * the device unsettled. */
@@ -450,6 +456,7 @@ stm_status stm_bdev_barrier_defer_end(stm_bdev *d)
     bool pending = atomic_exchange_explicit(&d->barrier_pending, false,
                                               memory_order_relaxed);
     if (d->read_only) return STM_OK;
+    if (!usable(d)) return STM_EIO;
     pthread_mutex_lock(&d->flush_lock);
     stm_status s = pending ? flush_locked(d, false) : STM_OK;
     /* One of this window's own, or one before it that took the error of a

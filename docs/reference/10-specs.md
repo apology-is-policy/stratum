@@ -515,7 +515,8 @@ a flush that failed leaves the set, and no later flush writes that page. One
 roster; a commit and the opens as sync.c writes them, device after device; a
 kill or a power loss at any flush. `NeverStuck`: with every device there an
 open mounts. `OneGone`: with one gone for good, on a pool that can do without
-one, an open answers, read-only at least. `MountIntact` and `MountKeepsAcked`: it
+one, an open answers, read-only at least. Where a cfg has a fault or a lap that
+one is the bad device; `ubcopies_absent.cfg` does not ask it. `MountIntact` and `MountKeepsAcked`: it
 mounts a whole tree, none
 older than was acknowledged. OPEN-BUGS (eq), (ew); the rules are in 07-sb-sync, "A
 slot's copies in flight".
@@ -567,7 +568,9 @@ different devices that each fail once are past what three tolerate, and the
 rules do not hold there. Not modelled: a roster change, whose commit writes the
 devices in another order and carries a second roster (`roster.tla` has the
 rosters and no copies; the cut test's legs add a device to two, and remove one of
-three and of five); a device taken out or back in the middle of a session (its
+three and of five); an open's stop where no quorum is left (the model's open goes
+on to every device: what a stop leaves on them is what a cut there leaves, and the
+answer it gives is the cut test's to ask); a device taken out or back in the middle of a session (its
 slots are as if it had been out from the open on); two of five gone at once, which
 no order of writes survives (07-sb-sync, "What it covers"); a fault, a lap or an
 absence on five devices;

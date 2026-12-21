@@ -632,7 +632,7 @@ static inline uint32_t stm_sb_ring_slot_for_gen(uint64_t gen) {
  * gen is written to it, so an open leaves no second content for it to count
  * for (stm_sb_ub_slot_class). A pool of one device or two writes a final four a
  * flush, one device after another: torn whole it reads as one that may have
- * confirmed, and the device before it holds that final too. */
+ * confirmed, and no content but that final stands at the gen. */
 #define STM_UB_UNWRITTEN_COPIES  2u
 
 /* Minimum device size: 4 × labels + some user-data breathing room.
@@ -1261,10 +1261,9 @@ stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
 
 /*
  * Write the first copies of the slot, and flush nothing. `*half` is the set of
- * their labels: 0 has them chosen here, at most two of the four, those that are
- * torn or do not read before those that lack `ub`'s bytes, and two that hold
- * them only when every copy does; of equals, one at each end of the disk. A
- * caller that tries again before they were flushed passes the set it got, or
+ * their labels: 0 has them chosen here, two always: those that are torn or do not
+ * read before those that lack `ub`'s bytes, and those before the ones that hold
+ * them; of equals, one at each end of the disk. A caller that tries again before they were flushed passes the set it got, or
  * the other two would be in flight beside them. `other` writes the copies the
  * set leaves, once the first are on the medium. STM_OK when each was written;
  * each is attempted.

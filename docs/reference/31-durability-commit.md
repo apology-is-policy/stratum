@@ -463,13 +463,15 @@ change, two of the final's with the reservation's, an fsync, the other two, an
 fsync; whatever another device did:
 07-sb-sync, "A slot's copies in flight"). `_end` fails once a flush of the
 device has failed with data in flight, until the pool is opened again or the
-device was out and back (OPEN-BUGS (eu), (ev); 07-sb-sync, "A flush that
-failed"). All intermediate fsyncs issued inside the commit's
+device was out and back, and when any flush of it failed since the window opened
+(OPEN-BUGS (eu), (ev); 07-sb-sync, "A flush that failed"). All intermediate fsyncs issued inside the commit's
 armed window (bootstrap COW fsyncs, reservation-UB fsyncs) are recorded and
 folded into the data barrier; a clean commit issues zero. Outside a commit
 (`stm_sync_mirror_write`, `stm_sync_evacuation_step`, mount/format) fsyncs
 are immediate as before — the window is armed only inside `stm_sync_commit`,
-under the same lock envelope that excludes every other fsync caller. The
+under the lock envelope that excludes every other fsync caller but one: an
+allocator opened to be attached settles its device under no lock of the pool's
+(07-sb-sync, "A flush that failed"). The
 barrier's strength is the backend's:
 
 ### POSIX backend (`src/block/posix.c`) — host tests

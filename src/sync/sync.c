@@ -1944,7 +1944,11 @@ static stm_status write_ub_to_all_devices(stm_sync *s,
          * P5-4d-α skip. */
         const stm_pool_device *di = stm_pool_device_info(s->pool, (uint16_t)i);
         if (di && di->state == STM_DEV_STATE_FAULTED) continue;
-        if (how == SYNC_UB_OPEN && confirmed + left-- < sync_quorum_n(s)) break;
+        /* A device that takes no write is asked all the same: its answer is how
+         * an open learns that it is read-only. */
+        if (how == SYNC_UB_OPEN && confirmed + left-- < sync_quorum_n(s) &&
+            !stm_bdev_is_read_only(d))
+            continue;
         attempted++;
 
         stm_status sw = sync_put_copies(s, d, i, prototype_ub, slot, how);
