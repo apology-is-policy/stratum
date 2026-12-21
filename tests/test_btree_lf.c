@@ -1287,6 +1287,7 @@ static void *reader_hot(void *a_)
         stm_status st = stm_btree_lf_lookup(a->tree, ebr, kbuf, (size_t)kl,
                                              &out, sizeof out, &vl);
         (void)st;
+        stm_test_race_pause();
     }
 
     stm_ebr_thread_free(ebr);

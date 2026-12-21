@@ -86,6 +86,7 @@ static void *churn_reader_thread(void *arg)
         if (s == STM_OK && got != r->ino) s = STM_ECORRUPT;
         if (s != STM_OK) { r->err = s; break; }
         r->ops++;
+        stm_test_race_pause();
     }
     return NULL;
 }

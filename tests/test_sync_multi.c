@@ -3332,6 +3332,7 @@ static void *stress_reserve_thread(void *arg) {
         /* Some errors (ENOSPC if we exhaust the device, EROFS, etc.)
          * are acceptable under stress; only data races are what this
          * test catches under TSan. */
+        stm_test_race_pause();
     }
     return NULL;
 }

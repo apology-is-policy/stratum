@@ -1241,10 +1241,12 @@ static void *ds_unwind_walk_thread(void *arg)
 {
     ds_unwind_race *c = arg;
     ds_unwind_walker = true;
-    while (!atomic_load(&c->stop))
+    while (!atomic_load(&c->stop)) {
         (void)stm_extent_iter_ds(stm_sync_extent_index(c->sync),
                                  (uint64_t)atomic_load(&c->target),
                                  ds_unwind_record, NULL);
+        stm_test_race_pause();
+    }
     return NULL;
 }
 
@@ -1439,6 +1441,7 @@ static void *ds_race_walker(void *arg)
                                              ds_race_record, &records));
         atomic_store(&c->last_records, records);
         atomic_fetch_add(&c->walk_rounds, 1u);
+        stm_test_race_pause();
     }
     return NULL;
 }

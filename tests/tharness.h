@@ -67,6 +67,13 @@ void stm_test_register(stm_test_entry *e);
 /* Assertion counters — per-test + suite totals. */
 void stm_test_fail  (const char *file, int line, const char *fmt, ...);
 void stm_test_info  (const char *fmt, ...);
+
+/* A turn's pause for a thread that reads in a loop what another writes now and
+ * then. ThreadSanitizer often drops the race of a loop that spins (reported in
+ * 0 to 28 runs of 40; one that sleeps each turn, in all 40, by gcc and clang on
+ * Linux and by clang on macOS). Nothing in any other build, where a denser loop
+ * meets more of the writer's states. */
+void stm_test_race_pause(void);
 int  stm_test_run_all(const char *suite_name);
 
 /* Run one test and report it; 1 if it failed. */

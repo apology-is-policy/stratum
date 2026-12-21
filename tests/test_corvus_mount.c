@@ -1271,6 +1271,7 @@ static void *rc6_reader_main(void *arg)
                 a->violations++;     /* served inside an evicted-stable
                                       * window — the F1 class, live */
         }
+        stm_test_race_pause();
     }
     return NULL;
 }
