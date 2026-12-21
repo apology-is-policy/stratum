@@ -66,3 +66,28 @@ jobs:
       # so a cfg that runs out of time still reports the states it reached.
       - name: ${{ matrix.cfg }}.cfg against ${{ matrix.module }}.tla (${{ matrix.mode }})
         run: python3 tools/tlc-matrix.py ${{ matrix.mode }} /tmp/tla2tools.jar ${{ matrix.cfg }} 20700
+
+  # A red weekly run opens an issue, or comments on the open one: nobody
+  # watches a run no push started. A run a person cancelled says nothing.
+  report:
+    name: TLC heavy / report
+    needs: [matrix, tlc]
+    if: >-
+      !cancelled() && github.event_name == 'schedule' &&
+      (needs.matrix.result != 'success' ||
+      (needs.tlc.result != 'success' && needs.tlc.result != 'skipped'))
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: one open issue names the failing cfgs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: tools/tlc-heavy-issue.sh
