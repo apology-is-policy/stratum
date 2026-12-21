@@ -330,6 +330,8 @@ def cmd_probe(jar, cap):
 
 
 def first_error(text):
+    if CLEAN in text:
+        return "a clean end"
     for line in text.splitlines():
         if line.startswith("Error:") or "is violated" in line or "Deadlock reached" in line:
             return line.strip()[:200]

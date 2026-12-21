@@ -389,7 +389,9 @@ has its own bytes (a guided trace, OPEN-BUGS (ej)). Ignoring a content
 it cannot see (`UnseenCompetes=FALSE`), `quorum_unseen_buggy.cfg` fails
 `MountKeepsPublished`: the claim acknowledged at the gen sits on slots
 the mount cannot read, beside an unknown vote, and the mount takes the
-one orphan it reads.
+one orphan it reads (with `SettleTies=FALSE` as well: the module hides no
+device's newest slot, so the devices whose slot it hides hold the next gen,
+and counted by tree they keep the mount there).
 Past the pool's tolerance the mount refuses a gen whose hidden slots
 decide what could have been acknowledged there (`RefuseUnsure`,
 `Unsure`, votes 210 and 213: more slots hidden or unknown than the
