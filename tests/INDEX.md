@@ -23,11 +23,15 @@ first `stm_test_dir()`, removed at its exit, and reads
 `stm_test_failures()` for its exit status.
 
 The first failed assertion, on any thread, ends its test: what follows it
-would run without what the failed step should have given it. A test is a
-process group of its own, and what is left of the group when the test ends
--- a daemon a failed test had no chance to stop -- is killed; so is the
-test when the runner is told to end (SIGINT, SIGTERM, SIGHUP). In place a
-test goes on after a failure, and its failures are counted.
+would run without what the failed step should have given it. In a process
+the test forked it ends that process, and the test fails whether or not it
+looks at the status. A test is a process group of its own, and what is left
+of the group when the test ends -- a daemon a failed test had no chance to
+stop -- is killed. So is the test when the runner ends first, however it
+does (SIGKILL included): a guard process, in a group of its own, learns the
+test's pid before the test may start, and sees the runner go by a pipe only
+the runner can write. In place a test goes on after a failure, and its
+failures are counted.
 
 At its start a run removes what earlier runs left in `/tmp`
 (`stm_test_sweep_stale`): a holder no process holds locked (60 s after it
