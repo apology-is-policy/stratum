@@ -170,7 +170,7 @@ implementation.
 | `ScanReadsAll` (the pick of a roster reads the devices outside it) | `sync_far`: `sync_scan_run` for the scan's picks, `sync_beside_of_pool` over `stm_pool_open_opts.beside` for the open's | The model's open of an answer is the scan's own pick. In the code it is a pick of its own, which reads the same devices through `beside`; a pool filled by hand has none. |
 | `TiePossible` | `sync_scan_run` (`sync_distinct` over `top` / `poss`) | No runtime witness: the poison refuses every tie reached first. |
 | handle bound (`DevGen(d) > amax + 1`) | `sync_newest_past` in `sync_scan_run` | |
-| `Poison` "acknamed" (`MayAckFrom` and `NamedNear`) | `sync_poisons` | Hidden reads (neither blank nor valid) count as unknown votes. Not a final cut (`CutPast`: `sync_cut_by_a_handle`). |
+| `Poison` "acknamed" (`MayAckFrom` and `NamedNear`) | `sync_poisons` | Hidden reads (neither blank nor valid) count as unknown votes. Not a final cut (`CutPast`: `sync_cut_by_a_handle`). `NamedNear`: by a slot that does not read, too. |
 | `PlainChecks` | `stm_sync_open_ex`, after the roster checks | Runs only with more than one device handle, those beside the pool counted (one handle: the scan would answer the pick). |
 | `AddOldRes`, `RemoveLikeAdd` | `stm_sync_commit` (the reservation's roster fields from `acked_roster`); `sync_write_change(final=false)` | The roster acknowledged is noted by `sync_note_acked` at the claim and at each final. |
 | `FinalNewFirst`, `LeaverLast`, `JointAck` | `sync_write_change(final=true)` | The leaver is written through `leaver_bdev`, captured by `stm_sync_remove_device` / `stm_sync_finish_evacuation` (`sync_leaver_bdev`). |
