@@ -194,7 +194,7 @@ ASSUME /\ Old # {} /\ Old \cap New = {} /\ Dev \subseteq Nat
 
 Q(r) == Cardinality(r) \div 2 + 1
 
-MaxC == 2 + MaxOpens + 2 * (MaxCommits + MaxAdds + MaxRemoves)
+MaxC == 2 + 2 * MaxOpens + 2 * (MaxCommits + MaxAdds + MaxRemoves)
 MaxT == 2 + MaxCommits + MaxAdds + MaxRemoves
 
 MaxOf(S) == CHOOSE x \in S : \A y \in S : y <= x
@@ -327,6 +327,14 @@ Pick(X, H) ==
                                 \A c2 \in big : rep[c] <= rep[c2]>>
 
 Accepts(X, H) == Pick(X, H) # NONE /\ croster[Pick(X, H)[2]] = X
+
+\* PROTOTYPE G2. The pick p of X over H leans on an unknown vote: for its gen
+\* (above VQG, vote 163), or for its content (the devices read that hold it
+\* are short of its roster's quorum, so only an unread one makes it possible).
+Leans(X, H, p) ==
+    \/ p[1] > VQG(X, H)
+    \/ Cardinality({ d \in H \cap croster[p[2]] : ring[d][CGen(p[2])] = p[2] })
+           < Q(croster[p[2]])
 
 \* The scan over handles H: a device it cannot place names no slot.
 \* SH = ScanH(H). Only a device holding an uberblock names a roster.
@@ -558,14 +566,14 @@ PlainOpen(X) ==
            p == Pick(X, H)
        IN  /\ Accepts(X, H)
            /\ PlainChecks => <<X, p[1], p[2]>> \in Answer(H)
-           /\ MountAs(X, p[1], p[2], p[1] > VQG(X, H) \/ Unk(X, H) # {})
+           /\ MountAs(X, p[1], p[2], Leans(X, H, p))
            /\ UNCHANGED <<faulted, dead, s_dead, back>>
 
 \* The scan over any devices the caller hands in.
 ScanOpen(H) ==
     /\ phase = "Down" /\ opens < MaxOpens
     /\ \E t \in Answer(H) :
-          MountAs(t[1], t[2], t[3], t[2] > VQG(t[1], ScanH(H)) \/ Unk(t[1], ScanH(H)) # {})
+          MountAs(t[1], t[2], t[3], Leans(t[1], ScanH(H), <<t[2], t[3]>>))
     /\ UNCHANGED <<faulted, dead, s_dead, back>>
 
 \* The leveling: the session takes <<a, c>> under X and writes c at a.
@@ -576,8 +584,12 @@ LevelAs(X, a, c) ==
     /\ bad_damaged' = (bad_damaged \/ ctree[c] \in damaged)
     /\ opens' = opens + 1
     /\ s_roster' = X /\ s_next' = X /\ s_auth' = a /\ s_tree' = ctree[c]
-    /\ s_gen' = a /\ s_c' = c /\ phase' = "Level"
-    /\ UNCHANGED <<ring, croster, ctree, next_c, next_t, s_fc, added, adds,
+    /\ s_gen' = a /\ phase' = "Level"
+    /\ IF CGen(c) = a THEN s_c' = c /\ UNCHANGED <<croster, ctree, next_c>>
+       ELSE /\ s_c' = next_c /\ next_c' = next_c + 1
+            /\ croster' = [croster EXCEPT ![next_c] = X]
+            /\ ctree' = [ctree EXCEPT ![next_c] = ctree[c]]
+    /\ UNCHANGED <<ring, next_t, s_fc, added, adds,
                    removes, commits, pub_g, pub_c, damaged, faults, ident,
                    swaps, quiet>>
 
@@ -606,7 +618,7 @@ DeadOpen(X) ==
                      <<X, p[1], p[2]>> \in Answer(H)
                /\ s_dead' = D /\ faulted' = faulted \cup D
                /\ UNCHANGED <<dead, back>>
-               /\ IF DeadLevels /\ p[1] > VQG(X, H)
+               /\ IF DeadLevels /\ Leans(X, H, p)
                   THEN LevelAs(X, p[1], p[2])
                   ELSE MountAs(X, p[1], p[2], FALSE)
 
