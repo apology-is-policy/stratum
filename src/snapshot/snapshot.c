@@ -1781,8 +1781,6 @@ static stm_status sp_decode_value(uint64_t id, const uint8_t *in,
     return STM_OK;
 }
 
-/* ---- btree_store vtable ---- */
-
 static inline stm_btree_crypt_ctx sp_make_crypt_ctx(const stm_snapshot_index *idx) {
     stm_btree_crypt_ctx cx = { .metadata_key = idx->metadata_key };
     cx.pool_uuid[0]   = idx->pool_uuid[0];

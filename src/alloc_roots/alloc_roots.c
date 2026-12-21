@@ -125,10 +125,6 @@ static stm_status decode_val(const uint8_t *in, size_t in_len,
     return STM_OK;
 }
 
-/* ========================================================================= */
-/* btree_store vtable: bridge to bootstrap + bdev on device 0.                */
-/* ========================================================================= */
-
 static inline stm_btree_crypt_ctx make_crypt_ctx(const stm_alloc_roots *r)
 {
     stm_btree_crypt_ctx cx = { .metadata_key = r->metadata_key };

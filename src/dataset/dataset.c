@@ -1490,8 +1490,6 @@ static stm_status ds_decode_pool_defaults(const uint8_t *in, size_t in_len,
     return STM_OK;
 }
 
-/* ---- btree_store vtable: bridge to bootstrap + bdev on device 0. ---- */
-
 static inline stm_btree_crypt_ctx ds_make_crypt_ctx(const stm_dataset_index *idx) {
     stm_btree_crypt_ctx cx = { .metadata_key = idx->metadata_key };
     cx.pool_uuid[0]   = idx->pool_uuid[0];

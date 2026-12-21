@@ -544,8 +544,6 @@ static stm_status cas_decode_value(const uint8_t *in, size_t in_len,
     return STM_OK;
 }
 
-/* ---- btree_store vtable ---- */
-
 static inline stm_btree_crypt_ctx cas_make_crypt_ctx(const stm_cas_index *idx) {
     stm_btree_crypt_ctx cx = { .metadata_key = idx->metadata_key };
     cx.pool_uuid[0]   = idx->pool_uuid[0];
@@ -690,7 +688,6 @@ stm_status stm_cas_index_commit(stm_cas_index *idx,
         must_unlock(&idx->lock);
         return ss;
     }
-
 
     stm_status fs = stm_tree_home_free_nodes(&idx->home, committed_gen);
     if (fs != STM_OK) {
