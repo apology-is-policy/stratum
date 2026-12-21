@@ -1290,6 +1290,9 @@ STM_TEST(alloc_unreserve_restores_the_gap) {
     STM_ASSERT_EQ(stm_alloc_data_free_blocks(a),
                   (uint64_t)TEST_DATA_TOTAL_BLOCKS - 8u);
     STM_ASSERT_EQ(stm_alloc_pending_blocks(a), (uint64_t)0);
+    stm_alloc_stats st;
+    STM_ASSERT_OK(stm_alloc_stats_get(a, &st));
+    STM_ASSERT_EQ(st.n_allocated_ranges, 1u);
     STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &q));
     STM_ASSERT_EQ(q, p);
     STM_ASSERT_ERR(stm_alloc_unreserve(a, stm_paddr_make(0, stm_paddr_offset(p) + 1u)),
