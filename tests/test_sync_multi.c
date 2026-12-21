@@ -38,6 +38,7 @@
 #include <stratum/sync.h>
 #include <stratum/sync_testing.h>
 
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -12379,9 +12380,9 @@ STM_TEST(sync_multi_a_half_of_a_reservation_that_fails) {
                                                    : (int)STM_OK);
         STM_ASSERT_EQ(wrote, leg == FIRST ? 1u : 3u);
         /* The commit's data has its barrier there though the half failed. */
-        unsigned before_final = 0;
-        for (size_t j = 0; j < l.n; j++)
-            if (l.w[j].dev == 1 && l.w[j].gen == 3 && before_final == 0)
+        unsigned before_final = UINT_MAX;            /* its first copy's */
+        for (size_t j = l.n; j-- > 0;)
+            if (l.w[j].dev == 1 && l.w[j].gen == 3)
                 before_final = (unsigned)(l.w[j].flushes[1] - l.start[1]);
         STM_ASSERT_EQ(before_final, 1u);
         cut_log_free(&l);
