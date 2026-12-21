@@ -3113,11 +3113,8 @@ static stm_status vops_readdir(void *ctx, uint64_t dir_qid_path,
          *
          * Iterate device slots 0..STM_POOL_DEVICES_MAX, emit only
          * those that have an allocator attached. REMOVED slots and
-         * never-attached slots get skipped via the cheap predicate
-         * (R102 P3-1: stm_fs_alloc_attached avoids the heavy tree-
-         * scan from stm_fs_alloc_stats_get). The 64-slot bound caps
-         * the lock-cycle cost; admin-only diagnostic surface so the
-         * cost is acceptable. */
+         * never-attached slots get skipped (stm_fs_alloc_attached,
+         * R102 P3-1). */
         for (uint16_t did = 0; did < STM_POOL_DEVICES_MAX; did++) {
             bool attached = false;
             stm_status arc = stm_fs_alloc_attached(c->fs, did, &attached);

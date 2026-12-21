@@ -149,11 +149,22 @@ STM_TEST(alloc_free_blocks_counter_matches_scan) {
     stm_bdev *d = open_fresh_device();
     stm_alloc *a = make_fresh_alloc(d);
 
+    /* The counters, as published and as the admission reads them, against
+     * the tree's own entries. */
 #define CHECK_MATCHES()                                                        \
     do {                                                                       \
-        stm_alloc_stats _st;                                                   \
+        stm_alloc_stats _st, _tr;                                              \
         STM_ASSERT_OK(stm_alloc_stats_get(a, &_st));                           \
-        STM_ASSERT_EQ(stm_alloc_data_free_blocks(a), _st.data_free_blocks);    \
+        STM_ASSERT_OK(stm_alloc_stats_scan_for_test(a, &_tr));                 \
+        STM_ASSERT_EQ(_st.data_allocated_blocks, _tr.data_allocated_blocks);   \
+        STM_ASSERT_EQ(_st.data_pending_blocks, _tr.data_pending_blocks);       \
+        STM_ASSERT_EQ(_st.data_free_blocks, _tr.data_free_blocks);             \
+        STM_ASSERT_EQ(_st.n_allocated_ranges, _tr.n_allocated_ranges);         \
+        STM_ASSERT_EQ(_st.n_pending_ranges, _tr.n_pending_ranges);             \
+        STM_ASSERT_EQ(stm_alloc_data_free_blocks(a), _tr.data_free_blocks);    \
+        STM_ASSERT_EQ(stm_alloc_avail_blocks(a), _st.data_avail_blocks);       \
+        STM_ASSERT_EQ(stm_alloc_dirty_reserved(a),                             \
+                      _st.data_dirty_reserved_blocks);                         \
     } while (0)
 
     CHECK_MATCHES();                                        /* fresh: free==total */

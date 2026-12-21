@@ -104,7 +104,7 @@ struct stm_snapshot_index {
     uint64_t        root_gen;
     uint8_t         root_csum[32];
     bool            dirty;
-    bool            boot_lists_unverified;
+    _Atomic bool    boot_lists_unverified;
 
     /* ----- Clone-dependency hook (P6-clone). ----- */
     stm_snapshot_clone_check_cb clone_check_cb;
@@ -2011,17 +2011,11 @@ stm_status stm_snapshot_index_reconcile_mark(stm_snapshot_index *idx,
 }
 
 void stm_snapshot_index_set_boot_lists_unverified(stm_snapshot_index *idx, bool unverified) {
-    must_lock(&idx->lock);
     idx->boot_lists_unverified = unverified;
-    must_unlock(&idx->lock);
 }
 
 bool stm_snapshot_index_boot_lists_unverified(const stm_snapshot_index *idx) {
-    stm_snapshot_index *m = (stm_snapshot_index *)idx;
-    must_lock(&m->lock);
-    bool out = m->boot_lists_unverified;
-    must_unlock(&m->lock);
-    return out;
+    return ((stm_snapshot_index *)idx)->boot_lists_unverified;
 }
 
 stm_status stm_snapshot_index_get_next_id(const stm_snapshot_index *idx,

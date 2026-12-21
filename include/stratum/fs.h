@@ -1899,10 +1899,9 @@ stm_status stm_fs_dataset_iter(stm_fs *fs, stm_dataset_iter_cb cb, void *ctx);
  * fs's stm_sync attach table and returns the same stats struct already
  * exposed by `stm_alloc_stats_get`.
  *
- * Lock posture mirrors `stm_fs_stats_get` (fs.c): takes fs->lock for
- * the dispatch but DOES NOT call FS_GUARD_READ — alloc stats are a
- * diagnostic surface that operators most need exactly when fs is
- * wedged. STM_EROFS does not apply.
+ * As `stm_fs_stats_get`, it takes no fs lock, waits for no commit and
+ * answers on a wedged fs: alloc stats are a diagnostic surface that
+ * operators most need exactly then. STM_EROFS does not apply.
  *
  * Returns:
  *   STM_EINVAL — NULL fs, NULL out, OR device_id >= STM_POOL_DEVICES_MAX
@@ -1922,11 +1921,8 @@ stm_status stm_fs_alloc_stats_get(const stm_fs *fs, uint16_t device_id,
                                      stm_alloc_stats *out);
 
 /*
- * R102 P3-1: lightweight "is an allocator attached at this slot?"
- * predicate. Avoids the full `stm_alloc_stats_get` tree-scan that
- * `stm_fs_alloc_stats_get` triggers — the readdir loop in /debug/
- * allocator-state/ probes 64 slots per call and can ill-afford a
- * 64× tree scan on a fs with millions of allocator entries.
+ * R102 P3-1: "is an allocator attached at this slot?", for the readdir
+ * loop in /debug/allocator-state/, which probes 64 slots per call.
  *
  * Resolves through `stm_sync_alloc(fs->sync, device_id)`; *out is
  * `true` iff a non-NULL allocator handle is attached at the slot.
@@ -3345,6 +3341,11 @@ stm_status stm_fs_fadvise(stm_fs *fs,
 /* Inspection + control.                                                      */
 /* ========================================================================= */
 
+/*
+ * Counter reads: no tree is scanned, and no commit waited for, however
+ * long the device takes over it. The space figures are one moment's, the
+ * sync fields the last commit's to finish. Answers on a wedged fs.
+ */
 STM_MUST_USE
 stm_status stm_fs_stats_get(const stm_fs *fs, stm_fs_stats *out);
 

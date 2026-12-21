@@ -33,6 +33,7 @@
 
 #include <pthread.h>
 #include <stdatomic.h>      /* P7-CAS-14 prop_mutation_gen */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -179,6 +180,8 @@ struct stm_dataset_index {
                                    * moves only the pointer array, never a
                                    * slot. */
     size_t          slots_len;    /* count of allocated slots */
+    _Atomic size_t  n_present;    /* PRESENT slots; changed under `lock`, read
+                                   * without it (stm_dataset_count) */
     size_t          slots_cap;    /* capacity */
     uint64_t        next_id;      /* next id to assign — monotonic */
     uint64_t        current_txg;
@@ -476,6 +479,7 @@ stm_status stm_dataset_index_create(uint64_t current_txg,
     idx->slots[root_slot]->e.flags       = 0;
     idx->slots[root_slot]->e.next_ino    = 0;
     idx->slots[root_slot]->present       = true;
+    idx->n_present++;
 
     idx->next_id     = 2;  /* root = 1 used; next allocation starts at 2 */
     idx->current_txg = current_txg;
@@ -595,6 +599,7 @@ stm_status stm_dataset_create_child(stm_dataset_index *idx,
     s->e.next_ino        = 0;
     s->e.origin_snap_id  = STM_DATASET_NO_ORIGIN;  /* not a clone */
     s->present           = true;
+    idx->n_present++;
 
     *out_id = id;
     idx->dirty = true;
@@ -709,6 +714,7 @@ stm_status stm_dataset_destroy(stm_dataset_index *idx, uint64_t id) {
      * the create rollbacks' datasets never opened one). */
     dataset_engine_close_locked(idx->slots[s]);
     idx->slots[s]->present = false;
+    idx->n_present--;
     idx->dirty = true;
     size_t d = ds_damaged_at(idx, id);
     if (d != (size_t)-1)
@@ -853,17 +859,28 @@ stm_status stm_dataset_lookup_child_by_name(const stm_dataset_index *idx,
     return STM_ENOENT;
 }
 
+static size_t ds_present_locked(const stm_dataset_index *idx) {
+    size_t n = 0;
+    for (size_t i = 0; i < idx->slots_len; i++)
+        if (idx->slots[i]->present) n++;
+    return n;
+}
+
 stm_status stm_dataset_count(const stm_dataset_index *idx,
                                 size_t *out_count) {
     if (!idx || !out_count) return STM_EINVAL;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
     pthread_mutex_t *lock = dataset_lock(idx);
-    must_lock(lock);
-    size_t n = 0;
-    for (size_t i = 0; i < idx->slots_len; i++) {
-        if (idx->slots[i]->present) n++;
+    if (pthread_mutex_trylock(lock) == 0) {
+        const bool same = idx->n_present == ds_present_locked(idx);
+        must_unlock(lock);
+        if (!same) {
+            fprintf(stderr, "dataset count drifted from the slots\n");
+            abort();
+        }
     }
-    *out_count = n;
-    must_unlock(lock);
+#endif
+    *out_count = idx->n_present;
     return STM_OK;
 }
 
@@ -1138,6 +1155,7 @@ stm_status stm_dataset_create_clone(stm_dataset_index *idx,
     s->e.next_ino        = 0;
     s->e.origin_snap_id  = origin_snap_id;
     s->present           = true;
+    idx->n_present++;
 
     *out_id = id;
     idx->dirty = true;
@@ -2897,6 +2915,7 @@ stm_status stm_dataset_index_load_at(stm_dataset_index *idx,
     free(idx->slots);
     idx->slots     = lc.shadow_slots;
     idx->slots_len = lc.shadow_len;
+    idx->n_present = ds_present_locked(idx);
     idx->slots_cap = lc.shadow_cap;
     memcpy(idx->pool_default, lc.shadow_pool_default,
            sizeof idx->pool_default);
