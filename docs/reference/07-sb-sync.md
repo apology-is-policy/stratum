@@ -703,7 +703,9 @@ handle written since and settles it again, one more of each there. A commit:
 none, whatever another device did; one on every device of a roster change. And a
 commit reads the four copies it is about to write over, 4 KiB each, on every
 device (up to three times each while the ring's slots are still blank, the first
-31 commits of a pool): _BENCH.
+31 commits of a pool). On a pool of one device no difference is measured: 35.4 to
+35.8 ms a commit of metadata alone, before and after (`tests/bench_commit.c`, five
+runs of each in turn on a Pi's SD card).
 
 **What it covers.** Of three devices or more, one that fails its writes and
 flushes, now or a lap ago, is out of a session, is taken out of the pool, or all
