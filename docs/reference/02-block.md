@@ -56,9 +56,9 @@ size, which `stm_bdev_resize` moves.
 ```c
 stm_status stm_bdev_read    (d, offset, buf,       len);
 stm_status stm_bdev_write   (d, offset, buf,       len);
+stm_status stm_bdev_write_vouched(d, offset, buf,  len);  // its loss is the caller's to answer for
 stm_status stm_bdev_fsync   (d);
 stm_status stm_bdev_fdatasync(d);
-stm_status stm_bdev_fsync_now(d);                 // a real flush inside a barrier-defer window too
 stm_status stm_bdev_discard (d, offset, len);     // TRIM; STM_ENOTSUPPORTED on unsupported
 stm_status stm_bdev_resize  (d, new_size);        // grow only; ENOTSUPPORTED for non-file
 ```
@@ -116,17 +116,30 @@ layer of a mount can ask (07-sb-sync, "A slot's copies in flight").
 
 **A flush that failed is not forgotten.** A system tells of a lost write once,
 to the first flush after it; the next one succeeds with the write still lost.
-So an fsync or fdatasync that fails, a barrier's own too, latches it, and every
-`stm_bdev_barrier_defer_end` on that device fails `STM_EIO` from then on: no
-commit's data barrier can speak for writes from before it (OPEN-BUGS (eu),
-(ev)). Two calls take the latch back: `stm_bdev_settle`, for an opener reads the
-medium anew; and `stm_bdev_flush_loss_known`, for a caller that knows each write
-the flush may have lost and answers for them. A commit does for its uberblocks,
-which a quorum of the devices stands for; `stm_pool_rejoin_device` for all of
-it, since a device that comes back may hold stale content anyway; and
-`stm_sb_join_device`, since no pool names anything on a device before it joins. A flush
-submitted with `stm_bdev_submit_fsync` latches nothing and drops nothing: its
-status is its callback's, and nothing in `src/` submits one.
+So an fsync or fdatasync that fails, a barrier's own too, with a write in flight
+that nobody vouched for, latches it, and every `stm_bdev_barrier_defer_end` on
+that device fails `STM_EIO` from then on: no commit's data barrier can speak for
+writes from before it (OPEN-BUGS (eu), (ev)). `stm_bdev_flush_losses` counts
+them, and goes on counting whoever answers: an allocator asks it whether the
+tree it wrote may be gone (05-bootstrap-alloc).
+
+- *Vouched* writes (`stm_bdev_write_vouched`) are an uberblock's copies: a
+  quorum of the devices stands for those, and the caller hears of the flush that
+  failed. With nothing else in flight, that flush latches nothing. Data written
+  beside it (a write with no lock held, while a commit's final is flushed) does.
+- In flight is every write made since the last flush that passed. A write still
+  being made as a flush begins may miss it, so that flush makes nothing safe; one
+  submitted with `stm_bdev_submit_write` never counts as ended, and any failed
+  flush after it latches until the loss is known.
+- Two calls take the latch back: `stm_bdev_settle`, for an opener reads the
+  medium anew; and `stm_bdev_flush_loss_known`, for a caller that knows each write
+  the flush may have lost and answers for them. `stm_pool_rejoin_device` does,
+  since a device that comes back may hold stale content anyway and is named with
+  an allocator tree it has; and `stm_sb_join_device`, since no pool names
+  anything on a device before it joins.
+
+A flush submitted with `stm_bdev_submit_fsync` latches nothing and drops
+nothing: its status is its callback's, and nothing in `src/` submits one.
 
 ### Async ops
 
@@ -321,7 +334,7 @@ by bdev's contract:
 
 | Suite | Coverage |
 |---|---|
-| `test_bdev` (see `tests/test_bdev.c`) | Sync roundtrip on file-backed bdev; caps sanity; resize; discard (no-op on file); a flush that failed (fsync, fdatasync, a barrier's own) dropping what is cached and failing every deferred barrier after it, until the loss is taken as known or the device settled; the settle flushing and dropping once until something is written, twice where a flush fails, never on a read-only handle; a read past the end of a file cut under the handle, inside the handle's size, `STM_EIO` from the backend (a partial read that then meets the end, and one wholly past it; one ending at the cut read); a read past the handle's size fails `STM_EIO` before the backend though the file holds bytes there (grown under the handle; wholly past, straddling, wrapping past 2^64), reading nothing and observed by no I/O observer, a read ending at the end and one of no bytes past it accepted, an armed read failure not taken, counted or ranged; a write past the end refused `STM_EINVAL` (a new file's 0 bytes, straddling, wholly past, wrapping past 2^64), counted as no write, the file and caps unchanged, a write ending at the end accepted, read-only answering `STM_EROFS` first; on io_uring, an op cut short whose rest cannot go in (its resubmit refused, or the ring ended before the reap) completing once, `STM_EIO` with no bytes, its rest never run and the device failing from then on; an entry answering any of the four goes back in (a read, a write and an fsync for each, and each rest of a write cut to 512-byte entries; `stm_bdev_iouring_cancel_for_test` puts a NOP in the entry's place and answers the count it had left, so a cancel taken as done leaves the bytes unmoved and a knob that stopped firing shows), 64 entries in a row that move nothing still complete an op and the 65th fails it `STM_EIO` for each answer, once, with the device still taking ops, a part moved starts the count again (280 cancels, 40 per rest); on Linux over a disk (skipped on tmpfs), a read of a file out of the page cache whose thread exits at once completes with its bytes, 16 rounds, its note saying how many met the `-EFAULT` path (`stm_bdev_iouring_putbacks_for_test`; 16 of 16 on a Pi's SD card, where it is red without `-EFAULT` going back in; whether a faster disk meets it is the host's); every rest and retry put in by the device's submitter (four async writes cut to 512-byte entries, each rest cancelled once, reaped by threads that each look once and exit: 56 rests and retries, none put in by another thread, `stm_bdev_iouring_rests_for_test`); on Linux over a disk, a cold read cut into 16 KiB entries reaped by threads that drop the file's pages, look once and exit, 4 rounds, completing with its bytes and no `-EFAULT` or `-ECANCELED` put-back (on a Pi's SD card, with the reaper putting rests in, every round met `-EFAULT` 64 times and failed `STM_EIO`); the submitter's signal mask (`SigBlk` of the thread named `stm-uring-sub`: the program's signals blocked, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP and SIGSYS not; joined by the close); a child forked after the open answering `STM_EIO` to a write, a read, an fsync, an async write, a poll, a wait and a buffer registration, its close returning, and the parent's device holding none of it; eight threads sharing a device with every entry cut to 512 bytes, so one reaps the rest of another's op and may exit as soon as it returns, every rest the submitter's. |
+| `test_bdev` (see `tests/test_bdev.c`) | Sync roundtrip on file-backed bdev; caps sanity; resize; discard (no-op on file); a flush that failed (fsync, fdatasync, a barrier's own) dropping what is cached and failing every deferred barrier after it, until the loss is taken as known or the device settled, where a write nobody vouched for was in flight (beside a vouched one, alone, flushed before, submitted, submitted and then flushed); the settle flushing and dropping once until something is written, twice where a flush fails, never on a read-only handle; a read past the end of a file cut under the handle, inside the handle's size, `STM_EIO` from the backend (a partial read that then meets the end, and one wholly past it; one ending at the cut read); a read past the handle's size fails `STM_EIO` before the backend though the file holds bytes there (grown under the handle; wholly past, straddling, wrapping past 2^64), reading nothing and observed by no I/O observer, a read ending at the end and one of no bytes past it accepted, an armed read failure not taken, counted or ranged; a write past the end refused `STM_EINVAL` (a new file's 0 bytes, straddling, wholly past, wrapping past 2^64), counted as no write, the file and caps unchanged, a write ending at the end accepted, read-only answering `STM_EROFS` first; on io_uring, an op cut short whose rest cannot go in (its resubmit refused, or the ring ended before the reap) completing once, `STM_EIO` with no bytes, its rest never run and the device failing from then on; an entry answering any of the four goes back in (a read, a write and an fsync for each, and each rest of a write cut to 512-byte entries; `stm_bdev_iouring_cancel_for_test` puts a NOP in the entry's place and answers the count it had left, so a cancel taken as done leaves the bytes unmoved and a knob that stopped firing shows), 64 entries in a row that move nothing still complete an op and the 65th fails it `STM_EIO` for each answer, once, with the device still taking ops, a part moved starts the count again (280 cancels, 40 per rest); on Linux over a disk (skipped on tmpfs), a read of a file out of the page cache whose thread exits at once completes with its bytes, 16 rounds, its note saying how many met the `-EFAULT` path (`stm_bdev_iouring_putbacks_for_test`; 16 of 16 on a Pi's SD card, where it is red without `-EFAULT` going back in; whether a faster disk meets it is the host's); every rest and retry put in by the device's submitter (four async writes cut to 512-byte entries, each rest cancelled once, reaped by threads that each look once and exit: 56 rests and retries, none put in by another thread, `stm_bdev_iouring_rests_for_test`); on Linux over a disk, a cold read cut into 16 KiB entries reaped by threads that drop the file's pages, look once and exit, 4 rounds, completing with its bytes and no `-EFAULT` or `-ECANCELED` put-back (on a Pi's SD card, with the reaper putting rests in, every round met `-EFAULT` 64 times and failed `STM_EIO`); the submitter's signal mask (`SigBlk` of the thread named `stm-uring-sub`: the program's signals blocked, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP and SIGSYS not; joined by the close); a child forked after the open answering `STM_EIO` to a write, a read, an fsync, an async write, a poll, a wait and a buffer registration, its close returning, and the parent's device holding none of it; eight threads sharing a device with every entry cut to 512 bytes, so one reaps the rest of another's op and may exit as soon as it returns, every rest the submitter's. |
 | `test_bdev_async` (see `tests/test_bdev_async.c`) | Async submit + poll_completions on POSIX backend; fsync ordering; submit queue saturation; a submit past the end refused at the call with no callback, one ending at the end completing, a write of no bytes past the end fitting, sync and async; a read past the end of a file cut under the handle reaching the backend (no callback before the submit returns) and failing `STM_EIO` with no bytes on every backend; reads and writes the kernel does 512 bytes at a time (`stm_bdev_iouring_short_for_test`, io_uring) completing once, whole: an async read and write, a sync read and a sync write, every short entry used; an op the posix backend took completing with no allocation left after its submit (`stm_bdev_posix_alloc_budget_for_test`), and a submit with none left refused `STM_ENOMEM`; a read past the handle's size (wholly past, straddling, wrapping past 2^64) completing at once with `STM_EIO`, no bytes and kind `STM_OP_READ`, its callback run once, before the submit returns, its buffer never written, though the file holds bytes there, one ending at the end completing. |
 | `test_crash_inject` (separate module) | Uses `stm_bdev_inject_fail_after` to force write/fsync failures and verify sync's rollback + remount paths converge. ~168 cycles; TSan timeout 180s. |
 

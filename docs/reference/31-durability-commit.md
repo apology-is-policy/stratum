@@ -457,12 +457,11 @@ issues exactly **two real barriers per device**: the pre-final-UB data
 barrier (`stm_bdev_barrier_defer_end` — covering the reservation UB's first
 two copies, the staged bootstrap pair, and every phase-3 node write) and the
 final-UB fsync (the reservation's other two copies and the final's four, then
-one fsync; two fsyncs behind a device that did not take the final or is
-FAULTED, and for every final of a roster change; and a third barrier, for the
-reservation, where a device is FAULTED or a slot may hide a vote: 07-sb-sync,
-"A slot's copies in flight"). `_end` fails once any flush of the device has
-failed, until the pool is opened again or the device was out and back
-(OPEN-BUGS (eu), (ev)). All intermediate fsyncs issued inside the commit's
+one fsync, whatever another device did; two for every final of a roster change:
+07-sb-sync, "A slot's copies in flight"). `_end` fails once a flush of the
+device has failed with data in flight, until the pool is opened again or the
+device was out and back (OPEN-BUGS (eu), (ev); 07-sb-sync, "A flush that
+failed"). All intermediate fsyncs issued inside the commit's
 armed window (bootstrap COW fsyncs, reservation-UB fsyncs) are recorded and
 folded into the data barrier; a clean commit issues zero. Outside a commit
 (`stm_sync_mirror_write`, `stm_sync_evacuation_step`, mount/format) fsyncs

@@ -199,7 +199,10 @@ void stm_sync_set_pool_serial(stm_sync *s, const uint8_t serial[16]);
 void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
 
 /*
- * Mount-time open. Scans all labels x commit ring slots and picks the
+ * Mount-time open. Flushes each device opened writable and drops what the
+ * system caches of it (stm_bdev_settle: one flush, a second where that fails),
+ * so that what it reads, and writes over for it, is what a power loss would
+ * leave. Then scans all labels x commit ring slots and picks the
  * authoritative uberblock (vote 166; quorum.tla Mount, roster.tla Pick):
  *   - the gen: of the devices read, a quorum reaches VQG (the quorum-th
  *     highest of their newest gens); a device whose scan refused, or a
@@ -257,7 +260,10 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  *     the gen taken to every device not REMOVED or FAULTED, and requires a
  *     quorum of them written and flushed (quorum.tla LevelLeans, PowerLoss):
  *     what it read may have been made possible by a slot that did not read,
- *     or be in caches alone. No quorum takes it: as for the claim, below;
+ *     or be in caches alone. No quorum takes it: as for the claim, below. It
+ *     goes, and then the claim, first to the devices whose slot of the gen
+ *     holds another content, next to those that may hide a vote, then to the
+ *     rest, two copies and a flush at a time (ubcopies.tla OpenOrder);
  *   - writes a claim at authoritative_gen + 1 to every device not REMOVED
  *     or FAULTED, per the MountGenBump invariant (sync.tla). With quorum,
  *     auth_gen becomes the claim's gen and current_gen the claim's + 2.
@@ -519,7 +525,10 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
  * later flush tells of. Every commit fails STM_EIO at its barrier from then on,
  * a retry too, until the device is out (stm_pool_fail_device: its barrier is
  * not asked for; stm_pool_rejoin_device then takes it back, stale) or the
- * pool is opened again.
+ * pool is opened again. Device 0 and one being evacuated cannot be taken out,
+ * so for those it is the second. A device left out, or back, is named with the
+ * last allocator tree of its own that a flush confirmed (stm_alloc_tree_undo),
+ * and the next commit that writes it brings that up to date.
  *
  * A roster change (specs/roster.tla, vote 164): the pool's live slots
  * against the roster last acknowledged (the open's claim, each final).
