@@ -11038,6 +11038,27 @@ STM_TEST(sync_multi_a_final_a_dead_open_levelled_stands) {
     v5_close(5, b);
 }
 
+/* And before that open claims, one of the three that hold the final is away: short of
+ * its quorum as read, beside the claim on device 1, the final still stands, for only
+ * another roster's content puts such a one out (sync_ub_cuts). */
+STM_TEST(sync_multi_a_final_short_of_a_holder_stands_beside_its_own_rosters_claim) {
+    stm_bdev *b[5] = {0};
+    uint64_t dp = 0, at = 0;
+    five_cut(b, 3, true, &dp);
+    stm_pool_open_opts o;
+    optsn(&o, b, 5);
+    o.devices[1].bdev  = o.devices[3].bdev  = NULL;
+    o.devices[1].state = o.devices[3].state = STM_DEV_STATE_FAULTED;
+    STM_ASSERT_OK(cut_open_dead(&o, b, 5, 4, 0x1Fu, 0xAu));
+    for (size_t i = 0; i < 5; i++) {
+        STM_ASSERT(!holds_gen(b[i], 4));
+        STM_ASSERT_EQ(holds_gen(b[i], 3), i != 3);
+    }
+    STM_ASSERT(five_without(b, 0x10u, false, dp, &at));
+    STM_ASSERT_EQ(at, 3u);
+    v5_close(5, b);
+}
+
 /* A writable open of the five by the scanned roster, which must take gen g though
  * three devices no longer read their slots of the gen below: what they hold of g
  * is enough. The scrub bytes it took. */
