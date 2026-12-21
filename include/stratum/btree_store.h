@@ -246,69 +246,6 @@ stm_status stm_btree_store_verify(uint64_t root_paddr, uint64_t gen,
                                     void *vt_ctx,
                                     const stm_btree_crypt_ctx *cx);
 
-/*
- * Walk the tree rooted at `root_paddr` and call vt->free on every
- * node's paddr with the given `free_gen`. Matches the on-disk tree
- * shape produced by stm_btree_store_serialize (two levels max).
- *
- * Used by allocator commit to reclaim the previous snapshot's nodes
- * after emitting the new one. On-disk state is a fresh tree now —
- * the old paddrs are dead once the new bootstrap commit records
- * the new root.
- *
- * P4-3b: `root_gen` is the gen at which the tree being freed was
- * serialized (NOT the current commit's free_gen). Needed to
- * reconstruct the AEAD nonce for each node we must decrypt to
- * enumerate child paddrs. `cx` is the matching crypt ctx (REQUIRED).
- *
- * R9 P1-2: `expected_root_csum` is REQUIRED (non-NULL, 32 bytes).
- * The root node's ciphertext BLAKE3 is verified against it BEFORE
- * AEAD decrypt — symmetric to `stm_btree_store_deserialize`. Closes
- * the hazard where an in-process corruption of
- * `stm_alloc.current_tree_root` pointing at a different valid
- * encrypted node would cause free_tree to free THAT node's
- * children.
- *
- * Returns STM_ECORRUPT if the tree nodes fail csum or violate the
- * two-level invariant, STM_EBADTAG if AEAD decryption fails,
- * STM_EINVAL if `cx` or `expected_root_csum` is NULL.
- */
-STM_MUST_USE
-stm_status stm_btree_store_free_tree(uint64_t root_paddr, uint64_t root_gen,
-                                      uint64_t free_gen,
-                                      const uint8_t expected_root_csum[32],
-                                      const stm_btree_store_vtable *vt,
-                                      void *vt_ctx,
-                                      const stm_btree_crypt_ctx *cx);
-
-/* #791 mount-reconcile: per-node-paddr callback. Return 0 to continue, nonzero
- * to stop early (walk then returns STM_OK). Signature matches
- * stm_btree_engine_paddr_cb so one relay can feed both walks. */
-typedef int (*stm_btree_store_paddr_cb)(uint64_t paddr, void *ctx);
-
-/*
- * Walk the tree rooted at `root_paddr` (the on-disk shape produced by
- * stm_btree_store_serialize, two levels max) and call `cb` once for every
- * node paddr -- the read-only twin of stm_btree_store_free_tree. Each node is
- * Merkle-verified (against `expected_root_csum` for the root) then AEAD-
- * decrypted (so internal children can be enumerated); a csum/MAC failure
- * aborts with STM_ECORRUPT / STM_EBADTAG before cb sees the unreachable
- * remainder. Needs only `vt->read` + `cx` (never frees). The #791 mount
- * reconcile feeds the reported paddrs to stm_bootstrap_reconcile_mark at the
- * UNIT_BLOCKS span (btree_store nodes are reserved at UNIT_BLOCKS).
- *
- * Returns STM_EINVAL on NULL args / missing read vtable / NULL csum, and
- * propagates read / decrypt errors.
- */
-STM_MUST_USE
-stm_status stm_btree_store_walk_paddrs(uint64_t root_paddr, uint64_t root_gen,
-                                         const uint8_t expected_root_csum[32],
-                                         const stm_btree_store_vtable *vt,
-                                         void *vt_ctx,
-                                         const stm_btree_crypt_ctx *cx,
-                                         stm_btree_store_paddr_cb cb,
-                                         void *cb_ctx);
-
 /* ========================================================================= */
 /* Plaintext trees (the key schema, ARCH 7.7.3).                              */
 /* ========================================================================= */

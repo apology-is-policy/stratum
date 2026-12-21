@@ -316,8 +316,8 @@ sync-layer driver `sync_reconcile_bootstrap`:
 unwalked has its live nodes swept → corruption. The driver walks alloc +
 alloc_roots + keyschema + repair_log + cas + the dataset index (and every
 present dataset's content engine) + the snapshot index (and every snapshot's
-captured content engine, via `stm_btree_store_walk_paddrs` for the btree_store
-trees and `stm_btree_engine_walk_paddrs` for the engines). `freed > 0` on a
+captured content engine): the btree_store trees from the list of nodes each
+index keeps (`tree_home.h`), the engines via `stm_btree_engine_walk_paddrs`. `freed > 0` on a
 clean remount is EXPECTED: a clean unmount leaves its final commit's
 deferred-frees unswept (no next commit), and the reconcile reclaims those dead
 nodes — which is exactly the leak class.

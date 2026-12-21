@@ -187,6 +187,7 @@ top of this file — they're only used here.
 | `test_janus.c` | Janus daemon |
 | `test_keyschema_rotate.c` | Key rotation |
 | `test_keyschema_tree.c` | The key schema past one leaf: its shape and version, damage, space, mounts |
+| `test_tree_home.c` | The indexes that write one tree of what they hold in RAM: a commit over a damaged tree, a commit failing at each write |
 | `test_crash_inject.c` | Crash-injection fuzzer |
 | `test_btree*` | Bε-tree primitives |
 | `test_alloc*` | Allocator |

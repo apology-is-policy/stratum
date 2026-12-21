@@ -1396,8 +1396,7 @@ stm_status stm_bootstrap_free(stm_bootstrap *a, uint64_t paddr, uint32_t nblocks
      * nblocks) is already in PENDING, this is a commit-retry after a
      * transient failure. Update the free_gen stamp to the max (so the
      * later retry's gen wins) and return STM_OK. Callers that emitted
-     * partial frees in a failed free_tree walk can safely retry the
-     * entire walk.
+     * partial frees of a tree can safely free all of it again.
      *
      * Non-identical overlap (different paddr/nblocks but intersecting
      * range) remains a caller bug → STM_EINVAL. */

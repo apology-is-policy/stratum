@@ -21,6 +21,7 @@
 #include <stratum/bootstrap.h>
 #include <stratum/btnode.h>
 #include <stratum/btree_store.h>
+#include <stratum/tree_home.h>
 #include <stratum/crypto.h>
 #include <stratum/super.h>
 
@@ -42,13 +43,6 @@ typedef struct {
     size_t                corvus_dataset_path_len;
 } ks_entry;
 
-/* The nodes of one tree, by paddr. */
-typedef struct {
-    uint64_t *v;
-    size_t    n;
-    size_t    cap;
-} ks_nodes;
-
 struct stm_keyschema {
     stm_bdev       *bdev;     /* borrowed */
     stm_bootstrap  *boot;     /* borrowed */
@@ -64,12 +58,9 @@ struct stm_keyschema {
     uint8_t         root_csum[32];
     uint32_t        root_version;
 
-    /* `nodes`: that root's tree, kept so that no commit reads it back to
-     * free it: the entries are all in RAM, and the commit that rewrites
-     * them is what mends a node gone bad on the device. `fresh`: what the
-     * load or commit under way has read or reserved (KS_STORE_VT). */
-    ks_nodes        nodes;
-    ks_nodes        fresh;
+    /* That tree and its nodes. The entries are all in RAM, and the commit
+     * that rewrites them is what mends a node gone bad on the device. */
+    stm_tree_home   home;
 
     /* R14b P2-1: dirty flag. True when the in-RAM entries have
      * diverged from the durably-persisted root (i.e., a mutation
@@ -386,95 +377,9 @@ void stm_keyschema_close(stm_keyschema *ks)
     if (!ks) return;
     ks_drop(ks, 0, ks->count);
     free(ks->v);
-    free(ks->nodes.v);
-    free(ks->fresh.v);
+    stm_tree_home_close(&ks->home);
     free(ks);
 }
-
-/* ========================================================================= */
-/* Store: the schema's nodes, whole bootstrap units on device 0. A load      */
-/* reads each node of its tree once (btree_store.h) and a commit reserves     */
-/* each once, so `fresh` ends as the tree's nodes.                            */
-/* ========================================================================= */
-
-/* Make room for one more node, so that the add after it cannot fail. */
-static stm_status ks_nodes_room(ks_nodes *l)
-{
-    if (l->n < l->cap) return STM_OK;
-    size_t cap = l->cap ? l->cap * 2u : 8u;
-    uint64_t *v = realloc(l->v, cap * sizeof *v);
-    if (!v) return STM_ENOMEM;
-    l->v   = v;
-    l->cap = cap;
-    return STM_OK;
-}
-
-static stm_status ks_nodes_free(stm_keyschema *ks, const ks_nodes *l,
-                                  uint64_t free_gen)
-{
-    stm_status first = STM_OK;
-    for (size_t i = 0; i < l->n; i++) {
-        stm_status s = stm_bootstrap_free(ks->boot, l->v[i],
-                                            STM_BOOTSTRAP_UNIT_BLOCKS,
-                                            free_gen);
-        if (first == STM_OK) first = s;
-    }
-    return first;
-}
-
-/* `fresh` is the root's tree now. */
-static void ks_nodes_take(stm_keyschema *ks)
-{
-    ks_nodes was = ks->nodes;
-    ks->nodes = ks->fresh;
-    ks->fresh = was;
-}
-
-static stm_status ks_store_reserve(void *ctx, uint64_t *out_paddr)
-{
-    stm_keyschema *ks = ctx;
-    stm_status s = ks_nodes_room(&ks->fresh);
-    if (s == STM_OK)
-        s = stm_bootstrap_reserve(ks->boot, STM_BOOTSTRAP_UNIT_BLOCKS,
-                                    /*hint_paddr=*/0, out_paddr);
-    if (s == STM_OK) ks->fresh.v[ks->fresh.n++] = *out_paddr;
-    return s;
-}
-
-static stm_status ks_store_free(void *ctx, uint64_t paddr, uint64_t free_gen)
-{
-    stm_keyschema *ks = ctx;
-    return stm_bootstrap_free(ks->boot, paddr, STM_BOOTSTRAP_UNIT_BLOCKS,
-                                free_gen);
-}
-
-static stm_status ks_store_read(void *ctx, uint64_t paddr, void *buf,
-                                  size_t len)
-{
-    stm_keyschema *ks = ctx;
-    if (stm_paddr_device(paddr) != 0) return STM_EINVAL;
-    stm_status s = ks_nodes_room(&ks->fresh);
-    if (s != STM_OK) return s;
-    ks->fresh.v[ks->fresh.n++] = paddr;
-    return stm_bdev_read(ks->bdev, stm_paddr_offset(paddr) * STM_UB_SIZE,
-                           buf, len);
-}
-
-static stm_status ks_store_write(void *ctx, uint64_t paddr, const void *buf,
-                                   size_t len)
-{
-    stm_keyschema *ks = ctx;
-    if (stm_paddr_device(paddr) != 0) return STM_EINVAL;
-    return stm_bdev_write(ks->bdev, stm_paddr_offset(paddr) * STM_UB_SIZE,
-                            buf, len);
-}
-
-static const stm_btree_store_vtable KS_STORE_VT = {
-    .reserve = ks_store_reserve,
-    .free    = ks_store_free,
-    .write   = ks_store_write,
-    .read    = ks_store_read,
-};
 
 /* The header version a tree of this shape is written under: a build that
  * knows one leaf only refuses a version 2 pool, and reads every other. */
@@ -536,9 +441,9 @@ stm_status stm_keyschema_load_at(stm_keyschema *ks, uint64_t root_paddr,
 
     load_ctx lc = { .ks = ks };
     bool internal = false;
-    ks->fresh.n = 0;
+    stm_tree_home_begin(&ks->home, ks->boot, ks->bdev, 0);
     stm_status s = stm_btree_store_deserialize_plain(
-        root_paddr, expected_csum, &KS_STORE_VT, ks, load_cb, &lc, &internal);
+        root_paddr, expected_csum, &STM_TREE_HOME_LOAD_VT, &ks->home, load_cb, &lc, &internal);
     if (s == STM_OK) s = lc.err;
     /* The version is the shape's (ks_version_for); a header that says
      * otherwise is not one a commit wrote. */
@@ -548,7 +453,7 @@ stm_status stm_keyschema_load_at(stm_keyschema *ks, uint64_t root_paddr,
         return s;
     }
 
-    ks_nodes_take(ks);
+    stm_tree_home_take(&ks->home);
     ks->root_paddr   = root_paddr;
     ks->root_version = version;
     memcpy(ks->root_csum, expected_csum, 32);
@@ -603,9 +508,9 @@ stm_status stm_keyschema_commit(stm_keyschema *ks, uint64_t committed_gen,
     uint64_t new_paddr = 0;
     uint8_t  new_csum[32];
     bool     internal = false;
-    ks->fresh.n = 0;
+    stm_tree_home_begin(&ks->home, ks->boot, ks->bdev, 0);
     stm_status s = stm_btree_store_serialize_plain(
-        entries, n, committed_gen, /*tree_id=*/0u, &KS_STORE_VT, ks,
+        entries, n, committed_gen, /*tree_id=*/0u, &STM_TREE_HOME_VT, &ks->home,
         &new_paddr, new_csum, &internal);
     /* R148 P3-1: the encoded values are wiped before the heap has them. */
     stm_ct_memzero(kv, kv_len);
@@ -618,13 +523,13 @@ stm_status stm_keyschema_commit(stm_keyschema *ks, uint64_t committed_gen,
      * neither recorded would leak one more on each. Frees of the prior
      * tree's nodes already made are made again by the retry
      * (stm_bootstrap_free answers OK for the same reservation). */
-    s = ks_nodes_free(ks, &ks->nodes, committed_gen);
+    s = stm_tree_home_free_nodes(&ks->home, committed_gen);
     if (s != STM_OK) {
-        (void)ks_nodes_free(ks, &ks->fresh, committed_gen);
+        (void)stm_tree_home_free_fresh(&ks->home, committed_gen);
         return s;
     }
 
-    ks_nodes_take(ks);
+    stm_tree_home_take(&ks->home);
     ks->root_paddr   = new_paddr;
     ks->root_version = ks_version_for(internal);
     memcpy(ks->root_csum, new_csum, 32);
@@ -651,8 +556,7 @@ stm_status stm_keyschema_reconcile_mark(stm_keyschema *ks,
                                           stm_reconcile_mark_fn fn, void *ctx)
 {
     if (!ks || !fn) return STM_EINVAL;
-    for (size_t i = 0; i < ks->nodes.n; i++)
-        fn(ctx, ks->nodes.v[i], STM_BOOTSTRAP_UNIT_BLOCKS);
+    stm_tree_home_mark(&ks->home, fn, ctx);
     return STM_OK;
 }
 
