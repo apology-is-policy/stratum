@@ -194,7 +194,7 @@ ASSUME /\ Old # {} /\ Old \cap New = {} /\ Dev \subseteq Nat
 
 Q(r) == Cardinality(r) \div 2 + 1
 
-MaxC == 2 + MaxOpens + 2 * (MaxCommits + MaxAdds + MaxRemoves)
+MaxC == 2 + 2 * MaxOpens + 2 * (MaxCommits + MaxAdds + MaxRemoves)
 MaxT == 2 + MaxCommits + MaxAdds + MaxRemoves
 
 MaxOf(S) == CHOOSE x \in S : \A y \in S : y <= x
@@ -328,6 +328,33 @@ Pick(X, H) ==
 
 Accepts(X, H) == Pick(X, H) # NONE /\ croster[Pick(X, H)[2]] = X
 
+\* PROTOTYPE E. One pick over every handle read H, whatever roster each is
+\* in: the newest gen holding a content that could have been acknowledged in
+\* its own roster; two such contents there refuse.
+SeenAt(H, g) == { ring[d][g] : d \in H } \ {0}
+CouldAck(H, g, c) ==
+    Cardinality({ d \in H \cap croster[c] : ring[d][g] = c })
+        + Cardinality(croster[c] \ H) >= Q(croster[c])
+PossE(H, g) == { c \in SeenAt(H, g) : CouldAck(H, g, c) }
+TopE(H) == MaxOf({ g \in 0..MaxGen : g = 0 \/ PossE(H, g) # {} })
+NewestAll(H) == MaxOf({ DevGen(d) : d \in H } \cup {0})
+\* A roster some handle's newest names near gen g, whose unread devices alone
+\* are a quorum: a content no handle holds could be its last acknowledged.
+UnseenE(H, g) ==
+    \E Y \in { croster[Newest(d)] : d \in { e \in H : HasUb(e) } } :
+        /\ Cardinality(Y \ H) >= Q(Y)
+        /\ \E d \in H : HasUb(d) /\ croster[Newest(d)] = Y /\ DevGen(d) + 1 >= g
+\* The answer <<roster, gen, content>>, or none.
+AnswerE(H) ==
+    LET g == TopE(H)
+        ps == PossE(H, g)
+    IN  IF g = 0 THEN {}
+        ELSE IF Cardinality(ps) # 1 THEN {}
+        ELSE LET c == CHOOSE x \in ps : TRUE
+                 X == croster[c]
+             IN  IF Cardinality(X \cap H) < Q(X) \/ UnseenE(H, g) THEN {}
+                 ELSE {<<X, g, c>>}
+
 \* The scan over handles H: a device it cannot place names no slot.
 \* SH = ScanH(H). Only a device holding an uberblock names a roster.
 ScanH(H) == { d \in H : Placed(d) }
@@ -361,31 +388,7 @@ Poisons(SH, Y, amax, c) ==
 
 \* The scan's answer: {} refuses, else one <<roster, gen, content>>. Each
 \* roster tried is picked once: PK pairs it with its pick.
-Answer(H) ==
-    LET SH == ScanH(H)
-        N0 == Named0(SH)
-        PK == { <<Y, Pick(Y, SH)>> : Y \in Close(SH, N0, N0, 4) }
-        ok == { <<u[1], u[2][1], u[2][2]>> :
-                  u \in { v \in PK : v[2] # NONE /\ croster[v[2][2]] = v[1] } }
-        refusers == { v[1] : v \in { u \in PK : u[2] = NONE } }
-    IN  IF ok = {} THEN {}
-        ELSE IF NewestFirst
-        THEN LET amax == MaxOf({ t[2] : t \in ok })
-                 top  == { t \in ok : t[2] = amax }
-                 poss == { t \in top :
-                           Possible(t[1], SH, CGen(t[3]), t[3]) >= Q(t[1]) }
-                 pick == IF Cardinality({ t[3] : t \in top }) = 1 THEN top
-                         ELSE IF ~TiePossible THEN {}
-                         ELSE IF poss = {} THEN top
-                         ELSE IF Cardinality({ t[3] : t \in poss }) = 1
-                              THEN poss ELSE {}
-             IN  IF \E d \in SH : DevGen(d) > amax + 1 THEN {}
-                 ELSE IF \E Y \in refusers, t \in pick :
-                           Poisons(SH, Y, amax, t[3]) THEN {}
-                 \* (neither content of a tie possibly acknowledged: either
-                 \* may answer, so both are offered; never under StepDown)
-                 ELSE pick
-        ELSE IF Cardinality(ok) = 1 THEN ok ELSE {}
+Answer(H) == AnswerE(ScanH(H))
 
 Rosters == { croster[c] : c \in 1..MaxC } \ {{}}
 
@@ -551,21 +554,43 @@ MountAs(X, a, c, ro) ==
     /\ UNCHANGED <<ring, next_t, s_fc, added, adds, removes, commits, pub_g,
                    pub_c, damaged, faults, ident, swaps, quiet>>
 
+LevelE(X, m, g, c) ==
+    /\ m + 1 <= MaxGen
+    /\ bad_lost' = (bad_lost \/ g < pub_g \/ (g = pub_g /\ c # pub_c))
+    /\ bad_damaged' = (bad_damaged \/ ctree[c] \in damaged)
+    /\ opens' = opens + 1
+    /\ s_roster' = X /\ s_next' = X /\ s_auth' = m /\ s_tree' = ctree[c]
+    /\ s_gen' = m /\ phase' = "Level"
+    /\ IF g = m THEN s_c' = c /\ UNCHANGED <<croster, ctree, next_c>>
+       ELSE /\ s_c' = next_c /\ next_c' = next_c + 1
+            /\ croster' = [croster EXCEPT ![next_c] = X]
+            /\ ctree' = [ctree EXCEPT ![next_c] = ctree[c]]
+    /\ UNCHANGED <<ring, next_t, s_fc, added, adds, removes, commits, pub_g,
+                   pub_c, damaged, faults, ident, swaps, quiet>>
+
+\* E: the claim goes above the newest gen any handle read holds, m, and only
+\* once a quorum of X is at m: no unread device can then hold a gen past the
+\* claim's. Short of that quorum, the session first writes a content with c's
+\* tree (c itself when m is its gen) at m (phase Level).
+OpenE(X, H, g, c, ro) ==
+    LET m == NewestAll(H)
+        at == Cardinality({ d \in X \cap H : DevGen(d) >= m }) >= Q(X)
+    IN  IF ro \/ at THEN MountAs(X, IF ro THEN g ELSE m, c, ro)
+        ELSE LevelE(X, m, g, c)
 \* A plain open handed any roster an uberblock ever carried.
 PlainOpen(X) ==
     /\ phase = "Down" /\ opens < MaxOpens
     /\ LET H == { d \in X \ faulted : Placed(d) \/ ~IdentityPlaces }
-           p == Pick(X, H)
-       IN  /\ Accepts(X, H)
-           /\ PlainChecks => <<X, p[1], p[2]>> \in Answer(H)
-           /\ MountAs(X, p[1], p[2], p[1] > VQG(X, H) \/ Unk(X, H) # {})
-           /\ UNCHANGED <<faulted, dead, s_dead, back>>
+       IN  \E t \in AnswerE(H) :
+              /\ t[1] = X
+              /\ OpenE(X, H, t[2], t[3], VQG(X, H) < t[2])
+              /\ UNCHANGED <<faulted, dead, s_dead, back>>
 
 \* The scan over any devices the caller hands in.
 ScanOpen(H) ==
     /\ phase = "Down" /\ opens < MaxOpens
     /\ \E t \in Answer(H) :
-          MountAs(t[1], t[2], t[3], t[2] > VQG(t[1], ScanH(H)) \/ Unk(t[1], ScanH(H)) # {})
+          OpenE(t[1], ScanH(H), t[2], t[3], VQG(t[1], ScanH(H)) < t[2])
     /\ UNCHANGED <<faulted, dead, s_dead, back>>
 
 \* The leveling: the session takes <<a, c>> under X and writes c at a.
@@ -598,17 +623,12 @@ LevelAs(X, a, c) ==
 DeadOpen(X) ==
     /\ phase = "Down" /\ opens < MaxOpens
     /\ LET H == { d \in X \ faulted : Placed(d) \/ ~IdentityPlaces }
-       IN  \E D \in SUBSET Unk(X, H) :
-           LET p == IF DeadCounted THEN Pick(X, H) ELSE Pick(X \ D, H)
-           IN  /\ D # {} /\ Cardinality((dead \ back) \cup D) <= MaxDead
-               /\ p # NONE /\ croster[p[2]] = X
-               /\ (PlainChecks /\ DeadCounted) =>
-                     <<X, p[1], p[2]>> \in Answer(H)
+       IN  \E D \in SUBSET Unk(X, H) : \E t \in AnswerE(H) :
+               /\ D # {} /\ Cardinality((dead \ back) \cup D) <= MaxDead
+               /\ t[1] = X
                /\ s_dead' = D /\ faulted' = faulted \cup D
                /\ UNCHANGED <<dead, back>>
-               /\ IF DeadLevels /\ p[1] > VQG(X, H)
-                  THEN LevelAs(X, p[1], p[2])
-                  ELSE MountAs(X, p[1], p[2], FALSE)
+               /\ OpenE(X, H, t[2], t[3], FALSE)
 
 WriteLevel(d) ==
     /\ phase = "Level" /\ d \in s_roster \ faulted
@@ -777,8 +797,12 @@ PickNotStuckUnknown ==
          /\ Cardinality(Rd(X, H)) >= Q(X)
          /\ t > 0
          /\ Cardinality(PossAt(X, H, t)) = 1
-         /\ \A d \in Rd(X, H) : DevGen(d) <= t + 1)
-        => Pick(X, H) # NONE
+         /\ \A d \in Rd(X, H) : DevGen(d) <= t + 1
+         \* E: a cut remove's final whose roster lacks a quorum among the
+         \* devices read refuses, as the scan did.
+         /\ \A c \in PossAt(X, H, t) :
+                Cardinality(croster[c] \cap H) >= Q(croster[c]))
+        => AnswerE(H) # {}
 
 \* (as): after a crash with no write in flight (so nothing past the last
 \* acknowledged commit is on any device), handed every device of the
