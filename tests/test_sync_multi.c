@@ -10893,6 +10893,13 @@ STM_TEST(sync_multi_five_devices_two_crashes_and_two_gone_still_open) {
                 o.devices[i].state = STM_DEV_STATE_FAULTED;
             }
             for (int dead = 0; dead < 2; dead++) {
+                for (size_t i = 0; i < 3; i++) {
+                    stm_bdev_close(b[i]);
+                    stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+                    bo.read_only = !dead;
+                    STM_ASSERT_OK(stm_bdev_open(g_v5_paths[i], &bo, &b[i]));
+                    o.devices[i].bdev = b[i];
+                }
                 o.read_only = !dead;
                 reopen_pool(&o, &p, &a);
                 const stm_status st = dead
