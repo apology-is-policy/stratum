@@ -10592,6 +10592,7 @@ STM_TEST(sync_multi_a_cut_add_and_two_cut_claims_leave_a_pool_that_opens) {
                   (int)holds_gen(b[4], 4), (int)st,
                   st == STM_OK ? po.device_count : 0u,
                   (unsigned long long)auth);
+    STM_ASSERT(holds_gen(b[4], 4) && holds_gen(b[0], 3));
     STM_ASSERT_OK(st);
     v5_close(5, b);
 }
@@ -10675,6 +10676,7 @@ STM_TEST(sync_multi_a_slot_that_reads_again_leaves_a_pool_that_opens) {
                   (int)holds_gen(b[4], 4), (int)st,
                   st == STM_OK ? po.device_count : 0u,
                   (unsigned long long)auth);
+    STM_ASSERT(holds_gen(b[4], 4) && holds_gen(b[0], 3));
     STM_ASSERT_OK(st);
     v5_close(5, b);
 }
@@ -10707,6 +10709,198 @@ STM_TEST(sync_multi_one_torn_copy_and_no_failing_disk_leaves_a_pool_that_opens) 
     }
     STM_ASSERT_ERR(stm_sync_scan_roster(b, 5, NULL, &po, &auth), STM_EIO);
     v5_close(5, b);
+}
+
+/* Three devices, a commit's final at 3 on device 0 alone, device 1 at 4
+ * with its slot of 3 torn, device 2 at 2: the final is possible with one
+ * holder and one hidden slot, and the open levels it. */
+static void level_state(const char *tag, stm_bdev *b[3])
+{
+    v5_open(tag, 3, b);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = v5_sync(3, b, &p, &a);                           /* 1 */
+    uint64_t dp = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+    STM_ASSERT_ERR(commit_failing_on(s, b, 3, 3, 0x6u), STM_EQUORUM);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    t3_regen(b[1], 2, 4);
+    tear_gen(b[1], 3);
+    stm_uberblock u;
+    STM_ASSERT(holds_gen(b[0], 3) && !holds_gen(b[2], 3));
+    STM_ASSERT_ERR(stm_sb_gen_read(b[1], 3, &u, NULL), STM_EIO);
+}
+
+/* The level no quorum takes, some device read-only: a read-only session at
+ * the gen taken, and no claim left on the device that takes writes.
+ * Control, every device writable: a quorum holds 3, and the claim is 4. */
+STM_TEST(sync_multi_a_level_no_quorum_takes_leaves_no_claim) {
+    for (int ro = 0; ro < 2; ro++) {
+        stm_bdev *b[3] = {0};
+        level_state(ro ? "lvlro" : "lvlrw", b);
+        for (int i = 1; i < 3 && ro; i++) {
+            stm_bdev_close(b[i]);
+            stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+            bo.read_only = true;
+            STM_ASSERT_OK(stm_bdev_open(g_v5_paths[i], &bo, &b[i]));
+        }
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = NULL;
+        stm_pool_open_opts o;
+        optsn(&o, b, 3);
+        reopen_pool(&o, &p, &a);
+        STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+        stm_sync_info si;
+        STM_ASSERT_OK(stm_sync_info_get(s, &si));
+        STM_ASSERT_EQ(si.auth_gen, ro ? 3u : 4u);
+        STM_ASSERT_EQ(holds_gen(b[0], 4), ro == 0);
+        STM_ASSERT_EQ(holds_gen(b[2], 3), ro == 0);
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        v5_close(3, b);
+    }
+}
+
+/* Writes of a copy of gen's slot on one device. */
+typedef struct { uint64_t gen; int copies; } count_obs_ctx;
+static void count_obs(void *ctx_, bool is_write, uint64_t off, size_t len)
+{
+    (void)len;
+    count_obs_ctx *c = ctx_;
+    if (!is_write) return;
+    for (uint32_t li = 0; li < STM_UB_COPIES; li++)
+        if (off == gen_copy_off(c->gen, li)) c->copies++;
+}
+
+/* The one device that holds the content levelled may hold the last copies
+ * of an acknowledged one: the level writes the others, not it, and of a
+ * holder with copies torn only those. */
+STM_TEST(sync_multi_a_level_leaves_the_holders_alone) {
+    for (uint32_t torn = 0; torn < STM_UB_COPIES; torn++) {
+        stm_bdev *b[3] = {0};
+        level_state("lvlhold", b);
+        for (uint32_t li = 0; li < torn; li++) {
+            uint8_t c[STM_UB_SIZE];
+            uint64_t off = gen_copy_off(3, li);
+            STM_ASSERT_OK(stm_bdev_read(b[0], off, c, sizeof c));
+            c[384] ^= 0xffu;
+            STM_ASSERT_OK(stm_bdev_write(b[0], off, c, sizeof c));
+        }
+        count_obs_ctx c[3];
+        stm_bdev_io_observer o[3];
+        for (int i = 0; i < 3; i++) {
+            c[i] = (count_obs_ctx){ 3, 0 };
+            o[i] = (stm_bdev_io_observer){ count_obs, &c[i] };
+            stm_bdev_set_io_observer_for_test(b[i], &o[i]);
+        }
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = NULL;
+        stm_pool_open_opts po;
+        optsn(&po, b, 3);
+        reopen_pool(&po, &p, &a);
+        STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+        for (int i = 0; i < 3; i++)
+            stm_bdev_set_io_observer_for_test(b[i], NULL);
+        stm_test_info("[%u torn] copies of 3 written: %d %d %d",
+                      (unsigned)torn, c[0].copies, c[1].copies, c[2].copies);
+        STM_ASSERT_EQ(c[0].copies, (int)torn);
+        STM_ASSERT_EQ(c[1].copies, (int)STM_UB_COPIES);
+        STM_ASSERT_EQ(c[2].copies, (int)STM_UB_COPIES);
+        for (int i = 0; i < 3; i++)
+            for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
+                stm_uberblock u;
+                STM_ASSERT_OK(stm_sb_label_read(b[i], li, 3u, &u));
+                STM_ASSERT_EQ(stm_load_le64(u.ub_gen), 3u);
+            }
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        v5_close(3, b);
+    }
+}
+
+/* A level of a tree taken below the gen: the state of
+ * sync_multi_open_steps_down_past_a_gen_nothing_acknowledged with device
+ * 1's slot of 3 torn, so Y's claim at 3 has two holders and one hidden slot
+ * of quorum 3. The open writes it at 4 over the three contents one device
+ * each holds there, then claims 5. Claimed at once, 4 kept X's claim of the
+ * freed tree. */
+STM_TEST(sync_multi_a_tree_taken_below_is_levelled_at_the_gen_taken) {
+    stm_bdev *b[Q4] = {0};
+    ej_build("ejlevel", b);
+    q4_copy_gen(b[0], 3, false, g_ej.f3[0]);
+    q4_copy_gen(b[0], 4, false, g_ej.x4[0]);
+    q4_copy_gen(b[1], 4, false, g_ej.r4[1]);
+    q4_copy_gen(b[2], 4, false, g_ej.z4[2]);
+    tear_gen(b[1], 3);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = ej_open(b, &p, &a, 5u);
+    stm_sync_info si;
+    STM_ASSERT_OK(stm_sync_info_get(s, &si));
+    STM_ASSERT_EQ(si.alloc_root_paddr, g_ej.t1);
+    ej_close(s, p, a);
+    for (int i = 0; i < Q4; i++) {
+        STM_ASSERT_EQ(q4_root(b[i], 4), g_ej.t1);
+        STM_ASSERT_EQ(q4_root(b[i], 5), g_ej.t1);
+    }
+    q4_close(b);
+    q4_unlink();
+}
+
+/* Vote 213's rule is not for a pool that tolerates no slot unread. Two
+ * devices acknowledge gen 3; the next commit's reservation at 4 reaches
+ * device 1 alone, whose slot of 3 is then torn. Gen 3 is possible by that
+ * slot alone, and every open, a read-only one too, refused STM_EIO for good
+ * though both devices read. The open mounts gen 3, writes it again on device
+ * 1 and claims at 4. */
+STM_TEST(sync_multi_two_devices_and_one_damaged_slot_open) {
+    for (int ro = 1; ro >= 0; ro--) {
+        stm_bdev *b[2] = {0};
+        v5_open(ro ? "two_ro" : "two_rw", 2, b);
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = v5_sync(2, b, &p, &a);                       /* 1 */
+        uint64_t dp = 0;
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+        STM_ASSERT_OK(stm_sync_commit(s));                         /* 2, 3 */
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+        STM_ASSERT_ERR(commit_failing_on(s, b, 2, 4, 0x1u), STM_EQUORUM);
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        uint64_t root = q4_root(b[0], 3);
+        tear_gen(b[1], 3);
+        stm_uberblock u;
+        STM_ASSERT(root != 0 && holds_gen(b[0], 3) && !holds_gen(b[0], 4));
+        STM_ASSERT(holds_gen(b[1], 4));
+        STM_ASSERT_ERR(stm_sb_gen_read(b[1], 3, &u, NULL), STM_EIO);
+        for (int i = 0; i < 2 && ro; i++) {
+            stm_bdev_close(b[i]);
+            stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+            bo.read_only = true;
+            STM_ASSERT_OK(stm_bdev_open(g_v5_paths[i], &bo, &b[i]));
+        }
+        stm_pool_open_opts o;
+        optsn(&o, b, 2);
+        reopen_pool(&o, &p, &a);
+        STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+        stm_sync_info si;
+        STM_ASSERT_OK(stm_sync_info_get(s, &si));
+        STM_ASSERT_EQ(si.auth_gen, ro ? 3u : 4u);
+        STM_ASSERT_EQ(si.alloc_root_paddr, root);
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        STM_ASSERT_EQ(holds_gen(b[1], 3), ro == 0);
+        STM_ASSERT_EQ(holds_gen(b[0], 4), ro == 0);
+        v5_close(2, b);
+    }
 }
 
 STM_TEST_MAIN("sync_multi")

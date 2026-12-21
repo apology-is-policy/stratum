@@ -766,17 +766,21 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      no open mounted a pool no disk of which had failed (OPEN-BUGS (en),
      roster_cut_torn_buggy.cfg, test
      one_torn_copy_and_no_failing_disk_leaves_a_pool_that_opens). The
-     price left is liveness: a write a crash tore on three copies or all
-     four still reads as one that may have confirmed, and while it could
-     hide a confirmer the open refuses STM_EIO; nothing the open does
-     rewrites that slot (OPEN-BUGS (ai), vote 152).
+     price left is liveness: the four copies are written before one
+     flush, so a power loss can tear three of them or all four, and that
+     slot still reads as one that may have confirmed (OPEN-BUGS (eq));
+     while it could hide a confirmer the open refuses STM_EIO, writing
+     nothing, and only an open that goes on rewrites the slot, by its
+     level (below) (OPEN-BUGS (ai), vote 152).
      A device that confirmed an acknowledged content at auth_gen keeps
-     it in that slot: a later write of auth_gen needs an open below it,
-     which this pick and vote 153 exclude, or the retry of the commit
-     that wrote it, and a retried reservation is written byte for byte
-     again, or nothing when the pool's slots changed between the attempts
-     (Phase 1' above), while an acknowledged final is never written
-     again.
+     it in that slot. Three things write auth_gen later: a claim or a
+     commit of an open below it, which this pick and vote 153 exclude;
+     the retry of the commit that wrote it, and a retried reservation is
+     written byte for byte again, or nothing when the pool's slots
+     changed between the attempts (Phase 1' above), while an acknowledged
+     final is not retried; and the level of an open that takes auth_gen,
+     which writes the one content that could have been acknowledged there
+     and leaves the copies that hold it alone.
      A group could have been acknowledged when its holders, the hidden
      devices and the unknown votes reach a quorum of the roster its
      uberblock carries (vote 166, roster.tla OwnRoster,
@@ -803,7 +807,13 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      hidden or unknown, than the roster tolerates (its live slots less a
      quorum; sync_unsure, votes 210 and 213): it may be an older claim
      whose tree a later claim freed, its other slots written over since,
-     and the pick mounted that tree (quorum_unsure_buggy.cfg). None:
+     and the pick mounted that tree (quorum_unsure_buggy.cfg, on a pool
+     written before the open levelled, below). A roster of two tolerates
+     none and is left out: an open there reads both devices and claims on
+     or above each one's newest, so no older claim outlives a later one,
+     and with the rule one damaged slot refused every open for good
+     (quorum.tla MountNotStuckHidden, quorum_two.cfg; test
+     two_devices_and_one_damaged_slot_open). None:
      nothing at that gen was acknowledged, and the pick reads the gen
      below, gen by gen, to the newest where one group could have been
      (vote 207, quorum.tla TreeGen), no lower than every device's ring
@@ -823,6 +833,10 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      unread device makes it possible), the open writes first, at auth_gen
      and to every device it writes, until a quorum holds it, and claims
      after (roster.tla LevelLeans, as a dead open does, DeadLevels).
+     A copy that already holds those bytes is not written again
+     (stm_sb_ub_fill_copies): the holders read may be the only ones left
+     of an acknowledged content, and a power loss during a rewrite of all
+     four copies could take them (test a_level_leaves_the_holders_alone).
      Claimed at once, a claim cut on one device outlived the vote it was
      made on. That vote read again without the content: every roster's
      pick then refused, the cut claim two gens past one and possible to
@@ -832,9 +846,13 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      blind to the cut claim had its own acknowledged a gen below it and
      freed its tree, and a scan that read the cut one mounted that tree
      (roster_cut_nolevel_freed_buggy.cfg, test
-     a_slot_that_reads_again_never_brings_back_a_freed_tree). A level no
-     quorum takes, some device read-only, leaves the session read-only;
-     a read-only open levels nothing.
+     a_slot_that_reads_again_never_brings_back_a_freed_tree); at five
+     devices without a roster change too (quorum_cut_nolevel_buggy.cfg).
+     A level no quorum takes, some device read-only, leaves the session
+     read-only and writes no claim (test
+     a_level_no_quorum_takes_leaves_no_claim); a read-only open levels
+     nothing. A tree taken below auth_gen is levelled at auth_gen (test
+     a_tree_taken_below_is_levelled_at_the_gen_taken).
      Before (ej), with none possible the largest group (of those
      carrying the pick's own roster first, vote 164, roster.tla
      PreferOwn; roster_largest_buggy.cfg, test

@@ -1757,10 +1757,13 @@ static bool sync_stash_roster_kept(const stm_sync *s, const stm_uberblock *ub)
  *
  * `prototype_ub` supplies every SHARED field (pool_uuid, gen, roots,
  * roster, etc.); this function overwrites only the per-device fields
- * before writing each device's UB. */
+ * before writing each device's UB.
+ *
+ * `fill` (an open's level): a copy that already holds these bytes is not
+ * written again (stm_sb_ub_fill_copies). */
 static stm_status write_ub_to_all_devices(stm_sync *s,
                                             const stm_uberblock *prototype_ub,
-                                            uint32_t slot)
+                                            uint32_t slot, bool fill)
 {
     size_t n = stm_pool_device_count(s->pool);
     size_t confirmed = 0;
@@ -1796,7 +1799,8 @@ static stm_status write_ub_to_all_devices(stm_sync *s,
         }
         ub.ub_device_id = stm_store_le16((uint16_t)i);
 
-        stm_status sw = stm_sb_ub_write_copies(d, slot, &ub);
+        stm_status sw = fill ? stm_sb_ub_fill_copies(d, slot, &ub)
+                             : stm_sb_ub_write_copies(d, slot, &ub);
         if (sw == STM_OK) {
             confirmed++;
         } else if (sw == STM_EROFS) {
@@ -2778,7 +2782,13 @@ static bool sync_unseen_may_ack(uint64_t hidden, uint64_t unk, size_t quorum)
  * been acknowledged with the hidden ones counted and not without. Within
  * the tolerance such a group is a claim or a final a crash may have cut;
  * past it, an older claim whose tree a later claim freed, its other slots
- * written over since, counted as possible too, and the pick mounted it. */
+ * written over since, counted as possible too, and the pick mounted it.
+ *
+ * Not on a roster that tolerates none (two devices): an open there reads
+ * every device and takes a gen no more than one below any's newest, so its
+ * claim lands on or above each one's newest and leaves no older claim
+ * above a tree it frees. Asked there, one damaged slot refused every open
+ * for good (quorum.tla MountNotStuckHidden, quorum_two.cfg). */
 static bool sync_unsure(const stm_uberblock held[], const size_t gid[],
                         const sync_group groups[], size_t ngroups, size_t n,
                         uint64_t hidden, uint64_t unk, size_t live,
@@ -2787,7 +2797,7 @@ static bool sync_unsure(const stm_uberblock held[], const size_t gid[],
 {
     size_t c = 0;
     for (uint64_t m = hidden | unk; m != 0; m &= m - 1u) c++;
-    if (c <= live - quorum) return false;
+    if (live == quorum || c <= live - quorum) return false;
     for (size_t k = 0; k < ngroups; k++)
         if (sync_group_may_ack(held, gid, groups, k, n, hidden, unk, state,
                                own_dev) &&
@@ -3083,14 +3093,17 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * hidden devices, the unknown votes, slots REMOVED here or beyond this
      * roster's), reach that roster's quorum (sync_group_may_ack). A device
      * that confirmed an acknowledged content at g still holds it there
-     * unless hidden or unknown (or a fault hit every copy): a later write
-     * of g needs an open below it, and no open claims at or below the gen
-     * it takes, or the retry of the commit that wrote it, and
-     * stm_sync_commit writes a retried reservation's bytes again, or
-     * nothing when the pool's slots changed between the attempts; an
-     * acknowledged final is never written again. A content no device read
-     * holds could have been too when the hidden slots and the unknown
-     * votes make a quorum (sync_unseen_may_ack, vote 208).
+     * unless hidden or unknown (or a fault hit every copy). A later write
+     * of g is one of three. A claim or a commit of an open below g: no
+     * open takes a gen below an acknowledged one. The retry of the commit
+     * that wrote it: stm_sync_commit writes a retried reservation's bytes
+     * again, or nothing when the pool's slots changed between the attempts,
+     * and an acknowledged final is not retried. The level of an open that
+     * takes g (LevelLeans): it writes the one content that could have been
+     * acknowledged at g, which is then the acknowledged one, and leaves the
+     * copies that hold it alone. A content no device read holds could have
+     * been too when the hidden slots and the unknown votes make a quorum
+     * (sync_unseen_may_ack, vote 208).
      *
      * At g: two groups that could have been, or an unseen content that
      * could have been, and the slots the pick cannot read could decide it:
@@ -3099,7 +3112,8 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * slots it could not (quorum_unseen_buggy.cfg, MountKeepsPublished).
      * So too when more slots there cannot be read than the pool tolerates
      * and a group could have been only by counting the hidden ones
-     * (sync_unsure, vote 213; quorum_unsure_buggy.cfg, MountIntact).
+     * (sync_unsure, vote 213; quorum_unsure_buggy.cfg, MountIntact), on a
+     * pool that tolerates any.
      * One: it is canonical, its tree mounted and the claim made one past
      * auth_gen; when the slots read that hold it are short of its quorum,
      * the open first writes it at auth_gen until a quorum does (*out_short,
@@ -3115,7 +3129,10 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * a claim's of its tree only when the session allocated nothing
      * between them: it stamps the session's allocator statistics), and
      * the open mounted a freed tree, its claim making it the pool's
-     * (quorum_free_buggy.cfg and roster.tla StepDown, MountIntact). The
+     * (quorum_free_buggy.cfg and roster.tla StepDown, MountIntact). An open
+     * that levels leaves no such stale claim over one roster, so the step
+     * down and vote 213's refusal guard pools written before it did, and
+     * both mutants turn the level off to fail. The
      * tree taken below is re-stamped at auth_gen: the session stands at
      * auth_gen as before. The pick reads no lower than the ring holds
      * every device's slots (newest_max - STM_UB_SLOTS_PER_LABEL + 1): below
@@ -4441,7 +4458,11 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
      * once such a vote read again, and every open refused (review round 1
      * F1; roster_dead_nolevel_buggy.cfg). So the content taken is written
      * first at its own gen to the devices written, until a quorum holds
-     * it; the claim then lands one past a gen a quorum holds.
+     * it; the claim then lands one past a gen a quorum holds. Copies that
+     * hold it already are not written again: they may be the only ones left
+     * of an acknowledged content, and a power loss during the rewrite could
+     * take them. (Such a gen's content is short of its quorum too, so the
+     * rule below covers it, but for a slot the scan misread.)
      *
      * LevelLeans, OPEN-BUGS (ej): so too, at any open that writes, when
      * the content taken is short of its quorum on the slots read: one that
@@ -4455,7 +4476,8 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     stm_status lv = STM_OK;
     if ((dead && above) || (short_of && writable)) {
         lv = write_ub_to_all_devices(s2, &ub,
-                                     stm_sb_ring_slot_for_gen(auth_gen));
+                                     stm_sb_ring_slot_for_gen(auth_gen),
+                                     true);
         if (lv != STM_OK && (dead || lv != STM_EROFS)) {
             stm_sync_close(s2);
             return lv;
@@ -4499,7 +4521,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
          * could one take the claim's. */
         stm_status cw = lv;
         if (cw == STM_OK)
-            cw = write_ub_to_all_devices(s2, &claim_prototype, slot);
+            cw = write_ub_to_all_devices(s2, &claim_prototype, slot, false);
         if (cw == STM_OK) {
             s2->auth_gen       = auth_gen + 1;
             s2->current_gen    = auth_gen + 3;
@@ -5206,7 +5228,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
         change_written = ch.kind != SYNC_CHANGE_NONE;
         stm_status rw = change_written
             ? sync_write_change(s, &ch, false, &res_prototype, res_slot)
-            : write_ub_to_all_devices(s, &res_prototype, res_slot);
+            : write_ub_to_all_devices(s, &res_prototype, res_slot, false);
         if (rw != STM_OK) {
             (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
             { out_rc = rw; goto out_cancel; }
@@ -5287,7 +5309,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
     uint32_t fin_slot  = stm_sb_ring_slot_for_gen(target_gen);
     stm_status fw = ch.kind != SYNC_CHANGE_NONE
         ? sync_write_change(s, &ch, true, &fin_prototype, fin_slot)
-        : write_ub_to_all_devices(s, &fin_prototype, fin_slot);
+        : write_ub_to_all_devices(s, &fin_prototype, fin_slot, false);
     if (fw != STM_OK) {
         (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
         { out_rc = fw; goto out_cancel; }

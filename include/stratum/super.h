@@ -608,11 +608,15 @@ static inline uint32_t stm_sb_ring_slot_for_gen(uint64_t gen) {
 
 /* Copies of a gen's slot that must settle blank, or as another gen, before
  * stm_sb_gen_read takes it, beside copies torn or unreadable, that this
- * device never confirmed the gen. Two: a power loss while the copies are
- * written tears one and leaves the ones after it as they were, so no
- * healthy device reads as one that may have confirmed the gen; one blank
- * beside three unreadable may still be a confirmer whose every copy was
- * damaged, one of them read back as zero. */
+ * device never confirmed the gen. No crash makes a confirmer read so: each
+ * of its copies held the gen, and a later write of the gen writes the same
+ * bytes; it takes a fault on each of two copies that reads back blank or as
+ * another gen. Not one: a confirmer whose every copy was damaged, one of
+ * them read back as zero, still counts. Not three, for liveness: the four
+ * copies are written before one flush, so a power loss can leave any mix of
+ * them torn and untouched, and a healthy device with two untouched did not
+ * take the gen. One with three torn, or four, still reads as one that may
+ * have (OPEN-BUGS (eq)). */
 #define STM_UB_UNWRITTEN_COPIES  2u
 
 /* Minimum device size: 4 × labels + some user-data breathing room.
@@ -1229,6 +1233,17 @@ stm_status stm_sb_label_write(stm_bdev *d, uint32_t label_idx,
 STM_MUST_USE
 stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
                                   const stm_uberblock *ub);
+
+/*
+ * stm_sb_ub_write_copies, but a copy that already reads back as `ub`'s bytes
+ * is left alone and counts as written: for a generation the pool may have
+ * acknowledged on this device alone, whose copies a power loss during a
+ * rewrite could take. The fsync is issued all the same: a copy read back may
+ * have been written by a process that died before its own.
+ */
+STM_MUST_USE
+stm_status stm_sb_ub_fill_copies(stm_bdev *d, uint32_t slot_idx,
+                                 const stm_uberblock *ub);
 
 /*
  * Make `d` a member: zero every slot of its four labels (its layout must be

@@ -1524,6 +1524,50 @@ STM_TEST(sb_ub_write_copies_fails_when_a_copy_fails) {
     }
 }
 
+/* stm_sb_ub_fill_copies writes the copies that lack the bytes and no other,
+ * and syncs even with none to write. A copy that cannot be read is written;
+ * one of another uberblock of the gen too. A failed write or fsync fails it,
+ * as stm_sb_ub_write_copies. */
+STM_TEST(sb_ub_fill_copies_writes_only_what_is_missing) {
+    for (unsigned lack = 0; lack < 1u << STM_UB_COPIES; lack++) {
+        stm_bdev *d = open_test_device("f1cfill", 16 * 1024 * 1024);
+        STM_ASSERT(d != NULL);
+        if (!d) return;
+        sb_put_gen_m(d, 42, 2);
+        stm_uberblock ub, other;
+        STM_ASSERT_OK(stm_sb_gen_read(d, 42, &ub, NULL));
+        other = ub;
+        memset(other.ub_merkle_root, 7, sizeof other.ub_merkle_root);
+        uint64_t n = 0;
+        for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
+            if (!(lack >> li & 1u)) continue;
+            n++;
+            if (li & 1u) {
+                sb_fault_copy(d, 42, li, -1);
+            } else {
+                STM_ASSERT_OK(stm_sb_label_write(d, li, 42u, &other));
+            }
+        }
+        uint64_t w0 = 0, f0 = 0, w1 = 0, f1 = 0;
+        stm_bdev_io_stats(d, &w0, NULL, &f0);
+        STM_ASSERT_OK(stm_sb_ub_fill_copies(d, 42u, &ub));
+        stm_bdev_io_stats(d, &w1, NULL, &f1);
+        STM_ASSERT_EQ(w1 - w0, n);
+        STM_ASSERT_EQ(f1 - f0, 1u);
+        stm_bdev_inject_read_range_clear(d);
+        for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
+            stm_uberblock back;
+            STM_ASSERT_OK(stm_sb_label_read(d, li, 42u, &back));
+            STM_ASSERT_EQ(back.ub_merkle_root[0], 2u);
+        }
+        /* Every copy held: the one op left to fail is the fsync. */
+        stm_bdev_inject_fail_after(d, 1);
+        STM_ASSERT_ERR(stm_sb_ub_fill_copies(d, 42u, &ub), STM_EIO);
+        stm_bdev_close(d);
+        unlink(g_tmp_path);
+    }
+}
+
 /* What vote 151 is for: a generation one of whose copies the device cannot
  * read, or three of them, is still found by the others, by both scans.
  * Control: all four unreadable, and the scan cannot see it (the strict
