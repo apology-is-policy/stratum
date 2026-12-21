@@ -11213,8 +11213,9 @@ STM_TEST(sync_multi_two_devices_never_open_a_final_another_roster_freed) {
 /* ========================================================================= */
 
 /* The writes of up to three devices in the order they were made, each with the
- * bytes it replaced and every device's flushes before it. Every write of
- * fail_gen's copies fails on the devices of fail_mask. */
+ * bytes it replaced and every device's flushes before it. A write of fail_gen's
+ * copies fails on the devices of fail_mask, from each one's fail_from-th (0 the
+ * first), fail_times of them (0: every one). */
 enum { CUT_DEVS = 3, CUT_WRITES = 1024, CUT_GENS = 16 };
 typedef struct {
     size_t   dev, len;
@@ -11229,7 +11230,7 @@ typedef struct {
     cut_write w[CUT_WRITES];
     uint64_t  start[CUT_DEVS], end[CUT_DEVS];
     uint64_t  fail_gen;
-    unsigned  fail_mask;
+    unsigned  fail_mask, fail_from, fail_times, met[CUT_DEVS];
     bool      full;
 } cut_log;
 typedef struct { cut_log *l; size_t dev; } cut_dev;
@@ -11256,8 +11257,12 @@ static void cut_seen(void *ctx_, bool is_write, uint64_t off, size_t len)
                 at = li;
             }
     if (gen != 0 && gen == l->fail_gen && (l->fail_mask >> c->dev & 1u)) {
-        stm_bdev_inject_fail_after(l->b[c->dev], 1);
-        return;
+        const unsigned nth = l->met[c->dev]++;
+        if (nth >= l->fail_from &&
+            (l->fail_times == 0 || nth - l->fail_from < l->fail_times)) {
+            stm_bdev_inject_fail_after(l->b[c->dev], 1);
+            return;
+        }
     }
     if (l->n == CUT_WRITES) {
         l->full = true;
@@ -11597,9 +11602,10 @@ static unsigned cut_in_round(const uint64_t round[STM_UB_COPIES], uint64_t r)
  * the other two after it, beside the final's four: two flushes a device, no more
  * than with a slot written whole. Behind a device that did not take the final
  * (its writes fail, it is FAULTED, or it is not there) the final's are two and
- * two, a flush after each: one more. */
+ * two, a flush after each: one more. A device removed is no gap. Every copy of
+ * the reservation is that device's own. */
 STM_TEST(sync_multi_a_final_behind_a_gap_is_written_in_halves) {
-    enum { NO_GAP, FAILS, FAULTED, ABSENT, LEGS };
+    enum { NO_GAP, FAILS, FAULTED, ABSENT, REMOVED, LEGS };
     static cut_log l;
     for (int leg = 0; leg < LEGS; leg++) {
         stm_bdev *b[3] = {0};
@@ -11619,6 +11625,12 @@ STM_TEST(sync_multi_a_final_behind_a_gap_is_written_in_halves) {
             reopen_pool(&po, &p, &a);
             STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
         }
+        uint64_t dp = 0;
+        if (leg == REMOVED) {
+            STM_ASSERT_OK(stm_sync_remove_device(s, 1, 1));
+            STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+            STM_ASSERT_OK(stm_sync_commit(s));
+        }
         stm_sync_info si;
         STM_ASSERT_OK(stm_sync_info_get(s, &si));
         const uint64_t res = si.auth_gen + 1u, fin = si.auth_gen + 2u;
@@ -11627,7 +11639,6 @@ STM_TEST(sync_multi_a_final_behind_a_gap_is_written_in_halves) {
         l.fail_mask = 2u;
         cut_dev d[CUT_DEVS];
         stm_bdev_io_observer o[CUT_DEVS];
-        uint64_t dp = 0;
         STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
         cut_log_begin(&l, b, 3, d, o);
         STM_ASSERT_OK(stm_sync_commit(s));
@@ -11636,7 +11647,7 @@ STM_TEST(sync_multi_a_final_behind_a_gap_is_written_in_halves) {
             if (i == 1 && leg != NO_GAP) continue;
             uint64_t r[STM_UB_COPIES], f[STM_UB_COPIES];
             STM_ASSERT(cut_rounds(&l, i, res, r) && cut_rounds(&l, i, fin, f));
-            const bool behind = i == 2 && leg != NO_GAP;
+            const bool behind = i == 2 && leg != NO_GAP && leg != REMOVED;
             stm_test_info("[leg %d] device %zu: %llu flushes, the final's copies "
                           "%u and %u", leg, i,
                           (unsigned long long)(l.end[i] - l.start[i]),
@@ -11646,7 +11657,60 @@ STM_TEST(sync_multi_a_final_behind_a_gap_is_written_in_halves) {
             STM_ASSERT_EQ(cut_in_round(f, 1), behind ? 2u : 4u);
             STM_ASSERT_EQ(cut_in_round(f, 2), behind ? 2u : 0u);
             STM_ASSERT_EQ(l.end[i] - l.start[i], behind ? 3u : 2u);
+            uint8_t one[STM_UB_SIZE], more[STM_UB_SIZE];
+            stm_uberblock u;
+            STM_ASSERT_OK(stm_bdev_read(b[i], gen_copy_off(res, 0), one,
+                                        sizeof one));
+            STM_ASSERT_OK(stm_ub_decode(one, sizeof one, &u));
+            STM_ASSERT_EQ((size_t)stm_load_le16(u.ub_device_id), i);
+            for (uint32_t li = 1; li < STM_UB_COPIES; li++) {
+                STM_ASSERT_OK(stm_bdev_read(b[i], gen_copy_off(res, li), more,
+                                            sizeof more));
+                STM_ASSERT_MEM_EQ(one, more, sizeof one);
+            }
         }
+        cut_log_free(&l);
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        v5_close(3, b);
+    }
+}
+
+/* The halves of a reservation stand and fall alone. A device whose first half
+ * lost a copy is not written the other, or all four could be in flight at once;
+ * the other two devices are a quorum. One that lost a copy of the other half
+ * does not confirm the final beside it: on one device, the commit stands; on
+ * two, STM_EQUORUM. */
+STM_TEST(sync_multi_a_half_of_a_reservation_that_fails) {
+    enum { FIRST, OTHER_ON_ONE, OTHER_ON_TWO, LEGS };
+    static cut_log l;
+    for (int leg = 0; leg < LEGS; leg++) {
+        stm_bdev *b[3] = {0};
+        v5_open("halffail", 3, b);
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = v5_sync(3, b, &p, &a);                       /* 1 */
+        memset(&l, 0, sizeof l);
+        l.fail_gen   = 2;
+        l.fail_mask  = leg == OTHER_ON_TWO ? 6u : 2u;
+        l.fail_from  = leg == FIRST ? 0 : 2;
+        l.fail_times = 1;
+        cut_dev d[CUT_DEVS];
+        stm_bdev_io_observer o[CUT_DEVS];
+        uint64_t dp = 0;
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+        cut_log_begin(&l, b, 3, d, o);
+        stm_status st = stm_sync_commit(s);
+        cut_log_end(&l);
+        unsigned wrote = 0;
+        for (size_t j = 0; j < l.n; j++)
+            wrote += l.w[j].dev == 1 && l.w[j].gen == 2;
+        stm_test_info("[leg %d] the commit %d; %u of the reservation's copies "
+                      "written on device 1", leg, (int)st, wrote);
+        STM_ASSERT_EQ((int)st, leg == OTHER_ON_TWO ? (int)STM_EQUORUM
+                                                   : (int)STM_OK);
+        STM_ASSERT_EQ(wrote, leg == FIRST ? 1u : 3u);
         cut_log_free(&l);
         drop_sync(&s);
         drop_alloc(&a);
