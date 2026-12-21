@@ -37,16 +37,16 @@ jobs:
         run: |
           set +e +o pipefail   # a report ends the program with 66
           T=bootstrap_stats_read_beside_its_writer
-          # the runtime's own default (0), then what the build has in it (7)
+          # a reader that spins (0), yields (1) or sleeps a microsecond (2) each turn
           for i in $(seq 1 40); do
-            for o in history_size=0 built-in; do
-              if [ $o = built-in ]; then unset TSAN_OPTIONS; else export TSAN_OPTIONS=$o; fi
+            for o in 0 1 2; do
+              export TSAN_OPTIONS=history_size=0 DQ_PAUSE=$o
               s=$SECONDS; STM_TEST_NOFORK=1 STM_TEST_ONLY=$T build/tests/test_bootstrap > one.log 2>&1; rc=$?
               e=0; r=0; grep -q 'SUMMARY.*reclaim_settled' one.log && e=1; grep -q 'SUMMARY.*reconcile_end' one.log && r=1
               echo "ONE $o rc=$rc early=$e restored=$r s=$((SECONDS-s))"
               [ $i = 1 ] && grep SUMMARY one.log | sort | uniq -c
             done
           done | tee all.log
-          for o in history_size=0 built-in; do
-            echo "RESULT ${{ matrix.os }} ${{ matrix.cc }} $o runs=$(grep -c "ONE $o " all.log) early=$(grep -c "ONE $o .*early=1" all.log) restored=$(grep -c "ONE $o .*restored=1" all.log) both=$(grep -c "ONE $o .*early=1 restored=1" all.log)"
+          for o in 0 1 2; do
+            echo "RESULT ${{ matrix.os }} ${{ matrix.cc }} pause=$o runs=$(grep -c "ONE $o " all.log) early=$(grep -c "ONE $o .*early=1" all.log) restored=$(grep -c "ONE $o .*restored=1" all.log) both=$(grep -c "ONE $o .*early=1 restored=1" all.log)"
           done

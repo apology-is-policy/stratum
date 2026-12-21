@@ -2280,6 +2280,8 @@ static void *stats_reader_thread(void *arg)
 {
     stats_reader *r = arg;
     uint64_t last_gen = 0;
+    const char *pk = getenv("DQ_PAUSE");
+    const int pause_kind = pk ? atoi(pk) : 0;
     while (!atomic_load(&r->stop)) {
         stm_bootstrap_stats st;
         if (stm_bootstrap_stats_get(r->a, &st) != STM_OK ||
@@ -2290,6 +2292,8 @@ static void *stats_reader_thread(void *arg)
             atomic_fetch_add(&r->bad, 1);
         last_gen = st.bitmap_gen;
         atomic_fetch_add(&r->reads, 1u);
+        if (pause_kind == 1) sched_yield();
+        if (pause_kind == 2) usleep(1);
     }
     return NULL;
 }
