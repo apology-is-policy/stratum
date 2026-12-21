@@ -2407,7 +2407,8 @@ Where each cfg runs (`specs/README.md`): every push runs each module's cfgs
 but the HEAVY (`.github/workflows/ci.yml`, 900 s a cfg); the weekly
 `.github/workflows/tlc-heavy.yml` runs each HEAVY cfg but the RELEASE in a
 job of its own, and simulates each RELEASE cfg; the release runs every
-RELEASE cfg to its end.
+RELEASE cfg to its end. A red weekly run opens an issue naming the failing
+cfgs, or comments on the one still open (`tools/tlc-heavy-issue.sh`).
 
 ## Adding a new spec
 
