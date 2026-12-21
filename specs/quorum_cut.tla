@@ -39,10 +39,13 @@ TwoAtATime == Cardinality(Devices \ OnlineDevices) <= 2
 \* time, can leave two trees at one gen that no open tells apart, the settled tie
 \* or not.
 OnlyFailing == Devices \ OnlineDevices \subseteq Failing
-HideableFailing(g) == { d \in OnlineDevices \cap Failing : DevGen(d) # g }
+HideableFailing(g, W) ==
+    { d \in OnlineDevices \cap Failing : DevGen(d) # g /\ Shown(d, W) # g }
+TopsFailing == SUBSET { d \in OnlineDevices \cap Failing : DevGen(d) > 0 }
 \* (Asked so, not by the CONSTRAINT alone: TLC judges the states a constraint cuts
 \* off, it only goes no further from them.)
 GoneFailing   == OnlyFailing => MountNotStuckGone
 WithinFailing == OnlyFailing => MountNotStuckWithin
+DamagedFailing == OnlyFailing => MountNotStuckDamaged
 CutMaxGen == 5
 ====

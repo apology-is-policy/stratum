@@ -90,6 +90,14 @@
 (* their mutants set LevelLeans FALSE (quorum_free_buggy.cfg,              *)
 (* quorum_unsure_buggy.cfg).                                               *)
 (*                                                                         *)
+(* A slot that reads back wrong (TopsHidden, OPEN-BUGS (ez)): a device's    *)
+(* newest uberblock too, and then its scan shows the one before it, with   *)
+(* nothing to say it was ever past that. Hidden slots counted only at the   *)
+(* gens below a device's newest, the model could not lose the commit the    *)
+(* code did: acknowledged on two devices of three, one of them damaged      *)
+(* there, no gen a quorum of the devices shows is that commit's, and the    *)
+(* open looked no higher but for an unknown vote (LookTo).                  *)
+(*                                                                         *)
 (* Caches (PowerLoss, OPEN-BUGS (ej)): a device's writes are readable at   *)
 (* once and on its medium (disk) when it is flushed, or before. A crash    *)
 (* keeps what is readable; a power loss (PowerCut) keeps the medium alone. *)
@@ -394,24 +402,56 @@ ContentAuthoritativeGen ==
 
 (***************************************************************************)
 (* What a mount can know (vote 153). It reads the ONLINE devices; each    *)
-(* FAULTED device is an unknown vote, as high as any gen.                  *)
+(* FAULTED device is an unknown vote, as high as any gen. Of a device whose *)
+(* newest uberblock's slot reads back wrong (W, OPEN-BUGS (ez)) its scan    *)
+(* shows the one before: the mount knows no more than that. (One whose slot *)
+(* past its newest fails its reads is an unknown vote.)                     *)
 (***************************************************************************)
 
-VisibleAtLeast(g) == Cardinality({ d \in OnlineDevices : DevGen(d) >= g })
+\* The sets W a mount may meet: none, or (TopsHidden <- TopsHiddenAny) any.
+TopsHidden == {{}}
+TopsHiddenAny == SUBSET { d \in OnlineDevices : DevGen(d) > 0 }
+
+Shown(d, W) ==
+    IF d \notin W THEN DevGen(d)
+    ELSE LET held == { g \in 1..(DevGen(d) - 1) : dev_ring[d][g] # 0 }
+         IN  IF held = {} THEN 0 ELSE CHOOSE g \in held : \A g2 \in held : g2 <= g
+
+ShownAtLeast(g, W) == Cardinality({ d \in OnlineDevices : Shown(d, W) >= g })
 
 \* The highest gen a quorum of the devices read reaches (0 if none): the
 \* implementation's compute_auth_gen over the scans that succeeded.
-VisibleQuorumGen ==
-    LET ok == { g \in 0..MaxGen : g = 0 \/ VisibleAtLeast(g) >= QuorumN }
+ShownQuorumGen(W) ==
+    LET ok == { g \in 0..MaxGen : g = 0 \/ ShownAtLeast(g, W) >= QuorumN }
     IN  CHOOSE g \in ok : \A g2 \in ok : g2 <= g
+VisibleQuorumGen == ShownQuorumGen({})
 
 \* The highest gen a quorum could reach if every unknown vote were as high
 \* as any. AuthoritativeGen lies in VisibleQuorumGen..MountHigh.
-MountHigh ==
+ShownHigh(W) ==
     LET ok == { g \in 0..MaxGen :
-                  g = 0 \/ VisibleAtLeast(g)
+                  g = 0 \/ ShownAtLeast(g, W)
                            + Cardinality(Devices \ OnlineDevices) >= QuorumN }
     IN  CHOOSE g \in ok : \A g2 \in ok : g2 <= g
+MountHigh == ShownHigh({})
+
+\* The highest gen a mount of vote 166 looks at: one past the newest any device
+\* read shows. A content acknowledged above that was written by a session that had
+\* a quorum confirm that gen too, so the devices of that quorum are hidden there
+\* or unknown, and the mount refuses (UnseenPossible). A pool of one device has no
+\* other to ask. LookToVotes is the open before (ez), which looked only as high as
+\* the unknown votes reach: a slot damaged on one of the two devices holding a
+\* commit, it went on from the one before (quorum_hidtop_buggy.cfg fails
+\* MountKeepsPublished). LookToNewest passes over one no device shows
+\* (quorum_above_buggy.cfg, the same).
+NewestShown(W) ==
+    LET at == { Shown(d, W) : d \in OnlineDevices } \cup {0}
+    IN  CHOOSE g \in at : \A g2 \in at : g2 <= g
+LookTo(W) ==
+    IF Cardinality(Devices) > 1 /\ NewestShown(W) < MaxGen
+    THEN NewestShown(W) + 1 ELSE NewestShown(W)
+LookToNewest(W) == NewestShown(W)
+LookToVotes(W) == ShownHigh(W)
 
 (***************************************************************************)
 (* Init.                                                                     *)
@@ -520,8 +560,11 @@ MountTree(a, c) == IF a = 0 THEN FormatContent ELSE TreeOf(c)
 \* one): any device read but one whose newest is g, which its scan read.
 \* The code finds them per device and gen; possibility only grows with
 \* them (review (ej) F3: a set chosen once among the devices moved past
-\* VisibleQuorumGen left out the gens below it the step-down reads).
-Hideable(g) == { d \in OnlineDevices : DevGen(d) # g }
+\* VisibleQuorumGen left out the gens below it the step-down reads). Those of W
+\* whose newest is g are hidden there whatever else is.
+Hideable(g, W) == { d \in OnlineDevices : DevGen(d) # g /\ Shown(d, W) # g }
+Unread(g, W) == { d \in W : DevGen(d) = g }
+HidSets(g, W) == { h \cup Unread(g, W) : h \in SUBSET Hideable(g, W) }
 
 \* The contents held at g that could have been acknowledged there, hid
 \* the slots of g the open cannot read.
@@ -568,38 +611,38 @@ TreeGen(auth) ==
             /\ \A g2 \in (g + 1)..auth : ~AnyPossible(g2, {})
 
 \* Vote 166: the open may take gen auth, hA the slots of auth it cannot
-\* read, when auth is the newest gen from VisibleQuorumGen to MountHigh at
-\* which a content could have been acknowledged (VisibleQuorumGen when
+\* read, when auth is the newest gen from ShownQuorumGen to LookTo at
+\* which a content could have been acknowledged (ShownQuorumGen when
 \* none above it could). No acknowledged final or claim lies above it:
 \* its holders still hold it, and with the hidden slots and the unknown
 \* votes they make a quorum. Above auth the slots read as the open needs
-\* them to (none hidden: the least it can see).
-TakesGen(auth, hA) ==
+\* them to (none hidden but W's: the least it can see).
+TakesGen(auth, hA, W) ==
     IF MountNewestPossible
-    THEN /\ auth = VisibleQuorumGen \/ AnyPossible(auth, hA)
-         /\ \A g2 \in (auth + 1)..MountHigh : ~AnyPossible(g2, {})
-    ELSE auth = VisibleQuorumGen
+    THEN /\ auth = ShownQuorumGen(W) \/ AnyPossible(auth, hA)
+         /\ \A g2 \in (auth + 1)..LookTo(W) : ~AnyPossible(g2, Unread(g2, W))
+    ELSE auth = ShownQuorumGen(W)
 
 \* (ej) It then mounts the tree of gen tg, hT the slots of tg it cannot
 \* read: auth itself when a content there could have been acknowledged,
 \* else the newest gen below where one could have been, the gens between
-\* read with none hidden (0: none, a fresh pool). Never below
+\* read with none hidden but W's (0: none, a fresh pool). Never below
 \* ContentAuthoritativeGen: a quorum holds a content there, so one could
 \* have been for any hT.
-TreeAt(auth, hA, tg, hT) ==
+TreeAt(auth, hA, tg, hT, W) ==
     IF ~StepDown \/ auth = 0 \/ AnyPossible(auth, hA)
     THEN tg = auth /\ hT = hA
     ELSE /\ tg < auth
          /\ IF tg = 0 THEN hT = {} ELSE AnyPossible(tg, hT)
-         /\ \A g2 \in (tg + 1)..(auth - 1) : ~AnyPossible(g2, {})
+         /\ \A g2 \in (tg + 1)..(auth - 1) : ~AnyPossible(g2, Unread(g2, W))
 
 \* Whether the open may take a: vote 153 refuses while an unknown vote
 \* could raise the gen; vote 166 refuses a device read more than one gen
 \* past a (the code's handle bound).
-MountMayTake(a) ==
+MountMayTake(a, W) ==
     IF MountNewestPossible
-    THEN \A d \in OnlineDevices : DevGen(d) <= a + 1
-    ELSE MountCountsUnknown => VisibleQuorumGen = MountHigh
+    THEN \A d \in OnlineDevices : Shown(d, W) <= a + 1
+    ELSE MountCountsUnknown => ShownQuorumGen(W) = ShownHigh(W)
 
 \* Whether the open levels the content c of gen tg before it claims.
 \* LevelAll FALSE: only when the slots read that hold it are short of a
@@ -609,22 +652,31 @@ Levels(tg, hid, c) ==
     /\ \/ LevelAll /\ Cardinality(Devices) > 1
        \/ Cardinality(HoldersOf(tg, hid, c)) < QuorumN
 
-\* Vote 163 Q1 ((an)): an open that takes a gen above VisibleQuorumGen
-\* leans on an unknown vote and is read-only: it writes no claim.
+\* Vote 163 Q1 ((an)): an open whose content c at gen a, above the one a quorum
+\* reaches, is possible only by an unknown vote leans on it and is read-only: it
+\* writes no claim. One the slots hidden there make possible alone it writes
+\* (LevelLeans puts it on a quorum, those slots among it).
+LeansUnknown(a, hid, c, W) ==
+    /\ a > ShownQuorumGen(W)
+    /\ Cardinality(AlikeHolders(a, hid, c))
+         + (IF RingCountsHidden THEN Cardinality(hid) ELSE 0) < QuorumN
+
 Mount ==
     /\ ~mounted
     /\ coord_phase = "Idle"
     /\ Cardinality(OnlineDevices) >= QuorumN
-    /\ \E auth \in VisibleQuorumGen..MountHigh : \E hA \in SUBSET Hideable(auth) :
-       /\ TakesGen(auth, hA)
+    /\ \E W \in TopsHidden :
+       \E auth \in ShownQuorumGen(W)..LookTo(W) : \E hA \in HidSets(auth, W) :
+       /\ TakesGen(auth, hA, W)
        /\ ~Unsure(auth, hA)
-       /\ MountMayTake(auth)
+       /\ MountMayTake(auth, W)
        /\ auth + 1 <= MaxGen
-       /\ \E tg \in 0..auth : \E hid \in SUBSET Hideable(tg) :
-          \E ro \in IF auth > VisibleQuorumGen THEN {TRUE, ~DeadOpens} ELSE {FALSE} :
-              /\ TreeAt(auth, hA, tg, hid)
+       /\ \E tg \in 0..auth : \E hid \in HidSets(tg, W) :
+              /\ TreeAt(auth, hA, tg, hid, W)
               /\ ~Unsure(tg, hid)
               /\ \E c \in HeldAt(tg, {}) \cup {0} :
+                 \E ro \in IF LeansUnknown(auth, hid, c, W) THEN {TRUE, ~DeadOpens}
+                          ELSE {FALSE} :
                    /\ MountPick(tg, hid, c)
                    /\ mount_lost' = (mount_lost \/ auth < pub_gen \/ tg < pub_gen
                                      \/ (tg = pub_gen /\ TreeOf(c) # pub_content))
@@ -1164,7 +1216,7 @@ MountNotStuck ==
      /\ coord_phase = "Idle"
      /\ OnlineDevices = Devices
      /\ VisibleQuorumGen + 1 <= MaxGen)
-    => /\ MountMayTake(VisibleQuorumGen)
+    => /\ MountMayTake(VisibleQuorumGen, {})
        /\ \E c \in HeldAt(TreeGen(VisibleQuorumGen), {}) \cup {0} :
               MountPick(TreeGen(VisibleQuorumGen), {}, c)
 
@@ -1182,7 +1234,7 @@ MountNotStuckUnknown ==
      /\ MountHigh + 1 <= MaxGen
      /\ Cardinality(PossibleAt(TreeGen(MountGen), {})) = 1
      /\ \A d \in OnlineDevices : DevGen(d) <= TopGen + 1)
-    => /\ MountMayTake(MountGen)
+    => /\ MountMayTake(MountGen, {})
        /\ \E c \in HeldAt(TreeGen(MountGen), {}) :
               MountPick(TreeGen(MountGen), {}, c)
 
@@ -1193,7 +1245,7 @@ MountNotStuckGone ==
      /\ coord_phase = "Idle"
      /\ Cardinality(OnlineDevices) >= QuorumN
      /\ MountHigh + 1 <= MaxGen)
-    => /\ MountMayTake(MountGen)
+    => /\ MountMayTake(MountGen, {})
        /\ \E c \in HeldAt(TreeGen(MountGen), {}) \cup {0} :
               MountPick(TreeGen(MountGen), {}, c)
 
@@ -1205,11 +1257,31 @@ MountNotStuckWithin ==
      /\ Cardinality(OnlineDevices) >= QuorumN
      /\ MountHigh + 1 <= MaxGen)
     => LET tg == TreeGen(MountGen)
-       IN  \A hid \in SUBSET Hideable(tg) :
+       IN  \A hid \in SUBSET Hideable(tg, {}) :
               (tg > 0 /\ Cardinality(hid) + Cardinality(Devices \ OnlineDevices)
                             <= Cardinality(Devices) - QuorumN)
               => /\ ~Unsure(tg, hid)
                  /\ \E c \in HeldAt(tg, hid) : MountPick(tg, hid, c)
+
+\* Slots damaged, the newest of a device among them (W), at every gen the mount can
+\* come to: it picks a content wherever one could have been acknowledged, and no
+\* device stands past the handle bound. Asked where the devices that fail, ever,
+\* are one set the pool tolerates (quorum_cut.tla DamagedFailing): three that take
+\* turns, one at a time, can leave a pool of three that refuses.
+MountPicks(W) ==
+    LET top  == LookTo(W)
+        Comes(g) == \A g2 \in (g + 1)..top : ~AnyPossible(g2, Unread(g2, W))
+    IN  /\ \A g \in 1..top : Comes(g) =>
+              \A hid \in HidSets(g, W) : AnyPossible(g, hid) =>
+                 /\ ~Unsure(g, hid)
+                 /\ \E c \in HeldAt(g, hid) : MountPick(g, hid, c)
+                 /\ g > ShownQuorumGen(W) => MountMayTake(g, W)
+        /\ Comes(ShownQuorumGen(W)) => MountMayTake(ShownQuorumGen(W), W)
+MountNotStuckDamaged ==
+    (/\ ~mounted
+     /\ coord_phase = "Idle"
+     /\ Cardinality(OnlineDevices) >= QuorumN)
+    => \A W \in TopsHidden : MountPicks(W)
 
 \* One slot damaged, every device online, no coordinator in flight: the open
 \* mounts where one content could have been acknowledged and no unseen one.
@@ -1221,7 +1293,7 @@ MountNotStuckHidden ==
      /\ OnlineDevices = Devices
      /\ VisibleQuorumGen + 1 <= MaxGen)
     => LET tg == TreeGen(VisibleQuorumGen)
-       IN  \A d \in Hideable(tg) :
+       IN  \A d \in Hideable(tg, {}) :
               (/\ tg > 0
                /\ Cardinality(PossibleAt(tg, {d})) = 1
                /\ ~UnseenPossible(tg, {d}))
