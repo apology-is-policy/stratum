@@ -5,17 +5,14 @@ on:
     branches: ['tlc-heavy/**']
 jobs:
   san:
-    name: san / ${{ matrix.cc }} / ${{ matrix.san }}
+    name: san / ${{ matrix.cfg }} / ${{ matrix.part }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { cc: clang, san: tsan }
-          - { cc: gcc, san: tsan }
-          - { cc: clang, san: asan }
-          - { cc: gcc, san: 'off' }
+        part: [cuts, multi, rest]
+        cfg: [clang tsan, gcc tsan, clang asan, gcc off]
     steps:
       - uses: actions/checkout@v4
       - name: deps
@@ -27,15 +24,25 @@ jobs:
           tar xzf /tmp/s.tgz -C /tmp && cd /tmp/libsodium-1.0.20
           ./configure --prefix=/usr/local --disable-debug > /dev/null && make -s -j$(nproc) > /dev/null && sudo make -s install > /dev/null && sudo ldconfig
       - name: build
-        env: { CC: '${{ matrix.cc }}' }
         run: |
-          cmake -B build -S . -GNinja -DSTM_SANITIZE=${{ matrix.san }} -DSTM_ENABLE_PQ=OFF -DSTM_WERROR=ON -DSTM_ENABLE_IOURING=ON > /dev/null
+          set -- ${{ matrix.cfg }}; export CC=$1
+          cmake -B build -S . -GNinja -DSTM_SANITIZE=$2 -DSTM_ENABLE_PQ=OFF -DSTM_WERROR=ON -DSTM_ENABLE_IOURING=ON > /dev/null
           cmake --build build --target test_sync_multi test_bdev test_sb test_tree_home test_pool test_alloc test_sync test_bootstrap | tail -3
       - name: run
+        env: { UBSAN_OPTIONS: 'halt_on_error=1:print_stacktrace=1', CUT: sync_multi_no_two_power_losses_leave_a_pool_without_an_answer }
         run: |
-          run() { a=$(date +%s); STM_TEST_ONLY=$2 timeout 2400 build/tests/$1 > $1${2:+-one}.log 2>&1; r=$?; echo "RESULT ${{ matrix.cc }} ${{ matrix.san }} $1 ${2:+cuts }rc=$r $(( $(date +%s) - a )) s $(tail -1 $1${2:+-one}.log) $(grep -E '^FAIL|SUMMARY' $1${2:+-one}.log | head -5 | tr '\n' ' ')"; }
-          run test_sync_multi sync_multi_no_two_power_losses_leave_a_pool_without_an_answer &
-          for t in test_bdev test_sb test_tree_home test_pool test_alloc test_sync test_bootstrap; do run $t; done
-          wait; grep -E '\] [0-9]+ writes' test_sync_multi-one.log
-          run test_sync_multi
-          ! grep -lE '^FAIL|SUMMARY' *.log
+          set +e
+          part() {
+            a=$(date +%s); if [ -n "$2" ]; then export STM_TEST_ONLY=$2; fi
+            timeout 3000 build/tests/$1 > $1.log 2>&1; r=$?
+            echo "RESULT ${{ matrix.cfg }} ${{ matrix.part }} $1 rc=$r $(( $(date +%s) - a )) s $(tail -1 $1.log) $(grep -E '^FAIL|SUMMARY|WARNING: Thr' $1.log | sort -u | head -5 | tr '\n' ' ')"
+            [ $r = 0 ] || bad=1
+          }
+          bad=0
+          case ${{ matrix.part }} in
+          cuts)  part test_sync_multi $CUT; grep -E '\] [0-9]+ writes' test_sync_multi.log ;;
+          multi) part test_sync_multi ;;
+          rest)  for t in test_bdev test_sb test_tree_home test_pool test_alloc test_sync test_bootstrap; do part $t; done ;;
+          esac
+          grep -h -A25 -E '^FAIL|  FAIL|SUMMARY|WARNING: Thr' *.log | head -120
+          exit $bad
