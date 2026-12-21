@@ -10625,18 +10625,21 @@ STM_TEST(sync_multi_a_scan_never_answers_a_tree_a_later_claim_freed) {
     v5_close(5, b);
 }
 
-/* The same with no read ever failing: the crash that cut the add's final
- * tore device 3's slot of gen 3 on the way (no copy of it decodes). The
- * torn slot could hold the final, so the five mount it and claim at 4 on
- * device 4 alone; the old four then claim at 3, acknowledged, and free the
- * add's tree. A scan of devices 0, 1 and 4 must not answer the five. */
-STM_TEST(sync_multi_a_torn_slot_never_brings_back_a_freed_tree) {
+/* The same freed tree by a slot that does not read while the five open
+ * (device 3's of gen 3, blank) and reads again after: it could hold the
+ * add's final, so the five mount it. Claimed at once, at 4 on device 4
+ * alone, the old four's claim at 3 is then acknowledged and frees the
+ * add's tree, and the scan of devices 0, 1 and 4 answers the five on it.
+ * Written to a quorum at 3 first (roster.tla LevelLeans), the final
+ * outlasts the slot: the old four refuse. */
+STM_TEST(sync_multi_a_slot_that_reads_again_never_brings_back_a_freed_tree) {
     stm_bdev *b[5] = {0};
-    cut_add("forktorn", b);
-    tear_gen(b[3], 3);
+    cut_add("forkback", b);
     stm_pool_open_opts now, old;
     optsn(&now, b, 5);
+    fault_gen_copies(b[3], 3);
     stm_status two = cut_open(&now, b, 5, 4, 0xFu);
+    stm_bdev_inject_read_range_clear(b[3]);
     bool stale = holds_gen(b[4], 4);
     optsn(&old, b, 4);
     stm_status three = cut_open(&old, b, 4, 0, 0u);
@@ -10644,18 +10647,18 @@ STM_TEST(sync_multi_a_torn_slot_never_brings_back_a_freed_tree) {
     stm_pool_open_opts po;
     uint64_t auth = 0;
     stm_status st = stm_sync_scan_roster(h, 3, NULL, &po, &auth);
-    stm_test_info("[forktorn] the five %d, device 4 at 4: %d; the four %d; "
+    stm_test_info("[forkback] the five %d, device 4 at 4: %d; the four %d; "
                   "the scan of 0, 1, 4: %d, %zu devices, gen %llu", (int)two,
                   (int)stale, (int)three, (int)st,
                   st == STM_OK ? po.device_count : 0u,
                   (unsigned long long)auth);
+    STM_ASSERT(stale);
     STM_ASSERT(three != STM_OK || st != STM_OK || po.device_count == 4);
     v5_close(5, b);
 }
 
-/* And read errors that pass: device 3's slot of gen 3 does not read while
- * the five open, and reads again after. Every device in, the scan
- * answers. */
+/* The stall by such a slot: after the five's cut claim, every device in and
+ * readable, the scan answers. */
 STM_TEST(sync_multi_a_slot_that_reads_again_leaves_a_pool_that_opens) {
     stm_bdev *b[5] = {0};
     cut_add("forkslot", b);
@@ -10676,12 +10679,12 @@ STM_TEST(sync_multi_a_slot_that_reads_again_leaves_a_pool_that_opens) {
     v5_close(5, b);
 }
 
-/* Two power losses and no failing disk: the add's final on devices 1 and
- * 4, then the old roster's claim, gen 3 too, on devices 0 and 2, the
- * power lost while device 3's first copy was written (torn; its other
- * copies as before). A device that confirmed gen 3 has it on every copy,
- * so device 3 did not, and neither content was acknowledged: the scan
- * answers. */
+/* OPEN-BUGS (en). Two power losses and no failing disk: the add's final on
+ * devices 1 and 4, then the old roster's claim, gen 3 too, on devices 0
+ * and 2, the power lost while device 3's first copy was written (torn;
+ * its other copies as before). A device that confirmed gen 3 has it on
+ * every copy, so device 3 did not, and neither content was acknowledged:
+ * the scan answers. Control: three copies torn, and it cannot tell. */
 STM_TEST(sync_multi_one_torn_copy_and_no_failing_disk_leaves_a_pool_that_opens) {
     stm_bdev *b[5] = {0};
     cut_add_ex("forkcrash", b, 0xAu);
@@ -10696,6 +10699,13 @@ STM_TEST(sync_multi_one_torn_copy_and_no_failing_disk_leaves_a_pool_that_opens) 
                   st == STM_OK ? po.device_count : 0u,
                   (unsigned long long)auth);
     STM_ASSERT_OK(st);
+    STM_ASSERT_EQ(po.device_count, 4u);
+    for (uint32_t li = 1; li < 3; li++) {
+        STM_ASSERT_OK(stm_bdev_read(b[3], gen_copy_off(3, li), c, sizeof c));
+        c[384] ^= 0xffu;
+        STM_ASSERT_OK(stm_bdev_write(b[3], gen_copy_off(3, li), c, sizeof c));
+    }
+    STM_ASSERT_ERR(stm_sync_scan_roster(b, 5, NULL, &po, &auth), STM_EIO);
     v5_close(5, b);
 }
 
