@@ -2129,14 +2129,17 @@ stm_status stm_alloc_tree_undo(stm_alloc *a, uint64_t free_gen, bool left_out)
     stm_status s = STM_OK;
     if (!a->tree_sure && a->current_tree_root != 0 &&
         (left_out || stm_bdev_flush_losses(a->bdev) != a->tree_losses)) {
+        /* First: a free that finds no memory leaves some of the tree's nodes
+         * freed, and it must not stay the one named. Dirty, the next commit
+         * writes another, whatever the caller does then. */
+        a->tree_dirty = true;
         s = stm_tree_home_free_nodes(&a->home, free_gen);
         if (s == STM_OK) {
             stm_tree_home_back(&a->home);
             a->current_tree_root = a->sure_root;
             a->current_tree_gen  = a->sure_gen;
             memcpy(a->current_tree_csum, a->sure_csum, 32);
-            a->tree_sure  = true;
-            a->tree_dirty = true;
+            a->tree_sure = true;
         }
     }
     alloc_unlock(a);

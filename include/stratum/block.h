@@ -197,7 +197,8 @@ void stm_bdev_drop_cached(stm_bdev *d);
  * that read as written, and so does a flush that failed. A flush that fails
  * here is no answer: what it lost is forgotten, and the device's next writes
  * say whether it takes any. Nothing on a read-only handle, nor when nothing
- * was written through this one since the last. */
+ * was written through this one since the last (what was submitted counts from
+ * its submission: call this after its completion). */
 void stm_bdev_settle(stm_bdev *d);
 
 STM_MUST_USE
@@ -209,7 +210,9 @@ stm_status stm_bdev_discard  (stm_bdev *d, uint64_t offset, uint64_t len);
  * It fails STM_EIO once an fsync or fdatasync has failed, its own or another's,
  * with a write in flight that nobody vouched for (stm_bdev_write_vouched): a
  * system says once that a write was lost, to the flush that comes first, so no
- * later flush can speak for the writes before that one (OPEN-BUGS (eu)).
+ * later flush can speak for the writes before that one (OPEN-BUGS (eu)). And it
+ * fails when any flush failed since _begin, though somebody vouched for all that
+ * was in flight: it was told of this window's writes, and this one was not.
  * Every _end after it fails too (OPEN-BUGS (ev)), until stm_bdev_settle or
  * stm_bdev_flush_loss_known.
  * _cancel disarms without I/O (correct only when nothing the caller wrote
@@ -217,10 +220,10 @@ stm_status stm_bdev_discard  (stm_bdev *d, uint64_t offset, uint64_t len);
  * where the final uberblock never lands and the fs wedges).
  *
  * Single-armer contract: exactly one arming site (stm_sync_commit), which
- * runs under fs->global EX + s->lock; no other thread issues fsyncs on the
- * pool's devices while a commit is in flight (mirror_write / evacuation
- * serialize behind the same locks). The flags are atomics as belt-and-
- * braces for visibility, not as a concurrency license. Covers only the
+ * runs under fs->global EX + s->lock. Mirror writes and evacuation flush behind
+ * the same locks; an allocator opened to be attached to the pool does not
+ * (stm_bootstrap_open settles its device), and may beside a commit: a flush and
+ * the account of it are one step to every other. Covers only the
  * synchronous facade; stm_bdev_submit_fsync is not gated (no commit-path
  * caller). */
 void       stm_bdev_barrier_defer_begin (stm_bdev *d);
@@ -228,11 +231,16 @@ STM_MUST_USE
 stm_status stm_bdev_barrier_defer_end   (stm_bdev *d);
 void       stm_bdev_barrier_defer_cancel(stm_bdev *d);
 /* The caller knows each write a flush that failed may have lost, and answers
- * for them: the barriers from here on need not. */
+ * for them: the barriers from here on need not. Not for one still being made by
+ * another thread, which no flush has failed yet. */
 void       stm_bdev_flush_loss_known(stm_bdev *d);
 /* How many flushes failed that way so far: what was written before the last of
  * them, and no flush had passed over, may be on no medium, whoever answers. */
 uint64_t   stm_bdev_flush_losses(const stm_bdev *d);
+/* How many flushes failed so far, whatever was in flight and whoever asked: one
+ * that writes and then flushes, with no barrier, has lost nothing to another's
+ * if this is as it was before the first write. */
+uint64_t   stm_bdev_flush_fails(const stm_bdev *d);
 bool       stm_bdev_barrier_defer_armed (const stm_bdev *d);
 
 /* Grow only. Returns STM_ENOTSUPPORTED for non-file backends. Not concurrent

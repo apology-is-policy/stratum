@@ -5,6 +5,7 @@
 #include "tharness.h"
 #include <stratum/block.h>
 #include <stratum/block_inject.h>
+#include "../src/block/bdev_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1195,6 +1196,37 @@ static void lost_test_done(const stm_op_result *res)
     if (res->status == STM_OK) (*(unsigned *)res->user)++;
 }
 
+static stm_status (*g_mid_write)(stm_bdev *, uint64_t, const void *, size_t);
+
+static stm_status write_with_the_loss_known(stm_bdev *d, uint64_t offset,
+                                            const void *buf, size_t len)
+{
+    stm_bdev_flush_loss_known(d);
+    return g_mid_write(d, offset, buf, len);
+}
+
+static stm_status write_beside_a_settle(stm_bdev *d, uint64_t offset,
+                                        const void *buf, size_t len)
+{
+    stm_bdev_settle(d);
+    return g_mid_write(d, offset, buf, len);
+}
+
+/* One write through `d` with `write` in place of its backend's. */
+static void write_through(stm_bdev *d, bool vouched,
+                          stm_status (*write)(stm_bdev *, uint64_t, const void *, size_t))
+{
+    const struct stm_bdev_ops *ops = d->ops;
+    struct stm_bdev_ops mid = *ops;
+    const uint8_t byte = 1;
+    mid.write = write;
+    g_mid_write = ops->write;
+    d->ops = &mid;
+    STM_ASSERT_OK(vouched ? stm_bdev_write_vouched(d, 0, &byte, sizeof byte)
+                          : stm_bdev_write(d, 0, &byte, sizeof byte));
+    d->ops = ops;
+}
+
 /* Linux says once that a write was lost, to the flush that comes first, and
  * marks its pages clean: they read as written. So a flush that failed has the
  * cache dropped, and fails the next barrier, which could not know of it, if a
@@ -1272,6 +1304,33 @@ STM_TEST(bdev_a_flush_that_failed_is_not_forgotten) {
         STM_ASSERT_OK(barrier(d, true));
     }
     STM_ASSERT_EQ(stm_bdev_flush_losses(NULL), 0u);
+    /* A write still being made as the loss is taken as known is no part of it:
+     * the flush that fails after it is one more. */
+    {
+        const uint64_t was = stm_bdev_flush_losses(d);
+        write_through(d, false, write_with_the_loss_known);
+        stm_bdev_inject_fail_after(d, 1);
+        STM_ASSERT_ERR(stm_bdev_fsync(d), STM_EIO);
+        STM_ASSERT_EQ(stm_bdev_flush_losses(d) - was, 1u);
+        STM_ASSERT_ERR(barrier(d, true), STM_EIO);
+        stm_bdev_flush_loss_known(d);
+    }
+    /* A settle in a commit's window, another thread's, is told in the barrier's
+     * stead of the window's writes, vouched for or not; the window after it owes
+     * nothing. */
+    for (int vouched = 0; vouched < 2; vouched++) {
+        const uint64_t was = stm_bdev_flush_fails(d);
+        stm_bdev_barrier_defer_begin(d);
+        STM_ASSERT_OK(vouched ? stm_bdev_write_vouched(d, 0, &byte, sizeof byte)
+                              : stm_bdev_write(d, 0, &byte, sizeof byte));
+        STM_ASSERT_OK(stm_bdev_fsync(d));
+        stm_bdev_inject_fail_after(d, 1);
+        stm_bdev_settle(d);
+        STM_ASSERT_EQ(stm_bdev_flush_fails(d) - was, 1u);
+        STM_ASSERT_ERR(stm_bdev_barrier_defer_end(d), STM_EIO);
+        STM_ASSERT_OK(barrier(d, true));
+    }
+    STM_ASSERT_EQ(stm_bdev_flush_fails(NULL), 0u);
     /* Or the device is settled, as an open does. */
     STM_ASSERT_OK(stm_bdev_write(d, 0, &byte, sizeof byte));
     stm_bdev_inject_fail_after(d, 1);
@@ -1324,6 +1383,17 @@ STM_TEST(bdev_settle_flushes_and_drops_once) {
     STM_ASSERT_EQ(f - f0, 1u);                   /* the one that did not fail */
     STM_ASSERT_EQ(drops, 2u);
     STM_ASSERT_OK(barrier(d, true));
+    /* A write being made as it settles, vouched for or not, may have missed its
+     * flush: the next one asks anew. */
+    for (int vouched = 0; vouched < 2; vouched++) {
+        STM_ASSERT_OK(stm_bdev_write(d, 0, w, sizeof w));
+        stm_bdev_io_stats(d, NULL, NULL, &f0);
+        write_through(d, vouched != 0, write_beside_a_settle);
+        stm_bdev_settle(d);
+        stm_bdev_settle(d);
+        stm_bdev_io_stats(d, NULL, NULL, &f);
+        STM_ASSERT_EQ(f - f0, 2u);
+    }
     /* After a flush that failed it asks anew, though nothing was written. */
     stm_bdev_settle(d);
     stm_bdev_inject_fail_after(d, 1);

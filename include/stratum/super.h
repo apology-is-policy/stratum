@@ -630,9 +630,9 @@ static inline uint32_t stm_sb_ring_slot_for_gen(uint64_t gen) {
  * settle, if they did before. A write that failed a lap of the ring ago may
  * have left three torn: a slot like that counts for any content before the
  * gen is written to it, so an open leaves no second content for it to count
- * for (stm_sb_ub_slot_class). A final is written four a flush, one device
- * after another, and torn whole it reads as one that may have confirmed: the
- * devices before it hold that final too. */
+ * for (stm_sb_ub_slot_class). A pool of one device or two writes a final four a
+ * flush, one device after another: torn whole it reads as one that may have
+ * confirmed, and the device before it holds that final too. */
 #define STM_UB_UNWRITTEN_COPIES  2u
 
 /* Minimum device size: 4 × labels + some user-data breathing room.

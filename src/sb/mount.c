@@ -131,14 +131,14 @@ _Static_assert(STM_UB_COPIES_REQUIRED == STM_UB_COPIES,
 _Static_assert(STM_UB_COPIES - STM_UB_COPIES / 2u >= STM_UB_UNWRITTEN_COPIES,
                "a slot torn in the first half would not settle");
 
-/* The copies to write first, two at most, as a set of labels: those that do not
- * settle, then those that lack `ub`'s bytes; two holders only when every copy
- * holds, for a first round of stale and torn copies alone leaves its bytes on
- * the medium whatever the second one tears. Torn by a power loss, the first
- * round leaves two that settle, or, where three did not, the fourth. A cut that
- * took two copies that settled beside two that did not, or all four, would
- * leave a slot that counts as one that may have confirmed, and two contents
- * that its vote could each complete refuse every open.
+/* The two copies to write first, as a set of labels: those that do not settle,
+ * then those that lack `ub`'s bytes, then those that hold them. Torn by a power
+ * loss, they leave two that settle, or, where three did not, the fourth; and the
+ * second round, two as well, leaves these. So a cut leaves two torn at most
+ * where none was. A cut that took two copies that settled beside two that did
+ * not, or all four, would leave a slot that counts as one that may have
+ * confirmed, and two contents that its vote could each complete refuse every
+ * open.
  * Of equals a head label and a tail one: a reservation stands on these two
  * alone until its final, and damage to one end of the disk takes one. */
 static stm_status sb_choose_half(stm_bdev *d, uint32_t slot_idx,
@@ -164,7 +164,7 @@ static stm_status sb_choose_half(stm_bdev *d, uint32_t slot_idx,
     }
     uint32_t n = 0;
     uint8_t set = 0;
-    for (int r = UNSETTLED; r < RANKS && (r != HOLDS || n == 0); r++)
+    for (int r = UNSETTLED; r < RANKS; r++)
         for (uint32_t k = 0; k < STM_UB_COPIES && n < STM_UB_COPIES / 2u; k++)
             if (rank[order[k]] == r) {
                 set |= (uint8_t)(1u << order[k]);

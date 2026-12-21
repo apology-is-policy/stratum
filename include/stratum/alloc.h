@@ -487,8 +487,9 @@ stm_status stm_alloc_commit(stm_alloc *a, uint64_t committed_gen);
  * that was confirmed, or loaded, again. Its nodes are still there: their frees
  * wait for a commit past `free_gen`, the gen that failed, which nothing
  * acknowledged. The content stays, and the next stm_alloc_commit writes it
- * anew. Nothing to undo is STM_OK; a failure (STM_ENOMEM) changed nothing the
- * same call again does not make good.
+ * anew. Nothing to undo is STM_OK. After a failure (STM_ENOMEM) the tree is not
+ * to be named, and need not be: the same call again undoes it, and without one
+ * the next stm_alloc_commit writes another.
  */
 void stm_alloc_tree_confirmed(stm_alloc *a);
 STM_MUST_USE
