@@ -56,9 +56,10 @@ slot = gen % STM_UB_SLOTS_PER_LABEL          // 0..62, in every label
 ```
 
 Each generation's uberblock goes to that slot of all four labels: its
-`STM_UB_COPIES` copies (`stm_sb_ub_write_copies`: every copy written,
-then one fsync). A device confirms the write only when all four copies
-were written and the fsync succeeded (`STM_UB_COPIES_REQUIRED`), so a
+`STM_UB_COPIES` copies, two to a flush or four ("A slot's copies in
+flight", below). A device confirms the write only when all four copies
+were written and flushed (`STM_UB_COPIES_REQUIRED`; a reservation is
+confirmed with two, and has four once its final has), so a
 successful write leaves no other bytes at the slot, and copies of one
 generation differ only after a write that failed. The ring holds 63
 generations, about 31 commits (a commit spends a reservation and a
@@ -206,8 +207,16 @@ stm_status stm_sb_label_write(stm_bdev *d, uint32_t label, uint32_t slot, const 
 
 // Write a generation's uberblock to ring slot `slot` of every label, then
 // fsync once. STM_OK only when STM_UB_COPIES_REQUIRED copies (all four)
-// were written and the fsync succeeded. The commit path's only writer.
+// were written and the fsync succeeded.
 stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot, const stm_uberblock *ub);
+
+// Two of the four copies, no fsync. *half: the labels of the first half, 0 to
+// have them chosen (torn or unreadable copies first, then those that lack the
+// bytes); other: the two the set leaves.
+stm_status stm_sb_ub_write_half(stm_bdev *d, uint32_t slot, const stm_uberblock *ub,
+                                uint8_t *half, bool other);
+// A half, an fsync, the other half, an fsync.
+stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot, const stm_uberblock *ub);
 
 // Scan every (label, slot) on a device, return the single uberblock with
 // highest valid ub_gen. Used at mount. Returns STM_ENOENT if no valid UB,
@@ -306,7 +315,7 @@ says the pool was written by an older build and must be re-created.
 A copy that fails to decode is skipped: a torn write, or a durable copy
 gone bad, which the scan cannot tell apart. Each generation's uberblock is
 in slot gen % 63 of every label (`stm_sb_ring_slot_for_gen`, super.h;
-every writer puts it there through `stm_sb_ub_write_copies`), so an
+every writer puts it there, `stm_sb_ub_write_copies` or `_write_half`), so an
 uberblock that decodes in another generation's slot came from a
 misdirected read or write: it is no candidate, and the copy counts as one
 that did not decode (a device holding only such uberblocks answers
@@ -478,8 +487,9 @@ Phase 1': Reservation (after the flush, before the barrier)
     For each pool device:
         slot = (auth+1) % 63
         build per-device UB (shared bytes + per-device uuid, device_id)
-        stm_sb_ub_write_copies(bd, slot, ub)   // all 4 labels; its fsync
-                                               // is deferred to the barrier
+        stm_sb_ub_write_half(bd, slot, ub, &half[i], false)
+                                               // two of the 4 labels; its
+                                               // fsync is the barrier's
     Wait for quorum = floor(N/2) + 1 confirmations.
     If sub-quorum: abort; return STM_EQUORUM.
     A retry after any failure past the reservation's build (its write,
@@ -570,13 +580,15 @@ Roster changes (specs/roster.tla; vote 164; OPEN-BUGS (aq))
 
 Barrier
     Stage each bootstrap's one slot-pair COW, then one data barrier per
-    device: the reservation's copies, the staged pair and every flushed
-    node are durable strictly BEFORE the final UB write. A failed
+    device: the reservation's first two copies, the staged pair and every
+    flushed node are durable strictly BEFORE the final UB write. A failed
     barrier aborts the commit.
 
 Phase 3: Final
     Build final UB: post-flush roots + post-flush Merkle.
-    Same per-device fan-out as Phase 1.
+    For each pool device: the reservation's other two copies and the
+    final's four, one fsync; behind a device that did not take the final,
+    or is FAULTED, two of the final's, an fsync, the other two, an fsync.
     Wait for quorum confirmations.
     If sub-quorum: abort; in-RAM state unchanged (rollback UB at auth+1 is durable).
     stm_extent_index_commit_finalize()         // 9.6-impl-4d: adopt the
@@ -594,6 +606,66 @@ Phase 4: Publish
 ```
 
 Each commit advances `auth_gen` by 2. Mount-claim advances by 1.
+
+### A slot's copies in flight (OPEN-BUGS (eq))
+
+A slot torn in all four copies, or three, reads as one that may have
+confirmed any content of its gen: the open counts it for each
+(`stm_sb_gen_read` STM_EIO, the hidden votes of the pick). So two contents
+of one gen, each short of a quorum by that one vote, refuse every open for
+good, and no disk has failed. Until (eq) power cuts alone could leave that. A
+commit's reservation went to every device with one flush at the end: cut
+there, it was whole on one device, torn on a second, and nowhere on the
+third, and the next open's claim at that gen, on the third, was the second
+content.
+
+The rule is that a gen another content may stand at has at most two copies
+of a slot in flight on a device: whatever a power loss does to them, two are
+left that settle, and the slot says what it held or that it never took the
+gen (`STM_UB_UNWRITTEN_COPIES`). By writer (`sync_ub_how`):
+
+| Written | How | Flushes a device |
+|---|---|---|
+| An open's level and its claim | a half, a flush, the other, a flush | 2 each |
+| A reservation | a half before the data barrier, the other with the final | none of its own |
+| A final | four copies, one flush | 1, as before |
+| A final behind a device that did not take it, or is FAULTED | halves | 2 |
+| Every final of a roster change | halves | 2 |
+
+A final in device order needs no halves: each device's is flushed before
+the next one's is written, so a cut leaves one torn slot, and every whole
+one is the final. Behind a device without it the claim of the next open
+lands there first, beside the finals after it, and a torn one is the vote
+both lack.
+
+The first half is the copies that are torn or do not read, then those that
+lack the bytes. A commit tried again writes the half the first attempt chose
+(`res_half`): a barrier that failed may have left it off the medium while it
+reads right, and the other two would then be in flight beside it.
+
+All of it takes what an open read to be what the medium holds. Pages a
+process killed before its flush left in the cache are written by the next
+flush; pages a flush failed on are not, by any (Linux marks them clean). So
+an open for writing, and the scan before it, first flush each device and drop
+its cached pages (`sync_read_the_medium`, `stm_bdev_drop_cached`). A device
+opened read-only is asked for neither: nothing is written over what it shows.
+
+The cost over a build before (eq): an open one flush a device more, and one
+in the scan before it; a commit none, or one a device behind a failed one;
+and a commit reads the four copies it is about to write over, 4 KiB each,
+on every device.
+
+One device of three that fails any of its writes and flushes, is out of a
+session, or both, cannot leave such a pool. Two can: two that each fail a
+write or a flush, or one that does and another out of a session, with the
+power lost twice around them, which is past what three tolerate. Models:
+`ubcopies.tla` (10-specs). Tests:
+no_two_power_losses_leave_a_pool_without_an_answer, which cuts a commit and
+the open after it at every flush with every outcome;
+a_final_behind_a_gap_is_written_in_halves, a_claim_is_written_in_halves,
+a_retried_reservation_writes_the_same_half_first,
+an_add_writes_its_finals_in_halves, a_half_of_a_reservation_that_fails,
+an_open_judges_the_medium_not_the_cache.
 
 ### Extent / inode / dirent / xattr indices — three-phase commit (9.6-impl-4b-iii + 4c + 4d)
 
@@ -766,9 +838,9 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      no open mounted a pool no disk of which had failed (OPEN-BUGS (en),
      roster_cut_torn_buggy.cfg, test
      one_torn_copy_and_no_failing_disk_leaves_a_pool_that_opens). The
-     price left is liveness: the four copies are written before one
-     flush, so a power loss can tear three of them or all four, and that
-     slot still reads as one that may have confirmed (OPEN-BUGS (eq));
+     price left is liveness: a final alone at its gen is written four
+     copies to a flush, so a power loss can tear three of them or all
+     four, and that slot still reads as one that may have confirmed;
      while it could hide a confirmer the open refuses STM_EIO, writing
      nothing, and only an open that goes on rewrites the slot, by its
      level (below) (OPEN-BUGS (ai), vote 152).
@@ -835,9 +907,7 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      itself, at auth_gen and to every device it writes, until a quorum has
      it written and flushed, and claims after (roster.tla LevelLeans; a dead
      open too, DeadLevels). Each device's copies go down in two rounds of
-     two with a flush after each, and one before the first for what a process
-     killed in its own level left in the page cache (all four would be in
-     flight at once): first those that are torn or do not read,
+     two with a flush after each: first those that are torn or do not read,
      then those that lack the bytes, the holders last
      (stm_sb_ub_level_copies): the holders read may be the only ones left of
      an acknowledged content, and a power loss during a rewrite of all four
@@ -856,8 +926,7 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      first device when the power failed, that device stood two gens past the
      others, and every open refused though no disk had failed
      (quorum_power_buggy.cfg, test a_claim_waits_for_a_quorum_flushed). It
-     costs a mount three flushes a device; one device needs none, its claim's
-     flush covering what came before.
+     costs a mount two flushes a device; one device needs none.
      A slot or a device that did not read can make a content possible too.
      Claimed at once, a claim cut on one device outlived the vote it was
      made on. That vote read again without the content: every roster's

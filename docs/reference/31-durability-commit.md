@@ -430,7 +430,8 @@ it keeps no deletes' reserve: it cannot be deleted.
 - **Ring rotation:** `slot = gen % 63`. A commit never overwrites the
   most-recent-prior UB until a full ring cycle (63 generations), so the prior
   durable state always survives a single torn UB write; a device confirms a
-  write only when all four copies were written and flushed.
+  final or a claim only when all four copies were written and flushed, a
+  reservation with two (07-sb-sync, "A slot's copies in flight").
 - **Selection (`stm_sb_mount_scan`):** scan all 4x63 copies, decode each
   (a BLAKE3 csum mismatch = torn/partial -> skipped), pick the **highest valid
   `ub_gen`**. A torn final UB fails its MAC and is skipped, so mount falls back
@@ -450,9 +451,10 @@ give torn-write recovery without a separate journal.
 
 Every durability barrier is `stm_bdev_fsync`. Since CF-4 B a dirty commit
 issues exactly **two real barriers per device**: the pre-final-UB data
-barrier (`stm_bdev_barrier_defer_end` — covering the reservation UB, the
-staged bootstrap pair, and every phase-3 node write) and the final-UB fsync
-(`stm_sb_ub_write_copies`: the four copies, then one fsync). All intermediate fsyncs issued inside the commit's
+barrier (`stm_bdev_barrier_defer_end` — covering the reservation UB's first
+two copies, the staged bootstrap pair, and every phase-3 node write) and the
+final-UB fsync (the reservation's other two copies and the final's four, then
+one fsync; two fsyncs behind a device that did not take the final). All intermediate fsyncs issued inside the commit's
 armed window (bootstrap COW fsyncs, reservation-UB fsyncs) are recorded and
 folded into the data barrier; a clean commit issues zero. Outside a commit
 (`stm_sync_mirror_write`, `stm_sync_evacuation_step`, mount/format) fsyncs

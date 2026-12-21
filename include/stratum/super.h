@@ -588,7 +588,12 @@ static inline uint32_t stm_sb_ring_slot_for_gen(uint64_t gen) {
  * before the final is written). All of them. Then a successful write
  * leaves no other bytes at its slot, so copies of one generation differ
  * only after a write of it that failed, after which the fs writes nothing
- * until a remount (a device of a multi-device pool is outvoted instead);
+ * until a remount (a device of a multi-device pool is outvoted instead).
+ * Not so a reservation: the barrier confirms two copies of it, and the other
+ * two are durable with the final (stm_sb_ub_write_half). A device that lost
+ * both to damage before its final reads as one that never took it, which costs
+ * nothing: a reservation names the tree acknowledged a gen below, and an open
+ * that takes one writes every copy of it before it claims;
  * the scan takes the first of differing copies and trusts that a final's
  * copies agree (mount.c asserts this value: fewer would need a
  * same-generation discriminator in the uberblock), and one copy that
@@ -616,11 +621,11 @@ static inline uint32_t stm_sb_ring_slot_for_gen(uint64_t gen) {
  * of its copies held the gen, and a later write of the gen writes the same
  * bytes; it takes a fault on each of two copies that reads back blank or as
  * another gen. Not one: a confirmer whose every copy was damaged, one of
- * them read back as zero, still counts. Not three, for liveness: the four
- * copies are written before one flush, so a power loss can leave any mix of
- * them torn and untouched, and a healthy device with two untouched did not
- * take the gen. One with three torn, or four, still reads as one that may
- * have (OPEN-BUGS (eq)). */
+ * them read back as zero, still counts. Not three, for liveness: a slot is
+ * written two copies a flush wherever another content may stand beside it
+ * (stm_sb_ub_write_half), so a power loss there tears two and leaves two that
+ * settle. A final alone at its gen is written four a flush, and torn whole
+ * it reads as one that may have confirmed, which only that final can use. */
 #define STM_UB_UNWRITTEN_COPIES  2u
 
 /* Minimum device size: 4 × labels + some user-data breathing room.

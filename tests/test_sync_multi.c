@@ -5359,7 +5359,16 @@ static void rr_res_leg(const char *tag)
     STM_ASSERT_OK(stm_sync_commit(s));                             /* 4, 5 */
     uint8_t r2[NDEV][STM_UB_COPIES][STM_UB_SIZE];
     for (int i = 0; i < NDEV; i++) q4_copy_gen(b[i], 4, true, r2[i]);
-    const bool same = memcmp(r2[2], r1, sizeof r1) == 0;
+    /* The first attempt got to a half on device 2. */
+    unsigned held = 0;
+    bool same = true;
+    for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
+        stm_uberblock u;
+        if (stm_ub_decode(r1[li], STM_UB_SIZE, &u) != STM_OK) continue;
+        held++;
+        same = same && memcmp(r2[2][li], r1[li], STM_UB_SIZE) == 0;
+    }
+    STM_ASSERT_EQ(held, 2u);
     drop_sync(&s);
     drop_alloc(&a);
     drop_pool(&p);

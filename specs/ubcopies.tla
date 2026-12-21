@@ -33,8 +33,11 @@
 (*    the final. No flush more.                                            *)
 (*  - SameHalf: a commit that is tried again writes the same two first:    *)
 (*    a barrier that failed may have left them off the medium.             *)
-(*  - FinalAfterGap: a device after one that failed, or was absent, gets   *)
-(*    its final in two rounds.                                             *)
+(*  - FinalAfterGap: a device after one that failed, or that the session   *)
+(*    does not write, gets its final in two rounds.                        *)
+(* A device in `absent` is one a session neither reads nor writes: the     *)
+(* code's is FAULTED (a pool short of a device opens read-only), and reads *)
+(* it, so the model's opens know less.                                     *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets, Sequences
 

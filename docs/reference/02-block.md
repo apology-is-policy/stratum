@@ -96,6 +96,15 @@ does not see), else `caps->size_bytes`. `stm_bdev_is_read_only` answers
 whether every write would be refused `STM_EROFS`. The uberblock writer
 asks both before and after its copies (07-sb-sync).
 
+`stm_bdev_drop_cached` asks the system to forget what it caches of the
+device: on Linux `posix_fadvise(POSIX_FADV_DONTNEED)` over all of it, which
+drops clean pages and keeps the ones not written yet; elsewhere nothing. After
+an fsync the next read is then the medium's. It is there for pages an fsync
+failed on: Linux marks them clean, they read as written, and no later fsync
+writes them. A hint with no answer. Every open for writing asks it, after an
+fsync, before it reads the uberblocks (07-sb-sync, "A slot's copies in
+flight").
+
 ### Async ops
 
 ```c
@@ -256,7 +265,7 @@ before them and leaves the countdown as it was.
 | `sb` (label + uberblock I/O) | `stm_bdev_read` / `_write` + `_fsync`. No async. |
 | `bootstrap` (header + bitmap slots) | Sync ops only. Slots A/B ping-pong for torn-write safety. |
 | `btree_store` (AEAD-encrypted node serialization) | `stm_bdev_read` / `_write` of a 4 KiB ciphertext payload per node. |
-| `sync` (commit protocol) | Sync `stm_bdev_write` + `_fsync`, one device after another (each uberblock through `stm_sb_ub_write_copies`); a quorum of devices must confirm. |
+| `sync` (commit protocol) | Sync `stm_bdev_write` + `_fsync`, one device after another (each uberblock through `stm_sb_ub_write_copies`, or two copies at a time through `stm_sb_ub_write_half`); a quorum of devices must confirm. |
 | `sync` (mirror read) | Sync `stm_bdev_read`; csum-verify above. |
 | `scrub` (P5-5-α) | Per-block sync `stm_bdev_read`; failures counted. |
 
