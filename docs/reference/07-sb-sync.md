@@ -748,7 +748,7 @@ flush, or one that does and another out of a session, with the power lost twice
 around them, which is past what three tolerate.
 
 Five that lose two at once are not among them, by what the pick knows of a claim
-rather than by an order of writes (OPEN-BUGS (ex), "The pick" below): a crash
+rather than by an order of writes (OPEN-BUGS (ex), "Mount flow" below): a crash
 leaves a commit's reservation or final on two devices, the next open dies when its
 claim has taken over the first, and two that never took the gen are gone. Each
 content has one holder and two votes nobody can read, a quorum of three for either.
@@ -1019,11 +1019,15 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      its own content again (roster_dead_ownx_buggy.cfg).
      Two things are known without a count (OPEN-BUGS (ex), quorum.tla and
      roster.tla ClaimRulesOutFinal). A final beside a claim, a level or a
-     reservation of its gen, on any device read, was never acknowledged:
-     the open whose session wrote the other took a gen below it, and that
-     open had the gen it took on a quorum before it claimed (the level,
-     below), so every later open takes that gen or a newer one and a later
-     session's finals lie above. A final is told by its bytes: it alone
+     reservation of its gen g, on any device read, was never acknowledged.
+     Those are written at g only while a quorum holds g - 1 or a newer gen.
+     So the final is the older: a later open that writes reads one of those
+     devices and refuses unless it takes g - 2 or more (step 2's bound), and
+     its session's first final is three gens above the gen it takes. And the
+     open whose session wrote the other read a quorum and mounted no content
+     of g, where an acknowledged final is one that could have been. (Every
+     build whose pools this one opens has the bound; the level below is not
+     needed.) A final is told by its bytes: it alone
      stamps ub_repair_log_root_gen with its own gen (sync_ub_is_final;
      sb/mount.c holds the proof to the versions decoded). And a claim, a
      level and a reservation that name the same trees under rosters a pick

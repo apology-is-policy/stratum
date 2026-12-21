@@ -2892,15 +2892,18 @@ static stm_status sync_device_placed(stm_bdev *d, const uint64_t pool_uuid[2],
  * is none, which was never acknowledged (sync_groups_mark). */
 typedef struct { size_t rep; size_t count; bool older; } sync_group;
 
-/* OPEN-BUGS (ex), quorum.tla RuledOut: of the contents held at one gen, a
- * final beside a claim, a level or a reservation is the older, and no quorum
- * acknowledged it. The open whose session wrote the other read a quorum and
- * took a gen below; and that open had the gen it took on a quorum before it
- * claimed (the level), so every later open takes that gen or a newer one, and
- * a later session's finals lie above. Without this, on five devices, two
- * crashes and two devices gone for good left a final and a claim one holder
- * and two unknown votes each, and no open could tell them apart
- * (quorum_ex5_cut_off_buggy.cfg). */
+/* OPEN-BUGS (ex), quorum.tla RuledOut: a final at gen g beside a claim, a level
+ * or a reservation of g was never acknowledged. Those are written at g only
+ * while a quorum holds g - 1 or a newer gen. So
+ * - the final is older than they are: an open that writes reads one of that
+ *   quorum's devices and refuses unless it takes g - 2 or more (the bound in
+ *   sync_pick_canonical), and its session's first final is three gens above;
+ * - and unacknowledged: the open whose session wrote the other read a quorum
+ *   and mounted no content of g, where an acknowledged final is a content that
+ *   could have been.
+ * Without this, on five devices, two crashes and two devices gone for good left
+ * a final and a claim one holder and two unknown votes each, and no open could
+ * tell them apart (quorum_ex5_cut_off_buggy.cfg). */
 static void sync_groups_mark(const stm_uberblock held[], sync_group groups[],
                              size_t ngroups)
 {

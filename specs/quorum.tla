@@ -447,13 +447,17 @@ HeldAt(a, hid) == { Slot(d, a) : d \in Holders(a, hid) }
 \* claim or a commit writes a only from an open below a, which
 \* MountKeepsPublished excludes, and an open that takes a levels the one
 \* content possible there, which is then c.
-\* (ex) A final at a beside a claim, a level or a reservation there is the
-\* older of them and was never acknowledged: the open whose session wrote the
-\* other read a quorum and took a gen below a. It is older because that open
-\* first had the gen it took on a quorum (LevelLeans), so every later open
-\* takes that or more, and its finals are above a.
+\* (ex) A final at a beside a claim, a level or a reservation there was never
+\* acknowledged. Those are written at a only while a quorum holds a - 1 or a
+\* newer gen. So the final is the older: a later open reads one of those
+\* devices and takes a - 2 or more (MountMayTake), its first final three gens
+\* above. And the open whose session wrote the other read a quorum and mounted
+\* no content of a, where an acknowledged final would have been possible. It
+\* needs no level (quorum_ex3_nolevel.cfg).
 \* Of the others, those of one tree are one content for the count: a level of
-\* the one over the other, cut, leaves a quorum of the two together.
+\* the one over the other, cut, leaves a quorum of the two together, each of
+\* them short of one (quorum_ex3_apart_buggy.cfg puts SameBytes for OneTree).
+SameBytes(c, c2) == c = c2
 OneTree(c, c2) ==
     \/ c = c2
     \/ ClaimRulesOutFinal /\ ~IsFinal(c) /\ ~IsFinal(c2) /\ TreeOf(c) = TreeOf(c2)
