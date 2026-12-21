@@ -440,9 +440,10 @@ within the tolerance. The `quorum_ex3*` cfgs (three devices) and
 `quorum_ex5*` (five) hold both; `quorum_ex3_off_buggy` and
 `quorum_ex5_cut_off_buggy`, without the rule, fail `MountNotStuckGone`: a final
 and a claim cut over it, each with one holder, and the devices gone make a quorum
-for either. `quorum_ex3_apart_buggy`, which counts a claim and a level of one tree
-apart, fails `MountKeepsPublished` with a power loss: a level of the one over the
-other, cut, leaves each a vote short.
+for either. `quorum_ex3_apart_buggy`, which counts a claim and a reservation of one
+tree apart, fails it too: the mount need not choose between them, and could not.
+`quorum_ex3_claim_buggy`, which rules out the claim and not the final, fails
+`MountKeepsPublished`: the claim was acknowledged over a final no quorum held.
 `PowerLoss` puts every write in a cache until its device is flushed
 (`disk`, `WriteBack`): a crash keeps what is readable, `PowerCut` only the
 media, and a write counts once flushed. `quorum_power.cfg` (three devices),

@@ -32,4 +32,6 @@ CutInit ==
     /\ damaged = {} /\ mount_damaged = FALSE /\ disk = dev_ring
 CutSpec == CutInit /\ [][Next]_vars
 TwoAtATime == Cardinality(Devices \ OnlineDevices) <= 2
+OnlyTwoFail == Devices \ OnlineDevices \subseteq {d2, d3}
+CutMaxGen == 5
 ====
