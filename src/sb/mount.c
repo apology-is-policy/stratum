@@ -123,14 +123,17 @@ stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
     return first != STM_OK ? first : f;
 }
 
-/* Two rounds, each written and then flushed: the copies that do not read back
- * as `ub`'s bytes, with as many of the others as make half of the copies; then
- * the rest. So every copy is written here, whatever it read as, and at no
- * instant is a write in flight to every copy that held the bytes: a power loss
- * leaves one of those whole, or one written and flushed before it. The first
- * round failing leaves the others as they were. */
+/* Two rounds of half of the copies, each written and then flushed, those that
+ * do not read back as `ub`'s bytes first. So every copy is written here,
+ * whatever it read as, and a power loss has at most half of them in flight:
+ * two stay whole, as they were in the first round and `ub`'s in the second.
+ * With all four in flight it could tear the slot of a device that held none of
+ * the bytes, which then counts as one that may have confirmed: two contents that
+ * its vote could each complete refuse every open. The first round failing leaves the others as they were. */
 _Static_assert(STM_UB_COPIES_REQUIRED == STM_UB_COPIES,
                "a round that lost a copy could still confirm");
+_Static_assert(STM_UB_COPIES - STM_UB_COPIES / 2u >= STM_UB_UNWRITTEN_COPIES,
+               "a slot torn in the first round would not settle");
 stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot_idx,
                                   const stm_uberblock *ub)
 {
@@ -144,23 +147,23 @@ stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot_idx,
     if (s != STM_OK) return s;
 
     uint64_t off[STM_UB_COPIES];
-    bool in_first[STM_UB_COPIES];
-    uint32_t n = 0;
+    bool lacks[STM_UB_COPIES], in_first[STM_UB_COPIES] = { false };
     for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
         s = compute_offset(d, li, slot_idx, &off[li]);
         if (s != STM_OK) return s;
         uint8_t have[STM_UB_SIZE];
-        in_first[li] = stm_bdev_read(d, off[li], have, sizeof have) != STM_OK ||
-                       memcmp(have, buf, sizeof buf) != 0;
-        if (in_first[li]) n++;
+        lacks[li] = stm_bdev_read(d, off[li], have, sizeof have) != STM_OK ||
+                    memcmp(have, buf, sizeof buf) != 0;
     }
-    for (uint32_t li = 0; li < STM_UB_COPIES && n < STM_UB_COPIES / 2u; li++) {
-        if (in_first[li]) continue;
-        in_first[li] = true;
-        n++;
+    uint32_t n = 0;
+    for (int held = 0; held < 2; held++) {
+        for (uint32_t li = 0; li < STM_UB_COPIES && n < STM_UB_COPIES / 2u; li++) {
+            if (lacks[li] == (held != 0)) continue;
+            in_first[li] = true;
+            n++;
+        }
     }
     for (int round = 0; round < 2; round++) {
-        if (round == 1 && n == STM_UB_COPIES) break;
         for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
             if (in_first[li] != (round == 0)) continue;
             stm_status w = stm_bdev_write(d, off[li], buf, sizeof buf);

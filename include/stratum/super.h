@@ -595,8 +595,11 @@ static inline uint32_t stm_sb_ring_slot_for_gen(uint64_t gen) {
  * holds an older generation or reads back blank proves this device never
  * confirmed the slot's generation (STM_UB_SETTLE_COPIES). The cost: a
  * label sector that refuses writes fails every commit whose reservation
- * or final lands on its slot, and a whole label that refuses writes
- * leaves the device unmountable read-write. */
+ * or final lands on its slot, and every writable open whose level or claim
+ * does (stm_sb_ub_level_copies): a commit's retry stands at the same gen and
+ * an open cannot get past its own, so a pool that tolerates no device lost
+ * (one of two) stays read-only until the device is replaced. A whole label
+ * that refuses writes leaves the device unmountable read-write. */
 #define STM_UB_COPIES_REQUIRED  STM_UB_COPIES
 
 /* Copies at a slot that must hold an older generation, or read back
@@ -1245,9 +1248,9 @@ stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
 
 /*
  * stm_sb_ub_write_copies over a generation this device may already hold, and
- * may be the last to hold: every copy is written, in two rounds with an fsync
- * after each, the copies that lack `ub`'s bytes first, so no power loss takes
- * every copy that held them. A copy that reads back right is written too: the
+ * may be the last to hold: every copy is written, in two rounds of half of them
+ * with an fsync after each, the copies that lack `ub`'s bytes first, so a power
+ * loss leaves two copies whole whichever round it cuts. A copy that reads back right is written too: the
  * process that wrote it may have died before its fsync, or had that fsync fail,
  * after which the page cache can hold bytes the medium never took and answer
  * the next fsync with nothing to do. STM_OK only when both rounds were written
