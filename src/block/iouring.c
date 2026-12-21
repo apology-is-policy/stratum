@@ -176,6 +176,11 @@ static bool forked(const iouring_bdev *d)
     return true;
 }
 
+static bool op_usable(const stm_bdev *base)
+{
+    return !forked((const iouring_bdev *)base);
+}
+
 static pending *pending_alloc(iouring_bdev *d)
 {
     pending *p = d->free_list;
@@ -931,6 +936,7 @@ static void op_close(stm_bdev *base)
 static const struct stm_bdev_ops g_iouring_ops = {
     .read              = op_read,
     .write             = op_write,
+    .usable            = op_usable,
     .fsync             = op_fsync,
     .fdatasync         = op_fdatasync,
     .discard           = op_discard,

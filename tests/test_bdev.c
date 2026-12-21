@@ -843,7 +843,10 @@ STM_TEST(bdev_iouring_a_forked_child_cannot_use_its_parents_device) {
     /* Were an entry to go in from the child, its rest would wait for a submitter it has not. */
     (void)stm_bdev_iouring_short_for_test(d, 512, UINT_MAX);
     fflush(NULL);
+    /* As a thread of the parent's in a flush would: the child's copy stays held. */
+    STM_ASSERT_EQ(pthread_mutex_lock(&d->flush_lock), 0);
     pid_t pid = fork();
+    if (pid != 0) STM_ASSERT_EQ(pthread_mutex_unlock(&d->flush_lock), 0);
     STM_ASSERT(pid >= 0);
     if (pid == 0) {
         alarm(30);
@@ -860,6 +863,10 @@ STM_TEST(bdev_iouring_a_forked_child_cannot_use_its_parents_device) {
         if (stm_bdev_poll_completions(d, 4) >= 0) code |= 16;
         if (stm_bdev_wait_completion(d, 4) >= 0) code |= 32;
         if (stm_bdev_register_buffers(d, bufs, 1, sizeof b) != STM_EIO) code |= 64;
+        stm_bdev_barrier_defer_begin(d);
+        if (stm_bdev_barrier_defer_end(d) != STM_EIO) code |= 128;
+        stm_bdev_settle(d);
+        stm_bdev_flush_loss_known(d);
         stm_bdev_close(d);
         _exit(code);
     }
@@ -1227,6 +1234,74 @@ static void write_through(stm_bdev *d, bool vouched,
     d->ops = ops;
 }
 
+/* One settle through `d` with `fsync` in place of its backend's. */
+static stm_status (*g_mid_fsync)(stm_bdev *);
+static atomic_uint g_mid_calls, g_mid_met;
+static void settle_through(stm_bdev *d, stm_status (*fsync_)(stm_bdev *))
+{
+    const struct stm_bdev_ops *ops = d->ops;
+    struct stm_bdev_ops mid = *ops;
+    mid.fsync = fsync_;
+    g_mid_fsync = ops->fsync;
+    atomic_store(&g_mid_calls, 0u);
+    atomic_store(&g_mid_met, 0u);
+    d->ops = &mid;
+    stm_bdev_settle(d);
+    d->ops = ops;
+}
+
+static stm_status fsync_with_a_write_in_it(stm_bdev *d)
+{
+    const uint8_t byte = 1;
+    STM_ASSERT_OK(stm_bdev_write(d, 0, &byte, sizeof byte));
+    return g_mid_fsync(d);
+}
+
+/* The first flush is told of a lost write, and is some time over telling it: until
+ * the barrier beside it has answered, or 300 ms. */
+static stm_status fsync_slow_to_tell(stm_bdev *d)
+{
+    if (atomic_fetch_add(&g_mid_calls, 1u) != 0u) return g_mid_fsync(d);
+    atomic_store(&g_mid_met, 1u);
+    for (int ms = 0; ms < 300 && atomic_load(&g_mid_met) != 2u; ms++)
+        nanosleep(&(struct timespec){ 0, 1000 * 1000 }, NULL);
+    return STM_EIO;
+}
+
+static void *barrier_beside(void *arg)
+{
+    stm_bdev *d = arg;
+    static stm_status s;
+    while (atomic_load(&g_mid_met) == 0u) nanosleep(&(struct timespec){ 0, 100 * 1000 }, NULL);
+    s = stm_bdev_barrier_defer_end(d);
+    atomic_store(&g_mid_met, 2u);
+    return &s;
+}
+
+/* A flush and the account of it are one step: a barrier that ends while another
+ * thread's flush has been told of a lost write, and has not said so, waits for it
+ * and fails. Its own flush passes, for the system tells of that write once. */
+STM_TEST(bdev_a_barrier_waits_for_a_flush_that_was_told) {
+    make_tmp("told");
+    stm_bdev_open_opts opts = stm_bdev_open_opts_default();
+    stm_bdev *d = NULL;
+    STM_ASSERT_OK(stm_bdev_open(g_tmp_path, &opts, &d));
+    STM_ASSERT_OK(stm_bdev_resize(d, 1u << 20));
+    stm_bdev_barrier_defer_begin(d);
+    const uint8_t byte = 1;
+    STM_ASSERT_OK(stm_bdev_write_vouched(d, 0, &byte, sizeof byte));
+    STM_ASSERT_OK(stm_bdev_fsync(d));
+    pthread_t t;
+    void *said = NULL;
+    atomic_store(&g_mid_met, 0u);
+    STM_ASSERT_EQ(pthread_create(&t, NULL, barrier_beside, d), 0);
+    settle_through(d, fsync_slow_to_tell);
+    STM_ASSERT_EQ(pthread_join(t, &said), 0);
+    STM_ASSERT_ERR(*(stm_status *)said, STM_EIO);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 /* Linux says once that a write was lost, to the flush that comes first, and
  * marks its pages clean: they read as written. So a flush that failed has the
  * cache dropped, and fails the next barrier, which could not know of it, if a
@@ -1394,6 +1469,14 @@ STM_TEST(bdev_settle_flushes_and_drops_once) {
         stm_bdev_io_stats(d, NULL, NULL, &f);
         STM_ASSERT_EQ(f - f0, 2u);
     }
+    /* So may one made and ended while it flushes. */
+    STM_ASSERT_OK(stm_bdev_write(d, 0, w, sizeof w));
+    stm_bdev_io_stats(d, NULL, NULL, &f0);
+    settle_through(d, fsync_with_a_write_in_it);
+    stm_bdev_settle(d);
+    stm_bdev_settle(d);
+    stm_bdev_io_stats(d, NULL, NULL, &f);
+    STM_ASSERT_EQ(f - f0, 2u);
     /* After a flush that failed it asks anew, though nothing was written. */
     stm_bdev_settle(d);
     stm_bdev_inject_fail_after(d, 1);
