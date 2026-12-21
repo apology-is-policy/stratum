@@ -246,7 +246,7 @@ static stm_status al_add(void *x, uint32_t i)
 {
     (void)i;
     uint64_t paddr = 0;
-    return stm_alloc_reserve(x, 1, 0, &paddr);
+    return stm_alloc_reserve(x, 2, 0, &paddr);    /* the least it takes */
 }
 static stm_status al_commit(void *x, uint64_t gen, uint64_t *paddr, uint8_t csum[32])
 {
@@ -267,7 +267,7 @@ static uint64_t al_count(const void *x)
     stm_alloc_stats st;
     memset(&st, 0, sizeof st);
     STM_ASSERT_OK(stm_alloc_stats_get(x, &st));
-    return st.data_allocated_blocks;
+    return st.data_allocated_blocks / 2u;
 }
 static void al_close(th_env *e) { stm_alloc_close(e->x); }
 
@@ -394,9 +394,10 @@ static void th_commit_failing_at_each_write(const th_kind *k)
     bool fired = true;
     for (uint32_t at = 1; fired && at < 64u; at++) {
         STM_ASSERT_OK(k->add(e.x, n++));
+        const uint32_t before = stm_bdev_inject_fired_count(e.d);
         stm_bdev_inject_fail_after(e.d, at);
         stm_status s = k->commit(e.x, 1u + at, &root, cs);
-        fired = stm_bdev_inject_fired_count(e.d) != 0;
+        fired = stm_bdev_inject_fired_count(e.d) != before;
         stm_bdev_inject_fail_after(e.d, 0);
         STM_ASSERT_EQ(s != STM_OK, fired);
         if (s != STM_OK) {
