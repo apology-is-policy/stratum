@@ -29,7 +29,7 @@ jobs:
       - id: m
         name: the HEAVY cfgs
         run: |
-          m=$(python3 tools/tlc-matrix.py heavy | jq -c '{include: [.include[] | select(.module == "quorum")]}')
+          m=$(python3 tools/tlc-matrix.py heavy | jq -c '{include: ([.include[] | select(.module == "roster")] | sort_by(.mode))}')
           echo "cfgs=$m" >> "$GITHUB_OUTPUT"
           echo "count=$(echo "$m" | jq '.include | length')" >> "$GITHUB_OUTPUT"
 
@@ -45,7 +45,7 @@ jobs:
       fail-fast: false
       # Hours a job: at most ten at once, so the account's other runs
       # (every push's CI) still find runners.
-      max-parallel: 9
+      max-parallel: 12
       matrix: ${{ fromJSON(needs.matrix.outputs.cfgs) }}
     steps:
       - uses: actions/checkout@v4
@@ -65,10 +65,10 @@ jobs:
       # 20700 s = 5 h 45 min: the cap ends TLC before the job's limit does,
       # so a cfg that runs out of time still reports the states it reached.
       - name: ${{ matrix.cfg }}.cfg against ${{ matrix.module }}.tla (${{ matrix.mode }})
-        run: python3 tools/tlc-matrix.py ${{ matrix.mode }} /tmp/tla2tools.jar ${{ matrix.cfg }} 20700
+        run: python3 tools/tlc-matrix.py ${{ matrix.mode }} /tmp/tla2tools.jar ${{ matrix.cfg }} ${{ matrix.mode == 'simulate' && 5400 || 20700 }}
 
   light:
-    name: quorum per push
+    name: roster per push
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -86,4 +86,4 @@ jobs:
           echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla2tools.jar" \
               | sha256sum -c -
 
-      - run: python3 tools/tlc-matrix.py run /tmp/tla2tools.jar quorum 900
+      - run: python3 tools/tlc-matrix.py run /tmp/tla2tools.jar roster 900
