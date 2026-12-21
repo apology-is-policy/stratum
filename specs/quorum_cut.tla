@@ -1,0 +1,33 @@
+---- MODULE quorum_cut ----
+(***************************************************************************)
+(* quorum.tla from five devices of one roster and two writes cut short: a  *)
+(* commit's final (gen 3, tree 2) on two devices, then the next open's     *)
+(* claim (gen 3, tree 1) on a third. Only opens from there, at most two    *)
+(* devices lost at a time (what five tolerate).                            *)
+(*                                                                         *)
+(* What LevelLeans is for, over one roster: an open that cannot read a     *)
+(* fourth device counts the final possible and mounts it; claiming at      *)
+(* once, its claim at 4 cut on one device, it leaves that claim above the  *)
+(* next open's, which cannot read that device, takes 2, and once           *)
+(* acknowledged at 3 frees tree 2. The device back and two others lost,    *)
+(* the claim at 4 is possible again, and the open mounts tree 2.           *)
+(* quorum_five.cfg does not reach it: its faults come first.               *)
+(***************************************************************************)
+EXTENDS quorum
+CONSTANT d1, d2, d3, d4, d5
+CutInit ==
+    /\ dev_ring = [d \in Devices |-> [g \in 1..MaxGen |->
+          CASE g = 1 -> 1
+            [] g = 2 -> ResTwin(1)
+            [] g = 3 /\ d \in {d1, d4} -> 2
+            [] g = 3 /\ d = d2 -> 1
+            [] OTHER -> 0]]
+    /\ dev_state = [d \in Devices |-> "ONLINE"]
+    /\ coord_phase = "Idle" /\ coord_target_gen = 0 /\ coord_commit_content = 0
+    /\ commits_done = MaxCommits /\ retry_count = 0 /\ next_content = 2
+    /\ fault_count = 0 /\ mounted = FALSE /\ mount_wrong = FALSE
+    /\ pub_gen = 1 /\ pub_content = 1 /\ mount_lost = FALSE
+    /\ damaged = {} /\ mount_damaged = FALSE
+CutSpec == CutInit /\ [][Next]_vars
+TwoAtATime == Cardinality(Devices \ OnlineDevices) <= 2
+====

@@ -73,12 +73,20 @@
 (* the hidden ones alone: an older claim, its tree since freed, whose      *)
 (* other slots a later open wrote over. Where the count turns on them the  *)
 (* open refuses (Unsure, RefuseUnsure, Stratum votes 210 and 213; FALSE    *)
-(* mounts the freed tree, quorum_unsure_buggy.cfg fails MountIntact).      *)
+(* mounts the freed tree, quorum_unsure_buggy.cfg fails MountIntact). Not  *)
+(* on a pool that tolerates none unread (two devices): an open there reads *)
+(* every device, so none leaves a claim above another's, and one damaged   *)
+(* slot refused every open for good (MountNotStuckHidden, quorum_two.cfg). *)
 (* An open whose content the slots read hold on fewer than a quorum, a    *)
 (* hidden or an unknown one making it possible, first writes it at the    *)
 (* gen it took until a quorum holds it, then claims (Leveling,             *)
-(* LevelLeans, OPEN-BUGS (ej); its mutants are roster_cut's, whose        *)
-(* failures need a second roster).                                         *)
+(* LevelLeans, OPEN-BUGS (ej)). FALSE fails over a second roster           *)
+(* (roster_cut's mutants) and over one at five devices                    *)
+(* (quorum_cut_nolevel_buggy.cfg, from a commit and a claim cut short).    *)
+(* With it no open leaves a claim above a tree a later one frees, so the   *)
+(* free choice and the unsure count do no harm on a pool written under it: *)
+(* StepDown and RefuseUnsure then guard pools written before it, and their *)
+(* mutants set LevelLeans FALSE.                                           *)
 (* RingRead FALSE is the open before (ah): of the newest uberblocks at    *)
 (* exactly the gen, a quorum's content, and fewer must all agree          *)
 (* (MinorityMustAgree; FALSE takes any, the implementation before (r)     *)
@@ -397,8 +405,10 @@ HeldAt(a, hid) == { Slot(d, a) : d \in Holders(a, hid) }
 
 \* How many devices could have confirmed content c at gen a: its holders,
 \* the devices whose slot of a the open could not read, and the unknown
-\* votes. A device that took c at a still holds it there: a later
-\* write at a needs an open below a, which MountKeepsPublished excludes.
+\* votes. A device that took an acknowledged c at a still holds it there: a
+\* claim or a commit writes a only from an open below a, which
+\* MountKeepsPublished excludes, and an open that takes a levels the one
+\* content possible there, which is then c.
 Possible(a, hid, c) ==
     Cardinality(HoldersOf(a, hid, c))
     + (IF RingCountsHidden THEN Cardinality(hid) ELSE 0)
@@ -455,10 +465,14 @@ AnyPossible(g, hid) ==
 
 \* Vote 213: more slots of g unread (hid and the unknown votes) than the
 \* pool tolerates, and a content held there possibly acknowledged with the
-\* hidden ones counted and not without: how they read decides the mount.
+\* hidden ones counted and not without: how they read decides the mount. It
+\* cannot matter where the pool tolerates none: an open there reads every
+\* device and takes a gen no more than one below any's newest, so its claim
+\* lands on or above each one's newest and no older claim outlives it.
 Unsure(g, hid) ==
     LET unk == Cardinality(Devices \ OnlineDevices)
     IN  /\ RefuseUnsure
+        /\ Cardinality(Devices) > QuorumN
         /\ Cardinality(hid) + unk > Cardinality(Devices) - QuorumN
         /\ \E c \in HeldAt(g, hid) :
               LET lo == Cardinality(HoldersOf(g, hid, c)) + unk
@@ -1039,6 +1053,23 @@ MountNotStuckUnknown ==
     => /\ MountMayTake(MountGen)
        /\ \E c \in HeldAt(TreeGen(MountGen), {}) :
               MountPick(TreeGen(MountGen), {}, c)
+
+\* One slot damaged, every device online, no coordinator in flight: the open
+\* mounts where one content could have been acknowledged and no unseen one.
+\* One slot is within the tolerance of three devices or more; on two it was
+\* past it, and the open refused for good.
+MountNotStuckHidden ==
+    (/\ ~mounted
+     /\ coord_phase = "Idle"
+     /\ OnlineDevices = Devices
+     /\ VisibleQuorumGen + 1 <= MaxGen)
+    => LET tg == TreeGen(VisibleQuorumGen)
+       IN  \A d \in Hideable(tg) :
+              (/\ tg > 0
+               /\ Cardinality(PossibleAt(tg, {d})) = 1
+               /\ ~UnseenPossible(tg, {d}))
+              => /\ ~Unsure(tg, {d})
+                 /\ \E c \in HeldAt(tg, {d}) : MountPick(tg, {d}, c)
 
 \* Every write of a gen comes from a session whose open took the gen below
 \* it or more, and every open that writes takes VisibleQuorumGen, which is

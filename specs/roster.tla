@@ -60,10 +60,10 @@
 (*                 (PreferOwn), whose tree an acknowledged claim at a     *)
 (*                 lower gen may have freed (quorum_free_buggy.cfg; here  *)
 (*                 a guided trace only: the BFS is too wide).             *)
-(*                 quorum.tla's UnseenCompetes ((ej), vote 208) has no    *)
-(*                 counterpart: this model hides no slot and the pick     *)
-(*                 reads a quorum of its roster, so its unknown votes     *)
-(*                 alone are never one.                                   *)
+(*                 quorum.tla's UnseenCompetes and RefuseUnsure ((ej),    *)
+(*                 votes 208 and 213) have no toggle here: Unseen and     *)
+(*                 Unsure always hold, and refuse nothing unless a slot   *)
+(*                 is hidden (MaxHid, MaxTorn).                            *)
 (*   AddMany       FALSE: an add commit adds one device; TRUE: every New  *)
 (*                 device at once.                                        *)
 (*   NewestFirst   the scan answers its newest accepted roster (vote 163  *)
@@ -149,7 +149,9 @@
 (*                 claims. FALSE: it claims at once, and a claim cut on   *)
 (*                 one device leaves it two gens past every other once    *)
 (*                 the unknown votes read again (roster_dead_nolevel_buggy*)
-(*                 fails ScanNotStuck).                                   *)
+(*                 fails ScanNotStuck). LevelLeans covers it: fewer than  *)
+(*                 a quorum of the devices read hold a content above VQG, *)
+(*                 so that mutant sets both FALSE.                        *)
 (*   ScanReadsAll  the scan's pick of a roster reads every handle placed: *)
 (*                 a content's possibility (OwnRoster) counts a device of *)
 (*                 its roster outside the roster picked as the handle    *)
@@ -294,8 +296,8 @@ VQG(X, H) ==
 High(X, H) ==
     MaxOf({ g \in 0..MaxGen :
               g = 0 \/ AtLeast(X, H, g) + Cardinality(Unk(X, H)) >= Q(X) })
-\* sync.c: a slot read as blank counts nothing; a torn one is hidden. This
-\* model writes no torn copy (quorum.tla covers them), so none is hidden.
+\* sync.c: a slot read as blank counts nothing; one that does not read, or
+\* that a crash tore, is hidden (HidAt: MaxHid, MaxTorn).
 HoldersOf(X, H, a, c) == { d \in Rd(X, H) : Slot(d, a) = c }
 HeldAt(X, H, a) ==
     { Slot(d, a) : d \in { e \in Rd(X, H) : Slot(e, a) # 0 } }
@@ -316,10 +318,12 @@ MayAck(X, H, g, c) ==
            >= Q(croster[c])
     ELSE Possible(X, H, g, c) >= Q(X)
 PossAt(X, H, g) == { c \in HeldAt(X, H, g) : MayAck(X, H, g, c) }
-\* Votes 208 and 213 (quorum.tla UnseenPossible, Unsure).
+\* Votes 208 and 213 (quorum.tla UnseenPossible, Unsure): the second not on
+\* a roster that tolerates none unread.
 Unseen(X, H, g) ==
     g # 0 /\ Cardinality(Unk(X, H)) + Cardinality(HidAt(X, H, g)) >= Q(X)
 Unsure(X, H, g) ==
+    /\ Cardinality(X) > Q(X)
     /\ Cardinality(Unk(X, H)) + Cardinality(HidAt(X, H, g))
            > Cardinality(X) - Q(X)
     /\ \E c \in PossAt(X, H, g) :
