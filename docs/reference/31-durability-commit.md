@@ -453,11 +453,14 @@ give torn-write recovery without a separate journal.
 ## 31.4 Write-ordering barriers (the bdev flush primitive)
 
 Every durability barrier is `stm_bdev_fsync`. Since CF-4 B a dirty commit
-issues exactly **two real barriers per device**: the pre-final-UB data
+issues exactly **two real barriers per device**, or three where the pool has
+three live devices or more: the pre-final-UB data
 barrier (`stm_bdev_barrier_defer_end` — covering the reservation UB's first
 two copies, the staged bootstrap pair, and every phase-3 node write) and the
 final-UB fsync (the reservation's other two copies and the final's four, then
-one fsync, whatever another device did; two for every final of a roster change:
+one fsync; on three live devices or more, and for every final of a roster
+change, two of the final's with the reservation's, an fsync, the other two, an
+fsync; whatever another device did:
 07-sb-sync, "A slot's copies in flight"). `_end` fails once a flush of the
 device has failed with data in flight, until the pool is opened again or the
 device was out and back (OPEN-BUGS (eu), (ev); 07-sb-sync, "A flush that

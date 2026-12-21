@@ -263,7 +263,8 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  *     or be in caches alone. No quorum takes it: as for the claim, below. It
  *     goes, and then the claim, first to the devices whose slot of the gen
  *     holds another content, next to those that may hide a vote, then to the
- *     rest, two copies and a flush at a time (ubcopies.tla OpenOrder);
+ *     rest, two copies and a flush at a time (ubcopies.tla OpenOrder), and to
+ *     none once those left cannot make a quorum;
  *   - writes a claim at authoritative_gen + 1 to every device not REMOVED
  *     or FAULTED, per the MountGenBump invariant (sync.tla). With quorum,
  *     auth_gen becomes the claim's gen and current_gen the claim's + 2.
@@ -520,11 +521,13 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
  * nothing, wedges the handle and answers STM_EWEDGED. While a retry
  * waits, a commit takes no clean-commit skip.
  *
- * A device whose flush failed before a commit's final (the barrier, or a
- * flush of file data since the last commit) may have lost writes that no
+ * A device whose flush failed with file data or a tree in flight (a commit's
+ * barrier, a flush of file data since the last commit, or a final's, data
+ * written beside it) may have lost writes that no
  * later flush tells of. Every commit fails STM_EIO at its barrier from then on,
  * a retry too, until the device is out (stm_pool_fail_device: its barrier is
- * not asked for; stm_pool_rejoin_device then takes it back, stale) or the
+ * not asked for; stm_pool_rejoin_device then takes it back, stale, or
+ * stm_pool_begin_evacuation to empty it) or the
  * pool is opened again. Device 0 and one being evacuated cannot be taken out,
  * so for those it is the second. A device left out, or back, is named with the
  * last allocator tree of its own that a flush confirmed (stm_alloc_tree_undo),

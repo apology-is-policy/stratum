@@ -112,7 +112,8 @@ is read is what a power loss would leave. It gives no status: a write another
 process lost is not this handle's failure, and the device's next writes say
 whether it takes any. It does nothing on a read-only handle, nor when nothing
 was written, discarded or resized through this one since the last, so each
-layer of a mount can ask (07-sb-sync, "A slot's copies in flight").
+layer of a mount can ask (07-sb-sync, "A slot's copies in flight"). A write
+another thread is making meanwhile leaves the handle unsettled.
 
 **A flush that failed is not forgotten.** A system tells of a lost write once,
 to the first flush after it; the next one succeeds with the write still lost.
@@ -122,6 +123,14 @@ that device fails `STM_EIO` from then on: no commit's data barrier can speak for
 writes from before it (OPEN-BUGS (eu), (ev)). `stm_bdev_flush_losses` counts
 them, and goes on counting whoever answers: an allocator asks it whether the
 tree it wrote may be gone (05-bootstrap-alloc).
+
+A flush and the account of it are one step to every other thread
+(`flush_lock`, a mutex of the device's, taken last of all): between the system's
+answer to one and the latch, another's flush would pass over the lost write.
+`stm_bdev_flush_fails` counts every flush that failed, whatever was in flight. A
+barrier fails if any did since its `_begin`, though somebody vouched for all that
+was written: it was told in the barrier's stead. A caller that writes and
+flushes with no barrier compares the count from before its first write.
 
 - *Vouched* writes (`stm_bdev_write_vouched`) are an uberblock's copies: a
   quorum of the devices stands for those, and the caller hears of the flush that

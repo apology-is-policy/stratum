@@ -307,6 +307,7 @@ static stm_bdev *fake_open(void)
     g_dma_maps = 0;
     stm_bdev *bd = NULL;
     STM_ASSERT_OK(stm_bdev_open_thylacine("/dev/fake", NULL, &bd));
+    STM_ASSERT_EQ(pthread_mutex_init(&bd->flush_lock, NULL), 0);   /* stm_bdev_open's */
     return bd;
 }
 

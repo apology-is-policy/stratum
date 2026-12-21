@@ -801,6 +801,9 @@ stm_status stm_pool_begin_evacuation_locked(stm_pool *p, uint16_t device_id,
     if (live == 0) return STM_EINVAL;   /* impossible: slot is live */
     if ((live - 1) < redundancy_floor) return STM_EINVAL;
 
+    /* From FAULTED it is written again from here on, and what it lost meanwhile
+     * is known, as at a rejoin. */
+    if (slot->state == STM_DEV_STATE_FAULTED) stm_bdev_flush_loss_known(slot->bdev);
     slot->state = STM_DEV_STATE_EVACUATING;
     pool_rehash(p);
     return STM_OK;

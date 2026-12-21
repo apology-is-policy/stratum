@@ -1542,7 +1542,9 @@ static void sb_level_seen(void *ctx, bool is_write, uint64_t off, size_t len)
 
 /* stm_sb_ub_level_copies writes every copy once, the ones it finds right too,
  * two and a flush at a time, those that lack the bytes first. A copy that
- * cannot be read lacks them, as does one of another uberblock of the gen. */
+ * cannot be read lacks them, as does one of another uberblock of the gen. One
+ * that lacks them alone goes with one that holds, not after it: three in flight
+ * in the second round could all be torn. */
 STM_TEST(sb_ub_level_copies_writes_the_missing_first) {
     for (unsigned lack = 0; lack < 1u << STM_UB_COPIES; lack++) {
         stm_bdev *d = open_test_device("f1clvl", 16 * 1024 * 1024);
@@ -1583,10 +1585,10 @@ STM_TEST(sb_ub_level_copies_writes_the_missing_first) {
         }
         STM_ASSERT_EQ(w1 - w0, (uint64_t)STM_UB_COPIES);
         STM_ASSERT_EQ(seen, all);
-        /* Holders only when every copy holds: then one at each end. */
-        STM_ASSERT_EQ(n_first, n_lack == 1u ? 1u : STM_UB_COPIES / 2u);
-        if (n_lack == 0)       STM_ASSERT_EQ(first, 5u);
-        else                   STM_ASSERT_EQ(first & ~lack, 0u);
+        STM_ASSERT_EQ(n_first, STM_UB_COPIES / 2u);
+        if (n_lack == 0) STM_ASSERT_EQ(first, 5u);        /* one at each end */
+        if (n_lack == 1) STM_ASSERT_EQ(first & lack, lack);
+        if (n_lack > 1)  STM_ASSERT_EQ(first & ~lack, 0u);
         STM_ASSERT_EQ(f1 - o.f0, 2u);
         stm_bdev_inject_read_range_clear(d);
         for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
@@ -1673,8 +1675,8 @@ STM_TEST(sb_a_level_cut_in_either_round_leaves_a_slot_that_reads) {
 
 /* Any write or flush of it failing fails it, and one of the first round's
  * leaves the copies of the second unwritten: they may be the only ones on the
- * medium. Copy 0 alone lacks the bytes, so the ops are its write, a flush, the
- * writes of the other three, a flush. */
+ * medium. Copy 0 alone lacks the bytes, and a half is two: the ops are the
+ * writes of 0 and 2, a flush, those of the other two, a flush. */
 STM_TEST(sb_ub_level_copies_stops_at_a_failed_round) {
     for (int64_t bad = 1; bad <= 7; bad++) {
         stm_bdev *d = open_test_device("f1clvf", 16 * 1024 * 1024);
@@ -1695,7 +1697,7 @@ STM_TEST(sb_ub_level_copies_stops_at_a_failed_round) {
         stm_bdev_inject_fail_after(d, 0);
         stm_bdev_set_io_observer_for_test(d, NULL);
         STM_ASSERT_EQ((int)s, bad <= 6 ? (int)STM_EIO : (int)STM_OK);
-        STM_ASSERT_EQ(o.n, bad <= 2 ? 1 : 4);
+        STM_ASSERT_EQ(o.n, bad <= 3 ? 2 : 4);
         for (uint32_t li = 1; li < STM_UB_COPIES; li++) {
             stm_uberblock back;
             STM_ASSERT_OK(stm_sb_label_read(d, li, 42u, &back));
@@ -1708,10 +1710,10 @@ STM_TEST(sb_ub_level_copies_stops_at_a_failed_round) {
 
 /* Every state of a slot's four copies: torn, of a gen that belongs in another
  * slot (no better: neither settles), blank, a lap older, holding.
- * What is written first is two at most, torn copies before those that lack
- * the bytes, and holders only when all four are. Torn by a power loss, it
- * leaves a slot that answers, unless three copies did not settle before. A set
- * handed in is kept. */
+ * What is written first is two, torn copies before those that lack the bytes,
+ * and those before the ones that hold them. Torn by a power loss, it leaves a
+ * slot that answers, unless three copies did not settle before. A set handed in
+ * is kept. */
 STM_TEST(sb_ub_write_half_chooses_by_what_each_copy_holds) {
     enum { TORN, MISPLACED, BLANK, OLDER, HOLDS, STATES };
     static const unsigned order[STM_UB_COPIES] = { 0, 2, 1, 3 };
@@ -1743,7 +1745,7 @@ STM_TEST(sb_ub_write_half_chooses_by_what_each_copy_holds) {
                                                                            : &misplaced));
             }
             unsigned want = 0, k = 0;
-            for (unsigned r = 0; r < 3u && (r < 2u || k == 0); r++)
+            for (unsigned r = 0; r < 3u; r++)
                 for (unsigned j = 0; j < STM_UB_COPIES && k < 2u; j++) {
                     const unsigned s = st[order[j]];
                     if ((s < BLANK ? 0u : s == HOLDS ? 2u : 1u) != r) continue;
