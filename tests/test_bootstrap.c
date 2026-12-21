@@ -2329,6 +2329,7 @@ static void *stats_reader_thread(void *arg)
             atomic_fetch_add(&r->bad, 1);
         last_gen = st.bitmap_gen;
         atomic_fetch_add(&r->reads, 1u);
+        stm_test_race_pause();
     }
     return NULL;
 }

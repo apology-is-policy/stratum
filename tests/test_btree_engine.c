@@ -3338,6 +3338,7 @@ static void *lf2_reader_thread(void *arg)
             break;
         }
         free(val);
+        stm_test_race_pause();
     }
     stm_ebr_exit(me);
     stm_ebr_thread_free(me);

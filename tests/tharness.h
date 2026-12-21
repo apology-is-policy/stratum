@@ -67,6 +67,16 @@ void stm_test_register(stm_test_entry *e);
 /* Assertion counters — per-test + suite totals. */
 void stm_test_fail  (const char *file, int line, const char *fmt, ...);
 void stm_test_info  (const char *fmt, ...);
+
+/* A turn's pause for a thread that reads in a loop what another writes now and
+ * then. ThreadSanitizer can drop the race of a loop that spins. With one planted
+ * beside each of eight readers, gcc and clang on Linux or clang on macOS missed
+ * it in some of 20 runs for three (worst 20, 18 and 1 of 20), and in none with
+ * this pause; the other five it never missed, and they have none. What a loop
+ * does a turn did not tell them apart: plant a race beside a new one and count.
+ * Nothing in any other build, where a denser loop meets more of the writer's
+ * states. */
+void stm_test_race_pause(void);
 int  stm_test_run_all(const char *suite_name);
 
 /* Run one test and report it; 1 if it failed. */
