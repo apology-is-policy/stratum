@@ -317,7 +317,8 @@ stm_status stm_bootstrap_free(stm_bootstrap *a, uint64_t paddr, uint32_t nblocks
  * Take back the PENDING free of `paddr .. paddr+nblocks`, if there is one of
  * exactly that range: a tree that holds it was loaded, so the commit that
  * freed it is not the one the pool stands at. The range is allocated again as
- * if never freed. Outside an armed commit.
+ * if never freed, but for the list of units held (stm_bootstrap_free took it
+ * off; nothing puts it back). Outside an armed commit.
  */
 void stm_bootstrap_unfree(stm_bootstrap *a, uint64_t paddr, uint32_t nblocks);
 
