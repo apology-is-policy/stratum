@@ -367,7 +367,8 @@ content held there (`StepDown=FALSE`), and `quorum_free_buggy.cfg` fails
 `MountIntact`: an open leaves its claim above the gen on one device, a
 later open that cannot read that device takes a lower gen, and its
 claim, acknowledged, frees the tree the stale claim names; the stale
-claim is then a content held where nothing was acknowledged. Taking the
+claim is then a content held where nothing was acknowledged. (It sets
+`LevelLeans=FALSE` too, below.) Taking the
 largest group there (the code before (ej)) fails too once a reservation
 has its own bytes (a guided trace, OPEN-BUGS (ej)). Ignoring a content
 it cannot see (`UnseenCompetes=FALSE`), `quorum_unseen_buggy.cfg` fails
@@ -379,9 +380,31 @@ decide what could have been acknowledged there (`RefuseUnsure`,
 `Unsure`, votes 210 and 213: more slots hidden or unknown than the
 devices less a quorum, and a content there possible with the hidden ones
 counted and not without). `quorum_unsure_buggy.cfg`, `quorum_pick_faults`
-without the rule, fails `MountIntact`: a claim one device holds counts
-as possible on two slots the mount cannot read, though a later claim,
-acknowledged, wrote over them and freed its tree.
+without the rule or the level (below), fails `MountIntact`: a claim one
+device holds counts as possible on two slots the mount cannot read,
+though a later claim, acknowledged, wrote over them and freed its tree.
+Two devices tolerate no slot unread, and the rule does not apply there: a
+mount reads both and claims on or above each one's newest, so no older
+claim outlives a later one, while one damaged slot refused every mount.
+`quorum_two.cfg` holds without it, and `MountNotStuckHidden` (every
+device online and one slot unread, the mount can pick) with it left out;
+asked there, that invariant fails.
+
+A content the mount takes though fewer slots it reads hold it than a
+quorum it first writes at the gen it took, until a quorum holds it, then
+claims (`LevelLeans`, `WriteLevel`, `CheckLevelQuorum`, OPEN-BUGS (ej); a
+tree taken from below under that gen's stamp, `LevTwin`). Without it a
+claim cut on one device outlives the slot its content was mounted on, and
+a later open's claim, a gen below, frees its tree. Over one roster that
+takes five devices: `quorum_cut.tla` starts from two writes cut short, a
+commit's final and the next open's claim; `quorum_cut.cfg` holds and
+`quorum_cut_nolevel_buggy.cfg` fails `MountIntact`. `quorum_five.cfg`
+(vote 209: five devices, two lost before anything was written) does not
+reach it. A mount that levels leaves no such claim, so `StepDown` and
+`RefuseUnsure` have nothing to catch on a pool written under it: they
+guard pools written before, and `quorum_free_buggy`,
+`quorum_unsure_buggy` and `quorum_resloose_buggy` set `LevelLeans=FALSE`
+(the last `RefuseUnsure=FALSE` too, whose rule refuses its mount).
 `RingRead=FALSE` is the newest-only open (`NewestPick`, with
 `MinorityMustAgree`). `quorum_pick.cfg` (four devices, quorum 3, two
 commits) holds every invariant; `quorum_pick_buggy.cfg`, the newest-only
@@ -583,7 +606,8 @@ and without the joint ack `roster_q1ack_buggy`),
 (`roster_swap_ubplace_buggy`), `NewestPossible` (`roster_stall_buggy`),
 `OwnRoster` (`roster_dead_ownx_buggy`), `DeadCounted`
 (`roster_dead_uncounted_buggy`) and `DeadLevels`
-(`roster_dead_nolevel_buggy`), and `StepDown` (vote 207, OPEN-BUGS (ej):
+(`roster_dead_nolevel_buggy`, with `LevelLeans=FALSE`, which levels
+wherever `DeadLevels` does), and `StepDown` (vote 207, OPEN-BUGS (ej):
 a guided trace only, the free-choice trace of four devices, five opens
 and two commits, too deep for a BFS here; FALSE mounts a freed tree at
 depth 29, TRUE is clean through it). Under `StepDown` seven of the
@@ -601,7 +625,9 @@ hold than its quorum, a vote it cannot read making it possible, writes
 that content at the gen it took until a quorum holds it, then claims.
 `MaxHid` slots do not read at once (never a device's newest, as in
 `quorum.tla`), the pick counting them as `quorum.tla` does (`Unseen`,
-`Unsure`, votes 208 and 213); `MaxTorn` crashes tear one copy of a slot
+`Unsure`, votes 208 and 213, the second not on a roster of two);
+`roster_2p1_hid` and `roster_rm2_hid` hide one where a roster of two
+grows to three or is left by one; `MaxTorn` crashes tear one copy of a slot
 that then reads as one that may hold the gen, the read before OPEN-BUGS
 (en). `roster_cut.tla` starts from a crashed add, four devices and a
 fifth with the final on two (`CutClaim`: the old roster's claim cut on
@@ -613,7 +639,7 @@ reading and reads again) and `roster_cut_faults` and
 `roster_cut_nolevel_buggy` fails `ScanNotStuck` and
 `roster_cut_nolevel_freed_buggy` `MountIntact`, both without
 `LevelLeans`; `roster_cut_freed_buggy` fails `MountIntact` without
-`StepDown` (OPEN-BUGS (em)); `roster_cut_torn_buggy` fails
+`StepDown` or `LevelLeans` (OPEN-BUGS (em)); `roster_cut_torn_buggy` fails
 `ScanNotStuck` with no fault.
 `ScanReadsAll` (review round 1 F5): TRUE, the design, the scan's pick
 of a roster X counts every placed handle toward a content's own roster;
