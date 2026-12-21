@@ -420,12 +420,22 @@ dir tree MUST:
 
 Clause 5's R100 P2-1 walk-through gate scales to N trees this way.
 
+### Listings that change under their reader
+
+`readdir` of `/datasets` and `/datasets/<id>/snapshots` has no longest
+length: it takes the next 256 ids above the last one answered, in id
+order, until the reply is full. An entry's cookie is its id (the last
+entry of `/datasets`, `provision-dek`, has the largest cookie), so a
+dataset destroyed or a snapshot deleted between two replies takes only
+its own name out of the listing. The fixed listings (`/`, a pool, a
+dataset) resume by position.
+
 ### Snapshot-listing surface (S5-PRE-C)
 
 `/datasets/<id>/snapshots/` + `/datasets/<id>/snapshots/<sid>` is a
 read-only listing. The materializer filters the global snapshot
 index by parent dataset_id (`stm_snapshot_iter` walks ALL snaps;
-`snap_collect_cb` accumulates only the matching dataset's).
+`snap_batch_cb` takes only the matching dataset's).
 
 **Stale-id discipline** (R29 P3-1 doctrine, load-bearing): every
 walk + lopen + getattr re-checks the snap_id exists against the

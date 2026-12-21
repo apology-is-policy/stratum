@@ -1174,9 +1174,12 @@ STM_TEST(fs_each_op_that_grows_the_metadata_floors_its_commit) {
     unlink(g_key_path);
 }
 
-/* A dataset's key goes in the key schema's one leaf. The create past
- * it refuses, its index entry undone, and the commit lands. */
-STM_TEST(fs_dataset_creates_stop_at_the_key_schema) {
+/* Dataset creates stop where the metadata pool has no room for the stores
+ * they grow (the key schema first, at 1.2 KiB a key), not at a leaf of it
+ * and not at the commit after. The create past it refuses, its index entry
+ * undone; the ones before it are all there after a mount, and room that
+ * destroys give back takes creates again. */
+STM_TEST(fs_dataset_creates_stop_at_the_metadata_pools_room) {
     make_tmp("bp_ks");
     stm_fs_format_opts fopts = default_format_opts();
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
@@ -1185,17 +1188,19 @@ STM_TEST(fs_dataset_creates_stop_at_the_key_schema) {
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) return;
     char name[32];
-    uint64_t ds = 0;
+    static uint64_t ds[10000];
+    uint64_t got = 0;
     stm_status rc = STM_OK;
-    int n = 0;
-    for (; n < 300; n++) {
-        snprintf(name, sizeof name, "d%d", n);
-        rc = stm_fs_create_dataset(fs, 1, name, &ds);
+    size_t n = 0;
+    for (; n < sizeof ds / sizeof ds[0]; n++) {
+        snprintf(name, sizeof name, "d%zu", n);
+        rc = stm_fs_create_dataset(fs, 1, name, &ds[n]);
         if (rc != STM_OK) break;
     }
+    stm_test_info("%zu datasets", n);
     STM_ASSERT_ERR(rc, STM_ENOSPC);
-    STM_ASSERT_TRUE(n > 50);
-    STM_ASSERT_ERR(stm_fs_lookup_child_dataset(fs, 1, name, strlen(name), &ds),
+    STM_ASSERT_TRUE(n > 300u);              /* three leaves of keys, or more */
+    STM_ASSERT_ERR(stm_fs_lookup_child_dataset(fs, 1, name, strlen(name), &got),
                    STM_ENOENT);
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_unmount(fs));
@@ -1203,7 +1208,19 @@ STM_TEST(fs_dataset_creates_stop_at_the_key_schema) {
     fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
     if (!fs) return;
-    STM_ASSERT_ERR(stm_fs_create_dataset(fs, 1, "past", &ds), STM_ENOSPC);
+    for (size_t i = 0; i < n; i++) {
+        snprintf(name, sizeof name, "d%zu", i);
+        got = 0;
+        STM_ASSERT_OK(stm_fs_lookup_child_dataset(fs, 1, name, strlen(name),
+                                                  &got));
+        STM_ASSERT_EQ(got, ds[i]);
+    }
+    for (size_t i = 0; i < 32u; i++)
+        STM_ASSERT_OK(stm_fs_destroy_dataset(fs, ds[i], NULL));
+    for (size_t i = 0; i < 8u; i++) {
+        snprintf(name, sizeof name, "e%zu", i);
+        STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, name, &got));
+    }
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);

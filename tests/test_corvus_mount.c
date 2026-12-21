@@ -3377,6 +3377,13 @@ static void corvus_claim_promote(stm_fs *fs, uint64_t ds, uint64_t ino)
     STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, ds, c.blocks, c.n, &g));
 }
 
+/* Admit, in the current epoch, `n` dataset keys rotated in behind the fs. */
+static void corvus_claim_keys(stm_fs *fs, uint64_t n)
+{
+    stm_sync_store_growth g = { .keys = n };
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
+}
+
 /* Admit, in the current epoch, one extent record a receive writes behind
  * the fs: its put (over a record it may replace), a piece and a drop. */
 static void corvus_claim_record(stm_fs *fs, uint64_t ds)
@@ -5565,6 +5572,7 @@ STM_TEST(corvus_promote_goes_again_when_its_key_is_pruned_under_it) {
     o1b_hook h = { .sp = &sp, .mode = O1B_PRUNE, .ds = sp.sib.ds };
     STM_ASSERT_OK(stm_keyfile_load(sp.key_path, &h.wk));
     uint64_t nk = 0, ok_ = 0;
+    corvus_claim_keys(sp.fs, 2);        /* this one and the hook's */
     STM_ASSERT_OK(stm_sync_rotate_dataset_key(sync, sp.sib.ds, &h.wk, NULL,
                                               &nk, &ok_));
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_hook_fn, &h);
@@ -5776,6 +5784,7 @@ STM_TEST(corvus_promote_runs_fully_locked_once_every_try_lost_its_key) {
     h.ds = sp.sib.ds;
     STM_ASSERT_OK(stm_keyfile_load(sp.key_path, &h.wk));
     uint64_t nk = 0, ok_ = 0;
+    corvus_claim_keys(sp.fs, 7);        /* this one and the hook's six at most */
     STM_ASSERT_OK(stm_sync_rotate_dataset_key(sync, sp.sib.ds, &h.wk, NULL,
                                               &nk, &ok_));
     stm_sync_set_promote_phase2_hook_for_test(sync, o1b_prune_all_fn, &h);
@@ -5876,6 +5885,7 @@ static void o1b_acct_case(int mode)
     if (mode == O1B_ACCT_PRUNE) {
         uint64_t nk = 0, ok_ = 0;
         STM_ASSERT_OK(stm_keyfile_load(sp.key_path, &h.wk));
+        corvus_claim_keys(sp.fs, 2);    /* this one and the hook's */
         STM_ASSERT_OK(stm_sync_rotate_dataset_key(sync, sp.sib.ds, &h.wk,
                                                   NULL, &nk, &ok_));
     }
@@ -6715,6 +6725,7 @@ STM_TEST(corvus_cover_promote_runs_fully_locked_once_every_try_lost_its_key) {
     h.ds = sp.sib.ds;
     STM_ASSERT_OK(stm_keyfile_load(sp.key_path, &h.wk));
     uint64_t nk = 0, ok_ = 0;
+    corvus_claim_keys(sp.fs, 7);        /* this one and the hook's six at most */
     STM_ASSERT_OK(stm_sync_rotate_dataset_key(sync, sp.sib.ds, &h.wk, NULL,
                                               &nk, &ok_));
     bool bad = true;

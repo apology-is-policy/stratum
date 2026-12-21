@@ -119,6 +119,7 @@ stm_add_test(test_rwlock     test_rwlock.c test_rwlock_under.c
                              test_rwlock_fs.c test_fs_common.c)
 stm_add_test(test_accept     test_accept.c)
 stm_add_test(test_keyschema_rotate test_keyschema_rotate.c)
+stm_add_test(test_keyschema_tree test_keyschema_tree.c test_fs_common.c)
 stm_add_test(test_keyfile_passphrase test_keyfile_passphrase.c)
 stm_add_test(test_pool       test_pool.c)
 stm_add_test(test_sync_multi test_sync_multi.c)

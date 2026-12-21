@@ -707,8 +707,8 @@ stm_status stm_dataset_index_verify(const stm_dataset_index *idx);
  * Used by sync_open after load_at to seed from ub_next_dataset_id (since
  * the on-disk tree only carries assigned ids, not the next-id counter).
  *
- * Refuses regression (STM_EINVAL if `next_id` is less than any present
- * dataset id + 1).  STM_OK on valid args.
+ * Refuses regression (STM_EINVAL if `next_id` is less than any id the index
+ * holds + 1, a destroyed dataset's included).  STM_OK on valid args.
  */
 STM_MUST_USE
 stm_status stm_dataset_index_set_next_id(stm_dataset_index *idx,

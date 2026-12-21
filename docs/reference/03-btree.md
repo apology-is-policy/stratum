@@ -202,12 +202,23 @@ SPLIT deltas until an EBR-aware SPLIT purge lands (future task).
 Not a btree variant — a companion module that serializes any
 single-threaded `stm_btree` into AEAD-encrypted on-disk nodes.
 
-- `serialize.c` (904 lines) — traversal + encode. Produces a fresh
-  4 KiB btnode per tree node, encrypts under metadata-key via AEGIS-
+- `serialize.c` — traversal + encode. Produces a fresh
+  128-KiB btnode per tree node, encrypts under metadata-key via AEGIS-
   256 (AEGIS tag replaces the btnode's trailing csum slot), writes
-  through `stm_bdev_write`, builds a Merkle chain of `bp_csum` values
-  so the parent's bptr integrity-covers each child.
-- `crypt.c` (160 lines) — nonce + AD builders.
+  through the caller's vtable, builds a Merkle chain of `bp_csum` values
+  so the parent's bptr integrity-covers each child. At most two levels
+  (`STM_ENOTSUPPORTED` past them, with nothing reserved); a serialize
+  that fails frees every node it had reserved.
+- `crypt.c` — nonce + AD builders.
+
+The `_plain` pair (`stm_btree_store_serialize_plain`,
+`_deserialize_plain`) writes and reads the same tree unsealed, each
+node's `bp_csum` its own btnode self-csum. The key schema alone uses it:
+it holds the metadata key that seals every other tree
+([06-keyschema.md](06-keyschema.md)). The sealed functions refuse a NULL
+crypt context, so no tree goes out in plaintext by omission. There is no
+`_plain` free or walk: the owner of the tree keeps the list of its nodes,
+which its vtable is handed one by one.
 
 Every committed tree has a `(root_paddr, bp_csum)` pair recorded in
 the uberblock (or, for per-device alloc trees, in the alloc-roots
@@ -244,7 +255,7 @@ Spec-to-code:
 | `test_btree_mt` | ~10 | Wrapper sanity + concurrent-read / writer-exclusion stress. |
 | `test_btree_lf` | 26 | INSERT / DELETE / BASE delta chain; CAS contention; helping consolidation; multi-leaf concurrent stress; SPLIT 3-CAS protocol; MERGE 4-CAS protocol; MERGE-then-reinsert; rightmost-merge edge cases; bounded stress under TSan; observability accessors under EBR. The long stress variant runs `STM_BT_LF_LONG_SEC` seconds (default 2s; operators run hours). |
 | `test_btnode` | 20 | On-disk 4 KiB node encoding: leaf entry layout, internal pivot layout, common header, csum/AEAD-tag slot. |
-| `test_btree_store` | 12 | AEAD-encrypted tree serialize + verify + Merkle walk; tampered ciphertext detected; tampered paddr detected; cross-pool key refuses. |
+| `test_btree_store` | 19 | AEAD-encrypted tree serialize + verify + Merkle walk; tampered ciphertext detected; tampered paddr detected; cross-pool key refuses. The plaintext form: byte for byte the leaf encoding, two levels, the largest tree; a stopped load reads no later leaf; a shape or a key order no serialize writes refuses; a failed serialize frees each node it reserved. |
 
 ## Status
 

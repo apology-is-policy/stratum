@@ -2035,13 +2035,10 @@ stm_status stm_snapshot_index_set_next_id(stm_snapshot_index *idx,
                                              uint64_t next_id) {
     if (!idx) return STM_EINVAL;
     must_lock(&idx->lock);
-    uint64_t max_present = 0;
-    for (size_t i = 0; i < idx->slots_len; i++) {
-        if (!idx->slots[i].present) continue;
-        if (idx->slots[i].e.snapshot_id > max_present)
-            max_present = idx->slots[i].e.snapshot_id;
-    }
-    if (next_id <= max_present) {
+    /* Below no slot's id + 1, deleted or not: Create appends, and the slots
+     * stay in id order. */
+    if (idx->slots_len > 0 &&
+        next_id <= idx->slots[idx->slots_len - 1u].e.snapshot_id) {
         must_unlock(&idx->lock);
         return STM_EINVAL;
     }

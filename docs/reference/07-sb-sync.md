@@ -121,7 +121,7 @@ slot while every record copy survives (they share each label).
 | 416 | 8 | `ub_free_blocks` | Free-block accounting. |
 | 424 | 1 | `ub_redundancy_kind` | `NONE / MIRROR / RS / LRC`. |
 | 425 | 15 | `ub_redundancy_params` | Mode-specific parameters. |
-| 440 | 512 | `ub_key_schema` | Header + bptr into keyschema sub-tree. |
+| 440 | 512 | `ub_key_schema` | Header + bptr into keyschema sub-tree. Its `ks_version` is 2 while that tree's root is an internal node, else 1. |
 | 952 | 1 | `ub_device_class` | `SSD / HDD / PMEM / ZNS`. |
 | 953 | 1 | `ub_device_role` | `DATA / LOG / CACHE / SPARE`. |
 | 960 | 2048 | `ub_roster[2048]` | 64 × 32 B roster entries. |
@@ -953,7 +953,7 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      quorum makes authoritative).
      Else refuse the open (STM_EQUORUM; with no device confirming and
      none answering read-only, the error a device returned).
-6. stm_keyschema_load_at(&ub_key_schema.ks_root)
+6. stm_keyschema_load_at(&ub_key_schema.ks_root, ks_version)
 7. stm_alloc_roots_load(ub.ub_alloc_root)
    For each roots-object entry (dev, tree_paddr, csum, tree_gen):
        stm_alloc_load_tree_at(allocs[dev], tree_paddr, tree_gen, csum)

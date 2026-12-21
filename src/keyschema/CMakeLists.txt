@@ -6,4 +6,5 @@ target_include_directories(stm_keyschema PUBLIC
 
 target_link_libraries(stm_keyschema
     PRIVATE stm_warnings stm_sanitize stm_coverage
-    PUBLIC  stm_btnode stm_bootstrap stm_block stm_sb)
+    PUBLIC  stm_btnode stm_btree_store stm_bootstrap stm_block stm_sb
+            stm_crypto)

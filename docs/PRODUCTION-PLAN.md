@@ -51,7 +51,7 @@ Host sanitizers and a Linux build were not run on that commit. What remains:
 
 | # | Item | Evidence | Status |
 |---|---|---|---|
-| T0.3 | Dataset 105 or so: create succeeds, and the next commit fails and wedges the pool, because the key schema is one leaf | Read | Goes with T2.1 |
+| T0.3 | Dataset 105 or so: create succeeds, and the next commit fails and wedges the pool, because the key schema is one leaf | Read | **Closed**: the schema is a two-level tree, about 160 000 keys (votes 203 and 204); T2.1 lifts the two levels |
 | T0.4 | 9.39M allocator ranges on a device: commit fails and the pool wedges | Read | Goes with T2.1 |
 | T0.5 | A write's reclaim follows a failed flush into a wedge, where a commit on the same state answers the error and stays up | Read | Open |
 | T0.6 | Any failed commit wedges until remount, including failures that are only lack of room | Read | Open; see T3.11 |

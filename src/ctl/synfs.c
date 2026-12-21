@@ -1064,64 +1064,39 @@ static int parse_snapshot_id(const char *name, size_t len, uint64_t *out)
     return 0;
 }
 
-/* Cap on the number of dataset ids collected per /datasets/ readdir
- * pass. v2.0 readdir returns one batch (caller pages via 9P-level
- * Tread offsets). Stratum's design point is hundreds of datasets at
- * most for typical pools; STM_CTL_DATASET_LIST_CAP = 1024 covers
- * realistic operational sizes with a 8 KiB stack footprint. Pools
- * with more than 1024 datasets would be truncated at the readdir
- * boundary — forward-noted to a future paginated-readdir chunk;
- * v2.0's /ctl/ doesn't carry persistent cursor state. */
-#define STM_CTL_DATASET_LIST_CAP  1024u
+/* A listing of ids goes a batch at a time, so it has no longest length:
+ * the next ids above `after`, which both indexes hand out in ascending
+ * order. The ids are taken under the index's lock and looked up after it
+ * (a lookup takes that lock too). */
+#define ID_BATCH_MAX  256u
 
-/* Iter callback used by vops_readdir for KIND_DATASETS_DIR. Captures
- * the entry id into the caller's out array. Bounded by `cap`; on
- * overflow we stop iterating and the readdir result truncates. */
 typedef struct {
-    uint64_t *out;
-    size_t   *n;
-    size_t    cap;
-} ds_collect_ctx;
+    uint64_t after;
+    uint64_t dataset_id;      /* snapshots: only this dataset's */
+    size_t   n;
+    uint64_t ids[ID_BATCH_MAX];
+} id_batch;
 
-static bool ds_collect_cb(const stm_dataset_entry *entry, void *ctx_v)
+static bool id_batch_add(id_batch *b, uint64_t id)
 {
-    ds_collect_ctx *ctx = ctx_v;
-    if (*ctx->n >= ctx->cap) return false;     /* stop iteration */
-    ctx->out[(*ctx->n)++] = entry->id;
-    return true;
+    if (id > b->after) b->ids[b->n++] = id;
+    return b->n < ID_BATCH_MAX;
 }
 
-/* S5-PRE-C: per-dataset snapshot collect for /datasets/<id>/snapshots/
- * readdir. Same shape as ds_collect_ctx but filters by dataset_id —
- * stm_snapshot_iter walks every PRESENT snap globally, so we drop
- * snaps belonging to other datasets. Bounded by `cap`; on overflow,
- * iteration stops and readdir truncates (forward-noted along with the
- * dataset readdir cap to a future paginated-readdir chunk).
- *
- * Cap = 1024 covers typical operational sizes; pools with >1024 snaps
- * per dataset would see truncated readdir. Stack footprint = 8 KiB. */
-#define STM_CTL_SNAPSHOT_LIST_CAP  1024u
-
-typedef struct {
-    uint64_t *out;
-    size_t   *n;
-    size_t    cap;
-    uint64_t  dataset_id;   /* filter — only emit snaps with this dataset_id */
-} snap_collect_ctx;
-
-static bool snap_collect_cb(const stm_snapshot_entry *entry, void *ctx_v)
+static bool ds_batch_cb(const stm_dataset_entry *entry, void *ctx)
 {
-    snap_collect_ctx *ctx = ctx_v;
-    if (entry->dataset_id != ctx->dataset_id) return true;  /* skip, continue */
-    if (*ctx->n >= ctx->cap) return false;     /* stop iteration */
-    /* Truncate snaps whose id wouldn't fit in qid_of_snap's 56-bit
-     * encoding — same R29 P3-1 doctrine carry as the walk-side guard.
-     * Today's pools won't hit this (R29 P3-1 saturation refuses
-     * next_id past UINT64_MAX, far below 2^56). */
+    return id_batch_add(ctx, entry->id);
+}
+
+static bool snap_batch_cb(const stm_snapshot_entry *entry, void *ctx)
+{
+    id_batch *b = ctx;
+    if (entry->dataset_id != b->dataset_id) return true;
+    /* An id qid_of_snap's 56 bits cannot hold has no file to list, as the
+     * walk refuses it. */
     if (entry->snapshot_id != (entry->snapshot_id & SNAP_ID_QID_MASK))
         return true;
-    ctx->out[(*ctx->n)++] = entry->snapshot_id;
-    return true;
+    return id_batch_add(b, entry->snapshot_id);
 }
 
 /* Get the attached pool's UUID as 16 bytes, or return false if no pool
@@ -2820,6 +2795,12 @@ static stm_status vops_walk(void *ctx, uint64_t dir_qid_path,
  * the cookie sequence dense over actually-emittable entries, which
  * is what v9fs-Linux clients observe (and which makes the
  * "Treaddir(offset=N) skips first N entries" contract straightforward).
+ *
+ * A position is a resume point only where no child can go between two
+ * replies: one gone before it moves every later child down, and the
+ * resume skips one that is there. Children named by an id that can go
+ * (datasets, snapshots, allocators) are emitted with emit_entry_at, their
+ * id the cookie.
  */
 typedef struct {
     uint64_t          offset;       /* cursor — Treaddir's `offset` */
@@ -2828,16 +2809,19 @@ typedef struct {
     void             *cb_ctx;
 } readdir_emit;
 
-static stm_status emit_entry(stm_ctl *c, readdir_emit *em,
-                               uint64_t qid_path)
+/* The entry of `qid_path` under `cookie`, or, with `cookie` 0, under the
+ * next position. */
+static stm_status emit_entry_at(stm_ctl *c, readdir_emit *em,
+                                  uint64_t qid_path, uint64_t cookie)
 {
+    if (cookie && cookie <= em->offset) return STM_OK;
     stm_lp9_attr a;
     char dyn_name[UUID_HEX_LEN + 1];
     size_t dyn_len = 0;
     stm_status rc = getattr_at(c, qid_path, &a, dyn_name, &dyn_len);
     if (rc != STM_OK) return rc;
 
-    uint64_t this_cookie = ++em->pos;
+    uint64_t this_cookie = cookie ? cookie : ++em->pos;
     if (this_cookie <= em->offset) return STM_OK;     /* before cursor */
 
     stm_lp9_dirent e;
@@ -2849,6 +2833,11 @@ static stm_status emit_entry(stm_ctl *c, readdir_emit *em,
     e.dt_type = (a.qid.qtype & STM_LP9_QTDIR) ? 4u : 8u;
     set_dirent_name(&e, dyn_name, dyn_len);
     return em->cb(&e, em->cb_ctx);
+}
+
+static stm_status emit_entry(stm_ctl *c, readdir_emit *em, uint64_t qid_path)
+{
+    return emit_entry_at(c, em, qid_path, 0);
 }
 
 static stm_status vops_readdir(void *ctx, uint64_t dir_qid_path,
@@ -2964,38 +2953,25 @@ static stm_status vops_readdir(void *ctx, uint64_t dir_qid_path,
     case KIND_DATASETS_DIR: {
         /* If no fs attached, the directory is empty. */
         if (!c->fs) return STM_OK;
-        /* Collect ids via stm_fs_dataset_iter (which holds fs->lock
-         * for the duration), then emit_entry per id AFTER releasing
-         * the lock. emit_entry → getattr_at → stm_fs_dataset_lookup
-         * re-acquires fs->lock; doing this from inside the iter
-         * callback would deadlock.
-         *
-         * Datasets are destroyed (stm_fs_destroy_dataset), so
-         * dataset_count is NOT monotonic and ids are sparse. We can't iterate by id from 0 to count — must
-         * use the iter API.
-         *
-         * The window between collect and emit allows a destroy to
-         * happen, in which case getattr_at returns STM_ENOENT for that
-         * id; we treat as "skip and continue" — REAL race-skip,
-         * unlike /pools/devices/ where the equivalent is dead code. */
-        uint64_t collected[STM_CTL_DATASET_LIST_CAP];
-        size_t n_collected = 0;
-        ds_collect_ctx collect_ctx = {
-            .out = collected,
-            .n = &n_collected,
-            .cap = STM_CTL_DATASET_LIST_CAP,
-        };
-        rc = stm_fs_dataset_iter(c->fs, ds_collect_cb, &collect_ctx);
-        if (rc != STM_OK) return rc;
-        for (size_t i = 0; i < n_collected; i++) {
-            stm_status erc = emit_entry(c, &em,
-                qid_of(KIND_DATASET_DIR, 0, (uint32_t)collected[i]));
-            if (erc == STM_ENOENT) continue;   /* destroyed mid-readdir */
-            if (erc != STM_OK) return erc;
-        }
+        id_batch b = { .after = em.offset };
+        do {
+            b.n = 0;
+            rc = stm_fs_dataset_iter(c->fs, ds_batch_cb, &b);
+            if (rc != STM_OK) return rc;
+            for (size_t i = 0; i < b.n; i++) {
+                stm_status erc = emit_entry_at(c, &em,
+                    qid_of(KIND_DATASET_DIR, 0, (uint32_t)b.ids[i]), b.ids[i]);
+                if (erc == STM_ENOENT) continue;   /* destroyed since */
+                if (erc != STM_OK) return erc;
+            }
+            if (b.n) b.after = b.ids[b.n - 1u];
+        } while (b.n == ID_BATCH_MAX);
         /* TLY-A5b #826c: the datasets-LEVEL provision verb (mode 0200;
-         * visible in readdir per POSIX, gated to SYSTEM only at Tlopen). */
-        return emit_entry(c, &em, qid_root(KIND_DATASETS_PROVISION_DEK));
+         * visible in readdir per POSIX, gated to SYSTEM only at Tlopen).
+         * Last, at the largest cookie: a client reads it as a signed
+         * offset. */
+        return emit_entry_at(c, &em, qid_root(KIND_DATASETS_PROVISION_DEK),
+                             (uint64_t)INT64_MAX);
     }
 
     case KIND_DATASET_DIR: {
@@ -3050,18 +3026,7 @@ static stm_status vops_readdir(void *ctx, uint64_t dir_qid_path,
     case KIND_DATASET_SNAPSHOTS_DIR: {
         /* S5-PRE-C: iterate every PRESENT snapshot in the index,
          * filter by dataset_id == parent's dataset_id, emit one
-         * dirent per matching snap (named by decimal snap_id).
-         *
-         * Same collect-then-emit pattern as /datasets/ readdir (R98
-         * P2-1 lesson carry): the iter callback runs under the
-         * snapshot index's internal mutex; emit_entry → getattr_at
-         * → stm_snapshot_lookup re-acquires that mutex, which would
-         * deadlock (ERRORCHECK reentry). Collect ids first, release
-         * the index lock, then emit_entry per id.
-         *
-         * The window between collect and emit allows a concurrent
-         * delete to remove a snap, in which case emit_entry's
-         * getattr_at returns STM_ENOENT — skip and continue. */
+         * dirent per matching snap (named by decimal snap_id). */
         if (!c->fs) return STM_OK;
         uint64_t parent_dsid = qid_dataset_id(dir_qid_path);
         stm_sync *sync = stm_fs_sync(c->fs);
@@ -3069,22 +3034,20 @@ static stm_status vops_readdir(void *ctx, uint64_t dir_qid_path,
         stm_snapshot_index *sidx = stm_sync_snapshot_index(sync);
         if (!sidx) return STM_OK;
 
-        uint64_t collected[STM_CTL_SNAPSHOT_LIST_CAP];
-        size_t n_collected = 0;
-        snap_collect_ctx collect_ctx = {
-            .out = collected,
-            .n = &n_collected,
-            .cap = STM_CTL_SNAPSHOT_LIST_CAP,
-            .dataset_id = parent_dsid,
-        };
-        rc = stm_snapshot_iter(sidx, snap_collect_cb, &collect_ctx);
-        if (rc != STM_OK) return rc;
-        for (size_t i = 0; i < n_collected; i++) {
-            stm_status erc = emit_entry(c, &em,
-                qid_of_snap(KIND_DATASET_SNAPSHOT_INFO, collected[i]));
-            if (erc == STM_ENOENT) continue;
-            if (erc != STM_OK) return erc;
-        }
+        id_batch b = { .after = em.offset, .dataset_id = parent_dsid };
+        do {
+            b.n = 0;
+            rc = stm_snapshot_iter(sidx, snap_batch_cb, &b);
+            if (rc != STM_OK) return rc;
+            for (size_t i = 0; i < b.n; i++) {
+                stm_status erc = emit_entry_at(c, &em,
+                    qid_of_snap(KIND_DATASET_SNAPSHOT_INFO, b.ids[i]),
+                    b.ids[i]);
+                if (erc == STM_ENOENT) continue;   /* deleted since */
+                if (erc != STM_OK) return erc;
+            }
+            if (b.n) b.after = b.ids[b.n - 1u];
+        } while (b.n == ID_BATCH_MAX);
         return STM_OK;
     }
 
@@ -3122,8 +3085,8 @@ static stm_status vops_readdir(void *ctx, uint64_t dir_qid_path,
             bool attached = false;
             stm_status arc = stm_fs_alloc_attached(c->fs, did, &attached);
             if (arc != STM_OK || !attached) continue;
-            stm_status erc = emit_entry(c, &em,
-                qid_of(KIND_DEBUG_ALLOC, 0, did));
+            stm_status erc = emit_entry_at(c, &em,
+                qid_of(KIND_DEBUG_ALLOC, 0, did), (uint64_t)did + 1u);
             if (erc == STM_ENOENT) continue;     /* race: detached after probe */
             if (erc != STM_OK) return erc;
         }
