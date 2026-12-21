@@ -205,7 +205,9 @@ returns the new (paddr, csum). Idempotent on clean: a `dirty=false`
 handle returns the cached values without rewriting (R7c P2-5 / R14b
 P2-1 parallel — load-bearing for `quorum.tla::ContentQuorumAtGen`).
 
-`load_at` hydrates into a shadow buffer first, validates structural
+`load_at` hydrates into a shadow buffer first, sorts it by id (the tree
+yields its little-endian keys in byte order, 256 before 1; iteration
+promises id order, `dataset_ids_come_in_order_after_a_load`), validates structural
 invariants (`ds_validate_shadow`: root has parent=0 + origin=0; no
 orphan parents; no cycles; sibling-name uniqueness; clone origin
 ≠ own id), then atomically swaps into the live index. A failed

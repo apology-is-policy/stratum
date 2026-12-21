@@ -11477,6 +11477,66 @@ STM_TEST(fs_cf4c_loop_freedom_genuinely_full) {
     unlink(g_key_path);
 }
 
+/* The snapshots directory lists from a cursor, the smallest id not shown.
+ * After a mount the index held id 256 before 251, and the listing ended
+ * past 256 without the older ones. */
+STM_TEST(fs_snaps_parent_readdir_lists_every_snapshot_after_a_mount)
+{
+    make_tmp("snaps_order");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    uint64_t r = 0;
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1, 0755u, 0, 0, &r));
+
+    /* Ids 1 to 250 made and dropped in the index, then ten snapshots. */
+    stm_snapshot_index *sidx =
+        stm_sync_snapshot_index(stm_fs_sync_for_test(fs));
+    STM_ASSERT(sidx != NULL);
+    for (uint64_t i = 1; i <= 250; i++) {
+        uint64_t id = 0, *f = NULL;
+        uint8_t *c = NULL;
+        size_t nf = 0, nc = 0;
+        STM_ASSERT_OK(stm_snapshot_create(sidx, 1, "pad", 0, 0, NULL, 0, &id));
+        STM_ASSERT_EQ(id, i);
+        STM_ASSERT_OK(stm_snapshot_delete(sidx, id, &f, &nf, &c, &nc, NULL,
+                                          NULL));
+        free(f);
+        free(c);
+    }
+    char name[16];
+    for (uint64_t i = 251; i <= 260; i++) {
+        uint64_t id = 0;
+        int n = snprintf(name, sizeof name, "s%u", (unsigned)i);
+        STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, name, (size_t)n, &id));
+        STM_ASSERT_EQ(id, i);
+    }
+
+    for (int mounted = 0; mounted < 2; mounted++) {
+        if (mounted) {
+            STM_ASSERT_OK(stm_fs_unmount(fs));
+            fs = NULL;
+            STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+        }
+        uint64_t cursor = 0;
+        stm_fs_dirent_entry out[16];
+        size_t got = 0;
+        STM_ASSERT_OK(stm_fs_readdir(fs, 1, TFS_SNAPS_PARENT_INO, 1,
+                                     STM_FS_READDIR_FLAG_NO_DOTS, &cursor,
+                                     out, 16, &got));
+        STM_ASSERT_EQ(got, (size_t)10);
+        for (size_t k = 0; k < got; k++) {
+            int n = snprintf(name, sizeof name, "s%u", (unsigned)(251u + k));
+            STM_ASSERT_EQ((size_t)out[k].name_len, (size_t)n);
+            STM_ASSERT_MEM_EQ(out[k].name, name, (size_t)n);
+        }
+    }
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+}
+
 STM_TEST_MAIN("fs")
 
 /* ========================================================================= */

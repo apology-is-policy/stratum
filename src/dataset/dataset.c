@@ -891,9 +891,8 @@ stm_status stm_dataset_iter(const stm_dataset_index *idx,
     if (!idx || !cb) return STM_EINVAL;
     pthread_mutex_t *lock = dataset_lock(idx);
     must_lock(lock);
-    /* Iterate by id-ascending. Slots are appended in id-ascending order
-     * (next_id is monotonic), so a linear walk over slots[] is already
-     * id-ordered. */
+    /* The slots are in id order: Create appends the next id, and a load
+     * sorts (ds_slot_by_id). */
     for (size_t i = 0; i < idx->slots_len; i++) {
         if (!idx->slots[i]->present) continue;
         if (!cb(&idx->slots[i]->e, ctx)) break;
@@ -2685,6 +2684,14 @@ static stm_status ds_shadow_append(ds_load_ctx *lc, const dataset_slot *src) {
     return STM_OK;
 }
 
+/* The tree yields its keys, little-endian ids, in byte order: 256 before 1. */
+static int ds_slot_by_id(const void *a, const void *b)
+{
+    uint64_t x = (*(dataset_slot *const *)a)->e.id;
+    uint64_t y = (*(dataset_slot *const *)b)->e.id;
+    return (x > y) - (x < y);
+}
+
 static int ds_load_iter(const void *k, size_t klen,
                           const void *v, size_t vlen, void *ctx_) {
     ds_load_ctx *lc = ctx_;
@@ -2881,6 +2888,8 @@ stm_status stm_dataset_index_load_at(stm_dataset_index *idx,
         must_unlock(&idx->lock);
         return vs;
     }
+    qsort(lc.shadow_slots, lc.shadow_len, sizeof *lc.shadow_slots,
+          ds_slot_by_id);
 
     /* Atomic swap: replace in-RAM slots[] with the validated shadow.
      * 9.7-impl-1c: defense-in-depth — close any engines on existing

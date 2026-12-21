@@ -3058,4 +3058,63 @@ STM_TEST(dataset_verify_engine_at_zeroes_the_debt_on_every_error) {
     STM_ASSERT_EQ(d.msgs, 0u);
 }
 
+typedef struct { uint64_t v[32]; size_t n; } dsp_ids;
+
+static bool dsp_ids_cb(const stm_dataset_entry *e, void *ctx)
+{
+    dsp_ids *l = ctx;
+    if (l->n < 32u) l->v[l->n] = e->id;
+    l->n++;
+    return true;
+}
+
+/* snapshot_ids_come_in_order_after_a_load's twin: the root, then 250 to
+ * 260, before a load and after it. */
+STM_TEST(dataset_ids_come_in_order_after_a_load) {
+    dsp_make_tmp("order");
+    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
+    dsp_open_fresh(&d, &b);
+    stm_dataset_index *idx = NULL;
+    STM_ASSERT_OK(stm_dataset_index_create(10, &idx));
+    STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY, DSP_POOL_UUID,
+                                                  DSP_DEVICE_UUID));
+    char name[16];
+    for (uint64_t i = 2; i <= 260; i++) {
+        uint64_t id = 0;
+        snprintf(name, sizeof name, "d%u", (unsigned)i);
+        STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID, name,
+                                               &id));
+        STM_ASSERT_EQ(id, i);
+        if (i < 250) STM_ASSERT_OK(stm_dataset_destroy(idx, id));
+    }
+    uint64_t paddr = 0; uint8_t cs[32];
+    STM_ASSERT_OK(stm_dataset_index_commit(idx, 1u, &paddr, cs));
+
+    for (int loaded = 0; loaded < 2; loaded++) {
+        dsp_ids l = { .n = 0 };
+        STM_ASSERT_OK(stm_dataset_iter(idx, dsp_ids_cb, &l));
+        STM_ASSERT_EQ(l.n, (size_t)12);
+        STM_ASSERT_EQ(l.v[0], STM_DATASET_ROOT_ID);
+        for (size_t i = 1; i < l.n && i < 32u; i++)
+            STM_ASSERT_EQ(l.v[i], 249u + i);
+        if (loaded) break;
+        stm_dataset_index_close(idx);
+        stm_bootstrap_close(b);
+        stm_bdev_close(d);
+        dsp_reopen(&d, &b);
+        idx = NULL;
+        STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
+        STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
+        STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
+                                                      DSP_POOL_UUID,
+                                                      DSP_DEVICE_UUID));
+        STM_ASSERT_OK(stm_dataset_index_load_at(idx, paddr, 1u, cs));
+    }
+    stm_dataset_index_close(idx);
+    stm_bootstrap_close(b);
+    stm_bdev_close(d);
+    unlink(dsp_tmp_path);
+}
+
 STM_TEST_MAIN("dataset")
