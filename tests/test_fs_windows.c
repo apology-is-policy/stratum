@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 
 #include <stratum/alloc.h>
+#include <stratum/alloc_testing.h>
 #include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
 #include <stratum/btree_engine_testing.h>
@@ -572,6 +573,165 @@ STM_TEST(fs_serial_counts_read_through_real_commit_windows) {
         STM_ASSERT_EQ(ebusy, 0u);
         STM_ASSERT_EQ(other, 0u);
     }
+}
+
+/* ---- Stats beside a commit ----
+ * What statfs and the ctl stats read waits for no commit, whatever I/O the
+ * commit is at: before each read and write the committing thread makes, its
+ * observer asks a second thread for every one of them and holds the I/O back
+ * until the answers are in. A lock such a read shares with a stretch of the
+ * commit that does I/O leaves the first I/O of that stretch unanswered. The
+ * commit writes the dataset index, the snapshot index, an engine, the
+ * allocator's tree and the uberblocks. */
+enum { SBC_FS, SBC_ALLOC, SBC_ATTACHED, SBC_DATASETS, SBC_READS };
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    stm_fs         *fs;
+    pthread_t       committer;
+    unsigned        ios, asked, answered, late_at;
+    int             at;             /* the read under way */
+    int             late_read;
+    bool            stop;
+    unsigned        bad;            /* an answer that is not one moment's */
+    size_t          datasets;
+    uint64_t        gen;
+} sbc_ctx;
+
+static void sbc_step(sbc_ctx *c, int read)
+{
+    pthread_mutex_lock(&c->mu);
+    c->at = read;
+    pthread_mutex_unlock(&c->mu);
+}
+
+static void *sbc_reader(void *arg)
+{
+    sbc_ctx *c = arg;
+    pthread_mutex_lock(&c->mu);
+    for (;;) {
+        while (!c->stop && c->asked == c->answered)
+            pthread_cond_wait(&c->cv, &c->mu);
+        if (c->stop) break;
+        pthread_mutex_unlock(&c->mu);
+        unsigned bad = 0;
+        stm_fs_stats st;
+        stm_alloc_stats as;
+        bool attached = false;
+        size_t n = 0;
+        sbc_step(c, SBC_FS);
+        if (stm_fs_stats_get(c->fs, &st) != STM_OK) bad++;
+        else if (st.data_allocated_blocks + st.data_pending_blocks +
+                     st.data_free_blocks != st.data_total_blocks ||
+                 st.data_avail_blocks > st.data_free_blocks ||
+                 st.current_gen != c->gen) bad++;
+        sbc_step(c, SBC_ALLOC);
+        if (stm_fs_alloc_stats_get(c->fs, 0, &as) != STM_OK) bad++;
+        else if (as.data_allocated_blocks + as.data_pending_blocks +
+                     as.data_free_blocks != as.data_total_blocks) bad++;
+        sbc_step(c, SBC_ATTACHED);
+        if (stm_fs_alloc_attached(c->fs, 0, &attached) != STM_OK || !attached) bad++;
+        sbc_step(c, SBC_DATASETS);
+        if (stm_fs_dataset_count(c->fs, &n) != STM_OK || n != c->datasets) bad++;
+        pthread_mutex_lock(&c->mu);
+        c->at = SBC_READS;
+        c->bad += bad;
+        c->answered++;
+        pthread_cond_broadcast(&c->cv);
+    }
+    pthread_mutex_unlock(&c->mu);
+    return NULL;
+}
+
+static void sbc_io(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    sbc_ctx *c = ctx;
+    (void)is_write; (void)offset; (void)len;
+    if (!pthread_equal(pthread_self(), c->committer)) return;
+    pthread_mutex_lock(&c->mu);
+    c->ios++;
+    if (c->late_at == 0) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += 10;
+        const unsigned want = ++c->asked;
+        pthread_cond_broadcast(&c->cv);
+        while (c->answered != want)
+            if (pthread_cond_timedwait(&c->cv, &c->mu, &until) != 0) break;
+        if (c->answered != want) {
+            c->late_at   = c->ios;
+            c->late_read = c->at;
+        }
+    }
+    pthread_mutex_unlock(&c->mu);
+}
+
+STM_TEST(fs_stats_wait_for_no_io_of_a_commit) {
+    static const char *const what[] = { "stm_fs_stats_get", "stm_fs_alloc_stats_get",
+                                        "stm_fs_alloc_attached", "stm_fs_dataset_count",
+                                        "none" };
+    make_tmp("stats_beside_commit");
+    stm_fs_format_opts fo = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fo));
+    stm_fs *fs = NULL;
+    stm_fs_mount_opts mo = rw_mount_opts();
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mo, &fs));
+    uint8_t buf[8192];
+    memset(buf, 0x5E, sizeof buf);
+    uint64_t snap = 0, ds = 0;
+    STM_ASSERT_OK(stm_fs_write(fs, 1, 1, 0, buf, sizeof buf));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "d", &ds));
+    STM_ASSERT_OK(stm_fs_write(fs, 1, 1, 0, buf, sizeof buf));
+
+    sbc_ctx c;
+    memset(&c, 0, sizeof c);
+    pthread_mutex_init(&c.mu, NULL);
+    pthread_cond_init(&c.cv, NULL);
+    c.fs = fs;
+    c.committer = pthread_self();
+    c.at = SBC_READS;
+    stm_fs_stats before, after;
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &before));
+    STM_ASSERT_OK(stm_fs_dataset_count(fs, &c.datasets));
+    c.gen = before.current_gen;
+    pthread_t th;
+    STM_ASSERT_EQ(pthread_create(&th, NULL, sbc_reader, &c), 0);
+    stm_bdev *d = stm_fs_bdev_for_test(fs);
+    const stm_bdev_io_observer ob = { .fn = sbc_io, .ctx = &c };
+    stm_bdev_set_io_observer_for_test(d, &ob);
+    const stm_status rc = stm_fs_commit(fs);
+    stm_bdev_set_io_observer_for_test(d, NULL);
+    pthread_mutex_lock(&c.mu);
+    c.stop = true;
+    pthread_cond_broadcast(&c.cv);
+    pthread_mutex_unlock(&c.mu);
+    pthread_join(th, NULL);
+    stm_test_info("%u reads and writes in the commit, stats answered at %u; first "
+                  "unanswered: %u (%s); answers not of one moment: %u",
+                  c.ios, c.answered, c.late_at,
+                  c.late_at ? what[c.late_read] : "none", c.bad);
+    STM_ASSERT_OK(rc);
+    STM_ASSERT(c.ios > 0);
+    STM_ASSERT_EQ(c.late_at, 0u);
+    STM_ASSERT_EQ(c.bad, 0u);
+
+    /* What the commit changed shows once it is done, and is the tree's. */
+    stm_alloc_stats tree;
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &after));
+    STM_ASSERT_OK(stm_alloc_stats_scan_for_test(
+        stm_sync_alloc(stm_fs_sync(fs), 0), &tree));
+    STM_ASSERT(after.current_gen > before.current_gen);
+    STM_ASSERT(after.alloc_root_paddr != 0);
+    STM_ASSERT_EQ(after.data_allocated_blocks, tree.data_allocated_blocks);
+    STM_ASSERT_EQ(after.data_pending_blocks, tree.data_pending_blocks);
+    STM_ASSERT_EQ(after.n_allocated_ranges, tree.n_allocated_ranges);
+    pthread_cond_destroy(&c.cv);
+    pthread_mutex_destroy(&c.mu);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
 }
 
 STM_TEST_MAIN("fs_windows")

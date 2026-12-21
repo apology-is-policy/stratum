@@ -31,6 +31,7 @@
 
 #include <stratum/alloc.h>
 #include <stratum/block.h>
+#include <stratum/block_inject.h>
 #include <stratum/crypto.h>
 #include <stratum/dataset.h>
 #include <stratum/hash.h>
@@ -3281,6 +3282,80 @@ STM_TEST(scrub_completion_signal_null_returns_false) {
     /* Defensive: NULL sc returns false (matches the documented
      * defensive contract). */
     STM_ASSERT_EQ((int)stm_scrub_consume_completion_signal(NULL), 0);
+}
+
+/* A step holds the scrub's lock across its reads; the status, which the ctl
+ * metrics show, waits for none of them: asked from a second thread before the
+ * step's first read, it answers while the read is held back. */
+typedef struct {
+    stm_scrub       *sc;
+    pthread_t        stepper, asker;
+    bool             asked;
+    pthread_mutex_t  mu;
+    pthread_cond_t   cv;
+    bool             done, in_time;
+    stm_scrub_status st;
+} ssw_ctx;
+
+static void *ssw_ask(void *arg)
+{
+    ssw_ctx *c = arg;
+    stm_scrub_status st;
+    memset(&st, 0, sizeof st);
+    (void)stm_scrub_status_get(c->sc, &st);
+    pthread_mutex_lock(&c->mu);
+    c->st = st;
+    c->done = true;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+    return NULL;
+}
+
+static void ssw_io(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    ssw_ctx *c = ctx;
+    (void)is_write; (void)offset; (void)len;
+    if (!pthread_equal(pthread_self(), c->stepper) || c->asked) return;
+    if (pthread_create(&c->asker, NULL, ssw_ask, c) != 0) return;
+    c->asked = true;
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 10;
+    pthread_mutex_lock(&c->mu);
+    while (!c->done)
+        if (pthread_cond_timedwait(&c->cv, &c->mu, &until) != 0) break;
+    c->in_time = c->done;
+    pthread_mutex_unlock(&c->mu);
+}
+
+STM_TEST(scrub_status_waits_for_no_read_of_a_step) {
+    scrub_fx fx;
+    scrub_fx_open(&fx, "status_beside_step");
+    uint64_t p = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(fx.a, 4u, 0, &p));
+    STM_ASSERT_OK(stm_scrub_start(fx.sc));
+    ssw_ctx c;
+    memset(&c, 0, sizeof c);
+    pthread_mutex_init(&c.mu, NULL);
+    pthread_cond_init(&c.cv, NULL);
+    c.sc = fx.sc;
+    c.stepper = pthread_self();
+    const stm_bdev_io_observer ob = { .fn = ssw_io, .ctx = &c };
+    stm_bdev_set_io_observer_for_test(fx.bd, &ob);
+    const stm_status rc = stm_scrub_step(fx.sc);
+    stm_bdev_set_io_observer_for_test(fx.bd, NULL);
+    if (c.asked) pthread_join(c.asker, NULL);
+    STM_ASSERT_OK(rc);
+    STM_ASSERT(c.asked);
+    STM_ASSERT(c.in_time);
+    STM_ASSERT_EQ((int)c.st.state, (int)STM_SCRUB_STATE_RUNNING);
+    STM_ASSERT_EQ(c.st.ranges_processed, 0u);   /* as of before the step */
+    stm_scrub_status st;
+    STM_ASSERT_OK(stm_scrub_status_get(fx.sc, &st));
+    STM_ASSERT_EQ(st.ranges_processed, 1u);
+    pthread_cond_destroy(&c.cv);
+    pthread_mutex_destroy(&c.mu);
+    scrub_fx_close(&fx);
 }
 
 STM_TEST_MAIN("scrub")

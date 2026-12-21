@@ -354,11 +354,7 @@ of the already-locked pool struct):
   `stm_pool_live_device_count(pool)` (all pure dereferences).
 - `stm_pool_replace_claim_locked(pool)` -- the caller-locked
   variant.
-- `stm_sync_alloc(sync, dev)`: takes sync.lock briefly (pool order
-  is OUTER -> SYNC, so this is correct under our held rdlock), and so
-  not from inside a cb's own hold of sync.lock: the production cb,
-  which holds it for its second look, reads `sync->allocs[dev]`
-  directly there.
+- `stm_sync_alloc(sync, dev)`: one atomic load, no lock.
 - `stm_alloc_*` accessors on the alloc returned by
   `stm_sync_alloc` (alloc.lock is LEAF; no path back up).
 - `stm_bdev_read` on the bdev returned by `stm_pool_device_bdev`
@@ -424,7 +420,7 @@ SPEC-TO-CODE:
 
 ## Tests
 
-`tests/test_scrub.c` (53 tests), among them:
+`tests/test_scrub.c`, among them:
 
 - Lifecycle: `scrub_create_initial_state_is_idle`,
   `scrub_create_rejects_null_args`, `scrub_status_get_rejects_null_args`.

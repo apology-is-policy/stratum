@@ -70,12 +70,14 @@ typedef struct {
     uint64_t data_last_block;           /* inclusive                         */
     uint64_t data_total_blocks;         /* = last - first + 1                */
 
-    /* Data-area allocation state (computed by tree scan on call). */
+    /* Data-area allocation state, one moment's. */
     uint64_t data_allocated_blocks;     /* Σ length_blocks (refcount ≥ 1)    */
     uint64_t data_pending_blocks;       /* Σ length_blocks (refcount = 0)    */
     uint64_t data_free_blocks;          /* total - allocated - pending       */
     uint64_t n_allocated_ranges;        /* entries with refcount ≥ 1         */
     uint64_t n_pending_ranges;          /* entries with refcount = 0         */
+    uint64_t data_dirty_reserved_blocks; /* held for the dirty buffer        */
+    uint64_t data_avail_blocks;         /* an ordinary allocation's room     */
 } stm_alloc_stats;
 
 /* ========================================================================= */
@@ -516,21 +518,27 @@ uint64_t stm_alloc_pending_unheld_blocks(const stm_alloc *a);
 /* Inspection.                                                                */
 /* ========================================================================= */
 
+/*
+ * Counter reads (no tree scan), the data area's all of one moment: as the
+ * last op on `a` to finish left them. Waits for no op and no commit, so a
+ * commit's own sweep shows once stm_alloc_commit returns.
+ */
 STM_MUST_USE
 stm_status stm_alloc_stats_get(const stm_alloc *a, stm_alloc_stats *out);
 
 /* O(1) total blocks currently on the PENDING free-list (refcount=0,
- * awaiting a commit whose committed_gen exceeds their free_gen). Cheap
- * (a single counter read under a->lock, no tree scan, unlike
- * stm_alloc_stats_get). The reclaim-on-ENOSPC gate (CF-4 C): non-zero
+ * awaiting a commit whose committed_gen exceeds their free_gen), read
+ * under a->lock: it waits out a commit under way, unlike
+ * stm_alloc_stats_get. The reclaim-on-ENOSPC gate (CF-4 C): non-zero
  * means an allocation that hit ENOSPC may be able to recover space by
  * committing to sweep the PENDING list. Returns 0 for a NULL alloc. */
 uint64_t stm_alloc_pending_blocks(const stm_alloc *a);
 
-/* O(1) free data-block count: total - allocated - pending, all counter reads
- * (no B-tree scan, unlike stm_alloc_stats_get). The admission fast-path read
- * for the #40 pool-aware dirty-buffer check. Agrees exactly with
- * stm_alloc_stats_get(...).data_free_blocks. Returns 0 for a NULL alloc. */
+/* O(1) free data-block count: total - allocated - pending, read under
+ * a->lock: it waits out a commit under way, unlike
+ * stm_alloc_stats_get(...).data_free_blocks, and agrees with it otherwise.
+ * The admission fast-path read for the #40 pool-aware dirty-buffer check.
+ * Returns 0 for a NULL alloc. */
 uint64_t stm_alloc_data_free_blocks(const stm_alloc *a);
 
 /*

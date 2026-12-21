@@ -13252,9 +13252,12 @@ stm_status stm_fs_promote_sealed_cold(stm_fs *fs, uint64_t dataset_id,
     for (size_t k = 0; k < n_cands && due < max_bytes; k++)
         due += cands[(start + k) % n_cands].bytes;
     if (due > max_bytes) due = max_bytes;
+    /* The stats give the total; the room is asked of the allocator, which
+     * waits a commit out: the stats would answer without what its sweep
+     * frees, and the pass would refuse until another login. */
     stm_fs_stats fst;
     rc = stm_fs_stats_get(fs, &fst);
-    if (rc == STM_OK && fst.data_avail_blocks <=
+    if (rc == STM_OK && stm_alloc_avail_blocks(fs->alloc) <=
             fst.data_total_blocks / 16u + (due / 4096u + 1u) * 2u)
         rc = STM_ENOSPC;
     if (rc != STM_OK) {
@@ -14188,16 +14191,8 @@ stm_status stm_fs_dataset_iter(stm_fs *fs, stm_dataset_iter_cb cb, void *ctx)
  * NULL for unattached or REMOVED slots; that fans out to STM_ENOENT
  * as the public-API contract on the wrapper.
  *
- * Lock posture (R102 P3-2): holds fs->lock across stm_sync_alloc +
- * stm_alloc_stats_get. The two acquire different mutexes (sync's lock
- * is internal to stm_sync_alloc) and do not coordinate. ARCH §6.5.1
- * guarantees stm_sync_alloc's return pointer is valid until the next
- * attach-table mutation (sync_create / replace_device_online); v2.0
- * is single-mutator at sync_create + serial-accept at the daemon, so
- * this is trivially safe. Future concurrent-attach-mutation paths
- * (forward-noted under Phase 8.5+) MUST either extend the lock to
- * span sync's attach table or accept stale-pointer faults — same
- * shape as stm_fs_stats_get. */
+ * Takes no fs lock and waits for no commit (R102 P3-2 for the pointer's
+ * lifetime, below). */
 stm_status stm_fs_alloc_stats_get(const stm_fs *fs, uint16_t device_id,
                                      stm_alloc_stats *out)
 {
@@ -14205,8 +14200,7 @@ stm_status stm_fs_alloc_stats_get(const stm_fs *fs, uint16_t device_id,
     if (!fs || !out) return STM_EINVAL;
     if (device_id >= STM_POOL_DEVICES_MAX) return STM_EINVAL;
 
-    /* 9.8-LF-3c: wait-free + wedged-OK (matches stm_fs_stats_get).
-     * stm_sync_alloc returns a pointer that is valid for the lifetime
+    /* stm_sync_alloc returns a pointer that is valid for the lifetime
      * of the mount: v2.0 has single-mutator attach (sync_create at
      * mount + serial-accept at the daemon), so the pointer is stable.
      * Forward-note (carries R102): future concurrent-attach-mutation
@@ -17784,9 +17778,9 @@ stm_status stm_fs_stats_get(const stm_fs *fs, stm_fs_stats *out)
      * buffer deterministic, not partially-populated. */
     memset(out, 0, sizeof *out);
 
-    /* 9.8-LF-3c: wait-free + wedged-OK. fs->sync + fs->alloc are
-     * immutable post-mount; stm_sync_info_get + stm_alloc_stats_get
-     * each take their own internal mutex. No fs->global needed. */
+    /* Wedged-OK, and waits for no commit: fs->sync and fs->alloc are fixed
+     * for the mount, and the sync's info and the allocator's stats are
+     * published copies, each of one moment. */
     stm_sync_info sinfo;
     stm_status s = stm_sync_info_get(fs->sync, &sinfo);
     if (s != STM_OK) return s;
@@ -17800,8 +17794,8 @@ stm_status stm_fs_stats_get(const stm_fs *fs, stm_fs_stats *out)
     out->data_pending_blocks   = astats.data_pending_blocks;
     out->data_free_blocks      = astats.data_free_blocks;
     out->n_allocated_ranges    = astats.n_allocated_ranges;
-    out->data_dirty_reserved_blocks = stm_alloc_dirty_reserved(fs->alloc);
-    out->data_avail_blocks          = stm_alloc_avail_blocks(fs->alloc);
+    out->data_dirty_reserved_blocks = astats.data_dirty_reserved_blocks;
+    out->data_avail_blocks          = astats.data_avail_blocks;
 
     out->current_gen       = sinfo.current_gen;
     out->alloc_root_paddr  = sinfo.alloc_root_paddr;

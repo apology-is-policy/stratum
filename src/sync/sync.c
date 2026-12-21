@@ -296,6 +296,13 @@ static void dcache_publish_hot_gated(stm_sync *s, stm_ebr_thread *ebr,
 struct stm_sync {
     pthread_mutex_t lock;
 
+    /* What stm_sync_info_get answers, copied out by
+     * sync_publish_info_locked wherever a field of it changes: before the
+     * handle is handed out, then at each commit's publish. A commit holds
+     * `lock` across its I/O; info_lock is a leaf held for the copy alone. */
+    pthread_mutex_t info_lock;
+    stm_sync_info   info;
+
     /* #343 / RC-1 decrypted-extent cache. Readers are LOCK-FREE (EBR pin;
      * see the sync_dcache_entry comment); dcache_wlock serializes
      * insert/evict/drain among THEMSELVES only -- s->lock is not part of
@@ -331,7 +338,9 @@ struct stm_sync {
      * tree load fire. NULL entries mean "no attached alloc for that
      * device" — fine for a legacy single-device-metadata pool but
      * blocks mirror(n) with n > attached_count. */
-    stm_alloc *allocs[STM_POOL_DEVICES_MAX];
+    /* Changed under `lock`; stm_sync_alloc reads a slot without it, so a
+     * slot is set last, once its allocator is ready to use. */
+    _Atomic(stm_alloc *) allocs[STM_POOL_DEVICES_MAX];
     size_t     n_attached;   /* count of non-NULL entries in allocs[] */
 
     /* The dirty reservation every attached alloc carries, whether new
@@ -2059,6 +2068,22 @@ static stm_status sync_write_change(stm_sync *s, const sync_change *ch,
 /* Lifecycle.                                                                 */
 /* ========================================================================= */
 
+/* Caller holds s->lock, or is the only holder of a handle not yet given out. */
+static void sync_publish_info_locked(stm_sync *s)
+{
+    const stm_sync_info i = {
+        .auth_gen              = s->auth_gen,
+        .current_gen           = s->current_gen,
+        .mount_max_durable_gen = s->mount_max_durable,
+        .live_slot_idx         = s->live_slot_idx,
+        .alloc_root_paddr      = s->alloc_root_paddr,
+        .read_only             = s->read_only,
+    };
+    pthread_mutex_lock(&s->info_lock);
+    s->info = i;
+    pthread_mutex_unlock(&s->info_lock);
+}
+
 static stm_sync *sync_new(stm_pool *p, stm_alloc *a)
 {
     /* Pool must carry at least one device; caller validated. */
@@ -2073,13 +2098,20 @@ static stm_sync *sync_new(stm_pool *p, stm_alloc *a)
         free(s);
         return NULL;
     }
+    if (pthread_mutex_init(&s->info_lock, NULL) != 0) {
+        pthread_mutex_destroy(&s->lock);
+        free(s);
+        return NULL;
+    }
     if (pthread_mutex_init(&s->dcache_wlock, NULL) != 0) {
+        pthread_mutex_destroy(&s->info_lock);
         pthread_mutex_destroy(&s->lock);
         free(s);
         return NULL;
     }
     if (pthread_mutex_init(&s->promote_lock, NULL) != 0) {
         pthread_mutex_destroy(&s->dcache_wlock);
+        pthread_mutex_destroy(&s->info_lock);
         pthread_mutex_destroy(&s->lock);
         free(s);
         return NULL;
@@ -2089,6 +2121,7 @@ static stm_sync *sync_new(stm_pool *p, stm_alloc *a)
     if (stm_ebr_init() != STM_OK) {
         pthread_mutex_destroy(&s->promote_lock);
         pthread_mutex_destroy(&s->dcache_wlock);
+        pthread_mutex_destroy(&s->info_lock);
         pthread_mutex_destroy(&s->lock);
         free(s);
         return NULL;
@@ -2121,6 +2154,7 @@ static stm_sync *sync_new(stm_pool *p, stm_alloc *a)
     if (stm_cdc_init(&s->cdc, &cdc_params) != STM_OK) {
         pthread_mutex_destroy(&s->promote_lock);
         pthread_mutex_destroy(&s->dcache_wlock);
+        pthread_mutex_destroy(&s->info_lock);
         pthread_mutex_destroy(&s->lock);
         free(s);
         return NULL;
@@ -2216,6 +2250,7 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
      *                  are full 2-phase with current_gen = auth+2. */
     s->auth_gen    = 0;
     s->current_gen = 1;
+    sync_publish_info_locked(s);
 
     /* P5-3a: persist the resolved profile on the handle; build_uberblock
      * reads it from here on every commit. */
@@ -4602,6 +4637,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     /* Handed out next: the damaged set is fixed from here, and its readers
      * take no lock. */
     stm_dataset_index_seal_damaged(s2->dataset_idx);
+    sync_publish_info_locked(s2);
     *out_sync = s2;
     return STM_OK;
 }
@@ -4701,6 +4737,7 @@ void stm_sync_close(stm_sync *s)
     stm_ebr_drain();
     pthread_mutex_destroy(&s->promote_lock);
     pthread_mutex_destroy(&s->dcache_wlock);
+    pthread_mutex_destroy(&s->info_lock);
     pthread_mutex_destroy(&s->lock);
     free(s);
 }
@@ -5361,14 +5398,14 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
     }
 
     /* Publish: advance in-RAM state. auth_gen = target, current_gen =
-     * auth + 2 (next target). Done under our mutex so concurrent
-     * stm_sync_info_get observes a consistent snapshot. P5-3b:
+     * auth + 2 (next target). P5-3b:
      * alloc_root_* mirror the ROOTS OBJECT (not any single alloc
      * tree). */
     s->auth_gen              = target_gen;
     s->current_gen           = target_gen + 2;
     s->live_slot_idx         = fin_slot;
     s->alloc_root_paddr      = roots_paddr;
+    sync_publish_info_locked(s);
     s->alloc_root_gen        = roots_gen;
     s->keyschema_root_paddr  = ks_root_paddr;
     s->keyschema_version     = ks_version;
@@ -5455,16 +5492,25 @@ stm_status stm_sync_info_get(const stm_sync *s, stm_sync_info *out)
 {
     if (!s || !out) return STM_EINVAL;
     stm_sync *ms = (stm_sync *)s;
-    pthread_mutex_lock(&ms->lock);
-
-    out->auth_gen              = s->auth_gen;
-    out->current_gen           = s->current_gen;
-    out->mount_max_durable_gen = s->mount_max_durable;
-    out->live_slot_idx         = s->live_slot_idx;
-    out->alloc_root_paddr      = s->alloc_root_paddr;
-    out->read_only             = s->read_only;
-
-    pthread_mutex_unlock(&ms->lock);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    /* A field changed with no publish after it. */
+    if (pthread_mutex_trylock(&ms->lock) == 0) {
+        const bool same = ms->info.auth_gen == s->auth_gen &&
+            ms->info.current_gen == s->current_gen &&
+            ms->info.mount_max_durable_gen == s->mount_max_durable &&
+            ms->info.live_slot_idx == s->live_slot_idx &&
+            ms->info.alloc_root_paddr == s->alloc_root_paddr &&
+            ms->info.read_only == s->read_only;
+        pthread_mutex_unlock(&ms->lock);
+        if (!same) {
+            fprintf(stderr, "sync info published stale\n");
+            abort();
+        }
+    }
+#endif
+    pthread_mutex_lock(&ms->info_lock);
+    *out = ms->info;
+    pthread_mutex_unlock(&ms->info_lock);
     return STM_OK;
 }
 
@@ -5564,11 +5610,8 @@ stm_alloc *stm_sync_alloc(const stm_sync *s, uint16_t device_id)
 {
     if (!s) return NULL;
     if (device_id >= STM_POOL_DEVICES_MAX) return NULL;
-    stm_sync *ms = (stm_sync *)s;
-    pthread_mutex_lock(&ms->lock);
-    stm_alloc *a = s->allocs[device_id];
-    pthread_mutex_unlock(&ms->lock);
-    return a;
+    return atomic_load_explicit(&((stm_sync *)s)->allocs[device_id],
+                                memory_order_acquire);
 }
 
 /* A data allocation: the drain's own spends the dirty reservation. Caller
@@ -5964,24 +6007,17 @@ stm_status stm_sync_attach_alloc(stm_sync *s, uint16_t device_id,
         return lay;
     }
 
-    s->allocs[device_id] = alloc;
-    s->n_attached++;
-
     /* Install metadata crypt ctx on the attached alloc. Each device's
      * alloc tree is AEAD-encrypted under its own device_uuid so cross-
      * device replay of encrypted nodes fails tag verification. */
     const stm_pool_device *di = stm_pool_device_info(s->pool, device_id);
     if (!di) {
-        s->allocs[device_id] = NULL;
-        s->n_attached--;
         pthread_mutex_unlock(&s->lock);        stm_pool_unlock_shared(s->pool);
         return STM_EINVAL;
     }
     stm_status cs = stm_alloc_set_crypt_ctx(alloc, s->metadata_key,
                                                s->pool_uuid, di->uuid);
     if (cs != STM_OK) {
-        s->allocs[device_id] = NULL;
-        s->n_attached--;
         pthread_mutex_unlock(&s->lock);        stm_pool_unlock_shared(s->pool);
         return cs;
     }
@@ -6025,14 +6061,10 @@ stm_status stm_sync_attach_alloc(stm_sync *s, uint16_t device_id,
                     ls = rs;
             }
             if (ls != STM_OK) {
-                s->allocs[device_id] = NULL;
-                s->n_attached--;
                 pthread_mutex_unlock(&s->lock);                stm_pool_unlock_shared(s->pool);
                 return ls;
             }
         } else if (roots_gs != STM_ENOENT) {
-            s->allocs[device_id] = NULL;
-            s->n_attached--;
             pthread_mutex_unlock(&s->lock);            stm_pool_unlock_shared(s->pool);
             return roots_gs;
         }
@@ -6040,6 +6072,8 @@ stm_status stm_sync_attach_alloc(stm_sync *s, uint16_t device_id,
 
     stm_alloc_set_guarded(alloc, s->dirty_guard);
     stm_alloc_dirty_set(alloc, s->dirty_reserved);
+    s->allocs[device_id] = alloc;
+    s->n_attached++;
     pthread_mutex_unlock(&s->lock);    stm_pool_unlock_shared(s->pool);
     return STM_OK;
 }
@@ -14840,7 +14874,7 @@ stm_status stm_sync_scrub_install_production_cb(stm_sync *sync, stm_scrub *sc)
  *
  * No nested locks: each underlying call takes its locks then
  * releases. stm_scrub_step takes sc->lock + pool->rdlock for the
- * step duration; stm_scrub_status_get takes sc->lock briefly; the
+ * step duration; stm_scrub_status_get only its copy's leaf lock; the
  * sweep takes pool.rdlock + sync.lock. All released between calls.
  *
  * Best-effort sweep error reporting: a sweep failure (e.g.,
