@@ -12380,7 +12380,9 @@ enum { CUT_PLAIN, CUT_PLAIN_2, CUT_PLAIN_4, CUT_DEAD, CUT_FINAL_FAILS,
  * open's claim, so that no open of the two mounts until it takes writes. Or a
  * remove: of device 2, or of it with such a slot and FAULTED; of device 1, the
  * bad one being device 0, whose slot of the final's gen or of the reservation's
- * is torn and takes no write, in the commit or in the open after; of device 1 of
+ * is torn and takes no write, in the commit or in the open after (the final on
+ * device 2 may have been on both that stay, so an open must put it on a quorum of
+ * the two, and refuses while device 0 takes none of it); of device 1 of
  * five, with that slot of the final's gen, from the final on. Or a commit, and
  * then device 2 is gone for good, and the open declares it dead and removes it.
  *
@@ -12496,7 +12498,7 @@ static void cut_twice(int leg)
                   c.states, c.stuck, c.older, c.lost, c.lost_stuck);
     STM_ASSERT(c.opens > 8u && c.states > 40u);
     STM_ASSERT_EQ(c.stuck, 0u);
-    STM_ASSERT_EQ(c.refused != 0, leg == CUT_ADD_FAILS);
+    STM_ASSERT_EQ(c.refused != 0, leg == CUT_ADD_FAILS || leg == CUT_REMOVE_1_FINAL);
     STM_ASSERT_EQ(c.older, 0u);
     STM_ASSERT_EQ(c.lost_stuck, 0u);
     for (size_t i = 0; i < nd; i++) stm_bdev_close(c.ro[i]);
