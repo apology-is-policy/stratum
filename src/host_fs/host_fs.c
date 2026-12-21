@@ -30,8 +30,8 @@
  *   are dropped (never the root's, nor one behind an open fid), and a
  *   fid left without a name answers ENOENT the same way.
  *
- *   Per-fid open state (fd / DIR*) is tracked in `fids` keyed by
- *   fid. Cleared on clunk.
+ *   Per-fid open state (fd / DIR*, and an open directory's names) is
+ *   tracked in `fids` keyed by fid. Cleared on clunk.
  */
 
 #include <stratum/host_fs.h>
@@ -81,6 +81,13 @@ typedef struct host_fs_fid {
     uint64_t qid_path;
     int fd;       /* -1 if not open */
     DIR *dir;     /* NULL if not opendir'd */
+    /* An open directory's names as its last listing from the start read
+     * them, held to the clunk: each NUL-ended, the i-th at name_at[i]. */
+    char *names;
+    size_t *name_at;
+    size_t n_names;
+    stm_status names_end;   /* what ended that read; STM_OK = the last name */
+    bool names_held;
     struct host_fs_fid *next;
 } host_fs_fid;
 
@@ -96,6 +103,9 @@ struct stm_host_fs {
     host_fs_tag *tags[HOST_FS_TAG_BUCKETS];
     uint64_t tags_count;
     uint64_t tags_max;      /* HOST_FS_QID_TAGS, lowered only by a test */
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    uint64_t names_fail_at; /* 0: never; n: a directory read fails past n names */
+#endif
 };
 
 /* ────────────────────────────────────────────────────────────────────── */
@@ -345,6 +355,68 @@ static host_fs_fid *fid_alloc_locked(stm_host_fs *h, uint32_t fid, uint64_t qid_
     return f;
 }
 
+static void names_drop(host_fs_fid *f)
+{
+    free(f->names);
+    free(f->name_at);
+    f->names = NULL;
+    f->name_at = NULL;
+    f->n_names = 0;
+    f->names_end = STM_OK;
+    f->names_held = false;
+}
+
+/* Reads every name of the open directory from its start, but "." and "..",
+ * which 9P clients (and the manager's renderer) don't expect. */
+static stm_status names_read(const stm_host_fs *h, host_fs_fid *f)
+{
+    (void)h;
+    names_drop(f);
+    rewinddir(f->dir);
+    size_t used = 0, cap = 0, slots = 0;
+    for (;;) {
+        errno = 0;
+        const struct dirent *ent = readdir(f->dir);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        if (h->names_fail_at != 0 && f->n_names == h->names_fail_at) {
+            ent = NULL;
+            errno = EIO;
+        }
+#endif
+        if (!ent) {
+            if (errno != 0) f->names_end = STM_EIO;
+            break;
+        }
+        const char *name = ent->d_name;
+        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))
+            continue;
+        size_t len = strlen(name) + 1u;
+        if (cap - used < len) {
+            size_t want = cap ? cap : 4096u;
+            while (want - used < len) want *= 2u;
+            char *grown = realloc(f->names, want);
+            if (!grown) goto nomem;
+            f->names = grown;
+            cap = want;
+        }
+        if (f->n_names == slots) {
+            size_t want = slots ? slots * 2u : 256u;
+            size_t *grown = realloc(f->name_at, want * sizeof *grown);
+            if (!grown) goto nomem;
+            f->name_at = grown;
+            slots = want;
+        }
+        memcpy(f->names + used, name, len);
+        f->name_at[f->n_names++] = used;
+        used += len;
+    }
+    f->names_held = true;
+    return STM_OK;
+nomem:
+    names_drop(f);
+    return STM_ENOMEM;
+}
+
 /* Caller holds h->mu. Closes fd / DIR* + removes entry. Safe on missing fid. */
 static void fid_free_locked(stm_host_fs *h, uint32_t fid)
 {
@@ -356,6 +428,7 @@ static void fid_free_locked(stm_host_fs *h, uint32_t fid)
             *link = dead->next;
             if (dead->dir) closedir(dead->dir);
             else if (dead->fd >= 0) close(dead->fd);
+            names_drop(dead);
             free(dead);
             return;
         }
@@ -371,6 +444,7 @@ static void fids_free_all_locked(stm_host_fs *h)
             host_fs_fid *n = f->next;
             if (f->dir) closedir(f->dir);
             else if (f->fd >= 0) close(f->fd);
+            names_drop(f);
             free(f);
             f = n;
         }
@@ -646,108 +720,71 @@ static stm_status vops_walk(void *ctx, uint64_t dir_qid_path,
     return STM_OK;
 }
 
-static stm_status vops_readdir(void *ctx, uint64_t dir_qid_path,
+/* A listing from cookie 0 reads the directory's names once and keeps them on
+ * the fid; a cookie is one past an entry's place in them. The directory may
+ * change under its reader: a position in the directory itself would then name
+ * another entry, and one still there would be passed over. telldir cookies
+ * are not the way out, since lp9 wants them to rise and tmpfs's do not. The
+ * directory listed is the one lopen opened, under whatever name it has now. */
+static stm_status vops_readdir(void *ctx, uint32_t fid, uint64_t dir_qid_path,
                                  uint64_t cookie_start,
                                  stm_lp9_dirent_cb cb, void *cb_ctx)
 {
+    (void)dir_qid_path;
     stm_host_fs *h = ctx;
-
-    char copy[HOST_FS_PATH_MAX + 1];
-    uint64_t dev, ino;
-    stm_status src = path_snapshot(h, dir_qid_path, copy, &dev, &ino);
-    if (src != STM_OK) return src;
-
-    /* lp9 reads only an lopen'd fid, and lopen refuses a symlink, so the
-     * directory is opened without following one; fstat says it is still
-     * the directory the fid was walked to. */
-    int dfd = open(copy, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (dfd < 0) return STM_ENOENT;
-    struct stat dst;
-    if (fstat(dfd, &dst) < 0 || !same_file(&dst, dev, ino)) {
-        close(dfd);
-        return STM_ENOENT;
-    }
-    DIR *d = fdopendir(dfd);
-    if (!d) {
-        close(dfd);
-        return STM_EIO;
+    pthread_mutex_lock(&h->mu);
+    host_fs_fid *f = fid_get_locked(h, fid);
+    pthread_mutex_unlock(&h->mu);
+    if (!f || !f->dir) return STM_EBACKEND;
+    if (cookie_start == 0 || !f->names_held) {
+        stm_status nrc = names_read(h, f);
+        if (nrc != STM_OK) return nrc;
     }
 
-    /* R125 doctrine on stable resume: telldir/seekdir cookies are
-     * NOT portable across DIR* reopens (the lp9 server may call
-     * vops_readdir multiple times to satisfy one Treaddir; we
-     * opendir fresh each time). Use 1-based entry index as the
-     * cookie -- stable across reopens and simple to compute; a resume
-     * reads past the entries before the cookie again.
-     * Skip "." and ".." server-side; 9P clients (and the manager's
-     * renderer) don't expect them. */
-    int rc = STM_OK;
-    uint64_t idx = 0;
-    while (1) {
-        errno = 0;
-        struct dirent *ent = readdir(d);
-        if (!ent) {
-            if (errno != 0) rc = STM_EIO;
-            break;
-        }
-        if (ent->d_name[0] == '.'
-            && (ent->d_name[1] == '\0'
-                || (ent->d_name[1] == '.' && ent->d_name[2] == '\0'))) {
-            continue;
-        }
-        idx++;
-        if (idx <= cookie_start) continue;
-        uint64_t cookie = idx;
-        size_t name_len = strlen(ent->d_name);
+    for (uint64_t i = cookie_start; i < f->n_names; i++) {
+        const char *name = f->names + f->name_at[i];
 
-        /* No name is stored here: a walk finds a child from its parent's. */
-        /* An entry that cannot be named stops the listing there: lp9
-         * answers the entries before it, and a resume from the last
+        /* No name is stored in the path map: a walk finds a child from its
+         * parent's. An entry that cannot be named stops the listing there:
+         * lp9 answers the entries before it, and a resume from the last
          * cookie answered meets the error again. Only one that vanished
-         * since readdir (ENOENT) is passed over. */
+         * since its name was read (ENOENT) is passed over. */
         struct stat st;
-        if (fstatat(dirfd(d), ent->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+        if (fstatat(dirfd(f->dir), name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
             if (errno == ENOENT) continue;
-            rc = errno == EACCES ? STM_EACCES : STM_EIO;
-            break;
+            return errno == EACCES ? STM_EACCES : STM_EIO;
         }
         uint64_t cqid = 0;
-        stm_status qrc = qid_path_of(h, &st, &cqid);
-        if (qrc != STM_OK) {
-            rc = qrc;
-            break;
-        }
+        stm_status rc = qid_path_of(h, &st, &cqid);
+        if (rc != STM_OK) return rc;
 
         stm_lp9_dirent dent;
         memset(&dent, 0, sizeof dent);
         dent.qid.qtype = qid_type_from_mode(st.st_mode);
         dent.qid.version = qid_version_from_stat(&st);
         dent.qid.path = cqid;
-        dent.cookie = cookie;
-        dent.dt_type = ent->d_type;
+        dent.cookie = i + 1u;
+        dent.dt_type = (uint8_t)((st.st_mode & S_IFMT) >> 12);
+        size_t name_len = strlen(name);
         if (name_len > STM_LP9_NAME_MAX) {
             /* APFS holds 255 characters, up to 765 bytes. A bare cut can be a
              * sibling's whole name, so the cut ends on a character boundary
              * with U+FFFD after it, which names nothing and the manager
              * refuses. */
             size_t keep = STM_LP9_NAME_MAX - 3u;
-            while (keep > 0 && ((unsigned char)ent->d_name[keep] & 0xC0u) == 0x80u) keep--;
-            memcpy(dent.name, ent->d_name, keep);
+            while (keep > 0 && ((unsigned char)name[keep] & 0xC0u) == 0x80u) keep--;
+            memcpy(dent.name, name, keep);
             memcpy(dent.name + keep, "\xEF\xBF\xBD", 3);
             name_len = keep + 3u;
         } else {
-            memcpy(dent.name, ent->d_name, name_len);
+            memcpy(dent.name, name, name_len);
         }
         dent.name_len = (uint16_t)name_len;
         dent.name[name_len] = '\0';
-        stm_status crc = cb(&dent, cb_ctx);
-        if (crc != STM_OK) {
-            rc = crc;
-            break;
-        }
+        rc = cb(&dent, cb_ctx);
+        if (rc != STM_OK) return rc;
     }
-    closedir(d);
-    return rc;
+    return f->names_end;
 }
 
 static stm_status vops_lopen(void *ctx, uint32_t fid, uint64_t qid_path,
@@ -890,6 +927,11 @@ stm_status stm_host_fs_set_qid_tags_for_test(stm_host_fs *h, uint64_t max)
     if (rc == STM_OK) h->tags_max = max;
     pthread_mutex_unlock(&h->mu);
     return rc;
+}
+
+void stm_host_fs_set_names_fail_at_for_test(stm_host_fs *h, uint64_t n)
+{
+    h->names_fail_at = n;
 }
 
 uint32_t stm_host_fs_qid_version_for_test(const struct stat *st)

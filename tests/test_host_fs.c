@@ -82,6 +82,16 @@ static stm_status walk(const fixture *f, uint64_t dir, const char *name, uint64_
     return rc;
 }
 
+/* One whole listing of `dir` as a client makes it: open, read, clunk. */
+static stm_status list_dir(const fixture *f, uint64_t dir, stm_lp9_dirent_cb cb, void *ctx)
+{
+    enum { FID = 900 };
+    stm_status rc = f->v->lopen(f->h, FID, dir, 0);
+    if (rc == STM_OK) rc = f->v->readdir(f->h, FID, dir, 0, cb, ctx);
+    f->v->clunk(f->h, FID, dir);
+    return rc;
+}
+
 typedef struct {
     char names[256];
 } listing;
@@ -113,7 +123,7 @@ STM_TEST(host_fs_walks_more_files_than_its_names_fit)
     /* What slate does for a listing: read the directory, then walk each entry. */
     listing ignored;
     memset(&ignored, 0, sizeof ignored);
-    STM_ASSERT_OK(f.v->readdir(f.h, many, 0, collect, &ignored));
+    STM_ASSERT_OK(list_dir(&f, many, collect, &ignored));
     int walked = 0;
     stm_status last = STM_OK;
     for (int i = 0; i < FILES; i++) {
@@ -152,7 +162,7 @@ STM_TEST(host_fs_a_renamed_directory_lists_by_its_new_name)
     STM_ASSERT_OK(walk(&f, root, "x", &x));
     listing l;
     memset(&l, 0, sizeof l);
-    STM_ASSERT_OK(f.v->readdir(f.h, x, 0, collect, &l));
+    STM_ASSERT_OK(list_dir(&f, x, collect, &l));
     STM_ASSERT_TRUE(strcmp(l.names, "a") == 0);
 
     /* mv x y; mkdir x: y is the directory that holds a, x is a new one holding b. */
@@ -161,7 +171,7 @@ STM_TEST(host_fs_a_renamed_directory_lists_by_its_new_name)
     STM_ASSERT_OK(walk(&f, root, "y", &y));
     STM_ASSERT_EQ(y, x);
     memset(&l, 0, sizeof l);
-    STM_ASSERT_OK(f.v->readdir(f.h, y, 0, collect, &l));
+    STM_ASSERT_OK(list_dir(&f, y, collect, &l));
     if (strcmp(l.names, "a") != 0) stm_test_info("y lists \"%s\"", l.names);
     STM_ASSERT_TRUE(strcmp(l.names, "a") == 0);
 
@@ -184,13 +194,13 @@ STM_TEST(host_fs_a_stale_directory_name_lists_nothing)
     STM_ASSERT_OK(walk(&f, root, "x", &x));
     listing l;
     memset(&l, 0, sizeof l);
-    STM_ASSERT_OK(f.v->readdir(f.h, x, 0, collect, &l));
+    STM_ASSERT_OK(list_dir(&f, x, collect, &l));
     STM_ASSERT_TRUE(strcmp(l.names, "a") == 0);
 
     STM_ASSERT_TRUE(move(&f, "x", "y"));
     STM_ASSERT_TRUE(sub(&f, "x") && put(&f, "x/b", "b"));
     memset(&l, 0, sizeof l);
-    STM_ASSERT_ERR(f.v->readdir(f.h, x, 0, collect, &l), STM_ENOENT);
+    STM_ASSERT_ERR(list_dir(&f, x, collect, &l), STM_ENOENT);
     if (l.names[0]) stm_test_info("x lists \"%s\"", l.names);
     STM_ASSERT_TRUE(l.names[0] == '\0');
 
@@ -198,6 +208,139 @@ STM_TEST(host_fs_a_stale_directory_name_lists_nothing)
     gone(&f, "x/b");
     gone(&f, "y");
     gone(&f, "x");
+    stm_host_fs_destroy(f.h);
+    (void)rmdir(f.root);
+}
+
+typedef struct {
+    uint64_t last_cookie;
+    int entries;
+    int other_dev;          /* entries whose qid.path carries a tag of its own */
+} tally;
+
+static stm_status count_entry(const stm_lp9_dirent *e, void *ctx)
+{
+    tally *t = ctx;
+    t->entries++;
+    t->last_cookie = e->cookie;
+    if (e->qid.path >> 48) t->other_dev++;
+    return STM_OK;
+}
+
+enum { PAGE_FILES = 600 };
+
+typedef struct {
+    uint8_t  seen[PAGE_FILES + 1];      /* by number: "f0".. and "f600" */
+    int      last;                      /* the number of the last entry taken */
+    int      types_wrong;
+    uint32_t room;
+    uint64_t cookie;
+} page;
+
+static stm_status take_page(const stm_lp9_dirent *e, void *ctx)
+{
+    page *p = ctx;
+    if (p->room == 0) return STM_ENOMEM;
+    p->room--;
+    const int n = atoi(e->name + 1);
+    if (e->name[0] == 'f' && n >= 0 && n <= PAGE_FILES) p->seen[n]++;
+    p->last = n;
+    if (e->dt_type != 8u) p->types_wrong++;
+    STM_ASSERT_TRUE(e->cookie > p->cookie);
+    p->cookie = e->cookie;
+    return STM_OK;
+}
+
+/* A directory changed between two replies of its listing: every file there
+ * throughout is listed once. A listing from the start sees the change. */
+STM_TEST(host_fs_a_listing_is_whole_while_its_directory_changes)
+{
+    fixture f;
+    STM_ASSERT_TRUE(fixture_open(&f));
+    if (!f.h) return;
+    char rel[64];
+    bool made = sub(&f, "d");
+    for (int i = 0; made && i < PAGE_FILES; i++) {
+        snprintf(rel, sizeof rel, "d/f%d", i);
+        made = put(&f, rel, "");
+    }
+    STM_ASSERT_TRUE(made);
+    uint64_t d = 0;
+    STM_ASSERT_OK(walk(&f, stm_host_fs_root(f.h), "d", &d));
+    STM_ASSERT_OK(f.v->lopen(f.h, 5, d, 0));
+
+    page p;
+    memset(&p, 0, sizeof p);
+    p.room = 100;
+    STM_ASSERT_ERR(f.v->readdir(f.h, 5, d, 0, take_page, &p), STM_ENOMEM);
+    const int listed = p.last;
+    int unlisted = 0;
+    while (unlisted < PAGE_FILES && p.seen[unlisted]) unlisted++;
+    snprintf(rel, sizeof rel, "d/f%d", listed);
+    gone(&f, rel);
+    snprintf(rel, sizeof rel, "d/f%d", unlisted);
+    gone(&f, rel);
+    STM_ASSERT_TRUE(put(&f, "d/f600", ""));
+
+    stm_status rc = STM_ENOMEM;
+    for (int pages = 0; rc == STM_ENOMEM && pages < 10; pages++) {
+        p.room = 100;
+        rc = f.v->readdir(f.h, 5, d, p.cookie, take_page, &p);
+    }
+    STM_ASSERT_OK(rc);
+    int wrong = 0;
+    for (int i = 0; i < PAGE_FILES; i++) {
+        const int want = i == unlisted ? 0 : 1;
+        if (p.seen[i] != want && wrong++ < 4)
+            stm_test_info("f%d listed %d times", i, p.seen[i]);
+    }
+    STM_ASSERT_EQ(wrong, 0);
+    STM_ASSERT_EQ(p.types_wrong, 0);
+
+    /* rewinddir: the same open directory, from the start. */
+    memset(&p, 0, sizeof p);
+    p.room = 2 * PAGE_FILES;
+    STM_ASSERT_OK(f.v->readdir(f.h, 5, d, 0, take_page, &p));
+    wrong = 0;
+    for (int i = 0; i <= PAGE_FILES; i++)
+        if (p.seen[i] != (i == listed || i == unlisted ? 0 : 1)) wrong++;
+    STM_ASSERT_EQ(wrong, 0);
+    f.v->clunk(f.h, 5, d);
+
+    for (int i = 0; i <= PAGE_FILES; i++) {
+        snprintf(rel, sizeof rel, "d/f%d", i);
+        gone(&f, rel);
+    }
+    gone(&f, "d");
+    stm_host_fs_destroy(f.h);
+    (void)rmdir(f.root);
+}
+
+/* A directory whose read fails lists the names it gave, then the error, and
+ * a resume from the last of them meets the error again. */
+STM_TEST(host_fs_a_directory_that_cannot_be_read_on_says_so_after_its_names)
+{
+    fixture f;
+    STM_ASSERT_TRUE(fixture_open(&f));
+    if (!f.h) return;
+    STM_ASSERT_TRUE(put(&f, "f1", "") && put(&f, "f2", "") && put(&f, "f3", ""));
+    const uint64_t root = stm_host_fs_root(f.h);
+    stm_host_fs_set_names_fail_at_for_test(f.h, 2u);
+    STM_ASSERT_OK(f.v->lopen(f.h, 5, root, 0));
+    page p;
+    memset(&p, 0, sizeof p);
+    p.room = 9;
+    STM_ASSERT_ERR(f.v->readdir(f.h, 5, root, 0, take_page, &p), STM_EIO);
+    STM_ASSERT_EQ(p.room, 7u);
+    STM_ASSERT_ERR(f.v->readdir(f.h, 5, root, p.cookie, take_page, &p), STM_EIO);
+    STM_ASSERT_EQ(p.room, 7u);
+    stm_host_fs_set_names_fail_at_for_test(f.h, 0);
+    STM_ASSERT_OK(f.v->readdir(f.h, 5, root, 0, count_entry, &(tally){ 0 }));
+    f.v->clunk(f.h, 5, root);
+
+    gone(&f, "f1");
+    gone(&f, "f2");
+    gone(&f, "f3");
     stm_host_fs_destroy(f.h);
     (void)rmdir(f.root);
 }
@@ -244,9 +387,10 @@ STM_TEST(host_fs_drops_only_names_unused_lately_and_unopened)
     STM_ASSERT_EQ(lost_at, -1);
     STM_ASSERT_EQ(walked, FILES);
     STM_ASSERT_ERR(f.v->getattr(f.h, first, 0, &attr), STM_ENOENT);
+    STM_ASSERT_OK(f.v->getattr(f.h, held, 0, &attr));
     listing l;
     memset(&l, 0, sizeof l);
-    STM_ASSERT_OK(f.v->readdir(f.h, held, 0, collect, &l));
+    STM_ASSERT_OK(f.v->readdir(f.h, 3, held, 0, collect, &l));
     STM_ASSERT_TRUE(strcmp(l.names, "a") == 0);
     f.v->clunk(f.h, 3, held);
 
@@ -331,7 +475,7 @@ STM_TEST(host_fs_a_name_too_long_for_9p_is_no_siblings_name)
         names_seen seen;
         memset(&seen, 0, sizeof seen);
         uint64_t root = stm_host_fs_root(f.h), q = 0;
-        STM_ASSERT_OK(f.v->readdir(f.h, root, 0, gather, &seen));
+        STM_ASSERT_OK(list_dir(&f, root, gather, &seen));
         STM_ASSERT_EQ(seen.count, 2);
         int cuts = 0, stand_ins = 0;
         for (int i = 0; i < seen.count; i++) {
@@ -372,7 +516,7 @@ STM_TEST(host_fs_a_long_name_is_cut_where_a_character_starts)
         (void)close(fd);
         names_seen seen;
         memset(&seen, 0, sizeof seen);
-        STM_ASSERT_OK(f.v->readdir(f.h, stm_host_fs_root(f.h), 0, gather, &seen));
+        STM_ASSERT_OK(list_dir(&f, stm_host_fs_root(f.h), gather, &seen));
         STM_ASSERT_EQ(seen.count, 1);
         const char *got = seen.names[0];
         size_t n = strlen(got);
@@ -493,7 +637,7 @@ STM_TEST(host_fs_a_files_qid_path_is_its_inode_number)
     STM_ASSERT_OK(walk(&f, root, "d", &qd));
     STM_ASSERT_EQ(qd, id);
     qid_of_name w = { .want = "a" };
-    STM_ASSERT_OK(f.v->readdir(f.h, root, 0, find_qid, &w));
+    STM_ASSERT_OK(list_dir(&f, root, find_qid, &w));
     STM_ASSERT_EQ(w.seen, 1);
     STM_ASSERT_EQ(w.q.path, ia);
 
@@ -589,7 +733,7 @@ STM_TEST(host_fs_a_files_version_follows_its_times_and_size)
     STM_ASSERT_EQ(version_of(&f, q), v0);
     STM_ASSERT_EQ(wq.version, v0);
     qid_of_name w = { .want = "a" };
-    STM_ASSERT_OK(f.v->readdir(f.h, root, 0, find_qid, &w));
+    STM_ASSERT_OK(list_dir(&f, root, find_qid, &w));
     STM_ASSERT_EQ(w.seen, 1);
     STM_ASSERT_EQ(w.q.version, v0);
 
@@ -614,21 +758,6 @@ STM_TEST(host_fs_a_files_version_follows_its_times_and_size)
     (void)rmdir(f.root);
 }
 
-typedef struct {
-    uint64_t last_cookie;
-    int entries;
-    int other_dev;          /* entries whose qid.path carries a tag of its own */
-} tally;
-
-static stm_status count_entry(const stm_lp9_dirent *e, void *ctx)
-{
-    tally *t = ctx;
-    t->entries++;
-    t->last_cookie = e->cookie;
-    if (e->qid.path >> 48) t->other_dev++;
-    return STM_OK;
-}
-
 /* "/" holds a mount on another device on every host this runs on (/dev,
  * /proc, /sys). With no tag left, a listing answers the entries before
  * the first such entry, then ENFILE, and a resume answers ENFILE. */
@@ -644,7 +773,8 @@ STM_TEST(host_fs_a_listing_stops_at_a_file_needing_a_tag_past_the_last)
 
     tally all;
     memset(&all, 0, sizeof all);
-    STM_ASSERT_OK(v->readdir(h, root, 0, count_entry, &all));
+    STM_ASSERT_OK(v->lopen(h, 1, root, 0));
+    STM_ASSERT_OK(v->readdir(h, 1, root, 0, count_entry, &all));
     STM_ASSERT_TRUE(all.other_dev > 0);
 
     stm_host_fs_destroy(h);
@@ -654,12 +784,13 @@ STM_TEST(host_fs_a_listing_stops_at_a_file_needing_a_tag_past_the_last)
     STM_ASSERT_OK(stm_host_fs_set_qid_tags_for_test(h, 1u));
     tally cut;
     memset(&cut, 0, sizeof cut);
-    STM_ASSERT_ERR(v->readdir(h, root, 0, count_entry, &cut), STM_ENFILE);
+    STM_ASSERT_OK(v->lopen(h, 1, root, 0));
+    STM_ASSERT_ERR(v->readdir(h, 1, root, 0, count_entry, &cut), STM_ENFILE);
     STM_ASSERT_EQ(cut.other_dev, 0);
     STM_ASSERT_TRUE(cut.entries < all.entries);
     tally rest;
     memset(&rest, 0, sizeof rest);
-    STM_ASSERT_ERR(v->readdir(h, root, cut.last_cookie, count_entry, &rest),
+    STM_ASSERT_ERR(v->readdir(h, 1, root, cut.last_cookie, count_entry, &rest),
                    STM_ENFILE);
     STM_ASSERT_EQ(rest.entries, 0);
     stm_host_fs_destroy(h);
@@ -712,7 +843,7 @@ STM_TEST(host_fs_with_no_tag_left_a_listing_of_one_device_is_whole)
     STM_ASSERT_OK(stm_host_fs_set_qid_tags_for_test(f.h, 1u));
     tally t;
     memset(&t, 0, sizeof t);
-    STM_ASSERT_OK(f.v->readdir(f.h, stm_host_fs_root(f.h), 0, count_entry, &t));
+    STM_ASSERT_OK(list_dir(&f, stm_host_fs_root(f.h), count_entry, &t));
     STM_ASSERT_EQ(t.entries, 3);
     STM_ASSERT_EQ(t.other_dev, 0);
 
@@ -739,7 +870,7 @@ STM_TEST(host_fs_a_listing_stops_at_an_entry_it_cannot_stat)
     STM_ASSERT_TRUE(chmod(p, 0444) == 0);
     tally t;
     memset(&t, 0, sizeof t);
-    stm_status rc = f.v->readdir(f.h, q, 0, count_entry, &t);
+    stm_status rc = list_dir(&f, q, count_entry, &t);
     if (geteuid() == 0) {
         /* Search permission does not bind root: the entry stats. */
         STM_ASSERT_OK(rc);
