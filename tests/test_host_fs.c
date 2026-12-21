@@ -277,13 +277,19 @@ STM_TEST(host_fs_a_listing_is_whole_while_its_directory_changes)
     p.room = 100;
     STM_ASSERT_ERR(f.v->readdir(f.h, 5, d, 0, take_page, &p), STM_ENOMEM);
     const int listed = p.last, before = p.prev;
-    int unlisted = 0;
+    /* Two not listed yet: a listing that ended at one of them could have
+     * ended there anyway, the other then being before its end. */
+    int unlisted = 0, unlisted2 = PAGE_FILES - 1;
     while (unlisted < PAGE_FILES && p.seen[unlisted]) unlisted++;
+    while (unlisted2 > 0 && p.seen[unlisted2]) unlisted2--;
+    STM_ASSERT(unlisted < unlisted2);
     snprintf(rel, sizeof rel, "d/f%d", listed);
     gone(&f, rel);
     snprintf(rel, sizeof rel, "d/f%d", before);
     gone(&f, rel);
     snprintf(rel, sizeof rel, "d/f%d", unlisted);
+    gone(&f, rel);
+    snprintf(rel, sizeof rel, "d/f%d", unlisted2);
     gone(&f, rel);
     STM_ASSERT_TRUE(put(&f, "d/f600", ""));
 
@@ -295,7 +301,7 @@ STM_TEST(host_fs_a_listing_is_whole_while_its_directory_changes)
     STM_ASSERT_OK(rc);
     int wrong = 0;
     for (int i = 0; i < PAGE_FILES; i++) {
-        const int want = i == unlisted ? 0 : 1;
+        const int want = i == unlisted || i == unlisted2 ? 0 : 1;
         if (p.seen[i] != want && wrong++ < 4)
             stm_test_info("f%d listed %d times", i, p.seen[i]);
     }
@@ -309,7 +315,8 @@ STM_TEST(host_fs_a_listing_is_whole_while_its_directory_changes)
     wrong = 0;
     for (int i = 0; i <= PAGE_FILES; i++)
         if (p.seen[i] !=
-            (i == listed || i == before || i == unlisted ? 0 : 1)) wrong++;
+            (i == listed || i == before || i == unlisted || i == unlisted2
+                 ? 0 : 1)) wrong++;
     STM_ASSERT_EQ(wrong, 0);
     f.v->clunk(f.h, 5, d);
 
