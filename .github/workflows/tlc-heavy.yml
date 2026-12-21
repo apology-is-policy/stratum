@@ -1,5 +1,5 @@
-# THROWAWAY (ex): the rule on finals beside a claim, searched and model checked; not to land.
-name: ex-search
+# THROWAWAY (ex): the rule that settles a tie, searched and model checked; not to land.
+name: ex-tie
 on:
   push:
     branches: ['tlc-heavy/**']
@@ -7,65 +7,61 @@ jobs:
   search:
     name: search / ${{ matrix.env }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 350
+    timeout-minutes: 120
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 3
       matrix:
         env:
-          - 'N=5 STAGE=651 COARSE=1 DEAD=2 OUT=31 RULE=1'
-          - 'N=5 STAGE=651 COARSE=1 DEAD=2 OUT=31 RULE=0 MAX=20000000'
-          - 'N=3 STAGE=651 COARSE=1 DEAD=1 OUT=7 A=1 NOLEV=1 UNDER=3 RULE=1'
-          - 'N=3 STAGE=651 COARSE=1 DEAD=1 OUT=7 A=1 NOLEV=1 UNDER=3 RULE=0'
-          - 'N=3 STAGE=651 COARSE=1 H=1 NOLEV=1 UNDER=3 RULE=1'
-          - 'N=3 STAGE=651 COARSE=1 H=1 NOLEV=1 UNDER=3 RULE=0'
-          - 'N=3 STAGE=651 LAP=1 F=1 A=1 BAD=1 OUT=1 COARSE=1 DEAD=1 RULE=1'
-          - 'N=3 STAGE=651 LAP=1 F=1 A=1 BAD=1 OUT=1 COARSE=1 DEAD=1 UNIQ=1 RULE=1'
-          - 'N=3 STAGE=651 LAP=1 F=1 A=1 BAD=1 OUT=1 COARSE=1 DEAD=1 REWRITE=1 RULE=1'
-          - 'N=3 STAGE=651 LAP=1 F=2 A=1 BAD=1 OUT=1 COARSE=1 DEAD=1 RULE=1'
-          - 'N=3 STAGE=651 LAP=2 F=1 A=1 BAD=2 OUT=2 COARSE=1 DEAD=1 RULE=1'
-          - 'N=3 STAGE=651 LAP=2 F=1 A=1 BAD=2 OUT=2 COARSE=1 DEAD=1 UNIQ=1 RULE=1'
-          - 'N=3 STAGE=651 LAP=2 F=1 A=1 BAD=2 OUT=2 COARSE=1 DEAD=1 REWRITE=1 RULE=1'
-          - 'N=3 STAGE=651 LAP=2 F=2 A=1 BAD=2 OUT=2 COARSE=1 DEAD=1 RULE=1'
-          - 'N=3 STAGE=651 LAP=4 F=1 A=1 BAD=4 OUT=4 COARSE=1 DEAD=1 RULE=1'
-          - 'N=3 STAGE=651 LAP=4 F=1 A=1 BAD=4 OUT=4 COARSE=1 DEAD=1 UNIQ=1 RULE=1'
-          - 'N=3 STAGE=651 LAP=4 F=1 A=1 BAD=4 OUT=4 COARSE=1 DEAD=1 REWRITE=1 RULE=1'
-          - 'N=3 STAGE=651 LAP=4 F=2 A=1 BAD=4 OUT=4 COARSE=1 DEAD=1 RULE=1'
-          - 'N=3 STAGE=651 LAP=2 F=1 BAD=2 OUT=2 DEAD=1 RULE=1'
-          - 'N=3 STAGE=651 DEAD=1 REWRITE=1 RULE=1'
-          - 'N=4 STAGE=651 LAP=1 F=1 A=1 BAD=1 OUT=1 COARSE=1 DEAD=1 RULE=1'
-          - 'N=4 STAGE=651 LAP=4 F=1 A=1 BAD=4 OUT=4 COARSE=1 DEAD=1 RULE=1'
-          - 'N=5 STAGE=651 COARSE=1 DEAD=1 RULE=1'
-          - 'N=5 STAGE=651 LAP=1 BAD=1 OUT=1 COARSE=1 DEAD=1 RULE=1'
-          - 'N=5 STAGE=651 F=1 BAD=2 OUT=2 COARSE=1 DEAD=1 RULE=1'
-          - 'N=2 STAGE=649 LAP=1 F=1 A=0 BAD=1 REWRITE=1 RULE=1'
-          - 'N=2 STAGE=649 LAP=2 F=1 A=0 BAD=2 REWRITE=1 RULE=1'
+          - 'N=3 LAP=1 F=1 A=1 BAD=1 OUT=1 DEAD=1'
+          - 'N=3 LAP=2 F=2 A=1 BAD=2 OUT=2 DEAD=1'
+          - 'N=3 LAP=4 F=1 A=1 BAD=4 OUT=4 DEAD=1 REWRITE=1'
+          - 'N=5 DEAD=2 OUT=31'
+          - 'N=5 F=1 BAD=2 OUT=2 DEAD=1'
+          - 'N=3 A=1 OUT=1 DEAD=1 DO=1 F=1 BAD=1'
+          - 'N=3 A=1 OUT=2 DEAD=1 DO=1 F=1 BAD=2'
+          - 'N=3 A=1 OUT=4 DEAD=1 DO=1 F=1 BAD=4'
+          - 'N=5 A=2 OUT=10 DEAD=2 DO=1 START=1 NOC=1 MAX=60000000'
     steps:
       - uses: actions/checkout@v4
       - run: |
-          export LEVEL=2 OPENSYNC=1 SAMEHALF=2 DROP=1 FAST=1 MAX=2000000000 SHOW=1
+          export RULE=2 STAGE=651 COARSE=1 LEVEL=2 OPENSYNC=1 SAMEHALF=2 DROP=1 FAST=1 MAX=400000000 SHOW=1
           export ${{ matrix.env }}
           g++ -O2 -std=c++20 -DN=$N -o x ex/explore.cc
-          timeout 19800 /usr/bin/time -v ./x > out.txt 2> err.txt; echo "rc=$?"
+          timeout 6600 /usr/bin/time -v ./x > out.txt 2> err.txt; echo "rc=$?"
           tail -n 30 out.txt; tail -n 3 err.txt; grep -E 'Maximum resident|Elapsed' err.txt
+  matrix:
+    name: matrix / ${{ matrix.module }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [quorum, quorum_cut, quorum_stale, roster, roster_cut, roster_two]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/t.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          rm -f specs/roster_x*.cfg specs/roster_cut_x*.cfg specs/quorum_ex5.cfg specs/quorum_ex5_dead*.cfg
+          python3 tools/tlc-matrix.py run /tmp/t.jar ${{ matrix.module }} 900
   tlc:
     name: tlc / ${{ matrix.cfg }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 4
       matrix:
-        cfg: [quorum_ex3_apart_buggy, quorum_ex3_nolevel, quorum_ex5, quorum_ex5_cut, quorum_ex3_two, quorum_ex3_power, quorum_ex3_more, quorum_ex3_retry, quorum_ex3]
+        cfg: [quorum_ex5_dead, quorum_ex5_dead_struck_buggy, quorum_ex5, quorum_ex5_cut, quorum_ex3_nolevel, roster_x2, roster_x3, roster_x4, roster_cut_x1, roster_x3_off, roster_x4_off]
     steps:
       - uses: actions/checkout@v4
       - run: |
           set +e
           curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/t.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar || exit 9
           cd specs; c=${{ matrix.cfg }}; m=quorum
-          case $c in quorum_stale*) m=quorum_stale;; quorum_cut*|quorum_ex5_cut*) m=quorum_cut;; esac
+          case $c in roster_cut*) m=roster_cut;; roster*) m=roster;; quorum_stale*) m=quorum_stale;; quorum_cut*|quorum_ex5_cut*|quorum_ex5_dead*) m=quorum_cut;; esac
           a=$(date +%s)
           timeout 19800 java -XX:+UseParallelGC -Xmx12g -cp /tmp/t.jar tlc2.TLC -difftrace -workers 4 -config $c.cfg $m.tla > /tmp/o 2>&1; r=$?
           echo "TLC $c rc=$r $(( $(date +%s) - a )) s; $(grep -E 'is violated|No error has|rror:' /tmp/o | head -1); $(grep 'distinct states found' /tmp/o | tail -1)"
           [ $r = 0 ] || grep -A2000 'is violated' /tmp/o | grep -vE '^$' | cut -c1-300 | head -900
-          case $c in *_buggy|*_reach) [ $r = 12 ];; *) [ $r = 0 ];; esac
+          case $c in *_buggy|*_off) [ $r = 12 ];; *) [ $r = 0 ];; esac
