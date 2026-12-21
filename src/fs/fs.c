@@ -689,6 +689,7 @@ static void fs_store_growth_add(stm_sync_store_growth *to,
     to->engine_nodes = fs_sat_add(to->engine_nodes, g->engine_nodes);
     to->datasets     = fs_sat_add(to->datasets, g->datasets);
     to->snapshots    = fs_sat_add(to->snapshots, g->snapshots);
+    to->keys         = fs_sat_add(to->keys, g->keys);
 }
 
 static void fs_claim_begin(stm_fs *fs)
@@ -3197,16 +3198,19 @@ static void fs_admit_check_stores(stm_fs *fs)
     if (now.dataset_bytes > bound.dataset_bytes ||
         now.snapshot_bytes > bound.snapshot_bytes ||
         now.cas_bytes > bound.cas_bytes ||
+        now.keyschema_bytes > bound.keyschema_bytes ||
         now.alloc_bytes > bound.alloc_bytes) {
         fprintf(stderr, "fs admission broken: stores grew past their claims: "
                 "dataset %llu > %llu, snapshot %llu > %llu, cas %llu > %llu, "
-                "alloc %llu > %llu\n",
+                "keyschema %llu > %llu, alloc %llu > %llu\n",
                 (unsigned long long)now.dataset_bytes,
                 (unsigned long long)bound.dataset_bytes,
                 (unsigned long long)now.snapshot_bytes,
                 (unsigned long long)bound.snapshot_bytes,
                 (unsigned long long)now.cas_bytes,
                 (unsigned long long)bound.cas_bytes,
+                (unsigned long long)now.keyschema_bytes,
+                (unsigned long long)bound.keyschema_bytes,
                 (unsigned long long)now.alloc_bytes,
                 (unsigned long long)bound.alloc_bytes);
         abort();
@@ -3498,13 +3502,13 @@ static stm_status fs_admit_in_span(stm_fs *fs)
 }
 
 /* Admit entries added to (or lengthened in) the dataset and snapshot
- * stores, each at most one store entry. Caller holds fs->global EX and
- * no span. */
+ * stores and the key schema, each at most one store entry. Caller holds
+ * fs->global EX and no span. */
 static stm_status fs_admit_store_ex(stm_fs *fs, uint64_t datasets,
-                                    uint64_t snapshots)
+                                    uint64_t snapshots, uint64_t keys)
 {
     stm_sync_store_growth sg = { .datasets = datasets,
-                                 .snapshots = snapshots };
+                                 .snapshots = snapshots, .keys = keys };
     fs_claim_store(fs, &sg);
     return fs_admit(fs);
 }
@@ -13576,7 +13580,7 @@ stm_status stm_fs_create_dataset(stm_fs *fs, uint64_t parent_id,
     stm_status s = stm_sync_dataset_key_user_sealed(fs->sync, parent_id,
                                                     &parent_sealed);
     if (s == STM_OK && parent_sealed) s = STM_ENOTSUPPORTED;
-    if (s == STM_OK) s = fs_admit_store_ex(fs, 1u, 0u);
+    if (s == STM_OK) s = fs_admit_store_ex(fs, 1u, 0u, 1u);
     if (s != STM_OK) {
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
@@ -13690,7 +13694,7 @@ stm_status stm_fs_create_dataset_corvus(stm_fs *fs, uint64_t parent_id,
     }
 
     uint64_t new_id = 0;
-    stm_status s = fs_admit_store_ex(fs, 1u, 0u);
+    stm_status s = fs_admit_store_ex(fs, 1u, 0u, 1u);
     if (s == STM_OK)
         s = stm_dataset_create_child(didx, parent_id, name, &new_id);
     if (s != STM_OK) {
@@ -13917,7 +13921,7 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
             s = stm_xattr_verify_engine_at(xidx, origin.dataset_id,
                     origin.tree_root_paddr, origin.root_gen, origin.root_csum);
     }
-    if (s == STM_OK) s = fs_admit_store_ex(fs, 1u, 1u);
+    if (s == STM_OK) s = fs_admit_store_ex(fs, 1u, 1u, 1u);
     if (s != STM_OK) {
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
@@ -14056,7 +14060,7 @@ stm_status stm_fs_set_dataset_property(stm_fs *fs, uint64_t dataset_id,
         return STM_ECORRUPT;
     }
 
-    stm_status s = fs_admit_store_ex(fs, 1u, 0u);
+    stm_status s = fs_admit_store_ex(fs, 1u, 0u, 0u);
     if (s == STM_OK)
         s = stm_dataset_set_property(didx, dataset_id, prop, value);
     stm_rwlock_unlock(&fs->global);
@@ -14373,7 +14377,7 @@ stm_status stm_fs_create_snapshot(stm_fs *fs, uint64_t dataset_id,
      * the triple opaquely; stm_btree_engine_open validates it at
      * the consuming chunks (9.7-impl-4 rollback / 9.7-impl-5
      * readable .snaps). */
-    stm_status s = fs_admit_store_ex(fs, 0u, 1u);
+    stm_status s = fs_admit_store_ex(fs, 0u, 1u, 0u);
     if (s == STM_OK)
         s = stm_snapshot_create(sidx, dataset_id, nbuf,
                                 de.di_tree_root,

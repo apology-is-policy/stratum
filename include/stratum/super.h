@@ -1006,6 +1006,15 @@ void stm_ub_scrub_state_unpack(const uint8_t in[64],
 #define STM_UB_KEY_SCHEMA_MAGIC    UINT32_C(0x48435354)
 #define STM_UB_KEY_SCHEMA_VERSION  1u
 
+/* Version 2: the root is an internal node over the schema's leaves
+ * (stm_btree_store's plaintext form). Written only while it is, and
+ * version 1 while the whole schema is one leaf, so a pool that never
+ * outgrows a leaf stays readable by a build that knows version 1 alone;
+ * one that has is refused there with STM_EBADVERSION. The version follows
+ * the tree's shape both ways, and a mount refuses a header that disagrees
+ * with it (STM_ECORRUPT). */
+#define STM_UB_KEY_SCHEMA_VERSION_TREE  2u
+
 /* Logical layout inside ub_key_schema[512]:
  *
  *   [0..4)      magic 'TSCH'              (le32)
@@ -1015,7 +1024,7 @@ void stm_ub_scrub_state_unpack(const uint8_t in[64],
  *   [80..512)   reserved (zero-filled)    (432 bytes)
  *
  * Schema nodes themselves are plaintext Merkle-covered (ARCH §7.7.3);
- * the sensitive bytes — wrapped dataset keys inside the leaf — are
+ * the sensitive bytes — wrapped dataset keys inside the leaves — are
  * already encrypted under the pool's wrap key via stm_hybrid. */
 typedef struct {
     uint32_t  ks_magic;
@@ -1030,8 +1039,8 @@ typedef struct {
 void stm_ub_key_schema_pack(const stm_ub_key_schema_hdr *hdr,
                               uint8_t out[512]);
 
-/* Unpack. Returns STM_OK on valid magic + version, STM_EBADVERSION
- * otherwise. A freshly-zeroed slot (magic == 0) is NOT valid —
+/* Unpack. Returns STM_OK on valid magic + version (either of the two
+ * above), STM_EBADVERSION otherwise. A freshly-zeroed slot (magic == 0) is NOT valid —
  * callers should only attempt unpack on a pool that was formatted
  * as v4+. */
 STM_MUST_USE

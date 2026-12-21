@@ -136,7 +136,9 @@ typedef struct sync_dek_slot {
  *     is safe WITHOUT a pin — publishing requires s->lock, so the loaded
  *     map is the published one and cannot have been retired.
  * `cap` may exceed `count` when the map came from a pre-staged buffer
- * (sync_dek_grow); unused slots are zero. The destructor zeroes by cap. */
+ * (sync_dek_grow); unused slots are zero. The destructor zeroes by cap.
+ * Slots are sorted by (dataset_id, key_id), so a lookup, one per read and
+ * per write, costs a search and not a walk of the pool's datasets. */
 typedef struct sync_dek_map {
     size_t        count;
     size_t        cap;
@@ -437,6 +439,7 @@ struct stm_sync {
      * commit. */
     uint64_t          keyschema_root_paddr;
     uint8_t           keyschema_root_csum[32];
+    uint32_t          keyschema_version;    /* STM_UB_KEY_SCHEMA_VERSION* */
 
     /* P4-4c: per-(dataset_id, key_id) DEK map. The pool slot (if
      * present) duplicates `metadata_key` above — updating one implies
@@ -452,6 +455,8 @@ struct stm_sync {
      * next insert, freed at close. */
     sync_dek_map *_Atomic dek_map;
     sync_dek_map     *dek_staged;
+    /* No thread but the open's has this handle (sync_dek_insert). */
+    bool              dek_private;
     /* Counts the evicts that took a key out of the map; each such slot
      * records the count it set. Written under s->lock before the map that
      * shows the evict is published; read lock-free. */
@@ -854,6 +859,37 @@ static size_t sync_dek_count(stm_sync *s)
     return m ? m->count : 0;
 }
 
+/* The first slot at or past (dataset_id, key_id): a map's slots are in that
+ * order. */
+static size_t dek_map_lower(const sync_dek_map *m,
+                              uint64_t dataset_id, uint64_t key_id)
+{
+    size_t lo = 0, hi = m->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        const sync_dek_slot *sl = &m->slots[mid];
+        if (sl->dataset_id < dataset_id ||
+            (sl->dataset_id == dataset_id && sl->key_id < key_id))
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+/* The slot of (dataset_id, key_id), keyed or locked; NULL if none (or no
+ * map). The caller keeps `m` alive: s->lock or an EBR pin. */
+static sync_dek_slot *dek_map_slot(sync_dek_map *m,
+                                     uint64_t dataset_id, uint64_t key_id)
+{
+    if (!m) return NULL;
+    size_t i = dek_map_lower(m, dataset_id, key_id);
+    if (i == m->count || m->slots[i].dataset_id != dataset_id ||
+        m->slots[i].key_id != key_id)
+        return NULL;
+    return &m->slots[i];
+}
+
 /* Borrowed-pointer lookup. Caller holds s->lock (the admin / mutator /
  * scrub / open paths); the returned pointer is valid for the lock
  * window only — the map is immutable, so no field can change under the
@@ -862,27 +898,15 @@ static size_t sync_dek_count(stm_sync *s)
 static sync_dek_slot *sync_dek_find(stm_sync *s,
                                       uint64_t dataset_id, uint64_t key_id)
 {
-    sync_dek_map *m = dek_map_load(s);
-    if (!m) return NULL;
-    for (size_t i = 0; i < m->count; i++) {
-        if (!m->slots[i].locked &&
-             m->slots[i].dataset_id == dataset_id &&
-             m->slots[i].key_id     == key_id) return &m->slots[i];
-    }
-    return NULL;
+    sync_dek_slot *slot = dek_map_slot(dek_map_load(s), dataset_id, key_id);
+    return slot && !slot->locked ? slot : NULL;
 }
 
 /* As sync_dek_find, but a locked slot answers too. Caller holds s->lock. */
 static sync_dek_slot *sync_dek_find_any(stm_sync *s,
                                           uint64_t dataset_id, uint64_t key_id)
 {
-    sync_dek_map *m = dek_map_load(s);
-    if (!m) return NULL;
-    for (size_t i = 0; i < m->count; i++) {
-        if (m->slots[i].dataset_id == dataset_id &&
-             m->slots[i].key_id     == key_id) return &m->slots[i];
-    }
-    return NULL;
+    return dek_map_slot(dek_map_load(s), dataset_id, key_id);
 }
 
 /* Does `m` hold a locked slot for dataset_id? The caller keeps `m`
@@ -890,10 +914,9 @@ static sync_dek_slot *sync_dek_find_any(stm_sync *s,
 static bool sync_dek_map_locked(const sync_dek_map *m, uint64_t dataset_id)
 {
     if (!m || m->n_locked == 0) return false;
-    for (size_t i = 0; i < m->count; i++) {
-        if (m->slots[i].locked && m->slots[i].dataset_id == dataset_id)
-            return true;
-    }
+    for (size_t i = dek_map_lower(m, dataset_id, 0);
+         i < m->count && m->slots[i].dataset_id == dataset_id; i++)
+        if (m->slots[i].locked) return true;
     return false;
 }
 
@@ -902,11 +925,9 @@ static bool sync_dek_map_locked(const sync_dek_map *m, uint64_t dataset_id)
 static int sync_dek_map_sealed(const sync_dek_map *m, uint64_t dataset_id)
 {
     if (!m) return -1;
-    for (size_t i = 0; i < m->count; i++) {
-        if (m->slots[i].dataset_id == dataset_id)
-            return m->slots[i].corvus ? 1 : 0;
-    }
-    return -1;
+    size_t i = dek_map_lower(m, dataset_id, 0);
+    if (i == m->count || m->slots[i].dataset_id != dataset_id) return -1;
+    return m->slots[i].corvus ? 1 : 0;
 }
 
 /* Is dataset_id locked, or has an evict taken one of its keys after the
@@ -915,11 +936,9 @@ static bool sync_dek_map_evicted_since(const sync_dek_map *m,
                                        uint64_t dataset_id, uint64_t seq)
 {
     if (!m) return false;
-    for (size_t i = 0; i < m->count; i++) {
-        const sync_dek_slot *sl = &m->slots[i];
-        if (sl->dataset_id == dataset_id && (sl->locked || sl->evicted_at > seq))
-            return true;
-    }
+    for (size_t i = dek_map_lower(m, dataset_id, 0);
+         i < m->count && m->slots[i].dataset_id == dataset_id; i++)
+        if (m->slots[i].locked || m->slots[i].evicted_at > seq) return true;
     return false;
 }
 
@@ -934,17 +953,11 @@ static bool sync_dek_lookup_copy_pinned(stm_sync *s,
                                           uint64_t key_id,
                                           uint8_t out_dek[32])
 {
-    sync_dek_map *m = dek_map_load(s);
-    if (!m) return false;
-    for (size_t i = 0; i < m->count; i++) {
-        if (!m->slots[i].locked &&
-             m->slots[i].dataset_id == dataset_id &&
-             m->slots[i].key_id     == key_id) {
-            memcpy(out_dek, m->slots[i].dek, 32);
-            return true;
-        }
-    }
-    return false;
+    const sync_dek_slot *slot = dek_map_slot(dek_map_load(s),
+                                             dataset_id, key_id);
+    if (!slot || slot->locked) return false;
+    memcpy(out_dek, slot->dek, 32);
+    return true;
 }
 
 /* Existence probe for the populate-vs-evict gate (RC-3): is
@@ -961,16 +974,10 @@ static bool sync_dek_lookup_copy_pinned(stm_sync *s,
 static bool sync_dek_slot_alive(stm_sync *s, stm_ebr_thread *ebr,
                                   uint64_t dataset_id, uint64_t key_id)
 {
-    bool alive = false;
     if (ebr) stm_ebr_enter(ebr);
-    sync_dek_map *m = dek_map_load(s);
-    if (m) {
-        for (size_t i = 0; i < m->count; i++) {
-            if (!m->slots[i].locked &&
-                 m->slots[i].dataset_id == dataset_id &&
-                 m->slots[i].key_id     == key_id) { alive = true; break; }
-        }
-    }
+    const sync_dek_slot *slot = dek_map_slot(dek_map_load(s),
+                                             dataset_id, key_id);
+    bool alive = slot && !slot->locked;
     if (ebr) stm_ebr_exit(ebr);
     return alive;
 }
@@ -979,37 +986,47 @@ static bool sync_dek_slot_alive(stm_sync *s, stm_ebr_thread *ebr,
  * allocate one) with old slots + the new slot, publish, retire the old
  * map. A NULL dek inserts a locked slot. Caller holds s->lock.
  * Infallible after a successful sync_dek_grow(s, count+1) -- the fill
- * is pure memcpy. */
+ * is pure memcpy. While the handle is still the open's alone
+ * (dek_private) no reader has the map, and one with room takes the slot
+ * in place: a mount of n keys would otherwise copy n maps. */
 static stm_status sync_dek_insert(stm_sync *s,
                                     uint64_t dataset_id, uint64_t key_id,
                                     const uint8_t *dek, bool corvus)
 {
-    if (sync_dek_find_any(s, dataset_id, key_id) != NULL) return STM_EEXIST;
     sync_dek_map *cur = dek_map_load(s);
+    if (dek_map_slot(cur, dataset_id, key_id) != NULL) return STM_EEXIST;
     size_t old_count = cur ? cur->count : 0;
-    stm_status rc = sync_dek_grow(s, old_count + 1);
-    if (rc != STM_OK) return rc;
+    size_t at = cur ? dek_map_lower(cur, dataset_id, key_id) : 0;
 
-    sync_dek_map *newm = s->dek_staged;
-    s->dek_staged = NULL;
-    if (old_count > 0)
-        memcpy(newm->slots, cur->slots, old_count * sizeof newm->slots[0]);
-    newm->n_locked = cur ? cur->n_locked : 0;
-    newm->slots[old_count].dataset_id = dataset_id;
-    newm->slots[old_count].key_id     = key_id;
-    newm->slots[old_count].corvus     = corvus;
-    newm->slots[old_count].evicted_at = 0;
+    sync_dek_map *newm = cur;
+    bool in_place = s->dek_private && cur && cur->cap > old_count;
+    if (!in_place) {
+        stm_status rc = sync_dek_grow(s, old_count + 1);
+        if (rc != STM_OK) return rc;
+        newm = s->dek_staged;
+        s->dek_staged = NULL;
+        if (at > 0)
+            memcpy(newm->slots, cur->slots, at * sizeof newm->slots[0]);
+        newm->n_locked = cur ? cur->n_locked : 0;
+    }
+    if (old_count > at)
+        memmove(&newm->slots[at + 1], &cur->slots[at],
+                  (old_count - at) * sizeof newm->slots[0]);
+    sync_dek_slot *slot = &newm->slots[at];
+    slot->dataset_id = dataset_id;
+    slot->key_id     = key_id;
+    slot->corvus     = corvus;
+    slot->evicted_at = 0;
+    slot->locked     = dek == NULL;
     if (dek) {
-        newm->slots[old_count].locked = false;
-        memcpy(newm->slots[old_count].dek, dek, 32);
+        memcpy(slot->dek, dek, 32);
     } else {
-        newm->slots[old_count].locked = true;
-        stm_ct_memzero(newm->slots[old_count].dek, 32);
+        stm_ct_memzero(slot->dek, 32);
         newm->n_locked++;
     }
     newm->count = old_count + 1;
 
-    dek_map_publish_locked(s, newm);
+    if (!in_place) dek_map_publish_locked(s, newm);
     return STM_OK;
 }
 
@@ -1054,13 +1071,9 @@ static stm_status sync_dek_remove(stm_sync *s,
                                     uint64_t dataset_id, uint64_t key_id)
 {
     sync_dek_map *cur = dek_map_load(s);
-    if (!cur) return STM_ENOENT;
-    size_t at = cur->count;
-    for (size_t i = 0; i < cur->count; i++) {
-        if (cur->slots[i].dataset_id == dataset_id &&
-             cur->slots[i].key_id     == key_id) { at = i; break; }
-    }
-    if (at == cur->count) return STM_ENOENT;
+    const sync_dek_slot *gone = dek_map_slot(cur, dataset_id, key_id);
+    if (!gone) return STM_ENOENT;
+    size_t at = (size_t)(gone - cur->slots);
 
     sync_dek_map *newm = dek_map_alloc(cur->cap);
     if (!newm) return STM_ENOMEM;
@@ -1503,6 +1516,7 @@ static void build_uberblock(stm_uberblock *out,
                               uint64_t alloc_root_gen,
                               uint64_t keyschema_root_paddr,
                               const uint8_t keyschema_root_csum[32],
+                              uint32_t keyschema_version,
                               uint64_t main_root_paddr,
                               const uint8_t main_root_csum[32],
                               uint64_t main_root_gen,
@@ -1645,7 +1659,7 @@ static void build_uberblock(stm_uberblock *out,
     stm_ub_key_schema_hdr ks_hdr;
     memset(&ks_hdr, 0, sizeof ks_hdr);
     ks_hdr.ks_magic   = STM_UB_KEY_SCHEMA_MAGIC;
-    ks_hdr.ks_version = STM_UB_KEY_SCHEMA_VERSION;
+    ks_hdr.ks_version = keyschema_version;
     ks_hdr.ks_flags   = 0;
     if (keyschema_root_paddr != 0) {
         ks_hdr.ks_root.bp_paddr = stm_store_le64(keyschema_root_paddr);
@@ -2228,6 +2242,7 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
         stm_status ks_s = stm_keyschema_create(d, boot, &ks);
         if (ks_s != STM_OK) { stm_sync_close(s); return ks_s; }
         s->keyschema = ks;
+        s->keyschema_version = STM_UB_KEY_SCHEMA_VERSION;
 
         uint8_t wrapped[STM_SYNC_WRAPPED_KEY_LEN];
         size_t  wrapped_len = 0;
@@ -3959,16 +3974,19 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     stm_status kos = stm_keyschema_open(meta_bdev, boot, &s2->keyschema);
     if (kos != STM_OK) { stm_sync_close(s2); return kos; }
     kos = stm_keyschema_load_at(s2->keyschema, ks_root_paddr,
-                                  ks_hdr.ks_root.bp_csum);
+                                  ks_hdr.ks_root.bp_csum, ks_hdr.ks_version);
     if (kos != STM_OK) { stm_sync_close(s2); return kos; }
     s2->keyschema_root_paddr = ks_root_paddr;
+    s2->keyschema_version    = ks_hdr.ks_version;
     memcpy(s2->keyschema_root_csum, ks_hdr.ks_root.bp_csum, 32);
 
     /* P4-4c: unwrap every CURRENT + RETIRED entry into the DEK map.
      * TLY-A3-keyslot: corvus-wrapped slots route over `corvus`. */
     sync_unwrap_ctx ux = { .s = s2, .wk = wk, .janus = janus,
                             .corvus = corvus };
+    s2->dek_private = true;
     stm_status all_rc = stm_keyschema_iter(s2->keyschema, sync_unwrap_cb, &ux);
+    s2->dek_private = false;
     if (all_rc != STM_OK) {
         stm_sync_close(s2);
         return all_rc;
@@ -4417,6 +4435,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
                          /*alloc_root_gen=*/    alloc_root_gen,
                          /*keyschema_root=*/    ks_root_paddr,
                          /*keyschema_csum=*/    ks_hdr.ks_root.bp_csum,
+                         /*keyschema_ver=*/     ks_hdr.ks_version,
                          /*main_root=*/         s2->main_root_paddr,
                          /*main_csum=*/         s2->main_root_csum,
                          /*main_gen=*/          s2->main_root_gen,
@@ -4731,6 +4750,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
                          /*alloc_root_gen=*/    s->alloc_root_gen,
                          /*keyschema_root=*/    s->keyschema_root_paddr,
                          /*keyschema_csum=*/    s->keyschema_root_csum,
+                         /*keyschema_ver=*/     s->keyschema_version,
                          /*main_root=*/         s->main_root_paddr,
                          /*main_csum=*/         s->main_root_csum,
                          /*main_gen=*/          s->main_root_gen,
@@ -4802,8 +4822,10 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
      * never reach durable state, colliding on the next commit). */
     uint64_t ks_root_paddr = 0;
     uint8_t  ks_root_csum[32] = { 0 };
+    uint32_t ks_version = 0;
     stm_status kcs = stm_keyschema_commit(s->keyschema, target_gen,
-                                            &ks_root_paddr, ks_root_csum);
+                                            &ks_root_paddr, ks_root_csum,
+                                            &ks_version);
     if (kcs != STM_OK) {
         { out_rc = kcs; goto out_cancel; }
     }
@@ -5089,7 +5111,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
                      /*target_device_id=*/ 0,   /* overwritten per-device */
                      /*new_gen=*/           target_gen,
                      roots_paddr, roots_csum, roots_gen,
-                     ks_root_paddr, ks_root_csum,
+                     ks_root_paddr, ks_root_csum, ks_version,
                      main_paddr, main_csum, main_gen, main_next_id,
                      snap_paddr, snap_csum, snap_gen, snap_next_id,
                      repair_log_paddr, repair_log_csum,
@@ -5266,6 +5288,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
     s->alloc_root_paddr      = roots_paddr;
     s->alloc_root_gen        = roots_gen;
     s->keyschema_root_paddr  = ks_root_paddr;
+    s->keyschema_version     = ks_version;
     s->main_root_paddr       = main_paddr;
     s->main_root_gen         = main_gen;
     s->snap_root_paddr       = snap_paddr;
@@ -14920,6 +14943,9 @@ stm_status stm_sync_meta_store_sizes(stm_sync *s, stm_sync_store_sizes *out)
     stm_pool_lock_shared(s->pool);
     pthread_mutex_lock(&s->lock);
     stm_alloc *a0 = s->allocs[0];
+    if (s->keyschema)
+        stm_keyschema_store_bytes(s->keyschema, &out->keyschema_bytes,
+                                  &out->keyschema_entry_max);
     pthread_mutex_unlock(&s->lock);
     uint64_t n = 0;
     if (a0) rc = stm_alloc_tree_entries(a0, &n);
@@ -14958,6 +14984,8 @@ void stm_sync_meta_store_grow(const stm_sync_store_sizes *z,
     *out = *z;
     out->dataset_bytes = sync_sat_add(z->dataset_bytes,
                          sync_sat_mul(g->datasets, z->dataset_entry_max));
+    out->keyschema_bytes = sync_sat_add(z->keyschema_bytes,
+                           sync_sat_mul(g->keys, z->keyschema_entry_max));
     /* A dropped record's replicas and cold hash, and a superseded engine
      * node, each append to a snapshot's dead list. */
     out->snapshot_bytes = sync_sat_add(z->snapshot_bytes,
@@ -14983,8 +15011,10 @@ uint64_t stm_sync_meta_store_units(const stm_sync_store_sizes *z,
     u = sync_sat_add(u, sync_store_units(w.snapshot_bytes,
                                          z->snapshot_entry_max));
     u = sync_sat_add(u, sync_store_units(w.cas_bytes, z->cas_entry_max));
+    u = sync_sat_add(u, sync_store_units(w.keyschema_bytes,
+                                         z->keyschema_entry_max));
     u = sync_sat_add(u, sync_store_units(w.alloc_bytes,
                                          SYNC_ALLOC_ENTRY_BYTES));
-    /* alloc_roots, keyschema and repair_log are one leaf each. */
-    return sync_sat_add(u, 3u);
+    /* alloc_roots and repair_log are one leaf each. */
+    return sync_sat_add(u, 2u);
 }

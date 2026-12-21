@@ -648,6 +648,7 @@ typedef struct {
     uint64_t dataset_bytes,  dataset_entry_max;
     uint64_t snapshot_bytes, snapshot_entry_max;
     uint64_t cas_bytes,      cas_entry_max;
+    uint64_t keyschema_bytes, keyschema_entry_max;
     uint64_t alloc_bytes;    /* device 0's allocator tree */
 } stm_sync_store_sizes;
 
@@ -663,10 +664,11 @@ typedef struct {
     uint64_t engine_nodes;  /* engine nodes the commit may supersede */
     uint64_t datasets;      /* datasets created */
     uint64_t snapshots;     /* snapshots created */
+    uint64_t keys;          /* dataset keys added (a dataset's first) */
 } stm_sync_store_growth;
 
 /* 128-KiB units the next commit's store rewrites may reserve on device 0
- * (alloc_roots, keyschema and repair_log one each), treating every store
+ * (alloc_roots and repair_log one each), treating every store
  * as dirty. `g` NULL: no growth. */
 uint64_t stm_sync_meta_store_units(const stm_sync_store_sizes *z,
                                    const stm_sync_store_growth *g);
