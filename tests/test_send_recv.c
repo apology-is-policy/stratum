@@ -106,20 +106,26 @@ static stm_status sr_snapshot_create(stm_snapshot_index *sidx, uint64_t ds,
                                txg, out);
 }
 
-/* The snapshot a send names, taken now through the pool's fs (a flush, a
- * commit, then the dataset's tree). Every sync a send test uses is a pool's. */
-static uint64_t sr_send_snap(stm_sync *s, uint64_t ds)
+/* A snapshot taken now through the pool's fs (a flush, a commit, then the
+ * dataset's tree). Every sync a send test uses is a pool's. */
+static uint64_t sr_snap(stm_sync *s, uint64_t ds, const char *name)
 {
-    static atomic_uint seq;
-    char name[32];
-    const int len = snprintf(name, sizeof name, "send-%u",
-                             atomic_fetch_add(&seq, 1u) + 1u);
     uint64_t id = 0;
     stm_fs *fs = sr_fs_of(s);
     STM_ASSERT(fs != NULL);
     if (fs)
-        STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, name, (size_t)len, &id));
+        STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, name, strlen(name), &id));
     return id;
+}
+
+/* The snapshot a send names. */
+static uint64_t sr_send_snap(stm_sync *s, uint64_t ds)
+{
+    static atomic_uint seq;
+    char name[32];
+    (void)snprintf(name, sizeof name, "send-%u",
+                   atomic_fetch_add(&seq, 1u) + 1u);
+    return sr_snap(s, ds, name);
 }
 
 /* Each receive's target, so each record it applies is admitted first: an
@@ -449,12 +455,7 @@ STM_TEST(incremental_send_filters_by_extent_txg) {
     STM_ASSERT_OK(sr_commit(s_src));
 
     /* Create snap_a — captures sync.current_gen as extent_txg. */
-    uint64_t snap_a = 0;
-    STM_ASSERT_OK(sr_snapshot_create(snap_src, /*ds*/1, "snap_a",
-                                          /*tree_root_paddr=*/0,
-                                          0, NULL,
-                                          stm_sync_current_gen(s_src),
-                                          &snap_a));
+    const uint64_t snap_a = sr_snap(s_src, 1, "snap_a");
 
     /* Commit AGAIN so post-snap_a writes happen at strictly higher
      * gen (the operational pattern documented in send_recv.h). */
@@ -467,12 +468,7 @@ STM_TEST(incremental_send_filters_by_extent_txg) {
     STM_ASSERT_OK(sr_commit(s_src));
 
     /* Create snap_b. */
-    uint64_t snap_b = 0;
-    STM_ASSERT_OK(sr_snapshot_create(snap_src, /*ds*/1, "snap_b",
-                                          /*tree_root_paddr=*/0,
-                                          0, NULL,
-                                          stm_sync_current_gen(s_src),
-                                          &snap_b));
+    const uint64_t snap_b = sr_snap(s_src, 1, "snap_b");
 
     STM_ASSERT_OK(sr_commit(s_src));
 
@@ -527,19 +523,13 @@ STM_TEST(incremental_send_rejects_swapped_from_to) {
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, data, sizeof data));
     STM_ASSERT_OK(sr_commit(s));
 
-    uint64_t snap_a = 0;
-    STM_ASSERT_OK(sr_snapshot_create(sidx, /*ds*/1, "a", 0,
-                                          0, NULL,
-                                          stm_sync_current_gen(s), &snap_a));
+    const uint64_t snap_a = sr_snap(s, 1, "a");
     STM_ASSERT_OK(sr_commit(s));
 
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 2, 0, data, sizeof data));
     STM_ASSERT_OK(sr_commit(s));
 
-    uint64_t snap_b = 0;
-    STM_ASSERT_OK(sr_snapshot_create(sidx, /*ds*/1, "b", 0,
-                                          0, NULL,
-                                          stm_sync_current_gen(s), &snap_b));
+    const uint64_t snap_b = sr_snap(s, 1, "b");
 
     /* from=snap_b (newer) → to=snap_a (older): inverted. */
     stm_send_handle *sh = NULL;
@@ -871,12 +861,7 @@ STM_TEST(incremental_send_includes_reflink_in_window) {
     STM_ASSERT_OK(sr_commit(s_src));
 
     /* Snap from_S right AFTER the write committed. */
-    uint64_t from_S = 0;
-    STM_ASSERT_OK(sr_snapshot_create(snap_src, /*ds*/1, "from",
-                                          /*tree_root_paddr=*/0,
-                                          0, NULL,
-                                          stm_sync_current_gen(s_src),
-                                          &from_S));
+    const uint64_t from_S = sr_snap(s_src, 1, "from");
     STM_ASSERT_OK(sr_commit(s_src));
 
     /* Reflink ino_a → ino_b AFTER from_S. The reflinked record has
@@ -887,12 +872,7 @@ STM_TEST(incremental_send_includes_reflink_in_window) {
     STM_ASSERT_OK(sr_commit(s_src));
 
     /* Snap to_S after the reflink + commit. */
-    uint64_t to_S = 0;
-    STM_ASSERT_OK(sr_snapshot_create(snap_src, /*ds*/1, "to",
-                                          /*tree_root_paddr=*/0,
-                                          0, NULL,
-                                          stm_sync_current_gen(s_src),
-                                          &to_S));
+    const uint64_t to_S = sr_snap(s_src, 1, "to");
     STM_ASSERT_OK(sr_commit(s_src));
 
     /* Incremental send (from_S → to_S). With the link_gen-aware
@@ -2003,10 +1983,7 @@ STM_TEST(p7val3_full_then_chained_incremental_roundtrip) {
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, d_1_a, sizeof d_1_a));
     STM_ASSERT_OK(sr_commit(s_src));
 
-    uint64_t snap_1 = 0;
-    STM_ASSERT_OK(sr_snapshot_create(snap_src, 1, "v3_snap_1", 0,
-                                          0, NULL,
-                                          stm_sync_current_gen(s_src), &snap_1));
+    (void)sr_snap(s_src, 1, "v3_snap_1");
     STM_ASSERT_OK(sr_commit(s_src));
 
     /* Step 2: between snap_1 and snap_2 — ino 1 grows, ino 2 created. */
@@ -2014,10 +1991,7 @@ STM_TEST(p7val3_full_then_chained_incremental_roundtrip) {
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 2, 0,    d_2_a, sizeof d_2_a));
     STM_ASSERT_OK(sr_commit(s_src));
 
-    uint64_t snap_2 = 0;
-    STM_ASSERT_OK(sr_snapshot_create(snap_src, 1, "v3_snap_2", 0,
-                                          0, NULL,
-                                          stm_sync_current_gen(s_src), &snap_2));
+    (void)sr_snap(s_src, 1, "v3_snap_2");
     STM_ASSERT_OK(sr_commit(s_src));
 
     /* Step 3: between snap_2 and snap_3 — overwrite ino 1 prefix; new ino 3. */
@@ -2025,10 +1999,7 @@ STM_TEST(p7val3_full_then_chained_incremental_roundtrip) {
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 3, 0,    d_3_a, sizeof d_3_a));
     STM_ASSERT_OK(sr_commit(s_src));
 
-    uint64_t snap_3 = 0;
-    STM_ASSERT_OK(sr_snapshot_create(snap_src, 1, "v3_snap_3", 0,
-                                          0, NULL,
-                                          stm_sync_current_gen(s_src), &snap_3));
+    const uint64_t snap_3 = sr_snap(s_src, 1, "v3_snap_3");
     STM_ASSERT_OK(sr_commit(s_src));
 
     /* ----- Phase A: FULL SEND from source into a fresh receiver. ----- */
@@ -2066,10 +2037,7 @@ STM_TEST(p7val3_full_then_chained_incremental_roundtrip) {
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 4, 0, d_4_a, sizeof d_4_a));   /* new ino 4 */
     STM_ASSERT_OK(sr_commit(s_src));
 
-    uint64_t snap_4 = 0;
-    STM_ASSERT_OK(sr_snapshot_create(snap_src, 1, "v3_snap_4", 0,
-                                          0, NULL,
-                                          stm_sync_current_gen(s_src), &snap_4));
+    const uint64_t snap_4 = sr_snap(s_src, 1, "v3_snap_4");
     STM_ASSERT_OK(sr_commit(s_src));
 
     /* INCREMENTAL send (snap_3 → snap_4) — ships ONLY the post-snap_3 deltas. */
@@ -2103,12 +2071,7 @@ STM_TEST(p7val3_full_then_chained_incremental_roundtrip) {
     /* ----- Phase C: snapshot the receiver after each apply, demonstrating
      * the source's snapshot chain can be REPLICATED on the receiver via
      * caller-driven snap_create at recv-finish time. ----- */
-    stm_snapshot_index *snap_tgt = stm_sync_snapshot_index(s_tgt);
-    uint64_t snap_tgt_4 = 0;
-    STM_ASSERT_OK(sr_snapshot_create(snap_tgt, 1, "v3_snap_4_replica", 0,
-                                          0, NULL,
-                                          stm_sync_current_gen(s_tgt),
-                                          &snap_tgt_4));
+    const uint64_t snap_tgt_4 = sr_snap(s_tgt, 1, "v3_snap_4_replica");
     STM_ASSERT_OK(sr_commit(s_tgt));
     STM_ASSERT_TRUE(snap_tgt_4 != 0);
 
@@ -2117,10 +2080,7 @@ STM_TEST(p7val3_full_then_chained_incremental_roundtrip) {
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 3, 0, d_3_b, sizeof d_3_b));
     STM_ASSERT_OK(sr_commit(s_src));
 
-    uint64_t snap_5 = 0;
-    STM_ASSERT_OK(sr_snapshot_create(snap_src, 1, "v3_snap_5", 0,
-                                          0, NULL,
-                                          stm_sync_current_gen(s_src), &snap_5));
+    const uint64_t snap_5 = sr_snap(s_src, 1, "v3_snap_5");
     STM_ASSERT_OK(sr_commit(s_src));
     {
         stm_send_handle *sh = NULL;
