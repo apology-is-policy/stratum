@@ -408,9 +408,11 @@ ContentAuthoritativeGen ==
 (* past its newest fails its reads is an unknown vote.)                     *)
 (***************************************************************************)
 
-\* The sets W a mount may meet: none, or (TopsHidden <- TopsHiddenAny) any.
+\* The sets W a mount may meet: none, or (TopsHidden <- TopsHiddenAny) any, or
+\* (TopsHiddenOne) at most one device's.
 TopsHidden == {{}}
 TopsHiddenAny == SUBSET { d \in OnlineDevices : DevGen(d) > 0 }
+TopsHiddenOne == {{}} \cup { {d} : d \in { e \in OnlineDevices : DevGen(e) > 0 } }
 
 Shown(d, W) ==
     IF d \notin W THEN DevGen(d)

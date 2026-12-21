@@ -45,9 +45,11 @@
 (*    confirmed (sync.c, res_on_medium): the other two copies went with a  *)
 (*    final that failed, and are the ones in doubt.                        *)
 (*  - FinalInRounds: a commit's final is written as an open's claim is.    *)
-(*    The code does on three devices or more. In one round, on a pool that  *)
-(*    can do without a device, a cut tears the slot of the one written, and *)
-(*    the pool may lose another that has the final before the next open.    *)
+(*    The code does on two devices or more. In one round a cut tears the    *)
+(*    slot of the one written. A pool that can do without a device may lose *)
+(*    another that has the final before the next open; and on a pool of two *)
+(*    the other's slot of that gen may be torn since a lap ago (MaxLap), so *)
+(*    that the two might have acknowledged it (ubcopies_two_whole_buggy).   *)
 (*  - OpenOrder: the order in which an open's level, and then its claim,   *)
 (*    go through the devices, by what each one's slot of the gen reads as  *)
 (*    before the first is written (stm_sb_ub_slot_class): "classes", those *)
@@ -146,8 +148,8 @@ SlotRead(d, g) ==
 
 Refuse(why) == [ok |-> FALSE, why |-> why]
 
-\* `lean`: an open that writes nothing may take a gen the absent devices could
-\* have confirmed.
+\* It looks from one above the newest gen a device shows (quorum.tla LookTo). `lean`: an
+\* open that writes nothing may take a gen that only the absent devices make possible.
 Pick(absent, lean) ==
     LET Read   == Dev \ absent
         unk    == Cardinality(absent)
@@ -163,13 +165,17 @@ Pick(absent, lean) ==
         Unseen(g) == Hid(g) >= Quorum
         Unsure(g) == /\ N # Quorum /\ Hid(g) > N - Quorum
                      /\ \E x \in Possible(g) : Votes(g, x) + unk < Quorum
-        Above  == {g \in vqg + 1 .. Reach(Quorum - unk) :
-                     g >= top - 1 /\ (Possible(g) # {} \/ Unseen(g))}
-        auth   == IF unk > 0 /\ Above # {} THEN Max(Above) ELSE vqg
+        Above  == {g \in vqg + 1 .. top + 1 :
+                     /\ g <= MaxGen /\ g >= top - 1
+                     /\ Possible(g) # {} \/ Unseen(g)}
+        auth   == IF Above # {} THEN Max(Above) ELSE vqg
+        Leans  == /\ auth > vqg
+                  /\ \A x \in Possible(auth) :
+                        Votes(auth, x) + Votes(auth, Torn) < Quorum
         Stops  == {g \in 0 .. auth : Possible(g) # {} \/ Unseen(g)}
         tg     == Max(Stops)
     IN  IF vqg < 0 THEN Refuse("no quorum")
-        ELSE IF auth > vqg /\ ~lean
+        ELSE IF Leans /\ ~lean
              THEN Refuse("read-only: leans on an absent device")
         ELSE IF top > auth + 1 THEN Refuse("a device is past the quorum")
         ELSE IF Stops = {} THEN Refuse("nothing was acknowledged")

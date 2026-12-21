@@ -313,7 +313,16 @@ High(X, H) ==
 \* quorum.tla LookTo: the highest gen a pick looks at. LookToVotes is the pick
 \* before (ez).
 NewestRead(X, H) == MaxOf({ DevGen(d) : d \in Rd(X, H) } \cup {0})
+\* A roster of one looks above its newest only where a device read beside it shows a
+\* newer gen (sync.c sync_far): its own final a power loss tears whole, and no other
+\* device says whether that was acknowledged. LookToOwn: never (roster_one.tla).
 LookTo(X, H) ==
+    LET n == NewestRead(X, H)
+    IN  IF /\ n < MaxGen
+           /\ \/ Cardinality(X) > 1
+              \/ \E d \in H \ X : RingReads(d) /\ DevGen(d) > n
+        THEN n + 1 ELSE n
+LookToOwn(X, H) ==
     IF Cardinality(X) > 1 /\ NewestRead(X, H) < MaxGen
     THEN NewestRead(X, H) + 1 ELSE NewestRead(X, H)
 LookToVotes(X, H) == High(X, H)
@@ -467,7 +476,15 @@ MayAckAt(Y, SH, g, c) ==
           /\ ~CutPast(SH, g, c2)
 MayAckFrom(Y, SH, amax, c) ==
     \E g \in amax..MaxGen : MayAckAt(Y, SH, g, IF g = amax THEN c ELSE 0)
-NamedNear(SH, Y, amax) == \E g \in NamedAt(SH, Y) : g + 1 >= amax
+\* A handle's newest uberblock carries Y at amax - 1 or above, or may: the newest it
+\* shows does, and a slot of a gen from there to amax + 2 does not read. NamedShown: by
+\* what it shows alone (roster_two_names_buggy).
+NamedShown(SH, Y, amax) == \E g \in NamedAt(SH, Y) : g + 1 >= amax
+NamedNear(SH, Y, amax) ==
+    \/ \E g \in NamedAt(SH, Y) : g + 1 >= amax
+    \/ \E d \in SH : /\ HasUb(d) /\ croster[Newest(d)] = Y
+                     /\ \E g \in (DevGen(d) + 1)..MaxGen :
+                           Hid(d, g) /\ g + 1 >= amax /\ g <= amax + 2
 Poisons(SH, Y, amax, c) ==
     CASE Poison = "all"      -> High(Y, SH) >= amax
       [] Poison = "named"    -> High(Y, SH) >= amax /\ NamedNear(SH, Y, amax)
@@ -873,7 +890,8 @@ Tear(d) ==
                    swaps, bad_lost, bad_damaged>>
 
 \* Between sessions a slot other than its device's newest stops reading, or
-\* reads again (MaxHid at once).
+\* reads again (MaxHid at once): of a gen up to one above any device's newest, where
+\* a write that failed a lap of the ring ago may have left it torn.
 HideSet(d, g, v) ==
     /\ phase = "Down" /\ ring' = [ring EXCEPT ![d][g] = v]
     /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_next,
@@ -884,7 +902,7 @@ Hideable(d, g) == g # DevGen(d)
 HideAny(d, g) == TRUE
 Hide(d, g) ==
     /\ Cardinality(Hids) < MaxHid /\ ~Hid(d, g) /\ HasUb(d)
-    /\ Hideable(d, g) /\ g <= MaxOf({ DevGen(e) : e \in Dev })
+    /\ Hideable(d, g) /\ g <= MaxOf({ DevGen(e) : e \in Dev }) + 1
     /\ HideSet(d, g, MaxC + 1 + ring[d][g])
 Unhide(d, g) == MaxHid > 0 /\ Hid(d, g) /\ HideSet(d, g, ring[d][g] - MaxC - 1)
 \* Nothing hidden but what a crash tore.

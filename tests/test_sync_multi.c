@@ -4114,6 +4114,16 @@ static void fault_gen_copies(stm_bdev *d, uint64_t gen)
     }
 }
 
+/* The first n copies of gen's slot torn: a write there that failed. */
+static void tear_copies(stm_bdev *d, uint64_t gen, uint32_t n)
+{
+    uint8_t junk[STM_UB_SIZE];
+    memset(junk, 0xA7, sizeof junk);
+    for (uint32_t li = 0; li < n; li++)
+        STM_ASSERT_OK(stm_bdev_write(d, gen_copy_off(gen, li), junk, sizeof junk));
+    STM_ASSERT_OK(stm_bdev_fsync(d));
+}
+
 /* d's slot of gen neither reads nor settles, while its scan settles past
  * it: copy 0 blank, the others unreadable. With every copy unreadable the
  * slot could hold a newer gen and the whole device is an unknown vote. */
@@ -12263,6 +12273,159 @@ STM_TEST(sync_multi_two_devices_never_open_a_final_another_roster_freed) {
     }
 }
 
+/* What a scan of h answers: its status, and its slots and gen when it does. */
+static stm_status scan_says(const char *what, stm_bdev *const h[], size_t n,
+                            size_t *slots, uint64_t *auth)
+{
+    stm_pool_open_opts o;
+    memset(&o, 0, sizeof o);
+    *auth = 0;
+    const stm_status st = stm_sync_scan_roster(h, n, NULL, &o, auth);
+    *slots = st == STM_OK ? o.device_count : 0;
+    stm_test_info("%s: the scan %d, %zu slots, gen %llu", what, (int)st, *slots,
+                  (unsigned long long)*auth);
+    return st;
+}
+
+/* An add to a pool of one is cut with its final on the added device alone, and the
+ * pool of one goes on: its claim takes that gen, and frees the add's tree. With the
+ * claim's slot damaged the disks read as they would had the add been acknowledged,
+ * and neither roster may answer (review ex r4 P2-2; roster_one_own_buggy.cfg).
+ * The added device not handed in, nothing says that the pool of one was past the
+ * gen it shows. */
+STM_TEST(sync_multi_a_pool_of_one_never_opens_a_cut_adds_freed_tree) {
+    stm_bdev *b[6] = {0};
+    uint64_t dp = 0, auth = 0;
+    size_t slots = 0;
+    STM_ASSERT(roster_change("onecut", b, 2, true, 0x1u, &dp) != STM_OK);
+    STM_ASSERT(holds_gen(b[1], 3) && !holds_gen(b[0], 3));
+    stm_pool_open_opts o;
+    STM_ASSERT_OK(stm_sync_scan_roster(b, 2, NULL, &o, &auth));
+    STM_ASSERT_EQ((size_t)o.device_count, 1u);
+    STM_ASSERT_EQ(auth, 2u);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = NULL;
+    reopen_pool(&o, &p, &a);
+    STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));     /* 3 */
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    STM_ASSERT(holds_gen(b[0], 3));
+    STM_ASSERT(q4_root(b[0], 3) != q4_root(b[1], 3));
+    STM_ASSERT_OK(scan_says("the claim there", b, 2, &slots, &auth));
+    STM_ASSERT(slots == 1u && auth == 3u);
+    tear_copies(b[0], 3, STM_UB_COPIES);
+    STM_ASSERT_ERR(scan_says("its slot damaged", b, 2, &slots, &auth), STM_EIO);
+    STM_ASSERT_OK(scan_says("alone", b, 1, &slots, &auth));
+    STM_ASSERT(slots == 1u && auth == 2u);
+    v5_close(2, b);
+}
+
+/* A remove from three to two is cut with its final on device 0 alone; the three
+ * open, their claim of that gen acknowledged on devices 1 and 2, and the final's tree
+ * is freed. Device 2 goes, and device 1's slot of the claim is damaged, or that and
+ * the one before: past what three tolerate, and no open may mount that tree. By the
+ * newest it shows, two gens below, device 1 did not name the three, and the two
+ * answered (review ex r4 P2-3; roster_two_names_buggy.cfg). A slot of the device
+ * removed that does not read names a roster too, and refuses nothing by itself. */
+STM_TEST(sync_multi_damaged_slots_name_the_roster_they_may_hold) {
+    enum { CLAIM, BOTH, ACKED, LEGS };
+    for (int leg = 0; leg < LEGS; leg++) {
+        stm_bdev *b[6] = {0};
+        uint64_t dp = 0, auth = 0;
+        size_t slots = 0;
+        const stm_status rm = roster_change("unnamed", b, 3, false,
+                                            leg == ACKED ? 0x4u : 0x6u, &dp);
+        STM_ASSERT_EQ(rm == STM_OK, leg == ACKED);
+        if (leg == ACKED) {
+            tear_copies(b[2], 4, STM_UB_COPIES);
+            STM_ASSERT_OK(scan_says("removed, a slot of its device torn", b, 3, &slots,
+                                    &auth));
+            STM_ASSERT(auth == 3u);
+            v5_close(3, b);
+            continue;
+        }
+        gens_obs_ctx c = { 3, 3, b[0] };
+        stm_bdev_io_observer ob = { gens_obs, &c };
+        stm_bdev_set_io_observer_for_test(b[0], &ob);
+        stm_pool_open_opts o;
+        optsn(&o, b, 3);
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = NULL;
+        reopen_pool(&o, &p, &a);
+        STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s)); /* 3 */
+        stm_bdev_set_io_observer_for_test(b[0], NULL);
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        STM_ASSERT(holds_gen(b[0], 3) && holds_gen(b[1], 3) && holds_gen(b[2], 3));
+        STM_ASSERT(q4_root(b[0], 3) != q4_root(b[1], 3));
+        tear_copies(b[1], 3, STM_UB_COPIES);
+        if (leg == BOTH) tear_copies(b[1], 2, STM_UB_COPIES);
+        STM_ASSERT(scan_says(leg == BOTH ? "slots of 2 and 3 damaged"
+                                         : "slot of 3 damaged",
+                             b, 2, &slots, &auth) != STM_OK);
+        v5_close(3, b);
+    }
+}
+
+/* The devices beside a pool, read by its open. One another pool has taken since is
+ * left as it is: settled, it would forget a write its session lost, and that
+ * session's next barrier pass (OPEN-BUGS (ev)). More of them than one scan takes
+ * with the pool's slots (a session may have added some) refuse no open. */
+STM_TEST(sync_multi_an_open_leaves_another_pools_device_unsettled) {
+    stm_bdev *b[3] = {0};
+    v5_open("taken", 3, b);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL, *a2 = NULL;
+    stm_sync *s = v5_sync(2, b, &p, &a);                           /* 1 */
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    const uint64_t other[2] = { POOL_UUID[0] ^ 1u, POOL_UUID[1] };
+    uint64_t du[2] = { 7, DEV_UUID_HI };
+    uint8_t data[4096] = { 1 };
+    for (int leg = 0; leg < 2; leg++) {
+        stm_pool_open_opts o;
+        optsn(&o, b, 2);
+        o.beside_count = leg == 0 ? 1u : STM_POOL_DEVICES_MAX;
+        for (size_t i = 0; i < o.beside_count; i++) o.beside[i] = b[2];
+        if (leg == 0) {
+            STM_ASSERT_OK(stm_alloc_create(b[2], other, du, TEST_BOOTSTRAP_BYTES, &a2));
+            drop_alloc(&a2);
+            STM_ASSERT_OK(stm_bdev_write(b[2], TEST_DEVICE_BYTES / 2u, data,
+                                         sizeof data));
+            stm_bdev_inject_fail_after(b[2], 1);
+            STM_ASSERT(stm_bdev_fsync(b[2]) != STM_OK);
+        } else {
+            uint8_t *z = calloc(1, 1u << 20);
+            STM_ASSERT(z != NULL);
+            STM_ASSERT_OK(stm_bdev_write(b[2], 0, z, 1u << 20));
+            STM_ASSERT_OK(stm_bdev_write(b[2], TEST_DEVICE_BYTES - (1u << 20), z,
+                                         1u << 20));
+            free(z);
+            stm_dev_identity id;
+            STM_ASSERT_ERR(stm_sb_identity_read(b[2], &id), STM_ENOENT);
+        }
+        reopen_pool(&o, &p, &a);
+        STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        if (leg != 0) continue;
+        stm_bdev_barrier_defer_begin(b[2]);
+        STM_ASSERT_OK(stm_bdev_fsync(b[2]));
+        STM_ASSERT_ERR(stm_bdev_barrier_defer_end(b[2]), STM_EIO);
+        stm_bdev_settle(b[2]);
+        stm_bdev_barrier_defer_begin(b[2]);
+        STM_ASSERT_OK(stm_bdev_fsync(b[2]));
+        STM_ASSERT_OK(stm_bdev_barrier_defer_end(b[2]));
+    }
+    v5_close(3, b);
+}
+
 /* ========================================================================= */
 /* OPEN-BUGS (eq), specs/ubcopies.tla: a slot's copies in flight.              */
 /* ========================================================================= */
@@ -12343,16 +12506,6 @@ static void cut_each(cut_log *l, void (*at)(void *, bool ended), void *ctx)
         }
     }
     cut_back_to(l, 0);
-}
-
-/* The first n copies of gen's slot torn: a write there that failed. */
-static void tear_copies(stm_bdev *d, uint64_t gen, uint32_t n)
-{
-    uint8_t junk[STM_UB_SIZE];
-    memset(junk, 0xA7, sizeof junk);
-    for (uint32_t li = 0; li < n; li++)
-        STM_ASSERT_OK(stm_bdev_write(d, gen_copy_off(gen, li), junk, sizeof junk));
-    STM_ASSERT_OK(stm_bdev_fsync(d));
 }
 
 /* Two cuts: any of the first operation's states, and any of an open's of it.
@@ -12525,14 +12678,17 @@ static void cut_after_op(void *ctx, bool ended)
 }
 
 enum { CUT_PLAIN, CUT_PLAIN_2, CUT_PLAIN_4, CUT_DEAD, CUT_FINAL_FAILS,
-       CUT_FAULTED_1, CUT_LAP_1, CUT_LAP_2, CUT_LAP_FAULTED_1, CUT_ADD,
+       CUT_FAULTED_1, CUT_LAP_1, CUT_LAP_2, CUT_LAP_FAULTED_1, CUT_PAIR_LAP,
+       CUT_PAIR_BESIDE, CUT_ADD,
        CUT_ADD_FAILS, CUT_REMOVE_2, CUT_REMOVE_FAULTED_2, CUT_REMOVE_1_FINAL,
        CUT_REMOVE_1_RESERVATION, CUT_REMOVE_1_OF_5, CUT_LEGS };
 
 /* The first operation is a commit, on two devices, three or four; on three, one
  * whose final fails on device 0, or one with device 1 FAULTED; or one whose
  * reservation comes to a slot a write that failed a lap of the ring ago left
- * torn, on device 1, on device 2, on device 1 FAULTED since. Or an add of a third
+ * torn, on device 1, on device 2, on device 1 FAULTED since. Or, on two devices, one
+ * whose final comes to such a slot on device 1, or on a device beside the two, which
+ * an add that was cut left with its final. Or an add of a third
  * device, device 1's slot of the final's gen torn, and there device 1 failing the
  * open's claim, so that no open of the two mounts until it takes writes. Or a
  * remove: of device 2, or of it with such a slot and FAULTED; of device 1, the
@@ -12549,7 +12705,8 @@ enum { CUT_PLAIN, CUT_PLAIN_2, CUT_PLAIN_4, CUT_DEAD, CUT_FINAL_FAILS,
  * again. A pool that can do without a device answers without it too, the leg's
  * bad one or, where there is none, any but device 0, which has the pool's
  * metadata: with a final written whole, not where a cut tears that one and another
- * that has it is gone. Not asked of a remove that leaves two, of which none can
+ * that has it is gone, and not of two devices, all there, one with a slot torn
+ * before. Not asked of a remove that leaves two, of which none can
  * be spared, but for the device removed. */
 static void cut_twice(int leg)
 {
@@ -12566,6 +12723,8 @@ static void cut_twice(int leg)
         [CUT_LAP_1]            = { 3, 2, 0, false, 0 },
         [CUT_LAP_2]            = { 3, 4, 0, false, 0 },
         [CUT_LAP_FAULTED_1]    = { 3, 2, 0, false, 0 },
+        [CUT_PAIR_LAP]         = { 2, 0, 0, false, 0 },
+        [CUT_PAIR_BESIDE]      = { 3, 0, 0, false, 0 },
         [CUT_ADD]              = { 3, 0, 0, false, 0 },
         [CUT_ADD_FAILS]        = { 3, 0, 0, false, 0 },
         [CUT_REMOVE_2]         = { 3, 4, 0, false, 0 },
@@ -12579,11 +12738,24 @@ static void cut_twice(int leg)
     const size_t nd = legs[leg].devs;
     const bool adds = leg == CUT_ADD || leg == CUT_ADD_FAILS;
     stm_bdev *b[CUT_DEVS] = {0};
-    v5_open("cuts", nd, b);
+    uint64_t dp = 0;
     stm_pool *p = NULL;
     stm_alloc *a = NULL;
     stm_alloc *added = NULL;
-    stm_sync *s = v5_sync(nd - adds, b, &p, &a);               /* 1 */
+    stm_sync *s = NULL;
+    if (leg == CUT_PAIR_BESIDE) {
+        stm_pool_open_opts po;
+        uint64_t auth = 0;
+        STM_ASSERT(roster_change("cuts", b, nd, true, 0x3u, &dp) != STM_OK);
+        STM_ASSERT_OK(stm_sync_scan_roster(b, nd, NULL, &po, &auth));
+        STM_ASSERT(auth == 2u && po.device_count == 2u && po.beside_count == 1u);
+        reopen_pool(&po, &p, &a);
+        STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));   /* 3 */
+        tear_copies(b[2], 5, STM_UB_COPIES);
+    } else {
+        v5_open("cuts", nd, b);
+        s = v5_sync(nd - adds, b, &p, &a);                     /* 1 */
+    }
     memset(&c, 0, sizeof c);
     memset(&op, 0, sizeof op);
     c.b = b;
@@ -12591,7 +12763,7 @@ static void cut_twice(int leg)
     c.lose = legs[leg].lose;
     c.twice = legs[leg].twice;
     c.dead = legs[leg].dead;
-    c.acked = 1;
+    c.acked = leg == CUT_PAIR_BESIDE ? 3u : 1u;
     for (size_t i = 0; i < nd; i++) {
         stm_bdev_open_opts bo = stm_bdev_open_opts_default();
         bo.read_only = true;
@@ -12610,7 +12782,8 @@ static void cut_twice(int leg)
     c.open.fail_mask = adds ? 2u : 1u;
     c.open.fail_gen  = leg == CUT_ADD_FAILS ? 3u : by_0 ? op.fail_gen : 0u;
     if (by_0) tear_copies(b[0], op.fail_gen, STM_UB_COPIES);
-    else if (adds) tear_copies(b[1], 3, STM_UB_COPIES);
+    else if (adds || leg == CUT_PAIR_LAP) tear_copies(b[1], 3, STM_UB_COPIES);
+    else if (leg == CUT_PAIR_BESIDE) STM_ASSERT(holds_gen(b[2], 3));
     else if (leg >= CUT_LAP_1 && leg != CUT_REMOVE_2)
         tear_copies(b[leg == CUT_LAP_2 || leg == CUT_REMOVE_FAULTED_2 ? 2 : 1], 2,
                     STM_UB_COPIES);
@@ -12633,7 +12806,6 @@ static void cut_twice(int leg)
         STM_ASSERT_OK(stm_sync_attach_alloc(s, (uint16_t)(nd - 1), added));
     }
     cut_log_begin(&op, b, nd, d, o);
-    uint64_t dp = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
     const stm_status done = stm_sync_commit(s);
     STM_ASSERT_EQ((int)done, leg == CUT_REMOVE_1_FINAL ? (int)STM_EQUORUM : (int)STM_OK);
@@ -12671,6 +12843,8 @@ STM_TEST(sync_multi_two_power_losses_faulted_1) { cut_twice(CUT_FAULTED_1); }
 STM_TEST(sync_multi_two_power_losses_lap_1) { cut_twice(CUT_LAP_1); }
 STM_TEST(sync_multi_two_power_losses_lap_2) { cut_twice(CUT_LAP_2); }
 STM_TEST(sync_multi_two_power_losses_lap_faulted_1) { cut_twice(CUT_LAP_FAULTED_1); }
+STM_TEST(sync_multi_two_power_losses_pair_lap) { cut_twice(CUT_PAIR_LAP); }
+STM_TEST(sync_multi_two_power_losses_pair_beside) { cut_twice(CUT_PAIR_BESIDE); }
 STM_TEST(sync_multi_two_power_losses_add) { cut_twice(CUT_ADD); }
 STM_TEST(sync_multi_two_power_losses_add_fails) { cut_twice(CUT_ADD_FAILS); }
 STM_TEST(sync_multi_two_power_losses_remove_2) { cut_twice(CUT_REMOVE_2); }
@@ -12680,12 +12854,47 @@ STM_TEST(sync_multi_two_power_losses_remove_1_reservation) { cut_twice(CUT_REMOV
 STM_TEST(sync_multi_two_power_losses_remove_1_of_5) { cut_twice(CUT_REMOVE_1_OF_5); }
 STM_TEST(sync_multi_two_power_losses_dead) { cut_twice(CUT_DEAD); }
 
-/* An uberblock's copies are vouched for however they are written: on a pool of
- * two a final's four go under one flush (stm_sb_ub_write_copies). Device 1, which
- * has no allocator and so none of a commit's other writes, fails each write and
- * flush of one in turn. That commit is refused, for two devices are both needed,
- * and the next stands: no barrier fails for a lost uberblock. */
-STM_TEST(sync_multi_a_final_in_one_flush_that_failed_fails_no_commit_after) {
+/* One device's final fails at its at-th copy, or, past them, at the flush. */
+typedef struct { stm_bdev *d; uint64_t gen; uint32_t at; } whole_ctx;
+static void whole_obs(void *ctx, bool is_write, uint64_t off, size_t len)
+{
+    (void)len;
+    const whole_ctx *c = ctx;
+    const bool flush = c->at == STM_UB_COPIES;
+    if (is_write && off == gen_copy_off(c->gen, flush ? STM_UB_COPIES - 1u : c->at))
+        stm_bdev_inject_fail_after(c->d, flush ? 2 : 1);
+}
+
+/* An uberblock's copies are vouched for however they are written. On a pool of two
+ * device 1, which has no allocator and so none of a commit's other writes, fails
+ * each write and flush of a commit in turn. That commit is refused, for two devices
+ * are both needed, and the next stands: no barrier fails for a lost uberblock. Of a
+ * pool of one, whose final's four go under one flush (stm_sb_ub_write_copies), the
+ * final's fail so. */
+STM_TEST(sync_multi_copies_that_failed_fail_no_commit_after) {
+    for (uint32_t at = 0; at <= STM_UB_COPIES; at++) {
+        stm_bdev *one[1] = {0};
+        v5_open("onefl", 1, one);
+        stm_pool *p1 = NULL;
+        stm_alloc *a1 = NULL;
+        stm_sync *s1 = v5_sync(1, one, &p1, &a1);                  /* 1 */
+        uint64_t dp1 = 0;
+        STM_ASSERT_OK(stm_alloc_reserve(a1, 1u, 0, &dp1));
+        whole_ctx c = { one[0], 3, at };
+        stm_bdev_io_observer o = { whole_obs, &c };
+        const uint32_t fired = stm_bdev_inject_fired_count(one[0]);
+        stm_bdev_set_io_observer_for_test(one[0], &o);
+        const stm_status st = stm_sync_commit(s1);
+        stm_bdev_set_io_observer_for_test(one[0], NULL);
+        stm_test_info("one device, step %u of its final: the commit %d", at, (int)st);
+        STM_ASSERT_EQ(stm_bdev_inject_fired_count(one[0]), fired + 1u);
+        STM_ASSERT(st == STM_EQUORUM || st == STM_EIO);
+        STM_ASSERT_OK(stm_sync_commit(s1));
+        drop_sync(&s1);
+        drop_alloc(&a1);
+        drop_pool(&p1);
+        v5_close(1, one);
+    }
     stm_bdev *b[2] = {0};
     v5_open("onefl", 2, b);
     stm_pool *p = NULL;
@@ -12706,8 +12915,8 @@ STM_TEST(sync_multi_a_final_in_one_flush_that_failed_fails_no_commit_after) {
         STM_ASSERT(c == STM_EQUORUM || c == STM_EIO);
         STM_ASSERT_OK(stm_sync_commit(s));
     }
-    /* The reservation's four copies, the barrier, the final's four, a flush. */
-    STM_ASSERT_EQ(failed, 10u);
+    /* The reservation's four copies, the barrier, the final's four, two flushes. */
+    STM_ASSERT_EQ(failed, 11u);
     drop_sync(&s);
     drop_alloc(&a);
     drop_pool(&p);
@@ -13130,20 +13339,33 @@ static unsigned cut_in_round(const uint64_t round[STM_UB_COPIES], uint64_t r)
 }
 
 /* A commit's reservation has two copies on a device before the data barrier and
- * the other two after it, beside the final's first two: three flushes a device
- * where the pool can do without one, a FAULTED one counted, whatever another
- * device does (its writes of the final fail, it is FAULTED). Of two devices, one
- * removed, the final's four go at once: two flushes. Every copy of the
- * reservation is that device's own. */
+ * the other two after it, beside the final's first two: three flushes a device,
+ * whatever another device does (its writes of the final fail, it is FAULTED), and
+ * on two devices, one removed, as on three. A pool of one device alone writes the
+ * final's four at once, two flushes; not one with a device beside it. Every copy of
+ * the reservation is that device's own. */
 STM_TEST(sync_multi_a_commits_flushes_follow_the_roster) {
-    enum { NO_GAP, FAILS, FAULTED, REMOVED, LEGS };
+    enum { NO_GAP, FAILS, FAULTED, REMOVED, ONE, ONE_BESIDE, LEGS };
     static cut_log l;
     for (int leg = 0; leg < LEGS; leg++) {
+        const size_t nd = leg >= ONE ? 1 : 3;
+        const bool whole = leg == ONE;
         stm_bdev *b[3] = {0};
         v5_open("gap", 3, b);
         stm_pool *p = NULL;
         stm_alloc *a = NULL;
-        stm_sync *s = v5_sync(3, b, &p, &a);                       /* 1 */
+        stm_sync *s = v5_sync(nd, b, &p, &a);                      /* 1 */
+        if (leg == ONE_BESIDE) {
+            drop_sync(&s);
+            drop_alloc(&a);
+            drop_pool(&p);
+            stm_pool_open_opts po;
+            optsn(&po, b, 1);
+            po.beside_count = 1;
+            po.beside[0] = b[1];
+            reopen_pool(&po, &p, &a);
+            STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+        }
         /* The gap is at device 1: device 0 is before it. */
         if (leg == FAULTED) STM_ASSERT_OK(stm_pool_fail_device(p, 1));
         uint64_t dp = 0;
@@ -13164,7 +13386,7 @@ STM_TEST(sync_multi_a_commits_flushes_follow_the_roster) {
         cut_log_begin(&l, b, 3, d, o);
         STM_ASSERT_OK(stm_sync_commit(s));
         cut_log_end(&l);
-        for (size_t i = 0; i < 3; i++) {
+        for (size_t i = 0; i < nd; i++) {
             if (i == 1 && leg != NO_GAP) continue;
             uint64_t r[STM_UB_COPIES], f[STM_UB_COPIES];
             STM_ASSERT(cut_rounds(&l, i, res, r) && cut_rounds(&l, i, fin, f));
@@ -13172,9 +13394,9 @@ STM_TEST(sync_multi_a_commits_flushes_follow_the_roster) {
                           (unsigned long long)(l.end[i] - l.start[i]));
             STM_ASSERT_EQ(cut_in_round(r, 0), 2u);
             STM_ASSERT_EQ(cut_in_round(r, 1), 2u);
-            STM_ASSERT_EQ(cut_in_round(f, 1), leg == REMOVED ? 4u : 2u);
-            STM_ASSERT_EQ(cut_in_round(f, 2), leg == REMOVED ? 0u : 2u);
-            STM_ASSERT_EQ(l.end[i] - l.start[i], leg == REMOVED ? 2u : 3u);
+            STM_ASSERT_EQ(cut_in_round(f, 1), whole ? 4u : 2u);
+            STM_ASSERT_EQ(cut_in_round(f, 2), whole ? 0u : 2u);
+            STM_ASSERT_EQ(l.end[i] - l.start[i], whole ? 2u : 3u);
             uint8_t one[STM_UB_SIZE], more[STM_UB_SIZE];
             stm_uberblock u;
             STM_ASSERT_OK(stm_bdev_read(b[i], gen_copy_off(res, 0), one,

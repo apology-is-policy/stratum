@@ -15,6 +15,11 @@
 (* reservation answers for the three (PlainChecks), and with device 1's    *)
 (* slot of 4 hidden too no roster of three answers and its refusal, which  *)
 (* could be over a commit, refuses (Poison).                               *)
+(*                                                                         *)
+(* DamagedMore: device 2's slots of 2 and 4 too, which its scan passes     *)
+(* over (torn, no read failing). All three hidden it shows gen 1, two      *)
+(* below the final, and only the slots that do not read say that it may    *)
+(* have been past that under the three (NamedNear; review ex r4 P2-3).     *)
 (***************************************************************************)
 EXTENDS roster
 
@@ -32,8 +37,11 @@ TwoRing == [d \in Dev |-> [g \in 1..MaxGen |->
                 [] g = 4 /\ d = 2   -> 5
                 [] OTHER            -> 0]]
 
+Damaged == { <<2, 3>>, <<1, 4>> }
+DamagedMore == { <<2, 2>>, <<2, 3>>, <<2, 4>>, <<1, 4>> }
+
 TwoInit ==
-    /\ \E H \in SUBSET { <<2, 3>>, <<1, 4>> } :
+    /\ \E H \in SUBSET Damaged :
           ring = [d \in Dev |-> [g \in 1..MaxGen |->
                      IF <<d, g>> \in H THEN MaxC + 1 + TwoRing[d][g]
                      ELSE TwoRing[d][g]]]

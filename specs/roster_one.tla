@@ -1,0 +1,57 @@
+---- MODULE roster_one ----
+(***************************************************************************)
+(* roster.tla from a pool of one whose add of device 2 was cut, its final  *)
+(* (gen 3, tree 2, roster {1, 2}) on device 2 alone. The pool of one went   *)
+(* on: its claim, gen 3 too, is acknowledged on device 1 and freed tree 2.  *)
+(* Device 1's slot of 3 is readable or not (its scan reads either way:     *)
+(* torn, no read failing). Only opens from here.                           *)
+(*                                                                         *)
+(* Unread, that slot could have held the final: to the pick of {1, 2} it   *)
+(* may have been acknowledged. The pick of {1} has one device and does not *)
+(* look above its newest by itself: with no other to ask, a power loss in  *)
+(* its own final would refuse every open. It looks where device 2 shows a  *)
+(* newer gen (LookTo), and then neither answers. By its newest alone       *)
+(* (LookToOwn) it answers gen 2, below, and the two mount the freed tree   *)
+(* (review ex r4 P2-2).                                                    *)
+(*                                                                         *)
+(* MountKeepsPublished is not asked: device 1 alone, that slot unread,     *)
+(* opens at 2, and nothing handed in says that it was past that.           *)
+(***************************************************************************)
+EXTENDS roster
+
+ASSUME /\ Old = {1} /\ New = {2} /\ MaxAdds = 1
+       /\ MaxCommits = 0 /\ MaxRemoves = 0 /\ MaxGen >= 6
+       /\ MaxHid = 0 /\ MaxTorn = 0
+
+Used == 4
+OneMaxC == Used + 2 * MaxOpens
+OneMaxT == 3
+
+OneRing == [d \in Dev |-> [g \in 1..MaxGen |->
+              CASE d = 1 /\ g < 3 -> g
+                [] g = 3          -> IF d = 1 THEN 4 ELSE 3
+                [] OTHER          -> 0]]
+
+OneInit ==
+    /\ \E H \in SUBSET { <<1, 3>> } :
+          ring = [d \in Dev |-> [g \in 1..MaxGen |->
+                     IF <<d, g>> \in H THEN MaxC + 1 + OneRing[d][g]
+                     ELSE OneRing[d][g]]]
+    /\ ident = [d \in Dev |-> TRUE] /\ swaps = 0
+    /\ croster = [c \in 1..MaxC |-> CASE c = 3 -> Dev
+                                      [] c \in (1..Used) \ {3} -> Old
+                                      [] OTHER -> {}]
+    /\ ctree = [c \in 1..MaxC |-> CASE c = 3 -> 2
+                                    [] c \in (1..Used) \ {3} -> 1
+                                    [] OTHER -> 0]
+    /\ next_c = Used + 1 /\ next_t = 3
+    /\ phase = "Down" /\ s_roster = Old /\ s_next = Old /\ s_auth = 3
+    /\ s_tree = 1 /\ s_gen = 3 /\ s_c = Used /\ s_fc = Used
+    /\ added = {2} /\ adds = 1 /\ removes = 0 /\ opens = 0 /\ commits = 0
+    /\ pub_g = 3 /\ pub_c = 4 /\ damaged = {2}
+    /\ faulted = {} /\ faults = 0 /\ dead = {} /\ s_dead = {} /\ back = {}
+    /\ quiet = FALSE /\ bad_lost = FALSE /\ bad_damaged = FALSE
+
+OneSpec == OneInit /\ [][Next]_vars
+
+=============================================================================

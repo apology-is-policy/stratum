@@ -109,7 +109,8 @@ typedef struct {
      * stm_sync_scan_roster found them: the one a remove leaves, one of an
      * add that was not acknowledged. The open only reads them, to judge by
      * all the scan judged by; without them it can refuse what the scan
-     * answered. Borrowed, as devices[].bdev. */
+     * answered. Borrowed, as devices[].bdev, until the pool is closed: one a
+     * session adds and removes again is still read by the next open. */
     size_t          beside_count;
     stm_bdev       *beside[STM_POOL_DEVICES_MAX];
 } stm_pool_open_opts;
