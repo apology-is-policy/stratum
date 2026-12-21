@@ -11534,6 +11534,59 @@ STM_TEST(sync_multi_slots_that_read_again_never_cost_an_acknowledged_commit) {
     v5_close(5, b);
 }
 
+/* Only a final is cut by another roster's content (sync_final_was_cut): two claims
+ * of one gen under two rosters say nothing of each other. A remove of device 3 of
+ * four is cut with its final (3) on device 0; the four's open dies with its claim of
+ * 3 on device 1; without device 1 a dead open of the three puts the final on device 2
+ * and dies with its claim (4) on device 0. Then device 0 takes no write and does not
+ * read its slot of 3 while the four open again, and their claim of 4 is acknowledged
+ * on the rest. Without device 1 each claim could have been: the scan refuses. Judged
+ * cut by each other, both were passed over, the acknowledged one too. */
+STM_TEST(sync_multi_claims_of_two_rosters_do_not_cut_each_other) {
+    stm_bdev *b[6] = {0};
+    uint64_t dp = 0, auth = 0;
+    STM_ASSERT(roster_change("twoclaims", b, 4, false, 0xEu, &dp) != STM_OK);
+    stm_pool_open_opts o;
+    STM_ASSERT_OK(stm_sync_scan_roster(b, 4, NULL, &o, &auth));
+    STM_ASSERT_EQ(auth, 2u);
+    STM_ASSERT_OK(cut_open(&o, b, 4, 3, 0xDu));
+    optsn(&o, b, 4);
+    o.devices[1].bdev  = o.devices[3].bdev = NULL;
+    o.devices[1].state = STM_DEV_STATE_FAULTED;
+    o.devices[3].state = STM_DEV_STATE_REMOVED;
+    STM_ASSERT_OK(cut_open_dead(&o, b, 3, 4, 0xEu, 0x2u));
+    for (size_t i = 0; i < 4; i++) {
+        STM_ASSERT_EQ(holds_gen(b[i], 3), i != 3);
+        STM_ASSERT_EQ(holds_gen(b[i], 4), i == 0);
+    }
+    hide_gen(b[0], 3);
+    gens_obs_ctx c = { 3, 4, b[0] };
+    stm_bdev_io_observer ob = { gens_obs, &c };
+    STM_ASSERT_OK(stm_sync_scan_roster(b, 4, NULL, &o, &auth));
+    STM_ASSERT(auth == 3u && o.devices[3].state != STM_DEV_STATE_REMOVED);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = NULL;
+    reopen_pool(&o, &p, &a);
+    stm_bdev_set_io_observer_for_test(b[0], &ob);
+    STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+    stm_bdev_set_io_observer_for_test(b[0], NULL);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    stm_bdev_inject_read_range_clear(b[0]);
+    for (size_t i = 0; i < 4; i++) STM_ASSERT(holds_gen(b[i], 3) && holds_gen(b[i], 4));
+
+    stm_bdev *h[3] = { b[0], b[2], b[3] };
+    stm_status st = stm_sync_scan_roster(h, 3, NULL, &o, &auth);
+    stm_test_info("without device 1: the scan %d, gen %llu", (int)st,
+                  st == STM_OK ? (unsigned long long)auth : 0ull);
+    STM_ASSERT_ERR(st, STM_EIO);
+    STM_ASSERT_OK(stm_sync_scan_roster(b, 4, NULL, &o, &auth));
+    STM_ASSERT(auth == 4u && o.devices[3].state != STM_DEV_STATE_REMOVED);
+    v5_close(4, b);
+}
+
 /* OPEN-BUGS (em), guided/gT1: a claim is never acknowledged below a stale one.
  * After cut_add every device reads, and nothing of gen 3 could have been
  * acknowledged: the five's open does not take the add's final (vote 207), and
