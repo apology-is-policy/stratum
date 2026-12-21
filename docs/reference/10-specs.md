@@ -411,8 +411,8 @@ possible, so the code mounts there too. The model has no torn
 slots, only `hid`: the code counts a device whose slot of the gen has a
 copy torn or unreadable, and none of the gen, as hidden wherever its
 newest sits (below the gen too, where a confirmed gen torn on every copy
-leaves its scan), and one whose every copy settles blank or as another
-lap as having taken nothing there; a device more than one gen past the
+leaves its scan), and one whose copies, two of them or all, settle blank
+or as another lap as having taken nothing there; a device more than one gen past the
 mount's is a rollback's or a fault's (`NewestNearAuth`).
 
 Lost trees: `damaged` records the trees an acknowledged claim frees
@@ -596,6 +596,25 @@ its gen could have been acknowledged, so each failure needs that free
 choice; each cfg sets `StepDown=FALSE`, the pick it refutes, and records
 its clean run. `TiePossible` is moot under `StepDown` by construction:
 each answer could have been acknowledged at its own gen.
+`LevelLeans` (OPEN-BUGS (ej)): an open whose content fewer slots read
+hold than its quorum, a vote it cannot read making it possible, writes
+that content at the gen it took until a quorum holds it, then claims.
+`MaxHid` slots do not read at once (never a device's newest, as in
+`quorum.tla`), the pick counting them as `quorum.tla` does (`Unseen`,
+`Unsure`, votes 208 and 213); `MaxTorn` crashes tear one copy of a slot
+that then reads as one that may hold the gen, the read before OPEN-BUGS
+(en). `roster_cut.tla` starts from a crashed add, four devices and a
+fifth with the final on two (`CutClaim`: the old roster's claim cut on
+one too), and only opens from there, which puts three and four opens
+from the first commit within reach; `roster.tla`'s own configurations
+stop at two. `roster_cut` and `roster_cut_claim` (a slot that stops
+reading and reads again) and `roster_cut_faults` and
+`roster_cut_claim_faults` (a device lost, and back) hold;
+`roster_cut_nolevel_buggy` fails `ScanNotStuck` and
+`roster_cut_nolevel_freed_buggy` `MountIntact`, both without
+`LevelLeans`; `roster_cut_freed_buggy` fails `MountIntact` without
+`StepDown` (OPEN-BUGS (em)); `roster_cut_torn_buggy` fails
+`ScanNotStuck` with no fault.
 `ScanReadsAll` (review round 1 F5): TRUE, the design, the scan's pick
 of a roster X counts every placed handle toward a content's own roster;
 FALSE, the code's count, a device of the content's roster outside X is an
