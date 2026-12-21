@@ -384,9 +384,8 @@ language bindings, future kernel module) is a 9P consumer.
             future enum extensions. P3-5 c->fs immutability
             documented in header. P3-7 _Static_assert
             STM_SYNC_DATASET_ID_MAX <= UINT32_MAX pins the
-            qid_of cast invariant. P3 forward-noted: P3-6
-            paginated readdir for >1024 datasets (cursor-state
-            chunk).
+            qid_of cast invariant. P3-6 (paginated readdir for
+            >1024 datasets): done by (dj), listings resume by id.
             ctest 30 → 38 in test_ctl (6 -1c + 2 R99). 43/43
             ctest green.
       - [~] **P9-CTL-1d /tracing/, /debug/, /events, action triggers**

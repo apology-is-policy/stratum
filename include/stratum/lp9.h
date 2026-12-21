@@ -261,13 +261,18 @@ typedef struct stm_lp9_vops {
      * server passes the client-provided `offset` and emits each
      * entry to the cb. For batched paging, server calls readdir once
      * per Treaddir; backend resumes from `cookie_start`. The backend
-     * owes: cookies strictly increasing and above `cookie_start`; a
-     * stop at the first non-OK return from cb, with that status
-     * returned (STM_ENOMEM is the server's "page full"); and an error
-     * at an entry returned with the entries before it emitted, and met
-     * again by a resume from the last cookie emitted -- the server
-     * answers those entries, then the error (getdents heritage). */
-    stm_status (*readdir)(void *ctx, uint64_t dir_qid_path,
+     * owes: cookies strictly increasing and above `cookie_start`; an
+     * entry present throughout a listing emitted once, whatever is
+     * added or removed between two calls (so a cookie names an entry,
+     * and is no count of the entries before it, unless what is counted
+     * cannot change); a stop at the first non-OK return from cb, with
+     * that status returned (STM_ENOMEM is the server's "page full");
+     * and an error at an entry returned with the entries before it
+     * emitted, and met again by a resume from the last cookie emitted
+     * -- the server answers those entries, then the error (getdents
+     * heritage). `fid` is the lopen'd fid read through, for a backend
+     * that keeps a listing's state per open. */
+    stm_status (*readdir)(void *ctx, uint32_t fid, uint64_t dir_qid_path,
                           uint64_t cookie_start,
                           stm_lp9_dirent_cb cb, void *cb_ctx);
 

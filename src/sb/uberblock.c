@@ -232,7 +232,8 @@ stm_status stm_ub_key_schema_unpack(const uint8_t in[512],
     uint32_t magic   = stm_load_le32(magic_le);
     uint32_t version = stm_load_le32(version_le);
     if (magic   != STM_UB_KEY_SCHEMA_MAGIC)   return STM_EBADVERSION;
-    if (version != STM_UB_KEY_SCHEMA_VERSION) return STM_EBADVERSION;
+    if (version != STM_UB_KEY_SCHEMA_VERSION &&
+        version != STM_UB_KEY_SCHEMA_VERSION_TREE) return STM_EBADVERSION;
 
     out->ks_magic   = magic;
     out->ks_version = version;

@@ -186,6 +186,7 @@ top of this file — they're only used here.
 | `test_p9.c` | 9P wire (deferred to Phase 9) |
 | `test_janus.c` | Janus daemon |
 | `test_keyschema_rotate.c` | Key rotation |
+| `test_keyschema_tree.c` | The key schema past one leaf: its shape and version, damage, space, mounts |
 | `test_crash_inject.c` | Crash-injection fuzzer |
 | `test_btree*` | Bε-tree primitives |
 | `test_alloc*` | Allocator |

@@ -657,6 +657,7 @@ typedef struct {
     uint64_t dataset_bytes,  dataset_entry_max;
     uint64_t snapshot_bytes, snapshot_entry_max;
     uint64_t cas_bytes,      cas_entry_max;
+    uint64_t keyschema_bytes, keyschema_entry_max;
     uint64_t alloc_bytes;    /* device 0's allocator tree */
 } stm_sync_store_sizes;
 
@@ -672,10 +673,11 @@ typedef struct {
     uint64_t engine_nodes;  /* engine nodes the commit may supersede */
     uint64_t datasets;      /* datasets created */
     uint64_t snapshots;     /* snapshots created */
+    uint64_t keys;          /* dataset keys added (a dataset's first) */
 } stm_sync_store_growth;
 
 /* 128-KiB units the next commit's store rewrites may reserve on device 0
- * (alloc_roots, keyschema and repair_log one each), treating every store
+ * (alloc_roots and repair_log one each), treating every store
  * as dirty. `g` NULL: no growth. */
 uint64_t stm_sync_meta_store_units(const stm_sync_store_sizes *z,
                                    const stm_sync_store_growth *g);
@@ -1349,6 +1351,7 @@ stm_status stm_sync_replace_device_online(
  *
  * Returns STM_EEXIST if a CURRENT entry already exists for
  * `dataset_id` (use `stm_sync_rotate_dataset_key` to advance key_id).
+ * STM_ENOSPC, with nothing changed, when the schema is full.
  */
 STM_MUST_USE
 stm_status stm_sync_add_dataset_key(stm_sync *s,
@@ -1376,6 +1379,10 @@ stm_status stm_sync_add_dataset_key(stm_sync *s,
  * A dataset whose CURRENT key is user-sealed (STM_KS_WRAPPER_CORVUS) is
  * refused with STM_ENOTSUPPORTED: this path wraps with wk or janus, which
  * would take the new key out of its user's seal.
+ *
+ * It grows the key schema by one entry. An fs op that calls this claims
+ * that first (stm_sync_store_growth's `keys`), as the dataset creates do;
+ * none does yet. STM_ENOSPC, with nothing changed, when the schema is full.
  *
  * On success, `*out_new_key_id` and `*out_old_key_id` are populated.
  */
@@ -1503,7 +1510,7 @@ stm_status stm_sync_dataset_has_cold(stm_sync *s, uint64_t dataset_id,
  * On success `*out_new_key_id` is set to 0 (a dataset's first key).
  * Returns STM_EINVAL on NULL / out-of-range path / missing token,
  * STM_ERANGE if `dataset_id` exceeds the janus qid cap, STM_EEXIST if
- * a slot already exists, STM_EWEDGED / STM_EROFS on a non-writable
+ * a slot already exists, STM_ENOSPC if the schema is full, STM_EWEDGED / STM_EROFS on a non-writable
  * handle, STM_ECORVUS* / STM_EBACKEND / STM_EPROTOCOL if the corvus
  * WRAP fails, or a keyschema-layer error.
  */

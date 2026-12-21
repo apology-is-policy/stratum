@@ -34,7 +34,10 @@
  *
  *   4. **Per-fid state lifecycle**: each fid that walks to a path
  *      gets a host_fs_fid entry holding the absolute host path +
- *      optional open fd (file) or DIR* (dir). Tclunk frees both.
+ *      optional open fd (file) or DIR* and the names last read from
+ *      it (dir): a listing pages through those names, about 30 bytes
+ *      each, so a change to the directory between two Treaddirs hides
+ *      no other entry. Tclunk frees both.
  *      The fd / DIR* close BEFORE the path string frees so a
  *      late-arriving syscall on a closed fd doesn't reach into
  *      freed memory.

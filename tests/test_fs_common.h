@@ -67,6 +67,9 @@ void raw_claim(stm_fs *fs, uint64_t ds, uint64_t puts, uint64_t dels);
 void raw_claim_stores(stm_fs *fs, uint64_t pieces, uint64_t drops,
                       uint64_t snapshots);
 
+/* raw_claim_keys: admit `n` dataset keys a test rotates in behind the fs. */
+void raw_claim_keys(stm_fs *fs, uint64_t n);
+
 /* raw_claim_dead_entries: admit `n` node entries a test appends to a
  * snapshot's dead list behind the fs (one superseded engine node each). */
 void raw_claim_dead_entries(stm_fs *fs, uint64_t n);

@@ -98,7 +98,7 @@ typedef struct stm_bdev stm_bdev;   /* forward from block.h */
 #define STM_BOOTSTRAP_NODE_BLOCKS     4u
 
 /* The 128-KiB btnode reservation size = 8 nodes. The whole-tree-rebuild
- * btree_store and the single-node stores (keyschema, repair_log, …) reserve
+ * btree_store (the keyschema with it) and the single-node repair_log reserve
  * one STM_BOOTSTRAP_UNIT_BLOCKS run per 128-KiB btnode. It is no longer the
  * bitmap granularity — that is STM_BOOTSTRAP_NODE_BLOCKS — but remains a
  * valid (8-node) reservation multiple. */

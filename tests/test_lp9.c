@@ -84,12 +84,15 @@ static stm_status t_walk(void *ctx, uint64_t dir_qp,
     return STM_ENOENT;
 }
 
-static stm_status t_readdir(void *ctx, uint64_t dir_qp,
+static uint32_t g_readdir_fid;
+
+static stm_status t_readdir(void *ctx, uint32_t fid, uint64_t dir_qp,
                               uint64_t cookie_start,
                               stm_lp9_dirent_cb cb, void *cb_ctx)
 {
     /* ctx, when set, is the index of an entry that answers an error. */
     const uint64_t *fail_at = ctx;
+    g_readdir_fid = fid;
     if (dir_qp != QP_ROOT) return STM_ENOTDIR;
     /* Two entries; cookies are 1-indexed. cookie_start = N means
      * "skip the first N entries". */
@@ -410,6 +413,7 @@ STM_TEST(lp9_readdir_emits_two_entries)
 
     sz = build_treaddir(req, 4, 101, 0, 4096);
     STM_ASSERT_OK(stm_lp9_server_handle(s, req, sz, resp, BUF, &rl));
+    STM_ASSERT_EQ(g_readdir_fid, 101u);
     STM_ASSERT_EQ(resp[4], STM_LP9_RREADDIR);
     uint32_t data_bytes = g_u32(resp + 7);
     STM_ASSERT(data_bytes > 0);

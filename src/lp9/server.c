@@ -794,7 +794,7 @@ static stm_status h_readdir(stm_lp9_server *s,
         .truncated = false,
         .emitted = 0,
     };
-    stm_status rc = s->vops->readdir(s->ctx, f->qid_path, offset,
+    stm_status rc = s->vops->readdir(s->ctx, fid, f->qid_path, offset,
                                        readdir_emit_cb, &em);
     /* STM_ENOMEM from emit_cb is the truncation sentinel — not an
      * error from the caller's perspective. The client just reads

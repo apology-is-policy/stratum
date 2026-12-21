@@ -3688,11 +3688,11 @@ static stm_status emit_entry(slate_kind k, readdir_emit *em)
     return em->cb(&e, em->cb_ctx);
 }
 
-static stm_status vops_readdir(void *ctx, uint64_t dir_qid_path,
+static stm_status vops_readdir(void *ctx, uint32_t fid, uint64_t dir_qid_path,
                                  uint64_t cookie_start,
                                  stm_lp9_dirent_cb cb, void *cb_ctx)
 {
-    (void)ctx;
+    (void)fid;
     slate_kind dk = qid_kind(dir_qid_path);
     readdir_emit em = { .offset = cookie_start, .pos = 0, .cb = cb,
                           .cb_ctx = cb_ctx };
@@ -3780,7 +3780,10 @@ static stm_status vops_readdir(void *ctx, uint64_t dir_qid_path,
         return emit_entry(SLATE_KIND_EDITOR_ACTION, &em);
     case SLATE_KIND_DIALOGS_DIR: {
         /* SLATE-4b: emit "stack" + one decimal-name dirent per
-         * active dialog id, sorted ascending. Snapshot the id list
+         * active dialog id, sorted ascending. A dialog's cookie is its
+         * id + 1, above "stack"'s 1: a position would move under the
+         * reader when a dialog before it is dismissed, and hide the
+         * next one. Snapshot the id list
          * under mu so we don't hold mu across the emit callbacks
          * (callbacks may take other locks for buffering). */
         rc = emit_entry(SLATE_KIND_DIALOG_STACK, &em);
@@ -3792,7 +3795,7 @@ static stm_status vops_readdir(void *ctx, uint64_t dir_qid_path,
         n = dialog_collect_sorted_locked(s, ids);
         pthread_mutex_unlock(&s->mu);
         for (size_t i = 0; i < n; i++) {
-            uint64_t this_cookie = ++em.pos;
+            uint64_t this_cookie = ids[i] + 1u;
             if (this_cookie <= em.offset) continue;
             stm_lp9_dirent e;
             memset(&e, 0, sizeof e);

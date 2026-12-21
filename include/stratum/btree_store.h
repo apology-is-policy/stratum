@@ -31,7 +31,10 @@
 #ifndef STRATUM_V2_BTREE_STORE_H
 #define STRATUM_V2_BTREE_STORE_H
 
+#include <stratum/btnode.h>
 #include <stratum/types.h>
+
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,10 +49,12 @@ struct stm_btree_mt; typedef struct stm_btree_mt stm_btree_mt;
 /*
  * Crypt context threaded through serialize / deserialize so every
  * metadata node is AEGIS-256 encrypted on write and authenticated on
- * read. Mandatory in v2 — no unencrypted metadata path.
+ * read. Mandatory: a NULL one is refused. The one tree it cannot seal is
+ * the key schema, which holds the metadata key itself (ARCH 7.7.3); that
+ * one goes through the _plain functions at the end of this header.
  *
- *   metadata_key  — 32-byte pool key generated at sync_create and
- *                    persisted in ub_key_schema[0..32] (P4-3a). Borrowed.
+ *   metadata_key  — 32-byte pool key generated at sync_create and kept,
+ *                    wrapped, in the key schema. Borrowed.
  *   pool_uuid     — bound into both the nonce (uniqueness across pools)
  *                    and the AD (cross-pool replay rejection).
  *   device_uuid   — bound into the AD so a node written to device X
@@ -177,8 +182,9 @@ typedef struct {
  *
  * Returns STM_ENOSPC if the vtable's reserve runs out of space,
  * STM_ERANGE if a single entry is too large for a leaf,
- * STM_ENOTSUPPORTED if the tree would need more than two levels,
- * STM_EINVAL if `cx` is NULL.
+ * STM_ENOTSUPPORTED, with nothing reserved, if the tree would need more
+ * than two levels, STM_EINVAL if `cx` is NULL. Whatever a failure had
+ * reserved is freed at `gen` (best-effort).
  */
 STM_MUST_USE
 stm_status stm_btree_store_serialize(
@@ -302,6 +308,47 @@ stm_status stm_btree_store_walk_paddrs(uint64_t root_paddr, uint64_t root_gen,
                                          const stm_btree_crypt_ctx *cx,
                                          stm_btree_store_paddr_cb cb,
                                          void *cb_ctx);
+
+/* ========================================================================= */
+/* Plaintext trees (the key schema, ARCH 7.7.3).                              */
+/* ========================================================================= */
+
+/*
+ * The same tree with its nodes written as encoded, each one's bp_csum its
+ * btnode self-csum: the Merkle chain runs over plaintext, and nothing hides
+ * what the entries hold. For a tree the metadata key cannot seal; every
+ * other one takes the functions above.
+ *
+ * serialize takes the entries themselves, in strictly ascending key order
+ * (STM_EINVAL otherwise); deserialize hands them to `cb` in that order,
+ * STM_ECORRUPT where a tree's are not, or where its shape is one serialize
+ * never writes: an internal root over fewer than two leaves, or over an
+ * empty one. A nonzero return of `cb` ends the load there, and deserialize
+ * then answers STM_OK. A tree that fits one leaf
+ * is that leaf, byte for byte what stm_btnode_leaf_encode gives.
+ * `*out_internal` (may be NULL; set on STM_OK) says whether the root is an
+ * internal node. No gen is asked for: it is bound to nothing here.
+ * A load to the end reads each node once and serialize reserves each once,
+ * so the caller's vtable sees the whole tree: its owner keeps that list to
+ * free the tree by, and needs no walk.
+ */
+STM_MUST_USE
+stm_status stm_btree_store_serialize_plain(
+    const stm_btnode_entry *entries, size_t n, uint64_t gen, uint64_t tree_id,
+    const stm_btree_store_vtable *vt, void *vt_ctx,
+    uint64_t *out_root_paddr, uint8_t out_root_csum[32], bool *out_internal);
+
+STM_MUST_USE
+stm_status stm_btree_store_deserialize_plain(
+    uint64_t root_paddr, const uint8_t expected_root_csum[32],
+    const stm_btree_store_vtable *vt, void *vt_ctx,
+    stm_btnode_entry_cb cb, void *cb_ctx, bool *out_internal);
+
+/* The leaves an internal root holds at most when every key is `key_len`
+ * bytes: a pivot between each two. */
+#define STM_BTREE_STORE_LEAVES_MAX(key_len)                               \
+    ((STM_BTNODE_PAYLOAD_MAX + 4u + (key_len)) /                          \
+     (STM_BTNODE_CHILD_BPTR_SIZE + 4u + (key_len)))
 
 #ifdef __cplusplus
 }

@@ -2854,6 +2854,7 @@ STM_TEST(fs_io_per_dataset_dek_rotation_roundtrip) {
     stm_hybrid_keys wk;
     STM_ASSERT_OK(stm_keyfile_load(g_key_path, &wk));
     uint64_t new_id = 0, old_id = 0;
+    raw_claim_keys(fs, 1);
     STM_ASSERT_OK(stm_sync_rotate_dataset_key(sync, 1, &wk, NULL,
                                                  &new_id, &old_id));
     STM_ASSERT_EQ(new_id, 1u);
@@ -2897,6 +2898,7 @@ STM_TEST(fs_keyschema_sweep_refuses_prune_with_extent_refs) {
     stm_hybrid_keys wk;
     STM_ASSERT_OK(stm_keyfile_load(g_key_path, &wk));
     uint64_t nid = 0, oid = 0;
+    raw_claim_keys(fs, 1);
     STM_ASSERT_OK(stm_sync_rotate_dataset_key(sync, 1, &wk, NULL, &nid, &oid));
 
     /* Sweep — refuses because (1, 0) has one live extent ref. */
@@ -2931,6 +2933,7 @@ STM_TEST(fs_keyschema_sweep_succeeds_after_overwrite_drops_ref) {
     stm_hybrid_keys wk;
     STM_ASSERT_OK(stm_keyfile_load(g_key_path, &wk));
     uint64_t nid = 0, oid = 0;
+    raw_claim_keys(fs, 1);
     STM_ASSERT_OK(stm_sync_rotate_dataset_key(sync, 1, &wk, NULL, &nid, &oid));
 
     /* Overwrite at off=0 → drops the old extent (referenced k=0)
@@ -10777,6 +10780,7 @@ STM_TEST(snap_view_extent_sweep_blocked_by_snap_key_ref) {
     stm_hybrid_keys wk;
     STM_ASSERT_OK(stm_keyfile_load(g_key_path, &wk));
     uint64_t new_id = 0, old_id = 0;
+    raw_claim_keys(fs, 1);
     STM_ASSERT_OK(stm_sync_rotate_dataset_key(sync, 1, &wk, NULL,
                                                  &new_id, &old_id));
     STM_ASSERT_EQ(new_id, 1u);

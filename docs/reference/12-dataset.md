@@ -16,8 +16,10 @@ The dataset module is the bridge between:
   dataset module via a callback hook to enforce
   `clone.tla::SnapWithClonesUndeletable`).
 
-In-RAM storage is a linear array of `dataset_slot` (slots are
-append-only — Destroy marks ABSENT, the slot stays). On-disk
+In-RAM storage is an array of `dataset_slot` in id order, searched by
+halves (slots are append-only — Destroy marks ABSENT, the slot stays —
+and a load, whose tree is in the byte order of its little-endian keys,
+sorts them). On-disk
 representation is a btree_store-encoded, AEAD-encrypted Bε-tree
 under `ub_main_root`, keyed by le64 dataset_id with a reserved
 key=0 entry holding pool-property defaults.
@@ -652,7 +654,7 @@ runtime).
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_dataset` | 77 | Lifecycle (create/destroy/rename/move w/ all error paths); concurrent Create stress (8 threads × 100 ops); IdMonotonic / BirthTxgMonotonic / SiblingNameUnique / ForestStructure / RootInvariant; property API (5 props × 3 kinds × inherit-walk); STM_PROP_PROMOTE_DECAY_WINDOW chain inheritance + explicit-zero-as-legal-value (P7-CAS-12); property-mutation gen counter advance on each mutation type + no-advance on idempotent / failed mutation + NULL-defensive read (P7-CAS-14); clone create + arg validation + sibling-collision; promote semantics; clones_count_for_snap; persist roundtrip including pool defaults, ABSENT slots, properties (all 5 slots in v22 layout), clones, and post-mount counters; idempotent commit; tamper detection (csum/key/gen); next_id + current_txg seeding from on-disk + UB. 9.7-impl-1c per-dataset engine substrate (9 tests): EINVAL on NULL / dataset_id=0; storage+crypt-unbound EINVAL; ENOENT on missing dataset; lazy create + cached-handle on second get; insert/lookup roundtrip on the opened engine; engine instances distinct per dataset (D1 invariant); close + re-open; close idempotent on never-opened slot; destroy closes engine → subsequent get ENOENT; index close releases all open engines without leaking. 9.7-impl-4 `set_engine_root` (2 tests): triple round-trips through lookup + NULL-csum⇒zero; arg validation (NULL idx / dataset_id=0 / unknown dataset). 9.7-impl-4b `collect_engine_paddrs_at` (2 tests): arg validation (NULL idx / NULL cb / dataset_id=0 / storage-unbound EINVAL); all-zero "empty dataset" triple → STM_OK with cb never invoked. 9.7-impl-4c `scan_engine_range_at` (2 tests): arg validation (NULL idx / NULL cb / dataset_id=0 / NULL-key-nonzero-length / storage-unbound EINVAL); all-zero "empty dataset" triple → STM_OK with cb never invoked. |
+| `test_dataset` | 86 | Lifecycle (create/destroy/rename/move w/ all error paths); concurrent Create stress (8 threads × 100 ops); IdMonotonic / BirthTxgMonotonic / SiblingNameUnique / ForestStructure / RootInvariant; property API (5 props × 3 kinds × inherit-walk); STM_PROP_PROMOTE_DECAY_WINDOW chain inheritance + explicit-zero-as-legal-value (P7-CAS-12); property-mutation gen counter advance on each mutation type + no-advance on idempotent / failed mutation + NULL-defensive read (P7-CAS-14); clone create + arg validation + sibling-collision; promote semantics; clones_count_for_snap; persist roundtrip including pool defaults, ABSENT slots, properties (all 5 slots in v22 layout), clones, and post-mount counters; idempotent commit; tamper detection (csum/key/gen); next_id + current_txg seeding from on-disk + UB. 9.7-impl-1c per-dataset engine substrate (9 tests): EINVAL on NULL / dataset_id=0; storage+crypt-unbound EINVAL; ENOENT on missing dataset; lazy create + cached-handle on second get; insert/lookup roundtrip on the opened engine; engine instances distinct per dataset (D1 invariant); close + re-open; close idempotent on never-opened slot; destroy closes engine → subsequent get ENOENT; index close releases all open engines without leaking. 9.7-impl-4 `set_engine_root` (2 tests): triple round-trips through lookup + NULL-csum⇒zero; arg validation (NULL idx / dataset_id=0 / unknown dataset). 9.7-impl-4b `collect_engine_paddrs_at` (2 tests): arg validation (NULL idx / NULL cb / dataset_id=0 / storage-unbound EINVAL); all-zero "empty dataset" triple → STM_OK with cb never invoked. 9.7-impl-4c `scan_engine_range_at` (2 tests): arg validation (NULL idx / NULL cb / dataset_id=0 / NULL-key-nonzero-length / storage-unbound EINVAL); all-zero "empty dataset" triple → STM_OK with cb never invoked. |
 | `test_sync` | 24 | Mount/unmount roundtrip via sync handle; snap delete refused with clone (cb wires through); destroy-all-clones unblocks delete; clone state survives mount with cb rehydration. |
 
 ## Status
@@ -677,18 +679,16 @@ runtime).
       throwaway-engine triple verify + node/spill paddr enumeration +
       bounded key-range scan (the rollback validate + metadata-node +
       data-extent reclamation primitives).
-- [ ] Multi-level btree when datasets exceed single-leaf cap
-      (~460 entries — single-leaf is MVP). Extension via existing
-      btree_store machinery.
 - [ ] Concurrent dataset/snap mutation guarded against sync_commit
       retries (R31 P1-1 documented, not enforced; caller-side
       quiescence required).
 
 ## Known caveats
 
-- **Single-leaf cap**: roughly 460 dataset entries fit per
-  128-KiB leaf at ~280 byte average value. Pools approaching this
-  scale need the multi-level extension; not a hard blocker.
+- **Size**: the index is a `stm_btree_store` tree of at most two levels,
+  328 entries of the largest size to a leaf and 1722 leaves. A pool
+  runs out of keys first: every dataset has at least one in the key schema,
+  which holds about 160 000 ([06-keyschema.md](06-keyschema.md)).
 - **R31 P1-1 contract**: callers MUST NOT mutate the index while
   `sync_commit` is in flight or between EQUORUM retries. Documented
   in `stm_sync_dataset_index` docstring; enforcement is caller-side
