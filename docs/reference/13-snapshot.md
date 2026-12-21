@@ -120,11 +120,11 @@ zero-count slot is `STM_EINVAL`.
 `stm_snapshot_long_hold` / `_long_release` count `long_holds`, a hold
 kept in RAM only: never encoded, never dirtying the index, zero after
 every load, so a crash drops it with its taker. It refuses `Delete` as
-`hold_count` does. A snapshot send takes one for its walk: of the
+`hold_count` does. A snapshot send takes one for its walk of the
 snapshot's tree, which holds no index lock (OpenZFS's
-`dsl_dataset_long_hold`), or, for a snapshot with no tree (a zero
-root), of the live tree cut to its window, under the extent index's
-lock. Every send names a snapshot; there is no live send.
+`dsl_dataset_long_hold`). A zero root is an empty dataset's capture, to
+every reader: a send of it has no records. Every send names a snapshot;
+there is no live send.
 
 `stm_snapshot_claim` marks a set of snapshots for a rollback that will
 delete them, all or none, refusing `STM_EBUSY` if any is held (either

@@ -2418,9 +2418,9 @@ STM_TEST(send_to_a_snapshot_has_what_was_overwritten_since) {
     testpool_teardown(&ful);
 }
 
-/* A dataset whose tree never opened captures a zero root. Such a capture reads the live
- * tree, so only the window's upper bound keeps out the first write after it. The next
- * window has that write: the stream can carry it. */
+/* A dataset whose tree never opened captures a zero root, whose stream has no records
+ * though the dataset has some by then. The next window has that write: the stream can
+ * carry it. */
 STM_TEST(send_to_an_empty_capture_has_nothing_written_since) {
     testpool src; testpool_setup(&src, "emc_src", POOL_UUID_SRC);
     testpool tgt; testpool_setup(&tgt, "emc_tgt", POOL_UUID_TGT);
@@ -3268,8 +3268,8 @@ STM_TEST(rollback_cascade_frees_a_newer_list_block_the_view_lacks) {
 }
 
 /* ---- A live-tree walk on the engine a rollback retires ----
- * stm_extent_iter_ds walks a dataset's live engine outside the fs (a
- * tree-less snapshot's send does), under the extent index's lock and inside
+ * stm_extent_iter_ds may walk a dataset's live engine outside the fs, under
+ * the extent index's lock and inside
  * an EBR pin. A rollback of the dataset retires that engine at its root swap
  * without waiting for the walk; EBR frees it only once the walk has left. The
  * walk starts from the rollback's post-commit seam and parks at its first
@@ -4317,9 +4317,42 @@ STM_TEST(send_walk_of_a_snapshot_holds_no_index_lock) {
     testpool_teardown(&tgt);
 }
 
+/* A zero root is an empty capture to a send as to a rollback and a clone, even when
+ * records of the live tree fall in its window: nothing else reads such a snapshot as
+ * the live tree. No fs path makes one (a dataset with records has a tree, and the
+ * capture takes its root); a record written behind the fs does. The control names the
+ * same dataset's own triple, one argument away. */
+STM_TEST(send_of_a_zero_root_never_reads_the_live_tree) {
+    testpool src; testpool_setup(&src, "zrl_src", POOL_UUID_SRC);
+    testpool zer; testpool_setup(&zer, "zrl_zer", POOL_UUID_TGT);
+    testpool own; testpool_setup(&own, "zrl_own", POOL_UUID_TGT);
+    uint8_t a[4096];
+    memset(a, 0x6B, sizeof a);
+    STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, a, sizeof a));
+    STM_ASSERT_OK(stm_fs_commit(src.fs));
+    stm_sync *sync = stm_fs_sync_for_test(src.fs);
+    stm_snapshot_index *sidx = stm_sync_snapshot_index(sync);
+    stm_dataset_entry de;
+    memset(&de, 0, sizeof de);
+    STM_ASSERT_OK(stm_dataset_lookup(stm_sync_dataset_index(sync), 1, &de));
+    STM_ASSERT(de.di_tree_root != 0);
+    const uint64_t txg = stm_sync_current_gen(sync);
+    uint64_t zero = 0, real = 0;
+    STM_ASSERT_OK(sr_snapshot_create(sidx, 1, "zero", 0, 0, NULL, txg, &zero));
+    STM_ASSERT_OK(sr_snapshot_create(sidx, 1, "real", de.di_tree_root, de.di_root_gen,
+                                     de.di_root_csum, txg, &real));
+    send_window_to(&src, &zer, 0, zero);
+    send_expect(&zer, 1, NULL, "a record of the live tree, in the zero root's window");
+    send_window_to(&src, &own, 0, real);
+    send_expect(&own, 1, a, "the same record, through the dataset's own root");
+    testpool_teardown(&src);
+    testpool_teardown(&zer);
+    testpool_teardown(&own);
+}
+
 /* A rollback's claim makes a send of the snapshot answer STM_EBUSY whatever
- * the snapshot holds: a captured tree, or none (a zero root, whose send
- * streams the live tree cut to its window). Unclaimed, both send. */
+ * the snapshot holds: a captured tree, or none (a zero root). Unclaimed, both
+ * send. */
 STM_TEST(send_of_a_claimed_snapshot_is_busy_whatever_its_tree) {
     testpool src; testpool_setup(&src, "cbt_src", POOL_UUID_SRC);
     uint8_t a[4096];

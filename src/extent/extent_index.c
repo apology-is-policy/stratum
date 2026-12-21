@@ -74,10 +74,9 @@
  * dataset index per call; lifetime is safe because the fs.c layer
  * holds fs->global SH/EX across every extent op, and a destroy, a
  * rollback, a clone's root stamp and a create's unwind, which retire a
- * dataset's engine, hold fs->global EX. Four callers run outside
+ * dataset's engine, hold fs->global EX. Three callers run outside
  * fs->global: the scrub's `stm_extent_lookup_by_paddr` and its second
- * look's `stm_extent_lookup_at_concurrent`, a tree-less snapshot's send,
- * `stm_extent_iter_ds`, and the login's promote asking
+ * look's `stm_extent_lookup_at_concurrent`, and the login's promote asking
  * `stm_extent_ds_has_cold`. Each resolves its engine inside an EBR pin and
  * reads it with the _concurrent scan, so an engine retired under it
  * stays alive until it leaves (stm_btree_engine_retire defers the free
@@ -2958,10 +2957,9 @@ static void ex_iter_emit_sorted(ex_collect_ctx *c, stm_extent_iter_cb cb, void *
     free(c->offs);
 }
 
-/* A tree-less snapshot's send walks outside every fs lock, so a rollback's
- * swap can retire the engine mid-walk (a destroy refuses a dataset with a
- * snapshot, and an unwound create has none; the walk would survive their
- * retires alike, and the race tests drive them). Each attempt resolves the
+/* Every caller today holds fs->global, which no retire runs beside. A walk
+ * outside it is safe too, and the race tests drive one beside a rollback's,
+ * a destroy's and an unwound create's retire. Each attempt resolves the
  * engine inside the pin that covers its scan, and the retire frees it only
  * past that pin; the index's lock keeps extent writers out, so the walk sees
  * every extent op whole. A retired engine still reads whole: a node a retirer

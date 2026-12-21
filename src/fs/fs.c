@@ -16205,9 +16205,9 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * OPEN — skips this slot, so the stamped triple survives untouched
      * to the dataset_index_commit. The engine stays CLOSED until the
      * next post-rollback access opens it lazily at the swapped root. */
-    /* A tree-less snapshot's send may be walking this engine outside the fs; it
-     * walks inside an EBR pin, so the retire frees the engine only once the
-     * walk has left it. */
+    /* The scrub or a login's has_cold may be reading this engine outside the fs,
+     * inside an EBR pin, so the retire frees the engine only once the read has
+     * left it. */
     s = STM_OK;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (fs->rollback_swap_hook)
