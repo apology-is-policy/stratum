@@ -43,6 +43,7 @@
 #include <stratum/btnode.h>
 #include <stratum/btree.h>
 #include <stratum/btree_store.h>
+#include <stratum/tree_home.h>
 #include <stratum/super.h>
 
 #include <pthread.h>
@@ -73,6 +74,7 @@ struct stm_cas_index {
     uint64_t          pool_uuid[2];
     uint64_t          device_uuid[2];
     bool              crypt_set;
+    stm_tree_home     home;            /* the root's tree, node by node */
     uint64_t          root_paddr;
     uint64_t          root_gen;
     uint8_t           root_csum[32];
@@ -203,6 +205,7 @@ stm_status stm_cas_index_create(uint64_t current_txg,
 
 void stm_cas_index_close(stm_cas_index *idx) {
     if (!idx) return;
+    stm_tree_home_close(&idx->home);
     free(idx->records);
     pthread_mutex_destroy(&idx->lock);
     free(idx);
@@ -541,53 +544,6 @@ static stm_status cas_decode_value(const uint8_t *in, size_t in_len,
     return STM_OK;
 }
 
-/* ---- btree_store vtable ---- */
-
-typedef struct {
-    stm_bootstrap *boot;
-    stm_bdev      *bdev;
-} cas_store_ctx;
-
-static stm_status cas_store_reserve(void *ctx_, uint64_t *out_paddr) {
-    cas_store_ctx *ctx = ctx_;
-    return stm_bootstrap_reserve(ctx->boot, STM_BOOTSTRAP_UNIT_BLOCKS,
-                                   /*hint_paddr=*/0, out_paddr);
-}
-
-static stm_status cas_store_free(void *ctx_, uint64_t paddr, uint64_t free_gen) {
-    cas_store_ctx *ctx = ctx_;
-    return stm_bootstrap_free(ctx->boot, paddr, STM_BOOTSTRAP_UNIT_BLOCKS,
-                                free_gen);
-}
-
-static stm_status cas_store_write(void *ctx_, uint64_t paddr,
-                                     const void *buf, size_t len) {
-    cas_store_ctx *ctx = ctx_;
-    if (stm_paddr_device(paddr) != 0) return STM_EINVAL;
-    uint64_t byte_offset = stm_paddr_offset(paddr) * (uint64_t)STM_UB_SIZE;
-    return stm_bdev_write(ctx->bdev, byte_offset, buf, len);
-}
-
-static stm_status cas_store_read(void *ctx_, uint64_t paddr,
-                                    void *buf, size_t len) {
-    cas_store_ctx *ctx = ctx_;
-    if (stm_paddr_device(paddr) != 0) return STM_EINVAL;
-    uint64_t byte_offset = stm_paddr_offset(paddr) * (uint64_t)STM_UB_SIZE;
-    return stm_bdev_read(ctx->bdev, byte_offset, buf, len);
-}
-
-static const stm_btree_store_vtable CAS_STORE_VT = {
-    .reserve = cas_store_reserve,
-    .free    = cas_store_free,
-    .write   = cas_store_write,
-    .read    = cas_store_read,
-};
-
-static inline cas_store_ctx cas_make_store_ctx(stm_cas_index *idx) {
-    cas_store_ctx c = { .boot = idx->boot, .bdev = idx->bdev };
-    return c;
-}
-
 static inline stm_btree_crypt_ctx cas_make_crypt_ctx(const stm_cas_index *idx) {
     stm_btree_crypt_ctx cx = { .metadata_key = idx->metadata_key };
     cx.pool_uuid[0]   = idx->pool_uuid[0];
@@ -648,32 +604,17 @@ stm_status stm_cas_index_get_gen(const stm_cas_index *idx,
     return STM_OK;
 }
 
-/* #791: report every bootstrap node the durable CAS index tree occupies, via
- * the same CAS_STORE_VT + crypt ctx stm_cas_index_commit's free_tree uses. The
+/* #791: report every bootstrap node the durable CAS index tree occupies. The
  * durable form is the serialized btree_store tree at idx->root_paddr (the
- * in-RAM record array is rebuilt from it); btree_store nodes are UNIT_BLOCKS. */
-struct cas_recon_relay { stm_reconcile_mark_fn fn; void *ctx; };
-static int cas_recon_cb(uint64_t paddr, void *p) {
-    struct cas_recon_relay *r = p;
-    r->fn(r->ctx, paddr, STM_BOOTSTRAP_UNIT_BLOCKS);
-    return 0;
-}
+ * in-RAM record array is rebuilt from it). */
 stm_status stm_cas_index_reconcile_mark(stm_cas_index *idx,
                                            stm_reconcile_mark_fn fn, void *ctx) {
     if (!idx || !fn) return STM_EINVAL;
     pthread_mutex_t *lock = cas_lock(idx);
     must_lock(lock);
-    stm_status s = STM_OK;
-    if (idx->root_paddr != 0) {
-        cas_store_ctx       sc = cas_make_store_ctx(idx);
-        stm_btree_crypt_ctx cx = cas_make_crypt_ctx(idx);
-        struct cas_recon_relay relay = { fn, ctx };
-        s = stm_btree_store_walk_paddrs(idx->root_paddr, idx->root_gen,
-                                          idx->root_csum, &CAS_STORE_VT, &sc, &cx,
-                                          cas_recon_cb, &relay);
-    }
+    stm_tree_home_mark(&idx->home, fn, ctx);
     must_unlock(lock);
-    return s;
+    return STM_OK;
 }
 
 static stm_status cas_build_btree_locked(const stm_cas_index *idx,
@@ -733,14 +674,14 @@ stm_status stm_cas_index_commit(stm_cas_index *idx,
         return bs;
     }
 
-    cas_store_ctx       sc = cas_make_store_ctx(idx);
+    stm_tree_home_begin(&idx->home, idx->boot, idx->bdev, 0);
     stm_btree_crypt_ctx cx = cas_make_crypt_ctx(idx);
 
     uint64_t new_paddr = 0;
     uint8_t  new_csum[32];
     stm_status ss = stm_btree_store_serialize(t, committed_gen,
                                                  /*tree_id=*/0u,
-                                                 &CAS_STORE_VT, &sc, &cx,
+                                                 &STM_TREE_HOME_VT, &idx->home, &cx,
                                                  &new_paddr, new_csum);
     stm_btree_mt_free(t);
     if (ss != STM_OK) {
@@ -748,33 +689,21 @@ stm_status stm_cas_index_commit(stm_cas_index *idx,
         return ss;
     }
 
-    #define CAS_ROLLBACK_RESERVE() \
-        do { (void)stm_btree_store_free_tree(new_paddr, committed_gen,  \
-                                                committed_gen, new_csum, \
-                                                &CAS_STORE_VT, &sc, &cx); \
-        } while (0)
-
-    if (idx->root_paddr != 0) {
-        stm_status fs = stm_btree_store_free_tree(idx->root_paddr,
-                                                     idx->root_gen,
-                                                     committed_gen,
-                                                     idx->root_csum,
-                                                     &CAS_STORE_VT, &sc, &cx);
-        if (fs != STM_OK) {
-            CAS_ROLLBACK_RESERVE();
-            must_unlock(&idx->lock);
-            return fs;
-        }
+    stm_status fs = stm_tree_home_free_nodes(&idx->home, committed_gen);
+    if (fs != STM_OK) {
+        (void)stm_tree_home_free_fresh(&idx->home, committed_gen);
+        must_unlock(&idx->lock);
+        return fs;
     }
 
     stm_status bsc = stm_bootstrap_commit(idx->boot, committed_gen);
     if (bsc != STM_OK) {
-        CAS_ROLLBACK_RESERVE();
+        (void)stm_tree_home_free_fresh(&idx->home, committed_gen);
         must_unlock(&idx->lock);
         return bsc;
     }
-    #undef CAS_ROLLBACK_RESERVE
 
+    stm_tree_home_take(&idx->home);
     idx->root_paddr = new_paddr;
     idx->root_gen   = committed_gen;
     memcpy(idx->root_csum, new_csum, 32);
@@ -875,12 +804,12 @@ stm_status stm_cas_index_load_at(stm_cas_index *idx,
         return ts;
     }
 
-    cas_store_ctx       sc = cas_make_store_ctx(idx);
+    stm_tree_home_begin(&idx->home, idx->boot, idx->bdev, 0);
     stm_btree_crypt_ctx cx = cas_make_crypt_ctx(idx);
 
     stm_status ds = stm_btree_store_deserialize(t, root_paddr, root_gen,
                                                    expected_csum,
-                                                   &CAS_STORE_VT, &sc, &cx);
+                                                   &STM_TREE_HOME_LOAD_VT, &idx->home, &cx);
     if (ds != STM_OK) {
         stm_btree_mt_free(t);
         must_unlock(&idx->lock);
@@ -919,6 +848,7 @@ stm_status stm_cas_index_load_at(stm_cas_index *idx,
         idx->current_txg = lc.max_gen;
     }
 
+    stm_tree_home_take_loaded(&idx->home);
     idx->root_paddr = root_paddr;
     idx->root_gen   = root_gen;
     memcpy(idx->root_csum, expected_csum, 32);
@@ -940,11 +870,12 @@ stm_status stm_cas_index_verify(const stm_cas_index *idx) {
         must_unlock(lock);
         return STM_OK;
     }
-    cas_store_ctx       sc = cas_make_store_ctx((stm_cas_index *)idx);
+    stm_tree_home home = { 0 };
+    stm_tree_home_begin(&home, idx->boot, idx->bdev, 0);
     stm_btree_crypt_ctx cx = cas_make_crypt_ctx(idx);
     stm_status vs = stm_btree_store_verify(idx->root_paddr, idx->root_gen,
                                               idx->root_csum,
-                                              &CAS_STORE_VT, &sc, &cx);
+                                              &STM_TREE_HOME_VT, &home, &cx);
     must_unlock(lock);
     return vs;
 }

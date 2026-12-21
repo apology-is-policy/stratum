@@ -27,6 +27,7 @@
 #include <stratum/btree_engine_testing.h>
 #endif
 #include <stratum/btree_store.h>
+#include <stratum/tree_home.h>
 #include <stratum/ebr.h>              /* stm_ebr_drain -- terminal reclaim at close */
 #include <stratum/engine_store.h>     /* 9.7-impl-1c STM_ENGINE_STORE_VT */
 #include <stratum/super.h>
@@ -197,6 +198,7 @@ struct stm_dataset_index {
 
     /* Durable root state (last persisted or last loaded). All zero
      * before any commit/load. */
+    stm_tree_home   home;           /* the root's tree, node by node */
     uint64_t        root_paddr;
     uint64_t        root_gen;
     uint8_t         root_csum[32];
@@ -518,6 +520,7 @@ void stm_dataset_index_close(stm_dataset_index *idx) {
     free(idx->damaged_why);
     free(idx->damaged_gone);
     free(idx->slots);
+    stm_tree_home_close(&idx->home);
     free(idx);
 }
 
@@ -1505,53 +1508,6 @@ static stm_status ds_decode_pool_defaults(const uint8_t *in, size_t in_len,
     return STM_OK;
 }
 
-/* ---- btree_store vtable: bridge to bootstrap + bdev on device 0. ---- */
-
-typedef struct {
-    stm_bootstrap *boot;
-    stm_bdev      *bdev;
-} ds_store_ctx;
-
-static stm_status ds_store_reserve(void *ctx_, uint64_t *out_paddr) {
-    ds_store_ctx *ctx = ctx_;
-    return stm_bootstrap_reserve(ctx->boot, STM_BOOTSTRAP_UNIT_BLOCKS,
-                                   /*hint_paddr=*/0, out_paddr);
-}
-
-static stm_status ds_store_free(void *ctx_, uint64_t paddr, uint64_t free_gen) {
-    ds_store_ctx *ctx = ctx_;
-    return stm_bootstrap_free(ctx->boot, paddr, STM_BOOTSTRAP_UNIT_BLOCKS,
-                                free_gen);
-}
-
-static stm_status ds_store_write(void *ctx_, uint64_t paddr,
-                                    const void *buf, size_t len) {
-    ds_store_ctx *ctx = ctx_;
-    if (stm_paddr_device(paddr) != 0) return STM_EINVAL;
-    uint64_t byte_offset = stm_paddr_offset(paddr) * (uint64_t)STM_UB_SIZE;
-    return stm_bdev_write(ctx->bdev, byte_offset, buf, len);
-}
-
-static stm_status ds_store_read(void *ctx_, uint64_t paddr,
-                                   void *buf, size_t len) {
-    ds_store_ctx *ctx = ctx_;
-    if (stm_paddr_device(paddr) != 0) return STM_EINVAL;
-    uint64_t byte_offset = stm_paddr_offset(paddr) * (uint64_t)STM_UB_SIZE;
-    return stm_bdev_read(ctx->bdev, byte_offset, buf, len);
-}
-
-static const stm_btree_store_vtable DS_STORE_VT = {
-    .reserve = ds_store_reserve,
-    .free    = ds_store_free,
-    .write   = ds_store_write,
-    .read    = ds_store_read,
-};
-
-static inline ds_store_ctx ds_make_store_ctx(stm_dataset_index *idx) {
-    ds_store_ctx c = { .boot = idx->boot, .bdev = idx->bdev };
-    return c;
-}
-
 static inline stm_btree_crypt_ctx ds_make_crypt_ctx(const stm_dataset_index *idx) {
     stm_btree_crypt_ctx cx = { .metadata_key = idx->metadata_key };
     cx.pool_uuid[0]   = idx->pool_uuid[0];
@@ -2442,14 +2398,7 @@ stm_status stm_dataset_index_reconcile_mark(stm_dataset_index *idx,
     must_lock(&idx->lock);
     stm_status s = STM_OK;
 
-    if (idx->root_paddr != 0) {
-        ds_store_ctx        sc = ds_make_store_ctx(idx);
-        stm_btree_crypt_ctx cx = ds_make_crypt_ctx(idx);
-        struct ds_recon_relay relay = { fn, ctx, STM_BOOTSTRAP_UNIT_BLOCKS };
-        s = stm_btree_store_walk_paddrs(idx->root_paddr, idx->root_gen,
-                                          idx->root_csum, &DS_STORE_VT, &sc, &cx,
-                                          ds_recon_cb, &relay);
-    }
+    stm_tree_home_mark(&idx->home, fn, ctx);
 
     /* A tree whose walk meets damage cannot be marked whole, and a sweep
      * would free its unmarked nodes for the next allocation to overwrite:
@@ -2592,14 +2541,14 @@ stm_status stm_dataset_index_commit(stm_dataset_index *idx,
         return bs;
     }
 
-    ds_store_ctx       sc = ds_make_store_ctx(idx);
+    stm_tree_home_begin(&idx->home, idx->boot, idx->bdev, 0);
     stm_btree_crypt_ctx cx = ds_make_crypt_ctx(idx);
 
     uint64_t new_paddr = 0;
     uint8_t  new_csum[32];
     stm_status ss = stm_btree_store_serialize(t, committed_gen,
                                                  /*tree_id=*/0u,
-                                                 &DS_STORE_VT, &sc, &cx,
+                                                 &STM_TREE_HOME_VT, &idx->home, &cx,
                                                  &new_paddr, new_csum);
     /* The materialized btree is no longer needed once serialized;
      * btree_store has copied bytes into the on-disk nodes. */
@@ -2609,39 +2558,25 @@ stm_status stm_dataset_index_commit(stm_dataset_index *idx,
         return ss;
     }
 
-    /* R15 F2 P1 parallel: rollback helper for failure paths after a
-     * successful reserve+write but before commit completes. Symmetric
-     * to alloc_roots's AR_ROLLBACK_RESERVE. */
-    #define DS_ROLLBACK_RESERVE() \
-        do { (void)stm_btree_store_free_tree(new_paddr, committed_gen,  \
-                                                committed_gen, new_csum, \
-                                                &DS_STORE_VT, &sc, &cx); \
-        } while (0)
-
-    /* Defer-free the prior root's nodes. */
-    if (idx->root_paddr != 0) {
-        stm_status fs = stm_btree_store_free_tree(idx->root_paddr,
-                                                     idx->root_gen,
-                                                     committed_gen,
-                                                     idx->root_csum,
-                                                     &DS_STORE_VT, &sc, &cx);
-        if (fs != STM_OK) {
-            DS_ROLLBACK_RESERVE();
-            must_unlock(&idx->lock);
-            return fs;
-        }
+    /* Defer-free the prior root's nodes. A failure from here on frees the
+     * new tree instead (R15 F2 P1): the retry reserves another. */
+    stm_status fs = stm_tree_home_free_nodes(&idx->home, committed_gen);
+    if (fs != STM_OK) {
+        (void)stm_tree_home_free_fresh(&idx->home, committed_gen);
+        must_unlock(&idx->lock);
+        return fs;
     }
 
     /* Bootstrap commit so our reserve + free are durable. Idempotent
      * at the same gen — symmetric to alloc_roots_commit. */
     stm_status bsc = stm_bootstrap_commit(idx->boot, committed_gen);
     if (bsc != STM_OK) {
-        DS_ROLLBACK_RESERVE();
+        (void)stm_tree_home_free_fresh(&idx->home, committed_gen);
         must_unlock(&idx->lock);
         return bsc;
     }
-    #undef DS_ROLLBACK_RESERVE
 
+    stm_tree_home_take(&idx->home);
     idx->root_paddr = new_paddr;
     idx->root_gen   = committed_gen;
     memcpy(idx->root_csum, new_csum, 32);
@@ -2867,12 +2802,12 @@ stm_status stm_dataset_index_load_at(stm_dataset_index *idx,
         return ts;
     }
 
-    ds_store_ctx       sc = ds_make_store_ctx(idx);
+    stm_tree_home_begin(&idx->home, idx->boot, idx->bdev, 0);
     stm_btree_crypt_ctx cx = ds_make_crypt_ctx(idx);
 
     stm_status ds = stm_btree_store_deserialize(t, root_paddr, root_gen,
                                                    expected_csum,
-                                                   &DS_STORE_VT, &sc, &cx);
+                                                   &STM_TREE_HOME_LOAD_VT, &idx->home, &cx);
     if (ds != STM_OK) {
         stm_btree_mt_free(t);
         must_unlock(&idx->lock);
@@ -2950,6 +2885,7 @@ stm_status stm_dataset_index_load_at(stm_dataset_index *idx,
         idx->current_txg = lc.max_created_txg;
     }
 
+    stm_tree_home_take_loaded(&idx->home);
     idx->root_paddr = root_paddr;
     idx->root_gen   = root_gen;
     memcpy(idx->root_csum, expected_csum, 32);
@@ -2983,13 +2919,12 @@ stm_status stm_dataset_index_verify(const stm_dataset_index *idx) {
         must_unlock(lock);
         return STM_OK;   /* no commit yet */
     }
-    /* The store-context structs aren't const-friendly; we hold the lock
-     * for the duration so the cast is benign. */
-    ds_store_ctx       sc = ds_make_store_ctx((stm_dataset_index *)idx);
+    stm_tree_home home = { 0 };
+    stm_tree_home_begin(&home, idx->boot, idx->bdev, 0);
     stm_btree_crypt_ctx cx = ds_make_crypt_ctx(idx);
     stm_status vs = stm_btree_store_verify(idx->root_paddr, idx->root_gen,
                                               idx->root_csum,
-                                              &DS_STORE_VT, &sc, &cx);
+                                              &STM_TREE_HOME_VT, &home, &cx);
     must_unlock(lock);
     return vs;
 }

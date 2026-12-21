@@ -56,6 +56,7 @@
 #include <stratum/btnode.h>
 #include <stratum/btree.h>
 #include <stratum/btree_store.h>
+#include <stratum/tree_home.h>
 #include <stratum/crypto.h>
 #include <stratum/sdarray.h>
 #include <stratum/super.h>
@@ -154,13 +155,13 @@ struct stm_alloc {
     uint64_t        singletons;
 
     /* Chunk 5d: most-recently-persisted tree root paddr. 0 if no tree
-     * has been committed yet. Used to free the previous snapshot's
-     * nodes on the next commit. */
+     * has been committed yet. */
     uint64_t        current_tree_root;
+    stm_tree_home   home;       /* that tree, node by node */
 
     /* P4-3b: gen at which current_tree_root's nodes were serialized.
-     * Needed to reconstruct the AEAD nonce when free_tree-ing that
-     * subtree on the NEXT commit. Set by stm_alloc_load_tree_at to
+     * Needed to reconstruct the AEAD nonce when that tree is read back
+     * (stm_alloc_verify). Set by stm_alloc_load_tree_at to
      * root_gen (= ub_gen at mount). Updated by stm_alloc_commit to
      * the committed_gen after a successful serialize. Meaningless
      * when current_tree_root == 0. */
@@ -185,7 +186,7 @@ struct stm_alloc {
 
     /* R7c P2-5: set by reserve/free/ref; cleared on commit. When
      * commit runs with !tree_dirty and a root already on disk, the
-     * free_tree + serialize round-trip is skipped — bootstrap_commit
+     * free + serialize of the tree is skipped — bootstrap_commit
      * still runs to persist bootstrap-internal state. */
     bool            tree_dirty;
 
@@ -560,83 +561,6 @@ static stm_status accel_ensure_fresh_locked(stm_alloc *a)
 }
 
 /* ========================================================================= */
-/* Store vtable: bridge stm_btree_store to stm_bootstrap + stm_bdev.          */
-/* ========================================================================= */
-
-typedef struct {
-    stm_bootstrap *boot;
-    stm_bdev      *bdev;
-    uint16_t       device_id;  /* R15 F1 P0: stamped into paddrs so per-
-                                  * device tree nodes get unique AEAD
-                                  * nonces. See comment on store_reserve. */
-} store_ctx;
-
-/*
- * R15 F1 (P0) fix: metadata-node AEAD nonce construction in
- * btree_store/crypt.c:build_nonce is (paddr || gen || pool_uuid).
- * Without this stamp, two per-device alloc trees reserving from
- * their respective bootstraps would get paddrs with device bits 0
- * (stm_bootstrap stamps device=0 unconditionally in unit_to_paddr).
- * Identical paddrs across devices + same gen + same pool_uuid +
- * same metadata_key → NONCE REUSE under AEGIS-256, catastrophic.
- *
- * Fix: post-process the bootstrap's raw paddr to stamp the owning
- * device_id into the top 16 bits. Every tree-node AEAD nonce is
- * then unique per device even when per-device bootstrap offsets
- * coincide. The symmetric strip-and-validate happens at store_write/
- * read/free (strip device_id before handing the offset back to
- * bootstrap, which is device-ignorant).
- */
-static stm_status store_reserve(void *ctx_, uint64_t *out_paddr)
-{
-    store_ctx *ctx = ctx_;
-    uint64_t raw = 0;
-    stm_status s = stm_bootstrap_reserve(ctx->boot, STM_BOOTSTRAP_UNIT_BLOCKS,
-                                            /*hint_paddr=*/0, &raw);
-    if (s != STM_OK) return s;
-    /* Bootstrap returns (device=0, offset=N). Re-stamp the owning
-     * device_id so tree-node paddrs differ across devices. */
-    *out_paddr = stm_paddr_make(ctx->device_id, stm_paddr_offset(raw));
-    return STM_OK;
-}
-
-static stm_status store_free(void *ctx_, uint64_t paddr, uint64_t free_gen)
-{
-    store_ctx *ctx = ctx_;
-    if (stm_paddr_device(paddr) != ctx->device_id) return STM_EINVAL;
-    /* Bootstrap is device-ignorant; hand it the (device=0, offset)
-     * form it understands. */
-    uint64_t boot_paddr = stm_paddr_make(0, stm_paddr_offset(paddr));
-    return stm_bootstrap_free(ctx->boot, boot_paddr, STM_BOOTSTRAP_UNIT_BLOCKS,
-                                free_gen);
-}
-
-static stm_status store_write(void *ctx_, uint64_t paddr,
-                                const void *buf, size_t len)
-{
-    store_ctx *ctx = ctx_;
-    if (stm_paddr_device(paddr) != ctx->device_id) return STM_EINVAL;
-    uint64_t byte_offset = stm_paddr_offset(paddr) * (uint64_t)STM_UB_SIZE;
-    return stm_bdev_write(ctx->bdev, byte_offset, buf, len);
-}
-
-static stm_status store_read(void *ctx_, uint64_t paddr,
-                               void *buf, size_t len)
-{
-    store_ctx *ctx = ctx_;
-    if (stm_paddr_device(paddr) != ctx->device_id) return STM_EINVAL;
-    uint64_t byte_offset = stm_paddr_offset(paddr) * (uint64_t)STM_UB_SIZE;
-    return stm_bdev_read(ctx->bdev, byte_offset, buf, len);
-}
-
-static const stm_btree_store_vtable ALLOC_STORE_VT = {
-    .reserve = store_reserve,
-    .free    = store_free,
-    .write   = store_write,
-    .read    = store_read,
-};
-
-/* ========================================================================= */
 /* Data-area geometry.                                                        */
 /* ========================================================================= */
 
@@ -984,10 +908,10 @@ stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
         alloc_unlock(a);
         return s;
     }
-    store_ctx scx = { .boot = a->boot, .bdev = a->bdev, .device_id = a->device_id };
+    stm_tree_home_begin(&a->home, a->boot, a->bdev, a->device_id);
     s = stm_btree_store_deserialize(loaded, root_paddr, root_gen,
-                                                 expected_root_csum,
-                                                 &ALLOC_STORE_VT, &scx, &cx);
+                                    expected_root_csum,
+                                    &STM_TREE_HOME_LOAD_VT, &a->home, &cx);
     /* The pending list and the counters are taken from the tree read before
      * anything of the handle's is replaced: an entry that cannot be right, or
      * no memory for one more, fails the load and changes nothing.
@@ -1024,6 +948,7 @@ stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
 
     stm_btree_mt_free(a->tree);
     a->tree = loaded;
+    stm_tree_home_take_loaded(&a->home);
     pending_entries_free(a->pending_head);
     a->pending_head     = pending;
     a->pending_count    = n_pending;
@@ -1063,36 +988,15 @@ stm_status stm_alloc_get_tree_root(const stm_alloc *a,
 }
 
 /* #791: report every bootstrap node the durable data-allocator tree occupies,
- * so the mount reconcile keeps it (vs sweeping it as an orphan). Walks the SAME
- * durable tree stm_alloc_commit's free_tree would walk (current_tree_root) via
- * the same ALLOC_STORE_VT + crypt ctx; each btree_store node is UNIT_BLOCKS. */
-struct alloc_recon_relay { stm_reconcile_mark_fn fn; void *ctx; };
-static int alloc_recon_cb(uint64_t paddr, void *p) {
-    struct alloc_recon_relay *r = p;
-    r->fn(r->ctx, paddr, STM_BOOTSTRAP_UNIT_BLOCKS);
-    return 0;
-}
+ * so the mount reconcile keeps it (vs sweeping it as an orphan). */
 stm_status stm_alloc_reconcile_mark(stm_alloc *a,
                                        stm_reconcile_mark_fn fn, void *ctx)
 {
     if (!a || !fn) return STM_EINVAL;
     pthread_mutex_lock(&a->lock);
-    stm_status s = STM_OK;
-    if (a->current_tree_root != 0) {
-        stm_btree_crypt_ctx cx;
-        if (!build_crypt_ctx_locked(a, &cx)) {
-            alloc_unlock(a);
-            return STM_EINVAL;
-        }
-        store_ctx scx = { .boot = a->boot, .bdev = a->bdev,
-                          .device_id = a->device_id };
-        struct alloc_recon_relay relay = { fn, ctx };
-        s = stm_btree_store_walk_paddrs(a->current_tree_root, a->current_tree_gen,
-                                          a->current_tree_csum, &ALLOC_STORE_VT,
-                                          &scx, &cx, alloc_recon_cb, &relay);
-    }
+    stm_tree_home_mark(&a->home, fn, ctx);
     alloc_unlock(a);
-    return s;
+    return STM_OK;
 }
 
 stm_status stm_alloc_get_tree_gen(const stm_alloc *a, uint64_t *out_root_gen)
@@ -1206,6 +1110,7 @@ void stm_alloc_close(stm_alloc *a)
     free(a->whole_starts);
     if (a->pins) stm_btree_mt_free(a->pins);
     if (a->tree) stm_btree_mt_free(a->tree);
+    stm_tree_home_close(&a->home);
     if (a->boot) stm_bootstrap_close(a->boot);
     /* P4-3b: wipe key material. stm_ct_memzero is the compiler-
      * cannot-optimize-away variant; uuids are public so ordinary
@@ -2129,7 +2034,7 @@ stm_status stm_alloc_commit(stm_alloc *a, uint64_t committed_gen)
     /* R7c P2-5: skip the tree rewrite when nothing logical has
      * changed since the last commit. The bootstrap pool still
      * commits (to advance its bitmap_gen and drain its own PENDING
-     * list), but we don't churn through free_tree + serialize +
+     * list), but we don't churn through free + serialize +
      * user_data update for a quiescent tree. */
     uint64_t new_root = a->current_tree_root;
     uint64_t new_gen  = a->current_tree_gen;
@@ -2148,29 +2053,16 @@ stm_status stm_alloc_commit(stm_alloc *a, uint64_t committed_gen)
             return STM_EINVAL;
         }
 
-        store_ctx scx = { .boot = a->boot, .bdev = a->bdev, .device_id = a->device_id };
-
-        if (a->current_tree_root != 0) {
-            /* P4-3b: free_tree needs the gen at which the OLD tree
-             * was encrypted (current_tree_gen), NOT committed_gen.
-             * R9 P1-2: pass the OLD tree's bp_csum so free_tree
-             * Merkle-verifies before decrypt. */
-            stm_status fs = stm_btree_store_free_tree(a->current_tree_root,
-                                                        a->current_tree_gen,
-                                                        committed_gen,
-                                                        a->current_tree_csum,
-                                                        &ALLOC_STORE_VT, &scx,
-                                                        &cx);
-            if (fs != STM_OK) {
-                alloc_unlock(a);
-                return fs;
-            }
+        stm_tree_home_begin(&a->home, a->boot, a->bdev, a->device_id);
+        stm_status fs = stm_tree_home_free_nodes(&a->home, committed_gen);
+        if (fs != STM_OK) {
+            alloc_unlock(a);
+            return fs;
         }
 
         stm_status ss = stm_btree_store_serialize(a->tree, committed_gen,
                                                     /*tree_id=*/0,
-                                                    &ALLOC_STORE_VT, &scx,
-                                                    &cx,
+                                                    &STM_TREE_HOME_VT, &a->home, &cx,
                                                     &new_root, new_csum);
         if (ss != STM_OK) {
             alloc_unlock(a);
@@ -2187,7 +2079,11 @@ stm_status stm_alloc_commit(stm_alloc *a, uint64_t committed_gen)
     /* Commit the bootstrap pool — persists bitmap + (if we wrote it)
      * new user_data. */
     stm_status s = stm_bootstrap_commit(a->boot, committed_gen);
+    if (s != STM_OK && persist_tree)
+        /* The retry reserves anew: these would be claimed for good. */
+        (void)stm_tree_home_free_fresh(&a->home, committed_gen);
     if (s == STM_OK) {
+        if (persist_tree) stm_tree_home_take(&a->home);
         a->current_tree_root = new_root;
         a->current_tree_gen  = new_gen;
         memcpy(a->current_tree_csum, new_csum, 32);
@@ -2356,11 +2252,12 @@ stm_status stm_alloc_verify(const stm_alloc *a)
         return STM_EINVAL;
     }
 
-    store_ctx scx = { .boot = a->boot, .bdev = a->bdev, .device_id = a->device_id };
+    stm_tree_home home = { 0 };
+    stm_tree_home_begin(&home, a->boot, a->bdev, a->device_id);
     stm_status s = stm_btree_store_verify(a->current_tree_root,
                                             a->current_tree_gen,
                                             a->current_tree_csum,
-                                            &ALLOC_STORE_VT, &scx, &cx);
+                                            &STM_TREE_HOME_VT, &home, &cx);
     alloc_unlock(ma);
     return s;
 }

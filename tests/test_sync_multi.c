@@ -1552,8 +1552,7 @@ STM_TEST(sync_multi_ub_points_at_alloc_roots) {
 /* Multi-cycle commit + remount: verifies that across several
  * reserve→commit→remount cycles, the roots object tracks each
  * commit's alloc tree root correctly and the pool remains mountable.
- * Specifically checks the free_tree-on-old-roots path exercised at
- * every non-first commit. */
+ * Every commit but the first frees the roots tree before it. */
 STM_TEST(sync_multi_alloc_roots_multi_commit_cycle) {
     make_paths("roots_multi");
     stm_bdev *bds[NDEV] = {0};
@@ -1568,9 +1567,8 @@ STM_TEST(sync_multi_alloc_roots_multi_commit_cycle) {
     STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
 
     /* 5 reserve+commit cycles. Each commit frees the prior roots
-     * object's node + writes a new one. Errors in free_tree's Merkle
-     * decrypt under a wrong gen/key would surface as STM_ECORRUPT
-     * / STM_EBADTAG and fail the test. */
+     * object's node and writes a new one; the remount below reads the
+     * last, and fails on a wrong gen or key. */
     for (int i = 0; i < 5; i++) {
         uint64_t p = 0;
         STM_ASSERT_OK(stm_alloc_reserve(a, 4u + (uint64_t)i, 0, &p));
@@ -1584,7 +1582,7 @@ STM_TEST(sync_multi_alloc_roots_multi_commit_cycle) {
 
     /* Remount, reserve once more, commit — the roots-object's load_at
      * chain must succeed; the subsequent commit frees the just-loaded
-     * roots root (exercising free_tree at the post-mount-claim gen). */
+     * roots root, at the gen after the mount's claim. */
     open_bdevs(bds);
     pool = make_multi_pool(bds);
     stm_alloc *a2 = NULL;
@@ -1683,7 +1681,7 @@ STM_TEST(sync_multi_mount_refuses_v5_ub) {
  * per-device alloc trees. Pre-fix, the first tree-node paddr on
  * each device would be IDENTICAL (bootstrap stamps device=0
  * unconditionally), producing (paddr, gen, pool_uuid) nonce reuse
- * under the shared metadata_key. Post-fix, alloc's store_reserve
+ * under the shared metadata_key. Post-fix, tree_home.c's reserve
  * stamps device_id into the top 16 paddr bits. This test verifies
  * the on-disk bootstrap bitmaps on different devices are reachable
  * by their own device-stamped paddrs and that the alloc trees
@@ -4017,7 +4015,7 @@ STM_TEST(sync_multi_a_newer_builds_uberblock_on_one_device_refuses_the_open) {
 static uint64_t gen_copy_off(uint64_t gen, uint32_t li)
 {
     uint64_t lo[STM_LABELS_PER_DEVICE];
-    STM_ASSERT_OK(stm_label_offsets(TEST_DEVICE_BYTES, lo));
+    STM_ASSERT_OK(stm_label_offsets(g_dev_bytes, lo));
     return lo[li] + (gen % STM_UB_SLOTS_PER_LABEL) * (uint64_t)STM_UB_SIZE;
 }
 
@@ -4321,7 +4319,7 @@ static size_t tree_nodes_free(stm_alloc *a)
 /* Device 1's allocator tree, grown past one node (some 5400 entries to a
  * node: the devices must be larger than TEST_DEVICE_BYTES), then one more
  * commit. The alloc writes its tree whole at a commit that changes it
- * (stm_alloc_commit: free_tree, serialize). */
+ * (stm_alloc_commit). */
 static void grow_dev1_tree(stm_alloc *a1, stm_sync *s)
 {
     for (int round = 0; round < 40; round++) {
@@ -5080,9 +5078,18 @@ STM_TEST(sync_multi_open_counts_a_device_read_zero_then_unreadable_unknown) {
  * remounts and commits. Swept, the entries named free nodes that the next
  * stage cleared again under whatever reserve took them. Control, one
  * variable away: the alloc reopened blank, whose open never saw those
- * frees, has them reclaimed. */
-static void attach_carried_over_leg(bool reopen, const char *tag)
+ * frees, has them reclaimed.
+ *
+ * And carried over a commit that failed at its final: its frees are of the
+ * tree the pool still names. The attach takes them back, so a commit that
+ * changes nothing on the device leaves that tree allocated, and one that
+ * changes it finds its nodes to free. */
+static stm_status rr_commit_failing(stm_sync *s, stm_bdev *b[NDEV],
+                                    bool reservation, unsigned mask);
+typedef enum { CO_REOPENED, CO_CARRIED, CO_OVER_A_FAILURE } co_leg;
+static void attach_carried_over_leg(co_leg leg, const char *tag)
 {
+    const bool reopen = leg == CO_REOPENED;
     stm_bdev *bds[NDEV] = {0};
     stm_alloc *as[NDEV] = {0};
     stm_pool *pool = NULL;
@@ -5090,6 +5097,11 @@ static void attach_carried_over_leg(bool reopen, const char *tag)
     g_dev_bytes = UINT64_C(128) * 1024u * 1024u;
     setup_mirror_pool(2, tag, bds, as, &pool, &s);
     grow_dev1_tree(as[1], s);
+    if (leg == CO_OVER_A_FAILURE) {
+        uint64_t p = 0;
+        STM_ASSERT_OK(stm_alloc_reserve(as[1], 1u, 0, &p));
+        STM_ASSERT(rr_commit_failing(s, bds, false, 0x7u) != STM_OK);
+    }
     stm_bootstrap_stats before, after;
     STM_ASSERT_OK(stm_bootstrap_stats_get(stm_alloc_bootstrap(as[1]), &before));
     STM_ASSERT(before.pending_nodes > 0);
@@ -5110,6 +5122,16 @@ static void attach_carried_over_leg(bool reopen, const char *tag)
     if (reopen) {
         STM_ASSERT_EQ(after.pending_nodes, 0u);
         STM_ASSERT(after.allocated_nodes < before.allocated_nodes);
+    } else if (leg == CO_OVER_A_FAILURE) {
+        STM_ASSERT(after.pending_nodes < before.pending_nodes);
+        uint64_t p = 0;
+        STM_ASSERT_OK(stm_alloc_reserve(as[0], 1u, 0, &p));
+        STM_ASSERT_OK(stm_sync_commit(rs));
+        g_tree_n = 0;
+        g_tree_units = 0;
+        STM_ASSERT_OK(stm_alloc_reconcile_mark(as[1], collect_tree_paddr, NULL));
+        STM_ASSERT(g_tree_n > 0);
+        STM_ASSERT_EQ(tree_nodes_free(as[1]), 0u);
     } else {
         STM_ASSERT_EQ(after.pending_nodes, before.pending_nodes);
         STM_ASSERT_EQ(after.allocated_nodes, before.allocated_nodes);
@@ -5144,8 +5166,12 @@ static void attach_carried_over_leg(bool reopen, const char *tag)
 }
 
 STM_TEST(sync_multi_attach_keeps_a_carried_over_allocs_pending_frees) {
-    attach_carried_over_leg(true, "cofresh");
-    attach_carried_over_leg(false, "cocarry");
+    attach_carried_over_leg(CO_REOPENED, "cofresh");
+    attach_carried_over_leg(CO_CARRIED, "cocarry");
+}
+
+STM_TEST(sync_multi_attach_takes_back_the_frees_of_a_failed_commit) {
+    attach_carried_over_leg(CO_OVER_A_FAILURE, "cofailed");
 }
 
 /* ========================================================================= */

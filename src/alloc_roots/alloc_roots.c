@@ -26,6 +26,7 @@
 #include <stratum/btnode.h>
 #include <stratum/btree.h>
 #include <stratum/btree_store.h>
+#include <stratum/tree_home.h>
 #include <stratum/super.h>
 
 #include <stdlib.h>
@@ -52,6 +53,7 @@ struct stm_alloc_roots {
 
     /* Durable root state (last-persisted or last-loaded). Both zero
      * before any commit/load. */
+    stm_tree_home   home;           /* the root's tree, node by node */
     uint64_t        root_paddr;
     uint64_t        root_gen;       /* AEAD gen for the durable root */
     uint8_t         root_csum[32];
@@ -123,64 +125,6 @@ static stm_status decode_val(const uint8_t *in, size_t in_len,
     return STM_OK;
 }
 
-/* ========================================================================= */
-/* btree_store vtable: bridge to bootstrap + bdev on device 0.                */
-/* ========================================================================= */
-
-typedef struct {
-    stm_bootstrap *boot;
-    stm_bdev      *bdev;
-} store_ctx;
-
-static stm_status store_reserve(void *ctx_, uint64_t *out_paddr)
-{
-    store_ctx *ctx = ctx_;
-    return stm_bootstrap_reserve(ctx->boot, STM_BOOTSTRAP_UNIT_BLOCKS,
-                                   /*hint_paddr=*/0, out_paddr);
-}
-
-static stm_status store_free(void *ctx_, uint64_t paddr, uint64_t free_gen)
-{
-    store_ctx *ctx = ctx_;
-    return stm_bootstrap_free(ctx->boot, paddr, STM_BOOTSTRAP_UNIT_BLOCKS,
-                                free_gen);
-}
-
-static stm_status store_write(void *ctx_, uint64_t paddr,
-                                const void *buf, size_t len)
-{
-    store_ctx *ctx = ctx_;
-    /* Roots object lives on device 0; any paddr handed to us by
-     * btree_store_serialize via our reserve vtable came from
-     * stm_bootstrap_reserve → always device 0. A non-zero device bit
-     * here would indicate a btree_store bug. */
-    if (stm_paddr_device(paddr) != 0) return STM_EINVAL;
-    uint64_t byte_offset = stm_paddr_offset(paddr) * (uint64_t)STM_UB_SIZE;
-    return stm_bdev_write(ctx->bdev, byte_offset, buf, len);
-}
-
-static stm_status store_read(void *ctx_, uint64_t paddr,
-                               void *buf, size_t len)
-{
-    store_ctx *ctx = ctx_;
-    if (stm_paddr_device(paddr) != 0) return STM_EINVAL;
-    uint64_t byte_offset = stm_paddr_offset(paddr) * (uint64_t)STM_UB_SIZE;
-    return stm_bdev_read(ctx->bdev, byte_offset, buf, len);
-}
-
-static const stm_btree_store_vtable ROOTS_STORE_VT = {
-    .reserve = store_reserve,
-    .free    = store_free,
-    .write   = store_write,
-    .read    = store_read,
-};
-
-static inline store_ctx make_store_ctx(stm_alloc_roots *r)
-{
-    store_ctx c = { .boot = r->boot, .bdev = r->bdev };
-    return c;
-}
-
 static inline stm_btree_crypt_ctx make_crypt_ctx(const stm_alloc_roots *r)
 {
     stm_btree_crypt_ctx cx = { .metadata_key = r->metadata_key };
@@ -232,6 +176,7 @@ void stm_alloc_roots_close(stm_alloc_roots *r)
 {
     if (!r) return;
     if (r->tree) stm_btree_mt_free(r->tree);
+    stm_tree_home_close(&r->home);
     free(r);
 }
 
@@ -419,14 +364,25 @@ stm_status stm_alloc_roots_load_at(stm_alloc_roots *r,
     if (root_paddr == 0) return STM_EINVAL;
     if (!r->crypt_set)   return STM_EINVAL;
 
-    store_ctx sc = make_store_ctx(r);
+    stm_tree_home_begin(&r->home, r->boot, r->bdev, 0);
     stm_btree_crypt_ctx cx = make_crypt_ctx(r);
 
-    stm_status ds = stm_btree_store_deserialize(r->tree, root_paddr, root_gen,
-                                                   expected_csum,
-                                                   &ROOTS_STORE_VT, &sc, &cx);
+    /* The tree read is the whole content, and what was there stays until all of
+     * it is read. */
+    stm_btree_mt *loaded = NULL;
+    stm_btree_opts opts = stm_btree_opts_default();
+    stm_status ds = stm_btree_mt_new(&opts, &loaded);
     if (ds != STM_OK) return ds;
+    ds = stm_btree_store_deserialize(loaded, root_paddr, root_gen, expected_csum,
+                                     &STM_TREE_HOME_LOAD_VT, &r->home, &cx);
+    if (ds != STM_OK) {
+        stm_btree_mt_free(loaded);
+        return ds;
+    }
 
+    stm_btree_mt_free(r->tree);
+    r->tree = loaded;
+    stm_tree_home_take_loaded(&r->home);
     r->root_paddr = root_paddr;
     r->root_gen   = root_gen;
     memcpy(r->root_csum, expected_csum, 32);
@@ -450,14 +406,14 @@ stm_status stm_alloc_roots_commit(stm_alloc_roots *r, uint64_t committed_gen,
         return STM_OK;
     }
 
-    store_ctx sc = make_store_ctx(r);
+    stm_tree_home_begin(&r->home, r->boot, r->bdev, 0);
     stm_btree_crypt_ctx cx = make_crypt_ctx(r);
 
     uint64_t new_paddr = 0;
     uint8_t  new_csum[32];
     stm_status ss = stm_btree_store_serialize(r->tree, committed_gen,
                                                  /*tree_id=*/0u,
-                                                 &ROOTS_STORE_VT, &sc, &cx,
+                                                 &STM_TREE_HOME_VT, &r->home, &cx,
                                                  &new_paddr, new_csum);
     if (ss != STM_OK) return ss;
 
@@ -466,34 +422,21 @@ stm_status stm_alloc_roots_commit(stm_alloc_roots *r, uint64_t committed_gen,
      * A naive retry would reserve a DIFFERENT fresh paddr and
      * permanently leak the first one. Free it before returning so
      * retry-land sees it as pending → sweepable at the next
-     * committed_gen+1. rollback_reserve is a local helper to keep
-     * this DRY across the three failure points below. */
-    #define AR_ROLLBACK_RESERVE() \
-        do { (void)stm_btree_store_free_tree(new_paddr, committed_gen,  \
-                                                committed_gen, new_csum, \
-                                                &ROOTS_STORE_VT, &sc, &cx); \
-        } while (0)
+     * committed_gen+1. */
 
     /* Defer-free the prior root's nodes. Mirrors alloc's pattern:
      * on a mount-claim gen bump with no mutation the old root is
      * preserved (short-circuit above), so a free here is safe only
-     * when a new root has been emitted. `r->root_gen` is the AEAD
-     * gen the old tree was encrypted with — needed to decrypt its
-     * nodes for the free walk. */
-    if (r->root_paddr != 0) {
-        stm_status fs = stm_btree_store_free_tree(r->root_paddr, r->root_gen,
-                                                     committed_gen,
-                                                     r->root_csum,
-                                                     &ROOTS_STORE_VT, &sc, &cx);
-        if (fs != STM_OK) {
-            /* Old root's free_tree failed. Release the new paddr we
-             * just reserved so retry doesn't leak it. New node's
-             * on-disk bytes remain but are unreferenced — a future
-             * commit_sweep reclaims them via the bootstrap's
-             * PENDING list once committed_gen+1 arrives. */
-            AR_ROLLBACK_RESERVE();
-            return fs;
-        }
+     * when a new root has been emitted. */
+    stm_status fs = stm_tree_home_free_nodes(&r->home, committed_gen);
+    if (fs != STM_OK) {
+        /* The old tree's free was refused. Release the new paddr we
+         * just reserved so retry doesn't leak it. New node's
+         * on-disk bytes remain but are unreferenced — a future
+         * commit_sweep reclaims them via the bootstrap's
+         * PENDING list once committed_gen+1 arrives. */
+        (void)stm_tree_home_free_fresh(&r->home, committed_gen);
+        return fs;
     }
 
     /* Persist bootstrap state covering our reserve + old-root free.
@@ -511,11 +454,11 @@ stm_status stm_alloc_roots_commit(stm_alloc_roots *r, uint64_t committed_gen,
      * wouldn't match the UB's recorded csum). */
     stm_status bs = stm_bootstrap_commit(r->boot, committed_gen);
     if (bs != STM_OK) {
-        AR_ROLLBACK_RESERVE();
+        (void)stm_tree_home_free_fresh(&r->home, committed_gen);
         return bs;
     }
-    #undef AR_ROLLBACK_RESERVE
 
+    stm_tree_home_take(&r->home);
     r->root_paddr = new_paddr;
     r->root_gen   = committed_gen;
     memcpy(r->root_csum, new_csum, 32);
@@ -544,26 +487,13 @@ stm_status stm_alloc_roots_get_gen(const stm_alloc_roots *r,
     return STM_OK;
 }
 
-/* #791: report every bootstrap node the durable alloc-roots tree occupies, via
- * the same ROOTS_STORE_VT + crypt ctx stm_alloc_roots_commit's free_tree uses.
- * btree_store nodes are UNIT_BLOCKS. */
-struct ar_recon_relay { stm_reconcile_mark_fn fn; void *ctx; };
-static int ar_recon_cb(uint64_t paddr, void *p) {
-    struct ar_recon_relay *r = p;
-    r->fn(r->ctx, paddr, STM_BOOTSTRAP_UNIT_BLOCKS);
-    return 0;
-}
+/* #791: report every bootstrap node the durable alloc-roots tree occupies. */
 stm_status stm_alloc_roots_reconcile_mark(stm_alloc_roots *r,
                                              stm_reconcile_mark_fn fn, void *ctx)
 {
     if (!r || !fn) return STM_EINVAL;
-    if (r->root_paddr == 0) return STM_OK;
-    store_ctx sc = make_store_ctx(r);
-    stm_btree_crypt_ctx cx = make_crypt_ctx(r);
-    struct ar_recon_relay relay = { fn, ctx };
-    return stm_btree_store_walk_paddrs(r->root_paddr, r->root_gen, r->root_csum,
-                                         &ROOTS_STORE_VT, &sc, &cx,
-                                         ar_recon_cb, &relay);
+    stm_tree_home_mark(&r->home, fn, ctx);
+    return STM_OK;
 }
 
 /* ========================================================================= */
@@ -576,9 +506,10 @@ stm_status stm_alloc_roots_verify(const stm_alloc_roots *r)
     if (!r->crypt_set) return STM_EINVAL;
     if (r->root_paddr == 0) return STM_OK;   /* no commit yet */
 
-    store_ctx sc = make_store_ctx((stm_alloc_roots *)r);
+    stm_tree_home home = { 0 };
+    stm_tree_home_begin(&home, r->boot, r->bdev, 0);
     stm_btree_crypt_ctx cx = make_crypt_ctx(r);
     return stm_btree_store_verify(r->root_paddr, r->root_gen,
                                      r->root_csum,
-                                     &ROOTS_STORE_VT, &sc, &cx);
+                                     &STM_TREE_HOME_VT, &home, &cx);
 }

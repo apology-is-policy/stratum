@@ -1396,8 +1396,7 @@ stm_status stm_bootstrap_free(stm_bootstrap *a, uint64_t paddr, uint32_t nblocks
      * nblocks) is already in PENDING, this is a commit-retry after a
      * transient failure. Update the free_gen stamp to the max (so the
      * later retry's gen wins) and return STM_OK. Callers that emitted
-     * partial frees in a failed free_tree walk can safely retry the
-     * entire walk.
+     * partial frees of a tree can safely free all of it again.
      *
      * Non-identical overlap (different paddr/nblocks but intersecting
      * range) remains a caller bug → STM_EINVAL. */
@@ -1431,6 +1430,22 @@ stm_status stm_bootstrap_free(stm_bootstrap *a, uint64_t paddr, uint32_t nblocks
     atomic_fetch_add_explicit(&a->pending_nodes, nnodes, memory_order_relaxed);
     free_note_unit(a, first_node, nnodes);
     return STM_OK;
+}
+
+void stm_bootstrap_unfree(stm_bootstrap *a, uint64_t paddr, uint32_t nblocks)
+{
+    if (!a) return;
+    for (pending_entry **at = &a->pending_head; *at; at = &(*at)->next) {
+        pending_entry *e = *at;
+        if (e->paddr != paddr || e->nblocks != nblocks) continue;
+        *at = e->next;
+        a->pending_count--;
+        atomic_fetch_sub_explicit(&a->pending_nodes,
+                                  nblocks / (uint64_t)STM_BOOTSTRAP_NODE_BLOCKS,
+                                  memory_order_relaxed);
+        free(e);
+        return;
+    }
 }
 
 /* Any PENDING entry sweepable at `committed_gen`? (The clean check's
