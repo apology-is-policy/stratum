@@ -56,7 +56,9 @@ chapter as specs get wider cross-reference tables).
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
 (2026-12-15: 298 cfgs over 44 modules, 108 clean and 190 mutants and
 witnesses; 34 HEAVY, 4 of them RELEASE). Each push runs every cfg but
-the HEAVY: a mutant must stop on its EXPECT line, a clean cfg must end
+the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
+names and `TypeOK` alone, so the workers' order picks no other; a "fires X
+only" or "Y holds" in the table was measured by hand), a clean cfg must end
 clean. The weekly `tlc-heavy.yml` runs the HEAVY ones, and each release
 runs the RELEASE ones to their end ("Running TLC" below).
 

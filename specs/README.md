@@ -12,7 +12,11 @@ runs to its end ("Running in CI").
 - A clean cfg must end "Model checking completed. No error has been found."
 - A mutant (`_buggy` in its name) carries one `\* EXPECT: <TLC's words>`
   line and must stop on that error. Any other cfg may carry one too: a
-  witness that a state is reachable.
+  witness that a state is reachable. A cfg whose line names an invariant is
+  run with that one and `TypeOK` alone: a mutant may break several of those it
+  lists, and which one TLC's workers meet first differs from run to run. So
+  no run judges a "fires X only" or "Y holds" beside it in the reference:
+  measure those with the cfg as it stands (`probe`).
 - No `-deadlock` flag: a cfg states `CHECK_DEADLOCK` itself, or its module's
   `Next` holds a `Terminating` step naming the states a run may stop in.
 - A cfg too slow for every push carries one `\* HEAVY: <why>` line; one

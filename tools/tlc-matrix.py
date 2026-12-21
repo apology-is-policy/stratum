@@ -24,6 +24,11 @@ mutant: TLC must stop on the violation its EXPECT line names, in TLC's words:
 
     \\* EXPECT: Invariant SendBlocksKept is violated
 
+A mutant may break several of its invariants a few states apart, and which one
+TLC's workers meet first differs from run to run. So a cfg that must stop on an
+invariant is run with that one and TypeOK alone; the others it lists say what
+the mutant is judged beside when it is run by hand.
+
 Any other cfg may carry one EXPECT line too: a witness that a state is
 reachable, judged the same way. Without one, a cfg must end
 "Model checking completed. No error has been found."
@@ -66,6 +71,37 @@ HEAVY_ANY = re.compile(r"^[ \t]*\\\*[ \t]*HEAVY\b", re.M)
 RELEASE = re.compile(r"^[ \t]*\\\*[ \t]*RELEASE:[ \t]*(\S.*?)[ \t]*$", re.M)
 RELEASE_ANY = re.compile(r"^[ \t]*\\\*[ \t]*RELEASE\b", re.M)
 
+EXPECT_INV = re.compile(r"^Invariant (\w+) is violated")
+SECTIONS = set("""SPECIFICATION INIT NEXT CONSTANT CONSTANTS INVARIANT INVARIANTS
+    PROPERTY PROPERTIES SYMMETRY VIEW CONSTRAINT CONSTRAINTS ACTION_CONSTRAINT
+    ACTION_CONSTRAINTS CHECK_DEADLOCK ALIAS POSTCONDITION""".split())
+
+
+def split_invariants(text):
+    """(cfg text without its INVARIANT sections and comments, their names)."""
+    rest, names, inside = [], [], False
+    for line in text.splitlines():
+        kept = []
+        for word in line.partition("\\*")[0].split():
+            if word in SECTIONS:
+                inside = word in ("INVARIANT", "INVARIANTS")
+                if inside:
+                    continue
+            (names if inside else kept).append(word)
+        rest.append(" ".join(kept))
+    return "\n".join(rest) + "\n", names
+
+
+def judged_cfg(text, exp):
+    """The cfg as it is judged: of the invariants, a cfg that must stop on one
+    checks that one and TypeOK."""
+    m = EXPECT_INV.match(exp or "")
+    if not m:
+        return text
+    rest, names = split_invariants(text)
+    keep = [n for n in names if n in (m.group(1), "TypeOK")]
+    return rest + "INVARIANT " + " ".join(keep) + "\n"
+
 
 def modules():
     return {f[:-4] for f in os.listdir(SPECS) if f.endswith(".tla")}
@@ -102,6 +138,10 @@ def cfgs():
         hv = HEAVY.findall(text)
         if len(EXPECT_ANY.findall(text)) != len(exp):
             bad.append(f"{f}: an EXPECT line needs TLC's words after 'EXPECT:'")
+        for e in exp:
+            inv = EXPECT_INV.match(e)
+            if inv and inv.group(1) not in split_invariants(text)[1]:
+                bad.append(f"{f}: its EXPECT line names {inv.group(1)}, which it does not check")
         if len(HEAVY_ANY.findall(text)) != len(hv):
             bad.append(f"{f}: a HEAVY line needs a reason after 'HEAVY:'")
         if len(hv) > 1:
@@ -169,7 +209,7 @@ def cmd_simulate(jar, cfg, secs):
     if not row:
         sys.exit(f"no cfg {cfg}")
     c, m, exp, _, _ = row[0]
-    text, rc, took, _ = tlc(jar, c, m, secs, ["-simulate"])
+    text, rc, took, _ = tlc(jar, c, m, secs, ["-simulate"], exp)
     seen = re.findall(r"Progress: ([\d,]+) states checked", text)
     seen += re.findall(r"The number of states generated: ([\d,]+)", text)
     n = max((int(x.replace(",", "")) for x in seen), default=0)
@@ -210,7 +250,7 @@ def cmd_lint():
 
 def judge(jar, c, m, exp, cap):
     """Run cfg c, print its verdict line; True when TLC said what the cfg expects."""
-    text, rc, secs, st = tlc(jar, c, m, cap)
+    text, rc, secs, st = tlc(jar, c, m, cap, exp=exp)
     if rc is None:
         ok, why = False, f"no verdict in {cap}s"
     elif exp is None:
@@ -249,15 +289,19 @@ def cmd_run_one(jar, cfg, cap):
     sys.exit(0 if judge(jar, c, m, exp, cap) else 1)
 
 
-def tlc(jar, c, m, cap, flags=()):
-    """TLC on cfg c of module m: (output, rc or None on timeout, secs, states)."""
+def tlc(jar, c, m, cap, flags=(), exp=None):
+    """TLC on cfg c of module m, as judged_cfg has it for `exp` (as it stands
+    without one): (output, rc or None on timeout, secs, states)."""
     with tempfile.TemporaryDirectory() as meta:
+        cfg = os.path.join(meta, c + ".cfg")
+        with open(os.path.join(SPECS, c + ".cfg")) as src, open(cfg, "w") as dst:
+            dst.write(judged_cfg(src.read(), exp))
         t0 = time.time()
         try:
             p = subprocess.run(
                 ["java", "-XX:+UseParallelGC", "-cp", jar, "tlc2.TLC",
                  "-workers", "auto", "-metadir", meta, *flags,
-                 "-config", c + ".cfg", m + ".tla"],
+                 "-config", cfg, m + ".tla"],
                 cwd=SPECS, capture_output=True, text=True, timeout=cap)
             text, rc = p.stdout + p.stderr, p.returncode
         except subprocess.TimeoutExpired as e:
