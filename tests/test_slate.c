@@ -1575,9 +1575,9 @@ static stm_status ent_page_cb(const stm_lp9_dirent *e, void *cx_v)
     return ent_cb(e, &p->got);
 }
 
-/* A dialog dismissed between two replies of a listing takes no other's
+/* A dialog cancelled between two replies of a listing takes no other's
  * name with it, and one opened between them is listed. */
-STM_TEST(slate_dialogs_listing_is_whole_past_a_dismiss)
+STM_TEST(slate_dialogs_listing_is_whole_past_a_cancel)
 {
     stm_slate *s = NULL;
     STM_ASSERT_OK(stm_slate_create(&s));
@@ -1591,11 +1591,7 @@ STM_TEST(slate_dialogs_listing_is_whole_past_a_dismiss)
     STM_ASSERT_EQ(v->readdir(s, 0u, dqp, 0u, ent_page_cb, &p), STM_ENOMEM);
     STM_ASSERT_EQ(p.got.n, 2u);
 
-    uint64_t res_1 = (((uint64_t)32) << 56) | 1u;
-    uint32_t written = 0;
-    STM_ASSERT_OK(v->lopen(s, 77u, res_1, STM_LP9_O_WRONLY));
-    STM_ASSERT_OK(v->write(s, 77u, res_1, 0u, "ok", 2u, &written));
-    v->clunk(s, 77u, res_1);
+    STM_ASSERT_OK(stm_slate_dialog_cancel(s, 1u));      /* not the top: the program itself */
     STM_ASSERT_OK(stm_slate_open_confirm(s, "T", 1u, "B", 1u, "ok", 2u, &id));
     STM_ASSERT_EQ(id, 4u);
 

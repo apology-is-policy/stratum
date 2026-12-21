@@ -3782,10 +3782,10 @@ static stm_status vops_readdir(void *ctx, uint32_t fid, uint64_t dir_qid_path,
         /* SLATE-4b: emit "stack" + one decimal-name dirent per
          * active dialog id, sorted ascending. A dialog's cookie is its
          * id + 1, above "stack"'s 1: a position would move under the
-         * reader when a dialog before it is dismissed, and hide the
-         * next one. Snapshot the id list
-         * under mu so we don't hold mu across the emit callbacks
-         * (callbacks may take other locks for buffering). */
+         * reader when a dialog before it is cancelled, and hide the
+         * next one. Snapshot the id list under mu so we don't hold mu
+         * across the emit callbacks (callbacks may take other locks for
+         * buffering). */
         rc = emit_entry(SLATE_KIND_DIALOG_STACK, &em);
         if (rc != STM_OK) return rc;
         stm_slate *s = ctx;

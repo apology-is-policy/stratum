@@ -1643,6 +1643,8 @@ STM_TEST(ctl_snapshots_listing_is_whole_past_a_thousand_and_a_delete)
     enum { N = 2400 };                          /* odd ids are dataset 1's */
     make_tmp("ctl_many_snaps");
     stm_fs_format_opts fopts = default_format_opts();
+    fopts.device_size_bytes    = UINT64_C(256) << 20;
+    fopts.bootstrap_size_bytes = UINT64_C(128) << 20;
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
