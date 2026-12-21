@@ -67,7 +67,7 @@ chapter as specs get wider cross-reference tables).
 | `slate.tla` | 9 | The slate daemon's synthetic files (`docs/SLATE-DESIGN.md`): `/version` only grows, events are dispatched in the order written (`EventFIFO`), and `connected`, the socket and each panel's path change together (`ConnectionAtomic`, `PanelPathConsistent`). | 153 distinct states | `slate_version_decrements_buggy.cfg`, `slate_event_reorder_buggy.cfg`, `slate_connection_split_buggy.cfg`, `slate_disconnect_keeps_path_buggy.cfg` |
 
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
-(2026-12-22: 394 cfgs over 51 modules, 159 clean and 235 mutants and
+(2026-12-22: 393 cfgs over 51 modules, 158 clean and 235 mutants and
 witnesses; 41 HEAVY, 4 of them RELEASE). Each push runs every cfg but
 the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
 names and `TypeOK` alone, so the workers' order picks no other; a "fires X
@@ -813,10 +813,10 @@ grows to three or is left by one, with `LevelLeans=FALSE`, so that what they
 show is the rule left out and not the level; `roster_two.tla` starts where
 leaving it out would mount a freed tree, a cut remove's final beside a claim
 the three acknowledged since, and `roster_two.cfg` holds by the scan
-(`roster_two_plain_buggy`) and its poison (`roster_two_nopoison_buggy`), each
-mutant failing `MountIntact`. `roster_two_names.cfg` damages more slots there
-(`DamagedMore`), and `roster_two_names_buggy`, whose poison names a roster only by the
-newest gen a device shows (`NamedShown`), fails it too. `roster_one.tla` starts from a
+(`roster_two_plain_buggy`), its poison (`roster_two_nopoison_buggy`) and the
+slots that name a roster there where a device shows an older gen
+(`roster_two_names_buggy`, `NamedShown`), each mutant failing `MountIntact` with four
+of the slots of that start readable or not (`Damaged`). `roster_one.tla` starts from a
 pool of one whose add was cut and whose claim since has freed the add's tree:
 `roster_one.cfg` holds, and `roster_one_own_buggy`, whose pick of one device never looks
 above its newest (`LookToOwn`), mounts that tree (review ex r4). A slot may be hidden up

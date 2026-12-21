@@ -4,22 +4,20 @@
 (* final (gen 3, tree 2, roster {1, 2}) on device 1 alone. The three then  *)
 (* had a claim acknowledged at 3 on devices 2 and 3, which freed tree 2,   *)
 (* and their next reservation, at 4, reached device 2 alone. Only opens    *)
-(* from here, with device 2's slot of 3 and device 1's of 4 each readable  *)
-(* or not (device 1's scan still reads: one copy blank settles it).        *)
+(* from here, with device 2's slots of 2, 3 and 4 and device 1's of 4 each *)
+(* readable or not (Damaged; torn, no read failing, so both scans pass).   *)
 (*                                                                         *)
 (* A roster of two tolerates no slot unread and vote 213's rule is not     *)
 (* asked of it (Unsure): within one roster no open there leaves an older   *)
-(* claim above a freed tree. Here one did, over two, and the pick of       *)
-(* {1, 2} takes the freed tree once device 2's slot of 3 does not read.    *)
-(* What refuses it is the scan over the open's handles: device 2's         *)
-(* reservation answers for the three (PlainChecks), and with device 1's    *)
-(* slot of 4 hidden too no roster of three answers and its refusal, which  *)
-(* could be over a commit, refuses (Poison).                               *)
-(*                                                                         *)
-(* DamagedMore: device 2's slots of 2 and 4 too, which its scan passes     *)
-(* over (torn, no read failing). All three hidden it shows gen 1, two      *)
-(* below the final, and only the slots that do not read say that it may    *)
-(* have been past that under the three (NamedNear; review ex r4 P2-3).     *)
+(* claim above a freed tree. Here one did, over two. While device 2's      *)
+(* reservation at 4 reads, the pick of {1, 2} finds it possible for the    *)
+(* three and refuses; its slots of 3 and 4 hidden, that pick takes the     *)
+(* freed tree. What refuses it is the scan over the open's handles         *)
+(* (PlainChecks): the three's own pick refuses, device 3 gone, and what it *)
+(* could not read may be a commit of theirs (Poison). Device 2's slot of 2 *)
+(* hidden too it shows gen 1, two below the final, and only the slots that *)
+(* do not read say that it may have been past that under the three         *)
+(* (NamedNear; review ex r4 P2-3).                                         *)
 (***************************************************************************)
 EXTENDS roster
 
@@ -37,8 +35,7 @@ TwoRing == [d \in Dev |-> [g \in 1..MaxGen |->
                 [] g = 4 /\ d = 2   -> 5
                 [] OTHER            -> 0]]
 
-Damaged == { <<2, 3>>, <<1, 4>> }
-DamagedMore == { <<2, 2>>, <<2, 3>>, <<2, 4>>, <<1, 4>> }
+Damaged == { <<2, 2>>, <<2, 3>>, <<2, 4>>, <<1, 4>> }
 
 TwoInit ==
     /\ \E H \in SUBSET Damaged :

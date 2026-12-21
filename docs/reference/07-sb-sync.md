@@ -1397,7 +1397,10 @@ commit at the answer's gen or above (roster.tla Poison "acknamed",
   was cut, their claim acknowledged on the other two, one of those gone and the
   other's last two slots damaged, were not named, and the two mounted the final's
   freed tree (roster_two_names_buggy.cfg, test
-  damaged_slots_name_the_roster_they_may_hold).
+  damaged_slots_name_the_roster_they_may_hold). A device that kept its identity and
+  whose every slot is damaged names nothing: with it and one of the other two gone,
+  the final's tree is mounted there still. The disks handed in are then those of a
+  pair, one ring of which was lost, and that pair opens.
 
 A final short of its quorum among the devices read does not count there where a
 handle holds a content of its gen, of another roster, that is no final
