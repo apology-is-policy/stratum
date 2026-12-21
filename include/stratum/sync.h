@@ -253,10 +253,11 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  *     vote stayed away, and once it read again every open would refuse
  *     (quorum.tla NewestNearAuth); stm_sync_open_dead is the way back to
  *     a writable pool;
- *   - when the devices read that hold the content are fewer than its
- *     quorum, first writes it at the gen taken to every device not REMOVED
- *     or FAULTED that lacks it, until a quorum holds it (roster.tla
- *     LevelLeans); no quorum takes it: as for the claim, below;
+ *   - on a pool of more than one live device, first writes the content at
+ *     the gen taken to every device not REMOVED or FAULTED, and requires a
+ *     quorum of them written and flushed (quorum.tla LevelLeans, PowerLoss):
+ *     what it read may have been made possible by a slot that did not read,
+ *     or be in caches alone. No quorum takes it: as for the claim, below;
  *   - writes a claim at authoritative_gen + 1 to every device not REMOVED
  *     or FAULTED, per the MountGenBump invariant (sync.tla). With quorum,
  *     auth_gen becomes the claim's gen and current_gen the claim's + 2.
