@@ -1774,7 +1774,7 @@ static bool sync_stash_roster_kept(const stm_sync *s, const stm_uberblock *ub)
  * before writing each device's UB.
  *
  * `level` (an open's, over a gen its devices may hold already): each device's
- * copies in two flushed rounds (stm_sb_ub_level_copies). */
+ * copies in two flushed rounds, after a flush (stm_sb_ub_level_copies). */
 static stm_status write_ub_to_all_devices(stm_sync *s,
                                             const stm_uberblock *prototype_ub,
                                             uint32_t slot, bool level)

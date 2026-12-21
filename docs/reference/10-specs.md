@@ -409,7 +409,7 @@ reach it. A mount that levels leaves no such claim, so `StepDown` and
 pools written before. `quorum_stale.tla` starts from one the build at c2175cfe
 could leave, which claimed at once and took the largest group where nothing
 could have been acknowledged: a claim of a freed tree on one device of four.
-With the level on `quorum_stale.cfg` holds (513 states), and
+With the level on `quorum_stale.cfg` holds (456 states), and
 `quorum_stale_free_buggy` and `quorum_stale_unsure_buggy`, one constant away
 each, fail `MountIntact` at the first mount. Over two rosters no cfg turns
 the step down off alone.
