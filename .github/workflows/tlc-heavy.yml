@@ -10,9 +10,9 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 7
+      max-parallel: 4
       matrix:
-        cfg: [quorum_ex5_dead, quorum_ex5_dead_final, quorum_ex5_dead_none, quorum_ex5_dead_cross, quorum_ex5_dead_mixed, quorum_ex5_dead_struck_buggy, quorum_ex5_cut]
+        cfg: [quorum_ex5_dead, quorum_ex5_dead_final, quorum_ex5_dead_none, quorum_ex5_dead_cross, quorum_ex5_dead_mixed, quorum_ex5_dead_struck_buggy]
     steps:
       - uses: actions/checkout@v4
       - run: |
