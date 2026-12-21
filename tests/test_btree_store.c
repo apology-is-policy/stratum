@@ -743,6 +743,11 @@ STM_TEST(bstore_plain_refuses_a_shape_no_serialize_writes)
     STM_ASSERT_ERR(plain_load_over(&m, kid, 2, STM_BPTR_KIND_LEAF, &seen),
                    STM_ECORRUPT);
     STM_ASSERT_EQ(seen, 3u);
+    /* A leaf that starts with the key the one before it ended with. */
+    kid[1] = plain_leaf(&m, p.e + 2, 3);
+    STM_ASSERT_ERR(plain_load_over(&m, kid, 2, STM_BPTR_KIND_LEAF, &seen),
+                   STM_ECORRUPT);
+    STM_ASSERT_EQ(seen, 3u);
     stm_btnode_entry t = p.e[4];
     p.e[4] = p.e[5];
     p.e[5] = t;

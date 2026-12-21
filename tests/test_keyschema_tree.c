@@ -785,14 +785,16 @@ static void kt_expect(stm_sync *s, bool there)
 /* The commit that changes the schema's shape, failed at each of its writes
  * and flushes in turn, then made again in the same session: the pool holds
  * the new schema; and the uberblock before the last names the old one,
- * under its own version, whichever try wrote it. */
+ * under its own version, whichever try wrote it. A dataset made in the same
+ * session puts writes between the schema's and the reservation, where a
+ * failure leaves the schema in its new shape and no reservation to repeat. */
 static void kt_fail_at_each_write(bool grow)
 {
     const uint32_t was = grow ? STM_UB_KEY_SCHEMA_VERSION
                               : STM_UB_KEY_SCHEMA_VERSION_TREE;
     const uint32_t is  = grow ? STM_UB_KEY_SCHEMA_VERSION_TREE
                               : STM_UB_KEY_SCHEMA_VERSION;
-    uint32_t retried = 0;
+    uint32_t retried = 0, failed = 0;
     bool fired = true;
     for (int64_t at = 1; fired; at++) {
         STM_ASSERT(at < 200);
@@ -805,14 +807,18 @@ static void kt_fail_at_each_write(bool grow)
             size_t gone = 0;
             STM_ASSERT_OK(stm_sync_purge_dataset_keys(k.s, ds, &gone));
         }
+        uint64_t child = 0;
+        STM_ASSERT_OK(stm_dataset_create_child(stm_sync_dataset_index(k.s), 1,
+                                               "beside", &child));
         stm_bdev_inject_fail_after(k.d, at);
         stm_status s = stm_sync_commit(k.s);
         fired = stm_bdev_inject_fired_count(k.d) != 0;
         stm_bdev_inject_fail_after(k.d, 0);
         if (s != STM_OK) {
             STM_ASSERT(fired);
+            failed++;
             s = stm_sync_commit(k.s);
-            STM_ASSERT(s == STM_OK || s == STM_EWEDGED);
+            STM_ASSERT_OK(s);
             if (s == STM_OK) retried++;
         }
         kt_pool_close(&k);
@@ -826,8 +832,10 @@ static void kt_fail_at_each_write(bool grow)
         kt_drop_newest();               /* the commit */
         STM_ASSERT_EQ(kt_disk_version(), was);
     }
-    printf("  info: %s: %u retries\n", grow ? "grown" : "shrunk", retried);
-    STM_ASSERT(retried > 4u);
+    printf("  info: %s: %u failed, %u retried\n", grow ? "grown" : "shrunk",
+           failed, retried);
+    STM_ASSERT_EQ(retried, failed);
+    STM_ASSERT(failed > 8u);
 }
 
 STM_TEST(sync_a_retried_commit_that_changes_the_shape_names_each_schema_right)
