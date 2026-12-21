@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       max-parallel: 12
       matrix:
-        cfg: [quorum_ex5]
+        cfg: [quorum_ex3, quorum_ex3_two, quorum_ex3_more, quorum_ex3_retry, quorum_ex3_power, quorum_ex5, quorum_ex5_cut, quorum_ex3_nolevel_buggy, quorum_ex3_off_buggy, quorum_ex5_cut_off_buggy, quorum_stale, quorum_power, quorum_faults]
     steps:
       - uses: actions/checkout@v4
       - run: |
