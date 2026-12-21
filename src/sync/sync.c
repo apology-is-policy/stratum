@@ -2873,9 +2873,10 @@ static bool sync_ub_same_trees(const stm_uberblock *a, const stm_uberblock *b)
  * content for a pick's count: the same shared bytes, or neither is a final and
  * they name one tree. An open takes any one of those and writes it over the
  * others (LevelLeans). Where devices fail by turns, more than the pool tolerates
- * in all, one can be cut over another: counted apart, a claim a quorum had acknowledged and a
- * reservation written over part of it had a quorum neither, and the next open
- * went below the acknowledged gen (quorum_ex5_apart_buggy.cfg). */
+ * in all, one can be cut over another: counted apart, a claim a quorum had
+ * acknowledged and a reservation written over part of it had a quorum neither,
+ * and the next open went below the acknowledged gen
+ * (quorum_ex5_apart_buggy.cfg). */
 static bool sync_ub_counts_as(const stm_uberblock *a, const stm_uberblock *b)
 {
     if (sync_ub_shared_bytes_match(a, b)) return true;
@@ -3018,12 +3019,23 @@ static stm_status sync_groups_at(sync_gen_view *v, stm_bdev *const bdev[],
     return STM_OK;
 }
 
-/* OPEN-BUGS (ex), roster.tla CutFinal: whether `ub` is a final of a roster change
- * cut before a quorum held it: beside it at its gen a device read holds a
- * content that is no final and carries another roster (the other roster's claim,
- * level or reservation; sync_settle_tie has why that final was not acknowledged
- * then). An open may have put it on a quorum since, and the caller asks this only
- * of a final short of its quorum as read.
+/* Whether `by`, held at the gen of `ub`, shows `ub` for a final of a roster change
+ * cut before a quorum held it: `by` is no final and carries another roster. (A claim
+ * or a reservation short of its quorum is not cut by another roster's: counted so,
+ * an acknowledged one was passed over once some of its holders were gone; test
+ * claims_of_two_rosters_do_not_cut_each_other. Two finals of one gen no session
+ * writes: should they stand there, neither cuts the other and the pick refuses.) */
+static bool sync_ub_cuts(const stm_uberblock *by, const stm_uberblock *ub)
+{
+    return sync_ub_is_final(ub) && !sync_ub_is_final(by) &&
+           sync_ub_rosters(by, ub) == 0;
+}
+
+/* OPEN-BUGS (ex), roster.tla CutFinal: whether a device read holds a content that
+ * cuts `ub` (sync_ub_cuts: the other roster's claim, level or reservation;
+ * sync_settle_tie has why that final was not acknowledged then). An open may have
+ * put it on a quorum since, and the caller asks this only of a content short of its
+ * quorum as read.
  *
  * Every pick asks it, whatever roster it picks. Only a tie set it aside,
  * and the two rosters' picks did not count the other content alike: the device a
@@ -3037,11 +3049,8 @@ static stm_status sync_groups_at(sync_gen_view *v, stm_bdev *const bdev[],
  * beside it, more pools whose devices fail by turns were left without an answer. */
 static bool sync_final_was_cut(const sync_gen_view *v, const stm_uberblock *ub)
 {
-    if (!sync_ub_is_final(ub)) return false;
-    for (size_t i = 0; i < v->n + (v->far ? v->far->n : 0); i++) {
-        if (v->gid[i] == SIZE_MAX || sync_ub_is_final(&v->held[i])) continue;
-        if (sync_ub_rosters(&v->held[i], ub) == 0) return true;
-    }
+    for (size_t i = 0; i < v->n + (v->far ? v->far->n : 0); i++)
+        if (v->gid[i] != SIZE_MAX && sync_ub_cuts(&v->held[i], ub)) return true;
     return false;
 }
 
@@ -3064,7 +3073,8 @@ static bool sync_final_was_cut(const sync_gen_view *v, const stm_uberblock *ub)
  *
  * A final cut (sync_final_was_cut) only where what is read alone holds it on a
  * quorum: an open may have put it there since. A group no slot of this roster
- * holds is not this pick's (far's alone). */
+ * holds is not this pick's (far's alone): so no more of them pass than there are
+ * slots, and what the pick takes is a slot's. */
 static bool sync_group_may_ack(const sync_gen_view *v, size_t k, uint64_t unseen)
 {
     const stm_uberblock *rep = &v->held[v->groups[k].rep];
@@ -3610,28 +3620,46 @@ static bool sync_newest_past(const sync_scan best[], size_t ndevs,
     return false;
 }
 
-/* The devices p was opened beside that a scan would hand its picks as far. What
- * refuses a scan (a newer build's record) is the open's own scan's to refuse. */
-static void sync_far_of_pool(const stm_pool *p, sync_far *far)
+/* The devices p was opened beside, for its open's own scan, and in *far those
+ * that scan would hand its picks. Not one that is a live slot of p by now, added
+ * by a session on this pool handle: handed in twice, it refused every later open
+ * on the handle; nor one that is another pool's by now. What refuses a scan (a
+ * newer build's record) is the open's own scan's to refuse. Each is read as a
+ * power loss leaves it (sync_read_the_medium). */
+static size_t sync_beside_of_pool(const stm_pool *p,
+                                  const stm_pool_device own_dev[], size_t n,
+                                  stm_bdev *out[], sync_far *far)
 {
     const uint64_t *pool_uuid = stm_pool_uuid(p);
+    size_t nout = 0;
     memset(far, 0, sizeof *far);
     for (size_t i = 0; i < stm_pool_beside_count(p); i++) {
         stm_bdev *d = stm_pool_beside(p, i);
+        stm_bdev_settle(d);
         stm_dev_identity id;
+        const bool ok = stm_sb_identity_read(d, &id) == STM_OK;
+        const uint64_t u0 = ok ? stm_load_le64(id.id_device_uuid[0]) : 0;
+        const uint64_t u1 = ok ? stm_load_le64(id.id_device_uuid[1]) : 0;
+        if (ok) {
+            bool gone = stm_load_le64(id.id_pool_uuid[0]) != pool_uuid[0] ||
+                        stm_load_le64(id.id_pool_uuid[1]) != pool_uuid[1];
+            for (size_t j = 0; j < n && !gone; j++)
+                gone = own_dev[j].state != STM_DEV_STATE_REMOVED &&
+                       own_dev[j].uuid[0] == u0 && own_dev[j].uuid[1] == u1;
+            if (gone) continue;
+        }
+        out[nout++] = d;
         stm_uberblock ub;
         uint32_t lbl = 0, slot = 0;
-        if (stm_sb_identity_read(d, &id) != STM_OK ||
-            stm_load_le64(id.id_pool_uuid[0]) != pool_uuid[0] ||
-            stm_load_le64(id.id_pool_uuid[1]) != pool_uuid[1])
-            continue;
+        if (!ok) continue;
         const stm_status st = stm_sb_mount_scan_ex(d, false, &ub, &lbl, &slot, NULL);
         if (st != STM_OK && st != STM_ENOENT) continue;
         far->bdev[far->n] = d;
-        far->uuid[far->n][0] = stm_load_le64(id.id_device_uuid[0]);
-        far->uuid[far->n][1] = stm_load_le64(id.id_device_uuid[1]);
+        far->uuid[far->n][0] = u0;
+        far->uuid[far->n][1] = u1;
         far->n++;
     }
+    return nout;
 }
 
 /* A handle's identity record, as the scan read it. */
@@ -3729,9 +3757,9 @@ static size_t sync_distinct(const sync_scan_work *w, const size_t ix[],
 }
 
 /* sync_final_was_cut over every handle: whether one holds at gen g a content
- * that is no final and carries another roster than `fin`. */
+ * that cuts `ub`. */
 static stm_status sync_cut_by_a_handle(const sync_scan_work *w, uint64_t g,
-                                       const stm_uberblock *fin, bool *out)
+                                       const stm_uberblock *ub, bool *out)
 {
     *out = false;
     for (size_t k = 0; k < w->ndevs && !*out; k++) {
@@ -3739,8 +3767,7 @@ static stm_status sync_cut_by_a_handle(const sync_scan_work *w, uint64_t g,
         stm_uberblock u;
         stm_status st = stm_sb_gen_read(w->devs[k], g, &u, NULL);
         if (st == STM_EBADVERSION) return st;
-        *out = st == STM_OK && !sync_ub_is_final(&u) &&
-               sync_ub_rosters(&u, fin) == 0;
+        *out = st == STM_OK && sync_ub_cuts(&u, ub);
     }
     return STM_OK;
 }
@@ -3831,7 +3858,7 @@ static stm_status sync_poisons(const sync_scan_work *w, size_t y,
             if (g == amax && sync_ub_counts_as(u, c)) continue;
             if (!sync_ub_picks_as(u, &t->r, dev)) continue;
             if (count[gi] + unread + hidden < quorum) continue;
-            if (sync_ub_is_final(u) && count[gi] < quorum) {
+            if (count[gi] < quorum) {
                 bool cut = false;
                 st = sync_cut_by_a_handle(w, g, u, &cut);
                 if (st != STM_OK) goto done;
@@ -3851,11 +3878,6 @@ done:
 static void sync_read_the_medium(stm_bdev *const dev[], size_t n)
 {
     for (size_t i = 0; i < n; i++) stm_bdev_settle(dev[i]);
-}
-static void sync_read_the_medium_beside(const stm_pool *p)
-{
-    for (size_t i = 0; i < stm_pool_beside_count(p); i++)
-        stm_bdev_settle(stm_pool_beside(p, i));
 }
 
 /* OPEN-BUGS (s), (aq), (as), vote 164 (specs/roster.tla Answer). Each
@@ -4296,9 +4318,9 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     bool above = false;
     stm_uberblock ub;
     sync_read_the_medium(pick_bdev, n);
-    sync_read_the_medium_beside(p);
+    stm_bdev *beside[STM_POOL_DEVICES_MAX];
     sync_far far;
-    sync_far_of_pool(p, &far);
+    const size_t nbeside = sync_beside_of_pool(p, own_dev, n, beside, &far);
     stm_status pk = sync_pick_canonical(n, pick_bdev, pick_state, &own,
                                         own_dev, &far, why, NULL, &missing,
                                         &above, &auth_gen, &ub);
@@ -4383,8 +4405,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         for (size_t i = 0; i < n; i++)
             if (pick_state[i] != STM_DEV_STATE_REMOVED && pick_bdev[i])
                 hs[nh++] = pick_bdev[i];
-        for (size_t i = 0; i < stm_pool_beside_count(p); i++)
-            hs[nh++] = stm_pool_beside(p, i);
+        for (size_t i = 0; i < nbeside; i++) hs[nh++] = beside[i];
         if (nh > 1) {
             sync_scan_work *w = NULL;
             stm_status ss = sync_scan_run(hs, nh, why, &w);

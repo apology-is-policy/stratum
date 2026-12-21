@@ -11505,6 +11505,52 @@ STM_TEST(sync_multi_an_added_device_whose_one_slot_is_damaged_leaves_a_pool_that
     }
 }
 
+/* A device beside the pool that a session adds after all. An add to three is cut with
+ * its final on the added device alone; the scan answers the three and names that
+ * device beside them. The session adds it again, as a new device, and the next open
+ * on the same pool handle has it as a slot: it is not handed to that open's scan a
+ * second time, which refuses one device in two handles (STM_EINVAL). */
+STM_TEST(sync_multi_a_device_beside_the_pool_is_a_slot_once_added) {
+    stm_bdev *b[6] = {0};
+    uint64_t dp = 0, auth = 0;
+    STM_ASSERT(roster_change("besideadded", b, 4, true, 0x7u, &dp) != STM_OK);
+    STM_ASSERT(holds_gen(b[3], 3));
+    stm_pool_open_opts o;
+    STM_ASSERT_OK(stm_sync_scan_roster(b, 4, NULL, &o, &auth));
+    STM_ASSERT_EQ((size_t)o.device_count, 3u);
+    STM_ASSERT_EQ(o.beside_count, 1u);
+    STM_ASSERT(o.beside[0] == b[3]);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL, *a2 = NULL;
+    stm_sync *s = NULL;
+    reopen_pool(&o, &p, &a);
+    STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+    uint64_t du[2] = { 9, DEV_UUID_HI };
+    STM_ASSERT_OK(stm_alloc_create(b[3], POOL_UUID, du, TEST_BOOTSTRAP_BYTES, &a2));
+    STM_ASSERT_OK(stm_alloc_set_device_id(a2, 3));
+    stm_pool_device ad = {
+        .uuid = { 9, DEV_UUID_HI }, .size_bytes = TEST_DEVICE_BYTES,
+        .role = STM_DEV_ROLE_DATA, .class_ = STM_DEV_CLASS_SSD,
+        .state = STM_DEV_STATE_ONLINE, .bdev = b[3],
+    };
+    STM_ASSERT_OK(stm_pool_add_device(p, &ad));
+    STM_ASSERT_OK(stm_sync_attach_alloc(s, 3, a2));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_alloc(&a2);
+    STM_ASSERT_OK(stm_alloc_open_blank(b[0], &a));
+    STM_ASSERT_OK(stm_alloc_set_device_id(a, 0));
+    STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+    stm_sync_info si;
+    STM_ASSERT_OK(stm_sync_info_get(s, &si));
+    STM_ASSERT(!si.read_only);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    v5_close(4, b);
+}
+
 /* Slots that read again, a device gone after (review ex r3 P3-1): more devices
  * impaired by turns than the pool tolerates, and nothing acknowledged is lost. An add
  * to four is acknowledged, its final (3) on all but device 0. While devices 2 and 3

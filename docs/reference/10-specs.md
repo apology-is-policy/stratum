@@ -67,8 +67,8 @@ chapter as specs get wider cross-reference tables).
 | `slate.tla` | 9 | The slate daemon's synthetic files (`docs/SLATE-DESIGN.md`): `/version` only grows, events are dispatched in the order written (`EventFIFO`), and `connected`, the socket and each panel's path change together (`ConnectionAtomic`, `PanelPathConsistent`). | 153 distinct states | `slate_version_decrements_buggy.cfg`, `slate_event_reorder_buggy.cfg`, `slate_connection_split_buggy.cfg`, `slate_disconnect_keeps_path_buggy.cfg` |
 
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
-(2026-12-21: 361 cfgs over 49 modules, 148 clean and 213 mutants and
-witnesses; 52 HEAVY, 6 of them RELEASE). Each push runs every cfg but
+(2026-12-21: 388 cfgs over 50 modules, 157 clean and 231 mutants and
+witnesses; 41 HEAVY, 4 of them RELEASE). Each push runs every cfg but
 the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
 names and `TypeOK` alone, so the workers' order picks no other; a "fires X
 only" or "Y holds" in the table was measured by hand), a clean cfg must end
@@ -308,8 +308,9 @@ it and writes its claim over the other's copy.
 
 The newest possible (vote 166, `MountNewestPossible`): with an unknown
 vote the mount no longer refuses whenever the unknown votes could raise
-the gen. It takes the newest gen from `VisibleQuorumGen` to `MountHigh`
-at which a content held there could have been acknowledged -- its
+the gen. It takes the newest gen from `VisibleQuorumGen` to `LookTo`, one
+above the newest gen a device read shows,
+at which a content could have been acknowledged -- its
 holders, the hidden slots and the unknown votes reaching a quorum
 (`TopGen`) -- and mounts there by the ring pick, refusing a tie; with
 none above `VisibleQuorumGen` it reads that gen as before. A device read
@@ -319,9 +320,9 @@ bound does. `MountAtAuthoritative` now reads: no mount takes a gen below
 above it, which loses nothing. The model's open cannot fail it (`TakesGen`
 stops at that gen or above, and vote 153's takes `VisibleQuorumGen` =
 `MountHigh`); `quorum_mount_auth_buggy.cfg`, the open without vote 153's
-refusal, fails it. An open that takes a gen above `VisibleQuorumGen`
-leans on an unknown vote and is read-only: it writes no claim (vote 163
-Q1, OPEN-BUGS (an)). The model found the need: writable, such an open
+refusal, fails it. An open whose content above `VisibleQuorumGen` only an
+unknown vote makes possible (`LeansUnknown`) is read-only: it writes no
+claim (vote 163 Q1, OPEN-BUGS (an)). The model found the need: writable, such an open
 claimed on the devices it read, each open one gen higher, until the
 unknown device came back beside a ring every open then refused by the
 handle bound (`NewestNearAuth` failed in `quorum_faults.cfg`, the first
@@ -430,6 +431,16 @@ With the level on `quorum_stale.cfg` holds (456 states), and
 `quorum_stale_free_buggy` and `quorum_stale_unsure_buggy`, one constant away
 each, fail `MountIntact` at the first mount. Over two rosters no cfg turns
 the step down off alone.
+A device's newest slot can read back wrong too, its scan reading, and then it shows
+the gen before (`TopsHidden`, OPEN-BUGS (ez)). Slots were hidden only below a
+device's newest, and no cfg could lose the commit the code did: acknowledged on two
+devices of three, one of them damaged there. `quorum_top.cfg` damages any devices'
+newest slots at any mount, with a fault, and holds `MountKeepsPublished` and
+`MountIntact`. `quorum_hidtop_buggy`, which looks only as high as the unknown votes
+reach (`LookToVotes`, the open before), and `quorum_above_buggy`, which looks no
+higher than what a device shows (`LookToNewest`), fail `MountKeepsPublished`.
+`MountNotStuckDamaged`: gone, unread and damaged within the tolerance, the mount can
+pick. The `quorum_ex5_dead*` cfgs ask it of the pair that fails (`TopsFailing`).
 `SettleTies` (OPEN-BUGS (ex)): a claim, a level and a reservation of one gen count as
 one content where they name one tree (`Alike`), and of contents that could each have
 been acknowledged a final is not the one beside one of those (`Tied`; 07-sb-sync,
@@ -636,10 +647,11 @@ mounted. `IdentityPlaces=FALSE` is the code before vote 165
 placed, and `ScanNotStuck` fails in 4 steps, OPEN-BUGS (bc)).
 
 Vote 166: the pick is `quorum.tla`'s newest possible (`NewestPossible`):
-the newest gen from VQG to the highest gen read at which a content held
-there could have been acknowledged, the unknown votes counted, mounted
-when only one could have been; an open taking a gen above VQG is
-read-only (`MountAs(X, a, c, ro)`, ro when a > VQG).
+the newest gen from VQG to one above the highest gen read (`LookTo`) at
+which a content could have been acknowledged, the unknown votes counted,
+mounted when only one could have been; an open whose content above VQG
+only an unknown vote makes possible is read-only (`MountAs(X, a, c, ro)`,
+ro by `Leans`).
 `roster_stall_buggy` (vote 153's rule) fails `PickNotStuckUnknown`.
 A content could have been acknowledged only by a quorum of the roster it
 carries (`OwnRoster`, `MayAck`): its holders in that roster plus that
@@ -782,7 +794,11 @@ and `roster_cut_ex` hold them with a device failing, and without the rule
 old roster's claim cut on a device too, where six devices are within reach:
 `roster_cutrm` (six), `_five` and `_far` (the claim on the device that leaves) hold;
 `_off_buggy` and `_far_buggy` fail `ScanNotStuckGone`, `_plain_buggy` `AnswerOpens`
-and `_five_poison_buggy` `ScanNotStuckOwn` (review ex r2 P2-1).
+and `_five_poison_buggy` `ScanNotStuckOwn` (review ex r2 P2-1). `_damaged` has one
+device gone and any slot of a third reading back wrong (`HideThird`,
+`ScanNotStuckDamaged`); with a pick that looks only as high as its unknown votes
+reach, `_hidtop_buggy`, the two rosters' picks do not look at one gen and no roster
+answers (review ex r3 P2-2).
 `MaxHid` slots do not read at once (never a device's newest, as in
 `quorum.tla`), the pick counting them as `quorum.tla` does (`Unseen`,
 `Unsure`, votes 208 and 213, the second not on a roster of two);
