@@ -291,7 +291,11 @@ Placed(d) == IF IdentityPlaces THEN ident[d] \/ (PlaceByUb /\ HasUb(d))
 \* sync.c: a device whose slot one or two past its newest does not read
 \* (stm_sb_mount_scan_ex) is an unknown vote; one whose slot of another gen
 \* does not is hidden at that gen. A torn copy beside blank ones
-\* (MaxTorn) leaves its scan reading.
+\* (MaxTorn) leaves its scan reading, and so does a slot that reads back wrong
+\* with no read error, the newest too (RingReads <- RingReadsAll, Hideable <-
+\* HideAny; OPEN-BUGS (ez)): its device shows an older newest and is no unknown
+\* vote.
+RingReadsAll(d) == TRUE
 RingReads(d) ==
     \/ MaxHid = 0
     \/ /\ HasUb(d) \/ \A g \in 1..MaxGen : ~Hid(d, g)
@@ -306,6 +310,13 @@ VQG(X, H) ==
 High(X, H) ==
     MaxOf({ g \in 0..MaxGen :
               g = 0 \/ AtLeast(X, H, g) + Cardinality(Unk(X, H)) >= Q(X) })
+\* quorum.tla LookTo: the highest gen a pick looks at. LookToVotes is the pick
+\* before (ez).
+NewestRead(X, H) == MaxOf({ DevGen(d) : d \in Rd(X, H) } \cup {0})
+LookTo(X, H) ==
+    IF Cardinality(X) > 1 /\ NewestRead(X, H) < MaxGen
+    THEN NewestRead(X, H) + 1 ELSE NewestRead(X, H)
+LookToVotes(X, H) == High(X, H)
 \* sync.c: a slot read as blank counts nothing; one that does not read, or
 \* that a crash tore, is hidden (HidAt: MaxHid, MaxTorn).
 HoldersOf(X, H, a, c) == { d \in Rd(X, H) : Slot(d, a) = c }
@@ -328,7 +339,7 @@ Possible(X, H, a, c) ==
 NONE == <<0, 0>>
 
 \* Vote 166: the contents held at g that could have been acknowledged
-\* there, and the newest gen from VQG to High at which one could (VQG
+\* there, and the newest gen from VQG to LookTo at which one could (VQG
 \* when none above it could). No acknowledged final or claim of X lies
 \* above it: its holders still hold it, and with the unknown votes they
 \* make a quorum.
@@ -366,7 +377,7 @@ Unsure(X, H, g) ==
           IN  Possible(R, I, g, c) - Cardinality(HidAt(R, I, g)) < Q(R)
 AnyAt(X, H, g) == PossAt(X, H, g) # {} \/ Unseen(X, H, g)
 TopG(X, H) ==
-    MaxOf({ g \in VQG(X, H)..High(X, H) :
+    MaxOf({ g \in VQG(X, H)..LookTo(X, H) :
               g = VQG(X, H) \/ AnyAt(X, H, g) })
 PickGen(X, H) == IF NewestPossible THEN TopG(X, H) ELSE VQG(X, H)
 \* (ej) The gen whose content the open mounts: a when a content there
@@ -418,8 +429,13 @@ Pick(X, H) ==
 
 Accepts(X, H) == Pick(X, H) # NONE /\ croster[Pick(X, H)[2]] = X
 
-\* The gen the pick p takes leans on an unknown vote (vote 163).
-Leans(X, H, p) == p[1] > VQG(X, H)
+\* The gen the pick p takes leans on an unknown vote (vote 163): no quorum reaches
+\* it, and the slots hidden there do not make its content possible alone
+\* (quorum.tla LeansUnknown).
+Leans(X, H, p) ==
+    /\ p[1] > VQG(X, H)
+    /\ Cardinality(AlikeHolders(X, H, p[1], p[2]))
+         + Cardinality(HidAt(X, H, p[1])) < Q(X)
 
 \* The scan over handles H: a device it cannot place names no slot.
 \* SH = ScanH(H). Only a device holding an uberblock names a roster.
@@ -685,7 +701,8 @@ PlainOpen(X) ==
            /\ OpenAs(X, H, p)
            /\ UNCHANGED <<faulted, dead, s_dead, back>>
 
-\* The scan over any devices the caller hands in.
+\* The scan over any devices the caller hands in, and the open of its answer, which
+\* reads those the answer leaves out too (stm_pool_open_opts' beside).
 ScanOpen(H) ==
     /\ phase = "Down" /\ opens < MaxOpens
     /\ \E t \in Answer(H) : OpenAs(t[1], ScanH(H), <<t[2], t[3]>>)
@@ -860,9 +877,11 @@ HideSet(d, g, v) ==
                    s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes,
                    opens, commits, pub_g, pub_c, damaged, faulted, faults, dead, s_dead, back,
                    ident, swaps, quiet, bad_lost, bad_damaged>>
+Hideable(d, g) == g # DevGen(d)
+HideAny(d, g) == TRUE
 Hide(d, g) ==
     /\ Cardinality(Hids) < MaxHid /\ ~Hid(d, g) /\ HasUb(d)
-    /\ g # DevGen(d) /\ g <= MaxOf({ DevGen(e) : e \in Dev })
+    /\ Hideable(d, g) /\ g <= MaxOf({ DevGen(e) : e \in Dev })
     /\ HideSet(d, g, MaxC + 1 + ring[d][g])
 Unhide(d, g) == MaxHid > 0 /\ Hid(d, g) /\ HideSet(d, g, ring[d][g] - MaxC - 1)
 \* Nothing hidden but what a crash tore.
@@ -917,6 +936,14 @@ ScanNotStuckGone ==
     (/\ phase = "Down" /\ swaps = 0 /\ SlotsRead
      /\ \A X \in Rosters : Cardinality(X \ faulted) >= Q(X))
         => Answer(Dev \ faulted) # {}
+
+\* (ez): and with slots damaged, their devices and those gone within what every
+\* roster can do without. Asked where one device alone has damaged slots, ever.
+ScanNotStuckDamaged ==
+    LET bad == faulted \cup { x[1] : x \in Hids }
+    IN  (/\ phase = "Down" /\ swaps = 0
+         /\ \A X \in Rosters : Cardinality(X \ bad) >= Q(X))
+            => Answer(Dev \ faulted) # {}
 
 \* (ex): what the scan answers then, the plain open of that roster takes from its
 \* own devices.

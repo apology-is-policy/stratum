@@ -57,6 +57,9 @@ CutInit ==
     /\ faulted = {} /\ faults = 0 /\ dead = {} /\ s_dead = {} /\ back = {}
     /\ quiet = FALSE /\ bad_lost = FALSE /\ bad_damaged = FALSE
 
+\* The device the final did not reach has a damaged slot, any of its own (ez).
+HideThird(d, g) == d = 3
+
 CutSpec == CutInit /\ [][Next]_vars
 
 =============================================================================
