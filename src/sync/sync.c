@@ -2892,15 +2892,18 @@ static stm_status sync_device_placed(stm_bdev *d, const uint64_t pool_uuid[2],
  * is none, which was never acknowledged (sync_groups_mark). */
 typedef struct { size_t rep; size_t count; bool older; } sync_group;
 
-/* OPEN-BUGS (ex), quorum.tla RuledOut: of the contents held at one gen, a
- * final beside a claim, a level or a reservation is the older, and no quorum
- * acknowledged it. The open whose session wrote the other read a quorum and
- * took a gen below; and that open had the gen it took on a quorum before it
- * claimed (the level), so every later open takes that gen or a newer one, and
- * a later session's finals lie above. Without this, on five devices, two
- * crashes and two devices gone for good left a final and a claim one holder
- * and two unknown votes each, and no open could tell them apart
- * (quorum_ex5_cut_off_buggy.cfg). */
+/* OPEN-BUGS (ex), quorum.tla RuledOut: a final at gen g beside a claim, a level
+ * or a reservation of g was never acknowledged. Those are written at g only
+ * while a quorum holds g - 1 or a newer gen. So
+ * - the final is older than they are: an open that writes reads one of that
+ *   quorum's devices and refuses unless it takes g - 2 or more (the bound in
+ *   sync_pick_canonical), and its session's first final is three gens above;
+ * - and unacknowledged: the open whose session wrote the other read a quorum
+ *   and mounted no content of g, where an acknowledged final is a content that
+ *   could have been.
+ * Without this, on five devices, two crashes and two devices gone for good left
+ * a final and a claim one holder and two unknown votes each, and no open could
+ * tell them apart (quorum_ex5_cut_off_buggy.cfg). */
 static void sync_groups_mark(const stm_uberblock held[], sync_group groups[],
                              size_t ngroups)
 {
@@ -3308,7 +3311,8 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * slot of g decodes as that generation (stm_sb_gen_read), grouped by
      * shared bytes: every byte of the uberblock but the per-device region
      * (ub_device_uuid, ub_device_id, ub_device_class, ub_device_role) and
-     * ub_csum (sync_ub_shared_bytes_match). A device below g whose slot
+     * ub_csum (sync_ub_shared_bytes_match), or by their trees where neither
+     * is a final. A device below g whose slot
      * decodes as it (any misread in its scan: copies read back zero, or one
      * settled beside unreadable ones) holds it too: a holder that confirmed
      * nothing can only add a group that could have been, never take one
@@ -3342,7 +3346,10 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * acknowledged at g, which is then the acknowledged one, and never over
      * every copy of it at once (stm_sb_ub_level_copies). A content no device
      * read holds could have been too when the hidden slots and the unknown
-     * votes make a quorum (sync_unseen_may_ack, vote 208).
+     * votes make a quorum (sync_unseen_may_ack, vote 208). A final held beside
+     * a claim, a level or a reservation of g could not have been, whatever its
+     * count, and of those that are no final, the ones naming the same trees are
+     * one group (sync_groups_mark, sync_ub_counts_as; OPEN-BUGS (ex)).
      *
      * At g: two groups that could have been, or an unseen content that
      * could have been, and the slots the pick cannot read could decide it:
