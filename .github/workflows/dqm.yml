@@ -35,6 +35,7 @@ jobs:
       - name: measure
         shell: bash
         run: |
+          set +e +o pipefail   # a report ends the program with 66
           T=bootstrap_stats_read_beside_its_writer
           # the runtime's own default (0), then what the build has in it (7)
           for i in $(seq 1 40); do
