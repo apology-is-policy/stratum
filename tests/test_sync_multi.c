@@ -11017,7 +11017,7 @@ STM_TEST(sync_multi_a_claim_and_a_reservation_of_one_tree_count_as_one) {
     optsn(&o, b, 5);
     o.devices[3].bdev  = o.devices[4].bdev  = NULL;
     o.devices[3].state = o.devices[4].state = STM_DEV_STATE_FAULTED;
-    STM_ASSERT_OK(cut_open_dead(&o, b, 5, 2, 0x1Du, 0x18u));
+    STM_ASSERT_OK(cut_open_dead(&o, b, 5, 2, 0x1Bu, 0x18u));
     stm_uberblock u[5];
     for (size_t i = 1; i < 5; i++)
         STM_ASSERT_OK(stm_sb_gen_read(b[i], 2, &u[i], NULL));
