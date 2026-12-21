@@ -2831,17 +2831,12 @@ static bool sync_ub_is_final(const stm_uberblock *ub)
            stm_load_le64(ub->ub_gen);
 }
 
-/* Whether two uberblocks of one gen are one content for the pick's count
- * (quorum.tla OneTree): they share every byte that is not a device's own; or
- * neither is a final, and they name the same trees under rosters a pick reads
- * alike. A reservation and a claim over one base differ in the allocator's
- * totals (no open reads them), the scrub's state (each a state it had) and a
- * slot's state that is no vote, so an open may take either. Counted apart, each
- * could be a quorum's with the votes it cannot read, and it took neither. */
-static bool sync_ub_counts_as(const stm_uberblock *a, const stm_uberblock *b)
+/* Whether two uberblocks of one gen name the same trees under rosters a pick
+ * reads alike (quorum.tla OneTree). A reservation and a claim over one base
+ * do: they differ in the allocator's totals, which no open reads, the scrub's
+ * state, which each had, and a slot's state that is no vote. */
+static bool sync_ub_same_trees(const stm_uberblock *a, const stm_uberblock *b)
 {
-    if (sync_ub_shared_bytes_match(a, b)) return true;
-    if (sync_ub_is_final(a) || sync_ub_is_final(b)) return false;
     sync_roster r;
     sync_roster_of(b, &r);
     stm_pool_device dev[STM_POOL_DEVICES_MAX];
@@ -2886,32 +2881,9 @@ static stm_status sync_device_placed(stm_bdev *d, const uint64_t pool_uuid[2],
     return STM_OK;
 }
 
-/* The devices read whose slot of one gen holds one content
- * (sync_ub_counts_as): rep, the first of them. older: a final beside one that
- * is none, which was never acknowledged (sync_groups_mark). */
-typedef struct { size_t rep; size_t count; bool older; } sync_group;
-
-/* OPEN-BUGS (ex), quorum.tla RuledOut: a final at gen g beside a claim, a level
- * or a reservation of g was never acknowledged. Those are written at g only
- * while a quorum holds g - 1 or a newer gen. So
- * - the final is older than they are: an open that writes reads one of that
- *   quorum's devices and refuses unless it takes g - 2 or more (the bound in
- *   sync_pick_canonical), and its session's first final is three gens above;
- * - and unacknowledged: the open whose session wrote the other read a quorum
- *   and mounted no content of g, where an acknowledged final is a content that
- *   could have been.
- * Without this, on five devices, two crashes and two devices gone for good left
- * a final and a claim one holder and two unknown votes each, and no open could
- * tell them apart (quorum_ex5_cut_off_buggy.cfg). */
-static void sync_groups_mark(const stm_uberblock held[], sync_group groups[],
-                             size_t ngroups)
-{
-    bool other = false;
-    for (size_t k = 0; k < ngroups; k++)
-        if (!sync_ub_is_final(&held[groups[k].rep])) other = true;
-    for (size_t k = 0; k < ngroups; k++)
-        groups[k].older = other && sync_ub_is_final(&held[groups[k].rep]);
-}
+/* The devices read whose slot of one gen holds the same shared bytes
+ * (sync_ub_shared_bytes_match): rep, the first of them. */
+typedef struct { size_t rep; size_t count; } sync_group;
 
 /* The uberblocks the devices read (scans[i].valid) hold at gen g, grouped
  * (sync_pick_canonical, Phase 3): held[i] device i's, has[i] whether it
@@ -2947,7 +2919,7 @@ static stm_status sync_groups_at(size_t n, stm_bdev *const bdev[],
         has[i] = true;
         size_t gi = 0;
         while (gi < ngroups &&
-               !sync_ub_counts_as(&held[i], &held[groups[gi].rep]))
+               !sync_ub_shared_bytes_match(&held[i], &held[groups[gi].rep]))
             gi++;
         if (gi == ngroups) {
             groups[ngroups].rep = i;
@@ -2957,7 +2929,6 @@ static stm_status sync_groups_at(size_t n, stm_bdev *const bdev[],
         groups[gi].count++;
         gid[i] = gi;
     }
-    sync_groups_mark(held, groups, ngroups);
     *out_ngroups = ngroups;
     *out_hidden = hidden;
     return STM_OK;
@@ -2974,15 +2945,13 @@ static stm_status sync_groups_at(size_t n, stm_bdev *const bdev[],
  * longer holds: the old roster's pick took the final, the new roster's
  * the reservation, no pick carried its own roster, and the pool never
  * opened again (roster_dead_ownx_buggy.cfg). A roster that does not
- * decode counts as possible: the pick refuses rather than read past it. A
- * final beside a content that is none could not have been (`older`). */
+ * decode counts as possible: the pick refuses rather than read past it. */
 static bool sync_group_may_ack(const stm_uberblock held[], const size_t gid[],
                                const sync_group groups[], size_t k, size_t n,
                                uint64_t hidden, uint64_t unk,
                                const stm_device_state state[],
                                const stm_pool_device own_dev[])
 {
-    if (groups[k].older) return false;
     const stm_uberblock *rep = &held[groups[k].rep];
     uint16_t m = stm_load_le16(rep->ub_device_count);
     stm_pool_device dev[STM_POOL_DEVICES_MAX];
@@ -3049,6 +3018,43 @@ static bool sync_unsure(const stm_uberblock held[], const size_t gid[],
                                 own_dev))
             return true;
     return false;
+}
+
+/* OPEN-BUGS (ex), quorum.tla Tied: the group to mount of n (two or more) that
+ * could each have been acknowledged at one gen, SIZE_MAX when nothing tells.
+ *
+ * A final is not it beside a claim, a level or a reservation: no quorum
+ * acknowledged that final. The session that wrote the other there first did so
+ * under an open that read a quorum and mounted no content of that gen, and one
+ * a quorum had acknowledged was on a device it read, or could have been by
+ * those it did not. Of the others any will do where all name one tree: the one
+ * most devices hold, of two the lower slot's. Two trees: nothing tells.
+ *
+ * Only a tie asks: a final alone in what the votes allow stands, also when a
+ * dead open has put it on a quorum after the claim. Left out there, the open
+ * went on from the older tree, its claim met the dead open's, and those two no
+ * open can tell apart (sync_multi_a_final_a_dead_open_levelled_stands).
+ *
+ * Without this five devices that lost two after two crashes, each content on
+ * one device and two votes unread, refused every open for good
+ * (quorum_ex5_cut_off_buggy.cfg). */
+static size_t sync_settle_tie(const stm_uberblock held[],
+                              const sync_group groups[], const size_t tied[],
+                              size_t n)
+{
+    size_t best = SIZE_MAX;
+    for (size_t k = 0; k < n; k++) {
+        const sync_group *g = &groups[tied[k]];
+        if (sync_ub_is_final(&held[g->rep])) continue;
+        if (best == SIZE_MAX) {
+            best = tied[k];
+            continue;
+        }
+        if (!sync_ub_same_trees(&held[g->rep], &held[groups[best].rep]))
+            return SIZE_MAX;
+        if (g->count > groups[best].count) best = tied[k];
+    }
+    return best;
 }
 
 /* The open's pick: the authoritative gen and the canonical uberblock of
@@ -3310,8 +3316,7 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * slot of g decodes as that generation (stm_sb_gen_read), grouped by
      * shared bytes: every byte of the uberblock but the per-device region
      * (ub_device_uuid, ub_device_id, ub_device_class, ub_device_role) and
-     * ub_csum (sync_ub_shared_bytes_match), or by their trees where neither
-     * is a final. A device below g whose slot
+     * ub_csum (sync_ub_shared_bytes_match). A device below g whose slot
      * decodes as it (any misread in its scan: copies read back zero, or one
      * settled beside unreadable ones) holds it too: a holder that confirmed
      * nothing can only add a group that could have been, never take one
@@ -3345,21 +3350,20 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * acknowledged at g, which is then the acknowledged one, and never over
      * every copy of it at once (stm_sb_ub_level_copies). A content no device
      * read holds could have been too when the hidden slots and the unknown
-     * votes make a quorum (sync_unseen_may_ack, vote 208). A final held beside
-     * a claim, a level or a reservation of g could not have been, whatever its
-     * count, and of those that are no final, the ones naming the same trees are
-     * one group (sync_groups_mark, sync_ub_counts_as; OPEN-BUGS (ex)).
+     * votes make a quorum (sync_unseen_may_ack, vote 208).
      *
-     * At g: two groups that could have been, or an unseen content that
-     * could have been, and the slots the pick cannot read could decide it:
-     * STM_EIO. Weighing only the contents it saw, the pick mounted the one
+     * At g: two groups that could have been and nothing that tells which
+     * (sync_settle_tie, OPEN-BUGS (ex)), or an unseen content that could have
+     * been, and the slots the pick cannot read could decide it: STM_EIO.
+     * Weighing only the contents it saw, the pick mounted the one
      * orphan it could read, read-write, beside a claim acknowledged on
      * slots it could not (quorum_unseen_buggy.cfg, MountKeepsPublished).
      * So too when more slots there cannot be read than the pool tolerates
      * and a group could have been only by counting the hidden ones
      * (sync_unsure, vote 213; quorum_unsure_buggy.cfg, MountIntact), on a
      * pool that tolerates any.
-     * One: it is canonical, its tree mounted and the claim made one past
+     * One, or the one a tie settles on: it is canonical, its tree mounted and
+     * the claim made one past
      * auth_gen, once a quorum holds it there by this open's own writes
      * (LevelLeans). None: nothing at g was acknowledged, and the pick reads
      * the gen below (vote 207). It took the largest group at auth_gen (the
@@ -3409,13 +3413,19 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
             free(scans);
             return gs;
         }
-        size_t possible = 0;
-        for (size_t g = 0; g < ngroups; g++) {
-            if (!sync_group_may_ack(held, gid, groups, g, n, hidden, unk,
-                                    state, own_dev))
-                continue;
-            if (possible++ == 0) canonical_idx = groups[g].rep;
+        size_t possible = 0, may[STM_POOL_DEVICES_MAX];
+        for (size_t g = 0; g < ngroups; g++)
+            if (sync_group_may_ack(held, gid, groups, g, n, hidden, unk, state,
+                                   own_dev))
+                may[possible++] = g;
+        if (possible > 1) {
+            size_t one = sync_settle_tie(held, groups, may, possible);
+            if (one != SIZE_MAX) {
+                may[0]   = one;
+                possible = 1;
+            }
         }
+        if (possible != 0) canonical_idx = groups[may[0]].rep;
         /* Phase 2 took a gen above vqg only where a content could have
          * been acknowledged; reading it again and finding none, the reads
          * changed between (a transient read error): refuse rather than
@@ -3621,7 +3631,7 @@ static stm_status sync_poisons(const sync_scan_work *w, size_t y,
     if (!held) return STM_ENOMEM;
     stm_status st = STM_OK;
     for (uint64_t g = amax; g <= amax + 1u && !*out; g++) {
-        sync_group groups[STM_POOL_DEVICES_MAX];
+        size_t rep[STM_POOL_DEVICES_MAX], count[STM_POOL_DEVICES_MAX];
         size_t ngroups = 0, nheld = 0, hidden = 0;
         for (size_t i = 0; i < t->r.device_count; i++) {
             if (state[i] == STM_DEV_STATE_REMOVED || !map[i]) continue;
@@ -3637,23 +3647,21 @@ static stm_status sync_poisons(const sync_scan_work *w, size_t y,
             }
             size_t gi = 0;
             while (gi < ngroups &&
-                   !sync_ub_counts_as(&held[nheld], &held[groups[gi].rep]))
+                   !sync_ub_shared_bytes_match(&held[nheld], &held[rep[gi]]))
                 gi++;
             if (gi == ngroups) {
-                groups[ngroups].rep = nheld;
-                groups[ngroups++].count = 0;
+                rep[ngroups] = nheld;
+                count[ngroups++] = 0;
             }
-            groups[gi].count++;
+            count[gi]++;
             nheld++;
         }
-        sync_groups_mark(held, groups, ngroups);
         if (unread + hidden >= quorum) *out = true;
         for (size_t gi = 0; gi < ngroups && !*out; gi++) {
-            const stm_uberblock *u = &held[groups[gi].rep];
-            if (groups[gi].older) continue;
-            if (g == amax && sync_ub_counts_as(u, c)) continue;
+            const stm_uberblock *u = &held[rep[gi]];
+            if (g == amax && sync_ub_shared_bytes_match(u, c)) continue;
             if (!sync_ub_picks_as(u, &t->r, dev)) continue;
-            if (groups[gi].count + unread + hidden >= quorum) *out = true;
+            if (count[gi] + unread + hidden >= quorum) *out = true;
         }
     }
 done:

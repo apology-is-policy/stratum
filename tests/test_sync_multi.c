@@ -10752,9 +10752,9 @@ static void cut_unwrite(cut_log *l, cut_write *w)
  * after is on any. An open writes the devices in an order of its own and stops
  * where no quorum is left; one of a build before that did neither, and pools it
  * left are about. So it is let through, and what a crash took is put back. Gen 0:
- * an open that no crash cut. */
-static stm_status cut_open(stm_pool_open_opts *o, stm_bdev *b[], size_t nd,
-                           uint64_t gen, unsigned mask)
+ * an open that no crash cut. `dead`: a dead open of those slots. */
+static stm_status cut_open_dead(stm_pool_open_opts *o, stm_bdev *b[], size_t nd,
+                                uint64_t gen, unsigned mask, uint64_t dead)
 {
     static cut_log l;
     memset(&l, 0, sizeof l);
@@ -10767,7 +10767,9 @@ static stm_status cut_open(stm_pool_open_opts *o, stm_bdev *b[], size_t nd,
     stm_sync *s = NULL;
     reopen_pool(o, &p, &a);
     if (gen != 0) cut_log_begin(&l, b, nd, d, ob);
-    stm_status st = stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
+    stm_status st = dead
+        ? stm_sync_open_dead(p, a, make_wk(), NULL, NULL, dead, 1, NULL, &s)
+        : stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
     drop_sync(&s);
     drop_alloc(&a);
     drop_pool(&p);
@@ -10778,6 +10780,12 @@ static stm_status cut_open(stm_pool_open_opts *o, stm_bdev *b[], size_t nd,
         if (l.w[j].gen != gen || ((mask >> l.w[j].dev) & 1u)) cut_unwrite(&l, &l.w[j]);
     cut_log_free(&l);
     return st;
+}
+
+static stm_status cut_open(stm_pool_open_opts *o, stm_bdev *b[], size_t nd,
+                           uint64_t gen, unsigned mask)
+{
+    return cut_open_dead(o, b, nd, gen, mask, 0);
 }
 
 /* Four devices add device 4 and crash with the final (gen 3) on devices 1
@@ -10848,6 +10856,80 @@ STM_TEST(sync_multi_a_cut_add_and_two_cut_claims_leave_a_pool_that_opens) {
     v5_close(5, b);
 }
 
+/* Five devices whose commit crashed with its content of gen g (3 its final, 2 its
+ * reservation) on devices 1 and 2; with `claimed` the next open's claim of g then
+ * went over device 1's and no further. *dp: a block of that commit. */
+static void five_cut(stm_bdev *b[5], uint64_t g, bool claimed, uint64_t *dp)
+{
+    v5_open("fivegone", 5, b);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = v5_sync(5, b, &p, &a);                           /* 1 */
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, dp));
+    STM_ASSERT_ERR(commit_failing_on(s, b, 5, g, 0x19u), STM_EQUORUM);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    if (claimed) {
+        stm_pool_open_opts o;
+        optsn(&o, b, 5);
+        STM_ASSERT_OK(cut_open(&o, b, 5, g, 0x1Du));
+        stm_uberblock u1, u2;
+        STM_ASSERT_OK(stm_sb_gen_read(b[1], g, &u1, NULL));
+        STM_ASSERT_OK(stm_sb_gen_read(b[2], g, &u2, NULL));
+        STM_ASSERT(g == 3 ? stm_load_le64(u1.ub_repair_log_root_gen) != g &&
+                            stm_load_le64(u2.ub_repair_log_root_gen) == g
+                          : stm_load_le64(u1.ub_free_blocks) !=
+                            stm_load_le64(u2.ub_free_blocks));
+    }
+    for (size_t i = 0; i < 5; i++)
+        STM_ASSERT_EQ(holds_gen(b[i], g), i == 1 || i == 2);
+}
+
+/* The pool of b[0..5) without the devices of `gone`: opened read-only (dead 0) or
+ * by a dead open, which must answer; the gen it took, and whether it holds dp. */
+static bool five_without(stm_bdev *b[5], unsigned gone, bool dead, uint64_t dp,
+                         uint64_t *out_gen)
+{
+    stm_pool_open_opts o;
+    optsn(&o, b, 5);
+    for (size_t i = 0; i < 5; i++) {
+        if ((gone >> i) & 1u) {
+            o.devices[i].bdev  = NULL;
+            o.devices[i].state = STM_DEV_STATE_FAULTED;
+            continue;
+        }
+        stm_bdev_close(b[i]);
+        stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+        bo.read_only = !dead;
+        STM_ASSERT_OK(stm_bdev_open(g_v5_paths[i], &bo, &b[i]));
+        o.devices[i].bdev = b[i];
+    }
+    o.read_only = !dead;
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = NULL;
+    reopen_pool(&o, &p, &a);
+    const stm_status st = dead
+        ? stm_sync_open_dead(p, a, make_wk(), NULL, NULL, gone, 1, NULL, &s)
+        : stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
+    stm_test_info("without %#x the %s open: %d", gone,
+                  dead ? "dead" : "read-only", (int)st);
+    STM_ASSERT_OK(st);
+    bool has = false;
+    if (st == STM_OK) {
+        STM_ASSERT_OK(stm_alloc_is_allocated(a, dp, &has));
+        stm_sync_info si;
+        STM_ASSERT_OK(stm_sync_info_get(s, &si));
+        *out_gen = si.auth_gen;
+        if (dead) STM_ASSERT_OK(stm_sync_commit(s));
+    }
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    return has;
+}
+
 /* OPEN-BUGS (ex): five devices, two crashes, then two devices gone for good. A
  * commit's final, or its reservation, is on devices 1 and 2 when the first
  * crash comes; the next open dies with its claim of that gen on device 1 alone.
@@ -10858,71 +10940,17 @@ STM_TEST(sync_multi_a_cut_add_and_two_cut_claims_leave_a_pool_that_opens) {
  * (Without the claim the final is one a quorum may have confirmed, and is
  * mounted.) */
 STM_TEST(sync_multi_five_devices_two_crashes_and_two_gone_still_open) {
-    for (int final = 0; final < 2; final++) {
+    for (uint64_t g = 2; g <= 3; g++) {
         for (int claimed = 0; claimed < 2; claimed++) {
-            const uint64_t g = final ? 3u : 2u;
             stm_bdev *b[5] = {0};
-            v5_open("fivegone", 5, b);
-            stm_pool *p = NULL;
-            stm_alloc *a = NULL;
-            stm_sync *s = v5_sync(5, b, &p, &a);                   /* 1 */
-            uint64_t dp = 0;
-            STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
-            STM_ASSERT_ERR(commit_failing_on(s, b, 5, g, 0x19u), STM_EQUORUM);
-            drop_sync(&s);
-            drop_alloc(&a);
-            drop_pool(&p);
-            stm_pool_open_opts o;
-            optsn(&o, b, 5);
-            if (claimed) {
-                (void)cut_open(&o, b, 5, g, 0x1Du);
-                stm_uberblock u1, u2;
-                STM_ASSERT_OK(stm_sb_gen_read(b[1], g, &u1, NULL));
-                STM_ASSERT_OK(stm_sb_gen_read(b[2], g, &u2, NULL));
-                STM_ASSERT(final
-                    ? stm_load_le64(u1.ub_repair_log_root_gen) != g &&
-                      stm_load_le64(u2.ub_repair_log_root_gen) == g
-                    : stm_load_le64(u1.ub_free_blocks) !=
-                      stm_load_le64(u2.ub_free_blocks));
-            }
-            for (size_t i = 0; i < 5; i++)
-                STM_ASSERT_EQ(holds_gen(b[i], g), i == 1 || i == 2);
-
-            for (size_t i = 3; i < 5; i++) {
-                o.devices[i].bdev  = NULL;
-                o.devices[i].state = STM_DEV_STATE_FAULTED;
-            }
+            uint64_t dp = 0, at = 0;
+            five_cut(b, g, claimed, &dp);
+            stm_test_info("[%s%s]", g == 3 ? "final" : "reservation",
+                          claimed ? ", a claim" : "");
             for (int dead = 0; dead < 2; dead++) {
-                for (size_t i = 0; i < 3; i++) {
-                    stm_bdev_close(b[i]);
-                    stm_bdev_open_opts bo = stm_bdev_open_opts_default();
-                    bo.read_only = !dead;
-                    STM_ASSERT_OK(stm_bdev_open(g_v5_paths[i], &bo, &b[i]));
-                    o.devices[i].bdev = b[i];
-                }
-                o.read_only = !dead;
-                reopen_pool(&o, &p, &a);
-                const stm_status st = dead
-                    ? stm_sync_open_dead(p, a, make_wk(), NULL, NULL,
-                                         UINT64_C(0x18), 1, NULL, &s)
-                    : stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
-                stm_test_info("[%s%s] the %s open %d",
-                              final ? "final" : "reservation",
-                              claimed ? ", a claim" : "",
-                              dead ? "dead" : "read-only", (int)st);
-                STM_ASSERT_OK(st);
-                if (st == STM_OK) {
-                    bool has = false;
-                    STM_ASSERT_OK(stm_alloc_is_allocated(a, dp, &has));
-                    STM_ASSERT_EQ(has, final && !claimed);
-                    stm_sync_info si;
-                    STM_ASSERT_OK(stm_sync_info_get(s, &si));
-                    STM_ASSERT(dead ? si.auth_gen > g : si.auth_gen == g);
-                    if (dead) STM_ASSERT_OK(stm_sync_commit(s));
-                }
-                drop_sync(&s);
-                drop_alloc(&a);
-                drop_pool(&p);
+                STM_ASSERT_EQ(five_without(b, 0x18u, dead, dp, &at),
+                              g == 3 && !claimed);
+                STM_ASSERT(dead ? at > g : at == g);
             }
             stm_pool_open_opts now;
             uint64_t auth = 0;
@@ -10931,6 +10959,35 @@ STM_TEST(sync_multi_five_devices_two_crashes_and_two_gone_still_open) {
             v5_close(5, b);
         }
     }
+}
+
+/* The same pool, and a dead open of devices 1 and 3 that reads no claim: it takes
+ * the final, puts it on the three devices left and dies with its claim on
+ * devices 0 and 2. All five are back, and the next open dies with its claim on
+ * device 0. It must have gone on from that final, which a quorum holds beside the
+ * old claim: from the older tree, its claim and the dead open's were two trees at
+ * one gen that no open tells apart, and without two more devices none answered. */
+STM_TEST(sync_multi_a_final_a_dead_open_levelled_stands) {
+    stm_bdev *b[5] = {0};
+    uint64_t dp = 0, at = 0;
+    five_cut(b, 3, true, &dp);
+    stm_pool_open_opts o;
+    optsn(&o, b, 5);
+    o.devices[1].bdev  = o.devices[3].bdev  = NULL;
+    o.devices[1].state = o.devices[3].state = STM_DEV_STATE_FAULTED;
+    STM_ASSERT_OK(cut_open_dead(&o, b, 5, 4, 0x1Au, 0xAu));
+    for (size_t i = 0; i < 5; i++) {
+        STM_ASSERT_EQ(holds_gen(b[i], 4), i == 0 || i == 2);
+        STM_ASSERT_EQ(holds_gen(b[i], 3), i != 3);
+    }
+    optsn(&o, b, 5);
+    STM_ASSERT_OK(cut_open(&o, b, 5, 4, 0x1Eu));
+    const unsigned gone[] = { 0xAu, 0x18u, 0x12u };
+    for (size_t k = 0; k < 3; k++) {
+        STM_ASSERT(five_without(b, gone[k], false, dp, &at));
+        STM_ASSERT_EQ(at, 4u);
+    }
+    v5_close(5, b);
 }
 
 /* OPEN-BUGS (em), guided/gT1: a claim is never acknowledged below a stale
