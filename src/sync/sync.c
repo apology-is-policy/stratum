@@ -2832,15 +2832,18 @@ static bool sync_ub_is_final(const stm_uberblock *ub)
 }
 
 /* Whether a's roster is one a pick reads as b's (sync_ub_picks_as): 1 yes, 0 no,
- * -1 b's does not decode. */
+ * -1 one of them does not decode. */
 static int sync_ub_rosters(const stm_uberblock *a, const stm_uberblock *b)
 {
     sync_roster r;
-    sync_roster_of(b, &r);
     stm_pool_device dev[STM_POOL_DEVICES_MAX];
-    memset(dev, 0, sizeof dev);
-    if (stm_pool_roster_decode(r.roster, r.device_count, dev) != STM_OK)
-        return -1;
+    const stm_uberblock *both[2] = { a, b };
+    for (size_t i = 0; i < 2; i++) {
+        sync_roster_of(both[i], &r);
+        memset(dev, 0, sizeof dev);
+        if (stm_pool_roster_decode(r.roster, r.device_count, dev) != STM_OK)
+            return -1;
+    }
     return sync_ub_picks_as(a, &r, dev) ? 1 : 0;
 }
 
@@ -2911,7 +2914,10 @@ typedef struct { size_t rep; size_t count; } sync_group;
 
 /* The devices a scan was handed that are no slot of the roster picked: the one
  * a remove leaves, one an add brings, one of another history (roster.tla
- * ScanReadsAll). A plain open has none. */
+ * ScanReadsAll). One whose ring did not scan is not among them: as a slot it
+ * is an unknown vote, and read here it put a final on its quorum for one
+ * roster's pick and not for the other's, so none answered (review ex r3 P2-1;
+ * roster.tla Rd). A plain open's own pick has none. */
 typedef struct {
     size_t    n;
     stm_bdev *bdev[STM_POOL_DEVICES_MAX];
@@ -2961,12 +2967,13 @@ static stm_status sync_groups_at(sync_gen_view *v, stm_bdev *const bdev[],
                 far_hidden |= UINT64_C(1) << (i - n);
                 continue;
             }
-        } else if (!scans[i].valid) {
+        } else if (!bdev[i] || (v->unk & (UINT64_C(1) << i))) {
             continue;
-        } else if (stm_load_le64(scans[i].ub.ub_gen) == g) {
+        } else if (scans[i].valid && stm_load_le64(scans[i].ub.ub_gen) == g) {
             held[i] = scans[i].ub;
         } else {
-            uint64_t newest = stm_load_le64(scans[i].ub.ub_gen);
+            uint64_t newest = scans[i].valid
+                              ? stm_load_le64(scans[i].ub.ub_gen) : 0;
             stm_status gr = stm_sb_gen_read(bdev[i], g, &held[i], why);
             if (gr == STM_EBADVERSION) {
                 if (why) why->best_gen = newest;
@@ -3017,7 +3024,7 @@ static stm_status sync_groups_at(sync_gen_view *v, stm_bdev *const bdev[],
  * then). An open may have put it on a quorum since, and the caller asks this only
  * of a final short of its quorum as read.
  *
- * Every pick reads it alike, whatever roster it picks. Only a tie set it aside,
+ * Every pick asks it, whatever roster it picks. Only a tie set it aside,
  * and the two rosters' picks did not count the other content alike: the device a
  * remove leaves, read and not holding it, was an unknown vote to the new roster's
  * pick. So the old roster's took the final, the only one possible, and the new
@@ -3063,10 +3070,10 @@ static bool sync_group_may_ack(const sync_gen_view *v, size_t k, uint64_t unseen
     uint16_t m = stm_load_le16(rep->ub_device_count);
     stm_pool_device dev[STM_POOL_DEVICES_MAX];
     memset(dev, 0, sizeof dev);
+    if (v->groups[k].count == 0) return false;
     if (m == 0 || m > STM_POOL_DEVICES_MAX ||
         stm_pool_roster_decode(rep->ub_roster, m, dev) != STM_OK)
         return true;
-    if (v->groups[k].count == 0) return false;
     size_t live = 0, votes = 0, unread = 0;
     for (size_t j = 0; j < m; j++) {
         if (dev[j].state == STM_DEV_STATE_REMOVED) continue;
@@ -3172,7 +3179,7 @@ static size_t sync_settle_tie(const sync_gen_view *v, const size_t tied[],
  * the gen taken. *out_missing, if not NULL: the
  * live slots with no device or one it does not place. *out_above, if not
  * NULL: the gen taken is above the one a quorum of the devices read
- * reaches, so the pick leans on an unknown vote. */
+ * reaches, and only an unknown vote makes the content taken there possible. */
 static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                                       const stm_device_state state[],
                                       const sync_roster *own,
@@ -3302,26 +3309,39 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * device whose scan refused, or a live slot with no device placed, is
      * an unknown vote: of a multi-device pool it may have confirmed writes
      * the others did not, so it counts as high as any. A quorum of the
-     * devices read reaches vqg; with the unknown votes as high as any it
-     * could reach `high`, and the authoritative gen lies in vqg..high. The
-     * open takes the newest gen there at which an uberblock held could
-     * have been acknowledged (by a quorum of the roster it carries, as
-     * Phase 3 counts it: sync_group_may_ack), or a content none of them
-     * holds could have been (sync_unseen_may_ack), vqg when none above it
-     * could. No acknowledged final or claim lies above that gen: the
-     * devices that confirmed one still hold it at its gen unless hidden or
-     * unknown, so it would be possible there. Below the acknowledged gen
-     * the open never goes, so its claim never overwrites an acknowledged
-     * commit. Vote 153 refused while high > vqg: one unknown vote at split
-     * gens refused every open, read-only too (quorum_stall_buggy.cfg,
-     * MountNotStuckUnknown). A gen above vqg leans on an unknown vote, and
-     * the open opens read-only (*out_above; vote 163 Q1): writing, its
-     * claims climbed one device's ring past every gen a quorum held while
-     * the vote stayed away, and once it was read again the handle bound
-     * refused every open (quorum.tla NewestNearAuth). Only gens from
-     * newest_max - 1 up can pass the handle bound below, and high <=
-     * newest_max, so at most two are read; a lower one refuses there
-     * either way. */
+     * devices read reaches vqg, and the authoritative gen lies in
+     * vqg..newest_max. The open takes the newest gen there at which an
+     * uberblock held could have been acknowledged (by a quorum of the
+     * roster it carries, as Phase 3 counts it: sync_group_may_ack), or a
+     * content none of them holds could have been (sync_unseen_may_ack),
+     * vqg when none above it could. No acknowledged final or claim lies
+     * above that gen: the devices that confirmed one still hold it at its
+     * gen unless hidden or unknown, so it would be possible there. Below
+     * the acknowledged gen the open never goes, so its claim never
+     * overwrites an acknowledged commit. Vote 153 refused while the unknown
+     * votes could reach past vqg: one unknown vote at split gens refused
+     * every open, read-only too (quorum_stall_buggy.cfg,
+     * MountNotStuckUnknown).
+     *
+     * A device whose slot of a gen does not read shows a newest below that
+     * gen, so vqg does not count it there. Looked for only as high as the
+     * unknown votes reached, a commit acknowledged on two devices of three,
+     * one slot of which was damaged since, was passed over: the open claimed
+     * over it (OPEN-BUGS (ez); quorum_hidtop_buggy.cfg). And where a remove
+     * was cut, the old roster's pick, a dead device its unknown vote, counted
+     * the damaged slot for the final, and the new roster's, with no unknown
+     * vote, did not look: no roster answered (review ex r3 P2-2).
+     *
+     * A content above vqg possible by an unknown vote alone opens read-only
+     * (*out_above; vote 163 Q1): writing, the claims climbed one device's
+     * ring past every gen a quorum held while the vote stayed away, and once
+     * it was read again the handle bound refused every open (quorum.tla
+     * NewestNearAuth). One the damaged slots of devices read make possible
+     * is written: the level puts it on a quorum, those slots among it,
+     * before the claim goes above it.
+     *
+     * Only gens from newest_max - 1 up can pass the handle bound below, so
+     * at most two are read; a lower one refuses there either way. */
     size_t valid_count = 0;
     uint64_t newest_max = 0;
     for (size_t i = 0; i < n; i++) {
@@ -3343,12 +3363,8 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
             return STM_ENOMEM;
         }
         v.held = held;
-        /* read >= quorum and read + unknown == live < 2 * quorum, so
-         * unknown < quorum. */
-        uint64_t high = unknown > 0
-                        ? compute_auth_gen(scans, n, quorum - unknown) : vqg;
-        uint64_t floor = newest_max > 0 ? newest_max - 1u : 0;
-        for (uint64_t g = high; g > vqg && g >= floor; g--) {
+        uint64_t floor = newest_max - 1u;
+        for (uint64_t g = newest_max; g > vqg && g >= floor; g--) {
             stm_status gs = sync_groups_at(&v, bdev, scans, g, why);
             if (gs != STM_OK) {
                 free(held);
@@ -3540,7 +3556,9 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
         out_ub->ub_txg = stm_store_le64(auth_gen);
     }
     *out_auth_gen = auth_gen;
-    if (out_above) *out_above = auth_gen > vqg;
+    if (out_above)
+        *out_above = auth_gen > vqg &&
+                     !sync_group_may_ack(&v, v.gid[canonical_idx], v.hidden);
     free(held);
     free(scans);
     return STM_OK;
@@ -3992,6 +4010,7 @@ static stm_status sync_scan_run(stm_bdev *const devs[], size_t ndevs,
             for (size_t i = 0; i < t->r.device_count && !slot; i++)
                 slot = map[i] == devs[k];
             if (slot || !w->ids[k].ok ||
+                (!w->best[k].valid && w->bst[k] != STM_ENOENT) ||
                 w->ids[k].pool_uuid[0] != t->r.pool_uuid[0] ||
                 w->ids[k].pool_uuid[1] != t->r.pool_uuid[1])
                 continue;
