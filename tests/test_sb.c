@@ -1583,8 +1583,9 @@ STM_TEST(sb_ub_level_copies_writes_the_missing_first) {
         }
         STM_ASSERT_EQ(w1 - w0, (uint64_t)STM_UB_COPIES);
         STM_ASSERT_EQ(seen, all);
-        STM_ASSERT_EQ(n_first, STM_UB_COPIES / 2u);
-        if (n_lack <= n_first) STM_ASSERT_EQ(first & lack, lack);
+        /* Holders only when every copy holds: then one at each end. */
+        STM_ASSERT_EQ(n_first, n_lack == 1u ? 1u : STM_UB_COPIES / 2u);
+        if (n_lack == 0)       STM_ASSERT_EQ(first, 5u);
         else                   STM_ASSERT_EQ(first & ~lack, 0u);
         STM_ASSERT_EQ(f1 - o.f0, 2u);
         stm_bdev_inject_read_range_clear(d);
@@ -1709,6 +1710,77 @@ STM_TEST(sb_ub_level_copies_stops_at_a_failed_round) {
  * (a set of 0), it takes those that lack the bytes, a torn one before one that
  * settles; handed the set, it writes that one again, though its copies hold
  * the bytes by then; `other` writes the copies the set leaves. */
+/* Every state of a slot's four copies: torn, blank, of an older gen, holding.
+ * What is written first is two at most, torn copies before those that lack
+ * the bytes, and holders only when all four are. With it torn by a power loss
+ * the slot answers, or `hides` said it might not. A set handed in is kept. */
+STM_TEST(sb_ub_choose_half_says_when_a_slot_may_hide) {
+    enum { TORN, BLANK, OLDER, HOLDS, STATES };
+    static const unsigned order[STM_UB_COPIES] = { 0, 2, 1, 3 };
+    stm_bdev *d = open_test_device("f1chs", 16 * 1024 * 1024);
+    STM_ASSERT(d != NULL);
+    if (!d) return;
+    sb_put_gen_m(d, 42, 2);
+    stm_uberblock ub, older;
+    STM_ASSERT_OK(stm_sb_gen_read(d, 42, &ub, NULL));
+    older = ub;
+    older.ub_gen = stm_store_le64(41u);
+    uint8_t junk[STM_UB_SIZE], zero[STM_UB_SIZE] = {0};
+    memset(junk, 0xA7, sizeof junk);
+    unsigned hid = 0;
+    for (unsigned at = 0; at < 256u; at++) {
+        unsigned st[STM_UB_COPIES], n[STATES] = {0};
+        for (uint32_t li = 0; li < STM_UB_COPIES; li++) n[st[li] = at >> (2u * li) & 3u]++;
+        for (int kept = 0; kept < 2; kept++) {
+            for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
+                if (st[li] <= BLANK)
+                    STM_ASSERT_OK(stm_bdev_write(d, sb_copy_off(d, 42, li),
+                                                 st[li] == TORN ? junk : zero,
+                                                 sizeof junk));
+                else
+                    STM_ASSERT_OK(stm_sb_label_write(d, li, 42u, st[li] == HOLDS
+                                                                 ? &ub : &older));
+            }
+            unsigned want = 0, k = 0;
+            for (unsigned r = 0; r < 3u && (r < 2u || k == 0); r++)
+                for (unsigned j = 0; j < STM_UB_COPIES && k < 2u; j++) {
+                    const unsigned s = st[order[j]];
+                    if ((s == TORN ? 0u : s == HOLDS ? 2u : 1u) != r) continue;
+                    want |= 1u << order[j];
+                    k++;
+                }
+            if (kept) want = 0xAu;
+            uint8_t half = kept ? 0xAu : 0;
+            bool hides = false;
+            STM_ASSERT_OK(stm_sb_ub_choose_half(d, 42u, &ub, &half, &hides));
+            STM_ASSERT_EQ((unsigned)half, want);
+            STM_ASSERT_OK(stm_sb_ub_choose_half(d, 42u, &ub, &half, NULL));
+            STM_ASSERT_EQ((unsigned)half, want);
+            for (uint32_t li = 0; li < STM_UB_COPIES; li++)
+                if (want >> li & 1u)
+                    STM_ASSERT_OK(stm_bdev_write(d, sb_copy_off(d, 42, li), junk,
+                                                 sizeof junk));
+            stm_uberblock got;
+            const stm_status s = stm_sb_gen_read(d, 42, &got, NULL);
+            bool holder = false;
+            for (uint32_t li = 0; li < STM_UB_COPIES; li++)
+                holder |= !(want >> li & 1u) && st[li] == HOLDS;
+            if (!hides) STM_ASSERT(s != STM_EIO);
+            else        STM_ASSERT_EQ(s == STM_EIO, !holder);
+            if (!kept) STM_ASSERT_EQ(hides, n[TORN] > 2u);
+            hid += hides;
+        }
+    }
+    stm_test_info("%u of 512 may hide", hid);
+    uint8_t half = 0;
+    STM_ASSERT_ERR(stm_sb_ub_choose_half(d, 42u, &ub, NULL, NULL), STM_EINVAL);
+    STM_ASSERT_ERR(stm_sb_ub_choose_half(d, 42u, NULL, &half, NULL), STM_EINVAL);
+    STM_ASSERT_ERR(stm_sb_ub_choose_half(d, STM_UB_SLOTS_PER_LABEL, &ub, &half,
+                                         NULL), STM_EINVAL);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 STM_TEST(sb_ub_write_half_keeps_to_its_half) {
     for (uint32_t torn = 0; torn < STM_UB_COPIES; torn++) {
         stm_bdev *d = open_test_device("f1chlf", 16 * 1024 * 1024);
@@ -1725,7 +1797,7 @@ STM_TEST(sb_ub_write_half_keeps_to_its_half) {
             STM_ASSERT_OK(stm_sb_label_write(d, li, 42u, &older));
         STM_ASSERT_OK(stm_bdev_write(d, sb_copy_off(d, 42, torn), junk,
                                      sizeof junk));
-        const unsigned want = 1u << torn | 1u << (torn == 0 ? 1 : 0);
+        const unsigned want = 1u << torn | 1u << (torn == 0 ? 2 : 0);
         uint8_t half = 0;
         STM_ASSERT_ERR(stm_sb_ub_write_half(d, 42u, &ub, &half, true),
                        STM_EINVAL);

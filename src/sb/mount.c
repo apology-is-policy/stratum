@@ -131,21 +131,31 @@ _Static_assert(STM_UB_COPIES_REQUIRED == STM_UB_COPIES,
 _Static_assert(STM_UB_COPIES - STM_UB_COPIES / 2u >= STM_UB_UNWRITTEN_COPIES,
                "a slot torn in the first half would not settle");
 
-/* The half of the copies to write first, as a set of labels: those that do not
- * settle, then those that lack `buf`, then the holders. Torn by a power loss,
- * they leave two that settle, or, where three did not, the fourth: one with
- * `buf`'s bytes if there was one, and one of any content the slot held three
- * of. A cut that took two copies that settled beside two that did not, or all
- * four, would leave a slot that counts as one that may have confirmed, and two
- * contents that its vote could each complete refuse every open. */
-static stm_status sb_first_half(stm_bdev *d, uint32_t slot_idx,
-                                const uint8_t buf[STM_UB_SIZE], uint8_t *half)
+/* The copies to write first, two at most, as a set of labels: those that do not
+ * settle, then those that lack `ub`'s bytes; two holders only when every copy
+ * holds, for a first round of stale and torn copies alone leaves its bytes on
+ * the medium whatever the second one tears. Torn by a power loss, the first
+ * round leaves two that settle, or, where three did not, the fourth. A cut that
+ * took two copies that settled beside two that did not, or all four, would
+ * leave a slot that counts as one that may have confirmed, and two contents
+ * that its vote could each complete refuse every open.
+ * Of equals a head label and a tail one: a reservation stands on these two
+ * alone until its final, and damage to one end of the disk takes one. */
+stm_status stm_sb_ub_choose_half(stm_bdev *d, uint32_t slot_idx,
+                                 const stm_uberblock *ub, uint8_t *half,
+                                 bool *hides)
 {
+    if (!half || !ub || slot_idx >= STM_UB_SLOTS_PER_LABEL) return STM_EINVAL;
+    uint8_t buf[STM_UB_SIZE];
+    stm_status s = stm_ub_encode(ub, buf, sizeof buf);
+    if (s != STM_OK) return s;
+
+    static const uint8_t order[STM_UB_COPIES] = { 0, 2, 1, 3 };
     enum { UNSETTLED, LACKS, HOLDS, RANKS };
     int rank[STM_UB_COPIES];
     for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
         uint64_t off = 0;
-        stm_status s = compute_offset(d, li, slot_idx, &off);
+        s = compute_offset(d, li, slot_idx, &off);
         if (s != STM_OK) return s;
         uint8_t have[STM_UB_SIZE];
         stm_uberblock was;
@@ -158,14 +168,18 @@ static stm_status sb_first_half(stm_bdev *d, uint32_t slot_idx,
             rank[li] = sb_copy_settles(d, li, slot_idx) ? LACKS : UNSETTLED;
     }
     uint32_t n = 0;
-    uint8_t set = 0;
-    for (int r = UNSETTLED; r < RANKS; r++)
-        for (uint32_t li = 0; li < STM_UB_COPIES && n < STM_UB_COPIES / 2u; li++)
-            if (rank[li] == r) {
-                set |= (uint8_t)(1u << li);
+    uint8_t set = *half;
+    for (int r = UNSETTLED; *half == 0 && r < RANKS && (r != HOLDS || n == 0); r++)
+        for (uint32_t k = 0; k < STM_UB_COPIES && n < STM_UB_COPIES / 2u; k++)
+            if (rank[order[k]] == r) {
+                set |= (uint8_t)(1u << order[k]);
                 n++;
             }
     *half = set;
+    uint32_t left = 0;
+    for (uint32_t li = 0; li < STM_UB_COPIES; li++)
+        left += !(set & (1u << li)) && rank[li] != UNSETTLED;
+    if (hides) *hides = left < STM_UB_UNWRITTEN_COPIES;
     return STM_OK;
 }
 
@@ -202,7 +216,8 @@ stm_status stm_sb_ub_write_half(stm_bdev *d, uint32_t slot_idx,
     if (!half || (other && *half == 0)) return STM_EINVAL;
     uint8_t buf[STM_UB_SIZE];
     stm_status s = sb_half_begin(d, slot_idx, ub, buf);
-    if (s == STM_OK && *half == 0) s = sb_first_half(d, slot_idx, buf, half);
+    if (s == STM_OK && *half == 0)
+        s = stm_sb_ub_choose_half(d, slot_idx, ub, half, NULL);
     if (s != STM_OK) return s;
     const uint8_t every = (uint8_t)((1u << STM_UB_COPIES) - 1u);
     s = sb_write_set(d, slot_idx, buf,

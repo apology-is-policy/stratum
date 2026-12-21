@@ -591,9 +591,13 @@ static inline uint32_t stm_sb_ring_slot_for_gen(uint64_t gen) {
  * until a remount (a device of a multi-device pool is outvoted instead).
  * Not so a reservation: the barrier confirms two copies of it, and the other
  * two are durable with the final (stm_sb_ub_write_half). A device that lost
- * both to damage before its final reads as one that never took it, which costs
- * nothing: a reservation names the tree acknowledged a gen below, and an open
- * that takes one writes every copy of it before it claims;
+ * both to damage before its final reads as one that never took it. Where the
+ * others are a quorum that costs nothing, for a reservation names the tree
+ * acknowledged a gen below. In a pool that needs every device, power lost once
+ * the other device has the final leaves that final a gen past what a quorum
+ * shows, and every open refuses. So the two are one at each end of the disk,
+ * which one damaged end does not take
+ * (stm_sb_ub_choose_half);
  * the scan takes the first of differing copies and trusts that a final's
  * copies agree (mount.c asserts this value: fewer would need a
  * same-generation discriminator in the uberblock), and one copy that
@@ -624,7 +628,10 @@ static inline uint32_t stm_sb_ring_slot_for_gen(uint64_t gen) {
  * them read back as zero, still counts. Not three, for liveness: a slot is
  * written two copies a flush wherever another content may stand beside it
  * (stm_sb_ub_write_half), so a power loss there tears two and leaves two that
- * settle. A final alone at its gen is written four a flush, and torn whole
+ * settle, if they did before. A write that failed a lap of the ring ago may
+ * have left three torn: a slot like that counts for any content before the
+ * gen is written to it, and a commit then writes its reservation to one device
+ * after another (sync.c, sync_choose_halves). A final alone at its gen is written four a flush, and torn whole
  * it reads as one that may have confirmed, which only that final can use. */
 #define STM_UB_UNWRITTEN_COPIES  2u
 
@@ -1253,20 +1260,29 @@ stm_status stm_sb_ub_write_copies(stm_bdev *d, uint32_t slot_idx,
                                   const stm_uberblock *ub);
 
 /*
- * Write one half of the slot's copies, two of the four, and flush nothing: a
- * power loss that has one half of a slot in flight never makes a slot
- * stm_sb_gen_read could judge one it answers STM_EIO for. `*half` is the set of
- * labels of the first half: 0 has it chosen here, first the copies that are
- * torn or do not read, then those that lack `ub`'s bytes, then those that hold
- * them; a caller that tries again before the first half was flushed passes the
- * set it got, or the other two would be in flight beside it. `other` writes
- * the copies the set leaves, once the first half is on the medium. STM_OK when
- * both copies were written; both are attempted.
+ * The copies of the slot to write first, as a set of labels: at most two of the
+ * four, those that are torn or do not read before those that lack `ub`'s bytes,
+ * and two that hold them only when every copy does; of equals, one at each end
+ * of the disk. `*half` other than 0 is kept: a caller that tries again before
+ * its first copies were flushed passes the set it got, or the other two would
+ * be in flight beside them. `*hides`, when asked: with those copies torn, fewer
+ * than STM_UB_UNWRITTEN_COPIES of the rest settle, so stm_sb_gen_read would
+ * answer STM_EIO, and this device count at a later open for any content.
  *
  * What it reads must be on the medium: copies a process that died, or a flush
  * that failed, left in the page cache alone read as written, and would be in
- * flight beside the half. Whoever opens the device for writing flushes it and
- * drops its cache first (stm_bdev_drop_cached).
+ * flight beside the half (stm_bdev_settle).
+ */
+STM_MUST_USE
+stm_status stm_sb_ub_choose_half(stm_bdev *d, uint32_t slot_idx,
+                                 const stm_uberblock *ub, uint8_t *half,
+                                 bool *hides);
+
+/*
+ * Write the first copies of the slot, `*half` (0 has them chosen here,
+ * stm_sb_ub_choose_half), and flush nothing. `other` writes the copies that set
+ * leaves, once the first are on the medium. STM_OK when each was written; each
+ * is attempted.
  */
 STM_MUST_USE
 stm_status stm_sb_ub_write_half(stm_bdev *d, uint32_t slot_idx,
@@ -1274,13 +1290,13 @@ stm_status stm_sb_ub_write_half(stm_bdev *d, uint32_t slot_idx,
                                 bool other);
 
 /*
- * Every copy, half after half (stm_sb_ub_write_half), with an fsync after
- * each: for a slot this device may already hold, and may be the last to hold,
- * or that another content of its generation may stand beside on another device.
- * A power loss that cuts the first half leaves the slot readable, and one that
- * cuts the second leaves two copies of `ub`. A copy that reads back right is
- * written too. STM_OK only when both halves were written and flushed; a first
- * half that failed leaves the other copies as they were.
+ * Every copy, the first ones and then the others (stm_sb_ub_write_half), with
+ * an fsync after each: for a slot this device may already hold, and may be the
+ * last to hold, or that another content of its generation may stand beside on
+ * another device. A power loss that cuts the first leaves the slot readable,
+ * and one that cuts the second leaves the first with `ub`. A copy that reads
+ * back right is written too. STM_OK only when all were written and flushed;
+ * first copies that failed leave the others as they were.
  */
 STM_MUST_USE
 stm_status stm_sb_ub_level_copies(stm_bdev *d, uint32_t slot_idx,

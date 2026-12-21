@@ -1242,4 +1242,63 @@ STM_TEST(bdev_a_flush_that_failed_is_not_forgotten) {
     unlink(g_tmp_path);
 }
 
+/* A flush and then a drop, once until something is written through the handle;
+ * a second flush when the first fails; no later barrier fails for it. */
+STM_TEST(bdev_settle_flushes_and_drops_once) {
+    make_tmp("settle");
+    stm_bdev_open_opts opts = stm_bdev_open_opts_default();
+    stm_bdev *d = NULL;
+    STM_ASSERT_OK(stm_bdev_open(g_tmp_path, &opts, &d));
+    STM_ASSERT_OK(stm_bdev_resize(d, 1u << 20));
+    unsigned drops = 0;
+    stm_bdev_io_observer ob = { .fn = count_drops, .ctx = &drops };
+    stm_bdev_set_io_observer_for_test(d, &ob);
+    uint8_t w[4096];
+    memset(w, 0x5A, sizeof w);
+    uint64_t f0 = 0, f = 0;
+    for (unsigned go = 0; go < 4u; go++) {
+        if (go == 1) STM_ASSERT_OK(stm_bdev_write(d, 0, w, sizeof w));
+        if (go == 2) STM_ASSERT_OK(stm_bdev_resize(d, 1u << 21));
+        if (go == 3) STM_ASSERT_OK(stm_bdev_discard(d, 0, sizeof w));
+        stm_bdev_io_stats(d, NULL, NULL, &f0);
+        stm_bdev_settle(d);
+        stm_bdev_settle(d);
+        stm_bdev_io_stats(d, NULL, NULL, &f);
+        STM_ASSERT_EQ(f - f0, 1u);
+        STM_ASSERT_EQ(drops, go + 1u);
+    }
+    STM_ASSERT_OK(stm_bdev_write(d, 0, w, sizeof w));
+    drops = 0;
+    stm_bdev_inject_fail_after(d, 1);
+    stm_bdev_io_stats(d, NULL, NULL, &f0);
+    stm_bdev_settle(d);
+    stm_bdev_io_stats(d, NULL, NULL, &f);
+    STM_ASSERT_EQ(f - f0, 1u);                   /* the one that did not fail */
+    STM_ASSERT_EQ(drops, 2u);
+    STM_ASSERT_OK(barrier(d, true));
+    /* Inside a window a flush can be asked for at once; the window stays. */
+    stm_bdev_barrier_defer_begin(d);
+    stm_bdev_io_stats(d, NULL, NULL, &f0);
+    STM_ASSERT_OK(stm_bdev_fsync(d));
+    STM_ASSERT_OK(stm_bdev_fsync_now(d));
+    stm_bdev_io_stats(d, NULL, NULL, &f);
+    STM_ASSERT_EQ(f - f0, 1u);
+    STM_ASSERT(stm_bdev_barrier_defer_armed(d));
+    STM_ASSERT_OK(stm_bdev_barrier_defer_end(d));
+    STM_ASSERT_ERR(stm_bdev_fsync_now(NULL), STM_EINVAL);
+    stm_bdev_settle(NULL);
+    stm_bdev_set_io_observer_for_test(d, NULL);
+    stm_bdev_close(d);
+
+    opts.read_only = true;
+    STM_ASSERT_OK(stm_bdev_open(g_tmp_path, &opts, &d));
+    drops = 0;
+    stm_bdev_set_io_observer_for_test(d, &ob);
+    stm_bdev_settle(d);
+    STM_ASSERT_EQ(drops, 0u);
+    stm_bdev_set_io_observer_for_test(d, NULL);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 STM_TEST_MAIN("bdev")

@@ -278,11 +278,40 @@ static stm_status do_fsync(stm_bdev *d)
     return flush_ended(d, d->ops->fsync(d));
 }
 
+void stm_bdev_settle(stm_bdev *d)
+{
+    if (!d || d->read_only ||
+        atomic_load_explicit(&d->settled, memory_order_relaxed))
+        return;
+    /* Twice: the first may answer for a write of a process long dead, and a
+     * page it left dirty is not dropped. */
+    if (do_fsync(d) != STM_OK) {
+        stm_status again = do_fsync(d);
+        (void)again;
+    }
+    stm_bdev_flush_loss_known(d);
+    stm_bdev_drop_cached(d);
+    atomic_store_explicit(&d->settled, true, memory_order_relaxed);
+}
+
+static void unsettle(stm_bdev *d)
+{
+    if (atomic_load_explicit(&d->settled, memory_order_relaxed))
+        atomic_store_explicit(&d->settled, false, memory_order_relaxed);
+}
+
+stm_status stm_bdev_fsync_now(stm_bdev *d)
+{
+    if (!d) return STM_EINVAL;
+    return d->read_only ? STM_OK : do_fsync(d);
+}
+
 stm_status stm_bdev_write(stm_bdev *d, uint64_t offset, const void *buf, size_t len)
 {
     if (!d || !buf) return STM_EINVAL;
     if (len == 0) return STM_OK;
     if (d->read_only) return STM_EROFS;
+    unsettle(d);
     if (!span_fits(d, offset, len)) return STM_EINVAL;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     io_observe(d, true, offset, len);
@@ -704,6 +733,7 @@ stm_status stm_bdev_discard(stm_bdev *d, uint64_t offset, uint64_t len)
 {
     if (!d) return STM_EINVAL;
     if (d->read_only) return STM_EROFS;
+    unsettle(d);
     if (!d->ops->discard) return STM_ENOTSUPPORTED;
     return d->ops->discard(d, offset, len);
 }
@@ -712,6 +742,7 @@ stm_status stm_bdev_resize(stm_bdev *d, uint64_t new_size)
 {
     if (!d) return STM_EINVAL;
     if (d->read_only) return STM_EROFS;
+    unsettle(d);
     if (!d->ops->resize) return STM_ENOTSUPPORTED;
     return d->ops->resize(d, new_size);
 }
@@ -736,6 +767,7 @@ stm_status stm_bdev_submit_write(stm_bdev *d, uint64_t offset, const void *buf,
 {
     if (!d || !buf || !cb) return STM_EINVAL;
     if (d->read_only) return STM_EROFS;
+    unsettle(d);
     if (!span_fits(d, offset, len)) return STM_EINVAL;
     return d->ops->submit_write(d, offset, buf, len, cb, user);
 }

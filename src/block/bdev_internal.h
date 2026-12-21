@@ -54,6 +54,9 @@ struct stm_bdev {
     atomic_bool                barrier_pending;
     /* A flush failed and no barrier has answered for it (block.h). */
     atomic_bool                flush_lost;
+    /* What the device reads is what its medium holds (stm_bdev_settle), and
+     * nothing was written through this handle since. */
+    atomic_bool                settled;
 
     /* Fault injection (block_inject.h). Armed, each state-changing sync op
      * decrements the countdown, and the one that takes it from 1 to 0 answers

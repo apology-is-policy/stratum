@@ -2603,6 +2603,7 @@ stm_status stm_fs_mount(const char *path,
         if (g_mount_open_hook)
             g_mount_open_hook(d, STM_FS_MOUNT_HOOK_PEEK, g_mount_open_hook_arg);
 #endif
+        stm_bdev_settle(d);
         /* One device here; with more, stm_sync_open's strict scan rules. */
         s = stm_sb_mount_scan_ex(d, true, &peek_ub, &peek_lbl, &peek_slot,
                                  opts->scan_refusal);

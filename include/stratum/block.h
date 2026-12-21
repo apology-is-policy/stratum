@@ -175,12 +175,26 @@ stm_status stm_bdev_fsync    (stm_bdev *d);
 STM_MUST_USE
 stm_status stm_bdev_fdatasync(stm_bdev *d);
 
+/* stm_bdev_fsync inside a barrier-defer window too, which stays as it is. */
+STM_MUST_USE
+stm_status stm_bdev_fsync_now(stm_bdev *d);
+
 /* Ask the system to forget what it caches of the device, so that the next
  * read is the medium's: pages an fsync failed on read as written, and no later
  * fsync writes them. After an fsync, for a page not written yet stays; an fsync
- * or fdatasync that fails does it itself. A hint: done on Linux; elsewhere
- * nothing is asked, and there is no cache below this layer on Thylacine. */
+ * or fdatasync that fails does it itself. A hint, and Linux's alone: macOS is
+ * asked nothing, so pages a flush failed on go on reading as written there,
+ * and so do a virtual disk's in its host's cache, which no guest can drop. */
 void stm_bdev_drop_cached(stm_bdev *d);
+
+/* For what opens a device to write, before its first read: flush it and drop
+ * what is cached of it, so that what is read, and written over for it, is what
+ * a power loss would leave. A process that died before its flush leaves pages
+ * that read as written, and so does a flush that failed. A flush that fails
+ * here is no answer: what it lost is forgotten, and the device's next writes
+ * say whether it takes any. Nothing on a read-only handle, nor when nothing
+ * was written through this one since the last. */
+void stm_bdev_settle(stm_bdev *d);
 
 STM_MUST_USE
 stm_status stm_bdev_discard  (stm_bdev *d, uint64_t offset, uint64_t len);
