@@ -4992,10 +4992,11 @@ static void t3_leg(int x, unsigned claimed, unsigned moved, bool commit,
  * 5 disagree and the open refused STM_EQUORUM, every open, for ever: no
  * write could change the pool. Device 2's slot of 5 holds the claim, a
  * quorum of holders: the open mounts it (the orphan's tree was swept and
- * reused by the commit). Then the claim's holders made unreadable by
- * device 2's slot torn, or its scan refused (an unknown vote): the orphan
- * and the claim could each have been acknowledged, STM_EIO, nothing
- * written. And a device newest more than one gen past auth_gen (68, its
+ * reused by the commit). Then one of the claim's holders made unreadable,
+ * device 2's slot torn or its scan refused (an unknown vote): the orphan and
+ * the claim could each have been acknowledged, and an orphan beside a claim
+ * was not (OPEN-BUGS (ex)): the open mounts the claim, where it refused for
+ * good. And a device newest more than one gen past auth_gen (68, its
  * ring come round past slot(5), or 67, not): no write path puts one there
  * (quorum.tla NewestNearAuth), the state is synthetic, and the open
  * refuses it STM_EIO, writing nothing. */
@@ -5006,10 +5007,15 @@ STM_TEST(sync_multi_open_reads_a_claim_a_device_moved_past) {
     STM_ASSERT(r.orphan_root != r.claim_root);
     STM_ASSERT_OK(r.open);
     STM_ASSERT_EQ(r.took, r.claim_root);
-    static const t3_fault refuse[] = { T3_TORN, T3_UNREADABLE, T3_WRAP, T3_NOWRAP };
+    static const t3_fault fault[] = { T3_TORN, T3_UNREADABLE, T3_WRAP, T3_NOWRAP };
     static const char *const tags[] = { "ahtorn", "ahunread", "ahwrap", "ahnowrap" };
     for (size_t k = 0; k < 4; k++) {
-        t3_leg(0, 0x6u, 0x4u, true, 2, refuse[k], tags[k], &r);
+        t3_leg(0, 0x6u, 0x4u, true, 2, fault[k], tags[k], &r);
+        if (k < 2) {
+            STM_ASSERT_OK(r.open);
+            STM_ASSERT_EQ(r.took, r.claim_root);
+            continue;
+        }
         STM_ASSERT_ERR(r.open, STM_EIO);
         STM_ASSERT_EQ(r.writes, 0u);
     }
@@ -5056,7 +5062,8 @@ STM_TEST(sync_multi_open_takes_a_content_when_none_was_acknowledged) {
  * the claim each had one holder, none could have been acknowledged, and
  * the open mounted the orphan (the lower index) and claimed 6 over it, or
  * failed STM_ECORRUPT on nodes the claim's commit reused. Counted hidden,
- * either could have been: STM_EIO, nothing written. Controls: device 1's
+ * either could have been, and the claim is the one: an orphan beside it was
+ * not acknowledged (OPEN-BUGS (ex)). Controls: device 1's
  * slot intact; device 2's copy 0 zero and the other three holding the
  * claim; device 1's slot read back zero by its scan (newest 4) and true
  * after, a holder below auth_gen: the claim's quorum, it mounts. */
@@ -5083,8 +5090,8 @@ STM_TEST(sync_multi_open_counts_a_confirmers_damaged_slot_hidden) {
     for (size_t k = 0; k < sizeof leg / sizeof leg[0]; k++) {
         t3_leg(0, 0x6u, leg[k].moved, leg[k].commit, leg[k].m, leg[k].f,
                leg[k].tag, &r);
-        STM_ASSERT_ERR(r.open, STM_EIO);
-        STM_ASSERT_EQ(r.writes, 0u);
+        STM_ASSERT_OK(r.open);
+        STM_ASSERT_EQ(r.took, r.claim_root);
     }
 }
 
@@ -5961,22 +5968,25 @@ STM_TEST(sync_multi_open_refuses_where_unreadable_slots_decide_past_the_toleranc
 /* Vote 208: device 1's ring does not read (an unknown vote); at 3 device
  * 0 holds f3 and devices 2 and 3 Y's claim, acknowledged with device 1's,
  * which freed t2, but every copy of their slots of 3 is torn (hidden); at
- * 4 device 2 holds Y's reservation and device 3 Z's claim. Nothing at 4
- * could have been acknowledged (one holder and one unknown vote each), so
- * the pick takes 3, where the only content it reads is f3, which could
- * have been (one holder, two hidden slots, one unknown vote): it mounted
- * t2 read-write. The hidden slots and the unknown vote make a quorum, so
- * the content acknowledged there may be one it cannot read: STM_EIO,
- * nothing written. Control, one variable away: the slots of 3 on devices
- * 2 and 3 not torn, Y's claim has two holders and the unknown vote, and
- * mounts. */
+ * 4 device 2 holds Y's reservation. Nothing at 4 could have been
+ * acknowledged (one holder and one unknown vote), so the pick takes 3, where
+ * the only content it reads is f3, which could have been (one holder, two
+ * hidden slots, one unknown vote): it mounted t2. The hidden slots and the
+ * unknown vote make a quorum, so the content acknowledged there may be one it
+ * cannot read: STM_EIO, nothing written. Control, one variable away: the
+ * slots of 3 on devices 2 and 3 not torn, Y's claim has two holders and the
+ * unknown vote, and mounts. And with Z's claim at 4 on device 3 as well, the
+ * reservation and the claim name one tree and count as one (OPEN-BUGS (ex)):
+ * with the unknown vote a quorum may have acknowledged it, the pick leans on
+ * that vote, and a writable open refuses until it is read or declared dead. */
 STM_TEST(sync_multi_open_refuses_where_unreadable_slots_could_hold_the_acknowledged) {
-    for (int torn = 0; torn < 2; torn++) {
+    for (int leg = 0; leg < 3; leg++) {
+        const bool torn = leg == 1;
         stm_bdev *b[Q4] = {0};
-        ej_build(torn ? "ejunseen" : "ejunseenc", b);
+        ej_build(torn ? "ejunseen" : leg ? "ejunseenz" : "ejunseenc", b);
         q4_copy_gen(b[0], 3, false, g_ej.f3[0]);
         q4_copy_gen(b[2], 4, false, g_ej.r4[2]);
-        q4_copy_gen(b[3], 4, false, g_ej.z4[3]);
+        if (leg == 2) q4_copy_gen(b[3], 4, false, g_ej.z4[3]);
         if (torn) {
             tear_gen(b[2], 3);
             tear_gen(b[3], 3);
@@ -5989,8 +5999,8 @@ STM_TEST(sync_multi_open_refuses_where_unreadable_slots_could_hold_the_acknowled
         }
         ej_result r;
         ej_open_final(b, true, false, &r);
-        if (torn) {
-            STM_ASSERT_ERR(r.open, STM_EIO);
+        if (leg != 0) {
+            STM_ASSERT_ERR(r.open, torn ? STM_EIO : STM_EROFS);
             STM_ASSERT_EQ(r.writes, 0u);
         } else {
             STM_ASSERT_OK(r.open);
@@ -11017,7 +11027,7 @@ STM_TEST(sync_multi_a_claim_and_a_reservation_of_one_tree_count_as_one) {
     optsn(&o, b, 5);
     o.devices[3].bdev  = o.devices[4].bdev  = NULL;
     o.devices[3].state = o.devices[4].state = STM_DEV_STATE_FAULTED;
-    STM_ASSERT_OK(cut_open_dead(&o, b, 5, 2, 0x1Du, 0x18u));
+    STM_ASSERT_OK(cut_open_dead(&o, b, 5, 2, 0x1Bu, 0x18u));
     stm_uberblock u[5];
     for (size_t i = 1; i < 5; i++)
         STM_ASSERT_OK(stm_sb_gen_read(b[i], 2, &u[i], NULL));
@@ -11026,7 +11036,7 @@ STM_TEST(sync_multi_a_claim_and_a_reservation_of_one_tree_count_as_one) {
     STM_ASSERT(memcmp(u[2].ub_scrub_state, u[3].ub_scrub_state, 64) != 0);
     STM_ASSERT(!holds_gen(b[0], 2));
 
-    for (size_t i = 1; i < 4; i++) fault_gen_copies(b[i], 1);
+    for (size_t i = 1; i < 4; i++) tear_gen(b[i], 1);
     optsn(&o, b, 5);
     stm_pool *p = NULL;
     stm_alloc *a = NULL;
@@ -11131,7 +11141,8 @@ STM_TEST(sync_multi_a_slot_that_reads_again_leaves_a_pool_that_opens) {
  * and 2, the power lost while device 3's first copy was written (torn;
  * its other copies as before). A device that confirmed gen 3 has it on
  * every copy, so device 3 did not, and neither content was acknowledged:
- * the scan answers. Control: three copies torn, and it cannot tell. */
+ * the scan answers. With three copies torn it cannot tell, and either could
+ * have been: the claim is the one (OPEN-BUGS (ex)), the old roster's still. */
 STM_TEST(sync_multi_one_torn_copy_and_no_failing_disk_leaves_a_pool_that_opens) {
     stm_bdev *b[5] = {0};
     cut_add_ex("forkcrash", b, 0xAu);
@@ -11152,7 +11163,8 @@ STM_TEST(sync_multi_one_torn_copy_and_no_failing_disk_leaves_a_pool_that_opens) 
         c[384] ^= 0xffu;
         STM_ASSERT_OK(stm_bdev_write(b[3], gen_copy_off(3, li), c, sizeof c));
     }
-    STM_ASSERT_ERR(stm_sync_scan_roster(b, 5, NULL, &po, &auth), STM_EIO);
+    STM_ASSERT_OK(stm_sync_scan_roster(b, 5, NULL, &po, &auth));
+    STM_ASSERT_EQ(po.device_count, 4u);
     v5_close(5, b);
 }
 
