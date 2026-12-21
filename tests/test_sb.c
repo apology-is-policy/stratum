@@ -1541,10 +1541,9 @@ static void sb_level_seen(void *ctx, bool is_write, uint64_t off, size_t len)
 }
 
 /* stm_sb_ub_level_copies writes every copy once, the ones it finds right too
- * (they may be in a cache alone), and never has a write in flight to every
- * copy that held the bytes: those that lack them go down first, and the rest
- * after a flush. A copy that cannot be read lacks them, as does one of another
- * uberblock of the gen. With every copy held the first round is half of them. */
+ * (they may be in a cache alone), two and a flush at a time, those that lack
+ * the bytes first. A copy that cannot be read lacks them, as does one of
+ * another uberblock of the gen. */
 STM_TEST(sb_ub_level_copies_writes_the_missing_first) {
     for (unsigned lack = 0; lack < 1u << STM_UB_COPIES; lack++) {
         stm_bdev *d = open_test_device("f1clvl", 16 * 1024 * 1024);
@@ -1572,24 +1571,83 @@ STM_TEST(sb_ub_level_copies_writes_the_missing_first) {
         stm_bdev_set_io_observer_for_test(d, NULL);
         stm_bdev_io_stats(d, &w1, NULL, &f1);
         const unsigned all = (1u << STM_UB_COPIES) - 1u;
-        unsigned first = 0, seen = 0;
+        unsigned first = 0, seen = 0, n_first = 0, n_lack = 0;
+        for (uint32_t li = 0; li < STM_UB_COPIES; li++) n_lack += lack >> li & 1u;
         STM_ASSERT_EQ(o.n, (int)STM_UB_COPIES);
         for (int i = 0; i < o.n; i++) {
             seen |= 1u << o.li[i];
-            if (o.round[i] == 0) first |= 1u << o.li[i];
+            if (o.round[i] == 0) {
+                first |= 1u << o.li[i];
+                n_first++;
+            }
             STM_ASSERT(o.round[i] <= 1u);
         }
         STM_ASSERT_EQ(w1 - w0, (uint64_t)STM_UB_COPIES);
         STM_ASSERT_EQ(seen, all);
-        STM_ASSERT_EQ(first & lack, lack);
-        if (lack != all) STM_ASSERT((first & ~lack & all) != (~lack & all));
-        STM_ASSERT_EQ(f1 - o.f0, lack == all ? 1u : 2u);
+        STM_ASSERT_EQ(n_first, STM_UB_COPIES / 2u);
+        if (n_lack <= n_first) STM_ASSERT_EQ(first & lack, lack);
+        else                   STM_ASSERT_EQ(first & ~lack, 0u);
+        STM_ASSERT_EQ(f1 - o.f0, 2u);
         stm_bdev_inject_read_range_clear(d);
         for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
             stm_uberblock back;
             STM_ASSERT_OK(stm_sb_label_read(d, li, 42u, &back));
             STM_ASSERT_EQ(back.ub_merkle_root[0], 2u);
         }
+        stm_bdev_close(d);
+        unlink(g_tmp_path);
+    }
+}
+
+/* A power loss during either round leaves a slot the device's vote can be read
+ * from, whatever the copies held before: blank, an older uberblock of the slot,
+ * or the bytes themselves. The copies in flight are torn, all of them. */
+STM_TEST(sb_a_level_cut_in_either_round_leaves_a_slot_that_reads) {
+    for (int older = 0; older < 2; older++)
+    for (unsigned lack = 0; lack < 1u << STM_UB_COPIES; lack++) {
+        stm_bdev *d = open_test_device("f1clvt", 16 * 1024 * 1024);
+        STM_ASSERT(d != NULL);
+        if (!d) return;
+        const uint64_t gen = 42u + STM_UB_SLOTS_PER_LABEL;
+        if (older) sb_put_gen_m(d, 42, 1);
+        uint8_t was[STM_UB_COPIES][STM_UB_SIZE], torn[STM_UB_SIZE];
+        for (uint32_t li = 0; li < STM_UB_COPIES; li++)
+            STM_ASSERT_OK(stm_bdev_read(d, sb_copy_off(d, gen, li), was[li],
+                                        STM_UB_SIZE));
+        sb_put_gen_m(d, gen, 2);
+        stm_uberblock ub, back;
+        STM_ASSERT_OK(stm_sb_gen_read(d, gen, &ub, NULL));
+        for (uint32_t li = 0; li < STM_UB_COPIES; li++)
+            if (lack >> li & 1u)
+                STM_ASSERT_OK(stm_bdev_write(d, sb_copy_off(d, gen, li), was[li],
+                                             STM_UB_SIZE));
+        sb_level_obs o = { .d = d };
+        stm_bdev_io_stats(d, NULL, NULL, &o.f0);
+        stm_bdev_io_observer ob = { sb_level_seen, &o };
+        stm_bdev_set_io_observer_for_test(d, &ob);
+        STM_ASSERT_OK(stm_sb_ub_level_copies(
+            d, stm_sb_ring_slot_for_gen(gen), &ub));
+        stm_bdev_set_io_observer_for_test(d, NULL);
+        STM_ASSERT_EQ(o.n, (int)STM_UB_COPIES);
+        memset(torn, 0xA7, sizeof torn);
+        /* The second round first: what it leaves is the finished level. */
+        for (int i = 0; i < o.n; i++)
+            if (o.round[i] == 1u)
+                STM_ASSERT_OK(stm_bdev_write(d, sb_copy_off(d, gen, o.li[i]),
+                                             torn, sizeof torn));
+        STM_ASSERT_OK(stm_sb_gen_read(d, gen, &back, NULL));
+        STM_ASSERT_EQ(back.ub_merkle_root[0], 2u);
+        for (int i = 0; i < o.n; i++) {
+            const uint32_t li = o.li[i];
+            const void *b = o.round[i] == 0u ? (const void *)torn
+                          : (lack >> li & 1u) ? (const void *)was[li] : NULL;
+            if (b) STM_ASSERT_OK(stm_bdev_write(d, sb_copy_off(d, gen, li), b,
+                                                STM_UB_SIZE));
+            else   STM_ASSERT_OK(stm_sb_label_write(d, li,
+                                     stm_sb_ring_slot_for_gen(gen), &ub));
+        }
+        stm_status r = stm_sb_gen_read(d, gen, &back, NULL);
+        STM_ASSERT(r == STM_OK || r == STM_ENOENT);
         stm_bdev_close(d);
         unlink(g_tmp_path);
     }

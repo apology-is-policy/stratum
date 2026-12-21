@@ -3132,8 +3132,8 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * the open mounted a freed tree, its claim making it the pool's
      * (quorum_free_buggy.cfg and roster.tla StepDown, MountIntact). An open
      * that levels leaves no such stale claim over one roster, so the step
-     * down and vote 213's refusal guard pools written before it did, and
-     * both mutants turn the level off to fail. The
+     * down and vote 213's refusal guard pools written before it did
+     * (quorum_stale.tla). The
      * tree taken below is re-stamped at auth_gen: the session stands at
      * auth_gen as before. The pick reads no lower than the ring holds
      * every device's slots (newest_max - STM_UB_SLOTS_PER_LABEL + 1): below
