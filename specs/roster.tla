@@ -154,10 +154,10 @@
 (*   ScanReadsAll  the scan's pick of a roster reads every handle placed: *)
 (*                 a content's possibility (OwnRoster) counts a device of *)
 (*                 its roster outside the roster picked as the handle    *)
-(*                 read shows it. FALSE: the code's count (sync.c         *)
-(*                 sync_group_may_ack maps only the roster picked's slots)*)
-(*                 counts such a device an unknown vote (review round 1   *)
-(*                 F5); the *_cc cfgs check it.                           *)
+(*                 read shows it (sync.c sync_far, since review ex r2).   *)
+(*                 FALSE: the count before, such a device an unknown vote *)
+(*                 (review round 1 F5); the *_cc cfgs check it, and       *)
+(*                 roster_cutrm_far_buggy.cfg refutes it with SettleTies. *)
 (*                                                                         *)
 (*   LevelLeans    (OPEN-BUGS (ej)) an open of a roster of more than one   *)
 (*                 device first writes its content at the gen it took       *)
@@ -172,8 +172,11 @@
 (*                 one gen count as one content where they name one tree   *)
 (*                 under one roster (Alike), and of contents that could    *)
 (*                 each have been acknowledged a final is not the one      *)
-(*                 beside one of those (Tied). FALSE: each content counts  *)
-(*                 apart, and the pick refuses a tie.                      *)
+(*                 beside one of those (Tied). Nor is a final short of its *)
+(*                 quorum as read where a device read holds a content of   *)
+(*                 its gen that is none and carries another roster, in the *)
+(*                 pick (CutFinal) and in Poison (CutPast). FALSE: each    *)
+(*                 content counts apart, and the pick refuses a tie.       *)
 (*   MaxHid        slots that do not read at once, each its device's past  *)
 (*                 or future gen, never its newest (as quorum.tla's hid);  *)
 (*                 between sessions one stops reading or reads again.      *)
@@ -330,10 +333,22 @@ NONE == <<0, 0>>
 \* when none above it could). No acknowledged final or claim of X lies
 \* above it: its holders still hold it, and with the unknown votes they
 \* make a quorum.
+\* (ex) sync.c sync_final_was_cut: a final short of its quorum among the devices
+\* I read, where one of them holds a content of its gen that is no final and
+\* carries another roster, was not acknowledged; an open may have put it on a
+\* quorum since. Every pick reads it alike.
+CutAmong(I, g, c) ==
+    /\ SettleTies /\ IsFinal(c)
+    /\ \E d \in I : /\ Slot(d, g) # 0 /\ ~IsFinal(Slot(d, g))
+                   /\ croster[Slot(d, g)] # croster[c]
+    /\ Cardinality(HoldersOf(croster[c], I, g, c)) < Q(croster[c])
+CutFinal(X, H, g, c) == CutAmong(IF ScanReadsAll THEN H ELSE H \cap X, g, c)
+NoCut(X, H, g, c) == FALSE
 MayAck(X, H, g, c) ==
     IF OwnRoster
-    THEN Possible(croster[c], IF ScanReadsAll THEN H ELSE H \cap X, g, c)
-           >= Q(croster[c])
+    THEN /\ Possible(croster[c], IF ScanReadsAll THEN H ELSE H \cap X, g, c)
+              >= Q(croster[c])
+         /\ ~CutFinal(X, H, g, c)
     ELSE Possible(X, H, g, c) >= Q(X)
 PossAt(X, H, g) == { c \in HeldAt(X, H, g) : MayAck(X, H, g, c) }
 \* Votes 208 and 213 (quorum.tla UnseenPossible, Unsure): the second not on
@@ -421,6 +436,9 @@ Close(SH, P, F, k) ==
          IN  Close(SH, P \cup new, new, k - 1)
 NamedAt(SH, Y) ==
     { DevGen(d) : d \in { e \in SH : HasUb(e) /\ croster[Newest(e)] = Y } }
+\* (ex) sync.c sync_cut_by_a_handle: CutAmong over every handle.
+CutPast(SH, g, c) == CutAmong(SH, g, c)
+NoPast(SH, g, c) == FALSE
 \* A content carrying Y other than c could be acknowledged at gen g: one
 \* no handle read holds (the unknown votes alone a quorum), or one held.
 MayAckAt(Y, SH, g, c) ==
@@ -428,6 +446,7 @@ MayAckAt(Y, SH, g, c) ==
     \/ \E c2 \in HeldAt(Y, SH, g) :
           /\ IF c = 0 THEN TRUE ELSE ~Alike(c2, c)
           /\ croster[c2] = Y /\ Possible(Y, SH, g, c2) >= Q(Y)
+          /\ ~CutPast(SH, g, c2)
 MayAckFrom(Y, SH, amax, c) ==
     \E g \in amax..MaxGen : MayAckAt(Y, SH, g, IF g = amax THEN c ELSE 0)
 NamedNear(SH, Y, amax) == \E g \in NamedAt(SH, Y) : g + 1 >= amax
@@ -899,6 +918,32 @@ ScanNotStuckGone ==
     (/\ phase = "Down" /\ swaps = 0 /\ SlotsRead
      /\ \A X \in Rosters : Cardinality(X \ faulted) >= Q(X))
         => Answer(Dev \ faulted) # {}
+
+\* (ex): what the scan answers then, the plain open of that roster takes from its
+\* own devices.
+AnswerOpens ==
+    (/\ phase = "Down" /\ swaps = 0 /\ SlotsRead
+     /\ \A X \in Rosters : Cardinality(X \ faulted) >= Q(X))
+        => \A t \in Answer(Dev \ faulted) :
+               /\ Pick(t[1], t[1] \ faulted) = <<t[2], t[3]>>
+               /\ t \in Answer(t[1] \ faulted)
+
+\* (ex): the scan answers too where only the roster acknowledged last keeps its
+\* quorum, unless what is read of another could have been acknowledged in that
+\* one: not a final short of its quorum beside a content that is none.
+ScanNotStuckOwn ==
+    LET P == croster[pub_c]
+        H == Dev \ faulted
+        Cut(g, c) == /\ IsFinal(c)
+                     /\ \E d \in H : /\ Slot(d, g) # 0 /\ ~IsFinal(Slot(d, g))
+                                    /\ croster[Slot(d, g)] # croster[c]
+                     /\ Cardinality(HoldersOf(croster[c], H, g, c)) < Q(croster[c])
+    IN  (/\ phase = "Down" /\ swaps = 0 /\ SlotsRead
+         /\ Cardinality(P \ faulted) >= Q(P)
+         /\ \A g \in pub_g..MaxGen : \A c \in HeldAt(Dev, H, g) :
+               croster[c] = P \/ Cut(g, c)
+                 \/ Possible(croster[c], H, g, c) < Q(croster[c]))
+        => Answer(H) # {}
 
 \* Vote 166: after a crash, the session's roster read without one of its
 \* devices (faulted, or a disk swapped in), the others placed, one

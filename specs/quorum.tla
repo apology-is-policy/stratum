@@ -652,16 +652,13 @@ Synced(d) == PowerLoss => disk[d] = dev_ring[d]
 Confirmed(g, c) ==
     Cardinality({ d \in Devices : dev_ring[d][g] = c /\ Synced(d) }) >= QuorumN
 
-\* Which device an open's level and claim may go to next: any. RivalsFirst is the
-\* code's order (stm_sb_ub_slot_class): first those that hold another content of
-\* the gen, each a vote less for that one; a device that fails its write leaves
-\* the open's devices. All but what quorum_cut.tla says of a pair that fails for
-\* good holds in any order.
-MayWrite(d) == TRUE
-RivalsFirst(d) ==
-    \/ dev_ring[d][coord_target_gen] # 0
-    \/ \A e \in OnlineDevices :
-           dev_ring[e][coord_target_gen] \in {0, coord_commit_content}
+\* Whether an open's level or claim may end, a quorum holding it: at once. The code
+\* ends neither before every device it reaches took the write (AllTook;
+\* write_ub_to_all_devices, and one that fails it is OnlineDevices' no more). Only
+\* what quorum_cut.tla says of a pair that fails for good needs that.
+PhaseMayEnd == TRUE
+AllTook == \A d \in OnlineDevices :
+               dev_ring[d][coord_target_gen] = coord_commit_content
 
 \* The content taken, at the gen taken, on one device the open reaches. (A
 \* device that holds it already is written again in the code, copy by copy
@@ -670,7 +667,6 @@ WriteLevel(d) ==
     /\ coord_phase = "Leveling"
     /\ dev_state[d] = "ONLINE"
     /\ dev_ring[d][coord_target_gen] # coord_commit_content
-    /\ MayWrite(d)
     /\ dev_ring' = [dev_ring EXCEPT ![d][coord_target_gen] = coord_commit_content]
     /\ UNCHANGED <<damaged, mount_damaged, dev_state, coord_phase, coord_target_gen,
                     coord_commit_content, commits_done, retry_count,
@@ -680,7 +676,7 @@ WriteLevel(d) ==
 \* A quorum holds it: the claim, of its tree, one gen up.
 CheckLevelQuorum ==
     /\ coord_phase = "Leveling"
-    /\ Confirmed(coord_target_gen, coord_commit_content)
+    /\ Confirmed(coord_target_gen, coord_commit_content) /\ PhaseMayEnd
     /\ coord_phase' = "Claiming"
     /\ coord_target_gen' = coord_target_gen + 1
     /\ coord_commit_content' = TreeOf(coord_commit_content)
@@ -695,7 +691,6 @@ WriteClaim(d) ==
     /\ coord_phase = "Claiming"
     /\ dev_state[d] = "ONLINE"
     /\ dev_ring[d][coord_target_gen] # coord_commit_content
-    /\ MayWrite(d)
     /\ dev_ring' = [dev_ring EXCEPT ![d][coord_target_gen] = coord_commit_content]
     /\ UNCHANGED <<damaged, mount_damaged, dev_state, coord_phase, coord_target_gen,
                     coord_commit_content, commits_done, retry_count,
@@ -705,7 +700,7 @@ WriteClaim(d) ==
 \* A quorum holds the claim: the open returns, the claim acknowledged.
 CheckClaimQuorum ==
     /\ coord_phase = "Claiming"
-    /\ Confirmed(coord_target_gen, coord_commit_content)
+    /\ Confirmed(coord_target_gen, coord_commit_content) /\ PhaseMayEnd
     /\ mounted' = TRUE
     /\ coord_phase' = "Idle"
     /\ coord_commit_content' = 0
