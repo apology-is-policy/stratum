@@ -231,7 +231,7 @@ enum { PAGE_FILES = 600 };
 
 typedef struct {
     uint8_t  seen[PAGE_FILES + 1];      /* by number: "f0".. and "f600" */
-    int      last;                      /* the number of the last entry taken */
+    int      last, prev;                /* the last entry taken, the one before */
     int      types_wrong;
     uint32_t room;
     uint64_t cookie;
@@ -244,6 +244,7 @@ static stm_status take_page(const stm_lp9_dirent *e, void *ctx)
     p->room--;
     const int n = atoi(e->name + 1);
     if (e->name[0] == 'f' && n >= 0 && n <= PAGE_FILES) p->seen[n]++;
+    p->prev = p->last;
     p->last = n;
     if (e->dt_type != 8u) p->types_wrong++;
     STM_ASSERT_TRUE(e->cookie > p->cookie);
@@ -252,7 +253,9 @@ static stm_status take_page(const stm_lp9_dirent *e, void *ctx)
 }
 
 /* A directory changed between two replies of its listing: every file there
- * throughout is listed once. A listing from the start sees the change. */
+ * throughout is listed once. A listing from the start sees the change. Two
+ * listed names go and one comes: with one of each, a name that comes in before
+ * the place reached would hide a listing that kept its place by position. */
 STM_TEST(host_fs_a_listing_is_whole_while_its_directory_changes)
 {
     fixture f;
@@ -273,10 +276,12 @@ STM_TEST(host_fs_a_listing_is_whole_while_its_directory_changes)
     memset(&p, 0, sizeof p);
     p.room = 100;
     STM_ASSERT_ERR(f.v->readdir(f.h, 5, d, 0, take_page, &p), STM_ENOMEM);
-    const int listed = p.last;
+    const int listed = p.last, before = p.prev;
     int unlisted = 0;
     while (unlisted < PAGE_FILES && p.seen[unlisted]) unlisted++;
     snprintf(rel, sizeof rel, "d/f%d", listed);
+    gone(&f, rel);
+    snprintf(rel, sizeof rel, "d/f%d", before);
     gone(&f, rel);
     snprintf(rel, sizeof rel, "d/f%d", unlisted);
     gone(&f, rel);
@@ -303,7 +308,8 @@ STM_TEST(host_fs_a_listing_is_whole_while_its_directory_changes)
     STM_ASSERT_OK(f.v->readdir(f.h, 5, d, 0, take_page, &p));
     wrong = 0;
     for (int i = 0; i <= PAGE_FILES; i++)
-        if (p.seen[i] != (i == listed || i == unlisted ? 0 : 1)) wrong++;
+        if (p.seen[i] !=
+            (i == listed || i == before || i == unlisted ? 0 : 1)) wrong++;
     STM_ASSERT_EQ(wrong, 0);
     f.v->clunk(f.h, 5, d);
 
