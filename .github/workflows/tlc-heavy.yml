@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        v: [k, g2, g3]
+        v: [main, k, g2, g3, g4]
     steps:
       - uses: actions/checkout@v4
       - name: install deps
@@ -61,6 +61,7 @@ jobs:
         run: |
           cp guided/ctest/sync.c.${{ matrix.v }} src/sync/sync.c
           cp guided/ctest/test_sync_multi.c tests/test_sync_multi.c
+          if [ -f guided/ctest/mount.c.${{ matrix.v }} ]; then cp guided/ctest/mount.c.${{ matrix.v }} src/sb/mount.c; fi
           CC=gcc cmake -B build -S . -GNinja -DSTM_SANITIZE=off -DSTM_ENABLE_IOURING=ON -DSTM_ENABLE_PQ=ON -DSTM_WERROR=ON
           cmake --build build --target test_sync_multi
           ./build/tests/test_sync_multi 2>&1 | tee out.log | grep "FAIL\|passed\|failed\|\[fork" || true

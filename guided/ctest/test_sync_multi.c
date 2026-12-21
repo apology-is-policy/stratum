@@ -10532,7 +10532,7 @@ static stm_status cut_open(stm_pool_open_opts *o, stm_bdev *b[], size_t nd,
 /* Four devices add device 4 and crash with the final (gen 3) on devices 1
  * and 4 alone; the old roster's open then crashes with its claim, gen 3
  * too, on device 2 alone. */
-static void cut_add(const char *tag, stm_bdev *b[5])
+static void cut_add_ex(const char *tag, stm_bdev *b[5], unsigned claim_fail)
 {
     v5_open(tag, 5, b);
     stm_pool *p = NULL;
@@ -10559,8 +10559,14 @@ static void cut_add(const char *tag, stm_bdev *b[5])
         STM_ASSERT_EQ(holds_gen(b[i], 3), i == 1 || i == 4);
     stm_pool_open_opts old;
     optsn(&old, b, 4);
-    STM_ASSERT(cut_open(&old, b, 4, 3, 0xBu) != STM_OK);
-    STM_ASSERT(holds_gen(b[2], 3));
+    STM_ASSERT(cut_open(&old, b, 4, 3, claim_fail) != STM_OK);
+    for (size_t i = 0; i < 4; i++)
+        if (!((claim_fail >> i) & 1u)) STM_ASSERT(holds_gen(b[i], 3));
+}
+
+static void cut_add(const char *tag, stm_bdev *b[5])
+{
+    cut_add_ex(tag, b, 0xBu);
 }
 
 /* OPEN-BUGS (ej), roster_4p1_cc: with every device handed in and readable
@@ -10664,6 +10670,29 @@ STM_TEST(sync_multi_a_slot_that_reads_again_leaves_a_pool_that_opens) {
     stm_test_info("[forkslot] the second open %d, device 4 at 4: %d; the scan "
                   "%d, %zu devices, gen %llu", (int)two,
                   (int)holds_gen(b[4], 4), (int)st,
+                  st == STM_OK ? po.device_count : 0u,
+                  (unsigned long long)auth);
+    STM_ASSERT_OK(st);
+    v5_close(5, b);
+}
+
+/* Two power losses and no failing disk: the add's final on devices 1 and
+ * 4, then the old roster's claim, gen 3 too, on devices 0 and 2, the
+ * power lost while device 3's first copy was written (torn; its other
+ * copies as before). A device that confirmed gen 3 has it on every copy,
+ * so device 3 did not, and neither content was acknowledged: the scan
+ * answers. */
+STM_TEST(sync_multi_one_torn_copy_and_no_failing_disk_leaves_a_pool_that_opens) {
+    stm_bdev *b[5] = {0};
+    cut_add_ex("forkcrash", b, 0xAu);
+    uint8_t c[STM_UB_SIZE];
+    STM_ASSERT_OK(stm_bdev_read(b[3], gen_copy_off(3, 0), c, sizeof c));
+    c[384] ^= 0xffu;
+    STM_ASSERT_OK(stm_bdev_write(b[3], gen_copy_off(3, 0), c, sizeof c));
+    stm_pool_open_opts po;
+    uint64_t auth = 0;
+    stm_status st = stm_sync_scan_roster(b, 5, NULL, &po, &auth);
+    stm_test_info("[forkcrash] the scan %d, %zu devices, gen %llu", (int)st,
                   st == STM_OK ? po.device_count : 0u,
                   (unsigned long long)auth);
     STM_ASSERT_OK(st);
