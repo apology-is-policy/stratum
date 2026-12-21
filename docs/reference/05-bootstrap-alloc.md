@@ -112,6 +112,11 @@ stm_status stm_alloc_reserve(stm_alloc *a, uint64_t nblocks,
 stm_status stm_alloc_free   (stm_alloc *a, uint64_t paddr, uint64_t free_gen);
 stm_status stm_alloc_ref    (stm_alloc *a, uint64_t paddr);
 stm_status stm_alloc_commit (stm_alloc *a, uint64_t committed_gen);
+// The tree _commit wrote is on the medium once a flush after it passed. Until
+// then _undo, before the next _commit, goes back to the last tree that was, if
+// the device lost a flush since or is left out of the commit naming it.
+void       stm_alloc_tree_confirmed(stm_alloc *a);
+stm_status stm_alloc_tree_undo(stm_alloc *a, uint64_t free_gen, bool left_out);
 ```
 
 Reserve scans for the first gap ≥ `nblocks` and inserts a tree entry

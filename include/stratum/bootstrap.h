@@ -318,7 +318,9 @@ stm_status stm_bootstrap_free(stm_bootstrap *a, uint64_t paddr, uint32_t nblocks
  * exactly that range: a tree that holds it was loaded, so the commit that
  * freed it is not the one the pool stands at. The range is allocated again as
  * if never freed, but for the list of units held (stm_bootstrap_free took it
- * off; nothing puts it back). Outside an armed commit.
+ * off; nothing puts it back). Outside an armed commit; or in one armed at the
+ * very gen the free is stamped with, a failed commit tried again, which takes no
+ * such unit for free (above).
  */
 void stm_bootstrap_unfree(stm_bootstrap *a, uint64_t paddr, uint32_t nblocks);
 
