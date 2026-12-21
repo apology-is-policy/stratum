@@ -325,7 +325,7 @@ STM_TEST(slate_root_readdir_emits_expected_entries)
 
     const stm_lp9_vops *v = stm_slate_vops();
     ent_collect cx = {0};
-    STM_ASSERT_OK(v->readdir(s, stm_slate_root(s), /*cookie=*/0u,
+    STM_ASSERT_OK(v->readdir(s, 0u, stm_slate_root(s), /*cookie=*/0u,
                                 ent_cb, &cx));
     /* SLATE-1 + SLATE-2 + SLATE-4 + SLATE-5a: version, status, event,
      * redraw, log, connection, panels, dialogs, editor. */
@@ -353,7 +353,7 @@ STM_TEST(slate_log_dir_readdir_emits_tail_and_append)
      * we just construct the qid_path directly. /log = kind=5. */
     uint64_t log_qp = ((uint64_t)5) << 56;
     ent_collect cx = {0};
-    STM_ASSERT_OK(v->readdir(s, log_qp, /*cookie=*/0u, ent_cb, &cx));
+    STM_ASSERT_OK(v->readdir(s, 0u, log_qp, /*cookie=*/0u, ent_cb, &cx));
     STM_ASSERT_EQ(cx.n, 2u);
     STM_ASSERT_EQ(strcmp(cx.names[0], "tail"),   0);
     STM_ASSERT_EQ(strcmp(cx.names[1], "append"), 0);
@@ -550,7 +550,7 @@ STM_TEST(slate_connection_dir_readdir_emits_socket_connected_attach)
     /* /connection qid: kind = 8. */
     uint64_t conn_qp = ((uint64_t)8) << 56;
     ent_collect cx = {0};
-    STM_ASSERT_OK(v->readdir(s, conn_qp, /*cookie=*/0u, ent_cb, &cx));
+    STM_ASSERT_OK(v->readdir(s, 0u, conn_qp, /*cookie=*/0u, ent_cb, &cx));
     /* SLATE-4a: top-level /connection contains the back-compat
      * single-target leaves (socket/connected/attach — panel-0
      * aliases) PLUS the per-panel subdirs (left/, right/). */
@@ -574,7 +574,7 @@ STM_TEST(slate_panels_dir_readdir_emits_left_and_right)
     /* /panels qid: kind = 12. */
     uint64_t panels_qp = ((uint64_t)12) << 56;
     ent_collect cx = {0};
-    STM_ASSERT_OK(v->readdir(s, panels_qp, /*cookie=*/0u, ent_cb, &cx));
+    STM_ASSERT_OK(v->readdir(s, 0u, panels_qp, /*cookie=*/0u, ent_cb, &cx));
     STM_ASSERT_EQ(cx.n, 2u);
     STM_ASSERT_EQ(strcmp(cx.names[0], "left"),  0);
     STM_ASSERT_EQ(strcmp(cx.names[1], "right"), 0);
@@ -583,7 +583,7 @@ STM_TEST(slate_panels_dir_readdir_emits_left_and_right)
      * action, selection} (SLATE-2 + SLATE-3a + SLATE-3c-selection). */
     uint64_t left_qp = ((uint64_t)13) << 56;
     ent_collect cl = {0};
-    STM_ASSERT_OK(v->readdir(s, left_qp, /*cookie=*/0u, ent_cb, &cl));
+    STM_ASSERT_OK(v->readdir(s, 0u, left_qp, /*cookie=*/0u, ent_cb, &cl));
     STM_ASSERT_EQ(cl.n, 5u);
     STM_ASSERT_EQ(strcmp(cl.names[0], "path"),      0);
     STM_ASSERT_EQ(strcmp(cl.names[1], "entries"),   0);
@@ -1399,7 +1399,7 @@ STM_TEST(slate_dialogs_dir_readdir_emits_stack_and_active_id)
 
     /* No dialog: just "stack". */
     ent_collect cx = {0};
-    STM_ASSERT_OK(v->readdir(s, dqp, /*cookie=*/0u, ent_cb, &cx));
+    STM_ASSERT_OK(v->readdir(s, 0u, dqp, /*cookie=*/0u, ent_cb, &cx));
     STM_ASSERT_EQ(cx.n, 1u);
     STM_ASSERT_EQ(strcmp(cx.names[0], "stack"), 0);
 
@@ -1408,7 +1408,7 @@ STM_TEST(slate_dialogs_dir_readdir_emits_stack_and_active_id)
     STM_ASSERT_OK(stm_slate_open_confirm(s, "T", 1u, "B", 1u,
                                               "ok", 2u, &id));
     ent_collect cy = {0};
-    STM_ASSERT_OK(v->readdir(s, dqp, /*cookie=*/0u, ent_cb, &cy));
+    STM_ASSERT_OK(v->readdir(s, 0u, dqp, /*cookie=*/0u, ent_cb, &cy));
     STM_ASSERT_EQ(cy.n, 2u);
     STM_ASSERT_EQ(strcmp(cy.names[0], "stack"), 0);
     STM_ASSERT_EQ(strcmp(cy.names[1], "1"),     0);
@@ -1548,13 +1548,66 @@ STM_TEST(slate_4b_dialogs_dir_readdir_lists_each_active)
 
     uint64_t dqp = ((uint64_t)25) << 56;
     ent_collect cx = {0};
-    STM_ASSERT_OK(v->readdir(s, dqp, /*cookie=*/0u, ent_cb, &cx));
+    STM_ASSERT_OK(v->readdir(s, 0u, dqp, /*cookie=*/0u, ent_cb, &cx));
     /* "stack" + 3 decimal entries (sorted ascending). */
     STM_ASSERT_EQ(cx.n, 4u);
     STM_ASSERT_EQ(strcmp(cx.names[0], "stack"), 0);
     STM_ASSERT_EQ(strcmp(cx.names[1], "1"),     0);
     STM_ASSERT_EQ(strcmp(cx.names[2], "2"),     0);
     STM_ASSERT_EQ(strcmp(cx.names[3], "3"),     0);
+
+    stm_slate_destroy(s);
+}
+
+typedef struct {
+    ent_collect got;
+    uint64_t    cookie;     /* of the last entry taken */
+    uint32_t    room;       /* entries this reply still holds */
+} ent_page;
+
+static stm_status ent_page_cb(const stm_lp9_dirent *e, void *cx_v)
+{
+    ent_page *p = (ent_page *)cx_v;
+    if (p->room == 0) return STM_ENOMEM;
+    p->room--;
+    STM_ASSERT(e->cookie > p->cookie);
+    p->cookie = e->cookie;
+    return ent_cb(e, &p->got);
+}
+
+/* A dialog cancelled between two replies of a listing takes no other's
+ * name with it, and one opened between them is listed. */
+STM_TEST(slate_dialogs_listing_is_whole_past_a_cancel)
+{
+    stm_slate *s = NULL;
+    STM_ASSERT_OK(stm_slate_create(&s));
+    const stm_lp9_vops *v = stm_slate_vops();
+    uint64_t id = 0;
+    for (int i = 0; i < 3; i++)
+        STM_ASSERT_OK(stm_slate_open_confirm(s, "T", 1u, "B", 1u, "ok", 2u, &id));
+
+    uint64_t dqp = ((uint64_t)25) << 56;
+    ent_page p = { .room = 2u };                /* "stack", "1" */
+    STM_ASSERT_EQ(v->readdir(s, 0u, dqp, 0u, ent_page_cb, &p), STM_ENOMEM);
+    STM_ASSERT_EQ(p.got.n, 2u);
+
+    STM_ASSERT_OK(stm_slate_dialog_cancel(s, 1u));      /* not the top: the program itself */
+    STM_ASSERT_OK(stm_slate_open_confirm(s, "T", 1u, "B", 1u, "ok", 2u, &id));
+    STM_ASSERT_EQ(id, 4u);
+
+    for (int i = 0; i < 3; i++) {               /* one entry a reply */
+        p.room = 1u;
+        (void)v->readdir(s, 0u, dqp, p.cookie, ent_page_cb, &p);
+    }
+    STM_ASSERT_EQ(p.got.n, 5u);
+    STM_ASSERT_EQ(strcmp(p.got.names[0], "stack"), 0);
+    STM_ASSERT_EQ(strcmp(p.got.names[1], "1"),     0);
+    STM_ASSERT_EQ(strcmp(p.got.names[2], "2"),     0);
+    STM_ASSERT_EQ(strcmp(p.got.names[3], "3"),     0);
+    STM_ASSERT_EQ(strcmp(p.got.names[4], "4"),     0);
+    p.room = 1u;
+    STM_ASSERT_OK(v->readdir(s, 0u, dqp, p.cookie, ent_page_cb, &p));
+    STM_ASSERT_EQ(p.got.n, 5u);
 
     stm_slate_destroy(s);
 }
@@ -1689,7 +1742,7 @@ STM_TEST(slate_4b_input_absent_for_confirm_kind)
 
     /* Readdir of the dialog dir does NOT emit "input". */
     ent_collect cx = {0};
-    STM_ASSERT_OK(v->readdir(s, dialog_dir, /*cookie=*/0u, ent_cb, &cx));
+    STM_ASSERT_OK(v->readdir(s, 0u, dialog_dir, /*cookie=*/0u, ent_cb, &cx));
     /* Confirm-kind: kind, title, body, options, result (5 entries). */
     STM_ASSERT_EQ(cx.n, 5u);
     for (size_t i = 0; i < cx.n; i++) {
@@ -1712,7 +1765,7 @@ STM_TEST(slate_4b_input_present_for_input_kind)
 
     uint64_t dialog_dir = (((uint64_t)27) << 56) | 1u;
     ent_collect cx = {0};
-    STM_ASSERT_OK(v->readdir(s, dialog_dir, /*cookie=*/0u, ent_cb, &cx));
+    STM_ASSERT_OK(v->readdir(s, 0u, dialog_dir, /*cookie=*/0u, ent_cb, &cx));
     /* Input-kind: kind, title, body, options, result, input (6). */
     STM_ASSERT_EQ(cx.n, 6u);
     bool seen_input = false;
@@ -2112,7 +2165,7 @@ STM_TEST(slate_5a_editor_dir_readdir)
     /* /editor qid: kind=34. */
     uint64_t edqp = ((uint64_t)34) << 56;
     ent_collect cx = {0};
-    STM_ASSERT_OK(v->readdir(s, edqp, /*cookie=*/0u, ent_cb, &cx));
+    STM_ASSERT_OK(v->readdir(s, 0u, edqp, /*cookie=*/0u, ent_cb, &cx));
     STM_ASSERT_EQ(cx.n, 6u);
     STM_ASSERT_EQ(strcmp(cx.names[0], "active"),   0);
     STM_ASSERT_EQ(strcmp(cx.names[1], "filename"), 0);

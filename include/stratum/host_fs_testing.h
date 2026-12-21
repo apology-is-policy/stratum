@@ -32,6 +32,10 @@ STM_MUST_USE
 stm_status stm_host_fs_qid_for_test(stm_host_fs *h, uint64_t dev, uint64_t ino,
                                     uint64_t *out);
 
+/* From now on a read of a directory fails (EIO) once it has given `n`
+ * names besides "." and ".."; 0: never. */
+void stm_host_fs_set_names_fail_at_for_test(stm_host_fs *h, uint64_t n);
+
 /* The qid.version the instance answers for a file with this stat. */
 uint32_t stm_host_fs_qid_version_for_test(const struct stat *st);
 

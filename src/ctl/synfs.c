@@ -2840,10 +2840,11 @@ static stm_status emit_entry(stm_ctl *c, readdir_emit *em, uint64_t qid_path)
     return emit_entry_at(c, em, qid_path, 0);
 }
 
-static stm_status vops_readdir(void *ctx, uint64_t dir_qid_path,
+static stm_status vops_readdir(void *ctx, uint32_t fid, uint64_t dir_qid_path,
                                  uint64_t cookie_start,
                                  stm_lp9_dirent_cb cb, void *cb_ctx)
 {
+    (void)fid;
     stm_ctl_conn *cn = ctx;
     stm_ctl *c = cn->ctl;
     ctl_kind dk = qid_kind(dir_qid_path);
