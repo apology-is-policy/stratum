@@ -1196,6 +1196,16 @@ STM_TEST(snapshot_persist_next_id_seeded_after_load) {
     STM_ASSERT_EQ(newer, (uint64_t)4);
 
     STM_ASSERT_ERR(stm_snapshot_index_set_next_id(idx2, 2u), STM_EINVAL);
+    /* Nor to a deleted one's id: the slots stay in id order. */
+    uint64_t *f1 = NULL, *f3 = NULL;
+    uint8_t *f2 = NULL;
+    size_t n1 = 0, n2 = 0, n3 = 0;
+    STM_ASSERT_OK(stm_snapshot_delete(idx2, newer, &f1, &n1, &f2, &n2, &f3,
+                                      &n3));
+    free(f1);
+    free(f2);
+    free(f3);
+    STM_ASSERT_ERR(stm_snapshot_index_set_next_id(idx2, newer), STM_EINVAL);
     STM_ASSERT_OK(stm_snapshot_index_set_next_id(idx2, 100u));
 
     stm_snapshot_index_close(idx2);

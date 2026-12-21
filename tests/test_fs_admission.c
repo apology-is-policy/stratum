@@ -1197,6 +1197,7 @@ STM_TEST(fs_dataset_creates_stop_at_the_metadata_pools_room) {
         rc = stm_fs_create_dataset(fs, 1, name, &ds[n]);
         if (rc != STM_OK) break;
     }
+    stm_test_info("%zu datasets", n);
     STM_ASSERT_ERR(rc, STM_ENOSPC);
     STM_ASSERT_TRUE(n > 300u);              /* three leaves of keys, or more */
     STM_ASSERT_ERR(stm_fs_lookup_child_dataset(fs, 1, name, strlen(name), &got),
