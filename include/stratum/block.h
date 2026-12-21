@@ -169,15 +169,19 @@ stm_status stm_bdev_read (stm_bdev *d, uint64_t offset, void       *buf, size_t 
 STM_MUST_USE
 stm_status stm_bdev_write(stm_bdev *d, uint64_t offset, const void *buf, size_t len);
 
+/* stm_bdev_write of what the caller, told that a flush after it failed, does
+ * not need on the medium: an uberblock's copies, which a quorum of the devices
+ * stands for. A flush that fails with nothing else in flight is its caller's
+ * to answer for and fails no later barrier (stm_bdev_barrier_defer_end). */
+STM_MUST_USE
+stm_status stm_bdev_write_vouched(stm_bdev *d, uint64_t offset, const void *buf,
+                                  size_t len);
+
 STM_MUST_USE
 stm_status stm_bdev_fsync    (stm_bdev *d);
 
 STM_MUST_USE
 stm_status stm_bdev_fdatasync(stm_bdev *d);
-
-/* stm_bdev_fsync inside a barrier-defer window too, which stays as it is. */
-STM_MUST_USE
-stm_status stm_bdev_fsync_now(stm_bdev *d);
 
 /* Ask the system to forget what it caches of the device, so that the next
  * read is the medium's: pages an fsync failed on read as written, and no later
@@ -202,9 +206,10 @@ stm_status stm_bdev_discard  (stm_bdev *d, uint64_t offset, uint64_t len);
 /* CF-4 B barrier-defer window. While armed, stm_bdev_fsync / _fdatasync
  * record "barrier pending" and return STM_OK without touching the device;
  * _end issues ONE real flush iff anything was deferred, then disarms.
- * It fails STM_EIO once an fsync or fdatasync has failed, its own or another's:
- * a system says once that a write was lost, to the flush that comes first, so
- * no later flush can speak for the writes before that one (OPEN-BUGS (eu)).
+ * It fails STM_EIO once an fsync or fdatasync has failed, its own or another's,
+ * with a write in flight that nobody vouched for (stm_bdev_write_vouched): a
+ * system says once that a write was lost, to the flush that comes first, so no
+ * later flush can speak for the writes before that one (OPEN-BUGS (eu)).
  * Every _end after it fails too (OPEN-BUGS (ev)), until stm_bdev_settle or
  * stm_bdev_flush_loss_known.
  * _cancel disarms without I/O (correct only when nothing the caller wrote
@@ -225,6 +230,9 @@ void       stm_bdev_barrier_defer_cancel(stm_bdev *d);
 /* The caller knows each write a flush that failed may have lost, and answers
  * for them: the barriers from here on need not. */
 void       stm_bdev_flush_loss_known(stm_bdev *d);
+/* How many flushes failed that way so far: what was written before the last of
+ * them, and no flush had passed over, may be on no medium, whoever answers. */
+uint64_t   stm_bdev_flush_losses(const stm_bdev *d);
 bool       stm_bdev_barrier_defer_armed (const stm_bdev *d);
 
 /* Grow only. Returns STM_ENOTSUPPORTED for non-file backends. Not concurrent

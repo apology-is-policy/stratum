@@ -1190,9 +1190,15 @@ static stm_status barrier(stm_bdev *d, bool flush_in_it)
     return stm_bdev_barrier_defer_end(d);
 }
 
+static void lost_test_done(const stm_op_result *res)
+{
+    if (res->status == STM_OK) (*(unsigned *)res->user)++;
+}
+
 /* Linux says once that a write was lost, to the flush that comes first, and
  * marks its pages clean: they read as written. So a flush that failed has the
- * cache dropped, and fails the next barrier, which could not know of it. */
+ * cache dropped, and fails the next barrier, which could not know of it, if a
+ * write was in flight that nobody vouched for. */
 STM_TEST(bdev_a_flush_that_failed_is_not_forgotten) {
     make_tmp("lost");
     stm_bdev_open_opts opts = stm_bdev_open_opts_default();
@@ -1212,7 +1218,9 @@ STM_TEST(bdev_a_flush_that_failed_is_not_forgotten) {
     /* Each kind of flush, a barrier's own too: every barrier after it fails,
      * with a flush of its own or without, though that flush does not, until
      * the caller answers for the loss. */
+    uint8_t byte = 1;
     for (int kind = 0; kind < 6; kind++) {
+        STM_ASSERT_OK(stm_bdev_write(d, 0, &byte, sizeof byte));
         stm_bdev_inject_fail_after(d, 1);
         STM_ASSERT_ERR(kind >= 4 ? barrier(d, true)
                        : kind & 1 ? stm_bdev_fdatasync(d) : stm_bdev_fsync(d),
@@ -1230,8 +1238,34 @@ STM_TEST(bdev_a_flush_that_failed_is_not_forgotten) {
         STM_ASSERT_OK(barrier(d, false));
         STM_ASSERT_EQ(drops, (unsigned)kind + 1u);
     }
+    STM_ASSERT_EQ(stm_bdev_flush_losses(d), 6u);
+    /* Vouched writes alone in flight, one nobody vouched for beside them, one
+     * that a flush passed over first, one made asynchronously. */
+    enum { ALONE, BESIDE, FLUSHED, ASYNC, LEGS };
+    for (int leg = 0; leg < LEGS; leg++) {
+        const uint64_t was = stm_bdev_flush_losses(d);
+        const unsigned dropped = drops;
+        uint8_t w[4096] = { 7 };
+        unsigned done = 0;
+        if (leg == ASYNC) {
+            STM_ASSERT_OK(stm_bdev_submit_write(d, 0, w, sizeof w, lost_test_done, &done));
+            while (done == 0) STM_ASSERT(stm_bdev_wait_completion(d, 1) >= 0);
+        } else if (leg != ALONE) {
+            STM_ASSERT_OK(stm_bdev_write(d, 0, &byte, sizeof byte));
+        }
+        if (leg == FLUSHED) STM_ASSERT_OK(stm_bdev_fsync(d));
+        STM_ASSERT_OK(stm_bdev_write_vouched(d, 4096, w, sizeof w));
+        stm_bdev_inject_fail_after(d, 1);
+        STM_ASSERT_ERR(stm_bdev_fsync(d), STM_EIO);
+        const bool kept = leg == BESIDE || leg == ASYNC;
+        STM_ASSERT_EQ(stm_bdev_flush_losses(d) - was, kept ? 1u : 0u);
+        STM_ASSERT_EQ(drops, dropped + 1u);
+        STM_ASSERT_EQ(barrier(d, true) == STM_OK, !kept);
+        stm_bdev_flush_loss_known(d);
+        STM_ASSERT_OK(barrier(d, true));
+    }
+    STM_ASSERT_EQ(stm_bdev_flush_losses(NULL), 0u);
     /* Or the device is settled, as an open does. */
-    uint8_t byte = 1;
     STM_ASSERT_OK(stm_bdev_write(d, 0, &byte, sizeof byte));
     stm_bdev_inject_fail_after(d, 1);
     STM_ASSERT_ERR(barrier(d, true), STM_EIO);
@@ -1278,16 +1312,14 @@ STM_TEST(bdev_settle_flushes_and_drops_once) {
     STM_ASSERT_EQ(f - f0, 1u);                   /* the one that did not fail */
     STM_ASSERT_EQ(drops, 2u);
     STM_ASSERT_OK(barrier(d, true));
-    /* Inside a window a flush can be asked for at once; the window stays. */
-    stm_bdev_barrier_defer_begin(d);
+    /* After a flush that failed it asks anew, though nothing was written. */
+    stm_bdev_settle(d);
+    stm_bdev_inject_fail_after(d, 1);
+    STM_ASSERT_ERR(stm_bdev_fsync(d), STM_EIO);
     stm_bdev_io_stats(d, NULL, NULL, &f0);
-    STM_ASSERT_OK(stm_bdev_fsync(d));
-    STM_ASSERT_OK(stm_bdev_fsync_now(d));
+    stm_bdev_settle(d);
     stm_bdev_io_stats(d, NULL, NULL, &f);
     STM_ASSERT_EQ(f - f0, 1u);
-    STM_ASSERT(stm_bdev_barrier_defer_armed(d));
-    STM_ASSERT_OK(stm_bdev_barrier_defer_end(d));
-    STM_ASSERT_ERR(stm_bdev_fsync_now(NULL), STM_EINVAL);
     stm_bdev_settle(NULL);
     stm_bdev_set_io_observer_for_test(d, NULL);
     stm_bdev_close(d);

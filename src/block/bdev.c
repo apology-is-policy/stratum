@@ -255,27 +255,72 @@ static inline bool inject_should_fail(stm_bdev *d)
     return true;
 }
 
-/* A flush that failed: what it did not write reads as written, and no later
- * flush writes it. Forget it, so that a read from here on is the medium's. */
-static stm_status flush_ended(stm_bdev *d, stm_status s)
+/* A flush, as it begins: how many of the writes nobody vouched for are safe,
+ * and how many are once it passes. One still being made may miss it, so then
+ * no more than were; `ended` is read first, or a write that began and ended
+ * in between would hide one that has not. */
+typedef struct {
+    uint64_t safe, then;
+} flush_span;
+
+static flush_span flush_begins(stm_bdev *d)
 {
-    if (s != STM_OK) {
-        atomic_store_explicit(&d->flush_lost, true, memory_order_relaxed);
-        stm_bdev_drop_cached(d);
+    flush_span f;
+    f.safe = atomic_load_explicit(&d->data_safe, memory_order_acquire);
+    const uint64_t ended = atomic_load_explicit(&d->data_ended, memory_order_acquire);
+    const uint64_t begun = atomic_load_explicit(&d->data_begun, memory_order_acquire);
+    f.then = ended == begun ? begun : f.safe;
+    return f;
+}
+
+static void data_is_safe(stm_bdev *d, uint64_t upto)
+{
+    uint_fast64_t was = atomic_load_explicit(&d->data_safe, memory_order_relaxed);
+    while (was < upto &&
+           !atomic_compare_exchange_weak_explicit(&d->data_safe, &was, upto,
+                                                  memory_order_acq_rel,
+                                                  memory_order_relaxed)) {
     }
+}
+
+/* A flush that failed: what it did not write reads as written, and no later
+ * flush writes it. Forget it, so that a read from here on is the medium's.
+ * What was safe is asked as the flush began: another that passed since may
+ * have missed the same writes, the error having gone to this one. */
+static stm_status flush_ended(stm_bdev *d, flush_span f, stm_status s)
+{
+    if (s == STM_OK) {
+        data_is_safe(d, f.then);
+        return s;
+    }
+    if (atomic_load_explicit(&d->data_begun, memory_order_acquire) != f.safe) {
+        atomic_fetch_add_explicit(&d->flush_losses, 1, memory_order_relaxed);
+        atomic_store_explicit(&d->flush_lost, true, memory_order_relaxed);
+    }
+    atomic_store_explicit(&d->settled, false, memory_order_relaxed);
+    stm_bdev_drop_cached(d);
     return s;
 }
 
 void stm_bdev_flush_loss_known(stm_bdev *d)
 {
-    if (d) atomic_store_explicit(&d->flush_lost, false, memory_order_relaxed);
+    if (!d) return;
+    data_is_safe(d, atomic_load_explicit(&d->data_begun, memory_order_acquire));
+    atomic_store_explicit(&d->flush_lost, false, memory_order_relaxed);
+}
+
+uint64_t stm_bdev_flush_losses(const stm_bdev *d)
+{
+    return d ? (uint64_t)atomic_load_explicit(&d->flush_losses,
+                                              memory_order_relaxed) : 0;
 }
 
 static stm_status do_fsync(stm_bdev *d)
 {
-    if (inject_should_fail(d)) return flush_ended(d, STM_EIO);
+    const flush_span f = flush_begins(d);
+    if (inject_should_fail(d)) return flush_ended(d, f, STM_EIO);
     atomic_fetch_add_explicit(&d->io_fsyncs, 1, memory_order_relaxed);
-    return flush_ended(d, d->ops->fsync(d));
+    return flush_ended(d, f, d->ops->fsync(d));
 }
 
 void stm_bdev_settle(stm_bdev *d)
@@ -300,13 +345,8 @@ static void unsettle(stm_bdev *d)
         atomic_store_explicit(&d->settled, false, memory_order_relaxed);
 }
 
-stm_status stm_bdev_fsync_now(stm_bdev *d)
-{
-    if (!d) return STM_EINVAL;
-    return d->read_only ? STM_OK : do_fsync(d);
-}
-
-stm_status stm_bdev_write(stm_bdev *d, uint64_t offset, const void *buf, size_t len)
+static stm_status write_sync(stm_bdev *d, uint64_t offset, const void *buf,
+                             size_t len, bool vouched)
 {
     if (!d || !buf) return STM_EINVAL;
     if (len == 0) return STM_OK;
@@ -322,7 +362,22 @@ stm_status stm_bdev_write(stm_bdev *d, uint64_t offset, const void *buf, size_t 
     atomic_fetch_add_explicit(&d->io_writes, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&d->io_write_bytes, (uint_fast64_t)len,
                               memory_order_relaxed);
-    return d->ops->write(d, offset, buf, len);
+    if (vouched) return d->ops->write(d, offset, buf, len);
+    atomic_fetch_add_explicit(&d->data_begun, 1, memory_order_acq_rel);
+    stm_status s = d->ops->write(d, offset, buf, len);
+    atomic_fetch_add_explicit(&d->data_ended, 1, memory_order_release);
+    return s;
+}
+
+stm_status stm_bdev_write(stm_bdev *d, uint64_t offset, const void *buf, size_t len)
+{
+    return write_sync(d, offset, buf, len, false);
+}
+
+stm_status stm_bdev_write_vouched(stm_bdev *d, uint64_t offset, const void *buf,
+                                  size_t len)
+{
+    return write_sync(d, offset, buf, len, true);
 }
 
 stm_status stm_bdev_fsync(stm_bdev *d)
@@ -344,9 +399,10 @@ stm_status stm_bdev_fdatasync(stm_bdev *d)
         atomic_store_explicit(&d->barrier_pending, true, memory_order_relaxed);
         return STM_OK;
     }
-    if (inject_should_fail(d)) return flush_ended(d, STM_EIO);
+    const flush_span f = flush_begins(d);
+    if (inject_should_fail(d)) return flush_ended(d, f, STM_EIO);
     atomic_fetch_add_explicit(&d->io_fsyncs, 1, memory_order_relaxed);
-    return flush_ended(d, d->ops->fdatasync(d));
+    return flush_ended(d, f, d->ops->fdatasync(d));
 }
 
 void stm_bdev_drop_cached(stm_bdev *d)
@@ -768,6 +824,9 @@ stm_status stm_bdev_submit_write(stm_bdev *d, uint64_t offset, const void *buf,
     if (d->read_only) return STM_EROFS;
     unsettle(d);
     if (!span_fits(d, offset, len)) return STM_EINVAL;
+    /* Its end is not counted: a flush of this handle that fails is remembered
+     * from here on, whatever was in flight. */
+    atomic_fetch_add_explicit(&d->data_begun, 1, memory_order_acq_rel);
     return d->ops->submit_write(d, offset, buf, len, cb, user);
 }
 

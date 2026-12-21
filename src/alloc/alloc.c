@@ -173,6 +173,14 @@ struct stm_alloc {
      * ub_alloc_root.bp_csum and propagate into ub_merkle_root. */
     uint8_t         current_tree_csum[32];
 
+    /* A flush since that tree was written passed (stm_alloc_tree_confirmed),
+     * or it was loaded. The last one that was so, while it is not, and the
+     * flushes the device had lost when it was written: stm_alloc_tree_undo. */
+    bool            tree_sure;
+    uint64_t        tree_losses;
+    uint64_t        sure_root, sure_gen;
+    uint8_t         sure_csum[32];
+
     /* P4-3b: per-pool metadata AEAD context. Installed by sync
      * (stm_alloc_set_crypt_ctx) before the first commit / tree
      * load. `crypt_key_present` guards stm_alloc_commit and
@@ -963,6 +971,7 @@ stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
     a->current_tree_root = root_paddr;
     a->current_tree_gen  = root_gen;
     memcpy(a->current_tree_csum, expected_root_csum, 32);
+    a->tree_sure = true;
     /* A loaded tree is NOT dirty — on-disk matches RAM. */
     a->tree_dirty = false;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
@@ -2041,6 +2050,7 @@ stm_status stm_alloc_commit(stm_alloc *a, uint64_t committed_gen)
     uint8_t  new_csum[32];
     memcpy(new_csum, a->current_tree_csum, 32);
     bool     persist_tree = a->tree_dirty || a->current_tree_root == 0;
+    const uint64_t losses = stm_bdev_flush_losses(a->bdev);
 
     if (persist_tree) {
         /* P4-3b: encryption is mandatory. Refuse to proceed without a
@@ -2083,13 +2093,52 @@ stm_status stm_alloc_commit(stm_alloc *a, uint64_t committed_gen)
         /* The retry reserves anew: these would be claimed for good. */
         (void)stm_tree_home_free_fresh(&a->home, committed_gen);
     if (s == STM_OK) {
-        if (persist_tree) stm_tree_home_take(&a->home);
+        if (persist_tree) {
+            if (a->tree_sure || a->current_tree_root == 0) {
+                stm_tree_home_keep(&a->home);
+                a->sure_root = a->current_tree_root;
+                a->sure_gen  = a->current_tree_gen;
+                memcpy(a->sure_csum, a->current_tree_csum, 32);
+            }
+            a->tree_sure   = false;
+            a->tree_losses = losses;
+            stm_tree_home_take(&a->home);
+        }
         a->current_tree_root = new_root;
         a->current_tree_gen  = new_gen;
         memcpy(a->current_tree_csum, new_csum, 32);
         a->tree_dirty        = false;
     }
 
+    alloc_unlock(a);
+    return s;
+}
+
+void stm_alloc_tree_confirmed(stm_alloc *a)
+{
+    if (!a) return;
+    pthread_mutex_lock(&a->lock);
+    a->tree_sure = true;
+    alloc_unlock(a);
+}
+
+stm_status stm_alloc_tree_undo(stm_alloc *a, uint64_t free_gen, bool left_out)
+{
+    if (!a) return STM_EINVAL;
+    pthread_mutex_lock(&a->lock);
+    stm_status s = STM_OK;
+    if (!a->tree_sure && a->current_tree_root != 0 &&
+        (left_out || stm_bdev_flush_losses(a->bdev) != a->tree_losses)) {
+        s = stm_tree_home_free_nodes(&a->home, free_gen);
+        if (s == STM_OK) {
+            stm_tree_home_back(&a->home);
+            a->current_tree_root = a->sure_root;
+            a->current_tree_gen  = a->sure_gen;
+            memcpy(a->current_tree_csum, a->sure_csum, 32);
+            a->tree_sure  = true;
+            a->tree_dirty = true;
+        }
+    }
     alloc_unlock(a);
     return s;
 }

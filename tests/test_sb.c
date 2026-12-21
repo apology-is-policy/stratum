@@ -1706,16 +1706,13 @@ STM_TEST(sb_ub_level_copies_stops_at_a_failed_round) {
     }
 }
 
-/* stm_sb_ub_write_half writes two copies and flushes nothing. Asked to choose
- * (a set of 0), it takes those that lack the bytes, a torn one before one that
- * settles; handed the set, it writes that one again, though its copies hold
- * the bytes by then; `other` writes the copies the set leaves. */
 /* Every state of a slot's four copies: torn, of a gen that belongs in another
  * slot (no better: neither settles), blank, a lap older, holding.
  * What is written first is two at most, torn copies before those that lack
- * the bytes, and holders only when all four are. With it torn by a power loss
- * the slot answers, or `hides` said it might not. A set handed in is kept. */
-STM_TEST(sb_ub_choose_half_says_when_a_slot_may_hide) {
+ * the bytes, and holders only when all four are. Torn by a power loss, it
+ * leaves a slot that answers, unless three copies did not settle before. A set
+ * handed in is kept. */
+STM_TEST(sb_ub_write_half_chooses_by_what_each_copy_holds) {
     enum { TORN, MISPLACED, BLANK, OLDER, HOLDS, STATES };
     static const unsigned order[STM_UB_COPIES] = { 0, 2, 1, 3 };
     stm_bdev *d = open_test_device("f1chs", 16 * 1024 * 1024);
@@ -1755,10 +1752,7 @@ STM_TEST(sb_ub_choose_half_says_when_a_slot_may_hide) {
                 }
             if (kept) want = 0xAu;
             uint8_t half = kept ? 0xAu : 0;
-            bool hides = false;
-            STM_ASSERT_OK(stm_sb_ub_choose_half(d, 42u, &ub, &half, &hides));
-            STM_ASSERT_EQ((unsigned)half, want);
-            STM_ASSERT_OK(stm_sb_ub_choose_half(d, 42u, &ub, &half, NULL));
+            STM_ASSERT_OK(stm_sb_ub_write_half(d, 42u, &ub, &half, false));
             STM_ASSERT_EQ((unsigned)half, want);
             for (uint32_t li = 0; li < STM_UB_COPIES; li++)
                 if (want >> li & 1u)
@@ -1770,22 +1764,65 @@ STM_TEST(sb_ub_choose_half_says_when_a_slot_may_hide) {
             bool holder = false;
             for (uint32_t li = 0; li < STM_UB_COPIES; li++)
                 holder |= !(want >> li & 1u) && st[li] == HOLDS;
-            if (!hides) STM_ASSERT(s != STM_EIO);
-            else        STM_ASSERT_EQ(s == STM_EIO, !holder);
-            if (!kept) STM_ASSERT_EQ(hides, n[TORN] + n[MISPLACED] > 2u);
-            hid += hides;
+            if (kept) continue;
+            STM_ASSERT_EQ(s == STM_EIO, n[TORN] + n[MISPLACED] > 2u && !holder);
+            hid += s == STM_EIO;
         }
     }
-    stm_test_info("%u of 1250 may hide", hid);
+    stm_test_info("%u of 625 may hide", hid);
     uint8_t half = 0;
-    STM_ASSERT_ERR(stm_sb_ub_choose_half(d, 42u, &ub, NULL, NULL), STM_EINVAL);
-    STM_ASSERT_ERR(stm_sb_ub_choose_half(d, 42u, NULL, &half, NULL), STM_EINVAL);
-    STM_ASSERT_ERR(stm_sb_ub_choose_half(d, STM_UB_SLOTS_PER_LABEL, &ub, &half,
-                                         NULL), STM_EINVAL);
+    STM_ASSERT_ERR(stm_sb_ub_write_half(d, 42u, NULL, &half, false), STM_EINVAL);
+    STM_ASSERT_ERR(stm_sb_ub_write_half(d, STM_UB_SLOTS_PER_LABEL, &ub, &half,
+                                        false), STM_EINVAL);
     stm_bdev_close(d);
     unlink(g_tmp_path);
 }
 
+/* What an open orders the devices by, over every state of the slot's copies:
+ * another content of the gen in any copy; else whether the slot reads as one
+ * that may have confirmed (stm_sb_gen_read STM_EIO); else neither. */
+STM_TEST(sb_ub_slot_class_of_every_state) {
+    enum { TORN, MISPLACED, BLANK, OLDER, HOLDS, RIVAL, STATES };
+    stm_bdev *d = open_test_device("f1cls", 16 * 1024 * 1024);
+    STM_ASSERT(d != NULL);
+    if (!d) return;
+    sb_put_gen_m(d, 42, 2);
+    stm_uberblock u[STATES];
+    STM_ASSERT_OK(stm_sb_gen_read(d, 42, &u[OLDER], NULL));
+    u[HOLDS] = u[MISPLACED] = u[OLDER];
+    u[HOLDS].ub_gen     = stm_store_le64(42u + STM_UB_SLOTS_PER_LABEL);
+    u[MISPLACED].ub_gen = stm_store_le64(41u);
+    u[RIVAL] = u[HOLDS];
+    u[RIVAL].ub_merkle_root[0] ^= 1u;
+    static uint8_t bytes[STATES][STM_UB_SIZE];
+    memset(bytes[TORN], 0xA7, STM_UB_SIZE);
+    for (int k = MISPLACED; k < STATES; k++)
+        if (k != BLANK) STM_ASSERT_OK(stm_ub_encode(&u[k], bytes[k], STM_UB_SIZE));
+    unsigned seen[STM_UB_SLOT_CLASSES] = {0};
+    for (unsigned at = 0; at < 1296u; at++) {
+        unsigned n[STATES] = {0};
+        for (uint32_t li = 0, q = at; li < STM_UB_COPIES; li++, q /= STATES) {
+            n[q % STATES]++;
+            STM_ASSERT_OK(stm_bdev_write(d, sb_copy_off(d, 42, li),
+                                         bytes[q % STATES], STM_UB_SIZE));
+        }
+        const stm_ub_slot_class c = stm_sb_ub_slot_class(d, &u[HOLDS]);
+        STM_ASSERT_EQ((int)c, n[RIVAL] ? (int)STM_UB_SLOT_RIVAL
+                              : !n[HOLDS] && n[TORN] + n[MISPLACED] > 2u
+                                  ? (int)STM_UB_SLOT_MAY_HIDE
+                                  : (int)STM_UB_SLOT_CLEAR);
+        seen[c]++;
+    }
+    stm_test_info("%u with another content, %u that may hide, %u neither",
+                  seen[0], seen[1], seen[2]);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* stm_sb_ub_write_half writes two copies and flushes nothing. Asked to choose
+ * (a set of 0), it takes those that lack the bytes, a torn one before one that
+ * settles; handed the set, it writes that one again, though its copies hold
+ * the bytes by then; `other` writes the copies the set leaves. */
 STM_TEST(sb_ub_write_half_keeps_to_its_half) {
     for (uint32_t torn = 0; torn < STM_UB_COPIES; torn++) {
         stm_bdev *d = open_test_device("f1chlf", 16 * 1024 * 1024);

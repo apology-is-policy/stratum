@@ -54,6 +54,11 @@ struct stm_bdev {
     atomic_bool                barrier_pending;
     /* A flush failed, and nothing has answered for what it lost (block.h). */
     atomic_bool                flush_lost;
+    /* The writes nobody vouched for (all but stm_bdev_write_vouched's), begun
+     * and ended; of those begun, how many are on the medium or answered for;
+     * and the flushes that failed with one that was not. */
+    atomic_uint_fast64_t       data_begun, data_ended, data_safe;
+    atomic_uint_fast64_t       flush_losses;
     /* What the device reads is what its medium holds (stm_bdev_settle), and
      * nothing was written through this handle since. */
     atomic_bool                settled;

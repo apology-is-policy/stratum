@@ -478,6 +478,23 @@ STM_MUST_USE
 stm_status stm_alloc_commit(stm_alloc *a, uint64_t committed_gen);
 
 /*
+ * The tree stm_alloc_commit wrote is the device's one copy of its allocator,
+ * and on the medium only once a flush after it passed: _confirmed says one did.
+ *
+ * _undo, before the next stm_alloc_commit: where none did, and the device has
+ * lost writes to a flush that failed since (stm_bdev_flush_losses) or is
+ * `left_out` of the commit about to name its tree, the tree to name is the last
+ * that was confirmed, or loaded, again. Its nodes are still there: their frees
+ * wait for a commit past `free_gen`, the gen that failed, which nothing
+ * acknowledged. The content stays, and the next stm_alloc_commit writes it
+ * anew. Nothing to undo is STM_OK; a failure (STM_ENOMEM) changed nothing the
+ * same call again does not make good.
+ */
+void stm_alloc_tree_confirmed(stm_alloc *a);
+STM_MUST_USE
+stm_status stm_alloc_tree_undo(stm_alloc *a, uint64_t free_gen, bool left_out);
+
+/*
  * Holds, in RAM only: a reader that copied records outside the sync lock
  * (a send) keeps their runs from the sweep while it reads them. Neither
  * kind changes a refcount, the tree or anything durable: a held run stays
