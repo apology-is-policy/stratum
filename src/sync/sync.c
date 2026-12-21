@@ -2821,6 +2821,47 @@ static bool sync_ub_picks_as(const stm_uberblock *ub, const sync_roster *own,
     return true;
 }
 
+/* Whether `ub` is a commit's final. A final alone stamps
+ * ub_repair_log_root_gen with its own gen; a claim, a reservation and an
+ * older content levelled at a newer gen carry an older one (the proof stands
+ * with sb/mount.c's assertion on the versions decoded). */
+static bool sync_ub_is_final(const stm_uberblock *ub)
+{
+    return stm_load_le64(ub->ub_repair_log_root_gen) ==
+           stm_load_le64(ub->ub_gen);
+}
+
+/* Whether two uberblocks of one gen are one content for the pick's count
+ * (quorum.tla OneTree): they share every byte that is not a device's own; or
+ * neither is a final, and they name the same trees under rosters a pick reads
+ * alike. A reservation and a claim over one base differ in the allocator's
+ * totals (no open reads them), the scrub's state (each a state it had) and a
+ * slot's state that is no vote. Counted apart, an open's level of the one
+ * over the other, cut, left each a vote short of a quorum that the two
+ * together are. */
+static bool sync_ub_counts_as(const stm_uberblock *a, const stm_uberblock *b)
+{
+    if (sync_ub_shared_bytes_match(a, b)) return true;
+    if (sync_ub_is_final(a) || sync_ub_is_final(b)) return false;
+    sync_roster r;
+    sync_roster_of(b, &r);
+    stm_pool_device dev[STM_POOL_DEVICES_MAX];
+    memset(dev, 0, sizeof dev);
+    if (stm_pool_roster_decode(r.roster, r.device_count, dev) != STM_OK ||
+        !sync_ub_picks_as(a, &r, dev))
+        return false;
+    stm_uberblock ca = *a, cb = *b;
+    stm_uberblock *c[2] = { &ca, &cb };
+    for (size_t i = 0; i < 2; i++) {
+        c[i]->ub_total_blocks = stm_store_le64(0);
+        c[i]->ub_free_blocks  = stm_store_le64(0);
+        memset(c[i]->ub_scrub_state, 0, sizeof c[i]->ub_scrub_state);
+        memset(c[i]->ub_roster, 0, sizeof c[i]->ub_roster);
+        c[i]->ub_roster_hash  = stm_store_le64(0);
+    }
+    return sync_ub_shared_bytes_match(&ca, &cb);
+}
+
 /* Whether `d` is the device of slot `uuid` of pool `pool_uuid` by its
  * identity record (vote 165): STM_OK when it names them; STM_ECORRUPT
  * when it names another pool or device (not the device the roster names
@@ -2846,9 +2887,29 @@ static stm_status sync_device_placed(stm_bdev *d, const uint64_t pool_uuid[2],
     return STM_OK;
 }
 
-/* The devices read whose slot of one gen holds the same shared bytes
- * (sync_ub_shared_bytes_match): rep, the first of them. */
-typedef struct { size_t rep; size_t count; } sync_group;
+/* The devices read whose slot of one gen holds one content
+ * (sync_ub_counts_as): rep, the first of them. older: a final beside one that
+ * is none, which was never acknowledged (sync_groups_mark). */
+typedef struct { size_t rep; size_t count; bool older; } sync_group;
+
+/* OPEN-BUGS (ex), quorum.tla RuledOut: of the contents held at one gen, a
+ * final beside a claim, a level or a reservation is the older, and no quorum
+ * acknowledged it. The open whose session wrote the other read a quorum and
+ * took a gen below; and that open had the gen it took on a quorum before it
+ * claimed (the level), so every later open takes that gen or a newer one, and
+ * a later session's finals lie above. Without this, on five devices, two
+ * crashes and two devices gone for good left a final and a claim one holder
+ * and two unknown votes each, and no open could tell them apart
+ * (quorum_ex5_cut_off_buggy.cfg). */
+static void sync_groups_mark(const stm_uberblock held[], sync_group groups[],
+                             size_t ngroups)
+{
+    bool other = false;
+    for (size_t k = 0; k < ngroups; k++)
+        if (!sync_ub_is_final(&held[groups[k].rep])) other = true;
+    for (size_t k = 0; k < ngroups; k++)
+        groups[k].older = other && sync_ub_is_final(&held[groups[k].rep]);
+}
 
 /* The uberblocks the devices read (scans[i].valid) hold at gen g, grouped
  * (sync_pick_canonical, Phase 3): held[i] device i's, has[i] whether it
@@ -2884,7 +2945,7 @@ static stm_status sync_groups_at(size_t n, stm_bdev *const bdev[],
         has[i] = true;
         size_t gi = 0;
         while (gi < ngroups &&
-               !sync_ub_shared_bytes_match(&held[i], &held[groups[gi].rep]))
+               !sync_ub_counts_as(&held[i], &held[groups[gi].rep]))
             gi++;
         if (gi == ngroups) {
             groups[ngroups].rep = i;
@@ -2894,6 +2955,7 @@ static stm_status sync_groups_at(size_t n, stm_bdev *const bdev[],
         groups[gi].count++;
         gid[i] = gi;
     }
+    sync_groups_mark(held, groups, ngroups);
     *out_ngroups = ngroups;
     *out_hidden = hidden;
     return STM_OK;
@@ -2910,13 +2972,15 @@ static stm_status sync_groups_at(size_t n, stm_bdev *const bdev[],
  * longer holds: the old roster's pick took the final, the new roster's
  * the reservation, no pick carried its own roster, and the pool never
  * opened again (roster_dead_ownx_buggy.cfg). A roster that does not
- * decode counts as possible: the pick refuses rather than read past it. */
+ * decode counts as possible: the pick refuses rather than read past it. A
+ * final beside a content that is none could not have been (`older`). */
 static bool sync_group_may_ack(const stm_uberblock held[], const size_t gid[],
                                const sync_group groups[], size_t k, size_t n,
                                uint64_t hidden, uint64_t unk,
                                const stm_device_state state[],
                                const stm_pool_device own_dev[])
 {
+    if (groups[k].older) return false;
     const stm_uberblock *rep = &held[groups[k].rep];
     uint16_t m = stm_load_le16(rep->ub_device_count);
     stm_pool_device dev[STM_POOL_DEVICES_MAX];
@@ -3551,7 +3615,7 @@ static stm_status sync_poisons(const sync_scan_work *w, size_t y,
     if (!held) return STM_ENOMEM;
     stm_status st = STM_OK;
     for (uint64_t g = amax; g <= amax + 1u && !*out; g++) {
-        size_t rep[STM_POOL_DEVICES_MAX], count[STM_POOL_DEVICES_MAX];
+        sync_group groups[STM_POOL_DEVICES_MAX];
         size_t ngroups = 0, nheld = 0, hidden = 0;
         for (size_t i = 0; i < t->r.device_count; i++) {
             if (state[i] == STM_DEV_STATE_REMOVED || !map[i]) continue;
@@ -3567,21 +3631,23 @@ static stm_status sync_poisons(const sync_scan_work *w, size_t y,
             }
             size_t gi = 0;
             while (gi < ngroups &&
-                   !sync_ub_shared_bytes_match(&held[nheld], &held[rep[gi]]))
+                   !sync_ub_counts_as(&held[nheld], &held[groups[gi].rep]))
                 gi++;
             if (gi == ngroups) {
-                rep[ngroups] = nheld;
-                count[ngroups++] = 0;
+                groups[ngroups].rep = nheld;
+                groups[ngroups++].count = 0;
             }
-            count[gi]++;
+            groups[gi].count++;
             nheld++;
         }
+        sync_groups_mark(held, groups, ngroups);
         if (unread + hidden >= quorum) *out = true;
         for (size_t gi = 0; gi < ngroups && !*out; gi++) {
-            const stm_uberblock *u = &held[rep[gi]];
-            if (g == amax && sync_ub_shared_bytes_match(u, c)) continue;
+            const stm_uberblock *u = &held[groups[gi].rep];
+            if (groups[gi].older) continue;
+            if (g == amax && sync_ub_counts_as(u, c)) continue;
             if (!sync_ub_picks_as(u, &t->r, dev)) continue;
-            if (count[gi] + unread + hidden >= quorum) *out = true;
+            if (groups[gi].count + unread + hidden >= quorum) *out = true;
         }
     }
 done:

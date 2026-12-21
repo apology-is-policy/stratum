@@ -10848,6 +10848,91 @@ STM_TEST(sync_multi_a_cut_add_and_two_cut_claims_leave_a_pool_that_opens) {
     v5_close(5, b);
 }
 
+/* OPEN-BUGS (ex): five devices, two crashes, then two devices gone for good. A
+ * commit's final, or its reservation, is on devices 1 and 2 when the first
+ * crash comes; the next open dies with its claim of that gen on device 1 alone.
+ * Without devices 3 and 4 each content has one holder and two votes unread, a
+ * quorum of five, so the pick refused every open, for good. A final beside a
+ * claim was never acknowledged, and a reservation and a claim name one tree: an
+ * open reads the pool as before that commit, and a dead open writes it.
+ * (Without the claim the final is one a quorum may have confirmed, and is
+ * mounted.) */
+STM_TEST(sync_multi_five_devices_two_crashes_and_two_gone_still_open) {
+    for (int final = 0; final < 2; final++) {
+        for (int claimed = 0; claimed < 2; claimed++) {
+            const uint64_t g = final ? 3u : 2u;
+            stm_bdev *b[5] = {0};
+            v5_open("fivegone", 5, b);
+            stm_pool *p = NULL;
+            stm_alloc *a = NULL;
+            stm_sync *s = v5_sync(5, b, &p, &a);                   /* 1 */
+            uint64_t dp = 0;
+            STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+            STM_ASSERT_ERR(commit_failing_on(s, b, 5, g, 0x19u), STM_EQUORUM);
+            drop_sync(&s);
+            drop_alloc(&a);
+            drop_pool(&p);
+            stm_pool_open_opts o;
+            optsn(&o, b, 5);
+            if (claimed) {
+                (void)cut_open(&o, b, 5, g, 0x1Du);
+                stm_uberblock u1, u2;
+                STM_ASSERT_OK(stm_sb_gen_read(b[1], g, &u1, NULL));
+                STM_ASSERT_OK(stm_sb_gen_read(b[2], g, &u2, NULL));
+                STM_ASSERT(final
+                    ? stm_load_le64(u1.ub_repair_log_root_gen) != g &&
+                      stm_load_le64(u2.ub_repair_log_root_gen) == g
+                    : stm_load_le64(u1.ub_free_blocks) !=
+                      stm_load_le64(u2.ub_free_blocks));
+            }
+            for (size_t i = 0; i < 5; i++)
+                STM_ASSERT_EQ(holds_gen(b[i], g), i == 1 || i == 2);
+
+            for (size_t i = 3; i < 5; i++) {
+                o.devices[i].bdev  = NULL;
+                o.devices[i].state = STM_DEV_STATE_FAULTED;
+            }
+            for (int dead = 0; dead < 2; dead++) {
+                for (size_t i = 0; i < 3; i++) {
+                    stm_bdev_close(b[i]);
+                    stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+                    bo.read_only = !dead;
+                    STM_ASSERT_OK(stm_bdev_open(g_v5_paths[i], &bo, &b[i]));
+                    o.devices[i].bdev = b[i];
+                }
+                o.read_only = !dead;
+                reopen_pool(&o, &p, &a);
+                const stm_status st = dead
+                    ? stm_sync_open_dead(p, a, make_wk(), NULL, NULL,
+                                         UINT64_C(0x18), 1, NULL, &s)
+                    : stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
+                stm_test_info("[%s%s] the %s open %d",
+                              final ? "final" : "reservation",
+                              claimed ? ", a claim" : "",
+                              dead ? "dead" : "read-only", (int)st);
+                STM_ASSERT_OK(st);
+                if (st == STM_OK) {
+                    bool has = false;
+                    STM_ASSERT_OK(stm_alloc_is_allocated(a, dp, &has));
+                    STM_ASSERT_EQ(has, final && !claimed);
+                    stm_sync_info si;
+                    STM_ASSERT_OK(stm_sync_info_get(s, &si));
+                    STM_ASSERT(dead ? si.auth_gen > g : si.auth_gen == g);
+                    if (dead) STM_ASSERT_OK(stm_sync_commit(s));
+                }
+                drop_sync(&s);
+                drop_alloc(&a);
+                drop_pool(&p);
+            }
+            stm_pool_open_opts now;
+            uint64_t auth = 0;
+            STM_ASSERT_OK(stm_sync_scan_roster(b, 3, NULL, &now, &auth));
+            STM_ASSERT(auth > g);
+            v5_close(5, b);
+        }
+    }
+}
+
 /* OPEN-BUGS (em), guided/gT1: a claim is never acknowledged below a stale
  * one. After cut_add, the five open and crash with their claim on device 4
  * alone; the old four then open, every write landing, and the claim
@@ -11538,7 +11623,7 @@ static bool cut_new_state(cut_ctx *c, uint64_t acked)
         for (uint64_t g = 1; g < CUT_GENS; g++)
             for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
                 uint64_t b[STM_UB_SIZE / 8u];
-                STM_ASSERT_OK(stm_bdev_read(c->b[i], gen_copy_off(g, li), b,
+                STM_ASSERT_OK(stm_bdev_read(c->ro[i], gen_copy_off(g, li), b,
                                             sizeof b));
                 for (size_t j = 0; j < sizeof b / sizeof b[0]; j++)
                     h = (h ^ b[j]) * UINT64_C(0x100000001b3);
@@ -11749,6 +11834,9 @@ static void cut_twice(int leg)
     for (size_t i = 0; i < nd; i++) {
         stm_bdev_open_opts bo = stm_bdev_open_opts_default();
         bo.read_only = true;
+        /* They only read, every slot of every state; under a sanitizer a queue
+         * and its threads for each read are what takes the time. */
+        bo.backend = STM_BDEV_BACKEND_POSIX;
         STM_ASSERT_OK(stm_bdev_open(g_v5_paths[i], &bo, &c.ro[i]));
     }
     cut_dev d[CUT_DEVS];

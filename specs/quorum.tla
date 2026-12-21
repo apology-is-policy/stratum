@@ -476,8 +476,7 @@ Possible(a, hid, c) ==
 RingPick(a, hid, c) ==
     /\ c \in HeldAt(a, hid)
     /\ ~RuledOut(a, hid, c)
-    \* One that is no final leaves no other tree to be there unseen.
-    /\ (UnseenCompetes /\ ~(ClaimRulesOutFinal /\ ~IsFinal(c))) =>
+    /\ UnseenCompetes =>
           Cardinality(hid) + Cardinality(Devices \ OnlineDevices) < QuorumN
     /\ \A c2 \in HeldAt(a, hid) \ {c} :
           Possible(a, hid, c2) < QuorumN \/ OneTree(c, c2)

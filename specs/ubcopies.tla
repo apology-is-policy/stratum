@@ -27,7 +27,12 @@
 (*                                                                         *)
 (* The rules, each a constant:                                             *)
 (*  - OpenReadsMedium: a writable open flushes every device and drops its  *)
-(*    cached pages before it reads, so what it reads is on the medium.     *)
+(*    cached pages before it reads, so what it reads is on the medium. Of   *)
+(*    the two it is the flush the slots need: without it the copies a       *)
+(*    killed process left in the page cache are in flight beside the half   *)
+(*    an open writes first. A page a flush failed on is the one bad         *)
+(*    device's, and an open that reads it from the cache did no harm here   *)
+(*    (two devices, one fault); the bootstrap needs the drop.               *)
 (*  - ClaimInRounds: an open's claim is written in two rounds of two       *)
 (*    copies, each flushed, as the level's (stm_sb_ub_level_copies): the   *)
 (*    copies that do not settle first, the holders last, two and two.      *)
@@ -267,8 +272,7 @@ InRounds(d, g, x) == LET S == First(d, g, x)
 
 \* What device d is written now, in rounds.
 Rounds(d) ==
-    CASE at.pc = "level" -> (IF OpenReadsMedium THEN <<>> ELSE <<{}>>)
-                              \o InRounds(d, at.gen, at.what)
+    CASE at.pc = "level" -> InRounds(d, at.gen, at.what)
       [] at.pc = "claim" -> IF ClaimInRounds THEN InRounds(d, at.gen, at.what)
                             ELSE <<{<<at.gen, Copy, at.what>>}>>
       [] at.pc = "barrier" -> <<{}>>

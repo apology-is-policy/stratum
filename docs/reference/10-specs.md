@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Stratum v2 ships @L:modules@ TLA+ spec modules covering every load-bearing
+Stratum v2 ships 49 TLA+ spec modules covering every load-bearing
 invariant in the implementation. The specs are the **source of
 truth** for protocol-level behavior; code is an implementation of
 the spec (CLAUDE.md: "spec-first policy"). When the two disagree,
@@ -31,7 +31,7 @@ chapter as specs get wider cross-reference tables).
 | `merkle.tla` | 4 | Per-node Merkle chain. | bounded | — |
 | `key_schema.tla` | 7 / TLY-A3 | Per-dataset key state machine + TLY-A3-keyslot mount machine (`wrapper_identity` + mount FSM + `MountResolvesKeyBeforeData`) + TLY-A3-keyslot-wrap UNWRAP-binding: `unwrap_path` tracking + `UnwrapUsesWrapBinding` — a mount that resolves a CORVUS slot sends corvus the same dataset-path binding the slot's WRAP recorded; a mismatch makes corvus reject the envelope → unmountable pool. | Every push: key_schema_small.cfg 1904400 states (Datasets={d0,d1}, MaxKeyId=2, MaxRefs=2: both mutants' bounds). Weekly (HEAVY): key_schema.cfg (MaxKeyId=3) 407151684 states in 12005 s, GitHub 2026-12-15 (tlc-heavy run 49598257624). | `key_schema_mount_serve_before_resolve_buggy.cfg`, `key_schema_unwrap_wrong_path_buggy.cfg` |
 | `quorum.tla` | 5 | Multi-device commit + mount-claim; the mount reads the ONLINE devices (vote 153) and picks content from each device's ring slot of the gen it takes (OPEN-BUGS (ah)). | 96391 distinct states; `quorum_faults.cfg` (one fault) 474339; `quorum_power.cfg` (caches and power loss) 205103; the larger cfgs state theirs in their HEAVY lines. `quorum_pick_faults.cfg` (four devices, one fault, three commits; outside CI) has never finished: before OPEN-BUGS (ej) no violation in 13410453 distinct states to depth 53, killed after about 35 h with 400644 states queued (each under the dead-slot VIEW and SYMMETRY) | `quorum_buggy.cfg`, `quorum_mount_buggy.cfg`, `quorum_pick_buggy.cfg`, `quorum_ring_buggy.cfg`, `quorum_hidden_buggy.cfg`, `quorum_intact_buggy.cfg` |
-| `ubcopies.tla` | 5 | A slot's four copies on two, three and five devices: the order a commit and an open write them in, a power loss or a kill at any flush, a commit tried again, and one bad device: torn a lap of the ring ago, failing a write or a flush, out of a session or gone for good; and the order an open goes through the devices in (OPEN-BUGS (eq), (ew)). | @S:ubcopies@; two devices @S:ubcopies_two@, five @S:ubcopies_five@, one bad device @S:ubcopies_one_bad@ | `ubcopies_{final_whole,claim_whole,res_whole,same_half,cache,order,keep}_buggy.cfg` |
+| `ubcopies.tla` | 5 | A slot's four copies on two, three and five devices: the order a commit and an open write them in, a power loss or a kill at any flush, a commit tried again, and one bad device: torn a lap of the ring ago, failing a write or a flush, out of a session or gone for good; and the order an open goes through the devices in (OPEN-BUGS (eq), (ew)). | 7,952; two devices 3,273, five 60,709, one bad device 692,655 | `ubcopies_{final_whole,claim_whole,res_whole,same_half,cache,order,keep}_buggy.cfg` |
 | `roster.tla` | 5 | Roster changes, one device added or removed per commit, across a crash, and the pool to open from any set of devices: the pick (PreferOwn), the scan's answer (newest accepted roster, the tie rule, the acknamed poison, the handle bound) and the plain open's check (vote 164; OPEN-BUGS (s), (aq), (as), (aw)). | Votes 165 and 166 and the dead open (the file as of review round 3, 2026-12-01/02): `roster_dead.cfg` 26178100 distinct states, depth 34; `roster_dead_swap.cfg` 23149548, depth 32; `roster_faults.cfg` 33960582, depth 34 (`roster_faults_noj.cfg`, the joint ack off, had its state graph: with the final written to the added device first, a quorum of the new roster holds the added device and a quorum of the old, so the joint ack adds nothing there; it is gone); `roster_swap.cfg` (a blank disk swapped in) 29268647, depth 33; `roster_cc.cfg` (the code's scan count, `ScanReadsAll` FALSE) 5660097, depth 32; `roster_1p1_cc` 1436, `roster_2p1_cc` 19304, `roster_rm4_cc` 965579 (depth 26), `roster_rm_cc` 2044816; `roster_rm_ack` 2048848 and `roster_rm_noj` 2075344 hold. No violation to a cap: `roster_dead_back.cfg` to depth 21 (46178488 distinct, 3 h; `roster_dead_back_reach` reaches its case at depth 15), `roster_dead5.cfg` to depth 12 (19437241, 2 h), `roster_dead_cc` to depth 24 (16662460, 1 h), `roster_rmadd_cc` to depth 26 (8414923, 1 h), `roster_swap_cc` and `roster_faults_cc` to depth 25 (13483088 and 14278279, 1 h each); TLC's simulation mode (random behaviours to depth 40, 40 min each): `roster_dead5` 236666 traces (5703589 states, mean length 8), `roster_dead_back` 577523 traces (8794211 states, mean length 6), no violation in either. Vote 164's model (2026-11-30): `roster_rm.cfg` (3 -> 2 -> 1) 492628 distinct states, depth 29; `roster.cfg` (3+1) 1278340, depth 32; `roster_rmadd.cfg` (a remove, an add) 5071464, depth 36; `roster_faults.cfg` (3+1, one fault) 7670040, depth 34; `roster_rm4.cfg` (4 -> 3) 181401, depth 26; `roster_1p1.cfg` 1436 and `roster_2p1.cfg` 16284 (2026-11-30, the spec before its faster rewrite, which was checked equivalent); `roster_rm1.cfg` no violation to depth 24 (530152 distinct, capped); `roster_4p1.cfg` no violation to depth 27 (10789186 distinct, capped). Without the joint ack (one device per change): `roster_rmadd_noj` 5623368, `roster_rm4_noj` 201141, `roster_rm_noj` 498964 hold (one device added to three cannot test it: the new device holds the final before it is checked, so three of the four holding means two of the three old ones do; `roster_3p1_noj` and `roster_faults_noj` had `roster.cfg`'s and `roster_faults.cfg`'s state graphs and are gone: 5636673 states each on GitHub 2026-12-15, and 33820038 each in that day's tlc-heavy run 49598257624, which checked a later roster.tla); so does `roster_rm_ack` 492628 (its case needs five devices); `roster_4p1_noj` no violation to depth 26 (10366053, capped) | `roster_today_buggy`, `roster_rm_today_buggy`, `roster_rm_code`, `roster_q1ack_buggy`, `roster_k2_buggy`, `roster_oldfirst_buggy`, `roster_oldscan_buggy`, `roster_strict_tie_buggy`, `roster_nopoison_buggy`, `roster_plain_buggy`, `roster_named_buggy`, `roster_largest_buggy`, `roster_preferown_rmtoday_buggy`, `roster_leaverfirst_buggy`, `roster_leaverfirst_noj_buggy`; votes 165 and 166: `roster_noident_buggy`, `roster_stall_buggy`, `roster_swap_ubplace_buggy`; the dead open: `roster_dead_nolevel_buggy`, `roster_dead_uncounted_buggy`, `roster_dead_ownx_buggy`; witnesses that must fail: `roster_dead_reach`, `roster_dead_back_reach` |
 | `metadata_nonce.tla` | 5 | Per-device paddr-stamping for nonces. | 51939 states | `metadata_nonce_buggy.cfg` |
 | `device_lifecycle.tla` | 5 | Roster state machine (add/remove/fail/rejoin). | large cfg: 10.6M states at depth 21 | `device_lifecycle_buggy.cfg` |
@@ -67,8 +67,8 @@ chapter as specs get wider cross-reference tables).
 | `slate.tla` | 9 | The slate daemon's synthetic files (`docs/SLATE-DESIGN.md`): `/version` only grows, events are dispatched in the order written (`EventFIFO`), and `connected`, the socket and each panel's path change together (`ConnectionAtomic`, `PanelPathConsistent`). | 153 distinct states | `slate_version_decrements_buggy.cfg`, `slate_event_reorder_buggy.cfg`, `slate_connection_split_buggy.cfg`, `slate_disconnect_keeps_path_buggy.cfg` |
 
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
-(@D@: @L:cfgs@ cfgs over @L:modules@ modules, @L:clean@ clean and @L:mutants@ mutants and
-witnesses; @L:heavy@ HEAVY, @L:release@ of them RELEASE). Each push runs every cfg but
+(2026-12-21: 361 cfgs over 49 modules, 148 clean and 213 mutants and
+witnesses; 52 HEAVY, 6 of them RELEASE). Each push runs every cfg but
 the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
 names and `TypeOK` alone, so the workers' order picks no other; a "fires X
 only" or "Y holds" in the table was measured by hand), a clean cfg must end
@@ -537,28 +537,28 @@ device at each open.
 
 | Cfg | What | Verdict |
 |---|---|---|
-| `ubcopies.cfg` | three devices, a commit, three opens | holds, @S:ubcopies@ states |
-| `ubcopies_two.cfg` | two devices | holds, @S:ubcopies_two@ states |
-| `ubcopies_five.cfg` | five | holds, @S:ubcopies_five@ states |
-| `ubcopies_cuts.cfg` | each copy cut on its own | holds, @S:ubcopies_cuts@ states |
-| `ubcopies_fault.cfg` | one write or flush fails | holds, @S:ubcopies_fault@ states |
-| `ubcopies_absent.cfg` | one device out of a session | holds, @S:ubcopies_absent@ states |
-| `ubcopies_lap.cfg` | one device's slots torn a lap ago | holds, @S:ubcopies_lap@ states |
-| `ubcopies_lap_fault.cfg` | the same device fails a write or a flush too | holds, @S:ubcopies_lap_fault@ states |
-| `ubcopies_lap_absent.cfg` | or is out of a session | holds, @S:ubcopies_lap_absent@ states |
-| `ubcopies_one_bad.cfg` | or both | holds, @S:ubcopies_one_bad@ states |
-| `ubcopies_retry.cfg` | a write or a flush fails, and the commit is tried again | holds, @S:ubcopies_retry@ states |
-| `ubcopies_lap_retry.cfg` | and a device's slots torn a lap ago | holds, @S:ubcopies_lap_retry@ states |
-| `ubcopies_fails_twice.cfg` | one device fails two writes or flushes | holds, @S:ubcopies_fails_twice@ states |
-| `ubcopies_order_back.cfg` | a lap and a fault, the last class of devices backwards | holds, @S:ubcopies_order_back@ states |
-| `ubcopies_two_lap_retry.cfg` | two devices, a lap, a fault and a retry | holds, @S:ubcopies_two_lap_retry@ states |
-| `ubcopies_two_retry.cfg` | the same without the lap: one failed final fails the commit | holds, @S:ubcopies_two_retry@ states |
-| `ubcopies_two_rewrite.cfg` | and a write of the same bytes can tear | holds, @S:ubcopies_two_rewrite@ states |
+| `ubcopies.cfg` | three devices, a commit, three opens | holds, 7,952 states |
+| `ubcopies_two.cfg` | two devices | holds, 3,273 states |
+| `ubcopies_five.cfg` | five | holds, 60,709 states |
+| `ubcopies_cuts.cfg` | each copy cut on its own | holds, 120,336 states |
+| `ubcopies_fault.cfg` | one write or flush fails | holds, 294,438 states |
+| `ubcopies_absent.cfg` | one device out of a session | holds, 108,333 states |
+| `ubcopies_lap.cfg` | one device's slots torn a lap ago | holds, 19,311 states |
+| `ubcopies_lap_fault.cfg` | the same device fails a write or a flush too | holds, 168,315 states |
+| `ubcopies_lap_absent.cfg` | or is out of a session | holds, 75,776 states |
+| `ubcopies_one_bad.cfg` | or both | holds, 692,655 states |
+| `ubcopies_retry.cfg` | a write or a flush fails, and the commit is tried again | holds, 2,982,818 states |
+| `ubcopies_lap_retry.cfg` | and a device's slots torn a lap ago | holds, 1,397,331 states |
+| `ubcopies_fails_twice.cfg` | one device fails two writes or flushes | holds, 2,253,489 states |
+| `ubcopies_order_back.cfg` | a lap and a fault, the last class of devices backwards | holds, 177,187 states |
+| `ubcopies_two_lap_retry.cfg` | two devices, a lap, a fault and a retry | holds, 135,159 states |
+| `ubcopies_two_retry.cfg` | the same without the lap: one failed final fails the commit | holds, 209,042 states |
+| `ubcopies_two_rewrite.cfg` | and a write of the same bytes can tear | holds, 376,494 states |
 | `ubcopies_final_whole_buggy.cfg` | a final's four copies under one flush, on three devices | `OneGone` fails |
 | `ubcopies_claim_whole_buggy.cfg` | a claim's | `OneGone` fails |
 | `ubcopies_res_whole_buggy.cfg` | a reservation's | `OneGone` fails |
 | `ubcopies_same_half_buggy.cfg` | a retry chooses its half anew | `OneGone` fails |
-| `ubcopies_cache_buggy.cfg` | an open judges the page cache | `NeverStuck` fails |
+| `ubcopies_cache_buggy.cfg` | an open flushes nothing first: what a killed process left is in flight beside its half | `OneGone` fails |
 | `ubcopies_order_buggy.cfg` | an open goes through the devices in slot order | `NeverStuck` fails |
 | `ubcopies_keep_buggy.cfg` | a retry writes again the half a barrier confirmed | `NeverStuck` fails |
 
