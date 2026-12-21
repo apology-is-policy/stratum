@@ -535,8 +535,11 @@ static stm_hybrid_keys g_kt_wk;
 
 typedef struct { stm_bdev *d; stm_pool *p; stm_alloc *a; stm_sync *s; } kt_pool;
 
+/* What an open refused here leaves is NULL, not the handle of the pool the
+ * caller closed before: an assertion that fails does not end its test. */
 static void kt_pool_open(kt_pool *k, bool fresh)
 {
+    memset(k, 0, sizeof *k);
     k->d = kt_open(TEST_DEVICE_BYTES);
     const stm_bdev_caps *caps = stm_bdev_caps_of(k->d);
     stm_pool_open_opts o;
