@@ -725,18 +725,6 @@ stm_status stm_btree_store_free_tree(uint64_t root_paddr, uint64_t root_gen,
                         cx, free_fn, &f);
 }
 
-stm_status stm_btree_store_free_tree_plain(
-    uint64_t root_paddr, uint64_t free_gen,
-    const uint8_t expected_root_csum[32],
-    const stm_btree_store_vtable *vt, void *vt_ctx)
-{
-    if (!vt || !vt->read || !vt->free || !expected_root_csum)
-        return STM_EINVAL;
-    free_ctx f = { vt, vt_ctx, free_gen };
-    return each_paddr(root_paddr, 0, expected_root_csum, vt, vt_ctx, NULL,
-                        free_fn, &f);
-}
-
 typedef struct {
     stm_btree_store_paddr_cb cb;
     void *cb_ctx;
@@ -762,15 +750,4 @@ stm_status stm_btree_store_walk_paddrs(uint64_t root_paddr, uint64_t root_gen,
     report_ctx r = { cb, cb_ctx };
     return each_paddr(root_paddr, root_gen, expected_root_csum, vt, vt_ctx,
                         cx, report_fn, &r);
-}
-
-stm_status stm_btree_store_walk_paddrs_plain(
-    uint64_t root_paddr, const uint8_t expected_root_csum[32],
-    const stm_btree_store_vtable *vt, void *vt_ctx,
-    stm_btree_store_paddr_cb cb, void *cb_ctx)
-{
-    if (!vt || !vt->read || !cb || !expected_root_csum) return STM_EINVAL;
-    report_ctx r = { cb, cb_ctx };
-    return each_paddr(root_paddr, 0, expected_root_csum, vt, vt_ctx, NULL,
-                        report_fn, &r);
 }

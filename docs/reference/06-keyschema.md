@@ -63,8 +63,14 @@ deferred-free pattern), and returns the new root and the
 `ks_version` its shape asks for: 1 for one leaf, 2 for an internal
 root (votes 203 and 204). `load_at` takes the header's version and
 refuses one that is not the tree's shape. On a failure `commit`
-frees what it reserved and the previous root stands. Idempotent when the schema is clean (R14b
-P2-1): returns the cached root without writing. The idempotency is
+frees what it reserved and the previous root stands. The handle keeps
+the list of its tree's nodes, from the load or the last commit: a
+commit frees by it, and the mount's reconcile marks by it, without
+reading the tree back. So a commit that rewrites the schema also mends
+one that went bad on the device under a mounted pool; one that stays
+unchanged is read at the next mount only. `commit` is idempotent when
+the schema is clean (R14b
+P2-1): it returns the cached root without writing. The idempotency is
 load-bearing — it keeps two consecutive commits producing byte-
 identical `ub_key_schema[512]` bytes, satisfying quorum.tla's
 `ContentQuorumAtGen` invariant across retries.
@@ -282,7 +288,7 @@ key.
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_keyschema_tree` | 8 | The tree past one leaf: the version, the reconcile's marks and the frees follow its shape both ways; an idle commit returns the same root; a version that is not the shape, a damaged node and a misplaced leaf refuse; a commit out of space keeps the old root; the largest schema commits; keys and files after mounts of a pool past one leaf. |
+| `test_keyschema_tree` | 11 | The tree past one leaf: the version, the reconcile's marks and the frees follow its shape both ways; an idle commit returns the same root; a version that is not the shape, a damaged node and a misplaced leaf refuse; a commit out of space keeps the old root; a commit mends a tree gone bad on the device; the largest schema commits; keys and files after mounts of a pool past one leaf. |
 | `test_keyschema_rotate` | 18 | Full rotate / sweep / lookup lifecycle; multiple datasets coexisting; retired-blob not swappable into CURRENT slot (AD binding); sweep refuses until PRUNING; idempotent commit produces byte-identical bytes; tamper detection (wrong csum / wrong key / wrong pool_uuid in AD); `dataset_id == 0` rejected for rotate. |
 | `test_alloc_roots` + `test_sync_multi` | several | End-to-end integration: rotate at commit time; ub_key_schema header roundtrips; remount decodes schema; sync_get_dek pulls correct DEK after rotate. |
 

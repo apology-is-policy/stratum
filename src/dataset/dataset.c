@@ -1301,7 +1301,7 @@ _Static_assert(DS_VAL_V22_PREFIX_LEN + 8u + 8u + DS_VAL_ROOT_CSUM_LEN
 #define DS_POOL_DEFAULTS_KEY    UINT64_C(0)
 #define DS_POOL_DEFAULTS_VAL_LEN  (8u * STM_PROP_COUNT)
 
-/* DS_VAL_MAX = 319 bytes, well under any btnode-leaf cap; if a future
+/* DS_VAL_MAX = 383 bytes, well under any btnode-leaf cap; if a future
  * STM_DATASET_NAME_MAX bump pushes past one leaf, the encode would
  * fail at stm_btree_mt_insert with STM_ERANGE. Keeping the math here
  * as a comment for reviewers. */

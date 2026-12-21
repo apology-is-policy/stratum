@@ -168,6 +168,16 @@ static void kt_reads_back(kt_env *e, uint64_t first, uint64_t step, size_t n)
     stm_keyschema_store_bytes(e->ks, &b1, NULL);
     stm_keyschema_store_bytes(k2, &b2, NULL);
     STM_ASSERT_EQ(b1, b2);
+    /* The loaded handle keeps the nodes the committing one does. */
+    kt_nodes n1, n2;
+    kt_marked(e->ks, &n1);
+    kt_marked(k2, &n2);
+    STM_ASSERT_EQ(n1.n, n2.n);
+    for (size_t i = 0; i < n1.n; i++) {
+        bool found = false;
+        for (size_t j = 0; j < n2.n; j++) found |= n1.p[i] == n2.p[j];
+        STM_ASSERT(found);
+    }
     stm_keyschema_close(k2);
 }
 
@@ -314,6 +324,74 @@ STM_TEST(ks_tree_refuses_a_damaged_or_misplaced_node)
     STM_ASSERT_OK(kt_load(&e, e.version, &n));
     free(keep);
     free(b);
+    kt_end(&e);
+}
+
+/* The entries are all in RAM, so a commit reads nothing of the tree it
+ * replaces: one whose every node went bad on the device is mended by the
+ * next change, and its nodes are freed all the same. */
+STM_TEST(ks_tree_commit_mends_a_tree_gone_bad)
+{
+    kt_env e;
+    kt_nodes v;
+    size_t n = 0;
+    kt_begin(&e, "kt_mend", TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES);
+    for (uint64_t ds = 1; ds <= 300; ds++) STM_ASSERT_OK(kt_add(e.ks, ds));
+    STM_ASSERT_OK(kt_commit(&e));
+    kt_marked(e.ks, &v);
+    STM_ASSERT_EQ(v.n, 4u);
+    uint8_t *b = calloc(1, STM_BTNODE_SIZE);
+    STM_ASSERT(b != NULL);
+    for (size_t i = 0; i < v.n; i++) kt_node_io(&e, v.p[i], b, true);
+    free(b);
+    STM_ASSERT_ERR(kt_load(&e, e.version, &n), STM_ECORRUPT);
+
+    STM_ASSERT_OK(kt_add(e.ks, 301));
+    STM_ASSERT_OK(kt_commit(&e));
+    kt_reads_back(&e, 1, 1, 301);
+    STM_ASSERT_OK(stm_bootstrap_commit(e.boot, ++e.gen));
+    STM_ASSERT_EQ(kt_held(&e, &v), 0u);
+    kt_end(&e);
+}
+
+/* Bootstrap nodes held and not on their way out. */
+static uint64_t kt_live_nodes(kt_env *e)
+{
+    stm_bootstrap_stats st;
+    STM_ASSERT_OK(stm_bootstrap_stats_get(e->boot, &st));
+    return st.allocated_nodes - st.pending_nodes;
+}
+
+/* A commit that cannot free the tree it replaces (here: part of one node
+ * is on its way out already) fails with the old root standing and gives
+ * back the tree it wrote: only the old one's other three nodes go. */
+STM_TEST(ks_tree_commit_that_cannot_free_gives_back_the_new_tree)
+{
+    kt_env e;
+    kt_nodes v;
+    size_t n = 0;
+    kt_begin(&e, "kt_nofree", TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES);
+    for (uint64_t ds = 1; ds <= 300; ds++) STM_ASSERT_OK(kt_add(e.ks, ds));
+    STM_ASSERT_OK(kt_commit(&e));
+    kt_marked(e.ks, &v);
+    STM_ASSERT_EQ(v.n, 4u);
+    STM_ASSERT_OK(stm_bootstrap_free(e.boot, v.p[1], STM_BOOTSTRAP_NODE_BLOCKS,
+                                     e.gen));
+    uint64_t live = kt_live_nodes(&e), root = 0;
+    uint8_t csum[32];
+
+    STM_ASSERT_OK(kt_add(e.ks, 301));
+    uint64_t r = 0;
+    uint32_t ver = 0;
+    STM_ASSERT_ERR(stm_keyschema_commit(e.ks, e.gen + 1u, &r, csum, &ver),
+                   STM_EINVAL);
+    STM_ASSERT_EQ(kt_live_nodes(&e),
+                  live - 3u * (STM_BOOTSTRAP_UNIT_BLOCKS /
+                               STM_BOOTSTRAP_NODE_BLOCKS));
+    STM_ASSERT_OK(stm_keyschema_get_root(e.ks, &root, csum));
+    STM_ASSERT_EQ(root, e.root);
+    STM_ASSERT_OK(kt_load(&e, e.version, &n));
+    STM_ASSERT_EQ(n, 300u);
     kt_end(&e);
 }
 
@@ -545,6 +623,86 @@ STM_TEST(sync_keys_past_a_leaf_survive_mounts_both_ways)
         STM_ASSERT_OK(s);
         STM_ASSERT_MEM_EQ(got, dek[j], 32);
     }
+    kt_pool_close(&k);
+    unlink(g_tmp_path);
+}
+
+/* Zero every copy of the newest uberblock: the device a crash just before
+ * it left. */
+static void kt_drop_newest(void)
+{
+    stm_bdev *d = kt_open(TEST_DEVICE_BYTES);
+    static stm_uberblock ub;
+    static const uint8_t zero[STM_UB_SIZE];
+    uint32_t label = 0, slot = 0;
+    uint64_t lo[STM_LABELS_PER_DEVICE], off = 0;
+    STM_ASSERT_OK(stm_sb_mount_scan(d, &ub, &label, &slot));
+    STM_ASSERT_OK(stm_label_offsets(TEST_DEVICE_BYTES, lo));
+    for (size_t i = 0; i < STM_LABELS_PER_DEVICE; i++) {
+        STM_ASSERT_OK(stm_ub_slot_offset(lo[i], slot, &off));
+        STM_ASSERT_OK(stm_bdev_write(d, off, zero, sizeof zero));
+    }
+    STM_ASSERT_OK(stm_bdev_fsync(d));
+    stm_bdev_close(d);
+}
+
+static void kt_sync_add(stm_sync *s, uint64_t first, uint64_t n)
+{
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t kid = 9;
+        STM_ASSERT_OK(stm_sync_add_dataset_key(s, first + i, &g_kt_wk, NULL,
+                                                 &kid));
+    }
+}
+
+/* A commit writes two uberblocks and an open one: its reservation and the
+ * open's claim name the schema that was, under that schema's version. A
+ * crash can leave either newest, on both sides of the change of version. */
+STM_TEST(sync_each_uberblock_names_its_schemas_own_version)
+{
+    make_tmp("kt_crash");
+    STM_ASSERT_OK(stm_crypto_init());
+    STM_ASSERT_OK(stm_hybrid_keygen(g_kt_wk.pk, g_kt_wk.sk));
+    uint8_t dek[32];
+    kt_pool k;
+    kt_pool_open(&k, true);
+    STM_ASSERT_OK(stm_sync_commit(k.s));
+    kt_sync_add(k.s, 10, 200);
+    STM_ASSERT_OK(stm_sync_commit(k.s));
+    kt_pool_close(&k);
+    STM_ASSERT_EQ(kt_disk_version(), STM_UB_KEY_SCHEMA_VERSION_TREE);
+
+    /* The reservation of the commit that grew it: one leaf. */
+    kt_drop_newest();
+    STM_ASSERT_EQ(kt_disk_version(), STM_UB_KEY_SCHEMA_VERSION);
+    kt_pool_open(&k, false);
+    STM_ASSERT(stm_sync_get_dek(k.s, 10, 0, dek) != STM_OK);
+    kt_sync_add(k.s, 10, 200);
+    STM_ASSERT_OK(stm_sync_commit(k.s));
+    kt_pool_close(&k);
+
+    /* The claim of an open that wrote nothing else: the tree. */
+    STM_ASSERT_EQ(kt_disk_version(), STM_UB_KEY_SCHEMA_VERSION_TREE);
+    kt_pool_open(&k, false);
+    kt_pool_close(&k);
+    STM_ASSERT_EQ(kt_disk_version(), STM_UB_KEY_SCHEMA_VERSION_TREE);
+
+    /* The reservation of the commit that shrank it: the tree. */
+    kt_pool_open(&k, false);
+    for (uint64_t i = 1; i < 200; i++) {
+        size_t gone = 0;
+        STM_ASSERT_OK(stm_sync_purge_dataset_keys(k.s, 10u + i, &gone));
+        STM_ASSERT_EQ(gone, 1u);
+    }
+    STM_ASSERT_OK(stm_sync_commit(k.s));
+    kt_pool_close(&k);
+    STM_ASSERT_EQ(kt_disk_version(), STM_UB_KEY_SCHEMA_VERSION);
+    kt_drop_newest();
+    STM_ASSERT_EQ(kt_disk_version(), STM_UB_KEY_SCHEMA_VERSION_TREE);
+    kt_pool_open(&k, false);
+    for (uint64_t i = 0; i < 200; i++)
+        STM_ASSERT_OK(stm_sync_get_dek(k.s, 10u + i, 0, dek));
+    STM_ASSERT_OK(stm_sync_commit(k.s));
     kt_pool_close(&k);
     unlink(g_tmp_path);
 }

@@ -675,18 +675,16 @@ runtime).
       throwaway-engine triple verify + node/spill paddr enumeration +
       bounded key-range scan (the rollback validate + metadata-node +
       data-extent reclamation primitives).
-- [ ] Multi-level btree when datasets exceed single-leaf cap
-      (~460 entries — single-leaf is MVP). Extension via existing
-      btree_store machinery.
 - [ ] Concurrent dataset/snap mutation guarded against sync_commit
       retries (R31 P1-1 documented, not enforced; caller-side
       quiescence required).
 
 ## Known caveats
 
-- **Single-leaf cap**: roughly 460 dataset entries fit per
-  128-KiB leaf at ~280 byte average value. Pools approaching this
-  scale need the multi-level extension; not a hard blocker.
+- **Size**: the index is a `stm_btree_store` tree of at most two levels,
+  328 entries of the largest size to a leaf and 1722 leaves. A pool
+  runs out of keys first: every dataset has at least one in the key schema,
+  which holds about 160 000 ([06-keyschema.md](06-keyschema.md)).
 - **R31 P1-1 contract**: callers MUST NOT mutate the index while
   `sync_commit` is in flight or between EQUORUM retries. Documented
   in `stm_sync_dataset_index` docstring; enforcement is caller-side

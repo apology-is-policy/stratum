@@ -558,16 +558,6 @@ static int plain_cb(const void *k, size_t kl, const void *v, size_t vl,
     return s->n == s->stop_at;
 }
 
-typedef struct { uint64_t p[8]; size_t n; } plain_paddrs;
-
-static int plain_paddr_cb(uint64_t paddr, void *ctx)
-{
-    plain_paddrs *v = ctx;
-    if (v->n < 8u) v->p[v->n] = paddr;
-    v->n++;
-    return 0;
-}
-
 /* What fits one leaf is stm_btnode_leaf_encode's image and nothing else,
  * as every key schema on disk before this one is; its bp_csum is the
  * image's own trailing 32 bytes. */
@@ -627,21 +617,14 @@ STM_TEST(bstore_plain_two_levels_round_trip)
                                                       plain_cb, &part, NULL));
     STM_ASSERT_EQ(part.n, 5u);
 
-    plain_paddrs v = { .n = 0 };
-    STM_ASSERT_OK(stm_btree_store_walk_paddrs_plain(root, csum, &MEM_VT, &m,
-                                                      plain_paddr_cb, &v));
-    STM_ASSERT_EQ(v.n, 4u);
-    STM_ASSERT_EQ(v.p[3], root);
-    STM_ASSERT_EQ(m.frees, 0u);
-    STM_ASSERT_OK(stm_btree_store_free_tree_plain(root, 78, csum, &MEM_VT, &m));
-    STM_ASSERT_EQ(m.frees, 4u);
-    for (size_t i = 0; i < 4u; i++) STM_ASSERT_EQ(m.freed[i], 1u);
-
-    /* A wrong root csum frees nothing. */
+    /* A wrong root csum hands out nothing. */
     csum[0] ^= 1u;
-    STM_ASSERT_ERR(stm_btree_store_free_tree_plain(root, 78, csum, &MEM_VT,
-                                                     &m), STM_ECORRUPT);
-    STM_ASSERT_EQ(m.frees, 4u);
+    plain_seen none = { .want = &p };
+    STM_ASSERT_ERR(stm_btree_store_deserialize_plain(root, csum, &MEM_VT, &m,
+                                                       plain_cb, &none, NULL),
+                   STM_ECORRUPT);
+    STM_ASSERT_EQ(none.n, 0u);
+    STM_ASSERT_EQ(m.frees, 0u);
     plain_free(&p);
     mem_store_destroy(&m);
 }

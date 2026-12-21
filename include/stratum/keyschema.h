@@ -177,8 +177,9 @@ stm_status stm_keyschema_get_root(const stm_keyschema *ks,
                                     uint8_t out_root_csum[32]);
 
 /* #791 mount reconcile: report every live bootstrap node this keyschema's
- * durable form occupies (the root and each leaf under it) via `fn`; reads
- * and checks the root. See the reconcile API in stratum/bootstrap.h. */
+ * durable form occupies (the root and each leaf under it) via `fn`, as the
+ * load or the last commit found them: nothing is read. See the reconcile
+ * API in stratum/bootstrap.h. */
 STM_MUST_USE
 stm_status stm_keyschema_reconcile_mark(stm_keyschema *ks,
                                           stm_reconcile_mark_fn fn, void *ctx);

@@ -211,13 +211,14 @@ single-threaded `stm_btree` into AEAD-encrypted on-disk nodes.
   that fails frees every node it had reserved.
 - `crypt.c` — nonce + AD builders.
 
-The `_plain` functions (`stm_btree_store_serialize_plain`,
-`_deserialize_plain`, `_free_tree_plain`, `_walk_paddrs_plain`) write
-and read the same tree unsealed, each node's `bp_csum` its own btnode
-self-csum. The key schema alone uses them: it holds the metadata key
-that seals every other tree ([06-keyschema.md](06-keyschema.md)). The
-sealed functions refuse a NULL crypt context, so no tree goes out in
-plaintext by omission.
+The `_plain` pair (`stm_btree_store_serialize_plain`,
+`_deserialize_plain`) writes and reads the same tree unsealed, each
+node's `bp_csum` its own btnode self-csum. The key schema alone uses it:
+it holds the metadata key that seals every other tree
+([06-keyschema.md](06-keyschema.md)). The sealed functions refuse a NULL
+crypt context, so no tree goes out in plaintext by omission. There is no
+`_plain` free or walk: the owner of the tree keeps the list of its nodes,
+which its vtable is handed one by one.
 
 Every committed tree has a `(root_paddr, bp_csum)` pair recorded in
 the uberblock (or, for per-device alloc trees, in the alloc-roots

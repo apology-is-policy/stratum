@@ -326,6 +326,9 @@ stm_status stm_btree_store_walk_paddrs(uint64_t root_paddr, uint64_t root_gen,
  * is that leaf, byte for byte what stm_btnode_leaf_encode gives.
  * `*out_internal` (may be NULL; set on STM_OK) says whether the root is an
  * internal node. No gen is asked for: it is bound to nothing here.
+ * deserialize reads each node once and serialize reserves each once, so
+ * the caller's vtable sees the whole tree: its owner keeps that list to
+ * free the tree by, and needs no walk.
  */
 STM_MUST_USE
 stm_status stm_btree_store_serialize_plain(
@@ -338,18 +341,6 @@ stm_status stm_btree_store_deserialize_plain(
     uint64_t root_paddr, const uint8_t expected_root_csum[32],
     const stm_btree_store_vtable *vt, void *vt_ctx,
     stm_btnode_entry_cb cb, void *cb_ctx, bool *out_internal);
-
-STM_MUST_USE
-stm_status stm_btree_store_free_tree_plain(
-    uint64_t root_paddr, uint64_t free_gen,
-    const uint8_t expected_root_csum[32],
-    const stm_btree_store_vtable *vt, void *vt_ctx);
-
-STM_MUST_USE
-stm_status stm_btree_store_walk_paddrs_plain(
-    uint64_t root_paddr, const uint8_t expected_root_csum[32],
-    const stm_btree_store_vtable *vt, void *vt_ctx,
-    stm_btree_store_paddr_cb cb, void *cb_ctx);
 
 /* The leaves an internal root holds at most when every key is `key_len`
  * bytes: a pivot between each two. */
