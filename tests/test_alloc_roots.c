@@ -256,9 +256,7 @@ STM_TEST(alloc_roots_commit_load_roundtrip) {
     uint8_t cs0[32], cs1[32];
     csum_pattern(cs0, 0x10);
     csum_pattern(cs1, 0x20);
-    /* Use real-looking tree-root paddrs (non-bootstrap-owned, so
-     * free_tree at second commit wouldn't try to Merkle-decrypt
-     * them; for this test we only exercise one commit cycle). */
+    /* Tree roots the pool does not own: this index only records them. */
     STM_ASSERT_OK(stm_alloc_roots_set(r, 0, 0xf000, cs0, 1u));
     STM_ASSERT_OK(stm_alloc_roots_set(r, 1, 0xf100, cs1, 1u));
 

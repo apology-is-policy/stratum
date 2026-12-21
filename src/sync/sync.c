@@ -2556,8 +2556,8 @@ static void sync_recon_mark(void *ctx, uint64_t paddr, uint32_t nblocks) {
     if (m != STM_OK && r->mark_err == STM_OK) r->mark_err = m;
 }
 /* An attached device's tree stamps its device id into each node's paddr
- * (alloc.c store_reserve); its bootstrap knows the device-0 form only
- * (store_free hands it the same), and reconcile_mark ignores any other:
+ * (tree_home.c home_reserve); its bootstrap knows the device-0 form only
+ * (home_free hands it the same), and reconcile_mark ignores any other:
  * marked unconverted, every node of the tree would be swept. */
 struct sync_recon_attached { struct sync_recon_route route; uint16_t device; };
 static void sync_recon_mark_attached(void *ctx, uint64_t paddr, uint32_t nblocks) {

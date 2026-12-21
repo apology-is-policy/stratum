@@ -2134,11 +2134,12 @@ stm_status stm_alloc_verify(const stm_alloc *a)
         return STM_EINVAL;
     }
 
-    stm_tree_home_begin(&ma->home, a->boot, a->bdev, a->device_id);
+    stm_tree_home home = { 0 };
+    stm_tree_home_begin(&home, a->boot, a->bdev, a->device_id);
     stm_status s = stm_btree_store_verify(a->current_tree_root,
                                             a->current_tree_gen,
                                             a->current_tree_csum,
-                                            &STM_TREE_HOME_VT, &ma->home, &cx);
+                                            &STM_TREE_HOME_VT, &home, &cx);
     pthread_mutex_unlock(&ma->lock);
     return s;
 }
