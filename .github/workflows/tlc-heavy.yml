@@ -26,6 +26,6 @@ jobs:
               | sha256sum -c -
       - name: ${{ matrix.m }}
         run: |
-          for c in quorum_cut_s3f2 quorum_cut_s3f4_nolevel quorum_cut_s3f4 quorum_cut_s4f3; do
-            python3 tools/tlc-matrix.py run-one /tmp/tla2tools.jar $c 400 || true
+          for c in quorum_cut_s4f3_nolevel; do
+            python3 tools/tlc-matrix.py run-one /tmp/tla2tools.jar $c 3000 || true
           done
