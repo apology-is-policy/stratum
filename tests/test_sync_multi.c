@@ -2827,14 +2827,10 @@ STM_TEST(sync_multi_replace_resumed_at_its_drain_releases_its_claim) {
         STM_ASSERT_EQ((int)stm_pool_replace_claim(pool), 3);
         stm_bdev_inject_fail_after(bd4, 0);
 
-        /* That place is a flush: resumed, the replace is refused with its claim
-         * kept, while nothing answers for what the flush lost (nothing: it was
-         * never made). */
+        /* That place is a barrier with the half of a reservation alone in
+         * flight on the new device: no loss, for the retry writes it again. */
+        STM_ASSERT_EQ(stm_bdev_flush_losses(bd4), 0u);
         slot = UINT16_MAX;
-        STM_ASSERT_ERR(stm_sync_replace_device_online(
-            s, /*old=*/1, &new_dev, a4, /*floor=*/2, &slot), STM_EIO);
-        STM_ASSERT_EQ((int)stm_pool_replace_claim(pool), 3);
-        stm_bdev_flush_loss_known(bd4);
         STM_ASSERT_OK(stm_sync_replace_device_online(
             s, /*old=*/1, &new_dev, a4, /*floor=*/2, &slot));
         STM_ASSERT_EQ(slot, 3u);
