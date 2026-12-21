@@ -7,6 +7,7 @@
 // RULE 0 none; 1 a final beside a content that is none is out; 2 the same, asked only when two could have been acknowledged,
 // and of those one tree is one content; 3 as 1, but a final a quorum holds stands; 4 every open writes under a number above
 // all it reads, of the contents of a gen only the highest number counts, and equal ones (neither acknowledged) go to the lowest tree.
+// 5 those that are no final and name one tree count together always, and of two that could have been acknowledged the final is out.
 //   clang++ -O2 -std=c++17 -DN=5 rules.cc -o rules5; RULE=2 DO=1 A=2 GONE=2 COMMITS=1 ./rules5
 #include <cstdio>
 #include <cstdlib>
@@ -38,8 +39,9 @@ static int at(const St&s,int ab,int g,C&c){ int unk=__builtin_popcount(ab); C h[
     for(int i=0;i<n;i++) for(int j=i+1;j<n;j++) if(cnt[i]>0&&cnt[j]>0&&h[i].k!=KF&&h[j].k!=KF&&h[i].t==h[j].t){cnt[i]+=cnt[j];cnt[j]=-99;} }
   if(RULE==4){ int m=0; for(int i=0;i<n;i++) if(h[i].e>m) m=h[i].e; int b=-1; for(int i=0;i<n;i++) if(h[i].e==m&&(b<0||h[i].t<h[b].t||(h[i].t==h[b].t&&h[i].k<h[b].k))) b=i;
     if(b<0) return 0; int k=0; for(int i=0;i<n;i++) if(h[i].t==h[b].t) k+=cnt[i]; if(k+unk<Q) return 0; c=h[b]; return 1; }
+  if(RULE==5){ int most[N]; for(int i=0;i<n;i++) most[i]=cnt[i]; for(int i=0;i<n;i++) for(int j=i+1;j<n;j++) if(cnt[i]>0&&cnt[j]>0&&h[i].k!=KF&&h[j].k!=KF&&h[i].t==h[j].t){ cnt[i]+=cnt[j]; cnt[j]=-99; if(most[j]>most[i]){ most[i]=most[j]; h[i]=h[j]; } } }
   int np=0; for(int i=0;i<n;i++) if(cnt[i]>0&&cnt[i]+unk>=Q){ if(!np) c=h[i]; np++; }
-  if(np>1&&RULE==2){ int b=-1; for(int i=0;i<n;i++) if(cnt[i]+unk>=Q&&h[i].k!=KF){ if(b<0) b=i; else if(h[i].t!=h[b].t) return 2; } if(b<0) return 2; c=h[b]; return 1; }
+  if(np>1&&(RULE==2||RULE==5)){ int b=-1; for(int i=0;i<n;i++) if(cnt[i]+unk>=Q&&h[i].k!=KF){ if(b<0) b=i; else if(h[i].t!=h[b].t) return 2; } if(b<0) return 2; c=h[b]; return 1; }
   return np>1?2:np; }
 static P pick(const St&s,int ab){ int unk=__builtin_popcount(ab),nw[N],mx=-1; for(int d=0;d<N;d++){ nw[d]=ab>>d&1?-2:newest(s,d); if(nw[d]>mx)mx=nw[d]; }
   auto reach=[&](int q){ for(int g=mx;g>=0;g--){int k=0;for(int d=0;d<N;d++)k+=nw[d]>=g; if(k>=q)return g;} return -1; };

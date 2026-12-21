@@ -6,6 +6,7 @@
 // DEAD=2: with two devices of OUT gone, not one.
 // NOLEV: an open claims at once, with no level first (run with UNDER=3).
 // RULE 2: the same, asked only where two contents or more could have been acknowledged; 3: as 1, but a final a quorum holds stands.
+// RULE 5: those of one tree that are no final count together always; a final gives way in a tie alone.
 // START 1: from a commit's final on device 2 and the next open's claim of its gen on device 1, both cut; NOC: no commit after.
 // DO: an open may declare the devices absent from it dead: it writes also where the gen it takes leans on them.
 // RULE 1: a final beside a claim, a level or a reservation of its gen was never acknowledged, and those of one tree count together (ex).
@@ -80,9 +81,9 @@ static void trim(St&s,int b){ if(b<=0) return; for(int d=0;d<N;d++)for(int w=0;w
 
 static int newest(const St&s,int d){ for(int w=W-1;w>=0;w--)for(int i=0;i<4;i++) if(s.x[d][w][i].c>1) return w; return -1; }
 static int genread(const St&s,int d,int g,int&v){ int wo=0;bool uns=false,f=false; for(int i=0;i<4;i++){int x=s.x[d][g][i].c; if(x>1){if(!f)v=x;f=true;} else if(x==BL)wo++; else uns=true;} return f?1:(uns&&wo<2)?-1:0; }
-static void ruled(const St&s,int*cnt){ if(RULE!=1&&RULE!=3) return; bool nf=false; for(int v=2;v<MC;v++) nf|=cnt[v]&&s.kind[v]!=KF; if(!nf) return;
-  for(int v=2;v<MC;v++) if(s.kind[v]==KF&&!(RULE==3&&cnt[v]>=Q)) cnt[v]=0; for(int v=2;v<MC;v++) if(cnt[v]) for(int w=v+1;w<MC;w++) if(cnt[w]&&s.tr[w]==s.tr[v]){cnt[v]+=cnt[w];cnt[w]=0;} }
-static int tie(const St&s,const int*cnt,int add,int&c){ if(RULE!=2) return 2; int t=-1,f=0; for(int v=2;v<MC;v++) if(cnt[v]&&cnt[v]+add>=Q&&s.kind[v]!=KF){ if(t<0){t=s.tr[v];f=v;} else if(s.tr[v]!=t) return 2; } if(t<0) return 2; c=f; return 1; }
+static void ruled(const St&s,int*cnt){ if(RULE!=1&&RULE!=3&&RULE!=5) return; bool nf=false; for(int v=2;v<MC;v++) nf|=cnt[v]&&s.kind[v]!=KF; if(!nf) return;
+  if(RULE!=5) for(int v=2;v<MC;v++) if(s.kind[v]==KF&&!(RULE==3&&cnt[v]>=Q)) cnt[v]=0; for(int v=2;v<MC;v++) if(cnt[v]&&s.kind[v]!=KF) for(int w=v+1;w<MC;w++) if(cnt[w]&&s.kind[w]!=KF&&s.tr[w]==s.tr[v]){cnt[v]+=cnt[w];cnt[w]=0;} }
+static int tie(const St&s,const int*cnt,int add,int&c){ if(RULE!=2&&RULE!=5) return 2; int t=-1,f=0; for(int v=2;v<MC;v++) if(cnt[v]&&cnt[v]+add>=Q&&s.kind[v]!=KF){ if(t<0){t=s.tr[v];f=v;} else if(s.tr[v]!=t) return 2; } if(t<0) return 2; c=f; return 1; }
 struct Pick{bool ok;int auth,tg,c;const char*why;};
 static Pick pick(const St&s,uint32_t hid,int ab=0){ int nw[N],mx=-1,unk=__builtin_popcount(ab); for(int d=0;d<N;d++){nw[d]=ab>>d&1?-1:newest(s,d); if(nw[d]>mx)mx=nw[d];}
   auto reach=[&](int q){ for(int g=mx;g>=0;g--){int k=0;for(int d=0;d<N;d++)k+=nw[d]>=g; if(k>=q)return g;} return -1; };
