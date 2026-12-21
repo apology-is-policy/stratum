@@ -143,6 +143,10 @@ typedef enum {
 void stm_dirent_force_hash_for_test(stm_dirent_index *idx, bool on,
                                     uint64_t value);
 
+/* While `on`, a create may take a probe past STM_DIRENT_PROBE_LAST, as
+ * builds before that rule did. */
+void stm_dirent_take_past_last_for_test(stm_dirent_index *idx, bool on);
+
 /* The record at the exact (dataset_id, dir_ino, probe) key, by kind. */
 STM_MUST_USE
 stm_status stm_dirent_slot_for_test(stm_dirent_index *idx,

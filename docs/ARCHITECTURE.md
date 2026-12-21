@@ -3908,7 +3908,7 @@ struct stm_dirent_key {
 };
 ```
 
-The `hash_probe` field is `fnv1a(name)` for the first attempt. On hash collision (two different names with same fnv1a), the new entry uses `hash + 1`, `hash + 2`, etc. — open-addressing probe sequence. The stored dirent includes the actual name so readers can verify.
+The `hash_probe` field is `fnv1a(name)` for the first attempt. On hash collision (two different names with same fnv1a), the new entry uses `hash + 1`, `hash + 2`, etc. — open-addressing probe sequence. No name new to its directory is placed past `UINT64_MAX - 3`, the last probe a listing's cursor can resume after; a chain that reaches it is full. (A name an older build placed there keeps its slot, also when a rename replaces it.) The stored dirent includes the actual name so readers can verify.
 
 #### 11.4.2 Lookup protocol
 

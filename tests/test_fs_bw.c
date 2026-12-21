@@ -275,6 +275,103 @@ STM_TEST(fs_snapshot_lookup_walks_a_probe_chain) {
     bw_done(fs);
 }
 
+/* A name an older build put past the last probe is a target like any other: a
+ * rename over it lands in the slot it had, and a rename or an unlink that
+ * fails after it took the name puts it back. Refused that slot, a rename had
+ * already freed the target and could undo nothing: the pool wedged, again
+ * after every remount. */
+STM_TEST(fs_a_name_past_the_last_probe_is_replaced_and_put_back) {
+    enum { OVER_ONE_LINK, OVER_TWO, INSTALL_FAILS, FREE_FAILS, UNLINK_FAILS,
+           LEGS };
+    uint64_t ds = 0, root = 0;
+    stm_fs *fs = bw_mount_fresh("bw_pastlast", 0, &ds, &root);
+    stm_dirent_index *didx = stm_sync_dirent_index(stm_fs_sync(fs));
+    const uint8_t *x = (const uint8_t *)"x", *y = (const uint8_t *)"y";
+    for (int leg = 0; leg < LEGS; leg++) {
+        char from[8], to[8], other[8];
+        snprintf(from, sizeof from, "f%d", leg);
+        snprintf(to, sizeof to, "t%d", leg);
+        snprintf(other, sizeof other, "o%d", leg);
+        uint64_t d1 = 0, d2 = 0, ix = 0, iy = 0, got = 0;
+        STM_ASSERT_OK(stm_fs_mkdir(fs, ds, root, (const uint8_t *)from,
+                                   (uint8_t)strlen(from), 0755u, 0, 0, &d1));
+        STM_ASSERT_OK(stm_fs_mkdir(fs, ds, root, (const uint8_t *)to,
+                                   (uint8_t)strlen(to), 0755u, 0, 0, &d2));
+        stm_dirent_force_hash_for_test(didx, true, UINT64_MAX - 1u);
+        stm_dirent_take_past_last_for_test(didx, true);
+        STM_ASSERT_OK(bw_create(fs, ds, d1, "y", &iy));
+        STM_ASSERT_OK(bw_create(fs, ds, d2, "x", &ix));
+        stm_dirent_take_past_last_for_test(didx, false);
+        const bool linked = leg == OVER_TWO || leg == INSTALL_FAILS;
+        if (linked) {
+            stm_dirent_force_hash_for_test(didx, false, 0);
+            STM_ASSERT_OK(stm_fs_link_by_ino(fs, ds, ix, root,
+                                             (const uint8_t *)other,
+                                             (uint8_t)strlen(other)));
+            stm_dirent_force_hash_for_test(didx, true, UINT64_MAX - 1u);
+        }
+        if (leg == INSTALL_FAILS)
+            stm_fs_fail_next_rename_install_for_test(fs, STM_EIO);
+        if (leg == FREE_FAILS || leg == UNLINK_FAILS)
+            stm_fs_fail_next_inode_free_for_test(fs, STM_EIO);
+        stm_status rc = leg == UNLINK_FAILS
+            ? bw_unlink(fs, ds, d2, "x")
+            : stm_fs_rename(fs, ds, d1, y, 1, d2, x, 1, 0);
+        const bool kept = leg >= INSTALL_FAILS;
+        STM_ASSERT_EQ((int)rc, kept ? (int)STM_EIO : (int)STM_OK);
+        STM_ASSERT_OK(stm_fs_lookup(fs, ds, d2, x, 1, &got));
+        STM_ASSERT_EQ(got, kept ? ix : iy);
+        STM_ASSERT_EQ(stm_fs_lookup(fs, ds, d1, y, 1, &got) == STM_OK, kept);
+        stm_dirent_slot k = STM_DIRENT_SLOT_EMPTY;
+        STM_ASSERT_OK(stm_dirent_slot_for_test(didx, ds, d2, UINT64_MAX - 1u,
+                                               &k));
+        STM_ASSERT_EQ((int)k, (int)STM_DIRENT_SLOT_LIVE);
+        stm_dirent_force_hash_for_test(didx, false, 0);
+        if (linked) {
+            struct stm_inode_value v = { 0 };
+            STM_ASSERT_OK(stm_fs_stat(fs, ds, ix, &v));
+            STM_ASSERT_EQ(stm_load_le32(v.si_nlink), kept ? 2u : 1u);
+        }
+        /* Not wedged, and it commits. */
+        STM_ASSERT_OK(bw_create(fs, ds, d1, "after", NULL));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+    }
+    bw_done(fs);
+}
+
+/* (dk): every name a directory takes is listed, one a call, up to the last
+ * probe; the next one on that chain is refused and leaves nothing. */
+STM_TEST(fs_every_name_taken_near_the_last_probe_is_listed) {
+    uint64_t ds = 0, root = 0;
+    stm_fs *fs = bw_mount_fresh("bw_lastprobe", 0, &ds, &root);
+    stm_dirent_index *didx = stm_sync_dirent_index(stm_fs_sync(fs));
+    stm_dirent_force_hash_for_test(didx, true, 7u);
+    STM_ASSERT_OK(bw_create(fs, ds, root, "low", NULL));
+    stm_dirent_force_hash_for_test(didx, true, STM_DIRENT_PROBE_LAST - 1u);
+    STM_ASSERT_OK(bw_create(fs, ds, root, "a", NULL));
+    STM_ASSERT_OK(bw_create(fs, ds, root, "b", NULL));
+    STM_ASSERT_ERR(bw_create(fs, ds, root, "c", NULL), STM_ENOSPC);
+    STM_ASSERT_ERR(stm_fs_rename(fs, ds, root, (const uint8_t *)"a", 1, root,
+                                 (const uint8_t *)"c", 1, 0), STM_ENOSPC);
+    char names[64] = { 0 };
+    uint64_t cursor = 0;
+    for (unsigned calls = 0; calls < 16u; calls++) {
+        stm_fs_dirent_entry e;
+        size_t got = 0;
+        STM_ASSERT_OK(stm_fs_readdir(fs, ds, root, root,
+                                     STM_FS_READDIR_FLAG_NO_DOTS, &cursor, &e,
+                                     1, &got));
+        if (got == 0) break;
+        const size_t have = strlen(names);
+        snprintf(names + have, sizeof names - have, "%.*s ", (int)e.name_len,
+                 (const char *)e.name);
+        STM_ASSERT_EQ(e.next_cursor, cursor);
+    }
+    STM_ASSERT_TRUE(strcmp(names, "low a b ") == 0);
+    stm_dirent_force_hash_for_test(didx, false, 0);
+    bw_done(fs);
+}
+
 /* removexattr of unique names leaves only the attributes still set. */
 STM_TEST(fs_removexattr_churn_leaves_no_records) {
     uint64_t ds = 0, root = 0;
