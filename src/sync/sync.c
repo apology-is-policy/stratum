@@ -2869,7 +2869,8 @@ static bool sync_ub_same_trees(const stm_uberblock *a, const stm_uberblock *b)
 /* OPEN-BUGS (ex), quorum.tla Alike: whether two uberblocks of one gen are one
  * content for a pick's count: the same shared bytes, or neither is a final and
  * they name one tree. An open takes any one of those and writes it over the
- * others (LevelLeans). Counted apart, a claim a quorum had acknowledged and a
+ * others (LevelLeans). Where devices fail by turns, more than the pool tolerates
+ * in all, one can be cut over another: counted apart, a claim a quorum had acknowledged and a
  * reservation written over part of it had a quorum neither, and the next open
  * went below the acknowledged gen (quorum_ex5_apart_buggy.cfg). */
 static bool sync_ub_counts_as(const stm_uberblock *a, const stm_uberblock *b)

@@ -10852,7 +10852,7 @@ static void cut_add_dead_open(const char *tag, stm_bdev *b[5], bool claimed)
     for (size_t i = 0; i < 5; i++) STM_ASSERT_EQ(holds_gen(b[i], 4), i == 4);
 }
 
-/* OPEN-BUGS (ej), roster_4p1_cc: with every device handed in and readable
+/* OPEN-BUGS (ej), roster_4p1.cfg: with every device handed in and readable
  * the scan answers. After cut_add_dead_open devices 2 and 3 are back. Claimed at
  * once, the claim on device 4 alone was two gens past the old roster's pick (2),
  * and the new roster's stepped down onto the reservation, which carries the old

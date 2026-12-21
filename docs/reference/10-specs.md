@@ -450,7 +450,13 @@ level there is one write, which leaves the claim its quorum or gives the other o
 `MountKeepsPublished`: the claim was acknowledged over a final no quorum held.
 `DeadOpens`: an open may declare the devices it cannot read dead, writes at a gen
 that leans on them, and they may come back (`stm_sync_open_dead`). `quorum_ex5_dead`
-starts where `quorum_cut.tla` does and holds; `quorum_ex5_dead_struck_buggy`, which
+and `_dead_claim`, `_dead_final`, `_dead_both` and `_dead_none` start where
+`quorum_cut.tla` does, one pair of devices failing in each, of each kind there is,
+and hold `GoneFailing` and `WithinFailing`. An open's level and claim end there only
+when every device it reaches took them (`AllTook`), as in the code: ended at a
+quorum, a pair that fails can leave two trees at one gen
+(`quorum_ex5_dead_early_buggy`). The other cfgs let a phase end at a quorum. No order
+of writes is asked. `quorum_ex5_dead_struck_buggy`, which
 puts every final beside a claim out and not only one in a tie, fails
 `MountNotStuckGone` (review ex r1 P1-1): the dead open had put the final on a quorum,
 the next open went on from the older tree, and their claims are two trees at one gen.
@@ -762,9 +768,21 @@ claims.
 `SettleTies` (OPEN-BUGS (ex)) is `quorum.tla`'s rule, in the pick, the scan and its
 poison: a final is the first content of its tree, and two contents that are none are
 one where the roster is one too (`Alike`, `SameTree`), which is what
-`MountKeepsPublished` asks of a mount at the published gen.
+`MountKeepsPublished` asks of a mount at the published gen. Over two rosters a final
+short of its quorum among the devices read, where one of them holds a content of its
+gen that is none and carries another roster, does not count, in the pick
+(`CutFinal`) and in the poison (`CutPast`).
 `ScanNotStuckGone`: with as many devices gone as every roster written can do
-without, the scan answers.
+without, the scan answers. `AnswerOpens`: the plain open of the roster it answers
+then takes the same. `ScanNotStuckOwn`: the scan answers too where the roster
+acknowledged last alone can do without them, unless what is read of another could
+have been acknowledged there. `roster_ex_add`, `roster_ex_rm`, `roster_ex` (a commit)
+and `roster_cut_ex` hold them with a device failing, and without the rule
+(`_off_buggy`) fail the first. `roster_cutrm.tla` starts from a crashed remove, the
+old roster's claim cut on a device too, where six devices are within reach:
+`roster_cutrm` (six), `_five` and `_far` (the claim on the device that leaves) hold;
+`_off_buggy` and `_far_buggy` fail `ScanNotStuckGone`, `_plain_buggy` `AnswerOpens`
+and `_five_poison_buggy` `ScanNotStuckOwn` (review ex r2 P2-1).
 `MaxHid` slots do not read at once (never a device's newest, as in
 `quorum.tla`), the pick counting them as `quorum.tla` does (`Unseen`,
 `Unsure`, votes 208 and 213, the second not on a roster of two);
@@ -788,15 +806,12 @@ with two opens, for every push. `roster_cut_nolevel_buggy` fails `ScanNotStuck` 
 `roster_cut_nolevel_freed_buggy` `MountIntact`, both without
 `LevelLeans`; `roster_cut_torn_buggy` fails
 `ScanNotStuck` with no fault.
-`ScanReadsAll` (review round 1 F5): TRUE, the design, the scan's pick
-of a roster X counts every placed handle toward a content's own roster;
-FALSE, the code's count, a device of the content's roster outside X is an
-unknown vote (`H \cap X` in `MayAck`), which over-counts possibility. The
-`roster_*_cc.cfg` configurations run the code's count over the design
-cfgs' bounds; any violation would be a commit the code's scan loses.
-`roster_1p1_cc` (1436 states), `roster_2p1_cc` (19304), `roster_rm4_cc`
-(965579, depth 26) and `roster_rm_cc` (2044816) pass; the rest are in
-the results table when run.
+`ScanReadsAll` (review round 1 F5): TRUE, the code since OPEN-BUGS (ex), the
+scan's pick of a roster X counts every placed handle toward a content's own
+roster; FALSE, the count before, a device of the content's roster outside X is an
+unknown vote (`H \cap X` in `MayAck`), which over-counts possibility: no commit
+lost by it (the `roster_*_cc.cfg` runs, gone with that count), and the refusals
+above.
 `JointAck` is refuted by no run with one device per change and is kept
 (vote 164): `roster_rm_noj`, `roster_rm4_noj` and `roster_rmadd_noj`
 hold, and `roster_4p1_noj` to its bound. One device added to three cannot
