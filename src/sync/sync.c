@@ -2788,7 +2788,12 @@ static bool sync_unseen_may_ack(uint64_t hidden, uint64_t unk, size_t quorum)
  * every device and takes a gen no more than one below any's newest, so its
  * claim lands on or above each one's newest and leaves no older claim
  * above a tree it frees. Asked there, one damaged slot refused every open
- * for good (quorum.tla MountNotStuckHidden, quorum_two.cfg). */
+ * for good (quorum.tla MountNotStuckHidden, quorum_two.cfg). That holds
+ * within one roster. A device of the two can hold what a roster of three
+ * had acknowledged since, the two's final a cut remove left beside it, and
+ * this pick then takes that final, its tree freed: the plain open refuses it
+ * by the scan over its handles, and where no roster of three answers by that
+ * roster's refusal (sync_poisons; roster_two.tla). */
 static bool sync_unsure(const stm_uberblock held[], const size_t gid[],
                         const sync_group groups[], size_t ngroups, size_t n,
                         uint64_t hidden, uint64_t unk, size_t live,
@@ -3441,8 +3446,9 @@ done:
  * quorum), and a handle's newest uberblock carries it at that gen less one
  * or above (sync_poisons). Ignoring every refusal lost an acknowledged
  * commit before the own-roster rule (roster_nopoison_buggy.cfg sets
- * OwnRoster FALSE); with it no TLC bound has needed the poison, which
- * stays as defense in depth. Refusing on any, the scan refused every open
+ * OwnRoster FALSE); with that rule it mounts a freed tree on a pool of two
+ * whose slots of the newest gens do not read (roster_two_nopoison_buggy.cfg,
+ * sync_unsure). Refusing on any, the scan refused every open
  * of a pool that removed a device while another was absent (OPEN-BUGS
  * (as); test: scan_roster_reads_a_remove_without_a_device);
  * the handle condition answers a pool of five devices or more whose

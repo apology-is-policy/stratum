@@ -368,7 +368,7 @@ content held there (`StepDown=FALSE`), and `quorum_free_buggy.cfg` fails
 later open that cannot read that device takes a lower gen, and its
 claim, acknowledged, frees the tree the stale claim names; the stale
 claim is then a content held where nothing was acknowledged. (It sets
-`LevelLeans=FALSE` too, below.) Taking the
+`LevelLeans=FALSE` too; `quorum_stale_free_buggy` does not, below.) Taking the
 largest group there (the code before (ej)) fails too once a reservation
 has its own bytes (a guided trace, OPEN-BUGS (ej)). Ignoring a content
 it cannot see (`UnseenCompetes=FALSE`), `quorum_unseen_buggy.cfg` fails
@@ -386,25 +386,41 @@ though a later claim, acknowledged, wrote over them and freed its tree.
 Two devices tolerate no slot unread, and the rule does not apply there: a
 mount reads both and claims on or above each one's newest, so no older
 claim outlives a later one, while one damaged slot refused every mount.
-`quorum_two.cfg` holds without it, and `MountNotStuckHidden` (every
-device online and one slot unread, the mount can pick) with it left out;
-asked there, that invariant fails.
+`quorum_two.cfg` holds without it, and so does `quorum_two_nolevel.cfg`,
+where no level could hide a harm; `MountNotStuckHidden` (every device
+online and one slot unread, the mount can pick) fails with it asked there.
+Over two rosters a device of the two can hold what a larger one freed:
+`roster_two.tla`, below.
 
-A content the mount takes though fewer slots it reads hold it than a
-quorum it first writes at the gen it took, until a quorum holds it, then
-claims (`LevelLeans`, `WriteLevel`, `CheckLevelQuorum`, OPEN-BUGS (ej); a
-tree taken from below under that gen's stamp, `LevTwin`). Without it a
-claim cut on one device outlives the slot its content was mounted on, and
-a later open's claim, a gen below, frees its tree. Over one roster that
-takes five devices: `quorum_cut.tla` starts from two writes cut short, a
-commit's final and the next open's claim; `quorum_cut.cfg` holds and
+A mount of more than one device first writes the content it takes at the
+gen it takes, until a quorum holds it, then claims (`LevelLeans`,
+`WriteLevel`, `CheckLevelQuorum`, OPEN-BUGS (ej); a tree taken from below
+under that gen's stamp, `LevTwin`). Without it a claim cut on one device
+outlives the slot its content was mounted on, and a later mount's claim, a
+gen below, frees its tree. Over one roster that takes five devices:
+`quorum_cut.tla` starts from two writes cut short, a commit's final and the
+next mount's claim; `quorum_cut.cfg` holds and
 `quorum_cut_nolevel_buggy.cfg` fails `MountIntact`. `quorum_five.cfg`
 (vote 209: five devices, two lost before anything was written) does not
 reach it. A mount that levels leaves no such claim, so `StepDown` and
-`RefuseUnsure` have nothing to catch on a pool written under it: they
-guard pools written before, and `quorum_free_buggy`,
-`quorum_unsure_buggy` and `quorum_resloose_buggy` set `LevelLeans=FALSE`
-(the last `RefuseUnsure=FALSE` too, whose rule refuses its mount).
+`RefuseUnsure` have nothing to catch on a pool written under it: they guard
+pools written before. `quorum_stale.tla` starts from one, a claim of a freed
+tree on one device of four, with the level on: `quorum_stale.cfg` holds, and
+`quorum_stale_free_buggy` and `quorum_stale_unsure_buggy`, one constant away
+each, fail `MountIntact`. That such a pool is written at all is
+`quorum_free_buggy` and `quorum_unsure_buggy`, from an empty pool with
+`LevelLeans=FALSE`.
+`PowerLoss` puts every write in a cache until its device is flushed
+(`disk`, `WriteBack`): a crash keeps what is readable, `PowerCut` only the
+media, and a write counts once flushed. `quorum_power.cfg` (three devices)
+holds; `quorum_power_buggy.cfg`, whose mount levels only a content short of a
+quorum on the slots it reads (`LevelAll=FALSE`, the code before review round
+4), fails `MountNotStuck` with no fault: it claims above a reservation a
+quorum holds in caches alone, and the power fails with that claim durable on
+one device.
+`ReservationHeld` is what `StrictReservation` is for: a final is written over
+a reservation a quorum holds. `quorum_resloose_buggy.cfg` fails it, counting
+a device that kept a failed commit's final at the reservation's gen.
 `RingRead=FALSE` is the newest-only open (`NewestPick`, with
 `MinorityMustAgree`). `quorum_pick.cfg` (four devices, quorum 3, two
 commits) holds every invariant; `quorum_pick_buggy.cfg`, the newest-only
@@ -620,14 +636,19 @@ its gen could have been acknowledged, so each failure needs that free
 choice; each cfg sets `StepDown=FALSE`, the pick it refutes, and records
 its clean run. `TiePossible` is moot under `StepDown` by construction:
 each answer could have been acknowledged at its own gen.
-`LevelLeans` (OPEN-BUGS (ej)): an open whose content fewer slots read
-hold than its quorum, a vote it cannot read making it possible, writes
-that content at the gen it took until a quorum holds it, then claims.
+`LevelLeans` (OPEN-BUGS (ej)): a writable open of a roster of more than one
+device writes its content at the gen it took until a quorum holds it, then
+claims.
 `MaxHid` slots do not read at once (never a device's newest, as in
 `quorum.tla`), the pick counting them as `quorum.tla` does (`Unseen`,
 `Unsure`, votes 208 and 213, the second not on a roster of two);
 `roster_2p1_hid` and `roster_rm2_hid` hide one where a roster of two
-grows to three or is left by one; `MaxTorn` crashes tear one copy of a slot
+grows to three or is left by one, with `LevelLeans=FALSE`, so that what they
+show is the rule left out and not the level; `roster_two.tla` starts where
+leaving it out would mount a freed tree, a cut remove's final beside a claim
+the three acknowledged since, and `roster_two.cfg` holds by the scan
+(`roster_two_plain_buggy`) and its poison (`roster_two_nopoison_buggy`), each
+mutant failing `MountIntact`; `MaxTorn` crashes tear one copy of a slot
 that then reads as one that may hold the gen, the read before OPEN-BUGS
 (en). `roster_cut.tla` starts from a crashed add, four devices and a
 fifth with the final on two (`CutClaim`: the old roster's claim cut on
@@ -638,8 +659,7 @@ reading and reads again) and `roster_cut_faults` and
 `roster_cut_claim_faults` (a device lost, and back) hold;
 `roster_cut_nolevel_buggy` fails `ScanNotStuck` and
 `roster_cut_nolevel_freed_buggy` `MountIntact`, both without
-`LevelLeans`; `roster_cut_freed_buggy` fails `MountIntact` without
-`StepDown` or `LevelLeans` (OPEN-BUGS (em)); `roster_cut_torn_buggy` fails
+`LevelLeans`; `roster_cut_torn_buggy` fails
 `ScanNotStuck` with no fault.
 `ScanReadsAll` (review round 1 F5): TRUE, the design, the scan's pick
 of a roster X counts every placed handle toward a content's own roster;
