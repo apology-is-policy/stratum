@@ -259,8 +259,16 @@ static inline bool inject_should_fail(stm_bdev *d)
  * flush writes it. Forget it, so that a read from here on is the medium's. */
 static stm_status flush_ended(stm_bdev *d, stm_status s)
 {
-    if (s != STM_OK) stm_bdev_drop_cached(d);
+    if (s != STM_OK) {
+        atomic_store_explicit(&d->flush_lost, true, memory_order_relaxed);
+        stm_bdev_drop_cached(d);
+    }
     return s;
+}
+
+void stm_bdev_flush_loss_known(stm_bdev *d)
+{
+    if (d) atomic_store_explicit(&d->flush_lost, false, memory_order_relaxed);
 }
 
 static stm_status do_fsync(stm_bdev *d)
@@ -337,8 +345,14 @@ stm_status stm_bdev_barrier_defer_end(stm_bdev *d)
     atomic_store_explicit(&d->barrier_defer, false, memory_order_relaxed);
     bool pending = atomic_exchange_explicit(&d->barrier_pending, false,
                                               memory_order_relaxed);
-    if (!pending || d->read_only) return STM_OK;
-    return do_fsync(d);
+    if (d->read_only) return STM_OK;
+    stm_status s = pending ? do_fsync(d) : STM_OK;
+    /* One of this window's own, or one before it that took the error of a
+     * write this window's flush says nothing of. */
+    if (atomic_exchange_explicit(&d->flush_lost, false, memory_order_relaxed) &&
+        s == STM_OK)
+        s = STM_EIO;
+    return s;
 }
 
 void stm_bdev_barrier_defer_cancel(stm_bdev *d)

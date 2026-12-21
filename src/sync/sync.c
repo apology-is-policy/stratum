@@ -1815,6 +1815,9 @@ static stm_status sync_put_copies(stm_sync *s, stm_bdev *d, size_t i,
     stm_status w = how == SYNC_UB_HALVES || gap
                        ? stm_sb_ub_level_copies(d, slot, ub)
                        : stm_sb_ub_write_copies(d, slot, ub);
+    /* After the data barrier, or in an open: only uberblocks were in flight,
+     * and the quorum answers for those. */
+    if (w != STM_OK) stm_bdev_flush_loss_known(d);
     return w != STM_OK ? w : rest;
 }
 
@@ -3538,6 +3541,7 @@ static void sync_read_the_medium(stm_bdev *const dev[], size_t n)
         if (!dev[i] || stm_bdev_is_read_only(dev[i])) continue;
         stm_status f = stm_bdev_fsync(dev[i]);
         (void)f;
+        stm_bdev_flush_loss_known(dev[i]);
         stm_bdev_drop_cached(dev[i]);
     }
 }

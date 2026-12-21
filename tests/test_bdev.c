@@ -1178,4 +1178,68 @@ STM_TEST(bdev_claimed_descriptor_refusals) {
     unlink(g_tmp_path);
 }
 
+static void count_drops(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    if (!is_write && offset == 0 && len == 0) (*(unsigned *)ctx)++;
+}
+
+static stm_status barrier(stm_bdev *d, bool flush_in_it)
+{
+    stm_bdev_barrier_defer_begin(d);
+    if (flush_in_it) STM_ASSERT_OK(stm_bdev_fsync(d));
+    return stm_bdev_barrier_defer_end(d);
+}
+
+/* Linux says once that a write was lost, to the flush that comes first, and
+ * marks its pages clean: they read as written. So a flush that failed has the
+ * cache dropped, and fails the next barrier, which could not know of it. */
+STM_TEST(bdev_a_flush_that_failed_is_not_forgotten) {
+    make_tmp("lost");
+    stm_bdev_open_opts opts = stm_bdev_open_opts_default();
+    stm_bdev *d = NULL;
+    STM_ASSERT_OK(stm_bdev_open(g_tmp_path, &opts, &d));
+    STM_ASSERT_OK(stm_bdev_resize(d, 1u << 20));
+    unsigned drops = 0;
+    stm_bdev_io_observer ob = { .fn = count_drops, .ctx = &drops };
+    stm_bdev_set_io_observer_for_test(d, &ob);
+
+    STM_ASSERT_OK(stm_bdev_fsync(d));
+    STM_ASSERT_OK(stm_bdev_fdatasync(d));
+    STM_ASSERT_OK(barrier(d, true));
+    STM_ASSERT_OK(barrier(d, false));
+    STM_ASSERT_EQ(drops, 0u);
+
+    /* Each kind of flush: the next barrier fails, with a flush of its own or
+     * without, and the one after it does not. */
+    for (int kind = 0; kind < 4; kind++) {
+        stm_bdev_inject_fail_after(d, 1);
+        STM_ASSERT_ERR(kind & 1 ? stm_bdev_fdatasync(d) : stm_bdev_fsync(d), STM_EIO);
+        STM_ASSERT_EQ(drops, (unsigned)kind + 1u);
+        STM_ASSERT_OK(stm_bdev_fsync(d));
+        STM_ASSERT_ERR(barrier(d, (kind & 2) != 0), STM_EIO);
+        STM_ASSERT_OK(barrier(d, true));
+    }
+    /* A barrier's own, once. */
+    stm_bdev_inject_fail_after(d, 1);
+    STM_ASSERT_ERR(barrier(d, true), STM_EIO);
+    STM_ASSERT_EQ(drops, 5u);
+    STM_ASSERT_OK(barrier(d, true));
+    /* One whose caller answers for it. */
+    stm_bdev_inject_fail_after(d, 1);
+    STM_ASSERT_ERR(stm_bdev_fsync(d), STM_EIO);
+    stm_bdev_flush_loss_known(d);
+    STM_ASSERT_OK(barrier(d, true));
+    /* A window given up keeps what came before it. */
+    stm_bdev_inject_fail_after(d, 1);
+    STM_ASSERT_ERR(stm_bdev_fsync(d), STM_EIO);
+    stm_bdev_barrier_defer_begin(d);
+    stm_bdev_barrier_defer_cancel(d);
+    STM_ASSERT_ERR(barrier(d, true), STM_EIO);
+    stm_bdev_flush_loss_known(NULL);
+
+    stm_bdev_set_io_observer_for_test(d, NULL);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 STM_TEST_MAIN("bdev")

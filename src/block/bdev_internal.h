@@ -52,6 +52,8 @@ struct stm_bdev {
      * only under stm_sync_commit's lock envelope; atomics for visibility. */
     atomic_bool                barrier_defer;
     atomic_bool                barrier_pending;
+    /* A flush failed and no barrier has answered for it (block.h). */
+    atomic_bool                flush_lost;
 
     /* Fault injection (block_inject.h). Armed, each state-changing sync op
      * decrements the countdown, and the one that takes it from 1 to 0 answers

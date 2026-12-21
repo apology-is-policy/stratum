@@ -2164,6 +2164,59 @@ STM_TEST(sync_multi_add_device_mid_session_survives_remount) {
 /* P5-4b-ii-α: evacuation happy path.                                         */
 /* ========================================================================= */
 
+/* An evacuation's step flushes the survivor itself. An error that flush got
+ * can be of a write before it, which the commit's barrier then says nothing
+ * of: the commit must not be acknowledged (OPEN-BUGS (eu)). A flush that lost
+ * uberblocks alone is the quorum's to answer for: the next commit stands. */
+STM_TEST(sync_multi_a_flush_that_failed_before_a_commit_fails_it) {
+    stm_bdev *bds[NDEV] = {0};
+    stm_alloc *as[NDEV] = {0};
+    stm_pool *pool = NULL; stm_sync *s = NULL;
+    setup_mirror_pool(2, "lost_flush", bds, as, &pool, &s);
+    uint64_t pa[2] = { 0 };
+    uint8_t w[STM_UB_SIZE];
+    memset(w, 0x5A, sizeof w);
+    STM_ASSERT_OK(stm_sync_reserve_mirror(s, 1u, 2u, pa));
+    STM_ASSERT_OK(stm_sync_mirror_write(s, pa, 2u, w, sizeof w, NULL));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_OK(stm_pool_begin_evacuation(pool, 1, /*floor=*/2));
+    STM_ASSERT_OK(stm_sync_commit(s));
+
+    uint64_t from = 0, to = 0;
+    stm_bdev_inject_fail_after(bds[2], 2);      /* its write, then its flush */
+    STM_ASSERT_ERR(stm_sync_evacuation_step(s, 1, 2, &from, &to), STM_EIO);
+    STM_ASSERT_EQ(stm_bdev_inject_fired_count(bds[2]), 1u);
+    STM_ASSERT_ERR(stm_sync_commit(s), STM_EIO);
+    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_OK(stm_sync_evacuation_step(s, 1, 2, &from, &to));
+    STM_ASSERT_OK(stm_sync_commit(s));
+
+    /* Device 2 fails each write and flush of a commit in turn. */
+    unsigned taken = 0, refused = 0;
+    for (int64_t n = 1;; n++) {
+        const uint32_t fired = stm_bdev_inject_fired_count(bds[2]);
+        STM_ASSERT_OK(stm_sync_reserve_mirror(s, 1u, 2u, pa));
+        stm_bdev_inject_fail_after(bds[2], n);
+        const stm_status c = stm_sync_commit(s);
+        stm_bdev_inject_fail_after(bds[2], 0);
+        if (stm_bdev_inject_fired_count(bds[2]) == fired) {
+            STM_ASSERT_OK(c);
+            break;
+        }
+        if (c == STM_OK) taken++;
+        else refused++;
+        STM_ASSERT_OK(stm_sync_reserve_mirror(s, 1u, 2u, pa));
+        STM_ASSERT_OK(stm_sync_commit(s));
+        STM_ASSERT(n < 200);
+    }
+    stm_test_info("a commit with one write or flush lost: %u taken, %u refused",
+                  taken, refused);
+    /* The final's four copies, the reservation's other two, their flush. */
+    STM_ASSERT_EQ(taken, 7u);
+    STM_ASSERT(refused > 0);
+    teardown_mirror_pool(bds, as, pool, s);
+}
+
 /*
  * Mirror(2) × 3-device pool. Write two blocks via mirror(2), landing
  * replicas on devs 0 + 1. Commit. Evacuate dev 1: each evacuation_step
