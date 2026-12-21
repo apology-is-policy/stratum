@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [0, 1, 2, 3]
+        part: [uniq, uniq2, rev, rw1, rw2, rw4]
     steps:
       - uses: actions/checkout@v4
       - run: bash ex/small.sh ${{ matrix.part }}
