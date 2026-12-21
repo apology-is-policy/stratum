@@ -1023,11 +1023,11 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      over one base they differ in the allocator's totals, the scrub's state
      and a slot's state that is no vote. An open takes any one of them, the
      one most of the group's devices hold, and writes it over the others.
-     Counted apart, a claim a quorum had acknowledged and another cut over
-     part of it had two holders each on five devices; neither could have
-     been, and the pick went below the acknowledged gen
-     (quorum_ex5_apart_buggy.cfg), where with two slots unread it mounted a
-     freed tree (test two_claims_of_one_tree_count_as_one). A final is a
+     Counted apart, a claim a quorum had acknowledged and a reservation
+     levelled over part of it had two holders each on five devices; neither
+     could have been, and the pick went below the acknowledged gen
+     (quorum_ex5_apart_buggy.cfg, test
+     a_claim_and_a_reservation_of_one_tree_count_as_one). A final is a
      group of its own. The bytes tell it: it alone stamps
      ub_repair_log_root_gen with its own gen (`sync_ub_is_final`; sb/mount.c
      holds the proof to the versions decoded).

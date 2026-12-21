@@ -2861,8 +2861,7 @@ static bool sync_ub_same_trees(const stm_uberblock *a, const stm_uberblock *b)
  * they name one tree. An open takes any one of those and writes it over the
  * others (LevelLeans). Counted apart, a claim a quorum had acknowledged and a
  * reservation written over part of it had a quorum neither, and the next open
- * went below the acknowledged gen, where a freed tree could be what it found
- * (quorum_ex5_apart_buggy.cfg). */
+ * went below the acknowledged gen (quorum_ex5_apart_buggy.cfg). */
 static bool sync_ub_counts_as(const stm_uberblock *a, const stm_uberblock *b)
 {
     if (sync_ub_shared_bytes_match(a, b)) return true;
