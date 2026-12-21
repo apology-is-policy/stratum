@@ -4470,16 +4470,11 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
      *
      * A single device's flush makes every write before it durable: its claim
      * needs no level. */
-    stm_status lv = STM_OK;
-    if (writable && stm_pool_live_device_count(p) > 1u) {
-        lv = write_ub_to_all_devices(s2, &ub,
+    stm_status cw = STM_OK;
+    if (writable && stm_pool_live_device_count(p) > 1u)
+        cw = write_ub_to_all_devices(s2, &ub,
                                      stm_sb_ring_slot_for_gen(auth_gen),
                                      true);
-        if (lv != STM_OK && (dead || lv != STM_EROFS)) {
-            stm_sync_close(s2);
-            return lv;
-        }
-    }
     {
         stm_alloc_stats astats_claim;
         stm_status gs = stm_alloc_stats_get(a, &astats_claim);
@@ -4514,9 +4509,8 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
                          /*merkle_root=*/       ub.ub_merkle_root,
                          &astats_claim);
         uint32_t slot = stm_sb_ring_slot_for_gen(auth_gen + 1);
-        /* No quorum took the level's writes, some devices read-only: nor
-         * could one take the claim's. */
-        stm_status cw = lv;
+        /* A level no quorum took is the claim's answer too: none is
+         * written. */
         if (cw == STM_OK)
             cw = write_ub_to_all_devices(s2, &claim_prototype, slot, false);
         if (cw == STM_OK) {
