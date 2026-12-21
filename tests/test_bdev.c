@@ -1234,10 +1234,13 @@ static void write_through(stm_bdev *d, bool vouched,
     d->ops = ops;
 }
 
-/* One settle through `d` with `fsync` in place of its backend's. */
+/* One settle through `d` with `fsync` in place of its backend's, and beside it a
+ * thread of `beside`, if any, which has ended when the backend's own is back:
+ * its answer. */
 static stm_status (*g_mid_fsync)(stm_bdev *);
 static atomic_uint g_mid_calls, g_mid_met;
-static void settle_through(stm_bdev *d, stm_status (*fsync_)(stm_bdev *))
+static void *settle_through(stm_bdev *d, stm_status (*fsync_)(stm_bdev *),
+                            void *(*beside)(void *))
 {
     const struct stm_bdev_ops *ops = d->ops;
     struct stm_bdev_ops mid = *ops;
@@ -1246,8 +1249,13 @@ static void settle_through(stm_bdev *d, stm_status (*fsync_)(stm_bdev *))
     atomic_store(&g_mid_calls, 0u);
     atomic_store(&g_mid_met, 0u);
     d->ops = &mid;
+    pthread_t t;
+    void *said = NULL;
+    if (beside) STM_ASSERT_EQ(pthread_create(&t, NULL, beside, d), 0);
     stm_bdev_settle(d);
+    if (beside) STM_ASSERT_EQ(pthread_join(t, &said), 0);
     d->ops = ops;
+    return said;
 }
 
 static stm_status fsync_with_a_write_in_it(stm_bdev *d)
@@ -1291,13 +1299,8 @@ STM_TEST(bdev_a_barrier_waits_for_a_flush_that_was_told) {
     const uint8_t byte = 1;
     STM_ASSERT_OK(stm_bdev_write_vouched(d, 0, &byte, sizeof byte));
     STM_ASSERT_OK(stm_bdev_fsync(d));
-    pthread_t t;
-    void *said = NULL;
-    atomic_store(&g_mid_met, 0u);
-    STM_ASSERT_EQ(pthread_create(&t, NULL, barrier_beside, d), 0);
-    settle_through(d, fsync_slow_to_tell);
-    STM_ASSERT_EQ(pthread_join(t, &said), 0);
-    STM_ASSERT_ERR(*(stm_status *)said, STM_EIO);
+    const stm_status *said = settle_through(d, fsync_slow_to_tell, barrier_beside);
+    STM_ASSERT_ERR(*said, STM_EIO);
     stm_bdev_close(d);
     unlink(g_tmp_path);
 }
@@ -1436,7 +1439,10 @@ STM_TEST(bdev_settle_flushes_and_drops_once) {
     for (unsigned go = 0; go < 5u; go++) {
         if (go == 1) STM_ASSERT_OK(stm_bdev_write(d, 0, w, sizeof w));
         if (go == 2) STM_ASSERT_OK(stm_bdev_resize(d, 1u << 21));
-        if (go == 3) STM_ASSERT_OK(stm_bdev_discard(d, 0, sizeof w));
+        if (go == 3) {                  /* asked for is enough: not every OS can */
+            const stm_status ds = stm_bdev_discard(d, 0, sizeof w);
+            STM_ASSERT(ds == STM_OK || ds == STM_ENOTSUPPORTED);
+        }
         if (go == 4) {
             unsigned done = 0;
             STM_ASSERT_OK(stm_bdev_submit_write(d, 0, w, sizeof w, lost_test_done, &done));
@@ -1472,7 +1478,7 @@ STM_TEST(bdev_settle_flushes_and_drops_once) {
     /* So may one made and ended while it flushes. */
     STM_ASSERT_OK(stm_bdev_write(d, 0, w, sizeof w));
     stm_bdev_io_stats(d, NULL, NULL, &f0);
-    settle_through(d, fsync_with_a_write_in_it);
+    (void)settle_through(d, fsync_with_a_write_in_it, NULL);
     stm_bdev_settle(d);
     stm_bdev_settle(d);
     stm_bdev_io_stats(d, NULL, NULL, &f);

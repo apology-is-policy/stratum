@@ -367,9 +367,9 @@ static stm_status label_read_ex(stm_bdev *d, uint32_t label_idx,
         return s;
     }
 
-    uint8_t any = 0;
-    for (size_t i = 0; i < sizeof buf; i++) any |= buf[i];
-    *out_zero = any == 0;
+    /* In one call: gcc's ThreadSanitizer checks a loop here byte by byte, and
+     * a scan reads every slot there is. */
+    *out_zero = buf[0] == 0 && memcmp(buf, buf + 1, sizeof buf - 1) == 0;
     s = stm_ub_decode(buf, sizeof buf, out_ub);
     if (out_version && s == STM_EBADVERSION &&
         (stm_ub_is_newer(buf, sizeof buf) || stm_ub_is_older(buf, sizeof buf)))
