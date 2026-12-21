@@ -673,8 +673,7 @@ for the claim's):
 
 And no device is written once those left cannot make a quorum with the ones that
 took it: where the hidden slot's device fails that write, the content goes
-nowhere. (A device opened read-only is still asked, for its answer: a pool that
-takes no write anywhere mounts read-only.)
+nowhere.
 
 One device can hide a slot at any time. A device whose write failed while the
 others were a quorum keeps that slot torn until the ring's 63 slots are back at
