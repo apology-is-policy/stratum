@@ -5,7 +5,7 @@ import mdrive
 from concurrent.futures import ThreadPoolExecutor
 POOL = ThreadPoolExecutor(int(os.environ.get('JOBS', '3')))
 Y, M, X, H = 'src/sync/sync.c', 'src/sb/mount.c', 'src/block/posix.c', 'include/stratum/super.h'
-CUT = ('test_sync_multi', 'two_power_losses')          # fifteen, a test a leg
+CUT = ('test_sync_multi', 'two_power_losses')          # sixteen, a test a leg
 def sm(n): return ('test_sync_multi', n)
 def sb(n): return ('test_sb', n)
 B, A, H2 = 'src/block/bdev.c', 'src/alloc/alloc.c', 'src/btree_store/tree_home.c'
@@ -45,7 +45,7 @@ V = [
  ('claim_whole', Y, 'cw = write_ub_to_all_devices(s2, &claim_prototype, slot,\n                                         SYNC_UB_OPEN);', 'cw = write_ub_to_all_devices(s2, &claim_prototype, slot,\n                                         SYNC_UB_FINAL_WHOLE);', [sm('a_claim_is_written_in_halves')]),
  ('level_whole', Y, 'stm_sb_ring_slot_for_gen(auth_gen),\n                                     SYNC_UB_OPEN);', 'stm_sb_ring_slot_for_gen(auth_gen),\n                                     SYNC_UB_FINAL_WHOLE);', [sm('a_level_never_risks')]),
  ('open_whole_in_order', Y, 'stm_status w = how == SYNC_UB_FINAL_WHOLE\n', 'stm_status w = (how == SYNC_UB_FINAL_WHOLE || how == SYNC_UB_OPEN)\n', [CUT]),
- ('open_goes_on_without_a_quorum', Y, '        if (how == SYNC_UB_OPEN && confirmed + left-- < sync_quorum_n(s)) break;\n', '', [sm('an_open_stops_where'), CUT]),
+ ('open_goes_on_without_a_quorum', Y, 'confirmed + left-- < sync_quorum_n(s) &&', 'confirmed + left-- == SIZE_MAX &&', [sm('an_open_stops_where'), CUT]),
  ('open_in_slot_order', Y, 'class_of[i] = stm_sb_ub_slot_class(d, &ub);', 'class_of[i] = STM_UB_SLOT_CLEAR; (void)ub;', [sm('an_open_writes_first'), CUT]),
  ('open_order_cut_only', Y, 'class_of[i] = stm_sb_ub_slot_class(d, &ub);', 'class_of[i] = STM_UB_SLOT_CLEAR; (void)ub;', [CUT]),
  ('open_order_backwards', Y, 'for (int c = 0; c < STM_UB_SLOT_CLASSES; c++)', 'for (int c = STM_UB_SLOT_CLASSES; c-- > 0;)', [CUT]),
@@ -75,7 +75,7 @@ V = [
  ('failed_flush_keeps_the_cache', B, '    d->settled_at = 0;\n    stm_bdev_drop_cached(d);\n    return s;', '    d->settled_at = 0;\n    return s;', [bd('is_not_forgotten')]),
  ('failed_flush_stays_settled', B, '    d->settled_at = 0;\n    stm_bdev_drop_cached(d);\n    return s;', '    stm_bdev_drop_cached(d);\n    return s;', [bd('settle_flushes')]),
  ('vouched_counted_as_data', B, '    if (!vouched) atomic_fetch_add_explicit(&d->data_begun, 1, memory_order_acq_rel);\n    stm_status s = d->ops->write(d, offset, buf, len);\n    if (!vouched) atomic', '    (void)vouched;\n    atomic_fetch_add_explicit(&d->data_begun, 1, memory_order_acq_rel);\n    stm_status s = d->ops->write(d, offset, buf, len);\n    atomic', [bd('is_not_forgotten'), sm('before_a_commit_fails_it')]),
- ('copies_not_vouched', M, 'w = stm_bdev_write_vouched(d, byte_offset, buf, sizeof buf);', 'w = stm_bdev_write(d, byte_offset, buf, sizeof buf);', [sm('before_a_commit_fails_it')]),
+ ('copies_not_vouched', M, 'w = stm_bdev_write_vouched(d, byte_offset, buf, sizeof buf);', 'w = stm_bdev_write(d, byte_offset, buf, sizeof buf);', [sm('a_final_in_one_flush')]),
  ('halves_not_vouched', M, 'w = stm_bdev_write_vouched(d, off, buf, STM_UB_SIZE);', 'w = stm_bdev_write(d, off, buf, STM_UB_SIZE);', [sm('before_a_commit_fails_it')]),
  ('losses_not_counted', B, '        atomic_fetch_add_explicit(&d->flush_losses, 1, memory_order_relaxed);\n', '', [sm('named_with_a_tree')]),
  ('any_failed_flush_loses', B, 'if (atomic_load_explicit(&d->data_begun, memory_order_acquire) != safe) {', 'if (safe != UINT64_MAX) {', [bd('is_not_forgotten')]),
@@ -87,6 +87,11 @@ V = [
  ('resize_leaves_it_settled', B, '    changed(d);\n    if (!d->ops->resize)', '    if (!d->ops->resize)', [bd('settle_flushes')]),
  ('submit_leaves_it_settled', B, '    changed(d);\n    if (!span_fits(d, offset, len)) return STM_EINVAL;\n    /* Its end', '    if (!span_fits(d, offset, len)) return STM_EINVAL;\n    /* Its end', [bd('settle_flushes')]),
  ('submit_is_no_data', B, '    atomic_fetch_add_explicit(&d->data_begun, 1, memory_order_acq_rel);\n    atomic_fetch_add_explicit(&d->data_submitted, 1, memory_order_release);\n', '', [bd('is_not_forgotten')]),
+ # what review round 4 named
+ ('a_stop_asks_no_read_only_device', Y, ' &&\n            !stm_bdev_is_read_only(d))\n            continue;', ')\n            continue;', [sm('beside_a_faulted_device_and_a_gone_one')]),
+ ('a_faulted_device_counts_as_left', Y, '        if (!d || (di && di->state == STM_DEV_STATE_FAULTED)) continue;\n        left++;', '        if (!d) continue;\n        (void)di;\n        left++;', [sm('an_open_stops_where')]),
+ ('barrier_end_takes_no_lock', B, '    pthread_mutex_lock(&d->flush_lock);\n    stm_status s = pending ? flush_locked(d, false) : STM_OK;', '    stm_status s = pending ? flush_locked(d, false) : STM_OK;\n    const bool told = s == STM_OK && (d->flush_lost || stm_bdev_flush_fails(d) != atomic_load_explicit(&d->barrier_fails, memory_order_relaxed));\n    if (told) s = STM_EIO;\n    if (s != STM_EIO) return s;\n    pthread_mutex_lock(&d->flush_lock);', [bd('waits_for_a_flush_that_was_told')]),
+ ('settled_by_the_changes_after', B, '        d->settled_at = at;\n', '        d->settled_at = atomic_load_explicit(&d->changes, memory_order_acquire) + 1u;\n', [bd('settle_flushes')]),
  # the tree a device is named with
  ('tree_kept_for_the_left_out', A, '(left_out || stm_bdev_flush_losses(a->bdev) != a->tree_losses)', '((left_out && false) || stm_bdev_flush_losses(a->bdev) != a->tree_losses)', [sm('named_with_a_tree')]),
  ('tree_kept_after_a_loss', A, '(left_out || stm_bdev_flush_losses(a->bdev) != a->tree_losses)', '(left_out)', [sm('named_with_a_tree')]),
@@ -107,11 +112,12 @@ T = sys.argv[1]; only = sys.argv[2:]; bad = 0
 K, OF = (int(x) for x in os.environ.get('SHARD', '0/1').split('/'))          # every OF-th variant from the K-th
 V = V[K::OF]
 if os.environ.get('URING'):        # a build with STM_ENABLE_IOURING, whose test_bdev opens that backend
-    V = [('uring_drops_nothing', 'src/block/iouring.c', '    (void)posix_fadvise(((iouring_bdev *)base)->fd, 0, 0, POSIX_FADV_DONTNEED);\n', '    (void)base;\n', [bd('bdev_drop_cached')])]
+    V = [('uring_fork_waits_for_the_lock', 'src/block/iouring.c', '    return !forked((const iouring_bdev *)base);', '    (void)base;\n    return true;', [bd('forked_child_cannot_use')]),
+         ('uring_drops_nothing', 'src/block/iouring.c', '    (void)posix_fadvise(((iouring_bdev *)base)->fd, 0, 0, POSIX_FADV_DONTNEED);\n', '    (void)base;\n', [bd('bdev_drop_cached')])]
 S = ['test_sb', 'test_bdev', 'test_tree_home', 'test_sync_multi', 'test_fs']
 def full(prog, part):          # STM_TEST_ONLY takes a whole name: the one test of `prog` whose name has `part`, or the cut's legs
     hit = [n for n in re.findall(r'^STM_TEST\((\w+)\)', open(T + '/tests/' + prog + '.c').read(), re.M) if part in n]
-    if len(hit) != (15 if part == CUT[1] else 1): sys.exit('%s in %s: %d tests' % (part, prog, len(hit)))
+    if len(hit) != (16 if part == CUT[1] else 1): sys.exit('%s in %s: %d tests' % (part, prog, len(hit)))
     return hit
 V = [(n, f, o, w, [(p, x) for p, t in ts for x in full(p, t)]) for n, f, o, w, ts in V]
 def build(): return subprocess.run(['cmake', '--build', T + '/build', '--target'] + S + ['-j%s' % os.environ.get('JOBS', '3')], capture_output=True, text=True)
