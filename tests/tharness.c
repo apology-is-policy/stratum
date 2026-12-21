@@ -664,6 +664,21 @@ void stm_test_fail(const char *file, int line, const char *fmt, ...)
     }
 }
 
+#if defined(__SANITIZE_THREAD__)
+#define THARNESS_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define THARNESS_TSAN 1
+#endif
+#endif
+
+void stm_test_race_pause(void)
+{
+#ifdef THARNESS_TSAN
+    (void)usleep(1);
+#endif
+}
+
 __attribute__((format(printf, 1, 2)))
 void stm_test_info(const char *fmt, ...)
 {
