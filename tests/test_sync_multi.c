@@ -11538,7 +11538,7 @@ static bool cut_new_state(cut_ctx *c, uint64_t acked)
         for (uint64_t g = 1; g < CUT_GENS; g++)
             for (uint32_t li = 0; li < STM_UB_COPIES; li++) {
                 uint64_t b[STM_UB_SIZE / 8u];
-                STM_ASSERT_OK(stm_bdev_read(c->b[i], gen_copy_off(g, li), b,
+                STM_ASSERT_OK(stm_bdev_read(c->ro[i], gen_copy_off(g, li), b,
                                             sizeof b));
                 for (size_t j = 0; j < sizeof b / sizeof b[0]; j++)
                     h = (h ^ b[j]) * UINT64_C(0x100000001b3);
@@ -11749,6 +11749,9 @@ static void cut_twice(int leg)
     for (size_t i = 0; i < nd; i++) {
         stm_bdev_open_opts bo = stm_bdev_open_opts_default();
         bo.read_only = true;
+        /* They only read, every slot of every state; under a sanitizer a queue
+         * and its threads for each read are what takes the time. */
+        bo.backend = STM_BDEV_BACKEND_POSIX;
         STM_ASSERT_OK(stm_bdev_open(g_v5_paths[i], &bo, &c.ro[i]));
     }
     cut_dev d[CUT_DEVS];
