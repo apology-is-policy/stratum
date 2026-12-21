@@ -788,7 +788,13 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      quorum: STM_EIO, writing nothing, the slots the pick cannot read
      could decide it (counting only the contents it read, the pick
      mounted the one orphan it could read, read-write, beside a claim
-     acknowledged on slots it could not: quorum_unseen_buggy.cfg). None:
+     acknowledged on slots it could not: quorum_unseen_buggy.cfg). A
+     group that could have been only by counting the hidden devices
+     refuses STM_EIO too once more slots of that gen cannot be read,
+     hidden or unknown, than the roster tolerates (its live slots less a
+     quorum; sync_unsure, votes 210 and 213): it may be an older claim
+     whose tree a later claim freed, its other slots written over since,
+     and the pick mounted that tree (quorum_unsure_buggy.cfg). None:
      nothing at that gen was acknowledged, and the pick reads the gen
      below, gen by gen, to the newest where one group could have been
      (vote 207, quorum.tla TreeGen), no lower than every device's ring
@@ -800,7 +806,9 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      reads changed between). The price is liveness where reads fail: a
      three-device pool with one device missing and another whose newest
      slot is torn refuses even a read-only open (the torn slot and the
-     missing vote make the quorum).
+     missing vote make the quorum), and so does a four-device pool with
+     one device missing and a slot the count turns on unreadable on
+     another (two slots, one tolerated).
      Before (ej), with none possible the largest group (of those
      carrying the pick's own roster first, vote 164, roster.tla
      PreferOwn; roster_largest_buggy.cfg, test

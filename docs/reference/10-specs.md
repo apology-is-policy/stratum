@@ -374,6 +374,14 @@ it cannot see (`UnseenCompetes=FALSE`), `quorum_unseen_buggy.cfg` fails
 `MountKeepsPublished`: the claim acknowledged at the gen sits on slots
 the mount cannot read, beside an unknown vote, and the mount takes the
 one orphan it reads.
+Past the pool's tolerance the mount refuses a gen whose hidden slots
+decide what could have been acknowledged there (`RefuseUnsure`,
+`Unsure`, votes 210 and 213: more slots hidden or unknown than the
+devices less a quorum, and a content there possible with the hidden ones
+counted and not without). `quorum_unsure_buggy.cfg`, `quorum_pick_faults`
+without the rule, fails `MountIntact`: a claim one device holds counts
+as possible on two slots the mount cannot read, though a later claim,
+acknowledged, wrote over them and freed its tree.
 `RingRead=FALSE` is the newest-only open (`NewestPick`, with
 `MinorityMustAgree`). `quorum_pick.cfg` (four devices, quorum 3, two
 commits) holds every invariant; `quorum_pick_buggy.cfg`, the newest-only
