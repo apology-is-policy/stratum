@@ -136,6 +136,9 @@ if(STM_SANITIZE STREQUAL "asan")
 elseif(STM_SANITIZE STREQUAL "tsan")
     target_compile_options(stm_sanitize INTERFACE -fsanitize=thread -fno-omit-frame-pointer)
     target_link_options   (stm_sanitize INTERFACE -fsanitize=thread)
+    # Into each executable, daemons and tools too: a test may start them.
+    target_sources(stm_sanitize INTERFACE
+        "$<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:${CMAKE_CURRENT_SOURCE_DIR}/src/util/tsan_options.c>")
     if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         # gcc says of each atomic_thread_fence that its ThreadSanitizer does not model
         # one, which -Werror makes the end of the build. The fences stay (ebr.c,

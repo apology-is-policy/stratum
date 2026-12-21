@@ -64,6 +64,13 @@ add_test(NAME tharness_canary_inproc_counts COMMAND tharness_canary_inproc)
 set_tests_properties(tharness_canary_inproc_counts PROPERTIES
     PASS_REGULAR_EXPRESSION "-- 1 passed, 1 failed" TIMEOUT 60
     ENVIRONMENT "STM_TEST_NOFORK=1")
+if(STM_SANITIZE STREQUAL "tsan")
+    # ThreadSanitizer runs with src/util/tsan_options.c: it prints its flags.
+    add_test(NAME tsan_keeps_a_long_history COMMAND stratumd --help)
+    set_tests_properties(tsan_keeps_a_long_history PROPERTIES
+        TIMEOUT 60 ENVIRONMENT "TSAN_OPTIONS=help=1"
+        PASS_REGULAR_EXPRESSION "history_size[^(]*[(]Current Value: 0x7[)]")
+endif()
 stm_add_test(test_hash       test_hash.c)
 stm_add_test(test_crypto     test_crypto.c)
 stm_add_test(test_hybrid     test_hybrid.c)
