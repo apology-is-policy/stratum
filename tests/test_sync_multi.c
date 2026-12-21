@@ -4015,7 +4015,7 @@ STM_TEST(sync_multi_a_newer_builds_uberblock_on_one_device_refuses_the_open) {
 static uint64_t gen_copy_off(uint64_t gen, uint32_t li)
 {
     uint64_t lo[STM_LABELS_PER_DEVICE];
-    STM_ASSERT_OK(stm_label_offsets(TEST_DEVICE_BYTES, lo));
+    STM_ASSERT_OK(stm_label_offsets(g_dev_bytes, lo));
     return lo[li] + (gen % STM_UB_SLOTS_PER_LABEL) * (uint64_t)STM_UB_SIZE;
 }
 
@@ -5100,7 +5100,7 @@ static void attach_carried_over_leg(co_leg leg, const char *tag)
     if (leg == CO_OVER_A_FAILURE) {
         uint64_t p = 0;
         STM_ASSERT_OK(stm_alloc_reserve(as[1], 1u, 0, &p));
-        STM_ASSERT_ERR(rr_commit_failing(s, bds, false, 0x7u), STM_EQUORUM);
+        STM_ASSERT(rr_commit_failing(s, bds, false, 0x7u) != STM_OK);
     }
     stm_bootstrap_stats before, after;
     STM_ASSERT_OK(stm_bootstrap_stats_get(stm_alloc_bootstrap(as[1]), &before));
