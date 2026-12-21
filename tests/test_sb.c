@@ -1675,8 +1675,8 @@ STM_TEST(sb_a_level_cut_in_either_round_leaves_a_slot_that_reads) {
 
 /* Any write or flush of it failing fails it, and one of the first round's
  * leaves the copies of the second unwritten: they may be the only ones on the
- * medium. Copy 0 alone lacks the bytes, so the ops are its write, a flush, the
- * writes of the other three, a flush. */
+ * medium. Copy 0 alone lacks the bytes, and a half is two: the ops are the
+ * writes of 0 and 2, a flush, those of the other two, a flush. */
 STM_TEST(sb_ub_level_copies_stops_at_a_failed_round) {
     for (int64_t bad = 1; bad <= 7; bad++) {
         stm_bdev *d = open_test_device("f1clvf", 16 * 1024 * 1024);
@@ -1697,7 +1697,7 @@ STM_TEST(sb_ub_level_copies_stops_at_a_failed_round) {
         stm_bdev_inject_fail_after(d, 0);
         stm_bdev_set_io_observer_for_test(d, NULL);
         STM_ASSERT_EQ((int)s, bad <= 6 ? (int)STM_EIO : (int)STM_OK);
-        STM_ASSERT_EQ(o.n, bad <= 2 ? 1 : 4);
+        STM_ASSERT_EQ(o.n, bad <= 3 ? 2 : 4);
         for (uint32_t li = 1; li < STM_UB_COPIES; li++) {
             stm_uberblock back;
             STM_ASSERT_OK(stm_sb_label_read(d, li, 42u, &back));
