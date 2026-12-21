@@ -3165,7 +3165,7 @@ static bool sync_unsure(const sync_gen_view *v, size_t live, size_t quorum)
  *
  * Without this five devices that lost two after two crashes, each content on
  * one device and two votes unread, refused every open for good
- * (quorum_ex5_cut_off_buggy.cfg). */
+ * (quorum_cut_ex5_off_buggy.cfg). */
 static size_t sync_settle_tie(const sync_gen_view *v, const size_t tied[],
                               size_t n)
 {

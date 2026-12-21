@@ -1099,13 +1099,13 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      first read a quorum and mounted no content of the gen, and an
      acknowledged final would have been possible to it. Two trees that are no
      final still refuse. Without this, five devices that lost two after two
-     crashes refused every open for good (quorum_ex5_cut_off_buggy.cfg,
+     crashes refused every open for good (quorum_cut_ex5_off_buggy.cfg,
      quorum_ex3_apart_buggy.cfg, test
      five_devices_two_crashes_and_two_gone_still_open). A final gives way in
      a tie only. Put out beside every claim, one that a dead open had since
      put on a quorum was dropped; the next open went on from the older tree,
      and its claim and the dead open's were two trees at one gen
-     (quorum_ex5_dead_struck_buggy.cfg, test
+     (quorum_cut_dead_struck_buggy.cfg, test
      a_final_a_dead_open_levelled_stands).
      Of two rosters more is asked. A final short of its roster's quorum among
      the devices read, where one of them holds a content of its gen that is no

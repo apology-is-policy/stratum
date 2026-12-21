@@ -503,7 +503,7 @@ HeldAt(a, hid) == { Slot(d, a) : d \in Holders(a, hid) }
 \* quorum and mounted no content of a, and an acknowledged final would have been
 \* possible to it. Asked only of a tie. (Asked of every final beside a claim,
 \* StruckAlways, it drops one a dead open has put on a quorum since:
-\* quorum_ex5_dead_struck_buggy.cfg.)
+\* quorum_cut_dead_struck_buggy.cfg.)
 SameBytes(c, c2) == c = c2
 OneTree(c, c2) == TreeOf(c) = TreeOf(c2)
 Later(c) == ~IsFinal(c)

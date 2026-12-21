@@ -443,7 +443,7 @@ higher than what a device shows (`LookToNewest`), fail `MountKeepsPublished`. So
 because the level puts it on a quorum first. The cfgs with `LevelLeans=FALSE` have the
 open of the builds before it, read-only there (`LeansAbove`, `LookToVotes`).
 `MountNotStuckDamaged`: gone, unread and damaged within the tolerance, the mount can
-pick. The `quorum_ex5_dead*` cfgs ask it of the pair that fails (`TopsFailing`).
+pick. The `quorum_cut_dead*` cfgs ask it of the pair that fails (`TopsFailing`).
 `SettleTies` (OPEN-BUGS (ex)): a claim, a level and a reservation of one gen count as
 one content where they name one tree (`Alike`), and of contents that could each have
 been acknowledged a final is not the one beside one of those (`Tied`; 07-sb-sync,
@@ -453,8 +453,8 @@ final is a content of its own (`FinTwin`), as its bytes tell it in the code.
 `MountNotStuckGone`: with as many devices gone as leave a quorum, and every other
 slot read, the mount can pick; `MountNotStuckWithin`: with slots of the tree's gen
 unread too, gone and unread within the tolerance. The `quorum_ex3*` cfgs (three
-devices) and `quorum_ex5*` (five) hold both. Without the rule `quorum_ex3_off_buggy`
-and `quorum_ex5_cut_off_buggy` fail `MountNotStuckGone`: a final and a claim cut
+devices), `quorum_ex5` and `quorum_cut_ex5` (five) hold both. Without the rule `quorum_ex3_off_buggy`
+and `quorum_cut_ex5_off_buggy` fail `MountNotStuckGone`: a final and a claim cut
 over it, each with one holder, and the devices gone make a quorum for either.
 `quorum_ex3_apart_buggy`, for which a claim and a reservation of one tree are two,
 fails it too. `quorum_ex5_apart_buggy` keeps the settled tie and counts by bytes: a
@@ -464,14 +464,14 @@ level there is one write, which leaves the claim its quorum or gives the other o
 `quorum_ex3_claim_buggy`, which settles a tie for the final, fails
 `MountKeepsPublished`: the claim was acknowledged over a final no quorum held.
 `DeadOpens`: an open may declare the devices it cannot read dead, writes at a gen
-that leans on them, and they may come back (`stm_sync_open_dead`). `quorum_ex5_dead`
+that leans on them, and they may come back (`stm_sync_open_dead`). `quorum_cut_dead`
 and `_dead_claim`, `_dead_final`, `_dead_both` and `_dead_none` start where
 `quorum_cut.tla` does, one pair of devices failing in each, of each kind there is,
 and hold `GoneFailing` and `WithinFailing`. An open's level and claim end there only
 when every device it reaches took them (`AllTook`), as in the code: ended at a
 quorum, a pair that fails can leave two trees at one gen
-(`quorum_ex5_dead_early_buggy`). The other cfgs let a phase end at a quorum. No order
-of writes is asked. `quorum_ex5_dead_struck_buggy`, which
+(`quorum_cut_dead_early_buggy`). The other cfgs let a phase end at a quorum. No order
+of writes is asked. `quorum_cut_dead_struck_buggy`, which
 puts every final beside a claim out and not only one in a tie, fails
 `MountNotStuckGone` (review ex r1 P1-1): the dead open had put the final on a quorum,
 the next open went on from the older tree, and their claims are two trees at one gen.
@@ -2539,7 +2539,7 @@ been found.", and a cfg with no verdict by the cap has failed.
 
 ```bash
 JAR=/path/to/tla2tools.jar                 # v1.7.4, the pinned jar
-python3 tools/tlc-matrix.py lint           # every cfg has a module; its EXPECT, HEAVY, RELEASE lines well formed
+python3 tools/tlc-matrix.py lint           # every cfg has a module with the names it uses; its EXPECT, HEAVY, RELEASE lines well formed
 python3 tools/tlc-matrix.py run $JAR evac 900        # one module's cfgs but the HEAVY, as each push runs them
 python3 tools/tlc-matrix.py run-one $JAR quorum_pick # one cfg, HEAVY or not; no cap given, none applied
 python3 tools/tlc-matrix.py probe $JAR 300           # every cfg, each verdict printed unjudged
