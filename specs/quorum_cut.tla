@@ -38,5 +38,9 @@ TwoAtATime == Cardinality(Devices \ OnlineDevices) <= 2
 \* that no open tells apart, the settled tie or not.
 OnlyFailing == Devices \ OnlineDevices \subseteq Failing
 HideableFailing(g) == { d \in OnlineDevices \cap Failing : DevGen(d) # g }
+\* (Asked so, not by the CONSTRAINT alone: TLC judges the states a constraint cuts
+\* off, it only goes no further from them.)
+GoneFailing   == OnlyFailing => MountNotStuckGone
+WithinFailing == OnlyFailing => MountNotStuckWithin
 CutMaxGen == 5
 ====
