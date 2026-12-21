@@ -835,7 +835,8 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      itself, at auth_gen and to every device it writes, until a quorum has
      it written and flushed, and claims after (roster.tla LevelLeans; a dead
      open too, DeadLevels). Each device's copies go down in two rounds of
-     two with a flush after each, those that lack the bytes first
+     two with a flush after each: first those that are torn or do not read,
+     then those that lack the bytes, the holders last
      (stm_sb_ub_level_copies): the holders read may be the only ones left of
      an acknowledged content, and a power loss during a rewrite of all four
      copies could take them (test a_level_never_risks_every_copy_of_a_holder);
