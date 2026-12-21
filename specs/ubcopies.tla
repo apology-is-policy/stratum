@@ -36,14 +36,17 @@
 (*  - KeepHalf: a commit tried again does not write the half a barrier     *)
 (*    confirmed (sync.c, res_on_medium): the other two copies went with a  *)
 (*    final that failed, and are the ones in doubt.                        *)
-(*  - FinalAfterGap: a device after one that failed, or that the session   *)
-(*    does not write, gets its final in two rounds.                        *)
+(*  - OpenOrder: the order in which an open's level, and then its claim,   *)
+(*    go through the devices, by what each one's slot of the gen reads as  *)
+(*    before the first is written (stm_sb_ub_slot_class): "classes", those *)
+(*    that hold another content, those that may hide one, the rest, each   *)
+(*    in slot order. "classes back" takes the rest from the last slot, as  *)
+(*    nothing hangs on it. "rivals" is that without the second class, and  *)
+(*    "slots" is slot order alone; both leave a stuck pool.                *)
+(*    A commit goes through them in slot order, and its final is one round *)
+(*    whatever another device did.                                         *)
 (*  - HoldersAlone: a copy that holds the bytes is in a first round only   *)
-(*    when all four do (stm_sb_ub_choose_half).                            *)
-(*  - HideApart: where a device's slot of the reservation's gen would not  *)
-(*    settle with its first half torn, or the session does not read the    *)
-(*    device, the reservation goes to one device after another, a flush    *)
-(*    after each (sync.c, sync_choose_halves).                             *)
+(*    when all four do (mount.c, sb_choose_half).                          *)
 (* The ring is not modelled as one: with MaxLap = 1 a device starts with   *)
 (* every slot but gen 0's torn, as writes that failed a lap ago left them. *)
 (* RewriteTears: a write of the bytes a copy holds can tear it.            *)
@@ -61,7 +64,7 @@ EXTENDS Integers, FiniteSets, Sequences
 
 CONSTANTS N, MaxOpens, MaxCommits, MaxFaults, MaxAbsent, MaxGen,
           OpenReadsMedium, ClaimInRounds, HalfReservation, SameHalf,
-          FinalAfterGap, KeepHalf, HoldersAlone, HideApart,
+          KeepHalf, HoldersAlone, OpenOrder,
           MaxLap, RewriteTears,
           SlotTogether      \* a cut's copies of one slot fare alike (a smaller model)
 
@@ -90,7 +93,7 @@ vars == <<disk, at, pub, freed, opens, commits, faults>>
 NoHalf == [d \in Dev |-> {}]
 Down == [pc |-> "down", d |-> 1, ok |-> 0, gen |-> 0, tree |-> 0,
          what |-> Blank, absent |-> {}, half |-> NoHalf, resok |-> {},
-         kept |-> {}, apart |-> FALSE, lost |-> FALSE]
+         kept |-> {}, ord |-> [k \in Dev |-> k]]
 
 \* What device d, of which `lap` is the one a lap left torn, starts with.
 Start(d, lap, g) == IF g = 0 THEN <<"final", 0, 0>> ELSE IF d = lap THEN Torn ELSE Blank
@@ -233,7 +236,7 @@ Ends(K) == /\ at' = Down
 
 -----------------------------------------------------------------------------
 \* The order: of slot g the copies that do not settle, then those that lack
-\* x, then the holders (stm_sb_ub_choose_half). Labels 1 and 2 are at the head
+\* x, then the holders (mount.c, sb_choose_half). Labels 1 and 2 are at the head
 \* of the disk, 3 and 4 at its tail: of equals, one of each.
 Place == <<1, 3, 2, 4>>
 First(d, g, x) ==
@@ -244,8 +247,16 @@ First(d, g, x) ==
               THEN {i \in Copy : Rank(i) < 2} ELSE Copy
     IN  {i \in Of : Cardinality({e \in Of : Before(e, i)}) < 2}
 
-\* With `half` of it torn, slot g could count for any content.
-Hides(d, g, half) == Cardinality({i \in Copy \ half : disk[d].c[g][i] # Torn}) < 2
+\* The devices in the order an open that is to write x at gen g takes them.
+Class(d, g, x) == IF \E i \in Copy : Held(disk[d].c[g][i]) /\ disk[d].c[g][i] # x THEN 0
+                  ELSE IF SlotRead(d, g) = Torn THEN 1 ELSE 2
+OrderOf(g, x) ==
+    LET K(d) == IF OpenOrder = "slots" THEN 0
+                ELSE IF OpenOrder = "rivals" /\ Class(d, g, x) = 1 THEN 2 ELSE Class(d, g, x)
+        Back == OpenOrder \in {"rivals", "classes back"}
+        Before(e, d) == \/ K(e) < K(d)
+                        \/ K(e) = K(d) /\ (IF Back /\ K(d) = 2 THEN e > d ELSE e < d)
+    IN  [k \in Dev |-> CHOOSE d \in Dev : Cardinality({e \in Dev : Before(e, d)}) = k - 1]
 
 InRounds(d, g, x) == LET S == First(d, g, x)
                      IN  <<{<<g, S, x>>}, {<<g, Copy \ S, x>>}>>
@@ -261,21 +272,20 @@ Rounds(d) ==
            LET x == <<"final", at.tree, 0>>
                rest == IF HalfReservation /\ d \in at.resok
                        THEN {<<at.gen - 1, Copy \ at.half[d], at.what>>} ELSE {}
-           IN  IF FinalAfterGap /\ at.ok < d - 1
-               THEN [InRounds(d, at.gen, x) EXCEPT ![1] = @ \cup rest]
-               ELSE <<{<<at.gen, Copy, x>>} \cup rest>>
+           IN  <<{<<at.gen, Copy, x>>} \cup rest>>
 
 Writing == at.pc \in {"level", "claim", "barrier", "final"} /\ at.d <= N
 Next_(ok) == [at EXCEPT !.d = @ + 1, !.ok = @ + (IF ok THEN 1 ELSE 0)]
-Tries == [at EXCEPT !.pc = "failed", !.d = 1, !.ok = 0, !.lost = FALSE]
+Tries == [at EXCEPT !.pc = "failed", !.d = 1, !.ok = 0]
 
-Skip == /\ at.pc \in {"level", "claim", "reserve", "barrier", "final"} /\ at.d \in at.absent
+Skip == /\ at.pc \in {"level", "claim", "reserve", "barrier", "final"}
+        /\ at.d <= N /\ at.ord[at.d] \in at.absent
         /\ at' = Next_(FALSE)
         /\ UNCHANGED <<disk, pub, freed, opens, commits, faults>>
 
 Write ==
-    /\ Writing /\ at.d \notin at.absent
-    /\ LET d == at.d R == Rounds(d) D == disk[d] IN
+    /\ Writing /\ at.ord[at.d] \notin at.absent
+    /\ LET d == at.ord[at.d] R == Rounds(d) D == disk[d] IN
        \/ /\ disk' = [disk EXCEPT ![d] = After(D, R, Len(R))]
           /\ at' = IF at.pc = "barrier" THEN [Next_(TRUE) EXCEPT !.kept = @ \cup ({d} \cap at.resok)]
                    ELSE Next_(TRUE)
@@ -289,26 +299,21 @@ Write ==
           /\ at' = IF at.pc = "barrier" THEN Tries ELSE Next_(FALSE)
           /\ UNCHANGED <<pub, freed, opens, commits>>
 
-\* The reservation, its flush left to the barrier, or made at once where a slot
-\* may hide: one that fails there fails the barrier too.
+\* The reservation, its flush left to the barrier.
 Reserve ==
-    /\ at.pc = "reserve" /\ at.d <= N /\ at.d \notin at.absent
-    /\ LET d == at.d
+    /\ at.pc = "reserve" /\ at.d <= N /\ at.ord[at.d] \notin at.absent
+    /\ LET d == at.ord[at.d]
            W == {<<at.gen, at.half[d], at.what>>}
-           D == PutAll(disk[d], W)
            took == [Next_(TRUE) EXCEPT !.resok = @ \cup {d}]
        IN IF KeepHalf /\ d \in at.kept
           THEN /\ at' = took
                /\ UNCHANGED <<disk, pub, freed, opens, commits, faults>>
-          ELSE \/ /\ disk' = [disk EXCEPT ![d] = IF at.apart THEN Flushed(D) ELSE D]
-                  /\ at' = IF at.apart THEN [took EXCEPT !.kept = @ \cup {d}] ELSE took
+          ELSE \/ /\ disk' = [disk EXCEPT ![d] = PutAll(@, W)]
+                  /\ at' = took
                   /\ UNCHANGED <<pub, freed, opens, commits, faults>>
-               \/ at.apart /\ Ends([disk EXCEPT ![d] = D])
                \/ /\ May(d) /\ Fault(d)
-                  /\ \/ /\ \E V \in Parts(W) : disk' = [disk EXCEPT ![d] = PutAll(@, V)]
-                        /\ at' = Next_(FALSE)
-                     \/ /\ at.apart /\ disk' = [disk EXCEPT ![d] = FlushFailed(D)]
-                        /\ at' = [Next_(FALSE) EXCEPT !.lost = TRUE]
+                  /\ \E V \in Parts(W) : disk' = [disk EXCEPT ![d] = PutAll(@, V)]
+                  /\ at' = Next_(FALSE)
                   /\ UNCHANGED <<pub, freed, opens, commits>>
 
 AllTrees == 0 .. commits
@@ -319,8 +324,9 @@ Asked ==
     /\ UNCHANGED <<disk, opens, commits, faults>>
     /\ LET q == at.ok >= Quorum IN
        CASE at.pc = "level" ->
-              /\ at' = IF q THEN [at EXCEPT !.pc = "claim", !.d = 1, !.ok = 0,
-                                            !.gen = @ + 1, !.what = <<"claim", at.tree, 0>>]
+              /\ at' = IF q THEN LET x == <<"claim", at.tree, 0>>
+                                 IN  [at EXCEPT !.pc = "claim", !.d = 1, !.ok = 0, !.gen = @ + 1,
+                                                !.what = x, !.ord = OrderOf(at.gen + 1, x)]
                        ELSE [Tries EXCEPT !.pc = "closing"]
               /\ UNCHANGED <<pub, freed>>
          [] at.pc \in {"claim", "final"} /\ q ->
@@ -333,7 +339,7 @@ Asked ==
               /\ at' = [at EXCEPT !.pc = "final", !.d = 1, !.ok = 0, !.gen = @ + 1]
               /\ UNCHANGED <<pub, freed>>
          [] OTHER ->
-              /\ at' = IF at.pc = "reserve" /\ q /\ ~at.lost
+              /\ at' = IF at.pc = "reserve" /\ q
                        THEN [at EXCEPT !.pc = "barrier", !.d = 1, !.ok = 0]
                        ELSE [Tries EXCEPT !.gen = pub.gen + 1]
               /\ UNCHANGED <<pub, freed>>
@@ -352,9 +358,7 @@ Commit ==
                                   ELSE IF SameHalf /\ at.half[d] # {} THEN at.half[d]
                                   ELSE First(d, g, x)]
        IN at' = [at EXCEPT !.pc = "reserve", !.d = 1, !.ok = 0, !.gen = g, !.what = x,
-                           !.tree = commits + 1, !.resok = {}, !.half = half,
-                           !.apart = /\ HideApart /\ HalfReservation
-                                     /\ \E d \in Dev : d \in at.absent \/ Hides(d, g, half[d])]
+                           !.tree = commits + 1, !.resok = {}, !.half = half]
     /\ UNCHANGED <<disk, pub, freed, opens, faults>>
 
 Close == /\ at.pc \in {"run", "failed", "closing"} /\ Ends(disk)
@@ -366,10 +370,9 @@ Open ==
                       ELSE faults
          /\ LET p == Pick(A) IN
             /\ p.ok /\ p.auth + 1 <= MaxGen
-            /\ at' = [Down EXCEPT !.pc = "level", !.absent = A, !.gen = p.auth,
-                                  !.tree = p.what[2],
-                                  !.what = IF p.gen = p.auth THEN p.what
-                                           ELSE <<"level", p.what[2], 0>>]
+            /\ LET x == IF p.gen = p.auth THEN p.what ELSE <<"level", p.what[2], 0>>
+               IN  at' = [Down EXCEPT !.pc = "level", !.absent = A, !.gen = p.auth,
+                                      !.tree = p.what[2], !.what = x, !.ord = OrderOf(p.auth, x)]
     /\ opens' = opens + 1
     /\ UNCHANGED <<disk, pub, freed, commits>>
 
@@ -394,6 +397,7 @@ TypeOK ==
     /\ opens \in 0 .. MaxOpens /\ commits \in 0 .. MaxCommits
     /\ faults.n \in 0 .. MaxFaults /\ faults.dev \in 0 .. N
     /\ pub.gen \in Gen /\ pub.tree \notin freed
+    /\ \A d \in Dev : \E k \in Dev : at.ord[k] = d
 
 \* With every device there, an open mounts: nothing the pool's own writes
 \* left refuses every later open.
