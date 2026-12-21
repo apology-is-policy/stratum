@@ -600,6 +600,11 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
  * Returns 0 for a NULL sync. */
 uint64_t stm_sync_pending_free_blocks(stm_sync *s);
 
+/* Device 0's room for an ordinary allocation (stm_alloc_avail_blocks), with no
+ * commit part way: one under way holds s->lock from its first store to its
+ * last, and what it frees in between is counted when this answers. */
+uint64_t stm_sync_avail_blocks(stm_sync *s);
+
 /*
  * Device 0's bootstrap, where every metadata tree reserves: the nodes,
  * whole eight-node groups and clear nodes of groups not whole a commit
@@ -933,7 +938,8 @@ uint64_t stm_sync_reconcile_freed_nodes(const stm_sync *s);
  * marks free are taken back. A pass that does not complete fails the
  * attach, with the pass's error, only over such a bitmap. An alloc
  * carried over from an earlier session, not reopened, keeps the frees
- * its commits left pending allocated until a commit releases them.
+ * its commits left pending allocated until a commit releases them, but
+ * for those of the tree loaded, which a commit that failed left.
  *
  * Returns STM_EEXIST if a slot is already filled for device_id.
  * Returns STM_EINVAL on range / shape violations.

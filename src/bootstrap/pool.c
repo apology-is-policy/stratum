@@ -1432,6 +1432,22 @@ stm_status stm_bootstrap_free(stm_bootstrap *a, uint64_t paddr, uint32_t nblocks
     return STM_OK;
 }
 
+void stm_bootstrap_unfree(stm_bootstrap *a, uint64_t paddr, uint32_t nblocks)
+{
+    if (!a) return;
+    for (pending_entry **at = &a->pending_head; *at; at = &(*at)->next) {
+        pending_entry *e = *at;
+        if (e->paddr != paddr || e->nblocks != nblocks) continue;
+        *at = e->next;
+        a->pending_count--;
+        atomic_fetch_sub_explicit(&a->pending_nodes,
+                                  nblocks / (uint64_t)STM_BOOTSTRAP_NODE_BLOCKS,
+                                  memory_order_relaxed);
+        free(e);
+        return;
+    }
+}
+
 /* Any PENDING entry sweepable at `committed_gen`? (The clean check's
  * second axis: a sweep mutates the bitmap even when nothing reserved.) */
 static bool bootstrap_has_sweepable(const stm_bootstrap *a,

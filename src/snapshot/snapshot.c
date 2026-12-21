@@ -2369,7 +2369,7 @@ stm_status stm_snapshot_index_load_at(stm_snapshot_index *idx,
         idx->current_txg = lc.max_created_txg;
     }
 
-    stm_tree_home_take(&idx->home);
+    stm_tree_home_take_loaded(&idx->home);
     idx->root_paddr = root_paddr;
     idx->root_gen   = root_gen;
     memcpy(idx->root_csum, expected_csum, 32);

@@ -734,4 +734,75 @@ STM_TEST(fs_stats_wait_for_no_io_of_a_commit) {
     unlink(g_key_path);
 }
 
+/* The room the login's promote pass is judged by is no commit's part way: asked
+ * at a commit's first read or write, it is answered once that commit is done,
+ * with the blocks its sweep freed. */
+typedef struct {
+    stm_sync   *s;
+    pthread_t   committer, asker;
+    atomic_bool asking, answered;
+    bool        started, early;
+    uint64_t    room;
+} room_ctx;
+
+static void *room_asker(void *arg)
+{
+    room_ctx *c = arg;
+    atomic_store(&c->asking, true);
+    c->room = stm_sync_avail_blocks(c->s);
+    atomic_store(&c->answered, true);
+    return NULL;
+}
+
+static void room_io(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    room_ctx *c = ctx;
+    (void)is_write; (void)offset; (void)len;
+    if (c->started || !pthread_equal(pthread_self(), c->committer)) return;
+    c->started = pthread_create(&c->asker, NULL, room_asker, c) == 0;
+    while (c->started && !atomic_load(&c->asking)) (void)sched_yield();
+    const struct timespec t = { 0, 100 * 1000 * 1000 };
+    (void)nanosleep(&t, NULL);
+    c->early = atomic_load(&c->answered);
+}
+
+STM_TEST(fs_room_is_asked_past_a_commit) {
+    make_tmp("room_past_commit");
+    stm_fs_format_opts fo = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fo));
+    stm_fs *fs = NULL;
+    stm_fs_mount_opts mo = rw_mount_opts();
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mo, &fs));
+    static uint8_t buf[256 * 1024];
+    for (int i = 0; i < 2; i++) {        /* the second frees the first's blocks */
+        memset(buf, 0x5E + i, sizeof buf);
+        STM_ASSERT_OK(stm_fs_write(fs, 1, 1, 0, buf, sizeof buf));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+    }
+    room_ctx c;
+    memset(&c, 0, sizeof c);
+    c.s = stm_fs_sync(fs);
+    c.committer = pthread_self();
+    const uint64_t before = stm_sync_avail_blocks(c.s);
+    STM_ASSERT(stm_sync_pending_free_blocks(c.s) > 0);
+    stm_bdev *d = stm_fs_bdev_for_test(fs);
+    const stm_bdev_io_observer ob = { .fn = room_io, .ctx = &c };
+    stm_bdev_set_io_observer_for_test(d, &ob);
+    const stm_status rc = stm_sync_commit(c.s);
+    stm_bdev_set_io_observer_for_test(d, NULL);
+    STM_ASSERT(c.started);
+    pthread_join(c.asker, NULL);
+    const uint64_t after = stm_sync_avail_blocks(c.s);
+    stm_test_info("room %llu before the commit, %llu asked in it, %llu after",
+                  (unsigned long long)before, (unsigned long long)c.room,
+                  (unsigned long long)after);
+    STM_ASSERT_OK(rc);
+    STM_ASSERT(!c.early);
+    STM_ASSERT(after > before);
+    STM_ASSERT_EQ(c.room, after);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
 STM_TEST_MAIN("fs_windows")

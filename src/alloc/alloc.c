@@ -810,13 +810,13 @@ static bool build_crypt_ctx_locked(const stm_alloc *a, stm_btree_crypt_ctx *out)
  *
  * Caller holds a->lock. */
 typedef struct {
-    pending_entry **head;          /* &a->pending_head */
+    pending_entry **head;          /* the pending list */
     uint64_t        root_gen;      /* free_gen to stamp on emitted entries */
-    uint64_t       *count_out;     /* &a->pending_count */
-    uint64_t       *blocks_out;    /* &a->pending_blocks */
+    uint64_t       *count_out;     /* its entries */
+    uint64_t       *blocks_out;    /* and their blocks */
     uint64_t       *seq_io;        /* &a->pending_seq */
-    uint64_t       *allocated_out; /* &a->allocated_blocks (refcount>=1 sum) */
-    uint64_t       *ranges_out;    /* &a->allocated_ranges */
+    uint64_t       *allocated_out; /* blocks of the refcount>=1 entries */
+    uint64_t       *ranges_out;    /* and how many there are */
     uint64_t        cursor;        /* first block past the previous entry */
     uint64_t        singletons;    /* 1-block gaps + 1-block entries */
     stm_status      err;
@@ -866,20 +866,13 @@ static int alloc_pending_rebuild_cb(const void *key, size_t key_len,
     return 0;
 }
 
-/* No pending range and nothing counted: what a load fills in. */
-static void alloc_counts_drop_locked(stm_alloc *a)
+static void pending_entries_free(pending_entry *e)
 {
-    pending_entry *e = a->pending_head;
     while (e) {
         pending_entry *next = e->next;
         free(e);
         e = next;
     }
-    a->pending_head     = NULL;
-    a->pending_count    = 0;
-    a->pending_blocks   = 0;
-    a->allocated_blocks = 0;
-    a->allocated_ranges = 0;
 }
 
 stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
@@ -919,64 +912,66 @@ stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
     s = stm_btree_store_deserialize(loaded, root_paddr, root_gen,
                                     expected_root_csum,
                                     &STM_TREE_HOME_LOAD_VT, &a->home, &cx);
+    /* The pending list and the counters are taken from the tree read before
+     * anything of the handle's is replaced: an entry that cannot be right, or
+     * no memory for one more, fails the load and changes nothing.
+     *
+     * P7-CAS-3 R51 P1-1: the pending ranges are the refcount=0 entries.
+     * alloc_commit's sweep walks the list only, and could not reclaim a range
+     * that survived a prior unmount (one freed by that cycle's auto-GC sweep,
+     * persisted as refcount=0, its in-RAM entry lost). */
+    pending_entry *pending = NULL;
+    uint64_t n_pending = 0, pending_blocks = 0;
+    uint64_t allocated_blocks = 0, allocated_ranges = 0;
+    alloc_pending_rebuild_ctx rctx = {
+        .head       = &pending,
+        .root_gen   = root_gen,
+        .count_out  = &n_pending,
+        .blocks_out = &pending_blocks,
+        .seq_io     = &a->pending_seq,
+        .allocated_out = &allocated_blocks,
+        .ranges_out = &allocated_ranges,
+        .cursor     = a->data_first_block,
+        .singletons = 0,
+        .err        = STM_OK,
+    };
+    if (s == STM_OK)
+        s = stm_btree_mt_scan(loaded, NULL, 0, NULL, 0,
+                              alloc_pending_rebuild_cb, &rctx);
+    if (s == STM_OK) s = rctx.err;
     if (s != STM_OK) {
+        pending_entries_free(pending);
         stm_btree_mt_free(loaded);
-    } else {
-        stm_btree_mt_free(a->tree);
-        a->tree = loaded;
-        alloc_counts_drop_locked(a);
-        stm_tree_home_take(&a->home);
-        a->current_tree_root = root_paddr;
-        a->current_tree_gen  = root_gen;
-        memcpy(a->current_tree_csum, expected_root_csum, 32);
-        /* A loaded tree is NOT dirty — on-disk matches RAM. */
-        a->tree_dirty = false;
-
-        /* P7-CAS-3 R51 P1-1: rebuild pending_head from on-disk
-         * refcount=0 entries. Without this, alloc_commit's sweep
-         * (which walks pending_head only) cannot reclaim PENDING
-         * ranges that survived a prior unmount (e.g., paddrs freed
-         * by the prior cycle's auto-GC sweep, which persisted them
-         * as refcount=0 in the alloc tree but lost the in-RAM
-         * pending_entry on unmount). */
-        alloc_pending_rebuild_ctx rctx = {
-            .head       = &a->pending_head,
-            .root_gen   = root_gen,
-            .count_out  = &a->pending_count,
-            .blocks_out = &a->pending_blocks,
-            .seq_io     = &a->pending_seq,
-            .allocated_out = &a->allocated_blocks,
-            .ranges_out = &a->allocated_ranges,
-            .cursor     = a->data_first_block,
-            .singletons = 0,
-            .err        = STM_OK,
-        };
-        stm_status rs = stm_btree_mt_scan(a->tree, NULL, 0, NULL, 0,
-                                             alloc_pending_rebuild_cb, &rctx);
-        if (rs == STM_OK) rs = rctx.err;
-        if (rs != STM_OK) {
-            /* Free any partially-rebuilt entries; surface the error
-             * to the caller. The tree is still loaded but the
-             * pending list is in an inconsistent state — caller
-             * (typically stm_sync_open) treats this as a mount
-             * failure and discards the handle. */
-            alloc_counts_drop_locked(a);
-            alloc_unlock(a);
-            return rs;
-        }
-        if (rctx.cursor <= a->data_last_block &&
-            a->data_last_block - rctx.cursor == 0u)
-            rctx.singletons++;
-        a->singletons = rctx.singletons;
-#ifdef STRATUM_BUILD_TESTING_HOOKS
-        alloc_check_counters_locked(a, "load");
-#endif
-
-        /* Rebuilt on first query. */
-        accel_invalidate_locked(a);
+        alloc_unlock(a);
+        return s;
     }
+
+    stm_btree_mt_free(a->tree);
+    a->tree = loaded;
+    stm_tree_home_take_loaded(&a->home);
+    pending_entries_free(a->pending_head);
+    a->pending_head     = pending;
+    a->pending_count    = n_pending;
+    a->pending_blocks   = pending_blocks;
+    a->allocated_blocks = allocated_blocks;
+    a->allocated_ranges = allocated_ranges;
+    if (rctx.cursor <= a->data_last_block &&
+        a->data_last_block - rctx.cursor == 0u)
+        rctx.singletons++;
+    a->singletons = rctx.singletons;
+    a->whole_n    = 0;      /* reserves the tree read does not have */
+    a->current_tree_root = root_paddr;
+    a->current_tree_gen  = root_gen;
+    memcpy(a->current_tree_csum, expected_root_csum, 32);
+    /* A loaded tree is NOT dirty — on-disk matches RAM. */
+    a->tree_dirty = false;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    alloc_check_counters_locked(a, "load");
+#endif
+    /* Rebuilt on first query. */
+    accel_invalidate_locked(a);
     alloc_unlock(a);
-    return s;
+    return STM_OK;
 }
 
 stm_status stm_alloc_get_tree_root(const stm_alloc *a,

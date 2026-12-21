@@ -367,12 +367,22 @@ stm_status stm_alloc_roots_load_at(stm_alloc_roots *r,
     stm_tree_home_begin(&r->home, r->boot, r->bdev, 0);
     stm_btree_crypt_ctx cx = make_crypt_ctx(r);
 
-    stm_status ds = stm_btree_store_deserialize(r->tree, root_paddr, root_gen,
-                                                   expected_csum,
-                                                   &STM_TREE_HOME_LOAD_VT, &r->home, &cx);
+    /* The tree read is the whole content, and what was there stays until all of
+     * it is read. */
+    stm_btree_mt *loaded = NULL;
+    stm_btree_opts opts = stm_btree_opts_default();
+    stm_status ds = stm_btree_mt_new(&opts, &loaded);
     if (ds != STM_OK) return ds;
+    ds = stm_btree_store_deserialize(loaded, root_paddr, root_gen, expected_csum,
+                                     &STM_TREE_HOME_LOAD_VT, &r->home, &cx);
+    if (ds != STM_OK) {
+        stm_btree_mt_free(loaded);
+        return ds;
+    }
 
-    stm_tree_home_take(&r->home);
+    stm_btree_mt_free(r->tree);
+    r->tree = loaded;
+    stm_tree_home_take_loaded(&r->home);
     r->root_paddr = root_paddr;
     r->root_gen   = root_gen;
     memcpy(r->root_csum, expected_csum, 32);
