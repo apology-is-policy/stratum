@@ -5,8 +5,8 @@
  * longer reads, a commit that fails at each write in turn, one whose free of
  * the old tree is refused, and a load after a load that failed. After every
  * commit the bootstrap pool holds the nodes the index names as its tree's,
- * and no other. The key schema, the sixth of them, has its own such cases in
- * test_keyschema_tree.c.
+ * and no other. An allocator's commit can be undone as well. The key schema,
+ * the sixth of them, has its own such cases in test_keyschema_tree.c.
  */
 #include "tharness.h"
 
@@ -647,6 +647,139 @@ STM_TEST(tree_home_alloc1_retry_at_a_later_gen) {
     STM_ASSERT_OK(k->verify(e.x));
     th_shut(k, &e);
     unlink(th_path);
+}
+
+/* A commit undone (stm_alloc_tree_undo) names the tree confirmed before it, or
+ * loaded, whose nodes are in use again: no commit of the bootstrap after gives
+ * them to anyone, and the lost tree's nodes are given back. The content is not
+ * undone, and the next commit writes it, though nothing changed since. */
+STM_TEST(tree_home_alloc1_undone_commit) {
+    const th_kind *k = &ALLOC1;
+    for (int loaded = 0; loaded < 2; loaded++) {
+        th_env e;
+        th_open(k, &e, true, "undone");
+        uint64_t root = 0, lost = 0, now = 0, gen = 0;
+        uint8_t  cs[32] = { 0 }, lost_cs[32] = { 0 }, now_cs[32] = { 0 };
+        for (uint32_t i = 0; i < k->n; i++) STM_ASSERT_OK(k->add(e.x, i));
+        STM_ASSERT_OK(k->commit(e.x, 1u, &root, cs));
+        if (loaded) {
+            th_shut(k, &e);
+            th_open(k, &e, false, "undone");
+            STM_ASSERT_OK(k->load(e.x, root, 1u, cs));
+        } else {
+            stm_alloc_tree_confirmed(e.x);
+        }
+        th_nodes had, has;
+        th_named(k, &e, &had);
+        STM_ASSERT(had.n >= k->nodes);
+        STM_ASSERT_OK(k->add(e.x, k->n));
+        STM_ASSERT_OK(k->commit(e.x, 2u, &lost, lost_cs));
+        STM_ASSERT(lost != root);
+        for (int again = 0; again < 2; again++) {      /* the second finds nothing */
+            STM_ASSERT_OK(stm_alloc_tree_undo(e.x, 2u, true));
+            STM_ASSERT_OK(stm_alloc_get_tree_root(e.x, &now, now_cs));
+            STM_ASSERT_OK(stm_alloc_get_tree_gen(e.x, &gen));
+            STM_ASSERT_EQ(now, root);
+            STM_ASSERT_EQ(gen, 1u);
+            STM_ASSERT_MEM_EQ(now_cs, cs, sizeof cs);
+            th_named(k, &e, &has);
+            STM_ASSERT_EQ(has.n, had.n);
+            for (size_t i = 0; i < had.n; i++) STM_ASSERT_EQ(has.p[i], had.p[i]);
+        }
+        STM_ASSERT_OK(stm_bootstrap_commit(e.b, 3u));
+        STM_ASSERT_OK(stm_bootstrap_commit(e.b, 4u));
+        th_one_tree(k, &e);
+
+        STM_ASSERT_EQ(k->count(e.x), k->n + 1u);
+        STM_ASSERT_OK(k->commit(e.x, 5u, &now, now_cs));
+        STM_ASSERT(now != root);
+        STM_ASSERT_OK(stm_bootstrap_commit(e.b, 6u));
+        th_one_tree(k, &e);
+        STM_ASSERT_OK(k->verify(e.x));
+        STM_ASSERT_OK(k->load(e.x, now, 5u, now_cs));
+        STM_ASSERT_EQ(k->count(e.x), k->n + 1u);
+        th_shut(k, &e);
+        unlink(th_path);
+    }
+}
+
+/* An undo that fails part way: one free of the lost tree's is refused (half of
+ * the node is pending already), the others are made. Tried again it is undone;
+ * and if the caller has no cause to by then, the device back in with nothing lost
+ * since, the next commit names another tree all the same, for the nodes freed go
+ * to whoever asks. */
+STM_TEST(tree_home_alloc1_undo_that_fails) {
+    const th_kind *k = &ALLOC1;
+    for (int again = 0; again < 2; again++) {
+        th_env e;
+        th_open(k, &e, true, "noundo");
+        uint64_t root = 0, lost = 0, now = 0;
+        uint8_t  cs[32] = { 0 };
+        for (uint32_t i = 0; i < k->n; i++) STM_ASSERT_OK(k->add(e.x, i));
+        STM_ASSERT_OK(k->commit(e.x, 1u, &root, cs));
+        stm_alloc_tree_confirmed(e.x);
+        STM_ASSERT_OK(k->add(e.x, k->n));
+        STM_ASSERT_OK(k->commit(e.x, 2u, &lost, cs));
+        th_nodes of;
+        th_named(k, &e, &of);
+        const uint64_t half = stm_paddr_make(0, stm_paddr_offset(of.p[of.n / 2u]));
+        STM_ASSERT_OK(stm_bootstrap_free(e.b, half, STM_BOOTSTRAP_NODE_BLOCKS, 2u));
+        STM_ASSERT_ERR(stm_alloc_tree_undo(e.x, 2u, true), STM_EINVAL);
+        stm_bootstrap_unfree(e.b, half, STM_BOOTSTRAP_NODE_BLOCKS);
+        STM_ASSERT_OK(stm_alloc_tree_undo(e.x, 2u, again != 0));
+        STM_ASSERT_OK(k->commit(e.x, 2u, &now, cs));
+        STM_ASSERT(now != lost && now != root);
+        stm_alloc_tree_confirmed(e.x);
+        STM_ASSERT_OK(stm_bootstrap_commit(e.b, 4u));
+        th_one_tree(k, &e);
+        STM_ASSERT_OK(k->add(e.x, k->n + 1u));
+        STM_ASSERT_OK(k->commit(e.x, 5u, &now, cs));
+        STM_ASSERT_OK(k->verify(e.x));
+        STM_ASSERT_EQ(k->count(e.x), k->n + 2u);
+        th_shut(k, &e);
+        unlink(th_path);
+    }
+}
+
+/* A flush that fails as the tree is being written, told of the nodes before it,
+ * is one the tree may have lost them to. */
+typedef struct { stm_bdev *d; unsigned writes; bool in; } mid_tree;
+static void fail_a_flush_mid_tree(void *ctx, bool is_write, uint64_t off, size_t len)
+{
+    (void)off;
+    (void)len;
+    mid_tree *m = ctx;
+    if (!is_write || m->in || m->writes++ != 1) return;
+    m->in = true;
+    stm_bdev_inject_fail_after(m->d, 1);
+    STM_ASSERT_ERR(stm_bdev_fsync(m->d), STM_EIO);
+    m->in = false;
+}
+
+STM_TEST(tree_home_alloc1_flush_lost_mid_tree) {
+    const th_kind *k = &ALLOC1;
+    for (int fails = 0; fails < 2; fails++) {
+        th_env e;
+        th_open(k, &e, true, "midtree");
+        uint64_t root = 0, lost = 0, now = 0;
+        uint8_t  cs[32] = { 0 };
+        for (uint32_t i = 0; i < k->n; i++) STM_ASSERT_OK(k->add(e.x, i));
+        STM_ASSERT_OK(k->commit(e.x, 1u, &root, cs));
+        stm_alloc_tree_confirmed(e.x);
+        STM_ASSERT_OK(stm_bdev_fsync(e.d));
+        STM_ASSERT_OK(k->add(e.x, k->n));
+        mid_tree m = { .d = e.d, .writes = fails ? 0 : 2 };
+        stm_bdev_io_observer ob = { fail_a_flush_mid_tree, &m };
+        stm_bdev_set_io_observer_for_test(e.d, &ob);
+        STM_ASSERT_OK(k->commit(e.x, 2u, &lost, cs));
+        stm_bdev_set_io_observer_for_test(e.d, NULL);
+        STM_ASSERT(m.writes > 2u);
+        STM_ASSERT_OK(stm_alloc_tree_undo(e.x, 2u, false));
+        STM_ASSERT_OK(stm_alloc_get_tree_root(e.x, &now, cs));
+        STM_ASSERT_EQ(now, fails ? root : lost);
+        th_shut(k, &e);
+        unlink(th_path);
+    }
 }
 
 STM_TEST(tree_home_datasets_commit_over_damage)  { th_commit_over_damage(&DATASETS); }

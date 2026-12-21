@@ -794,7 +794,7 @@ static void kt_fail_at_each_write(bool grow)
                               : STM_UB_KEY_SCHEMA_VERSION_TREE;
     const uint32_t is  = grow ? STM_UB_KEY_SCHEMA_VERSION_TREE
                               : STM_UB_KEY_SCHEMA_VERSION;
-    uint32_t retried = 0, failed = 0;
+    uint32_t retried = 0, failed = 0, lost = 0;
     bool fired = true;
     for (int64_t at = 1; fired; at++) {
         STM_ASSERT(at < 200);
@@ -818,6 +818,11 @@ static void kt_fail_at_each_write(bool grow)
             STM_ASSERT(fired);
             failed++;
             s = stm_sync_commit(k.s);
+            if (s == STM_EIO) {         /* the barrier failed: OPEN-BUGS (ev) */
+                lost++;
+                stm_bdev_flush_loss_known(k.d);
+                s = stm_sync_commit(k.s);
+            }
             STM_ASSERT_OK(s);
             if (s == STM_OK) retried++;
         }
@@ -835,6 +840,7 @@ static void kt_fail_at_each_write(bool grow)
     printf("  info: %s: %u failed, %u retried\n", grow ? "grown" : "shrunk",
            failed, retried);
     STM_ASSERT_EQ(retried, failed);
+    STM_ASSERT_EQ(lost, 1u);
     STM_ASSERT(failed > 8u);
 }
 

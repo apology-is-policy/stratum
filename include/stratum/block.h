@@ -169,11 +169,37 @@ stm_status stm_bdev_read (stm_bdev *d, uint64_t offset, void       *buf, size_t 
 STM_MUST_USE
 stm_status stm_bdev_write(stm_bdev *d, uint64_t offset, const void *buf, size_t len);
 
+/* stm_bdev_write of what the caller, told that a flush after it failed, does
+ * not need on the medium: an uberblock's copies, which a quorum of the devices
+ * stands for. A flush that fails with nothing else in flight is its caller's
+ * to answer for and fails no later barrier (stm_bdev_barrier_defer_end). */
+STM_MUST_USE
+stm_status stm_bdev_write_vouched(stm_bdev *d, uint64_t offset, const void *buf,
+                                  size_t len);
+
 STM_MUST_USE
 stm_status stm_bdev_fsync    (stm_bdev *d);
 
 STM_MUST_USE
 stm_status stm_bdev_fdatasync(stm_bdev *d);
+
+/* Ask the system to forget what it caches of the device, so that the next
+ * read is the medium's: pages an fsync failed on read as written, and no later
+ * fsync writes them. After an fsync, for a page not written yet stays; an fsync
+ * or fdatasync that fails does it itself. A hint, and Linux's alone: macOS is
+ * asked nothing, so pages a flush failed on go on reading as written there,
+ * and so do a virtual disk's in its host's cache, which no guest can drop. */
+void stm_bdev_drop_cached(stm_bdev *d);
+
+/* For what opens a device to write, before its first read: flush it and drop
+ * what is cached of it, so that what is read, and written over for it, is what
+ * a power loss would leave. A process that died before its flush leaves pages
+ * that read as written, and so does a flush that failed. A flush that fails
+ * here is no answer: what it lost is forgotten, and the device's next writes
+ * say whether it takes any. Nothing on a read-only handle, nor when nothing
+ * was written through this one since the last (what was submitted counts from
+ * its submission: call this after its completion). */
+void stm_bdev_settle(stm_bdev *d);
 
 STM_MUST_USE
 stm_status stm_bdev_discard  (stm_bdev *d, uint64_t offset, uint64_t len);
@@ -181,21 +207,40 @@ stm_status stm_bdev_discard  (stm_bdev *d, uint64_t offset, uint64_t len);
 /* CF-4 B barrier-defer window. While armed, stm_bdev_fsync / _fdatasync
  * record "barrier pending" and return STM_OK without touching the device;
  * _end issues ONE real flush iff anything was deferred, then disarms.
+ * It fails STM_EIO once an fsync or fdatasync has failed, its own or another's,
+ * with a write in flight that nobody vouched for (stm_bdev_write_vouched): a
+ * system says once that a write was lost, to the flush that comes first, so no
+ * later flush can speak for the writes before that one (OPEN-BUGS (eu)). Every
+ * _end after it fails too (OPEN-BUGS (ev)), until stm_bdev_settle or
+ * stm_bdev_flush_loss_known. And this one alone fails when any flush failed since
+ * _begin, though somebody vouched for all that was in flight: that flush was told
+ * of this window's writes, and this one's was not.
  * _cancel disarms without I/O (correct only when nothing the caller wrote
  * inside the window can be named by durable state — the commit error path,
  * where the final uberblock never lands and the fs wedges).
  *
  * Single-armer contract: exactly one arming site (stm_sync_commit), which
- * runs under fs->global EX + s->lock; no other thread issues fsyncs on the
- * pool's devices while a commit is in flight (mirror_write / evacuation
- * serialize behind the same locks). The flags are atomics as belt-and-
- * braces for visibility, not as a concurrency license. Covers only the
+ * runs under fs->global EX + s->lock. Mirror writes and evacuation flush behind
+ * the same locks; an allocator opened to be attached to the pool does not
+ * (stm_bootstrap_open settles its device), and may beside a commit: a flush and
+ * the account of it are one step to every other. Covers only the
  * synchronous facade; stm_bdev_submit_fsync is not gated (no commit-path
  * caller). */
 void       stm_bdev_barrier_defer_begin (stm_bdev *d);
 STM_MUST_USE
 stm_status stm_bdev_barrier_defer_end   (stm_bdev *d);
 void       stm_bdev_barrier_defer_cancel(stm_bdev *d);
+/* The caller knows each write a flush that failed may have lost, and answers
+ * for them: the barriers from here on need not. Not for one still being made by
+ * another thread, which no flush has failed yet. */
+void       stm_bdev_flush_loss_known(stm_bdev *d);
+/* How many flushes failed that way so far: what was written before the last of
+ * them, and no flush had passed over, may be on no medium, whoever answers. */
+uint64_t   stm_bdev_flush_losses(const stm_bdev *d);
+/* How many flushes failed so far, whatever was in flight and whoever asked: one
+ * that writes and then flushes, with no barrier, has lost nothing to another's
+ * if this is as it was before the first write. */
+uint64_t   stm_bdev_flush_fails(const stm_bdev *d);
 bool       stm_bdev_barrier_defer_armed (const stm_bdev *d);
 
 /* Grow only. Returns STM_ENOTSUPPORTED for non-file backends. Not concurrent
@@ -275,6 +320,8 @@ stm_status stm_bdev_submit_write(stm_bdev *d, uint64_t offset,
                                  const void *buf, size_t len,
                                  stm_bdev_completion_cb cb, void *user);
 
+/* A failure of it is told to its callback alone: no later barrier fails for it
+ * (stm_bdev_barrier_defer_end), and nothing cached is dropped. */
 STM_MUST_USE
 stm_status stm_bdev_submit_fsync(stm_bdev *d,
                                  stm_bdev_completion_cb cb, void *user);
