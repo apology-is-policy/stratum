@@ -1529,7 +1529,7 @@ checkpoint records below remain historical.
   rename / create_clone) — closes a confused-deputy attack
   vector where forged property lines could be injected via
   newline-bearing dataset names. Forward-notes accumulated
-  through R99: paginated readdir for >1024 datasets;
+  through R99: paginated readdir for >1024 datasets (since built: /ctl pages by id);
   dataset.tla::Name spec extension; concurrent-accept
   attach-vs-vops race + R94 P2-1 stat-after-mutation class.
 
