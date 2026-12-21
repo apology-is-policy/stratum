@@ -104,6 +104,14 @@ typedef struct {
      * its RO opt through to both. Pools mounted read/write leave
      * this false. */
     bool            read_only;
+
+    /* The devices of the pool that are no slot of this roster, as
+     * stm_sync_scan_roster found them: the one a remove leaves, one of an
+     * add that was not acknowledged. The open only reads them, to judge by
+     * all the scan judged by; without them it can refuse what the scan
+     * answered. Borrowed, as devices[].bdev. */
+    size_t          beside_count;
+    stm_bdev       *beside[STM_POOL_DEVICES_MAX];
 } stm_pool_open_opts;
 
 /*
@@ -157,6 +165,9 @@ size_t                   stm_pool_device_count(const stm_pool *p);
 size_t                   stm_pool_live_device_count(const stm_pool *p);
 
 stm_bdev *               stm_pool_device_bdev(stm_pool *p, uint16_t device_id);
+/* stm_pool_open_opts.beside: how many, and the i-th (NULL past the last). */
+size_t                   stm_pool_beside_count(const stm_pool *p);
+stm_bdev *               stm_pool_beside(const stm_pool *p, size_t i);
 const stm_pool_device *  stm_pool_device_info(const stm_pool *p, uint16_t device_id);
 
 /* Pool UUID (2× uint64, little-endian on disk). Pointer is valid for

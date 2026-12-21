@@ -7293,8 +7293,10 @@ static void scan_add_leg(int mode)
         STM_ASSERT_EQ(own.device_count, (size_t)2);
         uint64_t w0 = total_writes1(h[0]) + total_writes1(h[1]);
         stm_status ost = STM_OK;
+        /* Device 2 not handed in may hold the final device 0 shows, which
+         * carries the three: the two are not the pool's roster. */
         STM_ASSERT_EQ(open_scanned_st(&own, &ost), 0u);
-        STM_ASSERT_ERR(ost, STM_EIO);
+        STM_ASSERT_ERR(ost, STM_ECORRUPT);
         STM_ASSERT_EQ(total_writes1(h[0]) + total_writes1(h[1]) - w0, 0u);
         st = stm_sync_scan_roster(h, 2, NULL, &two, &auth2);
         stm_test_info("[%s] scan without device 2: %d", tag[mode], (int)st);
@@ -11363,9 +11365,70 @@ STM_TEST(sync_multi_an_open_never_passes_over_a_commit_one_slot_of_which_is_dama
         optsn(&o, b, 3);
         unsigned seen = 0;
         damaged_opens(&o, b, 3, 3, dp, &seen);
-        STM_ASSERT_EQ(seen, torn ? 0x7u : 0x5u);
+        STM_ASSERT_EQ(seen, 0x7u);
         v5_close(3, b);
     }
+}
+
+/* Past the tolerance no device shows such a commit, and the open must not answer an
+ * older one in its place (votes 208, 213; quorum_above_buggy.cfg). Of the two that
+ * hold it, device 2 is away and device 1's slot damaged: a quorum of three that may
+ * hold a commit of gen 3. The scan, a read-only open and a dead open refuse, writing
+ * nothing; with device 2 back the open answers it. Control: device 1's slot reads. */
+STM_TEST(sync_multi_an_open_refuses_where_a_commit_no_device_shows_could_be) {
+    stm_bdev *b[3] = {0};
+    v5_open("above", 3, b);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = v5_sync(3, b, &p, &a);                           /* 1 */
+    uint64_t dp = 0, auth = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+    STM_ASSERT_OK(commit_failing_on(s, b, 3, 3, 0x1u));            /* 2, 3 */
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    stm_pool_open_opts o;
+    for (int torn = 0; torn < 2; torn++) {
+        if (torn) {
+            stm_bdev_close(b[1]);                       /* it was read-only */
+            stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+            STM_ASSERT_OK(stm_bdev_open(g_v5_paths[1], &bo, &b[1]));
+            tear_gen(b[1], 3);
+        }
+        const uint64_t w0 = v5_writes(2, b);
+        stm_status st = stm_sync_scan_roster(b, 2, NULL, &o, &auth);
+        stm_test_info("without device 2, slot torn %d: the scan %d", torn, (int)st);
+        if (torn) STM_ASSERT_ERR(st, STM_EIO);
+        else STM_ASSERT(st == STM_OK && auth == 3u);
+        STM_ASSERT_EQ(v5_writes(2, b), w0);
+        for (int dead = 0; dead < 1 + torn; dead++) {
+            for (size_t i = 0; i < 2; i++) {
+                stm_bdev_close(b[i]);
+                stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+                bo.read_only = !dead;
+                STM_ASSERT_OK(stm_bdev_open(g_v5_paths[i], &bo, &b[i]));
+            }
+            optsn(&o, b, 3);
+            o.devices[2].bdev = NULL;
+            o.devices[2].state = STM_DEV_STATE_FAULTED;
+            o.read_only = !dead;
+            reopen_pool(&o, &p, &a);
+            st = dead ? stm_sync_open_dead(p, a, make_wk(), NULL, NULL, 4u, 1, NULL, &s)
+                      : stm_sync_open(p, a, make_wk(), NULL, NULL, &s);
+            stm_test_info("the %s open %d", dead ? "dead" : "read-only", (int)st);
+            STM_ASSERT_EQ((int)st, torn ? (int)STM_EIO : (int)STM_OK);
+            STM_ASSERT_EQ(v5_writes(2, b), 0u);
+            drop_sync(&s);
+            drop_alloc(&a);
+            drop_pool(&p);
+        }
+    }
+    STM_ASSERT_OK(stm_sync_scan_roster(b, 3, NULL, &o, &auth));
+    STM_ASSERT_EQ(auth, 3u);
+    unsigned seen = 0;
+    damaged_opens(&o, b, 3, 3, dp, &seen);
+    STM_ASSERT_EQ(seen, 0x7u);
+    v5_close(3, b);
 }
 
 /* The same where a roster change was cut (review ex r3 P2-2). Five devices, 4 dead: a
@@ -11411,7 +11474,7 @@ STM_TEST(sync_multi_a_cut_remove_and_one_damaged_slot_still_open) {
     STM_ASSERT_EQ((int)o.devices[4].state, (int)STM_DEV_STATE_REMOVED);
     unsigned seen = 0;
     damaged_opens(&o, b, 4, 4, 0, &seen);
-    STM_ASSERT_EQ(seen, 0xBu);
+    STM_ASSERT_EQ(seen, 0xFu);
     v5_close(5, b);
 }
 
@@ -11421,15 +11484,13 @@ STM_TEST(sync_multi_a_cut_remove_and_one_damaged_slot_still_open) {
  * that slot for the final, the old one's as a device handed in that is no slot of
  * its own (far_hidden): counted for one of them, the scan had two answers or none. */
 STM_TEST(sync_multi_an_added_device_whose_one_slot_is_damaged_leaves_a_pool_that_opens) {
-    static const struct { size_t nd; unsigned miss, seen; } leg[] = {
-        { 6, 0x18u, 0x1Fu }, { 4, 0x4u, 0x7u },
-    };
+    static const struct { size_t nd; unsigned miss; } leg[] = { { 6, 0x18u }, { 4, 0x4u } };
     for (size_t l = 0; l < 2; l++) {
         const size_t nd = leg[l].nd;
         stm_bdev *b[6] = {0};
         uint64_t dp = 0, auth = 0;
         STM_ASSERT_OK(roster_change("adddamaged", b, nd, true, leg[l].miss, &dp));
-        hide_gen(b[nd - 1], 3);
+        tear_gen(b[nd - 1], 3);
         stm_pool_open_opts o;
         stm_status st = stm_sync_scan_roster(b, nd, NULL, &o, &auth);
         stm_test_info("an add to %zu: the scan %d, gen %llu, %zu slots", nd - 1, (int)st,
@@ -11439,7 +11500,7 @@ STM_TEST(sync_multi_an_added_device_whose_one_slot_is_damaged_leaves_a_pool_that
         STM_ASSERT_EQ((size_t)o.device_count, nd);
         unsigned seen = 0;
         damaged_opens(&o, b, nd, 3, dp, &seen);
-        STM_ASSERT_EQ(seen, leg[l].seen);
+        STM_ASSERT_EQ(seen, (1u << nd) - 1u);
         v5_close(nd, b);
     }
 }
@@ -11980,12 +12041,12 @@ STM_TEST(sync_multi_two_devices_and_one_damaged_slot_open) {
  * 3 on devices 1 and 2, which frees the final's tree, and the next reservation
  * at 4 reaches device 1 alone. Devices 0 and 1 handed in without 2, device 1's
  * slot of 3 hidden: the final has one holder and one hidden slot of a
- * quorum of two, and the pick takes it. The open must refuse, writing nothing:
- * the scan of its handles answers the roster of three (hide4 false), and where
- * device 0's slot of 4 does not read either, no roster of three answers and
- * its refusal, which could be over a commit, refuses the scan (sync_poisons;
- * roster_two_nopoison_buggy.cfg). Control: the remove acknowledged, the same
- * two open. */
+ * quorum of two. The open must refuse, writing nothing: at 4 device 1 holds the
+ * reservation of the three, which device 2 may hold too, so its pick takes that,
+ * another roster's, device 0's slot of 4 read or not (hide4). (Looking no higher
+ * than the gen both devices reach, the pick took the final, and the scan of its
+ * handles refused it: roster_two_nopoison_buggy.cfg.) Control: the remove
+ * acknowledged, the same two open. */
 STM_TEST(sync_multi_two_devices_never_open_a_final_another_roster_freed) {
     for (int leg = 0; leg < 3; leg++) {
         const bool control = leg == 2, hide4 = leg == 1;
@@ -12035,7 +12096,7 @@ STM_TEST(sync_multi_two_devices_never_open_a_final_another_roster_freed) {
         if (control) {
             STM_ASSERT_OK(st);
         } else {
-            STM_ASSERT_ERR(st, STM_EIO);
+            STM_ASSERT_ERR(st, STM_ECORRUPT);
             STM_ASSERT_EQ(v5_writes(3, b) - w0, 0u);
         }
         drop_sync(&s);
@@ -12598,15 +12659,16 @@ STM_TEST(sync_multi_an_open_stops_where_no_quorum_is_left) {
 }
 
 /* An open writes first where another content of the gen stands, next where a
- * slot may hide a vote, then the rest: its level, and its claim. */
+ * slot may hide a vote, then the rest: its level, and its claim. (Of four: of
+ * three those two could be a quorum, and the open would take that content.) */
 STM_TEST(sync_multi_an_open_writes_first_where_another_content_stands) {
     static cut_log l;
     for (int planted = 0; planted < 2; planted++) {
-        stm_bdev *b[3] = {0};
-        v5_open("rival", 3, b);
+        stm_bdev *b[4] = {0};
+        v5_open("rival", 4, b);
         stm_pool *p = NULL;
         stm_alloc *a = NULL;
-        stm_sync *s = v5_sync(3, b, &p, &a);                       /* 1 */
+        stm_sync *s = v5_sync(4, b, &p, &a);                       /* 1 */
         drop_sync(&s);
         drop_alloc(&a);
         drop_pool(&p);
@@ -12624,31 +12686,31 @@ STM_TEST(sync_multi_an_open_writes_first_where_another_content_stands) {
         cut_dev d[CUT_DEVS];
         stm_bdev_io_observer o[CUT_DEVS];
         stm_pool_open_opts po;
-        optsn(&po, b, 3);
-        cut_log_begin(&l, b, 3, d, o);
+        optsn(&po, b, 4);
+        cut_log_begin(&l, b, 4, d, o);
         reopen_pool(&po, &p, &a);
         STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
         cut_log_end(&l);
-        static const size_t want[2][2][3] = { { { 0, 1, 2 }, { 0, 1, 2 } },
-                                              { { 2, 0, 1 }, { 2, 1, 0 } } };
+        static const size_t want[2][2][4] = { { { 0, 1, 2, 3 }, { 0, 1, 2, 3 } },
+                                              { { 2, 0, 1, 3 }, { 2, 1, 0, 3 } } };
         for (uint64_t g = 1; g < 3; g++) {
-            size_t order[3] = {0}, n = 0;
+            size_t order[4] = {0}, n = 0;
             for (size_t j = 0; j < l.n; j++) {
                 bool met = l.w[j].gen != g;
                 for (size_t k = 0; k < n; k++) met |= order[k] == l.w[j].dev;
                 if (!met) order[n++] = l.w[j].dev;
             }
-            stm_test_info("[planted %d] gen %llu: devices %zu, %zu, %zu", planted,
-                          (unsigned long long)g, order[0], order[1], order[2]);
-            STM_ASSERT_EQ(n, 3u);
-            for (size_t k = 0; k < 3; k++)
+            stm_test_info("[planted %d] gen %llu: devices %zu, %zu, %zu, %zu", planted,
+                          (unsigned long long)g, order[0], order[1], order[2], order[3]);
+            STM_ASSERT_EQ(n, 4u);
+            for (size_t k = 0; k < 4; k++)
                 STM_ASSERT_EQ(order[k], want[planted][g - 1][k]);
         }
         cut_log_free(&l);
         drop_sync(&s);
         drop_alloc(&a);
         drop_pool(&p);
-        v5_close(3, b);
+        v5_close(4, b);
     }
 }
 

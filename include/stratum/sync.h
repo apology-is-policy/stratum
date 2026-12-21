@@ -346,12 +346,12 @@ stm_status stm_sync_open(stm_pool *p, stm_alloc *a,
  * and version stay 0 otherwise. A multi-device pool's STM_EIO for an
  * unknown vote leaves gen 0: the refusal is the pool's, not one copy's.
  * With more than one device handle the open also runs
- * stm_sync_scan_roster's rule over its handles and refuses, writing
- * nothing, with that scan's refusal, or STM_EIO when the content its pick
- * took is not one that scan answers (OPEN-BUGS (aw), roster.tla
- * PlainChecks): an older roster a
- * disk left behind could otherwise mount below a commit another
- * roster's quorum acknowledged. An uberblock could have been acknowledged
+ * stm_sync_scan_roster's rule over its handles, those the pool was opened
+ * beside among them (stm_pool_open_opts), and refuses, writing nothing,
+ * with that scan's refusal, or STM_EIO when the content its pick took is
+ * not one that scan answers (OPEN-BUGS (aw), roster.tla PlainChecks): an
+ * older roster a disk left behind could otherwise mount below a commit
+ * another roster's quorum acknowledged. An uberblock could have been acknowledged
  * only by a quorum of the roster it carries (roster.tla OwnRoster). When
  * nothing at the gen it takes could have been, the pick mounts the tree of
  * the newest gen below where one could have been, stamped with the gen it
@@ -468,12 +468,12 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
  * roster, each bdev the matched handle, or NULL with a live slot presented
  * FAULTED (stm_pool_open admits a live slot without a device only so, and
  * the open reads it as the roster the answer carries: OPEN-BUGS (an));
- * read_only false, the caller's to set; a handle no slot matches is left
- * out. out_auth_gen, if
+ * read_only false, the caller's to set; a handle of the pool that no slot
+ * matches in `beside`, which the open reads: leave it there and the handle
+ * open, or the open can refuse what the scan answered. out_auth_gen, if
  * not NULL: the gen the open would take (the session's; the tree it mounts
  * may be a lower gen's, sync_pick_canonical's step-down). why: as
- * stm_sync_open_ex's, for
- * the refusal returned.
+ * stm_sync_open_ex's, for the refusal returned.
  *   STM_EINVAL   devs or out NULL, ndevs 0 or over STM_POOL_DEVICES_MAX, a
  *                NULL handle, handles of two pools or two of one device.
  *   STM_ENOENT   no device holds an uberblock; a device's scan refusal
