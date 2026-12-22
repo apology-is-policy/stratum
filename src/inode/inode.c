@@ -1543,6 +1543,8 @@ stm_status stm_inode_orphan_doom(stm_inode_index *idx, uint64_t dataset_id,
         s = STM_ENOENT;
     if (s == STM_OK)
         s = in_orphan_may_go_locked(idx, dataset_id, ino, &v, creator);
+    if (s == STM_OK && stm_load_le64(v.si_gen) == UINT64_MAX)
+        s = STM_ECORRUPT;               /* no generation comes after it */
     if (s == STM_OK) {
         v.si_gen = stm_store_le64(in_gen_next(find_dsstate(idx, dataset_id),
                                               stm_load_le64(v.si_gen)));

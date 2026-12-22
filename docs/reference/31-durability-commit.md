@@ -235,7 +235,8 @@ lean on them):
 **Epochs and claims.** An epoch is the span between two commits.
 `fs_admit_reset` starts one after every successful commit: it reads what
 the pool has available to the next commit (`stm_sync_meta_avail`: nodes,
-whole groups, holes), the units commit windows hold (`stm_sync_meta_held_units`),
+whole groups, holes), the store copies held (`stm_sync_meta_held_units`: the
+units commit windows wrote or the mount loaded),
 every store's size (`stm_sync_meta_store_sizes`), the free data runs, and
 every present dataset's engine debt (`stm_btree_engine_debt_get`: the tree's
 height, internal nodes, leaves, messages at rest). The debts are read
@@ -270,9 +271,10 @@ What is dropped (extent records, engine nodes) can add to the snapshots' dead
 lists, and those are bounded: the epoch's drops count for no more than the
 lists of each dataset's newest snapshot could still take as it began
 (`stm_snapshot_index_store_bytes`), and for nothing where the pool has no
-snapshot. A snapshot taken in the epoch claims its lists full; one deleted
-hands its lists to an older one, the two together to no more than one
-snapshot's lists hold.
+snapshot. That holds for the whole epoch, as the store's bytes and that room
+together never grow: a drop turns room into bytes, a delete hands the lists to
+the snapshot before, a rollback frees the lists it empties. A snapshot taken in
+the epoch claims an entry with its lists full.
 
 An admission is made inside the op's mutation span, as it begins
 (`fs_txn_begin_claim`), or under `fs->global` EX. A commit waits out every

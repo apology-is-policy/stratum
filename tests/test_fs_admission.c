@@ -784,6 +784,18 @@ STM_TEST(fs_a_credited_rollback_refused_at_its_swap_keeps_the_old_price) {
     unlink(g_key_path);
 }
 
+/* Take one of the large attributes fill_to_the_wall wrote back out of w: a
+ * whole group or so off the wall. */
+static void off_the_wall(stm_fs *fs, uint64_t w, uint64_t wroot, char prefix)
+{
+    uint64_t holder = 0;
+    STM_ASSERT_OK(stm_fs_lookup(fs, w, wroot, (const uint8_t *)&prefix, 1,
+                                &holder));
+    STM_ASSERT_OK(stm_fs_removexattr(fs, w, holder, (const uint8_t *)"user.0",
+                                     6));
+    for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(fs));
+}
+
 /* Frees the credit counted on that do not land, past what the admission can
  * spare, would leave the next epoch short of the reserve the rollback's
  * commit was floored on: with every free failing, the rollback stops wedged
@@ -925,13 +937,14 @@ STM_TEST(fs_a_credited_rollback_stands_on_frees_it_cannot_read) {
 
 /* With one free failed and the gain unread, the credit loses one node and
  * one group (the most a failed free can cost it) and the rollback still
- * goes through at the wall. */
+ * goes through where it has them to spare. */
 STM_TEST(fs_a_credited_rollback_bounds_a_failed_free_it_cannot_read) {
     stm_fs *fs = NULL;
     uint64_t d = 0, droot = 0, w = 0, wroot = 0, snap = 0, m = 0, h = 0;
     rb_credit_pool(&fs, &d, &droot, &w, &wroot, &snap, &m, "rb_unread_one",
                    100u, 300u);
     if (!fs) return;
+    off_the_wall(fs, w, wroot, 'a');
     stm_fs_leave_next_rollback_gain_unread_for_test(fs);
     stm_fs_fail_rollback_node_frees_for_test(fs, STM_ENOMEM, 1u, 1u);
     STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, d, snap, false));

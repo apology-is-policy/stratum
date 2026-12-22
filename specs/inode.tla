@@ -227,7 +227,7 @@ ASSUME /\ Inos # {}
        /\ BuggyRollbackRewindsNextIno \in BOOLEAN
        \* The rollback model restores the identity state only (state, gen,
        \* nlink, cvers, ever_linked); the inline shadows are not snapshotted.
-       /\ EnableRollbackModel => (~EnableInlineDataModel /\ ~EnableOrphanModel)
+       /\ EnableRollbackModel => ~EnableInlineDataModel
        /\ EnableRetireModel \in BOOLEAN
        /\ BuggyRetireMax \in BOOLEAN
        /\ BuggyRollbackIgnoresRetiredGen \in BOOLEAN

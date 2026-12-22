@@ -2486,7 +2486,9 @@ STM_TEST(inode_a_doomed_orphan_is_nobodys_by_the_number_it_had) {
 
     const uint64_t freed = stm_inode_left_freed(idx);
     STM_ASSERT_OK(stm_inode_orphan_doom(idx, 1, ino, &gen));
-    STM_ASSERT_TRUE(stm_inode_left_freed(idx) != freed);
+    STM_ASSERT_EQ(stm_inode_left_freed(idx), freed);    /* no room by itself */
+    stm_inode_left_went(idx);
+    STM_ASSERT_EQ(stm_inode_left_freed(idx), freed + 1u);
     STM_ASSERT_FALSE(stm_inode_anon_gen(idx, 1, ino, &none));
     STM_ASSERT_EQ(stm_inode_handles_for_test(idx), (size_t)0);
     STM_ASSERT_ERR(stm_inode_open_ref_locked(idx, 1, ino, gen, &v), STM_ESTALE);

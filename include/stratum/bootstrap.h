@@ -318,7 +318,7 @@ stm_status stm_bootstrap_free(stm_bootstrap *a, uint64_t paddr, uint32_t nblocks
  * exactly that range: a tree that holds it was loaded, so the commit that
  * freed it is not the one the pool stands at. The range is allocated again as
  * if never freed, but for the list of units held (stm_bootstrap_free took it
- * off; nothing puts it back). Outside an armed commit; or in one armed at the
+ * off; stm_bootstrap_hold_unit puts it back). Outside an armed commit; or in one armed at the
  * very gen the free is stamped with, a failed commit tried again, which takes no
  * such unit for free (above).
  */
@@ -473,10 +473,18 @@ stm_status stm_bootstrap_freed_gain(const stm_bootstrap *a, uint64_t free_gen,
                                     uint64_t *out_nodes, uint64_t *out_groups);
 
 /*
- * The units (eight-node runs) commit windows have reserved since open and
- * still hold, and how many of them are aligned groups: store copies, each
- * freed by the commit that next rewrites its store. A cancelled window
- * empties the count; a unit reserved outside a window is not in it.
+ * The unit at `paddr` is a store's copy, loaded or gone back to: it counts as
+ * one a commit window reserved (stm_bootstrap_held_units). Nothing where it is
+ * counted already or is not allocated whole.
+ */
+void stm_bootstrap_hold_unit(stm_bootstrap *a, uint64_t paddr);
+
+/*
+ * The units (eight-node runs) commit windows have reserved since open, or a
+ * load found (stm_bootstrap_hold_unit), and still hold, and how many of them
+ * are aligned groups: store copies, each freed by the commit that next
+ * rewrites its store. A cancelled window empties its own; a unit reserved
+ * outside a window and never held so is not in it.
  * Asked outside a window. The caller excludes commits.
  */
 void stm_bootstrap_held_units(const stm_bootstrap *a, uint64_t *out_units,

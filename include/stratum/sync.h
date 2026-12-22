@@ -641,8 +641,8 @@ stm_status stm_sync_meta_avail(stm_sync *s, uint64_t *out_nodes,
                                uint64_t *out_groups, uint64_t *out_holes);
 
 /*
- * Device 0's store units commits wrote since open and still hold, and
- * the aligned ones among them (stm_bootstrap_held_units). Takes the pool
+ * Device 0's store units commits wrote, or the mount loaded, and still hold,
+ * and the aligned ones among them (stm_bootstrap_held_units). Takes the pool
  * lock shared and s->lock.
  */
 STM_MUST_USE

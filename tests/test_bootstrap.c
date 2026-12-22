@@ -1571,17 +1571,63 @@ static void commit_window(stm_bootstrap *a, uint64_t gen)
     stm_bootstrap_commit_defer_finalize(a);
 }
 
-/* A node the last commit freed in a group not whole: a commit leaves it alone
- * and breaks a whole group; one that fills takes each of them first, so its
- * singles break none until the view has none but whole ones. */
-STM_TEST(bootstrap_window_fill_takes_the_last_commits_frees_first) {
-    make_tmp("bn_fill");
+/* A store's copy a mount loads counts as held as one a window reserved does:
+ * once, while it is allocated whole, and until it is freed. */
+STM_TEST(bootstrap_a_loaded_unit_is_held) {
+    make_tmp("bn_loaded");
+    stm_bdev *d = open_fresh_device();
+    stm_bootstrap *a = make_fresh_alloc(d);
+    uint64_t u[2] = {0}, one = 0, n = 9, al = 9;
+    stm_bootstrap_commit_defer_begin(a, 1);
+    for (size_t i = 0; i < 2u; i++)
+        STM_ASSERT_OK(stm_bootstrap_reserve(a, STM_BOOTSTRAP_UNIT_BLOCKS, 0, &u[i]));
+    STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &one));
+    STM_ASSERT_OK(stm_bootstrap_commit(a, 1));
+    STM_ASSERT_OK(stm_bootstrap_commit_defer_stage(a));
+    stm_bootstrap_commit_defer_finalize(a);
+    stm_bootstrap_held_units(a, &n, &al);
+    STM_ASSERT_TRUE(n == 2u && al == 2u);
+    stm_bootstrap_hold_unit(a, u[0]);           /* counted already */
+    stm_bootstrap_held_units(a, &n, &al);
+    STM_ASSERT_EQ(n, 2u);
+    stm_bootstrap_close(a);
+
+    STM_ASSERT_OK(stm_bootstrap_open(d, &a));
+    stm_bootstrap_held_units(a, &n, &al);
+    STM_ASSERT_EQ(n, 0u);
+    for (size_t i = 0; i < 4u; i++) stm_bootstrap_hold_unit(a, u[i & 1u]);
+    stm_bootstrap_hold_unit(a, one);            /* seven of its eight are free */
+    stm_bootstrap_hold_unit(a, u[1] + 64u * STM_BOOTSTRAP_UNIT_BLOCKS);
+    stm_bootstrap_held_units(a, &n, &al);
+    STM_ASSERT_TRUE(n == 2u && al == 2u);
+    STM_ASSERT_OK(stm_bootstrap_free(a, u[0], STM_BOOTSTRAP_UNIT_BLOCKS, 2));
+    stm_bootstrap_held_units(a, &n, &al);
+    STM_ASSERT_EQ(n, 1u);
+
+    /* The mount's sweep frees the other: nobody names it. */
+    uint64_t freed = 0;
+    STM_ASSERT_OK(stm_bootstrap_reconcile_begin(a));
+    STM_ASSERT_OK(stm_bootstrap_reconcile_mark(a, one, TEST_NODE_BLOCKS));
+    STM_ASSERT_OK(stm_bootstrap_reconcile_end(a, &freed));
+    STM_ASSERT_EQ(freed, 8u);
+    stm_bootstrap_held_units(a, &n, &al);
+    STM_ASSERT_EQ(n, 0u);
+    stm_bootstrap_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* Nodes the last commit freed in groups not whole, no other there clear: a
+ * commit leaves them alone and breaks a whole group; one that fills takes them
+ * all first, and breaks one only then. */
+static void window_fill_leg(bool fill)
+{
+    make_tmp(fill ? "bn_fill" : "bn_no_fill");
     stm_bdev *d = open_fresh_device();
     stm_bootstrap *a = make_fresh_alloc(d);
     uint64_t p[16];
     for (uint32_t i = 0; i < 16; i++)
         STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &p[i]));
-    const uint64_t base = p[0];
     const uint32_t freed[] = { 2u, 5u, 9u };
     commit_window(a, 1);
     for (size_t i = 0; i < 3u; i++)
@@ -1590,36 +1636,42 @@ STM_TEST(bootstrap_window_fill_takes_the_last_commits_frees_first) {
     uint64_t n0 = 0, g0 = 0, n = 0, g = 0, h = 99, q = 0;
     stm_bootstrap_commit_fill(a);               /* no window: nothing */
     stm_bootstrap_commit_defer_begin(a, 2);
+    if (fill) stm_bootstrap_commit_fill(a);
     STM_ASSERT_OK(stm_bootstrap_avail(a, 2, &n0, &g0, &h));
-    STM_ASSERT_EQ(h, 0u);                       /* none is clear */
-    STM_ASSERT_EQ(n0 - 8u * g0, (uint64_t)TEST_EXPECTED_NODES % 8u + 3u);
+    const uint64_t tail = (uint64_t)TEST_EXPECTED_NODES % 8u;
+    STM_ASSERT_EQ(h, tail);
+    STM_ASSERT_EQ(n0 - 8u * g0, tail + 3u);
+    unsigned got = 0;
+    for (uint64_t i = 0; i < tail + 3u; i++) {
+        STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q));
+        for (size_t k = 0; k < 3u; k++)
+            if (q == p[freed[k]]) got |= 1u << k;
+        STM_ASSERT_OK(stm_bootstrap_avail(a, 2, &n, &g, &h));
+        STM_ASSERT_EQ(n, n0 - 1u - i);
+        STM_ASSERT_EQ(g, fill || i < tail ? g0 : g0 - 1u);
+    }
+    STM_ASSERT_EQ(got, fill ? 7u : 0u);
     STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q));
-    STM_ASSERT_TRUE(node_of(q, base) >= 16u);
     STM_ASSERT_OK(stm_bootstrap_avail(a, 2, &n, &g, &h));
     STM_ASSERT_EQ(g, g0 - 1u);
-    stm_bootstrap_commit_defer_cancel(a);
 
-    STM_ASSERT_OK(stm_bootstrap_free(a, q, TEST_NODE_BLOCKS, 2));
-    stm_bootstrap_commit_defer_begin(a, 2);
-    stm_bootstrap_commit_fill(a);
-    STM_ASSERT_OK(stm_bootstrap_avail(a, 2, &n0, &g0, &h));
-    bool got[16] = { false };
-    for (size_t i = 0; i < 3u; i++) {
+    /* It is one window's: the next one leaves such a node alone again. */
+    stm_bootstrap_commit_defer_cancel(a);
+    STM_ASSERT_OK(stm_bootstrap_free(a, p[12], TEST_NODE_BLOCKS, 2));
+    stm_bootstrap_commit_defer_begin(a, 3);
+    for (uint64_t i = 0; i < 16u; i++) {
         STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q));
-        STM_ASSERT_TRUE(node_of(q, base) < 16u);
-        got[node_of(q, base)] = true;
-        STM_ASSERT_OK(stm_bootstrap_avail(a, 2, &n, &g, &h));
-        STM_ASSERT_EQ(g, g0);
-        STM_ASSERT_EQ(n, n0 - 1u - i);
+        STM_ASSERT_TRUE(q != p[12]);
     }
-    for (size_t i = 0; i < 3u; i++) STM_ASSERT_TRUE(got[freed[i]]);
-    STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &q));
-    STM_ASSERT_OK(stm_bootstrap_avail(a, 2, &n, &g, &h));
-    STM_ASSERT_TRUE(g >= g0 - 1u);
     stm_bootstrap_commit_defer_cancel(a);
     stm_bootstrap_close(a);
     stm_bdev_close(d);
     unlink(g_tmp_path);
+}
+
+STM_TEST(bootstrap_window_fill_takes_the_last_commits_frees_first) {
+    window_fill_leg(false);
+    window_fill_leg(true);
 }
 
 /* Inside a commit a one-node reserve fills a group already in use before it

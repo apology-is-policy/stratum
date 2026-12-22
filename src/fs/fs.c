@@ -422,7 +422,8 @@ struct stm_fs {
      * lock and an engine's commit_mu; never the sync's locks under it. */
     pthread_mutex_t        admit_mu;
     uint64_t               admit_epoch;
-    bool                   admit_any;     /* a claim was admitted in it */
+    bool                   admit_any;     /* a claim was admitted in it, or
+                                           * nodes freed: a commit makes room */
     stm_status             admit_err;     /* the last epoch's failed read */
     uint64_t               admit_avail_n, admit_avail_g;
     uint64_t               admit_avail_h;   /* the holes clear already */
@@ -900,7 +901,7 @@ static uint64_t fs_admit_units(const stm_fs *fs,
  * rewritten at its size after this epoch's growth `g` and the nodes both
  * commits write (`engines` and the delete's), each of which may append to
  * a snapshot's dead list. With `credit`, less
- * the store units commits wrote since mount and still hold (each its
+ * the store units commits wrote or the mount loaded and still hold (each its
  * store's current copy): this commit frees each one whose store it
  * rewrites (free to the next commit; a failed free fails the commit), and
  * leaves its charge for the others unwritten (a store it does not rewrite
@@ -1323,8 +1324,9 @@ static uint64_t fs_admit_epoch(stm_fs *fs)
     return e;
 }
 
-/* Whether nothing was admitted since the last commit, so that another makes
- * no room for what this epoch refuses. Caller holds fs->txn exclusive. */
+/* Whether nothing was admitted or freed since the last commit, so that
+ * another makes no room for what this epoch refuses. Caller holds fs->txn
+ * exclusive. */
 static bool fs_admit_idle(stm_fs *fs)
 {
     pthread_mutex_lock(&fs->admit_mu);
@@ -4251,6 +4253,7 @@ static bool fs_read_hit_gate(void *arg, uint64_t ds, bool enter)
         uint64_t units = fs_admit_units(fs, &fs->admit_growth, engines);
         if (fs_admit_fits(fs, &fs->admit_growth, engines, units, true)) {
             fs->admit_engines = engines;
+            fs->admit_any     = true;
             atomic_store_explicit(&fs->meta_growing, true,
                                   memory_order_release);
             ok = true;
@@ -8391,9 +8394,12 @@ static stm_status fs_free_orphan_try(stm_fs *fs, uint64_t dataset_id,
             cl = fs_claim_free_drops(fs, dataset_id, ino, &iv, &e_claimed,
                                      &drops);
         if (cl == STM_OK) cl = fs_txn_begin_claim_by(fs, &tx, commit);
-        if (cl == STM_ENOSPC && commit && drops)
+        if (cl == STM_ENOSPC && commit && drops) {
             cl = fs_orphan_step(fs, iidx, dataset_id, ino, creator, &iv,
                                 SIZE_MAX, went);
+            /* No span is held: only a step that took some may go on. */
+            if (cl == STM_OK && *went == 0u) cl = STM_ENOSPC;
+        }
     }
     if (cl != STM_OK || *went != 0u) {
         stm_inode_unpin(iidx, h);
@@ -15264,6 +15270,10 @@ stm_status stm_fs_delete_snapshot(stm_fs *fs, uint64_t snapshot_id,
 
     if (stm_snapshot_index_boot_lists_unverified(stm_sync_snapshot_index(fs->sync)))
         freed_boot_n = 0;
+    /* No claim says so, but the next commit gives back what is freed here. */
+    pthread_mutex_lock(&fs->admit_mu);
+    fs->admit_any = true;
+    pthread_mutex_unlock(&fs->admit_mu);
     if (out_freed_count) *out_freed_count = freed_n + freed_boot_n;
 
     /* First-failure status — propagated after the cleanup loop runs
