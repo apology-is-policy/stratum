@@ -782,10 +782,12 @@ it, also where no device shows the commit ("Mount flow", step 2). Within the
 tolerance the open reads the commit on the others. Past it the open refuses. A
 search of roster changes on two, three and four devices, any of which may fail (two
 opens after the change, a third asked), found an acknowledged commit passed over in
-silence only past what a roster tolerates, in two ways. One of the rosters is one
+silence only past what a roster tolerates. For instance, one of the rosters is one
 device, which has no other to ask. Or an add to two was acknowledged on one of them
 and on the device it brought, which is gone since, and the slots of it on the other
-are damaged: what is left reads as the two did before the add. A freed tree was mounted
+are damaged: what is left reads as the two did before the add. Or two of the three
+devices a remove from four leaves held its final and the claim after it, one of them
+is gone since, and the slots of both on the other are damaged. A freed tree was mounted
 only where a cut change's smaller roster failed as above.
 
 Models: `ubcopies.tla` (10-specs), one roster of two, three and five devices, one
@@ -1341,7 +1343,8 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
 It writes nothing (specs/roster.tla `Answer`). Each device's newest
 uberblock names a roster; the rosters are tried newest first, then each
 roster an uberblock a pick takes carries (the pool's roster may be no
-device's newest). With each roster the open's pick (steps 1 to 3 above,
+device's newest), and, where the answer is a final no quorum is known to
+have held, each roster a slot around its gen carries (below). With each roster the open's pick (steps 1 to 3 above,
 `sync_pick_canonical`) runs over the devices, a slot matched to the
 device whose identity record carries the pool uuid and its device uuid
 (vote 165: never by uberblocks, which a disk swapped in under a live
@@ -1405,22 +1408,36 @@ commit at the answer's gen or above (roster.tla Poison "acknamed",
   alone are a quorum of it, or devices read hold one at that gen and,
   with the unknown votes and the devices whose copies of that gen read
   neither blank nor valid, reach its quorum; and
-- it may be the roster the pool had at the answer's gen less one or since: a handle
-  holds an uberblock of such a gen that carries it, in any slot; or the answer is a
-  final and no handle shows an uberblock of the gen below it. By the newest each handle
+- it may be the roster the pool had at the answer's gen less one or since. The newest
+  uberblock a handle shows, of such a gen, carries it. Or the answer is a final no
+  quorum is known to have held (`sync_answer_stood`: fewer than a quorum of its roster
+  hold it as read, and no handle holds a claim or a reservation of that roster one gen
+  above), and a slot names it (`sync_name_by_slots`): any slot of a handle holds an
+  uberblock of such a gen that carries it, or no handle shows one of the gen below the
+  final. Under such a final the pool may have gone on under the roster before, which
+  frees the final's tree. By the newest each handle
   shows alone, three devices whose remove of one was cut, their claim acknowledged on
   the other two, one of those gone and the other's last two slots damaged, were not
   named, though the device with the final held their reservation under it, and the two
   mounted the final's freed tree (roster_two_names_buggy.cfg, test
-  the_gen_under_a_final_names_the_roster_before_it). A slot that does not read says
-  nothing here: taken for what the device's newest carries, a device away while the pool
+  the_gen_under_a_final_names_the_roster_before_it). A roster a slot names is tried as
+  the others are: where the damaged device had missed a remove before the cut one, no
+  handle's newest carried the three, and named without their pick asked for they
+  refused nothing (roster_two_tried_buggy.cfg, test
+  the_roster_under_a_cut_final_is_tried). Under a final its quorum holds slots name
+  nothing: each quorum of the roster before has a device that holds it, so none went
+  on, and a pair closed after its second remove refused every open for a damaged slot
+  nothing was written to, the disk of the first handed in
+  (roster_left_stood_buggy.cfg, test a_final_its_quorum_holds_is_nobody_elses).
+  A slot that does not read says nothing here: taken for what the device's newest carries, a device away while the pool
   added one device and removed another refused every open when it was back with such a
   slot (roster_left_names_buggy.cfg, test
   a_device_out_over_two_changes_holds_nothing_against_the_pool). A device that kept its
-  identity and
-  whose every slot is damaged names nothing: with it and one of the other two gone,
-  the final's tree is mounted there still. The disks handed in are then those of a
-  pair, one ring of which was lost, and that pair opens.
+  identity and whose every slot is damaged names nothing. With it and one of the other
+  two gone, the reservation under the final still refuses; that slot damaged too, the
+  final's tree is mounted there still. A pair just out of its remove from three, one
+  ring lost whole, reads as the first of these does and refuses as well: past what two
+  devices tolerate, and only until the claim of its next open.
 
 A final short of its quorum among the devices read does not count there where a
 handle holds a content of its gen, of another roster, that is no final

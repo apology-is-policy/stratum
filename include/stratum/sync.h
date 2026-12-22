@@ -447,8 +447,10 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
  * writing nothing (specs/roster.tla Answer, vote 164), though a handle opened
  * for writing is flushed first, which can put a dead process's last writes on
  * its medium, and has its cached pages dropped (stm_bdev_settle). Each device's
- * newest uberblock names a roster, tried newest first, and so does the
- * uberblock each roster's pick takes; with each roster the open's pick
+ * newest uberblock names a roster, tried newest first, and so do the
+ * uberblock each roster's pick takes and, under an answer that is a commit's
+ * final no quorum is known to have held, those in the slots around its gen;
+ * with each roster the open's pick
  * runs over the devices, a slot matched to the device whose identity
  * record names it (vote 165). A slot not REMOVED that no device matches
  * (absent, a blank disk, its labels unreadable) is an unknown vote, and
@@ -464,9 +466,10 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
  * refuses refuses the scan only when it could hold a commit at the
  * answer's gen or above: an uberblock carrying it, other than the answer,
  * could have been acknowledged at that gen or one of the next two, and it may be
- * the roster the pool had at that gen less one or since: a handle holds an
- * uberblock of such a gen that carries it, in any slot, or the answer is a commit's
- * final and no handle shows an uberblock of the gen below it.
+ * the roster the pool had at that gen less one or since: the newest uberblock of a
+ * handle, of such a gen, carries it; or the answer is a commit's final no quorum is
+ * known to have held, and one in any slot does, or no handle shows an uberblock of
+ * the gen below it.
  * No session may be writing through a handle handed in, whatever pool it is of: the
  * flush answers for a write that session lost, and its commit would not hear of it.
  * out: the pool uuid, the device count and the devices of the answer's

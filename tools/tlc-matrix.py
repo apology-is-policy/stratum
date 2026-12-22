@@ -122,7 +122,7 @@ def owner(cfg, mods):
 CONST_BLOCK = re.compile(r"^[ \t]*CONSTANTS?\b(.*?)(?=^\s*(?:VARIABLES?|ASSUME|ASSUMPTION|CONSTANTS?"
                          r"|EXTENDS|INSTANCE|LOCAL|RECURSIVE|THEOREM|----|====|\w+(?:\([^)]*\))?\s*==)|\Z)",
                          re.M | re.S)
-DEFINED = re.compile(r"^[ \t]*(?:LOCAL[ \t]+)?(\w+)[ \t]*(?:\([^=]*?\))?[ \t]*==", re.M)
+DEFINED = re.compile(r"^[ \t]*(?:LOCAL[ \t]+)?(\w+)[ \t]*(?:\((?:[^()=]|\([^()=]*\))*\))?[ \t]*==", re.M)
 
 
 def module_names(mod, mods, seen=None):
@@ -338,13 +338,16 @@ def tlc(jar, c, m, cap, flags=(), exp=None):
     """TLC on cfg c of module m, as judged_cfg has it for `exp` (as it stands
     without one): (output, rc or None on timeout, secs, states)."""
     with tempfile.TemporaryDirectory() as meta:
+        # TLC unpacks the standard modules into java.io.tmpdir under their own names:
+        # in one directory, a run beside this one can read a half-written one.
         cfg = os.path.join(meta, c + ".cfg")
         with open(os.path.join(SPECS, c + ".cfg")) as src, open(cfg, "w") as dst:
             dst.write(judged_cfg(src.read(), exp))
         t0 = time.time()
         try:
             p = subprocess.run(
-                ["java", "-XX:+UseParallelGC", "-cp", jar, "tlc2.TLC",
+                ["java", "-Djava.io.tmpdir=" + meta, "-XX:+UseParallelGC", "-cp", jar,
+                 "tlc2.TLC",
                  "-workers", "auto", "-metadir", meta, *flags,
                  "-config", cfg, m + ".tla"],
                 cwd=SPECS, capture_output=True, text=True, timeout=cap)

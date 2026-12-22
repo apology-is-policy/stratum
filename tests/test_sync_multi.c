@@ -12336,9 +12336,10 @@ STM_TEST(sync_multi_a_pool_of_one_never_opens_a_cut_adds_freed_tree) {
  * answered (review ex r4 P2-3; roster_two_names_buggy.cfg). What does is the three's
  * reservation, still under the final on device 0; and where that slot does not read
  * either (BELOW), that nothing shows whose the gen under it was
- * (roster_two_below_buggy.cfg). */
+ * (roster_two_below_buggy.cfg). RING: device 1's every slot damaged, it names nothing;
+ * the reservation does. */
 STM_TEST(sync_multi_the_gen_under_a_final_names_the_roster_before_it) {
-    enum { CLAIM, BOTH, BELOW, LEGS };
+    enum { CLAIM, BOTH, RING, BELOW, LEGS };
     for (int leg = 0; leg < LEGS; leg++) {
         stm_bdev *b[6] = {0};
         uint64_t dp = 0, auth = 0;
@@ -12362,9 +12363,11 @@ STM_TEST(sync_multi_the_gen_under_a_final_names_the_roster_before_it) {
         STM_ASSERT(q4_root(b[0], 3) != q4_root(b[1], 3));
         tear_copies(b[1], 3, STM_UB_COPIES);
         if (leg != CLAIM) tear_copies(b[1], 2, STM_UB_COPIES);
+        if (leg == RING) tear_copies(b[1], 1, STM_UB_COPIES);
         if (leg == BELOW) tear_copies(b[0], 2, STM_UB_COPIES);
         STM_ASSERT(scan_says(leg == CLAIM  ? "slot of 3 damaged"
                              : leg == BOTH ? "slots of 2 and 3 damaged"
+                             : leg == RING ? "every slot damaged"
                                            : "and the final's of 2",
                              b, 2, &slots, &auth) != STM_OK);
         v5_close(3, b);

@@ -67,7 +67,7 @@ chapter as specs get wider cross-reference tables).
 | `slate.tla` | 9 | The slate daemon's synthetic files (`docs/SLATE-DESIGN.md`): `/version` only grows, events are dispatched in the order written (`EventFIFO`), and `connected`, the socket and each panel's path change together (`ConnectionAtomic`, `PanelPathConsistent`). | 153 distinct states | `slate_version_decrements_buggy.cfg`, `slate_event_reorder_buggy.cfg`, `slate_connection_split_buggy.cfg`, `slate_disconnect_keeps_path_buggy.cfg` |
 
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
-(2026-12-22: 398 cfgs over 52 modules, 160 clean and 238 mutants and
+(2026-12-22: 402 cfgs over 54 modules, 162 clean and 240 mutants and
 witnesses; 41 HEAVY, 4 of them RELEASE). Each push runs every cfg but
 the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
 names and `TypeOK` alone, so the workers' order picks no other; a "fires X
@@ -817,10 +817,18 @@ the three acknowledged since, and `roster_two.cfg` holds by the scan
 names a roster there, a slot under a device's newest (`roster_two_names_buggy`,
 `NamedShown`) or that nothing shows the gen under the final
 (`roster_two_below_buggy`, `NamedHeld`), each mutant failing `MountIntact` with five
-of the slots of that start readable or not (`Damaged`). `roster_left.tla` starts where a
+of the slots of that start readable or not (`Damaged`). `roster_two_tried.tla` has an
+earlier remove in it that one of the two devices missed, so that the three are in no
+device's newest: `roster_two_tried.cfg` holds, and with a scan that does not ask for
+the pick of a roster only a slot names (`TriesNone`, `roster_two_tried_buggy`)
+`MountIntact` fails. `roster_left.tla` starts where a
 device was away while the pool added one and removed another: `roster_left.cfg` holds, and
 `roster_left_names_buggy`, where a slot of it that does not read names its old roster
-(`NamedHidden`), fails `LeftAnswers` (review ex r5). `roster_one.tla` starts from a
+(`NamedHidden`), fails `LeftAnswers`. `roster_left_stood.tla` starts right after a
+second remove, its final on both of the devices it leaves: `roster_left_stood.cfg`
+holds, and where slots name a roster under a final its quorum holds too (`NeverStood`,
+`roster_left_stood_buggy`) the pool refuses beside the disk of the first remove,
+`LeftAnswers` again (review ex r5). `roster_one.tla` starts from a
 pool of one whose add was cut and whose claim since has freed the add's tree:
 `roster_one.cfg` holds, and `roster_one_own_buggy`, whose pick of one device never looks
 above its newest (`LookToOwn`), mounts that tree (review ex r4); one that always looks

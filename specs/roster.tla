@@ -76,8 +76,8 @@
 (*   Poison        (NewestFirst) when a roster whose pick refuses refuses *)
 (*                 the scan: "none" never; "all" when its unknown votes   *)
 (*                 could reach the answer's gen; "named" that, and a      *)
-(*                 handle's newest uberblock carries it at the answer's   *)
-(*                 gen less one or above; "ack" when a content carrying   *)
+(*                 handle carries it at the answer's gen less one or      *)
+(*                 above (NamedNear); "ack" when a content carrying       *)
 (*                 it, other than the answer, could have been             *)
 (*                 acknowledged at the answer's gen or above (counting    *)
 (*                 the holders read); "acknamed" both "ack" and the       *)
@@ -479,18 +479,43 @@ MayAckAt(Y, SH, g, c) ==
           /\ ~CutPast(SH, g, c2)
 MayAckFrom(Y, SH, amax, c) ==
     \E g \in amax..MaxGen : MayAckAt(Y, SH, g, IF g = amax THEN c ELSE 0)
-\* Y may be the roster the pool had at amax - 1 or since: a handle holds a content of
-\* such a gen that carries it, in any slot (NamedHeld alone: roster_two_below_buggy); or
-\* c is a final and no handle shows a content of the gen below it. Not by the newest a
-\* handle shows alone (NamedShown, roster_two_names_buggy), nor by a slot that does not
-\* read, of a handle whose newest carries Y (NamedHidden, roster_left_names_buggy).
+\* sync.c sync_answer_stood: the scan's answer c, of gen amax, was held by a quorum of
+\* the roster it carries: as read, or because a handle holds a claim or a reservation of
+\* that roster one gen above. Stood <- NeverStood: roster_left_stood_buggy.
+Stood(SH, amax, c) ==
+    LET R  == croster[c]
+        HR == { d \in SH : HasUb(d) /\ RingReads(d) }
+    IN  \/ Cardinality({ d \in R \cap HR : Slot(d, amax) = c }) >= Q(R)
+        \/ /\ amax < MaxGen
+           /\ \E d \in HR : LET u == Slot(d, amax + 1)
+                            IN  u # 0 /\ ~IsFinal(u) /\ croster[u] = R
+NeverStood(SH, amax, c) == FALSE
+\* What slots name beside the handles' newest (sync.c sync_name_by_slots): where the
+\* answer is a final that has not stood, the rosters any slot from amax - 1 up carries.
+BySlots(SH, amax, c) == IsFinal(c) /\ ~Stood(SH, amax, c)
+SlotNames(SH, amax, c) ==
+    IF ~BySlots(SH, amax, c) THEN {}
+    ELSE { croster[Slot(x[1], x[2])] :
+             x \in { y \in { d \in SH : HasUb(d) /\ RingReads(d) }
+                           \X ((amax - 1)..(amax + 1)) :
+                       y[2] \in 1..MaxGen /\ Slot(y[1], y[2]) # 0 } }
+\* Each is tried as the rosters the newest carry are. Tries <- TriesNone: they are
+\* named and their picks not asked for (roster_two_tried_buggy).
+Tries(SH, amax, c) ==
+    IF Poison = "acknamed" THEN SlotNames(SH, amax, c) ELSE {}
+TriesNone(SH, amax, c) == {}
+\* Y may be the roster the pool had at amax - 1 or since: the newest a handle shows, of
+\* such a gen, carries it; or a slot names it; or c is a final that has not stood and no
+\* handle shows a content of the gen below it. Not by the newest alone (NamedShown,
+\* roster_two_names_buggy), nor without the last (NamedHeld, roster_two_below_buggy), nor
+\* by a slot that does not read, of a handle whose newest carries Y (NamedHidden,
+\* roster_left_names_buggy).
 NamedShown(SH, Y, amax, c) == \E g \in NamedAt(SH, Y) : g + 1 >= amax
 NamedHeld(SH, Y, amax, c) ==
-    \E d \in SH : \E g \in 1..MaxGen :
-        RingReads(d) /\ g + 1 >= amax /\ Slot(d, g) # 0 /\ croster[Slot(d, g)] = Y
+    NamedShown(SH, Y, amax, c) \/ Y \in SlotNames(SH, amax, c)
 NamedNear(SH, Y, amax, c) ==
     \/ NamedHeld(SH, Y, amax, c)
-    \/ /\ IsFinal(c) /\ amax > 1
+    \/ /\ BySlots(SH, amax, c) /\ amax > 1
        /\ \A d \in SH : RingReads(d) => Slot(d, amax - 1) = 0
 NamedHidden(SH, Y, amax, c) ==
     \/ \E g \in NamedAt(SH, Y) : g + 1 >= amax
@@ -506,11 +531,11 @@ Poisons(SH, Y, amax, c) ==
       [] OTHER               -> FALSE
 
 \* The scan's answer: {} refuses, else one <<roster, gen, content>>. Each
-\* roster tried is picked once: PK pairs it with its pick.
-Answer(H) ==
-    LET SH == ScanH(H)
-        N0 == Named0(SH)
-        PK == { <<Y, Pick(Y, SH)>> : Y \in Close(SH, N0, N0, 4) }
+\* roster tried (T) is picked once: PK pairs it with its pick. Asked again while the
+\* slots name rosters not tried yet (Tries).
+RECURSIVE AnswerOf(_, _)
+AnswerOf(SH, T) ==
+    LET PK == { <<Y, Pick(Y, SH)>> : Y \in T }
         ok == { <<u[1], u[2][1], u[2][2]>> :
                   u \in { v \in PK : v[2] # NONE /\ croster[v[2][2]] = v[1] } }
         refusers == { v[1] : v \in { u \in PK : u[2] = NONE } }
@@ -525,13 +550,20 @@ Answer(H) ==
                          ELSE IF poss = {} THEN top
                          ELSE IF Cardinality({ t[3] : t \in poss }) = 1
                               THEN poss ELSE {}
+                 more == UNION { Tries(SH, amax, t[3]) : t \in pick } \ T
              IN  IF \E d \in SH : DevGen(d) > amax + 1 THEN {}
+                 ELSE IF more # {}
+                 THEN AnswerOf(SH, Close(SH, T \cup more, more, 4))
                  ELSE IF \E Y \in refusers, t \in pick :
                            Poisons(SH, Y, amax, t[3]) THEN {}
                  \* (neither content of a tie possibly acknowledged: either
                  \* may answer, so both are offered; never under StepDown)
                  ELSE pick
         ELSE IF Cardinality(ok) = 1 THEN ok ELSE {}
+Answer(H) ==
+    LET SH == ScanH(H)
+        N0 == Named0(SH)
+    IN  AnswerOf(SH, Close(SH, N0, N0, 4))
 
 Rosters == { croster[c] : c \in 1..MaxC } \ {{}}
 
