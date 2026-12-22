@@ -13,11 +13,10 @@
 (*          `seen` once the sweep that runs added it.                       *)
 (*   lost   back had no room for one; only a scan from the start meets it.  *)
 (*                                                                          *)
-(* Inos are 1..N in key order. One sweep runs at a time: two at once each   *)
-(* take entries the other then does not see, and one that finds none left   *)
-(* can end while the other still frees; its op answers for that moment. So  *)
-(* does one beside which a close lists an orphan: that takes a place, and   *)
-(* what goes to make room may be one the sweep has yet to try.              *)
+(* Inos are 1..N in key order. One sweep runs at a time: left_two.tla has   *)
+(* those beside each other. A close beside the sweep that lists an orphan   *)
+(* takes a place, and what goes to make room (`off`) may be one the sweep   *)
+(* has yet to try: that one alone is excused.                               *)
 (* Not modelled: a scan that fails (its rest waits for the next mount).     *)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -27,7 +26,12 @@ CONSTANTS
     BuggyForgets,       \* back drops one and nobody notes it
     BuggyNoSecondScan,  \* ... noted, and no sweep scans again
     BuggyOffersAgain,   \* back offers what this sweep added to it
-    BuggyCountsHeld     \* a held one counts as one that stays
+    BuggyCountsHeld,    \* a held one counts as one that stays
+    BuggyCloseFirst     \* a close lists its orphan at the head
+
+\* A sweep that gives up after more than the list holds may have lost one to
+\* it that it never tried (inode.h STM_INODE_LEFT_MAX, fs.c FS_SWEEP_FULL).
+ASSUME Bound <= Cap
 
 Inos == 1..N
 Each == 2               \* what a small sweep is offered
@@ -35,11 +39,13 @@ Each == 2               \* what a small sweep is offered
 VARIABLES
     orph, stays, held,  \* the orphans; those no free takes; those open
     win, more, lo, back, lost,
-    sw                  \* the sweep that runs; `real`: frees that failed
+    sw                  \* the sweep that runs; `real`: frees that failed;
+                        \* `beside`: a close listed one meanwhile
 vars == <<orph, stays, held, win, more, lo, back, lost, sw>>
 
 NoSweep == [on |-> FALSE, full |-> FALSE, again |-> FALSE, went |-> 0,
             stayed |-> 0, real |-> 0, offers |-> 0, there |-> {}, tried |-> {},
+            beside |-> FALSE, off |-> {},
             twice |-> FALSE, all |-> TRUE]
 
 Range(q) == {q[k] : k \in 1..Len(q)}
@@ -99,9 +105,10 @@ Free(i, w) ==
                            THEN [s1 EXCEPT !.stayed = @ + 1] ELSE s1
             [] i \in Waiting /\ i \in stays ->
                   /\ LET a == Add(i, w.win, w.back, w.lost)
-                     IN back' = a.back /\ lost' = a.lost
+                     IN /\ back' = a.back /\ lost' = a.lost
+                        /\ sw' = [s1 EXCEPT !.stayed = @ + 1, !.real = @ + 1,
+                             !.off = @ \cup ({e.ino : e \in Range(w.back)} \ {e.ino : e \in Range(a.back)})]
                   /\ orph' = orph
-                  /\ sw' = [s1 EXCEPT !.stayed = @ + 1, !.real = @ + 1]
             [] OTHER ->
                   /\ back' = w.back /\ lost' = w.lost
                   /\ orph' = orph \ {i}
@@ -130,7 +137,7 @@ Next1 ==
                /\ back' = back /\ lost' = w.lost
                /\ sw' = [NoSweep EXCEPT
                     !.all = sw.full /\ sw.went = 0 =>
-                            sw.there \cap Waiting \subseteq sw.tried]
+                            sw.there \cap Waiting \subseteq sw.tried \cup (IF sw.beside THEN sw.off ELSE {})]
                /\ UNCHANGED orph
     /\ UNCHANGED <<stays, held>>
 
@@ -140,7 +147,7 @@ End ==
     /\ sw.on /\ Ends(sw)
     /\ sw' = [NoSweep EXCEPT
          !.all = sw.full /\ sw.went = 0 /\ sw.real < Bound =>
-                     sw.there \cap Waiting \subseteq sw.tried]
+                     sw.there \cap Waiting \subseteq sw.tried \cup (IF sw.beside THEN sw.off ELSE {})]
     /\ UNCHANGED <<orph, stays, held, win, more, lo, back, lost>>
 
 \* The last close of an orphan frees it, or lists it.
@@ -148,9 +155,14 @@ Close(i) ==
     /\ i \in held
     /\ held' = held \ {i}
     /\ IF i \in stays
-       THEN LET a == Add(i, win, back, lost)
+       THEN LET a0 == Add(i, win, back, lost)
+                n0 == Len(a0.back)
+                a == IF BuggyCloseFirst /\ n0 > 0 /\ a0.back[n0].ino = i
+                     THEN [a0 EXCEPT !.back = <<a0.back[n0]>> \o SubSeq(a0.back, 1, n0 - 1)]
+                     ELSE a0
             IN /\ back' = a.back /\ lost' = a.lost /\ orph' = orph
-               /\ sw' = [sw EXCEPT !.there = {}]
+               /\ sw' = [sw EXCEPT !.beside = TRUE,
+                      !.off = @ \cup (Listed \ {e.ino : e \in Range(a.back)})]
        ELSE orph' = orph \ {i} /\ UNCHANGED <<back, lost, sw>>
     /\ UNCHANGED <<stays, win, more, lo>>
 
@@ -186,7 +198,7 @@ NoneForgotten ==
 TriesOnce == ~sw.twice
 
 \* A full sweep that frees nothing tried every orphan there was, or Bound
-\* that stayed (`there` is empty once a close beside it listed one).
+\* that stayed, but for what a close beside it had to make room of.
 FullTriesAll == sw.all
 
 \* An orphan that can go goes, whatever stays before it.

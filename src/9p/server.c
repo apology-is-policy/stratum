@@ -610,7 +610,7 @@ static inline uint64_t fid_owner_id(stm_9p_server *s, uint32_t fid)
  * Returns the open the fid held, for fid_open_drop: the last one of an
  * unlinked file frees it, which can take long, so h_clunk drops it
  * without the lock. An AUX_XATTR fid may hold one, from the open NODE it
- * was made of. */
+ * was made of; the attribute its clunk writes goes in before the drop. */
 typedef struct {
     uint64_t dataset_id;
     uint64_t ino;

@@ -1253,6 +1253,29 @@ STM_TEST(fs_an_op_refused_after_anothers_free_is_tried_again) {
     fo_down(&x);
 }
 
+/* What another op's sweep found freed since an op began is room for that one
+ * too, whoever freed it. */
+STM_TEST(fs_what_another_sweep_found_gone_counts_too) {
+    static fo_left l;
+    fo x = fo_left_up("fo_told", &l, 2u);
+    static fo_pair p;
+    p = (fo_pair){ .x = &x, .first = l.o[0], .second = l.o[1],
+                   .closes = true };
+    l.stays[p.first] = l.stays[p.second] = true;
+    STM_ASSERT_OK(fo_create(&x, x.root, "g", NULL));
+    fo_open(&x, p.second);
+    stm_fs_set_orphan_free_hook_for_test(x.fs, fo_pair_hook, &p);
+    static fo_beside b;
+    b = (fo_beside){ .x = &x };
+    stm_fs_set_unlink_judged_hook_for_test(x.fs, fo_since_hook, &b);
+    STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("g")));
+    stm_fs_set_unlink_judged_hook_for_test(x.fs, NULL, NULL);
+    STM_ASSERT_OK(b.s);
+    STM_ASSERT_TRUE(fo_is_orphan(&x, p.first));
+    fo_assert_gone(&x, p.second);
+    fo_down(&x);
+}
+
 /* Every op of a client the pool has no room for looks for what a crash
  * left, and is done once room is found. */
 typedef struct { uint64_t src, dst, dir, anon; } fo_leg;

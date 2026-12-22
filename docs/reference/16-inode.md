@@ -248,10 +248,12 @@ bool       stm_inode_is_held         (idx, ds, ino, gen);
 stm_status stm_inode_unlink_open     (idx, ds, ino, keep, *out_fate);
 stm_status stm_inode_free_orphan     (idx, ds, ino, *creator_gen);
 bool       stm_inode_anon_gen        (idx, ds, ino, *out_gen);
-void       stm_inode_anon_release    (idx, ds, ino, gen);
+bool       stm_inode_anon_release    (idx, ds, ino, gen);
 bool       stm_inode_left_any        (idx);
+uint64_t   stm_inode_left_freed      (idx);
 stm_status stm_inode_left_next       (idx, ds, *sweep, *out_ino);
-void       stm_inode_left_add        (idx, ds, ino);
+void       stm_inode_left_settle     (idx, *sweep, fate, epoch);
+void       stm_inode_left_add        (idx, ds, ino, epoch);
 ```
 
 An inode is **held** while anybody has it open, and an anonymous one also
@@ -280,9 +282,11 @@ it made (`anon_gen`) and counts for that one alone: a rollback can put a
 named file back at the ino, and no close would ever end the hold on it.
 `stm_fs_unlink_anon` ends the hold also where it finds the inode gone or
 named, and a `stm_fs_create_anon` that fails leaves none: an orphan its own
-free could not take goes on the list below.
+free could not take goes on the list below. It ends its own hold only: once
+freed, the number may be another creator's already.
 
-**What a crash leaves** (`specs/left_list.tla`). Each dataset has a list of
+**What a crash leaves** (`specs/left_list.tla`, `specs/left_two.tla`). Each
+dataset has a list of
 left orphans in two parts of 64:
 
 - `left` holds what a scan of the records met, in key order. The seed scan
@@ -296,27 +300,46 @@ left orphans in two parts of 64:
 An entry is a hint: the free looks at the record and its holds, and drops
 one that somebody holds, for its last close frees it. `stm_inode_left_next`
 offers `left` before `back`, so an orphan that cannot be freed stands
-before no other, and offers what is in `back` once a sweep
-(`stm_inode_left_sweep`, `left_tick`).
+before no other.
+
+Many sweeps run beside each other, so the list keeps, for each in `back`,
+when a free of it with a commit last failed (`tick`: the sweeps begun by the
+time that free was). A sweep (`stm_inode_left_sweep`) is offered those with
+an earlier tick than its own. What it is offered is in its **hand**, on no
+list, until `stm_inode_left_settle` says what became of it:
+
+| Fate | |
+|---|---|
+| `GONE` | It is freed, by this sweep or before it came. Counted in `stm_inode_left_freed`. |
+| `PASSED` | Somebody holds it, and frees it at his close. |
+| `STAYS` | Its free failed: into `back`, with the tick the sweep took it at. |
+| `LATER` | It was not tried with a commit: into `back`, with the tick it had, and not for this sweep again. |
+
+A full sweep with nothing else left is offered what others have in hand: its
+own free waits for theirs at the inode's pin, so its op does not answer
+while a free that may make the room still runs.
 
 `stm_fs`'s `fs_sweep_after` runs the sweeps:
 
 - A small one after each create, mkdir, symlink, unlink, rmdir and rename
   in the dataset: it looks at two. It lets the free commit for room only
-  the first time an orphan is tried; beside one the pool has no room to
-  free, every op would commit otherwise.
+  the first time an orphan is tried, and tries one that found no room again
+  only after a commit (`epoch`): beside one the pool has no room to free,
+  every op would commit, or read all its records, otherwise.
 - A full one for any op on a file or a name that answered `STM_ENOSPC`
   (`FS_RETURN_SWEPT`, and the loops of the ops above and of `fs_write`,
   which starts again only while nothing was written). It seeds the list if
   nothing has, scans once more for lost ones, and ends after 64 freed or 64
-  that stayed. The op starts again if any was freed. So an op answers
-  `STM_ENOSPC` once a sweep freed nothing: every orphan there was has been
-  tried, or 64 that cannot go, and the next op's sweep goes on past those.
-  A last close beside the sweep whose own free fails takes a place in
-  `back`, and an orphan the sweep has yet to try may go for it: that one
-  waits for the next sweep.
+  that stayed. The op starts again if `stm_inode_left_freed` moved since
+  before it was refused: this sweep freed one, or another did. So an op
+  answers `STM_ENOSPC` once every orphan there was as it was refused has
+  been tried with a commit since, or 64 that cannot go, and the next op's
+  sweep goes on past those. A last close beside the sweep whose own free
+  fails takes a place in `back`, and an orphan the sweep has yet to try may
+  go for it: that one waits for the next sweep.
 
-A scan that fails is not tried again before the next mount.
+A scan that fails is given up, or every op would pay for the next one: the
+rest of its orphans wait for the next scan from the start, or the next mount.
 
 **Known limit.** A free claims, in one step, the rewrite of every leaf that
 holds the inode's records. An inode whose attributes or extents take about

@@ -562,15 +562,15 @@ typedef struct stm_inode_left_sweep {
     uint64_t ds, ino;   /* the one in hand; ino 0: none */
     uint64_t from;      /* its tick on the list, 0 from a scan */
     uint64_t take;      /* which taking it is; 0: it is in another's hand */
+    uint64_t at;        /* the latest tick as it was offered */
     uint64_t met;       /* the last of the others' in hand it was offered */
-    uint64_t upto;      /* ... and the last it will be */
     struct stm_inode_left_sweep *next;
 } stm_inode_left_sweep;
 
 /* What became of an orphan a sweep had in hand. */
 typedef enum {
-    STM_INODE_LEFT_GONE,    /* this sweep freed it */
-    STM_INODE_LEFT_PASSED,  /* gone already, named, or somebody's */
+    STM_INODE_LEFT_GONE,    /* it is freed: by this sweep, or before it came */
+    STM_INODE_LEFT_PASSED,  /* somebody holds it: his close frees it */
     STM_INODE_LEFT_STAYS,   /* its free failed: listed for a later sweep */
     STM_INODE_LEFT_LATER,   /* it was not tried with a commit: listed as it was */
 } stm_inode_left_fate;
@@ -594,7 +594,7 @@ typedef enum {
  * A scan that fails is given up: the rest of its orphans wait for the next
  * one from the start, or the next mount.
  * stm_inode_left_any says, lock-free, whether any dataset lists one;
- * stm_inode_left_freed counts those sweeps have freed.
+ * stm_inode_left_freed counts those sweeps have freed or found freed.
  */
 STM_MUST_USE
 bool stm_inode_left_any(const stm_inode_index *idx);

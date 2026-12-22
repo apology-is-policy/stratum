@@ -8119,8 +8119,8 @@ static stm_status fs_free_left(stm_fs *fs, uint64_t ds, uint64_t ino,
  * Many ops are refused at once where one large orphan holds the room: what
  * another's sweep frees meanwhile is worth a try too, the ones it has in
  * hand (this free of them waits for that) and those since the op began
- * (`freed`, fs_left_freed before it). A file whose last close still runs is
- * not: that close has not answered.
+ * (`freed`, fs_left_freed before it; specs/left_two.tla). A file whose last
+ * close still runs is not: that close has not answered.
  * Called with no lock held and no span. */
 static bool fs_sweep_after(stm_fs *fs, uint64_t ds, stm_status s,
                            uint64_t freed)
@@ -8141,17 +8141,18 @@ static bool fs_sweep_after(stm_fs *fs, uint64_t ds, stm_status s,
         const uint64_t epoch = fs_admit_epoch(fs);
         stm_status fr = fs_free_orphan(fs, ds, ino, NULL, commit);
         const bool stays = fs_free_stays(fr);
+        const bool gone = !stays && fr != STM_EBUSY;    /* now, or before */
         stm_inode_left_settle(iidx, &sw,
-                              fr == STM_OK ? STM_INODE_LEFT_GONE
-                              : !stays     ? STM_INODE_LEFT_PASSED
-                              : commit     ? STM_INODE_LEFT_STAYS
-                                           : STM_INODE_LEFT_LATER,
+                              gone     ? STM_INODE_LEFT_GONE
+                              : !stays ? STM_INODE_LEFT_PASSED
+                              : commit ? STM_INODE_LEFT_STAYS
+                                       : STM_INODE_LEFT_LATER,
                               fr == STM_ENOSPC ? epoch : 0u);
         seen++;
-        if (stays) stayed++;
-        else if (fr != STM_EBUSY) went++;       /* here, or by another's free */
+        stayed += stays;
+        went += gone;
     }
-    return sw.full && (went != 0u || stm_inode_left_freed(iidx) != freed);
+    return sw.full && stm_inode_left_freed(iidx) != freed;
 }
 
 stm_status stm_fs_open_ref(stm_fs *fs, uint64_t dataset_id, uint64_t ino,

@@ -997,9 +997,11 @@ stm_status stm_fs_get_seals(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
  * it a name) or `stm_fs_unlink_anon` (to free it). The inode is written
  * by commits as any other; after a remount nobody holds it, and creates
  * and deletes in its dataset free it, a few each, as they do every orphan
- * a crash left. A rollback to before its creation takes it away, and its
- * number may then name another file, an anonymous one of another caller
- * too: a caller that rolls a dataset back ends what it made there first.
+ * a crash left. A rollback to before its creation takes it away, whoever
+ * asked for it, and its number may then name another file. A named one is
+ * safe from this caller, but another caller's anonymous one is not: the two
+ * calls below would name it, or free it. So a dataset is not rolled back
+ * under callers that have anonymous files in it.
  *
  * Refusals:
  *   - NULL fs OR NULL out_child_ino (STM_EINVAL).
@@ -1052,7 +1054,9 @@ stm_status stm_fs_linkat_anon(stm_fs *fs, uint64_t dataset_id,
  * no-link path). Transitions ALLOCATED + ORPHAN → FREED. One somebody has
  * open (stm_fs_open_ref) is freed by its last close instead. The creator's
  * hold ends with STM_OK, STM_ENOENT and STM_EINVAL; any other error leaves
- * the inode, and the hold, as they were.
+ * the inode, and the hold, as they were. Called for an orphan nobody holds
+ * (after a remount), it may answer STM_ENOENT: a create or a delete in the
+ * dataset has freed it.
  *
  * Refusals:
  *   - NULL fs (STM_EINVAL).
