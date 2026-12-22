@@ -828,7 +828,9 @@ TruncateExtent(i, new_len) ==
 \* LinkedAllocatedHasPositiveNlink).
 AllocAnon(i) ==
     /\ EnableOrphanModel
-    /\ \/ state[i] = NEVER_USED
+    \* Fresh as in AllocFresh: next_ino does not go back in a rollback.
+    /\ \/ /\ state[i] = NEVER_USED
+          /\ EnableRollbackModel => history[i] = {}
        \/ state[i] = FREED
     /\ LET new_gen ==
             IF state[i] = NEVER_USED THEN 0
