@@ -2469,6 +2469,41 @@ STM_TEST(inode_an_anonymous_inode_is_held_by_its_creator) {
     oi_down(idx);
 }
 
+/* Doomed: nobody opens it by the number it had, its creator's hold is over,
+ * and it is an orphan still. Refused as its free is. */
+STM_TEST(inode_a_doomed_orphan_is_nobodys_by_the_number_it_had) {
+    stm_inode_index *idx = inode_test_idx();
+    uint64_t gen = 0, none = 0;
+    uint64_t ino = oi_anon(idx, &gen);
+    const uint64_t other = gen + 7u;
+    struct stm_inode_value v = {0};
+    STM_ASSERT_ERR(stm_inode_orphan_doom(idx, 1, ino, NULL), STM_EBUSY);
+    STM_ASSERT_ERR(stm_inode_orphan_doom(idx, 1, ino, &other), STM_ENOENT);
+    (void)oi_open(idx, ino);
+    STM_ASSERT_ERR(stm_inode_orphan_doom(idx, 1, ino, &gen), STM_EBUSY);
+    STM_ASSERT_FALSE(oi_close(idx, ino));
+    STM_ASSERT_TRUE(stm_inode_anon_gen(idx, 1, ino, &none));
+
+    const uint64_t freed = stm_inode_left_freed(idx);
+    STM_ASSERT_OK(stm_inode_orphan_doom(idx, 1, ino, &gen));
+    STM_ASSERT_TRUE(stm_inode_left_freed(idx) != freed);
+    STM_ASSERT_FALSE(stm_inode_anon_gen(idx, 1, ino, &none));
+    STM_ASSERT_EQ(stm_inode_handles_for_test(idx), (size_t)0);
+    STM_ASSERT_ERR(stm_inode_open_ref_locked(idx, 1, ino, gen, &v), STM_ESTALE);
+    STM_ASSERT_OK(stm_inode_lookup(idx, 1, ino, &v));
+    STM_ASSERT_TRUE(stm_load_le64(v.si_gen) > gen);
+    STM_ASSERT_TRUE(stm_load_le32(v.si_flags) & STM_INO_FLAG_ORPHAN);
+    STM_ASSERT_ERR(stm_inode_orphan_doom(idx, 1, ino, &gen), STM_ENOENT);
+    STM_ASSERT_OK(stm_inode_orphan_doom(idx, 1, ino, NULL));
+    STM_ASSERT_OK(stm_inode_free_orphan(idx, 1, ino, NULL));
+    STM_ASSERT_ERR(stm_inode_orphan_doom(idx, 1, ino, NULL), STM_ENOENT);
+
+    /* A named one is no orphan. */
+    const uint64_t named = bwi_alloc(idx);
+    STM_ASSERT_ERR(stm_inode_orphan_doom(idx, 1, named, NULL), STM_EINVAL);
+    oi_down(idx);
+}
+
 /* The number of a file a rollback took away while it was open, reused by
  * an anonymous one: the stale open and the creator's hold are two. */
 STM_TEST(inode_an_anonymous_inode_made_on_an_ino_still_open) {

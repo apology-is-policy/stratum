@@ -2099,13 +2099,13 @@ STM_TEST(fs_a_makers_end_that_fails_after_a_step_is_an_end) {
 /* Each kind of record, with the asks refused that make a step halve: all of
  * them refused before and after a commit, then half; a quarter fits. What is
  * left goes whole. */
-typedef enum { FO_ATTRS, FO_PIECES, FO_WHITEOUTS } fo_records;
+typedef enum { FO_ATTRS, FO_PIECES, FO_COLD, FO_WHITEOUTS } fo_records;
 
 static size_t fo_keyed(const fo *x, fo_records k, uint64_t ino)
 {
     size_t n = 0;
     if (k == FO_ATTRS) return fo_xattrs(x, ino);
-    if (k == FO_PIECES) return fo_extents(x, ino);
+    if (k == FO_PIECES || k == FO_COLD) return fo_extents(x, ino);
     STM_ASSERT_OK(stm_dirent_records_for_dir(
         stm_sync_dirent_index(stm_fs_sync_for_test(x->fs)), x->ds, ino, &n));
     return n;
@@ -2126,13 +2126,24 @@ static stm_status fo_halves_hook(uint64_t ino, void *arg)
     return STM_OK;
 }
 
-static void fo_records_leg(const char *tag, fo_records k)
+/* The data blocks in use once what was dropped is swept. */
+static uint64_t fo_blocks(const fo *x)
+{
+    stm_fs_stats st = {0};
+    (void)stm_sync_cas_gc_sweep(stm_fs_sync_for_test(x->fs));
+    for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(x->fs));
+    STM_ASSERT_OK(stm_fs_stats_get(x->fs, &st));
+    return st.data_allocated_blocks + st.data_pending_blocks;
+}
+
+static void fo_records_leg(const char *tag, fo_records k, bool snap)
 {
     enum { N = 240 };
-    static const uint8_t b[4096];
+    static uint8_t b[4096];
     fo x = fo_up(tag, 0);
     uint64_t ino = 0;
     char nm[32];
+    const uint64_t blocks = fo_blocks(&x);
     if (k == FO_WHITEOUTS)
         STM_ASSERT_OK(stm_fs_mkdir(x.fs, x.ds, x.root, FO_NAME("t"), 0755u, 0,
                                    0, &ino));
@@ -2144,7 +2155,9 @@ static void fo_records_leg(const char *tag, fo_records k)
         if (k == FO_ATTRS) {
             STM_ASSERT_OK(stm_fs_setxattr(x.fs, x.ds, ino, FO_NAME(nm), b,
                                           100, 0, &replaced));
-        } else if (k == FO_PIECES) {
+        } else if (k == FO_PIECES || k == FO_COLD) {
+            const uint32_t mark = i + 1u;
+            memcpy(b, &mark, sizeof mark);     /* no two alike */
             STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, ino, (uint64_t)i * 8192u,
                                        b, sizeof b));
         } else {
@@ -2154,6 +2167,8 @@ static void fo_records_leg(const char *tag, fo_records k)
         }
     }
     STM_ASSERT_OK(stm_fs_commit(x.fs));
+    if (k == FO_COLD)
+        STM_ASSERT_OK(stm_fs_migrate_to_cold(x.fs, x.ds, ino));
     const size_t had = fo_keyed(&x, k, ino);
     STM_ASSERT_TRUE(had >= (size_t)N);
     fo_open(&x, ino);
@@ -2161,6 +2176,10 @@ static void fo_records_leg(const char *tag, fo_records k)
         ? stm_fs_rmdir(x.fs, x.ds, x.root, FO_NAME("t"))
         : stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("t")));
     STM_ASSERT_EQ(fo_keyed(&x, k, ino), had);
+    if (snap) {
+        uint64_t sid = 0;
+        STM_ASSERT_OK(stm_fs_create_snapshot(x.fs, x.ds, "s", 1, &sid));
+    }
 
     fo_halves h = { .x = &x, .k = k };
     atomic_uint commits = 0;
@@ -2177,17 +2196,62 @@ static void fo_records_leg(const char *tag, fo_records k)
     STM_ASSERT_OK(stm_fs_commit(x.fs));
     fo_remount(&x);
     STM_ASSERT_EQ(fo_keyed(&x, k, ino), (size_t)0);
+    if (k != FO_WHITEOUTS && !snap) STM_ASSERT_EQ(fo_blocks(&x), blocks);
     fo_down(&x);
 }
 
 STM_TEST(fs_attributes_go_in_steps) {
-    fo_records_leg("fo_step_attrs", FO_ATTRS);
+    fo_records_leg("fo_step_attrs", FO_ATTRS, false);
 }
 STM_TEST(fs_pieces_go_in_steps) {
-    fo_records_leg("fo_step_pieces", FO_PIECES);
+    fo_records_leg("fo_step_pieces", FO_PIECES, false);
+}
+STM_TEST(fs_pieces_a_snapshot_keeps_go_in_steps) {
+    fo_records_leg("fo_step_snap", FO_PIECES, true);
+}
+STM_TEST(fs_cold_pieces_go_in_steps) {
+    fo_records_leg("fo_step_cold", FO_COLD, false);
+}
+
+/* What was buffered for it is not written after its first step. */
+typedef struct {
+    const fo *x;
+    unsigned  steps;
+    size_t    landed;
+} fo_buffered;
+
+static stm_status fo_buffered_hook(uint64_t ino, void *arg)
+{
+    fo_buffered *t = arg;
+    t->steps++;
+    STM_ASSERT_OK(stm_fs_commit(t->x->fs));
+    t->landed += fo_extents(t->x, ino);
+    return STM_OK;
+}
+
+STM_TEST(fs_a_step_drops_what_was_buffered) {
+    static const uint8_t b[4096];
+    fo x = fo_up("fo_step_buffered", 0);
+    fo_buffered t = { .x = &x };
+    uint64_t ino = 0;
+    bool replaced = false;
+    STM_ASSERT_OK(fo_create(&x, x.root, "t", &ino));
+    STM_ASSERT_OK(stm_fs_setxattr(x.fs, x.ds, ino, FO_NAME("user.a"), b, 100,
+                                  0, &replaced));
+    fo_open(&x, ino);
+    STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("t")));
+    STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, ino, 0, b, sizeof b));
+    STM_ASSERT_EQ(fo_extents(&x, ino), (size_t)0);      /* buffered */
+    stm_fs_set_orphan_step_hook_for_test(x.fs, fo_buffered_hook, &t);
+    stm_fs_refuse_ops_for_test(x.fs, 1u);
+    fo_close(&x, ino);
+    STM_ASSERT_EQ(t.steps, 1u);
+    STM_ASSERT_EQ(t.landed, (size_t)0);
+    fo_assert_gone(&x, ino);
+    fo_down(&x);
 }
 STM_TEST(fs_whiteouts_go_in_steps) {
-    fo_records_leg("fo_step_whites", FO_WHITEOUTS);
+    fo_records_leg("fo_step_whites", FO_WHITEOUTS, false);
 }
 
 /* ------------------------------------------------------------------ */

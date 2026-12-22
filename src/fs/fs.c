@@ -8149,7 +8149,6 @@ static stm_status fs_claim_orphan_part(stm_fs *fs, uint64_t ds, uint64_t ino,
         fs_ext_claim x = { .ds = ds, .ino = ino, .drops = p->n };
         s = fs_claim_ext(fs, x);
     }
-    fs_claim_mine(fs)->reach_epoch = fs_admit_epoch(fs);
     return s;
 }
 
