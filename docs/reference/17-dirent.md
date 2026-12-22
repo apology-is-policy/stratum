@@ -47,8 +47,8 @@ The dirent module is the bridge between:
   records).
 - **Inode allocator** (every `child_ino` references an `inode.tla` slot;
   `child_gen` mirrors `si_gen` so 9P fid staleness can re-check freshness;
-  a record whose `child_gen` is not its inode's `si_gen` is a dead name,
-  see "Dead names" below).
+  a record whose `child_gen` is not its inode's `si_gen`, or whose inode
+  is an orphan, is a dead name, see "Dead names" below).
 - **fs.c** (per-fs lookup / create_file / mkdir / unlink / rmdir / rename /
   link wrappers).
 - **Inode cascade-free** (`stm_dirent_drop_for_dir` collects every
@@ -398,9 +398,11 @@ doctrine). The trigger lives in CLAUDE.md's "Dirent layer" row.
 ## Dead names (October 27, rename review follow-up)
 
 A record names a file by `(child_ino, child_gen)`. The name is live while
-the inode at `child_ino` is allocated and its `si_gen` is the record's
-`child_gen`. Otherwise the name is dead: the inode is gone, or the ino now
-holds another incarnation. No op that completes leaves such a record (a
+the inode at `child_ino` is allocated, its `si_gen` is the record's
+`child_gen`, and it counts names at all, that is, it is not an orphan
+(`fs_named_by`). Otherwise the name is dead: the inode is gone, the ino now
+holds another incarnation, or the inode's last name went while it was open
+(T0.28). No op that completes leaves such a record (a
 create or link writes the inode's current gen under its pin, and an inode
 is freed only once its last name is gone), but a commit that caught an op
 half-done, or a bug, can. Before this change the fs layer resolved a dead
@@ -460,5 +462,6 @@ Tests (`tests/test_fs_identity.c`): `fs_a_dead_name_is_absent_to_lookups`,
 `fs_a_dead_name_goes_by_its_record`,
 `fs_a_dead_name_whose_inode_is_gone_can_still_go`,
 `fs_a_failed_rename_onto_a_dead_name_puts_back_only_its_record`,
-`fs_a_dead_name_in_a_snapshot_is_absent`, and
-`fs_name_to_handle_names_the_incarnation_the_name_resolved_to`.
+`fs_a_dead_name_in_a_snapshot_is_absent`,
+`fs_name_to_handle_names_the_incarnation_the_name_resolved_to`, and
+(`tests/test_fs_open.c`) `fs_a_name_left_on_an_orphan_names_nobody`.

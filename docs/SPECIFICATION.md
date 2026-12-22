@@ -564,7 +564,7 @@ Reflink shares hot extents through the allocator's refcount and cold ones throug
 | `st_blocks` | Synthetic, `(size + 511) / 512`, so `du` reports logical size |
 | Sparse files | Supported; no `SEEK_HOLE` or `SEEK_DATA` |
 | `O_APPEND` | Atomic: the end of file is read under the write's exclusive pin on the inode |
-| Unlink while open | **I/O on the fid fails with `ENOENT`**, by design in `fid.tla`. POSIX keeps the file until the last close. Seen on a Thylacine guest |
+| Unlink while open | A file, or a directory, whose last name goes while a fid has it open (`Tlopen`, `Tlcreate`), on any connection, stays until the last of those fids is clunked: I/O goes on, `nlink` is 0, no link gives it a new name. The same for one a rename replaces. What a crash leaves is freed a little at a time by the next creates, removes and renames in its dataset, and at once by an op the pool has no room for. A fid only walked to holds nothing |
 | mmap | None at this layer; a client maps through its own cache |
 | Read-only flags | `IMMUTABLE`, `APPEND`, `NODUMP` are defined and unused |
 
@@ -716,7 +716,6 @@ All are tracked. Those marked *by reading* have not been reproduced yet.
 - CI red, as in section 15.
 - *By reading:* a full metadata pool wedges at commit, since nothing on the write path counts node space.
 - *By reading:* snapshot create answers OK before the snapshot is durable.
-- Unlink while open, as in section 12.
 - *By reading:* a scrub started on a running daemon reports RUNNING and verifies nothing, since nothing steps it. When driven, it verifies hot extents only and counts everything else as verified.
 - *By reading:* a device replace moves bytes without rewriting extent addresses (library only).
 - *By reading:* a manager Overwrite can replace a volume image a daemon has open, or its key.
