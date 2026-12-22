@@ -911,6 +911,11 @@ static stm_status in_seed_dsstate_locked(stm_inode_index *idx,
     return STM_OK;
 }
 
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+static stm_inode_left_scan_hook left_scan_hook;
+static void *left_scan_hook_arg;
+#endif
+
 /* The scan for a dataset whose `left` ran out before its orphans did:
  * from left_lo, in key order, until it is full again. */
 typedef struct {
@@ -959,6 +964,15 @@ static stm_status in_left_refill_locked(stm_inode_index *idx,
                                                         hi, IN_KEY_LEN,
                                                         in_left_cb, &c);
     if (ss == STM_OK) ss = c.err;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (left_scan_hook) {
+        stm_status hs = left_scan_hook(s->dataset_id, left_scan_hook_arg);
+        if (hs != STM_OK) {
+            s->left_n = 0u;
+            ss = hs;
+        }
+    }
+#endif
     /* A scan that failed is given up: every create and delete would pay
      * for it. */
     s->left_more = ss == STM_OK && c.full;
@@ -1012,6 +1026,12 @@ stm_status stm_inode_install_freed_for_test(stm_inode_index *idx,
 void stm_inode_set_seed_hook_for_test(stm_inode_seed_hook fn, void *arg) {
     seed_hook = fn;
     seed_hook_arg = arg;
+}
+
+void stm_inode_set_left_scan_hook_for_test(stm_inode_left_scan_hook fn,
+                                           void *arg) {
+    left_scan_hook = fn;
+    left_scan_hook_arg = arg;
 }
 #endif
 
