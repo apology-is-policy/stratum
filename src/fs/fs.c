@@ -8219,13 +8219,14 @@ static stm_status fs_free_left(stm_fs *fs, uint64_t ds, uint64_t ino)
  * when this returns true: a few small ones may give back no whole node, so
  * it goes on until it fits or a sweep frees none. Such a sweep was offered
  * every orphan there was, or FS_SWEEP_FULL that stayed; the next op's goes
- * on past those. (A close beside it whose own free fails takes a place on
- * the list, and one it has yet to try may go for it: the next op's too.)
+ * on past those.
  * Many ops are refused at once where one large orphan holds the room: what
  * another's sweep frees meanwhile is worth a try too, the ones it has in
  * hand (this free of them waits for that) and those since the op began
  * (`freed`, fs_left_freed before it; specs/left_two.tla). A file whose last
- * close still runs is not: that close has not answered.
+ * close still runs is not: that close has not answered. A client that sent
+ * the close first and did not wait is owed that room all the same, and its
+ * connection sees to that (stratumd's fs_pool.c pool_handle).
  * Called with no lock held and no span. */
 static bool fs_sweep_after(stm_fs *fs, uint64_t ds, stm_status s,
                            uint64_t freed)

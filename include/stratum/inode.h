@@ -577,19 +577,21 @@ typedef enum {
 /*
  * The orphans left for somebody to free: those the dataset's first
  * allocation or free after a mount (or a rollback) found, and those
- * stm_inode_left_add names, whose free failed, for want of room in `epoch`
- * if that is not 0
+ * stm_inode_left_add names. Those are a free's that failed: `tick`, what
+ * stm_inode_left_tick was as it began (0: none with a commit was tried), and
+ * `epoch`, if it was for want of room, the one it began in
  * (specs/left_list.tla, left_two.tla).
  * stm_inode_left_next takes one off the list into the sweep's hand, and the
  * caller says with stm_inode_left_settle what became of it before it asks for
  * the next; *out_ino 0: this sweep has been offered all. A full sweep starts
- * the first scan if nothing has, and one more for those the list had no room
- * for, and is offered at last what other sweeps have in hand: the caller's
+ * the first scan if nothing has, and another for those the list had no room
+ * for as long as it has yet to try one, and is offered at last what other
+ * sweeps have in hand: the caller's
  * free of one waits for theirs at the inode's pin. When it ends at 0 with
  * nothing freed, fewer than STM_INODE_LEFT_MAX that stay, and
  * stm_inode_left_freed as it was before the op was refused, every orphan of
- * the dataset nobody held since then has had a free with a commit fail. (But
- * for one a close beside it listed over: the next op's sweep finds it.)
+ * the dataset nobody held since then has had a free with a commit fail, but
+ * for one whose last close still runs: that close frees or lists it.
  * A scan that fails is given up: the rest of its orphans wait for the next
  * one from the start, or the next mount.
  * stm_inode_left_any says, lock-free, whether any dataset lists one;

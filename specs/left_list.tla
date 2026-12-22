@@ -10,13 +10,15 @@
 (*   win    what a scan of the records met, in key order; more: records     *)
 (*          past lo may hold others.                                        *)
 (*   back   those added one by one since: a free that failed. Oldest first, *)
-(*          `seen` once the sweep that runs added it.                       *)
+(*          `seen` if that free began since the sweep that runs did.        *)
 (*   lost   back had no room for one; only a scan from the start meets it.  *)
+(*          `owed`: for one the sweep that runs has yet to try (lost_tick). *)
 (*                                                                          *)
 (* Inos are 1..N in key order. One sweep runs at a time: left_two.tla has   *)
-(* those beside each other. A close beside the sweep that lists an orphan   *)
-(* takes a place, and what goes to make room (`off`) may be one the sweep   *)
-(* has yet to try: that one alone is excused.                               *)
+(* those beside each other. A close beside it (`closing`: its free has      *)
+(* failed, the orphan is not listed yet) lists one as its free found it, and*)
+(* takes a place from one the sweep may have yet to try. An orphan whose    *)
+(* close still runs is that close's: pool_order.tla says who waits for it.  *)
 (* Not modelled: a scan that fails (its rest waits for the next mount).     *)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -25,9 +27,12 @@ CONSTANTS
     BuggyScanWaits,     \* the scan goes on once nothing at all is listed
     BuggyForgets,       \* back drops one and nobody notes it
     BuggyNoSecondScan,  \* ... noted, and no sweep scans again
+    BuggyOneScan,       \* ... and a sweep does so once at most
+    BuggyScansOn,       \* ... and does so for what it has tried too
+    BuggyCloseLate,     \* a close says when it lists one, not when it began
     BuggyOffersAgain,   \* back offers what this sweep added to it
     BuggyCountsHeld,    \* a held one counts as one that stays
-    BuggyCloseFirst     \* a close lists its orphan at the head
+    BuggyHeadOnly       \* a sweep looks no further than back's first
 
 \* A sweep that gives up after more than the list holds may have lost one to
 \* it that it never tried (inode.h STM_INODE_LEFT_MAX, fs.c FS_SWEEP_FULL).
@@ -38,18 +43,20 @@ Each == 2               \* what a small sweep is offered
 
 VARIABLES
     orph, stays, held,  \* the orphans; those no free takes; those open
-    win, more, lo, back, lost,
+    closing,            \* closes that ran, their orphan not listed yet
+    win, more, lo, back, lost, owed,
     sw                  \* the sweep that runs; `real`: frees that failed;
-                        \* `beside`: a close listed one meanwhile
-vars == <<orph, stays, held, win, more, lo, back, lost, sw>>
+                        \* `since`: those tried since the last scan it owed
+list == <<win, more, lo, back, lost, owed>>
+vars == <<orph, stays, held, closing, list, sw>>
 
 NoSweep == [on |-> FALSE, full |-> FALSE, again |-> FALSE, went |-> 0,
             stayed |-> 0, real |-> 0, offers |-> 0, there |-> {}, tried |-> {},
-            beside |-> FALSE, off |-> {},
-            twice |-> FALSE, all |-> TRUE]
+            since |-> {}, twice |-> FALSE, all |-> TRUE]
 
 Range(q) == {q[k] : k \in 1..Len(q)}
 Listed   == {b.ino : b \in Range(back)}
+Closing  == {c.ino : c \in closing}
 Waiting  == orph \ held
 
 \* The first Cap of S, in key order.
@@ -70,24 +77,35 @@ Init ==
     /\ stays \in SUBSET orph
     /\ held \in SUBSET orph
     /\ LET s == Scan(0, {}) IN win = s.win /\ more = s.more /\ lo = s.lo
-    /\ back = <<>> /\ lost = FALSE
+    /\ back = <<>> /\ lost = FALSE /\ owed = FALSE
+    /\ closing = {}
     /\ sw = NoSweep
 
-\* stm_inode_left_add of i, with the list's parts as given.
-Add(i, wn, b, l) ==
-    IF i \in Range(wn) \/ i \in {e.ino : e \in Range(b)}
-    THEN [back |-> b, lost |-> l]
-    ELSE LET full == Len(b) = Cap
-         IN [back |-> Append(IF full THEN Tail(b) ELSE b,
-                             [ino |-> i, seen |-> sw.on]),
-             lost |-> l \/ (full /\ ~BuggyForgets)]
+\* stm_inode_left_add of i, with the list's parts as given: listed already,
+\* the later of the two tries is what counts.
+Add(i, seen, wn, b, l, o) ==
+    LET there == i \in Range(wn)
+                 \/ \E e \in Range(b) : e.ino = i /\ (e.seen \/ ~seen)
+        b1    == SelectSeq(b, LAMBDA e : e.ino # i)
+        full  == Len(b1) = Cap
+    IN IF there THEN [back |-> b, lost |-> l, owed |-> o]
+       ELSE [back |-> Append(IF full THEN Tail(b1) ELSE b1,
+                             [ino |-> i, seen |-> seen]),
+             lost |-> l \/ (full /\ ~BuggyForgets),
+             owed |-> o \/ (full /\ ~BuggyForgets /\ ~Head(b1).seen)]
 
 Begin(full) ==
     /\ ~sw.on
     /\ full \/ win # <<>> \/ more \/ back # <<>> \/ lost
     /\ sw' = [NoSweep EXCEPT !.on = TRUE, !.full = full, !.there = Waiting]
     /\ back' = [k \in 1..Len(back) |-> [back[k] EXCEPT !.seen = FALSE]]
+    /\ closing' = {[c EXCEPT !.seen = FALSE] : c \in closing}
+    /\ owed' = lost
     /\ UNCHANGED <<orph, stays, held, win, more, lo, lost>>
+
+\* What a sweep that freed nothing owes the op: every orphan there was as it
+\* began, nobody's still, whose close is done, it tried.
+TriedThere == (sw.there \cap Waiting) \ Closing \subseteq sw.tried
 
 Ends(w) == IF w.full THEN w.went = Bound \/ w.stayed = Bound
            ELSE w.offers = Each
@@ -96,21 +114,22 @@ Ends(w) == IF w.full THEN w.went = Bound \/ w.stayed = Bound
 Free(i, w) ==
     LET s1 == [sw EXCEPT !.offers = IF sw.full THEN 0 ELSE @ + 1,
                          !.tried = @ \cup {i},
-                         !.twice = @ \/ (i \in sw.tried /\ ~w.again),
+                         !.since = w.since \cup {i},
+                         !.twice = @ \/ i \in w.since,
                          !.again = w.again]
     IN /\ win' = w.win /\ more' = w.more /\ lo' = w.lo
        /\ CASE i \notin orph \/ i \in held ->
-                  /\ back' = w.back /\ lost' = w.lost /\ orph' = orph
+                  /\ back' = w.back /\ lost' = w.lost /\ owed' = w.owed
+                  /\ orph' = orph
                   /\ sw' = IF BuggyCountsHeld /\ i \in held
                            THEN [s1 EXCEPT !.stayed = @ + 1] ELSE s1
             [] i \in Waiting /\ i \in stays ->
-                  /\ LET a == Add(i, w.win, w.back, w.lost)
-                     IN /\ back' = a.back /\ lost' = a.lost
-                        /\ sw' = [s1 EXCEPT !.stayed = @ + 1, !.real = @ + 1,
-                             !.off = @ \cup ({e.ino : e \in Range(w.back)} \ {e.ino : e \in Range(a.back)})]
+                  /\ LET a == Add(i, TRUE, w.win, w.back, w.lost, w.owed)
+                     IN back' = a.back /\ lost' = a.lost /\ owed' = a.owed
+                  /\ sw' = [s1 EXCEPT !.stayed = @ + 1, !.real = @ + 1]
                   /\ orph' = orph
             [] OTHER ->
-                  /\ back' = w.back /\ lost' = w.lost
+                  /\ back' = w.back /\ lost' = w.lost /\ owed' = w.owed
                   /\ orph' = orph \ {i}
                   /\ sw' = [s1 EXCEPT !.went = @ + 1]
 
@@ -121,65 +140,79 @@ Next1 ==
            s1    == IF scans /\ more THEN Scan(lo, Listed)
                     ELSE [win |-> win, more |-> more, lo |-> lo]
            start == /\ scans /\ s1.win = <<>> /\ ~s1.more
-                    /\ lost /\ ~sw.again
+                    /\ lost /\ (owed \/ BuggyScansOn)
                     /\ sw.full \/ back = <<>>
-                    /\ ~BuggyNoSecondScan
+                    /\ ~BuggyNoSecondScan /\ ~(BuggyOneScan /\ sw.again)
            s     == IF start THEN Scan(0, Listed) ELSE s1
            w     == [win |-> s.win, more |-> s.more, lo |-> s.lo,
                      back |-> back, lost |-> lost /\ ~start,
-                     again |-> sw.again \/ start]
+                     owed |-> owed /\ ~start,
+                     since |-> IF start /\ owed THEN {} ELSE sw.since,
+                     again |-> BuggyOneScan /\ (sw.again \/ start)]
+           \* in_left_back_find: a close may have listed one behind others
+           \* the sweep has added.
+           mine  == {k \in 1..Len(back) : /\ ~back[k].seen \/ BuggyOffersAgain
+                                          /\ BuggyHeadOnly => k = 1}
        IN IF s.win # <<>>
           THEN Free(Head(s.win), [w EXCEPT !.win = Tail(s.win)])
-          ELSE IF back # <<>> /\ (~Head(back).seen \/ BuggyOffersAgain)
-          THEN Free(Head(back).ino, [w EXCEPT !.back = Tail(back)])
+          ELSE IF mine # {}
+          THEN LET k == CHOOSE k \in mine : \A j \in mine : k <= j
+               IN Free(back[k].ino,
+                       [w EXCEPT !.back = SubSeq(back, 1, k - 1)
+                                          \o SubSeq(back, k + 1, Len(back))])
           ELSE \* none is left for this sweep
                /\ win' = w.win /\ more' = w.more /\ lo' = w.lo
-               /\ back' = back /\ lost' = w.lost
+               /\ back' = back /\ lost' = w.lost /\ owed' = w.owed
                /\ sw' = [NoSweep EXCEPT
-                    !.all = sw.full /\ sw.went = 0 =>
-                            sw.there \cap Waiting \subseteq sw.tried \cup (IF sw.beside THEN sw.off ELSE {})]
+                    !.all = sw.full /\ sw.went = 0 => TriedThere]
                /\ UNCHANGED orph
-    /\ UNCHANGED <<stays, held>>
+    /\ UNCHANGED <<stays, held, closing>>
 
 \* A full sweep that frees nothing and says so on fewer than Bound that
 \* stay is an op's false ENOSPC if something it did not try would go.
 End ==
     /\ sw.on /\ Ends(sw)
     /\ sw' = [NoSweep EXCEPT
-         !.all = sw.full /\ sw.went = 0 /\ sw.real < Bound =>
-                     sw.there \cap Waiting \subseteq sw.tried \cup (IF sw.beside THEN sw.off ELSE {})]
-    /\ UNCHANGED <<orph, stays, held, win, more, lo, back, lost>>
+         !.all = sw.full /\ sw.went = 0 /\ sw.real < Bound => TriedThere]
+    /\ UNCHANGED <<orph, stays, held, closing, list>>
 
-\* The last close of an orphan frees it, or lists it.
+\* The last close of an orphan frees it, or finds that it stays; then it
+\* lists it.
 Close(i) ==
     /\ i \in held
     /\ held' = held \ {i}
     /\ IF i \in stays
-       THEN LET a0 == Add(i, win, back, lost)
-                n0 == Len(a0.back)
-                a == IF BuggyCloseFirst /\ n0 > 0 /\ a0.back[n0].ino = i
-                     THEN [a0 EXCEPT !.back = <<a0.back[n0]>> \o SubSeq(a0.back, 1, n0 - 1)]
-                     ELSE a0
-            IN /\ back' = a.back /\ lost' = a.lost /\ orph' = orph
-               /\ sw' = [sw EXCEPT !.beside = TRUE,
-                      !.off = @ \cup (Listed \ {e.ino : e \in Range(a.back)})]
-       ELSE orph' = orph \ {i} /\ UNCHANGED <<back, lost, sw>>
-    /\ UNCHANGED <<stays, win, more, lo>>
+       THEN closing' = closing \cup {[ino |-> i, seen |-> sw.on]} /\ orph' = orph
+       ELSE orph' = orph \ {i} /\ closing' = closing
+    /\ UNCHANGED <<stays, list, sw>>
+
+Lists(c) ==
+    /\ c \in closing
+    /\ closing' = closing \ {c}
+    /\ IF c.ino \notin orph THEN UNCHANGED list
+       ELSE LET a == Add(c.ino, IF BuggyCloseLate THEN sw.on ELSE c.seen,
+                         win, back, lost, owed)
+            IN /\ back' = a.back /\ lost' = a.lost /\ owed' = a.owed
+               /\ UNCHANGED <<win, more, lo>>
+    \* Tried between the two steps and lost again: it comes round once more.
+    /\ sw' = [sw EXCEPT !.since = @ \ {c.ino}]
+    /\ UNCHANGED <<orph, stays, held>>
 
 \* What kept an orphan from being freed goes away.
 Relents(i) ==
     /\ i \in stays
     /\ stays' = stays \ {i}
-    /\ UNCHANGED <<orph, held, win, more, lo, back, lost, sw>>
+    /\ UNCHANGED <<orph, held, closing, list, sw>>
 
 Next ==
     \/ \E full \in BOOLEAN : Begin(full)
     \/ Next1
     \/ End
     \/ \E i \in Inos : Close(i) \/ Relents(i)
+    \/ \E c \in closing : Lists(c)
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next1) /\ WF_vars(End)
-             /\ SF_vars(Begin(TRUE))
+             /\ SF_vars(Begin(TRUE)) /\ WF_vars(\E c \in closing : Lists(c))
 
 -----------------------------------------------------------------------------
 TypeOK ==
@@ -187,18 +220,20 @@ TypeOK ==
     /\ stays \subseteq Inos /\ held \subseteq orph
     /\ Cardinality(Listed) = Len(back)
     /\ Listed \cap Range(win) = {}
+    /\ Closing \subseteq Inos /\ (owed => lost)
 
 \* Every orphan nobody holds is listed, ahead of the scan, or known to be
 \* lost to the list.
 NoneForgotten ==
     \A i \in Waiting : \/ i \in Range(win) \/ (more /\ i > lo)
-                       \/ i \in Listed \/ lost
+                       \/ i \in Listed \/ lost \/ i \in Closing
 
-\* A sweep tries one once, but for the second scan.
+\* A sweep tries one once, but for what it meets again in a scan it owed, or
+\* a close lists late.
 TriesOnce == ~sw.twice
 
 \* A full sweep that frees nothing tried every orphan there was, or Bound
-\* that stayed, but for what a close beside it had to make room of.
+\* that stayed.
 FullTriesAll == sw.all
 
 \* An orphan that can go goes, whatever stays before it.

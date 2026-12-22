@@ -211,7 +211,7 @@ loop above byte-unchanged, 2..16 = pool). Published process-wide once
 at the top of `stm_stratumd_run` (the `g_bake_owner_*` discipline);
 every direct caller of `stm_stratumd_serve_client` (tests, proxy)
 defaults to serial. Design + invariants: `docs/cf-2-design.md` §3
-(CF2-I1..I8); implementation `src/cmd/stratumd/fs_pool.{c,h}`.
+(CF2-I1..I9); implementation `src/cmd/stratumd/fs_pool.{c,h}`.
 
 ```
 serve_client:  workers >= 2 → stm_fs_pool_serve(fd, s, workers, uid, policy)
@@ -404,7 +404,8 @@ session token is loaded into an mlock'd buffer for the WRAP and
   substrate-dependent, so the pool-on boot gate is its true witness),
   Tversion barrier + fid reset, duplicate-tag + oversize-frame
   connection-fatal, clean-EOF pipeline drain, 82-op back-pressure
-  with zero drops, serial-vs-pool byte equivalence (CF2-I7).
+  with zero drops, serial-vs-pool byte equivalence (CF2-I7), and
+  requests with no room behind the closes sent before them (CF2-I9).
 - `tests/test_stratumd_ctl.c` — exercises the daemon end-to-end:
   spawn stratumd as a child process via the standalone binary
   (`stratumd`), dial both sockets via libstratum-9p, drive both

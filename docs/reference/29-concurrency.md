@@ -84,6 +84,18 @@ serial (deliberately out of CF-2's scope).
   EOF, error, flush-cancel, dead-latch). A fatal (dup in-flight tag,
   oversized frame, write failure) latches the connection dead
   (`pool_latch_dead_locked`); the `on_fatal` test hook observes the latch.
+- **A close's room (CF2-I9; `specs/pool_order.tla`):** requests of one
+  connection run beside each other in any order, with one exception. A
+  client may send its next request before a close is answered, and a last
+  close of an unlinked file gives room back. So a request popped while an
+  older Tclunk runs, and refused for room (Rlerror ENOSPC), waits on
+  `slot_cv` for those Tclunks to end and is handled once more
+  (`pool_handle`). It waits outside the handler, with no lock and no fid
+  pin held. A Tclunk that writes an attribute has one try, for its fid goes
+  with it, and waits before that. Waits are for older requests only, which
+  all have a worker. Requests of different connections have no order: one
+  refused beside another connection's close may answer ENOSPC, and its next
+  try finds the room.
 
 ## 29.4 — The 3-phase server (CF-2b; `src/9p/server.c` + `server_internal.h`)
 
