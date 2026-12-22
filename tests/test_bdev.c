@@ -807,14 +807,21 @@ STM_TEST(bdev_iouring_the_submitter_takes_only_its_own_faults) {
     if (!open_iouring("uring_sigmask", 0, &d)) return;
     pid_t tid = only_thread_named("stm-uring-sub");
     STM_ASSERT(tid > 0);
+    /* The C library starts a thread with every signal blocked and gives it its mask once it runs,
+     * so the first readings may be that: again until a fault would reach it, for 10 s at most. */
     unsigned long long blk = 0;
     bool read_it = false;
     char path[64], line[128];
     snprintf(path, sizeof path, "/proc/self/task/%d/status", (int)tid);
-    FILE *f = tid > 0 ? fopen(path, "r") : NULL;
-    while (f && fgets(line, sizeof line, f))
-        if (sscanf(line, "SigBlk: %llx", &blk) == 1) { read_it = true; break; }
-    if (f) fclose(f);
+    for (unsigned n = 0; tid > 0 && n < 1000u; n++) {
+        read_it = false;
+        FILE *f = fopen(path, "r");
+        while (f && fgets(line, sizeof line, f))
+            if (sscanf(line, "SigBlk: %llx", &blk) == 1) { read_it = true; break; }
+        if (f) fclose(f);
+        if (!read_it || !((blk >> (SIGSEGV - 1)) & 1u)) break;
+        nanosleep(&(struct timespec){ .tv_nsec = 10000000 }, NULL);
+    }
     STM_ASSERT(read_it);
     static const int blocked[] = { SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE, SIGALRM, SIGUSR1,
                                    SIGUSR2, SIGCHLD, SIGWINCH };
