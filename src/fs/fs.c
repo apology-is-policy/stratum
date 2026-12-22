@@ -8072,8 +8072,8 @@ static stm_status fs_free_left(stm_fs *fs, uint64_t ds, uint64_t ino,
  * when this returns true: a few small ones may give back no whole node, so
  * it goes on until it fits or a sweep frees none. Such a sweep was offered
  * every orphan there was, or FS_SWEEP_FULL that stayed; the next op's goes
- * on past those. (A close beside it whose own free fails may push one it
- * has yet to try off a full list: that one is the next op's too.)
+ * on past those. (A close beside it whose own free fails takes a place on
+ * the list, and one it has yet to try may go for it: the next op's too.)
  * Called with no lock held and no span. */
 static bool fs_sweep_after(stm_fs *fs, uint64_t ds, stm_status s)
 {

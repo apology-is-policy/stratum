@@ -16,8 +16,8 @@
 (* Inos are 1..N in key order. One sweep runs at a time: two at once each   *)
 (* take entries the other then does not see, and one that finds none left   *)
 (* can end while the other still frees; its op answers for that moment. So  *)
-(* does one beside which a close lists another on a full list: what goes to *)
-(* make room may be one the sweep has yet to try.                           *)
+(* does one beside which a close lists an orphan: that takes a place, and   *)
+(* what goes to make room may be one the sweep has yet to try.              *)
 (* Not modelled: a scan that fails (its rest waits for the next mount).     *)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -148,10 +148,9 @@ Close(i) ==
     /\ i \in held
     /\ held' = held \ {i}
     /\ IF i \in stays
-       THEN LET a   == Add(i, win, back, lost)
-                off == Listed \ {b.ino : b \in Range(a.back)}
+       THEN LET a == Add(i, win, back, lost)
             IN /\ back' = a.back /\ lost' = a.lost /\ orph' = orph
-               /\ sw' = [sw EXCEPT !.there = IF off = {} THEN @ ELSE {}]
+               /\ sw' = [sw EXCEPT !.there = {}]
        ELSE orph' = orph \ {i} /\ UNCHANGED <<back, lost, sw>>
     /\ UNCHANGED <<stays, win, more, lo>>
 
@@ -187,7 +186,7 @@ NoneForgotten ==
 TriesOnce == ~sw.twice
 
 \* A full sweep that frees nothing tried every orphan there was, or Bound
-\* that stayed (`there` is empty once a close pushed one off the list).
+\* that stayed (`there` is empty once a close beside it listed one).
 FullTriesAll == sw.all
 
 \* An orphan that can go goes, whatever stays before it.

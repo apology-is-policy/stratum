@@ -312,8 +312,9 @@ before no other, and offers what is in `back` once a sweep
   that stayed. The op starts again if any was freed. So an op answers
   `STM_ENOSPC` once a sweep freed nothing: every orphan there was has been
   tried, or 64 that cannot go, and the next op's sweep goes on past those.
-  A last close beside the sweep whose own free fails may push an orphan it
-  has yet to try off a full `back`: that one waits for the next sweep.
+  A last close beside the sweep whose own free fails takes a place in
+  `back`, and an orphan the sweep has yet to try may go for it: that one
+  waits for the next sweep.
 
 A scan that fails is not tried again before the next mount.
 
