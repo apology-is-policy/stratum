@@ -151,10 +151,12 @@ Refuse(why) == [ok |-> FALSE, why |-> why]
 \* OPEN-BUGS (fa), quorum.tla Rests: a quorum holds, as read, a final, and what is shown
 \* one gen above names its tree and is no final (fin); fewer slots than a quorum do not
 \* read two above (hid2), where none is shown. The pick passes over the gen between
-\* then, and an open that writes claims twice. RestsNever: as before (fa).
-RestsAtFinal(fin, hid2) == N > 1 /\ fin /\ hid2 < Quorum
-RestsNever(fin, hid2) == FALSE
-Rests(fin, hid2) == RestsNever(fin, hid2)
+\* then, and an open that writes claims twice. RestsNever: as before (fa). RestsBare: only
+\* where nothing is shown there (bare).
+RestsAtFinal(fin, hid2, bare) == N > 1 /\ fin /\ hid2 < Quorum
+RestsBare(fin, hid2, bare) == RestsAtFinal(fin, hid2, bare) /\ bare
+RestsNever(fin, hid2, bare) == FALSE
+Rests(fin, hid2, bare) == RestsNever(fin, hid2, bare)
 
 \* It looks from one above the newest gen a device shows (quorum.tla LookTo). `lean`: an
 \* open that writes nothing may take a gen that only the absent devices make possible.
@@ -178,7 +180,7 @@ Pick(absent, lean) ==
                                /\ x[1] = "final" /\ Votes(g - 1, x) >= Quorum
                                /\ \A d \in Read : LET y == slot[g][d] IN
                                      Held(y) => y[1] # "final" /\ y[2] = x[2],
-                            IF g < MaxGen THEN Hid(g + 1) ELSE unk)
+                            IF g < MaxGen THEN Hid(g + 1) ELSE unk, g > top)
         Above  == {g \in vqg + 1 .. top + 1 :
                      /\ g <= MaxGen /\ g >= top - 1
                      /\ ~Over(g)
