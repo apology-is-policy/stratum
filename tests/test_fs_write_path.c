@@ -2806,3 +2806,79 @@ STM_TEST(fs_a_write_far_past_a_small_file_is_sparse) {
 }
 
 STM_TEST_MAIN("fs_write_path")
+
+/* Two writers beside each other on a pool whose only free blocks are
+ * PENDING: the first is refused, and before it looks for blocks a commit
+ * would free, the second, refused too, reclaims them all. */
+typedef struct {
+    stm_fs    *fs;
+    uint64_t   ino;
+    pthread_t  first;
+    bool       done;
+    stm_status second;
+    uint64_t   pending;       /* left when the first looks */
+} beside_reclaim;
+
+static void *beside_reclaim_second(void *arg)
+{
+    beside_reclaim *r = arg;
+    uint8_t b[4096];
+    memset(b, 0xCD, sizeof b);
+    r->second = stm_fs_write(r->fs, 1, r->ino, 0, b, sizeof b);
+    return NULL;
+}
+
+static void beside_reclaim_hook(void *arg)
+{
+    beside_reclaim *r = arg;
+    if (r->done || !pthread_equal(pthread_self(), r->first)) return;
+    r->done = true;
+    pthread_t t;
+    if (pthread_create(&t, NULL, beside_reclaim_second, r) != 0) return;
+    (void)pthread_join(t, NULL);
+    r->pending = stm_sync_pending_free_blocks(stm_fs_sync(r->fs));
+}
+
+/* The first finds nothing PENDING, for the second's commit made it free:
+ * that is room to try again for, not a full pool. */
+STM_TEST(fs_a_write_refused_beside_anothers_reclaim_is_tried_again) {
+    uint64_t dir = 0;
+    stm_fs *fs = reuse_fs("beside_reclaim", &dir);
+    if (!fs) return;
+    uint64_t f = 0, d = 0, one = 0, two = 0;
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"f", 1,
+                                     0644u, 0, 0, &f));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"d", 1,
+                                     0644u, 0, 0, &d));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"1", 1,
+                                     0644u, 0, 0, &one));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"2", 1,
+                                     0644u, 0, 0, &two));
+    static uint8_t buf[1024u * 1024u];
+    memset(buf, 0xAB, sizeof buf);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, d, 0, buf, sizeof buf));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    /* Fill the data area to the last block. */
+    uint64_t off = 0;
+    for (size_t n = sizeof buf; n >= 4096u; ) {
+        stm_status ws = stm_fs_write(fs, 1, f, off, buf, n);
+        if (ws == STM_OK) { off += n; continue; }
+        STM_ASSERT_ERR(ws, STM_ENOSPC);
+        if (ws != STM_ENOSPC) break;
+        n /= 2u;
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unlink(fs, 1, dir, (const uint8_t *)"d", 1));
+    STM_ASSERT(stm_sync_pending_free_blocks(stm_fs_sync(fs)) > 0u);
+
+    beside_reclaim r = { .fs = fs, .ino = two, .first = pthread_self(),
+                         .second = STM_EINVAL, .pending = UINT64_MAX };
+    stm_fs_set_refused_hook_for_test(fs, beside_reclaim_hook, &r);
+    stm_status s = stm_fs_write(fs, 1, one, 0, buf, 4096u);
+    stm_fs_set_refused_hook_for_test(fs, NULL, NULL);
+    STM_ASSERT_TRUE(r.done);
+    STM_ASSERT_OK(r.second);
+    STM_ASSERT_EQ(r.pending, 0u);
+    STM_ASSERT_OK(s);
+    reuse_fs_done(fs);
+}

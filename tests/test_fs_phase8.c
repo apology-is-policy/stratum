@@ -6871,9 +6871,12 @@ STM_TEST(fs_p7a_anon_persist_across_remount) {
     STM_ASSERT_EQ(stm_load_le32(v.si_nlink), 0u);
     STM_ASSERT_TRUE((stm_load_le32(v.si_flags) & STM_INO_FLAG_ORPHAN) != 0);
 
-    /* Materialize after remount works. */
-    STM_ASSERT_OK(stm_fs_linkat_anon(fs, 1, ino, root,
-                                          (const uint8_t *)"after", 5));
+    /* Its creator went with the mount: no name any more, only an end. */
+    STM_ASSERT_ERR(stm_fs_linkat_anon(fs, 1, ino, root,
+                                          (const uint8_t *)"after", 5),
+                   STM_EINVAL);
+    STM_ASSERT_OK(stm_fs_unlink_anon(fs, 1, ino));
+    STM_ASSERT_ERR(stm_fs_stat(fs, 1, ino, &v), STM_ENOENT);
 
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path); unlink(g_key_path);

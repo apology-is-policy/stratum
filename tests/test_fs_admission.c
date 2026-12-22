@@ -1449,3 +1449,325 @@ STM_TEST(fs_a_rollback_refused_before_its_swap_leaves_no_price_armed) {
 }
 
 STM_TEST_MAIN("fs_admission")
+
+/* ------------------------------------------------------------------ */
+/* An op refused for room, beside others that fill each epoch.         */
+/* ------------------------------------------------------------------ */
+
+/* One op refused once (or a whole pass of a migrate), and a filler that
+ * creates files until the epoch is full, let go at a chosen moment. */
+typedef struct {
+    stm_fs    *fs;
+    uint64_t   dir;           /* the filler's: the op has its own's pin */
+    pthread_t  filler;
+    bool       started;
+    pthread_t  op;            /* the refused op's thread */
+    unsigned   presses;       /* the op's own commits for room */
+    unsigned   let_at;        /* start the filler at this press (0: never) */
+    unsigned   wait_ms;       /* ... and wait so long for a full epoch */
+    atomic_bool full;         /* the filler was refused: the epoch is full */
+    atomic_bool answered;     /* the op has answered */
+    atomic_int  err;
+    atomic_uint made;
+} ar_ctx;
+
+static void ar_sleep_ms(long ms)
+{
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    (void)nanosleep(&ts, NULL);
+}
+
+static void ar_wait(atomic_bool *b, unsigned ms)
+{
+    for (unsigned i = 0; i < ms && !atomic_load(b); i++) ar_sleep_ms(1);
+}
+
+/* Create files until one is refused (ar_press_hook holds that one until the
+ * op has answered), then end. */
+static void *ar_fill(void *arg)
+{
+    ar_ctx *c = arg;
+    char nm[16];
+    for (unsigned i = 0; i < 4000u && !atomic_load(&c->full); i++) {
+        int n = snprintf(nm, sizeof nm, "f%u", i);
+        uint64_t ino = 0;
+        stm_status s = stm_fs_create_file(c->fs, 1, c->dir,
+                                          (const uint8_t *)nm, (uint8_t)n,
+                                          0644u, 0, 0, &ino);
+        if (s != STM_OK) { atomic_store(&c->err, (int)s); break; }
+        atomic_fetch_add(&c->made, 1u);
+    }
+    return NULL;
+}
+
+static void ar_let_filler(ar_ctx *c)
+{
+    if (!c->started)
+        c->started = pthread_create(&c->filler, NULL, ar_fill, c) == 0;
+    ar_wait(&c->full, c->wait_ms);
+}
+
+/* Whoever was refused is about to commit: the filler found the epoch full. */
+static void ar_press_hook(bool locked, void *arg)
+{
+    ar_ctx *c = arg;
+    if (locked || pthread_equal(pthread_self(), c->op)) return;
+    atomic_store(&c->full, true);
+    ar_wait(&c->answered, 5000u);
+}
+
+/* The op's commit made its room: the moment another could take it. */
+static void ar_pressed_hook(void *arg)
+{
+    ar_ctx *c = arg;
+    if (!pthread_equal(pthread_self(), c->op)) return;
+    if (++c->presses == c->let_at) ar_let_filler(c);
+}
+
+static void ar_begin(ar_ctx *c, stm_fs *fs, uint64_t dir, unsigned let_at)
+{
+    memset(c, 0, sizeof *c);
+    c->fs = fs;
+    STM_ASSERT_OK(stm_fs_mkdir(fs, 1, dir, (const uint8_t *)"fill", 4, 0755u,
+                               0, 0, &c->dir));
+    c->op = pthread_self();
+    c->let_at = let_at;
+    c->wait_ms = 300u;
+    stm_fs_set_pressure_hook_for_test(fs, ar_press_hook, c);
+    stm_fs_set_pressed_hook_for_test(fs, ar_pressed_hook, c);
+}
+
+static void ar_end(ar_ctx *c)
+{
+    atomic_store(&c->answered, true);
+    if (c->started) (void)pthread_join(c->filler, NULL);
+    stm_fs_set_pressure_hook_for_test(c->fs, NULL, NULL);
+    stm_fs_set_pressed_hook_for_test(c->fs, NULL, NULL);
+    STM_ASSERT_EQ(atomic_load(&c->err), 0);
+}
+
+static stm_status ar_create(stm_fs *fs, uint64_t dir, const char *nm)
+{
+    uint64_t ino = 0;
+    return stm_fs_create_file(fs, 1, dir, (const uint8_t *)nm,
+                              (uint8_t)strlen(nm), 0644u, 0, 0, &ino);
+}
+
+/* An op refused for room commits and asks again. Another writer let go
+ * right after that commit cannot take the room it made first. */
+STM_TEST(fs_a_refused_op_gets_the_room_its_commit_made) {
+    uint64_t dir = 0;
+    stm_fs *fs = reuse_fs("refused_room", &dir);
+    if (!fs) return;
+    ar_ctx c;
+    ar_begin(&c, fs, dir, 1u);
+    stm_fs_refuse_admissions_for_test(fs, 1u);
+    stm_status s = ar_create(fs, dir, "op");
+    ar_end(&c);
+    STM_ASSERT_OK(s);
+    STM_ASSERT_EQ(c.presses, 1u);
+    STM_ASSERT(c.started);
+    STM_ASSERT_TRUE(atomic_load(&c.full));
+    stm_test_info("the filler made %u files", atomic_load(&c.made));
+    reuse_fs_done(fs);
+}
+
+/* Before the op takes the lock it commits under, another op refused in the
+ * same epoch commits. */
+typedef struct {
+    ar_ctx     a;
+    bool       fill;          /* ... and fills the epoch it began */
+    bool       done;
+    atomic_bool pressed;      /* the other op's own commit is behind it */
+    stm_status other;
+} ar_beside;
+
+static void *ar_other(void *arg)
+{
+    ar_beside *b = arg;
+    b->other = ar_create(b->a.fs, b->a.dir, "other");
+    atomic_store(&b->pressed, true);
+    if (b->other == STM_OK && b->fill) (void)ar_fill(&b->a);
+    return NULL;
+}
+
+static void ar_beside_hook(bool locked, void *arg)
+{
+    ar_beside *b = arg;
+    if (!pthread_equal(pthread_self(), b->a.op)) {
+        if (atomic_load(&b->pressed)) ar_press_hook(locked, &b->a);
+        return;
+    }
+    if (locked || b->done) return;
+    b->done = true;
+    b->a.started = pthread_create(&b->a.filler, NULL, ar_other, b) == 0;
+    ar_wait(b->fill ? &b->a.full : &b->pressed, 5000u);
+}
+
+static void ar_beside_leg(const char *name, bool fill, unsigned want_presses)
+{
+    uint64_t dir = 0;
+    stm_fs *fs = reuse_fs(name, &dir);
+    if (!fs) return;
+    ar_beside b = { .fill = fill };
+    ar_begin(&b.a, fs, dir, 0u);
+    stm_fs_set_pressure_hook_for_test(fs, ar_beside_hook, &b);
+    stm_fs_refuse_admissions_for_test(fs, 2u);
+    stm_status s = ar_create(fs, dir, "op");
+    ar_end(&b.a);
+    STM_ASSERT_OK(s);
+    STM_ASSERT_OK(b.other);
+    STM_ASSERT_TRUE(atomic_load(&b.pressed));
+    STM_ASSERT_EQ(atomic_load(&b.a.full), fill);
+    STM_ASSERT_EQ(b.a.presses, want_presses);
+    reuse_fs_done(fs);
+}
+
+/* Ops refused in one epoch need one commit between them. */
+STM_TEST(fs_a_refused_op_uses_the_room_anothers_commit_made) {
+    ar_beside_leg("refused_beside", false, 0u);
+}
+
+/* That commit's epoch may be full again already: then the op's own is owed. */
+STM_TEST(fs_a_refused_op_commits_when_anothers_epoch_is_full_too) {
+    ar_beside_leg("refused_beside_full", true, 1u);
+}
+
+/* A migrate whose fresh epoch another writer fills before its next pass
+ * takes a step under the lock it commits under. Two records, `gap` apart,
+ * and the first `refuse` asks refused: those before the first commit, and
+ * those of the pass after it, as they are when the filler came first. */
+static void ar_migrate_leg(const char *name, uint64_t gap, uint32_t refuse)
+{
+    const uint64_t REC = (uint64_t)STM_FS_RECORDSIZE_MAX, TAIL = 65536u;
+    make_tmp(name);
+    stm_fs_format_opts fopts = default_format_opts();
+    fopts.device_size_bytes = 8u * 1024u * 1024u + 8u * REC;
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    uint8_t *b = malloc((size_t)REC), *got = malloc((size_t)TAIL);
+    STM_ASSERT(fs && b && got);
+    if (!fs || !b || !got) return;
+    uint64_t dir = 0, x = 0;
+    STM_ASSERT_OK(raw_dir_alloc(fs, stm_sync_inode_index(stm_fs_sync(fs)),
+                                &dir));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"x", 1,
+                                     0644u, 0, 0, &x));
+    for (uint64_t i = 0; i < REC; i++) b[i] = (uint8_t)(i * 31u + (i >> 9));
+    /* In one epoch: records of two are never cut as one run. */
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, 0u, b, (size_t)REC));
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, REC + gap, b, (size_t)TAIL));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    ar_ctx c;
+    ar_begin(&c, fs, dir, 1u);
+    stm_fs_refuse_migrate_asks_for_test(fs, refuse);
+    stm_status s = stm_fs_migrate_to_cold(fs, 1, x);
+    stm_fs_refuse_migrate_asks_for_test(fs, 0u);
+    ar_end(&c);
+    STM_ASSERT_OK(s);
+    /* One for the first refusal, one kept for a step of its own, and one
+     * for the rest of the file, which goes on in shared passes. */
+    STM_ASSERT_EQ(c.presses, 3u);
+    size_t n = 0;
+    STM_ASSERT_OK(stm_fs_read(fs, 1, x, REC + gap, got, (size_t)TAIL, &n));
+    STM_ASSERT_EQ(n, (size_t)TAIL);
+    STM_ASSERT_MEM_EQ(got, b, TAIL);
+    free(got);
+    free(b);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+/* A migrate no commit has room for: it takes the lock for its one step, and
+ * says so after that, not after the whole of it again. */
+typedef struct {
+    stm_fs    *fs;
+    uint64_t   other;           /* a file another writer writes */
+    pthread_t  op;
+    unsigned   locks, presses, fail_at;
+    stm_status wrote;
+} ar_never;
+
+static void *ar_never_write(void *arg)
+{
+    ar_never *a = arg;
+    static const uint8_t b[65536];
+    a->wrote = stm_fs_write(a->fs, 1, a->other, 0, b, sizeof b);
+    return NULL;
+}
+
+/* The commit before the migrate's lock number `fail_at` has another writer's
+ * bytes to drain, and the device refuses them. */
+static void ar_never_lock(bool locked, void *arg)
+{
+    ar_never *a = arg;
+    pthread_t t;
+    if (locked || !pthread_equal(pthread_self(), a->op)) return;
+    if (++a->locks != a->fail_at) return;
+    if (pthread_create(&t, NULL, ar_never_write, a) != 0) return;
+    (void)pthread_join(t, NULL);
+    stm_fs_fail_drains_for_test(a->fs, STM_EIO);
+}
+
+static void ar_never_pressed(void *arg)
+{
+    ((ar_never *)arg)->presses++;
+}
+
+static void ar_never_refused(void *arg)
+{
+    stm_fs_fail_drains_for_test(((ar_never *)arg)->fs, STM_OK);
+}
+
+static void ar_never_leg(const char *name, unsigned fail_at)
+{
+    static uint8_t b[65536];
+    uint64_t dir = 0, f = 0;
+    stm_fs *fs = reuse_fs(name, &dir);
+    if (!fs) return;
+    ar_never a = { .fs = fs, .op = pthread_self(), .fail_at = fail_at };
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"f", 1,
+                                     0644u, 0, 0, &f));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"g", 1,
+                                     0644u, 0, 0, &a.other));
+    for (size_t i = 0; i < sizeof b; i++) b[i] = (uint8_t)(i * 7u + (i >> 8));
+    STM_ASSERT_OK(stm_fs_write(fs, 1, f, 0, b, sizeof b));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_fs_set_pressure_hook_for_test(fs, ar_never_lock, &a);
+    stm_fs_set_pressed_hook_for_test(fs, ar_never_pressed, &a);
+    stm_fs_set_refused_hook_for_test(fs, ar_never_refused, &a);
+    stm_fs_refuse_migrate_asks_for_test(fs, 1000u);
+    STM_ASSERT_ERR(stm_fs_migrate_to_cold(fs, 1, f), STM_ENOSPC);
+    stm_fs_refuse_migrate_asks_for_test(fs, 0u);
+    stm_fs_set_pressure_hook_for_test(fs, NULL, NULL);
+    stm_fs_set_pressed_hook_for_test(fs, NULL, NULL);
+    stm_fs_set_refused_hook_for_test(fs, NULL, NULL);
+    STM_ASSERT_EQ(stm_fs_txn_depth_for_test(), 0u);
+    STM_ASSERT_OK(a.wrote);
+    STM_ASSERT_EQ(a.locks, 2u);
+    STM_ASSERT_EQ(a.presses, fail_at ? 1u : 2u);
+    STM_ASSERT_OK(ar_create(fs, dir, "after"));
+    STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, 1, f));
+    reuse_fs_done(fs);
+}
+
+STM_TEST(fs_a_migrate_with_no_room_asks_twice) {
+    ar_never_leg("migrate_never", 0u);
+}
+
+/* The commit before that step fails: the lock taken for it is let go. */
+STM_TEST(fs_a_migrate_whose_commit_fails_lets_the_others_in) {
+    ar_never_leg("migrate_commit_fails", 2u);
+}
+
+STM_TEST(fs_a_migrate_steps_though_another_fills_its_epoch) {
+    /* The whole file, the whole again, and its first record alone. */
+    ar_migrate_leg("refused_migrate_whole", 0u, 3u);
+    /* Record by record from the start. */
+    ar_migrate_leg("refused_migrate_steps", (uint64_t)STM_FS_RECORDSIZE_MAX,
+                   2u);
+}

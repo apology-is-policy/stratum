@@ -31,6 +31,13 @@ typedef void (*stm_inode_seed_hook)(uint64_t dataset_id,
                                     void *arg);
 void stm_inode_set_seed_hook_for_test(stm_inode_seed_hook fn, void *arg);
 
+/* Called as each scan for more left orphans ends (stm_inode_left_next, but not
+ * the first after a mount), idx->lock held; anything but STM_OK is the scan's
+ * answer, with nothing listed. NULL clears it. */
+typedef stm_status (*stm_inode_left_scan_hook)(uint64_t dataset_id, void *arg);
+void stm_inode_set_left_scan_hook_for_test(stm_inode_left_scan_hook fn,
+                                           void *arg);
+
 /* Change the cap on how many FREED records each dataset keeps before
  * stm_inode_retire deletes any (STM_INODE_FREED_RESERVE; the live-inode
  * share still applies). 0: every retire below the highest record
@@ -54,6 +61,10 @@ stm_status stm_inode_set_next_ino_for_test(stm_inode_index *idx,
 
 /* How many datasets hold allocator state (a dsstate slot). */
 size_t stm_inode_dsstate_count_for_test(stm_inode_index *idx);
+
+/* How many inodes hold a lock slot: those pinned, waited for, or held
+ * (stm_inode_is_held). */
+size_t stm_inode_handles_for_test(stm_inode_index *idx);
 #endif
 
 #ifdef __cplusplus
