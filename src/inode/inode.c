@@ -1205,6 +1205,10 @@ static stm_status in_alloc_common(stm_inode_index *idx, uint64_t dataset_id,
     if (hold) {
         if (handle_held(hold)) handle_release_locked(idx, hold);
         hold->anon_hold = true;
+    } else {
+        /* An anonymous inode here that a rollback took away: its
+         * creator does not hold this one. */
+        in_anon_release_locked(idx, dataset_id, chosen);
     }
     if (!freed) {
         s->next_ino = chosen + 1u;            /* bump only on the fresh

@@ -839,6 +839,25 @@ STM_TEST(fs_a_rollback_under_an_open_file) {
     fo_down(&x);
 }
 
+/* A rollback took the anonymous file away, and its ino went to a named
+ * one: the first one's creator does not hold the second. */
+STM_TEST(fs_a_rollback_ends_an_anonymous_files_creation) {
+    fo x = fo_up("fo_rb_anon", 0);
+    uint64_t snap = 0, was = 0, anon = 0, ino = 0;
+    STM_ASSERT_OK(fo_create(&x, x.root, "was", &was));
+    STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("was")));
+    STM_ASSERT_OK(stm_fs_create_snapshot(x.fs, x.ds, "s", 1, &snap));
+    STM_ASSERT_OK(stm_fs_create_anon(x.fs, x.ds, 0644u, 0, 0, &anon));
+    STM_ASSERT_EQ(anon, was);
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(x.fs, x.ds, snap, false));
+    STM_ASSERT_OK(fo_create(&x, x.root, "n", &ino));
+    STM_ASSERT_EQ(ino, anon);
+    STM_ASSERT_FALSE(stm_inode_is_held(fo_iidx(&x), x.ds, ino));
+    STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("n")));
+    fo_assert_gone(&x, ino);
+    fo_down(&x);
+}
+
 STM_TEST(fs_a_dataset_destroyed_under_an_open_file) {
     fo x = fo_up("fo_destroy", 0);
     uint64_t f = 0, ds2 = 0, root2 = 0, ino = 0;
