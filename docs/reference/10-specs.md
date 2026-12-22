@@ -67,13 +67,8 @@ chapter as specs get wider cross-reference tables).
 | `slate.tla` | 9 | The slate daemon's synthetic files (`docs/SLATE-DESIGN.md`): `/version` only grows, events are dispatched in the order written (`EventFIFO`), and `connected`, the socket and each panel's path change together (`ConnectionAtomic`, `PanelPathConsistent`). | 153 distinct states | `slate_version_decrements_buggy.cfg`, `slate_event_reorder_buggy.cfg`, `slate_connection_split_buggy.cfg`, `slate_disconnect_keeps_path_buggy.cfg` |
 
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
-<<<<<<< HEAD
 (2026-12-22: 424 cfgs over 59 modules, 170 clean and 254 mutants and
-witnesses; 41 HEAVY, 4 of them RELEASE). Each push runs every cfg but
-=======
-(2026-12-22: 403 cfgs over 54 modules, 162 clean and 241 mutants and
 witnesses; 49 HEAVY, 7 of them RELEASE). Each push runs every cfg but
->>>>>>> ex
 the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
 names and `TypeOK` alone, so the workers' order picks no other; a "fires X
 only" or "Y holds" in the table was measured by hand), a clean cfg must end
@@ -629,7 +624,6 @@ device at each open.
 | `ubcopies_retry.cfg` | a write or a flush fails, and the commit is tried again | holds, 2,982,818 states |
 | `ubcopies_lap_retry.cfg` | and a device's slots torn a lap ago | holds, 1,715,230 states |
 | `ubcopies_fails_twice.cfg` | one device fails two writes or flushes | holds, 2,253,489 states |
-<<<<<<< HEAD
 | `ubcopies_order_back.cfg` | a lap and a fault, the last class of devices backwards | holds, 177,187 states |
 | `ubcopies_two_lap_retry.cfg` | two devices, a lap, a fault and a retry | holds, 135,159 states |
 | `ubcopies_two_retry.cfg` | the same without the lap: one failed final fails the commit | holds, 209,042 states |
@@ -638,12 +632,6 @@ device at each open.
 | `ubcopies_rest_two.cfg` | two at rest, that slot of both torn | holds, 1,514 states |
 | `ubcopies_rest_off_buggy.cfg` | the two, by the pick before (fa) | `NeverStuck` fails at the start |
 | `ubcopies_rest_bare_buggy.cfg` | the three, resting only where nothing is shown at the next gen | `OneGone` fails |
-=======
-| `ubcopies_order_back.cfg` | a lap and a fault, the last class of devices backwards | holds, 193,433 states |
-| `ubcopies_two_lap_retry.cfg` | two devices, a lap, a fault and a retry | holds, 169,185 states |
-| `ubcopies_two_retry.cfg` | the same without the lap: one failed final fails the commit | holds, 224,608 states |
-| `ubcopies_two_rewrite.cfg` | and a write of the same bytes can tear | holds, 396,071 states |
->>>>>>> ex
 | `ubcopies_two_whole_buggy.cfg` | two devices, one with slots torn a lap ago: a final's four copies under one flush | `NeverStuck` fails |
 | `ubcopies_final_whole_buggy.cfg` | a final's four copies under one flush, on three devices | `OneGone` fails |
 | `ubcopies_claim_whole_buggy.cfg` | a claim's | `OneGone` fails |
