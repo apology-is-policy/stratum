@@ -2451,7 +2451,7 @@ STM_TEST(inode_an_anonymous_inode_is_held_by_its_creator) {
     /* Its own free. */
     ino = oi_anon(idx, &gen);
     STM_ASSERT_OK(stm_inode_free_orphan(idx, 1, ino, &gen));
-    STM_ASSERT_FALSE(oi_held(idx, ino));
+    STM_ASSERT_EQ(stm_inode_handles_for_test(idx), (size_t)0);
 
     /* Its first name: from then on only opens hold it. */
     ino = oi_anon(idx, &gen);
@@ -2661,6 +2661,13 @@ STM_TEST(inode_more_stay_than_the_list_holds) {
     STM_ASSERT_EQ(sweeps, 4u);                  /* 64, 64, 64, the rest */
     for (unsigned i = 1; i <= N; i++) STM_ASSERT_TRUE(offered[i] >= 1u);
 
+    /* A sweep nothing else ends scans from the start once, and ends. */
+    memset(offered, 0, sizeof offered);
+    STM_ASSERT_EQ(oi_sweep(idx, true, 1000u, stays, offered), 0u);
+    unsigned total = 0;
+    for (unsigned i = 1; i <= N; i++) total += offered[i];
+    STM_ASSERT_TRUE(total < 1000u);
+
     /* Small ones end the scan that runs, and start none for those the list
      * lost as long as it has others. */
     (void)oi_sweep(idx, false, 256u, stays, offered);
@@ -2692,6 +2699,7 @@ STM_TEST(inode_an_orphan_listed_during_a_sweep_waits_for_the_next) {
     stm_inode_left_sweep sw = { .full = true };
     STM_ASSERT_EQ(oi_offer(idx, &sw), (uint64_t)1);
     stm_inode_left_add(idx, 1, 1u);
+    stm_inode_left_add(idx, 1, 1u);             /* listed once */
     stm_inode_left_add(idx, 1, 3u);             /* the scan has it already */
     STM_ASSERT_EQ(oi_offer(idx, &sw), (uint64_t)2);
     STM_ASSERT_EQ(oi_offer(idx, &sw), (uint64_t)3);

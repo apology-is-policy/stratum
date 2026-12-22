@@ -312,8 +312,17 @@ before no other, and offers what is in `back` once a sweep
   that stayed. The op starts again if any was freed. So an op answers
   `STM_ENOSPC` once a sweep freed nothing: every orphan there was has been
   tried, or 64 that cannot go, and the next op's sweep goes on past those.
+  A last close beside the sweep whose own free fails may push an orphan it
+  has yet to try off a full `back`: that one waits for the next sweep.
 
 A scan that fails is not tried again before the next mount.
+
+**Known limit.** A free claims, in one step, the rewrite of every leaf that
+holds the inode's records. An inode whose attributes or extents take about
+a third of the metadata area cannot be freed: its unlink answers
+`STM_ENOSPC`, as before T0.28, and once it is an orphan it stays, tried by
+every full sweep and by the small ones without a commit, and its space with
+it (OPEN-BUGS (fe): to free an orphan in steps).
 
 ### Reserved ino values
 

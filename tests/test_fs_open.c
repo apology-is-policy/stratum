@@ -113,6 +113,14 @@ static bool fo_is_orphan(const fo *x, uint64_t ino)
     return o;
 }
 
+/* A file made since may have its number. */
+static bool fo_still(const fo *x, uint64_t ino)
+{
+    struct stm_inode_value v = {0};
+    return stm_fs_stat(x->fs, x->ds, ino, &v) == STM_OK &&
+           (stm_load_le32(v.si_flags) & STM_INO_FLAG_ORPHAN) != 0u;
+}
+
 static bool fo_held(const fo *x, uint64_t ino)
 {
     return stm_inode_is_held(fo_iidx(x), x->ds, ino,
@@ -546,6 +554,17 @@ STM_TEST(fs_an_anonymous_create_that_fails_leaves_no_hold) {
     STM_ASSERT_OK(stm_fs_unlink_anon(x.fs, x.ds, a));
     STM_ASSERT_EQ(fo_live(&x), base + 1u);
     STM_ASSERT_FALSE(stm_inode_left_any(fo_iidx(&x)));
+
+    /* Given up over what the number's last file left behind. */
+    const uint64_t was = a;
+    stm_fs_fail_next_reused_ino_drop_for_test(x.fs, STM_EIO);
+    stm_fs_fail_next_inode_free_for_test(x.fs, STM_EIO);
+    STM_ASSERT_ERR(stm_fs_create_anon(x.fs, x.ds, 0600u, 0, 0, &a), STM_EIO);
+    STM_ASSERT_TRUE(fo_is_orphan(&x, was));
+    STM_ASSERT_FALSE(fo_held(&x, was));
+    STM_ASSERT_OK(fo_create(&x, x.root, "y", NULL));
+    STM_ASSERT_FALSE(fo_still(&x, was));
+    STM_ASSERT_FALSE(stm_inode_left_any(fo_iidx(&x)));
     fo_down(&x);
 }
 
@@ -896,14 +915,6 @@ static fo fo_left_up(const char *tag, fo_left *l, unsigned n)
     fo_remount(&x);
     stm_fs_set_orphan_free_hook_for_test(x.fs, fo_left_hook, l);
     return x;
-}
-
-/* A file made since may have its number. */
-static bool fo_still(const fo *x, uint64_t ino)
-{
-    struct stm_inode_value v = {0};
-    return stm_fs_stat(x->fs, x->ds, ino, &v) == STM_OK &&
-           (stm_load_le32(v.si_flags) & STM_INO_FLAG_ORPHAN) != 0u;
 }
 
 static unsigned fo_left_still(const fo *x, const fo_left *l, unsigned n)
@@ -1426,6 +1437,9 @@ static void fo_rb_back(const char *tag, bool ends_first, bool open)
     STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("a")));
     if (open) {
         STM_ASSERT_TRUE(fo_is_orphan(&x, a));
+        STM_ASSERT_ERR(stm_fs_linkat_anon(x.fs, x.ds, anon, x.root,
+                                          FO_NAME("back")),
+                       STM_EINVAL);
         fo_close(&x, a);
     }
     fo_assert_gone(&x, a);
@@ -1487,6 +1501,7 @@ STM_TEST(fs_a_rollback_ends_an_anonymous_files_creation) {
     STM_ASSERT_OK(fo_create(&x, x.root, "n", &ino));
     STM_ASSERT_EQ(ino, anon);
     STM_ASSERT_FALSE(fo_held(&x, ino));
+    STM_ASSERT_EQ(stm_inode_handles_for_test(fo_iidx(&x)), (size_t)0);
     STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("n")));
     fo_assert_gone(&x, ino);
     fo_down(&x);

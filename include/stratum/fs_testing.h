@@ -135,8 +135,8 @@ void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve_nodes,
 
 /*
  * Make the next inode free that unlink, rmdir, rename over an existing
- * name or unlink_anon attempts answer `fail` instead, leaving the inode
- * as it was. One-shot; STM_OK disarms. This, the three above and the
+ * name, unlink_anon or a create_anon that gives up attempts answer `fail`
+ * instead, leaving the inode as it was. One-shot; STM_OK disarms. This, the three above and the
  * fourteen below that take an `fs` belong to it and go with it at unmount.
  */
 void stm_fs_fail_next_inode_free_for_test(stm_fs *fs, stm_status fail);

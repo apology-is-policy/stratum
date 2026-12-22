@@ -7777,7 +7777,8 @@ static stm_status fs_create_anon(stm_fs *fs, uint64_t dataset_id,
         fs, dataset_id, new_ino,
         ls == STM_OK ? stm_load_le64(iv.si_gen) : UINT64_MAX);
     if (xd != STM_OK) {
-        (void)stm_inode_free(iidx, dataset_id, new_ino);
+        if (fs_free_injected_failure(fs) == STM_OK)
+            (void)stm_inode_free(iidx, dataset_id, new_ino);
         fs_anon_abandon(iidx, dataset_id, new_ino);
         stm_inode_unpin(iidx, h_child);
         fs_txn_unlock_global(fs, &tx);
