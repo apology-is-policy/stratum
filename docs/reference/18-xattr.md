@@ -107,7 +107,8 @@ passes 2. Models `xattr.tla::Remove` / `RemoveFail`.
 (live + tombstone) keyed at `(dataset_id, ino, *)`. The key carries no
 gen, so records left behind surface on whichever inode reuses the slot.
 fs.c calls it from the freed-inode cleanup (`fs_freed_inode_cleanup_locked`:
-the last unlink, rmdir, rename over an existing name, `unlink_anon`)
+the last unlink, rmdir, rename over an existing name, and the free of an
+orphan: its last close, the sweep, `unlink_anon`)
 once the inode is freed, in the same `fs->global` SH section and still
 holding the inode's EXCLUSIVE pin, reporting a failure on stderr; and every
 create that is handed a reused ino (`si_gen != 0`) calls it again before

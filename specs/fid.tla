@@ -31,6 +31,12 @@
 \* LeaksFid violates), and Tclunk-of-root + connection close clears
 \* every fid (BuggyDetachLeaksFids violates).
 \*
+\* An OPEN fid holds its inode (T0.28, vote 69 of 2026-11-05): an inode
+\* whose last name goes while a fid has it open stays, nameless (the
+\* orphan state of inode.tla), until the last such fid is clunked, on any
+\* connection. A fid that only walked to it holds nothing. See the open
+\* model below (EnableOpenModel).
+\*
 \* Composition. The (ino, gen) tuple-uniqueness invariant lives in
 \* inode.tla and is assumed here as a CONTRACT: when ReuseAlloc(i)
 \* fires in this spec, gen strictly increases. The spec does NOT
@@ -69,6 +75,11 @@
 \*   - Open mode (Tlopen flags). Orthogonal — modeled as a stateless
 \*     op; the spec's IO action represents read/write/getattr/etc
 \*     uniformly.
+\*   - In the open model: `left` is a set without end and Sweep's free
+\*     always works. The list the code keeps, its bound, its second scan
+\*     and the orphans that cannot be freed are left_list.tla's. The hold
+\*     of an anonymous inode's creator, and a rollback or a destroyed
+\*     dataset under an open, have tests alone (test_fs_open, test_inode).
 
 EXTENDS Naturals, FiniteSets, Sequences, TLC
 
@@ -130,6 +141,38 @@ CONSTANTS
                                    \*   records observed_ok=FALSE
                                    \*   while cached=current /\ alive,
                                    \*   the equivalence fires.
+    EnableOpenModel,               \* TRUE -> the open model: Tlopen,
+                                   \*   Tlcreate, unlink in its two steps,
+                                   \*   the sweep and a crash, in place of
+                                   \*   the bare Free. FALSE leaves the
+                                   \*   other cfgs' state spaces alone.
+    BuggyUnlinkIgnoresOpens,       \* TRUE -> the last unlink frees an open
+                                   \*   inode. Fires OpenFidKeepsInode.
+    BuggyCountPerConnection,       \* TRUE -> unlink counts only the opens
+                                   \*   of the connection that sent it.
+                                   \*   Fires OpenFidKeepsInode.
+    BuggyUnlinkTrustsLook,         \* TRUE -> an unlink that saw no open
+                                   \*   frees the inode without looking
+                                   \*   again as it writes the record.
+                                   \*   Fires OpenFidKeepsInode.
+    BuggyCreateOpensLate,          \* TRUE -> Tlcreate publishes the name
+                                   \*   and counts the open only when it
+                                   \*   binds the fid. Fires
+                                   \*   OpenFidKeepsInode.
+    BuggySweepIgnoresOpens,        \* TRUE -> the free after a last close
+                                   \*   does not look for a new open.
+                                   \*   Fires OpenFidKeepsInode.
+    BuggyClunkDropsOrphan,         \* TRUE -> the last clunk frees nothing.
+                                   \*   Fires OrphanHeldOrLeft.
+    BuggyDetachDropsOrphans,       \* TRUE -> neither does a connection's
+                                   \*   end. Fires OrphanHeldOrLeft.
+    BuggyUnlinkNoRecheck,          \* TRUE -> an unlink that saw an open
+                                   \*   does not look again once the
+                                   \*   inode is an orphan: the last close
+                                   \*   in between saw a linked inode and
+                                   \*   left it be. Fires OrphanHeldOrLeft.
+    BuggyCrashForgetsOrphans,      \* TRUE -> a mount does not look for
+                                   \*   orphans. Fires OrphanHeldOrLeft.
     NONE                           \* sentinel meaning "fid free" /
                                    \*   "no observation captured yet";
                                    \*   declared as a CONSTANTS model
@@ -149,6 +192,16 @@ ASSUME /\ Connections # {}
        /\ BuggyClunkLeaksFid         \in BOOLEAN
        /\ BuggyDetachLeaksFids       \in BOOLEAN
        /\ BuggyIORejectFalseAlarms   \in BOOLEAN
+       /\ EnableOpenModel            \in BOOLEAN
+       /\ BuggyUnlinkIgnoresOpens    \in BOOLEAN
+       /\ BuggyCountPerConnection    \in BOOLEAN
+       /\ BuggyUnlinkTrustsLook      \in BOOLEAN
+       /\ BuggyCreateOpensLate       \in BOOLEAN
+       /\ BuggySweepIgnoresOpens     \in BOOLEAN
+       /\ BuggyClunkDropsOrphan      \in BOOLEAN
+       /\ BuggyDetachDropsOrphans    \in BOOLEAN
+       /\ BuggyUnlinkNoRecheck       \in BOOLEAN
+       /\ BuggyCrashForgetsOrphans   \in BOOLEAN
 
 \* --------------------------------------------------------------------------
 \* State.
@@ -208,6 +261,31 @@ ASSUME /\ Connections # {}
 \*       flag; buggy variants set the flag but leak the binding.
 \*       ClunkClears + DetachClears fire when pending_clear[c][fid]
 \*       is TRUE but fids[c][fid] /= NONE.
+\*
+\* The open model's (constant while EnableOpenModel is FALSE):
+\*
+\*   opened : Connections -> Fids -> BOOLEAN
+\*       The fid is open (Tlopen, Tlcreate). The server's count for an
+\*       inode is the number of open fids bound to it, over ALL
+\*       connections (OpenOn).
+\*
+\*   linked : Inos -> BOOLEAN
+\*       The inode has a name. alive /\ ~linked is the orphan state,
+\*       a flag of the inode's record, so a crash keeps it.
+\*
+\*   unlinking : Inos -> {"no", "keep", "free"}
+\*       An unlink of the last name holds the inode's exclusive pin and
+\*       has read the count: "keep" when it saw an open. Neither an open
+\*       nor a clunk takes the pin, so the count may change either way
+\*       before the unlink writes the record.
+\*
+\*   left : SUBSET Inos
+\*       Orphans somebody is to free: the last close, or the sweep that
+\*       later creates and unlinks run. RAM, rebuilt by the scan a mount
+\*       makes before its first allocation.
+\*
+\*   creating : Connections -> NONE | <<fid, ino, gen>>
+\*       BuggyCreateOpensLate's window, else NONE.
 \* --------------------------------------------------------------------------
 
 VARIABLES
@@ -217,10 +295,17 @@ VARIABLES
     alive,
     audit_io,
     audit_walk,
-    pending_clear
+    pending_clear,
+    opened,
+    linked,
+    unlinking,
+    left,
+    creating
+
+open_vars == <<opened, linked, unlinking, left, creating>>
 
 vars == <<attached, fids, current_gen, alive,
-          audit_io, audit_walk, pending_clear>>
+          audit_io, audit_walk, pending_clear, open_vars>>
 
 \* --------------------------------------------------------------------------
 \* Initial state.
@@ -243,6 +328,11 @@ Init ==
     /\ audit_io      = [c \in Connections |-> EmptyAuditTable]
     /\ audit_walk    = [c \in Connections |-> EmptyAuditTable]
     /\ pending_clear = [c \in Connections |-> EmptyClearTable]
+    /\ opened        = [c \in Connections |-> EmptyClearTable]
+    /\ linked        = [i \in Inos |-> EnableOpenModel => i = RootIno]
+    /\ unlinking     = [i \in Inos |-> "no"]
+    /\ left          = {}
+    /\ creating      = [c \in Connections |-> NONE]
 
 \* --------------------------------------------------------------------------
 \* Helpers.
@@ -270,6 +360,17 @@ BindCachedGen(target_ino) ==
 \* invariant in some configs; not load-bearing.
 FidCount(c) == Cardinality({fid \in Fids : fids[c][fid] /= NONE})
 
+\* The open fids bound to inode i, on every connection.
+OpenOn(i) == {x \in Connections \X Fids :
+                 opened[x[1]][x[2]] /\ fids[x[1]][x[2]][1] = i}
+
+Orphan(i) == alive[i] /\ ~linked[i]
+
+\* The orphans that lose their last open when the fids in `gone` close.
+LastOpenOf(gone) == {i \in Inos : /\ Orphan(i)
+                                  /\ OpenOn(i) /= {}
+                                  /\ OpenOn(i) \subseteq gone}
+
 \* --------------------------------------------------------------------------
 \* Actions.
 \* --------------------------------------------------------------------------
@@ -291,7 +392,7 @@ Attach(c, fid) ==
        /\ audit_walk'    = [audit_walk EXCEPT
                               ![c][fid] = <<RootIno, cg, current_gen[RootIno]>>]
        /\ pending_clear' = [pending_clear EXCEPT ![c][fid] = FALSE]
-    /\ UNCHANGED <<current_gen, alive, audit_io>>
+    /\ UNCHANGED <<current_gen, alive, audit_io, open_vars>>
 
 \* Twalk(c, src_fid, new_fid, target_ino): clones src_fid into new_fid
 \* with new_fid pointing at target_ino. Models the per-component
@@ -308,19 +409,27 @@ Attach(c, fid) ==
 \* Spec is parametric over `target_ino` — the dirent layer chooses
 \* which ino a name resolves to; the spec models all reachable choices
 \* by allowing any alive ino as a target.
+\*
+\* An orphan has no name to resolve: only a clone of a fid already on it
+\* reaches it. An open fid is only ever cloned, into another fid, which
+\* is not open.
 Walk(c, src_fid, new_fid, target_ino) ==
     /\ attached[c]
     /\ fids[c][src_fid] /= NONE
     /\ \/ fids[c][new_fid] = NONE
        \/ new_fid = src_fid
     /\ alive[target_ino]
+    /\ linked[target_ino] \/ target_ino = fids[c][src_fid][1]
+    /\ opened[c][src_fid] => /\ new_fid /= src_fid
+                             /\ target_ino = fids[c][src_fid][1]
+    /\ creating[c] = NONE
     /\ LET cg == BindCachedGen(target_ino) IN
        /\ fids'          = [fids EXCEPT
                               ![c][new_fid] = <<target_ino, cg>>]
        /\ audit_walk'    = [audit_walk EXCEPT
                               ![c][new_fid] = <<target_ino, cg, current_gen[target_ino]>>]
        /\ pending_clear' = [pending_clear EXCEPT ![c][new_fid] = FALSE]
-    /\ UNCHANGED <<attached, current_gen, alive, audit_io>>
+    /\ UNCHANGED <<attached, current_gen, alive, audit_io, open_vars>>
 
 \* IOSuccess(c, fid): models a Tread / Twrite / Tgetattr / Tsetattr
 \* / Tlock / etc that the server is admitting. Healthy precondition:
@@ -331,7 +440,11 @@ Walk(c, src_fid, new_fid, target_ino) ==
 \* Buggy variant (BuggyIOSkipsGenCheck) drops the gen + alive gate;
 \* IOSuccess fires for any bound fid. The audit captures the
 \* observed values; IOOnlyAgainstCurrentGen examines and fires.
+\*
+\* The open model takes no IO step, whose audit would multiply its states:
+\* OpenFidKeepsInode says that this gate passes on every open fid.
 IOSuccess(c, fid) ==
+    /\ ~EnableOpenModel
     /\ attached[c]
     /\ fids[c][fid] /= NONE
     /\ LET ino    == fids[c][fid][1]
@@ -345,7 +458,7 @@ IOSuccess(c, fid) ==
        /\ audit_io' = [audit_io EXCEPT
                           ![c][fid] = <<TRUE, cached, cur, al>>]
     /\ UNCHANGED <<attached, fids, current_gen, alive,
-                    audit_walk, pending_clear>>
+                    audit_walk, pending_clear, open_vars>>
 
 \* IOReject(c, fid): the server rejects the IO with ESTALE / ENOENT.
 \* Healthy precondition: fid is bound AND EITHER the gen has moved
@@ -358,6 +471,7 @@ IOSuccess(c, fid) ==
 \* too: audit_io records observed_ok = FALSE while cached =
 \* current /\ alive, and the equivalence fires.
 IOReject(c, fid) ==
+    /\ ~EnableOpenModel
     /\ attached[c]
     /\ fids[c][fid] /= NONE
     /\ LET ino    == fids[c][fid][1]
@@ -371,7 +485,7 @@ IOReject(c, fid) ==
        /\ audit_io' = [audit_io EXCEPT
                           ![c][fid] = <<FALSE, cached, cur, al>>]
     /\ UNCHANGED <<attached, fids, current_gen, alive,
-                    audit_walk, pending_clear>>
+                    audit_walk, pending_clear, open_vars>>
 
 \* Tclunk(c, fid): release the fid. Healthy: clears the binding +
 \* sets pending_clear. Buggy: sets pending_clear but leaks the
@@ -385,7 +499,12 @@ Clunk(c, fid) ==
             /\ audit_walk' = audit_walk
        ELSE /\ fids' = [fids EXCEPT ![c][fid] = NONE]
             /\ audit_walk' = [audit_walk EXCEPT ![c][fid] = NONE]
-    /\ UNCHANGED <<attached, current_gen, alive, audit_io>>
+    /\ creating[c] = NONE
+    /\ opened' = [opened EXCEPT ![c][fid] = FALSE]
+    /\ left' = IF BuggyClunkDropsOrphan \/ ~opened[c][fid] THEN left
+               ELSE left \cup LastOpenOf({<<c, fid>>})
+    /\ UNCHANGED <<attached, current_gen, alive, audit_io,
+                    linked, unlinking, creating>>
 
 \* Detach(c): connection close. Healthy: clears every fid for c,
 \* drops attached. Buggy: drops attached but leaks the fid table.
@@ -400,19 +519,25 @@ Detach(c) ==
             /\ audit_walk' = audit_walk
        ELSE /\ fids' = [fids EXCEPT ![c] = EmptyFidTable]
             /\ audit_walk' = [audit_walk EXCEPT ![c] = EmptyAuditTable]
-    /\ UNCHANGED <<current_gen, alive, audit_io>>
+    /\ creating[c] = NONE
+    /\ opened' = [opened EXCEPT ![c] = EmptyClearTable]
+    /\ left' = IF BuggyDetachDropsOrphans THEN left
+               ELSE left \cup LastOpenOf({c} \X Fids)
+    /\ UNCHANGED <<current_gen, alive, audit_io,
+                    linked, unlinking, creating>>
 
 \* Free(i): the inode is unlinked + nlink reaches 0. The allocator
 \* hasn't yet reused the slot — alive flips to FALSE; gen unchanged.
 \* Models the moment between unlink and any subsequent create-at-
 \* same-ino. The spec doesn't separately model nlink; the higher-
-\* level inode.tla does.
+\* level inode.tla does. The open model unlinks in two steps instead.
 Free(i) ==
+    /\ ~EnableOpenModel
     /\ alive[i]
     /\ i /= RootIno   \* spec assumes root never freed
     /\ alive'       = [alive EXCEPT ![i] = FALSE]
     /\ UNCHANGED <<attached, fids, current_gen,
-                    audit_io, audit_walk, pending_clear>>
+                    audit_io, audit_walk, pending_clear, open_vars>>
 
 \* ReuseAlloc(i): allocator reuses ino i for a fresh inode. CONTRACT
 \* (from inode.tla): gen STRICTLY increases. The spec composes
@@ -423,8 +548,136 @@ ReuseAlloc(i) ==
     /\ current_gen[i] < MaxGen
     /\ alive'       = [alive EXCEPT ![i] = TRUE]
     /\ current_gen' = [current_gen EXCEPT ![i] = current_gen[i] + 1]
+    /\ linked'      = [linked EXCEPT ![i] = TRUE]
     /\ UNCHANGED <<attached, fids, audit_io, audit_walk,
-                    pending_clear>>
+                    pending_clear, opened, unlinking, left, creating>>
+
+\* --------------------------------------------------------------------------
+\* The open model.
+\* --------------------------------------------------------------------------
+
+\* Tlopen(c, fid): one step under the inode index's lock -- the record's
+\* gen and the count. It waits for no pin.
+Open(c, fid) ==
+    /\ EnableOpenModel
+    /\ attached[c]
+    /\ creating[c] = NONE
+    /\ fids[c][fid] /= NONE
+    /\ ~opened[c][fid]
+    /\ LET i == fids[c][fid][1] IN
+       /\ alive[i]
+       /\ fids[c][fid][2] = current_gen[i]
+    /\ opened' = [opened EXCEPT ![c][fid] = TRUE]
+    /\ UNCHANGED <<attached, fids, current_gen, alive, audit_io, audit_walk,
+                    pending_clear, linked, unlinking, left, creating>>
+
+\* Tlcreate(c, fid, i): the fid, on the directory, becomes an open fid of
+\* the new file. Healthy: the open is counted before anybody can name the
+\* file. Buggy: the name comes first, the fid and its count follow.
+Create(c, fid, i) ==
+    /\ EnableOpenModel
+    /\ attached[c]
+    /\ creating[c] = NONE
+    /\ fids[c][fid] /= NONE
+    /\ fids[c][fid][1] = RootIno
+    /\ ~opened[c][fid]
+    /\ i /= RootIno
+    /\ ~alive[i]
+    /\ current_gen[i] < MaxGen
+    /\ LET g == current_gen[i] + 1 IN
+       /\ alive'       = [alive EXCEPT ![i] = TRUE]
+       /\ linked'      = [linked EXCEPT ![i] = TRUE]
+       /\ current_gen' = [current_gen EXCEPT ![i] = g]
+       /\ IF BuggyCreateOpensLate
+          THEN /\ creating' = [creating EXCEPT ![c] = <<fid, i, g>>]
+               /\ UNCHANGED <<fids, opened, audit_walk>>
+          ELSE /\ fids'       = [fids EXCEPT ![c][fid] = <<i, g>>]
+               /\ opened'     = [opened EXCEPT ![c][fid] = TRUE]
+               /\ audit_walk' = [audit_walk EXCEPT ![c][fid] = <<i, g, g>>]
+               /\ UNCHANGED creating
+    /\ UNCHANGED <<attached, audit_io, pending_clear, unlinking, left>>
+
+\* The second half of a late Tlcreate.
+CreateBind(c) ==
+    /\ creating[c] /= NONE
+    /\ LET f == creating[c][1]
+           i == creating[c][2]
+           g == creating[c][3]
+       IN
+       /\ fids'       = [fids EXCEPT ![c][f] = <<i, g>>]
+       /\ opened'     = [opened EXCEPT ![c][f] = TRUE]
+       /\ audit_walk' = [audit_walk EXCEPT ![c][f] = <<i, g, g>>]
+    /\ creating' = [creating EXCEPT ![c] = NONE]
+    /\ UNCHANGED <<attached, current_gen, alive, audit_io, pending_clear,
+                    linked, unlinking, left>>
+
+\* The opens an unlink sent on connection c counts.
+Counted(c, i) == IF BuggyUnlinkIgnoresOpens THEN {}
+                 ELSE IF BuggyCountPerConnection
+                 THEN {x \in OpenOn(i) : x[1] = c}
+                 ELSE OpenOn(i)
+
+\* Tunlinkat of the last name of i, or a rename over it: under the
+\* exclusive pin it reads the count, because what it claims of the pool
+\* depends on the answer (only a free drops the file's extents) ...
+UnlinkDecide(c, i) ==
+    /\ EnableOpenModel
+    /\ alive[i]
+    /\ linked[i]
+    /\ i /= RootIno
+    /\ unlinking[i] = "no"
+    /\ unlinking' = [unlinking EXCEPT
+                       ![i] = IF Counted(c, i) = {} THEN "free" ELSE "keep"]
+    /\ UNCHANGED <<attached, fids, current_gen, alive, audit_io, audit_walk,
+                    pending_clear, opened, linked, left, creating>>
+
+\* ... and writes the record, under the index's lock, which an open and a
+\* clunk take too, with the count read again. FREED only where neither
+\* look found an open; else an orphan. An open the first look saw may be
+\* gone, and its close found a linked inode: then the orphan is left for
+\* the sweep.
+UnlinkCommit(c, i) ==
+    /\ unlinking[i] /= "no"
+    /\ unlinking' = [unlinking EXCEPT ![i] = "no"]
+    /\ linked'    = [linked EXCEPT ![i] = FALSE]
+    /\ LET none == Counted(c, i) = {} IN
+       IF unlinking[i] = "free" /\ (none \/ BuggyUnlinkTrustsLook)
+       THEN /\ alive' = [alive EXCEPT ![i] = FALSE]
+            /\ left' = left
+       ELSE /\ alive' = alive
+            /\ left' = IF none /\ ~BuggyUnlinkNoRecheck
+                       THEN left \cup {i} ELSE left
+    /\ UNCHANGED <<attached, fids, current_gen, audit_io, audit_walk,
+                    pending_clear, opened, creating>>
+
+\* The free of an orphan nobody has open: the last close's own step, or a
+\* later operation's sweep. Under the exclusive pin it reads the record
+\* and the count again: a clone of the closed fid may have been opened
+\* since, and that open's close brings it back here.
+Sweep(i) ==
+    /\ i \in left
+    /\ left' = left \ {i}
+    /\ alive' = IF Orphan(i) /\ (OpenOn(i) = {} \/ BuggySweepIgnoresOpens)
+                THEN [alive EXCEPT ![i] = FALSE] ELSE alive
+    /\ UNCHANGED <<attached, fids, current_gen, audit_io, audit_walk,
+                    pending_clear, opened, linked, unlinking, creating>>
+
+\* A crash and the next mount: the fids go, the records stay (an unlink
+\* that had not written its record did not happen), and the mount's scan
+\* finds the orphans.
+Crash ==
+    /\ EnableOpenModel
+    /\ attached'      = [c \in Connections |-> FALSE]
+    /\ fids'          = [c \in Connections |-> EmptyFidTable]
+    /\ audit_walk'    = [c \in Connections |-> EmptyAuditTable]
+    /\ audit_io'      = [c \in Connections |-> EmptyAuditTable]
+    /\ pending_clear' = [c \in Connections |-> EmptyClearTable]
+    /\ opened'        = [c \in Connections |-> EmptyClearTable]
+    /\ creating'      = [c \in Connections |-> NONE]
+    /\ unlinking'     = [i \in Inos |-> "no"]
+    /\ left'          = IF BuggyCrashForgetsOrphans THEN {}
+                        ELSE {i \in Inos : Orphan(i)}
+    /\ UNCHANGED <<current_gen, alive, linked>>
 
 \* --------------------------------------------------------------------------
 \* Next.
@@ -440,6 +693,13 @@ Next ==
     \/ \E c \in Connections : Detach(c)
     \/ \E i \in Inos : Free(i)
     \/ \E i \in Inos : ReuseAlloc(i)
+    \/ \E c \in Connections, fid \in Fids : Open(c, fid)
+    \/ \E c \in Connections, fid \in Fids, i \in Inos : Create(c, fid, i)
+    \/ \E c \in Connections : CreateBind(c)
+    \/ \E c \in Connections, i \in Inos : UnlinkDecide(c, i)
+    \/ \E c \in Connections, i \in Inos : UnlinkCommit(c, i)
+    \/ \E i \in Inos : Sweep(i)
+    \/ Crash
 
 Spec == Init /\ [][Next]_vars
 
@@ -473,6 +733,10 @@ TypeOK ==
             /\ audit_walk[c][fid][2] \in 0..MaxGen
             /\ audit_walk[c][fid][3] \in 0..MaxGen
     /\ pending_clear \in [Connections -> [Fids -> BOOLEAN]]
+    /\ opened \in [Connections -> [Fids -> BOOLEAN]]
+    /\ linked \in [Inos -> BOOLEAN]
+    /\ unlinking \in [Inos -> {"no", "keep", "free"}]
+    /\ left \subseteq Inos
 
 \* HEADLINE INVARIANT — every recorded IO observation that succeeded
 \* (observed_ok = TRUE) must have done so against a fid whose cached
@@ -540,6 +804,21 @@ DetachClears ==
     \A c \in Connections :
         ~attached[c] => \A fid \in Fids : fids[c][fid] = NONE
 
+\* T0.28 (vote 69): an open fid's inode is there, the very one it opened,
+\* whoever unlinked it and on whichever connection: IOSuccess's gate
+\* passes, so an open file's IO is never refused for want of a name.
+OpenFidKeepsInode ==
+    \A c \in Connections, fid \in Fids :
+        opened[c][fid] =>
+            /\ fids[c][fid] /= NONE
+            /\ alive[fids[c][fid][1]]
+            /\ fids[c][fid][2] = current_gen[fids[c][fid][1]]
+
+\* An orphan nobody has open is one somebody is to free: its space never
+\* leaks past the next sweep.
+OrphanHeldOrLeft ==
+    \A i \in Inos : Orphan(i) => OpenOn(i) /= {} \/ i \in left
+
 \* --------------------------------------------------------------------------
 \* All invariants bundle.
 \* --------------------------------------------------------------------------
@@ -550,5 +829,7 @@ Invariants ==
     /\ WalkBindsWithCurrentGen
     /\ ClunkClears
     /\ DetachClears
+    /\ OpenFidKeepsInode
+    /\ OrphanHeldOrLeft
 
 =============================================================================

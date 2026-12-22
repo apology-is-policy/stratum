@@ -91,7 +91,8 @@ CONSTANTS
     EnableOrphanModel,             \* TRUE → enable orphan-state shadow
                                    \*   tracking + AllocAnon /
                                    \*   Materialize / FreeAnon actions
-                                   \*   (P8-POSIX-7a-anon, O_TMPFILE).
+                                   \*   (P8-POSIX-7a-anon, O_TMPFILE)
+                                   \*   and UnlinkOpen (T0.28).
                                    \*   FALSE → existing actions
                                    \*   UNCHANGED on ever_linked, so
                                    \*   existing inode.cfg's 9.87M-
@@ -312,13 +313,15 @@ VARIABLES
                                    \*   the OneWayInlineToExtent
                                    \*   invariant.
     ever_linked                    \* per-ino BOOLEAN (P8-POSIX-7a-anon):
-                                   \*   tracks whether THIS allocation
-                                   \*   has ever been linked to a
-                                   \*   dirent (or carries a non-zero
-                                   \*   nlink). AllocFresh / AllocReused
-                                   \*   set TRUE; AllocAnon sets FALSE
-                                   \*   (orphan state); Materialize
-                                   \*   flips FALSE → TRUE.
+                                   \*   FALSE in the orphan state, the
+                                   \*   shadow of a clear
+                                   \*   STM_INO_FLAG_ORPHAN. AllocFresh
+                                   \*   / AllocReused set TRUE;
+                                   \*   AllocAnon sets FALSE;
+                                   \*   Materialize flips FALSE → TRUE;
+                                   \*   UnlinkOpen flips it back (the
+                                   \*   last name went under an open
+                                   \*   fid).
                                    \*
                                    \*   Init: TRUE for every ino — when
                                    \*   EnableOrphanModel = FALSE the
@@ -788,8 +791,9 @@ TruncateExtent(i, new_len) ==
 \* Linux O_TMPFILE creates a regular-file inode with no dirent
 \* (nlink=0, "anonymous"). The inode lives until either materialized
 \* via linkat(2) (orphan → linked, nlink 0→1, ever_linked F→T) or
-\* explicitly freed via close-with-no-link (orphan → freed). The
-\* spec models all three transitions as separate actions:
+\* explicitly freed via close-with-no-link (orphan → freed). A linked
+\* inode becomes one when its last name goes while a fid has it open.
+\* The spec models the transitions as separate actions:
 \*
 \*   - AllocAnon:    NEVER_USED / FREED → ALLOCATED (nlink=0,
 \*                   ever_linked=FALSE). Matches stm_fs_create_anon.
@@ -797,18 +801,19 @@ TruncateExtent(i, new_len) ==
 \*                   → ALLOCATED + nlink=1 + ever_linked=TRUE.
 \*                   Matches stm_fs_linkat_anon.
 \*   - FreeAnon:     ALLOCATED + nlink=0 + ~ever_linked → FREED.
-\*                   Matches stm_fs_unlink_anon.
+\*                   Matches stm_fs_unlink_anon and the last close.
+\*   - UnlinkOpen:   ALLOCATED + nlink=1 → ALLOCATED + nlink=0 +
+\*                   ever_linked=FALSE.
 \*
 \* The orphan state is the ONLY way an ALLOCATED inode can have
-\* nlink=0 (post-AllocAnon, pre-Materialize). Once materialized,
-\* the inode behaves identically to one created via AllocFresh +
-\* never goes back to orphan. The relaxed
+\* nlink=0: post-AllocAnon, or after UnlinkOpen took its last name
+\* while a fid had it open. The relaxed
 \* LinkedAllocatedHasPositiveNlink invariant pins this:
 \*   ALLOCATED + ever_linked → nlink ≥ 1
 \* and the new OrphanHasZeroNlink invariant pins the dual:
 \*   ALLOCATED + ~ever_linked → nlink = 0
 \*
-\* All three actions gated on EnableOrphanModel; FALSE collapses
+\* These actions are gated on EnableOrphanModel; FALSE collapses
 \* the spec to its pre-7a-anon shape.
 \* --------------------------------------------------------------------------
 
@@ -902,6 +907,20 @@ FreeAnon(i) ==
        \/ /\ ~EnableInlineDataModel
           /\ UNCHANGED <<data_kind, data_len, ever_extent>>
     /\ UNCHANGED <<gen, nlink, history, alloc_event_counter, ever_linked>>
+
+\* UnlinkOpen: the last name of an inode a fid has open goes, and the inode
+\* becomes an orphan instead of FREED (T0.28, vote 69; fid.tla has the
+\* opens, and when the FreeAnon comes). gen and the data stay: the open
+\* fids go on using both. Models stm_inode_unlink with keep_open.
+UnlinkOpen(i) ==
+    /\ UNCHANGED cvers_vars
+    /\ EnableOrphanModel
+    /\ state[i] = ALLOCATED
+    /\ nlink[i] = 1
+    /\ nlink'       = [nlink       EXCEPT ![i] = 0]
+    /\ ever_linked' = [ever_linked EXCEPT ![i] = FALSE]
+    /\ UNCHANGED <<state, gen, history, alloc_event_counter,
+                    data_kind, data_len, ever_extent>>
 
 \* --------------------------------------------------------------------------
 \* L1/Larder — content-version mutation.
@@ -1002,6 +1021,7 @@ Step ==
        /\ \/ \E i \in Inos : AllocAnon(i)
           \/ \E i \in Inos : Materialize(i)
           \/ \E i \in Inos : FreeAnon(i)
+          \/ \E i \in Inos : UnlinkOpen(i)
     \/ /\ EnableCversModel
        /\ \E i \in Inos : ContentMutate(i)
 
@@ -1147,8 +1167,8 @@ LinkedAllocatedHasPositiveNlink ==
         (state[i] = ALLOCATED /\ ever_linked[i]) => (nlink[i] >= 1)
 
 \* P8-POSIX-7a-anon: ORPHAN HAS ZERO NLINK. The dual of
-\* LinkedAllocatedHasPositiveNlink — orphan inodes (post-AllocAnon,
-\* pre-Materialize) MUST have nlink = 0. A buggy AllocAnon that sets
+\* LinkedAllocatedHasPositiveNlink — orphan inodes (post-AllocAnon or
+\* UnlinkOpen, pre-Materialize) MUST have nlink = 0. A buggy AllocAnon that sets
 \* nlink=1 + ever_linked=FALSE (or any path that produces ALLOCATED +
 \* ~ever_linked + nlink>0) fires this invariant.
 \*

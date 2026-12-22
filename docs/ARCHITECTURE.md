@@ -4192,13 +4192,12 @@ O(log n) — two tree ops (inode update + dirent insert).
 
 1. Remove the dirent.
 2. Decrement `si_nlink`.
-3. If `si_nlink == 0` AND no open file descriptors referencing this inode:
-    - Free the extent tree.
-    - Remove the inode record.
-    - Free all extents via allocator.
-4. If `si_nlink == 0` AND FDs are open: mark inode as "unlinked-but-alive"; free on last FD close.
+3. If `si_nlink == 0` and nobody has the inode open: free the record, and drop its extents, xattrs and lock records.
+4. If `si_nlink == 0` and somebody has it open: keep everything and set `STM_INO_FLAG_ORPHAN`, the state an `O_TMPFILE` inode has. The last close frees it.
 
-The "unlinked-but-alive" state is tracked via the file's open-fd count in the 9P server. This preserves POSIX semantics that an open FD continues to work after unlink.
+The inode index counts the opens, in RAM, one count per inode over all connections, beside the inode's lock slot. The count and the record change under one lock, the index's, so which of 3 and 4 applies is decided as the record is written, and an open waits for no writer. A rename onto a name, and `rmdir`, take the same path; a directory removed while open answers `ENOENT` to every name operation in it.
+
+A crash loses the counts and leaves the orphans. The first allocation or free in a dataset after a mount walks its records once, and lists them; each create, remove and rename in that dataset then frees two. An operation on a file or a name that the pool has no room for frees up to 64 at a time and starts again, until it fits or none of those it tried could be freed; it tries at most 64 that cannot, for each may cost a commit, and the next such operation goes on past them. Operations refused at once wait for each other's frees: none answers that there is no room while an orphan there was as it was refused has not been tried since (`specs/left_two.tla`), but for one whose last close still runs. A client may send its next request without waiting for the answer to a close, so on one connection that request waits: refused for room, it is tried again once the closes sent before it have ended (`specs/pool_order.tla`). Between connections there is no such order. One that cannot be freed hides no other (`specs/left_list.tla`). A mount frees none: the head of a dataset that only receives must not change by itself. Models: `specs/fid.tla` (the open model) and `specs/inode.tla` (`UnlinkOpen`).
 
 ### 11.14 Interactions with other subsystems
 

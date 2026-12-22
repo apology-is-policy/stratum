@@ -64,12 +64,15 @@ struct stm_ds_policy_table;
  * on_flush_wait fires (under the pool mutex; must not block or re-enter
  * the pool) when a Tflush finds its target EXECUTING or REPLYING, before
  * it waits for that slot to drain — a test releases a parked op only
- * after it, so the flush has provably classified the op as running. */
+ * after it, so the flush has provably classified the op as running.
+ * on_order_wait fires (under the pool mutex, as on_flush_wait) when a
+ * worker starts to wait for the closes sent before its op (CF2-I9). */
 typedef struct stm_fs_pool_test_hooks {
     void (*pre_handle)(void *arg, uint16_t tag, uint8_t type);
     void (*on_fatal)(void *arg, stm_status rc);
     bool (*force_dispatch)(void *arg);
     void (*on_flush_wait)(void *arg, uint16_t oldtag);
+    void (*on_order_wait)(void *arg, uint16_t tag);
     void  *arg;
 } stm_fs_pool_test_hooks;
 
