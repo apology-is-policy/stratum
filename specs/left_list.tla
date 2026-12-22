@@ -15,7 +15,9 @@
 (*                                                                          *)
 (* Inos are 1..N in key order. One sweep runs at a time: two at once each   *)
 (* take entries the other then does not see, and one that finds none left   *)
-(* can end while the other still frees; its op answers for that moment.     *)
+(* can end while the other still frees; its op answers for that moment. So  *)
+(* does one beside which a close lists another on a full list: what goes to *)
+(* make room may be one the sweep has yet to try.                           *)
 (* Not modelled: a scan that fails (its rest waits for the next mount).     *)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -108,14 +110,14 @@ Free(i, w) ==
 \* One stm_inode_left_next, and the free of what it offers.
 Next1 ==
     /\ sw.on /\ ~Ends(sw)
-    /\ LET start == /\ win = <<>> /\ ~more /\ lost /\ ~sw.again
+    /\ LET scans == win = <<>> /\ (BuggyScanWaits => back = <<>>)
+           s1    == IF scans /\ more THEN Scan(lo, Listed)
+                    ELSE [win |-> win, more |-> more, lo |-> lo]
+           start == /\ scans /\ s1.win = <<>> /\ ~s1.more
+                    /\ lost /\ ~sw.again
                     /\ sw.full \/ back = <<>>
                     /\ ~BuggyNoSecondScan
-           m1    == more \/ start
-           from  == IF start THEN 0 ELSE lo
-           scans == win = <<>> /\ m1 /\ (BuggyScanWaits => back = <<>>)
-           s     == IF scans THEN Scan(from, Listed)
-                    ELSE [win |-> win, more |-> m1, lo |-> from]
+           s     == IF start THEN Scan(0, Listed) ELSE s1
            w     == [win |-> s.win, more |-> s.more, lo |-> s.lo,
                      back |-> back, lost |-> lost /\ ~start,
                      again |-> sw.again \/ start]
@@ -146,10 +148,12 @@ Close(i) ==
     /\ i \in held
     /\ held' = held \ {i}
     /\ IF i \in stays
-       THEN LET a == Add(i, win, back, lost) IN
-            back' = a.back /\ lost' = a.lost /\ orph' = orph
-       ELSE orph' = orph \ {i} /\ UNCHANGED <<back, lost>>
-    /\ UNCHANGED <<stays, win, more, lo, sw>>
+       THEN LET a   == Add(i, win, back, lost)
+                off == Listed \ {b.ino : b \in Range(a.back)}
+            IN /\ back' = a.back /\ lost' = a.lost /\ orph' = orph
+               /\ sw' = [sw EXCEPT !.there = IF off = {} THEN @ ELSE {}]
+       ELSE orph' = orph \ {i} /\ UNCHANGED <<back, lost, sw>>
+    /\ UNCHANGED <<stays, win, more, lo>>
 
 \* What kept an orphan from being freed goes away.
 Relents(i) ==
@@ -183,7 +187,7 @@ NoneForgotten ==
 TriesOnce == ~sw.twice
 
 \* A full sweep that frees nothing tried every orphan there was, or Bound
-\* that stayed.
+\* that stayed (`there` is empty once a close pushed one off the list).
 FullTriesAll == sw.all
 
 \* An orphan that can go goes, whatever stays before it.

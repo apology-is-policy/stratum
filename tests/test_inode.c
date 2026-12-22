@@ -2706,4 +2706,17 @@ STM_TEST(inode_an_orphan_listed_during_a_sweep_waits_for_the_next) {
     oi_down(idx);
 }
 
+/* The scan that runs meets nothing more, and closes have pushed the one
+ * orphan this sweep has not tried off the list: it scans from the start. */
+STM_TEST(inode_a_scan_that_meets_nothing_does_not_end_the_sweep) {
+    stm_inode_index *idx = oi_left(65u);
+    stm_inode_left_sweep a = { .full = true }, b = { .full = true };
+    STM_ASSERT_EQ(oi_offer(idx, &a), (uint64_t)1);
+    stm_inode_left_add(idx, 1, 1u);
+    for (uint64_t i = 2; i <= 64u; i++) STM_ASSERT_EQ(oi_offer(idx, &b), i);
+    for (uint64_t i = 65; i <= 128u; i++) stm_inode_left_add(idx, 1, i);
+    STM_ASSERT_EQ(oi_offer(idx, &b), (uint64_t)1);
+    oi_down(idx);
+}
+
 STM_TEST_MAIN("test_inode")

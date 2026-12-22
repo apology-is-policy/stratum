@@ -1209,12 +1209,37 @@ STM_TEST(fs_a_short_append_is_not_tried_again) {
     fo_down(&x);
 }
 
+enum { FO_WEIGHT = 8000 };
+
+/* Files of FO_WEIGHT bytes of attributes, until no other is made; how many
+ * there are. */
+static unsigned fo_fill_meta(const fo *x)
+{
+    static const uint8_t val[FO_WEIGHT];
+    for (unsigned n = 0;; n++) {
+        STM_ASSERT_TRUE(n < 20000u);
+        char nm[32];
+        uint64_t ino = 0;
+        bool replaced = false;
+        snprintf(nm, sizeof nm, "f-%u", n);
+        stm_status s = fo_create(x, x->root, nm, &ino);
+        if (s != STM_OK) {
+            STM_ASSERT_ERR(s, STM_ENOSPC);
+            STM_ASSERT_OK(stm_fs_commit(x->fs));
+            return n;
+        }
+        (void)stm_fs_setxattr(x->fs, x->ds, ino, FO_NAME("user.w"), val,
+                              FO_WEIGHT, 0, &replaced);
+        if (n % 16u == 15u) STM_ASSERT_OK(stm_fs_commit(x->fs));
+    }
+}
+
 /* The first 64 the sweep takes, in key order, are empty files, whose
  * records give back no whole node: it goes on to those past them. */
 STM_TEST(fs_a_full_metadata_area_finds_what_a_crash_left) {
     fo x = fo_up("fo_full_meta", UINT64_C(4) * 1024u * 1024u);
-    enum { LIGHT = 70, HEAVY = 40, WEIGHT = 8000 };
-    static uint8_t val[WEIGHT];
+    enum { LIGHT = 70, HEAVY = 40 };
+    static uint8_t val[FO_WEIGHT];
     char nm[32];
     bool replaced = false;
     uint64_t ino = 0;
@@ -1225,26 +1250,89 @@ STM_TEST(fs_a_full_metadata_area_finds_what_a_crash_left) {
         memset(val, (int)i, sizeof val);
         if (i >= LIGHT)
             STM_ASSERT_OK(stm_fs_setxattr(x.fs, x.ds, ino, FO_NAME("user.w"),
-                                          val, WEIGHT, 0, &replaced));
+                                          val, FO_WEIGHT, 0, &replaced));
     }
     STM_ASSERT_OK(stm_fs_commit(x.fs));
-    stm_status s = STM_OK;
-    for (unsigned n = 0; s == STM_OK; n++) {
-        STM_ASSERT_TRUE(n < 20000u);
-        snprintf(nm, sizeof nm, "f-%u", n);
-        s = fo_create(&x, x.root, nm, &ino);
-        if (s == STM_OK)
-            (void)stm_fs_setxattr(x.fs, x.ds, ino, FO_NAME("user.w"), val,
-                                  WEIGHT, 0, &replaced);
-        if (n % 16u == 15u) STM_ASSERT_OK(stm_fs_commit(x.fs));
-    }
-    STM_ASSERT_ERR(s, STM_ENOSPC);
-    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    (void)fo_fill_meta(&x);
     STM_ASSERT_ERR(fo_create(&x, x.root, "late", NULL), STM_ENOSPC);
     const size_t live = fo_live(&x);
     fo_remount(&x);
     STM_ASSERT_OK(fo_create(&x, x.root, "late", NULL));
     STM_ASSERT_TRUE(fo_live(&x) + LIGHT <= live);
+    fo_down(&x);
+}
+
+static void fo_count_hook(bool in, void *arg)
+{
+    if (in) atomic_fetch_add((atomic_uint *)arg, 1u);
+}
+
+/* The commits `n` creates run for want of room. */
+static unsigned fo_commits_of(const fo *x, atomic_uint *commits, unsigned n,
+                              const char *tag)
+{
+    atomic_store(commits, 0u);
+    for (unsigned i = 0; i < n; i++) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "%s-%u", tag, i);
+        STM_ASSERT_OK(fo_create(x, x->root, nm, NULL));
+    }
+    return atomic_load(commits);
+}
+
+/* An orphan whose free takes more than the area has, before those that would
+ * make room: a refused create finds these, and the ops after it do not each
+ * commit to try the big one again. */
+STM_TEST(fs_a_full_metadata_area_gets_past_what_it_cannot_free) {
+    fo x = fo_up("fo_full_big", UINT64_C(8) * 1024u * 1024u);
+    enum { ATTRS = 1000, ATTR = 2000, HEAVY = 40 };
+    static const uint8_t val[FO_WEIGHT];
+    uint64_t heavy[HEAVY], big = fo_orphan(&x, "big", 0, /*listed=*/false);
+    char nm[32];
+    bool replaced = false;
+    for (unsigned i = 0; i < ATTRS; i++) {
+        snprintf(nm, sizeof nm, "user.%u", i);
+        STM_ASSERT_OK(stm_fs_setxattr(x.fs, x.ds, big, FO_NAME(nm), val, ATTR,
+                                      0, &replaced));
+        if (i % 256u == 255u) STM_ASSERT_OK(stm_fs_commit(x.fs));
+    }
+    for (unsigned i = 0; i < HEAVY; i++) {
+        snprintf(nm, sizeof nm, "orphan-%u", i);
+        heavy[i] = fo_orphan(&x, nm, 0, /*listed=*/false);
+        STM_ASSERT_TRUE(heavy[i] > big && heavy[i] < 256u);
+        STM_ASSERT_OK(stm_fs_setxattr(x.fs, x.ds, heavy[i], FO_NAME("user.w"),
+                                      val, FO_WEIGHT, 0, &replaced));
+    }
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    STM_ASSERT_TRUE(fo_fill_meta(&x) > 24u);
+    fo_remount(&x);
+
+    atomic_uint commits = 0;
+    stm_fs_set_pressure_hook_for_test(x.fs, fo_count_hook, &commits);
+    STM_ASSERT_OK(fo_create(&x, x.root, "late", NULL));
+    unsigned left = 0;
+    for (unsigned i = 0; i < HEAVY; i++) left += fo_still(&x, heavy[i]);
+    fprintf(stderr, "%u heavy orphans left, %u commits\n", left,
+            atomic_load(&commits));
+    STM_ASSERT_TRUE(fo_still(&x, big));
+    STM_ASSERT_TRUE(left < (unsigned)HEAVY);
+
+    /* Some room, for the creates to need few commits of their own. */
+    for (unsigned i = 0; i < 24u; i++) {
+        snprintf(nm, sizeof nm, "f-%u", i);
+        STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME(nm)));
+    }
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    fo_open(&x, big);           /* no sweep tries one that is held */
+    const unsigned own = fo_commits_of(&x, &commits, 20u, "held");
+    fo_close(&x, big);
+    const unsigned with = fo_commits_of(&x, &commits, 20u, "left");
+    fprintf(stderr, "20 creates: %u commits, %u beside the big one\n", own,
+            with);
+    STM_ASSERT_TRUE(fo_still(&x, big));
+    STM_ASSERT_TRUE(stm_inode_left_any(fo_iidx(&x)));
+    STM_ASSERT_TRUE(own < 10u && with < 10u);
     fo_down(&x);
 }
 
@@ -1585,6 +1673,113 @@ STM_TEST(fs_opens_race_unlinks_and_nobody_loses_an_open_file) {
     }
     fprintf(stderr, "files held past their last name: %u\n",
             atomic_load(&past));
+    STM_ASSERT_EQ(fo_live(&x), base);
+    fo_down(&x);
+}
+
+/* The same names and anonymous files, as a rollback takes them away again
+ * and again and their numbers go to others. */
+typedef struct {
+    fo         *x;
+    unsigned    id, other;
+    uint64_t    snap;
+    atomic_int *stop;
+} fo_rb;
+
+static bool fo_rb_ok(fo_rb *r, stm_status s, const char *what)
+{
+    if (s == STM_OK) return true;
+    if (s != STM_ENOENT && s != STM_EEXIST && s != STM_EAGAIN &&
+        s != STM_ESTALE) {
+        fprintf(stderr, "thread %u: %s answered %d\n", r->id, what, (int)s);
+        r->other++;
+    }
+    return false;
+}
+
+static void *fo_rb_maker(void *arg)
+{
+    fo_rb *r = arg;
+    const fo *x = r->x;
+    for (unsigned i = 0; i < FO_ROUNDS; i++) {
+        char nm[16], to[16];
+        snprintf(nm, sizeof nm, "n%u", (i + r->id) % FO_NAMES);
+        snprintf(to, sizeof to, "n%u", (i / 2u + r->id) % FO_NAMES);
+        uint64_t ino = 0;
+        (void)fo_rb_ok(r, fo_create(x, x->root, nm, NULL), "create");
+        if (i % 2u == 0u)
+            (void)fo_rb_ok(r, stm_fs_rename(x->fs, x->ds, x->root, FO_NAME(nm),
+                                            x->root, FO_NAME(to), 0),
+                           "rename");
+        else
+            (void)fo_rb_ok(r, stm_fs_unlink(x->fs, x->ds, x->root,
+                                            FO_NAME(nm)),
+                           "unlink");
+        if (!fo_rb_ok(r, stm_fs_create_anon(x->fs, x->ds, 0600u, 0, 0, &ino),
+                      "create_anon"))
+            continue;
+        struct stm_inode_value v = {0};
+        const bool open =
+            i % 3u == 0u && stm_fs_stat(x->fs, x->ds, ino, &v) == STM_OK &&
+            stm_fs_open_ref(x->fs, x->ds, ino, stm_load_le64(v.si_gen), &v) ==
+                STM_OK;
+        /* EINVAL: its number is a file's that has a name by now. */
+        stm_status s = STM_EINVAL;
+        if (i % 4u < 2u)
+            s = stm_fs_linkat_anon(x->fs, x->ds, ino, x->root, FO_NAME(nm));
+        if (s != STM_OK) {
+            if (s != STM_EINVAL) (void)fo_rb_ok(r, s, "linkat_anon");
+            s = stm_fs_unlink_anon(x->fs, x->ds, ino);
+            if (s != STM_EINVAL) (void)fo_rb_ok(r, s, "unlink_anon");
+        }
+        if (open) stm_fs_open_unref(x->fs, x->ds, ino);
+    }
+    return NULL;
+}
+
+static void *fo_rb_roller(void *arg)
+{
+    fo_rb *r = arg;
+    while (!atomic_load(r->stop)) {
+        (void)fo_rb_ok(r, stm_fs_rollback_snapshot(r->x->fs, r->x->ds, r->snap,
+                                                   false),
+                       "rollback");
+        usleep(2000);
+    }
+    return NULL;
+}
+
+STM_TEST(fs_rollbacks_race_opens_and_no_hold_or_orphan_is_left) {
+    fo x = fo_up("fo_rb_race", 0);
+    uint64_t snap = 0;
+    STM_ASSERT_OK(stm_fs_create_snapshot(x.fs, x.ds, "s", 1, &snap));
+    const size_t base = fo_live(&x);
+    atomic_int stop = 0;
+    pthread_t mk[FO_MAKERS], rb;
+    fo_rb m[FO_MAKERS], b = { .x = &x, .id = 9u, .snap = snap, .stop = &stop };
+    STM_ASSERT_EQ(pthread_create(&rb, NULL, fo_rb_roller, &b), 0);
+    for (unsigned i = 0; i < FO_MAKERS; i++) {
+        m[i] = (fo_rb){ .x = &x, .id = i, .stop = &stop };
+        STM_ASSERT_EQ(pthread_create(&mk[i], NULL, fo_rb_maker, &m[i]), 0);
+    }
+    for (unsigned i = 0; i < FO_MAKERS; i++) {
+        STM_ASSERT_EQ(pthread_join(mk[i], NULL), 0);
+        STM_ASSERT_EQ(m[i].other, 0u);
+    }
+    atomic_store(&stop, 1);
+    STM_ASSERT_EQ(pthread_join(rb, NULL), 0);
+    STM_ASSERT_EQ(b.other, 0u);
+    STM_ASSERT_EQ(stm_inode_handles_for_test(fo_iidx(&x)), (size_t)0);
+    for (unsigned i = 0; i < FO_NAMES; i++) {
+        char nm[16];
+        snprintf(nm, sizeof nm, "n%u", i);
+        stm_status s = stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME(nm));
+        STM_ASSERT_TRUE(s == STM_OK || s == STM_ENOENT);
+    }
+    for (unsigned i = 0; i < 64u && stm_inode_left_any(fo_iidx(&x)); i++) {
+        STM_ASSERT_OK(fo_create(&x, x.root, "z", NULL));
+        STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("z")));
+    }
     STM_ASSERT_EQ(fo_live(&x), base);
     fo_down(&x);
 }

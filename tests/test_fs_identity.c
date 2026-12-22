@@ -992,6 +992,18 @@ typedef struct {
     pthread_t        th;
 } fresh_pin_holder;
 
+/* The create has let go of its parent: replace it with a file on the same
+ * ino before the create pins it again. No op holds a pin when it takes the
+ * fs lock, so these run on a thread that holds none. */
+static void *fresh_parent_replacer_run(void *arg)
+{
+    fresh_pin_holder *h = arg;
+    h->rmdir_rc = stm_fs_rmdir(h->fs, 1, h->top, TXN_NAME("p"));
+    h->file_rc = stm_fs_create_file(h->fs, 1, h->top, TXN_NAME("f"), 0644u, 0,
+                                    0, &h->file);
+    return NULL;
+}
+
 static void *fresh_pin_holder_run(void *arg)
 {
     fresh_pin_holder *h = arg;
@@ -1010,11 +1022,9 @@ static void *fresh_pin_holder_run(void *arg)
         h->parent_rc = stm_inode_pin(h->iidx, 1, h->parent, &hp);
         if (h->parent_rc == STM_OK) stm_inode_unpin(h->iidx, hp);
         if (h->kind == FRESH_PARENT_REPLACED) {
-            /* The create has let go of its parent: replace it with a
-             * file on the same ino before the create pins it again. */
-            h->rmdir_rc = stm_fs_rmdir(h->fs, 1, h->top, TXN_NAME("p"));
-            h->file_rc = stm_fs_create_file(h->fs, 1, h->top, TXN_NAME("f"),
-                                            0644u, 0, 0, &h->file);
+            pthread_t th;
+            if (pthread_create(&th, NULL, fresh_parent_replacer_run, h) == 0)
+                pthread_join(th, NULL);
         }
     }
     stm_inode_unpin(h->iidx, hc);

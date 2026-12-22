@@ -1759,15 +1759,16 @@ stm_status stm_inode_left_next(stm_inode_index *idx, uint64_t dataset_id,
      * not stand before the others. A small sweep scans again only when
      * nothing is listed, or every op would pay for a scan as long as one
      * stays. */
-    if (s->left_n == 0u && !s->left_more && s->left_lost && !sw->again &&
-        (sw->full || s->back_n == 0u)) {
-        sw->again    = true;
-        s->left_lost = false;
-        s->left_more = true;
-        s->left_lo   = 0u;
-    }
-    if (rc == STM_OK && s->left_n == 0u && s->left_more)
+    while (rc == STM_OK && s->left_n == 0u) {
+        if (!s->left_more) {
+            if (!s->left_lost || sw->again || (!sw->full && s->back_n != 0u))
+                break;
+            sw->again    = true;
+            s->left_lost = false;
+            s->left_lo   = 0u;
+        }
         rc = in_left_refill_locked(idx, s);
+    }
     if (rc == STM_OK && s->left_n != 0u) {
         *out_ino  = s->left[0];
         sw->added = false;
