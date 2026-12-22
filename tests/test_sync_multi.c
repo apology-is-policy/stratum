@@ -12625,7 +12625,7 @@ STM_TEST(sync_multi_an_open_at_rest_claims_over_a_final_it_cannot_see) {
     stm_pool_open_opts o;
     STM_ASSERT_OK(stm_sync_scan_roster(b, 2, NULL, &o, &auth));
     STM_ASSERT_EQ(auth, 3u);
-    (void)cut_open_dead(&o, b, 3, 6, 0u, UINT64_C(1) << 2);
+    (void)cut_open_dead(&o, b, 3, 6, 0x7u, UINT64_C(1) << 2);
     STM_ASSERT(holds_gen(b[0], 5) && holds_gen(b[1], 5));
     STM_ASSERT(q4_root(b[1], 5) != left && q4_root(b[2], 5) == left);
     stm_bdev *const sets[4][3] = { { b[0], b[1], NULL }, { b[0], b[2], NULL },
