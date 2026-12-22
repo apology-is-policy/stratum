@@ -461,6 +461,8 @@ struct stm_fs {
     _Atomic(stm_status) free_fail_next;
     stm_fs_orphan_free_hook orphan_free_hook;
     void *orphan_free_hook_arg;
+    stm_fs_orphan_step_hook orphan_step_hook;
+    void *orphan_step_hook_arg;
     _Atomic(stm_status) name_back_fail_next;
     _Atomic(stm_status) reuse_drop_fail_next;
     _Atomic(stm_status) data_iset_fail_next;
@@ -1490,6 +1492,14 @@ bool stm_fs_global_on_rp_for_test(stm_fs *fs)
     (fs_txn_note_mutation(), stm_inode_unlink_open(__VA_ARGS__))
 #define stm_inode_free_orphan(...) \
     (fs_txn_note_mutation(), stm_inode_free_orphan(__VA_ARGS__))
+#define stm_inode_orphan_doom(...) \
+    (fs_txn_note_mutation(), stm_inode_orphan_doom(__VA_ARGS__))
+#define stm_xattr_drop_some(...) \
+    (fs_txn_note_mutation(), stm_xattr_drop_some(__VA_ARGS__))
+#define stm_dirent_drop_some(...) \
+    (fs_txn_note_mutation(), stm_dirent_drop_some(__VA_ARGS__))
+#define stm_sync_drop_some(...) \
+    (fs_txn_note_mutation(), stm_sync_drop_some(__VA_ARGS__))
 #define stm_inode_materialize(...) \
     (fs_txn_note_mutation(), stm_inode_materialize(__VA_ARGS__))
 #define stm_sync_punch_range(...) \
@@ -2405,8 +2415,9 @@ static bool fs_freed_inode_cleanup_locked(stm_fs *fs, uint64_t ds,
 static void fs_retire_freed_ino_locked(stm_fs *fs, uint64_t ds, uint64_t ino);
 static stm_status fs_claim_free_drops(stm_fs *fs, uint64_t ds, uint64_t ino,
                                       const struct stm_inode_value *cv,
-                                      size_t *out_e);
+                                      size_t *out_e, bool *out_any);
 static stm_status fs_free_left(stm_fs *fs, uint64_t ds, uint64_t ino);
+static bool fs_free_stays(stm_status s);
 static uint64_t fs_left_freed(stm_fs *fs);
 static bool fs_sweep_after(stm_fs *fs, uint64_t ds, stm_status s,
                            uint64_t freed);
@@ -7164,6 +7175,14 @@ void stm_fs_set_orphan_free_hook_for_test(stm_fs *fs,
     fs->orphan_free_hook_arg = arg;
 }
 
+void stm_fs_set_orphan_step_hook_for_test(stm_fs *fs,
+                                          stm_fs_orphan_step_hook fn,
+                                          void *arg)
+{
+    fs->orphan_step_hook = fn;
+    fs->orphan_step_hook_arg = arg;
+}
+
 void stm_fs_refuse_ops_for_test(stm_fs *fs, uint32_t n)
 {
     atomic_store_explicit(&fs->refuse_ops, n, memory_order_relaxed);
@@ -8072,14 +8091,137 @@ static stm_status fs_linkat_anon(stm_fs *fs, uint64_t dataset_id,
     return STM_OK;
 }
 
-/* Free an orphan and what is keyed to it (inode.tla::FreeAnon): its last
- * close, the sweep, or with `creator`, the incarnation it made, the end of
- * an anonymous inode. STM_EBUSY: somebody holds it, and that hold's end
- * frees it. A free that fails leaves the orphan whole. Without `commit`
- * one the pool has no room for now fails, and costs no commit. */
-static stm_status fs_free_orphan(stm_fs *fs, uint64_t dataset_id,
-                                 uint64_t ino, const uint64_t *creator,
-                                 bool commit)
+/* The records a step takes from an orphan: the first *n of one kind, in key
+ * order. */
+typedef struct {
+    enum { FS_STEP_XATTR, FS_STEP_DIRENT, FS_STEP_EXTENT } kind;
+    size_t n;                   /* 0: none is keyed to it */
+} fs_orphan_part;
+
+/* Claim the drop of at most `max` records keyed by orphan `ino` (its record
+ * `iv`), with its own update. The range they lie in is one, so their reach
+ * is its leaves: a drop of a thousand records in ten leaves claims ten.
+ * Caller holds the inode's pin and fs->txn exclusive, so both stand until
+ * it lets the lock go or commits. */
+static stm_status fs_claim_orphan_part(stm_fs *fs, uint64_t ds, uint64_t ino,
+                                       const struct stm_inode_value *iv,
+                                       size_t max, fs_orphan_part *p)
+{
+    _Static_assert(STM_XATTR_RECORD_KEY_BYTES == STM_EXTENT_RECORD_KEY_BYTES &&
+                   STM_DIRENT_RECORD_KEY_BYTES == STM_EXTENT_RECORD_KEY_BYTES,
+                   "one buffer holds any of the three keys");
+    uint8_t lo[STM_EXTENT_RECORD_KEY_BYTES], hi[STM_EXTENT_RECORD_KEY_BYTES];
+    const uint32_t fmt = stm_load_le32(iv->si_mode) & (uint32_t)S_IFMT;
+    stm_xattr_index *xidx = stm_sync_xattr_index(fs->sync);
+    *p = (fs_orphan_part){ .kind = FS_STEP_XATTR };
+    stm_status s = xidx ? stm_xattr_some_keys(xidx, ds, ino, max, lo, hi, &p->n)
+                        : STM_EINVAL;
+    if (s == STM_OK && p->n == 0u && fmt == (uint32_t)S_IFDIR) {
+        stm_dirent_index *didx = stm_sync_dirent_index(fs->sync);
+        p->kind = FS_STEP_DIRENT;
+        s = didx ? stm_dirent_some_keys(didx, ds, ino, max, lo, hi, &p->n)
+                 : STM_EINVAL;
+    }
+    if (s == STM_OK && p->n == 0u && fmt == (uint32_t)S_IFREG &&
+        iv->si_data_kind == STM_DATA_EXTENT) {
+        stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
+        p->kind = FS_STEP_EXTENT;
+        s = eidx ? stm_extent_some_keys(eidx, ds, ino, max, lo, hi, &p->n)
+                 : STM_EINVAL;
+    }
+    if (s != STM_OK || p->n == 0u) return s;
+
+    stm_dataset_index *dsx = stm_sync_dataset_index(fs->sync);
+    stm_btree_engine *eng = NULL;
+    uint64_t leaves = 0;
+    if (!dsx) return STM_EINVAL;
+    s = stm_dataset_index_get_engine(dsx, ds, &eng);
+    if (s == STM_OK)
+        s = stm_btree_engine_leaves_in_range(eng, lo, sizeof lo, hi, sizeof hi,
+                                             p->n, &leaves);
+    if (s != STM_OK) return s;
+    stm_btree_engine_claim c = {
+        .puts = 1u, .put_bytes = FS_NS_PUT_BYTES, .dels = p->n,
+        .reach = leaves != 0u ? leaves + 1u : 0u,
+    };
+    s = fs_claim(fs, ds, &c);
+    if (s == STM_OK && p->kind == FS_STEP_EXTENT) {
+        fs_ext_claim x = { .ds = ds, .ino = ino, .drops = p->n };
+        s = fs_claim_ext(fs, x);
+    }
+    fs_claim_mine(fs)->reach_epoch = fs_admit_epoch(fs);
+    return s;
+}
+
+/* Drop some of the records of an orphan the pool has no room to free whole:
+ * as many as fit an epoch that holds nothing else, halving until they do. It
+ * has no name and nobody holds it, so nobody can miss them, and one a crash
+ * leaves with fewer is an orphan still, which the next scan lists. Its own
+ * record goes last, in the free. STM_ENOSPC: not even one fits, or there is
+ * none, and the orphan is as it was. Caller holds fs->global SH, the pin,
+ * and no span; what it claimed before is dropped. */
+static stm_status fs_orphan_step(stm_fs *fs, stm_inode_index *iidx,
+                                 uint64_t ds, uint64_t ino,
+                                 const uint64_t *creator,
+                                 const struct stm_inode_value *iv)
+{
+    fs_txn tx = { false };
+    fs_orphan_part p = { .n = 0 };
+    size_t max = SIZE_MAX;
+    bool fresh = false;                 /* this epoch holds nothing else */
+    stm_status s;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs->orphan_free_hook) {
+        s = fs->orphan_free_hook(ino, fs->orphan_free_hook_arg);
+        if (s != STM_OK) return s;
+    }
+#endif
+    fs_press_lock(fs);
+    for (;;) {
+        fs_claim_restart(fs);
+        s = fs_claim_orphan_part(fs, ds, ino, iv, max, &p);
+        if (s == STM_OK && p.n == 0u) s = STM_ENOSPC;
+        else if (s == STM_OK) s = fs_admit_ask(fs);
+        if (s != STM_ENOSPC || p.n == 0u) break;
+        if (!fresh) {
+            s = fs_press_commit(fs);
+            if (s != STM_OK) break;
+            fresh = true;
+        } else if (p.n == 1u) {
+            break;
+        } else {
+            max = p.n / 2u;
+        }
+    }
+    if (s != STM_OK) {
+        stm_rwlock_unlock(&fs->txn);
+        return s;
+    }
+    fs_txn_keep(&tx);
+    s = stm_inode_orphan_doom(iidx, ds, ino, creator);
+    if (s == STM_OK) {
+        /* What a drain would still land for it goes too. */
+        stm_dirty_buffer_drop_ino(fs->dirty_buffer, ds, ino);
+        size_t went = 0;
+        if (p.kind == FS_STEP_XATTR)
+            s = stm_xattr_drop_some(stm_sync_xattr_index(fs->sync), ds, ino,
+                                    p.n, &went);
+        else if (p.kind == FS_STEP_DIRENT)
+            s = stm_dirent_drop_some(stm_sync_dirent_index(fs->sync), ds, ino,
+                                     p.n, &went);
+        else
+            s = stm_sync_drop_some(fs->sync, ds, ino, p.n, &went);
+    }
+    fs_txn_end(fs, &tx);
+    return s;
+}
+
+/* One try at freeing an orphan (fs_free_orphan): whole, or, with `commit`
+ * and no room for that, one step of it: *more is then true, and its
+ * creator's hold has ended. */
+static stm_status fs_free_orphan_try(stm_fs *fs, uint64_t dataset_id,
+                                     uint64_t ino, const uint64_t *creator,
+                                     bool commit, bool *more)
 {
     FS_REFUSE_DAMAGED(fs, dataset_id);
 
@@ -8125,10 +8267,18 @@ static stm_status fs_free_orphan(stm_fs *fs, uint64_t dataset_id,
     /* The records keyed by the ino go once it is freed, under its pin
      * (R128 P1-2); a free that fails keeps them with the orphan. */
     size_t e_claimed = 0;
+    bool drops = false;
     stm_status cl = fs_claim_ns(fs, dataset_id, 1u, 1u);    /* free, retire */
     if (cl == STM_OK)
-        cl = fs_claim_free_drops(fs, dataset_id, ino, &iv, &e_claimed);
+        cl = fs_claim_free_drops(fs, dataset_id, ino, &iv, &e_claimed, &drops);
     if (cl == STM_OK) cl = fs_txn_begin_claim_by(fs, &tx, commit);
+    if (cl == STM_ENOSPC && commit && drops) {
+        cl = fs_orphan_step(fs, iidx, dataset_id, ino, creator, &iv);
+        *more = cl == STM_OK;
+        stm_inode_unpin(iidx, h);
+        fs_txn_unlock_global(fs, &tx);
+        return cl;
+    }
     if (cl != STM_OK) {
         stm_inode_unpin(iidx, h);
         fs_txn_unlock_global(fs, &tx);
@@ -8160,6 +8310,33 @@ static stm_status fs_free_orphan(stm_fs *fs, uint64_t dataset_id,
     return fs_free;
 }
 
+/* Free an orphan and what is keyed to it (inode.tla::FreeAnon): its last
+ * close, the sweep, or with `creator`, the incarnation it made, the end of
+ * an anonymous inode. STM_EBUSY: somebody holds it, and that hold's end
+ * frees it. One whose records the pool has no room to drop at once goes a
+ * few at a time, a commit between (fs_orphan_step); one that fails is an
+ * orphan still, with what it had or less. Without `commit` one the pool has
+ * no room for now fails, and costs no commit. Every step drops a record at
+ * least, and the room it makes lets the next drop more. */
+static stm_status fs_free_orphan(stm_fs *fs, uint64_t dataset_id,
+                                 uint64_t ino, const uint64_t *creator,
+                                 bool commit)
+{
+    for (;;) {
+        bool more = false;
+        stm_status s = fs_free_orphan_try(fs, dataset_id, ino, creator, commit,
+                                          &more);
+        if (s != STM_OK || !more) return s;
+        creator = NULL;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        if (fs->orphan_step_hook) {
+            s = fs->orphan_step_hook(ino, fs->orphan_step_hook_arg);
+            if (s != STM_OK) return s;
+        }
+#endif
+    }
+}
+
 static stm_status fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
                                  uint64_t ino)
 {
@@ -8171,6 +8348,12 @@ static stm_status fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
     const bool made = stm_inode_anon_gen(iidx, dataset_id, ino, &gen);
     stm_status s = fs_free_orphan(fs, dataset_id, ino, made ? &gen : NULL,
                                   /*commit=*/true);
+    if (made && fs_free_stays(s) &&
+        !stm_inode_anon_gen(iidx, dataset_id, ino, &gen)) {
+        /* A step ended the creator's hold, and the next one failed. */
+        (void)fs_free_left(fs, dataset_id, ino);
+        return STM_OK;
+    }
     if (s != STM_EBUSY && s != STM_ENOENT && s != STM_EINVAL) return s;
     /* A rollback took it, or somebody else has it open: the creator's hold
      * ends all the same. Its last close is then the end of it, and one that
@@ -8525,13 +8708,15 @@ void stm_fs_set_unlink_judged_hook_for_test(stm_fs *fs,
 
 /* Claim what freeing inode `ino` (its record `cv`) drops: its xattrs, a
  * directory's dirent records, a regular file's extents as they stand
- * (*out_e; the cleanup claims any a drain adds before it runs). Caller
- * holds the inode's exclusive pin, which holds the first two still. */
+ * (*out_e; the cleanup claims any a drain adds before it runs). *out_any:
+ * there are some. Caller holds the inode's exclusive pin, which holds the
+ * first two still. */
 static stm_status fs_claim_free_drops(stm_fs *fs, uint64_t ds, uint64_t ino,
                                       const struct stm_inode_value *cv,
-                                      size_t *out_e)
+                                      size_t *out_e, bool *out_any)
 {
     *out_e = 0;
+    *out_any = false;
     stm_xattr_index *xidx = stm_sync_xattr_index(fs->sync);
     if (!xidx) return STM_EINVAL;
     size_t nx = 0;
@@ -8545,6 +8730,7 @@ static stm_status fs_claim_free_drops(stm_fs *fs, uint64_t ds, uint64_t ino,
         nx = (size_t)fs_sat_add(nx, nd);
     }
     if (s == STM_OK && nx != 0u) s = fs_claim_ns(fs, ds, 0u, nx);
+    *out_any = nx != 0u;
     if (s == STM_OK && (mode & (uint32_t)S_IFMT) == (uint32_t)S_IFREG &&
         cv->si_data_kind == STM_DATA_EXTENT) {
         stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
@@ -8554,6 +8740,7 @@ static stm_status fs_claim_free_drops(stm_fs *fs, uint64_t ds, uint64_t ino,
             fs_ext_claim x = { .ds = ds, .ino = ino, .dels = ne, .drops = ne };
             s = fs_claim_ext(fs, x);
             *out_e = ne;
+            *out_any = true;
         }
     }
     return s;
@@ -8701,8 +8888,10 @@ static stm_status fs_unlink_inode_and_dirent_once(stm_fs *fs,
                                                   const uint64_t *gen,
                                                   const uint8_t *name,
                                                   uint8_t name_len,
-                                                  bool expect_dir)
+                                                  bool expect_dir,
+                                                  uint64_t *out_big)
 {
+    *out_big = 0;
     fs_txn tx = { false };
     stm_rwlock_rdlock(&fs->global);
     FS_GUARD_WRITE_NOGROW(fs);
@@ -8882,10 +9071,21 @@ static stm_status fs_unlink_inode_and_dirent_once(stm_fs *fs,
     size_t e_claimed = 0;
     stm_status cl = fs_claim_ns(fs, dataset_id, FS_DELETE_MIN_PUTS,
                                 FS_UNLINK_TRIMS);
-    const bool frees = fs_unlink_frees(fs, dataset_id, child_ino, &cv);
+    bool frees = fs_unlink_frees(fs, dataset_id, child_ino, &cv);
+    bool drops = false;
     if (cl == STM_OK && frees)
-        cl = fs_claim_free_drops(fs, dataset_id, child_ino, &cv, &e_claimed);
+        cl = fs_claim_free_drops(fs, dataset_id, child_ino, &cv, &e_claimed,
+                                 &drops);
     if (cl == STM_OK) cl = fs_txn_begin_claim(fs, &tx);
+    if (cl == STM_ENOSPC && drops) {
+        /* No room to drop all its records at once: the name goes alone, and
+         * leaves an orphan, which goes a few at a time (fs_free_orphan). */
+        frees = false;
+        *out_big = child_ino;
+        fs_claim_restart(fs);
+        cl = fs_claim_ns(fs, dataset_id, FS_DELETE_MIN_PUTS, FS_UNLINK_TRIMS);
+        if (cl == STM_OK) cl = fs_txn_begin_claim(fs, &tx);
+    }
     if (cl != STM_OK) {
         stm_inode_unpin(iidx, h_parent);
         stm_inode_unpin(iidx, h_child);
@@ -9007,10 +9207,12 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs, uint64_t dataset_id,
                                              uint8_t name_len, bool expect_dir)
 {
     stm_status s;
+    uint64_t big = 0;
     FS_SWEPT(fs, dataset_id, s,
              fs_unlink_inode_and_dirent_once(fs, dataset_id, parent_ino, gen,
-                                             name, name_len, expect_dir),
+                                             name, name_len, expect_dir, &big),
              true);
+    if (s == STM_OK && big != 0u) (void)fs_free_left(fs, dataset_id, big);
     return s;
 }
 
@@ -10938,8 +11140,9 @@ static stm_status fs_rename_once(stm_fs *fs, uint64_t dataset_id,
                                  uint64_t dst_parent_ino,
                                  const uint64_t *gen_dst_dir,
                                  const uint8_t *dst_name, uint8_t dst_name_len,
-                                 uint32_t flags)
+                                 uint32_t flags, uint64_t *out_big)
 {
+    *out_big = 0;
     if (!fs) return STM_EINVAL;
     FS_GUARD_DATASET_SERVES(fs, dataset_id);
     if (dataset_id == 0u || src_parent_ino == 0u || dst_parent_ino == 0u) {
@@ -11338,16 +11541,16 @@ static stm_status fs_rename_once(stm_fs *fs, uint64_t dataset_id,
      * rollback that restores dst claims its own. */
     struct stm_inode_value dcv = {0};
     size_t dst_e_claimed = 0;
-    bool dst_frees = false;
+    bool dst_frees = false, dst_drops = false;
+    uint64_t puts = 7u, dels = 0u;
     stm_status cl;
     if (flags & STM_FS_RENAME_EXCHANGE) {
-        cl = fs_claim_ns(fs, dataset_id, 7u, 0u);
+        cl = fs_claim_ns(fs, dataset_id, puts, dels);
     } else {
-        cl = fs_claim_ns(fs, dataset_id,
-                         7u + fs_dirent_alloc_puts(fs, dataset_id,
-                                                   dst_parent_ino, dst_name,
-                                                   dst_name_len),
-                         2u * FS_UNLINK_TRIMS + 1u);     /* + dst's retire */
+        puts += fs_dirent_alloc_puts(fs, dataset_id, dst_parent_ino, dst_name,
+                                     dst_name_len);
+        dels = 2u * FS_UNLINK_TRIMS + 1u;       /* + dst's retire */
+        cl = fs_claim_ns(fs, dataset_id, puts, dels);
         /* R128 P1-1: dst's value, read under its pin (pin_many above),
          * for the cleanup that follows its free; a dst that cannot be
          * read refuses before anything changes. */
@@ -11357,10 +11560,18 @@ static stm_status fs_rename_once(stm_fs *fs, uint64_t dataset_id,
                         fs_unlink_frees(fs, dataset_id, dst_ino, &dcv);
             if (dst_frees)
                 cl = fs_claim_free_drops(fs, dataset_id, dst_ino, &dcv,
-                                         &dst_e_claimed);
+                                         &dst_e_claimed, &dst_drops);
         }
     }
     if (cl == STM_OK) cl = fs_txn_begin_claim(fs, &tx);
+    if (cl == STM_ENOSPC && dst_drops) {
+        /* dst's records go a few at a time, as an unlink's. */
+        dst_frees = false;
+        *out_big = dst_ino;
+        fs_claim_restart(fs);
+        cl = fs_claim_ns(fs, dataset_id, puts, dels);
+        if (cl == STM_OK) cl = fs_txn_begin_claim(fs, &tx);
+    }
     if (cl != STM_OK) {
         FS_RENAME_UNPIN_ALL();
         fs_txn_unlock_global(fs, &tx);
@@ -18237,11 +18448,13 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
                             uint32_t flags)
 {
     stm_status s;
+    uint64_t big = 0;
     FS_SWEPT(fs, dataset_id, s,
              fs_rename_once(fs, dataset_id, src_parent_ino, gen_src_dir,
                             src_name, src_name_len, dst_parent_ino,
-                            gen_dst_dir, dst_name, dst_name_len, flags),
+                            gen_dst_dir, dst_name, dst_name_len, flags, &big),
              fs != NULL);
+    if (s == STM_OK && big != 0u) (void)fs_free_left(fs, dataset_id, big);
     return s;
 }
 

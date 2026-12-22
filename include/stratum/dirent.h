@@ -631,6 +631,27 @@ stm_status stm_dirent_drop_for_dir(stm_dirent_index *idx,
                                        uint64_t dataset_id, uint64_t dir_ino,
                                        size_t *out_dropped);
 
+/* A dirent record's key, as an engine entry holds it. */
+#define STM_DIRENT_RECORD_KEY_BYTES   17u
+
+/* stm_dirent_drop_for_dir, at most `max` records of them, the first in key
+ * order. */
+STM_MUST_USE
+stm_status stm_dirent_drop_some(stm_dirent_index *idx,
+                                uint64_t dataset_id, uint64_t dir_ino,
+                                size_t max, size_t *out_dropped);
+
+/* The key range [lo, hi] of the first `max` records stm_dirent_drop_for_dir
+ * would remove, in key order, and how many they are; *out_n 0 leaves the keys
+ * unset. A claim's reach is counted over it. Read only. */
+STM_MUST_USE
+stm_status stm_dirent_some_keys(stm_dirent_index *idx,
+                                uint64_t dataset_id, uint64_t dir_ino,
+                                size_t max,
+                                uint8_t lo[STM_DIRENT_RECORD_KEY_BYTES],
+                                uint8_t hi[STM_DIRENT_RECORD_KEY_BYTES],
+                                size_t *out_n);
+
 /* The number of records stm_dirent_drop_for_dir would remove now (live +
  * tombstone + whiteout); 0 for a dataset not present. Read only. */
 STM_MUST_USE

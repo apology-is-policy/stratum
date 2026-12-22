@@ -2162,6 +2162,17 @@ stm_status stm_sync_truncate(stm_sync *s, uint64_t dataset_id, uint64_t ino,
                                 uint64_t size, bool *out_changed);
 
 /*
+ * Drops the first extent records of (ds, ino) in key order, at most `max`
+ * (*out_n: how many went), and what they name, as stm_sync_truncate does:
+ * for a file nobody can read, which may go a few records at a time.
+ * STM_EWEDGED: sync wedged, before or by this call (some went and one did
+ * not).
+ */
+STM_MUST_USE
+stm_status stm_sync_drop_some(stm_sync *s, uint64_t dataset_id, uint64_t ino,
+                              size_t max, size_t *out_n);
+
+/*
  * P8-POSIX-7b: punch a hole [off, off+len) in (ds, ino). Drops every
  * fully-contained HOT extent + routes their paddrs through the
  * snapshot dead-list + alloc free, mirroring stm_sync_truncate's

@@ -11534,6 +11534,44 @@ stm_status stm_sync_truncate(stm_sync *s, uint64_t dataset_id, uint64_t ino,
     return drop_err;
 }
 
+stm_status stm_sync_drop_some(stm_sync *s, uint64_t dataset_id, uint64_t ino,
+                              size_t max, size_t *out_n)
+{
+    if (out_n) *out_n = 0;
+    if (!s || !out_n) return STM_EINVAL;
+    if (dataset_id == 0 || ino == 0) return STM_EINVAL;
+
+    pthread_mutex_lock(&s->lock);
+    if (s->wedged)    { pthread_mutex_unlock(&s->lock); return STM_EWEDGED; }
+    if (s->read_only) { pthread_mutex_unlock(&s->lock); return STM_EROFS;   }
+    stm_extent_record *recs = NULL;
+    size_t n = 0;
+    stm_status ds = stm_extent_drop_some(s->extent_idx, dataset_id, ino, max,
+                                         &recs, &n);
+    /* As the truncate: what the index no longer names is routed, all of it,
+     * and a failure once a record is gone wedges. */
+    for (size_t i = 0; i < n; i++) {
+        const stm_extent_record *e = &recs[i];
+        if (e->kind == STM_EXTENT_KIND_COLD) {
+            stm_status crs = s->cas_idx
+                ? sync_drop_cold_locked(s, dataset_id, e->content_hash,
+                                        sync_reference_taken(e))
+                : STM_OK;
+            if (crs != STM_OK) ds = STM_EWEDGED;
+            continue;
+        }
+        for (uint8_t r = 0; r < e->n_replicas; r++)
+            if (sync_drop_paddr_locked(s, dataset_id, e->paddrs[r], e->gen) !=
+                STM_OK)
+                ds = STM_EWEDGED;
+    }
+    free(recs);
+    if (ds == STM_EWEDGED) sync_wedge_locked(s);
+    pthread_mutex_unlock(&s->lock);
+    *out_n = n;
+    return ds;
+}
+
 /* P8-POSIX-7b stm_sync_punch_range scan helper — checks every
  * record at (ds, ino) overlapping the punch range. Sets
  * `saw_cold_in_range` if any overlapping extent is COLD; sets

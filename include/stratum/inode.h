@@ -534,6 +534,17 @@ STM_MUST_USE
 stm_status stm_inode_free_orphan(stm_inode_index *idx, uint64_t dataset_id,
                                  uint64_t ino, const uint64_t *creator);
 
+/*
+ * Before records keyed by an orphan go while its own stays (a free in
+ * steps): raises its generation, so that no open by the one it had finds it
+ * (STM_ESTALE), and ends its creator's hold. Refuses as
+ * stm_inode_free_orphan, under the same lock hold as the raise. The caller
+ * has the exclusive pin.
+ */
+STM_MUST_USE
+stm_status stm_inode_orphan_doom(stm_inode_index *idx, uint64_t dataset_id,
+                                 uint64_t ino, const uint64_t *creator);
+
 /* Whether an anonymous inode's creator holds this ino, and in *out_gen
  * which incarnation. */
 STM_MUST_USE

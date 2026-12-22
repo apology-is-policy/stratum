@@ -105,6 +105,8 @@ static inline void must_unlock(pthread_mutex_t *m) {
  * 8-byte le64 hash_probe = 17 bytes total. */
 #define DI_KEY_BODY_LEN         16u
 #define DI_KEY_LEN              (1u + DI_KEY_BODY_LEN)        /* 17 */
+_Static_assert(DI_KEY_LEN == STM_DIRENT_RECORD_KEY_BYTES,
+               "the dirent key a claim's reach is counted by");
 
 #define DI_VAL_FIXED            32u
 #define DI_VAL_MAX              (DI_VAL_FIXED + STM_DIRENT_NAME_MAX)
@@ -1819,6 +1821,13 @@ static stm_status di_collect_locked(stm_btree_engine *eng, uint64_t dir_ino,
 stm_status stm_dirent_drop_for_dir(stm_dirent_index *idx,
                                        uint64_t dataset_id, uint64_t dir_ino,
                                        size_t *out_dropped) {
+    return stm_dirent_drop_some(idx, dataset_id, dir_ino, SIZE_MAX,
+                                out_dropped);
+}
+
+stm_status stm_dirent_drop_some(stm_dirent_index *idx,
+                                uint64_t dataset_id, uint64_t dir_ino,
+                                size_t max, size_t *out_dropped) {
     if (!idx) return STM_EINVAL;
     if (dataset_id == 0u || dir_ino == 0u) return STM_EINVAL;
 
@@ -1853,6 +1862,7 @@ stm_status stm_dirent_drop_for_dir(stm_dirent_index *idx,
      * progress is durable from the engine's view, retried at the
      * next sync). The caller wedges the fs on any sync error
      * (R154 doctrine), preserving consistency. */
+    if (c.n > max) c.n = max;
     for (size_t i = 0; i < c.n; i++) {
         stm_status ds = di_engine_del(idx, dataset_id, dir_ino, c.probes[i]);
         if (ds != STM_OK) {
@@ -1868,6 +1878,39 @@ stm_status stm_dirent_drop_for_dir(stm_dirent_index *idx,
 
     must_unlock(idx_lock(idx));
     return STM_OK;
+}
+
+stm_status stm_dirent_some_keys(stm_dirent_index *idx,
+                                uint64_t dataset_id, uint64_t dir_ino,
+                                size_t max, uint8_t lo[STM_DIRENT_RECORD_KEY_BYTES],
+                                uint8_t hi[STM_DIRENT_RECORD_KEY_BYTES],
+                                size_t *out_n) {
+    if (!idx || !lo || !hi || !out_n) return STM_EINVAL;
+    *out_n = 0;
+    if (dataset_id == 0u || dir_ino == 0u) return STM_EINVAL;
+
+    must_lock(idx_lock(idx));
+    if (idx->ds_idx == NULL) {
+        must_unlock(idx_lock(idx));
+        return STM_EINVAL;
+    }
+    stm_btree_engine *eng = NULL;
+    stm_status es = di_get_engine_locked(idx, dataset_id, &eng);
+    if (es != STM_OK) {
+        must_unlock(idx_lock(idx));
+        return es == STM_ENOENT ? STM_OK : es;
+    }
+    di_drop_ctx c = { .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
+    stm_status ss = di_collect_locked(eng, dir_ino, &c);
+    const size_t n = c.n < max ? c.n : max;
+    if (ss == STM_OK && n != 0u) {
+        ss = di_encode_key(dir_ino, 0u, lo);
+        if (ss == STM_OK) ss = di_encode_key(dir_ino, c.probes[n - 1u], hi);
+        if (ss == STM_OK) *out_n = n;
+    }
+    free(c.probes);
+    must_unlock(idx_lock(idx));
+    return ss;
 }
 
 stm_status stm_dirent_records_for_dir(stm_dirent_index *idx,

@@ -1546,6 +1546,43 @@ stm_status stm_extent_truncate(stm_extent_index *idx,
     return rs;
 }
 
+stm_status stm_extent_drop_some(stm_extent_index *idx,
+                                uint64_t dataset_id, uint64_t ino, size_t max,
+                                stm_extent_record **out_recs, size_t *out_n) {
+    if (!out_recs || !out_n) return STM_EINVAL;
+    *out_recs = NULL;
+    *out_n    = 0;
+    if (!idx) return STM_EINVAL;
+    if (dataset_id == 0 || ino == 0) return STM_EINVAL;
+
+    must_lock(&idx->lock);
+    if (idx->ds_idx == NULL) {
+        must_unlock(&idx->lock);
+        return STM_EINVAL;
+    }
+    ex_collect_ctx c;                           /* in key order */
+    stm_status s = ex_collect_in_ino_locked(idx, dataset_id, ino, &c);
+    if (s != STM_OK) {
+        must_unlock(&idx->lock);
+        return s;
+    }
+    size_t gone = 0;
+    for (size_t i = 0; i < c.n && gone < max; i++) {
+        s = ex_engine_del(idx, dataset_id, ino, c.records[i].off);
+        if (s != STM_OK) break;
+        gone++;
+    }
+    must_unlock(&idx->lock);
+    if (gone == 0u) {
+        ex_collect_free(&c);
+        return s;
+    }
+    *out_recs = c.records;
+    *out_n    = gone;
+    free(c.offs);
+    return s == STM_OK ? STM_OK : STM_EWEDGED;
+}
+
 stm_status stm_extent_truncate_peek(const stm_extent_index *idx,
                                        uint64_t dataset_id, uint64_t ino,
                                        uint64_t new_size,
@@ -3256,6 +3293,7 @@ stm_status stm_extent_count(const stm_extent_index *idx,
 
 typedef struct {
     size_t     n, limit;
+    uint64_t   last;            /* the offset of the last one counted */
     stm_status err;
 } ex_count_upto_ctx;
 
@@ -3268,12 +3306,41 @@ static int ex_count_upto_cb(const void *k, size_t klen,
     uint64_t ino = 0, off = 0;
     stm_status ks = ex_decode_key(k, klen, &ino, &off);
     if (ks != STM_OK) { c->err = ks; return 1; }
+    c->last = off;
     return ++c->n >= c->limit;
 }
+
+static stm_status ex_count_upto(const stm_extent_index *idx,
+                                uint64_t dataset_id, uint64_t ino,
+                                size_t limit, size_t *out_count,
+                                uint64_t *out_last);
 
 stm_status stm_extent_count_for_ino_upto(const stm_extent_index *idx,
                                          uint64_t dataset_id, uint64_t ino,
                                          size_t limit, size_t *out_count) {
+    uint64_t last = 0;
+    return ex_count_upto(idx, dataset_id, ino, limit, out_count, &last);
+}
+
+stm_status stm_extent_some_keys(const stm_extent_index *idx,
+                                uint64_t dataset_id, uint64_t ino, size_t max,
+                                uint8_t lo[STM_EXTENT_RECORD_KEY_BYTES],
+                                uint8_t hi[STM_EXTENT_RECORD_KEY_BYTES],
+                                size_t *out_n) {
+    if (!lo || !hi || !out_n) return STM_EINVAL;
+    uint64_t last = 0;
+    stm_status s = ex_count_upto(idx, dataset_id, ino, max, out_n, &last);
+    if (s != STM_OK || *out_n == 0u) return s;
+    s = ex_encode_key(ino, 0u, lo);
+    if (s == STM_OK) s = ex_encode_key(ino, last, hi);
+    if (s != STM_OK) *out_n = 0;
+    return s;
+}
+
+static stm_status ex_count_upto(const stm_extent_index *idx,
+                                uint64_t dataset_id, uint64_t ino,
+                                size_t limit, size_t *out_count,
+                                uint64_t *out_last) {
     if (!idx || !out_count) return STM_EINVAL;
     *out_count = 0;
     if (dataset_id == 0 || ino == 0) return STM_EINVAL;
@@ -3299,7 +3366,8 @@ stm_status stm_extent_count_for_ino_upto(const stm_extent_index *idx,
         return STM_ENOMEM;
     }
     /* As ex_collect_in_ino_locked: a fresh pin and count per try. */
-    ex_count_upto_ctx c = { .n = 0, .limit = limit, .err = STM_OK };
+    ex_count_upto_ctx c = { .n = 0, .limit = limit, .last = 0,
+                            .err = STM_OK };
     stm_status ss;
     uint32_t round = 0;
     for (;;) {
@@ -3323,6 +3391,7 @@ stm_status stm_extent_count_for_ino_upto(const stm_extent_index *idx,
     if (ss != STM_OK) return ss;
     if (c.err != STM_OK) return c.err;
     *out_count = c.n;
+    *out_last  = c.last;
     return STM_OK;
 }
 
