@@ -605,10 +605,29 @@ static inline uint64_t fid_owner_id(stm_9p_server *s, uint32_t fid)
  * buffer. The connection-namespace path (`ns_path`, P9-9P-2) is also
  * heap-owned and freed here — kind-agnostic, since both NODE and
  * AUX_XATTR fids may carry one (AUX_XATTR inherits the source NODE
- * fid's ns_path on Txattrcreate repurpose). */
-static void fid_release_locked(stm_9p_server *s, p9_fid *f)
+ * fid's ns_path on Txattrcreate repurpose).
+ *
+ * Returns the open the fid held, for fid_open_drop: the last one of an
+ * unlinked file frees it, which can take long, so h_clunk drops it
+ * without the lock. An AUX_XATTR fid may hold one, from the open NODE it
+ * was made of. */
+typedef struct {
+    uint64_t dataset_id;
+    uint64_t ino;
+    bool     held;
+} fid_open;
+
+static void fid_open_drop(stm_9p_server *s, fid_open o)
 {
-    if (!f || f->kind == P9_FID_FREE) return;
+    if (o.held) stm_fs_open_unref(s->fs, o.dataset_id, o.ino);
+}
+
+STM_MUST_USE
+static fid_open fid_release_locked(stm_9p_server *s, p9_fid *f)
+{
+    fid_open o = { 0u, 0u, false };
+    if (!f || f->kind == P9_FID_FREE) return o;
+    o = (fid_open){ f->dataset_id, f->ino, f->is_open };
     /* CF-2b tripwire: releasing a pinned fid is a missed wait, never a
      * legal state — h_clunk waits busy == 0 on s->fid_cv; h_version and
      * server_destroy run only with the connection quiesced (the pool's
@@ -624,6 +643,14 @@ static void fid_release_locked(stm_9p_server *s, p9_fid *f)
     }
     memset(f, 0, sizeof *f);
     f->kind = P9_FID_FREE;
+    return o;
+}
+
+/* Releases a fid that was never opened, or one whose close may run under
+ * the lock: the connection is quiet. */
+static void fid_discard_locked(stm_9p_server *s, p9_fid *f)
+{
+    fid_open_drop(s, fid_release_locked(s, f));
 }
 
 /* ────────────────────────────────────────────────────────────────────── */
@@ -1216,6 +1243,18 @@ static stm_status verify_fresh_snapshot(stm_fs *fs,
     return STM_OK;
 }
 
+/* verify_fresh_snapshot for an open: counts it too, so that the file
+ * outlives its last name until stm_fs_open_unref (fid.tla Open). */
+static stm_status open_fresh_snapshot(stm_fs *fs, uint64_t ds, uint64_t ino,
+                                      uint64_t cached_gen,
+                                      struct stm_inode_value *out)
+{
+    stm_status rc = stm_fs_open_ref(fs, ds, ino, cached_gen, out);
+    if (rc == STM_OK && g_9p_test_hooks.fresh)
+        g_9p_test_hooks.fresh(ds, ino, g_9p_test_hooks.fresh_arg);
+    return rc;
+}
+
 static stm_status verify_fid_fresh(stm_9p_server *s, p9_fid *f,
                                        struct stm_inode_value *out)
 {
@@ -1278,7 +1317,7 @@ static stm_status h_version(stm_9p_server *s,
      * table so namespace.tla::Detach's clears-bindings discipline
      * applies symmetrically. R93 P3-4 fix. */
     for (size_t i = 0; i < STM_9P_MAX_FIDS; i++)
-        fid_release_locked(s, &s->fids[i]);
+        fid_discard_locked(s, &s->fids[i]);
     ns_bindings_clear(s);
 
     uint32_t need = STM_9P_HDR_SIZE + 4u + 2u + neg_len;
@@ -1377,7 +1416,7 @@ static stm_status h_attach(stm_9p_server *s,
                                               &bound_ino, &bound_gen,
                                               &bound_cvers, &bound_qt);
         if (rc != STM_OK) {
-            fid_release_locked(s, f);
+            fid_discard_locked(s, f);
             return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
         }
     } else if (aname_kind == ANAME_DATASET) {
@@ -1398,18 +1437,18 @@ static stm_status h_attach(stm_9p_server *s,
                                                       aname + 3, (size_t)(alen - 3u),
                                                       &child_ds);
         if (rc != STM_OK) {
-            fid_release_locked(s, f);
+            fid_discard_locked(s, f);
             return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
         }
         if (stm_fs_dataset_locked(s->fs, child_ds)) {
-            fid_release_locked(s, f);
+            fid_discard_locked(s, f);
             return reply_rlerror_status(resp, resp_cap, resp_len, tag,
                                         STM_ELOCKED);
         }
         struct stm_inode_value root_iv;
         rc = stm_fs_stat(s->fs, child_ds, 1u, &root_iv);
         if (rc != STM_OK) {
-            fid_release_locked(s, f);
+            fid_discard_locked(s, f);
             return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
         }
         bound_dataset = child_ds;
@@ -1422,7 +1461,7 @@ static stm_status h_attach(stm_9p_server *s,
         struct stm_inode_value root_iv;
         stm_status rc = stm_fs_stat(s->fs, s->root_dataset, 1u, &root_iv);
         if (rc != STM_OK) {
-            fid_release_locked(s, f);
+            fid_discard_locked(s, f);
             return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
         }
         bound_ino   = 1u;
@@ -1436,7 +1475,7 @@ static stm_status h_attach(stm_9p_server *s,
     if (qrc == STM_OK)
         qrc = qid_path(s, bound_dataset, bound_ino, &bound_qpath);
     if (qrc != STM_OK) {
-        fid_release_locked(s, f);
+        fid_discard_locked(s, f);
         return reply_rlerror_status(resp, resp_cap, resp_len, tag, qrc);
     }
 
@@ -1461,7 +1500,7 @@ static stm_status h_attach(stm_9p_server *s,
      * cumulative path. */
     stm_status rc = fid_set_ns_path(f, "/", 1u);
     if (rc != STM_OK) {
-        fid_release_locked(s, f);
+        fid_discard_locked(s, f);
         return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
     }
 
@@ -1474,7 +1513,7 @@ static stm_status h_attach(stm_9p_server *s,
         rc = apply_attach_spec(s, s->root_dataset,
                                   spec_body, spec_body_len);
         if (rc != STM_OK) {
-            fid_release_locked(s, f);
+            fid_discard_locked(s, f);
             return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
         }
     }
@@ -1547,7 +1586,12 @@ static stm_status h_clunk(stm_9p_server *s,
         }
     }
 
-    fid_release_locked(s, f);
+    fid_open closed = fid_release_locked(s, f);
+    if (closed.held) {
+        must_unlock(&s->lock);
+        fid_open_drop(s, closed);
+        must_lock(&s->lock);
+    }
 
     if (commit_rc != STM_OK)
         return reply_rlerror_status(resp, resp_cap, resp_len, tag, commit_rc);
@@ -1858,7 +1902,6 @@ static uint8_t *pack_getattr_body(uint8_t *wp, uint64_t valid,
  * caller has already dispatched the partial-walk / nwqid==0 arms. */
 static int walk_bind_locked(stm_9p_server *s, p9_fid *f,
                             uint32_t fid_num, uint32_t newfid,
-                            uint16_t nwname,
                             const struct walk_cursor *cur,
                             const struct conn_root *croot)
 {
@@ -1868,8 +1911,9 @@ static int walk_bind_locked(stm_9p_server *s, p9_fid *f,
      * Rebinding it to NODE here would orphan its xattr_buf/xattr_name
      * (the R93 P2-2 leak); serialize as walk-after-repurpose instead.
      * Unreachable from the full-lock fallback (its gates ran under
-     * the same lock hold). */
-    if (newfid == fid_num && f->kind != P9_FID_NODE)
+     * the same lock hold). Nor is a fid a concurrent Tlopen opened: the
+     * rebind would lose the open it holds. */
+    if (newfid == fid_num && (f->kind != P9_FID_NODE || f->is_open))
         return EINVAL;
 
     /* Pre-allocate the new ns_path BEFORE any structural mutation of
@@ -1895,17 +1939,6 @@ static int walk_bind_locked(stm_9p_server *s, p9_fid *f,
             free(new_ns);
             return EBADF;
         }
-    }
-
-    /* Identity change drops open/aux state on the rebound fid (fid.tla
-     * Walk action's audit_walk record is a fresh observation, not a
-     * carry-over). nwname == 0 with newfid == fid is the rewound-walk
-     * semantic — same identity, same state retained. */
-    if (nwname > 0 && (nf->ino != cur->ino || nf->dataset_id != cur->ds)) {
-        nf->is_open    = false;
-        nf->open_flags = 0;
-        nf->open_iounit = 0;
-        nf->werr_since = 0;
     }
 
     nf->dataset_id  = cur->ds;
@@ -1959,7 +1992,7 @@ static stm_status walk_finish_locked(stm_9p_server *s, p9_fid *f,
         return STM_OK;
     }
 
-    int ec = walk_bind_locked(s, f, fid_num, newfid, nwname, cur,
+    int ec = walk_bind_locked(s, f, fid_num, newfid, cur,
                               croot);
     if (ec)
         return reply_rlerror(resp, resp_cap, resp_len, tag, ec);
@@ -2137,7 +2170,7 @@ static stm_status walkgetattr_finish_locked(stm_9p_server *s, p9_fid *f,
      * NOFID query never binds. */
     bool partial = (nwname > 0 && nwqid < nwname);
     if (!partial && newfid != STM_9P_NOFID) {
-        int ec = walk_bind_locked(s, f, fid_num, newfid, nwname, cur,
+        int ec = walk_bind_locked(s, f, fid_num, newfid, cur,
                                   croot);
         if (ec)
             return reply_rlerror(resp, resp_cap, resp_len, tag, ec);
@@ -2385,7 +2418,8 @@ static stm_status h_lopen(stm_9p_server *s,
     uint32_t mode      = 0;
 
     struct stm_inode_value iv;
-    stm_status rc = verify_fresh_snapshot(s->fs, ds, ino, gen, &iv);
+    stm_status rc = open_fresh_snapshot(s->fs, ds, ino, gen, &iv);
+    bool counted = rc == STM_OK;        /* an open no fid holds yet */
     if (rc != STM_OK) {
         ecode = status_to_errno(rc);
         goto phase_c;
@@ -2456,13 +2490,20 @@ static stm_status h_lopen(stm_9p_server *s,
 
 phase_c:
     /* (c) under s->lock: stamp open state, identity-guarded — a
-     * concurrent (protocol-violating) same-fid op may have rebound or
-     * repurposed the fid during (b); stamping then would graft open
-     * state onto the NEW binding. Skipping realizes the "our op
-     * serialized first, the mutator superseded it" order. */
+     * concurrent (protocol-violating) same-fid op may have rebound,
+     * repurposed or opened the fid during (b); stamping then would graft
+     * open state onto the NEW binding, or a second open onto one fid.
+     * Skipping realizes the "our op serialized first, the mutator
+     * superseded it" order. The open then ends here, as a refused one's
+     * does. */
+    if (ecode != 0 && counted) {
+        stm_fs_open_unref(s->fs, ds, ino);
+        counted = false;
+    }
     must_lock(&s->lock);
-    if (ecode == 0 &&
-        f->kind == P9_FID_NODE && f->dataset_id == ds && f->ino == ino) {
+    if (ecode == 0 && f->kind == P9_FID_NODE && !f->is_open &&
+        f->dataset_id == ds && f->ino == ino && f->cached_gen == gen) {
+        counted = false;                /* the fid's */
         f->cached_cvers = reply_cvers;  /* fresh content-version (L1/Larder) */
         f->is_open     = true;
         f->open_flags  = flags;
@@ -2471,6 +2512,7 @@ phase_c:
         f->werr_since  = stm_fs_write_error_sample(s->fs, ds, ino,
                                                    f->cached_gen);
     }
+    if (counted) stm_fs_open_unref(s->fs, ds, ino);
     fid_unpin_locked(s, f);
     if (ecode)
         return reply_rlerror(resp, resp_cap, resp_len, tag, ecode);
@@ -3018,6 +3060,7 @@ static stm_status h_lcreate(stm_9p_server *s,
     uint8_t  new_qt     = 0;
     char    *new_ns     = NULL;
     size_t   new_ns_len = 0;
+    bool     counted    = false;        /* an open no fid holds yet */
 
     stm_status rc = verify_fresh_snapshot(s->fs, ds, parent_ino, gen, NULL);
     if (rc != STM_OK) {
@@ -3026,7 +3069,7 @@ static stm_status h_lcreate(stm_9p_server *s,
     }
 
     struct stm_inode_value iv;
-    rc = stm_fs_create_file_if_gen(s->fs, ds, parent_ino, gen,
+    rc = stm_fs_create_open_if_gen(s->fs, ds, parent_ino, gen,
                                    (const uint8_t *)name, (uint8_t)nlen,
                                    mode & 07777u,
                                    s->auth_uid, gid, &new_ino, &iv);
@@ -3034,6 +3077,7 @@ static stm_status h_lcreate(stm_9p_server *s,
         ecode = status_to_errno(rc);
         goto phase_c;
     }
+    counted   = true;
     new_gen   = stm_load_le64(iv.si_gen);
     new_cvers = qid_version(&iv);
     new_qt    = qid_type_from_mode(stm_load_le32(iv.si_mode));
@@ -3070,9 +3114,9 @@ phase_c:
      * no fid pointing at it, exactly the "create serialized first,
      * mutator second" order; the Rlcreate still reports the create. */
     must_lock(&s->lock);
-    if (ecode == 0 &&
-        f->kind == P9_FID_NODE && f->dataset_id == ds &&
-        f->ino == parent_ino) {
+    if (ecode == 0 && f->kind == P9_FID_NODE && !f->is_open &&
+        f->dataset_id == ds && f->ino == parent_ino) {
+        counted = false;                /* the fid's */
         f->ino          = new_ino;
         f->cached_gen   = new_gen;
         f->cached_cvers = new_cvers;
@@ -3089,6 +3133,7 @@ phase_c:
             new_ns = NULL;              /* ownership transferred */
         }
     }
+    if (counted) stm_fs_open_unref(s->fs, ds, new_ino);
     fid_unpin_locked(s, f);
     free(new_ns);                       /* NULL unless repurpose skipped */
     if (ecode)
@@ -4184,13 +4229,13 @@ static stm_status h_xattrwalk(stm_9p_server *s,
                                                 f->ino, f->cached_gen,
                                                 NULL, 0, &total);
         if (rc != STM_OK && rc != STM_ERANGE) {
-            fid_release_locked(s, nf);
+            fid_discard_locked(s, nf);
             return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
         }
         if (total > 0) {
             nf->xattr_buf = malloc(total);
             if (!nf->xattr_buf) {
-                fid_release_locked(s, nf);
+                fid_discard_locked(s, nf);
                 return reply_rlerror(resp, resp_cap, resp_len, tag,
                                       STM_9P_ECODE_ENOMEM);
             }
@@ -4200,7 +4245,7 @@ static stm_status h_xattrwalk(stm_9p_server *s,
                                          f->cached_gen,
                                          nf->xattr_buf, total, &got);
             if (rc != STM_OK) {
-                fid_release_locked(s, nf);
+                fid_discard_locked(s, nf);
                 return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
             }
             nf->xattr_buf_cap = total;
@@ -4209,7 +4254,7 @@ static stm_status h_xattrwalk(stm_9p_server *s,
         size = (uint64_t)nf->xattr_buf_len;
     } else {
         if (nlen > 255u) {
-            fid_release_locked(s, nf);
+            fid_discard_locked(s, nf);
             return reply_rlerror(resp, resp_cap, resp_len, tag,
                                   STM_9P_ECODE_ENAMETOOLONG);
         }
@@ -4221,13 +4266,13 @@ static stm_status h_xattrwalk(stm_9p_server *s,
                                                (uint8_t)nlen,
                                                NULL, 0, &want);
         if (rc != STM_OK && rc != STM_ERANGE) {
-            fid_release_locked(s, nf);
+            fid_discard_locked(s, nf);
             return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
         }
         if (want > 0) {
             nf->xattr_buf = malloc(want);
             if (!nf->xattr_buf) {
-                fid_release_locked(s, nf);
+                fid_discard_locked(s, nf);
                 return reply_rlerror(resp, resp_cap, resp_len, tag,
                                       STM_9P_ECODE_ENOMEM);
             }
@@ -4238,7 +4283,7 @@ static stm_status h_xattrwalk(stm_9p_server *s,
                                         (const uint8_t *)name, (uint8_t)nlen,
                                         nf->xattr_buf, want, &got);
             if (rc != STM_OK) {
-                fid_release_locked(s, nf);
+                fid_discard_locked(s, nf);
                 return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
             }
             nf->xattr_buf_cap = want;
@@ -4828,7 +4873,7 @@ void stm_9p_server_destroy(stm_9p_server *s)
     /* fid.tla::Detach — clear every fid + release any held locks.
      * namespace.tla::Detach — clear bindings (DetachClears invariant). */
     for (size_t i = 0; i < STM_9P_MAX_FIDS; i++)
-        fid_release_locked(s, &s->fids[i]);
+        fid_discard_locked(s, &s->fids[i]);
     ns_bindings_clear(s);
     free(s->qslots);
     pthread_mutex_destroy(&s->qslot_lock);

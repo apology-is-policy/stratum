@@ -43,6 +43,7 @@
 
 #include <stratum/types.h>
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -88,10 +89,11 @@ typedef struct stm_ebr_thread stm_ebr_thread;
  *   bits 13..29  reserved-zero — not yet allocated to any feature; must
  *                be zero on writes; future feature blocks claim these
  *   bit  30      STM_INO_FLAG_ORPHAN — internal allocator state for
- *                P8-POSIX-7a-anon O_TMPFILE inodes (ALLOCATED + nlink=0
- *                + never-linked). Cleared on stm_inode_materialize.
- *                Caller MUST NOT set via stm_inode_set; the dedicated
- *                stm_inode_alloc_anon / _materialize paths manage it.
+ *                an inode without a name (ALLOCATED + nlink=0): one
+ *                P8-POSIX-7a-anon O_TMPFILE made, or one whose last name
+ *                went while it was open. Cleared on stm_inode_materialize.
+ *                Caller MUST NOT set via stm_inode_set; alloc_anon,
+ *                unlink and materialize manage it.
  *   bit  31      STM_INO_FLAG_FREED — internal allocator state encoding
  *                (FREED ⇔ ALLOCATED). Caller MUST NOT set via stm_inode_set;
  *                the write paths protect against this.
@@ -146,21 +148,18 @@ typedef struct stm_ebr_thread stm_ebr_thread;
                                          STM_INO_FLAG_SEAL_FUTURE_WRITE)
 
 /*
- * P8-POSIX-7a-anon: orphan-inode marker. Set on an ALLOCATED
- * record produced by `stm_inode_alloc_anon` (Linux O_TMPFILE
- * shape — no dirent points here yet, nlink is 0). Cleared by
- * `stm_inode_materialize` when the orphan is linked into a parent
- * directory for the first time.
+ * Orphan-inode marker: an ALLOCATED record with no name, nlink 0. Set
+ * by `stm_inode_alloc_anon` (Linux O_TMPFILE) and by the unlink of the
+ * last name of an inode that is open (T0.28, stm_inode_unlink_open).
+ * Cleared by `stm_inode_materialize` when a name is linked to it.
  *
  * The orphan state is the ONLY way an ALLOCATED inode can have
- * nlink = 0 (post-AllocAnon, pre-Materialize). Linked inodes
- * always have nlink ≥ 1; cascade-free transitions ALLOCATED →
- * FREED at nlink=0 atomically. Models inode.tla's `~ever_linked`
- * shadow var.
+ * nlink = 0. An orphan nobody holds open (stm_inode_open_ref; an
+ * anonymous one's creator holds it) is garbage: a crash or a failed
+ * free left it, and the next frees and creates in its dataset sweep it
+ * (stm_inode_left_next). Models inode.tla's `~ever_linked` shadow var.
  *
- * Caller-visible `si_flags` value MUST NOT include this bit
- * directly via stm_inode_set; the dedicated _alloc_anon /
- * _materialize paths manage it.
+ * stm_inode_set cannot change this bit.
  */
 #define STM_INO_FLAG_ORPHAN     0x40000000u
 
@@ -445,9 +444,111 @@ STM_MUST_USE
 stm_status stm_inode_unlink(stm_inode_index *idx, uint64_t dataset_id,
                                 uint64_t ino, bool *out_freed);
 
+/* What an unlink made of the inode. */
+typedef enum {
+    STM_INODE_FATE_LINKED   = 0,    /* it has other names */
+    STM_INODE_FATE_FREED    = 1,
+    STM_INODE_FATE_ORPHANED = 2,    /* open: its last close frees it */
+} stm_inode_fate;
+
+/*
+ * stm_inode_unlink that says what became of the inode. The last name of
+ * an inode somebody holds open (below) leaves an orphan; so does `keep`,
+ * for a caller that has not claimed what a free drops -- the count it
+ * decided on may have fallen since, and an orphan nobody holds by now
+ * goes on the dataset's list for the next sweep (fid.tla UnlinkCommit).
+ * The refusals are stm_inode_unlink's, and STM_ENOMEM with nothing
+ * changed.
+ */
+STM_MUST_USE
+stm_status stm_inode_unlink_open(stm_inode_index *idx, uint64_t dataset_id,
+                                 uint64_t ino, bool keep,
+                                 stm_inode_fate *out_fate);
+
+/* Frees the inode whoever holds it: for a create that takes back its own
+ * unnamed child. An orphan goes through stm_inode_free_orphan. */
 STM_MUST_USE
 stm_status stm_inode_free(stm_inode_index *idx, uint64_t dataset_id,
                              uint64_t ino);
+
+/* ========================================================================= */
+/* Open inodes (T0.28, vote 69 of 2026-11-05; specs/fid.tla's open model).   */
+/*                                                                            */
+/* An inode is HELD while a client has it open, on any connection: the index */
+/* counts the opens, in RAM, beside the inode's lock slot. An anonymous      */
+/* inode is also held by its creator, from stm_inode_alloc_anon until        */
+/* stm_inode_materialize or the free. A held inode is never freed: its last  */
+/* name's unlink leaves an orphan, and the last close frees that. The count  */
+/* and the record change under one lock, the index's, so neither an open nor */
+/* a close takes the per-inode lock or waits for a writer.                   */
+/* ========================================================================= */
+
+/*
+ * Counts an open of the inode, if it is the incarnation `gen`, and
+ * returns its record in *out_value (may be NULL). Wait-free of fs->global:
+ * the record is read under `ebr`, the calling thread's handle, not
+ * entered; STM_EBUSY or STM_ECORRUPT from that read asks for
+ * stm_inode_open_ref_locked, whose caller holds fs->global.
+ * Refusals: no such inode, or FREED (STM_ENOENT); another incarnation
+ * (STM_ESTALE); STM_ENOMEM; STM_EOVERFLOW at 2^32 - 1 opens.
+ */
+STM_MUST_USE
+stm_status stm_inode_open_ref(stm_inode_index *idx, stm_ebr_thread *ebr,
+                              uint64_t dataset_id, uint64_t ino, uint64_t gen,
+                              struct stm_inode_value *out_value);
+STM_MUST_USE
+stm_status stm_inode_open_ref_locked(stm_inode_index *idx,
+                                     uint64_t dataset_id, uint64_t ino,
+                                     uint64_t gen,
+                                     struct stm_inode_value *out_value);
+
+/*
+ * Drops one open. Returns true when it was the last hold on an inode that
+ * is an orphan, or whose record could not be read: the caller frees it
+ * (stm_inode_free_orphan), which looks again. An inode a rollback or its
+ * dataset's destruction took away has nothing to free.
+ */
+STM_MUST_USE
+bool stm_inode_open_unref(stm_inode_index *idx, stm_ebr_thread *ebr,
+                          uint64_t dataset_id, uint64_t ino);
+
+/* Whether anybody holds the inode. Under its exclusive pin the answer can
+ * still change; a write that rests on it asks again under the index's
+ * lock (stm_inode_unlink_open, stm_inode_free_orphan). */
+STM_MUST_USE
+bool stm_inode_is_held(stm_inode_index *idx, uint64_t dataset_id,
+                       uint64_t ino);
+
+/*
+ * Frees the orphan: ALLOCATED + ORPHAN -> FREED. `creator`: the caller is
+ * the anonymous inode's creator, whose own hold does not count and ends.
+ * Refusals: no record, or FREED (STM_ENOENT); not an orphan (STM_EINVAL);
+ * held (STM_EBUSY: the last close frees it); engine errors verbatim. The
+ * caller has the exclusive pin.
+ */
+STM_MUST_USE
+stm_status stm_inode_free_orphan(stm_inode_index *idx, uint64_t dataset_id,
+                                 uint64_t ino, bool creator);
+
+/* The end of the creator's hold on an anonymous inode somebody else has
+ * open. */
+void stm_inode_anon_release(stm_inode_index *idx, uint64_t dataset_id,
+                            uint64_t ino);
+
+/*
+ * The orphans left for somebody to free: those the dataset's first
+ * allocation or free after a mount (or a rollback) found, and those
+ * whose free failed. stm_inode_left_next takes one off the list; *out_ino
+ * 0: none known. It never starts the first scan: `seed` does.
+ * stm_inode_left_any says, lock-free, whether any dataset may have one.
+ */
+STM_MUST_USE
+bool stm_inode_left_any(const stm_inode_index *idx);
+STM_MUST_USE
+stm_status stm_inode_left_next(stm_inode_index *idx, uint64_t dataset_id,
+                               bool seed, uint64_t *out_ino);
+void stm_inode_left_add(stm_inode_index *idx, uint64_t dataset_id,
+                        uint64_t ino);
 
 /*
  * Retire the FREED record of (dataset_id, ino): delete it, so the ino is
@@ -623,6 +724,10 @@ stm_status stm_inode_set(stm_inode_index *idx, uint64_t dataset_id,
 STM_MUST_USE
 stm_status stm_inode_pin(stm_inode_index *idx, uint64_t dataset_id,
                             uint64_t ino, stm_inode_handle **out_handle);
+
+/* Counts an open of the inode `handle` pins (stm_inode_open_ref): a
+ * create's, before its child can be unlinked. */
+void stm_inode_open_pinned(stm_inode_index *idx, stm_inode_handle *handle);
 
 /*
  * stm_inode_pin that never waits for the per-inode lock: when another

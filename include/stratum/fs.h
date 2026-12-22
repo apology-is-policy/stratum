@@ -567,12 +567,11 @@ stm_status stm_fs_mkdir(stm_fs *fs, uint64_t dataset_id,
 
 /*
  * Unlink `name` from directory `parent_ino`. Removes the dirent and
- * (P8-POSIX-2b MVP) frees the child inode unconditionally.
- *
- * P8-POSIX-3 will replace the unconditional free with proper nlink
- * decrement + cascade-free-on-nlink-zero semantics. Until then, the
- * MVP is correct for single-link files; hard links will surface as
- * a behavioral change at P8-POSIX-3.
+ * drops one link; the last link frees the inode, unless somebody has it
+ * open (stm_fs_open_ref): then it stays, with no name and nlink 0, until
+ * its last close. A name a rename replaces goes the same way, and so does
+ * a directory's (stm_fs_rmdir), which then takes no new entry
+ * (STM_ENOENT).
  *
  * Unlink refuses on a directory child (STM_EISDIR). Use stm_fs_rmdir
  * for directories.
@@ -994,11 +993,11 @@ stm_status stm_fs_get_seals(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
  * (S_IFMT) MUST be 0 or S_IFREG. The wrapper sets `(mode & 07777) |
  * S_IFREG` in the new inode.
  *
- * The orphan inode persists across remount + survives sync_commit
- * unchanged. To clean up an orphan, callers MUST call either
- * `stm_fs_linkat_anon` (to materialize it) or `stm_fs_unlink_anon`
- * (to free it). An orphan inode is otherwise NOT garbage-collected;
- * future "orphan reaper" cleanup is forward-noted.
+ * The caller holds it open until it calls `stm_fs_linkat_anon` (to give
+ * it a name) or `stm_fs_unlink_anon` (to free it). The inode is written
+ * by commits as any other; after a remount nobody holds it, and creates
+ * and deletes in its dataset free it, a few each, as they do every orphan
+ * a crash left.
  *
  * Refusals:
  *   - NULL fs OR NULL out_child_ino (STM_EINVAL).
@@ -1032,7 +1031,8 @@ stm_status stm_fs_create_anon(stm_fs *fs, uint64_t dataset_id,
  *   - dataset_id == 0 OR ino == 0 OR parent_ino == 0 (STM_EINVAL).
  *   - inode not found OR FREED (STM_ENOENT).
  *   - inode is NOT in the orphan state (STM_EINVAL — caller must
- *     have created it via stm_fs_create_anon).
+ *     have created it via stm_fs_create_anon, or hold it open since its
+ *     last name went).
  *   - parent not a directory (STM_ENOTDIR).
  *   - name validation failure (STM_EINVAL).
  *   - name already exists in parent (STM_EEXIST).
@@ -1047,7 +1047,8 @@ stm_status stm_fs_linkat_anon(stm_fs *fs, uint64_t dataset_id,
 
 /*
  * stm_fs_unlink_anon — explicitly free an orphan inode (close-with-
- * no-link path). Transitions ALLOCATED + ORPHAN → FREED.
+ * no-link path). Transitions ALLOCATED + ORPHAN → FREED. One somebody has
+ * open (stm_fs_open_ref) is freed by its last close instead.
  *
  * Refusals:
  *   - NULL fs (STM_EINVAL).
@@ -1060,6 +1061,34 @@ stm_status stm_fs_linkat_anon(stm_fs *fs, uint64_t dataset_id,
 STM_MUST_USE
 stm_status stm_fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
                                   uint64_t ino);
+
+/* ========================================================================= */
+/* Open files (T0.28; specs/fid.tla's open model).                            */
+/* ========================================================================= */
+
+/*
+ * An open file outlives its last name: while it is open anywhere, an
+ * unlink or a rename over it leaves its inode, readable and writable, with
+ * nlink 0. A server calls stm_fs_open_ref for each open it grants and
+ * stm_fs_open_unref once for each when it ends; the last one of a
+ * nameless inode frees it and its space. The opens are counted for the
+ * whole mount, whatever connection they came by. A crash loses them: the
+ * inodes it leaves nameless are freed by later creates and deletes in
+ * their dataset, or by one that finds the pool full.
+ *
+ * stm_fs_open_ref counts the open if inode `ino` is the incarnation `gen`
+ * and returns its record. A snapshot's file (a .snaps inode) is only
+ * checked: nothing can unlink it.
+ * Refusals (nothing counted): those of stm_fs_stat; STM_ESTALE for
+ * another incarnation; STM_ENOMEM; STM_EOVERFLOW.
+ *
+ * stm_fs_open_unref cannot fail: an inode it cannot free now stays for a
+ * later create or delete to free.
+ */
+STM_MUST_USE
+stm_status stm_fs_open_ref(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
+                           uint64_t gen, struct stm_inode_value *out_value);
+void stm_fs_open_unref(stm_fs *fs, uint64_t dataset_id, uint64_t ino);
 
 /* ========================================================================= */
 /* P8-POSIX-7c: file handles (Linux name_to_handle_at + open_by_handle_at).   */
@@ -3077,6 +3106,15 @@ stm_status stm_fs_listxattr_if_gen(stm_fs *fs, uint64_t dataset_id,
  */
 STM_MUST_USE
 stm_status stm_fs_create_file_if_gen(stm_fs *fs, uint64_t dataset_id,
+                                     uint64_t parent_ino, uint64_t gen,
+                                     const uint8_t *name, uint8_t name_len,
+                                     uint32_t mode, uint32_t uid, uint32_t gid,
+                                     uint64_t *out_child_ino,
+                                     struct stm_inode_value *out_child_iv);
+/* stm_fs_create_file_if_gen whose file starts open once (stm_fs_open_ref):
+ * counted before anybody can unlink it. */
+STM_MUST_USE
+stm_status stm_fs_create_open_if_gen(stm_fs *fs, uint64_t dataset_id,
                                      uint64_t parent_ino, uint64_t gen,
                                      const uint8_t *name, uint8_t name_len,
                                      uint32_t mode, uint32_t uid, uint32_t gid,

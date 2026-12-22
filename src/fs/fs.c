@@ -619,6 +619,10 @@ struct stm_fs {
  * a 64-bit name hash a trim needs a collision; more than the cap stay,
  * dead and harmless. */
 #define FS_UNLINK_TRIMS      2u
+/* The left orphans an op in their dataset frees after its own work
+ * (fs_sweep_after), and at most how many one the pool had no room for. */
+#define FS_SWEEP_EACH        2u
+#define FS_SWEEP_FULL        64u
 /* A name's install: its record and a tombstone on every slot of its
  * probe chain the walk passed (stm_dirent_alloc). */
 #define FS_DIRENT_ALLOC_PUTS STM_DIRENT_PROBE_MAX
@@ -1466,6 +1470,10 @@ bool stm_fs_global_on_rp_for_test(stm_fs *fs)
     (fs_txn_note_mutation(), stm_inode_link(__VA_ARGS__))
 #define stm_inode_unlink(...) \
     (fs_txn_note_mutation(), stm_inode_unlink(__VA_ARGS__))
+#define stm_inode_unlink_open(...) \
+    (fs_txn_note_mutation(), stm_inode_unlink_open(__VA_ARGS__))
+#define stm_inode_free_orphan(...) \
+    (fs_txn_note_mutation(), stm_inode_free_orphan(__VA_ARGS__))
 #define stm_inode_materialize(...) \
     (fs_txn_note_mutation(), stm_inode_materialize(__VA_ARGS__))
 #define stm_sync_punch_range(...) \
@@ -1859,6 +1867,14 @@ static stm_status fs_snaps_parent_lookup_by_name(stm_fs *fs,
     return fs_synth_encode(c.out_snap_id, 1u, out_synth_ino);
 }
 
+/* Whether a name's record, written for incarnation `child_gen`, names this
+ * inode: its own incarnation, and one that has names (fs_name_live_locked). */
+static bool fs_named_by(const struct stm_inode_value *iv, uint64_t child_gen)
+{
+    return stm_load_le64(iv->si_gen) == child_gen &&
+           !(stm_load_le32(iv->si_flags) & STM_INO_FLAG_ORPHAN);
+}
+
 /* Lookup `name` inside a SNAP_VIEW directory (synth_parent_ino with
  * snap_id>0 + frozen_ino>0). Routes the dirent walk to the frozen
  * tree via stm_dirent_lookup_at_root. The result is encoded back as
@@ -1898,7 +1914,7 @@ static stm_status fs_snap_view_lookup(stm_fs *fs,
     struct stm_inode_value fiv;
     ls = fs_snap_view_stat(fs, dataset_id, synth, &fiv);
     if (ls != STM_OK) return ls;
-    if (stm_load_le64(fiv.si_gen) != child_gen) return STM_ENOENT;
+    if (!fs_named_by(&fiv, child_gen)) return STM_ENOENT;
     *out_synth_child_ino = synth;
     return STM_OK;
 }
@@ -2366,6 +2382,8 @@ static void fs_retire_freed_ino_locked(stm_fs *fs, uint64_t ds, uint64_t ino);
 static stm_status fs_claim_free_drops(stm_fs *fs, uint64_t ds, uint64_t ino,
                                       const struct stm_inode_value *cv,
                                       size_t *out_e);
+static bool fs_free_left(stm_fs *fs, uint64_t ds, uint64_t ino);
+static bool fs_sweep_after(stm_fs *fs, uint64_t ds, stm_status s);
 static bool fs_post_inode_free_reclaim_locked(stm_fs *fs);
 /* CF-4 C: reclaim-on-ENOSPC backstop -- sweep deferred PENDING then signal
  * a retry (wedges in place on a crash-equivalent commit failure). Used by
@@ -6028,10 +6046,10 @@ static stm_status fs_refuse_unlock(stm_fs *fs, uint64_t dataset_id,
     return s;
 }
 
-static stm_status fs_write(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
-                           const uint64_t *gen, bool append,
-                           uint64_t off, const void *buf, size_t len,
-                           size_t *out_written)
+static stm_status fs_write_once(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
+                                const uint64_t *gen, bool append,
+                                uint64_t off, const void *buf, size_t len,
+                                size_t *out_written)
 {
     *out_written = 0;
     if (!fs) return STM_EINVAL;
@@ -6427,6 +6445,16 @@ static stm_status fs_validate_dirent_name(const uint8_t *name, uint8_t name_len)
     return STM_OK;
 }
 
+/* The checks on a directory a name op acts in: a directory, and not one
+ * removed while it was open, which is empty and takes no new entry. */
+static stm_status fs_parent_dir_check(const struct stm_inode_value *pv)
+{
+    if ((stm_load_le32(pv->si_mode) & (uint32_t)S_IFMT) != (uint32_t)S_IFDIR)
+        return STM_ENOTDIR;
+    return (stm_load_le32(pv->si_flags) & STM_INO_FLAG_ORPHAN) ? STM_ENOENT
+                                                               : STM_OK;
+}
+
 /* Look up `parent_ino` and verify it's a directory (S_IFDIR). On
  * STM_OK, the parent's inode value is in *out_pv. Caller already
  * holds fs->lock. */
@@ -6436,9 +6464,7 @@ static stm_status fs_load_parent_dir(stm_inode_index *iidx,
 {
     stm_status ps = stm_inode_lookup(iidx, dataset_id, parent_ino, out_pv);
     if (ps != STM_OK) return ps;             /* STM_ENOENT if missing */
-    uint32_t pmode = stm_load_le32(out_pv->si_mode);
-    if ((pmode & (uint32_t)S_IFMT) != (uint32_t)S_IFDIR) return STM_ENOTDIR;
-    return STM_OK;
+    return fs_parent_dir_check(out_pv);
 }
 
 /* 9.8-LF-3b: EBR-pinned variant of fs_load_parent_dir for ports that
@@ -6453,14 +6479,12 @@ static stm_status fs_load_parent_dir_concurrent(stm_inode_index *iidx,
     stm_status ps = stm_inode_lookup_concurrent(iidx, ebr, dataset_id,
                                                   parent_ino, out_pv);
     if (ps != STM_OK) return ps;
-    uint32_t pmode = stm_load_le32(out_pv->si_mode);
-    if ((pmode & (uint32_t)S_IFMT) != (uint32_t)S_IFDIR) return STM_ENOTDIR;
-    return STM_OK;
+    return fs_parent_dir_check(out_pv);
 }
 
-/* A name is live while the inode its record names exists and is the
+/* A name is live while the inode its record names exists, is the
  * incarnation the record was written for (si_gen == the record's
- * child_gen). Otherwise it is dead -- what a torn state or a bug leaves
+ * child_gen) and counts names at all (fs_named_by). Otherwise it is dead -- what a torn state or a bug leaves
  * behind: a lookup answers it as absent, a remove drops only its record,
  * a rename onto it replaces only its record, and the inode's current
  * tenant, if any, is never touched. It is still an entry, as a dangling
@@ -6481,7 +6505,7 @@ static stm_status fs_name_live_locked(stm_inode_index *iidx,
     stm_status s = stm_inode_lookup(iidx, dataset_id, ino, &iv);
     if (s == STM_ENOENT) return STM_OK;
     if (s != STM_OK) return s;
-    *out_live = (stm_load_le64(iv.si_gen) == child_gen);
+    *out_live = fs_named_by(&iv, child_gen);
     if (*out_live && out_iv) *out_iv = iv;
     return STM_OK;
 }
@@ -6615,7 +6639,7 @@ static stm_status fs_lookup(stm_fs *fs, uint64_t dataset_id,
         struct stm_inode_value cv;
         ds = stm_inode_lookup_concurrent(iidx, ebr, dataset_id, child_ino,
                                          &cv);
-        if (ds == STM_OK && stm_load_le64(cv.si_gen) != child_gen)
+        if (ds == STM_OK && !fs_named_by(&cv, child_gen))
             ds = STM_ENOENT;
     }
     stm_ebr_exit(ebr);
@@ -7316,7 +7340,7 @@ static void fs_rollback_inode_free_tx(stm_fs *fs, fs_txn *tx,
  * or S_IFDIR; `child_dt_type` is STM_DT_REG or STM_DT_DIR. Caller
  * has already validated the name + verified mode's S_IFMT bits are
  * either zero or match `child_mode_type`. */
-static stm_status fs_create_inode_and_link(stm_fs *fs,
+static stm_status fs_create_inode_and_link_once(stm_fs *fs,
                                                 uint64_t dataset_id,
                                                 uint64_t parent_ino,
                                                 const uint64_t *gen,
@@ -7326,6 +7350,7 @@ static stm_status fs_create_inode_and_link(stm_fs *fs,
                                                 uint32_t uid, uint32_t gid,
                                                 uint32_t child_mode_type,
                                                 uint8_t  child_dt_type,
+                                                bool hold_open,
                                                 uint64_t *out_child_ino,
                                                 struct stm_inode_value *out_child_iv)
 {
@@ -7481,17 +7506,43 @@ static stm_status fs_create_inode_and_link(stm_fs *fs,
     stm_status out_s = out_child_iv
         ? stm_inode_lookup(iidx, dataset_id, child_ino, out_child_iv)
         : STM_OK;
-    if (out_s == STM_OK) *out_child_ino = child_ino;
+    if (out_s == STM_OK) {
+        *out_child_ino = child_ino;
+        /* The name is there to be unlinked, and that takes the pin. */
+        if (hold_open) stm_inode_open_pinned(iidx, h_child);
+    }
     stm_inode_unpin(iidx, h_child);
     stm_inode_unpin(iidx, h_parent);
     fs_txn_unlock_global(fs, &tx);
     return out_s;
 }
 
+static stm_status fs_create_inode_and_link(stm_fs *fs, uint64_t dataset_id,
+                                           uint64_t parent_ino,
+                                           const uint64_t *gen,
+                                           const uint8_t *name,
+                                           uint8_t name_len, uint32_t mode,
+                                           uint32_t uid, uint32_t gid,
+                                           uint32_t child_mode_type,
+                                           uint8_t child_dt_type,
+                                           bool hold_open,
+                                           uint64_t *out_child_ino,
+                                           struct stm_inode_value *out_child_iv)
+{
+    for (bool again = false;; again = true) {
+        stm_status s = fs_create_inode_and_link_once(
+            fs, dataset_id, parent_ino, gen, name, name_len, mode, uid, gid,
+            child_mode_type, child_dt_type, hold_open, out_child_ino,
+            out_child_iv);
+        if (!fs_sweep_after(fs, dataset_id, s) || again) return s;
+    }
+}
+
 static stm_status fs_create_file(stm_fs *fs, uint64_t dataset_id,
                                  uint64_t parent_ino, const uint64_t *gen,
                                  const uint8_t *name, uint8_t name_len,
                                  uint32_t mode, uint32_t uid, uint32_t gid,
+                                 bool hold_open,
                                  uint64_t *out_child_ino,
                                  struct stm_inode_value *out_child_iv)
 {
@@ -7509,7 +7560,7 @@ static stm_status fs_create_file(stm_fs *fs, uint64_t dataset_id,
     return fs_create_inode_and_link(fs, dataset_id, parent_ino, gen,
                                        name, name_len, mode, uid, gid,
                                        (uint32_t)S_IFREG, STM_DT_REG,
-                                       out_child_ino, out_child_iv);
+                                       hold_open, out_child_ino, out_child_iv);
 }
 
 /* P8-POSIX-7a-anon: stm_fs_create_anon — Linux O_TMPFILE shape.
@@ -7836,15 +7887,14 @@ stm_status stm_fs_linkat_anon(stm_fs *fs, uint64_t dataset_id,
     return STM_OK;
 }
 
-/* P8-POSIX-7a-anon: stm_fs_unlink_anon — explicitly free an orphan.
- * Composes inode.tla::FreeAnon. */
-stm_status stm_fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
-                                  uint64_t ino)
+/* Free an orphan and what is keyed to it (inode.tla::FreeAnon): its last
+ * close, the sweep, or with `creator` the end of an anonymous inode.
+ * STM_EBUSY: somebody holds it open, and that close frees it. A free that
+ * fails leaves the orphan whole. */
+static stm_status fs_free_orphan(stm_fs *fs, uint64_t dataset_id,
+                                 uint64_t ino, bool creator)
 {
-    if (!fs) return STM_EINVAL;
     FS_REFUSE_DAMAGED(fs, dataset_id);
-    if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
-    if (fs_ino_is_synth(ino)) return STM_EROFS;        /* 9.7-impl-5 */
 
     /* PARALLEL-3 impl-2: single-inode op (just the orphan). SH + pin. */
     fs_txn tx = { false };
@@ -7865,8 +7915,8 @@ stm_status stm_fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
         return pp;
     }
 
-    /* Validate the target is an orphan before freeing — caller must
-     * use stm_fs_unlink for linked inodes. */
+    /* Validate the target is an orphan before freeing — a linked inode
+     * goes with its last name. */
     struct stm_inode_value iv = {0};
     stm_status ls = stm_inode_lookup(iidx, dataset_id, ino, &iv);
     if (ls != STM_OK) {
@@ -7875,19 +7925,15 @@ stm_status stm_fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
         return ls;
     }
     uint32_t flags = stm_load_le32(iv.si_flags);
-    if (!(flags & STM_INO_FLAG_ORPHAN)) {
+    /* An early answer; the free asks again. */
+    if (!(flags & STM_INO_FLAG_ORPHAN) ||
+        (!creator && stm_inode_is_held(iidx, dataset_id, ino))) {
         stm_inode_unpin(iidx, h);
         fs_txn_unlock_global(fs, &tx);
-        return STM_EINVAL;
+        return (flags & STM_INO_FLAG_ORPHAN) ? STM_EBUSY : STM_EINVAL;
     }
 
-    /* stm_inode_free transitions ALLOCATED → FREED, sets FREED flag,
-     * clears nlink. The ORPHAN flag survives in si_flags but is moot
-     * (FREED records aren't readable via lookup). The next AllocReused
-     * on this slot's records[] entry will memset the value, clearing
-     * both flags. Orphan-free has no nlink check (anonymous inodes
-     * always have nlink=0 when reachable via this entry point). The
-     * records keyed by the ino go once it is freed, under its pin
+    /* The records keyed by the ino go once it is freed, under its pin
      * (R128 P1-2); a free that fails keeps them with the orphan. */
     size_t e_claimed = 0;
     stm_status cl = fs_claim_ns(fs, dataset_id, 1u, 1u);    /* free, retire */
@@ -7900,7 +7946,8 @@ stm_status stm_fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
         return cl;
     }
     stm_status fs_free = fs_free_injected_failure(fs);
-    if (fs_free == STM_OK) fs_free = stm_inode_free(iidx, dataset_id, ino);
+    if (fs_free == STM_OK)
+        fs_free = stm_inode_free_orphan(iidx, dataset_id, ino, creator);
     if (fs_free == STM_OK) {
         (void)fs_freed_inode_cleanup_locked(fs, dataset_id, ino, &iv,
                                             e_claimed);
@@ -7918,6 +7965,103 @@ stm_status stm_fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
     stm_inode_unpin(iidx, h);
     fs_txn_unlock_global(fs, &tx);
     return fs_free;
+}
+
+stm_status stm_fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
+                                  uint64_t ino)
+{
+    if (!fs) return STM_EINVAL;
+    if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
+    if (fs_ino_is_synth(ino)) return STM_EROFS;        /* 9.7-impl-5 */
+    stm_status s = fs_free_orphan(fs, dataset_id, ino, /*creator=*/true);
+    if (s != STM_EBUSY) return s;
+    /* Open elsewhere: without the creator's hold, its last close is the
+     * end of it. One that came in between left it to this sweep. */
+    stm_inode_index *iidx = stm_sync_inode_index(fs->sync);
+    stm_inode_anon_release(iidx, dataset_id, ino);
+    if (!stm_inode_is_held(iidx, dataset_id, ino))
+        fs_free_left(fs, dataset_id, ino);
+    return STM_OK;
+}
+
+/* Free an orphan nobody is known to hold; one that cannot go now is
+ * listed for a later sweep. Returns whether it went. */
+static bool fs_free_left(stm_fs *fs, uint64_t ds, uint64_t ino)
+{
+    stm_status s = fs_free_orphan(fs, ds, ino, /*creator=*/false);
+    /* Gone, named again, or open: nothing is left to do here. */
+    if (s != STM_OK && s != STM_ENOENT && s != STM_EINVAL && s != STM_EBUSY)
+        stm_inode_left_add(stm_sync_inode_index(fs->sync), ds, ino);
+    return s == STM_OK;
+}
+
+/* The orphans a crash, or a free that failed, left in dataset `ds`
+ * (inode.h stm_inode_left_next), a few after each create, unlink and
+ * rename in it: never at a mount, nor for another dataset's op, because
+ * the head of a dataset that only receives must not change by itself.
+ * An op the pool had no room for (`s` STM_ENOSPC) frees all that are
+ * listed, looking for them first if nothing in the dataset has yet, and
+ * is worth another try when that returns true. Called with no lock held
+ * and no span. */
+static bool fs_sweep_after(stm_fs *fs, uint64_t ds, stm_status s)
+{
+    stm_inode_index *iidx = stm_sync_inode_index(fs->sync);
+    bool full = s == STM_ENOSPC;
+    if (!iidx || (!full && !stm_inode_left_any(iidx))) return false;
+    bool freed = false;
+    uint64_t stuck = 0;                 /* the first that stayed */
+    for (unsigned n = full ? FS_SWEEP_FULL : FS_SWEEP_EACH; n != 0u; n--) {
+        uint64_t ino = 0;
+        stm_rwlock_rdlock(&fs->global);         /* for its scans */
+        stm_status ls = stm_inode_left_next(iidx, ds, full, &ino);
+        stm_rwlock_unlock(&fs->global);
+        if (ls != STM_OK || ino == 0u) break;
+        if (ino == stuck) {                     /* once round the list */
+            stm_inode_left_add(iidx, ds, ino);
+            break;
+        }
+        if (fs_free_left(fs, ds, ino)) freed = true;
+        else if (stuck == 0u) stuck = ino;
+    }
+    return full && freed;
+}
+
+stm_status stm_fs_open_ref(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
+                           uint64_t gen, struct stm_inode_value *out_value)
+{
+    if (!fs || !out_value) return STM_EINVAL;
+    FS_GUARD_DATASET_SERVES(fs, dataset_id);
+    if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
+    if (fs_ino_is_synth(ino)) {
+        /* A snapshot's file is nobody's to unlink. */
+        stm_status ss = stm_fs_stat(fs, dataset_id, ino, out_value);
+        if (ss == STM_OK && stm_load_le64(out_value->si_gen) != gen)
+            ss = STM_ESTALE;
+        return ss;
+    }
+    FS_GUARD_READ_LOCKLESS(fs);
+    stm_inode_index *iidx = stm_sync_inode_index(fs->sync);
+    if (!iidx) return STM_EINVAL;
+    stm_ebr_thread *ebr = fs_ebr_thread_current();
+    if (!ebr) return STM_ENOMEM;
+    stm_status s = stm_inode_open_ref(iidx, ebr, dataset_id, ino, gen,
+                                      out_value);
+    if (s != STM_ECORRUPT && s != STM_EBUSY) return s;
+    /* R171 P1-1 SH-fallback (see stm_fs_stat). */
+    stm_rwlock_rdlock(&fs->global);
+    FS_GUARD_READ(fs);
+    s = stm_inode_open_ref_locked(iidx, dataset_id, ino, gen, out_value);
+    stm_rwlock_unlock(&fs->global);
+    return s;
+}
+
+void stm_fs_open_unref(stm_fs *fs, uint64_t dataset_id, uint64_t ino)
+{
+    if (!fs || fs_ino_is_synth(ino)) return;
+    stm_inode_index *iidx = stm_sync_inode_index(fs->sync);
+    if (iidx && stm_inode_open_unref(iidx, fs_ebr_thread_current(),
+                                     dataset_id, ino))
+        (void)fs_free_left(fs, dataset_id, ino);
 }
 
 static stm_status fs_mkdir(stm_fs *fs, uint64_t dataset_id,
@@ -7939,6 +8083,7 @@ static stm_status fs_mkdir(stm_fs *fs, uint64_t dataset_id,
     return fs_create_inode_and_link(fs, dataset_id, parent_ino, gen,
                                        name, name_len, mode, uid, gid,
                                        (uint32_t)S_IFDIR, STM_DT_DIR,
+                                       /*hold_open=*/false,
                                        out_child_ino, out_child_iv);
 }
 
@@ -8116,6 +8261,16 @@ static void fs_retire_freed_ino_locked(stm_fs *fs, uint64_t ds, uint64_t ino)
     fs_retire_surplus_locked(fs, ds, ino);
 }
 
+/* Whether taking a name from inode `ino` (its record `cv`, under its
+ * exclusive pin) is to free it: the last one, and nobody has it open. The
+ * op claims a free's drops only then, so an answer that no longer holds
+ * when the record is written leaves an orphan (stm_inode_unlink_open). */
+static bool fs_unlink_frees(stm_inode_index *iidx, uint64_t ds, uint64_t ino,
+                            const struct stm_inode_value *cv)
+{
+    return stm_load_le32(cv->si_nlink) <= 1u && !stm_inode_is_held(iidx, ds, ino);
+}
+
 /* Claim what freeing inode `ino` (its record `cv`) drops: its xattrs, a
  * directory's dirent records, a regular file's extents as they stand
  * (*out_e; the cleanup claims any a drain adds before it runs). Caller
@@ -8281,7 +8436,7 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs)
  * the canonical case completes on the first try. */
 #define FS_UNLINK_MAX_ATTEMPTS  16
 
-static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
+static stm_status fs_unlink_inode_and_dirent_once(stm_fs *fs,
                                                   uint64_t dataset_id,
                                                   uint64_t parent_ino,
                                                   const uint64_t *gen,
@@ -8468,7 +8623,8 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
     size_t e_claimed = 0;
     stm_status cl = fs_claim_ns(fs, dataset_id, FS_DELETE_MIN_PUTS,
                                 FS_UNLINK_TRIMS);
-    if (cl == STM_OK && (child_is_dir || stm_load_le32(cv.si_nlink) <= 1u))
+    const bool frees = fs_unlink_frees(iidx, dataset_id, child_ino, &cv);
+    if (cl == STM_OK && frees)
         cl = fs_claim_free_drops(fs, dataset_id, child_ino, &cv, &e_claimed);
     if (cl == STM_OK) cl = fs_txn_begin_claim(fs, &tx);
     if (cl != STM_OK) {
@@ -8498,8 +8654,9 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
 
     /* P8-POSIX-3: nlink-aware unlink. Decrement nlink; cascade-free
      * triggers atomically when nlink reaches 0 (hard links bump nlink
-     * past 1). A directory never has nlink > 1 (hard links to
-     * directories are refused), so rmdir always frees.
+     * past 1; a directory never has more). An inode somebody has open
+     * becomes an orphan instead and keeps everything: its last close
+     * frees it (T0.28).
      *
      * Only a free drops the records keyed by the ino alone, and only
      * after it (fs_freed_inode_cleanup_locked): xattrs, lock records, a
@@ -8519,10 +8676,12 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
      * runs only when the engine failed the decrement, and a refusal
      * wedges as a failed name-back does, at the last good commit, where
      * the name still stands. */
-    bool freed = false;
+    stm_inode_fate fate = STM_INODE_FATE_LINKED;
     stm_status ius = fs_free_injected_failure(fs);
     if (ius == STM_OK)
-        ius = stm_inode_unlink(iidx, dataset_id, child_ino, &freed);
+        ius = stm_inode_unlink_open(iidx, dataset_id, child_ino,
+                                    /*keep=*/!frees, &fate);
+    const bool freed = fate == STM_INODE_FATE_FREED;
     if (ius != STM_OK) {
         stm_status nb = fs_name_back_injected_failure(fs);
         if (nb == STM_OK)
@@ -8546,7 +8705,7 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
 
     /* P8-POSIX-7a: unlink that decrements nlink without cascade-freeing
      * is a metadata change → ctime auto-stamps to "now" on the
-     * surviving inode. Cascade-freed inodes are no longer ALLOCATED
+     * surviving inode, an orphan too. Cascade-freed inodes are no longer ALLOCATED
      * (FREED state), so stamping is skipped. */
     if (!freed) {
         struct stm_inode_value cv2 = {0};
@@ -8580,6 +8739,19 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs,
     stm_inode_unpin(iidx, h_child);
     fs_txn_unlock_global(fs, &tx);
     return STM_OK;
+}
+
+static stm_status fs_unlink_inode_and_dirent(stm_fs *fs, uint64_t dataset_id,
+                                             uint64_t parent_ino,
+                                             const uint64_t *gen,
+                                             const uint8_t *name,
+                                             uint8_t name_len, bool expect_dir)
+{
+    for (bool again = false;; again = true) {
+        stm_status s = fs_unlink_inode_and_dirent_once(
+            fs, dataset_id, parent_ino, gen, name, name_len, expect_dir);
+        if (!fs_sweep_after(fs, dataset_id, s) || again) return s;
+    }
 }
 
 static stm_status fs_unlink(stm_fs *fs, uint64_t dataset_id,
@@ -9038,7 +9210,6 @@ stm_status stm_fs_link(stm_fs *fs, uint64_t dataset_id,
             stm_inode_unpin(iidx, h_dst_p);
             h_child = NULL;
             h_dst_p = NULL;
-            if (dp_chk == STM_ENOENT) continue;
             fs_txn_unlock_global(fs, &tx);
             return dp_chk;
         }
@@ -9256,6 +9427,14 @@ static stm_status fs_link_by_ino(stm_fs *fs, uint64_t dataset_id,
         return STM_EPERM;
     }
 
+    /* Linux gives a file whose last name is gone no new one. */
+    if (stm_load_le32(siv.si_flags) & STM_INO_FLAG_ORPHAN) {
+        stm_inode_unpin(iidx, h_src);
+        stm_inode_unpin(iidx, h_dst_p);
+        fs_txn_unlock_global(fs, &tx);
+        return STM_ENOENT;
+    }
+
     /* As stm_fs_link's. */
     stm_status cl = fs_claim_ns(fs, dataset_id,
                                 3u + fs_dirent_alloc_puts(fs, dataset_id,
@@ -9315,13 +9494,13 @@ static stm_status fs_link_by_ino(stm_fs *fs, uint64_t dataset_id,
 /* P8-POSIX-8: symlinks.                                                      */
 /* ========================================================================= */
 
-static stm_status fs_symlink(stm_fs *fs, uint64_t dataset_id,
-                             uint64_t parent_ino, const uint64_t *gen,
-                             const uint8_t *name, uint8_t name_len,
-                             const uint8_t *target, uint16_t target_len,
-                             uint32_t uid, uint32_t gid,
-                             uint64_t *out_child_ino,
-                             struct stm_inode_value *out_child_iv)
+static stm_status fs_symlink_once(stm_fs *fs, uint64_t dataset_id,
+                                  uint64_t parent_ino, const uint64_t *gen,
+                                  const uint8_t *name, uint8_t name_len,
+                                  const uint8_t *target, uint16_t target_len,
+                                  uint32_t uid, uint32_t gid,
+                                  uint64_t *out_child_ino,
+                                  struct stm_inode_value *out_child_iv)
 {
     /* R77 P3-1: zero-init out_child_ino BEFORE arg validation per
      * the R57 P3-5 / R76 P3-3 uniform out-param contract. */
@@ -10032,8 +10211,7 @@ static stm_status fs_name_to_handle_resolve(stm_fs *fs, uint64_t dataset_id,
                                                         child_ino, &cv);
             if (cs == STM_ECORRUPT || cs == STM_EBUSY) {
                 need_fallback = true;
-            } else if (cs != STM_OK ||
-                       stm_load_le64(cv.si_gen) != child_gen) {
+            } else if (cs != STM_OK || !fs_named_by(&cv, child_gen)) {
                 stm_ebr_exit(ebr);
                 return cs != STM_OK ? cs : STM_ENOENT;
             }
@@ -10315,7 +10493,8 @@ static bool fs_rename_restore_claimed(stm_fs *fs, uint64_t dataset_id)
  * it cannot, and the caller wedges. A dead dst gets only its record back
  * (fs_name_live_locked). A dst the rename freed cannot come back: its
  * records are gone, and a name restored to (dst_ino, dst_gen) would
- * name whatever file reuses the ino next. */
+ * name whatever file reuses the ino next. One it left an orphan, because
+ * it was open, is whole and takes its name back. */
 static bool fs_rename_restore_dst_locked(stm_inode_index *iidx,
                                          stm_dirent_index *didx,
                                          uint64_t dataset_id,
@@ -10324,14 +10503,17 @@ static bool fs_rename_restore_dst_locked(stm_inode_index *iidx,
                                          uint8_t dst_name_len,
                                          uint64_t dst_ino, uint64_t dst_gen,
                                          uint8_t dst_type, bool dst_live,
-                                         bool dst_freed)
+                                         stm_inode_fate dst_fate)
 {
-    if (dst_freed) return false;
+    if (dst_fate == STM_INODE_FATE_FREED) return false;
     if (stm_dirent_alloc_replacing(didx, dataset_id, dst_parent_ino, dst_name,
                                    dst_name_len, dst_ino, dst_gen,
                                    dst_type) != STM_OK)
         return false;
-    return !dst_live || stm_inode_link(iidx, dataset_id, dst_ino) == STM_OK;
+    if (!dst_live) return true;
+    return (dst_fate == STM_INODE_FATE_ORPHANED
+                ? stm_inode_materialize(iidx, dataset_id, dst_ino)
+                : stm_inode_link(iidx, dataset_id, dst_ino)) == STM_OK;
 }
 
 /* rename(d/a, d/a) moves nothing, but the name must exist and be live
@@ -10489,14 +10671,14 @@ static stm_status fs_dir_holds(stm_fs *fs, stm_inode_index *iidx, stm_dirent_ind
     return s;
 }
 
-static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
-                            uint64_t src_parent_ino,
-                            const uint64_t *gen_src_dir,
-                            const uint8_t *src_name, uint8_t src_name_len,
-                            uint64_t dst_parent_ino,
-                            const uint64_t *gen_dst_dir,
-                            const uint8_t *dst_name, uint8_t dst_name_len,
-                            uint32_t flags)
+static stm_status fs_rename_once(stm_fs *fs, uint64_t dataset_id,
+                                 uint64_t src_parent_ino,
+                                 const uint64_t *gen_src_dir,
+                                 const uint8_t *src_name, uint8_t src_name_len,
+                                 uint64_t dst_parent_ino,
+                                 const uint64_t *gen_dst_dir,
+                                 const uint8_t *dst_name, uint8_t dst_name_len,
+                                 uint32_t flags)
 {
     if (!fs) return STM_EINVAL;
     FS_GUARD_DATASET_SERVES(fs, dataset_id);
@@ -10784,7 +10966,6 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
             for (size_t i = 0u; i < n_reqs; i++) {
                 stm_inode_unpin(iidx, new_handles[i]);
             }
-            if (sp_chk == STM_ENOENT) continue;
             fs_txn_unlock_global(fs, &tx);
             return sp_chk;
         }
@@ -10797,7 +10978,6 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
                 for (size_t i = 0u; i < n_reqs; i++) {
                     stm_inode_unpin(iidx, new_handles[i]);
                 }
-                if (dp_chk == STM_ENOENT) continue;
                 fs_txn_unlock_global(fs, &tx);
                 return dp_chk;
             }
@@ -10893,17 +11073,18 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
 
     /* An exchange: the swap and a revert, both inodes' stamps and both
      * parents'. Otherwise: dst's tombstone and decrement (with its drops
-     * when that frees it), the install, src's tombstone and three
-     * stamps, and each unlink's trims; a rollback that restores dst
-     * claims its own. */
+     * when that frees it), the install, src's tombstone and four
+     * stamps (dst's own, when it survives), and each unlink's trims; a
+     * rollback that restores dst claims its own. */
     struct stm_inode_value dcv = {0};
     size_t dst_e_claimed = 0;
+    bool dst_frees = false;
     stm_status cl;
     if (flags & STM_FS_RENAME_EXCHANGE) {
         cl = fs_claim_ns(fs, dataset_id, 7u, 0u);
     } else {
         cl = fs_claim_ns(fs, dataset_id,
-                         6u + fs_dirent_alloc_puts(fs, dataset_id,
+                         7u + fs_dirent_alloc_puts(fs, dataset_id,
                                                    dst_parent_ino, dst_name,
                                                    dst_name_len),
                          2u * FS_UNLINK_TRIMS + 1u);     /* + dst's retire */
@@ -10912,8 +11093,9 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
          * read refuses before anything changes. */
         if (cl == STM_OK && dst_exists && dst_live) {
             cl = stm_inode_lookup(iidx, dataset_id, dst_ino, &dcv);
-            if (cl == STM_OK && (dst_type == STM_DT_DIR ||
-                                 stm_load_le32(dcv.si_nlink) <= 1u))
+            dst_frees = cl == STM_OK &&
+                        fs_unlink_frees(iidx, dataset_id, dst_ino, &dcv);
+            if (dst_frees)
                 cl = fs_claim_free_drops(fs, dataset_id, dst_ino, &dcv,
                                          &dst_e_claimed);
         }
@@ -11029,7 +11211,7 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
      * earlier install-eligible slot — either is correct because
      * the chain probes deterministically by hash, so subsequent
      * lookups of dst_name will find the new record). */
-    bool dst_freed_unused = false;
+    stm_inode_fate dst_fate = STM_INODE_FATE_LINKED;
     if (dst_exists && !dst_live) {
         stm_status du = stm_dirent_unlink_bounded(didx, dataset_id,
                                                   dst_parent_ino, dst_name,
@@ -11054,8 +11236,8 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
         }
         stm_status iu = fs_free_injected_failure(fs);
         if (iu == STM_OK)
-            iu = stm_inode_unlink(iidx, dataset_id, dst_ino,
-                                  &dst_freed_unused);
+            iu = stm_inode_unlink_open(iidx, dataset_id, dst_ino,
+                                       /*keep=*/!dst_frees, &dst_fate);
         if (iu != STM_OK) {
             /* Rollback: re-create dst dirent. Under dst_parent's pin
              * its chain is as the unlink left it, so there is a slot (the
@@ -11076,7 +11258,7 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
         }
         /* The records keyed by dst's ino go once it is freed, still under
          * its pin; the failed free above kept them, and a whole file. */
-        if (dst_freed_unused) {
+        if (dst_fate == STM_INODE_FATE_FREED) {
             (void)fs_freed_inode_cleanup_locked(fs, dataset_id, dst_ino,
                                                 &dcv, dst_e_claimed);
             fs_retire_freed_ino_locked(fs, dataset_id, dst_ino);
@@ -11102,7 +11284,7 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
                            !fs_rename_restore_dst_locked(
                                iidx, didx, dataset_id, dst_parent_ino,
                                dst_name, dst_name_len, dst_ino, dst_gen,
-                               dst_type, dst_live, dst_freed_unused);
+                               dst_type, dst_live, dst_fate);
         if (should_wedge) fs_mark_wedged_locked(fs);
         fs_rename_rollback_ends(fs);
         FS_RENAME_UNPIN_ALL();
@@ -11138,7 +11320,7 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
                            !fs_rename_restore_dst_locked(
                                iidx, didx, dataset_id, dst_parent_ino,
                                dst_name, dst_name_len, dst_ino, dst_gen,
-                               dst_type, dst_live, dst_freed_unused);
+                               dst_type, dst_live, dst_fate);
         if (should_wedge) fs_mark_wedged_locked(fs);
         fs_rename_rollback_ends(fs);
         FS_RENAME_UNPIN_ALL();
@@ -11159,6 +11341,13 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
         if (stm_inode_lookup(iidx, dataset_id, src_ino, &iv2) == STM_OK) {
             fs_stamp_ctime_now(&iv2);
             (void)stm_inode_set(iidx, dataset_id, src_ino, &iv2);
+        }
+        /* A dst that lives on, by another name or open, lost a link. */
+        struct stm_inode_value div3 = {0};
+        if (dst_exists && dst_live && dst_fate != STM_INODE_FATE_FREED &&
+            stm_inode_lookup(iidx, dataset_id, dst_ino, &div3) == STM_OK) {
+            fs_stamp_ctime_now(&div3);
+            (void)stm_inode_set(iidx, dataset_id, dst_ino, &div3);
         }
         struct stm_inode_value spv2 = {0};
         if (stm_inode_lookup(iidx, dataset_id, src_parent_ino, &spv2) == STM_OK) {
@@ -17244,6 +17433,22 @@ stm_status stm_fs_lock_count(stm_fs *fs, size_t *out_count)
 /* names; the *_if_gen twins act only on the caller's incarnation.           */
 /* ========================================================================= */
 
+/* A write with no room left at all may find some in what a crash left
+ * (fs_sweep_after). */
+static stm_status fs_write(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
+                           const uint64_t *gen, bool append,
+                           uint64_t off, const void *buf, size_t len,
+                           size_t *out_written)
+{
+    stm_status s = fs_write_once(fs, dataset_id, ino, gen, append, off, buf,
+                                 len, out_written);
+    if (s != STM_ENOSPC || *out_written != 0u ||
+        !fs_sweep_after(fs, dataset_id, s))
+        return s;
+    return fs_write_once(fs, dataset_id, ino, gen, append, off, buf, len,
+                         out_written);
+}
+
 stm_status stm_fs_write(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                         uint64_t off, const void *buf, size_t len)
 {
@@ -17539,7 +17744,7 @@ stm_status stm_fs_create_file(stm_fs *fs, uint64_t dataset_id,
                               uint64_t *out_child_ino)
 {
     return fs_create_file(fs, dataset_id, parent_ino, NULL, name, name_len,
-                          mode, uid, gid, out_child_ino, NULL);
+                          mode, uid, gid, /*hold_open=*/false, out_child_ino, NULL);
 }
 
 stm_status stm_fs_create_file_if_gen(stm_fs *fs, uint64_t dataset_id,
@@ -17550,7 +17755,20 @@ stm_status stm_fs_create_file_if_gen(stm_fs *fs, uint64_t dataset_id,
                                      struct stm_inode_value *out_child_iv)
 {
     return fs_create_file(fs, dataset_id, parent_ino, &gen, name, name_len,
-                          mode, uid, gid, out_child_ino, out_child_iv);
+                          mode, uid, gid, /*hold_open=*/false, out_child_ino,
+                          out_child_iv);
+}
+
+stm_status stm_fs_create_open_if_gen(stm_fs *fs, uint64_t dataset_id,
+                                     uint64_t parent_ino, uint64_t gen,
+                                     const uint8_t *name, uint8_t name_len,
+                                     uint32_t mode, uint32_t uid, uint32_t gid,
+                                     uint64_t *out_child_ino,
+                                     struct stm_inode_value *out_child_iv)
+{
+    return fs_create_file(fs, dataset_id, parent_ino, &gen, name, name_len,
+                          mode, uid, gid, /*hold_open=*/true, out_child_ino,
+                          out_child_iv);
 }
 
 stm_status stm_fs_mkdir(stm_fs *fs, uint64_t dataset_id,
@@ -17572,6 +17790,22 @@ stm_status stm_fs_mkdir_if_gen(stm_fs *fs, uint64_t dataset_id,
 {
     return fs_mkdir(fs, dataset_id, parent_ino, &gen, name, name_len,
                     mode, uid, gid, out_child_ino, out_child_iv);
+}
+
+static stm_status fs_symlink(stm_fs *fs, uint64_t dataset_id,
+                             uint64_t parent_ino, const uint64_t *gen,
+                             const uint8_t *name, uint8_t name_len,
+                             const uint8_t *target, uint16_t target_len,
+                             uint32_t uid, uint32_t gid,
+                             uint64_t *out_child_ino,
+                             struct stm_inode_value *out_child_iv)
+{
+    for (bool again = false;; again = true) {
+        stm_status s = fs_symlink_once(fs, dataset_id, parent_ino, gen, name,
+                                       name_len, target, target_len, uid, gid,
+                                       out_child_ino, out_child_iv);
+        if (!fs || !fs_sweep_after(fs, dataset_id, s) || again) return s;
+    }
 }
 
 stm_status stm_fs_symlink(stm_fs *fs, uint64_t dataset_id,
@@ -17643,6 +17877,24 @@ stm_status stm_fs_link_by_ino_if_gen(stm_fs *fs, uint64_t dataset_id,
 {
     return fs_link_by_ino(fs, dataset_id, src_ino, &src_gen, dst_parent_ino,
                           &dst_parent_gen, dst_name, dst_name_len);
+}
+
+static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
+                            uint64_t src_parent_ino,
+                            const uint64_t *gen_src_dir,
+                            const uint8_t *src_name, uint8_t src_name_len,
+                            uint64_t dst_parent_ino,
+                            const uint64_t *gen_dst_dir,
+                            const uint8_t *dst_name, uint8_t dst_name_len,
+                            uint32_t flags)
+{
+    for (bool again = false;; again = true) {
+        stm_status s = fs_rename_once(fs, dataset_id, src_parent_ino,
+                                      gen_src_dir, src_name, src_name_len,
+                                      dst_parent_ino, gen_dst_dir, dst_name,
+                                      dst_name_len, flags);
+        if (!fs || !fs_sweep_after(fs, dataset_id, s) || again) return s;
+    }
 }
 
 stm_status stm_fs_rename(stm_fs *fs, uint64_t dataset_id,

@@ -53,6 +53,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,6 +75,9 @@ static inline void must_unlock(pthread_mutex_t *m) {
 /* ------------------------------------------------------------------ */
 /* Internal types.                                                      */
 /* ------------------------------------------------------------------ */
+
+/* How many of a dataset's left orphans the index lists at once. */
+#define STM_INODE_LEFT_MAX  64u
 
 typedef struct {
     uint64_t dataset_id;
@@ -158,6 +162,15 @@ typedef struct {
      * so one that cannot go (busy, or something still keyed to it) does
      * not stop the others (0: start at freed_scan_lo). */
     uint64_t  surplus_lo;
+    /* T0.28: orphans nobody holds, for the sweep: the first of those the
+     * seed's scan met, then any whose free failed. `left_more`: records
+     * past left_lo, in key order, may hold others (the list was full), for
+     * a scan once it is empty. An entry is a hint: the free looks at the
+     * record and its holds. */
+    uint64_t  left[STM_INODE_LEFT_MAX];
+    uint32_t  left_n;
+    bool      left_more;
+    uint64_t  left_lo;
 } stm_inode_dsstate;
 
 /* P9.5-PARALLEL-3 impl-1: per-inode lock slot. Refcounted; lives in a
@@ -174,6 +187,14 @@ struct stm_inode_handle {
     uint64_t                  dataset_id;
     uint64_t                  ino;
     uint32_t                  refcount;     /* under idx->lock */
+    /* T0.28: who holds the inode (inode.h), under idx->lock; together they
+     * own one refcount while there is a hold. `opens` is the open fids
+     * bound to this ino, of whichever incarnation: a rollback or the
+     * dataset's destruction can take the record away and give the ino to
+     * another inode, which these then hold too, and every close still
+     * finds the open it ends. */
+    uint32_t                  opens;
+    bool                      anon_hold;    /* its creator's */
     /* RC-2: the per-inode lock is a rwlock so the extent READ path can
      * hold it SHARED (stm_inode_pin_shared) while mutators keep the
      * EXCLUSIVE side (stm_inode_pin) — same-inode readers proceed in
@@ -211,6 +232,10 @@ struct stm_inode_index {
     /* The cap on each dataset's FREED reserve, STM_INODE_FREED_RESERVE; a
      * test hook may change it. Under lock. */
     uint64_t            freed_reserve;
+
+    /* Some dataset's list of left orphans is not empty. Written under
+     * lock, read without. */
+    atomic_bool         left_any;
 };
 
 static inline pthread_mutex_t *idx_lock(const stm_inode_index *idx) {
@@ -237,6 +262,21 @@ static stm_inode_dsstate *find_dsstate(stm_inode_index *idx,
     }
     return NULL;
 }
+
+/* The per-inode slots (below). */
+static bool handle_held(const struct stm_inode_handle *h);
+static struct stm_inode_handle *
+handle_find_locked(const stm_inode_index *idx, uint64_t dataset_id,
+                   uint64_t ino);
+static struct stm_inode_handle *
+handle_get_or_alloc_locked(stm_inode_index *idx, uint64_t dataset_id,
+                           uint64_t ino);
+static void handle_release_locked(stm_inode_index *idx,
+                                  struct stm_inode_handle *h);
+static stm_status handle_open_locked(stm_inode_index *idx,
+                                     struct stm_inode_handle *h);
+static void in_anon_release_locked(stm_inode_index *idx, uint64_t dataset_id,
+                                   uint64_t ino);
 
 /* Return the dsstate slot for `dataset_id`, allocating a fresh entry
  * with next_ino=1 + seeded=false if absent. Returns NULL only on
@@ -270,7 +310,35 @@ static stm_inode_dsstate *get_or_create_dsstate(stm_inode_index *idx,
     s->anchor_ino    = 0u;
     s->rec_count     = 0u;
     s->surplus_lo    = 0u;
+    s->left_n        = 0u;
+    s->left_more     = false;
+    s->left_lo       = 0u;
     return s;
+}
+
+/* Recompute left_any from every dataset's list. Caller holds idx->lock. */
+static void in_left_note(stm_inode_index *idx) {
+    bool any = false;
+    for (size_t i = 0; i < idx->n_datasets && !any; i++)
+        any = idx->dsstate[i].left_n != 0u || idx->dsstate[i].left_more;
+    atomic_store_explicit(&idx->left_any, any, memory_order_release);
+}
+
+/* List `ino` for the sweep; past the list's end, a scan will find it.
+ * Caller holds idx->lock. */
+static void in_left_add_locked(stm_inode_index *idx, stm_inode_dsstate *s,
+                               uint64_t ino) {
+    uint32_t i = 0;
+    while (i < s->left_n && s->left[i] != ino) i++;
+    if (i == s->left_n) {
+        if (s->left_n < STM_INODE_LEFT_MAX) {
+            s->left[s->left_n++] = ino;
+        } else {
+            s->left_more = true;
+            s->left_lo   = 0u;
+        }
+    }
+    atomic_store_explicit(&idx->left_any, true, memory_order_release);
 }
 
 /* The content-version a stamp after `cur` takes: one more, and never
@@ -695,6 +763,9 @@ typedef struct {
     uint64_t   max_gen;            /* largest si_gen of any record */
     uint32_t   max_cvers;          /* largest si_cvers of any record */
     uint64_t   origin_ds;          /* in_validate_value's */
+    uint64_t   left[STM_INODE_LEFT_MAX];    /* the first orphans met */
+    uint32_t   left_n;
+    bool       left_more;          /* ... and there were others */
     stm_status err;
 } in_seed_ctx;
 
@@ -719,6 +790,10 @@ static int in_seed_cb(const void *k, size_t klen,
     if (is_freed) {
         c->freed_count++;
         if (in_key_order(ino) < in_key_order(c->min_freed)) c->min_freed = ino;
+    }
+    if (stm_load_le32(val.si_flags) & STM_INO_FLAG_ORPHAN) {
+        if (c->left_n < STM_INODE_LEFT_MAX) c->left[c->left_n++] = ino;
+        else c->left_more = true;
     }
     if (ino > c->max_rec) {
         c->max_rec = ino;
@@ -759,8 +834,66 @@ static stm_status in_seed_dsstate_locked(stm_inode_index *idx,
     s->max_rec       = c.max_rec;
     s->anchor_ino    = c.max_rec_freed ? c.max_rec : 0u;
     s->surplus_lo    = 0u;
+    memcpy(s->left, c.left, sizeof s->left);
+    s->left_n        = c.left_n;
+    s->left_more     = c.left_more;
+    s->left_lo       = c.left_n != 0u ? c.left[c.left_n - 1u] : 0u;
     s->seeded        = true;
+    in_left_note(idx);
     return STM_OK;
+}
+
+/* The scan for a dataset whose list ran out before its orphans did: from
+ * left_lo, in key order, until the list is full again. */
+typedef struct {
+    stm_inode_dsstate *s;
+    uint64_t   origin_ds;
+    uint64_t   past;               /* listed last time, passed over */
+    bool       full;
+    stm_status err;
+} in_left_ctx;
+
+static int in_left_cb(const void *k, size_t klen,
+                      const void *v, size_t vlen, void *ctx_) {
+    in_left_ctx *c = ctx_;
+    uint64_t ino = 0;
+    c->err = in_decode_key(k, klen, &ino);
+    if (c->err != STM_OK) return 1;
+    if (vlen != IN_VAL_LEN) { c->err = STM_ECORRUPT; return 1; }
+    struct stm_inode_value val;
+    memcpy(&val, v, IN_VAL_LEN);
+    c->err = in_validate_value(&val, c->s->dataset_id, c->origin_ds, ino);
+    if (c->err != STM_OK) return 1;
+    if (!(stm_load_le32(val.si_flags) & STM_INO_FLAG_ORPHAN) || ino == c->past)
+        return 0;
+    if (c->s->left_n == STM_INODE_LEFT_MAX) { c->full = true; return 1; }
+    c->s->left[c->s->left_n++] = ino;
+    c->s->left_lo = ino;
+    return 0;
+}
+
+static stm_status in_left_refill_locked(stm_inode_index *idx,
+                                        stm_inode_dsstate *s) {
+    stm_btree_engine *eng = NULL;
+    stm_status es = in_get_engine_locked(idx, s->dataset_id, &eng);
+    if (es != STM_OK) return es;
+    uint8_t lo[IN_KEY_LEN], hi[IN_KEY_LEN];
+    stm_status ks = in_encode_key(s->left_lo, lo);
+    if (ks == STM_OK) ks = in_encode_key(UINT64_MAX, hi);
+    if (ks != STM_OK) return ks;
+    stm_ebr_thread *ebr = stm_ebr_thread_current();
+    if (!ebr) return STM_ENOMEM;
+    in_left_ctx c = { .s = s, .origin_ds = in_origin_ds(idx, s->dataset_id),
+                      .past = s->left_lo, .full = false, .err = STM_OK };
+    stm_status ss = stm_btree_engine_scan_range_or_lock(eng, ebr,
+                                                        lo, IN_KEY_LEN,
+                                                        hi, IN_KEY_LEN,
+                                                        in_left_cb, &c);
+    if (ss == STM_OK) ss = c.err;
+    /* A scan that failed is not tried again before the next mount: every
+     * create and delete would pay for it. */
+    s->left_more = ss == STM_OK && c.full;
+    return ss;
 }
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
@@ -1026,6 +1159,7 @@ static stm_status in_alloc_common(stm_inode_index *idx, uint64_t dataset_id,
     uint32_t flags = anon ? (uint32_t)STM_INO_FLAG_ORPHAN : 0u;
     struct stm_inode_value v;
     uint64_t chosen;
+    struct stm_inode_handle *hold = NULL;
 
     if (freed) {
         chosen = freed_ino;
@@ -1050,13 +1184,27 @@ static stm_status in_alloc_common(stm_inode_index *idx, uint64_t dataset_id,
                       mode, uid, gid, nlink, flags);
     }
 
+    /* The creator holds an anonymous inode from the start: an orphan
+     * nobody holds is the sweep's. */
+    if (anon) {
+        hold = handle_get_or_alloc_locked(idx, dataset_id, chosen);
+        if (!hold) {
+            must_unlock(idx_lock(idx));
+            return STM_ENOMEM;
+        }
+    }
     stm_status ps = in_engine_put(idx, dataset_id, chosen, &v);
     if (ps != STM_OK) {
         /* Engine insert is failure-atomic: on the AllocReused path the
          * FREED record is untouched; on the AllocFresh path no key was
          * inserted and next_ino is not bumped. */
+        if (hold) handle_release_locked(idx, hold);
         must_unlock(idx_lock(idx));
         return ps;
+    }
+    if (hold) {
+        if (handle_held(hold)) handle_release_locked(idx, hold);
+        hold->anon_hold = true;
     }
     if (!freed) {
         s->next_ino = chosen + 1u;            /* bump only on the fresh
@@ -1122,6 +1270,7 @@ stm_status stm_inode_materialize(stm_inode_index *idx, uint64_t dataset_id,
     v.si_flags = stm_store_le32(flags & ~(uint32_t)STM_INO_FLAG_ORPHAN);
     v.si_nlink = stm_store_le32(1u);
     stm_status ps = in_engine_put(idx, dataset_id, ino, &v);
+    if (ps == STM_OK) in_anon_release_locked(idx, dataset_id, ino);
     must_unlock(idx_lock(idx));
     return ps;
 }
@@ -1137,6 +1286,7 @@ static stm_status in_free_record_locked(stm_inode_index *idx, uint64_t ds,
     stm_inode_dsstate *s = get_or_create_dsstate(idx, ds);
     if (s && !s->seeded) (void)in_seed_dsstate_locked(idx, s);
     stm_status ps = in_engine_put(idx, ds, ino, v);
+    if (ps == STM_OK) in_anon_release_locked(idx, ds, ino);
     if (ps == STM_OK && s && s->seeded) {
         if (s->freed_count == 0u ||
             in_key_order(ino) < in_key_order(s->freed_scan_lo))
@@ -1248,8 +1398,9 @@ stm_status stm_inode_freed_surplus(stm_inode_index *idx, uint64_t dataset_id,
     return fs;
 }
 
-stm_status stm_inode_free(stm_inode_index *idx, uint64_t dataset_id,
-                             uint64_t ino) {
+/* stm_inode_free, and stm_inode_free_orphan with `orphan`. */
+static stm_status in_free_common(stm_inode_index *idx, uint64_t dataset_id,
+                                 uint64_t ino, bool orphan, bool creator) {
     if (!idx) return STM_EINVAL;
     if (dataset_id == 0 || ino == 0) return STM_EINVAL;
 
@@ -1264,6 +1415,17 @@ stm_status stm_inode_free(stm_inode_index *idx, uint64_t dataset_id,
     if (!found || (flags & STM_INO_FLAG_FREED)) {
         must_unlock(idx_lock(idx));
         return STM_ENOENT;
+    }
+    if (orphan) {
+        const struct stm_inode_handle *h = handle_find_locked(idx, dataset_id,
+                                                              ino);
+        stm_status os = !(flags & STM_INO_FLAG_ORPHAN) ? STM_EINVAL
+            : h && (h->opens != 0u || (h->anon_hold && !creator)) ? STM_EBUSY
+            : STM_OK;
+        if (os != STM_OK) {
+            must_unlock(idx_lock(idx));
+            return os;
+        }
     }
 
     /* Encode FREED state in si_flags so the on-disk record carries
@@ -1283,6 +1445,16 @@ stm_status stm_inode_free(stm_inode_index *idx, uint64_t dataset_id,
     stm_status ps = in_free_record_locked(idx, dataset_id, ino, &v);
     must_unlock(idx_lock(idx));
     return ps;
+}
+
+stm_status stm_inode_free(stm_inode_index *idx, uint64_t dataset_id,
+                             uint64_t ino) {
+    return in_free_common(idx, dataset_id, ino, /*orphan=*/false, false);
+}
+
+stm_status stm_inode_free_orphan(stm_inode_index *idx, uint64_t dataset_id,
+                                 uint64_t ino, bool creator) {
+    return in_free_common(idx, dataset_id, ino, /*orphan=*/true, creator);
 }
 
 /* P8-POSIX-3: nlink-aware Link. Models inode.tla's Link action. */
@@ -1323,8 +1495,18 @@ stm_status stm_inode_link(stm_inode_index *idx, uint64_t dataset_id,
 
 stm_status stm_inode_unlink(stm_inode_index *idx, uint64_t dataset_id,
                                 uint64_t ino, bool *out_freed) {
-    if (out_freed) *out_freed = false;
-    if (!idx) return STM_EINVAL;
+    stm_inode_fate fate = STM_INODE_FATE_LINKED;
+    stm_status s = stm_inode_unlink_open(idx, dataset_id, ino,
+                                         /*keep=*/false, &fate);
+    if (out_freed) *out_freed = fate == STM_INODE_FATE_FREED;
+    return s;
+}
+
+stm_status stm_inode_unlink_open(stm_inode_index *idx, uint64_t dataset_id,
+                                 uint64_t ino, bool keep,
+                                 stm_inode_fate *out_fate) {
+    if (out_fate) *out_fate = STM_INODE_FATE_LINKED;
+    if (!idx || !out_fate) return STM_EINVAL;
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
 
     must_lock(idx_lock(idx));
@@ -1353,7 +1535,18 @@ stm_status stm_inode_unlink(stm_inode_index *idx, uint64_t dataset_id,
         return STM_ECORRUPT;
     }
     uint32_t new_nlink = cur_nlink - 1u;
-    bool cascade = (new_nlink == 0u);
+    bool held = false;
+    stm_inode_dsstate *s = NULL;        /* an orphan nobody holds: its list */
+    if (new_nlink == 0u) {
+        const struct stm_inode_handle *h = handle_find_locked(idx, dataset_id,
+                                                              ino);
+        held = h && handle_held(h);
+        if (keep && !held) {
+            s = get_or_create_dsstate(idx, dataset_id);
+            if (!s) { must_unlock(idx_lock(idx)); return STM_ENOMEM; }
+        }
+    }
+    bool cascade = new_nlink == 0u && !held && !keep;
     if (cascade) {
         /* Cascade-free per inode.tla::Unlink: atomically transition to
          * FREED + zero nlink + set FREED flag. gen preserved. R85 P3-1
@@ -1364,13 +1557,162 @@ stm_status stm_inode_unlink(stm_inode_index *idx, uint64_t dataset_id,
         v.si_flags = stm_store_le32(flags);
         v.si_nlink = stm_store_le32(0u);
     } else {
+        /* inode.tla::UnlinkOpen for the last name: gen and data stay. */
+        if (new_nlink == 0u)
+            v.si_flags = stm_store_le32(flags | (uint32_t)STM_INO_FLAG_ORPHAN);
         v.si_nlink = stm_store_le32(new_nlink);
     }
     stm_status ps = cascade ? in_free_record_locked(idx, dataset_id, ino, &v)
                             : in_engine_put(idx, dataset_id, ino, &v);
-    if (ps == STM_OK && out_freed) *out_freed = cascade;
+    if (ps == STM_OK) {
+        if (cascade) *out_fate = STM_INODE_FATE_FREED;
+        else if (new_nlink == 0u) *out_fate = STM_INODE_FATE_ORPHANED;
+        if (s) in_left_add_locked(idx, s, ino);
+    }
     must_unlock(idx_lock(idx));
     return ps;
+}
+
+/* ------------------------------------------------------------------ */
+/* Open inodes (inode.h; fid.tla's open model).                         */
+/* ------------------------------------------------------------------ */
+
+/* Count an open of the ALLOCATED record *v. Caller holds idx->lock. */
+static stm_status in_open_locked(stm_inode_index *idx, uint64_t ds,
+                                 uint64_t ino, uint64_t gen,
+                                 const struct stm_inode_value *v,
+                                 struct stm_inode_value *out_value) {
+    if (stm_load_le64(v->si_gen) != gen) return STM_ESTALE;
+    struct stm_inode_handle *h = handle_get_or_alloc_locked(idx, ds, ino);
+    if (!h) return STM_ENOMEM;
+    stm_status s = handle_open_locked(idx, h);
+    if (s == STM_OK && out_value) *out_value = *v;
+    return s;
+}
+
+stm_status stm_inode_open_ref(stm_inode_index *idx, stm_ebr_thread *ebr,
+                              uint64_t dataset_id, uint64_t ino, uint64_t gen,
+                              struct stm_inode_value *out_value) {
+    if (!idx || !ebr || dataset_id == 0 || ino == 0) return STM_EINVAL;
+    must_lock(idx_lock(idx));
+    struct stm_inode_value v;
+    stm_ebr_enter(ebr);
+    stm_status s = stm_inode_lookup_concurrent(idx, ebr, dataset_id, ino, &v);
+    stm_ebr_exit(ebr);
+    if (s == STM_OK)
+        s = in_open_locked(idx, dataset_id, ino, gen, &v, out_value);
+    must_unlock(idx_lock(idx));
+    return s;
+}
+
+stm_status stm_inode_open_ref_locked(stm_inode_index *idx,
+                                     uint64_t dataset_id, uint64_t ino,
+                                     uint64_t gen,
+                                     struct stm_inode_value *out_value) {
+    if (!idx || dataset_id == 0 || ino == 0) return STM_EINVAL;
+    must_lock(idx_lock(idx));
+    struct stm_inode_value v;
+    bool found = false;
+    stm_status s = in_engine_get(idx, dataset_id, ino, &v, &found);
+    if (s == STM_OK &&
+        (!found || (stm_load_le32(v.si_flags) & STM_INO_FLAG_FREED)))
+        s = STM_ENOENT;
+    if (s == STM_OK)
+        s = in_open_locked(idx, dataset_id, ino, gen, &v, out_value);
+    must_unlock(idx_lock(idx));
+    return s;
+}
+
+bool stm_inode_open_unref(stm_inode_index *idx, stm_ebr_thread *ebr,
+                          uint64_t dataset_id, uint64_t ino) {
+    if (!idx || dataset_id == 0 || ino == 0) return false;
+    must_lock(idx_lock(idx));
+    struct stm_inode_handle *h = handle_find_locked(idx, dataset_id, ino);
+    if (!h || h->opens == 0u) {
+        must_unlock(idx_lock(idx));
+        return false;
+    }
+    h->opens--;
+    bool last = !handle_held(h);
+    if (last) handle_release_locked(idx, h);
+    bool orphan = last;
+    if (last && ebr) {
+        struct stm_inode_value v;
+        stm_ebr_enter(ebr);
+        stm_status s = stm_inode_lookup_concurrent(idx, ebr, dataset_id, ino,
+                                                   &v);
+        stm_ebr_exit(ebr);
+        if (s == STM_OK)
+            orphan = (stm_load_le32(v.si_flags) & STM_INO_FLAG_ORPHAN) != 0u;
+        else if (s == STM_ENOENT)
+            orphan = false;
+    }
+    must_unlock(idx_lock(idx));
+    return orphan;
+}
+
+bool stm_inode_is_held(stm_inode_index *idx, uint64_t dataset_id,
+                       uint64_t ino) {
+    if (!idx) return false;
+    must_lock(idx_lock(idx));
+    const struct stm_inode_handle *h = handle_find_locked(idx, dataset_id, ino);
+    bool held = h && handle_held(h);
+    must_unlock(idx_lock(idx));
+    return held;
+}
+
+void stm_inode_open_pinned(stm_inode_index *idx, stm_inode_handle *handle) {
+    if (!idx || !handle) return;
+    must_lock(idx_lock(idx));
+    handle->refcount++;
+    if (handle_open_locked(idx, handle) != STM_OK) abort();
+    must_unlock(idx_lock(idx));
+}
+
+void stm_inode_anon_release(stm_inode_index *idx, uint64_t dataset_id,
+                            uint64_t ino) {
+    if (!idx) return;
+    must_lock(idx_lock(idx));
+    in_anon_release_locked(idx, dataset_id, ino);
+    must_unlock(idx_lock(idx));
+}
+
+bool stm_inode_left_any(const stm_inode_index *idx) {
+    return idx && atomic_load_explicit(&idx->left_any, memory_order_acquire);
+}
+
+stm_status stm_inode_left_next(stm_inode_index *idx, uint64_t dataset_id,
+                               bool seed, uint64_t *out_ino) {
+    if (!idx || !out_ino) return STM_EINVAL;
+    *out_ino = 0u;
+    if (dataset_id == 0) return STM_EINVAL;
+    must_lock(idx_lock(idx));
+    if (idx->ds_idx == NULL) { must_unlock(idx_lock(idx)); return STM_EINVAL; }
+    stm_inode_dsstate *s = seed ? get_or_create_dsstate(idx, dataset_id)
+                                : find_dsstate(idx, dataset_id);
+    stm_status rc = STM_OK;
+    if (seed && !s) rc = STM_ENOMEM;
+    if (rc == STM_OK && seed && !s->seeded)
+        rc = in_seed_dsstate_locked(idx, s);
+    if (rc == STM_OK && s && s->left_n == 0u && s->left_more)
+        rc = in_left_refill_locked(idx, s);
+    if (rc == STM_OK && s && s->left_n != 0u) {
+        *out_ino = s->left[0];
+        s->left_n--;
+        memmove(&s->left[0], &s->left[1], s->left_n * sizeof s->left[0]);
+    }
+    if (s && s->left_n == 0u) in_left_note(idx);
+    must_unlock(idx_lock(idx));
+    return rc;
+}
+
+void stm_inode_left_add(stm_inode_index *idx, uint64_t dataset_id,
+                        uint64_t ino) {
+    if (!idx || dataset_id == 0 || ino == 0) return;
+    must_lock(idx_lock(idx));
+    stm_inode_dsstate *s = get_or_create_dsstate(idx, dataset_id);
+    if (s) in_left_add_locked(idx, s, ino);
+    must_unlock(idx_lock(idx));
 }
 
 stm_status stm_inode_lookup(const stm_inode_index *idx,
@@ -1767,6 +2109,7 @@ void stm_inode_dsstate_forget(stm_inode_index *idx, uint64_t dataset_id) {
     must_lock(idx_lock(idx));
     stm_inode_dsstate *s = find_dsstate(idx, dataset_id);
     if (s) *s = idx->dsstate[--idx->n_datasets];
+    in_left_note(idx);
     must_unlock(idx_lock(idx));
 }
 
@@ -1834,6 +2177,8 @@ handle_get_or_alloc_locked(stm_inode_index *idx,
     h->dataset_id = dataset_id;
     h->ino        = ino;
     h->refcount   = 1u;
+    h->opens      = 0u;
+    h->anon_hold  = false;
     h->next       = idx->handle_buckets[b];
 
     /* RC-2 posture note: the pre-RC mutex was ERRORCHECK so a buggy
@@ -1870,6 +2215,40 @@ static void handle_release_locked(stm_inode_index *idx,
     *pp = h->next;
     stm_rwlock_destroy(&h->rw);
     free(h);
+}
+
+static bool handle_held(const struct stm_inode_handle *h) {
+    return h->opens != 0u || h->anon_hold;
+}
+
+static struct stm_inode_handle *
+handle_find_locked(const stm_inode_index *idx, uint64_t dataset_id,
+                   uint64_t ino) {
+    struct stm_inode_handle *h =
+        idx->handle_buckets[handle_bucket(dataset_id, ino)];
+    while (h && (h->dataset_id != dataset_id || h->ino != ino)) h = h->next;
+    return h;
+}
+
+/* Turns one refcount of the caller's into an open. Caller holds
+ * idx->lock. */
+static stm_status handle_open_locked(stm_inode_index *idx,
+                                     struct stm_inode_handle *h) {
+    if (h->opens == UINT32_MAX) {
+        handle_release_locked(idx, h);
+        return STM_EOVERFLOW;
+    }
+    if (handle_held(h)) handle_release_locked(idx, h);
+    h->opens++;
+    return STM_OK;
+}
+
+static void in_anon_release_locked(stm_inode_index *idx, uint64_t dataset_id,
+                                   uint64_t ino) {
+    struct stm_inode_handle *h = handle_find_locked(idx, dataset_id, ino);
+    if (!h || !h->anon_hold) return;
+    h->anon_hold = false;
+    if (!handle_held(h)) handle_release_locked(idx, h);
 }
 
 /* Common pin body. `shared` selects the rwlock side: false = exclusive
