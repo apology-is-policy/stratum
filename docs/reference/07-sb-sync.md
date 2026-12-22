@@ -1015,6 +1015,21 @@ first record went answers `STM_EWEDGED` and the sync wedges.
    carries: beside the device a remove left, which did not take it, the roster before is
    picked too, and its refusal refused the scan (roster_rest_own_buggy.cfg). An open that
    writes claims two gens then (step 5).
+   What stands unseen may be another roster's (`sync_unseen_at`, OPEN-BUGS (fc), (fd)). A
+   roster change's final that was cut, a later open can put on a quorum of the new roster,
+   and its claim one gen up on another; from that claim on the tree below is freed. Where
+   this roster has an even number of live devices, half of them are such a quorum: of the
+   roster less one device, or, beside a device added, of the roster with one more. So half
+   of them unread at a gen and at the next refuse, here and two gens above a final at
+   rest, where a quorum was asked before and the pick mounted the freed tree
+   (roster_less_top_buggy.cfg, roster_less_rest_buggy.cfg; test
+   a_cut_removes_damaged_slots_count). Half is more than an even number tolerates. Of a
+   pair, whose one torn slot would refuse every open, only where a device is handed in that
+   the roster does not name and that does not read there or does not scan
+   (roster_far_top_buggy.cfg, roster_far_rest_buggy.cfg; test
+   an_added_devices_damaged_slot_counts). That device not handed in, or a remove from two
+   to one, the disks read as a pair with old damage, and open: hand in every device of the
+   pool.
    A roster of one live device is asked above its newest only where a device
    beside it shows a newer gen (`sync_far`). With no other to ask, a power loss in
    its own final would leave a pool that never opens. A newer gen beside it is an
@@ -1340,7 +1355,8 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      answered read-only (STM_EROFS; REMOVED and FAULTED slots are not
      written, so not counted): mount read-only, auth_gen stays the durable
      gen (a device that took the claim keeps a copy at claim_gen that no
-     quorum makes authoritative).
+     quorum makes authoritative; of the two claims at rest a quorum may have
+     the first, which names the same trees).
      Else refuse the open (STM_EQUORUM; with no device confirming and
      none answering read-only, the error a device returned).
 6. stm_keyschema_load_at(&ub_key_schema.ks_root, ks_version)

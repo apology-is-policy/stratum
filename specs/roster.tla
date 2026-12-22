@@ -385,6 +385,34 @@ Unsure(X, H, g) ==
               I == IF ScanReadsAll THEN H ELSE H \cap X
           IN  Possible(R, I, g, c) - Cardinality(HidAt(R, I, g)) < Q(R)
 AnyAt(X, H, g) == PossAt(X, H, g) # {} \/ Unseen(X, H, g)
+\* OPEN-BUGS (fc), (fd): or by a quorum, none of X's, of a roster one change away from X:
+\* half of X's devices, where X has an even number, are one of X less a device, and beside
+\* a device added one of X and that. Of a pair, only where a device is handed in that may
+\* be the one added, or one torn slot of it would refuse every open: X does not name it,
+\* and it does not read there. One X names as removed holds nothing later than X
+\* (Before: a roster with d was written before X was).
+Before(X, d) ==
+    \E c \in 1..MaxC : /\ d \in croster[c]
+                       /\ \A c2 \in 1..MaxC : croster[c2] = X => c < c2
+UnseenOne(X, H, g) ==
+    LET n == Cardinality(X)
+        c == Cardinality(Unk(X, H)) + Cardinality(HidAt(X, H, g))
+    IN  /\ g \in 1..MaxGen /\ n % 2 = 0 /\ 2 * c >= n
+        /\ \/ n > 2
+           \/ /\ ScanReadsAll
+              /\ \E d \in H \ X : (Hid(d, g) \/ ~RingReads(d)) /\ ~Before(X, d)
+\* Short of both rosters' quorums when it was cut, the change's final was put on the new
+\* one's by an open, and the open's claim of the gen after freed the tree below: so both
+\* gens are asked.
+UnseenChange(X, H, g) ==
+    \/ Unseen(X, H, g)
+    \/ /\ UnseenOne(X, H, g) /\ g < MaxGen
+       /\ Unseen(X, H, g + 1) \/ UnseenOne(X, H, g + 1)
+\* Asked of the gen a pick takes (UnseenTop <- Unseen: roster_far_top_buggy,
+\* roster_less_top_buggy) and of the gen above one it passes over (UnseenRest <- Unseen:
+\* roster_far_rest_buggy, roster_less_rest_buggy).
+UnseenTop(X, H, g) == UnseenChange(X, H, g)
+UnseenRest(X, H, g) == UnseenChange(X, H, g)
 \* OPEN-BUGS (fa), quorum.tla RestsAtFinal: a quorum of X holds, as read, a final of n,
 \* whichever roster it carries; what the devices handed in show at n + 1 is no final and
 \* names its tree, and as many slots there do not read as could have acknowledged one
@@ -396,13 +424,13 @@ RestsOn(X, H, n, own) ==
     LET I == IF ScanReadsAll THEN H ELSE H \cap X
         Shows(g) == { Slot(d, g) : d \in { e \in I : RingReads(e) /\ Slot(e, g) # 0 } }
     IN  /\ Cardinality(X) > 1 /\ n > 0 /\ n + 2 <= MaxGen
-        /\ n + 1 >= NewestRead(X, H) /\ Unseen(X, H, n + 1)
+        /\ n + 1 >= NewestRead(X, H) /\ UnseenTop(X, H, n + 1)
         /\ Shows(n + 2) = {}
         /\ \E c \in HeldAt(X, H, n) :
               /\ IsFinal(c) /\ Cardinality(HoldersOf(X, H, n, c)) >= Q(X)
               /\ own => croster[c] = X
               /\ \A c2 \in Shows(n + 1) : ~IsFinal(c2) /\ SameTree(c, c2)
-        /\ Cardinality(Unk(X, H)) + Cardinality(HidAt(X, H, n + 2)) < Q(X)
+        /\ ~UnseenRest(X, H, n + 2)
 RestsAtFinal(X, H, n) == RestsOn(X, H, n, FALSE)
 RestsOwn(X, H, n) == RestsOn(X, H, n, TRUE)
 RestsNever(X, H, n) == FALSE
@@ -410,15 +438,18 @@ Rests(X, H, n) == RestsNever(X, H, n)
 RestTwice == TRUE
 TopG(X, H) ==
     MaxOf({ g \in VQG(X, H)..LookTo(X, H) :
-              g = VQG(X, H) \/ (AnyAt(X, H, g) /\ ~Rests(X, H, g - 1)) })
+              \/ g = VQG(X, H)
+              \/ /\ PossAt(X, H, g) # {} \/ UnseenTop(X, H, g)
+                 /\ ~Rests(X, H, g - 1) })
 \* The open that takes gen a passes over one a commit may stand at.
 PassesOver(X, H, a) == Rests(X, H, a)
 PickGen(X, H) == IF NewestPossible THEN TopG(X, H) ELSE VQG(X, H)
 \* (ej) The gen whose content the open mounts: a when a content there
 \* could have been acknowledged, else the newest gen below a where one
-\* could have been (0: none, the pick refuses).
+\* could have been (0: none, the pick refuses). Not below an a above VQG: that was
+\* taken for what may stand there.
 TreeG(X, H, a) ==
-    IF ~StepDown THEN a
+    IF ~StepDown \/ (NewestPossible /\ a > VQG(X, H)) THEN a
     ELSE MaxOf({ g \in 0..a : g = 0 \/ AnyAt(X, H, g) })
 \* The gen content c was written at: each write is its own content.
 CGen(c) == CHOOSE g \in 1..MaxGen : \E d \in Dev : ring[d][g] = c
@@ -445,6 +476,7 @@ Pick(X, H) ==
         okq == /\ Cardinality(Rd(X, H)) >= Q(X)
                /\ (NewestPossible \/ a = High(X, H))
                /\ tg > 0 /\ ~Unseen(X, H, tg) /\ ~Unsure(X, H, tg)
+               /\ StepDown => PossAt(X, H, tg) # {}
                /\ \A d \in Rd(X, H) : DevGen(d) <= a + 1
     IN
     IF ~okq THEN NONE

@@ -67,7 +67,7 @@ chapter as specs get wider cross-reference tables).
 | `slate.tla` | 9 | The slate daemon's synthetic files (`docs/SLATE-DESIGN.md`): `/version` only grows, events are dispatched in the order written (`EventFIFO`), and `connected`, the socket and each panel's path change together (`ConnectionAtomic`, `PanelPathConsistent`). | 153 distinct states | `slate_version_decrements_buggy.cfg`, `slate_event_reorder_buggy.cfg`, `slate_connection_split_buggy.cfg`, `slate_disconnect_keeps_path_buggy.cfg` |
 
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
-(2026-12-22: 417 cfgs over 57 modules, 168 clean and 249 mutants and
+(2026-12-22: 423 cfgs over 59 modules, 170 clean and 253 mutants and
 witnesses; 41 HEAVY, 4 of them RELEASE). Each push runs every cfg but
 the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
 names and `TypeOK` alone, so the workers' order picks no other; a "fires X
@@ -458,7 +458,16 @@ the open answering at rest. `quorum_rest_off_buggy`, the open before, fails `Res
 same over a scan, the commit a remove or a plain one: `roster_rest.cfg` (a pair out of
 three) and `roster_rest_three.cfg` (three, from one orphan final) hold, and a roster that
 rests on its own finals alone (`RestsOwn`, `roster_rest_own_buggy`) fails `RestAnswers`,
-one claim (`roster_rest_oneclaim_buggy`) `MountIntact`. `ubcopies_rest.tla` has it for the
+one claim (`roster_rest_oneclaim_buggy`) `MountIntact`. `UnseenChange` (OPEN-BUGS
+(fc), (fd)): what stands unseen may be on a quorum of a roster one change away, which is
+half of an even roster's devices, at the gen asked and at the next. Two modules start from
+a change that was cut and that an open then went on from, any slots damaged since, and take
+no step: the scan of all the devices never answers the tree that open freed, and with one
+device damaged it answers. `roster_far.tla`: a pair adds a third (`FarKept`; 6,144 states);
+`roster_less.tla`: four remove one (`LessKept`; 16,384 states). Asked at the gen above a rest
+alone (`UnseenTop <- Unseen`, `roster_far_top_buggy`, `roster_less_top_buggy`) or at the gen
+taken alone (`UnseenRest <- Unseen`, `roster_far_rest_buggy`, `roster_less_rest_buggy`),
+each fails. `ubcopies_rest.tla` has the rest for the
 copies of a slot (below).
 `SettleTies` (OPEN-BUGS (ex)): a claim, a level and a reservation of one gen count as
 one content where they name one tree (`Alike`), and of contents that could each have

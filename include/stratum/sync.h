@@ -499,7 +499,9 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
  *                than one gen past the answer's gen (a write no roster
  *                read takes); or none is accepted and a device was past
  *                one's pick. Hand in every device of the pool you have: a
- *                device no roster read names cannot vote.
+ *                device no roster read names cannot vote, and one an add
+ *                brought says, unreadable too, that a commit may stand on
+ *                it: left out, a tree that commit freed can be the answer.
  *   STM_ECORRUPT none is accepted and no device was past one, or a roster
  *                read names a device in two slots.
  *   otherwise    a roster's pick refused (stm_sync_open_ex's refusals:
