@@ -8175,6 +8175,20 @@ static void oc_phase_b(uint8_t type, uint16_t tag, void *arg)
     pthread_mutex_unlock(&oc_mu);
 }
 
+/* An op that never lets the session go parks nowhere: 5 s, then false. */
+static bool oc_parks(void)
+{
+    struct timespec by;
+    clock_gettime(CLOCK_REALTIME, &by);
+    by.tv_sec += 5;
+    pthread_mutex_lock(&oc_mu);
+    int e = 0;
+    while (!oc_parked && e == 0) e = pthread_cond_timedwait(&oc_cv, &oc_mu, &by);
+    const bool parked = oc_parked;
+    pthread_mutex_unlock(&oc_mu);
+    return parked;
+}
+
 /* Runs `op` (its tag 77) on session 1, parked in its unlocked phase while
  * fid 103 is opened. */
 static void oc_open_under(gap_fix *gf, gap_op *op, uint32_t flags)
@@ -8186,9 +8200,7 @@ static void oc_open_under(gap_fix *gf, gap_op *op, uint32_t flags)
     stm_9p_server_set_test_hooks(oc_phase_b, NULL);
     pthread_t th;
     STM_ASSERT_EQ(pthread_create(&th, NULL, gap_op_run, op), 0);
-    pthread_mutex_lock(&oc_mu);
-    while (!oc_parked) pthread_cond_wait(&oc_cv, &oc_mu);
-    pthread_mutex_unlock(&oc_mu);
+    STM_ASSERT_TRUE(oc_parks());
     STM_ASSERT_EQ(oc_lopen(gf->s1, 103, flags, NULL), STM_9P_RLOPEN);
     pthread_mutex_lock(&oc_mu);
     oc_go = true;
@@ -8212,6 +8224,57 @@ STM_TEST(p9_two_opens_of_one_fid_hold_one) {
     oc_write_read(gf.s1, 103, 0, "once");
     oc_clunk(gf.s1, 103);
     STM_ASSERT_EQ(oc_state(&gf, gf.ino_x), 0);
+    free(op);
+    gap_fix_down(&gf);
+}
+
+/* An op the pool has no room for frees orphans first, which can take long: a
+ * session goes on with other fids beside a reflink, a fallocate, and the clunk
+ * that writes an attribute. */
+STM_TEST(p9_an_op_that_may_free_orphans_leaves_its_session_free) {
+    gap_fix gf;
+    gap_fix_up(&gf, "9p_oc_free");
+    static const uint8_t data[8192] = { 7 };
+    const uint64_t src = mk_file(gf.fs, 1, "src"), dst = mk_file(gf.fs, 1, "dst");
+    STM_ASSERT_OK(stm_fs_write(gf.fs, 1, src, 0, data, sizeof data));
+    walk_to(gf.s1, 100, 103, "src");
+    walk_to(gf.s1, 100, 104, "src");
+    walk_to(gf.s1, 100, 105, "dst");
+    gap_op *op = calloc(1, sizeof *op);
+    struct stm_inode_value v;
+
+    op->sz = build_treflink(op->req, 77, 104, 105);
+    oc_open_under(&gf, op, STM_9P_O_RDONLY);
+    STM_ASSERT_EQ(op->resp[4], STM_9P_RREFLINK);
+    STM_ASSERT_OK(stm_fs_stat(gf.fs, 1, dst, &v));
+    STM_ASSERT_EQ(stm_load_le64(v.si_size), (uint64_t)sizeof data);
+    STM_ASSERT_EQ(load_u32(op->resp + 8), stm_load_le32(v.si_cvers));
+
+    oc_clunk(gf.s1, 103);
+    walk_to(gf.s1, 100, 103, "src");
+    op->sz = build_tfallocate(op->req, 77, 105, 0, 0, UINT64_C(1) << 20);
+    oc_open_under(&gf, op, STM_9P_O_RDONLY);
+    STM_ASSERT_EQ(op->resp[4], STM_9P_RFALLOCATE);
+    STM_ASSERT_OK(stm_fs_stat(gf.fs, 1, dst, &v));
+    STM_ASSERT_EQ(stm_load_le64(v.si_size), UINT64_C(1) << 20);
+
+    /* An unlinked file's attribute: its open ends only after it is written,
+     * or there is no file to write it to. */
+    gap_unlink_x(&gf);
+    uint8_t req[256], *resp = malloc(RBUF);
+    STM_ASSERT_EQ(oc_do(gf.s1, req, build_txattrcreate(req, 5, 101, "user.a", 4,
+                                                       0), resp),
+                  STM_9P_RXATTRCREATE);
+    STM_ASSERT_EQ(oc_do(gf.s1, req, build_twrite(req, 6, 101, 0, "once", 4),
+                        resp), STM_9P_RWRITE);
+    oc_clunk(gf.s1, 103);
+    walk_to(gf.s1, 100, 103, "src");
+    op->sz = build_tclunk(op->req, 77, 101);
+    oc_open_under(&gf, op, STM_9P_O_RDONLY);
+    STM_ASSERT_EQ(op->resp[4], STM_9P_RCLUNK);
+    STM_ASSERT_EQ(oc_state(&gf, gf.ino_x), 0);
+    oc_clunk(gf.s1, 103);
+    free(resp);
     free(op);
     gap_fix_down(&gf);
 }

@@ -1569,28 +1569,39 @@ static stm_status h_clunk(stm_9p_server *s,
      * size means the client gave up mid-write or sent the wrong size;
      * we discard the buffered bytes (no commit). On commit failure the
      * fid is still released (per .L semantics — Tclunk always frees the
-     * fid); the error is surfaced via Rlerror. */
-    stm_status commit_rc = STM_OK;
-    if (f->kind == P9_FID_AUX_XATTR && f->is_xattr_create) {
-        if (f->xattr_buf_len == f->xattr_expected_size && f->xattr_name) {
-            /* R92 P3-2: use the wire-supplied name_len, not strlen
-             * (which would truncate embedded NULs). */
-            commit_rc = stm_fs_setxattr_if_gen(s->fs, f->dataset_id, f->ino,
-                                          f->cached_gen,
-                                          (const uint8_t *)f->xattr_name,
-                                          f->xattr_name_len,
-                                          f->xattr_buf,
-                                          (uint32_t)f->xattr_buf_len,
-                                          f->xattr_create_flags,
-                                          /*out_replaced=*/NULL);
-        }
+     * fid); the error is surfaced via Rlerror. Both it and the drop of
+     * the open may free orphans, which can take long, so they run without
+     * the lock, on what the fid owned; the open goes last, for the
+     * attribute may be an unlinked file's. */
+    p9_fid was = { .kind = P9_FID_FREE };
+    if (f->kind == P9_FID_AUX_XATTR && f->is_xattr_create &&
+        f->xattr_buf_len == f->xattr_expected_size && f->xattr_name) {
+        was = *f;
+        f->xattr_name = NULL;
+        f->xattr_buf  = NULL;
     }
-
+    const bool commit = was.kind != P9_FID_FREE;
+    stm_status commit_rc = STM_OK;
     fid_open closed = fid_release_locked(s, f);
-    if (closed.held) {
-        must_unlock(&s->lock);
+    if (closed.held || commit) {
+        phase_b_enter(s, STM_9P_TCLUNK, tag);
+        /* R92 P3-2: the wire-supplied name_len, not strlen (which would
+         * truncate embedded NULs). */
+        if (commit)
+            commit_rc = stm_fs_setxattr_if_gen(s->fs, was.dataset_id, was.ino,
+                                               was.cached_gen,
+                                               (const uint8_t *)was.xattr_name,
+                                               was.xattr_name_len,
+                                               was.xattr_buf,
+                                               (uint32_t)was.xattr_buf_len,
+                                               was.xattr_create_flags,
+                                               /*out_replaced=*/NULL);
         fid_open_drop(s, closed);
         must_lock(&s->lock);
+    }
+    if (commit) {
+        free(was.xattr_name);
+        free(was.xattr_buf);
     }
 
     if (commit_rc != STM_OK)
@@ -4615,45 +4626,49 @@ static stm_status h_reflink(stm_9p_server *s,
         return reply_rlerror(resp, resp_cap, resp_len, tag,
                               STM_9P_ECODE_EINVAL);
 
-    /* fid.tla::IOReject gate on both fids. */
-    stm_status vrc = verify_fid_fresh(s, sf, NULL);
-    if (vrc != STM_OK)
-        return reply_rlerror_status(resp, resp_cap, resp_len, tag, vrc);
-    vrc = verify_fid_fresh(s, df, NULL);
-    if (vrc != STM_OK)
-        return reply_rlerror_status(resp, resp_cap, resp_len, tag, vrc);
-
-    /* stm_fs_reflink enforces: src and dst are regular files; dst is
-     * empty (size == 0 + no extents); same dataset (else STM_EXDEV);
-     * etc. */
+    /* (a) snapshot + pin both (they may be one). */
+    const uint64_t sds = sf->dataset_id, sino = sf->ino, sgen = sf->cached_gen;
+    const uint64_t dds = df->dataset_id, dino = df->ino, dgen = df->cached_gen;
     uint64_t qpath = 0;
-    stm_status rc = qid_path(s, df->dataset_id, df->ino, &qpath);
+    stm_status rc = qid_path(s, dds, dino, &qpath);
     if (rc != STM_OK)
         return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
-    rc = stm_fs_reflink_if_gen(s->fs,
-                               sf->dataset_id, sf->ino,
-                               sf->cached_gen,
-                               df->dataset_id, df->ino,
-                               df->cached_gen);
-    if (rc != STM_OK)
-        return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
+    fid_pin_locked(sf);
+    fid_pin_locked(df);
+    phase_b_enter(s, STM_9P_TREFLINK, tag);
 
-    /* Re-stat dst to refresh cached_cvers + emit the post-reflink qid.
-     * The reflink bumped dst's si_cvers (its content changed), so
-     * qid.version advances — the guest cache invalidates. */
+    /* (b) unlocked: a pool with no room may free orphans first. fid.tla::
+     * IOReject gate on both fids. stm_fs_reflink enforces: src and dst are
+     * regular files; dst is empty (size == 0 + no extents); same dataset
+     * (else STM_EXDEV); etc. The re-stat of dst is for its cached_cvers and
+     * the post-reflink qid: the reflink bumped dst's si_cvers (its content
+     * changed), so qid.version advances — the guest cache invalidates. */
     struct stm_inode_value iv;
-    rc = restat_fresh(s->fs, df->dataset_id, df->ino, df->cached_gen, &iv);
+    rc = verify_fresh_snapshot(s->fs, sds, sino, sgen, NULL);
+    if (rc == STM_OK) rc = verify_fresh_snapshot(s->fs, dds, dino, dgen, NULL);
+    if (rc == STM_OK)
+        rc = stm_fs_reflink_if_gen(s->fs, sds, sino, sgen, dds, dino, dgen);
+    if (rc == STM_OK) rc = restat_fresh(s->fs, dds, dino, dgen, &iv);
+
+    /* (c) under s->lock, for the fid that still is that file's. */
+    must_lock(&s->lock);
+    if (rc == STM_OK && df->kind == P9_FID_NODE && df->dataset_id == dds &&
+        df->ino == dino && df->cached_gen == dgen) {
+        df->cached_cvers = qid_version(&iv);
+        df->qid_type     = qid_type_from_mode(stm_load_le32(iv.si_mode));
+    }
+    fid_unpin_locked(s, df);
+    fid_unpin_locked(s, sf);
     if (rc != STM_OK)
         return reply_rlerror_status(resp, resp_cap, resp_len, tag, rc);
-    df->cached_cvers = qid_version(&iv);
-    df->qid_type     = qid_type_from_mode(stm_load_le32(iv.si_mode));
 
     uint32_t need = STM_9P_HDR_SIZE + STM_9P_QID_SIZE;
     if (resp_cap < need) { *resp_len = 0; return STM_EINVAL; }
     uint8_t *wp = resp + 4;
     *wp++ = STM_9P_RREFLINK;
     p9l_p16(wp, tag); wp += 2;
-    p9l_pqid(wp, df->qid_type, df->cached_cvers, qpath);
+    p9l_pqid(wp, qid_type_from_mode(stm_load_le32(iv.si_mode)),
+             qid_version(&iv), qpath);
     wp += STM_9P_QID_SIZE;
     resp_finish(resp, resp_len, wp);
     return STM_OK;
@@ -4692,22 +4707,28 @@ static stm_status h_fallocate(stm_9p_server *s,
     if (f->kind != P9_FID_NODE)
         return reply_rlerror(resp, resp_cap, resp_len, tag,
                               STM_9P_ECODE_EINVAL);
-    stm_status vrc = verify_fid_fresh(s, f, NULL);
-    if (vrc != STM_OK)
-        return reply_rlerror_status(resp, resp_cap, resp_len, tag, vrc);
 
-    /* Defensive flag mask pre-check (fs also validates). Any bit
-     * outside STM_FS_FALLOC_MASK is rejected with EINVAL. */
-    if ((flags & ~(uint32_t)STM_FS_FALLOC_MASK) != 0u)
-        return reply_rlerror(resp, resp_cap, resp_len, tag,
-                              STM_9P_ECODE_EINVAL);
-
-    stm_status rc = stm_fs_fallocate_if_gen(s->fs, f->dataset_id, f->ino,
-                                            f->cached_gen,
-                                            offset, length, flags);
-    if (rc != STM_OK)
-        return reply_rlerror(resp, resp_cap, resp_len, tag,
-                             size_status_to_errno(rc));
+    /* (a) snapshot + pin; (b) unlocked: a pool with no room may free
+     * orphans first; (c) unpin. No fid field changes. */
+    const uint64_t ds = f->dataset_id, ino = f->ino, gen = f->cached_gen;
+    fid_pin_locked(f);
+    phase_b_enter(s, STM_9P_TFALLOCATE, tag);
+    uint32_t ecode = 0;
+    stm_status rc = verify_fresh_snapshot(s->fs, ds, ino, gen, NULL);
+    if (rc != STM_OK) {
+        ecode = status_to_errno(rc);
+    } else if ((flags & ~(uint32_t)STM_FS_FALLOC_MASK) != 0u) {
+        /* Defensive flag mask pre-check (fs also validates). */
+        ecode = STM_9P_ECODE_EINVAL;
+    } else {
+        rc = stm_fs_fallocate_if_gen(s->fs, ds, ino, gen, offset, length,
+                                     flags);
+        if (rc != STM_OK) ecode = size_status_to_errno(rc);
+    }
+    must_lock(&s->lock);
+    fid_unpin_locked(s, f);
+    if (ecode)
+        return reply_rlerror(resp, resp_cap, resp_len, tag, ecode);
 
     uint32_t need = STM_9P_HDR_SIZE;
     if (resp_cap < need) { *resp_len = 0; return STM_EINVAL; }
