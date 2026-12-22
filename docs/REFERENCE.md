@@ -684,9 +684,8 @@ checkpoint records below remain historical.
     /R84 P3-1 gate; caller must transition src to EXTENT mode first
     (write > STM_INODE_INLINE_MAX = 100 bytes).
   - `stm_9p_fallocate(c, fid, flags, off, len)` — flags match
-    `<linux/falloc.h>` verbatim. INLINE files refuse fallocate-grow
-    past 100-byte cap with STM_ERANGE (by-design); callers write
-    > 100 bytes first to transition to EXTENT mode.
+    `<linux/falloc.h>` verbatim. A file whose bytes are in its inode
+    takes every one; growing past the inode moves it to an extent.
   - `stm_9p_fadvise(c, fid, off, len, advice)` — advice matches
     `<linux/fadvise.h>` generic. v2.0 server treats as inode-
     granularity hint.
