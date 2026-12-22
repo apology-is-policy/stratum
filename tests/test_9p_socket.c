@@ -18,6 +18,7 @@
 #include <stratum/9p.h>
 #include <stratum/block.h>
 #include <stratum/fs.h>
+#include <stratum/inode.h>
 #include <stratum/listen.h>
 #include <stratum/stratumd.h>
 #include <stratum/super.h>
@@ -40,6 +41,8 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "../src/cmd/stratumd/fs_pool.h"
 
 /* ────────────────────────────────────────────────────────────────────── */
 /* Wire helpers (mirror the test_9p ones — separate file to keep the    */
@@ -1389,5 +1392,351 @@ STM_TEST(p9_socket_a_request_already_sent_when_the_reading_side_is_shut) {
     close(p[0]);
     close(p[1]);
 }
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+/* ────────────────────────────────────────────────────────────────────── */
+/* A stop whose clients stay, where a connection has the one descriptor.  */
+/* ────────────────────────────────────────────────────────────────────── */
+
+/* A whole daemon that takes no second descriptor, over a pool with one file,
+ * "gone". `workers` 1 is the serial loop. */
+typedef struct {
+    failing_run run;
+    pthread_t   tid;
+    atomic_bool stop;
+    char        dir[256], fs_sock[272], ctl_sock[272];
+    uint64_t    root, gone_ino;
+    uint64_t    stop_ms;    /* when the stop was asked */
+} stay_fix;
+
+static uint64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static void stay_start(stay_fix *f, uint32_t workers)
+{
+    memset(f, 0, sizeof *f);
+    make_tmp("9p_sock_stay");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1u, 0777u, getuid(), getgid(), &f->root));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1u, f->root, (const uint8_t *)"gone", 4,
+                                     S_IFREG | 0644u, getuid(), getgid(), &f->gone_ino));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    snprintf(f->dir, sizeof f->dir, "%s/stm_socktest_stay_XXXXXX", stm_test_dir());
+    STM_ASSERT_TRUE(mkdtemp(f->dir) != NULL);
+    snprintf(f->fs_sock, sizeof f->fs_sock, "%s/fs.sock", f->dir);
+    snprintf(f->ctl_sock, sizeof f->ctl_sock, "%s/ctl.sock", f->dir);
+    atomic_init(&f->stop, false);
+    atomic_init(&f->run.done, false);
+    f->run.opts.fs_path         = g_tmp_path;
+    f->run.opts.keyfile_path    = g_key_path;
+    f->run.opts.socket_path     = f->fs_sock;
+    f->run.opts.ctl_socket_path = f->ctl_sock;
+    f->run.opts.stop_flag       = &f->stop;
+    f->run.opts.fs_workers      = workers;
+    stm_stratumd_test_one_descriptor = true;
+    STM_ASSERT_EQ(pthread_create(&f->tid, NULL, failing_run_thread, &f->run), 0);
+}
+
+static int stay_client(const char *path)
+{
+    int fd = -1;
+    for (int i = 0; i < 20 && fd < 0; i++) fd = connect_client(path);
+    STM_ASSERT_TRUE(fd >= 0);
+    STM_ASSERT_EQ(do_handshake(fd, /*fid=*/100), 0);
+    return fd;
+}
+
+static void stay_ask_stop(stay_fix *f)
+{
+    f->stop_ms = now_ms();
+    atomic_store_explicit(&f->stop, true, memory_order_release);
+}
+
+/* Waits for the daemon's end with every client still connected, and says how long
+ * after the asking it came. A run still going after ten seconds cannot be joined. */
+static uint64_t stay_ended(stay_fix *f, const char *what)
+{
+    for (int i = 0; i < 1000 && !atomic_load(&f->run.done); i++) usleep(10 * 1000);
+    if (!atomic_load(&f->run.done)) {
+        fprintf(stderr, "  FAIL %s: the daemon has not stopped after 10 s\n", what);
+        _exit(1);
+    }
+    uint64_t took = now_ms() - f->stop_ms;
+    pthread_join(f->tid, NULL);
+    stm_stratumd_test_one_descriptor = false;
+    printf("  %s: stopped after %llu ms\n", what, (unsigned long long)took);
+    STM_ASSERT_EQ((int)f->run.rc, (int)STM_OK);
+    return took;
+}
+
+static void stay_cleanup(stay_fix *f)
+{
+    STM_ASSERT_EQ(rmdir(f->dir), 0);
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
+static uint8_t *put_name(uint8_t *p, const char *name)
+{
+    uint16_t n = (uint16_t)strlen(name);
+    pack_u16(p, n);
+    memcpy(p + 2, name, n);
+    return p + 2 + n;
+}
+
+static uint32_t frame_done(uint8_t *buf, const uint8_t *end, uint8_t type, uint16_t tag)
+{
+    uint32_t sz = (uint32_t)(end - buf);
+    pack_u32(buf, sz);
+    buf[4] = type;
+    pack_u16(buf + 5, tag);
+    return sz;
+}
+
+static uint32_t build_getattr(uint8_t *buf, uint16_t tag, uint32_t fid)
+{
+    pack_u32(buf + 7, fid);
+    pack_u32(buf + 11, 0x7ffu);
+    pack_u32(buf + 15, 0u);
+    return frame_done(buf, buf + 19, STM_9P_TGETATTR, tag);
+}
+
+static uint32_t build_mkdir(uint8_t *buf, uint16_t tag, uint32_t dfid, const char *name)
+{
+    pack_u32(buf + 7, dfid);
+    uint8_t *p = put_name(buf + 11, name);
+    pack_u32(p, 0755u);
+    pack_u32(p + 4, (uint32_t)getgid());
+    return frame_done(buf, p + 8, STM_9P_TMKDIR, tag);
+}
+
+/* The answer's type, or a negative errno where the connection ended. */
+static int ask(int fd, const uint8_t *req, uint32_t len)
+{
+    uint8_t  resp[1024];
+    uint32_t rlen = 0;
+    int rc = send_msg(fd, req, len);
+    if (rc == 0) rc = recv_msg(fd, resp, sizeof resp, &rlen);
+    return rc == 0 ? resp[4] : rc;
+}
+
+/* Opens "gone" and unlinks it: the open is then all that keeps it. */
+static void open_and_unlink_gone(int fd)
+{
+    uint8_t buf[128];
+    pack_u32(buf + 7, 100u);
+    pack_u32(buf + 11, 101u);
+    pack_u16(buf + 15, 1u);
+    uint8_t *p = put_name(buf + 17, "gone");
+    STM_ASSERT_EQ(ask(fd, buf, frame_done(buf, p, STM_9P_TWALK, 3)), STM_9P_RWALK);
+    pack_u32(buf + 7, 101u);
+    pack_u32(buf + 11, 0u);
+    STM_ASSERT_EQ(ask(fd, buf, frame_done(buf, buf + 15, STM_9P_TLOPEN, 3)), STM_9P_RLOPEN);
+    pack_u32(buf + 7, 100u);
+    p = put_name(buf + 11, "gone");
+    pack_u32(p, 0u);
+    STM_ASSERT_EQ(ask(fd, buf, frame_done(buf, p + 4, STM_9P_TUNLINKAT, 3)), STM_9P_RUNLINKAT);
+}
+
+/* The pool as the daemon left it: whether `name` is there, and whether anything of
+ * "gone" is, by its number. */
+static void pool_after(const stay_fix *f, const char *name, bool *has, bool *gone_kept)
+{
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    uint64_t ino = 0;
+    struct stm_inode_value v = {0};
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    *has = stm_fs_lookup(fs, 1u, f->root, (const uint8_t *)name, (uint8_t)strlen(name),
+                         &ino) == STM_OK;
+    *gone_kept = stm_fs_stat(fs, 1u, f->gone_ino, &v) == STM_OK;
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+}
+
+/* Where a request stands while the daemon is at work on it. */
+static atomic_bool g_park, g_parked;
+static void park_mkdir(uint8_t type)
+{
+    if (type != STM_9P_TMKDIR) return;
+    atomic_store(&g_parked, true);
+    while (atomic_load(&g_park)) usleep(1000);
+}
+static void park_mkdir_pool(void *arg, uint16_t tag, uint8_t type)
+{
+    (void)arg; (void)tag;
+    park_mkdir(type);
+}
+static void park_on(void)
+{
+    static const stm_fs_pool_test_hooks hooks = { .pre_handle = park_mkdir_pool };
+    atomic_store(&g_parked, false);
+    atomic_store(&g_park, true);
+    stm_stratumd_test_in_request = park_mkdir;
+    stm_fs_pool_set_test_hooks(&hooks);
+}
+static void park_off(void)
+{
+    stm_stratumd_test_in_request = NULL;
+    stm_fs_pool_set_test_hooks(NULL);
+}
+
+static const uint32_t stay_workers[] = { 1u, 4u };
+
+/* Clients of the fs and of /ctl/ that stay, and say nothing, do not hold a stop
+ * up. What each left open goes as it goes when a client leaves: an unlinked file
+ * held by an open alone is freed, not left for a later mount to find. What such a
+ * client sends afterwards has no answer. */
+STM_TEST(p9_socket_a_stop_does_not_wait_for_clients_that_stay) {
+    for (int leg = 0; leg < 2; leg++) {
+        stay_fix f;
+        stay_start(&f, stay_workers[leg]);
+        int fd  = stay_client(f.fs_sock);
+        int ctl = stay_client(f.ctl_sock);
+        open_and_unlink_gone(fd);
+        stay_ask_stop(&f);
+        (void)stay_ended(&f, leg ? "idle clients, pool" : "idle clients, serial");
+
+        uint8_t buf[64];
+        void (*was)(int) = signal(SIGPIPE, SIG_IGN);
+        STM_ASSERT_TRUE(ask(fd, buf, build_getattr(buf, 5, 100u)) < 0);
+        STM_ASSERT_TRUE(ask(ctl, buf, build_getattr(buf, 5, 100u)) < 0);
+        (void)signal(SIGPIPE, was);
+        close(fd);
+        close(ctl);
+        bool has = true, gone_kept = true;
+        pool_after(&f, "gone", &has, &gone_kept);
+        STM_ASSERT_FALSE(has);
+        STM_ASSERT_FALSE(gone_kept);
+        stay_cleanup(&f);
+    }
+}
+
+/* A request in hand when the stop comes is finished and answered. Another client
+ * that keeps asking meanwhile is not served on: its connection ends. */
+STM_TEST(p9_socket_a_stop_answers_the_request_in_hand) {
+    for (int leg = 0; leg < 2; leg++) {
+        stay_fix f;
+        stay_start(&f, stay_workers[leg]);
+        int fd    = stay_client(f.fs_sock);
+        int other = stay_client(f.fs_sock);
+        uint8_t buf[128];
+        uint32_t rlen = 0;
+        park_on();
+        STM_ASSERT_EQ(send_msg(fd, buf, build_mkdir(buf, 7, 100u, "kept")), 0);
+        while (!atomic_load(&g_parked)) usleep(1000);
+        stay_ask_stop(&f);
+
+        void (*was)(int) = signal(SIGPIPE, SIG_IGN);
+        int got = STM_9P_RGETATTR, answers = 0;
+        while (got == STM_9P_RGETATTR && now_ms() - f.stop_ms < 1500u) {
+            got = ask(other, buf, build_getattr(buf, 5, 100u));
+            answers++;
+            usleep(1000);
+        }
+        (void)signal(SIGPIPE, was);
+        printf("  the other client: %d requests, the last %d\n", answers, got);
+        STM_ASSERT_TRUE(got < 0);
+        STM_ASSERT_FALSE(atomic_load(&f.run.done));
+
+        atomic_store(&g_park, false);
+        STM_ASSERT_EQ(recv_msg(fd, buf, sizeof buf, &rlen), 0);
+        STM_ASSERT_EQ(buf[4], STM_9P_RMKDIR);
+        (void)stay_ended(&f, leg ? "a request in hand, pool" : "a request in hand, serial");
+        park_off();
+        close(fd);
+        close(other);
+        bool has = false, gone_kept = false;
+        pool_after(&f, "kept", &has, &gone_kept);
+        STM_ASSERT_TRUE(has);
+        STM_ASSERT_TRUE(gone_kept);
+        stay_cleanup(&f);
+    }
+}
+
+/* One that takes longer than the grace is waited for all the same: the fs is not
+ * taken from under it, and what it did is in the pool. */
+STM_TEST(p9_socket_a_stop_waits_for_a_slow_request) {
+    for (int leg = 0; leg < 2; leg++) {
+        stay_fix f;
+        stay_start(&f, stay_workers[leg]);
+        int fd = stay_client(f.fs_sock);
+        uint8_t buf[128];
+        park_on();
+        STM_ASSERT_EQ(send_msg(fd, buf, build_mkdir(buf, 7, 100u, "slow")), 0);
+        while (!atomic_load(&g_parked)) usleep(1000);
+        stay_ask_stop(&f);
+        usleep(3000 * 1000);
+        STM_ASSERT_FALSE(atomic_load(&f.run.done));
+        atomic_store(&g_park, false);
+        (void)stay_ended(&f, leg ? "a slow request, pool" : "a slow request, serial");
+        park_off();
+        close(fd);
+        bool has = false, gone_kept = false;
+        pool_after(&f, "slow", &has, &gone_kept);
+        STM_ASSERT_TRUE(has);
+        stay_cleanup(&f);
+    }
+}
+
+/* Asks until the daemon takes nothing more: it is then held in the write of an
+ * answer to this client, which reads none. */
+static void ask_and_never_read(int fd)
+{
+    uint8_t  buf[64];
+    uint32_t len = 0, at = 0;
+    uint16_t tag = 0;
+    STM_ASSERT_EQ(fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK), 0);
+    for (;;) {
+        if (at == len) {
+            len = build_getattr(buf, tag = (uint16_t)((tag + 1u) % 60000u), 100u);
+            at  = 0;
+        }
+        ssize_t n = write(fd, buf + at, len - at);
+        if (n > 0) { at += (uint32_t)n; continue; }
+        STM_ASSERT_TRUE(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR));
+        struct pollfd pfd = { fd, POLLOUT, 0 };
+        if (poll(&pfd, 1, 500) == 0) return;
+    }
+}
+
+/* A client that reads none of its answers, or sends half a request, has the grace
+ * and no more. That the whole of it is used shows that a request is in hand until
+ * its answer is written, and from its first bytes. */
+STM_TEST(p9_socket_a_stop_gives_a_stuck_client_its_grace_and_no_more) {
+    for (int leg = 0; leg < 4; leg++) {
+        const bool half = leg >= 2;
+        stay_fix f;
+        stay_start(&f, stay_workers[leg % 2]);
+        int fd = stay_client(f.fs_sock);
+        if (half) {
+            uint8_t buf[64];
+            (void)build_getattr(buf, 5, 100u);
+            STM_ASSERT_EQ(send_msg(fd, buf, 9u), 0);
+            usleep(300 * 1000);     /* read before the stop */
+        } else {
+            ask_and_never_read(fd);
+        }
+        stay_ask_stop(&f);
+        static const char *const what[] = {
+            "answers not read, serial", "answers not read, pool",
+            "half a request, serial", "half a request, pool" };
+        STM_ASSERT_TRUE(stay_ended(&f, what[leg]) >= 2000u);
+        close(fd);
+        bool has = false, gone_kept = false;
+        pool_after(&f, "gone", &has, &gone_kept);
+        STM_ASSERT_TRUE(has);
+        stay_cleanup(&f);
+    }
+}
+#endif
 
 STM_TEST_MAIN("9p_socket")

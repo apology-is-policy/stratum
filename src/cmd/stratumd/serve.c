@@ -356,12 +356,63 @@ int stm_stratumd_listen_unix(const char *path, int backlog, mode_t mode,
 /* serve_client.                                                          */
 /* ────────────────────────────────────────────────────────────────────── */
 
-stm_status stm_stratumd_serve_client(int fd, stm_fs *fs,
-                                       uid_t peer_uid, gid_t peer_gid,
-                                       uint32_t msize_max,
-                                       uint64_t root_dataset,
-                                       uint32_t idle_timeout_ms,
-                                       const struct stm_ds_policy_table *user_policy)
+/* What serves a connection, and is a stop's to end once it has cut the
+ * connection off: the 9P server of the fs, or that of /ctl/ with its stm_ctl_conn. */
+typedef struct {
+    stm_9p_server  *fs;
+    stm_lp9_server *ctl;
+    stm_ctl_conn   *ctl_conn;
+} stratumd_served;
+
+static void conn_serves(stratumd_conn *c, stratumd_served served);
+static void conn_give_up(stratumd_conn *c, stratumd_served served);
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+void (*stm_stratumd_test_in_request)(uint8_t type) = NULL;
+#endif
+
+static void test_in_request(uint8_t type)
+{
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (stm_stratumd_test_in_request) stm_stratumd_test_in_request(type);
+#else
+    (void)type;
+#endif
+}
+
+/* One request of the serial loop, whose size is in req[0..4): the rest of it read,
+ * handled and answered. Anything but STM_OK ends the connection. */
+static stm_status serve_one(int fd, stratumd_conn *conn, stm_9p_server *srv,
+                            uint8_t *req, uint32_t size,
+                            uint8_t *resp, uint32_t msize_max, uid_t peer_uid,
+                            const struct stm_ds_policy_table *user_policy)
+{
+    if (stratumd_read_full(fd, req + 4, size - 4u) != 0) return STM_EIO;
+    if (!stratumd_work_begin(conn)) return STM_EIO;
+    test_in_request(req[4]);
+
+    /* TLY-A2-impl-1: pre-dispatch Tattach pattern enforcement. On refusal,
+     * `resp_len` is populated with a well-formed Rlerror(EACCES); skip the
+     * canonical dispatcher and pipe that out directly. A handler's error, or
+     * no answer, is fatal per stm_9p_server_handle's contract. */
+    uint32_t   resp_len = 0;
+    stm_status rc       = STM_OK;
+    if (!stratumd_check_tattach(req, size, peer_uid, user_policy,
+                                resp, msize_max, &resp_len)) {
+        rc = stm_9p_server_handle(srv, req, size, resp, msize_max, &resp_len);
+        if (rc == STM_OK && resp_len == 0u) rc = STM_EPROTOCOL;
+    }
+    stratumd_work_end(conn);
+    if (rc != STM_OK) return rc;
+    return stratumd_write_full(fd, resp, resp_len) == 0 ? STM_OK : STM_EIO;
+}
+
+static stm_status serve_client_on(int fd, stratumd_conn *conn, stm_fs *fs,
+                                  uid_t peer_uid, gid_t peer_gid,
+                                  uint32_t msize_max,
+                                  uint64_t root_dataset,
+                                  uint32_t idle_timeout_ms,
+                                  const struct stm_ds_policy_table *user_policy)
 {
     if (fd < 0 || !fs) {
         if (fd >= 0) close(fd);
@@ -400,9 +451,16 @@ stm_status stm_stratumd_serve_client(int fd, stm_fs *fs,
         if (g_bake_owner_uid != (uid_t)-1) create_uid = g_bake_owner_uid;
         if (g_bake_owner_gid != (gid_t)-1) create_gid = g_bake_owner_gid;
     }
+    if (!stratumd_work_begin(conn)) {   /* stopped before it began */
+        close(fd);
+        return STM_OK;
+    }
     stm_status rc = stm_9p_server_create(fs, root_dataset,
                                             create_uid, create_gid,
                                             msize_max, &srv);
+    const stratumd_served served = { .fs = srv };
+    if (rc == STM_OK) conn_serves(conn, served);
+    stratumd_work_end(conn);
     if (rc != STM_OK) {
         close(fd);
         return rc;
@@ -414,8 +472,8 @@ stm_status stm_stratumd_serve_client(int fd, stm_fs *fs,
      * byte-identical behavior, the bisect lever (CF2-I7). */
     if (g_fs_workers >= 2u) {
         rc = stm_fs_pool_serve(fd, srv, g_fs_workers,
-                                  peer_uid, user_policy);
-        stm_9p_server_destroy(srv);
+                                  peer_uid, user_policy, conn);
+        conn_give_up(conn, served);
         close(fd);
         return rc;
     }
@@ -428,7 +486,7 @@ stm_status stm_stratumd_serve_client(int fd, stm_fs *fs,
     if (!req || !resp) {
         free(req);
         free(resp);
-        stm_9p_server_destroy(srv);
+        conn_give_up(conn, served);
         close(fd);
         return STM_ENOMEM;
     }
@@ -452,45 +510,29 @@ stm_status stm_stratumd_serve_client(int fd, stm_fs *fs,
             rc = STM_EPROTOCOL;
             break;
         }
-        /* Read the rest of the message. */
-        r = stratumd_read_full(fd, req + 4, size - 4u);
-        if (r != 0) {
-            rc = STM_EIO;
-            break;
-        }
-
-        uint32_t resp_len = 0;
-        /* TLY-A2-impl-1: pre-dispatch Tattach pattern enforcement.
-         * On refusal, `resp_len` is populated with a well-formed
-         * Rlerror(EACCES); skip the canonical dispatcher and pipe
-         * that out directly. */
-        bool refused = stratumd_check_tattach(req, size, peer_uid,
-                                                user_policy,
-                                                resp, msize_max,
-                                                &resp_len);
-        if (!refused) {
-            stm_status hrc = stm_9p_server_handle(srv, req, size,
-                                                      resp, msize_max,
-                                                      &resp_len);
-            if (hrc != STM_OK || resp_len == 0u) {
-                /* Fatal protocol error per stm_9p_server_handle's
-                 * contract — caller should close. */
-                rc = (hrc == STM_OK) ? STM_EPROTOCOL : hrc;
-                break;
-            }
-        }
-
-        if (stratumd_write_full(fd, resp, resp_len) != 0) {
-            rc = STM_EIO;
-            break;
-        }
+        if (!stratumd_req_begin(conn)) break;   /* a stop: rc is STM_OK */
+        rc = serve_one(fd, conn, srv, req, size, resp, msize_max,
+                       peer_uid, user_policy);
+        stratumd_req_end(conn);
+        if (rc != STM_OK) break;
     }
 
     free(req);
     free(resp);
-    stm_9p_server_destroy(srv);
+    conn_give_up(conn, served);
     close(fd);
     return rc;
+}
+
+stm_status stm_stratumd_serve_client(int fd, stm_fs *fs,
+                                       uid_t peer_uid, gid_t peer_gid,
+                                       uint32_t msize_max,
+                                       uint64_t root_dataset,
+                                       uint32_t idle_timeout_ms,
+                                       const struct stm_ds_policy_table *user_policy)
+{
+    return serve_client_on(fd, NULL, fs, peer_uid, peer_gid, msize_max,
+                           root_dataset, idle_timeout_ms, user_policy);
 }
 
 /* ────────────────────────────────────────────────────────────────────── */
@@ -528,11 +570,9 @@ typedef struct {
  * BEFORE spawning (so the count is never transiently under), the
  * worker decrements + broadcasts at exit, and stm_stratumd_run waits
  * for zero after the accept loop exits, BEFORE ctl/scrub/fs teardown.
- * stratumd_conns_stop_reading runs first, so each worker ends at its
- * next read, after answering the request in hand. A reply blocked on a
- * client that is not reading would hold the wait for ever, so after
- * STRATUMD_STOP_GRACE_MS the writing side ends too and that reply is cut
- * off; a stop still finishes in-flight work rather than corrupting it.
+ * stratumd_conns_finish has how a stop ends them. The count is of the
+ * connections in g_conns: one that a stop took off the list is no longer in it,
+ * and its worker touches nothing of the daemon's again.
  * /ctl/ workers get the same count, because stm_ctl's own count starts
  * only once a worker is running, which leaves a connection accepted just
  * before a stop to reach an stm_ctl already freed. Module-static (one
@@ -582,7 +622,7 @@ static void pause_for_descriptors(void)
     (void)nanosleep(&ts, NULL);
 }
 
-static bool inflight_drain_within(stratumd_inflight *f, unsigned ms)
+static struct timespec deadline_in(unsigned ms)
 {
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
@@ -592,6 +632,12 @@ static bool inflight_drain_within(stratumd_inflight *f, unsigned ms)
         until.tv_sec++;
         until.tv_nsec -= 1000000000L;
     }
+    return until;
+}
+
+static bool inflight_drain_within(stratumd_inflight *f, unsigned ms)
+{
+    const struct timespec until = deadline_in(ms);
     pthread_mutex_lock(&f->mu);
     while (f->n > 0u) {
         if (pthread_cond_timedwait(&f->cv, &f->mu, &until) == ETIMEDOUT) break;
@@ -601,19 +647,91 @@ static bool inflight_drain_within(stratumd_inflight *f, unsigned ms)
     return drained;
 }
 
-/* Every live connection, so that a stop can end the reading side of each
- * and a client that keeps talking cannot hold the daemon up. The request in
- * hand still finishes and its reply still goes out. An entry owns a dup, so a
- * stop cannot reach a number its worker has closed and accept has since
- * reused; where a connection has the one descriptor (conn_has_one_descriptor)
- * the entry holds none, and a stop reaches nothing of it. */
-typedef struct stratumd_conn {
+/* Every live connection, so that no client, talking or silent, can hold a stop
+ * up. The request in hand still finishes and its reply still goes out. An entry
+ * owns a dup, whose reading side a stop ends: its own number, so that a stop
+ * cannot reach one its worker has closed and accept has since reused. Where a
+ * connection has the one descriptor (conn_has_one_descriptor) the entry holds
+ * none, and a stop goes by `state` instead (stratumd_conns_take).
+ *
+ * `state` is one word, so that a stop's mark and the counts it goes by change in
+ * one order: a count taken before the mark is seen by the stop, and one taken
+ * after it sees the mark. The worker frees the entry, whoever unlisted it. */
+struct stratumd_conn {
     int                   dup_fd;
+    stratumd_inflight    *group;    /* counts it for as long as it is listed */
+    _Atomic uint32_t      state;
+    stratumd_served       served;   /* set and cleared at work; a stop's once cut */
+    bool                  listed;   /* in g_conns; g_conns_mu */
     struct stratumd_conn *next;
-} stratumd_conn;
+};
+
+enum {
+    CONN_STOPPING  = 1u,            /* no request is taken up any more */
+    CONN_CUT       = 2u,            /* nor is work begun for one in hand */
+    CONN_REQ       = 1u << 2,       /* a request in hand */
+    CONN_REQ_MASK  = 0x0000fffcu,
+    CONN_WORK      = 1u << 16,      /* a thread at work on what serves it */
+    CONN_WORK_MASK = 0x7fff0000u
+};
+_Static_assert((STM_FS_POOL_SLOTS + 2u) * CONN_REQ < CONN_REQ_MASK &&
+               STM_FS_POOL_WORKERS_MAX + 2u < CONN_WORK_MASK / CONN_WORK,
+               "each count holds a full pool, its reader and one about to be refused");
 
 static pthread_mutex_t g_conns_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_conns_cv = PTHREAD_COND_INITIALIZER; /* a count fell during a stop */
 static stratumd_conn  *g_conns    = NULL;
+
+/* Takes `n` off a count. The first mark is up before a stop looks at any count, so
+ * whoever does not see it here has no stop to wake. */
+static void conn_less(stratumd_conn *c, uint32_t n)
+{
+    if (!(atomic_fetch_sub_explicit(&c->state, n, memory_order_acq_rel) & CONN_STOPPING))
+        return;
+    pthread_mutex_lock(&g_conns_mu);
+    pthread_cond_broadcast(&g_conns_cv);
+    pthread_mutex_unlock(&g_conns_mu);
+}
+
+static bool conn_more_unless(stratumd_conn *c, uint32_t n, uint32_t mark)
+{
+    if (!c) return true;
+    if (!(atomic_fetch_add_explicit(&c->state, n, memory_order_acq_rel) & mark))
+        return true;
+    conn_less(c, n);
+    return false;
+}
+
+bool stratumd_req_begin(stratumd_conn *c)  { return conn_more_unless(c, CONN_REQ, CONN_STOPPING); }
+void stratumd_req_share(stratumd_conn *c)  { (void)conn_more_unless(c, CONN_REQ, 0u); }
+void stratumd_req_end(stratumd_conn *c)    { if (c) conn_less(c, CONN_REQ); }
+bool stratumd_work_begin(stratumd_conn *c) { return conn_more_unless(c, CONN_WORK, CONN_CUT); }
+void stratumd_work_end(stratumd_conn *c)   { if (c) conn_less(c, CONN_WORK); }
+
+/* The caller is at work. */
+static void conn_serves(stratumd_conn *c, stratumd_served served)
+{
+    if (c) c->served = served;
+}
+
+/* The server's fids go with it: their locks, and the last open of an unlinked
+ * file, which frees it. /ctl/'s goes before its stm_ctl_conn, which its clunks
+ * still use. */
+static void served_end(stratumd_served served)
+{
+    if (served.fs) stm_9p_server_destroy(served.fs);
+    if (served.ctl) stm_lp9_server_destroy(served.ctl);
+    if (served.ctl_conn) stm_ctl_conn_destroy(served.ctl_conn);
+}
+
+/* The connection's own end. What served it is gone already if a stop took it. */
+static void conn_give_up(stratumd_conn *c, stratumd_served served)
+{
+    if (!stratumd_work_begin(c)) return;
+    conn_serves(c, (stratumd_served){ 0 });
+    served_end(served);
+    stratumd_work_end(c);
+}
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
 bool stm_stratumd_test_one_descriptor = false;
@@ -621,9 +739,8 @@ void (*stm_stratumd_test_before_publish)(void) = NULL;
 #endif
 
 /* Thylacine's kernel keeps a /srv connection to the descriptor accept() gave: a
- * dup of one is refused (EACCES), and a shutdown() of one is not served. A
- * connection there is tracked with nothing a stop can reach, and a stop waits for
- * it to end. */
+ * dup of one is refused (EACCES), and a shutdown() of one is not served. A worker
+ * that waits in a read there cannot be woken, and a stop leaves it where it is. */
 static bool conn_has_one_descriptor(void)
 {
 #if defined(__thylacine__)
@@ -635,11 +752,13 @@ static bool conn_has_one_descriptor(void)
 #endif
 }
 
-static stratumd_conn *stratumd_conn_track(int client_fd)
+static stratumd_conn *stratumd_conn_track(int client_fd, stratumd_inflight *group)
 {
-    stratumd_conn *c = malloc(sizeof *c);
+    stratumd_conn *c = calloc(1, sizeof *c);
     if (!c) return NULL;
     c->dup_fd = -1;
+    c->group  = group;
+    atomic_init(&c->state, 0u);
     if (!conn_has_one_descriptor()) {
         c->dup_fd = dup(client_fd);
         if (c->dup_fd < 0) {
@@ -650,25 +769,39 @@ static stratumd_conn *stratumd_conn_track(int client_fd)
         }
         (void)fcntl(c->dup_fd, F_SETFD, FD_CLOEXEC);
     }
+    inflight_bump(group);
     pthread_mutex_lock(&g_conns_mu);
-    c->next = g_conns;
-    g_conns = c;
+    c->listed = true;
+    c->next   = g_conns;
+    g_conns   = c;
     pthread_mutex_unlock(&g_conns_mu);
     return c;
 }
 
-static void stratumd_conn_untrack(stratumd_conn *c)
+/* Whoever takes it off the list takes it off its group's count, once done. */
+static bool conn_unlist_locked(stratumd_conn *c)
 {
-    pthread_mutex_lock(&g_conns_mu);
+    if (!c->listed) return false;
     for (stratumd_conn **pp = &g_conns; *pp; pp = &(*pp)->next) {
         if (*pp == c) {
             *pp = c->next;
             break;
         }
     }
+    c->listed = false;
+    return true;
+}
+
+/* The worker's last act: the count may be all that holds a stop back. */
+static void stratumd_conn_untrack(stratumd_conn *c)
+{
+    pthread_mutex_lock(&g_conns_mu);
+    const bool listed = conn_unlist_locked(c);
     pthread_mutex_unlock(&g_conns_mu);
+    stratumd_inflight *group = c->group;
     if (c->dup_fd >= 0) close(c->dup_fd);
     free(c);
+    if (listed) inflight_drop(group);
 }
 
 static void stratumd_conns_stop_reading(void)
@@ -690,6 +823,68 @@ static void stratumd_conns_end(void)
     pthread_mutex_unlock(&g_conns_mu);
 }
 
+static stratumd_conn *conns_find_locked(const stratumd_inflight *group, uint32_t mask)
+{
+    for (stratumd_conn *c = g_conns; c; c = c->next)
+        if (c->group == group &&
+            (!mask || (atomic_load_explicit(&c->state, memory_order_acquire) & mask)))
+            return c;
+    return NULL;
+}
+
+static void conns_mark_locked(const stratumd_inflight *group, uint32_t mark)
+{
+    for (stratumd_conn *c = g_conns; c; c = c->next)
+        if (c->group == group)
+            (void)atomic_fetch_or_explicit(&c->state, mark, memory_order_acq_rel);
+}
+
+/* Ends a group's connections with no help from their descriptors. A worker that
+ * waits for its client's next request touches nothing of the daemon's, so it is
+ * left waiting, and what served its client is ended here, as the worker would
+ * have ended it had the client gone. The requests in hand get the grace to finish
+ * and be answered. After it one still being handled is waited for, however long it
+ * takes, and one whose answer is not written, or that has not been begun, is lost. */
+static void stratumd_conns_take(stratumd_inflight *group)
+{
+    const struct timespec until = deadline_in(STRATUMD_STOP_GRACE_MS);
+    pthread_mutex_lock(&g_conns_mu);
+    conns_mark_locked(group, CONN_STOPPING);
+    while (conns_find_locked(group, CONN_REQ_MASK))
+        if (pthread_cond_timedwait(&g_conns_cv, &g_conns_mu, &until) == ETIMEDOUT) break;
+    conns_mark_locked(group, CONN_CUT);
+    while (conns_find_locked(group, CONN_WORK_MASK))
+        pthread_cond_wait(&g_conns_cv, &g_conns_mu);
+
+    stratumd_conn *c;
+    while ((c = conns_find_locked(group, 0u)) != NULL) {
+        const stratumd_served served = c->served;
+        (void)conn_unlist_locked(c);
+        pthread_mutex_unlock(&g_conns_mu);  /* c is its worker's from here on */
+        served_end(served);
+        inflight_drop(group);
+        pthread_mutex_lock(&g_conns_mu);
+    }
+    pthread_mutex_unlock(&g_conns_mu);
+}
+
+/* The end of every connection of a group whose accept loop has ended. On return no
+ * worker touches the fs, the ctl or the policy again. */
+static void stratumd_conns_finish(stratumd_inflight *group)
+{
+    if (conn_has_one_descriptor()) {
+        stratumd_conns_take(group);
+    } else {
+        /* Each worker ends at its next read, after the request in hand. A reply
+         * blocked on a client that is not reading would hold the wait for ever, so
+         * past the grace the writing side ends too and that reply is cut off. */
+        stratumd_conns_stop_reading();
+        if (!inflight_drain_within(group, STRATUMD_STOP_GRACE_MS))
+            stratumd_conns_end();
+    }
+    inflight_drain(group);
+}
+
 static void *stratumd_fs_worker(void *arg)
 {
     /* SWISS-4g R128 (next round) carry: signal-mask discipline
@@ -707,14 +902,14 @@ static void *stratumd_fs_worker(void *arg)
     (void)pthread_sigmask(SIG_BLOCK, &block, NULL);
 
     stratumd_fs_worker_ctx *ctx = arg;
-    (void)stm_stratumd_serve_client(ctx->client_fd, ctx->fs,
-                                        ctx->peer_uid, ctx->peer_gid,
-                                        ctx->msize_max, ctx->root_dataset,
-                                        ctx->idle_timeout_ms,
-                                        ctx->user_policy);
-    stratumd_conn_untrack(ctx->conn);
+    stratumd_conn *conn = ctx->conn;
+    (void)serve_client_on(ctx->client_fd, conn, ctx->fs,
+                          ctx->peer_uid, ctx->peer_gid,
+                          ctx->msize_max, ctx->root_dataset,
+                          ctx->idle_timeout_ms,
+                          ctx->user_policy);
     free(ctx);
-    inflight_drop(&g_fs_inflight);
+    stratumd_conn_untrack(conn);
     return NULL;
 }
 
@@ -844,7 +1039,9 @@ stm_status stm_stratumd_accept_loop(int listen_fd, stm_fs *fs,
         ctx->root_dataset    = root_dataset;
         ctx->idle_timeout_ms = idle_timeout_ms;
         ctx->user_policy     = user_policy;
-        ctx->conn            = stratumd_conn_track(client_fd);
+        /* Counted BEFORE the worker is created, so the in-flight count is
+         * never under (the worker's first act cannot precede its accounting). */
+        ctx->conn            = stratumd_conn_track(client_fd, &g_fs_inflight);
         if (!ctx->conn) {
             fprintf(stderr, "stratumd: refusing connection: "
                             "no room to track it (errno=%d)\n", errno);
@@ -853,15 +1050,11 @@ stm_status stm_stratumd_accept_loop(int listen_fd, stm_fs *fs,
             continue;
         }
 
-        /* Bump BEFORE create so the in-flight count is never under
-         * (the worker's first act cannot precede its accounting). */
-        inflight_bump(&g_fs_inflight);
         pthread_t tid;
         int wprc = pthread_create(&tid, NULL, stratumd_fs_worker, ctx);
         if (wprc != 0) {
             fprintf(stderr,
                 "stratumd: pthread_create failed (rc=%d)\n", wprc);
-            inflight_drop(&g_fs_inflight);
             stratumd_conn_untrack(ctx->conn);
             close(client_fd);
             free(ctx);
@@ -1046,10 +1239,27 @@ static stm_status stratumd_accept_proxy_loop(int listen_fd,
 /* /ctl/ transport (P9-CTL-2c).                                           */
 /* ────────────────────────────────────────────────────────────────────── */
 
-stm_status stm_stratumd_serve_ctl_client(int fd, stm_ctl *ctl,
-                                           uid_t peer_uid, gid_t peer_gid,
-                                           uint32_t msize_max,
-                                           uint32_t idle_timeout_ms)
+/* serve_one, for /ctl/. */
+static stm_status serve_ctl_one(int fd, stratumd_conn *conn, stm_lp9_server *srv,
+                                uint8_t *req, uint32_t size,
+                                uint8_t *resp, uint32_t msize_max)
+{
+    if (stratumd_read_full(fd, req + 4, size - 4u) != 0) return STM_EIO;
+    if (!stratumd_work_begin(conn)) return STM_EIO;
+    test_in_request(req[4]);
+
+    uint32_t   resp_len = 0;
+    stm_status rc = stm_lp9_server_handle(srv, req, size, resp, msize_max, &resp_len);
+    stratumd_work_end(conn);
+    if (rc == STM_OK && resp_len == 0u) rc = STM_EPROTOCOL;
+    if (rc != STM_OK) return rc;
+    return stratumd_write_full(fd, resp, resp_len) == 0 ? STM_OK : STM_EIO;
+}
+
+static stm_status serve_ctl_client_on(int fd, stratumd_conn *conn, stm_ctl *ctl,
+                                      uid_t peer_uid, gid_t peer_gid,
+                                      uint32_t msize_max,
+                                      uint32_t idle_timeout_ms)
 {
     if (fd < 0 || !ctl) {
         if (fd >= 0) close(fd);
@@ -1082,19 +1292,23 @@ stm_status stm_stratumd_serve_ctl_client(int fd, stm_ctl *ctl,
      * (event_buf, event_mu-guarded) + the worker-count refcount
      * (worker_mu / worker_cv that this destroy-time of stm_ctl waits
      * on). */
-    stm_ctl_conn *cn = NULL;
-    stm_status rc = stm_ctl_conn_create(ctl, peer_uid, peer_gid, &cn);
-    if (rc != STM_OK) {
+    if (!stratumd_work_begin(conn)) {   /* stopped before it began */
         close(fd);
-        return rc;
+        return STM_OK;
     }
-
+    stm_ctl_conn *cn = NULL;
     stm_lp9_server *srv = NULL;
-    rc = stm_lp9_server_create(stm_ctl_vops(), cn,
-                                  stm_ctl_root(ctl),
-                                  msize_max, &srv);
+    stm_status rc = stm_ctl_conn_create(ctl, peer_uid, peer_gid, &cn);
+    if (rc == STM_OK) {
+        rc = stm_lp9_server_create(stm_ctl_vops(), cn,
+                                      stm_ctl_root(ctl),
+                                      msize_max, &srv);
+        if (rc != STM_OK) stm_ctl_conn_destroy(cn);
+    }
+    const stratumd_served served = { .ctl = srv, .ctl_conn = cn };
+    if (rc == STM_OK) conn_serves(conn, served);
+    stratumd_work_end(conn);
     if (rc != STM_OK) {
-        stm_ctl_conn_destroy(cn);
         close(fd);
         return rc;
     }
@@ -1104,8 +1318,7 @@ stm_status stm_stratumd_serve_ctl_client(int fd, stm_ctl *ctl,
     if (!req || !resp) {
         free(req);
         free(resp);
-        stm_lp9_server_destroy(srv);
-        stm_ctl_conn_destroy(cn);
+        conn_give_up(conn, served);
         close(fd);
         return STM_ENOMEM;
     }
@@ -1121,35 +1334,29 @@ stm_status stm_stratumd_serve_ctl_client(int fd, stm_ctl *ctl,
             rc = STM_EPROTOCOL;
             break;
         }
-        r = stratumd_read_full(fd, req + 4, size - 4u);
-        if (r != 0) { rc = STM_EIO; break; }
-
-        uint32_t resp_len = 0;
-        stm_status hrc = stm_lp9_server_handle(srv, req, size,
-                                                  resp, msize_max,
-                                                  &resp_len);
-        if (hrc != STM_OK || resp_len == 0u) {
-            rc = (hrc == STM_OK) ? STM_EPROTOCOL : hrc;
-            break;
-        }
-
-        if (stratumd_write_full(fd, resp, resp_len) != 0) {
-            rc = STM_EIO;
-            break;
-        }
+        if (!stratumd_req_begin(conn)) break;   /* a stop: rc is STM_OK */
+        rc = serve_ctl_one(fd, conn, srv, req, size, resp, msize_max);
+        stratumd_req_end(conn);
+        if (rc != STM_OK) break;
     }
 
     free(req);
     free(resp);
-    /* Destroy order matters: server FIRST (issues vops_clunk on every
-     * open fid; those vops still need the conn alive), then conn
-     * (which decrements stm_ctl::worker_count and broadcasts
-     * worker_cv so a shutdown-blocked stm_ctl_destroy can unblock). */
-    stm_lp9_server_destroy(srv);
-    stm_ctl_conn_destroy(cn);
+    /* Its stm_ctl_conn's end decrements stm_ctl::worker_count and broadcasts
+     * worker_cv, so a shutdown-blocked stm_ctl_destroy can unblock. */
+    conn_give_up(conn, served);
 
     close(fd);
     return rc;
+}
+
+stm_status stm_stratumd_serve_ctl_client(int fd, stm_ctl *ctl,
+                                           uid_t peer_uid, gid_t peer_gid,
+                                           uint32_t msize_max,
+                                           uint32_t idle_timeout_ms)
+{
+    return serve_ctl_client_on(fd, NULL, ctl, peer_uid, peer_gid,
+                               msize_max, idle_timeout_ms);
 }
 
 /* P9.5-PARALLEL-1: per-connection worker context for the concurrent
@@ -1183,13 +1390,13 @@ static void *stratumd_ctl_worker(void *arg)
     (void)pthread_sigmask(SIG_BLOCK, &block, NULL);
 
     stratumd_ctl_worker_ctx *ctx = arg;
-    (void)stm_stratumd_serve_ctl_client(ctx->client_fd, ctx->ctl,
-                                            ctx->peer_uid, ctx->peer_gid,
-                                            ctx->msize_max,
-                                            ctx->idle_timeout_ms);
-    stratumd_conn_untrack(ctx->conn);
+    stratumd_conn *conn = ctx->conn;
+    (void)serve_ctl_client_on(ctx->client_fd, conn, ctx->ctl,
+                              ctx->peer_uid, ctx->peer_gid,
+                              ctx->msize_max,
+                              ctx->idle_timeout_ms);
     free(ctx);
-    inflight_drop(&g_ctl_inflight);
+    stratumd_conn_untrack(conn);
     return NULL;
 }
 
@@ -1290,7 +1497,7 @@ static stm_status accept_ctl_loop(int listen_fd, stm_ctl *ctl,
         wctx->peer_gid        = peer_gid;
         wctx->msize_max       = msize_max;
         wctx->idle_timeout_ms = idle_timeout_ms;
-        wctx->conn            = stratumd_conn_track(client_fd);
+        wctx->conn            = stratumd_conn_track(client_fd, &g_ctl_inflight);
         if (!wctx->conn) {
             fprintf(stderr, "stratumd: refusing /ctl/ connection: "
                             "no room to track it (errno=%d)\n", errno);
@@ -1299,14 +1506,12 @@ static stm_status accept_ctl_loop(int listen_fd, stm_ctl *ctl,
             continue;
         }
 
-        inflight_bump(&g_ctl_inflight);
         pthread_t tid;
         int wprc = pthread_create(&tid, NULL, stratumd_ctl_worker, wctx);
         if (wprc != 0) {
             fprintf(stderr,
                 "stratumd: pthread_create for /ctl/ worker failed (rc=%d)\n",
                 wprc);
-            inflight_drop(&g_ctl_inflight);
             stratumd_conn_untrack(wctx->conn);
             close(client_fd);
             free(wctx);
@@ -1342,10 +1547,7 @@ static void stratumd_stop_ctl(int ctl_fd, pthread_t ctl_tid, atomic_bool *own_st
     atomic_store_explicit(own_stop, true, memory_order_release);
     (void)shutdown(ctl_fd, SHUT_RDWR);
     (void)pthread_join(ctl_tid, NULL);
-    stratumd_conns_stop_reading();
-    if (!inflight_drain_within(&g_ctl_inflight, STRATUMD_STOP_GRACE_MS))
-        stratumd_conns_end();
-    inflight_drain(&g_ctl_inflight);
+    stratumd_conns_finish(&g_ctl_inflight);
 }
 
 /* Worker-thread context for the /ctl/ accept loop. The FS accept
@@ -2338,10 +2540,7 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
      * any teardown below — they borrow `fs` (and transitively sync +
      * every index the RC read path walks lock-free); unmounting under
      * a live worker is a use-after-free. */
-    stratumd_conns_stop_reading();
-    if (!inflight_drain_within(&g_fs_inflight, STRATUMD_STOP_GRACE_MS))
-        stratumd_conns_end();
-    inflight_drain(&g_fs_inflight);
+    stratumd_conns_finish(&g_fs_inflight);
 
     /* TLY-A4: stop the corvus notify consumer FIRST so its log lines
      * (consumer-exiting) land in /ctl/events BEFORE stm_ctl_destroy
