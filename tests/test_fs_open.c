@@ -36,11 +36,12 @@ typedef struct {
 
 #define FO_NAME(nm) (const uint8_t *)(nm), (uint8_t)strlen(nm)
 
-static fo fo_up(const char *tag, uint64_t area_bytes)
+static fo fo_up_sized(const char *tag, uint64_t area_bytes, uint64_t bytes)
 {
     fo x = { 0 };
     make_tmp(tag);
     stm_fs_format_opts fopts = default_format_opts();
+    if (bytes) fopts.device_size_bytes = bytes;
     if (area_bytes) fopts.bootstrap_size_bytes = area_bytes;
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
     stm_fs_mount_opts mopts = rw_mount_opts();
@@ -49,6 +50,11 @@ static fo fo_up(const char *tag, uint64_t area_bytes)
     STM_ASSERT_OK(stm_fs_init_dataset_root(x.fs, x.ds, 0755u, 0, 0, &x.root));
     STM_ASSERT_OK(stm_fs_commit(x.fs));
     return x;
+}
+
+static fo fo_up(const char *tag, uint64_t area_bytes)
+{
+    return fo_up_sized(tag, area_bytes, 0);
 }
 
 /* What was open is not after this: to the pool, a crash. */
@@ -1164,37 +1170,41 @@ STM_TEST(fs_a_full_data_area_finds_what_a_crash_left) {
 /* An append that ran out of room part way is a short one, though the sweep
  * would find some: tried again, it would put its first part twice. */
 STM_TEST(fs_a_short_append_is_not_tried_again) {
-    fo x = fo_up("fo_append", 0);
-    uint64_t w = 0, fill = 0;
-    STM_ASSERT_OK(fo_create(&x, x.root, "w", &w));
-    STM_ASSERT_OK(fo_create(&x, x.root, "fill", &fill));
-    uint64_t o = fo_orphan(&x, "big", 1024u * 1024u, /*listed=*/false);
-    STM_ASSERT_OK(stm_fs_commit(x.fs));
-    enum { STEP = 256 * 1024, MORE = 8 * STEP };
+    enum { MIB = 1024 * 1024, MORE = 12 * MIB };
+    fo x = fo_up_sized("fo_append", 8u * (uint64_t)MIB, 48u * (uint64_t)MIB);
+    uint64_t w = 0, spare = 0, fill = 0, at = 0;
     uint8_t *b = calloc(1, MORE);
     STM_ASSERT_TRUE(b != NULL);
-    uint64_t at = 0;
-    while (stm_fs_write(x.fs, x.ds, fill, at, b, STEP) == STM_OK) {
-        at += STEP;
-        STM_ASSERT_TRUE(at < 256u * (uint64_t)STEP);
+    STM_ASSERT_OK(fo_create(&x, x.root, "w", &w));
+    STM_ASSERT_OK(fo_create(&x, x.root, "spare", &spare));
+    STM_ASSERT_OK(fo_create(&x, x.root, "fill", &fill));
+    uint64_t o = fo_orphan(&x, "big", 4u * MIB, /*listed=*/false);
+    /* Room for a first piece, 8 MiB, and not for the rest. */
+    for (unsigned i = 0; i < 9u; i++)
+        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, spare, i * (uint64_t)MIB, b,
+                                   MIB));
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    for (size_t step = MIB; step >= 4096u; step /= 16u) {
+        while (stm_fs_write(x.fs, x.ds, fill, at, b, step) == STM_OK) {
+            at += step;
+            STM_ASSERT_TRUE(at < 48u * (uint64_t)MIB);
+        }
     }
-    STM_ASSERT_TRUE(at >= 4u * (uint64_t)STEP);
-    STM_ASSERT_OK(stm_fs_truncate(x.fs, x.ds, fill, at - 2u * STEP));
-    for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(x.fs));
+    STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("spare")));
+    for (unsigned i = 0; i < 2u; i++) STM_ASSERT_OK(stm_fs_commit(x.fs));
     fo_remount(&x);
-    size_t wrote = 0;
-    STM_ASSERT_OK(stm_fs_append_if_gen(
-        x.fs, x.ds, w, stm_load_le64(fo_stat(&x, w).si_gen), b, MORE, &wrote));
-    STM_ASSERT_TRUE(wrote > 0u && wrote < (size_t)MORE);
+    const uint64_t gen = stm_load_le64(fo_stat(&x, w).si_gen);
+    size_t wrote = 0, rest = 0;
+    STM_ASSERT_OK(stm_fs_append_if_gen(x.fs, x.ds, w, gen, b, MORE, &wrote));
+    STM_ASSERT_EQ(wrote, (size_t)8 * MIB);
     STM_ASSERT_EQ(stm_load_le64(fo_stat(&x, w).si_size), (uint64_t)wrote);
     STM_ASSERT_TRUE(fo_is_orphan(&x, o));
-    /* The rest finds room. */
-    size_t rest = 0;
-    STM_ASSERT_OK(stm_fs_append_if_gen(
-        x.fs, x.ds, w, stm_load_le64(fo_stat(&x, w).si_gen), b, STEP, &rest));
-    fo_assert_gone(&x, o);
-    STM_ASSERT_EQ(stm_load_le64(fo_stat(&x, w).si_size),
-                  (uint64_t)wrote + rest);
+    /* The rest, none of which fits, finds room. */
+    STM_ASSERT_OK(stm_fs_append_if_gen(x.fs, x.ds, w, gen, b, MORE - wrote,
+                                       &rest));
+    STM_ASSERT_EQ(rest, (size_t)MORE - wrote);
+    STM_ASSERT_FALSE(fo_still(&x, o));
+    STM_ASSERT_EQ(stm_load_le64(fo_stat(&x, w).si_size), (uint64_t)MORE);
     free(b);
     fo_down(&x);
 }
