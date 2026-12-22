@@ -628,10 +628,10 @@ device at each open.
 | `ubcopies_retry.cfg` | a write or a flush fails, and the commit is tried again | holds, 2,982,818 states |
 | `ubcopies_lap_retry.cfg` | and a device's slots torn a lap ago | holds, 1,715,230 states |
 | `ubcopies_fails_twice.cfg` | one device fails two writes or flushes | holds, 2,253,489 states |
-| `ubcopies_order_back.cfg` | a lap and a fault, the last class of devices backwards | holds, 177,187 states |
-| `ubcopies_two_lap_retry.cfg` | two devices, a lap, a fault and a retry | holds, 135,159 states |
-| `ubcopies_two_retry.cfg` | the same without the lap: one failed final fails the commit | holds, 209,042 states |
-| `ubcopies_two_rewrite.cfg` | and a write of the same bytes can tear | holds, 376,494 states |
+| `ubcopies_order_back.cfg` | a lap and a fault, the last class of devices backwards | holds, 193,433 states |
+| `ubcopies_two_lap_retry.cfg` | two devices, a lap, a fault and a retry | holds, 169,185 states |
+| `ubcopies_two_retry.cfg` | the same without the lap: one failed final fails the commit | holds, 224,608 states |
+| `ubcopies_two_rewrite.cfg` | and a write of the same bytes can tear | holds, 396,071 states |
 | `ubcopies_rest.cfg` | three devices at rest, one slot of the next gen torn, any device out at each open; opens alone | holds, 10,251 states |
 | `ubcopies_rest_two.cfg` | two at rest, that slot of both torn | holds, 1,514 states |
 | `ubcopies_rest_off_buggy.cfg` | the two, by the pick before (fa) | `NeverStuck` fails at the start |
