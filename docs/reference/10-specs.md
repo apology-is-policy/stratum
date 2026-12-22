@@ -67,7 +67,7 @@ chapter as specs get wider cross-reference tables).
 | `slate.tla` | 9 | The slate daemon's synthetic files (`docs/SLATE-DESIGN.md`): `/version` only grows, events are dispatched in the order written (`EventFIFO`), and `connected`, the socket and each panel's path change together (`ConnectionAtomic`, `PanelPathConsistent`). | 153 distinct states | `slate_version_decrements_buggy.cfg`, `slate_event_reorder_buggy.cfg`, `slate_connection_split_buggy.cfg`, `slate_disconnect_keeps_path_buggy.cfg` |
 
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
-(2026-12-22: 396 cfgs over 52 modules, 159 clean and 237 mutants and
+(2026-12-22: 398 cfgs over 52 modules, 160 clean and 238 mutants and
 witnesses; 41 HEAVY, 4 of them RELEASE). Each push runs every cfg but
 the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
 names and `TypeOK` alone, so the workers' order picks no other; a "fires X
@@ -823,7 +823,9 @@ device was away while the pool added one and removed another: `roster_left.cfg` 
 (`NamedHidden`), fails `LeftAnswers` (review ex r5). `roster_one.tla` starts from a
 pool of one whose add was cut and whose claim since has freed the add's tree:
 `roster_one.cfg` holds, and `roster_one_own_buggy`, whose pick of one device never looks
-above its newest (`LookToOwn`), mounts that tree (review ex r4). A slot may be hidden up
+above its newest (`LookToOwn`), mounts that tree (review ex r4); one that always looks
+there (`LookToAlways`, `roster_one_always_buggy`) fails `OneAnswers`, the pool of one
+refused after a power loss in its own final. A slot may be hidden up
 to one gen above any device's newest, as a write that failed a lap ago leaves it; `MaxTorn` crashes tear one copy of a slot
 that then reads as one that may hold the gen, the read before OPEN-BUGS
 (en). `roster_cut.tla` starts from a crashed add, four devices and a
@@ -837,8 +839,9 @@ reading and reads again) and `roster_cut_faults` and
 with two opens, for every push. `roster_cut_nolevel_buggy` fails `ScanNotStuck` and
 `roster_cut_nolevel_freed_buggy` `MountIntact`, both without
 `LevelLeans` and, as the builds before it were, without `SettleTies` (with it the old
-roster's claim cuts that final, and no open here takes it by a vote alone); `roster_cut_torn_buggy` fails
-`ScanNotStuck` with no fault.
+roster's claim cuts that final, and no open here takes it by a vote alone);
+`roster_cut_level`, with the level and still without `SettleTies`, holds, so both
+failures are the level's; `roster_cut_torn_buggy` fails `ScanNotStuck` with no fault.
 `ScanReadsAll` (review round 1 F5): TRUE, the code since OPEN-BUGS (ex), the
 scan's pick of a roster X counts every placed handle toward a content's own
 roster; FALSE, the count before, a device of the content's roster outside X is an

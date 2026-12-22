@@ -12332,25 +12332,14 @@ STM_TEST(sync_multi_a_pool_of_one_never_opens_a_cut_adds_freed_tree) {
  * answered (review ex r4 P2-3; roster_two_names_buggy.cfg). What does is the three's
  * reservation, still under the final on device 0; and where that slot does not read
  * either (BELOW), that nothing shows whose the gen under it was
- * (roster_two_below_buggy.cfg). A slot of the device removed that does not read
- * refuses nothing by itself. */
+ * (roster_two_below_buggy.cfg). */
 STM_TEST(sync_multi_the_gen_under_a_final_names_the_roster_before_it) {
-    enum { CLAIM, BOTH, BELOW, ACKED, LEGS };
+    enum { CLAIM, BOTH, BELOW, LEGS };
     for (int leg = 0; leg < LEGS; leg++) {
         stm_bdev *b[6] = {0};
         uint64_t dp = 0, auth = 0;
         size_t slots = 0;
-        const stm_status rm = roster_change("unnamed", b, 3, false,
-                                            leg == ACKED ? 0x4u : 0x6u, &dp);
-        STM_ASSERT_EQ(rm == STM_OK, leg == ACKED);
-        if (leg == ACKED) {
-            tear_copies(b[2], 4, STM_UB_COPIES);
-            STM_ASSERT_OK(scan_says("removed, a slot of its device torn", b, 3, &slots,
-                                    &auth));
-            STM_ASSERT(auth == 3u);
-            v5_close(3, b);
-            continue;
-        }
+        STM_ASSERT(roster_change("unnamed", b, 3, false, 0x6u, &dp) != STM_OK);
         gens_obs_ctx c = { 3, 3, b[0] };
         stm_bdev_io_observer ob = { gens_obs, &c };
         stm_bdev_set_io_observer_for_test(b[0], &ob);
@@ -12378,10 +12367,68 @@ STM_TEST(sync_multi_the_gen_under_a_final_names_the_roster_before_it) {
     }
 }
 
+/* Device 1 of three is out of the session while device 3 is added and device 2, gone
+ * for good since, is removed. Back, one of its slots about the last gen damaged, it
+ * still shows the three it knew: two of those cannot be read there, and their pick
+ * refuses. That is one bad device of the pool's three, which opens and writes
+ * (review ex r5 P2-1; roster_left_names_buggy.cfg). */
+STM_TEST(sync_multi_a_device_out_over_two_changes_holds_nothing_against_the_pool) {
+    for (uint64_t torn = 4; torn <= 7; torn++) {
+        stm_bdev *b[4] = {0};
+        v5_open("out2", 4, b);
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL, *a3 = NULL;
+        stm_sync *s = v5_sync(3, b, &p, &a);                       /* 1 */
+        STM_ASSERT_OK(stm_pool_fail_device(p, 1));
+        uint64_t du[2] = { 4, DEV_UUID_HI };
+        STM_ASSERT_OK(stm_alloc_create(b[3], POOL_UUID, du, TEST_BOOTSTRAP_BYTES,
+                                       &a3));
+        STM_ASSERT_OK(stm_alloc_set_device_id(a3, 3));
+        stm_pool_device ad = {
+            .uuid = { 4, DEV_UUID_HI }, .size_bytes = TEST_DEVICE_BYTES,
+            .role = STM_DEV_ROLE_DATA, .class_ = STM_DEV_CLASS_SSD,
+            .state = STM_DEV_STATE_ONLINE, .bdev = b[3],
+        };
+        STM_ASSERT_OK(stm_pool_add_device(p, &ad));
+        STM_ASSERT_OK(stm_sync_attach_alloc(s, 3, a3));
+        STM_ASSERT_OK(stm_sync_commit(s));                         /* 2, 3 */
+        STM_ASSERT_OK(stm_sync_remove_device(s, 2, 1));
+        STM_ASSERT_OK(stm_sync_commit(s));                         /* 4, 5 */
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_alloc(&a3);
+        drop_pool(&p);
+        STM_ASSERT(holds_gen(b[0], 5) && holds_gen(b[3], 5));
+        uint64_t g = 0;
+        uint16_t c = 0;
+        size_t live = 0;
+        q4_newest(b[1], &g, &c, &live);
+        STM_ASSERT(g == 1u && c == 3u && live == 3u);
+
+        tear_copies(b[1], torn, STM_UB_COPIES);
+        stm_bdev *const h[3] = { b[0], b[1], b[3] };
+        stm_pool_open_opts o;
+        uint64_t auth = 0;
+        const stm_status st = stm_sync_scan_roster(h, 3, NULL, &o, &auth);
+        stm_test_info("its slot of %llu torn: the scan %d, gen %llu",
+                      (unsigned long long)torn, (int)st, (unsigned long long)auth);
+        STM_ASSERT_OK(st);
+        STM_ASSERT(auth == 5u && o.device_count == 4u);
+        reopen_pool(&o, &p, &a);
+        STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+        STM_ASSERT(holds_gen(b[0], 6) && holds_gen(b[3], 6));
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        v5_close(4, b);
+    }
+}
+
 /* The devices beside a pool, read by its open. One another pool has taken since is
- * left as it is: settled, it would forget a write its session lost, and that
- * session's next barrier pass (OPEN-BUGS (ev)). More of them than one scan takes
- * with the pool's slots (a session may have added some) refuse no open. */
+ * left as it is, also where its identity reads the second time only: settled, it
+ * would forget a write its session lost, and that session's next barrier pass
+ * (OPEN-BUGS (ev)). More of them than one scan takes with the pool's slots (a session
+ * may have added some) refuse no open. */
 STM_TEST(sync_multi_an_open_leaves_another_pools_device_unsettled) {
     stm_bdev *b[3] = {0};
     v5_open("taken", 3, b);
@@ -12394,13 +12441,14 @@ STM_TEST(sync_multi_an_open_leaves_another_pools_device_unsettled) {
     const uint64_t other[2] = { POOL_UUID[0] ^ 1u, POOL_UUID[1] };
     uint64_t du[2] = { 7, DEV_UUID_HI };
     uint8_t data[4096] = { 1 };
-    for (int leg = 0; leg < 2; leg++) {
+    enum { TAKEN, READS_AGAIN, MANY, LEGS };
+    for (int leg = 0; leg < LEGS; leg++) {
         stm_pool_open_opts o;
         optsn(&o, b, 2);
-        o.beside_count = leg == 0 ? 1u : STM_POOL_DEVICES_MAX;
+        o.beside_count = leg != MANY ? 1u : STM_POOL_DEVICES_MAX;
         for (size_t i = 0; i < o.beside_count; i++) o.beside[i] = b[2];
-        if (leg == 0) {
-            STM_ASSERT_OK(stm_sb_join_device(b[2], other, du));
+        if (leg != MANY) {
+            if (leg == TAKEN) STM_ASSERT_OK(stm_sb_join_device(b[2], other, du));
             stm_dev_identity id;
             STM_ASSERT_OK(stm_sb_identity_read(b[2], &id));
             STM_ASSERT_EQ(stm_load_le64(id.id_pool_uuid[0]), other[0]);
@@ -12408,6 +12456,10 @@ STM_TEST(sync_multi_an_open_leaves_another_pools_device_unsettled) {
                                          sizeof data));
             stm_bdev_inject_fail_after(b[2], 1);
             STM_ASSERT(stm_bdev_fsync(b[2]) != STM_OK);
+            /* Each of the four copies of one read of the identity. */
+            if (leg == READS_AGAIN)
+                stm_bdev_inject_read_range(b[2], 0, TEST_DEVICE_BYTES,
+                                           STM_LABELS_PER_DEVICE, STM_EIO);
         } else {
             uint8_t *z = calloc(1, 1u << 20);
             STM_ASSERT(z != NULL);
@@ -12423,7 +12475,11 @@ STM_TEST(sync_multi_an_open_leaves_another_pools_device_unsettled) {
         drop_sync(&s);
         drop_alloc(&a);
         drop_pool(&p);
-        if (leg != 0) continue;
+        if (leg == MANY) continue;
+        if (leg == READS_AGAIN)
+            STM_ASSERT_EQ(stm_bdev_inject_read_range_fired(b[2]),
+                          STM_LABELS_PER_DEVICE);
+        stm_bdev_inject_read_range_clear(b[2]);
         stm_bdev_barrier_defer_begin(b[2]);
         STM_ASSERT_OK(stm_bdev_fsync(b[2]));
         STM_ASSERT_ERR(stm_bdev_barrier_defer_end(b[2]), STM_EIO);

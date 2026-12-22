@@ -1786,8 +1786,8 @@ static bool sync_stash_roster_kept(const stm_sync *s, const stm_uberblock *ub)
  * refuses, read-only ones too (OPEN-BUGS (ew)). On a pool of two the device need
  * not be gone: its slot of the gen torn a lap of the ring ago is enough, every disk
  * reading and writing again (ubcopies_two_whole_buggy.cfg). So no power loss may
- * tear a slot whole, whatever the others hold, but on a pool that never had a
- * second device. */
+ * tear a slot whole, whatever the others hold, but where a session has one device
+ * and was opened beside none (sync_final_how). */
 typedef enum {
     /* An open's level and its claim: a half, a flush, the other, a flush
      * (stm_sb_ub_level_copies). */
@@ -1804,7 +1804,7 @@ typedef enum {
 
 /* How a commit that changes no roster writes its final. The one device of a pool
  * is spared the second flush: its open does not look for a commit above its newest
- * (sync_pick_canonical), so the slot a cut tears refuses nothing. Not where the
+ * (sync_pick_canonical), so the slot a cut tears does not refuse it. Not where the
  * pool had another device, removed or beside it: the roster that names both counts
  * the torn slot with one of the other's that does not read. */
 static sync_ub_how sync_final_how(const stm_sync *s)
@@ -3367,10 +3367,12 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * beside it shows a newer gen. Its own final a power loss tears whole
      * (sync_final_how), and no other device says whether it was acknowledged:
      * refused there, a pool of one would not open again. A newer gen beside it is
-     * an add's that was cut. The pool of one went on, its claim at that gen freed
+     * an add's. Of one that was cut: the pool of one went on, its claim at that gen freed
      * the add's tree, and that claim's slot damaged, the add's roster counted it
      * for its final while this one's pick answered the gen below: the open mounted
-     * the freed tree (roster_one_own_buggy.cfg).
+     * the freed tree (roster_one_own_buggy.cfg). Of one that was acknowledged, this
+     * device's slot of its final damaged since, the disks read the same, so the two
+     * refuse then as well.
      *
      * A content above vqg possible by an unknown vote alone opens read-only
      * (*out_above; vote 163 Q1): writing, the claims climbed one device's
@@ -3652,7 +3654,9 @@ static bool sync_newest_past(const sync_scan best[], size_t ndevs,
  * by a session on this pool handle: handed in twice, it refused every later open
  * on the handle (known by its handle too: a read of its identity can fail); nor
  * one that is another pool's by now. That one is not settled either: its session
- * may have lost a write the settle would forget. No more of them than one scan
+ * may have lost a write the settle would forget. So whose it is is asked again
+ * where it does not read at first; asked twice in vain, it is settled, for read
+ * as it is it could show the scan what its medium lacks. No more of them than one scan
  * takes with the slots (a session may have added some). What refuses a scan (a
  * newer build's record) is the open's own scan's to refuse. Each is read as a
  * power loss leaves it (sync_read_the_medium). */
@@ -3673,7 +3677,8 @@ static size_t sync_beside_of_pool(const stm_pool *p,
         for (int settled = 0; settled < 2 && !gone; settled++) {
             if (settled) stm_bdev_settle(d);
             stm_dev_identity id;
-            ok = stm_sb_identity_read(d, &id) == STM_OK;
+            ok = stm_sb_identity_read(d, &id) == STM_OK ||
+                 (!settled && stm_sb_identity_read(d, &id) == STM_OK);
             if (ok) {
                 u[0] = stm_load_le64(id.id_device_uuid[0]);
                 u[1] = stm_load_le64(id.id_device_uuid[1]);
@@ -3828,7 +3833,8 @@ static stm_status sync_cut_by_a_handle(const sync_scan_work *w, uint64_t g,
  * gen that does not read (torn, unsettled) is an unknown vote at that gen,
  * and with the unknown votes such slots can hold a commit no device shows:
  * at amax + 2 too, and one above it left the same there (sync_pick_canonical,
- * Phase 2, which has why one live device is not asked). The gen below does not
+ * Phase 2). Not for one live device: its pick refuses at a gen only where another
+ * shows it, so at amax + 1 at most. The gen below does not
  * always say so: what the writer of such a commit confirmed there can be a final
  * cut before, which counts for nothing once some of its holders are gone (test
  * sync_multi_a_claim_made_on_a_cut_final_is_never_passed_over).

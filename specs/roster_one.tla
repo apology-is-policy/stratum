@@ -15,7 +15,10 @@
 (* (review ex r4 P2-2).                                                    *)
 (*                                                                         *)
 (* MountKeepsPublished is not asked: device 1 alone, that slot unread,     *)
-(* opens at 2, and nothing handed in says that it was past that.           *)
+(* opens at 2, and nothing handed in says that it was past that. OneAnswers*)
+(* is that it does, and that the two answer where the slot reads: a pick of*)
+(* one that always looks above its newest (LookToAlways) refuses the one   *)
+(* alone.                                                                  *)
 (***************************************************************************)
 EXTENDS roster
 
@@ -53,5 +56,11 @@ OneInit ==
     /\ quiet = FALSE /\ bad_lost = FALSE /\ bad_damaged = FALSE
 
 OneSpec == OneInit /\ [][Next]_vars
+
+OneAnswers == opens = 0 => /\ Answer({1}) # {}
+                           /\ Slot(1, 3) # 0 => Answer(Dev) # {}
+
+LookToAlways(X, H) ==
+    IF NewestRead(X, H) < MaxGen THEN NewestRead(X, H) + 1 ELSE NewestRead(X, H)
 
 =============================================================================

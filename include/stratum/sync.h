@@ -202,8 +202,9 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  * Mount-time open. Flushes each device opened writable and drops what the
  * system caches of it (stm_bdev_settle: one flush, a second where that fails),
  * so that what it reads, and writes over for it, is what a power loss would
- * leave. Then scans all labels x commit ring slots and picks the
- * authoritative uberblock (vote 166; quorum.tla Mount, roster.tla Pick):
+ * leave (so no other session may be writing through one of them). Then scans all
+ * labels x commit ring slots and picks the authoritative uberblock (vote 166;
+ * quorum.tla Mount, roster.tla Pick):
  *   - the gen: of the devices read, a quorum reaches VQG (the quorum-th
  *     highest of their newest gens); a device whose scan refused, or a
  *     live slot with no device placed, is an unknown vote, as high as any
@@ -462,8 +463,12 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
  * that could have been acknowledged in its own roster. A roster whose pick
  * refuses refuses the scan only when it could hold a commit at the
  * answer's gen or above: an uberblock carrying it, other than the answer,
- * could have been acknowledged at that gen or one of the next two, and a
- * handle's newest uberblock carries it at that gen less one or above.
+ * could have been acknowledged at that gen or one of the next two, and it may be
+ * the roster the pool had at that gen less one or since: a handle holds an
+ * uberblock of such a gen that carries it, in any slot, or the answer is a commit's
+ * final and no handle shows an uberblock of the gen below it.
+ * No session may be writing through a handle handed in, whatever pool it is of: the
+ * flush answers for a write that session lost, and its commit would not hear of it.
  * out: the pool uuid, the device count and the devices of the answer's
  * roster, each bdev the matched handle, or NULL with a live slot presented
  * FAULTED (stm_pool_open admits a live slot without a device only so, and

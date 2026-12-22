@@ -450,9 +450,11 @@ Leans(X, H, p) ==
 LeansAbove(X, H, p) == p[1] > VQG(X, H)
 
 \* The scan over handles H: a device it cannot place names no slot.
-\* SH = ScanH(H). Only a device holding an uberblock names a roster.
+\* SH = ScanH(H). Only a device holding an uberblock names a roster, and one whose ring
+\* does not read holds none the scan can see.
 ScanH(H) == { d \in H : Placed(d) }
-Named0(SH) == { croster[Newest(d)] : d \in { e \in SH : HasUb(e) } }
+Named0(SH) ==
+    { croster[Newest(d)] : d \in { e \in SH : HasUb(e) /\ RingReads(e) } }
 \* A roster a named roster's pick carries is tried too, to four steps: P
 \* the rosters reached, F those first reached at the last step.
 RECURSIVE Close(_, _, _, _)
@@ -462,7 +464,8 @@ Close(SH, P, F, k) ==
                     \ P
          IN  Close(SH, P \cup new, new, k - 1)
 NamedAt(SH, Y) ==
-    { DevGen(d) : d \in { e \in SH : HasUb(e) /\ croster[Newest(e)] = Y } }
+    { DevGen(d) : d \in { e \in SH : /\ HasUb(e) /\ RingReads(e)
+                                     /\ croster[Newest(e)] = Y } }
 \* (ex) sync.c sync_cut_by_a_handle: CutAmong over every handle.
 CutPast(SH, g, c) == CutAmong(SH, g, c)
 NoPast(SH, g, c) == FALSE
@@ -484,13 +487,14 @@ MayAckFrom(Y, SH, amax, c) ==
 NamedShown(SH, Y, amax, c) == \E g \in NamedAt(SH, Y) : g + 1 >= amax
 NamedHeld(SH, Y, amax, c) ==
     \E d \in SH : \E g \in 1..MaxGen :
-        g + 1 >= amax /\ Slot(d, g) # 0 /\ croster[Slot(d, g)] = Y
+        RingReads(d) /\ g + 1 >= amax /\ Slot(d, g) # 0 /\ croster[Slot(d, g)] = Y
 NamedNear(SH, Y, amax, c) ==
     \/ NamedHeld(SH, Y, amax, c)
-    \/ IsFinal(c) /\ amax > 1 /\ \A d \in SH : Slot(d, amax - 1) = 0
+    \/ /\ IsFinal(c) /\ amax > 1
+       /\ \A d \in SH : RingReads(d) => Slot(d, amax - 1) = 0
 NamedHidden(SH, Y, amax, c) ==
     \/ \E g \in NamedAt(SH, Y) : g + 1 >= amax
-    \/ \E d \in SH : /\ HasUb(d) /\ croster[Newest(d)] = Y
+    \/ \E d \in SH : /\ HasUb(d) /\ RingReads(d) /\ croster[Newest(d)] = Y
                      /\ \E g \in (DevGen(d) + 1)..MaxGen :
                            Hid(d, g) /\ g + 1 >= amax /\ g <= amax + 2
 Poisons(SH, Y, amax, c) ==
