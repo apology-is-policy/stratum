@@ -748,12 +748,18 @@ STM_MUST_USE
 stm_status stm_snapshot_count(const stm_snapshot_index *idx,
                                 size_t *out_count);
 
-/* The bytes the next serialization of the snapshot store takes, and the
- * most one entry can. */
+/* The bytes the next serialization of the snapshot store takes, the most one
+ * entry can, and *out_room: what the dead lists can still add to the store as
+ * it stands, whatever is dropped: what the lists of each dataset's newest
+ * snapshot can take, as only that one takes drops. Bytes and room together
+ * never grow: a drop turns room into bytes, a delete hands the lists to the
+ * snapshot before, a rollback frees the lists it empties. Only a create adds
+ * to them, an entry with full lists at most (*out_entry_max). */
 STM_MUST_USE
 stm_status stm_snapshot_index_store_bytes(stm_snapshot_index *idx,
                                           uint64_t *out_bytes,
-                                          uint64_t *out_entry_max);
+                                          uint64_t *out_entry_max,
+                                          uint64_t *out_room);
 
 /*
  * Count PRESENT snapshots for a specific dataset.

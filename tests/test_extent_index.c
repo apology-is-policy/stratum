@@ -530,6 +530,55 @@ STM_TEST(ex_overwrite_rejects_basic_args) {
 /* Truncate.                                                           */
 /* ------------------------------------------------------------------ */
 
+/* The first records of an ino go, in the key order their range was read in
+ * (its offsets are stored little-endian, so not theirs), each once, and no
+ * other's do. */
+STM_TEST(ex_drop_some_takes_the_first_in_key_order) {
+    stm_extent_index *idx = ex_test_idx(0);
+    enum { N = 9 };
+    uint8_t lo[STM_EXTENT_RECORD_KEY_BYTES], hi[STM_EXTENT_RECORD_KEY_BYTES];
+    uint8_t l2[STM_EXTENT_RECORD_KEY_BYTES], h2[STM_EXTENT_RECORD_KEY_BYTES];
+    size_t n = 7, cnt = 0;
+    STM_ASSERT_OK(stm_extent_some_keys(idx, 1, 1, 4, lo, hi, &n));
+    STM_ASSERT_EQ(n, (size_t)0);
+    for (unsigned i = 0; i < (unsigned)N; i++) {
+        /* Past 256 blocks and back: key order is not the offsets'. */
+        const uint64_t off = (uint64_t)4096u * (i * 101u);
+        STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, off, 4096, 0x100u + i, 0));
+        STM_ASSERT_OK(EX_WRITE1(idx, 1, 2, off, 4096, 0x200u + i, 0));
+    }
+    STM_ASSERT_OK(stm_extent_some_keys(idx, 1, 1, 4, lo, hi, &n));
+    STM_ASSERT_EQ(n, (size_t)4);
+    STM_ASSERT_TRUE(memcmp(lo, hi, sizeof lo) <= 0);
+    STM_ASSERT_OK(stm_extent_some_keys(idx, 1, 1, 1, l2, h2, &n));
+    STM_ASSERT_TRUE(memcmp(h2, hi, sizeof hi) < 0);
+    bool seen[N] = { false };
+    for (unsigned turn = 0; turn < 2u; turn++) {
+        stm_extent_record *recs = NULL;
+        STM_ASSERT_OK(stm_extent_drop_some(idx, 1, 1,
+                                           turn ? SIZE_MAX : (size_t)4, &recs,
+                                           &n));
+        STM_ASSERT_EQ(n, turn ? (size_t)N - 4u : (size_t)4);
+        for (size_t i = 0; i < n; i++) {
+            const uint64_t k = recs[i].paddrs[0] - 0x100u;
+            STM_ASSERT_TRUE(k < (uint64_t)N && !seen[k]);
+            STM_ASSERT_EQ(recs[i].off, (uint64_t)4096u * (k * 101u));
+            seen[k] = true;
+        }
+        free(recs);
+        STM_ASSERT_OK(stm_extent_some_keys(idx, 1, 1, 1, l2, h2, &n));
+        STM_ASSERT_EQ(n, turn ? (size_t)0 : (size_t)1);
+        if (!turn) STM_ASSERT_TRUE(memcmp(h2, hi, sizeof hi) > 0);
+    }
+    STM_ASSERT_OK(stm_extent_count_for_ino(idx, 1, 2, &cnt));
+    STM_ASSERT_EQ(cnt, (size_t)N);
+    stm_extent_record *none = (stm_extent_record *)0xDEADBEEFul;
+    STM_ASSERT_ERR(stm_extent_drop_some(NULL, 1, 1, 1, &none, &n), STM_EINVAL);
+    STM_ASSERT_TRUE(none == NULL);
+    STM_ASSERT_EQ(n, (size_t)0);
+    ex_test_idx_close(idx);
+}
+
 STM_TEST(ex_truncate_drops_past_size) {
     stm_extent_index *idx = NULL;
     idx = ex_test_idx(0);

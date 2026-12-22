@@ -5553,11 +5553,11 @@ static stm_status cas_auto_gc_sweep_locked(stm_sync *s);
 
 stm_status stm_sync_commit(stm_sync *s)
 {
-    return stm_sync_commit_floored(s, 0, 0);
+    return stm_sync_commit_floored(s, 0, 0, true);
 }
 
 stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
-                                   uint64_t floor_groups)
+                                   uint64_t floor_groups, bool fill)
 {
     if (!s) return STM_EINVAL;
 
@@ -5732,9 +5732,11 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
                                                   target_gen);
     }
     /* Every metadata tree reserves from device 0's bootstrap. */
-    if (s->allocs[0])
-        stm_bootstrap_commit_set_floor(stm_alloc_bootstrap(s->allocs[0]),
-                                       floor_nodes, floor_groups);
+    if (s->allocs[0]) {
+        stm_bootstrap *b0 = stm_alloc_bootstrap(s->allocs[0]);
+        stm_bootstrap_commit_set_floor(b0, floor_nodes, floor_groups);
+        if (fill) stm_bootstrap_commit_fill(b0);
+    }
 
     /* Phase 2: Flush. Keyschema first (its tree nodes get allocated
      * before the alloc-tree's commit which fsyncs the bitmap — running
@@ -12206,6 +12208,44 @@ stm_status stm_sync_truncate(stm_sync *s, uint64_t dataset_id, uint64_t ino,
     return drop_err;
 }
 
+stm_status stm_sync_drop_some(stm_sync *s, uint64_t dataset_id, uint64_t ino,
+                              size_t max, size_t *out_n)
+{
+    if (out_n) *out_n = 0;
+    if (!s || !out_n) return STM_EINVAL;
+    if (dataset_id == 0 || ino == 0) return STM_EINVAL;
+
+    pthread_mutex_lock(&s->lock);
+    if (s->wedged)    { pthread_mutex_unlock(&s->lock); return STM_EWEDGED; }
+    if (s->read_only) { pthread_mutex_unlock(&s->lock); return STM_EROFS;   }
+    stm_extent_record *recs = NULL;
+    size_t n = 0;
+    stm_status ds = stm_extent_drop_some(s->extent_idx, dataset_id, ino, max,
+                                         &recs, &n);
+    /* As the truncate: what the index no longer names is routed, all of it,
+     * and a failure once a record is gone wedges. */
+    for (size_t i = 0; i < n; i++) {
+        const stm_extent_record *e = &recs[i];
+        if (e->kind == STM_EXTENT_KIND_COLD) {
+            stm_status crs = s->cas_idx
+                ? sync_drop_cold_locked(s, dataset_id, e->content_hash,
+                                        sync_reference_taken(e))
+                : STM_OK;
+            if (crs != STM_OK) ds = STM_EWEDGED;
+            continue;
+        }
+        for (uint8_t r = 0; r < e->n_replicas; r++)
+            if (sync_drop_paddr_locked(s, dataset_id, e->paddrs[r], e->gen) !=
+                STM_OK)
+                ds = STM_EWEDGED;
+    }
+    free(recs);
+    if (ds == STM_EWEDGED) sync_wedge_locked(s);
+    pthread_mutex_unlock(&s->lock);
+    *out_n = n;
+    return ds;
+}
+
 /* P8-POSIX-7b stm_sync_punch_range scan helper — checks every
  * record at (ds, ino) overlapping the punch range. Sets
  * `saw_cold_in_range` if any overlapping extent is COLD; sets
@@ -15881,7 +15921,8 @@ stm_status stm_sync_meta_store_sizes(stm_sync *s, stm_sync_store_sizes *out)
                                            &out->dataset_entry_max);
     if (rc == STM_OK && s->snap_idx)
         rc = stm_snapshot_index_store_bytes(s->snap_idx, &out->snapshot_bytes,
-                                            &out->snapshot_entry_max);
+                                            &out->snapshot_entry_max,
+                                            &out->snapshot_room);
     if (rc == STM_OK && s->cas_idx)
         rc = stm_cas_index_store_bytes(s->cas_idx, &out->cas_bytes,
                                        &out->cas_entry_max);
@@ -15933,12 +15974,14 @@ void stm_sync_meta_store_grow(const stm_sync_store_sizes *z,
     out->keyschema_bytes = sync_sat_add(z->keyschema_bytes,
                            sync_sat_mul(g->keys, z->keyschema_entry_max));
     /* A dropped record's replicas and cold hash, and a superseded engine
-     * node, each append to a snapshot's dead list. */
+     * node, each append to a snapshot's dead list, while it has room. */
+    uint64_t lists = sync_sat_add(sync_sat_mul(g->data_drops,
+                                               SYNC_DEAD_BYTES_PER_DROP),
+                                  sync_sat_mul(g->engine_nodes, 8u));
+    if (lists > z->snapshot_room) lists = z->snapshot_room;
     out->snapshot_bytes = sync_sat_add(z->snapshot_bytes,
                   sync_sat_add(sync_sat_mul(g->snapshots, z->snapshot_entry_max),
-                  sync_sat_add(sync_sat_mul(g->data_drops,
-                                            SYNC_DEAD_BYTES_PER_DROP),
-                               sync_sat_mul(g->engine_nodes, 8u))));
+                               lists));
     out->cas_bytes = sync_sat_add(z->cas_bytes,
                                   sync_sat_mul(g->data_pieces, z->cas_entry_max));
     /* A piece reserves a run on each of its replicas' devices. */

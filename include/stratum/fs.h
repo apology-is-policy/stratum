@@ -1056,7 +1056,8 @@ stm_status stm_fs_linkat_anon(stm_fs *fs, uint64_t dataset_id,
  * hold ends with STM_OK, STM_ENOENT and STM_EINVAL; any other error leaves
  * the inode, and the hold, as they were. Called for an orphan nobody holds
  * (after a remount), it may answer STM_ENOENT: a create or a delete in the
- * dataset has freed it.
+ * dataset has freed it; and an error may come after some of its records went
+ * (reference/16, "A free in steps").
  *
  * Refusals:
  *   - NULL fs (STM_EINVAL).
@@ -3236,6 +3237,10 @@ stm_status stm_fs_reflink_if_gen(stm_fs *fs,
  *     stm_fs_promote_to_hot — promotes EVERY COLD extent at the ino
  *     (broader scope than POSIX requires; correct but conservative).
  *     MAY combine with KEEP_SIZE; else default si_size handling.
+ *
+ * A file whose bytes are in its inode (every new file's) has no extents:
+ * a range op zeroes or moves those bytes, and growing past the inode moves
+ * them to an extent, as stm_fs_truncate does.
  *
  * Block alignment: STM_FS_RECORDSIZE_MAX-aligned operations are
  * sufficient. Sub-block operations refuse with STM_EINVAL — the C impl

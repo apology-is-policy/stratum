@@ -174,6 +174,7 @@ struct stm_bootstrap {
      * reusable early. */
     uint64_t   reuse_below_gen;
     _Atomic uint64_t early_reclaimed_nodes;   /* monotone; stats */
+    _Atomic uint64_t early_filled_nodes;      /* monotone; stats */
     _Atomic uint64_t early_forced_nodes;      /* monotone; stats */
     _Atomic uint64_t restored_nodes;          /* monotone; stats */
 
@@ -191,6 +192,7 @@ struct stm_bootstrap {
     uint64_t   avail_partial;       /* groups with a clear bit, not whole */
     uint64_t   floor_nodes;         /* stm_bootstrap_commit_set_floor */
     uint64_t   floor_groups;
+    bool       fill;                /* stm_bootstrap_commit_fill */
     /* The units (eight-node runs) finalized commit windows reserved since
      * open and still held, by first node: store copies, each freed by the
      * commit that next rewrites its store (stm_bootstrap_held_units); and
@@ -853,6 +855,41 @@ static void held_drop(stm_bootstrap *a, uint64_t first)
         (void)units_drop(a->held_units, &a->held_n, first);
 }
 
+static bool units_has(const uint64_t *v, size_t n, uint64_t first)
+{
+    for (size_t i = 0; i < n; i++)
+        if (v[i] == first) return true;
+    return false;
+}
+
+void stm_bootstrap_hold_unit(stm_bootstrap *a, uint64_t paddr)
+{
+    uint64_t first = 0;
+    if (!a || !paddr_to_node(a, paddr, &first) || a->total_nodes < 8u ||
+        first > a->total_nodes - 8u)
+        return;
+    for (uint64_t i = first; i < first + 8u; i++)
+        if (!bit_is_set(a->bitmap, i)) return;
+    if (units_has(a->win_units, a->win_n, first) ||
+        units_has(a->held_units, a->held_n, first))
+        return;
+    if (!units_push(&a->held_units, &a->held_n, &a->held_cap, first))
+        a->held_n = a->win_n = 0;
+}
+
+/* Units the mount's sweep found nobody names are no store's copy. */
+static void held_recheck(stm_bootstrap *a)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < a->held_n; i++) {
+        bool whole = true;
+        for (uint64_t k = 0; k < 8u; k++)
+            if (!bit_is_set(a->bitmap, a->held_units[i] + k)) whole = false;
+        if (whole) a->held_units[n++] = a->held_units[i];
+    }
+    a->held_n = n;
+}
+
 /* ========================================================================= */
 /* Reserve / free / commit.                                                   */
 /* ========================================================================= */
@@ -1294,6 +1331,19 @@ static stm_status reserve_in_window(stm_bootstrap *a, uint64_t start,
         a->avail_groups < a->floor_groups)
         return STM_ENOSPC;
     uint64_t first = 0;
+    /* No group not whole has a clear node, and some have PENDING ones. */
+    if (a->fill && nnodes == 1u && a->avail_partial == 0u &&
+        a->avail_nodes > 8u * a->avail_groups) {
+        const uint64_t was = atomic_load_explicit(&a->early_reclaimed_nodes,
+                                                  memory_order_relaxed);
+        bootstrap_reclaim_all_settled(a);
+        avail_count_partial(a);
+        atomic_fetch_add_explicit(
+            &a->early_filled_nodes,
+            atomic_load_explicit(&a->early_reclaimed_nodes,
+                                 memory_order_relaxed) - was,
+            memory_order_relaxed);
+    }
     bool ok = pick_placed(a, start, nnodes, &first);
     if (!ok && whole_group_held(a)) {
         /* Each whole group left holds PENDING nodes, so breaking one would
@@ -1644,6 +1694,7 @@ void stm_bootstrap_commit_defer_begin(stm_bootstrap *a, uint64_t target_gen)
     a->avail_live   = true;
     a->floor_nodes  = 0;
     a->floor_groups = 0;
+    a->fill         = false;
 }
 
 void stm_bootstrap_commit_set_floor(stm_bootstrap *a, uint64_t nodes,
@@ -1652,6 +1703,11 @@ void stm_bootstrap_commit_set_floor(stm_bootstrap *a, uint64_t nodes,
     if (!a || !a->defer_armed) return;
     a->floor_nodes  = nodes;
     a->floor_groups = groups;
+}
+
+void stm_bootstrap_commit_fill(stm_bootstrap *a)
+{
+    if (a && a->defer_armed) a->fill = true;
 }
 
 stm_status stm_bootstrap_avail(stm_bootstrap *a, uint64_t next_target_gen,
@@ -1765,6 +1821,7 @@ static void avail_end(stm_bootstrap *a)
     a->avail_live   = false;
     a->floor_nodes  = 0;
     a->floor_groups = 0;
+    a->fill         = false;
 }
 
 stm_status stm_bootstrap_commit_defer_stage(stm_bootstrap *a)
@@ -1951,6 +2008,7 @@ stm_status stm_bootstrap_reconcile_end(stm_bootstrap *a, uint64_t *out_freed_nod
         }
     }
     atomic_fetch_add_explicit(&a->restored_nodes, restored, memory_order_relaxed);
+    held_recheck(a);
     live_check(a, "reconcile");
     if (freed > 0 || restored > 0)
         atomic_store_explicit(&a->dirty, true, memory_order_relaxed);
@@ -2002,6 +2060,8 @@ stm_status stm_bootstrap_stats_get(const stm_bootstrap *a, stm_bootstrap_stats *
     out->bitmap_slot_live      = atomic_load_explicit(&a->bitmap_slot_live, memory_order_relaxed);
     out->bitmap_gen            = atomic_load_explicit(&a->bitmap_gen, memory_order_relaxed);
     out->early_reclaimed_nodes = atomic_load_explicit(&a->early_reclaimed_nodes,
+                                                      memory_order_relaxed);
+    out->early_filled_nodes    = atomic_load_explicit(&a->early_filled_nodes,
                                                       memory_order_relaxed);
     out->early_forced_nodes    = atomic_load_explicit(&a->early_forced_nodes,
                                                       memory_order_relaxed);

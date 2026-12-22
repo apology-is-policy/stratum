@@ -784,6 +784,18 @@ STM_TEST(fs_a_credited_rollback_refused_at_its_swap_keeps_the_old_price) {
     unlink(g_key_path);
 }
 
+/* Take one of the large attributes fill_to_the_wall wrote back out of w: a
+ * whole group or so off the wall. */
+static void off_the_wall(stm_fs *fs, uint64_t w, uint64_t wroot, char prefix)
+{
+    uint64_t holder = 0;
+    STM_ASSERT_OK(stm_fs_lookup(fs, w, wroot, (const uint8_t *)&prefix, 1,
+                                &holder));
+    STM_ASSERT_OK(stm_fs_removexattr(fs, w, holder, (const uint8_t *)"user.0",
+                                     6));
+    for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(fs));
+}
+
 /* Frees the credit counted on that do not land, past what the admission can
  * spare, would leave the next epoch short of the reserve the rollback's
  * commit was floored on: with every free failing, the rollback stops wedged
@@ -925,13 +937,14 @@ STM_TEST(fs_a_credited_rollback_stands_on_frees_it_cannot_read) {
 
 /* With one free failed and the gain unread, the credit loses one node and
  * one group (the most a failed free can cost it) and the rollback still
- * goes through at the wall. */
+ * goes through where it has them to spare. */
 STM_TEST(fs_a_credited_rollback_bounds_a_failed_free_it_cannot_read) {
     stm_fs *fs = NULL;
     uint64_t d = 0, droot = 0, w = 0, wroot = 0, snap = 0, m = 0, h = 0;
     rb_credit_pool(&fs, &d, &droot, &w, &wroot, &snap, &m, "rb_unread_one",
                    100u, 300u);
     if (!fs) return;
+    off_the_wall(fs, w, wroot, 'a');
     stm_fs_leave_next_rollback_gain_unread_for_test(fs);
     stm_fs_fail_rollback_node_frees_for_test(fs, STM_ENOMEM, 1u, 1u);
     STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, d, snap, false));
@@ -1446,6 +1459,34 @@ STM_TEST(fs_a_rollback_refused_before_its_swap_leaves_no_price_armed) {
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);
     unlink(g_key_path);
+}
+
+/* However many records an epoch drops, what they claim in the snapshot store is
+ * what its lists can take: nothing where the pool has no snapshot. */
+STM_TEST(fs_drops_claim_no_more_than_the_lists_take) {
+    const stm_sync_store_growth many = { .data_drops = 1000000u,
+                                         .engine_nodes = 1000000u };
+    uint64_t dir = 0, id = 0;
+    stm_fs *fs = reuse_fs("drops_claim", &dir);
+    if (!fs) return;
+    stm_sync_store_sizes z;
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_sync_meta_store_sizes(stm_fs_sync(fs), &z));
+    STM_ASSERT_EQ(z.snapshot_room, 0u);
+    STM_ASSERT_EQ(stm_sync_meta_store_units(&z, &many),
+                  stm_sync_meta_store_units(&z, NULL));
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &many));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &id));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_sync_meta_store_sizes(stm_fs_sync(fs), &z));
+    STM_ASSERT_TRUE(z.snapshot_room != 0u);
+    stm_sync_store_sizes w;
+    stm_sync_meta_store_grow(&z, &many, &w);
+    STM_ASSERT_EQ(w.snapshot_bytes, z.snapshot_bytes + z.snapshot_room);
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &many));
+    reuse_fs_done(fs);
 }
 
 STM_TEST_MAIN("fs_admission")

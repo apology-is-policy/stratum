@@ -620,12 +620,14 @@ stm_status stm_sync_commit(stm_sync *s);
  * metadata tree reserves from: a reserve in this commit that would leave
  * fewer than `floor_nodes` available nodes, or fewer than `floor_groups`
  * whole eight-node groups, refuses with STM_ENOSPC and the commit fails as
- * any reserve failure does (stm_bootstrap_commit_set_floor). 0, 0 is
- * stm_sync_commit.
+ * any reserve failure does (stm_bootstrap_commit_set_floor). `fill`: it
+ * takes what the last commit freed before it breaks a whole group
+ * (stm_bootstrap_commit_fill). stm_sync_commit is 0, 0, true: it cannot tell
+ * whether it has the groups for less.
  */
 STM_MUST_USE
 stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
-                                   uint64_t floor_groups);
+                                   uint64_t floor_groups, bool fill);
 
 /* CF-4 C: total PENDING free blocks across every attached device
  * allocator that no hold keeps (stm_alloc_pending_unheld_blocks). The
@@ -655,8 +657,8 @@ stm_status stm_sync_meta_avail(stm_sync *s, uint64_t *out_nodes,
                                uint64_t *out_groups, uint64_t *out_holes);
 
 /*
- * Device 0's store units commits wrote since open and still hold, and
- * the aligned ones among them (stm_bootstrap_held_units). Takes the pool
+ * Device 0's store units commits wrote, or the mount loaded, and still hold,
+ * and the aligned ones among them (stm_bootstrap_held_units). Takes the pool
  * lock shared and s->lock.
  */
 STM_MUST_USE
@@ -701,6 +703,7 @@ stm_status stm_sync_meta_free_runs(stm_sync *s, uint64_t *out_runs);
 typedef struct {
     uint64_t dataset_bytes,  dataset_entry_max;
     uint64_t snapshot_bytes, snapshot_entry_max;
+    uint64_t snapshot_room;  /* what drops can add to its dead lists */
     uint64_t cas_bytes,      cas_entry_max;
     uint64_t keyschema_bytes, keyschema_entry_max;
     uint64_t alloc_bytes;    /* device 0's allocator tree */
@@ -2176,6 +2179,17 @@ stm_status stm_sync_read_extent_at_snap(stm_sync *s, uint64_t dataset_id,
 STM_MUST_USE
 stm_status stm_sync_truncate(stm_sync *s, uint64_t dataset_id, uint64_t ino,
                                 uint64_t size, bool *out_changed);
+
+/*
+ * Drops the first extent records of (ds, ino) in key order, at most `max`
+ * (*out_n: how many went), and what they name, as stm_sync_truncate does:
+ * for a file nobody can read, which may go a few records at a time.
+ * STM_EWEDGED: sync wedged, before or by this call (some went and one did
+ * not).
+ */
+STM_MUST_USE
+stm_status stm_sync_drop_some(stm_sync *s, uint64_t dataset_id, uint64_t ino,
+                              size_t max, size_t *out_n);
 
 /*
  * P8-POSIX-7b: punch a hole [off, off+len) in (ds, ino). Drops every
