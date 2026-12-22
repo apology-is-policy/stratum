@@ -90,6 +90,7 @@ static stm_status chain_resolve_for_key(const eng_node *n,
                                          size_t *out_value_len,
                                          bool *out_sealed);
 static void cache_reset(stm_btree_engine *eng);
+static void walk_drop(stm_btree_engine *eng);
 
 /* Window waits run on CLOCK_MONOTONIC, so a step of the wall clock neither
  * stretches nor cuts them; macOS has no condattr clock and takes a
@@ -380,6 +381,7 @@ static void engine_free_ram_cb(void *eng_)
 #endif
     eng_node_free_recursive(eng->root);    /* frees every in-memory node */
     eng_cache_destroy(&eng->cache);        /* frees the index, not nodes */
+    walk_drop(eng);
     paddr_vec_free(&eng->orphaned_spill_blocks);
     pthread_cond_destroy(&eng->window_cv);
     pthread_mutex_destroy(&eng->serial_mu);
@@ -750,6 +752,17 @@ uint64_t stm_btree_engine_take_commit_reserves_for_test(stm_btree_engine *eng)
     return eng ? atomic_exchange_explicit(&eng->test_commit_reserves, 0u,
                                           memory_order_relaxed)
                : 0u;
+}
+
+uint32_t stm_btree_engine_walk_nodes_for_test(stm_btree_engine *eng)
+{
+    uint32_t n = 0;
+    if (!eng) return 0u;
+    pthread_mutex_lock(&eng->commit_mu);
+    for (uint32_t i = 0; eng->walk && i < ENG_WALK_SLOTS; i++)
+        if (eng->walk[i].node) n++;
+    pthread_mutex_unlock(&eng->commit_mu);
+    return n;
 }
 #endif
 
@@ -3872,6 +3885,7 @@ static stm_status commit_finalize_clone(stm_btree_engine *eng)
     pending_free_paddrs(eng, &p->superseded, p->gen);
     eng->orphaned_spill_blocks.n = 0u;     /* copied at flush; now adopted */
     cache_reset(eng);                      /* old-tree entries die with it */
+    walk_drop(eng);
     pending_reset(p);
     (void)stm_ebr_try_advance();
     return STM_OK;
@@ -3883,6 +3897,7 @@ static stm_status commit_finalize_locked(stm_btree_engine *eng)
     if (!p->active) return STM_EINVAL;
 
     if (p->idle) {
+        walk_drop(eng);
         pending_reset(p);
         return STM_OK;
     }
@@ -3948,6 +3963,7 @@ static stm_status commit_finalize_locked(stm_btree_engine *eng)
      * kept (reached via eng->root + child.mem); the cache only indexes
      * purely-on-disk children and lazily refills (R151 P3-1). */
     cache_reset(eng);
+    walk_drop(eng);
     pending_reset(p);
     return STM_OK;
 }
@@ -5495,8 +5511,54 @@ static void acct_adopt(stm_btree_engine *eng, const eng_pending *acct)
 #endif
 }
 
+/* Caller holds commit_mu, or is the engine's last user. */
+static void walk_drop(stm_btree_engine *eng)
+{
+    if (!eng->walk) return;
+    for (uint32_t i = 0; i < ENG_WALK_SLOTS; i++)
+        eng_node_free(eng->walk[i].node);
+    free(eng->walk);
+    eng->walk = NULL;
+}
+
+/* The durable node named (paddr, gen, csum), pinned in its slot: from the
+ * table, or read and put in place of the unpinned one used longest ago.
+ * Caller holds commit_mu and unpins it. */
+static stm_status walk_get(stm_btree_engine *eng, uint64_t paddr,
+                           uint64_t gen,
+                           const uint8_t csum[STM_BTNODE_CSUM_SIZE],
+                           eng_walk_slot **out)
+{
+    if (!eng->walk) {
+        eng->walk = calloc(ENG_WALK_SLOTS, sizeof *eng->walk);
+        if (!eng->walk) return STM_ENOMEM;
+    }
+    eng_walk_slot *old = NULL;
+    for (uint32_t i = 0; i < ENG_WALK_SLOTS; i++) {
+        eng_walk_slot *w = &eng->walk[i];
+        if (w->node && w->paddr == paddr && w->gen == gen &&
+            memcmp(w->csum, csum, STM_BTNODE_CSUM_SIZE) == 0) {
+            w->used = ++eng->walk_tick;
+            w->pins++;
+            *out = w;
+            return STM_OK;
+        }
+        if (w->pins == 0 && (!old || w->used < old->used)) old = w;
+    }
+    if (!old) return STM_ECORRUPT;      /* a path longer than any tree's */
+    eng_node *n = NULL;
+    stm_status s = eng_node_read(eng, paddr, gen, csum, &n);
+    if (s != STM_OK) return s;
+    eng_node_free(old->node);
+    *old = (eng_walk_slot){ .paddr = paddr, .gen = gen, .node = n,
+                            .used = ++eng->walk_tick, .pins = 1u };
+    memcpy(old->csum, csum, STM_BTNODE_CSUM_SIZE);
+    *out = old;
+    return STM_OK;
+}
+
 /* Leaves of the tree under (paddr, gen, csum) whose key interval meets
- * [lo, hi], counted up to `limit`; only internal nodes are read. */
+ * [lo, hi], counted up to `limit`; no leaf is read but a root one. */
 static stm_status range_walk(stm_btree_engine *eng, uint64_t paddr,
                              uint64_t gen,
                              const uint8_t csum[STM_BTNODE_CSUM_SIZE],
@@ -5505,12 +5567,13 @@ static stm_status range_walk(stm_btree_engine *eng, uint64_t paddr,
                              uint64_t *count)
 {
     if (depth > ENG_MAX_DEPTH) return STM_ECORRUPT;
-    eng_node *n = NULL;
-    stm_status s = eng_node_read(eng, paddr, gen, csum, &n);
+    eng_walk_slot *w = NULL;
+    stm_status s = walk_get(eng, paddr, gen, csum, &w);
     if (s != STM_OK) return s;
+    const eng_node *n = w->node;
     if (n->is_leaf) {
         (*count)++;
-        eng_node_free(n);
+        w->pins--;
         return STM_OK;
     }
     uint32_t c_lo = eng_pivot_child_for(n, lo, lo_len);
@@ -5521,7 +5584,7 @@ static stm_status range_walk(stm_btree_engine *eng, uint64_t paddr,
         s = range_walk(eng, c->paddr, c->gen, c->csum, depth + 1u, lo, lo_len,
                        hi, hi_len, limit, count);
     }
-    eng_node_free(n);
+    w->pins--;
     return s;
 }
 

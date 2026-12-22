@@ -9363,6 +9363,122 @@ static void idle_tree(memstore *ms, const stm_btree_crypt_ctx *cx,
     stm_btree_engine_destroy(eng);
 }
 
+/* Reads after this fail; the count left says whether one came. */
+static void fail_reads(memstore *ms, uint32_t n)
+{
+    ms->read_fail = STM_EIO;
+    ms->read_fail_left = n;
+}
+
+/* A walk's nodes stay until the next commit: the second question about
+ * the same tree reads nothing, one after a commit reads the new tree, and
+ * neither a commit, written or idle, nor the engine's end keeps any. */
+STM_TEST(engine_a_range_walk_reads_its_nodes_once_a_commit) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    uint64_t rp = 0, gen = 1;
+    uint8_t rc[32];
+    idle_tree(&ms, &cx, &rp, rc);
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_open(&g_memstore_vt, &ms, &cx, 0,
+                                        rp, gen, rc, &eng));
+    stm_btree_engine_debt d;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    STM_ASSERT_TRUE(d.height >= 3u && d.internal < 60u);
+
+    uint64_t all = 0, some = 0, again = 0;
+    char key[200];
+    memset(key, 'k', sizeof key);
+    for (int round = 0; round < 3; round++) {
+        STM_ASSERT_EQ(stm_btree_engine_walk_nodes_for_test(eng), 0u);
+        fail_reads(&ms, 1u);
+        STM_ASSERT_EQ(stm_btree_engine_leaves_in_range(eng, "0", 1, "z", 1,
+                                                       UINT64_MAX, &all),
+                      STM_EIO);
+        STM_ASSERT_EQ(ms.read_fail_left, 0u);
+        STM_ASSERT_OK(stm_btree_engine_leaves_in_range(eng, "0", 1, "z", 1,
+                                                       UINT64_MAX, &all));
+        STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+        STM_ASSERT_EQ(all, d.leaves);
+        STM_ASSERT_EQ((uint64_t)stm_btree_engine_walk_nodes_for_test(eng),
+                      d.internal);
+
+        fail_reads(&ms, 1u);
+        STM_ASSERT_OK(stm_btree_engine_leaves_in_range(eng, "0", 1, "z", 1,
+                                                       UINT64_MAX, &again));
+        STM_ASSERT_EQ(again, all);
+        STM_ASSERT_OK(stm_btree_engine_leaves_in_range(eng, "00001000", 8,
+                                                       "00001000z", 9,
+                                                       UINT64_MAX, &some));
+        STM_ASSERT_TRUE(some >= 1u && some <= 2u);
+        STM_ASSERT_EQ(ms.read_fail_left, 1u);
+        fail_reads(&ms, 0u);
+
+        if (round == 0) {                       /* a commit that writes */
+            stm_ebr_enter(me);
+            for (uint32_t i = 0; i < 600u; i++) {
+                char head[16];
+                snprintf(head, sizeof head, "%08u", 100000u + i);
+                memcpy(key, head, 8);
+                STM_ASSERT_OK(stm_btree_engine_insert_concurrent(
+                    eng, me, key, sizeof key, "w", 1));
+            }
+            stm_ebr_exit(me);
+        }                                       /* and one that does not */
+        STM_ASSERT_OK(stm_btree_engine_commit(eng, ++gen, &rp, rc));
+        uint64_t was = d.leaves;
+        STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+        STM_ASSERT_TRUE(round == 0 ? d.leaves > was : d.leaves == was);
+    }
+    STM_ASSERT_OK(stm_btree_engine_leaves_in_range(eng, "0", 1, "z", 1,
+                                                   UINT64_MAX, &again));
+    stm_btree_engine_destroy(eng);              /* the sanitizer's to check */
+    memstore_destroy(&ms);
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
+/* A tree with more internal nodes than a walk keeps: each question still
+ * counts every leaf, so no node on the path is replaced under it. */
+STM_TEST(engine_a_range_walk_keeps_its_path_in_a_wide_tree) {
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    static uint8_t val[2400];
+    memset(val, 'v', sizeof val);
+    char key[256];
+    memset(key, 'k', sizeof key);
+    uint64_t rp = 0;
+    uint8_t rc[32];
+    for (uint32_t i = 0; i < 6000u; i++) {
+        char head[16];
+        snprintf(head, sizeof head, "%08u", i);
+        memcpy(key, head, 8);
+        STM_ASSERT_OK(stm_btree_engine_insert(eng, key, sizeof key,
+                                              val, sizeof val));
+    }
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 1, &rp, rc));
+    stm_btree_engine_debt d;
+    STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+    STM_ASSERT_TRUE(d.internal > 100u && d.height >= 3u);
+    for (int i = 0; i < 3; i++) {
+        uint64_t all = 0;
+        STM_ASSERT_OK(stm_btree_engine_leaves_in_range(eng, "0", 1, "z", 1,
+                                                       UINT64_MAX, &all));
+        STM_ASSERT_EQ(all, d.leaves);
+    }
+    STM_ASSERT_EQ(stm_btree_engine_walk_nodes_for_test(eng), 64u);
+    STM_ASSERT_OK(stm_btree_engine_insert(eng, "z", 1, val, sizeof val));
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 2, &rp, rc));
+    STM_ASSERT_EQ(stm_btree_engine_walk_nodes_for_test(eng), 0u);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+}
+
 STM_TEST(engine_a_commit_with_nothing_written_reads_no_node) {
     memstore ms; memstore_init(&ms);
     stm_btree_crypt_ctx cx = test_cx();

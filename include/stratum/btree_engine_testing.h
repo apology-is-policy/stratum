@@ -129,6 +129,9 @@ void stm_btree_engine_set_partial_flush_for_test(bool on);
 /* Node and spill reserves of the commits finalized since the last call
  * (and resets the count). */
 uint64_t stm_btree_engine_take_commit_reserves_for_test(stm_btree_engine *eng);
+
+/* Nodes stm_btree_engine_leaves_in_range keeps for its next walk. */
+uint32_t stm_btree_engine_walk_nodes_for_test(stm_btree_engine *eng);
 #endif
 
 #ifdef __cplusplus
