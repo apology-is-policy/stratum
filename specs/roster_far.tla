@@ -47,7 +47,7 @@ FarInit ==
     /\ faulted = {} /\ faults = 0 /\ dead = {} /\ s_dead = {} /\ back = {}
     /\ quiet = FALSE /\ bad_lost = FALSE /\ bad_damaged = FALSE
 
-FarSpec == FarInit /\ [][FALSE]_vars
+FarSpec == FarInit /\ [][Terminating]_vars
 
 FarKept == \A t \in Answer(Dev) : ctree[t[3]] = 2
 \* One device damaged, it answers.

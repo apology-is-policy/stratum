@@ -45,7 +45,7 @@ LessInit ==
     /\ faulted = {} /\ faults = 0 /\ dead = {} /\ s_dead = {} /\ back = {}
     /\ quiet = FALSE /\ bad_lost = FALSE /\ bad_damaged = FALSE
 
-LessSpec == LessInit /\ [][FALSE]_vars
+LessSpec == LessInit /\ [][Terminating]_vars
 
 LessKept == \A t \in Answer(Dev) : ctree[t[3]] = 2
 \* One device damaged, it answers.
