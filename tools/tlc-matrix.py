@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """TLC over specs/: the CI matrices derived from the files, and each cfg's verdict.
 
-  tlc-matrix.py matrix                 JSON for a GitHub matrix: each module with a cfg run per push
+  tlc-matrix.py matrix                 JSON for a GitHub matrix: the modules with a cfg run per push,
+                                       a SLOW one in a job of its own, the others some to a job
   tlc-matrix.py heavy                  JSON for a GitHub matrix: one entry per HEAVY cfg, its mode
                                        run-one, or simulate for a RELEASE cfg
   tlc-matrix.py release                each RELEASE cfg and its module, one a line
@@ -9,7 +10,8 @@
                                        exit 1 on a wrong verdict
   tlc-matrix.py lint                   every cfg has a module, which has each name the cfg takes from it;
                                        its EXPECT, HEAVY and RELEASE lines are well formed
-  tlc-matrix.py run JAR MODULE [CAP]   TLC on every cfg of MODULE but the HEAVY; exit 1 on a wrong verdict
+  tlc-matrix.py run JAR MODULES [CAP]  TLC on every cfg but the HEAVY of each module (one argument, spaces
+                                       between); each is run whatever the others said; exit 1 on a wrong verdict
   tlc-matrix.py run-one JAR CFG [CAP]  TLC on one cfg, HEAVY or not, judged the same way
   tlc-matrix.py simulate JAR CFG SECS  TLC's random simulation of one cfg for SECS seconds:
                                        a violation fails it, and so does a run that checked
@@ -73,6 +75,12 @@ RELEASE = re.compile(r"^[ \t]*\\\*[ \t]*RELEASE:[ \t]*(\S.*?)[ \t]*$", re.M)
 RELEASE_ANY = re.compile(r"^[ \t]*\\\*[ \t]*RELEASE\b", re.M)
 
 EXPECT_INV = re.compile(r"^Invariant (\w+) is violated")
+# Modules whose cfgs run per push take minutes: a job each. Most of the others
+# take seconds, less than a job's setup, and an account runs so many jobs at
+# once: QUICK_JOBS jobs share them. A module missing here is run all the same.
+SLOW = set("""allocator cas cold_rollback device_lifecycle dirent extent inode
+    left_list quorum quorum_cut roster roster_cut ubcopies""".split())
+QUICK_JOBS = 5
 SECTIONS = set("""SPECIFICATION INIT NEXT CONSTANT CONSTANTS INVARIANT INVARIANTS
     PROPERTY PROPERTIES SYMMETRY VIEW CONSTRAINT CONSTRAINTS ACTION_CONSTRAINT
     ACTION_CONSTRAINTS CHECK_DEADLOCK ALIAS POSTCONDITION""".split())
@@ -226,7 +234,11 @@ def checked_rows():
 
 def cmd_matrix():
     mods = sorted({m for _, m, _, h, _ in checked_rows() if h is None})
-    print(json.dumps({"include": [{"module": m} for m in mods]}))
+    jobs = [{"job": m, "modules": m} for m in mods if m in SLOW]
+    quick = [m for m in mods if m not in SLOW]
+    for i in range(min(QUICK_JOBS, len(quick))):
+        jobs.append({"job": f"quick {i + 1}", "modules": " ".join(quick[i::QUICK_JOBS])})
+    print(json.dumps({"include": jobs}))
 
 
 def cmd_heavy():
@@ -281,12 +293,14 @@ def cmd_simulate(jar, cfg, secs):
 
 def cmd_lint():
     rows, bad = cfgs()
-    for b in bad:
-        print(b)
     n_mut = sum(1 for r in rows if r[2] is not None)
     n_heavy = sum(1 for r in rows if r[3] is not None)
     n_release = sum(1 for r in rows if r[4] is not None)
     per_push = {r[1] for r in rows if r[3] is None}
+    for m in sorted(SLOW - per_push):
+        bad.append(f"SLOW names {m}, no module with a cfg run per push")
+    for b in bad:
+        print(b)
     print(f"{len(rows)} cfgs ({len(rows) - n_mut} clean, {n_mut} mutants and witnesses; "
           f"{n_heavy} HEAVY, {n_release} of them RELEASE) over {len({r[1] for r in rows})} modules "
           f"({len(per_push)} run per push); {len(bad)} problems")
@@ -310,20 +324,34 @@ def judge(jar, c, m, exp, cap):
     return ok
 
 
-def cmd_run(jar, module, cap):
+def cmd_run(jar, modules, cap):
+    names = modules.split()
+    if not names:
+        sys.exit("no module named")
+    known = {r[1] for r in checked_rows()}
+    if set(names) - known:
+        sys.exit(f"no cfg belongs to {' '.join(sorted(set(names) - known))}")
+    red = [m for m in names if not run_module(jar, m, cap)]
+    if len(names) > 1:
+        print(f"{len(names) - len(red)}/{len(names)} modules as expected"
+              + (f"; not: {' '.join(red)}" if red else ""))
+    sys.exit(1 if red else 0)
+
+
+def run_module(jar, module, cap):
+    """Every cfg of the module but the HEAVY; True when each said what it should."""
     mine = [r for r in checked_rows() if r[1] == module]
-    if not mine:
-        sys.exit(f"no cfg belongs to {module}")
     light = [r for r in mine if r[3] is None]
     for c, _, _, h, _ in mine:
         if h is not None:
             print(f"skip {c}.cfg  HEAVY: {h}")
     if not light:
-        sys.exit(f"every cfg of {module} is HEAVY: tlc-heavy.yml runs them")
+        print(f"every cfg of {module} is HEAVY: tlc-heavy.yml runs them")
+        return False
     fails = sum(0 if judge(jar, c, m, exp, cap) else 1 for c, m, exp, _, _ in light)
     print(f"{module}: {len(light) - fails}/{len(light)} cfgs as expected"
-          f" ({len(mine) - len(light)} HEAVY skipped)")
-    sys.exit(1 if fails else 0)
+          f" ({len(mine) - len(light)} HEAVY skipped)", flush=True)
+    return fails == 0
 
 
 def cmd_run_one(jar, cfg, cap):
