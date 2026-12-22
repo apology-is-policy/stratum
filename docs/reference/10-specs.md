@@ -609,7 +609,7 @@ device at each open.
 | `ubcopies_res_whole_buggy.cfg` | a reservation's | `OneGone` fails |
 | `ubcopies_same_half_buggy.cfg` | a retry chooses its half anew | `OneGone` fails |
 | `ubcopies_cache_buggy.cfg` | an open flushes nothing first: what a killed process left is in flight beside its half | `OneGone` fails |
-| `ubcopies_order_buggy.cfg` | an open goes through the devices in slot order | `NeverStuck` fails |
+| `ubcopies_order_buggy.cfg` | `ubcopies_fault.cfg` with an open that goes through the devices in slot order | `OneGone` fails |
 | `ubcopies_keep_buggy.cfg` | a retry writes again the half a barrier confirmed | `NeverStuck` fails |
 
 But for `ubcopies_cuts.cfg` the copies of one
