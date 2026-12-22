@@ -242,7 +242,7 @@ STM_TEST(stratumd_user_policy_refuses_truncated_body_tattach)
     frame[11] = 0xFF; frame[12] = 0xFF; frame[13] = 0xFF; frame[14] = 0xFF;
     /* No uname / aname / n_uname — body_len = 8 (truncated). */
 
-    uint8_t type; uint32_t ecode;
+    uint8_t type = 0; uint32_t ecode = 0;
     STM_ASSERT_EQ(send_tattach_raw(fd, frame, 15, &type, &ecode), 0);
     /* Pre-R139: type=105 (Rattach) — policy bypassed. Post-R139:
      * type=STM_9P_RLERROR with EACCES = 13. */
@@ -278,7 +278,7 @@ STM_TEST(stratumd_user_policy_refuses_embedded_nul_aname)
     size_t n = build_tattach(frame, sizeof frame, aname, 20);
     STM_ASSERT(n > 0);
 
-    uint8_t type; uint32_t ecode;
+    uint8_t type = 0; uint32_t ecode = 0;
     STM_ASSERT_EQ(send_tattach_raw(fd, frame, n, &type, &ecode), 0);
     STM_ASSERT_EQ(type, STM_9P_RLERROR);
     STM_ASSERT_EQ((long long)ecode, 13LL);
@@ -307,7 +307,7 @@ STM_TEST(stratumd_user_policy_refuses_slash_aname_under_catchall)
     size_t n = build_tattach(frame, sizeof frame, aname, 1);
     STM_ASSERT(n > 0);
 
-    uint8_t type; uint32_t ecode;
+    uint8_t type = 0; uint32_t ecode = 0;
     STM_ASSERT_EQ(send_tattach_raw(fd, frame, n, &type, &ecode), 0);
     STM_ASSERT_EQ(type, STM_9P_RLERROR);
     STM_ASSERT_EQ((long long)ecode, 13LL);
@@ -339,7 +339,7 @@ STM_TEST(stratumd_user_policy_admits_matching_aname)
                                 strlen(aname));
     STM_ASSERT(n > 0);
 
-    uint8_t type; uint32_t ecode;
+    uint8_t type = 0; uint32_t ecode = 0;
     STM_ASSERT_EQ(send_tattach_raw(fd, frame, n, &type, &ecode), 0);
     /* Pre-R139 + post-R139: matching pattern admits via the canonical
      * h_attach. v2.0 currently treats named anames as needing the
@@ -382,7 +382,7 @@ STM_TEST(stratumd_user_policy_refuses_non_nul_control_byte_aname)
     size_t n = build_tattach(frame, sizeof frame, aname, sizeof aname);
     STM_ASSERT(n > 0);
 
-    uint8_t type; uint32_t ecode;
+    uint8_t type = 0; uint32_t ecode = 0;
     STM_ASSERT_EQ(send_tattach_raw(fd, frame, n, &type, &ecode), 0);
     STM_ASSERT_EQ(type, STM_9P_RLERROR);
     STM_ASSERT_EQ((long long)ecode, 13LL); /* EACCES */
@@ -433,7 +433,7 @@ STM_TEST(stratumd_user_policy_refuses_mismatched_aname)
                                 strlen(aname));
     STM_ASSERT(n > 0);
 
-    uint8_t type; uint32_t ecode;
+    uint8_t type = 0; uint32_t ecode = 0;
     STM_ASSERT_EQ(send_tattach_raw(fd, frame, n, &type, &ecode), 0);
     STM_ASSERT_EQ(type, STM_9P_RLERROR);
     STM_ASSERT_EQ((long long)ecode, 13LL);
