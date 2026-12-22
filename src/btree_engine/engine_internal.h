@@ -541,12 +541,13 @@ stm_status eng_cache_put(eng_cache *c, uint64_t paddr, eng_node *node);
  * Nodes of the durable tree kept for stm_btree_engine_leaves_in_range,
  * which asks once a file an op writes: read from the device each time, a
  * walk costs a decrypt per level. The table owns its nodes, copies apart
- * from the in-memory tree. A durable node is named by its parent as
- * (paddr, gen, csum) and never changes under that name, so an entry
- * cannot go stale; a commit drops them all, as most name nodes it
- * superseded, and so an engine nothing writes keeps none. A walk pins the
- * nodes on its path (at most ENG_MAX_DEPTH + 1, fewer than the slots, so
- * one is always free to replace). Under commit_mu.
+ * from the in-memory tree; of a leaf (a root) it keeps an empty one. A
+ * durable node is named by its parent as (paddr, gen, csum) and never
+ * changes under that name, so an entry is right for ever. A commit that
+ * finalizes, an idle one too, drops them all: that bounds the memory to
+ * the engines asked since, and shows a node's damage again. A walk pins
+ * the nodes on its path (at most ENG_MAX_DEPTH + 1, fewer than the slots,
+ * so one is always free to replace). Under commit_mu.
  */
 #define ENG_WALK_SLOTS 64u
 _Static_assert(ENG_WALK_SLOTS > ENG_MAX_DEPTH + 1u,

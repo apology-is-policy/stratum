@@ -754,13 +754,18 @@ uint64_t stm_btree_engine_take_commit_reserves_for_test(stm_btree_engine *eng)
                : 0u;
 }
 
-uint32_t stm_btree_engine_walk_nodes_for_test(stm_btree_engine *eng)
+uint32_t stm_btree_engine_walk_nodes_for_test(stm_btree_engine *eng,
+                                              uint64_t *out_entries)
 {
     uint32_t n = 0;
+    *out_entries = 0u;
     if (!eng) return 0u;
     pthread_mutex_lock(&eng->commit_mu);
     for (uint32_t i = 0; eng->walk && i < ENG_WALK_SLOTS; i++)
-        if (eng->walk[i].node) n++;
+        if (eng->walk[i].node) {
+            n++;
+            *out_entries += eng->walk[i].node->n_entries;
+        }
     pthread_mutex_unlock(&eng->commit_mu);
     return n;
 }
@@ -5549,6 +5554,13 @@ static stm_status walk_get(stm_btree_engine *eng, uint64_t paddr,
     eng_node *n = NULL;
     stm_status s = eng_node_read(eng, paddr, gen, csum, &n);
     if (s != STM_OK) return s;
+    if (n->is_leaf) {
+        /* A walk asks a root leaf only what it is; its entries, with the
+         * large values read beside them, are not kept. */
+        eng_node_free(n);
+        n = eng_node_new_leaf();
+        if (!n) return STM_ENOMEM;
+    }
     eng_node_free(old->node);
     *old = (eng_walk_slot){ .paddr = paddr, .gen = gen, .node = n,
                             .used = ++eng->walk_tick, .pins = 1u };
@@ -5603,6 +5615,14 @@ stm_status stm_btree_engine_leaves_in_range(stm_btree_engine *eng,
                        lo, lo_len, hi, hi_len, limit, &count);
     else
         count = 1;              /* the root leaf the commit writes new */
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    for (uint32_t i = 0; eng->walk && i < ENG_WALK_SLOTS; i++) {
+        if (eng->walk[i].pins != 0u) {
+            fprintf(stderr, "engine range walk left a node pinned\n");
+            abort();
+        }
+    }
+#endif
     pthread_mutex_unlock(&eng->commit_mu);
     if (s != STM_OK) return s;
     *out = count;               /* the walk stops at the limit */

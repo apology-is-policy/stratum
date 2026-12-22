@@ -9389,21 +9389,26 @@ STM_TEST(engine_a_range_walk_reads_its_nodes_once_a_commit) {
     STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
     STM_ASSERT_TRUE(d.height >= 3u && d.internal < 60u);
 
-    uint64_t all = 0, some = 0, again = 0;
+    uint64_t all = 0, some = 0, again = 0, ents = 0;
     char key[200];
     memset(key, 'k', sizeof key);
     for (int round = 0; round < 3; round++) {
-        STM_ASSERT_EQ(stm_btree_engine_walk_nodes_for_test(eng), 0u);
-        fail_reads(&ms, 1u);
-        STM_ASSERT_EQ(stm_btree_engine_leaves_in_range(eng, "0", 1, "z", 1,
-                                                       UINT64_MAX, &all),
-                      STM_EIO);
-        STM_ASSERT_EQ(ms.read_fail_left, 0u);
+        STM_ASSERT_EQ(stm_btree_engine_walk_nodes_for_test(eng, &ents), 0u);
+        for (int leg = 0; leg < 2; leg++) {     /* the root's read, a child's */
+            fail_reads(&ms, 1u);
+            STM_ASSERT_EQ(stm_btree_engine_leaves_in_range(
+                              eng, "0", 1, "z", 1, UINT64_MAX, &all), STM_EIO);
+            STM_ASSERT_EQ(ms.read_fail_left, 0u);
+            STM_ASSERT_OK(stm_btree_engine_leaves_in_range(
+                eng, "0", 1, "z", 1, 3u, &some));
+            STM_ASSERT_EQ(some, 3u);
+        }
         STM_ASSERT_OK(stm_btree_engine_leaves_in_range(eng, "0", 1, "z", 1,
                                                        UINT64_MAX, &all));
         STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
         STM_ASSERT_EQ(all, d.leaves);
-        STM_ASSERT_EQ((uint64_t)stm_btree_engine_walk_nodes_for_test(eng),
+        STM_ASSERT_EQ((uint64_t)stm_btree_engine_walk_nodes_for_test(eng,
+                                                                     &ents),
                       d.internal);
 
         fail_reads(&ms, 1u);
@@ -9471,10 +9476,39 @@ STM_TEST(engine_a_range_walk_keeps_its_path_in_a_wide_tree) {
                                                        UINT64_MAX, &all));
         STM_ASSERT_EQ(all, d.leaves);
     }
-    STM_ASSERT_EQ(stm_btree_engine_walk_nodes_for_test(eng), 64u);
+    uint64_t ents = 0;
+    STM_ASSERT_EQ(stm_btree_engine_walk_nodes_for_test(eng, &ents), 64u);
     STM_ASSERT_OK(stm_btree_engine_insert(eng, "z", 1, val, sizeof val));
     STM_ASSERT_OK(stm_btree_engine_commit(eng, 2, &rp, rc));
-    STM_ASSERT_EQ(stm_btree_engine_walk_nodes_for_test(eng), 0u);
+    STM_ASSERT_EQ(stm_btree_engine_walk_nodes_for_test(eng, &ents), 0u);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+}
+
+/* A tree of one leaf: the walk keeps that it is a leaf, not its entries
+ * or the large value beside them. */
+STM_TEST(engine_a_range_walk_keeps_no_entry_of_a_root_leaf) {
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    static uint8_t val[40000];
+    memset(val, 'v', sizeof val);
+    uint64_t rp = 0, n = 0, ents = 0;
+    uint8_t rc[32];
+    STM_ASSERT_OK(stm_btree_engine_insert(eng, "a", 1, val, sizeof val));
+    STM_ASSERT_OK(stm_btree_engine_insert(eng, "b", 1, "w", 1));
+    STM_ASSERT_OK(stm_btree_engine_commit(eng, 1, &rp, rc));
+    STM_ASSERT_OK(stm_btree_engine_leaves_in_range(eng, "0", 1, "z", 1,
+                                                   UINT64_MAX, &n));
+    STM_ASSERT_EQ(n, 1u);
+    STM_ASSERT_EQ(stm_btree_engine_walk_nodes_for_test(eng, &ents), 1u);
+    STM_ASSERT_EQ(ents, 0u);
+    fail_reads(&ms, 1u);
+    STM_ASSERT_OK(stm_btree_engine_leaves_in_range(eng, "0", 1, "z", 1,
+                                                   UINT64_MAX, &n));
+    STM_ASSERT_EQ(n, 1u);
+    STM_ASSERT_EQ(ms.read_fail_left, 1u);
     stm_btree_engine_destroy(eng);
     memstore_destroy(&ms);
 }
