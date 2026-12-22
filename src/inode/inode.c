@@ -1831,13 +1831,18 @@ stm_status stm_inode_left_next(stm_inode_index *idx, uint64_t dataset_id,
     /* What a scan meets comes before what stayed: one that cannot go does
      * not stand before the others. What the list lost is scanned for as long
      * as none has tried it since the sweep began: its own tries push others
-     * off. One not full scans again only when nothing is listed, or every op
+     * off. That is once before what stayed, for those may be more than a
+     * sweep tries, and then after it: a scan that comes before the rest of
+     * them meets the one its last try pushed off, and pushes off the next.
+     * One not full scans again only when nothing is listed, or every op
      * would pay for a scan as long as one stays. */
     while (rc == STM_OK && s->left_n == 0u) {
         if (!s->left_more) {
             if (!s->left_lost || s->lost_tick >= sw->tick ||
-                (!sw->full && s->back_n != 0u))
+                (!sw->full && s->back_n != 0u) ||
+                (sw->scanned && in_left_back_find(s, sw) < s->back_n))
                 break;
+            sw->scanned  = true;
             s->left_lost = false;
             s->left_lo   = 0u;
         }

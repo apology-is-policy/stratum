@@ -556,6 +556,7 @@ bool stm_inode_anon_release(stm_inode_index *idx, uint64_t dataset_id,
 typedef struct stm_inode_left_sweep {
     bool     full;      /* for an op the pool has no room for */
     bool     added;     /* the one in hand was added, not scanned */
+    bool     scanned;   /* it has scanned from the start for lost ones */
     uint64_t epoch;     /* not full: what found no room in it is passed over */
     uint64_t tick;      /* which sweep it is */
     uint64_t ds, ino;   /* the one in hand; ino 0: none */

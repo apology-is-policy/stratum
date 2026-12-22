@@ -1314,6 +1314,25 @@ static uint64_t fs_admit_epoch(stm_fs *fs)
     return e;
 }
 
+/* The commits this thread has run. */
+static _Thread_local uint64_t fs_commits_here;
+
+/* A point before a try. Refused, the try is worth another once somebody else
+ * has committed: a commit of the op's own came before it asked again. */
+typedef struct {
+    uint64_t epoch, own;
+} fs_since;
+
+static fs_since fs_since_now(stm_fs *fs)
+{
+    return (fs_since){ .epoch = fs_admit_epoch(fs), .own = fs_commits_here };
+}
+
+static bool fs_other_committed(stm_fs *fs, fs_since since)
+{
+    return fs_admit_epoch(fs) - since.epoch != fs_commits_here - since.own;
+}
+
 static void fs_admit_reset(stm_fs *fs);
 static bool fs_read_hit_gate(void *arg, uint64_t ds, bool enter);
 static void fs_claim_remeasure(stm_fs *fs);
@@ -2425,7 +2444,7 @@ static bool fs_post_inode_free_reclaim_locked(stm_fs *fs);
 /* CF-4 C: reclaim-on-ENOSPC backstop -- sweep deferred PENDING then signal
  * a retry (wedges in place on a crash-equivalent commit failure). Used by
  * the reserve-bearing paths (write, the flush helpers, commit). */
-static bool fs_reclaim_on_enospc_locked(stm_fs *fs, uint64_t since);
+static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since);
 
 /* The dirty buffer's hold on the pool: every attached device keeps the
  * buffered blocks out of every allocation but the drain's. */
@@ -3328,6 +3347,7 @@ static stm_status fs_sync_commit(stm_fs *fs)
         fs->check_res_units = full_u;
 #endif
         fs_admit_reset(fs);
+        fs_commits_here++;
     }
     return s;
 }
@@ -3383,7 +3403,8 @@ static stm_status fs_pressure_commit_ex(stm_fs *fs)
  * asks inside its span, so none is admitted between the commit here and the
  * asking: STM_ENOSPC then says that the claim does not fit an
  * epoch that holds nothing else, not that another op took the room the
- * commit made (specs/admit_room.tla). Several ops refused in one epoch need
+ * commit made (specs/admit_room.tla); or that the buffer could not be
+ * drained, so that none ran. Several ops refused in one epoch need
  * one commit: the first makes the room, and one that finds the epoch moved
  * asks before it commits again. Caller holds fs->global and no span. */
 static stm_status fs_press_admit(stm_fs *fs, uint64_t epoch)
@@ -3625,8 +3646,9 @@ static stm_status fs_txn_begin_claim(stm_fs *fs, fs_txn *tx)
 }
 
 /* Admit what the op added inside its span: no commit can run, so a
- * refusal is final, and each caller says what a refusal leaves. Two of
- * them run after the op mutated and wedge on a refusal, so their ENOSPC
+ * refusal is final, and each caller says what a refusal leaves. One of them
+ * gives its span up for a commit instead (fs_clean_reused_ino_locked). Two
+ * run after the op mutated and wedge on a refusal, so their ENOSPC
  * is not clean: unlink's name-back and rename's restore
  * (fs_rename_restore_claimed). */
 static stm_status fs_admit_in_span(stm_fs *fs)
@@ -4326,7 +4348,7 @@ stm_status stm_fs_reserve(stm_fs *fs, uint64_t nblocks, uint64_t hint_paddr,
      * production caller today (the 9P/CLI paths reserve via write/create),
      * so this is future-proofing rather than a live gap. */
     if (s == STM_ENOSPC &&
-        fs_reclaim_on_enospc_locked(fs, fs_admit_epoch(fs))) {
+        fs_reclaim_on_enospc_locked(fs, fs_since_now(fs))) {
         s = fs_admit(fs);
         if (s == STM_OK && hint_paddr != 0u) s = fs_admit_split(fs);
         if (s == STM_OK)
@@ -5258,6 +5280,29 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
     return drc;
 }
 
+/* Run `attempt`; out of room, once more if a commit since it began may have
+ * made some, or one run now does (fs_reclaim_on_enospc_locked, whose locks
+ * the caller holds). */
+static stm_status fs_try_reclaiming(stm_fs *fs,
+                                    stm_status (*attempt)(stm_fs *, void *),
+                                    void *arg)
+{
+    const fs_since since = fs_since_now(fs);
+    stm_status s = attempt(fs, arg);
+    if (s != STM_ENOSPC) return s;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs->refused_hook) fs->refused_hook(fs->refused_hook_arg);
+#endif
+    return fs_reclaim_on_enospc_locked(fs, since) ? attempt(fs, arg) : s;
+}
+
+static stm_status fs_drain_ino_once(stm_fs *fs, void *arg)
+{
+    const uint64_t *of = arg;                       /* the dataset, the ino */
+    return stm_dirty_buffer_drain_ino(fs->dirty_buffer, of[0], of[1],
+                                      fs_flush_drain_cb, fs);
+}
+
 /* Flush one inode's buffered ranges. Caller holds the outer fs lock
  * (fs->global EX, or fs->global SH + this (ds,ino)'s pin per impl-1..5
  * doctrine).
@@ -5273,13 +5318,14 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
  * fs_flush_all_locked) the commit flush. */
 static stm_status fs_flush_ino_locked(stm_fs *fs, uint64_t ds, uint64_t ino)
 {
-    const uint64_t since = fs_admit_epoch(fs);
-    stm_status s = stm_dirty_buffer_drain_ino(fs->dirty_buffer, ds, ino,
-                                                    fs_flush_drain_cb, fs);
-    if (s == STM_ENOSPC && fs_reclaim_on_enospc_locked(fs, since))
-        s = stm_dirty_buffer_drain_ino(fs->dirty_buffer, ds, ino,
-                                             fs_flush_drain_cb, fs);
-    return s;
+    uint64_t of[2] = { ds, ino };
+    return fs_try_reclaiming(fs, fs_drain_ino_once, of);
+}
+
+static stm_status fs_drain_all_once(stm_fs *fs, void *arg)
+{
+    (void)arg;
+    return stm_dirty_buffer_drain_all(fs->dirty_buffer, fs_flush_drain_cb, fs);
 }
 
 /* Flush every inode's buffered ranges. Caller holds fs->global
@@ -5289,25 +5335,20 @@ static stm_status fs_flush_ino_locked(stm_fs *fs, uint64_t ds, uint64_t ino)
  * fs_flush_ino_locked. */
 static stm_status fs_flush_all_locked(stm_fs *fs)
 {
-    const uint64_t since = fs_admit_epoch(fs);
-    stm_status s = stm_dirty_buffer_drain_all(fs->dirty_buffer,
-                                                    fs_flush_drain_cb, fs);
-    if (s == STM_ENOSPC && fs_reclaim_on_enospc_locked(fs, since))
-        s = stm_dirty_buffer_drain_all(fs->dirty_buffer,
-                                             fs_flush_drain_cb, fs);
-    return s;
+    return fs_try_reclaiming(fs, fs_drain_all_once, NULL);
+}
+
+static stm_status fs_drain_dataset_once(stm_fs *fs, void *arg)
+{
+    const uint64_t *ds = arg;
+    return stm_dirty_buffer_drain_dataset(fs->dirty_buffer, *ds,
+                                          fs_flush_drain_cb, fs);
 }
 
 /* Flush one dataset's buffered ranges, as fs_flush_all_locked. */
 static stm_status fs_flush_dataset_locked(stm_fs *fs, uint64_t ds)
 {
-    const uint64_t since = fs_admit_epoch(fs);
-    stm_status s = stm_dirty_buffer_drain_dataset(fs->dirty_buffer, ds,
-                                                      fs_flush_drain_cb, fs);
-    if (s == STM_ENOSPC && fs_reclaim_on_enospc_locked(fs, since))
-        s = stm_dirty_buffer_drain_dataset(fs->dirty_buffer, ds,
-                                               fs_flush_drain_cb, fs);
-    return s;
+    return fs_try_reclaiming(fs, fs_drain_dataset_once, &ds);
 }
 
 /* The write path's sparse cutover, truncate's: keep only the inline prefix,
@@ -6147,6 +6188,34 @@ static stm_status fs_refuse_unlock(stm_fs *fs, uint64_t dataset_id,
     return s;
 }
 
+typedef struct {
+    stm_inode_index        *iidx;
+    uint64_t                ds, ino;
+    struct stm_inode_value *iv;
+    uint64_t                off;
+    const uint8_t          *buf;
+    size_t                  len, done;
+} fs_write_try;
+
+/* The write, or the rest of it: a try with no room left may have written
+ * some (CF-4 C). It reuses iv, for every path in fs_write_regular_locked that
+ * answers ENOSPC leaves iv equal to the stored inode: the EXTENT path
+ * reserves before the si_size update, a direct write that landed a prefix
+ * stores the size over it first, the inline-to-EXTENT transition and the
+ * sparse cutover change iv only once their flip is stored, and the inline
+ * fast path, which does change iv, never reserves. */
+static stm_status fs_write_on(stm_fs *fs, void *arg)
+{
+    fs_write_try *w = arg;
+    size_t more = 0;
+    fs_claim_restart(fs);
+    stm_status s = fs_write_regular_locked(fs, w->iidx, w->ds, w->ino, w->iv,
+                                           w->off + w->done, w->buf + w->done,
+                                           w->len - w->done, &more);
+    w->done += more;
+    return s;
+}
+
 static stm_status fs_write_once(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                                 const uint64_t *gen, bool append,
                                 uint64_t off, const void *buf, size_t len,
@@ -6192,35 +6261,11 @@ static stm_status fs_write_once(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                         if (off < STM_FS_FILE_MAX && (uint64_t)len > STM_FS_FILE_MAX - off)
                             len = (size_t)(STM_FS_FILE_MAX - off);
                     }
-                    const uint64_t since = fs_admit_epoch(fs);
-                    stm_status rs = fs_write_regular_locked(fs, iidx,
-                                                                  dataset_id, ino,
-                                                                  &iv, off, buf, len,
-                                                                  out_written);
-                    /* CF-4 C: reclaim-on-ENOSPC. A reserve out of space may
-                     * be recoverable if an unlink/truncate/overwrite left
-                     * blocks PENDING; sweep them + retry once, from where
-                     * the write stopped, reusing iv. Safe because every
-                     * path in fs_write_regular_locked that answers ENOSPC
-                     * leaves iv equal to the stored inode: the EXTENT path
-                     * reserves BEFORE the si_size update, a direct write that
-                     * landed a prefix stores the size over it first, the
-                     * inline->EXTENT transition and the sparse cutover change
-                     * iv only once their flip is stored, and the inline fast
-                     * path --
-                     * which DOES mutate iv -- never reserves, so it cannot
-                     * ENOSPC (stm_inode_set on the delta-chain engine cannot
-                     * ENOSPC either). */
-                    if (rs == STM_ENOSPC &&
-                        fs_reclaim_on_enospc_locked(fs, since)) {
-                        size_t done = *out_written, more = 0;
-                        fs_claim_restart(fs);
-                        rs = fs_write_regular_locked(fs, iidx, dataset_id, ino,
-                                                         &iv, off + done,
-                                                         (const uint8_t *)buf + done,
-                                                         len - done, &more);
-                        *out_written = done + more;
-                    }
+                    fs_write_try w = { .iidx = iidx, .ds = dataset_id,
+                                       .ino = ino, .iv = &iv, .off = off,
+                                       .buf = buf, .len = len };
+                    stm_status rs = fs_try_reclaiming(fs, fs_write_on, &w);
+                    *out_written = w.done;
                     stm_inode_unpin(iidx, h);
                     stm_rwlock_unlock(&fs->global);
                     return rs;
@@ -6255,7 +6300,7 @@ static stm_status fs_write_once(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     if (s == STM_OK)
         s = stm_sync_write_extent(fs->sync, dataset_id, ino, off, buf, len);
     if (s == STM_ENOSPC &&                                     /* CF-4 C */
-        fs_reclaim_on_enospc_locked(fs, fs_admit_epoch(fs))) {
+        fs_reclaim_on_enospc_locked(fs, fs_since_now(fs))) {
         s = fs_admit(fs);
         if (s == STM_OK)
             s = stm_sync_write_extent(fs->sync, dataset_id, ino, off, buf,
@@ -7914,9 +7959,11 @@ static stm_status fs_create_anon(stm_fs *fs, uint64_t dataset_id,
         fs, &tx, dataset_id, new_ino,
         ls == STM_OK ? stm_load_le64(iv.si_gen) : UINT64_MAX);
     if (xd != STM_OK) {
-        /* With its span lost the free is a later sweep's. */
-        if (tx.held && fs_free_injected_failure(fs) == STM_OK)
-            (void)stm_inode_free(iidx, dataset_id, new_ino);
+        /* Freed here, span or no span: left to a sweep it would be the one
+         * this op runs for want of room, which would then find itself worth
+         * another try, with the same ino and the same records. */
+        if (fs_free_injected_failure(fs) == STM_OK)
+            fs_rollback_inode_free_tx(fs, &tx, iidx, dataset_id, new_ino);
         fs_anon_abandon(fs, iidx, dataset_id, new_ino, made);
         stm_inode_unpin(iidx, h_child);
         fs_txn_unlock_global(fs, &tx);
@@ -8598,8 +8645,8 @@ static bool fs_post_inode_free_reclaim_locked(stm_fs *fs)
  * double-commit, then tell the caller to retry its reserve ONCE.
  *
  * Returns true iff the caller should RETRY: also with nothing PENDING when
- * a commit ran since `since`, the epoch before the refused try
- * (fs_admit_epoch): of two writers refused together, the reclaim of one
+ * another op committed after `since`, taken before the refused try
+ * (fs_since_now): of two writers refused together, the reclaim of one
  * makes the room of both. On a failed drain, or a failed
  * reclaim commit (crash-equivalent per R154: the engine three-phase abort
  * drops the in-memory tree), it wedges in place (fs_mark_wedged_locked)
@@ -8621,13 +8668,10 @@ static bool fs_post_inode_free_reclaim_locked(stm_fs *fs)
  * fs->txn: it takes txn exclusive, which waits out every writer's
  * {insert; iset} span and every namespace op's mutations and holds off
  * new ones. Caller holds fs->global and no txn span of its own. */
-static bool fs_reclaim_on_enospc_locked(stm_fs *fs, uint64_t since)
+static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since)
 {
-#ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (fs->refused_hook) fs->refused_hook(fs->refused_hook_arg);
-#endif
     if (stm_sync_pending_free_blocks(fs->sync) == 0)
-        return fs_admit_epoch(fs) != since;
+        return fs_other_committed(fs, since);
     /* C-2-F2-audit F1: DRAIN-FIRST. stm_sync_commit persists the inode
      * index, so committing while the dirty buffer holds a transitioned
      * inode's bytes would make the kind=EXTENT flip durable WITHOUT its
@@ -10019,7 +10063,7 @@ static stm_status fs_truncate_make_room_locked(stm_fs *fs, fs_txn *tx)
 {
     fs_txn_end(fs, tx);
     if (fs_flush_all_locked(fs) == STM_OK)
-        (void)fs_reclaim_on_enospc_locked(fs, fs_admit_epoch(fs));
+        (void)fs_reclaim_on_enospc_locked(fs, fs_since_now(fs));
     return fs_txn_begin_claim(fs, tx);
 }
 
@@ -13035,6 +13079,23 @@ static stm_status fs_migrate_admitted(stm_fs *fs, uint64_t ds, uint64_t ino,
     }
 }
 
+/* What a migrate or a promote tries: of which file, and beside other ops
+ * (its inode's pin held) or alone (fs->global EX). */
+typedef struct {
+    uint64_t ds, ino;
+    bool     spanned;
+} fs_tier_try;
+
+static stm_status fs_migrate_once(stm_fs *fs, void *arg)
+{
+    const fs_tier_try *t = arg;
+    /* R128 P2-2 pre-flush: buffered ranges must reach the extent layer
+     * before migrate-to-cold iterates extent_idx. */
+    stm_status s = fs_flush_ino_locked(fs, t->ds, t->ino);
+    return s != STM_OK ? s
+                       : fs_migrate_admitted(fs, t->ds, t->ino, t->spanned);
+}
+
 /* P7-CAS-2: stm_fs_migrate_to_cold. Holds fs->lock across the inner
  * sync_migrate_to_cold so a concurrent observer never sees a partial
  * (some-hot-some-cold) state for the file. Errors propagate from
@@ -13059,17 +13120,8 @@ stm_status stm_fs_migrate_to_cold(stm_fs *fs,
         stm_inode_handle *h = NULL;
         stm_status pp = stm_inode_pin(iidx, dataset_id, ino, &h);
         if (pp == STM_OK) {
-            /* R128 P2-2 pre-flush: buffered ranges must reach the
-             * extent layer before migrate-to-cold iterates extent_idx. */
-            const uint64_t since = fs_admit_epoch(fs);
-            stm_status fr = fs_flush_ino_locked(fs, dataset_id, ino);
-            stm_status s = (fr == STM_OK)
-                ? fs_migrate_admitted(fs, dataset_id, ino, true)
-                : fr;
-            /* CF-4 C: the cold-tier reserve may recover from deferred
-             * PENDING. */
-            if (s == STM_ENOSPC && fs_reclaim_on_enospc_locked(fs, since))
-                s = fs_migrate_admitted(fs, dataset_id, ino, true);
+            fs_tier_try t = { .ds = dataset_id, .ino = ino, .spanned = true };
+            stm_status s = fs_try_reclaiming(fs, fs_migrate_once, &t);
             stm_inode_unpin(iidx, h);
             stm_rwlock_unlock(&fs->global);
             return s;
@@ -13087,15 +13139,8 @@ stm_status stm_fs_migrate_to_cold(stm_fs *fs,
         stm_rwlock_unlock(&fs->global);
         return STM_ENOENT;
     }
-    stm_status fr = fs_flush_ino_locked(fs, dataset_id, ino);
-    if (fr != STM_OK) {
-        stm_rwlock_unlock(&fs->global);
-        return fr;
-    }
-    stm_status s = fs_migrate_admitted(fs, dataset_id, ino, false);
-    if (s == STM_ENOSPC &&                                     /* CF-4 C */
-        fs_reclaim_on_enospc_locked(fs, fs_admit_epoch(fs)))
-        s = fs_migrate_admitted(fs, dataset_id, ino, false);
+    fs_tier_try t = { .ds = dataset_id, .ino = ino };
+    stm_status s = fs_try_reclaiming(fs, fs_migrate_once, &t);
     stm_rwlock_unlock(&fs->global);
     return s;
 }
@@ -13454,6 +13499,18 @@ static stm_status fs_promote_spanned(stm_fs *fs, uint64_t ds, uint64_t ino)
     return rc;
 }
 
+static stm_status fs_promote_once(stm_fs *fs, void *arg)
+{
+    const fs_tier_try *t = arg;
+    stm_status s = fs_flush_ino_locked(fs, t->ds, t->ino);
+    if (s != STM_OK) return s;
+    if (t->spanned) return fs_promote_spanned(fs, t->ds, t->ino);
+    fs_promote_gate_ctx g = { .fs = fs, .ds = t->ds, .ino = t->ino,
+                              .mode = FS_PROMOTE_EX };
+    return stm_sync_promote_to_hot_yielding(fs->sync, t->ds, t->ino,
+                                            fs_promote_gate, &g);
+}
+
 /* P7-CAS-11: stm_fs_promote_to_hot — wraps stm_sync_promote_to_hot
  * with the FS-layer guards (wedged/RO via FS_GUARD_WRITE) + the
  * standard fs->lock posture. The sync-layer primitive does its own
@@ -13481,15 +13538,8 @@ stm_status stm_fs_promote_to_hot(stm_fs *fs,
         stm_inode_handle *h = NULL;
         stm_status pp = stm_inode_pin(iidx, dataset_id, ino, &h);
         if (pp == STM_OK) {
-            const uint64_t since = fs_admit_epoch(fs);
-            stm_status fr = fs_flush_ino_locked(fs, dataset_id, ino);
-            stm_status rc = (fr == STM_OK)
-                ? fs_promote_spanned(fs, dataset_id, ino)
-                : fr;
-            /* CF-4 C: the hot-tier reserve may recover from deferred
-             * PENDING. */
-            if (rc == STM_ENOSPC && fs_reclaim_on_enospc_locked(fs, since))
-                rc = fs_promote_spanned(fs, dataset_id, ino);
+            fs_tier_try t = { .ds = dataset_id, .ino = ino, .spanned = true };
+            stm_status rc = fs_try_reclaiming(fs, fs_promote_once, &t);
             stm_inode_unpin(iidx, h);
             stm_rwlock_unlock(&fs->global);
             return rc;
@@ -13503,19 +13553,8 @@ stm_status stm_fs_promote_to_hot(stm_fs *fs,
     stm_rwlock_unlock(&fs->global);
     stm_rwlock_wrlock(&fs->global);
     FS_GUARD_WRITE(fs);
-    stm_status fr = fs_flush_ino_locked(fs, dataset_id, ino);
-    if (fr != STM_OK) {
-        stm_rwlock_unlock(&fs->global);
-        return fr;
-    }
-    fs_promote_gate_ctx g = { .fs = fs, .ds = dataset_id, .ino = ino,
-                              .mode = FS_PROMOTE_EX };
-    stm_status rc = stm_sync_promote_to_hot_yielding(fs->sync, dataset_id,
-                                                     ino, fs_promote_gate, &g);
-    if (rc == STM_ENOSPC &&                                    /* CF-4 C */
-        fs_reclaim_on_enospc_locked(fs, fs_admit_epoch(fs)))
-        rc = stm_sync_promote_to_hot_yielding(fs->sync, dataset_id, ino,
-                                              fs_promote_gate, &g);
+    fs_tier_try t = { .ds = dataset_id, .ino = ino };
+    stm_status rc = fs_try_reclaiming(fs, fs_promote_once, &t);
     stm_rwlock_unlock(&fs->global);
     return rc;
 }

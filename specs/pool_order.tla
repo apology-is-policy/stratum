@@ -6,9 +6,11 @@
 (* beside each other. A client need not wait for the answer to a close      *)
 (* before what it sends next (Thylacine's kernel does not), and a last      *)
 (* close may give room back. So a request that is refused, and that was     *)
-(* popped as an older close ran, waits for those and is tried once more. A  *)
-(* close that writes an attribute (`attr`) can be tried once only, for its  *)
-(* fid goes with it: it waits before that.                                  *)
+(* popped as an older close ran, waits for those and is tried once more. Its *)
+(* refused try has no effect. Two kinds have one try, and wait before it: a *)
+(* close that writes an attribute (`attr`), for its fid goes with it, and a *)
+(* request that sets several things (`set`), for a second try would undo    *)
+(* what others did after the first of them (stm_9p_server_one_try).         *)
 (*                                                                          *)
 (* `at[i]`: queued; run (popped, not tried); refused; done (`waits` is a    *)
 (* mutant's). A close gives its room back in one step, its last. Room that  *)
@@ -20,15 +22,15 @@ CONSTANTS
     W,                  \* workers
     BuggyNoRetry,       \* one refused says so at once
     BuggyLooksLate,     \* it looks for older closes after its try
-    BuggyAttrRuns,      \* a close that writes does not wait before its try
+    BuggyAttrRuns,      \* what has one try does not wait before it
     BuggyAnyClose       \* a wait is for every close that runs, newer ones too
 
 Reqs == 1..N
 
 VARIABLES
-    kind,               \* "close", "attr" or "write"
+    kind,               \* "close", "attr", "set" or "write"
     at, behind,         \* behind[i]: an older close ran as i was popped
-    room,               \* free units; a write and an attr take one each
+    room,               \* free units; each but a close takes one
     said,               \* "", "ok" or "noroom"
     fair                \* no "noroom" but by a try after every older close
 vars == <<kind, at, behind, room, said, fair>>
@@ -41,7 +43,7 @@ Awaited(i) == IF BuggyAnyClose THEN \E j \in Reqs \ {i} : IsClose(j) /\ Runs(j)
               ELSE OlderRuns(i)
 
 Init ==
-    /\ kind \in [Reqs -> {"close", "attr", "write"}]
+    /\ kind \in [Reqs -> {"close", "attr", "set", "write"}]
     /\ at = [i \in Reqs |-> "queued"]
     /\ behind = [i \in Reqs |-> FALSE]
     /\ room \in 0..1
@@ -67,9 +69,9 @@ Close(i) ==
     /\ room' = room + 1
     /\ UNCHANGED <<kind, behind, fair>>
 
-\* The one try of a close that writes.
-Attr(i) ==
-    /\ kind[i] = "attr" /\ at[i] = "run"
+\* The one try of what has no other.
+Once(i) ==
+    /\ kind[i] \in {"attr", "set"} /\ at[i] = "run"
     /\ behind[i] /\ ~BuggyAttrRuns => ~Awaited(i)
     /\ Done(i, IF room > 0 THEN "ok" ELSE "noroom")
     /\ room' = IF room > 0 THEN room - 1 ELSE room
@@ -110,7 +112,7 @@ Steal ==
     /\ room > 0 /\ room' = room - 1
     /\ UNCHANGED <<kind, at, behind, said, fair>>
 
-Step(i) == Pop(i) \/ Close(i) \/ Attr(i) \/ Write(i) \/ LooksLate(i) \/ Again(i)
+Step(i) == Pop(i) \/ Close(i) \/ Once(i) \/ Write(i) \/ LooksLate(i) \/ Again(i)
 Next == Steal \/ \E i \in Reqs : Step(i)
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(\E i \in Reqs : Step(i))

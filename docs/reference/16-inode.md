@@ -333,10 +333,14 @@ come before it; one of the same connection waits for it in the daemon's pool
   every op would commit, or read all its records, otherwise.
 - A full one for any op on a file or a name that answered `STM_ENOSPC`
   (`FS_RETURN_SWEPT`, and `FS_SWEPT` under it for the ops above and for
-  `fs_write`, which starts again only while nothing was written). It seeds the list if
-  nothing has, scans again for lost ones as long as it has yet to try one of
-  them, and ends after 64 freed or 64 that stayed. The op starts again if `stm_inode_left_freed` moved since
-  before it was refused: this sweep freed one, or another did. So an op
+  `fs_write`, which starts again only while nothing was written). It seeds
+  the list if nothing has, and ends after 64 freed or 64 that stayed. For
+  lost ones it scans once before it goes through `back`, and again after
+  that, as long as it has yet to try one of them: twice at most, but for what
+  closes beside it add. (With a scan before each of `back`, the last one
+  tried pushes off the next, and 65 that stay cost 64 scans.) The op starts
+  again if `stm_inode_left_freed` moved since before it was refused: this
+  sweep freed one, or another did. So an op
   answers `STM_ENOSPC` once every orphan there was as it was refused has
   been tried with a commit since, or 64 that cannot go, and the next op's
   sweep goes on past those.

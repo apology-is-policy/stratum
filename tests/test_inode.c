@@ -3015,6 +3015,59 @@ STM_TEST(inode_two_sweeps_push_off_none_nobody_tried) {
     oi_down(idx);
 }
 
+static stm_status oi_count_scan(uint64_t ds, void *arg)
+{
+    (void)ds;
+    (*(unsigned *)arg)++;
+    return STM_OK;
+}
+
+/* However many stay, a refused op reads the dataset's records twice at most,
+ * and each that stays is tried by one of any few in a row. */
+STM_TEST(inode_a_full_sweep_scans_twice_at_most) {
+    static const unsigned stay[] = { 1, 63, 64, 65, 66, 80, 127, 128 };
+    for (unsigned k = 0; k < sizeof stay / sizeof stay[0]; k++) {
+        const unsigned n = stay[k];
+        stm_inode_index *idx = oi_left(n);
+        unsigned scans = 0;
+        unsigned last[129] = { 0 };
+        stm_inode_set_left_scan_hook_for_test(oi_count_scan, &scans);
+        for (unsigned op = 0; op < 24u; op++) {
+            stm_inode_left_sweep a = { .full = true };
+            bool tried[129] = { false };
+            scans = 0;
+            unsigned at = 0;
+            for (uint64_t i; at < 64u && (i = oi_take(idx, &a)) != 0u; at++) {
+                STM_ASSERT_TRUE(i <= n && !tried[i]);
+                tried[i] = true;
+                oi_settle(idx, &a, STM_INODE_LEFT_STAYS);
+            }
+            STM_ASSERT_EQ(at, n < 64u ? n : 64u);
+            STM_ASSERT_TRUE(scans <= 2u);
+            for (unsigned i = 1; i <= n; i++) {
+                if (tried[i]) last[i] = op + 1u;
+                STM_ASSERT_TRUE(op + 1u - last[i] <= 3u);
+            }
+        }
+        stm_inode_set_left_scan_hook_for_test(NULL, NULL);
+        oi_down(idx);
+    }
+}
+
+/* An orphan whose last name goes as a sweep runs, and which is left to a
+ * sweep: this one tries it. */
+STM_TEST(inode_a_running_sweep_tries_one_whose_name_goes_now) {
+    stm_inode_index *idx = inode_test_idx();
+    const uint64_t ino = bwi_alloc(idx);
+    stm_inode_left_sweep a = { .full = true };
+    STM_ASSERT_EQ(oi_take(idx, &a), (uint64_t)0);
+    STM_ASSERT_EQ(oi_unlink(idx, ino, true), STM_INODE_FATE_ORPHANED);
+    STM_ASSERT_EQ(oi_take(idx, &a), ino);
+    oi_settle(idx, &a, STM_INODE_LEFT_STAYS);
+    STM_ASSERT_EQ(oi_take(idx, &a), (uint64_t)0);
+    oi_down(idx);
+}
+
 /* Of what was pushed off, the one tried longest ago is what a sweep scans
  * again for, whether it went first or last. */
 STM_TEST(inode_a_sweep_scans_for_the_oldest_pushed_off) {

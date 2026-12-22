@@ -1144,6 +1144,59 @@ STM_TEST(fs_an_op_refused_beside_a_free_waits_for_it) {
 }
 
 typedef struct {
+    const fo  *x;
+    uint64_t   first;           /* it stays */
+    uint64_t   made;            /* by the create that fails beside its free */
+    stm_status s;
+    bool       ran;
+} fo_gives_up;
+
+static void *fo_gives_up_run(void *arg)
+{
+    fo_gives_up *g = arg;
+    uint64_t none = 0;
+    stm_fs_fail_next_reused_ino_drop_for_test(g->x->fs, STM_EIO);
+    stm_fs_fail_next_inode_free_for_test(g->x->fs, STM_EIO);
+    g->s = stm_fs_create_anon(g->x->fs, g->x->ds, 0600u, 0, 0, &none);
+    return NULL;
+}
+
+static stm_status fo_gives_up_hook(uint64_t ino, void *arg)
+{
+    fo_gives_up *g = arg;
+    pthread_t t;
+    if (ino != g->first) { g->made = ino; return STM_OK; }
+    if (g->ran) return STM_EIO;
+    g->ran = true;
+    if (pthread_create(&t, NULL, fo_gives_up_run, g) == 0)
+        (void)pthread_join(t, NULL);
+    return STM_EIO;
+}
+
+/* An anonymous create gives up what it made and could not free, as another
+ * op's sweep runs: nobody has tried that one since, so the sweep does, and
+ * its op has room. */
+STM_TEST(fs_a_running_sweep_tries_what_a_create_gives_up) {
+    fo x = fo_up("fo_gives_up", 0);
+    STM_ASSERT_OK(fo_create(&x, x.root, "f", NULL));
+    fo_gives_up g = { .x = &x };
+    g.first = fo_orphan(&x, "o", 0, /*listed=*/false);
+    STM_ASSERT_OK(fo_create(&x, x.root, "was", NULL));
+    STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("was")));
+    stm_fs_fail_next_inode_free_for_test(x.fs, STM_EIO);
+    fo_close(&x, g.first);
+    stm_fs_set_orphan_free_hook_for_test(x.fs, fo_gives_up_hook, &g);
+    STM_ASSERT_OK(fo_refused_op(&x));
+    stm_fs_set_orphan_free_hook_for_test(x.fs, NULL, NULL);
+    STM_ASSERT_TRUE(g.ran);
+    STM_ASSERT_ERR(g.s, STM_EIO);
+    STM_ASSERT_NE(g.made, (uint64_t)0);
+    fo_assert_gone(&x, g.made);
+    STM_ASSERT_TRUE(fo_is_orphan(&x, g.first));
+    fo_down(&x);
+}
+
+typedef struct {
     const fo   *x;
     uint64_t    first, second;
     bool        closes;         /* `second`, as the sweep has `first` */
@@ -1753,6 +1806,122 @@ STM_TEST(fs_a_write_on_a_full_metadata_area_finds_what_a_crash_left) {
 static void fo_count_hook(bool in, void *arg)
 {
     if (in) atomic_fetch_add((atomic_uint *)arg, 1u);
+}
+
+/* Those commits that ran. */
+static void fo_pressed_hook(void *arg)
+{
+    atomic_fetch_add((atomic_uint *)arg, 1u);
+}
+
+/* An op that has no room after its commit is not tried again for that: the
+ * commit was its own, whichever op it is. */
+STM_TEST(fs_an_op_refused_on_a_full_metadata_area_commits_once) {
+    fo x = fo_up("fo_full_once", UINT64_C(4) * 1024u * 1024u);
+    uint64_t f = 0;
+    STM_ASSERT_OK(fo_create(&x, x.root, "s", &f));
+    fo_write(&x, f, 0, 8192, 1);
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    (void)fo_fill_meta(&x);
+    static const fo_kind kinds[] = { FO_SETXATTR, FO_CREATE, FO_WRITE };
+    unsigned at = 0;
+    for (unsigned k = 0; k < 3u; k++)
+        while (fo_nth(&x, kinds[k], f, at) == STM_OK)
+            STM_ASSERT_TRUE(++at < 4000u);
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    atomic_uint commits = 0;
+    stm_fs_set_pressed_hook_for_test(x.fs, fo_pressed_hook, &commits);
+    for (unsigned k = 0; k < 6u; k++) {
+        atomic_store(&commits, 0u);
+        STM_ASSERT_ERR(fo_nth(&x, kinds[k % 3u], f, 5000u + k), STM_ENOSPC);
+        STM_ASSERT_EQ(atomic_load(&commits), 1u);
+    }
+    stm_fs_set_pressed_hook_for_test(x.fs, NULL, NULL);
+    fo_down(&x);
+}
+
+/* A file of `n` extents, in key order on few leaves. */
+static void fo_many_extents(const fo *x, const char *nm, unsigned n)
+{
+    uint64_t f = 0;
+    STM_ASSERT_OK(fo_create(x, x->root, nm, &f));
+    for (unsigned i = 0; i < n; i++) {
+        fo_write(x, f, i * UINT64_C(8192), 4096u, 1);
+        if (i % 64u == 63u) STM_ASSERT_OK(stm_fs_commit(x->fs));
+    }
+    STM_ASSERT_OK(stm_fs_commit(x->fs));
+    STM_ASSERT_EQ(fo_extents(x, f), (size_t)n);
+}
+
+typedef struct {
+    const fo   *x;
+    uint64_t    small;          /* the other op's file */
+    pthread_t   op;
+    bool        beside, done;
+    stm_status  other;
+    unsigned    presses;        /* the op's own */
+} fo_reach;
+
+static void *fo_reach_other(void *arg)
+{
+    fo_reach *r = arg;
+    r->other = stm_fs_chmod(r->x->fs, r->x->ds, r->small, 0600u);
+    return NULL;
+}
+
+/* As the op is about to commit, another one, refused too, has. */
+static void fo_reach_hook(bool locked, void *arg)
+{
+    fo_reach *r = arg;
+    pthread_t t;
+    if (locked || r->done || !pthread_equal(pthread_self(), r->op)) return;
+    r->done = true;
+    if (!r->beside) return;
+    if (pthread_create(&t, NULL, fo_reach_other, r) == 0)
+        (void)pthread_join(t, NULL);
+}
+
+static void fo_reach_pressed(void *arg)
+{
+    fo_reach *r = arg;
+    r->presses += pthread_equal(pthread_self(), r->op) != 0;
+}
+
+/* The unlink of a file whose extents lie on few leaves of many fits, and does
+ * not if each extent counts as a leaf of its own. What the op measured of
+ * them held for the epoch it was refused in: it measures again in the next
+ * one, whoever's commit began that. */
+STM_TEST(fs_a_refused_unlink_measures_its_extents_again) {
+    enum { EXTENTS = 200, ATTRS = 300 };
+    static const uint8_t val[2000];
+    for (unsigned leg = 0; leg < 2u; leg++) {
+        fo x = fo_up_sized("fo_reach", UINT64_C(4) * 1024u * 1024u,
+                           UINT64_C(64) * 1024u * 1024u);
+        fo_reach r = { .x = &x, .op = pthread_self(), .beside = leg == 1u };
+        STM_ASSERT_OK(fo_create(&x, x.root, "small", &r.small));
+        fo_many_extents(&x, "big", EXTENTS);
+        /* The rest of the tree: far more leaves than the file's own. */
+        for (unsigned i = 0; i < ATTRS; i++) {
+            char nm[16];
+            bool replaced = false;
+            snprintf(nm, sizeof nm, "user.%u", i);
+            STM_ASSERT_OK(stm_fs_setxattr(x.fs, x.ds, r.small, FO_NAME(nm),
+                                          val, sizeof val, 0, &replaced));
+            if (i % 64u == 63u) STM_ASSERT_OK(stm_fs_commit(x.fs));
+        }
+        STM_ASSERT_OK(stm_fs_commit(x.fs));
+        stm_fs_set_pressure_hook_for_test(x.fs, fo_reach_hook, &r);
+        stm_fs_set_pressed_hook_for_test(x.fs, fo_reach_pressed, &r);
+        stm_fs_refuse_admissions_for_test(x.fs, 1u + leg);
+        STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("big")));
+        stm_fs_refuse_admissions_for_test(x.fs, 0u);
+        stm_fs_set_pressure_hook_for_test(x.fs, NULL, NULL);
+        stm_fs_set_pressed_hook_for_test(x.fs, NULL, NULL);
+        STM_ASSERT_TRUE(r.done);
+        STM_ASSERT_OK(r.other);
+        STM_ASSERT_EQ(r.presses, leg == 0u ? 1u : 0u);
+        fo_down(&x);
+    }
 }
 
 /* Unlinked files closed one after another on a full area: each goes at its

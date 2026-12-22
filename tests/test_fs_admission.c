@@ -1681,6 +1681,89 @@ static void ar_migrate_leg(const char *name, uint64_t gap, uint32_t refuse)
     unlink(g_key_path);
 }
 
+/* A migrate no commit has room for: it takes the lock for its one step, and
+ * says so after that, not after the whole of it again. */
+typedef struct {
+    stm_fs    *fs;
+    uint64_t   other;           /* a file another writer writes */
+    pthread_t  op;
+    unsigned   locks, presses, fail_at;
+    stm_status wrote;
+} ar_never;
+
+static void *ar_never_write(void *arg)
+{
+    ar_never *a = arg;
+    static const uint8_t b[65536];
+    a->wrote = stm_fs_write(a->fs, 1, a->other, 0, b, sizeof b);
+    return NULL;
+}
+
+/* The commit before the migrate's lock number `fail_at` has another writer's
+ * bytes to drain, and the device refuses them. */
+static void ar_never_lock(bool locked, void *arg)
+{
+    ar_never *a = arg;
+    pthread_t t;
+    if (locked || !pthread_equal(pthread_self(), a->op)) return;
+    if (++a->locks != a->fail_at) return;
+    if (pthread_create(&t, NULL, ar_never_write, a) != 0) return;
+    (void)pthread_join(t, NULL);
+    stm_fs_fail_drains_for_test(a->fs, STM_EIO);
+}
+
+static void ar_never_pressed(void *arg)
+{
+    ((ar_never *)arg)->presses++;
+}
+
+static void ar_never_refused(void *arg)
+{
+    stm_fs_fail_drains_for_test(((ar_never *)arg)->fs, STM_OK);
+}
+
+static void ar_never_leg(const char *name, unsigned fail_at)
+{
+    static uint8_t b[65536];
+    uint64_t dir = 0, f = 0;
+    stm_fs *fs = reuse_fs(name, &dir);
+    if (!fs) return;
+    ar_never a = { .fs = fs, .op = pthread_self(), .fail_at = fail_at };
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"f", 1,
+                                     0644u, 0, 0, &f));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"g", 1,
+                                     0644u, 0, 0, &a.other));
+    for (size_t i = 0; i < sizeof b; i++) b[i] = (uint8_t)(i * 7u + (i >> 8));
+    STM_ASSERT_OK(stm_fs_write(fs, 1, f, 0, b, sizeof b));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_fs_set_pressure_hook_for_test(fs, ar_never_lock, &a);
+    stm_fs_set_pressed_hook_for_test(fs, ar_never_pressed, &a);
+    stm_fs_set_refused_hook_for_test(fs, ar_never_refused, &a);
+    stm_fs_refuse_migrate_asks_for_test(fs, 1000u);
+    STM_ASSERT_ERR(stm_fs_migrate_to_cold(fs, 1, f), STM_ENOSPC);
+    stm_fs_refuse_migrate_asks_for_test(fs, 0u);
+    stm_fs_set_pressure_hook_for_test(fs, NULL, NULL);
+    stm_fs_set_pressed_hook_for_test(fs, NULL, NULL);
+    stm_fs_set_refused_hook_for_test(fs, NULL, NULL);
+    STM_ASSERT_EQ(stm_fs_txn_depth_for_test(), 0u);
+    STM_ASSERT_OK(a.wrote);
+    STM_ASSERT_EQ(a.locks, 2u);
+    STM_ASSERT_EQ(a.presses, fail_at ? 1u : 2u);
+    STM_ASSERT_OK(ar_create(fs, dir, "after"));
+    STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, 1, f));
+    reuse_fs_done(fs);
+}
+
+STM_TEST(fs_a_migrate_with_no_room_asks_twice) {
+    ar_never_leg("migrate_never", 0u);
+}
+
+/* The commit before that step fails: the lock taken for it is let go. */
+STM_TEST(fs_a_migrate_whose_commit_fails_lets_the_others_in) {
+    ar_never_leg("migrate_commit_fails", 2u);
+}
+
 STM_TEST(fs_a_migrate_steps_though_another_fills_its_epoch) {
     /* The whole file, the whole again, and its first record alone. */
     ar_migrate_leg("refused_migrate_whole", 0u, 3u);
