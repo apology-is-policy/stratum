@@ -137,8 +137,9 @@ struct stm_inode_value (256 bytes, packed):
  bits  8..12  SEAL_SEAL / SHRINK / GROW / WRITE / FUTURE_WRITE
               (P8-POSIX-7a-seals)
  bits 13..29  reserved zero
- bit  30      ORPHAN — P8-POSIX-7a-anon O_TMPFILE marker; nlink=0,
-              never-linked; cleared by stm_inode_materialize
+ bit  30      ORPHAN — ALLOCATED with nlink=0: an O_TMPFILE inode not yet
+              linked (cleared by stm_inode_materialize), or one whose
+              last name went while it was open (T0.28)
  bit  31      FREED — internal allocator state encoding ALLOCATED⇔FREED;
               caller MUST NOT set via stm_inode_set
 ```
@@ -187,6 +188,9 @@ and `STM_INO_FLAG_ORPHAN` set. Models `inode.tla::AllocAnon`.
 orphan state (`STM_EINVAL`). Models `inode.tla::Materialize`. The
 `si_gen` is PRESERVED across materialization per `TupleUniqueAllTime`.
 
+An anonymous inode is held by its creator (below) until
+`stm_inode_materialize` or the free.
+
 `stm_inode_free` sets `STM_INO_FLAG_FREED` in `si_flags` and zeros
 `si_nlink`. `si_gen` is PRESERVED so the next AllocReused at this
 ino bumps it by 1. Models `inode.tla::Free`.
@@ -233,6 +237,123 @@ inodes the reserve is 0; `stm_inode_set_freed_reserve_for_test` changes the
 cap, `stm_inode_set_next_ino_for_test` raises `next_ino` to reach the
 bound, and `stm_inode_install_freed_for_test` writes a FREED record at
 any number (`<stratum/inode_testing.h>`).
+
+### Open inodes (T0.28, vote 69)
+
+```c
+stm_status stm_inode_open_ref        (idx, ebr, ds, ino, gen, *out_value);
+stm_status stm_inode_open_ref_locked (idx, ds, ino, gen, *out_value);
+bool       stm_inode_open_unref      (idx, ebr, ds, ino);
+bool       stm_inode_is_held         (idx, ds, ino, gen);
+stm_status stm_inode_unlink_open     (idx, ds, ino, keep, *out_fate);
+stm_status stm_inode_free_orphan     (idx, ds, ino, *creator_gen);
+bool       stm_inode_anon_gen        (idx, ds, ino, *out_gen);
+bool       stm_inode_anon_release    (idx, ds, ino, gen);
+bool       stm_inode_left_any        (idx);
+uint64_t   stm_inode_left_freed      (idx);
+stm_status stm_inode_left_next       (idx, ds, *sweep, *out_ino);
+void       stm_inode_left_settle     (idx, *sweep, fate, epoch);
+void       stm_inode_left_add        (idx, ds, ino, epoch);
+```
+
+An inode is **held** while anybody has it open, and an anonymous one also
+by its creator. The holds are counted on the inode's lock slot
+(`struct stm_inode_handle`: `opens`, `anon_hold`), which stays while there
+is one. The rule: an ORPHAN record nobody holds is garbage.
+
+The count and the record change under one lock, `idx->lock`:
+
+- `stm_inode_open_ref` reads the record and counts, so an open finds the
+  inode there and it stays, or finds it gone. It takes no per-inode lock
+  and waits for no writer.
+- `stm_inode_unlink_open` picks the last name's outcome as it writes the
+  record: FREED if nobody holds the inode, ORPHANED if somebody does.
+  `keep` says the caller did not claim a free's drops: then it leaves an
+  orphan either way, listed for the sweep if nobody holds it any more.
+- `stm_inode_open_unref` answers true when it ended the last hold on an
+  orphan. The caller then frees it, and `stm_inode_free_orphan` asks again,
+  since the orphan can be opened in between.
+
+The slot is keyed by (dataset, ino), not by generation. A rollback or the
+dataset's destruction takes an open inode's record away; if the ino is
+reused, the stale opens hold the new inode too until they close, and every
+close finds the open it ends. The creator's hold does carry the generation
+it made (`anon_gen`) and counts for that one alone: a rollback can put a
+named file back at the ino, and no close would ever end the hold on it.
+`stm_fs_unlink_anon` ends the hold also where it finds the inode gone or
+named, and a `stm_fs_create_anon` that fails leaves none: an orphan its own
+free could not take goes on the list below. It ends its own hold only: once
+freed, the number may be another creator's already.
+
+**What a crash leaves** (`specs/left_list.tla`, `specs/left_two.tla`). Each
+dataset has a list of
+left orphans in two parts of 64:
+
+- `left` holds what a scan of the records met, in key order. The seed scan
+  (the first allocation or free in a dataset after a mount or a rollback)
+  fills it; `left_more` says that records past `left_lo` may hold others,
+  and the scan goes on from there once `left` is empty.
+- `back` holds those added one by one: a free that failed, at a last close
+  or in a sweep. With no room there the oldest goes, and `left_lost` notes
+  that only a scan from the start will meet it again (`lost_tick`: the
+  earliest `tick` among those that went).
+
+An entry is a hint: the free looks at the record and its holds, and drops
+one that somebody holds, for its last close frees it. `stm_inode_left_next`
+offers `left` before `back`, so an orphan that cannot be freed stands
+before no other.
+
+Many sweeps run beside each other, so the list keeps, for each in `back`,
+when a free of it with a commit last failed (`tick`: the sweeps begun by the
+time that free was; 0, none was tried). A close reads it before its free, not
+as it lists the orphan (`stm_inode_left_tick`). A sweep (`stm_inode_left_sweep`) is offered those with
+an earlier tick than its own. What it is offered is in its **hand**, on no
+list, until `stm_inode_left_settle` says what became of it:
+
+| Fate | |
+|---|---|
+| `GONE` | It is freed, by this sweep or before it came. Counted in `stm_inode_left_freed`. |
+| `PASSED` | Somebody holds it, and frees it at his close. |
+| `STAYS` | Its free failed: into `back`, with the tick the sweep took it at. |
+| `LATER` | It was not tried with a commit: into `back`, with the tick it had, and not for this sweep again. |
+
+A full sweep with nothing else left is offered what others have in hand: its
+own free waits for theirs at the inode's pin, so its op does not answer
+while a sweep's free that may make the room still runs. A last close that
+runs is in no hand. It has not answered, so an op of another connection may
+come before it; one of the same connection waits for it in the daemon's pool
+(reference/29, CF2-I9).
+
+`stm_fs`'s `fs_sweep_after` runs the sweeps:
+
+- A small one after each create, mkdir, symlink, unlink, rmdir and rename
+  in the dataset: it looks at two. It lets the free commit for room only
+  the first time an orphan is tried, and tries one that found no room again
+  only after a commit (`epoch`): beside one the pool has no room to free,
+  every op would commit, or read all its records, otherwise.
+- A full one for any op on a file or a name that answered `STM_ENOSPC`
+  (`FS_RETURN_SWEPT`, and `FS_SWEPT` under it for the ops above and for
+  `fs_write`, which starts again only while nothing was written). It seeds
+  the list if nothing has, and ends after 64 freed or 64 that stayed. For
+  lost ones it scans once before it goes through `back`, and again after
+  that, as long as it has yet to try one of them: twice at most, but for what
+  closes beside it add. (With a scan before each of `back`, the last one
+  tried pushes off the next, and 65 that stay cost 64 scans.) The op starts
+  again if `stm_inode_left_freed` moved since before it was refused: this
+  sweep freed one, or another did. So an op
+  answers `STM_ENOSPC` once every orphan there was as it was refused has
+  been tried with a commit since, or 64 that cannot go, and the next op's
+  sweep goes on past those.
+
+A scan that fails is given up, or every op would pay for the next one: the
+rest of its orphans wait for the next scan from the start, or the next mount.
+
+**Known limit.** A free claims, in one step, the rewrite of every leaf that
+holds the inode's records. An inode whose attributes or extents take about
+a third of the metadata area cannot be freed: its unlink answers
+`STM_ENOSPC`, as before T0.28, and once it is an orphan it stays, tried by
+every full sweep and by the small ones once an epoch without a commit, and
+its space with it (OPEN-BUGS (fe): to free an orphan in steps).
 
 ### Reserved ino values
 
@@ -629,10 +750,13 @@ tuples, each NEVER re-issued.
 - **`AllocReusedBumpsGen`** — every AllocReused increments gen by 1.
 - **`FreePreservesGen`** — Free does not touch gen.
 - **`AnonHasNoDirent`** — orphan inodes (ORPHAN bit set) have
-  `nlink = 0` and are not referenced by any dirent.
+  `nlink = 0` and are not referenced by any dirent. A name record left on
+  one, by a bug or a torn state, is dead (reference/17).
 
 Spec actions: `AllocFresh`, `AllocReused`, `AllocAnon`, `Link`,
-`Unlink`, `Free`, `Materialize`.
+`Unlink`, `UnlinkOpen`, `Free`, `FreeAnon`, `Materialize`. Who holds an
+inode, and when its orphan goes, is `specs/fid.tla`'s open model
+(reference/20).
 
 ### Buggy variants
 
@@ -648,14 +772,15 @@ Spec actions: `AllocFresh`, `AllocReused`, `AllocAnon`, `Link`,
 | `AllocFresh` / `AllocReused` | `stm_inode_alloc` | `src/inode/inode.c` |
 | `AllocAnon` | `stm_inode_alloc_anon` | same |
 | `Link` | `stm_inode_link` | same |
-| `Unlink` | `stm_inode_unlink` | same |
+| `Unlink` / `UnlinkOpen` | `stm_inode_unlink_open` (`stm_inode_unlink` without `keep`) | same |
+| `FreeAnon` | `stm_inode_free_orphan` | same |
 | `Free` | `stm_inode_free` | same |
 | `Materialize` | `stm_inode_materialize` | same |
 | `TupleUniqueAllTime` | gen-bump on AllocReused + gen-preserve on Free | same |
 
 ## Tests
 
-- `tests/test_inode.c` — direct unit coverage (82 cases; vote 186:
+- `tests/test_inode.c` — direct unit coverage (93 cases; vote 186:
   retire below the highest, never the highest, refused unless FREED,
   retired inos stay retired across a remount, the key-order scan; vote
   189/190: retiring continues near the bound, no ino past the qid.path
@@ -672,6 +797,12 @@ Spec actions: `AllocFresh`, `AllocReused`, `AllocAnon`, `Link`,
   touching test runs against the `inode_test_idx` fixture (a real
   bdev + bootstrap behind a fully-bound index); arg-validation tests
   that refuse before reaching the engine keep a bare index.
+- `tests/test_fs_open.c` — T0.28 through the fs: a name goes by unlink,
+  rename over, rmdir; an open or a close between an unlink's judgment and
+  its record write; anonymous files; what a crash or a failed free left,
+  swept by each op, and found by a full data area and a full metadata
+  area; a clone, a rollback and a destroyed dataset under an open file;
+  opens racing unlinks.
 - `tests/test_fs.c` — composes with fs.c wrappers (`stm_fs_create_file`,
   `_mkdir`, `_unlink`, `_rmdir`, `_link`, `_stat`, `_chmod`, `_chown`,
   `_utimens`, `_add_seals`, etc.).
@@ -683,6 +814,7 @@ Spec actions: `AllocFresh`, `AllocReused`, `AllocAnon`, `Link`,
 | AllocFresh / AllocReused (gen bump) | LIVE | Per `inode.tla::TupleUniqueAllTime` |
 | AllocAnon / Materialize (O_TMPFILE) | LIVE | P8-POSIX-7a-anon |
 | Link / Unlink + cascade-free | LIVE | P8-POSIX-3; `out_freed` flag for caller |
+| An open inode outlives its last name | LIVE | T0.28, vote 69; opens counted on the lock slot; orphans a crash left swept by later ops |
 | File seals (F_SEAL_*) | LIVE | P8-POSIX-7a-seals; bits 8..12 |
 | Inline data (≤100 bytes) | LIVE | P8-POSIX-5 |
 | Symlink target (≤100 bytes) | LIVE | P8-POSIX-8 |

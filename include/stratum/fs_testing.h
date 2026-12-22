@@ -135,11 +135,19 @@ void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve_nodes,
 
 /*
  * Make the next inode free that unlink, rmdir, rename over an existing
- * name or unlink_anon attempts answer `fail` instead, leaving the inode
- * as it was. One-shot; STM_OK disarms. This, the three above and the
+ * name, unlink_anon or a create_anon that gives up attempts answer `fail`
+ * instead, leaving the inode as it was. One-shot; STM_OK disarms. This, the three above and the
  * fourteen below that take an `fs` belong to it and go with it at unmount.
  */
 void stm_fs_fail_next_inode_free_for_test(stm_fs *fs, stm_status fail);
+
+/* Asked as an orphan (its last close's, the sweep's, unlink_anon's) is
+ * freed; what it answers other than STM_OK stands in place of the free.
+ * Under the inode's pin. NULL clears it. */
+typedef stm_status (*stm_fs_orphan_free_hook)(uint64_t ino, void *arg);
+void stm_fs_set_orphan_free_hook_for_test(stm_fs *fs,
+                                          stm_fs_orphan_free_hook fn,
+                                          void *arg);
 
 /*
  * Make the next dirent that unlink, rmdir or rename over an existing
@@ -392,6 +400,16 @@ void stm_fs_set_reclaim_hook_for_test(stm_fs *fs, stm_fs_reclaim_hook fn,
  * asking again. */
 void stm_fs_set_pressure_hook_for_test(stm_fs *fs, stm_fs_reclaim_hook fn,
                                        void *arg);
+/* Call `fn` once that commit has made its room and before the op asks
+ * again, fs->txn held exclusive; and, the refused hook, as a data op out of
+ * room is about to look for blocks a commit would free, no transaction span
+ * held. fs->global and the op's pins are held; `fn` may not call the fs
+ * from the op's thread. NULL restores either. */
+typedef void (*stm_fs_pressed_hook)(void *arg);
+void stm_fs_set_pressed_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
+                                      void *arg);
+void stm_fs_set_refused_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
+                                      void *arg);
 
 /* Admit, in the current epoch, what a test then writes behind the fs:
  * `puts` small records and `dels` deletes on dataset `ds`'s engine (ds 0:
@@ -414,6 +432,31 @@ unsigned stm_fs_reclaim_drains_for_test(stm_fs *fs);
 typedef void (*stm_fs_fresh_pin_hook)(uint64_t ino, bool busy, void *arg);
 void stm_fs_set_fresh_pin_hook_for_test(stm_fs *fs, stm_fs_fresh_pin_hook fn,
                                         void *arg);
+
+/*
+ * Call `fn` as an unlink, rmdir or rename over a name has judged whether
+ * taking the name from `ino` frees it (the last one, and nobody has it
+ * open), before it claims for that and writes the record: `fn` may open
+ * or close the inode (stm_fs_open_ref, stm_fs_open_unref), nothing else.
+ * NULL restores it.
+ */
+typedef void (*stm_fs_unlink_judged_hook)(uint64_t dataset_id, uint64_t ino,
+                                          bool frees, void *arg);
+void stm_fs_set_unlink_judged_hook_for_test(stm_fs *fs,
+                                            stm_fs_unlink_judged_hook fn,
+                                            void *arg);
+
+/*
+ * Call `fn` as a stm_fs_create_anon that fails has freed what it made, `ino`
+ * of generation `gen`, or could not, before it gives up its hold: another
+ * create may take the number there. The caller holds fs->global shared and
+ * maybe a span and the ino's pin, so `fn` waits for no op that needs these.
+ * NULL restores it.
+ */
+typedef void (*stm_fs_anon_abandon_hook)(uint64_t ino, uint64_t gen, void *arg);
+void stm_fs_set_anon_abandon_hook_for_test(stm_fs *fs,
+                                           stm_fs_anon_abandon_hook fn,
+                                           void *arg);
 
 /*
  * Make the next inode update that completes a data op (the step-gap
@@ -454,6 +497,14 @@ void stm_fs_fail_drains_after_for_test(stm_fs *fs, stm_status fail,
 /* Refuse the next `n` admissions that may wait for a commit, as a full
  * epoch would: each runs the commit and asks again. Not thread-safe. */
 void stm_fs_refuse_admissions_for_test(stm_fs *fs, uint32_t n);
+
+/* Refuse the next `n` of them outright, without the commit, as a pool with
+ * no room for the op even after one. */
+void stm_fs_refuse_ops_for_test(stm_fs *fs, uint32_t n);
+
+/* Refuse the next `n` admissions an op asks for inside its span, where no
+ * commit can run, as a full epoch would. */
+void stm_fs_refuse_span_admissions_for_test(stm_fs *fs, uint32_t n);
 
 /* Refuse the next `n` asks of a cold migrate's admission gate, as a full
  * epoch would. Not thread-safe. */

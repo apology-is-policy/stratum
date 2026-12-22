@@ -101,6 +101,7 @@ stm_add_test(test_fs_admission_wall test_fs_admission_wall.c test_fs_common.c)
 stm_add_test(test_fs_damage test_fs_damage.c test_fs_common.c)
 stm_add_test(test_fs_destroy test_fs_destroy.c test_fs_common.c)
 stm_add_test(test_fs_bw test_fs_bw.c test_fs_common.c)
+stm_add_test(test_fs_open test_fs_open.c test_fs_common.c)
 stm_add_test(test_fs_snapshot_capacity test_fs_snapshot_capacity.c test_fs_common.c)
 stm_add_test(test_fs_snapshot_lists test_fs_snapshot_lists.c test_fs_common.c)
 stm_add_test(test_sdarray    test_sdarray.c)
@@ -312,6 +313,7 @@ set_tests_properties(test_fs_admission_wall PROPERTIES TIMEOUT 300)
 # CPU on a Mac): 126-201 s under ctest -j4 on a Mac before the
 # emptied-datasets test, 510 s alone on a Pi's SD card with it.
 set_tests_properties(test_fs_bw PROPERTIES TIMEOUT 600)
+set_tests_properties(test_fs_open PROPERTIES TIMEOUT 180)
 set_tests_properties(test_fs_identity   PROPERTIES TIMEOUT 180)
 # One of its tests waits out real commit windows. Under a thread sanitizer in CI
 # the suite has taken 133 s to 172 s and been cut off at 180 s, and a test that is

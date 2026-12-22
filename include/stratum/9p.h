@@ -448,6 +448,16 @@ stm_status stm_9p_server_handle(stm_9p_server *s,
 /* Currently-negotiated msize. STM_9P_MSIZE_MIN until Tversion lands. */
 uint32_t stm_9p_server_msize(const stm_9p_server *s);
 
+/* Whether `req` cannot be handled again when the pool had no room for it: a
+ * Tclunk whose fid takes an attribute's value (Txattrcreate) writes the
+ * attribute, and gives its fid up whatever comes of that; a Tsetattr that
+ * sets several things may have set the first of them, and to set that again
+ * would undo what another client did in between and was answered. `req` as
+ * for stm_9p_server_handle. */
+STM_MUST_USE
+bool stm_9p_server_one_try(stm_9p_server *s,
+                           const uint8_t *req, uint32_t req_len);
+
 void stm_9p_server_destroy(stm_9p_server *s);
 
 #ifdef __cplusplus

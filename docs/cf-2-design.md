@@ -353,13 +353,16 @@ the device, i.e. ms-scale under a cold cache):
 | h_link | 2 fids (one (a), no ordering issue) | none |
 | h_renameat | 2 dir fids | none |
 
-Full-lock (unchanged bodies): h_version (barriered), h_attach, h_clunk
-(+ the §4.1 wait), h_flush (serial-mode only; pool intercepts), h_lock,
+Full-lock (unchanged bodies): h_version (barriered), h_attach, h_flush (serial-mode only; pool intercepts), h_lock,
 h_getlock (lock-registry point ops), h_xattrwalk, h_xattrcreate (fid
 repurposing, cold), the AUX_XATTR arms of h_read/h_write (memory-only,
 fast), h_bind, h_unbind, h_statfs, h_sync (explicit pool commit — rare,
 and PARALLEL-3 `fs->global` EX serializes it core-side regardless),
-h_reflink, h_fallocate, h_fadvise, Tpin/Tunpin/Tauth/default.
+h_fadvise, Tpin/Tunpin/Tauth/default. (T0.28, 2026-12-21: h_reflink and
+h_fallocate are 3-phase too, both fids pinned and one; h_clunk, with the
+§4.1 wait, releases its fid under the lock and writes a Txattrcreate's
+attribute and ends an open without it. Each may free orphans first, which
+can take long.)
 
 `s->msize` is stable during any (b) (mutated only by the barriered
 h_version); snapshot it in (a) where used.
@@ -544,6 +547,22 @@ and its scrub caller holds no fs->global; see 29-concurrency.)
 - **CF2-I8 (teardown):** pool join precedes server destroy; no worker
   touches srv/fd after; no frame leaks on any path (clean EOF, error,
   flush-cancel, dead-latch).
+- **CF2-I9 (a close's room; T0.28, 2026-12-22):** no request answers
+  ENOSPC but by a try that began after every Tclunk sent before it on
+  its connection had ended (`specs/pool_order.tla`; `pool_handle`). A
+  client need not wait for an Rclunk: Thylacine's kernel sends the
+  Tclunk and lets the program's close() return. The last close of an
+  unlinked file gives its room back, and the write the program sends
+  next must find it, as it did when the unlink itself, which the client
+  does wait for, freed the file. A request popped while an older Tclunk
+  runs and refused for room waits for those Tclunks, holding no lock and
+  no fid pin, and is handled once more. A Tclunk that writes an attribute
+  gives its fid up whatever comes of that, and a Tsetattr of several
+  things may have set the first of them: each has one try and waits
+  before it. A worker waits only for requests older than its own, and
+  each of those has a worker already, so no wait goes round in a circle
+  or uses the pool up. Every other request runs beside the closes as
+  before. Between connections there is no order.
 
 The prosecution categories: lost/double/reordered-into-invalidity
 replies; pin leaks (a handler error path that returns without (c));
@@ -573,6 +592,9 @@ multi-threaded-writer-process reality).
   weak/ifdef-gated — a per-tag microsleep loop inside handle() under
   STM_9P_POOL_TEST guard) so "flush an EXECUTING op" is deterministic,
   not timing-dependent. Compiled out of production.
+- CF2-I9: `p9_pool_a_write_with_no_room_waits_for_older_closes` and its
+  nine neighbours, parked by tag at pre_handle; the last of them on a pool
+  that is full.
 - `tests/test_9p_socket.c` gains a pool-mode E2E variant (the existing
   socket harness with fs_workers=4).
 - server.c surgery tests ride test_9p_pool.c — **as built** (the
