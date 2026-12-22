@@ -565,14 +565,15 @@ Roster changes (specs/roster.tla; vote 164; OPEN-BUGS (aq))
     (roster_today_buggy.cfg, roster_rm_today_buggy.cfg, OPEN-BUGS (aq)).
     Final: it carries the new roster. An add's goes to the added device
     before any other, and no further if that fails (FinalNewFirst: old
-    devices first, the old roster's pick takes the final while the new
-    roster's, its added device missing it, lands below,
-    roster_oldfirst_buggy.cfg). A remove's goes to the staying devices,
+    devices first, the old roster's pick took the final while the new
+    roster's, its added device missing it, landed below, in the pick
+    before (ez), roster_oldfirst_buggy.cfg). A remove's goes to the staying devices,
     then to the device leaving only once a quorum of the new roster
     holds it (LeaverLast: the leaver holding the final beside the
     reservation, a crash wedged the pool for the pick before (ez),
-    roster_leaverfirst_buggy.cfg; the pick as it is finds the pool in
-    every state searched, 4,049,221 of them, not all there are).
+    roster_leaverfirst_buggy.cfg). The pick as it is finds the pool with
+    either order wrong in every state searched (3,939,393 and 5,460,274,
+    not all there are); the orders stay for the builds before it.
     The device leaving is written through the bdev the remove found in
     its slot (the pool's remove clears the slot's bdev): the caller
     keeps that bdev open until a commit acknowledges the remove or the

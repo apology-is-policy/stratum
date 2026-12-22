@@ -753,8 +753,9 @@ Each toggle FALSE is a design the model refutes: `AddOldRes` and
 `RemoveLikeAdd` (`roster_today_buggy`, `roster_rm_today_buggy`: the
 code before vote 164, OPEN-BUGS (aq)), `FinalNewFirst`
 (`roster_oldfirst_buggy`), `LeaverLast` (`roster_leaverfirst_buggy`,
-and without the joint ack `roster_leaverfirst_noj_buggy`, both with the pick
-before (ez), `LookToVotes`: the pick as it is hides this order), `PreferOwn`
+and without the joint ack `roster_leaverfirst_noj_buggy`; these three with
+the pick before (ez), `LookToVotes`: the pick as it is hides both orders),
+`PreferOwn`
 (`roster_largest_buggy`), `NewestFirst` (`roster_oldscan_buggy`),
 `TiePossible` (`roster_strict_tie_buggy`), `Poison` "none"
 (`roster_nopoison_buggy`) and "named" (`roster_named_buggy`),
