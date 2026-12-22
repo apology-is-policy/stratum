@@ -400,6 +400,16 @@ void stm_fs_set_reclaim_hook_for_test(stm_fs *fs, stm_fs_reclaim_hook fn,
  * asking again. */
 void stm_fs_set_pressure_hook_for_test(stm_fs *fs, stm_fs_reclaim_hook fn,
                                        void *arg);
+/* Call `fn` once that commit has made its room and before the op asks
+ * again, fs->txn held exclusive; and, the refused hook, as a data op out of
+ * room is about to look for blocks a commit would free, no transaction span
+ * held. fs->global and the op's pins are held; `fn` may not call the fs
+ * from the op's thread. NULL restores either. */
+typedef void (*stm_fs_pressed_hook)(void *arg);
+void stm_fs_set_pressed_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
+                                      void *arg);
+void stm_fs_set_refused_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
+                                      void *arg);
 
 /* Admit, in the current epoch, what a test then writes behind the fs:
  * `puts` small records and `dels` deletes on dataset `ds`'s engine (ds 0:
@@ -491,6 +501,10 @@ void stm_fs_refuse_admissions_for_test(stm_fs *fs, uint32_t n);
 /* Refuse the next `n` of them outright, without the commit, as a pool with
  * no room for the op even after one. */
 void stm_fs_refuse_ops_for_test(stm_fs *fs, uint32_t n);
+
+/* Refuse the next `n` admissions an op asks for inside its span, where no
+ * commit can run, as a full epoch would. */
+void stm_fs_refuse_span_admissions_for_test(stm_fs *fs, uint32_t n);
 
 /* Refuse the next `n` asks of a cold migrate's admission gate, as a full
  * epoch would. Not thread-safe. */

@@ -55,6 +55,7 @@ chapter as specs get wider cross-reference tables).
 | `fid.tla` | 9 | 9P fid lifecycle (P9-9P-0 / ARCH §10.3 + §11.3.2 stale-fid detection / ROADMAP §12.1). Models the per-connection fid table state machine: Attach / Walk / IOSuccess / IOReject / Clunk / Detach + Free / ReuseAlloc on the inode side. Composes against `inode.tla`'s TupleUniqueAllTime invariant — the spec ASSUMES `(ino, gen)` tuple-uniqueness as a contract (gen strictly increases on ReuseAlloc) and uses it to pin the runtime gate. Headline invariant `IOOnlyAgainstCurrentGen` (BICONDITIONAL): every recorded IO observation has `observed_ok = (cached_gen = current_gen ∧ alive)` AT THE MOMENT OF OBSERVATION — catches BOTH false-positive IOSuccess (confused-deputy attack) AND false-negative IOReject (DoS class). Companion `WalkBindsWithCurrentGen` (every Walk/Attach binds with cached_at_bind = current_at_bind), `ClunkClears` + `DetachClears` (connection-hygiene). audit_io / audit_walk / pending_clear shadows capture the relevant observations atomically so invariants are stable per-record checks. **T0.28 (vote 69)**, gated by `EnableOpenModel`: an open fid holds its inode over every connection, an unlink decides before it writes (`UnlinkDecide`, `UnlinkCommit`), the last clunk or a sweep frees an orphan, a crash drops the opens (section below); `OpenFidKeepsInode` and `OrphanHeldOrLeft`. Out of scope: Twalk multi-component partial-resolution semantics (wire-level invariant; the per-component composition assumes the impl atomically commits OR aborts the entire multi-component walk — partial-bind violation is impl-level, not modelable in the per-component spec); per-connection namespace composition (lives in namespace.tla); lock-release-on-clunk (composes against locks.tla's ReleaseOwner). | fid.cfg: 1.35M distinct states / depth 19 / 14s wall (Connections={c1,c2}, Fids={f1,f2}, Inos={i_root,i_other}, RootIno=i_root, MaxGen=2); the open model off, its count unchanged. fid_open.cfg: 722,969 distinct states (two connections, two fids each, two files beside the root, MaxGen=2; the open model on; healthy). | `fid_io_skips_gen_check_buggy.cfg` (depth 7; IOSuccess admits stale-gen or dead-ino bindings — fires IOOnlyAgainstCurrentGen via either gen-mismatch or alive=FALSE chain), `fid_walk_snapshots_stale_gen_buggy.cfg` (depth 5; Walk binds cached_gen=0 instead of current_gen — fires WalkBindsWithCurrentGen on the audit_walk record), `fid_clunk_leaks_buggy.cfg` (depth 4; Clunk sets pending_clear but leaks the fid — fires ClunkClears), `fid_detach_leaks_buggy.cfg` (depth 4; Detach drops attached but leaks the fid table — fires DetachClears), `fid_io_reject_false_alarm_buggy.cfg` (R91 P2-2; depth 5; IOReject admits cached=current /\ alive — false-negative ESTALE DoS class — fires IOOnlyAgainstCurrentGen via the symmetric direction of the biconditional). The open model's nine: `fid_open_unlink_frees_buggy.cfg` (the shape before T0.28), `fid_open_per_connection_buggy.cfg`, `fid_open_trusts_look_buggy.cfg`, `fid_open_create_late_buggy.cfg`, `fid_open_sweep_blind_buggy.cfg` fire OpenFidKeepsInode; `fid_open_clunk_leaks_buggy.cfg`, `fid_open_detach_leaks_buggy.cfg`, `fid_open_no_recheck_buggy.cfg`, `fid_open_crash_forgets_buggy.cfg` fire OrphanHeldOrLeft |
 | `left_list.tla` | T0.28 | The list a dataset's sweeps of left orphans work from (reference/16, "What a crash leaves"; section below): its two parts of `Cap` entries, the scan that goes on and the one from the start, orphans no free takes, ones somebody has open, a sweep that ends after `Bound` that stay. `NoneForgotten`, `TriesOnce`, `FullTriesAll`; liveness `AllThatCanGo`. | left_list.cfg: 430,044 distinct states / depth 23 (N=4, Cap=2, Bound=2; healthy). left_list_live.cfg: 20,485 (N=3, Cap=1, Bound=1, with the liveness; healthy). | `left_list_scan_waits_buggy.cfg` fires AllThatCanGo, `left_list_forgets_buggy.cfg` NoneForgotten, `left_list_offers_again_buggy.cfg` TriesOnce, `left_list_no_second_scan_buggy.cfg`, `left_list_counts_held_buggy.cfg` and `left_list_close_first_buggy.cfg` FullTriesAll |
 | `left_two.tla` | T0.28 | Sweeps of left orphans beside each other (reference/16, "What a crash leaves"; section below): refused ops' full sweeps and small ones, what each has in hand, what a free that failed says to whom, and the counter an op asks before it answers. `AnswersTrue`, `NoneForgotten`. | left_two.cfg: 1,609,568 distinct states / depth 69 (three sweeps, two orphans, under symmetry; healthy). | seven, each fires AnswersTrue: `left_two_no_hands_buggy.cfg`, `left_two_upto_buggy.cfg`, `left_two_no_counter_buggy.cfg`, `left_two_read_after_buggy.cfg`, `left_two_gone_quiet_buggy.cfg`, `left_two_later_ticks_buggy.cfg`, `left_two_settle_tick_buggy.cfg` |
+| `admit_room.tla` | 9 | What a refused op's "no room" rests on (reference/31, "Refusal and the pressure commit"; section below): ops and a migrate that share an epoch's room, the commit a refused one makes, and who is admitted after it. `AnswersTrue`, `ClaimStands`, `Ends`. | admit_room.cfg: 27,642 distinct states (three ops and a migrate); admit_room_live.cfg: 2,784 (`Ends`). | `admit_room_let_go_buggy.cfg`, `admit_room_no_commit_buggy.cfg`, `admit_room_mig_shared_buggy.cfg` (AnswersTrue), `admit_room_outside_buggy.cfg` (ClaimStands), `admit_room_mig_again_buggy.cfg` (Ends) |
 | `writeback.tla` | 8 | The dirty buffer of one mount's inodes (reference/26): ranges written and not yet on disk, read first, flushed as fresh extents, promoted by a commit, lost by a crash. `ReadHidesFlushOrder`: a read returns the latest write whichever side of a flush it lies; `PaddrUniquenessAcrossCommitted`; `DroppedIsReported`: a run no flush can write is dropped, and its inode's next fsync reports it; `HeldIsNeverDropped`: never the bytes an inline file's move to extents took out of the committed state. | `writeback_small.cfg` 132010 distinct states; `writeback_seq3.cfg` 2246636; `writeback.cfg` (HEAVY) 224683205 | five: `drop_held`, `drop_silently`, `evict_silently`, `flush_reuses_paddr`, `read_skips_buffer` |
 | `btree.tla` | 9.6 | The metadata tree's incremental copy-on-write commit, one root over two leaves: only the dirty path is copied, the root is published last, a crash before it reverts, only unreachable nodes are freed (section below). | 144 distinct states | `btree_partial_cow_buggy.cfg`, `btree_early_publish_buggy.cfg`, `btree_over_free_buggy.cfg` |
 | `ctl_conn.tla` | 9.5 | One `/ctl/` connection's identity and fids belong to it alone (reference/22): the admin gate reads the caller bound at accept (`CallerScopedPerConn`), a fid resolves in its own connection's table (`NoReadAliasing`, `NoClunkSpillover`), and a destroy waits for every connection (`LifecycleNoUAF`). | 1370 distinct states | `ctl_conn_shared_caller_buggy.cfg`, `ctl_conn_shared_sessions_buggy.cfg`, `ctl_conn_destroy_uaf_buggy.cfg` |
@@ -69,7 +70,7 @@ chapter as specs get wider cross-reference tables).
 | `slate.tla` | 9 | The slate daemon's synthetic files (`docs/SLATE-DESIGN.md`): `/version` only grows, events are dispatched in the order written (`EventFIFO`), and `connected`, the socket and each panel's path change together (`ConnectionAtomic`, `PanelPathConsistent`). | 153 distinct states | `slate_version_decrements_buggy.cfg`, `slate_event_reorder_buggy.cfg`, `slate_connection_split_buggy.cfg`, `slate_disconnect_keeps_path_buggy.cfg` |
 
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
-(2026-12-22: 387 cfgs over 51 modules, 152 clean and 235 mutants and
+(2026-12-22: 394 cfgs over 52 modules, 154 clean and 240 mutants and
 witnesses; 52 HEAVY, 6 of them RELEASE). Each push runs every cfg but
 the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
 names and `TypeOK` alone, so the workers' order picks no other; a "fires X
@@ -2330,6 +2331,30 @@ freed under it does not count it, and a third op ends between that free and
 its being counted; one put back without a commit counts as tried; a free
 that failed is timed as it is settled, so an op refused since the free began
 does not try it.
+
+### `admit_room.tla` — the room a refused op's commit makes
+
+An op is admitted while its claim fits beside what the metadata epoch has
+admitted already (reference/31). Refused, it commits, which starts an empty
+epoch, and asks again. The model has ops of one and two units, one no epoch
+can hold, and a migrate of two steps, over and over in epochs of three, with
+the txn lock's shared and exclusive spans.
+
+- `AnswersTrue`: an op answers that there is no room only if its claim does
+  not fit an epoch that holds nothing else.
+- `ClaimStands`: what an op writes in its span was admitted in the epoch it
+  writes in.
+- `Ends`: every op ends. This rests on a refused op's taking the lock when it
+  can again and again, as the lock's gate lets it.
+
+The five mutants: the lock let go between the commit and the asking (as the
+code was until 2026-12-22: `STM_ENOSPC` on a nearly empty pool when another
+writer filled the new epoch first); another op's commit taken for the op's
+own, though its epoch is full again; the claim asked for before the span and
+not again in it; a migrate that asks after its commit in a shared pass only;
+and one that commits again instead, which may find every epoch full. Left
+out: the claim measured again after a commit, the deletes' reserve, and
+frees that give back their room in part.
 
 ### `eviction.tla` — corvus SESSION_CLOSED notify + clean-shutdown ordering (TLY-A4 entry)
 

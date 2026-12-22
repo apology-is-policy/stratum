@@ -341,6 +341,76 @@ STM_TEST(fs_a_create_that_cannot_drop_a_reused_inos_records_leaves_nothing) {
     reuse_drop_fail_leg(RD_ANON);
 }
 
+/* The old records' deletes are admitted inside the create's span, where no
+ * commit can run: with no room there the create leaves its span and asks
+ * for all it needs again (`refuse_ops` 0), and refused then too it leaves
+ * nothing behind. */
+static void reuse_room_hook(uint64_t ino, bool busy, void *arg)
+{
+    (void)ino;
+    (void)busy;
+    /* After the create's first admission: the next is the one asked for. */
+    stm_fs_refuse_ops_for_test(arg, 1u);
+}
+
+static void reuse_room_leg(reuse_drop_kind kind, bool refuse_again)
+{
+    uint64_t dir = 0;
+    stm_fs *fs = reuse_fs("reuse_room", &dir);
+    if (!fs) return;
+    stm_inode_index *iidx = stm_sync_inode_index(stm_fs_sync(fs));
+    stm_dirent_index *didx = stm_sync_dirent_index(stm_fs_sync(fs));
+    uint64_t old = 0, got = 0, ci = 0, cg = 0;
+    uint8_t ct = 0;
+    STM_ASSERT_OK(raw_inode_alloc(fs, 1, (uint32_t)S_IFDIR | 0755u, 0, 0,
+                                  &old));
+    raw_claim(fs, 1, 2, 0);
+    STM_ASSERT_OK(stm_dirent_alloc(didx, 1, old, (const uint8_t *)"ghost", 5,
+                                   dir, 0, STM_DT_DIR));
+    raw_claim(fs, 1, 1, 0);
+    STM_ASSERT_OK(stm_inode_free(iidx, 1, old));
+
+    const unsigned order = stm_fs_txn_order_violations_for_test();
+    if (refuse_again)
+        stm_fs_set_fresh_pin_hook_for_test(fs, reuse_room_hook, fs);
+    stm_fs_refuse_span_admissions_for_test(fs, 1u);
+    stm_status s = reuse_drop_create(fs, dir, kind, &got);
+    stm_fs_refuse_span_admissions_for_test(fs, 0u);
+    stm_fs_set_fresh_pin_hook_for_test(fs, NULL, NULL);
+    stm_fs_refuse_ops_for_test(fs, 0u);
+    STM_ASSERT_EQ(stm_fs_txn_order_violations_for_test(), order);
+    /* An anonymous file a refused create leaves is an orphan, which the
+     * sweep of the refused op frees, and the op is tried again. */
+    if (refuse_again && kind != RD_ANON) {
+        STM_ASSERT_ERR(s, STM_ENOSPC);
+        STM_ASSERT_ERR(stm_dirent_lookup(didx, 1, dir, (const uint8_t *)"n",
+                                         1, &ci, &cg, &ct), STM_ENOENT);
+        struct stm_inode_value v = {0};
+        STM_ASSERT_ERR(stm_fs_stat(fs, 1, old, &v), STM_ENOENT);
+        STM_ASSERT_OK(stm_dirent_lookup(didx, 1, old,
+                                        (const uint8_t *)"ghost", 5, &ci, &cg,
+                                        &ct));
+        s = reuse_drop_create(fs, dir, kind, &got);
+    }
+    STM_ASSERT_OK(s);
+    STM_ASSERT_EQ(got, old);
+    STM_ASSERT_ERR(stm_dirent_lookup(didx, 1, old, (const uint8_t *)"ghost", 5,
+                                     &ci, &cg, &ct), STM_ENOENT);
+    reuse_fs_done(fs);
+}
+
+STM_TEST(fs_a_create_makes_room_for_a_reused_inos_records) {
+    reuse_room_leg(RD_FILE, false);
+    reuse_room_leg(RD_SYMLINK, false);
+    reuse_room_leg(RD_ANON, false);
+}
+
+STM_TEST(fs_a_create_refused_for_a_reused_inos_records_leaves_nothing) {
+    reuse_room_leg(RD_FILE, true);
+    reuse_room_leg(RD_SYMLINK, true);
+    reuse_room_leg(RD_ANON, true);
+}
+
 /* A directory freed below the fs layer keeps its dirent records: a live
  * entry, a tombstone and a whiteout. Whatever create reuses the ino drops
  * them first, so a directory there lists nothing and a file holds none. */

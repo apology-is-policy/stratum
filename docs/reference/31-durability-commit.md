@@ -160,8 +160,10 @@ commit (which rides a commit that was happening anyway) or **on demand** via a
 reserve-path backstop. `fs_reclaim_on_enospc_locked`: when a data reserve
 returns `STM_ENOSPC` and `stm_sync_pending_free_blocks(fs->sync) > 0`, it fires
 the double-commit (sweeping the deferred PENDING) and the caller retries the
-reserve once. Gated on pending > 0 + retried at most once ⇒ loop-free (a
-still-ENOSPC retry is a genuinely-full pool). Wired at every data-reserve
+reserve once. With nothing pending it retries only if a commit ran since the
+refused try: of two writers refused together, one's reclaim makes the room of
+both. Retried at most once ⇒ loop-free (a still-ENOSPC retry is a
+genuinely-full pool). Wired at every data-reserve
 choke: `fs_flush_ino_locked` / `fs_flush_all_locked` (the buffer drain — covers
 buffered writes + the pre-flush of reflink/cfr/migrate/promote/truncate + the
 commit flush), the direct `stm_fs_write` paths, the inline→extent transitions,
@@ -259,19 +261,32 @@ store unit must fit the available nodes, and the whole groups they can
 break (`fs_commit_groups`: units, plus a group per eight single nodes
 past the holes) must fit the whole groups.
 
-An admission is made when the op's mutation span begins
-(`fs_txn_begin_claim`) or under `fs->global` EX. A commit waits out every
-span, so a claim never straddles a commit; a span that finds the epoch
-moved since its admission admits the op's whole claim again
+An admission is made inside the op's mutation span, as it begins
+(`fs_txn_begin_claim`), or under `fs->global` EX. A commit waits out every
+span, so a claim never straddles a commit; a span begun after another in
+an op whose epoch has moved admits the op's whole claim again
 (`fs_admit_try_locked`, `whole`), with every message counted as its own
 leaf when its reach was read in an earlier epoch.
 
-**Refusal and the pressure commit.** A refused admission commits once
-(`fs_pressure_commit_locked`: drain the dirty buffer, `fs_sync_commit`),
-which starts an epoch with the debt flushed and the nodes it superseded
-back, then asks again (`fs_admit`); refused again, the op answers
-`STM_ENOSPC` before it mutates. A failed pressure commit wedges, as any
-failed commit does.
+**Refusal and the pressure commit.** A refused op leaves its span, takes
+`fs->txn` exclusive and commits once (`fs_press_admit`, `fs_press_commit`:
+drain the dirty buffer, `fs_sync_commit`), which starts an epoch with the
+debt flushed and the nodes it superseded back. It asks again before it lets
+the lock go, and keeps the lock as its span: every op that may be admitted
+beside another asks inside a span, so none can take the room first. Refused
+again, the op answers `STM_ENOSPC` before it mutates, and that is true of
+the pool: the claim does not fit an epoch that holds nothing else
+(`admit_room.tla`). Until 2026-12-22 the op let the lock go between the
+commit and the second asking, and one kept off its CPU there answered
+`STM_ENOSPC` on a nearly empty pool, another writer having filled the new
+epoch. Of several ops refused in one epoch the first commits; the others
+find the epoch moved and ask before they commit again. A failed pressure
+commit wedges, as any failed commit does.
+
+What an op finds out inside its span, where no commit can run -- the
+records an earlier tenant left under a reused inode number
+(`fs_clean_reused_ino_locked`) -- is asked for there, and refused, once more
+with all the op claims in a new span.
 
 **The deletes' reserve.** An op that may grow the metadata
 (`fs_mark_growing`, and deletes under a snapshot or clone, whose old nodes
@@ -303,7 +318,9 @@ least `min_size` in, the 4 KiB grid moves a cut half a block at most,
 and the recordsize cap adds a piece per recordsize); a whole-file migrate
 refused before a commit made room ends the migrate to commit and ask
 again, and only one refused right after a commit moves to the per-extent
-path.
+path. A pass the commit bought no step takes one, alone, under the lock it
+commits under: another writer may have filled the epoch between the commit
+and the pass, and only a step refused there is the pool's answer.
 
 **The two stated exceptions to INV-4.** Unlink's name-back after a failed
 inode decrement, and rename's restore after a failed second half
@@ -626,7 +643,10 @@ measured data), not part of the FLUSH-correctness fix.
   reclaim is load-bearing, and neutering `fs_reclaim_on_enospc_locked` fails
   it), `fs_cf4c_reclaim_on_enospc_after_truncate` (the closed latent gap),
   `fs_cf4c_loop_freedom_genuinely_full` (a genuinely-full pool returns clean
-  STM_ENOSPC, not wedged, no hang). `tests/bench_create_many.c` CHURN — the
+  STM_ENOSPC, not wedged, no hang),
+  `fs_a_write_refused_beside_anothers_reclaim_is_tried_again`
+  (`tests/test_fs_write_path.c`: nothing pending, for another writer's reclaim
+  came first). `tests/bench_create_many.c` CHURN — the
   extent-unlink collapse (47,000 → 15 µs/file host, gen_delta 888 → 0).
 - `tests/bench_commit.c` (Area G) — the commit-throughput probe (31.7).
 - Metadata admission (§31.2.3): `tests/test_fs_admission.c` (a dataset
