@@ -2294,6 +2294,7 @@ static uint64_t oi_offer(stm_inode_index *idx, stm_inode_left_sweep *sw)
 {
     uint64_t ino = 0;
     STM_ASSERT_OK(stm_inode_left_next(idx, 1, sw, &ino));
+    stm_inode_left_settle(idx, sw, STM_INODE_LEFT_PASSED, 0u);
     return ino;
 }
 
@@ -2539,7 +2540,7 @@ STM_TEST(inode_the_seed_lists_what_a_crash_left) {
     STM_ASSERT_ERR(stm_inode_free_orphan(idx, 1, b, NULL), STM_EBUSY);
     STM_ASSERT_TRUE(oi_close(idx, b));
 
-    stm_inode_left_add(idx, 1, b);
+    stm_inode_left_add(idx, 1, b, 0u);
     STM_ASSERT_TRUE(stm_inode_left_any(idx));
     stm_inode_dsstate_forget(idx, 1);                   /* dataset destroyed */
     STM_ASSERT_FALSE(stm_inode_left_any(idx));
@@ -2572,9 +2573,9 @@ STM_TEST(inode_more_orphans_than_the_list_holds_are_all_offered) {
         STM_ASSERT_FALSE(stm_inode_left_any(idx));
 
         if (!freed) {
-            stm_inode_left_add(idx, 1, 1u);
+            stm_inode_left_add(idx, 1, 1u, 0u);
             for (uint64_t ino = 1; ino <= N; ino++)     /* 1 is there */
-                stm_inode_left_add(idx, 1, ino);
+                stm_inode_left_add(idx, 1, ino, 0u);
             unsigned found = 0;
             for (uint64_t ino; (ino = oi_next(idx, false)) != 0u; found++) {
                 STM_ASSERT_OK(stm_inode_free_orphan(idx, 1, ino, NULL));
@@ -2612,7 +2613,7 @@ static unsigned oi_sweep(stm_inode_index *idx, bool full, unsigned most,
         STM_ASSERT_TRUE(ino < 256u);
         offered[ino]++;
         if (stays[ino]) {
-            stm_inode_left_add(idx, 1, ino);
+            stm_inode_left_add(idx, 1, ino, 0u);
             stayed++;
         } else {
             STM_ASSERT_OK(stm_inode_free_orphan(idx, 1, ino, NULL));
@@ -2698,9 +2699,9 @@ STM_TEST(inode_an_orphan_listed_during_a_sweep_waits_for_the_next) {
     stm_inode_index *idx = oi_left(3u);
     stm_inode_left_sweep sw = { .full = true };
     STM_ASSERT_EQ(oi_offer(idx, &sw), (uint64_t)1);
-    stm_inode_left_add(idx, 1, 1u);
-    stm_inode_left_add(idx, 1, 1u);             /* listed once */
-    stm_inode_left_add(idx, 1, 3u);             /* the scan has it already */
+    stm_inode_left_add(idx, 1, 1u, 0u);
+    stm_inode_left_add(idx, 1, 1u, 0u);             /* listed once */
+    stm_inode_left_add(idx, 1, 3u, 0u);             /* the scan has it already */
     STM_ASSERT_EQ(oi_offer(idx, &sw), (uint64_t)2);
     STM_ASSERT_EQ(oi_offer(idx, &sw), (uint64_t)3);
     STM_ASSERT_EQ(oi_offer(idx, &sw), (uint64_t)0);
@@ -2720,9 +2721,9 @@ STM_TEST(inode_a_scan_that_meets_nothing_does_not_end_the_sweep) {
     stm_inode_index *idx = oi_left(65u);
     stm_inode_left_sweep a = { .full = true }, b = { .full = true };
     STM_ASSERT_EQ(oi_offer(idx, &a), (uint64_t)1);
-    stm_inode_left_add(idx, 1, 1u);
+    stm_inode_left_add(idx, 1, 1u, 0u);
     for (uint64_t i = 2; i <= 64u; i++) STM_ASSERT_EQ(oi_offer(idx, &b), i);
-    for (uint64_t i = 65; i <= 128u; i++) stm_inode_left_add(idx, 1, i);
+    for (uint64_t i = 65; i <= 128u; i++) stm_inode_left_add(idx, 1, i, 0u);
     STM_ASSERT_EQ(oi_offer(idx, &b), (uint64_t)1);
     oi_down(idx);
 }

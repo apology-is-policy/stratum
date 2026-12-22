@@ -522,6 +522,8 @@ struct stm_fs {
     void *fresh_pin_hook_arg;
     stm_fs_unlink_judged_hook unlink_judged_hook;
     void *unlink_judged_hook_arg;
+    stm_fs_anon_abandon_hook anon_abandon_hook;
+    void *anon_abandon_hook_arg;
     stm_fs_name_read_hook name_read_hook;
     void *name_read_hook_arg;
     stm_fs_buffer_insert_hook buffer_insert_hook;
@@ -630,6 +632,8 @@ struct stm_fs {
  * cost a commit. */
 #define FS_SWEEP_EACH        2u
 #define FS_SWEEP_FULL        64u
+_Static_assert(FS_SWEEP_FULL <= STM_INODE_LEFT_MAX,
+               "a sweep that gives up would leave orphans it never tried");
 /* A name's install: its record and a tombstone on every slot of its
  * probe chain the walk passed (stm_dirent_alloc). */
 #define FS_DIRENT_ALLOC_PUTS STM_DIRENT_PROBE_MAX
@@ -2391,7 +2395,9 @@ static stm_status fs_claim_free_drops(stm_fs *fs, uint64_t ds, uint64_t ino,
                                       size_t *out_e);
 static stm_status fs_free_left(stm_fs *fs, uint64_t ds, uint64_t ino,
                                bool commit);
-static bool fs_sweep_after(stm_fs *fs, uint64_t ds, stm_status s);
+static uint64_t fs_left_freed(stm_fs *fs);
+static bool fs_sweep_after(stm_fs *fs, uint64_t ds, stm_status s,
+                           uint64_t freed);
 static bool fs_post_inode_free_reclaim_locked(stm_fs *fs);
 /* CF-4 C: reclaim-on-ENOSPC backstop -- sweep deferred PENDING then signal
  * a retry (wedges in place on a crash-equivalent commit failure). Used by
@@ -7558,11 +7564,12 @@ static stm_status fs_create_inode_and_link(stm_fs *fs, uint64_t dataset_id,
                                            struct stm_inode_value *out_child_iv)
 {
     for (;;) {
+        const uint64_t freed = fs_left_freed(fs);
         stm_status s = fs_create_inode_and_link_once(
             fs, dataset_id, parent_ino, gen, name, name_len, mode, uid, gid,
             child_mode_type, child_dt_type, hold_open, out_child_ino,
             out_child_iv);
-        if (!fs_sweep_after(fs, dataset_id, s)) return s;
+        if (!fs_sweep_after(fs, dataset_id, s, freed)) return s;
     }
 }
 
@@ -7674,15 +7681,30 @@ stm_status stm_fs_init_dataset_root(stm_fs *fs, uint64_t dataset_id,
 }
 
 /* An anonymous create that fails tells nobody the ino, so what its free
- * could not take is the sweep's, not a creator's. */
-static void fs_anon_abandon(stm_inode_index *iidx, uint64_t dataset_id,
-                            uint64_t ino)
+ * could not take is the sweep's, not a creator's: `gen`, the incarnation it
+ * made. Freed, the number may be another creator's by now. */
+static void fs_anon_abandon(stm_fs *fs, stm_inode_index *iidx,
+                            uint64_t dataset_id, uint64_t ino, uint64_t gen)
 {
-    uint64_t gen = 0;
-    if (!stm_inode_anon_gen(iidx, dataset_id, ino, &gen)) return;   /* freed */
-    stm_inode_anon_release(iidx, dataset_id, ino, gen);
-    stm_inode_left_add(iidx, dataset_id, ino);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs->anon_abandon_hook)
+        fs->anon_abandon_hook(ino, gen, fs->anon_abandon_hook_arg);
+#else
+    (void)fs;
+#endif
+    if (stm_inode_anon_release(iidx, dataset_id, ino, gen))
+        stm_inode_left_add(iidx, dataset_id, ino, 0u);
 }
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+void stm_fs_set_anon_abandon_hook_for_test(stm_fs *fs,
+                                           stm_fs_anon_abandon_hook fn,
+                                           void *arg)
+{
+    fs->anon_abandon_hook = fn;
+    fs->anon_abandon_hook_arg = arg;
+}
+#endif
 
 static stm_status fs_create_anon(stm_fs *fs, uint64_t dataset_id,
                                  uint32_t mode, uint32_t uid, uint32_t gid,
@@ -7745,13 +7767,16 @@ static stm_status fs_create_anon(stm_fs *fs, uint64_t dataset_id,
         return as;
     }
 
+    uint64_t made = 0;                  /* ours until our hold ends */
+    (void)stm_inode_anon_gen(iidx, dataset_id, new_ino, &made);
+
     /* Pin the freshly-allocated orphan inode (R133 P2-1). */
     stm_inode_handle *h_child = NULL;
     stm_status cp = fs_txn_pin_fresh(fs, &tx, iidx, dataset_id, new_ino,
                                      &h_child, 0u, NULL, NULL, NULL);
     if (cp != STM_OK) {
         fs_rollback_inode_free_tx(fs, &tx, iidx, dataset_id, new_ino);
-        fs_anon_abandon(iidx, dataset_id, new_ino);
+        fs_anon_abandon(fs, iidx, dataset_id, new_ino, made);
         fs_txn_unlock_global(fs, &tx);
         return cp;
     }
@@ -7779,7 +7804,7 @@ static stm_status fs_create_anon(stm_fs *fs, uint64_t dataset_id,
     if (xd != STM_OK) {
         if (fs_free_injected_failure(fs) == STM_OK)
             (void)stm_inode_free(iidx, dataset_id, new_ino);
-        fs_anon_abandon(iidx, dataset_id, new_ino);
+        fs_anon_abandon(fs, iidx, dataset_id, new_ino, made);
         stm_inode_unpin(iidx, h_child);
         fs_txn_unlock_global(fs, &tx);
         return xd;
@@ -8043,6 +8068,21 @@ static stm_status fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
     return STM_OK;
 }
 
+/* The metadata epoch: a free refused for room in one is refused till its
+ * commit. */
+static uint64_t fs_admit_epoch(stm_fs *fs)
+{
+    pthread_mutex_lock(&fs->admit_mu);
+    const uint64_t e = fs->admit_epoch;
+    pthread_mutex_unlock(&fs->admit_mu);
+    return e;
+}
+
+static uint64_t fs_left_freed(stm_fs *fs)
+{
+    return fs ? stm_inode_left_freed(stm_sync_inode_index(fs->sync)) : 0u;
+}
+
 /* Whether a free that answered `s` leaves an orphan that is the sweep's:
  * not one that is gone, named, or somebody's, whose hold's end frees it. */
 static bool fs_free_stays(stm_status s)
@@ -8055,9 +8095,11 @@ static bool fs_free_stays(stm_status s)
 static stm_status fs_free_left(stm_fs *fs, uint64_t ds, uint64_t ino,
                                bool commit)
 {
+    const uint64_t epoch = fs_admit_epoch(fs);
     stm_status s = fs_free_orphan(fs, ds, ino, NULL, commit);
     if (fs_free_stays(s))
-        stm_inode_left_add(stm_sync_inode_index(fs->sync), ds, ino);
+        stm_inode_left_add(stm_sync_inode_index(fs->sync), ds, ino,
+                           s == STM_ENOSPC ? epoch : 0u);
     return s;
 }
 
@@ -8065,8 +8107,8 @@ static stm_status fs_free_left(stm_fs *fs, uint64_t ds, uint64_t ino,
  * (inode.h stm_inode_left_next), a few after each create, unlink and
  * rename in it: never at a mount, nor for another dataset's op, because
  * the head of a dataset that only receives must not change by itself.
- * That sweep commits to free an orphan once: beside one the pool has no
- * room to free, every op would.
+ * That sweep commits to free an orphan once, and tries it once an epoch:
+ * beside one the pool has no room to free, every op would do both.
  * Any op of a client the pool had no room for (`s` STM_ENOSPC) looks for
  * them first if nothing in the dataset has yet, and is worth another try
  * when this returns true: a few small ones may give back no whole node, so
@@ -8074,12 +8116,19 @@ static stm_status fs_free_left(stm_fs *fs, uint64_t ds, uint64_t ino,
  * every orphan there was, or FS_SWEEP_FULL that stayed; the next op's goes
  * on past those. (A close beside it whose own free fails takes a place on
  * the list, and one it has yet to try may go for it: the next op's too.)
+ * Many ops are refused at once where one large orphan holds the room: what
+ * another's sweep frees meanwhile is worth a try too, the ones it has in
+ * hand (this free of them waits for that) and those since the op began
+ * (`freed`, fs_left_freed before it). A file whose last close still runs is
+ * not: that close has not answered.
  * Called with no lock held and no span. */
-static bool fs_sweep_after(stm_fs *fs, uint64_t ds, stm_status s)
+static bool fs_sweep_after(stm_fs *fs, uint64_t ds, stm_status s,
+                           uint64_t freed)
 {
     stm_inode_index *iidx = stm_sync_inode_index(fs->sync);
     stm_inode_left_sweep sw = { .full = s == STM_ENOSPC };
     if (!iidx || (!sw.full && !stm_inode_left_any(iidx))) return false;
+    sw.epoch = fs_admit_epoch(fs);
     unsigned went = 0, stayed = 0, seen = 0;
     while (sw.full ? went < FS_SWEEP_FULL && stayed < FS_SWEEP_FULL
                    : seen < FS_SWEEP_EACH) {
@@ -8088,13 +8137,21 @@ static bool fs_sweep_after(stm_fs *fs, uint64_t ds, stm_status s)
         stm_status ls = stm_inode_left_next(iidx, ds, &sw, &ino);
         stm_rwlock_unlock(&fs->global);
         if (ls != STM_OK || ino == 0u) break;
-        stm_status fr = fs_free_left(fs, ds, ino,
-                                     /*commit=*/sw.full || !sw.added);
+        const bool commit = sw.full || !sw.added;
+        const uint64_t epoch = fs_admit_epoch(fs);
+        stm_status fr = fs_free_orphan(fs, ds, ino, NULL, commit);
+        const bool stays = fs_free_stays(fr);
+        stm_inode_left_settle(iidx, &sw,
+                              fr == STM_OK ? STM_INODE_LEFT_GONE
+                              : !stays     ? STM_INODE_LEFT_PASSED
+                              : commit     ? STM_INODE_LEFT_STAYS
+                                           : STM_INODE_LEFT_LATER,
+                              fr == STM_ENOSPC ? epoch : 0u);
         seen++;
-        if (fr == STM_OK) went++;
-        else if (fs_free_stays(fr)) stayed++;
+        if (stays) stayed++;
+        else if (fr != STM_EBUSY) went++;       /* here, or by another's free */
     }
-    return sw.full && went != 0u;
+    return sw.full && (went != 0u || stm_inode_left_freed(iidx) != freed);
 }
 
 stm_status stm_fs_open_ref(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
@@ -8836,9 +8893,10 @@ static stm_status fs_unlink_inode_and_dirent(stm_fs *fs, uint64_t dataset_id,
                                              uint8_t name_len, bool expect_dir)
 {
     for (;;) {
+        const uint64_t freed = fs_left_freed(fs);
         stm_status s = fs_unlink_inode_and_dirent_once(
             fs, dataset_id, parent_ino, gen, name, name_len, expect_dir);
-        if (!fs_sweep_after(fs, dataset_id, s)) return s;
+        if (!fs_sweep_after(fs, dataset_id, s, freed)) return s;
     }
 }
 
@@ -17527,9 +17585,12 @@ stm_status stm_fs_lock_count(stm_fs *fs, size_t *out_count)
  * next try finds done. */
 #define FS_RETURN_SWEPT(fs, ds, op) do {                                   \
         stm_status swept_;                                                 \
+        uint64_t freed_;                                                   \
         do {                                                               \
+            freed_ = fs_left_freed(fs);                                    \
             swept_ = (op);                                                 \
-        } while (swept_ == STM_ENOSPC && fs_sweep_after(fs, ds, swept_));  \
+        } while (swept_ == STM_ENOSPC &&                                   \
+                 fs_sweep_after(fs, ds, swept_, freed_));                  \
         return swept_;                                                     \
     } while (0)
 
@@ -17541,10 +17602,11 @@ static stm_status fs_write(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                            size_t *out_written)
 {
     for (;;) {
+        const uint64_t freed = fs_left_freed(fs);
         stm_status s = fs_write_once(fs, dataset_id, ino, gen, append, off,
                                      buf, len, out_written);
         if (s != STM_ENOSPC || *out_written != 0u ||
-            !fs_sweep_after(fs, dataset_id, s))
+            !fs_sweep_after(fs, dataset_id, s, freed))
             return s;
     }
 }
@@ -17913,10 +17975,11 @@ static stm_status fs_symlink(stm_fs *fs, uint64_t dataset_id,
                              struct stm_inode_value *out_child_iv)
 {
     for (;;) {
+        const uint64_t freed = fs_left_freed(fs);
         stm_status s = fs_symlink_once(fs, dataset_id, parent_ino, gen, name,
                                        name_len, target, target_len, uid, gid,
                                        out_child_ino, out_child_iv);
-        if (!fs || !fs_sweep_after(fs, dataset_id, s)) return s;
+        if (!fs || !fs_sweep_after(fs, dataset_id, s, freed)) return s;
     }
 }
 
@@ -18049,11 +18112,12 @@ static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
                             uint32_t flags)
 {
     for (;;) {
+        const uint64_t freed = fs_left_freed(fs);
         stm_status s = fs_rename_once(fs, dataset_id, src_parent_ino,
                                       gen_src_dir, src_name, src_name_len,
                                       dst_parent_ino, gen_dst_dir, dst_name,
                                       dst_name_len, flags);
-        if (!fs || !fs_sweep_after(fs, dataset_id, s)) return s;
+        if (!fs || !fs_sweep_after(fs, dataset_id, s, freed)) return s;
     }
 }
 

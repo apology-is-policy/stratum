@@ -540,40 +540,73 @@ STM_MUST_USE
 bool stm_inode_anon_gen(stm_inode_index *idx, uint64_t dataset_id,
                         uint64_t ino, uint64_t *out_gen);
 
-/* The end of the creator's hold on the incarnation `gen`, if it has one:
- * somebody else has the inode open, or it is gone. */
-void stm_inode_anon_release(stm_inode_index *idx, uint64_t dataset_id,
+/* The end of the creator's hold on the incarnation `gen`: somebody else has
+ * the inode open, or it is gone. False: that incarnation has none. */
+bool stm_inode_anon_release(stm_inode_index *idx, uint64_t dataset_id,
                             uint64_t ino, uint64_t gen);
 
-/* One sweep of a dataset's left orphans; zeroed but for `full` before its
- * first stm_inode_left_next. */
-typedef struct {
+/* How many of a dataset's left orphans the index lists at once, in each of
+ * its two parts. A full sweep that gives up after more that stay could have
+ * lost one to the list that it never tried (left_list.tla, Bound <= Cap). */
+#define STM_INODE_LEFT_MAX  64u
+
+/* One sweep of a dataset's left orphans; zeroed but for `full` and `epoch`
+ * before its first stm_inode_left_next. The index points at it from an offer
+ * to its stm_inode_left_settle. */
+typedef struct stm_inode_left_sweep {
     bool     full;      /* for an op the pool has no room for */
     bool     again;     /* it has scanned from the start again */
-    bool     added;     /* the last one offered was added, not scanned */
+    bool     added;     /* the one in hand was added, not scanned */
+    uint64_t epoch;     /* not full: what found no room in it is passed over */
     uint64_t tick;      /* which sweep it is */
+    uint64_t ds, ino;   /* the one in hand; ino 0: none */
+    uint64_t from;      /* its tick on the list, 0 from a scan */
+    uint64_t take;      /* which taking it is; 0: it is in another's hand */
+    uint64_t met;       /* the last of the others' in hand it was offered */
+    uint64_t upto;      /* ... and the last it will be */
+    struct stm_inode_left_sweep *next;
 } stm_inode_left_sweep;
+
+/* What became of an orphan a sweep had in hand. */
+typedef enum {
+    STM_INODE_LEFT_GONE,    /* this sweep freed it */
+    STM_INODE_LEFT_PASSED,  /* gone already, named, or somebody's */
+    STM_INODE_LEFT_STAYS,   /* its free failed: listed for a later sweep */
+    STM_INODE_LEFT_LATER,   /* it was not tried with a commit: listed as it was */
+} stm_inode_left_fate;
 
 /*
  * The orphans left for somebody to free: those the dataset's first
  * allocation or free after a mount (or a rollback) found, and those
- * stm_inode_left_add names, whose free failed (specs/left_list.tla).
- * stm_inode_left_next takes one off the list; *out_ino 0: this sweep has
- * been offered all. One the caller could not free it adds again, for the
- * next sweep. A full sweep starts the first scan if nothing has, and one
- * more for those the list had no room for: when it ends at 0, having freed
- * nothing and added back fewer than the list holds (64), no orphan of the
- * dataset is left that it did not offer. A scan that fails is not tried
- * again before the next mount.
- * stm_inode_left_any says, lock-free, whether any dataset may have one.
+ * stm_inode_left_add names, whose free failed, for want of room in `epoch`
+ * if that is not 0
+ * (specs/left_list.tla, left_two.tla).
+ * stm_inode_left_next takes one off the list into the sweep's hand, and the
+ * caller says with stm_inode_left_settle what became of it before it asks for
+ * the next; *out_ino 0: this sweep has been offered all. A full sweep starts
+ * the first scan if nothing has, and one more for those the list had no room
+ * for, and is offered at last what other sweeps have in hand: the caller's
+ * free of one waits for theirs at the inode's pin. When it ends at 0 with
+ * nothing freed, fewer than STM_INODE_LEFT_MAX that stay, and
+ * stm_inode_left_freed as it was before the op was refused, every orphan of
+ * the dataset nobody held since then has had a free with a commit fail. (But
+ * for one a close beside it listed over: the next op's sweep finds it.)
+ * A scan that fails is given up: the rest of its orphans wait for the next
+ * one from the start, or the next mount.
+ * stm_inode_left_any says, lock-free, whether any dataset lists one;
+ * stm_inode_left_freed counts those sweeps have freed.
  */
 STM_MUST_USE
 bool stm_inode_left_any(const stm_inode_index *idx);
 STM_MUST_USE
+uint64_t stm_inode_left_freed(const stm_inode_index *idx);
+STM_MUST_USE
 stm_status stm_inode_left_next(stm_inode_index *idx, uint64_t dataset_id,
                                stm_inode_left_sweep *sw, uint64_t *out_ino);
+void stm_inode_left_settle(stm_inode_index *idx, stm_inode_left_sweep *sw,
+                           stm_inode_left_fate fate, uint64_t epoch);
 void stm_inode_left_add(stm_inode_index *idx, uint64_t dataset_id,
-                        uint64_t ino);
+                        uint64_t ino, uint64_t epoch);
 
 /*
  * Retire the FREED record of (dataset_id, ino): delete it, so the ino is

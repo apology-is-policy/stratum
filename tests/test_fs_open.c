@@ -540,6 +540,7 @@ STM_TEST(fs_an_anonymous_create_that_fails_leaves_no_hold) {
     STM_ASSERT_EQ(a, (uint64_t)0);
     STM_ASSERT_TRUE(fo_is_orphan(&x, f.ino));
     STM_ASSERT_FALSE(fo_held(&x, f.ino));
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
     STM_ASSERT_OK(fo_create(&x, x.root, "z", NULL));
     fo_assert_gone(&x, f.ino);
     STM_ASSERT_EQ(fo_live(&x), base + 1u);
@@ -865,7 +866,8 @@ STM_TEST(fs_a_last_close_whose_free_fails_is_made_good_later) {
     fo_down(&x);
 }
 
-/* Whatever a free fails of, the orphan it could not take is listed. */
+/* Whatever a free fails of, the orphan it could not take is listed. For want
+ * of room, it is tried again after a commit: nothing else makes any. */
 STM_TEST(fs_an_orphan_no_free_could_take_stays_listed) {
     fo x = fo_up("fo_stays", 0);
     static const stm_status why[] = { STM_ENOSPC, STM_ECORRUPT, STM_EIO,
@@ -876,6 +878,11 @@ STM_TEST(fs_an_orphan_no_free_could_take_stays_listed) {
         STM_ASSERT_OK(fo_create(&x, x.root, "a", NULL));
         fo_check(&x, x.ds, o, 20000, 1);
         STM_ASSERT_TRUE(stm_inode_left_any(fo_iidx(&x)));
+        if (why[i] == STM_ENOSPC) {
+            STM_ASSERT_OK(fo_create(&x, x.root, "b", NULL));
+            STM_ASSERT_TRUE(fo_is_orphan(&x, o));
+            STM_ASSERT_OK(stm_fs_commit(x.fs));
+        }
         STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("a")));
         fo_assert_gone(&x, o);
         STM_ASSERT_FALSE(stm_inode_left_any(fo_iidx(&x)));

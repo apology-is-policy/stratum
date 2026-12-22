@@ -437,6 +437,18 @@ void stm_fs_set_unlink_judged_hook_for_test(stm_fs *fs,
                                             void *arg);
 
 /*
+ * Call `fn` as a stm_fs_create_anon that fails has freed what it made, `ino`
+ * of generation `gen`, or could not, before it gives up its hold: another
+ * create may take the number there. The caller holds fs->global shared and
+ * maybe a span and the ino's pin, so `fn` waits for no op that needs these.
+ * NULL restores it.
+ */
+typedef void (*stm_fs_anon_abandon_hook)(uint64_t ino, uint64_t gen, void *arg);
+void stm_fs_set_anon_abandon_hook_for_test(stm_fs *fs,
+                                           stm_fs_anon_abandon_hook fn,
+                                           void *arg);
+
+/*
  * Make the next inode update that completes a data op (the step-gap
  * hook's list, plus a growing fallocate) answer `fail` instead, leaving
  * the inode as it was. One-shot; STM_OK disarms.

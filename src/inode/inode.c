@@ -76,9 +76,6 @@ static inline void must_unlock(pthread_mutex_t *m) {
 /* Internal types.                                                      */
 /* ------------------------------------------------------------------ */
 
-/* How many of a dataset's left orphans the index lists at once. */
-#define STM_INODE_LEFT_MAX  64u
-
 typedef struct {
     uint64_t dataset_id;
     uint64_t next_ino;       /* high-water mark; alloc returns this then bumps */
@@ -165,15 +162,16 @@ typedef struct {
     /* T0.28: orphans nobody holds, for the sweep (stm_inode_left_next;
      * specs/left_list.tla). `left`: what a scan met; `left_more`: records
      * past left_lo, in key order, may hold others, for the scan that goes
-     * on once `left` is empty. `back`: those added one by one, the oldest
-     * first, each with idx->left_tick as it was. `left_lost`: one had to
+     * on once `left` is empty. `back`: those added one by one, in that order:
+     * idx->left_tick and the epoch when a free with a commit last failed, and
+     * the sweep that put it back without one. `left_lost`: one had to
      * make room there; only a scan from the start meets it again. An entry
      * is a hint: the free looks at the record and its holds. */
     uint64_t  left[STM_INODE_LEFT_MAX];
     uint32_t  left_n;
     bool      left_more;
     uint64_t  left_lo;
-    struct { uint64_t ino, tick; } back[STM_INODE_LEFT_MAX];
+    struct { uint64_t ino, tick, epoch, put; } back[STM_INODE_LEFT_MAX];
     uint32_t  back_n;
     bool      left_lost;
 } stm_inode_dsstate;
@@ -244,7 +242,11 @@ struct stm_inode_index {
     /* Some dataset's list of left orphans is not empty. Written under
      * lock, read without. */
     atomic_bool         left_any;
-    uint64_t            left_tick;      /* sweeps begun; under lock */
+    atomic_uint_least64_t left_freed;   /* orphans sweeps freed; as left_any */
+    /* Under lock: sweeps begun, orphans they took, and the sweeps that have
+     * one in hand. */
+    uint64_t            left_tick, left_takes;
+    stm_inode_left_sweep *hands;
 };
 
 static inline pthread_mutex_t *idx_lock(const stm_inode_index *idx) {
@@ -346,31 +348,63 @@ static bool in_left_backed(const stm_inode_dsstate *s, uint64_t ino) {
     return false;
 }
 
-static uint64_t in_left_back_pop(stm_inode_dsstate *s) {
-    uint64_t ino = s->back[0].ino;
+static void in_left_back_del(stm_inode_dsstate *s, uint32_t i) {
     s->back_n--;
-    memmove(&s->back[0], &s->back[1], s->back_n * sizeof s->back[0]);
-    return ino;
+    memmove(&s->back[i], &s->back[i + 1u],
+            (s->back_n - i) * sizeof s->back[0]);
 }
 
-/* List `ino` for the next sweep. With no room the oldest makes some, so
- * that many which cannot go take turns with one that can. Caller holds
- * idx->lock. */
+/* List `ino` for a later sweep: its free with a commit failed at `tick`, in
+ * `epoch`; `put`, the sweep that put it back without one. With no room the
+ * one longest there makes some, so that many which cannot go take turns with
+ * one that can. Caller holds idx->lock. */
 static void in_left_add_locked(stm_inode_index *idx, stm_inode_dsstate *s,
-                               uint64_t ino) {
+                               uint64_t ino, uint64_t tick, uint64_t epoch,
+                               uint64_t put) {
     bool there = in_left_backed(s, ino);
     for (uint32_t i = 0; i < s->left_n && !there; i++)
         there = s->left[i] == ino;
     if (!there) {
         if (s->back_n == STM_INODE_LEFT_MAX) {
-            (void)in_left_back_pop(s);
+            in_left_back_del(s, 0u);
             s->left_lost = true;
         }
-        s->back[s->back_n].ino  = ino;
-        s->back[s->back_n].tick = idx->left_tick;
+        s->back[s->back_n].ino   = ino;
+        s->back[s->back_n].tick  = tick;
+        s->back[s->back_n].epoch = epoch;
+        s->back[s->back_n].put   = put;
         s->back_n++;
     }
     atomic_store_explicit(&idx->left_any, true, memory_order_release);
+}
+
+/* The first added that sweep `sw` is to try: none a free with a commit failed
+ * on since the sweep began, nor one it put back; one that is not full tries
+ * none that failed in its epoch either, for only a commit makes room, and
+ * each try reads all the orphan's records. back_n: none. */
+static uint32_t in_left_back_find(const stm_inode_dsstate *s,
+                                  const stm_inode_left_sweep *sw) {
+    uint32_t i = 0;
+    while (i < s->back_n &&
+           (s->back[i].tick >= sw->tick || s->back[i].put == sw->tick ||
+            (!sw->full && sw->epoch != 0u && s->back[i].epoch == sw->epoch)))
+        i++;
+    return i;
+}
+
+/* An orphan of the dataset that another sweep has in hand, each once, of those
+ * taken by the time `sw` had nothing else left; 0: none. */
+static uint64_t in_left_others(const stm_inode_index *idx, uint64_t ds,
+                               stm_inode_left_sweep *sw) {
+    const stm_inode_left_sweep *best = NULL;
+    if (sw->upto == 0u) sw->upto = idx->left_takes;
+    for (const stm_inode_left_sweep *h = idx->hands; h; h = h->next)
+        if (h->ds == ds && h->take > sw->met && h->take <= sw->upto &&
+            h->from < sw->tick && (!best || h->take < best->take))
+            best = h;
+    if (!best) return 0u;
+    sw->met = best->take;
+    return best->ino;
 }
 
 /* The content-version a stamp after `cur` takes: one more, and never
@@ -925,8 +959,8 @@ static stm_status in_left_refill_locked(stm_inode_index *idx,
                                                         hi, IN_KEY_LEN,
                                                         in_left_cb, &c);
     if (ss == STM_OK) ss = c.err;
-    /* A scan that failed is not tried again before the next mount: every
-     * create and delete would pay for it. */
+    /* A scan that failed is given up: every create and delete would pay
+     * for it. */
     s->left_more = ss == STM_OK && c.full;
     return ss;
 }
@@ -1610,7 +1644,7 @@ stm_status stm_inode_unlink_open(stm_inode_index *idx, uint64_t dataset_id,
     if (ps == STM_OK) {
         if (cascade) *out_fate = STM_INODE_FATE_FREED;
         else if (new_nlink == 0u) *out_fate = STM_INODE_FATE_ORPHANED;
-        if (s) in_left_add_locked(idx, s, ino);
+        if (s) in_left_add_locked(idx, s, ino, idx->left_tick, 0u, 0u);
     }
     must_unlock(idx_lock(idx));
     return ps;
@@ -1725,25 +1759,31 @@ bool stm_inode_anon_gen(stm_inode_index *idx, uint64_t dataset_id,
     return anon;
 }
 
-void stm_inode_anon_release(stm_inode_index *idx, uint64_t dataset_id,
+bool stm_inode_anon_release(stm_inode_index *idx, uint64_t dataset_id,
                             uint64_t ino, uint64_t gen) {
-    if (!idx) return;
+    if (!idx) return false;
     must_lock(idx_lock(idx));
     const struct stm_inode_handle *h = handle_find_locked(idx, dataset_id, ino);
-    if (h && h->anon_hold && h->anon_gen == gen)
-        in_anon_release_locked(idx, dataset_id, ino);
+    const bool its = h && h->anon_hold && h->anon_gen == gen;
+    if (its) in_anon_release_locked(idx, dataset_id, ino);
     must_unlock(idx_lock(idx));
+    return its;
 }
 
 bool stm_inode_left_any(const stm_inode_index *idx) {
     return idx && atomic_load_explicit(&idx->left_any, memory_order_acquire);
 }
 
+uint64_t stm_inode_left_freed(const stm_inode_index *idx) {
+    return idx ? atomic_load_explicit(&idx->left_freed, memory_order_acquire)
+               : 0u;
+}
+
 stm_status stm_inode_left_next(stm_inode_index *idx, uint64_t dataset_id,
                                stm_inode_left_sweep *sw, uint64_t *out_ino) {
     if (!idx || !sw || !out_ino) return STM_EINVAL;
     *out_ino = 0u;
-    if (dataset_id == 0) return STM_EINVAL;
+    if (dataset_id == 0 || sw->ino != 0u) return STM_EINVAL;
     must_lock(idx_lock(idx));
     if (idx->ds_idx == NULL) { must_unlock(idx_lock(idx)); return STM_EINVAL; }
     stm_inode_dsstate *s = sw->full ? get_or_create_dsstate(idx, dataset_id)
@@ -1756,7 +1796,7 @@ stm_status stm_inode_left_next(stm_inode_index *idx, uint64_t dataset_id,
                                            : STM_OK;
     if (sw->tick == 0u) sw->tick = ++idx->left_tick;
     /* What a scan meets comes before what stayed: one that cannot go does
-     * not stand before the others. A small sweep scans again only when
+     * not stand before the others. One not full scans again only when
      * nothing is listed, or every op would pay for a scan as long as one
      * stays. */
     while (rc == STM_OK && s->left_n == 0u) {
@@ -1769,26 +1809,64 @@ stm_status stm_inode_left_next(stm_inode_index *idx, uint64_t dataset_id,
         }
         rc = in_left_refill_locked(idx, s);
     }
-    if (rc == STM_OK && s->left_n != 0u) {
-        *out_ino  = s->left[0];
+    if (rc == STM_OK) {
+        const uint32_t i = in_left_back_find(s, sw);
         sw->added = false;
-        s->left_n--;
-        memmove(&s->left[0], &s->left[1], s->left_n * sizeof s->left[0]);
-    } else if (rc == STM_OK && s->back_n != 0u && s->back[0].tick < sw->tick) {
-        *out_ino  = in_left_back_pop(s);
-        sw->added = true;
+        sw->from  = 0u;
+        sw->take  = 0u;
+        if (s->left_n != 0u) {
+            sw->ino = s->left[0];
+            s->left_n--;
+            memmove(&s->left[0], &s->left[1], s->left_n * sizeof s->left[0]);
+        } else if (i < s->back_n) {
+            sw->ino   = s->back[i].ino;
+            sw->from  = s->back[i].tick;
+            sw->added = true;
+            in_left_back_del(s, i);
+        }
+        if (sw->ino != 0u) {
+            sw->take   = ++idx->left_takes;
+            sw->next   = idx->hands;
+            idx->hands = sw;
+        } else if (sw->full) {
+            sw->ino = in_left_others(idx, dataset_id, sw);
+        }
+        sw->ds   = dataset_id;
+        *out_ino = sw->ino;
     }
     if (!in_left_some(s)) in_left_note(idx);
     must_unlock(idx_lock(idx));
     return rc;
 }
 
+void stm_inode_left_settle(stm_inode_index *idx, stm_inode_left_sweep *sw,
+                           stm_inode_left_fate fate, uint64_t epoch) {
+    if (!idx || !sw || sw->ino == 0u) return;
+    must_lock(idx_lock(idx));
+    if (fate == STM_INODE_LEFT_GONE) {
+        atomic_fetch_add_explicit(&idx->left_freed, 1u, memory_order_release);
+    } else if (fate != STM_INODE_LEFT_PASSED) {
+        const bool later = fate == STM_INODE_LEFT_LATER;
+        stm_inode_dsstate *s = get_or_create_dsstate(idx, sw->ds);
+        if (s) in_left_add_locked(idx, s, sw->ino,
+                                  later ? sw->from : idx->left_tick, epoch,
+                                  later ? sw->tick : 0u);
+    }
+    if (sw->take != 0u) {
+        stm_inode_left_sweep **p = &idx->hands;
+        while (*p != sw) p = &(*p)->next;
+        *p = sw->next;
+    }
+    sw->ino = 0u;
+    must_unlock(idx_lock(idx));
+}
+
 void stm_inode_left_add(stm_inode_index *idx, uint64_t dataset_id,
-                        uint64_t ino) {
+                        uint64_t ino, uint64_t epoch) {
     if (!idx || dataset_id == 0 || ino == 0) return;
     must_lock(idx_lock(idx));
     stm_inode_dsstate *s = get_or_create_dsstate(idx, dataset_id);
-    if (s) in_left_add_locked(idx, s, ino);
+    if (s) in_left_add_locked(idx, s, ino, idx->left_tick, epoch, 0u);
     must_unlock(idx_lock(idx));
 }
 
