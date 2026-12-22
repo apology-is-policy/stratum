@@ -8494,6 +8494,8 @@ static void small_falloc_check(stm_fs *fs, uint64_t ino, const small_falloc *c)
     struct stm_inode_value v = {0};
     STM_ASSERT_OK(stm_fs_stat(fs, 1, ino, &v));
     STM_ASSERT_EQ(stm_load_le64(v.si_size), c->size);
+    if (v.si_data_kind == STM_DATA_INLINE)
+        STM_ASSERT_EQ((uint64_t)v.si_data_len, c->size);
     size_t n = 0;
     memset(got, 0xEE, sizeof got);
     STM_ASSERT_OK(stm_fs_read(fs, 1, ino, 0, got, sizeof got, &n));

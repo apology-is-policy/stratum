@@ -2066,42 +2066,68 @@ STM_TEST(fs_a_full_metadata_area_gets_past_what_it_cannot_free) {
     fo_down(&x);
 }
 
-/* Many files freed one after the other, with no commit asked for between: what
- * they leave free lies scattered, most of it freed by the last commit, and a
- * create finds it all the same. */
-STM_TEST(fs_the_room_of_files_freed_together_is_found) {
-    enum { N = 24 };
-    static uint8_t val[FO_WEIGHT];
-    fo x = fo_up("freed_together", UINT64_C(4) * 1024u * 1024u);
-    uint64_t ino[N];
+/* How many creates a full area takes, a commit after each, once two orphans
+ * have gone: with a commit between them, or together. */
+static unsigned fo_fit_after(const char *tag, bool together)
+{
+    enum { N = 2, MOST = 200 };
+    static const uint8_t val[FO_WEIGHT];
+    fo x = fo_up(tag, UINT64_C(4) * 1024u * 1024u);
+    stm_bootstrap *b = stm_alloc_bootstrap(
+        stm_sync_alloc(stm_fs_sync_for_test(x.fs), 0));
+    stm_bootstrap_stats was = {0}, now = {0};
+    uint64_t ino[N], got = 0;
     bool replaced = false;
     char nm[32];
-    for (unsigned i = 0; i < N; i++) {
+    for (unsigned i = 0; i < (unsigned)N; i++) {
         snprintf(nm, sizeof nm, "orphan-%u", i);
-        ino[i] = fo_orphan(&x, nm, 0, false);
+        ino[i] = fo_orphan(&x, nm, 0, /*listed=*/false);
         STM_ASSERT_OK(stm_fs_setxattr(x.fs, x.ds, ino[i], FO_NAME("user.w"),
                                       val, FO_WEIGHT, 0, &replaced));
     }
     STM_ASSERT_OK(stm_fs_commit(x.fs));
     (void)fo_fill_meta(&x);
-    fo_remount(&x);
-    for (unsigned i = 0; i < N; i++) {
-        fo_open(&x, ino[i]);
+    for (unsigned i = 0; i < (unsigned)N; i++) {
         fo_close(&x, ino[i]);
         fo_assert_gone(&x, ino[i]);
+        if (!together) STM_ASSERT_OK(stm_fs_commit(x.fs));
     }
     for (unsigned i = 0; i < 2u; i++) STM_ASSERT_OK(stm_fs_commit(x.fs));
-    for (unsigned i = 0; i < 9u; i++) {
-        snprintf(nm, sizeof nm, "late-%u", i);
-        STM_ASSERT_OK(fo_create(&x, x.root, nm, NULL));
+
+    STM_ASSERT_OK(stm_bootstrap_stats_get(b, &was));
+    unsigned made = 0;
+    for (; made < (unsigned)MOST; made++) {
+        snprintf(nm, sizeof nm, "late-%u", made);
+        const stm_status s = fo_create(&x, x.root, nm, NULL);
+        if (s != STM_OK) {
+            STM_ASSERT_ERR(s, STM_ENOSPC);
+            break;
+        }
+        STM_ASSERT_OK(stm_fs_commit(x.fs));
     }
+    STM_ASSERT_OK(stm_bootstrap_stats_get(b, &now));
+    const uint64_t early = now.early_reclaimed_nodes -
+                           was.early_reclaimed_nodes;
+    fprintf(stderr, "    %s: %u creates, %llu nodes taken back early\n", tag,
+            made, (unsigned long long)early);
+    /* Holes the last commit freed let them in, so the commits took them. */
+    STM_ASSERT_TRUE(made > 0u && made < (unsigned)MOST);
+    STM_ASSERT_TRUE(early > 0u);
     fo_remount(&x);
-    for (unsigned i = 0; i < 9u; i++) {
-        uint64_t got = 0;
+    for (unsigned i = 0; i < made; i++) {
         snprintf(nm, sizeof nm, "late-%u", i);
         STM_ASSERT_OK(fo_lookup(&x, nm, &got));
     }
     fo_down(&x);
+    return made;
+}
+
+/* What files leave free is found alike whether a commit came between their
+ * frees or not. Freed together it lies scattered, most of it freed by the
+ * last commit. */
+STM_TEST(fs_the_room_of_files_freed_together_is_found) {
+    const unsigned apart = fo_fit_after("fo_freed_apart", false);
+    STM_ASSERT_EQ(fo_fit_after("fo_freed_together", true), apart);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2311,6 +2337,33 @@ STM_TEST(fs_a_makers_end_that_fails_after_a_step_is_an_end) {
     STM_ASSERT_OK(stm_fs_unlink_anon(x.fs, x.ds, t.ino));
     STM_ASSERT_FALSE(stm_inode_anon_gen(fo_iidx(&x), x.ds, t.ino, &g));
     STM_ASSERT_FALSE(fo_still(&x, t.ino));
+    fo_down(&x);
+}
+
+static stm_status fo_no_second_hook(uint64_t ino, void *arg)
+{
+    const fo_steps *t = arg;
+    return ino == t->ino && t->steps != 0u ? STM_EIO : STM_OK;
+}
+
+/* The same when no later step works, nor the free after it: the maker is
+ * done, and what is left is listed for a sweep. */
+STM_TEST(fs_a_makers_end_leaves_what_no_step_takes_to_a_sweep) {
+    fo_steps t;
+    fo x = fo_big_up("fo_big_maker_left", FO_BY_MAKER, &t);
+    t.x = &x;
+    uint64_t g = 0;
+    stm_fs_set_orphan_step_hook_for_test(x.fs, fo_step_hook, &t);
+    stm_fs_set_orphan_free_hook_for_test(x.fs, fo_no_second_hook, &t);
+    STM_ASSERT_OK(stm_fs_unlink_anon(x.fs, x.ds, t.ino));
+    STM_ASSERT_EQ(t.steps, 1u);
+    STM_ASSERT_FALSE(stm_inode_anon_gen(fo_iidx(&x), x.ds, t.ino, &g));
+    STM_ASSERT_TRUE(fo_is_orphan(&x, t.ino));
+    STM_ASSERT_TRUE(stm_inode_left_any(fo_iidx(&x)));
+    stm_fs_set_orphan_free_hook_for_test(x.fs, NULL, NULL);
+    STM_ASSERT_OK(fo_refused_op(&x));
+    STM_ASSERT_FALSE(fo_still(&x, t.ino));
+    STM_ASSERT_FALSE(stm_inode_left_any(fo_iidx(&x)));
     fo_down(&x);
 }
 
@@ -3106,18 +3159,24 @@ STM_TEST(fs_a_full_area_admits_as_much_after_a_mount) {
 }
 
 /* A commit with whole groups to spare leaves the last one's frees alone: the
- * uberblock before that one names them still. */
+ * uberblock before that one names them still. Each file adds nodes, so most
+ * commits run out of clear holes and break a group. */
 STM_TEST(fs_a_commit_with_room_reuses_nothing_early) {
+    static const uint8_t val[FO_WEIGHT];
     fo x = fo_up("fo_roomy", 0);
     stm_bootstrap *b = stm_alloc_bootstrap(
         stm_sync_alloc(stm_fs_sync_for_test(x.fs), 0));
     char nm[32];
     stm_bootstrap_stats st = {0};
     for (unsigned i = 0; i < 64u; i++) {
+        uint64_t ino = 0;
+        bool replaced = false;
         snprintf(nm, sizeof nm, "r%u", i);
-        STM_ASSERT_OK(fo_create(&x, x.root, nm, NULL));
-        if (i >= 8u) {
-            snprintf(nm, sizeof nm, "r%u", i - 8u);
+        STM_ASSERT_OK(fo_create(&x, x.root, nm, &ino));
+        STM_ASSERT_OK(stm_fs_setxattr(x.fs, x.ds, ino, FO_NAME("user.w"), val,
+                                      FO_WEIGHT, 0, &replaced));
+        if (i >= 32u) {
+            snprintf(nm, sizeof nm, "r%u", i - 32u);
             STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME(nm)));
         }
         STM_ASSERT_OK(stm_fs_commit(x.fs));
