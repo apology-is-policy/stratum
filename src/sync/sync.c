@@ -2124,7 +2124,8 @@ static bool sync_change_reachable(const stm_sync *s, const sync_change *ch)
  * device missing it, lands below: roster_oldfirst_buggy.cfg). A remove's
  * reaches the device it leaves only once a quorum of the new roster holds
  * it (LeaverLast: the leaver holding the final beside the reservation, a
- * crash wedged the pool, roster_leaverfirst_buggy.cfg). It is acknowledged
+ * crash wedged the pool for a pick that looks no higher than a quorum shows,
+ * as older builds' does, roster_leaverfirst_buggy.cfg). It is acknowledged
  * once the added device, a quorum of the old roster and a quorum of the
  * new hold it (JointAck, kept by vote 164: no run TLC reached with one
  * device per change needs it; adding two at once one does,

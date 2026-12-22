@@ -570,7 +570,9 @@ Roster changes (specs/roster.tla; vote 164; OPEN-BUGS (aq))
     roster_oldfirst_buggy.cfg). A remove's goes to the staying devices,
     then to the device leaving only once a quorum of the new roster
     holds it (LeaverLast: the leaver holding the final beside the
-    reservation, a crash wedged the pool, roster_leaverfirst_buggy.cfg).
+    reservation, a crash wedged the pool for the pick before (ez),
+    roster_leaverfirst_buggy.cfg; the pick as it is finds the pool in
+    every state searched, 4,049,221 of them, not all there are).
     The device leaving is written through the bdev the remove found in
     its slot (the pool's remove clears the slot's bdev): the caller
     keeps that bdev open until a commit acknowledges the remove or the
