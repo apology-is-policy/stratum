@@ -1448,6 +1448,34 @@ STM_TEST(fs_a_rollback_refused_before_its_swap_leaves_no_price_armed) {
     unlink(g_key_path);
 }
 
+/* However many records an epoch drops, what they claim in the snapshot store is
+ * what its lists can take: nothing where the pool has no snapshot. */
+STM_TEST(fs_drops_claim_no_more_than_the_lists_take) {
+    const stm_sync_store_growth many = { .data_drops = 1000000u,
+                                         .engine_nodes = 1000000u };
+    uint64_t dir = 0, id = 0;
+    stm_fs *fs = reuse_fs("drops_claim", &dir);
+    if (!fs) return;
+    stm_sync_store_sizes z;
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_sync_meta_store_sizes(stm_fs_sync(fs), &z));
+    STM_ASSERT_EQ(z.snapshot_room, 0u);
+    STM_ASSERT_EQ(stm_sync_meta_store_units(&z, &many),
+                  stm_sync_meta_store_units(&z, NULL));
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &many));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &id));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_sync_meta_store_sizes(stm_fs_sync(fs), &z));
+    STM_ASSERT_TRUE(z.snapshot_room != 0u);
+    stm_sync_store_sizes w;
+    stm_sync_meta_store_grow(&z, &many, &w);
+    STM_ASSERT_EQ(w.snapshot_bytes, z.snapshot_bytes + z.snapshot_room);
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &many));
+    reuse_fs_done(fs);
+}
+
 STM_TEST_MAIN("fs_admission")
 
 /* ------------------------------------------------------------------ */

@@ -3759,14 +3759,10 @@ static stm_status fs_claim_ns(stm_fs *fs, uint64_t ds, uint64_t puts,
 }
 
 /* Claim what deleting attributes gives up beside the nodes a commit writes:
- * the `blocks` their large values take, which a snapshot's list takes instead
- * (as many as it holds; it drops the rest). */
+ * the `blocks` their large values take, which a snapshot's list may take. */
 static void fs_claim_value_blocks(stm_fs *fs, uint64_t blocks)
 {
-    stm_sync_store_growth g = {
-        .engine_nodes = blocks < STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX
-                      ? blocks : STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX,
-    };
+    stm_sync_store_growth g = { .engine_nodes = blocks };
     if (blocks != 0u) fs_claim_store(fs, &g);
 }
 

@@ -685,6 +685,7 @@ stm_status stm_sync_meta_free_runs(stm_sync *s, uint64_t *out_runs);
 typedef struct {
     uint64_t dataset_bytes,  dataset_entry_max;
     uint64_t snapshot_bytes, snapshot_entry_max;
+    uint64_t snapshot_room;  /* what drops can add to its dead lists */
     uint64_t cas_bytes,      cas_entry_max;
     uint64_t keyschema_bytes, keyschema_entry_max;
     uint64_t alloc_bytes;    /* device 0's allocator tree */

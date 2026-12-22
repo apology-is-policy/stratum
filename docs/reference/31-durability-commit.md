@@ -262,6 +262,14 @@ store unit must fit the available nodes, and the whole groups they can
 break (`fs_commit_groups`: units, plus a group per eight single nodes
 past the holes) must fit the whole groups.
 
+What is dropped (extent records, engine nodes) can add to the snapshots' dead
+lists, and those are bounded: the epoch's drops count for no more than the
+lists of each dataset's newest snapshot could still take as it began
+(`stm_snapshot_index_store_bytes`), and for nothing where the pool has no
+snapshot. A snapshot taken in the epoch claims its lists full; one deleted
+hands its lists to an older one, the two together to no more than one
+snapshot's lists hold.
+
 An admission is made inside the op's mutation span, as it begins
 (`fs_txn_begin_claim`), or under `fs->global` EX. A commit waits out every
 span, so a claim never straddles a commit; a span begun after another in

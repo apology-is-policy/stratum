@@ -15247,7 +15247,8 @@ stm_status stm_sync_meta_store_sizes(stm_sync *s, stm_sync_store_sizes *out)
                                            &out->dataset_entry_max);
     if (rc == STM_OK && s->snap_idx)
         rc = stm_snapshot_index_store_bytes(s->snap_idx, &out->snapshot_bytes,
-                                            &out->snapshot_entry_max);
+                                            &out->snapshot_entry_max,
+                                            &out->snapshot_room);
     if (rc == STM_OK && s->cas_idx)
         rc = stm_cas_index_store_bytes(s->cas_idx, &out->cas_bytes,
                                        &out->cas_entry_max);
@@ -15299,12 +15300,14 @@ void stm_sync_meta_store_grow(const stm_sync_store_sizes *z,
     out->keyschema_bytes = sync_sat_add(z->keyschema_bytes,
                            sync_sat_mul(g->keys, z->keyschema_entry_max));
     /* A dropped record's replicas and cold hash, and a superseded engine
-     * node, each append to a snapshot's dead list. */
+     * node, each append to a snapshot's dead list, while it has room. */
+    uint64_t lists = sync_sat_add(sync_sat_mul(g->data_drops,
+                                               SYNC_DEAD_BYTES_PER_DROP),
+                                  sync_sat_mul(g->engine_nodes, 8u));
+    if (lists > z->snapshot_room) lists = z->snapshot_room;
     out->snapshot_bytes = sync_sat_add(z->snapshot_bytes,
                   sync_sat_add(sync_sat_mul(g->snapshots, z->snapshot_entry_max),
-                  sync_sat_add(sync_sat_mul(g->data_drops,
-                                            SYNC_DEAD_BYTES_PER_DROP),
-                               sync_sat_mul(g->engine_nodes, 8u))));
+                               lists));
     out->cas_bytes = sync_sat_add(z->cas_bytes,
                                   sync_sat_mul(g->data_pieces, z->cas_entry_max));
     /* A piece reserves a run on each of its replicas' devices. */
