@@ -56,6 +56,7 @@ chapter as specs get wider cross-reference tables).
 | `left_list.tla` | T0.28 | The list a dataset's sweeps of left orphans work from (reference/16, "What a crash leaves"; section below): its two parts of `Cap` entries, the scan that goes on and the one from the start, orphans no free takes, ones somebody has open, closes that list one late, a sweep that ends after `Bound` that stay. `NoneForgotten`, `TriesOnce`, `ScansFew`, `FullTriesAll`; liveness `AllThatCanGo`. | left_list.cfg: 6,947,961 distinct states (N=4, Cap=2, Bound=2; healthy). left_list_live.cfg: 145,112 (N=3, Cap=1, Bound=1, with the liveness; healthy). | `left_list_scan_waits_buggy.cfg` fires AllThatCanGo, `left_list_forgets_buggy.cfg` NoneForgotten, `left_list_offers_again_buggy.cfg` and `left_list_scans_on_buggy.cfg` TriesOnce, `left_list_scan_first_buggy.cfg` ScansFew, `left_list_no_second_scan_buggy.cfg`, `left_list_one_scan_buggy.cfg`, `left_list_close_late_buggy.cfg`, `left_list_counts_held_buggy.cfg` and `left_list_head_only_buggy.cfg` FullTriesAll |
 | `left_two.tla` | T0.28 | Sweeps of left orphans beside each other (reference/16, "What a crash leaves"; section below): refused ops' full sweeps and small ones, what each has in hand, what a free that failed says to whom, and the counter an op asks before it answers. `AnswersTrue`, `NoneForgotten`. | left_two.cfg: 1,609,568 distinct states / depth 69 (three sweeps, two orphans, under symmetry; healthy). | seven, each fires AnswersTrue: `left_two_no_hands_buggy.cfg`, `left_two_upto_buggy.cfg`, `left_two_no_counter_buggy.cfg`, `left_two_read_after_buggy.cfg`, `left_two_gone_quiet_buggy.cfg`, `left_two_later_ticks_buggy.cfg`, `left_two_settle_tick_buggy.cfg` |
 | `admit_room.tla` | 9 | What a refused op's "no room" rests on (reference/31, "Refusal and the pressure commit"; section below): ops and a migrate that share an epoch's room, the commit a refused one makes, and who is admitted after it. `AnswersTrue`, `ClaimStands`, `Ends`. | admit_room.cfg: 27,642 distinct states (three ops and a migrate); admit_room_live.cfg: 2,784 (`Ends`). | `admit_room_let_go_buggy.cfg`, `admit_room_no_commit_buggy.cfg`, `admit_room_mig_shared_buggy.cfg` (AnswersTrue), `admit_room_outside_buggy.cfg` (ClaimStands), `admit_room_mig_again_buggy.cfg` (Ends) |
+| `free_steps.tla` | 9 | The free of an orphan whose records fit no commit at once (reference/16, "A free in steps"; section below): steps with commits, opens by number, the creator's naming and crashes between them. `OpenWhole`, `NamedWhole`, `NoneLeaks`, `StepsFew`; liveness `Goes`. | free_steps.cfg: 1,304 distinct states (nine records, five writes an epoch, two fids, two crashes); free_steps_live.cfg: 981 (`Goes`). | `free_steps_no_raise_buggy.cfg`, `free_steps_raise_late_buggy.cfg` and `free_steps_asked_before_buggy.cfg` fire OpenWhole, `free_steps_keeps_hold_buggy.cfg` NamedWhole, `free_steps_own_first_buggy.cfg` NoneLeaks, `free_steps_one_by_one_buggy.cfg` StepsFew, `free_steps_whole_buggy.cfg` Goes |
 | `pool_order.tla` | T0.28 | What a request the pool has no room for is owed by its connection (reference/29, CF2-I9; section below): requests popped in order and run beside each other, closes that give room back, closes that write an attribute and requests that set several things, which have one try. `NoRoomIsAfterTheCloses`; liveness `AllAnswered`. | 26,485 distinct states (four requests, two workers, with the liveness; healthy). | `pool_order_no_retry_buggy.cfg`, `pool_order_looks_late_buggy.cfg`, `pool_order_attr_runs_buggy.cfg` (NoRoomIsAfterTheCloses), `pool_order_any_close_buggy.cfg` (AllAnswered) |
 | `writeback.tla` | 8 | The dirty buffer of one mount's inodes (reference/26): ranges written and not yet on disk, read first, flushed as fresh extents, promoted by a commit, lost by a crash. `ReadHidesFlushOrder`: a read returns the latest write whichever side of a flush it lies; `PaddrUniquenessAcrossCommitted`; `DroppedIsReported`: a run no flush can write is dropped, and its inode's next fsync reports it; `HeldIsNeverDropped`: never the bytes an inline file's move to extents took out of the committed state. | `writeback_small.cfg` 132010 distinct states; `writeback_seq3.cfg` 2246636; `writeback.cfg` (HEAVY) 224683205 | five: `drop_held`, `drop_silently`, `evict_silently`, `flush_reuses_paddr`, `read_skips_buffer` |
 | `btree.tla` | 9.6 | The metadata tree's incremental copy-on-write commit, one root over two leaves: only the dirty path is copied, the root is published last, a crash before it reverts, only unreachable nodes are freed (section below). | 144 distinct states | `btree_partial_cow_buggy.cfg`, `btree_early_publish_buggy.cfg`, `btree_over_free_buggy.cfg` |
@@ -71,7 +72,7 @@ chapter as specs get wider cross-reference tables).
 | `slate.tla` | 9 | The slate daemon's synthetic files (`docs/SLATE-DESIGN.md`): `/version` only grows, events are dispatched in the order written (`EventFIFO`), and `connected`, the socket and each panel's path change together (`ConnectionAtomic`, `PanelPathConsistent`). | 153 distinct states | `slate_version_decrements_buggy.cfg`, `slate_event_reorder_buggy.cfg`, `slate_connection_split_buggy.cfg`, `slate_disconnect_keeps_path_buggy.cfg` |
 
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
-(2026-12-22: 403 cfgs over 53 modules, 155 clean and 248 mutants and
+(2026-12-22: 412 cfgs over 54 modules, 157 clean and 255 mutants and
 witnesses; 52 HEAVY, 6 of them RELEASE). Each push runs every cfg but
 the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
 names and `TypeOK` alone, so the workers' order picks no other; a "fires X
@@ -2364,6 +2365,29 @@ not again in it; a migrate that asks after its commit in a shared pass only;
 and one that commits again instead, which may find every epoch full. Left
 out: the claim measured again after a commit, the deletes' reserve, and
 frees that give back their room in part.
+
+### `free_steps.tla` — an orphan too big for one commit
+
+An unlinked file nobody has open is freed with all that is keyed by its
+number. Where no epoch has room for that, it goes a few records at a time
+(reference/16, "A free in steps"). The model has one file of nine records,
+named or made without a name, and an epoch of five writes that others use
+too. Two fids walk to it, open it by the number they learnt, and close it.
+
+- `OpenWhole`: whoever has the file open reads all of it.
+- `NamedWhole`: a name never leads to a file some records of which are gone.
+- `NoneLeaks`: no commit holds records of a freed inode, for nothing would
+  find them after a crash.
+- `StepsFew`: a step takes at least half of what an epoch has room for.
+- `Goes`: an orphan goes in the end, or is named.
+
+The seven mutants: a step that leaves the generation as it is, one that
+raises it after the drops, and one that asks who holds the file before it
+takes the lock it raises under, each opened between two steps; the creator's
+hold kept, who then names what is left; the inode's own record freed first;
+one record a step; and all at once or not at all, as it was, where the
+orphan stays for ever. Left out: writes, which need an open fid, and an area
+with no room for one record's drop, whose orphan stays.
 
 ### `pool_order.tla` — a request with no room, behind the closes before it
 

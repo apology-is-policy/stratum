@@ -286,6 +286,10 @@ epoch. Of several ops refused in one epoch the first commits; the others
 find the epoch moved and ask before they commit again. A failed pressure
 commit wedges, as any failed commit does.
 
+The free of an orphan whose records fit no epoch at once goes in steps, each
+as many of them as an empty epoch takes, a commit between; its unlink takes
+the name alone (reference/16, "A free in steps"; `free_steps.tla`).
+
 What an op finds out inside its span, where no commit can run -- the
 records an earlier tenant left under a reused inode number
 (`fs_clean_reused_ino_locked`) -- is asked for there, and refused, once more
