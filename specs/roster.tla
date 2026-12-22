@@ -231,8 +231,8 @@ MaxT == 2 + MaxCommits + MaxAdds + MaxRemoves
 MaxOf(S) == CHOOSE x \in S : \A y \in S : y <= x
 MinOf(S) == CHOOSE x \in S : \A y \in S : x <= y
 
-Phase == {"Down", "Idle", "Res", "FinNew", "Fin", "Level", "Claim", "CRes",
-          "CFin"}
+Phase == {"Down", "Idle", "Res", "FinNew", "Fin", "Rest", "Level", "Claim",
+          "CRes", "CFin"}
 
 VARIABLES
     ring,       \* [Dev -> [1..MaxGen -> 0..MaxC]]: each ring slot's content
@@ -385,9 +385,32 @@ Unsure(X, H, g) ==
               I == IF ScanReadsAll THEN H ELSE H \cap X
           IN  Possible(R, I, g, c) - Cardinality(HidAt(R, I, g)) < Q(R)
 AnyAt(X, H, g) == PossAt(X, H, g) # {} \/ Unseen(X, H, g)
+\* OPEN-BUGS (fa), quorum.tla RestsAtFinal: a quorum of X holds, as read, a final of the
+\* newest gen shown, whichever roster it carries, and none may stand unseen two above:
+\* what was acknowledged one above, if anything, is a claim or a reservation of its tree.
+\* The pick passes over that gen, and the open claims twice (RestTwice). Off here, on in
+\* roster_rest.tla. RestsOwn: X's own final only (roster_rest_own_buggy).
+RestsOn(X, H, own) ==
+    LET n == NewestRead(X, H)
+        I == IF ScanReadsAll THEN H ELSE H \cap X
+    IN  /\ Cardinality(X) > 1 /\ n > 0 /\ n + 2 <= MaxGen
+        /\ \A d \in I : RingReads(d) => Slot(d, n + 1) = 0
+        /\ \E c \in HeldAt(X, H, n) :
+              /\ IsFinal(c) /\ Cardinality(HoldersOf(X, H, n, c)) >= Q(X)
+              /\ own => croster[c] = X
+        /\ Cardinality(Unk(X, H)) + Cardinality(HidAt(X, H, n + 2)) < Q(X)
+RestsAtFinal(X, H) == RestsOn(X, H, FALSE)
+RestsOwn(X, H) == RestsOn(X, H, TRUE)
+RestsNever(X, H) == FALSE
+Rests(X, H) == RestsNever(X, H)
+RestTwice == TRUE
 TopG(X, H) ==
     MaxOf({ g \in VQG(X, H)..LookTo(X, H) :
-              g = VQG(X, H) \/ AnyAt(X, H, g) })
+              \/ g = VQG(X, H)
+              \/ AnyAt(X, H, g) /\ ~(g = NewestRead(X, H) + 1 /\ Rests(X, H)) })
+\* The open that takes gen a passes over one a commit may stand at.
+PassesOver(X, H, a) ==
+    a = NewestRead(X, H) /\ a < MaxGen /\ Rests(X, H) /\ AnyAt(X, H, a + 1)
 PickGen(X, H) == IF NewestPossible THEN TopG(X, H) ELSE VQG(X, H)
 \* (ej) The gen whose content the open mounts: a when a content there
 \* could have been acknowledged, else the newest gen below a where one
@@ -729,15 +752,19 @@ MountAs(X, a, c, ro) ==
     /\ UNCHANGED <<ring, next_t, s_fc, added, adds, removes, commits, pub_g,
                    pub_c, damaged, faults, ident, swaps, quiet>>
 
-\* The leveling: the session takes <<a, c>> under X and writes c at a.
-LevelAs(X, a, c) ==
-    /\ a + 1 <= MaxGen
-    /\ bad_lost' = (bad_lost \/ a < pub_g \/ CGen(c) < pub_g
-                    \/ (CGen(c) = pub_g /\ ~SameTree(c, pub_c)))
+\* The leveling: the session takes <<a, c>> under X and writes c at a. At rest it may
+\* have passed over an acknowledged claim of c's own tree (PassesOver).
+LevelAs(X, a, c, rest) ==
+    /\ a + (IF rest /\ RestTwice THEN 2 ELSE 1) <= MaxGen
+    /\ bad_lost' = (bad_lost
+                    \/ IF rest THEN \/ a + 1 < pub_g
+                                    \/ a <= pub_g /\ ~SameTree(c, pub_c)
+                       ELSE \/ a < pub_g \/ CGen(c) < pub_g
+                            \/ (CGen(c) = pub_g /\ ~SameTree(c, pub_c)))
     /\ bad_damaged' = (bad_damaged \/ ctree[c] \in damaged)
     /\ opens' = opens + 1
     /\ s_roster' = X /\ s_next' = X /\ s_auth' = a /\ s_tree' = ctree[c]
-    /\ s_gen' = a /\ phase' = "Level"
+    /\ s_gen' = a /\ phase' = IF rest /\ RestTwice THEN "Rest" ELSE "Level"
     /\ IF CGen(c) = a THEN s_c' = c /\ UNCHANGED <<croster, ctree, next_c>>
        ELSE /\ s_c' = next_c /\ next_c' = next_c + 1
             /\ croster' = [croster EXCEPT ![next_c] = X]
@@ -752,7 +779,7 @@ LevelAs(X, a, c) ==
 \* was mounted on. A roster of one has no other device to level.
 OpenAs(X, H, p) ==
     IF LevelLeans /\ ~Leans(X, H, p) /\ Cardinality(X) > 1
-    THEN LevelAs(X, p[1], p[2])
+    THEN LevelAs(X, p[1], p[2], PassesOver(X, H, p[1]))
     ELSE MountAs(X, p[1], p[2], Leans(X, H, p))
 
 \* A plain open handed any roster an uberblock ever carried.
@@ -799,11 +826,11 @@ DeadOpen(X) ==
                /\ UNCHANGED <<dead, back>>
                /\ IF \/ DeadLevels /\ Leans(X, H, p)
                      \/ LevelLeans /\ Cardinality(X) > 1
-                  THEN LevelAs(X, p[1], p[2])
+                  THEN LevelAs(X, p[1], p[2], PassesOver(X, H, p[1]))
                   ELSE MountAs(X, p[1], p[2], FALSE)
 
 WriteLevel(d) ==
-    /\ phase = "Level" /\ d \in s_roster \ faulted
+    /\ phase \in {"Rest", "Level"} /\ d \in s_roster \ faulted
     /\ ring[d][s_gen] # s_c
     /\ Write(d)
     /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_next,
@@ -811,14 +838,16 @@ WriteLevel(d) ==
                    opens, commits, pub_g, pub_c, damaged, faulted, faults,
                    dead, s_dead, back, ident, swaps, quiet, bad_lost, bad_damaged>>
 
-\* A quorum of the roster holds c at a: the claim at a + 1, under VQG + 1.
+\* A quorum of the roster holds c at a: the claim at a + 1, under VQG + 1; and where the
+\* pool rested the first of two, which the second takes for its level.
 CheckLevel ==
-    /\ phase = "Level"
+    /\ phase \in {"Rest", "Level"}
     /\ Cardinality({ d \in s_roster : ring[d][s_gen] = s_c }) >= Q(s_roster)
     /\ croster' = [croster EXCEPT ![next_c] = s_roster]
     /\ ctree' = [ctree EXCEPT ![next_c] = s_tree]
     /\ s_c' = next_c /\ next_c' = next_c + 1
-    /\ s_gen' = s_gen + 1 /\ phase' = "Claim"
+    /\ s_gen' = s_gen + 1
+    /\ phase' = IF phase = "Rest" THEN "Level" ELSE "Claim"
     /\ UNCHANGED <<ring, next_t, s_roster, s_next, s_auth, s_tree, s_fc,
                    added, adds, removes, opens, commits, pub_g, pub_c,
                    damaged, faulted, faults, dead, s_dead, back, ident, swaps, quiet,
@@ -918,7 +947,7 @@ WriteTargets ==
     CASE phase = "Res"    -> croster[s_c]
       [] phase = "FinNew" -> s_next \ s_roster
       [] phase = "Fin"    -> FinTargets
-      [] phase \in {"Level", "Claim", "CRes", "CFin"} -> s_roster
+      [] phase \in {"Rest", "Level", "Claim", "CRes", "CFin"} -> s_roster
       [] OTHER            -> {}
 
 \* A crash in the write of one of a slot's copies (MaxTorn), the slot read
