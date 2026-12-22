@@ -8080,12 +8080,14 @@ STM_TEST(sync_multi_scan_roster_answers_a_pool_that_removed_four) {
     STM_ASSERT_EQ(g, 3u);
     STM_ASSERT_EQ(live, 4u);
 
-    stm_bdev *h04[2] = { b[0], b[4] };
-    stm_bdev *const sets[3][5] = { { b[0], b[4] }, { b[0] },
-                                   { b[0], b[1], b[2], b[3], b[4] } };
-    const size_t nset[3] = { 2, 1, 5 };
-    (void)h04;
-    for (int k = 0; k < 3; k++) {
+    /* Handed device 4 last with its slots around gen 9 torn: it was the pool's until
+     * gen 3, and with devices 1 to 3 gone the four it names cannot answer. That is no
+     * roster the pool had at gen 8 (review ex r5; roster_left_names_buggy.cfg). */
+    stm_bdev *const sets[4][5] = { { b[0], b[4] }, { b[0] },
+                                   { b[0], b[1], b[2], b[3], b[4] }, { b[0], b[4] } };
+    const size_t nset[4] = { 2, 1, 5, 2 };
+    for (int k = 0; k < 4; k++) {
+        for (uint64_t t = 8; k == 3 && t <= 11; t++) tear_copies(b[4], t, STM_UB_COPIES);
         stm_pool_open_opts po;
         uint64_t auth = 0;
         stm_status st = stm_sync_scan_roster(sets[k], nset[k], NULL, &po, &auth);
@@ -12327,10 +12329,13 @@ STM_TEST(sync_multi_a_pool_of_one_never_opens_a_cut_adds_freed_tree) {
  * is freed. Device 2 goes, and device 1's slot of the claim is damaged, or that and
  * the one before: past what three tolerate, and no open may mount that tree. By the
  * newest it shows, two gens below, device 1 did not name the three, and the two
- * answered (review ex r4 P2-3; roster_two_names_buggy.cfg). A slot of the device
- * removed that does not read names a roster too, and refuses nothing by itself. */
-STM_TEST(sync_multi_damaged_slots_name_the_roster_they_may_hold) {
-    enum { CLAIM, BOTH, ACKED, LEGS };
+ * answered (review ex r4 P2-3; roster_two_names_buggy.cfg). What does is the three's
+ * reservation, still under the final on device 0; and where that slot does not read
+ * either (BELOW), that nothing shows whose the gen under it was
+ * (roster_two_below_buggy.cfg). A slot of the device removed that does not read
+ * refuses nothing by itself. */
+STM_TEST(sync_multi_the_gen_under_a_final_names_the_roster_before_it) {
+    enum { CLAIM, BOTH, BELOW, ACKED, LEGS };
     for (int leg = 0; leg < LEGS; leg++) {
         stm_bdev *b[6] = {0};
         uint64_t dp = 0, auth = 0;
@@ -12363,9 +12368,11 @@ STM_TEST(sync_multi_damaged_slots_name_the_roster_they_may_hold) {
         STM_ASSERT(holds_gen(b[0], 3) && holds_gen(b[1], 3) && holds_gen(b[2], 3));
         STM_ASSERT(q4_root(b[0], 3) != q4_root(b[1], 3));
         tear_copies(b[1], 3, STM_UB_COPIES);
-        if (leg == BOTH) tear_copies(b[1], 2, STM_UB_COPIES);
-        STM_ASSERT(scan_says(leg == BOTH ? "slots of 2 and 3 damaged"
-                                         : "slot of 3 damaged",
+        if (leg != CLAIM) tear_copies(b[1], 2, STM_UB_COPIES);
+        if (leg == BELOW) tear_copies(b[0], 2, STM_UB_COPIES);
+        STM_ASSERT(scan_says(leg == CLAIM  ? "slot of 3 damaged"
+                             : leg == BOTH ? "slots of 2 and 3 damaged"
+                                           : "and the final's of 2",
                              b, 2, &slots, &auth) != STM_OK);
         v5_close(3, b);
     }
@@ -12379,7 +12386,7 @@ STM_TEST(sync_multi_an_open_leaves_another_pools_device_unsettled) {
     stm_bdev *b[3] = {0};
     v5_open("taken", 3, b);
     stm_pool *p = NULL;
-    stm_alloc *a = NULL, *a2 = NULL;
+    stm_alloc *a = NULL;
     stm_sync *s = v5_sync(2, b, &p, &a);                           /* 1 */
     drop_sync(&s);
     drop_alloc(&a);
@@ -12393,8 +12400,10 @@ STM_TEST(sync_multi_an_open_leaves_another_pools_device_unsettled) {
         o.beside_count = leg == 0 ? 1u : STM_POOL_DEVICES_MAX;
         for (size_t i = 0; i < o.beside_count; i++) o.beside[i] = b[2];
         if (leg == 0) {
-            STM_ASSERT_OK(stm_alloc_create(b[2], other, du, TEST_BOOTSTRAP_BYTES, &a2));
-            drop_alloc(&a2);
+            STM_ASSERT_OK(stm_sb_join_device(b[2], other, du));
+            stm_dev_identity id;
+            STM_ASSERT_OK(stm_sb_identity_read(b[2], &id));
+            STM_ASSERT_EQ(stm_load_le64(id.id_pool_uuid[0]), other[0]);
             STM_ASSERT_OK(stm_bdev_write(b[2], TEST_DEVICE_BYTES / 2u, data,
                                          sizeof data));
             stm_bdev_inject_fail_after(b[2], 1);

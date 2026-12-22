@@ -3809,14 +3809,22 @@ static stm_status sync_cut_by_a_handle(const sync_scan_work *w, uint64_t g,
 
 /* roster.tla Poisons, "acknamed" (vote 164): roster tried[y], whose pick
  * refused, refuses the scan when an uberblock carrying it other than the
- * answer `c` could have been acknowledged at gen amax or above, and a
- * handle's newest uberblock carries it at amax - 1 or above, or may: the newest it
- * shows does, and a slot of a gen from there to the last asked does not read. (By
- * the newest shown alone, a remove from three to two cut, the three's claim
- * acknowledged on the other two, one of them gone and the other's slots of its last
- * two gens damaged: the three were not named, and the two mounted the final's
- * freed tree. roster_two_names_buggy.cfg.) No handle is
- * past amax + 1 here, so no device read shows a gen above it. A slot of a
+ * answer `c` could have been acknowledged at gen amax or above, and it may be the
+ * roster the pool had at amax - 1 or since: a handle holds an uberblock of such a gen
+ * that carries it, in any slot; or c is a final and no handle shows what stood at the
+ * gen below it, which a final follows by one, its own roster's or, where it changed
+ * the roster, the one before.
+ *
+ * By the newest a handle shows alone, a remove from three to two cut, the three's
+ * claim acknowledged on the other two, one of them gone and the other's last slots
+ * damaged, the three were not named, though the device with the final held their
+ * reservation under it, and the two mounted the final's freed tree
+ * (roster_two_names_buggy.cfg). Named by a slot that does not read, of a handle whose
+ * newest shown carries the roster, a device away while the pool added one and removed
+ * another held that against it: its old roster, a member of it gone for good, refused
+ * every open (roster_left_names_buggy.cfg).
+ *
+ * No handle is past amax + 1 here, so no device read shows a gen above it. A slot of a
  * gen that does not read (torn, unsettled) is an unknown vote at that gen,
  * and with the unknown votes such slots can hold a commit no device shows:
  * at amax + 2 too, and one above it left the same there (sync_pick_canonical,
@@ -3852,20 +3860,21 @@ static stm_status sync_poisons(const sync_scan_work *w, size_t y,
         if (!map[i]) unread++;
     }
     const uint64_t last = amax + 1u + (live > 1);
-    bool named = false;
+    bool named = false, below = amax <= 1u;     /* a content of amax - 1 is shown */
     for (size_t k = 0; k < w->ndevs && !named; k++) {
-        if (!w->best[k].valid || !sync_ub_picks_as(&w->best[k].ub, &t->r, dev))
-            continue;
-        uint64_t g = stm_load_le64(w->best[k].ub.ub_gen);
-        named = g + 1u >= amax;
-        for (g = g + 2u > amax ? g + 1u : amax - 1u; g <= last && !named; g++) {
+        if (!w->best[k].valid) continue;
+        named = stm_load_le64(w->best[k].ub.ub_gen) + 1u >= amax &&
+                sync_ub_picks_as(&w->best[k].ub, &t->r, dev);
+        for (uint64_t g = amax > 1u ? amax - 1u : amax; g <= last && !named; g++) {
             stm_uberblock u;
             const stm_status gr = stm_sb_gen_read(w->devs[k], g, &u, NULL);
             if (gr == STM_EBADVERSION) return gr;
-            named = gr != STM_OK && gr != STM_ENOENT;
+            if (gr != STM_OK) continue;
+            below = below || g < amax;
+            named = sync_ub_picks_as(&u, &t->r, dev);
         }
     }
-    if (!named) return STM_OK;
+    if (!named && (below || !sync_ub_is_final(c))) return STM_OK;
     size_t quorum = live / 2u + 1u;
     if (unread >= quorum) {
         *out = true;
@@ -3956,8 +3965,8 @@ static void sync_read_the_medium(stm_bdev *const dev[], size_t n)
  * commit at the answer's gen or above: an uberblock carrying it other than
  * the answer could have been acknowledged there (its unknown votes alone a
  * quorum, or held by devices read, with the unknown votes, reaching its
- * quorum), and a handle's newest uberblock carries it at that gen less one
- * or above, or may (sync_poisons). Ignoring every refusal lost an acknowledged
+ * quorum), and it may be the roster the pool had at that gen less one or
+ * since (sync_poisons). Ignoring every refusal lost an acknowledged
  * commit before the own-roster rule and the settled tie
  * (roster_nopoison_buggy.cfg sets OwnRoster and SettleTies FALSE); with
  * them it mounts a freed tree on a pool of two

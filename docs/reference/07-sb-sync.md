@@ -1391,13 +1391,17 @@ commit at the answer's gen or above (roster.tla Poison "acknamed",
   alone are a quorum of it, or devices read hold one at that gen and,
   with the unknown votes and the devices whose copies of that gen read
   neither blank nor valid, reach its quorum; and
-- a handle's newest uberblock carries it at the answer's gen less one or
-  above, or may: the newest it shows does, and a slot of a gen from there to the last
-  asked does not read. By the newest shown alone, three devices whose remove of one
-  was cut, their claim acknowledged on the other two, one of those gone and the
-  other's last two slots damaged, were not named, and the two mounted the final's
-  freed tree (roster_two_names_buggy.cfg, test
-  damaged_slots_name_the_roster_they_may_hold). A device that kept its identity and
+- it may be the roster the pool had at the answer's gen less one or since: a handle
+  holds an uberblock of such a gen that carries it, in any slot; or the answer is a
+  final and no handle shows an uberblock of the gen below it. By the newest each handle
+  shows alone, three devices whose remove of one was cut, their claim acknowledged on
+  the other two, one of those gone and the other's last two slots damaged, were not
+  named, though the device with the final held their reservation under it, and the two
+  mounted the final's freed tree (roster_two_names_buggy.cfg, test
+  the_gen_under_a_final_names_the_roster_before_it). A slot that does not read says
+  nothing here: taken for what the device's newest carries, a device away while the pool
+  added one device and removed another refused every open when it was back with such a
+  slot (roster_left_names_buggy.cfg). A device that kept its identity and
   whose every slot is damaged names nothing: with it and one of the other two gone,
   the final's tree is mounted there still. The disks handed in are then those of a
   pair, one ring of which was lost, and that pair opens.

@@ -476,21 +476,29 @@ MayAckAt(Y, SH, g, c) ==
           /\ ~CutPast(SH, g, c2)
 MayAckFrom(Y, SH, amax, c) ==
     \E g \in amax..MaxGen : MayAckAt(Y, SH, g, IF g = amax THEN c ELSE 0)
-\* A handle's newest uberblock carries Y at amax - 1 or above, or may: the newest it
-\* shows does, and a slot of a gen from there to amax + 2 does not read. NamedShown: by
-\* what it shows alone (roster_two_names_buggy).
-NamedShown(SH, Y, amax) == \E g \in NamedAt(SH, Y) : g + 1 >= amax
-NamedNear(SH, Y, amax) ==
+\* Y may be the roster the pool had at amax - 1 or since: a handle holds a content of
+\* such a gen that carries it, in any slot (NamedHeld alone: roster_two_below_buggy); or
+\* c is a final and no handle shows a content of the gen below it. Not by the newest a
+\* handle shows alone (NamedShown, roster_two_names_buggy), nor by a slot that does not
+\* read, of a handle whose newest carries Y (NamedHidden, roster_left_names_buggy).
+NamedShown(SH, Y, amax, c) == \E g \in NamedAt(SH, Y) : g + 1 >= amax
+NamedHeld(SH, Y, amax, c) ==
+    \E d \in SH : \E g \in 1..MaxGen :
+        g + 1 >= amax /\ Slot(d, g) # 0 /\ croster[Slot(d, g)] = Y
+NamedNear(SH, Y, amax, c) ==
+    \/ NamedHeld(SH, Y, amax, c)
+    \/ IsFinal(c) /\ amax > 1 /\ \A d \in SH : Slot(d, amax - 1) = 0
+NamedHidden(SH, Y, amax, c) ==
     \/ \E g \in NamedAt(SH, Y) : g + 1 >= amax
     \/ \E d \in SH : /\ HasUb(d) /\ croster[Newest(d)] = Y
                      /\ \E g \in (DevGen(d) + 1)..MaxGen :
                            Hid(d, g) /\ g + 1 >= amax /\ g <= amax + 2
 Poisons(SH, Y, amax, c) ==
     CASE Poison = "all"      -> High(Y, SH) >= amax
-      [] Poison = "named"    -> High(Y, SH) >= amax /\ NamedNear(SH, Y, amax)
+      [] Poison = "named"    -> High(Y, SH) >= amax /\ NamedNear(SH, Y, amax, c)
       [] Poison = "ack"      -> MayAckFrom(Y, SH, amax, c)
       [] Poison = "acknamed" -> MayAckFrom(Y, SH, amax, c)
-                                /\ NamedNear(SH, Y, amax)
+                                /\ NamedNear(SH, Y, amax, c)
       [] OTHER               -> FALSE
 
 \* The scan's answer: {} refuses, else one <<roster, gen, content>>. Each
