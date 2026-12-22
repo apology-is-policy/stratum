@@ -2275,8 +2275,8 @@ any fid of any connection has it open, and the last clunk frees it.
   mount's seed scan finds them.
 
 `OpenFidKeepsInode`: an open fid's inode is alive and of its generation.
-`OrphanHeldOrLeft`: an orphan is open, being created or unlinked, or in
-`left`. The nine mutants are one missing step each: the unlink frees
+`OrphanHeldOrLeft`: an orphan is open (by a fid, or a Tlcreate whose fid is
+not bound yet) or in `left`. The nine mutants are one missing step each: the unlink frees
 whatever is open; the count is one connection's; the write trusts the look
 before it; Tlcreate counts at the bind; the sweep does not look; the last
 clunk, or a detach, leaves the orphan to nobody; the unlink that finds the
