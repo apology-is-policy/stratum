@@ -76,6 +76,9 @@ typedef struct stm_fs_pool_test_hooks {
     void  *arg;
 } stm_fs_pool_test_hooks;
 
+/* The table is the caller's, and lives until no connection served under it is left.
+ * After a stop that is not known (serve.c leaves a worker in its read, which looks at
+ * the table when its client goes): such a table is static. NULL: no hooks. */
 void stm_fs_pool_set_test_hooks(const stm_fs_pool_test_hooks *hooks);
 
 /* One client's connection as a stop sees it (serve.c). NULL for a caller that has

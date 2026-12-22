@@ -46,6 +46,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,12 +56,19 @@
 /* Test hooks.                                                            */
 /* ────────────────────────────────────────────────────────────────────── */
 
-static stm_fs_pool_test_hooks g_test_hooks; /* zero-init: no hooks */
+static const stm_fs_pool_test_hooks g_no_hooks;
+static _Atomic(const stm_fs_pool_test_hooks *) g_test_hooks = &g_no_hooks;
 
 void stm_fs_pool_set_test_hooks(const stm_fs_pool_test_hooks *hooks)
 {
-    if (hooks) g_test_hooks = *hooks;
-    else       memset(&g_test_hooks, 0, sizeof g_test_hooks);
+    atomic_store_explicit(&g_test_hooks, hooks ? hooks : &g_no_hooks,
+                          memory_order_release);
+}
+
+/* One table for the whole of a call: another may be set beside it. */
+static inline const stm_fs_pool_test_hooks *test_hooks(void)
+{
+    return atomic_load_explicit(&g_test_hooks, memory_order_acquire);
 }
 
 /* ────────────────────────────────────────────────────────────────────── */
@@ -143,8 +151,8 @@ static void pool_latch_dead_locked(fs_pool *p, stm_status rc)
     if (!p->dead) {
         p->dead     = true;
         p->fatal_rc = rc;
-        if (g_test_hooks.on_fatal)
-            g_test_hooks.on_fatal(g_test_hooks.arg, rc);
+        const stm_fs_pool_test_hooks *h = test_hooks();
+        if (h->on_fatal) h->on_fatal(h->arg, rc);
     }
     pthread_cond_broadcast(&p->work_cv);
     pthread_cond_broadcast(&p->slot_cv);
@@ -188,9 +196,9 @@ static bool pool_older_clunk_locked(const fs_pool *p, uint64_t seq)
 /* Wait for them. False: the connection has died. */
 static bool pool_await_older_clunks(fs_pool *p, const pool_slot *sl)
 {
+    const stm_fs_pool_test_hooks *h = test_hooks();
     pool_lock(p);
-    if (g_test_hooks.on_order_wait)
-        g_test_hooks.on_order_wait(g_test_hooks.arg, sl->tag);
+    if (h->on_order_wait) h->on_order_wait(h->arg, sl->tag);
     while (pool_older_clunk_locked(p, sl->seq))
         pthread_cond_wait(&p->slot_cv, &p->mu);
     const bool alive = !p->dead;
@@ -286,8 +294,8 @@ static void *pool_worker_main(void *arg)
             pool_slot_done_locked(p, sl);
             continue;   /* holding mu */
         }
-        if (g_test_hooks.pre_handle)
-            g_test_hooks.pre_handle(g_test_hooks.arg, sl->tag, sl->type);
+        const stm_fs_pool_test_hooks *h = test_hooks();
+        if (h->pre_handle) h->pre_handle(h->arg, sl->tag, sl->type);
 
         {
             uint32_t   rlen = 0;
@@ -546,8 +554,8 @@ static int pool_handle_flush(fs_pool *p, const uint8_t *frame,
             /* It ran, or is running: its reply goes out, and the
              * Rflush below waits for the slot to drain so it follows
              * that reply (CF2-I2). */
-            if (g_test_hooks.on_flush_wait)
-                g_test_hooks.on_flush_wait(g_test_hooks.arg, oldtag);
+            const stm_fs_pool_test_hooks *h = test_hooks();
+            if (h->on_flush_wait) h->on_flush_wait(h->arg, oldtag);
             while (sl->state != SLOT_FREE && !p->dead)
                 pthread_cond_wait(&p->slot_cv, &p->mu);
         }
@@ -875,9 +883,9 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
          * signal that restores dispatch: buffered bytes mean the
          * client has pipelined, so this op overlaps with the burst
          * behind it. */
+        const stm_fs_pool_test_hooks *h = test_hooks();
         if (p->n_inflight == 0 && !next_pending && !p->dead
-            && !(g_test_hooks.force_dispatch
-                 && g_test_hooks.force_dispatch(g_test_hooks.arg))) {
+            && !(h->force_dispatch && h->force_dispatch(h->arg))) {
             uint32_t need = p->resp_need;
             pool_unlock(p);
 
@@ -893,8 +901,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
                     pool_unlock(p);
                     break;
                 }
-                if (g_test_hooks.pre_handle)
-                    g_test_hooks.pre_handle(g_test_hooks.arg, tag, type);
+                if (h->pre_handle) h->pre_handle(h->arg, tag, type);
 
                 uint32_t   rlen = 0;
                 stm_status hrc  = stm_9p_server_handle(p->srv, frame, size,

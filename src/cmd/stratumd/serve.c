@@ -368,13 +368,14 @@ static void conn_serves(stratumd_conn *c, stratumd_served served);
 static void conn_give_up(stratumd_conn *c, stratumd_served served);
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-void (*stm_stratumd_test_in_request)(uint8_t type) = NULL;
+void (*_Atomic stm_stratumd_test_in_request)(uint8_t type) = NULL;
 #endif
 
 static void test_in_request(uint8_t type)
 {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (stm_stratumd_test_in_request) stm_stratumd_test_in_request(type);
+    void (*at_work)(uint8_t) = stm_stratumd_test_in_request;
+    if (at_work) at_work(type);
 #else
     (void)type;
 #endif
@@ -734,7 +735,7 @@ static void conn_give_up(stratumd_conn *c, stratumd_served served)
 }
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-bool stm_stratumd_test_one_descriptor = false;
+atomic_bool stm_stratumd_test_one_descriptor = false;
 void (*stm_stratumd_test_before_publish)(void) = NULL;
 #endif
 
