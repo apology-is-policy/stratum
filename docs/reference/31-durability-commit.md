@@ -229,7 +229,7 @@ lean on them):
 | INV-1 | A commit never fails for space on device 0's bootstrap once its ops were admitted. |
 | INV-2 | After any committed state reached by admitted ops, a minimal delete is admissible: a full area can always be cut down. |
 | INV-3 | `stm_btree_engine_commit_bound(debt, claim)` is at least the nodes the engine's commit writes, for every tree the engine's API builds (both write paths refuse a key over `STM_BTNODE_MSG_KEY_MAX`, so a leaf split promotes no longer key than the bound prices) and every claim; `stm_btree_engine_debt_after` bounds the post-commit shape (24-btree-engine.md). |
-| INV-4 | An admitted op is never refused later in its span, and an op refused with `STM_ENOSPC` has mutated nothing -- two stated exceptions below. |
+| INV-4 | An admitted op is never refused later in its span, and an op refused with `STM_ENOSPC` has mutated nothing -- three stated exceptions below. |
 | INV-5 | The allocator's view (available nodes, whole groups, holes) never overstates what placement hands out inside a commit window (05-bootstrap-alloc.md). |
 
 **Epochs and claims.** An epoch is the span between two commits.
@@ -329,7 +329,11 @@ path. A pass the commit bought no step takes one, alone, under the lock it
 commits under: another writer may have filled the epoch between the commit
 and the pass, and only a step refused there is the pool's answer.
 
-**The two stated exceptions to INV-4.** Unlink's name-back after a failed
+**The three stated exceptions to INV-4.** The free of an orphan nobody holds
+that goes in steps may be refused after some of them: the orphan has fewer
+records, and nobody can open it (reference/16, "A free in steps"). Only
+`stm_fs_unlink_anon` called for such a one answers that `STM_ENOSPC`.
+Unlink's name-back after a failed
 inode decrement, and rename's restore after a failed second half
 (`fs_rename_restore_claimed`), admit inside the span they repair
 (`fs_admit_in_span`). Claiming them up front would cost every unlink 64

@@ -607,12 +607,14 @@ typedef enum {
  * A scan that fails is given up: the rest of its orphans wait for the next
  * one from the start, or the next mount.
  * stm_inode_left_any says, lock-free, whether any dataset lists one;
- * stm_inode_left_freed counts those sweeps have freed or found freed.
+ * stm_inode_left_freed counts those sweeps have freed or found freed, and
+ * the steps of a free that dropped records (stm_inode_left_went).
  */
 STM_MUST_USE
 bool stm_inode_left_any(const stm_inode_index *idx);
 STM_MUST_USE
 uint64_t stm_inode_left_freed(const stm_inode_index *idx);
+void stm_inode_left_went(stm_inode_index *idx);
 STM_MUST_USE
 stm_status stm_inode_left_next(stm_inode_index *idx, uint64_t dataset_id,
                                stm_inode_left_sweep *sw, uint64_t *out_ino);
@@ -726,7 +728,7 @@ stm_status stm_inode_lookup_concurrent(const stm_inode_index *idx,
  * not the caller — the caller-provided si_cvers is ignored; Set
  * preserves the stored value across a no-op and bumps it by one on a
  * real (non-elided) write. si_gen stays the caller-matched lifecycle
- * generation (only the allocator bumps it, on reuse).
+ * generation (a reuse raises it, and stm_inode_orphan_doom).
  *
  * Refusals:
  *   - NULL idx OR NULL in_value (STM_EINVAL).

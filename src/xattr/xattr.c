@@ -1271,13 +1271,14 @@ typedef struct {
     uint64_t  *probes;
     size_t     n;
     size_t     cap;
+    size_t     max;                     /* no more than these, from the first */
+    uint64_t   blocks;                  /* their values' spill blocks */
     stm_status err;
 } xa_drop_ctx;
 
 static int xa_drop_cb(const void *k, size_t klen,
                       const void *v, size_t vlen, void *ctx_) {
-    (void)v;                                /* drop reads keys only */
-    (void)vlen;
+    (void)v;
     xa_drop_ctx *c = ctx_;
     uint64_t ino = 0, probe = 0;
     stm_status ks = xa_decode_key(k, klen, &ino, &probe);
@@ -1296,14 +1297,15 @@ static int xa_drop_cb(const void *k, size_t klen,
         c->cap    = new_cap;
     }
     c->probes[c->n++] = probe;
-    return 0;
+    c->blocks += stm_btree_engine_spill_blocks(klen, vlen);
+    return c->n >= c->max;
 }
 
-/* Collect every record keyed under (ds, ino, *) into `c`. Caller
+/* Collect the first `max` records keyed under (ds, ino, *) into `c`. Caller
  * holds the index lock. On a failure `c` holds no
  * buffer. */
 static stm_status xa_collect_locked(stm_btree_engine *eng, uint64_t ino,
-                                   xa_drop_ctx *c)
+                                    size_t max, xa_drop_ctx *c)
 {
     uint8_t lo[XA_KEY_LEN], hi[XA_KEY_LEN];
     stm_status k1 = xa_encode_key(ino, 0u,         lo);
@@ -1322,7 +1324,8 @@ static stm_status xa_collect_locked(stm_btree_engine *eng, uint64_t ino,
         return STM_ENOMEM;
     }
     free(c->probes);
-    *c = (xa_drop_ctx){ .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
+    *c = (xa_drop_ctx){ .max = max, .err = STM_OK };
+    if (max == 0u) return STM_OK;
     stm_status ss = stm_btree_engine_scan_range_or_lock(eng, ebr,
                                                         lo, XA_KEY_LEN,
                                                         hi, XA_KEY_LEN,
@@ -1366,7 +1369,7 @@ stm_status stm_xattr_drop_some(stm_xattr_index *idx,
     }
 
     xa_drop_ctx c = { .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
-    stm_status ss = xa_collect_locked(eng, ino, &c);
+    stm_status ss = xa_collect_locked(eng, ino, max, &c);
     if (ss != STM_OK) {
         must_unlock(idx_lock(idx));
         return ss;
@@ -1378,7 +1381,6 @@ stm_status stm_xattr_drop_some(stm_xattr_index *idx,
      * progress is durable from the engine's view, retried at the
      * next sync). The caller wedges the fs on any sync error
      * (R154 doctrine), preserving consistency. */
-    if (c.n > max) c.n = max;
     for (size_t i = 0; i < c.n; i++) {
         stm_status ds = xa_engine_del(idx, dataset_id, ino, c.probes[i]);
         if (ds != STM_OK) {
@@ -1400,9 +1402,10 @@ stm_status stm_xattr_some_keys(stm_xattr_index *idx,
                                uint64_t dataset_id, uint64_t ino,
                                size_t max, uint8_t lo[STM_XATTR_RECORD_KEY_BYTES],
                                uint8_t hi[STM_XATTR_RECORD_KEY_BYTES],
-                               size_t *out_n) {
-    if (!idx || !lo || !hi || !out_n) return STM_EINVAL;
+                               size_t *out_n, uint64_t *out_blocks) {
+    if (!idx || !lo || !hi || !out_n || !out_blocks) return STM_EINVAL;
     *out_n = 0;
+    *out_blocks = 0;
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
 
     must_lock(idx_lock(idx));
@@ -1417,12 +1420,14 @@ stm_status stm_xattr_some_keys(stm_xattr_index *idx,
         return es == STM_ENOENT ? STM_OK : es;
     }
     xa_drop_ctx c = { .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
-    stm_status ss = xa_collect_locked(eng, ino, &c);
-    const size_t n = c.n < max ? c.n : max;
-    if (ss == STM_OK && n != 0u) {
+    stm_status ss = xa_collect_locked(eng, ino, max, &c);
+    if (ss == STM_OK && c.n != 0u) {
         ss = xa_encode_key(ino, 0u, lo);
-        if (ss == STM_OK) ss = xa_encode_key(ino, c.probes[n - 1u], hi);
-        if (ss == STM_OK) *out_n = n;
+        if (ss == STM_OK) ss = xa_encode_key(ino, c.probes[c.n - 1u], hi);
+        if (ss == STM_OK) {
+            *out_n = c.n;
+            *out_blocks = c.blocks;
+        }
     }
     free(c.probes);
     must_unlock(idx_lock(idx));
@@ -1431,9 +1436,10 @@ stm_status stm_xattr_some_keys(stm_xattr_index *idx,
 
 stm_status stm_xattr_records_for_ino(stm_xattr_index *idx,
                                      uint64_t dataset_id, uint64_t ino,
-                                     size_t *out_n) {
-    if (!idx || !out_n) return STM_EINVAL;
+                                     size_t *out_n, uint64_t *out_blocks) {
+    if (!idx || !out_n || !out_blocks) return STM_EINVAL;
     *out_n = 0;
+    *out_blocks = 0;
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
 
     must_lock(idx_lock(idx));
@@ -1448,8 +1454,11 @@ stm_status stm_xattr_records_for_ino(stm_xattr_index *idx,
         return es == STM_ENOENT ? STM_OK : es;
     }
     xa_drop_ctx c = { .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
-    stm_status ss = xa_collect_locked(eng, ino, &c);
-    if (ss == STM_OK) *out_n = c.n;
+    stm_status ss = xa_collect_locked(eng, ino, SIZE_MAX, &c);
+    if (ss == STM_OK) {
+        *out_n = c.n;
+        *out_blocks = c.blocks;
+    }
     free(c.probes);
     must_unlock(idx_lock(idx));
     return ss;

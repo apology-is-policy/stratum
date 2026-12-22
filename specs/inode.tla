@@ -226,7 +226,7 @@ ASSUME /\ Inos # {}
        /\ BuggyRollbackNoCversFloor \in BOOLEAN
        /\ BuggyRollbackRewindsNextIno \in BOOLEAN
        \* The rollback model restores the identity state only (state, gen,
-       \* nlink, cvers); the inline and orphan shadows are not snapshotted.
+       \* nlink, cvers, ever_linked); the inline shadows are not snapshotted.
        /\ EnableRollbackModel => (~EnableInlineDataModel /\ ~EnableOrphanModel)
        /\ EnableRetireModel \in BOOLEAN
        /\ BuggyRetireMax \in BOOLEAN
@@ -402,7 +402,8 @@ Init ==
     /\ snap        = [state |-> [i \in Inos |-> NEVER_USED],
                       gen   |-> [i \in Inos |-> 0],
                       nlink |-> [i \in Inos |-> 0],
-                      cvers |-> [i \in Inos |-> 0]]
+                      cvers |-> [i \in Inos |-> 0],
+                      linked |-> [i \in Inos |-> TRUE]]
     /\ snap_taken  = FALSE
     /\ gen_floor   = 0
     /\ cvers_floor = 0
@@ -831,7 +832,7 @@ AllocAnon(i) ==
        \/ state[i] = FREED
     /\ LET new_gen ==
             IF state[i] = NEVER_USED THEN 0
-            ELSE gen[i] + 1
+            ELSE Max(gen[i] + 1, gen_floor)
        IN
         /\ new_gen <= MaxGen
         /\ state'               = [state EXCEPT ![i] = ALLOCATED]
@@ -922,6 +923,32 @@ UnlinkOpen(i) ==
     /\ UNCHANGED <<state, gen, history, alloc_event_counter,
                     data_kind, data_len, ever_extent>>
 
+\* Doom: a free that goes in steps (free_steps.tla) raises the generation of
+\* an orphan nobody has open before it drops any of its records, so that no
+\* fid from before opens what is left. That is one more place that issues a
+\* number, and like a reuse it goes past every one a rollback threw away.
+\* Models stm_inode_orphan_doom. Off (Dooms), it leaves the state spaces of
+\* the cfgs without it as they were.
+Dooms   == FALSE
+DoomsOn == TRUE
+DoomGen(i)      == Max(gen[i] + 1, gen_floor)
+DoomGenPlain(i) == gen[i] + 1
+Doom(i) ==
+    /\ UNCHANGED cvers_vars
+    /\ EnableOrphanModel
+    /\ state[i] = ALLOCATED
+    /\ nlink[i] = 0
+    /\ ~ever_linked[i]
+    /\ DoomGen(i) <= MaxGen
+    /\ gen'                 = [gen EXCEPT ![i] = DoomGen(i)]
+    /\ alloc_event_counter' = alloc_event_counter + 1
+    /\ history'             = [history EXCEPT
+                                  ![i] = history[i] \cup
+                                          {<<DoomGen(i),
+                                             alloc_event_counter + 1>>}]
+    /\ UNCHANGED <<state, nlink, data_kind, data_len, ever_extent,
+                    ever_linked>>
+
 \* --------------------------------------------------------------------------
 \* L1/Larder — content-version mutation.
 \*
@@ -975,7 +1002,7 @@ ContentMutate(i) ==
 \* --------------------------------------------------------------------------
 TakeSnapshot ==
     /\ snap'       = [state |-> state, gen |-> gen, nlink |-> nlink,
-                      cvers |-> cvers]
+                      cvers |-> cvers, linked |-> ever_linked]
     /\ snap_taken' = TRUE
     /\ UNCHANGED <<state, gen, nlink, history, alloc_event_counter,
                     data_kind, data_len, ever_extent, ever_linked,
@@ -989,6 +1016,7 @@ Rollback ==
     /\ gen'    = snap.gen
     /\ nlink'  = snap.nlink
     /\ cvers'  = snap.cvers
+    /\ ever_linked' = snap.linked
     /\ gen_floor'   = IF BuggyRollbackNoGenFloor THEN gen_floor
                       ELSE Max(Max(gen_floor, RecFloor(gen)),
                                IF BuggyRollbackIgnoresRetiredGen THEN 0
@@ -998,7 +1026,7 @@ Rollback ==
                                IF BuggyRollbackIgnoresRetiredCvers THEN 0
                                ELSE retired_cvers_floor)
     /\ UNCHANGED <<history, alloc_event_counter, data_kind, data_len,
-                    ever_extent, ever_linked, cvers_history,
+                    ever_extent, cvers_history,
                     cvers_event_counter, snap, snap_taken,
                     retired_gen_floor, retired_cvers_floor>>
 
@@ -1022,6 +1050,7 @@ Step ==
           \/ \E i \in Inos : Materialize(i)
           \/ \E i \in Inos : FreeAnon(i)
           \/ \E i \in Inos : UnlinkOpen(i)
+          \/ Dooms /\ \E i \in Inos : Doom(i)
     \/ /\ EnableCversModel
        /\ \E i \in Inos : ContentMutate(i)
 
@@ -1121,7 +1150,7 @@ TupleUniqueAllTime ==
 \* the strong property: distinct allocations at the same ino have
 \* strictly increasing gens.
 \*
-\* (gen can be bumped only at AllocReused — and the BuggyReuseNoGenBump
+\* (gen can be bumped only at AllocReused and Doom — and the BuggyReuseNoGenBump
 \* config violates this directly by producing two history entries
 \* with the same gen.)
 GenMonotonicAcrossAllocations ==

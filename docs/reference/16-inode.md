@@ -45,7 +45,8 @@ The inode module is the foundational Phase 8 layer:
 - **Identity**: every regular file, directory, symlink, device-special
   has exactly one `(ds, ino)` slot here. Snapshots reference dataset
   roots that ultimately resolve to slots in this index.
-- **AEAD compatibility**: `si_gen` bumps on every AllocReused so the
+- **AEAD compatibility**: `si_gen` grows on every AllocReused, and when a
+  free goes in steps (below), so the
   per-file derived key chain (ARCH §7.3.3) and the 9P fid-staleness
   detection (`fid.tla::IOReject` — see ARCH §11.3.2) have a stable
   ground truth: an ino can be reused but the tuple `(ino, gen)` is
@@ -97,7 +98,7 @@ struct stm_inode_value (256 bytes, packed):
   Identity + ownership (40 bytes):
     le64    si_ino             inode number (unique within dataset)
     le64    si_dataset_id      dataset containing this inode
-    le64    si_gen             generation counter (bumped on AllocReused)
+    le64    si_gen             generation counter (AllocReused, a free in steps)
     le32    si_mode            POSIX mode_t (file type + permissions)
     le32    si_uid             owner UID
     le32    si_gid             owner GID
@@ -357,20 +358,31 @@ A step holds `fs->txn` exclusive, so no commit comes inside it:
 
 1. It claims the drop of the first records of one kind in key order:
    attributes, then a directory's entries, then a file's extents. What the
-   claim reaches is the leaves their key range touches. Refused, it commits
-   once; refused again, it halves the number until the claim fits.
+   claim reaches is the leaves their key range touches. The first step asks
+   for all of them, each later one for twice what the last one dropped.
+   Refused, it commits, unless nothing was admitted since the last commit;
+   refused again, it halves the number until the claim fits.
 2. `stm_inode_orphan_doom` asks whether somebody holds the inode, raises its
    generation and ends its creator's hold, all in one hold of `idx->lock`.
    A fid that learnt the number before may open by it between any two steps;
    it finds `STM_ESTALE`, so nobody reads a file some records of which are
-   gone. The raise only grows the generation, so no (ino, gen) is issued
-   twice.
+   gone. The raise goes past every number a rollback threw away, as a
+   reuse does (`gen_floor`), so no (ino, gen) is issued twice (`inode.tla`
+   Doom): one a fid of a discarded file still has opens nothing.
 3. It drops the records it claimed and what is still buffered for the inode.
-   This counts in `stm_inode_left_freed`: an op refused before may find room.
+   Once they are gone the step counts in `stm_inode_left_freed`: an op
+   refused before may find room. A step that dropped nothing does not, or
+   that op would try for as long as the drops fail.
 
 The inode's own record goes with the last of the others, in an ordinary
-free, so no commit holds records of a freed inode. What a crash or a failed
-step leaves is an orphan with fewer records, on the list as any other. An
+free, so no commit holds records of a freed inode, but where that last drop
+fails (said on stderr; a create that reuses the number drops them first).
+What a crash or a failed step leaves is an orphan with fewer records, on the
+list as any other. A creator whose hold a step ended is done, whoever takes
+the rest: `stm_fs_unlink_anon` answers it `STM_OK`. Only a free that may
+commit goes in steps. The sweep after an op that had room does not, for one
+that stayed before, so a big orphan waits, with its data blocks, for an op
+the pool has no room for, or for the next mount's scan. An
 unlink, rmdir or rename over that has no room to drop the inode's records
 with the name takes the name alone, and frees the orphan after it. Only an
 orphan one record of which fits no empty epoch stays.

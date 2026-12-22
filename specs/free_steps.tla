@@ -15,7 +15,8 @@
    A fid `knows` the file's number and generation from its walk, and an open
    by them takes the index's lock and waits for nobody: it may come between
    any two steps. A raise makes what a fid knows stale, so it is written here
-   as the fid knowing nothing. A creator (O_TMPFILE) may give the file a name
+   as the fid knowing nothing; that no fid from before a rollback has the
+   number a raise gives is inode.tla's (Doom). A creator (O_TMPFILE) may give the file a name
    while it holds it. A crash leaves what the last commit held; no fid and no
    creator is left, and a sweep finds the orphan.
 
@@ -25,8 +26,10 @@
    good part of an epoch. Goes: an orphan goes in the end.
 
    Left out: writes, which need an open fid; an area with no room for one
-   record's drop, whose orphan stays; what a sweep tries first (left_list,
-   left_two). *)
+   record's drop, whose orphan stays; a drop that fails, which ends the free;
+   a snapshot, under which a step makes no room (Goes is for an epoch whose
+   room does not shrink); two frees of one file in turn, where one may find
+   nothing left; what a sweep tries first (left_list, left_two). *)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Fids, Recs, Cap, Crashes,

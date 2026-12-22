@@ -1056,7 +1056,8 @@ stm_status stm_fs_linkat_anon(stm_fs *fs, uint64_t dataset_id,
  * hold ends with STM_OK, STM_ENOENT and STM_EINVAL; any other error leaves
  * the inode, and the hold, as they were. Called for an orphan nobody holds
  * (after a remount), it may answer STM_ENOENT: a create or a delete in the
- * dataset has freed it.
+ * dataset has freed it; and an error may come after some of its records went
+ * (reference/16, "A free in steps").
  *
  * Refusals:
  *   - NULL fs (STM_EINVAL).

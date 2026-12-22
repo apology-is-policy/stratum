@@ -683,7 +683,8 @@ STM_TEST(xattr_drop_some_takes_the_first_in_key_order) {
     uint8_t lo[STM_XATTR_RECORD_KEY_BYTES], hi[STM_XATTR_RECORD_KEY_BYTES];
     uint8_t l2[STM_XATTR_RECORD_KEY_BYTES], h2[STM_XATTR_RECORD_KEY_BYTES];
     size_t n = 7, went = 7;
-    STM_ASSERT_OK(stm_xattr_some_keys(idx, 1, 1, 4, lo, hi, &n));
+    uint64_t b = 7;
+    STM_ASSERT_OK(stm_xattr_some_keys(idx, 1, 1, 4, lo, hi, &n, &b));
     STM_ASSERT_EQ(n, (size_t)0);                /* a dataset with no tree */
     for (unsigned i = 0; i < (unsigned)N; i++) {
         char nm[16];
@@ -693,27 +694,64 @@ STM_TEST(xattr_drop_some_takes_the_first_in_key_order) {
                                         (uint8_t)strlen(nm),
                                         (const uint8_t *)"x", 1, 0, NULL));
     }
-    STM_ASSERT_OK(stm_xattr_some_keys(idx, 1, 1, 4, lo, hi, &n));
+    STM_ASSERT_OK(stm_xattr_some_keys(idx, 1, 1, 4, lo, hi, &n, &b));
     STM_ASSERT_EQ(n, (size_t)4);
     STM_ASSERT_TRUE(memcmp(lo, hi, sizeof lo) <= 0);
-    STM_ASSERT_OK(stm_xattr_some_keys(idx, 1, 1, 1, l2, h2, &n));
+    STM_ASSERT_OK(stm_xattr_some_keys(idx, 1, 1, 1, l2, h2, &n, &b));
     STM_ASSERT_TRUE(memcmp(h2, hi, sizeof hi) < 0);
     STM_ASSERT_OK(stm_xattr_drop_some(idx, 1, 1, 4, &went));
     STM_ASSERT_EQ(went, (size_t)4);
-    STM_ASSERT_OK(stm_xattr_some_keys(idx, 1, 1, 1, l2, h2, &n));
+    STM_ASSERT_OK(stm_xattr_some_keys(idx, 1, 1, 1, l2, h2, &n, &b));
     STM_ASSERT_EQ(n, (size_t)1);
     STM_ASSERT_TRUE(memcmp(h2, hi, sizeof hi) > 0);
-    STM_ASSERT_OK(stm_xattr_some_keys(idx, 1, 1, SIZE_MAX, l2, h2, &n));
+    STM_ASSERT_OK(stm_xattr_some_keys(idx, 1, 1, SIZE_MAX, l2, h2, &n, &b));
     STM_ASSERT_EQ(n, (size_t)N - 4u);
     STM_ASSERT_OK(stm_xattr_drop_some(idx, 1, 1, SIZE_MAX, &went));
     STM_ASSERT_EQ(went, (size_t)N - 4u);
-    STM_ASSERT_OK(stm_xattr_records_for_ino(idx, 1, 1, &n));
+    STM_ASSERT_OK(stm_xattr_records_for_ino(idx, 1, 1, &n, &b));
     STM_ASSERT_EQ(n, (size_t)0);
-    STM_ASSERT_OK(stm_xattr_records_for_ino(idx, 1, 2, &n));
+    STM_ASSERT_OK(stm_xattr_records_for_ino(idx, 1, 2, &n, &b));
     STM_ASSERT_EQ(n, (size_t)N);
-    STM_ASSERT_ERR(stm_xattr_some_keys(idx, 0, 1, 1, lo, hi, &n), STM_EINVAL);
-    STM_ASSERT_ERR(stm_xattr_some_keys(NULL, 1, 1, 1, lo, hi, &n), STM_EINVAL);
+    STM_ASSERT_ERR(stm_xattr_some_keys(idx, 0, 1, 1, lo, hi, &n, &b), STM_EINVAL);
+    STM_ASSERT_ERR(stm_xattr_some_keys(NULL, 1, 1, 1, lo, hi, &n, &b), STM_EINVAL);
     STM_ASSERT_ERR(stm_xattr_drop_some(NULL, 1, 1, 1, &went), STM_EINVAL);
+    STM_ASSERT_OK(stm_xattr_drop_some(idx, 1, 2, 0, &went));
+    STM_ASSERT_EQ(went, (size_t)0);
+    STM_ASSERT_OK(stm_xattr_some_keys(idx, 1, 2, 0, lo, hi, &n, &b));
+    STM_ASSERT_EQ(n, (size_t)0);
+    xa_test_idx_close(idx);
+}
+
+/* The blocks large values take are counted, over all records or the first. */
+STM_TEST(xattr_records_count_the_blocks_of_large_values) {
+    static uint8_t val[STM_XATTR_VALUE_MAX];
+    stm_xattr_index *idx = xa_test_idx();
+    enum { N = 6 };
+    uint8_t lo[STM_XATTR_RECORD_KEY_BYTES], hi[STM_XATTR_RECORD_KEY_BYTES];
+    size_t n = 0;
+    uint64_t b = 7;
+    STM_ASSERT_OK(stm_xattr_set(idx, 1, 1, (const uint8_t *)"user.s", 6, val,
+                                100, 0, NULL));
+    STM_ASSERT_OK(stm_xattr_records_for_ino(idx, 1, 1, &n, &b));
+    STM_ASSERT_EQ(n, (size_t)1);
+    STM_ASSERT_EQ(b, UINT64_C(0));
+    for (unsigned i = 0; i < (unsigned)N; i++) {
+        char nm[16];
+        snprintf(nm, sizeof nm, "user.%u", i);
+        STM_ASSERT_OK(stm_xattr_set(idx, 1, 2, (const uint8_t *)nm,
+                                    (uint8_t)strlen(nm), val, sizeof val, 0,
+                                    NULL));
+    }
+    const uint64_t each = stm_btree_engine_spill_blocks(
+        STM_XATTR_RECORD_KEY_BYTES,
+        STM_XATTR_RECORD_FIXED_BYTES + 6u + sizeof val);
+    STM_ASSERT_TRUE(each > 1u);
+    STM_ASSERT_OK(stm_xattr_records_for_ino(idx, 1, 2, &n, &b));
+    STM_ASSERT_EQ(n, (size_t)N);
+    STM_ASSERT_EQ(b, N * each);
+    STM_ASSERT_OK(stm_xattr_some_keys(idx, 1, 2, 4, lo, hi, &n, &b));
+    STM_ASSERT_EQ(n, (size_t)4);
+    STM_ASSERT_EQ(b, 4u * each);
     xa_test_idx_close(idx);
 }
 
@@ -921,7 +959,8 @@ static bool bwx_has(stm_xattr_index *idx, uint64_t ino, const char *nm)
 static size_t bwx_records(stm_xattr_index *idx, uint64_t ino)
 {
     size_t n = 0;
-    STM_ASSERT_OK(stm_xattr_records_for_ino(idx, 1, ino, &n));
+    uint64_t b = 0;
+    STM_ASSERT_OK(stm_xattr_records_for_ino(idx, 1, ino, &n, &b));
     return n;
 }
 

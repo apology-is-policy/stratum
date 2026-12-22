@@ -11,11 +11,13 @@
 #include <stratum/dirent.h>
 #include <stratum/dirent_testing.h>
 #include <stratum/extent.h>
+#include <stratum/extent_testing.h>
 #include <stratum/fs.h>
 #include <stratum/fs_testing.h>
 #include <stratum/inode.h>
 #include <stratum/inode_testing.h>
 #include <stratum/sync.h>
+#include <stratum/sync_testing.h>
 #include <stratum/types.h>
 #include <stratum/xattr.h>
 
@@ -2066,8 +2068,10 @@ enum { FO_BIG = 1000, FO_BIG_AREA = 8 * 1024 * 1024 };
 static size_t fo_xattrs(const fo *x, uint64_t ino)
 {
     size_t n = 0;
+    uint64_t blocks = 0;
     STM_ASSERT_OK(stm_xattr_records_for_ino(
-        stm_sync_xattr_index(stm_fs_sync_for_test(x->fs)), x->ds, ino, &n));
+        stm_sync_xattr_index(stm_fs_sync_for_test(x->fs)), x->ds, ino, &n,
+        &blocks));
     return n;
 }
 
@@ -2266,8 +2270,10 @@ STM_TEST(fs_a_makers_end_that_fails_after_a_step_is_an_end) {
 }
 
 /* Each kind of record, with the asks refused that make a step halve: all of
- * them refused before and after a commit, then half; a quarter fits. What is
- * left goes whole. */
+ * them refused before and after a commit, then half; a quarter fits. The next
+ * step takes twice as many, the last what is left. With `snap` a snapshot
+ * keeps them, and a commit follows each step: no other claim in its epoch
+ * stands for what it dropped. */
 typedef enum { FO_ATTRS, FO_PIECES, FO_COLD, FO_WHITEOUTS } fo_records;
 
 static size_t fo_keyed(const fo *x, fo_records k, uint64_t ino)
@@ -2283,15 +2289,17 @@ static size_t fo_keyed(const fo *x, fo_records k, uint64_t ino)
 typedef struct {
     const fo  *x;
     fo_records k;
+    bool       commits;
     unsigned   steps;
-    size_t     left;
+    size_t     left[4];
 } fo_halves;
 
 static stm_status fo_halves_hook(uint64_t ino, void *arg)
 {
     fo_halves *h = arg;
-    h->steps++;
-    h->left = fo_keyed(h->x, h->k, ino);
+    STM_ASSERT_TRUE(h->steps < 4u);
+    h->left[h->steps++] = fo_keyed(h->x, h->k, ino);
+    if (h->commits) STM_ASSERT_OK(stm_fs_commit(h->x->fs));
     return STM_OK;
 }
 
@@ -2350,15 +2358,18 @@ static void fo_records_leg(const char *tag, fo_records k, bool snap)
         STM_ASSERT_OK(stm_fs_create_snapshot(x.fs, x.ds, "s", 1, &sid));
     }
 
-    fo_halves h = { .x = &x, .k = k };
+    fo_halves h = { .x = &x, .k = k, .commits = snap };
     atomic_uint commits = 0;
     stm_fs_set_orphan_step_hook_for_test(x.fs, fo_halves_hook, &h);
     stm_fs_set_pressure_hook_for_test(x.fs, fo_count_hook, &commits);
     stm_fs_refuse_ops_for_test(x.fs, 1u);
     stm_fs_refuse_admissions_for_test(x.fs, 3u);
     fo_close(&x, ino);
-    STM_ASSERT_EQ(h.steps, 1u);
-    STM_ASSERT_EQ(h.left, had - had / 2u / 2u);
+    const size_t first = had / 2u / 2u;
+    STM_ASSERT_EQ(h.steps, 3u);
+    STM_ASSERT_EQ(h.left[0], had - first);
+    STM_ASSERT_EQ(h.left[1], had - 3u * first);
+    STM_ASSERT_EQ(h.left[2], (size_t)0);
     STM_ASSERT_EQ(atomic_load(&commits), 1u);
     fo_assert_gone(&x, ino);
     STM_ASSERT_EQ(fo_keyed(&x, k, ino), (size_t)0);
@@ -2421,6 +2432,401 @@ STM_TEST(fs_a_step_drops_what_was_buffered) {
 }
 STM_TEST(fs_whiteouts_go_in_steps) {
     fo_records_leg("fo_step_whites", FO_WHITEOUTS, false);
+}
+
+/* `n` pieces of a block each, no two alike, committed. */
+static void fo_pieces(const fo *x, uint64_t ino, unsigned n)
+{
+    static uint8_t b[4096];
+    for (unsigned i = 0; i < n; i++) {
+        const uint32_t mark = i + 1u;
+        memcpy(b, &mark, sizeof mark);
+        STM_ASSERT_OK(stm_fs_write(x->fs, x->ds, ino, (uint64_t)i * 8192u, b,
+                                   sizeof b));
+    }
+    STM_ASSERT_OK(stm_fs_commit(x->fs));
+}
+
+/* The next free goes in steps, the first of them a quarter of the records. */
+static void fo_refuse_whole(const fo *x)
+{
+    stm_fs_refuse_ops_for_test(x->fs, 1u);
+    stm_fs_refuse_admissions_for_test(x->fs, 3u);
+}
+
+/* A file's number after a rollback: the generations of the files that had it
+ * since the snapshot are not issued again, by a step's raise either. */
+typedef struct {
+    const fo  *x;
+    uint64_t   gen;
+    unsigned   steps, opened;
+} fo_thrown;
+
+static stm_status fo_thrown_hook(uint64_t ino, void *arg)
+{
+    fo_thrown *t = arg;
+    struct stm_inode_value v = {0};
+    t->steps++;
+    if (stm_fs_open_ref(t->x->fs, t->x->ds, ino, t->gen, &v) == STM_OK) {
+        t->opened++;
+        fo_close(t->x, ino);
+    }
+    return STM_OK;
+}
+
+STM_TEST(fs_a_step_issues_no_generation_a_rollback_threw_away) {
+    fo x = fo_up("fo_step_thrown", 0);
+    uint64_t a = 0, b = 0, snap = 0;
+    struct stm_inode_value v = {0};
+    STM_ASSERT_OK(fo_create(&x, x.root, "a", &a));
+    fo_pieces(&x, a, 64);
+    STM_ASSERT_OK(stm_fs_create_snapshot(x.fs, x.ds, "s", 1, &snap));
+    STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("a")));
+    STM_ASSERT_OK(fo_create(&x, x.root, "b", &b));
+    STM_ASSERT_EQ(b, a);
+    fo_thrown t = { .x = &x, .gen = stm_load_le64(fo_stat(&x, b).si_gen) };
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(x.fs, x.ds, snap, false));
+    STM_ASSERT_ERR(stm_fs_open_ref(x.fs, x.ds, a, t.gen, &v), STM_ESTALE);
+    fo_open(&x, a);
+    STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("a")));
+    stm_fs_set_orphan_step_hook_for_test(x.fs, fo_thrown_hook, &t);
+    fo_refuse_whole(&x);
+    fo_close(&x, a);
+    STM_ASSERT_TRUE(t.steps > 1u);
+    STM_ASSERT_EQ(t.opened, 0u);
+    fo_assert_gone(&x, a);
+    fo_down(&x);
+}
+
+static stm_status fo_commit_hook(uint64_t ino, void *arg)
+{
+    (void)ino;
+    STM_ASSERT_OK(stm_fs_commit(((const fo *)arg)->fs));
+    return STM_OK;
+}
+
+/* Attributes whose values lie in blocks of their own, which a snapshot keeps:
+ * what their deletes add to its list was claimed, or the commit aborts. */
+static void fo_large_attrs(const char *tag, bool steps)
+{
+    static uint8_t val[65000];
+    enum { N = 40 };
+    fo x = fo_up_sized(tag, UINT64_C(32) * 1024u * 1024u,
+                       UINT64_C(64) * 1024u * 1024u);
+    uint64_t ino = 0, kept = 0, snap = 0;
+    char nm[32];
+    bool replaced = false;
+    STM_ASSERT_OK(fo_create(&x, x.root, "t", &ino));
+    STM_ASSERT_OK(fo_create(&x, x.root, "kept", &kept));
+    for (unsigned i = 0; i < (unsigned)N; i++) {
+        snprintf(nm, sizeof nm, "user.%u", i);
+        STM_ASSERT_OK(stm_fs_setxattr(x.fs, x.ds, ino, FO_NAME(nm), val,
+                                      sizeof val, 0, &replaced));
+        if (i % 16u == 15u) STM_ASSERT_OK(stm_fs_commit(x.fs));
+    }
+    for (unsigned i = 0; i < 2u; i++) {
+        snprintf(nm, sizeof nm, "user.%u", i);
+        STM_ASSERT_OK(stm_fs_setxattr(x.fs, x.ds, kept, FO_NAME(nm), val,
+                                      sizeof val, 0, &replaced));
+    }
+    fo_open(&x, ino);
+    STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("t")));
+    STM_ASSERT_OK(stm_fs_create_snapshot(x.fs, x.ds, "s", 1, &snap));
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    /* One replaced by a small one, one removed, each on its own. */
+    STM_ASSERT_OK(stm_fs_setxattr(x.fs, x.ds, kept, FO_NAME("user.0"), val, 1,
+                                  0, &replaced));
+    STM_ASSERT_TRUE(replaced);
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    STM_ASSERT_OK(stm_fs_removexattr(x.fs, x.ds, kept, FO_NAME("user.1")));
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    if (steps) {
+        stm_fs_set_orphan_step_hook_for_test(x.fs, fo_commit_hook, &x);
+        fo_refuse_whole(&x);
+    }
+    fo_close(&x, ino);
+    fo_assert_gone(&x, ino);
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    fo_down(&x);
+}
+
+STM_TEST(fs_large_attributes_a_snapshot_keeps_go) {
+    fo_large_attrs("fo_large_whole", false);
+    fo_large_attrs("fo_large_steps", true);
+}
+
+/* A creator's end in steps beside a sweep that takes the rest: it is an end. */
+static stm_status fo_takes_hook(uint64_t ino, void *arg)
+{
+    (void)ino;
+    STM_ASSERT_OK(fo_refused_op(arg));          /* tried again, after a sweep */
+    return STM_OK;
+}
+
+STM_TEST(fs_a_makers_end_whose_rest_a_sweep_takes_is_an_end) {
+    fo x = fo_up("fo_maker_rest", 0);
+    uint64_t mine = 0, o = 0;
+    STM_ASSERT_OK(fo_create(&x, x.root, "f", NULL));
+    for (unsigned i = 0; i < STM_INODE_LEFT_MAX + 1u; i++)
+        STM_ASSERT_OK(stm_fs_create_anon(x.fs, x.ds, 0600u, 0, 0, &o));
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    fo_remount(&x);
+    STM_ASSERT_OK(stm_fs_create_anon(x.fs, x.ds, 0600u, 0, 0, &mine));
+    fo_pieces(&x, mine, 32);
+    stm_fs_set_orphan_step_hook_for_test(x.fs, fo_takes_hook, &x);
+    fo_refuse_whole(&x);
+    STM_ASSERT_OK(stm_fs_unlink_anon(x.fs, x.ds, mine));
+    STM_ASSERT_FALSE(fo_still(&x, mine));
+    fo_down(&x);
+}
+
+/* An op undone after the name of a big file went alone: it has its name back,
+ * and all its records. */
+typedef enum { FO_UNDO_INSTALL, FO_UNDO_SRC, FO_UNDO_UNLINK } fo_undo;
+
+static void fo_undone(const char *tag, fo_undo how)
+{
+    enum { N = 32 };
+    fo x = fo_up(tag, 0);
+    uint64_t src = 0, big = 0, found = 0;
+    STM_ASSERT_OK(fo_create(&x, x.root, "new", &src));
+    STM_ASSERT_OK(fo_create(&x, x.root, "big", &big));
+    fo_pieces(&x, big, N);
+    stm_fs_refuse_ops_for_test(x.fs, 1u);
+    if (how == FO_UNDO_UNLINK) {
+        stm_fs_fail_next_inode_free_for_test(x.fs, STM_EIO);
+        STM_ASSERT_ERR(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("big")),
+                       STM_EIO);
+    } else {
+        if (how == FO_UNDO_INSTALL)
+            stm_fs_fail_next_rename_install_for_test(x.fs, STM_EIO);
+        else
+            stm_fs_fail_next_rename_src_drop_for_test(x.fs, STM_EIO);
+        STM_ASSERT_ERR(stm_fs_rename(x.fs, x.ds, x.root, FO_NAME("new"),
+                                     x.root, FO_NAME("big"), 0),
+                       STM_EIO);
+    }
+    STM_ASSERT_OK(fo_lookup(&x, "big", &found));
+    STM_ASSERT_EQ(found, big);
+    STM_ASSERT_FALSE(fo_is_orphan(&x, big));
+    STM_ASSERT_EQ(fo_extents(&x, big), (size_t)N);
+    STM_ASSERT_OK(fo_create(&x, x.root, "z", NULL));
+    STM_ASSERT_OK(fo_create(&x, x.root, "z2", NULL));
+    STM_ASSERT_EQ(fo_extents(&x, big), (size_t)N);
+    fo_down(&x);
+}
+
+STM_TEST(fs_an_op_undone_gives_a_big_file_all_of_itself_back) {
+    fo_undone("fo_undo_install", FO_UNDO_INSTALL);
+    fo_undone("fo_undo_src", FO_UNDO_SRC);
+    fo_undone("fo_undo_unlink", FO_UNDO_UNLINK);
+}
+
+/* One opened after the free saw nobody hold it and before its step began. */
+typedef struct {
+    const fo  *x;
+    uint64_t   ino, gen;
+    bool       done;
+    stm_status s;
+} fo_between;
+
+static void fo_between_press(bool in, void *arg)
+{
+    fo_between *t = arg;
+    struct stm_inode_value v = {0};
+    if (in || t->done) return;
+    t->done = true;
+    t->s = stm_fs_open_ref(t->x->fs, t->x->ds, t->ino, t->gen, &v);
+}
+
+STM_TEST(fs_a_file_opened_as_its_step_begins_stays_whole) {
+    enum { N = 64 };
+    fo x = fo_up("fo_step_between", 0);
+    uint64_t ino = 0;
+    STM_ASSERT_OK(fo_create(&x, x.root, "t", &ino));
+    fo_pieces(&x, ino, N);
+    fo_open(&x, ino);
+    STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("t")));
+    fo_between t = { .x = &x, .ino = ino,
+                     .gen = stm_load_le64(fo_stat(&x, ino).si_gen) };
+    stm_fs_set_pressure_hook_for_test(x.fs, fo_between_press, &t);
+    fo_refuse_whole(&x);
+    fo_close(&x, ino);
+    STM_ASSERT_TRUE(t.done);
+    STM_ASSERT_OK(t.s);
+    STM_ASSERT_EQ(fo_extents(&x, ino), (size_t)N);
+    STM_ASSERT_EQ(stm_load_le64(fo_stat(&x, ino).si_gen), t.gen);
+    fo_close(&x, ino);
+    fo_assert_gone(&x, ino);
+    fo_down(&x);
+}
+
+/* Opens by the number racing the steps: whoever has it open finds all of it,
+ * so the raise comes before the first drop. */
+typedef struct {
+    const fo   *x;
+    uint64_t    ino, gen;
+    atomic_bool stop;
+    unsigned    opened, torn;
+} fo_racer;
+
+enum { FO_RACE_ATTRS = 300 };
+
+static void *fo_racer_run(void *arg)
+{
+    fo_racer *t = arg;
+    while (!atomic_load(&t->stop)) {
+        struct stm_inode_value v = {0};
+        if (stm_fs_open_ref(t->x->fs, t->x->ds, t->ino, t->gen, &v) != STM_OK)
+            continue;
+        t->opened++;
+        if (fo_xattrs(t->x, t->ino) != (size_t)FO_RACE_ATTRS) t->torn++;
+        fo_close(t->x, t->ino);
+    }
+    return NULL;
+}
+
+STM_TEST(fs_an_open_beside_a_step_finds_all_of_it) {
+    fo x = fo_up("fo_step_race", 0);
+    unsigned opened = 0;
+    for (unsigned r = 0; r < 20u; r++) {
+        fo_racer t = { .x = &x };
+        STM_ASSERT_OK(fo_create(&x, x.root, "t", &t.ino));
+        for (unsigned i = 0; i < (unsigned)FO_RACE_ATTRS; i++) {
+            char nm[32];
+            bool replaced = false;
+            snprintf(nm, sizeof nm, "user.%u", i);
+            STM_ASSERT_OK(stm_fs_setxattr(x.fs, x.ds, t.ino, FO_NAME(nm),
+                                          (const uint8_t *)"v", 1, 0,
+                                          &replaced));
+        }
+        STM_ASSERT_OK(stm_fs_commit(x.fs));
+        t.gen = stm_load_le64(fo_stat(&x, t.ino).si_gen);
+        fo_open(&x, t.ino);
+        STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("t")));
+        pthread_t th;
+        STM_ASSERT_EQ(pthread_create(&th, NULL, fo_racer_run, &t), 0);
+        stm_fs_refuse_ops_for_test(x.fs, 1u);
+        fo_close(&x, t.ino);
+        for (unsigned i = 0; i < 5000u && fo_still(&x, t.ino); i++)
+            usleep(1000);
+        atomic_store(&t.stop, true);
+        pthread_join(th, NULL);
+        stm_fs_refuse_ops_for_test(x.fs, 0u);
+        opened += t.opened;
+        STM_ASSERT_EQ(t.torn, 0u);
+        STM_ASSERT_FALSE(fo_still(&x, t.ino));
+    }
+    fprintf(stderr, "%u opens beside 20 frees\n", opened);
+    fo_down(&x);
+}
+
+/* A step that fails part way: what is gone and what is not cannot be told
+ * apart by the next commit, so none follows, and the next mount has all. */
+static void fo_part_way(const char *tag, bool block)
+{
+    enum { N = 64 };
+    fo x = fo_up(tag, 0);
+    uint64_t ino = 0;
+    STM_ASSERT_OK(fo_create(&x, x.root, "t", &ino));
+    fo_pieces(&x, ino, N);
+    const uint64_t blocks = fo_blocks(&x);
+    fo_open(&x, ino);
+    STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("t")));
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    if (block)
+        stm_sync_fail_next_drop_for_test(stm_fs_sync_for_test(x.fs), 5u,
+                                         STM_EIO);
+    else
+        stm_extent_fail_next_delete_for_test(
+            stm_sync_extent_index(stm_fs_sync_for_test(x.fs)), 5u, STM_EIO);
+    stm_fs_refuse_ops_for_test(x.fs, 1u);
+    fo_close(&x, ino);
+    STM_ASSERT_ERR(fo_create(&x, x.root, "z", NULL), STM_EWEDGED);
+    STM_ASSERT_ERR(stm_fs_commit(x.fs), STM_EWEDGED);
+    (void)stm_fs_unmount(x.fs);
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    x.fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &x.fs));
+    STM_ASSERT_TRUE(fo_is_orphan(&x, ino));
+    STM_ASSERT_EQ(fo_extents(&x, ino), (size_t)N);
+    STM_ASSERT_OK(fo_create(&x, x.root, "z", NULL));
+    fo_assert_gone(&x, ino);
+    STM_ASSERT_TRUE(fo_blocks(&x) < blocks);
+    fo_down(&x);
+}
+
+STM_TEST(fs_a_step_that_fails_part_way_is_not_committed) {
+    fo_part_way("fo_part_record", false);
+    fo_part_way("fo_part_block", true);
+}
+
+/* An op with no room beside an orphan whose records cannot be dropped: the
+ * steps that fail are no room, so it answers. */
+typedef struct {
+    const fo *x;
+    unsigned  presses;
+} fo_fails;
+
+static void fo_fails_press(bool in, void *arg)
+{
+    fo_fails *t = arg;
+    if (in) return;
+    t->presses++;
+    stm_extent_fail_next_delete_for_test(
+        stm_sync_extent_index(stm_fs_sync_for_test(t->x->fs)), 1u, STM_ENOMEM);
+}
+
+STM_TEST(fs_an_op_beside_a_drop_that_fails_answers) {
+    fo x = fo_up("fo_drop_fails", 0);
+    uint64_t ino = 0, f = 0;
+    STM_ASSERT_OK(fo_create(&x, x.root, "f", &f));
+    STM_ASSERT_OK(fo_create(&x, x.root, "t", &ino));
+    fo_pieces(&x, ino, 8);
+    fo_open(&x, ino);
+    STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("t")));
+    stm_fs_fail_next_inode_free_for_test(x.fs, STM_EIO);
+    fo_close(&x, ino);
+    STM_ASSERT_TRUE(fo_still(&x, ino));
+    fo_fails t = { .x = &x };
+    stm_fs_set_pressure_hook_for_test(x.fs, fo_fails_press, &t);
+    stm_fs_refuse_ops_for_test(x.fs, 400u);
+    STM_ASSERT_ERR(stm_fs_chmod(x.fs, x.ds, f, 0600u), STM_ENOSPC);
+    STM_ASSERT_TRUE(t.presses >= 1u && t.presses < 4u);
+    stm_fs_set_pressure_hook_for_test(x.fs, NULL, NULL);
+    stm_fs_refuse_ops_for_test(x.fs, 0u);
+    stm_extent_fail_next_delete_for_test(
+        stm_sync_extent_index(stm_fs_sync_for_test(x.fs)), 0u, STM_OK);
+    fo_down(&x);
+}
+
+/* A rename over a big file on a full area whose old leaves a snapshot keeps:
+ * its steps make no room there, and leave the removes theirs. */
+STM_TEST(fs_steps_under_a_snapshot_leave_the_removes_their_room) {
+    fo_steps t;
+    fo x = fo_big_up("fo_step_kept", FO_BY_UNLINK, &t);
+    uint64_t snap = 0;
+    t.x = &x;
+    for (unsigned i = 0; i < 8u; i++) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "f-%u", i);
+        STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME(nm)));
+        STM_ASSERT_OK(stm_fs_commit(x.fs));
+    }
+    STM_ASSERT_OK(stm_fs_create_snapshot(x.fs, x.ds, "s", 1, &snap));
+    stm_fs_set_orphan_step_hook_for_test(x.fs, fo_step_hook, &t);
+    stm_status s = stm_fs_rename(x.fs, x.ds, x.root, FO_NAME("f"), x.root,
+                                 FO_NAME("big"), 0u);
+    fprintf(stderr, "a rename under a snapshot: %s, %u steps, %zu left\n",
+            stm_strerror(s), t.steps, fo_xattrs(&x, t.ino));
+    STM_ASSERT_TRUE(s == STM_OK || s == STM_ENOSPC);
+    for (unsigned i = 8u; i < 12u; i++) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "f-%u", i);
+        STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME(nm)));
+    }
+    fo_down(&x);
 }
 
 /* ------------------------------------------------------------------ */
