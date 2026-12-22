@@ -8082,12 +8082,16 @@ STM_TEST(sync_multi_scan_roster_answers_a_pool_that_removed_four) {
 
     /* Handed device 4 last with its slots around gen 9 torn: it was the pool's until
      * gen 3, and with devices 1 to 3 gone the four it names cannot answer. That is no
-     * roster the pool had at gen 8 (review ex r5; roster_left_names_buggy.cfg). */
-    stm_bdev *const sets[4][5] = { { b[0], b[4] }, { b[0] },
-                                   { b[0], b[1], b[2], b[3], b[4] }, { b[0], b[4] } };
-    const size_t nset[4] = { 2, 1, 5, 2 };
-    for (int k = 0; k < 4; k++) {
+     * roster the pool had at gen 8 (review ex r5; roster_left_names_buggy.cfg). Last,
+     * device 0's own slot of 8 torn, a reservation 9 has replaced: nothing shows the gen
+     * under the final, and device 0 is a quorum that holds it. */
+    stm_bdev *const sets[5][5] = { { b[0], b[4] }, { b[0] },
+                                   { b[0], b[1], b[2], b[3], b[4] }, { b[0], b[4] },
+                                   { b[0], b[4] } };
+    const size_t nset[5] = { 2, 1, 5, 2, 2 };
+    for (int k = 0; k < 5; k++) {
         for (uint64_t t = 8; k == 3 && t <= 11; t++) tear_copies(b[4], t, STM_UB_COPIES);
+        if (k == 4) tear_copies(b[0], 8, STM_UB_COPIES);
         stm_pool_open_opts po;
         uint64_t auth = 0;
         stm_status st = stm_sync_scan_roster(sets[k], nset[k], NULL, &po, &auth);
@@ -12364,6 +12368,97 @@ STM_TEST(sync_multi_the_gen_under_a_final_names_the_roster_before_it) {
                                            : "and the final's of 2",
                              b, 2, &slots, &auth) != STM_OK);
         v5_close(3, b);
+    }
+}
+
+/* The same with a remove before the cut one, which device 1 missed: its last slots
+ * damaged, the newest it shows carries the roster of four, and the three, whose pool it
+ * is, only the reservation under the final on device 0. Named by that and never tried,
+ * they refused nothing (review ex r5 P2-2; roster_two_tried_buggy.cfg). */
+STM_TEST(sync_multi_the_roster_under_a_cut_final_is_tried) {
+    stm_bdev *b[4] = {0};
+    size_t slots = 0;
+    uint64_t auth = 0, dp = 0;
+    v5_open("under", 4, b);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = v5_sync(4, b, &p, &a);                           /* 1 */
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+    gens_obs_ctx c1 = { 2, 5, b[1] };
+    stm_bdev_io_observer o1 = { gens_obs, &c1 };
+    stm_bdev_set_io_observer_for_test(b[1], &o1);
+    STM_ASSERT_OK(stm_sync_remove_device(s, 3, 1));
+    STM_ASSERT_OK(stm_sync_commit(s));                             /* 2, 3 */
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+    STM_ASSERT_OK(stm_sync_remove_device(s, 2, 1));
+    STM_ASSERT(stm_sync_commit(s) != STM_OK);                      /* 4, 5: device 0 */
+    stm_bdev_set_io_observer_for_test(b[1], NULL);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    STM_ASSERT(holds_gen(b[0], 5) && !holds_gen(b[2], 5) && !holds_gen(b[1], 2));
+
+    stm_pool_open_opts o;
+    STM_ASSERT_OK(stm_sync_scan_roster(b, 3, NULL, &o, &auth));
+    STM_ASSERT_EQ(auth, 4u);
+    reopen_pool(&o, &p, &a);
+    gens_obs_ctx c0 = { 5, 5, b[0] };
+    stm_bdev_io_observer o0 = { gens_obs, &c0 };
+    stm_bdev_set_io_observer_for_test(b[0], &o0);
+    STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s)); /* 5: devices 1, 2 */
+    stm_bdev_set_io_observer_for_test(b[0], NULL);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    STM_ASSERT(holds_gen(b[1], 5) && holds_gen(b[2], 5));
+    STM_ASSERT(q4_root(b[0], 5) != q4_root(b[1], 5));
+    STM_ASSERT_OK(scan_says("the three", b, 3, &slots, &auth));
+
+    tear_copies(b[1], 5, STM_UB_COPIES);
+    tear_copies(b[1], 4, STM_UB_COPIES);
+    uint64_t g = 0;
+    uint16_t c = 0;
+    size_t live = 0;
+    q4_newest(b[1], &g, &c, &live);
+    STM_ASSERT(g == 1u && live == 4u);
+    STM_ASSERT(scan_says("device 2 gone, 1 back to gen 1", b, 2, &slots, &auth) != STM_OK);
+    v5_close(4, b);
+}
+
+/* A pool of four that removed devices 3 and 2 and closed, at rest on devices 0 and 1
+ * with the second remove's final; device 3 handed in, device 2 not. The slot of the
+ * next gen, which nothing was written to, is damaged on either. The roster of three is
+ * still named under the final, and its pick refuses; but both of the pool's devices
+ * hold that final, so the three never went on, and the pool opens and writes over the
+ * slot (review ex r5 P2-3; roster_left_stood_buggy.cfg). */
+STM_TEST(sync_multi_a_final_its_quorum_holds_is_nobody_elses) {
+    for (int leg = 0; leg < 2; leg++) {
+        stm_bdev *b[4] = {0};
+        uint64_t auth = 0;
+        v5_open("stood", 4, b);
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = v5_sync(4, b, &p, &a);                       /* 1 */
+        for (uint16_t d = 3; d >= 2; d--) {
+            STM_ASSERT_OK(stm_sync_remove_device(s, d, 1));
+            STM_ASSERT_OK(stm_sync_commit(s));                     /* 2, 3; 4, 5 */
+        }
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        STM_ASSERT(holds_gen(b[0], 5) && holds_gen(b[1], 5) && !holds_gen(b[3], 4));
+        tear_copies(b[leg], 6, STM_UB_COPIES);
+        stm_bdev *const h[3] = { b[0], b[1], b[3] };
+        stm_pool_open_opts o;
+        STM_ASSERT_OK(stm_sync_scan_roster(h, 3, NULL, &o, &auth));
+        STM_ASSERT_EQ(auth, 5u);
+        reopen_pool(&o, &p, &a);
+        STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+        STM_ASSERT(holds_gen(b[0], 6) && holds_gen(b[1], 6));
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        v5_close(4, b);
     }
 }
 
