@@ -10110,6 +10110,57 @@ static stm_status fs_claim_truncate(stm_fs *fs, uint64_t ds, uint64_t ino,
     return fs_claim_ext(fs, x);
 }
 
+/* The bytes in an inode, cut or grown to n: what lies past the shorter of the
+ * two lengths is zero, so no later growth shows what a cut took. */
+static void fs_inline_resize(struct stm_inode_value *iv, uint8_t n)
+{
+    uint8_t keep = iv->si_data_len < n ? iv->si_data_len : n;
+    memset(iv->si_data.inline_data + keep, 0, STM_INODE_INLINE_MAX - keep);
+    iv->si_data_len = n;
+    iv->si_size     = stm_store_le64(n);
+}
+
+/* A file whose bytes are in its inode grows past what an inode holds. Its bytes
+ * go to offset `at`, on the block grid, in one zero-padded block, and the rest
+ * of its `new_size` is a hole: recordsize bounds one data record, not a file's
+ * logical length, and an empty file needs no extent. The pin serializes extent
+ * readers and mutators; lock-free INLINE readers can still observe the old
+ * inode value until inode_set. The inode update publishes kind + size only
+ * after a successful prefix write; if it fails, the block is not the INLINE
+ * inode's and the fs wedges. Caller holds the pin and the span `tx`, with the
+ * inode's update and the block claimed. */
+static stm_status fs_inline_grow_locked(stm_fs *fs, fs_txn *tx,
+                                        stm_inode_index *iidx,
+                                        uint64_t ds, uint64_t ino,
+                                        struct stm_inode_value *iv,
+                                        uint64_t at, uint64_t new_size)
+{
+    const bool prefixed = iv->si_data_len > 0u;
+    if (prefixed) {
+        const size_t block_size = 4096u;
+        uint8_t *prefix = calloc(1, block_size);
+        if (!prefix) return STM_ENOMEM;
+        memcpy(prefix, iv->si_data.inline_data, iv->si_data_len);
+        stm_status ws = stm_sync_write_extent(fs->sync, ds, ino, at, prefix,
+                                              block_size);
+        if (ws == STM_ENOSPC) {
+            ws = fs_truncate_make_room_locked(fs, tx);
+            if (ws == STM_OK)
+                ws = stm_sync_write_extent(fs->sync, ds, ino, at, prefix,
+                                           block_size);
+        }
+        free(prefix);
+        if (ws != STM_OK) return ws;
+        fs_step_gap(fs, ds, ino);
+    }
+    iv->si_data_kind = STM_DATA_EXTENT;
+    iv->si_data_len  = 0;
+    memset(&iv->si_data, 0, sizeof iv->si_data);
+    iv->si_size      = stm_store_le64(new_size);
+    fs_stamp_mtime_ctime_now(iv);
+    return fs_data_iset_locked(fs, iidx, ds, ino, iv, prefixed);
+}
+
 static stm_status fs_truncate(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                               const uint64_t *gen, uint64_t new_size)
 {
@@ -10223,13 +10274,7 @@ static stm_status fs_truncate(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     if (rs != STM_OK) goto out;
     if (kind == STM_DATA_INLINE) {
         if (new_size <= (uint64_t)STM_INODE_INLINE_MAX) {
-            /* Stays inline. Grow zero-fills; shrink truncates. */
-            if (new_size > (uint64_t)iv.si_data_len) {
-                memset(iv.si_data.inline_data + iv.si_data_len, 0,
-                       (size_t)(new_size - iv.si_data_len));
-            }
-            iv.si_data_len = (uint8_t)new_size;
-            iv.si_size     = stm_store_le64(new_size);
+            fs_inline_resize(&iv, (uint8_t)new_size);
             fs_stamp_mtime_ctime_now(&iv);
             /* R76 P3-1 / R78 P3-1: stm_inode_set infallible in this
              * lock posture (see fs_write_regular_locked's annotation). */
@@ -10237,39 +10282,8 @@ static stm_status fs_truncate(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
             goto out;
         }
 
-        /* Sparse cutover: recordsize bounds one data record, not a file's
-         * logical length. Persist only the existing inline prefix in a
-         * zero-padded block; the rest is a hole. Empty files need no extent.
-         * The pin serializes extent readers and mutators; lock-free INLINE
-         * readers can still observe the old inode value until inode_set.
-         * The inode update publishes kind + size only after a successful
-         * prefix write; if it fails, the block is not the INLINE inode's
-         * and the fs wedges. Allocation stays bounded at 4 KiB. */
-        bool prefixed = (iv.si_data_len > 0u);
-        if (iv.si_data_len > 0u) {
-            const size_t block_size = 4096u;
-            uint8_t *prefix = calloc(1, block_size);
-            if (!prefix) { rs = STM_ENOMEM; goto out; }
-            memcpy(prefix, iv.si_data.inline_data, iv.si_data_len);
-            stm_status ws = stm_sync_write_extent(fs->sync, dataset_id, ino,
-                                                  0u, prefix, block_size);
-            if (ws == STM_ENOSPC) {
-                ws = fs_truncate_make_room_locked(fs, &tx);
-                if (ws == STM_OK)
-                    ws = stm_sync_write_extent(fs->sync, dataset_id, ino,
-                                               0u, prefix, block_size);
-            }
-            free(prefix);
-            if (ws != STM_OK) { rs = ws; goto out; }
-            fs_step_gap(fs, dataset_id, ino);
-        }
-
-        iv.si_data_kind = STM_DATA_EXTENT;
-        iv.si_data_len  = 0;
-        memset(&iv.si_data, 0, sizeof iv.si_data);
-        iv.si_size      = stm_store_le64(new_size);
-        fs_stamp_mtime_ctime_now(&iv);
-        rs = fs_data_iset_locked(fs, iidx, dataset_id, ino, &iv, prefixed);
+        rs = fs_inline_grow_locked(fs, &tx, iidx, dataset_id, ino, &iv, 0u,
+                                   new_size);
         goto out;
     }
 
@@ -17318,6 +17332,49 @@ static stm_status fs_fallocate_validate_target(stm_fs *fs,
     return STM_OK;
 }
 
+/* fallocate on a file whose bytes are in its inode, as every new file's are. A
+ * range op's range is on the block grid, so it takes all of them or none, and an
+ * insert moves them whole. Caller holds the pin; the seals are checked; the
+ * span this begins in `tx` is the caller's to end. */
+static stm_status fs_fallocate_inline_locked(stm_fs *fs, fs_txn *tx,
+                                             stm_inode_index *iidx,
+                                             uint64_t ds, uint64_t ino,
+                                             struct stm_inode_value *iv,
+                                             uint64_t off, uint64_t len,
+                                             uint32_t flags)
+{
+    const bool keep   = (flags & STM_FS_FALLOC_FL_KEEP_SIZE) != 0u;
+    const bool zeroes = (flags & (STM_FS_FALLOC_FL_PUNCH_HOLE |
+                                  STM_FS_FALLOC_FL_ZERO_RANGE)) != 0u;
+    const bool insert = (flags & STM_FS_FALLOC_FL_INSERT_RANGE) != 0u;
+    const uint64_t size = stm_load_le64(iv->si_size);
+    if (iv->si_data_len > STM_INODE_INLINE_MAX) return STM_ECORRUPT;
+    if (flags & STM_FS_FALLOC_FL_UNSHARE_RANGE) return STM_OK;
+    /* A collapse ends past the file's end, an insert may begin there. (On the
+     * grid no insert into so small a file passes STM_FS_FILE_MAX.) */
+    if ((flags & STM_FS_FALLOC_FL_COLLAPSE_RANGE) || (insert && off >= size))
+        return STM_EINVAL;
+
+    const uint64_t new_size = insert ? size + len
+        : !keep && off + len > size ? off + len : size;
+    if (!zeroes && new_size == size) return STM_OK;
+
+    if (zeroes && off == 0u)
+        memset(iv->si_data.inline_data, 0, iv->si_data_len);
+    const bool moves = new_size > (uint64_t)STM_INODE_INLINE_MAX;
+    const uint64_t at = insert ? len : 0u;
+    stm_status s = fs_claim_ns(fs, ds, 1u, 0u);
+    if (s == STM_OK && moves && iv->si_data_len > 0u)
+        s = fs_claim_data(fs, ds, ino, at, 4096u);
+    if (s == STM_OK) s = fs_txn_begin_claim(fs, tx);
+    if (s != STM_OK) return s;
+    if (moves)
+        return fs_inline_grow_locked(fs, tx, iidx, ds, ino, iv, at, new_size);
+    fs_inline_resize(iv, (uint8_t)new_size);
+    fs_stamp_mtime_ctime_now(iv);
+    return stm_inode_set(iidx, ds, ino, iv);
+}
+
 static stm_status fs_fallocate(stm_fs *fs,
                                   uint64_t dataset_id, uint64_t ino,
                                   const uint64_t *gen,
@@ -17421,37 +17478,9 @@ static stm_status fs_fallocate(stm_fs *fs,
         return vs;
     }
 
-    /* R89 P0-1/2/3 fix: si_data_kind discrimination.
-     *
-     * INLINE-mode files don't have extents — they store data
-     * directly in si_data.inline_data[100]. fallocate ops that
-     * mutate range or extend si_size past STM_INODE_INLINE_MAX
-     * would either OOB-read on subsequent reads (the INLINE read
-     * path computes `avail = cur_size - off` and memcpy's from
-     * inline_data) OR silently no-op without effect.
-     *
-     * MVP refusal posture: every range op refuses
-     * STM_ENOTSUPPORTED on INLINE-mode files. The default
-     * preallocate (flags=0 / KEEP_SIZE alone) is allowed but
-     * refuses with STM_ERANGE if it would grow si_size past the
-     * inline cap (would create the OOB shape). Callers that need
-     * fallocate on INLINE files must transition the file to
-     * EXTENT first via `stm_fs_truncate` (which has the
-     * INLINE→EXTENT transition path baked in). */
     /* impl-5 single-exit: every refusal below uses `goto falloc_out`
      * which unpins + unlocks (the labels live at end of function). */
     stm_status s = STM_OK;
-
-    uint8_t kind = iv.si_data_kind;
-    if (kind == STM_DATA_INLINE) {
-        if (any_range_op) { s = STM_ENOTSUPPORTED; goto falloc_out; }
-        /* Default preallocate on INLINE: allow ONLY if not extending
-         * past the inline cap. Otherwise refuse — caller must
-         * truncate-up first to trigger the INLINE→EXTENT transition. */
-        if (!keep_size && (off + len) > (uint64_t)STM_INODE_INLINE_MAX) {
-            s = STM_ERANGE; goto falloc_out;
-        }
-    }
 
     /* Sealed-file enforcement: F_SEAL_WRITE / FUTURE_WRITE block
      * every fallocate op (mutates content); F_SEAL_GROW blocks ops
@@ -17479,6 +17508,13 @@ static stm_status fs_fallocate(stm_fs *fs,
     }
     if (would_shrink && (cur_flags & (uint32_t)STM_INO_FLAG_SEAL_SHRINK)) {
         s = STM_EPERM; goto falloc_out;
+    }
+
+    /* The branches below work on extents, which such a file has none of. */
+    if (iv.si_data_kind == STM_DATA_INLINE) {
+        s = fs_fallocate_inline_locked(fs, &tx, iidx_pin, dataset_id, ino,
+                                       &iv, off, len, flags);
+        goto falloc_out;
     }
 
     stm_extent_index *eidx = stm_sync_extent_index(fs->sync);

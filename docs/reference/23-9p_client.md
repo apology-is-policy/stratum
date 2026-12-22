@@ -231,9 +231,9 @@ cache invalidation on qid.version must re-open dst after reflink.
 
 `Tfallocate` flags match Linux `<linux/falloc.h>` (STM_9P_FALLOC_FL_*):
 KEEP_SIZE / PUNCH_HOLE / COLLAPSE_RANGE / ZERO_RANGE / INSERT_RANGE /
-UNSHARE_RANGE. Files in INLINE mode (≤ 100 bytes, no extents) refuse
-fallocate-grow with STM_ERANGE — callers must transition to EXTENT
-mode first via a write > 100 bytes or `stm_9p_setattr` truncate-up.
+UNSHARE_RANGE. A file whose bytes are in its inode (up to 100, as every
+new file's) takes them all too: one that grows past the inode moves to an
+extent first, as a truncate moves it.
 
 `Tfadvise` advice values match Linux `<linux/fadvise.h>` generic
 numbering (STM_9P_FADV_*). v2.0 server treats advice as inode-

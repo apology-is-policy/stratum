@@ -8453,9 +8453,7 @@ static void p7b_write_block(stm_fs *fs, uint64_t ino, uint64_t off,
 
 STM_TEST(fs_p7b_fallocate_default_grows_size) {
     /* fallocate(off=0, len=8192, flags=0) on EXTENT-mode file:
-     * bump si_size to 8192. Pre-write 4096 bytes to force the
-     * INLINE→EXTENT transition (R89 P0-1: fallocate refuses
-     * default-grow on INLINE that would exceed inline cap). */
+     * bump si_size to 8192. */
     make_tmp("p7b_default_grow");
     stm_fs_format_opts fopts = default_format_opts();
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
@@ -8479,70 +8477,162 @@ STM_TEST(fs_p7b_fallocate_default_grows_size) {
     unlink(g_tmp_path); unlink(g_key_path);
 }
 
-STM_TEST(fs_p7b_r89_p0_inline_default_grow_past_cap_refused) {
-    /* R89 P0-1 regression: default fallocate on INLINE-mode file
-     * that would grow size past STM_INODE_INLINE_MAX=100 refuses
-     * with STM_ERANGE (avoids OOB on subsequent INLINE read). */
-    make_tmp("p7b_r89_p0_inline_grow");
+/* A file whose bytes are in its inode, and one fallocate of it. */
+enum { SF_PUNCH = STM_FS_FALLOC_FL_PUNCH_HOLE | STM_FS_FALLOC_FL_KEEP_SIZE };
+typedef struct {
+    size_t   has;               /* bytes written first, byte i is i + 1 */
+    uint64_t off, len;
+    uint32_t flags;
+    stm_status want;
+    uint64_t size;              /* after it */
+    uint64_t at;                /* where the bytes are; UINT64_MAX: gone */
+} small_falloc;
+
+static void small_falloc_check(stm_fs *fs, uint64_t ino, const small_falloc *c)
+{
+    static uint8_t got[16384];
+    struct stm_inode_value v = {0};
+    STM_ASSERT_OK(stm_fs_stat(fs, 1, ino, &v));
+    STM_ASSERT_EQ(stm_load_le64(v.si_size), c->size);
+    size_t n = 0;
+    memset(got, 0xEE, sizeof got);
+    STM_ASSERT_OK(stm_fs_read(fs, 1, ino, 0, got, sizeof got, &n));
+    STM_ASSERT_EQ((uint64_t)n, c->size);
+    for (size_t i = 0; i < n; i++) {
+        bool in = c->at != UINT64_MAX && i >= c->at && i < c->at + c->has;
+        STM_ASSERT_EQ(got[i], in ? (uint8_t)(i - c->at + 1u) : 0u);
+    }
+}
+
+STM_TEST(fs_p7b_a_small_file_takes_every_fallocate) {
+    const uint64_t K4 = 4096u, GONE = UINT64_MAX;
+    const uint32_t KEEP = STM_FS_FALLOC_FL_KEEP_SIZE,
+                   ZERO = STM_FS_FALLOC_FL_ZERO_RANGE,
+                   INS = STM_FS_FALLOC_FL_INSERT_RANGE,
+                   COL = STM_FS_FALLOC_FL_COLLAPSE_RANGE,
+                   UNS = STM_FS_FALLOC_FL_UNSHARE_RANGE;
+    const small_falloc cs[] = {
+        /* A program that makes a file and asks for its room at once. */
+        { 0, 0, K4, 0, STM_OK, K4, GONE },
+        { 0, 5000, 7000, 0, STM_OK, 12000, GONE },
+        { 0, 0, 50, 0, STM_OK, 50, GONE },
+        { 0, 0, K4, KEEP, STM_OK, 0, GONE },
+        { 50, 0, 100, 0, STM_OK, 100, 0 },
+        { 50, 0, 101, 0, STM_OK, 101, 0 },
+        { 50, 0, 10000, 0, STM_OK, 10000, 0 },
+        { 50, 10, 20, 0, STM_OK, 50, 0 },
+        { 50, 0, K4, KEEP, STM_OK, 50, 0 },
+        { 50, 0, K4, SF_PUNCH, STM_OK, 50, GONE },
+        { 50, K4, K4, SF_PUNCH, STM_OK, 50, 0 },
+        { 50, 0, K4, ZERO | KEEP, STM_OK, 50, GONE },
+        { 50, 0, K4, ZERO, STM_OK, K4, GONE },
+        { 50, K4, K4, ZERO, STM_OK, 2 * K4, 0 },
+        { 50, 0, K4, INS, STM_OK, K4 + 50, K4 },
+        { 50, 0, 2 * K4, INS, STM_OK, 2 * K4 + 50, 2 * K4 },
+        { 50, K4, K4, INS, STM_EINVAL, 50, 0 },
+        { 0, 0, K4, INS, STM_EINVAL, 0, GONE },
+        { 50, 0, K4, COL, STM_EINVAL, 50, 0 },
+        { 50, 0, K4, UNS, STM_OK, 50, 0 },
+    };
+    enum { N = sizeof cs / sizeof cs[0] };
+    uint64_t ino[N];
+    uint8_t b[100];
+    for (size_t i = 0; i < sizeof b; i++) b[i] = (uint8_t)(i + 1u);
+
+    make_tmp("p7b_small_falloc");
     stm_fs_format_opts fopts = default_format_opts();
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-
     uint64_t root = 0;
     p2b_alloc_root_dir(fs, &root);
-    uint64_t ino = 0;
-    STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"f", 1,
-                                          0644u, 0, 0, &ino));
-    /* Fresh file is INLINE-mode + size=0. */
-    STM_ASSERT_ERR(stm_fs_fallocate(fs, 1, ino, 0, 4096u, 0u),
-                   STM_ERANGE);
-
-    /* But growing ONLY within inline cap is allowed. */
-    STM_ASSERT_OK(stm_fs_fallocate(fs, 1, ino, 0, 50u, 0u));
-    struct stm_inode_value v = {0};
-    STM_ASSERT_OK(stm_fs_stat(fs, 1, ino, &v));
-    STM_ASSERT_EQ(stm_load_le64(v.si_size), (uint64_t)50);
-
+    for (size_t i = 0; i < N; i++) {
+        uint8_t name[2] = { 'f', (uint8_t)('a' + i) };
+        STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, name, 2, 0644u, 0, 0,
+                                         &ino[i]));
+        if (cs[i].has != 0u)
+            STM_ASSERT_OK(stm_fs_write(fs, 1, ino[i], 0, b, cs[i].has));
+        stm_status s = stm_fs_fallocate(fs, 1, ino[i], cs[i].off, cs[i].len,
+                                        cs[i].flags);
+        if (s != cs[i].want)
+            fprintf(stderr, "case %zu: %d, wanted %d\n", i, (int)s,
+                    (int)cs[i].want);
+        STM_ASSERT_EQ(s, cs[i].want);
+        small_falloc_check(fs, ino[i], &cs[i]);
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    for (size_t i = 0; i < N; i++) small_falloc_check(fs, ino[i], &cs[i]);
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path); unlink(g_key_path);
 }
 
-STM_TEST(fs_p7b_r89_p0_inline_range_op_refused) {
-    /* R89 P0-1/2/3 regression: range ops (PUNCH/ZERO/COLLAPSE/
-     * INSERT/UNSHARE) refuse on INLINE-mode files with
-     * STM_ENOTSUPPORTED. */
-    make_tmp("p7b_r89_p0_inline_rangeop");
+/* A truncate leaves none of the bytes it cut off in the inode, and a fallocate
+ * that grows the file again within the inode reads zeros there. */
+STM_TEST(fs_p7b_what_a_truncate_cut_off_stays_gone) {
+    make_tmp("p7b_small_cut");
     stm_fs_format_opts fopts = default_format_opts();
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-
-    uint64_t root = 0;
+    uint64_t root = 0, ino = 0;
     p2b_alloc_root_dir(fs, &root);
-    uint64_t ino = 0;
     STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"f", 1,
-                                          0644u, 0, 0, &ino));
-    /* INLINE-mode file. Each range op must refuse. */
-    STM_ASSERT_ERR(stm_fs_fallocate(fs, 1, ino, 0, 4096u,
-                                          STM_FS_FALLOC_FL_PUNCH_HOLE |
-                                              STM_FS_FALLOC_FL_KEEP_SIZE),
-                   STM_ENOTSUPPORTED);
-    STM_ASSERT_ERR(stm_fs_fallocate(fs, 1, ino, 0, 4096u,
-                                          STM_FS_FALLOC_FL_ZERO_RANGE),
-                   STM_ENOTSUPPORTED);
-    STM_ASSERT_ERR(stm_fs_fallocate(fs, 1, ino, 0, 4096u,
-                                          STM_FS_FALLOC_FL_COLLAPSE_RANGE),
-                   STM_ENOTSUPPORTED);
-    STM_ASSERT_ERR(stm_fs_fallocate(fs, 1, ino, 0, 4096u,
-                                          STM_FS_FALLOC_FL_INSERT_RANGE),
-                   STM_ENOTSUPPORTED);
-    STM_ASSERT_ERR(stm_fs_fallocate(fs, 1, ino, 0, 4096u,
-                                          STM_FS_FALLOC_FL_UNSHARE_RANGE),
-                   STM_ENOTSUPPORTED);
+                                     0644u, 0, 0, &ino));
+    uint8_t b[60], got[100];
+    memset(b, 0x5A, sizeof b);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, ino, 0, b, sizeof b));
+    STM_ASSERT_OK(stm_fs_truncate(fs, 1, ino, 10));
+    struct stm_inode_value v = {0};
+    STM_ASSERT_OK(stm_fs_stat(fs, 1, ino, &v));
+    STM_ASSERT_EQ(v.si_data_kind, (uint8_t)STM_DATA_INLINE);
+    for (size_t i = 10; i < STM_INODE_INLINE_MAX; i++)
+        STM_ASSERT_EQ(v.si_data.inline_data[i], 0u);
 
+    STM_ASSERT_OK(stm_fs_fallocate(fs, 1, ino, 0, 80u, 0u));
+    size_t n = 0;
+    STM_ASSERT_OK(stm_fs_read(fs, 1, ino, 0, got, sizeof got, &n));
+    STM_ASSERT_EQ(n, (size_t)80);
+    for (size_t i = 0; i < n; i++)
+        STM_ASSERT_EQ(got[i], i < 10u ? 0x5Au : 0u);
+
+    /* What the file holds is what it moves to an extent with. */
+    STM_ASSERT_OK(stm_fs_fallocate(fs, 1, ino, 0, 200u, 0u));
+    memset(got, 0xEE, sizeof got);
+    STM_ASSERT_OK(stm_fs_read(fs, 1, ino, 0, got, sizeof got, &n));
+    STM_ASSERT_EQ(n, sizeof got);
+    for (size_t i = 0; i < n; i++)
+        STM_ASSERT_EQ(got[i], i < 10u ? 0x5Au : 0u);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path); unlink(g_key_path);
+}
+
+STM_TEST(fs_p7b_a_sealed_small_file_refuses_a_fallocate) {
+    make_tmp("p7b_small_sealed");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    uint64_t root = 0, g = 0, w = 0;
+    p2b_alloc_root_dir(fs, &root);
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"g", 1,
+                                     0644u, 0, 0, &g));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"w", 1,
+                                     0644u, 0, 0, &w));
+    STM_ASSERT_OK(stm_fs_write(fs, 1, w, 0, "bytes", 5));
+    STM_ASSERT_OK(stm_fs_add_seals(fs, 1, g, STM_FS_SEAL_GROW));
+    STM_ASSERT_OK(stm_fs_add_seals(fs, 1, w, STM_FS_SEAL_WRITE));
+    STM_ASSERT_ERR(stm_fs_fallocate(fs, 1, g, 0, 4096u, 0u), STM_EPERM);
+    STM_ASSERT_ERR(stm_fs_fallocate(fs, 1, g, 0, 50u, 0u), STM_EPERM);
+    STM_ASSERT_ERR(stm_fs_fallocate(fs, 1, w, 0, 4096u, SF_PUNCH), STM_EPERM);
+    char got[5];
+    size_t n = 0;
+    STM_ASSERT_OK(stm_fs_read(fs, 1, w, 0, got, sizeof got, &n));
+    STM_ASSERT_TRUE(n == 5u && memcmp(got, "bytes", 5) == 0);
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path); unlink(g_key_path);
 }
