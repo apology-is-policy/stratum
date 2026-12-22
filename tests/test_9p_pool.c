@@ -15,7 +15,8 @@
  * ran replies first; a flushed-while-queued op never executes),
  * CF2-I4 (Tversion barrier),
  * CF2-I6 (frame gate), CF2-I7 (serial-vs-pool byte equivalence),
- * CF2-I8 (clean-EOF drain).
+ * CF2-I8 (clean-EOF drain), CF2-I9 (a request with no room is behind the
+ * closes sent before it).
  */
 #include "tharness.h"
 #include "test_fs_common.h"
@@ -25,6 +26,8 @@
 
 #include <stratum/9p.h>
 #include <stratum/fs.h>
+#include <stratum/fs_testing.h>
+#include <stratum/inode.h>
 #include <stratum/stratumd.h>
 #include <stratum/types.h>
 
@@ -1551,6 +1554,389 @@ STM_TEST(p9_pool_adaptive_dispatch_when_busy) {
     fix_down(&fx);
     stall_destroy(&st);
     adaptive_destroy(&a);
+}
+
+/* ────────────────────────────────────────────────────────────────────── */
+/* CF2-I9: a request with no room is behind the closes sent before it.     */
+/* ────────────────────────────────────────────────────────────────────── */
+
+/* Parks tags before they are handled, each until it is let go; counts what
+ * waits for older closes. */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    uint32_t park, in, go;      /* bit k: tag ORD_TAG + k */
+    uint32_t waits;             /* ... began to wait, */
+    unsigned n_waits;           /* so many times in all */
+    bool     died;
+} order_ctl;
+
+#define ORD_TAG 300u
+
+static uint32_t ord_bit(uint16_t tag)
+{
+    return tag >= ORD_TAG && tag < ORD_TAG + 32u ? 1u << (tag - ORD_TAG) : 0u;
+}
+
+static void ord_pre_handle(void *arg, uint16_t tag, uint8_t type)
+{
+    (void)type;
+    order_ctl *c = arg;
+    const uint32_t b = ord_bit(tag);
+    pthread_mutex_lock(&c->mu);
+    c->in |= b;
+    pthread_cond_broadcast(&c->cv);
+    while ((c->park & b) != 0u && (c->go & b) == 0u)
+        pthread_cond_wait(&c->cv, &c->mu);
+    pthread_mutex_unlock(&c->mu);
+}
+
+static void ord_wait_hook(void *arg, uint16_t tag)
+{
+    order_ctl *c = arg;
+    pthread_mutex_lock(&c->mu);
+    c->waits |= ord_bit(tag);
+    c->n_waits++;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+}
+
+static void ord_fatal(void *arg, stm_status rc)
+{
+    (void)rc;
+    order_ctl *c = arg;
+    pthread_mutex_lock(&c->mu);
+    c->died = true;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+}
+
+/* The hooks, with the tags of `park` (as bits) parked. */
+static void ord_install(order_ctl *c, uint32_t park)
+{
+    memset(c, 0, sizeof *c);
+    pthread_mutex_init(&c->mu, NULL);
+    pthread_cond_init(&c->cv, NULL);
+    c->park = park;
+    stm_fs_pool_test_hooks h = { .pre_handle     = ord_pre_handle,
+                                 .on_fatal       = ord_fatal,
+                                 .force_dispatch = stall_force_dispatch,
+                                 .on_order_wait  = ord_wait_hook,
+                                 .arg            = c };
+    stm_fs_pool_set_test_hooks(&h);
+}
+
+static void ord_let_go(order_ctl *c, uint32_t bits)
+{
+    pthread_mutex_lock(&c->mu);
+    c->go |= bits;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+}
+
+/* Until all of `bits` are in *what (WAIT_MS at most). */
+static void ord_await(order_ctl *c, const uint32_t *what, uint32_t bits)
+{
+    struct timespec dl = wait_deadline();
+    pthread_mutex_lock(&c->mu);
+    while ((*what & bits) != bits)
+        if (pthread_cond_timedwait(&c->cv, &c->mu, &dl) == ETIMEDOUT) break;
+    const uint32_t got = *what & bits;
+    pthread_mutex_unlock(&c->mu);
+    if (got != bits)
+        stm_test_fail(__FILE__, __LINE__, "only %x of %x came", got, bits);
+}
+
+static unsigned ord_waits(order_ctl *c)
+{
+    pthread_mutex_lock(&c->mu);
+    const unsigned n = c->n_waits;
+    pthread_mutex_unlock(&c->mu);
+    return n;
+}
+
+static void ord_send(pool_fix *fx, const uint8_t *buf, uint32_t sz)
+{
+    STM_ASSERT_EQ(send_all(fx->client_fd, buf, sz), 0);
+}
+
+/* The next reply is of tag ORD_TAG + k and of `type`; its errno (0: none). */
+static uint32_t ord_expect(pool_fix *fx, unsigned k, uint8_t type)
+{
+    uint8_t  buf[512];
+    uint32_t rlen = 0;
+    STM_ASSERT_EQ(recv_frame(fx->client_fd, buf, sizeof buf, &rlen), 0);
+    STM_ASSERT_EQ(load_u16(buf + 5), ORD_TAG + k);
+    STM_ASSERT_EQ(buf[4], type);
+    return type == STM_9P_RLERROR ? load_u32(buf + 7) : 0u;
+}
+
+/* A pool with open files on fids 1 to 4, of a byte each. */
+static void ord_up(pool_fix *fx, const char *tag)
+{
+    STM_ASSERT_TRUE(fix_up(fx, tag, /*workers=*/4));
+    STM_ASSERT_EQ(fix_handshake(fx, 0), 0);
+    for (uint32_t f = 1; f <= 4u; f++) {
+        char nm[2] = { (char)('a' + f), 0 };
+        STM_ASSERT_EQ(fix_open_file(fx, f, nm, "x", 1), 0);
+    }
+}
+
+static void ord_down(pool_fix *fx, order_ctl *c)
+{
+    fix_down(fx);
+    pthread_mutex_destroy(&c->mu);
+    pthread_cond_destroy(&c->cv);
+}
+
+/* A close that has not run yet, and a write sent after it: the write is
+ * refused, answers nothing, and is tried again once the close has ended. A
+ * later close it does not wait for. */
+STM_TEST(p9_pool_a_write_with_no_room_waits_for_older_closes) {
+    pool_fix fx;
+    order_ctl c;
+    uint8_t buf[512];
+    ord_up(&fx, "pool_ord_write");
+    ord_install(&c, 1u | 4u);
+    stm_fs_refuse_ops_for_test(fx.fs, 1u);
+    ord_send(&fx, buf, build_tclunk(buf, ORD_TAG, 1));
+    ord_await(&c, &c.in, 1u);
+    ord_send(&fx, buf, build_twrite(buf, ORD_TAG + 1u, 2, 0, "new", 3));
+    ord_await(&c, &c.waits, 2u);
+    ord_send(&fx, buf, build_tclunk(buf, ORD_TAG + 2u, 3));
+    ord_await(&c, &c.in, 4u);
+    STM_ASSERT_TRUE(fd_quiet_for(fx.client_fd, 50));
+    ord_let_go(&c, 1u);
+    (void)ord_expect(&fx, 0, STM_9P_RCLUNK);
+    (void)ord_expect(&fx, 1, STM_9P_RWRITE);
+    STM_ASSERT_TRUE(fd_quiet_for(fx.client_fd, 50));
+    ord_let_go(&c, 4u);
+    (void)ord_expect(&fx, 2, STM_9P_RCLUNK);
+    STM_ASSERT_EQ(ord_waits(&c), 1u);
+    ord_down(&fx, &c);
+}
+
+/* A close that ran as the write came up and has ended by the time it is
+ * refused was one it could not see the end of: it is tried again too. */
+STM_TEST(p9_pool_a_close_that_ends_as_a_write_is_refused_counts) {
+    pool_fix fx;
+    order_ctl c;
+    uint8_t buf[512];
+    ord_up(&fx, "pool_ord_ends");
+    ord_install(&c, 1u | 2u);
+    ord_send(&fx, buf, build_tclunk(buf, ORD_TAG, 1));
+    ord_await(&c, &c.in, 1u);
+    ord_send(&fx, buf, build_twrite(buf, ORD_TAG + 1u, 2, 0, "new", 3));
+    ord_await(&c, &c.in, 2u);
+    ord_let_go(&c, 1u);
+    (void)ord_expect(&fx, 0, STM_9P_RCLUNK);
+    stm_fs_refuse_ops_for_test(fx.fs, 1u);
+    ord_let_go(&c, 2u);
+    (void)ord_expect(&fx, 1, STM_9P_RWRITE);
+    ord_down(&fx, &c);
+}
+
+/* With no close before it, one refused answers so at once, whatever else
+ * runs; and only once more behind a close that made no room. */
+STM_TEST(p9_pool_a_write_with_no_room_says_so) {
+    pool_fix fx;
+    order_ctl c;
+    uint8_t buf[512];
+    ord_up(&fx, "pool_ord_says");
+    ord_install(&c, 1u | 4u | 8u);
+    ord_send(&fx, buf, build_tgetattr(buf, ORD_TAG, 0));
+    ord_await(&c, &c.in, 1u);
+    stm_fs_refuse_ops_for_test(fx.fs, 1u);
+    ord_send(&fx, buf, build_twrite(buf, ORD_TAG + 1u, 2, 0, "new", 3));
+    STM_ASSERT_EQ(ord_expect(&fx, 1, STM_9P_RLERROR), STM_9P_ECODE_ENOSPC);
+    ord_send(&fx, buf, build_twrite(buf, ORD_TAG + 2u, 2, 0, "new", 3));
+    ord_await(&c, &c.in, 4u);
+    ord_send(&fx, buf, build_tclunk(buf, ORD_TAG + 3u, 1));
+    ord_await(&c, &c.in, 8u);
+    stm_fs_refuse_ops_for_test(fx.fs, 1u);
+    ord_let_go(&c, 4u);
+    STM_ASSERT_EQ(ord_expect(&fx, 2, STM_9P_RLERROR), STM_9P_ECODE_ENOSPC);
+    STM_ASSERT_EQ(ord_waits(&c), 0u);
+
+    stm_fs_refuse_ops_for_test(fx.fs, 2u);
+    ord_send(&fx, buf, build_twrite(buf, ORD_TAG + 4u, 2, 0, "new", 3));
+    ord_await(&c, &c.waits, 16u);
+    ord_let_go(&c, 8u);
+    (void)ord_expect(&fx, 3, STM_9P_RCLUNK);
+    STM_ASSERT_EQ(ord_expect(&fx, 4, STM_9P_RLERROR), STM_9P_ECODE_ENOSPC);
+    ord_let_go(&c, 1u);
+    (void)ord_expect(&fx, 0, STM_9P_RGETATTR);
+    STM_ASSERT_EQ(ord_waits(&c), 1u);
+    ord_down(&fx, &c);
+}
+
+/* An error that is not for want of room stands, whatever closes run. */
+STM_TEST(p9_pool_another_error_waits_for_no_close) {
+    pool_fix fx;
+    order_ctl c;
+    uint8_t buf[512];
+    ord_up(&fx, "pool_ord_other");
+    ord_install(&c, 1u);
+    ord_send(&fx, buf, build_tclunk(buf, ORD_TAG, 1));
+    ord_await(&c, &c.in, 1u);
+    ord_send(&fx, buf, build_twrite(buf, ORD_TAG + 1u, 99, 0, "new", 3));
+    STM_ASSERT_EQ(ord_expect(&fx, 1, STM_9P_RLERROR), STM_9P_ECODE_EBADF);
+    STM_ASSERT_EQ(ord_waits(&c), 0u);
+    ord_let_go(&c, 1u);
+    (void)ord_expect(&fx, 0, STM_9P_RCLUNK);
+    ord_down(&fx, &c);
+}
+
+static uint32_t build_txattrcreate(uint8_t *buf, uint16_t tag, uint32_t fid,
+                                   const char *name, uint64_t size)
+{
+    const uint16_t nlen = (uint16_t)strlen(name);
+    uint8_t *p = buf + 7;
+    pack_u32(p, fid);      p += 4;
+    pack_u16(p, nlen);     p += 2;
+    memcpy(p, name, nlen); p += nlen;
+    pack_u64(p, size);     p += 8;
+    pack_u32(p, 0);        p += 4;
+    const uint32_t sz = (uint32_t)(p - buf);
+    pack_u32(buf, sz);
+    buf[4] = STM_9P_TXATTRCREATE;
+    pack_u16(buf + 5, tag);
+    return sz;
+}
+
+/* A close that writes an attribute has one try, for it gives its fid up: it
+ * waits before it. Two of them wait in order, not for each other. */
+STM_TEST(p9_pool_an_attributes_close_waits_for_older_closes) {
+    pool_fix fx;
+    order_ctl c;
+    uint8_t buf[512], val[8];
+    uint32_t rlen = 0, vn = 0;
+    uint64_t ino[2] = { 0, 0 };
+    ord_up(&fx, "pool_ord_attr");
+    STM_ASSERT_OK(stm_fs_lookup(fx.fs, 1u, 1u, (const uint8_t *)"c", 1,
+                                &ino[0]));
+    STM_ASSERT_OK(stm_fs_lookup(fx.fs, 1u, 1u, (const uint8_t *)"d", 1,
+                                &ino[1]));
+    for (uint32_t f = 2; f <= 3u; f++) {
+        ord_send(&fx, buf, build_txattrcreate(buf, 80, f, "user.a", 3));
+        STM_ASSERT_EQ(recv_frame(fx.client_fd, buf, sizeof buf, &rlen), 0);
+        STM_ASSERT_EQ(buf[4], STM_9P_RXATTRCREATE);
+        ord_send(&fx, buf, build_twrite(buf, 81, f, 0, "val", 3));
+        STM_ASSERT_EQ(recv_frame(fx.client_fd, buf, sizeof buf, &rlen), 0);
+        STM_ASSERT_EQ(buf[4], STM_9P_RWRITE);
+    }
+    ord_install(&c, 1u);
+    ord_send(&fx, buf, build_tclunk(buf, ORD_TAG, 1));
+    ord_await(&c, &c.in, 1u);
+    ord_send(&fx, buf, build_tclunk(buf, ORD_TAG + 1u, 2));
+    ord_await(&c, &c.waits, 2u);
+    ord_send(&fx, buf, build_tclunk(buf, ORD_TAG + 2u, 3));
+    ord_await(&c, &c.waits, 4u);
+    /* A plain close behind them all does not wait. */
+    ord_send(&fx, buf, build_tclunk(buf, ORD_TAG + 3u, 4));
+    (void)ord_expect(&fx, 3, STM_9P_RCLUNK);
+    for (unsigned i = 0; i < 2u; i++)
+        STM_ASSERT_ERR(stm_fs_getxattr(fx.fs, 1, ino[i],
+                                       (const uint8_t *)"user.a", 6, val,
+                                       sizeof val, &vn), STM_ENODATA);
+    ord_let_go(&c, 1u);
+    for (unsigned k = 0; k < 3u; k++) (void)ord_expect(&fx, k, STM_9P_RCLUNK);
+    for (unsigned i = 0; i < 2u; i++) {
+        STM_ASSERT_OK(stm_fs_getxattr(fx.fs, 1, ino[i],
+                                      (const uint8_t *)"user.a", 6, val,
+                                      sizeof val, &vn));
+        STM_ASSERT_EQ(vn, 3u);
+    }
+    STM_ASSERT_EQ(ord_waits(&c), 2u);
+    ord_down(&fx, &c);
+}
+
+/* Refused after its wait, it says so: a second try would find no fid. */
+STM_TEST(p9_pool_an_attributes_close_with_no_room_says_so) {
+    pool_fix fx;
+    order_ctl c;
+    uint8_t buf[512];
+    uint32_t rlen = 0;
+    ord_up(&fx, "pool_ord_attr_no");
+    ord_send(&fx, buf, build_txattrcreate(buf, 80, 2, "user.a", 0));
+    STM_ASSERT_EQ(recv_frame(fx.client_fd, buf, sizeof buf, &rlen), 0);
+    STM_ASSERT_EQ(buf[4], STM_9P_RXATTRCREATE);
+    ord_install(&c, 1u);
+    ord_send(&fx, buf, build_tclunk(buf, ORD_TAG, 1));
+    ord_await(&c, &c.in, 1u);
+    ord_send(&fx, buf, build_tclunk(buf, ORD_TAG + 1u, 2));
+    ord_await(&c, &c.waits, 2u);
+    stm_fs_refuse_ops_for_test(fx.fs, 1u);
+    ord_let_go(&c, 1u);
+    (void)ord_expect(&fx, 0, STM_9P_RCLUNK);
+    STM_ASSERT_EQ(ord_expect(&fx, 1, STM_9P_RLERROR), STM_9P_ECODE_ENOSPC);
+    ord_down(&fx, &c);
+}
+
+/* What waits as the connection dies is not tried again. */
+STM_TEST(p9_pool_a_dead_connection_ends_the_wait) {
+    pool_fix fx;
+    order_ctl c;
+    uint8_t buf[512];
+    uint64_t ino = 0;
+    ord_up(&fx, "pool_ord_dead");
+    STM_ASSERT_OK(stm_fs_lookup(fx.fs, 1u, 1u, (const uint8_t *)"c", 1, &ino));
+    ord_install(&c, 1u);
+    stm_fs_refuse_ops_for_test(fx.fs, 1u);
+    ord_send(&fx, buf, build_tclunk(buf, ORD_TAG, 1));
+    ord_await(&c, &c.in, 1u);
+    ord_send(&fx, buf, build_twrite(buf, ORD_TAG + 1u, 2, 0, "longer", 6));
+    ord_await(&c, &c.waits, 2u);
+    memset(buf, 0, sizeof buf);                 /* a frame of no size: fatal */
+    ord_send(&fx, buf, 7);
+    struct timespec dl = wait_deadline();
+    pthread_mutex_lock(&c.mu);
+    while (!c.died)
+        if (pthread_cond_timedwait(&c.cv, &c.mu, &dl) == ETIMEDOUT) break;
+    STM_ASSERT_TRUE(c.died);
+    pthread_mutex_unlock(&c.mu);
+    ord_let_go(&c, 1u);
+    (void)pthread_join(fx.tid, NULL);
+    struct stm_inode_value v;
+    STM_ASSERT_OK(stm_fs_stat(fx.fs, 1u, ino, &v));
+    STM_ASSERT_EQ(stm_load_le64(v.si_size), (uint64_t)1);
+    close(fx.client_fd);
+    STM_ASSERT_OK(stm_fs_unmount(fx.fs));
+    stm_fs_pool_set_test_hooks(NULL);
+    pthread_mutex_destroy(&c.mu);
+    pthread_cond_destroy(&c.cv);
+}
+
+/* The whole of it, on a pool that is full: a file unlinked while it is open
+ * holds the room, its close is sent, and the write sent right after it is
+ * written, though it is tried before the close has begun. */
+STM_TEST(p9_pool_a_write_after_a_close_finds_its_room) {
+    pool_fix fx;
+    order_ctl c;
+    ord_up(&fx, "pool_ord_full");
+    static uint8_t b[1u << 20], q[(1u << 15) + 64u];
+    uint64_t big = 0, fill = 0, at = 0;
+    STM_ASSERT_OK(stm_fs_lookup(fx.fs, 1u, 1u, (const uint8_t *)"b", 1, &big));
+    for (unsigned i = 0; i < 64u; i++)
+        STM_ASSERT_OK(stm_fs_write(fx.fs, 1u, big, i * 8192ull, b, 4096));
+    STM_ASSERT_OK(stm_fs_commit(fx.fs));
+    STM_ASSERT_OK(stm_fs_unlink(fx.fs, 1u, 1u, (const uint8_t *)"b", 1));
+    STM_ASSERT_OK(stm_fs_create_file(fx.fs, 1u, 1u, (const uint8_t *)"fill", 4,
+                                     0100644u, 0, 0, &fill));
+    for (size_t step = sizeof b; step >= 4096u; step /= 4u)
+        while (stm_fs_write(fx.fs, 1u, fill, at, b, step) == STM_OK)
+            at += step;
+    STM_ASSERT_OK(stm_fs_commit(fx.fs));
+    STM_ASSERT_ERR(stm_fs_write(fx.fs, 1u, fill, at, b, 1u << 15), STM_ENOSPC);
+    ord_install(&c, 1u);
+    ord_send(&fx, q, build_tclunk(q, ORD_TAG, 1));
+    ord_await(&c, &c.in, 1u);
+    ord_send(&fx, q, build_twrite(q, ORD_TAG + 1u, 2, 4096, b, 1u << 15));
+    ord_await(&c, &c.waits, 2u);
+    ord_let_go(&c, 1u);
+    (void)ord_expect(&fx, 0, STM_9P_RCLUNK);
+    (void)ord_expect(&fx, 1, STM_9P_RWRITE);
+    ord_down(&fx, &c);
 }
 
 STM_TEST_MAIN("9p pool (CF-2a/2b)")

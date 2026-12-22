@@ -163,11 +163,12 @@ typedef struct {
      * specs/left_list.tla). `left`: what a scan met; `left_more`: records
      * past left_lo, in key order, may hold others, for the scan that goes
      * on once `left` is empty. `back`: those added one by one, in that order:
-     * idx->left_tick as the last free with a commit that failed was begun, the
-     * epoch if it was for want of room, and the sweep that put it back without
-     * one. `left_lost`: one had to
-     * make room there; only a scan from the start meets it again. An entry
-     * is a hint: the free looks at the record and its holds. */
+     * idx->left_tick as the last free with a commit that failed was begun (0:
+     * none was tried), the epoch if it was for want of room, and the sweep
+     * that put it back without one. `left_lost`: some had to make room there,
+     * the oldest `tick` among them lost_tick; only a scan from the start meets
+     * them again. An entry is a hint: the free looks at the record and its
+     * holds. */
     uint64_t  left[STM_INODE_LEFT_MAX];
     uint32_t  left_n;
     bool      left_more;
@@ -175,6 +176,7 @@ typedef struct {
     struct { uint64_t ino, tick, epoch, put; } back[STM_INODE_LEFT_MAX];
     uint32_t  back_n;
     bool      left_lost;
+    uint64_t  lost_tick;
 } stm_inode_dsstate;
 
 /* P9.5-PARALLEL-3 impl-1: per-inode lock slot. Refcounted; lives in a
@@ -328,6 +330,7 @@ static stm_inode_dsstate *get_or_create_dsstate(stm_inode_index *idx,
     s->left_lo       = 0u;
     s->back_n        = 0u;
     s->left_lost     = false;
+    s->lost_tick     = 0u;
     return s;
 }
 
@@ -374,8 +377,10 @@ static void in_left_add_locked(stm_inode_index *idx, stm_inode_dsstate *s,
     }
     if (!there) {
         if (s->back_n == STM_INODE_LEFT_MAX) {
-            in_left_back_del(s, 0u);
+            if (!s->left_lost || s->back[0].tick < s->lost_tick)
+                s->lost_tick = s->back[0].tick;
             s->left_lost = true;
+            in_left_back_del(s, 0u);
         }
         s->back[s->back_n].ino   = ino;
         s->back[s->back_n].tick  = tick;
@@ -1672,7 +1677,7 @@ stm_status stm_inode_unlink_open(stm_inode_index *idx, uint64_t dataset_id,
     if (ps == STM_OK) {
         if (cascade) *out_fate = STM_INODE_FATE_FREED;
         else if (new_nlink == 0u) *out_fate = STM_INODE_FATE_ORPHANED;
-        if (s) in_left_add_locked(idx, s, ino, idx->left_tick, 0u, 0u);
+        if (s) in_left_add_locked(idx, s, ino, 0u, 0u, 0u);
     }
     must_unlock(idx_lock(idx));
     return ps;
@@ -1824,14 +1829,15 @@ stm_status stm_inode_left_next(stm_inode_index *idx, uint64_t dataset_id,
                                            : STM_OK;
     if (sw->tick == 0u) sw->tick = ++idx->left_tick;
     /* What a scan meets comes before what stayed: one that cannot go does
-     * not stand before the others. One not full scans again only when
-     * nothing is listed, or every op would pay for a scan as long as one
-     * stays. */
+     * not stand before the others. What the list lost is scanned for as long
+     * as none has tried it since the sweep began: its own tries push others
+     * off. One not full scans again only when nothing is listed, or every op
+     * would pay for a scan as long as one stays. */
     while (rc == STM_OK && s->left_n == 0u) {
         if (!s->left_more) {
-            if (!s->left_lost || sw->again || (!sw->full && s->back_n != 0u))
+            if (!s->left_lost || s->lost_tick >= sw->tick ||
+                (!sw->full && s->back_n != 0u))
                 break;
-            sw->again    = true;
             s->left_lost = false;
             s->left_lo   = 0u;
         }
@@ -1890,12 +1896,20 @@ void stm_inode_left_settle(stm_inode_index *idx, stm_inode_left_sweep *sw,
     must_unlock(idx_lock(idx));
 }
 
+uint64_t stm_inode_left_tick(stm_inode_index *idx) {
+    if (!idx) return 0u;
+    must_lock(idx_lock(idx));
+    const uint64_t t = idx->left_tick;
+    must_unlock(idx_lock(idx));
+    return t;
+}
+
 void stm_inode_left_add(stm_inode_index *idx, uint64_t dataset_id,
-                        uint64_t ino, uint64_t epoch) {
+                        uint64_t ino, uint64_t tick, uint64_t epoch) {
     if (!idx || dataset_id == 0 || ino == 0) return;
     must_lock(idx_lock(idx));
     stm_inode_dsstate *s = get_or_create_dsstate(idx, dataset_id);
-    if (s) in_left_add_locked(idx, s, ino, idx->left_tick, epoch, 0u);
+    if (s) in_left_add_locked(idx, s, ino, tick, epoch, 0u);
     must_unlock(idx_lock(idx));
 }
 

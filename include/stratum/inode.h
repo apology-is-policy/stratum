@@ -555,7 +555,6 @@ bool stm_inode_anon_release(stm_inode_index *idx, uint64_t dataset_id,
  * to its stm_inode_left_settle. */
 typedef struct stm_inode_left_sweep {
     bool     full;      /* for an op the pool has no room for */
-    bool     again;     /* it has scanned from the start again */
     bool     added;     /* the one in hand was added, not scanned */
     uint64_t epoch;     /* not full: what found no room in it is passed over */
     uint64_t tick;      /* which sweep it is */
@@ -605,8 +604,10 @@ stm_status stm_inode_left_next(stm_inode_index *idx, uint64_t dataset_id,
                                stm_inode_left_sweep *sw, uint64_t *out_ino);
 void stm_inode_left_settle(stm_inode_index *idx, stm_inode_left_sweep *sw,
                            stm_inode_left_fate fate, uint64_t epoch);
+STM_MUST_USE
+uint64_t stm_inode_left_tick(stm_inode_index *idx);
 void stm_inode_left_add(stm_inode_index *idx, uint64_t dataset_id,
-                        uint64_t ino, uint64_t epoch);
+                        uint64_t ino, uint64_t tick, uint64_t epoch);
 
 /*
  * Retire the FREED record of (dataset_id, ino): delete it, so the ino is

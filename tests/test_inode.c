@@ -2290,6 +2290,13 @@ static uint64_t oi_anon(stm_inode_index *idx, uint64_t *gen)
     return ino;
 }
 
+/* A free of it, begun and failed just now. */
+static void oi_add(stm_inode_index *idx, uint64_t ds, uint64_t ino,
+                   uint64_t epoch)
+{
+    stm_inode_left_add(idx, ds, ino, stm_inode_left_tick(idx), epoch);
+}
+
 static uint64_t oi_offer(stm_inode_index *idx, stm_inode_left_sweep *sw)
 {
     uint64_t ino = 0;
@@ -2540,7 +2547,7 @@ STM_TEST(inode_the_seed_lists_what_a_crash_left) {
     STM_ASSERT_ERR(stm_inode_free_orphan(idx, 1, b, NULL), STM_EBUSY);
     STM_ASSERT_TRUE(oi_close(idx, b));
 
-    stm_inode_left_add(idx, 1, b, 0u);
+    oi_add(idx, 1, b, 0u);
     STM_ASSERT_TRUE(stm_inode_left_any(idx));
     stm_inode_dsstate_forget(idx, 1);                   /* dataset destroyed */
     STM_ASSERT_FALSE(stm_inode_left_any(idx));
@@ -2573,9 +2580,9 @@ STM_TEST(inode_more_orphans_than_the_list_holds_are_all_offered) {
         STM_ASSERT_FALSE(stm_inode_left_any(idx));
 
         if (!freed) {
-            stm_inode_left_add(idx, 1, 1u, 0u);
+            oi_add(idx, 1, 1u, 0u);
             for (uint64_t ino = 1; ino <= N; ino++)     /* 1 is there */
-                stm_inode_left_add(idx, 1, ino, 0u);
+                oi_add(idx, 1, ino, 0u);
             unsigned found = 0;
             for (uint64_t ino; (ino = oi_next(idx, false)) != 0u; found++) {
                 STM_ASSERT_OK(stm_inode_free_orphan(idx, 1, ino, NULL));
@@ -2613,7 +2620,7 @@ static unsigned oi_sweep(stm_inode_index *idx, bool full, unsigned most,
         STM_ASSERT_TRUE(ino < 256u);
         offered[ino]++;
         if (stays[ino]) {
-            stm_inode_left_add(idx, 1, ino, 0u);
+            oi_add(idx, 1, ino, 0u);
             stayed++;
         } else {
             STM_ASSERT_OK(stm_inode_free_orphan(idx, 1, ino, NULL));
@@ -2699,9 +2706,9 @@ STM_TEST(inode_an_orphan_listed_during_a_sweep_waits_for_the_next) {
     stm_inode_index *idx = oi_left(3u);
     stm_inode_left_sweep sw = { .full = true };
     STM_ASSERT_EQ(oi_offer(idx, &sw), (uint64_t)1);
-    stm_inode_left_add(idx, 1, 1u, 0u);
-    stm_inode_left_add(idx, 1, 1u, 0u);             /* listed once */
-    stm_inode_left_add(idx, 1, 3u, 0u);             /* the scan has it already */
+    oi_add(idx, 1, 1u, 0u);
+    oi_add(idx, 1, 1u, 0u);             /* listed once */
+    oi_add(idx, 1, 3u, 0u);             /* the scan has it already */
     STM_ASSERT_EQ(oi_offer(idx, &sw), (uint64_t)2);
     STM_ASSERT_EQ(oi_offer(idx, &sw), (uint64_t)3);
     STM_ASSERT_EQ(oi_offer(idx, &sw), (uint64_t)0);
@@ -2721,9 +2728,9 @@ STM_TEST(inode_a_scan_that_meets_nothing_does_not_end_the_sweep) {
     stm_inode_index *idx = oi_left(65u);
     stm_inode_left_sweep a = { .full = true }, b = { .full = true };
     STM_ASSERT_EQ(oi_offer(idx, &a), (uint64_t)1);
-    stm_inode_left_add(idx, 1, 1u, 0u);
+    oi_add(idx, 1, 1u, 0u);
     for (uint64_t i = 2; i <= 64u; i++) STM_ASSERT_EQ(oi_offer(idx, &b), i);
-    for (uint64_t i = 65; i <= 128u; i++) stm_inode_left_add(idx, 1, i, 0u);
+    for (uint64_t i = 65; i <= 128u; i++) oi_add(idx, 1, i, 0u);
     STM_ASSERT_EQ(oi_offer(idx, &b), (uint64_t)1);
     oi_down(idx);
 }
@@ -2762,7 +2769,7 @@ STM_TEST(inode_a_full_sweep_is_offered_what_others_have_in_hand) {
 
     /* Its free failed since `b` began: not for `b` any more. */
     oi_settle(idx, &a, STM_INODE_LEFT_PASSED);
-    stm_inode_left_add(idx, 1, 1u, 0u);
+    oi_add(idx, 1, 1u, 0u);
     stm_inode_left_sweep e = { .full = false }, f = { .full = true };
     STM_ASSERT_EQ(oi_take(idx, &e), (uint64_t)1);
     STM_ASSERT_EQ(oi_offer(idx, &b), (uint64_t)0);
@@ -2771,7 +2778,7 @@ STM_TEST(inode_a_full_sweep_is_offered_what_others_have_in_hand) {
 
     /* Another dataset's is that dataset's ops' to wait for. */
     stm_inode_left_sweep g = { .full = false }, h = { .full = true };
-    stm_inode_left_add(idx, 2, 7u, 0u);
+    oi_add(idx, 2, 7u, 0u);
     STM_ASSERT_OK(stm_inode_left_next(idx, 2, &g, &none));
     STM_ASSERT_EQ(none, (uint64_t)7);
     oi_settle(idx, &c, STM_INODE_LEFT_PASSED);
@@ -2820,8 +2827,8 @@ STM_TEST(inode_a_sweep_is_offered_none_that_stayed_since_it_began) {
 STM_TEST(inode_no_small_sweep_tries_again_in_an_epoch) {
     stm_inode_index *idx = oi_left(1u);
     STM_ASSERT_EQ(oi_next(idx, true), (uint64_t)1);
-    stm_inode_left_add(idx, 1, 5u, 3u);
-    stm_inode_left_add(idx, 1, 6u, 0u);
+    oi_add(idx, 1, 5u, 3u);
+    oi_add(idx, 1, 6u, 0u);
     stm_inode_left_sweep a = { .epoch = 3u }, b = { .full = true, .epoch = 3u },
                          c = { .epoch = 4u };
     STM_ASSERT_EQ(oi_take(idx, &a), (uint64_t)6);
@@ -2941,13 +2948,91 @@ STM_TEST(inode_a_scan_that_fails_is_given_up) {
     STM_ASSERT_EQ(scans, 1u);
     STM_ASSERT_FALSE(stm_inode_left_any(idx));
     stm_inode_set_left_scan_hook_for_test(NULL, NULL);
-    for (uint64_t i = 1; i <= 65u; i++) stm_inode_left_add(idx, 1, i, 0u);
+    for (uint64_t i = 1; i <= 65u; i++) oi_add(idx, 1, i, 0u);
     stm_inode_left_sweep b = { .full = true };
     STM_ASSERT_EQ(oi_offer(idx, &b), (uint64_t)1);
     for (uint64_t i = 66; i <= 70u; i++) STM_ASSERT_EQ(oi_offer(idx, &b), i);
     for (uint64_t i = 2; i <= 65u; i++) STM_ASSERT_EQ(oi_offer(idx, &b), i);
     STM_ASSERT_EQ(oi_offer(idx, &b), (uint64_t)0);
     oi_down(idx);
+}
+
+/* A close says when its free of an orphan began, not when it came to list it:
+ * a sweep that began in between tries it, as it does one no free was tried
+ * of. */
+STM_TEST(inode_a_close_counts_from_the_start_of_its_free) {
+    stm_inode_index *idx = inode_test_idx();
+    const uint64_t began = stm_inode_left_tick(idx);
+    stm_inode_left_sweep a = { .full = true };
+    STM_ASSERT_EQ(oi_take(idx, &a), (uint64_t)0);
+    STM_ASSERT_TRUE(stm_inode_left_tick(idx) > began);
+    stm_inode_left_add(idx, 1, 5u, began, 0u);
+    STM_ASSERT_EQ(oi_take(idx, &a), (uint64_t)5);
+    oi_settle(idx, &a, STM_INODE_LEFT_STAYS);
+    STM_ASSERT_EQ(oi_take(idx, &a), (uint64_t)0);
+    oi_add(idx, 1, 6u, 0u);
+    STM_ASSERT_EQ(oi_take(idx, &a), (uint64_t)0);
+    stm_inode_left_add(idx, 1, 7u, 0u, 0u);
+    STM_ASSERT_EQ(oi_take(idx, &a), (uint64_t)7);
+    oi_settle(idx, &a, STM_INODE_LEFT_STAYS);
+    STM_ASSERT_EQ(oi_take(idx, &a), (uint64_t)0);
+    STM_ASSERT_EQ(stm_inode_left_tick(NULL), (uint64_t)0);
+    oi_down(idx);
+}
+
+/* Two refused ops at once and more orphans that stay than the list holds:
+ * what one of them adds pushes off what neither has tried, and each goes on
+ * until none of those is left. */
+STM_TEST(inode_two_sweeps_push_off_none_nobody_tried) {
+    enum { N = 65 };
+    stm_inode_index *idx = oi_left(N);
+    /* An op refused before them tried 64, and the next the last one: the
+     * list is full, and has lost one. */
+    stm_inode_left_sweep s = { .full = true }, t = { .full = true };
+    for (unsigned k = 0; k < 64u; k++) {
+        STM_ASSERT_TRUE(oi_take(idx, &s) != 0u);
+        oi_settle(idx, &s, STM_INODE_LEFT_STAYS);
+    }
+    STM_ASSERT_TRUE(oi_take(idx, &t) != 0u);
+    oi_settle(idx, &t, STM_INODE_LEFT_STAYS);
+
+    stm_inode_left_sweep a = { .full = true }, b = { .full = true };
+    bool tried[N + 1u] = { false };
+    unsigned na = 0, nb = 0;
+    for (uint64_t i; na < 200u && (i = oi_take(idx, &a)) != 0u; na++) {
+        tried[i] = true;
+        const uint64_t j = nb < 30u ? oi_take(idx, &b) : 0u;
+        if (j != 0u) {
+            tried[j] = true;
+            nb++;
+            oi_settle(idx, &b, STM_INODE_LEFT_STAYS);
+        }
+        oi_settle(idx, &a, STM_INODE_LEFT_STAYS);
+    }
+    STM_ASSERT_TRUE(na < 200u);
+    STM_ASSERT_EQ(nb, 30u);
+    for (uint64_t i = 1; i <= N; i++) STM_ASSERT_TRUE(tried[i]);
+    oi_down(idx);
+}
+
+/* Of what was pushed off, the one tried longest ago is what a sweep scans
+ * again for, whether it went first or last. */
+STM_TEST(inode_a_sweep_scans_for_the_oldest_pushed_off) {
+    for (unsigned at = 0; at < 2u; at++) {
+        stm_inode_index *idx = oi_left(1u);
+        STM_ASSERT_EQ(oi_next(idx, true), (uint64_t)1);
+        const uint64_t before = stm_inode_left_tick(idx);
+        stm_inode_left_sweep a = { .full = true };
+        STM_ASSERT_EQ(oi_take(idx, &a), (uint64_t)0);
+        for (uint64_t i = 0; i < 66u; i++) {        /* the first two go */
+            if (i == at) stm_inode_left_add(idx, 1, 1u, before, 0u);
+            else         oi_add(idx, 1, 100u + i, 0u);
+        }
+        STM_ASSERT_EQ(oi_take(idx, &a), (uint64_t)1);
+        oi_settle(idx, &a, STM_INODE_LEFT_STAYS);
+        STM_ASSERT_EQ(oi_take(idx, &a), (uint64_t)0);
+        oi_down(idx);
+    }
 }
 
 STM_TEST_MAIN("test_inode")

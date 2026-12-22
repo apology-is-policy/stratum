@@ -2,7 +2,7 @@
 /*
  * fs_pool — CF-2a: the per-connection 9P dispatch pool.
  *
- * Design: docs/cf-2-design.md §3 (invariants CF2-I1/I2/I4/I6/I8 live
+ * Design: docs/cf-2-design.md §3 (invariants CF2-I1/I2/I4/I6/I8/I9 live
  * here; CF2-I3/I5 are server.c's — CF-2b). Shape summary:
  *
  *   reader (caller thread)          workers (N threads)
@@ -31,6 +31,12 @@
  *
  * Every handler is finite-duration (stm_fs_lock is non-blocking), so
  * every wait here terminates once the in-flight ops complete.
+ *
+ * Requests of a connection run beside each other in any order, with one
+ * exception (CF2-I9; specs/pool_order.tla): one that finds no room is not
+ * refused for what a close sent before it is about to give back
+ * (pool_handle). A worker waits only for requests older than its own, which
+ * all have a worker, so those waits cannot form a circle or use the pool up.
  */
 
 #include "fs_pool.h"
@@ -78,12 +84,14 @@ typedef struct {
     uint8_t    type;
     uint8_t   *req;             /* heap frame, exact wire size */
     uint32_t   req_len;
+    uint64_t   seq;             /* its place in the order of admission */
 } pool_slot;
 
 typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t  work_cv;    /* workers: queue non-empty / teardown */
-    pthread_cond_t  slot_cv;    /* reader: completion / space / barrier */
+    pthread_cond_t  slot_cv;    /* reader: completion / space / barrier;
+                                 * a worker behind an older close */
 
     pool_slot slots[STM_FS_POOL_SLOTS];
     uint16_t  ring[STM_FS_POOL_SLOTS];  /* FIFO of slot indices */
@@ -91,6 +99,7 @@ typedef struct {
     uint32_t  n_queued;                 /* ring occupancy */
     uint32_t  n_inflight;               /* slots not FREE */
     size_t    queued_bytes;             /* sum req_len over QUEUED slots */
+    uint64_t  admitted;                 /* the last seq given out */
 
     bool       draining;   /* no more admissions; drain queue, then exit */
     bool       dead;       /* fatal latch: abandon queued, skip replies */
@@ -147,6 +156,66 @@ typedef struct {
     pthread_t tid;
 } pool_worker_handle;
 
+/* Whether a Tclunk admitted before `seq` still runs. The queue is first in,
+ * first out, so once `seq` is popped every older one has been too. Caller
+ * holds mu. */
+static bool pool_older_clunk_locked(const fs_pool *p, uint64_t seq)
+{
+    for (uint32_t i = 0; i < STM_FS_POOL_SLOTS; i++) {
+        const pool_slot *sl = &p->slots[i];
+        if (sl->state == SLOT_EXECUTING && sl->type == STM_9P_TCLUNK &&
+            sl->seq < seq)
+            return true;
+    }
+    return false;
+}
+
+/* Wait for them. False: the connection has died. */
+static bool pool_await_older_clunks(fs_pool *p, const pool_slot *sl)
+{
+    pool_lock(p);
+    if (g_test_hooks.on_order_wait)
+        g_test_hooks.on_order_wait(g_test_hooks.arg, sl->tag);
+    while (pool_older_clunk_locked(p, sl->seq))
+        pthread_cond_wait(&p->slot_cv, &p->mu);
+    const bool alive = !p->dead;
+    pool_unlock(p);
+    return alive;
+}
+
+/* Whether `resp` says that the pool has no room for the request. */
+static bool pool_refused_for_room(const uint8_t *resp, uint32_t len)
+{
+    return len >= STM_9P_HDR_SIZE + 4u && resp[4] == STM_9P_RLERROR &&
+           stratumd_decode_le32(resp + STM_9P_HDR_SIZE) == STM_9P_ECODE_ENOSPC;
+}
+
+/* Handle the slot's request (CF2-I9). A close may answer its program before
+ * the Rclunk: Thylacine's kernel sends the Tclunk and goes on. The last close
+ * of an unlinked file gives its room back, which takes a while, and the write
+ * the program sends next is not to be told that there is none. So one refused
+ * for room that came up while an older Tclunk ran (`behind`, looked at before
+ * its try: one that ends between the try and a later look would be missed) is
+ * tried again once those have ended. The refused try changed nothing its next
+ * one does not find done (fs.c FS_SWEPT), and the wait is here because the
+ * handler has let its fid pins go, which such a Tclunk may wait for. A Tclunk
+ * that writes an attribute has one try, so it waits first. */
+static stm_status pool_handle(fs_pool *p, const pool_slot *sl, bool behind,
+                              uint8_t *resp, uint32_t resp_cap, uint32_t *rlen)
+{
+    const bool clunk = sl->type == STM_9P_TCLUNK;
+    if (behind && clunk &&
+        stm_9p_server_clunk_writes(p->srv, sl->req, sl->req_len))
+        (void)pool_await_older_clunks(p, sl);
+    stm_status rc = stm_9p_server_handle(p->srv, sl->req, sl->req_len,
+                                         resp, resp_cap, rlen);
+    if (behind && !clunk && rc == STM_OK &&
+        pool_refused_for_room(resp, *rlen) && pool_await_older_clunks(p, sl))
+        rc = stm_9p_server_handle(p->srv, sl->req, sl->req_len,
+                                  resp, resp_cap, rlen);
+    return rc;
+}
+
 static void *pool_worker_main(void *arg)
 {
     fs_pool *p = arg;
@@ -185,6 +254,7 @@ static void *pool_worker_main(void *arg)
 
         sl->state = SLOT_EXECUTING;
         uint32_t need = p->resp_need;
+        const bool behind = pool_older_clunk_locked(p, sl->seq);
         pool_unlock(p);
 
         if (resp_cap < need) {
@@ -211,10 +281,8 @@ static void *pool_worker_main(void *arg)
 
         {
             uint32_t   rlen = 0;
-            stm_status hrc  = stm_9p_server_handle(p->srv,
-                                                     sl->req, sl->req_len,
-                                                     resp, resp_cap,
-                                                     &rlen);
+            stm_status hrc  = pool_handle(p, sl, behind, resp, resp_cap,
+                                          &rlen);
             pool_lock(p);
             bool send = false;
             if (hrc != STM_OK || rlen == 0u) {
@@ -846,6 +914,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
         sl->type          = type;
         sl->req           = frame;
         sl->req_len       = size;
+        sl->seq           = ++p->admitted;
 
         p->ring[(p->ring_head + p->n_queued) % STM_FS_POOL_SLOTS] =
             (uint16_t)(sl - p->slots);

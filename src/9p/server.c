@@ -4889,6 +4889,19 @@ uint32_t stm_9p_server_msize(const stm_9p_server *s)
     return s ? s->msize : 0;
 }
 
+bool stm_9p_server_clunk_writes(stm_9p_server *s,
+                                const uint8_t *req, uint32_t req_len)
+{
+    if (!s || !req || req_len < STM_9P_HDR_SIZE + 4u ||
+        req[4] != STM_9P_TCLUNK)
+        return false;
+    must_lock(&s->lock);
+    const p9_fid *f = fid_get(s, p9l_g32(req + STM_9P_HDR_SIZE));
+    const bool writes = f && f->kind == P9_FID_AUX_XATTR && f->is_xattr_create;
+    must_unlock(&s->lock);
+    return writes;
+}
+
 void stm_9p_server_destroy(stm_9p_server *s)
 {
     if (!s) return;

@@ -1276,6 +1276,96 @@ STM_TEST(fs_what_another_sweep_found_gone_counts_too) {
     fo_down(&x);
 }
 
+/* The free of a close's orphan, begun before a refused op's sweep did: it
+ * waits for the sweep, which waits, at the first it has in hand, for that
+ * close to end. */
+typedef struct {
+    const fo   *x;
+    uint64_t    first, closed;
+    atomic_bool begun, swept, ended;
+    atomic_uint tries;          /* of `closed` */
+} fo_late;
+
+static stm_status fo_late_hook(uint64_t ino, void *arg)
+{
+    fo_late *l = arg;
+    if (ino == l->closed) {
+        if (atomic_fetch_add(&l->tries, 1u) != 0u) return STM_OK;
+        atomic_store(&l->begun, true);
+        (void)fo_wait(&l->swept, 20000);
+        return STM_EIO;
+    }
+    atomic_store(&l->swept, true);
+    (void)fo_wait(&l->ended, 20000);
+    return STM_EIO;
+}
+
+static void *fo_late_close(void *arg)
+{
+    fo_late *l = arg;
+    fo_close(l->x, l->closed);
+    atomic_store(&l->ended, true);
+    return NULL;
+}
+
+/* A close whose free failed for what there was before the op was refused says
+ * nothing of what there is since, however late it lists the orphan. */
+STM_TEST(fs_a_close_begun_before_the_sweep_does_not_count_for_it) {
+    fo x = fo_up("fo_late_close", 0);
+    STM_ASSERT_OK(fo_create(&x, x.root, "f", NULL));
+    static fo_late l;
+    l = (fo_late){ .x = &x };
+    l.first  = fo_orphan(&x, "o1", 0, /*listed=*/false);
+    l.closed = fo_orphan(&x, "o2", 0, /*listed=*/false);
+    stm_fs_fail_next_inode_free_for_test(x.fs, STM_EIO);
+    fo_close(&x, l.first);
+    stm_fs_set_orphan_free_hook_for_test(x.fs, fo_late_hook, &l);
+    pthread_t t;
+    STM_ASSERT_EQ(pthread_create(&t, NULL, fo_late_close, &l), 0);
+    STM_ASSERT_TRUE(fo_wait(&l.begun, 20000));
+    STM_ASSERT_OK(fo_refused_op(&x));
+    STM_ASSERT_EQ(pthread_join(t, NULL), 0);
+    STM_ASSERT_TRUE(atomic_load(&l.ended));
+    STM_ASSERT_EQ(atomic_load(&l.tries), 2u);
+    STM_ASSERT_TRUE(fo_is_orphan(&x, l.first));
+    STM_ASSERT_FALSE(fo_still(&x, l.closed));
+    stm_fs_set_orphan_free_hook_for_test(x.fs, NULL, NULL);
+    fo_down(&x);
+}
+
+/* A free the pool had no room for counts for the epoch it began in: the next
+ * small sweeps pass the orphan over until a commit, and the free's own commit
+ * is one. By a close, then by a sweep. */
+STM_TEST(fs_a_free_with_no_room_counts_for_the_epoch_it_began_in) {
+    fo x = fo_up("fo_epoch", 0);
+    uint64_t o = fo_orphan(&x, "a", 0, /*listed=*/false);
+    stm_fs_refuse_ops_for_test(x.fs, 1u);           /* no commit */
+    fo_close(&x, o);
+    STM_ASSERT_OK(fo_create(&x, x.root, "a1", NULL));
+    STM_ASSERT_TRUE(fo_is_orphan(&x, o));
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    STM_ASSERT_OK(fo_create(&x, x.root, "a2", NULL));
+    STM_ASSERT_FALSE(fo_still(&x, o));
+
+    o = fo_orphan(&x, "b", 0, /*listed=*/false);
+    stm_fs_refuse_admissions_for_test(x.fs, 1u);    /* a commit, then none */
+    stm_fs_fail_next_inode_free_for_test(x.fs, STM_ENOSPC);
+    fo_close(&x, o);
+    STM_ASSERT_TRUE(fo_is_orphan(&x, o));
+    STM_ASSERT_OK(fo_create(&x, x.root, "b1", NULL));
+    STM_ASSERT_FALSE(fo_still(&x, o));
+
+    o = fo_orphan(&x, "c", 0, /*listed=*/false);
+    fo_remount(&x);
+    stm_fs_refuse_admissions_for_test(x.fs, 2u);    /* the create, too */
+    stm_fs_fail_next_inode_free_for_test(x.fs, STM_ENOSPC);
+    STM_ASSERT_OK(fo_create(&x, x.root, "c1", NULL));
+    STM_ASSERT_TRUE(fo_is_orphan(&x, o));
+    STM_ASSERT_OK(fo_create(&x, x.root, "c2", NULL));
+    STM_ASSERT_FALSE(fo_still(&x, o));
+    fo_down(&x);
+}
+
 /* Every op of a client the pool has no room for looks for what a crash
  * left, and is done once room is found. */
 typedef struct { uint64_t src, dst, dir, anon; } fo_leg;
@@ -1950,7 +2040,7 @@ STM_TEST(fs_a_rollback_gives_an_anonymous_files_number_to_another) {
         char nm[8];
         snprintf(nm, sizeof nm, "z%u", i);
         STM_ASSERT_OK(fo_create(&x, x.root, nm, NULL));
-        if (i == 2u) stm_inode_left_add(fo_iidx(&x), x.ds, second, 0u);
+        if (i == 2u) stm_inode_left_add(fo_iidx(&x), x.ds, second, 0u, 0u);
     }
     fo_check(&x, x.ds, second, 20000, 5);
     STM_ASSERT_OK(stm_fs_unlink_anon(x.fs, x.ds, second));
