@@ -6210,9 +6210,13 @@ static stm_status fs_write_on(stm_fs *fs, void *arg)
     size_t more = 0;
     fs_claim_restart(fs);
     stm_status s = fs_write_regular_locked(fs, w->iidx, w->ds, w->ino, w->iv,
-                                           w->off + w->done, w->buf + w->done,
-                                           w->len - w->done, &more);
-    w->done += more;
+                                           w->off, w->buf, w->len, &more);
+    if (more != 0u) {                   /* the next try goes on from here */
+        w->off  += more;
+        w->buf  += more;
+        w->len  -= more;
+        w->done += more;
+    }
     return s;
 }
 
