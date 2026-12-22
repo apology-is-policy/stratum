@@ -244,11 +244,13 @@ any number (`<stratum/inode_testing.h>`).
 stm_status stm_inode_open_ref        (idx, ebr, ds, ino, gen, *out_value);
 stm_status stm_inode_open_ref_locked (idx, ds, ino, gen, *out_value);
 bool       stm_inode_open_unref      (idx, ebr, ds, ino);
-bool       stm_inode_is_held         (idx, ds, ino);
+bool       stm_inode_is_held         (idx, ds, ino, gen);
 stm_status stm_inode_unlink_open     (idx, ds, ino, keep, *out_fate);
-stm_status stm_inode_free_orphan     (idx, ds, ino, creator);
+stm_status stm_inode_free_orphan     (idx, ds, ino, *creator_gen);
+bool       stm_inode_anon_gen        (idx, ds, ino, *out_gen);
+void       stm_inode_anon_release    (idx, ds, ino, gen);
 bool       stm_inode_left_any        (idx);
-stm_status stm_inode_left_next       (idx, ds, seed, *out_ino);
+stm_status stm_inode_left_next       (idx, ds, *sweep, *out_ino);
 void       stm_inode_left_add        (idx, ds, ino);
 ```
 
@@ -273,17 +275,45 @@ The count and the record change under one lock, `idx->lock`:
 The slot is keyed by (dataset, ino), not by generation. A rollback or the
 dataset's destruction takes an open inode's record away; if the ino is
 reused, the stale opens hold the new inode too until they close, and every
-close finds the open it ends.
+close finds the open it ends. The creator's hold does carry the generation
+it made (`anon_gen`) and counts for that one alone: a rollback can put a
+named file back at the ino, and no close would ever end the hold on it.
+`stm_fs_unlink_anon` ends the hold also where it finds the inode gone or
+named, and a `stm_fs_create_anon` that fails leaves none: an orphan its own
+free could not take goes on the list below.
 
-**What a crash leaves.** The seed scan (the first allocation or free in a
-dataset after a mount or a rollback) lists the first 64 orphans it meets in
-`dsstate.left`; past those `left_more` sends a second scan from `left_lo`
-once the list is empty. A free that failed adds its inode. An entry is a
-hint: the free looks at the record and its holds. `stm_fs`'s
-`fs_sweep_after` frees two after each create, mkdir, symlink, unlink, rmdir
-and rename in the dataset, and for an op that answered `STM_ENOSPC` (a
-write too) seeds the list, frees up to 64 and lets the op try again until
-it fits or none is left that goes.
+**What a crash leaves** (`specs/left_list.tla`). Each dataset has a list of
+left orphans in two parts of 64:
+
+- `left` holds what a scan of the records met, in key order. The seed scan
+  (the first allocation or free in a dataset after a mount or a rollback)
+  fills it; `left_more` says that records past `left_lo` may hold others,
+  and the scan goes on from there once `left` is empty.
+- `back` holds those added one by one: a free that failed, at a last close
+  or in a sweep. With no room there the oldest goes, and `left_lost` notes
+  that only a scan from the start will meet it again.
+
+An entry is a hint: the free looks at the record and its holds, and drops
+one that somebody holds, for its last close frees it. `stm_inode_left_next`
+offers `left` before `back`, so an orphan that cannot be freed stands
+before no other, and offers what is in `back` once a sweep
+(`stm_inode_left_sweep`, `left_tick`).
+
+`stm_fs`'s `fs_sweep_after` runs the sweeps:
+
+- A small one after each create, mkdir, symlink, unlink, rmdir and rename
+  in the dataset: it looks at two. It lets the free commit for room only
+  the first time an orphan is tried; beside one the pool has no room to
+  free, every op would commit otherwise.
+- A full one for any op on a file or a name that answered `STM_ENOSPC`
+  (`FS_RETURN_SWEPT`, and the loops of the ops above and of `fs_write`,
+  which starts again only while nothing was written). It seeds the list if
+  nothing has, scans once more for lost ones, and ends after 64 freed or 64
+  that stayed. The op starts again if any was freed. So an op answers
+  `STM_ENOSPC` once a sweep freed nothing: every orphan there was has been
+  tried, or 64 that cannot go, and the next op's sweep goes on past those.
+
+A scan that fails is not tried again before the next mount.
 
 ### Reserved ino values
 

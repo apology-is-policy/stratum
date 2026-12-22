@@ -141,6 +141,14 @@ void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve_nodes,
  */
 void stm_fs_fail_next_inode_free_for_test(stm_fs *fs, stm_status fail);
 
+/* Asked as an orphan (its last close's, the sweep's, unlink_anon's) is
+ * freed; what it answers other than STM_OK stands in place of the free.
+ * Under the inode's pin. NULL clears it. */
+typedef stm_status (*stm_fs_orphan_free_hook)(uint64_t ino, void *arg);
+void stm_fs_set_orphan_free_hook_for_test(stm_fs *fs,
+                                          stm_fs_orphan_free_hook fn,
+                                          void *arg);
+
 /*
  * Make the next dirent that unlink, rmdir or rename over an existing
  * name installs to give a name back, after a free that failed, answer
@@ -467,6 +475,10 @@ void stm_fs_fail_drains_after_for_test(stm_fs *fs, stm_status fail,
 /* Refuse the next `n` admissions that may wait for a commit, as a full
  * epoch would: each runs the commit and asks again. Not thread-safe. */
 void stm_fs_refuse_admissions_for_test(stm_fs *fs, uint32_t n);
+
+/* Refuse the next `n` of them outright, without the commit, as a pool with
+ * no room for the op even after one. */
+void stm_fs_refuse_ops_for_test(stm_fs *fs, uint32_t n);
 
 /* Refuse the next `n` asks of a cold migrate's admission gate, as a full
  * epoch would. Not thread-safe. */

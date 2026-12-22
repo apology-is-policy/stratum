@@ -564,7 +564,7 @@ Reflink shares hot extents through the allocator's refcount and cold ones throug
 | `st_blocks` | Synthetic, `(size + 511) / 512`, so `du` reports logical size |
 | Sparse files | Supported; no `SEEK_HOLE` or `SEEK_DATA` |
 | `O_APPEND` | Atomic: the end of file is read under the write's exclusive pin on the inode |
-| Unlink while open | A file, or a directory, whose last name goes while a fid has it open (`Tlopen`, `Tlcreate`), on any connection, stays until the last of those fids is clunked: I/O goes on, `nlink` is 0, no link gives it a new name. The same for one a rename replaces. What a crash leaves is freed a little at a time by the next creates, removes and renames in its dataset, and at once by an op the pool has no room for. A fid only walked to holds nothing |
+| Unlink while open | A file, or a directory, whose last name goes while a fid has it open (`Tlopen`, `Tlcreate`), on any connection, stays until the last of those fids is clunked: I/O goes on, `nlink` is 0, no link gives it a new name. The same for one a rename replaces. What a crash leaves is freed a little at a time by the next creates, removes and renames in its dataset, and sooner by any op there that the pool has no room for. A fid only walked to holds nothing |
 | mmap | None at this layer; a client maps through its own cache |
 | Read-only flags | `IMMUTABLE`, `APPEND`, `NODUMP` are defined and unused |
 

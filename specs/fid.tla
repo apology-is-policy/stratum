@@ -75,6 +75,11 @@
 \*   - Open mode (Tlopen flags). Orthogonal — modeled as a stateless
 \*     op; the spec's IO action represents read/write/getattr/etc
 \*     uniformly.
+\*   - In the open model: `left` is a set without end and Sweep's free
+\*     always works. The list the code keeps, its bound, its second scan
+\*     and the orphans that cannot be freed are left_list.tla's. The hold
+\*     of an anonymous inode's creator, and a rollback or a destroyed
+\*     dataset under an open, have tests alone (test_fs_open, test_inode).
 
 EXTENDS Naturals, FiniteSets, Sequences, TLC
 

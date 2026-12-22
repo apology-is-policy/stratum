@@ -8317,8 +8317,9 @@ STM_TEST(p9_an_open_never_lands_on_a_fid_walked_to_another_incarnation) {
     op->sz = build_tlopen(op->req, 4, 103, STM_9P_O_RDONLY);
     gap_run_at(&gf, op, gf.ino_tgt, GAP_AT_FRESH, oc_rewalk_to_new_d, NULL);
     STM_ASSERT_OK(op->rc);
-    STM_ASSERT_FALSE(stm_inode_is_held(
-        stm_sync_inode_index(stm_fs_sync(gf.fs)), 1, gf.ino_tgt));
+    for (uint64_t gen = 0; gen < 3u; gen++)
+        STM_ASSERT_FALSE(stm_inode_is_held(
+            stm_sync_inode_index(stm_fs_sync(gf.fs)), 1, gf.ino_tgt, gen));
     STM_ASSERT_EQ(oc_lopen(gf.s1, 103, STM_9P_O_RDONLY, NULL), STM_9P_RLOPEN);
     free(op);
     free(oc_walk);

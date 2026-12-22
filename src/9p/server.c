@@ -4376,8 +4376,9 @@ static stm_status h_xattrcreate(stm_9p_server *s,
     }
 
     /* fid stays bound to the same ino but kind flips to AUX_XATTR
-     * with is_xattr_create=true. is_open stays false; xattr ops use
-     * the fid's special read/write paths. */
+     * with is_xattr_create=true. A fid that was open stays so: its clunk
+     * drops that open (fid_release_locked). xattr ops use the fid's
+     * special read/write paths. */
     f->kind            = P9_FID_AUX_XATTR;
     f->is_xattr_create = true;
     f->xattr_name      = name_copy;

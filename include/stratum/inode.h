@@ -154,9 +154,9 @@ typedef struct stm_ebr_thread stm_ebr_thread;
  * Cleared by `stm_inode_materialize` when a name is linked to it.
  *
  * The orphan state is the ONLY way an ALLOCATED inode can have
- * nlink = 0. An orphan nobody holds open (stm_inode_open_ref; an
- * anonymous one's creator holds it) is garbage: a crash or a failed
- * free left it, and the next frees and creates in its dataset sweep it
+ * nlink = 0. An orphan nobody holds (stm_inode_open_ref; an anonymous
+ * one's creator holds it) is garbage: a crash or a failed free left it,
+ * and the next frees and creates in its dataset sweep it
  * (stm_inode_left_next). Models inode.tla's `~ever_linked` shadow var.
  *
  * stm_inode_set cannot change this bit.
@@ -477,10 +477,13 @@ stm_status stm_inode_free(stm_inode_index *idx, uint64_t dataset_id,
 /* An inode is HELD while a client has it open, on any connection: the index */
 /* counts the opens, in RAM, beside the inode's lock slot. An anonymous      */
 /* inode is also held by its creator, from stm_inode_alloc_anon until        */
-/* stm_inode_materialize or the free. A held inode is never freed: its last  */
-/* name's unlink leaves an orphan, and the last close frees that. The count  */
-/* and the record change under one lock, the index's, so neither an open nor */
-/* a close takes the per-inode lock or waits for a writer.                   */
+/* stm_inode_materialize, the free or stm_inode_anon_release: that           */
+/* incarnation alone, for a rollback can give the ino to another inode. A    */
+/* held inode is never freed: its last name's unlink leaves an orphan, and   */
+/* the last close frees that. The count and the record change under one      */
+/* lock, the index's, so counting an open or a close neither takes the       */
+/* per-inode lock nor waits for a writer. (The free after a last close, the  */
+/* caller's, takes that lock.)                                               */
 /* ========================================================================= */
 
 /*
@@ -512,41 +515,63 @@ STM_MUST_USE
 bool stm_inode_open_unref(stm_inode_index *idx, stm_ebr_thread *ebr,
                           uint64_t dataset_id, uint64_t ino);
 
-/* Whether anybody holds the inode. Under its exclusive pin the answer can
- * still change; a write that rests on it asks again under the index's
- * lock (stm_inode_unlink_open, stm_inode_free_orphan). */
+/* Whether anybody holds the inode's incarnation `gen`. Under its exclusive
+ * pin the answer can still change; a write that rests on it asks again
+ * under the index's lock (stm_inode_unlink_open, stm_inode_free_orphan). */
 STM_MUST_USE
 bool stm_inode_is_held(stm_inode_index *idx, uint64_t dataset_id,
-                       uint64_t ino);
+                       uint64_t ino, uint64_t gen);
 
 /*
- * Frees the orphan: ALLOCATED + ORPHAN -> FREED. `creator`: the caller is
- * the anonymous inode's creator, whose own hold does not count and ends.
- * Refusals: no record, or FREED (STM_ENOENT); not an orphan (STM_EINVAL);
- * held (STM_EBUSY: the last close frees it); engine errors verbatim. The
- * caller has the exclusive pin.
+ * Frees the orphan: ALLOCATED + ORPHAN -> FREED. `creator` (or NULL): the
+ * caller created the anonymous inode, that incarnation, and its own hold
+ * does not count and ends. Refusals: no record, FREED, or not the
+ * creator's incarnation (STM_ENOENT); not an orphan (STM_EINVAL); held
+ * (STM_EBUSY: the last close frees it); engine errors verbatim. The caller
+ * has the exclusive pin.
  */
 STM_MUST_USE
 stm_status stm_inode_free_orphan(stm_inode_index *idx, uint64_t dataset_id,
-                                 uint64_t ino, bool creator);
+                                 uint64_t ino, const uint64_t *creator);
 
-/* The end of the creator's hold on an anonymous inode somebody else has
- * open. */
+/* Whether an anonymous inode's creator holds this ino, and in *out_gen
+ * which incarnation. */
+STM_MUST_USE
+bool stm_inode_anon_gen(stm_inode_index *idx, uint64_t dataset_id,
+                        uint64_t ino, uint64_t *out_gen);
+
+/* The end of the creator's hold on the incarnation `gen`, if it has one:
+ * somebody else has the inode open, or it is gone. */
 void stm_inode_anon_release(stm_inode_index *idx, uint64_t dataset_id,
-                            uint64_t ino);
+                            uint64_t ino, uint64_t gen);
+
+/* One sweep of a dataset's left orphans; zeroed but for `full` before its
+ * first stm_inode_left_next. */
+typedef struct {
+    bool     full;      /* for an op the pool has no room for */
+    bool     again;     /* it has scanned from the start again */
+    bool     added;     /* the last one offered was added, not scanned */
+    uint64_t tick;      /* which sweep it is */
+} stm_inode_left_sweep;
 
 /*
  * The orphans left for somebody to free: those the dataset's first
  * allocation or free after a mount (or a rollback) found, and those
- * whose free failed. stm_inode_left_next takes one off the list; *out_ino
- * 0: none known. It never starts the first scan: `seed` does.
+ * stm_inode_left_add names, whose free failed (specs/left_list.tla).
+ * stm_inode_left_next takes one off the list; *out_ino 0: this sweep has
+ * been offered all. One the caller could not free it adds again, for the
+ * next sweep. A full sweep starts the first scan if nothing has, and one
+ * more for those the list had no room for: when it ends at 0, having freed
+ * nothing and added back fewer than the list holds (64), no orphan of the
+ * dataset is left that it did not offer. A scan that fails is not tried
+ * again before the next mount.
  * stm_inode_left_any says, lock-free, whether any dataset may have one.
  */
 STM_MUST_USE
 bool stm_inode_left_any(const stm_inode_index *idx);
 STM_MUST_USE
 stm_status stm_inode_left_next(stm_inode_index *idx, uint64_t dataset_id,
-                               bool seed, uint64_t *out_ino);
+                               stm_inode_left_sweep *sw, uint64_t *out_ino);
 void stm_inode_left_add(stm_inode_index *idx, uint64_t dataset_id,
                         uint64_t ino);
 

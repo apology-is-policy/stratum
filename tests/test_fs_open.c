@@ -19,6 +19,8 @@
 #include <stratum/types.h>
 #include <stratum/xattr.h>
 
+#include "../src/btree_engine/engine_internal.h"
+
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -103,6 +105,12 @@ static bool fo_is_orphan(const fo *x, uint64_t ino)
     bool o = (stm_load_le32(v.si_flags) & STM_INO_FLAG_ORPHAN) != 0u;
     STM_ASSERT_EQ(o, stm_load_le32(v.si_nlink) == 0u);
     return o;
+}
+
+static bool fo_held(const fo *x, uint64_t ino)
+{
+    return stm_inode_is_held(fo_iidx(x), x->ds, ino,
+                             stm_load_le64(fo_stat(x, ino).si_gen));
 }
 
 static void fo_open(const fo *x, uint64_t ino)
@@ -468,7 +476,7 @@ STM_TEST(fs_an_anonymous_file_open_elsewhere_outlives_its_creator) {
     STM_ASSERT_OK(stm_fs_create_anon(x.fs, x.ds, 0644u, 0, 0, &a));
     stm_fs_fail_next_inode_free_for_test(x.fs, STM_EIO);
     STM_ASSERT_ERR(stm_fs_unlink_anon(x.fs, x.ds, a), STM_EIO);
-    STM_ASSERT_TRUE(stm_inode_is_held(fo_iidx(&x), x.ds, a));
+    STM_ASSERT_TRUE(fo_held(&x, a));
     STM_ASSERT_OK(stm_fs_unlink_anon(x.fs, x.ds, a));
     fo_assert_gone(&x, a);
 
@@ -483,6 +491,95 @@ STM_TEST(fs_an_anonymous_file_open_elsewhere_outlives_its_creator) {
     fo_down(&x);
 }
 
+typedef struct {
+    const fo         *x;
+    uint64_t          ino;
+    stm_inode_handle *h;
+    uint32_t          refuse;
+} fo_fresh;
+
+/* Has the fresh child's pin be found taken, and what the create then asks
+ * the pool for refused. */
+static void fo_fresh_hook(uint64_t ino, bool busy, void *arg)
+{
+    fo_fresh *f = arg;
+    if (!busy && f->ino == 0u) {
+        f->ino = ino;
+        STM_ASSERT_OK(stm_inode_pin(fo_iidx(f->x), f->x->ds, ino, &f->h));
+    } else if (busy) {
+        stm_inode_unpin(fo_iidx(f->x), f->h);
+        stm_fs_refuse_ops_for_test(f->x->fs, f->refuse);
+    }
+}
+
+/* An anonymous create that fails, and whose own free fails too, leaves an
+ * orphan no caller knows of: the sweep's. */
+STM_TEST(fs_an_anonymous_create_that_fails_leaves_no_hold) {
+    fo x = fo_up("fo_anon_fail", 0);
+    const size_t base = fo_live(&x);
+    uint64_t a = 9;
+    /* The create and its free; and the sweep's free: it is listed. */
+    fo_fresh f = { .x = &x, .refuse = 3u };
+    stm_fs_set_fresh_pin_hook_for_test(x.fs, fo_fresh_hook, &f);
+    STM_ASSERT_ERR(stm_fs_create_anon(x.fs, x.ds, 0600u, 0, 0, &a), STM_ENOSPC);
+    stm_fs_refuse_ops_for_test(x.fs, 0u);
+    STM_ASSERT_EQ(a, (uint64_t)0);
+    STM_ASSERT_TRUE(fo_is_orphan(&x, f.ino));
+    STM_ASSERT_FALSE(fo_held(&x, f.ino));
+    STM_ASSERT_OK(fo_create(&x, x.root, "z", NULL));
+    fo_assert_gone(&x, f.ino);
+    STM_ASSERT_EQ(fo_live(&x), base + 1u);
+
+    /* Swept at once, it makes the room its create had not. */
+    f = (fo_fresh){ .x = &x, .refuse = 2u };
+    STM_ASSERT_OK(stm_fs_create_anon(x.fs, x.ds, 0600u, 0, 0, &a));
+    stm_fs_set_fresh_pin_hook_for_test(x.fs, NULL, NULL);
+    STM_ASSERT_NE(f.ino, (uint64_t)0);
+    STM_ASSERT_EQ(fo_live(&x), base + 2u);
+    STM_ASSERT_TRUE(fo_held(&x, a));
+    STM_ASSERT_OK(stm_fs_unlink_anon(x.fs, x.ds, a));
+    STM_ASSERT_EQ(fo_live(&x), base + 1u);
+    STM_ASSERT_FALSE(stm_inode_left_any(fo_iidx(&x)));
+    fo_down(&x);
+}
+
+/* linkat_anon names what its caller made, and no other orphan: a file whose
+ * last name went gets no new one, and it may be a directory, which the name
+ * would call a file. */
+STM_TEST(fs_only_its_creator_names_an_orphan) {
+    fo x = fo_up("fo_linkat", 0);
+    uint64_t o[3], a = 0;
+    STM_ASSERT_OK(stm_fs_mkdir(x.fs, x.ds, x.root, FO_NAME("d"), 0755u, 0, 0,
+                               &o[0]));
+    STM_ASSERT_OK(stm_fs_symlink(x.fs, x.ds, x.root, FO_NAME("l"),
+                                 (const uint8_t *)"t", 1, 0, 0, &o[1]));
+    STM_ASSERT_OK(fo_create(&x, x.root, "f", &o[2]));
+    for (unsigned i = 0; i < 3u; i++) fo_open(&x, o[i]);
+    STM_ASSERT_OK(stm_fs_rmdir(x.fs, x.ds, x.root, FO_NAME("d")));
+    STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("l")));
+    STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("f")));
+    for (unsigned i = 0; i < 3u; i++) {
+        STM_ASSERT_ERR(stm_fs_linkat_anon(x.fs, x.ds, o[i], x.root,
+                                          FO_NAME("back")),
+                       STM_EINVAL);
+        STM_ASSERT_TRUE(fo_is_orphan(&x, o[i]));
+        STM_ASSERT_ERR(fo_lookup(&x, "back", NULL), STM_ENOENT);
+        fo_close(&x, o[i]);
+        fo_assert_gone(&x, o[i]);
+    }
+    /* An anonymous one is its creator's; after a crash it has none. */
+    STM_ASSERT_OK(stm_fs_create_anon(x.fs, x.ds, 0600u, 0, 0, &a));
+    fo_remount(&x);
+    STM_ASSERT_ERR(stm_fs_linkat_anon(x.fs, x.ds, a, x.root, FO_NAME("back")),
+                   STM_EINVAL);
+    STM_ASSERT_OK(stm_fs_unlink_anon(x.fs, x.ds, a));
+    fo_assert_gone(&x, a);
+    STM_ASSERT_OK(stm_fs_create_anon(x.fs, x.ds, 0600u, 0, 0, &a));
+    STM_ASSERT_OK(stm_fs_linkat_anon(x.fs, x.ds, a, x.root, FO_NAME("back")));
+    STM_ASSERT_FALSE(fo_is_orphan(&x, a));
+    fo_down(&x);
+}
+
 /* A create that opens holds the file before its name can be unlinked. */
 STM_TEST(fs_create_open_holds_what_it_made) {
     fo x = fo_up("fo_creat", 0);
@@ -491,7 +588,7 @@ STM_TEST(fs_create_open_holds_what_it_made) {
     STM_ASSERT_OK(stm_fs_create_open_if_gen(
         x.fs, x.ds, x.root, stm_load_le64(rv.si_gen), FO_NAME("c"), 0100600u,
         0, 0, &ino, &v));
-    STM_ASSERT_TRUE(stm_inode_is_held(fo_iidx(&x), x.ds, ino));
+    STM_ASSERT_TRUE(fo_held(&x, ino));
     STM_ASSERT_ERR(stm_fs_create_open_if_gen(
                        x.fs, x.ds, x.root, stm_load_le64(rv.si_gen),
                        FO_NAME("c"), 0100600u, 0, 0, &again, &v),
@@ -501,7 +598,7 @@ STM_TEST(fs_create_open_holds_what_it_made) {
     fo_close(&x, ino);                                  /* the only hold */
     fo_assert_gone(&x, ino);
     STM_ASSERT_OK(fo_create(&x, x.root, "p", &ino));
-    STM_ASSERT_FALSE(stm_inode_is_held(fo_iidx(&x), x.ds, ino));
+    STM_ASSERT_FALSE(fo_held(&x, ino));
     fo_down(&x);
 }
 
@@ -523,6 +620,41 @@ STM_TEST(fs_a_snapshots_file_opens_uncounted) {
     STM_ASSERT_EQ(stm_inode_handles_for_test(fo_iidx(&x)), (size_t)0);
     fo_close(&x, got);
     STM_ASSERT_OK(stm_fs_stat(x.fs, x.ds, got, &v));
+    fo_down(&x);
+}
+
+/* The lockless read of an open or a close can find the tree busy: the open
+ * reads again under the lock, and the close leaves the reading to the
+ * free. */
+STM_TEST(fs_an_open_and_a_close_beside_a_busy_tree) {
+    fo x = fo_up("fo_busy", 0);
+    uint64_t ino = 0;
+    struct stm_inode_value v = {0};
+    STM_ASSERT_OK(fo_create(&x, x.root, "a", &ino));
+    fo_write(&x, ino, 0, 20000, 1);
+    uint64_t gen = stm_load_le64(fo_stat(&x, ino).si_gen);
+    atomic_store(&eng_test_lookup_busy_countdown, -2);
+    stm_status s = stm_fs_open_ref(x.fs, x.ds, ino, gen, &v);
+    stm_status e = stm_fs_open_ref(x.fs, x.ds, ino, gen + 1u, &v);
+    atomic_store(&eng_test_lookup_busy_countdown, -1);
+    STM_ASSERT_OK(s);
+    STM_ASSERT_ERR(e, STM_ESTALE);
+    STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("a")));
+    fo_check(&x, x.ds, ino, 20000, 1);
+    atomic_store(&eng_test_lookup_busy_countdown, -2);
+    fo_close(&x, ino);
+    atomic_store(&eng_test_lookup_busy_countdown, -1);
+    fo_assert_gone(&x, ino);
+    STM_ASSERT_FALSE(stm_inode_left_any(fo_iidx(&x)));
+
+    /* A named one's: the free finds the name, and nothing to do. */
+    STM_ASSERT_OK(fo_create(&x, x.root, "b", &ino));
+    fo_open(&x, ino);
+    atomic_store(&eng_test_lookup_busy_countdown, -2);
+    fo_close(&x, ino);
+    atomic_store(&eng_test_lookup_busy_countdown, -1);
+    STM_ASSERT_FALSE(fo_is_orphan(&x, ino));
+    STM_ASSERT_FALSE(stm_inode_left_any(fo_iidx(&x)));
     fo_down(&x);
 }
 
@@ -708,6 +840,300 @@ STM_TEST(fs_a_last_close_whose_free_fails_is_made_good_later) {
     fo_down(&x);
 }
 
+/* Whatever a free fails of, the orphan it could not take is listed. */
+STM_TEST(fs_an_orphan_no_free_could_take_stays_listed) {
+    fo x = fo_up("fo_stays", 0);
+    static const stm_status why[] = { STM_ENOSPC, STM_ECORRUPT, STM_EIO,
+                                      STM_ENOMEM };
+    for (unsigned i = 0; i < sizeof why / sizeof why[0]; i++) {
+        uint64_t o = fo_orphan(&x, "t", 20000, /*listed=*/true);
+        stm_fs_fail_next_inode_free_for_test(x.fs, why[i]);
+        STM_ASSERT_OK(fo_create(&x, x.root, "a", NULL));
+        fo_check(&x, x.ds, o, 20000, 1);
+        STM_ASSERT_TRUE(stm_inode_left_any(fo_iidx(&x)));
+        STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("a")));
+        fo_assert_gone(&x, o);
+        STM_ASSERT_FALSE(stm_inode_left_any(fo_iidx(&x)));
+    }
+    fo_down(&x);
+}
+
+enum { FO_LEFT = 140 };
+
+typedef struct {
+    uint64_t o[FO_LEFT];        /* in key order */
+    bool     stays[256];        /* its free answers EIO */
+    unsigned tries[256];
+} fo_left;
+
+static stm_status fo_left_hook(uint64_t ino, void *arg)
+{
+    fo_left *l = arg;
+    STM_ASSERT_TRUE(ino < 256u);
+    l->tries[ino]++;
+    return l->stays[ino] ? STM_EIO : STM_OK;
+}
+
+/* A pool with `n` orphans a crash left, and a file "f". */
+static fo fo_left_up(const char *tag, fo_left *l, unsigned n)
+{
+    fo x = fo_up(tag, 0);
+    memset(l, 0, sizeof *l);
+    STM_ASSERT_OK(fo_create(&x, x.root, "f", NULL));
+    for (unsigned i = 0; i < n; i++) {
+        char nm[16];
+        snprintf(nm, sizeof nm, "o%u", i);
+        l->o[i] = fo_orphan(&x, nm, 0, /*listed=*/false);
+        STM_ASSERT_TRUE(l->o[i] < 256u);        /* key order is ino order */
+        STM_ASSERT_TRUE(i == 0u || l->o[i] > l->o[i - 1u]);
+    }
+    fo_remount(&x);
+    stm_fs_set_orphan_free_hook_for_test(x.fs, fo_left_hook, l);
+    return x;
+}
+
+/* A file made since may have its number. */
+static bool fo_still(const fo *x, uint64_t ino)
+{
+    struct stm_inode_value v = {0};
+    return stm_fs_stat(x->fs, x->ds, ino, &v) == STM_OK &&
+           (stm_load_le32(v.si_flags) & STM_INO_FLAG_ORPHAN) != 0u;
+}
+
+static unsigned fo_left_still(const fo *x, const fo_left *l, unsigned n)
+{
+    unsigned k = 0;
+    for (unsigned i = 0; i < n; i++) k += fo_still(x, l->o[i]);
+    return k;
+}
+
+/* An op the pool has no room for, once; it does not sweep of itself. */
+static stm_status fo_refused_op(const fo *x)
+{
+    uint64_t f = 0;
+    STM_ASSERT_OK(fo_lookup(x, "f", &f));
+    stm_fs_refuse_ops_for_test(x->fs, 1u);
+    return stm_fs_chmod(x->fs, x->ds, f, 0600u);
+}
+
+/* One orphan that cannot be freed, the first one met: the ops' own small
+ * sweeps free every other, past the 64 the list holds too. */
+STM_TEST(fs_an_orphan_that_stays_hides_no_other) {
+    enum { N = 100 };
+    static fo_left l;
+    fo x = fo_left_up("fo_hides", &l, N);
+    l.stays[l.o[0]] = true;
+    for (unsigned i = 0; i < 60u; i++) {
+        char nm[16];
+        snprintf(nm, sizeof nm, "z%u", i);
+        STM_ASSERT_OK(fo_create(&x, x.root, nm, NULL));
+    }
+    STM_ASSERT_EQ(fo_left_still(&x, &l, N), 1u);
+    STM_ASSERT_TRUE(fo_is_orphan(&x, l.o[0]));
+    STM_ASSERT_TRUE(stm_inode_left_any(fo_iidx(&x)));
+    l.stays[l.o[0]] = false;
+    STM_ASSERT_OK(fo_create(&x, x.root, "y", NULL));
+    fo_assert_gone(&x, l.o[0]);
+    STM_ASSERT_FALSE(stm_inode_left_any(fo_iidx(&x)));
+    fo_down(&x);
+}
+
+/* As above for an op the pool has no room for: 64 went, then the others
+ * past the one that stays; with none but it left, the op has no room. */
+STM_TEST(fs_a_refused_op_passes_an_orphan_that_stays) {
+    enum { N = 100 };
+    static fo_left l;
+    fo x = fo_left_up("fo_passes", &l, N);
+    l.stays[l.o[0]] = true;
+    STM_ASSERT_OK(fo_refused_op(&x));
+    STM_ASSERT_EQ(fo_left_still(&x, &l, N), N - 64u);
+    STM_ASSERT_OK(fo_refused_op(&x));
+    STM_ASSERT_EQ(fo_left_still(&x, &l, N), 1u);
+    memset(l.tries, 0, sizeof l.tries);
+    STM_ASSERT_ERR(fo_refused_op(&x), STM_ENOSPC);
+    STM_ASSERT_EQ(l.tries[l.o[0]], 1u);
+    fo_down(&x);
+}
+
+/* More that stay than a sweep tries, or its list holds, before one that
+ * goes: an op gives up after 64, and the next goes on from there. */
+STM_TEST(fs_the_next_refused_op_goes_on_past_those_that_stay) {
+    enum { N = 131 };
+    static fo_left l;
+    fo x = fo_left_up("fo_goes_on", &l, N);
+    for (unsigned i = 0; i < N - 1u; i++) l.stays[l.o[i]] = true;
+    for (unsigned op = 1; op <= 3u; op++) {
+        STM_ASSERT_EQ(fo_refused_op(&x), op < 3u ? STM_ENOSPC : STM_OK);
+        unsigned tried = 0;
+        for (unsigned i = 0; i < N; i++) tried += l.tries[l.o[i]] != 0u;
+        STM_ASSERT_EQ(tried, op < 3u ? 64u * op : (unsigned)N);
+    }
+    fo_assert_gone(&x, l.o[N - 1u]);
+
+    /* The list lost some of those; no orphan is lost for that. */
+    memset(l.stays, 0, sizeof l.stays);
+    for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(fo_refused_op(&x));
+    STM_ASSERT_EQ(fo_left_still(&x, &l, N), 0u);
+    STM_ASSERT_FALSE(stm_inode_left_any(fo_iidx(&x)));
+    fo_down(&x);
+}
+
+/* The files somebody has open and unlinked stand first in what a scan
+ * meets, more than the list holds: they cost the sweep nothing. */
+STM_TEST(fs_files_held_open_use_up_no_sweep) {
+    enum { N = 120, HELD = 80 };
+    static fo_left l;
+    fo x = fo_left_up("fo_heldfirst", &l, N);
+    for (unsigned i = 0; i < HELD; i++) fo_open(&x, l.o[i]);
+    STM_ASSERT_OK(fo_refused_op(&x));
+    STM_ASSERT_EQ(fo_left_still(&x, &l, N), (unsigned)HELD);
+    for (unsigned i = 0; i < HELD; i++) {
+        STM_ASSERT_EQ(l.tries[l.o[i]], 0u);
+        fo_close(&x, l.o[i]);
+    }
+    STM_ASSERT_EQ(fo_left_still(&x, &l, N), 0u);
+    fo_down(&x);
+}
+
+/* Every op of a client the pool has no room for looks for what a crash
+ * left, and is done once room is found. */
+typedef struct { uint64_t src, dst, dir, anon; } fo_leg;
+
+static stm_status fo_one_op(const fo *x, unsigned op, bool by_gen, fo_leg *l,
+                            const char *name)
+{
+    stm_fs *fs = x->fs;
+    const uint64_t ds = x->ds, root = x->root;
+    static uint8_t b[8192];
+    bool replaced = false;
+    uint64_t ino = 0, n = 0;
+    const uint64_t g = stm_load_le64(fo_stat(x, l->src).si_gen);
+    const uint64_t gt = stm_load_le64(fo_stat(x, l->dst).si_gen);
+    const uint64_t gr = stm_load_le64(fo_stat(x, root).si_gen);
+    char to[24];
+    snprintf(to, sizeof to, "to-%s", name);
+    switch (op) {
+    case 0:
+        return by_gen ? stm_fs_truncate_if_gen(fs, ds, l->src, g, 100000u)
+                      : stm_fs_truncate(fs, ds, l->src, 100000u);
+    case 1:
+        return by_gen ? stm_fs_chmod_if_gen(fs, ds, l->src, g, 0600u)
+                      : stm_fs_chmod(fs, ds, l->src, 0600u);
+    case 2:
+        return by_gen ? stm_fs_chown_if_gen(fs, ds, l->src, g, 7u, 7u)
+                      : stm_fs_chown(fs, ds, l->src, 7u, 7u);
+    case 3:
+        return by_gen ? stm_fs_utimens_if_gen(fs, ds, l->src, g, 1, 0, 2, 0,
+                                              0, 0)
+                      : stm_fs_utimens(fs, ds, l->src, 1, 0, 2, 0, 0, 0);
+    case 4:
+        return by_gen
+            ? stm_fs_setxattr_if_gen(fs, ds, l->src, g, FO_NAME("user.n"), b,
+                                     4000u, STM_FS_XATTR_CREATE, &replaced)
+            : stm_fs_setxattr(fs, ds, l->src, FO_NAME("user.n"), b, 4000u,
+                              STM_FS_XATTR_CREATE, &replaced);
+    case 5:
+        return by_gen ? stm_fs_fallocate_if_gen(fs, ds, l->src, g, 0, 200000u,
+                                                0)
+                      : stm_fs_fallocate(fs, ds, l->src, 0, 200000u, 0);
+    case 6:
+        return by_gen
+            ? stm_fs_link_by_ino_if_gen(fs, ds, l->src, g, root, gr,
+                                        FO_NAME(to))
+            : stm_fs_link_by_ino(fs, ds, l->src, root, FO_NAME(to));
+    case 7:
+        return by_gen ? stm_fs_reflink_if_gen(fs, ds, l->src, g, ds, l->dst,
+                                              gt)
+                      : stm_fs_reflink(fs, ds, l->src, ds, l->dst);
+    case 8:
+        return by_gen ? stm_fs_write_if_gen(fs, ds, l->dst, gt, 0, b, sizeof b)
+                      : stm_fs_write(fs, ds, l->dst, 0, b, sizeof b);
+    default: break;
+    }
+    if (by_gen) return STM_ENOTSUPPORTED;
+    switch (op) {
+    case 9:
+        return stm_fs_link(fs, ds, root, FO_NAME(name), root, FO_NAME(to));
+    case 10: {
+        stm_status s = stm_fs_create_anon(fs, ds, 0600u, 0, 0, &ino);
+        return s == STM_OK ? stm_fs_unlink_anon(fs, ds, ino) : s;
+    }
+    case 11: {
+        stm_status s = stm_fs_linkat_anon(fs, ds, l->anon, root, FO_NAME(to));
+        if (s == STM_OK) l->anon = 0;
+        return s;
+    }
+    case 12: {
+        stm_status s = stm_fs_unlink_anon(fs, ds, l->anon);
+        if (s == STM_OK) l->anon = 0;
+        return s;
+    }
+    case 13: return stm_fs_add_seals(fs, ds, l->src, STM_FS_SEAL_GROW);
+    case 14: return stm_fs_removexattr(fs, ds, l->src, FO_NAME("user.r"));
+    case 15: {
+        stm_status s = stm_fs_copy_file_range(fs, ds, l->src, 0, ds, l->dst, 0,
+                                              sizeof b, &n);
+        if (s == STM_OK) STM_ASSERT_EQ(n, (uint64_t)sizeof b);
+        return s;
+    }
+    case 16: return fo_create(x, root, to, NULL);
+    case 17:
+        return stm_fs_mkdir(fs, ds, root, FO_NAME(to), 0755u, 0, 0, &ino);
+    case 18:
+        return stm_fs_symlink(fs, ds, root, FO_NAME(to), (const uint8_t *)"t",
+                              1, 0, 0, &ino);
+    case 19:
+        return stm_fs_rename(fs, ds, root, FO_NAME(name), root, FO_NAME(to),
+                             0);
+    case 20: return stm_fs_unlink(fs, ds, root, FO_NAME(name));
+    case 21: return stm_fs_rmdir(fs, ds, l->dir, FO_NAME("d"));
+    default: return STM_ERANGE;
+    }
+}
+
+STM_TEST(fs_every_op_refused_for_room_sweeps) {
+    fo x = fo_up("fo_every", 0);
+    enum { OPS = 22 };
+    unsigned legs = 0;
+    for (unsigned op = 0; op < OPS; op++) {
+        for (int by_gen = 0; by_gen < 2; by_gen++) {
+            if (by_gen && op > 8u) continue;
+            char nm[16], t[16], d[16];
+            snprintf(nm, sizeof nm, "s%u-%d", op, by_gen);
+            snprintf(t, sizeof t, "t%u-%d", op, by_gen);
+            snprintf(d, sizeof d, "d%u-%d", op, by_gen);
+            fo_leg l = { 0 };
+            uint64_t sub = 0;
+            bool replaced = false;
+            STM_ASSERT_OK(fo_create(&x, x.root, nm, &l.src));
+            STM_ASSERT_OK(fo_create(&x, x.root, t, &l.dst));
+            fo_write(&x, l.src, 0, 8192u, 3);
+            STM_ASSERT_OK(stm_fs_setxattr(x.fs, x.ds, l.src, FO_NAME("user.r"),
+                                          (const uint8_t *)"v", 1, 0,
+                                          &replaced));
+            STM_ASSERT_OK(stm_fs_mkdir(x.fs, x.ds, x.root, FO_NAME(d), 0755u,
+                                       0, 0, &l.dir));
+            STM_ASSERT_OK(stm_fs_mkdir(x.fs, x.ds, l.dir, FO_NAME("d"), 0755u,
+                                       0, 0, &sub));
+            STM_ASSERT_OK(stm_fs_create_anon(x.fs, x.ds, 0600u, 0, 0,
+                                             &l.anon));
+            const uint64_t o = fo_orphan(&x, "o", 0, /*listed=*/true);
+            stm_fs_refuse_ops_for_test(x.fs, 1u);
+            stm_status s = fo_one_op(&x, op, by_gen != 0, &l, nm);
+            stm_fs_refuse_ops_for_test(x.fs, 0u);
+            if (s != STM_OK)
+                fprintf(stderr, "op %u by_gen %d: %d\n", op, by_gen, (int)s);
+            STM_ASSERT_OK(s);
+            STM_ASSERT_FALSE(fo_still(&x, o));
+            if (l.anon != 0u)
+                STM_ASSERT_OK(stm_fs_unlink_anon(x.fs, x.ds, l.anon));
+            legs++;
+        }
+    }
+    STM_ASSERT_EQ(legs, 31u);
+    fo_down(&x);
+}
+
 /* A pool a crash left full of orphans has room: the first op it refuses
  * finds them, though nothing in the dataset has looked yet. */
 STM_TEST(fs_a_full_data_area_finds_what_a_crash_left) {
@@ -731,6 +1157,44 @@ STM_TEST(fs_a_full_data_area_finds_what_a_crash_left) {
     STM_ASSERT_TRUE(fo_is_orphan(&x, o));
     STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, w, 0, b, STEP));
     fo_assert_gone(&x, o);
+    free(b);
+    fo_down(&x);
+}
+
+/* An append that ran out of room part way is a short one, though the sweep
+ * would find some: tried again, it would put its first part twice. */
+STM_TEST(fs_a_short_append_is_not_tried_again) {
+    fo x = fo_up("fo_append", 0);
+    uint64_t w = 0, fill = 0;
+    STM_ASSERT_OK(fo_create(&x, x.root, "w", &w));
+    STM_ASSERT_OK(fo_create(&x, x.root, "fill", &fill));
+    uint64_t o = fo_orphan(&x, "big", 1024u * 1024u, /*listed=*/false);
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    enum { STEP = 256 * 1024, MORE = 8 * STEP };
+    uint8_t *b = calloc(1, MORE);
+    STM_ASSERT_TRUE(b != NULL);
+    uint64_t at = 0;
+    while (stm_fs_write(x.fs, x.ds, fill, at, b, STEP) == STM_OK) {
+        at += STEP;
+        STM_ASSERT_TRUE(at < 256u * (uint64_t)STEP);
+    }
+    STM_ASSERT_TRUE(at >= 4u * (uint64_t)STEP);
+    STM_ASSERT_OK(stm_fs_truncate(x.fs, x.ds, fill, at - 2u * STEP));
+    for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(x.fs));
+    fo_remount(&x);
+    size_t wrote = 0;
+    STM_ASSERT_OK(stm_fs_append_if_gen(
+        x.fs, x.ds, w, stm_load_le64(fo_stat(&x, w).si_gen), b, MORE, &wrote));
+    STM_ASSERT_TRUE(wrote > 0u && wrote < (size_t)MORE);
+    STM_ASSERT_EQ(stm_load_le64(fo_stat(&x, w).si_size), (uint64_t)wrote);
+    STM_ASSERT_TRUE(fo_is_orphan(&x, o));
+    /* The rest finds room. */
+    size_t rest = 0;
+    STM_ASSERT_OK(stm_fs_append_if_gen(
+        x.fs, x.ds, w, stm_load_le64(fo_stat(&x, w).si_gen), b, STEP, &rest));
+    fo_assert_gone(&x, o);
+    STM_ASSERT_EQ(stm_load_le64(fo_stat(&x, w).si_size),
+                  (uint64_t)wrote + rest);
     free(b);
     fo_down(&x);
 }
@@ -839,6 +1303,78 @@ STM_TEST(fs_a_rollback_under_an_open_file) {
     fo_down(&x);
 }
 
+/* A rollback gives the number of an anonymous file back to the file that
+ * had it: that one is not the creator's. */
+static void fo_rb_back(const char *tag, bool ends_first, bool open)
+{
+    fo x = fo_up(tag, 0);
+    uint64_t a = 0, anon = 0, snap = 0, got = 0, gen = 0;
+    STM_ASSERT_OK(fo_create(&x, x.root, "a", &a));
+    fo_write(&x, a, 0, 20000, 1);
+    STM_ASSERT_OK(stm_fs_create_snapshot(x.fs, x.ds, "s", 1, &snap));
+    STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("a")));
+    STM_ASSERT_OK(stm_fs_create_anon(x.fs, x.ds, 0600u, 0, 0, &anon));
+    STM_ASSERT_EQ(anon, a);
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(x.fs, x.ds, snap, false));
+    STM_ASSERT_OK(fo_lookup(&x, "a", &got));
+    STM_ASSERT_EQ(got, a);
+    STM_ASSERT_FALSE(fo_held(&x, a));
+    if (ends_first) {
+        STM_ASSERT_ERR(stm_fs_unlink_anon(x.fs, x.ds, anon), STM_ENOENT);
+        STM_ASSERT_FALSE(stm_inode_anon_gen(fo_iidx(&x), x.ds, a, &gen));
+        fo_check(&x, x.ds, a, 20000, 1);
+    }
+    if (open) fo_open(&x, a);
+    STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("a")));
+    if (open) {
+        STM_ASSERT_TRUE(fo_is_orphan(&x, a));
+        fo_close(&x, a);
+    }
+    fo_assert_gone(&x, a);
+    STM_ASSERT_EQ(fo_extents(&x, a), (size_t)0);
+    if (!ends_first)
+        STM_ASSERT_ERR(stm_fs_unlink_anon(x.fs, x.ds, anon), STM_ENOENT);
+    fo_down(&x);
+}
+
+STM_TEST(fs_a_rollback_gives_an_anonymous_files_number_back) {
+    fo_rb_back("fo_rb_back0", true, false);
+    fo_rb_back("fo_rb_back1", false, false);
+    fo_rb_back("fo_rb_back2", false, true);
+    fo_rb_back("fo_rb_back3", true, true);
+}
+
+/* One it took away has an end all the same; one older than the snapshot is
+ * still its creator's. */
+STM_TEST(fs_an_anonymous_file_and_a_rollback) {
+    fo x = fo_up("fo_rb_anon2", 0);
+    uint64_t older = 0, newer = 0, snap = 0, gen = 0;
+    STM_ASSERT_OK(stm_fs_create_anon(x.fs, x.ds, 0600u, 0, 0, &older));
+    fo_write(&x, older, 0, 20000, 2);
+    STM_ASSERT_OK(stm_fs_create_snapshot(x.fs, x.ds, "s", 1, &snap));
+    STM_ASSERT_OK(stm_fs_create_anon(x.fs, x.ds, 0600u, 0, 0, &newer));
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(x.fs, x.ds, snap, false));
+    for (unsigned i = 0; i < 3u; i++) {
+        char nm[8];
+        snprintf(nm, sizeof nm, "z%u", i);
+        STM_ASSERT_OK(stm_fs_mkdir(x.fs, x.ds, x.root, FO_NAME(nm), 0755u, 0,
+                                   0, &gen));
+    }
+    fo_check(&x, x.ds, older, 20000, 2);
+    STM_ASSERT_TRUE(fo_held(&x, older));
+    STM_ASSERT_OK(stm_fs_unlink_anon(x.fs, x.ds, older));
+    fo_assert_gone(&x, older);
+    STM_ASSERT_ERR(stm_fs_unlink_anon(x.fs, x.ds, newer), STM_ENOENT);
+
+    /* Before anything was made at its number. */
+    STM_ASSERT_OK(stm_fs_create_anon(x.fs, x.ds, 0600u, 0, 0, &newer));
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(x.fs, x.ds, snap, false));
+    STM_ASSERT_ERR(stm_fs_unlink_anon(x.fs, x.ds, newer), STM_ENOENT);
+    STM_ASSERT_FALSE(stm_inode_anon_gen(fo_iidx(&x), x.ds, newer, &gen));
+    STM_ASSERT_OK(stm_fs_unlink_anon(x.fs, x.ds, older));
+    fo_down(&x);
+}
+
 /* A rollback took the anonymous file away, and its ino went to a named
  * one: the first one's creator does not hold the second. */
 STM_TEST(fs_a_rollback_ends_an_anonymous_files_creation) {
@@ -852,7 +1388,7 @@ STM_TEST(fs_a_rollback_ends_an_anonymous_files_creation) {
     STM_ASSERT_OK(stm_fs_rollback_snapshot(x.fs, x.ds, snap, false));
     STM_ASSERT_OK(fo_create(&x, x.root, "n", &ino));
     STM_ASSERT_EQ(ino, anon);
-    STM_ASSERT_FALSE(stm_inode_is_held(fo_iidx(&x), x.ds, ino));
+    STM_ASSERT_FALSE(fo_held(&x, ino));
     STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("n")));
     fo_assert_gone(&x, ino);
     fo_down(&x);

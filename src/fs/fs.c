@@ -459,6 +459,8 @@ struct stm_fs {
     /* fs_testing.h's knobs; they die with the fs, so a test that fails
      * while one is armed cannot leave it to the next. */
     _Atomic(stm_status) free_fail_next;
+    stm_fs_orphan_free_hook orphan_free_hook;
+    void *orphan_free_hook_arg;
     _Atomic(stm_status) name_back_fail_next;
     _Atomic(stm_status) reuse_drop_fail_next;
     _Atomic(stm_status) data_iset_fail_next;
@@ -527,6 +529,7 @@ struct stm_fs {
     _Atomic(stm_status) fail_drains;
     atomic_uint fail_drains_skip;    /* drain writes run before it */
     atomic_uint refuse_admits;       /* admissions to refuse, each once */
+    atomic_uint refuse_ops;          /* ... and after the commit too */
     atomic_uint refuse_migrate_asks; /* cold migrate gate asks to refuse */
     _Atomic(stm_status) fail_debt;   /* answer of dataset fail_debt_ds's debt reads */
     _Atomic(uint64_t) fail_debt_ds;
@@ -621,9 +624,10 @@ struct stm_fs {
  * a 64-bit name hash a trim needs a collision; more than the cap stay,
  * dead and harmless. */
 #define FS_UNLINK_TRIMS      2u
-/* The left orphans an op in their dataset frees after its own work
- * (fs_sweep_after), and how many one the pool had no room for frees
- * before each new try. */
+/* The left orphans an op in their dataset looks at after its own work
+ * (fs_sweep_after), and how many one the pool had no room for frees, or
+ * finds it cannot free, before each new try: each of the latter may have
+ * cost a commit. */
 #define FS_SWEEP_EACH        2u
 #define FS_SWEEP_FULL        64u
 /* A name's install: its record and a tombstone on every slot of its
@@ -2385,7 +2389,8 @@ static void fs_retire_freed_ino_locked(stm_fs *fs, uint64_t ds, uint64_t ino);
 static stm_status fs_claim_free_drops(stm_fs *fs, uint64_t ds, uint64_t ino,
                                       const struct stm_inode_value *cv,
                                       size_t *out_e);
-static bool fs_free_left(stm_fs *fs, uint64_t ds, uint64_t ino);
+static stm_status fs_free_left(stm_fs *fs, uint64_t ds, uint64_t ino,
+                               bool commit);
 static bool fs_sweep_after(stm_fs *fs, uint64_t ds, stm_status s);
 static bool fs_post_inode_free_reclaim_locked(stm_fs *fs);
 /* CF-4 C: reclaim-on-ENOSPC backstop -- sweep deferred PENDING then signal
@@ -3335,6 +3340,7 @@ static stm_status fs_admit(stm_fs *fs)
 {
     stm_status s;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs_take_count(&fs->refuse_ops)) return STM_ENOSPC;
     if (fs_take_count(&fs->refuse_admits)) {
         s = STM_ENOSPC;
     } else
@@ -3515,22 +3521,28 @@ static stm_status fs_admit_split(stm_fs *fs)
     return s;
 }
 
-/* Begin a mutation span on an admitted claim: admit (one commit on
- * refusal), take the span, and keep it only if no commit moved the
- * epoch in between. STM_ENOSPC (or the admission's error) holds no span. */
-static stm_status fs_txn_begin_claim(stm_fs *fs, fs_txn *tx)
+/* Begin a mutation span on an admitted claim: admit (with `commit`, one
+ * commit on refusal), take the span, and keep it only if no commit moved
+ * the epoch in between. STM_ENOSPC (or the admission's error) holds no
+ * span. */
+static stm_status fs_txn_begin_claim_by(stm_fs *fs, fs_txn *tx, bool commit)
 {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (fs_txn_depth_here != 0u) abort();
 #endif
     for (unsigned t = 0; t < FS_ADMIT_SPAN_TRIES; t++) {
-        stm_status s = t == 0 ? fs_admit(fs) : fs_admit_try(fs);
+        stm_status s = t == 0 && commit ? fs_admit(fs) : fs_admit_try(fs);
         if (s != STM_OK) return s;
         fs_txn_begin(fs, tx);
         if (fs_claim_current(fs)) return STM_OK;
         fs_txn_end(fs, tx);
     }
     return STM_ENOSPC;
+}
+
+static stm_status fs_txn_begin_claim(stm_fs *fs, fs_txn *tx)
+{
+    return fs_txn_begin_claim_by(fs, tx, /*commit=*/true);
 }
 
 /* Admit what the op added inside its span: no commit can run, so a
@@ -7036,6 +7048,19 @@ void stm_fs_refuse_admissions_for_test(stm_fs *fs, uint32_t n)
     atomic_store_explicit(&fs->refuse_admits, n, memory_order_relaxed);
 }
 
+void stm_fs_set_orphan_free_hook_for_test(stm_fs *fs,
+                                          stm_fs_orphan_free_hook fn,
+                                          void *arg)
+{
+    fs->orphan_free_hook = fn;
+    fs->orphan_free_hook_arg = arg;
+}
+
+void stm_fs_refuse_ops_for_test(stm_fs *fs, uint32_t n)
+{
+    atomic_store_explicit(&fs->refuse_ops, n, memory_order_relaxed);
+}
+
 void stm_fs_refuse_migrate_asks_for_test(stm_fs *fs, uint32_t n)
 {
     atomic_store_explicit(&fs->refuse_migrate_asks, n, memory_order_relaxed);
@@ -7648,9 +7673,20 @@ stm_status stm_fs_init_dataset_root(stm_fs *fs, uint64_t dataset_id,
     return STM_OK;
 }
 
-stm_status stm_fs_create_anon(stm_fs *fs, uint64_t dataset_id,
-                                  uint32_t mode, uint32_t uid, uint32_t gid,
-                                  uint64_t *out_child_ino)
+/* An anonymous create that fails tells nobody the ino, so what its free
+ * could not take is the sweep's, not a creator's. */
+static void fs_anon_abandon(stm_inode_index *iidx, uint64_t dataset_id,
+                            uint64_t ino)
+{
+    uint64_t gen = 0;
+    if (!stm_inode_anon_gen(iidx, dataset_id, ino, &gen)) return;   /* freed */
+    stm_inode_anon_release(iidx, dataset_id, ino, gen);
+    stm_inode_left_add(iidx, dataset_id, ino);
+}
+
+static stm_status fs_create_anon(stm_fs *fs, uint64_t dataset_id,
+                                 uint32_t mode, uint32_t uid, uint32_t gid,
+                                 uint64_t *out_child_ino)
 {
     /* Uniform out-param contract: zero-init BEFORE arg validation. */
     if (out_child_ino) *out_child_ino = 0;
@@ -7715,6 +7751,7 @@ stm_status stm_fs_create_anon(stm_fs *fs, uint64_t dataset_id,
                                      &h_child, 0u, NULL, NULL, NULL);
     if (cp != STM_OK) {
         fs_rollback_inode_free_tx(fs, &tx, iidx, dataset_id, new_ino);
+        fs_anon_abandon(iidx, dataset_id, new_ino);
         fs_txn_unlock_global(fs, &tx);
         return cp;
     }
@@ -7741,6 +7778,7 @@ stm_status stm_fs_create_anon(stm_fs *fs, uint64_t dataset_id,
         ls == STM_OK ? stm_load_le64(iv.si_gen) : UINT64_MAX);
     if (xd != STM_OK) {
         (void)stm_inode_free(iidx, dataset_id, new_ino);
+        fs_anon_abandon(iidx, dataset_id, new_ino);
         stm_inode_unpin(iidx, h_child);
         fs_txn_unlock_global(fs, &tx);
         return xd;
@@ -7755,10 +7793,10 @@ stm_status stm_fs_create_anon(stm_fs *fs, uint64_t dataset_id,
 /* P8-POSIX-7a-anon: stm_fs_linkat_anon — materialize an orphan inode
  * by installing the first dirent + flipping nlink 0→1 + clearing the
  * ORPHAN flag. Composes inode.tla::Materialize. */
-stm_status stm_fs_linkat_anon(stm_fs *fs, uint64_t dataset_id,
-                                  uint64_t ino,
-                                  uint64_t parent_ino,
-                                  const uint8_t *name, uint8_t name_len)
+static stm_status fs_linkat_anon(stm_fs *fs, uint64_t dataset_id,
+                                 uint64_t ino,
+                                 uint64_t parent_ino,
+                                 const uint8_t *name, uint8_t name_len)
 {
     if (!fs || !name) return STM_EINVAL;
     FS_GUARD_DATASET_SERVES(fs, dataset_id);
@@ -7823,13 +7861,18 @@ stm_status stm_fs_linkat_anon(stm_fs *fs, uint64_t dataset_id,
         return ls;
     }
     uint32_t flags = stm_load_le32(iv.si_flags);
-    if (!(flags & STM_INO_FLAG_ORPHAN)) {
+    uint64_t child_gen = stm_load_le64(iv.si_gen);
+    /* Its creator's to name, and nobody else's: a file whose last name went
+     * gets no new one, and that may be a directory. */
+    uint64_t made = 0;
+    if (!(flags & STM_INO_FLAG_ORPHAN) ||
+        !stm_inode_anon_gen(iidx, dataset_id, ino, &made) ||
+        made != child_gen) {
         stm_inode_unpin(iidx, h_parent);
         stm_inode_unpin(iidx, h_child);
         fs_txn_unlock_global(fs, &tx);
         return STM_EINVAL;
     }
-    uint64_t child_gen = stm_load_le64(iv.si_gen);
 
     /* Two-step atomicity: install the dirent FIRST (so a failed
      * dirent_alloc leaves the orphan unchanged + caller can retry).
@@ -7891,11 +7934,13 @@ stm_status stm_fs_linkat_anon(stm_fs *fs, uint64_t dataset_id,
 }
 
 /* Free an orphan and what is keyed to it (inode.tla::FreeAnon): its last
- * close, the sweep, or with `creator` the end of an anonymous inode.
- * STM_EBUSY: somebody holds it open, and that close frees it. A free that
- * fails leaves the orphan whole. */
+ * close, the sweep, or with `creator`, the incarnation it made, the end of
+ * an anonymous inode. STM_EBUSY: somebody holds it, and that hold's end
+ * frees it. A free that fails leaves the orphan whole. Without `commit`
+ * one the pool has no room for now fails, and costs no commit. */
 static stm_status fs_free_orphan(stm_fs *fs, uint64_t dataset_id,
-                                 uint64_t ino, bool creator)
+                                 uint64_t ino, const uint64_t *creator,
+                                 bool commit)
 {
     FS_REFUSE_DAMAGED(fs, dataset_id);
 
@@ -7927,11 +7972,15 @@ static stm_status fs_free_orphan(stm_fs *fs, uint64_t dataset_id,
         fs_txn_unlock_global(fs, &tx);
         return ls;
     }
-    uint32_t flags = stm_load_le32(iv.si_flags);
-    if (!(flags & STM_INO_FLAG_ORPHAN)) {
+    const uint64_t gen = stm_load_le64(iv.si_gen);
+    stm_status os = creator && *creator != gen ? STM_ENOENT
+        : !(stm_load_le32(iv.si_flags) & STM_INO_FLAG_ORPHAN) ? STM_EINVAL
+        : !creator && stm_inode_is_held(iidx, dataset_id, ino, gen) ? STM_EBUSY
+        : STM_OK;
+    if (os != STM_OK) {
         stm_inode_unpin(iidx, h);
         fs_txn_unlock_global(fs, &tx);
-        return STM_EINVAL;
+        return os;
     }
 
     /* The records keyed by the ino go once it is freed, under its pin
@@ -7940,13 +7989,17 @@ static stm_status fs_free_orphan(stm_fs *fs, uint64_t dataset_id,
     stm_status cl = fs_claim_ns(fs, dataset_id, 1u, 1u);    /* free, retire */
     if (cl == STM_OK)
         cl = fs_claim_free_drops(fs, dataset_id, ino, &iv, &e_claimed);
-    if (cl == STM_OK) cl = fs_txn_begin_claim(fs, &tx);
+    if (cl == STM_OK) cl = fs_txn_begin_claim_by(fs, &tx, commit);
     if (cl != STM_OK) {
         stm_inode_unpin(iidx, h);
         fs_txn_unlock_global(fs, &tx);
         return cl;
     }
     stm_status fs_free = fs_free_injected_failure(fs);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs_free == STM_OK && fs->orphan_free_hook)
+        fs_free = fs->orphan_free_hook(ino, fs->orphan_free_hook_arg);
+#endif
     if (fs_free == STM_OK)
         fs_free = stm_inode_free_orphan(iidx, dataset_id, ino, creator);
     if (fs_free == STM_OK) {
@@ -7968,65 +8021,78 @@ static stm_status fs_free_orphan(stm_fs *fs, uint64_t dataset_id,
     return fs_free;
 }
 
-stm_status stm_fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
-                                  uint64_t ino)
+static stm_status fs_unlink_anon(stm_fs *fs, uint64_t dataset_id,
+                                 uint64_t ino)
 {
     if (!fs) return STM_EINVAL;
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
     if (fs_ino_is_synth(ino)) return STM_EROFS;        /* 9.7-impl-5 */
-    stm_status s = fs_free_orphan(fs, dataset_id, ino, /*creator=*/true);
-    if (s != STM_EBUSY) return s;
-    /* Open elsewhere: without the creator's hold, its last close is the
-     * end of it. One that came in between left it to this sweep. */
     stm_inode_index *iidx = stm_sync_inode_index(fs->sync);
-    stm_inode_anon_release(iidx, dataset_id, ino);
-    if (!stm_inode_is_held(iidx, dataset_id, ino))
-        fs_free_left(fs, dataset_id, ino);
+    uint64_t gen = 0;
+    const bool made = stm_inode_anon_gen(iidx, dataset_id, ino, &gen);
+    stm_status s = fs_free_orphan(fs, dataset_id, ino, made ? &gen : NULL,
+                                  /*commit=*/true);
+    if (s != STM_EBUSY && s != STM_ENOENT && s != STM_EINVAL) return s;
+    /* A rollback took it, or somebody else has it open: the creator's hold
+     * ends all the same. Its last close is then the end of it, and one that
+     * came in between left it to this free. */
+    if (made) stm_inode_anon_release(iidx, dataset_id, ino, gen);
+    if (s != STM_EBUSY) return s;
+    if (made) (void)fs_free_left(fs, dataset_id, ino, /*commit=*/true);
     return STM_OK;
 }
 
-/* Free an orphan nobody is known to hold; one that cannot go now is
- * listed for a later sweep. Returns whether it went. */
-static bool fs_free_left(stm_fs *fs, uint64_t ds, uint64_t ino)
+/* Whether a free that answered `s` leaves an orphan that is the sweep's:
+ * not one that is gone, named, or somebody's, whose hold's end frees it. */
+static bool fs_free_stays(stm_status s)
 {
-    stm_status s = fs_free_orphan(fs, ds, ino, /*creator=*/false);
-    /* Gone, named again, or open: nothing is left to do here. */
-    if (s != STM_OK && s != STM_ENOENT && s != STM_EINVAL && s != STM_EBUSY)
+    return s != STM_OK && s != STM_ENOENT && s != STM_EINVAL && s != STM_EBUSY;
+}
+
+/* Free an orphan nobody is known to hold; one that stays is listed for a
+ * later sweep. */
+static stm_status fs_free_left(stm_fs *fs, uint64_t ds, uint64_t ino,
+                               bool commit)
+{
+    stm_status s = fs_free_orphan(fs, ds, ino, NULL, commit);
+    if (fs_free_stays(s))
         stm_inode_left_add(stm_sync_inode_index(fs->sync), ds, ino);
-    return s == STM_OK;
+    return s;
 }
 
 /* The orphans a crash, or a free that failed, left in dataset `ds`
  * (inode.h stm_inode_left_next), a few after each create, unlink and
  * rename in it: never at a mount, nor for another dataset's op, because
  * the head of a dataset that only receives must not change by itself.
- * An op the pool had no room for (`s` STM_ENOSPC) looks for them first if
- * nothing in the dataset has yet, frees up to FS_SWEEP_FULL, and is worth
- * another try when that returns true: a few small ones may give back no
- * whole node, so it goes on until it fits or none is left that goes.
- * Called with no lock held
- * and no span. */
+ * That sweep commits to free an orphan once: beside one the pool has no
+ * room to free, every op would.
+ * Any op of a client the pool had no room for (`s` STM_ENOSPC) looks for
+ * them first if nothing in the dataset has yet, and is worth another try
+ * when this returns true: a few small ones may give back no whole node, so
+ * it goes on until it fits or a sweep frees none. Such a sweep was offered
+ * every orphan there was, or FS_SWEEP_FULL that stayed; the next op's goes
+ * on past those.
+ * Called with no lock held and no span. */
 static bool fs_sweep_after(stm_fs *fs, uint64_t ds, stm_status s)
 {
     stm_inode_index *iidx = stm_sync_inode_index(fs->sync);
-    bool full = s == STM_ENOSPC;
-    if (!iidx || (!full && !stm_inode_left_any(iidx))) return false;
-    bool freed = false;
-    uint64_t stuck = 0;                 /* the first that stayed */
-    for (unsigned n = full ? FS_SWEEP_FULL : FS_SWEEP_EACH; n != 0u; n--) {
+    stm_inode_left_sweep sw = { .full = s == STM_ENOSPC };
+    if (!iidx || (!sw.full && !stm_inode_left_any(iidx))) return false;
+    unsigned went = 0, stayed = 0, seen = 0;
+    while (sw.full ? went < FS_SWEEP_FULL && stayed < FS_SWEEP_FULL
+                   : seen < FS_SWEEP_EACH) {
         uint64_t ino = 0;
         stm_rwlock_rdlock(&fs->global);         /* for its scans */
-        stm_status ls = stm_inode_left_next(iidx, ds, full, &ino);
+        stm_status ls = stm_inode_left_next(iidx, ds, &sw, &ino);
         stm_rwlock_unlock(&fs->global);
         if (ls != STM_OK || ino == 0u) break;
-        if (ino == stuck) {                     /* once round the list */
-            stm_inode_left_add(iidx, ds, ino);
-            break;
-        }
-        if (fs_free_left(fs, ds, ino)) freed = true;
-        else if (stuck == 0u) stuck = ino;
+        stm_status fr = fs_free_left(fs, ds, ino,
+                                     /*commit=*/sw.full || !sw.added);
+        seen++;
+        if (fr == STM_OK) went++;
+        else if (fs_free_stays(fr)) stayed++;
     }
-    return full && freed;
+    return sw.full && went != 0u;
 }
 
 stm_status stm_fs_open_ref(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
@@ -8064,7 +8130,7 @@ void stm_fs_open_unref(stm_fs *fs, uint64_t dataset_id, uint64_t ino)
     stm_inode_index *iidx = stm_sync_inode_index(fs->sync);
     if (iidx && stm_inode_open_unref(iidx, fs_ebr_thread_current(),
                                      dataset_id, ino))
-        (void)fs_free_left(fs, dataset_id, ino);
+        (void)fs_free_left(fs, dataset_id, ino, /*commit=*/true);
 }
 
 static stm_status fs_mkdir(stm_fs *fs, uint64_t dataset_id,
@@ -8272,7 +8338,8 @@ static bool fs_unlink_frees(stm_fs *fs, uint64_t ds, uint64_t ino,
                             const struct stm_inode_value *cv)
 {
     const bool frees = stm_load_le32(cv->si_nlink) <= 1u &&
-        !stm_inode_is_held(stm_sync_inode_index(fs->sync), ds, ino);
+        !stm_inode_is_held(stm_sync_inode_index(fs->sync), ds, ino,
+                           stm_load_le64(cv->si_gen));
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (fs->unlink_judged_hook)
         fs->unlink_judged_hook(ds, ino, frees, fs->unlink_judged_hook_arg);
@@ -9085,7 +9152,7 @@ static stm_status fs_utimens(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     return ss;
 }
 
-stm_status stm_fs_link(stm_fs *fs, uint64_t dataset_id,
+static stm_status fs_link(stm_fs *fs, uint64_t dataset_id,
                           uint64_t src_parent_ino,
                           const uint8_t *src_name, uint8_t src_name_len,
                           uint64_t dst_parent_ino,
@@ -10042,8 +10109,8 @@ _Static_assert(STM_FS_SEAL_WRITE == STM_INO_FLAG_SEAL_WRITE,
 _Static_assert(STM_FS_SEAL_FUTURE_WRITE == STM_INO_FLAG_SEAL_FUTURE_WRITE,
                "STM_FS_SEAL_FUTURE_WRITE must match STM_INO_FLAG_SEAL_FUTURE_WRITE");
 
-stm_status stm_fs_add_seals(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
-                                uint32_t seals)
+static stm_status fs_add_seals(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
+                               uint32_t seals)
 {
     if (!fs) return STM_EINVAL;
     FS_GUARD_DATASET_SERVES(fs, dataset_id);
@@ -12271,7 +12338,7 @@ static stm_status fs_listxattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     return STM_OK;
 }
 
-stm_status stm_fs_removexattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
+static stm_status fs_removexattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                                  const uint8_t *name, uint8_t name_len) {
     if (!fs) return STM_EINVAL;
     FS_GUARD_DATASET_SERVES(fs, dataset_id);
@@ -12602,13 +12669,13 @@ static stm_status fs_reflink(stm_fs *fs,
  * lookup AND the inner reflink — closes the size-probe TOCTOU
  * window where src could grow between probe + reflink, leaving
  * out_copied < dst's actual post-reflink size. */
-stm_status stm_fs_copy_file_range(stm_fs *fs,
-                                    uint64_t src_dataset_id, uint64_t src_ino,
-                                    uint64_t src_off,
-                                    uint64_t dst_dataset_id, uint64_t dst_ino,
-                                    uint64_t dst_off,
-                                    uint64_t len,
-                                    uint64_t *out_copied)
+static stm_status fs_copy_file_range(stm_fs *fs,
+                                     uint64_t src_dataset_id, uint64_t src_ino,
+                                     uint64_t src_off,
+                                     uint64_t dst_dataset_id, uint64_t dst_ino,
+                                     uint64_t dst_off,
+                                     uint64_t len,
+                                     uint64_t *out_copied)
 {
     /* Uniform out-param contract. */
     if (out_copied) *out_copied = 0;
@@ -17452,6 +17519,18 @@ stm_status stm_fs_lock_count(stm_fs *fs, size_t *out_count)
 /* names; the *_if_gen twins act only on the caller's incarnation.           */
 /* ========================================================================= */
 
+/* Do `op`, again as long as the pool has no room for it and the sweep of
+ * dataset `ds` makes some (fs_sweep_after). Each such op answers
+ * STM_ENOSPC before it has changed anything, or having done only what its
+ * next try finds done. */
+#define FS_RETURN_SWEPT(fs, ds, op) do {                                   \
+        stm_status swept_;                                                 \
+        do {                                                               \
+            swept_ = (op);                                                 \
+        } while (swept_ == STM_ENOSPC && fs_sweep_after(fs, ds, swept_));  \
+        return swept_;                                                     \
+    } while (0)
+
 /* A write with no room left at all may find some in what a crash left
  * (fs_sweep_after). */
 static stm_status fs_write(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
@@ -17528,38 +17607,44 @@ stm_status stm_fs_append_if_gen(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
 stm_status stm_fs_truncate(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                            uint64_t new_size)
 {
-    return fs_truncate(fs, dataset_id, ino, NULL, new_size);
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_truncate(fs, dataset_id, ino, NULL, new_size));
 }
 
 stm_status stm_fs_truncate_if_gen(stm_fs *fs, uint64_t dataset_id,
                                   uint64_t ino, uint64_t gen,
                                   uint64_t new_size)
 {
-    return fs_truncate(fs, dataset_id, ino, &gen, new_size);
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_truncate(fs, dataset_id, ino, &gen, new_size));
 }
 
 stm_status stm_fs_chmod(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                         uint32_t mode)
 {
-    return fs_chmod(fs, dataset_id, ino, NULL, mode);
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_chmod(fs, dataset_id, ino, NULL, mode));
 }
 
 stm_status stm_fs_chmod_if_gen(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                                uint64_t gen, uint32_t mode)
 {
-    return fs_chmod(fs, dataset_id, ino, &gen, mode);
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_chmod(fs, dataset_id, ino, &gen, mode));
 }
 
 stm_status stm_fs_chown(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                         uint32_t uid, uint32_t gid)
 {
-    return fs_chown(fs, dataset_id, ino, NULL, uid, gid);
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_chown(fs, dataset_id, ino, NULL, uid, gid));
 }
 
 stm_status stm_fs_chown_if_gen(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                                uint64_t gen, uint32_t uid, uint32_t gid)
 {
-    return fs_chown(fs, dataset_id, ino, &gen, uid, gid);
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_chown(fs, dataset_id, ino, &gen, uid, gid));
 }
 
 stm_status stm_fs_utimens(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
@@ -17567,8 +17652,9 @@ stm_status stm_fs_utimens(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                           uint64_t mtime_sec, uint32_t mtime_nsec,
                           uint64_t ctime_sec, uint32_t ctime_nsec)
 {
-    return fs_utimens(fs, dataset_id, ino, NULL, atime_sec, atime_nsec,
-                      mtime_sec, mtime_nsec, ctime_sec, ctime_nsec);
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_utimens(fs, dataset_id, ino, NULL, atime_sec, atime_nsec,
+                   mtime_sec, mtime_nsec, ctime_sec, ctime_nsec));
 }
 
 stm_status stm_fs_utimens_if_gen(stm_fs *fs, uint64_t dataset_id,
@@ -17577,8 +17663,9 @@ stm_status stm_fs_utimens_if_gen(stm_fs *fs, uint64_t dataset_id,
                                  uint64_t mtime_sec, uint32_t mtime_nsec,
                                  uint64_t ctime_sec, uint32_t ctime_nsec)
 {
-    return fs_utimens(fs, dataset_id, ino, &gen, atime_sec, atime_nsec,
-                      mtime_sec, mtime_nsec, ctime_sec, ctime_nsec);
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_utimens(fs, dataset_id, ino, &gen, atime_sec, atime_nsec,
+                   mtime_sec, mtime_nsec, ctime_sec, ctime_nsec));
 }
 
 stm_status stm_fs_setxattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
@@ -17586,8 +17673,9 @@ stm_status stm_fs_setxattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                            const uint8_t *value, uint32_t value_len,
                            uint32_t flags, bool *out_replaced)
 {
-    return fs_setxattr(fs, dataset_id, ino, NULL, name, name_len,
-                       value, value_len, flags, out_replaced);
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_setxattr(fs, dataset_id, ino, NULL, name, name_len,
+                    value, value_len, flags, out_replaced));
 }
 
 stm_status stm_fs_setxattr_if_gen(stm_fs *fs, uint64_t dataset_id,
@@ -17596,21 +17684,24 @@ stm_status stm_fs_setxattr_if_gen(stm_fs *fs, uint64_t dataset_id,
                                   const uint8_t *value, uint32_t value_len,
                                   uint32_t flags, bool *out_replaced)
 {
-    return fs_setxattr(fs, dataset_id, ino, &gen, name, name_len,
-                       value, value_len, flags, out_replaced);
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_setxattr(fs, dataset_id, ino, &gen, name, name_len,
+                    value, value_len, flags, out_replaced));
 }
 
 stm_status stm_fs_fallocate(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                             uint64_t off, uint64_t len, uint32_t flags)
 {
-    return fs_fallocate(fs, dataset_id, ino, NULL, off, len, flags);
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_fallocate(fs, dataset_id, ino, NULL, off, len, flags));
 }
 
 stm_status stm_fs_fallocate_if_gen(stm_fs *fs, uint64_t dataset_id,
                                    uint64_t ino, uint64_t gen,
                                    uint64_t off, uint64_t len, uint32_t flags)
 {
-    return fs_fallocate(fs, dataset_id, ino, &gen, off, len, flags);
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_fallocate(fs, dataset_id, ino, &gen, off, len, flags));
 }
 
 stm_status stm_fs_lock(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
@@ -17883,8 +17974,9 @@ stm_status stm_fs_link_by_ino(stm_fs *fs, uint64_t dataset_id,
                               uint64_t src_ino, uint64_t dst_parent_ino,
                               const uint8_t *dst_name, uint8_t dst_name_len)
 {
-    return fs_link_by_ino(fs, dataset_id, src_ino, NULL, dst_parent_ino,
-                          NULL, dst_name, dst_name_len);
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_link_by_ino(fs, dataset_id, src_ino, NULL, dst_parent_ino,
+                       NULL, dst_name, dst_name_len));
 }
 
 stm_status stm_fs_link_by_ino_if_gen(stm_fs *fs, uint64_t dataset_id,
@@ -17894,8 +17986,55 @@ stm_status stm_fs_link_by_ino_if_gen(stm_fs *fs, uint64_t dataset_id,
                                      const uint8_t *dst_name,
                                      uint8_t dst_name_len)
 {
-    return fs_link_by_ino(fs, dataset_id, src_ino, &src_gen, dst_parent_ino,
-                          &dst_parent_gen, dst_name, dst_name_len);
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_link_by_ino(fs, dataset_id, src_ino, &src_gen, dst_parent_ino,
+                       &dst_parent_gen, dst_name, dst_name_len));
+}
+
+stm_status stm_fs_link(stm_fs *fs, uint64_t dataset_id,
+                       uint64_t src_parent_ino,
+                       const uint8_t *src_name, uint8_t src_name_len,
+                       uint64_t dst_parent_ino,
+                       const uint8_t *dst_name, uint8_t dst_name_len)
+{
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_link(fs, dataset_id, src_parent_ino, src_name, src_name_len,
+                dst_parent_ino, dst_name, dst_name_len));
+}
+
+stm_status stm_fs_create_anon(stm_fs *fs, uint64_t dataset_id,
+                              uint32_t mode, uint32_t uid, uint32_t gid,
+                              uint64_t *out_child_ino)
+{
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_create_anon(fs, dataset_id, mode, uid, gid, out_child_ino));
+}
+
+stm_status stm_fs_linkat_anon(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
+                              uint64_t parent_ino,
+                              const uint8_t *name, uint8_t name_len)
+{
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_linkat_anon(fs, dataset_id, ino, parent_ino, name, name_len));
+}
+
+stm_status stm_fs_unlink_anon(stm_fs *fs, uint64_t dataset_id, uint64_t ino)
+{
+    FS_RETURN_SWEPT(fs, dataset_id, fs_unlink_anon(fs, dataset_id, ino));
+}
+
+stm_status stm_fs_add_seals(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
+                            uint32_t seals)
+{
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_add_seals(fs, dataset_id, ino, seals));
+}
+
+stm_status stm_fs_removexattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
+                              const uint8_t *name, uint8_t name_len)
+{
+    FS_RETURN_SWEPT(fs, dataset_id,
+        fs_removexattr(fs, dataset_id, ino, name, name_len));
 }
 
 static stm_status fs_rename(stm_fs *fs, uint64_t dataset_id,
@@ -17946,8 +18085,9 @@ stm_status stm_fs_reflink(stm_fs *fs,
                           uint64_t src_dataset_id, uint64_t src_ino,
                           uint64_t dst_dataset_id, uint64_t dst_ino)
 {
-    return fs_reflink(fs, src_dataset_id, src_ino, NULL,
-                      dst_dataset_id, dst_ino, NULL);
+    FS_RETURN_SWEPT(fs, dst_dataset_id,
+        fs_reflink(fs, src_dataset_id, src_ino, NULL,
+                   dst_dataset_id, dst_ino, NULL));
 }
 
 stm_status stm_fs_reflink_if_gen(stm_fs *fs,
@@ -17956,8 +18096,23 @@ stm_status stm_fs_reflink_if_gen(stm_fs *fs,
                                  uint64_t dst_dataset_id, uint64_t dst_ino,
                                  uint64_t dst_gen)
 {
-    return fs_reflink(fs, src_dataset_id, src_ino, &src_gen,
-                      dst_dataset_id, dst_ino, &dst_gen);
+    FS_RETURN_SWEPT(fs, dst_dataset_id,
+        fs_reflink(fs, src_dataset_id, src_ino, &src_gen,
+                   dst_dataset_id, dst_ino, &dst_gen));
+}
+
+stm_status stm_fs_copy_file_range(stm_fs *fs,
+                                  uint64_t src_dataset_id, uint64_t src_ino,
+                                  uint64_t src_off,
+                                  uint64_t dst_dataset_id, uint64_t dst_ino,
+                                  uint64_t dst_off,
+                                  uint64_t len,
+                                  uint64_t *out_copied)
+{
+    FS_RETURN_SWEPT(fs, dst_dataset_id,
+        fs_copy_file_range(fs, src_dataset_id, src_ino, src_off,
+                           dst_dataset_id, dst_ino, dst_off, len,
+                           out_copied));
 }
 
 /* ========================================================================= */

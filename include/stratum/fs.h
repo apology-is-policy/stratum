@@ -997,7 +997,9 @@ stm_status stm_fs_get_seals(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
  * it a name) or `stm_fs_unlink_anon` (to free it). The inode is written
  * by commits as any other; after a remount nobody holds it, and creates
  * and deletes in its dataset free it, a few each, as they do every orphan
- * a crash left.
+ * a crash left. A rollback to before its creation takes it away, and its
+ * number may then name another file, an anonymous one of another caller
+ * too: a caller that rolls a dataset back ends what it made there first.
  *
  * Refusals:
  *   - NULL fs OR NULL out_child_ino (STM_EINVAL).
@@ -1030,9 +1032,9 @@ stm_status stm_fs_create_anon(stm_fs *fs, uint64_t dataset_id,
  *   - NULL fs OR NULL name (STM_EINVAL).
  *   - dataset_id == 0 OR ino == 0 OR parent_ino == 0 (STM_EINVAL).
  *   - inode not found OR FREED (STM_ENOENT).
- *   - inode is NOT in the orphan state (STM_EINVAL — caller must
- *     have created it via stm_fs_create_anon, or hold it open since its
- *     last name went).
+ *   - inode is NOT one stm_fs_create_anon made this mount and nothing
+ *     has ended (STM_EINVAL): it has a name, or it lost its last one
+ *     while open, which nothing gives it back.
  *   - parent not a directory (STM_ENOTDIR).
  *   - name validation failure (STM_EINVAL).
  *   - name already exists in parent (STM_EEXIST).
@@ -1048,7 +1050,9 @@ stm_status stm_fs_linkat_anon(stm_fs *fs, uint64_t dataset_id,
 /*
  * stm_fs_unlink_anon — explicitly free an orphan inode (close-with-
  * no-link path). Transitions ALLOCATED + ORPHAN → FREED. One somebody has
- * open (stm_fs_open_ref) is freed by its last close instead.
+ * open (stm_fs_open_ref) is freed by its last close instead. The creator's
+ * hold ends with STM_OK, STM_ENOENT and STM_EINVAL; any other error leaves
+ * the inode, and the hold, as they were.
  *
  * Refusals:
  *   - NULL fs (STM_EINVAL).
