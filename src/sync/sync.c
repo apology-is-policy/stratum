@@ -3131,35 +3131,47 @@ static bool sync_unseen_may_ack(uint64_t hidden, uint64_t unk, size_t quorum)
     return c >= quorum;
 }
 
-/* Whether the pool rests at `newest`, the newest gen the devices of v show, where
- * unread slots and unknown votes make a quorum one gen above it and nothing is shown
- * there (OPEN-BUGS (fa), quorum.tla Rests): a quorum of the roster picked holds, as
- * read, a final of `newest`. Then what may have been acknowledged one above names
- * that final's own tree: a final there follows a reservation a quorum confirmed at
- * `newest`, where this quorum holds the final. A content of another tree is a final
- * two above or more, on a quorum that shows it or does not read there: not when
- * fewer than a quorum do not. It holds whichever roster the final carries: a pool at
- * rest after a remove, the device removed handed in without the final, has the roster
- * before picked too, and that pick's refusal refused the scan.
+/* Whether the pool rests one gen below `gen`, where v stands and unread slots and
+ * unknown votes make a quorum (OPEN-BUGS (fa), quorum.tla Rests): a quorum of the
+ * roster picked holds, as read, a final of the gen below, and what is shown at `gen`
+ * is no final and names that final's trees, or nothing is. Then so does what may have
+ * been acknowledged at `gen` unseen: a final there follows a reservation a quorum
+ * confirmed one below, where this quorum holds the final. A content of other trees is
+ * a final one above `gen` or higher, on a quorum that shows it or does not read there:
+ * not when nothing is shown there and fewer than a quorum do not. It holds whichever
+ * roster the final carries: a pool at rest after a remove, the device removed handed
+ * in without the final, has the roster before picked too, and that pick's refusal
+ * refused the scan.
  *
  * Refused all the same, a pool of three with a disk gone and one slot torn a lap of
  * the ring ago opened not even read-only, and one of two with such a slot on each
- * never again, with nothing to lose. A claim or a reservation of `newest` is no
+ * never again, with nothing to lose. A claim or a reservation a quorum holds is no
  * rest: they read alike, and after a reservation a final may stand one above.
  *
  * v is left at another gen. */
 static stm_status sync_rests(sync_gen_view *v, stm_bdev *const bdev[],
-                             const sync_scan scans[], uint64_t newest,
+                             const sync_scan scans[], uint64_t gen,
                              size_t quorum, stm_sb_scan_refusal *why, bool *out)
 {
     *out = false;
-    if (newest > UINT64_MAX - 2u) return STM_OK;
-    stm_status st = sync_groups_at(v, bdev, scans, newest + 2u, why);
-    if (st != STM_OK || sync_unseen_may_ack(v->hidden, v->unk, quorum)) return st;
-    st = sync_groups_at(v, bdev, scans, newest, why);
+    const bool any = v->ngroups > 0;
+    if (gen < 2u || gen == UINT64_MAX || v->ngroups > 1u) return STM_OK;
+    stm_uberblock shown;
+    if (any) {
+        shown = v->held[v->groups[0].rep];
+        if (sync_ub_is_final(&shown)) return STM_OK;
+    }
+    stm_status st = sync_groups_at(v, bdev, scans, gen + 1u, why);
+    if (st != STM_OK || v->ngroups > 0 ||
+        sync_unseen_may_ack(v->hidden, v->unk, quorum))
+        return st;
+    st = sync_groups_at(v, bdev, scans, gen - 1u, why);
     for (size_t k = 0; st == STM_OK && k < v->ngroups; k++) {
-        const stm_uberblock *u = &v->held[v->groups[k].rep];
-        if (v->groups[k].count >= quorum && sync_ub_is_final(u)) *out = true;
+        stm_uberblock u = v->held[v->groups[k].rep];
+        if (v->groups[k].count < quorum || !sync_ub_is_final(&u)) continue;
+        u.ub_gen = stm_store_le64(gen);
+        u.ub_txg = stm_store_le64(gen);
+        *out = !any || sync_ub_same_trees(&u, &shown);
     }
     return st;
 }
@@ -3414,7 +3426,7 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * device's slot of its final damaged since, the disks read the same, so the two
      * refuse then as well.
      *
-     * And where the newest gen shown is a final a quorum holds, the gen above it
+     * And above a final a quorum holds, the gen that may hide only its own trees
      * is passed over (sync_rests): an open that writes claims twice then
      * (stm_sync_open_ex).
      *
@@ -3466,9 +3478,8 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
             bool poss = sync_unseen_may_ack(v.hidden, unk, quorum);
             for (size_t k = 0; k < v.ngroups && !poss; k++)
                 poss = sync_group_may_ack(&v, k, v.hidden | unk);
-            if (poss && g > newest_max && v.ngroups == 0 && live > 1) {
-                gs = sync_rests(&v, bdev, scans, newest_max, quorum, why,
-                                &note.rests);
+            if (live > 1 && sync_unseen_may_ack(v.hidden, unk, quorum)) {
+                gs = sync_rests(&v, bdev, scans, g, quorum, why, &note.rests);
                 if (gs != STM_OK) {
                     free(held);
                     free(scans);

@@ -12529,11 +12529,15 @@ STM_TEST(sync_multi_a_device_out_over_two_changes_holds_nothing_against_the_pool
  * above do not read either, and where the newest gen is a claim, which reads as a
  * reservation does, and after a reservation the next gen may be a final. REMOVED: the
  * pair is what a remove from three left, and the third device, which did not take the
- * final, is handed in too: the three's pick does not refuse either. */
+ * final, is handed in too: the three's pick does not refuse either. TURNS: device 1's
+ * slot of 4 was torn, an open that did without the device was cut with its claim of 4
+ * on device 0 alone, and now 1 is back and 2 gone: that claim names the final's tree.
+ * OTHER: what device 0 shows at 4 names another, which no session leaves there: refused. */
 STM_TEST(sync_multi_a_pool_at_rest_opens_whatever_the_next_gen_reads) {
-    enum { PAIR, REMOVED, GONE_RO, GONE_DEAD, TWO_ABOVE, CLAIM, LEGS };
+    enum { PAIR, REMOVED, GONE_RO, GONE_DEAD, TURNS, OTHER, TWO_ABOVE, CLAIM, LEGS };
     for (int leg = 0; leg < LEGS; leg++) {
-        const bool gone = leg == GONE_RO || leg == GONE_DEAD;
+        const bool turns = leg == TURNS || leg == OTHER;
+        const bool gone = leg == GONE_RO || leg == GONE_DEAD || turns;
         const size_t nd = gone || leg == REMOVED ? 3 : 2, nh = leg == REMOVED ? 3 : 2;
         stm_bdev *b[3] = {0};
         v5_open("rest", nd, b);
@@ -12571,8 +12575,20 @@ STM_TEST(sync_multi_a_pool_at_rest_opens_whatever_the_next_gen_reads) {
         if (!gone) tear_copies(b[0], n + 1u, STM_UB_COPIES);
         if (leg == TWO_ABOVE)
             for (size_t i = 0; i < 2; i++) tear_copies(b[i], n + 2u, STM_UB_COPIES);
+        if (turns) {
+            stm_bdev *const early[2] = { b[0], b[2] };
+            STM_ASSERT_OK(stm_sync_scan_roster(early, 2, NULL, &o, &auth));
+            (void)cut_open_dead(&o, b, 3, 4, 0x4u, UINT64_C(1) << 1);
+            STM_ASSERT(holds_gen(b[0], 4) && !holds_gen(b[1], 4) && !holds_gen(b[2], 4));
+        }
+        if (leg == OTHER) {
+            stm_uberblock u;
+            STM_ASSERT_OK(stm_sb_gen_read(b[0], 4, &u, NULL));
+            u.ub_main_root.bp_csum[0] ^= 1u;
+            STM_ASSERT_OK(stm_sb_ub_write_copies(b[0], stm_sb_ring_slot_for_gen(4), &u));
+        }
         const stm_status st = scan_says("at rest", b, nh, &slots, &auth);
-        if (leg == TWO_ABOVE || leg == CLAIM) {
+        if (leg == OTHER || leg == TWO_ABOVE || leg == CLAIM) {
             STM_ASSERT_ERR(st, STM_EIO);
             v5_close(nd, b);
             continue;
@@ -12583,20 +12599,21 @@ STM_TEST(sync_multi_a_pool_at_rest_opens_whatever_the_next_gen_reads) {
             for (size_t i = 0; i < 2; i++) read_only_device(b, i);
         STM_ASSERT_OK(stm_sync_scan_roster(b, nh, NULL, &o, &auth));
         reopen_pool(&o, &p, &a);
-        if (leg == GONE_DEAD) {
+        const bool dead = leg == GONE_DEAD || leg == TURNS;
+        if (dead) {
             STM_ASSERT_ERR(stm_sync_open(p, a, make_wk(), NULL, NULL, &s), STM_EROFS);
             drop_alloc(&a);
             drop_pool(&p);
             reopen_pool(&o, &p, &a);
         }
-        STM_ASSERT_OK(leg == GONE_DEAD
+        STM_ASSERT_OK(dead
                           ? stm_sync_open_dead(p, a, make_wk(), NULL, NULL,
                                                UINT64_C(1) << 2, 1, NULL, &s)
                           : stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
         stm_sync_info si;
         STM_ASSERT_OK(stm_sync_info_get(s, &si));
         STM_ASSERT_EQ(si.read_only, leg == GONE_RO);
-        STM_ASSERT_EQ(si.auth_gen, leg == GONE_RO ? 3u : leg == GONE_DEAD ? 7u : 5u);
+        STM_ASSERT_EQ(si.auth_gen, leg == GONE_RO ? 3u : dead ? 7u : 5u);
         if (leg != GONE_RO) {
             for (size_t i = 0; i < 2; i++)
                 STM_ASSERT(holds_gen(b[i], 4) && holds_gen(b[i], 5));

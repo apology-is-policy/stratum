@@ -612,19 +612,22 @@ TreeGen(auth) ==
             /\ g = 0 \/ AnyPossible(g, {})
             /\ \A g2 \in (g + 1)..auth : ~AnyPossible(g2, {})
 
-\* OPEN-BUGS (fa): the pool rests at gen a, the newest any device shows, a final of it
-\* held by a quorum of the devices as read. What may have been acknowledged one gen
-\* above, unseen, then names that final's tree: a final there follows a reservation
-\* confirmed at a, where this quorum holds the final. So the open passes over that gen;
-\* not where a quorum may stand unseen two above, at another tree's final. It claims
-\* twice (RestTwice), at a + 1 and once that is confirmed at a + 2, and frees nothing
-\* before: a final a crashed session left at a + 2 on a device that is gone stands
-\* beside the second claim, and not a gen past the only one
-\* (quorum_rest_oneclaim_buggy.cfg). RestsNever: as before (fa).
+\* OPEN-BUGS (fa): the pool rests at gen a: a quorum of the devices holds, as read, a
+\* final of a, and what any shows one gen above is no final and names its tree, or none
+\* shows anything. So does then what may have been acknowledged there unseen: a final
+\* there follows a reservation confirmed at a, where this quorum holds the final. So the
+\* open passes over that gen; not where a device shows the gen two above or a quorum may
+\* stand unseen there, at another tree's final. It claims twice (RestTwice), at a + 1 and
+\* once that is confirmed at a + 2, and frees nothing before: a final a crashed session
+\* left at a + 2 on a device that is gone stands beside the second claim, and not a gen
+\* past the only one (quorum_rest_oneclaim_buggy.cfg). RestsNever: as before (fa).
 RestsAtFinal(a, hid, W) ==
-    /\ Cardinality(Devices) > 1 /\ a > 0 /\ a = NewestShown(W)
+    LET top == NewestShown(W) IN
+    /\ Cardinality(Devices) > 1 /\ a > 0 /\ a \in {top - 1, top}
+    /\ a < top => \E h \in HidSets(a + 1, W) : UnseenPossible(a + 1, h)
     /\ \E c \in HeldAt(a, hid) :
-          IsFinal(c) /\ Cardinality(HoldersOf(a, hid, c)) >= QuorumN
+          /\ IsFinal(c) /\ Cardinality(HoldersOf(a, hid, c)) >= QuorumN
+          /\ a < top => \A c2 \in HeldAt(top, Unread(top, W)) : Later(c2) /\ OneTree(c, c2)
     /\ Cardinality(Unread(a + 2, W)) + Cardinality(Devices \ OnlineDevices) < QuorumN
 RestsNever(a, hid, W) == FALSE
 Rests(a, hid, W) == RestsNever(a, hid, W)

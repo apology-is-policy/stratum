@@ -385,32 +385,34 @@ Unsure(X, H, g) ==
               I == IF ScanReadsAll THEN H ELSE H \cap X
           IN  Possible(R, I, g, c) - Cardinality(HidAt(R, I, g)) < Q(R)
 AnyAt(X, H, g) == PossAt(X, H, g) # {} \/ Unseen(X, H, g)
-\* OPEN-BUGS (fa), quorum.tla RestsAtFinal: a quorum of X holds, as read, a final of the
-\* newest gen shown, whichever roster it carries, and none may stand unseen two above:
-\* what was acknowledged one above, if anything, is a claim or a reservation of its tree.
-\* The pick passes over that gen, and the open claims twice (RestTwice). Off here, on in
-\* roster_rest.tla. RestsOwn: X's own final only (roster_rest_own_buggy).
-RestsOn(X, H, own) ==
-    LET n == NewestRead(X, H)
-        I == IF ScanReadsAll THEN H ELSE H \cap X
+\* OPEN-BUGS (fa), quorum.tla RestsAtFinal: a quorum of X holds, as read, a final of n,
+\* whichever roster it carries; what the devices handed in show at n + 1 is no final and
+\* names its tree, and as many slots there do not read as could have acknowledged one
+\* more; none is shown at n + 2 or may stand there unseen. What was acknowledged at
+\* n + 1, if anything, is a claim or a reservation of that tree. The pick passes over
+\* that gen, and the open claims twice (RestTwice). Off here, on in roster_rest.tla.
+\* RestsOwn: X's own final only (roster_rest_own_buggy).
+RestsOn(X, H, n, own) ==
+    LET I == IF ScanReadsAll THEN H ELSE H \cap X
+        Shows(g) == { Slot(d, g) : d \in { e \in I : RingReads(e) /\ Slot(e, g) # 0 } }
     IN  /\ Cardinality(X) > 1 /\ n > 0 /\ n + 2 <= MaxGen
-        /\ \A d \in I : RingReads(d) => Slot(d, n + 1) = 0
+        /\ n + 1 >= NewestRead(X, H) /\ Unseen(X, H, n + 1)
+        /\ Shows(n + 2) = {}
         /\ \E c \in HeldAt(X, H, n) :
               /\ IsFinal(c) /\ Cardinality(HoldersOf(X, H, n, c)) >= Q(X)
               /\ own => croster[c] = X
+              /\ \A c2 \in Shows(n + 1) : ~IsFinal(c2) /\ SameTree(c, c2)
         /\ Cardinality(Unk(X, H)) + Cardinality(HidAt(X, H, n + 2)) < Q(X)
-RestsAtFinal(X, H) == RestsOn(X, H, FALSE)
-RestsOwn(X, H) == RestsOn(X, H, TRUE)
-RestsNever(X, H) == FALSE
-Rests(X, H) == RestsNever(X, H)
+RestsAtFinal(X, H, n) == RestsOn(X, H, n, FALSE)
+RestsOwn(X, H, n) == RestsOn(X, H, n, TRUE)
+RestsNever(X, H, n) == FALSE
+Rests(X, H, n) == RestsNever(X, H, n)
 RestTwice == TRUE
 TopG(X, H) ==
     MaxOf({ g \in VQG(X, H)..LookTo(X, H) :
-              \/ g = VQG(X, H)
-              \/ AnyAt(X, H, g) /\ ~(g = NewestRead(X, H) + 1 /\ Rests(X, H)) })
+              g = VQG(X, H) \/ (AnyAt(X, H, g) /\ ~Rests(X, H, g - 1)) })
 \* The open that takes gen a passes over one a commit may stand at.
-PassesOver(X, H, a) ==
-    a = NewestRead(X, H) /\ a < MaxGen /\ Rests(X, H) /\ AnyAt(X, H, a + 1)
+PassesOver(X, H, a) == Rests(X, H, a)
 PickGen(X, H) == IF NewestPossible THEN TopG(X, H) ELSE VQG(X, H)
 \* (ej) The gen whose content the open mounts: a when a content there
 \* could have been acknowledged, else the newest gen below a where one

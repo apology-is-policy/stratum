@@ -11,9 +11,10 @@
 (* a device's newest alone): a commit unseen two gens above the newest     *)
 (* shown takes two slots of one device.                                    *)
 (*                                                                         *)
-(* RestAnswers is what OPEN-BUGS (fa) asks: where the newest gen shown is a*)
-(* final a quorum holds as read and none may stand unseen two above, the   *)
-(* open takes it, whatever the slots of the gen between are.               *)
+(* RestAnswers is what OPEN-BUGS (fa) asks: where a quorum holds a final   *)
+(* as read, a device shows no more one gen above it than its tree's claim  *)
+(* or reservation, and none may stand unseen two above, the open takes it  *)
+(* whatever the other slots of the gen between are.                        *)
 (***************************************************************************)
 EXTENDS quorum
 CONSTANT MaxDeep
@@ -77,6 +78,6 @@ RestAnswers ==
     (/\ ~mounted /\ coord_phase = "Idle"
      /\ Cardinality(OnlineDevices) >= QuorumN)
     => \A W \in TopsHidden :
-          LET a == NewestShown(W)
-          IN  RestsAtFinal(a, Unread(a, W), W) => TakesGen(a, Unread(a, W), W)
+          \A a \in {NewestShown(W) - 1, NewestShown(W)} :
+              RestsAtFinal(a, Unread(a, W), W) => TakesGen(a, Unread(a, W), W)
 ====

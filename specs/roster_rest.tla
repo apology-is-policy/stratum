@@ -8,9 +8,9 @@
 (* from there, up to two slots of the gens above 3 torn (Torn: no read     *)
 (* failing, so each scan passes; an open writes over them).                *)
 (*                                                                         *)
-(* RestAnswers: where the newest gen shown by the devices handed in is     *)
-(* that final, a quorum of its roster holds it as read, and none can stand *)
-(* unseen two above, the scan answers, whatever the slots of 4 are and     *)
+(* RestAnswers: where a quorum of its roster holds that final as read, the *)
+(* devices handed in show nothing above 4, and none can stand unseen at 5, *)
+(* the scan answers, whatever the slots of 4 are and                       *)
 (* whichever other devices are handed in: the one a remove left, without   *)
 (* the final, has the roster before picked, which has to pass over 4 too   *)
 (* (roster_rest_own_buggy).                                                *)
@@ -80,7 +80,7 @@ RestSpec == RestInit /\ [][Next]_vars
 RestOnce == FALSE
 RestAnswers ==
     (opens = 0 /\ phase = "Down") => \A H \in SUBSET (Dev \ faulted) :
-        (/\ \A d \in H : DevGen(d) <= 3
+        (/\ \A d \in H : DevGen(d) <= 4
          /\ Cardinality({ d \in H \cap RestTo : Slot(d, 3) = 3 }) >= Q(RestTo)
          /\ Cardinality({ d \in RestTo : d \notin H \/ Hid(d, 5) }) < Q(RestTo))
         => Answer(H) # {}
