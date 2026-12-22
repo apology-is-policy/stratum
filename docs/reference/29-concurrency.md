@@ -91,8 +91,11 @@ serial (deliberately out of CF-2's scope).
   older Tclunk runs, and refused for room (Rlerror ENOSPC), waits on
   `slot_cv` for those Tclunks to end and is handled once more
   (`pool_handle`). It waits outside the handler, with no lock and no fid
-  pin held. A Tclunk that writes an attribute has one try, for its fid goes
-  with it, and waits before that. Waits are for older requests only, which
+  pin held. Two requests have one try and wait before that
+  (`stm_9p_server_one_try`): a Tclunk that writes an attribute, for its fid
+  goes with it, and a Tsetattr that sets several things, for the first of
+  them stays set, and set again would undo what another client did in
+  between and was answered. Waits are for older requests only, which
   all have a worker. Requests of different connections have no order: one
   refused beside another connection's close may answer ENOSPC, and its next
   try finds the room.

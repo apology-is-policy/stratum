@@ -8228,6 +8228,55 @@ STM_TEST(p9_two_opens_of_one_fid_hold_one) {
     gap_fix_down(&gf);
 }
 
+/* What a second handling would do over: a close that writes an attribute, and
+ * a request that sets more than one thing. */
+STM_TEST(p9_what_has_one_try) {
+    gap_fix gf;
+    gap_fix_up(&gf, "9p_one_try");
+    (void)mk_file(gf.fs, 1, "f");
+    walk_to(gf.s1, 100, 103, "f");
+    walk_to(gf.s1, 100, 104, "f");
+    uint8_t req[256], *resp = malloc(RBUF);
+    STM_ASSERT_EQ(oc_do(gf.s1, req, build_txattrcreate(req, 5, 104, "user.b", 4,
+                                                       0), resp),
+                  STM_9P_RXATTRCREATE);
+    uint32_t sz = build_tclunk(req, 5, 104);
+    STM_ASSERT_TRUE(stm_9p_server_one_try(gf.s1, req, sz));
+    STM_ASSERT_FALSE(stm_9p_server_one_try(gf.s1, req, sz - 1u));
+    STM_ASSERT_FALSE(stm_9p_server_one_try(NULL, req, sz));
+    sz = build_tclunk(req, 5, 103);
+    STM_ASSERT_FALSE(stm_9p_server_one_try(gf.s1, req, sz));
+    sz = build_twrite(req, 5, 104, 0, "here", 4);
+    STM_ASSERT_FALSE(stm_9p_server_one_try(gf.s1, req, sz));
+
+    /* Each set by one fs call. */
+    static const uint32_t one[] = {
+        STM_9P_SETATTR_SIZE, STM_9P_SETATTR_MODE,
+        STM_9P_SETATTR_UID | STM_9P_SETATTR_GID,
+        STM_9P_SETATTR_ATIME | STM_9P_SETATTR_ATIME_SET |
+        STM_9P_SETATTR_MTIME | STM_9P_SETATTR_MTIME_SET,
+    };
+    enum { N = sizeof one / sizeof one[0] };
+    for (unsigned a = 0; a < N; a++)
+        for (uint32_t bit = 1u; bit <= STM_9P_SETATTR_MTIME_SET; bit <<= 1)
+            for (unsigned b = 0; b < N; b++) {
+                const uint32_t v = (one[a] & bit) ? bit : one[a];
+                /* A _SET bit alone sets nothing. */
+                const bool sets = (v & ~(uint32_t)(STM_9P_SETATTR_ATIME_SET |
+                                                   STM_9P_SETATTR_MTIME_SET)) != 0u;
+                sz = build_tsetattr(req, 5, 103, v | (a == b ? 0u : one[b]),
+                                    0600u, 0, 0, 0, 0, 0, 0, 0);
+                STM_ASSERT_EQ(stm_9p_server_one_try(gf.s1, req, sz),
+                              sets && a != b);
+            }
+    sz = build_tsetattr(req, 5, 103, STM_9P_SETATTR_SIZE | STM_9P_SETATTR_MODE,
+                        0600u, 0, 0, 0, 0, 0, 0, 0);
+    STM_ASSERT_TRUE(stm_9p_server_one_try(gf.s1, req, 7u + 8u));
+    STM_ASSERT_FALSE(stm_9p_server_one_try(gf.s1, req, 7u + 7u));
+    free(resp);
+    gap_fix_down(&gf);
+}
+
 /* An op the pool has no room for frees orphans first, which can take long: a
  * session goes on with other fids beside a reflink, a fallocate, and the clunk
  * that writes an attribute. */

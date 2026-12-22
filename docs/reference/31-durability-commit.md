@@ -160,9 +160,10 @@ commit (which rides a commit that was happening anyway) or **on demand** via a
 reserve-path backstop. `fs_reclaim_on_enospc_locked`: when a data reserve
 returns `STM_ENOSPC` and `stm_sync_pending_free_blocks(fs->sync) > 0`, it fires
 the double-commit (sweeping the deferred PENDING) and the caller retries the
-reserve once. With nothing pending it retries only if a commit ran since the
-refused try: of two writers refused together, one's reclaim makes the room of
-both. Retried at most once ⇒ loop-free (a still-ENOSPC retry is a
+reserve once (`fs_try_reclaiming`). With nothing pending it retries only if
+another op committed since the try began (`fs_since`): of two writers refused
+together, one's reclaim makes the room of both. A commit of the op's own does
+not count, for it came before the op's last asking. Retried at most once ⇒ loop-free (a still-ENOSPC retry is a
 genuinely-full pool). Wired at every data-reserve
 choke: `fs_flush_ino_locked` / `fs_flush_all_locked` (the buffer drain — covers
 buffered writes + the pre-flush of reflink/cfr/migrate/promote/truncate + the
@@ -276,7 +277,9 @@ the lock go, and keeps the lock as its span: every op that may be admitted
 beside another asks inside a span, so none can take the room first. Refused
 again, the op answers `STM_ENOSPC` before it mutates, and that is true of
 the pool: the claim does not fit an epoch that holds nothing else
-(`admit_room.tla`). Until 2026-12-22 the op let the lock go between the
+(`admit_room.tla`). It is not known to be true when the drain fails: then no
+commit runs, the bytes stay buffered for a later one, and the op answers
+`STM_ENOSPC` all the same. Until 2026-12-22 the op let the lock go between the
 commit and the second asking, and one kept off its CPU there answered
 `STM_ENOSPC` on a nearly empty pool, another writer having filled the new
 epoch. Of several ops refused in one epoch the first commits; the others

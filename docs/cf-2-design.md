@@ -557,7 +557,8 @@ and its scrub caller holds no fs->global; see 29-concurrency.)
   does wait for, freed the file. A request popped while an older Tclunk
   runs and refused for room waits for those Tclunks, holding no lock and
   no fid pin, and is handled once more. A Tclunk that writes an attribute
-  gives its fid up whatever comes of that, so it has one try and waits
+  gives its fid up whatever comes of that, and a Tsetattr of several
+  things may have set the first of them: each has one try and waits
   before it. A worker waits only for requests older than its own, and
   each of those has a worker already, so no wait goes round in a circle
   or uses the pool up. Every other request runs beside the closes as
@@ -592,7 +593,7 @@ multi-threaded-writer-process reality).
   STM_9P_POOL_TEST guard) so "flush an EXECUTING op" is deterministic,
   not timing-dependent. Compiled out of production.
 - CF2-I9: `p9_pool_a_write_with_no_room_waits_for_older_closes` and its
-  seven neighbours, parked by tag at pre_handle; the last of them on a pool
+  nine neighbours, parked by tag at pre_handle; the last of them on a pool
   that is full.
 - `tests/test_9p_socket.c` gains a pool-mode E2E variant (the existing
   socket harness with fs_workers=4).

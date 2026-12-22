@@ -4889,12 +4889,23 @@ uint32_t stm_9p_server_msize(const stm_9p_server *s)
     return s ? s->msize : 0;
 }
 
-bool stm_9p_server_clunk_writes(stm_9p_server *s,
-                                const uint8_t *req, uint32_t req_len)
+/* How many fs calls h_setattr makes for `valid`. */
+static unsigned setattr_calls(uint32_t valid)
 {
-    if (!s || !req || req_len < STM_9P_HDR_SIZE + 4u ||
-        req[4] != STM_9P_TCLUNK)
-        return false;
+    return ((valid & STM_9P_SETATTR_SIZE) != 0u) +
+           ((valid & STM_9P_SETATTR_MODE) != 0u) +
+           ((valid & (STM_9P_SETATTR_UID | STM_9P_SETATTR_GID)) != 0u) +
+           ((valid & (STM_9P_SETATTR_ATIME | STM_9P_SETATTR_MTIME)) != 0u);
+}
+
+bool stm_9p_server_one_try(stm_9p_server *s,
+                           const uint8_t *req, uint32_t req_len)
+{
+    if (!s || !req || req_len < STM_9P_HDR_SIZE + 4u) return false;
+    if (req[4] == STM_9P_TSETATTR)
+        return req_len >= STM_9P_HDR_SIZE + 8u &&
+               setattr_calls(p9l_g32(req + STM_9P_HDR_SIZE + 4u)) > 1u;
+    if (req[4] != STM_9P_TCLUNK) return false;
     must_lock(&s->lock);
     const p9_fid *f = fid_get(s, p9l_g32(req + STM_9P_HDR_SIZE));
     const bool writes = f && f->kind == P9_FID_AUX_XATTR && f->is_xattr_create;

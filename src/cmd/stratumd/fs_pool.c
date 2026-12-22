@@ -196,20 +196,19 @@ static bool pool_refused_for_room(const uint8_t *resp, uint32_t len)
  * the program sends next is not to be told that there is none. So one refused
  * for room that came up while an older Tclunk ran (`behind`, looked at before
  * its try: one that ends between the try and a later look would be missed) is
- * tried again once those have ended. The refused try changed nothing its next
- * one does not find done (fs.c FS_SWEPT), and the wait is here because the
- * handler has let its fid pins go, which such a Tclunk may wait for. A Tclunk
- * that writes an attribute has one try, so it waits first. */
+ * tried again once those have ended. One fs call that was refused changed
+ * nothing its next try does not find done (fs.c FS_SWEPT), and the wait is
+ * here because the handler has let its fid pins go, which such a Tclunk may
+ * wait for. What can be handled only once waits before that. */
 static stm_status pool_handle(fs_pool *p, const pool_slot *sl, bool behind,
                               uint8_t *resp, uint32_t resp_cap, uint32_t *rlen)
 {
-    const bool clunk = sl->type == STM_9P_TCLUNK;
-    if (behind && clunk &&
-        stm_9p_server_clunk_writes(p->srv, sl->req, sl->req_len))
-        (void)pool_await_older_clunks(p, sl);
+    const bool once = behind &&
+                      stm_9p_server_one_try(p->srv, sl->req, sl->req_len);
+    if (once) (void)pool_await_older_clunks(p, sl);
     stm_status rc = stm_9p_server_handle(p->srv, sl->req, sl->req_len,
                                          resp, resp_cap, rlen);
-    if (behind && !clunk && rc == STM_OK &&
+    if (behind && !once && sl->type != STM_9P_TCLUNK && rc == STM_OK &&
         pool_refused_for_room(resp, *rlen) && pool_await_older_clunks(p, sl))
         rc = stm_9p_server_handle(p->srv, sl->req, sl->req_len,
                                   resp, resp_cap, rlen);

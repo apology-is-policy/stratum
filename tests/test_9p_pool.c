@@ -1873,6 +1873,87 @@ STM_TEST(p9_pool_an_attributes_close_with_no_room_says_so) {
     ord_down(&fx, &c);
 }
 
+static uint32_t build_tsetattr(uint8_t *buf, uint16_t tag, uint32_t fid,
+                               uint32_t valid, uint32_t mode, uint64_t size)
+{
+    uint8_t *p = buf + 7;
+    pack_u32(p, fid);   p += 4;
+    pack_u32(p, valid); p += 4;
+    pack_u32(p, mode);  p += 4;
+    memset(p, 0, 8);    p += 8;                     /* uid, gid */
+    pack_u64(p, size);  p += 8;
+    memset(p, 0, 32);   p += 32;                    /* the times */
+    const uint32_t sz = (uint32_t)(p - buf);
+    pack_u32(buf, sz);
+    buf[4] = STM_9P_TSETATTR;
+    pack_u16(buf + 5, tag);
+    return sz;
+}
+
+/* A request that sets a size and a mode has one try, after the closes sent
+ * before it: another client that finds the file cut, writes and is answered
+ * does not have its bytes cut away by a second one. */
+STM_TEST(p9_pool_a_setattr_of_several_has_one_try) {
+    for (uint32_t refuse = 0; refuse < 2u; refuse++) {
+        pool_fix fx;
+        order_ctl c;
+        uint8_t buf[512];
+        uint64_t ino = 0;
+        struct stm_inode_value v;
+        ord_up(&fx, "pool_ord_setattr");
+        STM_ASSERT_OK(stm_fs_lookup(fx.fs, 1u, 1u, (const uint8_t *)"c", 1,
+                                    &ino));
+        ord_install(&c, 1u);
+        ord_send(&fx, buf, build_tclunk(buf, ORD_TAG, 1));
+        ord_await(&c, &c.in, 1u);
+        ord_send(&fx, buf, build_tsetattr(buf, ORD_TAG + 1u, 2,
+                                          STM_9P_SETATTR_SIZE |
+                                          STM_9P_SETATTR_MODE, 0600u, 0));
+        ord_await(&c, &c.waits, 2u);
+        STM_ASSERT_OK(stm_fs_stat(fx.fs, 1u, ino, &v));
+        STM_ASSERT_EQ(stm_load_le64(v.si_size), (uint64_t)1);
+        stm_fs_refuse_ops_for_test(fx.fs, refuse);
+        ord_let_go(&c, 1u);
+        (void)ord_expect(&fx, 0, STM_9P_RCLUNK);
+        if (refuse == 0u) {
+            (void)ord_expect(&fx, 1, STM_9P_RSETATTR);
+            STM_ASSERT_OK(stm_fs_stat(fx.fs, 1u, ino, &v));
+            STM_ASSERT_EQ(stm_load_le64(v.si_size), (uint64_t)0);
+            STM_ASSERT_EQ(stm_load_le32(v.si_mode) & 07777u, 0600u);
+        } else {
+            STM_ASSERT_EQ(ord_expect(&fx, 1, STM_9P_RLERROR),
+                          STM_9P_ECODE_ENOSPC);
+        }
+        STM_ASSERT_EQ(ord_waits(&c), 1u);
+        ord_down(&fx, &c);
+    }
+}
+
+/* One that sets one thing runs beside the closes, and is tried again if it
+ * found no room. */
+STM_TEST(p9_pool_a_setattr_of_one_thing_is_tried_again) {
+    pool_fix fx;
+    order_ctl c;
+    uint8_t buf[512];
+    ord_up(&fx, "pool_ord_setattr1");
+    ord_install(&c, 1u);
+    ord_send(&fx, buf, build_tclunk(buf, ORD_TAG, 1));
+    ord_await(&c, &c.in, 1u);
+    ord_send(&fx, buf, build_tsetattr(buf, ORD_TAG + 1u, 2,
+                                      STM_9P_SETATTR_MODE, 0600u, 0));
+    (void)ord_expect(&fx, 1, STM_9P_RSETATTR);
+    STM_ASSERT_EQ(ord_waits(&c), 0u);
+    stm_fs_refuse_ops_for_test(fx.fs, 1u);
+    ord_send(&fx, buf, build_tsetattr(buf, ORD_TAG + 2u, 2,
+                                      STM_9P_SETATTR_MODE, 0640u, 0));
+    ord_await(&c, &c.waits, 4u);
+    ord_let_go(&c, 1u);
+    (void)ord_expect(&fx, 0, STM_9P_RCLUNK);
+    (void)ord_expect(&fx, 2, STM_9P_RSETATTR);
+    STM_ASSERT_EQ(ord_waits(&c), 1u);
+    ord_down(&fx, &c);
+}
+
 /* What waits as the connection dies is not tried again. */
 STM_TEST(p9_pool_a_dead_connection_ends_the_wait) {
     pool_fix fx;
