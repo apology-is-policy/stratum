@@ -68,7 +68,7 @@ chapter as specs get wider cross-reference tables).
 
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
 (2026-12-22: 403 cfgs over 54 modules, 162 clean and 241 mutants and
-witnesses; 41 HEAVY, 4 of them RELEASE). Each push runs every cfg but
+witnesses; 49 HEAVY, 6 of them RELEASE). Each push runs every cfg but
 the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
 names and `TypeOK` alone, so the workers' order picks no other; a "fires X
 only" or "Y holds" in the table was measured by hand), a clean cfg must end
@@ -583,22 +583,22 @@ device at each open.
 | Cfg | What | Verdict |
 |---|---|---|
 | `ubcopies.cfg` | three devices, a commit, three opens | holds, 7,952 states |
-| `ubcopies_two.cfg` | two devices | holds, 3,273 states |
+| `ubcopies_two.cfg` | two devices | holds, 3,461 states |
 | `ubcopies_five.cfg` | five | holds, 60,709 states |
 | `ubcopies_cuts.cfg` | each copy cut on its own | holds, 120,336 states |
 | `ubcopies_fault.cfg` | one write or flush fails | holds, 294,438 states |
 | `ubcopies_absent.cfg` | one device out of a session | holds, 108,333 states |
-| `ubcopies_lap.cfg` | one device's slots torn a lap ago | holds, 19,311 states |
-| `ubcopies_lap_fault.cfg` | the same device fails a write or a flush too | holds, 168,315 states |
-| `ubcopies_lap_absent.cfg` | or is out of a session | holds, 75,776 states |
+| `ubcopies_lap.cfg` | one device's slots torn a lap ago | holds, 19,592 states |
+| `ubcopies_lap_fault.cfg` | the same device fails a write or a flush too | holds, 187,302 states |
+| `ubcopies_lap_absent.cfg` | or is out of a session | holds, 79,009 states |
 | `ubcopies_one_bad.cfg` | or both | holds, 736,762 states |
 | `ubcopies_retry.cfg` | a write or a flush fails, and the commit is tried again | holds, 2,982,818 states |
 | `ubcopies_lap_retry.cfg` | and a device's slots torn a lap ago | holds, 1,715,230 states |
 | `ubcopies_fails_twice.cfg` | one device fails two writes or flushes | holds, 2,253,489 states |
-| `ubcopies_order_back.cfg` | a lap and a fault, the last class of devices backwards | holds, 177,187 states |
-| `ubcopies_two_lap_retry.cfg` | two devices, a lap, a fault and a retry | holds, 135,159 states |
-| `ubcopies_two_retry.cfg` | the same without the lap: one failed final fails the commit | holds, 209,042 states |
-| `ubcopies_two_rewrite.cfg` | and a write of the same bytes can tear | holds, 376,494 states |
+| `ubcopies_order_back.cfg` | a lap and a fault, the last class of devices backwards | holds, 193,433 states |
+| `ubcopies_two_lap_retry.cfg` | two devices, a lap, a fault and a retry | holds, 169,185 states |
+| `ubcopies_two_retry.cfg` | the same without the lap: one failed final fails the commit | holds, 224,608 states |
+| `ubcopies_two_rewrite.cfg` | and a write of the same bytes can tear | holds, 396,071 states |
 | `ubcopies_two_whole_buggy.cfg` | two devices, one with slots torn a lap ago: a final's four copies under one flush | `NeverStuck` fails |
 | `ubcopies_final_whole_buggy.cfg` | a final's four copies under one flush, on three devices | `OneGone` fails |
 | `ubcopies_claim_whole_buggy.cfg` | a claim's | `OneGone` fails |
