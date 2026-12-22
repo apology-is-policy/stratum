@@ -552,7 +552,7 @@ AnswerOf(SH, T) ==
                          ELSE IF poss = {} THEN top
                          ELSE IF Cardinality({ t[3] : t \in poss }) = 1
                               THEN poss ELSE {}
-                 more == UNION { Tries(SH, amax, t[3]) : t \in pick } \ T
+                 more == (UNION { Tries(SH, amax, t[3]) : t \in pick }) \ T
              IN  IF \E d \in SH : DevGen(d) > amax + 1 THEN {}
                  ELSE IF more # {}
                  THEN AnswerOf(SH, Close(SH, T \cup more, more, 4))
