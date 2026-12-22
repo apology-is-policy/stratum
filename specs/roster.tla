@@ -413,6 +413,11 @@ UnseenChange(X, H, g) ==
 \* roster_far_rest_buggy, roster_less_rest_buggy).
 UnseenTop(X, H, g) == UnseenChange(X, H, g)
 UnseenRest(X, H, g) == UnseenChange(X, H, g)
+\* A gen taken for that reason is no answer, whatever shows there: a claim of X's own,
+\* cut at the gen of the other's final, is of the tree that other's claim freed
+\* (UnseenRefuses <- UnseenTaken: roster_far_claim_buggy).
+UnseenRefuses(X, H, a) == a > VQG(X, H) /\ UnseenTop(X, H, a)
+UnseenTaken(X, H, a) == FALSE
 \* OPEN-BUGS (fa), quorum.tla RestsAtFinal: a quorum of X holds, as read, a final of n,
 \* whichever roster it carries; what the devices handed in show at n + 1 is no final and
 \* names its tree, and as many slots there do not read as could have acknowledged one
@@ -476,6 +481,7 @@ Pick(X, H) ==
         okq == /\ Cardinality(Rd(X, H)) >= Q(X)
                /\ (NewestPossible \/ a = High(X, H))
                /\ tg > 0 /\ ~Unseen(X, H, tg) /\ ~Unsure(X, H, tg)
+               /\ ~UnseenRefuses(X, H, a)
                /\ StepDown => PossAt(X, H, tg) # {}
                /\ \A d \in Rd(X, H) : DevGen(d) <= a + 1
     IN

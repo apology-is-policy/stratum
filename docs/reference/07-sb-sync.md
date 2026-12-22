@@ -1023,13 +1023,18 @@ first record went answers `STM_EWEDGED` and the sync wedges.
    of them unread at a gen and at the next refuse, here and two gens above a final at
    rest, where a quorum was asked before and the pick mounted the freed tree
    (roster_less_top_buggy.cfg, roster_less_rest_buggy.cfg; test
-   a_cut_removes_damaged_slots_count). Half is more than an even number tolerates. Of a
+   a_cut_removes_damaged_slots_count). Half is more than an even number tolerates. A gen
+   taken for that reason is refused whatever shows there: a claim of this roster's own, cut
+   at the gen of the other's final, is of the freed tree (roster_far_claim_buggy.cfg; test
+   a_claim_beside_an_unseen_change_is_refused). Of a
    pair, whose one torn slot would refuse every open, only where a device is handed in that
-   the roster does not name and that does not read there or does not scan
-   (roster_far_top_buggy.cfg, roster_far_rest_buggy.cfg; test
-   an_added_devices_damaged_slot_counts). That device not handed in, or a remove from two
-   to one, the disks read as a pair with old damage, and open: hand in every device of the
-   pool.
+   the roster does not name and that does not read there or does not scan, or one whose
+   identity does not read, which may be any (roster_far_top_buggy.cfg,
+   roster_far_rest_buggy.cfg; test an_added_devices_damaged_slot_counts). Two histories
+   are left that read as a pair with old damage, and open on the older tree: an add whose
+   device is not handed in, so hand in every device of the pool; and a remove from two to
+   one that was cut, whether or not a device was added since, with the slots of the one
+   left damaged at every gen since: past what a pool of two, or of one, tolerates.
    A roster of one live device is asked above its newest only where a device
    beside it shows a newer gen (`sync_far`). With no other to ask, a power loss in
    its own final would leave a pool that never opens. A newer gen beside it is an

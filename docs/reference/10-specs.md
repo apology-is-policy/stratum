@@ -67,7 +67,7 @@ chapter as specs get wider cross-reference tables).
 | `slate.tla` | 9 | The slate daemon's synthetic files (`docs/SLATE-DESIGN.md`): `/version` only grows, events are dispatched in the order written (`EventFIFO`), and `connected`, the socket and each panel's path change together (`ConnectionAtomic`, `PanelPathConsistent`). | 153 distinct states | `slate_version_decrements_buggy.cfg`, `slate_event_reorder_buggy.cfg`, `slate_connection_split_buggy.cfg`, `slate_disconnect_keeps_path_buggy.cfg` |
 
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
-(2026-12-22: 423 cfgs over 59 modules, 170 clean and 253 mutants and
+(2026-12-22: 424 cfgs over 59 modules, 170 clean and 254 mutants and
 witnesses; 41 HEAVY, 4 of them RELEASE). Each push runs every cfg but
 the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
 names and `TypeOK` alone, so the workers' order picks no other; a "fires X
@@ -463,11 +463,16 @@ one claim (`roster_rest_oneclaim_buggy`) `MountIntact`. `UnseenChange` (OPEN-BUG
 half of an even roster's devices, at the gen asked and at the next. Two modules start from
 a change that was cut and that an open then went on from, any slots damaged since, and take
 no step: the scan of all the devices never answers the tree that open freed, and with one
-device damaged it answers. `roster_far.tla`: a pair adds a third (`FarKept`; 6,144 states);
+device damaged it answers. `roster_far.tla`: a pair adds a third (`FarKept`; 10,240 states);
 `roster_less.tla`: four remove one (`LessKept`; 16,384 states). Asked at the gen above a rest
 alone (`UnseenTop <- Unseen`, `roster_far_top_buggy`, `roster_less_top_buggy`) or at the gen
 taken alone (`UnseenRest <- Unseen`, `roster_far_rest_buggy`, `roster_less_rest_buggy`),
-each fails. `ubcopies_rest.tla` has the rest for the
+each fails. A gen taken for what may stand there unseen is no answer, whatever shows
+there (`UnseenRefuses`): beside it the pair's own claim, cut, names the freed tree
+(`roster_far_claim_buggy`). In both modules every ring scans (`MaxHid = 0`), so the rule for
+one that does not, and for a device with no identity, has its tests alone; and `Before`
+sets a device aside that an add which was cut had brought, where the code, which asks for
+one the roster names as removed, counts it. `ubcopies_rest.tla` has the rest for the
 copies of a slot (below).
 `SettleTies` (OPEN-BUGS (ex)): a claim, a level and a reservation of one gen count as
 one content where they name one tree (`Alike`), and of contents that could each have

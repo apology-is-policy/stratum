@@ -2921,7 +2921,8 @@ typedef struct { size_t rep; size_t count; } sync_group;
  * is an unknown vote, and read here it put a final on its quorum for one
  * roster's pick and not for the other's, so none answered (review ex r3 P2-1;
  * roster.tla Rd). It is in lost[], by its identity alone: what an add may have
- * put on it is unseen (sync_unseen_by_change). An open's own pick has those
+ * put on it is unseen (sync_unseen_by_change). `unplaced`: one that is no blank
+ * device has no identity that reads, so it may be any. An open's own pick has those
  * its pool was opened beside (stm_pool_open_opts), none where the caller named the
  * roster. */
 typedef struct {
@@ -2931,6 +2932,7 @@ typedef struct {
     uint64_t  uuid[STM_POOL_DEVICES_MAX][2];
     size_t    nlost;
     uint64_t  lost[STM_POOL_DEVICES_MAX][2];
+    bool      unplaced;
 } sync_far;
 
 static void sync_far_add(sync_far *far, stm_bdev *d, const uint64_t uuid[2],
@@ -2988,6 +2990,7 @@ static void sync_far_unnamed(sync_gen_view *v)
     v->far_new  = 0;
     v->lost_new = false;
     if (!v->far) return;
+    v->lost_new = v->far->unplaced;
     for (size_t f = 0; f < v->far->n; f++)
         if (!sync_view_names(v, v->far->uuid[f])) v->far_new |= UINT64_C(1) << f;
     for (size_t f = 0; f < v->far->nlost; f++)
@@ -3173,9 +3176,10 @@ static bool sync_unseen_may_ack(uint64_t hidden, uint64_t unk, size_t quorum)
  *
  * Of two devices, only where one is handed in that may be the one added: that the roster
  * does not name (one it names as removed holds nothing later) and that does not read
- * there. One slot torn of a pair would refuse every open otherwise (vote 213), and it
- * cannot be told from a remove to the other device alone, or from an add whose device
- * was not handed in. */
+ * there, or whose identity does not read. One slot torn of a pair would refuse every open
+ * otherwise (vote 213). So the pair answers over what it cannot tell from that: a remove
+ * to the other device alone, whether or not a device was added since, whose slots of the
+ * gens asked here were never written; and an add whose device was not handed in. */
 static bool sync_unseen_by_change(const sync_gen_view *v, size_t live)
 {
     size_t c = 0;
@@ -3538,6 +3542,7 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
     size_t read = live - unknown;
     uint64_t vqg = compute_auth_gen(scans, n, quorum);
     uint64_t auth_gen = vqg;
+    bool change = false;        /* auth_gen is taken for what no device read shows */
     stm_uberblock *held = NULL;
     sync_gen_view v = { .n = n, .own = own, .own_dev = own_dev,
                         .state = state, .unk = unk, .far = far };
@@ -3576,6 +3581,7 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
             }
             if (poss) {
                 auth_gen = g;
+                change   = unseen;
                 break;
             }
         }
@@ -3740,8 +3746,14 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
         /* Phase 2 took a gen above vqg only where a content could have
          * been acknowledged; none here, it was another roster's
          * (sync_unseen_at), or the reads changed between (a
-         * transient read error): refuse rather than step down from it. */
-        if (possible > 1 || sync_unseen_may_ack(v.hidden, unk, quorum) ||
+         * transient read error): refuse rather than step down from it.
+         * One that shows here beside what may stand unseen is no answer
+         * either (`change`): a claim of the roster picked, cut at the gen
+         * of the other's final, is of the tree that other's claim freed
+         * (roster_far_claim_buggy.cfg; test
+         * sync_multi_a_claim_beside_an_unseen_change_is_refused). */
+        if (possible > 1 || change ||
+            sync_unseen_may_ack(v.hidden, unk, quorum) ||
             sync_unsure(&v, live, quorum) ||
             (possible == 0 && (tree_gen <= lowest || tree_gen > vqg))) {
             free(held);
@@ -3846,7 +3858,10 @@ static size_t sync_beside_of_pool(const stm_pool *p,
         }
         if (gone) continue;
         out[nout++] = d;
-        if (!ok) continue;
+        if (!ok) {
+            far->unplaced = true;
+            continue;
+        }
         stm_uberblock ub;
         uint32_t lbl = 0, slot = 0;
         const stm_status st = stm_sb_mount_scan_ex(d, false, &ub, &lbl, &slot, NULL);
@@ -4205,6 +4220,7 @@ static stm_status sync_try_rosters(sync_scan_work *w, size_t from,
             bool slot = false;
             for (size_t i = 0; i < t->r.device_count && !slot; i++)
                 slot = map[i] == w->devs[k];
+            if (!w->ids[k].ok) far.unplaced |= w->bst[k] != STM_ENOENT;
             if (slot || !w->ids[k].ok ||
                 w->ids[k].pool_uuid[0] != t->r.pool_uuid[0] ||
                 w->ids[k].pool_uuid[1] != t->r.pool_uuid[1])
