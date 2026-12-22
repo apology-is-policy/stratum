@@ -3138,7 +3138,9 @@ static bool sync_unseen_may_ack(uint64_t hidden, uint64_t unk, size_t quorum)
  * that final's own tree: a final there follows a reservation a quorum confirmed at
  * `newest`, where this quorum holds the final. A content of another tree is a final
  * two above or more, on a quorum that shows it or does not read there: not when
- * fewer than a quorum do not.
+ * fewer than a quorum do not. It holds whichever roster the final carries: a pool at
+ * rest after a remove, the device removed handed in without the final, has the roster
+ * before picked too, and that pick's refusal refused the scan.
  *
  * Refused all the same, a pool of three with a disk gone and one slot torn a lap of
  * the ring ago opened not even read-only, and one of two with such a slot on each
@@ -3157,9 +3159,7 @@ static stm_status sync_rests(sync_gen_view *v, stm_bdev *const bdev[],
     st = sync_groups_at(v, bdev, scans, newest, why);
     for (size_t k = 0; st == STM_OK && k < v->ngroups; k++) {
         const stm_uberblock *u = &v->held[v->groups[k].rep];
-        if (v->groups[k].count >= quorum && sync_ub_is_final(u) &&
-            sync_ub_picks_as(u, v->own, v->own_dev))
-            *out = true;
+        if (v->groups[k].count >= quorum && sync_ub_is_final(u)) *out = true;
     }
     return st;
 }

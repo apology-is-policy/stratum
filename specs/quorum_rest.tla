@@ -20,11 +20,17 @@ CONSTANT MaxDeep
 
 RestMaxGen == 7
 
+\* Which of the starts below a cfg takes: all. StartsOrphan: a commit after the one at
+\* 3, its reservation on every device and its final on one (quorum_rest_oneclaim_buggy).
+Starts(F3, S4, S5, claimed) == TRUE
+StartsOrphan(F3, S4, S5, claimed) ==
+    /\ ~claimed /\ F3 = Devices /\ S4 = Devices /\ Cardinality(S5) = 1
+
 RestInit ==
     /\ \E F3, S4, S5, S6 \in SUBSET Devices, claimed \in BOOLEAN :
           LET acked(S) == Cardinality(S) >= QuorumN
               tree3    == IF claimed THEN S6 ELSE S5
-          IN  /\ acked(F3)
+          IN  /\ acked(F3) /\ Starts(F3, S4, S5, claimed)
               /\ ~acked(S4) => S5 = {}
               /\ ~(claimed /\ acked(S5)) => S6 = {}
               /\ S4 = {} => ~claimed
