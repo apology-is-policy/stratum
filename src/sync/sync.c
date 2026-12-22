@@ -3763,7 +3763,7 @@ typedef struct {
     uint64_t             amax;
     bool                 by_slots;  /* sync_name_by_slots: any slot from gen
                                      * amax - 1 up names the roster it carries */
-    bool                 below;     /* and a handle shows one of gen amax - 1 */
+    bool                 unsaid;    /* and no handle shows one of gen amax - 1 */
 } sync_scan_work;
 
 static void sync_scan_work_free(sync_scan_work *w)
@@ -3858,8 +3858,13 @@ static stm_status sync_answer_stood(const sync_scan_work *w, const stm_uberblock
  * at c's gen, the final's tree freed. What says whose the pool was is the reservation
  * under the final, on every device that took both, or what that roster wrote since. So
  * each roster a handle holds from gen amax - 1 up, in any slot, is tried as those the
- * newest carry are, and counts in sync_poisons; and where no handle shows an uberblock
- * of amax - 1, nothing says whose it was, and each roster tried counts.
+ * newest carry are, and counts in sync_poisons. Where no handle shows an uberblock of
+ * amax - 1, nothing says whose it was, and the scan refuses (unsaid; not at the pool's
+ * first gen, which no change made). The pool's roster need be none of those tried: of
+ * a pool of one whose add was cut, its own ring damaged, the pair alone was tried and
+ * mounted the add's freed tree (roster_one_below_buggy.cfg). Within what the rosters
+ * tolerate a handle shows one: a quorum of the roster before holds the reservation,
+ * more devices than a roster one device from it can spare.
  *
  * By the newest a handle shows alone, a remove from three to two cut, the three's
  * claim acknowledged on the other two, one of them gone and the other's last slots
@@ -3875,12 +3880,13 @@ static stm_status sync_answer_stood(const sync_scan_work *w, const stm_uberblock
 static stm_status sync_name_by_slots(sync_scan_work *w, const stm_uberblock *c)
 {
     w->by_slots = false;
-    w->below = w->amax <= 1u;
+    w->unsaid = false;
     if (!sync_ub_is_final(c)) return STM_OK;
     bool stood = false;
     const stm_status ss = sync_answer_stood(w, c, &stood);
     if (ss != STM_OK || stood) return ss;
     w->by_slots = true;
+    w->unsaid = w->amax > 1u;
     for (size_t k = 0; k < w->ndevs; k++) {
         if (!w->best[k].valid) continue;
         for (uint64_t g = w->amax > 1u ? w->amax - 1u : w->amax; g <= w->amax + 1u; g++) {
@@ -3888,7 +3894,7 @@ static stm_status sync_name_by_slots(sync_scan_work *w, const stm_uberblock *c)
             const stm_status st = stm_sb_gen_read(w->devs[k], g, &u, NULL);
             if (st == STM_EBADVERSION) return st;
             if (st != STM_OK) continue;
-            w->below = w->below || g < w->amax;
+            if (g < w->amax) w->unsaid = false;
             sync_roster r;
             sync_roster_of(&u, &r);
             bool seen = false;
@@ -3945,7 +3951,7 @@ static stm_status sync_poisons(const sync_scan_work *w, size_t y,
         if (!map[i]) unread++;
     }
     const uint64_t last = amax + 1u + (live > 1);
-    bool named = w->by_slots && !w->below;
+    bool named = false;
     for (size_t k = 0; k < w->ndevs && !named; k++) {
         if (!w->best[k].valid) continue;
         named = stm_load_le64(w->best[k].ub.ub_gen) + 1u >= amax &&
@@ -4080,7 +4086,7 @@ static stm_status sync_try_rosters(sync_scan_work *w, size_t from,
 /* OPEN-BUGS (s), (aq), (as), vote 164 (specs/roster.tla Answer). Each
  * roster tried is a pool the open could be handed: those the handles'
  * newest uberblocks carry, newest first, then each one a pick takes
- * carries. One is accepted when the uberblock its pick takes carries it,
+ * carries, then those slots name (sync_name_by_slots). One is accepted when the uberblock its pick takes carries it,
  * or a roster it picks as (sync_ub_picks_as: those give one pick, so one
  * of them is tried for all). The answer is the newest accepted: a write of
  * gen g comes from a session whose authoritative gen was g - 1 (a claim, a
@@ -4299,6 +4305,7 @@ again:
         st = sync_try_rosters(w, was, why);
         if (st == STM_OK) goto again;
     }
+    if (st == STM_OK && w->unsaid) st = STM_EIO;
     if (st != STM_OK) goto fail;
     for (size_t y = 0; y < w->ntried; y++) {
         if (w->tried[y].st == STM_OK) continue;

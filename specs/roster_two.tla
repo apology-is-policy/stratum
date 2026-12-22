@@ -18,8 +18,9 @@
 (* could not read may be a commit of theirs (Poison). Device 2's slot of 2 *)
 (* hidden too it shows gen 1, two below the final: what says that the pool *)
 (* was the three's until then is their reservation at 2 under the final on *)
-(* device 1, and with that slot hidden, that nothing shows whose the gen   *)
-(* under the final was (NamedNear; review ex r4 P2-3).                     *)
+(* device 1 (NamedNear; review ex r4 P2-3). With that slot hidden too      *)
+(* nothing shows whose the gen under the final was, and the scan refuses   *)
+(* (Unsaid).                                                               *)
 (***************************************************************************)
 EXTENDS roster
 

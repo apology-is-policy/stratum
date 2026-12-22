@@ -12298,7 +12298,9 @@ static stm_status scan_says(const char *what, stm_bdev *const h[], size_t n,
  * claim's slot damaged the disks read as they would had the add been acknowledged,
  * and neither roster may answer (review ex r4 P2-2; roster_one_own_buggy.cfg).
  * The added device not handed in, nothing says that the pool of one was past the
- * gen it shows. */
+ * gen it shows. Its other slots damaged too, one by one, nothing says any more that
+ * there was a pool of one: refused all the same (review ex r6 P2-1;
+ * roster_one_below_buggy.cfg). */
 STM_TEST(sync_multi_a_pool_of_one_never_opens_a_cut_adds_freed_tree) {
     stm_bdev *b[6] = {0};
     uint64_t dp = 0, auth = 0;
@@ -12325,6 +12327,11 @@ STM_TEST(sync_multi_a_pool_of_one_never_opens_a_cut_adds_freed_tree) {
     STM_ASSERT_ERR(scan_says("its slot damaged", b, 2, &slots, &auth), STM_EIO);
     STM_ASSERT_OK(scan_says("alone", b, 1, &slots, &auth));
     STM_ASSERT(slots == 1u && auth == 2u);
+    for (uint64_t g = 2; g > 0; g--) {
+        tear_copies(b[0], g, STM_UB_COPIES);
+        STM_ASSERT_ERR(scan_says(g == 2 ? "and the one below" : "every slot", b, 2,
+                                 &slots, &auth), STM_EIO);
+    }
     v5_close(2, b);
 }
 

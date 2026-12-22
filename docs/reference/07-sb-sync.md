@@ -783,9 +783,11 @@ tolerance the open reads the commit on the others. Past it the open refuses. A
 search of roster changes on two, three and four devices, any of which may fail (two
 opens after the change, a third asked), found an acknowledged commit passed over in
 silence only past what a roster tolerates. For instance, one of the rosters is one
-device, which has no other to ask. Or an add to two was acknowledged on one of them
-and on the device it brought, which is gone since, and the slots of it on the other
-are damaged: what is left reads as the two did before the add. Or two of the three
+device, which has no other to ask. Or an add to two put its final on one of them and
+on the device it brought, not on the other, so the commit failed, and the claim of the
+next open was acknowledged on those two; the one it brought is gone since, and the slots
+of both on the one of the two are damaged: what is left reads as the two did before the
+add. Or two of the three
 devices a remove from four leaves held its final and the claim after it, one of them
 is gone since, and the slots of both on the other are damaged. A freed tree was mounted
 only where a cut change's smaller roster failed as above.
@@ -1413,8 +1415,7 @@ commit at the answer's gen or above (roster.tla Poison "acknamed",
   quorum is known to have held (`sync_answer_stood`: fewer than a quorum of its roster
   hold it as read, and no handle holds a claim or a reservation of that roster one gen
   above), and a slot names it (`sync_name_by_slots`): any slot of a handle holds an
-  uberblock of such a gen that carries it, or no handle shows one of the gen below the
-  final. Under such a final the pool may have gone on under the roster before, which
+  uberblock of such a gen that carries it. Under such a final the pool may have gone on under the roster before, which
   frees the final's tree. By the newest each handle
   shows alone, three devices whose remove of one was cut, their claim acknowledged on
   the other two, one of those gone and the other's last two slots damaged, were not
@@ -1434,10 +1435,22 @@ commit at the answer's gen or above (roster.tla Poison "acknamed",
   slot (roster_left_names_buggy.cfg, test
   a_device_out_over_two_changes_holds_nothing_against_the_pool). A device that kept its
   identity and whose every slot is damaged names nothing. With it and one of the other
-  two gone, the reservation under the final still refuses; that slot damaged too, the
-  final's tree is mounted there still. A pair just out of its remove from three, one
-  ring lost whole, reads as the first of these does and refuses as well: past what two
-  devices tolerate, and only until the claim of its next open.
+  two gone, the reservation under the final still refuses. A pair just out of its remove
+  from three, one ring lost whole, reads the same and refuses as well, every open: past
+  what two devices tolerate. The device removed, handed in, answers for it. Once an open
+  has claimed after a change, a ring lost refuses nothing.
+
+Under such a final, where no handle shows an uberblock of the gen below it either,
+nothing says whose the pool was, and the scan refuses (STM_EIO; roster.tla `Unsaid`).
+Within what the rosters tolerate a handle shows one: a quorum of the roster before holds
+the reservation, more devices than a roster one device from it can spare. Past it the
+pool's own roster need be none of those tried. A pool of one whose add was cut went on,
+and its ring was damaged whole: the pair alone was tried, off the device the add
+brought, and mounted the add's freed tree (roster_one_below_buggy.cfg, test
+a_pool_of_one_never_opens_a_cut_adds_freed_tree); three devices whose remove was cut
+did, that slot of the final's own device damaged as well (roster_two_below_buggy.cfg).
+A pair just out of its add, the first device's ring lost before the next open's claim,
+reads the same and refuses. A pool's first gen is no change's, and stands by itself.
 
 A final short of its quorum among the devices read does not count there where a
 handle holds a content of its gen, of another roster, that is no final

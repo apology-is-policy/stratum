@@ -67,7 +67,7 @@ chapter as specs get wider cross-reference tables).
 | `slate.tla` | 9 | The slate daemon's synthetic files (`docs/SLATE-DESIGN.md`): `/version` only grows, events are dispatched in the order written (`EventFIFO`), and `connected`, the socket and each panel's path change together (`ConnectionAtomic`, `PanelPathConsistent`). | 153 distinct states | `slate_version_decrements_buggy.cfg`, `slate_event_reorder_buggy.cfg`, `slate_connection_split_buggy.cfg`, `slate_disconnect_keeps_path_buggy.cfg` |
 
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
-(2026-12-22: 402 cfgs over 54 modules, 162 clean and 240 mutants and
+(2026-12-22: 403 cfgs over 54 modules, 162 clean and 241 mutants and
 witnesses; 41 HEAVY, 4 of them RELEASE). Each push runs every cfg but
 the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
 names and `TypeOK` alone, so the workers' order picks no other; a "fires X
@@ -815,9 +815,9 @@ leaving it out would mount a freed tree, a cut remove's final beside a claim
 the three acknowledged since, and `roster_two.cfg` holds by the scan
 (`roster_two_plain_buggy`), its poison (`roster_two_nopoison_buggy`) and what
 names a roster there, a slot under a device's newest (`roster_two_names_buggy`,
-`NamedShown`) or that nothing shows the gen under the final
-(`roster_two_below_buggy`, `NamedHeld`), each mutant failing `MountIntact` with five
-of the slots of that start readable or not (`Damaged`). `roster_two_tried.tla` has an
+`NamedShown`), and where nothing shows the gen under the final by its refusal
+(`Unsaid`; `roster_two_below_buggy`, `UnsaidNever`), each mutant failing `MountIntact`
+with five of the slots of that start readable or not (`Damaged`). `roster_two_tried.tla` has an
 earlier remove in it that one of the two devices missed, so that the three are in no
 device's newest: `roster_two_tried.cfg` holds, and with a scan that does not ask for
 the pick of a roster only a slot names (`TriesNone`, `roster_two_tried_buggy`)
@@ -829,8 +829,9 @@ second remove, its final on both of the devices it leaves: `roster_left_stood.cf
 holds, and where slots name a roster under a final its quorum holds too (`NeverStood`,
 `roster_left_stood_buggy`) the pool refuses beside the disk of the first remove,
 `LeftAnswers` again (review ex r5). `roster_one.tla` starts from a
-pool of one whose add was cut and whose claim since has freed the add's tree:
-`roster_one.cfg` holds, and `roster_one_own_buggy`, whose pick of one device never looks
+pool of one whose add was cut and whose claim since has freed the add's tree, any of
+its slots readable or not: `roster_one.cfg` holds, `roster_one_below_buggy`, answering
+with none of them read (`UnsaidNever`), mounts that tree (review ex r6), and `roster_one_own_buggy`, whose pick of one device never looks
 above its newest (`LookToOwn`), mounts that tree (review ex r4); one that always looks
 there (`LookToAlways`, `roster_one_always_buggy`) fails `OneAnswers`, the pool of one
 refused after a power loss in its own final. A slot may be hidden up
