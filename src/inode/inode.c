@@ -2217,6 +2217,19 @@ static void handle_release_locked(stm_inode_index *idx,
     free(h);
 }
 
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+size_t stm_inode_handles_for_test(stm_inode_index *idx) {
+    size_t n = 0;
+    must_lock(idx_lock(idx));
+    for (size_t b = 0; b < STM_INODE_HANDLE_BUCKETS; b++)
+        for (const struct stm_inode_handle *h = idx->handle_buckets[b]; h;
+             h = h->next)
+            n++;
+    must_unlock(idx_lock(idx));
+    return n;
+}
+#endif
+
 static bool handle_held(const struct stm_inode_handle *h) {
     return h->opens != 0u || h->anon_hold;
 }

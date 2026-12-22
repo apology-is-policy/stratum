@@ -416,6 +416,19 @@ void stm_fs_set_fresh_pin_hook_for_test(stm_fs *fs, stm_fs_fresh_pin_hook fn,
                                         void *arg);
 
 /*
+ * Call `fn` as an unlink, rmdir or rename over a name has judged whether
+ * taking the name from `ino` frees it (the last one, and nobody has it
+ * open), before it claims for that and writes the record: `fn` may open
+ * or close the inode (stm_fs_open_ref, stm_fs_open_unref), nothing else.
+ * NULL restores it.
+ */
+typedef void (*stm_fs_unlink_judged_hook)(uint64_t dataset_id, uint64_t ino,
+                                          bool frees, void *arg);
+void stm_fs_set_unlink_judged_hook_for_test(stm_fs *fs,
+                                            stm_fs_unlink_judged_hook fn,
+                                            void *arg);
+
+/*
  * Make the next inode update that completes a data op (the step-gap
  * hook's list, plus a growing fallocate) answer `fail` instead, leaving
  * the inode as it was. One-shot; STM_OK disarms.

@@ -54,6 +54,10 @@ stm_status stm_inode_set_next_ino_for_test(stm_inode_index *idx,
 
 /* How many datasets hold allocator state (a dsstate slot). */
 size_t stm_inode_dsstate_count_for_test(stm_inode_index *idx);
+
+/* How many inodes hold a lock slot: those pinned, waited for, or held
+ * (stm_inode_is_held). */
+size_t stm_inode_handles_for_test(stm_inode_index *idx);
 #endif
 
 #ifdef __cplusplus

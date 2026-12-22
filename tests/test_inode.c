@@ -30,6 +30,7 @@
 #include <stratum/bootstrap.h>
 #include <stratum/crypto.h>
 #include <stratum/dataset.h>
+#include <stratum/ebr.h>
 #include <stratum/inode.h>
 #include <stratum/inode_testing.h>
 #include <stratum/types.h>
@@ -2229,6 +2230,312 @@ STM_TEST(inode_pin_freed_try_holds_only_a_freed_record) {
     STM_ASSERT_OK(stm_inode_pin_freed_try(idx, 1, 1u, &h));
     stm_inode_unpin(idx, h);
     inode_test_idx_close(idx);
+}
+
+/* ------------------------------------------------------------------ */
+/* T0.28: open inodes. An orphan is freed only once nobody holds it     */
+/* (fid.tla's open model); one nobody frees is listed for the sweep.    */
+/* ------------------------------------------------------------------ */
+
+static uint32_t oi_flags(stm_inode_index *idx, uint64_t ino, uint32_t *nlink,
+                         uint64_t *gen)
+{
+    struct stm_inode_value v = {0};
+    STM_ASSERT_OK(stm_inode_lookup(idx, 1, ino, &v));
+    if (nlink) *nlink = stm_load_le32(v.si_nlink);
+    if (gen) *gen = stm_load_le64(v.si_gen);
+    return stm_load_le32(v.si_flags);
+}
+
+static uint64_t oi_open(stm_inode_index *idx, uint64_t ino)
+{
+    uint64_t gen = 0;
+    (void)oi_flags(idx, ino, NULL, &gen);
+    struct stm_inode_value v = {0};
+    STM_ASSERT_OK(stm_inode_open_ref(idx, stm_ebr_thread_current(), 1, ino,
+                                     gen, &v));
+    STM_ASSERT_EQ(stm_load_le64(v.si_ino), ino);
+    return gen;
+}
+
+static bool oi_close(stm_inode_index *idx, uint64_t ino)
+{
+    return stm_inode_open_unref(idx, stm_ebr_thread_current(), 1, ino);
+}
+
+static stm_inode_fate oi_unlink(stm_inode_index *idx, uint64_t ino, bool keep)
+{
+    stm_inode_fate fate = STM_INODE_FATE_LINKED;
+    STM_ASSERT_OK(stm_inode_unlink_open(idx, 1, ino, keep, &fate));
+    return fate;
+}
+
+static uint64_t oi_next(stm_inode_index *idx, bool seed)
+{
+    uint64_t ino = 0;
+    STM_ASSERT_OK(stm_inode_left_next(idx, 1, seed, &ino));
+    return ino;
+}
+
+/* Every hold was let go of, and its slot with it. */
+static void oi_down(stm_inode_index *idx)
+{
+    STM_ASSERT_EQ(stm_inode_handles_for_test(idx), (size_t)0);
+    inode_test_idx_close(idx);
+}
+
+STM_TEST(inode_unlinked_while_open_stays_until_the_last_close) {
+    stm_inode_index *idx = inode_test_idx();
+    uint64_t ino = bwi_alloc(idx);
+    uint64_t gen = oi_open(idx, ino);
+    (void)oi_open(idx, ino);
+    STM_ASSERT_TRUE(stm_inode_is_held(idx, 1, ino));
+
+    STM_ASSERT_EQ(oi_unlink(idx, ino, false), STM_INODE_FATE_ORPHANED);
+    uint32_t nlink = 9;
+    uint64_t gen2 = 9;
+    STM_ASSERT_TRUE(oi_flags(idx, ino, &nlink, &gen2) & STM_INO_FLAG_ORPHAN);
+    STM_ASSERT_EQ(nlink, 0u);
+    STM_ASSERT_EQ(gen2, gen);
+    STM_ASSERT_FALSE(stm_inode_left_any(idx));  /* its last close's to free */
+
+    (void)oi_open(idx, ino);                    /* an orphan opens again */
+    STM_ASSERT_FALSE(oi_close(idx, ino));
+    STM_ASSERT_FALSE(oi_close(idx, ino));
+    STM_ASSERT_ERR(stm_inode_free_orphan(idx, 1, ino, false), STM_EBUSY);
+    STM_ASSERT_TRUE(oi_flags(idx, ino, NULL, NULL) & STM_INO_FLAG_ORPHAN);
+    STM_ASSERT_TRUE(oi_close(idx, ino));
+    STM_ASSERT_FALSE(stm_inode_is_held(idx, 1, ino));
+    STM_ASSERT_FALSE(oi_close(idx, ino));       /* no open left to end */
+    STM_ASSERT_OK(stm_inode_free_orphan(idx, 1, ino, false));
+
+    struct stm_inode_value v = {0};
+    STM_ASSERT_ERR(stm_inode_lookup(idx, 1, ino, &v), STM_ENOENT);
+    STM_ASSERT_ERR(stm_inode_free_orphan(idx, 1, ino, false), STM_ENOENT);
+    oi_down(idx);
+}
+
+STM_TEST(inode_unlink_open_answers_each_fate) {
+    stm_inode_index *idx = inode_test_idx();
+    uint64_t a = bwi_alloc(idx), b = bwi_alloc(idx), c = bwi_alloc(idx);
+    uint32_t nlink = 0;
+
+    STM_ASSERT_OK(stm_inode_link(idx, 1, a));
+    (void)oi_open(idx, a);
+    STM_ASSERT_EQ(oi_unlink(idx, a, false), STM_INODE_FATE_LINKED);
+    STM_ASSERT_EQ(oi_flags(idx, a, &nlink, NULL) & STM_INO_FLAG_ORPHAN, 0u);
+    STM_ASSERT_EQ(nlink, 1u);
+    STM_ASSERT_EQ(oi_unlink(idx, a, true), STM_INODE_FATE_ORPHANED);
+    STM_ASSERT_FALSE(stm_inode_left_any(idx));          /* somebody holds it */
+
+    STM_ASSERT_EQ(oi_unlink(idx, b, false), STM_INODE_FATE_FREED);
+
+    /* The caller took no free's claims, and nobody holds it any more. */
+    STM_ASSERT_EQ(oi_unlink(idx, c, true), STM_INODE_FATE_ORPHANED);
+    STM_ASSERT_TRUE(stm_inode_left_any(idx));
+    STM_ASSERT_EQ(oi_next(idx, false), c);
+    STM_ASSERT_EQ(oi_next(idx, false), (uint64_t)0);
+    STM_ASSERT_FALSE(stm_inode_left_any(idx));
+
+    stm_inode_fate f = STM_INODE_FATE_FREED;
+    STM_ASSERT_ERR(stm_inode_unlink_open(idx, 1, c, false, &f), STM_EINVAL);
+    STM_ASSERT_EQ(f, STM_INODE_FATE_LINKED);
+    STM_ASSERT_ERR(stm_inode_unlink_open(idx, 1, b, false, &f), STM_ENOENT);
+    STM_ASSERT_ERR(stm_inode_unlink_open(idx, 1, a, false, NULL), STM_EINVAL);
+    STM_ASSERT_ERR(stm_inode_free_orphan(idx, 1, bwi_alloc(idx), false),
+                   STM_EINVAL);
+    STM_ASSERT_TRUE(oi_close(idx, a));
+    oi_down(idx);
+}
+
+STM_TEST(inode_open_ref_refuses_and_then_holds_nothing) {
+    stm_inode_index *idx = inode_test_idx();
+    uint64_t ino = bwi_alloc(idx);
+    stm_ebr_thread *ebr = stm_ebr_thread_current();
+    struct stm_inode_value v = {0};
+    for (int locked = 0; locked < 2; locked++) {
+#define OI_TRY(ino_, gen_) \
+    (locked ? stm_inode_open_ref_locked(idx, 1, (ino_), (gen_), &v) \
+            : stm_inode_open_ref(idx, ebr, 1, (ino_), (gen_), &v))
+        STM_ASSERT_ERR(OI_TRY(ino, 7u), STM_ESTALE);
+        STM_ASSERT_ERR(OI_TRY(777u, 0u), STM_ENOENT);
+        STM_ASSERT_ERR(OI_TRY(0u, 0u), STM_EINVAL);
+        STM_ASSERT_FALSE(stm_inode_is_held(idx, 1, ino));
+        STM_ASSERT_OK(OI_TRY(ino, 0u));
+        STM_ASSERT_TRUE(stm_inode_is_held(idx, 1, ino));
+        STM_ASSERT_FALSE(oi_close(idx, ino));   /* it still has its name */
+        STM_ASSERT_FALSE(stm_inode_is_held(idx, 1, ino));
+    }
+    STM_ASSERT_EQ(oi_unlink(idx, ino, false), STM_INODE_FATE_FREED);
+    for (int locked = 0; locked < 2; locked++) {
+        STM_ASSERT_ERR(OI_TRY(ino, 0u), STM_ENOENT);
+        STM_ASSERT_ERR(stm_inode_open_ref(NULL, ebr, 1, ino, 0u, &v),
+                       STM_EINVAL);
+    }
+#undef OI_TRY
+    oi_down(idx);
+}
+
+/* A rollback or the dataset's destruction takes the record of an open
+ * inode: the close finds its open, and nothing to free. */
+STM_TEST(inode_close_of_an_inode_that_is_gone_frees_nothing) {
+    stm_inode_index *idx = inode_test_idx();
+    uint64_t ino = bwi_alloc(idx);
+    (void)oi_open(idx, ino);
+    STM_ASSERT_OK(stm_inode_free(idx, 1, ino));
+    STM_ASSERT_TRUE(stm_inode_is_held(idx, 1, ino));
+
+    /* The ino's next inode: the stale open's end must not end this one's. */
+    STM_ASSERT_EQ(bwi_alloc(idx), ino);
+    (void)oi_open(idx, ino);
+    STM_ASSERT_FALSE(oi_close(idx, ino));
+    STM_ASSERT_TRUE(stm_inode_is_held(idx, 1, ino));
+    STM_ASSERT_EQ(oi_unlink(idx, ino, false), STM_INODE_FATE_ORPHANED);
+    STM_ASSERT_TRUE(oi_close(idx, ino));
+    STM_ASSERT_OK(stm_inode_free_orphan(idx, 1, ino, false));
+
+    ino = bwi_alloc(idx);
+    (void)oi_open(idx, ino);
+    STM_ASSERT_OK(stm_inode_free(idx, 1, ino));
+    STM_ASSERT_FALSE(oi_close(idx, ino));
+    STM_ASSERT_FALSE(stm_inode_is_held(idx, 1, ino));
+    oi_down(idx);
+}
+
+STM_TEST(inode_an_anonymous_inode_is_held_by_its_creator) {
+    stm_inode_index *idx = inode_test_idx();
+    uint64_t ino = 0;
+    STM_ASSERT_OK(stm_inode_alloc_anon(idx, 1, 0100644, 0, 0, &ino));
+    STM_ASSERT_TRUE(stm_inode_is_held(idx, 1, ino));
+    STM_ASSERT_ERR(stm_inode_free_orphan(idx, 1, ino, false), STM_EBUSY);
+
+    /* Open elsewhere: the creator ends its own hold only. */
+    (void)oi_open(idx, ino);
+    STM_ASSERT_ERR(stm_inode_free_orphan(idx, 1, ino, true), STM_EBUSY);
+    STM_ASSERT_FALSE(oi_close(idx, ino));               /* the creator's */
+    (void)oi_open(idx, ino);
+    stm_inode_anon_release(idx, 1, ino);
+    stm_inode_anon_release(idx, 1, ino);
+    STM_ASSERT_TRUE(stm_inode_is_held(idx, 1, ino));
+    STM_ASSERT_TRUE(oi_close(idx, ino));
+    STM_ASSERT_OK(stm_inode_free_orphan(idx, 1, ino, false));
+
+    /* Its own free. */
+    STM_ASSERT_OK(stm_inode_alloc_anon(idx, 1, 0100644, 0, 0, &ino));
+    STM_ASSERT_OK(stm_inode_free_orphan(idx, 1, ino, true));
+    STM_ASSERT_FALSE(stm_inode_is_held(idx, 1, ino));
+
+    /* Its first name: from then on only opens hold it. */
+    STM_ASSERT_OK(stm_inode_alloc_anon(idx, 1, 0100644, 0, 0, &ino));
+    STM_ASSERT_OK(stm_inode_materialize(idx, 1, ino));
+    STM_ASSERT_FALSE(stm_inode_is_held(idx, 1, ino));
+    STM_ASSERT_EQ(oi_unlink(idx, ino, false), STM_INODE_FATE_FREED);
+    oi_down(idx);
+}
+
+/* The number of a file a rollback took away while it was open, reused by
+ * an anonymous one: the stale open and the creator's hold are two. */
+STM_TEST(inode_an_anonymous_inode_made_on_an_ino_still_open) {
+    stm_inode_index *idx = inode_test_idx();
+    uint64_t ino = bwi_alloc(idx), anon = 0;
+    (void)oi_open(idx, ino);
+    STM_ASSERT_OK(stm_inode_free(idx, 1, ino));
+    STM_ASSERT_OK(stm_inode_alloc_anon(idx, 1, 0100644, 0, 0, &anon));
+    STM_ASSERT_EQ(anon, ino);
+    STM_ASSERT_EQ(stm_inode_handles_for_test(idx), (size_t)1);
+    STM_ASSERT_FALSE(oi_close(idx, ino));
+    STM_ASSERT_TRUE(stm_inode_is_held(idx, 1, anon));
+    STM_ASSERT_OK(stm_inode_free_orphan(idx, 1, anon, true));
+    oi_down(idx);
+}
+
+/* A new index over the same records: what a mount after a crash sees. */
+static stm_inode_index *oi_remount(stm_inode_index *idx)
+{
+    stm_inode_index_close(idx);
+    idx = stm_inode_index_create();
+    STM_ASSERT_TRUE(idx != NULL);
+    STM_ASSERT_OK(stm_inode_index_attach_dataset_index(idx, g_fx_ds_idx));
+    return idx;
+}
+
+STM_TEST(inode_the_seed_lists_what_a_crash_left) {
+    stm_inode_index *idx = inode_test_idx();
+    uint64_t a = bwi_alloc(idx), named = bwi_alloc(idx), b = 0;
+    (void)oi_open(idx, a);
+    STM_ASSERT_EQ(oi_unlink(idx, a, false), STM_INODE_FATE_ORPHANED);
+    STM_ASSERT_OK(stm_inode_alloc_anon(idx, 1, 0100644, 0, 0, &b));
+
+    idx = oi_remount(idx);
+    STM_ASSERT_FALSE(stm_inode_is_held(idx, 1, a));
+    STM_ASSERT_FALSE(stm_inode_left_any(idx));
+    STM_ASSERT_EQ(oi_next(idx, false), (uint64_t)0);    /* nothing seeded it */
+    uint64_t x = oi_next(idx, true);
+    STM_ASSERT_TRUE(stm_inode_left_any(idx));
+    uint64_t y = oi_next(idx, false);
+    STM_ASSERT_FALSE(stm_inode_left_any(idx));
+    STM_ASSERT_TRUE((x == a && y == b) || (x == b && y == a));
+    STM_ASSERT_EQ(oi_next(idx, true), (uint64_t)0);
+    STM_ASSERT_OK(stm_inode_free_orphan(idx, 1, a, false));
+
+    /* An allocation seeds too, and so does the one after a rollback; an
+     * orphan somebody holds is on that list, and stays. */
+    idx = oi_remount(idx);
+    (void)oi_open(idx, b);
+    (void)bwi_alloc(idx);
+    STM_ASSERT_TRUE(stm_inode_left_any(idx));
+    STM_ASSERT_EQ(oi_next(idx, false), b);
+    stm_inode_dsstate_invalidate(idx, 1);
+    (void)bwi_alloc(idx);
+    STM_ASSERT_EQ(oi_next(idx, false), b);
+    STM_ASSERT_ERR(stm_inode_free_orphan(idx, 1, b, false), STM_EBUSY);
+    STM_ASSERT_TRUE(oi_close(idx, b));
+
+    stm_inode_left_add(idx, 1, b);
+    STM_ASSERT_TRUE(stm_inode_left_any(idx));
+    stm_inode_dsstate_forget(idx, 1);                   /* dataset destroyed */
+    STM_ASSERT_FALSE(stm_inode_left_any(idx));
+    STM_ASSERT_EQ(oi_flags(idx, named, NULL, NULL) & STM_INO_FLAG_ORPHAN, 0u);
+    oi_down(idx);
+}
+
+/* More orphans than one list holds: each is offered, once, whether it is
+ * freed or stays; so is one whose failed free found the list full. */
+STM_TEST(inode_more_orphans_than_the_list_holds_are_all_offered) {
+    enum { N = 150 };
+    for (int freed = 0; freed < 2; freed++) {
+        stm_inode_index *idx = inode_test_idx();
+        bool seen[N + 8] = { false };
+        for (unsigned i = 0; i < N; i++) {
+            uint64_t ino = 0;
+            STM_ASSERT_OK(stm_inode_alloc_anon(idx, 1, 0100644, 0, 0, &ino));
+            STM_ASSERT_TRUE(ino < N + 8u);
+        }
+        idx = oi_remount(idx);
+        unsigned n = 0;
+        for (uint64_t ino; (ino = oi_next(idx, true)) != 0u; n++) {
+            STM_ASSERT_TRUE(ino < N + 8u);
+            STM_ASSERT_FALSE(seen[ino]);
+            seen[ino] = true;
+            if (freed) STM_ASSERT_OK(stm_inode_free_orphan(idx, 1, ino, false));
+            STM_ASSERT_TRUE(n < N);
+        }
+        STM_ASSERT_EQ(n, (unsigned)N);
+        STM_ASSERT_FALSE(stm_inode_left_any(idx));
+
+        if (!freed) {
+            stm_inode_left_add(idx, 1, 1u);
+            for (uint64_t ino = 1; ino <= N; ino++)     /* 1 is there */
+                stm_inode_left_add(idx, 1, ino);
+            unsigned found = 0;
+            for (uint64_t ino; (ino = oi_next(idx, false)) != 0u; found++) {
+                STM_ASSERT_OK(stm_inode_free_orphan(idx, 1, ino, false));
+                STM_ASSERT_TRUE(found < N);
+            }
+            STM_ASSERT_EQ(found, (unsigned)N);
+        }
+        oi_down(idx);
+    }
 }
 
 STM_TEST_MAIN("test_inode")

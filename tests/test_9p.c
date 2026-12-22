@@ -5851,11 +5851,14 @@ static uint64_t qid_ino(const uint8_t *qid)
 typedef struct {
     stm_fs        *fs;
     stm_9p_server *s1, *s2;
+    uint64_t       snap;        /* before "x", its ino free to take */
     uint64_t       ino_x;
     uint64_t       ino_tgt;     /* a leg's own target, when not "x" */
 } gap_fix;
 
-static void gap_fix_up(gap_fix *gf, const char *name)
+/* The two sessions, before "x": for a leg whose other files must outlive
+ * the rollback that takes "x" away. */
+static void gap_fix_base(gap_fix *gf, const char *name)
 {
     make_tmp(name);
     stm_fs_format_opts fopts = default_format_opts();
@@ -5869,6 +5872,20 @@ static void gap_fix_up(gap_fix *gf, const char *name)
     gf->s2 = make_server(gf->fs);
     do_version_attach(gf->s1, 100);
     do_version_attach(gf->s2, 100);
+}
+
+/* A snapshot in which the next file's ino is freed, the highest and so
+ * kept for reuse. */
+static void gap_snap(gap_fix *gf)
+{
+    (void)mk_file(gf->fs, 1, "was");
+    STM_ASSERT_OK(stm_fs_unlink(gf->fs, 1, 1, (const uint8_t *)"was", 3));
+    STM_ASSERT_OK(stm_fs_create_snapshot(gf->fs, 1, "g", 1, &gf->snap));
+}
+
+static void gap_fix_x(gap_fix *gf)
+{
+    gap_snap(gf);
     uint8_t *req = malloc(RBUF), *resp = malloc(RBUF);
     uint32_t rlen = 0, sz = 0;
     sz = build_twalk(req, 2, 100, 101, 0, NULL);
@@ -5880,24 +5897,31 @@ static void gap_fix_up(gap_fix *gf, const char *name)
     free(req); free(resp);
 }
 
+static void gap_fix_up(gap_fix *gf, const char *name)
+{
+    gap_fix_base(gf, name);
+    gap_fix_x(gf);
+}
+
 static void gap_fix_down(gap_fix *gf)
 {
     stm_9p_server_destroy(gf->s1);
     stm_9p_server_destroy(gf->s2);
+    STM_ASSERT_EQ(stm_inode_handles_for_test(
+                      stm_sync_inode_index(stm_fs_sync(gf->fs))), (size_t)0);
     STM_ASSERT_OK(stm_fs_unmount(gf->fs));
     unlink(g_tmp_path);
     unlink(g_key_path);
 }
 
-/* Session 2 unlinks "x" and creates "y" on the same ino, open RDWR as
- * its fid 202 and holding `data` (when not NULL). */
+/* "x" is open, so an unlink would leave it (T0.28): a rollback takes it
+ * away, and session 2 creates "y" on the same ino, open RDWR as its fid
+ * 202 and holding `data` (when not NULL). */
 static void gap_swap_x_for_y_holding(gap_fix *gf, const char *data)
 {
     uint8_t *req = malloc(RBUF), *resp = malloc(RBUF);
     uint32_t rlen = 0, sz = 0;
-    sz = build_tunlinkat(req, 900, 100, "x", 0);
-    STM_ASSERT_OK(stm_9p_server_handle(gf->s2, req, sz, resp, RBUF, &rlen));
-    STM_ASSERT_EQ(resp[4], STM_9P_RUNLINKAT);
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(gf->fs, 1, gf->snap, false));
     sz = build_twalk(req, 901, 100, 202, 0, NULL);
     STM_ASSERT_OK(stm_9p_server_handle(gf->s2, req, sz, resp, RBUF, &rlen));
     sz = build_tlcreate(req, 902, 202, "y", STM_9P_O_RDWR, 0644, 0);
@@ -6180,12 +6204,11 @@ static void gap_fix_dir(gap_fix *gf)
     walk_to(gf->s1, 100, 104, "d");
 }
 
-/* Session 2 removes "d" and makes "e" on the same ino, holding the file
- * "n" and the empty directory "s". */
-static void gap_swap_d_for_e(gap_fix *gf)
+/* "e" is made on the ino "d" had, holding the file "n" and the empty
+ * directory "s". */
+static void gap_make_e(gap_fix *gf)
 {
     uint64_t e = 0, n = 0, sd = 0;
-    STM_ASSERT_OK(stm_fs_rmdir(gf->fs, 1, 1, (const uint8_t *)"d", 1));
     STM_ASSERT_OK(stm_fs_mkdir(gf->fs, 1, 1, (const uint8_t *)"e", 1, 0755u,
                                0, 0, &e));
     STM_ASSERT_EQ(e, gf->ino_tgt);
@@ -6193,6 +6216,20 @@ static void gap_swap_d_for_e(gap_fix *gf)
                                      0644u, 0, 0, &n));
     STM_ASSERT_OK(stm_fs_mkdir(gf->fs, 1, e, (const uint8_t *)"s", 1, 0755u,
                                0, 0, &sd));
+}
+
+/* Session 2 removes "d", which no fid has open, for "e". */
+static void gap_swap_d_for_e(gap_fix *gf)
+{
+    STM_ASSERT_OK(stm_fs_rmdir(gf->fs, 1, 1, (const uint8_t *)"d", 1));
+    gap_make_e(gf);
+}
+
+/* The same where "d" is open: by a rollback to gap_snap's snapshot. */
+static void gap_swap_open_d_for_e(gap_fix *gf)
+{
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(gf->fs, 1, gf->snap, false));
+    gap_make_e(gf);
 }
 
 /* Tread through the freed fid must not return "y"'s bytes. */
@@ -6210,7 +6247,8 @@ STM_TEST(p9_read_through_a_fid_freed_in_the_gap_answers_estale) {
 /* Treaddir through the freed dir fid must not list "e". */
 STM_TEST(p9_readdir_through_a_dir_fid_freed_in_the_gap_answers_estale) {
     gap_fix gf;
-    gap_fix_up(&gf, "9p_gap_readdir");
+    gap_fix_base(&gf, "9p_gap_readdir");
+    gap_snap(&gf);
     gap_fix_dir(&gf);
     uint8_t *req = malloc(RBUF), *resp = malloc(RBUF);
     uint32_t rlen = 0;
@@ -6220,7 +6258,8 @@ STM_TEST(p9_readdir_through_a_dir_fid_freed_in_the_gap_answers_estale) {
     free(req); free(resp);
     gap_op *op = calloc(1, sizeof *op);
     op->sz = build_treaddir(op->req, 5, 104, 0, 4096);
-    gap_run_at(&gf, op, gf.ino_tgt, GAP_AT_FRESH, gap_swap_d_for_e, NULL);
+    gap_run_at(&gf, op, gf.ino_tgt, GAP_AT_FRESH, gap_swap_open_d_for_e,
+               NULL);
     gap_assert_estale(op);
     free(op);
     gap_fix_down(&gf);
@@ -6574,9 +6613,9 @@ static void gap_grow_y(gap_fix *gf)
 /* Treflink from the freed fid 101 must not copy "y" into "z". */
 STM_TEST(p9_reflink_from_a_fid_freed_in_the_gap_answers_estale) {
     gap_fix gf;
-    gap_fix_up(&gf, "9p_gap_reflink_from");
+    gap_fix_base(&gf, "9p_gap_reflink_from");
     uint64_t z = gap_open_new(&gf, 105, "z", -1);
-    stm_fs_set_retire_off_for_test(gf.fs, true);    /* x is below z */
+    gap_fix_x(&gf);
     gap_op *op = calloc(1, sizeof *op);
     op->sz = build_treflink(op->req, 4, 101, 105);
     gap_run(&gf, op, gap_grow_y);
@@ -6589,9 +6628,9 @@ STM_TEST(p9_reflink_from_a_fid_freed_in_the_gap_answers_estale) {
 /* Treflink into the freed fid 101 must not fill an empty "y". */
 STM_TEST(p9_reflink_into_a_fid_freed_in_the_gap_answers_estale) {
     gap_fix gf;
-    gap_fix_up(&gf, "9p_gap_reflink_into");
+    gap_fix_base(&gf, "9p_gap_reflink_into");
     (void)gap_open_new(&gf, 105, "w", 'W');
-    stm_fs_set_retire_off_for_test(gf.fs, true);    /* x is below w */
+    gap_fix_x(&gf);
     gap_op *op = calloc(1, sizeof *op);
     op->sz = build_treflink(op->req, 4, 105, 101);
     gap_run_at(&gf, op, gf.ino_x, GAP_AT_FRESH, gap_swap_x_for_empty_y,
@@ -6642,15 +6681,20 @@ static void gap_unlink_x(gap_fix *gf)
     free(req); free(resp);
 }
 
-/* "x" is freed between Tlopen's truncate and its re-read: the file the
- * fid named is gone, which is ESTALE, not ENOENT. */
+static void gap_roll_x_away(gap_fix *gf)
+{
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(gf->fs, 1, gf->snap, false));
+}
+
+/* "x" goes between Tlopen's truncate and its re-read: the file the fid
+ * named is gone, which is ESTALE, not ENOENT. */
 STM_TEST(p9_lopen_trunc_of_a_file_freed_before_its_reread_answers_estale) {
     gap_fix gf;
     gap_fix_up(&gf, "9p_restat_gone");
     walk_to(gf.s1, 100, 103, "x");
     gap_op *op = calloc(1, sizeof *op);
     op->sz = build_tlopen(op->req, 4, 103, STM_9P_O_RDWR | STM_9P_O_TRUNC);
-    gap_run_at(&gf, op, gf.ino_x, GAP_AT_RESTAT, gap_unlink_x, NULL);
+    gap_run_at(&gf, op, gf.ino_x, GAP_AT_RESTAT, gap_roll_x_away, NULL);
     gap_assert_estale(op);
     free(op);
     gap_fix_down(&gf);
@@ -6675,9 +6719,9 @@ STM_TEST(p9_setattr_size_never_adopts_the_file_that_replaced_its_own) {
 /* "x" is replaced between Treflink's share and its re-read of dst. */
 STM_TEST(p9_reflink_never_adopts_the_file_that_replaced_its_dst) {
     gap_fix gf;
-    gap_fix_up(&gf, "9p_restat_reflink");
+    gap_fix_base(&gf, "9p_restat_reflink");
     (void)gap_open_new(&gf, 105, "w", 'W');
-    stm_fs_set_retire_off_for_test(gf.fs, true);    /* x is below w */
+    gap_fix_x(&gf);
     gap_op *op = calloc(1, sizeof *op);
     op->sz = build_treflink(op->req, 4, 105, 101);
     gap_run_at(&gf, op, gf.ino_x, GAP_AT_RESTAT, gap_swap_x_for_y, NULL);
@@ -7917,4 +7961,438 @@ STM_TEST(p9_qid_attach_and_walk_race_on_the_slots) {
         STM_ASSERT_EQ(race[w].bad, 0);
     }
     qt_done(s, fs);
+}
+
+/* ── an open fid's file outlives its last name (T0.28) ──────────────── */
+
+/* Sends the request in `req` on `s`; the reply's type. */
+static uint8_t oc_do(stm_9p_server *s, uint8_t *req, uint32_t sz,
+                     uint8_t *resp)
+{
+    uint32_t rlen = 0;
+    STM_ASSERT_OK(stm_9p_server_handle(s, req, sz, resp, RBUF, &rlen));
+    return resp[4];
+}
+
+static uint32_t oc_ecode(const uint8_t *resp)
+{
+    return resp[4] == STM_9P_RLERROR ? load_u32(resp + 7) : 0u;
+}
+
+static void oc_clunk(stm_9p_server *s, uint32_t fid)
+{
+    uint8_t req[64], *resp = malloc(RBUF);
+    STM_ASSERT_EQ(oc_do(s, req, build_tclunk(req, 60, fid), resp),
+                  STM_9P_RCLUNK);
+    free(resp);
+}
+
+static uint8_t oc_lopen(stm_9p_server *s, uint32_t fid, uint32_t flags,
+                        uint32_t *ecode)
+{
+    uint8_t req[64], *resp = malloc(RBUF);
+    uint8_t t = oc_do(s, req, build_tlopen(req, 61, fid, flags), resp);
+    if (ecode) *ecode = oc_ecode(resp);
+    free(resp);
+    return t;
+}
+
+/* A clone of `fid`, as `newfid`. */
+static uint8_t oc_clone(stm_9p_server *s, uint32_t fid, uint32_t newfid)
+{
+    uint8_t req[64], *resp = malloc(RBUF);
+    uint8_t t = oc_do(s, req, build_twalk(req, 62, fid, newfid, 0, NULL), resp);
+    free(resp);
+    return t;
+}
+
+/* `fid` writes `data` at `off` and reads it back. */
+static void oc_write_read(stm_9p_server *s, uint32_t fid, uint64_t off,
+                          const char *data)
+{
+    uint8_t *req = malloc(RBUF), *resp = malloc(RBUF);
+    uint32_t n = (uint32_t)strlen(data);
+    STM_ASSERT_EQ(oc_do(s, req, build_twrite(req, 63, fid, off, data, n), resp),
+                  STM_9P_RWRITE);
+    STM_ASSERT_EQ(oc_do(s, req, build_tread(req, 64, fid, off, n), resp),
+                  STM_9P_RREAD);
+    STM_ASSERT_EQ(load_u32(resp + 7), n);
+    STM_ASSERT_MEM_EQ(resp + 11, data, n);
+    free(req); free(resp);
+}
+
+/* 0: freed; 1: named; 2: an orphan. */
+static int oc_state(const gap_fix *gf, uint64_t ino)
+{
+    struct stm_inode_value iv = {0};
+    stm_status s = stm_fs_stat(gf->fs, 1, ino, &iv);
+    if (s == STM_ENOENT) return 0;
+    STM_ASSERT_OK(s);
+    return (stm_load_le32(iv.si_flags) & STM_INO_FLAG_ORPHAN) ? 2 : 1;
+}
+
+/* Session 2 removes the file session 1 has open: every op a fid of an
+ * open file has goes on, and session 1's clunk frees it. */
+STM_TEST(p9_a_file_another_session_unlinks_works_until_its_clunk) {
+    gap_fix gf;
+    gap_fix_up(&gf, "9p_oc_two");
+    oc_write_read(gf.s1, 101, 0, "before");
+    gap_unlink_x(&gf);
+    STM_ASSERT_EQ(oc_state(&gf, gf.ino_x), 2);
+    oc_write_read(gf.s1, 101, 0, "after!");
+    oc_write_read(gf.s1, 101, 200000, "far past inline");
+
+    uint8_t *req = malloc(RBUF), *resp = malloc(RBUF);
+    STM_ASSERT_EQ(oc_do(gf.s1, req, build_tgetattr(req, 70, 101,
+                                                   STM_9P_GETATTR_ALL), resp),
+                  STM_9P_RGETATTR);
+    /* valid[8] qid[13] mode[4] uid[4] gid[4] nlink[8] */
+    STM_ASSERT_EQ(load_u64(resp + 7 + 8 + 13 + 12), (uint64_t)0);
+    STM_ASSERT_EQ(oc_do(gf.s1, req, build_tfsync(req, 71, 101, 0), resp),
+                  STM_9P_RFSYNC);
+    STM_ASSERT_EQ(oc_do(gf.s1, req,
+                        build_tsetattr(req, 72, 101, STM_9P_SETATTR_SIZE, 0, 0,
+                                       0, 3, 0, 0, 0, 0), resp),
+                  STM_9P_RSETATTR);
+    STM_ASSERT_EQ(gap_size(&gf, gf.ino_x), 3u);
+    /* No new name for it: Linux's answer. */
+    STM_ASSERT_EQ(oc_do(gf.s1, req, build_tlink(req, 73, 100, 101, "again"),
+                        resp), STM_9P_RLERROR);
+    STM_ASSERT_EQ(oc_ecode(resp), STM_9P_ECODE_ENOENT);
+    free(req); free(resp);
+
+    oc_clunk(gf.s1, 101);
+    STM_ASSERT_EQ(oc_state(&gf, gf.ino_x), 0);
+    gap_fix_down(&gf);
+}
+
+/* The count is the pool's, not the session's: the file goes with the last
+ * of the opens, whichever session's. */
+STM_TEST(p9_the_last_clunk_of_any_session_frees_the_file) {
+    gap_fix gf;
+    gap_fix_up(&gf, "9p_oc_last");
+    walk_to(gf.s2, 100, 201, "x");
+    STM_ASSERT_EQ(oc_lopen(gf.s2, 201, STM_9P_O_RDWR, NULL), STM_9P_RLOPEN);
+    gap_unlink_x(&gf);
+    oc_clunk(gf.s1, 101);
+    STM_ASSERT_EQ(oc_state(&gf, gf.ino_x), 2);
+    oc_write_read(gf.s2, 201, 0, "still");
+    oc_clunk(gf.s2, 201);
+    STM_ASSERT_EQ(oc_state(&gf, gf.ino_x), 0);
+    gap_fix_down(&gf);
+}
+
+/* A fid only walked to holds nothing (vote 69), and neither does a clone
+ * of an open one; but it opens the unlinked file while another has it. */
+STM_TEST(p9_a_walked_fid_holds_nothing_until_it_opens) {
+    gap_fix gf;
+    gap_fix_up(&gf, "9p_oc_walked");
+    walk_to(gf.s2, 100, 201, "x");
+    STM_ASSERT_EQ(oc_clone(gf.s1, 101, 102), STM_9P_RWALK);
+    STM_ASSERT_EQ(oc_clone(gf.s1, 101, 103), STM_9P_RWALK);
+    gap_unlink_x(&gf);
+    STM_ASSERT_EQ(oc_lopen(gf.s1, 102, STM_9P_O_RDWR, NULL), STM_9P_RLOPEN);
+    oc_clunk(gf.s1, 101);
+    STM_ASSERT_EQ(oc_state(&gf, gf.ino_x), 2);      /* 102's */
+    oc_write_read(gf.s1, 102, 0, "reopened");
+    oc_clunk(gf.s1, 102);
+    STM_ASSERT_EQ(oc_state(&gf, gf.ino_x), 0);      /* 103, 201: nothing */
+    uint32_t e1 = 0, e2 = 0;
+    STM_ASSERT_EQ(oc_lopen(gf.s1, 103, STM_9P_O_RDWR, &e1), STM_9P_RLERROR);
+    STM_ASSERT_EQ(oc_lopen(gf.s2, 201, STM_9P_O_RDWR, &e2), STM_9P_RLERROR);
+    STM_ASSERT_EQ(e1, STM_9P_ECODE_ENOENT);
+    STM_ASSERT_EQ(e2, STM_9P_ECODE_ENOENT);
+    gap_fix_down(&gf);
+}
+
+/* An open that is refused after it was counted holds nothing. */
+STM_TEST(p9_a_refused_open_holds_nothing) {
+    gap_fix gf;
+    gap_fix_up(&gf, "9p_oc_refused");
+    oc_clunk(gf.s1, 101);
+    walk_to(gf.s1, 100, 101, "x");
+    uint32_t e = 0;
+    STM_ASSERT_EQ(oc_lopen(gf.s1, 101, STM_9P_O_RDONLY | STM_9P_O_TRUNC, &e),
+                  STM_9P_RLERROR);
+    STM_ASSERT_EQ(e, STM_9P_ECODE_EACCES);
+    STM_ASSERT_EQ(oc_lopen(gf.s1, 101, STM_9P_O_RDONLY | STM_9P_O_DIRECTORY,
+                           &e), STM_9P_RLERROR);
+    STM_ASSERT_EQ(e, STM_9P_ECODE_ENOTDIR);
+    STM_ASSERT_OK(stm_fs_write(gf.fs, 1, gf.ino_x, 0, "some", 4));
+    STM_ASSERT_OK(stm_fs_add_seals(gf.fs, 1, gf.ino_x, STM_FS_SEAL_SHRINK |
+                                                       STM_FS_SEAL_WRITE));
+    STM_ASSERT_EQ(oc_lopen(gf.s1, 101, STM_9P_O_RDWR | STM_9P_O_TRUNC, &e),
+                  STM_9P_RLERROR);
+    gap_unlink_x(&gf);
+    STM_ASSERT_EQ(oc_state(&gf, gf.ino_x), 0);
+    gap_fix_down(&gf);
+}
+
+/* Unlinked between Tlcreate's create and its reply. */
+static void oc_unlink_new(gap_fix *gf)
+{
+    uint8_t req[64], *resp = malloc(RBUF);
+    STM_ASSERT_EQ(oc_do(gf->s2, req, build_tunlinkat(req, 80, 100, "n", 0),
+                        resp), STM_9P_RUNLINKAT);
+    free(resp);
+}
+
+/* "x" is unlinked in the gap after Tlopen counted its open and before the
+ * fid has it: the open succeeds, on the file it named. */
+STM_TEST(p9_a_file_unlinked_as_it_opens_is_open) {
+    gap_fix gf;
+    gap_fix_up(&gf, "9p_oc_gap");
+    oc_clunk(gf.s1, 101);
+    walk_to(gf.s1, 100, 103, "x");
+    gap_op *op = calloc(1, sizeof *op);
+    op->sz = build_tlopen(op->req, 4, 103, STM_9P_O_RDWR | STM_9P_O_TRUNC);
+    gap_run_at(&gf, op, gf.ino_x, GAP_AT_FRESH, gap_unlink_x, NULL);
+    STM_ASSERT_OK(op->rc);
+    STM_ASSERT_EQ(op->resp[4], STM_9P_RLOPEN);
+    STM_ASSERT_EQ(oc_state(&gf, gf.ino_x), 2);
+    oc_write_read(gf.s1, 103, 0, "mine");
+    oc_clunk(gf.s1, 103);
+    STM_ASSERT_EQ(oc_state(&gf, gf.ino_x), 0);
+    free(op);
+    gap_fix_down(&gf);
+}
+
+/* Two Tlopens of one fid at once, a client's protocol error: whichever
+ * the fid keeps, it holds one open, and the other's ends. */
+static pthread_mutex_t oc_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  oc_cv = PTHREAD_COND_INITIALIZER;
+static bool    oc_parked, oc_go;
+static uint8_t oc_type;
+
+static void oc_phase_b(uint8_t type, uint16_t tag, void *arg)
+{
+    (void)arg;
+    if (type != oc_type || tag != 77u) return;
+    pthread_mutex_lock(&oc_mu);
+    oc_parked = true;
+    pthread_cond_broadcast(&oc_cv);
+    while (!oc_go) pthread_cond_wait(&oc_cv, &oc_mu);
+    pthread_mutex_unlock(&oc_mu);
+}
+
+/* Runs `op` (its tag 77) on session 1, parked in its unlocked phase while
+ * fid 103 is opened. */
+static void oc_open_under(gap_fix *gf, gap_op *op, uint32_t flags)
+{
+    oc_parked = false;
+    oc_go = false;
+    oc_type = op->req[4];
+    op->s = gf->s1;
+    stm_9p_server_set_test_hooks(oc_phase_b, NULL);
+    pthread_t th;
+    STM_ASSERT_EQ(pthread_create(&th, NULL, gap_op_run, op), 0);
+    pthread_mutex_lock(&oc_mu);
+    while (!oc_parked) pthread_cond_wait(&oc_cv, &oc_mu);
+    pthread_mutex_unlock(&oc_mu);
+    STM_ASSERT_EQ(oc_lopen(gf->s1, 103, flags, NULL), STM_9P_RLOPEN);
+    pthread_mutex_lock(&oc_mu);
+    oc_go = true;
+    pthread_cond_broadcast(&oc_cv);
+    pthread_mutex_unlock(&oc_mu);
+    pthread_join(th, NULL);
+    stm_9p_server_set_test_hooks(NULL, NULL);
+    STM_ASSERT_OK(op->rc);
+}
+
+STM_TEST(p9_two_opens_of_one_fid_hold_one) {
+    gap_fix gf;
+    gap_fix_up(&gf, "9p_oc_twice");
+    oc_clunk(gf.s1, 101);
+    walk_to(gf.s1, 100, 103, "x");
+    gap_op *op = calloc(1, sizeof *op);
+    op->sz = build_tlopen(op->req, 77, 103, STM_9P_O_RDWR);
+    oc_open_under(&gf, op, STM_9P_O_RDWR);
+    STM_ASSERT_EQ(op->resp[4], STM_9P_RLOPEN);
+    gap_unlink_x(&gf);
+    oc_write_read(gf.s1, 103, 0, "once");
+    oc_clunk(gf.s1, 103);
+    STM_ASSERT_EQ(oc_state(&gf, gf.ino_x), 0);
+    free(op);
+    gap_fix_down(&gf);
+}
+
+/* A Tlcreate whose fid a Tlopen opened meanwhile, as the directory it is:
+ * the file is made, and no fid holds it. */
+STM_TEST(p9_a_create_whose_fid_was_opened_under_it_holds_nothing) {
+    gap_fix gf;
+    gap_fix_up(&gf, "9p_oc_create");
+    STM_ASSERT_EQ(oc_clone(gf.s1, 100, 103), STM_9P_RWALK);
+    gap_op *op = calloc(1, sizeof *op);
+    op->sz = build_tlcreate(op->req, 77, 103, "n", STM_9P_O_RDWR, 0644, 0);
+    oc_open_under(&gf, op, STM_9P_O_RDONLY);
+    STM_ASSERT_EQ(op->resp[4], STM_9P_RLCREATE);
+    uint64_t n = qid_ino(op->resp + 7);
+    STM_ASSERT_EQ(oc_state(&gf, n), 1);
+    oc_unlink_new(&gf);
+    STM_ASSERT_EQ(oc_state(&gf, n), 0);
+    oc_clunk(gf.s1, 103);
+    free(op);
+    gap_fix_down(&gf);
+}
+
+/* A walk that would rebind a fid a Tlopen has just opened is refused: it
+ * would lose the open. */
+STM_TEST(p9_a_walk_never_rebinds_a_fid_opened_under_it) {
+    gap_fix gf;
+    gap_fix_up(&gf, "9p_oc_rebind");
+    oc_clunk(gf.s1, 101);
+    uint8_t req[256], *resp = malloc(RBUF);
+    STM_ASSERT_EQ(oc_do(gf.s1, req, build_tmkdir(req, 5, 100, "d", 0755, 0),
+                        resp), STM_9P_RMKDIR);
+    uint64_t d = qid_ino(resp + 7);
+    const char *path[] = { "e" };
+    walk_to(gf.s1, 100, 104, "d");
+    STM_ASSERT_EQ(oc_do(gf.s1, req, build_tmkdir(req, 6, 104, "e", 0755, 0),
+                        resp), STM_9P_RMKDIR);
+    walk_to(gf.s1, 100, 103, "d");
+    gap_op *op = calloc(1, sizeof *op);
+    op->sz = build_twalk(op->req, 77, 103, 103, 1, path);
+    oc_open_under(&gf, op, STM_9P_O_RDONLY);
+    STM_ASSERT_EQ(op->resp[4], STM_9P_RLERROR);
+    STM_ASSERT_EQ(oc_ecode(op->resp), STM_9P_ECODE_EINVAL);
+
+    /* The open is still the fid's: "d", removed, goes with its clunk. */
+    STM_ASSERT_EQ(oc_do(gf.s1, req, build_tunlinkat(req, 7, 104, "e", 0x200u),
+                        resp), STM_9P_RUNLINKAT);
+    STM_ASSERT_EQ(oc_do(gf.s1, req, build_tunlinkat(req, 8, 100, "d", 0x200u),
+                        resp), STM_9P_RUNLINKAT);
+    STM_ASSERT_EQ(oc_state(&gf, d), 2);
+    oc_clunk(gf.s1, 103);
+    STM_ASSERT_EQ(oc_state(&gf, d), 0);
+    free(op); free(resp);
+    gap_fix_down(&gf);
+}
+
+/* The gap in which fid 103, parked in a walk of "../d" at the root, goes
+ * on to the "d" made since on the same ino. */
+static gap_ctl oc_step;
+static gap_op *oc_walk;
+
+static void oc_rewalk_to_new_d(gap_fix *gf)
+{
+    uint64_t d = 0;
+    pthread_t th;
+    pthread_mutex_init(&oc_step.mu, NULL);
+    pthread_cond_init(&oc_step.cv, NULL);
+    oc_step.ino = 1;                            /* the root: "..", done */
+    oc_step.armed = true;
+    oc_step.parked = oc_step.released = false;
+    stm_9p_server_set_step_hook(gap_fresh, &oc_step);
+    const char *path[] = { "..", "d" };
+    oc_walk->s = gf->s1;
+    oc_walk->sz = build_twalk(oc_walk->req, 91, 103, 103, 2, path);
+    STM_ASSERT_EQ(pthread_create(&th, NULL, gap_op_run, oc_walk), 0);
+    STM_ASSERT_TRUE(gap_await_parked(&oc_step));
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(gf->fs, 1, gf->snap, false));
+    STM_ASSERT_OK(stm_fs_mkdir(gf->fs, 1, 1, (const uint8_t *)"d", 1, 0755u,
+                               0, 0, &d));
+    STM_ASSERT_EQ(d, gf->ino_tgt);
+    pthread_mutex_lock(&oc_step.mu);
+    oc_step.released = true;
+    oc_step.armed = false;
+    pthread_cond_broadcast(&oc_step.cv);
+    pthread_mutex_unlock(&oc_step.mu);
+    pthread_join(th, NULL);
+    stm_9p_server_set_step_hook(NULL, NULL);
+    pthread_cond_destroy(&oc_step.cv);
+    pthread_mutex_destroy(&oc_step.mu);
+    STM_ASSERT_OK(oc_walk->rc);
+    STM_ASSERT_EQ(oc_walk->resp[4], STM_9P_RWALK);
+}
+
+/* An open of one incarnation is not put on a fid that names the next. */
+STM_TEST(p9_an_open_never_lands_on_a_fid_walked_to_another_incarnation) {
+    gap_fix gf;
+    gap_fix_base(&gf, "9p_oc_incarnation");
+    gap_snap(&gf);
+    gap_fix_dir(&gf);
+    walk_to(gf.s1, 100, 103, "d");
+    gap_op *op = calloc(1, sizeof *op);
+    oc_walk = calloc(1, sizeof *oc_walk);
+    op->sz = build_tlopen(op->req, 4, 103, STM_9P_O_RDONLY);
+    gap_run_at(&gf, op, gf.ino_tgt, GAP_AT_FRESH, oc_rewalk_to_new_d, NULL);
+    STM_ASSERT_OK(op->rc);
+    STM_ASSERT_FALSE(stm_inode_is_held(
+        stm_sync_inode_index(stm_fs_sync(gf.fs)), 1, gf.ino_tgt));
+    STM_ASSERT_EQ(oc_lopen(gf.s1, 103, STM_9P_O_RDONLY, NULL), STM_9P_RLOPEN);
+    free(op);
+    free(oc_walk);
+    gap_fix_down(&gf);
+}
+
+/* A session that ends, by a new Tversion or its connection's close, drops
+ * its opens. */
+STM_TEST(p9_a_session_that_ends_closes_its_files) {
+    gap_fix gf;
+    gap_fix_up(&gf, "9p_oc_end");
+    uint64_t n = gap_open_new(&gf, 105, "n", 'N');
+    gap_unlink_x(&gf);
+    oc_unlink_new(&gf);
+    STM_ASSERT_EQ(oc_state(&gf, gf.ino_x), 2);
+    STM_ASSERT_EQ(oc_state(&gf, n), 2);
+    do_version_attach(gf.s1, 100);
+    STM_ASSERT_EQ(oc_state(&gf, gf.ino_x), 0);
+    STM_ASSERT_EQ(oc_state(&gf, n), 0);
+
+    n = gap_open_new(&gf, 105, "n", 'N');
+    oc_unlink_new(&gf);
+    STM_ASSERT_EQ(oc_state(&gf, n), 2);
+    stm_9p_server_destroy(gf.s1);
+    STM_ASSERT_EQ(oc_state(&gf, n), 0);
+    gf.s1 = make_server(gf.fs);
+    gap_fix_down(&gf);
+}
+
+/* An open fid that Txattrcreate turned into an xattr's keeps the open to
+ * its clunk. */
+STM_TEST(p9_an_open_fid_made_an_xattrs_keeps_the_file) {
+    gap_fix gf;
+    gap_fix_up(&gf, "9p_oc_xattr");
+    uint8_t *req = malloc(RBUF), *resp = malloc(RBUF);
+    STM_ASSERT_EQ(oc_do(gf.s1, req,
+                        build_txattrcreate(req, 5, 101, "user.k", 3, 0), resp),
+                  STM_9P_RXATTRCREATE);
+    gap_unlink_x(&gf);
+    STM_ASSERT_EQ(oc_state(&gf, gf.ino_x), 2);
+    STM_ASSERT_EQ(oc_do(gf.s1, req, build_twrite(req, 6, 101, 0, "val", 3),
+                        resp), STM_9P_RWRITE);
+    oc_clunk(gf.s1, 101);
+    STM_ASSERT_EQ(oc_state(&gf, gf.ino_x), 0);
+    free(req); free(resp);
+    gap_fix_down(&gf);
+}
+
+/* A directory removed while a fid has it open lists nothing and takes
+ * nothing; its attributes stay until the clunk. */
+STM_TEST(p9_a_directory_removed_while_open_answers_enoent) {
+    gap_fix gf;
+    gap_fix_up(&gf, "9p_oc_dir");
+    uint8_t *req = malloc(RBUF), *resp = malloc(RBUF);
+    STM_ASSERT_EQ(oc_do(gf.s1, req, build_tmkdir(req, 5, 100, "d", 0755, 0),
+                        resp), STM_9P_RMKDIR);
+    uint64_t d = qid_ino(resp + 7);
+    walk_to(gf.s1, 100, 103, "d");
+    walk_to(gf.s1, 100, 104, "d");
+    STM_ASSERT_EQ(oc_lopen(gf.s1, 103, STM_9P_O_RDONLY, NULL), STM_9P_RLOPEN);
+    STM_ASSERT_EQ(oc_do(gf.s2, req, build_tunlinkat(req, 6, 100, "d", 0x200u),
+                        resp), STM_9P_RUNLINKAT);
+    STM_ASSERT_EQ(oc_state(&gf, d), 2);
+    STM_ASSERT_EQ(oc_do(gf.s1, req, build_tgetattr(req, 7, 103,
+                                                   STM_9P_GETATTR_ALL), resp),
+                  STM_9P_RGETATTR);
+    STM_ASSERT_EQ(oc_do(gf.s1, req, build_treaddir(req, 8, 103, 0, 4096),
+                        resp), STM_9P_RLERROR);
+    STM_ASSERT_EQ(oc_ecode(resp), STM_9P_ECODE_ENOENT);
+    STM_ASSERT_EQ(oc_do(gf.s1, req, build_tmkdir(req, 9, 104, "in", 0755, 0),
+                        resp), STM_9P_RLERROR);
+    STM_ASSERT_EQ(oc_ecode(resp), STM_9P_ECODE_ENOENT);
+    oc_clunk(gf.s1, 103);
+    STM_ASSERT_EQ(oc_state(&gf, d), 0);
+    free(req); free(resp);
+    gap_fix_down(&gf);
 }
