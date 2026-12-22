@@ -174,6 +174,7 @@ struct stm_bootstrap {
      * reusable early. */
     uint64_t   reuse_below_gen;
     _Atomic uint64_t early_reclaimed_nodes;   /* monotone; stats */
+    _Atomic uint64_t early_filled_nodes;      /* monotone; stats */
     _Atomic uint64_t early_forced_nodes;      /* monotone; stats */
     _Atomic uint64_t restored_nodes;          /* monotone; stats */
 
@@ -1333,8 +1334,15 @@ static stm_status reserve_in_window(stm_bootstrap *a, uint64_t start,
     /* No group not whole has a clear node, and some have PENDING ones. */
     if (a->fill && nnodes == 1u && a->avail_partial == 0u &&
         a->avail_nodes > 8u * a->avail_groups) {
+        const uint64_t was = atomic_load_explicit(&a->early_reclaimed_nodes,
+                                                  memory_order_relaxed);
         bootstrap_reclaim_all_settled(a);
         avail_count_partial(a);
+        atomic_fetch_add_explicit(
+            &a->early_filled_nodes,
+            atomic_load_explicit(&a->early_reclaimed_nodes,
+                                 memory_order_relaxed) - was,
+            memory_order_relaxed);
     }
     bool ok = pick_placed(a, start, nnodes, &first);
     if (!ok && whole_group_held(a)) {
@@ -2052,6 +2060,8 @@ stm_status stm_bootstrap_stats_get(const stm_bootstrap *a, stm_bootstrap_stats *
     out->bitmap_slot_live      = atomic_load_explicit(&a->bitmap_slot_live, memory_order_relaxed);
     out->bitmap_gen            = atomic_load_explicit(&a->bitmap_gen, memory_order_relaxed);
     out->early_reclaimed_nodes = atomic_load_explicit(&a->early_reclaimed_nodes,
+                                                      memory_order_relaxed);
+    out->early_filled_nodes    = atomic_load_explicit(&a->early_filled_nodes,
                                                       memory_order_relaxed);
     out->early_forced_nodes    = atomic_load_explicit(&a->early_forced_nodes,
                                                       memory_order_relaxed);

@@ -114,6 +114,10 @@ void stm_fs_set_free_cleanup_hook_for_test(stm_fs *fs,
  */
 uint64_t stm_fs_floored_commits_for_test(stm_fs *fs);
 
+/* With `on`, every commit takes the holes the last one freed before it breaks
+ * a whole group, not only one that needs them for its reserve. */
+void stm_fs_fill_commits_for_test(stm_fs *fs, bool on);
+
 /*
  * The nodes the deletes' reserve holds for the dataset trees this epoch:
  * the largest of every dataset's minimal delete after this commit.

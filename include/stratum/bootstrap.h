@@ -168,6 +168,8 @@ typedef struct {
     uint64_t bitmap_gen;              /* monotonic on each commit               */
     uint64_t early_reclaimed_nodes;   /* PENDING nodes a full reserve took back
                                          before their sweep (monotone)         */
+    uint64_t early_filled_nodes;      /* of those, taken for a commit told to
+                                         fill (stm_bootstrap_commit_fill)      */
     uint64_t early_forced_nodes;      /* of those, taken while a pinned reader
                                          still held them back (monotone)       */
     uint64_t restored_nodes;          /* free nodes a mount found a tree naming

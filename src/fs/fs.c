@@ -540,6 +540,7 @@ struct stm_fs {
     _Atomic(stm_status) fail_drains;
     atomic_uint fail_drains_skip;    /* drain writes run before it */
     atomic_uint refuse_admits;       /* admissions to refuse, each once */
+    atomic_bool fill_commits;        /* fs_commit_fills answers yes */
     atomic_uint refuse_ops;          /* ... and after the commit too */
     atomic_uint refuse_in_span;      /* ... of those made inside a span */
     atomic_uint refuse_migrate_asks; /* cold migrate gate asks to refuse */
@@ -1325,7 +1326,8 @@ static uint64_t fs_admit_epoch(stm_fs *fs)
 }
 
 /* Whether nothing was admitted or freed since the last commit, so that
- * another makes no room for what this epoch refuses. Caller holds fs->txn
+ * another makes no room for what this epoch refuses, but for the data blocks
+ * the epoch before it freed (fs_orphan_step). Caller holds fs->txn
  * exclusive. */
 static bool fs_admit_idle(stm_fs *fs)
 {
@@ -3208,6 +3210,10 @@ static void fs_admit_reset(stm_fs *fs)
  * the last commit freed too. */
 static bool fs_commit_fills(stm_fs *fs, uint64_t groups)
 {
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (atomic_load_explicit(&fs->fill_commits, memory_order_relaxed))
+        return true;
+#endif
     pthread_mutex_lock(&fs->admit_mu);
     const uint64_t units = fs_admit_units(fs, &fs->admit_growth,
                                           fs->admit_engines);
@@ -6934,6 +6940,11 @@ uint64_t stm_fs_floored_commits_for_test(stm_fs *fs)
               : 0;
 }
 
+void stm_fs_fill_commits_for_test(stm_fs *fs, bool on)
+{
+    atomic_store_explicit(&fs->fill_commits, on, memory_order_relaxed);
+}
+
 uint64_t stm_fs_deletes_reserve_nodes_for_test(stm_fs *fs)
 {
     if (!fs) return 0;
@@ -8267,9 +8278,10 @@ static stm_status fs_claim_orphan_part(stm_fs *fs, uint64_t ds, uint64_t ino,
  * that holds nothing else, halving until they do. It
  * has no name and nobody holds it, so nobody can miss them, and one a crash
  * leaves with fewer is an orphan still, which the next scan lists. Its own
- * record goes last, in the free. STM_ENOSPC: not even one fits, and the
- * orphan is as it was. Caller holds fs->global SH, the pin,
- * and no span; what it claimed before is dropped. */
+ * record goes last, in the free. STM_ENOSPC: not even one fits, after a commit
+ * that swept what data blocks waited for one, and the orphan is as it was.
+ * Caller holds fs->global SH, the pin, and no span; what it claimed before is
+ * dropped. */
 static stm_status fs_orphan_step(stm_fs *fs, stm_inode_index *iidx,
                                  uint64_t ds, uint64_t ino,
                                  const uint64_t *creator,
@@ -8288,6 +8300,7 @@ static stm_status fs_orphan_step(stm_fs *fs, stm_inode_index *iidx,
 #endif
     fs_press_lock(fs);
     bool fresh = fs_admit_idle(fs);     /* this epoch holds nothing else */
+    bool swept = false;
     for (;;) {
         fs_claim_restart(fs);
         s = fs_claim_orphan_part(fs, ds, ino, iv, max, &p);
@@ -8299,7 +8312,12 @@ static stm_status fs_orphan_step(stm_fs *fs, stm_inode_index *iidx,
             if (s != STM_OK) break;
             fresh = true;
         } else if (p.n == 1u) {
-            break;
+            /* Data blocks freed an epoch ago leave the allocator's store,
+             * and so its charge, with one commit more. */
+            if (swept || stm_sync_pending_free_blocks(fs->sync) == 0u) break;
+            s = fs_press_commit(fs);
+            if (s != STM_OK) break;
+            swept = true;
         } else {
             max = p.n / 2u;
         }

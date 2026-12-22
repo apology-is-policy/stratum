@@ -361,7 +361,10 @@ A step holds `fs->txn` exclusive, so no commit comes inside it:
    claim reaches is the leaves their key range touches. The first step asks
    for all of them, each later one for twice what the last one dropped.
    Refused, it commits, unless nothing was admitted since the last commit;
-   refused again, it halves the number until the claim fits.
+   refused again, it halves the number until the claim fits. Refused for one
+   record too, it commits once more if data blocks freed an epoch ago wait to
+   be swept, for the allocator's store shrinks with them; else the orphan
+   stays as it is, for a later sweep.
 2. `stm_inode_orphan_doom` asks whether somebody holds the inode, raises its
    generation and ends its creator's hold, all in one hold of `idx->lock`.
    A fid that learnt the number before may open by it between any two steps;

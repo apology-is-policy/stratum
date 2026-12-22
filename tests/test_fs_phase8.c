@@ -8571,6 +8571,53 @@ STM_TEST(fs_p7b_a_small_file_takes_every_fallocate) {
     unlink(g_tmp_path); unlink(g_key_path);
 }
 
+/* A small file that grows past its inode, by each call that does it, when the
+ * inode's update fails: its bytes are in a block already that is not the
+ * file's, so the fs wedges and the image keeps the file as it was. An empty
+ * one wrote no block, and goes on. */
+STM_TEST(fs_p7b_a_small_file_whose_move_fails_half_way_wedges) {
+    for (unsigned k = 0; k < 6u; k++) {
+        const bool has = k < 3u;
+        make_tmp("p7b_small_half");
+        stm_fs_format_opts fopts = default_format_opts();
+        STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+        stm_fs_mount_opts mopts = rw_mount_opts();
+        stm_fs *fs = NULL;
+        STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+        uint64_t root = 0, ino = 0;
+        p2b_alloc_root_dir(fs, &root);
+        STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, (const uint8_t *)"f", 1,
+                                         0644u, 0, 0, &ino));
+        if (has) STM_ASSERT_OK(stm_fs_write(fs, 1, ino, 0, "bytes", 5));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+
+        stm_fs_fail_next_data_iset_for_test(fs, STM_ENOMEM);
+        const stm_status s =
+            k % 3u == 0u ? stm_fs_truncate(fs, 1, ino, 8192u)
+          : k % 3u == 1u ? stm_fs_fallocate(fs, 1, ino, 0, 8192u, 0u)
+          : stm_fs_fallocate(fs, 1, ino, 4096u, 4096u,
+                             STM_FS_FALLOC_FL_ZERO_RANGE);
+        STM_ASSERT_ERR(s, STM_ENOMEM);
+        stm_fs_stats st = {0};
+        STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+        STM_ASSERT_EQ(st.wedged, has);
+        if (has) {
+            STM_ASSERT_ERR(stm_fs_commit(fs), STM_EWEDGED);
+        } else {
+            STM_ASSERT_OK(stm_fs_truncate(fs, 1, ino, 8192u));
+        }
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+        fs = NULL;
+        STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+        struct stm_inode_value v = {0};
+        STM_ASSERT_OK(stm_fs_stat(fs, 1, ino, &v));
+        STM_ASSERT_EQ(stm_load_le64(v.si_size), has ? 5u : 8192u);
+        STM_ASSERT_EQ(v.si_data_kind == STM_DATA_INLINE, has);
+        STM_ASSERT_OK(stm_fs_unmount(fs));
+        unlink(g_tmp_path); unlink(g_key_path);
+    }
+}
+
 /* A truncate leaves none of the bytes it cut off in the inode, and a fallocate
  * that grows the file again within the inode reads zeros there. */
 STM_TEST(fs_p7b_what_a_truncate_cut_off_stays_gone) {
