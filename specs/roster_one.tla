@@ -3,20 +3,22 @@
 (* roster.tla from a pool of one whose add of device 2 was cut, its final  *)
 (* (gen 3, tree 2, roster {1, 2}) on device 2 alone. The pool of one went   *)
 (* on: its claim, gen 3 too, is acknowledged on device 1 and freed tree 2.  *)
-(* Device 1's slot of 3 is readable or not (its scan reads either way:     *)
-(* torn, no read failing). Only opens from here.                           *)
+(* Any of device 1's slots read or not (its scan reads either way: torn,   *)
+(* no read failing). Only opens from here.                                 *)
 (*                                                                         *)
-(* Unread, that slot could have held the final: to the pick of {1, 2} it   *)
+(* Unread, the slot of 3 could have held the final: to the pick of {1, 2} it*)
 (* may have been acknowledged. The pick of {1} has one device and does not *)
 (* look above its newest by itself: with no other to ask, a power loss in  *)
 (* its own final would refuse every open. It looks where device 2 shows a  *)
 (* newer gen (LookTo), and then neither answers. By its newest alone       *)
 (* (LookToOwn) it answers gen 2, below, and the two mount the freed tree   *)
-(* (review ex r4 P2-2).                                                    *)
+(* (review ex r4 P2-2). With no slot of device 1 read, the roster {1} is    *)
+(* named by nothing and never tried; nothing shows whose the gen under the *)
+(* final was, and the scan refuses (Unsaid; review ex r6 P2-1).            *)
 (*                                                                         *)
-(* MountKeepsPublished is not asked: device 1 alone, that slot unread,     *)
+(* MountKeepsPublished is not asked: device 1 alone, the slot of 3 unread, *)
 (* opens at 2, and nothing handed in says that it was past that. OneAnswers*)
-(* is that it does, and that the two answer where the slot reads: a pick of*)
+(* is that it does, and that the two answer where that slot reads: a pick of*)
 (* one that always looks above its newest (LookToAlways) refuses the one   *)
 (* alone.                                                                  *)
 (***************************************************************************)
@@ -36,7 +38,7 @@ OneRing == [d \in Dev |-> [g \in 1..MaxGen |->
                 [] OTHER          -> 0]]
 
 OneInit ==
-    /\ \E H \in SUBSET { <<1, 3>> } :
+    /\ \E H \in SUBSET { <<1, 1>>, <<1, 2>>, <<1, 3>> } :
           ring = [d \in Dev |-> [g \in 1..MaxGen |->
                      IF <<d, g>> \in H THEN MaxC + 1 + OneRing[d][g]
                      ELSE OneRing[d][g]]]
@@ -57,7 +59,7 @@ OneInit ==
 
 OneSpec == OneInit /\ [][Next]_vars
 
-OneAnswers == opens = 0 => /\ Answer({1}) # {}
+OneAnswers == opens = 0 => /\ (\A g \in 1..2 : ~Hid(1, g)) => Answer({1}) # {}
                            /\ Slot(1, 3) # 0 => Answer(Dev) # {}
 
 LookToAlways(X, H) ==

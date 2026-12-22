@@ -468,8 +468,9 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
  * could have been acknowledged at that gen or one of the next two, and it may be
  * the roster the pool had at that gen less one or since: the newest uberblock of a
  * handle, of such a gen, carries it; or the answer is a commit's final no quorum is
- * known to have held, and one in any slot does, or no handle shows an uberblock of
- * the gen below it.
+ * known to have held, and one in any slot does. Under such a final the scan also
+ * refuses (STM_EIO) where no handle shows an uberblock of the gen below it: a roster
+ * change may have been cut there, and nothing says whose the pool was.
  * No session may be writing through a handle handed in, whatever pool it is of: the
  * flush answers for a write that session lost, and its commit would not hear of it.
  * out: the pool uuid, the device count and the devices of the answer's

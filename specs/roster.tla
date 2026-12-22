@@ -517,7 +517,8 @@ Stood(SH, amax, c) ==
 NeverStood(SH, amax, c) == FALSE
 \* What slots name beside the handles' newest (sync.c sync_name_by_slots): where the
 \* answer is a final that has not stood, the rosters any slot from amax - 1 up carries.
-BySlots(SH, amax, c) == IsFinal(c) /\ ~Stood(SH, amax, c)
+\* (A content read below amax is stamped anew by the pick, and is no final then.)
+BySlots(SH, amax, c) == IsFinal(c) /\ CGen(c) = amax /\ ~Stood(SH, amax, c)
 SlotNames(SH, amax, c) ==
     IF ~BySlots(SH, amax, c) THEN {}
     ELSE { croster[Slot(x[1], x[2])] :
@@ -530,23 +531,24 @@ Tries(SH, amax, c) ==
     IF Poison = "acknamed" THEN SlotNames(SH, amax, c) ELSE {}
 TriesNone(SH, amax, c) == {}
 \* Y may be the roster the pool had at amax - 1 or since: the newest a handle shows, of
-\* such a gen, carries it; or a slot names it; or c is a final that has not stood and no
-\* handle shows a content of the gen below it. Not by the newest alone (NamedShown,
-\* roster_two_names_buggy), nor without the last (NamedHeld, roster_two_below_buggy), nor
-\* by a slot that does not read, of a handle whose newest carries Y (NamedHidden,
-\* roster_left_names_buggy).
+\* such a gen, carries it; or a slot names it. Not by the newest alone (NamedShown,
+\* roster_two_names_buggy), nor by a slot that does not read, of a handle whose newest
+\* carries Y (NamedHidden, roster_left_names_buggy).
 NamedShown(SH, Y, amax, c) == \E g \in NamedAt(SH, Y) : g + 1 >= amax
-NamedHeld(SH, Y, amax, c) ==
-    NamedShown(SH, Y, amax, c) \/ Y \in SlotNames(SH, amax, c)
 NamedNear(SH, Y, amax, c) ==
-    \/ NamedHeld(SH, Y, amax, c)
-    \/ /\ BySlots(SH, amax, c) /\ amax > 1
-       /\ \A d \in SH : RingReads(d) => Slot(d, amax - 1) = 0
+    NamedShown(SH, Y, amax, c) \/ Y \in SlotNames(SH, amax, c)
 NamedHidden(SH, Y, amax, c) ==
     \/ \E g \in NamedAt(SH, Y) : g + 1 >= amax
     \/ \E d \in SH : /\ HasUb(d) /\ RingReads(d) /\ croster[Newest(d)] = Y
                      /\ \E g \in (DevGen(d) + 1)..MaxGen :
                            Hid(d, g) /\ g + 1 >= amax /\ g <= amax + 2
+\* c is a final that has not stood and no handle shows a content of the gen below it:
+\* nothing says whose that was, and the scan refuses (sync.c unsaid). UnsaidNever:
+\* roster_two_below_buggy, roster_one_below_buggy.
+Unsaid(SH, amax, c) ==
+    /\ Poison = "acknamed" /\ amax > 1 /\ BySlots(SH, amax, c)
+    /\ \A d \in SH : RingReads(d) => Slot(d, amax - 1) = 0
+UnsaidNever(SH, amax, c) == FALSE
 Poisons(SH, Y, amax, c) ==
     CASE Poison = "all"      -> High(Y, SH) >= amax
       [] Poison = "named"    -> High(Y, SH) >= amax /\ NamedNear(SH, Y, amax, c)
@@ -579,6 +581,7 @@ AnswerOf(SH, T) ==
              IN  IF \E d \in SH : DevGen(d) > amax + 1 THEN {}
                  ELSE IF more # {}
                  THEN AnswerOf(SH, Close(SH, T \cup more, more, 4))
+                 ELSE IF \E t \in pick : Unsaid(SH, amax, t[3]) THEN {}
                  ELSE IF \E Y \in refusers, t \in pick :
                            Poisons(SH, Y, amax, t[3]) THEN {}
                  \* (neither content of a tie possibly acknowledged: either
