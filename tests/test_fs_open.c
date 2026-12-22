@@ -2059,6 +2059,44 @@ STM_TEST(fs_a_full_metadata_area_gets_past_what_it_cannot_free) {
     fo_down(&x);
 }
 
+/* Many files freed one after the other, with no commit asked for between: what
+ * they leave free lies scattered, most of it freed by the last commit, and a
+ * create finds it all the same. */
+STM_TEST(fs_the_room_of_files_freed_together_is_found) {
+    enum { N = 24 };
+    static uint8_t val[FO_WEIGHT];
+    fo x = fo_up("freed_together", UINT64_C(4) * 1024u * 1024u);
+    uint64_t ino[N];
+    bool replaced = false;
+    char nm[32];
+    for (unsigned i = 0; i < N; i++) {
+        snprintf(nm, sizeof nm, "orphan-%u", i);
+        ino[i] = fo_orphan(&x, nm, 0, false);
+        STM_ASSERT_OK(stm_fs_setxattr(x.fs, x.ds, ino[i], FO_NAME("user.w"),
+                                      val, FO_WEIGHT, 0, &replaced));
+    }
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    (void)fo_fill_meta(&x);
+    fo_remount(&x);
+    for (unsigned i = 0; i < N; i++) {
+        fo_open(&x, ino[i]);
+        fo_close(&x, ino[i]);
+        fo_assert_gone(&x, ino[i]);
+    }
+    for (unsigned i = 0; i < 2u; i++) STM_ASSERT_OK(stm_fs_commit(x.fs));
+    for (unsigned i = 0; i < 9u; i++) {
+        snprintf(nm, sizeof nm, "late-%u", i);
+        STM_ASSERT_OK(fo_create(&x, x.root, nm, NULL));
+    }
+    fo_remount(&x);
+    for (unsigned i = 0; i < 9u; i++) {
+        uint64_t got = 0;
+        snprintf(nm, sizeof nm, "late-%u", i);
+        STM_ASSERT_OK(fo_lookup(&x, nm, &got));
+    }
+    fo_down(&x);
+}
+
 /* ------------------------------------------------------------------ */
 /* An inode with more records than the pool has room to drop at once.   */
 /* ------------------------------------------------------------------ */

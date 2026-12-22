@@ -4881,11 +4881,11 @@ static stm_status cas_auto_gc_sweep_locked(stm_sync *s);
 
 stm_status stm_sync_commit(stm_sync *s)
 {
-    return stm_sync_commit_floored(s, 0, 0);
+    return stm_sync_commit_floored(s, 0, 0, true);
 }
 
 stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
-                                   uint64_t floor_groups)
+                                   uint64_t floor_groups, bool fill)
 {
     if (!s) return STM_EINVAL;
 
@@ -5060,9 +5060,11 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
                                                   target_gen);
     }
     /* Every metadata tree reserves from device 0's bootstrap. */
-    if (s->allocs[0])
-        stm_bootstrap_commit_set_floor(stm_alloc_bootstrap(s->allocs[0]),
-                                       floor_nodes, floor_groups);
+    if (s->allocs[0]) {
+        stm_bootstrap *b0 = stm_alloc_bootstrap(s->allocs[0]);
+        stm_bootstrap_commit_set_floor(b0, floor_nodes, floor_groups);
+        if (fill) stm_bootstrap_commit_fill(b0);
+    }
 
     /* Phase 2: Flush. Keyschema first (its tree nodes get allocated
      * before the alloc-tree's commit which fsyncs the bitmap — running

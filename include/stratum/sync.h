@@ -604,12 +604,14 @@ stm_status stm_sync_commit(stm_sync *s);
  * metadata tree reserves from: a reserve in this commit that would leave
  * fewer than `floor_nodes` available nodes, or fewer than `floor_groups`
  * whole eight-node groups, refuses with STM_ENOSPC and the commit fails as
- * any reserve failure does (stm_bootstrap_commit_set_floor). 0, 0 is
- * stm_sync_commit.
+ * any reserve failure does (stm_bootstrap_commit_set_floor). `fill`: it
+ * takes what the last commit freed before it breaks a whole group
+ * (stm_bootstrap_commit_fill). stm_sync_commit is 0, 0, true: it cannot tell
+ * whether it has the groups for less.
  */
 STM_MUST_USE
 stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
-                                   uint64_t floor_groups);
+                                   uint64_t floor_groups, bool fill);
 
 /* CF-4 C: total PENDING free blocks across every attached device
  * allocator that no hold keeps (stm_alloc_pending_unheld_blocks). The

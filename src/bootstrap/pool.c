@@ -191,6 +191,7 @@ struct stm_bootstrap {
     uint64_t   avail_partial;       /* groups with a clear bit, not whole */
     uint64_t   floor_nodes;         /* stm_bootstrap_commit_set_floor */
     uint64_t   floor_groups;
+    bool       fill;                /* stm_bootstrap_commit_fill */
     /* The units (eight-node runs) finalized commit windows reserved since
      * open and still held, by first node: store copies, each freed by the
      * commit that next rewrites its store (stm_bootstrap_held_units); and
@@ -1294,6 +1295,12 @@ static stm_status reserve_in_window(stm_bootstrap *a, uint64_t start,
         a->avail_groups < a->floor_groups)
         return STM_ENOSPC;
     uint64_t first = 0;
+    /* No group not whole has a clear node, and some have PENDING ones. */
+    if (a->fill && nnodes == 1u && a->avail_partial == 0u &&
+        a->avail_nodes > 8u * a->avail_groups) {
+        bootstrap_reclaim_all_settled(a);
+        avail_count_partial(a);
+    }
     bool ok = pick_placed(a, start, nnodes, &first);
     if (!ok && whole_group_held(a)) {
         /* Each whole group left holds PENDING nodes, so breaking one would
@@ -1644,6 +1651,7 @@ void stm_bootstrap_commit_defer_begin(stm_bootstrap *a, uint64_t target_gen)
     a->avail_live   = true;
     a->floor_nodes  = 0;
     a->floor_groups = 0;
+    a->fill         = false;
 }
 
 void stm_bootstrap_commit_set_floor(stm_bootstrap *a, uint64_t nodes,
@@ -1652,6 +1660,11 @@ void stm_bootstrap_commit_set_floor(stm_bootstrap *a, uint64_t nodes,
     if (!a || !a->defer_armed) return;
     a->floor_nodes  = nodes;
     a->floor_groups = groups;
+}
+
+void stm_bootstrap_commit_fill(stm_bootstrap *a)
+{
+    if (a && a->defer_armed) a->fill = true;
 }
 
 stm_status stm_bootstrap_avail(stm_bootstrap *a, uint64_t next_target_gen,
@@ -1765,6 +1778,7 @@ static void avail_end(stm_bootstrap *a)
     a->avail_live   = false;
     a->floor_nodes  = 0;
     a->floor_groups = 0;
+    a->fill         = false;
 }
 
 stm_status stm_bootstrap_commit_defer_stage(stm_bootstrap *a)

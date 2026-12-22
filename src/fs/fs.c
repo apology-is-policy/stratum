@@ -424,7 +424,8 @@ struct stm_fs {
     uint64_t               admit_epoch;
     bool                   admit_any;     /* a claim was admitted in it */
     stm_status             admit_err;     /* the last epoch's failed read */
-    uint64_t               admit_avail_n, admit_avail_g, admit_avail_h;
+    uint64_t               admit_avail_n, admit_avail_g;
+    uint64_t               admit_avail_h;   /* the holes clear already */
     uint64_t               admit_held_units, admit_held_aligned;
     /* What a rollback's commit frees, which the commit after it finds
      * available: credited against the reserve this epoch keeps. */
@@ -819,8 +820,8 @@ static uint64_t fs_nodes_to_groups(uint64_t nodes)
 }
 
 /* Whole groups a commit writing `nodes` single nodes and `units` units
- * may break, with `holes` clear nodes in groups not whole at the epoch's
- * start (stm_bootstrap_avail). */
+ * may break, with `holes` nodes it takes first in groups not whole at the
+ * epoch's start (stm_bootstrap_avail). */
 static uint64_t fs_commit_groups(uint64_t nodes, uint64_t units,
                                  uint64_t holes)
 {
@@ -948,8 +949,11 @@ static bool fs_admit_fits(const stm_fs *fs, const stm_sync_store_growth *g,
     uint64_t need_n = fs_sat_add(engines, fs_sat_mul(units, 8u));
     /* The holes are the commit's alone: the reserve is held in whole
      * groups (the commit's floor), as nothing says which holes the commit
-     * leaves. */
-    uint64_t need_g = fs_commit_groups(engines, units, fs->admit_avail_h);
+     * leaves. They are every node of a group not whole: a commit that needs
+     * the ones the last commit freed fills (fs_commit_fills). */
+    uint64_t need_g = fs_commit_groups(engines, units,
+                                       fs->admit_avail_n -
+                                       8u * fs->admit_avail_g);
     uint64_t have_n = fs->admit_avail_n > rn ? fs->admit_avail_n - rn : 0;
     uint64_t have_g = fs->admit_avail_g > rg ? fs->admit_avail_g - rg : 0;
     return need_n <= have_n && need_g <= have_g;
@@ -3198,6 +3202,20 @@ static void fs_admit_reset(stm_fs *fs)
     free(ids);
 }
 
+/* Whether the epoch's commit, to leave `groups` whole groups, needs the holes
+ * the last commit freed too. */
+static bool fs_commit_fills(stm_fs *fs, uint64_t groups)
+{
+    pthread_mutex_lock(&fs->admit_mu);
+    const uint64_t units = fs_admit_units(fs, &fs->admit_growth,
+                                          fs->admit_engines);
+    const uint64_t need = fs_commit_groups(fs->admit_engines, units,
+                                           fs->admit_avail_h);
+    const bool fills = fs_sat_add(need, groups) > fs->admit_avail_g;
+    pthread_mutex_unlock(&fs->admit_mu);
+    return fills;
+}
+
 /* The deletes' reserve the next commit keeps, when it is a growing one. */
 static void fs_meta_reserve(stm_fs *fs, bool credit, uint64_t *out_nodes,
                             uint64_t *out_groups, uint64_t *out_units)
@@ -3361,7 +3379,8 @@ static stm_status fs_sync_commit(stm_fs *fs)
     }
     fs_admit_check(fs, false);
 #endif
-    stm_status s = stm_sync_commit_floored(fs->sync, nodes, groups);
+    stm_status s = stm_sync_commit_floored(fs->sync, nodes, groups,
+                                           fs_commit_fills(fs, groups));
     if (s == STM_OK) {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
         fs_admit_check(fs, true);

@@ -260,7 +260,11 @@ store growth to whole-store units (`stm_sync_meta_store_units`), and
 admits all or nothing: the epoch's engines' bounds plus eight nodes per
 store unit must fit the available nodes, and the whole groups they can
 break (`fs_commit_groups`: units, plus a group per eight single nodes
-past the holes) must fit the whole groups.
+past the holes) must fit the whole groups. The holes are every available
+node of a group not whole, those the last commit freed with them. A commit
+whose groups would not do with the clear ones alone fills
+(`fs_commit_fills`, `stm_bootstrap_commit_fill`): on a nearly full area most
+holes are the last commit's frees, and an op was refused beside them.
 
 What is dropped (extent records, engine nodes) can add to the snapshots' dead
 lists, and those are bounded: the epoch's drops count for no more than the

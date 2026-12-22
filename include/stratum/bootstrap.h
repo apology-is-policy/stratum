@@ -412,6 +412,16 @@ void stm_bootstrap_commit_set_floor(stm_bootstrap *a, uint64_t nodes,
                                     uint64_t groups);
 
 /*
+ * The armed commit's one-node reserves take the PENDING nodes of groups not
+ * whole before they break a whole group, and wait for the readers that pin
+ * them as a full reserve does. For a commit with too few whole groups for
+ * less: the others leave what the last commit freed alone for one more, as
+ * the uberblock before it names those nodes still. Reset as the floor is; a
+ * no-op outside an armed window.
+ */
+void stm_bootstrap_commit_fill(stm_bootstrap *a);
+
+/*
  * The nodes and whole groups available: inside an armed window, what the
  * commit may still reserve (its floor not subtracted); outside one, what a
  * commit targeting `next_target_gen` would start with (PENDING entries
@@ -424,7 +434,8 @@ void stm_bootstrap_commit_set_floor(stm_bootstrap *a, uint64_t nodes,
  * group, and each whole group one breaks then serves eight; an eight-node
  * reserve takes eight such nodes or one whole group. So `s` one-node and
  * `u` eight-node reserves break at most u + ceil(max(0, s - holes) / 8)
- * whole groups.
+ * whole groups. In a commit that fills (stm_bootstrap_commit_fill) every
+ * node of a group not whole is such a hole: nodes - 8 * groups of them.
  */
 STM_MUST_USE
 stm_status stm_bootstrap_avail(stm_bootstrap *a, uint64_t next_target_gen,
