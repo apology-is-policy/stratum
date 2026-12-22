@@ -2837,6 +2837,24 @@ STM_TEST(inode_no_small_sweep_tries_again_in_an_epoch) {
     oi_down(idx);
 }
 
+/* A rollback has the list made anew: what a sweep had tried is on it as if
+ * nobody had. Each is offered once all the same, and the sweep that had
+ * nothing else left does not wait for the ones that begin after that. */
+STM_TEST(inode_a_list_made_anew_offers_each_once) {
+    stm_inode_index *idx = oi_left(1u);
+    stm_inode_left_sweep a = { .full = true }, b = { .full = true };
+    STM_ASSERT_EQ(oi_take(idx, &a), (uint64_t)1);
+    oi_settle(idx, &a, STM_INODE_LEFT_STAYS);
+    STM_ASSERT_EQ(oi_offer(idx, &a), (uint64_t)0);
+    stm_inode_dsstate_invalidate(idx, 1);
+    STM_ASSERT_EQ(oi_take(idx, &b), (uint64_t)1);
+    STM_ASSERT_EQ(oi_offer(idx, &a), (uint64_t)0);
+    oi_settle(idx, &b, STM_INODE_LEFT_STAYS);
+    STM_ASSERT_EQ(oi_offer(idx, &b), (uint64_t)0);
+    STM_ASSERT_TRUE(stm_inode_left_any(idx));
+    oi_down(idx);
+}
+
 static stm_status oi_scan_fails(uint64_t ds, void *arg)
 {
     STM_ASSERT_EQ(ds, (uint64_t)1);

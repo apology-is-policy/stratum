@@ -1143,6 +1143,85 @@ STM_TEST(fs_an_op_refused_beside_a_free_waits_for_it) {
     fo_down(&x);
 }
 
+typedef struct {
+    const fo   *x;
+    uint64_t    first, second;
+    bool        closes;         /* `second`, as the sweep has `first` */
+    atomic_bool in, go;
+    atomic_uint tries;          /* of `second` */
+} fo_pair;
+
+static void *fo_pair_close(void *arg)
+{
+    const fo_pair *p = arg;
+    fo_close(p->x, p->second);
+    return NULL;
+}
+
+/* `first` stays; `second` does the first time, unless its close frees it. */
+static stm_status fo_pair_hook(uint64_t ino, void *arg)
+{
+    fo_pair *p = arg;
+    if (ino == p->second)
+        return atomic_fetch_add(&p->tries, 1u) == 0u && !p->closes ? STM_EIO
+                                                                   : STM_OK;
+    if (atomic_exchange(&p->in, true)) return STM_EIO;
+    if (p->closes) {
+        pthread_t t;
+        STM_ASSERT_EQ(pthread_create(&t, NULL, fo_pair_close, p), 0);
+        STM_ASSERT_EQ(pthread_join(t, NULL), 0);
+    } else {
+        (void)fo_wait(&p->go, 20000);
+    }
+    return STM_EIO;
+}
+
+/* An orphan the sweep listed is gone as it comes to it, by the last close of
+ * one who opened it since: that is room as well. */
+STM_TEST(fs_what_a_close_freed_before_the_sweep_came_counts) {
+    static fo_left l;
+    fo x = fo_left_up("fo_gone", &l, 2u);
+    static fo_pair p;
+    p = (fo_pair){ .x = &x, .first = l.o[0], .second = l.o[1],
+                   .closes = true };
+    fo_open(&x, p.second);
+    stm_fs_set_orphan_free_hook_for_test(x.fs, fo_pair_hook, &p);
+    STM_ASSERT_OK(fo_refused_op(&x));
+    STM_ASSERT_TRUE(fo_is_orphan(&x, p.first));
+    fo_assert_gone(&x, p.second);
+    STM_ASSERT_EQ(atomic_load(&p.tries), 1u);
+    fo_down(&x);
+}
+
+/* One an op's own small sweep could not free without a commit is still to be
+ * tried by the refused op that began before it. */
+STM_TEST(fs_a_refused_op_tries_what_a_small_sweep_put_back) {
+    fo x = fo_up("fo_put_back", 0);
+    STM_ASSERT_OK(fo_create(&x, x.root, "f", NULL));
+    static fo_pair p;
+    p = (fo_pair){ .x = &x };
+    p.first  = fo_orphan(&x, "o1", 0, /*listed=*/false);
+    p.second = fo_orphan(&x, "o2", 0, /*listed=*/false);
+    stm_fs_fail_next_inode_free_for_test(x.fs, STM_EIO);
+    fo_close(&x, p.first);
+    stm_fs_fail_next_inode_free_for_test(x.fs, STM_EIO);
+    fo_close(&x, p.second);
+    stm_fs_set_orphan_free_hook_for_test(x.fs, fo_pair_hook, &p);
+    static fo_beside b;
+    b = (fo_beside){ .x = &x };
+    fo_beside_start(&b);
+    STM_ASSERT_TRUE(fo_wait(&p.in, 20000));
+    STM_ASSERT_OK(fo_create(&x, x.root, "a", NULL));
+    STM_ASSERT_EQ(atomic_load(&p.tries), 1u);
+    STM_ASSERT_TRUE(fo_is_orphan(&x, p.second));
+    atomic_store(&p.go, true);
+    STM_ASSERT_EQ(pthread_join(b.t, NULL), 0);
+    STM_ASSERT_OK(b.s);
+    STM_ASSERT_EQ(atomic_load(&p.tries), 2u);
+    STM_ASSERT_FALSE(fo_still(&x, p.second));
+    fo_down(&x);
+}
+
 static void fo_since_hook(uint64_t ds, uint64_t ino, bool frees, void *arg)
 {
     (void)ds; (void)ino; (void)frees;
@@ -1558,12 +1637,16 @@ STM_TEST(fs_a_write_on_a_full_metadata_area_finds_what_a_crash_left) {
     fo_full_meta_leg("fo_full_write", FO_WRITE);
 }
 
-/* Heavy orphans on a full area, where a free has no room before a commit:
- * the last close of one an op could not free either commits for it, and so
- * does an unlink's own sweep, once. */
-STM_TEST(fs_a_full_metadata_area_frees_an_orphan_by_a_commit) {
+static void fo_count_hook(bool in, void *arg)
+{
+    if (in) atomic_fetch_add((atomic_uint *)arg, 1u);
+}
+
+/* Unlinked files closed one after another on a full area: each goes at its
+ * close. And an unlink's own sweep frees what a crash left there. */
+STM_TEST(fs_a_full_metadata_area_frees_each_file_at_its_close) {
     fo x = fo_up("fo_full_close", UINT64_C(4) * 1024u * 1024u);
-    enum { HEAVY = 4 };
+    enum { HEAVY = 24, OPEN = 20 };
     uint64_t o[HEAVY];
     for (unsigned i = 0; i < HEAVY; i++) {
         char nm[32];
@@ -1572,23 +1655,49 @@ STM_TEST(fs_a_full_metadata_area_frees_an_orphan_by_a_commit) {
     }
     STM_ASSERT_OK(stm_fs_commit(x.fs));
     (void)fo_fill_meta(&x);
-    fo_close(&x, o[0]);
-    fo_assert_gone(&x, o[0]);
+    for (unsigned i = 0; i < OPEN; i++) {
+        fo_close(&x, o[i]);
+        fo_assert_gone(&x, o[i]);
+    }
     STM_ASSERT_FALSE(stm_inode_left_any(fo_iidx(&x)));
 
     (void)fo_fill_meta(&x);
     fo_remount(&x);
     STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("f-0")));
     unsigned left = 0;
-    for (unsigned i = 1; i < HEAVY; i++) left += fo_still(&x, o[i]);
-    fprintf(stderr, "%u of %u left by one unlink\n", left, HEAVY - 1u);
-    STM_ASSERT_TRUE(left < HEAVY - 1u);
+    for (unsigned i = OPEN; i < HEAVY; i++) left += fo_still(&x, o[i]);
+    STM_ASSERT_TRUE(left < (unsigned)(HEAVY - OPEN));
     fo_down(&x);
 }
 
-static void fo_count_hook(bool in, void *arg)
-{
-    if (in) atomic_fetch_add((atomic_uint *)arg, 1u);
+/* A close whose free has no room before a commit runs one, and so does an
+ * op's own sweep. */
+STM_TEST(fs_a_close_and_a_sweep_commit_for_the_room_to_free) {
+    fo x = fo_up("fo_commits", 0);
+    atomic_uint commits = 0;
+    uint64_t o = fo_orphan(&x, "o", 20000, /*listed=*/false);
+    stm_fs_set_pressure_hook_for_test(x.fs, fo_count_hook, &commits);
+    stm_fs_refuse_admissions_for_test(x.fs, 1u);
+    fo_close(&x, o);
+    fo_assert_gone(&x, o);
+    STM_ASSERT_EQ(atomic_load(&commits), 1u);
+
+    o = fo_orphan(&x, "o", 20000, /*listed=*/false);
+    fo_remount(&x);
+    stm_fs_set_pressure_hook_for_test(x.fs, fo_count_hook, &commits);
+    stm_fs_refuse_admissions_for_test(x.fs, 2u);        /* the create, too */
+    STM_ASSERT_OK(fo_create(&x, x.root, "a", NULL));
+    STM_ASSERT_FALSE(fo_still(&x, o));
+    STM_ASSERT_EQ(atomic_load(&commits), 3u);
+
+    /* One that stayed for want of room had its commit. */
+    o = fo_orphan(&x, "p", 20000, /*listed=*/true);
+    stm_fs_refuse_admissions_for_test(x.fs, 2u);
+    STM_ASSERT_OK(fo_create(&x, x.root, "b", NULL));
+    STM_ASSERT_EQ(atomic_load(&commits), 4u);
+    STM_ASSERT_FALSE(fo_still(&x, o));
+    stm_fs_refuse_admissions_for_test(x.fs, 0u);
+    fo_down(&x);
 }
 
 /* The commits `n` creates run for want of room. */
