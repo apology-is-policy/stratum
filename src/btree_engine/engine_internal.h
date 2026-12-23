@@ -27,6 +27,11 @@
  * node.c eng_split_leaf / eng_split_internal. */
 #define ENG_MAX_ITEM_BYTES   STM_BTREE_ENGINE_MAX_ENTRY_BYTES
 
+/* What the cut at the tree's end leaves in the left leaf (eng_split_leaf).
+ * A tenth stays free, so a few later inserts between those keys do not
+ * split the leaf again at once. */
+#define ENG_LEAF_TAIL_FILL   (ENG_PAYLOAD_CAP / 10u * 9u)
+
 /* Descent / recursion depth cap. A real metadata tree is depth < 10;
  * 32 is generous headroom and a hard stop against a corrupt on-disk
  * tree whose nodes form a cycle. */
@@ -1019,11 +1024,17 @@ void eng_internal_splice(eng_node *n, uint32_t at,
                           uint8_t *sep_key, uint32_t sep_len,
                           eng_node *right_child);
 
+/* True iff `key` is the leaf's last key. */
+bool eng_leaf_ends_with(const eng_node *n, const void *key, size_t key_len);
+
 /* Split an over-cap node into itself (left) + a fresh right sibling,
  * yielding the separator key (malloc'd; ownership to caller). On
- * STM_ENOMEM the node is left intact (over-cap but complete). */
+ * STM_ENOMEM the node is left intact (over-cap but complete).
+ * `at_tail`: `n` is the tree's rightmost leaf and the entry that filled
+ * it is its last one -- keys that ascend. The left leaf then stays nearly
+ * full (ENG_LEAF_TAIL_FILL); any other split is balanced. */
 STM_MUST_USE
-stm_status eng_split_leaf(eng_node *n, eng_node **out_right,
+stm_status eng_split_leaf(eng_node *n, bool at_tail, eng_node **out_right,
                            uint8_t **out_sep_key, uint32_t *out_sep_len);
 STM_MUST_USE
 stm_status eng_split_internal(eng_node *n, eng_node **out_right,
@@ -1083,11 +1094,13 @@ uint8_t   *eng_internal_unsplice(eng_node *n, uint32_t at, uint32_t *out_len);
  * round-tracked, superseded ones recorded for single-node EBR retire
  * at publish, and the failure contract changes to "discard the round"
  * (the published tree is byte-untouched — no invalidate needed).
+ *
+ * `last`: no node of the tree lies to the right of `node` on its level.
  */
 typedef struct eng_mini_ctx eng_mini_ctx;
 STM_MUST_USE
 stm_status eng_flush_node(stm_btree_engine *eng, eng_node *node,
-                           uint32_t depth, eng_split_vec *vec,
+                           uint32_t depth, bool last, eng_split_vec *vec,
                            eng_mini_ctx *cow);
 
 /* ========================================================================= */

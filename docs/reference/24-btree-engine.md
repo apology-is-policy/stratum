@@ -807,6 +807,26 @@ to O(n²): it freezes a near-full left node that re-splits on the very
 next insert. The regression test `engine_many_descending` pins the
 balanced behaviour.)
 
+**The cut at the tree's end.** Ascending keys never come back to the left
+half, so a balanced split would leave every leaf half empty for good.
+When the entry that overfills a leaf is its last one and the leaf is the
+tree's rightmost, `eng_split_leaf(at_tail)` leaves the left leaf nine
+tenths full (`ENG_LEAF_TAIL_FILL`; the free tenth takes a few later
+inserts between those keys). The descents carry whether a node is the
+rightmost of its level (`last`), and inside a flush the siblings split off
+a node so far count (`flush_family_last`). Nowhere else: a leaf in the
+middle of the tree could be cut again after every tenth of a leaf, which
+is more splits than the commit bound allows for. With the cut at the end
+the bound holds as it stands; the argument is at
+`ENG_LEAF_RESPLIT_BYTES`. The new last leaf starts a tenth full, which is
+under the merge's quarter, so a commit that rewrites it measures its left
+neighbour; the two never fit together, and nothing merges. A million
+ascending records of 8 + 16 bytes take 38 bytes each on the device; with
+balanced splits it was 67.
+Tests: `engine_ascending_keys_fill_their_leaves` (every way an entry
+reaches a leaf, the exact count of leaves),
+`engine_commit_bound_holds_behind_a_nearly_full_leaf`.
+
 The 2-way split is **always sufficient and always well-formed** because
 `STM_BTREE_ENGINE_MAX_ENTRY_BYTES` bounds every entry at `cap/3`:
 

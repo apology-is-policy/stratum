@@ -220,7 +220,8 @@ chain into the root's message buffer, down one level per size-triggered flush, a
 - **Leaves:** about 59 inodes or 120 extents.
 - **Consolidation:** a writer that leaves the chain 8 deltas deep tries, inline and only if the locks are free,
   to fold it into a fresh root.
-- **Splits:** byte-balanced. There is no rightmost optimisation, so ascending inserts leave leaves half full.
+- **Splits:** byte-balanced, but for one: when the last key of the tree's rightmost leaf overfills it, the left leaf keeps
+  nine tenths. So ascending inserts leave leaves nine tenths full; other orders leave them half to two thirds full.
 - **Delete and merge:** after its drain, a commit merges each node it rewrites that is under a quarter full into an
   adjacent sibling when the pair fits in three quarters (an empty node folds into any sibling it fits), and a root
   left with one child gives way to it, so a tree's node count and height fall as its keys go. A merge writes its
