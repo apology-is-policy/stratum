@@ -293,7 +293,8 @@ static void ti_count_reads(void *ctx, bool is_write, uint64_t offset, size_t len
 
 /* One record among thousands changes: one path is written, and a commit with
  * nothing to say writes nothing. Of the leaves only those the last commit
- * wrote are still in memory. */
+ * wrote are still in memory: a check would load them all, so there is none
+ * before the end. */
 STM_TEST(tree_image_writes_what_was_touched) {
     ti_env e;
     ti_open(&e, "touched", 1);
@@ -316,7 +317,6 @@ STM_TEST(tree_image_writes_what_was_touched) {
         if (i == 0 || i % 2u == 1u) STM_ASSERT_EQ(reads, 0u);
         else                        STM_ASSERT_TRUE(reads >= 1u);
         ti_land(&e, &r);
-        STM_ASSERT_OK(stm_tree_image_check(&e.im));
         ti_no_leak(&e);
         stm_tree_image_root same;
         STM_ASSERT_OK(ti_flush(&e, &same));
@@ -324,6 +324,20 @@ STM_TEST(tree_image_writes_what_was_touched) {
         STM_ASSERT_EQ(memcmp(&same, &r, sizeof r), 0);
         ti_land(&e, &same);
     }
+    STM_ASSERT_OK(stm_tree_image_check(&e.im));
+    ti_close(&e);
+}
+
+/* The notes take the memory of the keys, not of the touches. */
+STM_TEST(tree_image_notes_a_key_once) {
+    ti_env e;
+    ti_open(&e, "once", 5);
+    for (uint32_t id = 0; id < TI_KEYS; id++) ti_set(&e, id, true);
+    ti_commit(&e);
+    for (uint32_t i = 0; i < 100000u; i++) ti_set(&e, i * 7u % 40u, i % 3u != 0);
+    STM_ASSERT_FALSE(e.im.all);
+    STM_ASSERT_TRUE(e.im.touched.cap <= 128u);
+    ti_commit(&e);
     ti_close(&e);
 }
 
@@ -376,6 +390,32 @@ STM_TEST(tree_image_without_memory_writes_everything) {
         ti_no_leak(&e);
         ti_commit(&e);
     }
+    ti_close(&e);
+}
+
+/* The first commit of an image fails at each allocation in turn, the last of
+ * them after its nodes are written: none of them stays allocated. */
+STM_TEST(tree_image_without_memory_at_every_step) {
+    ti_env e;
+    ti_open(&e, "step", 6);
+    for (uint32_t id = 0; id < TI_KEYS; id++) ti_set(&e, id, true);
+    int64_t steps = 0;
+    stm_tree_image_root r;
+    for (;; steps++) {
+        STM_ASSERT_TRUE(steps < 64);
+        stm_tree_image_close(&e.im);
+        ti_place(&e);
+        stm_tree_image_fail_alloc_for_test(steps);
+        stm_status s = ti_flush(&e, &r);
+        stm_tree_image_fail_alloc_for_test(-1);
+        if (s == STM_OK) break;
+        STM_ASSERT_EQ(s, STM_ENOMEM);
+        ti_no_leak(&e);
+    }
+    STM_ASSERT_TRUE(steps > 4);
+    ti_land(&e, &r);
+    STM_ASSERT_OK(stm_tree_image_check(&e.im));
+    ti_no_leak(&e);
     ti_close(&e);
 }
 
