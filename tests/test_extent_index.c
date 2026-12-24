@@ -824,7 +824,8 @@ static void ex_commit_tree(uint64_t gen)
 }
 
 /* A lookup reads the records that start within 128 KiB before its offset, not the
- * file: 33 of one block, 2 of 128 KiB, however many the file has. */
+ * file: 33 of one block, 2 of 128 KiB, however many the file has. Where none starts
+ * there it looks back 1 MiB: here past the end of the file of 128 KiB records. */
 STM_TEST(ex_a_lookup_reads_what_lies_near_its_offset) {
     enum { RECORDS = 1024 };
     static const uint64_t LEN[] = { 4096u, 128u * 1024u };
@@ -847,8 +848,9 @@ STM_TEST(ex_a_lookup_reads_what_lies_near_its_offset) {
                 STM_ASSERT_EQ(s, i < RECORDS ? STM_OK : STM_ENOENT);
                 if (s == STM_OK) STM_ASSERT_EQ(e.off, i * LEN[f]);
                 STM_ASSERT_TRUE(read >= 1u);
-                STM_ASSERT_TRUE(read <= 128u * 1024u / LEN[f] + 1u);
-                if (read > most) most = read;
+                const bool wider = f == 1u && i == RECORDS;
+                STM_ASSERT_TRUE(read <= (wider ? 1024u : 128u) * 1024u / LEN[f] + 1u);
+                if (!wider && read > most) most = read;
             }
         }
         STM_ASSERT_EQ(most, 33u);

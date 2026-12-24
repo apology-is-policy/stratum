@@ -633,11 +633,16 @@ static void rb_credit_pool(stm_fs **out_fs, uint64_t *d, uint64_t *droot,
     *msgs = ds_msgs_at_rest(fs, *d);
     STM_ASSERT(*msgs > 0u);
     STM_ASSERT_OK(stm_fs_create_snapshot(fs, *d, "s", 1, snap));
-    /* The live tree rewrites much of itself. */
+    /* The live tree rewrites much of itself: a new file's inode stands behind all
+     * the others, so files from end to end of the tree change their mode too. */
     for (unsigned i = 0; i < rewrites; i++) {
         int nl = snprintf(nm, sizeof nm, "h%u", i);
         STM_ASSERT_OK(stm_fs_create_file(fs, *d, *droot, (const uint8_t *)nm,
                                          (uint8_t)nl, 0644u, 0, 0, &ino));
+        nl = snprintf(nm, sizeof nm, "f%u", i * 5000u / rewrites);
+        STM_ASSERT_OK(stm_fs_lookup(fs, *d, *droot, (const uint8_t *)nm,
+                                    (uint8_t)nl, &ino));
+        STM_ASSERT_OK(stm_fs_chmod(fs, *d, ino, 0600u));
     }
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_EQ(ds_msgs_at_rest(fs, *d), 0u);
