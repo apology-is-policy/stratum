@@ -808,6 +808,8 @@ STM_TEST(tree_image_what_is_due_costs_its_own_leaves) {
     ti_set(&e, 1u, false);
     const stm_tree_image_claim one = { .edits = 1u, .leaves = 1u };
     const uint64_t bound = stm_tree_image_size_bound(&z, &one);
+    stm_tree_image_size after, now;
+    (void)stm_tree_image_size_after(&z, &one, &after);
     const stm_tree_image_claim anywhere = { .edits = 1u };
     STM_ASSERT_EQ(bound, stm_tree_image_size_bound(&z, &anywhere));
     const stm_tree_image_claim apart = { .edits = 9u }, beside = { .edits = 9u, .leaves = 1u };
@@ -817,6 +819,49 @@ STM_TEST(tree_image_what_is_due_costs_its_own_leaves) {
     stm_test_info("%llu nodes written, at most %llu",
                   (unsigned long long)e.im.last_nodes, (unsigned long long)bound);
     STM_ASSERT_TRUE(e.im.last_nodes > DUE / 2u && e.im.last_nodes <= bound);
+    /* It is settled then, and the flush after that one does not pay for it. */
+    STM_ASSERT_OK(stm_tree_image_measure(&e.im, TI_VAL_MAX, &now));
+    STM_ASSERT_EQ(now.due, 0u);
+    STM_ASSERT_EQ(after.due, 0u);
+    STM_ASSERT_EQ(after.all, now.all);
+    ti_close(&e);
+}
+
+static void ti_set_long(ti_env *e, uint32_t id)
+{
+    while (ti_value(id, e->next_ver, e->x->val) != TI_VAL_MAX) e->next_ver++;
+    ti_set(e, id, true);
+}
+
+/* A record out of line takes less of its leaf than the longest that stays in it,
+ * and nodes of its own each time it is written, also when it gets no longer. */
+STM_TEST(tree_image_records_out_of_line_are_priced) {
+    enum { LONG = 48 };
+    ti_env e;
+    ti_open(&e, "outofline", 12u);
+    stm_tree_image_size z, after;
+    STM_ASSERT_OK(stm_tree_image_measure(&e.im, TI_VAL_MAX, &z));
+    uint64_t most = 0;
+    for (size_t len = 0; len <= TI_VAL_MAX; len++) {
+        const uint64_t takes = stm_btree_engine_leaf_bytes(8u, len);
+        if (takes > most) most = takes;
+    }
+    STM_ASSERT_TRUE(most > stm_btree_engine_leaf_bytes(8u, TI_VAL_MAX));
+    STM_ASSERT_EQ(z.rec_bytes, most);
+    STM_ASSERT_TRUE(z.rec_spill > 0u);
+    for (uint32_t id = 0; id < LONG; id++) ti_set_long(&e, id);
+    ti_commit(&e);
+    STM_ASSERT_OK(stm_tree_image_measure(&e.im, TI_VAL_MAX, &z));
+    e.claim = (stm_tree_image_claim){0};
+    for (uint32_t id = 0; id < LONG; id++) ti_set_long(&e, id);
+    STM_ASSERT_TRUE(e.claim.adds == 0u && e.claim.edits == LONG);
+    const uint64_t bound = stm_tree_image_size_bound(&z, &e.claim);
+    STM_ASSERT_EQ(stm_tree_image_size_after(&z, &e.claim, &after), 0u);
+    const size_t had = e.im.nodes.n;
+    ti_commit(&e);
+    STM_ASSERT_TRUE(e.im.last_nodes > LONG * z.rec_spill);
+    STM_ASSERT_TRUE(e.im.last_nodes <= bound);
+    STM_ASSERT_EQ(e.im.nodes.n, had);
     ti_close(&e);
 }
 
