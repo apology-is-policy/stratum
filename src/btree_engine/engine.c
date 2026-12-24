@@ -4069,6 +4069,42 @@ stm_status stm_btree_engine_commit_abort(stm_btree_engine *eng)
     return s;
 }
 
+static void drop_leaves_under(eng_node *n, uint64_t before_gen, uint32_t depth)
+{
+    if (depth > ENG_MAX_DEPTH) return;
+    for (uint32_t i = 0; i < n->n_pivots + 1u; i++) {
+        eng_node *c = n->children[i].mem;
+        if (!c) continue;
+        if (!c->is_leaf) {
+            drop_leaves_under(c, before_gen, depth + 1u);
+        } else if (!c->dirty && c->paddr != 0 && c->gen < before_gen) {
+            n->children[i].mem = NULL;
+            eng_node_free(c);
+        }
+    }
+}
+
+stm_status stm_btree_engine_drop_leaves(stm_btree_engine *eng,
+                                        uint64_t before_gen)
+{
+    if (!eng) return STM_EINVAL;
+    pthread_mutex_lock(&eng->serial_mu);
+    pthread_mutex_lock(&eng->commit_mu);
+    stm_status s = STM_OK;
+    if (eng->pending.active) {
+        s = STM_EBUSY;
+    } else if (atomic_load_explicit(&eng->concurrent_regime,
+                                    memory_order_acquire)) {
+        s = STM_ENOTSUPPORTED;
+    } else if (eng->root && !eng->root->is_leaf) {
+        cache_reset(eng);                   /* it may name a leaf that goes */
+        drop_leaves_under(eng->root, before_gen, 0);
+    }
+    pthread_mutex_unlock(&eng->commit_mu);
+    pthread_mutex_unlock(&eng->serial_mu);
+    return s;
+}
+
 stm_status stm_btree_engine_commit(stm_btree_engine *eng, uint64_t gen,
                                     uint64_t *out_root_paddr,
                                     uint8_t out_root_csum[32])

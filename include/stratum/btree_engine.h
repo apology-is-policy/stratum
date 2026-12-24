@@ -771,6 +771,17 @@ STM_MUST_USE
 stm_status stm_btree_engine_commit_abort(stm_btree_engine *eng);
 
 /*
+ * Give back the memory of every clean leaf below the root that was written
+ * before generation `before_gen` (UINT64_MAX: of every one). It is read again
+ * when it is wanted. For an engine that one thread uses at a time and that has
+ * never taken a _concurrent write: nobody may be reading a leaf that goes.
+ * STM_ENOTSUPPORTED after a _concurrent write, STM_EBUSY during an
+ * un-finalized commit flush, STM_EINVAL on NULL.
+ */
+stm_status stm_btree_engine_drop_leaves(stm_btree_engine *eng,
+                                        uint64_t before_gen);
+
+/*
  * Return the current durable root triple. STM_EINVAL if the tree has
  * never been committed (a freshly created tree has no durable root),
  * STM_EBUSY during an un-finalized commit flush.
