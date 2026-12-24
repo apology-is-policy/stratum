@@ -47,6 +47,10 @@ void stm_alloc_fail_next_free_for_test(stm_alloc *a, unsigned n,
  */
 void stm_alloc_fail_next_ref_for_test(stm_alloc *a, unsigned n,
                                       stm_status fail);
+
+/* How often the sorted set and the filter over the ranges were built: each
+ * time reads every range. */
+uint64_t stm_alloc_accel_builds_for_test(stm_alloc *a);
 #endif
 
 #ifdef __cplusplus

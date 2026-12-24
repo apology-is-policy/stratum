@@ -826,6 +826,53 @@ STM_TEST(alloc_lookup_fast_path_stays_correct) {
     unlink(g_tmp_path);
 }
 
+/* A lookup reads no range but its own: beside changes the tree answers it, with
+ * the filter left as old as it is, and an old filter says nothing. */
+STM_TEST(alloc_a_lookup_beside_changes_builds_no_filter) {
+    enum { RUNS = 64 };
+    make_tmp("lookchg");
+    stm_bdev  *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    uint64_t p[2 * RUNS];
+    for (unsigned i = 0; i < RUNS; i++)
+        STM_ASSERT_OK(stm_alloc_reserve(a, 2u, 0, &p[i]));
+    bool in = false;
+    STM_ASSERT_OK(stm_alloc_is_allocated(a, p[0], &in));
+    STM_ASSERT_TRUE(in);
+    STM_ASSERT_EQ(stm_alloc_accel_builds_for_test(a), 1u);
+
+    uint64_t len = 0;
+    uint32_t rc = 0;
+    for (unsigned i = 0; i < RUNS; i++) {
+        STM_ASSERT_OK(stm_alloc_reserve(a, 2u, 0, &p[RUNS + i]));
+        STM_ASSERT_OK(stm_alloc_lookup(a, p[RUNS + i], &len, &rc));
+        STM_ASSERT_EQ(len, 2u);
+        STM_ASSERT_EQ(rc, 1u);
+        STM_ASSERT_OK(stm_alloc_free(a, p[i], 5u));
+        STM_ASSERT_OK(stm_alloc_lookup(a, p[i], &len, &rc));
+        STM_ASSERT_EQ(rc, 0u);
+        STM_ASSERT_ERR(stm_alloc_lookup(a, p[i] + 1u, NULL, NULL), STM_ENOENT);
+    }
+    STM_ASSERT_OK(ta_commit(a, 6u));
+    for (unsigned i = 0; i < 2u * RUNS; i++)
+        STM_ASSERT_EQ(stm_alloc_lookup(a, p[i], &len, &rc),
+                      i < RUNS ? STM_ENOENT : STM_OK);
+    STM_ASSERT_EQ(stm_alloc_accel_builds_for_test(a), 1u);
+
+    STM_ASSERT_OK(stm_alloc_is_allocated(a, p[0], &in));
+    STM_ASSERT_TRUE(!in);
+    for (unsigned i = 0; i < 2u * RUNS; i++) {
+        STM_ASSERT_EQ(stm_alloc_lookup(a, p[i], &len, &rc),
+                      i < RUNS ? STM_ENOENT : STM_OK);
+        STM_ASSERT_ERR(stm_alloc_lookup(a, p[i] + 1u, NULL, NULL), STM_ENOENT);
+    }
+    STM_ASSERT_EQ(stm_alloc_accel_builds_for_test(a), 2u);
+
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 STM_TEST(alloc_is_allocated_null_args) {
     make_tmp("isnull");
     stm_bdev  *d = open_fresh_device();

@@ -363,13 +363,14 @@ one engine node. A data write adds at least 32 KiB for the allocator and its roo
 
 ## 7. Space allocation
 
-**Data area.** The truth is an in-memory tree under one reader-writer lock, keyed by start block. Reserve is a **first-fit
+**Data area.** The truth is an in-memory tree under the allocator's one lock, keyed by start block. Reserve is a **first-fit
 scan from the start of the device**, with a minimum of 2 blocks to avoid unusable gaps. There is no equivalent of ZFS
 metaslabs or btrfs block groups.
 
 **Elias-Fano and xor filters** sit over the allocator's start blocks: a compressed sorted set and an xor8 filter with
 about 0.4% false positives. They are worth noting because they are unusual, and they are narrower than they sound: they
-accelerate **lookup and containment queries only**, never free-space search. They are rebuilt lazily after any reserve.
+accelerate **lookup and containment queries only**, never free-space search. A containment query builds them anew after
+a change; a lookup of one block does not, since that reads every range: the tree answers it until they are fresh again.
 
 **Deferred frees.** A free keeps its entry at refcount 0, and a later commit deletes it. Generations step by 2, so a block
 freed at generation `T` can be reused at `T + 2`. This is what keeps `(address, generation)`, and so the AEAD nonce, unique

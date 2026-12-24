@@ -386,9 +386,14 @@ buffer:
 stm_status stm_extent_lookup_at        (idx, ds, ino, off, *out_extent);
 stm_status stm_extent_lookup_by_paddr  (idx, paddr, *out_extent);
 stm_status stm_extent_iter             (idx, ds, ino, cb, ctx);
+stm_status stm_extent_iter_touching    (idx, ds, ino, off, end, cb, ctx);
 stm_status stm_extent_count            (idx, *out_count);
 stm_status stm_extent_count_for_ino    (idx, ds, ino, *out_count);
 ```
+
+`iter_touching` hands out the extents that overlap `[off, end)`, in the
+order of their offsets, and reads those and what lies near `off`: a write
+and a truncate look with it for the COLD extents they drop.
 
 `lookup_at` returns the extent covering `off` (any byte in `[e.off,
 e.off+e.len)`) or `STM_ENOENT` for a hole. `NoOverlapWithinIno`

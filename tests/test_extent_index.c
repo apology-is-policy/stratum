@@ -824,8 +824,9 @@ static void ex_commit_tree(uint64_t gen)
 }
 
 /* A lookup reads the records that start within 128 KiB before its offset, not the
- * file: 33 of one block, 2 of 128 KiB, however many the file has. Where none starts
- * there it looks back 1 MiB: here past the end of the file of 128 KiB records. */
+ * file: 33 of one block when asked at a block's first byte (32 at its last), 2 of
+ * 128 KiB, however many the file has. Where none starts there it looks back 1 MiB:
+ * here past the end of the file of 128 KiB records. */
 STM_TEST(ex_a_lookup_reads_what_lies_near_its_offset) {
     enum { RECORDS = 1024 };
     static const uint64_t LEN[] = { 4096u, 128u * 1024u };
@@ -838,12 +839,14 @@ STM_TEST(ex_a_lookup_reads_what_lies_near_its_offset) {
     for (ex_way w = EX_LOCKED; w < EX_WAYS; w++) {
         uint64_t most = 0;
         for (uint64_t f = 0; f < 2u; f++) {
-            for (uint64_t i = 0; i <= RECORDS; i += w == EX_FROZEN ? 128u : 16u) {
+            const uint64_t step = w == EX_FROZEN ? 64u : 8u;
+            for (uint64_t k = 0; k <= 2u * RECORDS / step + 1u; k++) {
+                const uint64_t i = k / 2u * step;
                 stm_extent_record e;
                 uint64_t next = 0;
                 const uint64_t was = stm_extent_lookup_visits_for_test();
-                const stm_status s = ex_ask(idx, w, f + 1u, i * LEN[f] + 4095u, &e,
-                                            &next);
+                const stm_status s = ex_ask(idx, w, f + 1u,
+                                            i * LEN[f] + (k % 2u) * 4095u, &e, &next);
                 const uint64_t read = stm_extent_lookup_visits_for_test() - was;
                 STM_ASSERT_EQ(s, i < RECORDS ? STM_OK : STM_ENOENT);
                 if (s == STM_OK) STM_ASSERT_EQ(e.off, i * LEN[f]);
@@ -926,6 +929,64 @@ STM_TEST(ex_every_lookup_answers_as_a_plain_array_does) {
         }
         STM_ASSERT_TRUE(asked[w] >= 1000u);
     }
+    ex_test_idx_close(idx);
+}
+
+typedef struct { const ex_run *want; size_t n, i; unsigned stop_at; } ex_touch;
+
+static bool ex_touch_cb(const stm_extent_record *e, void *arg)
+{
+    ex_touch *t = arg;
+    STM_ASSERT_TRUE(t->i < t->n);
+    STM_ASSERT_EQ(e->off, t->want[t->i].off);
+    STM_ASSERT_EQ(e->len, t->want[t->i].len);
+    STM_ASSERT_EQ(e->paddrs[0], t->want[t->i].paddr);
+    t->i++;
+    return t->i != t->stop_at;
+}
+
+/* The records that overlap a range, all of them and no other, whichever edges it
+ * has: in a file with holes and with neighbours that touch, beside other files. */
+STM_TEST(ex_a_range_hands_out_the_records_it_touches) {
+    static const ex_run r[] = {
+        { 8192u, 4096u, 1u },            { 12288u, 65536u, 2u },
+        { 0x100000u, 0xFFF000u, 3u },    { 0x10FF000u, 4096u, 4u },
+        { 0x3000000u, 131072u, 5u },
+    };
+    enum { N = sizeof r / sizeof r[0] };
+    stm_extent_index *idx = ex_test_idx(0);
+    for (size_t i = 0; i < N; i++)
+        STM_ASSERT_OK(EX_WRITE1(idx, 1, 6u, r[i].off, r[i].len, r[i].paddr, 0));
+    STM_ASSERT_OK(EX_WRITE1(idx, 1, 5u, 0u, 0xFFF000u, 90u, 0));
+    STM_ASSERT_OK(EX_WRITE1(idx, 1, 7u, 0u, 0xFFF000u, 91u, 0));
+
+    uint64_t at[3 * 2 * N + 2];
+    size_t na = 0, asked = 0;
+    at[na++] = 0u;
+    at[na++] = UINT64_MAX;
+    for (size_t i = 0; i < N; i++)
+        for (unsigned e = 0; e < 2u; e++)
+            for (int k = -1; k <= 1; k++)
+                at[na++] = r[i].off + (e ? r[i].len : 0u) + (uint64_t)(int64_t)k;
+    for (size_t x = 0; x < na; x++) {
+        for (size_t y = 0; y < na; y++) {
+            const uint64_t off = at[x], end = at[y];
+            size_t first = 0, n = 0;
+            while (first < N && r[first].off + r[first].len <= off) first++;
+            while (off < end && first + n < N && r[first + n].off < end) n++;
+            ex_touch t = { .want = r + first, .n = n };
+            STM_ASSERT_OK(stm_extent_iter_touching(idx, 1, 6u, off, end,
+                                                   ex_touch_cb, &t));
+            STM_ASSERT_EQ(t.i, n);
+            asked += off < end;
+        }
+    }
+    STM_ASSERT_TRUE(asked >= 400u);
+    ex_touch t = { .want = r, .n = N, .stop_at = 2u };
+    STM_ASSERT_OK(stm_extent_iter_touching(idx, 1, 6u, 0u, UINT64_MAX, ex_touch_cb, &t));
+    STM_ASSERT_EQ(t.i, 2u);
+    t = (ex_touch){ .want = r, .n = 0 };
+    STM_ASSERT_OK(stm_extent_iter_touching(idx, 9, 6u, 0u, UINT64_MAX, ex_touch_cb, &t));
     ex_test_idx_close(idx);
 }
 

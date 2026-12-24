@@ -2916,8 +2916,9 @@ stm_status stm_extent_lookup_by_paddr(const stm_extent_index *idx,
     return STM_OK;
 }
 
-stm_status stm_extent_iter(const stm_extent_index *idx,
-                              uint64_t dataset_id, uint64_t ino,
+/* stm_extent_iter, or with `range` the extents that overlap [range[0], range[1]). */
+static stm_status ex_iter_ino(const stm_extent_index *idx, uint64_t dataset_id,
+                              uint64_t ino, const uint64_t *range,
                               stm_extent_iter_cb cb, void *ctx) {
     if (!idx || !cb) return STM_EINVAL;
     if (dataset_id == 0 || ino == 0) return STM_EINVAL;
@@ -2931,7 +2932,9 @@ stm_status stm_extent_iter(const stm_extent_index *idx,
     }
 
     ex_collect_ctx c;
-    stm_status cs = ex_collect_in_ino_locked(m, dataset_id, ino, &c);
+    stm_status cs = range ? ex_collect_touching_locked(m, dataset_id, ino,
+                                                       range[0], range[1], &c)
+                          : ex_collect_in_ino_locked(m, dataset_id, ino, &c);
     if (cs != STM_OK) {
         must_unlock(lock);
         return cs;
@@ -2942,6 +2945,20 @@ stm_status stm_extent_iter(const stm_extent_index *idx,
     ex_collect_free(&c);
     must_unlock(lock);
     return STM_OK;
+}
+
+stm_status stm_extent_iter(const stm_extent_index *idx,
+                              uint64_t dataset_id, uint64_t ino,
+                              stm_extent_iter_cb cb, void *ctx) {
+    return ex_iter_ino(idx, dataset_id, ino, NULL, cb, ctx);
+}
+
+stm_status stm_extent_iter_touching(const stm_extent_index *idx,
+                                    uint64_t dataset_id, uint64_t ino,
+                                    uint64_t off, uint64_t end,
+                                    stm_extent_iter_cb cb, void *ctx) {
+    if (off >= end) return STM_OK;
+    return ex_iter_ino(idx, dataset_id, ino, (const uint64_t[2]){ off, end }, cb, ctx);
 }
 
 /* Hands the collected records to `cb`, in (ino, off) order as they came, and frees

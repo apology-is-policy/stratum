@@ -9501,9 +9501,9 @@ static size_t sync_replica_targets_locked(const stm_sync *s,
     return n;
 }
 
-/* P7-CAS-2: collect content_hashes of any COLD extent at (ds, ino)
- * overlapping a write target [range_off, range_off+range_len). The
- * write path's extent_overwrite drops every overlapping live extent
+/* P7-CAS-2: collect content_hashes of any COLD extent among those that
+ * stm_extent_iter_touching hands out for a write's target. The write
+ * path's extent_overwrite drops every overlapping live extent
  * (hot OR cold) and only returns HOT replica paddrs (cold extents
  * have n_replicas=0). For cold extents we additionally need to deref
  * the CAS index entry — that happens AFTER overwrite succeeds via
@@ -9519,17 +9519,11 @@ typedef struct {
 } cold_drop;
 
 typedef struct {
-    uint64_t   ds;
-    uint64_t   ino;
-    uint64_t   range_off;
-    uint64_t   range_len;
-    /* P7-CAS-4 R55 P2-2: when set, the cb captures ONLY extents whose
-     * `off >= range_off` (past-extents only, excluding the crossing
-     * extent that has off < range_off). Used by stm_sync_truncate's
-     * pre-Phase-2 tcox capture, where the crossing-cold extent's
-     * deref obligation is handled by the subsequent prefix write's
-     * own cox bookend — avoiding double-deref. */
-    bool       past_only;
+    /* P7-CAS-4 R55 P2-2: an extent that starts before `from` is left out.
+     * stm_sync_truncate's pre-Phase-2 tcox capture sets it to the new size:
+     * the crossing cold extent's deref is the subsequent prefix write's own
+     * cox bookend's, and must not be done twice. */
+    uint64_t   from;
     cold_drop *hashes;
     size_t     n_hashes;
     size_t     cap_hashes;
@@ -9538,15 +9532,7 @@ typedef struct {
 
 static bool cold_overlap_cb(const stm_extent_record *e, void *cx) {
     cold_overlap_ctx *ctx = cx;
-    if (e->dataset_id != ctx->ds || e->ino != ctx->ino) return true;
-    if (e->kind != STM_EXTENT_KIND_COLD) return true;
-    /* Range overlap: e in [e->off, e->off + e->len) overlaps
-     * [range_off, range_off + range_len) iff
-     *     e->off < range_off + range_len AND range_off < e->off + e->len. */
-    if (!(e->off < ctx->range_off + ctx->range_len)) return true;
-    if (!(ctx->range_off < e->off + e->len)) return true;
-    /* P7-CAS-4 R55 P2-2: past_only filter. */
-    if (ctx->past_only && e->off < ctx->range_off) return true;
+    if (e->kind != STM_EXTENT_KIND_COLD || e->off < ctx->from) return true;
 
     if (ctx->n_hashes == ctx->cap_hashes) {
         size_t new_cap = ctx->cap_hashes == 0 ? 8u : ctx->cap_hashes * 2u;
@@ -9985,12 +9971,11 @@ static stm_status sync_write_index_commit_locked(stm_sync *s,
      * Pre-scanning under our s->lock guarantees the overlap set
      * matches what extent_overwrite drops; the iter takes
      * extent_idx.lock briefly, no lock-graph cycle. */
-    cold_overlap_ctx cox = { .ds = dataset_id, .ino = ino,
-                              .range_off = off, .range_len = len,
-                              .err = STM_OK };
+    cold_overlap_ctx cox = { .err = STM_OK };
     if (s->cas_idx) {
-        stm_status its = stm_extent_iter(s->extent_idx, dataset_id, ino,
-                                            cold_overlap_cb, &cox);
+        stm_status its = stm_extent_iter_touching(s->extent_idx, dataset_id,
+                                                  ino, off, off + len,
+                                                  cold_overlap_cb, &cox);
         if (its != STM_OK || cox.err != STM_OK) {
             free(cox.hashes);
             sync_write_reserve_rollback(s, res);
@@ -11917,17 +11902,14 @@ stm_status stm_sync_truncate(stm_sync *s, uint64_t dataset_id, uint64_t ino,
     }
 
     /* The past extents' cold records, scanned before Phase 2's prefix write: that
-     * write's own bookend drops the crossing record (past_only keeps it out of
+     * write's own bookend drops the crossing record (`from` keeps it out of
      * this set), and it leaves extents at off >= new_size untouched, so the set
      * holds for the truncate-body bookend below. */
-    cold_overlap_ctx tcox = { .ds = dataset_id, .ino = ino,
-                                .range_off = new_size,
-                                .range_len = UINT64_MAX - new_size,
-                                .past_only = true,
-                                .err = STM_OK };
+    cold_overlap_ctx tcox = { .from = new_size, .err = STM_OK };
     if (s->cas_idx) {
-        stm_status its = stm_extent_iter(s->extent_idx, dataset_id, ino,
-                                            cold_overlap_cb, &tcox);
+        stm_status its = stm_extent_iter_touching(s->extent_idx, dataset_id,
+                                                  ino, new_size, UINT64_MAX,
+                                                  cold_overlap_cb, &tcox);
         if (its != STM_OK || tcox.err != STM_OK) {
             free(tcox.hashes);
             free(drop_idx_buf);
@@ -12120,13 +12102,12 @@ stm_status stm_sync_drop_some(stm_sync *s, uint64_t dataset_id, uint64_t ino,
     return ds;
 }
 
-/* P8-POSIX-7b stm_sync_punch_range scan helper — checks every
- * record at (ds, ino) overlapping the punch range. Sets
+/* P8-POSIX-7b stm_sync_punch_range scan helper — sees each record of
+ * (ds, ino) that overlaps the punch range. Sets
  * `saw_cold_in_range` if any overlapping extent is COLD; sets
  * `saw_crossing` if any overlapping extent crosses a boundary
  * (full or partial overlap that's not fully-contained). */
 typedef struct {
-    uint64_t target_ino;
     uint64_t target_off;
     uint64_t target_end;     /* off + len */
     bool     saw_cold_in_range;
@@ -12136,11 +12117,8 @@ typedef struct {
 
 static bool punch_scan_cb(const stm_extent_record *e, void *ctx_) {
     punch_scan_ctx *c = ctx_;
-    if (e->ino != c->target_ino) return true;
-    uint64_t e_end = e->off + e->len;
-    bool overlaps = (e->off < c->target_end && e_end > c->target_off);
-    if (!overlaps) return true;
-    bool fully_in = (e->off >= c->target_off && e_end <= c->target_end);
+    bool fully_in = (e->off >= c->target_off &&
+                     e->off + e->len <= c->target_end);
     if (!fully_in) c->saw_crossing = true;
     else c->n_inside++;
     if (e->kind == STM_EXTENT_KIND_COLD) c->saw_cold_in_range = true;
@@ -12169,13 +12147,13 @@ stm_status stm_sync_punch_range(stm_sync *s,
 
     stm_extent_index *eidx = s->extent_idx;
     punch_scan_ctx scan = {
-        .target_ino = ino,
         .target_off = off,
         .target_end = off + len,
         .saw_cold_in_range = false,
         .saw_crossing = false,
     };
-    stm_status is = stm_extent_iter_ds(eidx, dataset_id,
+    stm_status is = stm_extent_iter_touching(eidx, dataset_id, ino,
+                                             off, off + len,
                                              punch_scan_cb, &scan);
     if (is != STM_OK) {
         pthread_mutex_unlock(&s->lock);
@@ -12233,14 +12211,12 @@ stm_status stm_sync_punch_range(stm_sync *s,
 
 /*
  * Iterator context for the per-extent collect pass. Captures every
- * extent record at (src_dataset_id, src_ino) into a dynamically-grown
+ * extent record of the source file into a dynamically-grown
  * snapshot, which the apply pass then uses to bump refcounts + insert
  * dst-side records under sync->lock without iterating the live tree
  * (which would race with our own mutations).
  */
 typedef struct {
-    uint64_t                src_dataset_id;
-    uint64_t                src_ino;
     stm_extent_record      *records;
     size_t                  n;
     size_t                  cap;
@@ -12249,8 +12225,6 @@ typedef struct {
 
 static bool reflink_collect_cb(const stm_extent_record *e, void *cx) {
     reflink_collect_ctx *ctx = cx;
-    if (e->dataset_id != ctx->src_dataset_id || e->ino != ctx->src_ino)
-        return true;  /* skip; iter scans entire ds */
     /* P7-CAS-3: capture both HOT and COLD extents. Phase 2 / Phase 3
      * branch on `e->kind`: HOT bumps allocator refcounts + inserts
      * via stm_extent_reflink; COLD bumps CAS refcount via
@@ -12301,11 +12275,9 @@ stm_status stm_sync_reflink(stm_sync *s,
     /* Phase 1: collect src extents into an in-RAM snapshot. iter takes
      * the extent_idx lock briefly; we hold sync->lock so no other
      * sync-layer caller can mutate src between phases. */
-    reflink_collect_ctx cx = { .src_dataset_id = src_dataset_id,
-                               .src_ino        = src_ino,
-                               .err            = STM_OK };
-    stm_status its = stm_extent_iter_ds(s->extent_idx, src_dataset_id,
-                                           reflink_collect_cb, &cx);
+    reflink_collect_ctx cx = { .err = STM_OK };
+    stm_status its = stm_extent_iter(s->extent_idx, src_dataset_id, src_ino,
+                                     reflink_collect_cb, &cx);
     if (its != STM_OK || cx.err != STM_OK) {
         free(cx.records);
         pthread_mutex_unlock(&s->lock);
@@ -12625,8 +12597,6 @@ static stm_status cas_chunk_encrypt_and_write_locked(
  * cross-extent FastCDC dispatcher can fall back to per-extent migrate
  * for partially-migrated inputs. */
 typedef struct {
-    uint64_t                ds;
-    uint64_t                ino;
     stm_extent_record      *records;
     size_t                  n;
     size_t                  cap;
@@ -12637,7 +12607,6 @@ typedef struct {
 
 static bool migrate_collect_cb(const stm_extent_record *e, void *cx) {
     migrate_collect_ctx *ctx = cx;
-    if (e->dataset_id != ctx->ds || e->ino != ctx->ino) return true;
     if (e->kind == STM_EXTENT_KIND_COLD) {
         ctx->cold_count++;
         return true;            /* don't append; cold isn't a migrate target */
@@ -13435,10 +13404,9 @@ stm_status stm_sync_migrate_to_cold_gated(stm_sync *s, uint64_t dataset_id,
     if (sealed_rc != STM_OK) { pthread_mutex_unlock(&s->lock); return sealed_rc; }
 
     /* Phase 1: collect HOT extents + count COLDs at (ds, ino). */
-    migrate_collect_ctx cx = { .ds = dataset_id, .ino = ino,
-                                .err = STM_OK };
-    stm_status its = stm_extent_iter_ds(s->extent_idx, dataset_id,
-                                           migrate_collect_cb, &cx);
+    migrate_collect_ctx cx = { .err = STM_OK };
+    stm_status its = stm_extent_iter(s->extent_idx, dataset_id, ino,
+                                     migrate_collect_cb, &cx);
     if (its != STM_OK || cx.err != STM_OK) {
         free(cx.records);
         pthread_mutex_unlock(&s->lock);

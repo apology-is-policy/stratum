@@ -1188,6 +1188,17 @@ stm_status stm_extent_iter(const stm_extent_index *idx,
                               stm_extent_iter_cb cb, void *ctx);
 
 /*
+ * As `stm_extent_iter`, for the extents that overlap [off, end) alone, one
+ * that starts before `off` and reaches into it with them. It reads those and
+ * what lies near `off`, not the file. An empty range touches none.
+ */
+STM_MUST_USE
+stm_status stm_extent_iter_touching(const stm_extent_index *idx,
+                                    uint64_t dataset_id, uint64_t ino,
+                                    uint64_t off, uint64_t end,
+                                    stm_extent_iter_cb cb, void *ctx);
+
+/*
  * Iterate every live extent of `dataset_id` (any ino) in
  * (ino, off)-ascending order, for a caller that does not know which
  * inos exist. A snapshot's set is stm_extent_iter_ds_at's. Same locking +
