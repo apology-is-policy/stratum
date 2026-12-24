@@ -387,6 +387,42 @@ STM_TEST(ks_tree_refuses_a_damaged_or_misplaced_node)
     kt_end(&e);
 }
 
+/* A handle whose load was refused is as it was made and takes the right tree; one
+ * that holds keys takes none. And the check of a schema reads its tree from the
+ * device: with any node of it damaged it does not say yes. */
+STM_TEST(ks_tree_a_handle_that_refused_takes_the_right_tree)
+{
+    kt_env e;
+    static kt_nodes v;
+    static uint8_t keep[STM_BTREE_ENGINE_NODE_SIZE], b[STM_BTREE_ENGINE_NODE_SIZE];
+    stm_keyschema *k2 = NULL;
+    kt_begin(&e, "kt_again");
+    for (uint64_t ds = 1; ds <= 100; ds++) STM_ASSERT_OK(kt_add(e.ks, ds));
+    STM_ASSERT_OK(kt_commit(&e));
+    kt_marked(e.ks, &v);
+    STM_ASSERT(v.n > 8u);
+    STM_ASSERT_OK(stm_keyschema_create(e.d, e.boot, &k2));
+    for (size_t i = 0; i < v.n; i++) {
+        bool same = false;
+        kt_node_io(&e, v.p[i], keep, false);
+        memcpy(b, keep, sizeof b);
+        b[5000] ^= 0x40u;
+        kt_node_io(&e, v.p[i], b, true);
+        STM_ASSERT_ERR(stm_keyschema_load(k2, &e.root), STM_ECORRUPT);
+        STM_ASSERT_EQ(stm_keyschema_count(k2), 0u);
+        STM_ASSERT_ERR(stm_keyschema_check(e.ks, &same), STM_ECORRUPT);
+        kt_node_io(&e, v.p[i], keep, true);
+        STM_ASSERT_OK(stm_keyschema_check(e.ks, &same));
+        STM_ASSERT_TRUE(same);
+    }
+    STM_ASSERT_OK(stm_keyschema_load(k2, &e.root));
+    STM_ASSERT_EQ(stm_keyschema_count(k2), 100u);
+    STM_ASSERT_ERR(stm_keyschema_load(k2, &e.root), STM_EINVAL);
+    STM_ASSERT_EQ(stm_keyschema_count(k2), 100u);
+    stm_keyschema_close(k2);
+    kt_end(&e);
+}
+
 /* A commit the bootstrap pool has no room for leaves the tree it had, and gives
  * back what it took; the next one, with room, lands. */
 STM_TEST(ks_tree_commit_out_of_space_keeps_the_old_tree)

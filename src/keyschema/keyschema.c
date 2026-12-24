@@ -390,12 +390,7 @@ stm_status stm_keyschema_load(stm_keyschema *ks, const stm_tree_image_root *root
     load_ctx lc = { .ks = ks };
     stm_status s = stm_tree_image_load(&ks->image, root, load_cb, &lc);
     if (lc.err != STM_OK) s = lc.err;
-    if (s != STM_OK) {
-        ks_drop(ks, 0, ks->count);
-        /* A tree refused is not the image of this schema. */
-        stm_tree_image_close(&ks->image);
-        ks_place(ks);
-    }
+    if (s != STM_OK) ks_drop(ks, 0, ks->count);
     return s;
 }
 

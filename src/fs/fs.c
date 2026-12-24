@@ -622,9 +622,11 @@ struct stm_fs {
 /* mutation sits in an fs->txn span, which a commit waits out, and a    */
 /* claim is admitted when its span begins (or under fs->global EX); an  */
 /* op whose later span finds the epoch moved claims its whole bound     */
-/* again. A refused admission commits once, which starts an epoch with  */
-/* the debt flushed and the space it superseded back, and asks again;   */
-/* refused again, the op answers STM_ENOSPC before it mutates.          */
+/* again. A refused admission commits, which starts an epoch with the   */
+/* debt flushed and the space it superseded back, and asks again; still */
+/* refused, it commits on while freed runs of before wait for a sweep,  */
+/* which gives nodes back; then the op answers STM_ENOSPC before it     */
+/* mutates.                                                             */
 /* ------------------------------------------------------------------ */
 
 /* A minimal delete: unlinking a name whose inode has no xattr and no
@@ -3616,7 +3618,7 @@ static bool fs_admit_rollback_settle(stm_fs *fs, bool known, uint64_t got,
  * credit stays with the epoch, so the commit's floor counts it too; a
  * refusal takes it back before the pressure commit, which frees none of
  * them. One try (`first` the rollback's first): refused, the caller
- * commits once and asks again, as fs_admit (fs_rollback_admit). Caller
+ * commits and asks again, as fs_admit does (fs_rollback_admit). Caller
  * holds fs->global EX and no span. */
 static stm_status fs_admit_rollback(stm_fs *fs, uint64_t ds, uint64_t res,
                                     const uint64_t *freed, size_t n_freed,

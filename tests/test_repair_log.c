@@ -403,6 +403,27 @@ STM_TEST(repair_log_refuses_a_counter_set_back) {
     rl_end(&e);
 }
 
+/* The counter is the uberblock's word, not the number of the events: one further on
+ * stays there, through a commit without an event too, and the next event has it. */
+STM_TEST(repair_log_keeps_a_counter_further_on) {
+    rl_env e;
+    rl_begin(&e, "further");
+    for (uint64_t i = 0; i < 3u; i++) rl_emit(&e, i);
+    STM_ASSERT_TRUE(rl_commit(&e));
+    e.next_seq = 9u;
+    STM_ASSERT_OK(rl_mount(&e));
+    rl_holds(&e, 3);
+    (void)rl_commit(&e);
+    STM_ASSERT_EQ(e.next_seq, 9u);
+    STM_ASSERT_OK(rl_mount(&e));
+    rl_emit(&e, 9u);
+    STM_ASSERT_TRUE(rl_commit(&e));
+    STM_ASSERT_EQ(e.next_seq, 10u);
+    STM_ASSERT_OK(rl_mount(&e));
+    STM_ASSERT_EQ(stm_repair_log_index_count(e.rl), (size_t)4);
+    rl_end(&e);
+}
+
 /* The log refuses the event past its last, not the commit after it. Whatever
  * the commits its events came in, it is no larger than an empty one is priced at
  * that takes them all at once, which is the room a pool keeps for it. */
