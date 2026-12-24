@@ -790,6 +790,24 @@ stm_dirty_buffer_mark stm_dirty_buffer_overlay(stm_dirty_buffer *buf,
     return m;
 }
 
+stm_status stm_dirty_buffer_fill_and_overlay(stm_dirty_buffer *buf,
+                                             uint64_t dataset_id, uint64_t ino,
+                                             uint64_t req_off, size_t req_len,
+                                             void *out_buf,
+                                             stm_status (*fill)(void *arg),
+                                             void *arg)
+{
+    if (!buf || !out_buf || !fill || req_len == 0 ||
+        req_off > UINT64_MAX - req_len)
+        return STM_EINVAL;
+    pthread_mutex_lock(&buf->mu);
+    const stm_status s = fill(arg);
+    const stm_dbuf_inode *e = find_inode_locked(buf, dataset_id, ino);
+    if (s == STM_OK && e)
+        overlay_locked(e, req_off, req_off + req_len, (uint8_t *)out_buf);
+    pthread_mutex_unlock(&buf->mu);
+    return s;
+}
 
 struct stm_dirty_buffer_drain_view {
     const stm_dbuf_inode *e;

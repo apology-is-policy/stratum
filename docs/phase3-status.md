@@ -119,9 +119,11 @@ for s in sync concurrency structural balanced merge allocator merkle; do
         -config $s.cfg $s.tla 2>&1 | tail -3
 done
 
-# Opt-in benchmarks (throughput + scaling)
-cmake -B build-bench -S . -DSTM_BUILD_BENCHES=ON
-cmake --build build-bench -j
+# Opt-in benchmarks (throughput + scaling). Without the testing hooks: with
+# them every copy of a key counts in one shared word, and the scaling is that word's.
+cmake -B build-bench -S . -DCMAKE_BUILD_TYPE=Release -DSTM_BUILD_BENCHES=ON \
+    -DSTM_BUILD_TESTS=OFF -DSTRATUM_BUILD_TESTING_HOOKS=OFF
+cmake --build build-bench -j --target bench_btree_lf
 build-bench/bench/bench_btree_lf
 ```
 

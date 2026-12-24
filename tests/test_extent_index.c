@@ -2302,6 +2302,59 @@ STM_TEST(ex_a_lookup_beside_a_write_answers_for_one_moment) {
     ex_test_idx_close(idx);
 }
 
+static void *ex_replace_two(void *arg)
+{
+    ex_between *c = arg;
+    uint64_t *dropped = NULL;
+    size_t n = 0;
+    STM_ASSERT_OK(EX_OVERWRITE1(c->idx, 1, 1, 4096, 2u * 4096u, 0x300, 0,
+                                &dropped, &n));
+    STM_ASSERT_EQ(n, (size_t)2);
+    free(dropped);
+    return NULL;
+}
+
+static void ex_replace_two_in_the_leg(stm_btree_engine *eng, void *arg)
+{
+    ex_between *c = arg;
+    pthread_t t;
+    (void)eng;
+    if (atomic_fetch_add(&c->scans, 1u) != 0u) return;
+    STM_ASSERT_EQ(pthread_create(&t, NULL, ex_replace_two, c), 0);
+    STM_ASSERT_EQ(pthread_join(t, NULL), 0);
+}
+
+/* Two records become one while a scan stands between them, and the scan cannot go
+ * on in the tree it was in. What it goes on to has nothing past the first record's
+ * start: the lookup must ask again from the beginning, not call the offset a hole. */
+STM_TEST(ex_a_lookup_whose_scan_goes_again_finds_the_record) {
+    const uint64_t at = 9u * 1024u;
+    stm_extent_index *idx = ex_test_idx(0);
+    STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 4096, 4096, 0x100, 0));
+    STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 8192, 4096, 0x101, 0));
+    stm_ebr_thread *ebr = stm_ebr_thread_current();
+    STM_ASSERT(ebr != NULL);
+    ex_between c = { .idx = idx };
+    stm_extent_record e = {0};
+    uint64_t next = 0;
+    stm_btree_engine_set_locked_leg_hook_for_test(ex_replace_two_in_the_leg, &c);
+    atomic_store(&eng_test_busy_countdown, 1);      /* before the second record */
+    stm_ebr_enter(ebr);
+    stm_status s = stm_extent_lookup_or_next_concurrent(idx, ebr, 1, 1, at, &e,
+                                                        &next);
+    stm_ebr_exit(ebr);
+    const int knob = atomic_load(&eng_test_busy_countdown);
+    atomic_store(&eng_test_busy_countdown, -1);
+    stm_btree_engine_set_locked_leg_hook_for_test(NULL, NULL);
+    STM_ASSERT_EQ(knob, -1);
+    STM_ASSERT_EQ(atomic_load(&c.scans), 1u);
+    STM_ASSERT_OK(s);
+    STM_ASSERT_EQ(e.off, (uint64_t)4096);
+    STM_ASSERT_EQ(e.len, 2u * (uint64_t)4096);
+    STM_ASSERT_EQ(e.paddrs[0], (uint64_t)0x300);
+    ex_test_idx_close(idx);
+}
+
 /* Pieces with a gap between them, or a block in two of them, are refused
  * with the index unchanged. */
 STM_TEST(ex_overwrite_pieces_refuses_a_gap_or_a_shared_block) {

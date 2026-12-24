@@ -7517,7 +7517,15 @@ typedef struct {
     bool              replaced;
     stm_status        rc;
     char              last[16];
+    uint32_t          starts;
 } tomb_scan;
+
+static void tomb_scan_again(void *ctx)
+{
+    tomb_scan *t = ctx;
+    t->starts++;
+    t->seen = 0;
+}
 
 static int tomb_scan_cb(const void *key, size_t key_len,
                         const void *val, size_t val_len, void *ctx)
@@ -7527,12 +7535,12 @@ static int tomb_scan_cb(const void *key, size_t key_len,
     if (key_len != 12u) { t->in_order = false; return 1; }
     if (t->seen && memcmp(key, t->last, 12u) <= 0) t->in_order = false;
     memcpy(t->last, key, 12u);
-    if (++t->seen == 5u) {
+    if (++t->seen == 5u && !t->replaced) {
         char big[300];
         memset(big, 'T', sizeof big);
         for (uint32_t i = 0; i < 40u && t->rc == STM_OK; i++) {
             char k[32];
-            int kl = snprintf(k, sizeof k, "a-%04u", i);
+            int kl = snprintf(k, sizeof k, "a-%010u", i);
             t->rc = stm_btree_engine_insert_concurrent(t->eng, t->me,
                                                        k, (size_t)kl,
                                                        big, sizeof big);
@@ -7542,7 +7550,8 @@ static int tomb_scan_cb(const void *key, size_t key_len,
     return 0;
 }
 
-STM_TEST(engine_scan_concurrent_resumes_past_a_mid_walk_tombstone) {
+static void scan_past_a_tombstone(bool moment)
+{
     STM_ASSERT_OK(stm_ebr_init());
     stm_ebr_thread *me = stm_ebr_register();
     STM_ASSERT_TRUE(me != NULL);
@@ -7574,8 +7583,12 @@ STM_TEST(engine_scan_concurrent_resumes_past_a_mid_walk_tombstone) {
     stm_btree_engine_set_heal_hook_for_test(heal_count_hook, &heals);
     stm_btree_engine_set_resume_hook_for_test(resume_count_hook, &resumes);
     stm_ebr_enter(me);
-    stm_status s = stm_btree_engine_scan_range_concurrent(
-        eng, me, "d3-key-00000", 12, "d3-key-99999", 12, tomb_scan_cb, &ts);
+    stm_status s = moment
+        ? stm_btree_engine_scan_moment_or_trylock(eng, me, "a", 1, "d3-key-99999",
+                                                  12, tomb_scan_cb,
+                                                  tomb_scan_again, &ts)
+        : stm_btree_engine_scan_range_concurrent(eng, me, "a", 1, "d3-key-99999",
+                                                 12, tomb_scan_cb, &ts);
     stm_ebr_exit(me);
     stm_btree_engine_set_resume_hook_for_test(NULL, NULL);
     stm_btree_engine_set_heal_hook_for_test(NULL, NULL);
@@ -7584,7 +7597,8 @@ STM_TEST(engine_scan_concurrent_resumes_past_a_mid_walk_tombstone) {
     STM_ASSERT_TRUE(ts.replaced);
     STM_ASSERT_OK(s);
     STM_ASSERT_TRUE(ts.in_order);
-    STM_ASSERT_EQ(ts.seen, 6500u);
+    STM_ASSERT_EQ(ts.seen, moment ? 6540u : 6500u);
+    STM_ASSERT_EQ(ts.starts, moment ? (uint32_t)resumes + 1u : 0u);
     STM_ASSERT_TRUE(resumes >= 1);
     STM_ASSERT_EQ(heals, 0);
 
@@ -7593,6 +7607,16 @@ STM_TEST(engine_scan_concurrent_resumes_past_a_mid_walk_tombstone) {
         (void)stm_ebr_try_advance();
     memstore_destroy(&ms);
     stm_ebr_thread_free(me);
+}
+
+STM_TEST(engine_scan_concurrent_resumes_past_a_mid_walk_tombstone) {
+    scan_past_a_tombstone(false);
+}
+
+/* The forty keys the callback put in stand below all it had been given: a scan
+ * that goes on misses them, one of one moment starts over and has them all. */
+STM_TEST(engine_scan_moment_starts_over_at_a_mid_walk_tombstone) {
+    scan_past_a_tombstone(true);
 }
 
 /* A serial op that meets an open commit window waits for the finalize or

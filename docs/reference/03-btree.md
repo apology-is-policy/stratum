@@ -91,7 +91,7 @@ Contract notes:
 
 ```c
 typedef struct {
-    uint64_t n_entries, n_nodes, n_leaves, n_messages_buffered;
+    uint64_t n_nodes, n_leaves, n_messages_buffered;
     uint32_t height;
     uint64_t bytes_keys, bytes_values;
 } stm_btree_stats;
