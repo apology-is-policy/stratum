@@ -269,6 +269,21 @@ stm_dirty_buffer_mark stm_dirty_buffer_overlay(stm_dirty_buffer *buf,
                                   uint64_t req_off, size_t req_len,
                                   void    *out_buf);
 
+/*
+ * The fill and the overlay in one step, with every drain and every insert held
+ * off: `fill(arg)` writes out_buf from the extent layer, and the buffered bytes
+ * go on top. For the read whose marks went on differing. `fill` runs under
+ * buf->mu, where a drain's callback runs too: it takes only locks such a callback
+ * may take, and calls nothing of this buffer. On its error out_buf is undefined.
+ */
+STM_MUST_USE
+stm_status stm_dirty_buffer_fill_and_overlay(stm_dirty_buffer *buf,
+                                             uint64_t dataset_id, uint64_t ino,
+                                             uint64_t req_off, size_t req_len,
+                                             void    *out_buf,
+                                             stm_status (*fill)(void *arg),
+                                             void    *arg);
+
 
 /*
  * What a drain callback may read of the inode it drains: the bytes still

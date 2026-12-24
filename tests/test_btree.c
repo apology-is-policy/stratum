@@ -10,15 +10,20 @@
 #include <stdlib.h>
 #include <string.h>
 
-static stm_btree *make_tree(uint32_t target)
+static stm_btree *make_tree_of(uint32_t entries, uint32_t messages)
 {
     stm_btree_opts opts = stm_btree_opts_default();
-    opts.target_entries  = target;
-    opts.target_messages = target / 4 > 0 ? target / 4 : 1;
+    opts.target_entries  = entries;
+    opts.target_messages = messages;
     stm_btree *t = NULL;
     stm_status s = stm_btree_new(&opts, &t);
     (void)s;
     return t;
+}
+
+static stm_btree *make_tree(uint32_t target)
+{
+    return make_tree_of(target, target / 4 > 0 ? target / 4 : 1);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -371,12 +376,13 @@ static int refuse_lookups(const stm_btree *t, const refuse_model *m)
     return wrong;
 }
 
-/* The same ops on a fresh tree, with the memory refused `n` times from request
- * `after` on. Returns how many requests they made. */
-static uint64_t refuse_run(uint64_t after, uint64_t n, int *wrong, int *refused)
+/* The same ops on a fresh tree whose nodes buffer `messages`, with the memory
+ * refused `n` times from request `after` on. Returns how many requests they made. */
+static uint64_t refuse_run(uint32_t messages, uint64_t after, uint64_t n,
+                           int *wrong, int *refused)
 {
     refuse_model m = {0};
-    stm_btree *t = make_tree(4);
+    stm_btree *t = make_tree_of(4, messages);
     STM_ASSERT(t != NULL);
     const uint64_t first = stm_btree_allocations_for_test();
     stm_btree_refuse_allocations_for_test(after, n);
@@ -428,25 +434,30 @@ static uint64_t refuse_run(uint64_t after, uint64_t n, int *wrong, int *refused)
 
 /* Memory refused at each request in turn, once, a few times and for good: an op
  * that answers an error changed nothing, one that answers OK is there, and no key
- * is lost, doubled or stale. */
+ * is lost, doubled or stale. A node that buffers one message hands it on at once;
+ * one that buffers three can be refused between two of them. */
 STM_TEST(btree_refused_memory_loses_no_key) {
-    int wrong = 0, refused = 0;
-    const uint64_t made = refuse_run(0, 0, &wrong, &refused);
-    STM_ASSERT_EQ(wrong, 0);
-    STM_ASSERT_EQ(refused, 0);
-    STM_ASSERT_TRUE(made > REFUSE_OPS);
+    static const uint32_t messages[] = { 1, 3 };
     static const uint64_t runs[] = { 1, 3, UINT64_MAX };
-    for (size_t r = 0; r < sizeof runs / sizeof runs[0]; r++)
-        for (uint64_t at = 0; at < made; at++) {
-            (void)refuse_run(at, runs[r], &wrong, &refused);
-            if (wrong) {
-                stm_test_info("request %llu of %llu", (unsigned long long)at,
-                              (unsigned long long)made);
-                STM_ASSERT_EQ(wrong, 0);
-                return;
+    for (size_t b = 0; b < sizeof messages / sizeof messages[0]; b++) {
+        int wrong = 0, refused = 0;
+        const uint64_t made = refuse_run(messages[b], 0, 0, &wrong, &refused);
+        STM_ASSERT_EQ(wrong, 0);
+        STM_ASSERT_EQ(refused, 0);
+        STM_ASSERT_TRUE(made > REFUSE_OPS);
+        for (size_t r = 0; r < sizeof runs / sizeof runs[0]; r++)
+            for (uint64_t at = 0; at < made; at++) {
+                (void)refuse_run(messages[b], at, runs[r], &wrong, &refused);
+                if (wrong) {
+                    stm_test_info("buffers of %u: request %llu of %llu",
+                                  messages[b], (unsigned long long)at,
+                                  (unsigned long long)made);
+                    STM_ASSERT_EQ(wrong, 0);
+                    return;
+                }
             }
-        }
-    STM_ASSERT_TRUE(refused > 0);
+        STM_ASSERT_TRUE(refused > 0);
+    }
 }
 
 STM_TEST_MAIN("btree")

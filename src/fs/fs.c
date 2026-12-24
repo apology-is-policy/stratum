@@ -5081,10 +5081,10 @@ static stm_status fs_sync_read_piece(stm_fs *fs, const stm_snapshot_entry *snap,
     return stm_sync_read_extent(fs->sync, ds, ino, off, buf, len, out_read);
 }
 
-/* Pieces one stm_fs_read takes before it answers short. Each piece looks
- * the file's records up, all under one fs->global SH hold, so the bound
- * keeps a read of a sparse file from holding it long; the caller reads on
- * from the short count, as it does at any other. */
+/* Pieces one stm_fs_read takes before it answers short. Each piece is a
+ * lookup and a read of the device, all under one fs->global SH hold, so the
+ * bound keeps a read of many small pieces from holding it long; the caller
+ * reads on from the short count, as it does at any other. */
 #define FS_READ_PIECES_MAX 64u
 
 /* Read [off, off + want) of a file's committed extents into buf, a piece
@@ -6020,6 +6020,23 @@ static stm_status fs_write_regular_locked(stm_fs *fs, stm_inode_index *iidx,
     return STM_ENOTSUPPORTED;
 }
 
+typedef struct {
+    stm_fs  *fs;
+    uint64_t ds, ino, off;
+    uint8_t *buf;
+    size_t   len;
+} fs_fill;
+
+static stm_status fs_fill_span(void *arg)
+{
+    const fs_fill *f = arg;
+    return fs_read_span_filled_locked(f->fs, f->ds, f->ino, f->off, f->buf, f->len);
+}
+
+/* How often a buffered read reads the extents beside the drains before it reads
+ * them with the drains held off. */
+#define FS_READ_TURNS 4u
+
 /* Inline-aware read for S_IFREG inode `iv`. */
 static stm_status fs_read_regular_locked(stm_fs *fs,
                                               uint64_t ds, uint64_t ino,
@@ -6097,10 +6114,20 @@ static stm_status fs_read_regular_locked(stm_fs *fs,
          * laid down before may have moved records this fill was reading.
          * Our shared pin excludes same-ino inserts, so each turn more needs
          * another drain's write; with nothing buffered none can come, and
-         * one last fill reads it all from the extents. */
-        for (;;) {
-            stm_status rs = fs_read_span_filled_locked(fs, ds, ino, off,
-                                                         (uint8_t *)buf, effective_len);
+         * one last fill reads it all from the extents. Drains that fail take
+         * nothing out and can come without end (each op refused for want of
+         * room tries them all), so the turns are bounded: the last one holds
+         * the drains off. */
+        fs_fill fill = { fs, ds, ino, off, (uint8_t *)buf, effective_len };
+        for (unsigned turn = 0; mark.bytes != 0; turn++) {
+            if (turn == FS_READ_TURNS) {
+                stm_status ls = stm_dirty_buffer_fill_and_overlay(
+                    fs->dirty_buffer, ds, ino, off, effective_len, buf,
+                    fs_fill_span, &fill);
+                if (ls != STM_OK) return ls;
+                break;
+            }
+            stm_status rs = fs_fill_span(&fill);
             /* fs_read_span_filled_locked never returns STM_ENOENT; any non-OK is a
              * real error -> propagate (the overlay only runs on a fully-filled buf). */
             if (rs != STM_OK) return rs;
@@ -6112,12 +6139,10 @@ static stm_status fs_read_regular_locked(stm_fs *fs,
                                          effective_len, buf);
             if (after.bytes == mark.bytes && after.writes == mark.writes) break;
             mark = after;
-            if (mark.bytes == 0) {
-                rs = fs_read_span_filled_locked(fs, ds, ino, off,
-                                                  (uint8_t *)buf, effective_len);
-                if (rs != STM_OK) return rs;
-                break;
-            }
+        }
+        if (mark.bytes == 0) {
+            stm_status rs = fs_fill_span(&fill);
+            if (rs != STM_OK) return rs;
         }
         if (out_read) *out_read = effective_len;
         return STM_OK;

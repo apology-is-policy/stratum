@@ -1100,7 +1100,7 @@ stm_status stm_extent_lookup_or_next(const stm_extent_index *idx,
  *     no EBR-protected pointer across it.
  *
  *   - A seal the wait-free scan gives up on is met by a TRY of the
- *     engine's serial_mu (stm_btree_engine_scan_range_or_trylock), so
+ *     engine's serial_mu (stm_btree_engine_scan_moment_or_trylock), so
  *     STM_EBUSY means only that serial_mu was held: leave the pin, wait
  *     in stm_btree_engine_backoff, and call again.
  *
@@ -1116,7 +1116,7 @@ stm_status stm_extent_lookup_or_next(const stm_extent_index *idx,
  *   - Single-extent first-match (per `NoOverlapWithinIno`): it reads the
  *     records that start in the 128 KiB before the offset, and further
  *     back (a record's greatest length) only where none does, with no
- *     allocation. The answer is one scan's, so of one moment. Between
+ *     allocation. The answer is that of one moment of the tree. Between
  *     the puts of a write that lays several records down, that moment
  *     may lack one: a caller beside such a writer has to notice it.
  *

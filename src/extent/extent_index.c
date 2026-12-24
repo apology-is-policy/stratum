@@ -613,17 +613,25 @@ void stm_extent_set_around_hook_for_test(void (*fn)(void *), void *arg)
 }
 #endif
 
+/* Forgets what a scan gave: the next one answers alone. */
+static void ex_around_again(void *ctx) {
+    ex_around_ctx *c = ctx;
+    c->met  = false;
+    c->next = UINT64_MAX;
+    c->err  = STM_OK;
+}
+
 /* The record of `ino` that covers c->off (ex_covers), or where the next one starts.
  * No two overlap (extent.tla, NoOverlapWithinIno), so only the last that starts at
  * or before the offset can cover it. Under a pin two scans are two moments, and a
- * writer may have put a record in between: so each scan runs to the file's end, and
- * the answer is one scan's alone. */
+ * writer may have put a record in between: so each scan runs to the file's end and
+ * reads one moment, and the answer is one scan's alone. */
 static stm_status ex_around(ex_scan_fn scan, const void *tree, uint64_t ino,
                             ex_around_ctx *c)
 {
     for (uint64_t back = EX_STEP;; ) {
         const uint64_t first = c->off > back ? c->off - back : 0u;
-        c->next = UINT64_MAX;
+        ex_around_again(c);
         stm_status s = scan(tree, ino, first, c);
         if (s == STM_OK) s = c->err;
         if (s != STM_OK || c->met || first == 0u || back == EX_REACH) return s;
@@ -635,8 +643,6 @@ static stm_status ex_around(ex_scan_fn scan, const void *tree, uint64_t ino,
 }
 
 /* The live tree, under idx->lock. */
-static void ex_around_again(void *ctx) { (void)ctx; }  /* a scan again meets the same */
-
 static stm_status ex_scan_live(const void *tree, uint64_t ino, uint64_t first,
                                ex_around_ctx *c)
 {
@@ -2771,8 +2777,9 @@ static stm_status ex_scan_pinned(const void *tree, uint64_t ino, uint64_t first,
     uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
     stm_status s = ex_range_keys(ino, first, UINT64_MAX, lo, hi);
     return s != STM_OK ? s
-         : stm_btree_engine_scan_range_or_trylock(t->eng, t->ebr, lo, EX_KEY_LEN,
-                                                  hi, EX_KEY_LEN, ex_around_cb, c);
+         : stm_btree_engine_scan_moment_or_trylock(t->eng, t->ebr, lo, EX_KEY_LEN,
+                                                   hi, EX_KEY_LEN, ex_around_cb,
+                                                   ex_around_again, c);
 }
 
 static stm_status ex_lookup_at_concurrent_impl(const stm_extent_index *idx,

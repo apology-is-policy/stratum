@@ -129,7 +129,6 @@ stm_status stm_btree_scan(const stm_btree *t,
 /* ========================================================================= */
 
 typedef struct {
-    uint64_t n_entries;          /* total live keys */
     uint64_t n_nodes;            /* total nodes (leaves + internal) */
     uint64_t n_leaves;
     uint64_t n_messages_buffered;

@@ -62,7 +62,7 @@ Dispatch on `si_data_kind`:
     serve a record that starts inside a block). It returns the whole range; it
     is short when an error stops it after the first piece (read(2)'s prefix; the
     next call reports the error) and after `FS_READ_PIECES_MAX` (64) pieces,
-    each a lookup over the file's records under one `fs->global` SH hold. A
+    each a lookup and a device read under one `fs->global` SH hold. A
     piece that answers no bytes cannot happen (a hole ends past its start, an
     extent covers it); the loop answers `STM_ECORRUPT` for one rather than a
     silent short count.
@@ -78,7 +78,11 @@ Dispatch on `si_data_kind`:
     Another op's commit drains this file too, with no pin of it, so both are done
     again while the inode's `stm_dirty_buffer_mark` differs from the one taken
     before the fill: the buffered bytes, and the count of the drains' writes, which
-    also tells of a write that failed after some of its pieces had landed.
+    also tells of a write that failed after some of its pieces had landed. Drains
+    that go on failing take nothing out of the buffer and could turn the read
+    without end, so after four turns (`FS_READ_TURNS`) it fills and overlays once
+    with the buffer's lock held (`stm_dirty_buffer_fill_and_overlay`), which every
+    drain and insert needs.
 
 ### The single-extent vs multi-extent split (the F2 fix)
 

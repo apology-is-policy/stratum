@@ -34,7 +34,6 @@
 struct stm_btree {
     stm_bt_node   *root;
     stm_btree_opts opts;
-    uint64_t       n_entries;          /* maintained incrementally */
 };
 
 stm_btree_opts stm_btree_opts_default(void)
@@ -73,13 +72,11 @@ void stm_btree_free(stm_btree *t)
  * stm_bt_node_grow_entries prior if nentries might equal entries_cap. */
 static stm_status leaf_upsert(stm_bt_node *leaf,
                               const void *key, size_t key_len,
-                              const void *value, size_t value_len,
-                              bool *out_overwrote)
+                              const void *value, size_t value_len)
 {
     bool found;
     uint32_t idx = stm_bt_entry_lower_bound(leaf->entries, leaf->nentries,
                                              key, key_len, &found);
-    if (out_overwrote) *out_overwrote = found;
 
     if (found) {
         /* Overwrite value. */
@@ -118,22 +115,17 @@ static stm_status leaf_upsert(stm_bt_node *leaf,
 
 /* Delete a key from a leaf. Returns STM_OK or STM_ENOENT. */
 static stm_status leaf_delete(stm_bt_node *leaf,
-                              const void *key, size_t key_len,
-                              bool *out_deleted)
+                              const void *key, size_t key_len)
 {
     bool found;
     uint32_t idx = stm_bt_entry_lower_bound(leaf->entries, leaf->nentries,
                                              key, key_len, &found);
-    if (!found) {
-        if (out_deleted) *out_deleted = false;
-        return STM_ENOENT;
-    }
+    if (!found) return STM_ENOENT;
     free(leaf->entries[idx].key);
     free(leaf->entries[idx].value);
     memmove(&leaf->entries[idx], &leaf->entries[idx + 1],
             (leaf->nentries - idx - 1) * sizeof(stm_bt_entry));
     leaf->nentries--;
-    if (out_deleted) *out_deleted = true;
     return STM_OK;
 }
 
@@ -275,29 +267,16 @@ static void split_root(stm_btree *t)
     stm_bt_node_free(top);
 }
 
-/* Apply one message to a leaf. On insert, overwrites if present. */
-static stm_status apply_msg_to_leaf(stm_bt_node *leaf, const stm_bt_msg *m,
-                                    int *out_delta /* +1, 0, or -1 */)
+/* Apply one message to a leaf. On insert, overwrites if present; a delete of
+ * a key that is not there is done already. */
+static stm_status apply_msg_to_leaf(stm_bt_node *leaf, const stm_bt_msg *m)
 {
     switch (m->kind) {
-    case STM_BT_MSG_INSERT: {
-        bool overwrote = false;
-        stm_status s = leaf_upsert(leaf, m->key, m->key_len,
-                                   m->value, m->value_len, &overwrote);
-        if (s != STM_OK) return s;
-        if (out_delta) *out_delta = overwrote ? 0 : +1;
-        return STM_OK;
-    }
+    case STM_BT_MSG_INSERT:
+        return leaf_upsert(leaf, m->key, m->key_len, m->value, m->value_len);
     case STM_BT_MSG_DELETE: {
-        bool deleted = false;
-        stm_status s = leaf_delete(leaf, m->key, m->key_len, &deleted);
-        if (s == STM_ENOENT) {
-            if (out_delta) *out_delta = 0;
-            return STM_OK;  /* idempotent */
-        }
-        if (s != STM_OK) return s;
-        if (out_delta) *out_delta = deleted ? -1 : 0;
-        return STM_OK;
+        const stm_status s = leaf_delete(leaf, m->key, m->key_len);
+        return s == STM_ENOENT ? STM_OK : s;
     }
     }
     return STM_EINVAL;
@@ -344,7 +323,7 @@ static void msg_destroy_contents(stm_bt_msg *m)
 static stm_status deliver_msg(stm_bt_node *child, const stm_bt_msg *msg)
 {
     if (stm_bt_node_is_leaf(child)) {
-        return apply_msg_to_leaf(child, msg, NULL);
+        return apply_msg_to_leaf(child, msg);
     }
     return buffer_append(child, msg->kind,
                          msg->key, msg->key_len,
@@ -403,15 +382,12 @@ stm_status stm_btree_insert(stm_btree *t,
 
     stm_bt_node *root = t->root;
     if (stm_bt_node_is_leaf(root)) {
-        bool overwrote = false;
-        stm_status s = leaf_upsert(root, key, key_len, value, value_len, &overwrote);
+        stm_status s = leaf_upsert(root, key, key_len, value, value_len);
         if (s != STM_OK) return s;
-        if (!overwrote) t->n_entries++;
     } else {
         stm_status s = buffer_append(root, STM_BT_MSG_INSERT,
                                      key, key_len, value, value_len);
         if (s != STM_OK) return s;
-        t->n_entries++;   /* optimistically -- the key may be there already */
         if (root->nmsgs >= root->target_messages) (void)flush_messages(root);
     }
     if (node_over(root)) split_root(t);
@@ -463,12 +439,8 @@ stm_status stm_btree_delete(stm_btree *t,
     if (ls != STM_OK) return ls;
 
     /* Leaf-only shortcut. */
-    if (stm_bt_node_is_leaf(t->root)) {
-        bool deleted = false;
-        stm_status s = leaf_delete(t->root, key, key_len, &deleted);
-        if (s == STM_OK && deleted) t->n_entries--;
-        return s;
-    }
+    if (stm_bt_node_is_leaf(t->root))
+        return leaf_delete(t->root, key, key_len);
 
     /* Buffer a delete message; flush may apply it immediately. */
     stm_status s = buffer_append(t->root, STM_BT_MSG_DELETE,
@@ -476,7 +448,6 @@ stm_status stm_btree_delete(stm_btree *t,
     if (s != STM_OK) return s;
     if (t->root->nmsgs >= t->root->target_messages)
         (void)flush_messages(t->root);
-    t->n_entries--;
     return STM_OK;
 }
 
@@ -627,7 +598,6 @@ void stm_btree_stats_of(const stm_btree *t, stm_btree_stats *out)
 {
     memset(out, 0, sizeof *out);
     if (!t) return;
-    out->n_entries = t->n_entries;
     walk_stats(t->root, 0, out);
 }
 
