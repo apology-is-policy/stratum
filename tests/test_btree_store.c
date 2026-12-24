@@ -49,7 +49,14 @@ static void plain_or_sealed(stm_aead_mode mode)
     no[5].mode = mode;
     STM_ASSERT_OK(stm_crypto_init());
     memset(b, 0, sizeof b);
+    STM_ASSERT_TRUE(stm_btree_crypt_ctx_keyed(&sealed));
+    STM_ASSERT_TRUE(stm_btree_crypt_ctx_ok(&sealed));
+    STM_ASSERT_FALSE(stm_btree_crypt_ctx_keyed(&plain));
+    STM_ASSERT_TRUE(stm_btree_crypt_ctx_ok(&plain));
     for (size_t i = 0; i < sizeof no / sizeof no[0]; i++) {
+        /* Refused where a tree is given it, not first where a node is sealed. */
+        STM_ASSERT_FALSE(stm_btree_crypt_ctx_keyed(&no[i]));
+        STM_ASSERT_FALSE(stm_btree_crypt_ctx_ok(&no[i]));
         STM_ASSERT_ERR(stm_btree_node_encrypt(&no[i], 1, 2, b, sizeof b), STM_EINVAL);
         STM_ASSERT_ERR(stm_btree_node_decrypt(&no[i], 1, 2, b, sizeof b), STM_EINVAL);
     }
@@ -117,12 +124,15 @@ static void opens_only_as_it_was_sealed(stm_aead_mode mode, stm_aead_mode other)
                                               sizeof b), STM_EBADTAG);
     }
     /* The slot's every byte: what a short tag leaves of it is zero, not free room. */
-    for (size_t i = 0; i < sizeof b; i += i < body - 1u ? (body - 1u) / 2u : 1u) {
+    const size_t in[] = { 0, body / 2u, body - 1u };
+    size_t flipped = 0;
+    for (size_t i = 0; i < 3u + STM_BTNODE_CSUM_SIZE; i++, flipped++) {
         memcpy(b, disk, sizeof b);
-        b[i] ^= 1u;
+        b[i < 3u ? in[i] : body + (i - 3u)] ^= 1u;
         STM_ASSERT_ERR(stm_btree_node_decrypt(&cx, 7, 9, b, sizeof b),
                        STM_EBADTAG);
     }
+    STM_ASSERT_EQ(flipped, 3u + sizeof b - body);
     for (size_t i = body + stm_aead_tag_len(mode); i < sizeof disk; i++)
         STM_ASSERT_EQ(disk[i], 0);
 }

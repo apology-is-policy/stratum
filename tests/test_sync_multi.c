@@ -28,6 +28,8 @@
 #include <stratum/block.h>
 #include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
+#include <stratum/btree_engine.h>
+#include <stratum/btree_store.h>
 #include <stratum/cas.h>
 #include <stratum/crypto.h>
 #include <stratum/extent.h>
@@ -1148,11 +1150,12 @@ static void close_multi_allocs(stm_alloc *allocs[NDEV])
  * profile. Attaches allocs 1..NDEV-1 to sync. Returns handles via
  * out params; setup_mirror_pool commits an initial UB as well.
  */
-static void mirror_pool_unsaved(uint8_t mn, const char *tag,
-                                stm_bdev *bds_out[NDEV],
-                                stm_alloc *allocs_out[NDEV],
-                                stm_pool **pool_out,
-                                stm_sync **sync_out)
+static void mirror_pool_unsaved_of(uint8_t mn, stm_aead_mode cipher,
+                                   const char *tag,
+                                   stm_bdev *bds_out[NDEV],
+                                   stm_alloc *allocs_out[NDEV],
+                                   stm_pool **pool_out,
+                                   stm_sync **sync_out)
 {
     make_paths(tag);
     open_multi_allocs(bds_out, allocs_out);
@@ -1161,7 +1164,7 @@ static void mirror_pool_unsaved(uint8_t mn, const char *tag,
 
     stm_redundancy_profile prof = { .kind = STM_RED_MIRROR, .mirror_n = mn };
     STM_ASSERT_OK(stm_sync_create(*pool_out, allocs_out[0], make_wk(),
-                                     &prof, 0, sync_out));
+                                     &prof, cipher, sync_out));
 
     /* Attach additional allocs. Primary (device 0) is already set
      * by stm_sync_create. */
@@ -1169,6 +1172,16 @@ static void mirror_pool_unsaved(uint8_t mn, const char *tag,
         STM_ASSERT_OK(stm_sync_attach_alloc(*sync_out, (uint16_t)i,
                                               allocs_out[i]));
     }
+}
+
+static void mirror_pool_unsaved(uint8_t mn, const char *tag,
+                                stm_bdev *bds_out[NDEV],
+                                stm_alloc *allocs_out[NDEV],
+                                stm_pool **pool_out,
+                                stm_sync **sync_out)
+{
+    mirror_pool_unsaved_of(mn, STM_AEAD_INVALID, tag, bds_out, allocs_out,
+                           pool_out, sync_out);
 }
 
 static void setup_mirror_pool(uint8_t mn, const char *tag,
@@ -4439,6 +4452,58 @@ static void grow_dev1_tree(stm_alloc *a1, stm_sync *s)
     uint64_t p = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a1, 1u, 0, &p));
     STM_ASSERT_OK(stm_sync_commit(s));
+}
+
+/* The root of each device's allocator tree, read from that device, opens in
+ * `cipher` with the pool's key. */
+static void each_device_is_sealed_in(stm_aead_mode cipher, stm_sync *s,
+                                     stm_bdev *bds[NDEV], stm_alloc *as[NDEV])
+{
+    static uint8_t node[STM_BTREE_ENGINE_NODE_SIZE];
+    uint8_t key[32];
+    STM_ASSERT_OK(stm_sync_get_dek(s, 0, 0, key));
+    for (size_t i = 0; i < NDEV; i++) {
+        const stm_btree_crypt_ctx cx = {
+            .metadata_key = key, .mode = cipher,
+            .pool_uuid    = { POOL_UUID[0], POOL_UUID[1] },
+            .device_uuid  = { DEV_UUID_LO[i], DEV_UUID_HI },
+        };
+        stm_tree_image_root r;
+        STM_ASSERT_OK(stm_alloc_get_tree_root(as[i], &r));
+        STM_ASSERT_EQ(stm_paddr_device(r.paddr), i);
+        STM_ASSERT_OK(stm_bdev_read(bds[i], stm_paddr_offset(r.paddr) * STM_UB_SIZE,
+                                    node, sizeof node));
+        STM_ASSERT_OK(stm_btree_node_decrypt(&cx, r.paddr, r.gen, node, sizeof node));
+    }
+}
+
+/* Every device's allocator tree is sealed in the pool's cipher, whichever of the two
+ * this machine would choose: the devices attached to a new pool, and those attached
+ * to one opened again. */
+STM_TEST(sync_multi_attached_devices_are_sealed_in_the_pools_cipher) {
+    const stm_aead_mode modes[] = { STM_AEAD_AEGIS256, STM_AEAD_XCHACHA20_SIV };
+    for (size_t m = 0; m < 2u; m++) {
+        stm_bdev *bds[NDEV] = {0};
+        stm_alloc *as[NDEV] = {0};
+        stm_pool *pool = NULL; stm_sync *s = NULL;
+        mirror_pool_unsaved_of(2, modes[m], "att_cipher", bds, as, &pool, &s);
+        STM_ASSERT_OK(stm_sync_commit(s));
+        each_device_is_sealed_in(modes[m], s, bds, as);
+        teardown_mirror_pool_keep(bds, as, pool, s);
+
+        stm_bdev *rb[NDEV] = {0};
+        stm_alloc *ra[NDEV] = {0};
+        stm_pool *rp = NULL; stm_sync *rs = NULL;
+        STM_ASSERT_OK(reopen_from_roster(false, 0, rb, ra, &rp, &rs));
+        for (size_t i = 0; i < NDEV; i++) {
+            uint64_t p = 0;
+            STM_ASSERT_OK(stm_alloc_reserve(ra[i], 4u, 0, &p));
+        }
+        STM_ASSERT_OK(stm_sync_commit(rs));
+        each_device_is_sealed_in(modes[m], rs, rb, ra);
+        close_reopened(rb, ra, rp, rs);
+        unlink_paths();
+    }
 }
 
 /* Vote 153 (o1c round 2 F3 (b)): device 1's allocator opens on the older
