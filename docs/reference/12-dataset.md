@@ -187,7 +187,7 @@ both shapes preserve the long-run safety invariant
 
 ```c
 stm_status stm_dataset_index_set_storage    (idx, bdev_0, boot_0);
-stm_status stm_dataset_index_set_crypt_ctx  (idx, key, pool_uuid, dev_uuid_0);
+stm_status stm_dataset_index_set_crypt_ctx  (idx, cx);   // key, cipher, uuids
 
 stm_status stm_dataset_index_load           (idx, *root);
 stm_status stm_dataset_index_flush          (idx, target_gen, *out_root);
@@ -616,7 +616,7 @@ offsets in lockstep AND bump STM_UB_VERSION.
 
 ### Crypt + Merkle
 
-- AEAD: AEGIS-256 under `metadata_key`, nonce = `paddr || gen ||
+- AEAD: the pool's cipher under `metadata_key`, nonce = `paddr || gen ||
   pool_uuid` (32 B), AD = `pool_uuid || device_uuid_0` (32 B).
 - Merkle: BLAKE3 of node ciphertext bytes; chains up through
   `ub_main_root.bp_csum` to `ub_merkle_root`.

@@ -418,6 +418,7 @@ struct stm_sync {
      * stays in RAM (needed by every btree_store encrypt/decrypt) but
      * never hits disk in plaintext. */
     uint8_t           metadata_key[32];
+    stm_aead_mode     cipher;        /* ub_cipher; fixed like the key */
 
     /* P4-4a: key-schema sub-tree holding the wrapped pool key (and,
      * in P4-4c, per-dataset keys + retired keys). Owned by
@@ -1486,7 +1487,7 @@ static stm_status sync_redundancy_decode(uint8_t on_disk_kind,
 /* What the metadata trees are sealed under. */
 static stm_btree_crypt_ctx sync_meta_cx(const stm_sync *s)
 {
-    stm_btree_crypt_ctx cx = { .metadata_key = s->metadata_key };
+    stm_btree_crypt_ctx cx = { .metadata_key = s->metadata_key, .mode = s->cipher };
     memcpy(cx.pool_uuid, s->pool_uuid, sizeof cx.pool_uuid);
     memcpy(cx.device_uuid, s->device_uuid, sizeof cx.device_uuid);
     return cx;
@@ -1550,6 +1551,8 @@ static void build_uberblock(stm_uberblock *out,
      * header (must be readable before any decryption). All-zero =
      * "unbound" (back-compat with pre-Thylacine pools). */
     memcpy(out->ub_pool_serial, s->pool_serial, 16);
+
+    out->ub_cipher = (uint8_t)s->cipher;
 
     /* P5-2: per-device fields from the target slot of the pool roster. */
     const stm_pool_device *target = stm_pool_device_info(s->pool,
@@ -2245,9 +2248,11 @@ static stm_sync *sync_new(stm_pool *p, stm_alloc *a)
 stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
                             const stm_hybrid_keys *wk,
                             const stm_redundancy_profile *profile,
+                            stm_aead_mode cipher,
                             stm_sync **out_sync)
 {
     if (!p || !a || !out_sync) return STM_EINVAL;
+    if (cipher != STM_AEAD_INVALID && stm_aead_tag_len(cipher) == 0) return STM_EINVAL;
     /* TLY-A1: pool_serial defaults to all-zero ("unbound" pool per
      * STRATUM-API-V1.md §3.2). Callers that want a bound pool call
      * stm_sync_set_pool_serial(s, csprng_16_bytes) BEFORE the first
@@ -2332,6 +2337,8 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
     s->current_gen = 1;
     sync_publish_info_locked(s);
 
+    s->cipher = cipher != STM_AEAD_INVALID ? cipher : stm_aead_autodetect();
+
     /* P5-3a: persist the resolved profile on the handle; build_uberblock
      * reads it from here on every commit. */
     s->redundancy = rp;
@@ -2404,8 +2411,8 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
      * this must happen BEFORE the first commit. sync_create returns
      * s without having committed yet — callers always commit through
      * stm_sync_commit which drives stm_alloc_flush. */
-    stm_status cs = stm_alloc_set_crypt_ctx(a, s->metadata_key,
-                                              s->pool_uuid, s->device_uuid);
+    const stm_btree_crypt_ctx meta_cx = sync_meta_cx(s);
+    stm_status cs = stm_alloc_set_crypt_ctx(a, &meta_cx);
     if (cs != STM_OK) {
         stm_sync_close(s);
         return cs;
@@ -2420,8 +2427,7 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
         if (!boot) { stm_sync_close(s); return STM_EINVAL; }
         stm_status rc = stm_alloc_roots_create(d, boot, &s->roots);
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
-        rc = stm_alloc_roots_set_crypt_ctx(s->roots, s->metadata_key,
-                                              s->pool_uuid, s->device_uuid);
+        rc = stm_alloc_roots_set_crypt_ctx(s->roots, &meta_cx);
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
 
         /* P6-persist: create the dataset + snapshot indices on the
@@ -2432,16 +2438,14 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
         rc = stm_dataset_index_set_storage(s->dataset_idx, d, boot);
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
-        rc = stm_dataset_index_set_crypt_ctx(s->dataset_idx, s->metadata_key,
-                                                s->pool_uuid, s->device_uuid);
+        rc = stm_dataset_index_set_crypt_ctx(s->dataset_idx, &meta_cx);
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
 
         rc = stm_snapshot_index_create(/*current_txg=*/0, &s->snap_idx);
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
         rc = stm_snapshot_index_set_storage(s->snap_idx, d, boot);
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
-        rc = stm_snapshot_index_set_crypt_ctx(s->snap_idx, s->metadata_key,
-                                                 s->pool_uuid, s->device_uuid);
+        rc = stm_snapshot_index_set_crypt_ctx(s->snap_idx, &meta_cx);
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
 
         /* 9.7-impl-2: wire the snapshot index into the dataset index for
@@ -2468,8 +2472,7 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
 
         /* P7-15: repair-log index. First sync_commit lays down the
          * empty leaf so subsequent mounts find a valid bptr. */
-        const stm_btree_crypt_ctx rl_cx = sync_meta_cx(s);
-        rc = stm_repair_log_index_create(d, boot, &rl_cx, &s->repair_log);
+        rc = stm_repair_log_index_create(d, boot, &meta_cx, &s->repair_log);
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
 
         /* P7-CAS (v18): CAS-tier index. Same wiring as extent_idx —
@@ -2480,8 +2483,7 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
         rc = stm_cas_index_set_storage(s->cas_idx, d, boot);
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
-        rc = stm_cas_index_set_crypt_ctx(s->cas_idx, s->metadata_key,
-                                            s->pool_uuid, s->device_uuid);
+        rc = stm_cas_index_set_crypt_ctx(s->cas_idx, &meta_cx);
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
 
         /* 9.7-impl-1c-ii: inode index. The module no longer owns its
@@ -4744,6 +4746,9 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
                                                stm_pool_live_device_count(p),
                                                &rp);
     if (rps != STM_OK) return rps;
+    const stm_aead_mode cipher = (stm_aead_mode)ub.ub_cipher;
+    if (stm_aead_tag_len(cipher) == 0)      /* none, or one of a later build's */
+        return cipher == STM_AEAD_INVALID ? STM_ECORRUPT : STM_ENOTSUPPORTED;
     /* A dead open removes its slots: the devices that stay must keep the
      * floor and the mirror width (sync_removal_floor), checked before the
      * claim writes anything. An evacuating slot it does not declare counts
@@ -4762,6 +4767,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     stm_sync *s2 = sync_new(p, a);
     if (!s2) return STM_ENOMEM;
     s2->redundancy = rp;
+    s2->cipher     = cipher;
 
     /* Populate in-RAM state from the canonical UB. auth_gen = durable
      * auth (pre-claim); claim advances it to auth+1 below. */
@@ -4839,8 +4845,8 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     memcpy(s2->metadata_key, pool_slot->dek, 32);
 
     /* P4-3b: install the crypt ctx on the allocator. */
-    stm_status cs = stm_alloc_set_crypt_ctx(a, s2->metadata_key,
-                                              s2->pool_uuid, s2->device_uuid);
+    const stm_btree_crypt_ctx meta_cx = sync_meta_cx(s2);
+    stm_status cs = stm_alloc_set_crypt_ctx(a, &meta_cx);
     if (cs != STM_OK) {
         stm_sync_close(s2);
         return cs;
@@ -4876,8 +4882,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     {
         stm_status rs = stm_alloc_roots_create(meta_bdev, boot, &s2->roots);
         if (rs == STM_OK)
-            rs = stm_alloc_roots_set_crypt_ctx(s2->roots, s2->metadata_key,
-                                               s2->pool_uuid, s2->device_uuid);
+            rs = stm_alloc_roots_set_crypt_ctx(s2->roots, &meta_cx);
         if (rs == STM_OK) rs = stm_alloc_roots_load(s2->roots, &alloc_root);
         stm_tree_image_root tree;
         if (rs == STM_OK) {
@@ -4898,8 +4903,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         if (di != STM_OK) { stm_sync_close(s2); return di; }
         di = stm_dataset_index_set_storage(s2->dataset_idx, meta_bdev, boot2);
         if (di != STM_OK) { stm_sync_close(s2); return di; }
-        di = stm_dataset_index_set_crypt_ctx(s2->dataset_idx, s2->metadata_key,
-                                                s2->pool_uuid, s2->device_uuid);
+        di = stm_dataset_index_set_crypt_ctx(s2->dataset_idx, &meta_cx);
         if (di != STM_OK) { stm_sync_close(s2); return di; }
 
         /* Kept in s2, so that the claim's uberblock carries the same bytes
@@ -4932,8 +4936,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         if (si != STM_OK) { stm_sync_close(s2); return si; }
         si = stm_snapshot_index_set_storage(s2->snap_idx, meta_bdev, boot2);
         if (si != STM_OK) { stm_sync_close(s2); return si; }
-        si = stm_snapshot_index_set_crypt_ctx(s2->snap_idx, s2->metadata_key,
-                                                 s2->pool_uuid, s2->device_uuid);
+        si = stm_snapshot_index_set_crypt_ctx(s2->snap_idx, &meta_cx);
         if (si != STM_OK) { stm_sync_close(s2); return si; }
 
         /* 9.7-impl-2: wire snap_idx into dataset_idx for snap-aware
@@ -5012,8 +5015,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         if (casi != STM_OK) { stm_sync_close(s2); return casi; }
         casi = stm_cas_index_set_storage(s2->cas_idx, meta_bdev, boot2);
         if (casi != STM_OK) { stm_sync_close(s2); return casi; }
-        casi = stm_cas_index_set_crypt_ctx(s2->cas_idx, s2->metadata_key,
-                                              s2->pool_uuid, s2->device_uuid);
+        casi = stm_cas_index_set_crypt_ctx(s2->cas_idx, &meta_cx);
         if (casi != STM_OK) { stm_sync_close(s2); return casi; }
 
         casi = root_get(&ub.ub_cas_index_root, ub.ub_cas_index_root_gen,
@@ -6234,6 +6236,11 @@ const uint8_t *stm_sync_metadata_key(const stm_sync *s)
     return s->metadata_key;
 }
 
+stm_aead_mode stm_sync_cipher(const stm_sync *s)
+{
+    return s ? s->cipher : STM_AEAD_INVALID;
+}
+
 void stm_sync_set_pool_serial(stm_sync *s, const uint8_t serial[16])
 {
     if (!s || !serial) return;
@@ -6727,8 +6734,9 @@ stm_status stm_sync_attach_alloc(stm_sync *s, uint16_t device_id,
         pthread_mutex_unlock(&s->lock);        stm_pool_unlock_shared(s->pool);
         return STM_EINVAL;
     }
-    stm_status cs = stm_alloc_set_crypt_ctx(alloc, s->metadata_key,
-                                               s->pool_uuid, di->uuid);
+    stm_btree_crypt_ctx dev_cx = sync_meta_cx(s);
+    memcpy(dev_cx.device_uuid, di->uuid, sizeof dev_cx.device_uuid);
+    stm_status cs = stm_alloc_set_crypt_ctx(alloc, &dev_cx);
     if (cs != STM_OK) {
         pthread_mutex_unlock(&s->lock);        stm_pool_unlock_shared(s->pool);
         return cs;
@@ -9822,8 +9830,7 @@ static stm_status sync_write_reserve_locked(stm_sync *s, uint64_t dataset_id,
                                                         res->dek);
     if (rks != STM_OK) return rks;
 
-    /* R36 P1-3: hardcode AEGIS-256 — see read path comment. */
-    res->mode    = STM_AEAD_AEGIS256;
+    res->mode    = s->cipher;
     res->tag_len = stm_aead_tag_len(res->mode);
     if (res->tag_len == 0) {
         stm_ct_memzero(res->dek, sizeof res->dek);
@@ -11091,8 +11098,7 @@ static stm_status sync_extent_fetch_decrypt(stm_sync *s,
             || cas_rec.n_replicas > STM_CAS_MAX_REPLICAS)
             return sync_rec_bad(rec_bad, STM_ECORRUPT);
 
-        stm_aead_mode cmode = STM_AEAD_AEGIS256;
-        size_t ctag_len = stm_aead_tag_len(cmode);
+        const size_t ctag_len = stm_aead_tag_len(s->cipher);
         if (ctag_len == 0) return STM_EINVAL;
         size_t ctotal = rec.len + ctag_len;
 
@@ -11159,13 +11165,11 @@ static stm_status sync_extent_fetch_decrypt(stm_sync *s,
             }
 
             size_t pt_out = 0;
-            stm_status ds = stm_aead_decrypt(cmode, s->metadata_key,
-                                                cnonce,
-                                                cad_packed, STM_AD_CAS_PACKED_LEN,
-                                                ccbuf, ctotal,
-                                                cpbuf, &pt_out);
+            stm_status ds = stm_unseal(s->cipher, s->metadata_key, cnonce,
+                                       cad_packed, STM_AD_CAS_PACKED_LEN,
+                                       ccbuf, ctotal, cpbuf, &pt_out);
             if (ds == STM_OK) {
-                /* R50 P3-2 defense-in-depth: stm_aead_decrypt's
+                /* R50 P3-2 defense-in-depth: stm_unseal's
                  * post-condition guarantees pt_out == ct_total -
                  * tag_len = rec.len, but assert it explicitly so a
                  * future AEAD primitive change can't silently feed
@@ -11256,8 +11260,7 @@ static stm_status sync_extent_fetch_decrypt(stm_sync *s,
                                        : missing;
     }
 
-    /* R36 P1-3: hardcode AEGIS-256 — see write path for rationale. */
-    stm_aead_mode mode = STM_AEAD_AEGIS256;
+    const stm_aead_mode mode = s->cipher;
     size_t tag_len = stm_aead_tag_len(mode);
     if (tag_len == 0) {
         stm_ct_memzero(dek, sizeof dek);
@@ -11288,7 +11291,7 @@ static stm_status sync_extent_fetch_decrypt(stm_sync *s,
      * (stamped by stm_extent_write); for reflinked extents origin is
      * inherited from the source extent. The AEAD ciphertext at
      * `rec.paddrs[*]` was bound to `origin` at write time; reconstruct
-     * the same identity here so AEGIS-256 verify succeeds. */
+     * the same identity here so the seal verifies. */
     ad.dataset_id   = rec.origin_dataset_id;
     ad.ino          = rec.origin_ino;
     ad.offset       = rec.origin_off;
@@ -12517,7 +12520,7 @@ stm_status stm_sync_reflink(stm_sync *s,
  * Nonce shape mirrors hot-extent encrypt: paddrs[0] || gen ||
  * pool_uuid (LE). Uniqueness guaranteed by allocator-fresh paddrs +
  * MountGenBump-protected gen advancement. Encryption mode is hardcoded
- * AEGIS-256, mirroring R36 P1-3's choice for hot extents.
+ * the pool's cipher, as hot extents are.
  *
  * AEAD key: pool metadata_key (NOT a per-dataset DEK). CAS chunks are
  * cross-dataset shareable, so the AD shape per ARCH §7.6.3 deliberately
@@ -12533,8 +12536,7 @@ static stm_status cas_chunk_encrypt_and_write_locked(
     if (!plaintext || pt_len == 0 || !paddrs || n_paddrs == 0
         || !content_hash) return STM_EINVAL;
 
-    stm_aead_mode mode = STM_AEAD_AEGIS256;
-    size_t tag_len = stm_aead_tag_len(mode);
+    size_t tag_len = stm_aead_tag_len(s->cipher);
     if (tag_len == 0) return STM_EINVAL;
     size_t total_bytes = pt_len + tag_len;
 
@@ -12566,10 +12568,9 @@ static stm_status cas_chunk_encrypt_and_write_locked(
     stm_ad_cas_pack(&ad, ad_packed);
 
     size_t written = 0;
-    stm_status es = stm_aead_encrypt(mode, s->metadata_key, nonce,
-                                       ad_packed, STM_AD_CAS_PACKED_LEN,
-                                       plaintext, pt_len,
-                                       cbuf, &written);
+    stm_status es = stm_seal(s->cipher, s->metadata_key, nonce,
+                             ad_packed, STM_AD_CAS_PACKED_LEN,
+                             plaintext, pt_len, cbuf, &written);
     if (es != STM_OK) { free(cbuf); return es; }
 
     /* Write to every replica's paddr. Each device's bdev write +
@@ -12826,7 +12827,7 @@ static stm_status cas_chunk_intern_locked(
     size_t n_replicas = sync_replica_targets_locked(s, dev);
     if (n_replicas < 1) return STM_EINVAL;
     if (n_replicas > STM_CAS_MAX_REPLICAS) n_replicas = STM_CAS_MAX_REPLICAS;
-    size_t tag_len = stm_aead_tag_len(STM_AEAD_AEGIS256);
+    size_t tag_len = stm_aead_tag_len(s->cipher);
     if (tag_len == 0) return STM_EINVAL;
     uint64_t total_bytes = (uint64_t)plain_len + (uint64_t)tag_len;
     uint64_t nblocks = (total_bytes + STM_UB_SIZE - 1u) / STM_UB_SIZE;
@@ -13959,8 +13960,7 @@ static stm_status promote_read_cold(stm_sync *s, sync_promote_job *j,
                                     void *plain, bool *rec_bad)
 {
     const stm_extent_record *C = &j->rec;
-    stm_aead_mode cmode = STM_AEAD_AEGIS256;
-    size_t ctag_len = stm_aead_tag_len(cmode);
+    size_t ctag_len = stm_aead_tag_len(s->cipher);
     if (ctag_len == 0u) return STM_EINVAL;
     size_t cold_total = C->len + ctag_len;
     void *cold_cbuf = malloc(cold_total);
@@ -14015,10 +14015,9 @@ static stm_status promote_read_cold(stm_sync *s, sync_promote_job *j,
             continue;
         }
         size_t pt_out = 0;
-        stm_status ds = stm_aead_decrypt(cmode, s->metadata_key, cnonce,
-                                         cad_packed, STM_AD_CAS_PACKED_LEN,
-                                         cold_cbuf, cold_total,
-                                         plain, &pt_out);
+        stm_status ds = stm_unseal(s->cipher, s->metadata_key, cnonce,
+                                   cad_packed, STM_AD_CAS_PACKED_LEN,
+                                   cold_cbuf, cold_total, plain, &pt_out);
         if (ds == STM_OK && pt_out == C->len) {
             decrypted = true;
             break;
@@ -15375,7 +15374,7 @@ static void scrub_read_replicas(stm_sync *s, const stm_extent_record *rec,
             continue;
         }
         size_t pt_out = 0;
-        if (stm_extent_decrypt(STM_AEAD_AEGIS256, dek, rec->paddrs[0],
+        if (stm_extent_decrypt(s->cipher, dek, rec->paddrs[0],
                                rec->gen, ad, cbuf, total_bytes, pbuf,
                                rec->len, &pt_out) != STM_OK) {
             rd->all_ok = false;   /* csum-fail */
@@ -15423,7 +15422,7 @@ scrub_rewrite_locked(stm_sync *s, const stm_extent_record *rec,
         if (!owned ||
             stm_bdev_write(bd_j, boff_j, src, total_bytes) != STM_OK ||
             stm_bdev_read(bd_j, boff_j, back, total_bytes) != STM_OK ||
-            stm_extent_decrypt(STM_AEAD_AEGIS256, dek, rec->paddrs[0],
+            stm_extent_decrypt(s->cipher, dek, rec->paddrs[0],
                                rec->gen, ad, back, total_bytes, pbuf,
                                rec->len, &pt_out) != STM_OK) {
             emit_repair_log(s, target, j, source, (uint8_t)rd->picked,
@@ -15485,12 +15484,11 @@ sync_scrub_verify_cb(uint64_t paddr, void *ctx)
         s->scrub_verify_test_hook(s->scrub_verify_test_ctx);
 #endif
 
-    /* AEAD setup matching stm_sync_write_extent. Hardcoded AEGIS-256
-     * (R36 P1-3) so cross-host portability is preserved. P7-16: the AD
+    /* AEAD setup matching stm_sync_write_extent. P7-16: the AD
      * is the record's `origin`, which reflink siblings share
      * (extent.tla::SharedReplicasAreCohabit); the ciphertext was bound
      * to it at write time. */
-    size_t tag_len = stm_aead_tag_len(STM_AEAD_AEGIS256);
+    size_t tag_len = stm_aead_tag_len(s->cipher);
     size_t total_bytes = rec.len + tag_len;
     void *cbuf = malloc(total_bytes);
     void *src  = malloc(total_bytes);

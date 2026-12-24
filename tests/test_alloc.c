@@ -21,6 +21,7 @@
  * either bootstrap geometry or btree scan cost.
  */
 #include "tharness.h"
+#include "test_cx.h"
 #include <stratum/alloc.h>
 #include <stratum/alloc_testing.h>
 #include <stratum/block.h>
@@ -88,8 +89,7 @@ static stm_alloc *make_fresh_alloc(stm_bdev *d)
     stm_alloc *a = NULL;
     STM_ASSERT_OK(stm_alloc_create(d, pool_uuid, device_uuid,
                                     TEST_BOOTSTRAP_BYTES, &a));
-    STM_ASSERT_OK(stm_alloc_set_crypt_ctx(a, TEST_ALLOC_KEY,
-                                             pool_uuid, device_uuid));
+    STM_ASSERT_OK(stm_alloc_set_crypt_ctx(a, T_CX(TEST_ALLOC_KEY, pool_uuid, device_uuid)));
     return a;
 }
 
@@ -658,8 +658,7 @@ STM_TEST(alloc_open_after_commit_is_blank) {
      * a load can decrypt nodes the prior session wrote. */
     uint64_t pool_uuid[2]   = { 0xA1A1A1A1A1A1A1A1ULL, 0xB2B2B2B2B2B2B2B2ULL };
     uint64_t device_uuid[2] = { 0xC3C3C3C3C3C3C3C3ULL, 0xD4D4D4D4D4D4D4D4ULL };
-    STM_ASSERT_OK(stm_alloc_set_crypt_ctx(a2, TEST_ALLOC_KEY,
-                                             pool_uuid, device_uuid));
+    STM_ASSERT_OK(stm_alloc_set_crypt_ctx(a2, T_CX(TEST_ALLOC_KEY, pool_uuid, device_uuid)));
 
     /* An explicit load WORKS with the known root + csum + gen —
      * shows that the data is actually there, just not auto-loaded.
@@ -1436,8 +1435,7 @@ STM_TEST(alloc_a_loaded_tree_keeps_its_single_blocks_out_of_the_room) {
     STM_ASSERT_OK(stm_alloc_open(d2, &a2));
     uint64_t pool_uuid[2]   = { 0xA1A1A1A1A1A1A1A1ULL, 0xB2B2B2B2B2B2B2B2ULL };
     uint64_t device_uuid[2] = { 0xC3C3C3C3C3C3C3C3ULL, 0xD4D4D4D4D4D4D4D4ULL };
-    STM_ASSERT_OK(stm_alloc_set_crypt_ctx(a2, TEST_ALLOC_KEY,
-                                             pool_uuid, device_uuid));
+    STM_ASSERT_OK(stm_alloc_set_crypt_ctx(a2, T_CX(TEST_ALLOC_KEY, pool_uuid, device_uuid)));
     STM_ASSERT_OK(ta_load(a2, root, /*gen=*/ 2, root_csum));
     const uint64_t used = 4u;
     STM_ASSERT_EQ(stm_alloc_data_free_blocks(a2),
@@ -1548,6 +1546,7 @@ static stm_tree_image_root ta_forge(stm_alloc *a, stm_bdev *d, uint64_t gen,
     ta_forgery f = { .v = v, .n = n, .short_at = short_at };
     const stm_btree_crypt_ctx cx = {
         .metadata_key = TEST_ALLOC_KEY,
+        .mode         = t_mode(),
         .pool_uuid    = { 0xA1A1A1A1A1A1A1A1ULL, 0xB2B2B2B2B2B2B2B2ULL },
         .device_uuid  = { 0xC3C3C3C3C3C3C3C3ULL, 0xD4D4D4D4D4D4D4D4ULL },
     };

@@ -545,7 +545,7 @@ layer is reached.
 (ds, ino, off) at which the AEAD ciphertext was first encrypted.
 Used by AD reconstruction at read / scrub / send — both reflink-
 siblings sharing the same paddrs reconstruct the SAME AEAD AD
-(invariant via extent.tla::SharedReplicasAreCohabit) so AEGIS-256
+(invariant via extent.tla::SharedReplicasAreCohabit) so the seal's
 verify succeeds. For non-reflinked extents origin equals the live
 (dataset_id, ino, off) — the prior write/read-path semantics are
 unchanged. `stm_extent_write` / `_overwrite` stamp origin = current
@@ -569,7 +569,7 @@ MVP caps:
 
 ### Crypt + Merkle
 
-Same envelope as the dataset / snapshot trees: AEGIS-256 under
+Same envelope as the dataset / snapshot trees: the pool's cipher under
 `metadata_key`, nonce `paddr || gen || pool_uuid`, AD `pool_uuid ||
 device_uuid_0`. Merkle chain via BLAKE3 over node ciphertext,
 rooted at `ub_extent_root.bp_csum` and folded into

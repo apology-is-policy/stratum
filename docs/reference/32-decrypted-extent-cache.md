@@ -357,10 +357,9 @@ cache eliminates `(N−1)/N` of the decrypt work.
   pools stay valid). A remaining lever: x86 SIMD (SSE/AVX) is still off (no
   on-target need; would want the BLAKE3 runtime-dispatch wiring).
 - **The XChaCha20-SIV fallback is ~40× slower than AEGIS-256** (~200 MB/s). It
-  is the AEAD only on hardware *without* AES acceleration; the Thylacine ARM64
-  target has the crypto extensions, so AEGIS-256 is used. On an AES-less
-  substrate the data path would be AEAD-bound at ~200 MB/s — a documented
-  fallback characteristic, not a target-hardware regression.
+  is the cipher of a pool made for hardware *without* AES acceleration, where
+  AEGIS-256 is about ten times slower than it (a Raspberry Pi 400: 7 against 77
+  MiB/s for a node). The data path there is bound by the AEAD.
 - **The dcache is per-`stm_sync` (per-pool), 2048 entries / 128 MiB linked**
   (CF-5a sizing; the pre-CF-5a 16/64 MiB was slot-bound for a whole-build
   working set). There is no cross-mount sharing (each pool's plaintext stays

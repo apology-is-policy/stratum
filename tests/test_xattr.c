@@ -32,6 +32,7 @@
  * now in the dataset_index + per-dataset engines.
  */
 #include "tharness.h"
+#include "test_cx.h"
 
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
@@ -106,9 +107,7 @@ static stm_xattr_index *xa_test_idx(void) {
     STM_ASSERT_OK(stm_dataset_index_create(/*current_txg=*/0, &xa_g_fx_ds_idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(xa_g_fx_ds_idx,
                                                   xa_g_fx_bdev, xa_g_fx_boot));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(xa_g_fx_ds_idx, XA_KEY,
-                                                    XA_POOL_UUID,
-                                                    XA_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(xa_g_fx_ds_idx, T_CX(XA_KEY, XA_POOL_UUID, XA_DEVICE_UUID)));
 
     /* Pre-create datasets id 2..XA_DS_ROSTER_MAX as siblings of root.
      * Each stm_dataset_create_child returns a monotonic id; we discard

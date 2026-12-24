@@ -77,10 +77,8 @@ stm_status stm_extent_encrypt(stm_aead_mode mode,
     stm_ad_extent_pack(ad, ad_packed);
 
     size_t written = 0;
-    stm_status s = stm_aead_encrypt(mode, key, nonce,
-                                      ad_packed, STM_AD_EXTENT_PACKED_LEN,
-                                      plaintext, pt_len,
-                                      out, &written);
+    stm_status s = stm_seal(mode, key, nonce, ad_packed, STM_AD_EXTENT_PACKED_LEN,
+                            plaintext, pt_len, out, &written);
     if (s != STM_OK) return s;
     if (out_len) *out_len = written;
     return STM_OK;
@@ -111,10 +109,8 @@ stm_status stm_extent_decrypt(stm_aead_mode mode,
     stm_ad_extent_pack(ad, ad_packed);
 
     size_t written = 0;
-    stm_status s = stm_aead_decrypt(mode, key, nonce,
-                                      ad_packed, STM_AD_EXTENT_PACKED_LEN,
-                                      ct_and_tag, ct_and_tag_len,
-                                      out_plaintext, &written);
+    stm_status s = stm_unseal(mode, key, nonce, ad_packed, STM_AD_EXTENT_PACKED_LEN,
+                              ct_and_tag, ct_and_tag_len, out_plaintext, &written);
     if (s != STM_OK) return s;
     if (out_pt_len) *out_pt_len = written;
     return STM_OK;

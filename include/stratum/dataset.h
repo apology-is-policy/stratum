@@ -584,17 +584,14 @@ stm_status stm_dataset_index_set_storage(stm_dataset_index *idx,
                                             stm_bootstrap *boot_0);
 
 /*
- * Install crypt context.  metadata_key (32 bytes) is borrowed — must
- * outlive the index.  pool_uuid + device_uuid_0 are copied.  Mandatory
- * before _load / _flush.
+ * Install crypt context. `cx` is copied, the key it names borrowed: it must
+ * outlive the index. Mandatory before _load / _flush.
  *
- * STM_EINVAL on NULL.
+ * STM_EINVAL for a context without a key or a cipher.
  */
 STM_MUST_USE
 stm_status stm_dataset_index_set_crypt_ctx(stm_dataset_index *idx,
-                                              const uint8_t *metadata_key,
-                                              const uint64_t pool_uuid[2],
-                                              const uint64_t device_uuid_0[2]);
+                                           const stm_btree_crypt_ctx *cx);
 
 /*
  * 9.7-impl-2: attach a pool-wide snapshot index for snap-aware COW

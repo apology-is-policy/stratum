@@ -9,6 +9,7 @@
  * last commit that landed was flushed.
  */
 #include "tharness.h"
+#include "test_cx.h"
 
 #include <stratum/block.h>
 #include <stratum/block_inject.h>
@@ -135,7 +136,7 @@ static uint32_t ti_rand(ti_env *e, uint32_t below)
 
 static void ti_place(ti_env *e)
 {
-    stm_btree_crypt_ctx cx = { .metadata_key = TI_KEY };
+    stm_btree_crypt_ctx cx = { .metadata_key = TI_KEY, .mode = t_mode() };
     memcpy(cx.pool_uuid, TI_POOL, sizeof TI_POOL);
     memcpy(cx.device_uuid, TI_DEV, sizeof TI_DEV);
     stm_tree_image_init(&e->im, &TI_SRC, e->x, 77u);

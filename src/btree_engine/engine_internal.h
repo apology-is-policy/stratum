@@ -64,7 +64,7 @@
 #define ENG_SPILL_INDIRECT_SIZE   (8u + STM_BTNODE_CHILD_BPTR_SIZE)   /* 72 */
 
 /*
- * A spill block is one 16-KiB engine-node region, AEGIS-256 encrypted
+ * A spill block is one 16-KiB engine-node region, sealed with the pool's cipher
  * (ciphertext [0, NODE_SIZE-32), tag in the trailing 32) and Merkle-
  * csummed exactly as a tree node — but its plaintext is an engine-owned
  * format, NOT a btnode:

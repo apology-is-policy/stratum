@@ -1015,6 +1015,7 @@ struct stm_uberblock {
     le64    ub_roster_hash;        //  8 B — hash of active roster
     le16    ub_device_count;       //  2 B — devices in roster at this commit
     le16    ub_device_id;          //  2 B — this device's slot in roster (0..count-1)
+    uint8_t ub_cipher;             //  1 B — what the pool is sealed with (§7.5.3)
 
     // Metadata roots (see §6, §7, §8)
     struct stm_bptr ub_main_root;       // 57 B — main fs tree
@@ -1792,9 +1793,9 @@ Three-level logical structure:
                 │ wraps
                 ▼
 ┌──────────────────────────────────────────┐
-│  Dataset key (D_i)                         │  per-dataset, 32 bytes (AEGIS-256
-│  ────────────────────                      │   master key; XChaCha20-SIV uses
-│  Randomly generated on dataset create.     │   48 bytes).
+│  Dataset key (D_i)                         │  per-dataset, 32 bytes, whichever
+│  ────────────────────                      │   the cipher (§7.5.2).
+│  Randomly generated on dataset create.     │
 │  Wrapped by W, stored in ub_key_schema     │  Wrapped form: D_i encrypted under W
 │  in the uberblock.                         │   + HMAC tag for integrity.
 │                                             │
@@ -1818,7 +1819,7 @@ Three-level logical structure:
 
 #### 7.3.2 Dataset key
 
-- 32-byte symmetric key for AEGIS-256, or 48-byte for XChaCha20-SIV (includes extended nonce state).
+- 32-byte symmetric key. AEGIS-256 takes it as it is; XChaCha20-SIV two subkeys derived from it (§7.5.2).
 - Randomly generated at dataset creation (CSPRNG: libsodium `randombytes_buf`).
 - Wrapped under the wrap key using PQ-hybrid:
   ```
@@ -1865,7 +1866,7 @@ This is NIST's recommended hybrid pattern post-FIPS 203 (2024).
 
 ### 7.4 Nonce construction and uniqueness
 
-AEGIS-256 takes a 32-byte nonce. XChaCha20-SIV takes 24 bytes. We use 24 bytes and pad to 32 for AEGIS (the extra 8 bytes are reserved; see §7.4.3).
+Both ciphers are given the same 32 bytes: AEGIS-256 takes them all as its nonce, XChaCha20-SIV all of them into its MAC and the last 8 into its cipher's 24-byte nonce (§7.5.2).
 
 #### 7.4.1 Nonce layout
 
@@ -1907,40 +1908,39 @@ The TLA+ spec `docs/specs/nonce.tla` formalizes these claims. Key lemmas:
 
 #### 7.5.1 AEGIS-256 (default on hardware with AES acceleration)
 
-- 32-byte key, 32-byte nonce, 16-byte tag.
+- 32-byte key, 32-byte nonce, 32-byte tag.
 - CAESAR portfolio winner for high-performance + robustness (2019).
 - ~6–10 GB/s/core on x86-64 + AES-NI + VAES.
 - ~1–2 GB/s/core on ARMv8 + crypto extensions.
-- On CPUs without hardware AES: software fallback at ~100 MB/s (unacceptable for production; fallback to XChaCha20-SIV on such hardware).
+- On CPUs without hardware AES: 7 MiB/s measured on a Raspberry Pi 400 (Cortex-A72, libsodium 1.0.20, one thread), which nobody can work with; XChaCha20-SIV on such hardware.
 
 Standards reference: CAESAR; proposed as ISO/IEC 18033-7.
 
 #### 7.5.2 XChaCha20-SIV (default on hardware without AES acceleration; also explicit-override)
 
-- 32-byte key + 32-byte SIV-derived subkey, 24-byte nonce, 16-byte tag.
-- Based on XChaCha20 stream cipher + Poly1305 MAC, with SIV wrapping (Harris et al. 2019).
-- Nonce-misuse resistant: if nonce accidentally repeats, attacker learns only that two plaintexts were equal. No CPA-break.
-- ~1–2 GB/s/core without hardware acceleration; uniform performance across CPUs.
-- Software-side mature; libsodium has XChaCha20-Poly1305 (need to add SIV wrapper — modest code, ~500 LOC).
+- The pool's or the dataset's 32-byte key `K`, 32-byte nonce `N`, 16-byte tag.
+- Two subkeys: `K_MAC || K_ENC = HKDF-Expand-SHA256(K, "stratum-seal-xchacha20-siv-v1", 64)`. No key serves two ciphers, nor the MAC and the cipher both.
+- `V = HMAC-SHA256(K_MAC, N || le64(|AD|) || AD || le64(|PT|) || PT)`, `TAG = V[0:16]`, `CT = XChaCha20(K_ENC, TAG || N[24:32], PT)`. A synthetic IV in the manner of RFC 5297, of our own making and not a published standard.
+- Nonce-misuse resistant: if a nonce accidentally repeats, an attacker learns only that two plaintexts were equal. No CPA-break.
+- Each byte is read twice, once for the MAC. Measured on the Raspberry Pi 400: 77 MiB/s for a 16 KiB node, HMAC-SHA256 120 of its own and XChaCha20 212; on an Apple M2 about 200 MiB/s. The same on every CPU, with or without AES.
+- Atop libsodium's HMAC-SHA256 and XChaCha20 alone (`src/crypto/aead_xchacha20_siv.c`, `seal.c`).
 
 #### 7.5.3 Mode selection
 
-At pool creation: auto-detect hardware (AES-NI on x86, crypto extensions on ARM). Select AEGIS-256 if available, XChaCha20-SIV otherwise.
+At pool creation, for good: AEGIS-256 if the machine that makes the pool has AES instructions (AES-NI on x86, the crypto extensions on ARM), XChaCha20-SIV otherwise, or what `stratum-mkfs --cipher` names. An image made on one machine to run on another should be told: an AEGIS-256 pool runs ten times slower than need be on a CPU without AES.
 
-Per-dataset override: `dataset set encryption=xchacha20-siv tank/archive` forces XChaCha20-SIV even on AES-capable hardware. Useful for cross-platform portability (a dataset encrypted with AEGIS might be slow to decrypt on ARM without crypto extensions).
+The mode is one byte of the uberblock, `ub_cipher`, the same for every device and every commit. All of the pool is sealed in it: metadata nodes, extents, CAS chunks. The key schema, which must be read before there is a key, is the one tree that is not sealed (§7.7.3). A mount refuses a mode it does not know (`STM_ENOTSUPPORTED`) and none (`STM_ECORRUPT`); a byte that was changed to the other mode opens nothing, since the two never share a key. A change of mode is a new pool and a send: a stream carries plaintext records, and the receiving pool seals them in its own (§11).
 
-Mode is stored in the dataset's uberblock entry. All blocks in a dataset use the same mode. Mode change requires re-encryption (expensive; rarely done).
+Not built: a dataset with a mode of its own (`dataset set encryption=...`).
 
 #### 7.5.4 Ciphertext layout on disk
 
 For a block of N bytes plaintext:
 ```
-[ciphertext: N bytes] [tag: 16 bytes]
+[ciphertext: N bytes] [tag: 32 bytes with AEGIS-256, 16 with XChaCha20-SIV]
 ```
 
-Disk allocation size: `N + 16` rounded up to 4 KiB. For a 128 KiB metadata node, disk footprint is 128 KiB + 16 bytes → 132 KiB → 33 blocks of 4 KiB (with waste in last block).
-
-For extent data, compression (§11) can shrink N; the 16-byte tag overhead is fixed.
+An extent of N bytes takes `N + tag` rounded up to 4 KiB; the tag's length is the pool's, the same for each. A metadata node keeps its own size: 32 bytes at its end are the tag's, and what XChaCha20-SIV leaves of them is zero, which a reader checks, so a node has one form on the disk.
 
 ### 7.6 Associated data
 
@@ -2368,7 +2368,7 @@ Both are per-extent, independent of the Merkle tree. The Merkle tree covers the 
 - **Root salt randomness source**: at pool creation, we pull 32 bytes from `/dev/urandom` (or libsodium `randombytes_buf`). OS-level entropy is assumed sufficient. If this becomes a concern (e.g., containerized environments without good entropy), we could require the key agent to provide the salt.
 - **Retired key retention policy**: how long do we keep retired keys around? Until no extent references them (scrub can prove this), then prune. Default: never prune automatically; admin-triggered.
 - **Merkle tree fan-out**: we implicitly use the Bε-tree's structure (fan-out ~100 for internal nodes). Alternative: a separate, flatter Merkle tree specifically for integrity. Probably not worth the overhead; using the Bε-tree structure is sufficient.
-- **SIV mode final choice**: AEGIS-256 vs XChaCha20-SIV depends on benchmarks on target hardware. Current plan: auto-detect + per-dataset override. If benchmarks reveal AEGIS is universally faster, we might default to it everywhere.
+- **The SIV mode's MAC**: HMAC-SHA256 is the slower half on a CPU without AES (§7.5.2). Keyed BLAKE3, which the tree has, measured three times as fast on the Raspberry Pi 400 (339 MiB/s for a node, the mode with it 130). It would change the construction and so the format.
 - **Key agent protocol**: 9P vs bespoke. Committed to 9P for consistency. Bespoke would be marginally simpler but introduces another wire format.
 - **Scrub parallelism**: single-threaded scrub is simple; parallel scrub (many devices in parallel) is faster. Default: parallel, one thread per device.
 - **Merkle salt per-commit vs per-pool**: a per-commit salt would thwart precomputation attacks more thoroughly, at the cost of changing the Merkle tree entirely on every commit (bad for incremental updates). Current decision: per-pool salt, acceptable tradeoff.
@@ -5570,7 +5570,7 @@ On SIGKILL: no cleanup. On next start, crash recovery (§12.12) activates.
 - BLAKE3: O'Connor et al. 2020.
 - ML-KEM: NIST FIPS 203, 2024.
 - AEGIS-256: Wu & Preneel, CAESAR 2013–2019.
-- XChaCha20-SIV: Harris et al. 2019.
+- XChaCha20-SIV: the synthetic IV after Rogaway & Shrimpton 2006 (RFC 5297); XChaCha20 after draft-irtf-cfrg-xchacha.
 - LRC: Papailiopoulos & Dimakis 2012; Sathiamoorthy et al. 2013.
 - TLA+: Lamport 2002+; 25 years of storage-industry use.
 - RCU / EBR / VBR: McKenney 2001+; Kirsch 2022.

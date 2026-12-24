@@ -1249,6 +1249,7 @@ static stm_status materialize_state(stm_ctl *c, ctl_session *s)
         "read-only: %d\n"
         "wedged: %d\n"
         "lists-unverified: %d\n"
+        "cipher: %s\n"
         "current-gen: %llu\n"
         "alloc-root-paddr: 0x%llx\n"
         "data-total-blocks: %llu\n"
@@ -1259,6 +1260,7 @@ static stm_status materialize_state(stm_ctl *c, ctl_session *s)
         (int)stats.read_only,
         (int)stats.wedged,
         (int)stats.lists_unverified,
+        stm_aead_name(stats.cipher),
         (unsigned long long)stats.current_gen,
         (unsigned long long)stats.alloc_root_paddr,
         (unsigned long long)stats.data_total_blocks,

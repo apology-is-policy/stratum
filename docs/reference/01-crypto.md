@@ -24,7 +24,8 @@ stays identical).
 
 ### AEAD
 
-Two modes, selectable per dataset:
+Two modes. A pool names one in its uberblock (`ub_cipher`) for all it seals; a
+keyfile names its own:
 
 | Mode | Key | Nonce | Tag | Source |
 |---|---|---|---|---|
@@ -35,6 +36,8 @@ Two modes, selectable per dataset:
 stm_aead_mode stm_aead_autodetect(void);     // AEGIS if AES-NI/ARMv8-crypto, else SIV
 size_t        stm_aead_tag_len(mode);
 size_t        stm_aead_key_len(mode);
+const char   *stm_aead_name(mode);           // "aegis256", "xchacha20-siv"
+stm_aead_mode stm_aead_by_name(name);        // 0 when there is none
 
 stm_status stm_aead_encrypt(mode, key, nonce[32],
                              ad, ad_len,
@@ -46,7 +49,8 @@ stm_status stm_aead_decrypt(mode, key, nonce[32],
                              pt, &out_len);
 ```
 
-- Tag is appended to ciphertext (`ct || tag`), not prepended.
+- AEGIS-256's tag lies behind the ciphertext (`ct || tag`), XChaCha20-SIV's
+  before it (`tag || ct`). `stm_seal` below puts both behind.
 - `ad` may be NULL / `ad_len` = 0.
 - Decrypt on tamper returns `STM_EBADTAG` and does NOT write
   plaintext.
@@ -210,6 +214,27 @@ cannot optimize away.
 
 ## Implementation
 
+### What a pool's blocks are sealed with (`seal.c`)
+
+```c
+stm_status stm_seal  (mode, key[32], nonce[32], ad, ad_len, pt, pt_len, out, &out_len);
+stm_status stm_unseal(mode, key[32], nonce[32], ad, ad_len, sealed, sealed_len, pt, &pt_len);
+```
+
+Every node, extent and chunk of a pool goes through these two, in the mode the
+pool's uberblock names, and nothing else in the tree names a cipher but the keyfile
+and janus. Each key is 32 bytes. AEGIS-256 takes it as it is; XChaCha20-SIV takes
+64 bytes made of it by HKDF-SHA256's expand step under the label
+`stratum-seal-xchacha20-siv-v1`, made for each call and wiped after it, so one key
+never serves two ciphers and nothing keeps a second copy of it. `out` is
+`ct || tag` in either mode: `pt_len + 32` bytes with AEGIS-256, `pt_len + 16` with
+XChaCha20-SIV. The two sides must not overlap.
+
+`stm_aead_autodetect` answers for the machine it runs on, and a pool may be made on
+one machine for another: `stratum-mkfs --cipher` says it. A build with the test hooks
+takes the answer from `STM_TEST_CIPHER` when that is set, so a run of the suites can
+seal every pool in the other cipher; an unknown name there ends the process.
+
 ### AEGIS-256
 
 `src/crypto/aead_aegis256.c` (56 lines). Direct pass-through to
@@ -340,7 +365,7 @@ invariants to the C symbols that realize them.
 | Suite | Coverage |
 |---|---|
 | `test_hash` (9 tests) | BLAKE3 empty / `abc` / long / stream==oneshot / keyed / derive_key; xxH3-64 known / empty / seeded; xxH3-128 distinct. |
-| `test_crypto` (21 tests) | AEGIS-256 roundtrip + tamper (ct / ad) + wrong-nonce; XChaCha20-SIV roundtrip + deterministic + nonce-misuse-differs-on-diff-pt + tamper (ct / tag) + empty PT + long AD + nonce-high-bytes-affect-tag + contiguous-tag-and-ct layout; HKDF RFC 5869 case 1; Argon2id deterministic + salt-differs; X25519 DH-agreement; random-bytes-nonzero; ct_equal basics; ct_memzero clears; hybrid-wrap zero-mlkem-pk roundtrip. |
+| `test_crypto` (25 tests) | `stm_seal` in both modes: its form, every way it must not open, refusals; XChaCha20-SIV's seal against an answer of another implementation; names; AEGIS-256 roundtrip + tamper (ct / ad) + wrong-nonce; XChaCha20-SIV roundtrip + deterministic + nonce-misuse-differs-on-diff-pt + tamper (ct / tag) + empty PT + long AD + nonce-high-bytes-affect-tag + contiguous-tag-and-ct layout; HKDF RFC 5869 case 1; Argon2id deterministic + salt-differs; X25519 DH-agreement; random-bytes-nonzero; ct_equal basics; ct_memzero clears; hybrid-wrap zero-mlkem-pk roundtrip. |
 | `test_hybrid` (6 tests) | Full PQ-hybrid roundtrip (small + large DEK); ct tamper fails; wrong sk fails; AD mismatch fails; wrap output differs across calls (randomness). |
 
 ## Status
@@ -348,6 +373,7 @@ invariants to the C symbols that realize them.
 - [x] AEGIS-256 AEAD (libsodium). `src/crypto/aead_aegis256.c`.
 - [x] XChaCha20-SIV AEAD (custom SIV over libsodium).
       `src/crypto/aead_xchacha20_siv.c`.
+- [x] One seal for a pool's blocks in either mode. `src/crypto/seal.c`.
 - [x] HKDF-SHA256. `src/crypto/hkdf.c`.
 - [x] Argon2id (libsodium). `src/crypto/argon2.c`.
 - [x] X25519 (libsodium). `src/crypto/x25519.c`.

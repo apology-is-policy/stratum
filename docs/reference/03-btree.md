@@ -205,9 +205,10 @@ SPLIT deltas until an EBR-aware SPLIT purge lands (future task).
 
 Not a btree variant: what the engine's trees share below it.
 `btree_store.h` has the crypt context, the seal of one node of any size
-(`stm_btree_node_encrypt`, `_decrypt`: AEGIS-256 under the metadata key, the
-tag in the place of the btnode's trailing csum, the nonce and the AD built of
-the node's place, its generation, the pool and the device), and
+(`stm_btree_node_encrypt`, `_decrypt`: the pool's cipher under the metadata key, the
+tag in the place of the btnode's trailing csum, zero behind a shorter one and checked,
+the nonce and the AD built of the node's place, its generation, the pool and the
+device), and
 `stm_btree_store_vtable`, through which a tree reaches its storage. The writer
 that gave the module its name wrote each index's tree whole, in 128 KiB nodes,
 at each commit; it went with v38.

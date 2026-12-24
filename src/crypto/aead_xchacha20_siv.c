@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * XChaCha20-Poly1305-SIV — Stratum v2 nonce-misuse-resistant AEAD.
+ * XChaCha20-SIV — Stratum v2 nonce-misuse-resistant AEAD.
  *
- * Construction (deterministic, not a published RFC; see ARCHITECTURE §7.5.2
- * and the design note at the bottom of this file):
+ * Construction (deterministic, not a published RFC; see ARCHITECTURE §7.5.2):
  *
  *   Key K (64 bytes) is split as K_MAC || K_ENC, 32 bytes each.
  *
@@ -102,11 +101,12 @@ static stm_status compute_mac(const uint8_t k_mac[32],
     return STM_OK;
 }
 
-stm_status stm_xchacha20_siv_encrypt(const uint8_t key[64],
-                                     const uint8_t nonce[32],
-                                     const void *ad, size_t ad_len,
-                                     const void *pt, size_t pt_len,
-                                     void *ct_and_tag, size_t *out_len)
+/* The tag is written last: a call that fails has written none. */
+stm_status stm_xchacha20_siv_seal(const uint8_t key[64],
+                                  const uint8_t nonce[32],
+                                  const void *ad, size_t ad_len,
+                                  const void *pt, size_t pt_len,
+                                  uint8_t *ct, uint8_t tag[16])
 {
     const uint8_t *k_mac = key;
     const uint8_t *k_enc = key + 32;
@@ -120,53 +120,42 @@ stm_status stm_xchacha20_siv_encrypt(const uint8_t key[64],
     memcpy(xnonce, V, 16);
     memcpy(xnonce + 16, nonce + 24, 8);
 
-    /* Stage tag locally; write to caller buffer only on success, so that a
-     * mid-operation failure leaves the caller's buffer untouched (honoring
-     * the "no partial ciphertext on failure" contract in crypto.h). */
-    uint8_t tag_local[16];
-    memcpy(tag_local, V, 16);
-
-    uint8_t *out = (uint8_t *)ct_and_tag;
-
-    /* XChaCha20 encrypt plaintext into out+16. An empty plaintext may be
-     * a NULL pointer, which libsodium declares never to be. */
-    if (pt_len != 0 && crypto_stream_xchacha20_xor(out + 16,
+    /* An empty plaintext may be a NULL pointer, which libsodium declares never
+     * to be. */
+    if (pt_len != 0 && crypto_stream_xchacha20_xor(ct,
                                     (const unsigned char *)pt,
                                     (unsigned long long)pt_len,
                                     xnonce, k_enc) != 0)
-    {
-        stm_ct_memzero(V, sizeof V);
-        stm_ct_memzero(tag_local, sizeof tag_local);
-        stm_ct_memzero(xnonce, sizeof xnonce);
-        return STM_EBACKEND;
-    }
-
-    /* Commit tag only after ciphertext is in place. */
-    memcpy(out, tag_local, 16);
-
-    if (out_len) *out_len = pt_len + 16;
+        s = STM_EBACKEND;
+    else
+        memcpy(tag, V, 16);
 
     stm_ct_memzero(V, sizeof V);
-    stm_ct_memzero(tag_local, sizeof tag_local);
     stm_ct_memzero(xnonce, sizeof xnonce);
-    return STM_OK;
+    return s;
 }
 
-stm_status stm_xchacha20_siv_decrypt(const uint8_t key[64],
+stm_status stm_xchacha20_siv_encrypt(const uint8_t key[64],
                                      const uint8_t nonce[32],
                                      const void *ad, size_t ad_len,
-                                     const void *ct_and_tag, size_t ct_and_tag_len,
-                                     void *pt, size_t *out_pt_len)
+                                     const void *pt, size_t pt_len,
+                                     void *ct_and_tag, size_t *out_len)
 {
-    if (ct_and_tag_len < 16) return STM_EINVAL;
+    uint8_t *out = (uint8_t *)ct_and_tag;
+    stm_status s = stm_xchacha20_siv_seal(key, nonce, ad, ad_len, pt, pt_len,
+                                          out + 16, out);
+    if (s == STM_OK && out_len) *out_len = pt_len + 16;
+    return s;
+}
 
+stm_status stm_xchacha20_siv_open(const uint8_t key[64],
+                                  const uint8_t nonce[32],
+                                  const void *ad, size_t ad_len,
+                                  const uint8_t *ct, size_t ct_len,
+                                  const uint8_t tag[16], void *pt)
+{
     const uint8_t *k_mac = key;
     const uint8_t *k_enc = key + 32;
-
-    const uint8_t *in  = (const uint8_t *)ct_and_tag;
-    const uint8_t *tag = in;
-    const uint8_t *ct  = in + 16;
-    size_t ct_len      = ct_and_tag_len - 16;
 
     uint8_t xnonce[24];
     memcpy(xnonce, tag, 16);
@@ -212,11 +201,24 @@ stm_status stm_xchacha20_siv_decrypt(const uint8_t key[64],
 
     /* An empty plaintext's buffer may be NULL, which memcpy may not take. */
     if (ct_len != 0) memcpy(pt, buf, ct_len);
-    if (out_pt_len) *out_pt_len = ct_len;
 
     stm_ct_memzero(buf, ct_len);
     stm_ct_memzero(V_prime, sizeof V_prime);
     stm_ct_memzero(xnonce, sizeof xnonce);
     if (buf != stack_buf) free(buf);
     return STM_OK;
+}
+
+stm_status stm_xchacha20_siv_decrypt(const uint8_t key[64],
+                                     const uint8_t nonce[32],
+                                     const void *ad, size_t ad_len,
+                                     const void *ct_and_tag, size_t ct_and_tag_len,
+                                     void *pt, size_t *out_pt_len)
+{
+    if (ct_and_tag_len < 16) return STM_EINVAL;
+    const uint8_t *in = (const uint8_t *)ct_and_tag;
+    stm_status s = stm_xchacha20_siv_open(key, nonce, ad, ad_len, in + 16,
+                                          ct_and_tag_len - 16, in, pt);
+    if (s == STM_OK && out_pt_len) *out_pt_len = ct_and_tag_len - 16;
+    return s;
 }

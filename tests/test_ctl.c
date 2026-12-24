@@ -27,6 +27,7 @@
 
 #include "test_fs_common.h"
 #include "tharness.h"
+#include "test_cx.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -420,6 +421,8 @@ STM_TEST(ctl_walk_state_attached_reports_counters)
     STM_ASSERT(strstr(body, "wedged: 0") != NULL);
     STM_ASSERT(strstr(body, "current-gen: ") != NULL);
     STM_ASSERT(strstr(body, "data-total-blocks: ") != NULL);
+    STM_ASSERT(strstr(body, t_mode() == STM_AEAD_AEGIS256 ? "\ncipher: aegis256\n"
+                                                          : "\ncipher: xchacha20-siv\n") != NULL);
     STM_ASSERT(strstr(body, "data-allocated-blocks: ") != NULL);
     STM_ASSERT(strstr(body, "data-free-blocks: ") != NULL);
 

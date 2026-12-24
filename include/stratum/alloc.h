@@ -151,8 +151,8 @@ STM_MUST_USE
 stm_status stm_alloc_load(stm_alloc *a, const stm_tree_image_root *root);
 
 /*
- * Install the per-pool metadata-encryption key + UUIDs used for AEAD
- * on every metadata-node write/read (P4-3b). The key is copied.
+ * Install what every metadata node is sealed with (P4-3b): the pool's key, its
+ * cipher and the UUIDs. The key is copied.
  * Safe to call before any commit / load; required before calling
  * `stm_alloc_load` or `stm_alloc_flush`. It begins a session: a flush
  * the last one left open is given up.
@@ -163,9 +163,7 @@ stm_status stm_alloc_load(stm_alloc *a, const stm_tree_image_root *root);
  */
 STM_MUST_USE
 stm_status stm_alloc_set_crypt_ctx(stm_alloc *a,
-                                     const uint8_t *metadata_key,
-                                     const uint64_t pool_uuid[2],
-                                     const uint64_t device_uuid[2]);
+                                   const stm_btree_crypt_ctx *cx);
 
 /*
  * The root of the tree the last commit landed with, or that was loaded; paddr 0

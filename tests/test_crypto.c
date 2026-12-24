@@ -262,6 +262,111 @@ STM_TEST(aead_decrypt_refuses_null_buffers_encrypt_refuses) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* stm_seal: what a pool's blocks are sealed with.                            */
+/* ------------------------------------------------------------------------- */
+
+static const stm_aead_mode SEAL_MODES[] = { STM_AEAD_AEGIS256, STM_AEAD_XCHACHA20_SIV };
+
+/* One form in either mode: the ciphertext, then the tag; and it opens with the key,
+ * nonce and AD it was sealed with, whole, in its own mode, or not at all. */
+STM_TEST(seal_opens_only_as_it_was_sealed) {
+    init_once();
+    uint8_t key[32], nonce[STM_AEAD_NONCE_LEN], ad[24], pt[200];
+    for (size_t i = 0; i < sizeof pt; i++) pt[i] = (uint8_t)(i * 5u + 1u);
+    for (size_t i = 0; i < 32u; i++) { key[i] = (uint8_t)(i + 9u); nonce[i] = (uint8_t)(i ^ 0x5au); }
+    memset(ad, 0x3c, sizeof ad);
+    for (size_t m = 0; m < 2u; m++) {
+        const stm_aead_mode mode = SEAL_MODES[m], other = SEAL_MODES[1u - m];
+        const size_t tag = stm_aead_tag_len(mode), whole = sizeof pt + tag;
+        uint8_t out[sizeof pt + STM_AEAD_TAG_LEN_MAX + 1u], back[sizeof out];
+        memset(out, 0xee, sizeof out);
+        size_t n = 0, got = 0;
+        STM_ASSERT_OK(stm_seal(mode, key, nonce, ad, sizeof ad, pt, sizeof pt, out, &n));
+        STM_ASSERT_EQ(n, whole);
+        STM_ASSERT_EQ(out[whole], 0xee);
+        STM_ASSERT_OK(stm_unseal(mode, key, nonce, ad, sizeof ad, out, n, back, &got));
+        STM_ASSERT_EQ(got, sizeof pt);
+        STM_ASSERT_MEM_EQ(back, pt, sizeof pt);
+        STM_ASSERT(stm_unseal(other, key, nonce, ad, sizeof ad, out, n, back, NULL) != STM_OK);
+        /* The primitive's own form is not this one where its key is not the pool's. */
+        if (mode == STM_AEAD_XCHACHA20_SIV) {
+            uint8_t twice[STM_AEAD_KEY_LEN_XCHACHA20_SIV];
+            memcpy(twice, key, 32u);
+            memcpy(twice + 32u, key, 32u);
+            memcpy(back, out + sizeof pt, tag);
+            memcpy(back + tag, out, sizeof pt);
+            STM_ASSERT_ERR(stm_aead_decrypt(mode, twice, nonce, ad, sizeof ad, back, n,
+                                            back, NULL), STM_EBADTAG);
+        }
+        for (size_t i = 0; i < whole; i += i < sizeof pt - 1u ? 37u : 1u) {
+            out[i] ^= 1u;
+            STM_ASSERT_ERR(stm_unseal(mode, key, nonce, ad, sizeof ad, out, n, back, NULL),
+                           STM_EBADTAG);
+            out[i] ^= 1u;
+        }
+        uint8_t *const part[] = { key, key + 31, nonce, nonce + 31, ad, ad + sizeof ad - 1u };
+        for (size_t i = 0; i < sizeof part / sizeof part[0]; i++) {
+            *part[i] ^= 1u;
+            STM_ASSERT_ERR(stm_unseal(mode, key, nonce, ad, sizeof ad, out, n, back, NULL),
+                           STM_EBADTAG);
+            *part[i] ^= 1u;
+        }
+        STM_ASSERT_ERR(stm_unseal(mode, key, nonce, ad, sizeof ad, out, n - 1u, back, NULL),
+                       STM_EBADTAG);
+        STM_ASSERT_ERR(stm_unseal(mode, key, nonce, ad, sizeof ad, out, tag - 1u, back, NULL),
+                       STM_EINVAL);
+        /* Nothing at all has a tag too. */
+        STM_ASSERT_OK(stm_seal(mode, key, nonce, NULL, 0, NULL, 0, out, &n));
+        STM_ASSERT_EQ(n, tag);
+        STM_ASSERT_OK(stm_unseal(mode, key, nonce, NULL, 0, out, n, NULL, &got));
+        STM_ASSERT_EQ(got, 0u);
+        STM_ASSERT_ERR(stm_seal(mode, NULL, nonce, NULL, 0, pt, 1, out, &n), STM_EINVAL);
+        STM_ASSERT_ERR(stm_seal(mode, key, nonce, NULL, 1, pt, 1, out, &n), STM_EINVAL);
+        STM_ASSERT_ERR(stm_seal(mode, key, nonce, NULL, 0, NULL, 1, out, &n), STM_EINVAL);
+        STM_ASSERT_ERR(stm_unseal(mode, key, nonce, NULL, 0, out, tag + 1u, NULL, &got), STM_EINVAL);
+    }
+    uint8_t out[64];
+    STM_ASSERT_ERR(stm_seal(STM_AEAD_INVALID, key, nonce, NULL, 0, pt, 1, out, NULL), STM_EINVAL);
+    STM_ASSERT_ERR(stm_seal((stm_aead_mode)3, key, nonce, NULL, 0, pt, 1, out, NULL), STM_EINVAL);
+    STM_ASSERT_ERR(stm_unseal((stm_aead_mode)3, key, nonce, NULL, 0, out, 40, pt, NULL), STM_EINVAL);
+}
+
+/* What is on a disk stays readable: the subkeys' label, the MAC's input, the
+ * cipher's nonce and the tag's place, against another implementation's answer
+ * (made from ARCHITECTURE 7.5.2 alone, on no line of this library). */
+STM_TEST(seal_siv_known_answer) {
+    init_once();
+    static const uint8_t want[86] = {
+        0x56, 0x8e, 0x91, 0xd0, 0xf8, 0xf9, 0x23, 0xfb, 0x6c, 0x4b, 0xbc, 0xb7,
+        0xeb, 0x4b, 0xcd, 0xb9, 0x64, 0x7c, 0xf4, 0x74, 0x08, 0x7b, 0x69, 0x60,
+        0x18, 0x65, 0x0b, 0x60, 0xed, 0xb8, 0x6b, 0x63, 0x45, 0x84, 0x72, 0x0a,
+        0x89, 0x0f, 0x11, 0xf9, 0x1c, 0x17, 0x27, 0xcd, 0x32, 0x6a, 0x45, 0xf5,
+        0xd0, 0xd4, 0x8c, 0xdb, 0xea, 0x9c, 0x3c, 0x54, 0x1f, 0x3d, 0xff, 0x3c,
+        0xa6, 0xe2, 0x89, 0xb4, 0xa3, 0x88, 0xb0, 0xb1, 0x6a, 0xa0, 0x24, 0xa8,
+        0xba, 0x57, 0xcb, 0xc3, 0xd5, 0xf6, 0xa8, 0x9b, 0xfc, 0xdc, 0x1e, 0xd0,
+        0x84, 0x67,
+    };
+    uint8_t key[32], nonce[STM_AEAD_NONCE_LEN], pt[70], out[sizeof want];
+    for (size_t i = 0; i < 32u; i++) { key[i] = (uint8_t)i; nonce[i] = (uint8_t)(0x40u + i); }
+    for (size_t i = 0; i < sizeof pt; i++) pt[i] = (uint8_t)(i * 3u);
+    size_t n = 0;
+    STM_ASSERT_OK(stm_seal(STM_AEAD_XCHACHA20_SIV, key, nonce, "pool", 4, pt, sizeof pt, out, &n));
+    STM_ASSERT_EQ(n, sizeof want);
+    STM_ASSERT_MEM_EQ(out, want, sizeof want);
+}
+
+STM_TEST(aead_names_are_read_back) {
+    for (size_t m = 0; m < 2u; m++)
+        STM_ASSERT_EQ(stm_aead_by_name(stm_aead_name(SEAL_MODES[m])), SEAL_MODES[m]);
+    STM_ASSERT(strcmp(stm_aead_name(STM_AEAD_AEGIS256), "aegis256") == 0);
+    STM_ASSERT(strcmp(stm_aead_name(STM_AEAD_XCHACHA20_SIV), "xchacha20-siv") == 0);
+    const char *const none[] = { NULL, "", "aegis", "AEGIS256", "aegis256 ", "auto", "invalid" };
+    for (size_t i = 0; i < sizeof none / sizeof none[0]; i++)
+        STM_ASSERT_EQ(stm_aead_by_name(none[i]), STM_AEAD_INVALID);
+    STM_ASSERT(stm_aead_tag_len(stm_aead_autodetect()) != 0);
+}
+
+/* ------------------------------------------------------------------------- */
 /* HKDF-SHA256 (RFC 5869 test vectors, case 1).                               */
 /* ------------------------------------------------------------------------- */
 

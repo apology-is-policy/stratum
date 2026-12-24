@@ -4,6 +4,7 @@
  * and through a pool's mounts, with more keys than a node holds.
  */
 #include "tharness.h"
+#include "test_cx.h"
 #include "test_fs_common.h"
 
 #include <stratum/alloc.h>
@@ -562,7 +563,7 @@ static stm_status kt_forge(kt_env *e, kt_forged *f, uint64_t id, size_t *out_cou
     stm_tree_image im;
     stm_btree_crypt_ctx cx = { .plain = true };
     if (id == 0)            /* the schema's own number, but sealed */
-        cx = (stm_btree_crypt_ctx){ .metadata_key = key };
+        cx = (stm_btree_crypt_ctx){ .metadata_key = key, .mode = t_mode() };
     stm_tree_image_init(&im, &KT_FORGED, f,
                         id ? id : STM_TREE_IMAGE_ID_KEYSCHEMA);
     stm_tree_image_place(&im, e->boot, e->d, 0, &cx);
@@ -638,7 +639,7 @@ static void kt_pool_open(kt_pool *k, bool fresh)
     if (fresh) {
         STM_ASSERT_OK(stm_alloc_create(k->d, KT_POOL, KT_DEV,
                                          TEST_BOOTSTRAP_BYTES, &k->a));
-        STM_ASSERT_OK(stm_sync_create(k->p, k->a, &g_kt_wk, NULL, &k->s));
+        STM_ASSERT_OK(stm_sync_create(k->p, k->a, &g_kt_wk, NULL, 0, &k->s));
     } else {
         STM_ASSERT_OK(stm_alloc_open_blank(k->d, &k->a));
         STM_ASSERT_OK(stm_sync_open(k->p, k->a, &g_kt_wk, NULL, NULL, &k->s));

@@ -70,9 +70,7 @@ stm_status stm_alloc_load(stm_alloc *a, const stm_tree_image_root *root);
 void stm_alloc_close(stm_alloc *a);
 
 stm_status stm_alloc_set_crypt_ctx(stm_alloc *a,
-                                     const uint8_t *metadata_key,
-                                     const uint64_t pool_uuid[2],
-                                     const uint64_t device_uuid[2]);
+                                   const stm_btree_crypt_ctx *cx);
 
 // P5-3c: device-id stamping for multi-device pools
 stm_status stm_alloc_set_device_id(stm_alloc *a, uint16_t device_id);

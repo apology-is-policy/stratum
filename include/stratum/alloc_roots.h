@@ -44,9 +44,7 @@ void stm_alloc_roots_close(stm_alloc_roots *r);
  * caller's and has to outlive the index. */
 STM_MUST_USE
 stm_status stm_alloc_roots_set_crypt_ctx(stm_alloc_roots *r,
-                                         const uint8_t *metadata_key,
-                                         const uint64_t pool_uuid[2],
-                                         const uint64_t device_uuid_0[2]);
+                                         const stm_btree_crypt_ctx *cx);
 
 /* Fill the index from the tree at `root`. STM_ECORRUPT for a checksum or a
  * record that is wrong, STM_EBADTAG for a node that does not decrypt; the index

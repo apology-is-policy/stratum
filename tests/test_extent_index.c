@@ -27,6 +27,7 @@
  * + per-dataset engines.
  */
 #include "tharness.h"
+#include "test_cx.h"
 
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
@@ -123,9 +124,7 @@ static stm_extent_index *ex_test_idx(uint64_t current_txg) {
     STM_ASSERT_OK(stm_dataset_index_create(/*current_txg=*/0, &ex_g_fx_ds_idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(ex_g_fx_ds_idx,
                                                   ex_g_fx_bdev, ex_g_fx_boot));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(ex_g_fx_ds_idx, EX_FX_KEY,
-                                                    EX_FX_POOL_UUID,
-                                                    EX_FX_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(ex_g_fx_ds_idx, T_CX(EX_FX_KEY, EX_FX_POOL_UUID, EX_FX_DEVICE_UUID)));
 
     /* Pre-create datasets id 2..EX_FX_DS_ROSTER_MAX as siblings of root. */
     char name_buf[8];

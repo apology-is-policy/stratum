@@ -197,6 +197,9 @@ static stm_status sr_recv_apply(stm_recv_handle *h, const void *rec,
     return stm_recv_apply(h, rec, len);
 }
 
+/* The next pool's cipher; 0 leaves it to the machine. */
+static stm_aead_mode g_next_cipher;
+
 static void testpool_setup_area(testpool *p, const char *tag,
                                 const uint64_t pool_uuid[2],
                                 uint64_t dev_bytes, uint64_t area_bytes)
@@ -213,6 +216,7 @@ static void testpool_setup_area(testpool *p, const char *tag,
     stm_fs_format_opts fopts = {
         .device_size_bytes    = dev_bytes,
         .bootstrap_size_bytes = area_bytes,
+        .cipher               = g_next_cipher,
         .pool_uuid            = { pool_uuid[0], pool_uuid[1] },
         .device_uuid          = { 0xCC, 0xDD },
         .keyfile_path         = p->keyfile,
@@ -365,6 +369,56 @@ STM_TEST(full_send_roundtrip_three_extents) {
 
     testpool_teardown(&src);
     testpool_teardown(&tgt);
+}
+
+/* A stream carries what was sealed, not the seal: a pool of either cipher is sent to
+ * one of the other, a file read hot, one whose data lies in chunks, and one large
+ * enough for several records, and the target holds them under its own. */
+STM_TEST(a_send_crosses_from_one_cipher_to_the_other) {
+    static const stm_aead_mode modes[] = { STM_AEAD_AEGIS256, STM_AEAD_XCHACHA20_SIV };
+    enum { N = 74 * 4096 };
+    static uint8_t data[N], out[N];
+    for (size_t i = 0; i < N; i++) data[i] = (uint8_t)((i * 2654435761u) >> 13);
+    for (size_t m = 0; m < 2u; m++) {
+        testpool src, tgt;
+        g_next_cipher = modes[m];
+        testpool_setup(&src, "cross_src", POOL_UUID_SRC);
+        g_next_cipher = modes[1u - m];
+        testpool_setup(&tgt, "cross_tgt", POOL_UUID_TGT);
+        g_next_cipher = STM_AEAD_INVALID;
+        stm_sync *s_src = stm_fs_sync_for_test(src.fs), *s_tgt = stm_fs_sync_for_test(tgt.fs);
+        STM_ASSERT_EQ(stm_sync_cipher(s_src), modes[m]);
+        STM_ASSERT_EQ(stm_sync_cipher(s_tgt), modes[1u - m]);
+        for (uint64_t ino = 1; ino <= 3u; ino++) {
+            data[0] = (uint8_t)ino;
+            STM_ASSERT_OK(stm_fs_write(src.fs, 1, ino, 0, data, ino == 3u ? N : 4096u));
+        }
+        STM_ASSERT_OK(stm_fs_commit(src.fs));
+        STM_ASSERT_OK(stm_fs_migrate_to_cold(src.fs, 1, 2));
+
+        stm_send_handle *sh = NULL;
+        stm_recv_handle *rh = NULL;
+        STM_ASSERT_OK(stm_send_init(s_src, 1, 0, sr_send_snap(s_src, 1), &sh));
+        STM_ASSERT_OK(sr_recv_init(s_tgt, 1, &rh));
+        STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
+        stm_send_close(sh);
+        sr_recv_close(rh);
+        stm_sync_dcache_drain_for_test(s_tgt);
+        for (uint64_t ino = 1; ino <= 3u; ino++) {
+            const size_t len = ino == 3u ? N : 4096u;
+            size_t got = 0;
+            data[0] = (uint8_t)ino;
+            for (size_t off = 0; off < len; off += got) {
+                got = 0;
+                STM_ASSERT_OK(stm_fs_read(tgt.fs, 1, ino, off, out + off, len - off, &got));
+                STM_ASSERT(got > 0);
+                if (got == 0) break;
+            }
+            STM_ASSERT_MEM_EQ(out, data, len);
+        }
+        testpool_teardown(&src);
+        testpool_teardown(&tgt);
+    }
 }
 
 /* ========================================================================= */

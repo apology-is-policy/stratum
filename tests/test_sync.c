@@ -13,6 +13,7 @@
  *     end-to-end (reserves survive mount).
  */
 #include "tharness.h"
+#include "test_cx.h"
 #include <stratum/btree_engine_testing.h>
 #include <stratum/repair_log.h>
 #include <stratum/alloc.h>
@@ -137,7 +138,7 @@ static void make_fresh_pool(stm_bdev *d, stm_alloc **out_a, stm_sync **out_s,
     *out_p = make_test_pool(d);
     STM_ASSERT_OK(stm_alloc_create(d, POOL_UUID, DEVICE_UUID,
                                      TEST_BOOTSTRAP_BYTES, out_a));
-    STM_ASSERT_OK(stm_sync_create(*out_p, *out_a, make_wk(), NULL, out_s));
+    STM_ASSERT_OK(stm_sync_create(*out_p, *out_a, make_wk(), NULL, 0, out_s));
 }
 
 /* Tear down a pool handle triple. */
@@ -296,14 +297,14 @@ STM_TEST(sync_create_lays_the_device_out_at_its_roster_size) {
     uint64_t w0 = 0, w1 = 0;
     stm_bdev_io_stats(d, &w0, NULL, NULL);
     stm_sync *s0 = NULL;
-    STM_ASSERT_ERR(stm_sync_create(pool, a0, make_wk(), NULL, &s0), STM_EINVAL);
+    STM_ASSERT_ERR(stm_sync_create(pool, a0, make_wk(), NULL, 0, &s0), STM_EINVAL);
     stm_bdev_io_stats(d, &w1, NULL, NULL);
     STM_ASSERT_EQ(w1, w0);
     stm_alloc_close(a0);
     stm_alloc *a = NULL; stm_sync *s = NULL;
     STM_ASSERT_OK(stm_alloc_create(d, POOL_UUID, DEVICE_UUID,
                                      TEST_BOOTSTRAP_BYTES, &a));
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
     uint64_t p = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &p));
     STM_ASSERT_OK(stm_sync_commit(s));
@@ -436,6 +437,69 @@ STM_TEST(sync_open_keeps_a_layout_refusal) {
     stm_pool_close(pool2);
     stm_bdev_close(d);
     unlink(g_tmp_path);
+}
+
+/* The uberblock names what the pool is sealed with, whatever this machine would
+ * choose. A name there is none of is refused, zero as damage; another cipher's opens
+ * nothing. A create refuses such a one before it has written a byte. */
+STM_TEST(sync_a_pool_keeps_the_cipher_it_was_made_with) {
+    static const stm_aead_mode modes[] = { STM_AEAD_AEGIS256, STM_AEAD_XCHACHA20_SIV };
+    for (size_t m = 0; m < 2u; m++) {
+        make_tmp("cipher");
+        stm_bdev *d = open_fresh_device();
+        stm_pool *pool = make_test_pool(d);
+        stm_alloc *a = NULL;
+        stm_sync *s = NULL;
+        STM_ASSERT_OK(stm_alloc_create(d, POOL_UUID, DEVICE_UUID, TEST_BOOTSTRAP_BYTES, &a));
+        static uint8_t before[4096], after[4096];
+        memset(before, 0x77, sizeof before);        /* a create that begins clears it */
+        STM_ASSERT_OK(stm_bdev_write(d, 0, before, sizeof before));
+        STM_ASSERT_ERR(stm_sync_create(pool, a, make_wk(), NULL, (stm_aead_mode)3, &s),
+                       STM_EINVAL);
+        STM_ASSERT_OK(stm_bdev_read(d, 0, after, sizeof after));
+        STM_ASSERT_MEM_EQ(after, before, sizeof before);
+        STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, modes[m], &s));
+        STM_ASSERT_EQ(stm_sync_cipher(s), modes[m]);
+        uint64_t p = 0;
+        STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &p));
+        STM_ASSERT_OK(stm_sync_commit(s));
+        teardown(a, s, pool);
+
+        stm_uberblock good;
+        STM_ASSERT_OK(stm_sb_mount_scan(d, &good, NULL, NULL));
+        STM_ASSERT_EQ(good.ub_cipher, (uint8_t)modes[m]);
+        const uint64_t gen = stm_load_le64(good.ub_gen);
+        const struct { uint8_t cipher; stm_status s; } as[] = {
+            { 0, STM_ECORRUPT }, { 3, STM_ENOTSUPPORTED }, { 255, STM_ENOTSUPPORTED },
+            { (uint8_t)modes[1u - m], STM_EBADTAG }, { (uint8_t)modes[m], STM_OK },
+        };
+        for (size_t i = 0; i < sizeof as / sizeof as[0]; i++) {
+            stm_uberblock ub = good;
+            ub.ub_cipher = as[i].cipher;
+            for (uint32_t l = 0; l < STM_LABELS_PER_DEVICE; l++)
+                STM_ASSERT_OK(stm_sb_label_write(d, l, stm_sb_ring_slot_for_gen(gen), &ub));
+            stm_pool *p2 = make_test_pool(d);
+            stm_alloc *a2 = NULL;
+            stm_sync *s2 = NULL;
+            STM_ASSERT_OK(stm_alloc_open_blank(d, &a2));
+            const stm_status got = stm_sync_open(p2, a2, make_wk(), NULL, NULL, &s2);
+            STM_ASSERT_EQ(got, as[i].s);
+            if (got == STM_OK) {
+                STM_ASSERT_EQ(stm_sync_cipher(s2), modes[m]);
+                STM_ASSERT_OK(stm_alloc_reserve(a2, 8u, 0, &p));
+                STM_ASSERT_OK(stm_sync_commit(s2));
+                teardown(a2, s2, p2);
+                STM_ASSERT_OK(stm_sb_mount_scan(d, &ub, NULL, NULL));
+                STM_ASSERT_EQ(ub.ub_cipher, (uint8_t)modes[m]);
+                STM_ASSERT(stm_load_le64(ub.ub_gen) > gen);
+            } else {
+                stm_alloc_close(a2);
+                stm_pool_close(p2);
+            }
+        }
+        stm_bdev_close(d);
+        unlink(g_tmp_path);
+    }
 }
 
 STM_TEST(sync_mount_gen_bump) {
@@ -1413,7 +1477,8 @@ STM_TEST(sync_every_tree_has_its_own_number) {
         { "keys",        ub_root(&keys.ks_root, keys.ks_root_gen),
           STM_TREE_IMAGE_ID_KEYSCHEMA },
     };
-    stm_btree_crypt_ctx sealed = { .metadata_key = stm_sync_metadata_key(s) };
+    stm_btree_crypt_ctx sealed = { .metadata_key = stm_sync_metadata_key(s),
+                                   .mode = stm_sync_cipher(s) };
     const stm_btree_crypt_ctx plain = { .plain = true };
     memcpy(sealed.pool_uuid, POOL_UUID, sizeof sealed.pool_uuid);
     memcpy(sealed.device_uuid, DEVICE_UUID, sizeof sealed.device_uuid);
@@ -2352,7 +2417,7 @@ STM_TEST(sync_each_tree_is_sealed_under_its_own_number) {
 
     uint8_t key[32];
     STM_ASSERT_OK(stm_sync_get_dek(s, 0, 0, key));
-    stm_btree_crypt_ctx cx = { .metadata_key = key };
+    stm_btree_crypt_ctx cx = { .metadata_key = key, .mode = t_mode() };
     for (int i = 0; i < 2; i++) {
         cx.pool_uuid[i]   = stm_load_le64(ub.ub_pool_uuid[i]);
         cx.device_uuid[i] = stm_load_le64(ub.ub_device_uuid[i]);

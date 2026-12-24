@@ -30,6 +30,7 @@
  */
 
 #include "tharness.h"
+#include "test_cx.h"
 #include "tsock.h"
 
 #include <stratum/alloc.h>
@@ -288,7 +289,7 @@ static void build_pool_with_corvus_slot(void)
     STM_ASSERT_OK(stm_alloc_create(d, POOL_UUID, DEVICE_UUID,
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_pool *pool = make_test_pool(d);
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
 
     /* Inject a CURRENT CORVUS-tagged keyschema slot. The blob is an
      * opaque marker — the fake corvus ignores it and returns a canned
@@ -671,7 +672,7 @@ STM_TEST(corvus_provision_roundtrip) {
                                           TEST_BOOTSTRAP_BYTES, &a));
         stm_pool *pool = make_test_pool(d);
         stm_sync *s = NULL;
-        STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+        STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
 
         static const char ds_path[] = "users/corvus-test";
         uint64_t kid = 999;
@@ -727,7 +728,7 @@ STM_TEST(corvus_provision_refuses_bad_args) {
                                       TEST_BOOTSTRAP_BYTES, &a));
     stm_pool *pool = make_test_pool(d);
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
 
     /* Every call below fails arg validation BEFORE the lock + WRAP,
      * so socket_path is never dialed. */
@@ -797,7 +798,7 @@ STM_TEST(corvus_provision_refuses_duplicate) {
                                       TEST_BOOTSTRAP_BYTES, &a));
     stm_pool *pool = make_test_pool(d);
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
 
     static const char ds_path[] = "users/corvus-test";
     uint64_t kid = 0;
@@ -831,7 +832,7 @@ STM_TEST(corvus_keyslot_refuses_control_byte_path) {
     STM_ASSERT_OK(stm_alloc_create(d, POOL_UUID, DEVICE_UUID,
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_pool *pool = make_test_pool(d);
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
 
     static const uint8_t blob[16] = {
         0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89,
@@ -5271,7 +5272,7 @@ static void o1b_span_add(o1b_spans *v, uint64_t paddr, uint64_t len)
     if (v->n >= O1B_SPANS_MAX) return;
     uint64_t lo = stm_paddr_offset(paddr) * (uint64_t)STM_UB_SIZE;
     v->lo[v->n] = lo;
-    v->hi[v->n] = lo + len + stm_aead_tag_len(STM_AEAD_AEGIS256);
+    v->hi[v->n] = lo + len + stm_aead_tag_len(t_mode());
     v->n++;
 }
 
@@ -5337,7 +5338,7 @@ static o1b_io_tally o1b_tally(o1b_io_log *l, const o1b_spans *cold,
 /* One record's HOT blocks on a one-device pool: ceil((len + tag) / UB). */
 static uint64_t o1b_blocks(size_t len)
 {
-    size_t tag = stm_aead_tag_len(STM_AEAD_AEGIS256);
+    size_t tag = stm_aead_tag_len(t_mode());
     return (uint64_t)((len + tag + STM_UB_SIZE - 1u) / STM_UB_SIZE);
 }
 

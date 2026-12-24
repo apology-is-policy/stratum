@@ -881,9 +881,7 @@ stm_status stm_snapshot_index_set_storage(stm_snapshot_index *idx,
 
 STM_MUST_USE
 stm_status stm_snapshot_index_set_crypt_ctx(stm_snapshot_index *idx,
-                                               const uint8_t *metadata_key,
-                                               const uint64_t pool_uuid[2],
-                                               const uint64_t device_uuid_0[2]);
+                                            const stm_btree_crypt_ctx *cx);
 
 /*
  * Fill the index from the tree at `root`, in place of everything it held. Where

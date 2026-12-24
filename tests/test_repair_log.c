@@ -13,6 +13,7 @@
  */
 
 #include "tharness.h"
+#include "test_cx.h"
 
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
@@ -38,6 +39,7 @@ static stm_btree_crypt_ctx rl_cx(void)
 {
     return (stm_btree_crypt_ctx){
         .metadata_key = RL_KEY,
+        .mode         = t_mode(),
         .pool_uuid    = { POOL_UUID[0], POOL_UUID[1] },
         .device_uuid  = { DEVICE_UUID[0], DEVICE_UUID[1] },
     };

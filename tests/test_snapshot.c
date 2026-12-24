@@ -16,6 +16,7 @@
  * documented preconditions and error paths.
  */
 #include "tharness.h"
+#include "test_cx.h"
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
 #include <stratum/crypto.h>
@@ -762,8 +763,7 @@ static stm_snapshot_index *spp_index(stm_bdev *d, stm_bootstrap *b)
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY, SPP_POOL_UUID,
-                                                   SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     return idx;
 }
 
@@ -794,9 +794,7 @@ static stm_status spp_load(stm_snapshot_index *idx, uint64_t paddr, uint64_t gen
 STM_TEST(snapshot_persist_set_storage_required_for_commit) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY,
-                                                      SPP_POOL_UUID,
-                                                      SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     uint64_t paddr = 0; uint8_t cs[32];
     STM_ASSERT_ERR(spp_commit(idx, 1u, &paddr, cs), STM_EINVAL);
     stm_snapshot_index_close(idx);
@@ -810,9 +808,7 @@ STM_TEST(snapshot_persist_commit_load_roundtrip) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(/*current_txg=*/100, &idx));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY,
-                                                      SPP_POOL_UUID,
-                                                      SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
 
     /* Snap two datasets. R40 P3-2: stamp distinct extent_txg
      * values so the persist-roundtrip exercises every byte of the
@@ -848,9 +844,7 @@ STM_TEST(snapshot_persist_commit_load_roundtrip) {
     stm_snapshot_index *idx2 = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx2));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx2, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, SPP_KEY,
-                                                       SPP_POOL_UUID,
-                                                       SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     STM_ASSERT_OK(spp_load(idx2, paddr, 1u, cs));
 
     /* alpha + gamma present (beta gone). */
@@ -931,9 +925,7 @@ STM_TEST(snapshot_persist_tree_root_triple_roundtrip) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(/*current_txg=*/50, &idx));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY,
-                                                      SPP_POOL_UUID,
-                                                      SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
 
     uint8_t csum[32];
     for (size_t i = 0; i < 32; i++) csum[i] = (uint8_t)(i * 7u + 3u);
@@ -955,9 +947,7 @@ STM_TEST(snapshot_persist_tree_root_triple_roundtrip) {
     stm_snapshot_index *idx2 = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx2));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx2, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, SPP_KEY,
-                                                       SPP_POOL_UUID,
-                                                       SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     STM_ASSERT_OK(spp_load(idx2, paddr, 1u, cs));
 
     stm_snapshot_entry e;
@@ -981,9 +971,7 @@ STM_TEST(snapshot_persist_commit_idempotent_on_clean) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY,
-                                                      SPP_POOL_UUID,
-                                                      SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     uint64_t a = 0;
     STM_ASSERT_OK(stm_snapshot_create(idx, 1, "snap1", 0x1000, 0, NULL, 0, &a));
 
@@ -1018,9 +1006,7 @@ STM_TEST(snapshot_persist_long_hold_is_never_written) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY,
-                                                      SPP_POOL_UUID,
-                                                      SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     uint64_t a = 0;
     STM_ASSERT_OK(stm_snapshot_create(idx, 1, "snap1", 0x1000, 0, NULL, 0, &a));
     uint64_t paddr1 = 0; uint8_t cs1[32];
@@ -1045,9 +1031,7 @@ STM_TEST(snapshot_persist_long_hold_is_never_written) {
     stm_snapshot_index *idx2 = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx2));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx2, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, SPP_KEY,
-                                                       SPP_POOL_UUID,
-                                                       SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     STM_ASSERT_OK(spp_load(idx2, paddr3, 3u, cs3));
     stm_snapshot_entry e;
     STM_ASSERT_OK(stm_snapshot_lookup(idx2, a, &e));
@@ -1069,9 +1053,7 @@ STM_TEST(snapshot_persist_load_wrong_csum_rejected) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY,
-                                                      SPP_POOL_UUID,
-                                                      SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     uint64_t a = 0;
     STM_ASSERT_OK(stm_snapshot_create(idx, 1, "s", 0x100, 0, NULL, 0, &a));
     uint64_t paddr = 0; uint8_t cs[32];
@@ -1085,9 +1067,7 @@ STM_TEST(snapshot_persist_load_wrong_csum_rejected) {
     stm_snapshot_index *idx2 = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx2));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx2, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, SPP_KEY,
-                                                       SPP_POOL_UUID,
-                                                       SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     uint8_t wrong[32]; memcpy(wrong, cs, 32); wrong[0] ^= 1;
     STM_ASSERT_ERR(spp_load(idx2, paddr, 1u, wrong),
                     STM_ECORRUPT);
@@ -1106,9 +1086,7 @@ STM_TEST(snapshot_persist_load_wrong_key_rejected) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY,
-                                                      SPP_POOL_UUID,
-                                                      SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     uint64_t a = 0;
     STM_ASSERT_OK(stm_snapshot_create(idx, 1, "s", 0x100, 0, NULL, 0, &a));
     uint64_t paddr = 0; uint8_t cs[32];
@@ -1125,9 +1103,7 @@ STM_TEST(snapshot_persist_load_wrong_key_rejected) {
     uint8_t wrong_key[32];
     memcpy(wrong_key, SPP_KEY, 32);
     wrong_key[0] ^= 1;
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, wrong_key,
-                                                       SPP_POOL_UUID,
-                                                       SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, T_CX(wrong_key, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     STM_ASSERT_ERR(spp_load(idx2, paddr, 1u, cs),
                     STM_EBADTAG);
 
@@ -1148,9 +1124,7 @@ STM_TEST(snapshot_persist_current_txg_seeded_from_max_created) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(/*current_txg=*/50, &idx));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY,
-                                                      SPP_POOL_UUID,
-                                                      SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     uint64_t a = 0;
     STM_ASSERT_OK(stm_snapshot_create(idx, 1, "snap1", 0x100, 0, NULL, 0, &a));
     stm_snapshot_entry e;
@@ -1168,9 +1142,7 @@ STM_TEST(snapshot_persist_current_txg_seeded_from_max_created) {
     stm_snapshot_index *idx2 = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(/*current_txg=*/0, &idx2));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx2, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, SPP_KEY,
-                                                       SPP_POOL_UUID,
-                                                       SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     STM_ASSERT_OK(spp_load(idx2, paddr, 1u, cs));
 
     uint64_t txg_after = 0;
@@ -1196,9 +1168,7 @@ STM_TEST(snapshot_persist_next_id_seeded_after_load) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY,
-                                                      SPP_POOL_UUID,
-                                                      SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     uint64_t a, c, e;
     STM_ASSERT_OK(stm_snapshot_create(idx, 1, "x", 1, 0, NULL, 0, &a));
     STM_ASSERT_OK(stm_snapshot_create(idx, 1, "y", 2, 0, NULL, 0, &c));
@@ -1217,9 +1187,7 @@ STM_TEST(snapshot_persist_next_id_seeded_after_load) {
     stm_snapshot_index *idx2 = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx2));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx2, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, SPP_KEY,
-                                                       SPP_POOL_UUID,
-                                                       SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     STM_ASSERT_OK(spp_load(idx2, paddr, 1u, cs));
 
     uint64_t post_next = 0;
@@ -1729,9 +1697,7 @@ STM_TEST(snapshot_persist_dead_list_roundtrip) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(100, &idx));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY,
-                                                      SPP_POOL_UUID,
-                                                      SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     uint64_t s1 = 0, s2 = 0;
     STM_ASSERT_OK(stm_snapshot_create(idx, 1, "with-dead", 0xA, 0, NULL, 0, &s1));
     STM_ASSERT_OK(stm_snapshot_create(idx, 2, "no-dead",   0xB, 0, NULL, 0, &s2));
@@ -1753,9 +1719,7 @@ STM_TEST(snapshot_persist_dead_list_roundtrip) {
     stm_snapshot_index *idx2 = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx2));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx2, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, SPP_KEY,
-                                                       SPP_POOL_UUID,
-                                                       SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     STM_ASSERT_OK(spp_load(idx2, paddr, 1u, cs));
 
     size_t dc1 = 0, dc2 = 99;
@@ -1796,9 +1760,7 @@ STM_TEST(snapshot_persist_dead_list_idempotent_commit) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY,
-                                                      SPP_POOL_UUID,
-                                                      SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     uint64_t s = 0;
     STM_ASSERT_OK(stm_snapshot_create(idx, 1, "x", 1, 0, NULL, 0, &s));
     bool sf;
@@ -1976,8 +1938,7 @@ STM_TEST(snapshot_persist_all_over_the_tree_there_is) {
     spp_open_fresh(&d, &b);
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY, SPP_POOL_UUID,
-                                                   SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
     uint64_t id[FIRST + MORE], paddr = 0;
     uint8_t cs[32];
@@ -2017,8 +1978,7 @@ STM_TEST(snapshot_persist_a_delete_repoints_the_next_link) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY, SPP_POOL_UUID,
-                                                   SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     uint64_t s1 = 0, s2 = 0, s3 = 0;
     STM_ASSERT_OK(stm_snapshot_create(idx, 1, "s1", 0, 0, NULL, 10u, &s1));
     STM_ASSERT_OK(stm_snapshot_create(idx, 1, "s2", 0, 0, NULL, 20u, &s2));
@@ -2043,8 +2003,7 @@ STM_TEST(snapshot_persist_a_delete_repoints_the_next_link) {
     spp_reopen(&d, &b);
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY, SPP_POOL_UUID,
-                                                   SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     STM_ASSERT_OK(spp_load(idx, paddr, 1u, cs));
     STM_ASSERT_OK(stm_snapshot_lookup(idx, s3, &e));
     STM_ASSERT_EQ(e.prev_snap_id, s1);
@@ -2059,8 +2018,7 @@ STM_TEST(snapshot_persist_a_delete_repoints_the_next_link) {
     spp_reopen(&d, &b);
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY, SPP_POOL_UUID,
-                                                   SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     STM_ASSERT_ERR(spp_load(idx, paddr, 2u, cs), STM_ECORRUPT);
     /* A tree refused is not taken for the index's: its next commit writes all
      * it holds, which is nothing. */
@@ -2091,9 +2049,7 @@ STM_TEST(snapshot_ids_come_in_order_after_a_load) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(100, &idx));
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY,
-                                                   SPP_POOL_UUID,
-                                                   SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     char name[16];
     for (uint64_t i = 1; i <= 260; i++) {
         uint64_t id = 0;
@@ -2127,9 +2083,7 @@ STM_TEST(snapshot_ids_come_in_order_after_a_load) {
         idx = NULL;
         STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
         STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-        STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY,
-                                                       SPP_POOL_UUID,
-                                                       SPP_DEVICE_UUID));
+        STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
         STM_ASSERT_OK(spp_load(idx, paddr, 1u, cs));
     }
     stm_snapshot_index_close(idx);
@@ -2280,7 +2234,7 @@ static stm_status spp_reconcile(stm_snapshot_index *idx, stm_bootstrap *b)
 static stm_tree_image_root spp_engine(stm_bdev *d, stm_bootstrap *b, uint64_t gen)
 {
     stm_engine_store_ctx at = { .boot = b, .bdev = d, .dataset_id = 1u };
-    stm_btree_crypt_ctx cx = { .metadata_key = SPP_KEY };
+    stm_btree_crypt_ctx cx = { .metadata_key = SPP_KEY, .mode = t_mode() };
     memcpy(cx.pool_uuid, SPP_POOL_UUID, sizeof SPP_POOL_UUID);
     memcpy(cx.device_uuid, SPP_DEVICE_UUID, sizeof SPP_DEVICE_UUID);
     static const uint8_t key[16] = { 1, [15] = 0x42 };

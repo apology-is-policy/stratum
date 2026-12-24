@@ -778,7 +778,9 @@ typedef struct {
     le64    ub_roster_hash;                     /*  72 :  8 */
     le16    ub_device_count;                    /*  80 :  2 */
     le16    ub_device_id;                       /*  82 :  2 */
-    uint8_t ub_reserved_hdr[12];                /*  84 : 12 — align to 96 */
+    uint8_t ub_cipher;                          /*  84 :  1 — stm_aead_mode of the
+                                                 * whole pool, chosen at format */
+    uint8_t ub_reserved_hdr[11];                /*  85 : 11 — align to 96 */
 
     /* Metadata roots */
     stm_bptr ub_main_root;                      /*  96 : 64 — main fs tree */

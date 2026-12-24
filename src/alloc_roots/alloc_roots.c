@@ -112,15 +112,10 @@ void stm_alloc_roots_close(stm_alloc_roots *r)
 }
 
 stm_status stm_alloc_roots_set_crypt_ctx(stm_alloc_roots *r,
-                                         const uint8_t *metadata_key,
-                                         const uint64_t pool_uuid[2],
-                                         const uint64_t device_uuid_0[2])
+                                         const stm_btree_crypt_ctx *cx)
 {
-    if (!r || !metadata_key || !pool_uuid || !device_uuid_0) return STM_EINVAL;
-    stm_btree_crypt_ctx cx = { .metadata_key = metadata_key };
-    memcpy(cx.pool_uuid, pool_uuid, sizeof cx.pool_uuid);
-    memcpy(cx.device_uuid, device_uuid_0, sizeof cx.device_uuid);
-    stm_tree_image_place(&r->im, r->boot, r->bdev, 0, &cx);
+    if (!r || !stm_btree_crypt_ctx_keyed(cx)) return STM_EINVAL;
+    stm_tree_image_place(&r->im, r->boot, r->bdev, 0, cx);
     r->crypt_set = true;
     return STM_OK;
 }

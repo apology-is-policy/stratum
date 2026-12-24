@@ -128,7 +128,7 @@ static void dc_fixture_open(struct dc_fixture *f, const char *tag)
     STM_ASSERT_OK(stm_alloc_create(f->bd, POOL_UUID, DEVICE_UUID,
                                      TEST_BOOTSTRAP_BYTES, &f->alloc));
     f->sync = NULL;
-    STM_ASSERT_OK(stm_sync_create(f->pool, f->alloc, make_wk(), NULL,
+    STM_ASSERT_OK(stm_sync_create(f->pool, f->alloc, make_wk(), NULL, 0,
                                     &f->sync));
 }
 

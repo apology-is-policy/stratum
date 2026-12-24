@@ -133,7 +133,7 @@ STM_TEST(scrub_create_initial_state_is_idle) {
     STM_ASSERT_OK(stm_alloc_create(bd, POOL_UUID, DEVICE_UUID,
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
 
     stm_scrub *sc = NULL;
     STM_ASSERT_OK(stm_scrub_create(s, &sc));
@@ -168,7 +168,7 @@ STM_TEST(scrub_create_rejects_null_args) {
     STM_ASSERT_OK(stm_alloc_create(bd, POOL_UUID, DEVICE_UUID,
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
 
     STM_ASSERT_ERR(stm_scrub_create(s, NULL), STM_EINVAL);
 
@@ -208,7 +208,7 @@ static void scrub_fx_open(scrub_fx *fx, const char *tag)
     fx->pool = make_single_pool(fx->bd, DEVICE_UUID);
     STM_ASSERT_OK(stm_alloc_create(fx->bd, POOL_UUID, DEVICE_UUID,
                                      TEST_BOOTSTRAP_BYTES, &fx->a));
-    STM_ASSERT_OK(stm_sync_create(fx->pool, fx->a, make_wk(), NULL, &fx->s));
+    STM_ASSERT_OK(stm_sync_create(fx->pool, fx->a, make_wk(), NULL, 0, &fx->s));
     STM_ASSERT_OK(stm_scrub_create(fx->s, &fx->sc));
 }
 
@@ -996,7 +996,7 @@ STM_TEST(scrub_multi_device_covers_every_attached_alloc) {
                                      TEST_BOOTSTRAP_BYTES, &a0));
     stm_redundancy_profile prof = { STM_RED_MIRROR, (uint8_t)MDEV };
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a0, make_wk(), &prof, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a0, make_wk(), &prof, 0, &s));
 
     /* Attach device 1's alloc. */
     stm_alloc *a1 = NULL;
@@ -1095,7 +1095,7 @@ STM_TEST(scrub_skips_faulted_devices) {
                                      TEST_BOOTSTRAP_BYTES, &a0));
     stm_redundancy_profile prof = { STM_RED_MIRROR, (uint8_t)MDEV };
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a0, make_wk(), &prof, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a0, make_wk(), &prof, 0, &s));
 
     stm_alloc *a1 = NULL;
     STM_ASSERT_OK(stm_alloc_create(bds[1], POOL_UUID, duuid1,
@@ -1170,7 +1170,7 @@ STM_TEST(scrub_durable_resumes_after_reopen) {
                                      TEST_BOOTSTRAP_BYTES, &a1));
 
     stm_sync *s1 = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool1, a1, make_wk(), NULL, &s1));
+    STM_ASSERT_OK(stm_sync_create(pool1, a1, make_wk(), NULL, 0, &s1));
 
     /* Reserve 6 blocks across 2 ranges so scrub has work to do. */
     uint64_t p1 = 0, p2 = 0;
@@ -1287,7 +1287,7 @@ STM_TEST(scrub_durable_resumes_beta_run_after_reopen) {
     STM_ASSERT_OK(stm_alloc_create(bd1, POOL_UUID, DEVICE_UUID,
                                      TEST_BOOTSTRAP_BYTES, &a1));
     stm_sync *s1 = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool1, a1, make_wk(), NULL, &s1));
+    STM_ASSERT_OK(stm_sync_create(pool1, a1, make_wk(), NULL, 0, &s1));
 
     /* Reserve 6 blocks across 2 ranges. */
     uint64_t p1 = 0, p2 = 0;
@@ -1521,7 +1521,7 @@ STM_TEST(scrub_concurrent_with_fail_rejoin_stress) {
                                      TEST_BOOTSTRAP_BYTES, &as[0]));
     stm_redundancy_profile prof = { STM_RED_MIRROR, 2 };
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, as[0], make_wk(), &prof, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, as[0], make_wk(), &prof, 0, &s));
 
     for (int i = 1; i < N_DEV; i++) {
         STM_ASSERT_OK(stm_alloc_create(bds[i], POOL_UUID, duuids[i],
@@ -1676,7 +1676,7 @@ STM_TEST(scrub_cb_invoked_across_multiple_devices) {
                                      TEST_BOOTSTRAP_BYTES, &a0));
     stm_redundancy_profile prof = { STM_RED_MIRROR, (uint8_t)MDEV };
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a0, make_wk(), &prof, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a0, make_wk(), &prof, 0, &s));
 
     stm_alloc *a1 = NULL;
     STM_ASSERT_OK(stm_alloc_create(bds[1], POOL_UUID, duuid1,
@@ -1793,7 +1793,7 @@ static void mirror2_extent_setup(mirror2_extent_fx *fx, const char *tag) {
     STM_ASSERT_OK(stm_alloc_create(fx->bds[0], POOL_UUID, duuid0,
                                      TEST_BOOTSTRAP_BYTES, &fx->a0));
     stm_redundancy_profile prof = { STM_RED_MIRROR, (uint8_t)MDEV };
-    STM_ASSERT_OK(stm_sync_create(fx->pool, fx->a0, make_wk(), &prof, &fx->s));
+    STM_ASSERT_OK(stm_sync_create(fx->pool, fx->a0, make_wk(), &prof, 0, &fx->s));
 
     STM_ASSERT_OK(stm_alloc_create(fx->bds[1], POOL_UUID, duuid1,
                                      TEST_BOOTSTRAP_BYTES, &fx->a1));
@@ -2987,7 +2987,7 @@ static void t87_evac_case(const char *tag, bool exact)
                                      TEST_BOOTSTRAP_BYTES, &a[0]));
     stm_redundancy_profile prof = { STM_RED_MIRROR, 2u };
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a[0], make_wk(), &prof, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a[0], make_wk(), &prof, 0, &s));
     for (uint16_t i = 1; i < 3; i++) {
         STM_ASSERT_OK(stm_alloc_create(bds[i], POOL_UUID, du[i],
                                          TEST_BOOTSTRAP_BYTES, &a[i]));
@@ -3134,7 +3134,7 @@ STM_TEST(scrub_completion_signal_initially_clear) {
     STM_ASSERT_OK(stm_alloc_create(bd, POOL_UUID, DEVICE_UUID,
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
 
     stm_scrub *sc = NULL;
     STM_ASSERT_OK(stm_scrub_create(s, &sc));
@@ -3162,7 +3162,7 @@ STM_TEST(scrub_completion_signal_set_on_running_to_completed) {
     STM_ASSERT_OK(stm_alloc_create(bd, POOL_UUID, DEVICE_UUID,
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
 
     stm_scrub *sc = NULL;
     STM_ASSERT_OK(stm_scrub_create(s, &sc));
@@ -3207,7 +3207,7 @@ STM_TEST(scrub_completion_signal_survives_concurrent_reset) {
     STM_ASSERT_OK(stm_alloc_create(bd, POOL_UUID, DEVICE_UUID,
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
 
     stm_scrub *sc = NULL;
     STM_ASSERT_OK(stm_scrub_create(s, &sc));
@@ -3249,7 +3249,7 @@ STM_TEST(scrub_completion_signal_survives_concurrent_start) {
     STM_ASSERT_OK(stm_alloc_create(bd, POOL_UUID, DEVICE_UUID,
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
 
     stm_scrub *sc = NULL;
     STM_ASSERT_OK(stm_scrub_create(s, &sc));

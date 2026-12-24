@@ -7,6 +7,7 @@
 #define STRATUM_V2_BTREE_STORE_H
 
 #include <stratum/btnode.h>
+#include <stratum/crypto.h>
 #include <stratum/types.h>
 
 #include <stdbool.h>
@@ -20,12 +21,12 @@ extern "C" {
 /* ========================================================================= */
 
 /*
- * What every metadata node is sealed with: AEGIS-256 on the write, and checked on
- * the read. The one tree it cannot seal is the key schema, which holds the
+ * What every metadata node is sealed with, and checked on the read. The one tree it cannot seal is the key schema, which holds the
  * metadata key itself (ARCH 7.7.3): that one's context says `plain`.
  *
  *   metadata_key  — 32-byte pool key generated at sync_create and kept,
  *                    wrapped, in the key schema. Borrowed.
+ *   mode          — the pool's cipher (ub_cipher; stm_seal).
  *   pool_uuid     — bound into both the nonce (uniqueness across pools)
  *                    and the AD (cross-pool replay rejection).
  *   device_uuid   — bound into the AD so a node written to device X
@@ -35,7 +36,8 @@ extern "C" {
  * On-disk layout of a sealed metadata node of N bytes:
  *
  *   [0      .. N - 32)   ciphertext
- *   [N - 32 .. N)        AEAD tag
+ *   [N - 32 .. N)        AEAD tag; what a shorter one than 32 bytes leaves is zero,
+ *                        and a node where it is not does not open
  *
  * Parent bp_csum = BLAKE3(on-disk[0 .. N - 32)) —
  * covers the ciphertext, not the tag. Byte tamper in ciphertext is
@@ -43,6 +45,7 @@ extern "C" {
  */
 typedef struct {
     const uint8_t *metadata_key;   /* 32 bytes, borrowed; NULL when plain */
+    stm_aead_mode  mode;           /* none when plain */
     uint64_t       pool_uuid[2];
     uint64_t       device_uuid[2];
     /* The nodes lie in the clear, their BLAKE3 in the tag's place. For the one
@@ -50,10 +53,17 @@ typedef struct {
     bool           plain;
 } stm_btree_crypt_ctx;
 
-/* A key, or none and `plain`: never plaintext for want of a key. */
+/* A key and a cipher: what every tree but the key schema's takes. */
+static inline bool stm_btree_crypt_ctx_keyed(const stm_btree_crypt_ctx *cx)
+{
+    return cx && !cx->plain && cx->metadata_key && stm_aead_tag_len(cx->mode) != 0;
+}
+
+/* That, or neither and `plain`: never plaintext for want of a key. */
 static inline bool stm_btree_crypt_ctx_ok(const stm_btree_crypt_ctx *cx)
 {
-    return cx && cx->plain == (cx->metadata_key == NULL);
+    return stm_btree_crypt_ctx_keyed(cx) ||
+           (cx && cx->plain && !cx->metadata_key && cx->mode == STM_AEAD_INVALID);
 }
 
 /*
@@ -64,8 +74,8 @@ static inline bool stm_btree_crypt_ctx_ok(const stm_btree_crypt_ctx *cx)
  *                   btnode image produced by stm_btnode_*_encode
  *                   (including the plaintext self-csum in the trailing
  *                   32 bytes). After call on success: ciphertext in
- *                   bytes [0 .. node_size - 32) and AEGIS-256 tag
- *                   in the trailing 32 bytes. On failure: buf contents
+ *                   bytes [0 .. node_size - 32) and the tag in
+ *                   the trailing 32 bytes. On failure: buf contents
  *                   are undefined — the caller MUST NOT write it to disk.
  *
  * nonce construction (32 B): paddr (8 LE) ‖ gen (8 LE) ‖ pool_uuid (16 LE).

@@ -489,7 +489,7 @@ stm_status stm_snapshot_collect_newer     (idx, dataset_id,
 
 ```c
 stm_status stm_snapshot_index_set_storage    (idx, bdev_0, boot_0);
-stm_status stm_snapshot_index_set_crypt_ctx  (idx, key, pool_uuid, dev_uuid_0);
+stm_status stm_snapshot_index_set_crypt_ctx  (idx, cx);   // key, cipher, uuids
 stm_status stm_snapshot_index_load           (idx, *root);
 stm_status stm_snapshot_index_flush          (idx, target_gen, *out_root);
 stm_status stm_snapshot_index_finalize       (idx);
@@ -633,7 +633,7 @@ length checks are defense-in-depth against gross encoding drift.
 
 ### Crypt + Merkle
 
-Same envelope as the dataset tree: AEGIS-256 under `metadata_key`,
+Same envelope as the dataset tree: the pool's cipher under `metadata_key`,
 nonce `paddr || gen || pool_uuid`, AD `pool_uuid || device_uuid_0`.
 Merkle chain via BLAKE3 over node ciphertext, rooted at
 `ub_snap_root.bp_csum` and folded into `ub_merkle_root`.

@@ -39,6 +39,11 @@ jobs:
           - compiler: gcc
             sanitizer: off
             mode: release
+          # Every pool in the cipher this runner would not choose: the one for a
+          # processor without AES instructions.
+          - compiler: clang
+            sanitizer: asan
+            mode: xchacha20-siv
     steps:
       - uses: actions/checkout@v4
 
@@ -101,6 +106,7 @@ jobs:
       - name: test
         env:
           STM_TEST_NOFORK: ${{ matrix.mode == 'in-process' && '1' || '0' }}
+          STM_TEST_CIPHER: ${{ matrix.mode == 'xchacha20-siv' && matrix.mode || '' }}
         run: ctest --test-dir build --output-on-failure
 
   build-macos:

@@ -129,7 +129,7 @@ static void rc3_fixture_open(struct rc3_fixture *f, const char *tag)
     STM_ASSERT_OK(stm_alloc_create(f->bd, POOL_UUID, DEVICE_UUID,
                                      TEST_BOOTSTRAP_BYTES, &f->alloc));
     f->sync = NULL;
-    STM_ASSERT_OK(stm_sync_create(f->pool, f->alloc, rc3_wk(), NULL,
+    STM_ASSERT_OK(stm_sync_create(f->pool, f->alloc, rc3_wk(), NULL, 0,
                                     &f->sync));
 }
 

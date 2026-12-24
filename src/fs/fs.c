@@ -2427,7 +2427,7 @@ stm_status stm_fs_format(const char *path, stm_fs_format_opts *opts)
     if (s != STM_OK) { stm_alloc_close(a); stm_bdev_close(d); stm_hybrid_keys_wipe(&wk); return s; }
 
     stm_sync *sync = NULL;
-    s = stm_sync_create(pool, a, &wk, NULL, &sync);
+    s = stm_sync_create(pool, a, &wk, NULL, opts->cipher, &sync);
     if (s != STM_OK) { stm_pool_close(pool); stm_alloc_close(a); stm_bdev_close(d); stm_hybrid_keys_wipe(&wk); return s; }
 
     /* TLY-A1: bind the pool_serial BEFORE the first commit so it
@@ -18867,6 +18867,7 @@ stm_status stm_fs_stats_get(const stm_fs *fs, stm_fs_stats *out)
     out->wedged    = atomic_load_explicit(&fs->wedged, memory_order_acquire);
     stm_snapshot_index *lists_idx = stm_sync_snapshot_index(fs->sync);
     out->lists_unverified = lists_idx && stm_snapshot_index_boot_lists_unverified(lists_idx);
+    out->cipher = stm_sync_cipher(fs->sync);
 
     return STM_OK;
 }

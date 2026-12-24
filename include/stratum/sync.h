@@ -174,6 +174,10 @@ typedef struct {
  * contract above; invalid inputs return STM_EINVAL /
  * STM_ENOTSUPPORTED before any on-disk state is created.
  *
+ * `cipher`: what all of the pool's metadata and data are sealed with, for good
+ * (ub_cipher). STM_AEAD_INVALID leaves the choice to this machine
+ * (stm_aead_autodetect).
+ *
  * Before writing anything, a slot not REMOVED refuses the create when its
  * device cannot be joined: STM_ENODEV when it is gone (a FAULTED slot
  * with no bdev), STM_EIO when FAULTED, STM_EROFS when read-only. A join
@@ -183,6 +187,7 @@ STM_MUST_USE
 stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
                             const stm_hybrid_keys *wk,
                             const stm_redundancy_profile *profile,
+                            stm_aead_mode cipher,
                             stm_sync **out_sync);
 
 /* TLY-A1: set the pool's 16-byte binding anchor. Must be called
@@ -940,6 +945,9 @@ bool stm_sync_slot_left(const stm_sync *s, uint16_t device_id);
  * sync_create + restored at sync_open; never mutated thereafter).
  */
 const uint8_t *stm_sync_metadata_key(const stm_sync *s);
+
+/* The pool's cipher (ub_cipher), as fixed as its key; STM_AEAD_INVALID for NULL. */
+stm_aead_mode stm_sync_cipher(const stm_sync *s);
 
 /*
  * P7-8: read-only snapshot of sync's current_gen. Returned value

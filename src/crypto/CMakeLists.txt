@@ -5,6 +5,7 @@ set(STM_CRYPTO_SRCS
     aead_aegis256.c
     aead_xchacha20_siv.c
     aead.c
+    seal.c
     hkdf.c
     argon2.c
     x25519.c
