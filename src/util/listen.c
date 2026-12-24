@@ -255,15 +255,6 @@ void stm_unix_listen_retire(int fd, const char *path)
 #endif
 }
 
-void stm_unix_listen_closed(const char *path)
-{
-#if defined(__thylacine__)
-    (void)unlink(path);
-#else
-    (void)path;
-#endif
-}
-
 static bool flag_is_set(void *arg)
 {
     atomic_bool *stop = arg;

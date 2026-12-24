@@ -51,9 +51,8 @@ int stm_unix_listen_publish(int fd, const char *staged, const char *path);
 int stm_unix_listen_at(int fd, const char *path, mode_t mode, int backlog);
 
 /*
- * A listener gives its path up in two calls around its end: stm_unix_listen_retire
- * while it still takes a dial, before any shutdown() or close() of it, and
- * stm_unix_listen_closed after its close(). On a host the first removes the path:
+ * A listener gives its path up with stm_unix_listen_retire while it still takes a
+ * dial, before any shutdown() or close() of it. On a host that removes the path:
  * a socket that is closed is a dead daemon's to a daemon starting at its path,
  * which then takes the path, and a removal after that would take the new
  * daemon's name. It removes the path only while the file there is the one `fd`
@@ -64,11 +63,12 @@ int stm_unix_listen_at(int fd, const char *path, mode_t mode, int backlog);
  * look at start misjudges another machine's daemon there). It is remembered by `fd`,
  * for sixty-four listeners of a process at a time; the end of one past that, or
  * of one that was given no path, removes nothing, and the socket it leaves is a
- * dead daemon's to the next start. On Thylacine, where the path is the posted
- * service, the second removes it.
+ * dead daemon's to the next start. On Thylacine the path is the posted service: it
+ * stands until the process ends, when the kernel withdraws it, and this call does
+ * nothing. A name that is gone there says that its daemon has ended, its last commit
+ * included.
  */
 void stm_unix_listen_retire(int fd, const char *path);
-void stm_unix_listen_closed(const char *path);
 
 /*
  * Waits on the listening socket `fd` for a connection, or for `*stop`, which a

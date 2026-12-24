@@ -690,7 +690,6 @@ STM_TEST(p9_socket_a_listeners_end_leaves_the_next_ones_name) {
     int second = stm_stratumd_listen_unix(g_sock_path, 4, 0600, 0);
     STM_ASSERT_TRUE(second >= 0);
     close(first);
-    stm_unix_listen_closed(g_sock_path);
     STM_ASSERT_EQ(lstat(g_sock_path, &st), 0);
     STM_ASSERT_TRUE(S_ISSOCK(st.st_mode));
     int c = connect_client(g_sock_path);
@@ -727,7 +726,6 @@ STM_TEST(p9_socket_a_listeners_end_leaves_a_path_no_longer_its_own) {
 
     stm_unix_listen_retire(first, g_sock_path);
     close(first);
-    stm_unix_listen_closed(g_sock_path);
     struct stat st;
     STM_ASSERT_EQ(lstat(g_sock_path, &st), 0);
     STM_ASSERT_TRUE(S_ISSOCK(st.st_mode));
