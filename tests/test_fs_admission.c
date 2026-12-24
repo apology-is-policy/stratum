@@ -1447,6 +1447,46 @@ STM_TEST(fs_a_rollback_refused_before_its_swap_leaves_no_price_armed) {
     unlink(g_key_path);
 }
 
+/* The least room with which admission takes a claim: the nodes of the trees and what
+ * the stores write for it, its extent pieces past the first with them, as far as there
+ * are free runs. If the commit grows, also what it grows by and the deletes' reserve
+ * over the stores as they are then. */
+STM_TEST(fs_admission_wants_the_trees_the_stores_and_the_reserve_after) {
+    enum { NODES = 700 };
+    const stm_sync_store_growth made = { .chunks = 5000u, .snapshots = 300u };
+    uint64_t dir = 0, id = 0;
+    stm_fs *fs = reuse_fs("least_room", &dir);
+    if (!fs) return;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &id));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_sync_stores z;
+    STM_ASSERT_OK(stm_sync_meta_stores(stm_fs_sync(fs), &z));
+    uint64_t runs = 0, wrote = 0;
+    (void)stm_fs_admit_least_for_test(fs, &made, NODES, 0, false, &runs);
+    STM_ASSERT_TRUE(runs > 0u);
+    static const uint64_t frag[] = { 0, 1, UINT64_MAX };
+    for (size_t i = 0; i < sizeof frag / sizeof frag[0]; i++) {
+        stm_sync_store_growth all = made;
+        all.data_pieces = frag[i] < runs ? frag[i] : runs;
+        stm_sync_store_price p;
+        stm_sync_meta_price(&z, &all, &p);
+        STM_ASSERT_TRUE(i != 1u || p.writes > wrote);
+        wrote = p.writes;
+        const uint64_t now  = stm_fs_deletes_reserve_over_for_test(fs, &z);
+        const uint64_t then = stm_fs_deletes_reserve_over_for_test(fs, &p.after);
+        stm_test_info("%llu pieces: writes %llu, grows by %llu, the reserve %llu and "
+                      "then %llu", (unsigned long long)all.data_pieces,
+                      (unsigned long long)p.writes, (unsigned long long)p.grows,
+                      (unsigned long long)now, (unsigned long long)then);
+        STM_ASSERT_TRUE(then > now && p.grows + now > p.writes);
+        STM_ASSERT_EQ(stm_fs_admit_least_for_test(fs, &made, NODES, frag[i], false, &runs),
+                      NODES + p.writes);
+        STM_ASSERT_EQ(stm_fs_admit_least_for_test(fs, &made, NODES, frag[i], true, &runs),
+                      NODES + p.grows + then);
+    }
+    reuse_fs_done(fs);
+}
+
 /* What a change costs the stores. A record that goes, or a count that changes,
  * takes the place of the one it was: the stores have no more nodes after it, and
  * however many go, no more are written than the stores have. A record made may
@@ -1533,6 +1573,22 @@ STM_TEST(fs_a_store_grows_by_what_is_made_and_not_by_what_goes) {
     stm_sync_meta_price(&u, NULL, &q);
     STM_ASSERT_TRUE(p.writes >= p0.writes + 2u * 50u);
     STM_ASSERT_EQ(q.writes, p.writes);
+
+    /* The repair log is written once more whole, with the nodes it has yet to get. */
+    u = v = z;
+    u.repairs.debt.leaves = u.repairs.debt.internal = 0;
+    v.repairs.debt.leaves = 1000000u;
+    v.repairs.debt.internal = 0;
+    stm_sync_meta_price(&u, NULL, &q);
+    stm_sync_meta_price(&v, NULL, &p);
+    const uint64_t log = q.writes - p.writes;
+    STM_ASSERT_TRUE(q.writes > p.writes && log > 1u && p.writes >= log);
+    for (uint64_t has = 0; has <= log + 1u; has++) {
+        u.repairs.debt.leaves   = has / 2u;
+        u.repairs.debt.internal = has - has / 2u;
+        stm_sync_meta_price(&u, NULL, &q);
+        STM_ASSERT_EQ(q.writes, p.writes + (has < log ? log - has : 0u));
+    }
 
     /* How many keys one dataset may have after a claim: one comes with each dataset,
      * and any other may be the same one's. */

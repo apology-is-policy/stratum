@@ -131,6 +131,13 @@ uint64_t stm_fs_dataset_delete_nodes_for_test(stm_fs *fs, uint64_t ds);
 void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve,
                                      uint64_t *avail);
 
+/* The least available nodes with which admission takes `g`, dataset trees of `nodes`
+ * nodes and `frag` extent pieces past the first; no rollback's credit. `runs`: the free
+ * runs that cap the pieces. Its state is as before. */
+uint64_t stm_fs_admit_least_for_test(stm_fs *fs, const stm_sync_store_growth *g,
+                                     uint64_t nodes, uint64_t frag, bool growing,
+                                     uint64_t *runs);
+
 /* The deletes' reserve were the stores of these sizes, in nodes. */
 uint64_t stm_fs_deletes_reserve_over_for_test(stm_fs *fs,
                                               const stm_sync_stores *stores);

@@ -1972,9 +1972,10 @@ STM_TEST(alloc_a_number_told_after_the_key_is_in_the_trees_places) {
     unlink(g_tmp_path);
 }
 
-/* A commit at `gen` that leaves the sweep `room` nodes of the pool, and holds it to
- * them. UINT64_MAX: all there are. */
-static void ta_commit_in(stm_alloc *a, uint64_t gen, uint64_t room)
+/* A commit at `gen` that leaves the sweep `room` nodes of the pool, UINT64_MAX: all
+ * there are. The nodes it took, those of what was due with them. ta_commit_in holds
+ * it to the room. */
+static uint64_t ta_commit_leaving(stm_alloc *a, uint64_t gen, uint64_t room)
 {
     stm_bootstrap *b = stm_alloc_bootstrap(a);
     stm_tree_image_root r;
@@ -1982,12 +1983,18 @@ static void ta_commit_in(stm_alloc *a, uint64_t gen, uint64_t room)
     const uint64_t spare = stm_bootstrap_commit_spare(b);
     STM_ASSERT(spare > 8u && spare != UINT64_MAX);
     STM_ASSERT_OK(stm_alloc_flush(a, gen, room < spare ? spare - room : 0u, &r));
-    STM_ASSERT_TRUE(room == UINT64_MAX ||
-                    spare - stm_bootstrap_commit_spare(b) <= room);
+    const uint64_t took = spare - stm_bootstrap_commit_spare(b);
     STM_ASSERT_OK(stm_bootstrap_commit(b, gen));
     STM_ASSERT_OK(stm_bootstrap_commit_defer_stage(b));
     stm_bootstrap_commit_defer_finalize(b);
     STM_ASSERT_OK(stm_alloc_finalize(a));
+    return took;
+}
+
+static void ta_commit_in(stm_alloc *a, uint64_t gen, uint64_t room)
+{
+    const uint64_t took = ta_commit_leaving(a, gen, room);
+    STM_ASSERT_TRUE(room == UINT64_MAX || took <= room);
 }
 
 /* With room for two leaves only, each sweep goes on where the last one stopped: a
@@ -2071,7 +2078,7 @@ STM_TEST(alloc_a_sweep_takes_the_room_it_is_left) {
     STM_ASSERT_OK(ta_commit(a, 2));
     for (unsigned i = 0; i < RUNS / 2u; i++)
         STM_ASSERT_OK(stm_alloc_free(a, p[2u * (i * 577u % (RUNS / 2u))], 4));
-    STM_ASSERT_OK(ta_commit(a, 4));
+    (void)ta_commit_leaving(a, 4, 0);       /* a sweep with room for all needs no order */
     stm_alloc_stats st;
     uint64_t gen = 6, left = RUNS / 2u;
     static const uint64_t room[] = { 0, 2, 3, UINT64_MAX };

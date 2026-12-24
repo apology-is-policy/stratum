@@ -6975,6 +6975,32 @@ void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve,
     pthread_mutex_unlock(&fs->admit_mu);
 }
 
+uint64_t stm_fs_admit_least_for_test(stm_fs *fs, const stm_sync_store_growth *g,
+                                     uint64_t nodes, uint64_t frag, bool growing,
+                                     uint64_t *runs)
+{
+    if (!fs || !g || !runs) return 0;
+    const fs_admit_trees t = { .nodes = nodes };
+    pthread_mutex_lock(&fs->admit_mu);
+    const uint64_t avail = fs->admit_avail, freed = fs->admit_freed;
+    const uint64_t pieces = fs->admit_frag;
+    *runs = fs->admit_runs;
+    fs->admit_freed = 0;
+    fs->admit_frag  = frag;
+    uint64_t least = 0, most = UINT64_MAX;
+    while (least < most) {
+        const uint64_t mid = least + (most - least) / 2u;
+        fs->admit_avail = mid;
+        if (fs_admit_fits(fs, g, &t, growing)) most = mid;
+        else least = mid + 1u;
+    }
+    fs->admit_avail = avail;
+    fs->admit_freed = freed;
+    fs->admit_frag  = pieces;
+    pthread_mutex_unlock(&fs->admit_mu);
+    return least;
+}
+
 uint64_t stm_fs_deletes_reserve_over_for_test(stm_fs *fs,
                                               const stm_sync_stores *stores)
 {

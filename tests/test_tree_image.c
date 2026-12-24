@@ -785,8 +785,10 @@ STM_TEST(tree_image_edits_grow_nothing) {
         const stm_tree_image_claim many = { .adds = 1000000u };
         const uint64_t grown = stm_tree_image_size_after(&z, &many, &after);
         STM_ASSERT_TRUE(after.debt.internal > z.debt.internal);
-        STM_ASSERT_TRUE(grown >= after.debt.leaves - z.debt.leaves +
-                                 after.debt.internal - z.debt.internal);
+        const uint64_t puts = (z.all ? z.records : z.due) + many.adds;
+        STM_ASSERT_EQ(grown, after.debt.leaves - z.debt.leaves +
+                             after.debt.internal - z.debt.internal +
+                             puts * z.rec_spill);
     }
     ti_close(&e);
 }
@@ -806,6 +808,11 @@ STM_TEST(tree_image_what_is_due_costs_its_own_leaves) {
     ti_set(&e, 1u, false);
     const stm_tree_image_claim one = { .edits = 1u, .leaves = 1u };
     const uint64_t bound = stm_tree_image_size_bound(&z, &one);
+    const stm_tree_image_claim anywhere = { .edits = 1u };
+    STM_ASSERT_EQ(bound, stm_tree_image_size_bound(&z, &anywhere));
+    const stm_tree_image_claim apart = { .edits = 9u }, beside = { .edits = 9u, .leaves = 1u };
+    STM_ASSERT_TRUE(stm_tree_image_size_bound(&z, &beside) <
+                    stm_tree_image_size_bound(&z, &apart));
     ti_commit(&e);
     stm_test_info("%llu nodes written, at most %llu",
                   (unsigned long long)e.im.last_nodes, (unsigned long long)bound);
