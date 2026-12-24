@@ -164,9 +164,9 @@ void stm_alloc_roots_abort(stm_alloc_roots *r)
     if (r) stm_tree_image_abort(&r->im);
 }
 
-void stm_alloc_roots_keep(stm_alloc_roots *r)
+void stm_alloc_roots_keep(stm_alloc_roots *r, bool durable)
 {
-    if (r) stm_tree_image_keep(&r->im);
+    if (r) stm_tree_image_keep(&r->im, durable);
 }
 
 stm_status stm_alloc_roots_measure(stm_alloc_roots *r, stm_tree_image_size *out)

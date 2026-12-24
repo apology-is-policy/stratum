@@ -56,6 +56,8 @@
  * the directory removes inode, dirent and extent records from the tree. */
 #define BN_PER_DIR   16u
 #define BN_FILE_LEN  4096u
+/* Room for the files' blocks, so that the area is what fills up. */
+#define BN_DEVICE_BYTES (UINT64_C(128) * 1024u * 1024u)
 
 static stm_status bn_fill_dir(stm_fs *fs, uint64_t ds, uint64_t root,
                               unsigned k, unsigned *io_files)
@@ -93,6 +95,7 @@ static stm_status bn_fill(stm_fs *fs, uint64_t ds, uint64_t root,
         if (cs != STM_OK) return cs;
         if (s != STM_OK) { k++; break; }
     }
+    if (s == STM_ENOSPC) assert_metadata_full(fs);
     *out_dirs = k - first;
     return s;
 }
@@ -144,6 +147,7 @@ static stm_status bn_drop_dir(stm_fs *fs, uint64_t ds, uint64_t root,
 STM_TEST(fs_a_full_metadata_area_can_still_be_cut_down) {
     make_tmp("bn_full");
     stm_fs_format_opts fopts = default_format_opts();
+    fopts.device_size_bytes = BN_DEVICE_BYTES;
     fopts.bootstrap_size_bytes = UINT64_C(4) * 1024u * 1024u;
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
     stm_fs_mount_opts mopts = rw_mount_opts();
@@ -233,6 +237,7 @@ static unsigned bn_unlink_to_the_wall(stm_fs *fs, uint64_t ds, uint64_t root,
 STM_TEST(fs_deletes_under_a_snapshot_keep_the_reserve) {
     make_tmp("bn_snapdel");
     stm_fs_format_opts fopts = default_format_opts();
+    fopts.device_size_bytes = BN_DEVICE_BYTES;
     fopts.bootstrap_size_bytes = UINT64_C(4) * 1024u * 1024u;
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
     stm_fs_mount_opts mopts = rw_mount_opts();
@@ -268,6 +273,15 @@ STM_TEST(fs_deletes_under_a_snapshot_keep_the_reserve) {
                                 0100644u, 0, 0, &ino);
     }
     STM_ASSERT_OK(cr);
+    /* And more, for each unlink under the snapshot takes some nodes for good:
+     * the snapshot keeps what it rewrites. The files' numbers are stored low byte
+     * first, so a directory's files lie all over the tree, and its leaves empty
+     * together: nearly half the files go before many nodes come back. */
+    for (uint64_t reserve = 0, avail = 0; avail < reserve + 64u && next < dirs;) {
+        STM_ASSERT_OK(bn_drop_dir(fs, ds, root, next++));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        stm_fs_deletes_reserve_for_test(fs, &reserve, &avail);
+    }
     STM_ASSERT_OK(stm_fs_commit(fs));
 
     /* One unlink per commit under the snapshot until one is refused, before
@@ -277,6 +291,7 @@ STM_TEST(fs_deletes_under_a_snapshot_keep_the_reserve) {
     const unsigned under = bn_unlink_to_the_wall(fs, ds, root, next, dirs, &k,
                                                  &j, snaps, &n_snaps);
     fprintf(stderr, "    %u unlinks under %u snapshots", under, n_snaps);
+    STM_ASSERT_TRUE(under >= 1u);
     for (unsigned u = 0; u < 2u; u++) {
         int l = snprintf(nm, sizeof nm, "u%u", u);
         STM_ASSERT_OK(stm_fs_unlink(fs, ds2, root2, (const uint8_t *)nm,
@@ -323,6 +338,7 @@ static void bn_appends_at_the_wall(const char *tag, uint64_t stride)
 {
     make_tmp(tag);
     stm_fs_format_opts fopts = default_format_opts();
+    fopts.device_size_bytes = BN_DEVICE_BYTES;
     fopts.bootstrap_size_bytes = UINT64_C(4) * 1024u * 1024u;
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
     stm_fs_mount_opts mopts = rw_mount_opts();
@@ -361,15 +377,20 @@ static void bn_appends_at_the_wall(const char *tag, uint64_t stride)
 
     static uint8_t blk[4096];
     memset(blk, 0xA5, sizeof blk);
-    stm_status ws = STM_OK;
-    unsigned n = 0;
+    stm_status ws = STM_ENOSPC;
+    unsigned n = 1;         /* the first asks for more than the create did */
+    while ((ws = stm_fs_write(fs, ds, f, 0, blk, sizeof blk)) == STM_ENOSPC &&
+           next < dirs / 2u) {
+        STM_ASSERT_OK(bn_drop_dir(fs, ds, root, next++));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+    }
+    STM_ASSERT_OK(ws);
     for (; n < 1500u; n++) {
         ws = stm_fs_write(fs, ds, f, (uint64_t)n * stride * 4096u, blk,
                           sizeof blk);
         if (ws != STM_OK) break;
     }
-    STM_ASSERT_TRUE(n >= 1u);
-    STM_ASSERT_TRUE(ws == STM_OK || ws == STM_ENOSPC);
+    STM_ASSERT_ERR(ws, STM_ENOSPC);
     stm_status c1 = stm_fs_commit(fs);
     stm_status c2 = bn_drop_dir(fs, ds, root, next);
     stm_status c3 = stm_fs_commit(fs);

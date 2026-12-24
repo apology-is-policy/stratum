@@ -299,13 +299,19 @@ static stm_status engine_open(const stm_tree_image *im, stm_tree_image *at,
     return s;
 }
 
+/* One over no tree yet. */
+static stm_status engine_new(stm_tree_image *im)
+{
+    stm_status s = stm_btree_engine_create(&IMAGE_VT, im, &im->cx, im->tree_id,
+                                           &im->eng);
+    if (s == STM_OK) stm_btree_engine_own_nodes_only(im->eng);
+    return s;
+}
+
 static stm_status engine_want(stm_tree_image *im)
 {
     if (im->eng) return STM_OK;
-    if (im->durable.paddr == 0)
-        return stm_btree_engine_create(&IMAGE_VT, im, &im->cx, im->tree_id,
-                                       &im->eng);
-    return engine_open(im, im, &im->eng);
+    return im->durable.paddr == 0 ? engine_new(im) : engine_open(im, im, &im->eng);
 }
 
 /* ---- The mount. ----------------------------------------------------------- */
@@ -466,6 +472,7 @@ stm_status stm_tree_image_flush(stm_tree_image *im, uint64_t gen,
         im->kept = false;
         if (!stm_tree_image_due(im) &&
             (im->next.gen == gen || im->next.gen == im->durable.gen)) {
+            im->answered = true;
             *out = im->next;
             return STM_OK;
         }
@@ -490,8 +497,7 @@ stm_status stm_tree_image_flush(stm_tree_image *im, uint64_t gen,
         /* A leaf of the old tree does not read, and it must not stop the
          * commit that would write it anew. */
         im->rebuilt = true;
-        s = stm_btree_engine_create(&IMAGE_VT, im, &im->cx, im->tree_id,
-                                    &im->eng);
+        s = engine_new(im);
         if (s == STM_OK) {
             stm_tree_image_touch_all(im);
             s = write_due(im, gen);
@@ -543,19 +549,22 @@ stm_status stm_tree_image_finalize(stm_tree_image *im)
     im->flight_all = false;
     im->rebuilt    = false;
     im->open       = false;
+    im->answered   = false;
     return STM_OK;
 }
 
-void stm_tree_image_keep(stm_tree_image *im)
+void stm_tree_image_keep(stm_tree_image *im, bool durable)
 {
-    im->kept = im->open;
+    if (im->open && (durable || im->answered)) im->kept = true;
+    else                                       stm_tree_image_abort(im);
 }
 
 void stm_tree_image_abort(stm_tree_image *im)
 {
     if (!im->open) return;
-    im->open = false;
-    im->kept = false;
+    im->open     = false;
+    im->kept     = false;
+    im->answered = false;
     if (im->rebuilt) {
         engine_drop(im);
     } else if (im->flight.n > 0 || im->flight_all) {
@@ -654,8 +663,8 @@ static uint64_t spill_of(const stm_tree_image_size *z,
     return sat_mul(keys < most ? keys : most, z->rec_spill);
 }
 
-/* An edit counts as a delete does: it adds no byte to its leaf, and only a leaf
- * that grows splits. */
+/* An edit counts as a delete does: a record as long as the one it replaces adds
+ * no byte to its leaf, and only a leaf that grows splits. */
 static stm_btree_engine_claim claim_of(const stm_tree_image_size *z,
                                        const stm_tree_image_claim *c)
 {

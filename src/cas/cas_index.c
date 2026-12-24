@@ -620,10 +620,10 @@ void stm_cas_index_abort(stm_cas_index *idx) {
     must_unlock(&idx->lock);
 }
 
-void stm_cas_index_keep(stm_cas_index *idx) {
+void stm_cas_index_keep(stm_cas_index *idx, bool durable) {
     if (!idx) return;
     must_lock(&idx->lock);
-    stm_tree_image_keep(&idx->image);
+    stm_tree_image_keep(&idx->image, durable);
     must_unlock(&idx->lock);
 }
 

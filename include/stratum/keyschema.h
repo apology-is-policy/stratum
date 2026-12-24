@@ -99,7 +99,7 @@ stm_status stm_keyschema_flush(stm_keyschema *ks, uint64_t gen,
 STM_MUST_USE
 stm_status stm_keyschema_finalize(stm_keyschema *ks);
 void stm_keyschema_abort(stm_keyschema *ks);
-void stm_keyschema_keep(stm_keyschema *ks);
+void stm_keyschema_keep(stm_keyschema *ks, bool durable);
 
 /* Whether the schema on the disk is this one: stm_tree_image_check, for
  * tests. */
@@ -208,6 +208,9 @@ size_t stm_keyschema_count(const stm_keyschema *ks);
 
 /* How many of them are `dataset_id`'s, whatever their state. */
 size_t stm_keyschema_dataset_count(const stm_keyschema *ks, uint64_t dataset_id);
+
+/* The most any one dataset has. */
+size_t stm_keyschema_most_of_one(const stm_keyschema *ks);
 
 /* ========================================================================= */
 /* Rotation + retired-key sweeper (P4-4c, ARCH §7.7.2).                       */

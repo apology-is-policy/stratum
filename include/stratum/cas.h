@@ -356,7 +356,7 @@ stm_status stm_cas_index_flush(stm_cas_index *idx, uint64_t gen,
 STM_MUST_USE
 stm_status stm_cas_index_finalize(stm_cas_index *idx);
 void stm_cas_index_abort(stm_cas_index *idx);
-void stm_cas_index_keep(stm_cas_index *idx);
+void stm_cas_index_keep(stm_cas_index *idx, bool durable);
 
 /* For the admission (stm_tree_image_measure), and the records no reference
  * is left to, which the next commit's sweep takes out. */

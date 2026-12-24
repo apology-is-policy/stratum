@@ -594,10 +594,11 @@ struct stm_fs {
 } while (0)
 
 /* The guard of an op that can grow the metadata. Only an op that cannot
- * (unlink, rmdir, removexattr, a free, a snapshot's delete or release, a
+ * (unlink, rmdir, removexattr, a free, an oldest snapshot's delete, a release, a
  * key's eviction, the commit itself) takes the _NOGROW form, so an op not
  * sorted defaults to keeping the deletes' reserve; a delete in a dataset a
- * snapshot shares still marks (fs_mark_if_shared), and an op that writes
+ * snapshot shares still marks (fs_mark_if_shared), as does the delete of a
+ * snapshot with an older one, and an op that writes
  * its own guard calls fs_mark_growing. */
 #define FS_GUARD_WRITE(fs) do {                                            \
     FS_GUARD_WRITE_NOGROW(fs);                                             \
@@ -718,6 +719,7 @@ static void fs_store_growth_add(stm_sync_store_growth *to,
     to->trees          = fs_sat_add(to->trees, g->trees);
     to->datasets       = fs_sat_add(to->datasets, g->datasets);
     to->dataset_edits  = fs_sat_add(to->dataset_edits, g->dataset_edits);
+    to->clones         = fs_sat_add(to->clones, g->clones);
     to->snapshots      = fs_sat_add(to->snapshots, g->snapshots);
     to->snapshot_edits = fs_sat_add(to->snapshot_edits, g->snapshot_edits);
     to->keys           = fs_sat_add(to->keys, g->keys);
@@ -884,14 +886,33 @@ static void fs_admit_eng_refresh(const stm_fs *fs, fs_admit_eng *e)
     e->res = fs_delete_price(&e->snap, &c);
 }
 
-/* A snapshot's delete frees at most two full lists, takes its record out,
- * gives the one after it another predecessor, and moves the lists to the one
- * before it (stm_snapshot_delete). */
+/* The delete of a dataset's oldest snapshot frees at most two full lists, takes
+ * its record out and gives the one after it another predecessor
+ * (stm_snapshot_delete). It adds nothing, so it may use the deletes' reserve. */
 static const stm_sync_store_growth fs_snap_delete_growth = {
     .data_drops     = STM_SNAP_DEAD_LIST_MAX + STM_SNAP_COLD_DEAD_LIST_MAX,
+    .snapshot_edits = 2u,
+};
+
+/* That of one with an older one frees nothing: its lists move there, and that
+ * record gets longer. It grows the store, so it keeps the reserve: a pool full
+ * of such would otherwise spend it on them, and let nothing go after. */
+static const stm_sync_store_growth fs_snap_merge_growth = {
     .snapshots      = 1u,
     .snapshot_edits = 2u,
 };
+
+/* A clone's destroy drops any number of records, takes out its own and its keys,
+ * and gives its origin snapshot's hold back. While it stands that snapshot
+ * cannot go, and a delete in either dataset grows the area, so it may be all
+ * that can give room back: the reserve holds it whatever it drops. */
+static stm_sync_store_growth fs_clone_destroy_growth(const stm_sync_stores *z)
+{
+    return (stm_sync_store_growth){
+        .data_drops = UINT64_MAX, .dataset_edits = 1u, .snapshot_edits = 1u,
+        .key_edits = z->most_keys,
+    };
+}
 
 /* What the stores take of a minimal delete's commit over `z`: its tree's root,
  * and an extent record with each of its deletes, as a step of an orphan's free
@@ -908,7 +929,9 @@ static uint64_t fs_delete_stores_price(const stm_sync_stores *z)
 
 /* The deletes' reserve, with the stores as `z`: what a commit takes that
  * makes a minimal delete in any dataset (an unrooted one writes nothing until
- * an op roots it), or a snapshot's where there is one. Caller holds
+ * an op roots it), an oldest snapshot's where there is one, or a clone's
+ * destroy where there is one. What may use it adds nothing to a store, so
+ * however many go, the reserve is there for the next. Caller holds
  * admit_mu. */
 static uint64_t fs_admit_reserve(const stm_fs *fs, const stm_sync_stores *z)
 {
@@ -919,6 +942,12 @@ static uint64_t fs_admit_reserve(const stm_fs *fs, const stm_sync_stores *z)
     if (z->snapshots.records != 0u) {
         stm_sync_store_price p;
         stm_sync_meta_price(z, &fs_snap_delete_growth, &p);
+        if (p.writes > worst) worst = p.writes;
+    }
+    if (z->clones != 0u) {
+        const stm_sync_store_growth g = fs_clone_destroy_growth(z);
+        stm_sync_store_price p;
+        stm_sync_meta_price(z, &g, &p);
         if (p.writes > worst) worst = p.writes;
     }
     return worst;
@@ -3164,7 +3193,14 @@ static void fs_admit_reset(stm_fs *fs)
     if (s == STM_OK && first_read) {
         fs->check_inv2_held = false;
     } else if (s == STM_OK) {
-        const uint64_t need = fs_admit_reserve(fs, &fs->admit_stores);
+        /* Runs just freed are due a sweep: the next commit may be that alone,
+         * and a delete finds them gone. */
+        stm_sync_stores swept = fs->admit_stores;
+        stm_sync_store_price sweep;
+        stm_sync_meta_price(&swept, NULL, &sweep);
+        swept.pending = 0;
+        uint64_t need = fs_admit_reserve(fs, &swept);
+        if (sweep.writes > need) need = sweep.writes;
         bool fits = need <= avail;
         if (fs->check_inv2_held && !fits) {
             fprintf(stderr, "STRATUM-FS TESTING: after a commit a minimal "
@@ -6885,6 +6921,16 @@ void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve,
     *reserve = fs_admit_reserve(fs, &p.after);
     *avail   = fs->admit_avail;
     pthread_mutex_unlock(&fs->admit_mu);
+}
+
+uint64_t stm_fs_deletes_reserve_over_for_test(stm_fs *fs,
+                                              const stm_sync_stores *stores)
+{
+    if (!fs || !stores) return 0;
+    pthread_mutex_lock(&fs->admit_mu);
+    const uint64_t n = fs_admit_reserve(fs, stores);
+    pthread_mutex_unlock(&fs->admit_mu);
+    return n;
 }
 
 void stm_fs_fail_next_inode_free_for_test(stm_fs *fs, stm_status fail)
@@ -14665,7 +14711,10 @@ stm_status stm_fs_create_clone(stm_fs *fs, uint64_t parent_id,
             s = stm_xattr_verify_engine_at(xidx, origin.dataset_id,
                     origin.tree_root_paddr, origin.root_gen, origin.root_csum);
     }
-    if (s == STM_OK) s = fs_admit_store_ex(fs, 1u, 1u, 1u);
+    static const stm_sync_store_growth made = {
+        .datasets = 1u, .clones = 1u, .snapshot_edits = 1u, .keys = 1u,
+    };
+    if (s == STM_OK) s = fs_admit_growth_ex(fs, &made);
     if (s != STM_OK) {
         stm_rwlock_unlock(&fs->global);
         stm_hybrid_keys_wipe(&wk);
@@ -15154,9 +15203,12 @@ stm_status stm_fs_delete_snapshot(stm_fs *fs, uint64_t snapshot_id,
         return STM_ECORRUPT;
     }
 
-    stm_snapshot_entry gone;
-    stm_status as = stm_snapshot_lookup(sidx, snapshot_id, &gone);
-    if (as == STM_OK) as = fs_admit_growth_ex(fs, &fs_snap_delete_growth);
+    bool moves = false;
+    stm_status as = stm_snapshot_has_older(sidx, snapshot_id, &moves);
+    if (moves) fs_mark_growing(fs);
+    if (as == STM_OK)
+        as = fs_admit_growth_ex(fs, moves ? &fs_snap_merge_growth
+                                          : &fs_snap_delete_growth);
     if (as != STM_OK) {
         stm_rwlock_unlock(&fs->global);
         return as;
@@ -15656,7 +15708,8 @@ static void fs_rollback_claim(stm_fs *fs, size_t newer)
 {
     const stm_sync_store_growth g = {
         .data_drops = UINT64_MAX, .dataset_edits = 1u,
-        .snapshot_edits = fs_sat_add(newer, 1u),
+        .snapshots = 1u,    /* shorter, and maybe inline again */
+        .snapshot_edits = newer,
     };
     fs_claim_store(fs, &g);
 }
@@ -17428,13 +17481,13 @@ stm_status stm_fs_destroy_dataset(stm_fs *fs, uint64_t dataset_id,
     rep.unreadable_record_nodes = xs.unreadable_nodes;
     rep.undecodable_records = xs.undecodable_records;
 
-    /* A run or a chunk per record, its own record, its keys, and a clone's
-     * origin's: the hold it gives back, and what goes on that snapshot's
-     * lists. */
+    /* A run or a chunk per record, its own record, its keys, and the hold a
+     * clone gives back. Nothing goes on a list: the dataset has no snapshot, and
+     * what a clone's origin holds stays on its side. */
     const stm_sync_store_growth g = {
         .data_drops    = fs_sat_add(recs.n_hot, recs.n_cold),
         .dataset_edits = 1u,
-        .snapshots     = de.origin_snap_id != STM_DATASET_NO_ORIGIN ? 2u : 0u,
+        .snapshot_edits = de.origin_snap_id != STM_DATASET_NO_ORIGIN,
         .key_edits     = stm_sync_dataset_key_count(fs->sync, dataset_id),
     };
     s = fs_admit_growth_ex(fs, &g);

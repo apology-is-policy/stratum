@@ -83,6 +83,11 @@ void raw_claim_dead_entries(stm_fs *fs);
 stm_status raw_truncate(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t size,
                         bool *out_changed);
 
+/* After an op answered STM_ENOSPC: it was the metadata area that had no room,
+ * not the data. A pool too small on the data side meets that wall first, and
+ * the test then says nothing about the area. */
+void assert_metadata_full(stm_fs *fs);
+
 /* raw_claim_dir_drop: admit the deletes stm_dirent_drop_for_dir of `dir`
  * is about to take, one a record it holds. */
 void raw_claim_dir_drop(stm_fs *fs, uint64_t ds, uint64_t dir);

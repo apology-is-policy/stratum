@@ -657,7 +657,7 @@ stm_status stm_dataset_index_flush(stm_dataset_index *idx, uint64_t gen,
 STM_MUST_USE
 stm_status stm_dataset_index_finalize(stm_dataset_index *idx);
 void stm_dataset_index_abort(stm_dataset_index *idx);
-void stm_dataset_index_keep(stm_dataset_index *idx);
+void stm_dataset_index_keep(stm_dataset_index *idx, bool durable);
 
 /* #791 mount reconcile: report every live bootstrap node the dataset subsystem
  * occupies via `fn` -- the index's tree plus every present dataset's content
@@ -1203,6 +1203,9 @@ stm_status stm_dataset_index_commit_engines_finalize(stm_dataset_index *idx);
 STM_MUST_USE
 stm_status stm_dataset_index_measure(stm_dataset_index *idx,
                                      stm_tree_image_size *out);
+
+/* How many of the present datasets were made of a snapshot. */
+size_t stm_dataset_index_clones(stm_dataset_index *idx);
 
 /* The ids of the present datasets, up to `cap`; *out_n is how many
  * there are (STM_ERANGE when more than `cap`). */

@@ -2471,10 +2471,10 @@ void stm_dataset_index_abort(stm_dataset_index *idx) {
     must_unlock(&idx->lock);
 }
 
-void stm_dataset_index_keep(stm_dataset_index *idx) {
+void stm_dataset_index_keep(stm_dataset_index *idx, bool durable) {
     if (!idx) return;
     must_lock(&idx->lock);
-    stm_tree_image_keep(&idx->image);
+    stm_tree_image_keep(&idx->image, durable);
     must_unlock(&idx->lock);
 }
 
@@ -2762,6 +2762,18 @@ stm_status stm_dataset_index_measure(stm_dataset_index *idx,
                  : STM_EINVAL;
     must_unlock(&idx->lock);
     return s;
+}
+
+size_t stm_dataset_index_clones(stm_dataset_index *idx) {
+    if (!idx) return 0;
+    size_t n = 0;
+    must_lock(&idx->lock);
+    for (size_t i = 0; i < idx->slots_len; i++) {
+        const dataset_slot *s = idx->slots[i];
+        n += s->present && s->e.origin_snap_id != STM_DATASET_NO_ORIGIN;
+    }
+    must_unlock(&idx->lock);
+    return n;
 }
 
 stm_status stm_dataset_index_present_engines(stm_dataset_index *idx,

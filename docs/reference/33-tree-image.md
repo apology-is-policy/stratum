@@ -48,15 +48,18 @@ So the records are the truth and the tree is a copy:
 | `finalize` | the final uberblock has its quorum, or the commit was found clean | The new root is the durable one; the nodes it replaced are freed at its generation. |
 | `abort` | any failure before that | The new nodes are given back, the durable root stands, the keys are touched. |
 
-One failure is another case. A new pool's first commit that fails while its
-final uberblock is being written may leave it on some device, with nothing older
-beneath, and its retry writes the same bytes or none (`07-sb-sync.md`). There the
-flush is **kept**: `stm_tree_image_keep` leaves it open, and the retry's flush
-answers the same root if nothing was touched since. Its nodes were behind the
-commit's barrier. After every other failure they may not have reached the medium,
-and are written anew.
+One failure is another case. A commit that fails while its final uberblock is
+being written may leave it on some device, and its retry is at the same
+generation (`07-sb-sync.md`): with nothing changed it writes the same bytes, so the
+generation holds one content. (A new pool's first commit writes them or none.)
+There the flush is **kept**: `stm_tree_image_keep` leaves it open, and the retry's
+flush answers the same root if nothing was touched since. Its nodes were behind
+the commit's barrier. A retry that fails before its own keeps what it answered so,
+and gives back what it wrote (`durable` false). After every other failure the nodes
+may not have reached the medium, and are written anew.
 
-A FAULTED device is written nothing, and has one copy of its allocator's tree,
+A device that has left is let go of the same way as a FAULTED one, its open flush
+aborted. A FAULTED device is written nothing, and has one copy of its allocator's tree,
 its own. The commit aborts what an attempt before left open there and names the
 durable root, which no commit since has freed a node of. The changes stay
 touched, and the device's next commit writes them.

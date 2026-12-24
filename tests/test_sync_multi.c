@@ -5254,10 +5254,11 @@ static void attach_carried_over_leg(co_leg leg, const char *tag)
         STM_ASSERT_OK(stm_alloc_reserve(as[1], 1u, 0, &last));
         co_commit_unanswered(s, bds);
     }
+    /* A final begun keeps what the commit wrote for its retry, until the close. */
+    stm_sync_close(s);
     stm_bootstrap_stats before, after;
     STM_ASSERT_OK(stm_bootstrap_stats_get(stm_alloc_bootstrap(as[1]), &before));
     STM_ASSERT(before.pending_nodes > 0);
-    stm_sync_close(s);
     if (leg != CO_OVER_A_LOST_ANSWER) {
         stm_alloc_close(as[0]);
         STM_ASSERT_OK(stm_alloc_open_blank(bds[0], &as[0]));
@@ -5696,6 +5697,50 @@ STM_TEST(sync_multi_commit_retry_writes_its_reservation_again) {
     rr_res_leg("rrres");
     rr_add_leg("rradd");
     rr_open_leg("rropen");
+}
+
+/* A commit whose final reached device 0 alone, tried again with nothing changed
+ * between: it writes the same final, byte for byte, so its generation holds one
+ * content. Legs: at once; and after a try whose reservation failed, before any
+ * node of its own was durable. The control: a reserve between changes it. */
+STM_TEST(sync_multi_a_retry_with_nothing_changed_writes_the_same_final) {
+    for (unsigned leg = 0; leg < 3u; leg++) {
+        make_paths("rrfinal");
+        stm_bdev *b[NDEV] = {0};
+        open_bdevs(b);
+        stm_pool *p = make_multi_pool(b);
+        stm_alloc *a = NULL;
+        uint64_t du[2] = { DEV_UUID_LO[0], DEV_UUID_HI };
+        STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du,
+                                       TEST_BOOTSTRAP_BYTES, &a));
+        stm_sync *s = NULL;
+        STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+        STM_ASSERT_OK(stm_sync_commit(s));                         /* 1 */
+        uint64_t dp = 0;
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+        STM_ASSERT_OK(stm_sync_commit(s));                         /* 2, 3 */
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+        STM_ASSERT_ERR(rr_commit_failing(s, b, false, 6u), STM_EQUORUM);
+        STM_ASSERT(q4_root(b[0], 5) != 0);
+        uint8_t first[STM_UB_COPIES][STM_UB_SIZE], then[STM_UB_COPIES][STM_UB_SIZE];
+        q4_copy_gen(b[0], 5, true, first);
+        if (leg == 1u)
+            STM_ASSERT_ERR(rr_commit_failing(s, b, true, 6u), STM_EQUORUM);
+        if (leg == 2u) STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+        STM_ASSERT_OK(stm_sync_commit(s));                         /* 4, 5 */
+        q4_copy_gen(b[0], 5, true, then);
+        STM_ASSERT_EQ(memcmp(first, then, sizeof first) == 0, leg != 2u);
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+        STM_ASSERT_OK(stm_sync_commit(s));                         /* 6, 7 */
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        uint64_t took = 0, w = 0;
+        STM_ASSERT_OK(rr_open(b, &took, &w));
+        STM_ASSERT(took != 0);
+        close_bdevs(b);
+        unlink_paths();
+    }
 }
 
 /* ========================================================================= */

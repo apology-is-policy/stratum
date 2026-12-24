@@ -8649,6 +8649,50 @@ STM_TEST(engine_commit_bound_counts_inserts_past_the_last_key) {
     while (stm_ebr_try_advance() > 0) { }
 }
 
+/* Entries shorter than the claim says make a leaf that splits sooner: what is
+ * cut off to the left may be all of the leaf's own, and small ones go with it. */
+STM_TEST(engine_commit_bound_counts_short_entries_at_the_tail) {
+    static const uint64_t had[] = { 4866u, 4850u, 17u, 4866u, 1625u };
+    enum { MOST = 4866, MORE = 12 };
+    const uint64_t over = stm_btree_engine_leaf_bytes(8, 0);
+    static uint8_t val[MOST];
+    STM_ASSERT_EQ(over, 17u);
+    unsigned worst = 0;
+    for (unsigned n = 1; n <= MORE; n++) {
+        memstore ms; memstore_init(&ms);
+        stm_btree_crypt_ctx cx = test_cx();
+        stm_btree_engine *eng = NULL;
+        STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+        uint8_t key[8] = { 0 };
+        for (; key[7] < sizeof had / sizeof had[0]; key[7]++)
+            STM_ASSERT_OK(stm_btree_engine_insert(eng, key, 8, val,
+                                                  had[key[7]] - over));
+        uint64_t rp = 0;
+        uint8_t rc[32];
+        STM_ASSERT_OK(stm_btree_engine_commit(eng, 1, &rp, rc));
+        stm_btree_engine_debt d, now, then;
+        STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+        STM_ASSERT_EQ(d.leaves, 1u);                /* the leaf is just full */
+        const stm_btree_engine_claim c = {
+            .puts = n, .put_bytes = (uint64_t)n * MOST, .tail_bytes = MOST,
+        };
+        const uint64_t bound = stm_btree_engine_commit_bound(&d, &c);
+        stm_btree_engine_debt_after(&d, &c, &then);
+        for (unsigned i = 0; i < n; i++, key[7]++)
+            STM_ASSERT_OK(stm_btree_engine_insert(eng, key, 8, val, MOST - over));
+        const size_t before = ms.n;
+        STM_ASSERT_OK(stm_btree_engine_commit(eng, 2, &rp, rc));
+        STM_ASSERT_TRUE((uint64_t)(ms.n - before) <= bound);
+        STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &now));
+        STM_ASSERT_TRUE(now.leaves <= then.leaves);
+        const unsigned splits = (unsigned)(now.leaves - 1u);
+        if (splits > worst) worst = splits;
+        stm_btree_engine_destroy(eng);
+        memstore_destroy(&ms);
+    }
+    STM_ASSERT_TRUE(worst >= 3u);
+}
+
 /* A tall tree's bound follows its height, not its size. A commit that
  * reaches R leaves rewrites the root and R paths below it, so deleting
  * the first and the last key writes exactly 2h - 1 nodes, and the bound

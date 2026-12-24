@@ -907,10 +907,17 @@ static void pending_entries_free(pending_entry *e)
     }
 }
 
+typedef struct {
+    stm_btree_mt *tree;
+    stm_status    err;      /* what refused a record, if not the image */
+} alloc_load_ctx;
+
 static int alloc_load_one(const void *key, size_t key_len, const void *value,
                           size_t value_len, void *ctx)
 {
-    return stm_btree_mt_insert(ctx, key, key_len, value, value_len) != STM_OK;
+    alloc_load_ctx *c = ctx;
+    c->err = stm_btree_mt_insert(c->tree, key, key_len, value, value_len);
+    return c->err != STM_OK;
 }
 
 stm_status stm_alloc_load(stm_alloc *a, const stm_tree_image_root *root)
@@ -932,7 +939,9 @@ stm_status stm_alloc_load(stm_alloc *a, const stm_tree_image_root *root)
         alloc_unlock(a);
         return s;
     }
-    s = stm_tree_image_load(&a->image, root, alloc_load_one, loaded);
+    alloc_load_ctx lctx = { .tree = loaded, .err = STM_OK };
+    s = stm_tree_image_load(&a->image, root, alloc_load_one, &lctx);
+    if (lctx.err != STM_OK) s = lctx.err;
     /* The pending list and the counters are taken from the tree read before
      * anything of the handle's is replaced: an entry that cannot be right, or
      * no memory for one more, fails the load and changes nothing.
@@ -2040,11 +2049,11 @@ void stm_alloc_abort(stm_alloc *a)
     alloc_unlock(a);
 }
 
-void stm_alloc_keep(stm_alloc *a)
+void stm_alloc_keep(stm_alloc *a, bool durable)
 {
     if (!a) return;
     pthread_mutex_lock(&a->lock);
-    stm_tree_image_keep(&a->image);
+    stm_tree_image_keep(&a->image, durable);
     alloc_unlock(a);
 }
 

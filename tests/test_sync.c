@@ -2313,6 +2313,49 @@ STM_TEST(sync_each_tree_is_sealed_under_its_own_number) {
     unlink(g_tmp_path);
 }
 
+/* An uberblock names six trees (the allocators' are named by one of them), and
+ * the node each root names is one of the generation it says. One that names none, or a wrong one, is
+ * refused; it has a checksum of its own that is right, and the merkle root holds
+ * the roots' checksums alone. */
+STM_TEST(sync_open_refuses_a_root_that_names_no_tree) {
+    enum { ROOTS = 6, GEN = ROOTS, WHOLE, LEGS };
+    for (int leg = 0; leg < LEGS; leg++) {
+        make_tmp("no_tree");
+        stm_bdev *d = open_fresh_device();
+        stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+        make_fresh_pool(d, &a, &s, &pool);
+        STM_ASSERT_OK(stm_sync_commit(s));
+        teardown(a, s, pool);
+
+        static stm_uberblock ub;
+        stm_ub_key_schema_hdr ks;
+        STM_ASSERT_OK(stm_sb_mount_scan(d, &ub, NULL, NULL));
+        STM_ASSERT_OK(stm_ub_key_schema_unpack(ub.ub_key_schema, &ks));
+        stm_bptr *const root[ROOTS] = {
+            &ub.ub_alloc_root, &ub.ub_main_root, &ub.ub_snap_root,
+            &ub.ub_cas_index_root, &ub.ub_repair_log_root, &ks.ks_root,
+        };
+        if (leg < ROOTS) root[leg]->bp_paddr = stm_store_le64(0);
+        /* The key schema's nodes are plain: no seal holds their generation. */
+        if (leg == GEN)
+            ks.ks_root_gen = stm_store_le64(stm_load_le64(ks.ks_root_gen) + 2u);
+        stm_ub_key_schema_pack(&ks, ub.ub_key_schema);
+        STM_ASSERT_OK(stm_sb_ub_write_copies(
+            d, stm_sb_ring_slot_for_gen(stm_load_le64(ub.ub_gen)), &ub));
+
+        stm_pool *pool2 = make_test_pool(d);
+        STM_ASSERT_OK(stm_alloc_open_blank(d, &a));
+        const stm_status st = stm_sync_open(pool2, a, make_wk(), NULL, NULL, &s);
+        stm_test_info("leg %d: %s", leg, stm_strerror(st));
+        STM_ASSERT_EQ(st, leg == WHOLE ? STM_OK : STM_ECORRUPT);
+        if (st == STM_OK) stm_sync_close(s);
+        stm_alloc_close(a);
+        stm_pool_close(pool2);
+        stm_bdev_close(d);
+        unlink(g_tmp_path);
+    }
+}
+
 typedef struct { uint32_t calls, fail_at; } finalize_nth;
 
 static stm_status finalize_fails_once(stm_btree_engine *eng, void *arg)

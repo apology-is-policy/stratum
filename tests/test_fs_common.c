@@ -86,6 +86,19 @@ void raw_claim_dead_entries(stm_fs *fs)
     STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
 }
 
+void assert_metadata_full(stm_fs *fs)
+{
+    stm_fs_stats st = {0};
+    uint64_t reserve = 0, avail = 0;
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+    stm_fs_deletes_reserve_for_test(fs, &reserve, &avail);
+    stm_test_info("full: %llu nodes available, %llu of them the reserve; %llu "
+                  "data blocks", (unsigned long long)avail,
+                  (unsigned long long)reserve,
+                  (unsigned long long)st.data_avail_blocks);
+    STM_ASSERT_TRUE(st.data_avail_blocks >= 256u);
+}
+
 stm_status raw_truncate(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t size,
                         bool *out_changed)
 {

@@ -443,7 +443,7 @@ stm_status stm_alloc_flush(stm_alloc *a, uint64_t committed_gen,
 STM_MUST_USE
 stm_status stm_alloc_finalize(stm_alloc *a);
 void stm_alloc_abort(stm_alloc *a);
-void stm_alloc_keep(stm_alloc *a);
+void stm_alloc_keep(stm_alloc *a, bool durable);
 
 /*
  * Holds, in RAM only: a reader that copied records outside the sync lock

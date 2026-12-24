@@ -2053,6 +2053,11 @@ stm_status stm_fs_create_snapshot(stm_fs *fs, uint64_t dataset_id,
  *                 for the snapshot; stm_snapshot_long_hold) OR
  *                 clone-check cb reports a clone
  *
+ * STM_ENOSPC, nothing changed: the metadata area is full and an older snapshot
+ * of the dataset is there. This one's lists would move to it and its record
+ * grow, and nothing would be freed. The dataset's oldest is always let go, and
+ * from it on the others.
+ *
  * Refusals from FS_GUARD_WRITE:
  *   STM_EWEDGED — fs is wedged
  *   STM_EROFS   — fs is read-only

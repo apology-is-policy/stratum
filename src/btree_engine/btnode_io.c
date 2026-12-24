@@ -709,7 +709,8 @@ stm_status eng_node_read(stm_btree_engine *eng,
 
     stm_btnode_info info;
     s = stm_btnode_peek(buf, STM_BTREE_ENGINE_NODE_SIZE, &info);
-    if (s == STM_OK && eng->own_only && info.tree_id != eng->tree_id)
+    if (s == STM_OK && (info.gen != gen ||
+                        (eng->own_only && info.tree_id != eng->tree_id)))
         s = STM_ECORRUPT;
     if (s != STM_OK) { free(buf); return s; }
 
@@ -935,7 +936,8 @@ stm_status eng_verify_subtree(stm_btree_engine *eng,
 
     stm_btnode_info info;
     s = stm_btnode_peek(buf, STM_BTREE_ENGINE_NODE_SIZE, &info);
-    if (s == STM_OK && eng->own_only && info.tree_id != eng->tree_id)
+    if (s == STM_OK && (info.gen != gen ||
+                        (eng->own_only && info.tree_id != eng->tree_id)))
         s = STM_ECORRUPT;
     if (s != STM_OK) { free(buf); return s; }
 

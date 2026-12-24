@@ -689,6 +689,8 @@ typedef struct {
     stm_tree_image_size alloc;      /* device 0's allocator */
     stm_tree_image_size keys, repairs;
     uint64_t devices;   /* with an allocator: a root each */
+    uint64_t clones;    /* datasets made of a snapshot */
+    uint64_t most_keys; /* one dataset has */
     uint64_t pending;   /* device 0's freed runs, at most all of them swept */
     uint64_t unref;     /* chunks no record refers to, taken out and freed */
 } stm_sync_stores;
@@ -698,7 +700,8 @@ STM_MUST_USE
 stm_status stm_sync_meta_stores(stm_sync *s, stm_sync_stores *out);
 
 /* What changes in the stores before the next commit, at most. A record
- * counts among those made when it may get longer. */
+ * counts among those made when it may take more of its leaf: one that gets
+ * longer, and one written out of line that gets shorter. */
 typedef struct {
     uint64_t data_pieces;   /* runs reserved: on device 0 one each, as the
                              * replicas of a piece stand on distinct devices */
@@ -708,6 +711,7 @@ typedef struct {
     uint64_t trees;         /* datasets whose tree the commit writes: the root
                              * in its record, and the newest snapshot's lists */
     uint64_t datasets, dataset_edits;   /* records made; changed or gone */
+    uint64_t clones;        /* of those made */
     uint64_t snapshots, snapshot_edits;
     uint64_t keys, key_edits;
 } stm_sync_store_growth;

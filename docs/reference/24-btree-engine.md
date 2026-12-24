@@ -821,13 +821,17 @@ neighbour; the two never fit together, and nothing merges. A million
 ascending records of 8 + 16 bytes take 38 bytes each on the device; with
 balanced splits it was 67.
 A claim whose inserts all go past the last key says so (`tail_bytes`, the most
-leaf bytes one of them takes): every split of the commit is that cut then, each
-but the first after `ENG_LEAF_TAIL_FILL / tail_bytes` inserts of its own, and the
-bound counts so many instead of one per `ENG_LEAF_RESPLIT_BYTES`.
+leaf bytes one of them takes): every split of the commit is that cut then, and
+leaves more than `ENG_LEAF_TAIL_FILL - tail_bytes` on the left, for good. All the
+left leaves hold came from the one leaf there was, a payload cap at most, or with
+the claim, and the bound counts so many instead of one per
+`ENG_LEAF_RESPLIT_BYTES`. (Counted in entries it was one short where they differ
+in length: the leaf's own can fill the first two left leaves alone.)
 Tests: `engine_ascending_keys_fill_their_leaves` (every way an entry
 reaches a leaf, the exact count of leaves),
 `engine_commit_bound_holds_behind_a_nearly_full_leaf`,
 `engine_commit_bound_counts_inserts_past_the_last_key`,
+`engine_commit_bound_counts_short_entries_at_the_tail`,
 `engine_only_the_last_key_of_the_tree_cuts_its_leaf`,
 `engine_a_run_inside_the_tree_splits_in_halves`.
 

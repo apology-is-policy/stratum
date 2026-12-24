@@ -416,9 +416,9 @@ void stm_keyschema_abort(stm_keyschema *ks)
     if (ks) stm_tree_image_abort(&ks->image);
 }
 
-void stm_keyschema_keep(stm_keyschema *ks)
+void stm_keyschema_keep(stm_keyschema *ks, bool durable)
 {
-    if (ks) stm_tree_image_keep(&ks->image);
+    if (ks) stm_tree_image_keep(&ks->image, durable);
 }
 
 stm_status stm_keyschema_check(stm_keyschema *ks, bool *out_same)
@@ -614,6 +614,17 @@ static size_t ks_dataset_end(const stm_keyschema *ks, uint64_t dataset_id)
 size_t stm_keyschema_dataset_count(const stm_keyschema *ks, uint64_t dataset_id)
 {
     return ks ? ks_dataset_end(ks, dataset_id) - ks_lower(ks, dataset_id, 0) : 0u;
+}
+
+size_t stm_keyschema_most_of_one(const stm_keyschema *ks)
+{
+    size_t most = 0;
+    for (size_t i = 0, run = 0; ks && i < ks->count; i++) {
+        run = i != 0 && ks->v[i]->dataset_id == ks->v[i - 1u]->dataset_id
+            ? run + 1u : 1u;
+        if (run > most) most = run;
+    }
+    return most;
 }
 
 stm_status stm_keyschema_next_key_id(const stm_keyschema *ks,

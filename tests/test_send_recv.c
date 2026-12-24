@@ -197,9 +197,9 @@ static stm_status sr_recv_apply(stm_recv_handle *h, const void *rec,
     return stm_recv_apply(h, rec, len);
 }
 
-static void testpool_setup_sz(testpool *p, const char *tag,
-                              const uint64_t pool_uuid[2],
-                              uint64_t dev_bytes)
+static void testpool_setup_area(testpool *p, const char *tag,
+                                const uint64_t pool_uuid[2],
+                                uint64_t dev_bytes, uint64_t area_bytes)
 {
     snprintf(p->path,    sizeof p->path,    "%s/stm_v2_sr_%s_%d.bin", stm_test_dir(),
              tag, (int)getpid());
@@ -212,7 +212,7 @@ static void testpool_setup_sz(testpool *p, const char *tag,
 
     stm_fs_format_opts fopts = {
         .device_size_bytes    = dev_bytes,
-        .bootstrap_size_bytes = BS_BYTES,
+        .bootstrap_size_bytes = area_bytes,
         .pool_uuid            = { pool_uuid[0], pool_uuid[1] },
         .device_uuid          = { 0xCC, 0xDD },
         .keyfile_path         = p->keyfile,
@@ -222,6 +222,13 @@ static void testpool_setup_sz(testpool *p, const char *tag,
     stm_fs_mount_opts mopts = { .read_only = false, .keyfile_path = p->keyfile };
     STM_ASSERT_OK(stm_fs_mount(p->path, &mopts, &p->fs));
     sr_pool_add(p);
+}
+
+static void testpool_setup_sz(testpool *p, const char *tag,
+                              const uint64_t pool_uuid[2],
+                              uint64_t dev_bytes)
+{
+    testpool_setup_area(p, tag, pool_uuid, dev_bytes, BS_BYTES);
 }
 
 static void testpool_setup(testpool *p, const char *tag,
@@ -4768,8 +4775,10 @@ STM_TEST(send_walk_keeps_its_tree_through_commits_that_reuse_nodes) {
     for (int leg = 0; leg < 2; leg++) {
         const bool control = leg == 1;
         testpool src;
-        testpool_setup_sz(&src, control ? "nrc_src" : "nrw_src", POOL_UUID_SRC,
-                          UINT64_C(192) * 1024u * 1024u);
+        /* A metadata area so small that the rounds' commits, some nodes each,
+         * come round to the ones given back. */
+        testpool_setup_area(&src, control ? "nrc_src" : "nrw_src", POOL_UUID_SRC,
+                            UINT64_C(192) * 1024u * 1024u, BS_BYTES / 2u);
         testpool tgt;
         testpool_setup_sz(&tgt, control ? "nrc_tgt" : "nrw_tgt", POOL_UUID_TGT,
                           UINT64_C(64) * 1024u * 1024u);

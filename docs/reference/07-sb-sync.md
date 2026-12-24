@@ -1811,7 +1811,12 @@ daemon design.
   open from the old one took the first attempt's final at gen 1 and
   claimed over it).
 - **A 2-phase retry rebuilds its final** (a 1-phase one wedges when its
-  final differs, above). When the caller changed anything between the
+  final differs, above). With nothing changed between the attempts the bytes
+  are the same: from the moment a final is begun (`fin_begun`) the stores'
+  images keep what they wrote for the retry (33-tree-image.md, `keep`), and a
+  retry that fails sooner keeps what it answered of them. An open dataset
+  engine has lost its records with the abort, and its dataset's record goes
+  back, so there the final differs. When the caller changed anything between the
   attempts, the final's gen can hold two
   contents, the failed attempt's on the devices the retry missed; an
   open that cannot read a device holding the acknowledged final may then

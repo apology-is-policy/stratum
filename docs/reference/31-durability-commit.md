@@ -272,33 +272,47 @@ was, which the next commit finds free, so only G is gone for good; of the
 engines nothing is counted back, as a snapshot may keep all they supersede.
 
 **What a claim costs a store.** A claim on a store is a count of its records,
-of two kinds. An *add* is a record that may be made or get longer: only a leaf
+of two kinds. An *add* is a record that may be made or change its length: only a leaf
 that grows can split, so an add pays for the leaf it is in, its path, and its
-share of the splits. An *edit* is a record that goes, or changes without getting
-longer: it pays for its leaf and the path, and grows nothing. A store counts for
-no more than all its nodes, however many records a claim names.
+share of the splits. An *edit* is a record that goes, or stays as long as it is:
+it pays for its leaf and the path, and grows nothing. A record that gets shorter
+is an add all the same when it may have been out of line: a long one takes a
+reference's bytes of its leaf (89), and once it is short enough it comes back
+inline and takes its own. A store counts for no more than all its nodes, however
+many records a claim names.
 
 | Store | adds | edits |
 |---|---|---|
 | allocator roots | a device that has no record yet | every other device |
 | datasets | datasets made | trees the commit writes (the root in the record), properties set, datasets gone |
-| snapshots | snapshots made; the newest of each dataset whose tree is written (its lists take what is superseded) | holds, marks, neighbours of one that goes |
+| snapshots | snapshots made; the newest of each dataset whose tree is written (its lists take what is superseded); the older one a delete moves its lists to; the one a rollback goes back to (its lists are emptied) | holds, marks, snapshots gone, the neighbour whose link goes past one |
 | CAS index | chunks made | chunks shared or dropped, and the unreferenced ones the commit takes out |
 | allocator | runs reserved | runs dropped or shared, freed runs swept |
 | key schema | keys made | keys retired or purged |
 
-However much goes on a dataset's lists in an epoch, it is one record. The
+However much goes on a dataset's lists in an epoch, it is one record. It may be
+written twice: what the engines supersede goes on a list as they finalize, past
+the flush of the images, so the record of every snapshotted dataset whose tree
+the commit wrote is due again for the next one (`after.snapshots.due`). The
 repair log is no claim's: a repair asks nobody before it notes itself, so the
 price always holds the room of the log when it is full (2,048 records) and that
 of one rewrite, less what the log has already. Full it is 10 nodes at most:
 an event only joins past the last, so its leaves stay nine tenths full
 (`tail_bytes`, [24-btree-engine.md](24-btree-engine.md)).
 
-An op that only gives room back claims all the same, not growing: a free, a
-delete of a snapshot or a dataset, a hold, a release, a mark, a property. It may
+An op that only gives room back claims all the same, not growing: a free, the
+delete of a dataset's oldest snapshot, a dataset's destroy, a release. It may
 use the deletes' reserve, and is refused before anything changes when even that
 is too little. A dataset with many extents and a nearly full area can be refused
-a destroy so; files deleted first make the room.
+a destroy so; files deleted first make the room. A clone's destroy is always let
+in, for there they would not (below).
+
+The delete of a snapshot with an older one is a growing op. It frees nothing:
+its lists move to the older one, whose record gets longer, and what they name goes
+when the oldest does. At the wall it answers `STM_ENOSPC`, and the oldest's delete
+is the one to ask for. Had it been let into the reserve, each such delete could
+have kept a few nodes of it for good, and after enough of them no delete of any
+kind would have been let in.
 
 An admission is made inside the op's mutation span, as it begins
 (`fs_txn_begin_claim`), or under `fs->global` EX. A commit waits out every
@@ -344,8 +358,23 @@ the epoch writes keeps an older pool's messages at rest for the delete to
 drain --, and what that delete changes in the stores at their sizes after this
 epoch's growth (`fs_delete_stores_price`: one tree, and the extent records a step
 of an orphan's free drops). Where the pool has a snapshot the reserve is at
-least what the delete of one takes (`fs_snap_delete_growth`: both its lists
-full, its record gone, its neighbours changed). Once a growing claim is in, the
+least what the delete of a dataset's oldest takes (`fs_snap_delete_growth`: both
+its lists full, its record gone, the next one's link changed). Where it has a
+clone the reserve is at least what a clone's destroy takes, whatever it drops
+(`fs_clone_destroy_growth`: the allocator's and the CAS index's trees written
+whole, its record and its keys gone, the hold on its origin given back): the
+origin snapshot is held for the clone, and a delete in either dataset grows the
+area, so with every dataset snapshotted or cloned nothing else could go first.
+On a small pool that is no more than a snapshot's delete; with some thousands of
+allocator leaves it is about their number.
+
+What may use the reserve adds nothing to any store. That is why it lasts: a
+commit that spends it writes nodes in the place of others, which the next one
+finds free, so any number of deletes go one after another. Of a snapshotted pool
+the oldest snapshots go, of a clone's origin the clone and then the snapshot, of
+any other dataset its files. The runs such a delete frees are due a sweep: when
+that and the next delete do not fit one commit, the pressure commit sweeps first.
+Once a growing claim is in, the
 commit is a floored one: it arms the bootstrap's floor
 (`stm_sync_commit_floored`, `stm_bootstrap_commit_set_floor`) at the reserve less
 what the stores' own frees give back (W - G) and a rollback's, so its own
@@ -463,15 +492,17 @@ commit asks more of the stores than that reserve held, and when any
 commit after an epoch whose whole deletes' reserve fit what it had
 available leaves the next epoch, pricing its trees afresh, needing a larger
 reserve than is available (`fs_admit_reset`; a pool mounted short of the
-reserve is held to it from the first epoch that has it, and so is the
+reserve is held to it from the first epoch that has it, runs due a sweep
+counted as one commit of their own, and so is the
 epoch in which a dataset no epoch read since mount first reads), and when
 a rollback priced its dataset's delete otherwise than the next epoch reads
 it on the restored tree, and when a rollback's frees all land but give
 less than its admission credited.
 Test fixtures that write below the fs claim with
-`stm_fs_claim_raw_for_test`. At the wall about 120 nodes (2 MiB) stay free,
-whatever the size of the area: the reserve, most of it the room of the repair
-log.
+`stm_fs_claim_raw_for_test`. At the wall of a small pool some 40 to 50 nodes
+(under 1 MiB) stay free: the reserve, 20 of them the room of the repair log and
+of its rewrite. With a snapshot and some hundred allocator leaves it goes up to
+about 550, and with a clone as said above.
 
 **Not covered.** No admission on devices other than 0, whose bootstraps hold
 their allocator's tree alone (OPEN-BUGS (br)).

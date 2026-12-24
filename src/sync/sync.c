@@ -716,6 +716,10 @@ struct stm_sync {
     stm_uberblock     res_ub;
     uint64_t          res_ub_gen;
     bool              have_res_ub;
+    /* The generation of the last final this session began to write: it may stand
+     * on some device though the commit failed, and the images it names are kept
+     * for the retry. */
+    uint64_t          fin_begun;
     /* Of that reservation, by slot of the pool: the copies written first (a
      * set of labels, 0 for none tried; stm_sb_ub_write_half), kept for a
      * retry; whether this attempt wrote them, or found them on the medium;
@@ -1507,7 +1511,7 @@ static stm_status root_get(const stm_bptr *bp, le64 gen, uint8_t kind,
     *out = (stm_tree_image_root){ .paddr = stm_load_le64(bp->bp_paddr),
                                   .gen = stm_load_le64(gen) };
     memcpy(out->csum, bp->bp_csum, sizeof out->csum);
-    return out->paddr == 0 || bp->bp_kind == kind ? STM_OK : STM_ECORRUPT;
+    return out->paddr != 0 && bp->bp_kind == kind ? STM_OK : STM_ECORRUPT;
 }
 
 /* 9.7-impl-1c-vi: the four pool-global metadata-tree roots (extent /
@@ -4794,7 +4798,6 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     }
     hs = root_get(&ks_hdr.ks_root, ks_hdr.ks_root_gen, STM_BPTR_KIND_KEYSCHEMA,
                   &s2->keyschema_root);
-    if (hs == STM_OK && s2->keyschema_root.paddr == 0) hs = STM_ECORRUPT;
     if (hs != STM_OK) { stm_sync_close(s2); return hs; }
 
     stm_bootstrap *boot = stm_alloc_bootstrap(a);
@@ -4893,18 +4896,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         if (rs != STM_OK) { stm_sync_close(s2); return rs; }
     }
 
-    /* P6-persist: rehydrate the dataset + snapshot indices.
-     *
-     * The indices are always created (so post-mount Create/Hold
-     * etc. APIs work even on a fresh-format pool). On a v9 pool that
-     * has committed dataset/snapshot state, ub_main_root /
-     * ub_snap_root + their _gen fields drive the load; on a fresh
-     * pool (no commits yet), both bptr.bp_paddr are zero and we
-     * leave the indices fresh-from-create.
-     *
-     * R7d P1-1 defense on bp_kind: ub_csum covers the bptr header,
-     * but a malformed-on-write could still slip a bad kind through;
-     * refuse explicitly. */
+    /* The dataset and the snapshot index, each from the tree its root names. */
     {
         stm_bootstrap *boot2 = stm_alloc_bootstrap(a);
         if (!boot2) { stm_sync_close(s2); return STM_EINVAL; }
@@ -4922,17 +4914,12 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
          * the same bytes through the gen bump. */
         di = root_get(&ub.ub_main_root, ub.ub_main_root_gen,
                       STM_BPTR_KIND_DATASET, &s2->main_root);
-        if (di == STM_OK && s2->main_root.paddr != 0)
+        if (di == STM_OK)
             di = stm_dataset_index_load(s2->dataset_idx, &s2->main_root);
         if (di != STM_OK) { stm_sync_close(s2); return di; }
 
         uint64_t ub_next_ds = stm_load_le64(ub.ub_next_dataset_id);
-        if (ub_next_ds == 0) {
-            /* v8 pools have the field zero (the slot pre-existed but was
-             * never populated). Seed to fresh value (2 = past root id=1).
-             * Populated v9 pools always stamp ≥ 2. */
-            ub_next_ds = 2;
-        }
+        if (ub_next_ds == 0) ub_next_ds = 2;    /* past the root's */
         /* R31 P2-4: set_next_id returns STM_EINVAL if `ub_next_ds` is
          * below the on-disk tree's max present id + 1. That can only
          * happen if the UB was stamped with a counter lower than the
@@ -4968,7 +4955,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
 
         si = root_get(&ub.ub_snap_root, ub.ub_snap_root_gen,
                       STM_BPTR_KIND_SNAP, &s2->snap_root);
-        if (si == STM_OK && s2->snap_root.paddr != 0)
+        if (si == STM_OK)
             si = stm_snapshot_index_load(s2->snap_idx, &s2->snap_root);
         if (si != STM_OK) { stm_sync_close(s2); return si; }
         si = sync_resolve_clone_origins(s2);
@@ -5022,7 +5009,6 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         if (ri == STM_OK)
             ri = root_get(&ub.ub_repair_log_root, ub.ub_repair_log_root_gen,
                           STM_BPTR_KIND_REPAIR_LOG, &s2->repair_log_root);
-        if (ri == STM_OK && s2->repair_log_root.paddr == 0) ri = STM_ECORRUPT;
         if (ri == STM_OK)
             ri = stm_repair_log_index_load(s2->repair_log, &s2->repair_log_root,
                                              s2->repair_log_next_seq);
@@ -5040,7 +5026,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
 
         casi = root_get(&ub.ub_cas_index_root, ub.ub_cas_index_root_gen,
                         STM_BPTR_KIND_CAS, &s2->cas_index_root);
-        if (casi == STM_OK && s2->cas_index_root.paddr != 0)
+        if (casi == STM_OK)
             casi = stm_cas_index_load(s2->cas_idx, &s2->cas_index_root);
         if (casi != STM_OK) { stm_sync_close(s2); return casi; }
 
@@ -5462,16 +5448,16 @@ static void sync_images_abort(stm_sync *s)
         stm_alloc_abort(s->allocs[dev]);
 }
 
-static void sync_images_keep(stm_sync *s)
+static void sync_images_keep(stm_sync *s, bool durable)
 {
-    stm_keyschema_keep(s->keyschema);
-    stm_repair_log_index_keep(s->repair_log);
-    stm_alloc_roots_keep(s->roots);
-    stm_dataset_index_keep(s->dataset_idx);
-    stm_snapshot_index_keep(s->snap_idx);
-    stm_cas_index_keep(s->cas_idx);
+    stm_keyschema_keep(s->keyschema, durable);
+    stm_repair_log_index_keep(s->repair_log, durable);
+    stm_alloc_roots_keep(s->roots, durable);
+    stm_dataset_index_keep(s->dataset_idx, durable);
+    stm_snapshot_index_keep(s->snap_idx, durable);
+    stm_cas_index_keep(s->cas_idx, durable);
     for (uint16_t dev = 0; dev < STM_POOL_DEVICES_MAX; dev++)
-        stm_alloc_keep(s->allocs[dev]);
+        stm_alloc_keep(s->allocs[dev], durable);
 }
 
 stm_status stm_sync_commit(stm_sync *s)
@@ -5551,6 +5537,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes)
      * roster.tla writes a change's final once, with one content, and a
      * retry would write another at its gen. */
     bool change_written = false;
+    bool nodes_durable  = false;        /* this attempt's barrier has fired */
 
     /* A fresh pool's failed first commit left its final at gen 1 on some
      * devices; its retry writes gen 1 again, under the quorum of the
@@ -5711,7 +5698,10 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes)
          * device's on-disk alloc tree will lag but mirror_read's
          * csum fallback covers divergence. */
         const stm_pool_device *di = stm_pool_device_info(s->pool, dev);
-        if (di && di->state == STM_DEV_STATE_REMOVED) continue;
+        if (di && di->state == STM_DEV_STATE_REMOVED) {
+            stm_alloc_abort(ai);    /* one kept has no part in this commit */
+            continue;
+        }
         /* The roots name a tree the device has, FAULTED or not, or every
          * later attach would fail on it: what an attempt that failed wrote
          * may have reached no medium (OPEN-BUGS (ev)). A tree becomes the
@@ -6028,6 +6018,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes)
         stm_alloc *ai = s->allocs[dev];
         if (ai) stm_bootstrap_commit_defer_finalize(stm_alloc_bootstrap(ai));
     }
+    nodes_durable = true;
 
     /* A fresh pool's failed first commit may have left its final on some
      * devices, with no older generation beneath it. Its retry writes the
@@ -6047,6 +6038,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes)
         s->have_res_ub = true;
     }
     uint32_t fin_slot  = stm_sb_ring_slot_for_gen(target_gen);
+    s->fin_begun = target_gen;
     stm_status fw = ch.kind != SYNC_CHANGE_NONE
         ? sync_write_change(s, &ch, true, &fin_prototype, fin_slot)
         : write_ub_to_all_devices(s, &fin_prototype, fin_slot, sync_final_how(s));
@@ -6136,11 +6128,11 @@ out_cancel:
     if (out_rc != STM_OK && change_written) sync_wedge_locked(s);
     /* What an image wrote goes back and its keys are due again: the commit
      * that comes next does them once more. Past the final none is open but
-     * one whose finalize failed, and that wedged the handle. A fresh pool's
-     * final may stand on some device, and its retry writes the same one or
-     * none (above): its nodes were behind the barrier, and stay. */
-    if (out_rc != STM_OK && is_fresh && s->have_res_ub && s->res_ub_gen == 0)
-        sync_images_keep(s);
+     * one whose finalize failed, and that wedged the handle. But a final begun
+     * may stand on some device: its images stay, so that a retry with nothing
+     * changed writes the same one, not a second content at its generation. */
+    if (out_rc != STM_OK && s->fin_begun == target_gen)
+        sync_images_keep(s, nodes_durable);
     else if (out_rc != STM_OK)
         sync_images_abort(s);
     /* CF-4 B exit ladder. Error exits arrive with the windows still
@@ -15758,6 +15750,7 @@ stm_status stm_sync_meta_stores(stm_sync *s, stm_sync_stores *out)
     stm_pool_lock_shared(s->pool);
     if (s->dataset_idx)
         rc = stm_dataset_index_measure(s->dataset_idx, &out->datasets);
+    out->clones = stm_dataset_index_clones(s->dataset_idx);
     if (rc == STM_OK && s->snap_idx)
         rc = stm_snapshot_index_measure(s->snap_idx, &out->snapshots);
     if (rc == STM_OK && s->cas_idx)
@@ -15769,6 +15762,7 @@ stm_status stm_sync_meta_stores(stm_sync *s, stm_sync_stores *out)
         rc = stm_alloc_roots_measure(s->roots, &out->roots);
     if (rc == STM_OK && s->keyschema)
         rc = stm_keyschema_measure(s->keyschema, &out->keys);
+    out->most_keys = stm_keyschema_most_of_one(s->keyschema);
     for (size_t i = 0; i < STM_POOL_DEVICES_MAX; i++)
         out->devices += s->allocs[i] != NULL;
     if (rc == STM_OK && s->allocs[0])
@@ -15872,6 +15866,15 @@ void stm_sync_meta_price(const stm_sync_stores *z, const stm_sync_store_growth *
     out->after.pending = sync_sat_add(sync_sat_add(z->pending, g->data_drops),
                                       z->unref);
     out->after.unref   = 0;
+    out->after.clones  = sync_sat_add(z->clones, g->clones);
+    /* A dataset comes with a key; any other may be the same one's. */
+    out->after.most_keys = sync_sat_add(
+        z->most_keys != 0u ? z->most_keys : sync_min(g->datasets, 1u),
+        g->keys > g->datasets ? g->keys - g->datasets : 0u);
+    /* The trees finalize past the flush of the images, and what each supersedes
+     * goes on its newest snapshot's list then: that record is due. */
+    out->after.snapshots.due = sync_min(g->trees, sync_sat_add(
+                                   z->snapshots.records, g->snapshots));
     /* The nodes it has yet to get and once more all: what it takes of the
      * first the next price no longer asks for, so it is no growth here. */
     const uint64_t most = sync_repairs_most(z);

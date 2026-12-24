@@ -62,7 +62,7 @@ stm_status stm_alloc_roots_flush(stm_alloc_roots *r, uint64_t gen,
 STM_MUST_USE
 stm_status stm_alloc_roots_finalize(stm_alloc_roots *r);
 void stm_alloc_roots_abort(stm_alloc_roots *r);
-void stm_alloc_roots_keep(stm_alloc_roots *r);
+void stm_alloc_roots_keep(stm_alloc_roots *r, bool durable);
 
 /* For the admission (tree_image.h). */
 STM_MUST_USE

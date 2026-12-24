@@ -131,6 +131,10 @@ uint64_t stm_fs_dataset_delete_nodes_for_test(stm_fs *fs, uint64_t ds);
 void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve,
                                      uint64_t *avail);
 
+/* The deletes' reserve were the stores of these sizes, in nodes. */
+uint64_t stm_fs_deletes_reserve_over_for_test(stm_fs *fs,
+                                              const stm_sync_stores *stores);
+
 /*
  * Make the next inode free that unlink, rmdir, rename over an existing
  * name, unlink_anon or a create_anon that gives up attempts answer `fail`

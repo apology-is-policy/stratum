@@ -537,7 +537,7 @@ STM_TEST(tree_image_kept_for_the_retry) {
         for (uint32_t id = leg; id < TI_KEYS; id += 97u) ti_set(&e, id, leg % 2u);
         STM_ASSERT_OK(ti_flush(&e, &one));
         STM_ASSERT_ERR(ti_flush(&e, &two), STM_EBUSY);
-        stm_tree_image_keep(&e.im);
+        stm_tree_image_keep(&e.im, true);
         if (leg == 2u) ti_set(&e, 5, true);
         if (leg == 3u) e.gen++;
         uint64_t before = 0, after = 0;
@@ -549,7 +549,7 @@ STM_TEST(tree_image_kept_for_the_retry) {
         STM_ASSERT_EQ(same, leg < 2u);
         STM_ASSERT_EQ(after == before, leg < 2u);
         if (leg == 1u) {                        /* kept again, and given up */
-            stm_tree_image_keep(&e.im);
+            stm_tree_image_keep(&e.im, true);
             stm_tree_image_abort(&e.im);
             ti_no_leak(&e);
             STM_ASSERT_OK(ti_flush(&e, &two));
@@ -558,8 +558,30 @@ STM_TEST(tree_image_kept_for_the_retry) {
         ti_no_leak(&e);
         ti_same(&e.im);
     }
+    /* An attempt that failed before its nodes were durable: what it answered of
+     * a kept flush stays, with no write, and what it wrote itself goes. */
+    ti_set(&e, 11, true);
+    STM_ASSERT_OK(ti_flush(&e, &one));
+    stm_tree_image_keep(&e.im, true);
+    for (unsigned again = 0; again < 2u; again++) {
+        uint64_t before = 0, after = 0;
+        stm_bdev_io_stats(e.d, &before, NULL, NULL);
+        STM_ASSERT_OK(ti_flush(&e, &two));
+        stm_bdev_io_stats(e.d, &after, NULL, NULL);
+        STM_ASSERT_TRUE(after == before && one.paddr == two.paddr);
+        stm_tree_image_keep(&e.im, false);
+    }
+    ti_set(&e, 12, true);
+    STM_ASSERT_OK(ti_flush(&e, &two));
+    STM_ASSERT_TRUE(one.paddr != two.paddr);
+    stm_tree_image_keep(&e.im, false);
+    STM_ASSERT_FALSE(e.im.open);
+    ti_no_leak(&e);
+    STM_ASSERT_OK(ti_flush(&e, &two));
+    ti_land(&e, &two);
+    ti_same(&e.im);
     STM_ASSERT_OK(ti_flush(&e, &one));          /* of nothing, given up too */
-    stm_tree_image_keep(&e.im);
+    stm_tree_image_keep(&e.im, true);
     stm_tree_image_abort(&e.im);
     STM_ASSERT_OK(ti_flush(&e, &two));
     ti_land(&e, &two);

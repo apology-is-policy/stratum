@@ -291,11 +291,11 @@ void stm_repair_log_index_abort(stm_repair_log_index *rl)
     must_unlock(&rl->lock);
 }
 
-void stm_repair_log_index_keep(stm_repair_log_index *rl)
+void stm_repair_log_index_keep(stm_repair_log_index *rl, bool durable)
 {
     if (!rl) return;
     must_lock(&rl->lock);
-    stm_tree_image_keep(&rl->image);
+    stm_tree_image_keep(&rl->image, durable);
     must_unlock(&rl->lock);
 }
 

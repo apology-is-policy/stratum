@@ -1424,6 +1424,19 @@ stm_status stm_snapshot_dataset_count(const stm_snapshot_index *idx,
     return STM_OK;
 }
 
+stm_status stm_snapshot_has_older(const stm_snapshot_index *idx,
+                                  uint64_t snapshot_id, bool *out_older) {
+    if (!idx || !out_older) return STM_EINVAL;
+    *out_older = false;
+    pthread_mutex_t *lock = snap_lock(idx);
+    must_lock(lock);
+    const size_t s = find_slot_locked(idx, snapshot_id);
+    const bool there = s != (size_t)-1 && idx->slots[s].present;
+    if (there) *out_older = older_neighbour_locked(idx, s) != (size_t)-1;
+    must_unlock(lock);
+    return there ? STM_OK : STM_ENOENT;
+}
+
 stm_status stm_snapshot_most_recent(const stm_snapshot_index *idx,
                                        uint64_t dataset_id,
                                        uint64_t *out_id) {
@@ -2022,10 +2035,10 @@ void stm_snapshot_index_abort(stm_snapshot_index *idx) {
     must_unlock(&idx->lock);
 }
 
-void stm_snapshot_index_keep(stm_snapshot_index *idx) {
+void stm_snapshot_index_keep(stm_snapshot_index *idx, bool durable) {
     if (!idx) return;
     must_lock(&idx->lock);
-    stm_tree_image_keep(&idx->image);
+    stm_tree_image_keep(&idx->image, durable);
     must_unlock(&idx->lock);
 }
 

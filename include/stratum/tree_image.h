@@ -121,6 +121,7 @@ typedef struct {
 
     bool                open;       /* a flush awaits finalize or abort */
     bool                kept;       /* ... or the commit's retry */
+    bool                answered;   /* the open flush has a kept one's root */
     bool                rebuilt;    /* ... which wrote the tree anew */
     bool                loading;
     bool                finalizing;
@@ -175,12 +176,14 @@ stm_status stm_tree_image_finalize(stm_tree_image *im);
 /* It has not: the durable root stands and the flush's keys are touched. */
 void stm_tree_image_abort(stm_tree_image *im);
 
-/* It has not, but may stand on some device, and the retry has to write the same
- * one again: the flush stays open, and the next flush answers its root when
- * nothing was touched since and the generation is the same. Any other flush
- * aborts it first. Only once its nodes are durable: they are not written
- * again. */
-void stm_tree_image_keep(stm_tree_image *im);
+/* It has not, but it or an attempt before it at this generation may stand on
+ * some device, and the retry has to write the same one again: the flush stays
+ * open, and the next flush answers its root when nothing was touched since and
+ * the generation is the same. Any other flush aborts it first. Its nodes are not
+ * written again, so they have to be durable: `durable` says that this attempt's
+ * are. If not, only a flush that answered a kept one's root stays, and any other
+ * is aborted. */
+void stm_tree_image_keep(stm_tree_image *im, bool durable);
 
 /* Read the durable tree back from the device, every node of it. */
 STM_MUST_USE
@@ -208,8 +211,10 @@ typedef struct {
  * twice is safe. */
 typedef struct {
     uint64_t adds;      /* that may have a record then which the tree has
-                         * not, or a longer one */
-    uint64_t edits;     /* whose record goes, or gets no longer */
+                         * not, or one of another length */
+    uint64_t edits;     /* whose record goes, or stays as long as it is: one
+                         * out of line that gets shorter may come back inline,
+                         * and takes more of its leaf */
     bool     tail;      /* no edits, and each key, those due with them, lies
                          * past the last the tree has */
 } stm_tree_image_claim;

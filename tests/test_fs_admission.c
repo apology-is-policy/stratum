@@ -1070,8 +1070,9 @@ STM_TEST(fs_a_credited_rollback_refused_at_its_floors_keeps_the_old_price) {
  * keeps the reserve only for what came before it), a delete in a dataset
  * a snapshot shares nodes with, a rollback's second commit (it keeps the
  * reserve for the tree it restores; its first carries only what its epoch
- * admitted) -- and not otherwise: a delete nothing shares frees what it
- * rewrites. */
+ * admitted), the delete of a snapshot with an older one -- and not otherwise: a
+ * delete nothing shares frees what it rewrites, an oldest snapshot's and a
+ * clone's destroy add nothing. */
 STM_TEST(fs_each_op_that_grows_the_metadata_floors_its_commit) {
     make_tmp("bn_mark");
     stm_fs_format_opts fopts = default_format_opts();
@@ -1112,9 +1113,11 @@ STM_TEST(fs_each_op_that_grows_the_metadata_floors_its_commit) {
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 2u);
     n += 2u;
+    /* Its lists move to the older one, whose record grows. */
     STM_ASSERT_OK(stm_fs_delete_snapshot(fs, s0, NULL));
     STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n);
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
+    n++;
 
     STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)"x", 1,
                                      0100644u, 0, 0, &f));
@@ -1151,6 +1154,14 @@ STM_TEST(fs_each_op_that_grows_the_metadata_floors_its_commit) {
     STM_ASSERT_OK(stm_fs_unlink(fs, ds, root, (const uint8_t *)"z", 1));
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n + 1u);
+    n++;
+
+    /* A clone's destroy and the oldest snapshot's delete add nothing. */
+    STM_ASSERT_OK(stm_fs_destroy_dataset(fs, clone, NULL));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n);
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, NULL));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_floored_commits_for_test(fs), n);
 
     STM_ASSERT_OK(stm_fs_unmount(fs));
     unlink(g_tmp_path);

@@ -111,7 +111,7 @@ stm_status stm_repair_log_index_flush(stm_repair_log_index *rl, uint64_t gen,
 STM_MUST_USE
 stm_status stm_repair_log_index_finalize(stm_repair_log_index *rl);
 void stm_repair_log_index_abort(stm_repair_log_index *rl);
-void stm_repair_log_index_keep(stm_repair_log_index *rl);
+void stm_repair_log_index_keep(stm_repair_log_index *rl, bool durable);
 
 /* For the admission (stm_tree_image_measure). */
 STM_MUST_USE

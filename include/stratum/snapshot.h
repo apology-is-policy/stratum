@@ -759,6 +759,15 @@ stm_status stm_snapshot_dataset_count(const stm_snapshot_index *idx,
                                          size_t *out_count);
 
 /*
+ * Whether an older PRESENT snapshot of the same dataset is there: the delete of
+ * `snapshot_id` then moves its lists to that one and frees nothing
+ * (stm_snapshot_delete). STM_ENOENT for an id that is not PRESENT.
+ */
+STM_MUST_USE
+stm_status stm_snapshot_has_older(const stm_snapshot_index *idx,
+                                  uint64_t snapshot_id, bool *out_older);
+
+/*
  * Most-recent PRESENT snapshot id for a dataset. Returns
  * STM_SNAP_NO_PREV via *out if the dataset has no PRESENT snaps.
  */
@@ -897,7 +906,7 @@ stm_status stm_snapshot_index_flush(stm_snapshot_index *idx, uint64_t gen,
 STM_MUST_USE
 stm_status stm_snapshot_index_finalize(stm_snapshot_index *idx);
 void stm_snapshot_index_abort(stm_snapshot_index *idx);
-void stm_snapshot_index_keep(stm_snapshot_index *idx);
+void stm_snapshot_index_keep(stm_snapshot_index *idx, bool durable);
 
 /* #791 mount reconcile: report every live bootstrap node the snapshot subsystem
  * occupies via `fn` -- the index's tree plus every snapshot's captured content
