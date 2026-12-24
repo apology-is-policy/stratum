@@ -294,7 +294,7 @@ stm_status stm_fs_reserve(stm_fs *fs, uint64_t nblocks, uint64_t hint_paddr,
 
 /* Free (unref) a range at `paddr`. Caller supplies the current
  * commit gen as `free_gen`; the deferred-free spec sweeps the range
- * at the first commit with committed_gen > free_gen. */
+ * at the first commit with committed_gen > free_gen at the earliest. */
 STM_MUST_USE
 stm_status stm_fs_free(stm_fs *fs, uint64_t paddr, uint64_t free_gen);
 

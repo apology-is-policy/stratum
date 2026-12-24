@@ -455,8 +455,8 @@ void stm_alloc_keep(stm_alloc *a, bool durable);
  * (a send) keeps their runs from the sweep while it reads them. Neither
  * kind changes a refcount, the tree or anything durable: a held run stays
  * PENDING (refcount 0) and is swept as it would have been without the
- * hold, by the later of the second commit after its free and the first
- * after its last hold goes; a crash drops every hold.
+ * hold, at the earliest by the later of the second commit after its free
+ * and the first after its last hold goes; a crash drops every hold.
  *
  * A barrier keeps every run that goes PENDING after it is raised, by the
  * order of the frees under the allocator's lock (not by their free_gen,
@@ -486,7 +486,7 @@ stm_status stm_alloc_unpin(stm_alloc *a, uint64_t paddr);
  * allocator from the one a hold was taken on. */
 uint64_t stm_alloc_serial(const stm_alloc *a);
 
-/* The PENDING blocks no hold keeps: what a pair of commits would sweep. */
+/* The PENDING blocks no hold keeps: what commits can sweep. */
 uint64_t stm_alloc_pending_unheld_blocks(const stm_alloc *a);
 
 /* ========================================================================= */

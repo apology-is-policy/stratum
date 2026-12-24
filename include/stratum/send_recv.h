@@ -345,10 +345,10 @@ typedef struct stm_send_handle stm_send_handle;
  * blocks are kept for the handle's life by an in-RAM hold
  * (stm_sync_send_hold_begin): writers and commits go on, and a block
  * they free waits, PENDING, until stm_send_close, and is then
- * reclaimed as it would have been without the hold: by the later of
- * the second commit after its free and the first after the close. So a
- * long send keeps the space its source has since freed. Nothing is persisted: a crash drops the hold with the
- * handle.
+ * reclaimed as it would have been without the hold: at the earliest by
+ * the later of the second commit after its free and the first after the
+ * close. So a long send keeps the space its source has since freed.
+ * Nothing is persisted: a crash drops the hold with the handle.
  *
  * Lifetime: `sync` must outlive the handle. Send writes nothing to
  * disk; besides its block hold it changes only the snapshot's in-RAM

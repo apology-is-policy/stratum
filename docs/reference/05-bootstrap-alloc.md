@@ -109,19 +109,31 @@ stm_status stm_alloc_reserve(stm_alloc *a, uint64_t nblocks,
 stm_status stm_alloc_free   (stm_alloc *a, uint64_t paddr, uint64_t free_gen);
 stm_status stm_alloc_ref    (stm_alloc *a, uint64_t paddr);
 stm_status stm_alloc_flush  (stm_alloc *a, uint64_t committed_gen,
-                              stm_tree_image_root *out);
+                              uint64_t leave, stm_tree_image_root *out);
 stm_status stm_alloc_finalize(stm_alloc *a);
 void       stm_alloc_abort  (stm_alloc *a);
-void       stm_alloc_keep   (stm_alloc *a);
+void       stm_alloc_keep   (stm_alloc *a, bool durable);
 ```
 
 Reserve scans for the first gap ≥ `nblocks` and inserts a tree entry
 with refcount=1. Free decrements refcount: on reaching 0 the entry
 becomes PENDING (bitmap bit stays set, in-RAM list remembers
 `free_gen`). Ref bumps refcount (future snapshot support). Flush
-sweeps every PENDING entry with `free_gen < committed_gen` that no
+sweeps the PENDING entries with `free_gen < committed_gen` that no
 hold keeps (below), deletes the tree entry, drops the PENDING list
 record, and writes what changed in the tree since the last commit.
+
+An armed commit sweeps no more entries than it has nodes for: it asks
+what the pool may still hand it over its floor
+(`stm_bootstrap_commit_spare`), takes off the `leave` nodes the caller
+still needs, and measures how many entries fit the rest beside the
+tree's other changes. The others wait for the next commit. That is why
+the commit flushes the allocators after every other tree, with only the
+allocator roots to come: the sweep has what the rest left, no op's claim
+counts the runs that wait for one, and no commit fails over one. A flush
+kept for a commit's retry sweeps nothing, for the retry must write the
+same tree.
+
 The bootstrap pool's state is the caller's to commit, right after it.
 The other three end the flush, as `33-tree-image.md` has them.
 
@@ -140,8 +152,8 @@ A send copies records by value outside the sync lock and reads their
 blocks for as long as its handle lives; these keep those blocks from
 the sweep. Neither kind changes a refcount, the tree or anything
 durable: a held run stays PENDING and is swept as it would have been
-without the hold, by the later of the second commit after its free and
-the first after its last hold goes; a crash drops every hold.
+without the hold, at the earliest by the later of the second commit after
+its free and the first after its last hold goes; a crash drops every hold.
 
 - A **barrier** keeps every entry that goes PENDING after it is
   raised. Each PENDING entry carries a sequence number taken under the
@@ -158,7 +170,7 @@ the first after its last hold goes; a crash drops every hold.
   the same start.
 - The serial tells a replaced allocator (a device removed and attached
   again) from the one a hold was taken on.
-- `stm_alloc_pending_unheld_blocks` is what a pair of commits would
+- `stm_alloc_pending_unheld_blocks` is what commits can
   sweep; the reclaim-on-ENOSPC gate (`stm_sync_pending_free_blocks`)
   counts it, so held blocks do not buy a commit pair per refused
   reserve.
@@ -560,7 +572,8 @@ Operations:
 - **Ref**: lookup, increment refcount.
 - **Flush**: walk the PENDING list; each entry with
   `free_gen < committed_gen` and no hold goes, from the tree and from the
-  list. That stands whatever becomes of the commit. Then write the image.
+  list, as many as the commit has nodes for. That stands whatever becomes of
+  the commit. Then write the image.
 
 **On the disk** (v38) each device has one encrypted tree in its own bootstrap
 pool, the image of the tree in RAM (`33-tree-image.md`), entry for entry. What

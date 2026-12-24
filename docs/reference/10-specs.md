@@ -159,7 +159,8 @@ step 0 + spec's three).
 - `NoReuseInSameGen` — a paddr freed at gen G cannot be
   re-reserved before a commit at gen > G completes.
 - `PendingSweepCriterion` — `free_gen < committed_gen` is the
-  only condition under which a PENDING entry is swept.
+  only condition under which a PENDING entry is swept. `Commit` sweeps
+  any of those due: the code takes as many as it has metadata nodes for.
 - `NoOrphanOnCommit` — committed trees reference only
   currently-allocated paddrs.
 - `RefcountMonotonicOnRef` — `stm_alloc_ref` only increases.

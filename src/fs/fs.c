@@ -595,8 +595,8 @@ struct stm_fs {
 
 /* The guard of an op that can grow the metadata. Only an op that cannot
  * (unlink, rmdir, removexattr, a free, an oldest snapshot's delete, a release, a
- * dataset's destroy, a key's eviction, the commit itself) takes the _NOGROW form, so an op not
- * sorted defaults to keeping the deletes' reserve; a delete in a dataset a
+ * dataset's destroy, a key's eviction, the commit itself) takes the _NOGROW form,
+ * so an op not sorted defaults to keeping the deletes' reserve; a delete in a dataset a
  * snapshot shares still marks (fs_mark_if_shared), as does the delete of a
  * snapshot with an older one, and an op that writes
  * its own guard calls fs_mark_growing. */
@@ -8814,33 +8814,19 @@ static stm_status fs_claim_free_drops(stm_fs *fs, uint64_t ds, uint64_t ino,
     return s;
 }
 
-/* R128 P1-1 + P1-2: post-free reclaim helper. Double-commit to step
- * the allocator's free_gen past committed_gen (R50 P2-1 strict-less-
- * than predicate). Caller MUST hold fs->global. Same posture as the
- * inline double-commit at the original unlink path's reclaim trigger
- * (SWISS-4q P2). Its one caller is the ENOSPC reclaim below.
+/* Give the PENDING data blocks back to the free set. The first commit makes
+ * their frees durable, those after it sweep them (allocator.tla: strictly less),
+ * each as many as it has metadata nodes for, so where that area is nearly full
+ * it goes on while the blocks grow fewer. The caller holds fs->global.
  *
- * Cost: two stm_sync_commit calls (~10-50 ms each on local NVMe).
- * Acceptable; the alternative is permanent PENDING leak per cycle.
- *
- * R154 P1-1: returns `true` if the fs MUST be wedged. 9.6-impl-4b-ii
- * made the inode engine's commit-abort drop the in-memory tree, so a
- * failed stm_sync_commit is crash-equivalent (4b design §5.5) — it
- * can no longer be retried in-process. The pre-4b code issued the
- * second commit UNCONDITIONALLY; if the first failed (aborting the
- * inode flush — the engine reverts to its previous durable root),
- * that retry would re-commit a tree in which the just-FREED inode is
- * ALLOCATED again while its extents are already reclaimed — corruption
- * / an unmountable pool. So: on the first commit's failure, STOP — do
- * NOT issue the retry — and signal the caller to wedge. A failed
- * second commit also wedges (any failed stm_sync_commit is crash-
- * equivalent per §5.5). The caller wedges in place
- * (fs_mark_wedged_locked) before it releases anything.
- */
+ * R154 P1-1: `true` = the fs MUST be wedged. A failed stm_sync_commit is
+ * crash-equivalent: its abort drops the engines' trees in RAM, and one more
+ * commit would write the trees of before the frees while the extents are given
+ * back. So it stops at the first that fails, and the caller wedges in place
+ * (fs_mark_wedged_locked) before it releases anything. */
 static bool fs_post_inode_free_reclaim_locked(stm_fs *fs)
 {
     if (fs_sync_commit(fs) != STM_OK) return true;
-    /* Where the metadata area is nearly full a sweep takes what has room. */
     for (uint64_t was = UINT64_MAX, left; ; was = left) {
         if (fs_sync_commit(fs) != STM_OK) return true;
         left = stm_sync_pending_free_blocks(fs->sync);
@@ -8852,9 +8838,9 @@ static bool fs_post_inode_free_reclaim_locked(stm_fs *fs)
 /* CF-4 C: the reclaim-on-ENOSPC backstop (cf-4c-design.md §4.2). A data-
  * block reserve that returned STM_ENOSPC may be able to recover space: an
  * unlink / truncate-shrink / overwrite deferred its freed blocks to
- * PENDING (CF-4 C removes the eager per-unlink double-commit), and the
- * sweep that returns them to FREE runs at commit. Sweep them via the
- * double-commit, then tell the caller to retry its reserve ONCE.
+ * PENDING, and the sweep that returns them to FREE runs at commit. Sweep
+ * them (fs_post_inode_free_reclaim_locked), then tell the caller to retry
+ * its reserve ONCE.
  *
  * Returns true iff the caller should RETRY: also with nothing PENDING when
  * another op committed after `since`, taken before the refused try
@@ -8869,12 +8855,11 @@ static bool fs_post_inode_free_reclaim_locked(stm_fs *fs)
  * another op raised since then is not seen here: the sync's latch
  * (stm_sync_mark_wedged) makes these commits refuse instead.
  *
- * Loop-free: gated on stm_sync_pending_free_blocks > 0 (the second commit
- * sweeps every free_gen < committed_gen block, driving pending toward 0),
- * and every caller retries AT MOST ONCE -- a still-ENOSPC retry is a
- * genuinely-full pool -> STM_ENOSPC.
+ * Loop-free: gated on stm_sync_pending_free_blocks > 0, and every caller
+ * retries AT MOST ONCE -- a still-ENOSPC retry is a genuinely-full pool ->
+ * STM_ENOSPC.
  *
- * The double-commit runs under whatever fs->global mode the caller holds
+ * Its commits run under whatever fs->global mode the caller holds
  * (SH for the per-inode write/truncate/flush paths, EX for commit). Under
  * SH other ops run beside it, so it commits only between their spans of
  * fs->txn: it takes txn exclusive, which waits out every writer's

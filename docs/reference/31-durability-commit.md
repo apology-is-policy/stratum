@@ -157,8 +157,10 @@ PENDING (crash-safe — #791 mount reconcile rebuilds `pending_head`; any later
 commit's sweep reclaims), returning to FREE either **lazily** at the next
 commit (which rides a commit that was happening anyway) or **on demand** via a
 reserve-path backstop. `fs_reclaim_on_enospc_locked`: when a data reserve
-returns `STM_ENOSPC` and `stm_sync_pending_free_blocks(fs->sync) > 0`, it fires
-the double-commit (sweeping the deferred PENDING) and the caller retries the
+returns `STM_ENOSPC` and `stm_sync_pending_free_blocks(fs->sync) > 0`, it commits
+twice (the second sweeps the deferred PENDING), and on while that leaves less
+PENDING than the commit before (a sweep takes the nodes its commit has left,
+05-bootstrap-alloc.md), and the caller retries the
 reserve once (`fs_try_reclaiming`). With nothing pending it retries only if
 another op committed since the try began (`fs_since`): of two writers refused
 together, one's reclaim makes the room of both. A commit of the op's own does
@@ -372,8 +374,8 @@ What may use the reserve adds nothing to any store. That is why it lasts: a
 commit that spends it writes nodes in the place of others, which the next one
 finds free, so any number of deletes go one after another. Of a snapshotted pool
 the oldest snapshots go, of a clone's origin the clone and then the snapshot, of
-any other dataset its files. The runs such a delete frees are due a sweep: when
-that and the next delete do not fit one commit, the pressure commit sweeps first.
+any other dataset its files. The runs such a delete frees are due a sweep, and no
+op pays for that: a commit sweeps what it has nodes left for (05-bootstrap-alloc.md).
 Once a growing claim is in, the
 commit is a floored one: it arms the bootstrap's floor
 (`stm_sync_commit_floored`, `stm_bootstrap_commit_set_floor`) at the reserve less

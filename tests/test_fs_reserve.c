@@ -425,6 +425,67 @@ STM_TEST(fs_a_delete_that_freed_much_does_not_hold_up_the_next) {
     rsv_done(fs);
 }
 
+/* A send held many freed runs while the pool filled up. Once it ends each commit
+ * sweeps what it has the nodes for, the run freed last first, and a write that
+ * needs the run freed first of all waits for as many commits as that takes. */
+STM_TEST(fs_a_reclaim_goes_on_while_the_sweep_has_no_room_for_all) {
+    enum { RUNS = 40000, STEP = 2000, FREED = 1000, WHOLE = 2048 };
+    stm_fs_mount_opts mopts;
+    stm_fs *fs = rsv_mount("rsv_sweeps", 8u * RSV_MIB, &mopts);
+    if (!fs) return;
+    stm_sync *sync = stm_fs_sync_for_test(fs);
+    stm_alloc *a = stm_sync_alloc(sync, 0);
+    uint64_t ds = 0, root = 0, whole = 0, held = 0, at = 0;
+    uint64_t *run = calloc(RUNS, sizeof *run);
+    STM_ASSERT(run != NULL);
+    rsv_dataset(fs, "full", &ds, &root);
+    for (unsigned i = 0; i < RUNS; i++) {
+        if (i % STEP == 0u) {
+            STM_ASSERT_OK(stm_fs_commit(fs));
+            raw_claim_stores(fs, STEP, 0, 0);
+        }
+        STM_ASSERT_OK(stm_alloc_reserve(a, 1u, 0, &run[i]));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    raw_claim_stores(fs, 1, 0, 0);
+    STM_ASSERT_OK(stm_alloc_reserve(a, WHOLE, 0, &whole));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+
+    STM_ASSERT_OK(stm_alloc_barrier_raise(a, &held));
+    raw_claim_stores(fs, 0, FREED + 1u, 0);
+    STM_ASSERT_OK(stm_alloc_free(a, whole, stm_sync_current_gen(sync)));
+    for (unsigned k = 0; k < FREED; k++)
+        STM_ASSERT_OK(stm_alloc_free(a, run[k * (RUNS / FREED)],
+                                     stm_sync_current_gen(sync)));
+    free(run);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+
+    const unsigned dirs = rsv_fill(fs, ds, root);
+    for (unsigned k = 0; k < dirs && rsv_holds(fs, "making room") < 48u; k++) {
+        rsv_drop_dir(fs, ds, root, k);
+        STM_ASSERT_OK(stm_fs_commit(fs));
+    }
+    for (uint64_t want = 32768u; want >= WHOLE / 2u;) {    /* the data left */
+        raw_claim_stores(fs, 1, 0, 0);
+        const stm_status s = stm_alloc_reserve(a, want, 0, &at);
+        if (s == STM_ENOSPC) want /= 2u;
+        else STM_ASSERT_OK(s);
+        STM_ASSERT_OK(stm_fs_commit(fs));
+    }
+    STM_ASSERT_EQ(stm_sync_pending_free_blocks(sync), 0u);      /* all held */
+    STM_ASSERT_OK(stm_alloc_barrier_drop(a, held));
+    STM_ASSERT_TRUE(stm_sync_pending_free_blocks(sync) >= FREED + WHOLE);
+
+    const uint64_t before = stm_sync_current_gen(sync);
+    STM_ASSERT_OK(stm_fs_reserve(fs, WHOLE, 0, &at));
+    STM_ASSERT_EQ(at, whole);
+    const uint64_t commits = (stm_sync_current_gen(sync) - before) / 2u;
+    stm_test_info("the whole run came back after %llu commits",
+                  (unsigned long long)commits);
+    STM_ASSERT_TRUE(commits > 2u);      /* or the pool was not full enough */
+    rsv_done(fs);
+}
+
 /* However many records a clone drops, the reserve holds its destroy: with an
  * allocator's tree of many leaves the two full lists of a snapshot's delete
  * touch fewer of them. */
