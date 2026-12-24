@@ -304,7 +304,7 @@ def judge(jar, c, m, exp, cap):
     else:
         ok = rc != 0 and exp in text
         why = f"stops on: {exp}" if ok else f"wanted '{exp}', got: {first_error(text)}"
-    print(f"{'ok  ' if ok else 'FAIL'} {c}.cfg  {secs:7.1f}s  {st} states  {why}", flush=True)
+    print(f"{'ok  ' if ok else 'FAIL'} {c}.cfg  {secs:7.1f}s  {st} states  {why}  starts={(re.findall(r'Finished computing initial states: ([0-9,]+)', text) or ['?'])[-1]}", flush=True)
     if not ok:
         print(text[-4000:])
     return ok

@@ -1,93 +1,23 @@
-# TLC on each HEAVY cfg in specs/ (a cfg too slow for every push; see
-# tools/tlc-matrix.py), one job a cfg: to its end, or for a RELEASE cfg (too
-# slow for a job) TLC's random simulation for the job's time, which the
-# release then runs to its end. Weekly on main; by hand; or on a push
-# to tlc-heavy/<name>, to hear what a branch's heavy cfgs say before it lands
-# (a dispatch needs the workflow on main already, a push does not).
-name: tlc-heavy
-
+# THROWAWAY (fa): quorum_rest.cfg in pieces, judged by tools/tlc-matrix.py; not to land.
+name: fa-parts
 on:
-  schedule:
-    - cron: '17 3 * * 0'
-  workflow_dispatch:
   push:
     branches: ['tlc-heavy/**']
-
 jobs:
-  matrix:
-    name: TLC heavy / matrix
-    runs-on: ubuntu-24.04
-    outputs:
-      cfgs: ${{ steps.m.outputs.cfgs }}
-      count: ${{ steps.m.outputs.count }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: every cfg has a module and well-formed EXPECT and HEAVY lines
-        run: python3 tools/tlc-matrix.py lint
-
-      - id: m
-        name: the HEAVY cfgs
-        run: |
-          m=$(python3 tools/tlc-matrix.py heavy)
-          echo "cfgs=$m" >> "$GITHUB_OUTPUT"
-          echo "count=$(echo "$m" | jq '.include | length')" >> "$GITHUB_OUTPUT"
-
   tlc:
-    name: TLC heavy / ${{ matrix.cfg }}${{ matrix.mode == 'simulate' && ' (simulated)' || '' }}
-    needs: matrix
-    if: needs.matrix.outputs.count != '0'
+    name: tlc / ${{ matrix.g.name }}
     runs-on: ubuntu-24.04
-    # GitHub's limit for a job. A cfg that needs longer carries a RELEASE
-    # line: simulated here, run to its end before each release.
-    timeout-minutes: 360
+    timeout-minutes: 355
     strategy:
       fail-fast: false
-      # Hours a job: at most ten at once, so the account's other runs
-      # (every push's CI) still find runners.
-      max-parallel: 10
-      matrix: ${{ fromJSON(needs.matrix.outputs.cfgs) }}
+      max-parallel: 14
+      matrix:
+        g: [{"name": "controls", "cfgs": "quorum_rest_part_whole_start quorum_rest_part_orphan_buggy"}, {"name": "02000", "cfgs": "quorum_rest_part_02000"}, {"name": "02100", "cfgs": "quorum_rest_part_02100"}, {"name": "02200", "cfgs": "quorum_rest_part_02200"}, {"name": "02210_1001", "cfgs": "quorum_rest_part_02210_1001"}, {"name": "02210_1100", "cfgs": "quorum_rest_part_02210_1100"}, {"name": "02210_1101", "cfgs": "quorum_rest_part_02210_1101"}, {"name": "02210_2000", "cfgs": "quorum_rest_part_02210_2000"}, {"name": "02210_2101", "cfgs": "quorum_rest_part_02210_2101"}, {"name": "02220_1101", "cfgs": "quorum_rest_part_02220_1101"}, {"name": "02220_1102", "cfgs": "quorum_rest_part_02220_1102"}, {"name": "02220_1201", "cfgs": "quorum_rest_part_02220_1201"}, {"name": "02220_2101", "cfgs": "quorum_rest_part_02220_2101"}, {"name": "02220_2202", "cfgs": "quorum_rest_part_02220_2202"}, {"name": "02230", "cfgs": "quorum_rest_part_02230"}, {"name": "02300", "cfgs": "quorum_rest_part_02300"}, {"name": "02310", "cfgs": "quorum_rest_part_02310"}, {"name": "02320", "cfgs": "quorum_rest_part_02320"}, {"name": "02330", "cfgs": "quorum_rest_part_02330"}, {"name": "03000", "cfgs": "quorum_rest_part_03000"}, {"name": "03100", "cfgs": "quorum_rest_part_03100"}, {"name": "03200", "cfgs": "quorum_rest_part_03200"}, {"name": "03210", "cfgs": "quorum_rest_part_03210"}, {"name": "03220", "cfgs": "quorum_rest_part_03220"}, {"name": "03230", "cfgs": "quorum_rest_part_03230"}, {"name": "03300", "cfgs": "quorum_rest_part_03300"}, {"name": "03310", "cfgs": "quorum_rest_part_03310"}, {"name": "03320", "cfgs": "quorum_rest_part_03320"}, {"name": "03330", "cfgs": "quorum_rest_part_03330"}, {"name": "12100", "cfgs": "quorum_rest_part_12100"}, {"name": "12200", "cfgs": "quorum_rest_part_12200"}, {"name": "12210_1001", "cfgs": "quorum_rest_part_12210_1001"}, {"name": "12210_1100", "cfgs": "quorum_rest_part_12210_1100"}, {"name": "12210_1101", "cfgs": "quorum_rest_part_12210_1101"}, {"name": "12210_2000", "cfgs": "quorum_rest_part_12210_2000"}, {"name": "12210_2101", "cfgs": "quorum_rest_part_12210_2101"}, {"name": "12220_1101", "cfgs": "quorum_rest_part_12220_1101"}, {"name": "12220_1102", "cfgs": "quorum_rest_part_12220_1102"}, {"name": "12220_1201", "cfgs": "quorum_rest_part_12220_1201"}, {"name": "12220_2101", "cfgs": "quorum_rest_part_12220_2101"}, {"name": "12220_2202", "cfgs": "quorum_rest_part_12220_2202"}, {"name": "12221_1101", "cfgs": "quorum_rest_part_12221_1101"}, {"name": "12221_1102", "cfgs": "quorum_rest_part_12221_1102"}, {"name": "12221_1111", "cfgs": "quorum_rest_part_12221_1111"}, {"name": "12221_1112", "cfgs": "quorum_rest_part_12221_1112"}, {"name": "12221_1201", "cfgs": "quorum_rest_part_12221_1201"}, {"name": "12221_1211", "cfgs": "quorum_rest_part_12221_1211"}, {"name": "12221_2101", "cfgs": "quorum_rest_part_12221_2101"}, {"name": "12221_2111", "cfgs": "quorum_rest_part_12221_2111"}, {"name": "12221_2202", "cfgs": "quorum_rest_part_12221_2202"}, {"name": "12221_2212", "cfgs": "quorum_rest_part_12221_2212"}, {"name": "12222_1111", "cfgs": "quorum_rest_part_12222_1111"}, {"name": "12222_1112", "cfgs": "quorum_rest_part_12222_1112"}, {"name": "12222_1121", "cfgs": "quorum_rest_part_12222_1121"}, {"name": "12222_1122", "cfgs": "quorum_rest_part_12222_1122"}, {"name": "12222_1211", "cfgs": "quorum_rest_part_12222_1211"}, {"name": "12222_1221", "cfgs": "quorum_rest_part_12222_1221"}, {"name": "12222_2111", "cfgs": "quorum_rest_part_12222_2111"}, {"name": "12222_2121", "cfgs": "quorum_rest_part_12222_2121"}, {"name": "12222_2212", "cfgs": "quorum_rest_part_12222_2212"}, {"name": "12222_2222", "cfgs": "quorum_rest_part_12222_2222"}, {"name": "12223_1121", "cfgs": "quorum_rest_part_12223_1121"}, {"name": "12223_1122", "cfgs": "quorum_rest_part_12223_1122"}, {"name": "12223_1221", "cfgs": "quorum_rest_part_12223_1221"}, {"name": "12223_2121", "cfgs": "quorum_rest_part_12223_2121"}, {"name": "12223_2222", "cfgs": "quorum_rest_part_12223_2222"}, {"name": "12230", "cfgs": "quorum_rest_part_12230"}, {"name": "12231_1212", "cfgs": "quorum_rest_part_12231_1212"}, {"name": "12231_2212", "cfgs": "quorum_rest_part_12231_2212"}, {"name": "12232_1222", "cfgs": "quorum_rest_part_12232_1222"}, {"name": "12232_2222", "cfgs": "quorum_rest_part_12232_2222"}, {"name": "12233", "cfgs": "quorum_rest_part_12233"}, {"name": "12300", "cfgs": "quorum_rest_part_12300"}, {"name": "12310", "cfgs": "quorum_rest_part_12310"}, {"name": "12320", "cfgs": "quorum_rest_part_12320"}, {"name": "12321_2201", "cfgs": "quorum_rest_part_12321_2201"}, {"name": "12321_2202", "cfgs": "quorum_rest_part_12321_2202"}, {"name": "12321_2211", "cfgs": "quorum_rest_part_12321_2211"}, {"name": "12321_2212", "cfgs": "quorum_rest_part_12321_2212"}, {"name": "12322_2211", "cfgs": "quorum_rest_part_12322_2211"}, {"name": "12322_2212", "cfgs": "quorum_rest_part_12322_2212"}, {"name": "12322_2221", "cfgs": "quorum_rest_part_12322_2221"}, {"name": "12322_2222", "cfgs": "quorum_rest_part_12322_2222"}, {"name": "12323", "cfgs": "quorum_rest_part_12323"}, {"name": "12330", "cfgs": "quorum_rest_part_12330"}, {"name": "12331", "cfgs": "quorum_rest_part_12331"}, {"name": "12332", "cfgs": "quorum_rest_part_12332"}, {"name": "12333", "cfgs": "quorum_rest_part_12333"}, {"name": "13100", "cfgs": "quorum_rest_part_13100"}, {"name": "13200", "cfgs": "quorum_rest_part_13200"}, {"name": "13210", "cfgs": "quorum_rest_part_13210"}, {"name": "13220", "cfgs": "quorum_rest_part_13220"}, {"name": "13221_2102", "cfgs": "quorum_rest_part_13221_2102"}, {"name": "13221_2112", "cfgs": "quorum_rest_part_13221_2112"}, {"name": "13221_2202", "cfgs": "quorum_rest_part_13221_2202"}, {"name": "13221_2212", "cfgs": "quorum_rest_part_13221_2212"}, {"name": "13222_2112", "cfgs": "quorum_rest_part_13222_2112"}, {"name": "13222_2122", "cfgs": "quorum_rest_part_13222_2122"}, {"name": "13222_2212", "cfgs": "quorum_rest_part_13222_2212"}, {"name": "13222_2222", "cfgs": "quorum_rest_part_13222_2222"}, {"name": "13223", "cfgs": "quorum_rest_part_13223"}, {"name": "13230", "cfgs": "quorum_rest_part_13230"}, {"name": "13231", "cfgs": "quorum_rest_part_13231"}, {"name": "13232", "cfgs": "quorum_rest_part_13232"}, {"name": "13233", "cfgs": "quorum_rest_part_13233"}, {"name": "13300", "cfgs": "quorum_rest_part_13300"}, {"name": "13310", "cfgs": "quorum_rest_part_13310"}, {"name": "13320", "cfgs": "quorum_rest_part_13320"}, {"name": "13321", "cfgs": "quorum_rest_part_13321"}, {"name": "13322", "cfgs": "quorum_rest_part_13322"}, {"name": "13323", "cfgs": "quorum_rest_part_13323"}, {"name": "13330", "cfgs": "quorum_rest_part_13330"}, {"name": "13331", "cfgs": "quorum_rest_part_13331"}, {"name": "13332", "cfgs": "quorum_rest_part_13332"}, {"name": "13333", "cfgs": "quorum_rest_part_13333"}]
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: tla2tools v1.7.4
-        run: |
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
-              https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla2tools.jar" \
-              | sha256sum -c -
-
-      # 20700 s = 5 h 45 min: the cap ends TLC before the job's limit does,
-      # so a cfg that runs out of time still reports the states it reached.
-      - name: ${{ matrix.cfg }}.cfg against ${{ matrix.module }}.tla (${{ matrix.mode }})
-        run: python3 tools/tlc-matrix.py ${{ matrix.mode }} /tmp/tla2tools.jar ${{ matrix.cfg }} 20700
-
-  # A red weekly run opens an issue, or comments on the open one: nobody
-  # watches a run no push started. A run a person cancelled says nothing.
-  report:
-    name: TLC heavy / report
-    needs: [matrix, tlc]
-    if: >-
-      !cancelled() && github.event_name == 'schedule' &&
-      (needs.matrix.result != 'success' ||
-      (needs.tlc.result != 'success' && needs.tlc.result != 'skipped'))
-    runs-on: ubuntu-24.04
-    permissions:
-      actions: read
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: one open issue names the failing cfgs
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: tools/tlc-heavy-issue.sh
+      - run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/t.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/t.jar" | sha256sum -c -
+          set +e; rc=0
+          for c in ${{ matrix.g.cfgs }}; do python3 tools/tlc-matrix.py run-one /tmp/t.jar $c 20400 || rc=1; done
+          exit $rc
