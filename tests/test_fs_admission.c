@@ -1515,6 +1515,38 @@ STM_TEST(fs_a_store_grows_by_what_is_made_and_not_by_what_goes) {
             STM_ASSERT_EQ(q.after.snapshots.due,
                           trees < 1u + made ? trees : 1u + made);
         }
+    /* A chunk without a reference leaves with the next commit, whoever asks for it:
+     * it costs the index and the allocator what the drop of its record would. */
+    stm_sync_stores u = z, v = z;
+    u.cas.records = v.cas.records = u.alloc.records = v.alloc.records = 100000u;
+    u.cas.debt.leaves = v.cas.debt.leaves = 700u;
+    u.alloc.debt.leaves = v.alloc.debt.leaves = 900u;
+    u.cas.debt.internal = v.cas.debt.internal = 7u;
+    u.alloc.debt.internal = v.alloc.debt.internal = 7u;
+    u.cas.debt.height = v.cas.debt.height = 3u;
+    u.alloc.debt.height = v.alloc.debt.height = 3u;
+    u.unref = 50u;
+    v.unref = 0;
+    const stm_sync_store_growth dropped = { .data_drops = 50u };
+    stm_sync_meta_price(&v, NULL, &p0);
+    stm_sync_meta_price(&v, &dropped, &p);
+    stm_sync_meta_price(&u, NULL, &q);
+    STM_ASSERT_TRUE(p.writes >= p0.writes + 2u * 50u);
+    STM_ASSERT_EQ(q.writes, p.writes);
+
+    /* How many keys one dataset may have after a claim: one comes with each dataset,
+     * and any other may be the same one's. */
+    static const struct { uint64_t most, datasets, keys, after; } key[] = {
+        { 0, 0, 0, 0 }, { 0, 1, 1, 1 }, { 3, 1, 1, 3 }, { 3, 0, 2, 5 }, { 3, 2, 5, 6 },
+        { 0, 2, 2, 1 },
+    };
+    for (size_t i = 0; i < sizeof key / sizeof key[0]; i++) {
+        const stm_sync_store_growth g = { .datasets = key[i].datasets,
+                                          .keys = key[i].keys };
+        v.most_keys = key[i].most;
+        stm_sync_meta_price(&v, &g, &q);
+        STM_ASSERT_EQ(q.after.most_keys, key[i].after);
+    }
     STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &goes));
     reuse_fs_done(fs);
 }

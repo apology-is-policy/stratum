@@ -1972,17 +1972,35 @@ STM_TEST(alloc_a_number_told_after_the_key_is_in_the_trees_places) {
     unlink(g_tmp_path);
 }
 
+/* A commit at `gen` that leaves the sweep `room` nodes of the pool, and holds it to
+ * them. UINT64_MAX: all there are. */
+static void ta_commit_in(stm_alloc *a, uint64_t gen, uint64_t room)
+{
+    stm_bootstrap *b = stm_alloc_bootstrap(a);
+    stm_tree_image_root r;
+    stm_bootstrap_commit_defer_begin(b, gen);
+    const uint64_t spare = stm_bootstrap_commit_spare(b);
+    STM_ASSERT(spare > 8u && spare != UINT64_MAX);
+    STM_ASSERT_OK(stm_alloc_flush(a, gen, room < spare ? spare - room : 0u, &r));
+    STM_ASSERT_TRUE(room == UINT64_MAX ||
+                    spare - stm_bootstrap_commit_spare(b) <= room);
+    STM_ASSERT_OK(stm_bootstrap_commit(b, gen));
+    STM_ASSERT_OK(stm_bootstrap_commit_defer_stage(b));
+    stm_bootstrap_commit_defer_finalize(b);
+    STM_ASSERT_OK(stm_alloc_finalize(a));
+}
+
 /* With room for two leaves only, each sweep goes on where the last one stopped: a
  * run at the top of the device comes back though a hold lets go of others in the
  * two lowest leaves before every commit, which are all a sweep that began at the
- * bottom would ever take. */
+ * bottom would ever take. And what lies below the place it stopped at goes in the
+ * lap after. */
 STM_TEST(alloc_a_sweep_goes_round) {
     enum { RUNS = 2600, LOW = 2, APART = 700, MOST = 32 };
     make_tmp("round");
     stm_bdev *d = open_fresh_device();
     STM_ASSERT_OK(stm_bdev_resize(d, 2u * TEST_DEVICE_BYTES));    /* a run is two blocks */
     stm_alloc *a = make_fresh_alloc(d);
-    stm_bootstrap *b = stm_alloc_bootstrap(a);
     uint64_t *p = calloc(RUNS, sizeof *p);
     STM_ASSERT(p != NULL);
     for (unsigned i = 0; i < RUNS; i++)
@@ -2002,18 +2020,9 @@ STM_TEST(alloc_a_sweep_goes_round) {
     for (bool there = true; there && commits < MOST; commits++, gen += 2u) {
         for (unsigned k = 0; k < LOW; k++, low++)
             STM_ASSERT_OK(stm_alloc_unpin(a, p[low / LOW + low % LOW * APART]));
-        stm_tree_image_root r;
         stm_alloc_stats st, now;
         STM_ASSERT_OK(stm_alloc_stats_get(a, &st));
-        stm_bootstrap_commit_defer_begin(b, gen);
-        const uint64_t spare = stm_bootstrap_commit_spare(b);
-        STM_ASSERT(spare > 8u && spare != UINT64_MAX);
-        STM_ASSERT_OK(stm_alloc_flush(a, gen, spare - 3u, &r));
-        STM_ASSERT_TRUE(spare - stm_bootstrap_commit_spare(b) <= 3u);
-        STM_ASSERT_OK(stm_bootstrap_commit(b, gen));
-        STM_ASSERT_OK(stm_bootstrap_commit_defer_stage(b));
-        stm_bootstrap_commit_defer_finalize(b);
-        STM_ASSERT_OK(stm_alloc_finalize(a));
+        ta_commit_in(a, gen, 3u);
         STM_ASSERT_OK(stm_alloc_stats_get(a, &now));
         STM_ASSERT_TRUE(now.n_pending_ranges < st.n_pending_ranges);
         was    = blocks;
@@ -2029,6 +2038,14 @@ STM_TEST(alloc_a_sweep_goes_round) {
     STM_ASSERT_TRUE(commits > 1u && commits < 8u);
     for (; low < MOST * LOW; low++)
         STM_ASSERT_OK(stm_alloc_unpin(a, p[low / LOW + low % LOW * APART]));
+    stm_alloc_stats st;
+    STM_ASSERT_OK(stm_alloc_stats_get(a, &st));
+    STM_ASSERT_TRUE(st.n_pending_ranges > 8u);
+    for (commits = 0; st.n_pending_ranges != 0u; commits++, gen += 2u) {
+        STM_ASSERT_TRUE(commits < 8u);
+        ta_commit_in(a, gen, 3u);
+        STM_ASSERT_OK(stm_alloc_stats_get(a, &st));
+    }
     free(p);
     stm_alloc_close(a);
     stm_bdev_close(d);
@@ -2037,7 +2054,8 @@ STM_TEST(alloc_a_sweep_goes_round) {
 
 /* A commit's sweep takes the nodes it is left and no more: with few of them some
  * entries go and the others wait, with none all of them, and the flush fails in
- * neither. A flush kept for the retry sweeps nothing: a run let go of meanwhile
+ * neither. In whatever order they were freed, those that go lie side by side, and a
+ * leaf is paid for once. A flush kept for the retry sweeps nothing: a run let go of meanwhile
  * stays, and the retry has the tree of the attempt. */
 STM_TEST(alloc_a_sweep_takes_the_room_it_is_left) {
     enum { RUNS = 2600 };
@@ -2051,26 +2069,15 @@ STM_TEST(alloc_a_sweep_takes_the_room_it_is_left) {
     for (unsigned i = 0; i < RUNS; i++)
         STM_ASSERT_OK(stm_alloc_reserve(a, 1u, 0, &p[i]));
     STM_ASSERT_OK(ta_commit(a, 2));
-    for (unsigned i = 0; i < RUNS; i += 2u)
-        STM_ASSERT_OK(stm_alloc_free(a, p[i], 4));
+    for (unsigned i = 0; i < RUNS / 2u; i++)
+        STM_ASSERT_OK(stm_alloc_free(a, p[2u * (i * 577u % (RUNS / 2u))], 4));
     STM_ASSERT_OK(ta_commit(a, 4));
     stm_alloc_stats st;
     uint64_t gen = 6, left = RUNS / 2u;
     static const uint64_t room[] = { 0, 2, 3, UINT64_MAX };
     for (size_t leg = 0; leg < sizeof room / sizeof room[0]; leg++, gen += 2u) {
-        stm_tree_image_root r;
         bool same = false;
-        stm_bootstrap_commit_defer_begin(b, gen);
-        const uint64_t spare = stm_bootstrap_commit_spare(b);
-        STM_ASSERT(spare > 8u && spare != UINT64_MAX);
-        STM_ASSERT_OK(stm_alloc_flush(a, gen, room[leg] < spare ? spare - room[leg]
-                                                               : 0u, &r));
-        STM_ASSERT_TRUE(room[leg] == UINT64_MAX ||
-                        spare - stm_bootstrap_commit_spare(b) <= room[leg]);
-        STM_ASSERT_OK(stm_bootstrap_commit(b, gen));
-        STM_ASSERT_OK(stm_bootstrap_commit_defer_stage(b));
-        stm_bootstrap_commit_defer_finalize(b);
-        STM_ASSERT_OK(stm_alloc_finalize(a));
+        ta_commit_in(a, gen, room[leg]);
         STM_ASSERT_OK(stm_alloc_check(a, &same));
         STM_ASSERT_TRUE(same);
         STM_ASSERT_OK(stm_alloc_stats_get(a, &st));
@@ -2078,6 +2085,7 @@ STM_TEST(alloc_a_sweep_takes_the_room_it_is_left) {
                       (unsigned long long)(left - st.n_pending_ranges),
                       (unsigned long long)left);
         STM_ASSERT_EQ(st.n_pending_ranges == left, leg == 0u);
+        STM_ASSERT_TRUE(leg == 0u || left - st.n_pending_ranges >= 32u);
         STM_ASSERT_EQ(st.n_pending_ranges == 0u, room[leg] == UINT64_MAX);
         left = st.n_pending_ranges;
     }

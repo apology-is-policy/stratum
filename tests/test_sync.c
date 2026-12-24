@@ -2638,6 +2638,44 @@ STM_TEST(sync_a_change_reads_the_records_it_drops) {
     unlink(g_tmp_path);
 }
 
+/* A truncate inside a cold record takes one reference from its chunk, as one record
+ * goes: another file with the same bytes keeps them. */
+STM_TEST(sync_a_truncate_inside_a_cold_record_takes_one_reference) {
+    enum { LEN = 65536 };
+    static uint8_t buf[LEN], got[LEN];
+    for (size_t i = 0; i < LEN; i++) buf[i] = (uint8_t)(i * 31u + i / 251u);
+    make_tmp("cutcold");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+    make_fresh_pool(d, &a, &s, &pool);
+    for (uint64_t ino = 7; ino <= 8u; ino++)
+        STM_ASSERT_OK(stm_sync_write_extent(s, 1u, ino, 0u, buf, LEN));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    for (uint64_t ino = 7; ino <= 8u; ino++)
+        STM_ASSERT_OK(stm_sync_migrate_to_cold(s, 1u, ino));
+    stm_extent_record r = {0};
+    stm_cas_record    c = {0};
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), 1u, 7u, 0u, &r));
+    STM_ASSERT_EQ(r.kind, STM_EXTENT_KIND_COLD);
+    STM_ASSERT_TRUE(r.len > 4096u && r.len <= LEN);
+    STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(s), r.content_hash, &c));
+    STM_ASSERT_EQ(c.refcount, 2u);
+    STM_ASSERT_OK(stm_sync_truncate(s, 1u, 7u, 4096u, NULL));
+    STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(s), r.content_hash, &c));
+    STM_ASSERT_EQ(c.refcount, 1u);
+    STM_ASSERT_OK(stm_sync_commit(s));
+    size_t n = 0;
+    STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 7u, 0u, got, 4096u, &n));
+    STM_ASSERT_EQ(n, (size_t)4096);
+    STM_ASSERT_MEM_EQ(got, buf, 4096u);
+    STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 8u, 0u, got, r.len, &n));
+    STM_ASSERT_EQ(n, (size_t)r.len);
+    STM_ASSERT_MEM_EQ(got, buf, r.len);
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 /* o1c round 1 F1: one read error on the newest uberblock's slot at mount
  * used to roll the pool back one acknowledged commit (the scan skipped the
  * slot, the open's claim then overwrote it). The pool: 'A' at gen 1, 'B'

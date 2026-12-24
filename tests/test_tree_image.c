@@ -781,7 +781,35 @@ STM_TEST(tree_image_edits_grow_nothing) {
         STM_ASSERT_TRUE(e.im.last_nodes > 0u && e.im.last_nodes <= bound);
         const stm_tree_image_claim made = { .adds = e.claim.edits };
         STM_ASSERT_TRUE(stm_tree_image_size_after(&z, &made, &after) > 0u);
+        /* So many that the inner nodes are more too: each is one the pool gives. */
+        const stm_tree_image_claim many = { .adds = 1000000u };
+        const uint64_t grown = stm_tree_image_size_after(&z, &many, &after);
+        STM_ASSERT_TRUE(after.debt.internal > z.debt.internal);
+        STM_ASSERT_TRUE(grown >= after.debt.leaves - z.debt.leaves +
+                                 after.debt.internal - z.debt.internal);
     }
+    ti_close(&e);
+}
+
+/* What is due already costs the leaves it lies in, also where the claim says in how
+ * many its own edits lie. */
+STM_TEST(tree_image_what_is_due_costs_its_own_leaves) {
+    enum { DUE = 16 };
+    ti_env e;
+    ti_open(&e, "due", 11u);
+    for (uint32_t id = 0; id < TI_KEYS; id++) ti_set(&e, id, true);
+    ti_commit(&e);
+    for (uint32_t i = 0; i < DUE; i++) ti_set(&e, i * (TI_KEYS / DUE), false);
+    stm_tree_image_size z;
+    STM_ASSERT_OK(stm_tree_image_measure(&e.im, TI_VAL_MAX, &z));
+    STM_ASSERT_EQ(z.due, (uint64_t)DUE);
+    ti_set(&e, 1u, false);
+    const stm_tree_image_claim one = { .edits = 1u, .leaves = 1u };
+    const uint64_t bound = stm_tree_image_size_bound(&z, &one);
+    ti_commit(&e);
+    stm_test_info("%llu nodes written, at most %llu",
+                  (unsigned long long)e.im.last_nodes, (unsigned long long)bound);
+    STM_ASSERT_TRUE(e.im.last_nodes > DUE / 2u && e.im.last_nodes <= bound);
     ti_close(&e);
 }
 
