@@ -2,6 +2,7 @@
 /* The image on the disk of an index that lives in memory.
  * See include/stratum/tree_image.h. */
 
+#include <stratum/btree.h>
 #include <stratum/super.h>
 #include <stratum/tree_image.h>
 
@@ -266,6 +267,7 @@ void stm_tree_image_close(stm_tree_image *im)
     free(im->nodes.gone);
     free(im->fresh.v);
     free(im->fresh.gone);
+    stm_tree_home_close(&im->home);
     *im = (stm_tree_image){ .src = im->src, .owner = im->owner,
                             .tree_id = im->tree_id, .all = true };
 }
@@ -317,16 +319,42 @@ static int load_one(const void *key, size_t key_len, const void *value,
     return l->refused;
 }
 
+static stm_status load_old(stm_tree_image *im, const stm_tree_image_root *root,
+                           load_ctx *l)
+{
+    stm_btree_opts opts = stm_btree_opts_default();
+    stm_btree_mt *mt = NULL;
+    stm_tree_home_begin(&im->home, im->boot, im->bdev, im->device_id);
+    stm_status s = stm_btree_mt_new(&opts, &mt);
+    if (s == STM_OK)
+        s = stm_btree_store_deserialize(mt, root->paddr, root->gen, root->csum,
+                                        &STM_TREE_HOME_LOAD_VT, &im->home,
+                                        &im->cx);
+    if (s == STM_OK) s = stm_btree_mt_scan(mt, NULL, 0, NULL, 0, load_one, l);
+    if (s == STM_OK && l->refused) s = STM_ECORRUPT;
+    stm_btree_mt_free(mt);
+    if (s != STM_OK) return s;
+    /* As a store that writes whole trees takes one: its units count as held
+     * (bootstrap.h) until they are freed. */
+    stm_tree_home_take_loaded(&im->home);
+    im->was = *root;
+    return STM_OK;
+}
+
 stm_status stm_tree_image_load(stm_tree_image *im,
                                const stm_tree_image_root *root,
                                stm_btree_engine_iter_cb cb, void *ctx)
 {
     if (im->open || root->paddr == 0) return STM_EINVAL;
     engine_drop(im);
-    im->durable = *root;
     im->nodes.n = 0;
-    im->loading = true;
+    im->durable = im->was = (stm_tree_image_root){ 0 };
+    stm_tree_home_close(&im->home);
+    stm_tree_image_touch_all(im);
     load_ctx l = { .key_len = im->src->key_len, .cb = cb, .ctx = ctx };
+    if (root->old) return load_old(im, root, &l);
+    im->durable = *root;
+    im->loading = true;
     stm_status s = engine_want(im);
     if (s == STM_OK) s = stm_btree_engine_scan(im->eng, load_one, &l);
     if (s == STM_OK && l.refused) s = STM_ECORRUPT;
@@ -335,7 +363,6 @@ stm_status stm_tree_image_load(stm_tree_image *im,
         engine_drop(im);
         im->durable = (stm_tree_image_root){ 0 };
         im->nodes.n = 0;
-        stm_tree_image_touch_all(im);
         return s;
     }
     places_sort(&im->nodes);
@@ -452,7 +479,8 @@ stm_status stm_tree_image_flush(stm_tree_image *im, uint64_t gen,
         *out     = im->next;
         return STM_OK;
     }
-    if (im->durable.paddr != 0 && gen <= im->durable.gen) return STM_EINVAL;
+    if (gen <= (im->was.paddr != 0 ? im->was.gen : im->durable.gen))
+        return STM_EINVAL;
     im->read_failed = false;
     stm_status s = write_due(im, gen);
     if (s != STM_OK && im->durable.paddr != 0 &&
@@ -498,6 +526,11 @@ stm_status stm_tree_image_finalize(stm_tree_image *im)
         }
         places_turn(&im->nodes, &im->fresh);
         im->durable = im->next;
+        if (im->was.paddr != 0) {
+            (void)stm_tree_home_free_nodes(&im->home, im->next.gen);
+            stm_tree_home_close(&im->home);
+            im->was = (stm_tree_image_root){ 0 };
+        }
         /* The index holds these records already. What this commit wrote is
          * what the next one is likely to want. */
         (void)stm_btree_engine_drop_leaves(im->eng, im->next.gen);
@@ -532,9 +565,35 @@ void stm_tree_image_abort(stm_tree_image *im)
 
 /* ---- What it takes, where it lies, whether it is right. ------------------- */
 
+void stm_tree_image_root_get(const stm_tree_image *im, stm_tree_image_root *out)
+{
+    *out = im->was.paddr != 0 ? im->was : im->durable;
+}
+
+stm_status stm_tree_image_verify(const stm_tree_image *im)
+{
+    if (im->was.paddr != 0) {
+        stm_tree_home h = { 0 };
+        stm_tree_home_begin(&h, im->boot, im->bdev, im->device_id);
+        return stm_btree_store_verify(im->was.paddr, im->was.gen, im->was.csum,
+                                      &STM_TREE_HOME_VT, &h, &im->cx);
+    }
+    if (im->durable.paddr == 0) return STM_OK;
+    /* A store of its own: what a read notes there is not this image's. */
+    stm_tree_image at = { .bdev = im->bdev, .device_id = im->device_id };
+    stm_btree_engine *eng = NULL;
+    stm_status s = stm_btree_engine_open(&IMAGE_VT, &at, &im->cx, im->tree_id,
+                                         im->durable.paddr, im->durable.gen,
+                                         im->durable.csum, &eng);
+    if (s == STM_OK) s = stm_btree_engine_verify(eng);
+    stm_btree_engine_destroy(eng);
+    return s;
+}
+
 void stm_tree_image_mark(const stm_tree_image *im, stm_reconcile_mark_fn fn,
                          void *ctx)
 {
+    stm_tree_home_mark(&im->home, fn, ctx);
     for (size_t i = 0; i < im->nodes.n; i++)
         fn(ctx, im->nodes.v[i], STM_BOOTSTRAP_NODE_BLOCKS);
 }

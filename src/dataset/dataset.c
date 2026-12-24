@@ -28,6 +28,7 @@
 #endif
 #include <stratum/btree_store.h>
 #include <stratum/tree_home.h>
+#include <stratum/tree_image.h>
 #include <stratum/ebr.h>              /* stm_ebr_drain -- terminal reclaim at close */
 #include <stratum/engine_store.h>     /* 9.7-impl-1c STM_ENGINE_STORE_VT */
 #include <stratum/super.h>
@@ -568,7 +569,7 @@ stm_status stm_dataset_create_child(stm_dataset_index *idx,
      * counters. Under realistic workloads UINT64_MAX is millennia
      * away; refuse cleanly rather than wrap into an id collision
      * or a backwards txg under a hostile / buggy caller. */
-    if (idx->next_id == UINT64_MAX || idx->current_txg == UINT64_MAX) {
+    if (idx->next_id >= STM_TREE_IMAGE_ID_MIN || idx->current_txg == UINT64_MAX) {
         must_unlock(&idx->lock);
         return STM_EOVERFLOW;
     }
@@ -1109,7 +1110,7 @@ stm_status stm_dataset_create_clone(stm_dataset_index *idx,
 
     must_lock(&idx->lock);
 
-    if (idx->next_id == UINT64_MAX || idx->current_txg == UINT64_MAX) {
+    if (idx->next_id >= STM_TREE_IMAGE_ID_MIN || idx->current_txg == UINT64_MAX) {
         must_unlock(&idx->lock);
         return STM_EOVERFLOW;
     }

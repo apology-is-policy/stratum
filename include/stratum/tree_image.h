@@ -16,6 +16,13 @@
  * longer reads lose nothing: the keys are touched again, and in the last case
  * the whole tree is written anew.
  *
+ * Before format v38 these trees were written whole at each commit
+ * (btree_store.h). An image loads one of those too: it is then empty, with
+ * everything touched, and the first commit that lands frees the old tree. A
+ * root says which form its tree has, wherever it is stored: a pool's version
+ * cannot, for the reservation of the first commit names the old trees, and a
+ * device that was away keeps an old one for as long as it is.
+ *
  * Not locked: the owning index's lock covers it. A source's callbacks run
  * under that lock, inside flush.
  */
@@ -30,6 +37,7 @@
 #include <stratum/bootstrap.h>
 #include <stratum/btree_engine.h>
 #include <stratum/btree_store.h>
+#include <stratum/tree_home.h>
 #include <stratum/types.h>
 
 #ifdef __cplusplus
@@ -37,6 +45,11 @@ extern "C" {
 #endif
 
 #define STM_TREE_IMAGE_KEY_MAX 32u
+
+/* The number an image's nodes are sealed under, so that none passes for a node
+ * of another tree. A dataset's engine takes the dataset's id: ids end below. */
+#define STM_TREE_IMAGE_ID_MIN          (UINT64_MAX - 15u)
+#define STM_TREE_IMAGE_ID_ALLOC_ROOTS  (STM_TREE_IMAGE_ID_MIN + 0u)
 
 /* What an image asks of the index it belongs to. Every key has key_len bytes;
  * keys sort as bytes. */
@@ -71,6 +84,7 @@ typedef struct {
     uint64_t paddr;             /* 0: there is none */
     uint64_t gen;
     uint8_t  csum[32];
+    bool     old;               /* written whole, before v38 */
 } stm_tree_image_root;
 
 typedef struct {
@@ -86,6 +100,8 @@ typedef struct {
     stm_btree_engine   *eng;        /* NULL: made or opened when wanted */
     stm_tree_image_root durable;
     stm_tree_image_root next;       /* the open flush's */
+    stm_tree_image_root was;        /* an old tree, until a commit has replaced it */
+    stm_tree_home       home;       /* ... and its places */
 
     stm_tree_image_keys touched;
     stm_tree_image_keys flight;     /* the open flush's keys */
@@ -102,8 +118,7 @@ typedef struct {
     stm_tree_image_places fresh;    /* the open flush's own */
 } stm_tree_image;
 
-/* An image of nothing, everything touched: a new pool's, or one whose records
- * came from somewhere else (an older format). */
+/* An image of nothing, everything touched. */
 void stm_tree_image_init(stm_tree_image *im, const stm_tree_image_source *src,
                          void *owner, uint64_t tree_id);
 
@@ -123,7 +138,8 @@ bool stm_tree_image_due(const stm_tree_image *im);
 
 /* Read the tree at `root`: `cb` for each record, ascending; its nonzero answer
  * ends the load with STM_ECORRUPT. After it the image is that tree and nothing
- * is touched. On an error the image is as init left it. */
+ * is touched; or, of an old tree, the image is empty and everything is. On an
+ * error it is as init left it. */
 STM_MUST_USE
 stm_status stm_tree_image_load(stm_tree_image *im,
                                const stm_tree_image_root *root,
@@ -144,7 +160,14 @@ stm_status stm_tree_image_finalize(stm_tree_image *im);
 /* It has not: the durable root stands and the flush's keys are touched. */
 void stm_tree_image_abort(stm_tree_image *im);
 
-/* Each place of the durable tree, for the mount's reconcile. */
+/* The root to name: the last one that landed, or the old tree's before that. */
+void stm_tree_image_root_get(const stm_tree_image *im, stm_tree_image_root *out);
+
+/* Read the tree at that root from the device, every node of it. */
+STM_MUST_USE
+stm_status stm_tree_image_verify(const stm_tree_image *im);
+
+/* Each place of the tree at that root, for the mount's reconcile. */
 void stm_tree_image_mark(const stm_tree_image *im, stm_reconcile_mark_fn fn,
                          void *ctx);
 
