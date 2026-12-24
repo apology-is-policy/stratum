@@ -8213,8 +8213,8 @@ static stm_status fs_claim_orphan_part(stm_fs *fs, uint64_t ds, uint64_t ino,
  * that holds nothing else, halving until they do. It
  * has no name and nobody holds it, so nobody can miss them, and one a crash
  * leaves with fewer is an orphan still, which the next scan lists. Its own
- * record goes last, in the free. STM_ENOSPC: not even one fits, after a commit
- * that swept what data blocks waited for one, and the orphan is as it was.
+ * record goes last, in the free. STM_ENOSPC: not even one fits such an epoch, and
+ * the orphan is as it was.
  * Caller holds fs->global SH, the pin, and no span; what it claimed before is
  * dropped. */
 static stm_status fs_orphan_step(stm_fs *fs, stm_inode_index *iidx,
