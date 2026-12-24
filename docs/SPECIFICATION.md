@@ -166,7 +166,7 @@ nodes. File data lives in the data area, which has its own allocator.
 | Dataset index | Uberblock | Whole-tree | 8-byte id | Entry with name, properties, root triple |
 | Snapshot index | Uberblock | Whole-tree | 8-byte id | Record with name and inline dead lists |
 | Allocator, per device | Allocator roots | Whole-tree | Big-endian start block | Length, refcount; refcount 0 is pending free |
-| Allocator roots | Uberblock | Whole-tree | Device id | Root, hash, generation |
+| Allocator roots | Uberblock | Engine (an image, 16.2) | Device id | Root, hash, generation |
 | CAS index | Uberblock | Whole-tree | 32-byte BLAKE3 | Replicas, refcount, length, generation |
 | Key schema | Uberblock | Single plaintext leaf | Dataset id, key id | State, wrapper, wrapped key |
 | Repair log | Uberblock | Single plaintext leaf | Sequence id | 32-byte repair record |
@@ -351,7 +351,8 @@ read again per snapshot; there is no deduplication of the walk.
 |---|---|
 | Engine node writes, spill rewrites | O(dirty) |
 | Deep clone of every open engine's resident tree | O(resident), in RAM, every commit, even clean |
-| Allocator, allocator roots, dataset index, snapshot index, CAS index | O(all records in that tree), when dirty |
+| Allocator, dataset index, snapshot index, CAS index | O(all records in that tree), when dirty |
+| Allocator roots | O(changed records) in 16 KiB nodes |
 | Key schema, repair log | One 128 KiB leaf, when dirty |
 | Allocator statistics | O(allocator entries), in RAM, at least twice per commit |
 

@@ -394,8 +394,6 @@ orphan one record of which fits no empty epoch stays.
 
 - `0` — caller-rejected at every public API. Reserved as "no inode".
 - Above `STM_INODE_INO_MAX` (2^48 - 1) — never issued (votes 189, 191).
-  A v36 build stopped at 2^32 - 1, so a pool that may hold more is v37
-  (vote 193), which a v36 build refuses.
   9P's `qid.path` carries 48 bits of the ino (`20-9p.md` "qid.path";
   `server.c` static-asserts the constant against `STM_9P_QID_INO_BITS`),
   so a larger ino would have no qid.path. Once `next_ino` passes it a

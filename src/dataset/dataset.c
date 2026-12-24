@@ -2568,7 +2568,7 @@ stm_status stm_dataset_index_commit(stm_dataset_index *idx,
     }
 
     /* Bootstrap commit so our reserve + free are durable. Idempotent
-     * at the same gen — symmetric to alloc_roots_commit. */
+     * at the same gen. */
     stm_status bsc = stm_bootstrap_commit(idx->boot, committed_gen);
     if (bsc != STM_OK) {
         (void)stm_tree_home_free_fresh(&idx->home, committed_gen);

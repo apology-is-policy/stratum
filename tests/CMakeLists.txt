@@ -113,6 +113,7 @@ stm_add_test(test_extent_index test_extent_index.c)
 stm_add_test(test_cas_index    test_cas_index.c)
 stm_add_test(test_tree_home    test_tree_home.c)
 stm_add_test(test_tree_image   test_tree_image.c)
+stm_add_test(test_commit_cuts  test_commit_cuts.c test_fs_common.c)
 stm_add_test(test_p9         test_p9.c)
 stm_add_test(test_janus      test_janus.c)
 stm_add_test(test_takename   test_takename.c)
@@ -126,7 +127,7 @@ stm_add_test(test_keyschema_tree test_keyschema_tree.c test_fs_common.c)
 stm_add_test(test_keyfile_passphrase test_keyfile_passphrase.c)
 stm_add_test(test_pool       test_pool.c)
 stm_add_test(test_sync_multi test_sync_multi.c)
-# Its 207 cases format and open pools of up to five file devices. In CI 200 of
+# Its 206 cases format and open pools of up to five file devices. In CI 200 of
 # them took 92 s to 204 s plain and up to 374 s under gcc's thread sanitizer.
 # The limit is for a hang, so it stands well past that.
 set_tests_properties(test_sync_multi PROPERTIES TIMEOUT 900)

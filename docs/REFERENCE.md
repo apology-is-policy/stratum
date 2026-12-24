@@ -2849,6 +2849,7 @@ reference below covers the as-built layers in bottom-up order.
 | [30-inode-dirent-create.md](reference/30-inode-dirent-create.md) | Inode/dirent create path — allocator (O(1) reuse-gate), dirent open-addressing, inline storage, metadata-region scaling (Stabilization Area S) | medium |
 | [31-durability-commit.md](reference/31-durability-commit.md) | Durability + the commit path -- 2-phase COW commit, barrier ordering, four-copy uberblock torn-write defense, the bdev FLUSH (VIRTIO_BLK_F_FLUSH), crash consistency, commit-throughput (Stabilization Area G) | medium |
 | [32-decrypted-extent-cache.md](reference/32-decrypted-extent-cache.md) | The #343 decrypted-extent cache (read-path plaintext cache, (paddr,gen)/content_hash keys, invalidation-free) + the crypto/integrity throughput baseline (AEGIS-256/XChaCha20-SIV/BLAKE3/xxh3, the measurement reference) (Stabilization Area E) | medium |
+| [33-tree-image.md](reference/33-tree-image.md) | The tree image -- an index in memory and its tree on the disk: touched keys, flush, finalize, abort, the tree written anew over a leaf that does not read | small |
 
 This is a live document — every phase-chunk commit that touches a
 subsystem updates the corresponding section in the same PR.

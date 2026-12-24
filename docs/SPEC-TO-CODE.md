@@ -45,6 +45,24 @@ same PR; when the mapping is updated, the spec may need to follow.
 
 To be filled in when we spec the full nonce construction + SIV guard.
 
+## `tree_image.tla` <-> `src/tree_image/tree_image.c`
+
+| Spec | Code |
+|---|---|
+| `ram` | the index's records, by `stm_tree_image_source.record` |
+| `touched`, `all` | `im->touched`, `im->all` |
+| `flight`, `flightAll` | `im->flight`, `im->flight_all` |
+| `tree`, `dur` | what `im->eng` answers; the content at `im->durable` |
+| `named` | the root in the uberblocks with a quorum (`s->alloc_root` for the allocator roots) |
+| `nd`, `nw`, `sup` | `im->nodes`, `im->fresh`, the `gone` marks |
+| `bad` | a leaf whose read fails or whose checksum or tag is wrong |
+| `Change` | a change of the index and its `stm_tree_image_touch`, in one hold of the index's lock |
+| `Flush`, `Rebuild`, `FlushFails` | `stm_tree_image_flush`: its three ends |
+| `Lands` | the final uberblock has its quorum (`stm_sync_commit_floored`) |
+| `Finalize`, `Abort` | `stm_tree_image_finalize`, `_abort` |
+| `LeftOut` | a commit that leaves a FAULTED device's image alone (no user yet) |
+| `Crash` | power lost, then `stm_tree_image_load` and the mount's reconcile |
+
 ## `allocator.tla` ↔ v2 code (stub, Phase 3)
 
 The refcount and deferred-free rows are still to be filled in. The

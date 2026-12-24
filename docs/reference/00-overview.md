@@ -22,6 +22,7 @@ control / ownership flow.
 ├──────────────────────────────────────────────────────────────────────────┤
 │ alloc        — data-area allocator.  Bε-tree of allocated ranges.        │
 │ alloc_roots  — per-device alloc-tree roots object (enables mirror(n)).   │
+│ tree_image   — the tree on the disk of an index that lives in memory.    │
 │ keyschema    — per-dataset DEK registry (CURRENT / RETIRED / PRUNING).   │
 ├──────────────────────────────────────────────────────────────────────────┤
 │ bootstrap — bitmap-managed allocator for tree nodes (recursion break).   │
@@ -187,8 +188,11 @@ v34, the current one alone).
 | 32 -> 33 | 9.8-BE-format: internal btree-engine nodes may carry a persisted Be message region. Additive: a v33 build mounted v32 pools and upgraded them on mount (`STM_UB_VERSION_MIN_COMPAT = 32`, the first ranged gate). |
 | 33 -> 34 | F1c (operator vote 151): each generation's uberblock goes to commit-ring slot gen % 63 of ALL FOUR labels (v33: label gen % 4, one copy), and a device confirms the write only when all four copies were written and flushed (`07-sb-sync.md`). **No uberblock field change**; the placement is the break. No upgrade path (operator decision 2026-11-05: on-disk breaks are free until the format freezes): `STM_UB_VERSION_MIN_COMPAT = 34`, so v33 pools are refused (STM_EBADVERSION, and stratumd says an older build wrote the pool) and re-created. |
 | 34 -> 35 | OPEN-BUGS (m) (operator vote 161): labels 2 and 3, and the data area below them, end at the size the device's roster entry recorded when it joined the pool, not at its current size (`07-sb-sync.md`, ARCH sections 4.3.1, 5.3.1). A device that grew keeps its layout and leaves the new space unused; one smaller than recorded refuses (STM_ERANGE): the mount of a one-device pool, its vote in a multi-device one. **No uberblock field change**; the placement is the break (a v34 build used grown space, so a v34 pool on a grown device may hold data where v35 reads labels 2 and 3). No upgrade path: `STM_UB_VERSION_MIN_COMPAT = 35`, v34 pools refused and re-created. |
+| 35 -> 36 | Vote 165: a device that joins a pool gets an identity record in slot 63 of every label before its first uberblock, so that a member which missed every commit is a known vote and a blank disk is missing. **No uberblock field change.** No upgrade path. |
+| 36 -> 37 | Vote 193: inode numbers up to 2^48 - 1. A v36 build refuses the pool, since it would cut a wider one in a 9P qid.path. **No uberblock field change.** Upgraded v36 pools at their first commit. |
+| 37 -> 38 | Vote 67: the allocator roots are an engine tree (16 KiB nodes, only what changed is written; `33-tree-image.md`), no longer one written whole in 128 KiB nodes. **No uberblock field change.** No upgrade path (vote 68). |
 
-Current: `STM_UB_VERSION == 35`, `STM_UB_VERSION_MIN_COMPAT == 35` (see `include/stratum/super.h`).
+Current: `STM_UB_VERSION == 38`, `STM_UB_VERSION_MIN_COMPAT == 38` (see `include/stratum/super.h`).
 
 ### Merkle-rooted integrity
 

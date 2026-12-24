@@ -11012,24 +11012,6 @@ STM_TEST(sync_multi_five_devices_two_crashes_and_two_gone_still_open) {
     }
 }
 
-/* A reservation a v36 build crashed on, the claim of this one's first open, cut too
- * (the versions decoded, STM_UB_VERSION_MIN_COMPAT), then two gone: one tree. */
-STM_TEST(sync_multi_a_reservation_of_the_build_before_counts_with_a_claim) {
-    stm_bdev *b[5] = {0};
-    uint64_t dp = 0, at = 0;
-    five_cut(b, 2, true, &dp);
-    stm_uberblock u;
-    STM_ASSERT_OK(stm_sb_gen_read(b[2], 2, &u, NULL));
-    STM_ASSERT_EQ(stm_load_le32(u.ub_version), STM_UB_VERSION);
-    u.ub_version = stm_store_le32(STM_UB_VERSION_MIN_COMPAT);
-    STM_ASSERT_OK(stm_sb_ub_write_copies(b[2], 2u % STM_UB_SLOTS_PER_LABEL, &u));
-    STM_ASSERT_OK(stm_sb_gen_read(b[2], 2, &u, NULL));
-    STM_ASSERT_EQ(stm_load_le32(u.ub_version), STM_UB_VERSION_MIN_COMPAT);
-    STM_ASSERT(!five_without(b, 0x18u, false, dp, &at));
-    STM_ASSERT_EQ(at, 2u);
-    v5_close(5, b);
-}
-
 /* The same pool, and a dead open of devices 1 and 3 that reads no claim: it takes
  * the final, puts it on the three devices left and dies with its claim on
  * devices 0 and 2. All five are back, and the next open dies with its claim on

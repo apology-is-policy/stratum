@@ -33,6 +33,7 @@
 #include <stratum/sync.h>
 #include <stratum/alloc.h>
 #include <stratum/alloc_roots.h>
+#include <stratum/tree_image.h>
 #include <stratum/block.h>
 #include <stratum/btnode.h>
 #include <stratum/bootstrap.h>   /* 9.6-impl-4b-iii: explicit stm_bootstrap_commit barrier */
@@ -402,15 +403,11 @@ struct stm_sync {
      * label holds a copy). */
     uint32_t   live_slot_idx;
 
-    /* Allocator-tree root paddr recorded in the last committed
-     * uberblock. 0 if no commits yet. */
-    uint64_t   alloc_root_paddr;
-
-    /* Gen at which the referenced alloc tree was AEAD-encrypted
-     * (P4-3b R9 P0-1). May be less than current_gen when a
-     * mount-claim UB advanced the durable gen past orphan data
-     * without rewriting the tree. */
-    uint64_t   alloc_root_gen;
+    /* The last committed uberblock's allocator-roots object: paddr 0
+     * before the first commit. Its gen is the one the tree was sealed
+     * under (P4-3b R9 P0-1), less than current_gen when a mount's claim
+     * or a commit that found it unchanged moved on without it. */
+    stm_tree_image_root alloc_root;
 
     /* P4-1: Merkle state.
      *
@@ -419,14 +416,10 @@ struct stm_sync {
      *                      in ub_merkle_root_salt. Stable for the
      *                      pool's lifetime. Mixes into every
      *                      ub_merkle_root computation.
-     *   alloc_root_csum  — BLAKE3 self-csum of the live allocator-
-     *                      tree root node, mirrored from
-     *                      ub_alloc_root.bp_csum.
      *   merkle_root      — most recently computed pool Merkle root
      *                      (mirror of ub_merkle_root).
      */
     uint8_t    merkle_salt[32];
-    uint8_t    alloc_root_csum[32];
     uint8_t    merkle_root[32];
 
     /* Per-pool metadata-encryption key.
@@ -481,12 +474,8 @@ struct stm_sync {
      * device alloc-tree roots. Replaces the pre-P5-3b direct
      * ub_alloc_root → single-alloc-tree pointer. Owned by sync;
      * closed on stm_sync_close. Every commit writes a fresh roots
-     * object (or short-circuits idempotently when clean).
-     *
-     * Semantic shift for alloc_root_paddr/_csum/_gen above: post
-     * P5-3b these now mirror the ROOTS OBJECT's root (the bptr
-     * stored in ub_alloc_root), NOT any single alloc tree. Per-
-     * device tree roots live INSIDE the roots object. */
+     * object (or none, when nothing in it changed); alloc_root above is
+     * its root, and the devices' own tree roots live inside it. */
     stm_alloc_roots  *roots;
 
     /* P6-persist: dataset + snapshot persistent indices. Owned by sync;
@@ -1419,11 +1408,9 @@ static stm_status compute_merkle_root(const uint8_t main_csum[32],
  * from the pool's roster entry for `target_device_id`. All shared
  * fields come from sync state + caller's inputs.
  *
- * `alloc_root_gen` is the gen at which the referenced tree was
- * AEAD-encrypted. Usually equals `new_gen` (a fresh tree commit),
- * but reservation and mount-claim UBs advance `new_gen` past the
- * tree's encryption gen without rewriting the tree — in those cases
- * `alloc_root_gen` carries the OLDER gen so AEAD decrypt still works. */
+ * A root's gen is the one its tree was sealed under. Usually it equals
+ * `new_gen`, but a reservation and a mount's claim advance `new_gen` past
+ * trees they do not rewrite. */
 /* ========================================================================= */
 /* P5-3a: redundancy-profile validate + encode + decode helpers.              */
 /* ========================================================================= */
@@ -1517,6 +1504,28 @@ static stm_status sync_redundancy_decode(uint8_t on_disk_kind,
     }
 }
 
+static void root_put(stm_bptr *bp, le64 *gen, uint8_t kind,
+                     const stm_tree_image_root *root)
+{
+    if (root->paddr != 0) {
+        bp->bp_paddr = stm_store_le64(root->paddr);
+        bp->bp_kind  = kind;
+        memcpy(bp->bp_csum, root->csum, sizeof root->csum);
+    }
+    *gen = stm_store_le64(root->gen);
+}
+
+/* STM_ECORRUPT for a pointer of another kind (R7d P1-1): ub_csum covers it, so
+ * it was written wrong or tampered with. */
+static stm_status root_get(const stm_bptr *bp, le64 gen, uint8_t kind,
+                           stm_tree_image_root *out)
+{
+    *out = (stm_tree_image_root){ .paddr = stm_load_le64(bp->bp_paddr),
+                                  .gen = stm_load_le64(gen) };
+    memcpy(out->csum, bp->bp_csum, sizeof out->csum);
+    return out->paddr == 0 || bp->bp_kind == kind ? STM_OK : STM_ECORRUPT;
+}
+
 /* 9.7-impl-1c-vi: the four pool-global metadata-tree roots (extent /
  * inode / dirent / xattr) are RETIRED. Per-dataset records flow through
  * the M-engine cascade and live in each PRESENT dataset's slot triple,
@@ -1528,9 +1537,7 @@ static void build_uberblock(stm_uberblock *out,
                               const stm_sync *s,
                               uint16_t target_device_id,
                               uint64_t new_gen,
-                              uint64_t alloc_root_paddr,
-                              const uint8_t alloc_root_csum[32],
-                              uint64_t alloc_root_gen,
+                              const stm_tree_image_root *alloc_root,
                               uint64_t keyschema_root_paddr,
                               const uint8_t keyschema_root_csum[32],
                               uint32_t keyschema_version,
@@ -1583,16 +1590,10 @@ static void build_uberblock(stm_uberblock *out,
     stm_pool_roster_encode(s->pool, out->ub_roster);
     out->ub_roster_hash = stm_store_le64(stm_pool_roster_hash(s->pool));
 
-    /* Allocator tree root (paddr + kind + Merkle csum). */
-    if (alloc_root_paddr != 0) {
-        out->ub_alloc_root.bp_paddr = stm_store_le64(alloc_root_paddr);
-        /* P5-3b: ub_alloc_root points at the pool-level allocator-roots
-         * object (ARCH §6.1), NOT at a single device's alloc tree.
-         * The roots object's leaf values carry per-device tree roots. */
-        out->ub_alloc_root.bp_kind  = STM_BPTR_KIND_ALLOC_ROOTS;
-        memcpy(out->ub_alloc_root.bp_csum, alloc_root_csum, 32);
-    }
-    out->ub_alloc_root_gen = stm_store_le64(alloc_root_gen);
+    /* The pool's allocator-roots object (ARCH 6.1), whose records carry each
+     * device's own tree root. */
+    root_put(&out->ub_alloc_root, &out->ub_alloc_root_gen,
+             STM_BPTR_KIND_ALLOC_ROOTS, alloc_root);
 
     /* P6-persist: dataset + snapshot tree roots. Both zero before the
      * first commit; populated after dataset_index_commit / snapshot_
@@ -2202,7 +2203,7 @@ static void sync_publish_info_locked(stm_sync *s)
         .current_gen           = s->current_gen,
         .mount_max_durable_gen = s->mount_max_durable,
         .live_slot_idx         = s->live_slot_idx,
-        .alloc_root_paddr      = s->alloc_root_paddr,
+        .alloc_root_paddr      = s->alloc_root.paddr,
         .read_only             = s->read_only,
     };
     pthread_mutex_lock(&s->info_lock);
@@ -2744,6 +2745,7 @@ static stm_status sync_reconcile_attached(stm_alloc *a, uint16_t device) {
     uint64_t freed = 0;
     return stm_bootstrap_reconcile_end(boot, &freed);
 }
+
 static stm_status sync_reconcile_bootstrap(stm_sync *s) {
     s->reconcile_freed_nodes = 0;
     stm_bootstrap *boot = stm_alloc_bootstrap(s->alloc);
@@ -2853,16 +2855,13 @@ static int sync_ub_rosters(const stm_uberblock *a, const stm_uberblock *b)
 /* Whether two uberblocks of one gen name the same trees under rosters a pick
  * reads alike (quorum.tla OneTree). A reservation and a claim over one base
  * do: they differ in the allocator's totals, which no open reads, the scrub's
- * state, which each had, a slot's state other than REMOVED, and the version,
- * where the reservation is a v36 build's (no version read differs in a field
- * or a tree's format, sb/mount.c's assertion). */
+ * state, which each had, and a slot's state other than REMOVED. */
 static bool sync_ub_same_trees(const stm_uberblock *a, const stm_uberblock *b)
 {
     if (sync_ub_rosters(a, b) != 1) return false;
     stm_uberblock ca = *a, cb = *b;
     stm_uberblock *c[2] = { &ca, &cb };
     for (size_t i = 0; i < 2; i++) {
-        c[i]->ub_version      = stm_store_le32(0);
         c[i]->ub_total_blocks = stm_store_le64(0);
         c[i]->ub_free_blocks  = stm_store_le64(0);
         memset(c[i]->ub_scrub_state, 0, sizeof c[i]->ub_scrub_state);
@@ -4769,7 +4768,10 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         lay = stm_alloc_check_layout(a, stm_pool_device_bdev(p, primary));
     if (lay != STM_OK) return lay;
 
-    uint64_t alloc_root_gen = stm_load_le64(ub.ub_alloc_root_gen);
+    stm_tree_image_root alloc_root;
+    lay = root_get(&ub.ub_alloc_root, ub.ub_alloc_root_gen,
+                   STM_BPTR_KIND_ALLOC_ROOTS, &alloc_root);
+    if (lay != STM_OK) return lay;
 
     /* P5-3a: decode the canonical UB's redundancy profile. sync_new
      * zeroes redundancy (kind=NONE); decode can reject
@@ -4810,7 +4812,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     s2->auth_gen          = auth_gen;       /* pre-claim; updated after claim write */
     s2->current_gen       = auth_gen + 2;   /* the claim moves it on */
     s2->mount_max_durable = auth_gen;
-    s2->alloc_root_gen    = alloc_root_gen;
+    s2->alloc_root        = alloc_root;
 
     /* TLY-A1: cache pool_serial from the canonical UB. Subsequent
      * commits will write the same value back via build_ub_for_target
@@ -4819,7 +4821,6 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
 
     /* P4-1: carry Merkle state forward from the canonical UB. */
     memcpy(s2->merkle_salt,      ub.ub_merkle_root_salt, 32);
-    memcpy(s2->alloc_root_csum,  ub.ub_alloc_root.bp_csum, 32);
     memcpy(s2->merkle_root,      ub.ub_merkle_root,      32);
 
     /* P5-durable-cursors: read durable scrub state from the canonical
@@ -4929,62 +4930,22 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         return STM_ECORRUPT;
     }
 
-    /* P5-3b: rehydrate via the allocator-roots object. ub_alloc_root
-     * now points at a small Bε-tree (ALLOC_ROOTS kind) whose leaves
-     * carry each device's alloc-tree root. Steps:
-     *   1. Create roots handle on device 0's bootstrap; install
-     *      crypt ctx.
-     *   2. Load roots contents from (ub_alloc_root, ub_alloc_root_gen).
-     *   3. Iterate entries, load each device's alloc tree.
-     *
-     * R7d P1-1 defense on kind: the kind field is part of the
-     * unauthenticated bptr header (not covered by the tree's AEAD);
-     * ub_csum covers it transitively. A mismatched kind is a tamper
-     * indicator even if ub_csum passed (e.g., malformed-on-write). */
-    uint64_t roots_paddr = stm_load_le64(ub.ub_alloc_root.bp_paddr);
-    uint8_t  roots_kind  = ub.ub_alloc_root.bp_kind;
-    if (roots_paddr != 0) {
-        if (roots_kind != STM_BPTR_KIND_ALLOC_ROOTS) {
-            stm_sync_close(s2);
-            return STM_ECORRUPT;
+    /* The allocator-roots object, and device 0's allocator tree from its
+     * record: every committed pool has one. The other devices' trees load
+     * when their allocators attach. */
+    if (alloc_root.paddr != 0) {
+        stm_status rs = stm_alloc_roots_create(meta_bdev, boot, &s2->roots);
+        if (rs == STM_OK)
+            rs = stm_alloc_roots_set_crypt_ctx(s2->roots, s2->metadata_key,
+                                               s2->pool_uuid, s2->device_uuid);
+        if (rs == STM_OK) rs = stm_alloc_roots_load(s2->roots, &alloc_root);
+        stm_tree_image_root tree;
+        if (rs == STM_OK) {
+            rs = stm_alloc_roots_get(s2->roots, /*device_id=*/0, &tree);
+            if (rs == STM_ENOENT) rs = STM_ECORRUPT;
         }
-        /* Share the same stm_bootstrap handle already resolved above
-         * for keyschema. */
-        stm_status rs = stm_alloc_roots_open(meta_bdev, boot, &s2->roots);
+        if (rs == STM_OK) rs = stm_alloc_load_tree_at(a, tree.paddr, tree.gen, tree.csum);
         if (rs != STM_OK) { stm_sync_close(s2); return rs; }
-        rs = stm_alloc_roots_set_crypt_ctx(s2->roots, s2->metadata_key,
-                                              s2->pool_uuid, s2->device_uuid);
-        if (rs != STM_OK) { stm_sync_close(s2); return rs; }
-        rs = stm_alloc_roots_load_at(s2->roots, roots_paddr, alloc_root_gen,
-                                        ub.ub_alloc_root.bp_csum);
-        if (rs != STM_OK) { stm_sync_close(s2); return rs; }
-
-        /* Load device 0's alloc tree from the roots entry. Additional
-         * per-device trees are loaded lazily via stm_sync_attach_alloc
-         * post-open (P5-3c). Absence of a device-0 entry is a format
-         * error (every committed pool has at least one alloc tree).
-         *
-         * Per-tree gen: each entry carries its own root_gen; device
-         * 0's tree may be at a gen different from the roots object
-         * itself when alloc_commit's R7c P2-5 short-circuited on a
-         * clean tree. We use the per-tree gen for the AEAD nonce. */
-        uint64_t tree_paddr = 0;
-        uint8_t  tree_csum[32];
-        uint64_t tree_gen   = 0;
-        stm_status gs = stm_alloc_roots_get(s2->roots, /*device_id=*/0,
-                                               &tree_paddr, tree_csum,
-                                               &tree_gen);
-        if (gs != STM_OK) {
-            stm_sync_close(s2);
-            return (gs == STM_ENOENT) ? STM_ECORRUPT : gs;
-        }
-        stm_status ls = stm_alloc_load_tree_at(a, tree_paddr, tree_gen,
-                                                  tree_csum);
-        if (ls != STM_OK) {
-            stm_sync_close(s2);
-            return ls;
-        }
-        s2->alloc_root_paddr = roots_paddr;
     }
 
     /* P6-persist: rehydrate the dataset + snapshot indices.
@@ -5337,9 +5298,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         build_uberblock(&claim_prototype, s2,
                          /*target_device_id=*/ 0,   /* overwritten per-device */
                          /*new_gen=*/           auth_gen + 1,
-                         /*alloc_root=*/        roots_paddr,
-                         /*alloc_csum=*/        ub.ub_alloc_root.bp_csum,
-                         /*alloc_root_gen=*/    alloc_root_gen,
+                         /*alloc_root=*/        &alloc_root,
                          /*keyschema_root=*/    ks_root_paddr,
                          /*keyschema_csum=*/    ks_hdr.ks_root.bp_csum,
                          /*keyschema_ver=*/     ks_hdr.ks_version,
@@ -5392,9 +5351,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
             stm_sync_close(s2);
             return cw;
         }
-        s2->alloc_root_paddr = roots_paddr;
-        memcpy(s2->alloc_root_csum, ub.ub_alloc_root.bp_csum, 32);
-        memcpy(s2->merkle_root,     ub.ub_merkle_root,        32);
+        memcpy(s2->merkle_root, ub.ub_merkle_root, 32);
     }
 
     /* P7-4 (R35 forward note): advance extent_idx->current_txg to
@@ -5665,9 +5622,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
         build_uberblock(&res_prototype, s,
                          /*target_device_id=*/ 0,   /* overwritten per-device */
                          /*new_gen=*/           reservation_gen,
-                         /*alloc_root=*/        s->alloc_root_paddr,
-                         /*alloc_csum=*/        s->alloc_root_csum,
-                         /*alloc_root_gen=*/    s->alloc_root_gen,
+                         /*alloc_root=*/        &s->alloc_root,
                          /*keyschema_root=*/    s->keyschema_root_paddr,
                          /*keyschema_csum=*/    s->keyschema_root_csum,
                          /*keyschema_ver=*/     s->keyschema_version,
@@ -5817,21 +5772,19 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
         if (s_alloc != STM_OK) {
             { out_rc = s_alloc; goto out_cancel; }
         }
-        uint64_t ti_paddr = 0;
-        uint8_t  ti_csum[32];
-        stm_status gs = stm_alloc_get_tree_root(ai, &ti_paddr, ti_csum);
+        stm_tree_image_root tree = { 0 };
+        stm_status gs = stm_alloc_get_tree_root(ai, &tree.paddr, tree.csum);
         if (gs != STM_OK) {
             { out_rc = gs; goto out_cancel; }
         }
-        if (faulted && ti_paddr == 0) {          /* none was ever confirmed */
+        if (faulted && tree.paddr == 0) {        /* none was ever confirmed */
             gs = stm_alloc_roots_remove(s->roots, dev);
             if (gs != STM_OK && gs != STM_ENOENT) {
                 { out_rc = gs; goto out_cancel; }
             }
             continue;
         }
-        uint64_t ti_gen = 0;
-        gs = stm_alloc_get_tree_gen(ai, &ti_gen);
+        gs = stm_alloc_get_tree_gen(ai, &tree.gen);
         if (gs != STM_OK) {
             { out_rc = gs; goto out_cancel; }
         }
@@ -5839,27 +5792,16 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
          * triple matches the existing entry → propagates per-device
          * idempotency (alloc_commit's R7c P2-5 short-circuit) into
          * roots staying clean on retry. */
-        stm_status rs = stm_alloc_roots_set(s->roots, dev,
-                                               ti_paddr, ti_csum, ti_gen);
+        stm_status rs = stm_alloc_roots_set(s->roots, dev, &tree);
         if (rs != STM_OK) {
             { out_rc = rs; goto out_cancel; }
         }
     }
 
-    /* Commit the roots object itself. Idempotent on clean (R7c/R14b
-     * pattern) — returns cached paddr+csum without re-persisting. */
-    uint64_t roots_paddr = 0;
-    uint8_t  roots_csum[32] = { 0 };
-    stm_status rc = stm_alloc_roots_commit(s->roots, target_gen,
-                                              &roots_paddr, roots_csum);
-    if (rc != STM_OK) {
-        { out_rc = rc; goto out_cancel; }
-    }
-    /* Gen at which the roots object was encrypted. May differ from
-     * target_gen when _commit short-circuits (clean). Same semantics
-     * as alloc's tree_gen. */
-    uint64_t roots_gen = 0;
-    rc = stm_alloc_roots_get_gen(s->roots, &roots_gen);
+    /* The roots object itself: with no record changed it answers the root
+     * it has. */
+    stm_tree_image_root roots;
+    stm_status rc = stm_alloc_roots_flush(s->roots, target_gen, &roots);
     if (rc != STM_OK) {
         { out_rc = rc; goto out_cancel; }
     }
@@ -6021,7 +5963,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
      * to invalidate the prior chain. */
     uint8_t new_merkle_root[32];
     stm_status ms = compute_merkle_root(main_csum,   /* main */
-                                          roots_csum,
+                                          roots.csum,
                                           snap_csum,
                                           cas_csum,  /* P7-CAS */
                                           ks_root_csum,
@@ -6044,7 +5986,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
     build_uberblock(&fin_prototype, s,
                      /*target_device_id=*/ 0,   /* overwritten per-device */
                      /*new_gen=*/           target_gen,
-                     roots_paddr, roots_csum, roots_gen,
+                     &roots,
                      ks_root_paddr, ks_root_csum, ks_version,
                      main_paddr, main_csum, main_gen, main_next_id,
                      snap_paddr, snap_csum, snap_gen, snap_next_id,
@@ -6079,7 +6021,9 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
      * that final's, so equal content does not mean nothing to write. */
     if (s->have_last_fin_ub && !sync_retry_pending(s) &&
         ub_content_equal_masked(&fin_prototype, &s->last_fin_ub)) {
-        stm_status cfs = stm_dataset_index_commit_engines_finalize(s->dataset_idx);
+        stm_status cfs = stm_alloc_roots_finalize(s->roots);
+        stm_status efs = stm_dataset_index_commit_engines_finalize(s->dataset_idx);
+        if (cfs == STM_OK) cfs = efs;
         if (cfs != STM_OK) sync_wedge_locked(s);
         out_rc = cfs;
         goto out_cancel;
@@ -6209,7 +6153,9 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
      * reopens the engines fresh at the NEW roots. A crash in this
      * same window behaves identically (4b design §5.4 case c): new
      * trees intact, superseded nodes merely leaked. */
-    stm_status mfs = stm_dataset_index_commit_engines_finalize(s->dataset_idx);
+    stm_status mfs = stm_alloc_roots_finalize(s->roots);
+    stm_status efs = stm_dataset_index_commit_engines_finalize(s->dataset_idx);
+    if (mfs == STM_OK) mfs = efs;
     if (mfs != STM_OK) {
         /* The final is durable but this session never publishes it, and
          * the failed engine stays pending, refusing every later flush:
@@ -6220,15 +6166,12 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
     }
 
     /* Publish: advance in-RAM state. auth_gen = target, current_gen =
-     * auth + 2 (next target). P5-3b:
-     * alloc_root_* mirror the ROOTS OBJECT (not any single alloc
-     * tree). */
+     * auth + 2 (next target). */
     s->auth_gen              = target_gen;
     s->current_gen           = target_gen + 2;
     s->live_slot_idx         = fin_slot;
-    s->alloc_root_paddr      = roots_paddr;
+    s->alloc_root            = roots;
     sync_publish_info_locked(s);
-    s->alloc_root_gen        = roots_gen;
     s->keyschema_root_paddr  = ks_root_paddr;
     s->keyschema_version     = ks_version;
     s->main_root_paddr       = main_paddr;
@@ -6247,7 +6190,6 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
      * folded into main_csum via dataset_index_commit. */
     s->next_dataset_id       = main_next_id;
     s->next_snap_id          = snap_next_id;
-    memcpy(s->alloc_root_csum,     roots_csum,      32);
     memcpy(s->keyschema_root_csum, ks_root_csum,   32);
     memcpy(s->main_root_csum,      main_csum,      32);
     memcpy(s->snap_root_csum,      snap_csum,      32);
@@ -6283,6 +6225,15 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
 
 out_cancel:
     if (out_rc != STM_OK && change_written) sync_wedge_locked(s);
+    /* What an image wrote goes back and its keys are due again: the commit
+     * that comes next does them once more. Past the final none is open but
+     * one whose finalize failed, and that wedged the handle. A fresh pool's
+     * final may stand on some device, and its retry writes the same one or
+     * none (above): its nodes were behind the barrier, and stay. */
+    if (out_rc != STM_OK && is_fresh && s->have_res_ub && s->res_ub_gen == 0)
+        stm_alloc_roots_keep(s->roots);
+    else if (out_rc != STM_OK)
+        stm_alloc_roots_abort(s->roots);
     /* CF-4 B exit ladder. Error exits arrive with the windows still
      * armed: cancel discards the defer state WITHOUT issuing barriers —
      * correct because the final UB never landed (nothing durable names
@@ -6321,7 +6272,7 @@ stm_status stm_sync_info_get(const stm_sync *s, stm_sync_info *out)
             ms->info.current_gen == s->current_gen &&
             ms->info.mount_max_durable_gen == s->mount_max_durable &&
             ms->info.live_slot_idx == s->live_slot_idx &&
-            ms->info.alloc_root_paddr == s->alloc_root_paddr &&
+            ms->info.alloc_root_paddr == s->alloc_root.paddr &&
             ms->info.read_only == s->read_only;
         pthread_mutex_unlock(&ms->lock);
         if (!same) {
@@ -6860,22 +6811,11 @@ stm_status stm_sync_attach_alloc(stm_sync *s, uint16_t device_id,
      * a freshly-created sync (no commits yet), roots is empty and
      * this path short-circuits ENOENT. */
     if (s->roots) {
-        uint64_t tree_paddr = 0;
-        uint8_t  tree_csum[32];
-        uint64_t tree_gen   = 0;
-        stm_status roots_gs = stm_alloc_roots_get(s->roots, device_id,
-                                                    &tree_paddr, tree_csum,
-                                                    &tree_gen);
+        stm_tree_image_root tree;
+        stm_status roots_gs = stm_alloc_roots_get(s->roots, device_id, &tree);
         if (roots_gs == STM_OK) {
-            /* Use the PER-TREE gen carried in the roots entry, NOT the
-             * roots object's own gen. Trees can be at different gens
-             * when alloc_commit's R7c P2-5 short-circuits on a clean
-             * tree — that tree stays at its previous encryption gen
-             * while the roots object advances. Decrypting with the
-             * wrong gen fails AEAD tag. */
-            stm_status ls = stm_alloc_load_tree_at(alloc, tree_paddr,
-                                                     tree_gen,
-                                                     tree_csum);
+            stm_status ls = stm_alloc_load_tree_at(alloc, tree.paddr, tree.gen,
+                                                   tree.csum);
             /* Reconcile the device's bootstrap before any reserve, as the
              * open does device 0's: it reclaims nodes a crash or the last
              * commit's frees left allocated (#791), and restores those a
@@ -7149,8 +7089,7 @@ stm_status stm_sync_mirror_read(stm_sync *s, const uint64_t paddrs[],
 static stm_status sync_unattached_tree_locked(stm_sync *s, uint16_t device_id)
 {
     if (!s->roots) return STM_OK;
-    uint64_t root = 0;
-    stm_status rg = stm_alloc_roots_get(s->roots, device_id, &root, NULL, NULL);
+    stm_status rg = stm_alloc_roots_get(s->roots, device_id, NULL);
     if (rg == STM_ENOENT) return STM_OK;
     return rg == STM_OK ? STM_EBUSY : rg;
 }
@@ -9368,9 +9307,7 @@ bool stm_sync_roots_has_for_test(stm_sync *s, uint16_t device_id)
 {
     if (!s) return false;
     pthread_mutex_lock(&s->lock);
-    uint64_t paddr = 0;
-    bool has = stm_alloc_roots_get(s->roots, device_id, &paddr, NULL,
-                                   NULL) == STM_OK;
+    bool has = stm_alloc_roots_get(s->roots, device_id, NULL) == STM_OK;
     pthread_mutex_unlock(&s->lock);
     return has;
 }

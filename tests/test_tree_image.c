@@ -13,7 +13,6 @@
 #include <stratum/block.h>
 #include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
-#include <stratum/btree.h>
 #include <stratum/crypto.h>
 #include <stratum/super.h>
 #include <stratum/tree_image.h>
@@ -192,8 +191,7 @@ static void ti_no_leak(ti_env *e)
 {
     stm_bootstrap_stats st;
     STM_ASSERT_OK(stm_bootstrap_stats_get(e->b, &st));
-    STM_ASSERT_EQ(st.allocated_nodes - st.pending_nodes,
-                  e->im.nodes.n + 8u * e->im.home.nodes.n);
+    STM_ASSERT_EQ(st.allocated_nodes - st.pending_nodes, e->im.nodes.n);
     for (size_t i = 0; i < e->im.nodes.n; i++) {
         uint64_t p = e->im.nodes.v[i];
         bool is = false;
@@ -212,12 +210,6 @@ static stm_status ti_flush(ti_env *e, stm_tree_image_root *r)
     return s;
 }
 
-static bool ti_same_root(const stm_tree_image_root *a, const stm_tree_image_root *b)
-{
-    return a->paddr == b->paddr && a->gen == b->gen && a->old == b->old &&
-           memcmp(a->csum, b->csum, sizeof a->csum) == 0;
-}
-
 /* The pool's bitmap, the uberblock with its quorum, and the finalize. */
 static void ti_land(ti_env *e, const stm_tree_image_root *r)
 {
@@ -225,9 +217,6 @@ static void ti_land(ti_env *e, const stm_tree_image_root *r)
     e->named = *r;
     memcpy(e->truth, e->shot, TI_KEYS * sizeof *e->truth);
     STM_ASSERT_OK(stm_tree_image_finalize(&e->im));
-    stm_tree_image_root now;
-    stm_tree_image_root_get(&e->im, &now);
-    STM_ASSERT_TRUE(ti_same_root(&now, r));
     e->gen++;
 }
 
@@ -275,8 +264,7 @@ static void ti_crash(ti_env *e)
     ti_place(e);
     if (e->named.paddr != 0) {
         STM_ASSERT_OK(stm_tree_image_load(&e->im, &e->named, ti_load_one, e));
-        STM_ASSERT_EQ(stm_tree_image_due(&e->im), e->named.old);
-        STM_ASSERT_OK(stm_tree_image_verify(&e->im));
+        STM_ASSERT_FALSE(stm_tree_image_due(&e->im));
     }
     STM_ASSERT_EQ(memcmp(e->x->ver, e->truth, TI_KEYS * sizeof *e->truth), 0);
     STM_ASSERT_OK(stm_bootstrap_reconcile_begin(e->b));
@@ -285,33 +273,6 @@ static void ti_crash(ti_env *e)
     STM_ASSERT_OK(stm_bootstrap_reconcile_end(e->b, &freed));
     e->gen += 2u;
     ti_no_leak(e);
-}
-
-/* The index as a build before v38 writes it: one tree, whole, whose root then
- * lands. */
-static void ti_old_pool(ti_env *e)
-{
-    stm_btree_opts opts = stm_btree_opts_default();
-    stm_btree_mt *mt = NULL;
-    STM_ASSERT_OK(stm_btree_mt_new(&opts, &mt));
-    for (uint32_t id = 0; id < TI_KEYS; id++) {
-        if (id % 5u == 0) continue;
-        uint8_t key[8];
-        ti_key(id, key);
-        e->truth[id] = e->next_ver++;
-        size_t len = ti_value(id, e->truth[id], e->x->val);
-        STM_ASSERT_OK(stm_btree_mt_insert(mt, key, 8u, e->x->val, len));
-    }
-    stm_tree_home h = { 0 };
-    stm_tree_home_begin(&h, e->b, e->d, TI_DEVICE_ID);
-    e->named = (stm_tree_image_root){ .gen = e->gen, .old = true };
-    STM_ASSERT_OK(stm_btree_store_serialize(mt, e->gen, 0, &STM_TREE_HOME_VT, &h,
-                                            &e->im.cx, &e->named.paddr,
-                                            e->named.csum));
-    STM_ASSERT_OK(stm_bootstrap_commit(e->b, e->gen++));
-    stm_tree_home_close(&h);
-    stm_btree_mt_free(mt);
-    ti_crash(e);
 }
 
 /* The device bytes of a node of the durable tree stop reading, or read wrong. */
@@ -360,7 +321,7 @@ STM_TEST(tree_image_writes_what_was_touched) {
         stm_tree_image_root same;
         STM_ASSERT_OK(ti_flush(&e, &same));
         STM_ASSERT_EQ(e.im.fresh.n, 0u);
-        STM_ASSERT_TRUE(ti_same_root(&same, &r));
+        STM_ASSERT_EQ(memcmp(&same, &r, sizeof r), 0);
         ti_land(&e, &same);
     }
     STM_ASSERT_OK(stm_tree_image_check(&e.im));
@@ -411,69 +372,61 @@ STM_TEST(tree_image_is_written_anew_over_a_leaf_that_does_not_read) {
     }
 }
 
-/* A pool of an older build: the image loads its tree, names it until a commit
- * has landed, and frees it then and not before. */
-STM_TEST(tree_image_takes_over_an_old_tree) {
+/* A flush kept for the commit's retry is answered again, with no write; one
+ * that no longer fits, because a key was touched since or the generation is
+ * another, gives its nodes back and is done anew. One not kept is in the way. */
+STM_TEST(tree_image_kept_for_the_retry) {
     ti_env e;
-    ti_open(&e, "old", 7);
-    ti_old_pool(&e);
-    size_t units = e.im.home.nodes.n;
-    uint64_t held = 0, aligned = 0;
-    STM_ASSERT_TRUE(units > 2u);
-    STM_ASSERT_EQ(e.im.nodes.n, 0u);
-    stm_bootstrap_held_units(e.b, &held, &aligned);
-    STM_ASSERT_EQ(held, units);
-    for (uint32_t id = 0; id < TI_KEYS; id += 9u) ti_set(&e, id, id % 2u);
-
-    stm_tree_image_root r, now;
-    STM_ASSERT_ERR(stm_tree_image_flush(&e.im, e.named.gen, &r), STM_EINVAL);
-    STM_ASSERT_OK(ti_flush(&e, &r));
-    STM_ASSERT_FALSE(r.old);
-    stm_tree_image_root_get(&e.im, &now);
-    STM_ASSERT_TRUE(ti_same_root(&now, &e.named));
+    stm_tree_image_root one, two;
+    ti_open(&e, "kept", 9);
+    for (uint32_t id = 0; id < TI_KEYS; id++) ti_set(&e, id, true);
+    for (uint32_t leg = 0; leg < 4u; leg++) {
+        for (uint32_t id = leg; id < TI_KEYS; id += 97u) ti_set(&e, id, leg % 2u);
+        STM_ASSERT_OK(ti_flush(&e, &one));
+        STM_ASSERT_ERR(ti_flush(&e, &two), STM_EBUSY);
+        stm_tree_image_keep(&e.im);
+        if (leg == 2u) ti_set(&e, 5, true);
+        if (leg == 3u) e.gen++;
+        uint64_t before = 0, after = 0;
+        stm_bdev_io_stats(e.d, &before, NULL, NULL);
+        STM_ASSERT_OK(ti_flush(&e, &two));
+        stm_bdev_io_stats(e.d, &after, NULL, NULL);
+        const bool same = one.paddr == two.paddr && one.gen == two.gen &&
+                          memcmp(one.csum, two.csum, sizeof one.csum) == 0;
+        STM_ASSERT_EQ(same, leg < 2u);
+        STM_ASSERT_EQ(after == before, leg < 2u);
+        if (leg == 1u) {                        /* kept again, and given up */
+            stm_tree_image_keep(&e.im);
+            stm_tree_image_abort(&e.im);
+            ti_no_leak(&e);
+            STM_ASSERT_OK(ti_flush(&e, &two));
+        }
+        ti_land(&e, &two);
+        ti_no_leak(&e);
+        STM_ASSERT_OK(stm_tree_image_check(&e.im));
+    }
+    STM_ASSERT_OK(ti_flush(&e, &one));          /* of nothing, given up too */
+    stm_tree_image_keep(&e.im);
     stm_tree_image_abort(&e.im);
-    stm_tree_image_root_get(&e.im, &now);
-    STM_ASSERT_TRUE(ti_same_root(&now, &e.named));
-    STM_ASSERT_EQ(e.im.home.nodes.n, units);
-    ti_no_leak(&e);
-    STM_ASSERT_OK(ti_flush(&e, &r));
-    ti_crash(&e);                               /* the old root still stands */
-    STM_ASSERT_EQ(e.im.home.nodes.n, units);
-
-    for (uint32_t id = 0; id < TI_KEYS; id += 9u) ti_set(&e, id, id % 2u);
-    ti_commit(&e);
-    STM_ASSERT_EQ(e.im.home.nodes.n, 0u);
-    STM_ASSERT_FALSE(e.named.old);
-    STM_ASSERT_OK(stm_tree_image_verify(&e.im));
+    STM_ASSERT_OK(ti_flush(&e, &two));
+    ti_land(&e, &two);
     ti_crash(&e);
     ti_close(&e);
 }
 
-/* The verify reads the device: what is in memory does not stand in for it. */
 STM_TEST(tree_image_verify_reads_every_node) {
-    for (unsigned old = 0; old < 2u; old++) {
-        ti_env e;
-        ti_open(&e, "verify", 8);
-        if (old) {
-            ti_old_pool(&e);
-        } else {
-            for (uint32_t id = 0; id < TI_KEYS; id++) ti_set(&e, id, true);
-            ti_commit(&e);
-        }
-        size_t n = old ? e.im.home.nodes.n : e.im.nodes.n;
-        for (size_t i = 0; i < n; i++) {
-            if (old) {
-                uint64_t lo = stm_paddr_offset(e.im.home.nodes.v[i]) * STM_UB_SIZE;
-                stm_bdev_inject_read_range(e.d, lo, lo + STM_UB_SIZE, -1, STM_OK);
-            } else {
-                ti_damage(&e, i, true);
-            }
-            STM_ASSERT_ERR(stm_tree_image_verify(&e.im), STM_ECORRUPT);
-            stm_bdev_inject_read_range_clear(e.d);
-        }
-        STM_ASSERT_OK(stm_tree_image_verify(&e.im));
-        ti_close(&e);
+    ti_env e;
+    ti_open(&e, "verify", 8);
+    for (uint32_t id = 0; id < TI_KEYS; id++) ti_set(&e, id, true);
+    ti_commit(&e);
+    STM_ASSERT(e.im.nodes.n > 2u);
+    for (size_t i = 0; i < e.im.nodes.n; i++) {
+        ti_damage(&e, i, true);
+        STM_ASSERT_ERR(stm_tree_image_verify(&e.im), STM_ECORRUPT);
+        stm_bdev_inject_read_range_clear(e.d);
     }
+    STM_ASSERT_OK(stm_tree_image_verify(&e.im));
+    ti_close(&e);
 }
 
 /* No memory for a note: everything is touched, and nothing is lost. */
@@ -525,14 +478,15 @@ STM_TEST(tree_image_without_memory_at_every_step) {
 
 /* Changes, commits, aborts, failures, damage and power losses in any order,
  * with changes also while a commit is open. */
-static uint32_t landed, aborted, failed, rebuilt, crashed, passed_by;
-static uint64_t worst;
-
-static void ti_lives(uint32_t seed, uint32_t rounds, bool old)
-{
+STM_TEST(tree_image_random_lives) {
+    const char *se = getenv("TI_SEED"), *re = getenv("TI_ROUNDS");
+    uint32_t seed = se ? (uint32_t)strtoul(se, NULL, 0) : 20261224u;
+    uint32_t rounds = re ? (uint32_t)strtoul(re, NULL, 0) : 600u;
     ti_env e;
     ti_open(&e, "lives", seed);
-    if (old) ti_old_pool(&e);
+    uint32_t landed = 0, aborted = 0, failed = 0, rebuilt = 0, crashed = 0,
+             passed_by = 0;
+    uint64_t worst = 0;
     for (uint32_t round = 0; round < rounds; round++) {
         uint32_t size = ti_rand(&e, 10);
         ti_change(&e, size < 6u ? 1u + ti_rand(&e, 8) : 1u + ti_rand(&e, 900));
@@ -591,22 +545,13 @@ static void ti_lives(uint32_t seed, uint32_t rounds, bool old)
     }
     ti_commit(&e);
     ti_crash(&e);
-    ti_close(&e);
-}
-
-STM_TEST(tree_image_random_lives) {
-    const char *se = getenv("TI_SEED"), *re = getenv("TI_ROUNDS");
-    uint32_t seed = se ? (uint32_t)strtoul(se, NULL, 0) : 20261224u;
-    uint32_t rounds = re ? (uint32_t)strtoul(re, NULL, 0) : 600u;
-    ti_lives(seed, rounds / 2u, false);
-    /* Short ones, for an old tree goes with the first commit that lands. */
-    for (uint32_t i = 0; i < 10u; i++) ti_lives(seed + 1u + i, rounds / 20u, true);
     printf("  %u rounds: %u landed, %u aborted, %u failed, %u written anew, "
            "%u power losses, %u passed by; at most %llu%% of the bound\n",
            rounds, landed, aborted, failed, rebuilt, crashed, passed_by,
            (unsigned long long)worst);
     STM_ASSERT_TRUE(landed > 0 && aborted > 0 && failed > 0 && rebuilt > 0 &&
                     crashed > 0 && passed_by > 0);
+    ti_close(&e);
 }
 
 STM_TEST_MAIN("tree_image")

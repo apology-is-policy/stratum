@@ -1,0 +1,87 @@
+# 33 -- The tree image: an index in memory and its tree on the disk
+
+`include/stratum/tree_image.h`, `src/tree_image/tree_image.c`. Model:
+`tree_image.tla`.
+
+## 33.1 What it is for
+
+The allocators, the allocator roots and the dataset, snapshot and CAS indexes
+hold their whole content in memory. Lookups and changes never read the disk;
+what is on it is made of the memory at a commit and read once at a mount. Up to
+v37 each of them wrote its tree whole, in 128 KiB nodes, at every commit that
+found it changed (`btree_store`, `tree_home`). An image writes the 16 KiB nodes
+that changed, through the engine (`24-btree-engine.md`).
+
+One index has moved so far: the allocator roots (v38). The others still write
+whole trees.
+
+## 33.2 The parts
+
+An image is an engine tree and a set of **touched** keys. The index says
+`stm_tree_image_touch(key)` whenever the record of a key changes, comes or goes.
+A commit asks the index for the record each touched key has now, inserts it or,
+where there is none, deletes the key, and flushes the engine.
+
+The index gives the image a `stm_tree_image_source`: the record of a key, every
+key in ascending order, and their count.
+
+**Cover** is the invariant all of it rests on: a key whose record in memory is
+not the one of the last durable image is touched, or is in the flush that is
+open, or everything counts as touched.
+
+So the records are the truth and the tree is a copy:
+
+- `touch` cannot fail. Without memory for the note, everything is touched, and
+  the next commit compares every record with the tree and writes what differs.
+- A flush that fails, and an abort, forget nothing: the keys are touched again.
+- A leaf that no longer reads does not stop the commit that would write it anew.
+  The flush makes a new tree of all the records, and the old one's places are
+  freed when that lands. For this the image keeps the place of each of its nodes.
+
+## 33.3 The commit
+
+| Step | When (`31-durability-commit.md`) | What |
+|---|---|---|
+| `flush` | after the index has its last change of this commit | Writes what is due and answers the root the tree would have. With nothing due it answers the durable root and writes nothing. |
+| `finalize` | the final uberblock has its quorum, or the commit was found clean | The new root is the durable one; the nodes it replaced are freed at its generation. |
+| `abort` | any failure before that | The new nodes are given back, the durable root stands, the keys are touched. |
+
+One failure is another case. A new pool's first commit that fails while its
+final uberblock is being written may leave it on some device, with nothing older
+beneath, and its retry writes the same bytes or none (`07-sb-sync.md`). There the
+flush is **kept**: `stm_tree_image_keep` leaves it open, and the retry's flush
+answers the same root if nothing was touched since. Its nodes were behind the
+commit's barrier. After every other failure they may not have reached the medium,
+and are written anew.
+
+Each other flush that succeeds is followed by one of the two. The datasets' engines
+have the same three steps at the same places; the difference is that an engine
+that aborts has lost records, since it holds the only copy, and an image has not.
+
+Between the final uberblock and the next commit the replaced nodes are pending
+in memory only. After a crash there the mount finds them allocated and unnamed,
+and its reconcile frees them (`05-bootstrap-alloc.md`).
+
+`stm_tree_image_bound` answers how many nodes the next flush can reserve, for the
+admission; a flush that has to write the tree anew needs more and fails without.
+
+## 33.4 Memory
+
+The index holds the records already, so the image does not keep a second copy:
+after a load and after each finalize the leaves the last commit did not write
+are dropped. The inner nodes stay.
+
+## 33.5 Whose nodes they are
+
+A node is sealed under the number of its tree, so that a node of one tree does
+not pass for one of another. A dataset's engine has the dataset's id. The images
+have numbers of their own from `STM_TREE_IMAGE_ID_MIN` (2^64 - 16) up, and
+dataset ids end below it (STM_EOVERFLOW).
+
+## 33.6 Tests
+
+| Suite | What it shows |
+|---|---|
+| `test_tree_image` | A commit writes only what was touched, a key touched twice once; a tree with a leaf that does not read is written anew; without memory at any step nothing is lost; a verify reads every node; and in 300 rounds of random changes, commits, failures at any write, damage and crashes the tree equals the records and the pool holds its nodes and no other. |
+| `test_alloc_roots` | The first index on it (`05-bootstrap-alloc.md`). |
+| `test_commit_cuts` | The power goes before any one write of two commits in a row: each time the pool mounts with what it held before that commit or with all of it, and goes on. |

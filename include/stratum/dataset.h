@@ -659,7 +659,7 @@ stm_status stm_dataset_index_load_at(stm_dataset_index *idx,
  * byte-identical UB bytes across devices.
  *
  * `committed_gen` is the AEAD gen for the new root AND the free_gen for
- * reclaiming the previous root.  Mirrors stm_alloc_roots_commit.
+ * reclaiming the previous root.
  */
 STM_MUST_USE
 stm_status stm_dataset_index_commit(stm_dataset_index *idx,

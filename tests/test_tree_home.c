@@ -6,12 +6,11 @@
  * the old tree is refused, and a load after a load that failed. After every
  * commit the bootstrap pool holds the nodes the index names as its tree's,
  * and no other. An allocator's commit can be undone as well. The key schema,
- * the sixth of them, has its own such cases in test_keyschema_tree.c.
+ * the fifth of them, has its own such cases in test_keyschema_tree.c.
  */
 #include "tharness.h"
 
 #include <stratum/alloc.h>
-#include <stratum/alloc_roots.h>
 #include <stratum/block.h>
 #include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
@@ -195,42 +194,6 @@ static void cas_close(th_env *e)
     stm_bootstrap_close(e->b);
 }
 
-/* ---- the allocator roots ---- */
-
-static void ar_make(th_env *e, bool fresh)
-{
-    th_boot(e, fresh);
-    stm_alloc_roots *x = NULL;
-    STM_ASSERT_OK(fresh ? stm_alloc_roots_create(e->d, e->b, &x)
-                        : stm_alloc_roots_open(e->d, e->b, &x));
-    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(x, TH_KEY, TH_POOL, TH_DEV));
-    e->x = x;
-}
-static stm_status ar_add(void *x, uint32_t i)
-{
-    uint8_t cs[32] = { 0xa1, (uint8_t)(i & 0xffu) };
-    return stm_alloc_roots_set(x, (uint16_t)i, 0xf000u + i, cs, 1u);
-}
-static stm_status ar_commit(void *x, uint64_t gen, uint64_t *paddr, uint8_t csum[32])
-{
-    return stm_alloc_roots_commit(x, gen, paddr, csum);
-}
-static stm_status ar_verify(const void *x) { return stm_alloc_roots_verify(x); }
-static stm_status ar_load(void *x, uint64_t paddr, uint64_t gen, const uint8_t csum[32])
-{
-    return stm_alloc_roots_load_at(x, paddr, gen, csum);
-}
-static stm_status ar_mark(th_env *e, stm_reconcile_mark_fn fn, void *ctx)
-{
-    return stm_alloc_roots_reconcile_mark(e->x, fn, ctx);
-}
-static uint64_t ar_count(const void *x) { return stm_alloc_roots_count(x); }
-static void ar_close(th_env *e)
-{
-    stm_alloc_roots_close(e->x);
-    stm_bootstrap_close(e->b);
-}
-
 /* ---- one device's allocator, which holds the bootstrap itself ---- */
 
 static void al_make(th_env *e, bool fresh)
@@ -288,8 +251,6 @@ static const th_kind SNAPSHOTS = { "snapshot", 2500u, 3u, 0, sp_make, sp_add, sp
     sp_verify, sp_load, sp_mark, sp_count, sp_close };
 static const th_kind CAS       = { "cas",      3000u, 3u, 0, cas_make, cas_add, cas_commit,
     cas_verify, cas_load, cas_mark, cas_count, cas_close };
-static const th_kind ROOTS     = { "roots",      40u, 1u, 0, ar_make, ar_add, ar_commit,
-    ar_verify, ar_load, ar_mark, ar_count, ar_close };
 static const th_kind ALLOC     = { "alloc",    6000u, 3u, 0, al_make, al_add, al_commit,
     al_verify, al_load, al_mark, al_count, al_close };
 static const th_kind ALLOC1    = { "alloc1",   6000u, 3u, 1, al1_make, al_add, al_commit,
@@ -785,35 +746,30 @@ STM_TEST(tree_home_alloc1_flush_lost_mid_tree) {
 STM_TEST(tree_home_datasets_commit_over_damage)  { th_commit_over_damage(&DATASETS); }
 STM_TEST(tree_home_snapshots_commit_over_damage) { th_commit_over_damage(&SNAPSHOTS); }
 STM_TEST(tree_home_cas_commit_over_damage)       { th_commit_over_damage(&CAS); }
-STM_TEST(tree_home_roots_commit_over_damage)     { th_commit_over_damage(&ROOTS); }
 STM_TEST(tree_home_alloc_commit_over_damage)     { th_commit_over_damage(&ALLOC); }
 STM_TEST(tree_home_alloc1_commit_over_damage)    { th_commit_over_damage(&ALLOC1); }
 
 STM_TEST(tree_home_datasets_retry)  { th_commit_failing_at_each_write(&DATASETS); }
 STM_TEST(tree_home_snapshots_retry) { th_commit_failing_at_each_write(&SNAPSHOTS); }
 STM_TEST(tree_home_cas_retry)       { th_commit_failing_at_each_write(&CAS); }
-STM_TEST(tree_home_roots_retry)     { th_commit_failing_at_each_write(&ROOTS); }
 STM_TEST(tree_home_alloc_retry)     { th_commit_failing_at_each_write(&ALLOC); }
 STM_TEST(tree_home_alloc1_retry)    { th_commit_failing_at_each_write(&ALLOC1); }
 
 STM_TEST(tree_home_datasets_free_refused)  { th_commit_that_cannot_free(&DATASETS); }
 STM_TEST(tree_home_snapshots_free_refused) { th_commit_that_cannot_free(&SNAPSHOTS); }
 STM_TEST(tree_home_cas_free_refused)       { th_commit_that_cannot_free(&CAS); }
-STM_TEST(tree_home_roots_free_refused)     { th_commit_that_cannot_free(&ROOTS); }
 STM_TEST(tree_home_alloc_free_refused)     { th_commit_that_cannot_free(&ALLOC); }
 STM_TEST(tree_home_alloc1_free_refused)    { th_commit_that_cannot_free(&ALLOC1); }
 
 STM_TEST(tree_home_datasets_load_again)  { th_load_after_a_failed_load(&DATASETS); }
 STM_TEST(tree_home_snapshots_load_again) { th_load_after_a_failed_load(&SNAPSHOTS); }
 STM_TEST(tree_home_cas_load_again)       { th_load_after_a_failed_load(&CAS); }
-STM_TEST(tree_home_roots_load_again)     { th_load_after_a_failed_load(&ROOTS); }
 STM_TEST(tree_home_alloc_load_again)     { th_load_after_a_failed_load(&ALLOC); }
 STM_TEST(tree_home_alloc1_load_again)    { th_load_after_a_failed_load(&ALLOC1); }
 
 STM_TEST(tree_home_datasets_load_over_a_failure)  { th_load_over_a_commit_that_failed(&DATASETS); }
 STM_TEST(tree_home_snapshots_load_over_a_failure) { th_load_over_a_commit_that_failed(&SNAPSHOTS); }
 STM_TEST(tree_home_cas_load_over_a_failure)       { th_load_over_a_commit_that_failed(&CAS); }
-STM_TEST(tree_home_roots_load_over_a_failure)     { th_load_over_a_commit_that_failed(&ROOTS); }
 STM_TEST(tree_home_alloc_load_over_a_failure)     { th_load_over_a_commit_that_failed(&ALLOC); }
 STM_TEST(tree_home_alloc1_load_over_a_failure)    { th_load_over_a_commit_that_failed(&ALLOC1); }
 

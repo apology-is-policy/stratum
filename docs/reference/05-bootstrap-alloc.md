@@ -617,21 +617,26 @@ depth 5.
 
 ### Allocator-roots object — `include/stratum/alloc_roots.h` + `src/alloc_roots/alloc_roots.c`
 
-Pool-level index of per-device alloc-tree roots (P5-3b). A single
-`btree_store`-serialized node, keyed by `le16 device_id`, valued
-`le64 paddr || uint8 csum[32] || le64 root_gen` (48 bytes, P5-3c).
-Up to 64 entries → ~2.7 KiB payload → fits one 128 KiB btnode leaf.
+The index of the devices' allocator-tree roots (P5-3b): one record a device,
+keyed by `le16 device_id`, valued `le64 paddr || uint8 csum[32] || le64 gen`
+(48 bytes, P5-3c). `gen` is the generation the device's tree was sealed under,
+older than the pool's when a commit found nothing to write in it. In memory it
+is an array of 64 records; on the disk it is an image (`33-tree-image.md`), at
+most two 16 KiB leaves under a root for 64 devices.
 
-Lives on device 0's bootstrap pool. The uberblock's `ub_alloc_root`
-points at this object (kind `STM_BPTR_KIND_ALLOC_ROOTS`, version 6+).
-Every mount decodes it and loads each device's alloc tree via
-`stm_alloc_load_tree_at` using the per-entry (paddr, csum, root_gen)
-tuple.
+It lives in device 0's bootstrap pool, and `ub_alloc_root` points at it (kind
+`STM_BPTR_KIND_ALLOC_ROOTS`; a mount refuses another kind, STM_ECORRUPT). A
+mount loads the index, then device 0's allocator tree by its record; the other
+devices' trees load when their allocators attach. A record of another length,
+of a device id past the pool's most, or without a root ends the load with
+STM_ECORRUPT, and the index keeps what it held.
 
-Idempotent commit pattern (R14b P2-1 parallel): `stm_alloc_roots_commit`
-carries a dirty flag; a clean-state commit returns the cached
-(paddr, csum) and writes no new node. Preserves quorum.tla's
-`ContentQuorumAtGen` invariant across retries.
+A commit calls `stm_alloc_roots_set` for each device, `_flush` after the last
+allocator, and `_finalize` once the final uberblock has its quorum; a commit
+that fails calls `_abort`, and the next one writes the same records again. A
+root that did not change is no change, so a commit that finds every allocator
+as it was answers the tree it has and writes nothing: `ContentQuorumAtGen` of
+quorum.tla across retries.
 
 ## Spec cross-reference
 
@@ -646,7 +651,7 @@ carries a dirty flag; a clean-state commit returns the cached
 |---|---|---|
 | `test_bootstrap` | 55 | Bootstrap-pool format (v2), open-roundtrip, node- and 8-node-unit reserve/free/commit, bitmap ping-pong, torn-write recovery (incl. a flip in the last block of the 14-block region), capacity boundaries, the widened bitmap region carrying a >32768-node pool (high-index bit round-trip), and `STM_ENOTSUPPORTED` past `STM_BOOTSTRAP_MAX_NODES`; the mount-time reconcile frees unmarked nodes, keeps marked runs whole, and keeps a pending free's node allocated for the commit that releases it (control: not freed, the node is an orphan and swept); a free taken back leaves its range allocated, and no other. |
 | `test_alloc` | 53 | The geometry check against `stm_alloc_create` at each rule's edge (a refused create leaves the device's bytes alone); tree insertion order, gap-scan reserve, free-then-pending, commit-sweeps-pending, refcount transitions, double-free rejected, full-tree scan, stats, accel is_allocated consistency, device_id stamping, set_device_id-refused-after-reserve, first_allocated + first_allocated_from basic cases, corrupt-tree-entry -> STM_ECORRUPT, **first_allocated_from boundary cases** (R20 P3-2 close: NULL args; `min_start_block >= 2^48` -> STM_EINVAL; empty tree; inclusive lower bound at exact start_block; cursor past end-of-range -> next entry; cursor mid-range -> next entry by start_block; PENDING-skip; cursor below first entry returns leftmost). A load replaces the content, the list and the counters of the handle, forgets the whole runs it had reserved, and changes nothing when it fails, at an entry that cannot be right too. |
-| `test_alloc_roots` | 11 | Roots-object set/get/count/iter/commit/load roundtrip; idempotent commit; tamper detection (wrong csum / wrong key / wrong gen); removing a device's entry (the dead open's removal). |
+| `test_alloc_roots` | 7 | Records in memory; for every pool size, what a commit wrote the next mount reads, and no commit takes more nodes than was reckoned; only a change is written, each field counting; a device that left is gone, but not before the commit lands; a tree of another checksum, generation or key is refused and the index keeps what it held; forged records. |
 | `test_sync_multi` (indirectly) | — | Exercises `stm_alloc_set_device_id`, multi-alloc attach, roots-object load, mirror reservation across devices. |
 
 ## Status

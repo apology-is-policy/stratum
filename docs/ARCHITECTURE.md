@@ -1286,7 +1286,7 @@ Some features auto-upgrade on first write without explicit admin action. Example
 
 Explicit admin action is required only for RO-compat and incompat bits, because they break backward readability / mountability.
 
-As built, the uberblock version does this work and the flag fields are unused. A build reads versions `STM_UB_VERSION_MIN_COMPAT` to `STM_UB_VERSION` and stamps its own at the next commit; a build refuses any pool holding an uberblock newer than its own. v37 is such an upgrade (vote 193): a v36 pool mounts and becomes v37 at its first commit, and a v36 build, which would cut a v37 pool's wider inode numbers to 32 bits in a 9P qid.path, refuses it from then on.
+As built, the uberblock version does this work and the flag fields are unused. A build reads versions `STM_UB_VERSION_MIN_COMPAT` to `STM_UB_VERSION` and stamps its own at the next commit; a build refuses any pool holding an uberblock newer than its own. Until the format freezes a break needs no upgrade path (vote 68), and v38 reads v38 alone: pools of earlier versions are created again.
 
 ### 5.11 Emergency recovery
 
@@ -1397,7 +1397,7 @@ A Bε-tree node at 128 KiB holds ~5000 entries (with standard overhead); fanout 
 
 #### 6.3.2 Pool-level allocator roots
 
-The uberblock's `ub_alloc_root` field points at an **allocator-roots object**: a small btree keyed by `device_id`, valued with the device's allocator-tree root bptr. On pool mount, load this object → get each device's allocator root → open each tree.
+The uberblock's `ub_alloc_root` field points at an **allocator-roots object**: a small btree keyed by `device_id`, valued with the device's allocator-tree root (paddr, checksum, and the generation it was sealed under). From v38 it is an engine tree, written as the image of an index in memory (`docs/reference/33-tree-image.md`): a commit writes the leaf that changed and its path, 16 KiB each. On pool mount, load this object → get each device's allocator root → open each tree.
 
 Why indirected through an object (not directly in the uberblock)? Uberblocks are 4 KiB; for a pool with 64 devices, 64 × 57 bytes of bptr would consume 3.6 KiB — too much of the uberblock's budget. The indirect object pays one extra level but gains room.
 
