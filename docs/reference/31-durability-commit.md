@@ -338,6 +338,10 @@ beside another asks inside a span, so none can take the room first. Refused
 again, it commits on while a run freed by then waits for a sweep
 (`fs_press_sweep`): a commit that holds the reserve sweeps only what it has nodes
 for, and runs that lay together give back whole leaves of the allocator's tree.
+The op holds `fs->txn` through these rounds, so the pool's other changes wait for a
+commit a round, and there may be as many as the sweep needs to come to what was
+freed before the op. They are not bounded: an op that gave up earlier would answer
+`STM_ENOSPC` with its room on the way.
 With none left the op answers `STM_ENOSPC` before it mutates, and that is true of
 the pool: the claim does not fit an epoch that holds nothing else
 (`admit_room.tla`). It is not known to be true when the drain fails: then no

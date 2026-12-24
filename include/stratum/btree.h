@@ -79,7 +79,8 @@ void stm_btree_free(stm_btree *t);
 /* ========================================================================= */
 
 /*
- * Upsert: if the key exists, its value is replaced.
+ * Upsert: if the key exists, its value is replaced. Here, in a delete and in a
+ * scan an error (STM_ENOMEM) means the tree holds what it held before.
  */
 STM_MUST_USE
 stm_status stm_btree_insert(stm_btree *t,

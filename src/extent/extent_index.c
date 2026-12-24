@@ -600,23 +600,37 @@ static int ex_around_cb(const void *k, size_t klen, const void *v, size_t vlen,
 
 /* One scan of a tree, however the caller holds it. */
 typedef stm_status (*ex_scan_fn)(const void *tree, uint64_t ino, uint64_t first,
-                                 uint64_t last, ex_around_ctx *c);
+                                 ex_around_ctx *c);
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+static void (*around_hook)(void *);         /* between two scans of one lookup */
+static void *around_hook_arg;
+
+void stm_extent_set_around_hook_for_test(void (*fn)(void *), void *arg)
+{
+    around_hook = fn;
+    around_hook_arg = arg;
+}
+#endif
 
 /* The record of `ino` that covers c->off (ex_covers), or where the next one starts.
  * No two overlap (extent.tla, NoOverlapWithinIno), so only the last that starts at
- * or before the offset can cover it. */
+ * or before the offset can cover it. Under a pin two scans are two moments, and a
+ * writer may have put a record in between: so each scan runs to the file's end, and
+ * the answer is one scan's alone. */
 static stm_status ex_around(ex_scan_fn scan, const void *tree, uint64_t ino,
                             ex_around_ctx *c)
 {
-    c->next = UINT64_MAX;
-    uint64_t last = UINT64_MAX;
     for (uint64_t back = EX_STEP;; ) {
         const uint64_t first = c->off > back ? c->off - back : 0u;
-        stm_status s = scan(tree, ino, first, last, c);
+        c->next = UINT64_MAX;
+        stm_status s = scan(tree, ino, first, c);
         if (s == STM_OK) s = c->err;
         if (s != STM_OK || c->met || first == 0u || back == EX_REACH) return s;
-        last = first - 1u;
         back = back < EX_REACH / 8u ? back * 8u : EX_REACH;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        if (around_hook) around_hook(around_hook_arg);
+#endif
     }
 }
 
@@ -624,10 +638,10 @@ static stm_status ex_around(ex_scan_fn scan, const void *tree, uint64_t ino,
 static void ex_around_again(void *ctx) { (void)ctx; }  /* a scan again meets the same */
 
 static stm_status ex_scan_live(const void *tree, uint64_t ino, uint64_t first,
-                               uint64_t last, ex_around_ctx *c)
+                               ex_around_ctx *c)
 {
     stm_extent_index *idx = (stm_extent_index *)tree;
-    return ex_walk_locked(idx, c->ds, ino, first, last, ex_around_cb, c,
+    return ex_walk_locked(idx, c->ds, ino, first, UINT64_MAX, ex_around_cb, c,
                           ex_around_again);
 }
 
@@ -2742,20 +2756,20 @@ stm_status stm_extent_lookup_or_next(const stm_extent_index *idx,
 }
 
 /* 9.8-LF-3b: the same lookup inside the caller's EBR pin, without this index's
- * lock. Two scans of one lookup are not one moment: a caller keeps the inode's
- * writers out (fs_read's shared pin), or asks at the offset of a record it knows,
- * which the first scan holds. */
+ * lock. The answer is that of one moment of the tree. A write that replaces records
+ * by several is several moments: a reader beside one asks again (fs_read, by the
+ * dirty buffer's mark). */
 typedef struct {
     stm_btree_engine *eng;
     stm_ebr_thread   *ebr;
 } ex_pinned_tree;
 
 static stm_status ex_scan_pinned(const void *tree, uint64_t ino, uint64_t first,
-                                 uint64_t last, ex_around_ctx *c)
+                                 ex_around_ctx *c)
 {
     const ex_pinned_tree *t = tree;
     uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
-    stm_status s = ex_range_keys(ino, first, last, lo, hi);
+    stm_status s = ex_range_keys(ino, first, UINT64_MAX, lo, hi);
     return s != STM_OK ? s
          : stm_btree_engine_scan_range_or_trylock(t->eng, t->ebr, lo, EX_KEY_LEN,
                                                   hi, EX_KEY_LEN, ex_around_cb, c);
@@ -4029,11 +4043,11 @@ typedef struct {
 /* The throwaway engine's scan holds no lock (the caller keeps the tree); an
  * all-zero root is an empty dataset's, and calls nothing back. */
 static stm_status ex_scan_frozen(const void *tree, uint64_t ino, uint64_t first,
-                                 uint64_t last, ex_around_ctx *c)
+                                 ex_around_ctx *c)
 {
     const ex_frozen_tree *t = tree;
     uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
-    stm_status s = ex_range_keys(ino, first, last, lo, hi);
+    stm_status s = ex_range_keys(ino, first, UINT64_MAX, lo, hi);
     return s != STM_OK ? s
          : stm_dataset_index_scan_engine_range_at(t->ds_idx, c->ds, t->paddr, t->gen,
                                                   t->csum, lo, EX_KEY_LEN,

@@ -5,6 +5,7 @@
  */
 #include "tharness.h"
 #include <stratum/btree.h>
+#include <stratum/btree_testing.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -334,6 +335,118 @@ STM_TEST(btree_internal_split_partitions_buffered_messages) {
         }
         stm_btree_free(t);
     }
+}
+
+enum { REFUSE_KEYS = 40, REFUSE_OPS = 160 };
+
+typedef struct {
+    bool    there[REFUSE_KEYS];
+    uint8_t value[REFUSE_KEYS];
+    int     seen, wrong;
+} refuse_model;
+
+static int refuse_cb(const void *k, size_t kl, const void *v, size_t vl, void *arg)
+{
+    refuse_model *m = arg;
+    const uint64_t key = kl == 8 ? dec_be64(k) : REFUSE_KEYS;
+    m->seen++;
+    if (key >= REFUSE_KEYS || !m->there[key] || vl != 1 ||
+        *(const uint8_t *)v != m->value[key])
+        m->wrong++;
+    return 0;
+}
+
+static int refuse_lookups(const stm_btree *t, const refuse_model *m)
+{
+    int wrong = 0;
+    for (uint64_t k = 0; k < REFUSE_KEYS; k++) {
+        uint8_t kb[8], v = 0;
+        size_t n = 0;
+        enc_be64(k, kb);
+        const stm_status s = stm_btree_lookup(t, kb, 8, &v, 1, &n);
+        if (s != (m->there[k] ? STM_OK : STM_ENOENT) ||
+            (m->there[k] && v != m->value[k]))
+            wrong++;
+    }
+    return wrong;
+}
+
+/* The same ops on a fresh tree, with the memory refused `n` times from request
+ * `after` on. Returns how many requests they made. */
+static uint64_t refuse_run(uint64_t after, uint64_t n, int *wrong, int *refused)
+{
+    refuse_model m = {0};
+    stm_btree *t = make_tree(4);
+    STM_ASSERT(t != NULL);
+    const uint64_t first = stm_btree_allocations_for_test();
+    stm_btree_refuse_allocations_for_test(after, n);
+    uint32_t x = 12345u;
+    for (unsigned i = 0; i < REFUSE_OPS; i++) {
+        x = x * 1103515245u + 12345u;
+        const uint64_t k = (x >> 16) % REFUSE_KEYS;
+        const uint8_t v = (uint8_t)i;
+        uint8_t kb[8];
+        enc_be64(k, kb);
+        const uint64_t was = stm_btree_allocations_for_test() - first;
+        stm_status s;
+        if ((x >> 8) % 4u == 0u) {
+            s = stm_btree_delete(t, kb, 8);
+            if (s == STM_OK) {
+                if (!m.there[k]) ++*wrong;
+                m.there[k] = false;
+            } else if (s == STM_ENOENT && m.there[k]) {
+                ++*wrong;
+            }
+        } else {
+            s = stm_btree_insert(t, kb, 8, &v, 1);
+            if (s == STM_OK) {
+                m.there[k] = true;
+                m.value[k] = v;
+            }
+        }
+        if (s != STM_OK && s != STM_ENOENT) {
+            if (s != STM_ENOMEM) ++*wrong;
+            ++*refused;
+        }
+        if (i % 40u == 39u &&
+            stm_btree_scan(t, NULL, 0, NULL, 0, refuse_cb, &m) != STM_OK)
+            ++*refused;
+        const uint64_t now = stm_btree_allocations_for_test() - first;
+        if (was <= after && now > after) *wrong += refuse_lookups(t, &m);
+    }
+    const uint64_t made = stm_btree_allocations_for_test() - first;
+    stm_btree_refuse_allocations_for_test(0, 0);
+    *wrong += refuse_lookups(t, &m);
+    int there = 0;
+    for (unsigned k = 0; k < REFUSE_KEYS; k++) there += m.there[k];
+    m.seen = 0;
+    STM_ASSERT_OK(stm_btree_scan(t, NULL, 0, NULL, 0, refuse_cb, &m));
+    *wrong += m.wrong + (m.seen != there);
+    stm_btree_free(t);
+    return made;
+}
+
+/* Memory refused at each request in turn, once, a few times and for good: an op
+ * that answers an error changed nothing, one that answers OK is there, and no key
+ * is lost, doubled or stale. */
+STM_TEST(btree_refused_memory_loses_no_key) {
+    int wrong = 0, refused = 0;
+    const uint64_t made = refuse_run(0, 0, &wrong, &refused);
+    STM_ASSERT_EQ(wrong, 0);
+    STM_ASSERT_EQ(refused, 0);
+    STM_ASSERT_TRUE(made > REFUSE_OPS);
+    static const uint64_t runs[] = { 1, 3, UINT64_MAX };
+    for (size_t r = 0; r < sizeof runs / sizeof runs[0]; r++)
+        for (uint64_t at = 0; at < made; at++) {
+            (void)refuse_run(at, runs[r], &wrong, &refused);
+            if (wrong) {
+                stm_test_info("request %llu of %llu", (unsigned long long)at,
+                              (unsigned long long)made);
+                STM_ASSERT_EQ(wrong, 0);
+                return;
+            }
+        }
+    STM_ASSERT_TRUE(refused > 0);
 }
 
 STM_TEST_MAIN("btree")

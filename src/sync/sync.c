@@ -15539,7 +15539,7 @@ sync_scrub_verify_cb(uint64_t paddr, void *ctx)
      * for that (scrub_target_owned_locked). The second look reads
      * nothing: the first look read the blocks the record names, and its
      * verified replica is the record's ciphertext. Under the lock: the
-     * lookup (a scan of the inode's records), then per failed replica an
+     * lookup (a few records near the offset), then per failed replica an
      * allocator lookup, one write and one read back. */
     stm_extent_record now;
     pthread_mutex_lock(&s->lock);

@@ -174,8 +174,8 @@ stm_status stm_inode_free         (idx, ds, ino);
 policy**: prefer reuse of a FREED record (with `si_gen` bumped by 1 —
 models `inode.tla::AllocReused`): first the anchor (`anchor_ino`, a
 point lookup), then any FREED record a pool written before vote 186
-holds (a scan from `freed_scan_lo`, kept in KEY order: keys are le64,
-so 256 sorts below 1); fall back to a fresh ino at
+holds (a scan from `freed_scan_lo`, the lowest that may hold one);
+fall back to a fresh ino at
 `next_ino[dataset_id]++` when no FREED record is available (models
 `inode.tla::AllocFresh` with `si_gen = 0`). Caller cannot select
 between paths.

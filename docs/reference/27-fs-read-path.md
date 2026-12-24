@@ -75,6 +75,10 @@ Dispatch on `si_data_kind`:
     the dirty buffer's newer bytes (`stm_dirty_buffer_overlay`;
     `writeback.tla::ReadHidesFlushOrder`), then return `effective_len` (the full
     range — a buffer-only tail past the extent edge is surfaced by the overlay).
+    Another op's commit drains this file too, with no pin of it, so both are done
+    again while the inode's `stm_dirty_buffer_mark` differs from the one taken
+    before the fill: the buffered bytes, and the count of the drains' writes, which
+    also tells of a write that failed after some of its pieces had landed.
 
 ### The single-extent vs multi-extent split (the F2 fix)
 
@@ -173,9 +177,9 @@ No P0/P1/P2 open on the read path after F2.
   frozen tree (`fs_read_extents_locked` with the snapshot entry); before T0.96 it
   made one `stm_sync_read_extent_at_snap` call, with the same hole defect, and
   answered `STM_EINVAL` at an offset not a multiple of 4 KiB.
-- Each piece looks the file's records up (a scan of the inode's key range; on a
-  snapshot a throwaway engine over the frozen root), so a call costs O(pieces x
-  records); the 64-piece bound caps how long one call holds `fs->global` SH.
+- Each piece looks its record up among those that start shortly before it (section
+  14; on a snapshot through a throwaway engine over the frozen root), so a call's
+  cost does not grow with the file; the 64-piece bound caps how long one call holds `fs->global` SH.
 - A record off the 4 KiB grid: the receive refuses one since the T0.96 review
   (every producer keeps records on the grid), but a pool that took one before
   may hold it. The read serves it whole; a write whose cover (widened until no

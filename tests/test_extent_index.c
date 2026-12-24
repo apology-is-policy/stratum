@@ -2251,6 +2251,58 @@ STM_TEST(ex_overwrite_pieces_replaces_the_union_in_one_step) {
     ex_test_idx_close(idx);
 }
 
+typedef struct {
+    stm_extent_index *idx;
+    atomic_uint       scans;
+} ex_between;
+
+static void *ex_replace_run(void *arg)
+{
+    const uint64_t MIB = 1024u * 1024u;
+    ex_between *c = arg;
+    uint64_t lo[] = { 0x200 }, hi[] = { 0x201 };
+    stm_extent_piece pc[] = { { 0, 4u * MIB, lo, 1 }, { 4u * MIB, 4u * MIB, hi, 1 } };
+    uint64_t *dropped = NULL;
+    size_t n = 0;
+    STM_ASSERT_OK(stm_extent_overwrite_pieces(c->idx, 1, 1, pc, 2, 0, 0,
+                                              &dropped, &n, NULL));
+    STM_ASSERT_EQ(n, (size_t)1);
+    free(dropped);
+    return NULL;
+}
+
+/* On a thread of its own: the writer's pin is not the reader's. */
+static void ex_replace_between(void *arg)
+{
+    ex_between *c = arg;
+    pthread_t t;
+    if (atomic_fetch_add(&c->scans, 1u) != 0u) return;
+    STM_ASSERT_EQ(pthread_create(&t, NULL, ex_replace_run, c), 0);
+    STM_ASSERT_EQ(pthread_join(t, NULL), 0);
+}
+
+/* A record is replaced by two between the scans of one lookup: the offset is
+ * covered before and after, so the lookup finds it. */
+STM_TEST(ex_a_lookup_beside_a_write_answers_for_one_moment) {
+    const uint64_t MIB = 1024u * 1024u, at = 4u * MIB + 64u * 1024u;
+    stm_extent_index *idx = ex_test_idx(0);
+    STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 0, 8u * MIB, 0x100, 0));
+    stm_ebr_thread *ebr = stm_ebr_thread_current();
+    STM_ASSERT(ebr != NULL);
+    ex_between c = { .idx = idx };
+    stm_extent_record e = {0};
+    stm_extent_set_around_hook_for_test(ex_replace_between, &c);
+    stm_ebr_enter(ebr);
+    stm_status s = stm_extent_lookup_at_concurrent(idx, ebr, 1, 1, at, &e);
+    stm_ebr_exit(ebr);
+    stm_extent_set_around_hook_for_test(NULL, NULL);
+    STM_ASSERT_TRUE(atomic_load(&c.scans) > 0u);
+    STM_ASSERT_OK(s);
+    STM_ASSERT_TRUE(e.off <= at && at < e.off + e.len);
+    STM_ASSERT_EQ(e.paddrs[0], (uint64_t)0x201);
+    ex_test_idx_close(idx);
+}
+
 /* Pieces with a gap between them, or a block in two of them, are refused
  * with the index unchanged. */
 STM_TEST(ex_overwrite_pieces_refuses_a_gap_or_a_shared_block) {

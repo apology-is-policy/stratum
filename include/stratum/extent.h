@@ -1116,8 +1116,9 @@ stm_status stm_extent_lookup_or_next(const stm_extent_index *idx,
  *   - Single-extent first-match (per `NoOverlapWithinIno`): it reads the
  *     records that start in the 128 KiB before the offset, and further
  *     back (a record's greatest length) only where none does, with no
- *     allocation. That can be two scans, not one moment: keep the
- *     inode's writers out, or ask at the offset of a record you know.
+ *     allocation. The answer is one scan's, so of one moment. Between
+ *     the puts of a write that lays several records down, that moment
+ *     may lack one: a caller beside such a writer has to notice it.
  *
  * Returns the same status codes as stm_extent_lookup_at, plus
  * STM_EINVAL if `ebr` is NULL.

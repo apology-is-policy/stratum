@@ -2525,10 +2525,13 @@ STM_TEST(sync_a_change_reads_the_records_it_drops) {
     stm_extent_set_walk_hook_for_test(sync_count_records, &read);
     for (uint64_t i = 0; i < 32u; i++) {
         read = 0;
+        const uint64_t was = stm_extent_lookup_visits_for_test();
         STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 7u, (i * 37u % RECORDS) * sizeof buf,
                                             buf, sizeof buf));
         STM_ASSERT_TRUE(read >= 2u);
         STM_ASSERT_TRUE(read <= 4u);
+        /* A lookup's reads go by a count of their own: 33 of one block each. */
+        STM_ASSERT_TRUE(stm_extent_lookup_visits_for_test() - was <= 2u * 33u);
     }
     read = 0;
     STM_ASSERT_OK(stm_sync_truncate(s, 1u, 7u, (RECORDS - 2u) * sizeof buf, NULL));

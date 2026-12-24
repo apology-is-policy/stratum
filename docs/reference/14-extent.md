@@ -622,9 +622,8 @@ layout changes.
   (`fs_a_write_whose_index_update_fails_part_way_commits_nothing`; before,
   the write freed them, the commit took the index and the pool no longer
   mounted).
-- **Off-ascending iter**: collect matching record indices, insertion-
-  sort by off, dispatch cb. `NoOverlapWithinIno` guarantees off is a
-  total order on matching records.
+- **Off-ascending iter**: the inode's records in key order, which is the
+  order of their offsets (v39). `NoOverlapWithinIno` makes that total.
 - **Truncate split (P7-9)**: `stm_extent_truncate` itself is still
   drop-only (drops fully-past-truncation extents). Production
   partial-shrink semantics live one layer up at
@@ -730,10 +729,6 @@ unrelated to the index API and stays separate.
 
 ## Known caveats
 
-- **Linear in-RAM scan**: O(n) for every mutation and lookup. The
-  persistence path rebuilds the Bε-tree from the array on every
-  commit; for small pools this is fine, but many-inode pools
-  benefit from per-file or per-dataset partitioning (see Status).
 - **MVP write/read constraints (P7-4; cap lifted at P7-CAS-16)**:
   `stm_fs_write` / `_read` require `len > 0`, `len` multiple of
   4 KiB, `len ≤ STM_FS_RECORDSIZE_MAX` (8 MiB at UB v23; was

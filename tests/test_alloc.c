@@ -26,6 +26,7 @@
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
 #include <stratum/btree.h>
+#include <stratum/btree_testing.h>
 #include <stratum/btree_store.h>
 #include <stratum/tree_image.h>
 #include <stratum/super.h>
@@ -2143,6 +2144,47 @@ STM_TEST(alloc_a_flush_given_up_leaves_the_tree_before) {
     STM_ASSERT_ERR(stm_alloc_lookup(a, p, &len, &refs), STM_ENOENT);
     STM_ASSERT_OK(stm_alloc_lookup(a, q, &len, &refs));
     STM_ASSERT_EQ(len, 4u);
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* Reservations and frees with memory refused to the tree now and then: each one
+ * done is counted, each one refused left nothing, and no block is given out twice. */
+STM_TEST(alloc_refused_memory_loses_no_run) {
+    enum { RUNS = 900 };
+    make_tmp("refused");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    uint64_t *p = calloc(RUNS, sizeof *p);
+    STM_ASSERT(p != NULL);
+    unsigned got = 0, refused = 0;
+    for (unsigned i = 0; i < RUNS; i++) {
+        stm_btree_refuse_allocations_for_test(i % 11u, 1u + i % 3u);
+        const stm_status s = stm_alloc_reserve(a, 1u, 0, &p[got]);
+        stm_btree_refuse_allocations_for_test(0, 0);
+        if (s == STM_OK) {
+            got++;
+        } else {
+            STM_ASSERT_ERR(s, STM_ENOMEM);
+            refused++;
+        }
+    }
+    STM_ASSERT_TRUE(refused > 0u && got > RUNS / 2u);
+    stm_alloc_stats st, scan;
+    STM_ASSERT_OK(stm_alloc_stats_get(a, &st));
+    STM_ASSERT_OK(stm_alloc_stats_scan_for_test(a, &scan));
+    STM_ASSERT_EQ(st.n_allocated_ranges, (uint64_t)got);
+    STM_ASSERT_EQ(scan.n_allocated_ranges, st.n_allocated_ranges);
+    STM_ASSERT_EQ(scan.data_allocated_blocks, st.data_allocated_blocks);
+    unsigned lost = 0;
+    for (unsigned i = 0; i < got; i++) {
+        uint64_t len = 0;
+        uint32_t refs = 0;
+        if (stm_alloc_lookup(a, p[i], &len, &refs) != STM_OK || refs != 1u) lost++;
+    }
+    STM_ASSERT_EQ(lost, 0u);
+    free(p);
     stm_alloc_close(a);
     stm_bdev_close(d);
     unlink(g_tmp_path);

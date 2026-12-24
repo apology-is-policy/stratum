@@ -112,6 +112,9 @@ Plain Bε-tree, mutable in place:
 - **Insert**: append to root's message buffer. When full, flush
   pushes each message to the child owning its key. If a leaf
   overflows, split. If an internal node overflows, split.
+- An op that answers an error changed nothing. A flush or a split that finds no
+  memory is no error of the op whose key is already in: the messages stay where
+  they are, the node stays over its target, and a later change goes on.
 - **Delete**: same message-buffer path as insert; delete messages
   cancel with insert messages when they collide in a buffer.
 - **Scan**: flushes all pending messages first so iteration sees a

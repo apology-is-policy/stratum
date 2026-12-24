@@ -2905,7 +2905,7 @@ stm_status stm_sync_promote_policy_collect(stm_sync *s,
  * under the records naming them (an open defect of that path, which
  * harms every writer). The rewrite copies the first look's verified
  * replica, so the second look reads nothing: its cost under the lock is
- * the lookup (a scan of the inode's records, with no allocation), then
+ * the lookup (a few records near the offset, with no allocation), then
  * per failed replica an allocator lookup, one write and one read back,
  * once per extent the first look found wanting, per pass. A
  * missing key answers OK at either look: a key pruned once nothing

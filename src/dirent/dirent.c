@@ -1976,8 +1976,7 @@ stm_status stm_dirent_slot_for_test(stm_dirent_index *idx,
 /* Both helpers below read through a throwaway read-only engine opened at   */
 /* the snapshot's captured tree root (stm_dataset_index_scan_engine_range_at).*/
 /* Lookup reads one exact key per probe, as the live stm_dirent_lookup does: */
-/* keys are le64, so bytewise order is not probe order and a range scan's   */
-/* next key is not the chain's next slot. Chains are nearly always one slot. */
+/* chains are nearly always one slot.                                        */
 /* ========================================================================= */
 
 typedef struct {

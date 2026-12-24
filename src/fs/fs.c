@@ -529,6 +529,8 @@ struct stm_fs {
     void *pressed_hook_arg;
     stm_fs_pressed_hook refused_hook;
     void *refused_hook_arg;
+    stm_fs_pressed_hook filled_hook;
+    void *filled_hook_arg;
     atomic_uint reclaim_drains;
     stm_fs_fresh_pin_hook fresh_pin_hook;
     void *fresh_pin_hook_arg;
@@ -6062,9 +6064,9 @@ static stm_status fs_read_regular_locked(stm_fs *fs,
         /* SWISS-4q-flush: probe the dirty buffer. If this inode has
          * buffered ranges, we take the buffered read path; otherwise
          * the committed extents, a piece at a time. */
-        size_t resident =
-            stm_dirty_buffer_inode_bytes(fs->dirty_buffer, ds, ino);
-        if (resident == 0) {
+        stm_dirty_buffer_mark mark =
+            stm_dirty_buffer_inode_mark(fs->dirty_buffer, ds, ino);
+        if (mark.bytes == 0) {
             uint64_t avail = cur_size - off;
             size_t want = ((uint64_t)len < avail) ? len : (size_t)avail;
             return fs_read_extents_locked(fs, NULL, ds, ino, off,
@@ -6087,29 +6089,30 @@ static stm_status fs_read_regular_locked(stm_fs *fs,
          * correct only because the fill is now multi-extent; the prior
          * single-extent read left a 2nd+ committed extent zero.
          *
-         * C-2-F2-audit F2 (pre-existing, widened by the transition
-         * buffering): a CROSS-inode fs_flush_all_locked holds no per-inode
-         * pin, so it can drain THIS inode between the fill and the overlay
-         * -- the popped runs land as extents the fill predates and vanish
-         * from the overlay: a transient silent-zero read (neither pre- nor
-         * post-image, the RC-I2 violation). The fix: the resident-byte
-         * token. Retry the fill+overlay while the inode's resident count
-         * changed across them; termination is monotone (same-ino inserts
-         * are excluded by our shared pin, so the count only DECREASES --
-         * at most one retry per popped-run episode; resident==0 means
-         * everything landed extent-side and the final fill reads it all). */
+         * C-2-F2-audit F2: a CROSS-inode fs_flush_all_locked holds no
+         * per-inode pin, so it can drain THIS inode beside the fill: the
+         * fill may miss what landed after it looked, and the overlay no
+         * longer has what was popped. So both are done again while the mark
+         * changed across them. A drain that failed counts too: the pieces it
+         * laid down before may have moved records this fill was reading.
+         * Our shared pin excludes same-ino inserts, so each turn more needs
+         * another drain's write; with nothing buffered none can come, and
+         * one last fill reads it all from the extents. */
         for (;;) {
             stm_status rs = fs_read_span_filled_locked(fs, ds, ino, off,
                                                          (uint8_t *)buf, effective_len);
             /* fs_read_span_filled_locked never returns STM_ENOENT; any non-OK is a
              * real error -> propagate (the overlay only runs on a fully-filled buf). */
             if (rs != STM_OK) return rs;
-            size_t after = stm_dirty_buffer_overlay(fs->dirty_buffer, ds, ino, off,
-                                                       effective_len, buf);
-            if (after == resident) break;      /* no drain interleaved: coherent */
-            resident = after;                   /* re-fill against the new state */
-            if (resident == 0) {
-                /* Fully drained mid-read: one final fill sees every extent. */
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+            if (fs->filled_hook) fs->filled_hook(fs->filled_hook_arg);
+#endif
+            const stm_dirty_buffer_mark after =
+                stm_dirty_buffer_overlay(fs->dirty_buffer, ds, ino, off,
+                                         effective_len, buf);
+            if (after.bytes == mark.bytes && after.writes == mark.writes) break;
+            mark = after;
+            if (mark.bytes == 0) {
                 rs = fs_read_span_filled_locked(fs, ds, ino, off,
                                                   (uint8_t *)buf, effective_len);
                 if (rs != STM_OK) return rs;
@@ -7197,6 +7200,18 @@ void stm_fs_set_refused_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
 {
     fs->refused_hook = fn;
     fs->refused_hook_arg = arg;
+}
+
+void stm_fs_set_filled_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
+                                     void *arg)
+{
+    fs->filled_hook = fn;
+    fs->filled_hook_arg = arg;
+}
+
+stm_status stm_fs_drain_for_test(stm_fs *fs)
+{
+    return stm_dirty_buffer_drain_all(fs->dirty_buffer, fs_flush_drain_cb, fs);
 }
 
 void stm_fs_refuse_span_admissions_for_test(stm_fs *fs, uint32_t n)
