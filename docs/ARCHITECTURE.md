@@ -2464,7 +2464,7 @@ Storing ID (not name) in extent ADs and in the dataset index means renames are O
 
 #### 8.3.2 Dataset index
 
-A pool-wide btree keyed by dataset ID. Root in `ub_main_root`. Each entry:
+A pool-wide btree keyed by dataset ID. Root in `ub_main_root`. From v38 it is an engine tree, written as the image of an index in memory (`docs/reference/33-tree-image.md`). Each entry:
 
 ```c
 struct stm_dataset_index_entry {

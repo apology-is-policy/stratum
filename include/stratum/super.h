@@ -561,9 +561,10 @@ extern "C" {
  * this build mounts a v36 pool, which holds no wider inode, and stamps it
  * v37 at its first commit (sync.c); a read-only mount leaves it v36.
  *
- * v37->v38 (vote 67): the allocator roots are an engine tree of 16 KiB nodes
- * that a commit writes only where it changed (tree_image.h), no longer a tree
- * of 128 KiB nodes written whole. Uberblock fields unchanged; no upgrade path,
+ * v37->v38 (vote 67): the allocator roots and the dataset index are engine
+ * trees of 16 KiB nodes that a commit writes only where they changed
+ * (tree_image.h), no longer trees of 128 KiB nodes written whole, and their
+ * keys are big-endian. Uberblock fields unchanged; no upgrade path,
  * as at v34 (vote 68): a v37 pool is refused and created again.
  *
  * See `docs/phase-9.7-design.md` section 3.1 / section 3.3 + section 4 + section 5 for the

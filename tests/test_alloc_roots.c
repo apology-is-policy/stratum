@@ -301,13 +301,21 @@ typedef struct {
     uint8_t val[64];
     size_t  key_len;
     size_t  len;
+    bool    after_a_good_one;
 } ar_forged;
+
+static const uint8_t AR_GOOD_KEY[2] = { 0, 2 };
+static const uint8_t AR_GOOD_VAL[48] = { 0x20, [40] = 1 };
 
 static stm_status forged_record(void *owner, const uint8_t *key,
                                 const void **out, size_t *out_len)
 {
-    (void)key;
     const ar_forged *f = owner;
+    if (f->after_a_good_one && memcmp(key, AR_GOOD_KEY, 2) == 0) {
+        *out = AR_GOOD_VAL;
+        *out_len = sizeof AR_GOOD_VAL;
+        return STM_OK;
+    }
     *out = f->val;
     *out_len = f->len;
     return STM_OK;
@@ -316,15 +324,20 @@ static stm_status forged_each(void *owner,
                               stm_status (*put)(void *ctx, const uint8_t *key),
                               void *ctx)
 {
-    return put(ctx, ((const ar_forged *)owner)->key);
+    const ar_forged *f = owner;
+    stm_status s = f->after_a_good_one ? put(ctx, AR_GOOD_KEY) : STM_OK;
+    return s == STM_OK ? put(ctx, f->key) : s;
 }
-static uint64_t forged_count(void *owner) { (void)owner; return 1; }
+static uint64_t forged_count(void *owner)
+{
+    return 1u + ((const ar_forged *)owner)->after_a_good_one;
+}
 
 STM_TEST(alloc_roots_refuse_a_record_that_says_nothing_sensible) {
     ar_env e;
     ar_new(&e, "forged");
-    for (uint32_t leg = 0; leg < 6u; leg++) {
-        ar_forged f = { .key = { 3 }, .key_len = 2, .len = 48 };
+    for (uint32_t leg = 0; leg < 7u; leg++) {
+        ar_forged f = { .key = { 0, 3 }, .key_len = 2, .len = 48 };
         f.val[0]  = 0x10;                       /* paddr */
         f.val[40] = 1;                          /* gen */
         switch (leg) {
@@ -332,8 +345,9 @@ STM_TEST(alloc_roots_refuse_a_record_that_says_nothing_sensible) {
             case 1: f.val[0] = 0; break;        /* no root */
             case 2: f.len = 47; break;
             case 3: f.len = 49; break;
-            case 4: f.key[0] = STM_POOL_DEVICES_MAX; break;
-            default: f.key_len = 3; break;
+            case 4: f.key[1] = STM_POOL_DEVICES_MAX; break;
+            case 5: f.key_len = 3; break;
+            default: f.val[0] = 0; f.after_a_good_one = true; break;
         }
         const stm_tree_image_source src = {
             .key_len = f.key_len, .record = forged_record, .each = forged_each,

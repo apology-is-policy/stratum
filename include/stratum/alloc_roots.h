@@ -11,7 +11,7 @@
  * The index lives in memory; the tree is its image (tree_image.h).
  *
  * On the disk
- *   key    le16 device id
+ *   key    be16 device id
  *   value  le64 paddr, blake3 csum[32], le64 gen
  *
  * gen is the one the tree was sealed under, older than the pool's when a commit
@@ -77,6 +77,11 @@ stm_status stm_alloc_roots_reconcile_mark(stm_alloc_roots *r,
 /* Read the tree back from the device; STM_OK before the first commit. */
 STM_MUST_USE
 stm_status stm_alloc_roots_verify(const stm_alloc_roots *r);
+
+/* Whether the durable tree is the image of these records, for tests:
+ * stm_tree_image_check. */
+STM_MUST_USE
+stm_status stm_alloc_roots_check(stm_alloc_roots *r, bool *out_same);
 
 /* A device's tree has this root now. The same root again changes nothing: a
  * commit that finds every allocator as it was writes no tree here either. */

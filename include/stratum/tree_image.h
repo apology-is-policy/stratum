@@ -42,9 +42,25 @@ extern "C" {
  * of another tree. A dataset's engine takes the dataset's id: ids end below. */
 #define STM_TREE_IMAGE_ID_MIN          (UINT64_MAX - 15u)
 #define STM_TREE_IMAGE_ID_ALLOC_ROOTS  (STM_TREE_IMAGE_ID_MIN + 0u)
+#define STM_TREE_IMAGE_ID_DATASETS     (STM_TREE_IMAGE_ID_MIN + 1u)
 
-/* What an image asks of the index it belongs to. Every key has key_len bytes;
- * keys sort as bytes. */
+/* Keys sort as bytes: a number goes into one with its high byte first. */
+static inline void stm_tree_image_key_put(uint8_t *out, uint64_t v, size_t len)
+{
+    while (len-- > 0) {
+        out[len] = (uint8_t)v;
+        v >>= 8;
+    }
+}
+
+static inline uint64_t stm_tree_image_key_get(const uint8_t *in, size_t len)
+{
+    uint64_t v = 0;
+    for (size_t i = 0; i < len; i++) v = v << 8 | in[i];
+    return v;
+}
+
+/* What an image asks of the index it belongs to. Every key has key_len bytes. */
 typedef struct {
     size_t key_len;
     /* The record `key` stands for now, valid until the next call; STM_ENOENT
@@ -126,8 +142,8 @@ void stm_tree_image_touch(stm_tree_image *im, const uint8_t *key);
 void stm_tree_image_touch_all(stm_tree_image *im);
 bool stm_tree_image_due(const stm_tree_image *im);
 
-/* Read the tree at `root`: `cb` for each record, ascending; its nonzero answer
- * ends the load with STM_ECORRUPT. After it the image is that tree and nothing
+/* Read the tree at `root`: `cb` for each record, ascending, each key of key_len
+ * bytes; its nonzero answer ends the load with STM_ECORRUPT. After it the image is that tree and nothing
  * is touched. On an error the image is as init left it. */
 STM_MUST_USE
 stm_status stm_tree_image_load(stm_tree_image *im,
@@ -173,11 +189,11 @@ stm_status stm_tree_image_bound(stm_tree_image *im, uint64_t puts,
                                 uint64_t dels, size_t val_max,
                                 uint64_t *out_nodes);
 
-/* Every record against the durable image and back, and the places against its
- * nodes: for tests and the check build. STM_ECORRUPT when they differ. Not with
- * a flush open. */
+/* Whether every record is the durable image's, and none is there besides, and
+ * the places are those of its nodes: for tests. An error is one of reading.
+ * STM_EBUSY with a flush open or something due. */
 STM_MUST_USE
-stm_status stm_tree_image_check(stm_tree_image *im);
+stm_status stm_tree_image_check(stm_tree_image *im, bool *out_same);
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
 /* From the `after`-th on, every allocation of an image fails; -1: none. */

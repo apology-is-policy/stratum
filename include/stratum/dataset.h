@@ -55,6 +55,7 @@
 
 #include <stratum/types.h>
 #include <stratum/btree_engine.h>   /* stm_btree_engine + stm_btree_engine_paddr_cb */
+#include <stratum/tree_image.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -565,15 +566,15 @@ stm_status stm_dataset_clones_count_for_snap(const stm_dataset_index *idx,
  * UB-version bump (v21 pools refused at v22 mount via uniform
  * STM_EBADVERSION).
  *
- * Crypt + I/O follow the alloc_roots pattern: AEAD nonce
- * paddr‖gen‖pool_uuid, AD pool_uuid‖device_uuid_0, idempotent commit
- * via internal dirty flag.
+ *   v37 → v38: the tree is the engine's, and its keys be64 (le64 before).
+ *
+ * The tree is the image of what the index holds in memory (tree_image.h).
  */
 
 /*
  * Bind storage (device 0's bdev + bootstrap).  Borrowed pointers — caller
  * must keep them live for the index's lifetime.  Mandatory before
- * _load_at / _commit.
+ * _load / _flush.
  *
  * STM_EINVAL on NULL idx / bdev / boot.
  */
@@ -585,7 +586,7 @@ stm_status stm_dataset_index_set_storage(stm_dataset_index *idx,
 /*
  * Install crypt context.  metadata_key (32 bytes) is borrowed — must
  * outlive the index.  pool_uuid + device_uuid_0 are copied.  Mandatory
- * before _load_at / _commit.
+ * before _load / _flush.
  *
  * STM_EINVAL on NULL.
  */
@@ -629,82 +630,55 @@ stm_status stm_dataset_index_set_snap_idx(stm_dataset_index *idx,
                                             stm_snapshot_index *snap_idx);
 
 /*
- * Hydrate the index from on-disk state.  Wipes every existing slot
- * (including the fresh-from-create root) and replaces with the on-disk
- * contents.  Sets dirty=false on success.
+ * Fill the index from the tree at `root`, in place of everything it held, the
+ * fresh-from-create root dataset included. Where it fails the index keeps
+ * what it held, and nothing of it counts as written.
  *
- * `root_paddr` MUST be non-zero (the caller checks for "no commit yet"
- * by inspecting the UB before invoking).  `root_gen` is the AEAD gen at
- * which the tree was last serialized (= ub_main_root_gen).
- * `expected_csum` is the Merkle link from ub_main_root.bp_csum.
- *
- * Returns STM_OK on full hydration; STM_ECORRUPT on Merkle mismatch
- * or malformed entries; STM_EBADTAG on AEAD failure; STM_EINVAL on
- * missing storage / crypt ctx; STM_ENOTSUPPORTED if the on-disk tree
- * exceeds btree_store's 2-level cap.
+ * STM_ECORRUPT for a node with another checksum, a record that is malformed or
+ * a set of datasets that is no forest; STM_EBADTAG for a node that does not
+ * decrypt; STM_EINVAL without storage or crypt context, or with no root;
+ * STM_EBUSY while the commit holds an engine.
  */
 STM_MUST_USE
-stm_status stm_dataset_index_load_at(stm_dataset_index *idx,
-                                        uint64_t root_paddr, uint64_t root_gen,
-                                        const uint8_t expected_csum[32]);
+stm_status stm_dataset_index_load(stm_dataset_index *idx,
+                                     const stm_tree_image_root *root);
 
 /*
- * Serialize current state, AEAD-encrypt, write a fresh root, free the
- * previous root's nodes (if any), return new (paddr, csum).
- *
- * Idempotent when clean (dirty=false + prior commit exists): returns
- * cached values without on-disk activity.  Mandatory for
- * quorum.tla::ContentQuorumAtGen under retry — sync_commit may invoke
- * us multiple times at the same target_gen and every call must produce
- * byte-identical UB bytes across devices.
- *
- * `committed_gen` is the AEAD gen for the new root AND the free_gen for
- * reclaiming the previous root.
+ * The index's own part of a commit, in the steps tree_image.h has them. The
+ * flush comes after stm_dataset_index_commit_engines_flush, whose roots it
+ * writes; an abort of the engines before or after that of the index, either
+ * way the records go back. With nothing changed the flush answers the root
+ * there is, so that a retry stamps the same uberblock
+ * (quorum.tla::ContentQuorumAtGen).
  */
 STM_MUST_USE
-stm_status stm_dataset_index_commit(stm_dataset_index *idx,
-                                       uint64_t committed_gen,
-                                       uint64_t *out_root_paddr,
-                                       uint8_t out_root_csum[32]);
-
-/*
- * Durable root paddr + csum as last persisted by _commit / _load_at.
- * Both zero before any commit.
- */
+stm_status stm_dataset_index_flush(stm_dataset_index *idx, uint64_t gen,
+                                      stm_tree_image_root *out);
 STM_MUST_USE
-stm_status stm_dataset_index_get_root(const stm_dataset_index *idx,
-                                         uint64_t *out_root_paddr,
-                                         uint8_t out_root_csum[32]);
-
-/*
- * Gen at which the durable root was AEAD-encrypted.  May differ from
- * the current commit's gen when _commit idempotent-shortcircuits.
- * 0 before any commit.  Stamped into ub_main_root_gen.
- */
-STM_MUST_USE
-stm_status stm_dataset_index_get_gen(const stm_dataset_index *idx,
-                                        uint64_t *out_root_gen);
+stm_status stm_dataset_index_finalize(stm_dataset_index *idx);
+void stm_dataset_index_abort(stm_dataset_index *idx);
+void stm_dataset_index_keep(stm_dataset_index *idx);
 
 /* #791 mount reconcile: report every live bootstrap node the dataset subsystem
- * occupies via `fn` -- the index btree_store tree (UNIT_BLOCKS) plus every
- * present dataset's content engine (NODE_BLOCKS, opened at the slot's durable
- * root). See the reconcile API in stratum/bootstrap.h. */
+ * occupies via `fn` -- the index's tree plus every present dataset's content
+ * engine (opened at the slot's durable root). See the reconcile API in stratum/bootstrap.h. */
 STM_MUST_USE
 stm_status stm_dataset_index_reconcile_mark(stm_dataset_index *idx,
                                                stm_reconcile_mark_fn fn,
                                                void *ctx);
 
-/*
- * Walk the on-disk tree's Merkle + AEAD chain without mutating
- * in-RAM state.  STM_OK trivially if no commit has persisted yet
- * (root_paddr == 0).  Symmetric to stm_alloc_roots_verify.
- */
+/* Read the index's tree back from the device; STM_OK before the first commit. */
 STM_MUST_USE
 stm_status stm_dataset_index_verify(const stm_dataset_index *idx);
 
+/* Whether the durable tree is the image of what the index holds, for tests:
+ * stm_tree_image_check. */
+STM_MUST_USE
+stm_status stm_dataset_index_check(stm_dataset_index *idx, bool *out_same);
+
 /*
  * Override the next-id counter used for monotonic dataset id assignment.
- * Used by sync_open after load_at to seed from ub_next_dataset_id (since
+ * Used by sync_open after load to seed from ub_next_dataset_id (since
  * the on-disk tree only carries assigned ids, not the next-id counter).
  *
  * Refuses regression (STM_EINVAL if `next_id` is less than any id the index
@@ -886,9 +860,9 @@ stm_status stm_dataset_index_close_engine(stm_dataset_index *idx,
  * The call (a) drops the slot's in-RAM engine if one is open — so the
  * next `stm_dataset_index_get_engine` re-opens at the new triple, AND so
  * the M-cascade (which only flushes slots whose engine is OPEN) cannot
- * re-stamp the slot back to the engine's stale root; and (b) marks the
- * index dirty (only when the triple actually changed — R157 P2-1) so the
- * next `stm_dataset_index_commit` re-serialises the slot durably.
+ * re-stamp the slot back to the engine's stale root; and (b)
+ * touches the record (only when the triple actually changed — R157 P2-1), so
+ * that the next `stm_dataset_index_flush` writes it.
  *
  * `root_csum` may be NULL — treated as a 32-byte all-zero csum. An
  * all-zero triple (paddr 0, gen 0, csum 0) is the "empty dataset"
@@ -1148,8 +1122,8 @@ stm_status stm_dataset_index_lookup_engine_at(
 /* The sync.c commit cascade now walks every PRESENT dataset with an OPEN     */
 /* engine, three-phase-commits each, and (on a per-engine flush success)      */
 /* updates the slot's (di_tree_root, di_root_gen, di_root_csum) triple to    */
-/* the new prospective values. The dataset_index's own commit (which          */
-/* serializes its slots[] as a btree_store tree) THEN runs and sees the      */
+/* the new prospective values. The dataset_index's own flush (which writes    */
+/* the records that changed into its tree) THEN runs and sees the             */
 /* updated triples; main_csum transitively covers every per-dataset engine   */
 /* root. Closed engines cannot be dirty and are skipped.                      */
 /*                                                                             */
@@ -1166,10 +1140,10 @@ stm_status stm_dataset_index_lookup_engine_at(
 /*                                                                             */
 /* Ordering in sync.c:                                                       */
 /*   commit_engines_flush                                                    */
-/*   → dataset_index_commit (sees updated triples)                           */
+/*   → dataset_index_flush (sees updated triples)                            */
 /*   → … other indices …                                                     */
 /*   → write_uberblock                                                       */
-/*   → commit_engines_finalize                                               */
+/*   → dataset_index_finalize, commit_engines_finalize                       */
 /* ========================================================================= */
 
 /*
@@ -1179,8 +1153,8 @@ stm_status stm_dataset_index_lookup_engine_at(
  * the engine's commit_flush at `target_gen` and stamps the prospective
  * (paddr, gen, csum) into that slot's (di_tree_root, di_root_gen,
  * di_root_csum) — but the slot also saves the pre-flush triple so abort
- * can restore it. The index is marked dirty if any triple changed, so
- * the subsequent stm_dataset_index_commit re-serializes the slots.
+ * can restore it. A triple that changed touches the slot's record, and the
+ * subsequent stm_dataset_index_flush writes it.
  *
  * Each successful flush opens a pending-commit window on its engine.
  * The caller MUST pair this call with EXACTLY ONE of
@@ -1225,7 +1199,7 @@ stm_status stm_dataset_index_commit_engines_flush(stm_dataset_index *idx,
 STM_MUST_USE
 stm_status stm_dataset_index_commit_engines_finalize(stm_dataset_index *idx);
 
-/* The bytes the next serialization of the dataset store takes (an entry
+/* The bytes all records of the index take together (an entry
  * costs its btnode header, key and value), and the most one entry can. */
 STM_MUST_USE
 stm_status stm_dataset_index_store_bytes(stm_dataset_index *idx,
@@ -1243,8 +1217,7 @@ stm_status stm_dataset_index_present_engines(stm_dataset_index *idx,
  * ABORT every previously-flushed engine. Each pending engine commits
  * an abort (deferred-frees the freshly-written paddrs + drops the
  * in-memory tree) AND its slot's triple is restored to the saved
- * pre-flush value. The index is marked dirty if any restoration
- * occurred so the next commit re-serializes the restored triples.
+ * pre-flush value. A triple that goes back touches the slot's record again.
  *
  * Returns STM_OK regardless of whether any flushes were pending —
  * no-pending is the NORMAL case when no dataset had an open engine

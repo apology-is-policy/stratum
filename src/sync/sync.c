@@ -651,9 +651,7 @@ struct stm_sync {
      * (ub_{extent,inode,dirent,xattr}_root / _root_gen / _root_csum)
      * are stamped reserved-zero on every v30 write (via the initial
      * memset in build_uberblock); reads at v30 ignore them. */
-    uint64_t           main_root_paddr;
-    uint64_t           main_root_gen;
-    uint8_t            main_root_csum[32];
+    stm_tree_image_root main_root;
     uint64_t           snap_root_paddr;
     uint64_t           snap_root_gen;
     uint8_t            snap_root_csum[32];
@@ -1541,9 +1539,7 @@ static void build_uberblock(stm_uberblock *out,
                               uint64_t keyschema_root_paddr,
                               const uint8_t keyschema_root_csum[32],
                               uint32_t keyschema_version,
-                              uint64_t main_root_paddr,
-                              const uint8_t main_root_csum[32],
-                              uint64_t main_root_gen,
+                              const stm_tree_image_root *main_root,
                               uint64_t next_dataset_id,
                               uint64_t snap_root_paddr,
                               const uint8_t snap_root_csum[32],
@@ -1596,14 +1592,9 @@ static void build_uberblock(stm_uberblock *out,
              STM_BPTR_KIND_ALLOC_ROOTS, alloc_root);
 
     /* P6-persist: dataset + snapshot tree roots. Both zero before the
-     * first commit; populated after dataset_index_commit / snapshot_
-     * index_commit returns the new (paddr, csum, gen). */
-    if (main_root_paddr != 0) {
-        out->ub_main_root.bp_paddr = stm_store_le64(main_root_paddr);
-        out->ub_main_root.bp_kind  = STM_BPTR_KIND_DATASET;
-        memcpy(out->ub_main_root.bp_csum, main_root_csum, 32);
-    }
-    out->ub_main_root_gen = stm_store_le64(main_root_gen);
+     * first commit. */
+    root_put(&out->ub_main_root, &out->ub_main_root_gen, STM_BPTR_KIND_DATASET,
+             main_root);
     if (snap_root_paddr != 0) {
         out->ub_snap_root.bp_paddr = stm_store_le64(snap_root_paddr);
         out->ub_snap_root.bp_kind  = STM_BPTR_KIND_SNAP;
@@ -4973,23 +4964,13 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
                                                 s2->pool_uuid, s2->device_uuid);
         if (di != STM_OK) { stm_sync_close(s2); return di; }
 
-        uint64_t main_paddr = stm_load_le64(ub.ub_main_root.bp_paddr);
-        uint64_t main_gen   = stm_load_le64(ub.ub_main_root_gen);
-        if (main_paddr != 0) {
-            if (ub.ub_main_root.bp_kind != STM_BPTR_KIND_DATASET) {
-                stm_sync_close(s2);
-                return STM_ECORRUPT;
-            }
-            stm_status ls = stm_dataset_index_load_at(s2->dataset_idx,
-                                                         main_paddr, main_gen,
-                                                         ub.ub_main_root.bp_csum);
-            if (ls != STM_OK) { stm_sync_close(s2); return ls; }
-        }
-        /* Mirror durable values into s2 even when zero so claim-phase
-         * UB carries the same bytes through the gen bump. */
-        s2->main_root_paddr = main_paddr;
-        s2->main_root_gen   = main_gen;
-        memcpy(s2->main_root_csum, ub.ub_main_root.bp_csum, 32);
+        /* Kept in s2 even when zero, so that the claim's uberblock carries
+         * the same bytes through the gen bump. */
+        di = root_get(&ub.ub_main_root, ub.ub_main_root_gen,
+                      STM_BPTR_KIND_DATASET, &s2->main_root);
+        if (di == STM_OK && s2->main_root.paddr != 0)
+            di = stm_dataset_index_load(s2->dataset_idx, &s2->main_root);
+        if (di != STM_OK) { stm_sync_close(s2); return di; }
 
         uint64_t ub_next_ds = stm_load_le64(ub.ub_next_dataset_id);
         if (ub_next_ds == 0) {
@@ -5075,7 +5056,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
          * walking every PRESENT dataset's engine via the dedicated
          * mount validator. This MUST run AFTER s2->dataset_idx has
          * opened every slot's engine (which happens lazily on first
-         * stm_dataset_index_get_engine OR via dataset_index_load_at
+         * stm_dataset_index_get_engine OR via dataset_index_load
          * for stored entries). For freshly-formatted pools and pools
          * with no extents the walk is a no-op; for hydrated pools the
          * walk raises s2->extent_idx->current_txg to the persisted
@@ -5302,9 +5283,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
                          /*keyschema_root=*/    ks_root_paddr,
                          /*keyschema_csum=*/    ks_hdr.ks_root.bp_csum,
                          /*keyschema_ver=*/     ks_hdr.ks_version,
-                         /*main_root=*/         s2->main_root_paddr,
-                         /*main_csum=*/         s2->main_root_csum,
-                         /*main_gen=*/          s2->main_root_gen,
+                         /*main_root=*/         &s2->main_root,
                          /*next_ds_id=*/        s2->next_dataset_id,
                          /*snap_root=*/         s2->snap_root_paddr,
                          /*snap_csum=*/         s2->snap_root_csum,
@@ -5445,9 +5424,34 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
     return STM_OK;
 }
 
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+/* A change that did not touch its key would show at the next mount only, and
+ * only to who looks at that record. So a test build compares each image with
+ * its index when the pool closes. A tree that is open, due or does not read
+ * says nothing. */
+static void sync_image_check(const char *what, stm_status st, bool same)
+{
+    if (st != STM_OK || same) return;
+    fprintf(stderr, "sync: the %s in memory are not those on the disk\n", what);
+    abort();
+}
+
+static void sync_images_check(stm_sync *s)
+{
+    bool same = false;
+    stm_status st = stm_alloc_roots_check(s->roots, &same);
+    sync_image_check("allocator roots", st, same);
+    st = stm_dataset_index_check(s->dataset_idx, &same);
+    sync_image_check("datasets", st, same);
+}
+#endif
+
 void stm_sync_close(stm_sync *s)
 {
     if (!s) return;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    sync_images_check(s);
+#endif
     /* R32 P2-1: un-register the clone-check cb BEFORE freeing
      * dataset_idx. The cb's `ctx` is `s->dataset_idx`; without the
      * un-register, snap_idx would briefly hold a stale pointer
@@ -5507,6 +5511,29 @@ void stm_sync_close(stm_sync *s)
  * cas_index_commit. Definition lives near the migrate / rehydrate
  * code in the P7-CAS-2 section below. Caller holds s->lock. */
 static stm_status cas_auto_gc_sweep_locked(stm_sync *s);
+
+/* The trees that are images of what their indexes hold (tree_image.h). They
+ * take a commit's last step together; each has its flush where its turn is.
+ * A finalize can fail for memory, and each still gets its own: the first
+ * failure is the one answered. */
+static stm_status sync_images_finalize(stm_sync *s)
+{
+    stm_status a = stm_alloc_roots_finalize(s->roots);
+    stm_status b = stm_dataset_index_finalize(s->dataset_idx);
+    return a != STM_OK ? a : b;
+}
+
+static void sync_images_abort(stm_sync *s)
+{
+    stm_alloc_roots_abort(s->roots);
+    stm_dataset_index_abort(s->dataset_idx);
+}
+
+static void sync_images_keep(stm_sync *s)
+{
+    stm_alloc_roots_keep(s->roots);
+    stm_dataset_index_keep(s->dataset_idx);
+}
 
 stm_status stm_sync_commit(stm_sync *s)
 {
@@ -5626,9 +5653,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
                          /*keyschema_root=*/    s->keyschema_root_paddr,
                          /*keyschema_csum=*/    s->keyschema_root_csum,
                          /*keyschema_ver=*/     s->keyschema_version,
-                         /*main_root=*/         s->main_root_paddr,
-                         /*main_csum=*/         s->main_root_csum,
-                         /*main_gen=*/          s->main_root_gen,
+                         /*main_root=*/         &s->main_root,
                          /*next_ds_id=*/        s->next_dataset_id,
                          /*snap_root=*/         s->snap_root_paddr,
                          /*snap_csum=*/         s->snap_root_csum,
@@ -5809,8 +5834,8 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
     /* 9.7-impl-1c-ii: M-engine cascade flush. For each PRESENT dataset
      * whose per-dataset btree_engine is OPEN, flush its dirty root-to-
      * leaf paths at target_gen and stamp the prospective triple into
-     * that dataset's slot. This MUST run BEFORE stm_dataset_index_commit
-     * below so the dataset-index's own serialization picks up the new
+     * that dataset's slot. This MUST run BEFORE stm_dataset_index_flush
+     * below so the dataset-index's own tree picks up the new
      * triples — its main_csum then transitively covers every per-dataset
      * engine root.
      *
@@ -5835,20 +5860,13 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
      * advances bitmap_gen + fsyncs the bitmap, idempotent on subsequent
      * calls at the same gen).
      *
-     * 9.7-impl-1c-ii: dataset_index_commit now sees the updated
+     * 9.7-impl-1c-ii: dataset_index_flush sees the updated
      * per-dataset triples (di_tree_root/_gen/_csum) stamped by the
      * commit_engines_flush above. */
-    uint64_t main_paddr = 0;
-    uint8_t  main_csum[32] = {0};
-    uint64_t main_gen = 0;
+    stm_tree_image_root main_root;
     uint64_t main_next_id = 0;
-    stm_status mcs = stm_dataset_index_commit(s->dataset_idx, target_gen,
-                                                  &main_paddr, main_csum);
-    if (mcs != STM_OK) {
-        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
-        { out_rc = mcs; goto out_cancel; }
-    }
-    mcs = stm_dataset_index_get_gen(s->dataset_idx, &main_gen);
+    stm_status mcs = stm_dataset_index_flush(s->dataset_idx, target_gen,
+                                             &main_root);
     if (mcs != STM_OK) {
         (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
         { out_rc = mcs; goto out_cancel; }
@@ -5919,7 +5937,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
      * global metadata-tree engines (inode, dirent, xattr, extent) are
      * RETIRED. Per-dataset records flow through the SAME M-engine
      * cascade — stm_dataset_index_commit_engines_flush ran BEFORE the
-     * dataset_index_commit call above; that single flush covered
+     * dataset_index_flush call above; that single flush covered
      * inode + dirent + xattr + extent records side-by-side in each
      * PRESENT dataset's engine (distinguished by metakey tag byte).
      * The pool Merkle root inputs (extent_csum / inode_csum /
@@ -5962,7 +5980,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
      * cutover; dropping the slots would require a UB version bump
      * to invalidate the prior chain. */
     uint8_t new_merkle_root[32];
-    stm_status ms = compute_merkle_root(main_csum,   /* main */
+    stm_status ms = compute_merkle_root(main_root.csum,
                                           roots.csum,
                                           snap_csum,
                                           cas_csum,  /* P7-CAS */
@@ -5988,7 +6006,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
                      /*new_gen=*/           target_gen,
                      &roots,
                      ks_root_paddr, ks_root_csum, ks_version,
-                     main_paddr, main_csum, main_gen, main_next_id,
+                     &main_root, main_next_id,
                      snap_paddr, snap_csum, snap_gen, snap_next_id,
                      repair_log_paddr, repair_log_csum,
                      /*repair_log_gen=*/ target_gen, repair_log_seq,
@@ -6021,7 +6039,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
      * that final's, so equal content does not mean nothing to write. */
     if (s->have_last_fin_ub && !sync_retry_pending(s) &&
         ub_content_equal_masked(&fin_prototype, &s->last_fin_ub)) {
-        stm_status cfs = stm_alloc_roots_finalize(s->roots);
+        stm_status cfs = sync_images_finalize(s);
         stm_status efs = stm_dataset_index_commit_engines_finalize(s->dataset_idx);
         if (cfs == STM_OK) cfs = efs;
         if (cfs != STM_OK) sync_wedge_locked(s);
@@ -6153,7 +6171,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
      * reopens the engines fresh at the NEW roots. A crash in this
      * same window behaves identically (4b design §5.4 case c): new
      * trees intact, superseded nodes merely leaked. */
-    stm_status mfs = stm_alloc_roots_finalize(s->roots);
+    stm_status mfs = sync_images_finalize(s);
     stm_status efs = stm_dataset_index_commit_engines_finalize(s->dataset_idx);
     if (mfs == STM_OK) mfs = efs;
     if (mfs != STM_OK) {
@@ -6174,8 +6192,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
     sync_publish_info_locked(s);
     s->keyschema_root_paddr  = ks_root_paddr;
     s->keyschema_version     = ks_version;
-    s->main_root_paddr       = main_paddr;
-    s->main_root_gen         = main_gen;
+    s->main_root             = main_root;
     s->snap_root_paddr       = snap_paddr;
     s->snap_root_gen         = snap_gen;
     s->repair_log_root_paddr = repair_log_paddr;
@@ -6187,11 +6204,10 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
      * (extent / inode / dirent / xattr) are RETIRED — no publish
      * assignments here at v30. Per-dataset roots live in each
      * dataset_slot's triple; the slot's authoritative csum is
-     * folded into main_csum via dataset_index_commit. */
+     * folded into the dataset index's tree and its csum. */
     s->next_dataset_id       = main_next_id;
     s->next_snap_id          = snap_next_id;
     memcpy(s->keyschema_root_csum, ks_root_csum,   32);
-    memcpy(s->main_root_csum,      main_csum,      32);
     memcpy(s->snap_root_csum,      snap_csum,      32);
     memcpy(s->cas_index_root_csum, cas_csum,        32);
     memcpy(s->repair_log_root_csum, repair_log_csum, 32);
@@ -6231,9 +6247,9 @@ out_cancel:
      * final may stand on some device, and its retry writes the same one or
      * none (above): its nodes were behind the barrier, and stay. */
     if (out_rc != STM_OK && is_fresh && s->have_res_ub && s->res_ub_gen == 0)
-        stm_alloc_roots_keep(s->roots);
+        sync_images_keep(s);
     else if (out_rc != STM_OK)
-        stm_alloc_roots_abort(s->roots);
+        sync_images_abort(s);
     /* CF-4 B exit ladder. Error exits arrive with the windows still
      * armed: cancel discards the defer state WITHOUT issuing barriers —
      * correct because the final UB never landed (nothing durable names

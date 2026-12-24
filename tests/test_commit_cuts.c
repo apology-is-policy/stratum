@@ -20,7 +20,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { CT_FILES = 24, CT_BYTES = 5000, CT_CUTS_MAX = 600 };
+enum { CT_FILES = 24, CT_BYTES = 5000, CT_CUTS_MAX = 600, CT_MARK = 4321 };
 
 typedef struct {
     uint64_t dir;
@@ -103,6 +103,24 @@ static void ct_check(stm_fs *fs, const ct_pool *u)
     STM_ASSERT_OK(stm_fs_release_snapshot(fs, u->snap));
 }
 
+/* A record of the dataset index that only the second commit changes. */
+static bool ct_marked(stm_fs *fs)
+{
+    uint64_t kid = 0, v = 0;
+    STM_ASSERT_OK(stm_fs_lookup_child_dataset(fs, 1, "kid", 3, &kid));
+    STM_ASSERT_OK(stm_fs_effective_dataset_property(
+        fs, kid, STM_PROP_PROMOTE_DECAY_WINDOW, &v));
+    return v == CT_MARK;
+}
+
+static void ct_mark(stm_fs *fs)
+{
+    uint64_t kid = 0;
+    STM_ASSERT_OK(stm_fs_lookup_child_dataset(fs, 1, "kid", 3, &kid));
+    STM_ASSERT_OK(stm_fs_set_dataset_property(
+        fs, kid, STM_PROP_PROMOTE_DECAY_WINDOW, CT_MARK));
+}
+
 /* Files on both sides of a snapshot, so that its dead list is not empty. */
 static void ct_make(const char *tag, ct_pool *u)
 {
@@ -163,6 +181,7 @@ STM_TEST(commit_cut_before_each_write) {
     STM_ASSERT_OK(stm_fs_commit(fs));
     const uint32_t first = c.n;                 /* the second commit's follow */
     ct_put(fs, u.dir, 101);
+    ct_mark(fs);
     STM_ASSERT_OK(stm_fs_commit(fs));
     stm_bdev_set_io_observer_for_test(stm_fs_bdev_for_test(fs), NULL);
     STM_ASSERT_OK(stm_fs_unmount(fs));
@@ -176,6 +195,7 @@ STM_TEST(commit_cut_before_each_write) {
         ct_check(fs, &u);
         const bool one = ct_there(fs, u.dir, 100), two = ct_there(fs, u.dir, 101);
         STM_ASSERT_TRUE(k < first ? !two : one);
+        STM_ASSERT_EQ(ct_marked(fs), two);
         with += one;
         ct_put(fs, u.dir, 102);
         STM_ASSERT_OK(stm_fs_commit(fs));
@@ -185,6 +205,7 @@ STM_TEST(commit_cut_before_each_write) {
         ct_check(fs, &u);
         STM_ASSERT_EQ(ct_there(fs, u.dir, 100), one);
         STM_ASSERT_EQ(ct_there(fs, u.dir, 101), two);
+        STM_ASSERT_EQ(ct_marked(fs), two);
         STM_ASSERT_TRUE(ct_there(fs, u.dir, 102));
         STM_ASSERT_OK(stm_fs_unmount(fs));
         unlink(at);

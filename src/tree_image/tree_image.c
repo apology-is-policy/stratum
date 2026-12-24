@@ -642,17 +642,17 @@ static int check_place(uint64_t paddr, void *ctx)
     return !c->same;
 }
 
-stm_status stm_tree_image_check(stm_tree_image *im)
+stm_status stm_tree_image_check(stm_tree_image *im, bool *out_same)
 {
     if (im->open || stm_tree_image_due(im)) return STM_EBUSY;
     check_ctx c = { .im = im, .same = true };
     stm_status s = engine_want(im);
     if (s == STM_OK) s = stm_btree_engine_scan(im->eng, check_one, &c);
     if (s != STM_OK) return s;
-    if (!c.same || c.n != im->src->count(im->owner)) return STM_ECORRUPT;
-    c.n = 0;
+    *out_same = c.same && c.n == im->src->count(im->owner);
+    c = (check_ctx){ .im = im, .same = true };
     s = stm_btree_engine_walk_paddrs(im->eng, check_place, &c);
     if (s != STM_OK) return s;
-    if (!c.same || c.n != im->nodes.n) return STM_ECORRUPT;
+    *out_same = *out_same && c.same && c.n == im->nodes.n;
     return stm_btree_engine_drop_leaves(im->eng, im->durable.gen);
 }

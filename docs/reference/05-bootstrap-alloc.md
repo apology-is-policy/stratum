@@ -329,8 +329,8 @@ sync-layer driver `sync_reconcile_bootstrap`:
 unwalked has its live nodes swept → corruption. The driver walks alloc +
 alloc_roots + keyschema + repair_log + cas + the dataset index (and every
 present dataset's content engine) + the snapshot index (and every snapshot's
-captured content engine): the btree_store trees from the list of nodes each
-index keeps (`tree_home.h`), the engines via `stm_btree_engine_walk_paddrs`. `freed > 0` on a
+captured content engine): the trees that image an index in memory from the list
+of nodes each keeps (`tree_home.h`, `tree_image.h`), the engines via `stm_btree_engine_walk_paddrs`. `freed > 0` on a
 clean remount is EXPECTED: a clean unmount leaves its final commit's
 deferred-frees unswept (no next commit), and the reconcile reclaims those dead
 nodes — which is exactly the leak class.
@@ -618,7 +618,7 @@ depth 5.
 ### Allocator-roots object — `include/stratum/alloc_roots.h` + `src/alloc_roots/alloc_roots.c`
 
 The index of the devices' allocator-tree roots (P5-3b): one record a device,
-keyed by `le16 device_id`, valued `le64 paddr || uint8 csum[32] || le64 gen`
+keyed by `be16 device_id`, valued `le64 paddr || uint8 csum[32] || le64 gen`
 (48 bytes, P5-3c). `gen` is the generation the device's tree was sealed under,
 older than the pool's when a commit found nothing to write in it. In memory it
 is an array of 64 records; on the disk it is an image (`33-tree-image.md`), at

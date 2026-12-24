@@ -56,17 +56,13 @@ static stm_status ar_record(void *owner, const uint8_t *key, const void **out_va
                             size_t *out_len)
 {
     stm_alloc_roots *r = owner;
-    const uint64_t id = get_le(key, AR_KEY_LEN);
+    const uint64_t id = stm_tree_image_key_get(key, AR_KEY_LEN);
     if (id >= STM_POOL_DEVICES_MAX || r->at[id].paddr == 0) return STM_ENOENT;
     ar_encode(&r->at[id], r->val);
     *out_val = r->val;
     *out_len = AR_VAL_LEN;
     return STM_OK;
 }
-
-/* Ids below 256 differ in the key's first byte alone, so they ascend as their
- * keys do. */
-_Static_assert(STM_POOL_DEVICES_MAX <= 256u, "ids ascend as their keys");
 
 static stm_status ar_each(void *owner,
                           stm_status (*put)(void *ctx, const uint8_t *key),
@@ -76,7 +72,7 @@ static stm_status ar_each(void *owner,
     for (uint32_t id = 0; id < STM_POOL_DEVICES_MAX; id++) {
         if (r->at[id].paddr == 0) continue;
         uint8_t key[AR_KEY_LEN];
-        put_le(key, id, AR_KEY_LEN);
+        stm_tree_image_key_put(key, id, AR_KEY_LEN);
         stm_status s = put(ctx, key);
         if (s != STM_OK) return s;
     }
@@ -135,8 +131,8 @@ static int ar_load_one(const void *key, size_t key_len, const void *value,
                        size_t value_len, void *ctx)
 {
     stm_tree_image_root *at = ctx;
-    if (key_len != AR_KEY_LEN) return 1;
-    const uint64_t id = get_le(key, AR_KEY_LEN);
+    (void)key_len;
+    const uint64_t id = stm_tree_image_key_get(key, AR_KEY_LEN);
     return id >= STM_POOL_DEVICES_MAX ||
            !ar_decode(value, value_len, &at[id]);
 }
@@ -194,12 +190,18 @@ stm_status stm_alloc_roots_verify(const stm_alloc_roots *r)
     return stm_tree_image_verify(&r->im);
 }
 
+stm_status stm_alloc_roots_check(stm_alloc_roots *r, bool *out_same)
+{
+    if (!r || !out_same || !r->crypt_set) return STM_EINVAL;
+    return stm_tree_image_check(&r->im, out_same);
+}
+
 /* ---- The records. --------------------------------------------------------- */
 
 static void ar_touch(stm_alloc_roots *r, uint16_t device_id)
 {
     uint8_t key[AR_KEY_LEN];
-    put_le(key, device_id, AR_KEY_LEN);
+    stm_tree_image_key_put(key, device_id, AR_KEY_LEN);
     stm_tree_image_touch(&r->im, key);
 }
 

@@ -203,6 +203,13 @@ static void ti_no_leak(ti_env *e)
     }
 }
 
+static void ti_same(stm_tree_image *im)
+{
+    bool same = false;
+    STM_ASSERT_OK(stm_tree_image_check(im, &same));
+    STM_ASSERT_TRUE(same);
+}
+
 static stm_status ti_flush(ti_env *e, stm_tree_image_root *r)
 {
     stm_status s = stm_tree_image_flush(&e->im, e->gen, r);
@@ -225,7 +232,7 @@ static void ti_commit(ti_env *e)
     stm_tree_image_root r;
     STM_ASSERT_OK(ti_flush(e, &r));
     ti_land(e, &r);
-    STM_ASSERT_OK(stm_tree_image_check(&e->im));
+    ti_same(&e->im);
     ti_no_leak(e);
 }
 
@@ -324,7 +331,7 @@ STM_TEST(tree_image_writes_what_was_touched) {
         STM_ASSERT_EQ(memcmp(&same, &r, sizeof r), 0);
         ti_land(&e, &same);
     }
-    STM_ASSERT_OK(stm_tree_image_check(&e.im));
+    ti_same(&e.im);
     ti_close(&e);
 }
 
@@ -365,7 +372,7 @@ STM_TEST(tree_image_is_written_anew_over_a_leaf_that_does_not_read) {
         STM_ASSERT_TRUE(e.im.rebuilt);
         ti_land(&e, &r);
         stm_bdev_inject_read_range_clear(e.d);
-        STM_ASSERT_OK(stm_tree_image_check(&e.im));
+        ti_same(&e.im);
         ti_no_leak(&e);
         ti_crash(&e);
         ti_close(&e);
@@ -403,7 +410,7 @@ STM_TEST(tree_image_kept_for_the_retry) {
         }
         ti_land(&e, &two);
         ti_no_leak(&e);
-        STM_ASSERT_OK(stm_tree_image_check(&e.im));
+        ti_same(&e.im);
     }
     STM_ASSERT_OK(ti_flush(&e, &one));          /* of nothing, given up too */
     stm_tree_image_keep(&e.im);
@@ -471,7 +478,7 @@ STM_TEST(tree_image_without_memory_at_every_step) {
     }
     STM_ASSERT_TRUE(steps > 4);
     ti_land(&e, &r);
-    STM_ASSERT_OK(stm_tree_image_check(&e.im));
+    ti_same(&e.im);
     ti_no_leak(&e);
     ti_close(&e);
 }
@@ -539,7 +546,7 @@ STM_TEST(tree_image_random_lives) {
         }
         if (bad) stm_bdev_inject_read_range_clear(e.d);
         if (!e.im.open && !stm_tree_image_due(&e.im)) {
-            STM_ASSERT_OK(stm_tree_image_check(&e.im));
+            ti_same(&e.im);
             ti_no_leak(&e);
         }
     }

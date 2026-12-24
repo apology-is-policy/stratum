@@ -1716,7 +1716,7 @@ struct stm_snapshot_index; typedef struct stm_snapshot_index stm_snapshot_index;
  *
  * The dataset index always has the root dataset (id=1) populated (fresh
  * pool: from sync_create's seed; mounted pool: from on-disk via
- * stm_dataset_index_load_at).  The snapshot index is empty on a fresh
+ * stm_dataset_index_load).  The snapshot index is empty on a fresh
  * pool, populated from on-disk on a mounted pool.
  *
  * Mutations made on these indices between sync_open and sync_close
