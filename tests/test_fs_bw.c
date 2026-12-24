@@ -244,14 +244,13 @@ STM_TEST(fs_retired_inos_never_come_back_after_a_remount) {
 }
 
 /* (cy): a snapshot lookup walks the chain one key per probe. With every
- * name on one chain whose head is the last hash, b sits at 0,
- * which sorts below the head; a scan from the head never saw
- * it. */
+ * name on one chain whose head's low byte is 0xff, b sits at head+1,
+ * where the byte carries. */
 STM_TEST(fs_snapshot_lookup_walks_a_probe_chain) {
     uint64_t ds = 0, root = 0;
     stm_fs *fs = bw_mount_fresh("bw_snapchain", 0, &ds, &root);
     stm_dirent_force_hash_for_test(stm_sync_dirent_index(stm_fs_sync(fs)),
-                                   true, UINT64_MAX);
+                                   true, UINT64_C(0x12345678abcdefff));
     uint64_t b_ino = 0;
     STM_ASSERT_OK(bw_create(fs, ds, root, "a", NULL));
     STM_ASSERT_OK(bw_create(fs, ds, root, "b", &b_ino));
