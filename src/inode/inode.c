@@ -12,7 +12,7 @@
  * the dataset's engine on entry, atomically with the inode index's own
  * lock, and routes its lookup / scan / insert through that engine.
  *
- * Keys (9 bytes): `stm_metakey_compose(STM_METAKEY_KIND_INODE, &ino_le, 8)`.
+ * Keys (9 bytes): `stm_metakey_compose(STM_METAKEY_KIND_INODE, ino_be, 8)`.
  * The previous 16-byte `(le64 dataset_id || le64 ino)` form is retired —
  * the dataset id is now woven into the engine's AEAD additional-data via
  * `tree_id = dataset_id`, so a cross-dataset substitution attack fails
@@ -439,7 +439,7 @@ static uint32_t in_cvers_next(const stm_inode_dsstate *s, uint32_t cur)
 /* ------------------------------------------------------------------ */
 /* On-disk key/value encoding.                                         */
 /*                                                                      */
-/* Key: 9 bytes — STM_METAKEY_KIND_INODE tag byte || le64 ino.          */
+/* Key: 9 bytes — STM_METAKEY_KIND_INODE tag byte || be64 ino.          */
 /* Value: 256 bytes (struct stm_inode_value).                          */
 /*                                                                      */
 /* The dataset id is woven into the engine's AEAD additional-data via   */

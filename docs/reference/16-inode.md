@@ -14,7 +14,7 @@ As of 9.7-impl-1c-ii the inode module no longer owns its own
 `btree_engine`. Records live in each dataset's per-dataset
 `btree_engine` (the substrate from 9.7-impl-1c-i), resolved at every op
 via an attached `stm_dataset_index *`. Keys are 9 bytes
-(`stm_metakey_compose(STM_METAKEY_KIND_INODE, &ino_le, 8)`) instead of
+(`stm_metakey_compose(STM_METAKEY_KIND_INODE, ino_be, 8)`) instead of
 the previous 16-byte `(le64 dataset_id, le64 ino)`; the dataset id is
 now woven into the engine's AEAD additional-data via `tree_id =
 dataset_id`, so cross-dataset substitution attacks fail decrypt.

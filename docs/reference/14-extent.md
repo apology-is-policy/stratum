@@ -46,13 +46,13 @@ dataset's extent records live in that dataset's per-dataset
 `btree_engine` (the substrate from 9.7-impl-1c-i), resolved via the
 attached `stm_dataset_index *`.
 
-**Key layout** (17 bytes — UB v30):
+**Key layout** (17 bytes — UB v30; its numbers big-endian since v39):
 
 ```
 off  size  field                       contract
  0     1   u8   STM_METAKEY_KIND_EXTENT  metakey tag (=0x04)
- 1     8   le64 ino                     non-zero
- 9     8   le64 file_offset             byte offset within file
+ 1     8   be64 ino                     non-zero
+ 9     8   be64 file_offset             byte offset within file
 ```
 
 The 24-byte `(le64 dataset_id || le64 ino || le64 offset)` form is
@@ -369,8 +369,8 @@ buffer:
   every moving record before putting any back: a put is an upsert, so a
   record landing on the key of one still to move would overwrite it,
   and that one's delete would then take the record that landed. The
-  walk runs in key order, and the key's offset is little-endian, so
-  key order is not offset order (64 KiB sorts before 60 KiB). A failed
+  walk runs in the order of the offsets, from `cutoff` on; a cutoff that
+  `delta` would move below 0 is STM_EINVAL. A failed
   delete puts back the records already taken out
   (`fs_a_range_shift_moves_every_extent_once`). A failed put leaves its
   record out of the index and sets `*out_torn`; fallocate then wedges

@@ -13,7 +13,8 @@
  * wedge the struct sizes so accidental padding changes get caught at
  * compile time.
  *
- * Endianness: every multi-byte number is little-endian. Access via
+ * Endianness: every multi-byte number is little-endian, but for those in a
+ * tree's keys. Access via
  * stm_load_le* / stm_store_le* in types.h; never cast directly.
  *
  * Phase 3 MVP (this file) defines the layout + encode/decode. The

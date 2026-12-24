@@ -16,7 +16,7 @@
  * / delete through that engine.
  *
  * Keys (17 bytes): `stm_metakey_compose(STM_METAKEY_KIND_EXTENT,
- *                  body, 16)` where body = `le64 ino || le64
+ *                  body, 16)` where body = `be64 ino || be64
  *                  file_offset`.
  *
  * The previous 24-byte `(le64 dataset_id || le64 ino || le64 off)`
@@ -3408,8 +3408,8 @@ stm_status stm_extent_count_for_ino(const stm_extent_index *idx,
  *
  *   off  size  field                       contract
  *    0     1   u8   STM_METAKEY_KIND_EXTENT  metakey tag (=0x04)
- *    1     8   le64 ino                     non-zero
- *    9     8   le64 file_offset             byte offset within file
+ *    1     8   be64 ino                     non-zero
+ *    9     8   be64 file_offset             byte offset within file
  *
  * The dataset_id prefix is retired; cross-dataset substitution
  * defense lives in the engine layer via `tree_id = dataset_id` in

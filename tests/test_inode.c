@@ -2632,7 +2632,7 @@ STM_TEST(inode_more_orphans_than_the_list_holds_are_all_offered) {
 }
 
 /* N orphans and nobody to hold them, as a mount finds them; their inos are
- * 1 to N, which is their key order while they fit a byte. */
+ * 1 to N, in the order a scan meets them. */
 static stm_inode_index *oi_left(unsigned n)
 {
     stm_inode_index *idx = inode_test_idx();

@@ -988,7 +988,7 @@ static fo fo_left_up(const char *tag, fo_left *l, unsigned n)
         char nm[16];
         snprintf(nm, sizeof nm, "o%u", i);
         l->o[i] = fo_orphan(&x, nm, 0, /*listed=*/false);
-        STM_ASSERT_TRUE(l->o[i] < 256u);        /* key order is ino order */
+        STM_ASSERT_TRUE(l->o[i] < 256u);        /* the hook's tables */
         STM_ASSERT_TRUE(i == 0u || l->o[i] > l->o[i - 1u]);
     }
     fo_remount(&x);
@@ -1767,9 +1767,8 @@ static void fo_full_meta_leg(const char *tag, fo_kind k)
     for (unsigned i = 0; i < LIGHT + HEAVY; i++) {
         char nm[32];
         snprintf(nm, sizeof nm, "orphan-%u", i);
-        const uint64_t ino = i < LIGHT
-            ? fo_orphan(&x, nm, 0, /*listed=*/false) : fo_heavy(&x, nm);
-        STM_ASSERT_TRUE(ino < 256u);            /* key order is ino order */
+        (void)(i < LIGHT ? fo_orphan(&x, nm, 0, /*listed=*/false)
+                         : fo_heavy(&x, nm));
     }
     STM_ASSERT_OK(stm_fs_commit(x.fs));
     (void)fo_fill_meta(&x);

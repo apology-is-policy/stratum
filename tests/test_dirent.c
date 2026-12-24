@@ -1850,10 +1850,10 @@ STM_TEST(dirent_a_create_over_its_own_whiteouts_leaves_one_slot) {
 /* tombstone only where a record past it is reached through it, and   */
 /* trims the tombstones its delete leaves dead (dirent.tla Unlink).    */
 /* Collision chains use the forced hash, as dirent_collide3.cfg's      */
-/* HashABC_0; its low byte 0xff puts head+1 below head bytewise.       */
+/* HashABC_0; a head at the last hash puts the next at 0, below it.    */
 /* ------------------------------------------------------------------ */
 
-#define BW_H 0x12345678abcdefffull
+#define BW_H UINT64_MAX
 
 static stm_dirent_slot bw_slot(stm_dirent_index *idx, uint64_t dir,
                                uint64_t probe)

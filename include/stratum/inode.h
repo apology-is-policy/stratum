@@ -1059,7 +1059,7 @@ stm_status stm_inode_dsstate_raise_floors(stm_inode_index *idx,
 /* dataset's inode records live in that dataset's per-dataset btree_engine   */
 /* (the substrate from 9.7-impl-1c-i), keyed by `stm_metakey_compose`:       */
 /*                                                                            */
-/*   key (9 bytes): le8 STM_METAKEY_KIND_INODE || le64 ino                  */
+/*   key (9 bytes): le8 STM_METAKEY_KIND_INODE || be64 ino                  */
 /*   value (256 bytes): the full struct stm_inode_value (FREED state         */
 /*   inline via STM_INO_FLAG_FREED in si_flags; a free upserts the FREED     */
 /*   record, so AllocReused can re-issue the ino with a bumped gen, and only */

@@ -114,7 +114,7 @@ file holding buffered bytes; `fs_read_over_4_recordsizes_of_a_file_with_buffered
 | `fs_io_write_read_roundtrip` | basic write→read |
 | `fs_io_*` (write tests) | also exercise reads back across the boundaries they write |
 | `fs_io_buffered_read_spans_two_extents` | F2 — a read over two committed extents with a disjoint buffered range returns both (not zeros for the 2nd). Non-vacuous (single-extent → the 2nd half reads zeros) |
-| `fs_read_from_a_hole_stops_its_zeros_at_the_next_extent` | T0.96: reads from a leading hole, across an interior hole, from mid-block and over extents whose key order is not their offset order answer the data after the hole and the whole range; live and on a snapshot, each down the lock-free and the locked sync path |
+| `fs_read_from_a_hole_stops_its_zeros_at_the_next_extent` | T0.96: reads from a leading hole, across an interior hole, from mid-block and over extents on either side of 64 KiB answer the data after the hole and the whole range; live and on a snapshot, each down the lock-free and the locked sync path |
 | `sync_read_extent_answers_one_hole_or_one_extent` | T0.96: the primitive at a hole answers zeros to the next extent's start (the least, not the first scanned), at an extent its bytes to its end, past the last extent all of len |
 | `fs_read_answers_its_prefix_when_a_later_extent_fails` | T0.96: a later extent damaged on disk: the read answers the first extent and the hole, short; a read of the damaged extent fails `STM_EBADTAG` |
 | `fs_read_of_a_record_size_from_mid_block` | T0.96: a recordsize read at 2048 answers whole |

@@ -15306,10 +15306,8 @@ static bool scrub_same_write(const stm_extent_record *a,
 
 /* The record now at `rec`'s (dataset, ino, offset), by the lock-free
  * lookup: it resolves the dataset's engine inside the EBR pin, as the
- * paddr walk does, since this caller holds no fs->global, and scans the
- * inode's records until one covers the offset, copying none (keys are
- * not in offset order, so the scan is bounded by the inode's extent
- * count, not by the tree's height). STM_EBUSY only when no EBR handle can
+ * paddr walk does, since this caller holds no fs->global, and reads the
+ * records about the offset, copying none. STM_EBUSY only when no EBR handle can
  * be had. A seal is waited out, unpinned, in the engine's backoff: the
  * caller's s->lock keeps every commit out, so serial_mu is held only by a
  * mini, a serial op or another caller's locked leg, none of which takes

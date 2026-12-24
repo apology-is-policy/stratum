@@ -183,6 +183,9 @@ A node's sealed header names its tree by a number, and an image refuses a node w
 
 ### 3.6 Key records
 
+The numbers in a key are big-endian, so keys sort as they do (since v39): a file's extents lie in the order of
+their offsets, and a lookup, a write or a page of a listing reads what is near and no more.
+
 **Inode, 256 bytes:** id, dataset, generation, mode, uid, gid, nlink, four timestamps with nanoseconds,
 size, kind, flags, change version, and 100 bytes of inline storage used for small files and symlink
 targets. `(ino, gen)` is unique over time: once nothing else is keyed to a freed inode, its record is deleted and

@@ -805,9 +805,8 @@ STM_TEST(fs_destroy_of_a_whole_dataset_refuses_a_failed_read)
 static size_t ds_extent_key(uint64_t ino, uint64_t off, uint8_t key[32])
 {
     uint8_t body[16];
-    le64 i = stm_store_le64(ino), o = stm_store_le64(off);
-    memcpy(body, i.v, 8);
-    memcpy(body + 8, o.v, 8);
+    stm_put_be64(body, ino);
+    stm_put_be64(body + 8, off);
     size_t klen = 0;
     STM_ASSERT_OK(stm_metakey_compose(STM_METAKEY_KIND_EXTENT, body, sizeof body,
                                       key, 32, &klen));

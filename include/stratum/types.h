@@ -17,7 +17,8 @@ extern "C" {
 /* ------------------------------------------------------------------------- */
 /* Fixed-width little-endian types.                                           */
 /*                                                                            */
-/* On-disk and on-wire numbers are little-endian. Accessors convert. Never    */
+/* On-disk and on-wire numbers are little-endian, but for those in a tree's    */
+/* keys (stm_put_be64). Accessors convert. Never                              */
 /* dereference these as native ints — always go through stm_{load,store}_*.  */
 /* ------------------------------------------------------------------------- */
 

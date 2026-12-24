@@ -530,10 +530,9 @@ STM_TEST(ex_overwrite_rejects_basic_args) {
 /* Truncate.                                                           */
 /* ------------------------------------------------------------------ */
 
-/* The first records of an ino go, in the key order their range was read in
- * (its offsets are stored little-endian, so not theirs), each once, and no
+/* The first records of an ino go, in the order of their offsets, each once, and no
  * other's do. */
-STM_TEST(ex_drop_some_takes_the_first_in_key_order) {
+STM_TEST(ex_drop_some_takes_the_first_in_order) {
     stm_extent_index *idx = ex_test_idx(0);
     enum { N = 9 };
     uint8_t lo[STM_EXTENT_RECORD_KEY_BYTES], hi[STM_EXTENT_RECORD_KEY_BYTES];
@@ -542,7 +541,6 @@ STM_TEST(ex_drop_some_takes_the_first_in_key_order) {
     STM_ASSERT_OK(stm_extent_some_keys(idx, 1, 1, 4, lo, hi, &n));
     STM_ASSERT_EQ(n, (size_t)0);
     for (unsigned i = 0; i < (unsigned)N; i++) {
-        /* Past 256 blocks and back: key order is not the offsets'. */
         const uint64_t off = (uint64_t)4096u * (i * 101u);
         STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, off, 4096, 0x100u + i, 0));
         STM_ASSERT_OK(EX_WRITE1(idx, 1, 2, off, 4096, 0x200u + i, 0));
@@ -552,7 +550,7 @@ STM_TEST(ex_drop_some_takes_the_first_in_key_order) {
     STM_ASSERT_TRUE(memcmp(lo, hi, sizeof lo) <= 0);
     STM_ASSERT_OK(stm_extent_some_keys(idx, 1, 1, 1, l2, h2, &n));
     STM_ASSERT_TRUE(memcmp(h2, hi, sizeof hi) < 0);
-    bool seen[N] = { false };
+    uint64_t next = 0;
     for (unsigned turn = 0; turn < 2u; turn++) {
         stm_extent_record *recs = NULL;
         STM_ASSERT_OK(stm_extent_drop_some(idx, 1, 1,
@@ -560,10 +558,9 @@ STM_TEST(ex_drop_some_takes_the_first_in_key_order) {
                                            &n));
         STM_ASSERT_EQ(n, turn ? (size_t)N - 4u : (size_t)4);
         for (size_t i = 0; i < n; i++) {
-            const uint64_t k = recs[i].paddrs[0] - 0x100u;
-            STM_ASSERT_TRUE(k < (uint64_t)N && !seen[k]);
-            STM_ASSERT_EQ(recs[i].off, (uint64_t)4096u * (k * 101u));
-            seen[k] = true;
+            STM_ASSERT_EQ(recs[i].paddrs[0], 0x100u + next);
+            STM_ASSERT_EQ(recs[i].off, (uint64_t)4096u * (next * 101u));
+            next++;
         }
         free(recs);
         STM_ASSERT_OK(stm_extent_some_keys(idx, 1, 1, 1, l2, h2, &n));
@@ -748,17 +745,9 @@ STM_TEST(ex_lookup_at_unknown_ino) {
     ex_test_idx_close(idx);
 }
 
-/* RC-2 regression: the concurrent covering lookup must scan the FULL
- * per-ino range — ex_encode_key stores `off` LITTLE-ENDIAN, so the
- * btree walk's lex order does not match integer off order across byte
- * boundaries: LE(65536) = 00 00 01.. lex-sorts BEFORE LE(4096) =
- * 00 10 00... The pre-fix cb early-stopped on the first record with
- * off > target ("sorted-key walk"), so with extents at BOTH 4096 and
- * 65536 a lookup at 4096 saw 65536 first and returned a FALSE HOLE —
- * zero-filled reads for any file with an extent at or past 64 KiB
- * (`go tool compile`'s demand-paged text in the Thylacine guest, the
- * boot that surfaced this). Fails on the pre-fix cb by construction. */
-STM_TEST(ex_lookup_at_concurrent_le_key_order) {
+/* The locked and the lock-free lookup answer alike at every edge of two records on
+ * either side of 64 KiB, where the second byte of an offset turns over. */
+STM_TEST(ex_lookup_at_concurrent_answers_as_the_locked) {
     stm_extent_index *idx = NULL;
     idx = ex_test_idx(0);
     STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 4096,  4096, 0xAA, 0));
@@ -769,14 +758,12 @@ STM_TEST(ex_lookup_at_concurrent_le_key_order) {
 
     stm_extent_record e;
 
-    /* The lex-late, integer-early extent: the pre-fix miss-stop. */
     stm_ebr_enter(ebr);
     stm_status rc = stm_extent_lookup_at_concurrent(idx, ebr, 1, 1, 4096, &e);
     stm_ebr_exit(ebr);
     STM_ASSERT_OK(rc);
     STM_ASSERT_EQ(e.paddrs[0], (uint64_t)0xAA);
 
-    /* The lex-early extent still hits. */
     stm_ebr_enter(ebr);
     rc = stm_extent_lookup_at_concurrent(idx, ebr, 1, 1, 65536, &e);
     stm_ebr_exit(ebr);

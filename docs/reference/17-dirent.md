@@ -16,7 +16,7 @@ As of 9.7-impl-1c-iii the dirent module no longer owns its own
 `btree_engine` (the substrate from 9.7-impl-1c-i), resolved at every
 op via an attached `stm_dataset_index *`. Keys are 17 bytes
 (`stm_metakey_compose(STM_METAKEY_KIND_DIRENT, body, 16)` where body =
-`le64 dir_ino || le64 hash_probe`) instead of the previous 24-byte
+`be64 dir_ino || be64 hash_probe`) instead of the previous 24-byte
 `(le64 dataset_id, le64 dir_ino, le64 hash_probe)`; the dataset id is
 now woven into the engine's AEAD additional-data via `tree_id =
 dataset_id`, so cross-dataset substitution attacks fail decrypt.
@@ -237,8 +237,8 @@ Key (17 bytes at 9.7-impl-1c-iii):
 ```
   off  size  field
    0     1   u8   STM_METAKEY_KIND_DIRENT (=0x02)
-   1     8   le64 dir_ino      (non-zero)
-   9     8   le64 hash_probe   (fnv1a64(name) + probe_offset)
+   1     8   be64 dir_ino      (non-zero)
+   9     8   be64 hash_probe   (fnv1a64(name) + probe_offset)
 ```
 
 The dataset_id prefix retired at the 1c-iii cutover; it now lives in

@@ -1286,7 +1286,7 @@ Some features auto-upgrade on first write without explicit admin action. Example
 
 Explicit admin action is required only for RO-compat and incompat bits, because they break backward readability / mountability.
 
-As built, the uberblock version does this work and the flag fields are unused. A build reads versions `STM_UB_VERSION_MIN_COMPAT` to `STM_UB_VERSION` and stamps its own at the next commit; a build refuses any pool holding an uberblock newer than its own. Until the format freezes a break needs no upgrade path (vote 68), and v38 reads v38 alone: pools of earlier versions are created again.
+As built, the uberblock version does this work and the flag fields are unused. A build reads versions `STM_UB_VERSION_MIN_COMPAT` to `STM_UB_VERSION` and stamps its own at the next commit; a build refuses any pool holding an uberblock newer than its own. Until the format freezes a break needs no upgrade path (vote 68), and v39 reads v39 alone: pools of earlier versions are created again.
 
 ### 5.11 Emergency recovery
 
@@ -5163,7 +5163,7 @@ Some `compat` flags auto-upgrade on next sync (no admin confirmation needed).
 
 ### 13.7 Endian policy
 
-All integer fields in on-disk structs are **little-endian**. Rationale:
+All integer fields in on-disk structs are **little-endian**. The numbers in a tree's keys are the exception: they are big-endian, so that keys, which compare as bytes, sort as the numbers do. Rationale:
 - Matches x86-64 native byte order (most common deployment).
 - ARM64 is bi-endian but defaults to little-endian (Linux, macOS).
 - Big-endian machines (POWER, SPARC, s390x) byte-swap on read/write. Performance penalty is ~negligible modulo cache line crossing; byte-swap is a few cycles per field.

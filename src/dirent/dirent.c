@@ -20,7 +20,7 @@
  * / delete through that engine.
  *
  * Keys (17 bytes): `stm_metakey_compose(STM_METAKEY_KIND_DIRENT,
- *                  body, 16)` where body = `le64 dir_ino || le64
+ *                  body, 16)` where body = `be64 dir_ino || be64
  *                  hash_probe`.
  *
  * The previous 24-byte `(le64 dataset_id || le64 dir_ino || le64
@@ -101,8 +101,8 @@ static inline void must_unlock(pthread_mutex_t *m) {
 /* On-disk layout constants.                                            */
 /* ------------------------------------------------------------------ */
 
-/* Key: 1-byte STM_METAKEY_KIND_DIRENT tag + 8-byte le64 dir_ino +
- * 8-byte le64 hash_probe = 17 bytes total. */
+/* Key: 1-byte STM_METAKEY_KIND_DIRENT tag + 8-byte be64 dir_ino +
+ * 8-byte be64 hash_probe = 17 bytes total. */
 #define DI_KEY_BODY_LEN         16u
 #define DI_KEY_LEN              (1u + DI_KEY_BODY_LEN)        /* 17 */
 _Static_assert(DI_KEY_LEN == STM_DIRENT_RECORD_KEY_BYTES,
@@ -236,8 +236,8 @@ static bool di_may_take(const stm_dirent_index *idx, uint64_t probe) {
 /* ------------------------------------------------------------------ */
 /* On-disk key/value encoding.                                         */
 /*                                                                      */
-/* Key: 17 bytes — STM_METAKEY_KIND_DIRENT tag || le64 dir_ino ||      */
-/*                  le64 hash_probe.                                    */
+/* Key: 17 bytes — STM_METAKEY_KIND_DIRENT tag || be64 dir_ino ||      */
+/*                  be64 hash_probe.                                    */
 /* Value: 32 + name_len bytes (tombstone 32, whiteout 32+name_len,     */
 /*        live record 32+name_len). See dirent.h.                       */
 /*                                                                      */

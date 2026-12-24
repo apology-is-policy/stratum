@@ -32,7 +32,7 @@
  * / delete through that engine.
  *
  * Keys (17 bytes): `stm_metakey_compose(STM_METAKEY_KIND_XATTR,
- *                  body, 16)` where body = `le64 ino || le64
+ *                  body, 16)` where body = `be64 ino || be64
  *                  hash_probe`.
  *
  * The previous 24-byte `(le64 dataset_id || le64 ino || le64
@@ -105,8 +105,8 @@ static inline void must_unlock(pthread_mutex_t *m) {
 /* On-disk layout constants.                                            */
 /* ------------------------------------------------------------------ */
 
-/* Key: 1-byte STM_METAKEY_KIND_XATTR tag + 8-byte le64 ino + 8-byte
- * le64 hash_probe = 17 bytes total. */
+/* Key: 1-byte STM_METAKEY_KIND_XATTR tag + 8-byte be64 ino + 8-byte
+ * be64 hash_probe = 17 bytes total. */
 #define XA_KEY_BODY_LEN         16u
 #define XA_KEY_LEN              (1u + XA_KEY_BODY_LEN)        /* 17 */
 
@@ -227,8 +227,8 @@ static uint64_t xa_hash(const stm_xattr_index *idx, const uint8_t *name,
 /* ------------------------------------------------------------------ */
 /* On-disk key/value encoding.                                         */
 /*                                                                      */
-/* Key: 17 bytes — STM_METAKEY_KIND_XATTR tag || le64 ino ||           */
-/*                  le64 hash_probe.                                    */
+/* Key: 17 bytes — STM_METAKEY_KIND_XATTR tag || be64 ino ||           */
+/*                  be64 hash_probe.                                    */
 /* Value: 16 + name_len + value_len bytes (tombstone: 16 bytes).        */
 /* See xattr.h.                                                         */
 /*                                                                      */

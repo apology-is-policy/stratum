@@ -170,8 +170,8 @@ btree_engine (the substrate from 9.7-impl-1c-i), keyed by
 
 ```
 key (17 bytes):   le8 STM_METAKEY_KIND_XATTR
-                  || le64 ino
-                  || le64 hash_probe
+                  || be64 ino
+                  || be64 hash_probe
 value (16+name_len+value_len bytes): tombstone / live encoded per the
                   layout in xattr.h
 ```
@@ -209,8 +209,8 @@ Key (17 bytes; 9.7-impl-1c-iv):
 ```
   off  size  field
    0     1   u8   STM_METAKEY_KIND_XATTR  (=0x03)
-   1     8   le64 ino                     (non-zero)
-   9     8   le64 hash_probe              (fnv1a64(name) + probe_offset)
+   1     8   be64 ino                     (non-zero)
+   9     8   be64 hash_probe              (fnv1a64(name) + probe_offset)
 ```
 
 The dataset id is woven into the engine's AEAD additional-data via

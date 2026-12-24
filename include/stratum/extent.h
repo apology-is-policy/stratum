@@ -1266,9 +1266,8 @@ stm_status stm_extent_count_for_ino_upto(const stm_extent_index *idx,
                                          size_t limit, size_t *out_count);
 
 /*
- * The key range [lo, hi] of the first `max` records of (ds, ino) in key order
- * (the tree's, not the offsets'), and how many they are; *out_n 0 leaves the
- * keys unset.
+ * The key range [lo, hi] of the first `max` records of (ds, ino), in the order of
+ * their offsets, and how many they are; *out_n 0 leaves the keys unset.
  */
 STM_MUST_USE
 stm_status stm_extent_some_keys(const stm_extent_index *idx,
@@ -1278,7 +1277,7 @@ stm_status stm_extent_some_keys(const stm_extent_index *idx,
                                 size_t *out_n);
 
 /*
- * Deletes the first records of (ds, ino) in key order, at most `max`: for a
+ * Deletes the first records of (ds, ino) by offset, at most `max`: for a
  * file nobody can read, whose records may go a few at a time. *out_recs is
  * a malloc'd array of the *out_n that went (NULL for none); the caller frees
  * it, and routes their blocks and references.
@@ -1296,8 +1295,8 @@ stm_status stm_extent_drop_some(stm_extent_index *idx,
 /* dataset's extent records live in that dataset's per-dataset btree_engine  */
 /* (the substrate from 9.7-impl-1c-i), keyed by `stm_metakey_compose`:       */
 /*                                                                            */
-/*   key (17 bytes): le8 STM_METAKEY_KIND_EXTENT || le64 ino                 */
-/*                   || le64 file_offset                                      */
+/*   key (17 bytes): le8 STM_METAKEY_KIND_EXTENT || be64 ino                 */
+/*                   || be64 file_offset                                      */
 /*   value (108 bytes): kind-discriminated (HOT / COLD) layout per P7-CAS    */
 /*   /v18 + v21 tail — unchanged from 9.6-impl-4d.                            */
 /*                                                                            */

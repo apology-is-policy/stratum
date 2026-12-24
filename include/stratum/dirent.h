@@ -172,8 +172,8 @@ typedef struct stm_ebr_thread stm_ebr_thread;
  *
  *   off  size  field                       contract
  *    0     1   u8   STM_METAKEY_KIND_DIRENT  metakey tag (=0x02)
- *    1     8   le64 dir_ino                non-zero
- *    9     8   le64 hash_probe             fnv1a64(name) + probe_offset
+ *    1     8   be64 dir_ino                non-zero
+ *    9     8   be64 hash_probe             fnv1a64(name) + probe_offset
  *
  * The dataset_id prefix is retired; cross-dataset substitution
  * defense lives in the engine layer via `tree_id = dataset_id` in
@@ -666,8 +666,8 @@ stm_status stm_dirent_records_for_dir(stm_dirent_index *idx,
 /* dataset's dirent records live in that dataset's per-dataset btree_engine  */
 /* (the substrate from 9.7-impl-1c-i), keyed by `stm_metakey_compose`:       */
 /*                                                                            */
-/*   key (17 bytes): le8 STM_METAKEY_KIND_DIRENT || le64 dir_ino             */
-/*                   || le64 hash_probe                                       */
+/*   key (17 bytes): le8 STM_METAKEY_KIND_DIRENT || be64 dir_ino             */
+/*                   || be64 hash_probe                                       */
 /*   value (32 + name_len bytes): tombstone/whiteout/live encoded per the    */
 /*   layout doc at the top of this header.                                   */
 /*                                                                            */
