@@ -611,6 +611,11 @@ static size_t ks_dataset_end(const stm_keyschema *ks, uint64_t dataset_id)
                                     : ks_lower(ks, dataset_id + 1u, 0);
 }
 
+size_t stm_keyschema_dataset_count(const stm_keyschema *ks, uint64_t dataset_id)
+{
+    return ks ? ks_dataset_end(ks, dataset_id) - ks_lower(ks, dataset_id, 0) : 0u;
+}
+
 stm_status stm_keyschema_next_key_id(const stm_keyschema *ks,
                                        uint64_t dataset_id,
                                        uint64_t *out_next_key_id)
@@ -708,9 +713,8 @@ stm_status stm_keyschema_purge_dataset(stm_keyschema *ks, uint64_t dataset_id,
 {
     if (out_removed) *out_removed = 0;
     if (!ks) return STM_EINVAL;
-    size_t first = ks_lower(ks, dataset_id, 0);
-    size_t n = ks_dataset_end(ks, dataset_id) - first;
-    ks_drop(ks, first, n);
+    size_t n = stm_keyschema_dataset_count(ks, dataset_id);
+    ks_drop(ks, ks_lower(ks, dataset_id, 0), n);
     if (out_removed) *out_removed = n;
     return STM_OK;
 }

@@ -1596,6 +1596,9 @@ stm_status stm_sync_keyschema_sweep(stm_sync *s,
                                       uint64_t dataset_id,
                                       size_t *out_pruned_count);
 
+/* How many keys `dataset_id` has, whatever their state: what a purge deletes. */
+uint64_t stm_sync_dataset_key_count(stm_sync *s, uint64_t dataset_id);
+
 /*
  * Delete every key of `dataset_id`, whatever its state, and wipe each
  * in-RAM DEK: the dataset is being destroyed and nothing names them

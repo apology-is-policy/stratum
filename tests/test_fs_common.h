@@ -70,9 +70,9 @@ void raw_claim_stores(stm_fs *fs, uint64_t pieces, uint64_t drops,
 /* raw_claim_keys: admit `n` dataset keys a test rotates in behind the fs. */
 void raw_claim_keys(stm_fs *fs, uint64_t n);
 
-/* raw_claim_dead_entries: admit `n` node entries a test appends to a
- * snapshot's dead list behind the fs (one superseded engine node each). */
-void raw_claim_dead_entries(stm_fs *fs, uint64_t n);
+/* raw_claim_dead_entries: admit what a test appends to one snapshot's lists
+ * behind the fs: its record gets longer. */
+void raw_claim_dead_entries(stm_fs *fs);
 
 /*
  * raw_truncate: stm_sync_truncate behind the fs, admitting first a delete

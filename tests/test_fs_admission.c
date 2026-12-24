@@ -289,16 +289,16 @@ static wall_fill fill_beside(unsigned k)
     return f;
 }
 
-/* The fill ends within about one xattr of the wall, some 5 nodes, so 40
- * empty datasets show a node each eight times over. */
+/* An empty dataset takes its record and its key, two leaves full of them for the
+ * 40 here, and no node of a tree. The fill ends within about one xattr of the
+ * wall, some 5 nodes, so a node each would show eight times over. */
 STM_TEST(fs_datasets_nothing_writes_cost_admission_no_node) {
     wall_fill a = fill_beside(0);
     wall_fill b = fill_beside(40);
     fprintf(stderr, "    to the wall beside 0 empty datasets %u xattrs then "
             "%u creates, beside 40 %u then %u\n", a.xattrs, a.creates,
             b.xattrs, b.creates);
-    STM_ASSERT_EQ(b.xattrs, a.xattrs);
-    STM_ASSERT_EQ(b.creates, a.creates);
+    STM_ASSERT_TRUE(b.xattrs <= a.xattrs && b.xattrs + 2u >= a.xattrs);
 }
 
 /* Two datasets of one shape whose trees hold messages an older pool left
@@ -452,13 +452,11 @@ STM_TEST(fs_a_dataset_whose_debt_does_not_read_keeps_its_delete_in_the_reserve) 
  * a minimal delete in any dataset is admissible. */
 static bool pool_holds_deletes_reserve(stm_fs *fs, const char *when)
 {
-    uint64_t rn = 0, rg = 0, an = 0, ag = 0;
-    stm_fs_deletes_reserve_for_test(fs, &rn, &rg, &an, &ag);
-    fprintf(stderr, "    %s: reserve %llu nodes / %llu groups, available "
-            "%llu / %llu\n", when, (unsigned long long)rn,
-            (unsigned long long)rg, (unsigned long long)an,
-            (unsigned long long)ag);
-    return rn <= an && rg <= ag;
+    uint64_t rn = 0, an = 0;
+    stm_fs_deletes_reserve_for_test(fs, &rn, &an);
+    fprintf(stderr, "    %s: reserve %llu nodes, available %llu\n", when,
+            (unsigned long long)rn, (unsigned long long)an);
+    return rn <= an;
 }
 
 
@@ -665,18 +663,16 @@ STM_TEST(fs_a_rollback_at_the_wall_counts_what_its_commit_frees) {
     STM_ASSERT_EQ(stm_fs_dataset_delete_nodes_for_test(fs, d), live);
 
     STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, d, snap, false));
-    uint64_t cn = 0, cg = 0;
-    stm_fs_rollback_credit_for_test(fs, &cn, &cg);
-    fprintf(stderr, "    rollback at the wall, frees counted: %llu nodes, "
-            "%llu groups\n", (unsigned long long)cn, (unsigned long long)cg);
-    STM_ASSERT(cn > 0u && cg > 0u);
+    const uint64_t cn = stm_fs_rollback_credit_for_test(fs);
+    fprintf(stderr, "    rollback at the wall, frees counted: %llu nodes\n",
+            (unsigned long long)cn);
+    STM_ASSERT(cn > 0u);
     /* Every free landed: they gave at least the credit, which stands. */
     bool known = false;
-    uint64_t gn = 0, gg = 0, sn = 0, sg = 0;
-    stm_fs_rollback_settle_for_test(fs, &known, &gn, &gg, &sn, &sg);
-    STM_ASSERT(known && gn >= cn && gg >= cg);
+    uint64_t gn = 0, sn = 0;
+    stm_fs_rollback_settle_for_test(fs, &known, &gn, &sn);
+    STM_ASSERT(known && gn >= cn);
     STM_ASSERT_EQ(sn, cn);
-    STM_ASSERT_EQ(sg, cg);
     STM_ASSERT(pool_holds_deletes_reserve(fs, "after the rollback"));
     STM_ASSERT_EQ(ds_msgs_at_rest(fs, d), m);
     STM_ASSERT_ERR(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h0", 2, &h),
@@ -706,11 +702,10 @@ STM_TEST(fs_a_rollback_refused_once_counts_its_frees_afresh) {
     if (!fs) return;
     stm_fs_refuse_admissions_for_test(fs, 1u);
     STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, d, snap, false));
-    uint64_t cn = 0, cg = 0;
-    stm_fs_rollback_credit_for_test(fs, &cn, &cg);
-    fprintf(stderr, "    retried, counting %llu nodes and %llu groups\n",
-            (unsigned long long)cn, (unsigned long long)cg);
-    STM_ASSERT(cn > 0u && cg > 0u);
+    const uint64_t cn = stm_fs_rollback_credit_for_test(fs);
+    fprintf(stderr, "    retried, counting %llu nodes\n",
+            (unsigned long long)cn);
+    STM_ASSERT(cn > 0u);
     STM_ASSERT_EQ(ds_msgs_at_rest(fs, d), m);
     STM_ASSERT_ERR(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h0", 2, &h),
                    STM_ENOENT);
@@ -720,23 +715,20 @@ STM_TEST(fs_a_rollback_refused_once_counts_its_frees_afresh) {
     unlink(g_key_path);
 }
 
-/* The credit counts only what the commit after the rollback's surely finds:
- * a freed node in a group with nodes still allocated, or with one the
- * rollback's own commit may take, gives no whole group. Here the restored
- * tree's delete needs more whole groups than the frees give, so the
- * rollback is refused even counting them, and the pool keeps its reserve. */
-STM_TEST(fs_a_rollback_credits_no_group_its_frees_do_not_give_whole) {
+/* The restored tree's delete needs more nodes than the rollback's frees give,
+ * so the rollback is refused even counting them, and the pool keeps its
+ * reserve. */
+STM_TEST(fs_a_rollback_whose_frees_give_too_little_is_refused) {
     stm_fs *fs = NULL;
     uint64_t d = 0, droot = 0, w = 0, wroot = 0, snap = 0, m = 0, h = 0;
     rb_credit_pool(&fs, &d, &droot, &w, &wroot, &snap, &m, "rb_credit_short",
-                   200u, 1500u);
+                   200u, 1u);
     if (!fs) return;
     STM_ASSERT_EQ(creates_to_the_wall(fs, w, wroot, 'y', "at the wall"), 0u);
     STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, d, snap, false), STM_ENOSPC);
-    uint64_t cn = 0, cg = 0;
-    stm_fs_rollback_credit_for_test(fs, &cn, &cg);
-    fprintf(stderr, "    refused, counting %llu nodes and %llu groups\n",
-            (unsigned long long)cn, (unsigned long long)cg);
+    const uint64_t cn = stm_fs_rollback_credit_for_test(fs);
+    fprintf(stderr, "    refused, counting %llu nodes\n",
+            (unsigned long long)cn);
     STM_ASSERT(cn > 0u);
     STM_ASSERT_OK(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h0", 2, &h));
     /* The refusal took the credit back: the epoch admits no create, as at
@@ -762,9 +754,7 @@ STM_TEST(fs_a_credited_rollback_refused_at_its_swap_keeps_the_old_price) {
     STM_ASSERT_EQ(creates_to_the_wall(fs, w, wroot, 'y', "at the wall"), 0u);
     stm_fs_fail_next_rollback_swap_for_test(fs, STM_ENOENT);
     STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, d, snap, false), STM_ENOENT);
-    uint64_t cn = 0, cg = 0;
-    stm_fs_rollback_credit_for_test(fs, &cn, &cg);
-    STM_ASSERT(cn > 0u && cg > 0u);
+    STM_ASSERT(stm_fs_rollback_credit_for_test(fs) > 0u);
     STM_ASSERT_OK(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h0", 2, &h));
     /* The rollback's first commit had nothing to write and its refused
      * swap freed nothing, so the epoch admits no create, as at the wall --
@@ -784,8 +774,8 @@ STM_TEST(fs_a_credited_rollback_refused_at_its_swap_keeps_the_old_price) {
     unlink(g_key_path);
 }
 
-/* Take one of the large attributes fill_to_the_wall wrote back out of w: a
- * whole group or so off the wall. */
+/* Take one of the large attributes fill_to_the_wall wrote back out of w: a few
+ * nodes off the wall. */
 static void off_the_wall(stm_fs *fs, uint64_t w, uint64_t wroot, char prefix)
 {
     uint64_t holder = 0;
@@ -811,13 +801,11 @@ STM_TEST(fs_a_credited_rollback_whose_frees_fail_wedges) {
     STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, d, snap, false), STM_ENOMEM);
     STM_ASSERT(fs_wedged(fs));
     bool known = false;
-    uint64_t gn = 7, gg = 7, sn = 7, sg = 7;
-    stm_fs_rollback_settle_for_test(fs, &known, &gn, &gg, &sn, &sg);
+    uint64_t gn = 7, sn = 7;
+    stm_fs_rollback_settle_for_test(fs, &known, &gn, &sn);
     STM_ASSERT(known);
     STM_ASSERT_EQ(gn, 0u);
-    STM_ASSERT_EQ(gg, 0u);
     STM_ASSERT_EQ(sn, 0u);
-    STM_ASSERT_EQ(sg, 0u);
     (void)stm_fs_unmount(fs);
     fs = NULL;
     stm_fs_mount_opts mopts = rw_mount_opts();
@@ -834,8 +822,8 @@ STM_TEST(fs_a_credited_rollback_whose_frees_fail_wedges) {
 }
 
 /* One free failing at the wall leaks its node, as before vote 174: the
- * credit loses that node and a group, the admission still fits on the
- * rest, and the rollback goes through with the pool holding its reserve. */
+ * credit loses that node, the admission still fits on the rest, and the
+ * rollback goes through with the pool holding its reserve. */
 STM_TEST(fs_a_credited_rollback_spares_a_free_that_fails) {
     stm_fs *fs = NULL;
     uint64_t d = 0, droot = 0, w = 0, wroot = 0, snap = 0, m = 0, h = 0;
@@ -845,22 +833,17 @@ STM_TEST(fs_a_credited_rollback_spares_a_free_that_fails) {
     stm_fs_fail_rollback_node_frees_for_test(fs, STM_ENOMEM, 1u, 1u);
     STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, d, snap, false));
     STM_ASSERT(!fs_wedged(fs));
-    uint64_t cn = 0, cg = 0;
-    stm_fs_rollback_credit_for_test(fs, &cn, &cg);
-    STM_ASSERT(cn > 1u && cg > 1u);
-    /* The failed free kept one counted node, and its group if that was a
-     * counted one; the credit kept is what the frees gave. */
+    const uint64_t cn = stm_fs_rollback_credit_for_test(fs);
+    STM_ASSERT(cn > 1u);
+    /* The credit kept is what the frees gave. */
     bool known = false;
-    uint64_t gn = 0, gg = 0, sn = 0, sg = 0;
-    stm_fs_rollback_settle_for_test(fs, &known, &gn, &gg, &sn, &sg);
-    fprintf(stderr, "    one failed: credit %llu/%llu, gave %llu/%llu\n",
-            (unsigned long long)cn, (unsigned long long)cg,
-            (unsigned long long)gn, (unsigned long long)gg);
+    uint64_t gn = 0, sn = 0;
+    stm_fs_rollback_settle_for_test(fs, &known, &gn, &sn);
+    fprintf(stderr, "    one failed: credit %llu, gave %llu\n",
+            (unsigned long long)cn, (unsigned long long)gn);
     STM_ASSERT(known);
     STM_ASSERT_EQ(gn, cn - 1u);
-    STM_ASSERT(gg <= cg && gg + 1u >= cg);
     STM_ASSERT_EQ(sn, gn);
-    STM_ASSERT_EQ(sg, gg);
     STM_ASSERT_EQ(ds_msgs_at_rest(fs, d), m);
     STM_ASSERT_ERR(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h0", 2, &h),
                    STM_ENOENT);
@@ -870,31 +853,26 @@ STM_TEST(fs_a_credited_rollback_spares_a_free_that_fails) {
     unlink(g_key_path);
 }
 
-/* One free in every eight failing loses few nodes but leaves no credited
- * group whole (a credited group is eight consecutive members of the sorted
- * set): the frees gave about seven eighths of the nodes and no group, the
- * admission no longer fits on that, and the rollback stops wedged. */
-STM_TEST(fs_a_credited_rollback_whose_frees_fail_across_its_groups_wedges) {
+/* Most of the frees failing: they gave some nodes, the admission no longer fits
+ * on those, and the rollback stops wedged. */
+STM_TEST(fs_a_credited_rollback_most_of_whose_frees_fail_wedges) {
     stm_fs *fs = NULL;
     uint64_t d = 0, droot = 0, w = 0, wroot = 0, snap = 0, m = 0, h = 0;
     rb_credit_pool(&fs, &d, &droot, &w, &wroot, &snap, &m, "rb_credit_spread",
                    100u, 300u);
     if (!fs) return;
-    stm_fs_fail_rollback_node_frees_for_test(fs, STM_ENOMEM, UINT32_MAX, 8u);
+    stm_fs_fail_rollback_node_frees_for_test(fs, STM_ENOMEM, 160u, 1u);
     STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, d, snap, false), STM_ENOMEM);
     STM_ASSERT(fs_wedged(fs));
-    uint64_t cn = 0, cg = 0, gn = 0, gg = 7, sn = 0, sg = 7;
+    const uint64_t cn = stm_fs_rollback_credit_for_test(fs);
+    uint64_t gn = 0, sn = 0;
     bool known = false;
-    stm_fs_rollback_credit_for_test(fs, &cn, &cg);
-    stm_fs_rollback_settle_for_test(fs, &known, &gn, &gg, &sn, &sg);
-    fprintf(stderr, "    one in eight failed: credit %llu/%llu, gave %llu/%llu\n",
-            (unsigned long long)cn, (unsigned long long)cg,
-            (unsigned long long)gn, (unsigned long long)gg);
-    STM_ASSERT(known && cg > 0u);
+    stm_fs_rollback_settle_for_test(fs, &known, &gn, &sn);
+    fprintf(stderr, "    160 failed: credit %llu, gave %llu\n",
+            (unsigned long long)cn, (unsigned long long)gn);
+    STM_ASSERT(known);
     STM_ASSERT(gn > 0u && gn < cn);
-    STM_ASSERT_EQ(gg, 0u);
     STM_ASSERT_EQ(sn, gn);
-    STM_ASSERT_EQ(sg, 0u);
     (void)stm_fs_unmount(fs);
     fs = NULL;
     stm_fs_mount_opts mopts = rw_mount_opts();
@@ -919,13 +897,12 @@ STM_TEST(fs_a_credited_rollback_stands_on_frees_it_cannot_read) {
     stm_fs_leave_next_rollback_gain_unread_for_test(fs);
     STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, d, snap, false));
     STM_ASSERT(!fs_wedged(fs));
-    uint64_t cn = 0, cg = 0, gn = 0, gg = 0, sn = 0, sg = 0;
+    const uint64_t cn = stm_fs_rollback_credit_for_test(fs);
+    uint64_t gn = 0, sn = 0;
     bool known = true;
-    stm_fs_rollback_credit_for_test(fs, &cn, &cg);
-    stm_fs_rollback_settle_for_test(fs, &known, &gn, &gg, &sn, &sg);
-    STM_ASSERT(cn > 0u && cg > 0u && !known);
+    stm_fs_rollback_settle_for_test(fs, &known, &gn, &sn);
+    STM_ASSERT(cn > 0u && !known);
     STM_ASSERT_EQ(sn, cn);
-    STM_ASSERT_EQ(sg, cg);
     STM_ASSERT_EQ(ds_msgs_at_rest(fs, d), m);
     STM_ASSERT_ERR(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h0", 2, &h),
                    STM_ENOENT);
@@ -935,9 +912,9 @@ STM_TEST(fs_a_credited_rollback_stands_on_frees_it_cannot_read) {
     unlink(g_key_path);
 }
 
-/* With one free failed and the gain unread, the credit loses one node and
- * one group (the most a failed free can cost it) and the rollback still
- * goes through where it has them to spare. */
+/* With one free failed and the gain unread, the credit loses one node (the
+ * most a failed free can cost it) and the rollback still goes through where it
+ * has that to spare. */
 STM_TEST(fs_a_credited_rollback_bounds_a_failed_free_it_cannot_read) {
     stm_fs *fs = NULL;
     uint64_t d = 0, droot = 0, w = 0, wroot = 0, snap = 0, m = 0, h = 0;
@@ -949,13 +926,12 @@ STM_TEST(fs_a_credited_rollback_bounds_a_failed_free_it_cannot_read) {
     stm_fs_fail_rollback_node_frees_for_test(fs, STM_ENOMEM, 1u, 1u);
     STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, d, snap, false));
     STM_ASSERT(!fs_wedged(fs));
-    uint64_t cn = 0, cg = 0, gn = 0, gg = 0, sn = 0, sg = 0;
+    const uint64_t cn = stm_fs_rollback_credit_for_test(fs);
+    uint64_t gn = 0, sn = 0;
     bool known = true;
-    stm_fs_rollback_credit_for_test(fs, &cn, &cg);
-    stm_fs_rollback_settle_for_test(fs, &known, &gn, &gg, &sn, &sg);
-    STM_ASSERT(cn > 1u && cg > 1u && !known);
+    stm_fs_rollback_settle_for_test(fs, &known, &gn, &sn);
+    STM_ASSERT(cn > 1u && !known);
     STM_ASSERT_EQ(sn, cn - 1u);
-    STM_ASSERT_EQ(sg, cg - 1u);
     STM_ASSERT_ERR(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h0", 2, &h),
                    STM_ENOENT);
     STM_ASSERT(pool_holds_deletes_reserve(fs, "after the rollback"));
@@ -990,9 +966,7 @@ STM_TEST(fs_a_roomy_credited_rollback_leaks_a_free_that_fails) {
     STM_ASSERT_OK(stm_fs_commit(fs));
     stm_fs_fail_rollback_node_frees_for_test(fs, STM_ENOMEM, 1u, 1u);
     STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, d, snap, false));
-    uint64_t cn = 0, cg = 0;
-    stm_fs_rollback_credit_for_test(fs, &cn, &cg);
-    STM_ASSERT(cn > 0u);
+    STM_ASSERT(stm_fs_rollback_credit_for_test(fs) > 0u);
     STM_ASSERT(!fs_wedged(fs));
     uint64_t f0 = 0;
     STM_ASSERT_ERR(stm_fs_lookup(fs, d, droot, (const uint8_t *)"f0", 2, &f0),
@@ -1050,9 +1024,7 @@ STM_TEST(fs_a_rollback_credit_ends_with_its_epoch) {
                    100u, 300u);
     if (!fs) return;
     STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, d, snap, false));
-    uint64_t cn = 0, cg = 0;
-    stm_fs_rollback_credit_for_test(fs, &cn, &cg);
-    STM_ASSERT(cn > 0u && cg > 0u);
+    STM_ASSERT(stm_fs_rollback_credit_for_test(fs) > 0u);
     STM_ASSERT(pool_holds_deletes_reserve(fs, "after the rollback"));
     STM_ASSERT(creates_to_the_wall(fs, w, wroot, 'q', "after the rollback")
                > 0u);
@@ -1076,9 +1048,7 @@ STM_TEST(fs_a_credited_rollback_refused_at_its_floors_keeps_the_old_price) {
     STM_ASSERT_EQ(creates_to_the_wall(fs, w, wroot, 'y', "at the wall"), 0u);
     stm_fs_fail_next_rollback_floors_for_test(fs, STM_ENOMEM);
     STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, d, snap, false), STM_ENOMEM);
-    uint64_t cn = 0, cg = 0;
-    stm_fs_rollback_credit_for_test(fs, &cn, &cg);
-    STM_ASSERT(cn > 0u && cg > 0u);
+    STM_ASSERT(stm_fs_rollback_credit_for_test(fs) > 0u);
     STM_ASSERT(!fs_wedged(fs));
     STM_ASSERT_OK(stm_fs_lookup(fs, d, droot, (const uint8_t *)"h0", 2, &h));
     STM_ASSERT_EQ(creates_to_the_wall(fs, w, wroot, 'z',
@@ -1461,31 +1431,66 @@ STM_TEST(fs_a_rollback_refused_before_its_swap_leaves_no_price_armed) {
     unlink(g_key_path);
 }
 
-/* However many records an epoch drops, what they claim in the snapshot store is
- * what its lists can take: nothing where the pool has no snapshot. */
-STM_TEST(fs_drops_claim_no_more_than_the_lists_take) {
-    const stm_sync_store_growth many = { .data_drops = 1000000u,
-                                         .engine_nodes = 1000000u };
+/* What a change costs the stores. A record that goes, or a count that changes,
+ * takes the place of the one it was: the stores have no more nodes after it, and
+ * however many go, no more are written than the stores have. A record made may
+ * cost one. The answer never falls as a claim grows. */
+STM_TEST(fs_a_store_grows_by_what_is_made_and_not_by_what_goes) {
+    const stm_sync_store_growth none = {0};
+    const stm_sync_store_growth goes = {
+        .data_drops = 1000000u, .dataset_edits = 1000000u,
+        .snapshot_edits = 1000000u, .key_edits = 1000000u,
+    };
     uint64_t dir = 0, id = 0;
     stm_fs *fs = reuse_fs("drops_claim", &dir);
     if (!fs) return;
-    stm_sync_store_sizes z;
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_OK(stm_sync_meta_store_sizes(stm_fs_sync(fs), &z));
-    STM_ASSERT_EQ(z.snapshot_room, 0u);
-    STM_ASSERT_EQ(stm_sync_meta_store_units(&z, &many),
-                  stm_sync_meta_store_units(&z, NULL));
-    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &many));
-    STM_ASSERT_OK(stm_fs_commit(fs));
-
     STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &id));
     STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_OK(stm_sync_meta_store_sizes(stm_fs_sync(fs), &z));
-    STM_ASSERT_TRUE(z.snapshot_room != 0u);
-    stm_sync_store_sizes w;
-    stm_sync_meta_store_grow(&z, &many, &w);
-    STM_ASSERT_EQ(w.snapshot_bytes, z.snapshot_bytes + z.snapshot_room);
-    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &many));
+    stm_sync_stores z;
+    stm_sync_store_price p0, p, q;
+    STM_ASSERT_OK(stm_sync_meta_stores(stm_fs_sync(fs), &z));
+    stm_sync_meta_price(&z, NULL, &p0);
+    stm_sync_meta_price(&z, &none, &p);
+    STM_ASSERT_EQ(p.writes, p0.writes);
+    STM_ASSERT_EQ(p.grows, p0.grows);
+
+    stm_sync_meta_price(&z, &goes, &p);
+    STM_ASSERT_EQ(p.grows, p0.grows);
+    STM_ASSERT_TRUE(p.writes >= p0.writes);
+    const stm_tree_image_size *const store[] = { &z.roots, &z.datasets,
+        &z.snapshots, &z.cas, &z.alloc, &z.keys };
+    uint64_t have = 0;
+    for (size_t i = 0; i < sizeof store / sizeof store[0]; i++)
+        have += store[i]->debt.leaves + store[i]->debt.internal +
+                store[i]->records * store[i]->rec_spill + 1u;
+    stm_test_info("%llu nodes for the commit alone, %llu for every record gone, "
+                  "of %llu there are; the log's: %llu",
+                  (unsigned long long)p0.writes, (unsigned long long)p.writes,
+                  (unsigned long long)have,
+                  (unsigned long long)(z.repairs.debt.leaves +
+                                       z.repairs.debt.internal));
+    STM_ASSERT_TRUE(p.writes - p0.writes <= have);
+    /* What went is swept by the commit after: it touches the runs again. */
+    STM_ASSERT_EQ(p.after.pending, z.pending + goes.data_drops + z.unref);
+    STM_ASSERT_EQ(p.after.unref, 0u);
+
+    /* Each kind of record made costs, and more of them cost no less. */
+    for (unsigned k = 0; k < 6u; k++) {
+        stm_sync_store_growth g = {0};
+        uint64_t *const at[] = { &g.data_pieces, &g.chunks, &g.trees,
+                                 &g.datasets, &g.snapshots, &g.keys };
+        uint64_t w = p0.writes, more = p0.grows;
+        for (uint64_t n = 1; n <= 4096u; n *= 8u) {
+            *at[k] = n;
+            stm_sync_meta_price(&z, &g, &q);
+            STM_ASSERT_TRUE(q.writes >= w && q.grows >= more);
+            w = q.writes;
+            more = q.grows;
+        }
+        STM_ASSERT_TRUE(w > p0.writes);
+        STM_ASSERT_TRUE(k == 2u || more > p0.grows);    /* a tree is no record */
+    }
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &goes));
     reuse_fs_done(fs);
 }
 

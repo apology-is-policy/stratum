@@ -8392,6 +8392,15 @@ stm_status stm_sync_keyschema_sweep(stm_sync *s,
     return STM_OK;
 }
 
+uint64_t stm_sync_dataset_key_count(stm_sync *s, uint64_t dataset_id)
+{
+    if (!s) return 0;
+    pthread_mutex_lock(&s->lock);
+    const uint64_t n = stm_keyschema_dataset_count(s->keyschema, dataset_id);
+    pthread_mutex_unlock(&s->lock);
+    return n;
+}
+
 stm_status stm_sync_purge_dataset_keys(stm_sync *s, uint64_t dataset_id,
                                        size_t *out_purged)
 {

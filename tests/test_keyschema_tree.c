@@ -171,10 +171,13 @@ static void kt_reads_back(kt_env *e, uint64_t first, uint64_t step, size_t n)
     STM_ASSERT(!q.bad);
     STM_ASSERT_EQ(q.n, n);
     STM_ASSERT_EQ(stm_keyschema_count(k2), n);
-    uint64_t b1 = 0, b2 = 1;
-    stm_keyschema_store_bytes(e->ks, &b1, NULL);
-    stm_keyschema_store_bytes(k2, &b2, NULL);
-    STM_ASSERT_EQ(b1, b2);
+    stm_tree_image_size z1, z2;
+    STM_ASSERT_OK(stm_keyschema_measure(e->ks, &z1));
+    STM_ASSERT_OK(stm_keyschema_measure(k2, &z2));
+    STM_ASSERT_TRUE(z1.records == n && z2.records == n);
+    STM_ASSERT_TRUE(z1.due == 0u && z2.due == 0u && !z2.all);
+    STM_ASSERT_EQ(z1.debt.leaves, z2.debt.leaves);
+    STM_ASSERT_EQ(z1.debt.internal, z2.debt.internal);
     /* The loaded handle keeps the nodes the committing one does. */
     kt_nodes n1, n2;
     kt_marked(e->ks, &n1);
@@ -453,10 +456,19 @@ STM_TEST(ks_tree_of_many_of_the_longest_entries)
                           STM_KS_STATE_CURRENT, STM_KS_WRAPPER_CORVUS, w,
                           sizeof w, path, sizeof path));
     }
-    uint64_t bytes = 0, entry_max = 0;
-    stm_keyschema_store_bytes(e.ks, &bytes, &entry_max);
-    STM_ASSERT_EQ(bytes, MANY * entry_max);
+    const stm_tree_image_claim none = {0};
+    stm_tree_image_size z, after;
+    STM_ASSERT_OK(stm_keyschema_measure(e.ks, &z));
+    STM_ASSERT_EQ(z.records, MANY);
+    const uint64_t most = stm_tree_image_size_bound(&z, &none);
+    (void)stm_tree_image_size_after(&z, &none, &after);
     STM_ASSERT_OK(kt_commit(&e));
+    STM_ASSERT_OK(stm_keyschema_measure(e.ks, &z));
+    stm_test_info("%llu nodes written of at most %llu",
+                  (unsigned long long)z.last_nodes, (unsigned long long)most);
+    STM_ASSERT_TRUE(z.last_nodes <= most);
+    STM_ASSERT_TRUE(z.debt.leaves + z.debt.internal <=
+                    after.debt.leaves + after.debt.internal);
     stm_keyschema *k2 = NULL;
     STM_ASSERT_OK(stm_keyschema_create(e.d, e.boot, &k2));
     STM_ASSERT_OK(stm_keyschema_load(k2, &e.root));

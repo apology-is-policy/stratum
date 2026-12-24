@@ -375,11 +375,14 @@ within one history.
 early when a reserve finds nothing else, gated by the epochs and forced after 50 ms. A reader that meets a rewritten node
 heals through the Merkle gate.
 
-**A known weakness: free metadata space fragments.** Whole-tree stores need 8 adjacent 16 KiB nodes, while engine nodes take
-one at a time, and a snapshot delete returns scattered singles. In a Python model of a 256 GiB pool, writers therefore stop
-again soon after a delete with about a quarter of metadata space free but unusable: 1117, 733, 163 and 99 commits per cycle,
-stopping at 6, 6, 23 and 25% free. That model has not been confirmed on the real code. Moving the trees to the engine
-removes the cause, because nothing will need adjacent nodes (section 16).
+**Free metadata space does not fragment.** Every metadata tree reserves single 16 KiB nodes, so a free node is of use wherever it lies.
+(Before the seven indexes moved to the engine, each needed runs of 8 adjacent nodes, and a pool cut down by snapshot deletes stopped
+taking writes with a quarter of its metadata space free.)
+
+**Admission.** Before an operation changes anything, it claims the most the next commit can write for it, and it is refused with
+`ENOSPC` when device 0 does not hold that. An operation that adds metadata must also leave the nodes that a delete takes, of a file in any
+dataset or of a snapshot, so a full pool can always be cut down. No commit fails for space
+(`docs/reference/31-durability-commit.md`, 31.2.3).
 
 ---
 
@@ -700,13 +703,7 @@ result.
 
 ### 16.2 Decided next
 
-**Admission in single nodes.** All trees are on the engine (3.5), so nothing needs adjacent nodes any more.
-The admission still counts the seven indexes in 128 KiB units, from when each was written whole. It is to count the nodes their next commit
-can write, as it does for a dataset's tree. That removes the metadata fragmentation of section 7 and the caps on allocator ranges and
-datasets. In the same model as section 7 it reaches 1220, 773, 586, 453 commits per cycle and stops near 0% free, assuming trees shrink as
-records go, which they do: the engine merges (section 4), and dirent, xattr and inode removals delete their records.
-
-**Unbounded dead lists** arrive with it (section 10).
+**Unbounded dead lists** (section 10).
 
 ### 16.3 Known defects
 

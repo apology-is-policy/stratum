@@ -211,64 +211,42 @@ the snapshot's root checksum, so a scan that completes read the
 snapshot's own records. After the collect the send reads only data
 blocks, which the pins keep.
 
-### Commit placement, the floor and the available view (OPEN-BUGS (bn))
+### A commit's available view and its floor (OPEN-BUGS (bn))
 
 The fs admits every metadata op against what device 0's bootstrap can
 give the next commit (31-durability-commit.md section 31.2.3), so the
-bootstrap states it exactly:
+bootstrap states it exactly. Every node is a reservation of its own, so a count
+of nodes says it all:
 
-- `stm_bootstrap_avail(a, next_target_gen, &nodes, &groups, &holes)`:
-  inside an armed commit window, the nodes and whole groups (eight
-  aligned nodes, one bitmap byte, all available) the commit may still
-  reserve; outside one, what a commit targeting `next_target_gen` starts
-  with -- a node is available when its bit is clear or it is PENDING
-  below the target. `holes` counts the clear nodes in groups that are not
-  whole. Outside a window the view is rebuilt in place, so the caller
-  excludes commits, as for a reserve.
-- Placement inside an armed window keeps whole groups for the units the
-  commit still needs: a one-node reserve takes a free node from a partly
-  used group before it breaks a whole one, and an eight-node reserve
-  takes a run across two partly used groups, then an aligned group,
-  before any other run. So `s` one-node and `u` eight-node reserves break
-  at most `u + ceil(max(0, s - holes) / 8)` whole groups, the inequality
-  admission's group check uses. A count of partly used groups
-  (`avail_partial`) gates the scans, so placement in a nearly full area
-  scans no whole bitmap (4000 singles at 458,752 nodes: 0.11 ms, against
-  24 ms before).
-- `stm_bootstrap_commit_fill(a)`: the armed commit's one-node reserves take
-  the PENDING nodes of groups not whole too before they break a whole one,
-  waiting for the readers that pin them as a full reserve does. Then every
-  available node of a group not whole is a hole, `nodes - 8 * groups` of
-  them. A commit does not do so of itself: those nodes are the last commit's
-  frees, which the uberblock before it still names, and it leaves them alone
-  one commit longer where it has the groups to.
-- `stm_bootstrap_commit_set_floor(a, nodes, groups)`: a reserve that would
-  leave fewer than `nodes` available nodes, or fewer than `groups` whole
-  groups, refuses with `STM_ENOSPC`, before any wait for reuse. A floored
-  commit (`stm_sync_commit_floored`) sets it to the deletes' reserve, so a
-  commit that grows metadata never takes the room a later delete needs.
-  `_begin`, `_finalize` and `_cancel` reset it to 0.
-- `stm_bootstrap_held_units`: the units commit windows reserved since
-  open, or a load found (`stm_bootstrap_hold_unit`), and still hold, and how
-  many are aligned -- store copies, each freed by the commit that next
-  rewrites its store; admission's reserve credits them. Without the loaded
-  ones a full pool admitted up to a group a store less after a mount than
-  before it, a rollback and an unlink under a snapshot among what it refused.
-- `stm_bootstrap_free_credit(a, paddrs, n, &nodes, &groups)`: what
-  freeing the one-node reservations at `paddrs` (duplicates allowed) would
-  give the commit after the one that frees them, beyond what it has
-  anyway -- the nodes allocated now and in no PENDING entry, each once,
-  and the whole groups all eight of whose nodes are such nodes (a short
-  last group never counts). A group that also holds a node available now
-  is not counted, as the freeing commit's own reserves may take that node.
-  Read-only, into scratch bitmaps; `STM_ENOMEM` leaves both counts 0. A
-  snapshot rollback's admission credits its second commit's frees with it
-  (31.2.3).
-- `stm_bootstrap_freed_gain(a, free_gen, paddrs, n, &nodes, &groups)`: the
-  counterpart after the frees -- the nodes of `paddrs` now in a PENDING
-  entry stamped `free_gen`, and the whole groups all eight of whose nodes
-  are such nodes. The rollback holds its credit to this once its frees are
-  done.
+- `stm_bootstrap_avail(a, next_target_gen)`: inside an armed commit window,
+  the nodes the commit may still reserve; outside one, what a commit
+  targeting `next_target_gen` starts with -- a node is available when its
+  bit is clear or it is PENDING below the target. A commit takes the
+  clear ones first, and those the last commit freed only when none is left
+  (the uberblock before that one names them still). Inside a window the count
+  is kept: a reserve takes from it, and so does a node freed anew at the
+  window's stamp or whose free is taken back, where it counted before. Test
+  builds count afresh as the window ends. Outside a window the caller excludes
+  commits, as for a reserve.
+- `stm_bootstrap_commit_set_floor(a, nodes)`: a reserve that would leave
+  fewer than `nodes` available refuses with `STM_ENOSPC`, before any wait for
+  reuse. A floored commit (`stm_sync_commit_floored`) sets it, so a commit that
+  grows metadata never takes the room a later delete needs. `_begin`,
+  `_finalize` and `_cancel` reset it to 0.
+- `stm_bootstrap_free_credit(a, paddrs, n, &nodes)`: what freeing the
+  one-node reservations at `paddrs` (duplicates allowed) would give the
+  commit after the one that frees them, beyond what it has anyway: the nodes
+  allocated now and in no PENDING entry, each once. Read-only; `STM_ENOMEM`
+  leaves the count 0. A snapshot rollback's admission credits its second
+  commit's frees with it (31.2.3).
+- `stm_bootstrap_freed_gain(a, free_gen, paddrs, n, &nodes)`: the counterpart
+  after the frees, the nodes of `paddrs` now in a PENDING entry stamped
+  `free_gen`. The rollback holds its credit to this once its frees are done.
+
+A bit for each node says whether it is in a PENDING entry (`pending_map`, in
+memory alone). A free walks the list only where the bit is set, to find the
+entry it repeats: a commit frees thousands of nodes one by one, and the walk
+for each was the square of that.
 
 ### Mount-time reconcile (#791)
 

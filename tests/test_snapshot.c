@@ -2097,10 +2097,6 @@ STM_TEST(snapshot_ids_come_in_order_after_a_load) {
     unlink(spp_tmp_path);
 }
 
-/* What a snapshot's three lists hold, in the bytes the store writes. */
-enum { SL_FULL = 8u * STM_SNAP_DEAD_LIST_MAX + 32u * STM_SNAP_COLD_DEAD_LIST_MAX +
-                 8u * STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX };
-
 /* Fill the lists of dataset 1's newest snapshot; `at` keeps the entries apart. */
 static void sl_fill(stm_snapshot_index *idx, uint32_t at)
 {
@@ -2123,46 +2119,53 @@ static void sl_fill(stm_snapshot_index *idx, uint32_t at)
     STM_ASSERT_ERR(c, STM_ENOSPC);
 }
 
-/* The store grows by no more than the room its lists had: each dataset's newest
- * snapshot's, and after a delete of that one the older one's. */
-STM_TEST(snap_store_bytes_say_what_the_lists_can_take) {
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    uint64_t b0 = 0, b1 = 0, max = 0, room = 99, a = 0, c = 0, d = 0;
+/* However much goes on a dataset's lists between two commits, it is one record of
+ * the store that gets longer: the newest snapshot's. The room asked for one covers
+ * all three lists filled, and after a delete of that snapshot the older one's. */
+STM_TEST(snapshot_full_lists_cost_what_one_record_does) {
+    const stm_tree_image_claim one = { .adds = 1u }, two = { .adds = 1u,
+                                                             .edits = 1u };
+    spp_make_tmp("price");
+    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
+    spp_open_fresh(&d, &b);
+    stm_snapshot_index *idx = spp_index(d, b);
+    uint64_t a = 0, c = 0, paddr = 0;
+    uint8_t cs[32];
     bool sf = false;
-    STM_ASSERT_OK(stm_snapshot_index_store_bytes(idx, &b0, &max, &room));
-    STM_ASSERT_EQ(room, 0u);
+    stm_tree_image_size z, now;
     STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &a));
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0xA001, &sf));
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(idx, 1, 0xA002,
-                                                               &sf));
-    STM_ASSERT_OK(stm_snapshot_index_store_bytes(idx, &b0, &max, &room));
-    STM_ASSERT_EQ(room, SL_FULL - 16u);
-
-    /* The next one takes what is dropped from here on. */
     STM_ASSERT_OK(stm_snapshot_create(idx, 1, "c", 0, 0, NULL, 0, &c));
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0xC001, &sf));
-    STM_ASSERT_OK(stm_snapshot_create(idx, 2, "d", 0, 0, NULL, 0, &d));
-    STM_ASSERT_OK(stm_snapshot_index_store_bytes(idx, &b0, &max, &room));
-    STM_ASSERT_EQ(room, 2u * SL_FULL - 8u);
+    STM_ASSERT_OK(spp_commit(idx, 1, &paddr, cs));
 
+    STM_ASSERT_OK(stm_snapshot_index_measure(idx, &z));
+    STM_ASSERT_TRUE(z.records == 2u && z.due == 0u && !z.all);
+    /* A dataset with no snapshot keeps nothing: the caller frees it. */
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 2, 0xD001, &sf));
+    STM_ASSERT_TRUE(sf);
+    sl_fill(idx, 0x1000u);
+    STM_ASSERT_OK(stm_snapshot_index_measure(idx, &now));
+    STM_ASSERT_EQ(now.due, 1u);
+    STM_ASSERT_OK(spp_commit(idx, 2, &paddr, cs));
+    STM_ASSERT_OK(stm_snapshot_index_measure(idx, &now));
+    STM_ASSERT_EQ(now.last_keys, 1u);
+    STM_ASSERT_TRUE(now.last_nodes > 0u &&
+                    now.last_nodes <= stm_tree_image_size_bound(&z, &one));
+
+    z = now;
     uint64_t *f = NULL, *bf = NULL;
     uint8_t *cf = NULL;
     size_t fn = 0, cn = 0, bn = 0;
     STM_ASSERT_OK(stm_snapshot_delete(idx, c, &f, &fn, &cf, &cn, &bf, &bn));
     free(f); free(cf); free(bf);
     sl_fill(idx, 0x100000u);
-    STM_ASSERT_OK(stm_snapshot_index_store_bytes(idx, &b1, &max, &room));
-    STM_ASSERT_TRUE(b1 <= b0 + SL_FULL - 8u);
-    STM_ASSERT_EQ(room, SL_FULL);               /* dataset 2's alone */
-
-    /* Nor by more than what stands and one entry's most, with a new one. */
-    b0 = b1;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "e", 0, 0, NULL, 0, &c));
-    sl_fill(idx, 0x200000u);
-    STM_ASSERT_OK(stm_snapshot_index_store_bytes(idx, &b1, &max, &room));
-    STM_ASSERT_TRUE(b1 <= b0 + max);
+    STM_ASSERT_OK(spp_commit(idx, 3, &paddr, cs));
+    STM_ASSERT_OK(stm_snapshot_index_measure(idx, &now));
+    STM_ASSERT_TRUE(now.records == 1u && now.last_keys == 2u);
+    STM_ASSERT_TRUE(now.last_nodes <= stm_tree_image_size_bound(&z, &two));
     stm_snapshot_index_close(idx);
+    stm_bootstrap_close(b);
+    stm_bdev_close(d);
+    unlink(spp_tmp_path);
 }
 
 /* The longest record there is lies outside its leaf. It is written, rewritten,

@@ -70,8 +70,15 @@ Between the final uberblock and the next commit the replaced nodes are pending
 in memory only. After a crash there the mount finds them allocated and unnamed,
 and its reconcile frees them (`05-bootstrap-alloc.md`).
 
-`stm_tree_image_bound` answers how many nodes the next flush can reserve, for the
-admission; a flush that has to write the tree anew needs more and fails without.
+For the admission, `stm_tree_image_measure` takes an image's size once -- the shape
+of its durable tree, its records, the keys due, and what a record takes at most --
+and two pure functions price a claim on it: `stm_tree_image_size_bound`, the nodes
+the next flush can reserve, and `stm_tree_image_size_after`, the size then and by
+how many nodes the image grew. A claim counts records of two kinds, *adds* (made, or
+longer) and *edits* (gone, or changed and no longer): only a leaf that grows can
+split. A leaf is priced by the bytes a record takes of it at most, which one just
+short of spilling takes, and a record that spills by its blocks besides. A flush that
+has to write the tree anew for a leaf it cannot read needs more, and fails without.
 
 ## 33.4 Memory
 

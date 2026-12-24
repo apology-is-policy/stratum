@@ -2106,12 +2106,12 @@ static unsigned fo_fit_after(const char *tag, bool together)
         STM_ASSERT_OK(stm_fs_commit(x.fs));
     }
     STM_ASSERT_OK(stm_bootstrap_stats_get(b, &now));
-    const uint64_t filled = now.early_filled_nodes - was.early_filled_nodes;
+    const uint64_t back = now.early_reclaimed_nodes - was.early_reclaimed_nodes;
     fprintf(stderr, "    %s: %u creates, %llu nodes taken back early\n", tag,
-            made, (unsigned long long)filled);
-    /* Holes the last commit freed let them in, so the commits took them. */
+            made, (unsigned long long)back);
+    /* Nodes the last commit freed let them in, so the commits took them. */
     STM_ASSERT_TRUE(made >= 8u && made < (unsigned)MOST);
-    STM_ASSERT_TRUE(filled > 0u);
+    STM_ASSERT_TRUE(back > 0u);
     fo_remount(&x);
     for (unsigned i = 0; i < made; i++) {
         snprintf(nm, sizeof nm, "late-%u", i);
@@ -2953,14 +2953,13 @@ STM_TEST(fs_an_op_beside_a_drop_that_fails_answers) {
 /* Whether the pool as a commit leaves it holds the removes' reserve. */
 static bool fo_reserve_stands(const fo *x)
 {
-    uint64_t rn = 0, rg = 0, an = 0, ag = 0;
+    uint64_t rn = 0, an = 0;
     STM_ASSERT_OK(stm_fs_commit(x->fs));
-    stm_fs_deletes_reserve_for_test(x->fs, &rn, &rg, &an, &ag);
-    if (rn > an || rg > ag)
-        fprintf(stderr, "reserve %llu / %llu, available %llu / %llu\n",
-                (unsigned long long)rn, (unsigned long long)rg,
-                (unsigned long long)an, (unsigned long long)ag);
-    return rn <= an && rg <= ag;
+    stm_fs_deletes_reserve_for_test(x->fs, &rn, &an);
+    if (rn > an)
+        fprintf(stderr, "reserve %llu, available %llu\n",
+                (unsigned long long)rn, (unsigned long long)an);
+    return rn <= an;
 }
 
 static stm_status fo_reserve_hook(uint64_t ino, void *arg)
@@ -3225,8 +3224,8 @@ STM_TEST(fs_a_fallocate_leaves_a_snapshots_small_file_alone) {
     fo_down(&x);
 }
 
-/* A full area takes the same after a mount as before it: the copies of the
- * stores the mount loaded are the pool's, like those a commit wrote. */
+/* A full area takes the same after a mount as before it: the nodes of the images
+ * a mount loaded are counted like those a commit wrote. */
 static unsigned fo_wall(const char *tag, bool mount)
 {
     fo x = fo_up(tag, UINT64_C(4) * 1024u * 1024u);
@@ -3250,13 +3249,12 @@ STM_TEST(fs_a_full_area_admits_as_much_after_a_mount) {
     STM_ASSERT_EQ(fo_wall("fo_wall_mounts", true), stays);
 }
 
-/* The nodes taken back early by 64 commits of an area with room. Each file
- * adds nodes, so most commits run out of clear holes and break a group. */
-static uint64_t fo_early_with_room(bool fill)
-{
+/* A commit that finds free nodes leaves the last one's frees alone: the uberblock
+ * before that one names them still. (In a full area it takes them: the files
+ * freed together above.) */
+STM_TEST(fs_a_commit_with_room_reuses_nothing_early) {
     static const uint8_t val[FO_WEIGHT];
     fo x = fo_up("fo_roomy", 0);
-    stm_fs_fill_commits_for_test(x.fs, fill);
     stm_bootstrap *b = stm_alloc_bootstrap(
         stm_sync_alloc(stm_fs_sync_for_test(x.fs), 0));
     char nm[32];
@@ -3275,16 +3273,8 @@ static uint64_t fo_early_with_room(bool fill)
         STM_ASSERT_OK(stm_fs_commit(x.fs));
     }
     STM_ASSERT_OK(stm_bootstrap_stats_get(b, &st));
+    STM_ASSERT_EQ(st.early_reclaimed_nodes, 0u);
     fo_down(&x);
-    return st.early_reclaimed_nodes;
-}
-
-/* A commit with whole groups to spare leaves the last one's frees alone: the
- * uberblock before that one names them still. Told to fill, the same commits
- * take some. */
-STM_TEST(fs_a_commit_with_room_reuses_nothing_early) {
-    STM_ASSERT_TRUE(fo_early_with_room(true) > 0u);
-    STM_ASSERT_EQ(fo_early_with_room(false), 0u);
 }
 
 /* ------------------------------------------------------------------ */

@@ -17434,14 +17434,14 @@ stm_status stm_fs_destroy_dataset(stm_fs *fs, uint64_t dataset_id,
     rep.unreadable_record_nodes = xs.unreadable_nodes;
     rep.undecodable_records = xs.undecodable_records;
 
-    /* A run or a chunk per record, its own record, its keys (few of all that
-     * there are, and none grows), and a clone's origin's: the hold it gives
-     * back, and what goes on that snapshot's lists. */
+    /* A run or a chunk per record, its own record, its keys, and a clone's
+     * origin's: the hold it gives back, and what goes on that snapshot's
+     * lists. */
     const stm_sync_store_growth g = {
         .data_drops    = fs_sat_add(recs.n_hot, recs.n_cold),
         .dataset_edits = 1u,
         .snapshots     = de.origin_snap_id != STM_DATASET_NO_ORIGIN ? 2u : 0u,
-        .key_edits     = UINT64_MAX,
+        .key_edits     = stm_sync_dataset_key_count(fs->sync, dataset_id),
     };
     s = fs_admit_growth_ex(fs, &g);
     if (s != STM_OK) {

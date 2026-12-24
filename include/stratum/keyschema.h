@@ -206,6 +206,9 @@ stm_status stm_keyschema_lookup_current(const stm_keyschema *ks,
  */
 size_t stm_keyschema_count(const stm_keyschema *ks);
 
+/* How many of them are `dataset_id`'s, whatever their state. */
+size_t stm_keyschema_dataset_count(const stm_keyschema *ks, uint64_t dataset_id);
+
 /* ========================================================================= */
 /* Rotation + retired-key sweeper (P4-4c, ARCH §7.7.2).                       */
 /* ========================================================================= */

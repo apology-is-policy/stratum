@@ -122,6 +122,7 @@ typedef struct {
     uint64_t            gen;
     uint32_t            rng;
     uint32_t            next_ver;
+    stm_tree_image_claim claim;     /* what ti_set did since this was cleared */
 } ti_env;
 
 static char ti_path[256];
@@ -173,9 +174,16 @@ static void ti_close(ti_env *e)
 
 static void ti_set(ti_env *e, uint32_t id, bool there)
 {
+    static uint8_t v[TI_VAL_MAX];
     uint8_t key[8];
     ti_key(id, key);
+    const bool   had = e->x->ver[id] != 0;
+    const size_t was = had ? ti_value(id, e->x->ver[id], v) : 0u;
     e->x->ver[id] = there ? e->next_ver++ : 0u;
+    if (there && (!had || ti_value(id, e->x->ver[id], v) > was))
+        e->claim.adds++;
+    else
+        e->claim.edits++;
     stm_tree_image_touch(&e->im, key);
 }
 
@@ -633,9 +641,15 @@ STM_TEST(tree_image_random_lives) {
              passed_by = 0;
     uint64_t worst = 0;
     for (uint32_t round = 0; round < rounds; round++) {
+        /* Priced as the admission does, before the change and with a claim on
+         * it, or after it with none. */
+        const bool ahead = ti_rand(&e, 2) == 0;
+        stm_tree_image_size z;
+        if (ti_rand(&e, 40) == 0) stm_tree_image_touch_all(&e.im);
+        e.claim = (stm_tree_image_claim){0};
+        if (ahead) STM_ASSERT_OK(stm_tree_image_measure(&e.im, TI_VAL_MAX, &z));
         uint32_t size = ti_rand(&e, 10);
         ti_change(&e, size < 6u ? 1u + ti_rand(&e, 8) : 1u + ti_rand(&e, 900));
-        if (ti_rand(&e, 40) == 0) stm_tree_image_touch_all(&e.im);
 
         uint32_t what = ti_rand(&e, 20);
         if (what == 0) {                        /* the commit has no such device */
@@ -651,12 +665,15 @@ STM_TEST(tree_image_random_lives) {
         }
         bool bad = what == 2 && e.im.nodes.n > 0;
         if (bad) ti_damage(&e, ti_rand(&e, (uint32_t)e.im.nodes.n), ti_rand(&e, 2));
-        stm_tree_image_size z;
-        STM_ASSERT_OK(stm_tree_image_measure(&e.im, TI_VAL_MAX, &z));
-        static const stm_tree_image_claim nothing;
-        const uint64_t bound = stm_tree_image_size_bound(&z, &nothing);
+        if (!ahead) {
+            STM_ASSERT_OK(stm_tree_image_measure(&e.im, TI_VAL_MAX, &z));
+            e.claim = (stm_tree_image_claim){0};
+        }
+        const uint64_t bound = stm_tree_image_size_bound(&z, &e.claim);
+        const uint64_t keys  = z.all ? UINT64_MAX
+                                     : z.due + e.claim.adds + e.claim.edits;
         stm_tree_image_size after;
-        const uint64_t more = stm_tree_image_size_after(&z, &nothing, &after);
+        const uint64_t more = stm_tree_image_size_after(&z, &e.claim, &after);
         const size_t had = e.im.nodes.n;
         bool fail = what >= 3 && what < 7;
         uint32_t fired = stm_bdev_inject_fired_count(e.d);
@@ -671,7 +688,9 @@ STM_TEST(tree_image_random_lives) {
         } else {
             STM_ASSERT_TRUE(bad || !e.im.rebuilt);
             if (e.im.rebuilt) rebuilt++;
-            else STM_ASSERT_TRUE(e.im.fresh.n <= bound);
+            else STM_ASSERT_TRUE(e.im.fresh.n <= bound &&
+                                 e.im.last_nodes == e.im.fresh.n &&
+                                 e.im.last_keys <= keys);
             if (!e.im.rebuilt && bound > 0 && e.im.fresh.n * 100u / bound > worst)
                 worst = e.im.fresh.n * 100u / bound;
             if (ti_rand(&e, 3) == 0) ti_change(&e, 1u + ti_rand(&e, 60));
@@ -710,6 +729,34 @@ STM_TEST(tree_image_random_lives) {
            (unsigned long long)worst);
     STM_ASSERT_TRUE(landed > 0 && aborted > 0 && failed > 0 && rebuilt > 0 &&
                     crashed > 0 && passed_by > 0);
+    ti_close(&e);
+}
+
+/* However many records go, or change and get no longer, the image has no more
+ * nodes for it: the price says so, and so does the tree. Made longer, or made at
+ * all, they may cost some. */
+STM_TEST(tree_image_edits_grow_nothing) {
+    ti_env e;
+    ti_open(&e, "edits", 9u);
+    for (uint32_t id = 0; id < TI_KEYS; id++) ti_set(&e, id, true);
+    ti_commit(&e);
+    for (uint32_t round = 0; round < 6u; round++) {
+        stm_tree_image_size z, after;
+        STM_ASSERT_OK(stm_tree_image_measure(&e.im, TI_VAL_MAX, &z));
+        e.claim = (stm_tree_image_claim){0};
+        for (uint32_t id = round; id < TI_KEYS; id += 7u)
+            if (e.x->ver[id] != 0) ti_set(&e, id, false);
+        STM_ASSERT_TRUE(e.claim.adds == 0u && e.claim.edits > 0u);
+        const size_t had = e.im.nodes.n;
+        STM_ASSERT_EQ(stm_tree_image_size_after(&z, &e.claim, &after), 0u);
+        STM_ASSERT_EQ(after.records, z.records);
+        const uint64_t bound = stm_tree_image_size_bound(&z, &e.claim);
+        ti_commit(&e);
+        STM_ASSERT_TRUE(e.im.nodes.n <= had);
+        STM_ASSERT_TRUE(e.im.last_nodes > 0u && e.im.last_nodes <= bound);
+        const stm_tree_image_claim made = { .adds = e.claim.edits };
+        STM_ASSERT_TRUE(stm_tree_image_size_after(&z, &made, &after) > 0u);
+    }
     ti_close(&e);
 }
 

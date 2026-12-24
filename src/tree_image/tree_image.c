@@ -646,6 +646,14 @@ stm_status stm_tree_image_measure(stm_tree_image *im, size_t val_max,
     return STM_OK;
 }
 
+/* No more records than there are, and those made, are written out of line. */
+static uint64_t spill_of(const stm_tree_image_size *z,
+                         const stm_tree_image_claim *c, uint64_t keys)
+{
+    const uint64_t most = sat_add(z->records, c->adds);
+    return sat_mul(keys < most ? keys : most, z->rec_spill);
+}
+
 /* An edit counts as a delete does: it adds no byte to its leaf, and only a leaf
  * that grows splits. */
 static stm_btree_engine_claim claim_of(const stm_tree_image_size *z,
@@ -656,7 +664,7 @@ static stm_btree_engine_claim claim_of(const stm_tree_image_size *z,
         .puts      = puts,
         .dels      = c->edits,
         .put_bytes = sat_mul(puts, z->rec_bytes),
-        .spill     = sat_mul(sat_add(puts, c->edits), z->rec_spill),
+        .spill     = spill_of(z, c, sat_add(puts, c->edits)),
     };
 }
 
@@ -688,7 +696,7 @@ uint64_t stm_tree_image_size_after(const stm_tree_image_size *z,
     const uint64_t more = sat_add(after.debt.leaves - z->debt.leaves,
                                   after.debt.internal - z->debt.internal);
     *out = after;
-    return sat_add(more, sat_mul(ec.puts, z->rec_spill));
+    return sat_add(more, spill_of(z, c, ec.puts));
 }
 
 typedef struct {
