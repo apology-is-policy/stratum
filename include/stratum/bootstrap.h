@@ -36,9 +36,7 @@
  *
  * A NODE (STM_BOOTSTRAP_NODE_BLOCKS = 4 blocks, 16 KiB) is the bitmap
  * quantum and the minimum reservation — the COW B+tree node size from
- * Phase 9.6 §3.4. The 128-KiB btnode reservation used by btree_store /
- * keyschema / repair_log is STM_BOOTSTRAP_UNIT_BLOCKS = 8 nodes — still a
- * valid reservation multiple, no longer the bitmap granularity.
+ * Phase 9.6 §3.4, and what every metadata tree reserves.
  *
  * Deferred-free semantics mirror `specs/allocator.tla` exactly:
  *
@@ -96,13 +94,6 @@ typedef struct stm_bdev stm_bdev;   /* forward from block.h */
  * the minimum reservation quantum: every stm_bootstrap_reserve / _free
  * `nblocks` argument must be a nonzero multiple of STM_BOOTSTRAP_NODE_BLOCKS. */
 #define STM_BOOTSTRAP_NODE_BLOCKS     4u
-
-/* The 128-KiB btnode reservation size = 8 nodes. The whole-tree-rebuild
- * btree_store (the keyschema with it) and the single-node repair_log reserve
- * one STM_BOOTSTRAP_UNIT_BLOCKS run per 128-KiB btnode. It is no longer the
- * bitmap granularity — that is STM_BOOTSTRAP_NODE_BLOCKS — but remains a
- * valid (8-node) reservation multiple. */
-#define STM_BOOTSTRAP_UNIT_BLOCKS     (8u * STM_BOOTSTRAP_NODE_BLOCKS)
 
 /* Default bootstrap pool size: max(64 MiB, device_size / 1024). ARCH §6.5.1. */
 #define STM_BOOTSTRAP_MIN_SIZE_BYTES  (UINT64_C(64) * 1024u * 1024u)
@@ -453,11 +444,10 @@ uint64_t stm_bootstrap_total_nodes(const stm_bootstrap *a);
  *
  * COMPLETENESS IS THE CALLER'S OBLIGATION: a live node left unmarked is freed
  * -> corruption. The bootstrap-backed trees that MUST all be walked: alloc
- * (per device) + alloc_roots + dataset-index + snapshot-index + cas (images,
- * tree_image.h, marked at NODE_BLOCKS) + keyschema + repair_log (btree_store
- * and single-node, marked at UNIT_BLOCKS) +
+ * (per device) + alloc_roots + dataset-index + snapshot-index + cas +
+ * keyschema + repair_log (images, tree_image.h) +
  * every present dataset's current content engine root AND every snapshot's
- * content engine root (btree_engine, marked at NODE_BLOCKS). Run the pass
+ * content engine root (btree_engine). Run the pass
  * before any reserve: the sweep cannot tell one made since the last commit
  * from an orphan. A free made since is pending, and _end keeps its nodes
  * allocated for the commit that releases it. Sequence: begin -> mark* -> end.
@@ -469,8 +459,7 @@ uint64_t stm_bootstrap_total_nodes(const stm_bootstrap *a);
  *
  * `nblocks` is the reserve span of the node at `paddr` -- a reserve sets
  * nblocks/NODE_BLOCKS consecutive bits and returns the FIRST node's paddr, so
- * mark must pass the SAME span the node was reserved at (UNIT_BLOCKS for the
- * btree_store/single-node trees, NODE_BLOCKS for engine nodes), symmetric with
+ * mark must pass the SAME span the node was reserved at, symmetric with
  * stm_bootstrap_free. Passing too small a span leaves the live tail unmarked
  * -> _end frees it -> corruption. Must be a nonzero multiple of NODE_BLOCKS. */
 STM_MUST_USE
@@ -502,10 +491,7 @@ void stm_bootstrap_reconcile_abort(stm_bootstrap *a);
 
 /* The reconcile sink the subsystem reconcile-mark accessors report through is
  * stm_reconcile_mark_fn (defined in stratum/types.h so every subsystem header
- * can declare its accessor). `nblocks` is the node's reserve span -- UNIT_BLOCKS
- * for the btree_store / single-node trees (keyschema / repair_log), NODE_BLOCKS
- * for engine nodes (per-dataset + per-snapshot content trees, the images of the
- * allocators, alloc_roots and the dataset, snapshot and cas indices). The
+ * can declare its accessor). `nblocks` is the node's reserve span. The
  * sync-layer driver implements it, routing each (paddr, nblocks) to the owning
  * device's bootstrap
  * via stm_bootstrap_reconcile_mark. */

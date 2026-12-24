@@ -665,6 +665,7 @@ static stm_btree_engine_claim claim_of(const stm_tree_image_size *z,
         .dels      = c->edits,
         .put_bytes = sat_mul(puts, z->rec_bytes),
         .spill     = spill_of(z, c, sat_add(puts, c->edits)),
+        .tail_bytes = c->tail ? z->rec_bytes : 0u,
     };
 }
 

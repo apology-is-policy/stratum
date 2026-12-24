@@ -845,7 +845,7 @@ typedef struct {
     le64    ub_snap_root_gen;                   /* 3120 :  8 */
 
     /* Extent-index tree root (P7-3, v12). Bptr to the
-     * btree_store-encoded, AEAD-encrypted Bε-tree under
+     * sealed engine tree (btree_engine.h) under
      * `ub_extent_root` on device 0. Keys: (le64 dataset_id || le64
      * ino || le64 offset). Values: 32-byte ARCH §11.6.1 record. The
      * tree's bp_kind is `STM_BPTR_KIND_EXTENT_TREE`. Zero before the
@@ -888,7 +888,7 @@ typedef struct {
     le64    ub_cas_index_root_gen;              /* 3280 :  8 */
 
     /* P8-POSIX-1b (v24): per-pool inode tree root. Bptr to the
-     * btree_store-encoded, AEAD-encrypted Bε-tree under
+     * sealed engine tree (btree_engine.h) under
      * `ub_inode_root` on device 0. Keys: 16 bytes
      * (le64 dataset_id || le64 ino). Values: 256-byte
      * stm_inode_value records (ARCH §11.3). The tree's bp_kind is
@@ -904,7 +904,7 @@ typedef struct {
     le64    ub_inode_root_gen;                  /* 3352 :  8 */
 
     /* P8-POSIX-2 (v25): per-pool dirent tree root. Bptr to the
-     * btree_store-encoded, AEAD-encrypted Bε-tree under
+     * sealed engine tree (btree_engine.h) under
      * `ub_dirent_root` on device 0. Keys: 24 bytes
      * (le64 dataset_id || le64 dir_ino || le64 hash_probe). Values:
      * variable-length 32 + name_len byte dirent records (ARCH §11.4,
@@ -917,7 +917,7 @@ typedef struct {
     le64    ub_dirent_root_gen;                 /* 3424 :  8 */
 
     /* P8-POSIX-6 (v26): per-pool xattr tree root. Bptr to the
-     * btree_store-encoded, AEAD-encrypted Bε-tree under
+     * sealed engine tree (btree_engine.h) under
      * `ub_xattr_root` on device 0. Keys: 24 bytes
      * (le64 dataset_id || le64 ino || le64 hash_probe). Values:
      * variable-length name_len + value_len byte xattr records (ARCH

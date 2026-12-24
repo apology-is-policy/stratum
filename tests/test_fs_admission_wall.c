@@ -186,6 +186,41 @@ STM_TEST(fs_a_full_metadata_area_can_still_be_cut_down) {
     unlink(g_key_path);
 }
 
+/* Unlink bn_fill's files, one of each directory from `first` on in turn, a
+ * commit after each, until one is refused, and stand at that one, file *j of
+ * directory *k; answers how many went. In turn, for the leaves are then all
+ * rewritten and none is emptied: under a snapshot each takes a node more. A
+ * round over all the directories copies the tree, and the next one is under a
+ * snapshot of its own, its id in `snaps`, so the area does fill up. */
+static unsigned bn_unlink_to_the_wall(stm_fs *fs, uint64_t ds, uint64_t root,
+                                      unsigned first, unsigned dirs, unsigned *k,
+                                      unsigned *j, uint64_t snaps[BN_PER_DIR],
+                                      unsigned *n_snaps)
+{
+    stm_status s = STM_OK;
+    unsigned went = 0;
+    for (; *j < BN_PER_DIR; (*j)++, *k = first) {
+        if (*k == first && *n_snaps == *j) {
+            char nm[8];
+            const int l = snprintf(nm, sizeof nm, "s%u", *j);
+            s = stm_fs_create_snapshot(fs, ds, nm, (size_t)l, &snaps[*j]);
+            if (s != STM_OK) break;
+            (*n_snaps)++;
+            STM_ASSERT_OK(stm_fs_commit(fs));   /* its record joins this one */
+        }
+        for (; *k < dirs; (*k)++) {
+            s = bn_unlink_one(fs, ds, root, *k, *j);
+            if (s == STM_ENOENT) continue;
+            if (s != STM_OK) break;
+            went++;
+            STM_ASSERT_OK(stm_fs_commit(fs));
+        }
+        if (s != STM_OK && s != STM_ENOENT) break;
+    }
+    STM_ASSERT_ERR(s, STM_ENOSPC);
+    return went;
+}
+
 /* OPEN-BUGS (bn) review round 1 F2: a delete in a snapshotted dataset frees
  * none of the nodes it rewrites (the snapshot holds them), so it grows the
  * metadata and is admitted only while the deletes' reserve stays free.
@@ -234,25 +269,14 @@ STM_TEST(fs_deletes_under_a_snapshot_keep_the_reserve) {
     }
     STM_ASSERT_OK(cr);
     STM_ASSERT_OK(stm_fs_commit(fs));
-    uint64_t snap = 0;
-    STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, "s", 1, &snap));
-    STM_ASSERT_OK(stm_fs_commit(fs));         /* its record joins this one */
 
-    /* One unlink per commit under the snapshot until one is refused. */
-    stm_status us = STM_OK;
-    unsigned under = 0, k = next, j = 0;
-    for (; k < dirs; k++) {
-        for (j = 0; j < BN_PER_DIR; j++) {
-            us = bn_unlink_one(fs, ds, root, k, j);
-            if (us == STM_ENOENT) { us = STM_OK; continue; }
-            if (us != STM_OK) break;
-            under++;
-            STM_ASSERT_OK(stm_fs_commit(fs));
-        }
-        if (us != STM_OK) break;
-    }
-    STM_ASSERT_ERR(us, STM_ENOSPC);
-    (void)under;
+    /* One unlink per commit under the snapshot until one is refused, before
+     * each delete beside it: the area stands at the wall each time. */
+    unsigned k = next, j = 0, n_snaps = 0;
+    uint64_t snaps[BN_PER_DIR];
+    const unsigned under = bn_unlink_to_the_wall(fs, ds, root, next, dirs, &k,
+                                                 &j, snaps, &n_snaps);
+    fprintf(stderr, "    %u unlinks under %u snapshots", under, n_snaps);
     for (unsigned u = 0; u < 2u; u++) {
         int l = snprintf(nm, sizeof nm, "u%u", u);
         STM_ASSERT_OK(stm_fs_unlink(fs, ds2, root2, (const uint8_t *)nm,
@@ -262,13 +286,19 @@ STM_TEST(fs_deletes_under_a_snapshot_keep_the_reserve) {
         fs = NULL;
         STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
         if (!fs) return;
-        /* still refused under the snapshot */
-        STM_ASSERT_ERR(bn_unlink_one(fs, ds, root, k, j), STM_ENOSPC);
+        /* What a mount leaves less to price lets in a few more at most. */
+        const unsigned more = bn_unlink_to_the_wall(fs, ds, root, next, dirs,
+                                                    &k, &j, snaps, &n_snaps);
+        fprintf(stderr, ", %u more%s", more, u == 1u ? "\n" : "");
+        STM_ASSERT_TRUE(more <= 4u);
     }
 
     size_t freed = 0;
-    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, &freed));
-    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_TRUE(n_snaps >= 1u);
+    for (unsigned i = 0; i < n_snaps; i++) {
+        STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snaps[i], &freed));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+    }
     for (; next < dirs; next++) {
         STM_ASSERT_OK(bn_drop_dir(fs, ds, root, next));
         STM_ASSERT_OK(stm_fs_commit(fs));

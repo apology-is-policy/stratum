@@ -54,26 +54,27 @@ static int collect_cb(const void *key, size_t key_len,
 
 /* -------------------------------------------------------------------------- */
 
+/* The codec takes any size; these tests take one with room for many entries. */
+#define TB_NODE (128u * 1024u)
+
 STM_TEST(btnode_size_constants) {
     STM_ASSERT_EQ(sizeof(stm_btnode_hdr), (size_t)STM_BTNODE_HDR_SIZE);
-    STM_ASSERT_EQ(STM_BTNODE_SIZE, 131072u);
     STM_ASSERT_EQ(STM_BTNODE_HDR_SIZE, 128u);
     STM_ASSERT_EQ(STM_BTNODE_CSUM_SIZE, 32u);
-    /* PAYLOAD_MAX = SIZE - HDR - CSUM = 131072 - 128 - 32 = 130912 */
-    STM_ASSERT_EQ(STM_BTNODE_PAYLOAD_MAX, 130912u);
+    STM_ASSERT_EQ(STM_BTNODE_PAYLOAD_CAP(131072u), 130912u);
 }
 
 STM_TEST(btnode_leaf_empty_roundtrip) {
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
+    uint8_t *buf = malloc(TB_NODE);
     STM_ASSERT(buf != NULL);
     if (!buf) return;
 
     STM_ASSERT_OK(stm_btnode_leaf_encode(NULL, 0,
                                           /*gen=*/42, /*tree_id=*/7,
-                                          buf, STM_BTNODE_SIZE));
+                                          buf, TB_NODE));
 
     stm_btnode_info info;
-    STM_ASSERT_OK(stm_btnode_peek(buf, STM_BTNODE_SIZE, &info));
+    STM_ASSERT_OK(stm_btnode_peek(buf, TB_NODE, &info));
     STM_ASSERT_EQ(info.kind,        STM_BTNODE_KIND_LEAF);
     STM_ASSERT_EQ(info.n_entries,   0u);
     STM_ASSERT_EQ(info.buffer_used, 0u);
@@ -81,12 +82,12 @@ STM_TEST(btnode_leaf_empty_roundtrip) {
     STM_ASSERT_EQ(info.gen,         42u);
     STM_ASSERT_EQ(info.tree_id,     7u);
 
-    STM_ASSERT_OK(stm_btnode_verify(buf, STM_BTNODE_SIZE));
+    STM_ASSERT_OK(stm_btnode_verify(buf, TB_NODE));
 
     /* Decode with a callback that counts invocations. */
     collect_ctx ctx = { .expected = NULL, .n_expected = 0,
                         .n_seen = 0, .ok = true };
-    STM_ASSERT_OK(stm_btnode_leaf_decode(buf, STM_BTNODE_SIZE,
+    STM_ASSERT_OK(stm_btnode_leaf_decode(buf, TB_NODE,
                                            &info, collect_cb, &ctx));
     STM_ASSERT_EQ(ctx.n_seen, 0u);
     STM_ASSERT_TRUE(ctx.ok);
@@ -95,7 +96,7 @@ STM_TEST(btnode_leaf_empty_roundtrip) {
 }
 
 STM_TEST(btnode_leaf_single_entry_roundtrip) {
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
+    uint8_t *buf = malloc(TB_NODE);
     STM_ASSERT(buf != NULL);
     if (!buf) return;
 
@@ -106,12 +107,12 @@ STM_TEST(btnode_leaf_single_entry_roundtrip) {
         .value = v, .value_len = 6,
     };
 
-    STM_ASSERT_OK(stm_btnode_leaf_encode(&e, 1, 99, 0, buf, STM_BTNODE_SIZE));
+    STM_ASSERT_OK(stm_btnode_leaf_encode(&e, 1, 99, 0, buf, TB_NODE));
 
     stm_btnode_info info;
     collect_ctx ctx = { .expected = &e, .n_expected = 1,
                         .n_seen = 0, .ok = true };
-    STM_ASSERT_OK(stm_btnode_leaf_decode(buf, STM_BTNODE_SIZE,
+    STM_ASSERT_OK(stm_btnode_leaf_decode(buf, TB_NODE,
                                            &info, collect_cb, &ctx));
     STM_ASSERT_EQ(info.n_entries, 1u);
     STM_ASSERT_EQ(info.gen,       99u);
@@ -122,7 +123,7 @@ STM_TEST(btnode_leaf_single_entry_roundtrip) {
 }
 
 STM_TEST(btnode_leaf_many_entries_roundtrip) {
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
+    uint8_t *buf = malloc(TB_NODE);
     STM_ASSERT(buf != NULL);
     if (!buf) return;
 
@@ -156,12 +157,12 @@ STM_TEST(btnode_leaf_many_entries_roundtrip) {
     }
 
     STM_ASSERT_OK(stm_btnode_leaf_encode(entries, N_ENTRIES, 0, 0,
-                                          buf, STM_BTNODE_SIZE));
-    STM_ASSERT_OK(stm_btnode_verify(buf, STM_BTNODE_SIZE));
+                                          buf, TB_NODE));
+    STM_ASSERT_OK(stm_btnode_verify(buf, TB_NODE));
 
     collect_ctx ctx = { .expected = entries, .n_expected = N_ENTRIES,
                         .n_seen = 0, .ok = true };
-    STM_ASSERT_OK(stm_btnode_leaf_decode(buf, STM_BTNODE_SIZE,
+    STM_ASSERT_OK(stm_btnode_leaf_decode(buf, TB_NODE,
                                            NULL, collect_cb, &ctx));
     STM_ASSERT_EQ(ctx.n_seen, N_ENTRIES);
     STM_ASSERT_TRUE(ctx.ok);
@@ -171,12 +172,12 @@ STM_TEST(btnode_leaf_many_entries_roundtrip) {
 }
 
 STM_TEST(btnode_leaf_oversize_payload_erange) {
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
+    uint8_t *buf = malloc(TB_NODE);
     STM_ASSERT(buf != NULL);
     if (!buf) return;
 
     /* One giant entry that exceeds PAYLOAD_MAX. */
-    size_t too_big = STM_BTNODE_PAYLOAD_MAX + 1;
+    size_t too_big = STM_BTNODE_PAYLOAD_CAP(TB_NODE) + 1;
     uint8_t *val = malloc(too_big);
     STM_ASSERT(val != NULL);
     if (!val) { free(buf); return; }
@@ -188,30 +189,30 @@ STM_TEST(btnode_leaf_oversize_payload_erange) {
     };
 
     STM_ASSERT_ERR(stm_btnode_leaf_encode(&e, 1, 0, 0,
-                                           buf, STM_BTNODE_SIZE),
+                                           buf, TB_NODE),
                    STM_ERANGE);
 
     free(buf); free(val);
 }
 
 STM_TEST(btnode_leaf_tamper_payload_detected) {
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
+    uint8_t *buf = malloc(TB_NODE);
     STM_ASSERT(buf != NULL);
     if (!buf) return;
 
     const char *k = "aaaa";
     const char *v = "bbbb";
     stm_btnode_entry e = { k, 4, v, 4 };
-    STM_ASSERT_OK(stm_btnode_leaf_encode(&e, 1, 0, 0, buf, STM_BTNODE_SIZE));
+    STM_ASSERT_OK(stm_btnode_leaf_encode(&e, 1, 0, 0, buf, TB_NODE));
 
     /* Flip a bit in the payload region. */
     buf[STM_BTNODE_HDR_SIZE + 9] ^= 0x01;
-    STM_ASSERT_ERR(stm_btnode_verify(buf, STM_BTNODE_SIZE), STM_ECORRUPT);
+    STM_ASSERT_ERR(stm_btnode_verify(buf, TB_NODE), STM_ECORRUPT);
 
     /* decode should also fail — csum check precedes callback. */
     collect_ctx ctx = { .expected = &e, .n_expected = 1,
                         .n_seen = 0, .ok = true };
-    STM_ASSERT_ERR(stm_btnode_leaf_decode(buf, STM_BTNODE_SIZE,
+    STM_ASSERT_ERR(stm_btnode_leaf_decode(buf, TB_NODE,
                                             NULL, collect_cb, &ctx),
                    STM_ECORRUPT);
     STM_ASSERT_EQ(ctx.n_seen, 0u);
@@ -220,61 +221,61 @@ STM_TEST(btnode_leaf_tamper_payload_detected) {
 }
 
 STM_TEST(btnode_leaf_tamper_csum_detected) {
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
+    uint8_t *buf = malloc(TB_NODE);
     STM_ASSERT(buf != NULL);
     if (!buf) return;
 
     const char *k = "k", *v = "v";
     stm_btnode_entry e = { k, 1, v, 1 };
-    STM_ASSERT_OK(stm_btnode_leaf_encode(&e, 1, 0, 0, buf, STM_BTNODE_SIZE));
+    STM_ASSERT_OK(stm_btnode_leaf_encode(&e, 1, 0, 0, buf, TB_NODE));
 
     /* Flip a bit in the trailing csum. */
-    buf[STM_BTNODE_SIZE - 1] ^= 0x80;
-    STM_ASSERT_ERR(stm_btnode_verify(buf, STM_BTNODE_SIZE), STM_ECORRUPT);
+    buf[TB_NODE - 1] ^= 0x80;
+    STM_ASSERT_ERR(stm_btnode_verify(buf, TB_NODE), STM_ECORRUPT);
 
     free(buf);
 }
 
 STM_TEST(btnode_peek_bad_magic) {
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
+    uint8_t *buf = malloc(TB_NODE);
     STM_ASSERT(buf != NULL);
     if (!buf) return;
 
-    STM_ASSERT_OK(stm_btnode_leaf_encode(NULL, 0, 0, 0, buf, STM_BTNODE_SIZE));
+    STM_ASSERT_OK(stm_btnode_leaf_encode(NULL, 0, 0, 0, buf, TB_NODE));
     /* Stomp magic. */
     buf[0] = 0xFF;
     stm_btnode_info info;
-    STM_ASSERT_ERR(stm_btnode_peek(buf, STM_BTNODE_SIZE, &info),
+    STM_ASSERT_ERR(stm_btnode_peek(buf, TB_NODE, &info),
                    STM_EBADVERSION);
 
     free(buf);
 }
 
 STM_TEST(btnode_peek_bad_version) {
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
+    uint8_t *buf = malloc(TB_NODE);
     STM_ASSERT(buf != NULL);
     if (!buf) return;
 
-    STM_ASSERT_OK(stm_btnode_leaf_encode(NULL, 0, 0, 0, buf, STM_BTNODE_SIZE));
+    STM_ASSERT_OK(stm_btnode_leaf_encode(NULL, 0, 0, 0, buf, TB_NODE));
     /* Bump version to 99 (we only support 1). */
     buf[8] = 99; buf[9] = 0; buf[10] = 0; buf[11] = 0;
     stm_btnode_info info;
-    STM_ASSERT_ERR(stm_btnode_peek(buf, STM_BTNODE_SIZE, &info),
+    STM_ASSERT_ERR(stm_btnode_peek(buf, TB_NODE, &info),
                    STM_EBADVERSION);
 
     free(buf);
 }
 
 STM_TEST(btnode_peek_bad_kind) {
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
+    uint8_t *buf = malloc(TB_NODE);
     STM_ASSERT(buf != NULL);
     if (!buf) return;
 
-    STM_ASSERT_OK(stm_btnode_leaf_encode(NULL, 0, 0, 0, buf, STM_BTNODE_SIZE));
+    STM_ASSERT_OK(stm_btnode_leaf_encode(NULL, 0, 0, 0, buf, TB_NODE));
     /* Set kind to 99 — out of range. */
     buf[16] = 99;
     stm_btnode_info info;
-    STM_ASSERT_ERR(stm_btnode_peek(buf, STM_BTNODE_SIZE, &info),
+    STM_ASSERT_ERR(stm_btnode_peek(buf, TB_NODE, &info),
                    STM_ECORRUPT);
 
     free(buf);
@@ -285,10 +286,10 @@ STM_TEST(btnode_truncated_buffer_erange) {
      * STM_BTNODE_MIN_SIZE (a header + csum, zero payload) is rejected
      * with STM_ERANGE — a small-but-valid node size is accepted (see
      * btnode_small_node_roundtrip). */
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
+    uint8_t *buf = malloc(TB_NODE);
     STM_ASSERT(buf != NULL);
     if (!buf) return;
-    STM_ASSERT_OK(stm_btnode_leaf_encode(NULL, 0, 0, 0, buf, STM_BTNODE_SIZE));
+    STM_ASSERT_OK(stm_btnode_leaf_encode(NULL, 0, 0, 0, buf, TB_NODE));
 
     stm_btnode_info info;
     STM_ASSERT_ERR(stm_btnode_peek(buf, STM_BTNODE_MIN_SIZE - 1, &info),
@@ -351,7 +352,7 @@ static int stop_after_first_cb(const void *k, size_t kl,
 }
 
 STM_TEST(btnode_leaf_decode_early_stop) {
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
+    uint8_t *buf = malloc(TB_NODE);
     STM_ASSERT(buf != NULL);
     if (!buf) return;
 
@@ -361,10 +362,10 @@ STM_TEST(btnode_leaf_decode_early_stop) {
         { "c", 1, "3", 1 },
     };
     STM_ASSERT_OK(stm_btnode_leaf_encode(entries, 3, 0, 0,
-                                           buf, STM_BTNODE_SIZE));
+                                           buf, TB_NODE));
 
     int n = 0;
-    STM_ASSERT_OK(stm_btnode_leaf_decode(buf, STM_BTNODE_SIZE,
+    STM_ASSERT_OK(stm_btnode_leaf_decode(buf, TB_NODE,
                                            NULL, stop_after_first_cb, &n));
     STM_ASSERT_EQ(n, 1);
 
@@ -426,7 +427,7 @@ static int child_collect_cb(const uint8_t bptr[STM_BTNODE_CHILD_BPTR_SIZE],
 }
 
 STM_TEST(btnode_internal_roundtrip_small) {
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
+    uint8_t *buf = malloc(TB_NODE);
     STM_ASSERT(buf != NULL);
     if (!buf) return;
 
@@ -447,15 +448,15 @@ STM_TEST(btnode_internal_roundtrip_small) {
     STM_ASSERT_OK(stm_btnode_internal_encode(pivots, 3,
                                                children, sizeof children,
                                                /*gen=*/77, /*tree_id=*/0,
-                                               buf, STM_BTNODE_SIZE));
+                                               buf, TB_NODE));
 
     stm_btnode_info info;
-    STM_ASSERT_OK(stm_btnode_peek(buf, STM_BTNODE_SIZE, &info));
+    STM_ASSERT_OK(stm_btnode_peek(buf, TB_NODE, &info));
     STM_ASSERT_EQ(info.kind,       STM_BTNODE_KIND_INTERNAL);
     STM_ASSERT_EQ(info.n_entries,  3u);
     STM_ASSERT_EQ(info.gen,        77u);
 
-    STM_ASSERT_OK(stm_btnode_verify(buf, STM_BTNODE_SIZE));
+    STM_ASSERT_OK(stm_btnode_verify(buf, TB_NODE));
 
     internal_ctx ctx = {
         .expected_pivots    = pivots,
@@ -465,7 +466,7 @@ STM_TEST(btnode_internal_roundtrip_small) {
         .n_children_seen    = 0,
         .ok                 = true,
     };
-    STM_ASSERT_OK(stm_btnode_internal_decode(buf, STM_BTNODE_SIZE, NULL,
+    STM_ASSERT_OK(stm_btnode_internal_decode(buf, TB_NODE, NULL,
                                                pivot_collect_cb,
                                                child_collect_cb,
                                                &ctx));
@@ -478,7 +479,7 @@ STM_TEST(btnode_internal_roundtrip_small) {
 
 STM_TEST(btnode_internal_zero_pivots_single_child) {
     /* N=0: no pivots, one child. Degenerate but valid. */
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
+    uint8_t *buf = malloc(TB_NODE);
     STM_ASSERT(buf != NULL);
     if (!buf) return;
 
@@ -489,10 +490,10 @@ STM_TEST(btnode_internal_zero_pivots_single_child) {
     STM_ASSERT_OK(stm_btnode_internal_encode(NULL, 0,
                                                child, sizeof child,
                                                0, 0,
-                                               buf, STM_BTNODE_SIZE));
+                                               buf, TB_NODE));
 
     stm_btnode_info info;
-    STM_ASSERT_OK(stm_btnode_peek(buf, STM_BTNODE_SIZE, &info));
+    STM_ASSERT_OK(stm_btnode_peek(buf, TB_NODE, &info));
     STM_ASSERT_EQ(info.n_entries, 0u);
 
     internal_ctx ctx = {
@@ -503,7 +504,7 @@ STM_TEST(btnode_internal_zero_pivots_single_child) {
         .n_children_seen    = 0,
         .ok                 = true,
     };
-    STM_ASSERT_OK(stm_btnode_internal_decode(buf, STM_BTNODE_SIZE, NULL,
+    STM_ASSERT_OK(stm_btnode_internal_decode(buf, TB_NODE, NULL,
                                                pivot_collect_cb,
                                                child_collect_cb,
                                                &ctx));
@@ -515,7 +516,7 @@ STM_TEST(btnode_internal_zero_pivots_single_child) {
 }
 
 STM_TEST(btnode_internal_bad_children_len) {
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
+    uint8_t *buf = malloc(TB_NODE);
     STM_ASSERT(buf != NULL);
     if (!buf) return;
 
@@ -525,14 +526,14 @@ STM_TEST(btnode_internal_bad_children_len) {
     STM_ASSERT_ERR(stm_btnode_internal_encode(&pv, 1,
                                                 children, sizeof children,
                                                 0, 0,
-                                                buf, STM_BTNODE_SIZE),
+                                                buf, TB_NODE),
                    STM_EINVAL);
 
     free(buf);
 }
 
 STM_TEST(btnode_internal_tamper_payload_detected) {
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
+    uint8_t *buf = malloc(TB_NODE);
     STM_ASSERT(buf != NULL);
     if (!buf) return;
 
@@ -541,11 +542,11 @@ STM_TEST(btnode_internal_tamper_payload_detected) {
     STM_ASSERT_OK(stm_btnode_internal_encode(&pv, 1,
                                                children, sizeof children,
                                                0, 0,
-                                               buf, STM_BTNODE_SIZE));
+                                               buf, TB_NODE));
 
     /* Flip a byte in one of the children. */
     buf[STM_BTNODE_HDR_SIZE + 4 + 1 + 10] ^= 0x02;
-    STM_ASSERT_ERR(stm_btnode_verify(buf, STM_BTNODE_SIZE), STM_ECORRUPT);
+    STM_ASSERT_ERR(stm_btnode_verify(buf, TB_NODE), STM_ECORRUPT);
 
     free(buf);
 }
@@ -553,7 +554,7 @@ STM_TEST(btnode_internal_tamper_payload_detected) {
 STM_TEST(btnode_internal_large_fanout_roundtrip) {
     /* 100 pivots of 8-byte keys + 101 children of 64 B each.
      * payload = 100 * (4 + 8) + 101 * 64 = 1200 + 6464 = 7664 bytes. */
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
+    uint8_t *buf = malloc(TB_NODE);
     STM_ASSERT(buf != NULL);
     if (!buf) return;
 
@@ -582,8 +583,8 @@ STM_TEST(btnode_internal_large_fanout_roundtrip) {
     STM_ASSERT_OK(stm_btnode_internal_encode(
         pivots, NP,
         children, (size_t)(NP + 1) * STM_BTNODE_CHILD_BPTR_SIZE,
-        0, 0, buf, STM_BTNODE_SIZE));
-    STM_ASSERT_OK(stm_btnode_verify(buf, STM_BTNODE_SIZE));
+        0, 0, buf, TB_NODE));
+    STM_ASSERT_OK(stm_btnode_verify(buf, TB_NODE));
 
     internal_ctx ctx = {
         .expected_pivots    = pivots,
@@ -593,7 +594,7 @@ STM_TEST(btnode_internal_large_fanout_roundtrip) {
         .n_children_seen    = 0,
         .ok                 = true,
     };
-    STM_ASSERT_OK(stm_btnode_internal_decode(buf, STM_BTNODE_SIZE, NULL,
+    STM_ASSERT_OK(stm_btnode_internal_decode(buf, TB_NODE, NULL,
                                                pivot_collect_cb,
                                                child_collect_cb,
                                                &ctx));
@@ -606,22 +607,22 @@ STM_TEST(btnode_internal_large_fanout_roundtrip) {
 }
 
 STM_TEST(btnode_internal_wrong_kind_rejected) {
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
+    uint8_t *buf = malloc(TB_NODE);
     STM_ASSERT(buf != NULL);
     if (!buf) return;
 
     /* Encode as leaf, then try to decode as internal. Wrong on-disk
      * kind is a data-integrity failure (R7c P2-3) → STM_ECORRUPT. */
-    STM_ASSERT_OK(stm_btnode_leaf_encode(NULL, 0, 0, 0, buf, STM_BTNODE_SIZE));
-    STM_ASSERT_ERR(stm_btnode_internal_decode(buf, STM_BTNODE_SIZE, NULL,
+    STM_ASSERT_OK(stm_btnode_leaf_encode(NULL, 0, 0, 0, buf, TB_NODE));
+    STM_ASSERT_ERR(stm_btnode_internal_decode(buf, TB_NODE, NULL,
                                                 NULL, NULL, NULL),
                    STM_ECORRUPT);
 
     /* Reverse: encode as internal, decode as leaf. */
     uint8_t child[STM_BTNODE_CHILD_BPTR_SIZE] = { 0 };
     STM_ASSERT_OK(stm_btnode_internal_encode(NULL, 0, child, sizeof child,
-                                               0, 0, buf, STM_BTNODE_SIZE));
-    STM_ASSERT_ERR(stm_btnode_leaf_decode(buf, STM_BTNODE_SIZE, NULL,
+                                               0, 0, buf, TB_NODE));
+    STM_ASSERT_ERR(stm_btnode_leaf_decode(buf, TB_NODE, NULL,
                                             collect_cb, NULL),
                    STM_ECORRUPT);
 

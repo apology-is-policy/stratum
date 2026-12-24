@@ -517,7 +517,7 @@ stm_status stm_dataset_clones_count_for_snap(const stm_dataset_index *idx,
 /* ========================================================================= */
 
 /*
- * The dataset index is persisted as a btree_store-encoded, AEAD-encrypted
+ * The dataset index is persisted as an image (tree_image.h), a sealed engine
  * tree under `ub_main_root`. The tree's keyspace mixes:
  *   - Dataset entries:       key = le64 dataset_id (≥ 1), value = packed entry.
  *   - Pool-property defaults: key = le64 0, value = STM_PROP_COUNT × le64

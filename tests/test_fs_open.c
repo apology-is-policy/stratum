@@ -2073,9 +2073,6 @@ static unsigned fo_fit_after(const char *tag, bool together)
     enum { N = 2, MOST = 200 };
     static const uint8_t val[FO_WEIGHT];
     fo x = fo_up(tag, UINT64_C(4) * 1024u * 1024u);
-    stm_bootstrap *b = stm_alloc_bootstrap(
-        stm_sync_alloc(stm_fs_sync_for_test(x.fs), 0));
-    stm_bootstrap_stats was = {0}, now = {0};
     uint64_t ino[N], got = 0;
     bool replaced = false;
     char nm[32];
@@ -2094,7 +2091,6 @@ static unsigned fo_fit_after(const char *tag, bool together)
     }
     for (unsigned i = 0; i < 2u; i++) STM_ASSERT_OK(stm_fs_commit(x.fs));
 
-    STM_ASSERT_OK(stm_bootstrap_stats_get(b, &was));
     unsigned made = 0;
     for (; made < (unsigned)MOST; made++) {
         snprintf(nm, sizeof nm, "late-%u", made);
@@ -2105,13 +2101,8 @@ static unsigned fo_fit_after(const char *tag, bool together)
         }
         STM_ASSERT_OK(stm_fs_commit(x.fs));
     }
-    STM_ASSERT_OK(stm_bootstrap_stats_get(b, &now));
-    const uint64_t back = now.early_reclaimed_nodes - was.early_reclaimed_nodes;
-    fprintf(stderr, "    %s: %u creates, %llu nodes taken back early\n", tag,
-            made, (unsigned long long)back);
-    /* Nodes the last commit freed let them in, so the commits took them. */
+    fprintf(stderr, "    %s: %u creates\n", tag, made);
     STM_ASSERT_TRUE(made >= 8u && made < (unsigned)MOST);
-    STM_ASSERT_TRUE(back > 0u);
     fo_remount(&x);
     for (unsigned i = 0; i < made; i++) {
         snprintf(nm, sizeof nm, "late-%u", i);
@@ -2131,6 +2122,61 @@ STM_TEST(fs_the_room_of_files_freed_together_is_found) {
     STM_ASSERT_TRUE(apart + together / 4u >= together);
 }
 
+/* What the last commit freed counts as room for the next, which takes it back
+ * when the free nodes do not do: a dataset that has most of a full area goes,
+ * and the files of the next commit take its place at once. */
+STM_TEST(fs_a_commit_takes_what_the_last_one_freed) {
+    enum { ATTRS = 350, MOST = 400 };
+    static const uint8_t val[FO_WEIGHT];
+    fo x = fo_up("fo_taken_back", UINT64_C(8) * 1024u * 1024u);
+    stm_bootstrap *b = stm_alloc_bootstrap(
+        stm_sync_alloc(stm_fs_sync_for_test(x.fs), 0));
+    stm_bootstrap_stats was = {0}, now = {0};
+    uint64_t ds = 0, root = 0, got = 0;
+    bool replaced = false;
+    char nm[32];
+    STM_ASSERT_OK(stm_fs_create_dataset(x.fs, 1, "most", &ds));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(x.fs, ds, 0755u, 0, 0, &root));
+    for (unsigned i = 0; i < (unsigned)ATTRS; i++) {
+        snprintf(nm, sizeof nm, "user.%u", i);
+        STM_ASSERT_OK(stm_fs_setxattr(x.fs, ds, root, FO_NAME(nm), val,
+                                      FO_WEIGHT, 0, &replaced));
+        if (i % 16u == 15u) STM_ASSERT_OK(stm_fs_commit(x.fs));
+    }
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    (void)fo_fill_meta(&x);
+    STM_ASSERT_OK(stm_fs_destroy_dataset(x.fs, ds, NULL));
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+
+    STM_ASSERT_OK(stm_bootstrap_stats_get(b, &was));
+    unsigned made = 0;
+    for (; made < (unsigned)MOST; made++) {
+        snprintf(nm, sizeof nm, "late-%u", made);
+        stm_status s = fo_create(&x, x.root, nm, &got);
+        if (s == STM_OK)
+            s = stm_fs_setxattr(x.fs, x.ds, got, FO_NAME("user.w"), val,
+                                FO_WEIGHT, 0, &replaced);
+        if (s != STM_OK) {
+            STM_ASSERT_ERR(s, STM_ENOSPC);
+            break;
+        }
+    }
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    STM_ASSERT_OK(stm_bootstrap_stats_get(b, &now));
+    const uint64_t back = now.early_reclaimed_nodes - was.early_reclaimed_nodes;
+    fprintf(stderr, "    %u files, %llu nodes free and %llu freed before, %llu "
+            "taken back\n", made, (unsigned long long)was.free_nodes,
+            (unsigned long long)was.pending_nodes, (unsigned long long)back);
+    STM_ASSERT_TRUE(made < (unsigned)MOST && made > was.free_nodes);
+    STM_ASSERT_TRUE(back > 0u);
+    fo_remount(&x);
+    for (unsigned i = 0; i < made; i++) {
+        snprintf(nm, sizeof nm, "late-%u", i);
+        STM_ASSERT_OK(fo_lookup(&x, nm, &got));
+    }
+    fo_down(&x);
+}
+
 /* ------------------------------------------------------------------ */
 /* An inode with more records than the pool has room to drop at once.   */
 /* ------------------------------------------------------------------ */
@@ -2140,10 +2186,8 @@ enum { FO_BIG = 1000, FO_BIG_AREA = 8 * 1024 * 1024 };
 static size_t fo_xattrs(const fo *x, uint64_t ino)
 {
     size_t n = 0;
-    uint64_t blocks = 0;
     STM_ASSERT_OK(stm_xattr_records_for_ino(
-        stm_sync_xattr_index(stm_fs_sync_for_test(x->fs)), x->ds, ino, &n,
-        &blocks));
+        stm_sync_xattr_index(stm_fs_sync_for_test(x->fs)), x->ds, ino, &n));
     return n;
 }
 
@@ -3250,8 +3294,8 @@ STM_TEST(fs_a_full_area_admits_as_much_after_a_mount) {
 }
 
 /* A commit that finds free nodes leaves the last one's frees alone: the uberblock
- * before that one names them still. (In a full area it takes them: the files
- * freed together above.) */
+ * before that one names them still. (One that finds too few takes them:
+ * fs_a_commit_takes_what_the_last_one_freed.) */
 STM_TEST(fs_a_commit_with_room_reuses_nothing_early) {
     static const uint8_t val[FO_WEIGHT];
     fo x = fo_up("fo_roomy", 0);

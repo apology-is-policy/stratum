@@ -7369,9 +7369,7 @@ static stm_status fs_clean_reused_ino_locked(stm_fs *fs, fs_txn *tx,
     /* Its deletes, admitted inside the create's span before the first;
      * the ino's pin holds every count still. */
     size_t nx = 0, nd = 0, ne = 0;
-    uint64_t blocks = 0;
-    stm_status s = stm_xattr_records_for_ino(xidx, dataset_id, ino, &nx,
-                                             &blocks);
+    stm_status s = stm_xattr_records_for_ino(xidx, dataset_id, ino, &nx);
     if (s == STM_OK) s = stm_dirent_records_for_dir(didx, dataset_id, ino, &nd);
     if (s == STM_OK) s = stm_extent_count_for_ino(eidx, dataset_id, ino, &ne);
     if (s == STM_OK)
@@ -8128,10 +8126,8 @@ static stm_status fs_claim_orphan_part(stm_fs *fs, uint64_t ds, uint64_t ino,
     uint8_t lo[STM_EXTENT_RECORD_KEY_BYTES], hi[STM_EXTENT_RECORD_KEY_BYTES];
     const uint32_t fmt = stm_load_le32(iv->si_mode) & (uint32_t)S_IFMT;
     stm_xattr_index *xidx = stm_sync_xattr_index(fs->sync);
-    uint64_t blocks = 0;
     *p = (fs_orphan_part){ .kind = FS_STEP_XATTR };
-    stm_status s = xidx ? stm_xattr_some_keys(xidx, ds, ino, max, lo, hi, &p->n,
-                                              &blocks)
+    stm_status s = xidx ? stm_xattr_some_keys(xidx, ds, ino, max, lo, hi, &p->n)
                         : STM_EINVAL;
     if (s == STM_OK && p->n == 0u && fmt == (uint32_t)S_IFDIR) {
         stm_dirent_index *didx = stm_sync_dirent_index(fs->sync);
@@ -8655,8 +8651,7 @@ static bool fs_freed_ino_unkeyed(stm_fs *fs, uint64_t ds, uint64_t ino)
     stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
     if (!xidx || !didx || !eidx) return false;
     size_t nx = 1, nd = 1, ne = 1;
-    uint64_t blocks = 0;
-    if (stm_xattr_records_for_ino(xidx, ds, ino, &nx, &blocks) != STM_OK ||
+    if (stm_xattr_records_for_ino(xidx, ds, ino, &nx) != STM_OK ||
         stm_dirent_records_for_dir(didx, ds, ino, &nd) != STM_OK ||
         stm_extent_count_for_ino_upto(eidx, ds, ino, 1u, &ne) != STM_OK)
         return false;
@@ -8760,8 +8755,7 @@ static stm_status fs_claim_free_drops(stm_fs *fs, uint64_t ds, uint64_t ino,
     stm_xattr_index *xidx = stm_sync_xattr_index(fs->sync);
     if (!xidx) return STM_EINVAL;
     size_t nx = 0;
-    uint64_t blocks = 0;
-    stm_status s = stm_xattr_records_for_ino(xidx, ds, ino, &nx, &blocks);
+    stm_status s = stm_xattr_records_for_ino(xidx, ds, ino, &nx);
     uint32_t mode = stm_load_le32(cv->si_mode);
     if (s == STM_OK && (mode & (uint32_t)S_IFMT) == (uint32_t)S_IFDIR) {
         stm_dirent_index *didx = stm_sync_dirent_index(fs->sync);

@@ -9,8 +9,7 @@ The allocators, the allocator roots, the dataset, snapshot and CAS indexes, the
 key schema and the repair log hold their whole content in memory. Lookups and changes never read the disk;
 what is on it is made of the memory at a commit and read once at a mount. Up to
 v37 each of them wrote its tree whole, in 128 KiB nodes, at every commit that
-found it changed (`btree_store`, `tree_home`). An image writes the 16 KiB nodes
-that changed, through the engine (`24-btree-engine.md`).
+found it changed. An image writes the 16 KiB nodes that changed, through the engine (`24-btree-engine.md`).
 
 All seven have moved (v38). A device's allocator has its image in that device's
 own bootstrap pool, the other six in device 0's.

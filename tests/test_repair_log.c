@@ -403,15 +403,29 @@ STM_TEST(repair_log_refuses_a_counter_set_back) {
     rl_end(&e);
 }
 
-/* The log refuses the event past its last, not the commit after it. */
+/* The log refuses the event past its last, not the commit after it. Whatever
+ * the commits its events came in, it is no larger than an empty one is priced at
+ * that takes them all at once, which is the room a pool keeps for it. */
 STM_TEST(repair_log_past_its_end) {
     rl_env e;
     rl_begin(&e, "cap");
     uint64_t i = 0;
+    stm_tree_image_size z;
+    STM_ASSERT_OK(stm_repair_log_index_measure(e.rl, &z));
+    const stm_tree_image_size  none = { .debt = { .fresh = true },
+                                        .rec_bytes = z.rec_bytes,
+                                        .rec_spill = z.rec_spill };
+    const stm_tree_image_claim full = { .adds = STM_REPAIR_LOG_MAX_ENTRIES,
+                                        .tail = true };
+    const uint64_t most = stm_tree_image_size_bound(&none, &full);
+    STM_ASSERT_TRUE(most < 20u);
     while (i < STM_REPAIR_LOG_MAX_ENTRIES) {
-        for (uint32_t k = 0; k < 300u && i < STM_REPAIR_LOG_MAX_ENTRIES; k++)
+        const uint64_t batch = i % 2u == 0u ? 1u : 97u;
+        for (uint32_t k = 0; k < batch && i < STM_REPAIR_LOG_MAX_ENTRIES; k++)
             rl_emit(&e, i++);
         STM_ASSERT_TRUE(rl_commit(&e));
+        STM_ASSERT_OK(stm_repair_log_index_measure(e.rl, &z));
+        STM_ASSERT_TRUE(z.debt.leaves + z.debt.internal <= most);
     }
     for (int mount = 0; mount < 2; mount++) {
         stm_repair_log_entry ev = rl_event(i);

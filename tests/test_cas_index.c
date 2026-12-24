@@ -633,6 +633,55 @@ STM_TEST(cas_disk_round_trip) {
     cd_close(&e);
 }
 
+/* With no memory to note which entries changed, the next commit holds the tree
+ * against all there are; an entry without a reference is none of them. The two
+ * halves of the setup come in either order. */
+STM_TEST(cas_disk_all_over_the_tree_there_is) {
+    enum { N = 200 };
+    cd_env e;
+    cd_open(&e, "all");
+    stm_cas_index_close(e.x);
+    STM_ASSERT_OK(stm_cas_index_create(10, &e.x));
+    STM_ASSERT_OK(stm_cas_index_set_crypt_ctx(e.x, CD_KEY, CD_POOL, CD_DEV));
+    STM_ASSERT_OK(stm_cas_index_set_storage(e.x, e.d, e.b));
+    static uint8_t h[N][STM_CAS_HASH_LEN];
+    stm_tree_image_size z;
+    uint64_t unref = 0;
+    for (unsigned i = 0; i < (unsigned)N; i++) {
+        const uint64_t p = 1000u + i;
+        mkhash(h[i], 0x31u);
+        h[i][5] = (uint8_t)i;
+        STM_ASSERT_OK(stm_cas_insert(e.x, h[i], &p, 1, 4096, 5));
+        if (i == (unsigned)N / 4u) STM_ASSERT_TRUE(cd_commit(&e));
+    }
+    STM_ASSERT_TRUE(cd_commit(&e));
+    STM_ASSERT_OK(stm_cas_deref(e.x, h[40]));
+    stm_tree_image_fail_alloc_for_test(0);
+    for (unsigned r = 0; r < 4u; r++)
+        for (unsigned i = 0; i < (unsigned)N; i++)
+            if (i != 40u) STM_ASSERT_OK(stm_cas_ref(e.x, h[i]));
+    /* As many keys as there was room for do not do; new ones have none. */
+    for (unsigned i = 0; i < 4u * (unsigned)N; i++) {
+        const uint64_t p = 9000u + i;
+        uint8_t g[STM_CAS_HASH_LEN];
+        mkhash(g, 0x32u);
+        g[5] = (uint8_t)i;
+        g[6] = (uint8_t)(i >> 8);
+        STM_ASSERT_OK(stm_cas_insert(e.x, g, &p, 1, 4096, 5));
+    }
+    stm_tree_image_fail_alloc_for_test(-1);
+    STM_ASSERT_OK(stm_cas_index_measure(e.x, &z, &unref));
+    STM_ASSERT_TRUE(z.all && unref == 1u);
+    STM_ASSERT_TRUE(cd_commit(&e));
+    STM_ASSERT_OK(cd_again(&e));
+    size_t n = 0;
+    STM_ASSERT_OK(stm_cas_count(e.x, &n));
+    STM_ASSERT_EQ(n, (size_t)(5 * N - 1));
+    STM_ASSERT_EQ(cd_refs(e.x, h[40]), UINT32_MAX);
+    STM_ASSERT_EQ(cd_refs(e.x, h[41]), 5u);
+    cd_close(&e);
+}
+
 /* Each kind of change alone in its commit, after which every record is compared
  * with the tree. An entry whose last reference went has no record from then on:
  * the sweep that takes it out writes nothing. */

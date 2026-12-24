@@ -19,8 +19,9 @@ node's buffer is full, a flush pushes messages into the appropriate
 children. Amortizes writes across levels (the insight that makes
 Bε-trees faster than B+trees for insert-heavy workloads).
 
-On-disk serialization is handled by `btree_store` (different module);
-these three are purely in-RAM.
+All three live in memory only. What is on the disk is the engine's
+([24-btree-engine.md](24-btree-engine.md)); the allocator, whose map is an
+`stm_btree_mt`, has an image there ([33-tree-image.md](33-tree-image.md)).
 
 ## Public API
 
@@ -197,48 +198,27 @@ SPLIT deltas until an EBR-aware SPLIT purge lands (future task).
 - Internal nodes live in slot 0 (one root); leaves live in slots
   1..N-1. Two-level tree MVP.
 
-### On-disk serialization — `src/btree_store/`
+### The seal of a node — `src/btree_store/`
 
-Not a btree variant — a companion module that serializes any
-single-threaded `stm_btree` into AEAD-encrypted on-disk nodes.
-
-- `serialize.c` — traversal + encode. Produces a fresh
-  128-KiB btnode per tree node, encrypts under metadata-key via AEGIS-
-  256 (AEGIS tag replaces the btnode's trailing csum slot), writes
-  through the caller's vtable, builds a Merkle chain of `bp_csum` values
-  so the parent's bptr integrity-covers each child. At most two levels
-  (`STM_ENOTSUPPORTED` past them, with nothing reserved); a serialize
-  that fails frees every node it had reserved.
-- `crypt.c` — nonce + AD builders.
-- `tree_home.c` (`include/stratum/tree_home.h`) — where the tree of an
-  index that holds its whole content in RAM lives. No index uses it since
-  v38: all are images (`33-tree-image.md`), and it goes with the store.
-  It is the store's vtable over one device's bootstrap pool and the list
-  of the committed tree's nodes, taken as a load reads each and a commit
-  reserves each. A commit frees the tree it replaces from that list, and
-  the mount's reconcile marks from it, so neither reads the old tree: a
-  node gone bad on the device does not stop the commit that writes the
-  content anew. It also stamps the device into each paddr, which is part
-  of the node's nonce.
-
-The `_plain` pair (`stm_btree_store_serialize_plain`,
-`_deserialize_plain`) writes and reads the same tree unsealed, each
-node's `bp_csum` its own btnode self-csum. The sealed functions refuse a
-NULL crypt context, so no tree goes out in plaintext by omission.
+Not a btree variant: what the engine's trees share below it.
+`btree_store.h` has the crypt context, the seal of one node of any size
+(`stm_btree_node_encrypt`, `_decrypt`: AEGIS-256 under the metadata key, the
+tag in the place of the btnode's trailing csum, the nonce and the AD built of
+the node's place, its generation, the pool and the device), and
+`stm_btree_store_vtable`, through which a tree reaches its storage. The writer
+that gave the module its name wrote each index's tree whole, in 128 KiB nodes,
+at each commit; it went with v38.
 
 An engine tree is plaintext only when its crypt context says so by name
 (`stm_btree_crypt_ctx.plain`, and `metadata_key` NULL then: every other
 combination is `STM_EINVAL`). The node's BLAKE3 stands where the tag
 would, and a node whose tail is not its content's is `STM_ECORRUPT`. The
 key schema alone uses it: it holds the metadata key that seals every
-other tree ([06-keyschema.md](06-keyschema.md)). The store has
-no free and no walk of a tree, sealed or plain: its owner keeps the list
-of the nodes.
+other tree ([06-keyschema.md](06-keyschema.md)).
 
-Every committed tree has a `(root_paddr, bp_csum)` pair recorded in
-the uberblock (or, for per-device alloc trees, in the alloc-roots
-object). Mount calls `stm_btree_store_verify` on load which walks
-the tree and checks the Merkle chain.
+Every committed tree has its root's place, generation and csum recorded in
+the uberblock (a device's allocator tree in the alloc-roots tree, a
+dataset's and a snapshot's in their records).
 
 See `src/btree_store/crypt.c:63` for nonce layout — this is the
 load-bearing detail for [metadata_nonce.tla](10-specs.md).
@@ -270,7 +250,7 @@ Spec-to-code:
 | `test_btree_mt` | ~10 | Wrapper sanity + concurrent-read / writer-exclusion stress. |
 | `test_btree_lf` | 26 | INSERT / DELETE / BASE delta chain; CAS contention; helping consolidation; multi-leaf concurrent stress; SPLIT 3-CAS protocol; MERGE 4-CAS protocol; MERGE-then-reinsert; rightmost-merge edge cases; bounded stress under TSan; observability accessors under EBR. The long stress variant runs `STM_BT_LF_LONG_SEC` seconds (default 2s; operators run hours). |
 | `test_btnode` | 20 | On-disk 4 KiB node encoding: leaf entry layout, internal pivot layout, common header, csum/AEAD-tag slot. |
-| `test_btree_store` | 19 | AEAD-encrypted tree serialize + verify + Merkle walk; tampered ciphertext detected; tampered paddr detected; cross-pool key refuses. The plaintext form: byte for byte the leaf encoding, two levels, the largest tree; a stopped load reads no later leaf; a shape or a key order no serialize writes refuses; a failed serialize frees each node it reserved. |
+| `test_btree_store` | 2 | The plaintext form is asked for by name and sealed is all else; a node opens only as it was sealed: key, place, generation, pool, device, and every byte of it. |
 
 
 ## Status
@@ -282,7 +262,6 @@ Spec-to-code:
 - [x] Three-CAS SPLIT + four-CAS MERGE protocols.
 - [x] Internal-node routing (two-level tree; root is `BASE_INTERNAL`).
 - [x] EBR-backed retire for consolidation + merge.
-- [x] On-disk serialization via `btree_store`.
 - [ ] **Per-node consolidator flag** — currently `t->consolidating`
       is tree-global, blocking parallel consolidation across leaves.
       Modest refactor to per-slot flag. Phase 2 tail task.

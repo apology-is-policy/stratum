@@ -8574,6 +8574,81 @@ STM_TEST(engine_commit_bound_counts_a_ranged_claim_by_leaves_and_bytes) {
     while (stm_ebr_try_advance() > 0) { }
 }
 
+/* Inserts that each go past the last key fill the leaves nine tenths full, and
+ * the bound counts on it: for each commit, for the tree after it, and for an
+ * empty tree that takes at once all that came in many commits. */
+STM_TEST(engine_commit_bound_counts_inserts_past_the_last_key) {
+    STM_ASSERT_OK(stm_ebr_init());
+    stm_ebr_thread *me = stm_ebr_register();
+    STM_ASSERT_TRUE(me != NULL);
+    static const size_t most[] = { 32u, 700u, 5000u };
+    static uint8_t val[5000];
+    uint32_t rng = 0x2545F491u;
+    for (size_t shape = 0; shape < 4u * sizeof most / sizeof most[0]; shape++) {
+        const size_t vmax = most[shape / 4u];
+        const bool   alike = shape % 2u == 0u;      /* or of any length */
+        const bool   buffered = shape % 4u >= 2u;
+        memstore ms; memstore_init(&ms);
+        stm_btree_crypt_ctx cx = test_cx();
+        stm_btree_engine *eng = NULL;
+        STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+        const stm_btree_engine_debt none = { .fresh = true };
+        stm_btree_engine_claim all = {
+            .tail_bytes = stm_btree_engine_leaf_bytes(8, vmax),
+        };
+        stm_btree_engine_debt d, then;
+        STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+        uint64_t id = 0, gen = 1, rp = 0;
+        uint8_t rc[32];
+        for (unsigned round = 0; round < 60u; round++) {
+            const uint32_t batch = round % 3u == 0u ? 1u : 1u + bnd_rng(&rng) % 400u;
+            stm_btree_engine_claim c = { .tail_bytes = all.tail_bytes };
+            if (buffered) stm_ebr_enter(me);
+            for (uint32_t i = 0; i < batch; i++, id++) {
+                uint8_t key[8];
+                for (unsigned b = 0; b < 8u; b++)
+                    key[b] = (uint8_t)(id >> (56u - 8u * b));
+                const size_t vl = alike ? vmax : bnd_rng(&rng) % (vmax + 1u);
+                if (buffered)
+                    STM_ASSERT_OK(stm_btree_engine_insert_concurrent(
+                        eng, me, key, 8, val, vl));
+                else
+                    STM_ASSERT_OK(stm_btree_engine_insert(eng, key, 8, val, vl));
+                c.puts++;
+                c.put_bytes += stm_btree_engine_leaf_bytes(8, vl);
+            }
+            if (buffered) stm_ebr_exit(me);
+            all.puts += c.puts;
+            all.put_bytes += c.put_bytes;
+            const uint64_t bound = stm_btree_engine_commit_bound(&d, &c);
+            stm_btree_engine_debt_after(&d, &c, &then);
+            const size_t before = ms.n;
+            STM_ASSERT_OK(stm_btree_engine_commit(eng, gen++, &rp, rc));
+            STM_ASSERT_TRUE((uint64_t)(ms.n - before) <= bound);
+            STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
+            STM_ASSERT_TRUE(d.leaves <= then.leaves && d.internal <= then.internal &&
+                            d.height <= then.height);
+            STM_ASSERT_TRUE(d.leaves + d.internal <=
+                            stm_btree_engine_commit_bound(&none, &all));
+        }
+        stm_btree_engine_claim any = all;
+        any.tail_bytes = 0;
+        const uint64_t bound = stm_btree_engine_commit_bound(&none, &all);
+        const uint64_t blind = stm_btree_engine_commit_bound(&none, &any);
+        fprintf(stderr, "    %llu %sof %s%zu bytes: %llu leaves, %llu internal, "
+                "bound %llu (%llu for any keys)\n", (unsigned long long)id,
+                buffered ? "buffered " : "", alike ? "" : "up to ", vmax,
+                (unsigned long long)d.leaves,
+                (unsigned long long)d.internal, (unsigned long long)bound,
+                (unsigned long long)blind);
+        if (alike) STM_ASSERT_TRUE(bound < d.leaves * 3u / 2u + 8u && bound < blind);
+        stm_btree_engine_destroy(eng);
+        memstore_destroy(&ms);
+    }
+    stm_ebr_thread_free(me);
+    while (stm_ebr_try_advance() > 0) { }
+}
+
 /* A tall tree's bound follows its height, not its size. A commit that
  * reaches R leaves rewrites the root and R paths below it, so deleting
  * the first and the last key writes exactly 2h - 1 nodes, and the bound

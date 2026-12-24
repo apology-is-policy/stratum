@@ -11,9 +11,7 @@
  * proper (stm_btree_engine) stays allocator-agnostic — the engine and its
  * test exercise an in-RAM vtable; only the cutover modules link this.
  *
- * The four callbacks mirror the legacy in_store_* shape (inode.c) verbatim
- * except for the reservation size: STM_BOOTSTRAP_NODE_BLOCKS (16 KiB, one
- * engine node) instead of STM_BOOTSTRAP_UNIT_BLOCKS (128 KiB legacy unit).
+ * Every reservation is STM_BOOTSTRAP_NODE_BLOCKS, 16 KiB, one engine node.
  */
 #include <stdbool.h>
 

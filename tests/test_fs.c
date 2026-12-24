@@ -5398,6 +5398,7 @@ STM_TEST(fs_snap_delete_releases_cold_dead) {
     /* Delete snap. caller derefs each cold hash. */
     uint64_t *freed_paddrs = NULL; size_t n_paddrs = 0;
     uint8_t  *freed_hashes = NULL; size_t n_hashes = 0;
+    raw_claim_snapshot_delete(fs, 64);
     STM_ASSERT_OK(stm_snapshot_delete(snap_idx, snap_id,
                                           &freed_paddrs, &n_paddrs,
                                           &freed_hashes, &n_hashes,
@@ -5603,6 +5604,7 @@ STM_TEST(fs_snap_intra_cow_shared_hash_no_leak) {
      * auto-GC at next commit reclaims everything. */
     uint64_t *freed_paddrs = NULL; size_t n_paddrs = 0;
     uint8_t  *freed_hashes = NULL; size_t n_hashes = 0;
+    raw_claim_snapshot_delete(fs, 64);
     STM_ASSERT_OK(stm_snapshot_delete(snap_idx, snap_id,
                                           &freed_paddrs, &n_paddrs,
                                           &freed_hashes, &n_hashes,
@@ -10832,6 +10834,7 @@ STM_TEST(snap_view_extent_sweep_blocked_by_snap_key_ref) {
     STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap_id, &freed_count));
     STM_ASSERT_OK(stm_fs_commit(fs));
     pruned = 99;
+    raw_claim_keys(fs, 1);
     STM_ASSERT_OK(stm_sync_keyschema_sweep(sync, 1, &pruned));
     STM_ASSERT_EQ(pruned, 1u);
     STM_ASSERT_ERR(stm_sync_get_dek(sync, 1, 0, dek), STM_ENOENT);
@@ -11503,6 +11506,7 @@ STM_TEST(fs_snaps_parent_readdir_lists_every_snapshot_after_a_mount)
         uint64_t id = 0, *f = NULL;
         uint8_t *c = NULL;
         size_t nf = 0, nc = 0;
+        raw_claim_snapshot_delete(fs, 0);
         STM_ASSERT_OK(stm_snapshot_create(sidx, 1, "pad", 0, 0, NULL, 0, &id));
         STM_ASSERT_EQ(id, i);
         STM_ASSERT_OK(stm_snapshot_delete(sidx, id, &f, &nf, &c, &nc, NULL,
@@ -13162,6 +13166,7 @@ static void o1_cold_entry_case(const char *name, int64_t put_back_delta)
     stm_cas_record cr;
     memset(&cr, 0, sizeof cr);
     STM_ASSERT_OK(stm_cas_lookup(cas, e.content_hash, &cr));
+    raw_claim_stores(fs, 0, 1, 0);
     for (uint32_t k = 0; k < cr.refcount; k++)
         STM_ASSERT_OK(stm_cas_deref(cas, e.content_hash));
     uint64_t pads[8];

@@ -41,7 +41,7 @@
 #define TEST_BOOTSTRAP_BYTES  (UINT64_C(2)  * 1024u * 1024u)
 #define TEST_EXPECTED_NODES   120u
 #define TEST_NODE_BLOCKS      STM_BOOTSTRAP_NODE_BLOCKS   /* = 4  (16 KiB) */
-#define TEST_UNIT_BLOCKS      STM_BOOTSTRAP_UNIT_BLOCKS   /* = 32 (128 KiB, 8 nodes) */
+#define TEST_UNIT_BLOCKS      (8u * TEST_NODE_BLOCKS)     /* a run of 8 nodes, 128 KiB */
 
 /* Widened-bitmap test: 625 MiB bootstrap → (625 MiB/4 KiB - 32) / 4
  * = 39992 nodes. 39992 > 32768 (a single 4 KiB bitmap block's bit count),
@@ -311,7 +311,7 @@ STM_TEST(bootstrap_reserve_multi_node) {
 }
 
 STM_TEST(bootstrap_reserve_unit_is_eight_nodes) {
-    /* A STM_BOOTSTRAP_UNIT_BLOCKS reservation — the 128-KiB btnode path
+    /* A TEST_UNIT_BLOCKS reservation — the 128-KiB btnode path
      * used by btree_store / keyschema / repair_log — is exactly 8 nodes. */
     make_tmp("resv_u");
     stm_bdev *d = open_fresh_device();
@@ -1555,17 +1555,17 @@ STM_TEST(bootstrap_unfree_takes_back_one_free) {
     stm_bootstrap *a = make_fresh_alloc(d);
     uint64_t p[3];
     for (int i = 0; i < 3; i++)
-        STM_ASSERT_OK(stm_bootstrap_reserve(a, STM_BOOTSTRAP_UNIT_BLOCKS, 0, &p[i]));
+        STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_UNIT_BLOCKS, 0, &p[i]));
     for (int i = 0; i < 3; i++)
-        STM_ASSERT_OK(stm_bootstrap_free(a, p[i], STM_BOOTSTRAP_UNIT_BLOCKS, 1));
-    const uint64_t unit = STM_BOOTSTRAP_UNIT_BLOCKS / TEST_NODE_BLOCKS;
+        STM_ASSERT_OK(stm_bootstrap_free(a, p[i], TEST_UNIT_BLOCKS, 1));
+    const uint64_t unit = TEST_UNIT_BLOCKS / TEST_NODE_BLOCKS;
     stm_bootstrap_stats st;
     stm_bootstrap_unfree(a, p[1], TEST_NODE_BLOCKS);
-    stm_bootstrap_unfree(a, p[1] + TEST_NODE_BLOCKS, STM_BOOTSTRAP_UNIT_BLOCKS);
+    stm_bootstrap_unfree(a, p[1] + TEST_NODE_BLOCKS, TEST_UNIT_BLOCKS);
     STM_ASSERT_OK(stm_bootstrap_stats_get(a, &st));
     STM_ASSERT_EQ(st.pending_nodes, 3u * unit);
-    stm_bootstrap_unfree(a, p[1], STM_BOOTSTRAP_UNIT_BLOCKS);
-    stm_bootstrap_unfree(a, p[1], STM_BOOTSTRAP_UNIT_BLOCKS);
+    stm_bootstrap_unfree(a, p[1], TEST_UNIT_BLOCKS);
+    stm_bootstrap_unfree(a, p[1], TEST_UNIT_BLOCKS);
     STM_ASSERT_OK(stm_bootstrap_stats_get(a, &st));
     STM_ASSERT_EQ(st.pending_nodes, 2u * unit);
     STM_ASSERT_EQ(st.allocated_nodes, 3u * unit);
@@ -1575,7 +1575,7 @@ STM_TEST(bootstrap_unfree_takes_back_one_free) {
         STM_ASSERT_OK(stm_bootstrap_is_allocated(a, p[i], &al));
         STM_ASSERT_EQ(al, i == 1);
     }
-    STM_ASSERT_OK(stm_bootstrap_free(a, p[1], STM_BOOTSTRAP_UNIT_BLOCKS, 2));
+    STM_ASSERT_OK(stm_bootstrap_free(a, p[1], TEST_UNIT_BLOCKS, 2));
     STM_ASSERT_OK(stm_bootstrap_commit(a, 3));
     STM_ASSERT_OK(stm_bootstrap_stats_get(a, &st));
     STM_ASSERT_EQ(st.pending_nodes, 0u);

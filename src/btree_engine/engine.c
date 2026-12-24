@@ -5323,6 +5323,13 @@ _Static_assert(4u * ENG_LEAF_RESPLIT_BYTES <=
  *   - Leaf splits: at most one per insert applied (deletes never split),
  *     and at most one per original leaf reached plus one per
  *     ENG_LEAF_RESPLIT_BYTES of inserted bytes.
+ *   - Inserts at the tail: only the rightmost leaf is reached, and every
+ *     split of it is the cut at the tree's end. With each entry at most b
+ *     bytes, that cut leaves k = ENG_LEAF_TAIL_FILL / b entries or more on
+ *     the left: any k of them fit under the fill, and the leaf has more than
+ *     k, being past the payload cap. No insert comes to the left leaf again,
+ *     so each split but the first takes k inserts of its own; the first does
+ *     too when there was no leaf before.
  *   - Internal splits: a node splits only right after a splice into it,
  *     once per splice at most (node_insert, flush_eager_split), and a
  *     splice is a split one level down; so no level splits more often
@@ -5384,6 +5391,12 @@ static void eng_commit_bound_parts(const stm_btree_engine_debt *d,
                                  bytes / ENG_LEAF_RESPLIT_BYTES +
                                  (bytes % ENG_LEAF_RESPLIT_BYTES != 0));
     uint64_t s_leaf    = by_count < by_bytes ? by_count : by_bytes;
+    if (c->tail_bytes != 0 && c->tail_bytes <= ENG_MAX_ITEM_BYTES && n_del == 0) {
+        const uint64_t by_tail = by_count / (ENG_LEAF_TAIL_FILL / c->tail_bytes) +
+                                 (d->fresh ? 0u : 1u);
+        if (leaf_recv > 1u) leaf_recv = 1u;
+        if (by_tail < s_leaf) s_leaf = by_tail;
+    }
 
     /* A fresh tree's first root is a leaf: height 1 before its splits. */
     bool     known = d->height != 0 || d->fresh;

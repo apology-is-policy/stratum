@@ -8,17 +8,14 @@
  *
  * This module defines the persistent encoding of a single Bε-tree node.
  * It does NOT implement tree-level ops (split, merge, flush) — those
- * live in the Bε-tree layer (stm_btree and friends). `stm_btnode` is
- * the serialization primitive that both the allocator-tree (chunk 4)
- * and the main fs tree (future) share.
+ * are the engine's (btree_engine.h).
  *
  * Node size is a per-call parameter (`buf_size`), not a fixed constant
- * (9.6-impl-1b). The legacy metadata path (allocator tree, keyschema,
- * repair_log) uses STM_BTNODE_SIZE = 128 KiB; the Phase 9.6 COW B+tree
- * engine uses a smaller node (~16 KiB) to cut copy-on-write
- * amplification. The format below is identical at every size — only the
- * total length and the trailing-csum offset scale with `buf_size`, which
- * must be at least STM_BTNODE_MIN_SIZE (header + csum, no payload).
+ * (9.6-impl-1b); every tree is the engine's, whose nodes are 16 KiB
+ * (STM_BTREE_ENGINE_NODE_SIZE). The format below is identical at every
+ * size — only the total length and the trailing-csum offset scale with
+ * `buf_size`, which must be at least STM_BTNODE_MIN_SIZE (header + csum,
+ * no payload).
  *
  * Layout (buf_size bytes total):
  *
@@ -65,13 +62,6 @@ extern "C" {
 /* Constants.                                                                 */
 /* ========================================================================= */
 
-/* The legacy metadata node size: 128 KiB = one STM_BOOTSTRAP_UNIT_BLOCKS
- * run (8 × 16-KiB bootstrap nodes). The codec is node-size-parameterized
- * (9.6-impl-1b); keyschema / repair_log / btree_store encode at this
- * size, the COW B+tree engine at a smaller one. NOT a fixed format
- * constant — pass the chosen size as `buf_size` to every codec call. */
-#define STM_BTNODE_SIZE          (128u * 1024u)
-
 /* Header size (bytes). */
 #define STM_BTNODE_HDR_SIZE      128u
 
@@ -88,9 +78,6 @@ extern "C" {
  * more than this errors with STM_ERANGE. */
 #define STM_BTNODE_PAYLOAD_CAP(node_size)   \
     ((node_size) - STM_BTNODE_HDR_SIZE - STM_BTNODE_CSUM_SIZE)
-
-/* Payload cap for the legacy 128-KiB node (STM_BTNODE_SIZE). */
-#define STM_BTNODE_PAYLOAD_MAX   STM_BTNODE_PAYLOAD_CAP(STM_BTNODE_SIZE)
 
 /* 8-byte magic at the head of every node. ASCII "STBTNODE" read as
  * little-endian uint64: byte 0 = 'S', byte 7 = 'E'. Chosen distinct
@@ -268,9 +255,7 @@ size_t stm_btnode_leaf_encoded_bytes(
  *   ...
  *   [child N: 64 byte bptr opaque blob]
  *
- * Message-buffer serialization is deferred: callers must drain pending
- * messages to leaves before serializing (quiescent state). Chunk 5c's
- * serializer will call the tree layer's flush-all before encoding.
+ * A node with buffered messages is encoded by stm_btnode_internal_encode_msgs.
  *
  * The 64-byte child blobs are opaque to this module — stm_btree layer
  * fills them in with encoded stm_bptr bytes. Decoding gives the bytes
@@ -294,7 +279,7 @@ typedef struct {
  * allowed and produces a node with exactly one child and zero pivots —
  * degenerate but valid; useful during single-child-promotion).
  *
- * Returns STM_ERANGE if the encoding exceeds STM_BTNODE_PAYLOAD_MAX.
+ * Returns STM_ERANGE if the encoding exceeds the node's payload.
  */
 STM_MUST_USE
 stm_status stm_btnode_internal_encode(
@@ -441,11 +426,10 @@ stm_status stm_btnode_internal_encode_msgs(
 /*
  * Decode an internal node, message-buffer-aware. Enumerates pivots,
  * then children, then messages (msg_cb may be NULL to skip
- * enumeration — the message region is STILL fully validated). The
- * legacy stm_btnode_internal_decode instead REJECTS a nonzero
- * n_buffer_used with STM_ECORRUPT (fail-closed: trees that never
- * write buffers — btree_store's flush-before-serialize contract —
- * must treat a buffered node as corruption).
+ * enumeration — the message region is STILL fully validated).
+ * stm_btnode_internal_decode instead REJECTS a nonzero n_buffer_used
+ * with STM_ECORRUPT: a reader that asks for no messages must not pass
+ * over them.
  *
  * Structural validation of the message region (all STM_ECORRUPT):
  * buffer_used <= payload_used, buffer_used <=

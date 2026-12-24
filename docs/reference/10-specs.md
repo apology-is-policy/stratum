@@ -196,7 +196,7 @@ holds (`stm_alloc_barrier_raise`, `stm_alloc_pin`, the sweep's
 - `TransitiveCoverage` — every metadata node is reachable from
   `ub_merkle_root` via a bp_csum chain.
 
-Spec-to-code: `src/btree_store/crypt.c` + `src/btree_store/serialize.c`
+Spec-to-code: `src/btree_store/crypt.c` + `src/btree_engine/btnode_io.c`
 compute the per-node csum; `src/sync/sync.c::build_uberblock` fills
 `ub_merkle_root`.
 

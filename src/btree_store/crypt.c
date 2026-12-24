@@ -19,13 +19,12 @@
  *     STM_BTNODE_CSUM_SIZE slot.
  *
  * 9.6-impl-1b: the node image size is a per-call parameter (`node_size`)
- * — STM_BTNODE_SIZE for the legacy metadata path, ~16 KiB for the COW
- * B+tree engine. The ciphertext region is node_size - STM_BTNODE_CSUM_SIZE
+ * — 16 KiB for the COW B+tree engine. The ciphertext region is node_size - STM_BTNODE_CSUM_SIZE
  * and the AEAD tag occupies the trailing STM_BTNODE_CSUM_SIZE bytes, at
  * any node size. The nonce / AD construction is node-size-independent.
  *
  * In-place semantics (outward): the public API mutates the caller's
- * buffer in place so the serialize / deserialize paths don't have
+ * buffer in place so the engine's write and read paths don't have
  * to keep two scratch buffers per node. Internally we go through a
  * heap-allocated intermediate because libsodium's AEGIS-256 does NOT
  * guarantee safety under aliased input/output — the state-update step

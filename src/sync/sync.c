@@ -15831,16 +15831,17 @@ static void sync_store_claims(const stm_sync_stores *z,
                                              .edits = g->key_edits };
 }
 
-/* The nodes of the repair log full, however it filled up: records only join
- * it, so every leaf but the last keeps the half that a split left it, which is
- * what an empty tree is priced at that takes them all. */
+/* The nodes of the repair log full, however it filled up: an event only joins
+ * it past the last, and none leaves, so each leaf stays as the cut at the tree's
+ * end left it. An empty tree is priced so that takes them all at once. */
 static uint64_t sync_repairs_most(const stm_sync_stores *z)
 {
     const stm_tree_image_size none = {
         .debt = { .fresh = true },
         .rec_bytes = z->repairs.rec_bytes, .rec_spill = z->repairs.rec_spill,
     };
-    const stm_tree_image_claim all = { .adds = STM_REPAIR_LOG_MAX_ENTRIES };
+    const stm_tree_image_claim all = { .adds = STM_REPAIR_LOG_MAX_ENTRIES,
+                                       .tail = true };
     return stm_tree_image_size_bound(&none, &all);
 }
 

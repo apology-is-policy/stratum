@@ -2087,7 +2087,9 @@ static stm_status seal_send_recv(stm_fs *fs, uint64_t src, uint64_t dst,
         }
         if (sn != STM_OK) { rc = sn; break; }
         uint64_t d = (uint64_t)len / 4096u + 1u;
-        stm_sync_store_growth g = { .data_pieces = 1u, .data_drops = d };
+        /* A chunk is let go again when the receive closes. */
+        stm_sync_store_growth g = { .data_pieces = 1u, .chunks = 1u,
+                                    .data_drops = d + 1u };
         STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, dst, 1u, d, &g));
         rc = stm_recv_apply(rh, buf, len);
         if (rc != STM_OK) {
@@ -3380,15 +3382,18 @@ static void corvus_claim_promote(stm_fs *fs, uint64_t ds, uint64_t ino)
 /* Admit, in the current epoch, `n` dataset keys rotated in behind the fs. */
 static void corvus_claim_keys(stm_fs *fs, uint64_t n)
 {
-    stm_sync_store_growth g = { .keys = n };
+    /* The one it takes the place of retires, and a sweep takes that out. */
+    stm_sync_store_growth g = { .keys = n, .key_edits = 2u * n };
     STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
 }
 
 /* Admit, in the current epoch, one extent record a receive writes behind
- * the fs: its put (over a record it may replace), a piece and a drop. */
+ * the fs: its put (over a record it may replace), a piece, which may be a
+ * chunk's, and a drop. */
 static void corvus_claim_record(stm_fs *fs, uint64_t ds)
 {
-    stm_sync_store_growth g = { .data_pieces = 1u, .data_drops = 1u };
+    stm_sync_store_growth g = { .data_pieces = 1u, .chunks = 1u,
+                                .data_drops = 1u };
     STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, ds, 1u, 1u, &g));
 }
 

@@ -268,9 +268,8 @@ sync-layer driver `sync_reconcile_bootstrap`:
 
 - `begin` allocates a transient marked-bitmap.
 - `mark(paddr, nblocks)` sets the `nblocks/NODE_BLOCKS` consecutive bits for
-  the node at `paddr` — the span MUST match how that node was reserved
-  (UNIT_BLOCKS for the btree_store / single-node trees, NODE_BLOCKS for engine
-  nodes), symmetric with `free`. A non-bootstrap paddr is ignored, so the
+  the node at `paddr` — the span MUST match how that node was reserved,
+  symmetric with `free`. A non-bootstrap paddr is ignored, so the
   driver may feed every paddr a tree walk yields. A mark also takes back the
   pending free of its range: a handle kept over an earlier session can hold
   frees of a commit the pool does not stand at (one that failed after its

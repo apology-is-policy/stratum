@@ -26,7 +26,7 @@ control / ownership flow.
 │ keyschema    — per-dataset DEK registry (CURRENT / RETIRED / PRUNING).   │
 ├──────────────────────────────────────────────────────────────────────────┤
 │ bootstrap — bitmap-managed allocator for tree nodes (recursion break).   │
-│ btree_store — AEAD-encrypted node serialization + Merkle bp_csum chain. │
+│ btree_store — the seal of a metadata node, and a tree's storage vtable.  │
 │ btnode     — on-disk node encoding (4 KiB fixed).                        │
 ├──────────────────────────────────────────────────────────────────────────┤
 │ btree      — single-threaded Bε-tree (msg-buffered internal nodes).     │

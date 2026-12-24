@@ -69,6 +69,7 @@ void raw_claim_stores(stm_fs *fs, uint64_t pieces, uint64_t drops,
 
 /* raw_claim_keys: admit `n` dataset keys a test rotates in behind the fs. */
 void raw_claim_keys(stm_fs *fs, uint64_t n);
+void raw_claim_snapshot_delete(stm_fs *fs, uint64_t drops);
 
 /* raw_claim_dead_entries: admit what a test appends to one snapshot's lists
  * behind the fs: its record gets longer. */

@@ -7,7 +7,7 @@
  *
  * In-RAM linear-array implementation analogous to src/dataset/dataset.c.
  * Slots are append-only — Delete marks ABSENT, the slot stays.
- * Persistent storage (ub_snap_root + btree_store) is a follow-on chunk.
+ * On the disk is the image of the entries (tree_image.h) under ub_snap_root.
  */
 #include <stratum/snapshot.h>
 #include <stratum/snapshot_testing.h>
@@ -15,7 +15,6 @@
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
 #include <stratum/btnode.h>
-#include <stratum/btree.h>
 #include <stratum/btree_store.h>
 #include <stratum/tree_image.h>
 #include <stratum/btree_engine.h>   /* #791 reconcile: walk captured snap content roots */

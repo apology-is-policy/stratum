@@ -290,7 +290,9 @@ no more than all its nodes, however many records a claim names.
 However much goes on a dataset's lists in an epoch, it is one record. The
 repair log is no claim's: a repair asks nobody before it notes itself, so the
 price always holds the room of the log when it is full (2,048 records) and that
-of one rewrite, less what the log has already.
+of one rewrite, less what the log has already. Full it is 10 nodes at most:
+an event only joins past the last, so its leaves stay nine tenths full
+(`tail_bytes`, [24-btree-engine.md](24-btree-engine.md)).
 
 An op that only gives room back claims all the same, not growing: a free, a
 delete of a snapshot or a dataset, a hold, a release, a mark, a property. It may

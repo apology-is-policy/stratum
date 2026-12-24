@@ -1966,6 +1966,47 @@ STM_TEST(snap_clear_dead_lists_arg_validation) {
     stm_snapshot_index_close(idx);
 }
 
+/* With no memory to note which entries changed, the next commit holds the tree
+ * against all there are: the new ones join it, and one deleted, of which only its
+ * number is left, leaves it. The two halves of the setup come in either order. */
+STM_TEST(snapshot_persist_all_over_the_tree_there_is) {
+    enum { FIRST = 100, MORE = 200 };
+    spp_make_tmp("all");
+    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
+    spp_open_fresh(&d, &b);
+    stm_snapshot_index *idx = NULL;
+    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
+    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, SPP_KEY, SPP_POOL_UUID,
+                                                   SPP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
+    uint64_t id[FIRST + MORE], paddr = 0;
+    uint8_t cs[32];
+    char nm[16];
+    stm_tree_image_size z;
+    bool same = false;
+    for (unsigned i = 0; i < (unsigned)(FIRST + MORE); i++) {
+        if (i == (unsigned)FIRST) {
+            STM_ASSERT_OK(spp_commit(idx, 1u, &paddr, cs));
+            STM_ASSERT_OK(snap_delete_helper_links(idx, id[40]));
+            stm_tree_image_fail_alloc_for_test(0);
+        }
+        snprintf(nm, sizeof nm, "s%u", i);
+        STM_ASSERT_OK(stm_snapshot_create(idx, 1, nm, 0, 0, NULL, 10u + i, &id[i]));
+    }
+    stm_tree_image_fail_alloc_for_test(-1);
+    STM_ASSERT_OK(stm_snapshot_index_measure(idx, &z));
+    STM_ASSERT_TRUE(z.all);
+    STM_ASSERT_OK(spp_commit(idx, 2u, &paddr, cs));
+    STM_ASSERT_OK(stm_snapshot_index_check(idx, &same));
+    STM_ASSERT_TRUE(same);
+    STM_ASSERT_OK(stm_snapshot_index_measure(idx, &z));
+    STM_ASSERT_TRUE(!z.all && z.records == (uint64_t)(FIRST + MORE - 1));
+    stm_snapshot_index_close(idx);
+    stm_bootstrap_close(b);
+    stm_bdev_close(d);
+    unlink(spp_tmp_path);
+}
+
 /* The link a delete re-points, and the one it used to leave behind: a pool written
  * then holds it for good and has to load. A link that resolves is still checked, so
  * the validator goes on refusing a forward link beside it. */

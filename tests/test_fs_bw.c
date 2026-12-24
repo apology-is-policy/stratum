@@ -389,9 +389,8 @@ STM_TEST(fs_removexattr_churn_leaves_no_records) {
     }
     STM_ASSERT_OK(stm_fs_commit(fs));
     size_t n = 99;
-    uint64_t blocks = 0;
     STM_ASSERT_OK(stm_xattr_records_for_ino(
-        stm_sync_xattr_index(stm_fs_sync(fs)), ds, ino, &n, &blocks));
+        stm_sync_xattr_index(stm_fs_sync(fs)), ds, ino, &n));
     STM_ASSERT_EQ(n, (size_t)0);
     bw_done(fs);
 }

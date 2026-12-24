@@ -226,17 +226,14 @@ is deferred (ARCH §7.7.3).
 
 ### On-disk encoding
 
-A `btree_store` tree in its plaintext form, of 128-KiB btnodes: one
-leaf, or an internal root over leaves.
+The image of the entries ([33-tree-image.md](33-tree-image.md)): an engine
+tree in its plaintext form, of which a commit writes what changed.
 
 - **Key** (16 bytes): `be64 dataset_id || be64 key_id`, so byte order is numeric order.
 - **Value** (8 + path + ≤1280 bytes): `le8 state || le8 flags || le8 wrapper_identity || le8 corvus_path_len || reserved[4] || corvus_dataset_path[0..255] || wrapped[]` — `KS_VAL_HDR_LEN` is the 8-byte fixed header; the length is implicit in the btnode value-length (no `wrapped_len` field).
 
-106 PQ-wrapped keys (1192 bytes) fit a leaf. An internal root
-names up to 1558 leaves (`STM_BTREE_STORE_LEAVES_MAX`), so the
-schema holds about 160 000 of them. `insert_wrapped` and `rotate`
-answer `STM_ENOSPC` where the tree would need a third level: the
-commit could only refuse it after the operation had answered OK.
+A leaf holds 13 PQ-wrapped keys (1192 bytes). Nothing but the metadata area
+bounds how many keys a pool has.
 
 A node is plaintext, the wrapped bytes being encrypted by `stm_hybrid`
 already: the engine's plain form, which the module asks for by name
@@ -247,10 +244,9 @@ uberblock's `ub_key_schema.ks_root` beside the root's generation.
 In RAM the schema is an array sorted by `(dataset_id, key_id)`. A
 lookup is a binary search; an insert moves the pointers behind it.
 
-A pool whose filesystem admits operations against device 0's free
-metadata space counts the schema's bytes like any other store's
-(`stm_keyschema_store_bytes`), and each created dataset claims one
-key.
+The filesystem's admission prices the schema as it does the other stores
+(`stm_keyschema_measure`, [31-durability-commit.md](31-durability-commit.md)):
+a created dataset claims one key, a destroyed one every key it has.
 
 ## Spec cross-reference
 
@@ -277,8 +273,7 @@ key.
 - [x] AD-binding (`pool_uuid || dataset_id || key_id`) via R10 P2-2.
 - [x] On-disk Merkle-covered, plaintext-node + wrapped-value format.
 - [x] Dataset_id = 0 refused for rotate (metadata key).
-- [x] Two-level schema tree past one leaf (106 entries), through
-      `btree_store`'s plaintext form.
+- [x] A tree of any height, of which a commit writes what changed.
 - [ ] Extent-refcount-aware PRUNING → deletable transition
       (Phase 6 extent manager).
 

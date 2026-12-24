@@ -4,15 +4,16 @@
 
 `btree_engine` is the on-disk metadata tree engine — an incremental
 **copy-on-write, multi-level B+tree**. It is the structural model btrfs
-and ZFS's objset are built on, and the Phase 9.6 replacement for the
-`btree_store` whole-tree-rebuild MVP (which re-serialized every metadata
-node on each commit and hard-capped the on-disk tree at two levels).
+and ZFS's objset are built on. Every metadata tree is one of its trees: an
+inode's, a directory's, an extent's and an xattr's records in the tree of
+their dataset, and what lives in memory as an image
+([33-tree-image.md](33-tree-image.md)).
 
 A tree is paddr-addressed: a leaf holds sorted `(key, value)` entries,
 an internal node holds sorted pivot keys plus child pointers, and the
 tree nests to arbitrary depth. Each node is one bootstrap-allocator
-node — 16 KiB — AEGIS-256 encrypted with a per-node BLAKE3 Merkle csum,
-the same crypto envelope `btree_store` nodes carry. A tree's durable
+node — 16 KiB — AEGIS-256 encrypted with a per-node BLAKE3 Merkle csum
+([03-btree.md](03-btree.md), "The seal of a node"). A tree's durable
 identity is the triple `(root_paddr, root_gen, root_csum)`.
 
 This file documents **9.6-impl-3 + impl-4a** — the structural engine,
@@ -233,11 +234,8 @@ COW every node has its own birth gen (design §3.9), and the gen is an
 AEAD-nonce input needed to decrypt the child, so — like the Merkle
 `csum` — it is carried by the parent.
 
-The on-disk child bptr is the 64-byte `stm_bptr` blob `btree_store`
-already uses, with the engine extension that the child's gen is stored
-in `bp_reserved2[0..8)` (`btnode_io.c::encode_child_bptr`). Legacy
-`btree_store` threads a single gen for a whole rebuilt tree and leaves
-`bp_reserved2` zero; the per-node gen is an engine-only field.
+The on-disk child bptr is a 64-byte `stm_bptr` blob; the child's gen is
+stored in `bp_reserved2[0..8)` (`btnode_io.c::encode_child_bptr`).
 
 ### Internal-node message buffer — the on-disk region (9.8-BE-format, chunk 7a)
 
@@ -266,12 +264,10 @@ decode (chunk 7b).
 
 Two decode surfaces (`include/stratum/btnode.h`):
 `stm_btnode_internal_decode_msgs` (buffer-aware; the message region is
-fully validated even with a NULL `msg_cb`) and the legacy
-`stm_btnode_internal_decode`, which now **fail-closes** on a nonzero
-`n_buffer_used` — a buffer-unaware tree (`btree_store`'s
-flush-before-serialize contract) silently ignoring persisted messages
-would serve stale reads, so a buffered node there is corruption by
-definition. Leaves reject nonzero `n_buffer_used` outright (`leaf.c`).
+fully validated even with a NULL `msg_cb`) and
+`stm_btnode_internal_decode`, which **fail-closes** on a nonzero
+`n_buffer_used`: a reader that asks for no messages and passed over them
+would serve stale reads. Leaves reject nonzero `n_buffer_used` outright (`leaf.c`).
 
 ### The engine adoption (chunk 7b) — eng_msg, the order discipline, the carve, v33
 
@@ -824,9 +820,14 @@ under the merge's quarter, so a commit that rewrites it measures its left
 neighbour; the two never fit together, and nothing merges. A million
 ascending records of 8 + 16 bytes take 38 bytes each on the device; with
 balanced splits it was 67.
+A claim whose inserts all go past the last key says so (`tail_bytes`, the most
+leaf bytes one of them takes): every split of the commit is that cut then, each
+but the first after `ENG_LEAF_TAIL_FILL / tail_bytes` inserts of its own, and the
+bound counts so many instead of one per `ENG_LEAF_RESPLIT_BYTES`.
 Tests: `engine_ascending_keys_fill_their_leaves` (every way an entry
 reaches a leaf, the exact count of leaves),
 `engine_commit_bound_holds_behind_a_nearly_full_leaf`,
+`engine_commit_bound_counts_inserts_past_the_last_key`,
 `engine_only_the_last_key_of_the_tree_cuts_its_leaf`,
 `engine_a_run_inside_the_tree_splits_in_halves`.
 
@@ -1269,9 +1270,7 @@ allocator + `stm_bdev`. The vtable's `vt_ctx` is a
 `stm_engine_store_ctx` (a borrowed `{ bootstrap, bdev }` pair).
 
 - `reserve` → `stm_bootstrap_reserve` at **`STM_BOOTSTRAP_NODE_BLOCKS`**
-  (16 KiB — one engine node), **not** the 128-KiB
-  `STM_BOOTSTRAP_UNIT_BLOCKS` the legacy whole-tree-rebuild
-  `btree_store` consumers reserve.
+  (16 KiB — one engine node).
 - `free` → `stm_bootstrap_free` — the deferred-free PENDING stamp; the
   paddr is not reclaimable until a `stm_bootstrap_commit` past its
   `free_gen`.

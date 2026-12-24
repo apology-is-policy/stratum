@@ -57,8 +57,6 @@ _Static_assert(STM_BOOTSTRAP_BITMAP_SLOT_B + STM_BOOTSTRAP_BITMAP_BLOCKS
                "the two bitmap slots must fit before the data area");
 _Static_assert(STM_BOOTSTRAP_DATA_START_BLOCK % STM_BOOTSTRAP_NODE_BLOCKS == 0,
                "the data area must start at a node-aligned block");
-_Static_assert(STM_BOOTSTRAP_UNIT_BLOCKS % STM_BOOTSTRAP_NODE_BLOCKS == 0,
-               "the 128-KiB unit must be a whole number of nodes");
 
 /* ========================================================================= */
 /* On-disk header.                                                            */

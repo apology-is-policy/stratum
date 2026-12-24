@@ -20,6 +20,7 @@
 #include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
 #include <stratum/btnode.h>
+#include <stratum/btree_engine.h>
 #include <stratum/cas.h>
 #include <stratum/crypto.h>
 #include <stratum/dataset.h>
@@ -1272,11 +1273,11 @@ STM_TEST(sync_tamper_substitutes_well_formed_node) {
     /* Build a valid-but-different leaf node (zero entries → empty
      * leaf, distinct from the one we just committed with one
      * entry). */
-    uint8_t *sub = calloc(1, STM_BTNODE_SIZE);
+    uint8_t *sub = calloc(1, STM_BTREE_ENGINE_NODE_SIZE);
     STM_ASSERT(sub != NULL);
     STM_ASSERT_OK(stm_btnode_leaf_encode(NULL, 0u, /*gen=*/0u,
                                             /*tree_id=*/0u,
-                                            sub, STM_BTNODE_SIZE));
+                                            sub, STM_BTREE_ENGINE_NODE_SIZE));
 
     /* Overwrite the on-disk root. */
     FILE *f = fopen(g_tmp_path, "rb+");
@@ -1284,8 +1285,8 @@ STM_TEST(sync_tamper_substitutes_well_formed_node) {
     uint64_t tree_byte_off = stm_paddr_offset(alloc_root_paddr)
                               * (uint64_t)STM_UB_SIZE;
     STM_ASSERT_EQ(fseeko(f, (off_t)tree_byte_off, SEEK_SET), 0);
-    STM_ASSERT_EQ(fwrite(sub, 1u, STM_BTNODE_SIZE, f),
-                  (size_t)STM_BTNODE_SIZE);
+    STM_ASSERT_EQ(fwrite(sub, 1u, STM_BTREE_ENGINE_NODE_SIZE, f),
+                  (size_t)STM_BTREE_ENGINE_NODE_SIZE);
     fclose(f);
     free(sub);
 

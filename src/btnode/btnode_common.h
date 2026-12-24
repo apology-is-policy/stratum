@@ -8,10 +8,8 @@
  * helpers here: they were duplicated verbatim across leaf.c +
  * internal.c, a drift hazard the code itself flagged.
  *
- * 9.6-impl-1b: the node size is a per-call parameter (`node_size`), not
- * the fixed STM_BTNODE_SIZE — the COW B+tree engine encodes ~16 KiB
- * nodes, the legacy metadata path 128 KiB. The format is identical at
- * every size; only the total length and the trailing-csum offset vary.
+ * 9.6-impl-1b: the node size is a per-call parameter (`node_size`). The
+ * format is identical at every size; only the total length and the trailing-csum offset vary.
  */
 #ifndef STM_V2_BTNODE_COMMON_H
 #define STM_V2_BTNODE_COMMON_H

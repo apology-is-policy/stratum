@@ -210,6 +210,8 @@ typedef struct {
     uint64_t adds;      /* that may have a record then which the tree has
                          * not, or a longer one */
     uint64_t edits;     /* whose record goes, or gets no longer */
+    bool     tail;      /* no edits, and each key, those due with them, lies
+                         * past the last the tree has */
 } stm_tree_image_claim;
 
 /* The size now, no record longer than `val_max` bytes. STM_EBUSY with a flush

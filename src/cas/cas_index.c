@@ -39,7 +39,6 @@
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
 #include <stratum/btnode.h>
-#include <stratum/btree.h>
 #include <stratum/btree_store.h>
 #include <stratum/tree_image.h>
 #include <stratum/super.h>
