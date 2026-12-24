@@ -1819,6 +1819,67 @@ STM_TEST(fs_a_migrate_whose_commit_fails_lets_the_others_in) {
     ar_never_leg("migrate_commit_fails", 2u);
 }
 
+/* A freed run a hold kept, due from the commit number `at` on. */
+typedef struct {
+    stm_alloc *a;
+    uint64_t   run;
+    unsigned   presses, at;
+} ar_late;
+
+static void ar_late_pressed(void *arg)
+{
+    ar_late *l = arg;
+    if (++l->presses == l->at) STM_ASSERT_OK(stm_alloc_unpin(l->a, l->run));
+}
+
+/* A migrate refused on its own asks again after a sweep that gave something back,
+ * and lets go of the lock it commits under. So too of a file without an inode's
+ * record, which has every other op kept out and no span. */
+STM_TEST(fs_a_refused_migrate_asks_again_after_a_sweep) {
+    static uint8_t b[65536];
+    for (size_t i = 0; i < sizeof b; i++) b[i] = (uint8_t)(i * 7u + (i >> 8));
+    for (unsigned way = 0; way < 2u; way++) {
+        uint64_t dir = 0, f = 5000u;
+        stm_fs *fs = reuse_fs(way ? "migrate_late_ex" : "migrate_late", &dir);
+        if (!fs) return;
+        stm_sync *sync = stm_fs_sync_for_test(fs);
+        ar_late l = { .a = stm_sync_alloc(sync, 0), .at = way ? 1u : 2u };
+        if (way == 0u)
+            STM_ASSERT_OK(stm_fs_create_file(fs, 1, dir, (const uint8_t *)"f", 1,
+                                             0644u, 0, 0, &f));
+        STM_ASSERT_OK(stm_fs_write(fs, 1, f, 0, b, sizeof b));
+        raw_claim_stores(fs, 1, 0, 0);
+        STM_ASSERT_OK(stm_alloc_reserve(l.a, 1u, 0, &l.run));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        STM_ASSERT_OK(stm_alloc_pin(l.a, l.run));
+        raw_claim_stores(fs, 0, 1, 0);
+        const uint64_t went = stm_sync_current_gen(sync);
+        STM_ASSERT_OK(stm_alloc_free(l.a, l.run, went));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        stm_fs_set_pressed_hook_for_test(fs, ar_late_pressed, &l);
+        stm_fs_refuse_migrate_asks_for_test(fs, l.at + 1u);
+        const stm_status s = stm_fs_migrate_to_cold(fs, 1, f);
+        stm_fs_refuse_migrate_asks_for_test(fs, 0u);
+        stm_fs_set_pressed_hook_for_test(fs, NULL, NULL);
+        STM_ASSERT_EQ(stm_fs_txn_depth_for_test(), 0u);
+        STM_ASSERT_OK(s);
+        STM_ASSERT_EQ(l.presses, l.at);
+        STM_ASSERT_EQ(stm_sync_pending_freed_by(sync, went), 0u);
+        STM_ASSERT_OK(ar_create(fs, dir, "after"));
+
+        STM_ASSERT_OK(stm_fs_write(fs, 1, f, 0, b, sizeof b));      /* hot again */
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        stm_fs_refuse_migrate_asks_for_test(fs, 1000u);
+        STM_ASSERT_ERR(stm_fs_migrate_to_cold(fs, 1, f), STM_ENOSPC);
+        stm_fs_refuse_migrate_asks_for_test(fs, 0u);
+        STM_ASSERT_EQ(stm_fs_txn_depth_for_test(), 0u);
+        STM_ASSERT_OK(ar_create(fs, dir, "and after"));
+        reuse_fs_done(fs);
+    }
+}
+
 STM_TEST(fs_a_migrate_steps_though_another_fills_its_epoch) {
     /* The whole file, the whole again, and its first record alone. */
     ar_migrate_leg("refused_migrate_whole", 0u, 3u);
