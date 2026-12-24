@@ -748,14 +748,14 @@ stm_status stm_cas_index_check(stm_cas_index *idx, bool *out_same) {
     return s;
 }
 
-stm_status stm_cas_index_store_bytes(stm_cas_index *idx, uint64_t *out_bytes,
-                                     uint64_t *out_entry_max)
-{
-    if (!idx || !out_bytes || !out_entry_max) return STM_EINVAL;
-    pthread_mutex_lock(&idx->lock);
-    const uint64_t live = cas_live(idx);
-    pthread_mutex_unlock(&idx->lock);
-    *out_entry_max = STM_BTNODE_ENTRY_HDR_SIZE + CAS_KEY_LEN + CAS_VAL_LEN;
-    *out_bytes     = live * *out_entry_max;
-    return STM_OK;
+stm_status stm_cas_index_measure(stm_cas_index *idx, stm_tree_image_size *out,
+                                 uint64_t *out_unref) {
+    if (!idx || !out || !out_unref) return STM_EINVAL;
+    must_lock(&idx->lock);
+    stm_status s = cas_bound_locked(idx)
+                 ? stm_tree_image_measure(&idx->image, CAS_VAL_LEN, out)
+                 : STM_EINVAL;
+    if (s == STM_OK) *out_unref = idx->n_records - out->records;
+    must_unlock(&idx->lock);
+    return s;
 }

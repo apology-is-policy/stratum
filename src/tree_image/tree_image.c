@@ -638,19 +638,25 @@ stm_status stm_tree_image_measure(stm_tree_image *im, size_t val_max,
         .all       = im->all,
         .rec_bytes = leaf_bytes_most(kl, val_max),
         .rec_spill = stm_btree_engine_spill_blocks(kl, val_max),
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        .last_keys  = im->last_keys,
+        .last_nodes = im->last_nodes,
+#endif
     };
     return STM_OK;
 }
 
+/* An edit counts as a delete does: it adds no byte to its leaf, and only a leaf
+ * that grows splits. */
 static stm_btree_engine_claim claim_of(const stm_tree_image_size *z,
                                        const stm_tree_image_claim *c)
 {
-    const uint64_t puts = sat_add(z->all ? z->records : z->due, c->puts);
+    const uint64_t puts = sat_add(z->all ? z->records : z->due, c->adds);
     return (stm_btree_engine_claim){
         .puts      = puts,
-        .dels      = c->dels,
+        .dels      = c->edits,
         .put_bytes = sat_mul(puts, z->rec_bytes),
-        .spill     = sat_mul(puts, z->rec_spill),
+        .spill     = sat_mul(sat_add(puts, c->edits), z->rec_spill),
     };
 }
 
@@ -676,13 +682,13 @@ uint64_t stm_tree_image_size_after(const stm_tree_image_size *z,
     const stm_btree_engine_claim ec = claim_of(z, c);
     stm_tree_image_size after = *z;
     stm_btree_engine_debt_after(&z->debt, &ec, &after.debt);
-    after.records = sat_add(z->records, c->puts);
+    after.records = sat_add(z->records, c->adds);
     after.due     = 0;
     after.all     = false;
     const uint64_t more = sat_add(after.debt.leaves - z->debt.leaves,
                                   after.debt.internal - z->debt.internal);
     *out = after;
-    return sat_add(more, ec.spill);
+    return sat_add(more, sat_mul(ec.puts, z->rec_spill));
 }
 
 typedef struct {

@@ -299,6 +299,17 @@ void stm_repair_log_index_keep(stm_repair_log_index *rl)
     must_unlock(&rl->lock);
 }
 
+stm_status stm_repair_log_index_measure(stm_repair_log_index *rl,
+                                        stm_tree_image_size *out)
+{
+    if (!rl || !out) return STM_EINVAL;
+    must_lock(&rl->lock);
+    stm_status s = stm_tree_image_measure(&rl->image, STM_REPAIR_LOG_VAL_LEN,
+                                          out);
+    must_unlock(&rl->lock);
+    return s;
+}
+
 stm_status stm_repair_log_index_check(stm_repair_log_index *rl, bool *out_same)
 {
     if (!rl || !out_same) return STM_EINVAL;

@@ -2378,23 +2378,14 @@ stm_status stm_alloc_free_runs(stm_alloc *a, uint64_t *out_n)
     return STM_OK;
 }
 
-static int alloc_count_cb(const void *k, size_t klen, const void *v,
-                          size_t vlen, void *ctx)
+stm_status stm_alloc_measure(stm_alloc *a, stm_tree_image_size *out,
+                             uint64_t *out_pending)
 {
-    (void)k; (void)klen; (void)v; (void)vlen;
-    (*(uint64_t *)ctx)++;
-    return 0;
-}
-
-stm_status stm_alloc_tree_entries(stm_alloc *a, uint64_t *out_n)
-{
-    if (!a || !out_n) return STM_EINVAL;
-    uint64_t n = 0;
+    if (!a || !out || !out_pending) return STM_EINVAL;
     pthread_mutex_lock(&a->lock);
-    stm_status s = stm_btree_mt_scan(a->tree, NULL, 0, NULL, 0,
-                                     alloc_count_cb, &n);
+    stm_status s = a->cx.metadata_key
+                 ? stm_tree_image_measure(&a->image, 8u, out) : STM_EINVAL;
+    if (s == STM_OK) *out_pending = a->pending_count;
     alloc_unlock(a);
-    if (s != STM_OK) return s;
-    *out_n = n;
-    return STM_OK;
+    return s;
 }

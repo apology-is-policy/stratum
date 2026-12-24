@@ -181,9 +181,11 @@ STM_MUST_USE
 stm_status stm_alloc_reconcile_mark(stm_alloc *a,
                                        stm_reconcile_mark_fn fn, void *ctx);
 
-/* Entries in the allocator's tree (each serializes as 24 bytes). */
+/* For the admission (stm_tree_image_measure), and the runs PENDING: a commit
+ * sweeps no more of them than these and what is freed before it. */
 STM_MUST_USE
-stm_status stm_alloc_tree_entries(stm_alloc *a, uint64_t *out_n);
+stm_status stm_alloc_measure(stm_alloc *a, stm_tree_image_size *out,
+                             uint64_t *out_pending);
 
 /* Maximal free runs of the data area (gaps between ranges, PENDING ones
  * occupying). No reserve here splits one: each takes a run's start or

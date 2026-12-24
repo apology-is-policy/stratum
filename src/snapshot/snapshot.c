@@ -1514,13 +1514,6 @@ stm_status stm_snapshot_iter(const stm_snapshot_index *idx,
  * leaf, and the engine puts it in blocks of its own (16 KiB at most here).
  * ========================================================================= */
 
-static size_t sp_value_len(const snapshot_slot *s) {
-    return (size_t)SP_VAL_FIXED + s->e.name_len
-         + SP_DEAD_TAIL_FIXED + s->dead_count * SP_DEAD_PADDR_BYTES
-         + SP_COLD_TAIL_FIXED + s->cold_dead_count * SP_COLD_HASH_BYTES
-         + SP_BOOT_TAIL_FIXED + s->boot_dead_count * SP_BOOT_PADDR_BYTES;
-}
-
 static size_t sp_encode_value(const snapshot_slot *s,
                                  uint8_t out[SP_VAL_MAX]) {
     le64 ds   = stm_store_le64(s->e.dataset_id);
@@ -2298,58 +2291,13 @@ stm_status stm_snapshot_index_check(stm_snapshot_index *idx, bool *out_same) {
     return s;
 }
 
-/* By dataset, the newest snapshot of each first. */
-static int sp_newest_of_each(const void *a, const void *b)
-{
-    const snapshot_slot *x = *(const snapshot_slot *const *)a;
-    const snapshot_slot *y = *(const snapshot_slot *const *)b;
-    if (x->e.dataset_id != y->e.dataset_id)
-        return x->e.dataset_id < y->e.dataset_id ? -1 : 1;
-    if (x->e.snapshot_id == y->e.snapshot_id) return 0;
-    return x->e.snapshot_id < y->e.snapshot_id ? 1 : -1;
-}
-
-/* What the lists of each dataset's newest snapshot can still take, in bytes;
- * UINT64_MAX without the memory to tell. Caller holds idx->lock. */
-static uint64_t sp_lists_room_locked(const stm_snapshot_index *idx)
-{
-    if (idx->slots_len == 0) return 0;
-    const snapshot_slot **v = malloc(idx->slots_len * sizeof *v);
-    if (!v) return UINT64_MAX;
-    size_t n = 0;
-    uint64_t room = 0;
-    for (size_t i = 0; i < idx->slots_len; i++)
-        if (idx->slots[i].present) v[n++] = &idx->slots[i];
-    if (n > 1) qsort(v, n, sizeof *v, sp_newest_of_each);
-    for (size_t i = 0; i < n; i++) {
-        const snapshot_slot *s = v[i];
-        if (i != 0 && v[i - 1]->e.dataset_id == s->e.dataset_id) continue;
-        room += (STM_SNAP_DEAD_LIST_MAX - s->dead_count) * SP_DEAD_PADDR_BYTES +
-                (STM_SNAP_COLD_DEAD_LIST_MAX - s->cold_dead_count) *
-                    SP_COLD_HASH_BYTES +
-                (STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX - s->boot_dead_count) *
-                    SP_BOOT_PADDR_BYTES;
-    }
-    free(v);
-    return room;
-}
-
-stm_status stm_snapshot_index_store_bytes(stm_snapshot_index *idx,
-                                          uint64_t *out_bytes,
-                                          uint64_t *out_entry_max,
-                                          uint64_t *out_room)
-{
-    if (!idx || !out_bytes || !out_entry_max || !out_room) return STM_EINVAL;
-    uint64_t bytes = 0;
-    pthread_mutex_lock(&idx->lock);
-    for (size_t i = 0; i < idx->slots_len; i++) {
-        const snapshot_slot *s = &idx->slots[i];
-        if (!s->present) continue;
-        bytes += STM_BTNODE_ENTRY_HDR_SIZE + SP_KEY_LEN + sp_value_len(s);
-    }
-    *out_room = sp_lists_room_locked(idx);
-    pthread_mutex_unlock(&idx->lock);
-    *out_bytes     = bytes;
-    *out_entry_max = STM_BTNODE_ENTRY_HDR_SIZE + SP_KEY_LEN + SP_VAL_MAX;
-    return STM_OK;
+stm_status stm_snapshot_index_measure(stm_snapshot_index *idx,
+                                      stm_tree_image_size *out) {
+    if (!idx || !out) return STM_EINVAL;
+    must_lock(&idx->lock);
+    stm_status s = sp_bound_locked(idx)
+                 ? stm_tree_image_measure(&idx->image, SP_VAL_MAX, out)
+                 : STM_EINVAL;
+    must_unlock(&idx->lock);
+    return s;
 }

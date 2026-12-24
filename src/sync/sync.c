@@ -69,18 +69,6 @@
 #include <string.h>
 #include <time.h>
 
-/* A device allocator tree entry as serialized: header, 8-byte key,
- * 8-byte value. */
-#define SYNC_ALLOC_ENTRY_BYTES   (STM_BTNODE_ENTRY_HDR_SIZE + 8u + 8u)
-/* What one dropped extent record can append to a snapshot's dead lists:
- * a paddr per replica and a cold hash. */
-#define SYNC_DEAD_BYTES_PER_DROP (8u * STM_EXTENT_MAX_REPLICAS + 32u)
-/* alloc_roots: a 48-byte value per device, all in one leaf. */
-_Static_assert(STM_POOL_DEVICES_MAX *
-               (STM_BTNODE_ENTRY_HDR_SIZE + 16u + STM_ALLOC_ROOTS_VALUE_BYTES)
-               <= STM_BTNODE_PAYLOAD_MAX, "alloc_roots fits one leaf");
-
-
 /* Dataset id for the pool's metadata-encryption key. Every pool has
  * a fixed (0, 0) entry for the metadata-node AEAD. Rotating dataset 0
  * would require re-encrypting every metadata node under the new key;
@@ -5488,11 +5476,10 @@ static void sync_images_keep(stm_sync *s)
 
 stm_status stm_sync_commit(stm_sync *s)
 {
-    return stm_sync_commit_floored(s, 0, 0, true);
+    return stm_sync_commit_floored(s, 0);
 }
 
-stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
-                                   uint64_t floor_groups, bool fill)
+stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes)
 {
     if (!s) return STM_EINVAL;
 
@@ -5656,11 +5643,9 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
                                                   target_gen);
     }
     /* Every metadata tree reserves from device 0's bootstrap. */
-    if (s->allocs[0]) {
-        stm_bootstrap *b0 = stm_alloc_bootstrap(s->allocs[0]);
-        stm_bootstrap_commit_set_floor(b0, floor_nodes, floor_groups);
-        if (fill) stm_bootstrap_commit_fill(b0);
-    }
+    if (s->allocs[0])
+        stm_bootstrap_commit_set_floor(stm_alloc_bootstrap(s->allocs[0]),
+                                       floor_nodes);
 
     /* Phase 2: Flush. Keyschema first (its tree nodes get allocated
      * before the alloc-tree's commit which fsyncs the bitmap — running
@@ -15665,43 +15650,51 @@ size_t stm_sync_dek_count(const stm_sync *s)
  * views; fs.c's snapshot, rollback and destroy frees do not take it, and
  * are kept out by the fs->global their callers hold. */
 
-stm_status stm_sync_meta_avail(stm_sync *s, uint64_t *out_nodes,
-                               uint64_t *out_groups, uint64_t *out_holes)
+stm_status stm_sync_meta_avail(stm_sync *s, uint64_t *out_nodes)
 {
-    if (!s || !out_nodes || !out_groups || !out_holes) return STM_EINVAL;
-    *out_nodes = *out_groups = *out_holes = 0;
-    stm_status rc = STM_OK;
+    if (!s || !out_nodes) return STM_EINVAL;
+    *out_nodes = 0;
     stm_pool_lock_shared(s->pool);
     pthread_mutex_lock(&s->lock);
     if (s->allocs[0])
-        rc = stm_bootstrap_avail(stm_alloc_bootstrap(s->allocs[0]),
-                                 s->current_gen, out_nodes, out_groups,
-                                 out_holes);
+        *out_nodes = stm_bootstrap_avail(stm_alloc_bootstrap(s->allocs[0]),
+                                         s->current_gen);
     pthread_mutex_unlock(&s->lock);
     stm_pool_unlock_shared(s->pool);
-    return rc;
+    return STM_OK;
+}
+
+/* Device 0's among `paddrs`, *out_m of them; the caller frees. */
+static stm_status meta_paddrs_mine(const uint64_t *paddrs, size_t n,
+                                   uint64_t **out, size_t *out_m)
+{
+    *out = NULL;
+    *out_m = 0;
+    if (n == 0) return STM_OK;
+    uint64_t *mine = malloc(n * sizeof *mine);
+    if (!mine) return STM_ENOMEM;
+    size_t m = 0;
+    for (size_t i = 0; i < n; i++)
+        if (stm_paddr_device(paddrs[i]) == 0u) mine[m++] = paddrs[i];
+    *out = mine;
+    *out_m = m;
+    return STM_OK;
 }
 
 stm_status stm_sync_meta_free_credit(stm_sync *s, const uint64_t *paddrs,
-                                     size_t n, uint64_t *out_nodes,
-                                     uint64_t *out_groups)
+                                     size_t n, uint64_t *out_nodes)
 {
-    if (!s || !out_nodes || !out_groups || (n && !paddrs)) return STM_EINVAL;
-    *out_nodes = *out_groups = 0;
+    if (!s || !out_nodes || (n && !paddrs)) return STM_EINVAL;
+    *out_nodes = 0;
     uint64_t *mine = NULL;
     size_t m = 0;
-    if (n) {
-        mine = malloc(n * sizeof *mine);
-        if (!mine) return STM_ENOMEM;
-        for (size_t i = 0; i < n; i++)
-            if (stm_paddr_device(paddrs[i]) == 0u) mine[m++] = paddrs[i];
-    }
-    stm_status rc = STM_OK;
+    stm_status rc = meta_paddrs_mine(paddrs, n, &mine, &m);
+    if (rc != STM_OK) return rc;
     stm_pool_lock_shared(s->pool);
     pthread_mutex_lock(&s->lock);
     if (s->allocs[0] && m)
         rc = stm_bootstrap_free_credit(stm_alloc_bootstrap(s->allocs[0]),
-                                       mine, m, out_nodes, out_groups);
+                                       mine, m, out_nodes);
     pthread_mutex_unlock(&s->lock);
     stm_pool_unlock_shared(s->pool);
     free(mine);
@@ -15709,45 +15702,23 @@ stm_status stm_sync_meta_free_credit(stm_sync *s, const uint64_t *paddrs,
 }
 
 stm_status stm_sync_meta_freed_gain(stm_sync *s, const uint64_t *paddrs,
-                                    size_t n, uint64_t *out_nodes,
-                                    uint64_t *out_groups)
+                                    size_t n, uint64_t *out_nodes)
 {
-    if (!s || !out_nodes || !out_groups || (n && !paddrs)) return STM_EINVAL;
-    *out_nodes = *out_groups = 0;
+    if (!s || !out_nodes || (n && !paddrs)) return STM_EINVAL;
+    *out_nodes = 0;
     uint64_t *mine = NULL;
     size_t m = 0;
-    if (n) {
-        mine = malloc(n * sizeof *mine);
-        if (!mine) return STM_ENOMEM;
-        for (size_t i = 0; i < n; i++)
-            if (stm_paddr_device(paddrs[i]) == 0u) mine[m++] = paddrs[i];
-    }
-    stm_status rc = STM_OK;
+    stm_status rc = meta_paddrs_mine(paddrs, n, &mine, &m);
+    if (rc != STM_OK) return rc;
     stm_pool_lock_shared(s->pool);
     pthread_mutex_lock(&s->lock);
     if (s->allocs[0] && m)
         rc = stm_bootstrap_freed_gain(stm_alloc_bootstrap(s->allocs[0]),
-                                      s->current_gen, mine, m, out_nodes,
-                                      out_groups);
+                                      s->current_gen, mine, m, out_nodes);
     pthread_mutex_unlock(&s->lock);
     stm_pool_unlock_shared(s->pool);
     free(mine);
     return rc;
-}
-
-stm_status stm_sync_meta_held_units(stm_sync *s, uint64_t *out_units,
-                                    uint64_t *out_aligned)
-{
-    if (!s || !out_units || !out_aligned) return STM_EINVAL;
-    *out_units = *out_aligned = 0;
-    stm_pool_lock_shared(s->pool);
-    pthread_mutex_lock(&s->lock);
-    if (s->allocs[0])
-        stm_bootstrap_held_units(stm_alloc_bootstrap(s->allocs[0]),
-                                 out_units, out_aligned);
-    pthread_mutex_unlock(&s->lock);
-    stm_pool_unlock_shared(s->pool);
-    return STM_OK;
 }
 
 stm_status stm_sync_meta_free_runs(stm_sync *s, uint64_t *out_runs)
@@ -15770,33 +15741,31 @@ stm_status stm_sync_meta_free_runs(stm_sync *s, uint64_t *out_runs)
     return rc;
 }
 
-stm_status stm_sync_meta_store_sizes(stm_sync *s, stm_sync_store_sizes *out)
+stm_status stm_sync_meta_stores(stm_sync *s, stm_sync_stores *out)
 {
     if (!s || !out) return STM_EINVAL;
     memset(out, 0, sizeof *out);
     stm_status rc = STM_OK;
-    if (s->dataset_idx)
-        rc = stm_dataset_index_store_bytes(s->dataset_idx, &out->dataset_bytes,
-                                           &out->dataset_entry_max);
-    if (rc == STM_OK && s->snap_idx)
-        rc = stm_snapshot_index_store_bytes(s->snap_idx, &out->snapshot_bytes,
-                                            &out->snapshot_entry_max,
-                                            &out->snapshot_room);
-    if (rc == STM_OK && s->cas_idx)
-        rc = stm_cas_index_store_bytes(s->cas_idx, &out->cas_bytes,
-                                       &out->cas_entry_max);
-    if (rc != STM_OK) return rc;
     stm_pool_lock_shared(s->pool);
+    if (s->dataset_idx)
+        rc = stm_dataset_index_measure(s->dataset_idx, &out->datasets);
+    if (rc == STM_OK && s->snap_idx)
+        rc = stm_snapshot_index_measure(s->snap_idx, &out->snapshots);
+    if (rc == STM_OK && s->cas_idx)
+        rc = stm_cas_index_measure(s->cas_idx, &out->cas, &out->unref);
+    if (rc == STM_OK && s->repair_log)
+        rc = stm_repair_log_index_measure(s->repair_log, &out->repairs);
     pthread_mutex_lock(&s->lock);
-    stm_alloc *a0 = s->allocs[0];
-    if (s->keyschema)
-        stm_keyschema_store_bytes(s->keyschema, &out->keyschema_bytes,
-                                  &out->keyschema_entry_max);
+    if (rc == STM_OK && s->roots)
+        rc = stm_alloc_roots_measure(s->roots, &out->roots);
+    if (rc == STM_OK && s->keyschema)
+        rc = stm_keyschema_measure(s->keyschema, &out->keys);
+    for (size_t i = 0; i < STM_POOL_DEVICES_MAX; i++)
+        out->devices += s->allocs[i] != NULL;
+    if (rc == STM_OK && s->allocs[0])
+        rc = stm_alloc_measure(s->allocs[0], &out->alloc, &out->pending);
     pthread_mutex_unlock(&s->lock);
-    uint64_t n = 0;
-    if (a0) rc = stm_alloc_tree_entries(a0, &n);
     stm_pool_unlock_shared(s->pool);
-    out->alloc_bytes = n * SYNC_ALLOC_ENTRY_BYTES;
     return rc;
 }
 
@@ -15805,64 +15774,140 @@ static uint64_t sync_sat_add(uint64_t a, uint64_t b)
     return a > UINT64_MAX - b ? UINT64_MAX : a + b;
 }
 
-static uint64_t sync_sat_mul(uint64_t a, uint64_t b)
+static uint64_t sync_min(uint64_t a, uint64_t b)
 {
-    return (b != 0 && a > UINT64_MAX / b) ? UINT64_MAX : a * b;
+    return a < b ? a : b;
 }
 
-/* A serialization packs leaves greedily, so every closed leaf holds more
- * than PAYLOAD_MAX - entry_max bytes; with more than one leaf it adds one
- * internal root. Each is one 128-KiB unit. */
-static uint64_t sync_store_units(uint64_t bytes, uint64_t entry_max)
-{
-    uint64_t room = STM_BTNODE_PAYLOAD_MAX > entry_max
-                  ? STM_BTNODE_PAYLOAD_MAX - entry_max + 1u : 1u;
-    uint64_t leaves = sync_sat_add(1u, bytes / room);
-    return leaves > 1u ? sync_sat_add(leaves, 1u) : 1u;
-}
+enum { STORE_ROOTS, STORE_DATASETS, STORE_SNAPSHOTS, STORE_CAS, STORE_ALLOC,
+       STORE_KEYS, STORE_CLAIMED };
 
-void stm_sync_meta_store_grow(const stm_sync_store_sizes *z,
+/* What `g`, and the commit itself, change in each store that `z` measures. */
+static void sync_store_claims(const stm_sync_stores *z,
                               const stm_sync_store_growth *g,
-                              stm_sync_store_sizes *out)
+                              const stm_tree_image_size *is[STORE_CLAIMED],
+                              stm_tree_image_claim c[STORE_CLAIMED])
 {
-    static const stm_sync_store_growth none;
-    if (!g) g = &none;
-    *out = *z;
-    out->dataset_bytes = sync_sat_add(z->dataset_bytes,
-                         sync_sat_mul(g->datasets, z->dataset_entry_max));
-    out->keyschema_bytes = sync_sat_add(z->keyschema_bytes,
-                           sync_sat_mul(g->keys, z->keyschema_entry_max));
-    /* A dropped record's replicas and cold hash, and a superseded engine
-     * node, each append to a snapshot's dead list, while it has room. */
-    uint64_t lists = sync_sat_add(sync_sat_mul(g->data_drops,
-                                               SYNC_DEAD_BYTES_PER_DROP),
-                                  sync_sat_mul(g->engine_nodes, 8u));
-    if (lists > z->snapshot_room) lists = z->snapshot_room;
-    out->snapshot_bytes = sync_sat_add(z->snapshot_bytes,
-                  sync_sat_add(sync_sat_mul(g->snapshots, z->snapshot_entry_max),
-                               lists));
-    out->cas_bytes = sync_sat_add(z->cas_bytes,
-                                  sync_sat_mul(g->data_pieces, z->cas_entry_max));
-    /* A piece reserves a run on each of its replicas' devices. */
-    out->alloc_bytes = sync_sat_add(z->alloc_bytes,
-                       sync_sat_mul(sync_sat_mul(g->data_pieces,
-                                                 STM_EXTENT_MAX_REPLICAS),
-                                    SYNC_ALLOC_ENTRY_BYTES));
+    const uint64_t chunks = sync_sat_add(z->cas.records, g->chunks);
+    is[STORE_ROOTS] = &z->roots;
+    c[STORE_ROOTS]  = (stm_tree_image_claim){
+        .adds  = z->devices > z->roots.records ? z->devices - z->roots.records
+                                               : 0u,
+        .edits = sync_min(z->devices, z->roots.records),
+    };
+    is[STORE_DATASETS] = &z->datasets;
+    c[STORE_DATASETS]  = (stm_tree_image_claim){
+        .adds = g->datasets, .edits = sync_sat_add(g->trees, g->dataset_edits),
+    };
+    is[STORE_SNAPSHOTS] = &z->snapshots;
+    c[STORE_SNAPSHOTS]  = (stm_tree_image_claim){
+        .adds  = sync_sat_add(sync_min(g->trees, z->snapshots.records),
+                              g->snapshots),
+        .edits = g->snapshot_edits,
+    };
+    /* A chunk that loses its last reference leaves in the same commit, and
+     * its blocks are freed. */
+    is[STORE_CAS] = &z->cas;
+    c[STORE_CAS]  = (stm_tree_image_claim){
+        .adds  = g->chunks,
+        .edits = sync_sat_add(sync_min(g->data_drops, chunks), z->unref),
+    };
+    is[STORE_ALLOC] = &z->alloc;
+    c[STORE_ALLOC]  = (stm_tree_image_claim){
+        .adds  = g->data_pieces,
+        .edits = sync_sat_add(sync_sat_add(g->data_drops, z->unref), z->pending),
+    };
+    is[STORE_KEYS] = &z->keys;
+    c[STORE_KEYS]  = (stm_tree_image_claim){ .adds = g->keys,
+                                             .edits = g->key_edits };
 }
 
-uint64_t stm_sync_meta_store_units(const stm_sync_store_sizes *z,
-                                   const stm_sync_store_growth *g)
+/* The nodes of the repair log full, however it filled up: records only join
+ * it, so every leaf but the last keeps the half that a split left it, which is
+ * what an empty tree is priced at that takes them all. */
+static uint64_t sync_repairs_most(const stm_sync_stores *z)
 {
-    stm_sync_store_sizes w;
-    stm_sync_meta_store_grow(z, g, &w);
-    uint64_t u = sync_store_units(w.dataset_bytes, z->dataset_entry_max);
-    u = sync_sat_add(u, sync_store_units(w.snapshot_bytes,
-                                         z->snapshot_entry_max));
-    u = sync_sat_add(u, sync_store_units(w.cas_bytes, z->cas_entry_max));
-    u = sync_sat_add(u, sync_store_units(w.keyschema_bytes,
-                                         z->keyschema_entry_max));
-    u = sync_sat_add(u, sync_store_units(w.alloc_bytes,
-                                         SYNC_ALLOC_ENTRY_BYTES));
-    /* alloc_roots and repair_log are one leaf each. */
-    return sync_sat_add(u, 2u);
+    const stm_tree_image_size none = {
+        .debt = { .fresh = true },
+        .rec_bytes = z->repairs.rec_bytes, .rec_spill = z->repairs.rec_spill,
+    };
+    const stm_tree_image_claim all = { .adds = STM_REPAIR_LOG_MAX_ENTRIES };
+    return stm_tree_image_size_bound(&none, &all);
 }
+
+void stm_sync_meta_price(const stm_sync_stores *z, const stm_sync_store_growth *g,
+                         stm_sync_store_price *out)
+{
+    static const stm_sync_store_growth nothing;
+    const stm_tree_image_size *is[STORE_CLAIMED];
+    stm_tree_image_claim c[STORE_CLAIMED];
+    if (!g) g = &nothing;
+    *out = (stm_sync_store_price){ .after = *z };
+    sync_store_claims(z, g, is, c);
+    stm_tree_image_size *const then[STORE_CLAIMED] = {
+        [STORE_ROOTS]     = &out->after.roots,
+        [STORE_DATASETS]  = &out->after.datasets,
+        [STORE_SNAPSHOTS] = &out->after.snapshots,
+        [STORE_CAS]       = &out->after.cas,
+        [STORE_ALLOC]     = &out->after.alloc,
+        [STORE_KEYS]      = &out->after.keys,
+    };
+    for (size_t i = 0; i < STORE_CLAIMED; i++) {
+        out->writes = sync_sat_add(out->writes,
+                                   stm_tree_image_size_bound(is[i], &c[i]));
+        out->grows  = sync_sat_add(out->grows,
+                                   stm_tree_image_size_after(is[i], &c[i],
+                                                             then[i]));
+    }
+    out->after.pending = sync_sat_add(sync_sat_add(z->pending, g->data_drops),
+                                      z->unref);
+    out->after.unref   = 0;
+    /* The nodes it has yet to get and once more all: what it takes of the
+     * first the next price no longer asks for, so it is no growth here. */
+    const uint64_t most = sync_repairs_most(z);
+    const uint64_t has  = sync_min(sync_sat_add(z->repairs.debt.leaves,
+                                                z->repairs.debt.internal), most);
+    out->writes = sync_sat_add(out->writes, sync_sat_add(most - has, most));
+}
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+bool stm_sync_stores_kept_for_test(const stm_sync_stores *z,
+                                   const stm_sync_store_growth *g,
+                                   const stm_sync_stores *now,
+                                   char *why, size_t len)
+{
+    static const char *const name[STORE_CLAIMED] = {
+        "allocator roots", "datasets", "snapshots", "cas", "allocator", "keys",
+    };
+    const stm_tree_image_size *is[STORE_CLAIMED];
+    stm_tree_image_claim c[STORE_CLAIMED];
+    const stm_tree_image_size *const then[STORE_CLAIMED] = {
+        &now->roots, &now->datasets, &now->snapshots, &now->cas, &now->alloc,
+        &now->keys,
+    };
+    sync_store_claims(z, g, is, c);
+    for (size_t i = 0; i < STORE_CLAIMED; i++) {
+        const uint64_t keys = is[i]->all ? UINT64_MAX
+                            : sync_sat_add(is[i]->due,
+                                           sync_sat_add(c[i].adds, c[i].edits));
+        const uint64_t nodes = stm_tree_image_size_bound(is[i], &c[i]);
+        if (then[i]->last_keys <= keys && then[i]->last_nodes <= nodes) continue;
+        (void)snprintf(why, len, "%s: %llu keys of %llu, %llu nodes of %llu",
+                       name[i], (unsigned long long)then[i]->last_keys,
+                       (unsigned long long)keys,
+                       (unsigned long long)then[i]->last_nodes,
+                       (unsigned long long)nodes);
+        return false;
+    }
+    const uint64_t most = sync_repairs_most(z);
+    if (now->repairs.last_nodes <= most &&
+        now->repairs.debt.leaves + now->repairs.debt.internal <= most)
+        return true;
+    (void)snprintf(why, len, "repair log: %llu nodes written, %llu had, of %llu",
+                   (unsigned long long)now->repairs.last_nodes,
+                   (unsigned long long)(now->repairs.debt.leaves +
+                                        now->repairs.debt.internal),
+                   (unsigned long long)most);
+    return false;
+}
+#endif

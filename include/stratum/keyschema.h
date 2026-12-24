@@ -106,10 +106,9 @@ void stm_keyschema_keep(stm_keyschema *ks);
 STM_MUST_USE
 stm_status stm_keyschema_check(stm_keyschema *ks, bool *out_same);
 
-/* The leaf bytes of every entry, header and key included, and the most one
- * entry can take. Either may be NULL. */
-void stm_keyschema_store_bytes(const stm_keyschema *ks, uint64_t *out_bytes,
-                                 uint64_t *out_entry_max);
+/* For the admission (stm_tree_image_measure). */
+STM_MUST_USE
+stm_status stm_keyschema_measure(stm_keyschema *ks, stm_tree_image_size *out);
 
 /* Each node of the durable tree, for the mount's reconcile (#791). */
 STM_MUST_USE

@@ -2753,24 +2753,15 @@ stm_status stm_dataset_index_check(stm_dataset_index *idx, bool *out_same) {
     return s;
 }
 
-stm_status stm_dataset_index_store_bytes(stm_dataset_index *idx,
-                                         uint64_t *out_bytes,
-                                         uint64_t *out_entry_max)
-{
-    if (!idx || !out_bytes || !out_entry_max) return STM_EINVAL;
-    uint64_t bytes = STM_BTNODE_ENTRY_HDR_SIZE + DS_KEY_LEN +
-                     DS_POOL_DEFAULTS_VAL_LEN;
-    pthread_mutex_lock(&idx->lock);
-    for (size_t i = 0; i < idx->slots_len; i++) {
-        const dataset_slot *s = idx->slots[i];
-        if (!s->present) continue;
-        bytes += STM_BTNODE_ENTRY_HDR_SIZE + DS_KEY_LEN + DS_VAL_FIXED +
-                 s->e.name_len;
-    }
-    pthread_mutex_unlock(&idx->lock);
-    *out_bytes     = bytes;
-    *out_entry_max = STM_BTNODE_ENTRY_HDR_SIZE + DS_KEY_LEN + DS_VAL_MAX;
-    return STM_OK;
+stm_status stm_dataset_index_measure(stm_dataset_index *idx,
+                                     stm_tree_image_size *out) {
+    if (!idx || !out) return STM_EINVAL;
+    must_lock(&idx->lock);
+    stm_status s = ds_bound_locked(idx)
+                 ? stm_tree_image_measure(&idx->image, DS_VAL_MAX, out)
+                 : STM_EINVAL;
+    must_unlock(&idx->lock);
+    return s;
 }
 
 stm_status stm_dataset_index_present_engines(stm_dataset_index *idx,

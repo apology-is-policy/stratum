@@ -1199,12 +1199,10 @@ stm_status stm_dataset_index_commit_engines_flush(stm_dataset_index *idx,
 STM_MUST_USE
 stm_status stm_dataset_index_commit_engines_finalize(stm_dataset_index *idx);
 
-/* The bytes all records of the index take together (an entry
- * costs its btnode header, key and value), and the most one entry can. */
+/* For the admission (stm_tree_image_measure). */
 STM_MUST_USE
-stm_status stm_dataset_index_store_bytes(stm_dataset_index *idx,
-                                         uint64_t *out_bytes,
-                                         uint64_t *out_entry_max);
+stm_status stm_dataset_index_measure(stm_dataset_index *idx,
+                                     stm_tree_image_size *out);
 
 /* The ids of the present datasets, up to `cap`; *out_n is how many
  * there are (STM_ERANGE when more than `cap`). */

@@ -199,13 +199,17 @@ typedef struct {
     bool     all;                   /* ... or every one, in this tree or a new one */
     uint64_t rec_bytes;             /* leaf bytes a record takes at most */
     uint64_t rec_spill;             /* nodes besides the leaf, at most */
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    uint64_t last_keys, last_nodes; /* the last flush's (stm_tree_image) */
+#endif
 } stm_tree_image_size;
 
-/* Keys that are touched before a flush: `puts` may have a record then, `dels`
- * have none. Touching a key twice is one, and counting it twice is safe. */
+/* Keys touched before a flush. Touching a key twice is one, and counting it
+ * twice is safe. */
 typedef struct {
-    uint64_t puts;
-    uint64_t dels;
+    uint64_t adds;      /* that may have a record then which the tree has
+                         * not, or a longer one */
+    uint64_t edits;     /* whose record goes, or gets no longer */
 } stm_tree_image_claim;
 
 /* The size now, no record longer than `val_max` bytes. STM_EBUSY with a flush

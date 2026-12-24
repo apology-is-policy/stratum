@@ -358,10 +358,11 @@ stm_status stm_cas_index_finalize(stm_cas_index *idx);
 void stm_cas_index_abort(stm_cas_index *idx);
 void stm_cas_index_keep(stm_cas_index *idx);
 
-/* The bytes the entries with a reference take in the store, and one of them. */
+/* For the admission (stm_tree_image_measure), and the records no reference
+ * is left to, which the next commit's sweep takes out. */
 STM_MUST_USE
-stm_status stm_cas_index_store_bytes(stm_cas_index *idx, uint64_t *out_bytes,
-                                     uint64_t *out_entry_max);
+stm_status stm_cas_index_measure(stm_cas_index *idx, stm_tree_image_size *out,
+                                 uint64_t *out_unref);
 
 /* #791 mount reconcile: report every live bootstrap node the durable CAS index
  * tree occupies via `fn`. */

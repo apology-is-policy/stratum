@@ -113,6 +113,11 @@ stm_status stm_repair_log_index_finalize(stm_repair_log_index *rl);
 void stm_repair_log_index_abort(stm_repair_log_index *rl);
 void stm_repair_log_index_keep(stm_repair_log_index *rl);
 
+/* For the admission (stm_tree_image_measure). */
+STM_MUST_USE
+stm_status stm_repair_log_index_measure(stm_repair_log_index *rl,
+                                        stm_tree_image_size *out);
+
 /* Whether the log on the disk is this one: stm_tree_image_check, for tests. */
 STM_MUST_USE
 stm_status stm_repair_log_index_check(stm_repair_log_index *rl, bool *out_same);

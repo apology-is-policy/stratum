@@ -176,7 +176,7 @@ STM_TEST(alloc_roots_come_back_at_the_next_mount) {
         stm_tree_image_size z;
         STM_ASSERT_OK(stm_alloc_roots_measure(e.r, &z));
         const uint64_t bound = stm_tree_image_size_bound(
-            &z, &(stm_tree_image_claim){ .puts = 2 });
+            &z, &(stm_tree_image_claim){ .adds = 2 });
         const uint64_t before = ar_held(&e);
         ar_put(&e, n - 1u, n);
         ar_put(&e, n / 2u, 100u + n);

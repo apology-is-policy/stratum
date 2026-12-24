@@ -46,7 +46,6 @@ struct stm_keyschema {
     ks_entry      **v;        /* count entries, by (dataset_id, key_id) */
     size_t          count;
     size_t          cap;
-    uint64_t        bytes;    /* ks_entry_bytes over the entries */
 
     stm_tree_image  image;
     uint8_t         val[KS_VAL_MAX];    /* ks_record's answer */
@@ -202,23 +201,6 @@ static ks_entry *entry_new(uint64_t dataset_id, uint64_t key_id,
     return e;
 }
 
-/* The leaf bytes one entry takes: stm_btnode_leaf_encoded_bytes's
- * per-entry sum for a 16-byte key and an encode_val value. */
-static size_t ks_bytes_of(size_t corvus_path_len, size_t wrapped_len)
-{
-    return STM_BTNODE_ENTRY_HDR_SIZE + 16u + KS_VAL_HDR_LEN
-           + corvus_path_len + wrapped_len;
-}
-
-static size_t ks_entry_bytes(const ks_entry *e)
-{
-    return ks_bytes_of(e->corvus_dataset_path_len, e->wrapped_len);
-}
-
-#define KS_ENTRY_BYTES_MAX                                                 \
-    ((size_t)STM_BTNODE_ENTRY_HDR_SIZE + 16u + KS_VAL_HDR_LEN +            \
-     STM_KEYSCHEMA_CORVUS_PATH_MAX + STM_KEYSCHEMA_WRAPPED_MAX)
-
 /* The position of the first entry at or past (dataset_id, key_id). */
 static size_t ks_lower(const stm_keyschema *ks,
                          uint64_t dataset_id, uint64_t key_id)
@@ -274,7 +256,6 @@ static void ks_put_at(stm_keyschema *ks, size_t i, ks_entry *e)
     memmove(&ks->v[i + 1u], &ks->v[i], (ks->count - i) * sizeof *ks->v);
     ks->v[i] = e;
     ks->count++;
-    ks->bytes += ks_entry_bytes(e);
 }
 
 /* Remove and free the `n` entries from position `i`. */
@@ -282,7 +263,6 @@ static void ks_drop(stm_keyschema *ks, size_t i, size_t n)
 {
     if (n == 0) return;
     for (size_t k = i; k < i + n; k++) {
-        ks->bytes -= ks_entry_bytes(ks->v[k]);
         ks_touch(ks, ks->v[k]);
         entry_free(ks->v[k]);
     }
@@ -455,11 +435,10 @@ stm_status stm_keyschema_reconcile_mark(stm_keyschema *ks,
     return STM_OK;
 }
 
-void stm_keyschema_store_bytes(const stm_keyschema *ks, uint64_t *out_bytes,
-                                 uint64_t *out_entry_max)
+stm_status stm_keyschema_measure(stm_keyschema *ks, stm_tree_image_size *out)
 {
-    if (out_bytes)     *out_bytes     = ks ? ks->bytes : 0u;
-    if (out_entry_max) *out_entry_max = KS_ENTRY_BYTES_MAX;
+    if (!ks || !out) return STM_EINVAL;
+    return stm_tree_image_measure(&ks->image, KS_VAL_MAX, out);
 }
 
 /* ========================================================================= */

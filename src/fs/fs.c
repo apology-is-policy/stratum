@@ -236,6 +236,12 @@ typedef struct {
     uint64_t xdels, xdrops;             /* what they count */
 } fs_admit_ino;
 
+/* The datasets' trees in the epoch's commit: the nodes their engines may
+ * write, and how many of the trees it writes at all. */
+typedef struct {
+    uint64_t nodes, trees;
+} fs_admit_trees;
+
 /* What buffered inserts of one inode admitted this epoch and its drains
  * have not yet spent (fs_iou_note_locked, fs_iou_spend). */
 typedef struct {
@@ -425,15 +431,13 @@ struct stm_fs {
     bool                   admit_any;     /* a claim was admitted in it, or
                                            * nodes freed: a commit makes room */
     stm_status             admit_err;     /* the last epoch's failed read */
-    uint64_t               admit_avail_n, admit_avail_g;
-    uint64_t               admit_avail_h;   /* the holes clear already */
-    uint64_t               admit_held_units, admit_held_aligned;
+    uint64_t               admit_avail;   /* nodes, as the epoch began */
     /* What a rollback's commit frees, which the commit after it finds
      * available: credited against the reserve this epoch keeps. */
-    uint64_t               admit_freed_n, admit_freed_g;
-    stm_sync_store_sizes   admit_sizes;
+    uint64_t               admit_freed;
+    stm_sync_stores        admit_stores;
     stm_sync_store_growth  admit_growth;
-    uint64_t               admit_engines; /* sum of the entries' bounds */
+    fs_admit_trees         admit_engines; /* summed over the entries */
     fs_admit_eng          *admit_eng;
     uint32_t               admit_n, admit_cap;
     fs_iou                *admit_iou;
@@ -450,8 +454,8 @@ struct stm_fs {
     /* The reserve a floored commit stood for, owed at the next epoch's
      * start (fs_admit_reset checks it). */
     bool              check_res_armed;
-    uint64_t          check_res_n, check_res_g;
-    uint64_t          check_res_units;  /* the store units that reserve held */
+    uint64_t          check_res;
+    uint64_t          check_res_stores;   /* of it, what the stores take */
     /* The last epoch's whole deletes' reserve fit what it had available:
      * every commit since must keep it so (INV-2). */
     bool              check_inv2_held;
@@ -503,10 +507,9 @@ struct stm_fs {
     uint32_t   rollback_node_free_fail_n;  /* device-0 frees to fail */
     uint32_t   rollback_node_free_fail_every, rollback_node_free_seen;
     _Atomic(stm_status) rollback_floors_fail_next;
-    uint64_t   rollback_credit_n, rollback_credit_g;
+    uint64_t   rollback_credit;
     bool       rollback_gain_unread_next, rollback_gain_known;
-    uint64_t   rollback_gain_n, rollback_gain_g;
-    uint64_t   rollback_settled_n, rollback_settled_g;
+    uint64_t   rollback_gain, rollback_settled;
     bool       rollback_credit_off;
     bool       retire_off;
     _Atomic(stm_status) destroy_commit_fail_next;
@@ -540,7 +543,6 @@ struct stm_fs {
     _Atomic(stm_status) fail_drains;
     atomic_uint fail_drains_skip;    /* drain writes run before it */
     atomic_uint refuse_admits;       /* admissions to refuse, each once */
-    atomic_bool fill_commits;        /* fs_commit_fills answers yes */
     atomic_uint refuse_ops;          /* ... and after the commit too */
     atomic_uint refuse_in_span;      /* ... of those made inside a span */
     atomic_uint refuse_migrate_asks; /* cold migrate gate asks to refuse */
@@ -611,9 +613,10 @@ struct stm_fs {
 /* and has it admitted (fs_txn_begin_claim, fs_admit) only while what   */
 /* the next commit may then write -- each engine's                      */
 /* stm_btree_engine_commit_bound over its debt as the epoch began plus  */
-/* the epoch's claims, and every store rewritten whole -- fits what     */
-/* device 0's bootstrap had available when the epoch began, less the    */
-/* deletes' reserve when the commit is a growing one. An epoch is the   */
+/* the epoch's claims, and each store's (stm_sync_meta_price) -- fits   */
+/* what device 0's bootstrap had available when the epoch began, and    */
+/* when the commit is a growing one leaves the deletes' reserve to the  */
+/* commit after it. An epoch is the                                     */
 /* span between two commits. A claim never straddles a commit: every    */
 /* mutation sits in an fs->txn span, which a commit waits out, and a    */
 /* claim is admitted when its span begins (or under fs->global EX); an  */
@@ -709,12 +712,16 @@ static void fs_engine_claim_add(stm_btree_engine_claim *to,
 static void fs_store_growth_add(stm_sync_store_growth *to,
                                 const stm_sync_store_growth *g)
 {
-    to->data_pieces  = fs_sat_add(to->data_pieces, g->data_pieces);
-    to->data_drops   = fs_sat_add(to->data_drops, g->data_drops);
-    to->engine_nodes = fs_sat_add(to->engine_nodes, g->engine_nodes);
-    to->datasets     = fs_sat_add(to->datasets, g->datasets);
-    to->snapshots    = fs_sat_add(to->snapshots, g->snapshots);
-    to->keys         = fs_sat_add(to->keys, g->keys);
+    to->data_pieces    = fs_sat_add(to->data_pieces, g->data_pieces);
+    to->data_drops     = fs_sat_add(to->data_drops, g->data_drops);
+    to->chunks         = fs_sat_add(to->chunks, g->chunks);
+    to->trees          = fs_sat_add(to->trees, g->trees);
+    to->datasets       = fs_sat_add(to->datasets, g->datasets);
+    to->dataset_edits  = fs_sat_add(to->dataset_edits, g->dataset_edits);
+    to->snapshots      = fs_sat_add(to->snapshots, g->snapshots);
+    to->snapshot_edits = fs_sat_add(to->snapshot_edits, g->snapshot_edits);
+    to->keys           = fs_sat_add(to->keys, g->keys);
+    to->key_edits      = fs_sat_add(to->key_edits, g->key_edits);
 }
 
 static void fs_claim_begin(stm_fs *fs)
@@ -816,21 +823,6 @@ static void fs_delete_min_claim(stm_btree_engine_claim *c)
     c->put_bytes = FS_DELETE_MIN_PUTS * FS_NS_PUT_BYTES;
 }
 
-static uint64_t fs_nodes_to_groups(uint64_t nodes)
-{
-    return nodes / 8u + (nodes % 8u != 0);
-}
-
-/* Whole groups a commit writing `nodes` single nodes and `units` units
- * may break, with `holes` nodes it takes first in groups not whole at the
- * epoch's start (stm_bootstrap_avail). */
-static uint64_t fs_commit_groups(uint64_t nodes, uint64_t units,
-                                 uint64_t holes)
-{
-    uint64_t past = nodes > holes ? nodes - holes : 0;
-    return fs_sat_add(units, fs_nodes_to_groups(past));
-}
-
 /* Of `frag` claimed pieces past a call's first, the most that can land:
  * each takes a whole free run, and none is made within an epoch. Caller
  * holds admit_mu. */
@@ -892,98 +884,99 @@ static void fs_admit_eng_refresh(const stm_fs *fs, fs_admit_eng *e)
     e->res = fs_delete_price(&e->snap, &c);
 }
 
-static uint64_t fs_admit_units(const stm_fs *fs,
-                               const stm_sync_store_growth *g,
-                               uint64_t engines);
+/* A snapshot's delete frees at most two full lists, takes its record out,
+ * gives the one after it another predecessor, and moves the lists to the one
+ * before it (stm_snapshot_delete). */
+static const stm_sync_store_growth fs_snap_delete_growth = {
+    .data_drops     = STM_SNAP_DEAD_LIST_MAX + STM_SNAP_COLD_DEAD_LIST_MAX,
+    .snapshots      = 1u,
+    .snapshot_edits = 2u,
+};
 
-/* The deletes' reserve: a minimal delete in any dataset after this
- * commit (an unrooted dataset writes nothing until an op roots it), with
- * every store
- * rewritten at its size after this epoch's growth `g` and the nodes both
- * commits write (`engines` and the delete's), each of which may append to
- * a snapshot's dead list. With `credit`, less
- * the store units commits wrote or the mount loaded and still hold (each its
- * store's current copy): this commit frees each one whose store it
- * rewrites (free to the next commit; a failed free fails the commit), and
- * leaves its charge for the others unwritten (a store it does not rewrite
- * is the size that copy was written at), so each such unit is owed back
- * as eight nodes and each aligned one as a whole group; and less what a
- * rollback's commit frees (admit_freed_*), which it cannot take itself
- * and the next commit finds available. Without, the reserve as the delete
- * needs it. Caller holds admit_mu. */
-static uint64_t fs_admit_reserve_engines(const stm_fs *fs)
+/* What the stores take of a minimal delete's commit over `z`: its tree's root,
+ * and an extent record with each of its deletes, as a step of an orphan's free
+ * drops. */
+static uint64_t fs_delete_stores_price(const stm_sync_stores *z)
+{
+    static const stm_sync_store_growth g = {
+        .data_drops = FS_UNLINK_TRIMS, .trees = 1u,
+    };
+    stm_sync_store_price p;
+    stm_sync_meta_price(z, &g, &p);
+    return p.writes;
+}
+
+/* The deletes' reserve, with the stores as `z`: what a commit takes that
+ * makes a minimal delete in any dataset (an unrooted one writes nothing until
+ * an op roots it), or a snapshot's where there is one. Caller holds
+ * admit_mu. */
+static uint64_t fs_admit_reserve(const stm_fs *fs, const stm_sync_stores *z)
 {
     uint64_t worst = 0;
     for (uint32_t i = 0; i < fs->admit_n; i++)
         if (fs->admit_eng[i].res > worst) worst = fs->admit_eng[i].res;
+    worst = fs_sat_add(worst, fs_delete_stores_price(z));
+    if (z->snapshots.records != 0u) {
+        stm_sync_store_price p;
+        stm_sync_meta_price(z, &fs_snap_delete_growth, &p);
+        if (p.writes > worst) worst = p.writes;
+    }
     return worst;
 }
 
-static void fs_admit_reserve(const stm_fs *fs, const stm_sync_store_growth *g,
-                             uint64_t engines, bool credit,
-                             uint64_t *out_n, uint64_t *out_g,
-                             uint64_t *out_units)
-{
-    uint64_t b = fs_admit_reserve_engines(fs);
-    uint64_t units = fs_admit_units(fs, g, fs_sat_add(engines, b));
-    if (out_units) *out_units = units;
-    uint64_t un = units, ug = units;
-    if (credit) {
-        un = units > fs->admit_held_units ? units - fs->admit_held_units : 0;
-        ug = units > fs->admit_held_aligned
-           ? units - fs->admit_held_aligned : 0;
-    }
-    uint64_t rn = fs_sat_add(b, fs_sat_mul(un, 8u));
-    uint64_t rg = fs_sat_add(ug, fs_nodes_to_groups(b));
-    if (credit) {
-        rn = rn > fs->admit_freed_n ? rn - fs->admit_freed_n : 0;
-        rg = rg > fs->admit_freed_g ? rg - fs->admit_freed_g : 0;
-    }
-    *out_n = rn;
-    *out_g = rg;
-}
-
-static bool fs_admit_fits(const stm_fs *fs, const stm_sync_store_growth *g,
-                          uint64_t engines, uint64_t units, bool growing)
-{
-    uint64_t rn = 0, rg = 0;
-    if (growing) fs_admit_reserve(fs, g, engines, true, &rn, &rg, NULL);
-    uint64_t need_n = fs_sat_add(engines, fs_sat_mul(units, 8u));
-    /* The holes are the commit's alone: the reserve is held in whole
-     * groups (the commit's floor), as nothing says which holes the commit
-     * leaves. They are every node of a group not whole: a commit that needs
-     * the ones the last commit freed fills (fs_commit_fills). */
-    uint64_t need_g = fs_commit_groups(engines, units,
-                                       fs->admit_avail_n -
-                                       8u * fs->admit_avail_g);
-    uint64_t have_n = fs->admit_avail_n > rn ? fs->admit_avail_n - rn : 0;
-    uint64_t have_g = fs->admit_avail_g > rg ? fs->admit_avail_g - rg : 0;
-    return need_n <= have_n && need_g <= have_g;
-}
-
-/* The stores' growth from `g` and `engines` nodes written, beside the
- * extent pieces past the first and the drops as the epoch counts them.
- * Caller holds admit_mu. */
+/* The stores' part of the commit that takes `g` and the trees `t`, beside the
+ * extent pieces past the first and the drops as the epoch counts them. Caller
+ * holds admit_mu. */
 static void fs_admit_growth_all(const stm_fs *fs,
                                 const stm_sync_store_growth *g,
-                                uint64_t engines, stm_sync_store_growth *out)
+                                const fs_admit_trees *t,
+                                stm_sync_store_growth *out)
 {
     *out = *g;
     out->data_pieces = fs_sat_add(out->data_pieces,
                                   fs_admit_frag_eff(fs, fs->admit_frag));
     out->data_drops  = fs_sat_add(out->data_drops, fs->admit_xdrops);
-    /* Each engine node the commit writes may supersede one a snapshot
-     * keeps, appended to its dead list. */
-    out->engine_nodes = fs_sat_add(out->engine_nodes, engines);
+    out->trees       = fs_sat_add(out->trees, t->trees);
 }
 
-static uint64_t fs_admit_units(const stm_fs *fs,
-                               const stm_sync_store_growth *g,
-                               uint64_t engines)
+static void fs_admit_price(const stm_fs *fs, const stm_sync_store_growth *g,
+                           const fs_admit_trees *t, stm_sync_store_price *out)
 {
     stm_sync_store_growth all;
-    fs_admit_growth_all(fs, g, engines, &all);
-    return stm_sync_meta_store_units(&fs->admit_sizes, &all);
+    fs_admit_growth_all(fs, g, t, &all);
+    stm_sync_meta_price(&fs->admit_stores, &all, out);
+}
+
+/* Whether a commit that takes `g` and the trees `t` finds its nodes, and a
+ * growing one leaves the next the deletes' reserve. What it writes of a store
+ * in the place of a node, the next commit finds free but for the growth; of
+ * the trees nothing is counted back, as a snapshot may keep all of it. Off the
+ * reserve goes what a rollback's commit frees (admit_freed), which it cannot
+ * take itself and the next one finds. Caller holds admit_mu. */
+static bool fs_admit_fits(const stm_fs *fs, const stm_sync_store_growth *g,
+                          const fs_admit_trees *t, bool growing)
+{
+    stm_sync_store_price p;
+    fs_admit_price(fs, g, t, &p);
+    if (fs_sat_add(t->nodes, p.writes) > fs->admit_avail) return false;
+    if (!growing) return true;
+    const uint64_t left = fs_sat_add(fs_sat_add(t->nodes, p.grows),
+                                     fs_admit_reserve(fs, &p.after));
+    return left <= fs_sat_add(fs->admit_avail, fs->admit_freed);
+}
+
+/* `was` out of the sums and `now` in; either may be NULL. */
+static void fs_admit_trees_move(fs_admit_trees *t, const fs_admit_eng *was,
+                                const fs_admit_eng *now)
+{
+    if (was) {
+        t->nodes -= was->bound;
+        t->trees -= was->bound != 0u;
+    }
+    if (now) {
+        t->nodes = fs_sat_add(t->nodes, now->bound);
+        t->trees += now->bound != 0u;
+    }
 }
 
 /* Caller holds admit_mu. */
@@ -1031,7 +1024,7 @@ static stm_status fs_admit_entry(stm_fs *fs, uint64_t ds, fs_admit_eng **out)
     stm_status s = fs_admit_debt(fs, ds, &e->snap);
     if (s != STM_OK) return s;
     fs_admit_eng_refresh(fs, e);
-    fs->admit_engines = fs_sat_add(fs->admit_engines, e->bound);
+    fs_admit_trees_move(&fs->admit_engines, NULL, e);
     fs->admit_n++;
     *out = e;
     return STM_OK;
@@ -1140,12 +1133,12 @@ static void fs_admit_recap_locked(stm_fs *fs)
         if (e) e->xdels = fs_sat_add(e->xdels, a->xdels);
         fs->admit_xdrops = fs_sat_add(fs->admit_xdrops, a->xdrops);
     }
-    uint64_t engines = 0;
+    fs_admit_trees t = { 0 };
     for (uint32_t i = 0; i < fs->admit_n; i++) {
         fs_admit_eng_refresh(fs, &fs->admit_eng[i]);
-        engines = fs_sat_add(engines, fs->admit_eng[i].bound);
+        fs_admit_trees_move(&t, NULL, &fs->admit_eng[i]);
     }
-    fs->admit_engines = engines;
+    fs->admit_engines = t;
 }
 
 /* Admit plain claims src[0..n) (distinct datasets), extent claims
@@ -1229,14 +1222,13 @@ static stm_status fs_admit_claims_locked(stm_fs *fs, const fs_claim_ent *src,
         fs->admit_frag      = fs_sat_add(fs->admit_frag, x->frag);
         g.data_pieces       = fs_sat_add(g.data_pieces, x->pieces);
     }
-    uint64_t engines = fs->admit_engines;
+    fs_admit_trees t = fs->admit_engines;
     for (uint32_t k = 0; k < nd; k++) {
         fs_admit_eng_refresh(fs, ents[k]);
-        engines = fs_sat_add(engines - keep[k].bound, ents[k]->bound);
+        fs_admit_trees_move(&t, &keep[k], ents[k]);
     }
 
-    uint64_t units = fs_admit_units(fs, &g, engines);
-    if (!fs_admit_fits(fs, &g, engines, units, growing)) {
+    if (!fs_admit_fits(fs, &g, &t, growing)) {
         for (uint32_t k = 0; k < nd; k++) *ents[k] = keep[k];
         /* An entry new here goes: every other was placed before it. */
         for (uint32_t i = 0; i < nx; i++) {
@@ -1251,7 +1243,7 @@ static stm_status fs_admit_claims_locked(stm_fs *fs, const fs_claim_ent *src,
         fs->admit_xdrops = keep_xdrops;
         return STM_ENOSPC;
     }
-    fs->admit_engines = engines;
+    fs->admit_engines = t;
     fs->admit_growth  = g;
     fs->admit_any     = true;
     if (growing)
@@ -1267,9 +1259,7 @@ static stm_status fs_admit_split_locked(stm_fs *fs)
     if (fs->admit_err != STM_OK) return fs->admit_err;
     fs->admit_runs = fs_sat_add(fs->admit_runs, 1u);
     fs_admit_recap_locked(fs);
-    uint64_t units = fs_admit_units(fs, &fs->admit_growth, fs->admit_engines);
-    if (!fs_admit_fits(fs, &fs->admit_growth, fs->admit_engines, units,
-                       true)) {
+    if (!fs_admit_fits(fs, &fs->admit_growth, &fs->admit_engines, true)) {
         fs->admit_runs--;
         fs_admit_recap_locked(fs);
         return STM_ENOSPC;
@@ -3047,29 +3037,21 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
  * Caller excludes every span (fs->global EX or fs->txn WRLOCK). */
 static void fs_admit_reset(stm_fs *fs)
 {
-    uint64_t avail_n = 0, avail_g = 0, avail_h = 0, runs = 0;
-    uint64_t held = 0, aligned = 0;
-    stm_sync_store_sizes sizes;
-    stm_status s = stm_sync_meta_avail(fs->sync, &avail_n, &avail_g, &avail_h);
-    if (s == STM_OK) s = stm_sync_meta_held_units(fs->sync, &held, &aligned);
+    uint64_t avail = 0, runs = 0;
+    stm_sync_stores stores;
+    stm_status s = stm_sync_meta_avail(fs->sync, &avail);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    /* The floored commit just made left the reserve it stood for: the
-     * floor held its credited part, and its frees and unwritten store
-     * charges the rest. */
-    bool check_units = s == STM_OK && fs->check_res_armed;
-    if (s == STM_OK && fs->check_res_armed &&
-        (avail_n < fs->check_res_n || avail_g < fs->check_res_g)) {
+    /* The floored commit just made left the reserve it stood for. */
+    bool check_stores = s == STM_OK && fs->check_res_armed;
+    if (check_stores && avail < fs->check_res) {
         fprintf(stderr, "STRATUM-FS TESTING: after a floored commit %llu "
-                "nodes / %llu groups are available, below the reserve "
-                "%llu / %llu it kept\n",
-                (unsigned long long)avail_n, (unsigned long long)avail_g,
-                (unsigned long long)fs->check_res_n,
-                (unsigned long long)fs->check_res_g);
+                "nodes are available, below the reserve %llu it kept\n",
+                (unsigned long long)avail, (unsigned long long)fs->check_res);
         abort();
     }
     fs->check_res_armed = false;
 #endif
-    if (s == STM_OK) s = stm_sync_meta_store_sizes(fs->sync, &sizes);
+    if (s == STM_OK) s = stm_sync_meta_stores(fs->sync, &stores);
     if (s == STM_OK) s = stm_sync_meta_free_runs(fs->sync, &runs);
 
     stm_dataset_index *didx = stm_sync_dataset_index(fs->sync);
@@ -3104,7 +3086,7 @@ static void fs_admit_reset(stm_fs *fs)
     }
 
     pthread_mutex_lock(&fs->admit_mu);
-    uint64_t engines = 0;
+    fs_admit_trees t = { 0 };
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     bool first_read = false;
 #endif
@@ -3136,7 +3118,7 @@ static void fs_admit_reset(stm_fs *fs)
             const fs_admit_eng *old = fs_admit_find(fs, tab[i].ds);
             if (old) tab[i].res = old->res;
         }
-        engines = fs_sat_add(engines, tab[i].bound);
+        fs_admit_trees_move(&t, NULL, &tab[i]);
     }
     if (s == STM_OK) {
         free(fs->admit_eng);
@@ -3144,18 +3126,14 @@ static void fs_admit_reset(stm_fs *fs)
         fs->admit_n       = (uint32_t)n;
         fs->admit_cap     = (uint32_t)n;
         tab               = NULL;
-        fs->admit_engines = engines;
-        fs->admit_avail_n = avail_n;
-        fs->admit_avail_g = avail_g;
-        fs->admit_avail_h = avail_h;
-        fs->admit_held_units   = held;
-        fs->admit_held_aligned = aligned;
-        fs->admit_sizes   = sizes;
+        fs->admit_engines = t;
+        fs->admit_avail   = avail;
+        fs->admit_stores  = stores;
         fs->admit_runs    = runs;
         memset(&fs->admit_growth, 0, sizeof fs->admit_growth);
     }
     fs->admit_frag = fs->admit_xdrops = 0;
-    fs->admit_freed_n = fs->admit_freed_g = 0;
+    fs->admit_freed = 0;
     if (fs->admit_ino_cap != 0u)
         memset(fs->admit_ino, 0, (size_t)fs->admit_ino_cap * sizeof *fs->admit_ino);
     fs->admit_ino_n = 0;
@@ -3165,17 +3143,14 @@ static void fs_admit_reset(stm_fs *fs)
     fs->admit_epoch++;
     atomic_store_explicit(&fs->meta_growing, false, memory_order_release);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    /* A minimal delete now charges the stores at the sizes the floored
-     * commit left, grown by the nodes it writes: within the store units
-     * that commit's reserve held. */
-    if (check_units && s == STM_OK) {
-        uint64_t need = fs_admit_units(fs, &fs->admit_growth,
-                                       fs_admit_reserve_engines(fs));
-        if (need > fs->check_res_units) {
+    /* The stores are no larger than that commit's reserve took them to be. */
+    if (check_stores && s == STM_OK) {
+        uint64_t need = fs_delete_stores_price(&fs->admit_stores);
+        if (need > fs->check_res_stores) {
             fprintf(stderr, "STRATUM-FS TESTING: a minimal delete after a "
-                    "floored commit charges %llu store units, past the "
-                    "%llu its reserve held\n", (unsigned long long)need,
-                    (unsigned long long)fs->check_res_units);
+                    "floored commit charges %llu nodes of the stores, past "
+                    "the %llu its reserve held\n", (unsigned long long)need,
+                    (unsigned long long)fs->check_res_stores);
             abort();
         }
     }
@@ -3189,16 +3164,12 @@ static void fs_admit_reset(stm_fs *fs)
     if (s == STM_OK && first_read) {
         fs->check_inv2_held = false;
     } else if (s == STM_OK) {
-        uint64_t rn = 0, rg = 0;
-        fs_admit_reserve(fs, &fs->admit_growth, fs->admit_engines, false,
-                         &rn, &rg, NULL);
-        bool fits = rn <= avail_n && rg <= avail_g;
+        const uint64_t need = fs_admit_reserve(fs, &fs->admit_stores);
+        bool fits = need <= avail;
         if (fs->check_inv2_held && !fits) {
             fprintf(stderr, "STRATUM-FS TESTING: after a commit a minimal "
-                    "delete needs %llu nodes / %llu groups, past the "
-                    "%llu / %llu available\n", (unsigned long long)rn,
-                    (unsigned long long)rg, (unsigned long long)avail_n,
-                    (unsigned long long)avail_g);
+                    "delete needs %llu nodes, past the %llu available\n",
+                    (unsigned long long)need, (unsigned long long)avail);
             abort();
         }
         fs->check_inv2_held = fits;
@@ -3211,32 +3182,23 @@ static void fs_admit_reset(stm_fs *fs)
     free(ids);
 }
 
-/* Whether the epoch's commit, to leave `groups` whole groups, needs the holes
- * the last commit freed too. */
-static bool fs_commit_fills(stm_fs *fs, uint64_t groups)
+/* The nodes a growing commit leaves available as it ends its reserves, so that
+ * with what it frees of the stores, and of a rollback's tree, the next one has
+ * the deletes' reserve: at most what admission found left. *out_res: that
+ * reserve, *out_stores: the stores' part of it. */
+static uint64_t fs_meta_floor(stm_fs *fs, uint64_t *out_res,
+                              uint64_t *out_stores)
 {
-#ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (atomic_load_explicit(&fs->fill_commits, memory_order_relaxed))
-        return true;
-#endif
+    stm_sync_store_price p;
     pthread_mutex_lock(&fs->admit_mu);
-    const uint64_t units = fs_admit_units(fs, &fs->admit_growth,
-                                          fs->admit_engines);
-    const uint64_t need = fs_commit_groups(fs->admit_engines, units,
-                                           fs->admit_avail_h);
-    const bool fills = fs_sat_add(need, groups) > fs->admit_avail_g;
+    fs_admit_price(fs, &fs->admit_growth, &fs->admit_engines, &p);
+    const uint64_t res = fs_admit_reserve(fs, &p.after);
+    const uint64_t back = fs_sat_add(p.writes > p.grows ? p.writes - p.grows : 0u,
+                                     fs->admit_freed);
     pthread_mutex_unlock(&fs->admit_mu);
-    return fills;
-}
-
-/* The deletes' reserve the next commit keeps, when it is a growing one. */
-static void fs_meta_reserve(stm_fs *fs, bool credit, uint64_t *out_nodes,
-                            uint64_t *out_groups, uint64_t *out_units)
-{
-    pthread_mutex_lock(&fs->admit_mu);
-    fs_admit_reserve(fs, &fs->admit_growth, fs->admit_engines, credit,
-                     out_nodes, out_groups, out_units);
-    pthread_mutex_unlock(&fs->admit_mu);
+    *out_res    = res;
+    *out_stores = fs_delete_stores_price(&p.after);
+    return res > back ? res - back : 0u;
 }
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
@@ -3334,42 +3296,26 @@ static void fs_admit_check(stm_fs *fs, bool after)
     free(ids);
 }
 
-/* After a commit, every store is no larger than it was as the epoch began
- * grown by the epoch's admitted store claims: what an op grows unclaimed
- * shows here. Caller excludes every span. */
+/* After a commit: it changed no key and wrote no node of a store beyond what
+ * the epoch's claims say. What an op changes unclaimed shows here. Caller
+ * excludes every span. */
 static void fs_admit_check_stores(stm_fs *fs)
 {
-    stm_sync_store_sizes now, bound;
-    if (stm_sync_meta_store_sizes(fs->sync, &now) != STM_OK) return;
+    stm_sync_stores now;
+    if (stm_sync_meta_stores(fs->sync, &now) != STM_OK) return;
+    char why[128] = "";
     pthread_mutex_lock(&fs->admit_mu);
-    bool ok = fs->admit_err == STM_OK;
-    if (ok) {
+    bool ok = fs->admit_err != STM_OK;
+    if (!ok) {
         stm_sync_store_growth g;
-        fs_admit_growth_all(fs, &fs->admit_growth, fs->admit_engines, &g);
-        stm_sync_meta_store_grow(&fs->admit_sizes, &g, &bound);
+        fs_admit_growth_all(fs, &fs->admit_growth, &fs->admit_engines, &g);
+        ok = stm_sync_stores_kept_for_test(&fs->admit_stores, &g, &now, why,
+                                           sizeof why);
     }
     pthread_mutex_unlock(&fs->admit_mu);
-    if (!ok) return;
-    if (now.dataset_bytes > bound.dataset_bytes ||
-        now.snapshot_bytes > bound.snapshot_bytes ||
-        now.cas_bytes > bound.cas_bytes ||
-        now.keyschema_bytes > bound.keyschema_bytes ||
-        now.alloc_bytes > bound.alloc_bytes) {
-        fprintf(stderr, "fs admission broken: stores grew past their claims: "
-                "dataset %llu > %llu, snapshot %llu > %llu, cas %llu > %llu, "
-                "keyschema %llu > %llu, alloc %llu > %llu\n",
-                (unsigned long long)now.dataset_bytes,
-                (unsigned long long)bound.dataset_bytes,
-                (unsigned long long)now.snapshot_bytes,
-                (unsigned long long)bound.snapshot_bytes,
-                (unsigned long long)now.cas_bytes,
-                (unsigned long long)bound.cas_bytes,
-                (unsigned long long)now.keyschema_bytes,
-                (unsigned long long)bound.keyschema_bytes,
-                (unsigned long long)now.alloc_bytes,
-                (unsigned long long)bound.alloc_bytes);
-        abort();
-    }
+    if (ok) return;
+    fprintf(stderr, "fs admission broken: a store past its claims: %s\n", why);
+    abort();
 }
 #endif
 
@@ -3379,29 +3325,24 @@ static void fs_admit_check_stores(stm_fs *fs)
  * so no message joins the commit after the reserve is read. */
 static stm_status fs_sync_commit(stm_fs *fs)
 {
-    uint64_t nodes = 0, groups = 0;
+    uint64_t floor = 0, res = 0, res_stores = 0;
     bool floored = atomic_load_explicit(&fs->meta_growing,
                                         memory_order_acquire);
-    if (floored) fs_meta_reserve(fs, true, &nodes, &groups, NULL);
+    if (floored) floor = fs_meta_floor(fs, &res, &res_stores);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    uint64_t full_n = 0, full_g = 0, full_u = 0;
-    if (floored) {
+    if (floored)
         atomic_fetch_add_explicit(&fs->floored_commits, 1u,
                                   memory_order_relaxed);
-        fs_meta_reserve(fs, false, &full_n, &full_g, &full_u);
-    }
     fs_admit_check(fs, false);
 #endif
-    stm_status s = stm_sync_commit_floored(fs->sync, nodes, groups,
-                                           fs_commit_fills(fs, groups));
+    stm_status s = stm_sync_commit_floored(fs->sync, floor);
     if (s == STM_OK) {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
         fs_admit_check(fs, true);
         fs_admit_check_stores(fs);
-        fs->check_res_armed = floored;
-        fs->check_res_n     = full_n;
-        fs->check_res_g     = full_g;
-        fs->check_res_units = full_u;
+        fs->check_res_armed  = floored;
+        fs->check_res        = res;
+        fs->check_res_stores = res_stores;
 #endif
         fs_admit_reset(fs);
         fs_commits_here++;
@@ -3512,8 +3453,7 @@ static stm_status fs_admit(stm_fs *fs)
  * keeps only the reserve its own epoch admitted. Caller holds fs->global
  * and no span. */
 static stm_status fs_admit_priced_try(stm_fs *fs, uint64_t ds, uint64_t res,
-                                      uint64_t freed_n, uint64_t freed_g,
-                                      uint64_t *out_keep)
+                                      uint64_t freed, uint64_t *out_keep)
 {
     fs_op_claim *oc = fs_claim_mine(fs);
     pthread_mutex_lock(&fs->admit_mu);
@@ -3524,13 +3464,12 @@ static stm_status fs_admit_priced_try(stm_fs *fs, uint64_t ds, uint64_t res,
         uint64_t keep = e->res;
         *out_keep = keep;
         if (res > keep) e->res = res;
-        fs->admit_freed_n = freed_n;
-        fs->admit_freed_g = freed_g;
+        fs->admit_freed = freed;
         s = fs_admit_try_locked(fs, oc);
         if (s != STM_OK) {
             e = fs_admit_find(fs, ds);
             if (e) e->res = keep;
-            fs->admit_freed_n = fs->admit_freed_g = 0;
+            fs->admit_freed = 0;
         }
     }
     pthread_mutex_unlock(&fs->admit_mu);
@@ -3540,29 +3479,26 @@ static stm_status fs_admit_priced_try(stm_fs *fs, uint64_t ds, uint64_t res,
 /* What freeing `freed` gives the commit after the one that frees it
  * (stm_sync_meta_free_credit); one that does not read counts nothing.
  * Taken before admit_mu, as every sync lock is. */
-static void fs_admit_free_credit(stm_fs *fs, const uint64_t *freed, size_t n,
-                                 uint64_t *out_n, uint64_t *out_g)
+static uint64_t fs_admit_free_credit(stm_fs *fs, const uint64_t *freed, size_t n)
 {
-    *out_n = *out_g = 0;
-    if (n && stm_sync_meta_free_credit(fs->sync, freed, n, out_n, out_g)
-             != STM_OK)
-        *out_n = *out_g = 0;
+    uint64_t nodes = 0;
+    if (n && stm_sync_meta_free_credit(fs->sync, freed, n, &nodes) != STM_OK)
+        nodes = 0;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (fs->rollback_credit_off) *out_n = *out_g = 0;
-    fs->rollback_credit_n = *out_n;
-    fs->rollback_credit_g = *out_g;
+    if (fs->rollback_credit_off) nodes = 0;
+    fs->rollback_credit     = nodes;
     fs->rollback_gain_known = false;
-    fs->rollback_gain_n = fs->rollback_gain_g = 0;
-    fs->rollback_settled_n = *out_n;
-    fs->rollback_settled_g = *out_g;
+    fs->rollback_gain       = 0;
+    fs->rollback_settled    = nodes;
 #endif
+    return nodes;
 }
 
 /* Whether this epoch's reserve counts on a rollback's frees. */
 static bool fs_admit_credited(stm_fs *fs)
 {
     pthread_mutex_lock(&fs->admit_mu);
-    bool c = fs->admit_freed_n != 0u || fs->admit_freed_g != 0u;
+    bool c = fs->admit_freed != 0u;
     pthread_mutex_unlock(&fs->admit_mu);
     return c;
 }
@@ -3576,70 +3512,55 @@ static bool fs_admit_credited(stm_fs *fs)
 static void fs_admit_rollback_undo(stm_fs *fs, uint64_t ds, uint64_t keep)
 {
     pthread_mutex_lock(&fs->admit_mu);
-    fs->admit_freed_n = fs->admit_freed_g = 0;
+    fs->admit_freed = 0;
     fs_admit_eng *e = fs_admit_find(fs, ds);
     if (e) e->res = keep;
     pthread_mutex_unlock(&fs->admit_mu);
 }
 
 /* A credited rollback's frees, `fails` of which on device 0 answered an
- * error: when `known`, they gave `got_n` nodes and `got_g` groups to the
- * commit after its own (stm_sync_meta_freed_gain). Unread, the gain is the
- * credit less one node and one group per failed free -- a free that fails
- * keeps at most one counted node and spoils at most one counted group --
- * which needs no allocation where one may just have failed; with none
- * failed, every counted node is PENDING at the commit's target and the
+ * error: when `known`, they gave `got` nodes to the commit after its own
+ * (stm_sync_meta_freed_gain). Unread, the gain is the credit less one node per
+ * failed free, which needs no allocation where one may just have failed; with
+ * none failed, every counted node is PENDING at the commit's target and the
  * credit stands. Short of the credit, the credit drops to the gain and the
  * epoch's admission is asked again: false when it no longer fits, as the
  * commit would be floored on more than the pool can leave. */
-static bool fs_admit_rollback_settle(stm_fs *fs, bool known, uint64_t got_n,
-                                     uint64_t got_g, uint64_t fails)
+static bool fs_admit_rollback_settle(stm_fs *fs, bool known, uint64_t got,
+                                     uint64_t fails)
 {
     pthread_mutex_lock(&fs->admit_mu);
-    uint64_t fn = fs->admit_freed_n, fg = fs->admit_freed_g;
+    const uint64_t credit = fs->admit_freed;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (known && fails == 0u && (got_n < fn || got_g < fg)) {
+    if (known && fails == 0u && got < credit) {
         fprintf(stderr, "STRATUM-FS TESTING: a rollback's frees all landed "
-                "and gave %llu nodes / %llu groups, short of the %llu / %llu "
-                "its admission credited\n", (unsigned long long)got_n,
-                (unsigned long long)got_g, (unsigned long long)fn,
-                (unsigned long long)fg);
+                "and gave %llu nodes, short of the %llu its admission "
+                "credited\n", (unsigned long long)got,
+                (unsigned long long)credit);
         abort();
     }
 #endif
-    if (!known) {
-        got_n = fn > fails ? fn - fails : 0;
-        got_g = fg > fails ? fg - fails : 0;
-    }
-    if (got_n < fs->admit_freed_n) fs->admit_freed_n = got_n;
-    if (got_g < fs->admit_freed_g) fs->admit_freed_g = got_g;
+    if (!known) got = credit > fails ? credit - fails : 0;
     bool fits = true;
-    if (fs->admit_freed_n != fn || fs->admit_freed_g != fg) {
-        fits = fs->admit_err == STM_OK;
-        if (fits) {
-            uint64_t units = fs_admit_units(fs, &fs->admit_growth,
-                                            fs->admit_engines);
-            fits = fs_admit_fits(fs, &fs->admit_growth, fs->admit_engines,
-                                 units, true);
-        }
+    if (got < credit) {
+        fs->admit_freed = got;
+        fits = fs->admit_err == STM_OK &&
+               fs_admit_fits(fs, &fs->admit_growth, &fs->admit_engines, true);
     }
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     fs->rollback_gain_known = known;
-    fs->rollback_gain_n = got_n;
-    fs->rollback_gain_g = got_g;
-    fs->rollback_settled_n = fs->admit_freed_n;
-    fs->rollback_settled_g = fs->admit_freed_g;
+    fs->rollback_gain       = got;
+    fs->rollback_settled    = fs->admit_freed;
 #endif
     pthread_mutex_unlock(&fs->admit_mu);
     return fits;
 }
 
 /* A rollback's second commit writes no engine node (nothing writes a
- * tree between its two commits, so every engine commits idle) and every
- * store at most the
- * size it is (the swap rewrites a dataset entry in place; the reclaim,
- * the detach and the dead lists' clear only free, dereference and drop),
- * so it claims nothing. It keeps the deletes' reserve, with the rolled
+ * tree between its two commits, so every engine commits idle); in the stores
+ * it changes the dataset's record, those of the snapshots it takes out and of
+ * its own, and any run or chunk (fs_rollback_claim). It keeps the deletes'
+ * reserve, with the rolled
  * back dataset's minimal delete priced on the tree the swap makes live,
  * `res`: the next epoch reads that tree's debt and keeps its delete, and
  * this commit has to leave room for it -- less what freeing `freed` (the
@@ -3660,9 +3581,9 @@ static stm_status fs_admit_rollback(stm_fs *fs, uint64_t ds, uint64_t res,
         if (fs_take_count(&fs->refuse_admits)) return STM_ENOSPC;
 #endif
     }
-    uint64_t fn = 0, fg = 0;
-    fs_admit_free_credit(fs, freed, n_freed, &fn, &fg);
-    return fs_admit_priced_try(fs, ds, res, fn, fg, out_keep);
+    return fs_admit_priced_try(fs, ds, res,
+                               fs_admit_free_credit(fs, freed, n_freed),
+                               out_keep);
 }
 
 /* Let the epoch's free runs grow by one, as fs_admit_split_locked.
@@ -3719,13 +3640,19 @@ static stm_status fs_admit_in_span(stm_fs *fs)
 /* Admit entries added to (or lengthened in) the dataset and snapshot
  * stores and the key schema, each at most one store entry. Caller holds
  * fs->global EX and no span. */
+static stm_status fs_admit_growth_ex(stm_fs *fs,
+                                     const stm_sync_store_growth *g)
+{
+    fs_claim_store(fs, g);
+    return fs_admit(fs);
+}
+
 static stm_status fs_admit_store_ex(stm_fs *fs, uint64_t datasets,
                                     uint64_t snapshots, uint64_t keys)
 {
     stm_sync_store_growth sg = { .datasets = datasets,
                                  .snapshots = snapshots, .keys = keys };
-    fs_claim_store(fs, &sg);
-    return fs_admit(fs);
+    return fs_admit_growth_ex(fs, &sg);
 }
 
 /* Give a dataset the op has just created its entry. No op has written
@@ -3740,14 +3667,12 @@ static stm_status fs_admit_enter_new(stm_fs *fs, uint64_t ds)
     pthread_mutex_lock(&fs->admit_mu);
     stm_status s = fs->admit_err;
     if (s == STM_OK && fs_admit_find(fs, ds) == NULL) {
-        uint64_t keep = fs->admit_engines;
+        const fs_admit_trees keep = fs->admit_engines;
         fs_admit_eng *e = NULL;
         s = fs_admit_entry(fs, ds, &e);
         if (s == STM_OK) {
-            uint64_t units = fs_admit_units(fs, &fs->admit_growth,
-                                            fs->admit_engines);
-            if (!fs_admit_fits(fs, &fs->admit_growth, fs->admit_engines,
-                               units, true)) {
+            if (!fs_admit_fits(fs, &fs->admit_growth, &fs->admit_engines,
+                               true)) {
                 fs->admit_n--;          /* the entry just appended */
                 fs->admit_engines = keep;
                 s = STM_ENOSPC;
@@ -3788,22 +3713,6 @@ static stm_status fs_claim_ns(stm_fs *fs, uint64_t ds, uint64_t puts,
         .put_bytes = fs_sat_mul(puts, FS_NS_PUT_BYTES),
     };
     return fs_claim(fs, ds, &c);
-}
-
-/* Claim what deleting attributes gives up beside the nodes a commit writes:
- * the `blocks` their large values take, which a snapshot's list may take. */
-static void fs_claim_value_blocks(stm_fs *fs, uint64_t blocks)
-{
-    stm_sync_store_growth g = { .engine_nodes = blocks };
-    if (blocks != 0u) fs_claim_store(fs, &g);
-}
-
-/* The most blocks one attribute's value takes. */
-static uint64_t fs_attr_blocks_max(void)
-{
-    return stm_btree_engine_spill_blocks(
-        STM_XATTR_RECORD_KEY_BYTES, STM_XATTR_RECORD_FIXED_BYTES +
-        (size_t)STM_XATTR_NAME_MAX + STM_XATTR_VALUE_MAX);
 }
 
 /* The leaves of inode `ino`'s extent range in the durable tree, counted
@@ -4256,22 +4165,19 @@ static bool fs_read_hit_gate(void *arg, uint64_t ds, bool enter)
     pthread_mutex_lock(&fs->admit_mu);
     fs_admit_eng *e = fs->admit_err == STM_OK ? fs_admit_find(fs, ds) : NULL;
     if (e && e->err == STM_OK) {
-        stm_btree_engine_claim keep = e->claims;
-        uint64_t keep_bound = e->bound, keep_res = e->res;
+        const fs_admit_eng keep = *e;
+        fs_admit_trees t = fs->admit_engines;
         fs_engine_claim_add(&e->claims, &c);
         fs_admit_eng_refresh(fs, e);
-        uint64_t engines = fs_sat_add(fs->admit_engines - keep_bound, e->bound);
-        uint64_t units = fs_admit_units(fs, &fs->admit_growth, engines);
-        if (fs_admit_fits(fs, &fs->admit_growth, engines, units, true)) {
-            fs->admit_engines = engines;
+        fs_admit_trees_move(&t, &keep, e);
+        if (fs_admit_fits(fs, &fs->admit_growth, &t, true)) {
+            fs->admit_engines = t;
             fs->admit_any     = true;
             atomic_store_explicit(&fs->meta_growing, true,
                                   memory_order_release);
             ok = true;
         } else {
-            e->claims = keep;
-            e->bound  = keep_bound;
-            e->res    = keep_res;
+            *e = keep;
         }
     }
     pthread_mutex_unlock(&fs->admit_mu);
@@ -4438,7 +4344,9 @@ stm_status stm_fs_free(stm_fs *fs, uint64_t paddr, uint64_t free_gen)
     if (!fs) return STM_EINVAL;
     stm_rwlock_wrlock(&fs->global);
     FS_GUARD_WRITE_NOGROW(fs);
-    stm_status s = stm_alloc_free(fs->alloc, paddr, free_gen);
+    static const stm_sync_store_growth g = { .data_drops = 1u };
+    stm_status s = fs_admit_growth_ex(fs, &g);
+    if (s == STM_OK) s = stm_alloc_free(fs->alloc, paddr, free_gen);
     stm_rwlock_unlock(&fs->global);
     return s;
 }
@@ -6945,16 +6853,13 @@ uint64_t stm_fs_floored_commits_for_test(stm_fs *fs)
               : 0;
 }
 
-void stm_fs_fill_commits_for_test(stm_fs *fs, bool on)
-{
-    atomic_store_explicit(&fs->fill_commits, on, memory_order_relaxed);
-}
-
 uint64_t stm_fs_deletes_reserve_nodes_for_test(stm_fs *fs)
 {
     if (!fs) return 0;
     pthread_mutex_lock(&fs->admit_mu);
-    uint64_t n = fs_admit_reserve_engines(fs);
+    uint64_t n = 0;
+    for (uint32_t i = 0; i < fs->admit_n; i++)
+        if (fs->admit_eng[i].res > n) n = fs->admit_eng[i].res;
     pthread_mutex_unlock(&fs->admit_mu);
     return n;
 }
@@ -6969,24 +6874,17 @@ uint64_t stm_fs_dataset_delete_nodes_for_test(stm_fs *fs, uint64_t ds)
     return n;
 }
 
-void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve_nodes,
-                                     uint64_t *reserve_groups,
-                                     uint64_t *avail_nodes,
-                                     uint64_t *avail_groups)
+void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve,
+                                     uint64_t *avail)
 {
-    uint64_t rn = 0, rg = 0, an = 0, ag = 0;
-    if (fs) {
-        pthread_mutex_lock(&fs->admit_mu);
-        fs_admit_reserve(fs, &fs->admit_growth, fs->admit_engines, false,
-                         &rn, &rg, NULL);
-        an = fs->admit_avail_n;
-        ag = fs->admit_avail_g;
-        pthread_mutex_unlock(&fs->admit_mu);
-    }
-    if (reserve_nodes)  *reserve_nodes  = rn;
-    if (reserve_groups) *reserve_groups = rg;
-    if (avail_nodes)    *avail_nodes    = an;
-    if (avail_groups)   *avail_groups   = ag;
+    *reserve = *avail = 0;
+    if (!fs) return;
+    stm_sync_store_price p;
+    pthread_mutex_lock(&fs->admit_mu);
+    fs_admit_price(fs, &fs->admit_growth, &fs->admit_engines, &p);
+    *reserve = fs_admit_reserve(fs, &p.after);
+    *avail   = fs->admit_avail;
+    pthread_mutex_unlock(&fs->admit_mu);
 }
 
 void stm_fs_fail_next_inode_free_for_test(stm_fs *fs, stm_status fail)
@@ -7140,14 +7038,11 @@ void stm_fs_leave_next_rollback_gain_unread_for_test(stm_fs *fs)
 }
 
 void stm_fs_rollback_settle_for_test(stm_fs *fs, bool *gain_known,
-                                     uint64_t *gain_n, uint64_t *gain_g,
-                                     uint64_t *settled_n, uint64_t *settled_g)
+                                     uint64_t *gain, uint64_t *settled)
 {
     *gain_known = fs->rollback_gain_known;
-    *gain_n     = fs->rollback_gain_n;
-    *gain_g     = fs->rollback_gain_g;
-    *settled_n  = fs->rollback_settled_n;
-    *settled_g  = fs->rollback_settled_g;
+    *gain       = fs->rollback_gain;
+    *settled    = fs->rollback_settled;
 }
 
 void stm_fs_set_rollback_credit_off_for_test(stm_fs *fs, bool off)
@@ -7167,11 +7062,9 @@ void stm_fs_set_surplus_hook_for_test(stm_fs *fs, stm_fs_free_cleanup_hook fn,
     fs->surplus_hook_arg = arg;
 }
 
-void stm_fs_rollback_credit_for_test(stm_fs *fs, uint64_t *out_nodes,
-                                     uint64_t *out_groups)
+uint64_t stm_fs_rollback_credit_for_test(stm_fs *fs)
 {
-    *out_nodes  = fs->rollback_credit_n;
-    *out_groups = fs->rollback_credit_g;
+    return fs->rollback_credit;
 }
 
 void stm_fs_fail_next_destroy_commit_for_test(stm_fs *fs, stm_status fail)
@@ -7484,7 +7377,6 @@ static stm_status fs_clean_reused_ino_locked(stm_fs *fs, fs_txn *tx,
     if (s == STM_OK)
         s = fs_claim_ns(fs, dataset_id, 0u,
                         fs_sat_add(fs_sat_add(nx, nd), ne));
-    if (s == STM_OK) fs_claim_value_blocks(fs, blocks);
     if (s == STM_OK && ne != 0u) {
         stm_sync_store_growth g = { .data_drops = ne };
         fs_claim_store(fs, &g);
@@ -8270,7 +8162,6 @@ static stm_status fs_claim_orphan_part(stm_fs *fs, uint64_t ds, uint64_t ino,
         .reach = leaves != 0u ? leaves + 1u : 0u,
     };
     s = fs_claim(fs, ds, &c);
-    fs_claim_value_blocks(fs, blocks);
     if (s == STM_OK && p->kind == FS_STEP_EXTENT) {
         fs_ext_claim x = { .ds = ds, .ino = ino, .drops = p->n };
         s = fs_claim_ext(fs, x);
@@ -8871,7 +8762,6 @@ static stm_status fs_claim_free_drops(stm_fs *fs, uint64_t ds, uint64_t ino,
     size_t nx = 0;
     uint64_t blocks = 0;
     stm_status s = stm_xattr_records_for_ino(xidx, ds, ino, &nx, &blocks);
-    if (s == STM_OK) fs_claim_value_blocks(fs, blocks);
     uint32_t mode = stm_load_le32(cv->si_mode);
     if (s == STM_OK && (mode & (uint32_t)S_IFMT) == (uint32_t)S_IFDIR) {
         stm_dirent_index *didx = stm_sync_dirent_index(fs->sync);
@@ -12503,7 +12393,6 @@ static stm_status fs_setxattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     };
     stm_status s = fs_claim(fs, dataset_id, &xc);
     if (s == STM_OK) s = fs_claim_ns(fs, dataset_id, 1u, 0u);
-    fs_claim_value_blocks(fs, fs_attr_blocks_max());    /* the old value's */
     if (s == STM_OK) s = fs_admit(fs);
     if (s == STM_OK)
         s = stm_xattr_set(xidx, dataset_id, ino, name, name_len, value,
@@ -12916,7 +12805,6 @@ static stm_status fs_removexattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     }
     /* Its tombstone (or delete and trims) and the inode's stamp. */
     stm_status s = fs_claim_ns(fs, dataset_id, 2u, FS_UNLINK_TRIMS);
-    fs_claim_value_blocks(fs, fs_attr_blocks_max());
     if (s == STM_OK) s = fs_admit(fs);
     if (s == STM_OK)
         s = stm_xattr_remove_bounded(xidx, dataset_id, ino, name, name_len,
@@ -13061,9 +12949,10 @@ static stm_status fs_reflink_locked(stm_fs *fs,
                                                    src_ino, &n_src)
                         : STM_EINVAL;
     if (s == STM_OK) {
+        /* Each shares a run or a chunk there is: a count that goes up, as
+         * a drop's goes down. */
         fs_ext_claim x = { .ds = dst_dataset_id, .ino = dst_ino,
-                           .puts = n_src, .pieces = n_src,
-                           .dels = n_src, .drops = n_src };
+                           .puts = n_src, .dels = n_src, .drops = n_src };
         s = fs_claim_ext(fs, x);
     }
     if (s == STM_OK) s = fs_claim_ns(fs, dst_dataset_id, 1u, 0u);
@@ -13361,7 +13250,9 @@ static stm_status fs_migrate_gate(void *arg, const stm_extent_record *recs,
     }
     fs_ext_claim x = { .ds = g->ds, .ino = g->ino, .puts = chunks,
                        .pieces = chunks, .dels = n, .drops = n };
+    const stm_sync_store_growth made = { .chunks = chunks };
     stm_status s = fs_claim_ext(fs, x);
+    if (s == STM_OK) fs_claim_store(fs, &made);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (s == STM_OK && fs_take_count(&fs->refuse_migrate_asks)) {
         s = STM_ENOSPC;
@@ -14919,7 +14810,8 @@ stm_status stm_fs_set_dataset_property(stm_fs *fs, uint64_t dataset_id,
         return STM_ECORRUPT;
     }
 
-    stm_status s = fs_admit_store_ex(fs, 1u, 0u, 0u);
+    static const stm_sync_store_growth g = { .dataset_edits = 1u };
+    stm_status s = fs_admit_growth_ex(fs, &g);
     if (s == STM_OK)
         s = stm_dataset_set_property(didx, dataset_id, prop, value);
     stm_rwlock_unlock(&fs->global);
@@ -14940,7 +14832,9 @@ stm_status stm_fs_clear_dataset_property(stm_fs *fs, uint64_t dataset_id,
         return STM_ECORRUPT;
     }
 
-    stm_status s = stm_dataset_clear_property(didx, dataset_id, prop);
+    static const stm_sync_store_growth g = { .dataset_edits = 1u };
+    stm_status s = fs_admit_growth_ex(fs, &g);
+    if (s == STM_OK) s = stm_dataset_clear_property(didx, dataset_id, prop);
     stm_rwlock_unlock(&fs->global);
     return s;
 }
@@ -15266,6 +15160,13 @@ stm_status stm_fs_delete_snapshot(stm_fs *fs, uint64_t snapshot_id,
         return STM_ECORRUPT;
     }
 
+    stm_snapshot_entry gone;
+    stm_status as = stm_snapshot_lookup(sidx, snapshot_id, &gone);
+    if (as == STM_OK) as = fs_admit_growth_ex(fs, &fs_snap_delete_growth);
+    if (as != STM_OK) {
+        stm_rwlock_unlock(&fs->global);
+        return as;
+    }
     uint64_t free_gen = stm_sync_current_gen(fs->sync);
 
     uint64_t *freed = NULL;
@@ -15397,7 +15298,9 @@ stm_status stm_fs_hold_snapshot(stm_fs *fs, uint64_t snapshot_id)
         return STM_ECORRUPT;
     }
 
-    stm_status s = stm_snapshot_hold(sidx, snapshot_id);
+    static const stm_sync_store_growth g = { .snapshot_edits = 1u };
+    stm_status s = fs_admit_growth_ex(fs, &g);
+    if (s == STM_OK) s = stm_snapshot_hold(sidx, snapshot_id);
     stm_rwlock_unlock(&fs->global);
     return s;
 }
@@ -15416,7 +15319,9 @@ stm_status stm_fs_release_snapshot(stm_fs *fs, uint64_t snapshot_id)
         return STM_ECORRUPT;
     }
 
-    stm_status s = stm_snapshot_release(sidx, snapshot_id);
+    static const stm_sync_store_growth g = { .snapshot_edits = 1u };
+    stm_status s = fs_admit_growth_ex(fs, &g);
+    if (s == STM_OK) s = stm_snapshot_release(sidx, snapshot_id);
     stm_rwlock_unlock(&fs->global);
     return s;
 }
@@ -15461,8 +15366,11 @@ static stm_status fs_set_snapshot_compromised(stm_fs *fs,
 
     bool was_set =
         (entry.flags & STM_SNAP_FLAG_ROLLBACK_COMPROMISED) != 0;
-    s = set ? stm_snapshot_mark_compromised(sidx, snapshot_id)
-            : stm_snapshot_unmark_compromised(sidx, snapshot_id);
+    static const stm_sync_store_growth g = { .snapshot_edits = 1u };
+    s = fs_admit_growth_ex(fs, &g);
+    if (s == STM_OK)
+        s = set ? stm_snapshot_mark_compromised(sidx, snapshot_id)
+                : stm_snapshot_unmark_compromised(sidx, snapshot_id);
     if (s == STM_OK && out_changed)
         *out_changed = (was_set != set);
     stm_rwlock_unlock(&fs->global);
@@ -15746,6 +15654,19 @@ static bool fs_rollback_read_diverged(
     return true;
 }
 
+/* What a rollback's second commit changes in the stores: the dataset's record,
+ * those of the `newer` snapshots it takes out and of the one it goes back to,
+ * whose lists it empties, and the count of any run or chunk. How many of these
+ * only the walks after the swap tell, so the claim is all there are. */
+static void fs_rollback_claim(stm_fs *fs, size_t newer)
+{
+    const stm_sync_store_growth g = {
+        .data_drops = UINT64_MAX, .dataset_edits = 1u,
+        .snapshot_edits = fs_sat_add(newer, 1u),
+    };
+    fs_claim_store(fs, &g);
+}
+
 /* Admit a rollback's second commit (fs_admit_rollback), counting the nodes
  * it frees, read here; refused, commit once and ask again, reading them
  * afresh: the set the credit counts is the set the reclaim frees, read
@@ -15781,22 +15702,22 @@ static bool fs_rollback_frees_stand(stm_fs *fs, const fs_rb_paddr_set *set,
                                     uint64_t fails)
 {
     if (!fs_admit_credited(fs)) return true;
-    uint64_t got_n = 0, got_g = 0;
+    uint64_t got = 0;
     bool read = fails != 0u;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     read = true;
 #endif
     bool known = read &&
                  (set->n == 0 ||
-                  stm_sync_meta_freed_gain(fs->sync, set->v, set->n, &got_n,
-                                           &got_g) == STM_OK);
+                  stm_sync_meta_freed_gain(fs->sync, set->v, set->n, &got) ==
+                      STM_OK);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (fs->rollback_gain_unread_next) {
         fs->rollback_gain_unread_next = false;
         known = false;
     }
 #endif
-    return fs_admit_rollback_settle(fs, known, got_n, got_g, fails);
+    return fs_admit_rollback_settle(fs, known, got, fails);
 }
 
 /*
@@ -17022,6 +16943,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
     bool have_old_root = false;
     fs_rb_paddr_set diverged = {0};
     uint64_t price_kept = 0;
+    fs_rollback_claim(fs, n_newer);
     s = fs_rollback_admit(fs, didx, dataset_id, entry.tree_root_paddr,
                           entry.root_gen, entry.root_csum, restored_res,
                           &de_old, &have_old_root, &diverged, &price_kept);
@@ -17512,6 +17434,25 @@ stm_status stm_fs_destroy_dataset(stm_fs *fs, uint64_t dataset_id,
     rep.unreadable_record_nodes = xs.unreadable_nodes;
     rep.undecodable_records = xs.undecodable_records;
 
+    /* A run or a chunk per record, its own record, its keys (few of all that
+     * there are, and none grows), and a clone's origin's: the hold it gives
+     * back, and what goes on that snapshot's lists. */
+    const stm_sync_store_growth g = {
+        .data_drops    = fs_sat_add(recs.n_hot, recs.n_cold),
+        .dataset_edits = 1u,
+        .snapshots     = de.origin_snap_id != STM_DATASET_NO_ORIGIN ? 2u : 0u,
+        .key_edits     = UINT64_MAX,
+    };
+    s = fs_admit_growth_ex(fs, &g);
+    if (s != STM_OK) {
+        free(nodes.set.v);
+        free(view.v);
+        free(recs.hot);
+        free(recs.cold);
+        stm_rwlock_unlock(&fs->global);
+        return s;
+    }
+
     /* The keys first: the purge builds what it needs before it changes
      * anything, so running out of memory refuses with nothing changed.
      * Past it a failure wedges. */
@@ -17606,7 +17547,9 @@ stm_status stm_fs_set_dataset_pool_default(stm_fs *fs, stm_property prop,
         return STM_ECORRUPT;
     }
 
-    stm_status s = stm_dataset_set_pool_default(didx, prop, value);
+    static const stm_sync_store_growth g = { .dataset_edits = 1u };
+    stm_status s = fs_admit_growth_ex(fs, &g);
+    if (s == STM_OK) s = stm_dataset_set_pool_default(didx, prop, value);
     stm_rwlock_unlock(&fs->global);
     return s;
 }

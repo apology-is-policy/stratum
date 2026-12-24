@@ -58,6 +58,7 @@
 #include <stratum/types.h>
 #include <stratum/pool.h>      /* stm_pool_device — used in replace_device_online */
 #include <stratum/extent.h>    /* stm_extent_record: the promote gate */
+#include <stratum/tree_image.h>    /* stm_tree_image_size: the stores */
 
 #ifdef __cplusplus
 extern "C" {
@@ -618,16 +619,12 @@ stm_status stm_sync_commit(stm_sync *s);
 /*
  * stm_sync_commit holding a floor on device 0's bootstrap, the area every
  * metadata tree reserves from: a reserve in this commit that would leave
- * fewer than `floor_nodes` available nodes, or fewer than `floor_groups`
- * whole eight-node groups, refuses with STM_ENOSPC and the commit fails as
- * any reserve failure does (stm_bootstrap_commit_set_floor). `fill`: it
- * takes what the last commit freed before it breaks a whole group
- * (stm_bootstrap_commit_fill). stm_sync_commit is 0, 0, true: it cannot tell
- * whether it has the groups for less.
+ * fewer than `floor_nodes` available nodes refuses with STM_ENOSPC and the
+ * commit fails as any reserve failure does (stm_bootstrap_commit_set_floor).
+ * stm_sync_commit's floor is 0.
  */
 STM_MUST_USE
-stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
-                                   uint64_t floor_groups, bool fill);
+stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes);
 
 /* CF-4 C: total PENDING free blocks across every attached device
  * allocator that no hold keeps (stm_alloc_pending_unheld_blocks). The
@@ -647,23 +644,12 @@ uint64_t stm_sync_pending_free_blocks(stm_sync *s);
 uint64_t stm_sync_avail_blocks(stm_sync *s);
 
 /*
- * Device 0's bootstrap, where every metadata tree reserves: the nodes,
- * whole eight-node groups and clear nodes of groups not whole a commit
- * starting now would find available (stm_bootstrap_avail). Takes the pool
- * lock shared and s->lock, so it waits out a running commit.
+ * Device 0's bootstrap, where every metadata tree reserves: the nodes a
+ * commit starting now would find available (stm_bootstrap_avail). Takes the
+ * pool lock shared and s->lock, so it waits out a running commit.
  */
 STM_MUST_USE
-stm_status stm_sync_meta_avail(stm_sync *s, uint64_t *out_nodes,
-                               uint64_t *out_groups, uint64_t *out_holes);
-
-/*
- * Device 0's store units commits wrote, or the mount loaded, and still hold,
- * and the aligned ones among them (stm_bootstrap_held_units). Takes the pool
- * lock shared and s->lock.
- */
-STM_MUST_USE
-stm_status stm_sync_meta_held_units(stm_sync *s, uint64_t *out_units,
-                                    uint64_t *out_aligned);
+stm_status stm_sync_meta_avail(stm_sync *s, uint64_t *out_nodes);
 
 /*
  * What freeing the one-node reservations at `paddrs` gives device 0's
@@ -673,8 +659,7 @@ stm_status stm_sync_meta_held_units(stm_sync *s, uint64_t *out_units,
  */
 STM_MUST_USE
 stm_status stm_sync_meta_free_credit(stm_sync *s, const uint64_t *paddrs,
-                                     size_t n, uint64_t *out_nodes,
-                                     uint64_t *out_groups);
+                                     size_t n, uint64_t *out_nodes);
 
 /*
  * What the frees of the one-node reservations at `paddrs` stamped with the
@@ -684,8 +669,7 @@ stm_status stm_sync_meta_free_credit(stm_sync *s, const uint64_t *paddrs,
  */
 STM_MUST_USE
 stm_status stm_sync_meta_freed_gain(stm_sync *s, const uint64_t *paddrs,
-                                    size_t n, uint64_t *out_nodes,
-                                    uint64_t *out_groups);
+                                    size_t n, uint64_t *out_nodes);
 
 /*
  * Free runs over every data device now (stm_alloc_free_runs). Until the
@@ -697,43 +681,58 @@ stm_status stm_sync_meta_freed_gain(stm_sync *s, const uint64_t *paddrs,
 STM_MUST_USE
 stm_status stm_sync_meta_free_runs(stm_sync *s, uint64_t *out_runs);
 
-/* The stores every commit may rewrite whole on device 0's bootstrap, as
- * their next serializations stand now (bytes include each entry's
- * header and key). */
+/* The stores: the trees on device 0's bootstrap that are images of an index in
+ * memory (tree_image.h), and what the next commit changes in them of itself. */
 typedef struct {
-    uint64_t dataset_bytes,  dataset_entry_max;
-    uint64_t snapshot_bytes, snapshot_entry_max;
-    uint64_t snapshot_room;  /* what drops can add to its dead lists */
-    uint64_t cas_bytes,      cas_entry_max;
-    uint64_t keyschema_bytes, keyschema_entry_max;
-    uint64_t alloc_bytes;    /* device 0's allocator tree */
-} stm_sync_store_sizes;
+    stm_tree_image_size roots;      /* the allocators' */
+    stm_tree_image_size datasets, snapshots, cas;
+    stm_tree_image_size alloc;      /* device 0's allocator */
+    stm_tree_image_size keys, repairs;
+    uint64_t devices;   /* with an allocator: a root each */
+    uint64_t pending;   /* device 0's freed runs, at most all of them swept */
+    uint64_t unref;     /* chunks no record refers to, taken out and freed */
+} stm_sync_stores;
 
 /* Takes each store's lock in turn; the caller excludes commits. */
 STM_MUST_USE
-stm_status stm_sync_meta_store_sizes(stm_sync *s, stm_sync_store_sizes *out);
+stm_status stm_sync_meta_stores(stm_sync *s, stm_sync_stores *out);
 
-/* What the stores may grow by before the next commit. */
+/* What changes in the stores before the next commit, at most. A record
+ * counts among those made when it may get longer. */
 typedef struct {
-    uint64_t data_pieces;   /* data reservations: an allocator entry and
-                             * a CAS entry each, at most */
-    uint64_t data_drops;    /* extent records dropped (dead-list appends) */
-    uint64_t engine_nodes;  /* engine nodes the commit may supersede */
-    uint64_t datasets;      /* datasets created */
-    uint64_t snapshots;     /* snapshots created */
-    uint64_t keys;          /* dataset keys added (a dataset's first) */
+    uint64_t data_pieces;   /* runs reserved: on device 0 one each, as the
+                             * replicas of a piece stand on distinct devices */
+    uint64_t data_drops;    /* extent records dropped, or shared once more: a
+                             * count of a run or of a chunk goes up or down */
+    uint64_t chunks;        /* cold chunks made */
+    uint64_t trees;         /* datasets whose tree the commit writes: the root
+                             * in its record, and the newest snapshot's lists */
+    uint64_t datasets, dataset_edits;   /* records made; changed or gone */
+    uint64_t snapshots, snapshot_edits;
+    uint64_t keys, key_edits;
 } stm_sync_store_growth;
 
-/* 128-KiB units the next commit's store rewrites may reserve on device 0
- * (alloc_roots and repair_log one each), treating every store
- * as dirty. `g` NULL: no growth. */
-uint64_t stm_sync_meta_store_units(const stm_sync_store_sizes *z,
-                                   const stm_sync_store_growth *g);
+typedef struct {
+    uint64_t writes;        /* nodes the next commit reserves for them at most */
+    uint64_t grows;         /* by which they have more nodes after it at most:
+                             * all others it writes take the place of one that
+                             * the commit after it finds free */
+    stm_sync_stores after;  /* them then, at most */
+} stm_sync_store_price;
 
-/* Each store's size in `z` grown by at most `g` (`g` NULL: none). */
-void stm_sync_meta_store_grow(const stm_sync_store_sizes *z,
-                              const stm_sync_store_growth *g,
-                              stm_sync_store_sizes *out);
+/* `g` NULL: nothing. Repairs ask nobody before they write the log, so `writes`
+ * holds its room until it is full, and that of its own rewrite. */
+void stm_sync_meta_price(const stm_sync_stores *z, const stm_sync_store_growth *g,
+                         stm_sync_store_price *out);
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+/* Whether the commit that left `now` wrote no store's key and no node beyond
+ * what `g` upon `z` says; if not, `why` names the first (its size: `len`). */
+bool stm_sync_stores_kept_for_test(const stm_sync_stores *z,
+                                   const stm_sync_store_growth *g,
+                                   const stm_sync_stores *now,
+                                   char *why, size_t len);
+#endif
 
 /* An advisory read-hit write (a COLD record's promote heat) is made only
  * when the gate returns true for `enter`; after that write the gate is
