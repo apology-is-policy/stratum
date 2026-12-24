@@ -536,7 +536,10 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
  * written under. A retry that finds the pool's slots changed in between
  * anyway (stm_pool_add_device, or a pool primitive's removal) writes
  * nothing, wedges the handle and answers STM_EWEDGED. While a retry
- * waits, a commit takes no clean-commit skip.
+ * waits, a commit takes no clean-commit skip. It does not write over the
+ * metadata nodes the failed attempt wrote, being sealed at the same gen: with
+ * the area nearly full it can answer STM_ENOSPC where the first did not, and
+ * then only opening the pool again gives those nodes back.
  *
  * A device whose flush failed with file data or a tree in flight (a commit's
  * barrier, a flush of file data since the last commit, or a final's, data
@@ -630,12 +633,17 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes);
  * allocator that no hold keeps (stm_alloc_pending_unheld_blocks). The
  * reclaim-on-ENOSPC gate: a reserve that returned STM_ENOSPC may recover
  * space by committing to sweep the PENDING list iff this is non-zero, so a
- * send's held runs do not buy commits per refused reserve. Counter reads while nothing is held; with a hold, a walk of
+ * send's held runs do not buy commits per refused reserve. Counter reads
+ * while nothing is held; with a hold, a walk of
  * each PENDING list, no tree scan. Caller holds fs->global (which
  * stabilizes the attached-alloc set); this takes s->lock + each
  * a->lock in the canonical fs->global -> s->lock -> a->lock order.
  * Returns 0 for a NULL sync. */
 uint64_t stm_sync_pending_free_blocks(stm_sync *s);
+
+/* Of those, the ones freed at generation `gen` or before: what an op refused then
+ * waits for, whatever others free meanwhile. A walk of each PENDING list. */
+uint64_t stm_sync_pending_freed_by(stm_sync *s, uint64_t gen);
 
 /* The blocks those allocators' sweeps have given back so far: more after a
  * commit than before it says that the commit swept. Same locks. */

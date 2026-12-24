@@ -166,10 +166,12 @@ area is nearly full a round is not all of them, and the op waits for no more
 rounds than it needs. With nothing pending it retries only if
 another op committed since the try began (`fs_since`): of two writers refused
 together, one's reclaim makes the room of both. A commit of the op's own does
-not count, for it came before the op's last asking. It ends: an op is owed what was
-PENDING after its first round, less what each later one swept, whatever others free
-meanwhile, and a round that sweeps nothing is the last; a reserve refused with
-nothing owed any more met a genuinely-full pool. Wired at every data-reserve
+not count, for it came before the op's last asking. It ends: an op waits for the
+runs freed by its first round's generation that no hold keeps
+(`stm_sync_pending_freed_by`), not for what others free later, and the sweep, which
+goes on where it last stopped, comes to each within one lap; a round that sweeps
+nothing is the last. A reserve refused with none of them left met a genuinely-full
+pool. Wired at every data-reserve
 choke: `fs_flush_ino_locked` / `fs_flush_all_locked` (the buffer drain — covers
 buffered writes + the pre-flush of reflink/cfr/migrate/promote/truncate + the
 commit flush), the direct `stm_fs_write` paths, the inline→extent transitions,
@@ -328,12 +330,15 @@ an op whose epoch has moved admits the op's whole claim again
 leaf when its reach was read in an earlier epoch.
 
 **Refusal and the pressure commit.** A refused op leaves its span, takes
-`fs->txn` exclusive and commits once (`fs_press_admit`, `fs_press_commit`:
+`fs->txn` exclusive and commits (`fs_press_admit`, `fs_press_commit`:
 drain the dirty buffer, `fs_sync_commit`), which starts an epoch with the
 debt flushed and the nodes it superseded back. It asks again before it lets
 the lock go, and keeps the lock as its span: every op that may be admitted
 beside another asks inside a span, so none can take the room first. Refused
-again, the op answers `STM_ENOSPC` before it mutates, and that is true of
+again, it commits on while a run freed by then waits for a sweep
+(`fs_press_sweep`): a commit that holds the reserve sweeps only what it has nodes
+for, and runs that lay together give back whole leaves of the allocator's tree.
+With none left the op answers `STM_ENOSPC` before it mutates, and that is true of
 the pool: the claim does not fit an epoch that holds nothing else
 (`admit_room.tla`). It is not known to be true when the drain fails: then no
 commit runs, the bytes stay buffered for a later one, and the op answers

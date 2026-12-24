@@ -453,13 +453,30 @@ static void rsv_take_nodes(stm_fs *fs, uint64_t beside)
     assert_metadata_full(fs);
 }
 
+/* Runs another hold keeps, let go of as a reclaim begins its `at`th round. */
+typedef struct {
+    stm_alloc *a;
+    uint64_t   run[4];
+    unsigned   rounds, at;
+} rsv_later;
+
+static void rsv_lets_go(bool locked, void *arg)
+{
+    rsv_later *l = arg;
+    if (locked || ++l->rounds != l->at) return;
+    for (unsigned i = 0; i < 4u; i++)
+        STM_ASSERT_OK(stm_alloc_unpin(l->a, l->run[i]));
+}
+
 /* A send held many freed runs while the pool filled up. Once it ends each commit
  * sweeps what it has the nodes for, in the order of the addresses, and the run
  * at the highest comes back last. A write waits for no more commits than it
  * needs: a small one for the first that sweeps, one that needs that last run for
- * all of them. The freed runs lie in every leaf, more than two commits rewrite. */
+ * all of them. The freed runs lie in every leaf, more than two commits rewrite.
+ * And it does wait for them all: runs that lie before the last one and become due
+ * meanwhile, more blocks than it waited for, are swept too and end nothing. */
 STM_TEST(fs_a_reclaim_goes_on_while_the_sweep_has_no_room_for_all) {
-    enum { RUNS = 100000, STEP = 2000, FREED = 1000, WHOLE = 2048 };
+    enum { RUNS = 100000, STEP = 2000, FREED = 1000, WHOLE = 8192, LATER = 3072 };
     stm_fs_mount_opts mopts;
     stm_fs *fs = rsv_mount_on("rsv_sweeps", 1024u * RSV_MIB, 12u * RSV_MIB,
                               &mopts);
@@ -467,14 +484,20 @@ STM_TEST(fs_a_reclaim_goes_on_while_the_sweep_has_no_room_for_all) {
     stm_sync *sync = stm_fs_sync_for_test(fs);
     stm_alloc *a = stm_sync_alloc(sync, 0);
     uint64_t whole = 0, held = 0, at = 0;
+    rsv_later later = { .a = a, .at = 2u };
     uint64_t *run = calloc(RUNS, sizeof *run);
     STM_ASSERT(run != NULL);
     for (unsigned i = 0; i < RUNS; i++) {
         if (i % STEP == 0u) {
             STM_ASSERT_OK(stm_fs_commit(fs));
-            raw_claim_stores(fs, STEP, 0, 0);
+            raw_claim_stores(fs, STEP + 4u, 0, 0);
         }
         STM_ASSERT_OK(stm_alloc_reserve(a, 1u, 0, &run[i]));
+        if (i >= RUNS / 4u * 3u && i < RUNS / 4u * 3u + 4u) {
+            uint64_t *l = &later.run[i - RUNS / 4u * 3u];
+            STM_ASSERT_OK(stm_alloc_reserve(a, LATER, 0, l));
+            STM_ASSERT_OK(stm_alloc_pin(a, *l));
+        }
     }
     STM_ASSERT_OK(stm_fs_commit(fs));
     raw_claim_stores(fs, 1, 0, 0);
@@ -482,15 +505,17 @@ STM_TEST(fs_a_reclaim_goes_on_while_the_sweep_has_no_room_for_all) {
     STM_ASSERT_OK(stm_fs_commit(fs));
 
     STM_ASSERT_OK(stm_alloc_barrier_raise(a, &held));
-    raw_claim_stores(fs, 0, FREED + 1u, 0);
+    raw_claim_stores(fs, 0, FREED + 5u, 0);
     STM_ASSERT_OK(stm_alloc_free(a, whole, stm_sync_current_gen(sync)));
+    for (unsigned i = 0; i < 4u; i++)
+        STM_ASSERT_OK(stm_alloc_free(a, later.run[i], stm_sync_current_gen(sync)));
     for (unsigned k = 0; k < FREED; k++)
         STM_ASSERT_OK(stm_alloc_free(a, run[k * (RUNS / FREED)],
                                      stm_sync_current_gen(sync)));
     free(run);
     STM_ASSERT_OK(stm_fs_commit(fs));
 
-    rsv_take_nodes(fs, 48u);
+    rsv_take_nodes(fs, 20u);
     for (uint64_t want = 32768u; want != 0u;) {            /* the data left */
         raw_claim_stores(fs, 1, 0, 0);
         const stm_status s = stm_alloc_reserve(a, want, 0, &at);
@@ -511,14 +536,69 @@ STM_TEST(fs_a_reclaim_goes_on_while_the_sweep_has_no_room_for_all) {
                   "still due", (unsigned long long)few, (unsigned long long)left,
                   (unsigned long long)due);
     STM_ASSERT_TRUE(few == 1u && left >= WHOLE);
+    STM_ASSERT_TRUE(left < 4u * LATER);     /* or the count of them says nothing */
     gen = stm_sync_current_gen(sync);
+    stm_fs_set_reclaim_hook_for_test(fs, rsv_lets_go, &later);
     STM_ASSERT_OK(stm_fs_reserve(fs, WHOLE, 0, &at));
+    stm_fs_set_reclaim_hook_for_test(fs, NULL, NULL);
+    STM_ASSERT_TRUE(later.rounds > later.at);
     STM_ASSERT_EQ(at, whole);
     const uint64_t commits = (stm_sync_current_gen(sync) - gen) / 2u;
     stm_test_info("the whole run came back after %llu more",
                   (unsigned long long)commits);
     STM_ASSERT_TRUE(commits >= 2u);     /* or the pool was not full enough */
     STM_ASSERT_TRUE(commits <= 8u);     /* a leaf costs its nodes once */
+    rsv_done(fs);
+}
+
+/* Runs that lay together and went together give back whole leaves of the
+ * allocator's tree. A commit that holds the reserve sweeps only what it has the
+ * nodes for, so an op too big for what the first one gives waits for the next:
+ * STM_ENOSPC would say of the pool what is true of one commit. */
+STM_TEST(fs_a_refused_op_waits_for_the_sweeps_that_give_nodes_back) {
+    enum { RUNS = 28000, STEP = 2000, PIECES = 40 };
+    stm_fs_mount_opts mopts;
+    stm_fs *fs = rsv_mount_on("rsv_back", 512u * RSV_MIB, 8u * RSV_MIB, &mopts);
+    if (!fs) return;
+    stm_sync *sync = stm_fs_sync_for_test(fs);
+    stm_alloc *a = stm_sync_alloc(sync, 0);
+    uint64_t ds = 0, root = 0, held = 0, ino = 0;
+    rsv_dataset(fs, "d", &ds, &root);
+    uint64_t *run = calloc(RUNS, sizeof *run);
+    STM_ASSERT(run != NULL);
+    for (unsigned i = 0; i < RUNS; i++) {
+        if (i % STEP == 0u) {
+            STM_ASSERT_OK(stm_fs_commit(fs));
+            raw_claim_stores(fs, STEP, 0, 0);
+        }
+        STM_ASSERT_OK(stm_alloc_reserve(a, 1u, 0, &run[i]));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_alloc_barrier_raise(a, &held));
+    for (unsigned i = 0; i < RUNS; i++) {
+        if (i % STEP == 0u) {
+            STM_ASSERT_OK(stm_fs_commit(fs));
+            raw_claim_stores(fs, 0, STEP, 0);
+        }
+        STM_ASSERT_OK(stm_alloc_free(a, run[i], stm_sync_current_gen(sync)));
+    }
+    free(run);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    rsv_take_nodes(fs, 24u);
+    STM_ASSERT_OK(stm_alloc_barrier_drop(a, held));
+    STM_ASSERT_EQ(stm_sync_pending_free_blocks(sync), 2u * RUNS);
+
+    STM_ASSERT_OK(stm_fs_create_file(fs, ds, root, (const uint8_t *)"one", 3,
+                                     0100644u, 0, 0, &ino));  /* the epoch grows */
+    const uint64_t gen = stm_sync_current_gen(sync);
+    const stm_sync_store_growth g = { .data_pieces = PIECES };
+    const stm_status s = stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g);
+    const uint64_t commits = (stm_sync_current_gen(sync) - gen) / 2u;
+    stm_test_info("%s after %llu commits, %llu of %u blocks still due",
+                  s == STM_OK ? "let in" : "refused", (unsigned long long)commits,
+                  (unsigned long long)stm_sync_pending_free_blocks(sync), 2u * RUNS);
+    STM_ASSERT_OK(s);
+    STM_ASSERT_TRUE(commits >= 2u);         /* or the first one gave enough */
     rsv_done(fs);
 }
 
