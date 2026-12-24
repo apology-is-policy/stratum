@@ -651,8 +651,13 @@ STM_TEST(tree_image_random_lives) {
         }
         bool bad = what == 2 && e.im.nodes.n > 0;
         if (bad) ti_damage(&e, ti_rand(&e, (uint32_t)e.im.nodes.n), ti_rand(&e, 2));
-        uint64_t bound = 0;
-        STM_ASSERT_OK(stm_tree_image_bound(&e.im, 0, 0, TI_VAL_MAX, &bound));
+        stm_tree_image_size z;
+        STM_ASSERT_OK(stm_tree_image_measure(&e.im, TI_VAL_MAX, &z));
+        static const stm_tree_image_claim nothing;
+        const uint64_t bound = stm_tree_image_size_bound(&z, &nothing);
+        stm_tree_image_size after;
+        const uint64_t more = stm_tree_image_size_after(&z, &nothing, &after);
+        const size_t had = e.im.nodes.n;
         bool fail = what >= 3 && what < 7;
         uint32_t fired = stm_bdev_inject_fired_count(e.d);
         if (fail) stm_bdev_inject_fail_after(e.d, 1 + ti_rand(&e, 12));
@@ -678,8 +683,17 @@ STM_TEST(tree_image_random_lives) {
                 aborted++;
                 ti_no_leak(&e);
             } else {
+                const bool rebuilt_now = e.im.rebuilt;
                 ti_land(&e, &r);
                 landed++;
+                if (!rebuilt_now) {     /* and what the one after it is priced on */
+                    STM_ASSERT_TRUE(e.im.nodes.n <= had + more);
+                    stm_tree_image_size now;
+                    STM_ASSERT_OK(stm_tree_image_measure(&e.im, TI_VAL_MAX, &now));
+                    STM_ASSERT_TRUE(now.debt.leaves <= after.debt.leaves);
+                    STM_ASSERT_TRUE(now.debt.internal <= after.debt.internal);
+                    STM_ASSERT_TRUE(now.debt.height <= after.debt.height);
+                }
             }
         }
         if (bad) stm_bdev_inject_read_range_clear(e.d);

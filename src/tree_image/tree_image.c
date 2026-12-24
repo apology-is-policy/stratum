@@ -473,6 +473,9 @@ stm_status stm_tree_image_flush(stm_tree_image *im, uint64_t gen,
     }
     if (im->open) return STM_EBUSY;
     im->rebuilt = false;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    im->last_keys = im->last_nodes = 0;
+#endif
     if (!stm_tree_image_due(im) && im->durable.paddr != 0) {
         im->next = im->durable;
         im->open = true;
@@ -505,6 +508,10 @@ stm_status stm_tree_image_flush(stm_tree_image *im, uint64_t gen,
     im->touched.n  = 0;
     im->all        = false;
     im->open       = true;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    im->last_keys  = im->flight.n;
+    im->last_nodes = im->fresh.n;
+#endif
     *out           = im->next;
     return STM_OK;
 }
@@ -584,23 +591,35 @@ void stm_tree_image_mark(const stm_tree_image *im, stm_reconcile_mark_fn fn,
         fn(ctx, im->nodes.v[i], STM_BOOTSTRAP_NODE_BLOCKS);
 }
 
-static stm_btree_engine_claim claim_of(const stm_tree_image *im, uint64_t puts,
-                                       uint64_t dels, size_t val_max)
+static uint64_t sat_add(uint64_t a, uint64_t b)
 {
-    size_t kl = im->src->key_len;
-    return (stm_btree_engine_claim){
-        .puts      = puts,
-        .dels      = dels,
-        .put_bytes = puts * stm_btree_engine_leaf_bytes(kl, val_max),
-        .spill     = puts * stm_btree_engine_spill_blocks(kl, val_max),
-    };
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
 }
 
-stm_status stm_tree_image_bound(stm_tree_image *im, uint64_t puts,
-                                uint64_t dels, size_t val_max,
-                                uint64_t *out_nodes)
+static uint64_t sat_mul(uint64_t a, uint64_t b)
+{
+    return b != 0 && a > UINT64_MAX / b ? UINT64_MAX : a * b;
+}
+
+/* A value that spills takes less of a leaf than one that just does not. */
+static uint64_t leaf_bytes_most(size_t key_len, size_t val_max)
+{
+    size_t fits = 0, past = val_max + 1u;
+    while (past - fits > 1u) {
+        const size_t mid = fits + (past - fits) / 2u;
+        if (stm_btree_engine_spill_blocks(key_len, mid) == 0) fits = mid;
+        else                                                  past = mid;
+    }
+    const uint64_t in  = stm_btree_engine_leaf_bytes(key_len, fits);
+    const uint64_t out = stm_btree_engine_leaf_bytes(key_len, val_max);
+    return in > out ? in : out;
+}
+
+stm_status stm_tree_image_measure(stm_tree_image *im, size_t val_max,
+                                  stm_tree_image_size *out)
 {
     if (im->open) return STM_EBUSY;
+    const size_t kl = im->src->key_len;
     stm_btree_engine_debt d;
     im->read_failed = false;
     stm_status s = engine_want(im);
@@ -612,21 +631,58 @@ stm_status stm_tree_image_bound(stm_tree_image *im, uint64_t puts,
         stm_tree_image_touch_all(im);
         d = (stm_btree_engine_debt){ .fresh = true };
     }
-    if (!im->all) {
-        stm_btree_engine_claim c = claim_of(im, im->touched.n + puts, dels,
-                                            val_max);
-        *out_nodes = stm_btree_engine_commit_bound(&d, &c);
-        return STM_OK;
-    }
-    /* Every record, over the tree there is or into an empty one. */
-    uint64_t n = im->src->count(im->owner) + puts;
-    stm_btree_engine_claim c = claim_of(im, n, dels, val_max);
-    stm_btree_engine_debt none = { .fresh = true };
-    uint64_t over = stm_btree_engine_commit_bound(&d, &c) +
-                    d.leaves + d.internal;      /* keys that went meanwhile */
-    uint64_t anew = stm_btree_engine_commit_bound(&none, &c);
-    *out_nodes = over > anew ? over : anew;
+    *out = (stm_tree_image_size){
+        .debt      = d,
+        .records   = im->src->count(im->owner),
+        .due       = im->touched.n,
+        .all       = im->all,
+        .rec_bytes = leaf_bytes_most(kl, val_max),
+        .rec_spill = stm_btree_engine_spill_blocks(kl, val_max),
+    };
     return STM_OK;
+}
+
+static stm_btree_engine_claim claim_of(const stm_tree_image_size *z,
+                                       const stm_tree_image_claim *c)
+{
+    const uint64_t puts = sat_add(z->all ? z->records : z->due, c->puts);
+    return (stm_btree_engine_claim){
+        .puts      = puts,
+        .dels      = c->dels,
+        .put_bytes = sat_mul(puts, z->rec_bytes),
+        .spill     = sat_mul(puts, z->rec_spill),
+    };
+}
+
+uint64_t stm_tree_image_size_bound(const stm_tree_image_size *z,
+                                   const stm_tree_image_claim *c)
+{
+    const stm_btree_engine_claim ec = claim_of(z, c);
+    const uint64_t over = stm_btree_engine_commit_bound(&z->debt, &ec);
+    if (!z->all) return over;
+    /* Every record, over the tree there is, where keys may have gone
+     * meanwhile, or into an empty one. */
+    static const stm_btree_engine_debt none = { .fresh = true };
+    const uint64_t upon = sat_add(over, sat_add(z->debt.leaves,
+                                                z->debt.internal));
+    const uint64_t anew = stm_btree_engine_commit_bound(&none, &ec);
+    return upon > anew ? upon : anew;
+}
+
+uint64_t stm_tree_image_size_after(const stm_tree_image_size *z,
+                                   const stm_tree_image_claim *c,
+                                   stm_tree_image_size *out)
+{
+    const stm_btree_engine_claim ec = claim_of(z, c);
+    stm_tree_image_size after = *z;
+    stm_btree_engine_debt_after(&z->debt, &ec, &after.debt);
+    after.records = sat_add(z->records, c->puts);
+    after.due     = 0;
+    after.all     = false;
+    const uint64_t more = sat_add(after.debt.leaves - z->debt.leaves,
+                                  after.debt.internal - z->debt.internal);
+    *out = after;
+    return sat_add(more, ec.spill);
 }
 
 typedef struct {

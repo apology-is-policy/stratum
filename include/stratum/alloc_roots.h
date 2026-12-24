@@ -64,10 +64,9 @@ stm_status stm_alloc_roots_finalize(stm_alloc_roots *r);
 void stm_alloc_roots_abort(stm_alloc_roots *r);
 void stm_alloc_roots_keep(stm_alloc_roots *r);
 
-/* The nodes the next flush can take when `devices` records change. */
+/* For the admission (tree_image.h). */
 STM_MUST_USE
-stm_status stm_alloc_roots_bound(stm_alloc_roots *r, uint32_t devices,
-                                 uint64_t *out_nodes);
+stm_status stm_alloc_roots_measure(stm_alloc_roots *r, stm_tree_image_size *out);
 
 /* Each place of the tree, for the mount's reconcile. */
 STM_MUST_USE

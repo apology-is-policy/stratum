@@ -128,6 +128,9 @@ typedef struct {
 
     stm_tree_image_places nodes;    /* the durable tree's, ascending */
     stm_tree_image_places fresh;    /* the open flush's own */
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    uint64_t last_keys, last_nodes; /* settled and reserved by the last flush */
+#endif
 } stm_tree_image;
 
 /* An image of nothing, everything touched. */
@@ -187,14 +190,41 @@ stm_status stm_tree_image_verify(const stm_tree_image *im);
 void stm_tree_image_mark(const stm_tree_image *im, stm_reconcile_mark_fn fn,
                          void *ctx);
 
-/* At most this many nodes are reserved by the next flush when `puts` more
- * records come and `dels` go before it, each record at most `val_max` bytes.
- * But for a flush that meets a leaf it cannot read: that one needs the room of
- * the whole tree, and fails without it. */
+/* An image between two flushes, for the admission to price the next ones from
+ * without asking it again. */
+typedef struct {
+    stm_btree_engine_debt debt;     /* the durable tree's */
+    uint64_t records;               /* the index has now */
+    uint64_t due;                   /* keys the next flush would settle now */
+    bool     all;                   /* ... or every one, in this tree or a new one */
+    uint64_t rec_bytes;             /* leaf bytes a record takes at most */
+    uint64_t rec_spill;             /* nodes besides the leaf, at most */
+} stm_tree_image_size;
+
+/* Keys that are touched before a flush: `puts` may have a record then, `dels`
+ * have none. Touching a key twice is one, and counting it twice is safe. */
+typedef struct {
+    uint64_t puts;
+    uint64_t dels;
+} stm_tree_image_claim;
+
+/* The size now, no record longer than `val_max` bytes. STM_EBUSY with a flush
+ * open. A tree that does not read is one the next flush writes anew. */
 STM_MUST_USE
-stm_status stm_tree_image_bound(stm_tree_image *im, uint64_t puts,
-                                uint64_t dels, size_t val_max,
-                                uint64_t *out_nodes);
+stm_status stm_tree_image_measure(stm_tree_image *im, size_t val_max,
+                                  stm_tree_image_size *out);
+
+/* At most this many nodes are reserved by the next flush, the claim touched
+ * before it. But for a flush that meets a leaf it cannot read: that one needs
+ * the room of the whole tree, and fails without it. */
+uint64_t stm_tree_image_size_bound(const stm_tree_image_size *z,
+                                   const stm_tree_image_claim *c);
+
+/* The size after that flush has landed, at most; answers how many more nodes
+ * the image has then. All others it wrote took the place of one it freed. */
+uint64_t stm_tree_image_size_after(const stm_tree_image_size *z,
+                                   const stm_tree_image_claim *c,
+                                   stm_tree_image_size *out);
 
 /* Whether every record is the durable image's, and none is there besides, and
  * the places are those of its nodes: for tests. An error is one of reading.

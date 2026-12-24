@@ -169,11 +169,10 @@ void stm_alloc_roots_keep(stm_alloc_roots *r)
     if (r) stm_tree_image_keep(&r->im);
 }
 
-stm_status stm_alloc_roots_bound(stm_alloc_roots *r, uint32_t devices,
-                                 uint64_t *out_nodes)
+stm_status stm_alloc_roots_measure(stm_alloc_roots *r, stm_tree_image_size *out)
 {
-    if (!r || !out_nodes || !r->crypt_set) return STM_EINVAL;
-    return stm_tree_image_bound(&r->im, devices, 0, AR_VAL_LEN, out_nodes);
+    if (!r || !out || !r->crypt_set) return STM_EINVAL;
+    return stm_tree_image_measure(&r->im, AR_VAL_LEN, out);
 }
 
 stm_status stm_alloc_roots_reconcile_mark(stm_alloc_roots *r,

@@ -122,7 +122,6 @@ STM_TEST(alloc_roots_refuse_bad_arguments) {
     ar_new(&e, "args");
     stm_alloc_roots *r = NULL;
     stm_tree_image_root t = ar_tree(1), none = { 0 }, out;
-    uint64_t n = 0;
     STM_ASSERT_ERR(stm_alloc_roots_create(NULL, e.b, &r), STM_EINVAL);
     STM_ASSERT_ERR(stm_alloc_roots_create(e.d, NULL, &r), STM_EINVAL);
     STM_ASSERT(r == NULL);
@@ -140,7 +139,8 @@ STM_TEST(alloc_roots_refuse_bad_arguments) {
     STM_ASSERT_ERR(stm_alloc_roots_load(r, &t), STM_EINVAL);
     STM_ASSERT_ERR(stm_alloc_roots_flush(r, 1, &out), STM_EINVAL);
     STM_ASSERT_ERR(stm_alloc_roots_verify(r), STM_EINVAL);
-    STM_ASSERT_ERR(stm_alloc_roots_bound(r, 1, &n), STM_EINVAL);
+    stm_tree_image_size z;
+    STM_ASSERT_ERR(stm_alloc_roots_measure(r, &z), STM_EINVAL);
     stm_alloc_roots_close(r);
     ar_end(&e);
 }
@@ -173,8 +173,10 @@ STM_TEST(alloc_roots_come_back_at_the_next_mount) {
     ar_env e;
     ar_new(&e, "back");
     for (uint32_t n = 1; n <= STM_POOL_DEVICES_MAX; n++) {
-        uint64_t bound = 0;
-        STM_ASSERT_OK(stm_alloc_roots_bound(e.r, 2, &bound));
+        stm_tree_image_size z;
+        STM_ASSERT_OK(stm_alloc_roots_measure(e.r, &z));
+        const uint64_t bound = stm_tree_image_size_bound(
+            &z, &(stm_tree_image_claim){ .puts = 2 });
         const uint64_t before = ar_held(&e);
         ar_put(&e, n - 1u, n);
         ar_put(&e, n / 2u, 100u + n);
