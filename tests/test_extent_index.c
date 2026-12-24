@@ -792,6 +792,141 @@ STM_TEST(ex_lookup_at_concurrent_answers_as_the_locked) {
     ex_test_idx_close(idx);
 }
 
+/* The live tree under the lock, the live tree under a pin, a committed tree. */
+typedef enum { EX_LOCKED, EX_PINNED, EX_FROZEN, EX_WAYS } ex_way;
+
+static stm_status ex_ask(stm_extent_index *idx, ex_way way, uint64_t ino,
+                         uint64_t off, stm_extent_record *e, uint64_t *next)
+{
+    if (way == EX_LOCKED)
+        return stm_extent_lookup_or_next(idx, 1, ino, off, e, next);
+    if (way == EX_PINNED) {
+        stm_ebr_thread *ebr = stm_ebr_thread_current();
+        STM_ASSERT(ebr != NULL);
+        stm_ebr_enter(ebr);
+        const stm_status s = stm_extent_lookup_or_next_concurrent(idx, ebr, 1, ino,
+                                                                  off, e, next);
+        stm_ebr_exit(ebr);
+        return s;
+    }
+    stm_dataset_entry d;
+    STM_ASSERT_OK(stm_dataset_lookup(ex_g_fx_ds_idx, 1, &d));
+    STM_ASSERT_TRUE(d.di_tree_root != 0u);
+    return stm_extent_index_lookup_or_next_at_root(idx, 1, d.di_tree_root,
+                                                   d.di_root_gen, d.di_root_csum,
+                                                   ino, off, e, next);
+}
+
+static void ex_commit_tree(uint64_t gen)
+{
+    STM_ASSERT_OK(stm_dataset_index_commit_engines_flush(ex_g_fx_ds_idx, gen));
+    STM_ASSERT_OK(stm_dataset_index_commit_engines_finalize(ex_g_fx_ds_idx));
+}
+
+/* A lookup reads the records that start within 128 KiB before its offset, not the
+ * file: 33 of one block, 2 of 128 KiB, however many the file has. */
+STM_TEST(ex_a_lookup_reads_what_lies_near_its_offset) {
+    enum { RECORDS = 1024 };
+    static const uint64_t LEN[] = { 4096u, 128u * 1024u };
+    stm_extent_index *idx = ex_test_idx(0);
+    for (uint64_t f = 0; f < 2u; f++)
+        for (uint64_t i = 0; i < RECORDS; i++)
+            STM_ASSERT_OK(EX_WRITE1(idx, 1, f + 1u, i * LEN[f], LEN[f],
+                                    1u + f * RECORDS + i, 0));
+    ex_commit_tree(1u);
+    for (ex_way w = EX_LOCKED; w < EX_WAYS; w++) {
+        uint64_t most = 0;
+        for (uint64_t f = 0; f < 2u; f++) {
+            for (uint64_t i = 0; i <= RECORDS; i += w == EX_FROZEN ? 128u : 16u) {
+                stm_extent_record e;
+                uint64_t next = 0;
+                const uint64_t was = stm_extent_lookup_visits_for_test();
+                const stm_status s = ex_ask(idx, w, f + 1u, i * LEN[f] + 4095u, &e,
+                                            &next);
+                const uint64_t read = stm_extent_lookup_visits_for_test() - was;
+                STM_ASSERT_EQ(s, i < RECORDS ? STM_OK : STM_ENOENT);
+                if (s == STM_OK) STM_ASSERT_EQ(e.off, i * LEN[f]);
+                STM_ASSERT_TRUE(read >= 1u);
+                STM_ASSERT_TRUE(read <= 128u * 1024u / LEN[f] + 1u);
+                if (read > most) most = read;
+            }
+        }
+        STM_ASSERT_EQ(most, 33u);
+    }
+    ex_test_idx_close(idx);
+}
+
+typedef struct { uint64_t off, len, paddr; } ex_run;
+
+/* What a plain array of the file's records, in their order, says of `off`. */
+static void ex_says_the_same(const ex_run *r, size_t n, uint64_t off,
+                             stm_status s, const stm_extent_record *e,
+                             uint64_t next)
+{
+    size_t i = 0;
+    while (i < n && r[i].off + r[i].len <= off) i++;
+    if (i < n && r[i].off <= off) {
+        STM_ASSERT_OK(s);
+        STM_ASSERT_EQ(e->off, r[i].off);
+        STM_ASSERT_EQ(e->len, r[i].len);
+        STM_ASSERT_EQ(e->paddrs[0], r[i].paddr);
+    } else {
+        STM_ASSERT_ERR(s, STM_ENOENT);
+        STM_ASSERT_EQ(next, i < n ? r[i].off : UINT64_MAX);
+    }
+}
+
+/* Records of every length, one block to the longest there is, with holes of none
+ * to more than the longest between them, in files whose numbers are neighbours:
+ * each way of looking answers at each edge as a plain array does. */
+STM_TEST(ex_every_lookup_answers_as_a_plain_array_does) {
+    enum { FILES = 24, RUNS = 32 };
+    static const uint64_t LEN[] = { 4096u, 8192u, 65536u, 128u * 1024u,
+                                    132u * 1024u, 1024u * 1024u,
+                                    8192u * 1024u, 0xFFF000u };
+    static const uint64_t HOLE[] = { 0u, 0u, 4096u, 128u * 1024u, 1020u * 1024u,
+                                     8192u * 1024u, 0xFFF000u, 0x1000000u,
+                                     0x2000000u };
+    stm_extent_index *idx = ex_test_idx(0);
+    static ex_run r[FILES][RUNS];
+    uint64_t x = 88172645463325252u, paddr = 0, asked[EX_WAYS] = { 0 };
+    for (unsigned f = 0; f < FILES; f++) {
+        uint64_t at = 0;
+        for (unsigned i = 0; i < RUNS; i++) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            at += HOLE[(x >> 8) % (sizeof HOLE / sizeof HOLE[0])];
+            r[f][i] = (ex_run){ at, LEN[(x >> 24) % (sizeof LEN / sizeof LEN[0])],
+                                ++paddr };
+            at += r[f][i].len;
+        }
+        for (unsigned k = 0; k < RUNS; k++) {   /* put in another order */
+            const ex_run *w = &r[f][(k * 13u + f) % RUNS];
+            STM_ASSERT_OK(EX_WRITE1(idx, 1, 254u + f, w->off, w->len, w->paddr, 0));
+        }
+    }
+    ex_commit_tree(1u);
+    for (ex_way w = EX_LOCKED; w < EX_WAYS; w++) {
+        for (unsigned f = 0; f < FILES; f++) {
+            for (unsigned i = 0; i < RUNS; i += w == EX_FROZEN ? 5u : 1u) {
+                const uint64_t a = r[f][i].off, z = a + r[f][i].len;
+                const uint64_t probe[] = { a, a + 1u, a + r[f][i].len / 2u, z - 1u,
+                                           z, z + 1u, z + 0xFFF000u,
+                                           a ? a - 1u : 0u, 0u, UINT64_MAX };
+                for (size_t p = 0; p < sizeof probe / sizeof probe[0]; p++) {
+                    stm_extent_record e;
+                    uint64_t next = 0;
+                    const stm_status s = ex_ask(idx, w, 254u + f, probe[p], &e,
+                                                &next);
+                    ex_says_the_same(r[f], RUNS, probe[p], s, &e, next);
+                    asked[w]++;
+                }
+            }
+        }
+        STM_ASSERT_TRUE(asked[w] >= 1000u);
+    }
+    ex_test_idx_close(idx);
+}
+
 STM_TEST(ex_lookup_by_paddr_finds_extent) {
     stm_extent_index *idx = NULL;
     idx = ex_test_idx(0);

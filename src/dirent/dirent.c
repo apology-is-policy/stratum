@@ -80,6 +80,7 @@
 #include <stratum/types.h>
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1398,6 +1399,15 @@ uint64_t stm_dirent_records_visited_for_test(stm_dirent_index *idx) {
 }
 #endif
 
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+static _Atomic(uint64_t) list_visits;       /* records the listings read */
+
+uint64_t stm_dirent_records_listed_for_test(void)
+{
+    return atomic_load_explicit(&list_visits, memory_order_relaxed);
+}
+#endif
+
 /* readdir: the live and whiteout records of one directory in hash_probe order,
  * which is the keys' own, from the cursor on: the scan starts at it and stops when
  * `out` is full. */
@@ -1412,6 +1422,9 @@ typedef struct {
 static int di_readdir_cb(const void *k, size_t klen,
                          const void *v, size_t vlen, void *ctx_) {
     di_readdir_ctx *c = ctx_;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    atomic_fetch_add_explicit(&list_visits, 1u, memory_order_relaxed);
+#endif
     uint64_t dir = 0, probe = 0;
     stm_status ks = di_decode_key(k, klen, &dir, &probe);
     if (ks != STM_OK) { c->err = ks; return 1; }

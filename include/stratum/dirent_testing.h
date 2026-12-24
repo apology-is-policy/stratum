@@ -103,6 +103,9 @@ stm_status stm_dirent_count_for_dir(const stm_dirent_index *idx,
 /* Records the index's count and emptiness scans have visited so far. */
 uint64_t stm_dirent_records_visited_for_test(stm_dirent_index *idx);
 
+/* The records the listings have read, of every index. */
+uint64_t stm_dirent_records_listed_for_test(void);
+
 /*
  * Arm the next stm_dirent_unlink that deletes: its record's own delete
  * answers `del_fail` (STM_OK leaves it alone); then, past `trims_after`
