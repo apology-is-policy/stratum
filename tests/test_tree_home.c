@@ -1,12 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * The indexes that keep their content in RAM and write it as one tree
- * (tree_home.h), each through the same cases: a commit over a tree that no
- * longer reads, a commit that fails at each write in turn, one whose free of
- * the old tree is refused, and a load after a load that failed. After every
- * commit the bootstrap pool holds the nodes the index names as its tree's,
- * and no other. An allocator's commit can be undone as well. The key schema,
- * the fourth of them, has its own such cases in test_keyschema_tree.c.
+ * An allocator, which keeps its content in RAM and writes it as one tree
+ * (tree_home.h): a commit over a tree that no longer reads, a commit that fails
+ * at each write in turn, one whose free of the old tree is refused, a load
+ * after a load that failed, and a commit undone. After every commit the
+ * bootstrap pool holds the nodes the allocator names as its tree's, and no
+ * other. The key schema has its own such cases in test_keyschema_tree.c.
  */
 #include "tharness.h"
 
@@ -15,7 +14,6 @@
 #include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
 #include <stratum/btnode.h>
-#include <stratum/cas.h>
 #include <stratum/crypto.h>
 #include <stratum/super.h>
 
@@ -53,58 +51,6 @@ typedef struct {
     uint64_t   (*count)(const void *x);
     void       (*close)(th_env *e);
 } th_kind;
-
-static void th_boot(th_env *e, bool fresh)
-{
-    if (fresh)
-        STM_ASSERT_OK(stm_bootstrap_create(e->d, TH_POOL, TH_DEV,
-                                           TH_BOOTSTRAP_BYTES, &e->b));
-    else
-        STM_ASSERT_OK(stm_bootstrap_open(e->d, &e->b));
-}
-
-/* ---- the CAS index ---- */
-
-static void cas_make(th_env *e, bool fresh)
-{
-    th_boot(e, fresh);
-    stm_cas_index *x = NULL;
-    STM_ASSERT_OK(stm_cas_index_create(10, &x));
-    STM_ASSERT_OK(stm_cas_index_set_storage(x, e->d, e->b));
-    STM_ASSERT_OK(stm_cas_index_set_crypt_ctx(x, TH_KEY, TH_POOL, TH_DEV));
-    e->x = x;
-}
-static stm_status cas_add(void *x, uint32_t i)
-{
-    uint8_t h[STM_CAS_HASH_LEN] = { 0x51 };
-    memcpy(h + 4, &i, sizeof i);
-    const uint64_t paddr = stm_paddr_make(0, 4096u + i);
-    return stm_cas_insert(x, h, &paddr, 1, 4096, 0);
-}
-static stm_status cas_commit(void *x, uint64_t gen, uint64_t *paddr, uint8_t csum[32])
-{
-    return stm_cas_index_commit(x, gen, paddr, csum);
-}
-static stm_status cas_verify(const void *x) { return stm_cas_index_verify(x); }
-static stm_status cas_load(void *x, uint64_t paddr, uint64_t gen, const uint8_t csum[32])
-{
-    return stm_cas_index_load_at(x, paddr, gen, csum);
-}
-static stm_status cas_mark(th_env *e, stm_reconcile_mark_fn fn, void *ctx)
-{
-    return stm_cas_index_reconcile_mark(e->x, fn, ctx);
-}
-static uint64_t cas_count(const void *x)
-{
-    size_t n = 0;
-    STM_ASSERT_OK(stm_cas_count(x, &n));
-    return n;
-}
-static void cas_close(th_env *e)
-{
-    stm_cas_index_close(e->x);
-    stm_bootstrap_close(e->b);
-}
 
 /* ---- one device's allocator, which holds the bootstrap itself ---- */
 
@@ -157,8 +103,6 @@ static void al1_make(th_env *e, bool fresh)
     STM_ASSERT_OK(stm_alloc_set_device_id(e->x, 1));
 }
 
-static const th_kind CAS       = { "cas",      3000u, 3u, 0, cas_make, cas_add, cas_commit,
-    cas_verify, cas_load, cas_mark, cas_count, cas_close };
 static const th_kind ALLOC     = { "alloc",    6000u, 3u, 0, al_make, al_add, al_commit,
     al_verify, al_load, al_mark, al_count, al_close };
 static const th_kind ALLOC1    = { "alloc1",   6000u, 3u, 1, al1_make, al_add, al_commit,
@@ -651,23 +595,18 @@ STM_TEST(tree_home_alloc1_flush_lost_mid_tree) {
     }
 }
 
-STM_TEST(tree_home_cas_commit_over_damage)       { th_commit_over_damage(&CAS); }
 STM_TEST(tree_home_alloc_commit_over_damage)     { th_commit_over_damage(&ALLOC); }
 STM_TEST(tree_home_alloc1_commit_over_damage)    { th_commit_over_damage(&ALLOC1); }
 
-STM_TEST(tree_home_cas_retry)       { th_commit_failing_at_each_write(&CAS); }
 STM_TEST(tree_home_alloc_retry)     { th_commit_failing_at_each_write(&ALLOC); }
 STM_TEST(tree_home_alloc1_retry)    { th_commit_failing_at_each_write(&ALLOC1); }
 
-STM_TEST(tree_home_cas_free_refused)       { th_commit_that_cannot_free(&CAS); }
 STM_TEST(tree_home_alloc_free_refused)     { th_commit_that_cannot_free(&ALLOC); }
 STM_TEST(tree_home_alloc1_free_refused)    { th_commit_that_cannot_free(&ALLOC1); }
 
-STM_TEST(tree_home_cas_load_again)       { th_load_after_a_failed_load(&CAS); }
 STM_TEST(tree_home_alloc_load_again)     { th_load_after_a_failed_load(&ALLOC); }
 STM_TEST(tree_home_alloc1_load_again)    { th_load_after_a_failed_load(&ALLOC1); }
 
-STM_TEST(tree_home_cas_load_over_a_failure)       { th_load_over_a_commit_that_failed(&CAS); }
 STM_TEST(tree_home_alloc_load_over_a_failure)     { th_load_over_a_commit_that_failed(&ALLOC); }
 STM_TEST(tree_home_alloc1_load_over_a_failure)    { th_load_over_a_commit_that_failed(&ALLOC1); }
 

@@ -44,6 +44,7 @@ extern "C" {
 #define STM_TREE_IMAGE_ID_ALLOC_ROOTS  (STM_TREE_IMAGE_ID_MIN + 0u)
 #define STM_TREE_IMAGE_ID_DATASETS     (STM_TREE_IMAGE_ID_MIN + 1u)
 #define STM_TREE_IMAGE_ID_SNAPSHOTS    (STM_TREE_IMAGE_ID_MIN + 2u)
+#define STM_TREE_IMAGE_ID_CAS          (STM_TREE_IMAGE_ID_MIN + 3u)
 
 /* Keys sort as bytes: a number goes into one with its high byte first. */
 static inline void stm_tree_image_key_put(uint8_t *out, uint64_t v, size_t len)
@@ -143,9 +144,10 @@ void stm_tree_image_touch(stm_tree_image *im, const uint8_t *key);
 void stm_tree_image_touch_all(stm_tree_image *im);
 bool stm_tree_image_due(const stm_tree_image *im);
 
-/* Read the tree at `root`: `cb` for each record, ascending, each key of key_len
- * bytes; its nonzero answer ends the load with STM_ECORRUPT. After it the image is that tree and nothing
- * is touched. On an error the image is as init left it. */
+/* Read the tree at `root`: `cb` for each record, its key above the last one's
+ * and of key_len bytes. A tree with another key, and a nonzero answer of `cb`,
+ * end the load with STM_ECORRUPT. After it the image is that tree and nothing is
+ * touched. On an error the image is as init left it. */
 STM_MUST_USE
 stm_status stm_tree_image_load(stm_tree_image *im,
                                const stm_tree_image_root *root,

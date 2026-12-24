@@ -305,6 +305,8 @@ typedef struct {
     size_t                   key_len;
     stm_btree_engine_iter_cb cb;
     void                    *ctx;
+    uint8_t                  last[STM_TREE_IMAGE_KEY_MAX];
+    bool                     any;
     bool                     refused;
 } load_ctx;
 
@@ -312,9 +314,16 @@ static int load_one(const void *key, size_t key_len, const void *value,
                     size_t value_len, void *ctx)
 {
     load_ctx *l = ctx;
-    if (key_len != l->key_len || l->cb(key, key_len, value, value_len, l->ctx))
+    /* The engine sees to the order within a node, not from leaf to leaf. */
+    if (key_len != l->key_len ||
+        (l->any && memcmp(l->last, key, key_len) >= 0) ||
+        l->cb(key, key_len, value, value_len, l->ctx)) {
         l->refused = true;
-    return l->refused;
+        return 1;
+    }
+    memcpy(l->last, key, key_len);
+    l->any = true;
+    return 0;
 }
 
 stm_status stm_tree_image_load(stm_tree_image *im,

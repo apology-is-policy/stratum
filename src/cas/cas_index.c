@@ -5,10 +5,8 @@
  *   see include/stratum/cas.h — public API + invariants.
  *   see specs/cas.tla -- formal model.
  *
- * Mirrors src/extent/extent_index.c — linear-array in-RAM map +
- * btree_store-backed persistence on device 0 under STM_BPTR_KIND_CAS.
- * The bp_kind constant was carved out at v3 and is used for the first
- * time here (see include/stratum/super.h).
+ * The entries stand in one array, ascending by hash. On the disk is the image
+ * of it (tree_image.h), a tree on device 0 under STM_BPTR_KIND_CAS.
  *
  * SPEC-TO-CODE mapping:
  *
@@ -43,7 +41,7 @@
 #include <stratum/btnode.h>
 #include <stratum/btree.h>
 #include <stratum/btree_store.h>
-#include <stratum/tree_home.h>
+#include <stratum/tree_image.h>
 #include <stratum/super.h>
 
 #include <pthread.h>
@@ -60,26 +58,38 @@ static inline void must_unlock(pthread_mutex_t *m) {
     if (rc != 0) abort();
 }
 
+/* An entry on the disk: the hash is the key, and the value has
+ *
+ *   off  size  field
+ *     0    1   n_replicas (u8; 1..STM_CAS_MAX_REPLICAS=4)
+ *     1    7   reserved (zero — anti-tamper)
+ *     8   32   paddrs[STM_CAS_MAX_REPLICAS=4] (le64 each)
+ *    40    8   refcount (le64; clamped at UINT32_MAX semantically)
+ *    48    8   length (le64; chunk plaintext bytes)
+ *    56    8   gen (le64; AEAD nonce gen of the stored chunk)
+ */
+#define CAS_KEY_LEN    STM_CAS_HASH_LEN          /* 32 */
+#define CAS_VAL_LEN    64u
+
 struct stm_cas_index {
     pthread_mutex_t   lock;
-    stm_cas_record   *records;
+    stm_cas_record   *records;         /* ascending by content_hash */
     size_t            n_records;
     size_t            cap_records;
     uint64_t          current_txg;
 
-    /* Persistence (mirrors stm_extent_index). */
     stm_bdev         *bdev;
     stm_bootstrap    *boot;
-    const uint8_t    *metadata_key;
-    uint64_t          pool_uuid[2];
-    uint64_t          device_uuid[2];
-    bool              crypt_set;
-    stm_tree_home     home;            /* the root's tree, node by node */
-    uint64_t          root_paddr;
-    uint64_t          root_gen;
-    uint8_t           root_csum[32];
-    bool              dirty;
+    stm_btree_crypt_ctx cx;            /* its key borrowed; NULL until set */
+    /* The tree under ub_cas_index_root: the entries with a reference. An entry
+     * without one is there for the sweep alone and has no record on the disk
+     * (cas.tla: GC takes it out), so what makes the last reference go, or a
+     * first one come, touches its key, and the sweep itself does not. */
+    stm_tree_image    image;
+    uint8_t           rec[CAS_VAL_LEN];    /* cas_record's answer */
 };
+
+static const stm_tree_image_source CAS_SRC;
 
 static inline pthread_mutex_t *cas_lock(const stm_cas_index *idx) {
     return (pthread_mutex_t *)&idx->lock;
@@ -111,17 +121,29 @@ void stm_ad_cas_pack(const stm_ad_cas *ad,
 /* Internal helpers (caller holds idx->lock).                         */
 /* ------------------------------------------------------------------ */
 
+/* The first record whose hash is not below `hash`; n_records when none is. */
+static size_t first_from_locked(const stm_cas_index *idx,
+                                   const uint8_t hash[STM_CAS_HASH_LEN])
+{
+    size_t lo = 0, hi = idx->n_records;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2u;
+        if (memcmp(idx->records[mid].content_hash, hash, STM_CAS_HASH_LEN) < 0)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
 /* Look up a record by hash. Returns the index in idx->records or -1. */
 static ptrdiff_t find_by_hash_locked(const stm_cas_index *idx,
                                         const uint8_t hash[STM_CAS_HASH_LEN])
 {
-    for (size_t i = 0; i < idx->n_records; i++) {
-        if (memcmp(idx->records[i].content_hash, hash,
-                    STM_CAS_HASH_LEN) == 0) {
-            return (ptrdiff_t)i;
-        }
-    }
-    return -1;
+    const size_t i = first_from_locked(idx, hash);
+    return i < idx->n_records && memcmp(idx->records[i].content_hash, hash,
+                                        STM_CAS_HASH_LEN) == 0
+         ? (ptrdiff_t)i : -1;
 }
 
 /* True iff `paddr` appears in any live entry's replica set. */
@@ -154,8 +176,8 @@ static bool hash_is_zero(const uint8_t hash[STM_CAS_HASH_LEN]) {
     return true;
 }
 
-/* Append a record to the records array. Caller holds the lock. */
-static stm_status records_append(stm_cas_index *idx, const stm_cas_record *r) {
+/* Put a record in its place in the array. Caller holds the lock. */
+static stm_status records_insert(stm_cas_index *idx, const stm_cas_record *r) {
     if (idx->n_records == idx->cap_records) {
         size_t new_cap = idx->cap_records == 0 ? 8u : idx->cap_records * 2u;
         stm_cas_record *grown = realloc(idx->records,
@@ -164,16 +186,18 @@ static stm_status records_append(stm_cas_index *idx, const stm_cas_record *r) {
         idx->records = grown;
         idx->cap_records = new_cap;
     }
-    idx->records[idx->n_records++] = *r;
+    const size_t at = first_from_locked(idx, r->content_hash);
+    memmove(idx->records + at + 1u, idx->records + at,
+            (idx->n_records - at) * sizeof *idx->records);
+    idx->records[at] = *r;
+    idx->n_records++;
     return STM_OK;
 }
 
-/* Remove the i-th record by swap-and-pop. */
 static void records_remove_at(stm_cas_index *idx, size_t i) {
-    if (i + 1 < idx->n_records) {
-        idx->records[i] = idx->records[idx->n_records - 1];
-    }
     idx->n_records--;
+    memmove(idx->records + i, idx->records + i + 1u,
+            (idx->n_records - i) * sizeof *idx->records);
 }
 
 /* ========================================================================= */
@@ -198,6 +222,7 @@ stm_status stm_cas_index_create(uint64_t current_txg,
     idx->n_records   = 0;
     idx->cap_records = 0;
     idx->current_txg = current_txg;
+    stm_tree_image_init(&idx->image, &CAS_SRC, idx, STM_TREE_IMAGE_ID_CAS);
 
     *out = idx;
     return STM_OK;
@@ -205,7 +230,7 @@ stm_status stm_cas_index_create(uint64_t current_txg,
 
 void stm_cas_index_close(stm_cas_index *idx) {
     if (!idx) return;
-    stm_tree_home_close(&idx->home);
+    stm_tree_image_close(&idx->image);
     free(idx->records);
     pthread_mutex_destroy(&idx->lock);
     free(idx);
@@ -281,13 +306,13 @@ stm_status stm_cas_insert(stm_cas_index *idx,
     r.length   = length;
     r.gen      = gen;
 
-    stm_status as = records_append(idx, &r);
+    stm_status as = records_insert(idx, &r);
     if (as != STM_OK) {
         must_unlock(&idx->lock);
         return as;
     }
 
-    idx->dirty = true;
+    stm_tree_image_touch(&idx->image, content_hash);
     must_unlock(&idx->lock);
     return STM_OK;
 }
@@ -307,7 +332,7 @@ stm_status stm_cas_ref(stm_cas_index *idx,
         return STM_EOVERFLOW;
     }
     idx->records[i].refcount += 1u;
-    idx->dirty = true;
+    stm_tree_image_touch(&idx->image, content_hash);
     must_unlock(&idx->lock);
     return STM_OK;
 }
@@ -327,7 +352,7 @@ stm_status stm_cas_deref(stm_cas_index *idx,
         return STM_EINVAL;
     }
     idx->records[i].refcount -= 1u;
-    idx->dirty = true;
+    stm_tree_image_touch(&idx->image, content_hash);
     must_unlock(&idx->lock);
     return STM_OK;
 }
@@ -359,7 +384,6 @@ stm_status stm_cas_gc(stm_cas_index *idx,
     }
 
     records_remove_at(idx, (size_t)i);
-    idx->dirty = true;
     must_unlock(&idx->lock);
     return STM_OK;
 }
@@ -390,38 +414,9 @@ stm_status stm_cas_iter(const stm_cas_index *idx,
 
     pthread_mutex_t *lock = cas_lock(idx);
     must_lock(lock);
-
-    /* Sort by hash for deterministic iteration. Insertion sort over a
-     * small index — typical n is small. */
-    if (idx->n_records == 0) {
-        must_unlock(lock);
-        return STM_OK;
-    }
-
-    size_t *order = malloc(idx->n_records * sizeof(size_t));
-    if (!order) {
-        must_unlock(lock);
-        return STM_ENOMEM;
-    }
-    for (size_t i = 0; i < idx->n_records; i++) order[i] = i;
-
-    for (size_t i = 1; i < idx->n_records; i++) {
-        size_t key = order[i];
-        const uint8_t *kh = idx->records[key].content_hash;
-        size_t j = i;
-        while (j > 0) {
-            const uint8_t *ph = idx->records[order[j - 1]].content_hash;
-            if (memcmp(ph, kh, STM_CAS_HASH_LEN) <= 0) break;
-            order[j] = order[j - 1];
-            j--;
-        }
-        order[j] = key;
-    }
-
     for (size_t i = 0; i < idx->n_records; i++) {
-        if (!cb(&idx->records[order[i]], ctx)) break;
+        if (!cb(&idx->records[i], ctx)) break;
     }
-    free(order);
     must_unlock(lock);
     return STM_OK;
 }
@@ -436,37 +431,8 @@ stm_status stm_cas_count(const stm_cas_index *idx, size_t *out_count) {
 }
 
 /* =========================================================================
- * Persistence (P7-CAS, v18). Mirrors src/extent/extent_index.c §Persistence.
- *
- * Key (32 bytes):  content_hash (BLAKE3-256, big-endian as bytes).
- * Value (64 bytes):
- *
- *   off  size  field
- *     0    1   n_replicas (u8; 1..STM_CAS_MAX_REPLICAS=4)
- *     1    7   reserved (zero — anti-tamper)
- *     8   32   paddrs[STM_CAS_MAX_REPLICAS=4] (le64 each)
- *    40    8   refcount (le64; clamped at UINT32_MAX semantically)
- *    48    8   length (le64; chunk plaintext bytes)
- *    56    8   gen (le64; AEAD nonce gen of the stored chunk)
- *
- * The CAS index tree's bp_kind is STM_BPTR_KIND_CAS (= 6, allocated at
- * v3 in include/stratum/super.h).
+ * Persistence (P7-CAS, v18).
  * ========================================================================= */
-
-#define CAS_KEY_LEN    STM_CAS_HASH_LEN          /* 32 */
-#define CAS_VAL_LEN    64u
-
-static void cas_encode_key(const uint8_t hash[STM_CAS_HASH_LEN],
-                            uint8_t out[CAS_KEY_LEN]) {
-    memcpy(out, hash, STM_CAS_HASH_LEN);
-}
-
-static stm_status cas_decode_key(const uint8_t *in, size_t in_len,
-                                    uint8_t out_hash[STM_CAS_HASH_LEN]) {
-    if (in_len != CAS_KEY_LEN) return STM_ECORRUPT;
-    memcpy(out_hash, in, STM_CAS_HASH_LEN);
-    return STM_OK;
-}
 
 static stm_status cas_encode_value(const stm_cas_record *r,
                                       uint8_t out[CAS_VAL_LEN]) {
@@ -544,13 +510,51 @@ static stm_status cas_decode_value(const uint8_t *in, size_t in_len,
     return STM_OK;
 }
 
-static inline stm_btree_crypt_ctx cas_make_crypt_ctx(const stm_cas_index *idx) {
-    stm_btree_crypt_ctx cx = { .metadata_key = idx->metadata_key };
-    cx.pool_uuid[0]   = idx->pool_uuid[0];
-    cx.pool_uuid[1]   = idx->pool_uuid[1];
-    cx.device_uuid[0] = idx->device_uuid[0];
-    cx.device_uuid[1] = idx->device_uuid[1];
-    return cx;
+/* ---- What the image asks (caller holds idx->lock). ---- */
+
+static stm_status cas_record(void *owner, const uint8_t *key,
+                                const void **out_val, size_t *out_len) {
+    stm_cas_index *idx = owner;
+    ptrdiff_t i = find_by_hash_locked(idx, key);
+    if (i < 0 || idx->records[i].refcount == 0u) return STM_ENOENT;
+    *out_val = idx->rec;
+    *out_len = CAS_VAL_LEN;
+    return cas_encode_value(&idx->records[i], idx->rec);
+}
+
+static stm_status cas_each(void *owner,
+                              stm_status (*put)(void *ctx, const uint8_t *key),
+                              void *ctx) {
+    const stm_cas_index *idx = owner;
+    stm_status rc = STM_OK;
+    for (size_t i = 0; rc == STM_OK && i < idx->n_records; i++)
+        if (idx->records[i].refcount != 0u)
+            rc = put(ctx, idx->records[i].content_hash);
+    return rc;
+}
+
+static uint64_t cas_live(void *owner) {
+    const stm_cas_index *idx = owner;
+    uint64_t n = 0;
+    for (size_t i = 0; i < idx->n_records; i++)
+        n += idx->records[i].refcount != 0u;
+    return n;
+}
+
+static const stm_tree_image_source CAS_SRC = {
+    .key_len = CAS_KEY_LEN, .record = cas_record, .each = cas_each,
+    .count = cas_live,
+};
+
+/* Storage and crypt context are set, so that a tree can be read or written. */
+static bool cas_bound_locked(const stm_cas_index *idx) {
+    return idx->boot != NULL && idx->cx.metadata_key != NULL;
+}
+
+static void cas_place_locked(stm_cas_index *idx) {
+    if (cas_bound_locked(idx))
+        stm_tree_image_place(&idx->image, idx->boot, idx->bdev, /*device=*/0,
+                             &idx->cx);
 }
 
 /* ---- Public persistence API. ---- */
@@ -562,6 +566,7 @@ stm_status stm_cas_index_set_storage(stm_cas_index *idx,
     must_lock(&idx->lock);
     idx->bdev = bdev_0;
     idx->boot = boot_0;
+    cas_place_locked(idx);
     must_unlock(&idx->lock);
     return STM_OK;
 }
@@ -572,150 +577,58 @@ stm_status stm_cas_index_set_crypt_ctx(stm_cas_index *idx,
                                           const uint64_t device_uuid_0[2]) {
     if (!idx || !metadata_key || !pool_uuid || !device_uuid_0) return STM_EINVAL;
     must_lock(&idx->lock);
-    idx->metadata_key   = metadata_key;
-    idx->pool_uuid[0]   = pool_uuid[0];
-    idx->pool_uuid[1]   = pool_uuid[1];
-    idx->device_uuid[0] = device_uuid_0[0];
-    idx->device_uuid[1] = device_uuid_0[1];
-    idx->crypt_set      = true;
+    idx->cx = (stm_btree_crypt_ctx){ .metadata_key = metadata_key };
+    memcpy(idx->cx.pool_uuid, pool_uuid, sizeof idx->cx.pool_uuid);
+    memcpy(idx->cx.device_uuid, device_uuid_0, sizeof idx->cx.device_uuid);
+    cas_place_locked(idx);
     must_unlock(&idx->lock);
     return STM_OK;
 }
 
-stm_status stm_cas_index_get_root(const stm_cas_index *idx,
-                                     uint64_t *out_root_paddr,
-                                     uint8_t out_root_csum[32]) {
-    if (!idx || !out_root_paddr) return STM_EINVAL;
-    pthread_mutex_t *lock = cas_lock(idx);
-    must_lock(lock);
-    *out_root_paddr = idx->root_paddr;
-    if (out_root_csum) memcpy(out_root_csum, idx->root_csum, 32);
-    must_unlock(lock);
-    return STM_OK;
-}
-
-stm_status stm_cas_index_get_gen(const stm_cas_index *idx,
-                                    uint64_t *out_root_gen) {
-    if (!idx || !out_root_gen) return STM_EINVAL;
-    pthread_mutex_t *lock = cas_lock(idx);
-    must_lock(lock);
-    *out_root_gen = idx->root_gen;
-    must_unlock(lock);
-    return STM_OK;
-}
-
-/* #791: report every bootstrap node the durable CAS index tree occupies. The
- * durable form is the serialized btree_store tree at idx->root_paddr (the
- * in-RAM record array is rebuilt from it). */
+/* #791: report every bootstrap node the durable CAS index tree occupies. */
 stm_status stm_cas_index_reconcile_mark(stm_cas_index *idx,
                                            stm_reconcile_mark_fn fn, void *ctx) {
     if (!idx || !fn) return STM_EINVAL;
     pthread_mutex_t *lock = cas_lock(idx);
     must_lock(lock);
-    stm_tree_home_mark(&idx->home, fn, ctx);
+    stm_tree_image_mark(&idx->image, fn, ctx);
     must_unlock(lock);
     return STM_OK;
 }
 
-static stm_status cas_build_btree_locked(const stm_cas_index *idx,
-                                            stm_btree_mt **out_tree) {
-    stm_btree_opts opts = stm_btree_opts_default();
-    if (opts.target_entries < 512u) opts.target_entries = 512u;
-
-    stm_btree_mt *t = NULL;
-    stm_status ts = stm_btree_mt_new(&opts, &t);
-    if (ts != STM_OK) return ts;
-
-    uint8_t key[CAS_KEY_LEN];
-    uint8_t val[CAS_VAL_LEN];
-    for (size_t i = 0; i < idx->n_records; i++) {
-        const stm_cas_record *r = &idx->records[i];
-        /* refcount=0 entries are GC-pending; commit excludes them so a
-         * post-commit GC walker can reclaim by iterating the in-RAM
-         * shadow but the persistent state never carries refcount=0
-         * entries. (Mirrors cas.tla: GC removes refcount=0 entries from
-         * cas_entries; the persistent on-disk state is the post-GC
-         * subset.) */
-        if (r->refcount == 0u) continue;
-        cas_encode_key(r->content_hash, key);
-        stm_status es = cas_encode_value(r, val);
-        if (es != STM_OK) { stm_btree_mt_free(t); return es; }
-        stm_status is = stm_btree_mt_insert(t, key, CAS_KEY_LEN, val, CAS_VAL_LEN);
-        if (is != STM_OK) { stm_btree_mt_free(t); return is; }
-    }
-
-    *out_tree = t;
-    return STM_OK;
-}
-
-stm_status stm_cas_index_commit(stm_cas_index *idx,
-                                   uint64_t committed_gen,
-                                   uint64_t *out_root_paddr,
-                                   uint8_t out_root_csum[32]) {
-    if (!idx || !out_root_paddr || !out_root_csum) return STM_EINVAL;
+stm_status stm_cas_index_flush(stm_cas_index *idx, uint64_t gen,
+                                  stm_tree_image_root *out) {
+    if (!idx || !out) return STM_EINVAL;
     must_lock(&idx->lock);
-
-    if (!idx->crypt_set || !idx->bdev || !idx->boot) {
-        must_unlock(&idx->lock);
-        return STM_EINVAL;
-    }
-
-    if (!idx->dirty && idx->root_paddr != 0) {
-        *out_root_paddr = idx->root_paddr;
-        memcpy(out_root_csum, idx->root_csum, 32);
-        must_unlock(&idx->lock);
-        return STM_OK;
-    }
-
-    stm_btree_mt *t = NULL;
-    stm_status bs = cas_build_btree_locked(idx, &t);
-    if (bs != STM_OK) {
-        must_unlock(&idx->lock);
-        return bs;
-    }
-
-    stm_tree_home_begin(&idx->home, idx->boot, idx->bdev, 0);
-    stm_btree_crypt_ctx cx = cas_make_crypt_ctx(idx);
-
-    uint64_t new_paddr = 0;
-    uint8_t  new_csum[32];
-    stm_status ss = stm_btree_store_serialize(t, committed_gen,
-                                                 /*tree_id=*/0u,
-                                                 &STM_TREE_HOME_VT, &idx->home, &cx,
-                                                 &new_paddr, new_csum);
-    stm_btree_mt_free(t);
-    if (ss != STM_OK) {
-        must_unlock(&idx->lock);
-        return ss;
-    }
-
-    stm_status fs = stm_tree_home_free_nodes(&idx->home, committed_gen);
-    if (fs != STM_OK) {
-        (void)stm_tree_home_free_fresh(&idx->home, committed_gen);
-        must_unlock(&idx->lock);
-        return fs;
-    }
-
-    stm_status bsc = stm_bootstrap_commit(idx->boot, committed_gen);
-    if (bsc != STM_OK) {
-        (void)stm_tree_home_free_fresh(&idx->home, committed_gen);
-        must_unlock(&idx->lock);
-        return bsc;
-    }
-
-    stm_tree_home_take(&idx->home);
-    idx->root_paddr = new_paddr;
-    idx->root_gen   = committed_gen;
-    memcpy(idx->root_csum, new_csum, 32);
-    idx->dirty      = false;
-
-    *out_root_paddr = new_paddr;
-    memcpy(out_root_csum, new_csum, 32);
+    stm_status s = cas_bound_locked(idx)
+                 ? stm_tree_image_flush(&idx->image, gen, out) : STM_EINVAL;
     must_unlock(&idx->lock);
-    return STM_OK;
+    return s;
 }
 
-/* load_at — atomic shadow swap. */
+stm_status stm_cas_index_finalize(stm_cas_index *idx) {
+    if (!idx) return STM_EINVAL;
+    must_lock(&idx->lock);
+    stm_status s = stm_tree_image_finalize(&idx->image);
+    must_unlock(&idx->lock);
+    return s;
+}
+
+void stm_cas_index_abort(stm_cas_index *idx) {
+    if (!idx) return;
+    must_lock(&idx->lock);
+    stm_tree_image_abort(&idx->image);
+    must_unlock(&idx->lock);
+}
+
+void stm_cas_index_keep(stm_cas_index *idx) {
+    if (!idx) return;
+    must_lock(&idx->lock);
+    stm_tree_image_keep(&idx->image);
+    must_unlock(&idx->lock);
+}
+
+/* load — atomic shadow swap. */
 
 typedef struct {
     stm_cas_record *shadow;
@@ -739,12 +652,12 @@ static stm_status cas_shadow_append(cas_load_ctx *lc,
     return STM_OK;
 }
 
+/* The hashes come ascending, each once, and all of CAS_KEY_LEN bytes. */
 static int cas_load_iter(const void *k, size_t klen,
                             const void *v, size_t vlen, void *ctx_) {
+    (void)klen;
     cas_load_ctx *lc = ctx_;
-    uint8_t hash[STM_CAS_HASH_LEN];
-    stm_status ks = cas_decode_key(k, klen, hash);
-    if (ks != STM_OK) { lc->err = ks; return 1; }
+    const uint8_t *hash = k;
     if (hash_is_zero(hash)) { lc->err = STM_ECORRUPT; return 1; }
 
     stm_cas_record r;
@@ -758,84 +671,48 @@ static int cas_load_iter(const void *k, size_t klen,
     return 0;
 }
 
-/* Structural validator on the loaded shadow. Catches:
- *   - Duplicate hash (CASIndexUnique violation).
- *   - Cross-record paddr collision (CASReplicasDisjoint violation).
- * O(N²·K²) where K = STM_CAS_MAX_REPLICAS — fine for any plausible mount.
- */
-static stm_status cas_validate_shadow(const cas_load_ctx *lc) {
-    for (size_t i = 0; i < lc->shadow_len; i++) {
-        const stm_cas_record *a = &lc->shadow[i];
-        for (size_t j = i + 1; j < lc->shadow_len; j++) {
-            const stm_cas_record *b = &lc->shadow[j];
-            if (memcmp(a->content_hash, b->content_hash,
-                        STM_CAS_HASH_LEN) == 0) {
-                return STM_ECORRUPT;   /* duplicate hash */
-            }
-            for (uint8_t ai = 0; ai < a->n_replicas; ai++) {
-                for (uint8_t bi = 0; bi < b->n_replicas; bi++) {
-                    if (a->paddrs[ai] == b->paddrs[bi]) {
-                        return STM_ECORRUPT; /* paddr collision */
-                    }
-                }
-            }
-        }
-    }
-    return STM_OK;
+static int cas_paddr_cmp(const void *a, const void *b) {
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
 }
 
-stm_status stm_cas_index_load_at(stm_cas_index *idx,
-                                    uint64_t root_paddr, uint64_t root_gen,
-                                    const uint8_t expected_csum[32]) {
-    if (!idx || !expected_csum) return STM_EINVAL;
-    if (root_paddr == 0) return STM_EINVAL;
+/* No block is a replica twice (CASReplicasDisjoint). */
+static stm_status cas_validate_shadow(const cas_load_ctx *lc) {
+    if (lc->shadow_len == 0) return STM_OK;
+    uint64_t *v = malloc(lc->shadow_len * STM_CAS_MAX_REPLICAS * sizeof *v);
+    if (!v) return STM_ENOMEM;
+    size_t n = 0;
+    for (size_t i = 0; i < lc->shadow_len; i++)
+        for (uint8_t k = 0; k < lc->shadow[i].n_replicas; k++)
+            v[n++] = lc->shadow[i].paddrs[k];
+    qsort(v, n, sizeof *v, cas_paddr_cmp);
+    stm_status s = STM_OK;
+    for (size_t i = 1; s == STM_OK && i < n; i++)
+        if (v[i - 1u] == v[i]) s = STM_ECORRUPT;
+    free(v);
+    return s;
+}
+
+stm_status stm_cas_index_load(stm_cas_index *idx,
+                                 const stm_tree_image_root *root) {
+    if (!idx || !root || root->paddr == 0) return STM_EINVAL;
     must_lock(&idx->lock);
-    if (!idx->crypt_set || !idx->bdev || !idx->boot) {
+    if (!cas_bound_locked(idx)) {
         must_unlock(&idx->lock);
         return STM_EINVAL;
     }
 
-    stm_btree_opts opts = stm_btree_opts_default();
-    if (opts.target_entries < 512u) opts.target_entries = 512u;
-    stm_btree_mt *t = NULL;
-    stm_status ts = stm_btree_mt_new(&opts, &t);
-    if (ts != STM_OK) {
-        must_unlock(&idx->lock);
-        return ts;
-    }
-
-    stm_tree_home_begin(&idx->home, idx->boot, idx->bdev, 0);
-    stm_btree_crypt_ctx cx = cas_make_crypt_ctx(idx);
-
-    stm_status ds = stm_btree_store_deserialize(t, root_paddr, root_gen,
-                                                   expected_csum,
-                                                   &STM_TREE_HOME_LOAD_VT, &idx->home, &cx);
-    if (ds != STM_OK) {
-        stm_btree_mt_free(t);
-        must_unlock(&idx->lock);
-        return ds;
-    }
-
     cas_load_ctx lc = {0};
-    stm_status sr = stm_btree_mt_scan(t, NULL, 0, NULL, 0,
-                                         cas_load_iter, &lc);
-    stm_btree_mt_free(t);
-
-    if (sr != STM_OK) {
+    stm_status s = stm_tree_image_load(&idx->image, root, cas_load_iter, &lc);
+    if (lc.err != STM_OK) s = lc.err;
+    if (s == STM_OK) s = cas_validate_shadow(&lc);
+    if (s != STM_OK) {
+        /* A tree refused is not the image of these records. */
+        stm_tree_image_close(&idx->image);
+        cas_place_locked(idx);
         free(lc.shadow);
         must_unlock(&idx->lock);
-        return sr;
-    }
-    if (lc.err != STM_OK) {
-        free(lc.shadow);
-        must_unlock(&idx->lock);
-        return lc.err;
-    }
-    stm_status vs = cas_validate_shadow(&lc);
-    if (vs != STM_OK) {
-        free(lc.shadow);
-        must_unlock(&idx->lock);
-        return vs;
+        return s;
     }
 
     /* Atomic swap. */
@@ -848,12 +725,6 @@ stm_status stm_cas_index_load_at(stm_cas_index *idx,
         idx->current_txg = lc.max_gen;
     }
 
-    stm_tree_home_take_loaded(&idx->home);
-    idx->root_paddr = root_paddr;
-    idx->root_gen   = root_gen;
-    memcpy(idx->root_csum, expected_csum, 32);
-    idx->dirty = false;
-
     must_unlock(&idx->lock);
     return STM_OK;
 }
@@ -862,32 +733,27 @@ stm_status stm_cas_index_verify(const stm_cas_index *idx) {
     if (!idx) return STM_EINVAL;
     pthread_mutex_t *lock = cas_lock(idx);
     must_lock(lock);
-    if (!idx->crypt_set || !idx->bdev || !idx->boot) {
-        must_unlock(lock);
-        return STM_EINVAL;
-    }
-    if (idx->root_paddr == 0) {
-        must_unlock(lock);
-        return STM_OK;
-    }
-    stm_tree_home home = { 0 };
-    stm_tree_home_begin(&home, idx->boot, idx->bdev, 0);
-    stm_btree_crypt_ctx cx = cas_make_crypt_ctx(idx);
-    stm_status vs = stm_btree_store_verify(idx->root_paddr, idx->root_gen,
-                                              idx->root_csum,
-                                              &STM_TREE_HOME_VT, &home, &cx);
+    stm_status s = cas_bound_locked(idx) ? stm_tree_image_verify(&idx->image)
+                                         : STM_EINVAL;
     must_unlock(lock);
-    return vs;
+    return s;
+}
+
+stm_status stm_cas_index_check(stm_cas_index *idx, bool *out_same) {
+    if (!idx || !out_same) return STM_EINVAL;
+    must_lock(&idx->lock);
+    stm_status s = cas_bound_locked(idx)
+                 ? stm_tree_image_check(&idx->image, out_same) : STM_EINVAL;
+    must_unlock(&idx->lock);
+    return s;
 }
 
 stm_status stm_cas_index_store_bytes(stm_cas_index *idx, uint64_t *out_bytes,
                                      uint64_t *out_entry_max)
 {
     if (!idx || !out_bytes || !out_entry_max) return STM_EINVAL;
-    uint64_t live = 0;
     pthread_mutex_lock(&idx->lock);
-    for (size_t i = 0; i < idx->n_records; i++)
-        if (idx->records[i].refcount != 0u) live++;
+    const uint64_t live = cas_live(idx);
     pthread_mutex_unlock(&idx->lock);
     *out_entry_max = STM_BTNODE_ENTRY_HDR_SIZE + CAS_KEY_LEN + CAS_VAL_LEN;
     *out_bytes     = live * *out_entry_max;

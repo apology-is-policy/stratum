@@ -12,8 +12,7 @@ v37 each of them wrote its tree whole, in 128 KiB nodes, at every commit that
 found it changed (`btree_store`, `tree_home`). An image writes the 16 KiB nodes
 that changed, through the engine (`24-btree-engine.md`).
 
-Three have moved so far, the allocator roots and the dataset and snapshot indexes
-(v38). The others still write whole trees.
+All but the allocators have moved (v38). Those still write whole trees.
 
 ## 33.2 The parts
 
@@ -86,6 +85,6 @@ dataset ids end below it (STM_EOVERFLOW).
 | Suite | What it shows |
 |---|---|
 | `test_tree_image` | A commit writes only what was touched, a key touched twice once; a tree with a leaf that does not read is written anew; without memory at any step nothing is lost; a verify reads every node; and in 300 rounds of random changes, commits, failures at any write, damage and crashes the tree equals the records and the pool holds its nodes and no other. |
-| `test_alloc_roots`, `test_dataset`, `test_snapshot` | The indexes on it (`05-bootstrap-alloc.md`, `12-dataset.md`, `13-snapshot.md`): each kind of change alone in its commit, with every record compared after it. |
+| `test_alloc_roots`, `test_dataset`, `test_snapshot`, `test_cas_index` | The indexes on it (`05-bootstrap-alloc.md`, `12-dataset.md`, `13-snapshot.md`, `15-cas.md`): each kind of change alone in its commit, with every record compared after it. |
 | every suite that closes a pool | A test build compares each image with its index then (`stm_tree_image_check`), and ends the test when a record differs: a change that did not touch its key. |
 | `test_commit_cuts` | The power goes before any one write of two commits in a row: each time the pool mounts with what it held before that commit or with all of it, and goes on. |

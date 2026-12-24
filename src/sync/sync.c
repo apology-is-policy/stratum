@@ -657,9 +657,7 @@ struct stm_sync {
     uint64_t           repair_log_root_gen;
     uint8_t            repair_log_root_csum[32];
     uint64_t           repair_log_next_seq;
-    uint64_t           cas_index_root_paddr;
-    uint64_t           cas_index_root_gen;
-    uint8_t            cas_index_root_csum[32];
+    stm_tree_image_root cas_index_root;
 
     /* Mirror of ub_next_dataset_id / ub_next_snap_id. Sourced from the
      * indices' get_next_id at commit; restored at mount via
@@ -1545,9 +1543,7 @@ static void build_uberblock(stm_uberblock *out,
                               const uint8_t repair_log_root_csum[32],
                               uint64_t repair_log_root_gen,
                               uint64_t repair_log_next_seq,
-                              uint64_t cas_index_root_paddr,
-                              const uint8_t cas_index_root_csum[32],
-                              uint64_t cas_index_root_gen,
+                              const stm_tree_image_root *cas_index_root,
                               const uint8_t merkle_root[32],
                               const stm_alloc_stats *astats)
 {
@@ -1618,12 +1614,8 @@ static void build_uberblock(stm_uberblock *out,
      * the metadata-roots block at offset 288 (carved at v3); the gen
      * field `ub_cas_index_root_gen` was added at v18 carved from the
      * head of `ub_reserved`. */
-    if (cas_index_root_paddr != 0) {
-        out->ub_cas_index_root.bp_paddr = stm_store_le64(cas_index_root_paddr);
-        out->ub_cas_index_root.bp_kind  = STM_BPTR_KIND_CAS;
-        memcpy(out->ub_cas_index_root.bp_csum, cas_index_root_csum, 32);
-    }
-    out->ub_cas_index_root_gen = stm_store_le64(cas_index_root_gen);
+    root_put(&out->ub_cas_index_root, &out->ub_cas_index_root_gen,
+             STM_BPTR_KIND_CAS, cas_index_root);
 
     /* 9.7-impl-1c-vi: ub_inode_root + ub_dirent_root + ub_xattr_root
      * (and the corresponding _gen fields) RETIRED on the same shape
@@ -5108,21 +5100,11 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
                                               s2->pool_uuid, s2->device_uuid);
         if (casi != STM_OK) { stm_sync_close(s2); return casi; }
 
-        uint64_t cpaddr = stm_load_le64(ub.ub_cas_index_root.bp_paddr);
-        uint64_t cgen   = stm_load_le64(ub.ub_cas_index_root_gen);
-        if (cpaddr != 0) {
-            if (ub.ub_cas_index_root.bp_kind != STM_BPTR_KIND_CAS) {
-                stm_sync_close(s2);
-                return STM_ECORRUPT;
-            }
-            stm_status ls = stm_cas_index_load_at(s2->cas_idx,
-                                                     cpaddr, cgen,
-                                                     ub.ub_cas_index_root.bp_csum);
-            if (ls != STM_OK) { stm_sync_close(s2); return ls; }
-        }
-        s2->cas_index_root_paddr = cpaddr;
-        s2->cas_index_root_gen   = cgen;
-        memcpy(s2->cas_index_root_csum, ub.ub_cas_index_root.bp_csum, 32);
+        casi = root_get(&ub.ub_cas_index_root, ub.ub_cas_index_root_gen,
+                        STM_BPTR_KIND_CAS, &s2->cas_index_root);
+        if (casi == STM_OK && s2->cas_index_root.paddr != 0)
+            casi = stm_cas_index_load(s2->cas_idx, &s2->cas_index_root);
+        if (casi != STM_OK) { stm_sync_close(s2); return casi; }
 
         /* 9.7-impl-1c-ii / iii / iv (vi closes): the inode, dirent,
          * and xattr indices have no pool-global engine. Each module
@@ -5273,9 +5255,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
                          /*repair_log_csum=*/   s2->repair_log_root_csum,
                          /*repair_log_gen=*/    s2->repair_log_root_gen,
                          /*repair_log_seq=*/    s2->repair_log_next_seq,
-                         /*cas_index_root=*/    s2->cas_index_root_paddr,
-                         /*cas_index_csum=*/    s2->cas_index_root_csum,
-                         /*cas_index_gen=*/     s2->cas_index_root_gen,
+                         /*cas_index_root=*/    &s2->cas_index_root,
                          /*merkle_root=*/       ub.ub_merkle_root,
                          &astats_claim);
         uint32_t slot = stm_sb_ring_slot_for_gen(auth_gen + 1);
@@ -5425,6 +5405,8 @@ static void sync_images_check(stm_sync *s)
     sync_image_check("datasets", st, same);
     st = stm_snapshot_index_check(s->snap_idx, &same);
     sync_image_check("snapshots", st, same);
+    st = stm_cas_index_check(s->cas_idx, &same);
+    sync_image_check("cold chunks", st, same);
 }
 #endif
 
@@ -5490,7 +5472,7 @@ void stm_sync_close(stm_sync *s)
 /* ========================================================================= */
 
 /* P7-CAS-2 forward decl: auto-GC sweep called from sync_commit before
- * cas_index_commit. Definition lives near the migrate / rehydrate
+ * the CAS index is flushed. Definition lives near the migrate / rehydrate
  * code in the P7-CAS-2 section below. Caller holds s->lock. */
 static stm_status cas_auto_gc_sweep_locked(stm_sync *s);
 
@@ -5503,7 +5485,8 @@ static stm_status sync_images_finalize(stm_sync *s)
     stm_status a = stm_alloc_roots_finalize(s->roots);
     stm_status b = stm_dataset_index_finalize(s->dataset_idx);
     stm_status c = stm_snapshot_index_finalize(s->snap_idx);
-    return a != STM_OK ? a : b != STM_OK ? b : c;
+    stm_status d = stm_cas_index_finalize(s->cas_idx);
+    return a != STM_OK ? a : b != STM_OK ? b : c != STM_OK ? c : d;
 }
 
 static void sync_images_abort(stm_sync *s)
@@ -5511,6 +5494,7 @@ static void sync_images_abort(stm_sync *s)
     stm_alloc_roots_abort(s->roots);
     stm_dataset_index_abort(s->dataset_idx);
     stm_snapshot_index_abort(s->snap_idx);
+    stm_cas_index_abort(s->cas_idx);
 }
 
 static void sync_images_keep(stm_sync *s)
@@ -5518,6 +5502,7 @@ static void sync_images_keep(stm_sync *s)
     stm_alloc_roots_keep(s->roots);
     stm_dataset_index_keep(s->dataset_idx);
     stm_snapshot_index_keep(s->snap_idx);
+    stm_cas_index_keep(s->cas_idx);
 }
 
 stm_status stm_sync_commit(stm_sync *s)
@@ -5646,9 +5631,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
                          /*repair_log_csum=*/   s->repair_log_root_csum,
                          /*repair_log_gen=*/    s->repair_log_root_gen,
                          /*repair_log_seq=*/    s->repair_log_next_seq,
-                         /*cas_index_root=*/    s->cas_index_root_paddr,
-                         /*cas_index_csum=*/    s->cas_index_root_csum,
-                         /*cas_index_gen=*/     s->cas_index_root_gen,
+                         /*cas_index_root=*/    &s->cas_index_root,
                          /*merkle_root=*/       s->merkle_root,
                          &astats_res);
         if (ch.kind != SYNC_CHANGE_NONE) {
@@ -5889,21 +5872,13 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
         { out_rc = rls; goto out_cancel; }
     }
 
-    /* P7-CAS (v18): commit the CAS index. Same shape as extent_idx.
+    /* P7-CAS (v18): flush the CAS index.
      * Note: auto-GC sweep moved up to BEFORE the alloc_commit loop
      * (P7-CAS-3 P2-1 closure). By the time we reach this point the
      * cas_idx in-RAM has refcount=0 entries already removed (Phase 3
      * of the sweep) and the alloc tree has the paddrs as PENDING. */
-    uint64_t cas_paddr = 0;
-    uint8_t  cas_csum[32] = {0};
-    uint64_t cas_gen = 0;
-    stm_status ccs = stm_cas_index_commit(s->cas_idx, target_gen,
-                                            &cas_paddr, cas_csum);
-    if (ccs != STM_OK) {
-        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
-        { out_rc = ccs; goto out_cancel; }
-    }
-    ccs = stm_cas_index_get_gen(s->cas_idx, &cas_gen);
+    stm_tree_image_root cas_root;
+    stm_status ccs = stm_cas_index_flush(s->cas_idx, target_gen, &cas_root);
     if (ccs != STM_OK) {
         (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
         { out_rc = ccs; goto out_cancel; }
@@ -5959,7 +5934,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
     stm_status ms = compute_merkle_root(main_root.csum,
                                           roots.csum,
                                           snap_root.csum,
-                                          cas_csum,  /* P7-CAS */
+                                          cas_root.csum,  /* P7-CAS */
                                           ks_root_csum,
                                           zero_csum, /* extent — retired @ 1c-v */
                                           repair_log_csum,
@@ -5986,9 +5961,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
                      &snap_root, snap_next_id,
                      repair_log_paddr, repair_log_csum,
                      /*repair_log_gen=*/ target_gen, repair_log_seq,
-                     /*cas_index_root=*/ cas_paddr,
-                     /*cas_index_csum=*/ cas_csum,
-                     /*cas_index_gen=*/  cas_gen,
+                     /*cas_index_root=*/ &cas_root,
                      new_merkle_root, &astats);
 
     /* CF-4 B clean-commit short-circuit: the would-be UB is content-
@@ -6173,8 +6146,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
     s->repair_log_root_paddr = repair_log_paddr;
     s->repair_log_root_gen   = target_gen;
     s->repair_log_next_seq   = repair_log_seq;
-    s->cas_index_root_paddr  = cas_paddr;
-    s->cas_index_root_gen    = cas_gen;
+    s->cas_index_root        = cas_root;
     /* 9.7-impl-1c-vi: the four pool-global metadata-tree mirrors
      * (extent / inode / dirent / xattr) are RETIRED — no publish
      * assignments here at v30. Per-dataset roots live in each
@@ -6183,7 +6155,6 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
     s->next_dataset_id       = main_next_id;
     s->next_snap_id          = snap_next_id;
     memcpy(s->keyschema_root_csum, ks_root_csum,   32);
-    memcpy(s->cas_index_root_csum, cas_csum,        32);
     memcpy(s->repair_log_root_csum, repair_log_csum, 32);
     memcpy(s->merkle_root,         new_merkle_root, 32);
 

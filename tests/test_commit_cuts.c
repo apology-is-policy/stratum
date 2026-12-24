@@ -10,8 +10,10 @@
 
 #include <stratum/block.h>
 #include <stratum/block_inject.h>
+#include <stratum/cas.h>
 #include <stratum/fs.h>
 #include <stratum/fs_testing.h>
+#include <stratum/sync.h>
 #include <stratum/super.h>
 
 #include <fcntl.h>
@@ -20,7 +22,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { CT_FILES = 24, CT_BYTES = 5000, CT_CUTS_MAX = 600, CT_MARK = 4321 };
+enum { CT_FILES = 24, CT_BYTES = 5000, CT_CUTS_MAX = 600, CT_MARK = 4321,
+       CT_COLD = 700001, CT_COLD_BYTES = 4096 };  /* an object, cold */
 
 typedef struct {
     uint64_t dir;
@@ -94,17 +97,40 @@ static bool ct_there(stm_fs *fs, uint64_t dir, uint32_t i)
     return true;
 }
 
+static bool ct_cold_one(const stm_cas_record *r, void *ctx)
+{
+    uint32_t *refs = ctx;
+    STM_ASSERT_EQ(*refs, 0u);
+    *refs = r->refcount;
+    return true;
+}
+
+/* The references of the one cold chunk there is. */
+static uint32_t ct_cold(stm_fs *fs)
+{
+    uint32_t refs = 0;
+    STM_ASSERT_OK(stm_cas_iter(stm_sync_cas_index(stm_fs_sync_for_test(fs)),
+                               ct_cold_one, &refs));
+    return refs;
+}
+
 static void ct_check(stm_fs *fs, const ct_pool *u)
 {
     uint64_t kid = 0;
+    uint8_t want[CT_BYTES], got[CT_BYTES];
+    size_t n = 0;
+    ct_bytes(CT_COLD, want);
+    STM_ASSERT_OK(stm_fs_read(fs, 1, CT_COLD, 0, got, CT_COLD_BYTES, &n));
+    STM_ASSERT_EQ(n, (size_t)CT_COLD_BYTES);
+    STM_ASSERT_MEM_EQ(got, want, CT_COLD_BYTES);
     for (uint32_t i = 0; i < CT_FILES; i++) STM_ASSERT_TRUE(ct_there(fs, u->dir, i));
     STM_ASSERT_OK(stm_fs_lookup_child_dataset(fs, 1, "kid", 3, &kid));
     STM_ASSERT_OK(stm_fs_hold_snapshot(fs, u->snap));
     STM_ASSERT_OK(stm_fs_release_snapshot(fs, u->snap));
 }
 
-/* A record of the dataset index that only the second commit changes, and one of
- * the snapshot index. Both are there or neither. */
+/* A record of the dataset index that only the second commit changes, one of the
+ * snapshot index and one of the CAS index. All are there or none is. */
 static bool ct_marked(stm_fs *fs, const ct_pool *u)
 {
     uint64_t kid = 0, v = 0;
@@ -115,6 +141,7 @@ static bool ct_marked(stm_fs *fs, const ct_pool *u)
     if (held == STM_OK) STM_ASSERT_OK(stm_fs_hold_snapshot(fs, u->snap));
     else                STM_ASSERT_EQ(held, STM_EINVAL);
     STM_ASSERT_EQ(held == STM_OK, v == CT_MARK);
+    STM_ASSERT_EQ(ct_cold(fs), v == CT_MARK ? 2u : 1u);
     return v == CT_MARK;
 }
 
@@ -125,6 +152,7 @@ static void ct_mark(stm_fs *fs, const ct_pool *u)
     STM_ASSERT_OK(stm_fs_set_dataset_property(
         fs, kid, STM_PROP_PROMOTE_DECAY_WINDOW, CT_MARK));
     STM_ASSERT_OK(stm_fs_hold_snapshot(fs, u->snap));
+    STM_ASSERT_OK(stm_fs_reflink(fs, 1, CT_COLD, 1, CT_COLD + 1u));
 }
 
 /* Files on both sides of a snapshot, so that its dead list is not empty. */
@@ -135,6 +163,10 @@ static void ct_make(const char *tag, ct_pool *u)
     stm_fs *fs = reuse_fs(tag, &u->dir);
     for (uint32_t i = 0; i < CT_FILES + 4u; i++) ct_put(fs, u->dir, i);
     STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "kid", &kid));
+    uint8_t cold[CT_BYTES];
+    ct_bytes(CT_COLD, cold);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, CT_COLD, 0, cold, CT_COLD_BYTES));
+    STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, 1, CT_COLD));
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &u->snap));
     for (uint32_t i = CT_FILES; i < CT_FILES + 4u; i++) {

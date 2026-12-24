@@ -15,16 +15,20 @@
  *   - RefcountConsistent (refcount tracks live cold-extent refs).
  *
  * Plus action-level: Insert / Ref / Deref / GC / Lookup / Iter / Count
- * + AdvanceTxg + lifecycle. Persistence (commit/load_at) is covered by
- * the test_fs integration suite.
+ * + AdvanceTxg + lifecycle, and the index's tree on the disk.
  */
 #include "tharness.h"
 
+#include <stratum/block.h>
+#include <stratum/bootstrap.h>
 #include <stratum/cas.h>
+#include <stratum/crypto.h>
 #include <stratum/types.h>
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* Convenience: build a 32-byte hash with a single byte set + zero rest.
  * Used to generate distinct test hashes deterministically. */
@@ -476,6 +480,433 @@ STM_TEST(cas_three_chunks_with_dedup_hit) {
     STM_ASSERT_EQ(r1.refcount, 1u);
 
     stm_cas_index_close(idx);
+}
+
+/* ------------------------------------------------------------------ */
+/* On the disk.                                                        */
+/* ------------------------------------------------------------------ */
+
+#define CD_DEVICE_BYTES     (UINT64_C(96) * 1024u * 1024u)
+#define CD_BOOTSTRAP_BYTES  (UINT64_C(64) * 1024u * 1024u)
+
+static const uint8_t  CD_KEY[32]  = { 0xCA, 0x5C, 0xA5, 0x01, 0x02, 0x03 };
+static const uint64_t CD_POOL[2]  = { 0xCA501122AABBCCDDULL, 0x99AABBCC11223344ULL };
+static const uint64_t CD_DEV[2]   = { 0xCA50DEADBEEFFACEULL, 0x4321876500FFAA11ULL };
+
+typedef struct {
+    stm_bdev           *d;
+    stm_bootstrap      *b;
+    stm_cas_index      *x;
+    stm_tree_image_root named;      /* what the last commit named */
+    uint64_t            gen;
+} cd_env;
+
+static char cd_path[256];
+
+static void cd_index(cd_env *e)
+{
+    STM_ASSERT_OK(stm_cas_index_create(10, &e->x));
+    STM_ASSERT_OK(stm_cas_index_set_storage(e->x, e->d, e->b));
+    STM_ASSERT_OK(stm_cas_index_set_crypt_ctx(e->x, CD_KEY, CD_POOL, CD_DEV));
+}
+
+static void cd_open(cd_env *e, const char *tag)
+{
+    *e = (cd_env){ .gen = 1 };
+    snprintf(cd_path, sizeof cd_path, "%s/stm_v2_cas_index_%s_%d.bin",
+             stm_test_dir(), tag, (int)getpid());
+    unlink(cd_path);
+    STM_ASSERT_OK(stm_crypto_init());
+    stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+    STM_ASSERT_OK(stm_bdev_open(cd_path, &bo, &e->d));
+    STM_ASSERT_OK(stm_bdev_resize(e->d, CD_DEVICE_BYTES));
+    STM_ASSERT_OK(stm_bootstrap_create(e->d, CD_POOL, CD_DEV, CD_BOOTSTRAP_BYTES,
+                                       &e->b));
+    cd_index(e);
+}
+
+static void cd_close(cd_env *e)
+{
+    stm_cas_index_close(e->x);
+    stm_bootstrap_close(e->b);
+    stm_bdev_close(e->d);
+    unlink(cd_path);
+}
+
+/* A commit of the index alone, with every record compared after it. Answers
+ * whether it wrote. */
+static bool cd_commit(cd_env *e)
+{
+    const uint64_t was = e->named.paddr;
+    bool same = false;
+    STM_ASSERT_OK(stm_cas_index_flush(e->x, e->gen, &e->named));
+    STM_ASSERT_OK(stm_bootstrap_commit(e->b, e->gen++));
+    STM_ASSERT_OK(stm_cas_index_finalize(e->x));
+    STM_ASSERT_OK(stm_cas_index_check(e->x, &same));
+    STM_ASSERT_TRUE(same);
+    return e->named.paddr != was;
+}
+
+static stm_status cd_again(cd_env *e)
+{
+    stm_cas_index_close(e->x);
+    cd_index(e);
+    return stm_cas_index_load(e->x, &e->named);
+}
+
+static uint32_t cd_refs(const stm_cas_index *x, const uint8_t hash[STM_CAS_HASH_LEN])
+{
+    stm_cas_record r;
+    stm_status s = stm_cas_lookup(x, hash, &r);
+    if (s == STM_ENOENT) return UINT32_MAX;
+    STM_ASSERT_OK(s);
+    return r.refcount;
+}
+
+STM_TEST(cas_disk_round_trip) {
+    cd_env e;
+    cd_open(&e, "rt");
+    stm_cas_index *bare = NULL;
+    stm_tree_image_root none = { 0 };
+    STM_ASSERT_OK(stm_cas_index_create(0, &bare));
+    STM_ASSERT_ERR(stm_cas_index_flush(bare, 1u, &none), STM_EINVAL);
+    STM_ASSERT_ERR(stm_cas_index_verify(bare), STM_EINVAL);
+    STM_ASSERT_ERR(stm_cas_index_load(e.x, &none), STM_EINVAL);
+    STM_ASSERT_OK(stm_cas_index_verify(e.x));
+
+    /* No entry at all: a tree all the same, and an empty index out of it. */
+    STM_ASSERT_TRUE(cd_commit(&e));
+    STM_ASSERT_ERR(stm_cas_index_load(bare, &e.named), STM_EINVAL);
+    stm_cas_index_close(bare);
+    STM_ASSERT_OK(cd_again(&e));
+    size_t n = 9;
+    STM_ASSERT_OK(stm_cas_count(e.x, &n));
+    STM_ASSERT_EQ(n, (size_t)0);
+
+    uint8_t h[4][STM_CAS_HASH_LEN];
+    uint64_t p = 1000;
+    for (uint8_t i = 0; i < 4u; i++) {
+        uint64_t v[4] = { p, p + 1u, p + 2u, p + 3u };
+        p += 4u;
+        mkhash(h[i], (uint8_t)(0x90u - 0x20u * i));
+        STM_ASSERT_OK(stm_cas_index_advance_txg(e.x, 40));
+        STM_ASSERT_OK(stm_cas_insert(e.x, h[i], v, i + 1u, UINT64_C(5000000000) + i,
+                                     30u + i));
+    }
+    for (uint32_t i = 0; i < 300u; i++) STM_ASSERT_OK(stm_cas_ref(e.x, h[2]));
+    STM_ASSERT_TRUE(cd_commit(&e));
+    STM_ASSERT_OK(cd_again(&e));
+    STM_ASSERT_OK(stm_cas_index_verify(e.x));
+    p = 1000;
+    for (uint8_t i = 0; i < 4u; i++) {
+        stm_cas_record r;
+        STM_ASSERT_OK(stm_cas_lookup(e.x, h[i], &r));
+        STM_ASSERT_MEM_EQ(r.content_hash, h[i], STM_CAS_HASH_LEN);
+        STM_ASSERT_EQ(r.n_replicas, (uint8_t)(i + 1u));
+        for (uint8_t k = 0; k < 4u; k++)
+            STM_ASSERT_EQ(r.paddrs[k], k <= i ? p + k : 0u);
+        p += 4u;
+        STM_ASSERT_EQ(r.refcount, i == 2u ? 301u : 1u);
+        STM_ASSERT_EQ(r.length, UINT64_C(5000000000) + i);
+        STM_ASSERT_EQ(r.gen, 30u + i);
+    }
+    /* No entry is younger than the index. */
+    uint64_t txg = 0;
+    STM_ASSERT_OK(stm_cas_index_current_txg(e.x, &txg));
+    STM_ASSERT_EQ(txg, (uint64_t)33);
+
+    /* A load that fails leaves the index what it held, and none of it written. */
+    stm_tree_image_root bad = e.named;
+    bad.csum[7] ^= 1u;
+    STM_ASSERT_ERR(stm_cas_index_load(e.x, &bad), STM_ECORRUPT);
+    STM_ASSERT_OK(stm_cas_count(e.x, &n));
+    STM_ASSERT_EQ(n, (size_t)4);
+    STM_ASSERT_TRUE(cd_commit(&e));
+
+    uint8_t other[32];
+    memcpy(other, CD_KEY, sizeof other);
+    other[31] ^= 1u;
+    stm_cas_index_close(e.x);
+    cd_index(&e);
+    STM_ASSERT_OK(stm_cas_index_set_crypt_ctx(e.x, other, CD_POOL, CD_DEV));
+    STM_ASSERT_ERR(stm_cas_index_load(e.x, &e.named), STM_EBADTAG);
+    cd_close(&e);
+}
+
+/* Each kind of change alone in its commit, after which every record is compared
+ * with the tree. An entry whose last reference went has no record from then on:
+ * the sweep that takes it out writes nothing. */
+STM_TEST(cas_disk_every_change_reaches_the_tree) {
+    cd_env e;
+    cd_open(&e, "touch");
+    uint8_t a[STM_CAS_HASH_LEN], b[STM_CAS_HASH_LEN], c[STM_CAS_HASH_LEN];
+    mkhash(a, 0x40); mkhash(b, 0x20); mkhash(c, 0x60);
+    const uint64_t pa[2] = { 11, 12 }, pb[1] = { 21 }, pc[1] = { 31 };
+    uint64_t out[4];
+    size_t n = 0;
+    STM_ASSERT_TRUE(cd_commit(&e));
+
+    bool more = true;
+    for (uint32_t step = 0; more; step++) {
+        stm_status s = STM_OK, want = STM_OK;
+        bool writes = true;
+        uint32_t ra = 0, rb = 0;        /* after a mount; UINT32_MAX: no entry */
+        switch (step) {
+        case 0:  s = stm_cas_insert(e.x, a, pa, 2, 4096, 1);
+                 ra = 1; rb = UINT32_MAX; break;
+        case 1:  s = stm_cas_insert(e.x, b, pb, 1, 4096, 1); ra = rb = 1; break;
+        case 2:  s = stm_cas_ref(e.x, a); ra = 2; rb = 1; break;
+        case 3:  s = stm_cas_deref(e.x, a); ra = rb = 1; break;
+        case 4:  s = stm_cas_deref(e.x, a); ra = UINT32_MAX; rb = 1; break;
+        case 5:  s = stm_cas_ref(e.x, a); ra = rb = 1; break;
+        case 6:  s = stm_cas_deref(e.x, a); ra = UINT32_MAX; rb = 1; break;
+        case 7:  s = stm_cas_gc(e.x, a, out, 4, &n); writes = false;
+                 ra = UINT32_MAX; rb = 1; break;
+        case 8:  s = stm_cas_insert(e.x, a, pa, 2, 8192, 2); ra = rb = 1; break;
+        /* The last reference and the entry go in one commit. */
+        case 9:  s = stm_cas_deref(e.x, b);
+                 if (s == STM_OK) s = stm_cas_gc(e.x, b, out, 4, &n);
+                 ra = 1; rb = UINT32_MAX; break;
+        /* What is refused, and what no record holds. */
+        case 10: s = stm_cas_insert(e.x, a, pc, 1, 4096, 1); want = STM_EEXIST;
+                 writes = false; ra = 1; rb = UINT32_MAX; break;
+        case 11: s = stm_cas_insert(e.x, c, pa, 1, 4096, 1); want = STM_EEXIST;
+                 writes = false; ra = 1; rb = UINT32_MAX; break;
+        case 12: s = stm_cas_gc(e.x, a, out, 4, &n); want = STM_EBUSY;
+                 writes = false; ra = 1; rb = UINT32_MAX; break;
+        case 13: s = stm_cas_index_advance_txg(e.x, 77); writes = false;
+                 ra = 1; rb = UINT32_MAX; break;
+        case 14: s = stm_cas_deref(e.x, a); ra = rb = UINT32_MAX; break;
+        default: writes = more = false; ra = rb = UINT32_MAX; break;
+        }
+        if (s != want) printf("  info: step %u\n", step);
+        STM_ASSERT_EQ(s, want);
+        const bool wrote = cd_commit(&e);
+        if (wrote != writes) printf("  info: step %u\n", step);
+        STM_ASSERT_EQ(wrote, writes);
+        /* What a mount would find, beside the index that goes on. */
+        cd_env m = e;
+        cd_index(&m);
+        STM_ASSERT_OK(stm_cas_index_load(m.x, &m.named));
+        STM_ASSERT_EQ(cd_refs(m.x, a), ra);
+        STM_ASSERT_EQ(cd_refs(m.x, b), rb);
+        STM_ASSERT_EQ(cd_refs(m.x, c), UINT32_MAX);
+        stm_cas_index_close(m.x);
+    }
+    cd_close(&e);
+}
+
+/* What the index is to hold: for each chunk its references, -1 for no entry. */
+enum { CD_CHUNKS = 700 };
+
+static void cd_chunk(uint32_t i, uint8_t hash[STM_CAS_HASH_LEN])
+{
+    /* Hash order is not the order of the numbers, and many share a prefix. */
+    const uint32_t v = i * 0x9e3779b1u;
+    memset(hash, 0x5a, STM_CAS_HASH_LEN);
+    hash[0] = (uint8_t)(v >> 30);
+    for (uint32_t k = 0; k < 4u; k++) hash[20u + k] = (uint8_t)(v >> (24u - 8u * k));
+}
+
+typedef struct {
+    const int32_t *refs;
+    uint8_t        last[STM_CAS_HASH_LEN];
+    size_t         n;
+    bool           ok;
+} cd_walk;
+
+static bool cd_walk_one(const stm_cas_record *r, void *ctx)
+{
+    cd_walk *w = ctx;
+    if (w->n++ > 0 && memcmp(w->last, r->content_hash, sizeof w->last) >= 0)
+        w->ok = false;
+    memcpy(w->last, r->content_hash, sizeof w->last);
+    /* The block names the chunk. */
+    const uint32_t i = (uint32_t)(r->paddrs[0] - 5000u);
+    uint8_t h[STM_CAS_HASH_LEN];
+    if (i >= CD_CHUNKS) { w->ok = false; return false; }
+    cd_chunk(i, h);
+    if (memcmp(h, r->content_hash, sizeof h) != 0 ||
+        w->refs[i] != (int32_t)r->refcount || r->length != i + 1u) w->ok = false;
+    return w->ok;
+}
+
+static void cd_same(const stm_cas_index *x, const int32_t *refs)
+{
+    cd_walk w = { .refs = refs, .ok = true };
+    size_t want = 0, n = 0;
+    for (uint32_t i = 0; i < CD_CHUNKS; i++) want += refs[i] >= 0;
+    STM_ASSERT_OK(stm_cas_iter(x, cd_walk_one, &w));
+    STM_ASSERT_TRUE(w.ok);
+    STM_ASSERT_EQ(w.n, want);
+    STM_ASSERT_OK(stm_cas_count(x, &n));
+    STM_ASSERT_EQ(n, want);
+}
+
+/* Any changes in any number, commits and mounts between them, against a plain
+ * list. The entries come in hash order from every walk, and a mount finds what
+ * the last commit held of them with a reference. */
+STM_TEST(cas_disk_any_changes_against_a_list) {
+    static int32_t refs[CD_CHUNKS], durable[CD_CHUNKS];
+    cd_env e;
+    cd_open(&e, "any");
+    for (uint32_t i = 0; i < CD_CHUNKS; i++) refs[i] = durable[i] = -1;
+    uint32_t rng = 12345;
+    for (uint32_t round = 0; round < 120u; round++) {
+        /* Rounds that mostly add, then rounds that mostly take away. */
+        const bool grow = round / 15u % 2u == 0;
+        const uint32_t ops = 1u + (round * 37u) % 400u;
+        for (uint32_t k = 0; k < ops; k++) {
+            rng = rng * 1664525u + 1013904223u;
+            const uint32_t i = (rng >> 8) % CD_CHUNKS, how = (rng >> 24) % 8u;
+            uint8_t h[STM_CAS_HASH_LEN];
+            uint64_t p = 5000u + i, out[4];
+            size_t n = 0;
+            stm_status s, want;
+            cd_chunk(i, h);
+            if (how < (grow ? 3u : 1u)) {
+                s = stm_cas_insert(e.x, h, &p, 1, i + 1u, 3);
+                want = refs[i] < 0 ? STM_OK : STM_EEXIST;
+                if (refs[i] < 0) refs[i] = 1;
+            } else if (how < 4u) {
+                s = stm_cas_ref(e.x, h);
+                want = refs[i] < 0 ? STM_ENOENT : STM_OK;
+                if (refs[i] >= 0) refs[i]++;
+            } else if (how < 7u) {
+                s = stm_cas_deref(e.x, h);
+                want = refs[i] < 0 ? STM_ENOENT : refs[i] == 0 ? STM_EINVAL : STM_OK;
+                if (refs[i] > 0) refs[i]--;
+            } else {
+                s = stm_cas_gc(e.x, h, out, 4, &n);
+                want = refs[i] < 0 ? STM_ENOENT : refs[i] > 0 ? STM_EBUSY : STM_OK;
+                if (refs[i] == 0) refs[i] = -1;
+            }
+            STM_ASSERT_EQ(s, want);
+        }
+        cd_same(e.x, refs);
+        if (round % 7u != 3u) {
+            (void)cd_commit(&e);
+            for (uint32_t i = 0; i < CD_CHUNKS; i++)
+                durable[i] = refs[i] > 0 ? refs[i] : -1;
+        }
+        if (round % 5u == 4u) {
+            STM_ASSERT_OK(cd_again(&e));
+            memcpy(refs, durable, sizeof refs);
+            cd_same(e.x, refs);
+        }
+    }
+    cd_close(&e);
+}
+
+/* ---- A tree some other program wrote, sealed with the pool's key. ---- */
+
+typedef struct { size_t len; uint8_t key; uint8_t val[72]; } cd_entry;
+typedef struct { const cd_entry *v; size_t n; } cd_forgery;
+
+static stm_status forged_record(void *owner, const uint8_t *key,
+                                const void **out_val, size_t *out_len)
+{
+    const cd_forgery *f = owner;
+    for (size_t i = 0; i < f->n; i++) {
+        if (f->v[i].key != key[0]) continue;
+        *out_val = f->v[i].val;
+        *out_len = f->v[i].len;
+        return STM_OK;
+    }
+    return STM_ENOENT;
+}
+
+static stm_status forged_each(void *owner,
+                              stm_status (*put)(void *ctx, const uint8_t *key),
+                              void *ctx)
+{
+    const cd_forgery *f = owner;
+    stm_status s = STM_OK;
+    for (size_t i = 0; s == STM_OK && i < f->n; i++) {
+        uint8_t key[STM_CAS_HASH_LEN] = { f->v[i].key };
+        s = put(ctx, key);
+    }
+    return s;
+}
+
+static uint64_t forged_count(void *owner) { return ((const cd_forgery *)owner)->n; }
+
+static void cd_put64(cd_entry *f, size_t at, uint64_t v)
+{
+    le64 x = stm_store_le64(v);
+    memcpy(f->val + at, x.v, 8);
+}
+
+/* A sound entry of `n` replicas from block `p` on. */
+static cd_entry cd_sound(uint8_t key, uint8_t n, uint64_t p)
+{
+    cd_entry f = { .key = key, .len = 64u };
+    f.val[0] = n;
+    for (uint8_t i = 0; i < n; i++) cd_put64(&f, 8u + 8u * i, p + i);
+    cd_put64(&f, 40, 1);
+    cd_put64(&f, 48, 4096);
+    cd_put64(&f, 56, 3);
+    return f;
+}
+
+static stm_status cd_load_forged(cd_env *e, const cd_entry *v, size_t n)
+{
+    static const stm_tree_image_source src = {
+        .key_len = STM_CAS_HASH_LEN, .record = forged_record, .each = forged_each,
+        .count = forged_count,
+    };
+    cd_forgery f = { v, n };
+    stm_btree_crypt_ctx cx = { .metadata_key = CD_KEY };
+    memcpy(cx.pool_uuid, CD_POOL, sizeof CD_POOL);
+    memcpy(cx.device_uuid, CD_DEV, sizeof CD_DEV);
+    stm_tree_image im;
+    stm_tree_image_init(&im, &src, &f, STM_TREE_IMAGE_ID_CAS);
+    stm_tree_image_place(&im, e->b, e->d, 0, &cx);
+    STM_ASSERT_OK(stm_tree_image_flush(&im, e->gen++, &e->named));
+    STM_ASSERT_OK(stm_tree_image_finalize(&im));
+    stm_tree_image_close(&im);
+    return cd_again(e);
+}
+
+/* A load takes sound entries with no block in two of them, and nothing else. */
+STM_TEST(cas_disk_load_takes_sound_entries_and_nothing_else) {
+    cd_env e;
+    cd_open(&e, "forged");
+    for (uint32_t c = 0; ; c++) {
+        cd_entry v[4] = { cd_sound(1, 4, 100), cd_sound(2, 1, 200),
+                          cd_sound(3, 2, 300), cd_sound(9, 3, 400) };
+        stm_status want = STM_ECORRUPT;
+        bool more = true;
+        switch (c) {
+        case 0:  want = STM_OK; break;
+        case 1:  v[0].key = 0; break;                       /* the zero hash */
+        case 2:  v[1].val[0] = 0; cd_put64(&v[1], 8, 0); break;
+        case 3:  v[0].val[0] = 5; break;
+        case 4:  v[1].val[7] = 1; break;                    /* reserved */
+        case 5:  cd_put64(&v[1], 16, 999); break;           /* past its replicas */
+        case 6:  cd_put64(&v[2], 16, 0); break;
+        case 7:  cd_put64(&v[3], 24, 400); break;           /* twice in one set */
+        case 8:  cd_put64(&v[3], 24, 102); break;           /* in the first's too */
+        case 9:  cd_put64(&v[1], 40, 0); break;             /* no reference */
+        case 10: cd_put64(&v[1], 40, UINT64_C(1) << 32); break;
+        case 11: cd_put64(&v[1], 40, UINT32_MAX); want = STM_OK; break;
+        case 12: cd_put64(&v[1], 48, 0); break;             /* no byte */
+        case 13: v[1].len = 63u; break;
+        case 14: v[1].len = 65u; break;
+        default: more = false; want = STM_OK; break;
+        }
+        stm_status s = cd_load_forged(&e, v, 4);
+        if (s != want) printf("  info: forgery %u\n", c);
+        STM_ASSERT_EQ(s, want);
+        size_t n = 9;
+        STM_ASSERT_OK(stm_cas_count(e.x, &n));
+        STM_ASSERT_EQ(n, want == STM_OK ? (size_t)4 : (size_t)0);
+        /* A tree refused is not taken for the index's: its next commit writes
+         * all it holds. */
+        STM_ASSERT_EQ(cd_commit(&e), want != STM_OK);
+        if (!more) break;
+    }
+    cd_close(&e);
 }
 
 STM_TEST_MAIN("test_cas_index")

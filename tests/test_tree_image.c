@@ -14,6 +14,7 @@
 #include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
 #include <stratum/crypto.h>
+#include <stratum/hash.h>
 #include <stratum/super.h>
 #include <stratum/tree_image.h>
 
@@ -371,6 +372,117 @@ STM_TEST(tree_image_of_nothing) {
     ti_commit(&e);
     ti_crash(&e);
     STM_ASSERT_EQ(e.im.nodes.n, 1u);
+    ti_close(&e);
+}
+
+/* A node of the durable tree, as its encoder left it. */
+static void ti_node_read(ti_env *e, const stm_tree_image_root *at, uint8_t *node)
+{
+    stm_blake3_hash h;
+    STM_ASSERT_OK(stm_bdev_read(e->d, stm_paddr_offset(at->paddr) * STM_UB_SIZE,
+                                node, STM_BTREE_ENGINE_NODE_SIZE));
+    STM_ASSERT_OK(stm_btree_node_decrypt(&e->im.cx, at->paddr, at->gen, node,
+                                         STM_BTREE_ENGINE_NODE_SIZE));
+    stm_blake3(node, STM_BTREE_ENGINE_NODE_SIZE - 32u, &h);
+    memcpy(node + STM_BTREE_ENGINE_NODE_SIZE - 32u, h.bytes, 32);
+}
+
+/* It sealed again, in a place of its own. */
+static stm_tree_image_root ti_node_write(ti_env *e, uint64_t gen,
+                                         const uint8_t *node)
+{
+    static uint8_t buf[STM_BTREE_ENGINE_NODE_SIZE];
+    stm_tree_image_root at = { .gen = gen };
+    stm_blake3_hash h;
+    memcpy(buf, node, sizeof buf);
+    STM_ASSERT_OK(stm_bootstrap_reserve(e->b, STM_BOOTSTRAP_NODE_BLOCKS, 0,
+                                        &at.paddr));
+    at.paddr = stm_paddr_make(TI_DEVICE_ID, stm_paddr_offset(at.paddr));
+    STM_ASSERT_OK(stm_btree_node_encrypt(&e->im.cx, at.paddr, gen, buf,
+                                         sizeof buf));
+    stm_blake3(buf, sizeof buf - 32u, &h);
+    memcpy(at.csum, h.bytes, 32);
+    STM_ASSERT_OK(stm_bdev_write(e->d, stm_paddr_offset(at.paddr) * STM_UB_SIZE,
+                                 buf, sizeof buf));
+    return at;
+}
+
+typedef struct {
+    const uint8_t *node;
+    size_t         at[2];       /* where its first two children stand in it */
+    uint32_t       n;
+} ti_kids;
+
+static int ti_kid(const uint8_t bptr[STM_BTNODE_CHILD_BPTR_SIZE], uint32_t i,
+                  void *ctx)
+{
+    ti_kids *k = ctx;
+    if (i < 2u) k->at[i] = (size_t)(bptr - k->node);
+    k->n = i + 1u;
+    return 0;
+}
+
+static int ti_tally(const void *key, size_t key_len, const void *value,
+                    size_t value_len, void *ctx)
+{
+    (void)key; (void)key_len; (void)value; (void)value_len;
+    ++*(uint32_t *)ctx;
+    return 0;
+}
+
+/* Every node of these trees is sound, its keys ascending, and sealed with the
+ * pool's key. Only from one leaf to the next do the keys fall back, or come a
+ * second time. */
+STM_TEST(tree_image_load_wants_each_key_above_the_last) {
+    enum { KID = STM_BTNODE_CHILD_BPTR_SIZE };
+    static uint8_t root[STM_BTREE_ENGINE_NODE_SIZE], leaf[sizeof root],
+                   forged[sizeof root];
+    ti_env e;
+    ti_open(&e, "order", 9);
+    for (uint32_t id = 0; id < TI_KEYS; id++) ti_set(&e, id, true);
+    ti_commit(&e);
+    ti_node_read(&e, &e.named, root);
+    ti_kids k = { .node = root };
+    stm_btnode_info info;
+    STM_ASSERT_OK(stm_btnode_internal_decode(root, sizeof root, &info, NULL,
+                                             ti_kid, &k));
+    STM_ASSERT_TRUE(k.n > 2u);
+
+    /* The first leaf once more, elsewhere. */
+    le64 v;
+    stm_tree_image_root first = { 0 };
+    memcpy(v.v, root + k.at[0], 8);
+    first.paddr = stm_load_le64(v);
+    memcpy(v.v, root + k.at[0] + 48, 8);
+    first.gen = stm_load_le64(v);
+    ti_node_read(&e, &first, leaf);
+    STM_ASSERT_OK(stm_btnode_peek(leaf, sizeof leaf, &info));
+    STM_ASSERT_EQ(info.kind, STM_BTNODE_KIND_LEAF);
+    const stm_tree_image_root twin = ti_node_write(&e, first.gen, leaf);
+
+    for (uint32_t how = 0; how < 3u; how++) {
+        memcpy(forged, root, sizeof forged);
+        if (how == 1u) {
+            memcpy(forged + k.at[0], root + k.at[1], KID);
+            memcpy(forged + k.at[1], root + k.at[0], KID);
+        } else if (how == 2u) {
+            v = stm_store_le64(twin.paddr);
+            memcpy(forged + k.at[1], root + k.at[0], KID);
+            memcpy(forged + k.at[1], v.v, 8);
+            memcpy(forged + k.at[1] + 16, twin.csum, 32);
+        }
+        const stm_tree_image_root at = ti_node_write(&e, e.named.gen, forged);
+        stm_tree_image im;
+        uint32_t n = 0;
+        stm_tree_image_init(&im, &TI_SRC, e.x, 77u);
+        stm_tree_image_place(&im, e.b, e.d, TI_DEVICE_ID, &e.im.cx);
+        stm_status s = stm_tree_image_load(&im, &at, ti_tally, &n);
+        if (s != (how ? STM_ECORRUPT : STM_OK)) printf("  info: forgery %u\n", how);
+        STM_ASSERT_EQ(s, how ? STM_ECORRUPT : STM_OK);
+        STM_ASSERT_EQ(im.nodes.n == 0, how != 0);
+        if (how == 0) STM_ASSERT_EQ(n, TI_KEYS);
+        stm_tree_image_close(&im);
+    }
     ti_close(&e);
 }
 

@@ -116,7 +116,7 @@ slot while every record copy survives (they share each label).
 | 96 | 64 | `ub_main_root` | v9+: bptr to the dataset-index tree (`STM_BPTR_KIND_DATASET`). |
 | 160 | 64 | `ub_alloc_root` | v7+: points at alloc-roots object (`STM_BPTR_KIND_ALLOC_ROOTS`). |
 | 224 | 64 | `ub_snap_root` | v9+: bptr to the snapshot-index tree (`STM_BPTR_KIND_SNAP`). |
-| 288 | 64 | `ub_cas_index_root` | CAS index root (future). |
+| 288 | 64 | `ub_cas_index_root` | v18+: bptr to the CAS index's tree (`STM_BPTR_KIND_CAS`). |
 | 352 | 32 | `ub_merkle_root` | Root of the Merkle chain over all metadata. |
 | 384–416 | 32 | pool counters | `next_ino`, `next_dataset_id`, `next_snap_id`, `total_blocks`. |
 | 416 | 8 | `ub_free_blocks` | Free-block accounting. |
@@ -476,7 +476,8 @@ Phase 2: Flush (first; its node writes and fsyncs go into the defer window)
     stm_dataset_index_flush(target_gen)        // an image too; its records
                                                //   hold the engines' roots
     stm_snapshot_index_flush(target_gen)       // the third image
-    stm_{repair_log,cas}_index_commit(target_gen)
+    stm_repair_log_index_commit(target_gen)
+    stm_cas_index_flush(target_gen)            // the fourth
     stm_extent_index_commit_flush(target_gen)  // 9.6-impl-4d: btree_engine FLUSH
                                                //   -> PROSPECTIVE root triple
     stm_inode_index_commit_flush(target_gen)   // 9.6-impl-4b-iii: btree_engine
@@ -915,9 +916,8 @@ nodes (bounded, non-corrupting); the reverse order would let a later
 (9.6-impl-4b design §5.2 case A). At 4d the extent module's monolithic
 `_commit` internal `stm_bootstrap_commit` is retired from this code
 path (the test-only `stm_extent_index_commit` still calls it for
-unit-test isolation); the remaining `btree_store`-backed indices
-(dataset / snapshot / repair_log / cas) still call `stm_bootstrap_commit`
-internally, so the explicit call is redundant-but-cheap for them —
+unit-test isolation); the repair log and each allocator still call
+`stm_bootstrap_commit` internally, so the explicit call is redundant-but-cheap for them —
 harmless since the call is idempotent at the same gen.
 
 ### A data write in pieces

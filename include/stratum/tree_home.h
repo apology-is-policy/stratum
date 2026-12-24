@@ -2,9 +2,9 @@
 /*
  * tree_home.h — where an index's tree lives: one device's bootstrap pool.
  *
- * The allocator, the CAS index and the key schema each hold their whole content in RAM and write one
- * tree of it (btree_store.h) in bootstrap units on one device. A home is
- * the store vtable over that device, and the paddrs of the tree's nodes. A
+ * The allocator and the key schema each hold their whole content in RAM and
+ * write one tree of it (btree_store.h) in bootstrap units on one device. A home
+ * is the store vtable over that device, and the paddrs of the tree's nodes. A
  * commit frees the tree it replaces from those paddrs and reads none of it:
  * a node gone bad on the device cannot stop the commit that would write it
  * anew.
