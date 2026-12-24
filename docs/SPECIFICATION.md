@@ -164,7 +164,7 @@ nodes. File data lives in the data area, which has its own allocator.
 | Per-dataset metadata | Dataset entry | Engine | Tag byte + body | Inode, dirent, xattr or extent |
 | Per-snapshot metadata | Snapshot entry | Engine (the captured root) | Same | Same |
 | Dataset index | Uberblock | Engine (an image, 16.2) | Big-endian id | Entry with name, properties, root triple |
-| Snapshot index | Uberblock | Whole-tree | 8-byte id | Record with name and inline dead lists |
+| Snapshot index | Uberblock | Engine (an image, 16.2) | Big-endian id | Record with name and inline dead lists |
 | Allocator, per device | Allocator roots | Whole-tree | Big-endian start block | Length, refcount; refcount 0 is pending free |
 | Allocator roots | Uberblock | Engine (an image, 16.2) | Device id | Root, hash, generation |
 | CAS index | Uberblock | Whole-tree | 32-byte BLAKE3 | Replicas, refcount, length, generation |
@@ -303,7 +303,7 @@ A commit proceeds in this order:
 1. Arm barrier deferral on each device, so `fsync` inside the commit only sets a flag.
 2. Commit the key schema, sweep the CAS, and commit each device's allocator and the allocator roots.
 3. Flush every dataset engine: deep-clone the resident tree, fold the chain, write dirty nodes bottom-up.
-4. Flush the dataset index; commit the snapshot index, repair log and CAS index.
+4. Flush the dataset and snapshot indexes; commit the repair log and CAS index.
 5. Compute the pool Merkle root and build the final uberblock. If it is content-identical to the last durable one,
    finish without writing anything.
 6. Write the **reservation uberblock**, which holds the old roots at a new generation.
@@ -351,8 +351,8 @@ read again per snapshot; there is no deduplication of the walk.
 |---|---|
 | Engine node writes, spill rewrites | O(dirty) |
 | Deep clone of every open engine's resident tree | O(resident), in RAM, every commit, even clean |
-| Allocator, snapshot index, CAS index | O(all records in that tree), when dirty |
-| Allocator roots, dataset index | O(changed records) in 16 KiB nodes |
+| Allocator, CAS index | O(all records in that tree), when dirty |
+| Allocator roots, dataset index, snapshot index | O(changed records) in 16 KiB nodes |
 | Key schema, repair log | One 128 KiB leaf, when dirty |
 | Allocator statistics | O(allocator entries), in RAM, at least twice per commit |
 

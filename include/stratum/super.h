@@ -561,8 +561,8 @@ extern "C" {
  * this build mounts a v36 pool, which holds no wider inode, and stamps it
  * v37 at its first commit (sync.c); a read-only mount leaves it v36.
  *
- * v37->v38 (vote 67): the allocator roots and the dataset index are engine
- * trees of 16 KiB nodes that a commit writes only where they changed
+ * v37->v38 (vote 67): the allocator roots and the dataset and snapshot indexes
+ * are engine trees of 16 KiB nodes that a commit writes only where they changed
  * (tree_image.h), no longer trees of 128 KiB nodes written whole, and their
  * keys are big-endian. Uberblock fields unchanged; no upgrade path,
  * as at v34 (vote 68): a v37 pool is refused and created again.

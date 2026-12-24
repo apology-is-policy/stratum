@@ -475,7 +475,8 @@ Phase 2: Flush (first; its node writes and fsyncs go into the defer window)
     stm_dataset_index_commit_engines_flush(target_gen)
     stm_dataset_index_flush(target_gen)        // an image too; its records
                                                //   hold the engines' roots
-    stm_{snapshot,repair_log,cas}_index_commit(target_gen)
+    stm_snapshot_index_flush(target_gen)       // the third image
+    stm_{repair_log,cas}_index_commit(target_gen)
     stm_extent_index_commit_flush(target_gen)  // 9.6-impl-4d: btree_engine FLUSH
                                                //   -> PROSPECTIVE root triple
     stm_inode_index_commit_flush(target_gen)   // 9.6-impl-4b-iii: btree_engine

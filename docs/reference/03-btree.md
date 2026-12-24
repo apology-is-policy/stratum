@@ -212,7 +212,7 @@ single-threaded `stm_btree` into AEAD-encrypted on-disk nodes.
 - `crypt.c` — nonce + AD builders.
 - `tree_home.c` (`include/stratum/tree_home.h`) — where the tree of an
   index that holds its whole content in RAM lives: the allocator, the
-  snapshot and CAS indexes and the key schema. It is their vtable over one device's bootstrap pool and the list
+  CAS index and the key schema. It is their vtable over one device's bootstrap pool and the list
   of the committed tree's nodes, taken as a load reads each and a commit
   reserves each. A commit frees the tree it replaces from that list, and
   the mount's reconcile marks from it, so neither reads the old tree: a

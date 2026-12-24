@@ -53,7 +53,7 @@ To be filled in when we spec the full nonce construction + SIV guard.
 | `touched`, `all` | `im->touched`, `im->all` |
 | `flight`, `flightAll` | `im->flight`, `im->flight_all` |
 | `tree`, `dur` | what `im->eng` answers; the content at `im->durable` |
-| `named` | the root in the uberblocks with a quorum (`s->alloc_root` for the allocator roots, `s->main_root` for the dataset index) |
+| `named` | the root in the uberblocks with a quorum (`s->alloc_root` for the allocator roots, `s->main_root` for the dataset index, `s->snap_root` for the snapshot index) |
 | `nd`, `nw`, `sup` | `im->nodes`, `im->fresh`, the `gone` marks |
 | `bad` | a leaf whose read fails or whose checksum or tag is wrong |
 | `Change` | a change of the index and its `stm_tree_image_touch`, in one hold of the index's lock |

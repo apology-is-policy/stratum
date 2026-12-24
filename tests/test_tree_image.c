@@ -348,6 +348,32 @@ STM_TEST(tree_image_notes_a_key_once) {
     ti_close(&e);
 }
 
+/* An index with no record has a tree all the same, of one empty leaf: written by
+ * its first commit, loaded, filled, emptied and loaded again. */
+STM_TEST(tree_image_of_nothing) {
+    ti_env e;
+    ti_open(&e, "nothing", 4);
+    for (uint32_t life = 0; life < 3u; life++) {
+        ti_commit(&e);
+        STM_ASSERT_TRUE(e.named.paddr != 0);
+        STM_ASSERT_EQ(e.im.nodes.n, 1u);
+        const stm_tree_image_root was = e.named;
+        ti_commit(&e);
+        STM_ASSERT_EQ(memcmp(&was, &e.named, sizeof was), 0);
+        STM_ASSERT_OK(stm_tree_image_verify(&e.im));
+        ti_crash(&e);
+        /* One record, then thousands, over the empty leaf that was read. */
+        for (uint32_t id = 0; id < (life ? TI_KEYS : 1u); id++) ti_set(&e, id, true);
+        ti_commit(&e);
+        if (life == 2u) ti_crash(&e);
+        for (uint32_t id = 0; id < TI_KEYS; id++) ti_set(&e, id, false);
+    }
+    ti_commit(&e);
+    ti_crash(&e);
+    STM_ASSERT_EQ(e.im.nodes.n, 1u);
+    ti_close(&e);
+}
+
 /* A leaf that does not read any more does not stop the commit that needs it:
  * the tree is written anew, and nothing of the old one stays allocated. */
 STM_TEST(tree_image_is_written_anew_over_a_leaf_that_does_not_read) {

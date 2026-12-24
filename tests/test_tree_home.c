@@ -17,7 +17,6 @@
 #include <stratum/btnode.h>
 #include <stratum/cas.h>
 #include <stratum/crypto.h>
-#include <stratum/snapshot.h>
 #include <stratum/super.h>
 
 #include <stdio.h>
@@ -62,49 +61,6 @@ static void th_boot(th_env *e, bool fresh)
                                            TH_BOOTSTRAP_BYTES, &e->b));
     else
         STM_ASSERT_OK(stm_bootstrap_open(e->d, &e->b));
-}
-
-/* ---- the snapshot index ---- */
-
-static void sp_make(th_env *e, bool fresh)
-{
-    th_boot(e, fresh);
-    stm_snapshot_index *x = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(10, &x));
-    STM_ASSERT_OK(stm_snapshot_index_set_storage(x, e->d, e->b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(x, TH_KEY, TH_POOL, TH_DEV));
-    e->x = x;
-}
-static stm_status sp_add(void *x, uint32_t i)
-{
-    char name[24];
-    uint64_t id = 0;
-    snprintf(name, sizeof name, "snap%06u", i);
-    return stm_snapshot_create(x, 42u, name, 0, 0, NULL, 0, &id);
-}
-static stm_status sp_commit(void *x, uint64_t gen, uint64_t *paddr, uint8_t csum[32])
-{
-    return stm_snapshot_index_commit(x, gen, paddr, csum);
-}
-static stm_status sp_verify(const void *x) { return stm_snapshot_index_verify(x); }
-static stm_status sp_load(void *x, uint64_t paddr, uint64_t gen, const uint8_t csum[32])
-{
-    return stm_snapshot_index_load_at(x, paddr, gen, csum);
-}
-static stm_status sp_mark(th_env *e, stm_reconcile_mark_fn fn, void *ctx)
-{
-    return stm_snapshot_index_reconcile_mark(e->x, e->b, fn, ctx);
-}
-static uint64_t sp_count(const void *x)
-{
-    size_t n = 0;
-    STM_ASSERT_OK(stm_snapshot_count(x, &n));
-    return n;
-}
-static void sp_close(th_env *e)
-{
-    stm_snapshot_index_close(e->x);
-    stm_bootstrap_close(e->b);
 }
 
 /* ---- the CAS index ---- */
@@ -201,8 +157,6 @@ static void al1_make(th_env *e, bool fresh)
     STM_ASSERT_OK(stm_alloc_set_device_id(e->x, 1));
 }
 
-static const th_kind SNAPSHOTS = { "snapshot", 2500u, 3u, 0, sp_make, sp_add, sp_commit,
-    sp_verify, sp_load, sp_mark, sp_count, sp_close };
 static const th_kind CAS       = { "cas",      3000u, 3u, 0, cas_make, cas_add, cas_commit,
     cas_verify, cas_load, cas_mark, cas_count, cas_close };
 static const th_kind ALLOC     = { "alloc",    6000u, 3u, 0, al_make, al_add, al_commit,
@@ -697,27 +651,22 @@ STM_TEST(tree_home_alloc1_flush_lost_mid_tree) {
     }
 }
 
-STM_TEST(tree_home_snapshots_commit_over_damage) { th_commit_over_damage(&SNAPSHOTS); }
 STM_TEST(tree_home_cas_commit_over_damage)       { th_commit_over_damage(&CAS); }
 STM_TEST(tree_home_alloc_commit_over_damage)     { th_commit_over_damage(&ALLOC); }
 STM_TEST(tree_home_alloc1_commit_over_damage)    { th_commit_over_damage(&ALLOC1); }
 
-STM_TEST(tree_home_snapshots_retry) { th_commit_failing_at_each_write(&SNAPSHOTS); }
 STM_TEST(tree_home_cas_retry)       { th_commit_failing_at_each_write(&CAS); }
 STM_TEST(tree_home_alloc_retry)     { th_commit_failing_at_each_write(&ALLOC); }
 STM_TEST(tree_home_alloc1_retry)    { th_commit_failing_at_each_write(&ALLOC1); }
 
-STM_TEST(tree_home_snapshots_free_refused) { th_commit_that_cannot_free(&SNAPSHOTS); }
 STM_TEST(tree_home_cas_free_refused)       { th_commit_that_cannot_free(&CAS); }
 STM_TEST(tree_home_alloc_free_refused)     { th_commit_that_cannot_free(&ALLOC); }
 STM_TEST(tree_home_alloc1_free_refused)    { th_commit_that_cannot_free(&ALLOC1); }
 
-STM_TEST(tree_home_snapshots_load_again) { th_load_after_a_failed_load(&SNAPSHOTS); }
 STM_TEST(tree_home_cas_load_again)       { th_load_after_a_failed_load(&CAS); }
 STM_TEST(tree_home_alloc_load_again)     { th_load_after_a_failed_load(&ALLOC); }
 STM_TEST(tree_home_alloc1_load_again)    { th_load_after_a_failed_load(&ALLOC1); }
 
-STM_TEST(tree_home_snapshots_load_over_a_failure) { th_load_over_a_commit_that_failed(&SNAPSHOTS); }
 STM_TEST(tree_home_cas_load_over_a_failure)       { th_load_over_a_commit_that_failed(&CAS); }
 STM_TEST(tree_home_alloc_load_over_a_failure)     { th_load_over_a_commit_that_failed(&ALLOC); }
 STM_TEST(tree_home_alloc1_load_over_a_failure)    { th_load_over_a_commit_that_failed(&ALLOC1); }

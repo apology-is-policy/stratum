@@ -2577,7 +2577,7 @@ struct stm_snapshot_entry {
 };
 ```
 
-Root of this index is in `ub_main_root`'s pool-metadata subtree (same tree as the dataset index, different keyspace via `STM_KEY_SNAP`).
+The index is a tree of its own under `ub_snap_root`, its keys the snapshot ids, which are unique in the pool. From v38 it is an engine tree, written as the image of an index in memory (`docs/reference/33-tree-image.md`).
 
 #### 8.5.3 Snapshot create (O(1))
 

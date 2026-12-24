@@ -33,16 +33,14 @@
  *   - SnapIdMonotonic: ids assigned strictly increasing; never
  *     recycled.
  *
- * Storage backend (this chunk): in-RAM linear array of
- * stm_snapshot_entry. O(n) lookup; persistent storage via
- * ub_snap_root + btree_store is a follow-on chunk.
+ * The index holds every record in memory, in a linear array (O(n) lookup); what
+ * is on the disk is the image of it (Persistence, below).
  *
  * Out of scope for this chunk:
  *   - Block-level reachability + dead-list correctness (separate
  *     spec / chunk).
  *   - Snapshot rollback (ARCH §8.10).
  *   - Send/recv use of birth-txg for incremental diffs.
- *   - Persistent storage.
  *
  * Thread safety: every public API holds an internal pthread mutex
  * for the duration of the call. ERRORCHECK type so contract
@@ -52,6 +50,7 @@
 #ifndef STRATUM_V2_SNAPSHOT_H
 #define STRATUM_V2_SNAPSHOT_H
 
+#include <stratum/tree_image.h>
 #include <stratum/types.h>
 
 #ifdef __cplusplus
@@ -544,9 +543,8 @@ stm_status stm_snapshot_bootstrap_dead_list_get(
  *
  * Refuses STM_EINVAL on NULL idx / snapshot_id == 0, STM_ENOENT if the
  * snapshot is unknown / ABSENT. STM_OK whether or not the snapshot had
- * any dead-list entries (the empty case is a no-op); `idx` is marked
- * dirty only when an entry was actually cleared (R157 P2-1 doctrine —
- * no needless re-serialize).
+ * any dead-list entries (the empty case is a no-op); the record is written
+ * again only when an entry was actually cleared (R157 P2-1).
  */
 STM_MUST_USE
 stm_status stm_snapshot_clear_dead_lists(stm_snapshot_index *idx,
@@ -677,7 +675,7 @@ stm_status stm_snapshot_release(stm_snapshot_index *idx,
 
 /*
  * A long hold: as stm_snapshot_hold, a reason Delete refuses (STM_EBUSY),
- * but kept in RAM only. It never dirties the index and is never written,
+ * but kept in RAM only. It is no part of the record and is never written,
  * so a crash or a remount drops it with whatever took it. A reader that
  * walks the snapshot's tree with no lock takes one for the walk: the tree's
  * nodes are freed only by a delete. STM_ENOENT if the snapshot is not
@@ -715,12 +713,11 @@ void stm_snapshot_unclaim(stm_snapshot_index *idx,
  * PRESENT snapshot. STM_ENOENT if the snap is unknown / ABSENT.
  *
  * Idempotent: marking an already-marked snap (or unmarking an
- * unmarked one) returns STM_OK and leaves the index clean — the
- * dirty flag is set ONLY when the bit actually changes, so a no-op
- * mark does not force a needless commit. Models
+ * unmarked one) returns STM_OK and touches nothing: the record is
+ * written again ONLY when the bit actually changes. Models
  * snapshot.tla::MarkCompromised / UnmarkCompromised.
  *
- * The flag is persisted at the next stm_snapshot_index_commit (the
+ * The flag is persisted at the next stm_snapshot_index_flush (the
  * bit lives in the existing on-disk `flags` field); these calls
  * mutate only in-RAM state, exactly like stm_snapshot_hold.
  */
@@ -829,8 +826,9 @@ stm_status stm_snapshot_collect_newer(const stm_snapshot_index *idx,
 /* ========================================================================= */
 
 /*
- * The snapshot index is persisted as a btree_store-encoded, AEAD-encrypted
- * tree under `ub_snap_root`. Keys are le64 snapshot_id (always ≥ 1).
+ * One encrypted tree under `ub_snap_root`, the image of what the index holds in
+ * memory (tree_image.h). Keys are be64 snapshot_id (always ≥ 1; le64 before
+ * v38). A pool without a snapshot has an empty tree.
  *
  * Per-snapshot value layout (variable length):
  *
@@ -864,7 +862,7 @@ stm_status stm_snapshot_collect_newer(const stm_snapshot_index *idx,
  * Total per record at v32: 96 + name_len + 8*dead_count
  *                          + 4 + 32*cold_dead_count
  *                          + 4 + 8*boot_dead_count bytes.
- * Crypt + I/O follow the alloc_roots pattern. Each STM_UB_VERSION
+ * Each STM_UB_VERSION
  * bump that touches this layout is a hard format break enforced by
  * the uberblock version check (uberblock.c returns STM_EBADVERSION
  * on mismatch); the snapshot decoder is never reached on a pool of
@@ -886,35 +884,32 @@ stm_status stm_snapshot_index_set_crypt_ctx(stm_snapshot_index *idx,
                                                const uint64_t pool_uuid[2],
                                                const uint64_t device_uuid_0[2]);
 
+/*
+ * Fill the index from the tree at `root`, in place of everything it held. Where
+ * it fails the index keeps what it held, and nothing of it counts as written.
+ *
+ * STM_ECORRUPT for a node with another checksum, a record that is malformed or
+ * chains and lists that do not fit together; STM_EBADTAG for a node that does
+ * not decrypt; STM_EINVAL without storage or crypt context, or with no root.
+ */
 STM_MUST_USE
-stm_status stm_snapshot_index_load_at(stm_snapshot_index *idx,
-                                         uint64_t root_paddr, uint64_t root_gen,
-                                         const uint8_t expected_csum[32]);
+stm_status stm_snapshot_index_load(stm_snapshot_index *idx,
+                                      const stm_tree_image_root *root);
 
+/* The index's part of a commit, in the steps tree_image.h has them. What the
+ * datasets' engines put on the lists as they finalize comes after the flush and
+ * goes with the next commit. */
 STM_MUST_USE
-stm_status stm_snapshot_index_commit(stm_snapshot_index *idx,
-                                        uint64_t committed_gen,
-                                        uint64_t *out_root_paddr,
-                                        uint8_t out_root_csum[32]);
-
-/* Durable root paddr + csum as last persisted by _commit / _load_at.
- * Both zero before any commit. */
+stm_status stm_snapshot_index_flush(stm_snapshot_index *idx, uint64_t gen,
+                                       stm_tree_image_root *out);
 STM_MUST_USE
-stm_status stm_snapshot_index_get_root(const stm_snapshot_index *idx,
-                                          uint64_t *out_root_paddr,
-                                          uint8_t out_root_csum[32]);
-
-/* Gen at which the durable root was AEAD-encrypted. May differ from
- * the current commit's gen when _commit idempotent-shortcircuits.
- * 0 before any commit. Stamped into ub_snap_root_gen. */
-STM_MUST_USE
-stm_status stm_snapshot_index_get_gen(const stm_snapshot_index *idx,
-                                         uint64_t *out_root_gen);
+stm_status stm_snapshot_index_finalize(stm_snapshot_index *idx);
+void stm_snapshot_index_abort(stm_snapshot_index *idx);
+void stm_snapshot_index_keep(stm_snapshot_index *idx);
 
 /* #791 mount reconcile: report every live bootstrap node the snapshot subsystem
- * occupies via `fn` -- the index btree_store tree (UNIT_BLOCKS) plus every
- * snapshot's captured content engine root (NODE_BLOCKS, the pinned older
- * dataset root), and what the lists hold. Runs last of the trees: everything marked
+ * occupies via `fn` -- the index's tree plus every snapshot's captured content
+ * engine root (the pinned older dataset root), and what the lists hold. Runs last of the trees: everything marked
  * before it is live, which is how it tells a list entry an older mount swept, and lets
  * go of it. See the reconcile API in stratum/bootstrap.h. */
 STM_MUST_USE
@@ -930,8 +925,14 @@ stm_status stm_snapshot_index_reconcile_mark(stm_snapshot_index *idx,
 void stm_snapshot_index_set_boot_lists_unverified(stm_snapshot_index *idx, bool unverified);
 bool stm_snapshot_index_boot_lists_unverified(const stm_snapshot_index *idx);
 
+/* Read the index's tree back from the device; STM_OK before the first commit. */
 STM_MUST_USE
 stm_status stm_snapshot_index_verify(const stm_snapshot_index *idx);
+
+/* Whether the durable tree is the image of what the index holds, for tests:
+ * stm_tree_image_check. */
+STM_MUST_USE
+stm_status stm_snapshot_index_check(stm_snapshot_index *idx, bool *out_same);
 
 STM_MUST_USE
 stm_status stm_snapshot_index_get_next_id(const stm_snapshot_index *idx,

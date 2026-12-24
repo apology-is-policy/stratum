@@ -16,9 +16,9 @@ The snapshot module is the bridge between:
   `clone.tla::SnapWithClonesUndeletable`).
 
 In-RAM storage is a linear array of `snapshot_slot` (slots are
-append-only; Delete marks ABSENT). On-disk: a btree_store-encoded,
-AEAD-encrypted Bε-tree under `ub_snap_root`, keyed by le64
-snapshot_id.
+append-only; Delete marks ABSENT). On-disk: one encrypted tree under
+`ub_snap_root`, the image of those slots (`33-tree-image.md`), keyed
+by be64 snapshot_id.
 
 ## Public API
 
@@ -32,9 +32,8 @@ stm_status stm_snapshot_index_current_txg (idx, *out_txg);
 ```
 
 `_create` returns an empty index with `next_id = 1`, `current_txg`
-seeded from caller. Marked dirty so the first commit will persist
-even if no snapshots have been created (the empty btree is still
-written so `ub_snap_root` becomes non-zero).
+seeded from caller. The first commit writes a tree even if no snapshots
+have been created (of one empty leaf, so `ub_snap_root` becomes non-zero).
 
 ### Mutation
 
@@ -118,7 +117,7 @@ persist across mount (matches ZFS semantics). Release of a
 zero-count slot is `STM_EINVAL`.
 
 `stm_snapshot_long_hold` / `_long_release` count `long_holds`, a hold
-kept in RAM only: never encoded, never dirtying the index, zero after
+kept in RAM only: no part of the record, never written, zero after
 every load, so a crash drops it with its taker. It refuses `Delete` as
 `hold_count` does. A snapshot send takes one for its walk of the
 snapshot's tree, which holds no index lock (OpenZFS's
@@ -141,8 +140,8 @@ change**. A marked snapshot is one taken while the dataset's wrap
 keys were live and those keys are now suspect; rolling back to it
 would resurrect a compromised key chain (the "F13 hazard",
 CORVUS-DESIGN §4.5). Both calls are idempotent — marking an
-already-marked snap is `STM_OK` and leaves the index clean (dirty
-flag set only on a real change). The bit becomes durable at the
+already-marked snap is `STM_OK` and touches nothing (the record is
+written again only on a real change). The bit becomes durable at the
 next commit; the `/ctl/` admin verbs that drive these
 (`mark-snapshot-compromised` / `unmark-snapshot-compromised`)
 commit synchronously so it is durable on verb return.
@@ -399,7 +398,7 @@ The rollback mechanism calls this on the rolled-back-to snapshot:
 post-rollback the live tree is the snapshot's tree, so its
 dead-listed paddrs are live again and must not stay dead-listed (a
 later `stm_snapshot_delete` would otherwise free live storage). The
-index is marked dirty only when an entry was actually cleared
+record is written again only when an entry was actually cleared
 (`STM_OK` no-op on an already-clear snapshot).
 
 In `dead_list.tla`'s bounded single-ownership model `surviving =
@@ -491,23 +490,31 @@ stm_status stm_snapshot_collect_newer     (idx, dataset_id,
 ```c
 stm_status stm_snapshot_index_set_storage    (idx, bdev_0, boot_0);
 stm_status stm_snapshot_index_set_crypt_ctx  (idx, key, pool_uuid, dev_uuid_0);
-stm_status stm_snapshot_index_load_at        (idx, root_paddr, root_gen, csum);
-stm_status stm_snapshot_index_commit         (idx, target_gen, *out_paddr, *out_csum);
-stm_status stm_snapshot_index_get_root       (idx, *out_paddr, out_csum);
-stm_status stm_snapshot_index_get_gen        (idx, *out_root_gen);
+stm_status stm_snapshot_index_load           (idx, *root);
+stm_status stm_snapshot_index_flush          (idx, target_gen, *out_root);
+stm_status stm_snapshot_index_finalize       (idx);
+void       stm_snapshot_index_abort          (idx);
+void       stm_snapshot_index_keep           (idx);
 stm_status stm_snapshot_index_verify         (idx);
 stm_status stm_snapshot_index_get_next_id    (idx, *out_next_id);
 stm_status stm_snapshot_index_set_next_id    (idx, next_id);
 ```
 
-A load sorts the slots by id: the tree yields its little-endian keys in
-byte order, 256 before 1. Every iteration promises id order and
-`.snapshots` lists from a cursor, the smallest id not shown; unsorted, a
-mount of a pool past 255 snapshots left the older ones out of it
-(OPEN-BUGS (er); `fs_snaps_parent_readdir_lists_every_snapshot_after_a_mount`).
+Every iteration promises id order, and `.snapshots` lists from a cursor, the
+smallest id not shown. A load fills the slots as the tree yields them, which is
+that order since the keys are big-endian (v38); with little-endian keys, 256 came
+before 1 and a mount past 255 snapshots once left the older ones out (OPEN-BUGS
+(er); `fs_snaps_parent_readdir_lists_every_snapshot_after_a_mount`).
+
+Whatever changes a record touches its key, and a flush writes the touched ones.
+Most changes touch the record they name. Two touch others as well: a delete
+gives its lists to the next older snapshot of the dataset and re-points the
+link of the next newer one, and the mount's reconcile drops list entries that
+name nothing any more. The lists grow while a commit is open, as the datasets'
+engines finalize: such an entry goes with the next commit.
 
 Same shape + semantics as the dataset module's persistence API.
-`load_at` runs the structural validator (`sp_validate_shadow`;
+`load` runs the structural validator (`sp_validate_shadow`;
 R31 P2-2): rejects zero ids, forward-pointing prev_snap_id,
 prev_snap_id pointing at a wrong-dataset slot, sibling-name
 collisions within a dataset, and **chain inversion** —
@@ -569,7 +576,7 @@ posture).
 
 ### Key
 
-8 bytes le64 snapshot_id (always ≥ 1; `STM_SNAP_NO_PREV = 0` is the
+8 bytes be64 snapshot_id (le64 before v38; always ≥ 1; `STM_SNAP_NO_PREV = 0` is the
 sentinel for "first in chain", never used as a key).
 
 ### Value (variable length)
@@ -601,6 +608,9 @@ Total: `96 + name_len + 8*N + 4 + 32*M + 4 + 8*K` bytes.
 `SP_COLD_TAIL_FIXED == 4`; `SP_COLD_HASH_BYTES == 32`;
 `SP_BOOT_TAIL_FIXED == 4`; `SP_BOOT_PADDR_BYTES == 8`.
 
+With full lists that is some 12.6 KiB, too large for a leaf: the engine puts such
+a value in a node of its own (`24-btree-engine.md`).
+
 The `(tree_root_paddr@8, root_gen@52, root_csum@60)` triple is the
 snapshot's captured per-dataset `btree_engine` root — a verbatim
 copy of the dataset entry's `(di_tree_root, di_root_gen,
@@ -615,7 +625,8 @@ Each STM_UB_VERSION bump that touches this layout is a HARD format
 break: v13→v14 added extent_txg + dead-list tail; v18→v19
 (P7-CAS-4c) appended the cold-dead tail; v30→v31 (9.7-impl-2)
 appended the bootstrap-dead tail; v31→v32 (9.7-impl-3) grew the
-fixed prefix 52→92 for root_gen + root_csum. A pool of the wrong
+fixed prefix 52→92 for root_gen + root_csum; v37→v38 made the tree the
+engine's and its keys big-endian. A pool of the wrong
 version is refused at mount via uniform STM_EBADVERSION (uberblock.c
 version gate) before the snap decoder runs; the decoder's own
 length checks are defense-in-depth against gross encoding drift.
@@ -629,7 +640,9 @@ Merkle chain via BLAKE3 over node ciphertext, rooted at
 
 The snapshot tree's root carries `bp_kind = STM_BPTR_KIND_SNAP`
 (value 5; reserved long before the C impl landed). The dataset
-tree uses `STM_BPTR_KIND_DATASET = 9` (added in P6-clone).
+tree uses `STM_BPTR_KIND_DATASET = 9` (added in P6-clone). It is sealed
+under a number of its own, `STM_TREE_IMAGE_ID_SNAPSHOTS`, so that none
+of its nodes passes for one of another tree.
 
 ## Spec cross-reference
 
@@ -666,7 +679,7 @@ its bytes are whole. The count is in the bootstrap stats as restored_nodes.
   divergence from `snapshot.tla` which keeps `most_recent_snap`
   past Delete; impl computes dynamically and skips ABSENT — both
   shapes preserve `ChainTxgOrdered`.)
-- **Shadow swap on load**: `load_at` builds shadow `snapshot_slot[]`,
+- **Shadow swap on load**: `load` builds shadow `snapshot_slot[]`,
   validates structurally, atomic swaps. Failures leave the live
   index untouched.
 - **txg sync at load (R31 P2-1)**: `current_txg` is bumped to
@@ -684,7 +697,7 @@ its bytes are whole. The count is in the bootstrap stats as restored_nodes.
   `stm_snapshot_delete` (transfers to the caller),
   `stm_snapshot_clear_dead_lists` (frees in place; slot stays
   PRESENT — the rollback path), `stm_snapshot_index_close` (frees),
-  or `stm_snapshot_index_load_at` (frees old slots' lists pre-swap).
+  or `stm_snapshot_index_load` (frees old slots' lists pre-swap).
   `sp_validate_shadow` adds a paddr-disjoint check enforcing
   single-ownership.
 - **Dead-list at append time**: `overwrite_block` rejects a paddr

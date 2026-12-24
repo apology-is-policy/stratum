@@ -652,9 +652,7 @@ struct stm_sync {
      * are stamped reserved-zero on every v30 write (via the initial
      * memset in build_uberblock); reads at v30 ignore them. */
     stm_tree_image_root main_root;
-    uint64_t           snap_root_paddr;
-    uint64_t           snap_root_gen;
-    uint8_t            snap_root_csum[32];
+    stm_tree_image_root snap_root;
     uint64_t           repair_log_root_paddr;
     uint64_t           repair_log_root_gen;
     uint8_t            repair_log_root_csum[32];
@@ -1541,9 +1539,7 @@ static void build_uberblock(stm_uberblock *out,
                               uint32_t keyschema_version,
                               const stm_tree_image_root *main_root,
                               uint64_t next_dataset_id,
-                              uint64_t snap_root_paddr,
-                              const uint8_t snap_root_csum[32],
-                              uint64_t snap_root_gen,
+                              const stm_tree_image_root *snap_root,
                               uint64_t next_snap_id,
                               uint64_t repair_log_root_paddr,
                               const uint8_t repair_log_root_csum[32],
@@ -1595,12 +1591,8 @@ static void build_uberblock(stm_uberblock *out,
      * first commit. */
     root_put(&out->ub_main_root, &out->ub_main_root_gen, STM_BPTR_KIND_DATASET,
              main_root);
-    if (snap_root_paddr != 0) {
-        out->ub_snap_root.bp_paddr = stm_store_le64(snap_root_paddr);
-        out->ub_snap_root.bp_kind  = STM_BPTR_KIND_SNAP;
-        memcpy(out->ub_snap_root.bp_csum, snap_root_csum, 32);
-    }
-    out->ub_snap_root_gen = stm_store_le64(snap_root_gen);
+    root_put(&out->ub_snap_root, &out->ub_snap_root_gen, STM_BPTR_KIND_SNAP,
+             snap_root);
 
     /* 9.7-impl-1c-vi: ub_extent_root / ub_extent_root_gen RETIRED.
      * On a v30 write the bytes are reserved-zero (covered by the
@@ -4944,7 +4936,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
      * The indices are always created (so post-mount Create/Hold
      * etc. APIs work even on a fresh-format pool). On a v9 pool that
      * has committed dataset/snapshot state, ub_main_root /
-     * ub_snap_root + their _gen fields drive load_at; on a fresh
+     * ub_snap_root + their _gen fields drive the load; on a fresh
      * pool (no commits yet), both bptr.bp_paddr are zero and we
      * leave the indices fresh-from-create.
      *
@@ -5012,21 +5004,11 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         si = stm_dataset_index_set_snap_idx(s2->dataset_idx, s2->snap_idx);
         if (si != STM_OK) { stm_sync_close(s2); return si; }
 
-        uint64_t spaddr = stm_load_le64(ub.ub_snap_root.bp_paddr);
-        uint64_t sgen   = stm_load_le64(ub.ub_snap_root_gen);
-        if (spaddr != 0) {
-            if (ub.ub_snap_root.bp_kind != STM_BPTR_KIND_SNAP) {
-                stm_sync_close(s2);
-                return STM_ECORRUPT;
-            }
-            stm_status ls = stm_snapshot_index_load_at(s2->snap_idx,
-                                                          spaddr, sgen,
-                                                          ub.ub_snap_root.bp_csum);
-            if (ls != STM_OK) { stm_sync_close(s2); return ls; }
-        }
-        s2->snap_root_paddr = spaddr;
-        s2->snap_root_gen   = sgen;
-        memcpy(s2->snap_root_csum, ub.ub_snap_root.bp_csum, 32);
+        si = root_get(&ub.ub_snap_root, ub.ub_snap_root_gen,
+                      STM_BPTR_KIND_SNAP, &s2->snap_root);
+        if (si == STM_OK && s2->snap_root.paddr != 0)
+            si = stm_snapshot_index_load(s2->snap_idx, &s2->snap_root);
+        if (si != STM_OK) { stm_sync_close(s2); return si; }
         si = sync_resolve_clone_origins(s2);
         if (si != STM_OK) { stm_sync_close(s2); return si; }
 
@@ -5285,9 +5267,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
                          /*keyschema_ver=*/     ks_hdr.ks_version,
                          /*main_root=*/         &s2->main_root,
                          /*next_ds_id=*/        s2->next_dataset_id,
-                         /*snap_root=*/         s2->snap_root_paddr,
-                         /*snap_csum=*/         s2->snap_root_csum,
-                         /*snap_gen=*/          s2->snap_root_gen,
+                         /*snap_root=*/         &s2->snap_root,
                          /*next_snap_id=*/      s2->next_snap_id,
                          /*repair_log_root=*/   s2->repair_log_root_paddr,
                          /*repair_log_csum=*/   s2->repair_log_root_csum,
@@ -5443,6 +5423,8 @@ static void sync_images_check(stm_sync *s)
     sync_image_check("allocator roots", st, same);
     st = stm_dataset_index_check(s->dataset_idx, &same);
     sync_image_check("datasets", st, same);
+    st = stm_snapshot_index_check(s->snap_idx, &same);
+    sync_image_check("snapshots", st, same);
 }
 #endif
 
@@ -5520,19 +5502,22 @@ static stm_status sync_images_finalize(stm_sync *s)
 {
     stm_status a = stm_alloc_roots_finalize(s->roots);
     stm_status b = stm_dataset_index_finalize(s->dataset_idx);
-    return a != STM_OK ? a : b;
+    stm_status c = stm_snapshot_index_finalize(s->snap_idx);
+    return a != STM_OK ? a : b != STM_OK ? b : c;
 }
 
 static void sync_images_abort(stm_sync *s)
 {
     stm_alloc_roots_abort(s->roots);
     stm_dataset_index_abort(s->dataset_idx);
+    stm_snapshot_index_abort(s->snap_idx);
 }
 
 static void sync_images_keep(stm_sync *s)
 {
     stm_alloc_roots_keep(s->roots);
     stm_dataset_index_keep(s->dataset_idx);
+    stm_snapshot_index_keep(s->snap_idx);
 }
 
 stm_status stm_sync_commit(stm_sync *s)
@@ -5655,9 +5640,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
                          /*keyschema_ver=*/     s->keyschema_version,
                          /*main_root=*/         &s->main_root,
                          /*next_ds_id=*/        s->next_dataset_id,
-                         /*snap_root=*/         s->snap_root_paddr,
-                         /*snap_csum=*/         s->snap_root_csum,
-                         /*snap_gen=*/          s->snap_root_gen,
+                         /*snap_root=*/         &s->snap_root,
                          /*next_snap_id=*/      s->next_snap_id,
                          /*repair_log_root=*/   s->repair_log_root_paddr,
                          /*repair_log_csum=*/   s->repair_log_root_csum,
@@ -5876,17 +5859,10 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
         (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
         { out_rc = mcs; goto out_cancel; }
     }
-    uint64_t snap_paddr = 0;
-    uint8_t  snap_csum[32] = {0};
-    uint64_t snap_gen = 0;
+    stm_tree_image_root snap_root;
     uint64_t snap_next_id = 0;
-    stm_status scs = stm_snapshot_index_commit(s->snap_idx, target_gen,
-                                                   &snap_paddr, snap_csum);
-    if (scs != STM_OK) {
-        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
-        { out_rc = scs; goto out_cancel; }
-    }
-    scs = stm_snapshot_index_get_gen(s->snap_idx, &snap_gen);
+    stm_status scs = stm_snapshot_index_flush(s->snap_idx, target_gen,
+                                              &snap_root);
     if (scs != STM_OK) {
         (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
         { out_rc = scs; goto out_cancel; }
@@ -5982,7 +5958,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
     uint8_t new_merkle_root[32];
     stm_status ms = compute_merkle_root(main_root.csum,
                                           roots.csum,
-                                          snap_csum,
+                                          snap_root.csum,
                                           cas_csum,  /* P7-CAS */
                                           ks_root_csum,
                                           zero_csum, /* extent — retired @ 1c-v */
@@ -6007,7 +5983,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
                      &roots,
                      ks_root_paddr, ks_root_csum, ks_version,
                      &main_root, main_next_id,
-                     snap_paddr, snap_csum, snap_gen, snap_next_id,
+                     &snap_root, snap_next_id,
                      repair_log_paddr, repair_log_csum,
                      /*repair_log_gen=*/ target_gen, repair_log_seq,
                      /*cas_index_root=*/ cas_paddr,
@@ -6193,8 +6169,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
     s->keyschema_root_paddr  = ks_root_paddr;
     s->keyschema_version     = ks_version;
     s->main_root             = main_root;
-    s->snap_root_paddr       = snap_paddr;
-    s->snap_root_gen         = snap_gen;
+    s->snap_root             = snap_root;
     s->repair_log_root_paddr = repair_log_paddr;
     s->repair_log_root_gen   = target_gen;
     s->repair_log_next_seq   = repair_log_seq;
@@ -6208,7 +6183,6 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
     s->next_dataset_id       = main_next_id;
     s->next_snap_id          = snap_next_id;
     memcpy(s->keyschema_root_csum, ks_root_csum,   32);
-    memcpy(s->snap_root_csum,      snap_csum,      32);
     memcpy(s->cas_index_root_csum, cas_csum,        32);
     memcpy(s->repair_log_root_csum, repair_log_csum, 32);
     memcpy(s->merkle_root,         new_merkle_root, 32);
