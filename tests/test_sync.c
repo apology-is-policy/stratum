@@ -132,13 +132,20 @@ static stm_pool *make_test_pool(stm_bdev *d)
 }
 
 /* Create a fresh pool: stm_alloc_create + stm_pool_open + stm_sync_create. */
-static void make_fresh_pool(stm_bdev *d, stm_alloc **out_a, stm_sync **out_s,
-                              stm_pool **out_p)
+static void make_fresh_pool_of(stm_bdev *d, stm_aead_mode cipher,
+                               stm_alloc **out_a, stm_sync **out_s,
+                               stm_pool **out_p)
 {
     *out_p = make_test_pool(d);
     STM_ASSERT_OK(stm_alloc_create(d, POOL_UUID, DEVICE_UUID,
                                      TEST_BOOTSTRAP_BYTES, out_a));
-    STM_ASSERT_OK(stm_sync_create(*out_p, *out_a, make_wk(), NULL, 0, out_s));
+    STM_ASSERT_OK(stm_sync_create(*out_p, *out_a, make_wk(), NULL, cipher, out_s));
+}
+
+static void make_fresh_pool(stm_bdev *d, stm_alloc **out_a, stm_sync **out_s,
+                              stm_pool **out_p)
+{
+    make_fresh_pool_of(d, STM_AEAD_INVALID, out_a, out_s, out_p);
 }
 
 /* Tear down a pool handle triple. */
@@ -2402,13 +2409,12 @@ static uint64_t tree_number(stm_bdev *d, const stm_btree_crypt_ctx *cx,
     return stm_load_le64(id);
 }
 
-/* Each tree a mount finds by the uberblock carries a number of its own, so that
- * the root of one is refused as another's. */
-STM_TEST(sync_each_tree_is_sealed_under_its_own_number) {
+static void each_tree_is_sealed(stm_aead_mode cipher)
+{
     make_tmp("tree_number");
     stm_bdev *d = open_fresh_device();
     stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
-    make_fresh_pool(d, &a, &s, &pool);
+    make_fresh_pool_of(d, cipher, &a, &s, &pool);
     STM_ASSERT_OK(stm_sync_commit(s));
     static stm_uberblock ub;
     stm_ub_key_schema_hdr ks;
@@ -2417,7 +2423,7 @@ STM_TEST(sync_each_tree_is_sealed_under_its_own_number) {
 
     uint8_t key[32];
     STM_ASSERT_OK(stm_sync_get_dek(s, 0, 0, key));
-    stm_btree_crypt_ctx cx = { .metadata_key = key, .mode = t_mode() };
+    stm_btree_crypt_ctx cx = { .metadata_key = key, .mode = cipher };
     for (int i = 0; i < 2; i++) {
         cx.pool_uuid[i]   = stm_load_le64(ub.ub_pool_uuid[i]);
         cx.device_uuid[i] = stm_load_le64(ub.ub_device_uuid[i]);
@@ -2446,6 +2452,14 @@ STM_TEST(sync_each_tree_is_sealed_under_its_own_number) {
     teardown(a, s, pool);
     stm_bdev_close(d);
     unlink(g_tmp_path);
+}
+
+/* Each tree a mount finds by the uberblock carries a number of its own, so that
+ * the root of one is refused as another's; and each is sealed in the pool's
+ * cipher, whichever of the two this machine would choose. */
+STM_TEST(sync_each_tree_is_sealed_under_its_own_number) {
+    each_tree_is_sealed(STM_AEAD_AEGIS256);
+    each_tree_is_sealed(STM_AEAD_XCHACHA20_SIV);
 }
 
 /* An uberblock names six trees (the allocators' are named by one of them), and

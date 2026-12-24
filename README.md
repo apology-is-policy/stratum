@@ -1,8 +1,9 @@
 # Stratum
 
 Stratum is a copy-on-write filesystem in C17 with encryption and integrity built into its format.
-There is no unencrypted mode: file data and nearly all metadata are sealed with AEGIS-256, and
-metadata nodes are chained to the root by BLAKE3 hashes of their ciphertext.
+There is no unencrypted mode: file data and nearly all metadata are sealed with AEGIS-256 or, for
+processors without AES instructions, XChaCha20-SIV, and metadata nodes are chained to the root by
+BLAKE3 hashes of their ciphertext.
 
 It runs in user space and serves POSIX-shaped files over 9P2000.L. A single Rust binary, `stratum`,
 packages the daemons with a dual-pane file manager, so a volume can also be used as an encrypted

@@ -573,8 +573,9 @@ extern "C" {
  * v38->v39: the numbers in the keys of the datasets' trees (an inode's, a
  * directory's, a hash probe, an offset) are big-endian, so that a tree holds one
  * file's records, and neighbouring files, side by side, and a lookup at an offset
- * or a page of a listing reads only what is there. No upgrade path (vote 68): a
- * v38 pool is refused and created again.
+ * or a page of a listing reads only what is there. ub_cipher (u8) carved from
+ * `ub_reserved_hdr`: what the whole pool is sealed with, chosen when it is made.
+ * No upgrade path (vote 68): a v38 pool is refused and created again.
  *
  * See `docs/phase-9.7-design.md` section 3.1 / section 3.3 + section 4 + section 5 for the
  * staging. */

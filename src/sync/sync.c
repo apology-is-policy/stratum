@@ -10469,6 +10469,15 @@ static stm_status sync_replicas_failed(bool *rec_bad, stm_status dev_err,
     return rec_bad ? sync_rec_bad(rec_bad, e) : e;
 }
 
+/* Where the status of an unseal goes: that bytes failed their check is said of the
+ * bytes, anything else is not. */
+static void sync_unseal_failed(stm_status s, stm_status *check_err,
+                               stm_status *dev_err)
+{
+    if (s == STM_EBADTAG || s == STM_ECORRUPT) *check_err = s;
+    else if (*dev_err == STM_OK) *dev_err = s;
+}
+
 /* Whether a device reads one of its labels' mirror slots. A backend
  * answers STM_EIO for any failure it cannot name (a dead ring, a latched
  * device, an errno outside its table), not only for a bad sector; a
@@ -11182,7 +11191,7 @@ static stm_status sync_extent_fetch_decrypt(stm_sync *s,
                 decrypted = true;
                 break;
             }
-            clast_err = ds;
+            sync_unseal_failed(ds, &clast_err, &cdev_err);
         }
         free(ccbuf);
         if (!decrypted) {
@@ -11341,7 +11350,7 @@ static stm_status sync_extent_fetch_decrypt(stm_sync *s,
             decrypted = true;
             break;
         }
-        last_err = ds;
+        sync_unseal_failed(ds, &last_err, &dev_err);
     }
 
     free(cbuf);
@@ -12519,8 +12528,8 @@ stm_status stm_sync_reflink(stm_sync *s,
  *
  * Nonce shape mirrors hot-extent encrypt: paddrs[0] || gen ||
  * pool_uuid (LE). Uniqueness guaranteed by allocator-fresh paddrs +
- * MountGenBump-protected gen advancement. Encryption mode is hardcoded
- * the pool's cipher, as hot extents are.
+ * MountGenBump-protected gen advancement. The cipher is the pool's, as for
+ * hot extents.
  *
  * AEAD key: pool metadata_key (NOT a per-dataset DEK). CAS chunks are
  * cross-dataset shareable, so the AD shape per ARCH §7.6.3 deliberately
@@ -14022,7 +14031,7 @@ static stm_status promote_read_cold(stm_sync *s, sync_promote_job *j,
             decrypted = true;
             break;
         }
-        last_err = (ds == STM_OK) ? STM_ECORRUPT : ds;
+        sync_unseal_failed(ds == STM_OK ? STM_ECORRUPT : ds, &last_err, &dev_err);
     }
     free(cold_cbuf);
     if (decrypted) return STM_OK;

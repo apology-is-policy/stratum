@@ -1757,6 +1757,9 @@ typedef struct {
     stm_extent_record extent_rec;   /* the single extent we wrote */
 } mirror2_extent_fx;
 
+/* What mirror2_extent_setup seals its pool with; none: as this machine chooses. */
+static stm_aead_mode g_mirror_cipher;
+
 static void mirror2_extent_setup(mirror2_extent_fx *fx, const char *tag) {
     for (size_t i = 0; i < MDEV; i++) {
         snprintf(fx->paths[i], sizeof fx->paths[i],
@@ -1793,7 +1796,7 @@ static void mirror2_extent_setup(mirror2_extent_fx *fx, const char *tag) {
     STM_ASSERT_OK(stm_alloc_create(fx->bds[0], POOL_UUID, duuid0,
                                      TEST_BOOTSTRAP_BYTES, &fx->a0));
     stm_redundancy_profile prof = { STM_RED_MIRROR, (uint8_t)MDEV };
-    STM_ASSERT_OK(stm_sync_create(fx->pool, fx->a0, make_wk(), &prof, 0, &fx->s));
+    STM_ASSERT_OK(stm_sync_create(fx->pool, fx->a0, make_wk(), &prof, g_mirror_cipher, &fx->s));
 
     STM_ASSERT_OK(stm_alloc_create(fx->bds[1], POOL_UUID, duuid1,
                                      TEST_BOOTSTRAP_BYTES, &fx->a1));
@@ -1876,7 +1879,7 @@ STM_TEST(scrub_p7_6_replica_walk_returns_ok_when_all_clean) {
     mirror2_extent_teardown(&fx);
 }
 
-STM_TEST(scrub_p7_6_replica_walk_repairs_one_corrupt_replica) {
+static void repairs_one_corrupt_replica(void) {
     /* Mirror-2 pool. Corrupt replica 1 (device 1) on disk. Scrub's
      * cb walks both replicas, finds replica 0 OK + replica 1 fails
      * AEAD, rewrites replica 1 from replica 0, verifies-back, returns
@@ -1922,6 +1925,17 @@ STM_TEST(scrub_p7_6_replica_walk_repairs_one_corrupt_replica) {
 
     stm_scrub_close(sc);
     mirror2_extent_teardown(&fx);
+}
+
+/* The replica walk, the rewrite and its check, and a second device's allocator tree, in
+ * either cipher: one of the two is not what this machine would choose. */
+STM_TEST(scrub_p7_6_replica_walk_repairs_one_corrupt_replica) {
+    static const stm_aead_mode modes[] = { STM_AEAD_AEGIS256, STM_AEAD_XCHACHA20_SIV };
+    for (size_t m = 0; m < 2u; m++) {
+        g_mirror_cipher = modes[m];
+        repairs_one_corrupt_replica();
+    }
+    g_mirror_cipher = STM_AEAD_INVALID;
 }
 
 /* The scrub's lookups resolve the dataset engine inside an EBR pin that

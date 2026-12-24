@@ -13925,19 +13925,21 @@ STM_TEST(fs_format_refused_leaves_the_old_pool) {
     const uint64_t K = STM_UB_SIZE, M = UINT64_C(1024) * 1024u;
     const uint64_t room = TEST_DEVICE_BYTES - STM_BOOTSTRAP_OFFSET
                         - 2u * (uint64_t)STM_LABEL_SIZE;
-    const struct { uint64_t size, boot; bool zero_dev; stm_status want; } legs[] = {
-        { TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES + 512u, false, STM_EINVAL },
-        { TEST_DEVICE_BYTES, room,                        false, STM_ENOSPC },
-        { TEST_DEVICE_BYTES, room + K,                    false, STM_ENOSPC },
-        { 0,                 room,                        false, STM_ENOSPC },
-        { 32u * M,           32u * M - M - M / 2u,        false, STM_ENOSPC },
-        { TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES,        true,  STM_EINVAL },
+    const struct { uint64_t size, boot; bool zero_dev; stm_status want; int cipher; } legs[] = {
+        { TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES + 512u, false, STM_EINVAL, 0 },
+        { TEST_DEVICE_BYTES, room,                        false, STM_ENOSPC, 0 },
+        { TEST_DEVICE_BYTES, room + K,                    false, STM_ENOSPC, 0 },
+        { 0,                 room,                        false, STM_ENOSPC, 0 },
+        { 32u * M,           32u * M - M - M / 2u,        false, STM_ENOSPC, 0 },
+        { TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES,        true,  STM_EINVAL, 0 },
+        { TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES,        false, STM_EINVAL, 3 },
     };
     for (size_t i = 0; i < sizeof legs / sizeof legs[0]; i++) {
         stm_fs_format_opts o = default_format_opts();
         o.device_size_bytes = legs[i].size;
         o.bootstrap_size_bytes = legs[i].boot;
         o.pool_uuid[0] ^= 0x7777u;
+        o.cipher = (stm_aead_mode)legs[i].cipher;
         if (legs[i].zero_dev) { o.device_uuid[0] = 0; o.device_uuid[1] = 0; }
         /* Taken here: a read-write mount writes. */
         uint64_t len0 = 0;

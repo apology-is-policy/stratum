@@ -21,8 +21,9 @@ extern "C" {
 /* ========================================================================= */
 
 /*
- * What every metadata node is sealed with, and checked on the read. The one tree it cannot seal is the key schema, which holds the
- * metadata key itself (ARCH 7.7.3): that one's context says `plain`.
+ * What every metadata node is sealed with, and checked on the read. The one tree it
+ * cannot seal is the key schema, which holds the metadata key itself (ARCH 7.7.3):
+ * that one's context says `plain`.
  *
  *   metadata_key  — 32-byte pool key generated at sync_create and kept,
  *                    wrapped, in the key schema. Borrowed.

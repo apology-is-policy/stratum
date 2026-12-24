@@ -4622,7 +4622,7 @@ static stm_status chain_window_build(const eng_node *root, bool bounded,
  * fresh mvcc_root). A tombstoned slot observed MID-WALK sets it too:
  * the only walk that can meet one is the wait-free scan, which
  * resumes after the last key it delivered, so nothing is emitted
- * twice. Production serial callers can see neither (the exclusion
+ * twice, or starts over and tells its caller to forget (`again`). Production serial callers can see neither (the exclusion
  * contracts).
  */
 static stm_status scan_tree(stm_btree_engine *eng, eng_node *root,

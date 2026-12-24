@@ -2354,6 +2354,9 @@ stm_status stm_fs_format(const char *path, stm_fs_format_opts *opts)
     if (!opts->keyfile_path) return STM_EINVAL;
     /* stm_pool_open refuses a zero device uuid: asked before anything is written. */
     if (opts->device_uuid[0] == 0 && opts->device_uuid[1] == 0) return STM_EINVAL;
+    /* So does stm_sync_create a cipher there is none of. */
+    if (opts->cipher != STM_AEAD_INVALID && stm_aead_tag_len(opts->cipher) == 0)
+        return STM_EINVAL;
 
     /* Load wrap keys up-front so an unreadable keyfile fails BEFORE
      * we touch the pool device. SWISS-4m: passphrase-aware variant

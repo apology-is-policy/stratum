@@ -17,6 +17,16 @@ static stm_status siv_key(const uint8_t key[32],
                                   out, STM_AEAD_KEY_LEN_XCHACHA20_SIV);
 }
 
+/* A block's nonce is paddr || gen || pool_uuid, and XChaCha20-SIV takes the last eight
+ * bytes into the stream's own beside the tag. The halves change places, so that they
+ * are the generation: two blocks can share a stream only within one. */
+static void siv_nonce(const uint8_t nonce[STM_AEAD_NONCE_LEN],
+                      uint8_t out[STM_AEAD_NONCE_LEN])
+{
+    memcpy(out, nonce + 16, 16);
+    memcpy(out + 16, nonce, 16);
+}
+
 stm_status stm_seal(stm_aead_mode mode, const uint8_t key[32],
                     const uint8_t nonce[STM_AEAD_NONCE_LEN],
                     const void *ad, size_t ad_len,
@@ -28,10 +38,11 @@ stm_status stm_seal(stm_aead_mode mode, const uint8_t key[32],
 
     if (!key || !nonce || !out) return STM_EINVAL;
     if ((pt_len > 0 && !pt) || (ad_len > 0 && !ad)) return STM_EINVAL;
-    uint8_t k[STM_AEAD_KEY_LEN_XCHACHA20_SIV];
+    uint8_t k[STM_AEAD_KEY_LEN_XCHACHA20_SIV], n[STM_AEAD_NONCE_LEN];
+    siv_nonce(nonce, n);
     stm_status s = siv_key(key, k);
     if (s == STM_OK)
-        s = stm_xchacha20_siv_seal(k, nonce, ad, ad_len, pt, pt_len, out,
+        s = stm_xchacha20_siv_seal(k, n, ad, ad_len, pt, pt_len, out,
                                    (uint8_t *)out + pt_len);
     stm_ct_memzero(k, sizeof k);
     if (s == STM_OK && out_len) *out_len = pt_len + STM_AEAD_TAG_LEN_XCHACHA20_SIV;
@@ -52,10 +63,11 @@ stm_status stm_unseal(stm_aead_mode mode, const uint8_t key[32],
     if (sealed_len < STM_AEAD_TAG_LEN_XCHACHA20_SIV) return STM_EINVAL;
     const size_t len = sealed_len - STM_AEAD_TAG_LEN_XCHACHA20_SIV;
     if (len > 0 && !pt) return STM_EINVAL;
-    uint8_t k[STM_AEAD_KEY_LEN_XCHACHA20_SIV];
+    uint8_t k[STM_AEAD_KEY_LEN_XCHACHA20_SIV], n[STM_AEAD_NONCE_LEN];
+    siv_nonce(nonce, n);
     stm_status s = siv_key(key, k);
     if (s == STM_OK)
-        s = stm_xchacha20_siv_open(k, nonce, ad, ad_len, sealed, len,
+        s = stm_xchacha20_siv_open(k, n, ad, ad_len, sealed, len,
                                    (const uint8_t *)sealed + len, pt);
     stm_ct_memzero(k, sizeof k);
     if (s == STM_OK && out_pt_len) *out_pt_len = len;

@@ -28,8 +28,10 @@
  * Security properties:
  *
  *   - With unique (N_32, AD, PT): TAG is a cryptographic MAC under HMAC-SHA256.
- *     XChaCha20 encrypts with a unique-per-call 24-byte nonce (TAG is
- *     effectively PRF(K_MAC, ...)), so no CPA weakness.
+ *     XChaCha20 encrypts under a 24-byte nonce of which TAG is 16, effectively
+ *     PRF(K_MAC, ...): two calls share a stream only when their tags are the same
+ *     by chance and N_32[24:32] is too. With q calls of one N_32[24:32] that is
+ *     about q^2 / 2^129.
  *
  *   - With repeated (N_32, AD, PT): SIV property — attacker learns only that
  *     two plaintexts are equal under the same AD + nonce. No CPA-break.
@@ -40,8 +42,8 @@
  *   - AD binding: AD is part of the MAC input, so any AD tamper fails the tag
  *     check.
  *
- *   - N_32's last 8 bytes are mixed into xnonce (pool UUID bits per
- *     ARCHITECTURE §7.4.1), giving additional domain separation across pools.
+ *   - N_32's last 8 bytes go into xnonce: a caller puts what sets its calls
+ *     apart there (stm_seal the block's generation).
  *
  * This is implemented atop libsodium primitives only (HMAC-SHA256 via
  * `crypto_auth_hmacsha256` and XChaCha20 via `crypto_stream_xchacha20_xor`);
@@ -51,7 +53,6 @@
 
 #include <sodium.h>
 #include <string.h>
-#include <stdlib.h>
 
 STM_STATIC_ASSERT(crypto_auth_hmacsha256_BYTES >= 16, "HMAC too small for SIV tag");
 STM_STATIC_ASSERT(crypto_stream_xchacha20_NONCEBYTES == 24, "XChaCha20 nonce len");
@@ -61,10 +62,9 @@ STM_STATIC_ASSERT(crypto_stream_xchacha20_NONCEBYTES == 24, "XChaCha20 nonce len
  * Writes 32 bytes to `out_v`.
  *
  * Includes the full 32-byte nonce (N[0:32]) rather than just the first 24.
- * This binds the TAG to the pool-UUID bits that travel in N[24:32] per
- * ARCHITECTURE §7.4.1 — a ciphertext encrypted under one pool can never
- * verify under another, even at the MAC layer (belt-and-suspenders beyond
- * what AD already provides).
+ * A pool's nonces hold its UUID (ARCHITECTURE §7.4.1), so a ciphertext of one
+ * pool can never verify under another, even at the MAC layer (belt-and-suspenders
+ * beyond what AD already provides).
  *
  * Length fields are serialized as le64 by *casting to uint64_t first* — on
  * platforms where `size_t` is 32 bits, `ad_len >> 32` is UB per C11 6.5.7p3.
@@ -157,56 +157,25 @@ stm_status stm_xchacha20_siv_open(const uint8_t key[64],
     const uint8_t *k_mac = key;
     const uint8_t *k_enc = key + 32;
 
-    uint8_t xnonce[24];
+    /* Into the caller's own buffer: a scratch of the block's size could be refused,
+     * and a reader would take that for a block that does not verify. */
+    uint8_t want[16], xnonce[24], V[32];
+    memcpy(want, tag, 16);
     memcpy(xnonce, tag, 16);
     memcpy(xnonce + 16, nonce + 24, 8);
 
-    /*
-     * Decrypt into a scratch buffer so we don't leave partial plaintext in the
-     * caller's output if tag verification later fails. Stack-allocate for
-     * small payloads, heap for large.
-     */
-    enum { SCRATCH_STACK = 4096 };
-    uint8_t  stack_buf[SCRATCH_STACK];
-    uint8_t *buf = (ct_len <= SCRATCH_STACK) ? stack_buf : malloc(ct_len);
-    if (!buf) {
-        stm_ct_memzero(xnonce, sizeof xnonce);
-        return STM_ENOMEM;
-    }
+    /* Empty, both buffers may be NULL, which libsodium declares never to be. */
+    stm_status s = STM_OK;
+    if (ct_len != 0 && crypto_stream_xchacha20_xor((unsigned char *)pt, ct,
+                                    (unsigned long long)ct_len, xnonce, k_enc) != 0)
+        s = STM_EBACKEND;
+    if (s == STM_OK) s = compute_mac(k_mac, nonce, ad, ad_len, pt, ct_len, V);
+    if (s == STM_OK && !stm_ct_equal(V, want, 16)) s = STM_EBADTAG;
+    if (s != STM_OK && ct_len != 0) stm_ct_memzero(pt, ct_len);
 
-    if (crypto_stream_xchacha20_xor(buf, ct, (unsigned long long)ct_len,
-                                    xnonce, k_enc) != 0)
-    {
-        if (buf != stack_buf) free(buf);
-        stm_ct_memzero(xnonce, sizeof xnonce);
-        return STM_EBACKEND;
-    }
-
-    uint8_t V_prime[32];
-    stm_status s = compute_mac(k_mac, nonce, ad, ad_len, buf, ct_len, V_prime);
-    if (s != STM_OK) {
-        stm_ct_memzero(buf, ct_len);
-        if (buf != stack_buf) free(buf);
-        stm_ct_memzero(xnonce, sizeof xnonce);
-        return s;
-    }
-
-    if (!stm_ct_equal(V_prime, tag, 16)) {
-        stm_ct_memzero(buf, ct_len);
-        stm_ct_memzero(V_prime, sizeof V_prime);
-        if (buf != stack_buf) free(buf);
-        stm_ct_memzero(xnonce, sizeof xnonce);
-        return STM_EBADTAG;
-    }
-
-    /* An empty plaintext's buffer may be NULL, which memcpy may not take. */
-    if (ct_len != 0) memcpy(pt, buf, ct_len);
-
-    stm_ct_memzero(buf, ct_len);
-    stm_ct_memzero(V_prime, sizeof V_prime);
+    stm_ct_memzero(V, sizeof V);
     stm_ct_memzero(xnonce, sizeof xnonce);
-    if (buf != stack_buf) free(buf);
-    return STM_OK;
+    return s;
 }
 
 stm_status stm_xchacha20_siv_decrypt(const uint8_t key[64],

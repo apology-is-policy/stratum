@@ -21,6 +21,8 @@
 
 #include "tharness.h"
 
+#include <stratum/block.h>
+#include <stratum/cas.h>
 #include <stratum/crypto.h>
 #include <stratum/dataset.h>
 #include <stratum/extent.h>
@@ -28,6 +30,9 @@
 #include <stratum/fs_testing.h>
 #include <stratum/hash.h>
 #include <stratum/keyfile.h>
+#include <stratum/pool.h>
+#include <stratum/super.h>
+#include <stratum/scrub.h>
 #include <stratum/send_recv.h>
 #include <stratum/snapshot.h>
 #include <stratum/sync.h>
@@ -371,9 +376,97 @@ STM_TEST(full_send_roundtrip_three_extents) {
     testpool_teardown(&tgt);
 }
 
+/* The three files as written, read from the device. */
+static void cross_check(stm_fs *fs, uint8_t *data, uint8_t *out, size_t large)
+{
+    stm_sync_dcache_drain_for_test(stm_fs_sync_for_test(fs));
+    for (uint64_t ino = 1; ino <= 3u; ino++) {
+        const size_t len = ino == 3u ? large : 4096u;
+        size_t got = 0;
+        data[0] = (uint8_t)ino;
+        for (size_t off = 0; off < len; off += got) {
+            got = 0;
+            STM_ASSERT_OK(stm_fs_read(fs, 1, ino, off, out + off, len - off, &got));
+            STM_ASSERT(got > 0);
+            if (got == 0) break;
+        }
+        STM_ASSERT_MEM_EQ(out, data, len);
+    }
+}
+
+/* A scrub that opens every block of the pool's files. */
+static void cross_scrub(stm_sync *s)
+{
+    stm_scrub *sc = NULL;
+    stm_scrub_status st = { 0 };
+    STM_ASSERT_OK(stm_scrub_create(s, &sc));
+    STM_ASSERT_OK(stm_sync_scrub_install_production_cb(s, sc));
+    STM_ASSERT_OK(stm_scrub_start(sc));
+    for (int i = 0; i < 4096 && st.state != STM_SCRUB_STATE_COMPLETED; i++) {
+        STM_ASSERT_OK(stm_scrub_step(sc));
+        STM_ASSERT_OK(stm_scrub_status_get(sc, &st));
+    }
+    STM_ASSERT_EQ((int)st.state, (int)STM_SCRUB_STATE_COMPLETED);
+    STM_ASSERT(st.blocks_verified > 0);
+    STM_ASSERT_EQ(st.blocks_failed, 0u);
+    STM_ASSERT_EQ(st.blocks_unrepairable, 0u);
+    stm_scrub_close(sc);
+}
+
+/* The record of `ino` at offset 0, read off its device and opened here, in the mode the
+ * test names: what the pool itself reads back says only that it agrees with itself. */
+static void sealed_in(stm_sync *s, uint64_t ino, bool cold, stm_aead_mode want,
+                      const uint8_t *data)
+{
+    stm_extent_record x;
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), 1, ino, 0, &x));
+    STM_ASSERT_EQ(x.kind == STM_EXTENT_KIND_COLD, cold);
+    uint64_t paddr = x.paddrs[0];
+    stm_cas_record c;
+    if (cold) {
+        STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(s), x.content_hash, &c));
+        paddr = c.paddrs[0];
+    }
+    const size_t whole = (size_t)x.len + stm_aead_tag_len(want);
+    uint8_t *sealed = malloc(whole), *open = malloc((size_t)x.len);
+    STM_ASSERT(sealed && open);
+    if (!sealed || !open) { free(sealed); free(open); return; }
+    STM_ASSERT_OK(stm_bdev_read(
+        stm_pool_device_bdev(stm_sync_pool(s), stm_paddr_device(paddr)),
+        stm_paddr_offset(paddr) * (uint64_t)STM_UB_SIZE, sealed, whole));
+    size_t n = 0;
+    if (cold) {
+        uint8_t nonce[STM_AEAD_NONCE_LEN], packed[STM_AD_CAS_PACKED_LEN];
+        const uint64_t part[4] = { paddr, c.gen, POOL_UUID_SRC[0], POOL_UUID_SRC[1] };
+        for (size_t i = 0; i < 32u; i++) nonce[i] = (uint8_t)(part[i / 8u] >> (8u * (i % 8u)));
+        stm_ad_cas ad = { .magic = STM_AD_MAGIC_CAS, .version = STM_AD_VERSION_CAS,
+                          .pool_uuid = { POOL_UUID_SRC[0], POOL_UUID_SRC[1] } };
+        memcpy(ad.content_hash, x.content_hash, sizeof ad.content_hash);
+        stm_ad_cas_pack(&ad, packed);
+        STM_ASSERT_OK(stm_unseal(want, stm_sync_metadata_key(s), nonce, packed,
+                                 sizeof packed, sealed, whole, open, &n));
+    } else {
+        uint8_t dek[32];
+        const stm_ad_extent ad = {
+            .magic = STM_AD_MAGIC_EXTENT, .version = STM_AD_VERSION_EXTENT,
+            .pool_uuid = { POOL_UUID_SRC[0], POOL_UUID_SRC[1] },
+            .dataset_id = x.origin_dataset_id, .ino = x.origin_ino, .offset = x.origin_off,
+        };
+        STM_ASSERT_OK(stm_sync_get_dek(s, x.origin_dataset_id, x.key_id, dek));
+        STM_ASSERT_OK(stm_extent_decrypt(want, dek, paddr, x.gen, &ad, sealed, whole,
+                                         open, (size_t)x.len, &n));
+    }
+    STM_ASSERT_EQ(n, (size_t)x.len);
+    STM_ASSERT_MEM_EQ(open, data, 4096u);
+    free(sealed);
+    free(open);
+}
+
 /* A stream carries what was sealed, not the seal: a pool of either cipher is sent to
  * one of the other, a file read hot, one whose data lies in chunks, and one large
- * enough for several records, and the target holds them under its own. */
+ * enough for several records, and the target holds them under its own. Each pool
+ * reads, scrubs and brings back from the cold what it sealed: one of the two is not
+ * in the cipher this machine would choose. */
 STM_TEST(a_send_crosses_from_one_cipher_to_the_other) {
     static const stm_aead_mode modes[] = { STM_AEAD_AEGIS256, STM_AEAD_XCHACHA20_SIV };
     enum { N = 74 * 4096 };
@@ -395,6 +488,11 @@ STM_TEST(a_send_crosses_from_one_cipher_to_the_other) {
         }
         STM_ASSERT_OK(stm_fs_commit(src.fs));
         STM_ASSERT_OK(stm_fs_migrate_to_cold(src.fs, 1, 2));
+        STM_ASSERT_OK(stm_fs_commit(src.fs));
+        data[0] = 3u;
+        sealed_in(s_src, 3, false, modes[m], data);
+        data[0] = 2u;
+        sealed_in(s_src, 2, true, modes[m], data);
 
         stm_send_handle *sh = NULL;
         stm_recv_handle *rh = NULL;
@@ -403,19 +501,11 @@ STM_TEST(a_send_crosses_from_one_cipher_to_the_other) {
         STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
         stm_send_close(sh);
         sr_recv_close(rh);
-        stm_sync_dcache_drain_for_test(s_tgt);
-        for (uint64_t ino = 1; ino <= 3u; ino++) {
-            const size_t len = ino == 3u ? N : 4096u;
-            size_t got = 0;
-            data[0] = (uint8_t)ino;
-            for (size_t off = 0; off < len; off += got) {
-                got = 0;
-                STM_ASSERT_OK(stm_fs_read(tgt.fs, 1, ino, off, out + off, len - off, &got));
-                STM_ASSERT(got > 0);
-                if (got == 0) break;
-            }
-            STM_ASSERT_MEM_EQ(out, data, len);
-        }
+        cross_check(tgt.fs, data, out, N);
+        cross_check(src.fs, data, out, N);
+        cross_scrub(s_src);
+        STM_ASSERT_OK(stm_fs_promote_to_hot(src.fs, 1, 2));
+        cross_check(src.fs, data, out, N);
         testpool_teardown(&src);
         testpool_teardown(&tgt);
     }

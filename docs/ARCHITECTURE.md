@@ -1768,7 +1768,7 @@ From earlier docs:
 
 Decisions taken in this section:
 
-- **Support both AEAD modes** — AEGIS-256 by default on hardware with AES acceleration (x86-64 + AES-NI, ARMv8 + crypto extensions); XChaCha20-SIV as fallback and as explicit-override option. Detected at pool creation, settable per-dataset.
+- **Support both AEAD modes** — AEGIS-256 by default on hardware with AES acceleration (x86-64 + AES-NI, ARMv8 + crypto extensions); XChaCha20-SIV as fallback and as explicit-override option. Chosen at pool creation, for the whole pool (§7.5.3).
 - **Three-level logical key hierarchy**: (1) wrap key at agent, (2) dataset key stored wrapped in the key-schema sub-tree, (3) per-object logical key derived from dataset key + AD context. Only (1) and (2) are physical keys; (3) is derivation at encrypt/decrypt time.
 - **Key agent named `janus`** (§7.9) — separate process, 9P synthetic FS, one binary, pluggable backends.
 - **Key-schema is its own Merkle-chained sub-tree** (§7.7.3) — not inlined in the uberblock. 1192-byte PQ-hybrid wrapped keys don't fit the 512-byte `ub_key_schema` field; a dedicated tree of the engine holds them, its nodes in plaintext and Merkle-covered as every other's are.
@@ -1875,7 +1875,7 @@ Bytes 0..7:  paddr (16-bit device_id | 48-bit offset)
 Bytes 8..15: txg (64-bit transaction group number)
 Bytes 16..19: seq_in_txg (32-bit sequence within this txg)
 Bytes 20..23: 0 (reserved for future use)
-Bytes 24..31: 0 (only used by AEGIS-256; padded with pool_uuid high bits)
+Bytes 24..31: 0 (padded with pool_uuid high bits)
 ```
 
 For AEGIS-256's extra 8 bytes, we pack the pool UUID's high 64 bits. This means: even if two pools somehow shared a key (they shouldn't, but defense in depth), nonces differ by pool.
@@ -1920,7 +1920,8 @@ Standards reference: CAESAR; proposed as ISO/IEC 18033-7.
 
 - The pool's or the dataset's 32-byte key `K`, 32-byte nonce `N`, 16-byte tag.
 - Two subkeys: `K_MAC || K_ENC = HKDF-Expand-SHA256(K, "stratum-seal-xchacha20-siv-v1", 64)`. No key serves two ciphers, nor the MAC and the cipher both.
-- `V = HMAC-SHA256(K_MAC, N || le64(|AD|) || AD || le64(|PT|) || PT)`, `TAG = V[0:16]`, `CT = XChaCha20(K_ENC, TAG || N[24:32], PT)`. A synthetic IV in the manner of RFC 5297, of our own making and not a published standard.
+- `N' = N[16:32] || N[0:16]`, so that the block's generation is the last eight bytes. `V = HMAC-SHA256(K_MAC, N' || le64(|AD|) || AD || le64(|PT|) || PT)`, `TAG = V[0:16]`, `CT = XChaCha20(K_ENC, TAG || N'[24:32], PT)`. A synthetic IV in the manner of RFC 5297, of our own making and not a published standard.
+- What 16 bytes of tag bound: a forged block passes with probability 2^-128 a try. Two blocks share a key stream only if they are of one generation and one key and their tags are the same by chance: about q²/2^129 for q blocks sealed in one generation, 2^-49 for 2^40 of them.
 - Nonce-misuse resistant: if a nonce accidentally repeats, an attacker learns only that two plaintexts were equal. No CPA-break.
 - Each byte is read twice, once for the MAC. Measured on the Raspberry Pi 400: 77 MiB/s for a 16 KiB node, HMAC-SHA256 120 of its own and XChaCha20 212; on an Apple M2 about 200 MiB/s. The same on every CPU, with or without AES.
 - Atop libsodium's HMAC-SHA256 and XChaCha20 alone (`src/crypto/aead_xchacha20_siv.c`, `seal.c`).
@@ -2348,7 +2349,7 @@ Admin can opt into self-filling via `/ctl/.../error-policy/unrecoverable-action`
 
 Already noted in §7.11.2; restating for completeness:
 
-- **Encrypted extents**: AEAD tag (16 bytes) embedded in extent's on-disk bytes. Integrity via AEAD verification at read. The tag is integrity + authenticity (not just a csum).
+- **Encrypted extents**: AEAD tag (32 bytes with AEGIS-256, 16 with XChaCha20-SIV) embedded in extent's on-disk bytes. Integrity via AEAD verification at read. The tag is integrity + authenticity (not just a csum).
 - **Unencrypted extents**: xxHash3-64 of on-disk bytes, stored in the extent record's `se_xxh` field. Integrity via hash comparison at read.
 
 Both are per-extent, independent of the Merkle tree. The Merkle tree covers the metadata (extent record's paddr, len, xxh fields); the AEAD tag / xxHash covers the extent's content.
@@ -2379,7 +2380,7 @@ The cryptography and integrity layer is where Stratum claims its strongest lead 
 
 1. **Three-level key hierarchy**: wrap key (agent) → dataset key (wrapped in uberblock) → per-object derivation (from AD).
 2. **PQ-hybrid wrap**: X25519 + ML-KEM-768 via HPKE (RFC 9180). Secure against both classical and quantum adversaries.
-3. **Nonce-misuse-resistant AEAD**: AEGIS-256 default with hardware acceleration, XChaCha20-SIV fallback. Bugs in nonce allocation can't cause CPA-breaks.
+3. **Authenticated encryption, no nonce used twice**: AEGIS-256 with hardware acceleration, XChaCha20-SIV without. Nonces are unique by construction (§7.4). A bug that repeated one would break AEGIS-256's secrecy for those blocks; XChaCha20-SIV resists it.
 4. **Associated data everywhere**: extent / node / CAS entries all AD-bound. Cross-context attacks (extent smuggled to another dataset, node swapped between trees) fail AEAD cryptographically.
 5. **Merkle root of all metadata**: BLAKE3-256 chained from leaves to uberblock. Tamper-evident at the pool level.
 6. **Three verification modes**: mount-time full verify (opt-in), on-read path verify (default), background scrub (continuous).
@@ -2496,7 +2497,7 @@ Datasets have independent inode number spaces. A dataset's `next_ino` is stored 
 
 ### 8.4 Property inheritance
 
-Properties apply to datasets: `compression=zstd`, `encryption=aegis-256`, `redundancy=mirror(2)`, `recordsize=1M`, etc.
+Properties apply to datasets: `compression=zstd`, `redundancy=mirror(2)`, `recordsize=1M`, etc.
 
 #### 8.4.1 Inherited vs local
 
@@ -4306,7 +4307,7 @@ Throughout this section:
 
 - Tree traversal: O(log n) metadata nodes, each a cache hit in the common case (W-TinyLFU cache §6.6.4).
 - Disk read: one async submission via io_uring [§9.4.3].
-- Decrypt: AEGIS-256 at ~6 GB/s/core or XChaCha20-SIV at ~1 GB/s/core [§7.5].
+- Decrypt: AEGIS-256 at ~6 GB/s/core or XChaCha20-SIV at ~0.2 GB/s/core [§7.5.2].
 - Decompression (if enabled): LZ4 ~5 GB/s/core; ZSTD ~1 GB/s/core.
 
 Target p99.9: 500 µs on cache miss (§4.14 VISION budget).

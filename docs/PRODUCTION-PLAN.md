@@ -318,7 +318,6 @@ Recommended against for now, so nobody spends a pause on them. Each can be reope
 
 | Item | Why not |
 |---|---|
-| Cipher choice | One authenticated cipher has no downgrades and fewer modes to test. Agility has cost peers more than it has given them |
 | Reed-Solomon, LRC | Mirror and metadata copies first. Parity is where peers have struggled most: btrfs still warns against RAID5/6 |
 | Inline dedup | Offline dedup across datasets is already the unusual part. ZFS's inline tables are its most famous cost |
 | Kernel module | User space over 9P is the design, and Thylacine's model |

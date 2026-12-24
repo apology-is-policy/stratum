@@ -228,7 +228,12 @@ and janus. Each key is 32 bytes. AEGIS-256 takes it as it is; XChaCha20-SIV take
 `stratum-seal-xchacha20-siv-v1`, made for each call and wiped after it, so one key
 never serves two ciphers and nothing keeps a second copy of it. `out` is
 `ct || tag` in either mode: `pt_len + 32` bytes with AEGIS-256, `pt_len + 16` with
-XChaCha20-SIV. The two sides must not overlap.
+XChaCha20-SIV. The two sides must not overlap. The nonce is
+`paddr || gen || pool_uuid`; for XChaCha20-SIV its halves change places, so that the
+generation is what goes into the stream's nonce beside the tag. `stm_unseal` takes no
+memory: a refusal is always the bytes' and never the machine's. A reader files a
+status other than `STM_EBADTAG` and `STM_ECORRUPT` as the pool's trouble all the same
+(`sync_unseal_failed`), so it never drops a record for it.
 
 `stm_aead_autodetect` answers for the machine it runs on, and a pool may be made on
 one machine for another: `stratum-mkfs --cipher` says it. A build with the test hooks
@@ -246,7 +251,7 @@ XChaCha20 on such CPUs.
 
 ### XChaCha20-SIV (custom construction)
 
-`src/crypto/aead_xchacha20_siv.c` (220 lines). Stratum-specific
+`src/crypto/aead_xchacha20_siv.c` (193 lines). Stratum-specific
 HMAC-SHA256-based SIV, NOT a published RFC.
 
 The construction:
@@ -265,14 +270,17 @@ Encrypt(K, N32, AD, PT):
     return TAG || CT
 
 Decrypt verifies by recomputing V' and constant-time-comparing
-V'[0:16] to TAG; on mismatch returns STM_EBADTAG and writes no PT.
+V'[0:16] to TAG; on mismatch it wipes what it wrote of PT and
+returns STM_EBADTAG.
 ```
 
 Security properties (documented at `src/crypto/aead_xchacha20_siv.c:30`):
 
 - **Unique `(N32, AD, PT)`**: TAG is a cryptographic MAC under
-  HMAC-SHA256. XChaCha20 encrypts with an effectively PRF-output
-  nonce, so no CPA weakness.
+  HMAC-SHA256. XChaCha20 encrypts under a nonce of which 16 bytes are
+  effectively a PRF's output: two calls share a stream only when their
+  tags are the same by chance and `N32[24:32]` is too, about q²/2^129
+  for q calls with one `N32[24:32]` (a pool's: one generation).
 - **Repeated `(N32, AD, PT)`**: SIV property. Attacker learns only
   that two ciphertexts encode the same plaintext under the same AD
   and nonce — no CPA break.
@@ -280,9 +288,9 @@ Security properties (documented at `src/crypto/aead_xchacha20_siv.c:30`):
   `xnonce24` → different CT. No cross-plaintext leakage.
 - **AD binding**: full AD enters MAC input; any tamper fails the
   tag check.
-- **Pool-UUID domain separation**: `N32[24:32]` carries pool-UUID
-  bits and enters both the MAC input AND the XChaCha20 nonce, so
-  cross-pool ciphertext splicing fails at two independent layers.
+- **Pools apart**: a pool's `N32` holds its UUID and enters the MAC
+  whole, and so does the AD, which names it too: a block of one pool
+  does not open in another.
 
 Why SIV: v2's key-derivation architecture (per-object keys derived
 from AD) makes catastrophic `(key, nonce)` reuse impossible in

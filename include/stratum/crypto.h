@@ -113,7 +113,8 @@ stm_status stm_aead_encrypt(stm_aead_mode mode,
 
 /*
  * Decrypt `ct_and_tag` (length `ct_and_tag_len`, must be ≥ TAG_LEN) into
- * `pt`. On tag-verify failure returns STM_EBADTAG and does NOT write plaintext.
+ * `pt`, which must not overlap it. STM_EBADTAG when it does not verify; `pt` then
+ * holds nothing of it. Takes no memory.
  */
 STM_MUST_USE
 stm_status stm_aead_decrypt(stm_aead_mode mode,
@@ -141,7 +142,8 @@ stm_status stm_seal(stm_aead_mode mode, const uint8_t key[32],
                     const void *pt, size_t pt_len,
                     void *out, size_t *out_len);
 
-/* The way back; STM_EBADTAG when it does not verify, `pt` then holds nothing of it. */
+/* The way back; STM_EBADTAG when it does not verify, `pt` then holds nothing of it.
+ * It takes no memory: a refusal is never the machine's. */
 STM_MUST_USE
 stm_status stm_unseal(stm_aead_mode mode, const uint8_t key[32],
                       const uint8_t nonce[STM_AEAD_NONCE_LEN],
