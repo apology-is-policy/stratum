@@ -42,7 +42,6 @@ static void drop_listening(int fd)
 {
     stm_unix_listen_retire(fd, g_path);
     close(fd);
-    stm_unix_listen_closed(g_path);
     (void)rmdir(g_dir);
 }
 

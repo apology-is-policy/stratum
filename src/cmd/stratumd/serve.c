@@ -1687,7 +1687,6 @@ static stm_status stratumd_run_client(const stm_stratumd_opts *opts)
 
     stm_unix_listen_retire(listen_fd, opts->socket_path);
     close(listen_fd);
-    stm_unix_listen_closed(opts->socket_path);
     return rc;
 }
 
@@ -2408,7 +2407,6 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
                 "stratumd: pthread_create for /ctl/ failed (rc=%d)\n", prc);
             stm_unix_listen_retire(ctl_fd, opts->ctl_socket_path);
             close(ctl_fd);
-            stm_unix_listen_closed(opts->ctl_socket_path);
             stm_ctl_destroy(ctl);
             stm_scrub_close(scrub);
             close(listen_fd);
@@ -2446,10 +2444,7 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
         if (ctl_started) stratumd_stop_ctl(ctl_fd, ctl_tid, &wctx.own_stop);
         close(listen_fd);
         (void)unlink(fs_staged);
-        if (ctl_fd >= 0) {
-            close(ctl_fd);
-            stm_unix_listen_closed(opts->ctl_socket_path);
-        }
+        if (ctl_fd >= 0) close(ctl_fd);
         if (ctl) stm_ctl_destroy(ctl);
         if (scrub) stm_scrub_close(scrub);
         (void)stm_fs_unmount(fs);
@@ -2479,10 +2474,7 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
             if (ctl_started) stratumd_stop_ctl(ctl_fd, ctl_tid, &wctx.own_stop);
             close(listen_fd);
             (void)unlink(fs_staged);
-            if (ctl_fd >= 0) {
-                close(ctl_fd);
-                stm_unix_listen_closed(opts->ctl_socket_path);
-            }
+            if (ctl_fd >= 0) close(ctl_fd);
             if (ctl) stm_ctl_destroy(ctl);
             if (scrub) stm_scrub_close(scrub);
             (void)stm_fs_unmount(fs);
@@ -2504,10 +2496,7 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
         if (ctl_fd >= 0) stm_unix_listen_retire(ctl_fd, opts->ctl_socket_path);
         if (ctl_started) stratumd_stop_ctl(ctl_fd, ctl_tid, &wctx.own_stop);
         close(listen_fd);
-        if (ctl_fd >= 0) {
-            close(ctl_fd);
-            stm_unix_listen_closed(opts->ctl_socket_path);
-        }
+        if (ctl_fd >= 0) close(ctl_fd);
         if (ctl) stm_ctl_destroy(ctl);
         if (scrub) stm_scrub_close(scrub);
         (void)stm_fs_unmount(fs);
@@ -2572,11 +2561,7 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
      * sync — per scrub.h "Borrowed references" + ctl.h R26 P3-4
      * ordering: servers → ctl → scrub → sync), then unmount the fs. */
     close(listen_fd);
-    stm_unix_listen_closed(opts->socket_path);
-    if (ctl_fd >= 0) {
-        close(ctl_fd);
-        stm_unix_listen_closed(opts->ctl_socket_path);
-    }
+    if (ctl_fd >= 0) close(ctl_fd);
     /* A run the last flush drops is logged while the ctl's event sink is
      * in: commit before the ctl goes. The unmount's own commit writes what
      * is left and answers STM_EIO for a drop no fsync reported. */

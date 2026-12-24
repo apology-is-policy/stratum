@@ -289,7 +289,6 @@ static int cmd_serve(int argc, char **argv)
     stm_status rc = janus_serve_loop(lfd, synfs, &g_shutdown);
     stm_unix_listen_retire(lfd, socket_path);
     close(lfd);
-    stm_unix_listen_closed(socket_path);
     janus_synfs_destroy(synfs);
     for (size_t i = 0; i < n_pools; i++) free(pools_storage[i]);
     return (rc == STM_OK) ? 0 : 1;
