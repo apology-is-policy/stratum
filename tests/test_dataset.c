@@ -3404,7 +3404,7 @@ STM_TEST(dataset_records_go_back_with_their_engines) {
         if (how == 0) stm_dataset_index_abort(idx);
         STM_ASSERT_OK(stm_dataset_index_commit_engines_abort(idx));
         if (how == 1) stm_dataset_index_abort(idx);
-        if (how == 2) stm_dataset_index_keep(idx);
+        if (how == 2) stm_dataset_index_keep(idx, true);
 
         stm_dataset_entry e;
         STM_ASSERT_OK(stm_dataset_lookup(idx, 1u, &e));
@@ -3420,7 +3420,7 @@ STM_TEST(dataset_records_go_back_with_their_engines) {
     uint64_t id = 0;
     STM_ASSERT_OK(stm_dataset_create_child(idx, 1u, "kid", &id));
     STM_ASSERT_OK(stm_dataset_index_flush(idx, ++gen, &r));
-    stm_dataset_index_keep(idx);
+    stm_dataset_index_keep(idx, true);
     STM_ASSERT_OK(stm_dataset_index_flush(idx, gen, &again));
     STM_ASSERT_EQ(again.paddr, r.paddr);
     STM_ASSERT_EQ(memcmp(again.csum, r.csum, 32), 0);

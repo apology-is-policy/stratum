@@ -376,7 +376,7 @@ STM_TEST(repair_log_of_a_commit_that_failed_is_written_again) {
 
     rl_emit(&e, 1);
     STM_ASSERT_OK(stm_repair_log_index_flush(e.rl, e.gen, &r, &seq));
-    stm_repair_log_index_keep(e.rl);
+    stm_repair_log_index_keep(e.rl, true);
     STM_ASSERT_TRUE(rl_commit(&e));
     STM_ASSERT_EQ(e.named.paddr, r.paddr);
     STM_ASSERT_EQ(e.next_seq, seq);
