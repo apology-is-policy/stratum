@@ -815,7 +815,9 @@ void stm_sync_set_wedge_hook(stm_sync *s, stm_sync_wedge_fn fn, void *user);
 /*
  * Release the handle. Does NOT commit; callers who need durability
  * must call stm_sync_commit first. Does NOT close the underlying
- * stm_alloc — the caller owns that lifecycle.
+ * stm_alloc nor one attached to it (stm_sync_attach_alloc): the caller
+ * owns their lifecycle, and closes them after the sync, whose close still
+ * reads and settles each.
  *
  * Callers must ensure no other thread is using `s` at close time.
  * close does not self-quiesce and destroys the internal mutex
