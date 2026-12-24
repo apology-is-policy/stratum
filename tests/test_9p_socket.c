@@ -1414,7 +1414,7 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
-static void stay_start(stay_fix *f, uint32_t workers)
+static void stay_start_as(stay_fix *f, uint32_t workers, bool one_descriptor)
 {
     memset(f, 0, sizeof *f);
     make_tmp("9p_sock_stay");
@@ -1440,8 +1440,14 @@ static void stay_start(stay_fix *f, uint32_t workers)
     f->run.opts.ctl_socket_path = f->ctl_sock;
     f->run.opts.stop_flag       = &f->stop;
     f->run.opts.fs_workers      = workers;
-    stm_stratumd_test_one_descriptor = true;
+    f->run.opts.system_uid      = getuid();
+    stm_stratumd_test_one_descriptor = one_descriptor;
     STM_ASSERT_EQ(pthread_create(&f->tid, NULL, failing_run_thread, &f->run), 0);
+}
+
+static void stay_start(stay_fix *f, uint32_t workers)
+{
+    stay_start_as(f, workers, true);
 }
 
 static int stay_client(const char *path)
@@ -1614,6 +1620,44 @@ STM_TEST(p9_socket_a_stop_does_not_wait_for_clients_that_stay) {
         pool_after(&f, "gone", &has, &gone_kept);
         STM_ASSERT_FALSE(has);
         STM_ASSERT_FALSE(gone_kept);
+        stay_cleanup(&f);
+    }
+}
+
+/* The word "halt" in /ctl/halt is a stop asked over the wire: its writer has the
+ * answer, and the clients that stay hold nothing up, where a connection has one
+ * descriptor and where it has two. (That the pool is committed before the answer is
+ * test_ctl_halt's: this daemon commits at its end in any case.) */
+STM_TEST(p9_socket_a_written_halt_answers_and_stops) {
+    for (int leg = 0; leg < 4; leg++) {
+        stay_fix f;
+        stay_start_as(&f, stay_workers[leg % 2], leg < 2);
+        int fd  = stay_client(f.fs_sock);
+        int ctl = stay_client(f.ctl_sock);
+        uint8_t buf[128];
+        STM_ASSERT_EQ(ask(fd, buf, build_mkdir(buf, 3, 100u, "kept")), STM_9P_RMKDIR);
+        pack_u32(buf + 7, 100u);
+        pack_u32(buf + 11, 101u);
+        pack_u16(buf + 15, 1u);
+        uint8_t *p = put_name(buf + 17, "halt");
+        STM_ASSERT_EQ(ask(ctl, buf, frame_done(buf, p, STM_9P_TWALK, 3)), STM_9P_RWALK);
+        pack_u32(buf + 7, 101u);
+        pack_u32(buf + 11, 1u);   /* O_WRONLY */
+        STM_ASSERT_EQ(ask(ctl, buf, frame_done(buf, buf + 15, STM_9P_TLOPEN, 3)), STM_9P_RLOPEN);
+        pack_u32(buf + 7, 101u);
+        pack_u32(buf + 11, 0u);
+        pack_u32(buf + 15, 0u);
+        pack_u32(buf + 19, 4u);
+        memcpy(buf + 23, "halt", 4);
+        f.stop_ms = now_ms();
+        STM_ASSERT_EQ(ask(ctl, buf, frame_done(buf, buf + 27, STM_9P_TWRITE, 3)), STM_9P_RWRITE);
+        (void)stay_ended(&f, leg % 2 ? "a written halt, pool" : "a written halt, serial");
+        close(fd);
+        close(ctl);
+        bool has = false, gone_kept = false;
+        pool_after(&f, "kept", &has, &gone_kept);
+        STM_ASSERT_TRUE(has);
+        STM_ASSERT_TRUE(gone_kept);
         stay_cleanup(&f);
     }
 }

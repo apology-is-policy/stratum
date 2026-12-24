@@ -584,6 +584,15 @@ typedef struct {
     uint32_t        n;
 } stratumd_inflight;
 
+/* A written /ctl/halt, its commit done. The accept loops see the flag within their
+ * 200 ms, as they see a signal's. The event log ends with the daemon, so who asked is
+ * said here. */
+static void ask_to_stop(void *stop_flag, uid_t by)
+{
+    fprintf(stderr, "stratumd: /ctl/halt from uid %u, all is committed: stopping\n", (unsigned)by);
+    atomic_store_explicit((atomic_bool *)stop_flag, true, memory_order_release);
+}
+
 static stratumd_inflight g_fs_inflight  = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0u };
 static stratumd_inflight g_ctl_inflight = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0u };
 
@@ -2285,6 +2294,8 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
         (void)stm_ctl_set_system_uid(ctl, opts->system_uid);
         (void)stm_ctl_set_corvus_socket(ctl, opts->corvus_unwrap_socket,
                                           0, 0, 0);
+        if (opts->stop_flag)
+            (void)stm_ctl_set_halt(ctl, ask_to_stop, opts->stop_flag);
 
         /* S5-PRE-A: attach pool + scrub so /ctl/pools/<uuid>/ becomes
          * non-empty (devices/, scrub, metrics). The pool pointer is
