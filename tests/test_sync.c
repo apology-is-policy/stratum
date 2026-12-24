@@ -18,6 +18,7 @@
 #include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
 #include <stratum/btnode.h>
+#include <stratum/cas.h>
 #include <stratum/crypto.h>
 #include <stratum/dataset.h>
 #include <stratum/keyfile.h>
@@ -134,6 +135,25 @@ static void make_fresh_pool(stm_bdev *d, stm_alloc **out_a, stm_sync **out_s,
 }
 
 /* Tear down a pool handle triple. */
+/* The root as two values, which the tests below pass around. */
+static stm_status tsa_root(const stm_alloc *a, uint64_t *paddr, uint8_t csum[32])
+{
+    stm_tree_image_root r;
+    stm_status s = stm_alloc_get_tree_root(a, &r);
+    if (s != STM_OK) return s;
+    *paddr = r.paddr;
+    if (csum) memcpy(csum, r.csum, 32);
+    return STM_OK;
+}
+
+static stm_status tsa_load(stm_alloc *a, uint64_t paddr, uint64_t gen,
+                          const uint8_t csum[32])
+{
+    stm_tree_image_root r = { .paddr = paddr, .gen = gen };
+    memcpy(r.csum, csum, 32);
+    return stm_alloc_load(a, &r);
+}
+
 static void teardown(stm_alloc *a, stm_sync *s, stm_pool *p)
 {
     stm_sync_close(s);
@@ -461,7 +481,7 @@ STM_TEST(sync_mount_gen_bump) {
 
 STM_TEST(sync_alloc_state_survives_mount) {
     /* Reserves made before commit + close are visible after mount
-     * via the uberblock's ub_alloc_root → stm_alloc_load_tree_at. */
+     * via the uberblock's ub_alloc_root → stm_alloc_load. */
     make_tmp("persist");
     stm_bdev *d = open_fresh_device();
     stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
@@ -1020,7 +1040,7 @@ STM_TEST(sync_ub_alloc_root_matches_tree) {
     STM_ASSERT_OK(stm_sync_commit(s));
 
     uint64_t tree_root = 0;
-    STM_ASSERT_OK(stm_alloc_get_tree_root(a, &tree_root, NULL));
+    STM_ASSERT_OK(tsa_root(a, &tree_root, NULL));
 
     stm_sync_info info;
     STM_ASSERT_OK(stm_sync_info_get(s, &info));
@@ -1294,7 +1314,7 @@ STM_TEST(sync_tamper_tree_node_surfaces_on_mount) {
      * PRE-tamper BLAKE3 of the node. On remount:
      *   - ub_csum validates (we didn't touch the UB).
      *   - ub_merkle_root recompute matches (we didn't touch UB fields).
-     *   - stm_alloc_load_tree_at reads the tree root, computes its
+     *   - stm_alloc_load reads the tree root, computes its
      *     self-csum, compares against expected (from bp_csum) — FAILS. */
     make_tmp("tamper_node");
     stm_bdev *d = open_fresh_device();
@@ -1324,7 +1344,7 @@ STM_TEST(sync_tamper_tree_node_surfaces_on_mount) {
     tamper_byte_at(g_tmp_path, tree_byte_off, 0x7Fu);
 
     /* Remount — stm_sync_open must reject via the tree-load Merkle
-     * gate in stm_alloc_load_tree_at. */
+     * gate in stm_alloc_load. */
     stm_bdev_open_opts opts = stm_bdev_open_opts_default();
     stm_bdev *d2 = NULL;
     STM_ASSERT_OK(stm_bdev_open(g_tmp_path, &opts, &d2));
@@ -1511,7 +1531,7 @@ STM_TEST(sync_mount_claim_advances_durable_gen) {
     unlink(g_tmp_path);
 }
 
-/* R9 P3-5 regression: stm_alloc_load_tree_at refuses without a
+/* R9 P3-5 regression: stm_alloc_load refuses without a
  * crypt ctx installed. Prior to P4-3b the function accepted any
  * caller; post-P4-3b it would decrypt metadata, which needs the
  * key. */
@@ -1527,7 +1547,7 @@ STM_TEST(sync_load_tree_at_without_crypt_ctx_rejected) {
 
     uint64_t root = 0;
     uint8_t root_csum[32] = { 0 };
-    STM_ASSERT_OK(stm_alloc_get_tree_root(a, &root, root_csum));
+    STM_ASSERT_OK(tsa_root(a, &root, root_csum));
     STM_ASSERT(root != 0);
 
     teardown(a, s, pool);
@@ -1538,7 +1558,7 @@ STM_TEST(sync_load_tree_at_without_crypt_ctx_rejected) {
     stm_alloc *a2 = NULL;
     STM_ASSERT_OK(stm_alloc_open_blank(d, &a2));
     /* Deliberately skip stm_alloc_set_crypt_ctx. */
-    STM_ASSERT_ERR(stm_alloc_load_tree_at(a2, root, /*gen=*/ 1, root_csum),
+    STM_ASSERT_ERR(tsa_load(a2, root, /*gen=*/ 1, root_csum),
                    STM_EINVAL);
 
     stm_alloc_close(a2);
@@ -1565,7 +1585,7 @@ STM_TEST(sync_verify_detects_tree_tamper) {
     STM_ASSERT_OK(stm_alloc_verify(a));
 
     uint64_t root = 0;
-    STM_ASSERT_OK(stm_alloc_get_tree_root(a, &root, NULL));
+    STM_ASSERT_OK(tsa_root(a, &root, NULL));
     STM_ASSERT(root != 0);
 
     /* Tamper the on-disk tree root while the pool is open. The
@@ -2145,6 +2165,88 @@ STM_TEST(sync_cf4b_inject_fail_then_retry) {
 }
 
 
+typedef struct {
+    uint64_t at[512];           /* where the device was written */
+    size_t   n;
+    uint32_t nodes, stale;      /* of the images; and those not written there */
+} retry_writes;
+
+static void retry_saw(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    retry_writes *w = ctx;
+    (void)len;
+    if (!is_write) return;
+    STM_ASSERT(w->n < sizeof w->at / sizeof w->at[0]);
+    w->at[w->n++] = offset;
+}
+
+static void retry_node(void *ctx, uint64_t paddr, uint32_t nblocks)
+{
+    retry_writes *w = ctx;
+    (void)nblocks;
+    w->nodes++;
+    for (size_t i = 0; i < w->n; i++)
+        if (w->at[i] == stm_paddr_offset(paddr) * STM_UB_SIZE) return;
+    w->stale++;
+}
+
+/* A barrier that failed may have lost any node written before it. Once somebody
+ * answers for that, the commit's retry names no node it has not written itself:
+ * not on a fresh pool, whose retry keeps to its first final once that was
+ * begun, nor on another. The device fails at each operation of the commit in
+ * turn until it is the barrier. */
+STM_TEST(sync_a_retry_after_a_lost_barrier_writes_its_images_again) {
+    for (int fresh = 0; fresh < 2; fresh++) {
+        bool lost = false;
+        for (int64_t k = 1; !lost; k++) {
+            STM_ASSERT(k < 60);
+            make_tmp("lost_barrier");
+            stm_bdev *d = open_fresh_device();
+            stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+            make_fresh_pool(d, &a, &s, &pool);
+            if (!fresh) STM_ASSERT_OK(stm_sync_commit(s));
+
+            uint64_t snap = 0, block = 0;
+            const uint8_t hash[STM_CAS_HASH_LEN] = { 0x17 };
+            STM_ASSERT_OK(stm_snapshot_create(stm_sync_snapshot_index(s), 1, "s",
+                                              0, 0, NULL, 0, &snap));
+            STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &block));
+            STM_ASSERT_OK(stm_cas_insert(stm_sync_cas_index(s), hash, &block, 1,
+                                         4096, 0));
+
+            stm_bdev_inject_fail_after(d, k);
+            STM_ASSERT_TRUE(stm_sync_commit(s) != STM_OK);
+            stm_bdev_inject_fail_after(d, 0);
+            stm_status cs = stm_sync_commit(s);
+            if (cs != STM_OK) {
+                STM_ASSERT_ERR(cs, STM_EIO);
+                lost = true;
+                stm_bdev_flush_loss_known(d);
+                static retry_writes w;
+                memset(&w, 0, sizeof w);
+                const stm_bdev_io_observer o = { .fn = retry_saw, .ctx = &w };
+                stm_bdev_set_io_observer_for_test(d, &o);
+                STM_ASSERT_OK(stm_sync_commit(s));
+                stm_bdev_set_io_observer_for_test(d, NULL);
+                /* The snapshots are marked inside a pass alone. */
+                STM_ASSERT_OK(stm_bootstrap_reconcile_begin(stm_alloc_bootstrap(a)));
+                STM_ASSERT_OK(stm_snapshot_index_reconcile_mark(
+                    stm_sync_snapshot_index(s), stm_alloc_bootstrap(a),
+                    retry_node, &w));
+                stm_bootstrap_reconcile_abort(stm_alloc_bootstrap(a));
+                STM_ASSERT_OK(stm_cas_index_reconcile_mark(
+                    stm_sync_cas_index(s), retry_node, &w));
+                STM_ASSERT_OK(stm_alloc_reconcile_mark(a, retry_node, &w));
+                STM_ASSERT_EQ(w.nodes, 3u);
+                STM_ASSERT_EQ(w.stale, 0u);
+            }
+            teardown(a, s, pool);
+            stm_bdev_close(d);
+            unlink(g_tmp_path);
+        }
+    }
+}
+
 /* o1c round 1 F1: one read error on the newest uberblock's slot at mount
  * used to roll the pool back one acknowledged commit (the scan skipped the
  * slot, the open's claim then overwrote it). The pool: 'A' at gen 1, 'B'
@@ -2476,6 +2578,61 @@ STM_TEST(sync_mount_refuses_a_fallen_back_bitmap_it_could_not_reconcile) {
     unlink(g_tmp_path);
 }
 
+
+/* An allocator's handle kept over a session holds that session's last frees,
+ * and the reconcile says which of them stand. One read error at each read of
+ * the open in turn: none may succeed over such a handle with the pass not
+ * completed. A handle opened anew holds none, and there the mount goes on
+ * without the pass, as it did. */
+STM_TEST(sync_open_over_a_kept_allocator_completes_its_reconcile) {
+    stm_bootstrap_stats built;
+    sync_f4_build("keptwalk", &built);
+    unsigned without[2] = { 0, 0 };
+    for (int kept = 0; kept < 2; kept++) {
+        bool reached_end = false;
+        for (int64_t n = 1; n <= 4000 && !reached_end; n++) {
+            stm_bdev *d = open_fresh_device();
+            stm_alloc *a = NULL;
+            stm_sync *s = NULL;
+            STM_ASSERT_OK(stm_alloc_open_blank(d, &a));
+            stm_pool *pool = make_test_pool(d);
+            STM_ASSERT_OK(stm_sync_open(pool, a, make_wk(), NULL, NULL, &s));
+            uint8_t buf[4096];
+            memset(buf, (int)(n & 0x7f), sizeof buf);
+            STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 10u, 0u, buf, sizeof buf));
+            STM_ASSERT_OK(stm_sync_commit(s));
+            stm_sync_close(s);
+            s = NULL;
+            if (!kept) {
+                stm_alloc_close(a);
+                a = NULL;
+                STM_ASSERT_OK(stm_alloc_open_blank(d, &a));
+            }
+            stm_bootstrap_stats st;
+            STM_ASSERT_OK(stm_bootstrap_stats_get(stm_alloc_bootstrap(a), &st));
+            STM_ASSERT_EQ(st.pending_nodes > 0u, kept == 1);
+            STM_ASSERT(!stm_bootstrap_bitmap_unconfirmed(stm_alloc_bootstrap(a)));
+            stm_bdev_inject_read_fail_after(d, n);
+            stm_status o = stm_sync_open(pool, a, make_wk(), NULL, NULL, &s);
+            reached_end = stm_bdev_inject_read_fired_count(d) == 0;
+            stm_bdev_inject_read_fail_after(d, 0);
+            if (reached_end) STM_ASSERT_OK(o);
+            if (o == STM_OK) {
+                if (stm_sync_reconcile_status(s) != STM_OK) without[kept]++;
+                stm_sync_close(s);
+            }
+            stm_pool_close(pool);
+            stm_alloc_close(a);
+            stm_bdev_close(d);
+        }
+        STM_ASSERT(reached_end);
+    }
+    fprintf(stderr, "  info: opens without the pass: anew %u, kept %u\n",
+            without[0], without[1]);
+    STM_ASSERT(without[0] > 0u);
+    STM_ASSERT_EQ(without[1], 0u);
+    unlink(g_tmp_path);
+}
 
 STM_TEST(sync_bootstrap_open_says_when_it_cannot_confirm_the_bitmap) {
     stm_bootstrap_stats built;

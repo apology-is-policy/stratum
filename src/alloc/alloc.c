@@ -56,7 +56,7 @@
 #include <stratum/btnode.h>
 #include <stratum/btree.h>
 #include <stratum/btree_store.h>
-#include <stratum/tree_home.h>
+#include <stratum/tree_image.h>
 #include <stratum/crypto.h>
 #include <stratum/sdarray.h>
 #include <stratum/super.h>
@@ -154,49 +154,14 @@ struct stm_alloc {
      * than 2 and none since leaves such a gap. Kept out of the room. */
     uint64_t        singletons;
 
-    /* Chunk 5d: most-recently-persisted tree root paddr. 0 if no tree
-     * has been committed yet. */
-    uint64_t        current_tree_root;
-    stm_tree_home   home;       /* that tree, node by node */
-
-    /* P4-3b: gen at which current_tree_root's nodes were serialized.
-     * Needed to reconstruct the AEAD nonce when that tree is read back
-     * (stm_alloc_verify). Set by stm_alloc_load_tree_at to
-     * root_gen (= ub_gen at mount). Updated by stm_alloc_commit to
-     * the committed_gen after a successful serialize. Meaningless
-     * when current_tree_root == 0. */
-    uint64_t        current_tree_gen;
-
-    /* P4-1: BLAKE3-256 self-csum of the root node at current_tree_root.
-     * All-zero when current_tree_root == 0. Exposed via
-     * stm_alloc_get_tree_root so sync_commit can put it into
-     * ub_alloc_root.bp_csum and propagate into ub_merkle_root. */
-    uint8_t         current_tree_csum[32];
-
-    /* A flush since that tree was written passed (stm_alloc_tree_confirmed),
-     * or it was loaded. The last one that was so, while it is not, and the
-     * flushes the device had lost when it was written: stm_alloc_tree_undo. */
-    bool            tree_sure;
-    uint64_t        tree_losses;
-    uint64_t        sure_root, sure_gen;
-    uint8_t         sure_csum[32];
-
-    /* P4-3b: per-pool metadata AEAD context. Installed by sync
-     * (stm_alloc_set_crypt_ctx) before the first commit / tree
-     * load. `crypt_key_present` guards stm_alloc_commit and
-     * stm_alloc_load_tree_at — both refuse to proceed without a
-     * configured key, so we fail fast rather than writing
-     * unencrypted metadata. */
-    uint8_t         crypt_key[32];
-    uint64_t        crypt_pool_uuid[2];
-    uint64_t        crypt_device_uuid[2];
-    bool            crypt_key_present;
-
-    /* R7c P2-5: set by reserve/free/ref; cleared on commit. When
-     * commit runs with !tree_dirty and a root already on disk, the
-     * free + serialize of the tree is skipped — bootstrap_commit
-     * still runs to persist bootstrap-internal state. */
-    bool            tree_dirty;
+    /* `tree` on the disk, record for record, in the device's own bootstrap
+     * pool. What inserts, changes or deletes an entry of `tree` touches its
+     * key here. */
+    stm_tree_image      image;
+    stm_btree_crypt_ctx cx;         /* metadata_key is NULL until set */
+    uint8_t             crypt_key[32];
+    const uint8_t      *each_val;   /* the entry alloc_each stands at */
+    uint8_t             rec[8];     /* alloc_record's answer */
 
     /* Starts of ranges reserved this commit as a whole free run: giving
      * one back restores a run, which no unreserve may otherwise cut. */
@@ -398,6 +363,8 @@ stm_status stm_alloc_stats_scan_for_test(const stm_alloc *a,
  * holds a->lock, or is the close path (which holds the
  * single-threaded-close contract from R7b-P3-6). No _locked suffix
  * since both call sites are legitimate. */
+static const stm_tree_image_source ALLOC_SRC;
+
 static void accel_free(stm_alloc *a)
 {
     stm_sdarray_free(a->accel_sda);
@@ -676,6 +643,7 @@ static stm_alloc *alloc_new(stm_bdev *d,
     a->serial            = atomic_fetch_add_explicit(&next_serial, 1,
                                                      memory_order_relaxed);
     a->next_barrier_token = 1;
+    stm_tree_image_init(&a->image, &ALLOC_SRC, a, STM_TREE_IMAGE_ID_ALLOC);
     a->data_first_block  = data_first;
     a->data_last_block   = data_last;
     a->data_total_blocks = data_last - data_first + 1;
@@ -771,6 +739,12 @@ stm_status stm_alloc_open_blank(stm_bdev *d, stm_alloc **out_alloc)
     return open_handle_bare(d, out_alloc);
 }
 
+/* No flush is open, and a crypt context is set or nothing has been written. */
+static void alloc_place_locked(stm_alloc *a)
+{
+    stm_tree_image_place(&a->image, a->boot, a->bdev, a->device_id, &a->cx);
+}
+
 stm_status stm_alloc_set_crypt_ctx(stm_alloc *a,
                                      const uint8_t *metadata_key,
                                      const uint64_t pool_uuid[2],
@@ -778,35 +752,85 @@ stm_status stm_alloc_set_crypt_ctx(stm_alloc *a,
 {
     if (!a || !metadata_key || !pool_uuid || !device_uuid) return STM_EINVAL;
     pthread_mutex_lock(&a->lock);
-    memcpy(a->crypt_key,         metadata_key, 32);
-    memcpy(a->crypt_pool_uuid,   pool_uuid,    sizeof a->crypt_pool_uuid);
-    memcpy(a->crypt_device_uuid, device_uuid,  sizeof a->crypt_device_uuid);
-    a->crypt_key_present = true;
+    /* A flush that a session before this one left open ends here. */
+    stm_tree_image_abort(&a->image);
+    memcpy(a->crypt_key, metadata_key, sizeof a->crypt_key);
+    a->cx.metadata_key = a->crypt_key;
+    memcpy(a->cx.pool_uuid,   pool_uuid,   sizeof a->cx.pool_uuid);
+    memcpy(a->cx.device_uuid, device_uuid, sizeof a->cx.device_uuid);
+    alloc_place_locked(a);
     alloc_unlock(a);
     return STM_OK;
 }
 
-/* Build a stm_btree_crypt_ctx pointing at this alloc's stashed
- * key/uuids. Safe to call with the lock held; returned struct
- * references memory internal to `a` — do not pass it across a
- * stm_alloc_close boundary. Returns false if no key is installed. */
-static bool build_crypt_ctx_locked(const stm_alloc *a, stm_btree_crypt_ctx *out)
+/* ---- What the image asks (caller holds a->lock). ---- */
+
+static stm_status alloc_record(void *owner, const uint8_t *key,
+                               const void **out_val, size_t *out_len)
 {
-    if (!a->crypt_key_present) return false;
-    out->metadata_key = a->crypt_key;
-    memcpy(out->pool_uuid,   a->crypt_pool_uuid,   sizeof out->pool_uuid);
-    memcpy(out->device_uuid, a->crypt_device_uuid, sizeof out->device_uuid);
-    return true;
+    stm_alloc *a = owner;
+    *out_len = sizeof a->rec;
+    if (a->each_val) {              /* the scan it stands in holds the tree */
+        *out_val = a->each_val;
+        return STM_OK;
+    }
+    size_t len = 0;
+    *out_val = a->rec;
+    stm_status s = stm_btree_mt_lookup(a->tree, key, 8, a->rec, sizeof a->rec,
+                                       &len);
+    return s == STM_OK && len != sizeof a->rec ? STM_ECORRUPT : s;
 }
 
-/* P7-CAS-3 R51 P1-1: callback used by load_tree_at to rebuild the
+typedef struct {
+    stm_alloc  *a;
+    stm_status (*put)(void *ctx, const uint8_t *key);
+    void       *ctx;
+    stm_status  rc;
+} alloc_each_ctx;
+
+static int alloc_each_one(const void *key, size_t key_len, const void *value,
+                          size_t value_len, void *ctx_)
+{
+    alloc_each_ctx *c = ctx_;
+    if (key_len != 8 || value_len != sizeof c->a->rec) {
+        c->rc = STM_ECORRUPT;
+        return 1;
+    }
+    c->a->each_val = value;
+    c->rc = c->put(c->ctx, key);
+    c->a->each_val = NULL;
+    return c->rc != STM_OK;
+}
+
+static stm_status alloc_each(void *owner,
+                             stm_status (*put)(void *ctx, const uint8_t *key),
+                             void *ctx)
+{
+    alloc_each_ctx c = { .a = owner, .put = put, .ctx = ctx, .rc = STM_OK };
+    stm_status s = stm_btree_mt_scan(c.a->tree, NULL, 0, NULL, 0,
+                                     alloc_each_one, &c);
+    return s != STM_OK ? s : c.rc;
+}
+
+static uint64_t alloc_records(void *owner)
+{
+    const stm_alloc *a = owner;
+    return a->allocated_ranges + a->pending_count;
+}
+
+static const stm_tree_image_source ALLOC_SRC = {
+    .key_len = 8, .record = alloc_record, .each = alloc_each,
+    .count = alloc_records,
+};
+
+/* P7-CAS-3 R51 P1-1: callback used by a load to rebuild the
  * in-RAM pending_head from on-disk refcount=0 entries. Each tree
  * entry with refcount=0 is a PENDING range that was freed in some
  * prior gen but never swept (e.g., last cycle's auto-GC of a
  * refcount=0 CAS entry — the alloc_free landed PENDING in RAM,
- * alloc_commit persisted the tree state with refcount=0, but the
+ * the commit persisted the tree state with refcount=0, but the
  * pending_head entry was lost on unmount). Without this rebuild
- * pass, `stm_alloc_commit`'s sweep walks an empty pending_head and
+ * pass, `stm_alloc_flush`'s sweep walks an empty pending_head and
  * never reclaims the on-disk PENDING entries — a cross-mount leak.
  *
  * `free_gen = root_gen` is the natural choice: the entry was at
@@ -883,26 +907,18 @@ static void pending_entries_free(pending_entry *e)
     }
 }
 
-stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
-                                    uint64_t root_gen,
-                                    const uint8_t expected_root_csum[32])
+static int alloc_load_one(const void *key, size_t key_len, const void *value,
+                          size_t value_len, void *ctx)
 {
-    if (!a) return STM_EINVAL;
-    if (root_paddr == 0) return STM_OK;   /* no tree to load */
-    /* R8-P1-2: require non-NULL csum. Accepting NULL would leave
-     * `current_tree_csum = zeros` and `tree_dirty = false`; the
-     * next commit would skip the tree rewrite path and hand a
-     * zeros bp_csum to sync_commit. The subsequent mount would
-     * compute a merkle_root over those zeros (matching the stored
-     * one from the same commit), but then fail the tree-load Merkle
-     * check against the REAL root-node's hash — wedging the pool
-     * permanently. Production callers (stm_sync_open) always supply
-     * ub_alloc_root.bp_csum; enforce. */
-    if (!expected_root_csum) return STM_EINVAL;
+    return stm_btree_mt_insert(ctx, key, key_len, value, value_len) != STM_OK;
+}
+
+stm_status stm_alloc_load(stm_alloc *a, const stm_tree_image_root *root)
+{
+    if (!a || !root || root->paddr == 0) return STM_EINVAL;
 
     pthread_mutex_lock(&a->lock);
-    stm_btree_crypt_ctx cx;
-    if (!build_crypt_ctx_locked(a, &cx)) {
+    if (!a->cx.metadata_key) {
         alloc_unlock(a);
         return STM_EINVAL;    /* no key installed — mandatory in v2 */
     }
@@ -916,16 +932,13 @@ stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
         alloc_unlock(a);
         return s;
     }
-    stm_tree_home_begin(&a->home, a->boot, a->bdev, a->device_id);
-    s = stm_btree_store_deserialize(loaded, root_paddr, root_gen,
-                                    expected_root_csum,
-                                    &STM_TREE_HOME_LOAD_VT, &a->home, &cx);
+    s = stm_tree_image_load(&a->image, root, alloc_load_one, loaded);
     /* The pending list and the counters are taken from the tree read before
      * anything of the handle's is replaced: an entry that cannot be right, or
      * no memory for one more, fails the load and changes nothing.
      *
      * P7-CAS-3 R51 P1-1: the pending ranges are the refcount=0 entries.
-     * alloc_commit's sweep walks the list only, and could not reclaim a range
+     * The flush's sweep walks the list only, and could not reclaim a range
      * that survived a prior unmount (one freed by that cycle's auto-GC sweep,
      * persisted as refcount=0, its in-RAM entry lost). */
     pending_entry *pending = NULL;
@@ -933,7 +946,7 @@ stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
     uint64_t allocated_blocks = 0, allocated_ranges = 0;
     alloc_pending_rebuild_ctx rctx = {
         .head       = &pending,
-        .root_gen   = root_gen,
+        .root_gen   = root->gen,
         .count_out  = &n_pending,
         .blocks_out = &pending_blocks,
         .seq_io     = &a->pending_seq,
@@ -948,6 +961,9 @@ stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
                               alloc_pending_rebuild_cb, &rctx);
     if (s == STM_OK) s = rctx.err;
     if (s != STM_OK) {
+        /* A tree refused is not the image of what the handle holds. */
+        stm_tree_image_close(&a->image);
+        alloc_place_locked(a);
         pending_entries_free(pending);
         stm_btree_mt_free(loaded);
         alloc_unlock(a);
@@ -956,7 +972,6 @@ stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
 
     stm_btree_mt_free(a->tree);
     a->tree = loaded;
-    stm_tree_home_take_loaded(&a->home);
     pending_entries_free(a->pending_head);
     a->pending_head     = pending;
     a->pending_count    = n_pending;
@@ -968,12 +983,6 @@ stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
         rctx.singletons++;
     a->singletons = rctx.singletons;
     a->whole_n    = 0;      /* reserves the tree read does not have */
-    a->current_tree_root = root_paddr;
-    a->current_tree_gen  = root_gen;
-    memcpy(a->current_tree_csum, expected_root_csum, 32);
-    a->tree_sure = true;
-    /* A loaded tree is NOT dirty — on-disk matches RAM. */
-    a->tree_dirty = false;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     alloc_check_counters_locked(a, "load");
 #endif
@@ -983,15 +992,12 @@ stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
     return STM_OK;
 }
 
-stm_status stm_alloc_get_tree_root(const stm_alloc *a,
-                                     uint64_t *out_root_paddr,
-                                     uint8_t out_root_csum[32])
+stm_status stm_alloc_get_tree_root(const stm_alloc *a, stm_tree_image_root *out)
 {
-    if (!a || !out_root_paddr) return STM_EINVAL;
+    if (!a || !out) return STM_EINVAL;
     stm_alloc *ma = (stm_alloc *)a;
     pthread_mutex_lock(&ma->lock);
-    *out_root_paddr = a->current_tree_root;
-    if (out_root_csum) memcpy(out_root_csum, a->current_tree_csum, 32);
+    *out = a->image.durable;
     alloc_unlock(ma);
     return STM_OK;
 }
@@ -1003,18 +1009,8 @@ stm_status stm_alloc_reconcile_mark(stm_alloc *a,
 {
     if (!a || !fn) return STM_EINVAL;
     pthread_mutex_lock(&a->lock);
-    stm_tree_home_mark(&a->home, fn, ctx);
+    stm_tree_image_mark(&a->image, fn, ctx);
     alloc_unlock(a);
-    return STM_OK;
-}
-
-stm_status stm_alloc_get_tree_gen(const stm_alloc *a, uint64_t *out_root_gen)
-{
-    if (!a || !out_root_gen) return STM_EINVAL;
-    stm_alloc *ma = (stm_alloc *)a;
-    pthread_mutex_lock(&ma->lock);
-    *out_root_gen = a->current_tree_gen;
-    alloc_unlock(ma);
     return STM_OK;
 }
 
@@ -1023,16 +1019,16 @@ stm_status stm_alloc_open(stm_bdev *d, stm_alloc **out_alloc)
     /* R7d P0-1: `stm_alloc_open` is now an alias for
      * `stm_alloc_open_blank`. The previous auto-load-from-user_data
      * path created a divergence window — a crash between
-     * stm_alloc_commit (which wrote user_data) and stm_sync_commit
+     * the allocator's commit (which wrote user_data) and stm_sync_commit
      * (which writes ub_alloc_root) would leave the two sources
      * disagreeing on "which tree is live." stm_alloc_open reading
      * user_data would then return an un-published tree.
      *
      * All production callers use stm_sync_open (which reads
      * ub_alloc_root from the uberblock and calls
-     * stm_alloc_load_tree_at). Tests that want a rehydrated
+     * stm_alloc_load). Tests that want a rehydrated
      * allocator without going through stm_sync must call
-     * stm_alloc_load_tree_at explicitly. */
+     * stm_alloc_load explicitly. */
     return open_handle_bare(d, out_alloc);
 }
 
@@ -1046,24 +1042,17 @@ stm_status stm_alloc_set_device_id(stm_alloc *a, uint16_t device_id)
     if (!a) return STM_EINVAL;
     if (device_id >= STM_POOL_DEVICES_MAX) return STM_EINVAL;
     pthread_mutex_lock(&a->lock);
-    /* R15 F3 P1: reject if any tree mutation (reserve/free/ref/commit)
-     * has already fired, or if a tree's been loaded from disk. The
-     * returned-paddr stream must be internally consistent — every
-     * paddr has the same top-16 device bits, matching what free /
-     * lookup expect. Changing device_id AFTER reserves would leave
-     * existing in-tree paddrs stamped under the OLD device_id, then
-     * free/lookup/ref calls with the NEW device_id would reject them
-     * via the device-mismatch check, leaking the entries in the tree.
-     * Better to refuse the transition loudly.
-     *
-     * tree_dirty covers reserve / free / ref; current_tree_root != 0
-     * covers load_tree_at (mount-time rehydrate). Together they
-     * cover every code path that produces or observes a paddr. */
-    if (a->tree_dirty || a->current_tree_root != 0) {
+    /* R15 F3 P1: refuse once an entry is there, or a tree of this handle's was
+     * written or read. Every paddr handed out has the id in its top 16 bits,
+     * and free, ref and lookup refuse one that has another: an entry made
+     * under the old id could not be given back. */
+    if (a->allocated_ranges != 0 || a->pending_count != 0 || a->image.open ||
+        a->image.durable.paddr != 0) {
         alloc_unlock(a);
         return STM_EBUSY;
     }
     a->device_id = device_id;
+    alloc_place_locked(a);
     alloc_unlock(a);
     return STM_OK;
 }
@@ -1119,7 +1108,7 @@ void stm_alloc_close(stm_alloc *a)
     free(a->whole_starts);
     if (a->pins) stm_btree_mt_free(a->pins);
     if (a->tree) stm_btree_mt_free(a->tree);
-    stm_tree_home_close(&a->home);
+    stm_tree_image_close(&a->image);
     if (a->boot) stm_bootstrap_close(a->boot);
     /* P4-3b: wipe key material. stm_ct_memzero is the compiler-
      * cannot-optimize-away variant; uuids are public so ordinary
@@ -1403,7 +1392,7 @@ static stm_status alloc_take_or_peek(stm_alloc *a, uint64_t nblocks,
         if (a->whole_n < a->whole_cap)
             a->whole_starts[a->whole_n++] = ctx.found_start;
     }
-    a->tree_dirty = true;
+    stm_tree_image_touch(&a->image, key_buf);
     accel_invalidate_locked(a);    /* new start_block added to the set */
     alloc_unlock(a);
     return STM_OK;
@@ -1579,7 +1568,7 @@ static stm_status alloc_unreserve(stm_alloc *a, uint64_t paddr, bool drain,
     if (drain)
         a->drain_inflight = a->drain_inflight > length
                           ? a->drain_inflight - length : 0;
-    a->tree_dirty = true;
+    stm_tree_image_touch(&a->image, key_buf);
     accel_invalidate_locked(a);
     alloc_unlock(a);
     return STM_OK;
@@ -1788,7 +1777,7 @@ stm_status stm_alloc_free(stm_alloc *a, uint64_t paddr, uint64_t free_gen)
         a->allocated_ranges -= 1;
     }
 
-    a->tree_dirty = true;
+    stm_tree_image_touch(&a->image, key_buf);
     alloc_unlock(a);
     return STM_OK;
 }
@@ -1841,7 +1830,7 @@ stm_status stm_alloc_ref(stm_alloc *a, uint64_t paddr)
 
     encode_val(length, refcount + 1, val_buf);
     s = stm_btree_mt_insert(a->tree, key_buf, 8, val_buf, 8);
-    if (s == STM_OK) a->tree_dirty = true;
+    if (s == STM_OK) stm_tree_image_touch(&a->image, key_buf);
 
     alloc_unlock(a);
     return s;
@@ -1985,165 +1974,78 @@ uint64_t stm_alloc_pending_unheld_blocks(const stm_alloc *a)
     return n;
 }
 
-stm_status stm_alloc_commit(stm_alloc *a, uint64_t committed_gen)
+/* Delete the PENDING entries whose free_gen < committed_gen (allocator.tla's
+ * Commit rule), but for those a hold keeps. */
+static stm_status alloc_sweep_locked(stm_alloc *a, uint64_t committed_gen)
 {
-    if (!a) return STM_EINVAL;
+    stm_status s = STM_OK;
+    bool any = false;
+    pending_entry **link = &a->pending_head;
+    while (*link) {
+        pending_entry *e = *link;
+        if (e->free_gen >= committed_gen || alloc_held_locked(a, e)) {
+            link = &e->next;
+            continue;
+        }
+        uint8_t key_buf[8];
+        encode_key(e->start_block, key_buf);
+        s = stm_btree_mt_delete(a->tree, key_buf, 8);
+        if (s == STM_ENOENT) s = STM_OK;
+        if (s != STM_OK) break;             /* the list still has the entry */
+        stm_tree_image_touch(&a->image, key_buf);
+        *link = e->next;
+        a->pending_count--;
+        a->pending_blocks -= e->length_blocks;
+        free(e);
+        any = true;
+    }
+    /* After a sweep that failed too, or lookups would answer for the set of
+     * starts it had (R7-P1-1). */
+    if (any) accel_invalidate_locked(a);
+    return s;
+}
 
+stm_status stm_alloc_flush(stm_alloc *a, uint64_t committed_gen,
+                           stm_tree_image_root *out)
+{
+    if (!a || !out) return STM_EINVAL;
     pthread_mutex_lock(&a->lock);
     a->whole_n = 0;
-
-    /* Sweep PENDING: delete tree entries whose free_gen < committed_gen
-     * (allocator.tla's Commit rule), unless a hold keeps them. */
-    bool swept_anything = false;
-    pending_entry **link = &a->pending_head;
-    pending_entry  *e    = a->pending_head;
-    while (e) {
-        pending_entry *next = e->next;
-        if (e->free_gen < committed_gen && !alloc_held_locked(a, e)) {
-            uint8_t key_buf[8];
-            encode_key(e->start_block, key_buf);
-            stm_status ds = stm_btree_mt_delete(a->tree, key_buf, 8);
-            if (ds != STM_OK && ds != STM_ENOENT) {
-                /* Catastrophic: can't delete from an in-RAM tree.
-                 * Stop sweep so caller can observe the error; PENDING
-                 * list still references the entry.
-                 *
-                 * R7-P1-1: if earlier iterations of the sweep did
-                 * modify the tree, the accel must be invalidated
-                 * before returning — otherwise it's stale-but-
-                 * "fresh" (accel_dirty=false, accel_count stale),
-                 * and subsequent is_allocated / lookup queries
-                 * disagree with the tree. Mark invalid so the next
-                 * query rebuilds. */
-                if (swept_anything) {
-                    a->tree_dirty = true;
-                    accel_invalidate_locked(a);
-                }
-                alloc_unlock(a);
-                return ds;
-            }
-            *link = next;
-            a->pending_count--;
-            a->pending_blocks -= e->length_blocks;
-            free(e);
-            swept_anything = true;
-        } else {
-            link = &e->next;
-        }
-        e = next;
-    }
-    if (swept_anything) {
-        a->tree_dirty = true;
-        accel_invalidate_locked(a);  /* deleted start_blocks from the set */
-    }
+    stm_status s = alloc_sweep_locked(a, committed_gen);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    alloc_check_counters_locked(a, "commit");
+    if (s == STM_OK) alloc_check_counters_locked(a, "commit");
 #endif
-
-    /* R7c P2-5: skip the tree rewrite when nothing logical has
-     * changed since the last commit. The bootstrap pool still
-     * commits (to advance its bitmap_gen and drain its own PENDING
-     * list), but we don't churn through free + serialize +
-     * user_data update for a quiescent tree. */
-    uint64_t new_root = a->current_tree_root;
-    uint64_t new_gen  = a->current_tree_gen;
-    uint8_t  new_csum[32];
-    memcpy(new_csum, a->current_tree_csum, 32);
-    bool     persist_tree = a->tree_dirty || a->current_tree_root == 0;
-    const uint64_t losses = stm_bdev_flush_losses(a->bdev);
-
-    if (persist_tree) {
-        /* P4-3b: encryption is mandatory. Refuse to proceed without a
-         * configured crypt ctx. stm_sync_create / stm_sync_open
-         * install it before the first commit; if we got here without
-         * it, sync was misused. */
-        stm_btree_crypt_ctx cx;
-        if (!build_crypt_ctx_locked(a, &cx)) {
-            alloc_unlock(a);
-            return STM_EINVAL;
-        }
-
-        stm_tree_home_begin(&a->home, a->boot, a->bdev, a->device_id);
-        stm_status fs = stm_tree_home_free_nodes(&a->home, committed_gen);
-        if (fs != STM_OK) {
-            alloc_unlock(a);
-            return fs;
-        }
-
-        stm_status ss = stm_btree_store_serialize(a->tree, committed_gen,
-                                                    /*tree_id=*/0,
-                                                    &STM_TREE_HOME_VT, &a->home, &cx,
-                                                    &new_root, new_csum);
-        if (ss != STM_OK) {
-            alloc_unlock(a);
-            return ss;
-        }
-        new_gen = committed_gen;
-
-        /* R7d P0-1: we no longer write the tree root into the bootstrap
-         * user_data slot. ub_alloc_root (set by stm_sync_commit) is the
-         * sole authoritative source. Two sources diverging on a
-         * mid-commit crash was a real correctness hazard. */
-    }
-
-    /* Commit the bootstrap pool — persists bitmap + (if we wrote it)
-     * new user_data. */
-    stm_status s = stm_bootstrap_commit(a->boot, committed_gen);
-    if (s != STM_OK && persist_tree)
-        /* The retry reserves anew: these would be claimed for good. */
-        (void)stm_tree_home_free_fresh(&a->home, committed_gen);
-    if (s == STM_OK) {
-        if (persist_tree) {
-            if (a->tree_sure || a->current_tree_root == 0) {
-                stm_tree_home_keep(&a->home);
-                a->sure_root = a->current_tree_root;
-                a->sure_gen  = a->current_tree_gen;
-                memcpy(a->sure_csum, a->current_tree_csum, 32);
-            }
-            a->tree_sure   = false;
-            a->tree_losses = losses;
-            stm_tree_home_take(&a->home);
-        }
-        a->current_tree_root = new_root;
-        a->current_tree_gen  = new_gen;
-        memcpy(a->current_tree_csum, new_csum, 32);
-        a->tree_dirty        = false;
-    }
-
+    if (s == STM_OK)
+        s = a->cx.metadata_key ? stm_tree_image_flush(&a->image, committed_gen, out)
+                               : STM_EINVAL;
     alloc_unlock(a);
     return s;
 }
 
-void stm_alloc_tree_confirmed(stm_alloc *a)
+stm_status stm_alloc_finalize(stm_alloc *a)
+{
+    if (!a) return STM_EINVAL;
+    pthread_mutex_lock(&a->lock);
+    /* A device left out of the commit has none open. */
+    stm_status s = a->image.open ? stm_tree_image_finalize(&a->image) : STM_OK;
+    alloc_unlock(a);
+    return s;
+}
+
+void stm_alloc_abort(stm_alloc *a)
 {
     if (!a) return;
     pthread_mutex_lock(&a->lock);
-    a->tree_sure = true;
+    stm_tree_image_abort(&a->image);
     alloc_unlock(a);
 }
 
-stm_status stm_alloc_tree_undo(stm_alloc *a, uint64_t free_gen, bool left_out)
+void stm_alloc_keep(stm_alloc *a)
 {
-    if (!a) return STM_EINVAL;
+    if (!a) return;
     pthread_mutex_lock(&a->lock);
-    stm_status s = STM_OK;
-    if (!a->tree_sure && a->current_tree_root != 0 &&
-        (left_out || stm_bdev_flush_losses(a->bdev) != a->tree_losses)) {
-        /* First: a free that finds no memory leaves some of the tree's nodes
-         * freed, and it must not stay the one named. Dirty, the next commit
-         * writes another, whatever the caller does then. */
-        a->tree_dirty = true;
-        s = stm_tree_home_free_nodes(&a->home, free_gen);
-        if (s == STM_OK) {
-            stm_tree_home_back(&a->home);
-            a->current_tree_root = a->sure_root;
-            a->current_tree_gen  = a->sure_gen;
-            memcpy(a->current_tree_csum, a->sure_csum, 32);
-            a->tree_sure = true;
-        }
-    }
+    stm_tree_image_keep(&a->image);
     alloc_unlock(a);
-    return s;
 }
 
 /* ========================================================================= */
@@ -2154,7 +2056,7 @@ uint64_t stm_alloc_pending_blocks(const stm_alloc *a)
 {
     if (!a) return 0;
     /* Cast away const for the mutex: pending_blocks is an O(1) counter
-     * maintained under a->lock (stm_alloc_free ++, stm_alloc_commit
+     * maintained under a->lock (stm_alloc_free ++, stm_alloc_flush
      * sweep --). We read it, we do not mutate. */
     stm_alloc *ma = (stm_alloc *)a;
     pthread_mutex_lock(&ma->lock);
@@ -2292,25 +2194,19 @@ stm_status stm_alloc_verify(const stm_alloc *a)
     stm_alloc *ma = (stm_alloc *)a;
     pthread_mutex_lock(&ma->lock);
 
-    /* No tree committed yet: trivially clean. */
-    if (a->current_tree_root == 0) {
-        alloc_unlock(ma);
-        return STM_OK;
-    }
-
-    stm_btree_crypt_ctx cx;
-    if (!build_crypt_ctx_locked(a, &cx)) {
-        alloc_unlock(ma);
-        return STM_EINVAL;
-    }
-
-    stm_tree_home home = { 0 };
-    stm_tree_home_begin(&home, a->boot, a->bdev, a->device_id);
-    stm_status s = stm_btree_store_verify(a->current_tree_root,
-                                            a->current_tree_gen,
-                                            a->current_tree_csum,
-                                            &STM_TREE_HOME_VT, &home, &cx);
+    stm_status s = a->cx.metadata_key ? stm_tree_image_verify(&a->image)
+                 : a->image.durable.paddr == 0 ? STM_OK : STM_EINVAL;
     alloc_unlock(ma);
+    return s;
+}
+
+stm_status stm_alloc_check(stm_alloc *a, bool *out_same)
+{
+    if (!a || !out_same) return STM_EINVAL;
+    pthread_mutex_lock(&a->lock);
+    stm_status s = a->cx.metadata_key ? stm_tree_image_check(&a->image, out_same)
+                                      : STM_EINVAL;
+    alloc_unlock(a);
     return s;
 }
 

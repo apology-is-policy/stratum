@@ -211,8 +211,8 @@ single-threaded `stm_btree` into AEAD-encrypted on-disk nodes.
   that fails frees every node it had reserved.
 - `crypt.c` — nonce + AD builders.
 - `tree_home.c` (`include/stratum/tree_home.h`) — where the tree of an
-  index that holds its whole content in RAM lives: the allocator
-  and the key schema. It is their vtable over one device's bootstrap pool and the list
+  index that holds its whole content in RAM lives: the key schema's.
+  It is the store's vtable over one device's bootstrap pool and the list
   of the committed tree's nodes, taken as a load reads each and a commit
   reserves each. A commit frees the tree it replaces from that list, and
   the mount's reconcile marks from it, so neither reads the old tree: a
@@ -265,7 +265,7 @@ Spec-to-code:
 | `test_btree_lf` | 26 | INSERT / DELETE / BASE delta chain; CAS contention; helping consolidation; multi-leaf concurrent stress; SPLIT 3-CAS protocol; MERGE 4-CAS protocol; MERGE-then-reinsert; rightmost-merge edge cases; bounded stress under TSan; observability accessors under EBR. The long stress variant runs `STM_BT_LF_LONG_SEC` seconds (default 2s; operators run hours). |
 | `test_btnode` | 20 | On-disk 4 KiB node encoding: leaf entry layout, internal pivot layout, common header, csum/AEAD-tag slot. |
 | `test_btree_store` | 19 | AEAD-encrypted tree serialize + verify + Merkle walk; tampered ciphertext detected; tampered paddr detected; cross-pool key refuses. The plaintext form: byte for byte the leaf encoding, two levels, the largest tree; a stopped load reads no later leaf; a shape or a key order no serialize writes refuses; a failed serialize frees each node it reserved. |
-| `test_tree_home` | 29 | Each index with a tree home but the key schema (its own suite has such cases), and an allocator on a second device: a commit over a tree whose root no longer reads goes through and frees every node of it, after a load too; a commit failing at each of its writes in turn, over one leaf and over several nodes, keeps the tree it had, and its retry leaves one tree in the pool, an allocator's at a later gen with no other unit free too; a commit whose free of the old tree is refused gives back the new one; a load after a failed one names the tree's nodes once; a load over a commit that failed after the index's own takes back the frees of the tree it reads; an allocator's commit undone names the tree before it, its nodes in use through the bootstrap's later commits, and the content is written by the next; one whose undo fails half way names neither tree again; one whose write a failing flush fell into is undone though nobody left the device out. After every commit the pool holds the nodes the index names, and no other. |
+
 
 ## Status
 

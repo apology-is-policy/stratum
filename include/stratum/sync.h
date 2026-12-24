@@ -23,7 +23,7 @@
  *                  fails). If quorum is not reached, commit aborts;
  *                  no flush occurs.
  *   Flush        — persist dirty data + new tree nodes. Driven by
- *                  stm_keyschema_commit + stm_alloc_commit (each at
+ *                  stm_keyschema_commit + stm_alloc_flush (each at
  *                  gen=target_gen=auth+2). Per-block writes do not
  *                  require quorum — their durability is anchored by
  *                  the final UB referencing them.
@@ -280,7 +280,7 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  *     Otherwise the open fails STM_EQUORUM, or, when no device confirmed
  *     it and none answered read-only, the error a device returned.
  *   - if the uberblock carries a valid `ub_alloc_root`, calls
- *     stm_alloc_load_tree_at(a, paddr) to rehydrate the tree.
+ *     stm_alloc_load(a, root) to rehydrate the tree.
  *
  * `a` must be opened via stm_alloc_open_blank (the allocator handle
  * starts with an empty tree; this function loads it from the
@@ -546,7 +546,7 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
  * stm_pool_begin_evacuation to empty it) or the
  * pool is opened again. Device 0 and one being evacuated cannot be taken out,
  * so for those it is the second. A device left out, or back, is named with the
- * last allocator tree of its own that a flush confirmed (stm_alloc_tree_undo),
+ * last allocator tree of its own that a commit landed with (stm_alloc_flush),
  * and the next commit that writes it brings that up to date.
  *
  * A roster change (specs/roster.tla, vote 164): the pool's live slots
@@ -600,7 +600,7 @@ stm_status stm_sync_scan_roster(stm_bdev *const devs[], size_t ndevs,
  * failed attempt's (OPEN-BUGS (av)).
  *
  * Known MVP caveat (R7d P0-2): a crash between the internal
- * stm_alloc_commit (which flushes bootstrap state) and the Phase 3
+ * bootstrap commit and the Phase 3
  * UB writes leaks bootstrap-pool bitmap bits for the tree nodes
  * written for the in-flight commit. The next mount picks the Phase
  * 1 reservation (CommitAtomic holds — orphan tree nodes are
@@ -977,11 +977,12 @@ uint64_t stm_sync_reconcile_freed_nodes(const stm_sync *s);
  * after loading the device's tree, before any reserve (the tree is all
  * it holds): orphans are reclaimed, and nodes of the tree a bitmap the
  * alloc's open could not confirm (stm_bootstrap_bitmap_unconfirmed)
- * marks free are taken back. A pass that does not complete fails the
- * attach, with the pass's error, only over such a bitmap. An alloc
- * carried over from an earlier session, not reopened, keeps the frees
- * its commits left pending allocated until a commit releases them, but
- * for those of the tree loaded, which a commit that failed left.
+ * marks free are taken back. An alloc carried over from an earlier
+ * session, not reopened, keeps the frees its commits left pending
+ * allocated until a commit releases them, but for those of the tree
+ * loaded: a commit that answered as failed and reached the devices all
+ * the same left them. A pass that does not complete fails the attach,
+ * with the pass's error, only over such a bitmap or such an alloc.
  *
  * Returns STM_EEXIST if a slot is already filled for device_id.
  * Returns STM_EINVAL on range / shape violations.

@@ -12,7 +12,8 @@ v37 each of them wrote its tree whole, in 128 KiB nodes, at every commit that
 found it changed (`btree_store`, `tree_home`). An image writes the 16 KiB nodes
 that changed, through the engine (`24-btree-engine.md`).
 
-All but the allocators have moved (v38). Those still write whole trees.
+All five have moved (v38). A device's allocator has its image in that device's
+own bootstrap pool, the other four in device 0's.
 
 ## 33.2 The parts
 
@@ -56,6 +57,11 @@ answers the same root if nothing was touched since. Its nodes were behind the
 commit's barrier. After every other failure they may not have reached the medium,
 and are written anew.
 
+A FAULTED device is written nothing, and has one copy of its allocator's tree,
+its own. The commit aborts what an attempt before left open there and names the
+durable root, which no commit since has freed a node of. The changes stay
+touched, and the device's next commit writes them.
+
 Each other flush that succeeds is followed by one of the two. The datasets' engines
 have the same three steps at the same places; the difference is that an engine
 that aborts has lost records, since it holds the only copy, and an image has not.
@@ -85,6 +91,7 @@ dataset ids end below it (STM_EOVERFLOW).
 | Suite | What it shows |
 |---|---|
 | `test_tree_image` | A commit writes only what was touched, a key touched twice once; a tree with a leaf that does not read is written anew; without memory at any step nothing is lost; a verify reads every node; and in 300 rounds of random changes, commits, failures at any write, damage and crashes the tree equals the records and the pool holds its nodes and no other. |
-| `test_alloc_roots`, `test_dataset`, `test_snapshot`, `test_cas_index` | The indexes on it (`05-bootstrap-alloc.md`, `12-dataset.md`, `13-snapshot.md`, `15-cas.md`): each kind of change alone in its commit, with every record compared after it. |
+| `test_alloc`, `test_alloc_roots`, `test_dataset`, `test_snapshot`, `test_cas_index` | The indexes on it (`05-bootstrap-alloc.md`, `12-dataset.md`, `13-snapshot.md`, `15-cas.md`): each kind of change alone in its commit, with every record compared after it. |
 | every suite that closes a pool | A test build compares each image with its index then (`stm_tree_image_check`), and ends the test when a record differs: a change that did not touch its key. |
+| `test_sync_multi` | A device left out of commits is named with a tree its medium has (`a_device_is_named_with_a_tree_its_medium_has`). |
 | `test_commit_cuts` | The power goes before any one write of two commits in a row: each time the pool mounts with what it held before that commit or with all of it, and goes on. |

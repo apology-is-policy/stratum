@@ -45,6 +45,7 @@ extern "C" {
 #define STM_TREE_IMAGE_ID_DATASETS     (STM_TREE_IMAGE_ID_MIN + 1u)
 #define STM_TREE_IMAGE_ID_SNAPSHOTS    (STM_TREE_IMAGE_ID_MIN + 2u)
 #define STM_TREE_IMAGE_ID_CAS          (STM_TREE_IMAGE_ID_MIN + 3u)
+#define STM_TREE_IMAGE_ID_ALLOC        (STM_TREE_IMAGE_ID_MIN + 4u)
 
 /* Keys sort as bytes: a number goes into one with its high byte first. */
 static inline void stm_tree_image_key_put(uint8_t *out, uint64_t v, size_t len)

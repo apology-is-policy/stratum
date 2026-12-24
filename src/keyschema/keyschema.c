@@ -76,7 +76,7 @@ struct stm_keyschema {
      * the same target_gen violate quorum.tla's ContentQuorumAtGen
      * invariant and in the worst case (3 retries, rotating
      * single-device successes) brick the pool with STM_EQUORUM at
-     * mount. Symmetric with stm_alloc_commit's R7c P2-5
+     * mount. Symmetric with stm_alloc_flush's R7c P2-5
      * optimization.
      *
      * Lifecycle:

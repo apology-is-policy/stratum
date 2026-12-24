@@ -42,8 +42,8 @@ target gen `G = auth + 2`:
 3. **Flush all metadata** at `G` (unchanged content + order):
    - keyschema commit
    - CAS auto-GC sweep (frees expired content-addressed entries)
-   - per-device alloc commit (writes the allocator tree; its internal
-     bootstrap commit records into the window)
+   - per-device alloc flush (writes what changed in the allocator tree), then
+     that device's bootstrap commit, which records into the window
    - alloc-roots, per-dataset M-engine cascade flush (inode / dirent / xattr /
      extent records — folded into `main_csum` since v30), dataset / snapshot /
      CAS / repair-log index commits.
@@ -138,7 +138,7 @@ the retry with `STM_EWEDGED` (regression: `test_crash_inject.c::r154_*`).
 An extent unlink / rmdir / overwriting-rename / truncate-shrink frees the
 file's data blocks: the free stamps each block `free_gen = current_gen = G`
 and moves it to the allocator's PENDING list (refcount 0). The sweep that
-returns PENDING to FREE runs inside `stm_alloc_commit` under the strict
+returns PENDING to FREE runs inside `stm_alloc_flush` under the strict
 `free_gen < committed_gen` predicate (R50 P2-1 crash-safety — a freed block is
 reusable only once a generation ≥ G is durable). So reclaiming G within a
 session needs a commit at a gen > G.

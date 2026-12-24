@@ -66,10 +66,7 @@ stm_status stm_bootstrap_size_for(uint64_t layout_bytes,
 
 stm_status stm_alloc_open      (stm_bdev *d, stm_alloc **out);   // alias
 stm_status stm_alloc_open_blank(stm_bdev *d, stm_alloc **out);
-stm_status stm_alloc_load_tree_at(stm_alloc *a,
-                                    uint64_t root_paddr,
-                                    uint64_t root_gen,
-                                    const uint8_t expected_root_csum[32]);
+stm_status stm_alloc_load(stm_alloc *a, const stm_tree_image_root *root);
 
 void stm_alloc_close(stm_alloc *a);
 
@@ -96,11 +93,12 @@ replaced included.
 
 `stm_alloc_open_blank` returns an allocator whose data-area tree is
 empty; the caller (usually `stm_sync_open`) then hydrates the tree
-via `stm_alloc_load_tree_at` using the bptr from the uberblock's
-`ub_alloc_root` (or, post-P5-3b, from the alloc-roots object).
+via `stm_alloc_load` from the root the alloc-roots object has for the
+device. A load takes the place of all the handle held; one that fails
+changes nothing in it.
 
-`stm_alloc_set_crypt_ctx` is mandatory before `load_tree_at` or
-`commit` — provides the AEAD key + UUIDs for encrypting / decrypting
+`stm_alloc_set_crypt_ctx` is mandatory before `load` or `flush`, and
+begins a session: a flush the last one left open is given up. It provides the AEAD key + UUIDs for encrypting / decrypting
 tree nodes. Production callers install this from the keyschema.
 
 ### Reserve / free / commit
@@ -111,21 +109,22 @@ stm_status stm_alloc_reserve(stm_alloc *a, uint64_t nblocks,
                               uint64_t *out_paddr);
 stm_status stm_alloc_free   (stm_alloc *a, uint64_t paddr, uint64_t free_gen);
 stm_status stm_alloc_ref    (stm_alloc *a, uint64_t paddr);
-stm_status stm_alloc_commit (stm_alloc *a, uint64_t committed_gen);
-// The tree _commit wrote is on the medium once a flush after it passed. Until
-// then _undo, before the next _commit, goes back to the last tree that was, if
-// the device lost a flush since or is left out of the commit naming it.
-void       stm_alloc_tree_confirmed(stm_alloc *a);
-stm_status stm_alloc_tree_undo(stm_alloc *a, uint64_t free_gen, bool left_out);
+stm_status stm_alloc_flush  (stm_alloc *a, uint64_t committed_gen,
+                              stm_tree_image_root *out);
+stm_status stm_alloc_finalize(stm_alloc *a);
+void       stm_alloc_abort  (stm_alloc *a);
+void       stm_alloc_keep   (stm_alloc *a);
 ```
 
 Reserve scans for the first gap ≥ `nblocks` and inserts a tree entry
 with refcount=1. Free decrements refcount: on reaching 0 the entry
 becomes PENDING (bitmap bit stays set, in-RAM list remembers
-`free_gen`). Ref bumps refcount (future snapshot support). Commit
+`free_gen`). Ref bumps refcount (future snapshot support). Flush
 sweeps every PENDING entry with `free_gen < committed_gen` that no
 hold keeps (below), deletes the tree entry, drops the PENDING list
-record, and persists the bootstrap pool state.
+record, and writes what changed in the tree since the last commit.
+The bootstrap pool's state is the caller's to commit, right after it.
+The other three end the flush, as `33-tree-image.md` has them.
 
 ### Holds (in RAM)
 
@@ -295,7 +294,11 @@ sync-layer driver `sync_reconcile_bootstrap`:
   the node at `paddr` — the span MUST match how that node was reserved
   (UNIT_BLOCKS for the btree_store / single-node trees, NODE_BLOCKS for engine
   nodes), symmetric with `free`. A non-bootstrap paddr is ignored, so the
-  driver may feed every paddr a tree walk yields.
+  driver may feed every paddr a tree walk yields. A mark also takes back the
+  pending free of its range: a handle kept over an earlier session can hold
+  frees of a commit the pool does not stand at (one that failed after its
+  frees), or of the nodes one that answered as failed had written, which is
+  the commit the mount then found.
 - `end` frees every ALLOCATED-but-UNMARKED node (the orphans), reports the
   count, and the freed bits become durable on the next `stm_bootstrap_commit`.
   A node on the in-RAM pending list counts as marked: the commit past its
@@ -309,7 +312,8 @@ sync-layer driver `sync_reconcile_bootstrap`:
 - `end` also takes back every node a tree names that the bitmap calls free
   (`restored_nodes`): what repairs a bitmap open fell back to. A pass that
   does not complete leaves the mount going only when open confirmed its
-  bitmap; over an unconfirmed one (`stm_bootstrap_bitmap_unconfirmed`) the
+  bitmap and the handle holds no earlier session's frees; over an
+  unconfirmed one (`stm_bootstrap_bitmap_unconfirmed`) or with such frees the
   mount fails with the pass's error, since the next reserve would hand out a
   live node (o1c review round 1, F4). This covers device 0's bootstrap. The
   allocators of a multi-device pool's other devices attach after the open
@@ -318,8 +322,8 @@ sync-layer driver `sync_reconcile_bootstrap`:
   reclaims the nodes the device's last commit freed and any a crash
   orphaned, and takes back those a bitmap its open could not confirm
   marks free (vote 153; Stratum (r) round 1 O3 reclaims on a confirmed
-  one too). A pass that does not complete refuses the attach only over an
-  unconfirmed bitmap. The device's own alloc tree is
+  one too). A pass that does not complete refuses the attach in the same two
+  cases alone. The device's own alloc tree is
   all that bootstrap holds, so marking it is the complete mark; each node's
   paddr carries the device's id and is marked in the bootstrap's device-0
   form (marked as it is, reconcile_mark would pass over it and the sweep
@@ -344,8 +348,7 @@ stm_status stm_alloc_lookup    (const stm_alloc *a, uint64_t paddr,
 stm_status stm_alloc_is_allocated(const stm_alloc *a, uint64_t paddr,
                                     bool *out);
 stm_status stm_alloc_get_tree_root(const stm_alloc *a,
-                                     uint64_t *out_paddr, uint8_t csum[32]);
-stm_status stm_alloc_get_tree_gen (const stm_alloc *a, uint64_t *out_root_gen);
+                                     stm_tree_image_root *out);  // the last landed
 stm_status stm_alloc_verify       (const stm_alloc *a);     // walk + Merkle check
 
 // P5-4b-ii / P5-5 cursor scans
@@ -392,7 +395,7 @@ Bitmap-managed allocator. The bitmap quantum is a 16-KiB **node**
 (Phase 9.6 §3.4). One bit per node. `stm_bootstrap_reserve` / `_free`
 take an `nblocks` that must be a nonzero multiple of
 `STM_BOOTSTRAP_NODE_BLOCKS`; the 128-KiB-btnode consumers
-(`btree_store`, keyschema, repair_log) reserve
+(the key schema and the repair log) reserve
 `STM_BOOTSTRAP_UNIT_BLOCKS` = 8-node runs. Returned paddrs are
 node-aligned.
 
@@ -463,11 +466,11 @@ Deferred-free follows `allocator.tla`, with the refinement in item 3:
 
 1. `stm_bootstrap_free(paddr, nblocks, free_gen)` — stamps PENDING
    entry. Bitmap bit stays set; in-RAM list remembers `free_gen`.
-   `stm_bootstrap_unfree` drops the entry again: an index that loads a
-   tree takes back the frees of its nodes, which a commit that failed past
-   the index's own had left in a handle kept over it
-   (`stm_tree_home_take_loaded`; test
-   `sync_multi_attach_takes_back_the_frees_of_a_failed_commit`).
+   `stm_bootstrap_unfree` drops the entry again: the mount's reconcile takes
+   back the frees of the nodes it marks (above), and the key schema's load
+   those of its tree (`stm_tree_home_take_loaded`). Tests:
+   `sync_multi_attach_takes_back_the_frees_of_a_failed_commit`,
+   `sync_open_over_a_kept_allocator_completes_its_reconcile`.
 2. `stm_bootstrap_commit(committed_gen)` — sweeps every PENDING
    with `free_gen < committed_gen`; clears bitmap bit; drops entry;
    COWs bitmap to the other slot; writes new header to the other
@@ -580,12 +583,18 @@ Operations:
 - **Free**: lookup `(start)`, decrement refcount. On refcount→0,
   mark PENDING (set value's refcount to 0; keep tree entry).
 - **Ref**: lookup, increment refcount.
-- **Commit**: scan every PENDING entry (tree scan with refcount=0);
-  if `free_gen < committed_gen`, delete entry. Then persist the tree
-  via `btree_store_serialize` (produces a fresh AEAD-encrypted tree
-  rooted at a new paddr), call `stm_bootstrap_commit` with
-  `committed_gen`, return the new root paddr + csum via
-  `stm_alloc_get_tree_root`.
+- **Flush**: walk the PENDING list; each entry with
+  `free_gen < committed_gen` and no hold goes, from the tree and from the
+  list. That stands whatever becomes of the commit. Then write the image.
+
+**On the disk** (v38) each device has one encrypted tree in its own bootstrap
+pool, the image of the tree in RAM (`33-tree-image.md`), entry for entry. What
+inserts, changes or deletes an entry (reserve, unreserve, free, ref, the sweep)
+touches its key, and a flush writes the touched ones, in 16 KiB nodes. Its root
+goes into the alloc-roots object, and becomes the allocator's own when the
+commit lands: until then the handle answers the root before it, whose nodes are
+all still there. That is the root a commit names for a FAULTED device, which it
+writes nothing to. A device no commit has landed with leaves the roots.
 
 ### Accel (chunk 4c)
 
@@ -595,7 +604,7 @@ rank/select on a bit-packed array. Maintained lazily — if a
 reserve or free happens, the accel is marked dirty; the next
 `is_allocated` / `first_allocated_from` call rebuilds it.
 
-Alloc internals (`src/alloc/alloc.c:1460-1470`) expose an
+Alloc internals (`src/alloc/alloc.c`) expose an
 `accel_ensure_fresh_locked` helper that's called inside the
 inspection functions.
 
@@ -649,8 +658,8 @@ quorum.tla across retries.
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_bootstrap` | 55 | Bootstrap-pool format (v2), open-roundtrip, node- and 8-node-unit reserve/free/commit, bitmap ping-pong, torn-write recovery (incl. a flip in the last block of the 14-block region), capacity boundaries, the widened bitmap region carrying a >32768-node pool (high-index bit round-trip), and `STM_ENOTSUPPORTED` past `STM_BOOTSTRAP_MAX_NODES`; the mount-time reconcile frees unmarked nodes, keeps marked runs whole, and keeps a pending free's node allocated for the commit that releases it (control: not freed, the node is an orphan and swept); a free taken back leaves its range allocated, and no other. |
-| `test_alloc` | 53 | The geometry check against `stm_alloc_create` at each rule's edge (a refused create leaves the device's bytes alone); tree insertion order, gap-scan reserve, free-then-pending, commit-sweeps-pending, refcount transitions, double-free rejected, full-tree scan, stats, accel is_allocated consistency, device_id stamping, set_device_id-refused-after-reserve, first_allocated + first_allocated_from basic cases, corrupt-tree-entry -> STM_ECORRUPT, **first_allocated_from boundary cases** (R20 P3-2 close: NULL args; `min_start_block >= 2^48` -> STM_EINVAL; empty tree; inclusive lower bound at exact start_block; cursor past end-of-range -> next entry; cursor mid-range -> next entry by start_block; PENDING-skip; cursor below first entry returns leftmost). A load replaces the content, the list and the counters of the handle, forgets the whole runs it had reserved, and changes nothing when it fails, at an entry that cannot be right too. |
+| `test_bootstrap` | 56 | Bootstrap-pool format (v2), open-roundtrip, node- and 8-node-unit reserve/free/commit, bitmap ping-pong, torn-write recovery (incl. a flip in the last block of the 14-block region), capacity boundaries, the widened bitmap region carrying a >32768-node pool (high-index bit round-trip), and `STM_ENOTSUPPORTED` past `STM_BOOTSTRAP_MAX_NODES`; the mount-time reconcile frees unmarked nodes, keeps marked runs whole, and keeps a pending free's node allocated for the commit that releases it (control: not freed, the node is an orphan and swept); a free taken back leaves its range allocated, and no other; a mark takes back the free of what it marks. |
+| `test_alloc` | 55 | The geometry check against `stm_alloc_create` at each rule's edge (a refused create leaves the device's bytes alone); tree insertion order, gap-scan reserve, free-then-pending, commit-sweeps-pending, refcount transitions, double-free rejected, full-tree scan, stats, accel is_allocated consistency, device_id stamping, set_device_id-refused-after-reserve, first_allocated + first_allocated_from basic cases, corrupt-tree-entry -> STM_ECORRUPT, **first_allocated_from boundary cases** (R20 P3-2 close: NULL args; `min_start_block >= 2^48` -> STM_EINVAL; empty tree; inclusive lower bound at exact start_block; cursor past end-of-range -> next entry; cursor mid-range -> next entry by start_block; PENDING-skip; cursor below first entry returns leftmost). A load replaces the content, the list and the counters of the handle, forgets the whole runs it had reserved, and changes nothing when it fails, at an entry that cannot be right too. The tree on the disk: each kind of change alone in its commit, with every entry compared after it; a flush given up leaves the tree before. |
 | `test_alloc_roots` | 7 | Records in memory; for every pool size, what a commit wrote the next mount reads, and no commit takes more nodes than was reckoned; only a change is written, each field counting; a device that left is gone, but not before the commit lands; a tree of another checksum, generation or key is refused and the index keeps what it held; forged records. |
 | `test_sync_multi` (indirectly) | — | Exercises `stm_alloc_set_device_id`, multi-alloc attach, roots-object load, mirror reservation across devices. |
 
@@ -662,7 +671,7 @@ quorum.tla across retries.
       (9.6-impl-1a; on-disk header format v2, ≈ 7 GiB pool cap).
 - [x] Data-area tree reserve / free / ref / commit / stats /
       lookup / is_allocated / scan.
-- [x] On-disk tree serialization via `btree_store` (AEAD + Merkle).
+- [x] The tree on the disk, an image on the engine (AEAD + Merkle, v38).
 - [x] Device_id stamping (P5-3c).
 - [x] Alloc-roots object (P5-3b + P5-3c per-tree-gen).
 - [x] Cursor scans for evacuation + scrub
@@ -689,9 +698,9 @@ quorum.tla across retries.
 - **Bootstrap size is frozen at format time.** Growing the
   bootstrap pool later would require an on-disk migration path;
   not planned.
-- **Tree persistence is two-phase**: `stm_alloc_commit` serializes
-  the tree to fresh on-disk nodes AND persists the bootstrap bitmap
-  (which owns the paddrs for those new nodes). A crash between them
+- **Tree persistence is two-phase**: `stm_alloc_flush` writes the
+  tree's new nodes, and the bootstrap bitmap, which owns their paddrs,
+  goes out after it. A crash between them
   leaks bootstrap bits (orphan) but does NOT corrupt — the next
   mount picks the previous tree + previous bitmap. R7d P0-2 flagged
   this as known-bounded leak; **the #791 mount-time reconcile (see

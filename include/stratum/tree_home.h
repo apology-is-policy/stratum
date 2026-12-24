@@ -2,8 +2,8 @@
 /*
  * tree_home.h — where an index's tree lives: one device's bootstrap pool.
  *
- * The allocator and the key schema each hold their whole content in RAM and
- * write one tree of it (btree_store.h) in bootstrap units on one device. A home
+ * The key schema holds its whole content in RAM and writes one tree of it
+ * (btree_store.h) in bootstrap units on one device. A home
  * is the store vtable over that device, and the paddrs of the tree's nodes. A
  * commit frees the tree it replaces from those paddrs and reads none of it:
  * a node gone bad on the device cannot stop the commit that would write it
@@ -38,7 +38,6 @@ typedef struct {
     uint16_t       device_id;   /* stamped into every paddr (R15 F1) */
     stm_tree_nodes nodes;       /* the committed root's tree */
     stm_tree_nodes fresh;       /* the one a load reads or a commit writes */
-    stm_tree_nodes kept;        /* stm_tree_home_keep's */
 } stm_tree_home;
 
 /* The vtable of a commit or a verify, and that of a load, whose every read
@@ -55,12 +54,6 @@ void stm_tree_home_begin(stm_tree_home *h, stm_bootstrap *boot, stm_bdev *bdev,
 /* The fresh tree is the committed one. */
 void stm_tree_home_take(stm_tree_home *h);
 
-/* Before a take: the tree it replaces is kept by its nodes, and _back makes it
- * the committed one again, taking back the frees of its nodes. The caller frees
- * the nodes of the one it goes back from first. */
-void stm_tree_home_keep(stm_tree_home *h);
-void stm_tree_home_back(stm_tree_home *h);
-
 /* So is a loaded one, and the pool takes back the frees of its nodes. A handle
  * kept over a commit that failed past the index's own has them pending: the
  * next commit of the bootstrap would release the units of the tree it names. */
@@ -76,9 +69,7 @@ void stm_tree_home_take_loaded(stm_tree_home *h);
  * same gen: a unit freed at a gen is reused only by a commit with a later
  * target. A pool's gen moves when a commit lands, and when an open claims one,
  * which loads the tree first (stm_tree_home_take_loaded): stm_sync_commit's
- * retry is always at the same gen. At a later one only an index alone on its
- * bootstrap may free again, and before it reserves: a device's allocator, when
- * the device missed the commits between. */
+ * retry is always at the same gen. */
 STM_MUST_USE
 stm_status stm_tree_home_free_nodes(stm_tree_home *h, uint64_t free_gen);
 STM_MUST_USE

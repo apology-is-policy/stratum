@@ -1517,6 +1517,35 @@ STM_TEST(bootstrap_reconcile_keeps_a_pending_free) {
     }
 }
 
+/* A handle kept over a session holds frees, and a tree the mount found names one
+ * of the nodes: its mark takes that free back, and that one alone. */
+STM_TEST(bootstrap_reconcile_takes_back_the_free_of_what_it_marks) {
+    make_tmp("markfree");
+    stm_bdev *d = open_fresh_device();
+    stm_bootstrap *a = make_fresh_alloc(d);
+    uint64_t p[3], freed = 9;
+    for (int i = 0; i < 3; i++) {
+        STM_ASSERT_OK(stm_bootstrap_reserve(a, TEST_NODE_BLOCKS, 0, &p[i]));
+        STM_ASSERT_OK(stm_bootstrap_free(a, p[i], TEST_NODE_BLOCKS, 1));
+    }
+    STM_ASSERT_OK(stm_bootstrap_reconcile_begin(a));
+    STM_ASSERT_OK(stm_bootstrap_reconcile_mark(a, p[1], TEST_NODE_BLOCKS));
+    STM_ASSERT_OK(stm_bootstrap_reconcile_end(a, &freed));
+    STM_ASSERT_EQ(freed, 0u);
+    stm_bootstrap_stats st;
+    STM_ASSERT_OK(stm_bootstrap_stats_get(a, &st));
+    STM_ASSERT_EQ(st.pending_nodes, 2u);
+    STM_ASSERT_OK(stm_bootstrap_commit(a, 2));
+    for (int i = 0; i < 3; i++) {
+        bool al = false;
+        STM_ASSERT_OK(stm_bootstrap_is_allocated(a, p[i], &al));
+        STM_ASSERT_EQ(al, i == 1);
+    }
+    stm_bootstrap_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 /* A free taken back: the commits that would have released its range leave it
  * allocated, and it can be freed again. Only the entry of that very range goes:
  * one of another length at the same place, and one beside it, stay. */

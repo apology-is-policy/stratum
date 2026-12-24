@@ -226,6 +226,7 @@ static void wipe_device_labels(const char *path)
 }
 
 static uint64_t total_writes1(stm_bdev *d);
+static uint64_t total_writes(stm_bdev *bds[NDEV]);
 
 /* A device that lost its labels lost its identity with them (vote 165):
  * nothing places it, so its slot is missing whatever it held, and the
@@ -739,7 +740,7 @@ STM_TEST(sync_multi_mount_detects_alloc_root_gen_tamper) {
      * non-original value. That makes the TAMPERED content the
      * majority (2/3). Mount picks the tampered content as canonical;
      * since alloc_root_gen doesn't match the actual tree's encryption
-     * gen, alloc_load_tree_at fails with STM_EBADTAG. That's the
+     * gen, stm_alloc_load fails with STM_EBADTAG. That's the
      * "DoS via alloc_root_gen tamper" path P2 flagged. Under the
      * current content-quorum check the tamper is DETECTED (majority
      * diverges from device 0's original), and STM_EBADTAG surfaces
@@ -1690,7 +1691,7 @@ STM_TEST(sync_multi_mount_refuses_v5_ub) {
  * per-device alloc trees. Pre-fix, the first tree-node paddr on
  * each device would be IDENTICAL (bootstrap stamps device=0
  * unconditionally), producing (paddr, gen, pool_uuid) nonce reuse
- * under the shared metadata_key. Post-fix, tree_home.c's reserve
+ * under the shared metadata_key. Post-fix, the tree's own reserve
  * stamps device_id into the top 16 paddr bits. This test verifies
  * the on-disk bootstrap bitmaps on different devices are reachable
  * by their own device-stamped paddrs and that the alloc trees
@@ -2184,7 +2185,9 @@ static void out_and_back(stm_pool *pool, uint16_t dev)
 /* An evacuation's step flushes the survivor itself. An error that flush got
  * can be of a write before it, which no barrier after it says anything of: no
  * commit is acknowledged from then on (OPEN-BUGS (eu), (ev)), nor after a
- * barrier of a commit's own that failed, until the device has been out. A
+ * barrier of a commit's own that failed, until the device has been out. But one
+ * with nothing to write answers for nothing: the step gave back what it had
+ * taken, and that commit finds the pool as the last one left it. A
  * flush that lost uberblocks alone is the quorum's to answer for: the next
  * commit stands. */
 STM_TEST(sync_multi_a_flush_that_failed_before_a_commit_fails_it) {
@@ -2205,6 +2208,10 @@ STM_TEST(sync_multi_a_flush_that_failed_before_a_commit_fails_it) {
     stm_bdev_inject_fail_after(bds[2], 2);      /* its write, then its flush */
     STM_ASSERT_ERR(stm_sync_evacuation_step(s, 1, 2, &from, &to), STM_EIO);
     STM_ASSERT_EQ(stm_bdev_inject_fired_count(bds[2]), 1u);
+    const uint64_t w0 = total_writes(bds);
+    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_EQ(total_writes(bds), w0);
+    STM_ASSERT_OK(stm_sync_reserve_mirror(s, 1u, 2u, pa));
     STM_ASSERT_ERR(stm_sync_commit(s), STM_EIO);
     STM_ASSERT_ERR(stm_sync_commit(s), STM_EIO);
     out_and_back(pool, 2);
@@ -4415,7 +4422,7 @@ static size_t tree_nodes_free(stm_alloc *a)
 /* Device 1's allocator tree, grown past one node (some 5400 entries to a
  * node: the devices must be larger than TEST_DEVICE_BYTES), then one more
  * commit. The alloc writes its tree whole at a commit that changes it
- * (stm_alloc_commit). */
+ * (stm_alloc_flush). */
 static void grow_dev1_tree(stm_alloc *a1, stm_sync *s)
 {
     for (int round = 0; round < 40; round++) {
@@ -5184,15 +5191,53 @@ STM_TEST(sync_multi_open_counts_a_device_read_zero_then_unreadable_unknown) {
  * frees, has them reclaimed.
  *
  * And carried over a commit that failed at its final: its frees are of the
- * tree the pool still names. The attach takes them back, so a commit that
- * changes nothing on the device leaves that tree allocated, and one that
- * changes it finds its nodes to free. */
+ * nodes it wrote, and nothing of the tree the pool still names is among them.
+ *
+ * And over one that failed when every medium had its final (the flush after it
+ * answered with an error): the pool stands at that commit, and the frees are of
+ * the very nodes its trees are made of. The open and the attach take them back;
+ * left, the next commit would release them. Here device 0's allocator is kept
+ * as well, with every tree of the pool on its bootstrap. */
 static stm_status rr_commit_failing(stm_sync *s, stm_bdev *b[NDEV],
                                     bool reservation, unsigned mask);
-typedef enum { CO_REOPENED, CO_CARRIED, CO_OVER_A_FAILURE } co_leg;
+typedef struct { uint64_t gen; uint32_t seen; stm_bdev *d; } co_obs_ctx;
+static void co_obs(void *ctx_, bool is_write, uint64_t off, size_t len)
+{
+    (void)len;
+    co_obs_ctx *c = ctx_;
+    if (!is_write) return;
+    for (uint32_t li = 0; li < STM_UB_COPIES; li++)
+        if (off == gen_copy_off(c->gen, li) && ++c->seen == STM_UB_COPIES)
+            stm_bdev_inject_fail_after(c->d, 2);    /* this write passes */
+}
+/* A commit of s whose final is on every device, and answered as failed. */
+static void co_commit_unanswered(stm_sync *s, stm_bdev *b[NDEV])
+{
+    stm_sync_info si;
+    STM_ASSERT_OK(stm_sync_info_get(s, &si));
+    co_obs_ctx c[NDEV];
+    stm_bdev_io_observer o[NDEV];
+    uint32_t fired[NDEV];
+    for (int i = 0; i < NDEV; i++) {
+        c[i] = (co_obs_ctx){ si.current_gen, 0, b[i] };
+        o[i] = (stm_bdev_io_observer){ co_obs, &c[i] };
+        fired[i] = stm_bdev_inject_fired_count(b[i]);
+        stm_bdev_set_io_observer_for_test(b[i], &o[i]);
+    }
+    STM_ASSERT(stm_sync_commit(s) != STM_OK);
+    for (int i = 0; i < NDEV; i++) {
+        stm_bdev_set_io_observer_for_test(b[i], NULL);
+        STM_ASSERT_EQ(c[i].seen, STM_UB_COPIES);
+        STM_ASSERT_EQ(stm_bdev_inject_fired_count(b[i]), fired[i] + 1u);
+    }
+}
+typedef enum {
+    CO_REOPENED, CO_CARRIED, CO_OVER_A_FAILURE, CO_OVER_A_LOST_ANSWER
+} co_leg;
 static void attach_carried_over_leg(co_leg leg, const char *tag)
 {
     const bool reopen = leg == CO_REOPENED;
+    uint64_t last = 0;
     stm_bdev *bds[NDEV] = {0};
     stm_alloc *as[NDEV] = {0};
     stm_pool *pool = NULL;
@@ -5205,13 +5250,19 @@ static void attach_carried_over_leg(co_leg leg, const char *tag)
         STM_ASSERT_OK(stm_alloc_reserve(as[1], 1u, 0, &p));
         STM_ASSERT(rr_commit_failing(s, bds, false, 0x7u) != STM_OK);
     }
+    if (leg == CO_OVER_A_LOST_ANSWER) {
+        STM_ASSERT_OK(stm_alloc_reserve(as[1], 1u, 0, &last));
+        co_commit_unanswered(s, bds);
+    }
     stm_bootstrap_stats before, after;
     STM_ASSERT_OK(stm_bootstrap_stats_get(stm_alloc_bootstrap(as[1]), &before));
     STM_ASSERT(before.pending_nodes > 0);
     stm_sync_close(s);
-    stm_alloc_close(as[0]);
-    STM_ASSERT_OK(stm_alloc_open_blank(bds[0], &as[0]));
-    STM_ASSERT_OK(stm_alloc_set_device_id(as[0], 0));
+    if (leg != CO_OVER_A_LOST_ANSWER) {
+        stm_alloc_close(as[0]);
+        STM_ASSERT_OK(stm_alloc_open_blank(bds[0], &as[0]));
+        STM_ASSERT_OK(stm_alloc_set_device_id(as[0], 0));
+    }
     for (size_t i = 1; reopen && i < NDEV; i++) {
         stm_alloc_close(as[i]);
         STM_ASSERT_OK(stm_alloc_open_blank(bds[i], &as[i]));
@@ -5225,8 +5276,15 @@ static void attach_carried_over_leg(co_leg leg, const char *tag)
     if (reopen) {
         STM_ASSERT_EQ(after.pending_nodes, 0u);
         STM_ASSERT(after.allocated_nodes < before.allocated_nodes);
-    } else if (leg == CO_OVER_A_FAILURE) {
-        STM_ASSERT(after.pending_nodes < before.pending_nodes);
+    } else if (leg == CO_OVER_A_FAILURE || leg == CO_OVER_A_LOST_ANSWER) {
+        if (leg == CO_OVER_A_FAILURE) {
+            STM_ASSERT_EQ(after.pending_nodes, before.pending_nodes);
+        } else {
+            bool there = false;
+            STM_ASSERT_OK(stm_alloc_is_allocated(as[1], last, &there));
+            STM_ASSERT(there);          /* the pool stands at that commit */
+            STM_ASSERT(after.pending_nodes < before.pending_nodes);
+        }
         uint64_t p = 0;
         STM_ASSERT_OK(stm_alloc_reserve(as[0], 1u, 0, &p));
         STM_ASSERT_OK(stm_sync_commit(rs));
@@ -5275,6 +5333,7 @@ STM_TEST(sync_multi_attach_keeps_a_carried_over_allocs_pending_frees) {
 
 STM_TEST(sync_multi_attach_takes_back_the_frees_of_a_failed_commit) {
     attach_carried_over_leg(CO_OVER_A_FAILURE, "cofailed");
+    attach_carried_over_leg(CO_OVER_A_LOST_ANSWER, "colost");
 }
 
 /* ========================================================================= */

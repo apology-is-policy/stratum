@@ -53,14 +53,14 @@ To be filled in when we spec the full nonce construction + SIV guard.
 | `touched`, `all` | `im->touched`, `im->all` |
 | `flight`, `flightAll` | `im->flight`, `im->flight_all` |
 | `tree`, `dur` | what `im->eng` answers; the content at `im->durable` |
-| `named` | the root in the uberblocks with a quorum (`s->alloc_root` for the allocator roots, `s->main_root` for the dataset index, `s->snap_root` for the snapshot index, `s->cas_index_root` for the CAS index) |
+| `named` | the root in the uberblocks with a quorum (`s->alloc_root` for the allocator roots, `s->main_root` for the dataset index, `s->snap_root` for the snapshot index, `s->cas_index_root` for the CAS index; a device's allocator: its record in the allocator roots) |
 | `nd`, `nw`, `sup` | `im->nodes`, `im->fresh`, the `gone` marks |
 | `bad` | a leaf whose read fails or whose checksum or tag is wrong |
 | `Change` | a change of the index and its `stm_tree_image_touch`, in one hold of the index's lock |
 | `Flush`, `Rebuild`, `FlushFails` | `stm_tree_image_flush`: its three ends |
 | `Lands` | the final uberblock has its quorum (`stm_sync_commit_floored`) |
 | `Finalize`, `Abort` | `stm_tree_image_finalize`, `_abort` |
-| `LeftOut` | a commit that leaves a FAULTED device's image alone (no user yet) |
+| `LeftOut` | a commit that leaves a FAULTED device's allocator alone (`stm_sync_commit_floored`: abort, and the durable root) |
 | `Crash` | power lost, then `stm_tree_image_load` and the mount's reconcile |
 
 ## `allocator.tla` ↔ v2 code (stub, Phase 3)
@@ -75,7 +75,7 @@ send hold (T0.88):
 | `SendCollect` | `send_collect_cb` via `stm_extent_iter_ds` / `_iter_ds_at`, then the CAS lookups | |
 | `SendPin` | `stm_sync_send_hold_pin` per record, then `stm_sync_send_hold_settle` | pins counted in `a->pins` |
 | `SendEnd` | `stm_send_close` -> `send_handle_free` -> `stm_sync_send_hold_end` | also every failed init |
-| `Held` in `Commit` | `stm_alloc_commit`'s sweep | `free_gen < committed_gen && !alloc_held_locked` |
+| `Held` in `Commit` | `stm_alloc_flush`'s sweep | `free_gen < committed_gen && !alloc_held_locked` |
 | `AuthStampedFrees` | the evacuation / replace frees at `s->auth_gen` (sync.c) | |
 | `DeindexBeforeFree`, `stale`, `Deindex` | every path that makes a data run PENDING drops the record naming it first, or in the same `s->lock` hold: the write path, truncate, punch, migrate and promote, reflink undo, CAS GC, the reservation rollbacks (sync.c); a snapshot delete; a rollback, through `fs_rollback_detach_newer_snaps` before its reclaim (fs.c). Not yet the evacuation and replace steps, which free a run their records still name (T0.89) | an obligation on the code, not checked by it (with the constant TRUE, `stale` never grows); `allocator_send_free_before_deindex_buggy.cfg` frees first |
 

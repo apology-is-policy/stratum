@@ -165,7 +165,7 @@ nodes. File data lives in the data area, which has its own allocator.
 | Per-snapshot metadata | Snapshot entry | Engine (the captured root) | Same | Same |
 | Dataset index | Uberblock | Engine (an image, 16.2) | Big-endian id | Entry with name, properties, root triple |
 | Snapshot index | Uberblock | Engine (an image, 16.2) | Big-endian id | Record with name and inline dead lists |
-| Allocator, per device | Allocator roots | Whole-tree | Big-endian start block | Length, refcount; refcount 0 is pending free |
+| Allocator, per device | Allocator roots | Engine (an image, 16.2) | Big-endian start block | Length, refcount; refcount 0 is pending free |
 | Allocator roots | Uberblock | Engine (an image, 16.2) | Device id | Root, hash, generation |
 | CAS index | Uberblock | Engine (an image, 16.2) | 32-byte BLAKE3 | Replicas, refcount, length, generation |
 | Key schema | Uberblock | Single plaintext leaf | Dataset id, key id | State, wrapper, wrapped key |
@@ -178,9 +178,9 @@ There are two stores, and the difference is the most important structural fact a
   one tree per dataset, separated by a tag byte in the key.
 - **The whole-tree store** (`src/btree_store`) is an older design. It writes 128 KiB nodes, at most two
   levels deep, and rewrites the whole tree on every commit where that tree is dirty. It still holds the
-  allocator, which grows with the number of extents.
+  key schema; the repair log is a single node of the same size.
 
-Moving the remaining trees onto the engine has been decided and is the next structural change. See
+Moving what is left to 16 KiB nodes has been decided and is the next structural change. See
 section 16.
 
 ### 3.6 Key records
@@ -351,13 +351,12 @@ read again per snapshot; there is no deduplication of the walk.
 |---|---|
 | Engine node writes, spill rewrites | O(dirty) |
 | Deep clone of every open engine's resident tree | O(resident), in RAM, every commit, even clean |
-| Allocator | O(all records in that tree), when dirty |
-| Allocator roots, dataset index, snapshot index, CAS index | O(changed records) in 16 KiB nodes |
+| Allocators, allocator roots, dataset index, snapshot index, CAS index | O(changed records) in 16 KiB nodes |
 | Key schema, repair log | One 128 KiB leaf, when dirty |
 | Allocator statistics | O(allocator entries), in RAM, at least twice per commit |
 
-A minimal metadata commit writes about 236 KiB (*derived*): two uberblocks of four copies each, the bootstrap copy, the dataset index and
-one engine node. A data write adds at least 256 KiB for the allocator and its roots.
+A minimal metadata commit writes about 124 KiB (*derived*): two uberblocks of four copies each, the bootstrap copy, the dataset index and
+one engine node. A data write adds at least 32 KiB for the allocator and its roots.
 
 ---
 
@@ -691,8 +690,7 @@ result.
 | Metadata per pool | 7 GiB; 256 MiB unless `--bootstrap` is passed | Format | `ENOSPC` |
 | Inodes, upper bound | About 27M at 7 GiB; 966K at 256 MiB; 241K at 64 MiB, *derived*, with internal nodes ignored | Metadata space | `ENOSPC` |
 | Datasets plus clones | About 104, *derived*: the key schema is one 128 KiB leaf | Implementation | *By reading*, create succeeds and every later commit fails |
-| Allocator ranges | 9,391,788 per device, *derived* | Implementation | Commit fails and the filesystem wedges |
-| CAS chunks | 1,646,722, *derived* | Implementation | |
+| Allocator ranges, CAS chunks | What their 16 KiB nodes find room for | Metadata space | `ENOSPC` |
 | Dead list | 256 entries per tier per snapshot | Implementation | Space leaks silently |
 | Clone depth | 1 | Implementation | Refused |
 | Repair log | 2,048 entries | Implementation | Entry lost, repair still lands |
@@ -752,7 +750,7 @@ The figures below are recorded in this repository. None states its build type, a
 | Reflink | 2,062 to 15,141 ns per extent, N=1 to 1024 | 2026-04-30, macOS, commit `d444ca2` plus an uncommitted bench |
 | Dedup ratio | 3.21 to 4.47 on a synthetic VM-image corpus (64 KiB chunks) | 2026-04-30, GCP e2-standard-4, commit `3ff8f77`. Not reachable from the shipped binary |
 
-**Structural expectations (analysis):** a large commit is dominated by rewriting the allocator (about 14 MiB at 113 allocator units, *derived*), and a small one by barriers. A read is fast once resident, since tree nodes stay in memory, though unbounded memory
+**Structural expectations (analysis):** a small commit is dominated by barriers. The allocator is no longer rewritten by a large one. A read is fast once resident, since tree nodes stay in memory, though unbounded memory
 growth is the other side of that. A mount slows with total metadata.
 
 ---

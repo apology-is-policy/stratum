@@ -510,14 +510,19 @@ uint64_t stm_bootstrap_total_nodes(const stm_bootstrap *a);
  *
  * COMPLETENESS IS THE CALLER'S OBLIGATION: a live node left unmarked is freed
  * -> corruption. The bootstrap-backed trees that MUST all be walked: alloc
- * (per device) + keyschema + repair_log (all btree_store / single-node,
- * marked at UNIT_BLOCKS) + alloc_roots + dataset-index + snapshot-index + cas
- * (images, tree_image.h, marked at NODE_BLOCKS) +
+ * (per device) + alloc_roots + dataset-index + snapshot-index + cas (images,
+ * tree_image.h, marked at NODE_BLOCKS) + keyschema + repair_log (btree_store
+ * and single-node, marked at UNIT_BLOCKS) +
  * every present dataset's current content engine root AND every snapshot's
  * content engine root (btree_engine, marked at NODE_BLOCKS). Run the pass
  * before any reserve: the sweep cannot tell one made since the last commit
  * from an orphan. A free made since is pending, and _end keeps its nodes
  * allocated for the commit that releases it. Sequence: begin -> mark* -> end.
+ *
+ * A handle kept over an earlier session can hold frees of a commit the pool
+ * does not stand at: one that failed, or one that answered so and is what the
+ * mount found. A mark takes back the pending free of exactly its range: a
+ * durable tree names it, and the next commit would release it.
  *
  * `nblocks` is the reserve span of the node at `paddr` -- a reserve sets
  * nblocks/NODE_BLOCKS consecutive bits and returns the FIRST node's paddr, so
@@ -555,10 +560,11 @@ void stm_bootstrap_reconcile_abort(stm_bootstrap *a);
 /* The reconcile sink the subsystem reconcile-mark accessors report through is
  * stm_reconcile_mark_fn (defined in stratum/types.h so every subsystem header
  * can declare its accessor). `nblocks` is the node's reserve span -- UNIT_BLOCKS
- * for the btree_store / single-node trees (alloc / keyschema /
- * repair_log), NODE_BLOCKS for engine nodes (per-dataset + per-snapshot content trees,
- * the images of alloc_roots and the dataset, snapshot and cas indices). The
- * sync-layer driver implements it, routing each (paddr, nblocks) to the owning device's bootstrap
+ * for the btree_store / single-node trees (keyschema / repair_log), NODE_BLOCKS
+ * for engine nodes (per-dataset + per-snapshot content trees, the images of the
+ * allocators, alloc_roots and the dataset, snapshot and cas indices). The
+ * sync-layer driver implements it, routing each (paddr, nblocks) to the owning
+ * device's bootstrap
  * via stm_bootstrap_reconcile_mark. */
 
 /* ========================================================================= */

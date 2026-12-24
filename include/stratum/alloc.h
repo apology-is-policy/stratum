@@ -27,13 +27,14 @@
  *                                           If refcount reaches 0 the
  *                                           range is marked PENDING.
  *   stm_alloc_ref    (a, paddr) — bump refcount (future: snapshot).
- *   stm_alloc_commit (a, committed_gen) — sweep PENDING entries with
+ *   stm_alloc_flush  (a, committed_gen) — sweep PENDING entries with
  *                                          free_gen < committed_gen →
- *                                          delete tree entry. Also
- *                                          commits the bootstrap pool.
+ *                                          delete tree entry. Then write
+ *                                          what changed since the last
+ *                                          commit.
  *
  * Phase 3 chunk 4b MVP scope:
- *   - Tree is in-RAM (persistence lands with chunk 5 node serialization).
+ *   - Tree is in-RAM; on the device is its image (tree_image.h).
  *   - Single-device: paddrs use device = 0.
  *   - Linear gap-scan reserve (no succinct-bitmap accelerator — that's
  *     chunk 4c).
@@ -44,6 +45,7 @@
 
 #include <stratum/types.h>
 #include <stratum/pool.h>
+#include <stratum/tree_image.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -117,12 +119,12 @@ stm_status stm_alloc_check_geometry(uint64_t layout_bytes,
  * Open the bootstrap pool and return an allocator handle with an
  * EMPTY data-area tree. Production callers should use
  * `stm_sync_open`, which (via ub_alloc_root in the uberblock) calls
- * `stm_alloc_load_tree_at` to populate the tree. Callers bypassing
- * stm_sync must call stm_alloc_load_tree_at directly.
+ * `stm_alloc_load` to populate the tree. Callers bypassing
+ * stm_sync must call stm_alloc_load directly.
  *
  * R7d P0-1: this function formerly auto-loaded the tree from a
  * bootstrap user_data slot. That path was deleted because a crash
- * between `stm_alloc_commit` and `stm_sync_commit` could leave
+ * between the allocator's commit and `stm_sync_commit` could leave
  * user_data and ub_alloc_root disagreeing about the live root —
  * the two-sources-of-truth hazard. The uberblock is now the sole
  * authority.
@@ -138,43 +140,22 @@ STM_MUST_USE
 stm_status stm_alloc_open_blank(stm_bdev *d, stm_alloc **out_alloc);
 
 /*
- * Deserialize the allocator tree rooted at `root_paddr` into the
- * handle's in-RAM tree. Intended to be called once on a freshly
- * stm_alloc_open_blank'd handle. root_paddr = 0 is a valid no-op
- * (leaves the tree empty).
+ * Fill the handle from the tree at `root`, in place of all it held. A load that
+ * fails leaves what it held, and nothing of that counts as written.
  *
- * `root_gen` is the gen at which the on-disk tree was serialized
- * (= ub_gen from the mounting uberblock). Threaded into the AEAD
- * nonce for every node (P4-3b).
- *
- * `expected_root_csum` is REQUIRED (non-NULL, 32 bytes). The
- * on-disk root node's BLAKE3 self-csum over ciphertext is verified
- * against it — the Merkle-chain link from the uberblock's
- * `ub_alloc_root.bp_csum` into the tree (P4-1 / P4-3b). Passing
- * NULL returns STM_EINVAL (R8-P1-2).
- *
- * P4-3b: the caller MUST have previously called
- * `stm_alloc_set_crypt_ctx` with the pool's metadata_key +
- * pool_uuid + device_uuid; otherwise STM_EINVAL. The load drives
- * AEAD decryption of every node under that ctx.
- *
- * What the handle held is replaced; a load that fails changes nothing.
- *
- * Returns STM_ECORRUPT on node read / csum / Merkle / ordering
- * failures, STM_EBADTAG on AEAD tag verification failure,
- * STM_ENOTSUPPORTED if the on-disk tree exceeds two levels.
+ * STM_ECORRUPT for a node with another checksum or a malformed entry (a range
+ * of no length), STM_EBADTAG for one that does not decrypt, STM_EINVAL without
+ * a crypt context or a root.
  */
 STM_MUST_USE
-stm_status stm_alloc_load_tree_at(stm_alloc *a, uint64_t root_paddr,
-                                    uint64_t root_gen,
-                                    const uint8_t expected_root_csum[32]);
+stm_status stm_alloc_load(stm_alloc *a, const stm_tree_image_root *root);
 
 /*
  * Install the per-pool metadata-encryption key + UUIDs used for AEAD
- * on every metadata-node write/read (P4-3b). `metadata_key` is
- * borrowed (pointer retained — must stay valid for `a`'s lifetime).
+ * on every metadata-node write/read (P4-3b). The key is copied.
  * Safe to call before any commit / load; required before calling
- * `stm_alloc_load_tree_at` or `stm_alloc_commit`.
+ * `stm_alloc_load` or `stm_alloc_flush`. It begins a session: a flush
+ * the last one left open is given up.
  *
  * Production callers: `stm_sync_create` / `stm_sync_open` install
  * this from the uberblock's ub_key_schema before the first commit /
@@ -187,36 +168,18 @@ stm_status stm_alloc_set_crypt_ctx(stm_alloc *a,
                                      const uint64_t device_uuid[2]);
 
 /*
- * Return the paddr + BLAKE3-256 self-csum of the current allocator-
- * tree root as last persisted by stm_alloc_commit. 0-paddr / zero-
- * csum before any commit. Used by stm_sync to write ub_alloc_root
- * (both paddr and bp_csum) after a commit. `out_root_csum` may be
- * NULL if the caller only wants the paddr.
+ * The root of the tree the last commit landed with, or that was loaded; paddr 0
+ * before. A flush answers the root it would have: this one stands until its
+ * finalize, and all its nodes with it.
  */
 STM_MUST_USE
-stm_status stm_alloc_get_tree_root(const stm_alloc *a,
-                                     uint64_t *out_root_paddr,
-                                     uint8_t out_root_csum[32]);
+stm_status stm_alloc_get_tree_root(const stm_alloc *a, stm_tree_image_root *out);
 
 /* #791 mount reconcile: report every live bootstrap node the durable data-
- * allocator tree occupies via `fn` (btree_store nodes, UNIT_BLOCKS). See the
- * reconcile API in stratum/bootstrap.h. */
+ * allocator tree occupies via `fn`. See the reconcile API in stratum/bootstrap.h. */
 STM_MUST_USE
 stm_status stm_alloc_reconcile_mark(stm_alloc *a,
                                        stm_reconcile_mark_fn fn, void *ctx);
-
-/*
- * Gen at which the current tree root was last AEAD-encrypted. This is
- * the value that ub_alloc_root_gen should carry in the next uberblock
- * — NOT necessarily the commit gen, because stm_alloc_commit skips
- * the tree rewrite when nothing dirty happened since the last commit
- * (R7c P2-5). Using commit_gen there makes later mounts decrypt under
- * the wrong gen → STM_EBADTAG.
- *
- * 0 before any commit has persisted a tree.
- */
-STM_MUST_USE
-stm_status stm_alloc_get_tree_gen(const stm_alloc *a, uint64_t *out_root_gen);
 
 /* Entries in the allocator's tree (each serializes as 24 bytes). */
 STM_MUST_USE
@@ -251,12 +214,11 @@ void stm_alloc_close(stm_alloc *a);
  * (every paddr returned by reserve has the same top 16 bits, matching
  * what free / lookup expect).
  *
- * R15 F3 P1: refuses (STM_EBUSY) if the tree has been mutated
- * (tree_dirty) or hydrated from disk (current_tree_root != 0),
- * since paddrs stamped under the OLD device_id would be rejected
+ * R15 F3 P1: refuses (STM_EBUSY) if the tree has an entry, or one was
+ * written or loaded, since paddrs stamped under the OLD device_id would be rejected
  * at free/lookup under the NEW device_id. The correct call order
  * is: stm_alloc_create → stm_alloc_set_device_id → (crypt ctx) →
- * first reserve / load_tree_at.
+ * first reserve / load.
  *
  * Returns STM_EINVAL on a NULL handle, STM_EBUSY if the tree is
  * already in use. Accepts any device_id in [0, STM_POOL_DEVICES_MAX)
@@ -464,36 +426,22 @@ STM_MUST_USE
 stm_status stm_alloc_ref(stm_alloc *a, uint64_t paddr);
 
 /*
- * Commit: sweep PENDING entries with `free_gen < committed_gen` (the
- * allocator.tla strict-less-than criterion). For each swept entry,
- * delete the tree entry and drop the PENDING list entry. Also commits
- * the bootstrap pool (which persists the bootstrap's own state).
+ * The allocator's part of a commit, in the steps tree_image.h has them. The
+ * flush first sweeps the PENDING entries with `free_gen < committed_gen` (the
+ * allocator.tla strict-less-than criterion): each one's tree entry and list
+ * entry go. The sweep stands whatever becomes of the commit. The bootstrap
+ * pool's bitmap is the caller's to commit, after the flush.
  *
- * The data-area tree is in-RAM in chunk 4b, so there is no on-disk
- * allocator-tree write here yet — chunk 5 (node serialization) adds
- * that. Bootstrap-pool state IS persisted, because the bootstrap pool
- * has its own on-disk format (chunk 4a).
+ * A finalize with no flush open is STM_OK: a device can be left out of a commit
+ * (FAULTED), and its allocator goes on answering the root it had.
  */
 STM_MUST_USE
-stm_status stm_alloc_commit(stm_alloc *a, uint64_t committed_gen);
-
-/*
- * The tree stm_alloc_commit wrote is the device's one copy of its allocator,
- * and on the medium only once a flush after it passed: _confirmed says one did.
- *
- * _undo, before the next stm_alloc_commit: where none did, and the device has
- * lost writes to a flush that failed since (stm_bdev_flush_losses) or is
- * `left_out` of the commit about to name its tree, the tree to name is the last
- * that was confirmed, or loaded, again. Its nodes are still there: their frees
- * wait for a commit past `free_gen`, the gen that failed, which nothing
- * acknowledged. The content stays, and the next stm_alloc_commit writes it
- * anew. Nothing to undo is STM_OK. After a failure (STM_ENOMEM) the tree is not
- * to be named, and need not be: the same call again undoes it, and without one
- * the next stm_alloc_commit writes another.
- */
-void stm_alloc_tree_confirmed(stm_alloc *a);
+stm_status stm_alloc_flush(stm_alloc *a, uint64_t committed_gen,
+                           stm_tree_image_root *out);
 STM_MUST_USE
-stm_status stm_alloc_tree_undo(stm_alloc *a, uint64_t free_gen, bool left_out);
+stm_status stm_alloc_finalize(stm_alloc *a);
+void stm_alloc_abort(stm_alloc *a);
+void stm_alloc_keep(stm_alloc *a);
 
 /*
  * Holds, in RAM only: a reader that copied records outside the sync lock
@@ -541,7 +489,7 @@ uint64_t stm_alloc_pending_unheld_blocks(const stm_alloc *a);
 /*
  * Counter reads (no tree scan), the data area's all of one moment: as the
  * last op on `a` to finish left them. Waits for no op and no commit, so a
- * commit's own sweep shows once stm_alloc_commit returns.
+ * commit's own sweep shows once stm_alloc_flush returns.
  */
 STM_MUST_USE
 stm_status stm_alloc_stats_get(const stm_alloc *a, stm_alloc_stats *out);
@@ -577,18 +525,20 @@ stm_status stm_alloc_lookup(const stm_alloc *a, uint64_t paddr,
  * Scrubber (P4-2): re-read every node of the on-disk allocator
  * tree and verify the full Merkle chain + AEAD tags. Does NOT
  * mutate the in-RAM tree. Returns STM_OK if the on-disk tree is
- * fully consistent with the recorded `current_tree_root` /
- * `current_tree_csum` / `current_tree_gen`. STM_ECORRUPT on Merkle
- * mismatch, STM_EBADTAG on AEAD failure.
+ * sound. STM_ECORRUPT on Merkle mismatch, STM_EBADTAG on AEAD failure.
  *
- * With no tree ever committed (current_tree_root == 0) returns
- * STM_OK trivially.
+ * With no tree ever committed returns STM_OK trivially.
  *
  * Intended for admin-invoked scrubs and for regression-testing the
  * read path end-to-end.
  */
 STM_MUST_USE
 stm_status stm_alloc_verify(const stm_alloc *a);
+
+/* Whether the durable tree is the image of what the handle holds, for tests:
+ * stm_tree_image_check. */
+STM_MUST_USE
+stm_status stm_alloc_check(stm_alloc *a, bool *out_same);
 
 /*
  * Range-containment query (chunk 4e). Answers "does `paddr` fall

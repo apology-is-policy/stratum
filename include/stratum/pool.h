@@ -506,8 +506,8 @@ stm_status stm_pool_fail_device(stm_pool *p, uint16_t device_id);
  * up by copying current-auth content. What a failed flush of it lost is
  * stale content like any other from here on: the flush that failed fails no
  * commit any more (stm_bdev_flush_loss_known). Its allocator's tree, which no
- * replica has, is not among that: the pool names one the device confirmed
- * (stm_alloc_tree_undo).
+ * replica has, is not among that: the pool names one that a commit landed
+ * with (stm_alloc_flush).
  *
  * Preconditions:
  *   - Slot state is FAULTED.

@@ -3233,6 +3233,7 @@ STM_TEST(dataset_load_takes_a_forest_and_nothing_else)
         { STM_OK, 5, { { 1, 0, "" }, { 2, 300, "a" }, { 3, 2, "a" },
                        { 4, 1, "b" }, { 300, 1, "a" } } },
         { STM_ECORRUPT, 2, { { 2, 1, "a" }, { 3, 2, "a" } } },    /* no root */
+        { STM_ECORRUPT, 0, { { 0, 0, "" } } },      /* the defaults alone */
         { STM_ECORRUPT, 2, { { 1, 2, "" }, { 2, 1, "a" } } },
         { STM_ECORRUPT, 3, { { 1, 0, "" }, { 2, 0, "a" }, { 3, 1, "b" } } },
         { STM_ECORRUPT, 3, { { 1, 0, "" }, { 2, 1, "a" }, { 3, 9, "b" } } },

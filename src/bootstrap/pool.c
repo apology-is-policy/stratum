@@ -1828,16 +1828,16 @@ stm_status stm_bootstrap_commit_defer_stage(stm_bootstrap *a)
 {
     if (!a) return STM_EINVAL;
     if (!a->defer_armed) return STM_EINVAL;
-    /* The recorder today is stm_alloc_commit's UNCONDITIONAL tail call
-     * (alloc.c: "The bootstrap pool still commits"), reached for every
-     * armed+staged bootstrap because sync_commit's stage loop and its
-     * alloc-commit loop share the same REMOVED/FAULTED skip set. The
-     * dirty disjunct below makes INV-1 independent of that cross-file
-     * convention (CF-4 B audit F1): engine reserves taint `dirty` but
-     * never call stm_bootstrap_commit themselves, so if a future change
-     * made alloc's tail call conditional, a dirty bitmap still stages
-     * here — rather than the final UB naming nodes whose bitmap bits
-     * were never made durable (the 4b-iii corruption class). */
+    /* The recorder today is stm_sync_commit's own stm_bootstrap_commit,
+     * right after each device's stm_alloc_flush, reached for every
+     * armed+staged bootstrap because the stage loop and the allocator loop
+     * share the same REMOVED/FAULTED skip set. The dirty disjunct below
+     * makes INV-1 independent of that cross-file convention (CF-4 B audit
+     * F1): engine reserves taint `dirty` but never call
+     * stm_bootstrap_commit themselves, so if a future change made that call
+     * conditional, a dirty bitmap still stages here -- rather than the final
+     * UB naming nodes whose bitmap bits were never made durable (the 4b-iii
+     * corruption class). */
     if (!a->defer_recorded &&
         !atomic_load_explicit(&a->dirty, memory_order_relaxed))
         return STM_OK;
@@ -1951,6 +1951,7 @@ stm_status stm_bootstrap_reconcile_mark(stm_bootstrap *a, uint64_t paddr,
     if (node + nnodes > a->total_nodes) return STM_EINVAL;
     for (uint64_t i = 0; i < nnodes; i++)
         bit_set(a->reconcile_marked, node + i);
+    stm_bootstrap_unfree(a, paddr, nblocks);
     return STM_OK;
 }
 

@@ -360,7 +360,7 @@ tried in order; first AEAD-verifying replica wins.
 `cas_auto_gc_sweep_locked` runs in two contexts:
 
 1. **Inside `stm_sync_commit`** (the original path). Runs BEFORE the
-   per-device `stm_alloc_commit` loop (P7-CAS-3 reordering closes
+   per-device `stm_alloc_flush` loop (P7-CAS-3 reordering closes
    R50 P2-1).
 2. **Out-of-band via `stm_sync_cas_gc_sweep`** (P7-CAS-5). Takes
    `sync->lock` internally; safe to call from any context that
@@ -401,7 +401,7 @@ Two-phase shape (post-P7-CAS-4):
      paddr, s->current_gen)`. **R51 P3-4**: when the target
      device's pool state is `STM_DEV_STATE_FAULTED` or
      `STM_DEV_STATE_REMOVED`, the alloc_free is skipped — the
-     `stm_alloc_commit` per-device loop also skips faulted/removed
+     `stm_alloc_flush` per-device loop also skips faulted/removed
      devices, so a successful alloc_free here would dirty the
      in-RAM alloc tree without ever persisting. Skipping keeps
      in-RAM and on-disk in lockstep. Other failures surface as
@@ -438,18 +438,18 @@ strict improvement.
 
 **Order vs alloc_commit (closes R50 P2-1)**: two-part fix.
 
-The sweep runs BEFORE the per-device `stm_alloc_commit` loop.
+The sweep runs BEFORE the per-device `stm_alloc_flush` loop.
 Phase 2's `stm_alloc_free` calls produce PENDING(free_gen=target_gen)
 entries in the in-RAM alloc trees; alloc_commit then PERSISTS those
 PENDING entries (alloc_commit's own sweep predicate is
 `free_gen<committed_gen`, so PENDING with free_gen=target_gen is
 NOT swept this cycle but IS persisted).
 
-`stm_alloc_load_tree_at` (R51 P1-1 inline fix) post-deserialize
+`stm_alloc_load` (R51 P1-1 inline fix) post-deserialize
 rebuilds `pending_head` by walking the loaded tree for refcount=0
 entries and emitting one `pending_entry` each with
 `free_gen=root_gen`. Without this rebuild, unmount loses the
-in-RAM pending_head; the next mount's `stm_alloc_commit`'s sweep
+in-RAM pending_head; the next mount's `stm_alloc_flush`'s sweep
 walks an empty pending_head and never reclaims tree-resident
 PENDING entries — the cross-mount leak the close claim depends on.
 

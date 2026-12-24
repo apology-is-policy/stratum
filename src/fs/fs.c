@@ -97,7 +97,7 @@
  *     phase-9.8-design.md §5.1.1. Unreachable at v1.0 Thylacine
  *     (serial single-session stratumd); A-5b prerequisite.
  *
- * stm_sync_commit nests stm_alloc_commit under sync->lock. Every reader-
+ * stm_sync_commit nests stm_alloc_flush under sync->lock. Every reader-
  * path inside stm_fs (stats_get) acquires the same order. Do not add a
  * path that takes alloc->lock and then sync->lock — the commit path
  * already owns the reverse, and crossing lock orders deadlocks.

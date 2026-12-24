@@ -469,7 +469,8 @@ Subsequent commits:           2-phase, in the CF-4 B order below.
 Phase 2: Flush (first; its node writes and fsyncs go into the defer window)
     stm_keyschema_commit(ks, target_gen)      // persist key-schema if dirty
     For each attached alloc in allocs[]:
-        stm_alloc_commit(alloc, target_gen)    // persist per-device tree
+        stm_alloc_flush(alloc, target_gen)     // the device's tree, an image too
+        stm_bootstrap_commit(its bootstrap)    // RECORDED, as below
     stm_alloc_roots_flush(roots, target_gen)   // the roots object: an image,
                                                //   finalized with the engines
     stm_dataset_index_commit_engines_flush(target_gen)
@@ -831,7 +832,9 @@ anything for the next: a commit tried again would name the file data the first
 flush lost, and be acknowledged. So once a flush of a device failed with data in
 flight, each barrier of it fails (`stm_bdev_barrier_defer_end`, 02-block) and no
 commit is acknowledged, until an open reads the device anew, or it has been out
-of the pool and back, stale as any that missed writes. While it is out (FAULTED)
+of the pool and back, stale as any that missed writes. A commit that finds
+nothing to write asks for no barrier and answers STM_OK: it says no more than the
+last one did. While it is out (FAULTED)
 its barrier is not asked for, so a pool goes on without a disk whose flushes
 fail. Taken back to be emptied (`stm_pool_begin_evacuation`) it answers for its
 loss as one that rejoins does. Device 0, which holds the pool's metadata, and one being evacuated cannot
@@ -855,17 +858,17 @@ the final.
 stale, and a replica answers for it. Its allocator's tree has no replica: one
 copy, on that device. A commit writes it before the barrier, so a barrier that
 fails, or that is never asked for because another device's failed first, may
-leave it on no medium. So the roots name the tree of the device's last confirmed
-commit (`stm_alloc_tree_undo`, before the device's commit) where the device is
-left out of this one, or lost a flush since the tree was written; that tree's
-nodes are still there, for no commit past the one that freed them was
-acknowledged. The content is not undone, and the device's next commit writes it
-anew. A device with no tree confirmed leaves the roots. A tree is confirmed by
-the barrier after it (`stm_alloc_tree_confirmed`), or by the open that loaded it.
+leave it on no medium. So a tree is the allocator's own only once a commit has
+landed with it, or an open has loaded it (`stm_alloc_finalize`,
+`stm_alloc_load`). A commit that fails gives its trees back, and where a device
+is left out of the next one the roots name the tree before: its nodes are all
+still there, since they are freed when their successors land. The content is not
+undone, and the device's next commit writes it anew. A device no commit has
+landed with leaves the roots.
 Tests: a_device_is_named_with_a_tree_its_medium_has (the flush's writes really
 lost; the device back at once, after a commit, or not at all; asked or never
 asked; one commit or two; from a loaded tree and from a pool's first commit),
-tree_home_alloc1_undone_commit, a_flush_that_failed_before_a_commit_fails_it.
+alloc_a_flush_given_up_leaves_the_tree_before, a_flush_that_failed_before_a_commit_fails_it.
 
 ### Extent / inode / dirent / xattr indices — three-phase commit (9.6-impl-4b-iii + 4c + 4d)
 
@@ -916,8 +919,8 @@ nodes (bounded, non-corrupting); the reverse order would let a later
 (9.6-impl-4b design §5.2 case A). At 4d the extent module's monolithic
 `_commit` internal `stm_bootstrap_commit` is retired from this code
 path (the test-only `stm_extent_index_commit` still calls it for
-unit-test isolation); the repair log and each allocator still call
-`stm_bootstrap_commit` internally, so the explicit call is redundant-but-cheap for them —
+unit-test isolation); the repair log still calls
+`stm_bootstrap_commit` internally, so the explicit call is redundant-but-cheap for it —
 harmless since the call is idempotent at the same gen.
 
 ### A data write in pieces
@@ -1287,7 +1290,7 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      tree was whole: an open frees nodes of trees but the one it mounts
      only once its claim is acknowledged, and a node a commit frees goes
      back only at a commit after its final was acknowledged
-     (stm_alloc_commit's free_gen < committed_gen; an evacuation step's
+     (stm_alloc_flush's free_gen < committed_gen; an evacuation step's
      frees go back sooner, on a device that takes no reservation
      again), so a content that lost nodes sat beside a claim
      acknowledged at auth_gen or below a gen acknowledged above. The
@@ -1372,7 +1375,7 @@ first record went answers `STM_EWEDGED` and the sync wedges.
 6. stm_keyschema_load_at(&ub_key_schema.ks_root, ks_version)
 7. stm_alloc_roots_load(ub.ub_alloc_root)
    For each roots-object entry (dev, tree_paddr, csum, tree_gen):
-       stm_alloc_load_tree_at(allocs[dev], tree_paddr, tree_gen, csum)
+       stm_alloc_load(allocs[dev], (tree_paddr, tree_gen, csum))
 ```
 
 `MountGenBump` (sync.tla) is the invariant: every mount must advance
@@ -1816,8 +1819,8 @@ daemon design.
   attempt's: that one sits on at most N - quorum devices and the
   acknowledged one on a quorum, whose unreadable holders count as
   unknown votes for it (review (s)(t)(u)(v) round 8 F1; OPEN-BUGS (av)).
-- **Per-device tree gens can diverge** when `stm_alloc_commit`
-  short-circuits on a clean tree (R7c P2-5). `ub_alloc_root_gen`
+- **Per-device tree gens can diverge** when `stm_alloc_flush` finds
+  nothing changed on a device (R7c P2-5). `ub_alloc_root_gen`
   (v3→) and per-entry `root_gen` in the alloc-roots object
   (v6→v7) carry the correct gen for AEAD decryption at mount.
 - **Content-quorum check is byte-level** on shared UB bytes — any
