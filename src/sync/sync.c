@@ -6441,28 +6441,41 @@ uint64_t stm_sync_avail_blocks(stm_sync *s)
     return n;
 }
 
-/* What `of` answers for each attached allocator, summed. The caller holds
- * fs->global (fs->global -> s->lock is the canonical order); `of` takes a->lock -- s->lock -> a->lock is the established
- * commit-path order (stm_sync_commit holds s->lock across stm_alloc_flush). */
-static uint64_t sync_allocs_sum(stm_sync *s, uint64_t (*of)(const stm_alloc *))
+/* What `of` answers for each attached allocator at `gen`, summed. The caller holds
+ * fs->global (fs->global -> s->lock is the canonical order); `of` takes a->lock:
+ * s->lock -> a->lock is the established commit-path order (stm_sync_commit holds
+ * s->lock across stm_alloc_flush). */
+static uint64_t sync_allocs_sum(stm_sync *s, uint64_t gen,
+                                uint64_t (*of)(const stm_alloc *, uint64_t gen))
 {
     if (!s) return 0;
     uint64_t total = 0;
     pthread_mutex_lock(&s->lock);
     for (uint16_t dev = 0; dev < STM_POOL_DEVICES_MAX; dev++)
-        if (s->allocs[dev]) total += of(s->allocs[dev]);
+        if (s->allocs[dev]) total += of(s->allocs[dev], gen);
     pthread_mutex_unlock(&s->lock);
     return total;
 }
 
+uint64_t stm_sync_pending_freed_by(stm_sync *s, uint64_t gen)
+{
+    return sync_allocs_sum(s, gen, stm_alloc_pending_freed_by);
+}
+
 uint64_t stm_sync_pending_free_blocks(stm_sync *s)
 {
-    return sync_allocs_sum(s, stm_alloc_pending_unheld_blocks);
+    return stm_sync_pending_freed_by(s, UINT64_MAX);
+}
+
+static uint64_t sync_swept_of(const stm_alloc *a, uint64_t gen)
+{
+    (void)gen;
+    return stm_alloc_swept_blocks(a);
 }
 
 uint64_t stm_sync_swept_blocks(stm_sync *s)
 {
-    return sync_allocs_sum(s, stm_alloc_swept_blocks);
+    return sync_allocs_sum(s, 0, sync_swept_of);
 }
 
 /* ------------------------------------------------------------------ */

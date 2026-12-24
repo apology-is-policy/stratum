@@ -2570,10 +2570,10 @@ STM_TEST(sync_multi_replace_device_online_happy_path) {
     STM_ASSERT_ERR(stm_pool_add_device(pool, &clash), STM_EEXIST);
 
     /* Cleanup: detach a4 is the caller's responsibility — finish did it. */
+    teardown_mirror_pool(bds, as, pool, s);
     stm_alloc_close(a4);
     stm_bdev_close(bd4);
     unlink(path4);
-    teardown_mirror_pool(bds, as, pool, s);
 }
 
 /* ========================================================================= */
@@ -2763,10 +2763,10 @@ STM_TEST(sync_multi_replace_resumes_after_step3_commit_failure) {
     STM_ASSERT_OK(stm_alloc_first_allocated(a4, &dev3_paddr, &dev3_len));
     STM_ASSERT_EQ(stm_paddr_device(dev3_paddr), 3u);
 
+    teardown_mirror_pool(bds, as, pool, s);
     stm_alloc_close(a4);
     stm_bdev_close(bd4);
     unlink(path4);
-    teardown_mirror_pool(bds, as, pool, s);
 }
 
 /* The retry after a failure past step 5 takes its own route, straight to the
@@ -2821,10 +2821,10 @@ STM_TEST(sync_multi_replace_resumed_at_its_drain_releases_its_claim) {
     bool evacuating = false;
     for (int64_t after = 1; after < 512 && !evacuating; after++) {
         if (s) {
+            teardown_mirror_pool(bds, as, pool, s);
             stm_alloc_close(a4);
             stm_bdev_close(bd4);
             unlink(path4);
-            teardown_mirror_pool(bds, as, pool, s);
             for (int i = 0; i < NDEV; i++) { bds[i] = NULL; as[i] = NULL; }
             pool = NULL; s = NULL; bd4 = NULL; a4 = NULL;
         }
@@ -2858,10 +2858,10 @@ STM_TEST(sync_multi_replace_resumed_at_its_drain_releases_its_claim) {
     }
 
     if (s) {
+        teardown_mirror_pool(bds, as, pool, s);
         stm_alloc_close(a4);
         stm_bdev_close(bd4);
         unlink(path4);
-        teardown_mirror_pool(bds, as, pool, s);
     }
 }
 
@@ -2936,10 +2936,10 @@ STM_TEST(sync_multi_replace_claim_blocks_concurrent_mutators) {
     STM_ASSERT_EQ((int)stm_pool_replace_claim(pool),
                    (int)STM_POOL_REPLACE_CLAIM_NONE);
 
+    teardown_mirror_pool(bds, as, pool, s);
     stm_alloc_close(a4);
     stm_bdev_close(bd4);
     unlink(path4);
-    teardown_mirror_pool(bds, as, pool, s);
 }
 
 /* R22 (P5-7) regression: two consecutive step-3 failures followed by
@@ -3030,10 +3030,10 @@ STM_TEST(sync_multi_replace_multi_retry_converges) {
     STM_ASSERT(probe != NULL);
     STM_ASSERT_EQ((int)probe->state, (int)STM_DEV_STATE_REMOVED);
 
+    teardown_mirror_pool(bds, as, pool, s);
     stm_alloc_close(a4);
     stm_bdev_close(bd4);
     unlink(path4);
-    teardown_mirror_pool(bds, as, pool, s);
 }
 
 /* R22 (P5-7) P3-1 regression: resume refuses to target slot 0 (the
@@ -3143,10 +3143,10 @@ STM_TEST(sync_multi_replace_refuses_same_uuid_different_alloc) {
         s, /*old=*/1, &new_dev, a4a, /*floor=*/2, &slot));
     STM_ASSERT_EQ(slot, 3u);
 
+    teardown_mirror_pool(bds, as, pool, s);
     stm_alloc_close(a4a);
     stm_bdev_close(bd4);
     unlink(path4);
-    teardown_mirror_pool(bds, as, pool, s);
 }
 
 /* A replace whose new device fails its setup rolls the add back. When the

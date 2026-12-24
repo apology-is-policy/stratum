@@ -405,9 +405,11 @@ uint64_t stm_alloc_avail_netfree_blocks(const stm_alloc *a);
  * durable as PENDING by the next commit and reclaimed by the commit
  * after that one, with nothing else changed in between: the second
  * of two commits made one after the other (tests/test_rc2_concurrent.c,
- * rc2_read_outlives_its_records_block). Only with nothing left to
- * sweep does a commit of an unchanged pool stop short (the
- * clean-commit short-circuit). The evacuation paths stamp the
+ * rc2_read_outlives_its_records_block). So it is where the metadata area
+ * has the nodes: a commit sweeps no more than it has room to write
+ * (stm_alloc_flush), and the rest waits for the ones after it. A commit
+ * of an unchanged pool stops short (the clean-commit short-circuit) when
+ * it swept nothing. The evacuation paths stamp the
  * authoritative gen; the sync layer's drops of replaced blocks stamp
  * the current one.
  *
@@ -488,8 +490,10 @@ stm_status stm_alloc_unpin(stm_alloc *a, uint64_t paddr);
  * allocator from the one a hold was taken on. */
 uint64_t stm_alloc_serial(const stm_alloc *a);
 
-/* The PENDING blocks no hold keeps: what commits can sweep. */
+/* The PENDING blocks no hold keeps: what commits can sweep. And of those the ones
+ * freed at generation `gen` or before. */
 uint64_t stm_alloc_pending_unheld_blocks(const stm_alloc *a);
+uint64_t stm_alloc_pending_freed_by(const stm_alloc *a, uint64_t gen);
 
 /* The blocks the sweeps of this handle have given back so far. */
 uint64_t stm_alloc_swept_blocks(const stm_alloc *a);

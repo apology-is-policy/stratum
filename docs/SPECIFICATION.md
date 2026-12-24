@@ -302,9 +302,10 @@ dataset mutex read path.
 A commit proceeds in this order:
 
 1. Arm barrier deferral on each device, so `fsync` inside the commit only sets a flag.
-2. Flush the key schema, sweep the CAS, and commit each device's allocator and the allocator roots.
+2. Flush the key schema and sweep the CAS.
 3. Flush every dataset engine: deep-clone the resident tree, fold the chain, write dirty nodes bottom-up.
-4. Flush the dataset and snapshot indexes, the repair log and the CAS index.
+4. Flush the dataset and snapshot indexes, the repair log and the CAS index; then each device's allocator, whose
+   sweep of freed runs takes the nodes the others left; and last the allocator roots.
 5. Compute the pool Merkle root and build the final uberblock. If it is content-identical to the last durable one,
    finish without writing anything.
 6. Write the **reservation uberblock**, which holds the old roots at a new generation.

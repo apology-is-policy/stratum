@@ -1971,19 +1971,25 @@ uint64_t stm_alloc_serial(const stm_alloc *a)
     return a ? a->serial : 0;
 }
 
-uint64_t stm_alloc_pending_unheld_blocks(const stm_alloc *a)
+uint64_t stm_alloc_pending_freed_by(const stm_alloc *a, uint64_t gen)
 {
     if (!a) return 0;
     stm_alloc *ma = (stm_alloc *)a;
     pthread_mutex_lock(&ma->lock);
     uint64_t n = ma->pending_blocks;
-    if (ma->barriers || ma->n_pinned) {
+    if (gen != UINT64_MAX || ma->barriers || ma->n_pinned) {
         n = 0;
         for (const pending_entry *e = ma->pending_head; e; e = e->next)
-            if (!alloc_held_locked(ma, e)) n += e->length_blocks;
+            if (e->free_gen <= gen && !alloc_held_locked(ma, e))
+                n += e->length_blocks;
     }
     alloc_unlock(ma);
     return n;
+}
+
+uint64_t stm_alloc_pending_unheld_blocks(const stm_alloc *a)
+{
+    return stm_alloc_pending_freed_by(a, UINT64_MAX);
 }
 
 uint64_t stm_alloc_swept_blocks(const stm_alloc *a)
@@ -2053,8 +2059,8 @@ static stm_status sweep_room_locked(stm_alloc *a, uint64_t leave, sweep_room *r)
 /* Delete the PENDING entries whose free_gen < committed_gen (allocator.tla's
  * Commit rule), but for those a hold keeps. Without room for all, as many as there
  * is room for in the order of their addresses, where a leaf's entries stand side by
- * side and cost it once; the next sweep goes on from there, round and round, so no
- * entry waits for those freed after it. */
+ * side and cost it once; the next sweep goes on from there, round and round, so none
+ * waits for more than one lap of them. */
 static stm_status alloc_sweep_locked(stm_alloc *a, uint64_t committed_gen,
                                      uint64_t leave)
 {

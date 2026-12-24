@@ -1907,11 +1907,30 @@ STM_TEST(alloc_a_written_tree_keeps_the_device_number) {
     unlink(g_tmp_path);
 }
 
-/* With room for a few leaves only, each sweep goes on where the last one stopped:
- * a run at the top of the device comes back though a hold lets go of others at the
- * bottom before every commit. */
+/* The places of the tree's nodes have the device's number, as its records do, also
+ * where it is told after the key. */
+STM_TEST(alloc_a_number_told_after_the_key_is_in_the_trees_places) {
+    make_tmp("told_after");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    STM_ASSERT_OK(stm_alloc_set_device_id(a, 3));
+    uint64_t p = 0, root = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(a, 1u, 0, &p));
+    STM_ASSERT_EQ(stm_paddr_device(p), 3u);
+    STM_ASSERT_OK(ta_commit(a, 2));
+    STM_ASSERT_OK(ta_root(a, &root, NULL));
+    STM_ASSERT_EQ(stm_paddr_device(root), 3u);
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* With room for two leaves only, each sweep goes on where the last one stopped: a
+ * run at the top of the device comes back though a hold lets go of others in the
+ * two lowest leaves before every commit, which are all a sweep that began at the
+ * bottom would ever take. */
 STM_TEST(alloc_a_sweep_goes_round) {
-    enum { RUNS = 2600, EACH = 4, MOST = 32 };
+    enum { RUNS = 2600, LOW = 2, APART = 700, MOST = 32 };
     make_tmp("round");
     stm_bdev *d = open_fresh_device();
     STM_ASSERT_OK(stm_bdev_resize(d, 2u * TEST_DEVICE_BYTES));    /* a run is two blocks */
@@ -1922,9 +1941,10 @@ STM_TEST(alloc_a_sweep_goes_round) {
     for (unsigned i = 0; i < RUNS; i++)
         STM_ASSERT_OK(stm_alloc_reserve(a, 1u, 0, &p[i]));
     STM_ASSERT_OK(ta_commit(a, 2));
-    for (unsigned i = 0; i < MOST * EACH; i++) {
-        STM_ASSERT_OK(stm_alloc_pin(a, p[i]));
-        STM_ASSERT_OK(stm_alloc_free(a, p[i], 4));
+    for (unsigned i = 0; i < MOST * LOW; i++) {
+        const uint64_t at = p[i / LOW + i % LOW * APART];
+        STM_ASSERT_OK(stm_alloc_pin(a, at));
+        STM_ASSERT_OK(stm_alloc_free(a, at, 4));
     }
     for (unsigned i = RUNS / 2u; i < RUNS; i += 2u)
         STM_ASSERT_OK(stm_alloc_free(a, p[i], 4));
@@ -1933,8 +1953,8 @@ STM_TEST(alloc_a_sweep_goes_round) {
     unsigned commits = 0, low = 0;
     uint64_t blocks = stm_alloc_swept_blocks(a), was = 0;
     for (bool there = true; there && commits < MOST; commits++, gen += 2u) {
-        for (unsigned k = 0; k < EACH; k++, low++)
-            STM_ASSERT_OK(stm_alloc_unpin(a, p[low]));
+        for (unsigned k = 0; k < LOW; k++, low++)
+            STM_ASSERT_OK(stm_alloc_unpin(a, p[low / LOW + low % LOW * APART]));
         stm_tree_image_root r;
         stm_alloc_stats st, now;
         STM_ASSERT_OK(stm_alloc_stats_get(a, &st));
@@ -1960,7 +1980,8 @@ STM_TEST(alloc_a_sweep_goes_round) {
     }
     stm_test_info("the last run went with commit %u", commits);
     STM_ASSERT_TRUE(commits > 1u && commits < 8u);
-    for (; low < MOST * EACH; low++) STM_ASSERT_OK(stm_alloc_unpin(a, p[low]));
+    for (; low < MOST * LOW; low++)
+        STM_ASSERT_OK(stm_alloc_unpin(a, p[low / LOW + low % LOW * APART]));
     free(p);
     stm_alloc_close(a);
     stm_bdev_close(d);

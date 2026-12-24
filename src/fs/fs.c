@@ -1350,9 +1350,8 @@ static uint64_t fs_admit_epoch(stm_fs *fs)
 }
 
 /* Whether nothing was admitted or freed since the last commit, so that
- * another makes no room for what this epoch refuses, but for the data blocks
- * the epoch before it freed (fs_orphan_step). Caller holds fs->txn
- * exclusive. */
+ * another makes no room for what this epoch refuses but by its sweep
+ * (fs_press_sweep). Caller holds fs->txn exclusive. */
 static bool fs_admit_idle(stm_fs *fs)
 {
     pthread_mutex_lock(&fs->admit_mu);
@@ -2499,11 +2498,11 @@ static bool fs_sweep_after(stm_fs *fs, uint64_t ds, stm_status s,
 static bool fs_post_inode_free_reclaim_locked(stm_fs *fs, uint64_t *swept);
 /* CF-4 C: reclaim-on-ENOSPC backstop -- sweep deferred PENDING then signal
  * a retry (wedges in place on a crash-equivalent commit failure). Used by
- * the reserve-bearing paths (write, the flush helpers, commit). *owed is
- * FS_OWED_ALL before an op's first round. */
-#define FS_OWED_ALL UINT64_MAX
+ * the reserve-bearing paths (write, the flush helpers, commit). *due is
+ * FS_DUE_ALL before an op's first round. */
+#define FS_DUE_ALL UINT64_MAX
 static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
-                                        uint64_t *owed);
+                                        uint64_t *due);
 
 /* The dirty buffer's hold on the pool: every attached device keeps the
  * buffered blocks out of every allocation but the drain's. */
@@ -3418,14 +3417,24 @@ static stm_status fs_press_commit(stm_fs *fs)
     return STM_OK;
 }
 
-/* The same for an op under fs->global EX, which no other is admitted
- * beside. Caller holds no span. */
-static stm_status fs_pressure_commit_ex(stm_fs *fs)
+/* The next commit for an op that one bought nothing: the runs freed by generation
+ * `by` that wait for a sweep give nodes back as they go, where they lie together
+ * whole leaves of the allocator's tree. *more: it swept some, so the op may ask
+ * again; with none due nothing runs. Locks and answers as fs_press_commit. */
+static stm_status fs_press_sweep(stm_fs *fs, uint64_t by, bool *more)
 {
-    fs_press_lock(fs);
-    stm_status s = fs_press_commit(fs);
-    stm_rwlock_unlock(&fs->txn);
-    return s;
+    uint64_t swept = 0;
+    *more = false;
+    if (stm_sync_pending_freed_by(fs->sync, by) == 0u) return STM_OK;
+    if (stm_dirty_buffer_drain_all(fs->dirty_buffer, fs_flush_drain_cb, fs) !=
+        STM_OK)
+        return STM_ENOSPC;
+    if (fs_post_inode_free_reclaim_locked(fs, &swept)) {
+        fs_mark_wedged_locked(fs);
+        return STM_EWEDGED;
+    }
+    *more = swept != 0u;
+    return STM_OK;
 }
 
 /* Admit the op's claim, refused in `epoch`, under fs->txn exclusive, which
@@ -3436,7 +3445,9 @@ static stm_status fs_pressure_commit_ex(stm_fs *fs)
  * commit made (specs/admit_room.tla); or that the buffer could not be
  * drained, so that none ran. Several ops refused in one epoch need
  * one commit: the first makes the room, and one that finds the epoch moved
- * asks before it commits again. Caller holds fs->global and no span. */
+ * asks before it commits again. And no run freed by then waits for a sweep any
+ * more, which would have made some (fs_press_sweep). Caller holds fs->global and
+ * no span. */
 static stm_status fs_press_admit(stm_fs *fs, uint64_t epoch)
 {
     stm_status s = STM_ENOSPC;
@@ -3446,11 +3457,15 @@ static stm_status fs_press_admit(stm_fs *fs, uint64_t epoch)
         s = fs_admit_try(fs);
     }
     if (s == STM_ENOSPC) {
-        s = fs_press_commit(fs);
-        if (s == STM_OK) {
+        const uint64_t by = stm_sync_current_gen(fs->sync);
+        bool more = true;
+        stm_status c = fs_press_commit(fs);
+        while (c == STM_OK && s == STM_ENOSPC && more) {
             fs_claim_remeasure(fs);
             s = fs_admit_try(fs);
+            if (s == STM_ENOSPC) c = fs_press_sweep(fs, by, &more);
         }
+        if (c != STM_OK) s = c;
     }
     if (s != STM_OK) stm_rwlock_unlock(&fs->txn);
     return s;
@@ -3465,7 +3480,7 @@ static stm_status fs_admit_ask(stm_fs *fs)
     return fs_admit_try(fs);
 }
 
-/* Admit the op's claim: refused, commit once and ask again. Caller holds
+/* Admit the op's claim: refused, commit and ask again. Caller holds
  * fs->global EX, so no other op is admitted beside it, and no span. */
 static stm_status fs_admit(stm_fs *fs)
 {
@@ -4359,10 +4374,10 @@ stm_status stm_fs_reserve(stm_fs *fs, uint64_t nblocks, uint64_t hint_paddr,
      * ENOSPC backstop as every other reserve choke, for uniformity. No
      * production caller today (the 9P/CLI paths reserve via write/create),
      * so this is future-proofing rather than a live gap. */
-    for (uint64_t owed = FS_OWED_ALL; s == STM_OK; ) {
+    for (uint64_t due = FS_DUE_ALL; s == STM_OK; ) {
         const fs_since since = fs_since_now(fs);
         s = stm_alloc_reserve(fs->alloc, nblocks, hint_paddr, out_paddr);
-        if (s != STM_ENOSPC || !fs_reclaim_on_enospc_locked(fs, since, &owed))
+        if (s != STM_ENOSPC || !fs_reclaim_on_enospc_locked(fs, since, &due))
             break;
         s = fs_admit(fs);
         if (s == STM_OK && hint_paddr != 0u) s = fs_admit_split(fs);
@@ -5302,14 +5317,14 @@ static stm_status fs_try_reclaiming(stm_fs *fs,
                                     stm_status (*attempt)(stm_fs *, void *),
                                     void *arg)
 {
-    for (uint64_t owed = FS_OWED_ALL;;) {
+    for (uint64_t due = FS_DUE_ALL;;) {
         const fs_since since = fs_since_now(fs);
         const stm_status s = attempt(fs, arg);
         if (s != STM_ENOSPC) return s;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
         if (fs->refused_hook) fs->refused_hook(fs->refused_hook_arg);
 #endif
-        if (!fs_reclaim_on_enospc_locked(fs, since, &owed)) return s;
+        if (!fs_reclaim_on_enospc_locked(fs, since, &due)) return s;
     }
 }
 
@@ -6317,12 +6332,12 @@ static stm_status fs_write_once(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
         return STM_EOVERFLOW;
     }
     stm_status s = fs_claim_data(fs, dataset_id, ino, off, len);
-    for (uint64_t owed = FS_OWED_ALL; s == STM_OK; ) {         /* CF-4 C */
+    for (uint64_t due = FS_DUE_ALL; s == STM_OK; ) {         /* CF-4 C */
         const fs_since since = fs_since_now(fs);
         s = fs_admit(fs);
         if (s == STM_OK)
             s = stm_sync_write_extent(fs->sync, dataset_id, ino, off, buf, len);
-        if (s != STM_ENOSPC || !fs_reclaim_on_enospc_locked(fs, since, &owed))
+        if (s != STM_ENOSPC || !fs_reclaim_on_enospc_locked(fs, since, &due))
             break;
         s = STM_OK;
     }
@@ -8213,8 +8228,8 @@ static stm_status fs_claim_orphan_part(stm_fs *fs, uint64_t ds, uint64_t ino,
  * that holds nothing else, halving until they do. It
  * has no name and nobody holds it, so nobody can miss them, and one a crash
  * leaves with fewer is an orphan still, which the next scan lists. Its own
- * record goes last, in the free. STM_ENOSPC: not even one fits, after a commit
- * that swept what data blocks waited for one, and the orphan is as it was.
+ * record goes last, in the free. STM_ENOSPC: not even one fits such an epoch, and
+ * the orphan is as it was.
  * Caller holds fs->global SH, the pin, and no span; what it claimed before is
  * dropped. */
 static stm_status fs_orphan_step(stm_fs *fs, stm_inode_index *iidx,
@@ -8861,10 +8876,12 @@ static bool fs_post_inode_free_reclaim_locked(stm_fs *fs, uint64_t *swept)
  * another op raised since then is not seen here: the sync's latch
  * (stm_sync_mark_wedged) makes these commits refuse instead.
  *
- * It ends: *owed, FS_OWED_ALL before an op's first round, is what was PENDING
- * after that one less what the later rounds swept, whatever other ops free
- * meanwhile, and a round that sweeps nothing is the last. A reserve refused
- * with nothing owed any more met a genuinely-full pool -> STM_ENOSPC.
+ * It ends: *due, FS_DUE_ALL before an op's first round, is that round's
+ * generation while a run freed by then waits for a sweep that no hold keeps,
+ * and 0 once there is none. What others free later does not count, a sweep goes
+ * on where the last one stopped, and a round that sweeps nothing is the last. A
+ * reserve refused with nothing due any more met a genuinely-full pool ->
+ * STM_ENOSPC.
  *
  * Its commits run under whatever fs->global mode the caller holds
  * (SH for the per-inode write/truncate/flush paths, EX for commit). Under
@@ -8873,11 +8890,11 @@ static bool fs_post_inode_free_reclaim_locked(stm_fs *fs, uint64_t *swept)
  * {insert; iset} span and every namespace op's mutations and holds off
  * new ones. Caller holds fs->global and no txn span of its own. */
 static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
-                                        uint64_t *owed)
+                                        uint64_t *due)
 {
-    const uint64_t due = *owed;
-    *owed = 0;
-    if (due == 0u) return false;
+    uint64_t by = *due;
+    *due = 0;
+    if (by == 0u) return false;
     if (stm_sync_pending_free_blocks(fs->sync) == 0)
         return fs_other_committed(fs, since);
     /* C-2-F2-audit F1: DRAIN-FIRST. stm_sync_commit persists the inode
@@ -8927,14 +8944,13 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
         return false;
     }
     uint64_t swept = 0;
+    if (by == FS_DUE_ALL) by = stm_sync_current_gen(fs->sync);
     if (predrain != STM_OK || fs_post_inode_free_reclaim_locked(fs, &swept)) {
         fs_mark_wedged_locked(fs);
         stm_rwlock_unlock(&fs->txn);
         return false;
     }
-    if (swept != 0u)
-        *owed = due == FS_OWED_ALL ? stm_sync_pending_free_blocks(fs->sync)
-              : due > swept        ? due - swept : 0u;
+    if (swept != 0u && stm_sync_pending_freed_by(fs->sync, by) != 0u) *due = by;
     stm_rwlock_unlock(&fs->txn);
     return true;
 }
@@ -10283,17 +10299,17 @@ static stm_status fs_readlink(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
 /* A write inside fs_truncate's span answered ENOSPC with nothing changed. Peers'
  * buffered ranges hold room against their drains, and the last commit's frees
  * are pending: release both for a retry, the frees a round at a time and until
- * nothing is owed (fs_reclaim_on_enospc_locked). The reclaim waits out every
+ * nothing is due (fs_reclaim_on_enospc_locked). The reclaim waits out every
  * span, so this runs outside ours; the pin keeps this inode as it was. A flush
  * that failed left its range buffered for a later commit to report, and the
  * reclaim would repeat that drain and wedge the fs, so it does not run after
  * one. */
 static stm_status fs_truncate_make_room_locked(stm_fs *fs, fs_txn *tx,
-                                               uint64_t *owed)
+                                               uint64_t *due)
 {
     fs_txn_end(fs, tx);
-    if (fs_flush_all_locked(fs) != STM_OK) *owed = 0;
-    else (void)fs_reclaim_on_enospc_locked(fs, fs_since_now(fs), owed);
+    if (fs_flush_all_locked(fs) != STM_OK) *due = 0;
+    else (void)fs_reclaim_on_enospc_locked(fs, fs_since_now(fs), due);
     return fs_txn_begin_claim(fs, tx);
 }
 
@@ -10369,8 +10385,8 @@ static stm_status fs_inline_grow_locked(stm_fs *fs, fs_txn *tx,
         memcpy(prefix, iv->si_data.inline_data, iv->si_data_len);
         stm_status ws = stm_sync_write_extent(fs->sync, ds, ino, at, prefix,
                                               block_size);
-        for (uint64_t owed = FS_OWED_ALL; ws == STM_ENOSPC && owed != 0u; ) {
-            ws = fs_truncate_make_room_locked(fs, tx, &owed);
+        for (uint64_t due = FS_DUE_ALL; ws == STM_ENOSPC && due != 0u; ) {
+            ws = fs_truncate_make_room_locked(fs, tx, &due);
             if (ws != STM_OK) break;
             ws = stm_sync_write_extent(fs->sync, ds, ino, at, prefix,
                                        block_size);
@@ -10520,8 +10536,8 @@ static stm_status fs_truncate(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
         if (new_size < cur_size) {
             stm_status ts = stm_sync_truncate(fs->sync, dataset_id, ino,
                                                  new_size, &cut);
-            for (uint64_t owed = FS_OWED_ALL; ts == STM_ENOSPC && owed != 0u; ) {
-                ts = fs_truncate_make_room_locked(fs, &tx, &owed);
+            for (uint64_t due = FS_DUE_ALL; ts == STM_ENOSPC && due != 0u; ) {
+                ts = fs_truncate_make_room_locked(fs, &tx, &due);
                 if (ts != STM_OK) break;
                 ts = stm_sync_truncate(fs->sync, dataset_id, ino, new_size,
                                        &cut);
@@ -13305,8 +13321,9 @@ static stm_status fs_migrate_gate(void *arg, const stm_extent_record *recs,
 }
 
 /* The sync migrate, admitted step by step: a refused step, or a whole
- * refused before any commit made room, ends the span, commits once and
- * resumes at the first hot extent left; a commit that buys no step
+ * refused before any commit made room, ends the span, commits and
+ * resumes at the first hot extent left; one that buys no step, with no run
+ * freed by then due for a sweep any more (fs_press_sweep),
  * answers STM_ENOSPC. In a span, other ops are admitted beside it, and may
  * take all the room a commit made: it then takes one step under the lock it
  * commits under (fs_press_admit), one so that no op waits for the whole
@@ -13316,6 +13333,7 @@ static stm_status fs_migrate_admitted(stm_fs *fs, uint64_t ds, uint64_t ino,
                                       bool spanned)
 {
     bool fresh = false, one = false;
+    uint64_t by = 0;
     fs_txn tx = {0};
     for (;;) {
         fs_migrate_gate_ctx g = { .fs = fs, .ds = ds, .ino = ino,
@@ -13327,9 +13345,15 @@ static stm_status fs_migrate_admitted(stm_fs *fs, uint64_t ds, uint64_t ino,
         if (spanned) fs_txn_end(fs, &tx);
         if (!g.refused) return s;
         const bool none = fresh && g.steps == 0u;
-        if (none && (one || !spanned)) return STM_ENOSPC;
         fs_press_lock(fs);
-        s = fs_press_commit(fs);
+        if (none && (one || !spanned)) {
+            bool more = false;
+            s = fs_press_sweep(fs, by, &more);
+            if (s == STM_OK && !more) s = STM_ENOSPC;
+        } else {
+            by = stm_sync_current_gen(fs->sync);
+            s = fs_press_commit(fs);
+        }
         one = none;
         if (one && s == STM_OK) fs_txn_keep(&tx);
         else stm_rwlock_unlock(&fs->txn);
@@ -15709,7 +15733,7 @@ static void fs_rollback_claim(stm_fs *fs, size_t newer)
 }
 
 /* Admit a rollback's second commit (fs_admit_rollback), counting the nodes
- * it frees, read here; refused, commit once and ask again, reading them
+ * it frees, read here; refused, commit and ask again, reading them
  * afresh: the set the credit counts is the set the reclaim frees, read
  * from the tree as the epoch the commit joins has it. Caller holds
  * fs->global EX and no span; *diverged is the caller's to free on every
@@ -15725,13 +15749,20 @@ static stm_status fs_rollback_admit(
     stm_status s = fs_admit_rollback(fs, ds, res, diverged->v, diverged->n,
                                      true, out_keep);
     if (s != STM_ENOSPC) return s;
-    s = fs_pressure_commit_ex(fs);
-    if (s != STM_OK) return s;
-    fs_claim_remeasure(fs);
-    *have_old = fs_rollback_read_diverged(fs, didx, ds, snap_paddr, snap_gen,
-                                          snap_csum, de_old, diverged);
-    return fs_admit_rollback(fs, ds, res, diverged->v, diverged->n, false,
-                             out_keep);
+    const uint64_t by = stm_sync_current_gen(fs->sync);
+    bool more = true;
+    fs_press_lock(fs);
+    stm_status c = fs_press_commit(fs);
+    while (c == STM_OK && s == STM_ENOSPC && more) {
+        fs_claim_remeasure(fs);
+        *have_old = fs_rollback_read_diverged(fs, didx, ds, snap_paddr, snap_gen,
+                                              snap_csum, de_old, diverged);
+        s = fs_admit_rollback(fs, ds, res, diverged->v, diverged->n, false,
+                              out_keep);
+        if (s == STM_ENOSPC) c = fs_press_sweep(fs, by, &more);
+    }
+    stm_rwlock_unlock(&fs->txn);
+    return c != STM_OK ? c : s;
 }
 
 /* Whether the epoch stands on what the reclaim's frees of `set` gave,

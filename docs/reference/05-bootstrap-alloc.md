@@ -132,7 +132,7 @@ takes entries in that order while they fit. Entries that share a leaf stand
 side by side then, and the leaf counts once (`stm_tree_image_one_leaf`), so
 a sweep takes whole leaves of them and not one entry per leaf. The next one
 goes on at the address where this one stopped (`sweep_from`), round and
-round: no entry waits for those freed after it. The others wait for the next
+round, so none waits for more than one lap. The others wait for the next
 commit. `stm_alloc_swept_blocks` counts what all sweeps gave back. That is why
 the commit flushes the allocators after every other tree, with only the
 allocator roots to come: the sweep has what the rest left, no op's claim

@@ -3020,27 +3020,30 @@ static stm_status fo_reserve_hook(uint64_t ino, void *arg)
  * keeps: its steps may grow the area, so each keeps to what the removes'
  * reserve leaves, and the commit after it is held to that. */
 STM_TEST(fs_steps_under_a_snapshot_leave_the_removes_their_room) {
-    enum { GONE = 4 };
+    enum { BESIDE = 40 };       /* room for some of it, not for all */
     fo_steps t;
     fo x = fo_big_up("fo_step_kept", FO_BY_CLOSE, &t);
     uint64_t snap = 0;
     char nm[32];
     t.x = &x;
-    for (unsigned i = 0; i < GONE; i++) {
-        snprintf(nm, sizeof nm, "f-%u", i);
+    uint64_t rn = 0, an = 0;
+    unsigned gone = 0;
+    for (; an < rn + BESIDE; gone++) {
+        snprintf(nm, sizeof nm, "f-%u", gone);
         STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME(nm)));
         STM_ASSERT_OK(stm_fs_commit(x.fs));
+        stm_fs_deletes_reserve_for_test(x.fs, &rn, &an);
     }
     STM_ASSERT_OK(stm_fs_create_snapshot(x.fs, x.ds, "s", 1, &snap));
     STM_ASSERT_TRUE(fo_reserve_stands(&x));
     stm_fs_set_orphan_step_hook_for_test(x.fs, fo_reserve_hook, &t);
     fo_close(&x, t.ino);
-    fprintf(stderr, "a close under a snapshot: %u steps, %zu left\n", t.steps,
-            fo_xattrs(&x, t.ino));
+    fprintf(stderr, "a close under a snapshot, %u files gone: %u steps, %zu left\n",
+            gone, t.steps, fo_xattrs(&x, t.ino));
     STM_ASSERT_TRUE(t.steps > 1u);
     STM_ASSERT_TRUE(fo_reserve_stands(&x));
     STM_ASSERT_OK(stm_fs_delete_snapshot(x.fs, snap, NULL));
-    for (unsigned i = GONE; i < GONE + 4u; i++) {
+    for (unsigned i = gone; i < gone + 4u; i++) {
         snprintf(nm, sizeof nm, "f-%u", i);
         STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME(nm)));
     }
@@ -3124,13 +3127,12 @@ typedef struct {
     unsigned  steps;
 } fo_snap_went;
 
-/* A step that has no room for one record commits once more if blocks freed an
- * epoch ago wait for it, for the allocator's store shrinks with them; and
- * answers at once if none do. */
-static void fo_blocks_wait_leg(const char *tag, bool wait)
-{
+/* A step with no room for one record in an epoch that holds nothing else answers
+ * at once, also with freed blocks waiting for a commit: no op pays for their
+ * sweep. The orphan is as it was, and goes when there is room. */
+STM_TEST(fs_a_step_with_no_room_for_one_record_answers) {
     enum { N = 64, HALVES = 7 };        /* 64, 32, ... 1 refused */
-    fo x = fo_up(tag, 0);
+    fo x = fo_up("fo_no_room", 0);
     uint64_t ino = 0, gone = 0;
     STM_ASSERT_OK(fo_create(&x, x.root, "gone", &gone));
     fo_pieces(&x, gone, 4);
@@ -3140,29 +3142,20 @@ static void fo_blocks_wait_leg(const char *tag, bool wait)
     STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("t")));
     STM_ASSERT_OK(stm_fs_unlink(x.fs, x.ds, x.root, FO_NAME("gone")));
     STM_ASSERT_OK(stm_fs_commit(x.fs));
-    if (!wait) STM_ASSERT_OK(stm_fs_commit(x.fs));
-    STM_ASSERT_EQ(stm_sync_pending_free_blocks(stm_fs_sync_for_test(x.fs)) != 0u,
-                  wait);
+    STM_ASSERT_TRUE(stm_sync_pending_free_blocks(stm_fs_sync_for_test(x.fs)) != 0u);
     atomic_uint commits = 0;
     stm_fs_set_pressed_hook_for_test(x.fs, fo_pressed_hook, &commits);
     stm_fs_refuse_ops_for_test(x.fs, 1u);
     stm_fs_refuse_admissions_for_test(x.fs, HALVES);
     fo_close(&x, ino);
     stm_fs_set_pressed_hook_for_test(x.fs, NULL, NULL);
-    STM_ASSERT_EQ(atomic_load(&commits), wait ? 1u : 0u);
-    STM_ASSERT_EQ(fo_still(&x, ino), !wait);
-    if (!wait) {
-        STM_ASSERT_EQ(fo_extents(&x, ino), (size_t)N);
-        STM_ASSERT_OK(fo_create(&x, x.root, "f", NULL));
-        STM_ASSERT_OK(fo_refused_op(&x));
-    }
+    STM_ASSERT_EQ(atomic_load(&commits), 0u);
+    STM_ASSERT_TRUE(fo_still(&x, ino));
+    STM_ASSERT_EQ(fo_extents(&x, ino), (size_t)N);
+    STM_ASSERT_OK(fo_create(&x, x.root, "f", NULL));
+    STM_ASSERT_OK(fo_refused_op(&x));
     fo_assert_gone(&x, ino);
     fo_down(&x);
-}
-
-STM_TEST(fs_a_step_commits_once_more_for_blocks_that_wait) {
-    fo_blocks_wait_leg("fo_blocks_wait", true);
-    fo_blocks_wait_leg("fo_no_blocks_wait", false);
 }
 
 static stm_status fo_snap_hook(uint64_t ino, void *arg)
