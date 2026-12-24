@@ -437,8 +437,8 @@ stm_status stm_alloc_ref(stm_alloc *a, uint64_t paddr);
  *
  * In an armed commit the sweep takes no more entries than there are nodes for,
  * beside the tree's other changes and the `leave` nodes the caller still needs of
- * the pool: the others wait for the next one. So nobody's room is spent on it, and
- * it fails no commit. A flush kept for the commit's retry sweeps nothing: the retry
+ * the pool: the others wait for the next one, which goes on where this one
+ * stopped. So nobody's room is spent on it, and it fails no commit. A flush kept for the commit's retry sweeps nothing: the retry
  * would write another tree.
  *
  * A finalize with no flush open is STM_OK: a device can be left out of a commit
@@ -490,6 +490,9 @@ uint64_t stm_alloc_serial(const stm_alloc *a);
 
 /* The PENDING blocks no hold keeps: what commits can sweep. */
 uint64_t stm_alloc_pending_unheld_blocks(const stm_alloc *a);
+
+/* The blocks the sweeps of this handle have given back so far. */
+uint64_t stm_alloc_swept_blocks(const stm_alloc *a);
 
 /* ========================================================================= */
 /* Inspection.                                                                */

@@ -6441,23 +6441,28 @@ uint64_t stm_sync_avail_blocks(stm_sync *s)
     return n;
 }
 
-uint64_t stm_sync_pending_free_blocks(stm_sync *s)
+/* What `of` answers for each attached allocator, summed. The caller holds
+ * fs->global (fs->global -> s->lock is the canonical order); `of` takes a->lock -- s->lock -> a->lock is the established
+ * commit-path order (stm_sync_commit holds s->lock across stm_alloc_flush). */
+static uint64_t sync_allocs_sum(stm_sync *s, uint64_t (*of)(const stm_alloc *))
 {
     if (!s) return 0;
-    /* Snapshot the attached-alloc pointers under s->lock (the canonical
-     * fs->global -> s->lock ordering; the caller holds fs->global), then
-     * sum what each alloc's sweep could take. stm_alloc_pending_unheld_blocks
-     * takes a->lock -- s->lock -> a->lock is the established commit-path
-     * order (stm_sync_commit holds s->lock across stm_alloc_flush). */
-    stm_alloc *snap[STM_POOL_DEVICES_MAX];
+    uint64_t total = 0;
     pthread_mutex_lock(&s->lock);
     for (uint16_t dev = 0; dev < STM_POOL_DEVICES_MAX; dev++)
-        snap[dev] = s->allocs[dev];
-    uint64_t total = 0;
-    for (uint16_t dev = 0; dev < STM_POOL_DEVICES_MAX; dev++)
-        if (snap[dev]) total += stm_alloc_pending_unheld_blocks(snap[dev]);
+        if (s->allocs[dev]) total += of(s->allocs[dev]);
     pthread_mutex_unlock(&s->lock);
     return total;
+}
+
+uint64_t stm_sync_pending_free_blocks(stm_sync *s)
+{
+    return sync_allocs_sum(s, stm_alloc_pending_unheld_blocks);
+}
+
+uint64_t stm_sync_swept_blocks(stm_sync *s)
+{
+    return sync_allocs_sum(s, stm_alloc_swept_blocks);
 }
 
 /* ------------------------------------------------------------------ */

@@ -159,6 +159,8 @@ struct stm_alloc {
      * key here. */
     stm_tree_image      image;
     uint64_t            last_swept;     /* entries the last flush's sweep took */
+    uint64_t            swept_blocks;   /* blocks every sweep so far gave back */
+    uint64_t            sweep_from;     /* where one with no room for all goes on */
     stm_btree_crypt_ctx cx;         /* metadata_key is NULL until set */
     uint8_t             crypt_key[32];
     const uint8_t      *each_val;   /* the entry alloc_each stands at */
@@ -1984,60 +1986,122 @@ uint64_t stm_alloc_pending_unheld_blocks(const stm_alloc *a)
     return n;
 }
 
-/* How many entries this commit's sweep may take (stm_alloc_flush). An entry less
- * is an edit: it adds no node to the tree, and what it writes is free again for the
- * next commit. */
-static stm_status alloc_sweep_most_locked(stm_alloc *a, uint64_t leave,
-                                          uint64_t *out)
+uint64_t stm_alloc_swept_blocks(const stm_alloc *a)
 {
-    *out = 0;
-    if (a->image.open) return STM_OK;
-    *out = UINT64_MAX;
-    uint64_t spare = stm_bootstrap_commit_spare(a->boot);
-    if (a->pending_count == 0 || spare == UINT64_MAX) return STM_OK;
-    spare = spare > leave ? spare - leave : 0u;
-    stm_tree_image_size z;
-    stm_status s = stm_tree_image_measure(&a->image, sizeof a->rec, &z);
-    if (s != STM_OK) return s;
-    stm_tree_image_claim c = { .edits = a->pending_count };
-    if (stm_tree_image_size_bound(&z, &c) <= spare) return STM_OK;
-    uint64_t fits = 0, past = a->pending_count;
-    while (past - fits > 1u) {
-        c.edits = fits + (past - fits) / 2u;
-        if (stm_tree_image_size_bound(&z, &c) <= spare) fits = c.edits;
-        else                                            past = c.edits;
+    if (!a) return 0;
+    stm_alloc *ma = (stm_alloc *)a;
+    pthread_mutex_lock(&ma->lock);
+    const uint64_t n = ma->swept_blocks;
+    alloc_unlock(ma);
+    return n;
+}
+
+static pending_entry *pending_merge(pending_entry *x, pending_entry *y)
+{
+    pending_entry *head = NULL, **end = &head;
+    while (x && y) {
+        pending_entry **low = x->start_block < y->start_block ? &x : &y;
+        *end = *low;
+        end  = &(*low)->next;
+        *low = *end;
     }
-    *out = fits;
+    *end = x ? x : y;
+    return head;
+}
+
+/* The list by address, in place: a sweep must not fail for memory. */
+static pending_entry *pending_sorted(pending_entry *list)
+{
+    pending_entry *run[64] = { 0 };             /* run[i]: 2^i entries or none */
+    while (list) {
+        pending_entry *one = list;
+        list      = one->next;
+        one->next = NULL;
+        unsigned i = 0;
+        for (; run[i]; i++) {
+            one    = pending_merge(run[i], one);
+            run[i] = NULL;
+        }
+        run[i] = one;
+    }
+    for (unsigned i = 0; i < 64u; i++) list = pending_merge(run[i], list);
+    return list;
+}
+
+/* The nodes this commit's sweep may write (stm_alloc_flush), and what it has taken
+ * so far. An entry less is an edit: it adds no node to the tree, and what it writes
+ * is free again for the next commit. */
+typedef struct {
+    bool                 all;           /* there is room for every entry */
+    uint64_t             spare;
+    stm_tree_image_size  size;
+    stm_tree_image_claim took;
+} sweep_room;
+
+static stm_status sweep_room_locked(stm_alloc *a, uint64_t leave, sweep_room *r)
+{
+    const uint64_t spare = stm_bootstrap_commit_spare(a->boot);
+    *r = (sweep_room){ .all = true, .spare = spare > leave ? spare - leave : 0u };
+    if (a->pending_count == 0 || spare == UINT64_MAX) return STM_OK;
+    stm_status s = stm_tree_image_measure(&a->image, sizeof a->rec, &r->size);
+    if (s != STM_OK) return s;
+    const stm_tree_image_claim every = { .edits = a->pending_count };
+    r->all = stm_tree_image_size_bound(&r->size, &every) <= r->spare;
     return STM_OK;
 }
 
 /* Delete the PENDING entries whose free_gen < committed_gen (allocator.tla's
- * Commit rule), but for those a hold keeps, and `most` of them at most. */
+ * Commit rule), but for those a hold keeps. Without room for all, as many as there
+ * is room for in the order of their addresses, where a leaf's entries stand side by
+ * side and cost it once; the next sweep goes on from there, round and round, so no
+ * entry waits for those freed after it. */
 static stm_status alloc_sweep_locked(stm_alloc *a, uint64_t committed_gen,
-                                     uint64_t most)
+                                     uint64_t leave)
 {
-    stm_status s = STM_OK;
-    bool any = false;
-    pending_entry **link = &a->pending_head;
-    for (; *link && most != 0u;) {
-        pending_entry *e = *link;
-        if (e->free_gen >= committed_gen || alloc_held_locked(a, e)) {
-            link = &e->next;
-            continue;
+    if (a->image.open) return STM_OK;
+    a->last_swept = 0;
+    sweep_room r;
+    stm_status s = sweep_room_locked(a, leave, &r);
+    if (s != STM_OK) return s;
+    if (!r.all) a->pending_head = pending_sorted(a->pending_head);
+    const uint64_t from = r.all ? 0u : a->sweep_from;
+    bool any = false, full = false;
+    for (unsigned lap = 0; lap < (from != 0u ? 2u : 1u) && !full; lap++) {
+        uint8_t before[8];
+        bool    first = true;
+        for (pending_entry **link = &a->pending_head; *link; ) {
+            pending_entry *e = *link;
+            if ((e->start_block < from) != (lap != 0u) ||
+                e->free_gen >= committed_gen || alloc_held_locked(a, e)) {
+                link = &e->next;
+                continue;
+            }
+            uint8_t key_buf[8];
+            encode_key(e->start_block, key_buf);
+            if (!r.all) {
+                r.took.edits++;
+                if (first || !stm_tree_image_one_leaf(&a->image, before, key_buf))
+                    r.took.leaves++;
+                if (stm_tree_image_size_bound(&r.size, &r.took) > r.spare) {
+                    a->sweep_from = e->start_block;
+                    full = true;
+                    break;
+                }
+                memcpy(before, key_buf, sizeof before);
+                first = false;
+            }
+            s = stm_btree_mt_delete(a->tree, key_buf, 8);
+            if (s == STM_ENOENT) s = STM_OK;
+            if (s != STM_OK) { full = true; break; }  /* the list still has it */
+            stm_tree_image_touch(&a->image, key_buf);
+            *link = e->next;
+            a->pending_count--;
+            a->pending_blocks -= e->length_blocks;
+            a->swept_blocks   += e->length_blocks;
+            free(e);
+            any = true;
+            a->last_swept++;
         }
-        uint8_t key_buf[8];
-        encode_key(e->start_block, key_buf);
-        s = stm_btree_mt_delete(a->tree, key_buf, 8);
-        if (s == STM_ENOENT) s = STM_OK;
-        if (s != STM_OK) break;             /* the list still has the entry */
-        stm_tree_image_touch(&a->image, key_buf);
-        *link = e->next;
-        a->pending_count--;
-        a->pending_blocks -= e->length_blocks;
-        free(e);
-        any = true;
-        a->last_swept++;
-        most--;
     }
     /* After a sweep that failed too, or lookups would answer for the set of
      * starts it had (R7-P1-1). */
@@ -2055,10 +2119,7 @@ stm_status stm_alloc_flush(stm_alloc *a, uint64_t committed_gen,
         return STM_EINVAL;
     }
     a->whole_n = 0;
-    if (!a->image.open) a->last_swept = 0;
-    uint64_t most = 0;
-    stm_status s = alloc_sweep_most_locked(a, leave, &most);
-    if (s == STM_OK) s = alloc_sweep_locked(a, committed_gen, most);
+    stm_status s = alloc_sweep_locked(a, committed_gen, leave);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (s == STM_OK) alloc_check_counters_locked(a, "commit");
 #endif

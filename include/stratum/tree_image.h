@@ -214,6 +214,9 @@ typedef struct {
     uint64_t edits;     /* whose record goes, or stays as long as it is: one
                          * out of line that gets shorter may come back inline,
                          * and takes more of its leaf */
+    uint64_t leaves;    /* not 0: the edits' keys lie in so many of the durable
+                         * tree's leaves (stm_tree_image_one_leaf); 0: in as many
+                         * as there are edits */
     bool     tail;      /* no edits, and each key, those due with them, lies
                          * past the last the tree has */
 } stm_tree_image_claim;
@@ -223,6 +226,11 @@ typedef struct {
 STM_MUST_USE
 stm_status stm_tree_image_measure(stm_tree_image *im, size_t val_max,
                                   stm_tree_image_size *out);
+
+/* Whether the measured image's durable tree has `a` and `b`, a <= b, in one leaf,
+ * or would. False too where that cannot be told. */
+bool stm_tree_image_one_leaf(stm_tree_image *im, const uint8_t *a,
+                             const uint8_t *b);
 
 /* At most this many nodes are reserved by the next flush, the claim touched
  * before it. But for a flush that meets a leaf it cannot read: that one needs

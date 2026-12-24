@@ -157,15 +157,19 @@ PENDING (crash-safe — #791 mount reconcile rebuilds `pending_head`; any later
 commit's sweep reclaims), returning to FREE either **lazily** at the next
 commit (which rides a commit that was happening anyway) or **on demand** via a
 reserve-path backstop. `fs_reclaim_on_enospc_locked`: when a data reserve
-returns `STM_ENOSPC` and `stm_sync_pending_free_blocks(fs->sync) > 0`, it commits
-twice (the second sweeps the deferred PENDING), and on while that leaves less
-PENDING than the commit before (a sweep takes the nodes its commit has left,
-05-bootstrap-alloc.md), and the caller retries the
-reserve once (`fs_try_reclaiming`). With nothing pending it retries only if
+returns `STM_ENOSPC` and `stm_sync_pending_free_blocks(fs->sync) > 0`, it runs one
+round: a commit that sweeps some of the PENDING, or, where the frees were not
+durable yet, the one after it. The caller then tries the reserve again
+(`fs_try_reclaiming`) and asks for another round if it is still refused: a sweep
+takes the nodes its commit has left (05-bootstrap-alloc.md), so where the metadata
+area is nearly full a round is not all of them, and the op waits for no more
+rounds than it needs. With nothing pending it retries only if
 another op committed since the try began (`fs_since`): of two writers refused
 together, one's reclaim makes the room of both. A commit of the op's own does
-not count, for it came before the op's last asking. Retried at most once ⇒ loop-free (a still-ENOSPC retry is a
-genuinely-full pool). Wired at every data-reserve
+not count, for it came before the op's last asking. It ends: an op is owed what was
+PENDING after its first round, less what each later one swept, whatever others free
+meanwhile, and a round that sweeps nothing is the last; a reserve refused with
+nothing owed any more met a genuinely-full pool. Wired at every data-reserve
 choke: `fs_flush_ino_locked` / `fs_flush_all_locked` (the buffer drain — covers
 buffered writes + the pre-flush of reflink/cfr/migrate/promote/truncate + the
 commit flush), the direct `stm_fs_write` paths, the inline→extent transitions,
@@ -199,8 +203,8 @@ Deliberate semantics change (documented, POSIX-correct): unlink no longer
 commits, so it is no longer durable-without-fsync and no longer advances the
 generation — aligned with every other lazy-durable mutation and with 31.2.1's
 "gen-age = real-commit count". Freed space is visible in
-`stm_fs_stats.data_pending_blocks` longer (the ZFS `freeing` shape). The
-double-commit runs under whatever `fs->global` mode the reserving op holds (SH
+`stm_fs_stats.data_pending_blocks` longer (the ZFS `freeing` shape). A
+round's commits run under whatever `fs->global` mode the reserving op holds (SH
 for the per-inode write/truncate/migrate/promote paths, EX for commit). Under
 SH it runs beside other ops, so it first takes `fs->txn` EX, which waits for
 every writer's {insert or extent; iset} span, every namespace op's mutations

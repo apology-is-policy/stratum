@@ -671,8 +671,18 @@ static stm_btree_engine_claim claim_of(const stm_tree_image_size *z,
         .dels      = c->edits,
         .put_bytes = sat_mul(puts, z->rec_bytes),
         .spill     = spill_of(z, c, sat_add(puts, c->edits)),
+        .reach     = c->leaves != 0u ? sat_add(puts, c->leaves) : 0u,
         .tail_bytes = c->tail ? z->rec_bytes : 0u,
     };
+}
+
+bool stm_tree_image_one_leaf(stm_tree_image *im, const uint8_t *a,
+                             const uint8_t *b)
+{
+    const size_t kl = im->src->key_len;
+    uint64_t n = 0;
+    return im->eng && stm_btree_engine_leaves_in_range(im->eng, a, kl, b, kl, 2u,
+                                                       &n) == STM_OK && n == 1u;
 }
 
 uint64_t stm_tree_image_size_bound(const stm_tree_image_size *z,

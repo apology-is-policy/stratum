@@ -126,8 +126,14 @@ record, and writes what changed in the tree since the last commit.
 An armed commit sweeps no more entries than it has nodes for: it asks
 what the pool may still hand it over its floor
 (`stm_bootstrap_commit_spare`), takes off the `leave` nodes the caller
-still needs, and measures how many entries fit the rest beside the
-tree's other changes. The others wait for the next commit. That is why
+still needs, and measures whether every entry fits the rest beside the
+tree's other changes. If not, it sorts the list by address, in place, and
+takes entries in that order while they fit. Entries that share a leaf stand
+side by side then, and the leaf counts once (`stm_tree_image_one_leaf`), so
+a sweep takes whole leaves of them and not one entry per leaf. The next one
+goes on at the address where this one stopped (`sweep_from`), round and
+round: no entry waits for those freed after it. The others wait for the next
+commit. `stm_alloc_swept_blocks` counts what all sweeps gave back. That is why
 the commit flushes the allocators after every other tree, with only the
 allocator roots to come: the sweep has what the rest left, no op's claim
 counts the runs that wait for one, and no commit fails over one. A flush
@@ -172,8 +178,7 @@ its free and the first after its last hold goes; a crash drops every hold.
   again) from the one a hold was taken on.
 - `stm_alloc_pending_unheld_blocks` is what commits can
   sweep; the reclaim-on-ENOSPC gate (`stm_sync_pending_free_blocks`)
-  counts it, so held blocks do not buy a commit pair per refused
-  reserve.
+  counts it, so held blocks do not buy commits per refused reserve.
 
 The send's use (`stm_sync_send_hold_begin` / `_pin` / `_settle` /
 `_end`, sync.h): every attached allocator's barrier before the send

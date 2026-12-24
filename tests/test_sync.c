@@ -31,6 +31,7 @@
 #include <stratum/inode.h>
 #include <stratum/xattr.h>
 #include <stratum/super.h>
+#include <stratum/tree_image.h>
 #include <stratum/sync.h>
 
 #include <stdio.h>
@@ -1368,6 +1369,73 @@ STM_TEST(sync_tamper_tree_node_surfaces_on_mount) {
 /* ========================================================================= */
 /* P4-3a: metadata-encryption key lifecycle.                                  */
 /* ========================================================================= */
+
+static stm_tree_image_root ub_root(const stm_bptr *bp, le64 gen)
+{
+    stm_tree_image_root r = { .paddr = stm_load_le64(bp->bp_paddr),
+                              .gen   = stm_load_le64(gen) };
+    memcpy(r.csum, bp->bp_csum, sizeof r.csum);
+    return r;
+}
+
+/* Each of the pool's own trees has a number of its own in its nodes' sealed
+ * headers: under another's, a node of that one would pass for its own. */
+STM_TEST(sync_every_tree_has_its_own_number) {
+    make_tmp("numbers");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+    make_fresh_pool(d, &a, &s, &pool);
+    uint64_t p = 0;
+    stm_tree_image_root runs;
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &p));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_OK(stm_alloc_get_tree_root(a, &runs));
+    stm_uberblock ub;
+    uint32_t label = 0, slot = 0;
+    stm_ub_key_schema_hdr keys;
+    STM_ASSERT_OK(stm_sb_mount_scan(d, &ub, &label, &slot));
+    STM_ASSERT_OK(stm_ub_key_schema_unpack(ub.ub_key_schema, &keys));
+    const struct { const char *tree; stm_tree_image_root root; uint64_t number; }
+    own[] = {
+        { "runs",        runs, STM_TREE_IMAGE_ID_ALLOC },
+        { "runs' roots", ub_root(&ub.ub_alloc_root, ub.ub_alloc_root_gen),
+          STM_TREE_IMAGE_ID_ALLOC_ROOTS },
+        { "datasets",    ub_root(&ub.ub_main_root, ub.ub_main_root_gen),
+          STM_TREE_IMAGE_ID_DATASETS },
+        { "snapshots",   ub_root(&ub.ub_snap_root, ub.ub_snap_root_gen),
+          STM_TREE_IMAGE_ID_SNAPSHOTS },
+        { "chunks",      ub_root(&ub.ub_cas_index_root, ub.ub_cas_index_root_gen),
+          STM_TREE_IMAGE_ID_CAS },
+        { "repairs",     ub_root(&ub.ub_repair_log_root, ub.ub_repair_log_root_gen),
+          STM_TREE_IMAGE_ID_REPAIR_LOG },
+        { "keys",        ub_root(&keys.ks_root, keys.ks_root_gen),
+          STM_TREE_IMAGE_ID_KEYSCHEMA },
+    };
+    stm_btree_crypt_ctx sealed = { .metadata_key = stm_sync_metadata_key(s) };
+    const stm_btree_crypt_ctx plain = { .plain = true };
+    memcpy(sealed.pool_uuid, POOL_UUID, sizeof sealed.pool_uuid);
+    memcpy(sealed.device_uuid, DEVICE_UUID, sizeof sealed.device_uuid);
+    static const stm_tree_image_source no_source = { .key_len = 8u };
+    for (size_t i = 0; i < sizeof own / sizeof own[0]; i++) {
+        STM_ASSERT(own[i].root.paddr != 0u);
+        for (uint64_t off = 0; off < 2u; off++) {
+            stm_tree_image im;
+            stm_tree_image_init(&im, &no_source, NULL, own[i].number ^ off);
+            stm_tree_image_place(&im, stm_alloc_bootstrap(a), d, 0,
+                                 own[i].number == STM_TREE_IMAGE_ID_KEYSCHEMA
+                                     ? &plain : &sealed);
+            im.durable = own[i].root;
+            const stm_status v = stm_tree_image_verify(&im);
+            stm_tree_image_close(&im);
+            stm_test_info("%s, %s number: %s", own[i].tree,
+                          off == 0u ? "its own" : "another", stm_strerror(v));
+            STM_ASSERT_EQ((int)v, (int)(off == 0u ? STM_OK : STM_ECORRUPT));
+        }
+    }
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
 
 /* P4-4a regression: replaces the P4-3a "ub_key_schema[0..32] carries
  * the plaintext pool key" property. Post-P4-4a the layout is a
