@@ -1504,6 +1504,17 @@ STM_TEST(fs_a_store_grows_by_what_is_made_and_not_by_what_goes) {
         STM_ASSERT_TRUE(w > p0.writes);
         STM_ASSERT_TRUE(k == 2u || more > p0.grows);    /* a tree is no record */
     }
+    /* The dataset trees finalize after the stores were written, and what each one
+     * replaced goes on its newest snapshot's record: the next commit owes it, as
+     * often as there are trees, and no more often than there are snapshots. */
+    STM_ASSERT_EQ(z.snapshots.records, 1u);
+    for (uint64_t trees = 0; trees < 6u; trees++)
+        for (uint64_t made = 0; made < 3u; made++) {
+            const stm_sync_store_growth g = { .trees = trees, .snapshots = made };
+            stm_sync_meta_price(&z, &g, &q);
+            STM_ASSERT_EQ(q.after.snapshots.due,
+                          trees < 1u + made ? trees : 1u + made);
+        }
     STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &goes));
     reuse_fs_done(fs);
 }
@@ -1525,6 +1536,9 @@ typedef struct {
     unsigned   presses;       /* the op's own commits for room */
     unsigned   let_at;        /* start the filler at this press (0: never) */
     unsigned   wait_ms;       /* ... and wait so long for a full epoch */
+    unsigned   stop_at;       /* the filler makes no more from this press on (0: until full) */
+    uint32_t   refuse_then;   /* ... and so many asks of a migrate are refused */
+    atomic_bool stop;
     atomic_bool full;         /* the filler was refused: the epoch is full */
     atomic_bool answered;     /* the op has answered */
     atomic_int  err;
@@ -1548,7 +1562,7 @@ static void *ar_fill(void *arg)
 {
     ar_ctx *c = arg;
     char nm[16];
-    for (unsigned i = 0; i < 4000u && !atomic_load(&c->full); i++) {
+    for (unsigned i = 0; i < 4000u && !atomic_load(&c->full) && !atomic_load(&c->stop); i++) {
         int n = snprintf(nm, sizeof nm, "f%u", i);
         uint64_t ino = 0;
         stm_status s = stm_fs_create_file(c->fs, 1, c->dir,
@@ -1582,6 +1596,10 @@ static void ar_pressed_hook(void *arg)
     ar_ctx *c = arg;
     if (!pthread_equal(pthread_self(), c->op)) return;
     if (++c->presses == c->let_at) ar_let_filler(c);
+    if (c->presses == c->stop_at) {
+        atomic_store(&c->stop, true);
+        stm_fs_refuse_migrate_asks_for_test(c->fs, c->refuse_then);
+    }
 }
 
 static void ar_begin(ar_ctx *c, stm_fs *fs, uint64_t dir, unsigned let_at)
@@ -1696,8 +1714,11 @@ STM_TEST(fs_a_refused_op_commits_when_anothers_epoch_is_full_too) {
 /* A migrate whose fresh epoch another writer fills before its next pass
  * takes a step under the lock it commits under. Two records, `gap` apart,
  * and the first `refuse` asks refused: those before the first commit, and
- * those of the pass after it, as they are when the filler came first. */
-static void ar_migrate_leg(const char *name, uint64_t gap, uint32_t refuse)
+ * those of the pass after it, as they are when the filler came first. So may
+ * it in the last pass (`last`), which costs one commit more; the filler itself
+ * ends at the third commit, or the count would hang on who is quicker. */
+static void ar_migrate_leg(const char *name, uint64_t gap, uint32_t refuse,
+                           uint32_t last)
 {
     const uint64_t REC = (uint64_t)STM_FS_RECORDSIZE_MAX, TAIL = 65536u;
     make_tmp(name);
@@ -1722,6 +1743,8 @@ static void ar_migrate_leg(const char *name, uint64_t gap, uint32_t refuse)
     STM_ASSERT_OK(stm_fs_commit(fs));
     ar_ctx c;
     ar_begin(&c, fs, dir, 1u);
+    c.stop_at = 3u;
+    c.refuse_then = last;
     stm_fs_refuse_migrate_asks_for_test(fs, refuse);
     stm_status s = stm_fs_migrate_to_cold(fs, 1, x);
     stm_fs_refuse_migrate_asks_for_test(fs, 0u);
@@ -1729,7 +1752,7 @@ static void ar_migrate_leg(const char *name, uint64_t gap, uint32_t refuse)
     STM_ASSERT_OK(s);
     /* One for the first refusal, one kept for a step of its own, and one
      * for the rest of the file, which goes on in shared passes. */
-    STM_ASSERT_EQ(c.presses, 3u);
+    STM_ASSERT_EQ(c.presses, 3u + last);
     size_t n = 0;
     STM_ASSERT_OK(stm_fs_read(fs, 1, x, REC + gap, got, (size_t)TAIL, &n));
     STM_ASSERT_EQ(n, (size_t)TAIL);
@@ -1887,8 +1910,11 @@ STM_TEST(fs_a_refused_migrate_asks_again_after_a_sweep) {
 
 STM_TEST(fs_a_migrate_steps_though_another_fills_its_epoch) {
     /* The whole file, the whole again, and its first record alone. */
-    ar_migrate_leg("refused_migrate_whole", 0u, 3u);
+    ar_migrate_leg("refused_migrate_whole", 0u, 3u, 0u);
+    ar_migrate_leg("refused_migrate_whole_last", 0u, 3u, 1u);
     /* Record by record from the start. */
     ar_migrate_leg("refused_migrate_steps", (uint64_t)STM_FS_RECORDSIZE_MAX,
-                   2u);
+                   2u, 0u);
+    ar_migrate_leg("refused_migrate_steps_last",
+                   (uint64_t)STM_FS_RECORDSIZE_MAX, 2u, 1u);
 }

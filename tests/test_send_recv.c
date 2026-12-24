@@ -28,6 +28,7 @@
 #include <stratum/fs_testing.h>
 #include <stratum/hash.h>
 #include <stratum/keyfile.h>
+#include <stratum/scrub.h>
 #include <stratum/send_recv.h>
 #include <stratum/snapshot.h>
 #include <stratum/sync.h>
@@ -371,9 +372,48 @@ STM_TEST(full_send_roundtrip_three_extents) {
     testpool_teardown(&tgt);
 }
 
+/* The three files as written, read from the device. */
+static void cross_check(stm_fs *fs, uint8_t *data, uint8_t *out, size_t large)
+{
+    stm_sync_dcache_drain_for_test(stm_fs_sync_for_test(fs));
+    for (uint64_t ino = 1; ino <= 3u; ino++) {
+        const size_t len = ino == 3u ? large : 4096u;
+        size_t got = 0;
+        data[0] = (uint8_t)ino;
+        for (size_t off = 0; off < len; off += got) {
+            got = 0;
+            STM_ASSERT_OK(stm_fs_read(fs, 1, ino, off, out + off, len - off, &got));
+            STM_ASSERT(got > 0);
+            if (got == 0) break;
+        }
+        STM_ASSERT_MEM_EQ(out, data, len);
+    }
+}
+
+/* A scrub that opens every block of the pool's files. */
+static void cross_scrub(stm_sync *s)
+{
+    stm_scrub *sc = NULL;
+    stm_scrub_status st = { 0 };
+    STM_ASSERT_OK(stm_scrub_create(s, &sc));
+    STM_ASSERT_OK(stm_sync_scrub_install_production_cb(s, sc));
+    STM_ASSERT_OK(stm_scrub_start(sc));
+    for (int i = 0; i < 4096 && st.state != STM_SCRUB_STATE_COMPLETED; i++) {
+        STM_ASSERT_OK(stm_scrub_step(sc));
+        STM_ASSERT_OK(stm_scrub_status_get(sc, &st));
+    }
+    STM_ASSERT_EQ((int)st.state, (int)STM_SCRUB_STATE_COMPLETED);
+    STM_ASSERT(st.blocks_verified > 0);
+    STM_ASSERT_EQ(st.blocks_failed, 0u);
+    STM_ASSERT_EQ(st.blocks_unrepairable, 0u);
+    stm_scrub_close(sc);
+}
+
 /* A stream carries what was sealed, not the seal: a pool of either cipher is sent to
  * one of the other, a file read hot, one whose data lies in chunks, and one large
- * enough for several records, and the target holds them under its own. */
+ * enough for several records, and the target holds them under its own. Each pool
+ * reads, scrubs and brings back from the cold what it sealed: one of the two is not
+ * in the cipher this machine would choose. */
 STM_TEST(a_send_crosses_from_one_cipher_to_the_other) {
     static const stm_aead_mode modes[] = { STM_AEAD_AEGIS256, STM_AEAD_XCHACHA20_SIV };
     enum { N = 74 * 4096 };
@@ -403,19 +443,11 @@ STM_TEST(a_send_crosses_from_one_cipher_to_the_other) {
         STM_ASSERT_OK(pipe_send_to_recv(sh, rh));
         stm_send_close(sh);
         sr_recv_close(rh);
-        stm_sync_dcache_drain_for_test(s_tgt);
-        for (uint64_t ino = 1; ino <= 3u; ino++) {
-            const size_t len = ino == 3u ? N : 4096u;
-            size_t got = 0;
-            data[0] = (uint8_t)ino;
-            for (size_t off = 0; off < len; off += got) {
-                got = 0;
-                STM_ASSERT_OK(stm_fs_read(tgt.fs, 1, ino, off, out + off, len - off, &got));
-                STM_ASSERT(got > 0);
-                if (got == 0) break;
-            }
-            STM_ASSERT_MEM_EQ(out, data, len);
-        }
+        cross_check(tgt.fs, data, out, N);
+        cross_check(src.fs, data, out, N);
+        cross_scrub(s_src);
+        STM_ASSERT_OK(stm_fs_promote_to_hot(src.fs, 1, 2));
+        cross_check(src.fs, data, out, N);
         testpool_teardown(&src);
         testpool_teardown(&tgt);
     }

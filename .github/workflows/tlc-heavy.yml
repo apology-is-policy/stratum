@@ -1,93 +1,78 @@
-# TLC on each HEAVY cfg in specs/ (a cfg too slow for every push; see
-# tools/tlc-matrix.py), one job a cfg: to its end, or for a RELEASE cfg (too
-# slow for a job) TLC's random simulation for the job's time, which the
-# release then runs to its end. Weekly on main; by hand; or on a push
-# to tlc-heavy/<name>, to hear what a branch's heavy cfgs say before it lands
-# (a dispatch needs the workflow on main already, a push does not).
-name: tlc-heavy
-
+# THROWAWAY: not to land.
+name: planted-faults
 on:
-  schedule:
-    - cron: '17 3 * * 0'
-  workflow_dispatch:
   push:
     branches: ['tlc-heavy/**']
-
 jobs:
-  matrix:
-    name: TLC heavy / matrix
+  test:
+    name: ${{ matrix.g.name }}
     runs-on: ubuntu-24.04
-    outputs:
-      cfgs: ${{ steps.m.outputs.cfgs }}
-      count: ${{ steps.m.outputs.count }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: every cfg has a module and well-formed EXPECT and HEAVY lines
-        run: python3 tools/tlc-matrix.py lint
-
-      - id: m
-        name: the HEAVY cfgs
-        run: |
-          m=$(python3 tools/tlc-matrix.py heavy)
-          echo "cfgs=$m" >> "$GITHUB_OUTPUT"
-          echo "count=$(echo "$m" | jq '.include | length')" >> "$GITHUB_OUTPUT"
-
-  tlc:
-    name: TLC heavy / ${{ matrix.cfg }}${{ matrix.mode == 'simulate' && ' (simulated)' || '' }}
-    needs: matrix
-    if: needs.matrix.outputs.count != '0'
-    runs-on: ubuntu-24.04
-    # GitHub's limit for a job. A cfg that needs longer carries a RELEASE
-    # line: simulated here, run to its end before each release.
-    timeout-minutes: 360
+    timeout-minutes: 340
     strategy:
       fail-fast: false
-      # Hours a job: at most ten at once, so the account's other runs
-      # (every push's CI) still find runners.
-      max-parallel: 10
-      matrix: ${{ fromJSON(needs.matrix.outputs.cfgs) }}
+      max-parallel: 6
+      matrix:
+        g: [{"name": "nmut-control", "table": "nmut", "names": "unchanged"}, {"name": "nmut-00", "table": "nmut", "names": "every-number-low-first extent-ino-low-first extent-offset-low-first dirent-dir-low-first dirent-probe-low-first inode-low-first"}, {"name": "nmut-01", "table": "nmut", "names": "xattr-ino-low-first xattr-probe-low-first covers-its-end next-not-noted first-step-only reach-too-short"}, {"name": "nmut-02", "table": "nmut", "names": "step-is-the-reach reads-one-past answer-forgets-next touching-forgets-the-one-before touching-takes-the-next punch-ends-early"}, {"name": "nmut-03", "table": "nmut", "names": "truncate-starts-late shift-starts-at-the-cutoff count-goes-on-after-a-seal page-ends-one-early cursor-stays-on-the-last tombstones-listed"}, {"name": "nmut-04", "table": "nmut", "names": "a-snapshot-shows-whiteouts probes-wrap freed-bound-only-rises first-freed-is-the-last cold-looked-for-in-the-whole-file truncate-looks-in-the-whole-file"}, {"name": "nmut-05", "table": "nmut", "names": "truncate-takes-the-crossing-cold an-empty-range-touches range-taken-for-the-file lookup-builds-the-filter an-old-filter-answers changes-do-not-age-the-filter"}, {"name": "nmut-06", "table": "nmut", "names": "scans-of-several-moments mark-by-bytes-only read-never-again failed-write-not-counted right-half-freed flush-keeps-the-delivered"}, {"name": "nmut-07", "table": "nmut", "names": "flush-drops-the-rest insert-tells-of-the-flush delete-tells-of-the-flush top-frees-the-root messages-stay-left moment-goes-on-in-the-newer-tree"}, {"name": "nmut-08", "table": "nmut", "names": "moment-keeps-what-was-given moment-filters-the-second-start pinned-lookup-goes-on a-scan-keeps-the-last-next read-turns-without-end the-last-turn-forgets-the-buffer"}, {"name": "nmut-09", "table": "nmut", "names": "nothing-left-is-not-read-again flush-forgets-the-rest flush-done-forgets-nothing"}, {"name": "vmut-control", "table": "vmut", "names": "unchanged"}, {"name": "vmut-00", "table": "vmut", "names": "siv-key-is-the-key-twice another-label tag-goes-first seal-says-the-long-tag seal-asks-the-machine a-short-seal-is-opened"}, {"name": "vmut-01", "table": "vmut", "names": "by-name-takes-the-first a-prefix-is-a-name spare-bytes-not-cleared spare-bytes-not-read a-key-without-a-cipher plain-whatever-the-key"}, {"name": "vmut-02", "table": "vmut", "names": "label-forgets-the-cipher none-is-this-machines a-later-builds-is-corrupt open-asks-the-machine create-asks-the-machine create-takes-any-number"}, {"name": "vmut-03", "table": "vmut", "names": "format-forgets-the-choice stats-ask-the-machine state-line-says-another allocator-asks-the-machine roots-ask-the-machine cas-asks-the-machine"}, {"name": "vmut-04", "table": "vmut", "names": "datasets-ask-the-machine repair-log-asks-the-machine snapshots-ask-the-machine a-write-asks-the-machine a-read-asks-the-machine a-chunk-asks-the-machine"}, {"name": "vmut-05", "table": "vmut", "names": "a-cold-read-asks-the-machine a-promotion-asks-the-machine a-scrub-asks-the-machine a-send-asks-the-machine"}, {"name": "pmut-control", "table": "pmut", "names": "unchanged"}, {"name": "pmut-00", "table": "pmut", "names": "take-is-not-counted freed-anew-stays-counted taken-back-stays-counted no-floor floor-off-by-one floor-outlives-its-commit"}, {"name": "pmut-01", "table": "pmut", "names": "pending-not-marked taken-back-stays-marked credit-counts-the-pending credit-counts-twice gain-of-any-generation gain-counts-twice"}, {"name": "pmut-02", "table": "pmut", "names": "tail-cut-half-as-often tail-forgets-the-leaf-there-was tail-counted-in-entries a-merge-may-use-the-reserve due-forgotten clones-destroy-not-held"}, {"name": "pmut-03", "table": "pmut", "names": "rollbacks-target-an-edit new-clone-not-counted new-key-not-counted a-key-of-each kept-for-the-fresh-alone kept-though-not-durable"}, {"name": "pmut-04", "table": "pmut", "names": "an-unasked-retry-drops-it kept-past-its-landing a-flush-uses-the-kept-up a-faulted-devices-tree-stays-open a-root-of-nothing a-node-of-any-generation"}, {"name": "pmut-05", "table": "pmut", "names": "spill-of-more-records-than-there-are edits-cost-nothing adds-take-no-bytes all-is-what-is-due after-forgets-the-inner-nodes roots-free"}, {"name": "pmut-06", "table": "pmut", "names": "dataset-made-free dataset-roots-free dataset-edits-free lists-free snapshots-free snapshot-edits-free"}, {"name": "pmut-07", "table": "pmut", "names": "chunks-free chunk-drops-free unreferenced-free pieces-free drops-free unref-free"}, {"name": "pmut-08", "table": "pmut", "names": "sweep-asks-for-no-room sweep-leaves-the-roots-nothing sweep-takes-the-floor sweep-in-a-retry sweep-all-or-nothing sweep-one-too-many"}, {"name": "pmut-09", "table": "pmut", "names": "sweep-counts-no-leaf sweep-counts-each-a-leaf sweep-begins-at-the-bottom sweep-goes-no-second-lap sweep-unsorted sort-loses-a-run"}, {"name": "pmut-10", "table": "pmut", "names": "swept-blocks-count-entries one-leaf-always claim-forgets-the-due reclaim-one-commit reclaim-one-round press-one-round"}, {"name": "pmut-11", "table": "pmut", "names": "reclaim-until-all-is-swept keys-free key-edits-free log-has-what-it-will log-free fits-forgets-the-stores"}, {"name": "pmut-12", "table": "pmut", "names": "fits-forgets-the-growth fits-forgets-the-reserve reserve-of-the-stores-now credit-not-taken only-room-is-held-to-the-reserve reserve-forgets-the-stores"}, {"name": "pmut-13", "table": "pmut", "names": "reserve-forgets-a-snapshot pieces-not-claimed drops-not-claimed trees-not-claimed floor-asks-for-what-comes-back"}, {"name": "hw-0", "table": "hw", "names": "hw"}, {"name": "hw-1", "table": "hw", "names": "hw"}, {"name": "hw-2", "table": "hw", "names": "hw"}]
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: tla2tools v1.7.4
+      - name: install deps
         run: |
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
-              https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla2tools.jar" \
-              | sha256sum -c -
+          # The runner image's Microsoft source, which nothing here uses, has
+          # failed apt-get update before any test ran (OPEN-BUGS (ec)).
+          { sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d || true; } \
+              | sudo xargs -r rm -f
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+              build-essential pkg-config cmake ninja-build \
+              liburing-dev
 
-      # 20700 s = 5 h 45 min: the cap ends TLC before the job's limit does,
-      # so a cfg that runs out of time still reports the states it reached.
-      - name: ${{ matrix.cfg }}.cfg against ${{ matrix.module }}.tla (${{ matrix.mode }})
-        run: python3 tools/tlc-matrix.py ${{ matrix.mode }} /tmp/tla2tools.jar ${{ matrix.cfg }} 20700
+      - name: install libsodium
+        run: |
+          # ubuntu-24.04's apt ships libsodium 1.0.18; we need 1.0.19+ for
+          # AEGIS-256. Build from source if apt's version is too old.
+          if apt list --installed 2>/dev/null | grep -q libsodium; then
+              sudo apt-get remove -y libsodium-dev libsodium23 || true
+          fi
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/libsodium.tar.gz \
+              https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz
+          tar xzf /tmp/libsodium.tar.gz -C /tmp
+          cd /tmp/libsodium-1.0.20
+          ./configure --prefix=/usr/local --disable-debug
+          make -j$(nproc)
+          sudo make install
+          sudo ldconfig
+          pkg-config --modversion libsodium
 
-  # A red weekly run opens an issue, or comments on the open one: nobody
-  # watches a run no push started. A run a person cancelled says nothing.
-  report:
-    name: TLC heavy / report
-    needs: [matrix, tlc]
-    if: >-
-      !cancelled() && github.event_name == 'schedule' &&
-      (needs.matrix.result != 'success' ||
-      (needs.tlc.result != 'success' && needs.tlc.result != 'skipped'))
-    runs-on: ubuntu-24.04
-    permissions:
-      actions: read
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@v4
+      - name: install liboqs
+        run: |
+          sudo apt-get install -y --no-install-recommends liboqs-dev || true
+          if ! pkg-config --exists liboqs; then
+              echo "liboqs not available via apt; building from source"
+              # 0.11.0 uses the final FIPS 203 symbol names
+              # (OQS_KEM_ml_kem_768_*); 0.10.0 had them as _ipd_ only.
+              git clone --depth 1 --branch 0.11.0 https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs
+              cmake -S /tmp/liboqs -B /tmp/liboqs/build -GNinja \
+                    -DCMAKE_INSTALL_PREFIX=/usr/local \
+                    -DOQS_BUILD_ONLY_LIB=ON -DOQS_USE_OPENSSL=OFF
+              sudo cmake --build /tmp/liboqs/build --target install
+          fi
 
-      - name: one open issue names the failing cfgs
+      - name: run
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: tools/tlc-heavy-issue.sh
+          CC: clang
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          set +e; mkdir -p "$RUNNER_TEMP/w"
+          if [ "${{ matrix.g.table }}" = hw ]; then
+            cmake -S . -B "$RUNNER_TEMP/b" -DCMAKE_BUILD_TYPE=Release -DSTM_ENABLE_PQ=OFF > "$RUNNER_TEMP/cfg" && cmake --build "$RUNNER_TEMP/b" -j4 --target test_sync_multi > "$RUNNER_TEMP/make" 2>&1 || { tail -n 30 "$RUNNER_TEMP/make"; exit 1; }
+            export STM_TEST_ONLY=sync_multi_two_power_losses_dead; end=$(( $(date +%s) + 2400 )); mkdir "$RUNNER_TEMP/o"
+            one() { i=0; while [ "$(date +%s)" -lt "$end" ]; do i=$((i+1)); "$RUNNER_TEMP/b/tests/test_sync_multi" > "$RUNNER_TEMP/o/$1-$i" 2>&1 || echo "$1-$i" >> "$RUNNER_TEMP/red"; done; }
+            for j in 1 2 3 4 5 6; do one $j & done; wait
+            echo "runs: $(ls "$RUNNER_TEMP/o" | wc -l), red: $(cat "$RUNNER_TEMP/red" 2>/dev/null | wc -l)"; tail -n 3 "$RUNNER_TEMP/o/1-1"
+            [ ! -s "$RUNNER_TEMP/red" ] && exit 0
+            for r in $(head -n 5 "$RUNNER_TEMP/red"); do echo "== $r"; tail -n 60 "$RUNNER_TEMP/o/$r"; done; exit 1
+          fi
+          TREE=$GITHUB_WORKSPACE python3 -u .fault/${{ matrix.g.table }}.py "$RUNNER_TEMP/w" ${{ matrix.g.names }} 2>&1 | tee "$RUNNER_TEMP/out"
+          grep -q '^done,' "$RUNNER_TEMP/out" || exit 1
+          ! grep -E '^[?][?][?]|DOES NOT BUILD|[(]time[)]' "$RUNNER_TEMP/out"

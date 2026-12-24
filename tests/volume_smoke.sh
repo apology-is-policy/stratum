@@ -1342,5 +1342,37 @@ cmp -s "$D/out" "$D/host/a.txt" && ok "a move held past a remount" || no "the mo
 if F read /in/host/deep/er/b.txt > "$D/out" 2>/dev/null; then no "a removed file came back"; else ok "a removal held past a remount"; fi
 stop
 
+# What seals a volume is chosen when it is made and holds for good. Each volume says of itself what
+# it was given, before a remount and after, and gives its file back; a name that is none makes nothing.
+says() { "$B" fs -s "$D/ctl.sock" read /state 2>/dev/null | sed -n 's/^cipher: //p'; }
+for c in aegis256 xchacha20-siv auto; do
+    W=$D/c-$c.stm
+    "$B" mkfs "$W" --size 64M --cipher "$c" > "$D/cipher.log" 2>&1 || { no "mkfs --cipher $c: $(tail -1 "$D/cipher.log")"; continue; }
+    said=
+    for round in 1 2; do
+        rm -f "$S" "$D/ctl.sock"
+        "$B" serve "$W" --listen "$S" --keyfile "$W.key" --ctl-listen "$D/ctl.sock" > "$D/serve.log" 2>&1 &
+        SP=$!
+        for _ in $(seq 1 100); do { [ -S "$S" ] && [ -S "$D/ctl.sock" ]; } && break; kill -0 "$SP" 2>/dev/null || break; sleep 0.1; done
+        said="$said $(says)"
+        [ "$round" = 2 ] || F write /big.bin < "$D/host/big.bin" > /dev/null 2>&1 || no "a write into a volume of $c"
+        F read /big.bin > "$D/out" 2>/dev/null
+        cmp -s "$D/out" "$D/host/big.bin" || no "a volume of $c gave other bytes back, round $round"
+        stop
+    done
+    case "$c:$said" in
+        "auto: aegis256 aegis256" | "auto: xchacha20-siv xchacha20-siv" | "$c: $c $c") ok "a volume made with --cipher $c says$said" ;;
+        *) no "a volume made with --cipher $c says$said" ;;
+    esac
+    rm -f "$W" "$W.key"
+done
+if "$B" mkfs "$D/c-none.stm" --size 64M --cipher rot13 > "$D/cipher.log" 2>&1; then
+    no "mkfs took --cipher rot13"
+elif LC_ALL=C grep -q 'bad --cipher: rot13' "$D/cipher.log" && [ ! -e "$D/c-none.stm" ] && [ ! -e "$D/c-none.stm.key" ]; then
+    ok "mkfs refuses a cipher it does not know, and makes nothing"
+else
+    no "mkfs --cipher rot13: $(tail -1 "$D/cipher.log")"
+fi
+
 [ "$SKIPPED" = 0 ] || echo "skipped: $SKIPPED group(s) of checks this run could not make (each a \"note: skipped:\" line above)"
 exit $BAD
