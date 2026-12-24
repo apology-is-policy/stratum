@@ -2055,8 +2055,8 @@ typedef struct {
 static stm_status sp_shadow_append(sp_load_ctx *lc, const snapshot_slot *src) {
     if (lc->shadow_len == lc->shadow_cap) {
         size_t new_cap = lc->shadow_cap == 0 ? 8 : lc->shadow_cap * 2;
-        snapshot_slot *new_buf = realloc(lc->shadow_slots,
-                                            new_cap * sizeof(snapshot_slot));
+        snapshot_slot *new_buf = stm_tree_image_realloc(
+            lc->shadow_slots, new_cap * sizeof(snapshot_slot));
         if (!new_buf) return STM_ENOMEM;
         lc->shadow_slots = new_buf;
         lc->shadow_cap = new_cap;

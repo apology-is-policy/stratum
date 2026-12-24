@@ -637,8 +637,8 @@ static stm_status cas_shadow_append(cas_load_ctx *lc,
                                        const stm_cas_record *r) {
     if (lc->shadow_len == lc->shadow_cap) {
         size_t new_cap = lc->shadow_cap == 0 ? 8 : lc->shadow_cap * 2;
-        stm_cas_record *new_buf = realloc(lc->shadow,
-                                            new_cap * sizeof(stm_cas_record));
+        stm_cas_record *new_buf = stm_tree_image_realloc(
+            lc->shadow, new_cap * sizeof(stm_cas_record));
         if (!new_buf) return STM_ENOMEM;
         lc->shadow     = new_buf;
         lc->shadow_cap = new_cap;

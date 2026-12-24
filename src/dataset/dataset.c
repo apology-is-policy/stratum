@@ -2507,8 +2507,8 @@ static void ds_shadow_free(ds_load_ctx *lc) {
 static stm_status ds_shadow_append(ds_load_ctx *lc, const dataset_slot *src) {
     if (lc->shadow_len == lc->shadow_cap) {
         size_t new_cap = lc->shadow_cap == 0 ? 8 : lc->shadow_cap * 2;
-        dataset_slot **new_buf = realloc(lc->shadow_slots,
-                                           new_cap * sizeof(dataset_slot *));
+        dataset_slot **new_buf = stm_tree_image_realloc(
+            lc->shadow_slots, new_cap * sizeof(dataset_slot *));
         if (!new_buf) return STM_ENOMEM;
         lc->shadow_slots = new_buf;
         lc->shadow_cap = new_cap;

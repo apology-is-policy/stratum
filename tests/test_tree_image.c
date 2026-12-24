@@ -441,7 +441,8 @@ static int ti_tally(const void *key, size_t key_len, const void *value,
 
 /* Every node of these trees is sound, its keys ascending, and sealed with the
  * pool's key. Only from one leaf to the next do the keys fall back, or come a
- * second time. */
+ * second time. A tree that was refused leaves nothing behind: the image's next
+ * commit, though no later than that tree, writes every record. */
 STM_TEST(tree_image_load_wants_each_key_above_the_last) {
     enum { KID = STM_BTNODE_CHILD_BPTR_SIZE };
     static uint8_t root[STM_BTREE_ENGINE_NODE_SIZE], leaf[sizeof root],
@@ -485,11 +486,22 @@ STM_TEST(tree_image_load_wants_each_key_above_the_last) {
         uint32_t n = 0;
         stm_tree_image_init(&im, &TI_SRC, e.x, 77u);
         stm_tree_image_place(&im, e.b, e.d, TI_DEVICE_ID, &e.im.cx);
+        /* An image that holds a tree already, all of it written. */
+        STM_ASSERT_OK(stm_tree_image_load(&im, &e.named, ti_tally, &n));
+        STM_ASSERT_TRUE(n == TI_KEYS && !stm_tree_image_due(&im));
+        n = 0;
         stm_status s = stm_tree_image_load(&im, &at, ti_tally, &n);
         if (s != (how ? STM_ECORRUPT : STM_OK)) printf("  info: forgery %u\n", how);
         STM_ASSERT_EQ(s, how ? STM_ECORRUPT : STM_OK);
         STM_ASSERT_EQ(im.nodes.n == 0, how != 0);
-        if (how == 0) STM_ASSERT_EQ(n, TI_KEYS);
+        if (how == 0) {
+            STM_ASSERT_EQ(n, TI_KEYS);
+        } else {
+            stm_tree_image_root anew;
+            STM_ASSERT_OK(stm_tree_image_flush(&im, at.gen, &anew));
+            STM_ASSERT_OK(stm_tree_image_finalize(&im));
+            ti_same(&im);
+        }
         stm_tree_image_close(&im);
     }
     ti_close(&e);

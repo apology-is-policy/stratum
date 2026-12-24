@@ -5,26 +5,27 @@
 #include <stratum/super.h>
 #include <stratum/tree_image.h>
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-static int64_t alloc_fails_after = -1;
+static _Atomic int64_t alloc_fails_after = -1;
 
 void stm_tree_image_fail_alloc_for_test(int64_t after)
 {
     alloc_fails_after = after;
 }
+#endif
 
-static void *image_realloc(void *was, size_t bytes)
+void *stm_tree_image_realloc(void *was, size_t bytes)
 {
+#ifdef STRATUM_BUILD_TESTING_HOOKS
     if (alloc_fails_after == 0) return NULL;
     if (alloc_fails_after > 0) alloc_fails_after--;
+#endif
     return realloc(was, bytes);
 }
-#else
-#define image_realloc realloc
-#endif
 
 /* ---- The set of touched keys. --------------------------------------------- */
 
@@ -82,7 +83,7 @@ static bool keys_add(stm_tree_image_keys *k, const uint8_t *key, size_t len)
         if (k->n > 0) keys_settle(k, len);
         if (k->n >= k->cap / 2u) {
             size_t cap = k->cap ? k->cap * 2u : 64u;
-            uint8_t *v = image_realloc(k->v, cap * len);
+            uint8_t *v = stm_tree_image_realloc(k->v, cap * len);
             if (v) {
                 k->v   = v;
                 k->cap = cap;
@@ -103,10 +104,10 @@ static stm_status places_room(stm_tree_image_places *p, size_t more)
     if (p->cap - p->n >= more) return STM_OK;
     size_t cap = p->cap ? p->cap : 16u;
     while (cap - p->n < more) cap *= 2u;
-    uint64_t *v = image_realloc(p->v, cap * sizeof *v);
+    uint64_t *v = stm_tree_image_realloc(p->v, cap * sizeof *v);
     if (!v) return STM_ENOMEM;
     p->v = v;
-    uint8_t *gone = image_realloc(p->gone, cap);
+    uint8_t *gone = stm_tree_image_realloc(p->gone, cap);
     if (!gone) return STM_ENOMEM;
     p->gone = gone;
     p->cap  = cap;
