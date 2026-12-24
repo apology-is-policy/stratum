@@ -1594,6 +1594,13 @@ static void fs_txn_keep(fs_txn *tx)
     tx->held = true;
 }
 
+/* And back to the caller's own, no span. */
+static void fs_txn_unkeep(fs_txn *tx)
+{
+    fs_txn_depth_here--;
+    tx->held = false;
+}
+
 static void fs_txn_rd_end(stm_fs *fs)
 {
     fs_txn_depth_here--;
@@ -13344,10 +13351,14 @@ static stm_status fs_migrate_admitted(stm_fs *fs, uint64_t ds, uint64_t ino,
         if (spanned && !one) fs_txn_begin(fs, &tx);
         stm_status s = stm_sync_migrate_to_cold_gated(fs->sync, ds, ino,
                                                       fs_migrate_gate, &g);
-        if (spanned) fs_txn_end(fs, &tx);
-        if (!g.refused) return s;
-        const bool none = fresh && g.steps == 0u;
-        fs_press_lock(fs);
+        const bool none = g.refused && fresh && g.steps == 0u;
+        if (one && none) {
+            fs_txn_unkeep(&tx);     /* locked still: what is due is as it was */
+        } else {
+            if (spanned) fs_txn_end(fs, &tx);
+            if (!g.refused) return s;
+            fs_press_lock(fs);
+        }
         if (none && (one || !spanned)) {
             bool more = false;
             s = fs_press_sweep(fs, by, &more);
@@ -13356,7 +13367,7 @@ static stm_status fs_migrate_admitted(stm_fs *fs, uint64_t ds, uint64_t ino,
             by = stm_sync_current_gen(fs->sync);
             s = fs_press_commit(fs);
         }
-        one = none;
+        one = none && spanned;      /* fs->global EX keeps the others out */
         if (one && s == STM_OK) fs_txn_keep(&tx);
         else stm_rwlock_unlock(&fs->txn);
         if (s != STM_OK) return s;

@@ -8,8 +8,8 @@ but different internal implementations selected by caller choice:
 
 | Variant | Handle | Use case | Thread model |
 |---|---|---|---|
-| Single-threaded | `stm_btree` | Building block for the other two; internal only. | Caller must serialize. |
-| Rwlock-wrapped | `stm_btree_mt` | Fallback for sync/alloc trees where single-writer dominates. | One writer, multiple readers. |
+| Single-threaded | `stm_btree` | Building block for the other two, and the allocator's map. | Caller must serialize. |
+| Rwlock-wrapped | `stm_btree_mt` | Nothing in the tree uses it since 2026-12-24; its tests do. | One writer, multiple readers. |
 | Lock-free Bw-tree | `stm_btree_lf` | Contended paths where lock contention dominates. | Wait-free readers, lock-free writers. |
 
 All three implement Bender et al. 2007's Bε-tree design: internal
@@ -21,7 +21,7 @@ Bε-trees faster than B+trees for insert-heavy workloads).
 
 All three live in memory only. What is on the disk is the engine's
 ([24-btree-engine.md](24-btree-engine.md)); the allocator, whose map is an
-`stm_btree_mt`, has an image there ([33-tree-image.md](33-tree-image.md)).
+`stm_btree`, has an image there ([33-tree-image.md](33-tree-image.md)).
 
 ## Public API
 
@@ -123,8 +123,8 @@ Plain Bε-tree, mutable in place:
 Trivial wrapper: one `stm_rwlock` per tree, acquired on every public
 op. It prefers writers on every C library, so a stream of lookups cannot
 starve a mutator.
-Used where the tree is the single-writer bottleneck (alloc tree,
-keyschema sub-tree, alloc-roots).
+No tree in `src/` is one any more: the allocator, the last user, holds its
+own mutex around every access ([05-bootstrap-alloc.md](05-bootstrap-alloc.md)).
 
 Scan takes the **wrlock** (not rdlock) because the scan path flushes
 pending messages before iterating. A future optimization would be to

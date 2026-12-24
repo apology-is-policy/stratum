@@ -38,7 +38,7 @@
  *   - Single-device: paddrs use device = 0.
  *   - Linear gap-scan reserve (no succinct-bitmap accelerator — that's
  *     chunk 4c).
- *   - Thread-safe via an internal mutex + stm_btree_mt's rwlock.
+ *   - Thread-safe via an internal mutex.
  */
 #ifndef STRATUM_V2_ALLOC_H
 #define STRATUM_V2_ALLOC_H

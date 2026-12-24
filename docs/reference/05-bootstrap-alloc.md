@@ -532,10 +532,14 @@ uberblock still names would be overwritten live.
 
 ### Data-area allocator — `src/alloc/alloc.c`
 
-Bε-tree of allocated ranges. Uses `stm_btree_mt` (rwlock-wrapped)
-as the backing tree; the allocator serializes writes anyway via
-its own mutex, and the btree_mt's rwlock protects scan against
-concurrent insert/delete.
+Bε-tree of allocated ranges, an `stm_btree` under the allocator's own
+mutex, which every access holds. It has no lock of its own. A flush of the
+whole map hands the image each record inside a scan of this tree, and the
+image asks for records inside a scan of its own (to find the ones that
+went, and in the check a load ends with), so a lock here and the image's
+would be taken in both orders. Until 2026-12-24 it was an `stm_btree_mt`,
+whose rwlock was that lock: the mutex above both kept it from ever
+stopping, and ThreadSanitizer named it in four suites.
 
 - **Key**: `u64 start_block`, big-endian-encoded (lex order = numeric
   order for `memcmp`).
