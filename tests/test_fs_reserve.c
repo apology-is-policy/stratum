@@ -556,7 +556,7 @@ STM_TEST(fs_a_reclaim_goes_on_while_the_sweep_has_no_room_for_all) {
  * nodes for, so an op too big for what the first one gives waits for the next:
  * STM_ENOSPC would say of the pool what is true of one commit. */
 STM_TEST(fs_a_refused_op_waits_for_the_sweeps_that_give_nodes_back) {
-    enum { RUNS = 28000, STEP = 2000, PIECES = 40 };
+    enum { RUNS = 28000, STEP = 2000, PIECES = 1200 };
     stm_fs_mount_opts mopts;
     stm_fs *fs = rsv_mount_on("rsv_back", 512u * RSV_MIB, 8u * RSV_MIB, &mopts);
     if (!fs) return;
