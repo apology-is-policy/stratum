@@ -122,7 +122,7 @@ slot while every record copy survives (they share each label).
 | 416 | 8 | `ub_free_blocks` | Free-block accounting. |
 | 424 | 1 | `ub_redundancy_kind` | `NONE / MIRROR / RS / LRC`. |
 | 425 | 15 | `ub_redundancy_params` | Mode-specific parameters. |
-| 440 | 512 | `ub_key_schema` | Header + bptr into keyschema sub-tree. Its `ks_version` is 2 while that tree's root is an internal node, else 1. |
+| 440 | 512 | `ub_key_schema` | Header + bptr into the key schema's tree, and the generation its root was written at (`ks_root_gen`, 80–88). `ks_version` is 3. |
 | 952 | 1 | `ub_device_class` | `SSD / HDD / PMEM / ZNS`. |
 | 953 | 1 | `ub_device_role` | `DATA / LOG / CACHE / SPARE`. |
 | 960 | 2048 | `ub_roster[2048]` | 64 × 32 B roster entries. |
@@ -358,8 +358,8 @@ and its successors are checked in turn.
 Where it refuses depends on the pool. One device writes its generations in
 order, each only after the one before is durable (a final waits for its
 reservation's barrier). A reservation or a claim carries its predecessor's
-`ub_merkle_root` unchanged and an older `ub_repair_log_root_gen`, while every
-final stamps `ub_repair_log_root_gen` with its own generation (its mark). So
+`ub_merkle_root` unchanged and an older `ub_final_gen`, while every
+final stamps `ub_final_gen` with its own generation (its mark). So
 on a one-device pool (`stm_sync_open` and `stm_fs_mount` pass `one_device`)
 the scan refuses at slot(best+1) only when best may be a reservation: neither
 its mark nor a copy of best-1 decoding as gen best-1 with other trees (and
@@ -467,7 +467,7 @@ Fresh pool (auth_gen == 0):   1-phase -- write UB at gen=1 to every
 Subsequent commits:           2-phase, in the CF-4 B order below.
 
 Phase 2: Flush (first; its node writes and fsyncs go into the defer window)
-    stm_keyschema_commit(ks, target_gen)      // persist key-schema if dirty
+    stm_keyschema_flush(ks, target_gen)        // an image; its nodes plaintext
     For each attached alloc in allocs[]:
         stm_alloc_flush(alloc, target_gen)     // the device's tree, an image too
         stm_bootstrap_commit(its bootstrap)    // RECORDED, as below
@@ -477,7 +477,7 @@ Phase 2: Flush (first; its node writes and fsyncs go into the defer window)
     stm_dataset_index_flush(target_gen)        // an image too; its records
                                                //   hold the engines' roots
     stm_snapshot_index_flush(target_gen)       // the third image
-    stm_repair_log_index_commit(target_gen)
+    stm_repair_log_index_flush(target_gen)     // an image too
     stm_cas_index_flush(target_gen)            // the fourth
     stm_extent_index_commit_flush(target_gen)  // 9.6-impl-4d: btree_engine FLUSH
                                                //   -> PROSPECTIVE root triple
@@ -1168,7 +1168,7 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      (quorum_ex5_apart_buggy.cfg, test
      a_claim_and_a_reservation_of_one_tree_count_as_one). A final is a
      group of its own. The bytes tell it: it alone stamps
-     ub_repair_log_root_gen with its own gen (`sync_ub_is_final`; sb/mount.c
+     ub_final_gen with its own gen (`sync_ub_is_final`; sb/mount.c
      holds the proof to the versions decoded).
      Two groups that could each have been are a tie. A final is not the one
      beside a claim, a level or a reservation of that gen
@@ -1372,7 +1372,7 @@ first record went answers `STM_EWEDGED` and the sync wedges.
      the first, which names the same trees).
      Else refuse the open (STM_EQUORUM; with no device confirming and
      none answering read-only, the error a device returned).
-6. stm_keyschema_load_at(&ub_key_schema.ks_root, ks_version)
+6. stm_keyschema_load(root triple of ub_key_schema)
 7. stm_alloc_roots_load(ub.ub_alloc_root)
    For each roots-object entry (dev, tree_paddr, csum, tree_gen):
        stm_alloc_load(allocs[dev], (tree_paddr, tree_gen, csum))

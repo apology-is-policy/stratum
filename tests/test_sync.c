@@ -14,6 +14,7 @@
  */
 #include "tharness.h"
 #include <stratum/btree_engine_testing.h>
+#include <stratum/repair_log.h>
 #include <stratum/alloc.h>
 #include <stratum/block.h>
 #include <stratum/block_inject.h>
@@ -2342,6 +2343,14 @@ STM_TEST(sync_a_tree_that_cannot_take_its_last_step_wedges) {
         STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &block));
         STM_ASSERT_OK(stm_cas_insert(stm_sync_cas_index(s), hash, &block, 1, 4096,
                                      0));
+        const stm_repair_log_entry ev = {
+            .timestamp_ns = 1, .target_paddr = block, .source_paddr = block,
+            .target_replica_idx = 1, .type = STM_REPAIR_TYPE_IO_ERR,
+            .result = STM_REPAIR_RESULT_OK_VERIFIED,
+        };
+        uint64_t seq = 0;
+        STM_ASSERT_OK(stm_repair_log_index_emit(stm_sync_repair_log_index(s), &ev,
+                                                &seq));
 
         finalize_nth f = { .fail_at = failed + 1u };
         stm_btree_engine_set_finalize_hook_for_test(finalize_fails_once, &f);
@@ -2365,13 +2374,14 @@ STM_TEST(sync_a_tree_that_cannot_take_its_last_step_wedges) {
         uint8_t dek[32];
         STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(s2), hash, &r));
         STM_ASSERT_OK(stm_sync_get_dek(s2, child, kid, dek));
+        STM_ASSERT_EQ(stm_repair_log_index_count(stm_sync_repair_log_index(s2)), 1u);
         teardown(a2, s2, pool2);
         stm_bdev_close(d);
         unlink(g_tmp_path);
     }
-    /* The keys, the roots, the datasets, the snapshots, the cold chunks, the
-     * allocator. */
-    STM_ASSERT(failed >= 6u);
+    /* The keys, the roots, the datasets, the snapshots, the repairs, the cold
+     * chunks, the allocator. No dataset has a record of its own here. */
+    STM_ASSERT_EQ(failed, 7u);
 }
 
 /* o1c round 1 F1: one read error on the newest uberblock's slot at mount

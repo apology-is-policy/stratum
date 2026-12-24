@@ -38,8 +38,9 @@ extern "C" {
 
 #define STM_TREE_IMAGE_KEY_MAX 32u
 
-/* The number an image's nodes are sealed under, so that none passes for a node
- * of another tree. A dataset's engine takes the dataset's id: ids end below. */
+/* The number each node of an image has in its sealed header, so that none passes
+ * for a node of another tree. A dataset's engine takes the dataset's id: ids end
+ * below. */
 #define STM_TREE_IMAGE_ID_MIN          (UINT64_MAX - 15u)
 #define STM_TREE_IMAGE_ID_ALLOC_ROOTS  (STM_TREE_IMAGE_ID_MIN + 0u)
 #define STM_TREE_IMAGE_ID_DATASETS     (STM_TREE_IMAGE_ID_MIN + 1u)

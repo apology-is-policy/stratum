@@ -211,7 +211,8 @@ single-threaded `stm_btree` into AEAD-encrypted on-disk nodes.
   that fails frees every node it had reserved.
 - `crypt.c` — nonce + AD builders.
 - `tree_home.c` (`include/stratum/tree_home.h`) — where the tree of an
-  index that holds its whole content in RAM lives: the key schema's.
+  index that holds its whole content in RAM lives. No index uses it since
+  v38: all are images (`33-tree-image.md`), and it goes with the store.
   It is the store's vtable over one device's bootstrap pool and the list
   of the committed tree's nodes, taken as a load reads each and a commit
   reserves each. A commit frees the tree it replaces from that list, and
@@ -222,10 +223,15 @@ single-threaded `stm_btree` into AEAD-encrypted on-disk nodes.
 
 The `_plain` pair (`stm_btree_store_serialize_plain`,
 `_deserialize_plain`) writes and reads the same tree unsealed, each
-node's `bp_csum` its own btnode self-csum. The key schema alone uses it:
-it holds the metadata key that seals every other tree
-([06-keyschema.md](06-keyschema.md)). The sealed functions refuse a NULL
-crypt context, so no tree goes out in plaintext by omission. The store has
+node's `bp_csum` its own btnode self-csum. The sealed functions refuse a
+NULL crypt context, so no tree goes out in plaintext by omission.
+
+An engine tree is plaintext only when its crypt context says so by name
+(`stm_btree_crypt_ctx.plain`, and `metadata_key` NULL then: every other
+combination is `STM_EINVAL`). The node's BLAKE3 stands where the tag
+would, and a node whose tail is not its content's is `STM_ECORRUPT`. The
+key schema alone uses it: it holds the metadata key that seals every
+other tree ([06-keyschema.md](06-keyschema.md)). The store has
 no free and no walk of a tree, sealed or plain: its owner keeps the list
 of the nodes.
 

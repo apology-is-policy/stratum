@@ -696,7 +696,7 @@ struct stm_sync {
     /* CF-4 B clean-commit short-circuit: the shared (device-0-
      * normalized) prototype of the last uberblock THIS SESSION durably
      * wrote. A commit whose would-be prototype is content-identical
-     * (mod ub_gen/ub_txg/ub_repair_log_root_gen — see
+     * (mod ub_gen/ub_txg/ub_final_gen — see
      * ub_content_equal_masked) skips all I/O and gen advancement.
      * Invalid at open/create — the first commit of a session never
      * skips (reconstructing a comparable prototype from a scanned UB
@@ -1331,15 +1331,10 @@ static stm_status compute_merkle_root(const uint8_t main_csum[32],
      * the new slot is a clean v12-only addition. */
     stm_blake3_update(h, extent_csum,     32);
     /* P7-15 R47 P2-1 (v16): repair-log tree root csum folded into the
-     * Merkle chain. Closes the asymmetry where keyschema (also
-     * plaintext + Merkle-covered) was bound but repair_log was not —
-     * an offline-write attacker could redact audit-trail entries
-     * without leaving a Merkle-detectable trace by recomputing
-     * ub_csum alone. With the repair_log_csum chained in, any tamper
-     * to the repair-log tree forces the Merkle root to change, and
-     * that mismatch fires at sync_open's recompute check. v16 is
-     * unreleased outside this branch, so this Merkle change folds
-     * into v16 rather than bumping to v17. */
+     * Merkle chain. Without it an offline-write attacker could put an
+     * older log's root back, and so redact audit-trail entries, by
+     * recomputing ub_csum alone. With it any other root changes the
+     * Merkle root, and sync_open's recompute check sees the mismatch. */
     stm_blake3_update(h, repair_log_csum, 32);
     /* P8-POSIX-1b R70 P0-1 (v24): inode-tree root csum folded into the
      * Merkle chain. Same shape as the R47 P2-1 fix for repair_log:

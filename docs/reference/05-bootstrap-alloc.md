@@ -20,8 +20,7 @@ Device layout (ARCH §5.3.1, §6.5):
   reserved for pool-config mirror (future).
 - **Bootstrap pool** (default `max(64 MiB, device_size / 1024)`):
   bitmap-managed, tracks 16 KiB data nodes (9.6-impl-1a; was
-  128 KiB units). Hosts allocator-tree nodes, alloc-roots tree
-  nodes, keyschema-tree nodes — each a 128-KiB (8-node) reservation.
+  128 KiB units). Hosts every tree's nodes, each a reservation of one.
 - **Data area** (rest of device): tree-managed, tracks individual
   4 KiB blocks with length + refcount. Hosts extents + btree leaves
   that a filesystem actually cares about.
@@ -334,7 +333,7 @@ unwalked has its live nodes swept → corruption. The driver walks alloc +
 alloc_roots + keyschema + repair_log + cas + the dataset index (and every
 present dataset's content engine) + the snapshot index (and every snapshot's
 captured content engine): the trees that image an index in memory from the list
-of nodes each keeps (`tree_home.h`, `tree_image.h`), the engines via `stm_btree_engine_walk_paddrs`. `freed > 0` on a
+of nodes each keeps (`tree_image.h`), the engines via `stm_btree_engine_walk_paddrs`. `freed > 0` on a
 clean remount is EXPECTED: a clean unmount leaves its final commit's
 deferred-frees unswept (no next commit), and the reconcile reclaims those dead
 nodes — which is exactly the leak class.
@@ -467,8 +466,7 @@ Deferred-free follows `allocator.tla`, with the refinement in item 3:
 1. `stm_bootstrap_free(paddr, nblocks, free_gen)` — stamps PENDING
    entry. Bitmap bit stays set; in-RAM list remembers `free_gen`.
    `stm_bootstrap_unfree` drops the entry again: the mount's reconcile takes
-   back the frees of the nodes it marks (above), and the key schema's load
-   those of its tree (`stm_tree_home_take_loaded`). Tests:
+   back the frees of the nodes it marks (above). Tests:
    `sync_multi_attach_takes_back_the_frees_of_a_failed_commit`,
    `sync_open_over_a_kept_allocator_completes_its_reconcile`.
 2. `stm_bootstrap_commit(committed_gen)` — sweeps every PENDING

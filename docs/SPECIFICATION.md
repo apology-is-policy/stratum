@@ -163,25 +163,23 @@ nodes. File data lives in the data area, which has its own allocator.
 |---|---|---|---|---|
 | Per-dataset metadata | Dataset entry | Engine | Tag byte + body | Inode, dirent, xattr or extent |
 | Per-snapshot metadata | Snapshot entry | Engine (the captured root) | Same | Same |
-| Dataset index | Uberblock | Engine (an image, 16.2) | Big-endian id | Entry with name, properties, root triple |
-| Snapshot index | Uberblock | Engine (an image, 16.2) | Big-endian id | Record with name and inline dead lists |
-| Allocator, per device | Allocator roots | Engine (an image, 16.2) | Big-endian start block | Length, refcount; refcount 0 is pending free |
-| Allocator roots | Uberblock | Engine (an image, 16.2) | Device id | Root, hash, generation |
-| CAS index | Uberblock | Engine (an image, 16.2) | 32-byte BLAKE3 | Replicas, refcount, length, generation |
-| Key schema | Uberblock | Single plaintext leaf | Dataset id, key id | State, wrapper, wrapped key |
-| Repair log | Uberblock | Single plaintext leaf | Sequence id | 32-byte repair record |
+| Dataset index | Uberblock | Engine, an image | Big-endian id | Entry with name, properties, root triple |
+| Snapshot index | Uberblock | Engine, an image | Big-endian id | Record with name and inline dead lists |
+| Allocator, per device | Allocator roots | Engine, an image | Big-endian start block | Length, refcount; refcount 0 is pending free |
+| Allocator roots | Uberblock | Engine, an image | Device id | Root, hash, generation |
+| CAS index | Uberblock | Engine, an image | 32-byte BLAKE3 | Replicas, refcount, length, generation |
+| Key schema | Uberblock | Engine, an image, in plaintext | Dataset id, key id | State, wrapper, wrapped key |
+| Repair log | Uberblock | Engine, an image | Sequence id | 32-byte repair record |
 
-There are two stores, and the difference is the most important structural fact about Stratum today:
+Every tree is one of **the engine** (`src/btree_engine`): 16 KiB nodes, only dirty paths copied, no size
+limit of its own. It is used in two ways:
 
-- **The engine** (`src/btree_engine`) writes 16 KiB nodes, copies only dirty paths, and has no size limit
-  of its own. It holds everything that scales with file count: inodes, dirents, xattrs and extents, all in
-  one tree per dataset, separated by a tag byte in the key.
-- **The whole-tree store** (`src/btree_store`) is an older design. It writes 128 KiB nodes, at most two
-  levels deep, and rewrites the whole tree on every commit where that tree is dirty. It still holds the
-  key schema; the repair log is a single node of the same size.
+- **As the store itself.** Everything that scales with file count, inodes, dirents, xattrs and extents,
+  lives in one tree per dataset, separated by a tag byte in the key, and is read from it as needed.
+- **As an image** (`src/tree_image`). The seven indexes above hold their whole content in memory. A commit
+  writes the nodes whose records changed, and a mount reads the tree once.
 
-Moving what is left to 16 KiB nodes has been decided and is the next structural change. See
-section 16.
+A node's sealed header names its tree by a number, and an image refuses a node with another tree's.
 
 ### 3.6 Key records
 
@@ -702,9 +700,11 @@ result.
 
 ### 16.2 Decided next
 
-**All trees on the engine.** The allocator, allocator roots, dataset, snapshot and CAS indexes, key schema and repair log move off the whole-tree store. Nothing then needs adjacent nodes, which removes
-the metadata fragmentation of section 7, the commit's whole-allocator rewrite, and the caps on allocator ranges and datasets. This is a format change, with no upgrade path (section 1). In the same model as section
-7 it reaches 1220, 773, 586, 453 commits per cycle and stops near 0% free, assuming trees shrink as records go, which they do: the engine merges (section 4), and dirent, xattr and inode removals delete their records.
+**Admission in single nodes.** All trees are on the engine (3.5), so nothing needs adjacent nodes any more.
+The admission still counts the seven indexes in 128 KiB units, from when each was written whole. It is to count the nodes their next commit
+can write, as it does for a dataset's tree. That removes the metadata fragmentation of section 7 and the caps on allocator ranges and
+datasets. In the same model as section 7 it reaches 1220, 773, 586, 453 commits per cycle and stops near 0% free, assuming trees shrink as
+records go, which they do: the engine merges (section 4), and dirent, xattr and inode removals delete their records.
 
 **Unbounded dead lists** arrive with it (section 10).
 

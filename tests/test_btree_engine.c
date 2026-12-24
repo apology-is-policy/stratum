@@ -234,7 +234,7 @@ static const uint8_t g_test_key[32] = {
  * slower. */
 static stm_btree_crypt_ctx test_cx(void)
 {
-    stm_btree_crypt_ctx cx;
+    stm_btree_crypt_ctx cx = { 0 };
     if (stm_crypto_init() != STM_OK) abort();
     cx.metadata_key  = g_test_key;
     cx.pool_uuid[0]  = UINT64_C(0xA1A2A3A4A5A6A7A8);

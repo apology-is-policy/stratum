@@ -5,15 +5,15 @@
 
 ## 33.1 What it is for
 
-The allocators, the allocator roots and the dataset, snapshot and CAS indexes
-hold their whole content in memory. Lookups and changes never read the disk;
+The allocators, the allocator roots, the dataset, snapshot and CAS indexes, the
+key schema and the repair log hold their whole content in memory. Lookups and changes never read the disk;
 what is on it is made of the memory at a commit and read once at a mount. Up to
 v37 each of them wrote its tree whole, in 128 KiB nodes, at every commit that
 found it changed (`btree_store`, `tree_home`). An image writes the 16 KiB nodes
 that changed, through the engine (`24-btree-engine.md`).
 
-All five have moved (v38). A device's allocator has its image in that device's
-own bootstrap pool, the other four in device 0's.
+All seven have moved (v38). A device's allocator has its image in that device's
+own bootstrap pool, the other six in device 0's.
 
 ## 33.2 The parts
 
@@ -81,17 +81,29 @@ are dropped. The inner nodes stay.
 
 ## 33.5 Whose nodes they are
 
-A node is sealed under the number of its tree, so that a node of one tree does
-not pass for one of another. A dataset's engine has the dataset's id. The images
+A node's header names its tree by a number, sealed with the rest, so that a node
+of one tree does not pass for one of another. A dataset's engine has the dataset's id. The images
 have numbers of their own from `STM_TREE_IMAGE_ID_MIN` (2^64 - 16) up, and
 dataset ids end below it (STM_EOVERFLOW).
+
+An image compares the number of each node it reads with its own
+(`stm_btree_engine_own_nodes_only`) and answers `STM_ECORRUPT` for another. The
+seal does not do that: its nonce is of the node's place, generation and pool. A
+dataset's engine must take foreign numbers, because a clone's tree begins as its
+origin's.
+
+The key schema's nodes are plaintext: it holds the wrapped metadata key that
+opens all the others ([06-keyschema.md](06-keyschema.md)). Its image is placed
+with a crypt context that says so by name (`03-btree.md`). The other six are
+sealed.
 
 ## 33.6 Tests
 
 | Suite | What it shows |
 |---|---|
 | `test_tree_image` | A commit writes only what was touched, a key touched twice once; a tree with a leaf that does not read is written anew; without memory at any step nothing is lost; a verify reads every node; and in 300 rounds of random changes, commits, failures at any write, damage and crashes the tree equals the records and the pool holds its nodes and no other. |
-| `test_alloc`, `test_alloc_roots`, `test_dataset`, `test_snapshot`, `test_cas_index` | The indexes on it (`05-bootstrap-alloc.md`, `12-dataset.md`, `13-snapshot.md`, `15-cas.md`): each kind of change alone in its commit, with every record compared after it. |
+| `test_alloc`, `test_alloc_roots`, `test_dataset`, `test_snapshot`, `test_cas_index`, `test_keyschema_tree`, `test_repair_log` | The indexes on it (`05-bootstrap-alloc.md`, `06-keyschema.md`, `09-scrub.md`, `12-dataset.md`, `13-snapshot.md`, `15-cas.md`): each kind of change alone in its commit, with every record compared after it. |
 | every suite that closes a pool | A test build compares each image with its index then (`stm_tree_image_check`), and ends the test when a record differs: a change that did not touch its key. |
+| `test_sync` | Each tree of a pool is sealed under its own number, and none reads as another (`sync_each_tree_is_sealed_under_its_own_number`). A tree that cannot take its last step after the final uberblock ends the session (`sync_a_tree_that_cannot_take_its_last_step_wedges`). |
 | `test_sync_multi` | A device left out of commits is named with a tree its medium has (`a_device_is_named_with_a_tree_its_medium_has`). |
 | `test_commit_cuts` | The power goes before any one write of two commits in a row: each time the pool mounts with what it held before that commit or with all of it, and goes on. |

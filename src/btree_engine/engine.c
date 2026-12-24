@@ -3949,6 +3949,12 @@ static stm_status commit_finalize_locked(stm_btree_engine *eng)
         if (s == STM_OK) acct_adopt(eng, &acct);
         return s;
     }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (finalize_hook) {
+        stm_status s = finalize_hook(eng, finalize_hook_arg);
+        if (s != STM_OK) return s;
+    }
+#endif
     acct_adopt(eng, &acct);
 
     /* Publish: the flushed root becomes the durable root (btree.tla's

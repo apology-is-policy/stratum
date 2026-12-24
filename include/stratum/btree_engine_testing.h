@@ -91,9 +91,11 @@ void stm_btree_engine_set_window_wait_hook_for_test(
 void stm_btree_engine_set_window_read_hook_for_test(
     stm_btree_engine_window_wait_hook fn, void *arg);
 
-/* Called by a clone-arm finalize after it seals the old root and before it
- * copies the residue; a status other than STM_OK fails the finalize there,
- * as the copy running out of memory does. NULL clears it. */
+/* Called by a finalize that has something to publish, before it does; a status
+ * other than STM_OK fails the finalize there. The clone arm calls it after it
+ * seals the old root and before it copies the residue, where running out of
+ * memory fails it. The in-place arm (every image's) has no step that can fail:
+ * there the hook shows what a caller does with the status. NULL clears it. */
 typedef stm_status (*stm_btree_engine_finalize_hook)(stm_btree_engine *eng,
                                                      void *arg);
 void stm_btree_engine_set_finalize_hook_for_test(

@@ -46,10 +46,10 @@ target gen `G = auth + 2`:
      that device's bootstrap commit, which records into the window
    - alloc-roots, per-dataset M-engine cascade flush (inode / dirent / xattr /
      extent records — folded into `main_csum` since v30), dataset / snapshot /
-     CAS / repair-log index commits.
+     CAS / repair-log index flushes. The key schema was flushed first.
 4. **Merkle root + the final-UB prototype + the clean check** — if the
    would-be final UB is content-identical (mod `ub_gen`/`ub_txg`/
-   `ub_repair_log_root_gen`) to the last UB this session durably wrote, the
+   `ub_final_gen`) to the last UB this session durably wrote, the
    commit returns `STM_OK` **writing nothing**: no reservation, no COW, no
    barrier, gens unchanged (31.2.1).
 5. **Reservation UB write** to every device under quorum (fsyncs deferred).
@@ -101,9 +101,8 @@ same invariant:
 `stm_sync` stashes the shared (device-0-normalized) prototype of the last UB
 it durably wrote. A commit whose would-be prototype is byte-identical outside
 three masked fields — `ub_gen` + `ub_txg` (the monotone counters) and
-`ub_repair_log_root_gen` (stamped `target_gen` unconditionally; informational
-— repair-log nodes are plaintext, the gen is never validated or used as a
-nonce at mount) — skips ALL I/O and does NOT advance gens (in-RAM auth state
+`ub_final_gen` (a final's own generation, which says that it is one) — skips
+ALL I/O and does NOT advance gens (in-RAM auth state
 keeps equaling durable state). Structural consequence: any durable-relevant
 activity (a tree write, a CAS-GC/PENDING sweep via the alloc tree, a roster
 change, a scrub-cursor push) changes a compared byte and defeats the skip —

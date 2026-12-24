@@ -224,7 +224,7 @@ Phase 2 (unchanged order):
   → stats + merkle
 CLEAN CHECK (new; §6):
   build fin_prototype; if content-identical to s->last_fin_ub
-  (mod ub_gen/ub_txg/ub_repair_log_root_gen):
+  (mod ub_gen/ub_txg/ub_final_gen):
       engines finalize (adopt the unchanged triples; closes the pending
       windows the flush opened)
       cancel bootstrap defers + bdev windows; unlock; return STM_OK
@@ -287,7 +287,7 @@ at most one bootstrap COW per window, pre-commit pair untouched.
   pairing is exactly today's; fs.c's R154 wedge doctrine unchanged.
 - **INV-5 (clean-skip soundness):** the skip fires only when the
   would-be UB is content-identical (mod ub_gen/ub_txg/
-  ub_repair_log_root_gen) to the last UB THIS SESSION durably wrote;
+  ub_final_gen) to the last UB THIS SESSION durably wrote;
   a skipped commit performs zero device writes; gens do not advance;
   in-RAM auth state stays equal to durable state.
 - **INV-6 (window containment):** no fsync suppressed outside
@@ -314,11 +314,10 @@ the conservative cost.
 
 The comparison masks exactly three fields, each justified:
 - `ub_gen` / `ub_txg`: the monotone counters — differ by construction.
-- `ub_repair_log_root_gen`: stamped `target_gen` unconditionally by the
-  commit (super.h documents it as recorded "for symmetry ... and
-  future-proofing"; plaintext nodes take no AEAD nonce from it). With
-  the root paddr/csum/next_seq all compared unmasked, an unchanged
-  repair log keeps its old gen valid.
+- `ub_final_gen`: a final's own generation, by which it is told from a
+  claim or a reservation. (Up to v37 `ub_repair_log_root_gen` had that
+  part; since v38 it is the generation the repair log's root was written
+  at, changes only with the root, and is compared.)
 
 Everything else — roots, csums, per-tree gens, next-ids, stats, roster
 (+hash), redundancy, scrub state, keyschema header, merkle root, pool

@@ -212,8 +212,10 @@ top of this file — they're only used here.
 | `test_p9.c` | 9P wire (deferred to Phase 9) |
 | `test_janus.c` | Janus daemon |
 | `test_keyschema_rotate.c` | Key rotation |
-| `test_keyschema_tree.c` | The key schema past one leaf: its shape and version, damage, space, mounts |
-| `test_tree_home.c` | The indexes that write one tree of what they hold in RAM: a commit over a damaged tree, a commit failing at each write or refused its frees, a load after a failed load |
+| `test_keyschema_tree.c` | The key schema and its image: every change, damage, forged trees, space, mounts |
+| `test_tree_image.c` | An index's image on the engine: what a commit writes, damage, failures at every step, 300 random rounds |
+| `test_alloc_roots.c` | The allocator roots and their image |
+| `test_commit_cuts.c` | The power gone before each write of two commits |
 | `test_crash_inject.c` | Crash-injection fuzzer |
 | `test_btree*` | Bε-tree primitives |
 | `test_alloc*` | Allocator |
