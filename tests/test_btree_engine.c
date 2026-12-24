@@ -9908,8 +9908,7 @@ STM_TEST(engine_ascending_keys_fill_their_leaves) {
  * key of one leaf, each block below the one before and ascending inside, so
  * the key that overfills the leaf is always its last. In the tree's last
  * leaf the first block pays for the cut and the second for the split of
- * what it left. In a leaf before it nothing may be cut that way: a split a
- * block is more than the bound allows for. */
+ * what it left. */
 STM_TEST(engine_commit_bound_holds_behind_a_nearly_full_leaf) {
     STM_ASSERT_OK(stm_ebr_init());
     stm_ebr_thread *me = stm_ebr_register();
@@ -9964,6 +9963,74 @@ STM_TEST(engine_commit_bound_holds_behind_a_nearly_full_leaf) {
         }
     }
     stm_ebr_thread_free(me);
+}
+
+/* Only the last key cuts the last leaf: one full leaf whose first key came
+ * last is halved, and both halves have room for more. */
+STM_TEST(engine_only_the_last_key_of_the_tree_cuts_its_leaf) {
+    memstore ms; memstore_init(&ms);
+    stm_btree_crypt_ctx cx = test_cx();
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0, &eng));
+    const uint32_t more = TAIL_MAX / 4u;
+    for (uint32_t i = 0; i < TAIL_MAX + 1u + more; i++)
+        tail_put(eng, NULL, 100000u - i);
+    /* In memory: a commit's merges would hide a cut-off piece. */
+    STM_ASSERT_FALSE(eng->root->is_leaf);
+    STM_ASSERT_EQ(eng->root->n_pivots, 1u);
+    stm_btree_engine_destroy(eng);
+    memstore_destroy(&ms);
+}
+
+/* A run of ascending keys inside the tree halves its leaves as any other
+ * order does, wherever it lies: also when the root splits in the middle of
+ * the flush and the run is then at the end of the left part, which is not
+ * the end of the tree. One flush of one buffer; counted in memory. */
+STM_TEST(engine_a_run_inside_the_tree_splits_in_halves) {
+    const uint32_t base = 156u, run = 3000u;
+    uint64_t want = 0;
+    for (uint32_t leaf = 66; leaf <= 90u; leaf++) {
+        memstore ms; memstore_init(&ms);
+        stm_btree_crypt_ctx cx = test_cx();
+        stm_btree_engine *eng = NULL;
+        STM_ASSERT_OK(stm_btree_engine_create(&g_memstore_vt, &ms, &cx, 0,
+                                              &eng));
+        for (uint32_t i = 0; i < base * TAIL_LEFT; i++)
+            tail_put(eng, NULL, (uint64_t)(i + 1u) << 32);
+        eng_node *root = eng->root;
+        STM_ASSERT_EQ(root->n_pivots + 1u, base);
+        STM_ASSERT_TRUE(root->children[0].is_leaf);
+
+        eng_msg *msgs = calloc(run, sizeof *msgs);
+        STM_ASSERT(msgs != NULL);
+        uint64_t first = ((uint64_t)((leaf + 1u) * TAIL_LEFT) << 32) + 1u;
+        for (uint32_t i = 0; i < run; i++) {
+            eng_msg *m = &msgs[i];
+            m->op  = ENG_DELTA_INSERT;
+            m->seq = 1u + i;
+            m->key = malloc(8);
+            m->value = calloc(1, TAIL_VAL);
+            STM_ASSERT(m->key != NULL && m->value != NULL);
+            for (unsigned b = 0; b < 8u; b++)
+                m->key[b] = (uint8_t)((first + i) >> (56u - 8u * b));
+            m->key_len   = 8;
+            m->value_len = TAIL_VAL;
+        }
+        root->buf_msgs  = msgs;
+        root->buf_count = run;
+        eng_split_vec vec = { 0 };
+        STM_ASSERT_OK(eng_flush_node(eng, root, 0, true, &vec, NULL));
+        STM_ASSERT_EQ(vec.n, 1u);                   /* the root did split */
+        uint64_t leaves = root->n_pivots + 1u;
+        for (uint32_t i = 0; i < vec.n; i++)
+            leaves += vec.v[i].right->n_pivots + 1u;
+        if (want == 0) want = leaves;
+        STM_ASSERT_EQ(leaves, want);
+        STM_ASSERT_TRUE(leaves - base >= run / (TAIL_MAX / 2u + 1u));
+        eng_split_vec_free_deep(&vec);
+        stm_btree_engine_destroy(eng);
+        memstore_destroy(&ms);
+    }
 }
 
 STM_TEST_MAIN("btree_engine")

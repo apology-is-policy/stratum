@@ -869,9 +869,10 @@ stm_status eng_split_leaf(eng_node *n, bool at_tail, eng_node **out_right,
     }
     /* Ascending keys never come back to the left half: a balanced split
      * would leave every leaf half empty for good. Only at the tree's end:
-     * the commit bound allows for this cut in one leaf at a time
-     * (ENG_LEAF_RESPLIT_BYTES), and elsewhere the same leaf could be cut
-     * again after each tenth of a leaf. The right half must fit too -- it
+     * the commit bound's count of splits allows for this cut in one leaf at
+     * a time (ENG_LEAF_RESPLIT_BYTES); elsewhere the same leaf could be cut
+     * again after each tenth of a leaf, and it would be left to the
+     * commit's merges to undo that. The right half must fit too -- it
      * might not when an earlier split of this leaf failed and left it over
      * the cap. */
     if (at_tail) {
