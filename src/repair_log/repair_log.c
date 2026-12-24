@@ -1,95 +1,45 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * Repair-log sub-tree implementation (Phase 7 chunk P7-15).
+ * The repair log: each rewrite of a replica that did not read, in the order
+ * they were made.
  *
  *   see include/stratum/repair_log.h for the public surface.
  *   see ARCHITECTURE §7.15.4 for the design intent.
  *   see specs/bptr.tla `LogIntegrity` for the formal invariant.
  *
- * One leaf:
- *   - Plaintext + Merkle-covered btnode (the trailing 32 bytes
- *     hold the BLAKE3 self-csum, which IS the bp_csum recorded in
- *     the uberblock).
- *   - In-RAM linked list, sorted by seq_id (always strictly
- *     monotonic, so append at tail is O(1)).
- *   - Append-only: no entry mutation or delete; preserves the
- *     audit-trail semantic that a repair record once persisted
- *     remains visible across rotations.
- *   - Idempotent commit (R14b P2-1 pattern via dirty flag) so
- *     STM_EQUORUM retries produce byte-identical bptr bytes
- *     across devices.
- *
- * Single-leaf cap: STM_BTNODE_PAYLOAD_MAX (~131 KiB) accommodates
- * ~3200 entries at 8-byte key + 32-byte value + per-entry
- * encoding overhead. Operators that overflow hit STM_ERANGE at
- * commit; multi-leaf graduation is future work.
+ * The events stand in one array, ascending by seq_id; none is ever changed or
+ * taken out. On the disk is the image of it (tree_image.h), a tree on device 0
+ * under STM_BPTR_KIND_REPAIR_LOG.
  */
 
 #include <stratum/repair_log.h>
-#include <stratum/block.h>
-#include <stratum/bootstrap.h>
-#include <stratum/btnode.h>
-#include <stratum/crypto.h>
 #include <stratum/super.h>
 
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct rl_entry rl_entry;
-struct rl_entry {
-    stm_repair_log_entry e;
-    rl_entry            *next;
-};
+#define RL_KEY_LEN 8u
 
 struct stm_repair_log_index {
-    pthread_mutex_t lock;
+    pthread_mutex_t       lock;
+    stm_repair_log_entry *v;
+    size_t                n;
+    size_t                cap;
+    /* The next event's seq_id, above each of v's. ub_repair_log_next_seq keeps
+     * it over a mount. */
+    uint64_t              next_seq;
 
-    stm_bdev       *bdev;     /* borrowed */
-    stm_bootstrap  *boot;     /* borrowed */
-
-    /* Sorted (== insertion-order, since seq_ids are monotonic)
-     * linked list of entries. Tail-append is O(1). */
-    rl_entry       *head;
-    rl_entry       *tail;
-    size_t          count;
-
-    /* Monotonic seq_id allocator. Persisted via ub_repair_log_next_seq
-     * so post-mount emits continue from the durable view. */
-    uint64_t        next_seq;
-
-    /* Last-committed root paddr + csum + next_seq snapshot;
-     * 0/zeros before any commit. */
-    uint64_t        root_paddr;
-    uint8_t         root_csum[32];
-    uint64_t        committed_next_seq;
-
-    /* R14b P2-1: dirty flag — clean (no emit since last commit)
-     * short-circuits commit to the cached state, preserving
-     * quorum.tla::ContentQuorumAtGen across STM_EQUORUM retries. */
-    bool            dirty;
+    stm_bdev             *bdev;     /* borrowed */
+    stm_bootstrap        *boot;     /* borrowed */
+    stm_btree_crypt_ctx   cx;       /* its key borrowed */
+    stm_tree_image        image;
+    uint8_t               val[STM_REPAIR_LOG_VAL_LEN];  /* rl_record's answer */
 };
 
 /* ========================================================================= */
-/* Key + value codec.                                                         */
+/* Value codec.                                                               */
 /* ========================================================================= */
-
-/* Key: 8 bytes big-endian seq_id (BE so lex-byte ordering matches
- * numeric, same convention as the keyschema / allocator key
- * encodings). */
-static void encode_key(uint64_t seq_id, uint8_t out[8])
-{
-    for (int i = 0; i < 8; i++) {
-        out[i] = (uint8_t)(seq_id >> ((7 - i) * 8));
-    }
-}
-
-static void decode_key(const uint8_t in[8], uint64_t *out_seq_id)
-{
-    uint64_t s = 0;
-    for (int i = 0; i < 8; i++) s = (s << 8) | in[i];
-    *out_seq_id = s;
-}
 
 /* Value layout (32 bytes, little-endian for the integers; matches
  * the project's standard wire byte order):
@@ -152,349 +102,210 @@ static stm_status decode_val(const uint8_t *in, size_t in_len,
 }
 
 /* ========================================================================= */
-/* Lifecycle.                                                                 */
+/* What the image asks (caller holds rl->lock).                               */
 /* ========================================================================= */
 
-static stm_repair_log_index *new_handle(stm_bdev *d, stm_bootstrap *boot)
+static stm_status rl_record(void *owner, const uint8_t *key,
+                            const void **out_val, size_t *out_len)
 {
-    stm_repair_log_index *rl = calloc(1, sizeof *rl);
-    if (!rl) return NULL;
-    pthread_mutexattr_t a;
-    if (pthread_mutexattr_init(&a) != 0) { free(rl); return NULL; }
-    if (pthread_mutexattr_settype(&a, PTHREAD_MUTEX_ERRORCHECK) != 0) {
-        pthread_mutexattr_destroy(&a); free(rl); return NULL;
+    stm_repair_log_index *rl = owner;
+    const uint64_t seq = stm_tree_image_key_get(key, RL_KEY_LEN);
+    size_t lo = 0, hi = rl->n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        if (rl->v[mid].seq_id < seq) lo = mid + 1u;
+        else                         hi = mid;
     }
-    if (pthread_mutex_init(&rl->lock, &a) != 0) {
-        pthread_mutexattr_destroy(&a); free(rl); return NULL;
-    }
-    pthread_mutexattr_destroy(&a);
-    rl->bdev  = d;
-    rl->boot  = boot;
-    /* Fresh handle needs a durable root on first commit. */
-    rl->dirty = true;
-    return rl;
+    if (lo == rl->n || rl->v[lo].seq_id != seq) return STM_ENOENT;
+    encode_val(&rl->v[lo], rl->val);
+    *out_val = rl->val;
+    *out_len = sizeof rl->val;
+    return STM_OK;
 }
+
+static stm_status rl_each(void *owner,
+                          stm_status (*put)(void *ctx, const uint8_t *key),
+                          void *ctx)
+{
+    stm_repair_log_index *rl = owner;
+    stm_status s = STM_OK;
+    for (size_t i = 0; s == STM_OK && i < rl->n; i++) {
+        uint8_t key[RL_KEY_LEN];
+        stm_tree_image_key_put(key, rl->v[i].seq_id, sizeof key);
+        s = put(ctx, key);
+    }
+    return s;
+}
+
+static uint64_t rl_count(void *owner)
+{
+    return ((stm_repair_log_index *)owner)->n;
+}
+
+static const stm_tree_image_source RL_SRC = {
+    .key_len = RL_KEY_LEN, .record = rl_record, .each = rl_each,
+    .count = rl_count,
+};
+
+static void rl_place(stm_repair_log_index *rl)
+{
+    stm_tree_image_place(&rl->image, rl->boot, rl->bdev, /*device=*/0, &rl->cx);
+}
+
+/* ========================================================================= */
+/* Lifecycle.                                                                 */
+/* ========================================================================= */
 
 static inline void must_lock(pthread_mutex_t *m)   { (void)pthread_mutex_lock(m); }
 static inline void must_unlock(pthread_mutex_t *m) { (void)pthread_mutex_unlock(m); }
 
-stm_status stm_repair_log_index_create(stm_bdev *d, stm_bootstrap *boot,
-                                         stm_repair_log_index **out_rl)
+/* A const handle's lock is no part of its visible value. */
+static pthread_mutex_t *rl_lock(const stm_repair_log_index *rl)
 {
-    if (!d || !boot || !out_rl) return STM_EINVAL;
-    stm_repair_log_index *rl = new_handle(d, boot);
-    if (!rl) return STM_ENOMEM;
-    *out_rl = rl;
-    return STM_OK;
+    return &((stm_repair_log_index *)rl)->lock;
 }
 
-stm_status stm_repair_log_index_open(stm_bdev *d, stm_bootstrap *boot,
-                                       stm_repair_log_index **out_rl)
+stm_status stm_repair_log_index_create(stm_bdev *d, stm_bootstrap *boot,
+                                         const stm_btree_crypt_ctx *cx,
+                                         stm_repair_log_index **out_rl)
 {
-    return stm_repair_log_index_create(d, boot, out_rl);
+    if (!d || !boot || !cx || !cx->metadata_key || !out_rl) return STM_EINVAL;
+    stm_repair_log_index *rl = calloc(1, sizeof *rl);
+    if (!rl) return STM_ENOMEM;
+    pthread_mutexattr_t a;
+    bool ok = pthread_mutexattr_init(&a) == 0;
+    if (ok) {
+        ok = pthread_mutexattr_settype(&a, PTHREAD_MUTEX_ERRORCHECK) == 0 &&
+             pthread_mutex_init(&rl->lock, &a) == 0;
+        pthread_mutexattr_destroy(&a);
+    }
+    if (!ok) { free(rl); return STM_ENOMEM; }
+    rl->bdev = d;
+    rl->boot = boot;
+    rl->cx   = *cx;
+    stm_tree_image_init(&rl->image, &RL_SRC, rl, STM_TREE_IMAGE_ID_REPAIR_LOG);
+    rl_place(rl);
+    *out_rl = rl;
+    return STM_OK;
 }
 
 void stm_repair_log_index_close(stm_repair_log_index *rl)
 {
     if (!rl) return;
-    rl_entry *e = rl->head;
-    while (e) {
-        rl_entry *next = e->next;
-        free(e);
-        e = next;
-    }
+    stm_tree_image_close(&rl->image);
+    free(rl->v);
     pthread_mutex_destroy(&rl->lock);
     free(rl);
 }
 
-/* ========================================================================= */
-/* Load / commit.                                                             */
-/* ========================================================================= */
-
-static stm_status node_read(stm_repair_log_index *rl, uint64_t paddr, uint8_t *buf)
+/* Room for one more event. */
+static stm_status rl_reserve(stm_repair_log_index *rl)
 {
-    if (stm_paddr_device(paddr) != 0) return STM_EINVAL;
-    uint64_t byte_off = stm_paddr_offset(paddr) * (uint64_t)STM_UB_SIZE;
-    return stm_bdev_read(rl->bdev, byte_off, buf, STM_BTNODE_SIZE);
+    if (rl->n < rl->cap) return STM_OK;
+    size_t cap = rl->cap ? rl->cap * 2u : 16u;
+    stm_repair_log_entry *v = realloc(rl->v, cap * sizeof *v);
+    if (!v) return STM_ENOMEM;
+    rl->v   = v;
+    rl->cap = cap;
+    return STM_OK;
 }
 
-static stm_status node_write(stm_repair_log_index *rl, uint64_t paddr,
-                                const uint8_t *buf)
-{
-    if (stm_paddr_device(paddr) != 0) return STM_EINVAL;
-    uint64_t byte_off = stm_paddr_offset(paddr) * (uint64_t)STM_UB_SIZE;
-    return stm_bdev_write(rl->bdev, byte_off, buf, STM_BTNODE_SIZE);
-}
+/* ========================================================================= */
+/* Persistence.                                                               */
+/* ========================================================================= */
 
 typedef struct {
     stm_repair_log_index *rl;
-    rl_entry             *tail;
     stm_status            err;
-    uint64_t              prev_seq;
-    bool                  prev_valid;
 } load_ctx;
 
+/* The keys come ascending, each once, and all of RL_KEY_LEN bytes. */
 static int load_cb(const void *key, size_t key_len,
                     const void *value, size_t value_len, void *ctx_)
 {
+    (void)key_len;
     load_ctx *lc = ctx_;
+    stm_repair_log_entry e = { 0 };
+    lc->err = decode_val(value, value_len, &e);
+    if (lc->err == STM_OK) lc->err = rl_reserve(lc->rl);
     if (lc->err != STM_OK) return 1;
-    if (key_len != 8) { lc->err = STM_ECORRUPT; return 1; }
-
-    uint64_t seq = 0;
-    decode_key(key, &seq);
-
-    /* Strict monotonicity matches btnode leaf invariants and our
-     * append-only contract; a duplicate or reversed seq on disk is
-     * a sign of tampering or a bug. */
-    if (lc->prev_valid && seq <= lc->prev_seq) {
-        lc->err = STM_ECORRUPT; return 1;
-    }
-    lc->prev_seq   = seq;
-    lc->prev_valid = true;
-
-    rl_entry *e = calloc(1, sizeof *e);
-    if (!e) { lc->err = STM_ENOMEM; return 1; }
-
-    stm_status vs = decode_val(value, value_len, &e->e);
-    if (vs != STM_OK) { free(e); lc->err = vs; return 1; }
-    e->e.seq_id = seq;
-
-    if (lc->tail) {
-        lc->tail->next = e;
-    } else {
-        lc->rl->head = e;
-    }
-    lc->tail = e;
-    lc->rl->count++;
+    e.seq_id = stm_tree_image_key_get(key, RL_KEY_LEN);
+    lc->rl->v[lc->rl->n++] = e;
     return 0;
 }
 
-stm_status stm_repair_log_index_load_at(stm_repair_log_index *rl,
-                                          uint64_t root_paddr,
-                                          const uint8_t expected_csum[32],
-                                          uint64_t starting_seq_id)
+stm_status stm_repair_log_index_load(stm_repair_log_index *rl,
+                                       const stm_tree_image_root *root,
+                                       uint64_t next_seq)
 {
-    if (!rl) return STM_EINVAL;
-    if (root_paddr == 0) {
-        /* Fresh pool — leave the index empty + seed the seq counter
-         * from whatever the caller persisted (likely 0). */
-        must_lock(&rl->lock);
-        rl->next_seq           = starting_seq_id;
-        rl->committed_next_seq = starting_seq_id;
-        rl->dirty              = false;
-        must_unlock(&rl->lock);
-        return STM_OK;
-    }
-    if (!expected_csum) return STM_EINVAL;
-
-    uint8_t *buf = malloc(STM_BTNODE_SIZE);
-    if (!buf) return STM_ENOMEM;
-
-    stm_status s = node_read(rl, root_paddr, buf);
-    if (s != STM_OK) { free(buf); return s; }
-
-    /* Merkle link: bp_csum equals the btnode self-csum stored in
-     * the trailing 32 bytes (plaintext node, no AEAD layer). */
-    if (memcmp(buf + (STM_BTNODE_SIZE - STM_BTNODE_CSUM_SIZE),
-                 expected_csum, 32) != 0) {
-        free(buf);
-        return STM_ECORRUPT;
-    }
-
-    stm_btnode_info info;
-    s = stm_btnode_peek(buf, STM_BTNODE_SIZE, &info);
-    if (s != STM_OK) { free(buf); return s; }
-    if (info.kind != STM_BTNODE_KIND_LEAF) { free(buf); return STM_ENOTSUPPORTED; }
-
+    if (!rl || !root || root->paddr == 0) return STM_EINVAL;
     must_lock(&rl->lock);
-    /* Caller must have a fresh handle; loading into a populated
-     * index is a precondition violation rather than a recoverable
-     * error path. */
-    if (rl->head != NULL || rl->count != 0) {
+    if (rl->n != 0 || rl->next_seq != 0) {
         must_unlock(&rl->lock);
-        free(buf);
         return STM_EINVAL;
     }
-
     load_ctx lc = { .rl = rl };
-    s = stm_btnode_leaf_decode(buf, STM_BTNODE_SIZE, NULL, load_cb, &lc);
-    if (s == STM_OK && lc.err != STM_OK) s = lc.err;
-    free(buf);
-    if (s != STM_OK) {
-        /* Free any partial list we built before the error. */
-        rl_entry *e = rl->head;
-        rl->head  = NULL;
-        rl->tail  = NULL;
-        rl->count = 0;
-        while (e) { rl_entry *n = e->next; free(e); e = n; }
-        must_unlock(&rl->lock);
-        return s;
+    stm_status s = stm_tree_image_load(&rl->image, root, load_cb, &lc);
+    if (lc.err != STM_OK) s = lc.err;
+    /* A counter set back would give a new event the seq_id of an old one. */
+    if (s == STM_OK && rl->n > 0 && next_seq <= rl->v[rl->n - 1u].seq_id)
+        s = STM_ECORRUPT;
+    if (s == STM_OK) {
+        rl->next_seq = next_seq;
+    } else {
+        /* A tree refused is not the image of this log. */
+        stm_tree_image_close(&rl->image);
+        rl_place(rl);
+        rl->n = 0;
     }
-
-    /* Wire up tail pointer (load_cb threads it through but rl->tail
-     * lives on the index, not the ctx). */
-    rl->tail = lc.tail;
-
-    /* The persisted next_seq must be > every loaded seq_id. The
-     * load_cb's strict-monotonic guard already verified the on-disk
-     * ordering; here we cross-check the caller-supplied counter
-     * against the loaded max so a tampered ub_repair_log_next_seq
-     * (set lower than an existing entry's seq) is detected. */
-    if (lc.prev_valid && starting_seq_id <= lc.prev_seq) {
-        rl_entry *e = rl->head;
-        rl->head  = NULL;
-        rl->tail  = NULL;
-        rl->count = 0;
-        while (e) { rl_entry *n = e->next; free(e); e = n; }
-        must_unlock(&rl->lock);
-        return STM_ECORRUPT;
-    }
-
-    rl->root_paddr         = root_paddr;
-    stm_bootstrap_hold_unit(rl->boot, root_paddr);
-    memcpy(rl->root_csum, expected_csum, 32);
-    rl->next_seq           = starting_seq_id;
-    rl->committed_next_seq = starting_seq_id;
-    rl->dirty              = false;
     must_unlock(&rl->lock);
-    return STM_OK;
+    return s;
 }
 
-stm_status stm_repair_log_index_commit(stm_repair_log_index *rl,
-                                         uint64_t committed_gen,
-                                         uint64_t *out_root_paddr,
-                                         uint8_t out_root_csum[32],
-                                         uint64_t *out_next_seq)
+stm_status stm_repair_log_index_flush(stm_repair_log_index *rl, uint64_t gen,
+                                        stm_tree_image_root *out,
+                                        uint64_t *out_next_seq)
 {
-    if (!rl || !out_root_paddr || !out_root_csum || !out_next_seq) return STM_EINVAL;
-
+    if (!rl || !out || !out_next_seq) return STM_EINVAL;
     must_lock(&rl->lock);
-
-    /* Idempotent retry: clean state returns the cached root. */
-    if (!rl->dirty && rl->root_paddr != 0) {
-        *out_root_paddr = rl->root_paddr;
-        memcpy(out_root_csum, rl->root_csum, 32);
-        *out_next_seq   = rl->committed_next_seq;
-        must_unlock(&rl->lock);
-        return STM_OK;
-    }
-
-    size_t n = rl->count;
-    stm_btnode_entry *entries = NULL;
-    uint8_t (*keybufs)[8] = NULL;
-    uint8_t *valbuf = NULL;
-
-    if (n > 0) {
-        entries = calloc(n, sizeof *entries);
-        keybufs = calloc(n, 8);
-        valbuf  = calloc(n, STM_REPAIR_LOG_VAL_LEN);
-        if (!entries || !keybufs || !valbuf) {
-            free(entries); free(keybufs); free(valbuf);
-            must_unlock(&rl->lock);
-            return STM_ENOMEM;
-        }
-        size_t i = 0;
-        for (rl_entry *e = rl->head; e; e = e->next, i++) {
-            encode_key(e->e.seq_id, keybufs[i]);
-            encode_val(&e->e, valbuf + i * STM_REPAIR_LOG_VAL_LEN);
-            entries[i].key       = keybufs[i];
-            entries[i].key_len   = 8;
-            entries[i].value     = valbuf + i * STM_REPAIR_LOG_VAL_LEN;
-            entries[i].value_len = STM_REPAIR_LOG_VAL_LEN;
-        }
-    }
-
-    uint8_t *scratch = malloc(STM_BTNODE_SIZE);
-    if (!scratch) {
-        free(entries); free(keybufs); free(valbuf);
-        must_unlock(&rl->lock);
-        return STM_ENOMEM;
-    }
-
-    stm_status s = stm_btnode_leaf_encode(entries, (uint32_t)n,
-                                             committed_gen, /*tree_id=*/0u,
-                                             scratch, STM_BTNODE_SIZE);
-    free(entries);
-    free(keybufs);
-    free(valbuf);
-    if (s != STM_OK) { free(scratch); must_unlock(&rl->lock); return s; }
-
-    uint64_t new_paddr = 0;
-    s = stm_bootstrap_reserve(rl->boot, STM_BOOTSTRAP_UNIT_BLOCKS,
-                                /*hint_paddr=*/0, &new_paddr);
-    if (s != STM_OK) { free(scratch); must_unlock(&rl->lock); return s; }
-
-    s = node_write(rl, new_paddr, scratch);
-    if (s != STM_OK) {
-        (void)stm_bootstrap_free(rl->boot, new_paddr,
-                                    STM_BOOTSTRAP_UNIT_BLOCKS, committed_gen);
-        free(scratch);
-        must_unlock(&rl->lock);
-        return s;
-    }
-
-    uint8_t new_csum[32];
-    memcpy(new_csum, scratch + (STM_BTNODE_SIZE - STM_BTNODE_CSUM_SIZE), 32);
-    free(scratch);
-
-    /* Defer-free the prior node (R10 P2-1 rollback pattern). */
-    if (rl->root_paddr != 0) {
-        stm_status fs = stm_bootstrap_free(rl->boot, rl->root_paddr,
-                                              STM_BOOTSTRAP_UNIT_BLOCKS,
-                                              committed_gen);
-        if (fs != STM_OK) {
-            (void)stm_bootstrap_free(rl->boot, new_paddr,
-                                        STM_BOOTSTRAP_UNIT_BLOCKS,
-                                        committed_gen);
-            must_unlock(&rl->lock);
-            return fs;
-        }
-    }
-
-    /* P7-15: persist the bitmap reservation we just took. Trees that
-     * commit BEFORE alloc_commit (keyschema) skip this — alloc_commit's
-     * own bootstrap_commit catches them. Trees that commit AFTER
-     * (dataset / snapshot / extent / repair_log) MUST call
-     * bootstrap_commit at the end so the bitmap reaches disk and the
-     * paddr stays reserved across mounts. Without this, the next
-     * mount's bitmap shows the paddr free, and the subsequent commit
-     * picks it for an unrelated tree → overwrites repair_log's bytes
-     * → next mount's load_at fails the bp_csum check. */
-    stm_status bsc = stm_bootstrap_commit(rl->boot, committed_gen);
-    if (bsc != STM_OK) {
-        /* Roll back the reserve we just took. The cached state stays
-         * at the prior root so the retry replays cleanly. */
-        (void)stm_bootstrap_free(rl->boot, new_paddr,
-                                    STM_BOOTSTRAP_UNIT_BLOCKS, committed_gen);
-        must_unlock(&rl->lock);
-        return bsc;
-    }
-
-    rl->root_paddr = new_paddr;
-    memcpy(rl->root_csum, new_csum, 32);
-    rl->committed_next_seq = rl->next_seq;
-    rl->dirty = false;
-    *out_root_paddr = new_paddr;
-    memcpy(out_root_csum, new_csum, 32);
-    *out_next_seq   = rl->next_seq;
+    stm_status s = stm_tree_image_flush(&rl->image, gen, out);
+    if (s == STM_OK) *out_next_seq = rl->next_seq;
     must_unlock(&rl->lock);
-    return STM_OK;
+    return s;
 }
 
-stm_status stm_repair_log_index_get_root(const stm_repair_log_index *rl,
-                                           uint64_t *out_root_paddr,
-                                           uint8_t out_root_csum[32])
+stm_status stm_repair_log_index_finalize(stm_repair_log_index *rl)
 {
-    if (!rl || !out_root_paddr) return STM_EINVAL;
-    /* const-cast for the lock acquire — rl's mutex is internal
-     * state, not part of the visible value. */
-    stm_repair_log_index *m = (stm_repair_log_index *)rl;
-    must_lock(&m->lock);
-    *out_root_paddr = rl->root_paddr;
-    if (out_root_csum) memcpy(out_root_csum, rl->root_csum, 32);
-    must_unlock(&m->lock);
-    return STM_OK;
+    if (!rl) return STM_EINVAL;
+    must_lock(&rl->lock);
+    stm_status s = stm_tree_image_finalize(&rl->image);
+    must_unlock(&rl->lock);
+    return s;
+}
+
+void stm_repair_log_index_abort(stm_repair_log_index *rl)
+{
+    if (!rl) return;
+    must_lock(&rl->lock);
+    stm_tree_image_abort(&rl->image);
+    must_unlock(&rl->lock);
+}
+
+void stm_repair_log_index_keep(stm_repair_log_index *rl)
+{
+    if (!rl) return;
+    must_lock(&rl->lock);
+    stm_tree_image_keep(&rl->image);
+    must_unlock(&rl->lock);
+}
+
+stm_status stm_repair_log_index_check(stm_repair_log_index *rl, bool *out_same)
+{
+    if (!rl || !out_same) return STM_EINVAL;
+    must_lock(&rl->lock);
+    stm_status s = stm_tree_image_check(&rl->image, out_same);
+    must_unlock(&rl->lock);
+    return s;
 }
 
 stm_status stm_repair_log_index_reconcile_mark(stm_repair_log_index *rl,
@@ -502,15 +313,9 @@ stm_status stm_repair_log_index_reconcile_mark(stm_repair_log_index *rl,
                                                  void *ctx)
 {
     if (!rl || !fn) return STM_EINVAL;
-    /* #791: the repair log persists as ONE durable node at root_paddr (append-
-     * only single leaf; multi-leaf graduation is future work). Mark that node
-     * at its UNIT_BLOCKS reserve span. If repair_log ever graduates to a
-     * multi-node btree_store tree, it needs the
-     * list of its nodes (tree_home.h) -- else every non-root one is swept. */
     must_lock(&rl->lock);
-    uint64_t root = rl->root_paddr;
+    stm_tree_image_mark(&rl->image, fn, ctx);
     must_unlock(&rl->lock);
-    if (root != 0) fn(ctx, root, STM_BOOTSTRAP_UNIT_BLOCKS);
     return STM_OK;
 }
 
@@ -530,57 +335,34 @@ stm_status stm_repair_log_index_emit(stm_repair_log_index *rl,
     /* bptr.tla::LogIntegrity: source ≠ target. */
     if (entry->target_replica_idx == entry->source_replica_idx) return STM_EINVAL;
 
-    rl_entry *node = calloc(1, sizeof *node);
-    if (!node) return STM_ENOMEM;
-    node->e = *entry;
-    /* Caller's seq_id field is overwritten — assignment is the
-     * index's prerogative. */
-    node->e.seq_id = 0;
-    memset(node->e.reserved, 0, sizeof node->e.reserved);
-
     must_lock(&rl->lock);
-    /* R47 P3-1: refuse new emits once the in-RAM list reaches the
-     * single-leaf MVP cap. Without this, `_commit` would fail
-     * STM_ERANGE at sync-flush time, wedging every subsequent
-     * sync_commit (data writes, dataset/snapshot mutations, scrub
-     * progress) until the operator drains the list — but the API
-     * has no drain path. Failing fast at emit lets the caller
-     * decide (the scrub cb's emit is best-effort and absorbs
-     * STM_ERANGE; the repair itself still lands). */
-    if (rl->count >= STM_REPAIR_LOG_MAX_ENTRIES) {
-        must_unlock(&rl->lock);
-        free(node);
-        return STM_ERANGE;
-    }
+    stm_status s = STM_OK;
+    if (rl->n >= STM_REPAIR_LOG_MAX_ENTRIES) s = STM_ERANGE;
     /* UINT64_MAX of seq_ids is millennia of repairs at any
      * realistic scrub cadence; defensive guard for the saturation
      * case (consistent with R29 P3-1 across the project). */
-    if (rl->next_seq == UINT64_MAX) {
-        must_unlock(&rl->lock);
-        free(node);
-        return STM_EOVERFLOW;
+    else if (rl->next_seq == UINT64_MAX) s = STM_EOVERFLOW;
+    else s = rl_reserve(rl);
+    if (s == STM_OK) {
+        stm_repair_log_entry *e = &rl->v[rl->n++];
+        *e = *entry;
+        e->seq_id = rl->next_seq++;
+        memset(e->reserved, 0, sizeof e->reserved);
+        uint8_t key[RL_KEY_LEN];
+        stm_tree_image_key_put(key, e->seq_id, sizeof key);
+        stm_tree_image_touch(&rl->image, key);
+        *out_seq_id = e->seq_id;
     }
-    node->e.seq_id = rl->next_seq++;
-    if (rl->tail) {
-        rl->tail->next = node;
-    } else {
-        rl->head = node;
-    }
-    rl->tail = node;
-    rl->count++;
-    rl->dirty = true;
-    *out_seq_id = node->e.seq_id;
     must_unlock(&rl->lock);
-    return STM_OK;
+    return s;
 }
 
 size_t stm_repair_log_index_count(const stm_repair_log_index *rl)
 {
     if (!rl) return 0;
-    stm_repair_log_index *m = (stm_repair_log_index *)rl;
-    must_lock(&m->lock);
-    size_t n = rl->count;
-    must_unlock(&m->lock);
+    must_lock(rl_lock(rl));
+    size_t n = rl->n;
+    must_unlock(rl_lock(rl));
     return n;
 }
 
@@ -588,11 +370,9 @@ stm_status stm_repair_log_index_iter(const stm_repair_log_index *rl,
                                        stm_repair_log_iter_cb cb, void *ctx)
 {
     if (!rl || !cb) return STM_EINVAL;
-    stm_repair_log_index *m = (stm_repair_log_index *)rl;
-    must_lock(&m->lock);
-    for (rl_entry *e = rl->head; e; e = e->next) {
-        if (cb(&e->e, ctx) != 0) break;
-    }
-    must_unlock(&m->lock);
+    must_lock(rl_lock(rl));
+    for (size_t i = 0; i < rl->n; i++)
+        if (cb(&rl->v[i], ctx) != 0) break;
+    must_unlock(rl_lock(rl));
     return STM_OK;
 }

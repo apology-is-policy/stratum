@@ -681,6 +681,7 @@ struct stm_btree_engine {
     void                         *vt_ctx;
     stm_btree_crypt_ctx           cx;       /* copied; metadata_key borrowed */
     uint64_t                      tree_id;
+    bool                          own_only; /* of tree_id, or refused */
 
     /* The live tree. root is the in-memory root, or NULL when the tree
      * was opened and not yet descended (root still purely on-disk), or

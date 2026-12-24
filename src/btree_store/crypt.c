@@ -39,6 +39,7 @@
 #include <stratum/btnode.h>
 #include <stratum/btree_store.h>
 #include <stratum/crypto.h>
+#include <stratum/hash.h>
 #include <stratum/types.h>
 
 #include <stdlib.h>
@@ -102,11 +103,17 @@ stm_status stm_btree_node_encrypt(const stm_btree_crypt_ctx *cx,
                                     uint64_t paddr, uint64_t gen,
                                     uint8_t *buf, size_t node_size)
 {
-    if (!cx || !cx->metadata_key || !buf) return STM_EINVAL;
+    if (!stm_btree_crypt_ctx_ok(cx) || !buf) return STM_EINVAL;
     if (node_size < STM_BTNODE_MIN_SIZE) return STM_EINVAL;
 
     /* Ciphertext region = node minus the trailing tag slot. */
     size_t ciphertext_len = node_size - STM_BTNODE_CSUM_SIZE;
+    if (cx->plain) {
+        stm_blake3_hash h;
+        stm_blake3(buf, ciphertext_len, &h);
+        memcpy(buf + ciphertext_len, h.bytes, STM_BTNODE_CSUM_SIZE);
+        return STM_OK;
+    }
 
     uint8_t nonce[STM_AEAD_NONCE_LEN];
     uint8_t ad[AD_LEN];
@@ -139,10 +146,16 @@ stm_status stm_btree_node_decrypt(const stm_btree_crypt_ctx *cx,
                                     uint64_t paddr, uint64_t gen,
                                     uint8_t *buf, size_t node_size)
 {
-    if (!cx || !cx->metadata_key || !buf) return STM_EINVAL;
+    if (!stm_btree_crypt_ctx_ok(cx) || !buf) return STM_EINVAL;
     if (node_size < STM_BTNODE_MIN_SIZE) return STM_EINVAL;
 
     size_t ciphertext_len = node_size - STM_BTNODE_CSUM_SIZE;
+    if (cx->plain) {
+        stm_blake3_hash h;
+        stm_blake3(buf, ciphertext_len, &h);
+        return memcmp(buf + ciphertext_len, h.bytes, STM_BTNODE_CSUM_SIZE) == 0
+             ? STM_OK : STM_ECORRUPT;
+    }
 
     uint8_t nonce[STM_AEAD_NONCE_LEN];
     uint8_t ad[AD_LEN];

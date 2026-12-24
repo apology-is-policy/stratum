@@ -301,9 +301,9 @@ dataset mutex read path.
 A commit proceeds in this order:
 
 1. Arm barrier deferral on each device, so `fsync` inside the commit only sets a flag.
-2. Commit the key schema, sweep the CAS, and commit each device's allocator and the allocator roots.
+2. Flush the key schema, sweep the CAS, and commit each device's allocator and the allocator roots.
 3. Flush every dataset engine: deep-clone the resident tree, fold the chain, write dirty nodes bottom-up.
-4. Flush the dataset and snapshot indexes, commit the repair log and flush the CAS index.
+4. Flush the dataset and snapshot indexes, the repair log and the CAS index.
 5. Compute the pool Merkle root and build the final uberblock. If it is content-identical to the last durable one,
    finish without writing anything.
 6. Write the **reservation uberblock**, which holds the old roots at a new generation.
@@ -351,8 +351,7 @@ read again per snapshot; there is no deduplication of the walk.
 |---|---|
 | Engine node writes, spill rewrites | O(dirty) |
 | Deep clone of every open engine's resident tree | O(resident), in RAM, every commit, even clean |
-| Allocators, allocator roots, dataset index, snapshot index, CAS index | O(changed records) in 16 KiB nodes |
-| Key schema, repair log | One 128 KiB leaf, when dirty |
+| Allocators, allocator roots, dataset, snapshot and CAS indexes, key schema, repair log | O(changed records) in 16 KiB nodes |
 | Allocator statistics | O(allocator entries), in RAM, at least twice per commit |
 
 A minimal metadata commit writes about 124 KiB (*derived*): two uberblocks of four copies each, the bootstrap copy, the dataset index and
@@ -395,7 +394,7 @@ removes the cause, because nothing will need adjacent nodes (section 16).
 | Uberblock | BLAKE3-256 self-checksum |
 | Bootstrap header and bitmap | BLAKE3 self-checksums |
 | Encrypted metadata node | BLAKE3-256 of the ciphertext, held in the parent; AEAD tag in the node |
-| Key schema, repair log | BLAKE3 self-checksum, recorded in the uberblock |
+| Key schema node | BLAKE3-256 of the plaintext, held in the parent; the root's in the uberblock |
 | Data extent | AEAD tag only |
 
 The **pool Merkle root** is BLAKE3-256 over the csums of the six live root trees, four retired zero slots and a public salt,
@@ -495,7 +494,7 @@ or move ciphertext or a wrapped key elsewhere.
 4. **Force nonce reuse.** Fork one image, by rollback or a plain file copy, and let both histories write: `(paddr, gen)` can repeat with different
    plaintext under the same key. AEGIS is not misuse-resistant. For this reason, **do not copy a Stratum volume, write to both copies and keep using
    both.** The pool metadata key cannot be rotated.
-5. **Rewrite anything keyless,** including the repair log, and deny service by corruption.
+5. **Rewrite anything keyless,** the uberblocks and the key schema, and deny service by corruption.
 
 **Out of scope:** a compromised live host, keys in RAM (most are not `mlock`ed, though they are wiped on close), plausible deniability, secure deletion
 (there is no TRIM, so superseded ciphertext remains), dishonest `fsync`, and side channels.
@@ -689,7 +688,7 @@ result.
 | Replicas per extent | 4 | Format | |
 | Metadata per pool | 7 GiB; 256 MiB unless `--bootstrap` is passed | Format | `ENOSPC` |
 | Inodes, upper bound | About 27M at 7 GiB; 966K at 256 MiB; 241K at 64 MiB, *derived*, with internal nodes ignored | Metadata space | `ENOSPC` |
-| Datasets plus clones | About 104, *derived*: the key schema is one 128 KiB leaf | Implementation | *By reading*, create succeeds and every later commit fails |
+| Datasets plus clones | What the 16 KiB nodes of their records and keys find room for | Metadata space | `ENOSPC` |
 | Allocator ranges, CAS chunks | What their 16 KiB nodes find room for | Metadata space | `ENOSPC` |
 | Dead list | 256 entries per tier per snapshot | Implementation | Space leaks silently |
 | Clone depth | 1 | Implementation | Refused |

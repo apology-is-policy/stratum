@@ -71,10 +71,19 @@ struct stm_btree_mt; typedef struct stm_btree_mt stm_btree_mt;
  * caught by the Merkle chain; tag tamper is caught by AEAD decrypt.
  */
 typedef struct {
-    const uint8_t *metadata_key;   /* 32 bytes, borrowed */
+    const uint8_t *metadata_key;   /* 32 bytes, borrowed; NULL when plain */
     uint64_t       pool_uuid[2];
     uint64_t       device_uuid[2];
+    /* The nodes lie in the clear, their BLAKE3 in the tag's place. For the one
+     * tree that is read before there is a key: the key schema's. */
+    bool           plain;
 } stm_btree_crypt_ctx;
+
+/* A key, or none and `plain`: never plaintext for want of a key. */
+static inline bool stm_btree_crypt_ctx_ok(const stm_btree_crypt_ctx *cx)
+{
+    return cx && cx->plain == (cx->metadata_key == NULL);
+}
 
 /*
  * Encrypt a freshly-encoded btnode image in place.
@@ -112,7 +121,8 @@ stm_status stm_btree_node_encrypt(const stm_btree_crypt_ctx *cx,
  *                   including the trailing 32-byte plaintext self-csum).
  *
  * Returns STM_EBADTAG on tag verification failure (tampered ciphertext,
- * wrong key, wrong paddr/gen/pool/device uuid).
+ * wrong key, wrong paddr/gen/pool/device uuid), STM_ECORRUPT for a plain node
+ * whose trailing BLAKE3 is not its own.
  */
 STM_MUST_USE
 stm_status stm_btree_node_decrypt(const stm_btree_crypt_ctx *cx,

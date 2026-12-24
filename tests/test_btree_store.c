@@ -46,6 +46,42 @@ static stm_btree_crypt_ctx make_cx(void)
     return cx;
 }
 
+/* Plaintext is asked for by name, and never what a missing key comes to. */
+STM_TEST(btree_node_plain_or_sealed) {
+    static uint8_t clear[STM_BTNODE_MIN_SIZE], b[STM_BTNODE_MIN_SIZE];
+    for (size_t i = 0; i < sizeof clear; i++) clear[i] = (uint8_t)(i * 7u + 1u);
+    const stm_btree_crypt_ctx sealed = make_cx(), plain = { .plain = true };
+    const stm_btree_crypt_ctx none = { 0 };
+    stm_btree_crypt_ctx both = make_cx();
+    both.plain = true;
+    STM_ASSERT_OK(stm_crypto_init());
+    STM_ASSERT_ERR(stm_btree_node_encrypt(&none, 1, 2, b, sizeof b), STM_EINVAL);
+    STM_ASSERT_ERR(stm_btree_node_encrypt(&both, 1, 2, b, sizeof b), STM_EINVAL);
+    STM_ASSERT_ERR(stm_btree_node_decrypt(&none, 1, 2, b, sizeof b), STM_EINVAL);
+    STM_ASSERT_ERR(stm_btree_node_decrypt(&both, 1, 2, b, sizeof b), STM_EINVAL);
+
+    const size_t body = sizeof b - STM_BTNODE_CSUM_SIZE;
+    memcpy(b, clear, sizeof b);
+    STM_ASSERT_OK(stm_btree_node_encrypt(&plain, 1, 2, b, sizeof b));
+    STM_ASSERT_MEM_EQ(b, clear, body);
+    STM_ASSERT_OK(stm_btree_node_decrypt(&plain, 1, 2, b, sizeof b));
+    STM_ASSERT_MEM_EQ(b, clear, body);
+    const size_t at[] = { 0, body - 1u, body, sizeof b - 1u };
+    for (size_t i = 0; i < sizeof at / sizeof at[0]; i++) {
+        b[at[i]] ^= 1u;
+        STM_ASSERT_ERR(stm_btree_node_decrypt(&plain, 1, 2, b, sizeof b),
+                       STM_ECORRUPT);
+        b[at[i]] ^= 1u;
+    }
+    STM_ASSERT_ERR(stm_btree_node_decrypt(&sealed, 1, 2, b, sizeof b),
+                   STM_EBADTAG);
+    memcpy(b, clear, sizeof b);
+    STM_ASSERT_OK(stm_btree_node_encrypt(&sealed, 1, 2, b, sizeof b));
+    STM_ASSERT(memcmp(b, clear, body) != 0);
+    STM_ASSERT_ERR(stm_btree_node_decrypt(&plain, 1, 2, b, sizeof b),
+                   STM_ECORRUPT);
+}
+
 /* ========================================================================= */
 /* In-memory store mock.                                                      */
 /* ========================================================================= */

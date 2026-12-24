@@ -2,9 +2,9 @@
 /*
  * tree_image.h -- the image on the disk of an index that lives in memory.
  *
- * The allocators, the allocator roots and the dataset, snapshot and CAS
- * indexes hold their whole content in memory; what is on the disk is made of
- * it at a commit and read once at a mount. An image is an engine tree
+ * The allocators, the allocator roots, the dataset, snapshot and CAS indexes,
+ * the key schema and the repair log hold their whole content in memory; what is
+ * on the disk is made of it at a commit and read once at a mount. An image is an engine tree
  * (btree_engine.h) and the set of keys touched since the last commit: a commit
  * writes those keys and no others.
  *
@@ -46,6 +46,8 @@ extern "C" {
 #define STM_TREE_IMAGE_ID_SNAPSHOTS    (STM_TREE_IMAGE_ID_MIN + 2u)
 #define STM_TREE_IMAGE_ID_CAS          (STM_TREE_IMAGE_ID_MIN + 3u)
 #define STM_TREE_IMAGE_ID_ALLOC        (STM_TREE_IMAGE_ID_MIN + 4u)
+#define STM_TREE_IMAGE_ID_KEYSCHEMA    (STM_TREE_IMAGE_ID_MIN + 5u)
+#define STM_TREE_IMAGE_ID_REPAIR_LOG   (STM_TREE_IMAGE_ID_MIN + 6u)
 
 /* Keys sort as bytes: a number goes into one with its high byte first. */
 static inline void stm_tree_image_key_put(uint8_t *out, uint64_t v, size_t len)

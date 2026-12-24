@@ -13,6 +13,7 @@
  *     end-to-end (reserves survive mount).
  */
 #include "tharness.h"
+#include <stratum/btree_engine_testing.h>
 #include <stratum/alloc.h>
 #include <stratum/block.h>
 #include <stratum/block_inject.h>
@@ -2245,6 +2246,132 @@ STM_TEST(sync_a_retry_after_a_lost_barrier_writes_its_images_again) {
             unlink(g_tmp_path);
         }
     }
+}
+
+/* The number in the header of the node `root` names, read as its tree's nodes
+ * are sealed. */
+static uint64_t tree_number(stm_bdev *d, const stm_btree_crypt_ctx *cx,
+                            const stm_bptr *bp, le64 gen)
+{
+    static uint8_t node[STM_BTREE_ENGINE_NODE_SIZE];
+    const uint64_t at = stm_load_le64(bp->bp_paddr);
+    le64 id;
+    STM_ASSERT(at != 0);
+    STM_ASSERT_OK(stm_bdev_read(d, stm_paddr_offset(at) * STM_UB_SIZE, node,
+                                sizeof node));
+    STM_ASSERT_OK(stm_btree_node_decrypt(cx, at, stm_load_le64(gen), node,
+                                         sizeof node));
+    memcpy(id.v, node + offsetof(stm_btnode_hdr, n_tree_id), sizeof id.v);
+    return stm_load_le64(id);
+}
+
+/* Each tree a mount finds by the uberblock carries a number of its own, so that
+ * the root of one is refused as another's. */
+STM_TEST(sync_each_tree_is_sealed_under_its_own_number) {
+    make_tmp("tree_number");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+    make_fresh_pool(d, &a, &s, &pool);
+    STM_ASSERT_OK(stm_sync_commit(s));
+    static stm_uberblock ub;
+    stm_ub_key_schema_hdr ks;
+    STM_ASSERT_OK(stm_sb_mount_scan(d, &ub, NULL, NULL));
+    STM_ASSERT_OK(stm_ub_key_schema_unpack(ub.ub_key_schema, &ks));
+
+    uint8_t key[32];
+    STM_ASSERT_OK(stm_sync_get_dek(s, 0, 0, key));
+    stm_btree_crypt_ctx cx = { .metadata_key = key };
+    for (int i = 0; i < 2; i++) {
+        cx.pool_uuid[i]   = stm_load_le64(ub.ub_pool_uuid[i]);
+        cx.device_uuid[i] = stm_load_le64(ub.ub_device_uuid[i]);
+    }
+    const stm_btree_crypt_ctx plain = { .plain = true };
+    STM_ASSERT_EQ(tree_number(d, &plain, &ks.ks_root, ks.ks_root_gen),
+                  STM_TREE_IMAGE_ID_KEYSCHEMA);
+    STM_ASSERT_EQ(tree_number(d, &cx, &ub.ub_alloc_root, ub.ub_alloc_root_gen),
+                  STM_TREE_IMAGE_ID_ALLOC_ROOTS);
+    STM_ASSERT_EQ(tree_number(d, &cx, &ub.ub_main_root, ub.ub_main_root_gen),
+                  STM_TREE_IMAGE_ID_DATASETS);
+    STM_ASSERT_EQ(tree_number(d, &cx, &ub.ub_snap_root, ub.ub_snap_root_gen),
+                  STM_TREE_IMAGE_ID_SNAPSHOTS);
+    STM_ASSERT_EQ(tree_number(d, &cx, &ub.ub_cas_index_root,
+                              ub.ub_cas_index_root_gen),
+                  STM_TREE_IMAGE_ID_CAS);
+    STM_ASSERT_EQ(tree_number(d, &cx, &ub.ub_repair_log_root,
+                              ub.ub_repair_log_root_gen),
+                  STM_TREE_IMAGE_ID_REPAIR_LOG);
+    stm_tree_image_root ar;
+    stm_bptr abp = { 0 };
+    STM_ASSERT_OK(stm_alloc_get_tree_root(a, &ar));
+    abp.bp_paddr = stm_store_le64(ar.paddr);
+    STM_ASSERT_EQ(tree_number(d, &cx, &abp, stm_store_le64(ar.gen)),
+                  STM_TREE_IMAGE_ID_ALLOC);
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+typedef struct { uint32_t calls, fail_at; } finalize_nth;
+
+static stm_status finalize_fails_once(stm_btree_engine *eng, void *arg)
+{
+    finalize_nth *f = arg;
+    (void)eng;
+    return ++f->calls == f->fail_at ? STM_ENOMEM : STM_OK;
+}
+
+/* The final is durable, and one of the trees it names does not become its
+ * index's own: the commit says so, whichever tree it is, and the handle does no
+ * more. A mount finds the commit. */
+STM_TEST(sync_a_tree_that_cannot_take_its_last_step_wedges) {
+    uint32_t failed = 0;
+    for (bool fired = true; fired; ) {
+        STM_ASSERT(failed < 30u);
+        make_tmp("finalize");
+        stm_bdev *d = open_fresh_device();
+        stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+        make_fresh_pool(d, &a, &s, &pool);
+        STM_ASSERT_OK(stm_sync_commit(s));
+        uint64_t snap = 0, block = 0, child = 0, kid = 0;
+        const uint8_t hash[STM_CAS_HASH_LEN] = { 0x17 };
+        STM_ASSERT_OK(stm_dataset_create_child(stm_sync_dataset_index(s), 1, "c",
+                                               &child));
+        STM_ASSERT_OK(stm_sync_add_dataset_key(s, child, make_wk(), NULL, &kid));
+        STM_ASSERT_OK(stm_snapshot_create(stm_sync_snapshot_index(s), 1, "s", 0, 0,
+                                          NULL, 0, &snap));
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &block));
+        STM_ASSERT_OK(stm_cas_insert(stm_sync_cas_index(s), hash, &block, 1, 4096,
+                                     0));
+
+        finalize_nth f = { .fail_at = failed + 1u };
+        stm_btree_engine_set_finalize_hook_for_test(finalize_fails_once, &f);
+        stm_status cs = stm_sync_commit(s);
+        stm_btree_engine_set_finalize_hook_for_test(NULL, NULL);
+        fired = f.calls >= f.fail_at;
+        if (fired) {
+            failed++;
+            STM_ASSERT_ERR(cs, STM_ENOMEM);
+            STM_ASSERT_ERR(stm_sync_commit(s), STM_EWEDGED);
+        } else {
+            STM_ASSERT_OK(cs);
+        }
+        teardown(a, s, pool);
+
+        stm_pool *pool2 = make_test_pool(d);
+        stm_alloc *a2 = NULL; stm_sync *s2 = NULL;
+        STM_ASSERT_OK(stm_alloc_open_blank(d, &a2));
+        STM_ASSERT_OK(stm_sync_open(pool2, a2, make_wk(), NULL, NULL, &s2));
+        stm_cas_record r;
+        uint8_t dek[32];
+        STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(s2), hash, &r));
+        STM_ASSERT_OK(stm_sync_get_dek(s2, child, kid, dek));
+        teardown(a2, s2, pool2);
+        stm_bdev_close(d);
+        unlink(g_tmp_path);
+    }
+    /* The keys, the roots, the datasets, the snapshots, the cold chunks, the
+     * allocator. */
+    STM_ASSERT(failed >= 6u);
 }
 
 /* o1c round 1 F1: one read error on the newest uberblock's slot at mount

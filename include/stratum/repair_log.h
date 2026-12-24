@@ -11,57 +11,22 @@
  *   shape: "every emitted log entry corresponds to a rewrite that
  *   actually landed and carries the picked source's index."
  *
- * What this module does:
+ * The log is append-only: an event is never changed or taken out, and its
+ * seq_id, given at the emit, is never given again. In memory it is an array; on
+ * the disk is the image of it (tree_image.h), sealed as every tree is, its root
+ * in `ub_repair_log_root`.
  *
- *   - Persists an append-only log of repair events to a single-leaf
- *     btnode rooted at `ub_repair_log_root`. Plaintext + Merkle-
- *     covered (the bptr's bp_csum is the btnode self-csum), as each
- *     node of the keyschema sub-tree is.
- *   - Allocates a monotonic `seq_id` per emit. Entries never
- *     mutate or delete (audit-trail semantics); growth is bounded
- *     only by the single-leaf payload until a future multi-leaf
- *     graduation.
- *   - Composes with sync_commit's idempotent retry: a clean (no
- *     emit since last commit) repair-log returns the cached
- *     (root_paddr, root_csum) without re-persisting, preserving
- *     quorum.tla::ContentQuorumAtGen across STM_EQUORUM retries.
- *
- * Lifecycle (mirrors stm_keyschema):
- *
- *   stm_repair_log_index_create(d, boot, &rl)
- *       Fresh-pool handle. Empty in-RAM state.
- *
- *   stm_repair_log_index_open(d, boot, &rl)
- *       Re-open handle; call `_load_at` afterwards to hydrate.
- *
- *   stm_repair_log_index_load_at(rl, root_paddr, expected_csum,
- *                                  starting_seq_id)
- *       Read the durable node + verify Merkle + decode entries.
- *       `starting_seq_id` (from `ub_repair_log_next_seq`) seeds
- *       the in-RAM seq counter so the next emit picks up where
- *       the previous mount left off without re-reading every entry
- *       to derive the max.
- *
- *   stm_repair_log_index_emit(rl, entry, &out_seq_id)
- *       Append an entry; assigns seq_id; persists on next commit.
- *
- *   stm_repair_log_index_commit(rl, committed_gen,
- *                                 &out_paddr, &out_csum,
- *                                 &out_next_seq)
- *       Serialize current state + return the new root paddr +
- *       bp_csum + next_seq. Caller plumbs into the uberblock.
+ * Locked inside.
  */
 #ifndef STRATUM_V2_REPAIR_LOG_H
 #define STRATUM_V2_REPAIR_LOG_H
 
+#include <stratum/tree_image.h>
 #include <stratum/types.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-struct stm_bdev;       typedef struct stm_bdev       stm_bdev;
-struct stm_bootstrap;  typedef struct stm_bootstrap  stm_bootstrap;
 
 typedef struct stm_repair_log_index stm_repair_log_index;
 
@@ -103,37 +68,24 @@ typedef struct {
     uint8_t           reserved[4];         /* zero on emit; ignored on load */
 } stm_repair_log_entry;
 
-/* On-disk value length per entry: 8-byte key + 32-byte value =
- * 40 bytes encoded. */
+/* On-disk value length per entry, under an 8-byte key. */
 #define STM_REPAIR_LOG_VAL_LEN  32u
 
-/* R47 P3-1 — single-leaf MVP cap, enforced at emit time. The
- * btnode payload max is ~131 KiB; per-entry encoding overhead
- * (length prefixes + per-entry framing) varies, so the cap below
- * is a conservative bound that leaves headroom. Once exceeded,
- * `stm_repair_log_index_emit` returns STM_ERANGE rather than
- * letting `_commit` fail at sync-flush time and wedging every
- * subsequent commit (data writes, dataset/snapshot mutations,
- * scrub progress) until the operator drains the in-RAM list —
- * which the API has no path to do today (append-only, by
- * design). The scrub β cb's emit is best-effort and silently
- * absorbs the STM_ERANGE; only the audit-trail entry is lost,
- * the repair itself still lands.
- *
- * Multi-leaf graduation is future work. */
+/* The log only grows, so it needs an end, or a device that goes bad would fill
+ * the metadata area with it. Past the last event `stm_repair_log_index_emit`
+ * answers STM_ERANGE; the scrub's emit is best-effort, and the repair itself
+ * lands all the same. */
 #define STM_REPAIR_LOG_MAX_ENTRIES  2048u
 
 /* ========================================================================= */
 /* Lifecycle.                                                                 */
 /* ========================================================================= */
 
+/* An empty log, whose tree is on device 0. `cx` is copied, its key borrowed. */
 STM_MUST_USE
 stm_status stm_repair_log_index_create(stm_bdev *d, stm_bootstrap *boot,
+                                         const stm_btree_crypt_ctx *cx,
                                          stm_repair_log_index **out_rl);
-
-STM_MUST_USE
-stm_status stm_repair_log_index_open(stm_bdev *d, stm_bootstrap *boot,
-                                       stm_repair_log_index **out_rl);
 
 void stm_repair_log_index_close(stm_repair_log_index *rl);
 
@@ -141,59 +93,31 @@ void stm_repair_log_index_close(stm_repair_log_index *rl);
 /* Persistence.                                                               */
 /* ========================================================================= */
 
-/*
- * Read the durable repair-log root, verify its Merkle link
- * (`expected_csum` matches the stored bp_csum), decode entries
- * into the in-RAM list. `root_paddr == 0` is a no-op (fresh pool;
- * leaves the index empty).
- *
- * `starting_seq_id` seeds the next-seq counter from the persisted
- * `ub_repair_log_next_seq` so post-mount emits monotonically
- * continue from the durable view (rather than restarting from 0,
- * which would let new entries collide with persisted seq_ids).
- *
- * STM_ECORRUPT on Merkle / decode failure.
- */
+/* Read the log at `root` into an empty handle. `next_seq` is what the
+ * uberblock beside it names (ub_repair_log_next_seq); one that is not above
+ * every event's seq_id is STM_ECORRUPT, as a tree that does not read is. After
+ * an error the log is empty. */
 STM_MUST_USE
-stm_status stm_repair_log_index_load_at(stm_repair_log_index *rl,
-                                          uint64_t root_paddr,
-                                          const uint8_t expected_csum[32],
-                                          uint64_t starting_seq_id);
+stm_status stm_repair_log_index_load(stm_repair_log_index *rl,
+                                       const stm_tree_image_root *root,
+                                       uint64_t next_seq);
 
-/*
- * Serialize the current state to a fresh single-leaf node, write
- * via the bootstrap pool, free the previous node (if any) at
- * `committed_gen`, and return the new root paddr + bp_csum + the
- * persisted next_seq counter.
- *
- * Idempotent retry: a clean repair-log (no emit since last
- * commit) short-circuits to the cached (root_paddr, root_csum,
- * next_seq) — preserves quorum.tla::ContentQuorumAtGen across
- * STM_EQUORUM retries (R14b P2-1 pattern).
- *
- * Always emits one node even on an empty index so callers always
- * have a valid bptr in the uberblock.
- *
- * STM_ERANGE if entries exceed single-leaf capacity (multi-leaf
- * graduation deferred).
- */
+/* The commit's steps, as stm_tree_image_flush, _finalize, _abort and _keep. The
+ * flush answers the counter that belongs to its root as well. */
 STM_MUST_USE
-stm_status stm_repair_log_index_commit(stm_repair_log_index *rl,
-                                         uint64_t committed_gen,
-                                         uint64_t *out_root_paddr,
-                                         uint8_t out_root_csum[32],
-                                         uint64_t *out_next_seq);
-
-/*
- * Last-committed root paddr + csum. Both zero before any commit.
- */
+stm_status stm_repair_log_index_flush(stm_repair_log_index *rl, uint64_t gen,
+                                        stm_tree_image_root *out,
+                                        uint64_t *out_next_seq);
 STM_MUST_USE
-stm_status stm_repair_log_index_get_root(const stm_repair_log_index *rl,
-                                           uint64_t *out_root_paddr,
-                                           uint8_t out_root_csum[32]);
+stm_status stm_repair_log_index_finalize(stm_repair_log_index *rl);
+void stm_repair_log_index_abort(stm_repair_log_index *rl);
+void stm_repair_log_index_keep(stm_repair_log_index *rl);
 
-/* #791 mount reconcile: report every live bootstrap node this repair log's
- * durable form occupies (one node at root_paddr) via `fn`. */
+/* Whether the log on the disk is this one: stm_tree_image_check, for tests. */
+STM_MUST_USE
+stm_status stm_repair_log_index_check(stm_repair_log_index *rl, bool *out_same);
+
+/* Each node of the durable tree, for the mount's reconcile (#791). */
 STM_MUST_USE
 stm_status stm_repair_log_index_reconcile_mark(stm_repair_log_index *rl,
                                                  stm_reconcile_mark_fn fn,
@@ -204,7 +128,7 @@ stm_status stm_repair_log_index_reconcile_mark(stm_repair_log_index *rl,
 /* ========================================================================= */
 
 /*
- * Append `entry` to the in-RAM list. The index assigns a
+ * Append `entry` to the log. The index assigns a
  * monotonic seq_id (returned via `*out_seq_id`); callers should
  * leave `entry->seq_id` at zero — any pre-set value is overwritten.
  *

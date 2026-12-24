@@ -8,19 +8,15 @@
  *   - Iterate yields entries in seq_id order with the expected fields.
  *   - Arg validation: NULL args, out-of-range type / result,
  *     equal target/source replica indices.
- *   - Persistence roundtrip: emit → commit → reopen → load_at →
- *     iterate → equal.
- *   - Idempotent commit: a clean (no emit) repair-log returns the
- *     cached (paddr, csum, next_seq) without re-persisting (R14b
- *     P2-1 pattern; needed for STM_EQUORUM retry safety).
- *   - Tampered next_seq: a UB whose ub_repair_log_next_seq is set
- *     lower than an existing entry's seq_id is rejected at load.
+ *   - On the disk: what a mount finds, what a commit writes, a commit that
+ *     failed, a counter set back, the log's end, and trees no log wrote.
  */
 
 #include "tharness.h"
 
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
+#include <stratum/crypto.h>
 #include <stratum/repair_log.h>
 
 #include <stdio.h>
@@ -34,7 +30,25 @@
 static const uint64_t POOL_UUID[2]   = { 0xCAFEu, 0xBABEu };
 static const uint64_t DEVICE_UUID[2] = { 0xDEADu, 0xBEEFu };
 
+static const uint8_t  RL_KEY[32]     = { 0x52, 0x4C, 0x01, 0x02, 0x03 };
+
 static char g_tmp_path[256];
+
+static stm_btree_crypt_ctx rl_cx(void)
+{
+    return (stm_btree_crypt_ctx){
+        .metadata_key = RL_KEY,
+        .pool_uuid    = { POOL_UUID[0], POOL_UUID[1] },
+        .device_uuid  = { DEVICE_UUID[0], DEVICE_UUID[1] },
+    };
+}
+
+static stm_status rl_create(stm_bdev *d, stm_bootstrap *boot,
+                            stm_repair_log_index **out)
+{
+    const stm_btree_crypt_ctx cx = rl_cx();
+    return stm_repair_log_index_create(d, boot, &cx, out);
+}
 
 static void make_tmp(const char *tag)
 {
@@ -70,7 +84,7 @@ STM_TEST(repair_log_emit_assigns_monotonic_seq_ids) {
     stm_bootstrap *boot = create_fresh_bootstrap(d);
 
     stm_repair_log_index *rl = NULL;
-    STM_ASSERT_OK(stm_repair_log_index_create(d, boot, &rl));
+    STM_ASSERT_OK(rl_create(d, boot, &rl));
 
     stm_repair_log_entry e1 = {
         .timestamp_ns = 1000, .target_paddr = 100, .source_paddr = 200,
@@ -102,7 +116,7 @@ STM_TEST(repair_log_arg_validation_rejects_invalid_inputs) {
     stm_bootstrap *boot = create_fresh_bootstrap(d);
 
     stm_repair_log_index *rl = NULL;
-    STM_ASSERT_OK(stm_repair_log_index_create(d, boot, &rl));
+    STM_ASSERT_OK(rl_create(d, boot, &rl));
 
     stm_repair_log_entry good = {
         .timestamp_ns = 1000, .target_paddr = 100, .source_paddr = 200,
@@ -164,7 +178,7 @@ STM_TEST(repair_log_iter_yields_entries_in_seq_order) {
     stm_bootstrap *boot = create_fresh_bootstrap(d);
 
     stm_repair_log_index *rl = NULL;
-    STM_ASSERT_OK(stm_repair_log_index_create(d, boot, &rl));
+    STM_ASSERT_OK(rl_create(d, boot, &rl));
 
     for (int i = 0; i < 5; i++) {
         stm_repair_log_entry e = {
@@ -200,226 +214,302 @@ STM_TEST(repair_log_iter_yields_entries_in_seq_order) {
 }
 
 /* ========================================================================= */
-/* Persistence roundtrip.                                                     */
+/* On the disk.                                                               */
 /* ========================================================================= */
 
-STM_TEST(repair_log_persists_across_close_reopen) {
-    make_tmp("persist");
-    stm_bdev *d = open_fresh_device();
-    stm_bootstrap *boot = create_fresh_bootstrap(d);
+typedef struct {
+    stm_bdev             *d;
+    stm_bootstrap        *b;
+    stm_repair_log_index *rl;
+    stm_tree_image_root   named;        /* the last commit's */
+    uint64_t              next_seq;     /* and the counter beside it */
+    uint64_t              gen;
+} rl_env;
 
-    /* Phase 1: create + emit + commit. */
-    uint64_t persisted_paddr  = 0;
-    uint8_t  persisted_csum[32] = {0};
-    uint64_t persisted_next_seq = 0;
-    {
-        stm_repair_log_index *rl = NULL;
-        STM_ASSERT_OK(stm_repair_log_index_create(d, boot, &rl));
+static void rl_begin(rl_env *e, const char *tag)
+{
+    *e = (rl_env){ .gen = 1 };
+    make_tmp(tag);
+    STM_ASSERT_OK(stm_crypto_init());
+    e->d = open_fresh_device();
+    e->b = create_fresh_bootstrap(e->d);
+    STM_ASSERT_OK(rl_create(e->d, e->b, &e->rl));
+}
 
-        for (int i = 0; i < 3; i++) {
-            stm_repair_log_entry e = {
-                .timestamp_ns = (uint64_t)(7777 + i),
-                .target_paddr = (uint64_t)(0x1000u + i * 0x100u),
-                .source_paddr = (uint64_t)(0x2000u + i * 0x100u),
-                .target_replica_idx = 0, .source_replica_idx = 1,
-                .type = STM_REPAIR_TYPE_CSUM_FAIL,
-                .result = STM_REPAIR_RESULT_OK_VERIFIED,
-            };
-            uint64_t out = 0;
-            STM_ASSERT_OK(stm_repair_log_index_emit(rl, &e, &out));
-        }
-
-        STM_ASSERT_OK(stm_repair_log_index_commit(rl, /*committed_gen=*/1,
-                                                       &persisted_paddr,
-                                                       persisted_csum,
-                                                       &persisted_next_seq));
-        STM_ASSERT(persisted_paddr != 0);
-        STM_ASSERT_EQ(persisted_next_seq, 3u);
-
-        /* Bootstrap commit happens inside repair_log_commit (the
-         * subsystem persists its own bitmap reservations). */
-        stm_repair_log_index_close(rl);
-    }
-
-    /* Close + reopen the bdev to flush all caches. */
-    stm_bootstrap_close(boot);
-    stm_bdev_close(d);
-
-    stm_bdev_open_opts opts = stm_bdev_open_opts_default();
-    STM_ASSERT_OK(stm_bdev_open(g_tmp_path, &opts, &d));
-    boot = NULL;
-    STM_ASSERT_OK(stm_bootstrap_open(d, &boot));
-
-    /* Phase 2: open + load_at + iterate. */
-    {
-        stm_repair_log_index *rl = NULL;
-        STM_ASSERT_OK(stm_repair_log_index_open(d, boot, &rl));
-
-        STM_ASSERT_OK(stm_repair_log_index_load_at(rl, persisted_paddr,
-                                                       persisted_csum,
-                                                       persisted_next_seq));
-        STM_ASSERT_EQ(stm_repair_log_index_count(rl), 3u);
-
-        iter_collect_ctx c = {0};
-        STM_ASSERT_OK(stm_repair_log_index_iter(rl, iter_collect_cb, &c));
-        STM_ASSERT_EQ(c.n, 3u);
-        for (size_t i = 0; i < c.n; i++) {
-            STM_ASSERT_EQ(c.entries[i].seq_id,       (uint64_t)i);
-            STM_ASSERT_EQ(c.entries[i].timestamp_ns, (uint64_t)(7777 + i));
-            STM_ASSERT_EQ(c.entries[i].target_paddr,
-                            (uint64_t)(0x1000u + i * 0x100u));
-            STM_ASSERT_EQ(c.entries[i].source_paddr,
-                            (uint64_t)(0x2000u + i * 0x100u));
-            STM_ASSERT_EQ(c.entries[i].type, STM_REPAIR_TYPE_CSUM_FAIL);
-            STM_ASSERT_EQ(c.entries[i].result, STM_REPAIR_RESULT_OK_VERIFIED);
-        }
-
-        /* Next emit picks up where the persisted view left off. */
-        stm_repair_log_entry post = {
-            .timestamp_ns = 9999, .target_paddr = 0x9000, .source_paddr = 0xA000,
-            .target_replica_idx = 2, .source_replica_idx = 3,
-            .type = STM_REPAIR_TYPE_IO_ERR,
-            .result = STM_REPAIR_RESULT_OK_VERIFIED,
-        };
-        uint64_t out = 0;
-        STM_ASSERT_OK(stm_repair_log_index_emit(rl, &post, &out));
-        STM_ASSERT_EQ(out, 3u);
-
-        stm_repair_log_index_close(rl);
-    }
-
-    stm_bootstrap_close(boot);
-    stm_bdev_close(d);
+static void rl_end(rl_env *e)
+{
+    stm_repair_log_index_close(e->rl);
+    stm_bootstrap_close(e->b);
+    stm_bdev_close(e->d);
     unlink(g_tmp_path);
 }
 
-STM_TEST(repair_log_idempotent_commit_when_clean) {
-    make_tmp("idempot");
-    stm_bdev *d = open_fresh_device();
-    stm_bootstrap *boot = create_fresh_bootstrap(d);
-
-    stm_repair_log_index *rl = NULL;
-    STM_ASSERT_OK(stm_repair_log_index_create(d, boot, &rl));
-
-    stm_repair_log_entry e = {
-        .timestamp_ns = 1, .target_paddr = 1, .source_paddr = 2,
-        .target_replica_idx = 0, .source_replica_idx = 1,
-        .type = STM_REPAIR_TYPE_CSUM_FAIL,
-        .result = STM_REPAIR_RESULT_OK_VERIFIED,
+/* The i-th event of every test here. */
+static stm_repair_log_entry rl_event(uint64_t i)
+{
+    return (stm_repair_log_entry){
+        .seq_id = i, .timestamp_ns = 7777u + i * UINT64_C(1000000007),
+        .target_paddr = 0x1000u + i, .source_paddr = 0x2000000u + i * 3u,
+        .target_replica_idx = (uint8_t)(i % 4u),
+        .source_replica_idx = (uint8_t)((i + 1u) % 4u),
+        .type = i % 3u ? STM_REPAIR_TYPE_CSUM_FAIL : STM_REPAIR_TYPE_IO_ERR,
+        .result = i % 5u ? STM_REPAIR_RESULT_OK_VERIFIED : STM_REPAIR_RESULT_FAIL,
     };
-    uint64_t out = 0;
-    STM_ASSERT_OK(stm_repair_log_index_emit(rl, &e, &out));
-
-    uint64_t paddr1 = 0, paddr2 = 0;
-    uint8_t  csum1[32] = {0}, csum2[32] = {0};
-    uint64_t seq1 = 0, seq2 = 0;
-    STM_ASSERT_OK(stm_repair_log_index_commit(rl, 5,
-                                                  &paddr1, csum1, &seq1));
-    /* Second commit at a different gen with NO new emit: idempotent
-     * — same paddr, csum, next_seq. */
-    STM_ASSERT_OK(stm_repair_log_index_commit(rl, 7,
-                                                  &paddr2, csum2, &seq2));
-    STM_ASSERT_EQ(paddr1, paddr2);
-    STM_ASSERT_MEM_EQ(csum1, csum2, 32);
-    STM_ASSERT_EQ(seq1, seq2);
-
-    stm_repair_log_index_close(rl);
-    stm_bootstrap_close(boot);
-    stm_bdev_close(d);
-    unlink(g_tmp_path);
 }
 
-STM_TEST(repair_log_load_rejects_tampered_next_seq) {
-    /* A tampered ub_repair_log_next_seq set ≤ an existing entry's
-     * seq_id surfaces as STM_ECORRUPT during load_at — defends
-     * against a tamper that resets the counter and would let the
-     * next emit collide with persisted entries' seq_ids. */
-    make_tmp("tamper");
-    stm_bdev *d = open_fresh_device();
-    stm_bootstrap *boot = create_fresh_bootstrap(d);
+static void rl_emit(rl_env *e, uint64_t i)
+{
+    stm_repair_log_entry ev = rl_event(i);
+    uint64_t seq = UINT64_MAX;
+    ev.seq_id = 0;
+    STM_ASSERT_OK(stm_repair_log_index_emit(e->rl, &ev, &seq));
+    STM_ASSERT_EQ(seq, i);
+}
 
-    uint64_t persisted_paddr  = 0;
-    uint8_t  persisted_csum[32] = {0};
-    {
-        stm_repair_log_index *rl = NULL;
-        STM_ASSERT_OK(stm_repair_log_index_create(d, boot, &rl));
+/* A commit of the log alone, every event compared after it. Answers whether it
+ * wrote. */
+static bool rl_commit(rl_env *e)
+{
+    const uint64_t was = e->named.paddr;
+    bool same = false;
+    STM_ASSERT_OK(stm_repair_log_index_flush(e->rl, e->gen, &e->named,
+                                             &e->next_seq));
+    STM_ASSERT_OK(stm_bootstrap_commit(e->b, e->gen++));
+    STM_ASSERT_OK(stm_repair_log_index_finalize(e->rl));
+    STM_ASSERT_OK(stm_repair_log_index_check(e->rl, &same));
+    STM_ASSERT_TRUE(same);
+    return e->named.paddr != was;
+}
 
-        for (int i = 0; i < 3; i++) {
-            stm_repair_log_entry e = {
-                .timestamp_ns = (uint64_t)i,
-                .target_paddr = 100, .source_paddr = 200,
-                .target_replica_idx = 0, .source_replica_idx = 1,
-                .type = STM_REPAIR_TYPE_CSUM_FAIL,
-                .result = STM_REPAIR_RESULT_OK_VERIFIED,
-            };
-            uint64_t out = 0;
-            STM_ASSERT_OK(stm_repair_log_index_emit(rl, &e, &out));
+/* What a mount does: the bootstrap and the log read from the device. */
+static stm_status rl_mount(rl_env *e)
+{
+    stm_repair_log_index_close(e->rl);
+    stm_bootstrap_close(e->b);
+    STM_ASSERT_OK(stm_bootstrap_open(e->d, &e->b));
+    STM_ASSERT_OK(rl_create(e->d, e->b, &e->rl));
+    return stm_repair_log_index_load(e->rl, &e->named, e->next_seq);
+}
+
+typedef struct { uint64_t n; bool ok; } rl_walk;
+
+static int rl_walk_one(const stm_repair_log_entry *got, void *ctx)
+{
+    rl_walk *w = ctx;
+    const stm_repair_log_entry want = rl_event(w->n++);
+    if (got->seq_id != want.seq_id || got->timestamp_ns != want.timestamp_ns ||
+        got->target_paddr != want.target_paddr ||
+        got->source_paddr != want.source_paddr ||
+        got->target_replica_idx != want.target_replica_idx ||
+        got->source_replica_idx != want.source_replica_idx ||
+        got->type != want.type || got->result != want.result) w->ok = false;
+    return !w->ok;
+}
+
+static void rl_holds(const rl_env *e, uint64_t n)
+{
+    rl_walk w = { .ok = true };
+    STM_ASSERT_OK(stm_repair_log_index_iter(e->rl, rl_walk_one, &w));
+    STM_ASSERT_TRUE(w.ok);
+    STM_ASSERT_EQ(w.n, n);
+    STM_ASSERT_EQ(stm_repair_log_index_count(e->rl), (size_t)n);
+}
+
+static void rl_count_node(void *ctx, uint64_t paddr, uint32_t nblocks)
+{
+    (void)paddr;
+    if (nblocks == STM_BOOTSTRAP_NODE_BLOCKS) ++*(size_t *)ctx;
+}
+
+STM_TEST(repair_log_comes_back_after_a_mount) {
+    rl_env e;
+    rl_begin(&e, "persist");
+    /* No event at all: a tree all the same. */
+    STM_ASSERT_TRUE(rl_commit(&e));
+    STM_ASSERT_EQ(e.next_seq, 0u);
+    STM_ASSERT_OK(rl_mount(&e));
+    rl_holds(&e, 0);
+
+    for (uint64_t i = 0; i < 3u; i++) rl_emit(&e, i);
+    STM_ASSERT_TRUE(rl_commit(&e));
+    STM_ASSERT_EQ(e.next_seq, 3u);
+    STM_ASSERT_OK(rl_mount(&e));
+    rl_holds(&e, 3);
+
+    /* The numbers go on where they stood, and an event alone in its commit is
+     * written with those before it. */
+    rl_emit(&e, 3);
+    STM_ASSERT_TRUE(rl_commit(&e));
+    STM_ASSERT_EQ(e.next_seq, 4u);
+    STM_ASSERT_OK(rl_mount(&e));
+    rl_holds(&e, 4);
+    rl_end(&e);
+}
+
+STM_TEST(repair_log_without_an_event_writes_nothing) {
+    rl_env e;
+    rl_begin(&e, "idempot");
+    rl_emit(&e, 0);
+    STM_ASSERT_TRUE(rl_commit(&e));
+    const stm_tree_image_root was = e.named;
+    STM_ASSERT_FALSE(rl_commit(&e));
+    STM_ASSERT_EQ(memcmp(&was, &e.named, sizeof was), 0);
+    STM_ASSERT_EQ(e.next_seq, 1u);
+    rl_end(&e);
+}
+
+/* A flush that no uberblock confirmed is made again, and one kept for the
+ * retry answers the root it had. */
+STM_TEST(repair_log_of_a_commit_that_failed_is_written_again) {
+    rl_env e;
+    rl_begin(&e, "retry");
+    STM_ASSERT_TRUE(rl_commit(&e));
+    rl_emit(&e, 0);
+    stm_tree_image_root r;
+    uint64_t seq = 9;
+    STM_ASSERT_OK(stm_repair_log_index_flush(e.rl, e.gen, &r, &seq));
+    STM_ASSERT_EQ(seq, 1u);
+    stm_repair_log_index_abort(e.rl);
+    STM_ASSERT_TRUE(rl_commit(&e));
+    STM_ASSERT_OK(rl_mount(&e));
+    rl_holds(&e, 1);
+
+    rl_emit(&e, 1);
+    STM_ASSERT_OK(stm_repair_log_index_flush(e.rl, e.gen, &r, &seq));
+    stm_repair_log_index_keep(e.rl);
+    STM_ASSERT_TRUE(rl_commit(&e));
+    STM_ASSERT_EQ(e.named.paddr, r.paddr);
+    STM_ASSERT_EQ(e.next_seq, seq);
+    STM_ASSERT_OK(rl_mount(&e));
+    rl_holds(&e, 2);
+    rl_end(&e);
+}
+
+/* A counter at or below an event's number would give it out twice. */
+STM_TEST(repair_log_refuses_a_counter_set_back) {
+    rl_env e;
+    rl_begin(&e, "tamper");
+    for (uint64_t i = 0; i < 3u; i++) rl_emit(&e, i);
+    STM_ASSERT_TRUE(rl_commit(&e));
+    for (uint64_t seq = 0; seq < 3u; seq++) {
+        e.next_seq = seq;
+        STM_ASSERT_ERR(rl_mount(&e), STM_ECORRUPT);
+        rl_holds(&e, 0);
+    }
+    /* The handle that refused takes the right one. */
+    STM_ASSERT_OK(stm_repair_log_index_load(e.rl, &e.named, 3));
+    rl_holds(&e, 3);
+    STM_ASSERT_ERR(stm_repair_log_index_load(e.rl, &e.named, 3), STM_EINVAL);
+    rl_end(&e);
+}
+
+/* The log refuses the event past its last, not the commit after it. */
+STM_TEST(repair_log_past_its_end) {
+    rl_env e;
+    rl_begin(&e, "cap");
+    uint64_t i = 0;
+    while (i < STM_REPAIR_LOG_MAX_ENTRIES) {
+        for (uint32_t k = 0; k < 300u && i < STM_REPAIR_LOG_MAX_ENTRIES; k++)
+            rl_emit(&e, i++);
+        STM_ASSERT_TRUE(rl_commit(&e));
+    }
+    for (int mount = 0; mount < 2; mount++) {
+        stm_repair_log_entry ev = rl_event(i);
+        uint64_t seq = 0;
+        STM_ASSERT_ERR(stm_repair_log_index_emit(e.rl, &ev, &seq), STM_ERANGE);
+        rl_holds(&e, STM_REPAIR_LOG_MAX_ENTRIES);
+        STM_ASSERT_FALSE(rl_commit(&e));
+        STM_ASSERT_OK(rl_mount(&e));
+    }
+    size_t nodes = 0;
+    STM_ASSERT_OK(stm_repair_log_index_reconcile_mark(e.rl, rl_count_node, &nodes));
+    STM_ASSERT(nodes > 4u && nodes < 16u);
+    rl_end(&e);
+}
+
+/* ---- A tree of one record that no log wrote. ---- */
+
+typedef struct { uint8_t val[40]; size_t len; } rl_forged;
+
+static stm_status rl_forged_record(void *owner, const uint8_t *key,
+                                   const void **out, size_t *out_len)
+{
+    rl_forged *f = owner;
+    if (stm_tree_image_key_get(key, 8) != 0) return STM_ENOENT;
+    *out     = f->val;
+    *out_len = f->len;
+    return STM_OK;
+}
+
+static stm_status rl_forged_each(void *owner,
+                                 stm_status (*put)(void *ctx, const uint8_t *key),
+                                 void *ctx)
+{
+    static const uint8_t key[8];
+    (void)owner;
+    return put(ctx, key);
+}
+
+static uint64_t rl_forged_count(void *owner)
+{
+    (void)owner;
+    return 1;
+}
+
+static const stm_tree_image_source RL_FORGED = {
+    .key_len = 8, .record = rl_forged_record, .each = rl_forged_each,
+    .count = rl_forged_count,
+};
+
+static void rl_forge(rl_env *e, rl_forged *f, uint64_t id, const uint8_t *key)
+{
+    stm_tree_image im;
+    stm_btree_crypt_ctx cx = rl_cx();
+    cx.metadata_key = key;
+    stm_tree_image_init(&im, &RL_FORGED, f, id);
+    stm_tree_image_place(&im, e->b, e->d, 0, &cx);
+    STM_ASSERT_OK(stm_tree_image_flush(&im, e->gen, &e->named));
+    STM_ASSERT_OK(stm_bootstrap_commit(e->b, e->gen++));
+    STM_ASSERT_OK(stm_tree_image_finalize(&im));
+    stm_tree_image_close(&im);
+    e->next_seq = 1;
+}
+
+STM_TEST(repair_log_refuses_what_is_no_event) {
+    rl_env e;
+    rl_begin(&e, "forged");
+    /* Of the target's index, the source's, the type and the result. */
+    rl_forged good = { .val = { [24] = 1, [25] = 2, [26] = STM_REPAIR_TYPE_IO_ERR,
+                                [27] = STM_REPAIR_RESULT_FAIL }, .len = 32 };
+    rl_forge(&e, &good, STM_TREE_IMAGE_ID_REPAIR_LOG, RL_KEY);
+    STM_ASSERT_OK(rl_mount(&e));
+    STM_ASSERT_EQ(stm_repair_log_index_count(e.rl), (size_t)1);
+
+    for (uint32_t i = 0; i < 8u; i++) {
+        rl_forged f = good;
+        switch (i) {
+        case 0: f.len = 31; break;
+        case 1: f.len = 33; break;
+        case 2: f.val[25] = 1; break;           /* its own source */
+        case 3: f.val[26] = STM_REPAIR_TYPE_NONE; break;
+        case 4: f.val[26] = 3; break;
+        case 5: f.val[27] = STM_REPAIR_RESULT_NONE; break;
+        case 6: f.val[27] = 3; break;
+        default: f.len = 0; break;
         }
-        uint64_t seq_unused = 0;
-        STM_ASSERT_OK(stm_repair_log_index_commit(rl, 1, &persisted_paddr,
-                                                       persisted_csum,
-                                                       &seq_unused));
-        stm_repair_log_index_close(rl);
+        rl_forge(&e, &f, STM_TREE_IMAGE_ID_REPAIR_LOG, RL_KEY);
+        stm_status s = rl_mount(&e);
+        if (s != STM_ECORRUPT) printf("  info: case %u\n", i);
+        STM_ASSERT_ERR(s, STM_ECORRUPT);
+        STM_ASSERT_EQ(stm_repair_log_index_count(e.rl), (size_t)0);
     }
-
-    /* Reopen + load_at with a tampered starting_seq_id (1; valid
-     * persisted next_seq is 3, the loaded entries have max seq=2,
-     * so a tamper to 1 means starting_seq_id <= max_seq=2 → reject). */
-    stm_bootstrap_close(boot);
-    stm_bdev_close(d);
-    stm_bdev_open_opts opts = stm_bdev_open_opts_default();
-    STM_ASSERT_OK(stm_bdev_open(g_tmp_path, &opts, &d));
-    STM_ASSERT_OK(stm_bootstrap_open(d, &boot));
-
-    stm_repair_log_index *rl = NULL;
-    STM_ASSERT_OK(stm_repair_log_index_open(d, boot, &rl));
-    STM_ASSERT_ERR(stm_repair_log_index_load_at(rl, persisted_paddr,
-                                                    persisted_csum,
-                                                    /*tampered=*/1),
-                       STM_ECORRUPT);
-
-    stm_repair_log_index_close(rl);
-    stm_bootstrap_close(boot);
-    stm_bdev_close(d);
-    unlink(g_tmp_path);
-}
-
-STM_TEST(repair_log_emit_refuses_at_single_leaf_cap) {
-    /* R47 P3-1: in-RAM list at STM_REPAIR_LOG_MAX_ENTRIES refuses
-     * subsequent emits with STM_ERANGE rather than letting the
-     * next sync_commit fail and wedge the pool. */
-    make_tmp("cap");
-    stm_bdev *d = open_fresh_device();
-    stm_bootstrap *boot = create_fresh_bootstrap(d);
-
-    stm_repair_log_index *rl = NULL;
-    STM_ASSERT_OK(stm_repair_log_index_create(d, boot, &rl));
-
-    stm_repair_log_entry e = {
-        .timestamp_ns = 1, .target_paddr = 1, .source_paddr = 2,
-        .target_replica_idx = 0, .source_replica_idx = 1,
-        .type = STM_REPAIR_TYPE_CSUM_FAIL,
-        .result = STM_REPAIR_RESULT_OK_VERIFIED,
-    };
-
-    /* Fill to the cap. Each emit succeeds. */
-    for (size_t i = 0; i < STM_REPAIR_LOG_MAX_ENTRIES; i++) {
-        uint64_t out = 0;
-        STM_ASSERT_OK(stm_repair_log_index_emit(rl, &e, &out));
-    }
-    STM_ASSERT_EQ(stm_repair_log_index_count(rl),
-                    (size_t)STM_REPAIR_LOG_MAX_ENTRIES);
-
-    /* The next emit refuses STM_ERANGE; count stays at the cap. */
-    uint64_t out = 0;
-    STM_ASSERT_ERR(stm_repair_log_index_emit(rl, &e, &out), STM_ERANGE);
-    STM_ASSERT_EQ(stm_repair_log_index_count(rl),
-                    (size_t)STM_REPAIR_LOG_MAX_ENTRIES);
-
-    stm_repair_log_index_close(rl);
-    stm_bootstrap_close(boot);
-    stm_bdev_close(d);
-    unlink(g_tmp_path);
+    /* A good event in another tree's node, and under another key. */
+    rl_forge(&e, &good, STM_TREE_IMAGE_ID_KEYSCHEMA, RL_KEY);
+    STM_ASSERT_ERR(rl_mount(&e), STM_ECORRUPT);
+    static const uint8_t other[32] = { 0x77 };
+    rl_forge(&e, &good, STM_TREE_IMAGE_ID_REPAIR_LOG, other);
+    STM_ASSERT_ERR(rl_mount(&e), STM_EBADTAG);
+    rl_end(&e);
 }
 
 STM_TEST_MAIN("repair_log")

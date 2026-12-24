@@ -129,7 +129,8 @@ typedef struct {
  * STM_BTREE_ENGINE_NODE_SIZE regions). `cx` carries the metadata key +
  * pool/device uuids for per-node AEAD. Both `vt` and `cx->metadata_key`
  * are BORROWED — the caller keeps them alive for the engine's lifetime.
- * `tree_id` is written verbatim into each node header (0 if unused).
+ * `tree_id` is written into each node header (0 if unused); see
+ * stm_btree_engine_own_nodes_only.
  *
  * Returns STM_EINVAL on NULL arguments, STM_ENOMEM on allocation
  * failure.
@@ -156,6 +157,11 @@ stm_status stm_btree_engine_open(const stm_btree_store_vtable *vt,
                                   uint64_t root_paddr, uint64_t root_gen,
                                   const uint8_t root_csum[32],
                                   stm_btree_engine **out_eng);
+
+/* Take no node that carries another tree's number (STM_ECORRUPT): before the
+ * first descent. Not for a dataset's engine, as a clone's tree begins as its
+ * origin's. */
+void stm_btree_engine_own_nodes_only(stm_btree_engine *eng);
 
 /* Release the engine and every in-memory node. Does NOT commit — a
  * caller with uncommitted changes must commit first. If a commit was

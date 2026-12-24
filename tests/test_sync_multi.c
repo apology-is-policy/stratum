@@ -10984,8 +10984,8 @@ static void five_cut(stm_bdev *b[5], uint64_t g, bool claimed, uint64_t *dp)
         stm_uberblock u1, u2;
         STM_ASSERT_OK(stm_sb_gen_read(b[1], g, &u1, NULL));
         STM_ASSERT_OK(stm_sb_gen_read(b[2], g, &u2, NULL));
-        STM_ASSERT(g == 3 ? stm_load_le64(u1.ub_repair_log_root_gen) != g &&
-                            stm_load_le64(u2.ub_repair_log_root_gen) == g
+        STM_ASSERT(g == 3 ? stm_load_le64(u1.ub_final_gen) != g &&
+                            stm_load_le64(u2.ub_final_gen) == g
                           : stm_load_le64(u1.ub_free_blocks) !=
                             stm_load_le64(u2.ub_free_blocks) &&
                             memcmp(u1.ub_scrub_state, u2.ub_scrub_state, 64) != 0 &&
@@ -11261,7 +11261,7 @@ static void roster_cut(stm_bdev *b[6], size_t nd, bool add, uint64_t *dp)
         STM_ASSERT_EQ(holds_gen(b[i], 3), ((took >> i) & 1u) != 0);
         if (!((took >> i) & 1u)) continue;
         STM_ASSERT_OK(stm_sb_gen_read(b[i], 3, &u, NULL));
-        STM_ASSERT_EQ(stm_load_le64(u.ub_repair_log_root_gen) == 3u, i != 0);
+        STM_ASSERT_EQ(stm_load_le64(u.ub_final_gen) == 3u, i != 0);
     }
 }
 

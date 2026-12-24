@@ -217,7 +217,8 @@ void stm_ub_key_schema_pack(const stm_ub_key_schema_hdr *hdr,
     memcpy(out + 8, flags.v,   8);
     /* stm_bptr is a packed struct — copy directly. */
     memcpy(out + 16, &hdr->ks_root, sizeof hdr->ks_root);
-    /* [80..512) stays zero from the memset above. */
+    memcpy(out + 80, hdr->ks_root_gen.v, 8);
+    /* [88..512) stays zero from the memset above. */
 }
 
 stm_status stm_ub_key_schema_unpack(const uint8_t in[512],
@@ -232,13 +233,13 @@ stm_status stm_ub_key_schema_unpack(const uint8_t in[512],
     uint32_t magic   = stm_load_le32(magic_le);
     uint32_t version = stm_load_le32(version_le);
     if (magic   != STM_UB_KEY_SCHEMA_MAGIC)   return STM_EBADVERSION;
-    if (version != STM_UB_KEY_SCHEMA_VERSION &&
-        version != STM_UB_KEY_SCHEMA_VERSION_TREE) return STM_EBADVERSION;
+    if (version != STM_UB_KEY_SCHEMA_VERSION) return STM_EBADVERSION;
 
     out->ks_magic   = magic;
     out->ks_version = version;
     out->ks_flags   = stm_load_le64(flags_le);
     memcpy(&out->ks_root, in + 16, sizeof out->ks_root);
+    memcpy(out->ks_root_gen.v, in + 80, 8);
     return STM_OK;
 }
 

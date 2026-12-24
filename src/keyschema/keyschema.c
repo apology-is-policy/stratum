@@ -5,23 +5,14 @@
  *   see include/stratum/keyschema.h for the public surface.
  *   see ARCHITECTURE §7.7.3 for the committed on-disk design.
  *
- * On disk the schema is a stm_btree_store tree in its plaintext form,
- * rewritten whole by each commit that finds it changed: one leaf of about
- * 106 PQ-wrapped keys, or an internal root over up to
- * STM_BTREE_STORE_LEAVES_MAX leaves (about 160 000 keys). In RAM it is an
- * array sorted by (dataset_id, key_id).
- *
- * Plaintext + Merkle-covered: a node's bp_csum is its own BLAKE3 self-csum
- * (stm_btree_store_serialize_plain), the root's is in the uberblock's
- * ub_key_schema header.
+ * In memory the schema is an array sorted by (dataset_id, key_id); on the disk
+ * is the image of it (tree_image.h), a tree on device 0 under
+ * STM_BPTR_KIND_KEYSCHEMA. That tree is plain: the key that seals the others is
+ * read from it.
  */
 
 #include <stratum/keyschema.h>
-#include <stratum/block.h>
-#include <stratum/bootstrap.h>
 #include <stratum/btnode.h>
-#include <stratum/btree_store.h>
-#include <stratum/tree_home.h>
 #include <stratum/crypto.h>
 #include <stratum/super.h>
 
@@ -43,6 +34,11 @@ typedef struct {
     size_t                corvus_dataset_path_len;
 } ks_entry;
 
+#define KS_KEY_LEN      16u
+#define KS_VAL_HDR_LEN  8u
+#define KS_VAL_MAX                                                         \
+    (KS_VAL_HDR_LEN + STM_KEYSCHEMA_CORVUS_PATH_MAX + STM_KEYSCHEMA_WRAPPED_MAX)
+
 struct stm_keyschema {
     stm_bdev       *bdev;     /* borrowed */
     stm_bootstrap  *boot;     /* borrowed */
@@ -52,67 +48,20 @@ struct stm_keyschema {
     size_t          cap;
     uint64_t        bytes;    /* ks_entry_bytes over the entries */
 
-    /* Last-committed root paddr + csum, and the header version its shape
-     * asks for; 0/zeros before any commit. */
-    uint64_t        root_paddr;
-    uint8_t         root_csum[32];
-    uint32_t        root_version;
-
-    /* That tree and its nodes. The entries are all in RAM, and the commit
-     * that rewrites them is what mends a node gone bad on the device. */
-    stm_tree_home   home;
-
-    /* R14b P2-1: dirty flag. True when the in-RAM entries have
-     * diverged from the durably-persisted root (i.e., a mutation
-     * happened that isn't yet on disk). When clean (no mutations
-     * since last commit), `stm_keyschema_commit` short-circuits and
-     * returns the cached root without reserving
-     * a fresh paddr — this makes commit-retry idempotent.
-     *
-     * Why this matters: if sync_commit returns STM_EQUORUM and the
-     * caller retries, a non-idempotent commit would allocate a
-     * NEW paddr and produce DIFFERENT ub_key_schema bytes across
-     * the two attempts. Different bytes on different devices at
-     * the same target_gen violate quorum.tla's ContentQuorumAtGen
-     * invariant and in the worst case (3 retries, rotating
-     * single-device successes) brick the pool with STM_EQUORUM at
-     * mount. Symmetric with stm_alloc_flush's R7c P2-5
-     * optimization.
-     *
-     * Lifecycle:
-     *   - stm_keyschema_create: dirty=true (fresh in-RAM state
-     *     needs first-ever persistence).
-     *   - stm_keyschema_load_at: dirty=false (loaded == durable).
-     *   - Every mutation (insert_wrapped / rotate / mark_pruning /
-     *     prune / purge_dataset): dirty=true.
-     *   - stm_keyschema_commit: dirty=false on success. */
-    bool            dirty;
+    stm_tree_image  image;
+    uint8_t         val[KS_VAL_MAX];    /* ks_record's answer */
 };
 
 /* ========================================================================= */
 /* Key / value codec.                                                         */
 /* ========================================================================= */
 
-/* Key: 16 bytes big-endian (dataset_id || key_id). BE so lex-byte
- * ordering matches numeric, same pattern as allocator-tree keys. */
-static void encode_key(uint64_t dataset_id, uint64_t key_id, uint8_t out[16])
+/* Key: the dataset's number, then the key's. */
+static void encode_key(uint64_t dataset_id, uint64_t key_id,
+                         uint8_t out[KS_KEY_LEN])
 {
-    for (int i = 0; i < 8; i++) {
-        out[i]     = (uint8_t)(dataset_id >> ((7 - i) * 8));
-        out[i + 8] = (uint8_t)(key_id     >> ((7 - i) * 8));
-    }
-}
-
-static void decode_key(const uint8_t in[16],
-                         uint64_t *out_dataset_id, uint64_t *out_key_id)
-{
-    uint64_t ds = 0, kid = 0;
-    for (int i = 0; i < 8; i++) {
-        ds  = (ds  << 8) | in[i];
-        kid = (kid << 8) | in[i + 8];
-    }
-    *out_dataset_id = ds;
-    *out_key_id     = kid;
+    stm_tree_image_key_put(out, dataset_id, 8u);
+    stm_tree_image_key_put(out + 8, key_id, 8u);
 }
 
 /* Value: state(1) || flags(1) || wrapper_identity(1) ||
@@ -131,7 +80,6 @@ static void decode_key(const uint8_t in[16],
  * other wrapper MUST carry a zero-length path. The version bump
  * gates the layout change: a v27 binary has no corvus_path_len
  * concept and would mis-slice the value, so it refuses a v28 pool. */
-#define KS_VAL_HDR_LEN  8u
 
 /* R148 P2-1: the corvus dataset-path length is persisted as a single
  * value byte — `encode_val` writes `out[3] = (uint8_t)corvus_path_len`,
@@ -271,19 +219,6 @@ static size_t ks_entry_bytes(const ks_entry *e)
     ((size_t)STM_BTNODE_ENTRY_HDR_SIZE + 16u + KS_VAL_HDR_LEN +            \
      STM_KEYSCHEMA_CORVUS_PATH_MAX + STM_KEYSCHEMA_WRAPPED_MAX)
 
-/* Whether the tree still encodes with `add` bytes in place of `drop`: the
- * commit answers STM_ENOTSUPPORTED past two levels, after the op that grew
- * the schema has returned OK, so the op refuses instead. Leaves pack
- * greedily, so each but the last holds more than PAYLOAD_MAX less one
- * entry: a bound, short of the last leaves by about one part in 80. */
-static bool ks_fits(const stm_keyschema *ks, size_t add, size_t drop)
-{
-    uint64_t bytes  = ks->bytes - drop + add;
-    uint64_t leaves = 1u + bytes / (STM_BTNODE_PAYLOAD_MAX
-                                    - KS_ENTRY_BYTES_MAX + 1u);
-    return leaves <= STM_BTREE_STORE_LEAVES_MAX(16u);
-}
-
 /* The position of the first entry at or past (dataset_id, key_id). */
 static size_t ks_lower(const stm_keyschema *ks,
                          uint64_t dataset_id, uint64_t key_id)
@@ -326,13 +261,20 @@ static stm_status ks_reserve(stm_keyschema *ks)
     return STM_OK;
 }
 
+/* `e` came, went or changed: the next commit writes it. */
+static void ks_touch(stm_keyschema *ks, const ks_entry *e)
+{
+    uint8_t key[KS_KEY_LEN];
+    encode_key(e->dataset_id, e->key_id, key);
+    stm_tree_image_touch(&ks->image, key);
+}
+
 static void ks_put_at(stm_keyschema *ks, size_t i, ks_entry *e)
 {
     memmove(&ks->v[i + 1u], &ks->v[i], (ks->count - i) * sizeof *ks->v);
     ks->v[i] = e;
     ks->count++;
     ks->bytes += ks_entry_bytes(e);
-    ks->dirty = true;
 }
 
 /* Remove and free the `n` entries from position `i`. */
@@ -341,11 +283,59 @@ static void ks_drop(stm_keyschema *ks, size_t i, size_t n)
     if (n == 0) return;
     for (size_t k = i; k < i + n; k++) {
         ks->bytes -= ks_entry_bytes(ks->v[k]);
+        ks_touch(ks, ks->v[k]);
         entry_free(ks->v[k]);
     }
     memmove(&ks->v[i], &ks->v[i + n], (ks->count - i - n) * sizeof *ks->v);
     ks->count -= n;
-    ks->dirty = true;
+}
+
+/* ========================================================================= */
+/* What the image asks.                                                       */
+/* ========================================================================= */
+
+static stm_status ks_record(void *owner, const uint8_t *key,
+                            const void **out_val, size_t *out_len)
+{
+    stm_keyschema *ks = owner;
+    const ks_entry *e = ks_find(ks, stm_tree_image_key_get(key, 8u),
+                                stm_tree_image_key_get(key + 8, 8u), NULL);
+    if (!e) return STM_ENOENT;
+    encode_val(e->state, e->wrapper, e->corvus_dataset_path,
+               e->corvus_dataset_path_len, e->wrapped, e->wrapped_len, ks->val);
+    *out_val = ks->val;
+    *out_len = KS_VAL_HDR_LEN + e->corvus_dataset_path_len + e->wrapped_len;
+    return STM_OK;
+}
+
+static stm_status ks_each(void *owner,
+                          stm_status (*put)(void *ctx, const uint8_t *key),
+                          void *ctx)
+{
+    stm_keyschema *ks = owner;
+    stm_status s = STM_OK;
+    for (size_t i = 0; s == STM_OK && i < ks->count; i++) {
+        uint8_t key[KS_KEY_LEN];
+        encode_key(ks->v[i]->dataset_id, ks->v[i]->key_id, key);
+        s = put(ctx, key);
+    }
+    return s;
+}
+
+static uint64_t ks_count(void *owner)
+{
+    return ((stm_keyschema *)owner)->count;
+}
+
+static const stm_tree_image_source KS_SRC = {
+    .key_len = KS_KEY_LEN, .record = ks_record, .each = ks_each,
+    .count = ks_count,
+};
+
+static void ks_place(stm_keyschema *ks)
+{
+    static const stm_btree_crypt_ctx plain = { .plain = true };
+    stm_tree_image_place(&ks->image, ks->boot, ks->bdev, /*device=*/0, &plain);
 }
 
 /* ========================================================================= */
@@ -360,37 +350,23 @@ stm_status stm_keyschema_create(stm_bdev *d, stm_bootstrap *boot,
     if (!ks) return STM_ENOMEM;
     ks->bdev = d;
     ks->boot = boot;
-    /* R14b P2-1: fresh handle needs a durable root on first commit. */
-    ks->dirty = true;
+    stm_tree_image_init(&ks->image, &KS_SRC, ks, STM_TREE_IMAGE_ID_KEYSCHEMA);
+    ks_place(ks);
     *out_ks = ks;
     return STM_OK;
-}
-
-stm_status stm_keyschema_open(stm_bdev *d, stm_bootstrap *boot,
-                                stm_keyschema **out_ks)
-{
-    return stm_keyschema_create(d, boot, out_ks);
 }
 
 void stm_keyschema_close(stm_keyschema *ks)
 {
     if (!ks) return;
-    ks_drop(ks, 0, ks->count);
+    stm_tree_image_close(&ks->image);
+    for (size_t i = 0; i < ks->count; i++) entry_free(ks->v[i]);
     free(ks->v);
-    stm_tree_home_close(&ks->home);
     free(ks);
 }
 
-/* The header version a tree of this shape is written under: a build that
- * knows one leaf only refuses a version 2 pool, and reads every other. */
-static uint32_t ks_version_for(bool internal)
-{
-    return internal ? STM_UB_KEY_SCHEMA_VERSION_TREE
-                    : STM_UB_KEY_SCHEMA_VERSION;
-}
-
 /* ========================================================================= */
-/* Load / commit.                                                             */
+/* Persistence.                                                               */
 /* ========================================================================= */
 
 typedef struct {
@@ -398,17 +374,13 @@ typedef struct {
     stm_status     err;
 } load_ctx;
 
-/* One entry of the tree, in key order (stm_btree_store_deserialize_plain
- * refuses any other). */
+/* The keys come ascending, each once, and all of KS_KEY_LEN bytes. */
 static int load_cb(const void *key, size_t key_len,
                     const void *value, size_t value_len, void *ctx_)
 {
+    (void)key_len;
     load_ctx *lc = ctx_;
-    if (key_len != 16) { lc->err = STM_ECORRUPT; return 1; }
-
-    uint64_t dataset_id = 0, key_id = 0;
-    decode_key(key, &dataset_id, &key_id);
-
+    const uint8_t *k = key;
     stm_keyschema_state state = STM_KS_STATE_INVALID;
     stm_keyschema_wrapper wrapper = STM_KS_WRAPPER_LEGACY;
     const uint8_t *corvus_path = NULL;
@@ -423,7 +395,8 @@ static int load_cb(const void *key, size_t key_len,
     if (lc->err == STM_OK) lc->err = ks_reserve(lc->ks);
     if (lc->err != STM_OK) return 1;
 
-    ks_entry *e = entry_new(dataset_id, key_id, state, wrapper,
+    ks_entry *e = entry_new(stm_tree_image_key_get(k, 8u),
+                              stm_tree_image_key_get(k + 8, 8u), state, wrapper,
                               wrapped, wrapped_len,
                               corvus_path, corvus_path_len);
     if (!e) { lc->err = STM_ENOMEM; return 1; }
@@ -431,132 +404,54 @@ static int load_cb(const void *key, size_t key_len,
     return 0;
 }
 
-stm_status stm_keyschema_load_at(stm_keyschema *ks, uint64_t root_paddr,
-                                   const uint8_t expected_csum[32],
-                                   uint32_t version)
+stm_status stm_keyschema_load(stm_keyschema *ks, const stm_tree_image_root *root)
 {
-    if (!ks) return STM_EINVAL;
-    if (root_paddr == 0) return STM_OK;    /* empty schema (fresh pool) */
-    if (!expected_csum || ks->count != 0) return STM_EINVAL;
-
+    if (!ks || !root || root->paddr == 0 || ks->count != 0) return STM_EINVAL;
     load_ctx lc = { .ks = ks };
-    bool internal = false;
-    stm_tree_home_begin(&ks->home, ks->boot, ks->bdev, 0);
-    stm_status s = stm_btree_store_deserialize_plain(
-        root_paddr, expected_csum, &STM_TREE_HOME_LOAD_VT, &ks->home, load_cb, &lc, &internal);
-    if (s == STM_OK) s = lc.err;
-    /* The version is the shape's (ks_version_for); a header that says
-     * otherwise is not one a commit wrote. */
-    if (s == STM_OK && version != ks_version_for(internal)) s = STM_ECORRUPT;
+    stm_status s = stm_tree_image_load(&ks->image, root, load_cb, &lc);
+    if (lc.err != STM_OK) s = lc.err;
     if (s != STM_OK) {
         ks_drop(ks, 0, ks->count);
-        return s;
+        /* A tree refused is not the image of this schema. */
+        stm_tree_image_close(&ks->image);
+        ks_place(ks);
     }
-
-    stm_tree_home_take_loaded(&ks->home);
-    ks->root_paddr   = root_paddr;
-    ks->root_version = version;
-    memcpy(ks->root_csum, expected_csum, 32);
-    /* R14b P2-1: loaded-from-disk state matches durable root. Clean. */
-    ks->dirty = false;
-    return STM_OK;
+    return s;
 }
 
-stm_status stm_keyschema_commit(stm_keyschema *ks, uint64_t committed_gen,
-                                  uint64_t *out_root_paddr,
-                                  uint8_t out_root_csum[32],
-                                  uint32_t *out_version)
+stm_status stm_keyschema_flush(stm_keyschema *ks, uint64_t gen,
+                                 stm_tree_image_root *out)
 {
-    if (!ks || !out_root_paddr || !out_root_csum || !out_version)
-        return STM_EINVAL;
-
-    /* R14b P2-1: if in-RAM state hasn't changed since last commit,
-     * return the cached root without re-persisting.
-     * Makes commit-retry idempotent: consecutive sync_commit calls
-     * between mutations produce byte-identical ub_key_schema bytes
-     * across every device, preventing the content-divergence bug
-     * caught by quorum.tla under IdempotentRetry=FALSE. */
-    if (!ks->dirty && ks->root_paddr != 0) goto out;
-
-    /* The keys and values, one buffer: an entry's leaf bytes less its
-     * header. An empty schema is one empty leaf, so callers always have a
-     * valid bptr for the uberblock. */
-    size_t n = ks->count;
-    size_t kv_len = (size_t)ks->bytes - n * STM_BTNODE_ENTRY_HDR_SIZE;
-    stm_btnode_entry *entries = calloc(n + 1u, sizeof *entries);
-    uint8_t *kv = malloc(kv_len + 1u);
-    if (!entries || !kv) {
-        free(entries); free(kv);
-        return STM_ENOMEM;
-    }
-    size_t off = 0;
-    for (size_t i = 0; i < n; i++) {
-        const ks_entry *e = ks->v[i];
-        size_t vlen = KS_VAL_HDR_LEN + e->corvus_dataset_path_len
-                        + e->wrapped_len;
-        encode_key(e->dataset_id, e->key_id, kv + off);
-        encode_val(e->state, e->wrapper,
-                     e->corvus_dataset_path, e->corvus_dataset_path_len,
-                     e->wrapped, e->wrapped_len, kv + off + 16u);
-        entries[i].key       = kv + off;
-        entries[i].key_len   = 16u;
-        entries[i].value     = kv + off + 16u;
-        entries[i].value_len = vlen;
-        off += 16u + vlen;
-    }
-
-    uint64_t new_paddr = 0;
-    uint8_t  new_csum[32];
-    bool     internal = false;
-    stm_tree_home_begin(&ks->home, ks->boot, ks->bdev, 0);
-    stm_status s = stm_btree_store_serialize_plain(
-        entries, n, committed_gen, /*tree_id=*/0u, &STM_TREE_HOME_VT, &ks->home,
-        &new_paddr, new_csum, &internal);
-    /* R148 P3-1: the encoded values are wiped before the heap has them. */
-    stm_ct_memzero(kv, kv_len);
-    free(kv);
-    free(entries);
-    if (s != STM_OK) return s;
-
-    /* Defer-free the prior tree. On a failure the new one goes instead
-     * (R10 P2-1), and the root stands for the retry: two trees claimed and
-     * neither recorded would leak one more on each. Frees of the prior
-     * tree's nodes already made are made again by the retry
-     * (stm_bootstrap_free answers OK for the same reservation). */
-    s = stm_tree_home_free_nodes(&ks->home, committed_gen);
-    if (s != STM_OK) {
-        (void)stm_tree_home_free_fresh(&ks->home, committed_gen);
-        return s;
-    }
-
-    stm_tree_home_take(&ks->home);
-    ks->root_paddr   = new_paddr;
-    ks->root_version = ks_version_for(internal);
-    memcpy(ks->root_csum, new_csum, 32);
-    /* R14b P2-1: persisted; clean until next mutation. */
-    ks->dirty = false;
-out:
-    *out_root_paddr = ks->root_paddr;
-    *out_version    = ks->root_version;
-    memcpy(out_root_csum, ks->root_csum, 32);
-    return STM_OK;
+    if (!ks || !out) return STM_EINVAL;
+    return stm_tree_image_flush(&ks->image, gen, out);
 }
 
-stm_status stm_keyschema_get_root(const stm_keyschema *ks,
-                                    uint64_t *out_root_paddr,
-                                    uint8_t out_root_csum[32])
+stm_status stm_keyschema_finalize(stm_keyschema *ks)
 {
-    if (!ks || !out_root_paddr) return STM_EINVAL;
-    *out_root_paddr = ks->root_paddr;
-    if (out_root_csum) memcpy(out_root_csum, ks->root_csum, 32);
-    return STM_OK;
+    return ks ? stm_tree_image_finalize(&ks->image) : STM_EINVAL;
+}
+
+void stm_keyschema_abort(stm_keyschema *ks)
+{
+    if (ks) stm_tree_image_abort(&ks->image);
+}
+
+void stm_keyschema_keep(stm_keyschema *ks)
+{
+    if (ks) stm_tree_image_keep(&ks->image);
+}
+
+stm_status stm_keyschema_check(stm_keyschema *ks, bool *out_same)
+{
+    if (!ks || !out_same) return STM_EINVAL;
+    return stm_tree_image_check(&ks->image, out_same);
 }
 
 stm_status stm_keyschema_reconcile_mark(stm_keyschema *ks,
                                           stm_reconcile_mark_fn fn, void *ctx)
 {
     if (!ks || !fn) return STM_EINVAL;
-    stm_tree_home_mark(&ks->home, fn, ctx);
+    stm_tree_image_mark(&ks->image, fn, ctx);
     return STM_OK;
 }
 
@@ -633,9 +528,6 @@ stm_status stm_keyschema_insert_wrapped(stm_keyschema *ks,
 
     size_t pos = 0;
     ks_entry *existing = ks_find(ks, dataset_id, key_id, &pos);
-    if (!ks_fits(ks, ks_bytes_of(corvus_dataset_path_len, wrapped_len),
-                 existing ? ks_entry_bytes(existing) : 0u))
-        return STM_ENOSPC;
     if (!existing) {
         stm_status rs = ks_reserve(ks);
         if (rs != STM_OK) return rs;
@@ -647,6 +539,7 @@ stm_status stm_keyschema_insert_wrapped(stm_keyschema *ks,
     if (!e) return STM_ENOMEM;
     if (existing) ks_drop(ks, pos, 1u);
     ks_put_at(ks, pos, e);
+    ks_touch(ks, e);
     return STM_OK;
 }
 
@@ -788,8 +681,6 @@ stm_status stm_keyschema_rotate(stm_keyschema *ks,
     ks_entry *old_current = NULL;
     s = ks_find_current(ks, dataset_id, &old_current);
     if (s != STM_OK) return s;
-    if (!ks_fits(ks, ks_bytes_of(corvus_dataset_path_len, wrapped_len), 0u))
-        return STM_ENOSPC;
 
     /* Everything that can fail comes before the first change, so that a
      * failure leaves the dataset its CURRENT. */
@@ -800,7 +691,9 @@ stm_status stm_keyschema_rotate(stm_keyschema *ks,
                               corvus_dataset_path, corvus_dataset_path_len);
     if (!e) return STM_ENOMEM;
     ks_put_at(ks, ks_dataset_end(ks, dataset_id), e);
+    ks_touch(ks, e);
     old_current->state = STM_KS_STATE_RETIRED;
+    ks_touch(ks, old_current);
     *out_old_key_id = old_current->key_id;
     return STM_OK;
 }
@@ -814,7 +707,7 @@ stm_status stm_keyschema_mark_pruning(stm_keyschema *ks,
     if (!e) return STM_ENOENT;
     if (e->state != STM_KS_STATE_RETIRED) return STM_EINVAL;
     e->state = STM_KS_STATE_PRUNING;
-    ks->dirty = true;
+    ks_touch(ks, e);
     return STM_OK;
 }
 

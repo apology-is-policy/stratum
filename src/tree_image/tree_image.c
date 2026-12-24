@@ -288,15 +288,24 @@ bool stm_tree_image_due(const stm_tree_image *im)
     return im->all || im->touched.n > 0;
 }
 
+/* An engine over the durable tree; its reads go to `at`. */
+static stm_status engine_open(const stm_tree_image *im, stm_tree_image *at,
+                              stm_btree_engine **out)
+{
+    stm_status s = stm_btree_engine_open(&IMAGE_VT, at, &im->cx, im->tree_id,
+                                         im->durable.paddr, im->durable.gen,
+                                         im->durable.csum, out);
+    if (s == STM_OK) stm_btree_engine_own_nodes_only(*out);
+    return s;
+}
+
 static stm_status engine_want(stm_tree_image *im)
 {
     if (im->eng) return STM_OK;
     if (im->durable.paddr == 0)
         return stm_btree_engine_create(&IMAGE_VT, im, &im->cx, im->tree_id,
                                        &im->eng);
-    return stm_btree_engine_open(&IMAGE_VT, im, &im->cx, im->tree_id,
-                                 im->durable.paddr, im->durable.gen,
-                                 im->durable.csum, &im->eng);
+    return engine_open(im, im, &im->eng);
 }
 
 /* ---- The mount. ----------------------------------------------------------- */
@@ -562,9 +571,7 @@ stm_status stm_tree_image_verify(const stm_tree_image *im)
     /* A store of its own: what a read notes there is not this image's. */
     stm_tree_image at = { .bdev = im->bdev, .device_id = im->device_id };
     stm_btree_engine *eng = NULL;
-    stm_status s = stm_btree_engine_open(&IMAGE_VT, &at, &im->cx, im->tree_id,
-                                         im->durable.paddr, im->durable.gen,
-                                         im->durable.csum, &eng);
+    stm_status s = engine_open(im, &at, &eng);
     if (s == STM_OK) s = stm_btree_engine_verify(eng);
     stm_btree_engine_destroy(eng);
     return s;

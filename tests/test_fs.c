@@ -13756,7 +13756,7 @@ STM_TEST(fs_mount_takes_a_noop_final_past_its_unreadable_successor) {
     STM_ASSERT_OK(stm_sb_label_read(d, 0u, (uint32_t)((n - 1u) % 63u), &pu));
     STM_ASSERT_EQ(memcmp(nu.ub_merkle_root, pu.ub_merkle_root,
                          sizeof nu.ub_merkle_root), 0);
-    STM_ASSERT_EQ(stm_load_le64(nu.ub_repair_log_root_gen), n);
+    STM_ASSERT_EQ(stm_load_le64(nu.ub_final_gen), n);
     stm_bdev_close(d);
     stm_sb_scan_refusal why;
     uint64_t mounted = 0;

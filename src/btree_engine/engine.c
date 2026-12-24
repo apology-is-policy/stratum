@@ -123,7 +123,7 @@ static stm_status engine_alloc(const stm_btree_store_vtable *vt, void *vt_ctx,
                                 stm_btree_engine **out)
 {
     if (!vt || !vt->reserve || !vt->write || !vt->read) return STM_EINVAL;
-    if (!cx || !cx->metadata_key)                       return STM_EINVAL;
+    if (!stm_btree_crypt_ctx_ok(cx))                    return STM_EINVAL;
     if (!out)                                           return STM_EINVAL;
 
     stm_btree_engine *eng = calloc(1, sizeof *eng);
@@ -240,6 +240,11 @@ stm_status stm_btree_engine_open(const stm_btree_store_vtable *vt,
      * single-shot materialises (double-checked locking pattern). */
     *out_eng = eng;
     return STM_OK;
+}
+
+void stm_btree_engine_own_nodes_only(stm_btree_engine *eng)
+{
+    eng->own_only = true;
 }
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
