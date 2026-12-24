@@ -569,12 +569,18 @@ extern "C" {
  * `ub_reserved`: it alone marks a final now. No upgrade path, as at v34 (vote
  * 68): a v37 pool is refused and created again.
  *
+ * v38->v39: the numbers in the keys of the datasets' trees (an inode's, a
+ * directory's, a hash probe, an offset) are big-endian, so that a tree holds one
+ * file's records, and neighbouring files, side by side, and a lookup at an offset
+ * or a page of a listing reads only what is there. No upgrade path (vote 68): a
+ * v38 pool is refused and created again.
+ *
  * See `docs/phase-9.7-design.md` section 3.1 / section 3.3 + section 4 + section 5 for the
  * staging. */
-#define STM_UB_VERSION        38u
+#define STM_UB_VERSION        39u
 
 /* The oldest version this build reads. */
-#define STM_UB_VERSION_MIN_COMPAT  38u
+#define STM_UB_VERSION_MIN_COMPAT  39u
 
 /* Fixed sizes. */
 #define STM_UB_SIZE           4096u                      /* one uberblock */

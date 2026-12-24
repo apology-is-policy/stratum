@@ -52,6 +52,17 @@ static inline le64 stm_store_le64(uint64_t n) {
                    (uint8_t)(n >> 48), (uint8_t)(n >> 56)}};
 }
 
+/* A tree compares its keys as bytes: big-endian numbers stand there in their own
+ * order, neighbours side by side. */
+static inline void stm_put_be64(uint8_t out[8], uint64_t n) {
+    for (unsigned i = 0; i < 8u; i++) out[i] = (uint8_t)(n >> (56u - 8u * i));
+}
+static inline uint64_t stm_get_be64(const uint8_t in[8]) {
+    uint64_t n = 0;
+    for (unsigned i = 0; i < 8u; i++) n = (n << 8) | in[i];
+    return n;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Error codes. Negative for errors, 0 for success. Kept sparse on purpose — */
 /* callers should treat any negative return as failure; specific codes are   */

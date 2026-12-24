@@ -424,7 +424,6 @@ static stm_status ex_engine_del(stm_extent_index *idx,
 typedef struct {
     uint64_t            ds;        /* stamped on every record by caller */
     stm_extent_record  *records;
-    uint64_t           *offs;      /* parallel array of key.off */
     size_t              n;
     size_t              cap;
     size_t              max;       /* no more than these, from the first; 0: all */
@@ -437,6 +436,12 @@ typedef struct {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
 static stm_extent_walk_hook walk_hook;
 static void *walk_hook_arg;
+static _Atomic(uint64_t) around_visits;     /* records the lookups read */
+
+uint64_t stm_extent_lookup_visits_for_test(void)
+{
+    return atomic_load_explicit(&around_visits, memory_order_relaxed);
+}
 #endif
 
 static int ex_collect_cb(const void *k, size_t klen,
@@ -466,109 +471,179 @@ static int ex_collect_cb(const void *k, size_t klen,
                                             new_cap * sizeof *c->records);
         if (!nr) { c->err = STM_ENOMEM; return 1; }
         c->records = nr;
-        uint64_t *no = realloc(c->offs, new_cap * sizeof *c->offs);
-        if (!no) { c->err = STM_ENOMEM; return 1; }
-        c->offs = no;
         c->cap = new_cap;
     }
-    c->records[c->n] = r;
-    c->offs[c->n]    = off;
-    c->n++;
+    c->records[c->n++] = r;
     return c->n == c->max;
 }
 
-static stm_status ex_collect_some_locked(stm_extent_index *idx,
-                                         uint64_t ds, uint64_t ino, size_t max,
-                                         ex_collect_ctx *out_ctx);
-
-/* Every record under (ds, ino). Caller holds idx->lock. */
-static stm_status ex_collect_in_ino_locked(stm_extent_index *idx,
-                                           uint64_t ds, uint64_t ino,
-                                           ex_collect_ctx *out_ctx) {
-    return ex_collect_some_locked(idx, ds, ino, 0u, out_ctx);
+/* The keys of the records of `ino` that start in [first, last]. */
+static stm_status ex_range_keys(uint64_t ino, uint64_t first, uint64_t last,
+                                uint8_t lo[EX_KEY_LEN], uint8_t hi[EX_KEY_LEN])
+{
+    stm_status s = ex_encode_key(ino, first, lo);
+    return s == STM_OK ? ex_encode_key(ino, last, hi) : s;
 }
 
-/* Collect the records under (ds, ino), at most `max` of them from the first
- * (0: all), into out_ctx. Caller holds idx->lock.
+/* Scan the records of (ds, ino) that start in [first, last], in the order of their
+ * offsets. Caller holds idx->lock. A dataset that is not there has none.
  *
- * CF-2c: EBR-pinned concurrent scan (no serial_mu — the per-ino collect
- * runs on EVERY RMW write/truncate, the hottest of the four write-path
- * scan families; a serial walk here suppresses the mini-consolidation
- * under the pool; cf-2-design.md section 6a). A seal the wait-free walk
- * gives up on is waited out by the trylocked scan and the backoff, with a
- * fresh EBR pin and a fully reset collect ctx per try (a try that answers
- * STM_EBUSY may leave a PARTIAL collect, and re-emitting into it would
- * duplicate records). */
-static stm_status ex_collect_some_locked(stm_extent_index *idx,
-                                         uint64_t ds, uint64_t ino, size_t max,
-                                         ex_collect_ctx *out_ctx) {
-    memset(out_ctx, 0, sizeof *out_ctx);
-    out_ctx->ds = ds;
-
+ * CF-2c: EBR-pinned concurrent scan (no serial_mu: these run on EVERY RMW
+ * write/truncate, the hottest of the write path's scan families; a serial walk
+ * here suppresses the mini-consolidation under the pool; cf-2-design.md section
+ * 6a). A seal the wait-free walk gives up on is waited out by the trylocked scan
+ * and the backoff, with a fresh EBR pin per try, and `again` takes back what the
+ * try before gave ctx: it may have been a part. */
+static stm_status ex_walk_locked(stm_extent_index *idx, uint64_t ds, uint64_t ino,
+                                 uint64_t first, uint64_t last,
+                                 stm_btree_engine_iter_cb cb, void *ctx,
+                                 void (*again)(void *ctx))
+{
     uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
-    stm_status k1 = ex_encode_key(ino, 0u,         lo);
-    stm_status k2 = ex_encode_key(ino, UINT64_MAX, hi);
-    if (k1 != STM_OK || k2 != STM_OK) {
-        return k1 != STM_OK ? k1 : k2;
-    }
-
+    stm_status ks = ex_range_keys(ino, first, last, lo, hi);
+    if (ks != STM_OK) return ks;
     stm_ebr_thread *ebr = stm_ebr_thread_current();
     if (!ebr) return STM_ENOMEM;
-    stm_status ss = STM_EBUSY;
-    uint32_t round = 0;
-    for (;;) {
-        /* Reset any partial collect from a busy prior try. */
-        free(out_ctx->records);
-        free(out_ctx->offs);
-        memset(out_ctx, 0, sizeof *out_ctx);
-        out_ctx->ds = ds;
-        out_ctx->max = max;
+    for (uint32_t round = 0;;) {
+        again(ctx);
         stm_ebr_enter(ebr);
         stm_btree_engine *eng = NULL;
-        stm_status es = ex_get_engine_pinned(idx, ebr, ds, &eng);
-        if (es == STM_OK)
-            ss = stm_btree_engine_scan_range_or_trylock(eng, ebr,
-                                                        lo, EX_KEY_LEN,
-                                                        hi, EX_KEY_LEN,
-                                                        ex_collect_cb, out_ctx);
+        stm_status s = ex_get_engine_pinned(idx, ebr, ds, &eng);
+        const bool gone = s == STM_ENOENT;
+        if (s == STM_OK)
+            s = stm_btree_engine_scan_range_or_trylock(eng, ebr, lo, EX_KEY_LEN,
+                                                       hi, EX_KEY_LEN, cb, ctx);
         stm_ebr_exit(ebr);
-        if (es == STM_ENOENT) return STM_OK;    /* empty — no records */
-        if (es != STM_OK) return es;
-        if (ss != STM_EBUSY) break;
+        if (gone) return STM_OK;
+        if (s != STM_EBUSY) return s;
         stm_btree_engine_backoff(&round);
     }
-    if (ss != STM_OK) {
-        free(out_ctx->records);
-        free(out_ctx->offs);
-        memset(out_ctx, 0, sizeof *out_ctx);
-        return ss;
-    }
-    if (out_ctx->err != STM_OK) {
-        stm_status err = out_ctx->err;
-        free(out_ctx->records);
-        free(out_ctx->offs);
-        memset(out_ctx, 0, sizeof *out_ctx);
-        return err;
-    }
-    return STM_OK;
 }
 
 static void ex_collect_free(ex_collect_ctx *c) {
     free(c->records);
-    free(c->offs);
     memset(c, 0, sizeof *c);
 }
 
-/* (ino, off) is unique within a dataset, so an unstable sort is exact. */
-static int ex_rec_cmp_off(const void *a_, const void *b_) {
-    const stm_extent_record *a = a_, *b = b_;
-    return (a->off > b->off) - (a->off < b->off);
+static void ex_collect_again(void *ctx) {
+    ex_collect_ctx *c = ctx;
+    free(c->records);
+    c->records = NULL;
+    c->n = c->cap = 0;
+    c->err = STM_OK;
 }
 
-static int ex_rec_cmp_ino_off(const void *a_, const void *b_) {
-    const stm_extent_record *a = a_, *b = b_;
-    if (a->ino != b->ino) return (a->ino > b->ino) - (a->ino < b->ino);
-    return (a->off > b->off) - (a->off < b->off);
+/* Collect the records of (ds, ino) that start in [first, last], at most `max` of
+ * them (0: all), in the order of their offsets. Caller holds idx->lock. */
+static stm_status ex_collect_range_locked(stm_extent_index *idx, uint64_t ds,
+                                          uint64_t ino, uint64_t first,
+                                          uint64_t last, size_t max,
+                                          ex_collect_ctx *out) {
+    *out = (ex_collect_ctx){ .ds = ds, .max = max };
+    stm_status s = ex_walk_locked(idx, ds, ino, first, last, ex_collect_cb, out,
+                                  ex_collect_again);
+    if (s == STM_OK) s = out->err;
+    if (s != STM_OK) ex_collect_free(out);
+    return s;
+}
+
+/* Every record under (ds, ino). Caller holds idx->lock. */
+static stm_status ex_collect_in_ino_locked(stm_extent_index *idx,
+                                           uint64_t ds, uint64_t ino,
+                                           ex_collect_ctx *out) {
+    return ex_collect_range_locked(idx, ds, ino, 0u, UINT64_MAX, 0u, out);
+}
+
+/* A record that covers an offset starts less than this before it. Most start
+ * within the first step: a lookup looks there, and further back only if no record
+ * starts there at all. */
+#define EX_REACH ((uint64_t)EX_LEN_MAX_24BIT)
+#define EX_STEP  ((uint64_t)128u * 1024u)
+
+typedef struct {
+    uint64_t           ds, off;
+    stm_extent_record  last;    /* the last that starts at or before off, if any */
+    bool               met;
+    uint64_t           next;    /* where the first past it starts */
+    stm_status         err;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    bool               hooked;
+#endif
+} ex_around_ctx;
+
+static bool ex_covers(const ex_around_ctx *c) {
+    return c->met && c->off - c->last.off < c->last.len;
+}
+
+static int ex_around_cb(const void *k, size_t klen, const void *v, size_t vlen,
+                        void *ctx) {
+    ex_around_ctx *c = ctx;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    atomic_fetch_add_explicit(&around_visits, 1u, memory_order_relaxed);
+    if (c->hooked && walk_hook) {
+        c->err = walk_hook(c->ds, NULL, walk_hook_arg);
+        if (c->err != STM_OK) return 1;
+    }
+#endif
+    uint64_t ino = 0, off = 0;
+    c->err = ex_decode_key(k, klen, &ino, &off);
+    if (c->err != STM_OK) return 1;
+    if (off > c->off) {
+        c->next = off;
+        return 1;
+    }
+    memset(&c->last, 0, sizeof c->last);
+    c->err = ex_decode_value(v, vlen, c->ds, ino, off, &c->last);
+    c->met = c->err == STM_OK;
+    return c->err != STM_OK || ex_covers(c);
+}
+
+/* One scan of a tree, however the caller holds it. */
+typedef stm_status (*ex_scan_fn)(const void *tree, uint64_t ino, uint64_t first,
+                                 uint64_t last, ex_around_ctx *c);
+
+/* The record of `ino` that covers c->off (ex_covers), or where the next one starts.
+ * No two overlap (extent.tla, NoOverlapWithinIno), so only the last that starts at
+ * or before the offset can cover it. */
+static stm_status ex_around(ex_scan_fn scan, const void *tree, uint64_t ino,
+                            ex_around_ctx *c)
+{
+    c->next = UINT64_MAX;
+    uint64_t last = UINT64_MAX;
+    for (uint64_t back = EX_STEP;; ) {
+        const uint64_t first = c->off > back ? c->off - back : 0u;
+        stm_status s = scan(tree, ino, first, last, c);
+        if (s == STM_OK) s = c->err;
+        if (s != STM_OK || c->met || first == 0u || back == EX_REACH) return s;
+        last = first - 1u;
+        back = back < EX_REACH / 8u ? back * 8u : EX_REACH;
+    }
+}
+
+/* The live tree, under idx->lock. */
+static void ex_around_again(void *ctx) { (void)ctx; }  /* a scan again meets the same */
+
+static stm_status ex_scan_live(const void *tree, uint64_t ino, uint64_t first,
+                               uint64_t last, ex_around_ctx *c)
+{
+    stm_extent_index *idx = (stm_extent_index *)tree;
+    return ex_walk_locked(idx, c->ds, ino, first, last, ex_around_cb, c,
+                          ex_around_again);
+}
+
+/* Collect the records of (ds, ino) that overlap [off, end). Caller holds
+ * idx->lock. */
+static stm_status ex_collect_touching_locked(stm_extent_index *idx, uint64_t ds,
+                                             uint64_t ino, uint64_t off,
+                                             uint64_t end, ex_collect_ctx *out)
+{
+    memset(out, 0, sizeof *out);
+    ex_around_ctx a = { .ds = ds, .off = off };
+    stm_status s = ex_around(ex_scan_live, idx, ino, &a);
+    if (s != STM_OK) return s;
+    const uint64_t first = ex_covers(&a) ? a.last.off : a.next;
+    if (first >= end) return STM_OK;
+    return ex_collect_range_locked(idx, ds, ino, first, end - 1u, 0u, out);
 }
 
 /* Within (ds, ino) — does any existing extent overlap [off, off+len)?
@@ -579,15 +654,9 @@ static stm_status overlap_in_ino_locked(stm_extent_index *idx,
                                         bool *out_overlap) {
     *out_overlap = false;
     ex_collect_ctx c;
-    stm_status cs = ex_collect_in_ino_locked(idx, ds, ino, &c);
+    stm_status cs = ex_collect_touching_locked(idx, ds, ino, off, off + len, &c);
     if (cs != STM_OK) return cs;
-    for (size_t i = 0; i < c.n; i++) {
-        const stm_extent_record *e = &c.records[i];
-        if (ranges_overlap(e->off, e->len, off, len)) {
-            *out_overlap = true;
-            break;
-        }
-    }
+    *out_overlap = c.n != 0u;
     ex_collect_free(&c);
     return STM_OK;
 }
@@ -1230,7 +1299,8 @@ stm_status stm_extent_overwrite_pieces(stm_extent_index *idx,
     }
 
     ex_collect_ctx c;
-    stm_status cs = ex_collect_in_ino_locked(idx, dataset_id, ino, &c);
+    stm_status cs = ex_collect_touching_locked(idx, dataset_id, ino, off, off + len,
+                                               &c);
     if (cs != STM_OK) {
         must_unlock(&idx->lock);
         free(new_paddrs);
@@ -1241,7 +1311,6 @@ stm_status stm_extent_overwrite_pieces(stm_extent_index *idx,
      * dropped record's replica set. */
     for (size_t i = 0; i < c.n; i++) {
         const stm_extent_record *e = &c.records[i];
-        if (!ranges_overlap(e->off, e->len, off, len)) continue;
         for (size_t k = 0; k < total_new; k++) {
             for (uint8_t r = 0; r < e->n_replicas; r++) {
                 if (e->paddrs[r] == new_paddrs[k]) {
@@ -1254,14 +1323,9 @@ stm_status stm_extent_overwrite_pieces(stm_extent_index *idx,
         }
     }
 
+    const size_t n_drops = c.n;
     size_t total_drops = 0;
-    size_t n_drops     = 0;
-    for (size_t i = 0; i < c.n; i++) {
-        const stm_extent_record *e = &c.records[i];
-        if (!ranges_overlap(e->off, e->len, off, len)) continue;
-        total_drops += e->n_replicas;
-        n_drops++;
-    }
+    for (size_t i = 0; i < c.n; i++) total_drops += c.records[i].n_replicas;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     /* The oracle's (ds, ino, off) skip-set: the records being dropped. */
     uint64_t *skip_keys = NULL;
@@ -1276,7 +1340,6 @@ stm_status stm_extent_overwrite_pieces(stm_extent_index *idx,
         size_t ski = 0;
         for (size_t i = 0; i < c.n; i++) {
             const stm_extent_record *e = &c.records[i];
-            if (!ranges_overlap(e->off, e->len, off, len)) continue;
             skip_keys[ski * 3 + 0] = e->dataset_id;
             skip_keys[ski * 3 + 1] = e->ino;
             skip_keys[ski * 3 + 2] = e->off;
@@ -1314,23 +1377,6 @@ stm_status stm_extent_overwrite_pieces(stm_extent_index *idx,
     }
 
     size_t out_idx = 0;
-    size_t *drop_offs_idx = NULL;
-    if (n_drops > 0) {
-        drop_offs_idx = malloc(n_drops * sizeof *drop_offs_idx);
-        if (!drop_offs_idx) {
-            free(out_buf);
-            free(gen_buf);
-            ex_collect_free(&c);
-            must_unlock(&idx->lock);
-            return STM_ENOMEM;
-        }
-    }
-    size_t drop_cursor = 0;
-    for (size_t i = 0; i < c.n; i++) {
-        const stm_extent_record *e = &c.records[i];
-        if (!ranges_overlap(e->off, e->len, off, len)) continue;
-        drop_offs_idx[drop_cursor++] = i;
-    }
 
     /* The puts go first, each replacing the record at its offset if any;
      * then the other overlapped records are deleted. After the first put
@@ -1359,7 +1405,6 @@ stm_status stm_extent_overwrite_pieces(stm_extent_index *idx,
     if (pr != STM_OK && n_put == 0) {
         free(out_buf);
         free(gen_buf);
-        free(drop_offs_idx);
         ex_collect_free(&c);
         must_unlock(&idx->lock);
         return pr;
@@ -1367,7 +1412,7 @@ stm_status stm_extent_overwrite_pieces(stm_extent_index *idx,
 
     stm_status last_ds = pr;
     for (size_t i = 0; i < n_drops; i++) {
-        const stm_extent_record *e = &c.records[drop_offs_idx[i]];
+        const stm_extent_record *e = &c.records[i];
         size_t at = ex_piece_at(pieces, n, e->off);
         if (at < n_put) {
             /* replaced by a put */
@@ -1382,7 +1427,6 @@ stm_status stm_extent_overwrite_pieces(stm_extent_index *idx,
             out_buf[out_idx++] = e->paddrs[r];
         }
     }
-    free(drop_offs_idx);
     ex_collect_free(&c);
 
     *out_dropped_paddrs = out_buf;
@@ -1405,6 +1449,17 @@ typedef struct {
     uint64_t   punch_end;
 } ex_drop_pred;
 
+/* The records that start where the predicate can match. Caller holds idx->lock. */
+static stm_status ex_collect_for_pred_locked(stm_extent_index *idx, uint64_t ds,
+                                             uint64_t ino, const ex_drop_pred *p,
+                                             ex_collect_ctx *out) {
+    if (p->have_delete_all) return ex_collect_in_ino_locked(idx, ds, ino, out);
+    if (p->have_punch_range)
+        return ex_collect_range_locked(idx, ds, ino, p->punch_off,
+                                       p->punch_end - 1u, 0u, out);
+    return ex_collect_range_locked(idx, ds, ino, p->threshold, UINT64_MAX, 0u, out);
+}
+
 static bool ex_drop_pred_matches(const ex_drop_pred *p,
                                   const stm_extent_record *e) {
     if (p->have_delete_all) return true;
@@ -1426,7 +1481,7 @@ static stm_status drop_by_predicate_locked(stm_extent_index *idx,
     if (out_gens) *out_gens = NULL;
 
     ex_collect_ctx c;
-    stm_status cs = ex_collect_in_ino_locked(idx, ds, ino, &c);
+    stm_status cs = ex_collect_for_pred_locked(idx, ds, ino, pred, &c);
     if (cs != STM_OK) return cs;
 
     size_t n_drops = 0;
@@ -1494,7 +1549,7 @@ static stm_status drop_by_predicate_into_locked(stm_extent_index *idx,
     *out_n_dropped = 0;
 
     ex_collect_ctx c;
-    stm_status cs = ex_collect_in_ino_locked(idx, ds, ino, &c);
+    stm_status cs = ex_collect_for_pred_locked(idx, ds, ino, pred, &c);
     if (cs != STM_OK) return cs;
 
     size_t n_drops = 0;
@@ -1573,9 +1628,10 @@ stm_status stm_extent_drop_some(stm_extent_index *idx,
         must_unlock(&idx->lock);
         return STM_EINVAL;
     }
-    ex_collect_ctx c;                           /* in key order */
+    ex_collect_ctx c;
     stm_status s = max == 0u
-        ? STM_OK : ex_collect_some_locked(idx, dataset_id, ino, max, &c);
+        ? STM_OK : ex_collect_range_locked(idx, dataset_id, ino, 0u, UINT64_MAX,
+                                           max, &c);
     if (s != STM_OK || max == 0u) {
         must_unlock(&idx->lock);
         return s;
@@ -1592,7 +1648,6 @@ stm_status stm_extent_drop_some(stm_extent_index *idx,
     }
     *out_recs = c.records;
     *out_n    = gone;
-    free(c.offs);
     return s == STM_OK ? STM_OK : STM_EWEDGED;
 }
 
@@ -1615,17 +1670,15 @@ stm_status stm_extent_truncate_peek(const stm_extent_index *idx,
         return STM_EINVAL;
     }
     ex_collect_ctx c;
-    stm_status cs = ex_collect_in_ino_locked(m, dataset_id, ino, &c);
+    stm_status cs = ex_collect_range_locked(m, dataset_id, ino, new_size,
+                                            UINT64_MAX, 0u, &c);
     if (cs != STM_OK) {
         must_unlock(lock);
         return cs;
     }
-    for (size_t i = 0; i < c.n; i++) {
-        const stm_extent_record *e = &c.records[i];
-        if (e->off < new_size) continue;
-        (*out_n_extents)++;
-        *out_n_replicas_total += e->n_replicas;
-    }
+    *out_n_extents = c.n;
+    for (size_t i = 0; i < c.n; i++)
+        *out_n_replicas_total += c.records[i].n_replicas;
     ex_collect_free(&c);
     must_unlock(lock);
     return STM_OK;
@@ -1709,7 +1762,8 @@ stm_status stm_extent_punch_range(stm_extent_index *idx,
 
     uint64_t r_end = off + len;
     ex_collect_ctx c;
-    stm_status cs = ex_collect_in_ino_locked(idx, dataset_id, ino, &c);
+    stm_status cs = ex_collect_touching_locked(idx, dataset_id, ino, off, r_end,
+                                               &c);
     if (cs != STM_OK) {
         must_unlock(&idx->lock);
         return cs;
@@ -1717,8 +1771,6 @@ stm_status stm_extent_punch_range(stm_extent_index *idx,
     for (size_t i = 0; i < c.n; i++) {
         const stm_extent_record *e = &c.records[i];
         uint64_t e_end = e->off + e->len;
-        bool overlaps = (e->off < r_end && e_end > off);
-        if (!overlaps) continue;
         bool fully_in = (e->off >= off && e_end <= r_end);
         if (!fully_in) {
             ex_collect_free(&c);
@@ -1750,6 +1802,7 @@ stm_status stm_extent_shift_range_keys(stm_extent_index *idx,
     *out_torn = false;
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
     if (delta == 0) return STM_EINVAL;
+    if (delta < 0 && cutoff < (uint64_t)(-delta)) return STM_EINVAL;
 
     must_lock(&idx->lock);
     if (idx->ds_idx == NULL) {
@@ -1758,7 +1811,9 @@ stm_status stm_extent_shift_range_keys(stm_extent_index *idx,
     }
 
     ex_collect_ctx c;
-    stm_status cs = ex_collect_in_ino_locked(idx, dataset_id, ino, &c);
+    stm_status cs = ex_collect_touching_locked(
+            idx, dataset_id, ino,
+            delta < 0 ? cutoff - (uint64_t)(-delta) : cutoff, UINT64_MAX, &c);
     if (cs != STM_OK) {
         must_unlock(&idx->lock);
         return cs;
@@ -1769,36 +1824,24 @@ stm_status stm_extent_shift_range_keys(stm_extent_index *idx,
         uint64_t e_end = e->off + e->len;
 
         if (delta < 0) {
-            uint64_t adelta = (uint64_t)(-delta);
-            if (cutoff < adelta) {
-                ex_collect_free(&c);
-                must_unlock(&idx->lock);
-                return STM_EINVAL;
-            }
-            uint64_t hole_start = cutoff - adelta;
-            if (e->off < cutoff && e_end > hole_start) {
+            if (e->off < cutoff) {          /* it reaches into the hole */
                 ex_collect_free(&c);
                 must_unlock(&idx->lock);
                 return STM_ENOTSUPPORTED;
-            }
-            if (e->off >= cutoff && e->off < adelta) {
-                ex_collect_free(&c);
-                must_unlock(&idx->lock);
-                return STM_EINVAL;
             }
         } else {
             uint64_t adelta = (uint64_t)delta;
-            if (e->off < cutoff && e_end > cutoff) {
+            if (e->off < cutoff) {
                 ex_collect_free(&c);
                 must_unlock(&idx->lock);
                 return STM_ENOTSUPPORTED;
             }
-            if (e->off >= cutoff && e->off > UINT64_MAX - adelta) {
+            if (e->off > UINT64_MAX - adelta) {
                 ex_collect_free(&c);
                 must_unlock(&idx->lock);
                 return STM_EOVERFLOW;
             }
-            if (e->off >= cutoff && e_end > UINT64_MAX - adelta) {
+            if (e_end > UINT64_MAX - adelta) {
                 ex_collect_free(&c);
                 must_unlock(&idx->lock);
                 return STM_EOVERFLOW;
@@ -1809,9 +1852,8 @@ stm_status stm_extent_shift_range_keys(stm_extent_index *idx,
     /* Every moving record leaves its key before any lands on its new one:
      * a put is an upsert, so a record landing on the key of one still to
      * move would overwrite it, and that one's delete would then take the
-     * record that landed. The collect runs in key-encoding order, which is
-     * not offset order, so no single pass order avoids it. A failed delete
-     * puts back the records already taken out. A failed put leaves its
+     * record that landed. A failed delete puts back the records already taken
+     * out, which one pass in order could not. A failed put leaves its
      * record out of the index: *out_torn tells the caller, which must stop
      * that state from committing. */
     size_t n_moving = 0;
@@ -2270,7 +2312,7 @@ stm_status stm_extent_migrate_whole_ino_to_cold(
             must_unlock(&idx->lock);
             return STM_ECORRUPT;
         }
-        if (!first_off_set || r->off < first_off) {
+        if (!first_off_set) {
             first_off = r->off;
             first_off_set = true;
             src_gen        = r->gen;
@@ -2297,19 +2339,6 @@ stm_status stm_extent_migrate_whole_ino_to_cold(
         }
     }
 
-    /* Insertion-sort by off. */
-    for (size_t i = 1; i < c.n; i++) {
-        stm_extent_record key = c.records[i];
-        uint64_t key_off_v   = c.offs[i];
-        size_t j = i;
-        while (j > 0 && c.offs[j - 1] > key_off_v) {
-            c.records[j] = c.records[j - 1];
-            c.offs[j]    = c.offs[j - 1];
-            j--;
-        }
-        c.records[j] = key;
-        c.offs[j]    = key_off_v;
-    }
     first_off = c.records[0].off;
 
     uint64_t cumulative = first_off;
@@ -2624,28 +2653,13 @@ stm_status stm_extent_record_promote_read_hit(stm_extent_index *idx,
         return STM_EINVAL;
     }
 
-    ex_collect_ctx c;
-    stm_status cs = ex_collect_in_ino_locked(idx, dataset_id, ino, &c);
-    if (cs != STM_OK) {
+    ex_around_ctx a = { .ds = dataset_id, .off = off };
+    stm_status cs = ex_around(ex_scan_live, idx, ino, &a);
+    if (cs != STM_OK || !ex_covers(&a)) {
         must_unlock(&idx->lock);
         return cs;
     }
-
-    ptrdiff_t found_idx = -1;
-    for (size_t i = 0; i < c.n; i++) {
-        const stm_extent_record *e = &c.records[i];
-        if (off < e->off) continue;
-        if (off >= e->off + e->len) continue;
-        found_idx = (ptrdiff_t)i;
-        break;
-    }
-    if (found_idx < 0) {
-        ex_collect_free(&c);
-        must_unlock(&idx->lock);
-        return STM_OK;
-    }
-    stm_extent_record rec = c.records[found_idx];
-    ex_collect_free(&c);
+    stm_extent_record rec = a.last;
 
     if (rec.kind != STM_EXTENT_KIND_COLD) {
         must_unlock(&idx->lock);
@@ -2677,6 +2691,17 @@ stm_status stm_extent_record_promote_read_hit(stm_extent_index *idx,
 /* Read paths.                                                         */
 /* ------------------------------------------------------------------ */
 
+static stm_status ex_answer(const ex_around_ctx *a, stm_status s,
+                            stm_extent_record *out_extent, uint64_t *out_next) {
+    if (s != STM_OK) return s;
+    if (ex_covers(a)) {
+        *out_extent = a->last;
+        return STM_OK;
+    }
+    if (out_next) *out_next = a->next;
+    return STM_ENOENT;
+}
+
 static stm_status ex_lookup_at_impl(const stm_extent_index *idx,
                                     uint64_t dataset_id, uint64_t ino,
                                     uint64_t off,
@@ -2693,29 +2718,10 @@ static stm_status ex_lookup_at_impl(const stm_extent_index *idx,
         return STM_EINVAL;
     }
 
-    ex_collect_ctx c;
-    stm_status cs = ex_collect_in_ino_locked(m, dataset_id, ino, &c);
-    if (cs != STM_OK) {
-        must_unlock(lock);
-        return cs;
-    }
-    bool got = false;
-    uint64_t next = UINT64_MAX;
-    for (size_t i = 0; i < c.n; i++) {
-        const stm_extent_record *e = &c.records[i];
-        if (off < e->off) {
-            if (e->off < next) next = e->off;
-            continue;
-        }
-        if (off >= e->off + e->len) continue;
-        *out_extent = *e;
-        got = true;
-        break;
-    }
-    ex_collect_free(&c);
+    ex_around_ctx a = { .ds = dataset_id, .off = off };
+    stm_status cs = ex_around(ex_scan_live, m, ino, &a);
     must_unlock(lock);
-    if (!got && out_next) *out_next = next;
-    return got ? STM_OK : STM_ENOENT;
+    return ex_answer(&a, cs, out_extent, out_next);
 }
 
 stm_status stm_extent_lookup_at(const stm_extent_index *idx,
@@ -2735,60 +2741,24 @@ stm_status stm_extent_lookup_or_next(const stm_extent_index *idx,
     return ex_lookup_at_impl(idx, dataset_id, ino, off, out_extent, out_next);
 }
 
-/* 9.8-LF-3b: concurrent (EBR-pinned) offset-covering extent lookup.
- *
- * Same first-match semantics as stm_extent_lookup_at (per
- * extent.tla::NoOverlapWithinIno first-match suffices), but uses
- * engine_scan_range_concurrent + a per-record covering test over the
- * FULL per-ino subspace. Cost is bounded by the count of extents
- * under (ds, ino) — the same bound as the serial collect-then-scan
- * and the at_root variant.
- *
- * RC-2 CORRECTNESS FIX (found by the Thylacine boot the moment this
- * function gained its first caller): the original cb early-stopped
- * with "past target_off — sorted-key walk; no later record can
- * cover". That assumption is FALSE: ex_encode_key stores `off` as
- * LITTLE-ENDIAN bytes, so the walk's lex order does not match integer
- * off order across byte boundaries (LE(65536) = 00 00 01.. lex-sorts
- * BEFORE LE(4096) = 00 10 00..) — the exact reason
- * stm_extent_index_lookup_at_root scans the FULL per-ino range and
- * cannot bound its hi key. The early miss-stop turned a real covering
- * extent into a false hole (a zero-filled read) for any ino whose
- * extents span a byte boundary in off — e.g. every file with an
- * extent at or past 64 KiB — which zero-filled `go tool compile`'s
- * demand-paged text in the guest. No early miss-stop; the HIT stop is
- * still sound (NoOverlapWithinIno makes the covering extent unique). */
+/* 9.8-LF-3b: the same lookup inside the caller's EBR pin, without this index's
+ * lock. Two scans of one lookup are not one moment: a caller keeps the inode's
+ * writers out (fs_read's shared pin), or asks at the offset of a record it knows,
+ * which the first scan holds. */
 typedef struct {
-    uint64_t           ds;
-    uint64_t           target_off;
-    stm_extent_record  hit;
-    bool               found;
-    stm_status         err;
-    uint64_t           next;    /* least start past target_off */
-} ex_concurrent_lookup_ctx;
+    stm_btree_engine *eng;
+    stm_ebr_thread   *ebr;
+} ex_pinned_tree;
 
-static int ex_concurrent_lookup_cb(const void *k, size_t klen,
-                                     const void *v, size_t vlen, void *ctx_) {
-    ex_concurrent_lookup_ctx *c = ctx_;
-    uint64_t ino = 0, off = 0;
-    stm_status ks = ex_decode_key(k, klen, &ino, &off);
-    if (ks != STM_OK) { c->err = ks; return 1; }
-    if (off > c->target_off) {                     /* cannot cover; keep
-                                                    * scanning (lex order
-                                                    * != integer order) */
-        if (off < c->next) c->next = off;
-        return 0;
-    }
-    stm_extent_record r;
-    memset(&r, 0, sizeof r);
-    stm_status vs = ex_decode_value(v, vlen, c->ds, ino, off, &r);
-    if (vs != STM_OK) { c->err = vs; return 1; }
-    if (c->target_off < off + r.len) {
-        c->hit = r;
-        c->found = true;
-        return 1;                                  /* stop, hit */
-    }
-    return 0;
+static stm_status ex_scan_pinned(const void *tree, uint64_t ino, uint64_t first,
+                                 uint64_t last, ex_around_ctx *c)
+{
+    const ex_pinned_tree *t = tree;
+    uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
+    stm_status s = ex_range_keys(ino, first, last, lo, hi);
+    return s != STM_OK ? s
+         : stm_btree_engine_scan_range_or_trylock(t->eng, t->ebr, lo, EX_KEY_LEN,
+                                                  hi, EX_KEY_LEN, ex_around_cb, c);
 }
 
 static stm_status ex_lookup_at_concurrent_impl(const stm_extent_index *idx,
@@ -2811,27 +2781,10 @@ static stm_status ex_lookup_at_concurrent_impl(const stm_extent_index *idx,
         return es;
     }
 
-    uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
-    stm_status k1 = ex_encode_key(ino, 0u,         lo);
-    stm_status k2 = ex_encode_key(ino, UINT64_MAX, hi);
-    if (k1 != STM_OK || k2 != STM_OK)
-        return k1 != STM_OK ? k1 : k2;
-
-    ex_concurrent_lookup_ctx c = {
-        .ds = dataset_id, .target_off = off,
-        .hit = {0}, .found = false, .err = STM_OK, .next = UINT64_MAX,
-    };
-    stm_status ss = stm_btree_engine_scan_range_or_trylock(
-        eng, ebr, lo, EX_KEY_LEN, hi, EX_KEY_LEN,
-        ex_concurrent_lookup_cb, &c);
-    if (ss != STM_OK) return ss;
-    if (c.err != STM_OK) return c.err;
-    if (!c.found) {
-        if (out_next) *out_next = c.next;   /* a miss scanned every record */
-        return STM_ENOENT;
-    }
-    *out_extent = c.hit;
-    return STM_OK;
+    const ex_pinned_tree tree = { .eng = eng, .ebr = ebr };
+    ex_around_ctx c = { .ds = dataset_id, .off = off };
+    return ex_answer(&c, ex_around(ex_scan_pinned, &tree, ino, &c), out_extent,
+                     out_next);
 }
 
 stm_status stm_extent_lookup_at_concurrent(const stm_extent_index *idx,
@@ -2983,9 +2936,6 @@ stm_status stm_extent_iter(const stm_extent_index *idx,
         must_unlock(lock);
         return cs;
     }
-    /* The key stores off little-endian, so the scan's order is not off's.
-     * Only records is read below; offs stays as collected. */
-    if (c.n > 1) qsort(c.records, c.n, sizeof c.records[0], ex_rec_cmp_off);
     for (size_t i = 0; i < c.n; i++) {
         if (!cb(&c.records[i], ctx)) break;
     }
@@ -2994,17 +2944,13 @@ stm_status stm_extent_iter(const stm_extent_index *idx,
     return STM_OK;
 }
 
-/* Hands the collected records to `cb` in (ino, off) order, and frees them. */
-static void ex_iter_emit_sorted(ex_collect_ctx *c, stm_extent_iter_cb cb, void *ctx) {
-    /* The key stores ino and off little-endian, so the scan interleaves
-     * inos: an insertion sort here was quadratic in the dataset's size. */
-    if (c->n > 1)
-        qsort(c->records, c->n, sizeof c->records[0], ex_rec_cmp_ino_off);
+/* Hands the collected records to `cb`, in (ino, off) order as they came, and frees
+ * them. */
+static void ex_iter_emit(ex_collect_ctx *c, stm_extent_iter_cb cb, void *ctx) {
     for (size_t i = 0; i < c->n; i++) {
         if (!cb(&c->records[i], ctx)) break;
     }
     free(c->records);
-    free(c->offs);
 }
 
 /* Every caller today holds fs->global, which no retire runs beside. A walk
@@ -3051,7 +2997,6 @@ stm_status stm_extent_iter_ds(const stm_extent_index *idx,
     for (;;) {
         /* A partial collect from the attempt before would be emitted twice. */
         free(c.records);
-        free(c.offs);
         memset(&c, 0, sizeof c);
         c.ds = dataset_id;
         stm_btree_engine *eng = NULL;
@@ -3079,11 +3024,10 @@ stm_status stm_extent_iter_ds(const stm_extent_index *idx,
     }
     if (ss != STM_OK) {
         free(c.records);
-        free(c.offs);
         must_unlock(lock);
         return ss;
     }
-    ex_iter_emit_sorted(&c, cb, ctx);
+    ex_iter_emit(&c, cb, ctx);
     must_unlock(lock);
     return STM_OK;
 }
@@ -3262,11 +3206,10 @@ stm_status stm_extent_iter_ds_at(stm_extent_index *idx, uint64_t dataset_id,
             lo, EX_KEY_LEN, hi, EX_KEY_LEN, ex_collect_cb, &c);
     if (ss != STM_OK || c.err != STM_OK) {
         free(c.records);
-        free(c.offs);
         return ss != STM_OK ? ss : c.err;
     }
 
-    ex_iter_emit_sorted(&c, cb, ctx);
+    ex_iter_emit(&c, cb, ctx);
     return STM_OK;
 }
 
@@ -3323,6 +3266,13 @@ static int ex_count_upto_cb(const void *k, size_t klen,
     return ++c->n >= c->limit;
 }
 
+static void ex_count_upto_again(void *ctx)
+{
+    ex_count_upto_ctx *c = ctx;
+    c->n = 0;
+    c->err = STM_OK;
+}
+
 static stm_status ex_count_upto(const stm_extent_index *idx,
                                 uint64_t dataset_id, uint64_t ino,
                                 size_t limit, size_t *out_count,
@@ -3366,40 +3316,9 @@ static stm_status ex_count_upto(const stm_extent_index *idx,
         must_unlock(lock);
         return STM_EINVAL;
     }
-    uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
-    stm_status k1 = ex_encode_key(ino, 0u,         lo);
-    stm_status k2 = ex_encode_key(ino, UINT64_MAX, hi);
-    if (k1 != STM_OK || k2 != STM_OK) {
-        must_unlock(lock);
-        return k1 != STM_OK ? k1 : k2;
-    }
-    stm_ebr_thread *ebr = stm_ebr_thread_current();
-    if (!ebr) {
-        must_unlock(lock);
-        return STM_ENOMEM;
-    }
-    /* As ex_collect_in_ino_locked: a fresh pin and count per try. */
-    ex_count_upto_ctx c = { .n = 0, .limit = limit, .last = 0,
-                            .err = STM_OK };
-    stm_status ss;
-    uint32_t round = 0;
-    for (;;) {
-        c.n = 0;
-        c.err = STM_OK;
-        stm_ebr_enter(ebr);
-        stm_btree_engine *eng = NULL;
-        stm_status es = ex_get_engine_pinned(m, ebr, dataset_id, &eng);
-        ss = es == STM_OK
-           ? stm_btree_engine_scan_range_or_trylock(eng, ebr,
-                                                    lo, EX_KEY_LEN,
-                                                    hi, EX_KEY_LEN,
-                                                    ex_count_upto_cb, &c)
-           : es;
-        stm_ebr_exit(ebr);
-        if (es == STM_ENOENT) { must_unlock(lock); return STM_OK; }
-        if (ss != STM_EBUSY) break;
-        stm_btree_engine_backoff(&round);
-    }
+    ex_count_upto_ctx c = { .limit = limit };
+    stm_status ss = ex_walk_locked(m, dataset_id, ino, 0u, UINT64_MAX,
+                                   ex_count_upto_cb, &c, ex_count_upto_again);
     must_unlock(lock);
     if (ss != STM_OK) return ss;
     if (c.err != STM_OK) return c.err;
@@ -3513,10 +3432,8 @@ stm_status stm_extent_ino_key_bounds(uint64_t ino,
 static stm_status ex_encode_key(uint64_t ino, uint64_t off,
                                   uint8_t out[EX_KEY_LEN]) {
     uint8_t body[EX_KEY_BODY_LEN];
-    le64 i = stm_store_le64(ino);
-    le64 o = stm_store_le64(off);
-    memcpy(body + 0, i.v, 8);
-    memcpy(body + 8, o.v, 8);
+    stm_put_be64(body, ino);
+    stm_put_be64(body + 8, off);
     size_t out_len = 0;
     return stm_metakey_compose(STM_METAKEY_KIND_EXTENT,
                                 body, EX_KEY_BODY_LEN,
@@ -3532,11 +3449,8 @@ static stm_status ex_decode_key(const void *in, size_t in_len,
     if (rc != STM_OK) return rc;
     if (kind != STM_METAKEY_KIND_EXTENT) return STM_ECORRUPT;
     if (body_len != EX_KEY_BODY_LEN) return STM_ECORRUPT;
-    le64 i_le, o_le;
-    memcpy(i_le.v, body + 0, 8);
-    memcpy(o_le.v, body + 8, 8);
-    *out_ino = stm_load_le64(i_le);
-    *out_off = stm_load_le64(o_le);
+    *out_ino = stm_get_be64(body);
+    *out_off = stm_get_be64(body + 8);
     return STM_OK;
 }
 
@@ -4090,41 +4004,23 @@ stm_status stm_extent_index_collect_engine_records_salvage_at(
 /* ------------------------------------------------------------------ */
 
 typedef struct {
-    uint64_t           probe_off;      /* the off we want to cover     */
-    stm_extent_record  hit;            /* populated on first match     */
-    bool               found;
-    uint64_t           ds;
-    stm_status         err;            /* set on decode failure        */
-    uint64_t           next;           /* least start past probe_off   */
-} ex_lookup_at_ctx;
+    stm_dataset_index *ds_idx;
+    uint64_t           paddr, gen;
+    const uint8_t     *csum;
+} ex_frozen_tree;
 
-static int ex_lookup_at_adapter(const void *k, size_t klen,
-                                  const void *v, size_t vlen,
-                                  void *ctx_) {
-    ex_lookup_at_ctx *gc = ctx_;
-#ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (walk_hook) {
-        stm_status hs = walk_hook(gc->ds, NULL, walk_hook_arg);
-        if (hs != STM_OK) { gc->err = hs; return 1; }
-    }
-#endif
-    uint64_t ino = 0, off = 0;
-    stm_status ks = ex_decode_key(k, klen, &ino, &off);
-    if (ks != STM_OK) { gc->err = ks; return 1; }
-    stm_extent_record r;
-    memset(&r, 0, sizeof r);
-    stm_status vs = ex_decode_value(v, vlen, gc->ds, ino, off, &r);
-    if (vs != STM_OK) { gc->err = vs; return 1; }
-    /* Range bound below ensures off ≤ probe_off; len check completes
-     * the [r.off, r.off + r.len) containment. The first match wins —
-     * extent.tla::NoOverlapWithinIno guarantees at most one. */
-    if (gc->probe_off >= r.off && gc->probe_off < r.off + r.len) {
-        gc->hit = r;
-        gc->found = true;
-        return 1;       /* stop — no other extent can cover probe_off */
-    }
-    if (r.off > gc->probe_off && r.off < gc->next) gc->next = r.off;
-    return 0;
+/* The throwaway engine's scan holds no lock (the caller keeps the tree); an
+ * all-zero root is an empty dataset's, and calls nothing back. */
+static stm_status ex_scan_frozen(const void *tree, uint64_t ino, uint64_t first,
+                                 uint64_t last, ex_around_ctx *c)
+{
+    const ex_frozen_tree *t = tree;
+    uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
+    stm_status s = ex_range_keys(ino, first, last, lo, hi);
+    return s != STM_OK ? s
+         : stm_dataset_index_scan_engine_range_at(t->ds_idx, c->ds, t->paddr, t->gen,
+                                                  t->csum, lo, EX_KEY_LEN,
+                                                  hi, EX_KEY_LEN, ex_around_cb, c);
 }
 
 static stm_status ex_lookup_at_root_impl(stm_extent_index *idx,
@@ -4148,47 +4044,14 @@ static stm_status ex_lookup_at_root_impl(stm_extent_index *idx,
     stm_dataset_index *ds_idx = ex_ds_idx(idx);
     if (ds_idx == NULL) return STM_EINVAL;
 
-    /* Bound the scan to the per-ino EXTENT subspace. The key encoding
-     * is `kind_tag || ino_le || off_le` — lex compare of the off_le
-     * tail does NOT match integer order across byte boundaries (e.g.,
-     * off=256 encodes to bytes [00 01 ...] which lex-sorts BEFORE
-     * off=5's [05 00 ...] despite the integer order), so we cannot
-     * bound the hi end at `ex_encode_key(ino, off)`. We scan the FULL
-     * per-ino range and apply the offset-covers-probe check in the
-     * adapter — same shape as `ex_collect_in_ino_locked`. The
-     * NoOverlapWithinIno invariant (extent.tla) guarantees at most one
-     * record covers any given off, so the first match terminates. */
-    uint8_t lo[EX_KEY_LEN], hi[EX_KEY_LEN];
-    stm_status k1 = ex_encode_key(ino, 0u,         lo);
-    stm_status k2 = ex_encode_key(ino, UINT64_MAX, hi);
-    if (k1 != STM_OK || k2 != STM_OK) return k1 != STM_OK ? k1 : k2;
-
-    ex_lookup_at_ctx gc = {
-        .probe_off = off,
-        .hit       = {0},
-        .found     = false,
-        .ds        = dataset_id,
-        .err       = STM_OK,
-        .next      = UINT64_MAX,
-    };
-    /* Delegate the throwaway-engine open + bounded scan to the dataset
-     * index; no lock is held across it (the caller keeps the tree).
-     *
-     * An all-zero triple lands in the "empty dataset" path inside the
-     * dataset-index helper: the scan returns STM_OK with no callback
-     * invocations → gc.found stays false → STM_ENOENT below. */
-    stm_status rc = stm_dataset_index_scan_engine_range_at(
-            ds_idx, dataset_id, root_paddr, root_gen, root_csum,
-            lo, EX_KEY_LEN, hi, EX_KEY_LEN,
-            ex_lookup_at_adapter, &gc);
-    if (rc != STM_OK) return rc;
-    if (gc.err != STM_OK) return gc.err;
-    if (!gc.found) {
-        if (out_next) *out_next = gc.next;  /* a miss scanned every record */
-        return STM_ENOENT;
-    }
-    *out_extent = gc.hit;
-    return STM_OK;
+    const ex_frozen_tree tree = { .ds_idx = ds_idx, .paddr = root_paddr,
+                                  .gen = root_gen, .csum = root_csum };
+    ex_around_ctx c = { .ds = dataset_id, .off = off };
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    c.hooked = true;
+#endif
+    return ex_answer(&c, ex_around(ex_scan_frozen, &tree, ino, &c), out_extent,
+                     out_next);
 }
 
 stm_status stm_extent_index_lookup_at_root(stm_extent_index *idx,

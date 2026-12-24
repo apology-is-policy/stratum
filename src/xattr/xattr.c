@@ -245,10 +245,8 @@ static uint64_t xa_hash(const stm_xattr_index *idx, const uint8_t *name,
 static stm_status xa_encode_key(uint64_t ino, uint64_t hash_probe,
                                 uint8_t out[XA_KEY_LEN]) {
     uint8_t body[XA_KEY_BODY_LEN];
-    le64 in = stm_store_le64(ino);
-    le64 hp = stm_store_le64(hash_probe);
-    memcpy(body + 0, in.v, 8);
-    memcpy(body + 8, hp.v, 8);
+    stm_put_be64(body, ino);
+    stm_put_be64(body + 8, hash_probe);
     size_t out_len = 0;
     return stm_metakey_compose(STM_METAKEY_KIND_XATTR,
                                 body, XA_KEY_BODY_LEN,
@@ -264,11 +262,8 @@ static stm_status xa_decode_key(const void *in, size_t in_len,
     if (rc != STM_OK) return rc;
     if (kind != STM_METAKEY_KIND_XATTR) return STM_ECORRUPT;
     if (body_len != XA_KEY_BODY_LEN) return STM_ECORRUPT;
-    le64 in_le, hp_le;
-    memcpy(in_le.v, body + 0, 8);
-    memcpy(hp_le.v, body + 8, 8);
-    *out_ino   = stm_load_le64(in_le);
-    *out_probe = stm_load_le64(hp_le);
+    *out_ino   = stm_get_be64(body);
+    *out_probe = stm_get_be64(body + 8);
     return STM_OK;
 }
 

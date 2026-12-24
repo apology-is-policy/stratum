@@ -1113,11 +1113,11 @@ stm_status stm_extent_lookup_or_next(const stm_extent_index *idx,
  *   - The dataset's engine is materialised through stm_dataset_index's
  *     internal mutex, then the scan runs lock-free against it.
  *
- *   - Single-extent first-match (per `NoOverlapWithinIno`): the scan
- *     terminates as soon as an offset-covering record is found. The
- *     inode's keys are not in offset order, so the records before it
- *     are decoded too: the cost is bounded by the count of extents
- *     under (ds, ino), as for stm_extent_lookup_at, with no allocation.
+ *   - Single-extent first-match (per `NoOverlapWithinIno`): it reads the
+ *     records that start in the 128 KiB before the offset, and further
+ *     back (a record's greatest length) only where none does, with no
+ *     allocation. That can be two scans, not one moment: keep the
+ *     inode's writers out, or ask at the offset of a record you know.
  *
  * Returns the same status codes as stm_extent_lookup_at, plus
  * STM_EINVAL if `ebr` is NULL.
