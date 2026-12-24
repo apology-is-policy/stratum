@@ -1481,8 +1481,6 @@ STM_TEST(fs_a_store_grows_by_what_is_made_and_not_by_what_goes) {
                   (unsigned long long)(z.repairs.debt.leaves +
                                        z.repairs.debt.internal));
     STM_ASSERT_TRUE(p.writes - p0.writes <= have);
-    /* What went is swept by the commit after: it touches the runs again. */
-    STM_ASSERT_EQ(p.after.pending, z.pending + goes.data_drops + z.unref);
     STM_ASSERT_EQ(p.after.unref, 0u);
 
     /* Each kind of record made costs, and more of them cost no less. */

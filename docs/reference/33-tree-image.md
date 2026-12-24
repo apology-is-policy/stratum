@@ -53,13 +53,17 @@ being written may leave it on some device, and its retry is at the same
 generation (`07-sb-sync.md`): with nothing changed it writes the same bytes, so the
 generation holds one content. (A new pool's first commit writes them or none.)
 There the flush is **kept**: `stm_tree_image_keep` leaves it open, and the retry's
-flush answers the same root if nothing was touched since. Its nodes were behind
-the commit's barrier. A retry that fails before its own keeps what it answered so,
-and gives back what it wrote (`durable` false). After every other failure the nodes
-may not have reached the medium, and are written anew.
+flush answers the same root if nothing was touched since. (A dataset engine that had
+written has lost its records with the abort, and its dataset's record goes back, so
+there the retry's final differs.) Its nodes were behind
+the commit's barrier. A retry that fails before its own keeps what was kept, whether
+it had asked the image yet or not, and gives back what it wrote (`durable` false).
+After every other failure the nodes may not have reached the medium, and are written
+anew. What a flush given up has written is freed at its own generation, so no place
+goes out twice under one. `tree_image_retry.tla` is the model of this.
 
-A device that has left is let go of the same way as a FAULTED one, its open flush
-aborted. A FAULTED device is written nothing, and has one copy of its allocator's tree,
+No device can leave between a commit and its retry (the slots are compared,
+`07-sb-sync.md`), but one can fail there. A FAULTED device is written nothing, and has one copy of its allocator's tree,
 its own. The commit aborts what an attempt before left open there and names the
 durable root, which no commit since has freed a node of. The changes stay
 touched, and the device's next commit writes them.

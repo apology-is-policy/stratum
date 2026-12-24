@@ -115,7 +115,7 @@ static stm_status ta_load(stm_alloc *a, uint64_t paddr, uint64_t gen,
 static stm_status ta_commit(stm_alloc *a, uint64_t gen)
 {
     stm_tree_image_root r;
-    stm_status s = stm_alloc_flush(a, gen, &r);
+    stm_status s = stm_alloc_flush(a, gen, 0, &r);
     if (s == STM_OK) s = stm_bootstrap_commit(stm_alloc_bootstrap(a), gen);
     if (s == STM_OK) s = stm_alloc_finalize(a);
     if (s != STM_OK) return s;
@@ -1595,6 +1595,28 @@ STM_TEST(alloc_a_load_forgets_the_whole_runs_reserved) {
     }
 }
 
+/* The commit ends it too: the run is on the medium then, and what is given back
+ * fenced on both sides must wait for the next one. */
+STM_TEST(alloc_a_commit_forgets_the_whole_runs_reserved) {
+    make_tmp("wholec");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    uint64_t l = 0, gap = 0, r = 0, p = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &l));
+    STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &gap));
+    STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &r));
+    STM_ASSERT_OK(ta_commit(a, 1));
+    STM_ASSERT_OK(stm_alloc_free(a, gap, 1));
+    STM_ASSERT_OK(ta_commit(a, 2));
+    STM_ASSERT_OK(stm_alloc_reserve(a, 8u, gap, &p));
+    STM_ASSERT_EQ(p, gap);
+    STM_ASSERT_OK(ta_commit(a, 3));
+    STM_ASSERT_ERR(stm_alloc_unreserve_joining(a, p), STM_EBUSY);
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 /* Holds (stm_alloc_pin, stm_alloc_barrier_raise). A pin keeps a PENDING
  * run from the sweep until its last unpin; the first commit after that
  * sweeps it. */
@@ -1862,6 +1884,74 @@ STM_TEST(alloc_every_change_reaches_the_tree) {
     unlink(g_tmp_path);
 }
 
+/* A commit's sweep takes the nodes it is left and no more: with few of them some
+ * entries go and the others wait, with none all of them, and the flush fails in
+ * neither. A flush kept for the retry sweeps nothing: a run let go of meanwhile
+ * stays, and the retry has the tree of the attempt. */
+STM_TEST(alloc_a_sweep_takes_the_room_it_is_left) {
+    enum { RUNS = 1600 };
+    make_tmp("room");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    stm_bootstrap *b = stm_alloc_bootstrap(a);
+    uint64_t *p = calloc(RUNS, sizeof *p);
+    STM_ASSERT(p != NULL);
+    for (unsigned i = 0; i < RUNS; i++)
+        STM_ASSERT_OK(stm_alloc_reserve(a, 1u, 0, &p[i]));
+    STM_ASSERT_OK(ta_commit(a, 2));
+    for (unsigned i = 0; i < RUNS; i += 2u)
+        STM_ASSERT_OK(stm_alloc_free(a, p[i], 4));
+    STM_ASSERT_OK(ta_commit(a, 4));
+    stm_alloc_stats st;
+    uint64_t gen = 6, left = RUNS / 2u;
+    static const uint64_t room[] = { 0, 3, 4, UINT64_MAX };
+    for (size_t leg = 0; leg < sizeof room / sizeof room[0]; leg++, gen += 2u) {
+        stm_tree_image_root r;
+        bool same = false;
+        stm_bootstrap_commit_defer_begin(b, gen);
+        const uint64_t spare = stm_bootstrap_commit_spare(b);
+        STM_ASSERT(spare > 8u && spare != UINT64_MAX);
+        STM_ASSERT_OK(stm_alloc_flush(a, gen, room[leg] < spare ? spare - room[leg]
+                                                               : 0u, &r));
+        STM_ASSERT_TRUE(room[leg] == UINT64_MAX ||
+                        spare - stm_bootstrap_commit_spare(b) <= room[leg]);
+        STM_ASSERT_OK(stm_bootstrap_commit(b, gen));
+        STM_ASSERT_OK(stm_bootstrap_commit_defer_stage(b));
+        stm_bootstrap_commit_defer_finalize(b);
+        STM_ASSERT_OK(stm_alloc_finalize(a));
+        STM_ASSERT_OK(stm_alloc_check(a, &same));
+        STM_ASSERT_TRUE(same);
+        STM_ASSERT_OK(stm_alloc_stats_get(a, &st));
+        stm_test_info("with %lld nodes left %llu of %llu went", (long long)room[leg],
+                      (unsigned long long)(left - st.n_pending_ranges),
+                      (unsigned long long)left);
+        STM_ASSERT_EQ(st.n_pending_ranges == left, leg == 0u);
+        STM_ASSERT_EQ(st.n_pending_ranges == 0u, room[leg] == UINT64_MAX);
+        left = st.n_pending_ranges;
+    }
+    stm_tree_image_root one, two;
+    STM_ASSERT_OK(stm_alloc_pin(a, p[1]));
+    STM_ASSERT_OK(stm_alloc_free(a, p[1], gen));
+    STM_ASSERT_OK(ta_commit(a, gen));
+    gen += 2u;
+    STM_ASSERT_OK(stm_alloc_free(a, p[3], gen));
+    STM_ASSERT_OK(stm_alloc_flush(a, gen, 0, &one));
+    stm_alloc_keep(a, true);
+    STM_ASSERT_OK(stm_alloc_unpin(a, p[1]));
+    STM_ASSERT_OK(stm_alloc_flush(a, gen, 0, &two));
+    STM_ASSERT(one.paddr == two.paddr && one.gen == two.gen &&
+               memcmp(one.csum, two.csum, sizeof one.csum) == 0);
+    STM_ASSERT_OK(stm_bootstrap_commit(b, gen));
+    STM_ASSERT_OK(stm_alloc_finalize(a));
+    STM_ASSERT_OK(ta_commit(a, gen + 2u));
+    STM_ASSERT_OK(stm_alloc_stats_get(a, &st));
+    STM_ASSERT_EQ(st.n_pending_ranges, 0u);
+    free(p);
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 /* What a commit that failed leaves: the sweep it did, and the tree of the commit
  * before it, which is the one to name for a device that is left out. The next
  * commit writes what this one would have. */
@@ -1880,7 +1970,7 @@ STM_TEST(alloc_a_flush_given_up_leaves_the_tree_before) {
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &q));
     STM_ASSERT_OK(stm_alloc_free(a, p, 2));
     for (uint64_t gen = 3; gen < 6u; gen++) {
-        STM_ASSERT_OK(stm_alloc_flush(a, gen, &next));
+        STM_ASSERT_OK(stm_alloc_flush(a, gen, 0, &next));
         STM_ASSERT(next.paddr != was.paddr);
         STM_ASSERT_OK(stm_alloc_get_tree_root(a, &now));
         STM_ASSERT_MEM_EQ(&now, &was, sizeof was);

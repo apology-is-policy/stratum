@@ -8,6 +8,7 @@
 #include "tharness.h"
 #include "test_fs_common.h"
 
+#include <stratum/alloc.h>
 #include <stratum/btnode.h>
 #include <stratum/btree_engine.h>
 #include <stratum/cas.h>
@@ -19,6 +20,7 @@
 #include <stratum/types.h>
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -30,7 +32,7 @@ static stm_fs *rsv_mount(const char *name, uint64_t area_bytes,
 {
     make_tmp(name);
     stm_fs_format_opts fopts = default_format_opts();
-    fopts.device_size_bytes = 128u * RSV_MIB;    /* the area fills up first */
+    fopts.device_size_bytes = 256u * RSV_MIB;    /* the area fills up first */
     if (area_bytes != 0u) fopts.bootstrap_size_bytes = area_bytes;
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
     *mopts = rw_mount_opts();
@@ -334,6 +336,92 @@ STM_TEST(fs_a_clone_that_filled_the_pool_can_be_destroyed) {
     (void)rsv_holds(fs, "the clone destroyed");
     STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, NULL));
     STM_ASSERT_OK(stm_fs_commit(fs));
+    rsv_done(fs);
+}
+
+/* The runs a delete frees leave the allocator's tree with a later commit, and what
+ * that writes is no op's to pay: a commit sweeps what it has the room for. So when
+ * the oldest snapshot of a full pool has gone, its list full of runs all over that
+ * tree, a directory goes at once, and the next snapshot, and one more directory,
+ * no commit asked for between them; and all the runs are free a few commits on. */
+STM_TEST(fs_a_delete_that_freed_much_does_not_hold_up_the_next) {
+    enum { RUNS = 28000, STEP = 2000, VIEWS = 2, DIRS = 2,
+           LISTED = STM_SNAP_DEAD_LIST_MAX };
+    stm_fs_mount_opts mopts;
+    stm_fs *fs = rsv_mount("rsv_next", 8u * RSV_MIB, &mopts);
+    if (!fs) return;
+    stm_sync *sync = stm_fs_sync_for_test(fs);
+    stm_alloc *a = stm_sync_alloc(sync, 0);
+    uint64_t ds = 0, root = 0, full = 0, full_root = 0, dir = 0, snap[VIEWS];
+    uint64_t *run = calloc(RUNS, sizeof *run);
+    STM_ASSERT(run != NULL);
+    rsv_dataset(fs, "views", &ds, &root);
+    for (unsigned i = 0; i < RUNS; i++) {
+        if (i % STEP == 0u) {
+            STM_ASSERT_OK(stm_fs_commit(fs));
+            raw_claim_stores(fs, STEP, 0, 0);
+        }
+        STM_ASSERT_OK(stm_alloc_reserve(a, 1u, 0, &run[i]));
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    for (unsigned v = 0; v < VIEWS; v++) {
+        char nm[16];
+        const int l = snprintf(nm, sizeof nm, "s%u", v);
+        STM_ASSERT_OK(stm_fs_create_snapshot(fs, ds, nm, (size_t)l, &snap[v]));
+        raw_claim_stores(fs, 0, LISTED, 0);
+        for (unsigned k = 0; k < LISTED; k++) {
+            bool now = true;
+            STM_ASSERT_OK(stm_snapshot_index_overwrite_block(
+                stm_sync_snapshot_index(sync), ds,
+                run[(k * VIEWS + v) * (RUNS / (LISTED * VIEWS))], &now));
+            STM_ASSERT_FALSE(now);
+        }
+        STM_ASSERT_OK(stm_fs_commit(fs));
+    }
+    free(run);
+    rsv_dataset(fs, "full", &full, &full_root);
+    for (unsigned k = 0; k < DIRS; k++) {
+        char nm[16];
+        const int l = snprintf(nm, sizeof nm, "e%u", k);
+        STM_ASSERT_OK(stm_fs_mkdir(fs, full, full_root, (const uint8_t *)nm,
+                                   (uint8_t)l, 0755u, 0, 0, &dir));
+    }
+    (void)rsv_fill(fs, full, full_root);
+    for (unsigned k = 0; k < 100000u; k++) {    /* and what a smaller op finds */
+        char nm[16];
+        uint64_t ino = 0;
+        const int l = snprintf(nm, sizeof nm, "z%u", k);
+        const stm_status s = stm_fs_create_file(fs, full, full_root,
+                                                (const uint8_t *)nm, (uint8_t)l,
+                                                0100644u, 0, 0, &ino);
+        if (s == STM_ENOSPC) break;
+        STM_ASSERT_OK(s);
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_sync_pending_free_blocks(sync), 0u);
+    stm_sync_stores z;
+    STM_ASSERT_OK(stm_sync_meta_stores(sync, &z));
+    stm_test_info("%llu leaves of the allocator, %llu nodes beside the reserve",
+                  (unsigned long long)z.alloc.debt.leaves,
+                  (unsigned long long)rsv_holds(fs, "full"));
+    STM_ASSERT_TRUE(z.alloc.debt.leaves >= 40u);
+
+    for (unsigned k = 0; k < VIEWS; k++) {
+        char nm[16];
+        const int l = snprintf(nm, sizeof nm, "e%u", k);
+        STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap[k], NULL));
+        STM_ASSERT_OK(stm_fs_rmdir(fs, full, full_root, (const uint8_t *)nm,
+                                   (uint8_t)l));
+    }
+    unsigned commits = 0;
+    for (; commits < 16u; commits++) {
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        (void)rsv_holds(fs, "after the deletes");
+        if (stm_sync_pending_free_blocks(sync) == 0u) break;
+    }
+    stm_test_info("every run free after %u commits", commits + 1u);
+    STM_ASSERT_EQ(stm_sync_pending_free_blocks(sync), 0u);
     rsv_done(fs);
 }
 

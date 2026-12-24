@@ -391,6 +391,10 @@ void       stm_bootstrap_commit_defer_cancel  (stm_bootstrap *a);
  */
 void stm_bootstrap_commit_set_floor(stm_bootstrap *a, uint64_t nodes);
 
+/* The nodes an armed commit may still reserve over its floor; UINT64_MAX outside
+ * an armed window. */
+uint64_t stm_bootstrap_commit_spare(const stm_bootstrap *a);
+
 /*
  * The nodes available: inside an armed window, what the commit may still
  * reserve (its floor not subtracted); outside one, what a commit targeting

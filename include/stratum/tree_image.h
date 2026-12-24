@@ -121,7 +121,6 @@ typedef struct {
 
     bool                open;       /* a flush awaits finalize or abort */
     bool                kept;       /* ... or the commit's retry */
-    bool                answered;   /* the open flush has a kept one's root */
     bool                rebuilt;    /* ... which wrote the tree anew */
     bool                loading;
     bool                finalizing;
@@ -181,8 +180,8 @@ void stm_tree_image_abort(stm_tree_image *im);
  * open, and the next flush answers its root when nothing was touched since and
  * the generation is the same. Any other flush aborts it first. Its nodes are not
  * written again, so they have to be durable: `durable` says that this attempt's
- * are. If not, only a flush that answered a kept one's root stays, and any other
- * is aborted. */
+ * are. If not, only a flush kept before stays, whether this attempt asked for it
+ * or failed first, and any other is aborted. */
 void stm_tree_image_keep(stm_tree_image *im, bool durable);
 
 /* Read the durable tree back from the device, every node of it. */

@@ -1349,6 +1349,12 @@ void stm_bootstrap_commit_set_floor(stm_bootstrap *a, uint64_t nodes)
     if (a && a->defer_armed) a->floor_nodes = nodes;
 }
 
+uint64_t stm_bootstrap_commit_spare(const stm_bootstrap *a)
+{
+    if (!a || !a->avail_live) return UINT64_MAX;
+    return a->avail_nodes > a->floor_nodes ? a->avail_nodes - a->floor_nodes : 0u;
+}
+
 uint64_t stm_bootstrap_avail(const stm_bootstrap *a, uint64_t next_target_gen)
 {
     if (!a) return 0;

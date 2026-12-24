@@ -1983,14 +1983,42 @@ uint64_t stm_alloc_pending_unheld_blocks(const stm_alloc *a)
     return n;
 }
 
+/* How many entries this commit's sweep may take (stm_alloc_flush). An entry less
+ * is an edit: it adds no node to the tree, and what it writes is free again for the
+ * next commit. */
+static stm_status alloc_sweep_most_locked(stm_alloc *a, uint64_t leave,
+                                          uint64_t *out)
+{
+    *out = 0;
+    if (a->image.open) return STM_OK;
+    *out = UINT64_MAX;
+    uint64_t spare = stm_bootstrap_commit_spare(a->boot);
+    if (a->pending_count == 0 || spare == UINT64_MAX) return STM_OK;
+    spare = spare > leave ? spare - leave : 0u;
+    stm_tree_image_size z;
+    stm_status s = stm_tree_image_measure(&a->image, sizeof a->rec, &z);
+    if (s != STM_OK) return s;
+    stm_tree_image_claim c = { .edits = a->pending_count };
+    if (stm_tree_image_size_bound(&z, &c) <= spare) return STM_OK;
+    uint64_t fits = 0, past = a->pending_count;
+    while (past - fits > 1u) {
+        c.edits = fits + (past - fits) / 2u;
+        if (stm_tree_image_size_bound(&z, &c) <= spare) fits = c.edits;
+        else                                            past = c.edits;
+    }
+    *out = fits;
+    return STM_OK;
+}
+
 /* Delete the PENDING entries whose free_gen < committed_gen (allocator.tla's
- * Commit rule), but for those a hold keeps. */
-static stm_status alloc_sweep_locked(stm_alloc *a, uint64_t committed_gen)
+ * Commit rule), but for those a hold keeps, and `most` of them at most. */
+static stm_status alloc_sweep_locked(stm_alloc *a, uint64_t committed_gen,
+                                     uint64_t most)
 {
     stm_status s = STM_OK;
     bool any = false;
     pending_entry **link = &a->pending_head;
-    while (*link) {
+    for (; *link && most != 0u;) {
         pending_entry *e = *link;
         if (e->free_gen >= committed_gen || alloc_held_locked(a, e)) {
             link = &e->next;
@@ -2007,6 +2035,7 @@ static stm_status alloc_sweep_locked(stm_alloc *a, uint64_t committed_gen)
         a->pending_blocks -= e->length_blocks;
         free(e);
         any = true;
+        most--;
     }
     /* After a sweep that failed too, or lookups would answer for the set of
      * starts it had (R7-P1-1). */
@@ -2015,18 +2044,22 @@ static stm_status alloc_sweep_locked(stm_alloc *a, uint64_t committed_gen)
 }
 
 stm_status stm_alloc_flush(stm_alloc *a, uint64_t committed_gen,
-                           stm_tree_image_root *out)
+                           uint64_t leave, stm_tree_image_root *out)
 {
     if (!a || !out) return STM_EINVAL;
     pthread_mutex_lock(&a->lock);
+    if (!a->cx.metadata_key) {
+        alloc_unlock(a);
+        return STM_EINVAL;
+    }
     a->whole_n = 0;
-    stm_status s = alloc_sweep_locked(a, committed_gen);
+    uint64_t most = 0;
+    stm_status s = alloc_sweep_most_locked(a, leave, &most);
+    if (s == STM_OK) s = alloc_sweep_locked(a, committed_gen, most);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (s == STM_OK) alloc_check_counters_locked(a, "commit");
 #endif
-    if (s == STM_OK)
-        s = a->cx.metadata_key ? stm_tree_image_flush(&a->image, committed_gen, out)
-                               : STM_EINVAL;
+    if (s == STM_OK) s = stm_tree_image_flush(&a->image, committed_gen, out);
     alloc_unlock(a);
     return s;
 }
@@ -2387,14 +2420,13 @@ stm_status stm_alloc_free_runs(stm_alloc *a, uint64_t *out_n)
     return STM_OK;
 }
 
-stm_status stm_alloc_measure(stm_alloc *a, stm_tree_image_size *out,
-                             uint64_t *out_pending)
+stm_status stm_alloc_measure(stm_alloc *a, stm_tree_image_size *out)
 {
-    if (!a || !out || !out_pending) return STM_EINVAL;
+    if (!a || !out) return STM_EINVAL;
     pthread_mutex_lock(&a->lock);
     stm_status s = a->cx.metadata_key
-                 ? stm_tree_image_measure(&a->image, 8u, out) : STM_EINVAL;
-    if (s == STM_OK) *out_pending = a->pending_count;
+                 ? stm_tree_image_measure(&a->image, sizeof a->rec, out)
+                 : STM_EINVAL;
     alloc_unlock(a);
     return s;
 }

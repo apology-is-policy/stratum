@@ -4781,8 +4781,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
 
     /* P5-durable-cursors: read durable scrub state from the canonical
      * UB. Re-emitted by every subsequent commit (until a scrub handle
-     * binds and overwrites it). On a fresh / pre-v8 pool this region
-     * was zero, which unpacks to scrub IDLE / all counters zero. */
+     * binds and overwrites it). Zero is scrub IDLE with all counters zero. */
     memcpy(s2->scrub_durable, ub.ub_scrub_state, 64);
 
     /* P4-4a: unpack the key-schema header, load the sub-tree.
@@ -4847,15 +4846,8 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         return cs;
     }
 
-    /* P4-1 / P4-4a / P6-persist / P7-CAS / P8-POSIX-1b R70 P0-1:
-     * verify ub_merkle_root self-consistency. Inputs match what
-     * sync_commit stamps: alloc_roots csum, dataset tree csum
-     * (from ub_main_root), snapshot tree csum (from ub_snap_root),
-     * CAS index csum (from ub_cas_index_root — zero before the
-     * first cold-tier commit), keyschema csum, extent csum, repair-
-     * log csum, inode-tree csum (from ub_inode_root — zero before
-     * the first inode-touching commit). For pools created pre-
-     * P6-persist these csums are all-zero and the recompute matches. */
+    /* ub_merkle_root covers, with its salt, the csum of each tree the uberblock
+     * names, as a commit stamps them. */
     uint8_t  recomputed[32];
     stm_status ms = compute_merkle_root(ub.ub_main_root.bp_csum,
                                           ub.ub_alloc_root.bp_csum,
@@ -4881,7 +4873,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     /* The allocator-roots object, and device 0's allocator tree from its
      * record: every committed pool has one. The other devices' trees load
      * when their allocators attach. */
-    if (alloc_root.paddr != 0) {
+    {
         stm_status rs = stm_alloc_roots_create(meta_bdev, boot, &s2->roots);
         if (rs == STM_OK)
             rs = stm_alloc_roots_set_crypt_ctx(s2->roots, s2->metadata_key,
@@ -4910,8 +4902,8 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
                                                 s2->pool_uuid, s2->device_uuid);
         if (di != STM_OK) { stm_sync_close(s2); return di; }
 
-        /* Kept in s2 even when zero, so that the claim's uberblock carries
-         * the same bytes through the gen bump. */
+        /* Kept in s2, so that the claim's uberblock carries the same bytes
+         * through the gen bump. */
         di = root_get(&ub.ub_main_root, ub.ub_main_root_gen,
                       STM_BPTR_KIND_DATASET, &s2->main_root);
         if (di == STM_OK)
@@ -5460,6 +5452,18 @@ static void sync_images_keep(stm_sync *s, bool durable)
         stm_alloc_keep(s->allocs[dev], durable);
 }
 
+/* The nodes the flush of the allocator roots may still take once every
+ * allocator has flushed; none left to a sweep when that cannot be told, as
+ * while a flush of theirs is kept for a retry. */
+static uint64_t sync_roots_flush_most(stm_sync *s)
+{
+    stm_tree_image_size z;
+    if (stm_alloc_roots_measure(s->roots, &z) != STM_OK) return UINT64_MAX;
+    const stm_tree_image_claim all = { .adds  = STM_POOL_DEVICES_MAX,
+                                       .edits = STM_POOL_DEVICES_MAX };
+    return stm_tree_image_size_bound(&z, &all);
+}
+
 stm_status stm_sync_commit(stm_sync *s)
 {
     return stm_sync_commit_floored(s, 0);
@@ -5665,85 +5669,6 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes)
         }
     }
 
-    /* P5-3c: iterate every attached alloc (= every device with a
-     * local tree). Commit each → grab (paddr, csum, gen) → register
-     * in roots. Per-device errors propagate immediately; partial-
-     * success cleanup is handled at the bootstrap/UB level (the new
-     * UB doesn't land unless all steps complete).
-     *
-     * Per-tree gen: each alloc tree has its OWN AEAD gen, which may
-     * differ from the commit gen when a flush finds nothing due. We
-     * record that per-tree gen in the roots entry so the load at the
-     * attach gets the right nonce. */
-    for (uint16_t dev = 0; dev < STM_POOL_DEVICES_MAX; dev++) {
-        stm_alloc *ai = s->allocs[dev];
-        if (!ai) continue;
-        /* R17 P2-1: skip REMOVED devices. finish_evacuation clears the
-         * slot's bdev and burns its UUID; the stale alloc handle still
-         * caches its original bdev, so letting commit run would write
-         * orphan state to a device no longer in the pool (and possibly
-         * trigger UAF if the caller has closed the bdev after the
-         * finish). The safe wrapper stm_sync_finish_evacuation
-         * additionally detaches s->allocs[dev] on success; this check
-         * is the belt to that braces.
-         *
-         * R21 (P5-6 P1): skip FAULTED devices. Writing through to a
-         * FAULTED bdev risks long I/O hangs or STM_EIO that would
-         * propagate to caller and wedge the pool; per mirror(n)'s
-         * fault-tolerance contract, a single FAULTED device must not
-         * block commits as long as quorum remains. The skip is
-         * symmetric with mirror_read's P5-4d-α behavior. Rejoin
-         * reconcile (P5-4d-β, deferred) will catch the FAULTED device
-         * up when it returns ONLINE; pre-reconcile, the FAULTED
-         * device's on-disk alloc tree will lag but mirror_read's
-         * csum fallback covers divergence. */
-        const stm_pool_device *di = stm_pool_device_info(s->pool, dev);
-        if (di && di->state == STM_DEV_STATE_REMOVED) {
-            stm_alloc_abort(ai);    /* one kept has no part in this commit */
-            continue;
-        }
-        /* The roots name a tree the device has, FAULTED or not, or every
-         * later attach would fail on it: what an attempt that failed wrote
-         * may have reached no medium (OPEN-BUGS (ev)). A tree becomes the
-         * allocator's own when a commit lands with it, and until then it
-         * answers the one before, whose nodes are all still there. */
-        const bool faulted = di && di->state == STM_DEV_STATE_FAULTED;
-        stm_tree_image_root tree = { 0 };
-        stm_status gs;
-        if (faulted) {
-            stm_alloc_abort(ai);
-            gs = stm_alloc_get_tree_root(ai, &tree);
-        } else {
-            gs = stm_alloc_flush(ai, target_gen, &tree);
-            /* Recorded for the window: the bitmap goes out with the rest. */
-            if (gs == STM_OK)
-                gs = stm_bootstrap_commit(stm_alloc_bootstrap(ai), target_gen);
-        }
-        if (gs == STM_OK && tree.paddr == 0) {   /* no commit landed with it */
-            gs = stm_alloc_roots_remove(s->roots, dev);
-            if (gs == STM_OK || gs == STM_ENOENT) continue;
-        }
-        if (gs != STM_OK) {
-            { out_rc = gs; goto out_cancel; }
-        }
-        /* roots.set is a no-op when the entire (paddr, csum, gen)
-         * triple matches the existing entry → propagates per-device
-         * idempotency (a flush with nothing due) into
-         * roots staying clean on retry. */
-        stm_status rs = stm_alloc_roots_set(s->roots, dev, &tree);
-        if (rs != STM_OK) {
-            { out_rc = rs; goto out_cancel; }
-        }
-    }
-
-    /* The roots object itself: with no record changed it answers the root
-     * it has. */
-    stm_tree_image_root roots;
-    stm_status rc = stm_alloc_roots_flush(s->roots, target_gen, &roots);
-    if (rc != STM_OK) {
-        { out_rc = rc; goto out_cancel; }
-    }
-
     /* 9.7-impl-1c-ii: M-engine cascade flush. For each PRESENT dataset
      * whose per-dataset btree_engine is OPEN, flush its dirty root-to-
      * leaf paths at target_gen and stamp the prospective triple into
@@ -5767,11 +5692,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes)
      * idempotent on clean (R7c/R14b parallel) — clean handles return
      * cached (paddr, csum) bytes which keep the UB content
      * byte-identical across retries (quorum.tla::ContentQuorumAtGen).
-     * Both indices borrow device 0's bdev + bootstrap. The order is
-     * sequential (alloc_roots → dataset → snap) — each consumer's
-     * own stm_bootstrap_commit at the same target_gen is cheap (it
-     * advances bitmap_gen + fsyncs the bitmap, idempotent on subsequent
-     * calls at the same gen).
+     * Both indices borrow device 0's bdev + bootstrap.
      *
      * 9.7-impl-1c-ii: dataset_index_flush sees the updated
      * per-dataset triples (di_tree_root/_gen/_csum) stamped by the
@@ -5824,6 +5745,95 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes)
     if (ccs != STM_OK) {
         (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
         { out_rc = ccs; goto out_cancel; }
+    }
+
+    /* The allocators flush last but for the roots that name their trees: their
+     * sweep takes of the nodes what the rest of the commit left, so that no op's
+     * claim has to count the runs that wait for one.
+     *
+     * P5-3c: iterate every attached alloc (= every device with a
+     * local tree). Commit each → grab (paddr, csum, gen) → register
+     * in roots. Per-device errors propagate immediately; partial-
+     * success cleanup is handled at the bootstrap/UB level (the new
+     * UB doesn't land unless all steps complete).
+     *
+     * Per-tree gen: each alloc tree has its OWN AEAD gen, which may
+     * differ from the commit gen when a flush finds nothing due. We
+     * record that per-tree gen in the roots entry so the load at the
+     * attach gets the right nonce. */
+    const uint64_t roots_most = sync_roots_flush_most(s);
+    for (uint16_t dev = 0; dev < STM_POOL_DEVICES_MAX; dev++) {
+        stm_alloc *ai = s->allocs[dev];
+        if (!ai) continue;
+        /* R17 P2-1: skip REMOVED devices. finish_evacuation clears the
+         * slot's bdev and burns its UUID; the stale alloc handle still
+         * caches its original bdev, so letting commit run would write
+         * orphan state to a device no longer in the pool (and possibly
+         * trigger UAF if the caller has closed the bdev after the
+         * finish). The safe wrapper stm_sync_finish_evacuation
+         * additionally detaches s->allocs[dev] on success; this check
+         * is the belt to that braces.
+         *
+         * R21 (P5-6 P1): skip FAULTED devices. Writing through to a
+         * FAULTED bdev risks long I/O hangs or STM_EIO that would
+         * propagate to caller and wedge the pool; per mirror(n)'s
+         * fault-tolerance contract, a single FAULTED device must not
+         * block commits as long as quorum remains. The skip is
+         * symmetric with mirror_read's P5-4d-α behavior. Rejoin
+         * reconcile (P5-4d-β, deferred) will catch the FAULTED device
+         * up when it returns ONLINE; pre-reconcile, the FAULTED
+         * device's on-disk alloc tree will lag but mirror_read's
+         * csum fallback covers divergence. */
+        const stm_pool_device *di = stm_pool_device_info(s->pool, dev);
+        if (di && di->state == STM_DEV_STATE_REMOVED) {
+            stm_alloc_abort(ai);    /* a belt: a removal before a retry wedged
+                                     * above, so none is open here */
+            continue;
+        }
+        /* The roots name a tree the device has, FAULTED or not, or every
+         * later attach would fail on it: what an attempt that failed wrote
+         * may have reached no medium (OPEN-BUGS (ev)). A tree becomes the
+         * allocator's own when a commit lands with it, and until then it
+         * answers the one before, whose nodes are all still there. */
+        const bool faulted = di && di->state == STM_DEV_STATE_FAULTED;
+        stm_tree_image_root tree = { 0 };
+        stm_status gs;
+        if (faulted) {
+            stm_alloc_abort(ai);
+            gs = stm_alloc_get_tree_root(ai, &tree);
+        } else {
+            gs = stm_alloc_flush(ai, target_gen, dev == 0u ? roots_most : 0u,
+                                 &tree);
+            /* Recorded for the window: the bitmap goes out with the rest. */
+            if (gs == STM_OK)
+                gs = stm_bootstrap_commit(stm_alloc_bootstrap(ai), target_gen);
+        }
+        if (gs == STM_OK && tree.paddr == 0) {   /* no commit landed with it */
+            gs = stm_alloc_roots_remove(s->roots, dev);
+            if (gs == STM_OK || gs == STM_ENOENT) continue;
+        }
+        if (gs != STM_OK) {
+            (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
+            { out_rc = gs; goto out_cancel; }
+        }
+        /* roots.set is a no-op when the entire (paddr, csum, gen)
+         * triple matches the existing entry → propagates per-device
+         * idempotency (a flush with nothing due) into
+         * roots staying clean on retry. */
+        stm_status rs = stm_alloc_roots_set(s->roots, dev, &tree);
+        if (rs != STM_OK) {
+            (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
+            { out_rc = rs; goto out_cancel; }
+        }
+    }
+
+    /* The roots object itself: with no record changed it answers the root
+     * it has. */
+    stm_tree_image_root roots;
+    stm_status rc = stm_alloc_roots_flush(s->roots, target_gen, &roots);
+    if (rc != STM_OK) {
+        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
+        { out_rc = rc; goto out_cancel; }
     }
 
     /* 9.7-impl-1c-ii / 1c-iii / 1c-iv / 1c-v / 1c-vi: the four pool-
@@ -6130,7 +6140,8 @@ out_cancel:
      * that comes next does them once more. Past the final none is open but
      * one whose finalize failed, and that wedged the handle. But a final begun
      * may stand on some device: its images stay, so that a retry with nothing
-     * changed writes the same one, not a second content at its generation. */
+     * changed writes the same one, not a second content at its generation (but
+     * where a dataset's engine had written: 07-sb-sync.md). */
     if (out_rc != STM_OK && s->fin_begun == target_gen)
         sync_images_keep(s, nodes_durable);
     else if (out_rc != STM_OK)
@@ -15766,7 +15777,7 @@ stm_status stm_sync_meta_stores(stm_sync *s, stm_sync_stores *out)
     for (size_t i = 0; i < STM_POOL_DEVICES_MAX; i++)
         out->devices += s->allocs[i] != NULL;
     if (rc == STM_OK && s->allocs[0])
-        rc = stm_alloc_measure(s->allocs[0], &out->alloc, &out->pending);
+        rc = stm_alloc_measure(s->allocs[0], &out->alloc);
     pthread_mutex_unlock(&s->lock);
     stm_pool_unlock_shared(s->pool);
     return rc;
@@ -15818,7 +15829,7 @@ static void sync_store_claims(const stm_sync_stores *z,
     is[STORE_ALLOC] = &z->alloc;
     c[STORE_ALLOC]  = (stm_tree_image_claim){
         .adds  = g->data_pieces,
-        .edits = sync_sat_add(sync_sat_add(g->data_drops, z->unref), z->pending),
+        .edits = sync_sat_add(g->data_drops, z->unref),
     };
     is[STORE_KEYS] = &z->keys;
     c[STORE_KEYS]  = (stm_tree_image_claim){ .adds = g->keys,
@@ -15863,8 +15874,6 @@ void stm_sync_meta_price(const stm_sync_stores *z, const stm_sync_store_growth *
                                    stm_tree_image_size_after(is[i], &c[i],
                                                              then[i]));
     }
-    out->after.pending = sync_sat_add(sync_sat_add(z->pending, g->data_drops),
-                                      z->unref);
     out->after.unref   = 0;
     out->after.clones  = sync_sat_add(z->clones, g->clones);
     /* A dataset comes with a key; any other may be the same one's. */

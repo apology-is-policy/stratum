@@ -13987,6 +13987,53 @@ STM_TEST(sync_multi_a_device_is_named_with_a_tree_its_medium_has) {
     }
 }
 
+/* The final misses its quorum, so each allocator's tree of that commit is kept for
+ * the retry, and before that device 1 fails. The retry goes by without it: it names
+ * the tree before, and the allocator may not take the kept one for its own, whose
+ * landing would free nodes of the one that is named. Legs: it stays away; it is back
+ * at once, and the retry has the kept tree; it is back a commit later, with the
+ * change still due. An open finds for each device the tree its allocator had. */
+STM_TEST(sync_multi_a_device_that_fails_before_the_retry_keeps_the_tree_before) {
+    for (unsigned leg = 0; leg < 3u; leg++) {
+        stm_bdev *bds[NDEV] = {0};
+        stm_alloc *as[NDEV] = {0};
+        stm_pool *pool = NULL; stm_sync *s = NULL;
+        stm_pool_open_opts po;
+        stm_status st[NDEV];
+        uint64_t old[NDEV] = {0}, pa[NDEV] = {0}, more = 0;
+        stm_tree_image_root had[NDEV], first, has;
+        mirror_pool_unsaved(NDEV, "kept_tree", bds, as, &pool, &s);
+        STM_ASSERT_OK(stm_sync_reserve_mirror(s, 1u, NDEV, old));
+        STM_ASSERT_OK(stm_sync_commit(s));
+        STM_ASSERT_OK(stm_alloc_get_tree_root(as[1], &first));
+        STM_ASSERT_OK(stm_sync_reserve_mirror(s, 1u, NDEV, pa));
+        STM_ASSERT_ERR(rr_commit_failing(s, bds, false, 6u), STM_EQUORUM);
+        if (leg == 1u) out_and_back(pool, 1);
+        else           STM_ASSERT_OK(stm_pool_fail_device(pool, 1));
+        STM_ASSERT_OK(stm_sync_commit(s));
+        STM_ASSERT_OK(stm_alloc_get_tree_root(as[1], &has));
+        STM_ASSERT_EQ(has.paddr == first.paddr && has.gen == first.gen, leg != 1u);
+        if (leg == 2u) STM_ASSERT_OK(stm_pool_rejoin_device(pool, 1));
+        STM_ASSERT_OK(stm_alloc_reserve(as[0], 1u, 0, &more));
+        STM_ASSERT_OK(stm_sync_commit(s));
+        for (size_t i = 0; i < NDEV; i++)
+            STM_ASSERT_OK(stm_alloc_get_tree_root(as[i], &had[i]));
+        reopen_mirror_pool(bds, as, &pool, &s, &po, st);
+        for (size_t i = 0; i < NDEV; i++) {
+            bool there = false;
+            STM_ASSERT_OK(st[i]);
+            STM_ASSERT_OK(stm_alloc_get_tree_root(as[i], &has));
+            STM_ASSERT(has.paddr == had[i].paddr && has.gen == had[i].gen &&
+                       memcmp(has.csum, had[i].csum, sizeof has.csum) == 0);
+            STM_ASSERT_OK(stm_alloc_is_allocated(as[i], old[i], &there));
+            STM_ASSERT_TRUE(there);
+            STM_ASSERT_OK(stm_alloc_is_allocated(as[i], pa[i], &there));
+            STM_ASSERT_EQ(there, i != 1u || leg != 0u);
+        }
+        teardown_mirror_pool(bds, as, pool, s);
+    }
+}
+
 /* Another thread opens an allocator on a device of the pool, to attach it, as a
  * commit writes that device: its settle flushes, and is told of the copies the
  * commit has written there. On two devices, before each copy of the reservation

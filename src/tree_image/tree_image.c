@@ -469,10 +469,8 @@ stm_status stm_tree_image_flush(stm_tree_image *im, uint64_t gen,
                                 stm_tree_image_root *out)
 {
     if (im->kept) {
-        im->kept = false;
         if (!stm_tree_image_due(im) &&
             (im->next.gen == gen || im->next.gen == im->durable.gen)) {
-            im->answered = true;
             *out = im->next;
             return STM_OK;
         }
@@ -549,22 +547,21 @@ stm_status stm_tree_image_finalize(stm_tree_image *im)
     im->flight_all = false;
     im->rebuilt    = false;
     im->open       = false;
-    im->answered   = false;
+    im->kept       = false;
     return STM_OK;
 }
 
 void stm_tree_image_keep(stm_tree_image *im, bool durable)
 {
-    if (im->open && (durable || im->answered)) im->kept = true;
-    else                                       stm_tree_image_abort(im);
+    if (im->open && (durable || im->kept)) im->kept = true;
+    else                                   stm_tree_image_abort(im);
 }
 
 void stm_tree_image_abort(stm_tree_image *im)
 {
     if (!im->open) return;
-    im->open     = false;
-    im->kept     = false;
-    im->answered = false;
+    im->open = false;
+    im->kept = false;
     if (im->rebuilt) {
         engine_drop(im);
     } else if (im->flight.n > 0 || im->flight_all) {

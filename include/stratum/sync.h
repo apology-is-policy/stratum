@@ -691,7 +691,6 @@ typedef struct {
     uint64_t devices;   /* with an allocator: a root each */
     uint64_t clones;    /* datasets made of a snapshot */
     uint64_t most_keys; /* one dataset has */
-    uint64_t pending;   /* device 0's freed runs, at most all of them swept */
     uint64_t unref;     /* chunks no record refers to, taken out and freed */
 } stm_sync_stores;
 

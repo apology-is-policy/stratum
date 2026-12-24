@@ -595,7 +595,7 @@ struct stm_fs {
 
 /* The guard of an op that can grow the metadata. Only an op that cannot
  * (unlink, rmdir, removexattr, a free, an oldest snapshot's delete, a release, a
- * key's eviction, the commit itself) takes the _NOGROW form, so an op not
+ * dataset's destroy, a key's eviction, the commit itself) takes the _NOGROW form, so an op not
  * sorted defaults to keeping the deletes' reserve; a delete in a dataset a
  * snapshot shares still marks (fs_mark_if_shared), as does the delete of a
  * snapshot with an older one, and an op that writes
@@ -3193,14 +3193,7 @@ static void fs_admit_reset(stm_fs *fs)
     if (s == STM_OK && first_read) {
         fs->check_inv2_held = false;
     } else if (s == STM_OK) {
-        /* Runs just freed are due a sweep: the next commit may be that alone,
-         * and a delete finds them gone. */
-        stm_sync_stores swept = fs->admit_stores;
-        stm_sync_store_price sweep;
-        stm_sync_meta_price(&swept, NULL, &sweep);
-        swept.pending = 0;
-        uint64_t need = fs_admit_reserve(fs, &swept);
-        if (sweep.writes > need) need = sweep.writes;
+        uint64_t need = fs_admit_reserve(fs, &fs->admit_stores);
         bool fits = need <= avail;
         if (fs->check_inv2_held && !fits) {
             fprintf(stderr, "STRATUM-FS TESTING: after a commit a minimal "
@@ -8238,7 +8231,6 @@ static stm_status fs_orphan_step(stm_fs *fs, stm_inode_index *iidx,
 #endif
     fs_press_lock(fs);
     bool fresh = fs_admit_idle(fs);     /* this epoch holds nothing else */
-    bool swept = false;
     for (;;) {
         fs_claim_restart(fs);
         s = fs_claim_orphan_part(fs, ds, ino, iv, max, &p);
@@ -8250,12 +8242,7 @@ static stm_status fs_orphan_step(stm_fs *fs, stm_inode_index *iidx,
             if (s != STM_OK) break;
             fresh = true;
         } else if (p.n == 1u) {
-            /* Data blocks freed an epoch ago leave the allocator's store,
-             * and so its charge, with one commit more. */
-            if (swept || stm_sync_pending_free_blocks(fs->sync) == 0u) break;
-            s = fs_press_commit(fs);
-            if (s != STM_OK) break;
-            swept = true;
+            break;
         } else {
             max = p.n / 2u;
         }
@@ -8853,8 +8840,12 @@ static stm_status fs_claim_free_drops(stm_fs *fs, uint64_t ds, uint64_t ino,
 static bool fs_post_inode_free_reclaim_locked(stm_fs *fs)
 {
     if (fs_sync_commit(fs) != STM_OK) return true;
-    if (fs_sync_commit(fs) != STM_OK) return true;
-    return false;
+    /* Where the metadata area is nearly full a sweep takes what has room. */
+    for (uint64_t was = UINT64_MAX, left; ; was = left) {
+        if (fs_sync_commit(fs) != STM_OK) return true;
+        left = stm_sync_pending_free_blocks(fs->sync);
+        if (left == 0u || left >= was) return false;
+    }
 }
 
 

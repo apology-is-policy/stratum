@@ -181,11 +181,10 @@ STM_MUST_USE
 stm_status stm_alloc_reconcile_mark(stm_alloc *a,
                                        stm_reconcile_mark_fn fn, void *ctx);
 
-/* For the admission (stm_tree_image_measure), and the runs PENDING: a commit
- * sweeps no more of them than these and what is freed before it. */
+/* For the admission (stm_tree_image_measure). The runs PENDING are not in it: a
+ * commit sweeps those it has the room for (stm_alloc_flush). */
 STM_MUST_USE
-stm_status stm_alloc_measure(stm_alloc *a, stm_tree_image_size *out,
-                             uint64_t *out_pending);
+stm_status stm_alloc_measure(stm_alloc *a, stm_tree_image_size *out);
 
 /* Maximal free runs of the data area (gaps between ranges, PENDING ones
  * occupying). No reserve here splits one: each takes a run's start or
@@ -434,12 +433,18 @@ stm_status stm_alloc_ref(stm_alloc *a, uint64_t paddr);
  * entry go. The sweep stands whatever becomes of the commit. The bootstrap
  * pool's bitmap is the caller's to commit, after the flush.
  *
+ * In an armed commit the sweep takes no more entries than there are nodes for,
+ * beside the tree's other changes and the `leave` nodes the caller still needs of
+ * the pool: the others wait for the next one. So nobody's room is spent on it, and
+ * it fails no commit. A flush kept for the commit's retry sweeps nothing: the retry
+ * would write another tree.
+ *
  * A finalize with no flush open is STM_OK: a device can be left out of a commit
  * (FAULTED), and its allocator goes on answering the root it had.
  */
 STM_MUST_USE
 stm_status stm_alloc_flush(stm_alloc *a, uint64_t committed_gen,
-                           stm_tree_image_root *out);
+                           uint64_t leave, stm_tree_image_root *out);
 STM_MUST_USE
 stm_status stm_alloc_finalize(stm_alloc *a);
 void stm_alloc_abort(stm_alloc *a);

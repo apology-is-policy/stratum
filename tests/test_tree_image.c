@@ -558,11 +558,13 @@ STM_TEST(tree_image_kept_for_the_retry) {
         ti_no_leak(&e);
         ti_same(&e.im);
     }
-    /* An attempt that failed before its nodes were durable: what it answered of
-     * a kept flush stays, with no write, and what it wrote itself goes. */
+    /* An attempt that failed before its nodes were durable: a kept flush stays,
+     * with no write, whether the attempt asked for it or failed before, and
+     * what it wrote itself goes. */
     ti_set(&e, 11, true);
     STM_ASSERT_OK(ti_flush(&e, &one));
     stm_tree_image_keep(&e.im, true);
+    stm_tree_image_keep(&e.im, false);
     for (unsigned again = 0; again < 2u; again++) {
         uint64_t before = 0, after = 0;
         stm_bdev_io_stats(e.d, &before, NULL, NULL);

@@ -37,6 +37,7 @@ chapter as specs get wider cross-reference tables).
 | `device_lifecycle.tla` | 5 | Roster state machine (add/remove/fail/rejoin). | large cfg: 10.6M states at depth 21 | `device_lifecycle_buggy.cfg` |
 | `evac.tla` | 5 | Per-block evacuation atomicity; no evacuation left with no step (a remove waits while one runs). | 13 states, depth 5 | `evac_buggy.cfg`, `evac_remove_no_drain_buggy.cfg`, `evac_remove_during_evac_buggy.cfg` |
 | `tree_image.tla` | 9 | The tree on the disk of an index that lives in memory (`33-tree-image.md`): touched keys, a flush that fails or meets a leaf that does not read, finalize, abort, a device left out, power lost between any two steps. Cover; a mount finds what the last commit with a quorum was flushed from; no node leaks; a damaged leaf stops no commit. | 2,155,733 states (17 s, one worker) | nine, one a way to forget: `tree_image_{abort,failed_flush,finalize,left_out,rebuild}_forgets_buggy`, `_failed_flush_keeps_buggy`, `_no_rebuild_buggy`, `_no_touch_buggy`, `_silent_touch_buggy` |
+| `tree_image_retry.tla` | 5 | A commit that failed, tried again at the same generation, as one image sees it (`33-tree-image.md`, 33.3): places that go round, writes a failed barrier lost, a failure before the image was asked, after it, at the barrier, at the final, power lost between any two steps. The tree of every final begun reads; a retry with nothing changed writes the same final; no place is sealed twice under one generation. | 1,851,358 states (49 s, two workers) | five: `tree_image_retry_{drop,unasked}_buggy` (a second content at one generation), `_early_keep_buggy`, `_stale_buggy`, `_same_gen_buggy` |
 | `scrub.tla` | 5 | Scrub state machine + β cb-classification + γ durable cursor. | small (each of α + β + γ configs; γ adds durable shadow + Persist/Crash/Mount) | `scrub_buggy.cfg` |
 | `bptr.tla` | 6 | Production scrub β cb protocol — replica-walk + csum-gate + rewrite-bad + verify-writeback + log. | 29 states, depth 8 (NReplicas=3) | `bptr_accept_corrupt_buggy.cfg`, `bptr_no_verify_writeback_buggy.cfg` |
 | `dataset.tla` | 6 | Pool-wide dataset hierarchy — forest structure + atomic create/destroy/rename/move + sibling-name uniqueness + id monotonicity + birth-txg. | 43 states, depth 7 (MaxDatasets=3, 2 names) | `dataset_cycles_buggy.cfg`, `dataset_dup_name_buggy.cfg`, `dataset_destroy_non_leaf_buggy.cfg` |
@@ -73,7 +74,7 @@ chapter as specs get wider cross-reference tables).
 | `slate.tla` | 9 | The slate daemon's synthetic files (`docs/SLATE-DESIGN.md`): `/version` only grows, events are dispatched in the order written (`EventFIFO`), and `connected`, the socket and each panel's path change together (`ConnectionAtomic`, `PanelPathConsistent`). | 153 distinct states | `slate_version_decrements_buggy.cfg`, `slate_event_reorder_buggy.cfg`, `slate_connection_split_buggy.cfg`, `slate_disconnect_keeps_path_buggy.cfg` |
 
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
-(2026-12-24: 487 cfgs over 65 modules, 181 clean and 306 mutants and
+(2026-12-24: 493 cfgs over 66 modules, 182 clean and 311 mutants and
 witnesses; 52 HEAVY, 10 of them RELEASE). Each push runs every cfg but
 the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
 names and `TypeOK` alone, so the workers' order picks no other; a "fires X
