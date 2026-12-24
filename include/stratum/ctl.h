@@ -350,13 +350,12 @@ stm_status stm_ctl_set_corvus_admin_uid(stm_ctl *c, uid_t corvus_admin_uid);
  * lifecycle verbs (`/ctl/datasets/<id>/install-dek` + `evict-dek`) use.
  *
  * stm_ctl_set_system_uid configures the SOLE principal admitted by the
- * two DEK verbs. Unlike the admin gate this does NOT admit root or
- * admin_uid -- the DEK lifecycle is the coordinator's job (the A-5b
+ * DEK verbs (provision, install, evict) and by `/ctl/halt`, which stops the
+ * daemon (stm_ctl_set_halt). Unlike the admin gate this does NOT admit root
+ * or admin_uid -- the DEK lifecycle is the coordinator's job (the A-5b
  * login session runs as PRINCIPAL_SYSTEM), not the operator's. Stratumd
- * wires it from `--bake-owner-uid` (= PRINCIPAL_SYSTEM under Thylacine).
- * Default (set at stm_ctl_create) is `(uid_t)-1`: unconfigured, so both
- * verbs fail closed for every caller (back-compat for non-Thylacine
- * deployments that never install DEKs at runtime).
+ * wires it from `--system-uid`. Default (set at stm_ctl_create) is
+ * `(uid_t)-1`: unconfigured, so all of them fail closed for every caller.
  *
  * stm_ctl_set_corvus_socket records the corvus UNWRAP socket + transport
  * budget the install verb sends the login-forwarded token to. `socket`
@@ -372,6 +371,22 @@ stm_status stm_ctl_set_corvus_admin_uid(stm_ctl *c, uid_t corvus_admin_uid);
  */
 STM_MUST_USE
 stm_status stm_ctl_set_system_uid(stm_ctl *c, uid_t system_uid);
+
+/*
+ * What `/ctl/halt` does. The file is there only while `halt` is set and an fs is
+ * attached, mode 0600, for the system principal alone (stm_ctl_set_system_uid),
+ * as the DEK verbs. Read, it gives the daemon's pid and a newline. Written, whole,
+ * the word "halt" (a newline may follow) commits the pool (stm_fs_commit_all) and,
+ * only if that succeeded, calls `halt(arg, by)` with the writer's uid, on the thread
+ * that serves the writer and before the write is answered. So `halt` has to begin a
+ * stop, not wait for one: stratumd's sets its stop flag. The write's answer is the
+ * commit's, but for a wedged pool's, which is STM_EROFS: no later one can succeed.
+ *
+ * Call it BEFORE the first server handle, as the other setters. NULL takes the file
+ * away. STM_EINVAL if `c` is NULL.
+ */
+STM_MUST_USE
+stm_status stm_ctl_set_halt(stm_ctl *c, void (*halt)(void *arg, uid_t by), void *arg);
 
 /*
  * True iff a SYSTEM principal has been configured (stm_ctl_set_system_uid with

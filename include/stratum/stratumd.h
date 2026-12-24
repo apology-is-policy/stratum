@@ -281,7 +281,8 @@ typedef struct stm_stratumd_opts {
     gid_t       bake_owner_gid;
 
     /* TLY-A5b (#827): the /ctl SYSTEM-principal uid for the DEK-lifecycle
-     * verbs (provision-dek / install-dek / evict-dek). Set by --system-uid;
+     * verbs (provision-dek / install-dek / evict-dek) and for /ctl/halt, which
+     * commits the pool and stops the daemon. Set by --system-uid;
      * forwarded to stm_ctl_set_system_uid. DECOUPLED from bake_owner_uid:
      * the runtime A-5b coordinator runs as PRINCIPAL_SYSTEM and must gate
      * the DEK verbs on it, but must NOT enable bake-owner (that would stamp

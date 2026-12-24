@@ -330,6 +330,17 @@ stm_status stm_fs_free(stm_fs *fs, uint64_t paddr, uint64_t free_gen);
 STM_MUST_USE
 stm_status stm_fs_commit(stm_fs *fs);
 
+/* As stm_fs_commit, for a caller that is about to end the machine: STM_OK
+ * says that every write answered before the call is on the disk. So it
+ * answers STM_EIO when a run was dropped, by this flush or an earlier one,
+ * that no fsync of its file has reported. Each drop fails one call: the
+ * bytes are lost, and what is left is saved. The fsyncs, the copies and the
+ * unmount make their own reports all the same. A read-only mount has
+ * nothing to save and answers STM_OK. A wedged one answers STM_EWEDGED, now
+ * and at every later call. */
+STM_MUST_USE
+stm_status stm_fs_commit_all(stm_fs *fs);
+
 /* fsync(2) for one file: stm_fs_commit, then STM_EIO if a flush dropped a
  * run of its buffered bytes (see stm_fs_commit) that no fsync has
  * reported yet; the report is then seen. gen names the incarnation (a 9P

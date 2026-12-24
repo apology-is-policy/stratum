@@ -180,7 +180,8 @@ _Static_assert(STM_FLUSH_INODE_CAP_BYTES <= STM_FS_RECORDSIZE_MAX,
  * they only grow), seen is whether an fsync has reported it since.
  * copy_unheard: no reflink or copy of the file has failed on its latest
  * drop yet (Linux's AS_EIO, which the remap prep tests and clears; an
- * fsync here leaves it, where Linux's clears it). gen is
+ * fsync here leaves it, where Linux's clears it). save_unheard: no
+ * stm_fs_commit_all has failed on it. gen is
  * the incarnation the run was written to, FS_WERR_NO_INODE for an ino the
  * inode index lacks. */
 struct fs_write_error {
@@ -188,6 +189,7 @@ struct fs_write_error {
     uint64_t seq;
     bool     seen;
     bool     copy_unheard;
+    bool     save_unheard;
 };
 #define FS_WRITE_ERRORS_MAX 256u
 #define FS_WERR_NO_INODE    UINT64_MAX
@@ -316,6 +318,7 @@ struct stm_fs {
     uint32_t werr_count;
     uint64_t werr_seq;   /* the last drop's number */
     uint64_t werr_lost;  /* unmade reports the table evicted */
+    uint64_t werr_lost_unheard;  /* of those, the ones no stm_fs_commit_all has failed on */
     uint32_t werr_stderr_lines;  /* taken by stderr, with no sink */
     pthread_mutex_t promote_cur_mu;
     struct fs_promote_cursor promote_cur[FS_PROMOTE_CURSORS];  /* oldest first */
@@ -4451,18 +4454,27 @@ struct fs_fsync_target {
     uint64_t *since;
 };
 static stm_status stm_fs_commit_inner(stm_fs *fs,
-                                      const struct fs_fsync_target *t);
+                                      const struct fs_fsync_target *t,
+                                      bool all);
 stm_status stm_fs_commit(stm_fs *fs)
 {
-    stm_status crc = stm_fs_commit_inner(fs, NULL);
+    stm_status crc = stm_fs_commit_inner(fs, NULL, false);
     return crc;
+}
+
+stm_status stm_fs_commit_all(stm_fs *fs)
+{
+    if (!fs) return STM_EINVAL;
+    /* A read-only mount has nothing to save, and stays one. */
+    if (atomic_load_explicit(&fs->read_only, memory_order_acquire)) return STM_OK;
+    return stm_fs_commit_inner(fs, NULL, true);
 }
 
 stm_status stm_fs_fsync(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                         const uint64_t *gen)
 {
     struct fs_fsync_target t = { dataset_id, ino, gen, NULL };
-    return stm_fs_commit_inner(fs, &t);
+    return stm_fs_commit_inner(fs, &t, false);
 }
 
 stm_status stm_fs_fsync_since(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
@@ -4470,7 +4482,7 @@ stm_status stm_fs_fsync_since(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
 {
     if (!since) return STM_EINVAL;
     struct fs_fsync_target t = { dataset_id, ino, gen, since };
-    return stm_fs_commit_inner(fs, &t);
+    return stm_fs_commit_inner(fs, &t, false);
 }
 
 uint64_t stm_fs_write_error_sample(stm_fs *fs, uint64_t dataset_id,
@@ -4574,8 +4586,25 @@ static stm_status fs_take_write_error_locked(stm_fs *fs,
     return s;
 }
 
+/* Whether a run was dropped that neither an fsync nor a call of this has
+ * reported. The fsyncs, the copies and the unmount keep their own reports. */
+static bool fs_take_save_errors(stm_fs *fs)
+{
+    pthread_mutex_lock(&fs->werr_mu);
+    bool any = fs->werr_lost_unheard != 0u;
+    fs->werr_lost_unheard = 0u;
+    for (uint32_t i = 0; i < fs->werr_count; i++) {
+        struct fs_write_error *e = &fs->werr[i];
+        if (!e->seen && e->save_unheard) any = true;
+        e->save_unheard = false;
+    }
+    pthread_mutex_unlock(&fs->werr_mu);
+    return any;
+}
+
 static stm_status stm_fs_commit_inner(stm_fs *fs,
-                                      const struct fs_fsync_target *t)
+                                      const struct fs_fsync_target *t,
+                                      bool all)
 {
     if (!fs) return STM_EINVAL;
     stm_rwlock_wrlock(&fs->global);
@@ -4613,6 +4642,7 @@ static stm_status stm_fs_commit_inner(stm_fs *fs,
      * unrecoverable. */
     if (s != STM_OK) fs_mark_wedged_locked(fs);
     else if (t) s = fs_take_write_error_locked(fs, t);
+    else if (all && fs_take_save_errors(fs)) s = STM_EIO;
     stm_rwlock_unlock(&fs->global);
     return s;
 }
@@ -5228,7 +5258,7 @@ static void fs_note_write_error_locked(stm_fs *fs, uint64_t ds, uint64_t ino,
            !(fs->werr[i].ds == ds && fs->werr[i].ino == ino &&
              fs->werr[i].gen == gen))
         i++;
-    struct fs_write_error cur = { ds, ino, gen, 0u, true, false };
+    struct fs_write_error cur = { ds, ino, gen, 0u, true, false, false };
     if (i < fs->werr_count) {
         cur = fs->werr[i];
         memmove(&fs->werr[i], &fs->werr[i + 1u],
@@ -5241,6 +5271,7 @@ static void fs_note_write_error_locked(stm_fs *fs, uint64_t ds, uint64_t ino,
         cur.seen = false;
     }
     cur.copy_unheard = true;
+    cur.save_unheard = true;
     {
         if (fs->werr_count == FS_WRITE_ERRORS_MAX) {
             /* The oldest report an fsync and a copy have both made goes
@@ -5257,7 +5288,10 @@ static void fs_note_write_error_locked(stm_fs *fs, uint64_t ds, uint64_t ino,
             }
             if (k == fs->werr_count) k = 0;
             const struct fs_write_error *old = &fs->werr[k];
-            if (!old->seen) fs->werr_lost++;
+            if (!old->seen) {
+                fs->werr_lost++;
+                if (old->save_unheard) fs->werr_lost_unheard++;
+            }
             snprintf(line, sizeof line,
                      "write-error dataset=%llu ino=%llu gen=%llu "
                      "report evicted %s: %u files hold one",

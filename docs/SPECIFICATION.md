@@ -580,7 +580,7 @@ marking, DEK install and evict, scrub control, and dataset destroy. Prometheus t
 properties. `/events` is RAM-only, capped at 8 MiB, and silently drops past that.
 
 **Other.** `libstratum-9p`, the stable C client ABI. `stratum-slate`, TUI state served as a 9P tree. A read-only host directory server. Platforms: Linux, macOS, and
-aarch64 Thylacine with a virtio-blk backend; io_uring on Linux, POSIX elsewhere. On Thylacine a stop wakes no client, since `shutdown` on a `/srv` stream does nothing there; it ends without them (section 14, T0.60).
+aarch64 Thylacine with a virtio-blk backend; io_uring on Linux, POSIX elsewhere. On Thylacine a stop wakes no client, since `shutdown` on a `/srv` stream does nothing there; it ends without them (section 14, T0.60). The system principal can also ask for a stop through `/ctl/halt`, whose write answers when the pool is committed.
 
 ---
 
