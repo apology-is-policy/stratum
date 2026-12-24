@@ -15777,7 +15777,7 @@ stm_status stm_sync_meta_stores(stm_sync *s, stm_sync_stores *out)
     for (size_t i = 0; i < STM_POOL_DEVICES_MAX; i++)
         out->devices += s->allocs[i] != NULL;
     if (rc == STM_OK && s->allocs[0])
-        rc = stm_alloc_measure(s->allocs[0], &out->alloc);
+        rc = stm_alloc_measure(s->allocs[0], &out->alloc, &out->swept);
     pthread_mutex_unlock(&s->lock);
     stm_pool_unlock_shared(s->pool);
     return rc;
@@ -15908,6 +15908,7 @@ bool stm_sync_stores_kept_for_test(const stm_sync_stores *z,
         &now->keys,
     };
     sync_store_claims(z, g, is, c);
+    c[STORE_ALLOC].edits = sync_sat_add(c[STORE_ALLOC].edits, now->swept);
     for (size_t i = 0; i < STORE_CLAIMED; i++) {
         const uint64_t keys = is[i]->all ? UINT64_MAX
                             : sync_sat_add(is[i]->due,

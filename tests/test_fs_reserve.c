@@ -27,18 +27,25 @@
 #define RSV_MIB      (UINT64_C(1024) * 1024u)
 #define RSV_PER_DIR  16u
 
-static stm_fs *rsv_mount(const char *name, uint64_t area_bytes,
-                         stm_fs_mount_opts *mopts)
+static stm_fs *rsv_mount_on(const char *name, uint64_t device_bytes,
+                            uint64_t area_bytes, stm_fs_mount_opts *mopts)
 {
     make_tmp(name);
     stm_fs_format_opts fopts = default_format_opts();
-    fopts.device_size_bytes = 256u * RSV_MIB;    /* the area fills up first */
+    fopts.device_size_bytes = device_bytes;
     if (area_bytes != 0u) fopts.bootstrap_size_bytes = area_bytes;
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
     *mopts = rw_mount_opts();
     stm_fs *fs = NULL;
     STM_ASSERT_OK(stm_fs_mount(g_tmp_path, mopts, &fs));
     return fs;
+}
+
+/* The metadata area fills up first. */
+static stm_fs *rsv_mount(const char *name, uint64_t area_bytes,
+                         stm_fs_mount_opts *mopts)
+{
+    return rsv_mount_on(name, 256u * RSV_MIB, area_bytes, mopts);
 }
 
 static void rsv_done(stm_fs *fs)
@@ -345,10 +352,10 @@ STM_TEST(fs_a_clone_that_filled_the_pool_can_be_destroyed) {
  * tree, a directory goes at once, and the next snapshot, and one more directory,
  * no commit asked for between them; and all the runs are free a few commits on. */
 STM_TEST(fs_a_delete_that_freed_much_does_not_hold_up_the_next) {
-    enum { RUNS = 28000, STEP = 2000, VIEWS = 2, DIRS = 2,
+    enum { RUNS = 28000, STEP = 2000, VIEWS = 2, DIRS = 2,     /* two blocks each */
            LISTED = STM_SNAP_DEAD_LIST_MAX };
     stm_fs_mount_opts mopts;
-    stm_fs *fs = rsv_mount("rsv_next", 8u * RSV_MIB, &mopts);
+    stm_fs *fs = rsv_mount_on("rsv_next", 512u * RSV_MIB, 8u * RSV_MIB, &mopts);
     if (!fs) return;
     stm_sync *sync = stm_fs_sync_for_test(fs);
     stm_alloc *a = stm_sync_alloc(sync, 0);
@@ -431,7 +438,8 @@ STM_TEST(fs_a_delete_that_freed_much_does_not_hold_up_the_next) {
 STM_TEST(fs_a_reclaim_goes_on_while_the_sweep_has_no_room_for_all) {
     enum { RUNS = 40000, STEP = 2000, FREED = 1000, WHOLE = 2048 };
     stm_fs_mount_opts mopts;
-    stm_fs *fs = rsv_mount("rsv_sweeps", 8u * RSV_MIB, &mopts);
+    stm_fs *fs = rsv_mount_on("rsv_sweeps", 512u * RSV_MIB, 8u * RSV_MIB,
+                              &mopts);
     if (!fs) return;
     stm_sync *sync = stm_fs_sync_for_test(fs);
     stm_alloc *a = stm_sync_alloc(sync, 0);

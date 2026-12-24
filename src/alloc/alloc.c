@@ -158,6 +158,7 @@ struct stm_alloc {
      * pool. What inserts, changes or deletes an entry of `tree` touches its
      * key here. */
     stm_tree_image      image;
+    uint64_t            last_swept;     /* entries the last flush's sweep took */
     stm_btree_crypt_ctx cx;         /* metadata_key is NULL until set */
     uint8_t             crypt_key[32];
     const uint8_t      *each_val;   /* the entry alloc_each stands at */
@@ -2035,6 +2036,7 @@ static stm_status alloc_sweep_locked(stm_alloc *a, uint64_t committed_gen,
         a->pending_blocks -= e->length_blocks;
         free(e);
         any = true;
+        a->last_swept++;
         most--;
     }
     /* After a sweep that failed too, or lookups would answer for the set of
@@ -2053,6 +2055,7 @@ stm_status stm_alloc_flush(stm_alloc *a, uint64_t committed_gen,
         return STM_EINVAL;
     }
     a->whole_n = 0;
+    if (!a->image.open) a->last_swept = 0;
     uint64_t most = 0;
     stm_status s = alloc_sweep_most_locked(a, leave, &most);
     if (s == STM_OK) s = alloc_sweep_locked(a, committed_gen, most);
@@ -2420,10 +2423,12 @@ stm_status stm_alloc_free_runs(stm_alloc *a, uint64_t *out_n)
     return STM_OK;
 }
 
-stm_status stm_alloc_measure(stm_alloc *a, stm_tree_image_size *out)
+stm_status stm_alloc_measure(stm_alloc *a, stm_tree_image_size *out,
+                             uint64_t *out_swept)
 {
-    if (!a || !out) return STM_EINVAL;
+    if (!a || !out || !out_swept) return STM_EINVAL;
     pthread_mutex_lock(&a->lock);
+    *out_swept = a->last_swept;
     stm_status s = a->cx.metadata_key
                  ? stm_tree_image_measure(&a->image, sizeof a->rec, out)
                  : STM_EINVAL;

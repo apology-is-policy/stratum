@@ -1889,9 +1889,10 @@ STM_TEST(alloc_every_change_reaches_the_tree) {
  * neither. A flush kept for the retry sweeps nothing: a run let go of meanwhile
  * stays, and the retry has the tree of the attempt. */
 STM_TEST(alloc_a_sweep_takes_the_room_it_is_left) {
-    enum { RUNS = 1600 };
+    enum { RUNS = 2600 };
     make_tmp("room");
     stm_bdev *d = open_fresh_device();
+    STM_ASSERT_OK(stm_bdev_resize(d, 2u * TEST_DEVICE_BYTES));    /* a run is two blocks */
     stm_alloc *a = make_fresh_alloc(d);
     stm_bootstrap *b = stm_alloc_bootstrap(a);
     uint64_t *p = calloc(RUNS, sizeof *p);

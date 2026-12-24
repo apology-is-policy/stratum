@@ -692,6 +692,7 @@ typedef struct {
     uint64_t clones;    /* datasets made of a snapshot */
     uint64_t most_keys; /* one dataset has */
     uint64_t unref;     /* chunks no record refers to, taken out and freed */
+    uint64_t swept;     /* entries the last commit's sweep took, which no op claims */
 } stm_sync_stores;
 
 /* Takes each store's lock in turn; the caller excludes commits. */

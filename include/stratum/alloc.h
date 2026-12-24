@@ -182,9 +182,11 @@ stm_status stm_alloc_reconcile_mark(stm_alloc *a,
                                        stm_reconcile_mark_fn fn, void *ctx);
 
 /* For the admission (stm_tree_image_measure). The runs PENDING are not in it: a
- * commit sweeps those it has the room for (stm_alloc_flush). */
+ * commit sweeps those it has the room for (stm_alloc_flush), *out_swept of them at
+ * the last flush. */
 STM_MUST_USE
-stm_status stm_alloc_measure(stm_alloc *a, stm_tree_image_size *out);
+stm_status stm_alloc_measure(stm_alloc *a, stm_tree_image_size *out,
+                             uint64_t *out_swept);
 
 /* Maximal free runs of the data area (gaps between ranges, PENDING ones
  * occupying). No reserve here splits one: each takes a run's start or
