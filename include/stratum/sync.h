@@ -820,6 +820,9 @@ STM_MUST_USE
 stm_status stm_sync_dirty_reserve(stm_sync *s, uint64_t nblocks);
 void stm_sync_dirty_release(stm_sync *s, uint64_t nblocks);
 uint64_t stm_sync_dirty_reserved(stm_sync *s);
+/* Whether each allocator's free blocks hold the whole reservation (stm_alloc_dirty_fits). */
+STM_MUST_USE
+bool stm_sync_dirty_fits(stm_sync *s);
 void stm_sync_drain_begin(stm_sync *s);
 void stm_sync_drain_end(stm_sync *s);
 /* After a drain that failed: have the next one look for its place behind the one

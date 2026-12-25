@@ -368,8 +368,8 @@ stm_status stm_alloc_unreserve_joining_for_drain(stm_alloc *a, uint64_t paddr);
  * next flush the drain's places are looked for behind that. The first time from `to`
  * on, then as far behind it as the places refused in a row reach, so that a patch of
  * the device costs about the logarithm of its length. Each time the search has started
- * again from the front, half as far as in the lap before. stm_alloc_drain_landed ends
- * the row.
+ * again from the front, half as far as in the lap before; where that is in front of the
+ * row's first range, a new row begins. stm_alloc_drain_landed ends the row.
  * Where nothing is free behind the mark a reserve starts at the front again; one of
  * more than 2 blocks answers STM_ENOSPC as long as a shorter run lies behind, for its
  * caller can have pieces.

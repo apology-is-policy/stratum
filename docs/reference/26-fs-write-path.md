@@ -288,12 +288,15 @@ way past anew. What this does not reach:
 
 - Good blocks that the steps jump: the last one can pass over half of what is
   free. The search then starts at the front again with half that step, and halves
-  it at each further lap, so that 64 places find any good stretch as long as an
-  eighth of what is free
-  (`alloc_a_drain_finds_a_good_stretch_its_steps_jumped`). A commit's 16 may not,
-  and the next commit goes on from there. The unmount and the commit that
-  `/ctl/halt` makes (`stm_fs_commit_all`) are the last, and fail where 64 places
-  find nothing (`fs_an_unmount_tries_more_places_than_a_commit`).
+  it at each further lap; where it began behind an earlier run's mark, the blocks
+  in front of its first place are new to it, and the steps double anew. So 64
+  places find any good stretch as long as an eighth of what is free, for a run
+  much shorter than the stretch
+  (`alloc_a_drain_finds_a_good_stretch_its_steps_jumped`); one that a run fills
+  whole may never be met. A commit's 16 may not reach it, and the next commit goes
+  on from there. The unmount and the commit that `/ctl/halt` makes
+  (`stm_fs_commit_all`) offer 64, and fail where those find nothing
+  (`fs_an_unmount_tries_more_places_than_a_commit`).
 - Two bad patches in a nearly full pool, so that no good stretch holds a whole
   run and it goes out in pieces: a place that refuses gives back the good pieces
   too, and one mark cannot stand behind both patches. The drain can go round for
@@ -301,20 +304,32 @@ way past anew. What this does not reach:
 - A device that is gone: every flush asks 16 places, each one or two writes that
   fail, and the unmount 64, under the file system's lock. One that takes seconds
   to fail a write holds everything up for as long. It is asked for one run alone,
-  however many files have bytes: that run stays buffered, so no commit follows,
+  however many files have bytes, also where that run covers part of a record and it
+  is the record's read that fails: the run stays buffered, so no commit follows,
   and the flush ends there (`stm_dirty_buffer_view_end_pass`,
   `fs_a_device_that_is_gone_is_asked_for_one_files_places`). What fails one file
   for a reason of its own keeps no other from being written
   (`fs_a_file_a_drain_cannot_index_holds_up_no_other`).
 
+A flush that makes room for an op (`fs_drain_room_once`) wants the others' runs
+written all the same, for the charges they give back: a run that no place takes is
+passed by, and each of the other files is offered one place, until a device has
+refused a second (`fs_a_write_finds_the_room_behind_a_run_no_place_takes`,
+`fs_a_flush_for_room_ends_at_the_second_file_refused`). The op asks again after it,
+whether or not it wrote everything.
+
 The metadata claims are kept too: a drain that failed with none of the file's
 records changed gives its inode's IOU back what it spent (`fs_iou_unspent`),
-where each try used to claim it again. The one run lost left an entry in the
-allocator's tree; an insert claims more than its drains need, which holds it,
-and holds one more, lost as well or given back by a trial where other writers have
-fenced it since. A drain ends with the second place whose blocks wait for a
-commit (`fs_a_drain_loses_two_runs_at_most`). The last drain has nothing to save
-them for: it has the entries of each further place admitted and goes on
+where each try used to claim it again. A place lost leaves an entry in the
+allocator's tree for each piece of it, and so does one given back by a trial where
+other writers have fenced it since. An insert claims more than its drain needs,
+which holds two: the generation's first, and one that has no room when it is asked
+for, after which the drain ends (`fs_admit_left`). A drain ends with the second
+place whose blocks wait for a commit (`fs_a_drain_loses_two_runs_at_most`), but for
+two. A halt's goes on while the free blocks still hold all that is buffered: where
+it fails, the daemon goes on serving, and the next commit needs the room
+(`fs_a_halt_that_fails_leaves_the_next_commit_its_room`). The unmount's has nothing
+to save the blocks for, and goes on whatever it loses
 (`fs_the_last_drain_goes_on_past_writes_a_device_refuses`). What can still use
 the room up is a device that takes the trial and refuses the bytes after it,
 again and again, a key pruned under a write, which loses its blocks at each of 4 tries,

@@ -2398,6 +2398,10 @@ STM_TEST(fs_a_drain_loses_two_runs_at_most) {
         STM_ASSERT_ERR(stm_fs_fsync(x.fs, x.ds, f, NULL), STM_EIO);
         STM_ASSERT_EQ(stm_sync_pending_free_blocks(s) - before, 2u * i * (uint64_t)RUN);
     }
+    /* Every one but the generation's first has its entry admitted. */
+    stm_fs_refuse_admissions_for_test(x.fs, 1u);
+    STM_ASSERT_ERR(stm_fs_fsync(x.fs, x.ds, f, NULL), STM_EIO);
+    STM_ASSERT_EQ(stm_sync_pending_free_blocks(s) - before, 7u * (uint64_t)RUN);
     stm_bdev_set_io_observer_for_test(g_fo_trial_dev, NULL);
     fo_patch(&x, 0, 0);
     fo_remount(&x);
@@ -2459,6 +2463,45 @@ STM_TEST(fs_the_last_drain_goes_on_past_writes_a_device_refuses) {
     }
 }
 
+/* A halt that fails leaves the fs serving, and what its places lost comes back only
+ * with a commit: it goes on past the second as long as the free blocks hold all that is
+ * buffered, so that the next commit finds room for it. The unmount has no next one, and
+ * goes on past that. */
+STM_TEST(fs_a_halt_that_fails_leaves_the_next_commit_its_room) {
+    enum { MIB = 1024 * 1024, RUN = FO_SMALL / 4096 + 1 };
+    static uint8_t b[FO_SMALL], got[FO_SMALL];
+    static const stm_bdev_io_observer ob = { fo_take_trials, NULL },
+                                      some = { fo_refuse_some, NULL };
+    uint64_t lost = 0;
+    for (int unmount = 0; unmount < 2; unmount++) {
+        fo x = fo_up_sized("fo_halt_room", 8u * (uint64_t)MIB, 48u * (uint64_t)MIB);
+        stm_sync *s = stm_fs_sync_for_test(x.fs);
+        uint64_t f = 0;
+        size_t r = 0;
+        STM_ASSERT_OK(fo_create(&x, x.root, "f", &f));
+        fo_all_but(&x, MIB);
+        memset(b, 0x51 + unmount, sizeof b);
+        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, 0, b, sizeof b));
+        g_fo_trial_dev = stm_fs_bdev_for_test(x.fs);
+        g_fo_refuse = (unsigned)lost;
+        stm_bdev_set_io_observer_for_test(g_fo_trial_dev, unmount ? &some : &ob);
+        if (!unmount) {
+            STM_ASSERT_ERR(stm_fs_commit_all(x.fs), STM_EIO);
+            lost = stm_sync_pending_free_blocks(s) / (uint64_t)RUN;
+            STM_ASSERT_TRUE(lost > 2u);
+            stm_bdev_set_io_observer_for_test(g_fo_trial_dev, NULL);
+            fo_patch(&x, 0, 0);
+            STM_ASSERT_OK(stm_fs_commit(x.fs));
+        }
+        fo_remount(&x);
+        STM_ASSERT_EQ(g_fo_refuse, 0u);
+        STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f, 0, got, sizeof got, &r));
+        STM_ASSERT_EQ(r, sizeof got);
+        STM_ASSERT_TRUE(memcmp(got, b, sizeof b) == 0);
+        fo_down(&x);
+    }
+}
+
 typedef struct {
     stm_alloc *a;
     unsigned   writes;      /* tried so far */
@@ -2502,41 +2545,212 @@ STM_TEST(fs_a_drain_that_lost_a_place_leaves_no_room_to_others) {
     fo_down(&x);
 }
 
-static void fo_count_writes(void *ctx, bool is_write, uint64_t offset, size_t len)
+typedef struct { unsigned reads, writes; } fo_ios;
+
+static void fo_count_ios(void *ctx, bool is_write, uint64_t offset, size_t len)
 {
+    fo_ios *n = ctx;
     (void)offset;
     (void)len;
-    if (is_write) ++*(unsigned *)ctx;
+    ++*(is_write ? &n->writes : &n->reads);
 }
 
-/* A device that is gone is asked for one file's places and not for every file's: no
- * commit could follow, and each write may take long to fail. */
+/* A device that is gone is asked for one file's run and not for every file's: no commit
+ * could follow, and each try may take long to fail. A run that covers part of a record
+ * reads that first. */
 STM_TEST(fs_a_device_that_is_gone_is_asked_for_one_files_places) {
     static uint8_t b[FO_SMALL], got[FO_SMALL];
-    fo x = fo_up("fo_gone", 0);
-    struct stm_bdev *d = stm_fs_bdev_for_test(x.fs);
-    uint64_t f[FO_SMALLS];
-    size_t r = 0;
-    unsigned writes = 0;
-    const stm_bdev_io_observer ob = { fo_count_writes, &writes };
-    fo_smalls(&x, f);
-    stm_bdev_set_io_observer_for_test(d, &ob);
-    stm_bdev_inject_writes_read_only(d, true);
-    for (unsigned i = 0; i < 3u; i++) {
-        writes = 0;
-        STM_ASSERT_ERR(i < 2u ? stm_fs_commit(x.fs) : stm_fs_commit_all(x.fs), STM_EROFS);
-        /* A place's trial is a write at its start and one at its end. */
-        STM_ASSERT_TRUE(writes > 0u && writes <= 2u * (i < 2u ? 16u : 64u));
+    for (int records = 0; records < 2; records++) {
+        fo x = fo_up("fo_gone", 0);
+        struct stm_bdev *d = stm_fs_bdev_for_test(x.fs);
+        uint64_t f[FO_SMALLS];
+        size_t r = 0;
+        fo_ios n = { 0, 0 };
+        const stm_bdev_io_observer ob = { fo_count_ios, &n };
+        fo_smalls(&x, f);
+        if (records) {
+            STM_ASSERT_OK(stm_fs_commit(x.fs));
+            for (unsigned i = 0; i < (unsigned)FO_SMALLS; i++)
+                STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f[i], 4096, b, 4096));
+            stm_sync_dcache_drain_for_test(stm_fs_sync_for_test(x.fs));
+            stm_bdev_inject_read_range(d, 0, UINT64_MAX, -1, STM_EIO);
+        }
+        stm_bdev_set_io_observer_for_test(d, &ob);
+        stm_bdev_inject_writes_read_only(d, true);
+        for (unsigned i = 0; i < 3u; i++) {
+            n = (fo_ios){ 0, 0 };
+            STM_ASSERT_ERR(i < 2u ? stm_fs_commit(x.fs) : stm_fs_commit_all(x.fs),
+                           records ? STM_EIO : STM_EROFS);
+            if (records) {
+                /* The record's, twice, and the labels'. */
+                STM_ASSERT_TRUE(n.reads > 0u && n.reads < 2u * (unsigned)FO_SMALLS);
+                STM_ASSERT_EQ(n.writes, 0u);
+            } else {
+                /* A place's trial is a write at its start and one at its end. */
+                STM_ASSERT_TRUE(n.writes > 0u && n.writes <= 2u * (i < 2u ? 16u : 64u));
+            }
+        }
+        stm_bdev_inject_read_range_clear(d);
+        stm_bdev_inject_writes_read_only(d, false);
+        stm_bdev_set_io_observer_for_test(d, NULL);
+        fo_remount(&x);
+        for (unsigned i = 0; i < (unsigned)FO_SMALLS; i++) {
+            STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f[i], 0, got, sizeof got, &r));
+            STM_ASSERT_EQ(r, sizeof got);
+            STM_ASSERT_TRUE(memcmp(got, b, sizeof b) == 0);
+        }
+        fo_down(&x);
     }
-    stm_bdev_inject_writes_read_only(d, false);
-    stm_bdev_set_io_observer_for_test(d, NULL);
-    fo_remount(&x);
-    for (unsigned i = 0; i < (unsigned)FO_SMALLS; i++) {
-        STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f[i], 0, got, sizeof got, &r));
+}
+
+static uint64_t g_fo_least, g_fo_most;
+static unsigned g_fo_asked;
+
+/* The bad patch lies where the runs of some lengths go: the others find a place. */
+static void fo_refuse_lengths(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    (void)ctx;
+    if (!is_write) return;
+    g_fo_asked++;
+    const bool ok = len < g_fo_least || len > g_fo_most;
+    stm_bdev_inject_write_range(g_fo_trial_dev, ok ? 0 : offset, ok ? 0 : offset + len);
+}
+
+static void fo_note_asked(void *ctx)
+{
+    unsigned *at = ctx;
+    if (at[0] < 2u) at[1u + at[0]++] = g_fo_asked;
+}
+
+/* A flush that makes room writes the other files out past a run that no place takes:
+ * each is offered one place, until a device refuses a second. So an op finds the room
+ * their bytes held against it, though no commit can follow: a write, a truncate that
+ * rewrites more than the pool keeps for it, and a promotion, also where a round is due.
+ * Where the run lies among the files is chance, so each has it once. */
+STM_TEST(fs_a_write_finds_the_room_behind_a_run_no_place_takes) {
+    enum { WRITE, CUT, HOT, HOT_DUE, OPS, MIB = 1024 * 1024, CUT_TO = 130 * 4096, COLD = 40000 };
+    static uint8_t b[FO_SMALL], got[FO_SMALL], big[MIB];
+    memset(b, 0x6b, sizeof b);
+    for (unsigned at = 0; at < (unsigned)OPS * (unsigned)FO_SMALLS; at++) {
+        const unsigned bad = at % (unsigned)FO_SMALLS, op = at / (unsigned)FO_SMALLS;
+        fo x = fo_up_sized("fo_behind", 8u * (uint64_t)MIB, 48u * (uint64_t)MIB);
+        stm_sync *s = stm_fs_sync_for_test(x.fs);
+        uint64_t f[FO_SMALLS], mine = 0;
+        size_t r = 0;
+        fo_smalls(&x, f);
+        STM_ASSERT_OK(fo_create(&x, x.root, "mine", &mine));
+        STM_ASSERT_OK(fo_create(&x, x.root, "was", &(uint64_t){ 0 }));
+        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, mine, 0, op == CUT ? big : b,
+                                   op == CUT ? sizeof big : op == WRITE ? sizeof b : (size_t)COLD));
+        if (op == HOT || op == HOT_DUE)
+            STM_ASSERT_OK(stm_fs_migrate_to_cold(x.fs, x.ds, mine));
+        fo_all_but(&x, op == CUT ? (size_t)MIB : 11u * (size_t)FO_SMALL);
+        if (op == HOT_DUE) {
+            STM_ASSERT_OK(stm_fs_truncate(x.fs, x.ds, f[(bad + 1u) % FO_SMALLS], 0));
+            STM_ASSERT_TRUE(stm_sync_pending_free_blocks(s) != 0u);
+        }
+        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f[bad], (uint64_t)MIB, b, sizeof b));
+        for (unsigned i = 0; stm_sync_avail_blocks(s) >= (op == WRITE ? 16u : 3u); i++) {
+            STM_ASSERT_TRUE(i < 128u);
+            STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f[(bad + 1u + i % 7u) % FO_SMALLS],
+                                       (i + 1u) * (uint64_t)MIB, b, 4096u));
+        }
+        const uint64_t gen = stm_sync_current_gen(s);
+        g_fo_trial_dev = stm_fs_bdev_for_test(x.fs);
+        g_fo_least = FO_SMALL;
+        g_fo_most = 2u * (uint64_t)FO_SMALL;
+        stm_bdev_set_io_observer_for_test(g_fo_trial_dev,
+                                          &(stm_bdev_io_observer){ fo_refuse_lengths, NULL });
+        STM_ASSERT_OK(op == WRITE ? stm_fs_write(x.fs, x.ds, mine, 0, b, sizeof b)
+                    : op == CUT   ? stm_fs_truncate(x.fs, x.ds, mine, CUT_TO)
+                                  : stm_fs_promote_to_hot(x.fs, x.ds, mine));
+        STM_ASSERT_EQ(stm_sync_current_gen(s), gen);
+        stm_bdev_set_io_observer_for_test(g_fo_trial_dev, NULL);
+        fo_patch(&x, 0, 0);
+        fo_remount(&x);
+        STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f[bad], (uint64_t)MIB, got, sizeof got, &r));
         STM_ASSERT_EQ(r, sizeof got);
         STM_ASSERT_TRUE(memcmp(got, b, sizeof b) == 0);
+        fo_down(&x);
     }
-    fo_down(&x);
+}
+
+/* A run dropped because its record cannot be read ends no flush: the commit after it
+ * holds the other files' bytes. */
+STM_TEST(fs_a_run_that_is_dropped_keeps_no_other_from_being_written) {
+    static uint8_t b[4096], got[4096];
+    memset(b, 0x35, sizeof b);
+    for (unsigned bad = 0; bad < (unsigned)FO_SMALLS; bad++) {
+        fo x = fo_up("fo_dropped", 0);
+        struct stm_bdev *d = stm_fs_bdev_for_test(x.fs);
+        uint64_t f[FO_SMALLS], place = 0;
+        size_t r = 0;
+        static const uint8_t zero[FO_SMALL];
+        for (unsigned i = 0; i < (unsigned)FO_SMALLS; i++) {
+            char nm[16];
+            snprintf(nm, sizeof nm, "f%u", i);
+            STM_ASSERT_OK(fo_create(&x, x.root, nm, &f[i]));
+            STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f[i], 0, zero, sizeof zero));
+            if (i == bad) place = fo_next_place(&x, FO_SMALL / 4096u + 1u);
+            STM_ASSERT_OK(stm_fs_commit(x.fs));
+        }
+        for (unsigned i = 0; i < (unsigned)FO_SMALLS; i++)
+            STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f[i], 4096, b, sizeof b));
+        stm_sync_dcache_drain_for_test(stm_fs_sync_for_test(x.fs));
+        stm_bdev_inject_read_range(d, place * 4096u, (place + 1u) * 4096u, -1, STM_EIO);
+        STM_ASSERT_OK(stm_fs_commit(x.fs));
+        STM_ASSERT_EQ(stm_sync_dirty_reserved(stm_fs_sync_for_test(x.fs)), 0u);
+        for (unsigned i = 0; i < (unsigned)FO_SMALLS; i++) {
+            const stm_status s = stm_fs_fsync(x.fs, x.ds, f[i], NULL);
+            STM_ASSERT_EQ(s, i == bad ? STM_EIO : STM_OK);
+        }
+        stm_bdev_inject_read_range_clear(d);
+        fo_remount(&x);
+        for (unsigned i = 0; i < (unsigned)FO_SMALLS; i++) {
+            STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f[i], 4096, got, sizeof got, &r));
+            STM_ASSERT_EQ(r, sizeof got);
+            STM_ASSERT_EQ(memcmp(got, i == bad ? zero : b, sizeof got), 0);
+        }
+        fo_down(&x);
+    }
+}
+
+/* A device that is gone is asked for one more file than by a commit's flush, however
+ * many have bytes. */
+STM_TEST(fs_a_flush_for_room_ends_at_the_second_file_refused) {
+    enum { MIB = 1024 * 1024 };
+    static const uint8_t b[FO_SMALL];
+    unsigned asked[2];
+    for (unsigned all = 0; all < 2u; all++) {
+        fo x = fo_up_sized("fo_two_refused", 8u * (uint64_t)MIB, 48u * (uint64_t)MIB);
+        uint64_t f[FO_SMALLS], mine = 0;
+        unsigned at[3] = { 0, 0, 0 };
+        fo_smalls(&x, f);
+        STM_ASSERT_OK(fo_create(&x, x.root, "mine", &mine));
+        fo_all_but(&x, 4u * (size_t)FO_SMALL);
+        for (unsigned i = 0; !fo_full(&x); i++)
+            STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f[i % (all ? FO_SMALLS : 2)],
+                                       (i + 1u) * (uint64_t)MIB, b, 4096u));
+        g_fo_trial_dev = stm_fs_bdev_for_test(x.fs);
+        g_fo_least = 0u;
+        g_fo_most = UINT64_MAX;
+        g_fo_asked = 0u;
+        stm_bdev_set_io_observer_for_test(g_fo_trial_dev,
+                                          &(stm_bdev_io_observer){ fo_refuse_lengths, NULL });
+        stm_fs_set_refused_hook_for_test(x.fs, fo_note_asked, at);
+        STM_ASSERT_ERR(stm_fs_write(x.fs, x.ds, mine, 0, b, sizeof b), STM_ENOSPC);
+        stm_fs_set_refused_hook_for_test(x.fs, NULL, NULL);
+        STM_ASSERT_EQ(at[0], 2u);
+        asked[all] = at[2] - at[1];
+        g_fo_asked = 0u;
+        STM_ASSERT_ERR(stm_fs_commit(x.fs), STM_EIO);
+        /* The second file's one place, tried at its start and its end. */
+        STM_ASSERT_TRUE(asked[all] > g_fo_asked && asked[all] <= g_fo_asked + 2u);
+        stm_bdev_set_io_observer_for_test(g_fo_trial_dev, NULL);
+        fo_patch(&x, 0, 0);
+        fo_down(&x);
+    }
+    STM_ASSERT_EQ(asked[1], asked[0]);
 }
 
 typedef struct {
