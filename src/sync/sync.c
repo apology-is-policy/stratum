@@ -59,6 +59,7 @@
 #include <stratum/snapshot.h>
 #include <stratum/super.h>
 #ifdef STRATUM_BUILD_TESTING_HOOKS
+#include <stratum/snapshot_testing.h>
 #include <stratum/sync_testing.h>
 #endif
 
@@ -2453,7 +2454,7 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
          * via stm_dataset_index_get_engine AFTER this point carries
          * &slot->engine_ctx with snap_idx populated; vt->free routes
          * superseded paddrs through stm_snapshot_index_overwrite_block
-         * (dead_list.tla::OverwriteBlock). MUST happen BEFORE any
+         * (dead_tree.tla::Drop). MUST happen BEFORE any
          * get_engine call. */
         rc = stm_dataset_index_set_snap_idx(s->dataset_idx, s->snap_idx);
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
@@ -2726,7 +2727,7 @@ static stm_status sync_reconcile_bootstrap(stm_sync *s) {
     SYNC_RECON_MARK(stm_repair_log_index_reconcile_mark(s->repair_log, sync_recon_mark, &route));
     SYNC_RECON_MARK(stm_cas_index_reconcile_mark(s->cas_idx, sync_recon_mark, &route));
     SYNC_RECON_MARK(stm_dataset_index_reconcile_mark(s->dataset_idx, sync_recon_mark, &route));
-    SYNC_RECON_MARK(stm_snapshot_index_reconcile_mark(s->snap_idx, boot, sync_recon_mark, &route));
+    SYNC_RECON_MARK(stm_snapshot_index_reconcile_mark(s->snap_idx, sync_recon_mark, &route));
     #undef SYNC_RECON_MARK
 
     /* Abort (no sweep) on either a walk-level error OR a leaf-mark rejection:
@@ -2739,7 +2740,6 @@ static stm_status sync_reconcile_bootstrap(stm_sync *s) {
     stm_status es = stm_bootstrap_reconcile_end(boot, &freed);
     if (es != STM_OK) return es;
     s->reconcile_freed_nodes = freed;
-    stm_snapshot_index_set_boot_lists_unverified(s->snap_idx, false);
     return STM_OK;
 }
 
@@ -4941,7 +4941,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
 
         /* 9.7-impl-2: wire snap_idx into dataset_idx for snap-aware
          * vt->free routing (mirrors the format-time path above; see
-         * dead_list.tla::OverwriteBlock). MUST happen BEFORE the first
+         * dead_tree.tla::Drop). MUST happen BEFORE the first
          * get_engine call — engines are opened lazily on first
          * per-dataset metadata op, all of which fire AFTER sync_open
          * returns. */
@@ -5229,7 +5229,6 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
      * (sync_boot_owes_reconcile). Skipped on a read-only pool (no commit
      * will persist the swept bitmap, and a RO pool issues no reserves to
      * brick on). */
-    if (s2->snap_idx) stm_snapshot_index_set_boot_lists_unverified(s2->snap_idx, true);
     s2->reconcile_rc = STM_EROFS;
     if (!s2->read_only) {
         const bool owed =
@@ -6148,6 +6147,11 @@ out_cancel:
         sync_images_keep(s, nodes_durable);
     else if (out_rc != STM_OK)
         sync_images_abort(s);
+    /* The entries of what only snapshots name are no image: a commit that had
+     * them on their way took them back to the last durable ones, and the
+     * allocators know of blocks that went back since. */
+    if (out_rc != STM_OK && stm_snapshot_index_lists_lost(s->snap_idx))
+        sync_wedge_locked(s);
     /* CF-4 B exit ladder. Error exits arrive with the windows still
      * armed: cancel discards the defer state WITHOUT issuing barriers —
      * correct because the final UB never landed (nothing durable names
@@ -9258,14 +9262,13 @@ bool stm_sync_roots_has_for_test(stm_sync *s, uint16_t device_id)
 }
 #endif
 
-/* A snapshot's list refused a block it should hold: at its cap, or out of memory
- * to grow. The live index has already let go of the block and the snapshot's view
- * still names it, so it stays allocated with no list entry. Freeing it would lose
- * the snapshot, and a buffered write's drain cannot be refused: its write() has
- * answered. The cost is space, once a snapshot is deleted that retained blocks. */
-static stm_status sync_retain_past_dead_list(stm_sync *s, stm_status os)
+/* No entry could be made for a block a snapshot may name: no memory, or a part of
+ * their tree that does not read. The live index has let go of the block, so it stays
+ * allocated and nothing says why. Freeing it would lose the snapshot, and a buffered
+ * write's drain cannot be refused: its write() has answered. The cost is its space. */
+static stm_status sync_retain_unlisted(stm_sync *s, stm_status os)
 {
-    if (os != STM_ENOSPC && os != STM_ENOMEM) return os;
+    if (os == STM_EINVAL) return os;
     stm_snapshot_index_note_retained(s->snap_idx, false);
     return STM_OK;
 }
@@ -9307,27 +9310,9 @@ bool stm_sync_slot_left(const stm_sync *s, uint16_t device_id)
 
 static stm_status sync_drop_paddr_locked(stm_sync *s, uint64_t ds, uint64_t paddr,
                                          uint64_t birth_gen) {
-    /* Composes extent.tla::Overwrite-drop with dead_list.tla::OverwriteBlock
-     * AND P7-16 reflink refcount semantics:
-     *
-     * - If the allocator's refcount is > 1 (the paddr is reflink-shared
-     *   with another live extent), JUST DECREMENT — the live tree
-     *   still references the paddr through the sibling so the snap
-     *   doesn't need to capture it. Adding it to the dead-list at this
-     *   point would either (a) cause R33 P2's single-ownership defense
-     *   to refuse the SECOND drop with STM_EINVAL while the live tree
-     *   still has a sibling, OR (b) double-bookkeep so that on snap-
-     *   delete the dead_list_walk's alloc_free races with the eventual
-     *   sibling-Overwrite for the last reference.
-     *
-     * - If refcount == 1 (last live reference), fall through to the
-     *   pre-P7-16 logic: snap-with-most-recent → dead_list captures;
-     *   no-snap → alloc_free directly.
-     *
-     * dead_list.tla still models single-ownership at the spec level —
-     * R48 P1-1 documents the C-side relaxation as a forward note that
-     * dead_list.tla SHOULD be extended with multi-ref blocks for
-     * full coverage of the cohabit world. */
+    /* extent.tla's Overwrite with dead_tree.tla's Drop, and P7-16's reflinks: a
+     * block another live extent shares only loses a count. The last one to let go
+     * gives it an entry, if a snapshot names it, or frees it. */
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (s->drop_fail_n != 0u && --s->drop_fail_n == 0u) return s->drop_fail;
 #endif
@@ -9354,15 +9339,11 @@ static stm_status sync_drop_paddr_locked(stm_sync *s, uint64_t ds, uint64_t padd
     /* A clone's own block is in no view: it never reaches a list. */
     if (sync_dataset_origin_snap_id_locked(s, ds) != 0)
         return stm_alloc_free(s->allocs[dev_id], paddr, s->current_gen);
-    /* Born after the most recent snapshot: in no view, so it spends no entry
-     * (ARCH 8.5.5). */
-    if (stm_snapshot_index_born_after_most_recent(s->snap_idx, ds, birth_gen))
-        return stm_alloc_free(s->allocs[dev_id], paddr, s->current_gen);
-    /* Non-clone path — original routing. */
     bool should_free = false;
     stm_status os = stm_snapshot_index_overwrite_block(s->snap_idx, ds, paddr,
-                                                          &should_free);
-    if (os != STM_OK) return sync_retain_past_dead_list(s, os);
+                                                       birth_gen, s->current_gen,
+                                                       &should_free);
+    if (os != STM_OK) return sync_retain_unlisted(s, os);
     if (should_free) {
         return stm_alloc_free(s->allocs[dev_id], paddr, s->current_gen);
     }
@@ -9388,12 +9369,11 @@ static stm_status sync_drop_cold_locked(stm_sync *s, uint64_t ds,
             return stm_cas_deref(s->cas_idx, hash);
         return STM_OK;
     }
-    if (stm_snapshot_index_born_after_most_recent(s->snap_idx, ds, taken))
-        return stm_cas_deref(s->cas_idx, hash);
     bool should_deref = false;
     stm_status os = stm_snapshot_index_overwrite_cold_block(s->snap_idx, ds, hash,
+                                                            taken, s->current_gen,
                                                             &should_deref);
-    if (os != STM_OK) return sync_retain_past_dead_list(s, os);
+    if (os != STM_OK) return sync_retain_unlisted(s, os);
     return should_deref ? stm_cas_deref(s->cas_idx, hash) : STM_OK;
 }
 
@@ -15755,6 +15735,17 @@ stm_status stm_sync_meta_stores(stm_sync *s, stm_sync_stores *out)
     out->clones = stm_dataset_index_clones(s->dataset_idx);
     if (rc == STM_OK && s->snap_idx)
         rc = stm_snapshot_index_measure(s->snap_idx, &out->snapshots);
+    if (rc == STM_OK && s->snap_idx) {
+        rc = stm_snapshot_index_lists_debt(s->snap_idx, &out->lists);
+        /* A tree that does not read takes no entry either. */
+        if (rc == STM_ECORRUPT || rc == STM_EBADTAG) {
+            out->lists = (stm_btree_engine_debt){ .fresh = true };
+            rc = STM_OK;
+        }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        out->lists_last = stm_snapshot_lists_reserves_for_test(s->snap_idx);
+#endif
+    }
     if (rc == STM_OK && s->cas_idx)
         rc = stm_cas_index_measure(s->cas_idx, &out->cas, &out->unref);
     if (rc == STM_OK && s->repair_log)
@@ -15787,6 +15778,24 @@ static uint64_t sync_min(uint64_t a, uint64_t b)
 enum { STORE_ROOTS, STORE_DATASETS, STORE_SNAPSHOTS, STORE_CAS, STORE_ALLOC,
        STORE_KEYS, STORE_CLAIMED };
 
+/* What only snapshots name: the entries made of what the datasets' trees and the
+ * data let go, and those that go. Every entry of one commit died in its
+ * generation, later than any there is, so those of one kind and dataset come to
+ * one place of the tree. */
+static stm_btree_engine_claim sync_lists_claim(const stm_sync_stores *z,
+                                               const stm_sync_store_growth *g)
+{
+    stm_btree_engine_claim c = { .dels = g->list_takes };
+    if (z->snapshots.records != 0u || g->snapshots != 0u)
+        c.puts = sync_sat_add(g->data_drops, g->tree_drops);
+    const uint64_t each = stm_snapshot_list_entry_bytes();
+    c.put_bytes = c.puts > UINT64_MAX / each ? UINT64_MAX : c.puts * each;
+    const uint64_t ends = g->trees > UINT64_MAX / 3u ? UINT64_MAX : 3u * g->trees;
+    c.reach = sync_sat_add(sync_min(c.puts, ends),
+                           sync_min(g->list_takes, g->list_leaves));
+    return c;
+}
+
 /* What `g`, and the commit itself, change in each store that `z` measures. */
 static void sync_store_claims(const stm_sync_stores *z,
                               const stm_sync_store_growth *g,
@@ -15804,10 +15813,10 @@ static void sync_store_claims(const stm_sync_stores *z,
     c[STORE_DATASETS]  = (stm_tree_image_claim){
         .adds = g->datasets, .edits = sync_sat_add(g->trees, g->dataset_edits),
     };
+    /* With them goes the root of the tree of what only they name. */
     is[STORE_SNAPSHOTS] = &z->snapshots;
     c[STORE_SNAPSHOTS]  = (stm_tree_image_claim){
-        .adds  = sync_sat_add(sync_min(g->trees, z->snapshots.records),
-                              g->snapshots),
+        .adds  = sync_sat_add(g->snapshots, 1u),
         .edits = g->snapshot_edits,
     };
     /* A chunk that loses its last reference leaves in the same commit, and
@@ -15871,10 +15880,13 @@ void stm_sync_meta_price(const stm_sync_stores *z, const stm_sync_store_growth *
     out->after.most_keys = sync_sat_add(
         z->most_keys != 0u ? z->most_keys : sync_min(g->datasets, 1u),
         g->keys > g->datasets ? g->keys - g->datasets : 0u);
-    /* The trees finalize past the flush of the images, and what each supersedes
-     * goes on its newest snapshot's list then: that record is due. */
-    out->after.snapshots.due = sync_min(g->trees, sync_sat_add(
-                                   z->snapshots.records, g->snapshots));
+    const stm_btree_engine_claim lc = sync_lists_claim(z, g);
+    out->writes = sync_sat_add(out->writes,
+                               stm_btree_engine_commit_bound(&z->lists, &lc));
+    stm_btree_engine_debt_after(&z->lists, &lc, &out->after.lists);
+    out->grows = sync_sat_add(out->grows, sync_sat_add(
+        out->after.lists.leaves - z->lists.leaves,
+        out->after.lists.internal - z->lists.internal));
     /* The nodes it has yet to get and once more all: what it takes of the
      * first the next price no longer asks for, so it is no growth here. */
     const uint64_t most = sync_repairs_most(z);
@@ -15911,6 +15923,14 @@ bool stm_sync_stores_kept_for_test(const stm_sync_stores *z,
                        (unsigned long long)keys,
                        (unsigned long long)then[i]->last_nodes,
                        (unsigned long long)nodes);
+        return false;
+    }
+    const stm_btree_engine_claim lc = sync_lists_claim(z, g);
+    const uint64_t lists = stm_btree_engine_commit_bound(&z->lists, &lc);
+    if (now->lists_last > lists) {
+        (void)snprintf(why, len, "snapshot lists: %llu nodes of %llu",
+                       (unsigned long long)now->lists_last,
+                       (unsigned long long)lists);
         return false;
     }
     const uint64_t most = sync_repairs_most(z);

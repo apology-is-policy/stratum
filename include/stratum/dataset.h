@@ -594,31 +594,16 @@ stm_status stm_dataset_index_set_crypt_ctx(stm_dataset_index *idx,
                                            const stm_btree_crypt_ctx *cx);
 
 /*
- * 9.7-impl-2: attach a pool-wide snapshot index for snap-aware COW
- * free routing (dead_list.tla::OverwriteBlock).
- *
- * When attached, every per-dataset btree_engine's `vt->free` checks
- * the dataset's most-recent PRESENT snapshot via
- * `stm_snapshot_index_overwrite_bootstrap_block` (the bootstrap-tier
- * variant of the paddr-tier API — engine NODE paddrs are bootstrap-
- * allocated, not stm_alloc-allocated) and either appends the
- * superseded paddr to the snap's bootstrap dead-list (snap captures
- * the block) or falls through to `stm_bootstrap_free` (no PRESENT
- * snap holds the dataset). Without an attached snap_idx, every
- * superseded paddr
- * goes straight to `stm_bootstrap_free` — pre-9.7-impl-2 behaviour,
- * also the back-compat fall-through for tests + tooling without a
- * snapshot index.
+ * 9.7-impl-2: attach the pool's snapshot index. A commit's flush then offers it
+ * every node a dataset's tree lets go of
+ * (stm_snapshot_index_overwrite_bootstrap_block): one a snapshot names gets an
+ * entry there, in this same commit, and is not freed. Without an index every
+ * such node goes back at the finalize.
  *
  * `snap_idx` is BORROWED — the dataset_index does NOT take ownership.
  * The caller (typically `stm_sync_open`) MUST keep `snap_idx` alive
  * for the dataset_index's lifetime; passing a dangling pointer is a
  * use-after-free hazard. NULL detaches.
- *
- * The attachment takes effect at the NEXT `dataset_engine_open_locked`
- * — engines already open carry the prior snap_idx in their per-slot
- * ctx. In practice this means the attachment MUST happen at mount
- * BEFORE any get_engine call (sync_open's lifecycle).
  *
  * STM_EINVAL on NULL idx.
  */

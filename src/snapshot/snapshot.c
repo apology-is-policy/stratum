@@ -4,6 +4,7 @@
  *
  *   see include/stratum/snapshot.h — public API + invariants.
  *   see specs/snapshot.tla -- formal model.
+ *   see dead_tree.h -- what only snapshots still name.
  *
  * In-RAM linear-array implementation analogous to src/dataset/dataset.c.
  * Slots are append-only — Delete marks ABSENT, the slot stays.
@@ -18,8 +19,11 @@
 #include <stratum/btree_store.h>
 #include <stratum/tree_image.h>
 #include <stratum/btree_engine.h>   /* #791 reconcile: walk captured snap content roots */
+#include <stratum/btree_engine_testing.h>
 #include <stratum/engine_store.h>   /* #791 reconcile: STM_ENGINE_STORE_VT + ctx */
 #include <stratum/super.h>
+
+#include "dead_tree.h"
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -43,40 +47,17 @@ static inline void must_unlock(pthread_mutex_t *m) {
     if (rc != 0) abort();
 }
 
+_Static_assert(STM_SNAP_HASH_LEN == STM_DEAD_HASH_LEN, "one content hash");
+
 typedef struct {
     stm_snapshot_entry e;
     bool               present;
 
-    /* P6-deadlist: per-snapshot incremental dead-list (dead_list.tla).
-     * Owned by the slot; freed in close + load + delete (transferred
-     * to caller). dead_count <= dead_capacity <= STM_SNAP_DEAD_LIST_MAX.
-     * NULL/0 for slots with no overwrites. */
-    uint64_t          *dead_list;
-    size_t             dead_count;
-    size_t             dead_capacity;
-
-    /* P7-CAS-4c: per-snapshot cold-extent dead-list. Flat byte buffer
-     * of N×STM_SNAP_HASH_LEN bytes — N=cold_dead_count. Each entry is
-     * a content_hash for a cold extent record dropped from the live
-     * dataset DURING this snap's lifetime. snap_delete transfers the
-     * buffer to caller for stm_cas_deref routing.
-     * cold_dead_count <= cold_dead_capacity <= STM_SNAP_COLD_DEAD_LIST_MAX.
-     * NULL/0 for slots with no cold-record overwrites. */
-    uint8_t           *cold_dead_list;
-    size_t             cold_dead_count;
-    size_t             cold_dead_capacity;
-
-    /* 9.7-impl-2-routing: per-snapshot bootstrap-allocator dead-list.
-     * Mirrors the paddr-tier dead-list above but for engine NODE
-     * paddrs allocated via stm_bootstrap_reserve. Reclaim at
-     * snap_delete routes through stm_bootstrap_free (NOT
-     * stm_alloc_free); fs.c::stm_fs_delete_snapshot dispatches.
-     * boot_dead_count <= boot_dead_capacity <=
-     *   STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX. NULL/0 for slots with no
-     * engine NODE overwrites. */
-    uint64_t          *boot_dead_list;
-    size_t             boot_dead_count;
-    size_t             boot_dead_capacity;
+    /* Deleted, and what nothing else holds is still going back: every kind
+     * before `at_kind` is done, and of that one the deaths before `at_died`
+     * (dead_tree.tla's cursor). 0: nothing is owed. */
+    uint8_t            at_kind;
+    uint64_t           at_died;
 
     /* A rollback that will delete this snapshot has checked it unheld:
      * no hold may be taken until the delete or stm_snapshot_unclaim. */
@@ -85,30 +66,15 @@ typedef struct {
 
 /* A record on the disk (its layout is told in snapshot.h). */
 #define SP_KEY_LEN              8u
-/* P7-8 v14: SP_VAL_FIXED grew 44 → 52 to accommodate the new 8-byte
- * extent_txg field inserted between created_txg (off 16) and
- * prev_snap_id (off 32).
- * 9.7-impl-3 v32: SP_VAL_FIXED grew 52 → 92 — root_gen (8 bytes @ 52)
- * + root_csum[32] (@ 60) appended at the END of the fixed prefix so
- * the v31 offsets 0..52 stay byte-identical. Each format era refuses
- * the prior via the SB version check before the decoder is reached. */
-#define SP_VAL_FIXED            92u                          /* before name[] */
-#define SP_DEAD_TAIL_FIXED      4u                            /* le32 dead_count */
-#define SP_DEAD_PADDR_BYTES     8u                            /* le64 paddr */
-/* P7-CAS-4c v19: cold-dead tail = 4 bytes count + 32 bytes per hash. */
-#define SP_COLD_TAIL_FIXED      4u                            /* le32 cold_dead_count */
-#define SP_COLD_HASH_BYTES      32u
-/* 9.7-impl-2-routing v30→v31: bootstrap-dead tail = 4 bytes count +
- * 8 bytes per engine NODE paddr. */
-#define SP_BOOT_TAIL_FIXED      4u                            /* le32 boot_dead_count */
-#define SP_BOOT_PADDR_BYTES     8u                            /* le64 paddr */
-#define SP_VAL_MAX              (SP_VAL_FIXED + STM_SNAP_NAME_MAX \
-                                  + SP_DEAD_TAIL_FIXED \
-                                  + STM_SNAP_DEAD_LIST_MAX * SP_DEAD_PADDR_BYTES \
-                                  + SP_COLD_TAIL_FIXED \
-                                  + STM_SNAP_COLD_DEAD_LIST_MAX * SP_COLD_HASH_BYTES \
-                                  + SP_BOOT_TAIL_FIXED \
-                                  + STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX * SP_BOOT_PADDR_BYTES)
+#define SP_VAL_FIXED            100u                         /* before name[] */
+#define SP_VAL_MAX              (SP_VAL_FIXED + STM_SNAP_NAME_MAX)
+/* The record under key 0: the root of the dead tree. */
+#define SP_ROOT_LEN             48u
+
+/* A collector's step: entries at a time, and what a place in the tree costs of
+ * a step beside an entry read there. */
+#define SP_BATCH                64u
+#define SP_SEEK_COST            16u
 
 struct stm_snapshot_index {
     pthread_mutex_t lock;
@@ -116,8 +82,9 @@ struct stm_snapshot_index {
     size_t          slots_len;
     size_t          slots_cap;
     uint64_t        next_id;       /* monotonic; starts at 1 */
-    uint64_t        retained_blocks;  /* past a dead list; RAM only */
+    uint64_t        retained_blocks;  /* no entry could be made; RAM only */
     uint64_t        retained_nodes;
+    uint64_t        unread;        /* the dead tree's nodes a step passed over */
     uint64_t        current_txg;
 
     /* ----- Persistence (P6-persist), mirrors stm_dataset_index. ----- */
@@ -128,7 +95,9 @@ struct stm_snapshot_index {
      * key (sp_touch_locked): a commit writes the touched keys and no others. */
     stm_tree_image  image;
     uint8_t         rec[SP_VAL_MAX];    /* sp_record's answer */
-    _Atomic bool    boot_lists_unverified;
+    stm_dead_tree   dead;
+    stm_tree_image_root dead_root;      /* what the record under key 0 says */
+    bool            lists_lost;         /* stm_snapshot_index_lists_lost */
 
     /* ----- Clone-dependency hook (P6-clone). ----- */
     stm_snapshot_clone_check_cb clone_check_cb;
@@ -250,6 +219,11 @@ stm_status stm_snapshot_index_create(uint64_t current_txg,
     idx->next_id     = 1;
     idx->current_txg = current_txg;
     stm_tree_image_init(&idx->image, &SP_SRC, idx, STM_TREE_IMAGE_ID_SNAPSHOTS);
+    /* Until there is storage the entries live in memory alone, under a key
+     * nothing is ever written with. */
+    static const uint8_t no_key[32];
+    stm_dead_tree_place(&idx->dead, NULL, NULL,
+                        &(stm_btree_crypt_ctx){ .metadata_key = no_key });
 
     *out = idx;
     return STM_OK;
@@ -258,14 +232,8 @@ stm_status stm_snapshot_index_create(uint64_t current_txg,
 void stm_snapshot_index_close(stm_snapshot_index *idx) {
     if (!idx) return;
     pthread_mutex_destroy(&idx->lock);
-    /* P6-deadlist + P7-CAS-4c + 9.7-impl-2-routing: free per-slot
-     * dead-list arrays (paddr-tier + cold-tier + bootstrap-tier). */
-    for (size_t i = 0; i < idx->slots_len; i++) {
-        free(idx->slots[i].dead_list);
-        free(idx->slots[i].cold_dead_list);
-        free(idx->slots[i].boot_dead_list);
-    }
     free(idx->slots);
+    stm_dead_tree_close(&idx->dead);
     stm_tree_image_close(&idx->image);
     free(idx);
 }
@@ -337,7 +305,7 @@ static stm_status snapshot_create_inner(stm_snapshot_index *idx,
                                            bool skip_chain_check,
                                            uint64_t *out_id) {
     if (!idx || !name || !out_id) return STM_EINVAL;
-    if (dataset_id == 0) return STM_EINVAL;
+    if (dataset_id == 0 || extent_txg == 0) return STM_EINVAL;
     *out_id = 0;
     size_t name_len = strlen(name);
     if (name_len == 0 || name_len > STM_SNAP_NAME_MAX) return STM_EINVAL;
@@ -486,282 +454,104 @@ stm_status stm_snapshot_set_prev_for_test(stm_snapshot_index *idx,
 }
 #endif /* STRATUM_BUILD_TESTING_HOOKS */
 
-/* The nearest older PRESENT snapshot of slot `s`'s dataset, or (size_t)-1. */
-static size_t older_neighbour_locked(const stm_snapshot_index *idx, size_t s)
+/* ------------------------------------------------------------------ */
+/* What only snapshots still name (dead_tree.h).                      */
+/* ------------------------------------------------------------------ */
+
+/* The nearest PRESENT snapshot of slot `s`'s dataset, newer or older than it. */
+static const snapshot_slot *neighbour_locked(const stm_snapshot_index *idx,
+                                             size_t s, bool newer)
 {
-    size_t best = (size_t)-1;
-    const snapshot_slot *me = &idx->slots[s];
+    const snapshot_slot *me = &idx->slots[s], *best = NULL;
     for (size_t k = 0; k < idx->slots_len; k++) {
         const snapshot_slot *c = &idx->slots[k];
-        if (k == s || !c->present) continue;
-        if (c->e.dataset_id != me->e.dataset_id) continue;
-        if (c->e.snapshot_id >= me->e.snapshot_id) continue;
-        if (best == (size_t)-1 ||
-            c->e.snapshot_id > idx->slots[best].e.snapshot_id) best = k;
+        if (!c->present || c->e.dataset_id != me->e.dataset_id) continue;
+        if (newer) {
+            if (c->e.snapshot_id > me->e.snapshot_id &&
+                (!best || c->e.snapshot_id < best->e.snapshot_id)) best = c;
+        } else {
+            if (c->e.snapshot_id < me->e.snapshot_id &&
+                (!best || c->e.snapshot_id > best->e.snapshot_id)) best = c;
+        }
     }
     return best;
 }
 
-/* Grow *list so it holds `want` elements of `elem` bytes, up to `max`. On a failed
- * grow the list keeps what it has and *cap is unchanged, and the caller retains. */
-static void list_grow_locked(void **list, size_t *cap, size_t want, size_t max,
-                             size_t elem)
+/* A capture reads current_gen after its own commit: its view was born strictly
+ * below that, and what goes from then on dies at it or later. */
+static bool capture_names(uint64_t txg, uint64_t born, uint64_t died)
 {
-    if (want > max) want = max;
-    if (want <= *cap) return;
-    void *grown = realloc(*list, want * elem);
-    if (!grown) return;
-    *list = grown;
-    *cap  = want;
+    return born < txg && txg <= died;
 }
 
-/* Move slot `from`'s lists onto slot `to`, which may not have room: past its caps
- * or out of memory an entry stays allocated with no list naming it, counted, as a
- * drop past a list does. A cold hash past the cap is a deref never made. */
-static void merge_dead_lists_locked(stm_snapshot_index *idx, size_t from,
-                                    size_t to)
+static stm_status drop_locked(stm_snapshot_index *idx, const stm_dead_entry *e,
+                              bool *out_free)
 {
-    snapshot_slot *f = &idx->slots[from];
-    snapshot_slot *t = &idx->slots[to];
-
-    list_grow_locked((void **)&t->dead_list, &t->dead_capacity,
-                     t->dead_count + f->dead_count, STM_SNAP_DEAD_LIST_MAX,
-                     sizeof(uint64_t));
-    for (size_t i = 0; i < f->dead_count; i++) {
-        if (t->dead_count < t->dead_capacity) {
-            t->dead_list[t->dead_count++] = f->dead_list[i];
-        } else {
-            idx->retained_blocks++;
-        }
-    }
-    f->dead_count = 0;
-
-    list_grow_locked((void **)&t->boot_dead_list, &t->boot_dead_capacity,
-                     t->boot_dead_count + f->boot_dead_count,
-                     STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX, sizeof(uint64_t));
-    for (size_t i = 0; i < f->boot_dead_count; i++) {
-        if (t->boot_dead_count < t->boot_dead_capacity) {
-            t->boot_dead_list[t->boot_dead_count++] = f->boot_dead_list[i];
-        } else {
-            idx->retained_nodes++;
-        }
-    }
-    f->boot_dead_count = 0;
-
-    list_grow_locked((void **)&t->cold_dead_list, &t->cold_dead_capacity,
-                     t->cold_dead_count + f->cold_dead_count,
-                     STM_SNAP_COLD_DEAD_LIST_MAX, STM_SNAP_HASH_LEN);
-    for (size_t i = 0; i < f->cold_dead_count; i++) {
-        if (t->cold_dead_count < t->cold_dead_capacity) {
-            memcpy(t->cold_dead_list + t->cold_dead_count * STM_SNAP_HASH_LEN,
-                   f->cold_dead_list + i * STM_SNAP_HASH_LEN, STM_SNAP_HASH_LEN);
-            t->cold_dead_count++;
-        } else {
-            idx->retained_blocks++;
-        }
-    }
-    f->cold_dead_count = 0;
-    sp_touch_locked(idx, t->e.snapshot_id);
-}
-
-static stm_status snapshot_delete_common(stm_snapshot_index *idx,
-                                         uint64_t snapshot_id,
-                                         bool move_down,
-                                         uint64_t **out_freed_paddrs,
-                                         size_t *out_freed_count,
-                                         uint8_t **out_freed_cold_hashes,
-                                         size_t *out_freed_cold_count,
-                                         uint64_t **out_freed_boot_paddrs,
-                                         size_t *out_freed_boot_count) {
-    if (!idx || !out_freed_paddrs || !out_freed_count
-        || !out_freed_cold_hashes || !out_freed_cold_count) return STM_EINVAL;
-    /* R158 P3-5: zero the existing pair outputs BEFORE the mismatched-
-     * NULL check. The header docstring promises "on non-OK return both
-     * pairs are zero/NULL" — that contract MUST hold for the
-     * mismatched-NULL EINVAL exit too. */
-    *out_freed_paddrs       = NULL;
-    *out_freed_count        = 0;
-    *out_freed_cold_hashes  = NULL;
-    *out_freed_cold_count   = 0;
-    /* 9.7-impl-2-routing: bootstrap-tier output is atomic in (paddrs,
-     * count) — both NULL ⇒ caller doesn't want this list (back-compat
-     * surface for tests + bench); both non-NULL ⇒ caller consumes it.
-     * Mismatched NULL refused (drops the dead-list silently otherwise). */
-    if ((out_freed_boot_paddrs == NULL) != (out_freed_boot_count == NULL)) {
-        return STM_EINVAL;
-    }
-    if (out_freed_boot_paddrs) {
-        *out_freed_boot_paddrs = NULL;
-        *out_freed_boot_count  = 0;
-    }
-    must_lock(&idx->lock);
-    size_t s = find_slot_locked(idx, snapshot_id);
-    if (s == (size_t)-1 || !idx->slots[s].present) {
-        must_unlock(&idx->lock);
-        return STM_ENOENT;
-    }
-    if (idx->slots[s].e.hold_count > 0 || idx->slots[s].e.long_holds > 0) {
-        must_unlock(&idx->lock);
-        return STM_EBUSY;
-    }
-    /* P6-clone: clone.tla::SnapWithClonesUndeletable. If a clone-check
-     * cb is registered, refuse delete when any clone references this
-     * snap. Cb runs while we hold idx->lock; cb is contract-bound NOT
-     * to call back into stm_snapshot_* — it queries other modules
-     * (typically the dataset index) with their own locks. */
-    if (idx->clone_check_cb &&
-        idx->clone_check_cb(snapshot_id, idx->clone_check_ctx)) {
-        must_unlock(&idx->lock);
-        return STM_EBUSY;
-    }
-    /* An older snapshot of the dataset may name anything on these lists: a block
-     * in both views goes on the newer's list when it is overwritten. The lists
-     * carry no birth to tell, so with an older PRESENT neighbour they all move to
-     * it and nothing is freed; the oldest snapshot's delete frees what is left
-     * (dead_list.tla::SnapDelete). A block only the deleted one held costs space
-     * until then. */
-    if (move_down) {
-        size_t older = older_neighbour_locked(idx, s);
-        if (older != (size_t)-1) merge_dead_lists_locked(idx, s, older);
-    }
-    /* P6-deadlist + P7-CAS-4c + 9.7-impl-2-routing: transfer ALL THREE
-     * dead-lists to caller for reclaim (stm_alloc_free for the paddr-tier,
-     * stm_cas_deref for cold, and stm_bootstrap_free for the engine NODE
-     * bootstrap-tier): empty when they moved to an older neighbour.
-     *
-     * If the caller passes NULL out_freed_boot_paddrs (back-compat
-     * surface for tests that don't wire engine NODE retention), the
-     * bootstrap-tier list is FREED here. This is a leak in principle
-     * — those engine NODE paddrs become orphaned in the bootstrap
-     * allocator — but only for callers that explicitly opted out.
-     * Production callers (fs.c) always pass non-NULL.
-     *
-     * Note: we do this AFTER all the refusal checks above (hold, clone-
-     * cb), so a refused delete leaves all dead-lists intact. */
-    snapshot_slot *slot = &idx->slots[s];
-    *out_freed_paddrs   = slot->dead_list;
-    *out_freed_count    = slot->dead_count;
-    slot->dead_list     = NULL;
-    slot->dead_count    = 0;
-    slot->dead_capacity = 0;
-
-    *out_freed_cold_hashes = slot->cold_dead_list;
-    *out_freed_cold_count  = slot->cold_dead_count;
-    slot->cold_dead_list     = NULL;
-    slot->cold_dead_count    = 0;
-    slot->cold_dead_capacity = 0;
-
-    if (out_freed_boot_paddrs) {
-        *out_freed_boot_paddrs = slot->boot_dead_list;
-        *out_freed_boot_count  = slot->boot_dead_count;
-    } else {
-        /* R158 P3-3: back-compat path for callers that don't wire engine
-         * NODE retention (tests + bench). The paddrs PERMANENTLY leak in
-         * the bootstrap allocator — scrub does not detect "bit set in
-         * bootstrap bitmap but unreferenced" at v2.0. Production callers
-         * (fs.c::stm_fs_delete_snapshot) always pass non-NULL to receive
-         * + reclaim them via stm_alloc_bootstrap + stm_bootstrap_free. */
-        free(slot->boot_dead_list);
-    }
-    slot->boot_dead_list     = NULL;
-    slot->boot_dead_count    = 0;
-    slot->boot_dead_capacity = 0;
-
-    /* Absent slots are not encoded: the next snapshot's link goes past this one. */
     for (size_t i = 0; i < idx->slots_len; i++) {
-        snapshot_slot *next = &idx->slots[i];
-        if (!next->present || next->e.prev_snap_id != snapshot_id) continue;
-        next->e.prev_snap_id = slot->e.prev_snap_id;
-        sp_touch_locked(idx, next->e.snapshot_id);
+        const snapshot_slot *s = &idx->slots[i];
+        if (s->present && s->e.dataset_id == e->dataset_id &&
+            capture_names(s->e.extent_txg, e->born, e->died))
+            return stm_dead_tree_put(&idx->dead, e);
     }
-
-    slot->present = false;
-    slot->claimed = false;
-    sp_touch_locked(idx, snapshot_id);
-    must_unlock(&idx->lock);
+    *out_free = true;
     return STM_OK;
 }
 
-stm_status stm_snapshot_delete(stm_snapshot_index *idx,
-                                 uint64_t snapshot_id,
-                                 uint64_t **out_freed_paddrs,
-                                 size_t *out_freed_count,
-                                 uint8_t **out_freed_cold_hashes,
-                                 size_t *out_freed_cold_count,
-                                 uint64_t **out_freed_boot_paddrs,
-                                 size_t *out_freed_boot_count) {
-    return snapshot_delete_common(idx, snapshot_id, true,
-                                  out_freed_paddrs, out_freed_count,
-                                  out_freed_cold_hashes, out_freed_cold_count,
-                                  out_freed_boot_paddrs, out_freed_boot_count);
-}
-
-stm_status stm_snapshot_delete_past_rollback(stm_snapshot_index *idx,
-                                             uint64_t snapshot_id,
-                                             uint64_t **out_freed_paddrs,
-                                             size_t *out_freed_count,
-                                             uint8_t **out_freed_cold_hashes,
-                                             size_t *out_freed_cold_count,
-                                             uint64_t **out_freed_boot_paddrs,
-                                             size_t *out_freed_boot_count) {
-    return snapshot_delete_common(idx, snapshot_id, false,
-                                  out_freed_paddrs, out_freed_count,
-                                  out_freed_cold_hashes, out_freed_cold_count,
-                                  out_freed_boot_paddrs, out_freed_boot_count);
-}
-
-/* 9.7-impl-4 (rollback): free + zero all three of a PRESENT snapshot's
- * dead-lists in place. The snapshot stays PRESENT. The contents are
- * DISCARDED — see the header docstring for why a rollback caller must
- * not reclaim them (the dead-list mixes now-live paddrs with garbage). */
-stm_status stm_snapshot_clear_dead_lists(stm_snapshot_index *idx,
-                                            uint64_t snapshot_id) {
-    if (!idx) return STM_EINVAL;
-    if (snapshot_id == 0) return STM_EINVAL;
-
-    must_lock(&idx->lock);
-    size_t s = find_slot_locked(idx, snapshot_id);
-    if (s == (size_t)-1 || !idx->slots[s].present) {
-        must_unlock(&idx->lock);
-        return STM_ENOENT;
-    }
-    snapshot_slot *slot = &idx->slots[s];
-
-    /* R157 P2-1: a snapshot with no dead-list entries is a no-op — it
-     * touches nothing (a needless write otherwise). */
-    bool had_any = (slot->dead_count > 0) ||
-                   (slot->cold_dead_count > 0) ||
-                   (slot->boot_dead_count > 0);
-
-    free(slot->dead_list);
-    slot->dead_list     = NULL;
-    slot->dead_count    = 0;
-    slot->dead_capacity = 0;
-
-    free(slot->cold_dead_list);
-    slot->cold_dead_list     = NULL;
-    slot->cold_dead_count    = 0;
-    slot->cold_dead_capacity = 0;
-
-    free(slot->boot_dead_list);
-    slot->boot_dead_list     = NULL;
-    slot->boot_dead_count    = 0;
-    slot->boot_dead_capacity = 0;
-
-    if (had_any) sp_touch_locked(idx, snapshot_id);
-    must_unlock(&idx->lock);
-    return STM_OK;
-}
-
-/* Caller holds the lock. `s` names a PRESENT slot or is (size_t)-1. The capture
- * reads current_gen after its own commit, so the view is strictly below it and
- * the first write after the capture lands on it. */
-static bool born_after_slot_locked(const stm_snapshot_index *idx, size_t s,
-                                   uint64_t birth_gen)
+static stm_status drop(stm_snapshot_index *idx, const stm_dead_entry *e,
+                       bool *out_free)
 {
-    if (s == (size_t)-1 || !idx->slots[s].present) return false;
-    const uint64_t txg = idx->slots[s].e.extent_txg;
-    return birth_gen != 0 && txg != 0 && birth_gen >= txg;
+    *out_free = false;
+    must_lock(&idx->lock);
+    stm_status s = drop_locked(idx, e, out_free);
+    must_unlock(&idx->lock);
+    return s;
+}
+
+stm_status stm_snapshot_index_overwrite_block(stm_snapshot_index *idx,
+                                              uint64_t dataset_id,
+                                              uint64_t paddr, uint64_t born,
+                                              uint64_t died,
+                                              bool *out_should_free)
+{
+    if (!idx || !out_should_free || dataset_id == 0 || paddr == 0)
+        return STM_EINVAL;
+    const stm_dead_entry e = {
+        .kind = STM_DEAD_BLOCK, .dataset_id = dataset_id, .died = died,
+        .born = born, .paddr = paddr, .count = 1u,
+    };
+    return drop(idx, &e, out_should_free);
+}
+
+stm_status stm_snapshot_index_overwrite_bootstrap_block(stm_snapshot_index *idx,
+                                                        uint64_t dataset_id,
+                                                        uint64_t paddr,
+                                                        uint64_t born,
+                                                        uint64_t died,
+                                                        bool *out_should_free)
+{
+    if (!idx || !out_should_free || dataset_id == 0 || paddr == 0)
+        return STM_EINVAL;
+    const stm_dead_entry e = {
+        .kind = STM_DEAD_NODE, .dataset_id = dataset_id, .died = died,
+        .born = born, .paddr = paddr, .count = 1u,
+    };
+    return drop(idx, &e, out_should_free);
+}
+
+stm_status stm_snapshot_index_overwrite_cold_block(
+    stm_snapshot_index *idx, uint64_t dataset_id,
+    const uint8_t content_hash[STM_SNAP_HASH_LEN], uint64_t taken,
+    uint64_t died, bool *out_should_deref)
+{
+    static const uint8_t none[STM_SNAP_HASH_LEN];   /* the CAS sentinel */
+    if (!idx || !out_should_deref || dataset_id == 0 || !content_hash ||
+        memcmp(content_hash, none, sizeof none) == 0) return STM_EINVAL;
+    stm_dead_entry e = {
+        .kind = STM_DEAD_COLD, .dataset_id = dataset_id, .died = died,
+        .born = taken, .count = 1u,
+    };
+    memcpy(e.hash, content_hash, sizeof e.hash);
+    return drop(idx, &e, out_should_deref);
 }
 
 bool stm_snapshot_index_outside_view(const stm_snapshot_index *idx,
@@ -770,23 +560,11 @@ bool stm_snapshot_index_outside_view(const stm_snapshot_index *idx,
     if (!idx) return false;
     pthread_mutex_t *lock = snap_lock(idx);
     must_lock(lock);
-    bool out = born_after_slot_locked(idx, find_slot_locked(idx, snapshot_id), birth_gen);
+    const size_t s = find_slot_locked(idx, snapshot_id);
+    const bool out = s != (size_t)-1 && idx->slots[s].present &&
+                     birth_gen >= idx->slots[s].e.extent_txg;
     must_unlock(lock);
     return out;
-}
-
-bool stm_snapshot_index_born_after_most_recent(const stm_snapshot_index *idx,
-                                               uint64_t dataset_id,
-                                               uint64_t birth_gen)
-{
-    if (!idx || dataset_id == 0) return false;
-    pthread_mutex_t *lock = snap_lock(idx);
-    must_lock(lock);
-    uint64_t mr = most_recent_locked(idx, dataset_id);
-    bool after = mr != STM_SNAP_NO_PREV &&
-                 born_after_slot_locked(idx, find_slot_locked(idx, mr), birth_gen);
-    must_unlock(lock);
-    return after;
 }
 
 void stm_snapshot_index_note_retained(stm_snapshot_index *idx, bool node)
@@ -794,425 +572,429 @@ void stm_snapshot_index_note_retained(stm_snapshot_index *idx, bool node)
     if (!idx) return;
     must_lock(&idx->lock);
     if (node) idx->retained_nodes++;
-    else      idx->retained_blocks++;
+    else idx->retained_blocks++;
     must_unlock(&idx->lock);
 }
 
 void stm_snapshot_index_retained(const stm_snapshot_index *idx,
                                  uint64_t *out_blocks, uint64_t *out_nodes)
 {
-    if (!idx) return;
+    if (!idx || !out_blocks || !out_nodes) return;
     pthread_mutex_t *lock = snap_lock(idx);
     must_lock(lock);
-    if (out_blocks) *out_blocks = idx->retained_blocks;
-    if (out_nodes)  *out_nodes  = idx->retained_nodes;
+    *out_blocks = idx->retained_blocks;
+    *out_nodes  = idx->retained_nodes;
     must_unlock(lock);
 }
 
-stm_status stm_snapshot_index_overwrite_block(stm_snapshot_index *idx,
-                                                 uint64_t dataset_id,
-                                                 uint64_t paddr,
-                                                 bool *out_should_free) {
-    if (!idx || !out_should_free) return STM_EINVAL;
-    if (dataset_id == 0) return STM_EINVAL;
-    if (paddr == 0) return STM_EINVAL;  /* paddr=0 reserved sentinel */
-    *out_should_free = false;
+/* ---- Delete, and what it gives back. ---- */
 
-    must_lock(&idx->lock);
-
-    uint64_t mr = most_recent_locked(idx, dataset_id);
-    if (mr == STM_SNAP_NO_PREV) {
-        /* No PRESENT snap holds this paddr — caller frees directly per
-         * dead_list.tla::OverwriteBlock with most_recent_snap = 0. */
-        *out_should_free = true;
-        must_unlock(&idx->lock);
-        return STM_OK;
-    }
-
-    size_t s = find_slot_locked(idx, mr);
-    /* most_recent_locked returns only PRESENT slots; missing ⇒ corruption. */
-    if (s == (size_t)-1 || !idx->slots[s].present) {
-        must_unlock(&idx->lock);
-        return STM_ECORRUPT;
-    }
-
-    snapshot_slot *slot = &idx->slots[s];
-
-    /* R33 P2: single-ownership defense-in-depth. dead_list.tla
-     * requires that a paddr appears in at most one PRESENT snap's
-     * dead_list at any time. The alloc layer's live-tracking is the
-     * de-jure prevention (the same paddr is never re-issued while it
-     * remains on a dead-list); this scan catches caller bugs upstream
-     * before they corrupt the in-RAM index and surface only at the
-     * next mount via sp_validate_shadow. Bounded by total live dead
-     * entries (≤ STM_SNAP_DEAD_LIST_MAX × n_snaps). */
-    for (size_t k = 0; k < idx->slots_len; k++) {
-        const snapshot_slot *sk = &idx->slots[k];
-        if (!sk->present) continue;
-        for (size_t j = 0; j < sk->dead_count; j++) {
-            if (sk->dead_list[j] == paddr) {
-                must_unlock(&idx->lock);
-                return STM_EINVAL;
-            }
-        }
-    }
-
-    if (slot->dead_count >= STM_SNAP_DEAD_LIST_MAX) {
-        must_unlock(&idx->lock);
-        return STM_ENOSPC;
-    }
-
-    if (slot->dead_count == slot->dead_capacity) {
-        size_t new_cap = slot->dead_capacity == 0 ? 8u : slot->dead_capacity * 2u;
-        if (new_cap > STM_SNAP_DEAD_LIST_MAX) new_cap = STM_SNAP_DEAD_LIST_MAX;
-        uint64_t *new_buf = realloc(slot->dead_list,
-                                       new_cap * sizeof(uint64_t));
-        if (!new_buf) {
-            must_unlock(&idx->lock);
-            return STM_ENOMEM;
-        }
-        slot->dead_list     = new_buf;
-        slot->dead_capacity = new_cap;
-    }
-
-    slot->dead_list[slot->dead_count++] = paddr;
-    sp_touch_locked(idx, mr);
-    must_unlock(&idx->lock);
-    return STM_OK;
-}
-
-stm_status stm_snapshot_dead_list_count(const stm_snapshot_index *idx,
-                                           uint64_t snapshot_id,
-                                           size_t *out_count) {
-    if (!idx || !out_count) return STM_EINVAL;
-    pthread_mutex_t *lock = snap_lock(idx);
-    must_lock(lock);
+static stm_status delete_refused_locked(stm_snapshot_index *idx,
+                                        uint64_t snapshot_id, size_t *out_slot)
+{
     size_t s = find_slot_locked(idx, snapshot_id);
-    if (s == (size_t)-1 || !idx->slots[s].present) {
-        must_unlock(lock);
-        return STM_ENOENT;
+    if (s == (size_t)-1 || !idx->slots[s].present) return STM_ENOENT;
+    if (idx->slots[s].e.hold_count > 0 || idx->slots[s].e.long_holds > 0)
+        return STM_EBUSY;
+    if (idx->clone_check_cb) {
+        /* clone.tla::SnapWithClonesUndeletable. The check takes the dataset
+         * index's lock, so this one is let go for it. */
+        stm_snapshot_clone_check_cb cb = idx->clone_check_cb;
+        void *cb_ctx = idx->clone_check_ctx;
+        must_unlock(&idx->lock);
+        const bool cloned = cb(snapshot_id, cb_ctx);
+        must_lock(&idx->lock);
+        if (cloned) return STM_EBUSY;
+        s = find_slot_locked(idx, snapshot_id);
+        if (s == (size_t)-1 || !idx->slots[s].present) return STM_ENOENT;
+        if (idx->slots[s].e.hold_count > 0 || idx->slots[s].e.long_holds > 0)
+            return STM_EBUSY;
     }
-    *out_count = idx->slots[s].dead_count;
-    must_unlock(lock);
+    *out_slot = s;
     return STM_OK;
 }
 
-/* 9.7-impl-4c-iii: non-destructive read of a PRESENT snapshot's paddr
- * dead-list — returns a malloc'd copy of the contents. Caller frees.
- * Same lock + lookup posture as _count; the empty dead-list returns
- * STM_OK with *out_paddrs = NULL + *out_count = 0. */
-stm_status stm_snapshot_dead_list_get(stm_snapshot_index *idx,
+/* The next snapshot's link goes past this one. */
+static void slot_absent_locked(stm_snapshot_index *idx, size_t s)
+{
+    snapshot_slot *slot = &idx->slots[s];
+    for (size_t i = 0; i < idx->slots_len; i++) {
+        snapshot_slot *next = &idx->slots[i];
+        if (!next->present || next->e.prev_snap_id != slot->e.snapshot_id)
+            continue;
+        next->e.prev_snap_id = slot->e.prev_snap_id;
+        sp_touch_locked(idx, next->e.snapshot_id);
+    }
+    slot->present = false;
+    slot->claimed = false;
+    sp_touch_locked(idx, slot->e.snapshot_id);
+}
+
+stm_status stm_snapshot_delete(stm_snapshot_index *idx, uint64_t snapshot_id)
+{
+    if (!idx) return STM_EINVAL;
+    must_lock(&idx->lock);
+    size_t s = 0;
+    stm_status st = delete_refused_locked(idx, snapshot_id, &s);
+    if (st == STM_OK) {
+        slot_absent_locked(idx, s);
+        idx->slots[s].at_kind = STM_DEAD_NODE;
+        idx->slots[s].at_died = idx->slots[s].e.extent_txg;
+    }
+    must_unlock(&idx->lock);
+    return st;
+}
+
+stm_status stm_snapshot_forget_past_rollback(stm_snapshot_index *idx,
+                                             uint64_t snapshot_id)
+{
+    if (!idx) return STM_EINVAL;
+    must_lock(&idx->lock);
+    size_t s = 0;
+    stm_status st = delete_refused_locked(idx, snapshot_id, &s);
+    if (st == STM_OK) slot_absent_locked(idx, s);
+    must_unlock(&idx->lock);
+    return st;
+}
+
+/* The allocators are reached through the sync handle, whose lock a drop holds
+ * on its way in here: so without this one. */
+static void give_back(stm_snapshot_index *idx, const stm_dead_entry *e, size_t n,
+                      uint64_t born_lo, const stm_snapshot_reclaim_ops *ops,
+                      void *ctx)
+{
+    must_unlock(&idx->lock);
+    for (size_t i = 0; i < n; i++) {
+        if (e[i].born < born_lo) continue;
+        switch (e[i].kind) {
+        case STM_DEAD_NODE:  ops->free_node(ctx, e[i].paddr);  break;
+        case STM_DEAD_BLOCK: ops->free_block(ctx, e[i].paddr); break;
+        default:
+            for (uint64_t k = 0; k < e[i].count; k++)
+                ops->deref_cold(ctx, e[i].hash);
+            break;
+        }
+    }
+    must_lock(&idx->lock);
+}
+
+/* What slot `i` still owes of its present kind: dead_tree.tla's Range, from the
+ * cursor on. The neighbours are asked for at each step, since they change. */
+static stm_dead_range owed_locked(const stm_snapshot_index *idx, size_t i)
+{
+    const snapshot_slot *me = &idx->slots[i];
+    const snapshot_slot *older = neighbour_locked(idx, i, false);
+    const snapshot_slot *newer = neighbour_locked(idx, i, true);
+    stm_dead_range r = {
+        .kind = me->at_kind, .dataset_id = me->e.dataset_id,
+        .died_lo = me->at_died, .died_hi = UINT64_MAX,
+        .born_lo = older ? older->e.extent_txg : 0u,
+    };
+    if (newer) r.died_hi = newer->e.extent_txg - 1u;
+    return r;
+}
+
+static void owes_from_locked(stm_snapshot_index *idx, size_t i, uint8_t kind,
+                             uint64_t died)
+{
+    snapshot_slot *s = &idx->slots[i];
+    if (s->at_kind == kind && s->at_died == died) return;
+    s->at_kind = kind;
+    s->at_died = died;
+    sp_touch_locked(idx, s->e.snapshot_id);
+}
+
+static stm_status collect_slot_locked(stm_snapshot_index *idx, size_t i,
+                                      const stm_snapshot_reclaim_ops *ops,
+                                      void *ctx, uint64_t *left, uint64_t *freed)
+{
+    while (idx->slots[i].at_kind != 0 && *left > 0) {
+        const stm_dead_range r = owed_locked(idx, i);
+        stm_dead_place at;
+        stm_dead_place_first(&r, &at);
+        stm_dead_entry batch[SP_BATCH];
+        size_t n = 0, took = 0;
+        const uint64_t most = 1u + *left / SP_SEEK_COST;
+        uint64_t seeks = most;
+        stm_status s = stm_dead_tree_read(&idx->dead, &r, &at, &seeks,
+                                          &idx->unread, batch,
+                                          *left < SP_BATCH ? *left : SP_BATCH, &n);
+        if (s != STM_OK) return s;
+        while (took < n) {
+            s = stm_dead_tree_take(&idx->dead, &batch[took]);
+            if (s != STM_OK) break;
+            took++;
+        }
+        if (s != STM_OK)
+            owes_from_locked(idx, i, r.kind, batch[took].died);
+        else if (!at.end)
+            owes_from_locked(idx, i, r.kind, stm_dead_place_died(&at));
+        else if (r.kind != STM_DEAD_COLD)
+            owes_from_locked(idx, i, (uint8_t)(r.kind + 1u),
+                             idx->slots[i].e.extent_txg);
+        else
+            owes_from_locked(idx, i, 0u, 0u);
+        const uint64_t cost = took + (most - seeks) * SP_SEEK_COST;
+        *left  -= cost < *left ? cost : *left;
+        *freed += took;
+        give_back(idx, batch, took, 0u, ops, ctx);
+        if (s != STM_OK) return s;
+    }
+    return STM_OK;
+}
+
+stm_status stm_snapshot_collect(stm_snapshot_index *idx, uint64_t most,
+                                const stm_snapshot_reclaim_ops *ops, void *ctx,
+                                uint64_t *out_freed)
+{
+    if (!idx || !ops) return STM_EINVAL;
+    uint64_t left = most, freed = 0;
+    stm_status first = STM_OK;
+    must_lock(&idx->lock);
+    /* One that cannot go on does not stand in the way of the others. */
+    for (size_t i = 0; i < idx->slots_len && left > 0; i++) {
+        stm_status s = collect_slot_locked(idx, i, ops, ctx, &left, &freed);
+        if (first == STM_OK) first = s;
+    }
+    must_unlock(&idx->lock);
+    if (out_freed) *out_freed = freed;
+    return first;
+}
+
+bool stm_snapshot_index_owes(const stm_snapshot_index *idx)
+{
+    if (!idx) return false;
+    pthread_mutex_t *lock = snap_lock(idx);
+    must_lock(lock);
+    bool owes = false;
+    for (size_t i = 0; i < idx->slots_len && !owes; i++)
+        owes = idx->slots[i].at_kind != 0;
+    must_unlock(lock);
+    return owes;
+}
+
+/* ---- Rollback. ---- */
+
+static const uint8_t g_kinds[] = { STM_DEAD_NODE, STM_DEAD_BLOCK, STM_DEAD_COLD };
+
+/* Every entry of the dataset that died since slot `s`'s capture: its own list
+ * and every newer snapshot's. `ops` NULL: only counted. */
+static stm_status rollback_pass_locked(stm_snapshot_index *idx, size_t s,
+                                       const stm_snapshot_reclaim_ops *ops,
+                                       void *ctx, uint64_t *n_entries)
+{
+    const uint64_t txg = idx->slots[s].e.extent_txg;
+    stm_dead_range r = { .dataset_id = idx->slots[s].e.dataset_id,
+                         .died_lo = txg, .died_hi = UINT64_MAX };
+    for (size_t k = 0; k < sizeof g_kinds; k++) {
+        r.kind = g_kinds[k];
+        stm_dead_place at;
+        stm_dead_place_first(&r, &at);
+        while (!at.end) {
+            stm_dead_entry batch[SP_BATCH];
+            size_t n = 0;
+            uint64_t seeks = 1u;
+            stm_status st = stm_dead_tree_read(&idx->dead, &r, &at, &seeks, NULL,
+                                               batch, SP_BATCH, &n);
+            for (size_t i = 0; ops && st == STM_OK && i < n; i++)
+                st = stm_dead_tree_take(&idx->dead, &batch[i]);
+            if (st != STM_OK) return st;
+            *n_entries += n;
+            /* Older than the capture: in its view, and live again. */
+            if (ops) give_back(idx, batch, n, txg, ops, ctx);
+        }
+    }
+    return STM_OK;
+}
+
+stm_status stm_snapshot_rollback_measure(stm_snapshot_index *idx,
                                          uint64_t snapshot_id,
-                                         uint64_t **out_paddrs,
-                                         size_t *out_count) {
-    if (!idx || !out_paddrs || !out_count) return STM_EINVAL;
-    if (snapshot_id == 0) return STM_EINVAL;
-    *out_paddrs = NULL;
-    *out_count  = 0;
-
+                                         uint64_t *out_entries)
+{
+    if (!idx || !out_entries) return STM_EINVAL;
+    *out_entries = 0;
     must_lock(&idx->lock);
-    size_t s = find_slot_locked(idx, snapshot_id);
+    const size_t s = find_slot_locked(idx, snapshot_id);
+    stm_status st = s == (size_t)-1 || !idx->slots[s].present
+        ? STM_ENOENT : rollback_pass_locked(idx, s, NULL, NULL, out_entries);
+    must_unlock(&idx->lock);
+    return st;
+}
+
+stm_status stm_snapshot_rollback_lists(stm_snapshot_index *idx,
+                                       uint64_t snapshot_id,
+                                       const stm_snapshot_reclaim_ops *ops,
+                                       void *ctx)
+{
+    if (!idx || !ops) return STM_EINVAL;
+    uint64_t n = 0;
+    must_lock(&idx->lock);
+    const size_t s = find_slot_locked(idx, snapshot_id);
+    stm_status st = s == (size_t)-1 || !idx->slots[s].present
+        ? STM_ENOENT : rollback_pass_locked(idx, s, ops, ctx, &n);
+    /* What a deleted snapshot newer than the target owed went with the rest. */
+    for (size_t i = 0; st == STM_OK && i < idx->slots_len; i++) {
+        if (idx->slots[i].e.dataset_id == idx->slots[s].e.dataset_id &&
+            idx->slots[i].e.snapshot_id > snapshot_id)
+            owes_from_locked(idx, i, 0u, 0u);
+    }
+    must_unlock(&idx->lock);
+    return st;
+}
+
+/* ---- What tests ask. ---- */
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+/* The list of `snapshot_id` in one kind: what died since its capture and before
+ * the next one's. *out is the caller's; each cold record counts. */
+static stm_status list_for_test(stm_snapshot_index *idx, uint64_t snapshot_id,
+                                uint8_t kind, stm_dead_entry **out, size_t *out_n)
+{
+    if (!idx || snapshot_id == 0 || !out_n) return STM_EINVAL;
+    *out_n = 0;
+    stm_dead_entry *all = NULL;
+    must_lock(&idx->lock);
+    const size_t s = find_slot_locked(idx, snapshot_id);
     if (s == (size_t)-1 || !idx->slots[s].present) {
         must_unlock(&idx->lock);
         return STM_ENOENT;
     }
-    const snapshot_slot *slot = &idx->slots[s];
-    size_t n = slot->dead_count;
-    if (n == 0) {
-        must_unlock(&idx->lock);
-        return STM_OK;
+    const snapshot_slot *newer = neighbour_locked(idx, s, true);
+    const stm_dead_range r = {
+        .kind = kind, .dataset_id = idx->slots[s].e.dataset_id,
+        .died_lo = idx->slots[s].e.extent_txg,
+        .died_hi = newer ? newer->e.extent_txg - 1u : UINT64_MAX,
+    };
+    stm_dead_place at;
+    stm_dead_place_first(&r, &at);
+    stm_status st = STM_OK;
+    while (st == STM_OK && !at.end) {
+        stm_dead_entry batch[SP_BATCH];
+        size_t n = 0;
+        uint64_t seeks = 1u;
+        st = stm_dead_tree_read(&idx->dead, &r, &at, &seeks, NULL, batch,
+                                SP_BATCH, &n);
+        for (size_t i = 0; st == STM_OK && i < n; i++) {
+            const uint64_t c = batch[i].count;
+            stm_dead_entry *more = realloc(all, (*out_n + c) * sizeof *all);
+            if (!more) { st = STM_ENOMEM; break; }
+            all = more;
+            for (uint64_t k = 0; k < c; k++) all[(*out_n)++] = batch[i];
+        }
     }
-    uint64_t *buf = malloc(n * sizeof *buf);
-    if (!buf) {
-        must_unlock(&idx->lock);
-        return STM_ENOMEM;
-    }
-    memcpy(buf, slot->dead_list, n * sizeof *buf);
-    *out_paddrs = buf;
-    *out_count  = n;
     must_unlock(&idx->lock);
-    return STM_OK;
+    if (st != STM_OK || !out) {
+        free(all);
+        all = NULL;
+        if (st != STM_OK) *out_n = 0;
+    }
+    if (out) *out = all;
+    return st;
 }
 
-/* 9.7-impl-2-routing: mirror of stm_snapshot_index_overwrite_block for
- * the bootstrap allocator class. Same semantics + same defense-in-depth
- * single-ownership scan + same caps, but the entry lands in
- * boot_dead_list[] instead of dead_list[]. */
-stm_status stm_snapshot_index_overwrite_bootstrap_block(
-    stm_snapshot_index *idx,
-    uint64_t dataset_id,
-    uint64_t paddr,
-    bool *out_should_free) {
-    if (!idx || !out_should_free) return STM_EINVAL;
-    if (dataset_id == 0) return STM_EINVAL;
-    if (paddr == 0) return STM_EINVAL;
-    *out_should_free = false;
-
-    must_lock(&idx->lock);
-
-    uint64_t mr = most_recent_locked(idx, dataset_id);
-    if (mr == STM_SNAP_NO_PREV) {
-        /* No PRESENT snap → caller frees directly via stm_bootstrap_free. */
-        *out_should_free = true;
-        must_unlock(&idx->lock);
-        return STM_OK;
+static stm_status paddrs_for_test(stm_snapshot_index *idx, uint64_t snapshot_id,
+                                  uint8_t kind, uint64_t **out, size_t *out_n)
+{
+    if (!out || !out_n) return STM_EINVAL;
+    *out = NULL;
+    stm_dead_entry *e = NULL;
+    stm_status s = list_for_test(idx, snapshot_id, kind, &e, out_n);
+    if (s == STM_OK && *out_n > 0) {
+        *out = malloc(*out_n * sizeof **out);
+        for (size_t i = 0; *out && i < *out_n; i++) (*out)[i] = e[i].paddr;
+        if (!*out) s = STM_ENOMEM;
     }
-
-    size_t s = find_slot_locked(idx, mr);
-    if (s == (size_t)-1 || !idx->slots[s].present) {
-        must_unlock(&idx->lock);
-        return STM_ECORRUPT;
-    }
-
-    snapshot_slot *slot = &idx->slots[s];
-
-    /* R33 P2 single-ownership defense (mirror): a bootstrap paddr in
-     * one PRESENT snap's boot_dead_list cannot appear in another's.
-     * Scoped to the boot-tier; alloc-tier collisions are intentionally
-     * permitted (different allocators may produce the same bit pattern;
-     * the allocator class is the resolver). */
-    for (size_t k = 0; k < idx->slots_len; k++) {
-        const snapshot_slot *sk = &idx->slots[k];
-        if (!sk->present) continue;
-        for (size_t j = 0; j < sk->boot_dead_count; j++) {
-            if (sk->boot_dead_list[j] == paddr) {
-                must_unlock(&idx->lock);
-                return STM_EINVAL;
-            }
-        }
-    }
-
-    if (slot->boot_dead_count >= STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX) {
-        must_unlock(&idx->lock);
-        return STM_ENOSPC;
-    }
-
-    if (slot->boot_dead_count == slot->boot_dead_capacity) {
-        size_t new_cap = slot->boot_dead_capacity == 0
-                            ? 8u
-                            : slot->boot_dead_capacity * 2u;
-        if (new_cap > STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX) {
-            new_cap = STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX;
-        }
-        uint64_t *new_buf = realloc(slot->boot_dead_list,
-                                       new_cap * sizeof(uint64_t));
-        if (!new_buf) {
-            must_unlock(&idx->lock);
-            return STM_ENOMEM;
-        }
-        slot->boot_dead_list     = new_buf;
-        slot->boot_dead_capacity = new_cap;
-    }
-
-    slot->boot_dead_list[slot->boot_dead_count++] = paddr;
-    sp_touch_locked(idx, mr);
-    must_unlock(&idx->lock);
-    return STM_OK;
+    free(e);
+    return s;
 }
 
-stm_status stm_snapshot_bootstrap_dead_list_count(
-    const stm_snapshot_index *idx,
-    uint64_t snapshot_id,
-    size_t *out_count) {
-    if (!idx || !out_count) return STM_EINVAL;
-    pthread_mutex_t *lock = snap_lock(idx);
-    must_lock(lock);
-    size_t s = find_slot_locked(idx, snapshot_id);
-    if (s == (size_t)-1 || !idx->slots[s].present) {
-        must_unlock(lock);
-        return STM_ENOENT;
-    }
-    *out_count = idx->slots[s].boot_dead_count;
-    must_unlock(lock);
-    return STM_OK;
+stm_status stm_snapshot_dead_list_count(stm_snapshot_index *idx,
+                                        uint64_t snapshot_id, size_t *out_count)
+{
+    return list_for_test(idx, snapshot_id, STM_DEAD_BLOCK, NULL, out_count);
 }
 
-/* 9.7-impl-4c-iii: non-destructive read of a PRESENT snapshot's
- * bootstrap (engine NODE) dead-list. Mirror of dead_list_get for the
- * boot tier. */
+stm_status stm_snapshot_dead_list_get(stm_snapshot_index *idx,
+                                      uint64_t snapshot_id, uint64_t **out_paddrs,
+                                      size_t *out_count)
+{
+    return paddrs_for_test(idx, snapshot_id, STM_DEAD_BLOCK, out_paddrs, out_count);
+}
+
+stm_status stm_snapshot_bootstrap_dead_list_count(stm_snapshot_index *idx,
+                                                  uint64_t snapshot_id,
+                                                  size_t *out_count)
+{
+    return list_for_test(idx, snapshot_id, STM_DEAD_NODE, NULL, out_count);
+}
+
 stm_status stm_snapshot_bootstrap_dead_list_get(stm_snapshot_index *idx,
-                                                   uint64_t snapshot_id,
-                                                   uint64_t **out_paddrs,
-                                                   size_t *out_count) {
-    if (!idx || !out_paddrs || !out_count) return STM_EINVAL;
-    if (snapshot_id == 0) return STM_EINVAL;
-    *out_paddrs = NULL;
-    *out_count  = 0;
-
-    must_lock(&idx->lock);
-    size_t s = find_slot_locked(idx, snapshot_id);
-    if (s == (size_t)-1 || !idx->slots[s].present) {
-        must_unlock(&idx->lock);
-        return STM_ENOENT;
-    }
-    const snapshot_slot *slot = &idx->slots[s];
-    size_t n = slot->boot_dead_count;
-    if (n == 0) {
-        must_unlock(&idx->lock);
-        return STM_OK;
-    }
-    uint64_t *buf = malloc(n * sizeof *buf);
-    if (!buf) {
-        must_unlock(&idx->lock);
-        return STM_ENOMEM;
-    }
-    memcpy(buf, slot->boot_dead_list, n * sizeof *buf);
-    *out_paddrs = buf;
-    *out_count  = n;
-    must_unlock(&idx->lock);
-    return STM_OK;
+                                                uint64_t snapshot_id,
+                                                uint64_t **out_paddrs,
+                                                size_t *out_count)
+{
+    return paddrs_for_test(idx, snapshot_id, STM_DEAD_NODE, out_paddrs, out_count);
 }
 
-/* P7-CAS-4c: route a dropped COLD-extent record to the most-recent
- * snap's cold-dead-list. See header for full contract.
- *
- * Realizes dead_list.tla::OverwriteCold at the C-impl boundary —
- * combines with stm_cas_deref (called by caller when out_should_deref =
- * true) to satisfy ColdExtentsTrackedSomewhere across the COW + snap-
- * delete lifecycle. */
-stm_status stm_snapshot_index_overwrite_cold_block(stm_snapshot_index *idx,
-                                                      uint64_t dataset_id,
-                                                      const uint8_t content_hash[STM_SNAP_HASH_LEN],
-                                                      bool *out_should_deref) {
-    if (!idx || !out_should_deref) return STM_EINVAL;
-    if (dataset_id == 0) return STM_EINVAL;
-    if (!content_hash) return STM_EINVAL;
-    /* Reject all-zero hash (CAS sentinel). */
-    bool any_nonzero = false;
-    for (size_t k = 0; k < STM_SNAP_HASH_LEN; k++) {
-        if (content_hash[k] != 0) { any_nonzero = true; break; }
-    }
-    if (!any_nonzero) return STM_EINVAL;
-    *out_should_deref = false;
-
-    must_lock(&idx->lock);
-
-    uint64_t mr = most_recent_locked(idx, dataset_id);
-    if (mr == STM_SNAP_NO_PREV) {
-        /* No PRESENT snap holds this hash — caller derefs directly per
-         * dead_list.tla::OverwriteCold with most_recent_snap = 0. */
-        *out_should_deref = true;
-        must_unlock(&idx->lock);
-        return STM_OK;
-    }
-
-    size_t s = find_slot_locked(idx, mr);
-    if (s == (size_t)-1 || !idx->slots[s].present) {
-        must_unlock(&idx->lock);
-        return STM_ECORRUPT;
-    }
-
-    snapshot_slot *slot = &idx->slots[s];
-
-    /* R54 P1-1 fix: NO within-snap dedup-defense scan for cold hashes.
-     *
-     * The paddr-tier OverwriteBlock scans for duplicate paddrs (R33
-     * P2) because paddrs are unique-owned — the alloc layer's live-
-     * tracking guarantees a paddr in any snap's dead-list cannot
-     * also be live, so a re-route of the same paddr is a caller bug.
-     *
-     * Cold-extent hashes are NOT unique-owned. Distinct cold extents
-     * at distinct (ds, ino, off, len) coordinates legitimately share
-     * a content_hash (intra-file dedup, cross-file dedup, FastCDC
-     * sub-chunking with shared content). When a single COW operation
-     * drops MULTIPLE cold records sharing a hash (e.g., overwriting
-     * a whole file post-migrate-with-intra-file-dedup), the post-
-     * deref bookend calls overwrite_cold_block once per record. A
-     * dedup-defense scan would reject the second-and-later calls,
-     * silently losing CAS-deref obligations and leaving the chunk
-     * unreclaimable.
-     *
-     * The cold-dead-list is therefore a MULTISET of hashes — each
-     * entry represents one distinct cold-record-drop's deref
-     * obligation. dead_list.tla::ColdSingleOwnership is at the
-     * cold-extent-ID level, not the hash level; the multiset shape
-     * exactly matches the spec's `snap_cold_dead[s] \subseteq
-     * ColdExtentIds` semantics. */
-
-    if (slot->cold_dead_count >= STM_SNAP_COLD_DEAD_LIST_MAX) {
-        must_unlock(&idx->lock);
-        return STM_ENOSPC;
-    }
-
-    if (slot->cold_dead_count == slot->cold_dead_capacity) {
-        size_t new_cap = slot->cold_dead_capacity == 0
-                            ? 8u : slot->cold_dead_capacity * 2u;
-        if (new_cap > STM_SNAP_COLD_DEAD_LIST_MAX) {
-            new_cap = STM_SNAP_COLD_DEAD_LIST_MAX;
-        }
-        uint8_t *new_buf = realloc(slot->cold_dead_list,
-                                      new_cap * STM_SNAP_HASH_LEN);
-        if (!new_buf) {
-            must_unlock(&idx->lock);
-            return STM_ENOMEM;
-        }
-        slot->cold_dead_list     = new_buf;
-        slot->cold_dead_capacity = new_cap;
-    }
-
-    memcpy(slot->cold_dead_list + slot->cold_dead_count * STM_SNAP_HASH_LEN,
-            content_hash, STM_SNAP_HASH_LEN);
-    slot->cold_dead_count++;
-    sp_touch_locked(idx, mr);
-    must_unlock(&idx->lock);
-    return STM_OK;
+stm_status stm_snapshot_cold_dead_list_count(stm_snapshot_index *idx,
+                                             uint64_t snapshot_id,
+                                             size_t *out_count)
+{
+    return list_for_test(idx, snapshot_id, STM_DEAD_COLD, NULL, out_count);
 }
 
-stm_status stm_snapshot_cold_dead_list_count(const stm_snapshot_index *idx,
-                                                 uint64_t snapshot_id,
-                                                 size_t *out_count) {
-    if (!idx || !out_count) return STM_EINVAL;
-    /* R54 P3-3: snapshot_id == 0 is the pool sentinel, never a valid snap. */
-    if (snapshot_id == 0) return STM_EINVAL;
-    pthread_mutex_t *lock = snap_lock(idx);
-    must_lock(lock);
-    size_t s = find_slot_locked(idx, snapshot_id);
-    if (s == (size_t)-1 || !idx->slots[s].present) {
-        must_unlock(lock);
-        return STM_ENOENT;
-    }
-    *out_count = idx->slots[s].cold_dead_count;
-    must_unlock(lock);
-    return STM_OK;
-}
-
-/* 9.7-impl-4c-iii: non-destructive read of a PRESENT snapshot's
- * cold-tier (CAS-class) dead-list. Hashes are packed in a buffer of
- * `*out_count * STM_SNAP_HASH_LEN` bytes — same layout as
- * `stm_snapshot_delete`'s `out_freed_cold_hashes` (the destructive
- * sibling). The list is a MULTISET; a hash may legitimately repeat. */
 stm_status stm_snapshot_cold_dead_list_get(stm_snapshot_index *idx,
-                                              uint64_t snapshot_id,
-                                              uint8_t **out_hashes,
-                                              size_t *out_count) {
-    if (!idx || !out_hashes || !out_count) return STM_EINVAL;
-    if (snapshot_id == 0) return STM_EINVAL;
+                                           uint64_t snapshot_id,
+                                           uint8_t **out_hashes,
+                                           size_t *out_count)
+{
+    if (!out_hashes || !out_count) return STM_EINVAL;
     *out_hashes = NULL;
-    *out_count  = 0;
-
-    must_lock(&idx->lock);
-    size_t s = find_slot_locked(idx, snapshot_id);
-    if (s == (size_t)-1 || !idx->slots[s].present) {
-        must_unlock(&idx->lock);
-        return STM_ENOENT;
+    stm_dead_entry *e = NULL;
+    stm_status s = list_for_test(idx, snapshot_id, STM_DEAD_COLD, &e, out_count);
+    if (s == STM_OK && *out_count > 0) {
+        *out_hashes = malloc(*out_count * STM_SNAP_HASH_LEN);
+        for (size_t i = 0; *out_hashes && i < *out_count; i++)
+            memcpy(*out_hashes + i * STM_SNAP_HASH_LEN, e[i].hash,
+                   STM_SNAP_HASH_LEN);
+        if (!*out_hashes) s = STM_ENOMEM;
     }
-    const snapshot_slot *slot = &idx->slots[s];
-    size_t n = slot->cold_dead_count;
-    if (n == 0) {
-        must_unlock(&idx->lock);
-        return STM_OK;
-    }
-    uint8_t *buf = malloc(n * STM_SNAP_HASH_LEN);
-    if (!buf) {
-        must_unlock(&idx->lock);
-        return STM_ENOMEM;
-    }
-    memcpy(buf, slot->cold_dead_list, n * STM_SNAP_HASH_LEN);
-    *out_hashes = buf;
-    *out_count  = n;
-    must_unlock(&idx->lock);
-    return STM_OK;
+    free(e);
+    return s;
 }
+
+void stm_snapshot_lists_fail_for_test(stm_snapshot_index *idx, stm_status put,
+                                      stm_status read)
+{
+    must_lock(&idx->lock);
+    idx->dead.fail_next_put  = put;
+    idx->dead.fail_next_read = read;
+    must_unlock(&idx->lock);
+}
+
+uint64_t stm_snapshot_lists_reserves_for_test(stm_snapshot_index *idx)
+{
+    must_lock(&idx->lock);
+    const uint64_t n = idx->dead.eng
+        ? stm_btree_engine_take_commit_reserves_for_test(idx->dead.eng) : 0u;
+    must_unlock(&idx->lock);
+    return n;
+}
+
+stm_status stm_snapshot_owed_for_test(stm_snapshot_index *idx,
+                                      uint64_t snapshot_id, uint8_t *out_kind,
+                                      uint64_t *out_died)
+{
+    must_lock(&idx->lock);
+    const size_t s = find_slot_locked(idx, snapshot_id);
+    if (s != (size_t)-1) {
+        *out_kind = idx->slots[s].at_kind;
+        *out_died = idx->slots[s].at_died;
+    }
+    must_unlock(&idx->lock);
+    return s == (size_t)-1 ? STM_ENOENT : STM_OK;
+}
+#endif /* STRATUM_BUILD_TESTING_HOOKS */
 
 void stm_snapshot_index_set_clone_check_cb(stm_snapshot_index *idx,
                                               stm_snapshot_clone_check_cb cb,
@@ -1424,19 +1206,6 @@ stm_status stm_snapshot_dataset_count(const stm_snapshot_index *idx,
     return STM_OK;
 }
 
-stm_status stm_snapshot_has_older(const stm_snapshot_index *idx,
-                                  uint64_t snapshot_id, bool *out_older) {
-    if (!idx || !out_older) return STM_EINVAL;
-    *out_older = false;
-    pthread_mutex_t *lock = snap_lock(idx);
-    must_lock(lock);
-    const size_t s = find_slot_locked(idx, snapshot_id);
-    const bool there = s != (size_t)-1 && idx->slots[s].present;
-    if (there) *out_older = older_neighbour_locked(idx, s) != (size_t)-1;
-    must_unlock(lock);
-    return there ? STM_OK : STM_ENOENT;
-}
-
 stm_status stm_snapshot_most_recent(const stm_snapshot_index *idx,
                                        uint64_t dataset_id,
                                        uint64_t *out_id) {
@@ -1522,289 +1291,137 @@ stm_status stm_snapshot_iter(const stm_snapshot_index *idx,
  * Persistence (P6-persist).
  *
  * One tree under ub_snap_root, the image of the slots (tree_image.h), keyed
- * by be64 snapshot_id (≥ 1). A record with long dead lists is too large for a
- * leaf, and the engine puts it in blocks of its own (16 KiB at most here).
+ * by be64 snapshot_id (≥ 1). Key 0 holds the root of the dead tree, so that
+ * the checksum over the snapshots covers what only they name.
  * ========================================================================= */
 
-static size_t sp_encode_value(const snapshot_slot *s,
-                                 uint8_t out[SP_VAL_MAX]) {
-    le64 ds   = stm_store_le64(s->e.dataset_id);
-    le64 trp  = stm_store_le64(s->e.tree_root_paddr);
-    le64 ctxg = stm_store_le64(s->e.created_txg);
-    le64 etxg = stm_store_le64(s->e.extent_txg);
-    le64 prev = stm_store_le64(s->e.prev_snap_id);
-    le32 hc   = stm_store_le32(s->e.hold_count);
-    le32 fl   = stm_store_le32(s->e.flags);
-    le16 nl   = stm_store_le16((uint16_t)s->e.name_len);
-
-    memcpy(out + 0,  ds.v,   8);
-    memcpy(out + 8,  trp.v,  8);
-    memcpy(out + 16, ctxg.v, 8);
-    memcpy(out + 24, etxg.v, 8);
-    memcpy(out + 32, prev.v, 8);
-    memcpy(out + 40, hc.v,   4);
-    memcpy(out + 44, fl.v,   4);
-    memcpy(out + 48, nl.v,   2);
-    /* out[50..52) is pad; zero. */
-    out[50] = 0; out[51] = 0;
-    /* 9.7-impl-3 v32: root_gen (@52) + root_csum[32] (@60) — the
-     * captured per-dataset engine root triple, opaque metadata. */
-    le64 rg = stm_store_le64(s->e.root_gen);
-    memcpy(out + 52, rg.v, 8);
+static size_t sp_encode_value(const snapshot_slot *s, uint8_t out[SP_VAL_MAX])
+{
+    memset(out, 0, SP_VAL_FIXED);
+    le64 q;
+    le32 d;
+    const uint64_t at8[] = { s->e.dataset_id, s->e.tree_root_paddr,
+                             s->e.created_txg, s->e.extent_txg,
+                             s->e.prev_snap_id };
+    for (size_t i = 0; i < 5u; i++) {
+        q = stm_store_le64(at8[i]);
+        memcpy(out + 8u * i, q.v, 8);
+    }
+    d = stm_store_le32(s->e.hold_count);
+    memcpy(out + 40, d.v, 4);
+    d = stm_store_le32(s->e.flags);
+    memcpy(out + 44, d.v, 4);
+    const le16 nl = stm_store_le16((uint16_t)s->e.name_len);
+    memcpy(out + 48, nl.v, 2);
+    out[50] = s->at_kind;
+    q = stm_store_le64(s->e.root_gen);
+    memcpy(out + 52, q.v, 8);
     memcpy(out + 60, s->e.root_csum, 32);
-    if (s->e.name_len > 0) {
-        memcpy(out + SP_VAL_FIXED, s->e.name, s->e.name_len);
-    }
-
-    /* P6-deadlist tail: dead_count then dead_paddrs[]. */
-    size_t tail_off = (size_t)SP_VAL_FIXED + s->e.name_len;
-    le32 dc = stm_store_le32((uint32_t)s->dead_count);
-    memcpy(out + tail_off, dc.v, 4);
-    tail_off += SP_DEAD_TAIL_FIXED;
-    for (size_t i = 0; i < s->dead_count; i++) {
-        le64 p = stm_store_le64(s->dead_list[i]);
-        memcpy(out + tail_off, p.v, 8);
-        tail_off += SP_DEAD_PADDR_BYTES;
-    }
-
-    /* P7-CAS-4c v19 tail: cold_dead_count then cold_dead_hashes[].
-     * Each hash is 32 bytes verbatim — content_hash is opaque BLAKE3
-     * output, not endian-converted. */
-    le32 cdc = stm_store_le32((uint32_t)s->cold_dead_count);
-    memcpy(out + tail_off, cdc.v, 4);
-    tail_off += SP_COLD_TAIL_FIXED;
-    if (s->cold_dead_count > 0 && s->cold_dead_list != NULL) {
-        memcpy(out + tail_off, s->cold_dead_list,
-                s->cold_dead_count * SP_COLD_HASH_BYTES);
-    }
-    tail_off += (size_t)s->cold_dead_count * SP_COLD_HASH_BYTES;
-
-    /* 9.7-impl-2-routing v30→v31 tail: boot_dead_count then
-     * boot_dead_paddrs[]. Each paddr is an engine NODE allocated via
-     * stm_bootstrap_reserve; snap-delete routes through
-     * stm_bootstrap_free per device, NOT stm_alloc_free. */
-    le32 bdc = stm_store_le32((uint32_t)s->boot_dead_count);
-    memcpy(out + tail_off, bdc.v, 4);
-    tail_off += SP_BOOT_TAIL_FIXED;
-    for (size_t i = 0; i < s->boot_dead_count; i++) {
-        le64 p = stm_store_le64(s->boot_dead_list[i]);
-        memcpy(out + tail_off, p.v, 8);
-        tail_off += SP_BOOT_PADDR_BYTES;
-    }
-    return tail_off;
+    q = stm_store_le64(s->at_died);
+    memcpy(out + 92, q.v, 8);
+    memcpy(out + SP_VAL_FIXED, s->e.name, s->e.name_len);
+    return SP_VAL_FIXED + s->e.name_len;
 }
 
-static stm_status sp_decode_value(uint64_t id, const uint8_t *in,
-                                     size_t in_len, snapshot_slot *out_slot) {
+static uint64_t sp_get64(const uint8_t *in)
+{
+    le64 q;
+    memcpy(q.v, in, 8);
+    return stm_load_le64(q);
+}
+
+static uint32_t sp_get32(const uint8_t *in)
+{
+    le32 d;
+    memcpy(d.v, in, 4);
+    return stm_load_le32(d);
+}
+
+static stm_status sp_decode_value(uint64_t id, const uint8_t *in, size_t in_len,
+                                  snapshot_slot *out)
+{
     if (in_len < SP_VAL_FIXED) return STM_ECORRUPT;
-
-    le64 ds, trp, ctxg, etxg, prev, rg;
-    le32 hc, fl;
     le16 nl;
-    memcpy(ds.v,   in + 0,  8);
-    memcpy(trp.v,  in + 8,  8);
-    memcpy(ctxg.v, in + 16, 8);
-    memcpy(etxg.v, in + 24, 8);
-    memcpy(prev.v, in + 32, 8);
-    memcpy(hc.v,   in + 40, 4);
-    memcpy(fl.v,   in + 44, 4);
-    memcpy(nl.v,   in + 48, 2);
-    /* 9.7-impl-3 v32: root_gen (@52) + root_csum[32] (@60). The
-     * in_len < SP_VAL_FIXED (now 92) guard above bounds both reads. */
-    memcpy(rg.v,   in + 52, 8);
-
-    uint16_t name_len = stm_load_le16(nl);
-    if (name_len > STM_SNAP_NAME_MAX) return STM_ECORRUPT;
-
-    /* P6-deadlist: read dead_count + paddrs[] from the tail. */
-    size_t tail_off = (size_t)SP_VAL_FIXED + name_len;
-    if (in_len < tail_off + SP_DEAD_TAIL_FIXED) return STM_ECORRUPT;
-    le32 dc;
-    memcpy(dc.v, in + tail_off, 4);
-    uint32_t dead_count = stm_load_le32(dc);
-    if (dead_count > STM_SNAP_DEAD_LIST_MAX) return STM_ECORRUPT;
-    size_t paddr_tail_end = tail_off + SP_DEAD_TAIL_FIXED
-                          + (size_t)dead_count * SP_DEAD_PADDR_BYTES;
-    /* P7-CAS-4c v19: cold_dead_count + cold_dead_hashes[] tail. */
-    if (in_len < paddr_tail_end + SP_COLD_TAIL_FIXED) return STM_ECORRUPT;
-    le32 cdc;
-    memcpy(cdc.v, in + paddr_tail_end, 4);
-    uint32_t cold_dead_count = stm_load_le32(cdc);
-    if (cold_dead_count > STM_SNAP_COLD_DEAD_LIST_MAX) return STM_ECORRUPT;
-    size_t cold_tail_end = paddr_tail_end + SP_COLD_TAIL_FIXED
-                         + (size_t)cold_dead_count * SP_COLD_HASH_BYTES;
-
-    /* 9.7-impl-2-routing v30→v31: boot_dead_count + boot_dead_paddrs[]. */
-    if (in_len < cold_tail_end + SP_BOOT_TAIL_FIXED) return STM_ECORRUPT;
-    le32 bdc;
-    memcpy(bdc.v, in + cold_tail_end, 4);
-    uint32_t boot_dead_count = stm_load_le32(bdc);
-    if (boot_dead_count > STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX) return STM_ECORRUPT;
-    size_t expected = cold_tail_end + SP_BOOT_TAIL_FIXED
-                    + (size_t)boot_dead_count * SP_BOOT_PADDR_BYTES;
-    if (in_len != expected) return STM_ECORRUPT;
-
-    memset(out_slot, 0, sizeof *out_slot);
-    out_slot->present              = true;
-    out_slot->e.snapshot_id        = id;
-    out_slot->e.dataset_id         = stm_load_le64(ds);
-    out_slot->e.tree_root_paddr    = stm_load_le64(trp);
-    out_slot->e.root_gen           = stm_load_le64(rg);
-    memcpy(out_slot->e.root_csum, in + 60, 32);
-    out_slot->e.created_txg        = stm_load_le64(ctxg);
-    out_slot->e.extent_txg         = stm_load_le64(etxg);
-    out_slot->e.prev_snap_id       = stm_load_le64(prev);
-    out_slot->e.hold_count         = stm_load_le32(hc);
-    out_slot->e.flags              = stm_load_le32(fl);
-    out_slot->e.name_len           = name_len;
-    if (name_len > 0) {
-        memcpy(out_slot->e.name, in + SP_VAL_FIXED, name_len);
-    }
-    out_slot->e.name[name_len] = '\0';
-
-    if (dead_count > 0) {
-        /* R33 P3-2: zero-initialized so a partial-paddr-decode error
-         * leaves the buffer free of stale or partial entries that a
-         * future caller might inadvertently read. */
-        out_slot->dead_list = calloc((size_t)dead_count, sizeof(uint64_t));
-        if (!out_slot->dead_list) return STM_ENOMEM;
-        out_slot->dead_capacity = dead_count;
-        out_slot->dead_count    = dead_count;
-        size_t off = tail_off + SP_DEAD_TAIL_FIXED;
-        for (size_t i = 0; i < dead_count; i++) {
-            le64 p;
-            memcpy(p.v, in + off + i * SP_DEAD_PADDR_BYTES, 8);
-            out_slot->dead_list[i] = stm_load_le64(p);
-            if (out_slot->dead_list[i] == 0) {
-                /* paddr=0 reserved sentinel — refuse on decode. */
-                free(out_slot->dead_list);
-                out_slot->dead_list     = NULL;
-                out_slot->dead_count    = 0;
-                out_slot->dead_capacity = 0;
-                return STM_ECORRUPT;
-            }
-        }
-    }
-
-    /* P7-CAS-4c v19: load cold-dead-list. Each entry is 32 bytes
-     * verbatim; reject all-zero entries (CAS sentinel) for the same
-     * reason paddr=0 is rejected above. */
-    if (cold_dead_count > 0) {
-        out_slot->cold_dead_list = calloc((size_t)cold_dead_count,
-                                              SP_COLD_HASH_BYTES);
-        if (!out_slot->cold_dead_list) {
-            free(out_slot->dead_list);
-            out_slot->dead_list     = NULL;
-            out_slot->dead_count    = 0;
-            out_slot->dead_capacity = 0;
-            return STM_ENOMEM;
-        }
-        out_slot->cold_dead_capacity = cold_dead_count;
-        out_slot->cold_dead_count    = cold_dead_count;
-        size_t coff = paddr_tail_end + SP_COLD_TAIL_FIXED;
-        memcpy(out_slot->cold_dead_list, in + coff,
-                (size_t)cold_dead_count * SP_COLD_HASH_BYTES);
-        for (size_t i = 0; i < cold_dead_count; i++) {
-            const uint8_t *h = out_slot->cold_dead_list + i * SP_COLD_HASH_BYTES;
-            bool any_nonzero = false;
-            for (size_t k = 0; k < SP_COLD_HASH_BYTES; k++) {
-                if (h[k] != 0) { any_nonzero = true; break; }
-            }
-            if (!any_nonzero) {
-                free(out_slot->cold_dead_list);
-                out_slot->cold_dead_list     = NULL;
-                out_slot->cold_dead_count    = 0;
-                out_slot->cold_dead_capacity = 0;
-                free(out_slot->dead_list);
-                out_slot->dead_list     = NULL;
-                out_slot->dead_count    = 0;
-                out_slot->dead_capacity = 0;
-                return STM_ECORRUPT;
-            }
-        }
-    }
-
-    /* 9.7-impl-2-routing v30→v31: load bootstrap-dead-list. Each entry
-     * is an engine NODE paddr (16-KiB granularity bootstrap reservation);
-     * reject paddr=0 for the same reason as the paddr-tier. */
-    if (boot_dead_count > 0) {
-        out_slot->boot_dead_list = calloc((size_t)boot_dead_count,
-                                             sizeof(uint64_t));
-        if (!out_slot->boot_dead_list) {
-            free(out_slot->cold_dead_list);
-            out_slot->cold_dead_list     = NULL;
-            out_slot->cold_dead_count    = 0;
-            out_slot->cold_dead_capacity = 0;
-            free(out_slot->dead_list);
-            out_slot->dead_list     = NULL;
-            out_slot->dead_count    = 0;
-            out_slot->dead_capacity = 0;
-            return STM_ENOMEM;
-        }
-        out_slot->boot_dead_capacity = boot_dead_count;
-        out_slot->boot_dead_count    = boot_dead_count;
-        size_t boff = cold_tail_end + SP_BOOT_TAIL_FIXED;
-        for (size_t i = 0; i < boot_dead_count; i++) {
-            le64 p;
-            memcpy(p.v, in + boff + i * SP_BOOT_PADDR_BYTES, 8);
-            out_slot->boot_dead_list[i] = stm_load_le64(p);
-            /* R158 P3-6 defense-in-depth: boot-tier paddrs are
-             * bootstrap-allocated and live on device 0 only at v2.0
-             * (engine_store.c refuses non-zero device IDs at write/read
-             * time). A tampered on-disk record with a non-zero device
-             * byte would otherwise pass decode and fail downstream at
-             * fs.c::stm_fs_delete_snapshot's per-device dispatch. */
-            if (out_slot->boot_dead_list[i] == 0
-                || stm_paddr_device(out_slot->boot_dead_list[i]) != 0) {
-                free(out_slot->boot_dead_list);
-                out_slot->boot_dead_list     = NULL;
-                out_slot->boot_dead_count    = 0;
-                out_slot->boot_dead_capacity = 0;
-                free(out_slot->cold_dead_list);
-                out_slot->cold_dead_list     = NULL;
-                out_slot->cold_dead_count    = 0;
-                out_slot->cold_dead_capacity = 0;
-                free(out_slot->dead_list);
-                out_slot->dead_list     = NULL;
-                out_slot->dead_count    = 0;
-                out_slot->dead_capacity = 0;
-                return STM_ECORRUPT;
-            }
-        }
-    }
+    memcpy(nl.v, in + 48, 2);
+    const uint16_t name_len = stm_load_le16(nl);
+    if (name_len > STM_SNAP_NAME_MAX || in_len != SP_VAL_FIXED + (size_t)name_len ||
+        in[51] != 0) return STM_ECORRUPT;
+    memset(out, 0, sizeof *out);
+    out->e.snapshot_id     = id;
+    out->e.dataset_id      = sp_get64(in + 0);
+    out->e.tree_root_paddr = sp_get64(in + 8);
+    out->e.created_txg     = sp_get64(in + 16);
+    out->e.extent_txg      = sp_get64(in + 24);
+    out->e.prev_snap_id    = sp_get64(in + 32);
+    out->e.hold_count      = sp_get32(in + 40);
+    out->e.flags           = sp_get32(in + 44);
+    out->e.root_gen        = sp_get64(in + 52);
+    memcpy(out->e.root_csum, in + 60, 32);
+    out->e.name_len        = name_len;
+    memcpy(out->e.name, in + SP_VAL_FIXED, name_len);
+    out->at_kind = in[50];
+    out->at_died = sp_get64(in + 92);
+    out->present = out->at_kind == 0;
+    /* A cursor starts at its snapshot's own capture. */
+    if (out->present ? out->at_died != 0
+                     : out->at_kind > STM_DEAD_COLD ||
+                       out->at_died < out->e.extent_txg) return STM_ECORRUPT;
     return STM_OK;
 }
 
 /* ---- What the image asks (caller holds idx->lock). ---- */
 
+static bool sp_kept(const snapshot_slot *s)
+{
+    return s->present || s->at_kind != 0;
+}
+
 static stm_status sp_record(void *owner, const uint8_t *key,
-                            const void **out_val, size_t *out_len) {
+                            const void **out_val, size_t *out_len)
+{
     stm_snapshot_index *idx = owner;
-    size_t s = find_slot_locked(idx, stm_tree_image_key_get(key, SP_KEY_LEN));
-    if (s == (size_t)-1 || !idx->slots[s].present) return STM_ENOENT;
-    *out_len = sp_encode_value(&idx->slots[s], idx->rec);
+    const uint64_t id = stm_tree_image_key_get(key, SP_KEY_LEN);
     *out_val = idx->rec;
+    if (id == 0) {
+        if (idx->dead_root.paddr == 0) return STM_ENOENT;
+        const le64 p = stm_store_le64(idx->dead_root.paddr);
+        const le64 g = stm_store_le64(idx->dead_root.gen);
+        memcpy(idx->rec, p.v, 8);
+        memcpy(idx->rec + 8, g.v, 8);
+        memcpy(idx->rec + 16, idx->dead_root.csum, 32);
+        *out_len = SP_ROOT_LEN;
+        return STM_OK;
+    }
+    const size_t s = find_slot_locked(idx, id);
+    if (s == (size_t)-1 || !sp_kept(&idx->slots[s])) return STM_ENOENT;
+    *out_len = sp_encode_value(&idx->slots[s], idx->rec);
     return STM_OK;
 }
 
 static stm_status sp_each(void *owner,
                           stm_status (*put)(void *ctx, const uint8_t *key),
-                          void *ctx) {
+                          void *ctx)
+{
     const stm_snapshot_index *idx = owner;
+    uint8_t key[SP_KEY_LEN];
     stm_status rc = STM_OK;
+    if (idx->dead_root.paddr != 0) {
+        stm_tree_image_key_put(key, 0u, SP_KEY_LEN);
+        rc = put(ctx, key);
+    }
     for (size_t i = 0; rc == STM_OK && i < idx->slots_len; i++) {
-        if (!idx->slots[i].present) continue;
-        uint8_t key[SP_KEY_LEN];
+        if (!sp_kept(&idx->slots[i])) continue;
         stm_tree_image_key_put(key, idx->slots[i].e.snapshot_id, SP_KEY_LEN);
         rc = put(ctx, key);
     }
     return rc;
 }
 
-static uint64_t sp_keys(void *owner) {
+static uint64_t sp_keys(void *owner)
+{
     const stm_snapshot_index *idx = owner;
-    uint64_t n = 0;
-    for (size_t i = 0; i < idx->slots_len; i++) n += idx->slots[i].present;
+    uint64_t n = idx->dead_root.paddr != 0;
+    for (size_t i = 0; i < idx->slots_len; i++) n += sp_kept(&idx->slots[i]);
     return n;
 }
 
@@ -1825,9 +1442,10 @@ static bool sp_bound_locked(const stm_snapshot_index *idx) {
 }
 
 static void sp_place_locked(stm_snapshot_index *idx) {
-    if (sp_bound_locked(idx))
-        stm_tree_image_place(&idx->image, idx->boot, idx->bdev, /*device=*/0,
-                             &idx->cx);
+    if (!sp_bound_locked(idx)) return;
+    stm_tree_image_place(&idx->image, idx->boot, idx->bdev, /*device=*/0,
+                         &idx->cx);
+    stm_dead_tree_place(&idx->dead, idx->boot, idx->bdev, &idx->cx);
 }
 
 /* ---- Public persistence API. ---- */
@@ -1854,127 +1472,53 @@ stm_status stm_snapshot_index_set_crypt_ctx(stm_snapshot_index *idx,
     return STM_OK;
 }
 
-/* #791: report every live bootstrap node the snapshot subsystem occupies. Two
- * tiers: (1) the snapshot INDEX tree, whose image knows its places; (2) each
- * snapshot's CAPTURED content engine root -- a verbatim older dataset
- * btree_engine root (snapshot.c capture-triple). A snapshot
- * retains (pins) the engine nodes the live dataset has since superseded; those
- * nodes are reachable from the snapshot's older root, NOT the live dataset
- * root, so they MUST be walked here or the reconcile would free still-pinned
- * metadata -> corruption. Each captured root is opened as a TEMP engine (tree_id
- * = the snapshot's dataset_id, so the AEAD bind matches what the dataset wrote)
- * using the index's boot/bdev/crypt, walked, then destroyed. snap_idx routing
- * is NULL (a read-only walk never frees). An all-zero captured root (empty
- * snapshot) has no engine nodes and is skipped. */
-struct sp_recon_relay { stm_reconcile_mark_fn fn; void *ctx; uint32_t nblocks; };
-static int sp_recon_newer_first(const void *a, const void *b) {
-    const snapshot_slot *x = *(snapshot_slot *const *)a;
-    const snapshot_slot *y = *(snapshot_slot *const *)b;
-    if (x->e.snapshot_id == y->e.snapshot_id) return 0;
-    return x->e.snapshot_id < y->e.snapshot_id ? 1 : -1;
-}
+struct sp_recon_relay { stm_reconcile_mark_fn fn; void *ctx; };
+
 static int sp_recon_cb(uint64_t paddr, void *p) {
     struct sp_recon_relay *r = p;
-    r->fn(r->ctx, paddr, r->nblocks);
+    r->fn(r->ctx, paddr, STM_BOOTSTRAP_NODE_BLOCKS);
     return 0;
 }
+
+/* A node that only a snapshot names is reached from the snapshot's own root,
+ * and from the live tree no more: so each captured root is opened as the tree
+ * it was, the dataset's, and walked. What the dead tree lists is marked too:
+ * of a deleted snapshot's nodes nothing else tells. */
 stm_status stm_snapshot_index_reconcile_mark(stm_snapshot_index *idx,
-                                                stm_bootstrap *boot,
-                                                stm_reconcile_mark_fn fn,
-                                                void *ctx) {
+                                             stm_reconcile_mark_fn fn,
+                                             void *ctx)
+{
     if (!idx || !fn) return STM_EINVAL;
+    struct sp_recon_relay relay = { fn, ctx };
     must_lock(&idx->lock);
-    stm_status s = STM_OK;
-
     stm_tree_image_mark(&idx->image, fn, ctx);
-
-    if (s == STM_OK) s = stm_bootstrap_reconcile_split(boot);
-
-    /* engine cx == index cx today: a single pool-wide metadata_key + uuids,
-     * and tree_id is NOT AEAD-bound (plaintext n_tree_id only), so opening the
-     * captured engine with the snapshot index's key decrypts correctly.
-     * TLY-A6 forward-note: when DEKs split per-dataset, this MUST resolve the
-     * captured snapshot's dataset DEK (via keyschema) instead of idx's key, or
-     * every captured-engine walk returns STM_EBADTAG -> abort -> no snapshot-
-     * tier reclaim (the #791 leak silently returns for pools with snapshots). */
-    stm_btree_crypt_ctx ecx = idx->cx;
-    snapshot_slot **order = NULL;
-    size_t n_order = 0;
-    if (s == STM_OK && idx->slots_len != 0) {
-        order = malloc(idx->slots_len * sizeof *order);
-        if (!order) s = STM_ENOMEM;
+    stm_status s = stm_dead_tree_walk_nodes(&idx->dead, sp_recon_cb, &relay);
+    stm_dead_place at = { .len = 0 };
+    while (s == STM_OK && !at.end) {
+        stm_dead_entry batch[SP_BATCH];
+        size_t n = 0;
+        s = stm_dead_tree_read_nodes(&idx->dead, &at, batch, SP_BATCH, &n);
+        for (size_t i = 0; s == STM_OK && i < n; i++)
+            fn(ctx, batch[i].paddr, STM_BOOTSTRAP_NODE_BLOCKS);
     }
-    if (s == STM_OK) {
-        for (size_t i = 0; i < idx->slots_len; i++)
-            if (idx->slots[i].present) order[n_order++] = &idx->slots[i];
-        if (n_order > 1) qsort(order, n_order, sizeof *order, sp_recon_newer_first);
-    }
-    /* Newest first, so what is marked when a slot's turn comes is what strictly newer
-     * views name. A list entry is never in one: it sits on the newest view naming its
-     * node, and an entry moved down names no view above where it landed; only a clone
-     * shares a node across datasets, and a clone has no snapshots. A node there was swept
-     * by an older mount and reissued, so the entry holds nothing. Freed by the snapshot's
-     * delete, it would go from under that view. */
-    for (size_t k = 0; s == STM_OK && k < n_order; k++) {
-        snapshot_slot *sl = order[k];
-        size_t kept_entries = 0;
-        for (size_t j = 0; j < sl->boot_dead_count; j++) {
-            uint64_t paddr = sl->boot_dead_list[j];
-            if (stm_bootstrap_reconcile_view_holds(boot, paddr)) {
-                sp_touch_locked(idx, sl->e.snapshot_id);
-                continue;
-            }
-            sl->boot_dead_list[kept_entries++] = paddr;
-        }
-        sl->boot_dead_count = kept_entries;
-        if (sl->e.tree_root_paddr == 0) continue;       /* no captured engine root */
-        stm_engine_store_ctx ectx = {
-            .boot = idx->boot, .bdev = idx->bdev, .snap_idx = NULL,
-            .dataset_id = sl->e.dataset_id, .origin_snap_id = 0,
-        };
+    /* The key is the pool's today. With a key for each dataset this has to be
+     * the captured dataset's, or no such pool is ever swept again. */
+    const stm_btree_crypt_ctx ecx = idx->cx;
+    for (size_t i = 0; s == STM_OK && i < idx->slots_len; i++) {
+        const snapshot_slot *sl = &idx->slots[i];
+        if (!sl->present || sl->e.tree_root_paddr == 0) continue;
+        stm_engine_store_ctx ectx = { .boot = idx->boot, .bdev = idx->bdev };
         stm_btree_engine *eng = NULL;
         s = stm_btree_engine_open(&STM_ENGINE_STORE_VT, &ectx, &ecx,
-                                    /*tree_id=*/sl->e.dataset_id,
-                                    sl->e.tree_root_paddr, sl->e.root_gen,
-                                    sl->e.root_csum, &eng);
+                                  /*tree_id=*/sl->e.dataset_id,
+                                  sl->e.tree_root_paddr, sl->e.root_gen,
+                                  sl->e.root_csum, &eng);
         if (s != STM_OK) break;
-        struct sp_recon_relay relay = { fn, ctx, STM_BOOTSTRAP_NODE_BLOCKS };
         s = stm_btree_engine_walk_paddrs(eng, sp_recon_cb, &relay);
         stm_btree_engine_destroy(eng);
     }
-    free(order);
-
-    /* A node on a list stays allocated until its snapshot lets go, in a view or
-     * not: a delete moves entries to an older neighbour whose view may not name
-     * them. Swept here, it would be reissued to a live tree and that delete would
-     * free it from under the tree. A pool's older mounts did sweep them, so an entry
-     * may name a node gone free or a live tree's by now: it holds nothing, and goes. */
-    for (size_t i = 0; s == STM_OK && i < idx->slots_len; i++) {
-        snapshot_slot *sl = &idx->slots[i];
-        if (!sl->present) continue;
-        size_t kept = 0;
-        for (size_t j = 0; j < sl->boot_dead_count; j++) {
-            uint64_t paddr = sl->boot_dead_list[j];
-            if (stm_bootstrap_reconcile_entry_stale(boot, paddr)) {
-                sp_touch_locked(idx, sl->e.snapshot_id);
-                continue;
-            }
-            fn(ctx, paddr, STM_BOOTSTRAP_NODE_BLOCKS);
-            sl->boot_dead_list[kept++] = paddr;
-        }
-        sl->boot_dead_count = kept;
-    }
-
     must_unlock(&idx->lock);
     return s;
-}
-
-void stm_snapshot_index_set_boot_lists_unverified(stm_snapshot_index *idx, bool unverified) {
-    idx->boot_lists_unverified = unverified;
-}
-
-bool stm_snapshot_index_boot_lists_unverified(const stm_snapshot_index *idx) {
-    return ((stm_snapshot_index *)idx)->boot_lists_unverified;
 }
 
 stm_status stm_snapshot_index_get_next_id(const stm_snapshot_index *idx,
@@ -2006,12 +1550,37 @@ stm_status stm_snapshot_index_set_next_id(stm_snapshot_index *idx,
     return STM_OK;
 }
 
+/* The record under key 0 says `root` from the next flush on. */
+static void sp_dead_root_locked(stm_snapshot_index *idx,
+                                const stm_tree_image_root *root)
+{
+    if (root->paddr == idx->dead_root.paddr && root->gen == idx->dead_root.gen &&
+        memcmp(root->csum, idx->dead_root.csum, sizeof root->csum) == 0) return;
+    idx->dead_root = *root;
+    sp_touch_locked(idx, 0u);
+}
+
+/* The dead tree goes back with the engines whose nodes it lists. */
+static void sp_dead_back_locked(stm_snapshot_index *idx)
+{
+    if (stm_dead_tree_abort(&idx->dead)) idx->lists_lost = true;
+    sp_dead_root_locked(idx, &idx->dead.durable);
+}
+
 stm_status stm_snapshot_index_flush(stm_snapshot_index *idx, uint64_t gen,
                                        stm_tree_image_root *out) {
     if (!idx || !out) return STM_EINVAL;
     must_lock(&idx->lock);
-    stm_status s = sp_bound_locked(idx)
-                 ? stm_tree_image_flush(&idx->image, gen, out) : STM_EINVAL;
+    stm_status s = STM_EINVAL;
+    if (sp_bound_locked(idx)) {
+        stm_tree_image_root root;
+        s = stm_dead_tree_flush(&idx->dead, gen, &root);
+        if (s == STM_OK) {
+            sp_dead_root_locked(idx, &root);
+            s = stm_tree_image_flush(&idx->image, gen, out);
+        }
+        if (s != STM_OK) sp_dead_back_locked(idx);
+    }
     must_unlock(&idx->lock);
     return s;
 }
@@ -2020,6 +1589,7 @@ stm_status stm_snapshot_index_finalize(stm_snapshot_index *idx) {
     if (!idx) return STM_EINVAL;
     must_lock(&idx->lock);
     stm_status s = stm_tree_image_finalize(&idx->image);
+    if (s == STM_OK) s = stm_dead_tree_finalize(&idx->dead);
     must_unlock(&idx->lock);
     return s;
 }
@@ -2028,6 +1598,7 @@ void stm_snapshot_index_abort(stm_snapshot_index *idx) {
     if (!idx) return;
     must_lock(&idx->lock);
     stm_tree_image_abort(&idx->image);
+    sp_dead_back_locked(idx);
     must_unlock(&idx->lock);
 }
 
@@ -2035,7 +1606,33 @@ void stm_snapshot_index_keep(stm_snapshot_index *idx, bool durable) {
     if (!idx) return;
     must_lock(&idx->lock);
     stm_tree_image_keep(&idx->image, durable);
+    sp_dead_back_locked(idx);
     must_unlock(&idx->lock);
+}
+
+bool stm_snapshot_index_lists_lost(const stm_snapshot_index *idx)
+{
+    if (!idx) return false;
+    pthread_mutex_t *lock = snap_lock(idx);
+    must_lock(lock);
+    const bool lost = idx->lists_lost;
+    must_unlock(lock);
+    return lost;
+}
+
+stm_status stm_snapshot_index_lists_debt(stm_snapshot_index *idx,
+                                         stm_btree_engine_debt *out)
+{
+    if (!idx || !out) return STM_EINVAL;
+    must_lock(&idx->lock);
+    stm_status s = stm_dead_tree_debt(&idx->dead, out);
+    must_unlock(&idx->lock);
+    return s;
+}
+
+uint64_t stm_snapshot_list_entry_bytes(void)
+{
+    return stm_dead_tree_entry_bytes();
 }
 
 /* load — atomic shadow swap. */
@@ -2044,11 +1641,12 @@ typedef struct {
     snapshot_slot *shadow_slots;
     size_t         shadow_len;
     size_t         shadow_cap;
-    uint64_t       max_present_id;
+    uint64_t       max_id;
     /* R31 P2-1: ceiling for post-load current_txg, mirroring dataset's
      * fix. Without this, a post-mount Create stamps created_txg less
      * than persisted snaps, violating snapshot.tla::BirthTxgMonotonic. */
     uint64_t       max_created_txg;
+    stm_tree_image_root dead_root;
     stm_status     err;
 } sp_load_ctx;
 
@@ -2061,28 +1659,8 @@ static stm_status sp_shadow_append(sp_load_ctx *lc, const snapshot_slot *src) {
         lc->shadow_slots = new_buf;
         lc->shadow_cap = new_cap;
     }
-    /* Shallow-copy the slot — dead_list ownership transfers from src
-     * (the local in sp_load_iter) to shadow_slots[i]. Caller MUST NOT
-     * free src->dead_list after this call. */
     lc->shadow_slots[lc->shadow_len++] = *src;
     return STM_OK;
-}
-
-/* P6-deadlist + P7-CAS-4c: free shadow_slots' per-slot dead-list arrays
- * (HOT paddrs + COLD content hashes) + the shadow_slots itself. Used
- * on every load error path (each shadow slot owns both arrays
- * malloc'd by sp_decode_value). */
-static void sp_shadow_free(sp_load_ctx *lc) {
-    if (!lc->shadow_slots) return;
-    for (size_t i = 0; i < lc->shadow_len; i++) {
-        free(lc->shadow_slots[i].dead_list);
-        free(lc->shadow_slots[i].cold_dead_list);
-        free(lc->shadow_slots[i].boot_dead_list);
-    }
-    free(lc->shadow_slots);
-    lc->shadow_slots = NULL;
-    lc->shadow_len   = 0;
-    lc->shadow_cap   = 0;
 }
 
 /* The keys come ascending, each once, and all of SP_KEY_LEN bytes. */
@@ -2092,55 +1670,47 @@ static int sp_load_iter(const void *k, size_t klen,
     sp_load_ctx *lc = ctx_;
     uint64_t key = stm_tree_image_key_get(k, SP_KEY_LEN);
     if (key == 0) {
-        /* snapshot_id=0 is reserved (STM_SNAP_NO_PREV sentinel) — never
-         * emitted by encode. Refuse to load such a tree. */
-        lc->err = STM_ECORRUPT;
-        return 1;
+        const uint8_t *in = v;
+        lc->err = vlen == SP_ROOT_LEN ? STM_OK : STM_ECORRUPT;
+        if (lc->err != STM_OK) return 1;
+        lc->dead_root.paddr = sp_get64(in);
+        lc->dead_root.gen   = sp_get64(in + 8);
+        memcpy(lc->dead_root.csum, in + 16, sizeof lc->dead_root.csum);
+        if (lc->dead_root.paddr == 0) lc->err = STM_ECORRUPT;
+        return lc->err != STM_OK;
     }
     snapshot_slot tmp;
-    stm_status dr = sp_decode_value(key, v, vlen, &tmp);
-    if (dr != STM_OK) { lc->err = dr; return 1; }
-    if (key > lc->max_present_id) lc->max_present_id = key;
+    lc->err = sp_decode_value(key, v, vlen, &tmp);
+    if (lc->err == STM_OK) lc->err = sp_shadow_append(lc, &tmp);
+    if (lc->err != STM_OK) return 1;
+    lc->max_id = key;
     if (tmp.e.created_txg > lc->max_created_txg) {
         lc->max_created_txg = tmp.e.created_txg;
-    }
-    stm_status as = sp_shadow_append(lc, &tmp);
-    if (as != STM_OK) {
-        /* Append failed: tmp still owns its lists. */
-        free(tmp.dead_list);
-        free(tmp.cold_dead_list);
-        free(tmp.boot_dead_list);
-        lc->err = as;
-        return 1;
     }
     return 0;
 }
 
 /* R31 P2-2: structural validation of the load-at shadow. Catches
- * snapshot trees that decode byte-clean but violate snapshot.tla /
- * dead_list.tla invariants — zero ids, prev_snap_id pointing forward
- * or to wrong dataset, sibling-name collision within a dataset, or a
- * paddr appearing in two snaps' dead_lists (single-ownership
- * violation). Returns STM_ECORRUPT on any violation. */
+ * snapshot trees that decode byte-clean but violate snapshot.tla
+ * invariants — zero ids, no captured generation, prev_snap_id pointing
+ * forward or to wrong dataset, sibling-name collision within a dataset.
+ * Returns STM_ECORRUPT on any violation. */
 static stm_status sp_validate_shadow(const sp_load_ctx *lc) {
     /* Per-slot checks. */
     for (size_t i = 0; i < lc->shadow_len; i++) {
         const snapshot_slot *si = &lc->shadow_slots[i];
+        if (si->e.dataset_id == 0 || si->e.extent_txg == 0) return STM_ECORRUPT;
         if (!si->present) continue;
-        if (si->e.snapshot_id == 0) return STM_ECORRUPT;
-        if (si->e.dataset_id == 0)  return STM_ECORRUPT;
         if (si->e.prev_snap_id != STM_SNAP_NO_PREV) {
             /* prev must point backward (< own id) by SnapIdMonotonic
              * + ChainTxgOrdered. Forward links indicate corruption. */
             if (si->e.prev_snap_id >= si->e.snapshot_id) return STM_ECORRUPT;
             /* A prev that resolves must be a PRESENT slot of the SAME dataset.
-             * One that does not is an ABSENT link, as the spec allows: a delete
-             * did not always re-point its successor, and absent slots are not
-             * encoded, so a pool written then has such links for good. */
+             * One that does not is an ABSENT link, as the spec allows. */
             for (size_t j = 0; j < lc->shadow_len; j++) {
                 const snapshot_slot *sj = &lc->shadow_slots[j];
                 if (sj->e.snapshot_id != si->e.prev_snap_id) continue;
-                if (!sj->present) return STM_ECORRUPT;  /* shouldn't happen */
+                if (!sj->present) return STM_ECORRUPT;
                 if (sj->e.dataset_id != si->e.dataset_id) return STM_ECORRUPT;
                 /* P7-8: snapshot.tla::ChainExtentTxgOrdered. Along the
                  * snap_prev chain, extent_txg is non-decreasing. A
@@ -2169,64 +1739,6 @@ static stm_status sp_validate_shadow(const sp_load_ctx *lc) {
         }
     }
 
-    /* P6-deadlist single-ownership: a paddr appears in at most one
-     * snap's dead_list. Bounded by STM_SNAP_DEAD_LIST_MAX × n_snaps,
-     * the O(N²) walk is fine for any plausible mount. R33 P3-4:
-     * production-grade chunked dead-list (deferred) needs a sorted-
-     * merge or hash-set replacement here to avoid mount-time DoS on
-     * crafted-but-byte-clean trees with very-long dead-lists. */
-    for (size_t i = 0; i < lc->shadow_len; i++) {
-        const snapshot_slot *si = &lc->shadow_slots[i];
-        if (!si->present) continue;
-        for (size_t ip = 0; ip < si->dead_count; ip++) {
-            uint64_t p = si->dead_list[ip];
-            for (size_t j = i; j < lc->shadow_len; j++) {
-                const snapshot_slot *sj = &lc->shadow_slots[j];
-                if (!sj->present) continue;
-                size_t jp_start = (j == i) ? (ip + 1) : 0;
-                for (size_t jp = jp_start; jp < sj->dead_count; jp++) {
-                    if (sj->dead_list[jp] == p) return STM_ECORRUPT;
-                }
-            }
-        }
-    }
-
-    /* R158 P2-3: same single-ownership scan for the bootstrap-tier
-     * (boot_dead_list[]). The runtime defense at
-     * stm_snapshot_index_overwrite_bootstrap_block catches caller bugs
-     * at insert time; this validator catches the same invariant at
-     * mount time (defense-in-depth against tampered or buggy on-disk
-     * state). Bounded by STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX × n_snaps.
-     * Cold-tier deliberately skips this — cold hashes are a multiset
-     * (R54 P1-1); boot-tier paddrs are unique by allocator construction. */
-    for (size_t i = 0; i < lc->shadow_len; i++) {
-        const snapshot_slot *si = &lc->shadow_slots[i];
-        if (!si->present) continue;
-        for (size_t ip = 0; ip < si->boot_dead_count; ip++) {
-            uint64_t p = si->boot_dead_list[ip];
-            for (size_t j = i; j < lc->shadow_len; j++) {
-                const snapshot_slot *sj = &lc->shadow_slots[j];
-                if (!sj->present) continue;
-                size_t jp_start = (j == i) ? (ip + 1) : 0;
-                for (size_t jp = jp_start; jp < sj->boot_dead_count; jp++) {
-                    if (sj->boot_dead_list[jp] == p) return STM_ECORRUPT;
-                }
-            }
-        }
-    }
-
-    /* R54 P1-1 fix: NO within-snap cold-hash uniqueness check. The
-     * cold-dead-list is a multiset of hashes — each entry pins one
-     * distinct cold-record-drop's CAS-deref obligation. Distinct cold
-     * extents at distinct (ds, ino, off, len) coordinates legitimately
-     * share a content_hash (intra-file dedup, cross-file dedup,
-     * FastCDC chunking with shared content); a within-snap uniqueness
-     * check would reject legitimate persisted state from a single COW
-     * dropping multiple shared-hash cold records. dead_list.tla::
-     * ColdSingleOwnership is at the cold-extent-ID level, not the
-     * hash level; a multiset of hashes maps directly to the spec's
-     * `snap_cold_dead[s] \subseteq ColdExtentIds` semantics. */
-
     return STM_OK;
 }
 
@@ -2247,27 +1759,23 @@ stm_status stm_snapshot_index_load(stm_snapshot_index *idx,
     if (s != STM_OK) {
         /* A tree refused is not the image of these slots. */
         stm_tree_image_close(&idx->image);
-        sp_place_locked(idx);
-        sp_shadow_free(&lc);
+        stm_tree_image_place(&idx->image, idx->boot, idx->bdev, /*device=*/0,
+                             &idx->cx);
+        free(lc.shadow_slots);
         must_unlock(&idx->lock);
         return s;
     }
 
-    /* Atomic swap. P6-deadlist + P7-CAS-4c + 9.7-impl-2-routing: free
-     * OLD slots' dead-list arrays (paddr-tier + cold-tier + bootstrap-
-     * tier) before dropping the OLD slots[] backing store. */
-    for (size_t i = 0; i < idx->slots_len; i++) {
-        free(idx->slots[i].dead_list);
-        free(idx->slots[i].cold_dead_list);
-        free(idx->slots[i].boot_dead_list);
-    }
     free(idx->slots);
     idx->slots     = lc.shadow_slots;
     idx->slots_len = lc.shadow_len;
     idx->slots_cap = lc.shadow_cap;
 
-    if (lc.max_present_id < UINT64_MAX) {
-        idx->next_id = lc.max_present_id + 1;
+    idx->dead_root = lc.dead_root;
+    stm_dead_tree_load(&idx->dead, &lc.dead_root);
+
+    if (lc.max_id < UINT64_MAX) {
+        idx->next_id = lc.max_id + 1;
     }
 
     /* R31 P2-1: keep current_txg ≥ max(created_txg) per
@@ -2286,6 +1794,7 @@ stm_status stm_snapshot_index_verify(const stm_snapshot_index *idx) {
     must_lock(lock);
     stm_status s = sp_bound_locked(idx) ? stm_tree_image_verify(&idx->image)
                                         : STM_EINVAL;
+    if (s == STM_OK) s = stm_dead_tree_verify(&idx->dead);
     must_unlock(lock);
     return s;
 }

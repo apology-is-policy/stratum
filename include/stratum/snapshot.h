@@ -6,6 +6,7 @@
  *   see docs/ARCHITECTURE.md §8.5.2 — snapshot index entry layout.
  *   see docs/ARCHITECTURE.md §8.5.6 — snapshot holds.
  *   see specs/snapshot.tla -- formal model of lifecycle invariants.
+ *   see specs/dead_tree.tla -- what only snapshots still name.
  *   see docs/ROADMAP.md section 9.1 -- Phase 6 snapshot deliverable.
  *
  * Snapshots are frozen-in-time references to a dataset's tree root.
@@ -36,12 +37,6 @@
  * The index holds every record in memory, in a linear array (O(n) lookup); what
  * is on the disk is the image of it (Persistence, below).
  *
- * Out of scope for this chunk:
- *   - Block-level reachability + dead-list correctness (separate
- *     spec / chunk).
- *   - Snapshot rollback (ARCH §8.10).
- *   - Send/recv use of birth-txg for incremental diffs.
- *
  * Thread safety: every public API holds an internal pthread mutex
  * for the duration of the call. ERRORCHECK type so contract
  * violations (e.g. cb-from-iter reentrancy) surface as EDEADLK
@@ -50,6 +45,7 @@
 #ifndef STRATUM_V2_SNAPSHOT_H
 #define STRATUM_V2_SNAPSHOT_H
 
+#include <stratum/btree_engine.h>
 #include <stratum/tree_image.h>
 #include <stratum/types.h>
 
@@ -76,48 +72,6 @@ struct stm_bootstrap;  typedef struct stm_bootstrap  stm_bootstrap;
  * distinguished value for unfilled-on-disk entries. R29 P3-4.
  * Currently unused; tests pass tree_root_paddr literally. */
 #define STM_SNAP_NO_TREE_ROOT    ((uint64_t)0)
-
-/*
- * P6-deadlist: cap on the per-snapshot in-line dead-list. The on-disk
- * tail per snapshot value is `4 + 8 * dead_count` bytes; with the
- * cap at 256 the worst-case tail fits in ~2 KiB and a snapshot value
- * stays comfortably within a btree leaf node.
- *
- * Production-grade dead-list maintenance for snapshots that span
- * very-large datasets (TBs of dead bytes) needs chunked off-tree
- * storage — that's a follow-on engineering chunk; the in-line MVP
- * here matches dead_list.tla's bounded-set model and exercises the
- * lifecycle correctly for any small snapshot.
- */
-#define STM_SNAP_DEAD_LIST_MAX   256u
-
-/*
- * 9.7-impl-2-routing: per-snapshot bootstrap-dead-list cap. The
- * paddr-tier dead-list (above) tracks paddrs allocated via
- * `stm_alloc_reserve` (per-device, with replication). Engine
- * NODE paddrs (used by per-dataset btree_engines for metadata) are
- * allocated via `stm_bootstrap_reserve` instead — a different
- * allocator with its own bitmap. The snap-aware reclaim path must
- * route bootstrap paddrs through `stm_bootstrap_free`, NOT
- * `stm_alloc_free` (which doesn't track them).
- *
- * This second list stores superseded engine NODE paddrs separately
- * so the reclaim path in `stm_fs_delete_snapshot` can dispatch per
- * allocator class. The cap mirrors STM_SNAP_DEAD_LIST_MAX.
- */
-#define STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX   256u
-
-/*
- * P7-CAS-4c: per-snapshot cold-dead-list cap. Mirrors STM_SNAP_DEAD_LIST_MAX
- * for the COLD tier: when a live cold extent is dropped via COW, the caller
- * routes its content_hash[32] through `stm_snapshot_index_overwrite_cold_block`,
- * which appends to the most-recent snapshot's cold-dead-list (or signals
- * direct-deref if no snap exists). On snap-delete the list flows back to the
- * caller for `stm_cas_deref`. Past the cap the caller keeps the reference and
- * counts it (stm_snapshot_index_note_retained), which costs space and never the
- * snapshot's chunk (dead_list.tla::ColdExtentsTrackedSomewhere).
- */
-#define STM_SNAP_COLD_DEAD_LIST_MAX  256u
 
 /* Length of a content hash. Mirrors STM_EXTENT_HASH_LEN / STM_CAS_HASH_LEN.
  * Kept locally so consumers don't need to include extent.h or cas.h. */
@@ -248,409 +202,134 @@ stm_status stm_snapshot_create(stm_snapshot_index *idx,
                                  uint64_t *out_id);
 
 /*
- * Delete snapshot `snapshot_id`. Refused if:
+ * What the live tree of a dataset lets go of while a snapshot names it is kept
+ * as an entry in one tree of the pool: which block, node or cold reference, the
+ * generation it was `born` in and the one it `died` in. A snapshot names it for
+ * ever exactly when born < extent_txg <= died, so an entry stays where it is
+ * from the drop to the day nothing names it (dead_tree.tla).
+ *
+ * What goes back goes through these, by who allocated it. They run on the way to
+ * a commit, so each is deferred or feeds the commit's sweep. They cannot refuse:
+ * one that fails notes it in `ctx`, and the space of that block is lost. The
+ * index's lock is not held across a call.
+ */
+typedef struct {
+    void (*free_block)(void *ctx, uint64_t paddr);      /* stm_alloc_free */
+    void (*free_node)(void *ctx, uint64_t paddr);       /* stm_bootstrap_free */
+    void (*deref_cold)(void *ctx, const uint8_t hash[STM_SNAP_HASH_LEN]);
+} stm_snapshot_reclaim_ops;
+
+/*
+ * Delete snapshot `snapshot_id`: O(1), and nothing goes back yet. Refused if:
  *   - snapshot_id is unknown / already-deleted (STM_ENOENT).
- *   - hold_count > 0 (STM_EBUSY).
+ *   - hold_count > 0 or a long hold is out (STM_EBUSY).
  *   - clone-check cb (if registered) reports a present clone (STM_EBUSY).
  *
- * Models snapshot.tla::SnapshotDelete + dead_list.tla::SnapDelete.
- * The snap's slot is marked ABSENT; the id is NOT recycled
- * (next_snap_id only grows). A snap whose prev_snap_id named this one
- * takes this one's prev_snap_id. A pool written before that re-pointing
- * may still hold a link to an ABSENT snap, which the load accepts and
- * the chain walk in invariant checks filters per snapshot.tla.
- *
- * With an older PRESENT neighbour all three lists move to it and
- * nothing is freed: its view may name anything on them. The buffers
- * come back empty, which may be non-NULL with a count of 0.
- *
- * P6-deadlist: on success, the snap's dead-list is transferred to
- * the caller via *out_freed_paddrs and *out_freed_count. The caller
- * owns the array and MUST `free(*out_freed_paddrs)` when done; each
- * paddr in the array MUST be reclaimed via `stm_alloc_free` against
- * the appropriate device's allocator before the next sync_commit
- * (otherwise the blocks leak from tracking). Use
- * `stm_paddr_device(paddr)` to route each freed paddr to the
- * correct device's allocator (R33 P3-3).
- *
- * On failure the dead-list stays attached to the snap. *out_freed_*
- * are zero/NULL.
- *
- * `*out_freed_paddrs` may be returned as NULL with `*out_freed_count
- * == 0`, or non-NULL with a count of 0 -- callers MUST go by the count
- * and free() the array either way.
- */
-/*
- * P7-CAS-4c: snap-delete also returns the cold-dead-list contents
- * (N×32-byte content hashes packed as a flat byte buffer). The caller
- * MUST iterate the buffer in 32-byte strides, calling stm_cas_deref
- * on each hash to release the CAS refcount. Composes the cold-tier
- * mirror of the paddr-tier free path.
- *
- *   - *out_freed_cold_hashes / *out_freed_cold_count = NULL/0 when
- *     the snap had no cold-record overwrites. Caller skips the deref
- *     loop AND the free()-of-buffer step.
- *   - On non-OK return both pairs are zero/NULL.
- *
- * The buffer ownership transfers to the caller; caller MUST free()
- * the cold-hashes buffer after iterating, identical to the
- * out_freed_paddrs ownership convention.
- */
-/*
- * 9.7-impl-2-routing: snap-delete also returns the bootstrap-tier
- * dead-list (engine NODE paddrs allocated via `stm_bootstrap_reserve`).
- * The caller MUST iterate `*out_freed_boot_paddrs` and call
- * `stm_bootstrap_free` per device against `stm_alloc_bootstrap`,
- * NOT `stm_alloc_free` — these paddrs are unknown to the user-data
- * allocator. The buffer ownership transfers to the caller; caller
- * MUST `free(*out_freed_boot_paddrs)` after iterating.
- *
- *   - *out_freed_boot_paddrs / *out_freed_boot_count = NULL/0 when
- *     the snap had no engine NODE overwrites. Caller skips the free
- *     loop AND the free()-of-buffer step.
- *   - On non-OK return both pairs are zero/NULL.
- *
- * Pre-9.7-impl-2-routing callers (tests + benches that don't deal
- * with engine NODE retention) MAY pass NULL for both
- * `out_freed_boot_paddrs` AND `out_freed_boot_count` to disable
- * bootstrap-list output. If either is non-NULL, both MUST be (the
- * pair is atomic). Refused otherwise with STM_EINVAL.
- *
- * The bootstrap-tier dead-list complements the paddr-tier dead-list
- * (stm_alloc class) and the cold-tier dead-list (CAS class). The
- * three lists are mutually exclusive in which-allocator-owns-the-
- * block sense; reclaim dispatches accordingly.
+ * Models snapshot.tla::SnapshotDelete + dead_tree.tla::Delete. The slot is
+ * marked ABSENT; the id is NOT recycled (next_snap_id only grows). A snap whose
+ * prev_snap_id named this one takes this one's prev_snap_id. The record stays,
+ * marked, until stm_snapshot_collect has given back what no other one names.
  */
 STM_MUST_USE
-stm_status stm_snapshot_delete(stm_snapshot_index *idx,
-                                 uint64_t snapshot_id,
-                                 uint64_t **out_freed_paddrs,
-                                 size_t *out_freed_count,
-                                 uint8_t **out_freed_cold_hashes,
-                                 size_t *out_freed_cold_count,
-                                 uint64_t **out_freed_boot_paddrs,
-                                 size_t *out_freed_boot_count);
+stm_status stm_snapshot_delete(stm_snapshot_index *idx, uint64_t snapshot_id);
 
 /*
- * As stm_snapshot_delete, for a snapshot a rollback is passing: the lists always
- * come back to the caller. The older neighbour they would move to is the rollback's
- * target or older, and what they name is decided against the target's view: a block
- * the view holds is live again, and on a list it would go at that list's delete.
+ * One step of what deleted snapshots still owe: about `most` entries go back,
+ * and how far it came is in the record, for the next step and the next mount.
+ * With P and N the PRESENT neighbours of a deleted snapshot, those are the
+ * entries that died in [its own capture, N's) and were born at or after P's
+ * (dead_tree.tla::Collect); any other is N's or P's to give back one day.
+ *
+ * An entry goes in the same commit as the block it names, or both stay. Where
+ * the tree does not read or change (any status but OK) what was given back
+ * stands, the cursor is right, and a later step tries again. A node of the tree
+ * that is damaged is passed over: its entries are lost, and the space of what
+ * they name with them.
  */
 STM_MUST_USE
-stm_status stm_snapshot_delete_past_rollback(stm_snapshot_index *idx,
-                                             uint64_t snapshot_id,
-                                             uint64_t **out_freed_paddrs,
-                                             size_t *out_freed_count,
-                                             uint8_t **out_freed_cold_hashes,
-                                             size_t *out_freed_cold_count,
-                                             uint64_t **out_freed_boot_paddrs,
-                                             size_t *out_freed_boot_count);
+stm_status stm_snapshot_collect(stm_snapshot_index *idx, uint64_t most,
+                                const stm_snapshot_reclaim_ops *ops, void *ctx,
+                                uint64_t *out_freed);
+
+/* Whether a deleted snapshot still owes something. */
+bool stm_snapshot_index_owes(const stm_snapshot_index *idx);
 
 /*
- * P6-deadlist: append `paddr` to the dead-list of the dataset's
- * most-recent PRESENT snapshot.
+ * A rollback to `snapshot_id` takes every entry of its dataset that died since
+ * the capture (dead_tree.tla::Rollback): one born before it is in the view and
+ * live again, and one born since goes through `ops`. That has to be in one
+ * commit with the live tree's change, or a later delete would free a live
+ * block. So _measure reads them all first and says how many there are: with
+ * anything but OK the rollback must not begin. If _lists fails part way the
+ * session is over, as after an abort.
  *
- * Semantics (dead_list.tla::OverwriteBlock):
- *   - If the dataset has no PRESENT snapshot, no snap holds the
- *     overwritten block, so it's safe for the caller to free it
- *     immediately. *out_should_free is set to true.
- *   - Otherwise the paddr is appended to the most-recent's
- *     dead-list and *out_should_free is set to false. The block
- *     is now "owned" by that snap until SnapDelete reaches it.
- *
- * Refused if:
- *   - dataset_id == 0 (STM_EINVAL).
- *   - paddr == 0 (STM_EINVAL — reserved sentinel).
- *   - paddr is already tracked by some PRESENT snap's dead_list
- *     (STM_EINVAL — single-ownership defense-in-depth, R33 P2).
- *   - realloc fails growing the dead_list (STM_ENOMEM — prior
- *     dead_list contents preserved, R33 P3-1).
- *   - the dataset's most-recent snap is at STM_SNAP_DEAD_LIST_MAX
- *     entries (STM_ENOSPC). The caller must keep the block allocated
- *     and count it (stm_snapshot_index_note_retained): freeing it
- *     would lose the snapshot, and the drop of a buffered write cannot
- *     be refused, its write() has answered.
+ * _forget_past_rollback then deletes a snapshot the rollback is passing, which
+ * owes nothing any more; it refuses as stm_snapshot_delete does.
  */
+STM_MUST_USE
+stm_status stm_snapshot_rollback_measure(stm_snapshot_index *idx,
+                                         uint64_t snapshot_id,
+                                         uint64_t *out_entries);
+STM_MUST_USE
+stm_status stm_snapshot_rollback_lists(stm_snapshot_index *idx,
+                                       uint64_t snapshot_id,
+                                       const stm_snapshot_reclaim_ops *ops,
+                                       void *ctx);
+STM_MUST_USE
+stm_status stm_snapshot_forget_past_rollback(stm_snapshot_index *idx,
+                                             uint64_t snapshot_id);
+
 /*
  * A block or node born at `birth_gen` is outside a snapshot's view when it was
  * written after the capture. A snapshot's extent_txg is the gen captured after its
  * own commit, so everything in its view has birth_gen < extent_txg and a birth equal
  * to it is the first write after the capture. A reflink keeps its source's gen, so
- * every record naming a block carries the block's own birth. Both answer false when
- * they cannot say: an unknown birth (0), a snapshot with no captured gen, no PRESENT
- * snapshot. A direct stm_snapshot_create must commit first to hold to this.
+ * every record naming a block carries the block's own birth. False for a snapshot
+ * that is not PRESENT.
  */
 bool stm_snapshot_index_outside_view(const stm_snapshot_index *idx,
                                      uint64_t snapshot_id, uint64_t birth_gen);
-bool stm_snapshot_index_born_after_most_recent(const stm_snapshot_index *idx,
-                                               uint64_t dataset_id,
-                                               uint64_t birth_gen);
 
 /*
- * Count a block (`node` false) or engine node (true) kept allocated because a
- * snapshot's list could not take it. RAM only, since boot, and only ever raised: a
+ * The live tree of `dataset_id` lets go of a block, a node of its engine, or a
+ * cold record's reference to a chunk, `born` in one generation (0: before every
+ * snapshot; for the reference, when the record took it) and dying in `died`, the
+ * one being written. *out_should_free: no snapshot names it, and it is the
+ * caller's to free now. Else it has an entry (dead_tree.tla::Drop).
+ *
+ * STM_EINVAL for a NULL argument, dataset 0, address 0 or the empty hash. With
+ * any other failure there is no entry, and a snapshot may name the block: it must
+ * not be freed, and the caller counts it (stm_snapshot_index_note_retained). A
+ * node left so comes back at the first mount after its last snapshot went; the
+ * space of a block does not.
+ */
+STM_MUST_USE
+stm_status stm_snapshot_index_overwrite_block(stm_snapshot_index *idx,
+                                              uint64_t dataset_id,
+                                              uint64_t paddr, uint64_t born,
+                                              uint64_t died,
+                                              bool *out_should_free);
+STM_MUST_USE
+stm_status stm_snapshot_index_overwrite_bootstrap_block(stm_snapshot_index *idx,
+                                                        uint64_t dataset_id,
+                                                        uint64_t paddr,
+                                                        uint64_t born,
+                                                        uint64_t died,
+                                                        bool *out_should_free);
+STM_MUST_USE
+stm_status stm_snapshot_index_overwrite_cold_block(
+    stm_snapshot_index *idx, uint64_t dataset_id,
+    const uint8_t content_hash[STM_SNAP_HASH_LEN], uint64_t taken,
+    uint64_t died, bool *out_should_deref);
+
+/*
+ * Count a block (`node` false) or engine node (true) kept allocated because no
+ * entry could be made for it. RAM only, since boot, and only ever raised: a
  * rollback that brings a kept block back does not lower it.
  */
 void stm_snapshot_index_note_retained(stm_snapshot_index *idx, bool node);
 void stm_snapshot_index_retained(const stm_snapshot_index *idx,
                                  uint64_t *out_blocks, uint64_t *out_nodes);
-
-STM_MUST_USE
-stm_status stm_snapshot_index_overwrite_block(stm_snapshot_index *idx,
-                                                 uint64_t dataset_id,
-                                                 uint64_t paddr,
-                                                 bool *out_should_free);
-
-/*
- * 9.7-impl-2-routing: mirror of `stm_snapshot_index_overwrite_block`
- * for the bootstrap allocator class (engine NODE paddrs allocated via
- * `stm_bootstrap_reserve`). Same single-ownership defense-in-depth +
- * cap-refusal semantics — refused if paddr already tracked by any
- * PRESENT snap's bootstrap_dead_list (STM_EINVAL); refused at
- * STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX (STM_ENOSPC).
- *
- * The bootstrap and paddr (stm_alloc) dead-lists are mutually
- * exclusive in single-ownership scope — the same `paddr` value in
- * BOTH lists is permitted (they're tracking blocks from different
- * allocators that happen to share the bit pattern). Single-ownership
- * is enforced WITHIN each list, NOT across.
- *
- * Spec mapping (dead_list.tla::OverwriteBlock) — same semantics with
- * the allocator class as a side parameter.
- *
- * Refused with:
- *   - STM_EINVAL on NULL idx / NULL out / dataset_id == 0 / paddr == 0.
- *   - STM_EINVAL if paddr is already tracked by some PRESENT snap's
- *     bootstrap_dead_list.
- *   - STM_ENOMEM on realloc failure (prior list preserved).
- *   - STM_ENOSPC at STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX cap.
- */
-STM_MUST_USE
-stm_status stm_snapshot_index_overwrite_bootstrap_block(
-    stm_snapshot_index *idx,
-    uint64_t dataset_id,
-    uint64_t paddr,
-    bool *out_should_free);
-
-/*
- * P6-deadlist observability: count of paddrs in `snapshot_id`'s
- * in-RAM dead-list. STM_ENOENT if not PRESENT. *out_count is 0 for
- * a present snap with no overwrites.
- */
-STM_MUST_USE
-stm_status stm_snapshot_dead_list_count(const stm_snapshot_index *idx,
-                                           uint64_t snapshot_id,
-                                           size_t *out_count);
-
-/*
- * 9.7-impl-4c-iii: non-destructive READ of `snapshot_id`'s in-RAM
- * paddr dead-list (data tier — stm_alloc-class). Returns a malloc'd
- * copy of the contents; caller MUST `free(*out_paddrs)`.
- *
- * The snapshot stays PRESENT and its dead-list is UNCHANGED — for an
- * atomic read-and-clear, callers run this BEFORE
- * `stm_snapshot_clear_dead_lists` under a lock that excludes other
- * mutators (rollback is the only consumer at v2.0; it holds fs->global
- * EX over the whole sequence).
- *
- * Used by `fs_rollback_reclaim_cleared_dead_list_garbage` to read S's
- * paddr dead-list BEFORE `clear_dead_lists` discards it, then filter
- * `\ snap_paddr_set` (paddrs the snapshot's frozen tree references
- * resurrect on rollback — must NOT be freed) and free the survivors
- * (pure post-snapshot COW garbage) via `stm_alloc_free`.
- *
- * Errors:
- *   - STM_EINVAL  - idx == NULL, snapshot_id == 0, or out params NULL.
- *   - STM_ENOENT  - snapshot_id not PRESENT in the index.
- *   - STM_ENOMEM  - allocation failed (no partial output: *out_paddrs
- *                   = NULL, *out_count = 0).
- *
- * On non-OK return, both *out_paddrs and *out_count are zero-init'd.
- * On OK with an empty dead-list, *out_paddrs is NULL and *out_count
- * is 0 (free(NULL) is well-defined).
- */
-STM_MUST_USE
-stm_status stm_snapshot_dead_list_get(stm_snapshot_index *idx,
-                                         uint64_t snapshot_id,
-                                         uint64_t **out_paddrs,
-                                         size_t *out_count);
-
-/*
- * 9.7-impl-2-routing: count of paddrs in `snapshot_id`'s in-RAM
- * bootstrap_dead_list (the parallel list for engine NODE paddrs).
- * STM_ENOENT if not PRESENT. *out_count is 0 for a present snap with
- * no engine NODE overwrites.
- */
-STM_MUST_USE
-stm_status stm_snapshot_bootstrap_dead_list_count(
-    const stm_snapshot_index *idx,
-    uint64_t snapshot_id,
-    size_t *out_count);
-
-/*
- * 9.7-impl-4c-iii: non-destructive READ of `snapshot_id`'s in-RAM
- * bootstrap_dead_list (boot tier — engine NODE paddrs / stm_bootstrap
- * class). Returns a malloc'd copy of the contents; caller MUST
- * `free(*out_paddrs)`. Mirror of `stm_snapshot_dead_list_get` for the
- * boot tier — same lock-and-read pattern, same error set.
- *
- * Used by `fs_rollback_reclaim_cleared_dead_list_garbage`'s boot-tier
- * branch: read S's boot dead-list, filter `\ snap_node_paddrs`, free
- * survivors via `stm_bootstrap_free`.
- */
-STM_MUST_USE
-stm_status stm_snapshot_bootstrap_dead_list_get(
-    stm_snapshot_index *idx,
-    uint64_t snapshot_id,
-    uint64_t **out_paddrs,
-    size_t *out_count);
-
-/*
- * 9.7-impl-4 (rollback): empty ALL THREE of a PRESENT snapshot's
- * dead-lists — the paddr-tier (stm_alloc class), the cold-tier (CAS
- * class), and the bootstrap-tier (engine NODE paddrs) — in place. The
- * snapshot itself stays PRESENT; only its dead-lists are cleared.
- *
- * Why rollback needs this (load-bearing — the corruption it prevents):
- * after a rollback to snapshot S, the live dataset tree IS S's frozen
- * tree. Every paddr on S's dead-lists that S's tree references is now
- * LIVE again. Leaving those paddrs dead-listed would let a later
- * `stm_snapshot_delete(S)` free live storage — a corruption. Clearing
- * resets S to a just-created dead-list state, which is exactly correct
- * once no divergence sits between S and live.
- *
- * The cleared entries are DISCARDED, not transferred to the caller —
- * unlike `stm_snapshot_delete`, this API frees the dead-list arrays
- * themselves and does NOT hand the entries back. The reason: a dead-list
- * holds a mix of entries S's tree references (now live — the obligation
- * MUST NOT be discharged) and intermediate COW garbage (genuinely
- * reclaimable). The snapshot module cannot tell them apart, so it
- * discharges neither — the garbage leaks. The leak's *shape* differs per
- * tier, but in all three it is a space cost, never a corruption:
- *   - paddr-tier + bootstrap-tier: the garbage paddr stays ALLOCATED
- *     (the deferred `stm_alloc_free` / `stm_bootstrap_free` never runs),
- *     so the allocator never reissues it and the AEAD `(paddr, gen)`
- *     nonce stays unique — a leaked allocator block.
- *   - cold-tier (CAS class): the garbage hash's `stm_cas_deref` never
- *     runs, so the CAS chunk's refcount never reaches 0 and the chunk is
- *     never auto-GC'd — a leaked CAS refcount, NOT an allocator paddr.
- *     (`stm_snapshot_delete`, by contrast, hands cold hashes back for
- *     the caller to `stm_cas_deref`.) For the now-live cold extents this
- *     same not-dereffing is *correct* — the refcount must stay up.
- * 9.7-impl-4b's diverged-block walk reclaims the genuine garbage across
- * all three tiers.
- *
- * Refuses STM_EINVAL on NULL idx / snapshot_id == 0, STM_ENOENT if the
- * snapshot is unknown / ABSENT. STM_OK whether or not the snapshot had
- * any dead-list entries (the empty case is a no-op); the record is written
- * again only when an entry was actually cleared (R157 P2-1).
- */
-STM_MUST_USE
-stm_status stm_snapshot_clear_dead_lists(stm_snapshot_index *idx,
-                                            uint64_t snapshot_id);
-
-/*
- * P7-CAS-4c: route a dropped COLD-extent record through the snap-aware
- * deref path. Mirror of `stm_snapshot_index_overwrite_block` for the
- * cold tier — when a COW operation (overwrite / truncate / delete-file)
- * drops a cold extent record from the live dataset, the caller MUST
- * call this to resolve the deref obligation:
- *
- *   - If a most-recent PRESENT snapshot exists for `dataset_id`:
- *     append `content_hash[32]` to that snap's cold-dead-list.
- *     `*out_should_deref = false`. The CAS-deref obligation is held
- *     by the snapshot until snap-delete fires it.
- *   - Otherwise (no PRESENT snap for the dataset): `*out_should_deref
- *     = true`. The caller MUST call `stm_cas_deref(idx, hash)`
- *     directly to release the CAS refcount.
- *
- * This composition realizes dead_list.tla::OverwriteCold + ensures
- * snap-captured cold extents remain reachable until the snap is
- * deleted (closes the P7-CAS-2 forward-noted gap that snapshots-
- * with-cold-extents could see dangling-hash reads).
- *
- * The caller-visible CAS refcount math: the cold record's CAS-deref
- * obligation is conserved (always exactly one deref per cold record
- * dropped from live, fired either now or at snap-delete time); cas.tla
- * ::RefcountConsistent at the C-impl boundary widens to "refcount =
- * (count of live cold extents at h) + (count of snap-cold-dead entries
- * at h across all PRESENT snaps)".
- *
- * Cold-dead-list shape: per R54 P1-1, the list is a MULTISET of hashes
- * (NOT a set) — distinct cold extents legitimately share content_hash
- * via dedup, intra-file dedup, or FastCDC sub-chunking, and a single
- * COW operation can drop multiple cold records sharing one hash. Each
- * entry represents one cold-record-drop's deref obligation.
- * dead_list.tla::ColdSingleOwnership is at the cold-extent-id level,
- * not the hash level.
- *
- * Refuses with:
- *   - STM_EINVAL on NULL idx / NULL out / dataset_id == 0 / NULL hash.
- *   - STM_EINVAL if hash is all-zero (CAS sentinel, never live).
- *   - STM_ECORRUPT if most_recent_locked returned a stale slot id (a
- *     case that signals in-RAM index corruption — same shape as the
- *     paddr-tier API).
- *   - STM_ENOSPC if the most-recent snap's cold-dead-list is at the
- *     STM_SNAP_COLD_DEAD_LIST_MAX cap. The record has already gone from the
- *     extent index, so the caller keeps the reference and counts it
- *     (stm_snapshot_index_note_retained).
- */
-STM_MUST_USE
-stm_status stm_snapshot_index_overwrite_cold_block(stm_snapshot_index *idx,
-                                                      uint64_t dataset_id,
-                                                      const uint8_t content_hash[STM_SNAP_HASH_LEN],
-                                                      bool *out_should_deref);
-
-/*
- * P7-CAS-4c: count of cold-hash entries in `snapshot_id`'s in-RAM
- * cold-dead-list. STM_ENOENT if snap not PRESENT. *out_count = 0 for
- * a snap with no cold-record overwrites.
- *
- * P7-CAS-4 R54 P3-3: snapshot_id == 0 is REJECTED with STM_EINVAL
- * (consistency with the rest of the snapshot API; ds=0 is the pool
- * sentinel and never names a valid snapshot).
- */
-STM_MUST_USE
-stm_status stm_snapshot_cold_dead_list_count(const stm_snapshot_index *idx,
-                                                 uint64_t snapshot_id,
-                                                 size_t *out_count);
-
-/*
- * 9.7-impl-4c-iii: non-destructive READ of `snapshot_id`'s in-RAM
- * cold_dead_list (cold tier — CAS-class deref obligations). Returns
- * a malloc'd copy: `*out_hashes` points to a buffer of `*out_count`
- * × `STM_SNAP_HASH_LEN` bytes (a packed array of 32-byte content
- * hashes — the same shape `stm_snapshot_delete` hands out via its
- * `out_freed_cold_hashes` parameter). Caller MUST `free(*out_hashes)`.
- *
- * The dead-list is a MULTISET — a single 32-byte hash MAY appear
- * multiple times, one entry per deferred-deref obligation. Mirror of
- * `stm_snapshot_dead_list_get` for the cold tier.
- *
- * Used by `fs_rollback_reclaim_cleared_dead_list_garbage`'s cold-tier
- * branch: read S's cold dead-list, compute `snap_unique[hash]` (per-
- * key merge of OLD vs SNAP COLD-record sets), and for each hash H
- * issue `dead_S(H) − snap_unique(H)` derefs (clamped at 0 — defense-
- * in-depth) via `stm_cas_deref`. The per-hash counted subtraction is
- * safe HERE — distinct from the 4c-ii live-divergence case — because
- * every snap_unique record has a corresponding dead-list entry (its
- * deferred deref), so `snap_unique(H) ≤ dead_S(H)` per hash.
- *
- * Errors:
- *   - STM_EINVAL  - idx == NULL, snapshot_id == 0, or out params NULL.
- *   - STM_ENOENT  - snapshot_id not PRESENT in the index.
- *   - STM_ENOMEM  - allocation failed (no partial output).
- *
- * On non-OK return, both *out_hashes and *out_count are zero-init'd.
- * On OK with an empty dead-list, *out_hashes is NULL and *out_count
- * is 0.
- */
-STM_MUST_USE
-stm_status stm_snapshot_cold_dead_list_get(stm_snapshot_index *idx,
-                                              uint64_t snapshot_id,
-                                              uint8_t **out_hashes,
-                                              size_t *out_count);
 
 /*
  * Increment snapshot's hold count. STM_ENOENT if not PRESENT; STM_EBUSY
@@ -745,10 +424,17 @@ STM_MUST_USE
 stm_status stm_snapshot_count(const stm_snapshot_index *idx,
                                 size_t *out_count);
 
-/* For the admission (stm_tree_image_measure), a record's lists full. */
+/* For the admission (stm_tree_image_measure). */
 STM_MUST_USE
 stm_status stm_snapshot_index_measure(stm_snapshot_index *idx,
                                       stm_tree_image_size *out);
+
+/* The same for the tree of what only snapshots name: what the next commit writes
+ * of it already, and the leaf bytes one more entry takes at most. */
+STM_MUST_USE
+stm_status stm_snapshot_index_lists_debt(stm_snapshot_index *idx,
+                                         stm_btree_engine_debt *out);
+uint64_t stm_snapshot_list_entry_bytes(void);
 
 /*
  * Count PRESENT snapshots for a specific dataset.
@@ -757,15 +443,6 @@ STM_MUST_USE
 stm_status stm_snapshot_dataset_count(const stm_snapshot_index *idx,
                                          uint64_t dataset_id,
                                          size_t *out_count);
-
-/*
- * Whether an older PRESENT snapshot of the same dataset is there: the delete of
- * `snapshot_id` then moves its lists to that one and frees nothing
- * (stm_snapshot_delete). STM_ENOENT for an id that is not PRESENT.
- */
-STM_MUST_USE
-stm_status stm_snapshot_has_older(const stm_snapshot_index *idx,
-                                  uint64_t snapshot_id, bool *out_older);
 
 /*
  * Most-recent PRESENT snapshot id for a dataset. Returns
@@ -828,8 +505,12 @@ stm_status stm_snapshot_collect_newer(const stm_snapshot_index *idx,
 
 /*
  * One encrypted tree under `ub_snap_root`, the image of what the index holds in
- * memory (tree_image.h). Keys are be64 snapshot_id (always ≥ 1; le64 before
- * v38). A pool without a snapshot has an empty tree.
+ * memory (tree_image.h). Keys are be64 snapshot_id (always ≥ 1). A pool that
+ * never had a snapshot has an empty tree.
+ *
+ * Under key 0 is the root of the tree of what only snapshots name (its keys are
+ * told in src/snapshot/dead_tree.h): paddr le64, gen le64, checksum[32]. So the
+ * checksum over this tree covers that one.
  *
  * Per-snapshot value layout (variable length):
  *
@@ -842,32 +523,22 @@ stm_status stm_snapshot_collect_newer(const stm_snapshot_index *idx,
  *   40         4    hold_count (le32) — persists across mount, like ZFS holds
  *   44         4    flags (le32)
  *   48         2    name_len (le16) — 1..STM_SNAP_NAME_MAX
- *   50         2    pad (zero)
+ *   50         1    0 for a snapshot. Else it is deleted and still owes something,
+ *                   from this kind on: 1 nodes, 2 blocks, 3 cold references
+ *   51         1    pad (zero)
  *   52         8    root_gen (le64) — engine root birth-gen (9.7-impl-3 v32)
  *   60        32    root_csum[32] — BLAKE3-256 of root node ciphertext (v32)
- *   92         L    name (UTF-8, no NUL)  L = name_len
- *   92+L       4    dead_count (le32) — 0..STM_SNAP_DEAD_LIST_MAX
- *   96+L     8*N    dead_paddrs (le64[N]) where N = dead_count
- *   --P7-CAS-4c v19 cold-dead tail:
- *   ...        4    cold_dead_count (le32) — 0..STM_SNAP_COLD_DEAD_LIST_MAX
- *   ...     32*N    cold_dead_hashes (32-byte content_hashes)
- *   --9.7-impl-2-routing v30→v31 bootstrap-dead tail:
- *   ...        4    boot_dead_count (le32) — 0..STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX
- *   ...      8*N    boot_dead_paddrs (le64[N]) — engine NODE paddrs
+ *   92         8    of that kind, from this death on (le64); 0 for a snapshot
+ *  100         L    name (UTF-8, no NUL)  L = name_len
  *
  * The (tree_root_paddr@8, root_gen@52, root_csum@60) triple is the
  * snapshot's captured per-dataset btree_engine root (9.7-impl-3 v32).
- * root_gen + root_csum sit at the end of the fixed prefix so the
- * v31 offsets 0..52 stay byte-identical — only the prefix grew.
  *
- * Total per record at v32: 96 + name_len + 8*dead_count
- *                          + 4 + 32*cold_dead_count
- *                          + 4 + 8*boot_dead_count bytes.
  * Each STM_UB_VERSION
  * bump that touches this layout is a hard format break enforced by
  * the uberblock version check (uberblock.c returns STM_EBADVERSION
  * on mismatch); the snapshot decoder is never reached on a pool of
- * a different version. The 92-byte fixed-prefix length check in
+ * a different version. The length check in
  * sp_decode_value is defense-in-depth at the snapshot layer —
  * pure-snapshot-record forgery is not in the threat model since
  * records are AEAD-validated under metadata_key, but the length
@@ -895,9 +566,15 @@ STM_MUST_USE
 stm_status stm_snapshot_index_load(stm_snapshot_index *idx,
                                       const stm_tree_image_root *root);
 
-/* The index's part of a commit, in the steps tree_image.h has them. What the
- * datasets' engines put on the lists as they finalize comes after the flush and
- * goes with the next commit. */
+/* The index's part of a commit, in the steps tree_image.h has them, after the
+ * datasets' engines have offered the nodes they let go of
+ * (stm_btree_engine_commit_offer): the tree of what only snapshots name goes
+ * with the flush.
+ *
+ * An abort or a keep takes that tree back to its durable root if the flush had
+ * written it, or if nodes were listed, whose engine goes back too. Blocks may have
+ * been given back since the last commit that it names again then, so the session is
+ * over: stm_snapshot_index_lists_lost, once true, stays so. */
 STM_MUST_USE
 stm_status stm_snapshot_index_flush(stm_snapshot_index *idx, uint64_t gen,
                                        stm_tree_image_root *out);
@@ -905,26 +582,19 @@ STM_MUST_USE
 stm_status stm_snapshot_index_finalize(stm_snapshot_index *idx);
 void stm_snapshot_index_abort(stm_snapshot_index *idx);
 void stm_snapshot_index_keep(stm_snapshot_index *idx, bool durable);
+bool stm_snapshot_index_lists_lost(const stm_snapshot_index *idx);
 
 /* #791 mount reconcile: report every live bootstrap node the snapshot subsystem
- * occupies via `fn` -- the index's tree plus every snapshot's captured content
- * engine root (the pinned older dataset root), and what the lists hold. Runs last of the trees: everything marked
- * before it is live, which is how it tells a list entry an older mount swept, and lets
- * go of it. See the reconcile API in stratum/bootstrap.h. */
+ * occupies via `fn` -- both trees of the index, every snapshot's captured content
+ * engine root (the pinned older dataset root), and every node with an entry. With
+ * any status but OK something was not read, and nothing may be swept. See the
+ * reconcile API in stratum/bootstrap.h. */
 STM_MUST_USE
 stm_status stm_snapshot_index_reconcile_mark(stm_snapshot_index *idx,
-                                                stm_bootstrap *boot,
                                                 stm_reconcile_mark_fn fn,
                                                 void *ctx);
 
-/* A mount whose pass did not finish, or never ran, told no stale list entry from a real
- * one, so a node on a list may be something else's by now. While this is set nothing frees a node off a
- * list: a delete or a rollback lets go of the entry, and the next good mount sweeps a node
- * nothing holds. In RAM only: each mount answers for itself. */
-void stm_snapshot_index_set_boot_lists_unverified(stm_snapshot_index *idx, bool unverified);
-bool stm_snapshot_index_boot_lists_unverified(const stm_snapshot_index *idx);
-
-/* Read the index's tree back from the device; STM_OK before the first commit. */
+/* Read both trees back from the device; STM_OK before the first commit. */
 STM_MUST_USE
 stm_status stm_snapshot_index_verify(const stm_snapshot_index *idx);
 
@@ -953,10 +623,9 @@ stm_status stm_snapshot_index_set_next_id(stm_snapshot_index *idx,
  * stm_dataset_index in the same pool). When set, snapshot_delete
  * refuses with STM_EBUSY if cb returns true.
  *
- * cb is invoked with idx->lock held; cb MUST NOT call back into
- * stm_snapshot_*. It may safely query other modules (e.g.,
- * stm_dataset_*) — those have their own locks. Lock order: snap_idx
- * outer, dataset_idx inner is the established direction here.
+ * cb is invoked with the index's lock released: it takes the dataset
+ * index's, and a commit goes from that one to this. The caller of delete
+ * keeps clones from being made meanwhile (fs->global).
  *
  * If no cb is registered (default), snap_delete uses today's hold-
  * count-only semantics.

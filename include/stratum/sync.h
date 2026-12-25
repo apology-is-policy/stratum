@@ -704,11 +704,15 @@ typedef struct {
     stm_tree_image_size datasets, snapshots, cas;
     stm_tree_image_size alloc;      /* device 0's allocator */
     stm_tree_image_size keys, repairs;
+    stm_btree_engine_debt lists;    /* what only snapshots name */
     uint64_t devices;   /* with an allocator: a root each */
     uint64_t clones;    /* datasets made of a snapshot */
     uint64_t most_keys; /* one dataset has */
     uint64_t unref;     /* chunks no record refers to, taken out and freed */
     uint64_t swept;     /* entries the last commit's sweep took, which no op claims */
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    uint64_t lists_last;    /* the last commit's nodes for `lists` */
+#endif
 } stm_sync_stores;
 
 /* Takes each store's lock in turn; the caller excludes commits. */
@@ -725,10 +729,13 @@ typedef struct {
                              * count of a run or of a chunk goes up or down */
     uint64_t chunks;        /* cold chunks made */
     uint64_t trees;         /* datasets whose tree the commit writes: the root
-                             * in its record, and the newest snapshot's lists */
+                             * in its record */
+    uint64_t tree_drops;    /* nodes those trees let go of */
     uint64_t datasets, dataset_edits;   /* records made; changed or gone */
     uint64_t clones;        /* of those made */
     uint64_t snapshots, snapshot_edits;
+    uint64_t list_takes, list_leaves;   /* entries of deleted snapshots given
+                                         * back, and the leaves they lie in */
     uint64_t keys, key_edits;
 } stm_sync_store_growth;
 

@@ -60,6 +60,7 @@ typedef struct {
     stm_tree_image_root   durable;      /* paddr 0: no tree */
     stm_tree_image_root   next;         /* the open flush's */
     bool                  open;         /* a flush awaits finalize or abort */
+    bool                  nodes;        /* some were put since the last commit */
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     stm_status            fail_next_put;
     stm_status            fail_next_read;
@@ -90,7 +91,7 @@ void stm_dead_tree_load(stm_dead_tree *t, const stm_tree_image_root *root);
 void stm_dead_tree_close(stm_dead_tree *t);
 
 /* In memory until the next flush. A second record of a chunk with the same gens
- * counts one more; a node or a block is there once. */
+ * counts one more; a node or a block is there once, and again is STM_EINVAL. */
 STM_MUST_USE
 stm_status stm_dead_tree_put(stm_dead_tree *t, const stm_dead_entry *e);
 /* The entry whole, whatever its count. STM_ECORRUPT if it is not there. */
@@ -98,30 +99,42 @@ STM_MUST_USE
 stm_status stm_dead_tree_take(stm_dead_tree *t, const stm_dead_entry *e);
 
 void stm_dead_place_first(const stm_dead_range *r, stm_dead_place *at);
+/* The death `at` stands in: whatever the range has of earlier ones was read.
+ * Not for one at the end. */
+uint64_t stm_dead_place_died(const stm_dead_place *at);
 /* The next entries of `r` from `at` on, up to `cap`, in the order of their
- * keys; *n is 0 at the end only. Entries of the range's deaths born before
- * born_lo are passed over, not read: a new place in the tree for each death
- * that has some. */
+ * keys. Entries of the range's deaths born before born_lo are passed over, not
+ * read: a new place in the tree for each death that has some, and *seeks of
+ * them at most, which it counts down. So *n may be 0 before at->end.
+ *
+ * A node whose bytes are not what was written ends the reading with its error if
+ * `unread` is NULL. Else it is counted there and passed over, and what it held is
+ * not told of: for a caller that only gives back, never for one that has to know
+ * of every entry. */
 STM_MUST_USE
 stm_status stm_dead_tree_read(stm_dead_tree *t, const stm_dead_range *r,
-                              stm_dead_place *at, stm_dead_entry *out,
-                              size_t cap, size_t *n);
-/* The same for every node entry of every dataset. */
+                              stm_dead_place *at, uint64_t *seeks,
+                              uint64_t *unread,
+                              stm_dead_entry *out, size_t cap, size_t *n);
+/* The same for every node entry of every dataset; *n is 0 at the end only. */
 STM_MUST_USE
 stm_status stm_dead_tree_read_nodes(stm_dead_tree *t, stm_dead_place *at,
                                     stm_dead_entry *out, size_t cap, size_t *n);
 
 /* The three phases of a commit. A flush with nothing changed answers the
- * durable root and writes nothing. A flush that fails opens nothing. An abort
- * goes back to the durable tree, as a dataset's engine does, and what was put
- * and taken since is lost with what the engines wrote: the caller's session is
- * over then. */
+ * durable root and writes nothing. A flush that fails opens nothing.
+ *
+ * An abort goes back to the durable tree if a flush had written, and also if
+ * nodes were put: their engine went back, and names them again. True: what was
+ * put and taken since the last commit is lost, blocks among it that the
+ * allocators were told of, and the caller's session is over. False: all of it
+ * stands for the next flush. */
 STM_MUST_USE
 stm_status stm_dead_tree_flush(stm_dead_tree *t, uint64_t gen,
                                stm_tree_image_root *out);
 STM_MUST_USE
 stm_status stm_dead_tree_finalize(stm_dead_tree *t);
-void stm_dead_tree_abort(stm_dead_tree *t);
+bool stm_dead_tree_abort(stm_dead_tree *t);
 
 /* Each node of the durable tree, once. */
 STM_MUST_USE
