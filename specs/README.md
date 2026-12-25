@@ -21,7 +21,8 @@ runs to its end ("Running in CI").
   `Next` holds a `Terminating` step naming the states a run may stop in.
 - A cfg too slow for every push carries one `\* HEAVY: <why>` line; one
   too slow for a GitHub job carries a `\* RELEASE: <how far GitHub got>`
-  line too.
+  line too. A RELEASE cfg of invariants alone may name a module that cuts its
+  starts into pieces, `\* PARTS: quorum_rest_part` (`tools/tlc-release.py`).
 - Each module keeps a clean cfg off the HEAVY list (lint checks it): a clean
   model too big for every push gets a smaller twin that is not, as
   `extent_small.cfg` is `extent.cfg`'s.
@@ -53,9 +54,10 @@ temporal failure "Temporal properties were violated.").
   to `tlc-heavy/<name>`: one job per HEAVY cfg, GitHub's 6 h a job. A
   RELEASE cfg's job is TLC's random simulation (`simulate`) for that time:
   any violation fails it, but a clean simulation is evidence, not a proof.
-- Before each release, on a bigger machine: `tlc-matrix.py release JAR`
-  runs every RELEASE cfg to its end, with no cap (docs/PRODUCTION-PLAN.md
-  T6.4).
+- Before each release, every RELEASE cfg to its end (docs/PRODUCTION-PLAN.md
+  T6.4): `.github/workflows/tlc-release.yml`, by hand or on a push to
+  `tlc-release/<name>`, in stages of 5 h 33 min that go on from TLC's
+  checkpoint; or `tlc-matrix.py release JAR` on a bigger machine, with no cap.
 
 ## SPEC-TO-CODE mapping
 
