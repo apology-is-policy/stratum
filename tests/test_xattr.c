@@ -728,7 +728,7 @@ STM_TEST(xattr_drop_some_takes_the_first_in_key_order) {
 STM_TEST(xattr_ub_version_is_v39) {
     /* The xattr layer's on-disk value format is unchanged since v26 but rides
      * the latest version constant. */
-    STM_ASSERT_EQ((unsigned)STM_UB_VERSION, (unsigned)39u);
+    STM_ASSERT_EQ((unsigned)STM_UB_VERSION, (unsigned)40u);
 }
 
 /* ------------------------------------------------------------------ */

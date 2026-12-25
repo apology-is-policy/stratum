@@ -15821,15 +15821,16 @@ static void sync_store_claims(const stm_sync_stores *z,
     };
     /* A chunk that loses its last reference leaves in the same commit, and
      * its blocks are freed. */
+    const uint64_t counts = sync_sat_add(g->data_drops, g->data_frees);
     is[STORE_CAS] = &z->cas;
     c[STORE_CAS]  = (stm_tree_image_claim){
         .adds  = g->chunks,
-        .edits = sync_sat_add(sync_min(g->data_drops, chunks), z->unref),
+        .edits = sync_sat_add(sync_min(counts, chunks), z->unref),
     };
     is[STORE_ALLOC] = &z->alloc;
     c[STORE_ALLOC]  = (stm_tree_image_claim){
         .adds  = g->data_pieces,
-        .edits = sync_sat_add(g->data_drops, z->unref),
+        .edits = sync_sat_add(counts, z->unref),
     };
     is[STORE_KEYS] = &z->keys;
     c[STORE_KEYS]  = (stm_tree_image_claim){ .adds = g->keys,

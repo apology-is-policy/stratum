@@ -577,12 +577,18 @@ extern "C" {
  * `ub_reserved_hdr`: what the whole pool is sealed with, chosen when it is made.
  * No upgrade path (vote 68): a v38 pool is refused and created again.
  *
+ * v39->v40 (votes 53, 55, 63): what the live trees let go of while a snapshot
+ * names it is entries of one tree (dead_tree.h) in place of three lists in each
+ * snapshot's record, of 256 at most. A record holds how far the delete of its
+ * snapshot came, and the record of id 0 that tree's root. No upgrade path (vote
+ * 68): a v39 pool is refused and created again.
+ *
  * See `docs/phase-9.7-design.md` section 3.1 / section 3.3 + section 4 + section 5 for the
  * staging. */
-#define STM_UB_VERSION        39u
+#define STM_UB_VERSION        40u
 
 /* The oldest version this build reads. */
-#define STM_UB_VERSION_MIN_COMPAT  39u
+#define STM_UB_VERSION_MIN_COMPAT  40u
 
 /* Fixed sizes. */
 #define STM_UB_SIZE           4096u                      /* one uberblock */

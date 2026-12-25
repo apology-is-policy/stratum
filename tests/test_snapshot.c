@@ -17,6 +17,7 @@
  */
 #include "tharness.h"
 #include "test_cx.h"
+#include "snapshot_lists.h"
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
 #include <stratum/crypto.h>
@@ -25,28 +26,19 @@
 #include <stratum/snapshot.h>
 #include <stratum/snapshot_testing.h>
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-/* P6-deadlist + P7-CAS-4c: stm_snapshot_delete now returns BOTH the
- * freed-paddr list AND the freed-cold-hash list via out-args. Tests
- * that don't exercise the dead-lists use this thin wrapper to retain
- * the single-arg ergonomics. */
+/* The delete and all it owes, of which this test wants to know nothing. */
 static stm_status snap_delete_simple(stm_snapshot_index *idx, uint64_t id) {
-    uint64_t *freed       = NULL;
-    size_t    n           = 0;
-    uint8_t  *cold_hashes = NULL;
-    size_t    cold_n      = 0;
-    stm_status rs = stm_snapshot_delete(idx, id, &freed, &n,
-                                          &cold_hashes, &cold_n,
-                                          /*out_boot_paddrs=*/NULL,
-                                          /*out_boot_count=*/NULL);
-    free(freed);
-    free(cold_hashes);
-    return rs;
+    t_given g = { 0 };
+    stm_status s = t_snap_delete(idx, id, &g);
+    t_given_free(&g);
+    return s;
 }
 
 /* ------------------------------------------------------------------ */
@@ -87,7 +79,7 @@ STM_TEST(snap_create_basic) {
 
     uint64_t snap_id = 0;
     STM_ASSERT_OK(stm_snapshot_create(idx, 42 /* dataset */, "daily-1",
-                                         0xCAFEBABE, 0, NULL, 0, &snap_id));
+                                         0xCAFEBABE, 0, NULL, 1, &snap_id));
     STM_ASSERT_EQ(snap_id, (uint64_t)1);
 
     stm_snapshot_entry e;
@@ -109,15 +101,15 @@ STM_TEST(snap_create_arg_validation) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     uint64_t out = 0;
-    STM_ASSERT_ERR(stm_snapshot_create(NULL, 1, "x", 0, 0, NULL, 0, &out), STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_create(idx, 0, "x", 0, 0, NULL, 0, &out), STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_create(idx, 1, NULL, 0, 0, NULL, 0, &out), STM_EINVAL);
+    STM_ASSERT_ERR(stm_snapshot_create(NULL, 1, "x", 0, 0, NULL, 1, &out), STM_EINVAL);
+    STM_ASSERT_ERR(stm_snapshot_create(idx, 0, "x", 0, 0, NULL, 1, &out), STM_EINVAL);
+    STM_ASSERT_ERR(stm_snapshot_create(idx, 1, NULL, 0, 0, NULL, 1, &out), STM_EINVAL);
     STM_ASSERT_ERR(stm_snapshot_create(idx, 1, "x", 0, 0, NULL, 0, NULL), STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_create(idx, 1, "", 0, 0, NULL, 0, &out), STM_EINVAL);
+    STM_ASSERT_ERR(stm_snapshot_create(idx, 1, "", 0, 0, NULL, 1, &out), STM_EINVAL);
     char too_long[STM_SNAP_NAME_MAX + 2];
     memset(too_long, 'a', sizeof too_long);
     too_long[sizeof too_long - 1] = '\0';
-    STM_ASSERT_ERR(stm_snapshot_create(idx, 1, too_long, 0, 0, NULL, 0, &out), STM_EINVAL);
+    STM_ASSERT_ERR(stm_snapshot_create(idx, 1, too_long, 0, 0, NULL, 1, &out), STM_EINVAL);
     stm_snapshot_index_close(idx);
 }
 
@@ -125,9 +117,9 @@ STM_TEST(snap_create_chain_links_prev) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     uint64_t s1 = 0, s2 = 0, s3 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0xa1, 0, NULL, 0, &s1));
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "b", 0xa2, 0, NULL, 0, &s2));
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "c", 0xa3, 0, NULL, 0, &s3));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0xa1, 0, NULL, 1, &s1));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "b", 0xa2, 0, NULL, 1, &s2));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "c", 0xa3, 0, NULL, 1, &s3));
 
     /* Each new snap's prev = previous. */
     stm_snapshot_entry e;
@@ -140,7 +132,7 @@ STM_TEST(snap_create_chain_links_prev) {
 
     /* Different dataset gets independent chain. */
     uint64_t t1 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 7, "alpha", 0xb1, 0, NULL, 0, &t1));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 7, "alpha", 0xb1, 0, NULL, 1, &t1));
     STM_ASSERT_OK(stm_snapshot_lookup(idx, t1, &e));
     STM_ASSERT_EQ(e.prev_snap_id, STM_SNAP_NO_PREV);
     stm_snapshot_index_close(idx);
@@ -150,10 +142,10 @@ STM_TEST(snap_create_rejects_duplicate_name_in_dataset) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     uint64_t s1 = 0, s2 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "daily", 0, 0, NULL, 0, &s1));
-    STM_ASSERT_ERR(stm_snapshot_create(idx, 1, "daily", 0, 0, NULL, 0, &s2), STM_EEXIST);
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "daily", 0, 0, NULL, 1, &s1));
+    STM_ASSERT_ERR(stm_snapshot_create(idx, 1, "daily", 0, 0, NULL, 1, &s2), STM_EEXIST);
     /* Same name in DIFFERENT dataset is fine. */
-    STM_ASSERT_OK(stm_snapshot_create(idx, 2, "daily", 0, 0, NULL, 0, &s2));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 2, "daily", 0, 0, NULL, 1, &s2));
     STM_ASSERT_NE(s1, s2);
     stm_snapshot_index_close(idx);
 }
@@ -164,9 +156,9 @@ STM_TEST(snap_chain_txg_strictly_increases) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     uint64_t s1 = 0, s2 = 0, s3 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &s1));
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "b", 0, 0, NULL, 0, &s2));
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "c", 0, 0, NULL, 0, &s3));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 1, &s1));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "b", 0, 0, NULL, 1, &s2));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "c", 0, 0, NULL, 1, &s3));
     stm_snapshot_entry e1, e2, e3;
     STM_ASSERT_OK(stm_snapshot_lookup(idx, s1, &e1));
     STM_ASSERT_OK(stm_snapshot_lookup(idx, s2, &e2));
@@ -184,7 +176,7 @@ STM_TEST(snap_delete_basic) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &s));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 1, &s));
     STM_ASSERT_OK(snap_delete_simple(idx, s));
 
     stm_snapshot_entry e;
@@ -200,7 +192,7 @@ STM_TEST(snap_delete_refused_while_held) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &s));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 1, &s));
     STM_ASSERT_OK(stm_snapshot_hold(idx, s));
     STM_ASSERT_ERR(snap_delete_simple(idx, s), STM_EBUSY);
 
@@ -214,7 +206,7 @@ STM_TEST(snap_multiple_holds_each_must_release) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &s));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 1, &s));
     STM_ASSERT_OK(stm_snapshot_hold(idx, s));
     STM_ASSERT_OK(stm_snapshot_hold(idx, s));
     STM_ASSERT_OK(stm_snapshot_hold(idx, s));
@@ -235,7 +227,7 @@ STM_TEST(snap_release_without_hold_rejected) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &s));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 1, &s));
     STM_ASSERT_ERR(stm_snapshot_release(idx, s), STM_EINVAL);
     /* And on unknown id. */
     STM_ASSERT_ERR(stm_snapshot_release(idx, 9999u), STM_ENOENT);
@@ -248,7 +240,7 @@ STM_TEST(snap_hold_on_unknown_id_rejected) {
     STM_ASSERT_ERR(stm_snapshot_hold(idx, 9999u), STM_ENOENT);
     /* And on already-deleted id. */
     uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &s));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 1, &s));
     STM_ASSERT_OK(snap_delete_simple(idx, s));
     STM_ASSERT_ERR(stm_snapshot_hold(idx, s), STM_ENOENT);
     stm_snapshot_index_close(idx);
@@ -256,25 +248,11 @@ STM_TEST(snap_hold_on_unknown_id_rejected) {
 
 /* A long hold refuses both deletes as a hold does, counts as holds do, and
  * shows in the entry beside hold_count, which it leaves alone. */
-static stm_status snap_delete_past_rollback_simple(stm_snapshot_index *idx,
-                                                   uint64_t id) {
-    uint64_t *freed = NULL, *boot = NULL;
-    uint8_t  *cold = NULL;
-    size_t    n = 0, cold_n = 0, boot_n = 0;
-    stm_status rs = stm_snapshot_delete_past_rollback(idx, id, &freed, &n,
-                                                      &cold, &cold_n,
-                                                      &boot, &boot_n);
-    free(freed);
-    free(cold);
-    free(boot);
-    return rs;
-}
-
 STM_TEST(snap_long_hold_refuses_both_deletes) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &s));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 1, &s));
     STM_ASSERT_OK(stm_snapshot_long_hold(idx, s));
     STM_ASSERT_OK(stm_snapshot_long_hold(idx, s));
     stm_snapshot_entry e;
@@ -282,7 +260,7 @@ STM_TEST(snap_long_hold_refuses_both_deletes) {
     STM_ASSERT_EQ(e.long_holds, 2u);
     STM_ASSERT_EQ(e.hold_count, 0u);
     STM_ASSERT_ERR(snap_delete_simple(idx, s), STM_EBUSY);
-    STM_ASSERT_ERR(snap_delete_past_rollback_simple(idx, s), STM_EBUSY);
+    STM_ASSERT_ERR(stm_snapshot_forget_past_rollback(idx, s), STM_EBUSY);
     STM_ASSERT_OK(stm_snapshot_long_release(idx, s));
     STM_ASSERT_ERR(snap_delete_simple(idx, s), STM_EBUSY);
     STM_ASSERT_OK(stm_snapshot_long_release(idx, s));
@@ -301,8 +279,8 @@ STM_TEST(snap_claim_is_all_or_none_and_turns_holds_away) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     uint64_t ids[2] = {0, 0};
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &ids[0]));
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "b", 0, 0, NULL, 0, &ids[1]));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 1, &ids[0]));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "b", 0, 0, NULL, 1, &ids[1]));
 
     /* Either kind of hold on one refuses the claim, and leaves the other
      * unmarked. */
@@ -321,7 +299,7 @@ STM_TEST(snap_claim_is_all_or_none_and_turns_holds_away) {
     STM_ASSERT_ERR(stm_snapshot_long_hold(idx, ids[0]), STM_EBUSY);
     STM_ASSERT_ERR(stm_snapshot_hold(idx, ids[1]), STM_EBUSY);
     STM_ASSERT_ERR(stm_snapshot_claim(idx, ids, 1), STM_EBUSY);
-    STM_ASSERT_OK(snap_delete_past_rollback_simple(idx, ids[0]));
+    STM_ASSERT_OK(stm_snapshot_forget_past_rollback(idx, ids[0]));
     stm_snapshot_unclaim(idx, ids, 2);
     STM_ASSERT_OK(stm_snapshot_long_hold(idx, ids[1]));
     STM_ASSERT_OK(stm_snapshot_long_release(idx, ids[1]));
@@ -340,7 +318,7 @@ STM_TEST(snap_mark_compromised_roundtrip) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &s));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 1, &s));
 
     stm_snapshot_entry e;
     /* Fresh snap: not compromised. */
@@ -375,7 +353,7 @@ STM_TEST(snap_mark_compromised_unknown_id_rejected) {
     STM_ASSERT_ERR(stm_snapshot_unmark_compromised(idx, 9999u), STM_ENOENT);
     /* And on an already-deleted snap. */
     uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &s));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 1, &s));
     STM_ASSERT_OK(snap_delete_simple(idx, s));
     STM_ASSERT_ERR(stm_snapshot_mark_compromised(idx, s), STM_ENOENT);
     STM_ASSERT_ERR(stm_snapshot_unmark_compromised(idx, s), STM_ENOENT);
@@ -390,7 +368,7 @@ STM_TEST(snap_tree_root_is_immutable) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0xDEADBEEF, 0, NULL, 0, &s));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0xDEADBEEF, 0, NULL, 1, &s));
 
     stm_snapshot_entry e1, e2;
     STM_ASSERT_OK(stm_snapshot_lookup(idx, s, &e1));
@@ -408,7 +386,7 @@ STM_TEST(snap_tree_root_is_immutable) {
     /* Even after creating other snaps in same dataset, this snap's
      * tree_root is unaffected. */
     uint64_t s2 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "b", 0xBADCAB1E, 0, NULL, 0, &s2));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "b", 0xBADCAB1E, 0, NULL, 1, &s2));
     STM_ASSERT_OK(stm_snapshot_lookup(idx, s, &e2));
     STM_ASSERT_EQ(e2.tree_root_paddr, e1.tree_root_paddr);
 
@@ -423,12 +401,12 @@ STM_TEST(snap_id_never_recycled) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     uint64_t a = 0, b = 0, c = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &a));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 1, &a));
     STM_ASSERT_OK(snap_delete_simple(idx, a));
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "b", 0, 0, NULL, 0, &b));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "b", 0, 0, NULL, 1, &b));
     STM_ASSERT_TRUE(b > a);
     STM_ASSERT_OK(snap_delete_simple(idx, b));
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &c));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 1, &c));
     /* Re-using name "a" in same dataset is fine after the original was
      * deleted; new id is still monotonic. */
     STM_ASSERT_TRUE(c > b);
@@ -443,9 +421,9 @@ STM_TEST(snap_dataset_count_basic) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     uint64_t a = 0, b = 0, c = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &a));
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "b", 0, 0, NULL, 0, &b));
-    STM_ASSERT_OK(stm_snapshot_create(idx, 7, "x", 0, 0, NULL, 0, &c));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 1, &a));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "b", 0, 0, NULL, 1, &b));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 7, "x", 0, 0, NULL, 1, &c));
 
     size_t n = 0;
     STM_ASSERT_OK(stm_snapshot_count(idx, &n));
@@ -470,10 +448,10 @@ STM_TEST(snap_most_recent_basic) {
     STM_ASSERT_EQ(latest, STM_SNAP_NO_PREV);
 
     uint64_t a = 0, b = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &a));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 1, &a));
     STM_ASSERT_OK(stm_snapshot_most_recent(idx, 1, &latest));
     STM_ASSERT_EQ(latest, a);
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "b", 0, 0, NULL, 0, &b));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "b", 0, 0, NULL, 1, &b));
     STM_ASSERT_OK(stm_snapshot_most_recent(idx, 1, &latest));
     STM_ASSERT_EQ(latest, b);
     /* After deleting most-recent, latest falls back to previous. */
@@ -494,9 +472,9 @@ STM_TEST(snap_iter_visits_all_present) {
     stm_snapshot_index *idx = NULL;
     STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
     uint64_t a = 0, b = 0, c = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &a));
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "b", 0, 0, NULL, 0, &b));
-    STM_ASSERT_OK(stm_snapshot_create(idx, 7, "c", 0, 0, NULL, 0, &c));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 1, &a));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "b", 0, 0, NULL, 1, &b));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 7, "c", 0, 0, NULL, 1, &c));
     STM_ASSERT_OK(snap_delete_simple(idx, b));   /* ABSENT → not visited */
 
     size_t count = 0;
@@ -520,7 +498,7 @@ STM_TEST(snap_advance_txg_refuses_regression) {
 
     /* Created snap stamps the new txg+1. */
     uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &s));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 1, &s));
     stm_snapshot_entry e;
     STM_ASSERT_OK(stm_snapshot_lookup(idx, s, &e));
     STM_ASSERT_EQ(e.created_txg, (uint64_t)201);
@@ -540,7 +518,7 @@ STM_TEST(snap_grows_past_initial_capacity) {
     for (int i = 0; i < N; i++) {
         char name[16];
         snprintf(name, sizeof name, "s_%d", i);
-        STM_ASSERT_OK(stm_snapshot_create(idx, 1, name, (uint64_t)i, 0, NULL, 0, &ids[i]));
+        STM_ASSERT_OK(stm_snapshot_create(idx, 1, name, (uint64_t)i, 0, NULL, 1, &ids[i]));
     }
     size_t n = 0;
     STM_ASSERT_OK(stm_snapshot_count(idx, &n));
@@ -576,7 +554,7 @@ static void *snap_concurrent_creator(void *arg) {
          * don't interfere — we want to test pure id-allocation
          * + slot-array race, not name-uniqueness. */
         stm_status s = stm_snapshot_create(c->idx, (uint64_t)(c->tid + 1),
-                                              name, (uint64_t)i, 0, NULL, 0, &c->ids[i]);
+                                              name, (uint64_t)i, 0, NULL, 1, &c->ids[i]);
         if (s != STM_OK) c->fail_count++;
     }
     return NULL;
@@ -638,7 +616,7 @@ static void *snap_same_dataset_creator(void *arg) {
          * per-dataset chain (most_recent + name uniqueness within the
          * dataset). */
         stm_status s = stm_snapshot_create(c->idx, 1, name,
-                                              (uint64_t)i, 0, NULL, 0, &c->ids[i]);
+                                              (uint64_t)i, 0, NULL, 1, &c->ids[i]);
         if (s != STM_OK) c->fail_count++;
     }
     return NULL;
@@ -726,16 +704,6 @@ static const uint8_t  SPP_KEY[32] = {
 };
 
 static char spp_tmp_path[256];
-
-static stm_status snap_delete_helper_links(stm_snapshot_index *idx, uint64_t id) {
-    uint64_t *freed = NULL;
-    size_t    n = 0, cold_n = 0;
-    uint8_t  *cold = NULL;
-    stm_status rs = stm_snapshot_delete(idx, id, &freed, &n, &cold, &cold_n, NULL, NULL);
-    free(freed);
-    free(cold);
-    return rs;
-}
 
 static void spp_make_tmp(const char *tag) {
     snprintf(spp_tmp_path, sizeof spp_tmp_path,
@@ -902,7 +870,7 @@ STM_TEST(snap_create_captures_root_triple) {
     /* root_csum NULL ⇒ all-zero csum stored. */
     uint64_t s2 = 0;
     STM_ASSERT_OK(stm_snapshot_create(idx, /*ds*/1, "nullcsum",
-                                         0, 0, NULL, 0, &s2));
+                                         0, 0, NULL, 1, &s2));
     STM_ASSERT_OK(stm_snapshot_lookup(idx, s2, &e));
     STM_ASSERT_EQ(e.tree_root_paddr, (uint64_t)0);
     STM_ASSERT_EQ(e.root_gen,        (uint64_t)0);
@@ -973,7 +941,7 @@ STM_TEST(snapshot_persist_commit_idempotent_on_clean) {
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
     STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     uint64_t a = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "snap1", 0x1000, 0, NULL, 0, &a));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "snap1", 0x1000, 0, NULL, 1, &a));
 
     uint64_t paddr1 = 0; uint8_t cs1[32];
     STM_ASSERT_OK(spp_commit(idx, 1u, &paddr1, cs1));
@@ -1008,7 +976,7 @@ STM_TEST(snapshot_persist_long_hold_is_never_written) {
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
     STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     uint64_t a = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "snap1", 0x1000, 0, NULL, 0, &a));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "snap1", 0x1000, 0, NULL, 1, &a));
     uint64_t paddr1 = 0; uint8_t cs1[32];
     STM_ASSERT_OK(spp_commit(idx, 1u, &paddr1, cs1));
 
@@ -1055,7 +1023,7 @@ STM_TEST(snapshot_persist_load_wrong_csum_rejected) {
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
     STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     uint64_t a = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "s", 0x100, 0, NULL, 0, &a));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "s", 0x100, 0, NULL, 1, &a));
     uint64_t paddr = 0; uint8_t cs[32];
     STM_ASSERT_OK(spp_commit(idx, 1u, &paddr, cs));
 
@@ -1088,7 +1056,7 @@ STM_TEST(snapshot_persist_load_wrong_key_rejected) {
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
     STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     uint64_t a = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "s", 0x100, 0, NULL, 0, &a));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "s", 0x100, 0, NULL, 1, &a));
     uint64_t paddr = 0; uint8_t cs[32];
     STM_ASSERT_OK(spp_commit(idx, 1u, &paddr, cs));
 
@@ -1126,7 +1094,7 @@ STM_TEST(snapshot_persist_current_txg_seeded_from_max_created) {
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
     STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     uint64_t a = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "snap1", 0x100, 0, NULL, 0, &a));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "snap1", 0x100, 0, NULL, 1, &a));
     stm_snapshot_entry e;
     STM_ASSERT_OK(stm_snapshot_lookup(idx, a, &e));
     STM_ASSERT_EQ(e.created_txg, (uint64_t)51);
@@ -1150,7 +1118,7 @@ STM_TEST(snapshot_persist_current_txg_seeded_from_max_created) {
     STM_ASSERT(txg_after >= 51u);
 
     uint64_t b1 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx2, 1, "snap2", 0x200, 0, NULL, 0, &b1));
+    STM_ASSERT_OK(stm_snapshot_create(idx2, 1, "snap2", 0x200, 0, NULL, 1, &b1));
     STM_ASSERT_OK(stm_snapshot_lookup(idx2, b1, &e));
     STM_ASSERT(e.created_txg > 51u);
 
@@ -1170,9 +1138,9 @@ STM_TEST(snapshot_persist_next_id_seeded_after_load) {
     STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
     STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
     uint64_t a, c, e;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "x", 1, 0, NULL, 0, &a));
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "y", 2, 0, NULL, 0, &c));
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "z", 3, 0, NULL, 0, &e));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "x", 1, 0, NULL, 1, &a));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "y", 2, 0, NULL, 1, &c));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "z", 3, 0, NULL, 1, &e));
     STM_ASSERT_EQ(a, (uint64_t)1);
     STM_ASSERT_EQ(e, (uint64_t)3);
 
@@ -1196,19 +1164,12 @@ STM_TEST(snapshot_persist_next_id_seeded_after_load) {
 
     /* New Create gets id=4. */
     uint64_t newer = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx2, 1, "newer", 4, 0, NULL, 0, &newer));
+    STM_ASSERT_OK(stm_snapshot_create(idx2, 1, "newer", 4, 0, NULL, 1, &newer));
     STM_ASSERT_EQ(newer, (uint64_t)4);
 
     STM_ASSERT_ERR(stm_snapshot_index_set_next_id(idx2, 2u), STM_EINVAL);
     /* Nor to a deleted one's id: the slots stay in id order. */
-    uint64_t *f1 = NULL, *f3 = NULL;
-    uint8_t *f2 = NULL;
-    size_t n1 = 0, n2 = 0, n3 = 0;
-    STM_ASSERT_OK(stm_snapshot_delete(idx2, newer, &f1, &n1, &f2, &n2, &f3,
-                                      &n3));
-    free(f1);
-    free(f2);
-    free(f3);
+    STM_ASSERT_OK(snap_delete_simple(idx2, newer));
     STM_ASSERT_ERR(stm_snapshot_index_set_next_id(idx2, newer), STM_EINVAL);
     STM_ASSERT_OK(stm_snapshot_index_set_next_id(idx2, 100u));
 
@@ -1219,335 +1180,585 @@ STM_TEST(snapshot_persist_next_id_seeded_after_load) {
 }
 
 /* ------------------------------------------------------------------ */
-/* P6-deadlist: dead_list.tla::OverwriteBlock + SnapDelete C impl.    */
+/* What only snapshots name (dead_tree.tla).                           */
 /* ------------------------------------------------------------------ */
 
-STM_TEST(snap_overwrite_no_snap_signals_caller_to_free) {
-    /* dead_list.tla: most_recent_snap = 0 ⇒ OverwriteBlock frees the
-     * paddr immediately (no snap holds it). */
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-
-    bool should_free = false;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, /*ds*/1, 0xCAFE,
-                                                        &should_free));
-    STM_ASSERT_TRUE(should_free);
-
-    stm_snapshot_index_close(idx);
+static void sl_hash(uint32_t k, uint8_t h[STM_SNAP_HASH_LEN])
+{
+    memset(h, 0, STM_SNAP_HASH_LEN);
+    memcpy(h, &k, sizeof k);
 }
 
-STM_TEST(snap_overwrite_appends_to_most_recent) {
-    /* dead_list.tla: most_recent_snap > 0 ⇒ b is appended to that
-     * snap's dead-list. */
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-
-    uint64_t s1 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, /*ds*/1, "snap1", 0, 0, NULL, 0, &s1));
-
-    bool should_free = true;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0x1000,
-                                                        &should_free));
-    STM_ASSERT_FALSE(should_free);
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0x2000,
-                                                        &should_free));
-    STM_ASSERT_FALSE(should_free);
-
-    size_t dc = 0;
-    STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, s1, &dc));
-    STM_ASSERT_EQ(dc, (size_t)2);
-
-    /* Different dataset's overwrite is independent. */
-    bool sf2 = false;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, /*ds*/2, 0x3000,
-                                                        &sf2));
-    STM_ASSERT_TRUE(sf2);  /* ds=2 has no snap yet */
-
-    stm_snapshot_index_close(idx);
+/* Drop one of each kind, `k` in its address or hash; all three answer alike. */
+static bool sl_drop3(stm_snapshot_index *idx, uint64_t ds, uint32_t k,
+                     uint64_t born, uint64_t died)
+{
+    uint8_t h[STM_SNAP_HASH_LEN];
+    bool a = false, b = false, c = false;
+    sl_hash(k, h);
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, ds, k, born, died, &a));
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(idx, ds, k, born,
+                                                               died, &b));
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(idx, ds, h, born, died,
+                                                          &c));
+    STM_ASSERT_TRUE(a == b && b == c);
+    return a;
 }
 
-STM_TEST(snap_overwrite_appends_to_latest_snap) {
-    /* Two snaps in same dataset: overwrite goes to the highest-id
-     * (most_recent) one. */
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    uint64_t s1 = 0, s2 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "first",  0, 0, NULL, 0, &s1));
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "second", 0, 0, NULL, 0, &s2));
-
-    bool sf;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0xAAAA, &sf));
-    STM_ASSERT_FALSE(sf);
-
-    size_t dc1 = 99, dc2 = 99;
-    STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, s1, &dc1));
-    STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, s2, &dc2));
-    STM_ASSERT_EQ(dc1, (size_t)0);   /* old snap unaffected */
-    STM_ASSERT_EQ(dc2, (size_t)1);   /* most-recent receives it */
-
-    stm_snapshot_index_close(idx);
+/* The list of `s` has `want` entries of each kind. */
+static void sl_count(stm_snapshot_index *idx, uint64_t s, size_t want)
+{
+    size_t n = 0;
+    STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, s, &n));
+    STM_ASSERT_EQ(n, want);
+    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(idx, s, &n));
+    STM_ASSERT_EQ(n, want);
+    STM_ASSERT_OK(stm_snapshot_cold_dead_list_count(idx, s, &n));
+    STM_ASSERT_EQ(n, want);
 }
 
-STM_TEST(snap_overwrite_arg_validation) {
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    bool sf = false;
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_block(NULL, 1, 0x1, &sf),
-                   STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_block(idx, 1, 0x1, NULL),
-                   STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_block(idx, 0, 0x1, &sf),
-                   STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_block(idx, 1, 0,   &sf),
-                   STM_EINVAL);
-    stm_snapshot_index_close(idx);
+typedef struct { stm_bdev *d; stm_bootstrap *b; stm_snapshot_index *idx; } sl_fix;
+
+static sl_fix sl_open(const char *tag)
+{
+    sl_fix f = { 0 };
+    spp_make_tmp(tag);
+    spp_open_fresh(&f.d, &f.b);
+    f.idx = spp_index(f.d, f.b);
+    return f;
 }
 
-STM_TEST(snap_overwrite_refuses_duplicate_paddr) {
-    /* R33 P2: single-ownership defense-in-depth. A paddr already
-     * tracked by some snap's dead_list cannot be appended again. */
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    uint64_t s1 = 0, s2 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "first",  0, 0, NULL, 0, &s1));
-
-    bool sf;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0xABCD, &sf));
-    /* Same paddr again → EINVAL (would be in the same slot). */
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_block(idx, 1, 0xABCD, &sf),
-                   STM_EINVAL);
-
-    /* Create a second snap; same paddr in OTHER snap also refused
-     * (cross-snap defense). */
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "second", 0, 0, NULL, 0, &s2));
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_block(idx, 1, 0xABCD, &sf),
-                   STM_EINVAL);
-
-    stm_snapshot_index_close(idx);
+static void sl_close(sl_fix *f)
+{
+    stm_snapshot_index_close(f->idx);
+    stm_ebr_drain();
+    stm_bootstrap_close(f->b);
+    stm_bdev_close(f->d);
+    unlink(spp_tmp_path);
 }
 
-STM_TEST(snap_overwrite_caps_at_max) {
-    /* dead_list.tla doesn't model a cap, but the C impl bounds the
-     * in-line tail at STM_SNAP_DEAD_LIST_MAX. Beyond that, OverwriteBlock
-     * returns STM_ENOSPC. */
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "fill", 0, 0, NULL, 0, &s));
+/* Which snapshot names a drop, at each boundary: born before the capture, and
+ * dead at or after it. With none, and in another dataset, it is freed. */
+STM_TEST(snap_drop_is_kept_iff_a_snapshot_names_it) {
+    sl_fix f = sl_open("names");
+    uint64_t a = 0, b = 0;
+    STM_ASSERT_TRUE(sl_drop3(f.idx, 1, 1u, 3u, 5u));
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+    STM_ASSERT_TRUE(sl_drop3(f.idx, 2, 2u, 3u, 12u));
+    STM_ASSERT_TRUE(sl_drop3(f.idx, 1, 3u, 10u, 12u));   /* the first write after */
+    STM_ASSERT_FALSE(sl_drop3(f.idx, 1, 4u, 9u, 12u));   /* the last one before */
+    STM_ASSERT_FALSE(sl_drop3(f.idx, 1, 5u, 9u, 10u));   /* dropped at once */
+    STM_ASSERT_FALSE(sl_drop3(f.idx, 1, 6u, 0u, 12u));   /* older than all */
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "b", 0, 0, NULL, 20u, &b));
+    STM_ASSERT_FALSE(sl_drop3(f.idx, 1, 7u, 9u, 20u));
+    STM_ASSERT_FALSE(sl_drop3(f.idx, 1, 8u, 19u, 20u));
+    STM_ASSERT_TRUE(sl_drop3(f.idx, 1, 9u, 20u, 21u));
+    sl_count(f.idx, a, 3u);
+    sl_count(f.idx, b, 2u);
+    sl_close(&f);
+}
 
-    bool sf;
-    for (uint32_t i = 0; i < STM_SNAP_DEAD_LIST_MAX; i++) {
-        uint64_t paddr = (uint64_t)0x1000 + i;
-        STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, paddr, &sf));
-        STM_ASSERT_FALSE(sf);
+/* A delete gives back what neither neighbour names, and leaves what one does where
+ * it is, for that one's delete. */
+STM_TEST(snap_delete_gives_back_what_no_other_names) {
+    sl_fix f = sl_open("between");
+    uint64_t a = 0, b = 0, c = 0;
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "b", 0, 0, NULL, 20u, &b));
+    STM_ASSERT_FALSE(sl_drop3(f.idx, 1, 1u, 9u, 21u));    /* a's and b's */
+    STM_ASSERT_FALSE(sl_drop3(f.idx, 1, 2u, 10u, 29u));   /* b's alone */
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "c", 0, 0, NULL, 30u, &c));
+    STM_ASSERT_FALSE(sl_drop3(f.idx, 1, 3u, 15u, 30u));   /* b's and c's */
+    STM_ASSERT_FALSE(sl_drop3(f.idx, 1, 4u, 9u, 31u));    /* everybody's */
+
+    t_given g = { 0 };
+    STM_ASSERT_OK(t_snap_delete(f.idx, b, &g));
+    STM_ASSERT_TRUE(g.n_blocks == 1u && g.n_nodes == 1u && g.n_chunks == 1u);
+    STM_ASSERT_TRUE(g.blocks[0] == 2u && g.nodes[0] == 2u && g.chunks[0][0] == 2u);
+    sl_count(f.idx, a, 1u);
+    sl_count(f.idx, c, 2u);
+    t_given_free(&g);
+    STM_ASSERT_OK(t_snap_delete(f.idx, a, &g));
+    STM_ASSERT_TRUE(g.n_blocks == 1u && g.blocks[0] == 1u);
+    sl_count(f.idx, c, 2u);
+    t_given_free(&g);
+    STM_ASSERT_OK(t_snap_delete(f.idx, c, &g));
+    STM_ASSERT_TRUE(g.n_blocks == 2u && g.n_nodes == 2u && g.n_chunks == 2u);
+    STM_ASSERT_TRUE(t_has(g.blocks, 2u, 3u) && t_has(g.blocks, 2u, 4u));
+    t_given_free(&g);
+    sl_close(&f);
+}
+
+/* Records of one chunk let go in one generation are one entry that counts them,
+ * and each reference comes back. */
+STM_TEST(snap_chunk_dropped_twice_comes_back_twice) {
+    sl_fix f = sl_open("twice");
+    uint64_t a = 0;
+    uint8_t h[STM_SNAP_HASH_LEN];
+    bool gone = true;
+    sl_hash(7u, h);
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+    for (unsigned i = 0; i < 3u; i++)
+        STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(f.idx, 1, h, 5u, 12u,
+                                                              &gone));
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(f.idx, 1, h, 6u, 12u,
+                                                          &gone));
+    STM_ASSERT_FALSE(gone);
+    size_t n = 0;
+    STM_ASSERT_OK(stm_snapshot_cold_dead_list_count(f.idx, a, &n));
+    STM_ASSERT_EQ(n, (size_t)4);
+    t_given g = { 0 };
+    STM_ASSERT_OK(t_snap_delete(f.idx, a, &g));
+    STM_ASSERT_EQ(g.n_chunks, (size_t)4);
+    t_given_free(&g);
+    sl_close(&f);
+}
+
+/* No entry for what cannot be: and a block or a node has one owner, which lets go
+ * of it once. The same address may be a node's and a block's. */
+STM_TEST(snap_drop_refuses_what_cannot_be) {
+    sl_fix f = sl_open("args");
+    uint64_t a = 0;
+    const uint8_t zero[STM_SNAP_HASH_LEN] = { 0 }, h[STM_SNAP_HASH_LEN] = { 1 };
+    bool go = false;
+    size_t n = 0;
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+    STM_ASSERT_ERR(stm_snapshot_create(f.idx, 1, "z", 0, 0, NULL, 0u, &a), STM_EINVAL);
+    STM_ASSERT_ERR(stm_snapshot_index_overwrite_block(NULL, 1, 1, 5u, 12u, &go), STM_EINVAL);
+    STM_ASSERT_ERR(stm_snapshot_index_overwrite_block(f.idx, 0, 1, 5u, 12u, &go), STM_EINVAL);
+    STM_ASSERT_ERR(stm_snapshot_index_overwrite_block(f.idx, 1, 0, 5u, 12u, &go), STM_EINVAL);
+    STM_ASSERT_ERR(stm_snapshot_index_overwrite_block(f.idx, 1, 1, 5u, 12u, NULL), STM_EINVAL);
+    STM_ASSERT_ERR(stm_snapshot_index_overwrite_bootstrap_block(f.idx, 1, 0, 5u, 12u, &go), STM_EINVAL);
+    STM_ASSERT_ERR(stm_snapshot_index_overwrite_cold_block(f.idx, 1, zero, 5u, 12u, &go), STM_EINVAL);
+    STM_ASSERT_ERR(stm_snapshot_index_overwrite_cold_block(f.idx, 1, NULL, 5u, 12u, &go), STM_EINVAL);
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(f.idx, 1, 1, 5u, 12u, &go));
+    STM_ASSERT_ERR(stm_snapshot_index_overwrite_block(f.idx, 1, 1, 5u, 12u, &go), STM_EINVAL);
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(f.idx, 1, 1, 5u, 12u, &go));
+    STM_ASSERT_ERR(stm_snapshot_index_overwrite_bootstrap_block(f.idx, 1, 1, 5u, 12u, &go), STM_EINVAL);
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(f.idx, 1, h, 5u, 12u, &go));
+    sl_count(f.idx, a, 1u);
+    STM_ASSERT_ERR(stm_snapshot_dead_list_count(f.idx, 99u, &n), STM_ENOENT);
+
+    t_given g = { 0 };
+    uint64_t e = 0;
+    STM_ASSERT_ERR(stm_snapshot_delete(NULL, a), STM_EINVAL);
+    STM_ASSERT_ERR(stm_snapshot_delete(f.idx, 99u), STM_ENOENT);
+    STM_ASSERT_ERR(stm_snapshot_collect(NULL, 1u, &T_GIVEN_OPS, &g, NULL), STM_EINVAL);
+    STM_ASSERT_ERR(stm_snapshot_collect(f.idx, 1u, NULL, &g, NULL), STM_EINVAL);
+    STM_ASSERT_FALSE(stm_snapshot_index_owes(NULL));
+    STM_ASSERT_FALSE(stm_snapshot_index_owes(f.idx));
+    STM_ASSERT_ERR(stm_snapshot_rollback_measure(f.idx, 99u, &e), STM_ENOENT);
+    STM_ASSERT_ERR(stm_snapshot_rollback_lists(f.idx, 99u, &T_GIVEN_OPS, &g), STM_ENOENT);
+    STM_ASSERT_EQ(t_given_n(&g), (size_t)0);
+    sl_close(&f);
+}
+
+/* Held, a snapshot keeps what it names; let go, it gives it back in steps of the
+ * size asked for, each once, and the mark counts as one that is not done. */
+STM_TEST(snap_delete_owes_until_the_last_step) {
+    enum { N = 500 };
+    sl_fix f = sl_open("steps");
+    uint64_t a = 0, freed = 0;
+    stm_snapshot_lists_stats st;
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+    for (uint32_t k = 1; k <= (uint32_t)N; k++)
+        STM_ASSERT_FALSE(sl_drop3(f.idx, 1, k, 5u, 10u + k / 7u));
+    STM_ASSERT_OK(stm_snapshot_hold(f.idx, a));
+    STM_ASSERT_ERR(stm_snapshot_delete(f.idx, a), STM_EBUSY);
+    STM_ASSERT_FALSE(stm_snapshot_index_owes(f.idx));
+    sl_count(f.idx, a, (size_t)N);
+    STM_ASSERT_OK(stm_snapshot_release(f.idx, a));
+
+    t_given g = { 0 };
+    STM_ASSERT_OK(stm_snapshot_delete(f.idx, a));
+    STM_ASSERT_ERR(stm_snapshot_delete(f.idx, a), STM_ENOENT);
+    stm_snapshot_index_lists_stats(f.idx, &st);
+    STM_ASSERT_EQ(st.deleting, 1u);
+    unsigned steps = 0;
+    for (size_t had = 0; stm_snapshot_index_owes(f.idx); had = t_given_n(&g)) {
+        STM_ASSERT_TRUE(++steps < 200u);
+        STM_ASSERT_OK(stm_snapshot_collect(f.idx, 50u, &T_GIVEN_OPS, &g, &freed));
+        STM_ASSERT_EQ(t_given_n(&g) - had, (size_t)freed);
+        STM_ASSERT_TRUE(freed <= 50u);
     }
-    /* Cap reached. */
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_block(idx, 1, 0xDEAD, &sf),
-                   STM_ENOSPC);
+    /* Of one kind they lie side by side, so nearly every step is a full one. */
+    STM_ASSERT_TRUE(steps >= 30u && steps <= 48u);
+    STM_ASSERT_TRUE(g.n_blocks == (size_t)N && g.n_nodes == (size_t)N &&
+                    g.n_chunks == (size_t)N);
+    for (uint32_t k = 1; k <= (uint32_t)N; k++)
+        STM_ASSERT_TRUE(t_has(g.blocks, g.n_blocks, k) &&
+                        t_has(g.nodes, g.n_nodes, k));
+    stm_snapshot_index_lists_stats(f.idx, &st);
+    STM_ASSERT_EQ(st.deleting, 0u);
+    t_given_free(&g);
 
-    stm_snapshot_index_close(idx);
-}
-
-/* ------------------------------------------------------------------ */
-/* R158 P2-2: targeted unit tests for the new bootstrap-tier APIs     */
-/* (stm_snapshot_index_overwrite_bootstrap_block +                     */
-/*  stm_snapshot_bootstrap_dead_list_count + stm_snapshot_delete's     */
-/*  new bootstrap pair output + mismatched-NULL atomicity).            */
-/* ------------------------------------------------------------------ */
-
-STM_TEST(snap_overwrite_boot_no_snap_signals_caller_to_free) {
-    /* No PRESENT snap in chain → should_free=true; caller frees via
-     * stm_bootstrap_free directly. */
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    bool should_free = false;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(
-        idx, /*ds*/1, 0xCAFE, &should_free));
-    STM_ASSERT_TRUE(should_free);
-    stm_snapshot_index_close(idx);
-}
-
-STM_TEST(snap_overwrite_boot_appends_to_most_recent) {
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    uint64_t s1 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, /*ds*/1, "snap1", 0, 0, NULL, 0, &s1));
-
-    bool should_free = true;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(
-        idx, 1, 0x1000, &should_free));
-    STM_ASSERT_FALSE(should_free);
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(
-        idx, 1, 0x2000, &should_free));
-    STM_ASSERT_FALSE(should_free);
-
-    size_t bc = 0;
-    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(idx, s1, &bc));
-    STM_ASSERT_EQ(bc, (size_t)2);
-
-    /* Cross-dataset isolation: dataset 2's overwrite is unaffected by
-     * dataset 1's snap. */
-    bool sf2 = false;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(
-        idx, /*ds*/2, 0x3000, &sf2));
-    STM_ASSERT_TRUE(sf2);
-
-    stm_snapshot_index_close(idx);
-}
-
-STM_TEST(snap_overwrite_boot_arg_validation) {
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    bool sf = false;
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_bootstrap_block(NULL, 1, 0x1, &sf),
-                   STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_bootstrap_block(idx, 1, 0x1, NULL),
-                   STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_bootstrap_block(idx, 0, 0x1, &sf),
-                   STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_bootstrap_block(idx, 1, 0,   &sf),
-                   STM_EINVAL);
-    stm_snapshot_index_close(idx);
-}
-
-STM_TEST(snap_overwrite_boot_refuses_duplicate_paddr) {
-    /* R33 P2 doctrine carry: single-ownership scoped to boot-tier list. */
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    uint64_t s1 = 0, s2 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "first", 0, 0, NULL, 0, &s1));
-    bool sf;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(
-        idx, 1, 0xABCD, &sf));
-    /* Same paddr again → EINVAL within the most-recent snap. */
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_bootstrap_block(
-        idx, 1, 0xABCD, &sf), STM_EINVAL);
-    /* Cross-snap defense: create another snap; same paddr still refused. */
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "second", 0, 0, NULL, 0, &s2));
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_bootstrap_block(
-        idx, 1, 0xABCD, &sf), STM_EINVAL);
-    stm_snapshot_index_close(idx);
-}
-
-STM_TEST(snap_overwrite_boot_paddr_collisions_across_tiers_permitted) {
-    /* Cross-list (paddr-tier vs boot-tier) collisions are NOT defended
-     * against — different allocators may legitimately produce the same
-     * bit pattern. Single-ownership is scoped per list. */
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    uint64_t s1 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "shared", 0, 0, NULL, 0, &s1));
-    bool sf;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0xBEEF, &sf));
-    STM_ASSERT_FALSE(sf);
-    /* Same paddr value in boot-tier list IS permitted. */
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(
-        idx, 1, 0xBEEF, &sf));
-    STM_ASSERT_FALSE(sf);
-    stm_snapshot_index_close(idx);
-}
-
-STM_TEST(snap_overwrite_boot_caps_at_max) {
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "fill", 0, 0, NULL, 0, &s));
-    bool sf;
-    for (uint32_t i = 0; i < STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX; i++) {
-        uint64_t paddr = (uint64_t)0x1000 + i;
-        STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(
-            idx, 1, paddr, &sf));
-        STM_ASSERT_FALSE(sf);
+    /* Where an older snapshot names every other one, each death is a place of its
+     * own, and a step looks at no more places than it may. */
+    uint64_t b = 0, c = 0;
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "b", 0, 0, NULL, 1000u, &b));
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "c", 0, 0, NULL, 2000u, &c));
+    for (uint32_t k = 1; k <= 200u; k++) {
+        STM_ASSERT_FALSE(sl_drop3(f.idx, 1, 2u * k, 999u, 2000u + k));
+        STM_ASSERT_FALSE(sl_drop3(f.idx, 1, 2u * k + 1u, 1500u, 2000u + k));
     }
-    STM_ASSERT_ERR(stm_snapshot_index_overwrite_bootstrap_block(
-        idx, 1, 0xDEAD, &sf), STM_ENOSPC);
-    stm_snapshot_index_close(idx);
+    STM_ASSERT_OK(stm_snapshot_delete(f.idx, c));
+    for (steps = 0; stm_snapshot_index_owes(f.idx); steps++) {
+        STM_ASSERT_TRUE(steps < 1000u);
+        STM_ASSERT_OK(stm_snapshot_collect(f.idx, 64u, &T_GIVEN_OPS, &g, &freed));
+        STM_ASSERT_TRUE(freed <= 1u + 64u / STM_SNAP_COLLECT_PLACE);
+    }
+    STM_ASSERT_TRUE(g.n_blocks == 200u && g.n_nodes == 200u && g.n_chunks == 200u);
+    for (size_t i = 0; i < g.n_blocks; i++) STM_ASSERT_EQ(g.blocks[i] % 2u, 1u);
+    sl_count(f.idx, b, 200u);
+    t_given_free(&g);
+    sl_close(&f);
 }
 
-STM_TEST(snap_boot_dead_list_count_arg_validation) {
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    size_t c = 99;
-    STM_ASSERT_ERR(stm_snapshot_bootstrap_dead_list_count(NULL, 1, &c),
-                   STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_bootstrap_dead_list_count(idx, 1, NULL),
-                   STM_EINVAL);
-    /* Unknown snap → ENOENT. */
-    STM_ASSERT_ERR(stm_snapshot_bootstrap_dead_list_count(idx, 999, &c),
-                   STM_ENOENT);
-    stm_snapshot_index_close(idx);
+/* An entry that cannot be put is told, and nothing is there. A reading that fails
+ * leaves the delete where it was, and it goes on the next time. */
+STM_TEST(snap_lists_failures_leave_them_right) {
+    sl_fix f = sl_open("fail");
+    uint64_t a = 0, freed = 9, e = 0;
+    bool go = true;
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+    stm_snapshot_lists_fail_for_test(f.idx, STM_ENOMEM, STM_OK);
+    STM_ASSERT_ERR(stm_snapshot_index_overwrite_block(f.idx, 1, 1u, 5u, 12u, &go), STM_ENOMEM);
+    for (uint32_t k = 1; k <= 100u; k++)
+        STM_ASSERT_FALSE(sl_drop3(f.idx, 1, k, 5u, 12u));
+    stm_snapshot_lists_fail_for_test(f.idx, STM_OK, STM_EIO);
+    STM_ASSERT_ERR(stm_snapshot_rollback_measure(f.idx, a, &e), STM_EIO);
+    STM_ASSERT_OK(stm_snapshot_rollback_measure(f.idx, a, &e));
+    STM_ASSERT_EQ(e, 300u);
+
+    t_given g = { 0 };
+    uint8_t kind = 0, was_kind = 0;
+    uint64_t died = 0, was = 0;
+    STM_ASSERT_OK(stm_snapshot_delete(f.idx, a));
+    STM_ASSERT_OK(stm_snapshot_collect(f.idx, 30u, &T_GIVEN_OPS, &g, &freed));
+    STM_ASSERT_TRUE(freed != 0u);
+    STM_ASSERT_OK(stm_snapshot_owed_for_test(f.idx, a, &was_kind, &was));
+    stm_snapshot_lists_fail_for_test(f.idx, STM_OK, STM_EIO);
+    STM_ASSERT_ERR(stm_snapshot_collect(f.idx, 30u, &T_GIVEN_OPS, &g, &freed), STM_EIO);
+    STM_ASSERT_EQ(freed, 0u);
+    STM_ASSERT_OK(stm_snapshot_owed_for_test(f.idx, a, &kind, &died));
+    STM_ASSERT_TRUE(kind == was_kind && died == was);
+    t_snap_collect_all(f.idx, &g);
+    STM_ASSERT_TRUE(g.n_blocks == 100u && g.n_nodes == 100u && g.n_chunks == 100u);
+    for (uint32_t k = 1; k <= 100u; k++)
+        STM_ASSERT_TRUE(t_has(g.blocks, 100u, k) && t_has(g.nodes, 100u, k));
+    t_given_free(&g);
+    sl_close(&f);
 }
 
-STM_TEST(snap_delete_mismatched_null_boot_pair_refused) {
-    /* The bootstrap output pair is atomic: both NULL OR both non-NULL.
-     * Mismatched NULL → STM_EINVAL refused at function entry, leaving
-     * the existing pair outputs zero/NULL per the documented contract. */
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "victim", 0, 0, NULL, 0, &s));
+typedef struct { uint64_t v[256]; size_t n; } sl_nodes;
 
-    uint64_t *freed = (uint64_t *)0xDEADBEEF;
-    size_t n = 99;
-    uint8_t *cold = (uint8_t *)0xCAFEBABE;
-    size_t cn = 99;
-    uint64_t *bp = NULL;
-    /* bp NULL but bc non-NULL → EINVAL. */
-    size_t bn = 99;
-    STM_ASSERT_ERR(stm_snapshot_delete(idx, s, &freed, &n, &cold, &cn,
-                                          NULL, &bn),
-                   STM_EINVAL);
-    STM_ASSERT_TRUE(freed == NULL);
-    STM_ASSERT_EQ(n, (size_t)0);
-    STM_ASSERT_TRUE(cold == NULL);
-    STM_ASSERT_EQ(cn, (size_t)0);
-
-    /* The other half: bp non-NULL but count NULL → also EINVAL. */
-    freed = (uint64_t *)0xDEADBEEF;
-    n = 99; cold = (uint8_t *)0xCAFEBABE; cn = 99;
-    STM_ASSERT_ERR(stm_snapshot_delete(idx, s, &freed, &n, &cold, &cn,
-                                          &bp, NULL),
-                   STM_EINVAL);
-    STM_ASSERT_TRUE(freed == NULL);
-    STM_ASSERT_EQ(n, (size_t)0);
-    STM_ASSERT_TRUE(cold == NULL);
-    STM_ASSERT_EQ(cn, (size_t)0);
-
-    /* Snap is STILL present — refusal was atomic. */
-    size_t bc = 0;
-    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(idx, s, &bc));
-    STM_ASSERT_EQ(bc, (size_t)0);
-    stm_snapshot_index_close(idx);
+static void sl_node_cb(void *ctx, uint64_t paddr, uint32_t nblocks)
+{
+    sl_nodes *l = ctx;
+    STM_ASSERT_TRUE(nblocks == STM_BOOTSTRAP_NODE_BLOCKS && l->n < 256u);
+    l->v[l->n++] = paddr;
 }
 
-STM_TEST(snap_delete_transfers_boot_dead_list) {
-    /* Happy path: non-NULL boot pair receives transferred ownership. */
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "src", 0, 0, NULL, 0, &s));
-    bool sf;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(
-        idx, 1, 0xB001, &sf));
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(
-        idx, 1, 0xB002, &sf));
+static void sl_flip(uint64_t paddr)
+{
+    const off_t at = (off_t)(stm_paddr_offset(paddr) * 4096u + 5000u);
+    uint8_t c = 0;
+    int fd = open(spp_tmp_path, O_RDWR);
+    STM_ASSERT_TRUE(fd >= 0 && pread(fd, &c, 1, at) == 1);
+    c ^= 0x40u;
+    STM_ASSERT_TRUE(pwrite(fd, &c, 1, at) == 1 && close(fd) == 0);
+}
 
-    uint64_t *freed = NULL; size_t fn = 0;
-    uint8_t  *cold  = NULL; size_t cn = 0;
-    uint64_t *boot  = NULL; size_t bn = 0;
-    STM_ASSERT_OK(stm_snapshot_delete(idx, s, &freed, &fn, &cold, &cn,
-                                         &boot, &bn));
-    STM_ASSERT_EQ(fn, (size_t)0);
-    STM_ASSERT_TRUE(freed == NULL);
-    STM_ASSERT_EQ(cn, (size_t)0);
-    STM_ASSERT_TRUE(cold == NULL);
-    STM_ASSERT_EQ(bn, (size_t)2);
-    STM_ASSERT_TRUE(boot != NULL);
-    STM_ASSERT_EQ(boot[0], (uint64_t)0xB001);
-    STM_ASSERT_EQ(boot[1], (uint64_t)0xB002);
-    free(boot);
+/* Each node of the store damaged in turn. One of the records' tree and the load
+ * refuses. One of the entries' and a delete goes on past it: what it held is lost,
+ * counted, and the rest comes back; a rollback, which has to know of every entry,
+ * is refused. */
+STM_TEST(snap_delete_passes_over_a_damaged_node) {
+    enum { N = 3000 };
+    sl_fix f = sl_open("damage");
+    uint64_t a = 0, paddr = 0, e = 0;
+    uint8_t cs[32];
+    bool go = false;
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+    for (uint32_t k = 1; k <= (uint32_t)N; k++)
+        STM_ASSERT_OK(stm_snapshot_index_overwrite_block(f.idx, 1, k, 5u,
+                                                         11u + k / 300u, &go));
+    STM_ASSERT_OK(spp_commit(f.idx, 21u, &paddr, cs));
+    sl_nodes l = { .n = 0 };
+    STM_ASSERT_OK(stm_snapshot_index_reconcile_mark(f.idx, sl_node_cb, &l));
+    unsigned refused = 0, leaves = 0, above = 0;
+    for (size_t i = 0; i < l.n; i++) {
+        sl_flip(l.v[i]);
+        stm_snapshot_index_close(f.idx);
+        f.idx = spp_index(f.d, f.b);
+        if (spp_load(f.idx, paddr, 21u, cs) != STM_OK) {
+            refused++;
+            sl_flip(l.v[i]);
+            continue;
+        }
+        t_given g = { 0 };
+        stm_snapshot_lists_stats st;
+        stm_status m = stm_snapshot_rollback_measure(f.idx, a, &e);
+        STM_ASSERT_TRUE(m == STM_EBADTAG || m == STM_ECORRUPT);
+        STM_ASSERT_OK(t_snap_delete(f.idx, a, &g));
+        stm_snapshot_index_lists_stats(f.idx, &st);
+        STM_ASSERT_TRUE(st.unread != 0u && g.n_blocks < (size_t)N);
+        for (size_t k = 1; k < g.n_blocks; k++)
+            STM_ASSERT_TRUE(g.blocks[k] > g.blocks[k - 1u]);
+        if (g.n_blocks > (size_t)N / 2u) leaves++;
+        else above++;
+        t_given_free(&g);
+        sl_flip(l.v[i]);
+    }
+    STM_ASSERT_TRUE(refused >= 1u && leaves >= 8u && above == 1u);
+    /* The control: whole again, it all comes back. */
+    stm_snapshot_index_close(f.idx);
+    f.idx = spp_index(f.d, f.b);
+    STM_ASSERT_OK(spp_load(f.idx, paddr, 21u, cs));
+    STM_ASSERT_OK(stm_snapshot_rollback_measure(f.idx, a, &e));
+    STM_ASSERT_EQ(e, (uint64_t)N);
+    t_given g = { 0 };
+    STM_ASSERT_OK(t_snap_delete(f.idx, a, &g));
+    STM_ASSERT_EQ(g.n_blocks, (size_t)N);
+    t_given_free(&g);
+    sl_close(&f);
+}
 
-    stm_snapshot_index_close(idx);
+/* An abort past the flush loses what was put and taken since the last commit, and
+ * says so; one before it, with no node among them, loses nothing. */
+STM_TEST(snap_lists_abort_tells_what_is_lost) {
+    sl_fix f = sl_open("abort");
+    uint64_t a = 0, paddr = 0;
+    uint8_t cs[32];
+    bool go = false;
+    size_t n = 0;
+    stm_tree_image_root root;
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(f.idx, 1, 1u, 5u, 12u, &go));
+    stm_snapshot_index_abort(f.idx);
+    STM_ASSERT_FALSE(stm_snapshot_index_lists_lost(f.idx));
+    STM_ASSERT_OK(spp_commit(f.idx, 12u, &paddr, cs));
+    STM_ASSERT_OK(stm_snapshot_dead_list_count(f.idx, a, &n));
+    STM_ASSERT_EQ(n, (size_t)1);
+
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(f.idx, 1, 2u, 5u, 14u, &go));
+    STM_ASSERT_OK(stm_snapshot_index_flush(f.idx, 14u, &root));
+    stm_snapshot_index_abort(f.idx);
+    STM_ASSERT_TRUE(stm_snapshot_index_lists_lost(f.idx));
+    STM_ASSERT_OK(stm_snapshot_dead_list_count(f.idx, a, &n));
+    STM_ASSERT_EQ(n, (size_t)1);
+    sl_close(&f);
+
+    f = sl_open("abortnode");
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(f.idx, 1, 1u, 5u,
+                                                               12u, &go));
+    stm_snapshot_index_abort(f.idx);
+    STM_ASSERT_TRUE(stm_snapshot_index_lists_lost(f.idx));
+    sl_close(&f);
+}
+
+/* ---- Everything at once, against a list a child could keep. ---- */
+
+enum { LM_THINGS = 700, LM_SNAPS = 64 };
+enum { LM_LIVE, LM_KEPT, LM_GONE };
+typedef struct { uint8_t kind, state; uint64_t ds, what, born, died; } lm_thing;
+typedef struct { uint64_t id, ds, txg; bool present; } lm_snap;
+typedef struct {
+    lm_thing t[LM_THINGS];
+    lm_snap  s[LM_SNAPS];
+    unsigned nt, ns, wrong;
+} lm_model;
+
+static bool lm_named(const lm_model *m, const lm_thing *t)
+{
+    for (unsigned i = 0; i < m->ns; i++)
+        if (m->s[i].present && m->s[i].ds == t->ds && t->born < m->s[i].txg &&
+            m->s[i].txg <= t->died) return true;
+    return false;
+}
+
+/* `what` comes back: something kept that no snapshot names any more. */
+static void lm_back(lm_model *m, uint8_t kind, uint64_t what)
+{
+    for (unsigned i = 0; i < m->nt; i++) {
+        lm_thing *t = &m->t[i];
+        if (t->kind != kind || t->what != what || t->state != LM_KEPT ||
+            lm_named(m, t)) continue;
+        t->state = LM_GONE;
+        return;
+    }
+    m->wrong++;
+}
+
+static void lm_block(void *m, uint64_t p) { lm_back(m, 0, p); }
+static void lm_node(void *m, uint64_t p)  { lm_back(m, 1, p); }
+static void lm_chunk(void *m, const uint8_t h[STM_SNAP_HASH_LEN])
+{
+    uint32_t k;
+    memcpy(&k, h, sizeof k);
+    lm_back(m, 2, k);
+}
+static const stm_snapshot_reclaim_ops LM_OPS = {
+    .free_block = lm_block, .free_node = lm_node, .deref_cold = lm_chunk,
+};
+
+static uint64_t lm_rand(uint64_t *s, uint64_t n)
+{
+    *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17;
+    return *s % n;
+}
+
+static void lm_drop(stm_snapshot_index *idx, lm_model *m, lm_thing *t, uint64_t gen)
+{
+    bool free_now = false;
+    stm_status s;
+    uint8_t h[STM_SNAP_HASH_LEN];
+    t->died = gen;
+    if (t->kind == 0)
+        s = stm_snapshot_index_overwrite_block(idx, t->ds, t->what, t->born, gen,
+                                               &free_now);
+    else if (t->kind == 1)
+        s = stm_snapshot_index_overwrite_bootstrap_block(idx, t->ds, t->what,
+                                                         t->born, gen, &free_now);
+    else {
+        sl_hash((uint32_t)t->what, h);
+        s = stm_snapshot_index_overwrite_cold_block(idx, t->ds, h, t->born, gen,
+                                                    &free_now);
+    }
+    STM_ASSERT_OK(s);
+    STM_ASSERT_EQ(free_now, !lm_named(m, t));
+    t->state = free_now ? LM_GONE : LM_KEPT;
+}
+
+static void lm_rollback(stm_snapshot_index *idx, lm_model *m, unsigned at)
+{
+    const lm_snap to = m->s[at];
+    uint64_t want = 0, got = 0;
+    for (unsigned i = 0; i < m->nt; i++) {
+        const lm_thing *t = &m->t[i];
+        if (t->state != LM_KEPT || t->ds != to.ds || t->died < to.txg) continue;
+        bool again = false;             /* one entry counts such chunks */
+        for (unsigned k = 0; k < i && t->kind == 2; k++)
+            again |= m->t[k].state == LM_KEPT && m->t[k].kind == 2 &&
+                     m->t[k].ds == t->ds && m->t[k].what == t->what &&
+                     m->t[k].born == t->born && m->t[k].died == t->died;
+        want += !again;
+    }
+    STM_ASSERT_OK(stm_snapshot_rollback_measure(idx, to.id, &got));
+    STM_ASSERT_EQ(got, want);
+    for (unsigned i = 0; i < m->ns; i++) {
+        if (!m->s[i].present || m->s[i].ds != to.ds || m->s[i].id <= to.id) continue;
+        STM_ASSERT_OK(stm_snapshot_forget_past_rollback(idx, m->s[i].id));
+        m->s[i].present = false;
+    }
+    for (unsigned i = 0; i < m->nt; i++) {
+        lm_thing *t = &m->t[i];
+        if (t->ds != to.ds) continue;
+        if (t->state == LM_LIVE && t->born >= to.txg) t->state = LM_GONE;
+        else if (t->state == LM_KEPT && t->died >= to.txg && t->born < to.txg)
+            t->state = LM_LIVE;
+    }
+    STM_ASSERT_OK(stm_snapshot_rollback_lists(idx, to.id, &LM_OPS, m));
+    STM_ASSERT_OK(stm_snapshot_rollback_measure(idx, to.id, &got));
+    STM_ASSERT_EQ(got, 0u);
+}
+
+/* Two datasets are written, snapshotted, rolled back, committed and cut off at
+ * random, with deletes that go in steps of any size between. Whatever comes back
+ * was kept and no snapshot names it, and once nothing is owed that is all there
+ * was. */
+static void lm_run(uint64_t seed)
+{
+    static lm_model m, disk;
+    memset(&m, 0, sizeof m);
+    sl_fix f = sl_open("model");
+    uint64_t r = seed * UINT64_C(0x9E3779B97F4A7C15) | 1u, gen = 3u, next = 1u;
+    uint64_t root = 0, root_gen = 1u, disk_next = 1u;
+    uint8_t cs[32];
+    char name[24];
+    STM_ASSERT_OK(spp_commit(f.idx, root_gen, &root, cs));
+    STM_ASSERT_OK(stm_bootstrap_commit(f.b, root_gen));
+    disk = m;
+    for (unsigned op = 0; op < 900u; op++) {
+        const uint64_t what = lm_rand(&r, 100u);
+        const uint64_t ds = 1u + lm_rand(&r, 2u);
+        const unsigned some = m.nt ? (unsigned)lm_rand(&r, m.nt) : 0u;
+        const unsigned snap = m.ns ? (unsigned)lm_rand(&r, m.ns) : 0u;
+        if (what < 30u && m.nt < (unsigned)LM_THINGS) {
+            const uint8_t kind = (uint8_t)lm_rand(&r, 3u);
+            m.t[m.nt] = (lm_thing){
+                .kind = kind, .state = LM_LIVE, .ds = ds, .born = gen,
+                .what = kind == 2 ? 1u + lm_rand(&r, 5u) : 1000u + m.nt,
+            };
+            m.nt++;
+        } else if (what < 58u && m.nt) {
+            for (unsigned i = 0; i < 6u; i++) {
+                lm_thing *t = &m.t[(some + i) % m.nt];
+                if (t->state == LM_LIVE) lm_drop(f.idx, &m, t, gen);
+            }
+        } else if (what < 68u && m.nt) {
+            STM_ASSERT_OK(stm_snapshot_collect(f.idx, 1u + lm_rand(&r, 60u),
+                                               &LM_OPS, &m, NULL));
+        } else if (what < 80u || (what < 86u && m.ns < (unsigned)LM_SNAPS)) {
+            /* A commit, and maybe a capture upon it. */
+            STM_ASSERT_OK(spp_commit(f.idx, gen, &root, cs));
+            STM_ASSERT_OK(stm_bootstrap_commit(f.b, gen));
+            root_gen = gen;
+            gen += 2u;
+            disk = m;
+            disk_next = next;
+            if (what >= 80u) {
+                lm_snap *s = &m.s[m.ns++];
+                snprintf(name, sizeof name, "s%u", op);
+                *s = (lm_snap){ .ds = ds, .txg = gen, .present = true };
+                STM_ASSERT_OK(stm_snapshot_create(f.idx, ds, name, 0, 0, NULL, gen,
+                                                  &s->id));
+                next = s->id + 1u;
+            }
+        } else if (what < 92u && m.ns) {
+            if (m.s[snap].present) {
+                STM_ASSERT_OK(stm_snapshot_delete(f.idx, m.s[snap].id));
+                m.s[snap].present = false;
+            }
+        } else if (what < 95u && m.ns) {
+            if (m.s[snap].present) lm_rollback(f.idx, &m, snap);
+        } else if (what < 98u) {
+            /* Cut off: what the last commit left is all there is. */
+            const unsigned wrong = m.wrong;
+            stm_snapshot_index_close(f.idx);
+            stm_ebr_drain();
+            stm_bootstrap_close(f.b);
+            stm_bdev_close(f.d);
+            spp_reopen(&f.d, &f.b);
+            f.idx = spp_index(f.d, f.b);
+            STM_ASSERT_OK(spp_load(f.idx, root, root_gen, cs));
+            STM_ASSERT_OK(stm_snapshot_index_verify(f.idx));
+            m = disk;
+            m.wrong = wrong;
+            next = disk_next;
+            STM_ASSERT_OK(stm_snapshot_index_set_next_id(f.idx, next));
+            gen += 2u;
+        }
+        STM_ASSERT_EQ(m.wrong, 0u);
+        if (stm_snapshot_index_owes(f.idx)) continue;
+        for (unsigned i = 0; i < m.nt; i++)
+            STM_ASSERT_TRUE(m.t[i].state != LM_KEPT || lm_named(&m, &m.t[i]));
+    }
+    for (unsigned i = 0; i < m.ns; i++)
+        if (m.s[i].present) {
+            STM_ASSERT_OK(stm_snapshot_delete(f.idx, m.s[i].id));
+            m.s[i].present = false;
+        }
+    while (stm_snapshot_index_owes(f.idx))
+        STM_ASSERT_OK(stm_snapshot_collect(f.idx, 200u, &LM_OPS, &m, NULL));
+    STM_ASSERT_EQ(m.wrong, 0u);
+    for (unsigned i = 0; i < m.nt; i++) STM_ASSERT_TRUE(m.t[i].state != LM_KEPT);
+    sl_close(&f);
+}
+
+STM_TEST(snap_lists_are_what_a_plain_model_says) {
+    for (uint64_t seed = 1; seed <= 24u; seed++) lm_run(seed);
 }
 
 /* The capture's own gen is the boundary: strictly below it is in the view. */
@@ -1561,223 +1772,7 @@ STM_TEST(snap_view_boundaries_at_the_capture) {
     STM_ASSERT_TRUE(stm_snapshot_index_outside_view(idx, s, 101u));
     STM_ASSERT_FALSE(stm_snapshot_index_outside_view(idx, s, 0u));
     STM_ASSERT_FALSE(stm_snapshot_index_outside_view(idx, s + 1u, 101u));
-    STM_ASSERT_FALSE(stm_snapshot_index_born_after_most_recent(idx, 1, 99u));
-    STM_ASSERT_TRUE(stm_snapshot_index_born_after_most_recent(idx, 1, 100u));
-    STM_ASSERT_TRUE(stm_snapshot_index_born_after_most_recent(idx, 1, 101u));
-    STM_ASSERT_FALSE(stm_snapshot_index_born_after_most_recent(idx, 1, 0u));
-    STM_ASSERT_FALSE(stm_snapshot_index_born_after_most_recent(idx, 2, 101u));
     stm_snapshot_index_close(idx);
-}
-
-STM_TEST(snap_delete_returns_dead_list) {
-    /* dead_list.tla::SnapDelete: all paddrs in s.dead are returned to
-     * the caller; s.dead is cleared; slot is ABSENT. */
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "doomed", 0, 0, NULL, 0, &s));
-
-    bool sf;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0xA001, &sf));
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0xA002, &sf));
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0xA003, &sf));
-
-    uint64_t *freed = NULL;
-    size_t    n     = 0;
-    uint8_t  *cold_hashes = NULL;
-    size_t    cold_n      = 0;
-    STM_ASSERT_OK(stm_snapshot_delete(idx, s, &freed, &n,
-                                          &cold_hashes, &cold_n,
-                                          /*out_boot_paddrs=*/NULL,
-                                          /*out_boot_count=*/NULL));
-    STM_ASSERT_EQ(n, (size_t)3);
-    STM_ASSERT_TRUE(freed != NULL);
-    STM_ASSERT_EQ(freed[0], (uint64_t)0xA001);
-    STM_ASSERT_EQ(freed[1], (uint64_t)0xA002);
-    STM_ASSERT_EQ(freed[2], (uint64_t)0xA003);
-    STM_ASSERT_EQ(cold_n, (size_t)0);
-    STM_ASSERT_TRUE(cold_hashes == NULL);
-    free(freed);
-    free(cold_hashes);
-
-    /* Slot is ABSENT now. */
-    stm_snapshot_entry e;
-    STM_ASSERT_ERR(stm_snapshot_lookup(idx, s, &e), STM_ENOENT);
-
-    stm_snapshot_index_close(idx);
-}
-
-STM_TEST(snap_delete_clean_returns_null_zero) {
-    /* No overwrites ⇒ NULL/0 returned, caller MUST tolerate. */
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "clean", 0, 0, NULL, 0, &s));
-
-    uint64_t *freed = (uint64_t *)0xDEADBEEF;  /* will be cleared */
-    size_t    n     = 99;
-    uint8_t  *cold_hashes = (uint8_t *)0xDEADBEEF;
-    size_t    cold_n      = 99;
-    STM_ASSERT_OK(stm_snapshot_delete(idx, s, &freed, &n,
-                                          &cold_hashes, &cold_n,
-                                          /*out_boot_paddrs=*/NULL,
-                                          /*out_boot_count=*/NULL));
-    STM_ASSERT_TRUE(freed == NULL);
-    STM_ASSERT_EQ(n, (size_t)0);
-    STM_ASSERT_TRUE(cold_hashes == NULL);
-    STM_ASSERT_EQ(cold_n, (size_t)0);
-
-    stm_snapshot_index_close(idx);
-}
-
-STM_TEST(snap_delete_refused_held_keeps_dead_list) {
-    /* Refused delete leaves dead_list intact; out-args set to NULL/0. */
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "held", 0, 0, NULL, 0, &s));
-    bool sf;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0xB001, &sf));
-
-    STM_ASSERT_OK(stm_snapshot_hold(idx, s));
-
-    uint64_t *freed = NULL;
-    size_t    n     = 99;
-    uint8_t  *cold_hashes = NULL;
-    size_t    cold_n      = 99;
-    STM_ASSERT_ERR(stm_snapshot_delete(idx, s, &freed, &n,
-                                           &cold_hashes, &cold_n,
-                                           /*out_boot_paddrs=*/NULL,
-                                           /*out_boot_count=*/NULL),
-                       STM_EBUSY);
-    STM_ASSERT_TRUE(freed == NULL);
-    STM_ASSERT_EQ(n, (size_t)0);
-    STM_ASSERT_TRUE(cold_hashes == NULL);
-    STM_ASSERT_EQ(cold_n, (size_t)0);
-
-    /* Dead-list still attached. */
-    size_t dc = 0;
-    STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, s, &dc));
-    STM_ASSERT_EQ(dc, (size_t)1);
-
-    /* After release, delete succeeds and yields the paddr. */
-    STM_ASSERT_OK(stm_snapshot_release(idx, s));
-    STM_ASSERT_OK(stm_snapshot_delete(idx, s, &freed, &n,
-                                          &cold_hashes, &cold_n,
-                                          /*out_boot_paddrs=*/NULL,
-                                          /*out_boot_count=*/NULL));
-    STM_ASSERT_EQ(n, (size_t)1);
-    STM_ASSERT_EQ(freed[0], (uint64_t)0xB001);
-    STM_ASSERT_EQ(cold_n, (size_t)0);
-    free(freed);
-    free(cold_hashes);
-
-    stm_snapshot_index_close(idx);
-}
-
-STM_TEST(snap_dead_list_count_arg_validation) {
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    size_t out = 0;
-    STM_ASSERT_ERR(stm_snapshot_dead_list_count(NULL, 1u, &out), STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_dead_list_count(idx, 1u, NULL), STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_dead_list_count(idx, 9999u, &out), STM_ENOENT);
-    stm_snapshot_index_close(idx);
-}
-
-/* ------------------------------------------------------------------ */
-/* P6-deadlist persistence: dead-list survives commit/load roundtrip. */
-/* ------------------------------------------------------------------ */
-
-STM_TEST(snapshot_persist_dead_list_roundtrip) {
-    spp_make_tmp("dead_rt");
-    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
-    spp_open_fresh(&d, &b);
-
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(100, &idx));
-    STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
-    uint64_t s1 = 0, s2 = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "with-dead", 0xA, 0, NULL, 0, &s1));
-    STM_ASSERT_OK(stm_snapshot_create(idx, 2, "no-dead",   0xB, 0, NULL, 0, &s2));
-
-    bool sf;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0x1000, &sf));
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0x2000, &sf));
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0x3000, &sf));
-    /* ds=2's snap stays clean. */
-
-    uint64_t paddr = 0; uint8_t cs[32];
-    STM_ASSERT_OK(spp_commit(idx, 1u, &paddr, cs));
-    stm_snapshot_index_close(idx);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
-
-    /* Reopen + load. */
-    spp_reopen(&d, &b);
-    stm_snapshot_index *idx2 = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx2));
-    STM_ASSERT_OK(stm_snapshot_index_set_storage(idx2, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx2, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
-    STM_ASSERT_OK(spp_load(idx2, paddr, 1u, cs));
-
-    size_t dc1 = 0, dc2 = 99;
-    STM_ASSERT_OK(stm_snapshot_dead_list_count(idx2, s1, &dc1));
-    STM_ASSERT_OK(stm_snapshot_dead_list_count(idx2, s2, &dc2));
-    STM_ASSERT_EQ(dc1, (size_t)3);
-    STM_ASSERT_EQ(dc2, (size_t)0);
-
-    /* Delete s1 and verify the persisted paddrs come back. */
-    uint64_t *freed = NULL; size_t n = 0;
-    uint8_t  *cold_hashes = NULL; size_t cold_n = 0;
-    STM_ASSERT_OK(stm_snapshot_delete(idx2, s1, &freed, &n,
-                                           &cold_hashes, &cold_n,
-                                          /*out_boot_paddrs=*/NULL,
-                                          /*out_boot_count=*/NULL));
-    STM_ASSERT_EQ(n, (size_t)3);
-    STM_ASSERT_EQ(cold_n, (size_t)0);
-    STM_ASSERT_TRUE(cold_hashes == NULL);
-    STM_ASSERT_EQ(freed[0], (uint64_t)0x1000);
-    STM_ASSERT_EQ(freed[1], (uint64_t)0x2000);
-    STM_ASSERT_EQ(freed[2], (uint64_t)0x3000);
-    free(freed);
-
-    stm_snapshot_index_close(idx2);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
-    unlink(spp_tmp_path);
-}
-
-STM_TEST(snapshot_persist_dead_list_idempotent_commit) {
-    /* Two back-to-back commits with no mutation between produce
-     * byte-identical durable state (R31-style idempotency under a
-     * non-empty dead-list). */
-    spp_make_tmp("dead_idem");
-    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
-    spp_open_fresh(&d, &b);
-
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    STM_ASSERT_OK(stm_snapshot_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_snapshot_index_set_crypt_ctx(idx, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID)));
-    uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "x", 1, 0, NULL, 0, &s));
-    bool sf;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0xC1, &sf));
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0xC2, &sf));
-
-    uint64_t p1 = 0, p2 = 0;
-    uint8_t  c1[32], c2[32];
-    STM_ASSERT_OK(spp_commit(idx, 5u, &p1, c1));
-    STM_ASSERT_OK(spp_commit(idx, 7u, &p2, c2));
-    STM_ASSERT_EQ(p1, p2);
-    STM_ASSERT_EQ(memcmp(c1, c2, 32), 0);
-
-    stm_snapshot_index_close(idx);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
-    unlink(spp_tmp_path);
 }
 
 /* P7-14: in-process chain-ordering check (R40 P2-1). */
@@ -1849,82 +1844,26 @@ STM_TEST(snap_create_for_test_bypasses_chain_ordering_check) {
      * pins that contract so a future drift doesn't silently
      * weaken the test seam. */
     uint64_t junk = 0;
-    STM_ASSERT_ERR(stm_snapshot_create_for_test(NULL, 1, "x", 0, 0, NULL, 0, &junk),
+    STM_ASSERT_ERR(stm_snapshot_create_for_test(NULL, 1, "x", 0, 0, NULL, 1, &junk),
                        STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_create_for_test(idx, 1, NULL, 0, 0, NULL, 0, &junk),
+    STM_ASSERT_ERR(stm_snapshot_create_for_test(idx, 1, NULL, 0, 0, NULL, 1, &junk),
                        STM_EINVAL);
     STM_ASSERT_ERR(stm_snapshot_create_for_test(idx, 1, "x", 0, 0, NULL, 0, NULL),
                        STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_create_for_test(idx, 0, "x", 0, 0, NULL, 0, &junk),
+    STM_ASSERT_ERR(stm_snapshot_create_for_test(idx, 0, "x", 0, 0, NULL, 1, &junk),
                        STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_create_for_test(idx, 1, "", 0, 0, NULL, 0, &junk),
+    STM_ASSERT_ERR(stm_snapshot_create_for_test(idx, 1, "", 0, 0, NULL, 1, &junk),
                        STM_EINVAL);
     /* Oversize name: STM_SNAP_NAME_MAX + 1 'a's. */
     char too_long[STM_SNAP_NAME_MAX + 2];
     memset(too_long, 'a', sizeof too_long - 1);
     too_long[sizeof too_long - 1] = '\0';
-    STM_ASSERT_ERR(stm_snapshot_create_for_test(idx, 1, too_long, 0, 0, NULL, 0, &junk),
+    STM_ASSERT_ERR(stm_snapshot_create_for_test(idx, 1, too_long, 0, 0, NULL, 1, &junk),
                        STM_EINVAL);
     STM_ASSERT_ERR(stm_snapshot_create_for_test(idx, 1, "s1",
                                                    0xAABBu, 0, NULL, 99, &junk),
                        STM_EEXIST);
 
-    stm_snapshot_index_close(idx);
-}
-
-/* 9.7-impl-4: stm_snapshot_clear_dead_lists empties the paddr-tier,
- * cold-tier, AND bootstrap-tier dead-lists of a PRESENT snapshot in
- * place; the snapshot stays PRESENT. The rollback mechanism relies on
- * this to reset the rolled-back-to snapshot's dead-lists. */
-STM_TEST(snap_clear_dead_lists_empties_all_three) {
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    uint64_t s = 0;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "rb", 0, 0, NULL, 0, &s));
-
-    bool sf;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0xA001, &sf));
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0xA002, &sf));
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(idx, 1,
-                                                                  0xB001, &sf));
-    uint8_t hash[32];
-    memset(hash, 0x5A, sizeof hash);
-    bool should_deref;
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_cold_block(idx, 1, hash,
-                                                             &should_deref));
-
-    size_t pc = 0, cc = 0, bc = 0;
-    STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, s, &pc));
-    STM_ASSERT_OK(stm_snapshot_cold_dead_list_count(idx, s, &cc));
-    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(idx, s, &bc));
-    STM_ASSERT_EQ(pc, (size_t)2);
-    STM_ASSERT_EQ(cc, (size_t)1);
-    STM_ASSERT_EQ(bc, (size_t)1);
-
-    /* Clear: all three counts drop to 0; the snapshot stays PRESENT. */
-    STM_ASSERT_OK(stm_snapshot_clear_dead_lists(idx, s));
-    STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, s, &pc));
-    STM_ASSERT_OK(stm_snapshot_cold_dead_list_count(idx, s, &cc));
-    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(idx, s, &bc));
-    STM_ASSERT_EQ(pc, (size_t)0);
-    STM_ASSERT_EQ(cc, (size_t)0);
-    STM_ASSERT_EQ(bc, (size_t)0);
-
-    stm_snapshot_entry e;
-    STM_ASSERT_OK(stm_snapshot_lookup(idx, s, &e));   /* still PRESENT */
-
-    /* Idempotent: clearing an already-clear snapshot is a STM_OK no-op. */
-    STM_ASSERT_OK(stm_snapshot_clear_dead_lists(idx, s));
-
-    stm_snapshot_index_close(idx);
-}
-
-STM_TEST(snap_clear_dead_lists_arg_validation) {
-    stm_snapshot_index *idx = NULL;
-    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
-    STM_ASSERT_ERR(stm_snapshot_clear_dead_lists(NULL, 1), STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_clear_dead_lists(idx, 0), STM_EINVAL);
-    STM_ASSERT_ERR(stm_snapshot_clear_dead_lists(idx, 9999), STM_ENOENT);
     stm_snapshot_index_close(idx);
 }
 
@@ -1948,7 +1887,7 @@ STM_TEST(snapshot_persist_all_over_the_tree_there_is) {
     for (unsigned i = 0; i < (unsigned)(FIRST + MORE); i++) {
         if (i == (unsigned)FIRST) {
             STM_ASSERT_OK(spp_commit(idx, 1u, &paddr, cs));
-            STM_ASSERT_OK(snap_delete_helper_links(idx, id[40]));
+            STM_ASSERT_OK(snap_delete_simple(idx, id[40]));
             stm_tree_image_fail_alloc_for_test(0);
         }
         snprintf(nm, sizeof nm, "s%u", i);
@@ -1985,10 +1924,10 @@ STM_TEST(snapshot_persist_a_delete_repoints_the_next_link) {
     STM_ASSERT_OK(stm_snapshot_create(idx, 1, "s3", 0, 0, NULL, 30u, &s3));
 
     stm_snapshot_entry e;
-    STM_ASSERT_OK(snap_delete_helper_links(idx, s2));
+    STM_ASSERT_OK(snap_delete_simple(idx, s2));
     STM_ASSERT_OK(stm_snapshot_lookup(idx, s3, &e));
     STM_ASSERT_EQ(e.prev_snap_id, s1);
-    STM_ASSERT_OK(snap_delete_helper_links(idx, s1));
+    STM_ASSERT_OK(snap_delete_simple(idx, s1));
     STM_ASSERT_OK(stm_snapshot_lookup(idx, s3, &e));
     STM_ASSERT_EQ(e.prev_snap_id, STM_SNAP_NO_PREV);
 
@@ -2092,80 +2031,52 @@ STM_TEST(snapshot_ids_come_in_order_after_a_load) {
     unlink(spp_tmp_path);
 }
 
-/* Fill the lists of dataset 1's newest snapshot; `at` keeps the entries apart. */
-static void sl_fill(stm_snapshot_index *idx, uint32_t at)
-{
-    stm_status p = STM_OK, b = STM_OK, c = STM_OK;
-    bool sf = false;
-    for (uint32_t i = 0; i <= 256u; i++) {
-        uint8_t h[STM_SNAP_HASH_LEN] = {0};
-        const uint32_t k = at + i;
-        memcpy(h, &k, sizeof k);
-        if (p == STM_OK)
-            p = stm_snapshot_index_overwrite_block(idx, 1, k, &sf);
-        if (b == STM_OK)
-            b = stm_snapshot_index_overwrite_bootstrap_block(idx, 1,
-                                                             k + 0x10000u, &sf);
-        if (c == STM_OK)
-            c = stm_snapshot_index_overwrite_cold_block(idx, 1, h, &sf);
-    }
-    STM_ASSERT_ERR(p, STM_ENOSPC);
-    STM_ASSERT_ERR(b, STM_ENOSPC);
-    STM_ASSERT_ERR(c, STM_ENOSPC);
-}
-
-/* However much goes on a dataset's lists between two commits, it is one record of
- * the store that gets longer: the newest snapshot's. The room asked for one covers
- * all three lists filled, and after a delete of that snapshot the older one's. */
-STM_TEST(snapshot_full_lists_cost_what_one_record_does) {
-    const stm_tree_image_claim one = { .adds = 1u }, two = { .adds = 1u,
-                                                             .edits = 1u };
+/* What a commit writes of the entries is no more than was asked for, and of the
+ * records one changes: the one that says where their tree is. */
+STM_TEST(snapshot_lists_cost_what_was_asked_for) {
     spp_make_tmp("price");
     stm_bdev *d = NULL; stm_bootstrap *b = NULL;
     spp_open_fresh(&d, &b);
     stm_snapshot_index *idx = spp_index(d, b);
-    uint64_t a = 0, c = 0, paddr = 0;
+    const uint64_t each = stm_snapshot_list_entry_bytes();
+    const stm_tree_image_claim one = { .adds = 1u };
+    uint64_t a = 0, paddr = 0, k = 1u;
     uint8_t cs[32];
-    bool sf = false;
-    stm_tree_image_size z, now;
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &a));
-    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "c", 0, 0, NULL, 0, &c));
-    STM_ASSERT_OK(spp_commit(idx, 1, &paddr, cs));
-
-    STM_ASSERT_OK(stm_snapshot_index_measure(idx, &z));
-    STM_ASSERT_TRUE(z.records == 2u && z.due == 0u && !z.all);
-    /* A dataset with no snapshot keeps nothing: the caller frees it. */
-    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 2, 0xD001, &sf));
-    STM_ASSERT_TRUE(sf);
-    sl_fill(idx, 0x1000u);
-    STM_ASSERT_OK(stm_snapshot_index_measure(idx, &now));
-    STM_ASSERT_EQ(now.due, 1u);
-    STM_ASSERT_OK(spp_commit(idx, 2, &paddr, cs));
-    STM_ASSERT_OK(stm_snapshot_index_measure(idx, &now));
-    STM_ASSERT_EQ(now.last_keys, 1u);
-    STM_ASSERT_TRUE(now.last_nodes > 0u &&
-                    now.last_nodes <= stm_tree_image_size_bound(&z, &one));
-
-    z = now;
-    uint64_t *f = NULL, *bf = NULL;
-    uint8_t *cf = NULL;
-    size_t fn = 0, cn = 0, bn = 0;
-    STM_ASSERT_OK(stm_snapshot_delete(idx, c, &f, &fn, &cf, &cn, &bf, &bn));
-    free(f); free(cf); free(bf);
-    sl_fill(idx, 0x100000u);
-    STM_ASSERT_OK(spp_commit(idx, 3, &paddr, cs));
-    STM_ASSERT_OK(stm_snapshot_index_measure(idx, &now));
-    STM_ASSERT_TRUE(now.records == 1u && now.last_keys == 2u);
-    STM_ASSERT_TRUE(now.last_nodes <= stm_tree_image_size_bound(&z, &two));
+    bool go = false;
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 2u, &a));
+    STM_ASSERT_OK(spp_commit(idx, 2u, &paddr, cs));
+    for (uint64_t round = 0; round < 12u; round++) {
+        const uint64_t n = round % 4u == 3u ? 1u : 1u + 157u * round;
+        stm_tree_image_size z, now;
+        stm_btree_engine_debt lists;
+        STM_ASSERT_OK(stm_snapshot_index_measure(idx, &z));
+        STM_ASSERT_TRUE(z.due == 0u && !z.all);
+        STM_ASSERT_OK(stm_snapshot_index_lists_debt(idx, &lists));
+        (void)stm_snapshot_lists_reserves_for_test(idx);
+        for (uint64_t i = 0; i < n; i++, k++)
+            STM_ASSERT_OK(stm_snapshot_index_overwrite_block(
+                idx, 1, k, 1u, 4u + 2u * round, &go));
+        const stm_btree_engine_claim c = { .puts = n, .put_bytes = n * each,
+                                           .reach = 1u };
+        STM_ASSERT_OK(spp_commit(idx, 4u + 2u * round, &paddr, cs));
+        const uint64_t took = stm_snapshot_lists_reserves_for_test(idx);
+        STM_ASSERT_TRUE(took != 0u && took <= stm_btree_engine_commit_bound(&lists, &c));
+        STM_ASSERT_OK(stm_snapshot_index_measure(idx, &now));
+        STM_ASSERT_EQ(now.last_keys, 1u);
+        STM_ASSERT_TRUE(now.last_nodes != 0u &&
+                        now.last_nodes <= stm_tree_image_size_bound(&z, &one));
+    }
     stm_snapshot_index_close(idx);
+    stm_ebr_drain();
     stm_bootstrap_close(b);
     stm_bdev_close(d);
     unlink(spp_tmp_path);
 }
 
-/* The longest record there is lies outside its leaf. It is written, rewritten,
- * read back and taken away, and the tree that is left has no record at all. */
-STM_TEST(snapshot_persist_full_lists_and_none) {
+/* A record of the longest name with entries of several leaves: written, rewritten,
+ * read back and taken away, twice over. */
+STM_TEST(snapshot_persist_many_entries_and_none) {
+    enum { N = 1000 };
     spp_make_tmp("full");
     stm_bdev *d = NULL; stm_bootstrap *b = NULL;
     spp_open_fresh(&d, &b);
@@ -2185,8 +2096,9 @@ STM_TEST(snapshot_persist_full_lists_and_none) {
         STM_ASSERT_OK(stm_snapshot_count(idx, &n));
         STM_ASSERT_EQ(n, 0u);
 
-        STM_ASSERT_OK(stm_snapshot_create(idx, 1, name, 0x77, 0, NULL, 0, &one));
-        sl_fill(idx, 0x100000u);
+        STM_ASSERT_OK(stm_snapshot_create(idx, 1, name, 0x77, 0, NULL, gen + 1u, &one));
+        for (uint32_t k = 1; k <= (uint32_t)N; k++)
+            STM_ASSERT_FALSE(sl_drop3(idx, 1, k, gen, gen + 1u));
         STM_ASSERT_OK(spp_commit(idx, ++gen, &paddr, cs));
         STM_ASSERT_OK(stm_snapshot_hold(idx, one));
         STM_ASSERT_OK(spp_commit(idx, ++gen, &paddr, cs));
@@ -2195,12 +2107,7 @@ STM_TEST(snapshot_persist_full_lists_and_none) {
         idx = spp_index(d, b);
         STM_ASSERT_OK(spp_load(idx, paddr, gen, cs));
         STM_ASSERT_OK(stm_snapshot_index_verify(idx));
-        STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, one, &n));
-        STM_ASSERT_EQ(n, (size_t)STM_SNAP_DEAD_LIST_MAX);
-        STM_ASSERT_OK(stm_snapshot_cold_dead_list_count(idx, one, &n));
-        STM_ASSERT_EQ(n, (size_t)STM_SNAP_COLD_DEAD_LIST_MAX);
-        STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(idx, one, &n));
-        STM_ASSERT_EQ(n, (size_t)STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX);
+        sl_count(idx, one, (size_t)N);
 
         /* Loaded and not changed: nothing is written. */
         uint64_t same = 0;
@@ -2208,44 +2115,15 @@ STM_TEST(snapshot_persist_full_lists_and_none) {
         STM_ASSERT_EQ(same, paddr);
         STM_ASSERT_OK(stm_snapshot_release(idx, one));
         STM_ASSERT_OK(snap_delete_simple(idx, one));
-        STM_ASSERT_OK(spp_commit(idx, ++gen, &paddr, cs));
+        gen += 2u;
+        STM_ASSERT_OK(spp_commit(idx, gen, &paddr, cs));
         STM_ASSERT(paddr != same);
     }
     stm_snapshot_index_close(idx);
+    stm_ebr_drain();
     stm_bootstrap_close(b);
     stm_bdev_close(d);
     unlink(spp_tmp_path);
-}
-
-static void spp_mark(void *ctx, uint64_t paddr, uint32_t nblocks)
-{
-    STM_ASSERT_OK(stm_bootstrap_reconcile_mark(ctx, paddr, nblocks));
-}
-
-static stm_status spp_reconcile(stm_snapshot_index *idx, stm_bootstrap *b)
-{
-    uint64_t freed = 0;
-    stm_status s = stm_bootstrap_reconcile_begin(b);
-    if (s == STM_OK) s = stm_snapshot_index_reconcile_mark(idx, b, spp_mark, b);
-    return s == STM_OK ? stm_bootstrap_reconcile_end(b, &freed) : s;
-}
-
-/* A tree of one record, as a dataset's engine would leave it. */
-static stm_tree_image_root spp_engine(stm_bdev *d, stm_bootstrap *b, uint64_t gen)
-{
-    stm_engine_store_ctx at = { .boot = b, .bdev = d };
-    stm_btree_crypt_ctx cx = { .metadata_key = SPP_KEY, .mode = t_mode() };
-    memcpy(cx.pool_uuid, SPP_POOL_UUID, sizeof SPP_POOL_UUID);
-    memcpy(cx.device_uuid, SPP_DEVICE_UUID, sizeof SPP_DEVICE_UUID);
-    static const uint8_t key[16] = { 1, [15] = 0x42 };
-    stm_btree_engine *eng = NULL;
-    stm_tree_image_root r = { 0 };
-    STM_ASSERT_OK(stm_btree_engine_create(&STM_ENGINE_STORE_VT, &at, &cx, 1u, &eng));
-    STM_ASSERT_OK(stm_btree_engine_insert(eng, key, sizeof key, "v", 1u));
-    STM_ASSERT_OK(stm_btree_engine_commit_flush(eng, gen, &r.paddr, &r.gen, r.csum));
-    STM_ASSERT_OK(stm_btree_engine_commit_finalize(eng));
-    stm_btree_engine_destroy(eng);
-    return r;
 }
 
 /* Each kind of change alone in its commit, after which every record is compared
@@ -2257,60 +2135,56 @@ STM_TEST(snapshot_every_change_reaches_the_tree) {
     spp_open_fresh(&d, &b);
     stm_snapshot_index *idx = spp_index(d, b);
     uint8_t hash[STM_SNAP_HASH_LEN] = { 0x33 }, cs[32];
-    uint64_t s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, was = 0, now = 0, freed = 0;
-    stm_tree_image_root r = { 0 };
+    uint64_t s1 = 0, s2 = 0, s3 = 0, s4 = 0, was = 0, now = 0;
     stm_snapshot_entry e;
-    size_t n = 0;
+    t_given g = { 0 };
     bool sf = false;
-
-    /* A node nobody holds, for a list of an older mount to name. */
-    STM_ASSERT_OK(stm_bootstrap_reserve(b, STM_BOOTSTRAP_NODE_BLOCKS, 0, &freed));
-    STM_ASSERT_OK(stm_bootstrap_free(b, freed, STM_BOOTSTRAP_NODE_BLOCKS, 1u));
-    STM_ASSERT_OK(stm_bootstrap_commit(b, 1u));
-    STM_ASSERT_OK(stm_bootstrap_commit(b, 2u));
     STM_ASSERT_OK(spp_commit(idx, 3u, &was, cs));
 
     bool more = true;
     for (uint32_t step = 0; more; step++) {
-        const uint64_t gen = step + 4u;
+        const uint64_t gen = 100u + step;
         bool writes = true;
         stm_status s = STM_OK;
         switch (step) {
-        case 0:  s = stm_snapshot_create(idx, 1, "s1", 0, 0, NULL, 0, &s1); break;
-        case 1:  s = stm_snapshot_create(idx, 1, "s2", 0, 0, NULL, 0, &s2); break;
-        case 2:  s = stm_snapshot_create(idx, 1, "s3", 0, 0, NULL, 0, &s3); break;
+        case 0:  s = stm_snapshot_create(idx, 1, "s1", 0, 0, NULL, 10u, &s1); break;
+        case 1:  s = stm_snapshot_create(idx, 1, "s2", 0, 0, NULL, 20u, &s2); break;
+        case 2:  s = stm_snapshot_create(idx, 1, "s3", 0, 0, NULL, 30u, &s3); break;
         case 3:  s = stm_snapshot_hold(idx, s2); break;
         case 4:  s = stm_snapshot_release(idx, s2); break;
         case 5:  s = stm_snapshot_mark_compromised(idx, s2); break;
         case 6:  s = stm_snapshot_mark_compromised(idx, s2); writes = false; break;
         case 7:  s = stm_snapshot_unmark_compromised(idx, s2); break;
-        case 8:  s = stm_snapshot_index_overwrite_block(idx, 1, 0xA1, &sf); break;
-        case 9:  s = stm_snapshot_index_overwrite_bootstrap_block(idx, 1, 0xB1,
-                                                                  &sf); break;
-        case 10: s = stm_snapshot_index_overwrite_cold_block(idx, 1, hash, &sf);
-                 break;
+        case 8:  s = stm_snapshot_index_overwrite_block(idx, 1, 0xA1, 5u, 31u,
+                                                        &sf); break;
+        case 9:  s = stm_snapshot_index_overwrite_bootstrap_block(idx, 1, 0xB1, 5u,
+                                                                  31u, &sf); break;
+        case 10: s = stm_snapshot_index_overwrite_cold_block(idx, 1, hash, 5u, 31u,
+                                                             &sf); break;
         case 11: s = stm_snapshot_long_hold(idx, s3); writes = false; break;
         case 12: s = stm_snapshot_long_release(idx, s3); writes = false; break;
-        case 13: s = stm_snapshot_create(idx, 1, "s4", 0, 0, NULL, 0, &s4); break;
-        /* Its lists go to s2, and s4's link to s2. */
-        case 14: s = snap_delete_simple(idx, s3); break;
-        case 15: s = stm_snapshot_clear_dead_lists(idx, s2); break;
-        case 16: s = stm_snapshot_clear_dead_lists(idx, s2); writes = false; break;
-        /* An entry for a free node goes at the next mount. */
-        case 17: s = stm_snapshot_index_overwrite_bootstrap_block(idx, 1, freed,
-                                                                  &sf); break;
-        case 18: s = spp_reconcile(idx, b); break;
-        case 19: s = spp_reconcile(idx, b); writes = false; break;
-        /* And one for a node that a newer snapshot's view holds. */
-        case 20: r = spp_engine(d, b, gen);
-                 s = stm_snapshot_index_overwrite_bootstrap_block(idx, 1, r.paddr,
-                                                                  &sf); break;
-        case 21: s = stm_snapshot_create(idx, 1, "s5", r.paddr, r.gen, r.csum, 0,
-                                         &s5); break;
-        case 22: s = spp_reconcile(idx, b); break;
-        case 23: s = spp_reconcile(idx, b); writes = false; break;
-        case 24: s = stm_snapshot_index_set_next_id(idx, 99u); writes = false; break;
-        case 25: s = stm_snapshot_index_advance_txg(idx, 50u); writes = false; break;
+        case 13: s = stm_snapshot_create(idx, 1, "s4", 0, 0, NULL, 40u, &s4); break;
+        case 14: s = stm_snapshot_index_overwrite_block(idx, 1, 0xA2, 25u, 41u,
+                                                        &sf); break;
+        case 15: s = stm_snapshot_delete(idx, s3); break;       /* s4's link too */
+        case 16: s = stm_snapshot_collect(idx, 1u, &T_GIVEN_OPS, &g, NULL); break;
+        case 17: t_snap_collect_all(idx, &g); break;
+        case 18: s = stm_snapshot_collect(idx, 9u, &T_GIVEN_OPS, &g, NULL);
+                 writes = false; break;
+        case 19: s = stm_snapshot_delete(idx, s4); break;
+        case 20: STM_ASSERT_EQ(t_given_n(&g), (size_t)0);
+                 t_snap_collect_all(idx, &g); break;
+        case 21: STM_ASSERT_TRUE(g.n_blocks == 1u && t_given_n(&g) == 1u &&
+                                 g.blocks[0] == 0xA2);
+                 sl_count(idx, s2, 1u);
+                 s = stm_snapshot_rollback_lists(idx, s2, &T_GIVEN_OPS, &g); break;
+        case 22: STM_ASSERT_EQ(t_given_n(&g), (size_t)1);
+                 sl_count(idx, s2, 0u);
+                 s = stm_snapshot_rollback_lists(idx, s2, &T_GIVEN_OPS, &g);
+                 writes = false; break;
+        case 23: s = stm_snapshot_index_set_next_id(idx, 99u); writes = false; break;
+        case 24: s = stm_snapshot_index_advance_txg(idx, 50u); writes = false; break;
+        case 25: s = stm_snapshot_forget_past_rollback(idx, s2); break;
         case 26: s = snap_delete_simple(idx, s1); break;
         default: writes = more = false; break;
         }
@@ -2318,18 +2192,13 @@ STM_TEST(snapshot_every_change_reaches_the_tree) {
         STM_ASSERT_OK(spp_commit(idx, gen, &now, cs));
         if ((now != was) != writes) printf("  info: step %u\n", step);
         STM_ASSERT_EQ(now != was, writes);
-        if (step == 14u) {
+        if (step == 15u) {
             STM_ASSERT_OK(stm_snapshot_lookup(idx, s4, &e));
             STM_ASSERT_EQ(e.prev_snap_id, s2);
-            STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, s2, &n));
-            STM_ASSERT_EQ(n, (size_t)1);
-        }
-        if (step == 18u || step == 22u) {
-            STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(idx, s4, &n));
-            STM_ASSERT_EQ(n, (size_t)0);
         }
         was = now;
     }
+    t_given_free(&g);
     stm_snapshot_index_close(idx);
     stm_ebr_drain();
     stm_bootstrap_close(b);

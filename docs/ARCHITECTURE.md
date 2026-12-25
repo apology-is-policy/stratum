@@ -1287,7 +1287,7 @@ Some features auto-upgrade on first write without explicit admin action. Example
 
 Explicit admin action is required only for RO-compat and incompat bits, because they break backward readability / mountability.
 
-As built, the uberblock version does this work and the flag fields are unused. A build reads versions `STM_UB_VERSION_MIN_COMPAT` to `STM_UB_VERSION` and stamps its own at the next commit; a build refuses any pool holding an uberblock newer than its own. Until the format freezes a break needs no upgrade path (vote 68), and v39 reads v39 alone: pools of earlier versions are created again.
+As built, the uberblock version does this work and the flag fields are unused. A build reads versions `STM_UB_VERSION_MIN_COMPAT` to `STM_UB_VERSION` and stamps its own at the next commit; a build refuses any pool holding an uberblock newer than its own. Until the format freezes a break needs no upgrade path (vote 68), and v40 reads v40 alone: pools of earlier versions are created again.
 
 ### 5.11 Emergency recovery
 

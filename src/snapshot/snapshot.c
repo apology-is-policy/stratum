@@ -71,10 +71,8 @@ typedef struct {
 /* The record under key 0: the root of the dead tree. */
 #define SP_ROOT_LEN             48u
 
-/* A collector's step: entries at a time, and what a place in the tree costs of
- * a step beside an entry read there. */
+/* Entries a collector reads at a time. */
 #define SP_BATCH                64u
-#define SP_SEEK_COST            16u
 
 struct stm_snapshot_index {
     pthread_mutex_t lock;
@@ -576,14 +574,19 @@ void stm_snapshot_index_note_retained(stm_snapshot_index *idx, bool node)
     must_unlock(&idx->lock);
 }
 
-void stm_snapshot_index_retained(const stm_snapshot_index *idx,
-                                 uint64_t *out_blocks, uint64_t *out_nodes)
+void stm_snapshot_index_lists_stats(const stm_snapshot_index *idx,
+                                    stm_snapshot_lists_stats *out)
 {
-    if (!idx || !out_blocks || !out_nodes) return;
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (!idx) return;
     pthread_mutex_t *lock = snap_lock(idx);
     must_lock(lock);
-    *out_blocks = idx->retained_blocks;
-    *out_nodes  = idx->retained_nodes;
+    for (size_t i = 0; i < idx->slots_len; i++)
+        out->deleting += idx->slots[i].at_kind != 0;
+    out->retained_blocks = idx->retained_blocks;
+    out->retained_nodes  = idx->retained_nodes;
+    out->unread          = idx->unread;
     must_unlock(lock);
 }
 
@@ -714,7 +717,7 @@ static stm_status collect_slot_locked(stm_snapshot_index *idx, size_t i,
         stm_dead_place_first(&r, &at);
         stm_dead_entry batch[SP_BATCH];
         size_t n = 0, took = 0;
-        const uint64_t most = 1u + *left / SP_SEEK_COST;
+        const uint64_t most = 1u + *left / STM_SNAP_COLLECT_PLACE;
         uint64_t seeks = most;
         stm_status s = stm_dead_tree_read(&idx->dead, &r, &at, &seeks,
                                           &idx->unread, batch,
@@ -734,7 +737,7 @@ static stm_status collect_slot_locked(stm_snapshot_index *idx, size_t i,
                              idx->slots[i].e.extent_txg);
         else
             owes_from_locked(idx, i, 0u, 0u);
-        const uint64_t cost = took + (most - seeks) * SP_SEEK_COST;
+        const uint64_t cost = took + (most - seeks) * STM_SNAP_COLLECT_PLACE;
         *left  -= cost < *left ? cost : *left;
         *freed += took;
         give_back(idx, batch, took, 0u, ops, ctx);

@@ -94,7 +94,7 @@ typedef struct {
     /* Runtime flags. */
     bool     read_only;
     bool     wedged;
-    bool     lists_unverified;  /* the mount's pass did not finish: see 13-snapshot */
+    stm_snapshot_lists_stats lists;     /* what only snapshots name */
     stm_aead_mode cipher;       /* what the pool is sealed with */
 } stm_fs_stats;
 
@@ -2059,26 +2059,21 @@ stm_status stm_fs_create_snapshot(stm_fs *fs, uint64_t dataset_id,
  *                 for the snapshot; stm_snapshot_long_hold) OR
  *                 clone-check cb reports a clone
  *
- * STM_ENOSPC, nothing changed: the metadata area is full and an older snapshot
- * of the dataset is there. This one's lists would move to it and its record
- * grow, and nothing would be freed. The dataset's oldest is always let go, and
- * from it on the others.
+ * STM_ENOSPC, nothing changed: the metadata area has no room for the mark, as in
+ * a pool mounted fuller than any op may leave it.
  *
  * Refusals from FS_GUARD_WRITE:
  *   STM_EWEDGED — fs is wedged
  *   STM_EROFS   — fs is read-only
  *
- * Best-effort dead-list reclaim: if any individual stm_alloc_free
- * or stm_cas_deref fails, the wrapper continues with the rest and
- * returns the first non-OK status. The snapshot is GONE regardless;
- * a non-OK return means "snap deleted, but some blocks may have
- * leaked from tracking" — operator-visible at the next mount's
- * scrub.
+ * STM_OK: the snapshot is gone. What no other one names goes back a step in this
+ * call and one with each commit after it, across a mount too, and sooner for an op
+ * the pool has no room for (stm_fs_stats.lists.deleting counts the snapshots that
+ * are not done). Of these a block that cannot be freed stays allocated and is
+ * counted there.
  *
- * `*out_freed_count` (optional) returns how many blocks and nodes this
- * delete set out to free: not what moved to an older neighbour, nor a node
- * off a list the mount could not check. Telemetry: it does not reflect
- * reclamation success.
+ * `*out_freed_count` (optional) returns how many blocks, nodes and references to
+ * chunks the step in this call gave back.
  */
 STM_MUST_USE
 stm_status stm_fs_delete_snapshot(stm_fs *fs, uint64_t snapshot_id,

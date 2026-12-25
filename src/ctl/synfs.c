@@ -1248,7 +1248,10 @@ static stm_status materialize_state(stm_ctl *c, ctl_session *s)
         "mounted: yes\n"
         "read-only: %d\n"
         "wedged: %d\n"
-        "lists-unverified: %d\n"
+        "snapshots-deleting: %llu\n"
+        "retained-blocks: %llu\n"
+        "retained-nodes: %llu\n"
+        "lists-unread: %llu\n"
         "cipher: %s\n"
         "current-gen: %llu\n"
         "alloc-root-paddr: 0x%llx\n"
@@ -1259,7 +1262,10 @@ static stm_status materialize_state(stm_ctl *c, ctl_session *s)
         "n-allocated-ranges: %llu\n",
         (int)stats.read_only,
         (int)stats.wedged,
-        (int)stats.lists_unverified,
+        (unsigned long long)stats.lists.deleting,
+        (unsigned long long)stats.lists.retained_blocks,
+        (unsigned long long)stats.lists.retained_nodes,
+        (unsigned long long)stats.lists.unread,
         stm_aead_name(stats.cipher),
         (unsigned long long)stats.current_gen,
         (unsigned long long)stats.alloc_root_paddr,
@@ -2075,10 +2081,22 @@ static stm_status materialize_pool_metrics_prometheus(stm_ctl *c,
           "# TYPE stratum_pool_wedged gauge\n"
           "stratum_pool_wedged{pool=\"%s\"} %d\n",
           pool_uuid_s, (int)fs_stats.wedged);
-        P("# HELP stratum_pool_lists_unverified 1 if this mount's pass did not finish, so no delete or rollback frees a node off a list.\n"
-          "# TYPE stratum_pool_lists_unverified gauge\n"
-          "stratum_pool_lists_unverified{pool=\"%s\"} %d\n",
-          pool_uuid_s, (int)fs_stats.lists_unverified);
+        P("# HELP stratum_pool_snapshots_deleting Deleted snapshots whose space is not all back yet.\n"
+          "# TYPE stratum_pool_snapshots_deleting gauge\n"
+          "stratum_pool_snapshots_deleting{pool=\"%s\"} %llu\n",
+          pool_uuid_s, (unsigned long long)fs_stats.lists.deleting);
+        P("# HELP stratum_pool_retained_blocks_total Blocks kept allocated since the mount because they could not be listed or freed.\n"
+          "# TYPE stratum_pool_retained_blocks_total counter\n"
+          "stratum_pool_retained_blocks_total{pool=\"%s\"} %llu\n",
+          pool_uuid_s, (unsigned long long)fs_stats.lists.retained_blocks);
+        P("# HELP stratum_pool_retained_nodes_total Metadata nodes kept so; a later mount gives them back.\n"
+          "# TYPE stratum_pool_retained_nodes_total counter\n"
+          "stratum_pool_retained_nodes_total{pool=\"%s\"} %llu\n",
+          pool_uuid_s, (unsigned long long)fs_stats.lists.retained_nodes);
+        P("# HELP stratum_pool_lists_unread_total Damaged nodes of the list of what only snapshots name that a delete passed over since the mount.\n"
+          "# TYPE stratum_pool_lists_unread_total counter\n"
+          "stratum_pool_lists_unread_total{pool=\"%s\"} %llu\n",
+          pool_uuid_s, (unsigned long long)fs_stats.lists.unread);
         P("# HELP stratum_pool_datasets_total Number of registered datasets.\n"
           "# TYPE stratum_pool_datasets_total gauge\n"
           "stratum_pool_datasets_total{pool=\"%s\"} %llu\n",

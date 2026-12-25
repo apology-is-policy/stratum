@@ -138,6 +138,12 @@ uint64_t stm_fs_admit_least_for_test(stm_fs *fs, const stm_sync_store_growth *g,
                                      uint64_t nodes, uint64_t frag, bool growing,
                                      uint64_t *runs);
 
+/* The most entries of deleted snapshots a step may give back, in place of what is
+ * built in (0: that again); STM_FS_LISTS_NO_STEP: no step at all, so what they owe
+ * stays. */
+#define STM_FS_LISTS_NO_STEP UINT64_MAX
+void stm_fs_set_lists_step_for_test(stm_fs *fs, uint64_t most);
+
 /* The deletes' reserve were the stores of these sizes, in nodes. */
 uint64_t stm_fs_deletes_reserve_over_for_test(stm_fs *fs,
                                               const stm_sync_stores *stores);

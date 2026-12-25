@@ -210,8 +210,8 @@ stm_status stm_snapshot_create(stm_snapshot_index *idx,
  *
  * What goes back goes through these, by who allocated it. They run on the way to
  * a commit, so each is deferred or feeds the commit's sweep. They cannot refuse:
- * one that fails notes it in `ctx`, and the space of that block is lost. The
- * index's lock is not held across a call.
+ * what one cannot free stays allocated, and it counts it
+ * (stm_snapshot_index_note_retained). The index's lock is not held across a call.
  */
 typedef struct {
     void (*free_block)(void *ctx, uint64_t paddr);      /* stm_alloc_free */
@@ -234,8 +234,9 @@ STM_MUST_USE
 stm_status stm_snapshot_delete(stm_snapshot_index *idx, uint64_t snapshot_id);
 
 /*
- * One step of what deleted snapshots still owe: about `most` entries go back,
- * and how far it came is in the record, for the next step and the next mount.
+ * One step of what deleted snapshots still owe: at most `most` entries go back,
+ * out of at most 1 + most / STM_SNAP_COLLECT_PLACE places of the tree, and how
+ * far it came is in the record, for the next step and the next mount.
  * With P and N the PRESENT neighbours of a deleted snapshot, those are the
  * entries that died in [its own capture, N's) and were born at or after P's
  * (dead_tree.tla::Collect); any other is N's or P's to give back one day.
@@ -246,6 +247,8 @@ stm_status stm_snapshot_delete(stm_snapshot_index *idx, uint64_t snapshot_id);
  * that is damaged is passed over: its entries are lost, and the space of what
  * they name with them.
  */
+#define STM_SNAP_COLLECT_PLACE  16u
+
 STM_MUST_USE
 stm_status stm_snapshot_collect(stm_snapshot_index *idx, uint64_t most,
                                 const stm_snapshot_reclaim_ops *ops, void *ctx,
@@ -324,12 +327,23 @@ stm_status stm_snapshot_index_overwrite_cold_block(
 
 /*
  * Count a block (`node` false) or engine node (true) kept allocated because no
- * entry could be made for it. RAM only, since boot, and only ever raised: a
- * rollback that brings a kept block back does not lower it.
+ * entry could be made for it, or because it could not be freed. RAM only, since
+ * boot, and only ever raised: a rollback that brings a kept block back does not
+ * lower it.
  */
 void stm_snapshot_index_note_retained(stm_snapshot_index *idx, bool node);
-void stm_snapshot_index_retained(const stm_snapshot_index *idx,
-                                 uint64_t *out_blocks, uint64_t *out_nodes);
+
+typedef struct {
+    uint64_t deleting;          /* deleted snapshots that still owe something */
+    uint64_t retained_blocks;   /* stm_snapshot_index_note_retained's */
+    uint64_t retained_nodes;
+    uint64_t unread;            /* damaged nodes stm_snapshot_collect passed over,
+                                 * since boot */
+} stm_snapshot_lists_stats;
+
+/* All zero for a NULL index. */
+void stm_snapshot_index_lists_stats(const stm_snapshot_index *idx,
+                                    stm_snapshot_lists_stats *out);
 
 /*
  * Increment snapshot's hold count. STM_ENOENT if not PRESENT; STM_EBUSY

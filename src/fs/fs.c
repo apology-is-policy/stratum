@@ -448,8 +448,12 @@ struct stm_fs {
     uint64_t               admit_runs;    /* free runs as the epoch began */
     uint64_t               admit_frag;    /* the engines' frag summed */
     uint64_t               admit_xdrops;  /* the inodes' xdrops summed */
+    /* The steps of what deleted snapshots owe that went on, and the generation
+     * the last one freed in. Under what excludes a commit. */
+    uint64_t               lists_steps, lists_step_gen;
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
+    uint64_t               lists_step_most;     /* 0: as built */
     _Atomic(uint64_t) floored_commits;    /* commits made keeping the reserve */
     /* The reserve a floored commit stood for, owed at the next epoch's
      * start (fs_admit_reset checks it). */
@@ -596,12 +600,11 @@ struct stm_fs {
 } while (0)
 
 /* The guard of an op that can grow the metadata. Only an op that cannot
- * (unlink, rmdir, removexattr, a free, an oldest snapshot's delete, a release, a
+ * (unlink, rmdir, removexattr, a free, a snapshot's delete, a release, a
  * dataset's destroy, a key's eviction, the commit itself) takes the _NOGROW form,
- * so an op not sorted defaults to keeping the deletes' reserve; a delete in a dataset a
- * snapshot shares still marks (fs_mark_if_shared), as does the delete of a
- * snapshot with an older one, and an op that writes
- * its own guard calls fs_mark_growing. */
+ * so an op not sorted defaults to keeping the deletes' reserve; a delete in a
+ * dataset a snapshot shares still marks (fs_mark_if_shared), and an op that
+ * writes its own guard calls fs_mark_growing. */
 #define FS_GUARD_WRITE(fs) do {                                            \
     FS_GUARD_WRITE_NOGROW(fs);                                             \
     fs_mark_growing(fs);                                                   \
@@ -719,13 +722,17 @@ static void fs_store_growth_add(stm_sync_store_growth *to,
 {
     to->data_pieces    = fs_sat_add(to->data_pieces, g->data_pieces);
     to->data_drops     = fs_sat_add(to->data_drops, g->data_drops);
+    to->data_frees     = fs_sat_add(to->data_frees, g->data_frees);
     to->chunks         = fs_sat_add(to->chunks, g->chunks);
     to->trees          = fs_sat_add(to->trees, g->trees);
+    to->tree_drops     = fs_sat_add(to->tree_drops, g->tree_drops);
     to->datasets       = fs_sat_add(to->datasets, g->datasets);
     to->dataset_edits  = fs_sat_add(to->dataset_edits, g->dataset_edits);
     to->clones         = fs_sat_add(to->clones, g->clones);
     to->snapshots      = fs_sat_add(to->snapshots, g->snapshots);
     to->snapshot_edits = fs_sat_add(to->snapshot_edits, g->snapshot_edits);
+    to->list_takes     = fs_sat_add(to->list_takes, g->list_takes);
+    to->list_leaves    = fs_sat_add(to->list_leaves, g->list_leaves);
     to->keys           = fs_sat_add(to->keys, g->keys);
     to->key_edits      = fs_sat_add(to->key_edits, g->key_edits);
 }
@@ -782,6 +789,24 @@ static void fs_claim_store(stm_fs *fs, const stm_sync_store_growth *g)
     fs_op_claim *oc = fs_claim_mine(fs);
     fs_store_growth_add(&oc->store_total, g);
     fs_store_growth_add(&oc->store_pending, g);
+}
+
+/* The spill blocks one xattr record can have: a replaced or removed one lets go
+ * of them beside the nodes of its tree. */
+static uint64_t fs_xattr_spill_most(void)
+{
+    return stm_btree_engine_spill_blocks(
+        STM_XATTR_RECORD_KEY_BYTES,
+        STM_XATTR_RECORD_FIXED_BYTES + STM_XATTR_NAME_MAX + STM_XATTR_VALUE_MAX);
+}
+
+/* Record that the op may replace or remove `n` xattr records. */
+static void fs_claim_xattrs_gone(stm_fs *fs, uint64_t n)
+{
+    const stm_sync_store_growth g = {
+        .tree_drops = fs_sat_mul(n, fs_xattr_spill_most()),
+    };
+    fs_claim_store(fs, &g);
 }
 
 /* Whether the op claimed anything since its last admission. */
@@ -890,21 +915,27 @@ static void fs_admit_eng_refresh(const stm_fs *fs, fs_admit_eng *e)
     e->res = fs_delete_price(&e->snap, &c);
 }
 
-/* The delete of a dataset's oldest snapshot frees at most two full lists, takes
- * its record out and gives the one after it another predecessor
- * (stm_snapshot_delete). It adds nothing, so it may use the deletes' reserve. */
+/* The delete of a snapshot marks its record and gives the one after it another
+ * predecessor. It adds nothing, so it may use the deletes' reserve. */
 static const stm_sync_store_growth fs_snap_delete_growth = {
-    .data_drops     = STM_SNAP_DEAD_LIST_MAX + STM_SNAP_COLD_DEAD_LIST_MAX,
     .snapshot_edits = 2u,
 };
 
-/* That of one with an older one frees nothing: its lists move there, and that
- * record gets longer. It grows the store, so it keeps the reserve: a pool full
- * of such would otherwise spend it on them, and let nothing go after. */
-static const stm_sync_store_growth fs_snap_merge_growth = {
-    .snapshots      = 1u,
-    .snapshot_edits = 2u,
-};
+/* A step of at most `most` entries deleted snapshots owe (stm_snapshot_collect):
+ * what lies in one place of the tree lies in leaves side by side, and each place
+ * may be the last of another snapshot. It adds nothing either. */
+static stm_sync_store_growth fs_lists_step_growth(uint64_t most)
+{
+    const uint64_t places = 1u + most / STM_SNAP_COLLECT_PLACE;
+    return (stm_sync_store_growth){
+        .data_frees  = most, .snapshot_edits = places,
+        .list_takes  = most, .list_leaves    = 2u * places,
+    };
+}
+
+/* The most a commit's step takes, and the least, which the reserve holds. */
+#define FS_LISTS_STEP_MOST   8192u
+#define FS_LISTS_STEP_LEAST  64u
 
 /* A clone's destroy drops any number of records, takes out its own and its keys,
  * and gives its origin snapshot's hold back. While it stands that snapshot
@@ -913,39 +944,58 @@ static const stm_sync_store_growth fs_snap_merge_growth = {
 static stm_sync_store_growth fs_clone_destroy_growth(const stm_sync_stores *z)
 {
     return (stm_sync_store_growth){
-        .data_drops = UINT64_MAX, .dataset_edits = 1u, .snapshot_edits = 1u,
+        .data_frees = UINT64_MAX, .dataset_edits = 1u, .snapshot_edits = 1u,
         .key_edits = z->most_keys,
     };
 }
 
-/* What the stores take of a minimal delete's commit over `z`: its tree's root,
- * and an extent record with each of its deletes, as a step of an orphan's free
- * drops. */
-static uint64_t fs_delete_stores_price(const stm_sync_stores *z)
+/* What the trees let go of in a commit that writes at most `nodes` of theirs: each
+ * node written takes the place of one, or of two that it joins. */
+static uint64_t fs_tree_drops(uint64_t nodes)
 {
-    static const stm_sync_store_growth g = {
+    return fs_sat_mul(nodes, 2u);
+}
+
+/* What the stores take of a minimal delete's commit over `z`: its tree's root,
+ * the at most `nodes` nodes it writes there, and an extent record with each of
+ * its deletes, as a step of an orphan's free drops. */
+static uint64_t fs_delete_stores_price(const stm_sync_stores *z, uint64_t nodes)
+{
+    const stm_sync_store_growth g = {
         .data_drops = FS_UNLINK_TRIMS, .trees = 1u,
+        .tree_drops = fs_tree_drops(nodes),
     };
     stm_sync_store_price p;
     stm_sync_meta_price(z, &g, &p);
     return p.writes;
 }
 
-/* The deletes' reserve, with the stores as `z`: what a commit takes that
- * makes a minimal delete in any dataset (an unrooted one writes nothing until
- * an op roots it), an oldest snapshot's where there is one, or a clone's
- * destroy where there is one. What may use it adds nothing to a store, so
- * however many go, the reserve is there for the next. Caller holds
- * admit_mu. */
-static uint64_t fs_admit_reserve(const stm_fs *fs, const stm_sync_stores *z)
+/* The nodes a minimal delete writes in the dataset where it costs most. Caller
+ * holds admit_mu. */
+static uint64_t fs_admit_res_most(const stm_fs *fs)
 {
     uint64_t worst = 0;
     for (uint32_t i = 0; i < fs->admit_n; i++)
         if (fs->admit_eng[i].res > worst) worst = fs->admit_eng[i].res;
-    worst = fs_sat_add(worst, fs_delete_stores_price(z));
+    return worst;
+}
+
+/* The deletes' reserve, with the stores as `z`: what a commit takes that
+ * makes a minimal delete in any dataset (an unrooted one writes nothing until
+ * an op roots it), a snapshot's or the least step of what a deleted one owes
+ * where there is one, or a clone's destroy where there is one. What may use it
+ * adds nothing to a store, so however many go, the reserve is there for the
+ * next. Caller holds admit_mu. */
+static uint64_t fs_admit_reserve(const stm_fs *fs, const stm_sync_stores *z)
+{
+    uint64_t worst = fs_admit_res_most(fs);
+    worst = fs_sat_add(worst, fs_delete_stores_price(z, worst));
     if (z->snapshots.records != 0u) {
+        const stm_sync_store_growth g = fs_lists_step_growth(FS_LISTS_STEP_LEAST);
         stm_sync_store_price p;
         stm_sync_meta_price(z, &fs_snap_delete_growth, &p);
+        if (p.writes > worst) worst = p.writes;
+        stm_sync_meta_price(z, &g, &p);
         if (p.writes > worst) worst = p.writes;
     }
     if (z->clones != 0u) {
@@ -970,6 +1020,7 @@ static void fs_admit_growth_all(const stm_fs *fs,
                                   fs_admit_frag_eff(fs, fs->admit_frag));
     out->data_drops  = fs_sat_add(out->data_drops, fs->admit_xdrops);
     out->trees       = fs_sat_add(out->trees, t->trees);
+    out->tree_drops  = fs_sat_add(out->tree_drops, fs_tree_drops(t->nodes));
 }
 
 static void fs_admit_price(const stm_fs *fs, const stm_sync_store_growth *g,
@@ -3189,8 +3240,9 @@ static void fs_admit_reset(stm_fs *fs)
     atomic_store_explicit(&fs->meta_growing, false, memory_order_release);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     /* The stores are no larger than that commit's reserve took them to be. */
-    if (check_stores && s == STM_OK) {
-        uint64_t need = fs_delete_stores_price(&fs->admit_stores);
+    if (check_stores && s == STM_OK && !first_read) {
+        uint64_t need = fs_delete_stores_price(&fs->admit_stores,
+                                               fs_admit_res_most(fs));
         if (need > fs->check_res_stores) {
             fprintf(stderr, "STRATUM-FS TESTING: a minimal delete after a "
                     "floored commit charges %llu nodes of the stores, past "
@@ -3240,9 +3292,9 @@ static uint64_t fs_meta_floor(stm_fs *fs, uint64_t *out_res,
     const uint64_t res = fs_admit_reserve(fs, &p.after);
     const uint64_t back = fs_sat_add(p.writes > p.grows ? p.writes - p.grows : 0u,
                                      fs->admit_freed);
-    pthread_mutex_unlock(&fs->admit_mu);
     *out_res    = res;
-    *out_stores = fs_delete_stores_price(&p.after);
+    *out_stores = fs_delete_stores_price(&p.after, fs_admit_res_most(fs));
+    pthread_mutex_unlock(&fs->admit_mu);
     return res > back ? res - back : 0u;
 }
 
@@ -3364,11 +3416,97 @@ static void fs_admit_check_stores(stm_fs *fs)
 }
 #endif
 
+/* What only deleted snapshots named goes back by who allocated it, freed in the
+ * generation being written. One that cannot go stays allocated, and is counted
+ * (stm_snapshot_index_note_retained). */
+typedef struct {
+    stm_fs             *fs;
+    stm_snapshot_index *idx;
+    uint64_t            gen;
+} fs_reclaim;
+
+static void fs_reclaim_block(void *ctx, uint64_t paddr)
+{
+    const fs_reclaim *c = ctx;
+    const uint16_t dev = stm_paddr_device(paddr);
+    stm_alloc *a = stm_sync_alloc(c->fs->sync, dev);
+    /* A device that left took its blocks along. */
+    if (!a && stm_sync_slot_left(c->fs->sync, dev)) return;
+    if (!a || stm_alloc_free(a, paddr, c->gen) != STM_OK)
+        stm_snapshot_index_note_retained(c->idx, false);
+}
+
+static void fs_reclaim_node(void *ctx, uint64_t paddr)
+{
+    const fs_reclaim *c = ctx;
+    stm_alloc *a = stm_sync_alloc(c->fs->sync, stm_paddr_device(paddr));
+    stm_bootstrap *boot = a ? stm_alloc_bootstrap(a) : NULL;
+    if (!boot || stm_bootstrap_free(boot, paddr, STM_BOOTSTRAP_NODE_BLOCKS,
+                                    c->gen) != STM_OK)
+        stm_snapshot_index_note_retained(c->idx, true);
+}
+
+static void fs_reclaim_cold(void *ctx, const uint8_t hash[STM_SNAP_HASH_LEN])
+{
+    const fs_reclaim *c = ctx;
+    stm_cas_index *cidx = stm_sync_cas_index(c->fs->sync);
+    if (!cidx || stm_cas_deref(cidx, hash) != STM_OK)
+        stm_snapshot_index_note_retained(c->idx, false);
+}
+
+static const stm_snapshot_reclaim_ops fs_reclaim_ops = {
+    .free_block = fs_reclaim_block,
+    .free_node  = fs_reclaim_node,
+    .deref_cold = fs_reclaim_cold,
+};
+
+static bool fs_lists_owe(stm_fs *fs)
+{
+    return stm_snapshot_index_owes(stm_sync_snapshot_index(fs->sync));
+}
+
+/* A step of what deleted snapshots owe, for the commit that comes next: as much
+ * as this epoch still has room for, and nothing in one too full, where the step
+ * falls to the first commit of an epoch that holds nothing else, which has the
+ * deletes' reserve. An error leaves the rest owed, for a later commit to try.
+ * fs->lists_steps counts those that went on. The caller excludes every op's
+ * mutation span. */
+static uint64_t fs_lists_step(stm_fs *fs)
+{
+    if (!fs_lists_owe(fs)) return 0;
+    stm_status s = STM_ENOSPC;
+    uint64_t most = FS_LISTS_STEP_MOST;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs->lists_step_most == STM_FS_LISTS_NO_STEP) return 0;
+    if (fs->lists_step_most != 0u) most = fs->lists_step_most;
+#endif
+    pthread_mutex_lock(&fs->admit_mu);
+    for (;;) {
+        const stm_sync_store_growth g = fs_lists_step_growth(most);
+        s = fs_admit_claims_locked(fs, NULL, 0, NULL, 0, &g, false, false);
+        if (s != STM_ENOSPC || most / 2u < FS_LISTS_STEP_LEAST) break;
+        most /= 2u;
+    }
+    pthread_mutex_unlock(&fs->admit_mu);
+    if (s != STM_OK) return 0;
+    fs_reclaim rc = {
+        .fs = fs, .idx = stm_sync_snapshot_index(fs->sync),
+        .gen = stm_sync_current_gen(fs->sync),
+    };
+    uint64_t freed = 0;
+    s = stm_snapshot_collect(rc.idx, most, &fs_reclaim_ops, &rc, &freed);
+    if (s == STM_OK || freed != 0u) {
+        fs->lists_steps++;
+        fs->lists_step_gen = rc.gen;
+    }
+    return freed;
+}
+
 /* Commit, keeping the deletes' reserve when a growing claim was admitted
  * this epoch, and start the next epoch. The caller excludes every op's
  * mutation span -- fs->global EX, or fs->txn WRLOCK under SH (CF-4 C) --
  * so no message joins the commit after the reserve is read. */
-static stm_status fs_sync_commit(stm_fs *fs)
+static stm_status fs_sync_commit_only(stm_fs *fs)
 {
     uint64_t floor = 0, res = 0, res_stores = 0;
     bool floored = atomic_load_explicit(&fs->meta_growing,
@@ -3393,6 +3531,13 @@ static stm_status fs_sync_commit(stm_fs *fs)
         fs_commits_here++;
     }
     return s;
+}
+
+/* As fs_sync_commit_only, with a step of what deleted snapshots owe. */
+static stm_status fs_sync_commit(stm_fs *fs)
+{
+    (void)fs_lists_step(fs);
+    return fs_sync_commit_only(fs);
 }
 
 /* Take fs->txn exclusive, to commit for a refused admission. Caller holds
@@ -3432,22 +3577,27 @@ static stm_status fs_press_commit(stm_fs *fs)
 }
 
 /* The next commit for an op that one bought nothing: the runs freed by generation
- * `by` that wait for a sweep give nodes back as they go, where they lie together
- * whole leaves of the allocator's tree. *more: it swept some, so the op may ask
- * again; with none due nothing runs. Locks and answers as fs_press_commit. */
-static stm_status fs_press_sweep(stm_fs *fs, uint64_t by, bool *more)
+ * *by that wait for a sweep give nodes back as they go, where they lie together
+ * whole leaves of the allocator's tree, and so does what deleted snapshots still
+ * owe; what a step of it frees here waits for a sweep too, so *by goes on to it.
+ * *more: some went, so the op may ask again; with none due nothing runs. Locks and
+ * answers as fs_press_commit. */
+static stm_status fs_press_sweep(stm_fs *fs, uint64_t *by, bool *more)
 {
     uint64_t swept = 0;
     *more = false;
-    if (stm_sync_pending_freed_by(fs->sync, by) == 0u) return STM_OK;
+    if (stm_sync_pending_freed_by(fs->sync, *by) == 0u && !fs_lists_owe(fs))
+        return STM_OK;
     if (stm_dirty_buffer_drain_all(fs->dirty_buffer, fs_flush_drain_cb, fs) !=
         STM_OK)
         return STM_ENOSPC;
+    const uint64_t steps = fs->lists_steps;
     if (fs_post_inode_free_reclaim_locked(fs, &swept)) {
         fs_mark_wedged_locked(fs);
         return STM_EWEDGED;
     }
-    *more = swept != 0u;
+    *more = swept != 0u || fs->lists_steps != steps;
+    if (fs->lists_steps != steps) *by = fs->lists_step_gen;
     return STM_OK;
 }
 
@@ -3460,8 +3610,8 @@ static stm_status fs_press_sweep(stm_fs *fs, uint64_t by, bool *more)
  * drained, so that none ran. Several ops refused in one epoch need
  * one commit: the first makes the room, and one that finds the epoch moved
  * asks before it commits again. And no run freed by then waits for a sweep any
- * more, which would have made some (fs_press_sweep). Caller holds fs->global and
- * no span. */
+ * more, nor does a deleted snapshot owe anything, which would have made some
+ * (fs_press_sweep). Caller holds fs->global and no span. */
 static stm_status fs_press_admit(stm_fs *fs, uint64_t epoch)
 {
     stm_status s = STM_ENOSPC;
@@ -3471,13 +3621,13 @@ static stm_status fs_press_admit(stm_fs *fs, uint64_t epoch)
         s = fs_admit_try(fs);
     }
     if (s == STM_ENOSPC) {
-        const uint64_t by = stm_sync_current_gen(fs->sync);
+        uint64_t by = stm_sync_current_gen(fs->sync);
         bool more = true;
         stm_status c = fs_press_commit(fs);
         while (c == STM_OK && s == STM_ENOSPC && more) {
             fs_claim_remeasure(fs);
             s = fs_admit_try(fs);
-            if (s == STM_ENOSPC) c = fs_press_sweep(fs, by, &more);
+            if (s == STM_ENOSPC) c = fs_press_sweep(fs, &by, &more);
         }
         if (c != STM_OK) s = c;
     }
@@ -7001,6 +7151,14 @@ uint64_t stm_fs_admit_least_for_test(stm_fs *fs, const stm_sync_store_growth *g,
     return least;
 }
 
+void stm_fs_set_lists_step_for_test(stm_fs *fs, uint64_t most)
+{
+    if (!fs) return;
+    stm_rwlock_wrlock(&fs->global);
+    fs->lists_step_most = most;
+    stm_rwlock_unlock(&fs->global);
+}
+
 uint64_t stm_fs_deletes_reserve_over_for_test(stm_fs *fs,
                                               const stm_sync_stores *stores)
 {
@@ -7511,6 +7669,7 @@ static stm_status fs_clean_reused_ino_locked(stm_fs *fs, fs_txn *tx,
     if (s == STM_OK)
         s = fs_claim_ns(fs, dataset_id, 0u,
                         fs_sat_add(fs_sat_add(nx, nd), ne));
+    if (s == STM_OK && nx != 0u) fs_claim_xattrs_gone(fs, nx);
     if (s == STM_OK && ne != 0u) {
         stm_sync_store_growth g = { .data_drops = ne };
         fs_claim_store(fs, &g);
@@ -8886,6 +9045,7 @@ static stm_status fs_claim_free_drops(stm_fs *fs, uint64_t ds, uint64_t ino,
     if (!xidx) return STM_EINVAL;
     size_t nx = 0;
     stm_status s = stm_xattr_records_for_ino(xidx, ds, ino, &nx);
+    if (s == STM_OK && nx != 0u) fs_claim_xattrs_gone(fs, nx);
     uint32_t mode = stm_load_le32(cv->si_mode);
     if (s == STM_OK && (mode & (uint32_t)S_IFMT) == (uint32_t)S_IFDIR) {
         stm_dirent_index *didx = stm_sync_dirent_index(fs->sync);
@@ -8957,8 +9117,10 @@ static bool fs_post_inode_free_reclaim_locked(stm_fs *fs, uint64_t *swept)
  * It ends: *due, FS_DUE_ALL before an op's first round, is that round's
  * generation while a run freed by then waits for a sweep that no hold keeps,
  * and 0 once there is none. What others free later does not count, a sweep goes
- * on where the last one stopped, and a round that sweeps nothing is the last. A
- * reserve refused with nothing due any more met a genuinely-full pool ->
+ * on where the last one stopped, and a round that sweeps nothing is the last. So
+ * is what deleted snapshots owe due, step by step, and what each step frees: no
+ * snapshot is deleted meanwhile, and a round whose step does not go on is the
+ * last. A reserve refused with nothing due any more met a genuinely-full pool ->
  * STM_ENOSPC.
  *
  * Its commits run under whatever fs->global mode the caller holds
@@ -8973,7 +9135,7 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
     uint64_t by = *due;
     *due = 0;
     if (by == 0u) return false;
-    if (stm_sync_pending_free_blocks(fs->sync) == 0)
+    if (stm_sync_pending_free_blocks(fs->sync) == 0 && !fs_lists_owe(fs))
         return fs_other_committed(fs, since);
     /* C-2-F2-audit F1: DRAIN-FIRST. stm_sync_commit persists the inode
      * index, so committing while the dirty buffer holds a transitioned
@@ -9022,13 +9184,18 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
         return false;
     }
     uint64_t swept = 0;
+    const uint64_t steps = fs->lists_steps;
     if (by == FS_DUE_ALL) by = stm_sync_current_gen(fs->sync);
     if (predrain != STM_OK || fs_post_inode_free_reclaim_locked(fs, &swept)) {
         fs_mark_wedged_locked(fs);
         stm_rwlock_unlock(&fs->txn);
         return false;
     }
-    if (swept != 0u && stm_sync_pending_freed_by(fs->sync, by) != 0u) *due = by;
+    const bool stepped = fs->lists_steps != steps;
+    if (stepped) by = fs->lists_step_gen;
+    if ((swept != 0u && stm_sync_pending_freed_by(fs->sync, by) != 0u) ||
+        (stepped && fs_lists_owe(fs)))
+        *due = by;
     stm_rwlock_unlock(&fs->txn);
     return true;
 }
@@ -12520,6 +12687,7 @@ static stm_status fs_setxattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
                                                    rec),
     };
     stm_status s = fs_claim(fs, dataset_id, &xc);
+    fs_claim_xattrs_gone(fs, 1u);
     if (s == STM_OK) s = fs_claim_ns(fs, dataset_id, 1u, 0u);
     if (s == STM_OK) s = fs_admit(fs);
     if (s == STM_OK)
@@ -12933,6 +13101,7 @@ static stm_status fs_removexattr(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
     }
     /* Its tombstone (or delete and trims) and the inode's stamp. */
     stm_status s = fs_claim_ns(fs, dataset_id, 2u, FS_UNLINK_TRIMS);
+    fs_claim_xattrs_gone(fs, 1u);
     if (s == STM_OK) s = fs_admit(fs);
     if (s == STM_OK)
         s = stm_xattr_remove_bounded(xidx, dataset_id, ino, name, name_len,
@@ -13430,7 +13599,7 @@ static stm_status fs_migrate_admitted(stm_fs *fs, uint64_t ds, uint64_t ino,
         }
         if (none && (one || !spanned)) {
             bool more = false;
-            s = fs_press_sweep(fs, by, &more);
+            s = fs_press_sweep(fs, &by, &more);
             if (s == STM_OK && !more) s = STM_ENOSPC;
         } else {
             by = stm_sync_current_gen(fs->sync);
@@ -15199,11 +15368,9 @@ stm_status stm_fs_create_snapshot(stm_fs *fs, uint64_t dataset_id,
             return pgrc;     /* STM_ENOENT for a missing dataset */
         }
         /* 9.7-impl-6e: snap-of-clone refusal — phase-9.7-design.md
-         * §9.1.4. Taking a snapshot of a clone needs per-block-birth
-         * deadlist tracking (the clone's tree shares blocks with the
-         * origin snap; a naive snap of the clone would either
-         * double-count those blocks in dead-lists or fail to reclaim
-         * post-snap divergence correctly). Deferred to v1.x; v1.0
+         * §9.1.4. A clone's tree shares blocks with the origin snap, and
+         * which of the two names a block is not told by one birth. Deferred
+         * to v1.x; v1.0
          * refuses STM_ENOTSUPPORTED. The gate runs BEFORE
          * stm_sync_commit so a refused snap-of-clone has NO durable
          * side effect (R160 P1-1 doctrine — same posture as the
@@ -15275,18 +15442,6 @@ stm_status stm_fs_create_snapshot(stm_fs *fs, uint64_t dataset_id,
     return s;
 }
 
-/* P9-CTL-1d-actions-snapshot-delete: snapshot delete + dead-list
- * reclamation in one wrapper call. Holds fs->lock for the entire
- * cycle so no concurrent stm_sync_commit can race against the
- * paddr reclaim — addresses snapshot.h's "MUST be reclaimed before
- * next sync_commit" contract.
- *
- * Best-effort posture: if any individual stm_alloc_free or
- * stm_cas_deref fails, the wrapper continues with the rest and
- * returns the first non-OK status. The snapshot is GONE regardless;
- * a non-OK return means "snap deleted, but some blocks may have
- * leaked from tracking" — operator-visible at the next mount's
- * scrub. */
 stm_status stm_fs_delete_snapshot(stm_fs *fs, uint64_t snapshot_id,
                                      size_t *out_freed_count)
 {
@@ -15303,119 +15458,14 @@ stm_status stm_fs_delete_snapshot(stm_fs *fs, uint64_t snapshot_id,
         return STM_ECORRUPT;
     }
 
-    bool moves = false;
-    stm_status as = stm_snapshot_has_older(sidx, snapshot_id, &moves);
-    if (moves) fs_mark_growing(fs);
-    if (as == STM_OK)
-        as = fs_admit_growth_ex(fs, moves ? &fs_snap_merge_growth
-                                          : &fs_snap_delete_growth);
-    if (as != STM_OK) {
-        stm_rwlock_unlock(&fs->global);
-        return as;
+    stm_status s = fs_admit_growth_ex(fs, &fs_snap_delete_growth);
+    if (s == STM_OK) s = stm_snapshot_delete(sidx, snapshot_id);
+    if (s == STM_OK) {
+        const uint64_t freed = fs_lists_step(fs);
+        if (out_freed_count) *out_freed_count = (size_t)freed;
     }
-    uint64_t free_gen = stm_sync_current_gen(fs->sync);
-
-    uint64_t *freed = NULL;
-    size_t freed_n = 0;
-    uint8_t *cold_hashes = NULL;
-    size_t cold_n = 0;
-    /* 9.7-impl-2-routing: also consume the engine NODE (bootstrap-tier)
-     * dead-list. Those paddrs are unknown to stm_alloc; they're routed
-     * through stm_bootstrap_free per device below. */
-    uint64_t *freed_boot = NULL;
-    size_t freed_boot_n  = 0;
-    stm_status del = stm_snapshot_delete(sidx, snapshot_id,
-                                            &freed, &freed_n,
-                                            &cold_hashes, &cold_n,
-                                            &freed_boot, &freed_boot_n);
-    if (del != STM_OK) {
-        /* Snapshot.h contract: on non-OK return, ALL pairs are zero/NULL.
-         * Defensive free anyway. */
-        free(freed);
-        free(cold_hashes);
-        free(freed_boot);
-        stm_rwlock_unlock(&fs->global);
-        return del;
-    }
-
-    if (stm_snapshot_index_boot_lists_unverified(stm_sync_snapshot_index(fs->sync)))
-        freed_boot_n = 0;
-    /* No claim says so, but the next commit gives back what is freed here. */
-    pthread_mutex_lock(&fs->admit_mu);
-    fs->admit_any = true;
-    pthread_mutex_unlock(&fs->admit_mu);
-    if (out_freed_count) *out_freed_count = freed_n + freed_boot_n;
-
-    /* First-failure status — propagated after the cleanup loop runs
-     * to completion (best-effort reclaim). */
-    stm_status first_err = STM_OK;
-
-    /* Route freed paddrs to per-device allocators. The paddr's high
-     * 16 bits encode the device id (super.h::stm_paddr_device); the
-     * sync layer's attach table maps device_id → stm_alloc *. */
-    for (size_t i = 0; i < freed_n; i++) {
-        uint16_t did = stm_paddr_device(freed[i]);
-        stm_alloc *a = stm_sync_alloc(fs->sync, did);
-        if (!a) {
-            /* A ghost (a slot that left) is passed over; any other
-             * unattached device leaks the paddr from tracking. Record
-             * that failure but keep iterating; the operator's next-
-             * mount scrub catches the orphan. */
-            if (stm_sync_slot_left(fs->sync, did)) continue;
-            if (first_err == STM_OK) first_err = STM_ENOENT;
-            continue;
-        }
-        stm_status fr = stm_alloc_free(a, freed[i], free_gen);
-        if (fr != STM_OK && first_err == STM_OK) first_err = fr;
-    }
-
-    /* CAS dead-list: dereference each cold hash. Auto-GC at the
-     * next stm_sync_commit reclaims refcount=0 entries. If the
-     * fs has no CAS index attached (rare; v2 production paths
-     * mount with one), skip the deref loop. */
-    if (cold_hashes && cold_n > 0) {
-        stm_cas_index *cidx = stm_sync_cas_index(fs->sync);
-        if (cidx) {
-            for (size_t i = 0; i < cold_n; i++) {
-                stm_status dr = stm_cas_deref(cidx,
-                    &cold_hashes[i * STM_CAS_HASH_LEN]);
-                if (dr != STM_OK && first_err == STM_OK) first_err = dr;
-            }
-        } else if (first_err == STM_OK) {
-            /* Cold-hashes returned but no CAS index — leak. Same
-             * shape as device-unattached case above. */
-            first_err = STM_ENOENT;
-        }
-    }
-
-    /* 9.7-impl-2-routing: route bootstrap-tier paddrs through the
-     * per-device bootstrap allocator (reached via
-     * `stm_alloc_bootstrap(stm_sync_alloc(fs->sync, did))`). These
-     * are engine NODE paddrs (16-KiB bootstrap reservations); each is
-     * returned to the bootstrap deferred-free pool at `free_gen`. */
-    for (size_t i = 0; i < freed_boot_n; i++) {
-        uint16_t did = stm_paddr_device(freed_boot[i]);
-        stm_alloc *a = stm_sync_alloc(fs->sync, did);
-        if (!a) {
-            if (first_err == STM_OK) first_err = STM_ENOENT;
-            continue;
-        }
-        stm_bootstrap *boot = stm_alloc_bootstrap(a);
-        if (!boot) {
-            if (first_err == STM_OK) first_err = STM_ENOENT;
-            continue;
-        }
-        stm_status fr = stm_bootstrap_free(boot, freed_boot[i],
-                                              STM_BOOTSTRAP_NODE_BLOCKS,
-                                              free_gen);
-        if (fr != STM_OK && first_err == STM_OK) first_err = fr;
-    }
-
-    free(freed);
-    free(cold_hashes);
-    free(freed_boot);
     stm_rwlock_unlock(&fs->global);
-    return first_err;
+    return s;
 }
 
 /* P9-CTL-1d-actions-snapshot-hold: thin hold/release wrappers. Both
@@ -15650,12 +15700,10 @@ static int fs_rb_paddr_cmp(const void *a, const void *b)
  * COW'd onto live AFTER the snapshot was taken; once the dataset entry
  * is swapped to the snapshot root nothing references them.
  *
- * SPEC: dead_list.tla::Rollback — the boot-tier projection of the
- *       live-divergence term `live_blocks \ snap_view_blocks[s]`. The
- *       data-extent (stm_alloc) + cold-extent (CAS) tiers are reclaimed
- *       by the sibling fs_rollback_reclaim_diverged_extents (4c) +
- *       fs_rollback_reclaim_diverged_cold (4c-ii); the snapshot's own
- *       cleared dead-list garbage stays forward-noted to 9.7-impl-4c-iii.
+ * Of dead_tree.tla::Rollback this is what the live tree still holds, in the
+ * metadata nodes; fs_rollback_reclaim_diverged_extents and _cold are the same
+ * for data and for chunks, and stm_snapshot_rollback_lists is what it had let go
+ * of since the capture.
  *
  * SAFETY (load-bearing): a block is freed ONLY when it is in old_set
  * AND NOT in snap_set AND BOTH walks completed in full. Incremental COW
@@ -15801,15 +15849,18 @@ static bool fs_rollback_read_diverged(
 }
 
 /* What a rollback's second commit changes in the stores: the dataset's record,
- * those of the `newer` snapshots it takes out and of the one it goes back to,
- * whose lists it empties, and the count of any run or chunk. How many of these
- * only the walks after the swap tell, so the claim is all there are. */
-static void fs_rollback_claim(stm_fs *fs, size_t newer)
+ * those of the `newer` snapshots it takes out and of deleted ones that need owe
+ * nothing any more, the `entries` of what the live tree let go of since the
+ * capture, and the count of any run or chunk. How many of the last only the walks
+ * after the swap tell, so the claim is all there are. */
+static void fs_rollback_claim(stm_fs *fs, size_t newer, uint64_t entries)
 {
+    stm_snapshot_lists_stats l;
+    stm_snapshot_index_lists_stats(stm_sync_snapshot_index(fs->sync), &l);
     const stm_sync_store_growth g = {
-        .data_drops = UINT64_MAX, .dataset_edits = 1u,
-        .snapshots = 1u,    /* shorter, and maybe inline again */
-        .snapshot_edits = newer,
+        .data_frees = UINT64_MAX, .dataset_edits = 1u,
+        .snapshot_edits = fs_sat_add(newer, l.deleting),
+        .list_takes = entries, .list_leaves = entries,
     };
     fs_claim_store(fs, &g);
 }
@@ -15831,7 +15882,7 @@ static stm_status fs_rollback_admit(
     stm_status s = fs_admit_rollback(fs, ds, res, diverged->v, diverged->n,
                                      true, out_keep);
     if (s != STM_ENOSPC) return s;
-    const uint64_t by = stm_sync_current_gen(fs->sync);
+    uint64_t by = stm_sync_current_gen(fs->sync);
     bool more = true;
     fs_press_lock(fs);
     stm_status c = fs_press_commit(fs);
@@ -15841,7 +15892,7 @@ static stm_status fs_rollback_admit(
                                               snap_csum, de_old, diverged);
         s = fs_admit_rollback(fs, ds, res, diverged->v, diverged->n, false,
                               out_keep);
-        if (s == STM_ENOSPC) c = fs_press_sweep(fs, by, &more);
+        if (s == STM_ENOSPC) c = fs_press_sweep(fs, &by, &more);
     }
     stm_rwlock_unlock(&fs->txn);
     return c != STM_OK ? c : s;
@@ -15949,14 +16000,6 @@ static stm_status fs_rollback_set_view_counts(stm_fs *fs, const fs_rb_paddr_set 
  * snapshot's. Those data blocks were allocated for writes that landed
  * AFTER the snapshot was taken; once the dataset entry is swapped to
  * the snapshot root nothing references them.
- *
- * SPEC: dead_list.tla::Rollback — the data-tier projection of the
- *       live-divergence term `live_blocks \ snap_view_blocks[s]`. The
- *       siblings fs_rollback_free_diverged_nodes (9.7-impl-4b)
- *       cover the metadata-NODE (bootstrap) tier and
- *       fs_rollback_reclaim_diverged_cold (9.7-impl-4c-ii) the
- *       COLD-extent (CAS) tier. Still leaked, forward-noted: the
- *       snapshot's cleared dead-list garbage — 9.7-impl-4c-iii.
  *
  * SAFETY (load-bearing): a paddr is freed ONLY when it is in old_set
  * AND NOT in `view`, which the caller read in full before the swap. A
@@ -16103,15 +16146,6 @@ static bool fs_rb_cold_minus(const fs_rb_cold_set *a, const fs_rb_cold_set *b,
  * swapped to the snapshot root nothing references them, so the one
  * stm_cas_ref each took at creation must be released.
  *
- * SPEC: dead_list.tla::Rollback — the cold-tier projection of the
- *       live-divergence term `live_blocks \ snap_view_blocks[s]`. The
- *       siblings fs_rollback_free_diverged_nodes (9.7-impl-4b,
- *       bootstrap NODE tier) and fs_rollback_reclaim_diverged_extents
- *       (9.7-impl-4c, stm_alloc HOT-replica tier) cover the two
- *       physical-block tiers. With this tier the rollback reclaims the
- *       whole live-divergence; the snapshot's own cleared dead-list
- *       garbage stays forward-noted to 9.7-impl-4c-iii.
- *
  * WHY RECORD IDENTITY, NOT A HASH-COUNT DIFFERENCE.
  * Content-defined dedup lets DISTINCT cold records share a content
  * hash. A reclaim that merely subtracted per-hash occurrence counts
@@ -16129,8 +16163,8 @@ static bool fs_rb_cold_minus(const fs_rb_cold_set *a, const fs_rb_cold_set *b,
  * over-derefs (which would prematurely GC live cold storage). If either
  * walk fails or is truncated NOTHING is dereffed.
  *
- * Newer snapshots of the dataset are the cascade's: each newer view's
- * records were either in the old tree here or dropped onto a list.
+ * A record of a newer snapshot's view that the old tree no longer has was
+ * dropped since, so its entry says so (stm_snapshot_rollback_lists).
  *
  * BEST-EFFORT: any walk / collect / per-record deref failure leaves
  * the unreleased remainder as a CAS-refcount leak — a space cost (the
@@ -16191,256 +16225,6 @@ done:
     free(snap_set.v);
 }
 
-/* In a sorted set. An empty one has a NULL base, which bsearch may not be given. */
-static bool fs_rb_paddr_has(const fs_rb_paddr_set *set, uint64_t p)
-{
-    return set->n > 0 &&
-           bsearch(&p, set->v, set->n, sizeof p, fs_rb_paddr_cmp) != NULL;
-}
-
-/* qsort comparator — raw 32-byte hash bytes (memcmp order). */
-static int fs_rb_hash_cmp_raw(const void *a, const void *b)
-{
-    return memcmp(a, b, STM_EXTENT_HASH_LEN);
-}
-
-/*
- * 9.7-impl-4c-iii: reclaim the snapshot's own cleared dead-list garbage —
- * the second `to_free` term of `dead_list.tla::Rollback`:
- *   `snap_dead[s] \ s_view`.
- *
- * impl-4's `stm_snapshot_clear_dead_lists` empties S's three dead-lists
- * (boot / data / cold) by DISCARD — the rollback can't tell now-live
- * (resurrected) entries from intermediate-COW garbage, so it discharges
- * neither, and the garbage leaks until this reclaim runs. 4c-iii reads
- * each dead-list BEFORE clear_dead_lists fires and reclaims the
- * survivors.
- *
- * WHY THE DEAD-LIST HOLDS NON-S_VIEW GARBAGE.
- * A drop born after the most recent snapshot frees with no entry, so a
- * list takes only what the most recent view names. S's list still holds
- * both of:
- *   (a) blocks/records IN S's view (RESURRECT on rollback — must NOT
- *       be freed/dereffed), and
- *   (b) blocks/records a newer neighbour's delete moved here, in that
- *       neighbour's view and not S's (SHOULD be freed/dereffed).
- *
- * Boot + Data tiers — simple set-difference on paddrs (paddrs are
- * unique IDs; no dedup at this level). For each paddr P on dead_S:
- *   - P ∈ snap_paddr_set  ⇒ case-(a), KEEP (P resurrects in live).
- *   - P ∉ snap_paddr_set  ⇒ case-(b), FREE.
- *
- * Cold tier -- snap_unique[hash], the multiset of the view's records the
- * old tree no longer holds (these are the case-(a) entries on the cold
- * dead-list). Then for each unique hash H run the COUNTED subtraction:
- *
- *     deref_count(H) = dead_S_cold(H) − snap_unique(H)       [≥ 0]
- *
- * Why a counted subtraction is SAFE for the cold dead-list (distinct
- * from 4c-ii's live-divergence case): the caller's commit makes the old
- * tree the tree after every drop, so a snap_unique record was dropped,
- * and its drop made an entry on S's list, on a newer list (the cascade's
- * count), or none past the cap, where the clamp takes the difference
- * as a leak and no more. The 4c-ii live-divergence case had no such
- * pairing — an old-tree diverged record and an unrelated snap-tree
- * record could coincide on hash H via content-defined dedup, breaking
- * the counted subtraction; 4c-ii decides record by record.
- *
- * SAFETY (load-bearing): a paddr is freed / hash dereffed ONLY when
- *   - boot/data: the dead-list paddr is NOT in the snapshot's
- *     corresponding paddr set AND the snap walk completed in full;
- *   - cold: per-hash deref count is dead_S_cold(H) − snap_unique(H)
- *     AND BOTH the snap-cold + old-cold walks completed in full.
- * If any walk fails / collects ENOMEM, THAT TIER aborts (no freeing
- * / no derefing for the tier) — best-effort, per-tier. The other
- * tiers proceed.
- *
- * BEST-EFFORT: any walk / per-paddr-free / per-hash-deref failure
- * leaves the unreclaimed remainder as a LEAK — paddrs stay allocated
- * (so the allocator never reissues them, AEAD nonce stays unique);
- * cold-hash refcounts stay up (so CAS never auto-GCs the live chunk).
- * A space cost, never a corruption. The rollback itself still
- * succeeds.
- *
- * Freed paddrs ride the SAME stm_sync_commit as the swap; strict
- * `free_gen < committed_gen` (R50 P2-1) keeps the block out of reuse
- * one tick. Dereffed cold hashes feed the commit's CAS auto-GC sweep.
- *
- * Caller holds fs->global EX.
- */
-static void fs_rollback_reclaim_cleared_dead_list_garbage(
-        stm_fs *fs,
-        stm_snapshot_index *sidx,
-        stm_dataset_index *didx,
-        stm_extent_index *eidx,
-        uint64_t dataset_id,
-        uint64_t snapshot_id,
-        uint64_t old_paddr, uint64_t old_gen, const uint8_t old_csum[32],
-        uint64_t snap_paddr, uint64_t snap_gen, const uint8_t snap_csum[32])
-{
-    uint64_t free_gen = stm_sync_current_gen(fs->sync);
-
-    /* ---------- Boot tier (engine NODE paddrs / stm_bootstrap) -------- */
-    uint64_t *dead_boot = NULL;
-    size_t    n_dead_boot = 0;
-    (void)stm_snapshot_bootstrap_dead_list_get(sidx, snapshot_id,
-                                                 &dead_boot, &n_dead_boot);
-    if (n_dead_boot > 0 && !stm_snapshot_index_boot_lists_unverified(sidx)) {
-        fs_rb_paddr_set snap_nodes = {0};
-        stm_status w = stm_dataset_index_collect_engine_paddrs_at(
-                didx, dataset_id, snap_paddr, snap_gen, snap_csum,
-                fs_rb_paddr_collect_cb, &snap_nodes);
-        bool ok = (w == STM_OK && !snap_nodes.oom);
-        if (ok && snap_nodes.n > 1) {
-            qsort(snap_nodes.v, snap_nodes.n,
-                  sizeof *snap_nodes.v, fs_rb_paddr_cmp);
-        }
-        if (ok) {
-            for (size_t i = 0; i < n_dead_boot; i++) {
-                uint64_t p = dead_boot[i];
-                if (fs_rb_paddr_has(&snap_nodes, p))
-                    continue;   /* case-(a): resurrects */
-                uint16_t did = stm_paddr_device(p);
-                stm_alloc *a = stm_sync_alloc(fs->sync, did);
-                if (!a) continue;
-                stm_bootstrap *boot = stm_alloc_bootstrap(a);
-                if (!boot) continue;
-                (void)stm_bootstrap_free(boot, p,
-                        STM_BOOTSTRAP_NODE_BLOCKS, free_gen);
-            }
-        }
-        free(snap_nodes.v);
-    }
-    free(dead_boot);
-
-    /* ---------- Data tier (HOT-extent replicas / stm_alloc) ----------- */
-    uint64_t *dead_data = NULL;
-    size_t    n_dead_data = 0;
-    (void)stm_snapshot_dead_list_get(sidx, snapshot_id,
-                                       &dead_data, &n_dead_data);
-    if (n_dead_data > 0 && eidx) {
-        fs_rb_paddr_set snap_data = {0};
-        stm_status w = stm_extent_index_collect_engine_data_paddrs_at(
-                eidx, dataset_id, snap_paddr, snap_gen, snap_csum,
-                fs_rb_paddr_collect_cb, &snap_data);
-        bool ok = (w == STM_OK && !snap_data.oom);
-        if (ok && snap_data.n > 1) {
-            qsort(snap_data.v, snap_data.n,
-                  sizeof *snap_data.v, fs_rb_paddr_cmp);
-        }
-        if (ok) {
-            for (size_t i = 0; i < n_dead_data; i++) {
-                uint64_t p = dead_data[i];
-                if (fs_rb_paddr_has(&snap_data, p))
-                    continue;   /* case-(a): resurrects */
-                uint16_t did = stm_paddr_device(p);
-                stm_alloc *a = stm_sync_alloc(fs->sync, did);
-                if (!a) continue;
-                (void)stm_alloc_free(a, p, free_gen);
-            }
-        }
-        free(snap_data.v);
-    }
-    free(dead_data);
-
-    /* ---------- Cold tier (CAS hashes — per-key snap_unique merge) ---- */
-    uint8_t *dead_cold = NULL;
-    size_t   n_dead_cold = 0;
-    (void)stm_snapshot_cold_dead_list_get(sidx, snapshot_id,
-                                            &dead_cold, &n_dead_cold);
-    if (n_dead_cold > 0 && eidx) {
-        fs_rb_cold_set snap_cold = {0};
-        fs_rb_cold_set old_cold  = {0};
-        stm_status w1 = stm_extent_index_collect_engine_cold_records_at(
-                eidx, dataset_id, snap_paddr, snap_gen, snap_csum,
-                fs_rb_cold_collect_cb, &snap_cold);
-        stm_status w2 = stm_extent_index_collect_engine_cold_records_at(
-                eidx, dataset_id, old_paddr,  old_gen,  old_csum,
-                fs_rb_cold_collect_cb, &old_cold);
-        bool ok = (w1 == STM_OK && !snap_cold.oom
-                   && w2 == STM_OK && !old_cold.oom);
-        stm_cas_index *cidx = stm_sync_cas_index(fs->sync);
-        if (ok && cidx) {
-            if (snap_cold.n > 1)
-                qsort(snap_cold.v, snap_cold.n,
-                      sizeof *snap_cold.v, fs_rb_cold_cmp);
-            if (old_cold.n > 1)
-                qsort(old_cold.v, old_cold.n,
-                      sizeof *old_cold.v, fs_rb_cold_cmp);
-
-            /* snap_unique[]: the view's records the old tree no longer holds,
-             * as a flat multiset of hashes in hash order. */
-            uint8_t *snap_unique = NULL;
-            size_t   n_snap_unique = 0;
-            if (fs_rb_cold_minus(&snap_cold, &old_cold, &snap_unique, &n_snap_unique)) {
-                if (n_dead_cold > 1) {
-                    qsort(dead_cold, n_dead_cold,
-                          STM_EXTENT_HASH_LEN, fs_rb_hash_cmp_raw);
-                }
-
-                /* Per-hash merge: for each run-of-equal hashes H in the
-                 * dead-list, count the matching run in snap_unique[],
-                 * and deref `dead_count − unique_count` (clamped at 0).
-                 *
-                 * The clamp is load-bearing: a snap_unique record dropped
-                 * past a full list has no entry here, or its entry sits on
-                 * a newer list. Clamping to 0 preserves the safety (NEVER
-                 * over-deref) at the cost of an under-deref (a CAS-refcount
-                 * leak), consistent with the best-effort posture. */
-                size_t ui = 0, dj = 0;
-                while (dj < n_dead_cold) {
-                    const uint8_t *H = &dead_cold[dj * STM_EXTENT_HASH_LEN];
-                    size_t dj_end = dj + 1;
-                    while (dj_end < n_dead_cold
-                           && memcmp(&dead_cold[dj_end * STM_EXTENT_HASH_LEN],
-                                      H, STM_EXTENT_HASH_LEN) == 0) {
-                        dj_end++;
-                    }
-                    size_t dead_count = dj_end - dj;
-
-                    while (ui < n_snap_unique
-                           && memcmp(&snap_unique[ui * STM_EXTENT_HASH_LEN],
-                                      H, STM_EXTENT_HASH_LEN) < 0) {
-                        ui++;
-                    }
-                    size_t ui_end = ui;
-                    while (ui_end < n_snap_unique
-                           && memcmp(&snap_unique[ui_end * STM_EXTENT_HASH_LEN],
-                                      H, STM_EXTENT_HASH_LEN) == 0) {
-                        ui_end++;
-                    }
-                    size_t unique_count = ui_end - ui;
-
-                    size_t deref_count = (unique_count <= dead_count)
-                                          ? (dead_count - unique_count) : 0;
-                    for (size_t k = 0; k < deref_count; k++) {
-                        (void)stm_cas_deref(cidx, H);
-                    }
-
-                    dj = dj_end;
-                    ui = ui_end;
-                }
-            }
-            free(snap_unique);
-        }
-        free(snap_cold.v);
-        free(old_cold.v);
-    }
-    free(dead_cold);
-}
-
-/* A newer snapshot a rollback took out of the index, with the three lists its
- * delete handed back; `gone` false if the delete refused, and it kept them. */
-typedef struct {
-    bool      gone;
-    uint64_t *paddrs;
-    size_t    n_paddrs;
-    uint8_t  *cold;
-    size_t    n_cold;
-    uint64_t *boot;
-    size_t    n_boot;
-} fs_rb_detached;
-
 /* Take every newer snapshot out of the index, before the rollback frees
  * anything. The reclaim frees blocks only the old tree and these snapshots
  * name, and a send finds a snapshot's records only while the snapshot is in
@@ -16451,22 +16235,14 @@ typedef struct {
  * send after it. A keyschema sweep may be (it walks under the sync's lock,
  * not fs->global); its lock holds back the commit that would let the freed
  * nodes go out again. Returns whether every one went; if one did not, the caller
- * stops, wedged. `out` (n entries) gets the lists for
- * fs_rollback_reclaim_newer_snap_cascade. Caller holds fs->global EX. */
+ * stops, wedged. Caller holds fs->global EX. */
 static bool fs_rollback_detach_newer_snaps(stm_snapshot_index *sidx,
-                                           const uint64_t *ids, size_t n,
-                                           fs_rb_detached *out)
+                                           const uint64_t *ids, size_t n)
 {
     bool all = true;
-    for (size_t i = 0; i < n; i++) {
-        fs_rb_detached d;
-        memset(&d, 0, sizeof d);
-        stm_status del = stm_snapshot_delete_past_rollback(sidx, ids[i],
-                &d.paddrs, &d.n_paddrs, &d.cold, &d.n_cold, &d.boot, &d.n_boot);
-        d.gone = (del == STM_OK);
-        if (!d.gone) all = false;
-        out[i] = d;
-    }
+    for (size_t i = 0; i < n; i++)
+        if (stm_snapshot_forget_past_rollback(sidx, ids[i]) != STM_OK)
+            all = false;
     return all;
 }
 
@@ -16477,353 +16253,6 @@ static void fs_rollback_newer_release(stm_snapshot_index *sidx,
 {
     stm_snapshot_unclaim(sidx, ids, n);
     free(ids);
-}
-
-static void fs_rb_detached_free(fs_rb_detached *d, size_t n)
-{
-    if (!d) return;
-    for (size_t i = 0; i < n; i++) {
-        free(d[i].paddrs);
-        free(d[i].cold);
-        free(d[i].boot);
-    }
-    free(d);
-}
-
-/* 9.7-impl-4d: reclaim the NEWER-SNAPSHOT-CASCADE tier -- for each snapshot
- * newer than the rollback target, which fs_rollback_detach_newer_snaps took
- * out of the index before the rollback freed anything, reclaim the
- * surviving (case-(b)) garbage in its three dead-lists. The garbage is the
- * third `to_free` term in dead_list.tla::Rollback: `newer_dead \ s_view`.
- *
- * WHY NEWER SNAPS' DEAD-LISTS HOLD CASE-(a) ENTRIES (not just garbage)
- * — same shape as 4c-iii's target-side argument lifted one chain link:
- * a drop goes to the MOST-RECENT PRESENT snap that names it. So when
- * live (post-s-creation but pre-rollback) COW'd a record whose old
- * value is IN s.view and in a newer view too, the freed paddr/record
- * landed on that newer snap. After rollback, s.view => live again -- the
- * freed value is resurrected. Its dead-list entry MUST NOT be reclaimed.
- *
- * MECHANISM by tier:
- *
- *   Boot tier — set-difference on PADDRS: walk s.view's bootstrap
- *   (engine NODE + spill) paddr set once via
- *   stm_dataset_index_collect_engine_paddrs_at, sort, then for each
- *   newer snap's boot dead-list reclaim every paddr NOT in s.view's
- *   set. Identical to 4c-iii's boot-tier filter.
- *
- *   Data tier — set-difference on PADDRS: walk s.view's HOT-extent
- *   replica paddr set via stm_extent_index_collect_engine_data_paddrs_at,
- *   sort, then for each newer snap's data dead-list reclaim every
- *   paddr NOT in s.view's set. Identical to 4c-iii's data-tier filter.
- *
- *   Cold tier — per-hash COUNTED subtraction `agg_cold(H) − snap_unique(H)`,
- *   clamped at 0. Why counted (NOT record by record): newer-snap
- *   cold dead-lists are streams of HASHES with nothing else attached;
- *   we can only filter at the hash level. The snap_unique(H) count
- *   ("records in s.view with no partner of their identity in OLD-live")
- *   is identical to 4c-iii's because the OLD-live tree is the same; the
- *   divergence shape is unchanged by the cascade.
- *
- * SAFETY of the cold-tier counted subtraction (R165 P3-1 — refined):
- * snap_unique[H] is the multiset of hashes whose drop fired the
- * snap-aware deref routing. Each such drop went EITHER to the target's
- * cold_dead (case-(1) — the drop happened while the target was
- * most-recent, BEFORE any newer snap existed) OR to some newer snap's
- * cold_dead (case-(2)). agg_cold[H] sums case-(2)(H) plus case-(b)(H)
- * (pure post-newer-snap garbage). Therefore
- *   agg_cold[H] − snap_unique[H] = case-(b)[H] − case-(1)[H].
- * The clamp-at-0 gives `deref = max(0, case-(b) − case-(1))`. This
- * NEVER over-derefs (the absolute correctness invariant we need), but
- * under-derefs by `min(case-(1)[H], case-(b)[H])` — a CAS-refcount
- * leak when case-(1) drops + case-(b) garbage share a hash via
- * content-defined dedup. The leak is a space cost (the CAS entry stays
- * past when it should be GC'd), never a corruption, and is consistent
- * with the best-effort posture. case-(1) drops are themselves the
- * target's own dead-list garbage that 4c-iii already reclaimed
- * (target.cold_dead is cleared by clear_dead_lists), so the leak only
- * persists until the next CAS-refcount scrub.
- *
- * SAFETY (load-bearing): identical posture as the 4b/4c/4c-ii/4c-iii
- * tiers — best-effort, walk-must-complete, NEVER over-deref / over-free.
- * If a walk fails the corresponding tier is skipped entirely (no partial
- * filtering -- that would risk freeing case-(a) survivors). If a per-snap
- * delete refused, the caller stops, wedged, before this and 4b/4c/4c-ii/
- * 4c-iii (see below). Leaked paddrs / cold
- * refcounts are a space cost, never a corruption — a leaked paddr stays
- * ALLOCATED so the AEAD-nonce (paddr, write_gen) pair stays unique.
- *
- * The snapshots left the index before 4b/4c/4c-ii (the spec's order), in
- * fs_rollback_detach_newer_snaps. Those tiers free `OLD \ s_target.view`,
- * which includes blocks a newer snapshot's frozen tree names, and a send
- * finds that tree's records only while the snapshot is in the index. If any
- * delete refused, the caller wedges before any tier runs (crash-equivalent:
- * nothing after its first commit is durable). It cannot go on: a refused
- * snapshot keeps its lists, and they name blocks the swap made live again
- * (a block the target and it both name, dropped by the live tree while it
- * was the most recent snapshot, is on its list), so an overwrite of one
- * finds it listed already, and its later delete moves them to a list whose
- * delete frees them under the live tree. Only a hold or a clone refuses a
- * delete today, and the caller refuses both before its first destructive
- * step, under fs->global EX. A new refusal mode has to be refused there too,
- * or every rollback it meets wedges.
- *
- * AGGREGATION (cold tier only): newer snaps' cold dead-lists are
- * accumulated into a single agg_cold buffer (one realloc-growth pass),
- * sorted ONCE, then the per-hash merge-walk against snap_unique runs
- * ONCE. This is the COMBINED-newer_dead the spec models (`newer_dead ==
- * UNION { snap_dead[s2] : s2 ∈ newer_snaps }`). Per-snap subtraction
- * would over-deref under cross-snap dedup (snap_unique credit gets
- * applied to each snap's cold_dead independently).
- *
- * ORDERING (cosmetic, not load-bearing): we iterate newer snaps in
- * ascending snapshot_id order — the order stm_snapshot_collect_newer
- * emits. Boot/data tier per-snap reclaim is order-independent
- * (set-difference); the cold-tier aggregation absorbs all snaps before
- * the single subtraction, so ordering doesn't affect the result. The
- * ascending order is the natural one (oldest-newer-first) and matches
- * the spec's per-snap iteration.
- *
- * Caller holds fs->global EX.
- *
- * The caller calls this helper AFTER 4b/4c/4c-ii/4c-iii on the target
- * + clear_dead_lists on the target, BEFORE the stm_sync_commit that
- * makes the rollback durable. All freed-paddr derefs ride the same
- * commit (deferred-free at free_gen = current_gen; the next commit's
- * R50 P2-1 strict `free_gen < committed_gen` predicate gates reuse —
- * so AEAD-nonce (paddr, write_gen) stays unique across the rollback). */
-static void fs_rollback_reclaim_newer_snap_cascade(
-        stm_fs *fs,
-        stm_snapshot_index *sidx,
-        stm_dataset_index *didx,
-        stm_extent_index *eidx,
-        uint64_t dataset_id,
-        const fs_rb_detached *detached,
-        size_t n_newer,
-        uint64_t old_paddr, uint64_t old_gen, const uint8_t old_csum[32],
-        uint64_t snap_paddr, uint64_t snap_gen, const uint8_t snap_csum[32])
-{
-    if (n_newer == 0 || !detached) return;
-
-    uint64_t free_gen = stm_sync_current_gen(fs->sync);
-
-    /* ---------- Walk s.view paddr sets + (s.view, OLD-live) cold ----- */
-    fs_rb_paddr_set snap_nodes = {0};       /* s.view bootstrap */
-    fs_rb_paddr_set snap_data  = {0};       /* s.view data */
-    fs_rb_cold_set  snap_cold  = {0};       /* s.view cold */
-    fs_rb_cold_set  old_cold   = {0};       /* OLD-live cold */
-    bool boot_ok = false;
-    bool data_ok = false;
-    bool cold_ok = false;
-
-    {
-        stm_status w = stm_dataset_index_collect_engine_paddrs_at(
-                didx, dataset_id, snap_paddr, snap_gen, snap_csum,
-                fs_rb_paddr_collect_cb, &snap_nodes);
-        boot_ok = (w == STM_OK && !snap_nodes.oom);
-        if (boot_ok && snap_nodes.n > 1) {
-            qsort(snap_nodes.v, snap_nodes.n,
-                  sizeof *snap_nodes.v, fs_rb_paddr_cmp);
-        }
-    }
-
-    if (eidx) {
-        stm_status w = stm_extent_index_collect_engine_data_paddrs_at(
-                eidx, dataset_id, snap_paddr, snap_gen, snap_csum,
-                fs_rb_paddr_collect_cb, &snap_data);
-        data_ok = (w == STM_OK && !snap_data.oom);
-        if (data_ok && snap_data.n > 1) {
-            qsort(snap_data.v, snap_data.n,
-                  sizeof *snap_data.v, fs_rb_paddr_cmp);
-        }
-
-        stm_status w1 = stm_extent_index_collect_engine_cold_records_at(
-                eidx, dataset_id, snap_paddr, snap_gen, snap_csum,
-                fs_rb_cold_collect_cb, &snap_cold);
-        stm_status w2 = stm_extent_index_collect_engine_cold_records_at(
-                eidx, dataset_id, old_paddr, old_gen, old_csum,
-                fs_rb_cold_collect_cb, &old_cold);
-        cold_ok = (w1 == STM_OK && !snap_cold.oom
-                   && w2 == STM_OK && !old_cold.oom);
-        if (cold_ok) {
-            if (snap_cold.n > 1)
-                qsort(snap_cold.v, snap_cold.n,
-                      sizeof *snap_cold.v, fs_rb_cold_cmp);
-            if (old_cold.n > 1)
-                qsort(old_cold.v, old_cold.n,
-                      sizeof *old_cold.v, fs_rb_cold_cmp);
-        }
-    }
-
-    /* snap_unique (multiset of hashes): the view's records the old tree no longer
-     * holds, as in 4c-iii. On ENOMEM drop the cold tier wholesale (best-effort). */
-    uint8_t *snap_unique = NULL;
-    size_t   n_snap_unique = 0;
-    if (cold_ok && !fs_rb_cold_minus(&snap_cold, &old_cold, &snap_unique, &n_snap_unique))
-        cold_ok = false;
-
-    /* ---------- Aggregate cold-dead across the cascade ---------------- */
-    /* Grows via realloc-doubling; the per-snap reclaim still copies each
-     * snap's cold buffer into agg, even on a malloc failure (so we don't
-     * silently drop the per-snap bytes — the agg array's failure mode is
-     * a partial reclaim, identical to a walk failure above). */
-    uint8_t *agg_cold = NULL;
-    size_t   n_agg_cold = 0;
-    size_t   cap_agg_cold = 0;
-
-    stm_cas_index *cidx = stm_sync_cas_index(fs->sync);
-
-    /* ---------- Per-snap delete + boot/data reclaim ------------------- */
-    for (size_t i = 0; i < n_newer; i++) {
-        /* A snapshot whose delete refused kept its lists. */
-        if (!detached[i].gone) continue;
-        const uint64_t *freed_paddrs = detached[i].paddrs;
-        size_t          freed_n      = detached[i].n_paddrs;
-        const uint8_t  *cold_hashes  = detached[i].cold;
-        size_t          cold_n       = detached[i].n_cold;
-        const uint64_t *freed_boot   = detached[i].boot;
-        size_t          freed_boot_n = detached[i].n_boot;
-
-        /* Boot tier (engine NODE paddrs / stm_bootstrap_free): filter
-         * vs s.view's bootstrap paddr set. */
-        if (boot_ok && !stm_snapshot_index_boot_lists_unverified(sidx)) {
-            for (size_t j = 0; j < freed_boot_n; j++) {
-                uint64_t p = freed_boot[j];
-                if (fs_rb_paddr_has(&snap_nodes, p))
-                    continue;   /* case-(a): paddr is in s.view; resurrects */
-                uint16_t did = stm_paddr_device(p);
-                stm_alloc *a = stm_sync_alloc(fs->sync, did);
-                if (!a) continue;
-                stm_bootstrap *boot = stm_alloc_bootstrap(a);
-                if (!boot) continue;
-                (void)stm_bootstrap_free(boot, p,
-                        STM_BOOTSTRAP_NODE_BLOCKS, free_gen);
-            }
-        }
-        /* Else: walk failed, or the mount could not check its lists: leak
-         * the entire snap's boot dead-list. Space cost, not corruption. */
-
-        /* Data tier (HOT-extent replicas / stm_alloc_free): filter vs
-         * s.view's data paddr set. */
-        if (data_ok) {
-            for (size_t j = 0; j < freed_n; j++) {
-                uint64_t p = freed_paddrs[j];
-                if (fs_rb_paddr_has(&snap_data, p))
-                    continue;   /* case-(a): paddr in s.view; resurrects */
-                uint16_t did = stm_paddr_device(p);
-                stm_alloc *a = stm_sync_alloc(fs->sync, did);
-                if (!a) continue;
-                (void)stm_alloc_free(a, p, free_gen);
-            }
-        }
-
-        /* Cold tier: append into the aggregation buffer for the
-         * post-loop counted subtraction. R165 P3-3: reorder the
-         * overflow guards so the size_t addition `n_agg_cold + cold_n`
-         * is checked BEFORE the multiplication (a wrapped addition's
-         * product satisfies the multiplication-overflow self-check, so
-         * the prior order missed adversarial input — defense-in-depth
-         * only; the per-snap dead-list is bounded by
-         * STM_SNAP_COLD_DEAD_LIST_MAX = 256 so SIZE_MAX is unreachable
-         * in production). */
-        if (cold_ok && cold_n > 0) {
-            if (n_agg_cold > SIZE_MAX - cold_n) {
-                /* addition would overflow */
-                cold_ok = false;
-            } else if ((n_agg_cold + cold_n) > SIZE_MAX / STM_EXTENT_HASH_LEN) {
-                /* multiplication would overflow */
-                cold_ok = false;
-            } else if (n_agg_cold + cold_n > cap_agg_cold) {
-                size_t ncap;
-                if (cap_agg_cold == 0) {
-                    ncap = 128u;
-                } else if (cap_agg_cold > SIZE_MAX / 2u) {
-                    /* R165 P3-3: doubling pre-check, NOT post-check —
-                     * a wrapped product re-enters the loop with a
-                     * smaller capacity than the true target. */
-                    ncap = n_agg_cold + cold_n;
-                } else {
-                    ncap = cap_agg_cold * 2u;
-                }
-                while (ncap < n_agg_cold + cold_n) {
-                    if (ncap > SIZE_MAX / 2u) {
-                        ncap = n_agg_cold + cold_n;
-                        break;
-                    }
-                    ncap *= 2u;
-                }
-                if (ncap > SIZE_MAX / STM_EXTENT_HASH_LEN) {
-                    cold_ok = false;
-                } else {
-                    uint8_t *grown = realloc(agg_cold,
-                                                ncap * STM_EXTENT_HASH_LEN);
-                    if (!grown) {
-                        cold_ok = false;
-                    } else {
-                        agg_cold     = grown;
-                        cap_agg_cold = ncap;
-                    }
-                }
-            }
-            if (cold_ok) {
-                memcpy(&agg_cold[n_agg_cold * STM_EXTENT_HASH_LEN],
-                        cold_hashes, cold_n * STM_EXTENT_HASH_LEN);
-                n_agg_cold += cold_n;
-            }
-        }
-
-    }
-
-    /* ---------- Cold tier post-loop counted subtraction --------------- */
-    if (cold_ok && cidx && agg_cold && n_agg_cold > 0) {
-        if (n_agg_cold > 1) {
-            qsort(agg_cold, n_agg_cold,
-                  STM_EXTENT_HASH_LEN, fs_rb_hash_cmp_raw);
-        }
-        /* Merge-walk by hash run -- identical algorithm to 4c-iii. The
-         * clamp at 0 is load-bearing: a snap_unique record dropped past a
-         * full list has no entry, or its entry sat on the target's list. */
-        size_t ui = 0, dj = 0;
-        while (dj < n_agg_cold) {
-            const uint8_t *H = &agg_cold[dj * STM_EXTENT_HASH_LEN];
-            size_t dj_end = dj + 1;
-            while (dj_end < n_agg_cold
-                   && memcmp(&agg_cold[dj_end * STM_EXTENT_HASH_LEN],
-                              H, STM_EXTENT_HASH_LEN) == 0) {
-                dj_end++;
-            }
-            size_t dead_count = dj_end - dj;
-
-            while (ui < n_snap_unique
-                   && memcmp(&snap_unique[ui * STM_EXTENT_HASH_LEN],
-                              H, STM_EXTENT_HASH_LEN) < 0) {
-                ui++;
-            }
-            size_t ui_end = ui;
-            while (ui_end < n_snap_unique
-                   && memcmp(&snap_unique[ui_end * STM_EXTENT_HASH_LEN],
-                              H, STM_EXTENT_HASH_LEN) == 0) {
-                ui_end++;
-            }
-            size_t unique_count = ui_end - ui;
-
-            size_t deref_count = (unique_count <= dead_count)
-                                  ? (dead_count - unique_count) : 0;
-            for (size_t k = 0; k < deref_count; k++) {
-                (void)stm_cas_deref(cidx, H);
-            }
-
-            dj = dj_end;
-            ui = ui_end;
-        }
-    }
-
-    free(snap_nodes.v);
-    free(snap_data.v);
-    free(snap_cold.v);
-    free(old_cold.v);
-    free(snap_unique);
-    free(agg_cold);
 }
 
 stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
@@ -16870,7 +16299,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * 9.7-impl-4: rollback mechanism — validate-then-swap.
      *
      * SPEC: snapshot.tla::Rollback (live_tree_root' = snap_tree_root[s])
-     *       + dead_list.tla::Rollback.
+     *       + dead_tree.tla::Rollback.
      *
      * The dataset's per-dataset btree_engine root is swapped to the
      * snapshot's captured triple (impl-3 made that triple REAL); after
@@ -16882,38 +16311,32 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * data blocks -- runs BEFORE the destructive dirty-buffer drain. A
      * refused rollback is
      * therefore a true no-op: no buffered write is touched. Only after
-     * validation passes does drain -> commit -> swap -> commit run; the
-     * one refusal after the first commit, the second commit's admission
-     * (STM_ENOSPC), leaves only what a commit by the caller would; a failed
+     * validation passes does drain -> commit -> swap -> commit run; a
+     * refusal after the first commit (the entries do not read, or the second
+     * commit is not admitted: STM_ENOSPC) leaves only what a commit by the
+     * caller would; a failed
      * commit is crash-equivalent and wedges (R154 Q2). Validating
      * after the drain would be silent data loss disguised as a clean
      * refusal — the drain pops buffered writes into the engine in-memory
      * tree, which the swap then destroys.
      *
-     * Scope — impl-4 shipped the SWAP only. 9.7-impl-4b + 4c + 4c-ii +
-     * 4c-iii reclaim the whole post-snapshot live-divergence + the
-     * target's own dead-list garbage: 4b the metadata-NODE / spill tier
-     * (fs_rollback_free_diverged_nodes, bootstrap class), 4c the
-     * DATA-extent replica tier (fs_rollback_reclaim_diverged_extents,
-     * stm_alloc class), 4c-ii the COLD-extent tier
-     * (fs_rollback_reclaim_diverged_cold, CAS refcount), 4c-iii the
-     * snapshot's own dead-list garbage
-     * (fs_rollback_reclaim_cleared_dead_list_garbage). 9.7-impl-4d adds
-     * the NEWER-SNAPSHOT cascade (fs_rollback_reclaim_newer_snap_cascade)
-     * — together with 4b/4c/4c-ii/4c-iii the rollback realises
-     * dead_list.tla::Rollback in full. A leak is a space cost, never a
-     * corruption — a leaked block stays ALLOCATED (or its CAS entry
-     * refcount stays > 0), so the allocator never reissues it, so the
-     * AEAD-nonce (paddr, write_gen) pair is never reused.
+     * What the snapshot does not name goes back in the same commit: what the
+     * live tree still holds, by a walk of both trees for each kind
+     * (fs_rollback_free_diverged_nodes, _reclaim_diverged_extents,
+     * _reclaim_diverged_cold), and what it had let go of since the capture, by
+     * its entries (stm_snapshot_rollback_lists): one older than the capture is
+     * live again, and one since is freed. A walk that does not finish leaks, and
+     * never frees: a leaked block stays ALLOCATED (its CAS entry's refcount
+     * above 0), so the allocator never reissues it and the AEAD nonce
+     * (paddr, write_gen) is never reused. An entry left behind would let a later
+     * delete free a live block, so those are read in full before the second
+     * commit is asked for: a tree of them that does not read refuses the
+     * rollback, with no more done than its first commit. A clone of the snapshot
+     * reads what the rollback would have made live.
      *
-     * 9.7-impl-4d — newer-snapshot CASCADE: ZFS-style rollback destroys
-     * every snapshot newer than the target (operators no longer have to
-     * `stm_fs_delete_snapshot` the newer snaps manually first). Each
-     * newer snap's dead-list is filtered by `\ s_view` — entries the
-     * target's frozen tree references stay live (case-(a) resurrection);
-     * the survivors (case-(b) garbage + intermediate-COW garbage) are
-     * reclaimed. R160 P1-1: every refusable precondition (newer snap
-     * held → STM_EBUSY) is checked BEFORE the destructive drain.
+     * Every snapshot newer than the target goes with it, as in ZFS (operators
+     * need not delete them first). What refuses the rollback (one of them held or
+     * cloned: STM_EBUSY) is checked BEFORE the drain (R160 P1-1).
      * ==================================================================== */
 
     /* 9.7-impl-4d: collect every newer-than-target PRESENT snap. Then
@@ -16999,9 +16422,9 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * mismatch means the snapshot's frozen tree is unrecoverable: refuse
      * with the verify error, fs NOT wedged — a true no-op (the drain +
      * swap below have not run, so no caller data is at risk). This is the
-     * impl realisation of dead_list.tla::Rollback's precondition
-     * `snap_view_blocks[s] \cap freed = {}` (a snapshot whose tree
-     * references reclaimed storage cannot be rolled back to). */
+     * impl realisation of what dead_tree.tla's NoUseAfterFree says of a
+     * PRESENT snapshot (one whose tree references reclaimed storage cannot be
+     * rolled back to). */
     stm_btree_engine_debt snap_debt;
     s = stm_dataset_index_verify_engine_at(didx, dataset_id,
                                               entry.tree_root_paddr,
@@ -17030,20 +16453,6 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         }
     }
 
-    /* The newer snapshots' lists, from their detach below to the cascade:
-     * allocated before the first destructive step, so its failure refuses
-     * as a no-op. */
-    fs_rb_detached *detached = NULL;
-    if (n_newer > 0) {
-        detached = calloc(n_newer, sizeof *detached);
-        if (!detached) {
-            free(view_data.v);
-            fs_rollback_newer_release(sidx, newer_ids, n_newer);
-            stm_rwlock_unlock(&fs->global);
-            return STM_ENOMEM;
-        }
-    }
-
     /* R128 P2-3 carry: drain every dirty buffer before touching the
      * metadata tree. The post-snapshot buffered writes are exactly what
      * the rollback discards; draining empties the buffer so no stale
@@ -17056,7 +16465,6 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         if (fr != STM_OK) {
             free(view_data.v);
             fs_rollback_newer_release(sidx, newer_ids, n_newer);
-            free(detached);
             stm_rwlock_unlock(&fs->global);
             return fr;
         }
@@ -17075,7 +16483,6 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         if (cr != STM_OK) {
             free(view_data.v);
             fs_rollback_newer_release(sidx, newer_ids, n_newer);
-            free(detached);
             fs_mark_wedged_locked(fs);
             stm_rwlock_unlock(&fs->global);
             return cr;
@@ -17097,15 +16504,18 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
     bool have_old_root = false;
     fs_rb_paddr_set diverged = {0};
     uint64_t price_kept = 0;
-    fs_rollback_claim(fs, n_newer);
-    s = fs_rollback_admit(fs, didx, dataset_id, entry.tree_root_paddr,
-                          entry.root_gen, entry.root_csum, restored_res,
-                          &de_old, &have_old_root, &diverged, &price_kept);
+    uint64_t entries = 0;
+    s = stm_snapshot_rollback_measure(sidx, snapshot_id, &entries);
+    if (s == STM_OK) {
+        fs_rollback_claim(fs, n_newer, entries);
+        s = fs_rollback_admit(fs, didx, dataset_id, entry.tree_root_paddr,
+                              entry.root_gen, entry.root_csum, restored_res,
+                              &de_old, &have_old_root, &diverged, &price_kept);
+    }
     if (s != STM_OK) {
         free(diverged.v);
         free(view_data.v);
         fs_rollback_newer_release(sidx, newer_ids, n_newer);
-        free(detached);
         stm_rwlock_unlock(&fs->global);
         return s;
     }
@@ -17126,7 +16536,6 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         free(diverged.v);
         free(view_data.v);
         fs_rollback_newer_release(sidx, newer_ids, n_newer);
-        free(detached);
         stm_rwlock_unlock(&fs->global);
         return s;
     }
@@ -17161,7 +16570,6 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         free(diverged.v);
         free(view_data.v);
         fs_rollback_newer_release(sidx, newer_ids, n_newer);
-        free(detached);
         stm_rwlock_unlock(&fs->global);
         return s;
     }
@@ -17187,7 +16595,6 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         free(diverged.v);
         free(view_data.v);
         fs_rollback_newer_release(sidx, newer_ids, n_newer);
-        free(detached);
         fs_mark_wedged_locked(fs);
         stm_rwlock_unlock(&fs->global);
         return s;
@@ -17196,50 +16603,26 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
     /* Every newer snapshot leaves the index before the first free below: its
      * frozen tree names blocks the reclaim frees (fs_rollback_detach_newer_snaps).
      * The counts above only went down to what the view names, never to zero.
-     * If one would not go, stop here, wedged: its lists name blocks the swap
-     * made live again, which its later delete would free. Nothing since the
+     * If one would not go, stop here, wedged: what it names is freed below, and
+     * only a hold or a clone refuses, which the checks above did. Nothing since the
      * first commit is durable and nothing above freed, so the wedge is
      * crash-equivalent: a remount finds the dataset and every snapshot as
      * that commit left them. */
     bool newer_gone = n_newer == 0
-        || fs_rollback_detach_newer_snaps(sidx, newer_ids, n_newer, detached);
+        || fs_rollback_detach_newer_snaps(sidx, newer_ids, n_newer);
     if (!newer_gone) {
         free(diverged.v);
         free(view_data.v);
-        fs_rb_detached_free(detached, n_newer);
         fs_rollback_newer_release(sidx, newer_ids, n_newer);
         fs_mark_wedged_locked(fs);
         stm_rwlock_unlock(&fs->global);
         return STM_EBUSY;
     }
 
-    /* Reclaim the post-snapshot divergence — blocks reachable from the
-     * pre-rollback live tree but not from the snapshot's frozen tree.
-     * FOUR tiers run here:
-     *   - 9.7-impl-4b: the metadata-NODE / spill blocks (bootstrap
-     *     class) via fs_rollback_free_diverged_nodes;
-     *   - 9.7-impl-4c: the DATA-extent replica blocks (stm_alloc class)
-     *     via fs_rollback_reclaim_diverged_extents;
-     *   - 9.7-impl-4c-ii: the COLD-extent CAS refcounts via
-     *     fs_rollback_reclaim_diverged_cold;
-     *   - 9.7-impl-4c-iii: the snapshot's own dead-list garbage
-     *     (`snap_dead[s] \ s_view`) via
-     *     fs_rollback_reclaim_cleared_dead_list_garbage — reads each
-     *     of S's three dead-lists BEFORE clear_dead_lists discards them
-     *     and frees survivors (case-(b) intermediate-COW garbage that
-     *     impl-2's COW routing dropped onto S's dead-list under "most-
-     *     recent snap" but which S's tree never references). The
-     *     case-(a) resurrection entries (whose paddrs/hashes are live
-     *     again post-swap) are KEPT, then discarded by the
-     *     clear_dead_lists call below.
-     * All four are best-effort (a failure leaks, never corrupts — see
-     * the helpers). The node + data frees are deferred and ride the
-     * SAME stm_sync_commit as the swap; the cold derefs feed that
-     * commit's CAS auto-GC sweep — all-or-nothing on a commit failure.
-     * With 4c-iii in place, the rollback fully realises
-     * dead_list.tla::Rollback's `to_free` minus the `newer_dead \ s_view`
-     * term — which the impl-4d newer-snapshot cascade picks up after the
-     * newer-snapshot refusal lifts. */
+    /* What the live tree still holds and the snapshot does not name: nodes, data
+     * and chunks. The frees are deferred and ride the SAME stm_sync_commit as the
+     * swap, and the derefs feed that commit's CAS sweep: all or nothing on a
+     * commit failure. */
     if (have_old_root) {
         /* A free that fails leaks its node. One the admission counted on
          * comes out of the credit; if the epoch no longer fits without
@@ -17253,7 +16636,6 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
         diverged.v = NULL;
         if (!stands) {
             free(view_data.v);
-            fs_rb_detached_free(detached, n_newer);
             free(newer_ids);
             fs_mark_wedged_locked(fs);
             stm_rwlock_unlock(&fs->global);
@@ -17287,82 +16669,24 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
                 de_old.di_tree_root, de_old.di_root_gen, de_old.di_root_csum,
                 entry.tree_root_paddr, entry.root_gen, entry.root_csum);
         }
-
-        /* 9.7-impl-4c-iii: the snapshot's own dead-list garbage. Runs
-         * AFTER 4b/4c/4c-ii so the live-divergence walks have already
-         * completed; reads each of S's three dead-lists from sidx
-         * BEFORE clear_dead_lists below discards them; filters each by
-         * `\ s_view` (boot/data — set-difference on paddrs; cold —
-         * per-key snap_unique merge + counted subtraction); frees
-         * the survivors per resource class. The helper consults eidx
-         * for the data + cold tiers; passing NULL is the documented
-         * skip-those-tiers path (boot tier still runs through didx). */
-        fs_rollback_reclaim_cleared_dead_list_garbage(
-                fs, sidx, didx, stm_sync_extent_index(fs->sync),
-                dataset_id, snapshot_id,
-                de_old.di_tree_root, de_old.di_root_gen, de_old.di_root_csum,
-                entry.tree_root_paddr, entry.root_gen, entry.root_csum);
     }
     free(view_data.v);
-
-    /* Clear the target snapshot's dead-lists. MOVED here from
-     * pre-reclaim (impl-4 original position) at 9.7-impl-4c-iii: the
-     * 4c-iii reclaim above already discharged the case-(b) garbage
-     * entries (freed / dereffed them); the remaining case-(a)
-     * resurrection entries DO NOT need their deferred-free fired
-     * because their paddrs/hashes are live in the post-swap tree.
-     * Clearing now drops both classes from the in-RAM index in one
-     * shot — exactly matching the just-created dead-list state, which
-     * is correct since no divergence sits between S and live anymore.
-     *
-     * Why this order is safe vs the impl-4 (clear-first) order:
-     * 4b/4c/4c-ii/4c-iii are PURE READERS of sidx (and 4c-iii reads
-     * dead_list contents only — it doesn't mutate the snapshot index),
-     * so moving clear from pre-reclaim to post-reclaim doesn't change
-     * the reclaim's observed state. The R160 correctness invariant —
-     * "post-rollback S's dead-list must not retain live-paddr
-     * entries" — is preserved: clear_dead_lists drops everything in
-     * one shot just as before, only later. */
-    s = stm_snapshot_clear_dead_lists(sidx, snapshot_id);
-    if (s != STM_OK) {
-        /* Unreachable: snapshot_id is validated + PRESENT under the held
-         * fs->global EX. Defensive — the in-RAM triple is swapped but
-         * not durable, crash-equivalent inconsistent state → wedge
-         * (R154 Q2). */
-        fs_rb_detached_free(detached, n_newer);
-        free(newer_ids);
-        fs_mark_wedged_locked(fs);
-        stm_rwlock_unlock(&fs->global);
-        return s;
-    }
-
-    /* 9.7-impl-4d: newer-snapshot CASCADE. With the target's tier 4b/4c/
-     * 4c-ii/4c-iii reclaim + clear_dead_lists already done, iterate the
-     * newer-than-target snapshots, out of the index since before the
-     * reclaim (fs_rollback_detach_newer_snaps). Each was deleted via
-     * stm_snapshot_delete_past_rollback, whose lists come here
-     * and do not move to the older neighbour; its three dead-lists are
-     * filtered by `\ s_view` (boot/data set-difference; cold per-hash counted
-     * subtraction against snap_unique) and survivors reclaimed. Best-
-     * effort per snap — a fail on one snap leaves the others reclaimed.
-     * Runs BEFORE the commit so every per-snap delete + every reclaim
-     * frees / derefs in the SAME atomic commit as the swap. */
-    if (n_newer > 0) {
-        stm_extent_index *eidx_n = stm_sync_extent_index(fs->sync);
-        uint64_t old_paddr_n   = have_old_root ? de_old.di_tree_root  : 0;
-        uint64_t old_gen_n     = have_old_root ? de_old.di_root_gen   : 0;
-        const uint8_t *old_csum_n = have_old_root ? de_old.di_root_csum
-                                                  : (const uint8_t[32]){0};
-        fs_rollback_reclaim_newer_snap_cascade(
-                fs, sidx, didx, eidx_n,
-                dataset_id, detached, n_newer,
-                old_paddr_n, old_gen_n, old_csum_n,
-                entry.tree_root_paddr, entry.root_gen, entry.root_csum);
-    }
-    fs_rb_detached_free(detached, n_newer);
-    detached = NULL;
     free(newer_ids);
-    newer_ids = NULL;
+
+    /* What the live tree had let go of since the capture. */
+    {
+        fs_reclaim rc = {
+            .fs = fs, .idx = sidx, .gen = stm_sync_current_gen(fs->sync),
+        };
+        s = stm_snapshot_rollback_lists(sidx, snapshot_id, &fs_reclaim_ops, &rc);
+        if (s != STM_OK) {
+            /* Some entries are gone and some not: in RAM only, so the wedge is
+             * crash-equivalent as above. */
+            fs_mark_wedged_locked(fs);
+            stm_rwlock_unlock(&fs->global);
+            return s;
+        }
+    }
 
     /* Commit the swap. stm_sync_commit drives the three-phase cascade;
      * the dataset_index — marked dirty by set_engine_root — re-serialises
@@ -17381,7 +16705,7 @@ stm_status stm_fs_rollback_snapshot(stm_fs *fs, uint64_t dataset_id,
      * phase abort dropped the in-memory trees) — wedge the fs, in place
      * before the unlock. */
     {
-        stm_status cr = fs_sync_commit(fs);
+        stm_status cr = fs_sync_commit_only(fs);
         if (cr != STM_OK) {
             fs_mark_wedged_locked(fs);
             stm_rwlock_unlock(&fs->global);
@@ -17592,7 +16916,7 @@ stm_status stm_fs_destroy_dataset(stm_fs *fs, uint64_t dataset_id,
      * clone gives back. Nothing goes on a list: the dataset has no snapshot, and
      * what a clone's origin holds stays on its side. */
     const stm_sync_store_growth g = {
-        .data_drops    = fs_sat_add(recs.n_hot, recs.n_cold),
+        .data_frees    = fs_sat_add(recs.n_hot, recs.n_cold),
         .dataset_edits = 1u,
         .snapshot_edits = de.origin_snap_id != STM_DATASET_NO_ORIGIN,
         .key_edits     = stm_sync_dataset_key_count(fs->sync, dataset_id),
@@ -17965,7 +17289,7 @@ static stm_status fs_fallocate(stm_fs *fs,
     if (punch) {
         /* PUNCH_HOLE | KEEP_SIZE: route through stm_sync_punch_range
          * which (R89 P0-4 fix) properly drops paddrs through the
-         * snapshot dead-list + alloc free pool. Refuses
+         * snapshot index + alloc free pool. Refuses
          * STM_ENOTSUPPORTED on crossing or COLD extents. */
         bool punched = false;
         s = stm_sync_punch_range(fs->sync, dataset_id, ino, off, len,
@@ -18919,8 +18243,8 @@ stm_status stm_fs_stats_get(const stm_fs *fs, stm_fs_stats *out)
      * in stm_fs_mark_wedged + the EX-held flips in unmount paths. */
     out->read_only = atomic_load_explicit(&fs->read_only, memory_order_acquire);
     out->wedged    = atomic_load_explicit(&fs->wedged, memory_order_acquire);
-    stm_snapshot_index *lists_idx = stm_sync_snapshot_index(fs->sync);
-    out->lists_unverified = lists_idx && stm_snapshot_index_boot_lists_unverified(lists_idx);
+    stm_snapshot_index_lists_stats(stm_sync_snapshot_index(fs->sync),
+                                   &out->lists);
     out->cipher = stm_sync_cipher(fs->sync);
 
     return STM_OK;

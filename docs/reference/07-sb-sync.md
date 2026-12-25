@@ -104,7 +104,7 @@ slot while every record copy survives (they share each label).
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
 | 0 | 8 | `ub_magic` | `0x324d555441525453` (ASCII "STRATUM2"); every version keeps it here (ARCH section 5.4.1). |
-| 8 | 4 | `ub_version` | `STM_UB_VERSION = 39`, and so `STM_UB_VERSION_MIN_COMPAT`: this build reads v39 alone; pools of earlier versions are re-created. Every version keeps it here. |
+| 8 | 4 | `ub_version` | `STM_UB_VERSION = 40`, and so `STM_UB_VERSION_MIN_COMPAT`: this build reads v40 alone; pools of earlier versions are re-created. Every version keeps it here. |
 | 12–20 | 12 | feature flags | `compat` / `ro_compat` / `incompat` (ARCH §5.2). |
 | 24 | 16 | `ub_pool_uuid` | Pool identity. |
 | 40 | 16 | `ub_device_uuid` | This device's identity. |

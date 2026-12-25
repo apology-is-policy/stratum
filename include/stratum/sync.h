@@ -727,6 +727,8 @@ typedef struct {
                              * replicas of a piece stand on distinct devices */
     uint64_t data_drops;    /* extent records dropped, or shared once more: a
                              * count of a run or of a chunk goes up or down */
+    uint64_t data_frees;    /* such counts that go down where no snapshot can
+                             * name what is let go */
     uint64_t chunks;        /* cold chunks made */
     uint64_t trees;         /* datasets whose tree the commit writes: the root
                              * in its record */
