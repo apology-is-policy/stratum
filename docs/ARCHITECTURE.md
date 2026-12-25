@@ -1880,6 +1880,8 @@ Bytes 24..31: 0 (padded with pool_uuid high bits)
 
 For AEGIS-256's extra 8 bytes, we pack the pool UUID's high 64 bits. This means: even if two pools somehow shared a key (they shouldn't, but defense in depth), nonces differ by pool.
 
+As built, bytes 16 to 31 are the pool's UUID, and a data write's sequence number is XORed into the last eight: 48 bits, counted from one while the pool is open and not per txg, and kept in the extent's record. A metadata node and a cold chunk have none. So a data write's nonce does not rest on when its address is handed out again, and the blocks of a write that a device refused are free at once (reference/01, "Nonce construction"; `data_nonce.tla`).
+
 #### 7.4.2 Uniqueness argument
 
 (paddr, txg) is unique because:

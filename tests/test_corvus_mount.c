@@ -5625,7 +5625,7 @@ STM_TEST(corvus_promote_goes_again_when_its_key_is_pruned_under_it) {
 }
 
 /* A wedge while the promote wrote: STM_EWEDGED, the record is still the
- * COLD one it was, and the parts' blocks went back (PENDING), none kept. */
+ * COLD one it was, and the parts' blocks went back, free at once, none kept. */
 STM_TEST(corvus_promote_swaps_nothing_once_the_handle_wedged) {
     seal_pool sp;
     if (!seal_pool_open(&sp, "o1bwg")) return;
@@ -5648,7 +5648,7 @@ STM_TEST(corvus_promote_swaps_nothing_once_the_handle_wedged) {
            (long long)(a1 - a0), (long long)(p1 - p0),
            (unsigned long long)o1b_blocks(LEN));
     STM_ASSERT_EQ(a1, a0);
-    STM_ASSERT(p1 >= p0 + o1b_blocks(LEN));
+    STM_ASSERT_EQ(p1, p0);
     STM_ASSERT_EQ(h.calls, 1);
     stm_extent_record r = o1b_rec_at0(&sp, sp.sib.ds, f);
     STM_ASSERT_EQ(r.kind, STM_EXTENT_KIND_COLD);
@@ -5939,14 +5939,14 @@ static void o1b_acct_case(int mode)
         STM_ASSERT_EQ(h.calls, 1);
         STM_ASSERT_EQ(h.gen1, h.gen0);
         STM_ASSERT_EQ(a1, a0);                       /* nothing kept */
-        STM_ASSERT(p1 >= p0 + NB);                   /* rolled back */
+        STM_ASSERT_EQ(p1, p0);                       /* rolled back */
         break;
     case O1B_ACCT_PRUNE:
         STM_ASSERT_OK(rc);
         STM_ASSERT_EQ(h.calls, 2);
         STM_ASSERT_EQ(h.gen1, h.gen0);
         STM_ASSERT(a1 >= a0 + NB && a1 <= a0 + NB + 1u);  /* one record */
-        STM_ASSERT(p1 >= p0 + NB);                   /* try 1 rolled back */
+        STM_ASSERT_EQ(p1, p0);                       /* try 1 rolled back */
         break;
     case O1B_ACCT_COMMIT:
         STM_ASSERT_OK(rc);
@@ -5958,7 +5958,7 @@ static void o1b_acct_case(int mode)
         STM_ASSERT_ERR(rc, STM_EIO);
         STM_ASSERT_EQ(h.calls, 0);
         STM_ASSERT_EQ(a1, a0);
-        STM_ASSERT(p1 >= p0 + NB);
+        STM_ASSERT_EQ(p1, p0);
         break;
     }
     STM_ASSERT_OK(stm_fs_commit(sp.fs));
@@ -6737,8 +6737,8 @@ STM_TEST(corvus_cover_promote_goes_again_when_a_commit_closes_its_gen) {
 /* The key pruned under every unlocked try of the covering promote: four
  * tries, then the locked body (no seam call) promotes under the key
  * CURRENT at its end, holding s->lock: of the five chunk reads only its
- * one finds the lock held, and so does its write, the HOT record's only
- * one (the tries' blocks went PENDING). */
+ * one finds the lock held, and so does its write, the last of five to the
+ * HOT record's place, which each try gave back. */
 STM_TEST(corvus_cover_promote_runs_fully_locked_once_every_try_lost_its_key) {
     seal_pool sp;
     if (!seal_pool_open(&sp, "o2ex")) return;
@@ -6787,7 +6787,7 @@ STM_TEST(corvus_cover_promote_runs_fully_locked_once_every_try_lost_its_key) {
     STM_ASSERT_EQ(h.pruned, (size_t)4);
     STM_ASSERT_EQ(kt.reads, 5);
     STM_ASSERT_EQ(kt.held_reads, 1);
-    STM_ASSERT_EQ(kt.writes, 1);
+    STM_ASSERT_EQ(kt.writes, 5);
     STM_ASSERT_EQ(kt.held_writes, 1);
     stm_extent_record r = o1b_rec_at0(&sp, sp.sib.ds, f);
     STM_ASSERT_EQ(r.kind, STM_EXTENT_KIND_HOT);

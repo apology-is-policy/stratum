@@ -179,7 +179,7 @@ extern "C" {
  *   off 52 : le32 clen_and_comp
  *   off 56 : le64 xxh
  * The C impl AEAD-encrypts each extent's plaintext once with
- * (paddr_0, gen) as nonce and writes bytewise-identical
+ * (paddr_0, gen, serial) as nonce and writes bytewise-identical
  * ciphertext+tag to every paddr_i. The scrub β cb's replica-walk
  * (bptr.tla::ScanRead × RewriteReplica) reads each replica
  * independently, csum-gates per-replica, and rewrites bad replicas

@@ -1579,7 +1579,7 @@ STM_TEST(ex_reflink_basic_share) {
     STM_ASSERT_OK(stm_extent_write(idx, 1, 1, 0, 4096, r, 1, 0, 0));
     /* Reflink to (1, 2) — same dataset, different ino. */
     STM_ASSERT_OK(stm_extent_reflink(idx, 1, 2, 0, 4096,
-                                       r, 1, 0, 0,
+                                       r, 1, 0, 0u, 0,
                                        /*origin_ds=*/1, /*origin_ino=*/1,
                                        /*origin_off=*/0,
                                        /*link_gen=*/0));
@@ -1615,7 +1615,7 @@ STM_TEST(ex_reflink_rejects_dst_overlap) {
     STM_ASSERT_OK(stm_extent_write(idx, 1, 1, 0, 4096, rA, 1, 0, 0));
     STM_ASSERT_OK(stm_extent_write(idx, 1, 2, 0, 4096, rB, 1, 0, 0));
     STM_ASSERT_ERR(stm_extent_reflink(idx, 1, 2, 0, 4096,
-                                         rA, 1, 0, 0,
+                                         rA, 1, 0, 0u, 0,
                                          1, 1, 0, 0),
                       STM_EEXIST);
     ex_test_idx_close(idx);
@@ -1633,7 +1633,7 @@ STM_TEST(ex_reflink_rejects_partial_overlap_with_other) {
     /* Try to insert an extent that shares only paddr 0xAA. */
     uint64_t r1[1] = { 0xAA };
     STM_ASSERT_ERR(stm_extent_reflink(idx, 1, 2, 0, 4096,
-                                         r1, 1, 0, 0,
+                                         r1, 1, 0, 0u, 0,
                                          1, 1, 0, 0),
                       STM_EEXIST);
     ex_test_idx_close(idx);
@@ -1652,7 +1652,7 @@ STM_TEST(ex_reflink_rejects_whole_share_different_origin) {
      * (1, 1, 0). Pretending the new record's origin is (1, 2, 0)
      * (i.e., dst's live identity) violates cohabit. */
     STM_ASSERT_ERR(stm_extent_reflink(idx, 1, 2, 0, 4096,
-                                         r, 1, 0, 0,
+                                         r, 1, 0, 0u, 0,
                                          /*origin_ds=*/1,
                                          /*origin_ino=*/2,
                                          /*origin_off=*/0,
@@ -1665,22 +1665,22 @@ STM_TEST(ex_reflink_rejects_invalid_args) {
     stm_extent_index *idx = NULL;
     idx = ex_test_idx(0);
     uint64_t r[1] = { 0xAA };
-    STM_ASSERT_ERR(stm_extent_reflink(NULL, 1, 1, 0, 4096, r, 1, 0, 0,
+    STM_ASSERT_ERR(stm_extent_reflink(NULL, 1, 1, 0, 4096, r, 1, 0, 0u, 0,
                                          1, 1, 0, 0), STM_EINVAL);
     /* dst_ds == 0 / dst_ino == 0 / origin_ds == 0 / origin_ino == 0 */
-    STM_ASSERT_ERR(stm_extent_reflink(idx, 0, 1, 0, 4096, r, 1, 0, 0,
+    STM_ASSERT_ERR(stm_extent_reflink(idx, 0, 1, 0, 4096, r, 1, 0, 0u, 0,
                                          1, 1, 0, 0), STM_EINVAL);
-    STM_ASSERT_ERR(stm_extent_reflink(idx, 1, 0, 0, 4096, r, 1, 0, 0,
+    STM_ASSERT_ERR(stm_extent_reflink(idx, 1, 0, 0, 4096, r, 1, 0, 0u, 0,
                                          1, 1, 0, 0), STM_EINVAL);
-    STM_ASSERT_ERR(stm_extent_reflink(idx, 1, 1, 0, 4096, r, 1, 0, 0,
+    STM_ASSERT_ERR(stm_extent_reflink(idx, 1, 1, 0, 4096, r, 1, 0, 0u, 0,
                                          0, 1, 0, 0), STM_EINVAL);
-    STM_ASSERT_ERR(stm_extent_reflink(idx, 1, 1, 0, 4096, r, 1, 0, 0,
+    STM_ASSERT_ERR(stm_extent_reflink(idx, 1, 1, 0, 4096, r, 1, 0, 0u, 0,
                                          1, 0, 0, 0), STM_EINVAL);
     /* len == 0 */
-    STM_ASSERT_ERR(stm_extent_reflink(idx, 1, 1, 0, 0, r, 1, 0, 0,
+    STM_ASSERT_ERR(stm_extent_reflink(idx, 1, 1, 0, 0, r, 1, 0, 0u, 0,
                                          1, 1, 0, 0), STM_EINVAL);
     /* NULL paddrs */
-    STM_ASSERT_ERR(stm_extent_reflink(idx, 1, 1, 0, 4096, NULL, 1, 0, 0,
+    STM_ASSERT_ERR(stm_extent_reflink(idx, 1, 1, 0, 4096, NULL, 1, 0, 0u, 0,
                                          1, 1, 0, 0), STM_EINVAL);
     ex_test_idx_close(idx);
 }
@@ -1694,9 +1694,9 @@ STM_TEST(ex_reflink_multiple_siblings_ok) {
     uint64_t r[1] = { 0xAA };
     STM_ASSERT_OK(stm_extent_write(idx, 1, 1, 0, 4096, r, 1, 0, 0));
     STM_ASSERT_OK(stm_extent_reflink(idx, 1, 2, 0, 4096,
-                                        r, 1, 0, 0, 1, 1, 0, 0));
+                                        r, 1, 0, 0u, 0, 1, 1, 0, 0));
     STM_ASSERT_OK(stm_extent_reflink(idx, 1, 3, 0, 4096,
-                                        r, 1, 0, 0, 1, 1, 0, 0));
+                                        r, 1, 0, 0u, 0, 1, 1, 0, 0));
     size_t n = 0;
     STM_ASSERT_OK(stm_extent_count(idx, &n));
     STM_ASSERT_EQ(n, (size_t)3);
@@ -1714,7 +1714,7 @@ STM_TEST(ex_overwrite_resets_origin_to_self) {
     STM_ASSERT_OK(stm_extent_write(idx, 1, 1, 0, 4096, r1, 1, 0, 0));
     /* Reflink first to pin origin sharing. */
     STM_ASSERT_OK(stm_extent_reflink(idx, 1, 2, 0, 4096,
-                                        r1, 1, 0, 0, 1, 1, 0, 0));
+                                        r1, 1, 0, 0u, 0, 1, 1, 0, 0));
     /* Now COW (1,1) — its old extent drops; new extent at (1, 1, 0)
      * gets fresh paddr + origin = (1, 1, 0) (current). */
     uint64_t r2[1] = { 0xBB };
@@ -2217,8 +2217,8 @@ STM_TEST(ex_overwrite_pieces_replaces_the_union_in_one_step) {
     STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 4u * K, 2u * K, 0xC0, 0));
     STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 8u * K, K, 0xD0, 0));
     uint64_t p0[] = { 0x100 }, p1[] = { 0x101 }, p2[] = { 0x102 };
-    stm_extent_piece pc[] = { { 0, K, p0, 1 }, { K, 2u * K, p1, 1 },
-                              { 3u * K, 3u * K, p2, 1 } };
+    stm_extent_piece pc[] = { { 0, K, p0, 1, 11u }, { K, 2u * K, p1, 1, 12u },
+                              { 3u * K, 3u * K, p2, 1, STM_EXTENT_SERIAL_MAX } };
     uint64_t *dropped = NULL;
     size_t n_dropped = 0;
     STM_ASSERT_OK(stm_extent_overwrite_pieces(idx, 1, 1, pc, 3, 0, 0,
@@ -2239,12 +2239,15 @@ STM_TEST(ex_overwrite_pieces_replaces_the_union_in_one_step) {
     STM_ASSERT_OK(stm_extent_lookup_at(idx, 1, 1, 0, &e));
     STM_ASSERT_EQ(e.len, K);
     STM_ASSERT_EQ(e.paddrs[0], (uint64_t)0x100);
+    STM_ASSERT_EQ(e.serial, (uint64_t)11);
     STM_ASSERT_OK(stm_extent_lookup_at(idx, 1, 1, 2u * K, &e));
     STM_ASSERT_EQ(e.off, K);
     STM_ASSERT_EQ(e.paddrs[0], (uint64_t)0x101);
+    STM_ASSERT_EQ(e.serial, (uint64_t)12);
     STM_ASSERT_OK(stm_extent_lookup_at(idx, 1, 1, 5u * K, &e));
     STM_ASSERT_EQ(e.off, 3u * K);
     STM_ASSERT_EQ(e.paddrs[0], (uint64_t)0x102);
+    STM_ASSERT_EQ(e.serial, STM_EXTENT_SERIAL_MAX);
     STM_ASSERT_OK(stm_extent_lookup_at(idx, 1, 1, 8u * K, &e));
     STM_ASSERT_EQ(e.paddrs[0], (uint64_t)0xD0);
     ex_test_idx_close(idx);
@@ -2260,7 +2263,7 @@ static void *ex_replace_run(void *arg)
     const uint64_t MIB = 1024u * 1024u;
     ex_between *c = arg;
     uint64_t lo[] = { 0x200 }, hi[] = { 0x201 };
-    stm_extent_piece pc[] = { { 0, 4u * MIB, lo, 1 }, { 4u * MIB, 4u * MIB, hi, 1 } };
+    stm_extent_piece pc[] = { { 0, 4u * MIB, lo, 1, 11u }, { 4u * MIB, 4u * MIB, hi, 1, 12u } };
     uint64_t *dropped = NULL;
     size_t n = 0;
     STM_ASSERT_OK(stm_extent_overwrite_pieces(c->idx, 1, 1, pc, 2, 0, 0,
@@ -2362,8 +2365,8 @@ STM_TEST(ex_overwrite_pieces_refuses_a_gap_or_a_shared_block) {
     stm_extent_index *idx = ex_test_idx(0);
     STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 0, 2u * K, 0xA0, 0));
     uint64_t p0[] = { 0x100 }, p1[] = { 0x101 };
-    stm_extent_piece gap[] = { { 0, K, p0, 1 }, { 2u * K, K, p1, 1 } };
-    stm_extent_piece shared[] = { { 0, K, p0, 1 }, { K, K, p0, 1 } };
+    stm_extent_piece gap[] = { { 0, K, p0, 1, 11u }, { 2u * K, K, p1, 1, 12u } };
+    stm_extent_piece shared[] = { { 0, K, p0, 1, 11u }, { K, K, p0, 1, 12u } };
     uint64_t *dropped = NULL;
     size_t n_dropped = 0;
     STM_ASSERT_ERR(stm_extent_overwrite_pieces(idx, 1, 1, gap, 2, 0, 0,
@@ -2390,7 +2393,7 @@ STM_TEST(ex_overwrite_pieces_failing_part_way_answers_ewedged) {
         STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 0, 2u * K, 0xA0, 0));
         STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 2u * K, 2u * K, 0xB0, 0));
         uint64_t p0[] = { 0x100 }, p1[] = { 0x101 };
-        stm_extent_piece pc[] = { { 0, K, p0, 1 }, { K, 3u * K, p1, 1 } };
+        stm_extent_piece pc[] = { { 0, K, p0, 1, 11u }, { K, 3u * K, p1, 1, 12u } };
         if (leg == 0) stm_extent_fail_next_put_for_test(idx, 1u, STM_ENOMEM);
         if (leg == 1) stm_extent_fail_next_put_for_test(idx, 2u, STM_ENOMEM);
         if (leg == 2)
@@ -2449,12 +2452,12 @@ static stm_status ex_psw_swap(stm_extent_index *idx, int pieces,
     if (pieces == 1) {
         uint64_t p[1] = { 0xB1 };
         return stm_extent_promote_swap_to_hot(idx, 1, 1, 0, LEN, expect, p, 1,
-                                              100, 0, 1, 1, 0, 100, dropped);
+                                              100, 21u, 0, 1, 1, 0, 100, dropped);
     }
     stm_extent_hot_piece pc[2];
     memset(pc, 0, sizeof pc);
-    pc[0].len = 4096u; pc[0].paddrs[0] = 0xA1;
-    pc[1].len = 4096u; pc[1].paddrs[0] = 0xA2;
+    pc[0].len = 4096u; pc[0].paddrs[0] = 0xA1; pc[0].serial = 21u;
+    pc[1].len = 4096u; pc[1].paddrs[0] = 0xA2; pc[1].serial = 22u;
     return stm_extent_promote_swap_to_hot_pieces(idx, 1, 1, 0, LEN, expect,
                                                  pc, 2, 1, 100, 0, 1, 1, 0,
                                                  100, dropped);
@@ -2491,6 +2494,11 @@ static void ex_psw_case(int pieces)
     STM_ASSERT_OK(stm_extent_lookup_at(idx, 1, 1, 0, &now));
     STM_ASSERT_EQ(now.kind, STM_EXTENT_KIND_HOT);
     STM_ASSERT_EQ(now.gen, (uint64_t)100);
+    STM_ASSERT_EQ(now.serial, (uint64_t)21);
+    if (pieces == 2) {
+        STM_ASSERT_OK(stm_extent_lookup_at(idx, 1, 1, 4096u, &now));
+        STM_ASSERT_EQ(now.serial, (uint64_t)22);
+    }
     size_t n = 0;
     STM_ASSERT_OK(stm_extent_count(idx, &n));
     STM_ASSERT_EQ(n, (size_t)pieces);

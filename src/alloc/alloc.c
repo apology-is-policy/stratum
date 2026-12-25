@@ -1800,18 +1800,6 @@ uint64_t stm_alloc_dirty_reserved(const stm_alloc *a)
     return n;
 }
 
-bool stm_alloc_dirty_fits(const stm_alloc *a, uint64_t more)
-{
-    if (!a) return false;
-    stm_alloc *ma = (stm_alloc *)a;
-    pthread_mutex_lock(&ma->lock);
-    const uint64_t free_now = alloc_free_locked(ma);
-    bool fits = free_now >= more &&
-                free_now - more >= ma->dirty_reserved + ma->singletons;
-    alloc_unlock(ma);
-    return fits;
-}
-
 uint64_t stm_alloc_slop_blocks(const stm_alloc *a)
 {
     if (!a) return 0;

@@ -119,12 +119,12 @@ replica sets against each other and against the records they drop).
 The pool-wide paddr-in-use and cohabit scans are compiled only with
 `STRATUM_BUILD_TESTING_HOOKS`, as an oracle that passes over a dataset
 whose tree does not read. The allocator decides a block is free, as in
-ZFS, and it is what keeps the AEAD nonce `(paddrs[0], gen)` unique
-under a dataset's DEK: `stm_alloc_reserve` hands out only a gap
+ZFS: `stm_alloc_reserve` hands out only a gap
 (allocated and PENDING entries are never handed out:
 `allocator.tla::NoDoubleAlloc`), and a freed block stays PENDING until
 a commit past its free gen, so it returns only at a later gen
-(`NoReuseInSameGen`, `NonceNeverReused`). Every live reference holds a
+(`NoReuseInSameGen`). The AEAD nonce of a data write needs neither, for
+the write has a serial (`01-crypto.md`). Every live reference holds a
 count -- the write's reservation, a reflink's `stm_alloc_ref` -- or is
 a clone's record of a block older than its origin snapshot, whose count
 the origin's lineage holds while the clone's snapshot is held
@@ -439,7 +439,8 @@ login (`29-concurrency.md`).
 
 | Spec | Pins |
 |---|---|
-| `extent.tla` | `NoOverlapWithinIno` (load-bearing) — two distinct extents in the same `(ds, ino)` cannot cover overlapping byte ranges. `LengthPositive` — every extent has `len ≥ 1`. `BirthTxgBound` — `gen ≤ current_txg`. `AllExtentsInBounds` — `off + len` doesn't overflow the modeled file size cap (uint64 in C). `PaddrFreshness` — every extent's paddr is fresh from the allocator's perspective; the C impl narrows the spec's monotonic-only `used_paddrs` to "paddrs in current extents", which composes with `allocator.tla::NoReuseInSameGen` for end-to-end nonce uniqueness. |
+| `extent.tla` | `NoOverlapWithinIno` (load-bearing) — two distinct extents in the same `(ds, ino)` cannot cover overlapping byte ranges. `LengthPositive` — every extent has `len ≥ 1`. `BirthTxgBound` — `gen ≤ current_txg`. `AllExtentsInBounds` — `off + len` doesn't overflow the modeled file size cap (uint64 in C). `PaddrFreshness` — every extent's paddr is fresh from the allocator's perspective; the C impl narrows the spec's monotonic-only `used_paddrs` to "paddrs in current extents", which composes with `allocator.tla::NoReuseInSameGen`: what a record of this gen named is not written again before the gen commits. |
+| `data_nonce.tla` | a data write's nonce is its own by its serial (`01-crypto.md`), and a record opens what lies on its block, before and after a crash. |
 | `dead_tree.tla` | composed at the C-impl boundary: each dropped paddr from `Overwrite` / `Truncate` / `DeleteFile` flows through `stm_snapshot_index_overwrite_block` (which realizes `dead_tree.tla::Drop`). |
 | `allocator.tla` | composed at the C-impl boundary: every paddr passed to `Write` / `Overwrite` is an allocator-fresh paddr; the allocator pins `NoReuseInSameGen`. The extent module additionally pins live-disjointness across all (ds, ino). |
 
@@ -496,8 +497,10 @@ dataset trees is incremental.
 
 ```
 off  size  field
-  0    1   n_replicas       (u8)   — 1..STM_EXTENT_MAX_REPLICAS=4
-  1    7   reserved         (zero) — anti-tamper
+  0    1   kind             (u8)   — HOT; a COLD value has the chunk's hash in
+                                     place of the paddrs, no replica, no serial
+  1    1   n_replicas       (u8)   — 1..STM_EXTENT_MAX_REPLICAS=4
+  2    6   serial           (le48) — the data write's, in the nonce (v40)
   8    8   paddr_0          (le64) — always non-zero
  16    8   paddr_1          (le64) — 0 if n_replicas < 2
  24    8   paddr_2          (le64) — 0 if n_replicas < 3
@@ -516,7 +519,7 @@ off  size  field
 
 Each extent stores up to `STM_EXTENT_MAX_REPLICAS=4` paddrs; unused
 slots are zero (sentinel). `paddrs[0]` is the canonical "base" paddr
-used for AEAD nonce (`paddr_0 || gen || pool_uuid`); other replicas
+used for the AEAD nonce (with gen, serial and pool_uuid, `01-crypto.md`); other replicas
 hold bytewise-identical ciphertext+tag. The decoder enforces:
 n_replicas ∈ [1, 4]; paddrs[0..n) all non-zero; paddrs[n..4) all
 zero; pairwise distinctness within the replica set; origin_*
@@ -531,7 +534,7 @@ bytes [88..95] all-zero.
 here. `stm_sync_read_extent` reads the stamped key_id and resolves
 the matching DEK — RETIRED keys remain reachable so pre-rotation
 extents stay decryptable. The DEK is NOT in the AEAD nonce or AD;
-the nonce stays canonical `(paddrs[0], write_gen, pool_uuid)` so
+the nonce stays canonical `(paddrs[0], write_gen, serial, pool_uuid)` so
 the per-replica AEAD-tag check is unchanged. The pre-P7-10 always-
 zero `xxh` slot at offset 56 is reused for `key_id` — a v14 pool
 mounted under v15 would have `key_id=0` everywhere (semantically

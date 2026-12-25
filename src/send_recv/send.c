@@ -65,6 +65,7 @@ typedef struct {
     uint64_t off;
     uint64_t len;
     uint64_t gen;
+    uint64_t serial;                            /* HOT: the write's, for the nonce */
     uint64_t key_id;
     uint8_t  kind;             /* STM_EXTENT_KIND_HOT or STM_EXTENT_KIND_COLD */
     uint8_t  n_replicas;       /* HOT: 1..STM_EXTENT_MAX_REPLICAS; COLD: 0 */
@@ -385,6 +386,7 @@ static bool send_collect_cb(const stm_extent_record *e, void *ctx_) {
     m->off        = e->off;
     m->len        = e->len;
     m->gen        = e->gen;
+    m->serial     = e->serial;
     m->key_id     = e->key_id;
     m->kind       = (uint8_t)e->kind;
     if (e->kind == STM_EXTENT_KIND_HOT) {
@@ -924,7 +926,7 @@ static stm_status read_decrypt_extent_plaintext(stm_send_handle *h,
 
     /* R39 P2-1: walk every replica until one AEAD-decrypts cleanly,
      * mirroring sync.c's stm_sync_read_extent. AEAD nonce is canonical
-     * `(paddrs[0], gen)` regardless of which replica's bytes we
+     * `(paddrs[0], gen, serial)` regardless of which replica's bytes we
      * sourced, because all replicas were encrypted under that nonce
      * and replicated bytewise per P7-6. A failed primary doesn't
      * abort the send if any sibling replica is healthy. */
@@ -939,7 +941,7 @@ static stm_status read_decrypt_extent_plaintext(stm_send_handle *h,
 
         size_t pt_out = 0;
         stm_status ds = stm_extent_decrypt(mode, dek_p,
-                                              m->paddrs[0], m->gen,
+                                              m->paddrs[0], m->gen, m->serial,
                                               &ad, cbuf, total,
                                               out_plain, m->len, &pt_out);
         if (ds == STM_OK) {

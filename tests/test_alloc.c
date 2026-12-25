@@ -349,37 +349,6 @@ STM_TEST(alloc_a_drains_blocks_count_once) {
     unlink(g_tmp_path);
 }
 
-/* The reservation fits as long as as many blocks are free: neither the slop nor
- * what the drain has in flight counts, and pending ones are not free. */
-STM_TEST(alloc_the_reservation_fits_while_as_much_is_free) {
-    make_tmp("dirty_fits");
-    stm_bdev *d = open_fresh_device();
-    stm_alloc *a = make_fresh_alloc(d);
-    stm_alloc_set_guarded(a, true);
-    const uint64_t total = TEST_DATA_TOTAL_BLOCKS;
-    const uint64_t slop = stm_alloc_slop_blocks(a), R = 100u;
-    STM_ASSERT_TRUE(slop >= 4u);
-    STM_ASSERT_OK(stm_alloc_dirty_reserve(a, R));
-    uint64_t p1 = 0, p2 = 0, p3 = 0;
-    STM_ASSERT_OK(stm_alloc_reserve(a, total - R - slop, 0, &p1));
-    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, slop, 0, &p2));
-    STM_ASSERT_TRUE(stm_alloc_dirty_fits(a, 0u));
-    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 2u, 0, &p3));
-    STM_ASSERT_FALSE(stm_alloc_dirty_fits(a, 0u));
-    STM_ASSERT_OK(stm_alloc_free(a, p2, 1u));           /* PENDING: not free */
-    STM_ASSERT_FALSE(stm_alloc_dirty_fits(a, 0u));
-    STM_ASSERT_OK(stm_alloc_unreserve_for_drain(a, p3));
-    STM_ASSERT_TRUE(stm_alloc_dirty_fits(a, 0u));
-    STM_ASSERT_FALSE(stm_alloc_dirty_fits(a, 1u));
-    STM_ASSERT_FALSE(stm_alloc_dirty_fits(a, UINT64_MAX));
-    stm_alloc_dirty_release(a, 10u);
-    STM_ASSERT_TRUE(stm_alloc_dirty_fits(a, 10u));
-    STM_ASSERT_FALSE(stm_alloc_dirty_fits(a, 11u));
-    stm_alloc_close(a);
-    stm_bdev_close(d);
-    unlink(g_tmp_path);
-}
-
 /* A net-free allocation may spend half the slop, never the reservation. */
 STM_TEST(alloc_a_net_free_reserve_spends_half_the_slop) {
     make_tmp("netfree");
