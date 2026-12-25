@@ -105,6 +105,8 @@ static inline void must_unlock(pthread_mutex_t *m) {
  * 8-byte le64 hash_probe = 17 bytes total. */
 #define DI_KEY_BODY_LEN         16u
 #define DI_KEY_LEN              (1u + DI_KEY_BODY_LEN)        /* 17 */
+_Static_assert(DI_KEY_LEN == STM_DIRENT_RECORD_KEY_BYTES,
+               "the dirent key a claim's reach is counted by");
 
 #define DI_VAL_FIXED            32u
 #define DI_VAL_MAX              (DI_VAL_FIXED + STM_DIRENT_NAME_MAX)
@@ -1753,6 +1755,7 @@ typedef struct {
     uint64_t  *probes;
     size_t     n;
     size_t     cap;
+    size_t     max;                     /* no more than these, from the first */
     stm_status err;
 } di_drop_ctx;
 
@@ -1777,14 +1780,14 @@ static int di_drop_cb(const void *k, size_t klen,
         c->cap    = new_cap;
     }
     c->probes[c->n++] = probe;
-    return 0;
+    return c->n >= c->max;
 }
 
-/* Collect every record keyed under (ds, dir_ino, *) into `c`. Caller
- * holds the index lock. On a failure `c` holds no
+/* Collect the first `max` records keyed under (ds, dir_ino, *) into `c`.
+ * Caller holds the index lock. On a failure `c` holds no
  * buffer. */
 static stm_status di_collect_locked(stm_btree_engine *eng, uint64_t dir_ino,
-                                   di_drop_ctx *c)
+                                    size_t max, di_drop_ctx *c)
 {
     uint8_t lo[DI_KEY_LEN], hi[DI_KEY_LEN];
     stm_status k1 = di_encode_key(dir_ino, 0u,         lo);
@@ -1803,7 +1806,8 @@ static stm_status di_collect_locked(stm_btree_engine *eng, uint64_t dir_ino,
         return STM_ENOMEM;
     }
     free(c->probes);
-    *c = (di_drop_ctx){ .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
+    *c = (di_drop_ctx){ .max = max, .err = STM_OK };
+    if (max == 0u) return STM_OK;
     stm_status ss = stm_btree_engine_scan_range_or_lock(eng, ebr,
                                                         lo, DI_KEY_LEN,
                                                         hi, DI_KEY_LEN,
@@ -1819,6 +1823,13 @@ static stm_status di_collect_locked(stm_btree_engine *eng, uint64_t dir_ino,
 stm_status stm_dirent_drop_for_dir(stm_dirent_index *idx,
                                        uint64_t dataset_id, uint64_t dir_ino,
                                        size_t *out_dropped) {
+    return stm_dirent_drop_some(idx, dataset_id, dir_ino, SIZE_MAX,
+                                out_dropped);
+}
+
+stm_status stm_dirent_drop_some(stm_dirent_index *idx,
+                                uint64_t dataset_id, uint64_t dir_ino,
+                                size_t max, size_t *out_dropped) {
     if (!idx) return STM_EINVAL;
     if (dataset_id == 0u || dir_ino == 0u) return STM_EINVAL;
 
@@ -1841,7 +1852,7 @@ stm_status stm_dirent_drop_for_dir(stm_dirent_index *idx,
     }
 
     di_drop_ctx c = { .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
-    stm_status ss = di_collect_locked(eng, dir_ino, &c);
+    stm_status ss = di_collect_locked(eng, dir_ino, max, &c);
     if (ss != STM_OK) {
         must_unlock(idx_lock(idx));
         return ss;
@@ -1870,6 +1881,38 @@ stm_status stm_dirent_drop_for_dir(stm_dirent_index *idx,
     return STM_OK;
 }
 
+stm_status stm_dirent_some_keys(stm_dirent_index *idx,
+                                uint64_t dataset_id, uint64_t dir_ino,
+                                size_t max, uint8_t lo[STM_DIRENT_RECORD_KEY_BYTES],
+                                uint8_t hi[STM_DIRENT_RECORD_KEY_BYTES],
+                                size_t *out_n) {
+    if (!idx || !lo || !hi || !out_n) return STM_EINVAL;
+    *out_n = 0;
+    if (dataset_id == 0u || dir_ino == 0u) return STM_EINVAL;
+
+    must_lock(idx_lock(idx));
+    if (idx->ds_idx == NULL) {
+        must_unlock(idx_lock(idx));
+        return STM_EINVAL;
+    }
+    stm_btree_engine *eng = NULL;
+    stm_status es = di_get_engine_locked(idx, dataset_id, &eng);
+    if (es != STM_OK) {
+        must_unlock(idx_lock(idx));
+        return es == STM_ENOENT ? STM_OK : es;
+    }
+    di_drop_ctx c = { .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
+    stm_status ss = di_collect_locked(eng, dir_ino, max, &c);
+    if (ss == STM_OK && c.n != 0u) {
+        ss = di_encode_key(dir_ino, 0u, lo);
+        if (ss == STM_OK) ss = di_encode_key(dir_ino, c.probes[c.n - 1u], hi);
+        if (ss == STM_OK) *out_n = c.n;
+    }
+    free(c.probes);
+    must_unlock(idx_lock(idx));
+    return ss;
+}
+
 stm_status stm_dirent_records_for_dir(stm_dirent_index *idx,
                                       uint64_t dataset_id, uint64_t dir_ino,
                                       size_t *out_n) {
@@ -1889,7 +1932,7 @@ stm_status stm_dirent_records_for_dir(stm_dirent_index *idx,
         return es == STM_ENOENT ? STM_OK : es;
     }
     di_drop_ctx c = { .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
-    stm_status ss = di_collect_locked(eng, dir_ino, &c);
+    stm_status ss = di_collect_locked(eng, dir_ino, SIZE_MAX, &c);
     if (ss == STM_OK) *out_n = c.n;
     free(c.probes);
     must_unlock(idx_lock(idx));

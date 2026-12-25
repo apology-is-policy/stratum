@@ -518,6 +518,48 @@ STM_TEST(dirent_r73_p2_1_drop_for_dir_arg_validation) {
     di_test_idx_close(idx);
 }
 
+/* The first records of a directory go, in the key order their range was
+ * read in, and no other's do. */
+STM_TEST(dirent_drop_some_takes_the_first_in_key_order) {
+    stm_dirent_index *idx = di_test_idx();
+    enum { N = 9 };
+    uint8_t lo[STM_DIRENT_RECORD_KEY_BYTES], hi[STM_DIRENT_RECORD_KEY_BYTES];
+    uint8_t l2[STM_DIRENT_RECORD_KEY_BYTES], h2[STM_DIRENT_RECORD_KEY_BYTES];
+    size_t n = 7, went = 7;
+    STM_ASSERT_OK(stm_dirent_some_keys(idx, 1, 2, 4, lo, hi, &n));
+    STM_ASSERT_EQ(n, (size_t)0);                /* a dataset with no tree */
+    for (unsigned i = 0; i < (unsigned)N; i++) {
+        char nm[16];
+        snprintf(nm, sizeof nm, "e%u", i);
+        for (uint64_t dir = 2; dir <= 3u; dir++)
+            STM_ASSERT_OK(stm_dirent_alloc(idx, 1, dir, (const uint8_t *)nm,
+                                           (uint8_t)strlen(nm), 100u + i, 0,
+                                           STM_DT_REG));
+    }
+    STM_ASSERT_OK(stm_dirent_some_keys(idx, 1, 2, 4, lo, hi, &n));
+    STM_ASSERT_EQ(n, (size_t)4);
+    STM_ASSERT_TRUE(memcmp(lo, hi, sizeof lo) <= 0);
+    STM_ASSERT_OK(stm_dirent_some_keys(idx, 1, 2, 1, l2, h2, &n));
+    STM_ASSERT_TRUE(memcmp(h2, hi, sizeof hi) < 0);
+    STM_ASSERT_OK(stm_dirent_drop_some(idx, 1, 2, 4, &went));
+    STM_ASSERT_EQ(went, (size_t)4);
+    STM_ASSERT_OK(stm_dirent_some_keys(idx, 1, 2, 1, l2, h2, &n));
+    STM_ASSERT_EQ(n, (size_t)1);
+    STM_ASSERT_TRUE(memcmp(h2, hi, sizeof hi) > 0);
+    STM_ASSERT_OK(stm_dirent_some_keys(idx, 1, 2, SIZE_MAX, l2, h2, &n));
+    STM_ASSERT_EQ(n, (size_t)N - 4u);
+    STM_ASSERT_OK(stm_dirent_drop_some(idx, 1, 2, SIZE_MAX, &went));
+    STM_ASSERT_EQ(went, (size_t)N - 4u);
+    STM_ASSERT_OK(stm_dirent_records_for_dir(idx, 1, 2, &n));
+    STM_ASSERT_EQ(n, (size_t)0);
+    STM_ASSERT_OK(stm_dirent_records_for_dir(idx, 1, 3, &n));
+    STM_ASSERT_EQ(n, (size_t)N);
+    STM_ASSERT_ERR(stm_dirent_some_keys(idx, 1, 0, 1, lo, hi, &n), STM_EINVAL);
+    STM_ASSERT_ERR(stm_dirent_some_keys(NULL, 1, 2, 1, lo, hi, &n), STM_EINVAL);
+    STM_ASSERT_ERR(stm_dirent_drop_some(NULL, 1, 2, 1, &went), STM_EINVAL);
+    di_test_idx_close(idx);
+}
+
 /* ------------------------------------------------------------------ */
 /* P8-POSIX-4 readdir tests.                                            */
 /* ------------------------------------------------------------------ */

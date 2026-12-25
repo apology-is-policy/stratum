@@ -2058,4 +2058,72 @@ STM_TEST(snapshot_ids_come_in_order_after_a_load) {
     unlink(spp_tmp_path);
 }
 
+/* What a snapshot's three lists hold, in the bytes the store writes. */
+enum { SL_FULL = 8u * STM_SNAP_DEAD_LIST_MAX + 32u * STM_SNAP_COLD_DEAD_LIST_MAX +
+                 8u * STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX };
+
+/* Fill the lists of dataset 1's newest snapshot; `at` keeps the entries apart. */
+static void sl_fill(stm_snapshot_index *idx, uint32_t at)
+{
+    stm_status p = STM_OK, b = STM_OK, c = STM_OK;
+    bool sf = false;
+    for (uint32_t i = 0; i <= 256u; i++) {
+        uint8_t h[STM_SNAP_HASH_LEN] = {0};
+        const uint32_t k = at + i;
+        memcpy(h, &k, sizeof k);
+        if (p == STM_OK)
+            p = stm_snapshot_index_overwrite_block(idx, 1, k, &sf);
+        if (b == STM_OK)
+            b = stm_snapshot_index_overwrite_bootstrap_block(idx, 1,
+                                                             k + 0x10000u, &sf);
+        if (c == STM_OK)
+            c = stm_snapshot_index_overwrite_cold_block(idx, 1, h, &sf);
+    }
+    STM_ASSERT_ERR(p, STM_ENOSPC);
+    STM_ASSERT_ERR(b, STM_ENOSPC);
+    STM_ASSERT_ERR(c, STM_ENOSPC);
+}
+
+/* The store grows by no more than the room its lists had: each dataset's newest
+ * snapshot's, and after a delete of that one the older one's. */
+STM_TEST(snap_store_bytes_say_what_the_lists_can_take) {
+    stm_snapshot_index *idx = NULL;
+    STM_ASSERT_OK(stm_snapshot_index_create(0, &idx));
+    uint64_t b0 = 0, b1 = 0, max = 0, room = 99, a = 0, c = 0, d = 0;
+    bool sf = false;
+    STM_ASSERT_OK(stm_snapshot_index_store_bytes(idx, &b0, &max, &room));
+    STM_ASSERT_EQ(room, 0u);
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "a", 0, 0, NULL, 0, &a));
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0xA001, &sf));
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(idx, 1, 0xA002,
+                                                               &sf));
+    STM_ASSERT_OK(stm_snapshot_index_store_bytes(idx, &b0, &max, &room));
+    STM_ASSERT_EQ(room, SL_FULL - 16u);
+
+    /* The next one takes what is dropped from here on. */
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "c", 0, 0, NULL, 0, &c));
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1, 0xC001, &sf));
+    STM_ASSERT_OK(stm_snapshot_create(idx, 2, "d", 0, 0, NULL, 0, &d));
+    STM_ASSERT_OK(stm_snapshot_index_store_bytes(idx, &b0, &max, &room));
+    STM_ASSERT_EQ(room, 2u * SL_FULL - 8u);
+
+    uint64_t *f = NULL, *bf = NULL;
+    uint8_t *cf = NULL;
+    size_t fn = 0, cn = 0, bn = 0;
+    STM_ASSERT_OK(stm_snapshot_delete(idx, c, &f, &fn, &cf, &cn, &bf, &bn));
+    free(f); free(cf); free(bf);
+    sl_fill(idx, 0x100000u);
+    STM_ASSERT_OK(stm_snapshot_index_store_bytes(idx, &b1, &max, &room));
+    STM_ASSERT_TRUE(b1 <= b0 + SL_FULL - 8u);
+    STM_ASSERT_EQ(room, SL_FULL);               /* dataset 2's alone */
+
+    /* Nor by more than what stands and one entry's most, with a new one. */
+    b0 = b1;
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1, "e", 0, 0, NULL, 0, &c));
+    sl_fill(idx, 0x200000u);
+    STM_ASSERT_OK(stm_snapshot_index_store_bytes(idx, &b1, &max, &room));
+    STM_ASSERT_TRUE(b1 <= b0 + max);
+    stm_snapshot_index_close(idx);
+}
+
 STM_TEST_MAIN("snapshot")

@@ -229,13 +229,14 @@ lean on them):
 | INV-1 | A commit never fails for space on device 0's bootstrap once its ops were admitted. |
 | INV-2 | After any committed state reached by admitted ops, a minimal delete is admissible: a full area can always be cut down. |
 | INV-3 | `stm_btree_engine_commit_bound(debt, claim)` is at least the nodes the engine's commit writes, for every tree the engine's API builds (both write paths refuse a key over `STM_BTNODE_MSG_KEY_MAX`, so a leaf split promotes no longer key than the bound prices) and every claim; `stm_btree_engine_debt_after` bounds the post-commit shape (24-btree-engine.md). |
-| INV-4 | An admitted op is never refused later in its span, and an op refused with `STM_ENOSPC` has mutated nothing -- two stated exceptions below. |
+| INV-4 | An admitted op is never refused later in its span, and an op refused with `STM_ENOSPC` has mutated nothing -- three stated exceptions below. |
 | INV-5 | The allocator's view (available nodes, whole groups, holes) never overstates what placement hands out inside a commit window (05-bootstrap-alloc.md). |
 
 **Epochs and claims.** An epoch is the span between two commits.
 `fs_admit_reset` starts one after every successful commit: it reads what
 the pool has available to the next commit (`stm_sync_meta_avail`: nodes,
-whole groups, holes), the units commit windows hold (`stm_sync_meta_held_units`),
+whole groups, holes), the store copies held (`stm_sync_meta_held_units`: the
+units commit windows wrote or the mount loaded),
 every store's size (`stm_sync_meta_store_sizes`), the free data runs, and
 every present dataset's engine debt (`stm_btree_engine_debt_get`: the tree's
 height, internal nodes, leaves, messages at rest). The debts are read
@@ -260,7 +261,20 @@ store growth to whole-store units (`stm_sync_meta_store_units`), and
 admits all or nothing: the epoch's engines' bounds plus eight nodes per
 store unit must fit the available nodes, and the whole groups they can
 break (`fs_commit_groups`: units, plus a group per eight single nodes
-past the holes) must fit the whole groups.
+past the holes) must fit the whole groups. The holes are every available
+node of a group not whole, those the last commit freed with them. A commit
+whose groups would not do with the clear ones alone fills
+(`fs_commit_fills`, `stm_bootstrap_commit_fill`): on a nearly full area most
+holes are the last commit's frees, and an op was refused beside them.
+
+What is dropped (extent records, engine nodes) can add to the snapshots' dead
+lists, and those are bounded: the epoch's drops count for no more than the
+lists of each dataset's newest snapshot could still take as it began
+(`stm_snapshot_index_store_bytes`), and for nothing where the pool has no
+snapshot. That holds for the whole epoch, as the store's bytes and that room
+together never grow: a drop turns room into bytes, a delete hands the lists to
+the snapshot before, a rollback frees the lists it empties. A snapshot taken in
+the epoch claims an entry with its lists full.
 
 An admission is made inside the op's mutation span, as it begins
 (`fs_txn_begin_claim`), or under `fs->global` EX. A commit waits out every
@@ -285,6 +299,10 @@ commit and the second asking, and one kept off its CPU there answered
 epoch. Of several ops refused in one epoch the first commits; the others
 find the epoch moved and ask before they commit again. A failed pressure
 commit wedges, as any failed commit does.
+
+The free of an orphan whose records fit no epoch at once goes in steps, each
+as many of them as an empty epoch takes, a commit between; its unlink takes
+the name alone (reference/16, "A free in steps"; `free_steps.tla`).
 
 What an op finds out inside its span, where no commit can run -- the
 records an earlier tenant left under a reused inode number
@@ -325,7 +343,11 @@ path. A pass the commit bought no step takes one, alone, under the lock it
 commits under: another writer may have filled the epoch between the commit
 and the pass, and only a step refused there is the pool's answer.
 
-**The two stated exceptions to INV-4.** Unlink's name-back after a failed
+**The three stated exceptions to INV-4.** The free of an orphan nobody holds
+that goes in steps may be refused after some of them: the orphan has fewer
+records, and nobody can open it (reference/16, "A free in steps"). Only
+`stm_fs_unlink_anon` called for such a one answers that `STM_ENOSPC`.
+Unlink's name-back after a failed
 inode decrement, and rename's restore after a failed second half
 (`fs_rename_restore_claimed`), admit inside the span they repair
 (`fs_admit_in_span`). Claiming them up front would cost every unlink 64

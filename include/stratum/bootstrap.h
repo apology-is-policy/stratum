@@ -168,6 +168,8 @@ typedef struct {
     uint64_t bitmap_gen;              /* monotonic on each commit               */
     uint64_t early_reclaimed_nodes;   /* PENDING nodes a full reserve took back
                                          before their sweep (monotone)         */
+    uint64_t early_filled_nodes;      /* of those, taken for a commit told to
+                                         fill (stm_bootstrap_commit_fill)      */
     uint64_t early_forced_nodes;      /* of those, taken while a pinned reader
                                          still held them back (monotone)       */
     uint64_t restored_nodes;          /* free nodes a mount found a tree naming
@@ -318,7 +320,7 @@ stm_status stm_bootstrap_free(stm_bootstrap *a, uint64_t paddr, uint32_t nblocks
  * exactly that range: a tree that holds it was loaded, so the commit that
  * freed it is not the one the pool stands at. The range is allocated again as
  * if never freed, but for the list of units held (stm_bootstrap_free took it
- * off; nothing puts it back). Outside an armed commit; or in one armed at the
+ * off; stm_bootstrap_hold_unit puts it back). Outside an armed commit; or in one armed at the
  * very gen the free is stamped with, a failed commit tried again, which takes no
  * such unit for free (above).
  */
@@ -412,6 +414,16 @@ void stm_bootstrap_commit_set_floor(stm_bootstrap *a, uint64_t nodes,
                                     uint64_t groups);
 
 /*
+ * The armed commit's one-node reserves take the PENDING nodes of groups not
+ * whole before they break a whole group, and wait for the readers that pin
+ * them as a full reserve does. For a commit with too few whole groups for
+ * less: the others leave what the last commit freed alone for one more, as
+ * the uberblock before it names those nodes still. Reset as the floor is; a
+ * no-op outside an armed window.
+ */
+void stm_bootstrap_commit_fill(stm_bootstrap *a);
+
+/*
  * The nodes and whole groups available: inside an armed window, what the
  * commit may still reserve (its floor not subtracted); outside one, what a
  * commit targeting `next_target_gen` would start with (PENDING entries
@@ -424,7 +436,8 @@ void stm_bootstrap_commit_set_floor(stm_bootstrap *a, uint64_t nodes,
  * group, and each whole group one breaks then serves eight; an eight-node
  * reserve takes eight such nodes or one whole group. So `s` one-node and
  * `u` eight-node reserves break at most u + ceil(max(0, s - holes) / 8)
- * whole groups.
+ * whole groups. In a commit that fills (stm_bootstrap_commit_fill) every
+ * node of a group not whole is such a hole: nodes - 8 * groups of them.
  */
 STM_MUST_USE
 stm_status stm_bootstrap_avail(stm_bootstrap *a, uint64_t next_target_gen,
@@ -462,10 +475,18 @@ stm_status stm_bootstrap_freed_gain(const stm_bootstrap *a, uint64_t free_gen,
                                     uint64_t *out_nodes, uint64_t *out_groups);
 
 /*
- * The units (eight-node runs) commit windows have reserved since open and
- * still hold, and how many of them are aligned groups: store copies, each
- * freed by the commit that next rewrites its store. A cancelled window
- * empties the count; a unit reserved outside a window is not in it.
+ * The unit at `paddr` is a store's copy, loaded or gone back to: it counts as
+ * one a commit window reserved (stm_bootstrap_held_units). Nothing where it is
+ * counted already or is not allocated whole.
+ */
+void stm_bootstrap_hold_unit(stm_bootstrap *a, uint64_t paddr);
+
+/*
+ * The units (eight-node runs) commit windows have reserved since open, or a
+ * load found (stm_bootstrap_hold_unit), and still hold, and how many of them
+ * are aligned groups: store copies, each freed by the commit that next
+ * rewrites its store. A cancelled window empties its own; a unit reserved
+ * outside a window and never held so is not in it.
  * Asked outside a window. The caller excludes commits.
  */
 void stm_bootstrap_held_units(const stm_bootstrap *a, uint64_t *out_units,

@@ -245,7 +245,8 @@ struct stm_inode_index {
     /* Some dataset's list of left orphans is not empty. Written under
      * lock, read without. */
     atomic_bool         left_any;
-    atomic_uint_least64_t left_freed;   /* what sweeps freed or found freed */
+    atomic_uint_least64_t left_freed;   /* what sweeps freed or found freed,
+                                         * and each step of a free in steps */
     /* Under lock: sweeps begun, orphans they took, and the sweeps that have
      * one in hand. */
     uint64_t            left_tick, left_takes;
@@ -418,6 +419,14 @@ static uint64_t in_left_others(const stm_inode_index *idx, uint64_t ds,
     if (!best) return 0u;
     sw->met = best->take;
     return best->ino;
+}
+
+/* The generation after `cur`, past every one a rollback threw away: a fid of
+ * that inode may still name it. */
+static uint64_t in_gen_next(const stm_inode_dsstate *s, uint64_t cur)
+{
+    const uint64_t next = cur + 1u;
+    return s && next < s->gen_floor ? s->gen_floor : next;
 }
 
 /* The content-version a stamp after `cur` takes: one more, and never
@@ -1265,9 +1274,7 @@ static stm_status in_alloc_common(stm_inode_index *idx, uint64_t dataset_id,
 
     if (freed) {
         chosen = freed_ino;
-        uint64_t new_gen = freed_prior_gen + 1u;
-        if (new_gen < s->gen_floor) new_gen = s->gen_floor;
-        in_init_value(&v, dataset_id, chosen, new_gen,
+        in_init_value(&v, dataset_id, chosen, in_gen_next(s, freed_prior_gen),
                       mode, uid, gid, nlink, flags);
         /* L1/Larder: carry the content-version forward MONOTONICALLY so a
          * reused ino never re-issues a (qid.path, qid.version) pair a guest
@@ -1505,6 +1512,49 @@ stm_status stm_inode_freed_surplus(stm_inode_index *idx, uint64_t dataset_id,
     return fs;
 }
 
+/* Whether `ino`, whose live record is *v, is an orphan its caller may end:
+ * `creator`'s, whom only another's open stops, or anybody's that nobody
+ * holds. Caller holds idx->lock. */
+static stm_status in_orphan_may_go_locked(const stm_inode_index *idx,
+                                          uint64_t ds, uint64_t ino,
+                                          const struct stm_inode_value *v,
+                                          const uint64_t *creator) {
+    const struct stm_inode_handle *h = handle_find_locked(idx, ds, ino);
+    const uint64_t gen = stm_load_le64(v->si_gen);
+    return creator && *creator != gen ? STM_ENOENT
+        : !(stm_load_le32(v->si_flags) & STM_INO_FLAG_ORPHAN) ? STM_EINVAL
+        : h && (creator ? h->opens != 0u : handle_holds(h, gen)) ? STM_EBUSY
+        : STM_OK;
+}
+
+stm_status stm_inode_orphan_doom(stm_inode_index *idx, uint64_t dataset_id,
+                                 uint64_t ino, const uint64_t *creator) {
+    if (!idx) return STM_EINVAL;
+    if (dataset_id == 0 || ino == 0) return STM_EINVAL;
+
+    must_lock(idx_lock(idx));
+    if (idx->ds_idx == NULL) { must_unlock(idx_lock(idx)); return STM_EINVAL; }
+
+    struct stm_inode_value v;
+    bool found = false;
+    stm_status s = in_engine_get(idx, dataset_id, ino, &v, &found);
+    if (s == STM_OK &&
+        (!found || (stm_load_le32(v.si_flags) & STM_INO_FLAG_FREED)))
+        s = STM_ENOENT;
+    if (s == STM_OK)
+        s = in_orphan_may_go_locked(idx, dataset_id, ino, &v, creator);
+    if (s == STM_OK && stm_load_le64(v.si_gen) == UINT64_MAX)
+        s = STM_ECORRUPT;               /* no generation comes after it */
+    if (s == STM_OK) {
+        v.si_gen = stm_store_le64(in_gen_next(find_dsstate(idx, dataset_id),
+                                              stm_load_le64(v.si_gen)));
+        s = in_engine_put(idx, dataset_id, ino, &v);
+    }
+    if (s == STM_OK) in_anon_release_locked(idx, dataset_id, ino);
+    must_unlock(idx_lock(idx));
+    return s;
+}
+
 /* stm_inode_free, and stm_inode_free_orphan with `orphan`. */
 static stm_status in_free_common(stm_inode_index *idx, uint64_t dataset_id,
                                  uint64_t ino, bool orphan,
@@ -1525,13 +1575,8 @@ static stm_status in_free_common(stm_inode_index *idx, uint64_t dataset_id,
         return STM_ENOENT;
     }
     if (orphan) {
-        const struct stm_inode_handle *h = handle_find_locked(idx, dataset_id,
-                                                              ino);
-        const uint64_t gen = stm_load_le64(v.si_gen);
-        stm_status os = creator && *creator != gen ? STM_ENOENT
-            : !(flags & STM_INO_FLAG_ORPHAN) ? STM_EINVAL
-            : h && (creator ? h->opens != 0u : handle_holds(h, gen)) ? STM_EBUSY
-            : STM_OK;
+        stm_status os = in_orphan_may_go_locked(idx, dataset_id, ino, &v,
+                                                creator);
         if (os != STM_OK) {
             must_unlock(idx_lock(idx));
             return os;
@@ -1805,6 +1850,11 @@ bool stm_inode_anon_release(stm_inode_index *idx, uint64_t dataset_id,
 
 bool stm_inode_left_any(const stm_inode_index *idx) {
     return idx && atomic_load_explicit(&idx->left_any, memory_order_acquire);
+}
+
+void stm_inode_left_went(stm_inode_index *idx) {
+    if (idx)
+        atomic_fetch_add_explicit(&idx->left_freed, 1u, memory_order_release);
 }
 
 uint64_t stm_inode_left_freed(const stm_inode_index *idx) {
@@ -2167,7 +2217,7 @@ stm_status stm_inode_set(stm_inode_index *idx, uint64_t dataset_id,
          * the caller. Preserve cur's cvers for the no-op compare (so an
          * unchanged record stays byte-identical and is elided WITHOUT a
          * bump), then bump it by one on a real write. Monotonic per inode;
-         * decoupled from si_gen (only the allocator bumps gen, on reuse). */
+         * decoupled from si_gen (in_gen_next). */
         candidate.si_cvers = cur.si_cvers;
         if (memcmp(&candidate, &cur, sizeof candidate) == 0) {
             rc = STM_OK;

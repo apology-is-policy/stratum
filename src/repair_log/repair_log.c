@@ -352,6 +352,7 @@ stm_status stm_repair_log_index_load_at(stm_repair_log_index *rl,
     }
 
     rl->root_paddr         = root_paddr;
+    stm_bootstrap_hold_unit(rl->boot, root_paddr);
     memcpy(rl->root_csum, expected_csum, 32);
     rl->next_seq           = starting_seq_id;
     rl->committed_next_seq = starting_seq_id;

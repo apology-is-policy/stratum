@@ -114,6 +114,10 @@ void stm_fs_set_free_cleanup_hook_for_test(stm_fs *fs,
  */
 uint64_t stm_fs_floored_commits_for_test(stm_fs *fs);
 
+/* With `on`, every commit takes the holes the last one freed before it breaks
+ * a whole group, not only one that needs them for its reserve. */
+void stm_fs_fill_commits_for_test(stm_fs *fs, bool on);
+
 /*
  * The nodes the deletes' reserve holds for the dataset trees this epoch:
  * the largest of every dataset's minimal delete after this commit.
@@ -142,11 +146,19 @@ void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve_nodes,
 void stm_fs_fail_next_inode_free_for_test(stm_fs *fs, stm_status fail);
 
 /* Asked as an orphan (its last close's, the sweep's, unlink_anon's) is
- * freed; what it answers other than STM_OK stands in place of the free.
+ * freed, and before each step of a free in steps; what it answers other than
+ * STM_OK stands in place of the free, or of the step.
  * Under the inode's pin. NULL clears it. */
 typedef stm_status (*stm_fs_orphan_free_hook)(uint64_t ino, void *arg);
 void stm_fs_set_orphan_free_hook_for_test(stm_fs *fs,
                                           stm_fs_orphan_free_hook fn,
+                                          void *arg);
+
+/* Called after each step of a free in steps, with no lock held; what it
+ * answers other than STM_OK ends the free there. NULL clears it. */
+typedef stm_status (*stm_fs_orphan_step_hook)(uint64_t ino, void *arg);
+void stm_fs_set_orphan_step_hook_for_test(stm_fs *fs,
+                                          stm_fs_orphan_step_hook fn,
                                           void *arg);
 
 /*

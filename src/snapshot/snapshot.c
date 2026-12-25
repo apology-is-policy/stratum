@@ -2401,11 +2401,48 @@ stm_status stm_snapshot_index_verify(const stm_snapshot_index *idx) {
     return vs;
 }
 
+/* By dataset, the newest snapshot of each first. */
+static int sp_newest_of_each(const void *a, const void *b)
+{
+    const snapshot_slot *x = *(const snapshot_slot *const *)a;
+    const snapshot_slot *y = *(const snapshot_slot *const *)b;
+    if (x->e.dataset_id != y->e.dataset_id)
+        return x->e.dataset_id < y->e.dataset_id ? -1 : 1;
+    if (x->e.snapshot_id == y->e.snapshot_id) return 0;
+    return x->e.snapshot_id < y->e.snapshot_id ? 1 : -1;
+}
+
+/* What the lists of each dataset's newest snapshot can still take, in bytes;
+ * UINT64_MAX without the memory to tell. Caller holds idx->lock. */
+static uint64_t sp_lists_room_locked(const stm_snapshot_index *idx)
+{
+    if (idx->slots_len == 0) return 0;
+    const snapshot_slot **v = malloc(idx->slots_len * sizeof *v);
+    if (!v) return UINT64_MAX;
+    size_t n = 0;
+    uint64_t room = 0;
+    for (size_t i = 0; i < idx->slots_len; i++)
+        if (idx->slots[i].present) v[n++] = &idx->slots[i];
+    if (n > 1) qsort(v, n, sizeof *v, sp_newest_of_each);
+    for (size_t i = 0; i < n; i++) {
+        const snapshot_slot *s = v[i];
+        if (i != 0 && v[i - 1]->e.dataset_id == s->e.dataset_id) continue;
+        room += (STM_SNAP_DEAD_LIST_MAX - s->dead_count) * SP_DEAD_PADDR_BYTES +
+                (STM_SNAP_COLD_DEAD_LIST_MAX - s->cold_dead_count) *
+                    SP_COLD_HASH_BYTES +
+                (STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX - s->boot_dead_count) *
+                    SP_BOOT_PADDR_BYTES;
+    }
+    free(v);
+    return room;
+}
+
 stm_status stm_snapshot_index_store_bytes(stm_snapshot_index *idx,
                                           uint64_t *out_bytes,
-                                          uint64_t *out_entry_max)
+                                          uint64_t *out_entry_max,
+                                          uint64_t *out_room)
 {
-    if (!idx || !out_bytes || !out_entry_max) return STM_EINVAL;
+    if (!idx || !out_bytes || !out_entry_max || !out_room) return STM_EINVAL;
     uint8_t val[SP_VAL_MAX];
     uint64_t bytes = 0;
     pthread_mutex_lock(&idx->lock);
@@ -2416,6 +2453,7 @@ stm_status stm_snapshot_index_store_bytes(stm_snapshot_index *idx,
         bytes += STM_BTNODE_ENTRY_HDR_SIZE + SP_KEY_LEN +
                  (vlen ? vlen : SP_VAL_MAX);
     }
+    *out_room = sp_lists_room_locked(idx);
     pthread_mutex_unlock(&idx->lock);
     *out_bytes     = bytes;
     *out_entry_max = STM_BTNODE_ENTRY_HDR_SIZE + SP_KEY_LEN + SP_VAL_MAX;

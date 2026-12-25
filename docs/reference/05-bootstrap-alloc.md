@@ -237,6 +237,13 @@ bootstrap states it exactly:
   (`avail_partial`) gates the scans, so placement in a nearly full area
   scans no whole bitmap (4000 singles at 458,752 nodes: 0.11 ms, against
   24 ms before).
+- `stm_bootstrap_commit_fill(a)`: the armed commit's one-node reserves take
+  the PENDING nodes of groups not whole too before they break a whole one,
+  waiting for the readers that pin them as a full reserve does. Then every
+  available node of a group not whole is a hole, `nodes - 8 * groups` of
+  them. A commit does not do so of itself: those nodes are the last commit's
+  frees, which the uberblock before it still names, and it leaves them alone
+  one commit longer where it has the groups to.
 - `stm_bootstrap_commit_set_floor(a, nodes, groups)`: a reserve that would
   leave fewer than `nodes` available nodes, or fewer than `groups` whole
   groups, refuses with `STM_ENOSPC`, before any wait for reuse. A floored
@@ -244,9 +251,11 @@ bootstrap states it exactly:
   commit that grows metadata never takes the room a later delete needs.
   `_begin`, `_finalize` and `_cancel` reset it to 0.
 - `stm_bootstrap_held_units`: the units commit windows reserved since
-  open and still hold, and how many are aligned -- store copies, each
-  freed by the commit that next rewrites its store; admission's reserve
-  credits them.
+  open, or a load found (`stm_bootstrap_hold_unit`), and still hold, and how
+  many are aligned -- store copies, each freed by the commit that next
+  rewrites its store; admission's reserve credits them. Without the loaded
+  ones a full pool admitted up to a group a store less after a mount than
+  before it, a rollback and an unlink under a snapshot among what it refused.
 - `stm_bootstrap_free_credit(a, paddrs, n, &nodes, &groups)`: what
   freeing the one-node reservations at `paddrs` (duplicates allowed) would
   give the commit after the one that frees them, beyond what it has
@@ -635,7 +644,7 @@ carries a dirty flag; a clean-state commit returns the cached
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_bootstrap` | 53 | Bootstrap-pool format (v2), open-roundtrip, node- and 8-node-unit reserve/free/commit, bitmap ping-pong, torn-write recovery (incl. a flip in the last block of the 14-block region), capacity boundaries, the widened bitmap region carrying a >32768-node pool (high-index bit round-trip), and `STM_ENOTSUPPORTED` past `STM_BOOTSTRAP_MAX_NODES`; the mount-time reconcile frees unmarked nodes, keeps marked runs whole, and keeps a pending free's node allocated for the commit that releases it (control: not freed, the node is an orphan and swept); a free taken back leaves its range allocated, and no other. |
+| `test_bootstrap` | 55 | Bootstrap-pool format (v2), open-roundtrip, node- and 8-node-unit reserve/free/commit, bitmap ping-pong, torn-write recovery (incl. a flip in the last block of the 14-block region), capacity boundaries, the widened bitmap region carrying a >32768-node pool (high-index bit round-trip), and `STM_ENOTSUPPORTED` past `STM_BOOTSTRAP_MAX_NODES`; the mount-time reconcile frees unmarked nodes, keeps marked runs whole, and keeps a pending free's node allocated for the commit that releases it (control: not freed, the node is an orphan and swept); a free taken back leaves its range allocated, and no other. |
 | `test_alloc` | 53 | The geometry check against `stm_alloc_create` at each rule's edge (a refused create leaves the device's bytes alone); tree insertion order, gap-scan reserve, free-then-pending, commit-sweeps-pending, refcount transitions, double-free rejected, full-tree scan, stats, accel is_allocated consistency, device_id stamping, set_device_id-refused-after-reserve, first_allocated + first_allocated_from basic cases, corrupt-tree-entry -> STM_ECORRUPT, **first_allocated_from boundary cases** (R20 P3-2 close: NULL args; `min_start_block >= 2^48` -> STM_EINVAL; empty tree; inclusive lower bound at exact start_block; cursor past end-of-range -> next entry; cursor mid-range -> next entry by start_block; PENDING-skip; cursor below first entry returns leftmost). A load replaces the content, the list and the counters of the handle, forgets the whole runs it had reserved, and changes nothing when it fails, at an entry that cannot be right too. |
 | `test_alloc_roots` | 11 | Roots-object set/get/count/iter/commit/load roundtrip; idempotent commit; tamper detection (wrong csum / wrong key / wrong gen); removing a device's entry (the dead open's removal). |
 | `test_sync_multi` (indirectly) | — | Exercises `stm_alloc_set_device_id`, multi-alloc attach, roots-object load, mirror reservation across devices. |

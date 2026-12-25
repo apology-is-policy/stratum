@@ -45,7 +45,8 @@ The inode module is the foundational Phase 8 layer:
 - **Identity**: every regular file, directory, symlink, device-special
   has exactly one `(ds, ino)` slot here. Snapshots reference dataset
   roots that ultimately resolve to slots in this index.
-- **AEAD compatibility**: `si_gen` bumps on every AllocReused so the
+- **AEAD compatibility**: `si_gen` grows on every AllocReused, and when a
+  free goes in steps (below), so the
   per-file derived key chain (ARCH §7.3.3) and the 9P fid-staleness
   detection (`fid.tla::IOReject` — see ARCH §11.3.2) have a stable
   ground truth: an ino can be reused but the tuple `(ino, gen)` is
@@ -97,7 +98,7 @@ struct stm_inode_value (256 bytes, packed):
   Identity + ownership (40 bytes):
     le64    si_ino             inode number (unique within dataset)
     le64    si_dataset_id      dataset containing this inode
-    le64    si_gen             generation counter (bumped on AllocReused)
+    le64    si_gen             generation counter (AllocReused, a free in steps)
     le32    si_mode            POSIX mode_t (file type + permissions)
     le32    si_uid             owner UID
     le32    si_gid             owner GID
@@ -247,6 +248,7 @@ bool       stm_inode_open_unref      (idx, ebr, ds, ino);
 bool       stm_inode_is_held         (idx, ds, ino, gen);
 stm_status stm_inode_unlink_open     (idx, ds, ino, keep, *out_fate);
 stm_status stm_inode_free_orphan     (idx, ds, ino, *creator_gen);
+stm_status stm_inode_orphan_doom     (idx, ds, ino, *creator_gen);
 bool       stm_inode_anon_gen        (idx, ds, ino, *out_gen);
 bool       stm_inode_anon_release    (idx, ds, ino, gen);
 bool       stm_inode_left_any        (idx);
@@ -348,12 +350,45 @@ come before it; one of the same connection waits for it in the daemon's pool
 A scan that fails is given up, or every op would pay for the next one: the
 rest of its orphans wait for the next scan from the start, or the next mount.
 
-**Known limit.** A free claims, in one step, the rewrite of every leaf that
-holds the inode's records. An inode whose attributes or extents take about
-a third of the metadata area cannot be freed: its unlink answers
-`STM_ENOSPC`, as before T0.28, and once it is an orphan it stays, tried by
-every full sweep and by the small ones once an epoch without a commit, and
-its space with it (OPEN-BUGS (fe): to free an orphan in steps).
+**A free in steps** (`specs/free_steps.tla`). A free claims the rewrite of
+every leaf that holds the inode's records. Where no epoch has room for that,
+as with attributes or extents over about a third of the metadata area, the
+orphan goes a few records at a time (`fs_free_orphan`, `fs_orphan_step`).
+A step holds `fs->txn` exclusive, so no commit comes inside it:
+
+1. It claims the drop of the first records of one kind in key order:
+   attributes, then a directory's entries, then a file's extents. What the
+   claim reaches is the leaves their key range touches. The first step asks
+   for all of them, each later one for twice what the last one dropped.
+   Refused, it commits, unless nothing was admitted since the last commit;
+   refused again, it halves the number until the claim fits. Refused for one
+   record too, it commits once more if data blocks freed an epoch ago wait to
+   be swept, for the allocator's store shrinks with them; else the orphan
+   stays as it is, for a later sweep.
+2. `stm_inode_orphan_doom` asks whether somebody holds the inode, raises its
+   generation and ends its creator's hold, all in one hold of `idx->lock`.
+   A fid that learnt the number before may open by it between any two steps;
+   it finds `STM_ESTALE`, so nobody reads a file some records of which are
+   gone. The raise goes past every number a rollback threw away, as a
+   reuse does (`gen_floor`), so no (ino, gen) is issued twice (`inode.tla`
+   Doom): one a fid of a discarded file still has opens nothing.
+3. It drops the records it claimed and what is still buffered for the inode.
+   Once they are gone the step counts in `stm_inode_left_freed`: an op
+   refused before may find room. A step that dropped nothing does not, or
+   that op would try for as long as the drops fail.
+
+The inode's own record goes with the last of the others, in an ordinary
+free, so no commit holds records of a freed inode, but where that last drop
+fails (said on stderr; a create that reuses the number drops them first).
+What a crash or a failed step leaves is an orphan with fewer records, on the
+list as any other. A creator whose hold a step ended is done, whoever takes
+the rest: `stm_fs_unlink_anon` answers it `STM_OK`. Only a free that may
+commit goes in steps. The sweep after an op that had room does not, for one
+that stayed before, so a big orphan waits, with its data blocks, for an op
+the pool has no room for, or for the next mount's scan. An
+unlink, rmdir or rename over that has no room to drop the inode's records
+with the name takes the name alone, and frees the orphan after it. Only an
+orphan one record of which fits no empty epoch stays.
 
 ### Reserved ino values
 
@@ -756,7 +791,7 @@ tuples, each NEVER re-issued.
 Spec actions: `AllocFresh`, `AllocReused`, `AllocAnon`, `Link`,
 `Unlink`, `UnlinkOpen`, `Free`, `FreeAnon`, `Materialize`. Who holds an
 inode, and when its orphan goes, is `specs/fid.tla`'s open model
-(reference/20).
+(reference/20); how one too big for a commit goes is `specs/free_steps.tla`'s.
 
 ### Buggy variants
 
@@ -780,7 +815,7 @@ inode, and when its orphan goes, is `specs/fid.tla`'s open model
 
 ## Tests
 
-- `tests/test_inode.c` — direct unit coverage (93 cases; vote 186:
+- `tests/test_inode.c` — direct unit coverage (vote 186:
   retire below the highest, never the highest, refused unless FREED,
   retired inos stay retired across a remount, the key-order scan; vote
   189/190: retiring continues near the bound, no ino past the qid.path
@@ -802,7 +837,8 @@ inode, and when its orphan goes, is `specs/fid.tla`'s open model
   its record write; anonymous files; what a crash or a failed free left,
   swept by each op, and found by a full data area and a full metadata
   area; a clone, a rollback and a destroyed dataset under an open file;
-  opens racing unlinks.
+  opens racing unlinks; a free in steps, of each kind of record, with an
+  open, a failure or a crash between two.
 - `tests/test_fs.c` — composes with fs.c wrappers (`stm_fs_create_file`,
   `_mkdir`, `_unlink`, `_rmdir`, `_link`, `_stat`, `_chmod`, `_chown`,
   `_utimens`, `_add_seals`, etc.).

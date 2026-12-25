@@ -102,10 +102,11 @@ void stm_tree_home_take(stm_tree_home *h)
 
 static void nodes_unfree(stm_tree_home *h)
 {
-    for (size_t i = 0; i < h->nodes.n; i++)
-        stm_bootstrap_unfree(h->boot,
-                             stm_paddr_make(0, stm_paddr_offset(h->nodes.v[i])),
-                             STM_BOOTSTRAP_UNIT_BLOCKS);
+    for (size_t i = 0; i < h->nodes.n; i++) {
+        const uint64_t at = stm_paddr_make(0, stm_paddr_offset(h->nodes.v[i]));
+        stm_bootstrap_unfree(h->boot, at, STM_BOOTSTRAP_UNIT_BLOCKS);
+        stm_bootstrap_hold_unit(h->boot, at);
+    }
 }
 
 void stm_tree_home_take_loaded(stm_tree_home *h)

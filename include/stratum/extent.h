@@ -1265,6 +1265,30 @@ stm_status stm_extent_count_for_ino_upto(const stm_extent_index *idx,
                                          uint64_t dataset_id, uint64_t ino,
                                          size_t limit, size_t *out_count);
 
+/*
+ * The key range [lo, hi] of the first `max` records of (ds, ino) in key order
+ * (the tree's, not the offsets'), and how many they are; *out_n 0 leaves the
+ * keys unset.
+ */
+STM_MUST_USE
+stm_status stm_extent_some_keys(const stm_extent_index *idx,
+                                uint64_t dataset_id, uint64_t ino, size_t max,
+                                uint8_t lo[STM_EXTENT_RECORD_KEY_BYTES],
+                                uint8_t hi[STM_EXTENT_RECORD_KEY_BYTES],
+                                size_t *out_n);
+
+/*
+ * Deletes the first records of (ds, ino) in key order, at most `max`: for a
+ * file nobody can read, whose records may go a few at a time. *out_recs is
+ * a malloc'd array of the *out_n that went (NULL for none); the caller frees
+ * it, and routes their blocks and references.
+ * STM_EWEDGED: some went and one did not, as stm_extent_punch_range.
+ */
+STM_MUST_USE
+stm_status stm_extent_drop_some(stm_extent_index *idx,
+                                uint64_t dataset_id, uint64_t ino, size_t max,
+                                stm_extent_record **out_recs, size_t *out_n);
+
 /* ========================================================================= */
 /* Persistence (9.7-impl-1c-v: per-dataset metadata-tree engines).            */
 /*                                                                            */
