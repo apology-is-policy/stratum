@@ -2921,13 +2921,19 @@ typedef struct { size_t rep; size_t count; } sync_group;
  * ScanReadsAll). One whose ring did not scan is not among them: as a slot it
  * is an unknown vote, and read here it put a final on its quorum for one
  * roster's pick and not for the other's, so none answered (review ex r3 P2-1;
- * roster.tla Rd). An open's own pick has those its pool was opened beside
- * (stm_pool_open_opts), none where the caller named the roster. */
+ * roster.tla Rd). It is in lost[], by its identity alone: what an add may have
+ * put on it is unseen (sync_unseen_by_change). `unplaced`: one that is no blank
+ * device has no identity that reads, so it may be any. An open's own pick has those
+ * its pool was opened beside (stm_pool_open_opts), none where the caller named the
+ * roster. */
 typedef struct {
     size_t    n;
     uint64_t  newest;           /* the highest gen one of them shows */
     stm_bdev *bdev[STM_POOL_DEVICES_MAX];
     uint64_t  uuid[STM_POOL_DEVICES_MAX][2];
+    size_t    nlost;
+    uint64_t  lost[STM_POOL_DEVICES_MAX][2];
+    bool      unplaced;
 } sync_far;
 
 static void sync_far_add(sync_far *far, stm_bdev *d, const uint64_t uuid[2],
@@ -2940,12 +2946,21 @@ static void sync_far_add(sync_far *far, stm_bdev *d, const uint64_t uuid[2],
     if (newest > far->newest) far->newest = newest;
 }
 
+static void sync_far_lost(sync_far *far, const uint64_t uuid[2])
+{
+    far->lost[far->nlost][0] = uuid[0];
+    far->lost[far->nlost][1] = uuid[1];
+    far->nlost++;
+}
+
 /* One gen as the pick of a roster reads it. Of the roster picked: its n slots,
  * their states, unk its unknown votes, a bit a slot; far, the other devices
  * handed in (NULL: none). Of the gen (sync_groups_at): held[i] what device i
  * holds there, gid[i] its group (SIZE_MAX: none), the slots' devices first
  * and far's after, a group's count its holders among the slots; hidden the
- * slots whose slot of the gen does not read, far_hidden far's. */
+ * slots whose slot of the gen does not read, far_hidden far's. Of far, the devices
+ * the roster picked does not name, not as removed either: a later add's
+ * (sync_far_unnamed): far_new, and lost_new, whether one's ring did not scan. */
 typedef struct {
     size_t                  n;
     const sync_roster      *own;
@@ -2959,7 +2974,29 @@ typedef struct {
     size_t                  ngroups;
     uint64_t                hidden;
     uint64_t                far_hidden;
+    uint64_t                far_new;
+    bool                    lost_new;
 } sync_gen_view;
+
+static bool sync_view_names(const sync_gen_view *v, const uint64_t uuid[2])
+{
+    for (size_t i = 0; i < v->n; i++)
+        if (v->own_dev[i].uuid[0] == uuid[0] && v->own_dev[i].uuid[1] == uuid[1])
+            return true;
+    return false;
+}
+
+static void sync_far_unnamed(sync_gen_view *v)
+{
+    v->far_new  = 0;
+    v->lost_new = false;
+    if (!v->far) return;
+    v->lost_new = v->far->unplaced;
+    for (size_t f = 0; f < v->far->n; f++)
+        if (!sync_view_names(v, v->far->uuid[f])) v->far_new |= UINT64_C(1) << f;
+    for (size_t f = 0; f < v->far->nlost; f++)
+        v->lost_new |= !sync_view_names(v, v->far->lost[f]);
+}
 
 /* The uberblocks the devices read (scans[i].valid) hold at gen g, grouped
  * (sync_pick_canonical, Phase 3). */
@@ -3132,6 +3169,101 @@ static bool sync_unseen_may_ack(uint64_t hidden, uint64_t unk, size_t quorum)
     return c >= quorum;
 }
 
+/* Whether the slots unread where v stands may hold a quorum of a roster one change
+ * away from the one picked, of `live` devices, and none of this one's (OPEN-BUGS (fc),
+ * (fd)): half of an even number. With a device less that is a quorum, and with one more
+ * it is beside the device added. (Of an odd number either quorum has one of this
+ * roster's in it.)
+ *
+ * Of two devices, only where one is handed in that may be the one added: that the roster
+ * does not name (one it names as removed holds nothing later) and that does not read
+ * there, or whose identity does not read. One slot torn of a pair would refuse every open
+ * otherwise (vote 213). So the pair answers over what it cannot tell from that: a remove
+ * to the other device alone, whether or not a device was added since, whose slots of the
+ * gens asked here were never written; and an add whose device was not handed in. */
+static bool sync_unseen_by_change(const sync_gen_view *v, size_t live)
+{
+    size_t c = 0;
+    for (uint64_t m = v->hidden | v->unk; m != 0; m &= m - 1u) c++;
+    return live % 2u == 0 && c >= live / 2u &&
+           (live > 2u || v->lost_new || (v->far_hidden & v->far_new) != 0);
+}
+
+/* v at gen g, and whether a content no device read holds could have been acknowledged
+ * there: by a quorum of the roster picked, or, its pick going on below it, by one of a
+ * roster one change away. Such a change's final, short of the quorum its own commit
+ * needs of both rosters, a later open put on a quorum of the new one, and its claim of
+ * the gen after on another: from that claim on the tree below is freed, and with those
+ * slots damaged the old roster's pick saw a vote too few missing and took it
+ * (roster_far_top_buggy.cfg, roster_less_top_buggy.cfg; tests
+ * sync_multi_an_added_devices_damaged_slot_counts,
+ * sync_multi_a_cut_removes_damaged_slots_count). So both gens are asked. One change is
+ * enough: a commit makes one, and the gens between are asked too.
+ *
+ * No open within the tolerance of the roster picked is refused by it: half of an even
+ * number of devices is more than they tolerate, and of an odd number it asks a quorum. */
+static stm_status sync_unseen_at(sync_gen_view *v, stm_bdev *const bdev[],
+                                 const sync_scan scans[], uint64_t g, size_t live,
+                                 stm_sb_scan_refusal *why, bool *out)
+{
+    const size_t quorum = live / 2u + 1u;
+    stm_status st = sync_groups_at(v, bdev, scans, g, why);
+    if (st != STM_OK) return st;
+    *out = sync_unseen_may_ack(v->hidden, v->unk, quorum);
+    if (*out || g == UINT64_MAX || !sync_unseen_by_change(v, live)) return STM_OK;
+    st = sync_groups_at(v, bdev, scans, g + 1u, why);
+    if (st != STM_OK) return st;
+    *out = sync_unseen_may_ack(v->hidden, v->unk, quorum) ||
+           sync_unseen_by_change(v, live);
+    return sync_groups_at(v, bdev, scans, g, why);
+}
+
+/* Whether the pool rests one gen below `gen`, where v stands and unread slots and
+ * unknown votes make a quorum (OPEN-BUGS (fa), quorum.tla Rests): a quorum of the
+ * roster picked holds, as read, a final of the gen below, and what is shown at `gen`
+ * is no final and names that final's trees, or nothing is. Then so does what may have
+ * been acknowledged at `gen` unseen: a final there follows a reservation a quorum
+ * confirmed one below, where this quorum holds the final. A content of other trees is
+ * a final one above `gen` or higher, on a quorum, of this roster or of one a change
+ * made of it, that shows it or does not read there: not when nothing is shown there and
+ * too few do not (sync_unseen_at, and what that cannot see). It holds
+ * whichever roster the final carries: a pool at rest after a remove, the device removed
+ * handed in without the final, has the roster before picked too, and that pick's
+ * refusal refused the scan.
+ *
+ * Refused all the same, a pool of three with a disk gone and one slot torn a lap of
+ * the ring ago opened not even read-only, and one of two with such a slot on each
+ * never again, with nothing to lose. A claim or a reservation a quorum holds is no
+ * rest: they read alike, and after a reservation a final may stand one above.
+ *
+ * v is left at another gen. */
+static stm_status sync_rests(sync_gen_view *v, stm_bdev *const bdev[],
+                             const sync_scan scans[], uint64_t gen,
+                             size_t live, stm_sb_scan_refusal *why, bool *out)
+{
+    *out = false;
+    const size_t quorum = live / 2u + 1u;
+    const bool any = v->ngroups > 0;
+    if (gen < 2u || gen == UINT64_MAX || v->ngroups > 1u) return STM_OK;
+    stm_uberblock shown;
+    if (any) {
+        shown = v->held[v->groups[0].rep];
+        if (sync_ub_is_final(&shown)) return STM_OK;
+    }
+    bool unseen = false;
+    stm_status st = sync_unseen_at(v, bdev, scans, gen + 1u, live, why, &unseen);
+    if (st != STM_OK || v->ngroups > 0 || unseen) return st;
+    st = sync_groups_at(v, bdev, scans, gen - 1u, why);
+    for (size_t k = 0; st == STM_OK && k < v->ngroups; k++) {
+        stm_uberblock u = v->held[v->groups[k].rep];
+        if (v->groups[k].count < quorum || !sync_ub_is_final(&u)) continue;
+        u.ub_gen = stm_store_le64(gen);
+        u.ub_txg = stm_store_le64(gen);
+        *out = !any || sync_ub_same_trees(&u, &shown);
+    }
+    return st;
+}
+
 /* Whether the slots of a gen the pick cannot read decide what it takes
  * there (votes 210, 213; quorum.tla Unsure): more of them, hidden or
  * unknown, than the roster picked tolerates, and a group that could have
@@ -3201,10 +3333,19 @@ static size_t sync_settle_tie(const sync_gen_view *v, const size_t tied[],
  * pool or device refuses STM_ECORRUPT; a newer build's identity record
  * STM_EBADVERSION.
  * *out_past, if not NULL: the refusal is a device more than one gen past
- * the gen taken. *out_missing, if not NULL: the
- * live slots with no device or one it does not place. *out_above, if not
- * NULL: the gen taken is above the one a quorum of the devices read
- * reaches, and only an unknown vote makes the content taken there possible. */
+ * the gen taken. *out_note, if not NULL: what an open asks of the pick beside
+ * the content. */
+typedef struct {
+    /* The live slots with no device or one it does not place. */
+    uint64_t missing;
+    /* The gen taken is above the one a quorum of the devices read reaches, and
+     * only an unknown vote makes the content taken there possible. */
+    bool     above;
+    /* The gen taken is a final's a quorum holds, and what stands one above it, shown
+     * or not, is a claim or a reservation of its trees (sync_rests). */
+    bool     rests;
+} sync_pick_note;
+
 static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                                       const stm_device_state state[],
                                       const sync_roster *own,
@@ -3212,14 +3353,12 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                                       const sync_far *far,
                                       stm_sb_scan_refusal *why,
                                       bool *out_past,
-                                      uint64_t *out_missing,
-                                      bool *out_above,
+                                      sync_pick_note *out_note,
                                       uint64_t *out_auth_gen,
                                       stm_uberblock *out_ub)
 {
     if (out_past) *out_past = false;
-    if (out_missing) *out_missing = 0;
-    if (out_above) *out_above = false;
+    sync_pick_note note = { 0 };
     if (!own || !own_dev) return STM_EINVAL;
     /* P5-4b-i: iteration bound stays TOTAL device_count (REMOVED
      * slots still occupy their indices; skipped via NULL bdev).
@@ -3255,7 +3394,7 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
             if (state[i] != STM_DEV_STATE_REMOVED) {
                 unknown++;
                 unk |= UINT64_C(1) << i;
-                if (out_missing) *out_missing |= UINT64_C(1) << i;
+                note.missing |= UINT64_C(1) << i;
             }
             continue;
         }
@@ -3282,7 +3421,7 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
                                              &bw) == STM_ENOENT)
                         blank++;
                 }
-                if (out_missing) *out_missing |= UINT64_C(1) << i;
+                note.missing |= UINT64_C(1) << i;
                 continue;
             }
         }
@@ -3338,8 +3477,9 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * newest_max + 1 at which an uberblock held could have been
      * acknowledged (by a quorum of the roster it carries, as Phase 3 counts
      * it: sync_group_may_ack), or a content none of them holds could have
-     * been (sync_unseen_may_ack), vqg when none above it could. No
-     * acknowledged final or claim lies above that gen: the devices that
+     * been (sync_unseen_at), vqg when none above it could. No
+     * acknowledged final or claim lies above that gen, but a claim or a
+     * reservation over a pool at rest (below): the devices that
      * confirmed one still hold it at its gen unless hidden or unknown, so it
      * would be possible there; and one above newest_max + 1 was written on a
      * quorum that had confirmed that gen before (a claim before a
@@ -3349,8 +3489,9 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * than newest_max: a commit acknowledged on two devices of three, one
      * gone and the other's slot of it damaged, was passed over in silence;
      * quorum_above_buggy.cfg.) Below
-     * the acknowledged gen the open never goes, so its claim never
-     * overwrites an acknowledged commit. Vote 153 refused while the unknown
+     * the acknowledged gen the open goes only at rest, so its claim never
+     * overwrites an acknowledged commit, only a claim or a reservation of the
+     * tree it claims itself. Vote 153 refused while the unknown
      * votes could reach past vqg: one unknown vote at split gens refused
      * every open, read-only too (quorum_stall_buggy.cfg,
      * MountNotStuckUnknown).
@@ -3375,8 +3516,12 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * device's slot of its final damaged since, the disks read the same, so the two
      * refuse then as well.
      *
+     * And above a final a quorum holds, the gen that may hide only its own trees
+     * is passed over (sync_rests): an open that writes claims twice then
+     * (stm_sync_open_ex).
+     *
      * A content above vqg possible by an unknown vote alone opens read-only
-     * (*out_above; vote 163 Q1): writing, the claims climbed one device's
+     * (note.above; vote 163 Q1): writing, the claims climbed one device's
      * ring past every gen a quorum held while the vote stayed away, and once
      * it was read again the handle bound refused every open (quorum.tla
      * NewestNearAuth). One the damaged slots of devices read make possible
@@ -3398,9 +3543,11 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
     size_t read = live - unknown;
     uint64_t vqg = compute_auth_gen(scans, n, quorum);
     uint64_t auth_gen = vqg;
+    bool change = false;        /* auth_gen is taken for what no device read shows */
     stm_uberblock *held = NULL;
     sync_gen_view v = { .n = n, .own = own, .own_dev = own_dev,
                         .state = state, .unk = unk, .far = far };
+    sync_far_unnamed(&v);
     /* (No device shows an uberblock: the pool committed nothing past its creation,
      * and answers below as one that is not there.) */
     if (read >= quorum && valid_count > 0) {
@@ -3414,17 +3561,28 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
         const bool above = newest_max < UINT64_MAX &&
                            (live > 1 || (far && far->newest > newest_max));
         for (uint64_t g = newest_max + above; g > vqg && g >= floor; g--) {
-            stm_status gs = sync_groups_at(&v, bdev, scans, g, why);
+            bool unseen = false;
+            stm_status gs = sync_unseen_at(&v, bdev, scans, g, live, why, &unseen);
             if (gs != STM_OK) {
                 free(held);
                 free(scans);
                 return gs;
             }
-            bool poss = sync_unseen_may_ack(v.hidden, unk, quorum);
+            bool poss = unseen;
             for (size_t k = 0; k < v.ngroups && !poss; k++)
                 poss = sync_group_may_ack(&v, k, v.hidden | unk);
+            if (live > 1 && unseen) {
+                gs = sync_rests(&v, bdev, scans, g, live, why, &note.rests);
+                if (gs != STM_OK) {
+                    free(held);
+                    free(scans);
+                    return gs;
+                }
+                poss = !note.rests;
+            }
             if (poss) {
                 auth_gen = g;
+                change   = unseen;
                 break;
             }
         }
@@ -3507,8 +3665,10 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
      * roster's), reach that roster's quorum (sync_group_may_ack). A device
      * that confirmed an acknowledged content at g still holds it there
      * unless hidden or unknown (or a fault hit every copy). A later write
-     * of g is one of three. A claim or a commit of an open below g: no
-     * open takes a gen below an acknowledged one. The retry of the commit
+     * of g is one of four. A claim or a commit of an open below g: no
+     * open takes a gen below an acknowledged one, but one at rest. The first
+     * claim of that one, over an acknowledged claim or reservation: of the same
+     * trees, and so the same group (sync_ub_counts_as). The retry of the commit
      * that wrote it: stm_sync_commit writes a retried reservation's bytes
      * again, or nothing when the pool's slots changed between the attempts,
      * and an acknowledged final is not retried. The level of an open that
@@ -3585,10 +3745,16 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
         }
         if (possible != 0) canonical_idx = v.groups[may[0]].rep;
         /* Phase 2 took a gen above vqg only where a content could have
-         * been acknowledged; reading it again and finding none, the reads
-         * changed between (a transient read error): refuse rather than
-         * step down from a gen the open leans on unknown votes for. */
-        if (possible > 1 || sync_unseen_may_ack(v.hidden, unk, quorum) ||
+         * been acknowledged; none here, it was another roster's
+         * (sync_unseen_at), or the reads changed between (a
+         * transient read error): refuse rather than step down from it.
+         * One that shows here beside what may stand unseen is no answer
+         * either (`change`): a claim of the roster picked, cut at the gen
+         * of the other's final, is of the tree that other's claim freed
+         * (roster_far_claim_buggy.cfg; test
+         * sync_multi_a_claim_beside_an_unseen_change_is_refused). */
+        if (possible > 1 || change ||
+            sync_unseen_may_ack(v.hidden, unk, quorum) ||
             sync_unsure(&v, live, quorum) ||
             (possible == 0 && (tree_gen <= lowest || tree_gen > vqg))) {
             free(held);
@@ -3605,9 +3771,9 @@ static stm_status sync_pick_canonical(size_t n, stm_bdev *const bdev[],
         out_ub->ub_txg = stm_store_le64(auth_gen);
     }
     *out_auth_gen = auth_gen;
-    if (out_above)
-        *out_above = auth_gen > vqg &&
-                     !sync_group_may_ack(&v, v.gid[canonical_idx], v.hidden);
+    note.above = auth_gen > vqg &&
+                 !sync_group_may_ack(&v, v.gid[canonical_idx], v.hidden);
+    if (out_note) *out_note = note;
     free(held);
     free(scans);
     return STM_OK;
@@ -3693,12 +3859,16 @@ static size_t sync_beside_of_pool(const stm_pool *p,
         }
         if (gone) continue;
         out[nout++] = d;
-        if (!ok) continue;
+        if (!ok) {
+            far->unplaced = true;
+            continue;
+        }
         stm_uberblock ub;
         uint32_t lbl = 0, slot = 0;
         const stm_status st = stm_sb_mount_scan_ex(d, false, &ub, &lbl, &slot, NULL);
         if (st == STM_OK) sync_far_add(far, d, u, stm_load_le64(ub.ub_gen));
         else if (st == STM_ENOENT) sync_far_add(far, d, u, 0);
+        else sync_far_lost(far, u);
     }
     return nout;
 }
@@ -4051,16 +4221,20 @@ static stm_status sync_try_rosters(sync_scan_work *w, size_t from,
             bool slot = false;
             for (size_t i = 0; i < t->r.device_count && !slot; i++)
                 slot = map[i] == w->devs[k];
+            if (!w->ids[k].ok) far.unplaced |= w->bst[k] != STM_ENOENT;
             if (slot || !w->ids[k].ok ||
-                (!w->best[k].valid && w->bst[k] != STM_ENOENT) ||
                 w->ids[k].pool_uuid[0] != t->r.pool_uuid[0] ||
                 w->ids[k].pool_uuid[1] != t->r.pool_uuid[1])
                 continue;
+            if (!w->best[k].valid && w->bst[k] != STM_ENOENT) {
+                sync_far_lost(&far, w->ids[k].uuid);
+                continue;
+            }
             sync_far_add(&far, w->devs[k], w->ids[k].uuid,
                          w->best[k].valid ? stm_load_le64(w->best[k].ub.ub_gen) : 0);
         }
         t->st = sync_pick_canonical(t->r.device_count, map, state, &t->r, dev,
-                                    &far, &t->why, &t->past, NULL, NULL,
+                                    &far, &t->why, &t->past, NULL,
                                     &t->auth, &t->ub);
         if (t->st == STM_EIO || t->st == STM_EQUORUM || t->st == STM_ENOENT)
             continue;
@@ -4475,16 +4649,15 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     own.pool_uuid[1] = stm_pool_uuid(p)[1];
     own.device_count = (uint16_t)n;
     uint64_t auth_gen = 0;
-    uint64_t missing = 0;
-    bool above = false;
+    sync_pick_note note = { 0 };
     stm_uberblock ub;
     sync_read_the_medium(pick_bdev, n);
     stm_bdev *beside[STM_POOL_DEVICES_MAX];
     sync_far far;
     const size_t nbeside = sync_beside_of_pool(p, own_dev, n, beside, &far);
     stm_status pk = sync_pick_canonical(n, pick_bdev, pick_state, &own,
-                                        own_dev, &far, why, NULL, &missing,
-                                        &above, &auth_gen, &ub);
+                                        own_dev, &far, why, NULL, &note,
+                                        &auth_gen, &ub);
     if (pk != STM_OK) return pk;
     /* A slot not REMOVED whose device is missing (vote 163 Q1, (an)): gone
      * (a FAULTED one, which stm_pool_open admits, has none), or a device
@@ -4511,9 +4684,9 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
             survivor_ro = true;
     }
     if (dead) {
-        if (dead & ~missing) return STM_EINVAL;
-        if ((missing & ~dead) || survivor_ro || !writable) return STM_EROFS;
-    } else if ((missing || above) && writable) {
+        if (dead & ~note.missing) return STM_EINVAL;
+        if ((note.missing & ~dead) || survivor_ro || !writable) return STM_EROFS;
+    } else if ((note.missing || note.above) && writable) {
         return STM_EROFS;
     }
     /* P5-1 UB validation (generalized): verify the canonical UB's
@@ -4635,7 +4808,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     /* Populate in-RAM state from the canonical UB. auth_gen = durable
      * auth (pre-claim); claim advances it to auth+1 below. */
     s2->auth_gen          = auth_gen;       /* pre-claim; updated after claim write */
-    s2->current_gen       = auth_gen + 2;   /* will be +3 after claim */
+    s2->current_gen       = auth_gen + 2;   /* the claim moves it on */
     s2->mount_max_durable = auth_gen;
     s2->alloc_root_gen    = alloc_root_gen;
 
@@ -5066,7 +5239,8 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
      * quorum. Same shared content as the canonical UB (roots
      * unchanged; only ub_gen advances). After the quorum write,
      * auth=auth+1 and current_gen=auth+3 (next commit target; 2-phase
-     * commit will reserve at auth+2 and finalize at auth+3).
+     * commit will reserve at auth+2 and finalize at auth+3); each one more
+     * where the pool rested (two claims, below).
      *
      * RO pools: write fails with STM_EROFS on every device; treat as
      * a no-op claim. current_gen stays at auth+2 (reported for info
@@ -5132,6 +5306,21 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
      *
      * A single device's flush makes every write before it durable: its claim
      * needs no level. */
+    /* A pool at rest (sync_rests) is claimed twice, the second claim once a quorum
+     * has the first, and nothing is freed or written before a quorum has both. The
+     * sessions this open could not see may have left a final two above the gen
+     * taken, short of its quorum, on a device that is gone. Beside one claim it is
+     * a gen past it, and counts once more devices are gone: a later open mounted
+     * it, its tree freed (quorum_rest_oneclaim_buggy.cfg). Beside a claim of its own
+     * gen no final answers (sync_settle_tie).
+     *
+     * The second also keeps their nonces apart. A session whose claim is among the
+     * unseen wrote its nodes and extents under gen auth_gen + 3 before any uberblock of
+     * its commit, in blocks this open's allocator reads as free. One claim here would
+     * have this session write under that gen too, another content at the same address
+     * and gen; two put it at auth_gen + 4. So both are written on a pool of two as
+     * well, where no such final can be left. */
+    const uint64_t claims = note.rests ? 2u : 1u;
     stm_status cw = STM_OK;
     if (writable && stm_pool_live_device_count(p) > 1u)
         cw = write_ub_to_all_devices(s2, &ub,
@@ -5177,9 +5366,16 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         if (cw == STM_OK)
             cw = write_ub_to_all_devices(s2, &claim_prototype, slot,
                                          SYNC_UB_OPEN);
+        if (cw == STM_OK && claims == 2u) {
+            claim_prototype.ub_gen = stm_store_le64(auth_gen + 2u);
+            claim_prototype.ub_txg = stm_store_le64(auth_gen + 2u);
+            slot = stm_sb_ring_slot_for_gen(auth_gen + 2u);
+            cw = write_ub_to_all_devices(s2, &claim_prototype, slot,
+                                         SYNC_UB_OPEN);
+        }
         if (cw == STM_OK) {
-            s2->auth_gen       = auth_gen + 1;
-            s2->current_gen    = auth_gen + 3;
+            s2->auth_gen       = auth_gen + claims;
+            s2->current_gen    = auth_gen + claims + 2u;
             s2->live_slot_idx  = slot;
             sync_note_acked(s2, &claim_prototype);
         } else if (cw == STM_EROFS) {

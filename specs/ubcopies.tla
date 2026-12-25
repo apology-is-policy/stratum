@@ -103,7 +103,7 @@ vars == <<disk, at, pub, freed, opens, commits, faults>>
 
 NoHalf == [d \in Dev |-> {}]
 Down == [pc |-> "down", d |-> 1, ok |-> 0, gen |-> 0, tree |-> 0,
-         what |-> Blank, absent |-> {}, half |-> NoHalf, resok |-> {},
+         what |-> Blank, again |-> FALSE, absent |-> {}, half |-> NoHalf, resok |-> {},
          kept |-> {}, ord |-> [k \in Dev |-> k]]
 
 \* What device d, of which `lap` is the one a lap left torn, starts with.
@@ -148,6 +148,16 @@ SlotRead(d, g) ==
 
 Refuse(why) == [ok |-> FALSE, why |-> why]
 
+\* OPEN-BUGS (fa), quorum.tla Rests: a quorum holds, as read, a final, and what is shown
+\* one gen above names its tree and is no final (fin); fewer slots than a quorum do not
+\* read two above (hid2), where none is shown. The pick passes over the gen between
+\* then, and an open that writes claims twice. RestsNever: as before (fa). RestsBare: only
+\* where nothing is shown there (bare).
+RestsAtFinal(fin, hid2, bare) == N > 1 /\ fin /\ hid2 < Quorum
+RestsBare(fin, hid2, bare) == RestsAtFinal(fin, hid2, bare) /\ bare
+RestsNever(fin, hid2, bare) == FALSE
+Rests(fin, hid2, bare) == RestsNever(fin, hid2, bare)
+
 \* It looks from one above the newest gen a device shows (quorum.tla LookTo). `lean`: an
 \* open that writes nothing may take a gen that only the absent devices make possible.
 Pick(absent, lean) ==
@@ -165,8 +175,15 @@ Pick(absent, lean) ==
         Unseen(g) == Hid(g) >= Quorum
         Unsure(g) == /\ N # Quorum /\ Hid(g) > N - Quorum
                      /\ \E x \in Possible(g) : Votes(g, x) + unk < Quorum
+        Over(g) == /\ g > 0 /\ g >= top /\ Unseen(g)
+                   /\ Rests(\E x \in {slot[g - 1][d] : d \in Read} :
+                               /\ x[1] = "final" /\ Votes(g - 1, x) >= Quorum
+                               /\ \A d \in Read : LET y == slot[g][d] IN
+                                     Held(y) => y[1] # "final" /\ y[2] = x[2],
+                            IF g < MaxGen THEN Hid(g + 1) ELSE unk, g > top)
         Above  == {g \in vqg + 1 .. top + 1 :
                      /\ g <= MaxGen /\ g >= top - 1
+                     /\ ~Over(g)
                      /\ Possible(g) # {} \/ Unseen(g)}
         auth   == IF Above # {} THEN Max(Above) ELSE vqg
         Leans  == /\ auth > vqg
@@ -182,6 +199,7 @@ Pick(absent, lean) ==
         ELSE IF Cardinality(Possible(tg)) > 1 THEN Refuse("two contents")
         ELSE IF Unseen(tg) \/ Unsure(tg) THEN Refuse("the hidden slots decide")
         ELSE [ok |-> TRUE, auth |-> auth, gen |-> tg,
+              rests |-> auth < MaxGen /\ Over(auth + 1),
               what |-> CHOOSE x \in Possible(tg) : TRUE]
 
 -----------------------------------------------------------------------------
@@ -345,7 +363,11 @@ Asked ==
                                                 !.what = x, !.ord = OrderOf(at.gen + 1, x)]
                        ELSE [Tries EXCEPT !.pc = "closing"]
               /\ UNCHANGED <<pub, freed>>
-         [] at.pc \in {"claim", "final"} /\ q ->
+         [] at.pc = "claim" /\ q /\ at.again ->
+              /\ at' = [at EXCEPT !.d = 1, !.ok = 0, !.gen = @ + 1, !.again = FALSE,
+                                  !.ord = OrderOf(at.gen + 1, at.what)]
+              /\ UNCHANGED <<pub, freed>>
+         [] at.pc \in {"claim", "final"} /\ q /\ ~at.again ->
               /\ pub' = [gen |-> at.gen, tree |-> at.tree]
               /\ freed' = AllTrees \ {at.tree}
               /\ at' = [Down EXCEPT !.pc = "run", !.absent = at.absent]
@@ -385,10 +407,11 @@ Open ==
          /\ faults' = IF Tied /\ A # {} THEN [faults EXCEPT !.dev = CHOOSE d \in A : TRUE]
                       ELSE faults
          /\ LET p == Pick(A, FALSE) IN
-            /\ p.ok /\ p.auth + 1 <= MaxGen
+            /\ p.ok /\ p.auth + (IF p.rests THEN 2 ELSE 1) <= MaxGen
             /\ LET x == IF p.gen = p.auth THEN p.what ELSE <<"level", p.what[2], 0>>
                IN  at' = [Down EXCEPT !.pc = "level", !.absent = A, !.gen = p.auth,
-                                      !.tree = p.what[2], !.what = x, !.ord = OrderOf(p.auth, x)]
+                                      !.tree = p.what[2], !.what = x, !.again = p.rests,
+                                      !.ord = OrderOf(p.auth, x)]
     /\ opens' = opens + 1
     /\ UNCHANGED <<disk, pub, freed, commits>>
 
@@ -420,8 +443,11 @@ TypeOK ==
 NeverStuck == at.pc = "down" => Pick({}, FALSE).ok
 
 Whole(p) == p.what[2] \notin freed
-Newer(p) == /\ p.auth >= pub.gen /\ p.gen >= pub.gen
-            /\ (p.gen = pub.gen => p.what[2] = pub.tree)
+\* At rest it may have passed over an acknowledged claim of the tree it takes.
+Newer(p) == IF p.rests
+            THEN p.auth + 1 >= pub.gen /\ (p.auth <= pub.gen => p.what[2] = pub.tree)
+            ELSE /\ p.auth >= pub.gen /\ p.gen >= pub.gen
+                 /\ (p.gen = pub.gen => p.what[2] = pub.tree)
 
 \* With one gone for good, the bad one if there is one, an open answers: the
 \* pool's data can be read, and copied off or the device replaced.

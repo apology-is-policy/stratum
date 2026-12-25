@@ -8392,12 +8392,17 @@ static void blank_device(stm_bdev *b[], size_t i)
 }
 
 /* Device i reopened read-only, its contents as they are. */
-static void read_only_device(stm_bdev *b[], size_t i)
+static void device_again(stm_bdev *b[], size_t i, bool read_only)
 {
     stm_bdev_close(b[i]);
     stm_bdev_open_opts bo = stm_bdev_open_opts_default();
-    bo.read_only = true;
+    bo.read_only = read_only;
     STM_ASSERT_OK(stm_bdev_open(g_v5_paths[i], &bo, &b[i]));
+}
+
+static void read_only_device(stm_bdev *b[], size_t i)
+{
+    device_again(b, i, true);
 }
 
 /* The pool of o reopened: its devices, and device 0's allocator. */
@@ -12527,6 +12532,453 @@ STM_TEST(sync_multi_a_device_out_over_two_changes_holds_nothing_against_the_pool
         drop_pool(&p);
         v5_close(4, b);
     }
+}
+
+/* A pool at rest: its newest gen is a final each device holds. The slots of the
+ * next gen do not read on so many that a commit could have been acknowledged there
+ * unseen, but only one of the final's own tree, so the pool opens (OPEN-BUGS (fa)).
+ * An open that writes claims two gens. Refused still: where the slots of the gen two
+ * above do not read either, and where the newest gen is a claim, which reads as a
+ * reservation does, and after a reservation the next gen may be a final. REMOVED: the
+ * pair is what a remove from three left, and the third device, which did not take the
+ * final, is handed in too: the three's pick does not refuse either. TURNS: device 1's
+ * slot of 4 was torn, an open that did without the device was cut with its claim of 4
+ * on device 0 alone, and now 1 is back and 2 gone: that claim names the final's tree.
+ * OTHER: what device 0 shows at 4 names another, which no session leaves there: refused. */
+STM_TEST(sync_multi_a_pool_at_rest_opens_whatever_the_next_gen_reads) {
+    enum { PAIR, REMOVED, GONE_RO, GONE_DEAD, TURNS, OTHER, TWO_ABOVE, CLAIM, LEGS };
+    for (int leg = 0; leg < LEGS; leg++) {
+        const bool turns = leg == TURNS || leg == OTHER;
+        const bool gone = leg == GONE_RO || leg == GONE_DEAD || turns;
+        const size_t nd = gone || leg == REMOVED ? 3 : 2, nh = leg == REMOVED ? 3 : 2;
+        stm_bdev *b[3] = {0};
+        v5_open("rest", nd, b);
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = v5_sync(nd, b, &p, &a);                      /* 1 */
+        uint64_t dp = 0, auth = 0, n = 3;
+        size_t slots = 0;
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+        gens_obs_ctx c = { 3, 3, b[2] };
+        stm_bdev_io_observer ob = { gens_obs, &c };
+        if (leg == REMOVED) {
+            stm_bdev_set_io_observer_for_test(b[2], &ob);
+            STM_ASSERT_OK(stm_sync_remove_device(s, 2, 1));
+        }
+        STM_ASSERT_OK(stm_sync_commit(s));                         /* 2, 3 */
+        if (leg == REMOVED) {
+            stm_bdev_set_io_observer_for_test(b[2], NULL);
+            STM_ASSERT(holds_gen(b[2], 2) && !holds_gen(b[2], 3));
+        }
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        stm_pool_open_opts o;
+        if (leg == CLAIM) {
+            optsn(&o, b, nd);
+            reopen_pool(&o, &p, &a);
+            STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));  /* 4 */
+            drop_sync(&s);
+            drop_alloc(&a);
+            drop_pool(&p);
+            n = 4;
+        }
+        tear_copies(b[1], n + 1u, STM_UB_COPIES);
+        if (!gone) tear_copies(b[0], n + 1u, STM_UB_COPIES);
+        if (leg == TWO_ABOVE)
+            for (size_t i = 0; i < 2; i++) tear_copies(b[i], n + 2u, STM_UB_COPIES);
+        if (turns) {
+            stm_bdev *const early[2] = { b[0], b[2] };
+            STM_ASSERT_OK(stm_sync_scan_roster(early, 2, NULL, &o, &auth));
+            (void)cut_open_dead(&o, b, 3, 4, 0x4u, UINT64_C(1) << 1);
+            STM_ASSERT(holds_gen(b[0], 4) && !holds_gen(b[1], 4) && !holds_gen(b[2], 4));
+        }
+        if (leg == OTHER) {
+            stm_uberblock u;
+            STM_ASSERT_OK(stm_sb_gen_read(b[0], 4, &u, NULL));
+            u.ub_main_root.bp_csum[0] ^= 1u;
+            STM_ASSERT_OK(stm_sb_ub_write_copies(b[0], stm_sb_ring_slot_for_gen(4), &u));
+        }
+        const stm_status st = scan_says("at rest", b, nh, &slots, &auth);
+        if (leg == OTHER || leg == TWO_ABOVE || leg == CLAIM) {
+            STM_ASSERT_ERR(st, STM_EIO);
+            v5_close(nd, b);
+            continue;
+        }
+        STM_ASSERT_OK(st);
+        STM_ASSERT(slots == nd && auth == 3u);
+        if (leg == GONE_RO)
+            for (size_t i = 0; i < 2; i++) read_only_device(b, i);
+        STM_ASSERT_OK(stm_sync_scan_roster(b, nh, NULL, &o, &auth));
+        reopen_pool(&o, &p, &a);
+        const bool dead = leg == GONE_DEAD || leg == TURNS;
+        if (dead) {
+            STM_ASSERT_ERR(stm_sync_open(p, a, make_wk(), NULL, NULL, &s), STM_EROFS);
+            drop_alloc(&a);
+            drop_pool(&p);
+            reopen_pool(&o, &p, &a);
+        }
+        STM_ASSERT_OK(dead
+                          ? stm_sync_open_dead(p, a, make_wk(), NULL, NULL,
+                                               UINT64_C(1) << 2, 1, NULL, &s)
+                          : stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+        stm_sync_info si;
+        STM_ASSERT_OK(stm_sync_info_get(s, &si));
+        STM_ASSERT_EQ(si.read_only, leg == GONE_RO);
+        STM_ASSERT_EQ(si.auth_gen, leg == GONE_RO ? 3u : dead ? 7u : 5u);
+        if (leg != GONE_RO) {
+            for (size_t i = 0; i < 2; i++)
+                STM_ASSERT(holds_gen(b[i], 4) && holds_gen(b[i], 5));
+            STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+            STM_ASSERT_OK(stm_sync_commit(s));
+        }
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        v5_close(nd, b);
+    }
+}
+
+/* No copy of d's identity decodes. */
+static void lose_identity(stm_bdev *d)
+{
+    uint64_t lo[STM_LABELS_PER_DEVICE];
+    uint8_t rec[STM_UB_SIZE];
+    STM_ASSERT_OK(stm_label_offsets(stm_bdev_layout_bytes(d), lo));
+    for (uint32_t li = 0; li < STM_LABELS_PER_DEVICE; li++) {
+        uint64_t off = 0;
+        STM_ASSERT_OK(stm_ub_slot_offset(lo[li], STM_UB_MIRROR_SLOT, &off));
+        STM_ASSERT_OK(stm_bdev_read(d, off, rec, sizeof rec));
+        for (size_t i = 64; i < 80; i++) rec[i] ^= 0xA5u;
+        STM_ASSERT_OK(stm_bdev_write(d, off, rec, sizeof rec));
+    }
+    stm_dev_identity id;
+    const stm_status st = stm_sb_identity_read(d, &id);
+    STM_ASSERT(st != STM_OK && st != STM_ENOENT);
+}
+
+/* A pool of two adds device 2: the final, of 3, reaches devices 2 and 0 and the add is
+ * cut. An open of the three goes on from it, device 1 taking no write: its claim of 4 on
+ * 0 and 2 is acknowledged, and the tree of the two's reservation of 2, which device 1
+ * shows, is freed. The slots of 3 and 4 damaged on 0 and 2, a quorum of the three does
+ * not read, and one slot of the two: the scan refuses (OPEN-BUGS (fc);
+ * roster_far_top_buggy.cfg). REST: the slots of 2 damaged too, so the two show
+ * their final of 1 alone and could be at rest (review fa r1 F1;
+ * roster_far_rest_buggy.cfg). RING: device 2's slot of 3 fails its reads, and its ring
+ * with it. IDENT: its identity does not read, so it may be any device. ONE_ABOVE: the
+ * claim of 4 is on the two, and device 2 has no slot of it. GONE: device 2 not handed
+ * in, nothing tells the two from a pool with an old torn slot, and they answer. */
+STM_TEST(sync_multi_an_added_devices_damaged_slot_counts) {
+    enum { PICK, REST, RING, IDENT, ONE_ABOVE, GONE, LEGS };
+    for (int leg = 0; leg < LEGS; leg++) {
+        stm_bdev *b[6] = {0};
+        uint64_t dp = 0, auth = 0;
+        size_t slots = 0;
+        STM_ASSERT(roster_change("addslot", b, 3, true, 0x2u, &dp) != STM_OK);
+        STM_ASSERT(holds_gen(b[0], 3) && !holds_gen(b[1], 3) && holds_gen(b[2], 3));
+        stm_pool_open_opts o;
+        STM_ASSERT_OK(stm_sync_scan_roster(b, 3, NULL, &o, &auth));
+        STM_ASSERT(auth == 3u && o.device_count == 3u);
+        const size_t on = leg == ONE_ABOVE ? 1 : 2;     /* with device 0, the claim */
+        gens_obs_ctx c[3] = { [1] = { 3, on == 1 ? 3 : 4, b[1] }, [2] = { 4, 4, b[2] } };
+        stm_bdev_io_observer ob[3];
+        for (size_t i = 1; i <= 3 - on; i++) {
+            ob[i] = (stm_bdev_io_observer){ gens_obs, &c[i] };
+            stm_bdev_set_io_observer_for_test(b[i], &ob[i]);
+        }
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = NULL;
+        reopen_pool(&o, &p, &a);
+        STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s)); /* 4 */
+        for (size_t i = 1; i < 3; i++) stm_bdev_set_io_observer_for_test(b[i], NULL);
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        STM_ASSERT(holds_gen(b[0], 4) && holds_gen(b[on], 4));
+        STM_ASSERT(!holds_gen(b[1], 3) && !holds_gen(b[3 - on], 4));
+        STM_ASSERT(q4_root(b[0], 4) != q4_root(b[1], 2));
+        STM_ASSERT_OK(scan_says("every slot reads", b, 3, &slots, &auth));
+        STM_ASSERT(slots == 3u && auth == 4u);
+        for (uint64_t g = 3; g <= 4; g++) {
+            tear_copies(b[0], g, STM_UB_COPIES);
+            tear_copies(b[g == 4 ? on : 2], g, STM_UB_COPIES);
+        }
+        if (leg == REST)
+            for (size_t i = 0; i < 2; i++) tear_copies(b[i], 2, STM_UB_COPIES);
+        if (leg == RING)
+            stm_bdev_inject_read_range(b[2], gen_copy_off(3, 0),
+                                       gen_copy_off(3, 0) + STM_UB_SIZE, -1, STM_EIO);
+        if (leg == IDENT) lose_identity(b[2]);
+        const stm_status st = scan_says(leg == PICK        ? "the slots of 3 and 4 damaged"
+                                        : leg == REST      ? "and those of 2"
+                                        : leg == RING      ? "and its ring unread"
+                                        : leg == IDENT     ? "and its identity"
+                                        : leg == ONE_ABOVE ? "4 on the two"
+                                                           : "the device added gone",
+                                        b, leg == GONE ? 2 : 3, &slots, &auth);
+        if (leg == GONE) {
+            STM_ASSERT_OK(st);
+            STM_ASSERT(slots == 2u && auth == 2u);
+        } else {
+            STM_ASSERT_ERR(st, STM_EIO);
+        }
+        stm_bdev_inject_read_range_clear(b[2]);
+        v5_close(3, b);
+    }
+}
+
+/* The same after a remove (OPEN-BUGS (fd)). Four remove device 3, the final, of 3, on
+ * devices 0 and 1 alone; an open of the three goes on from it, device 2 taking no write:
+ * its claim of 4 is acknowledged, a quorum of the three, and the tree of the four's
+ * reservation of 2 is freed. The slots of 3 and 4 damaged on 0 and 1, the four miss
+ * two votes and need three: refused (roster_less_top_buggy.cfg). REST: the slots of
+ * 2 damaged on all, their final of 1 is all that shows (roster_less_rest_buggy.cfg). */
+STM_TEST(sync_multi_a_cut_removes_damaged_slots_count) {
+    enum { PICK, REST, LEGS };
+    for (int leg = 0; leg < LEGS; leg++) {
+        stm_bdev *b[6] = {0};
+        uint64_t dp = 0, auth = 0;
+        size_t slots = 0;
+        STM_ASSERT(roster_change("lessslot", b, 4, false, 0xCu, &dp) != STM_OK);
+        for (size_t i = 0; i < 4; i++) STM_ASSERT_EQ(holds_gen(b[i], 3), i < 2);
+        stm_pool_open_opts o;
+        STM_ASSERT_OK(stm_sync_scan_roster(b, 4, NULL, &o, &auth));
+        STM_ASSERT(auth == 3u && o.devices[3].bdev == NULL);
+        gens_obs_ctx c = { 3, 4, b[2] };
+        stm_bdev_io_observer ob = { gens_obs, &c };
+        stm_bdev_set_io_observer_for_test(b[2], &ob);
+        stm_pool *p = NULL;
+        stm_alloc *a = NULL;
+        stm_sync *s = NULL;
+        reopen_pool(&o, &p, &a);
+        STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s)); /* 4 */
+        stm_bdev_set_io_observer_for_test(b[2], NULL);
+        drop_sync(&s);
+        drop_alloc(&a);
+        drop_pool(&p);
+        for (size_t i = 0; i < 4; i++) STM_ASSERT_EQ(holds_gen(b[i], 4), i < 2);
+        STM_ASSERT(q4_root(b[0], 4) != q4_root(b[3], 2));
+        STM_ASSERT_OK(scan_says("every slot reads", b, 4, &slots, &auth));
+        STM_ASSERT_EQ(auth, 4u);
+        for (uint64_t g = 3; g <= 4; g++)
+            for (size_t i = 0; i < 2; i++) tear_copies(b[i], g, STM_UB_COPIES);
+        if (leg == REST)
+            for (size_t i = 0; i < 4; i++) tear_copies(b[i], 2, STM_UB_COPIES);
+        STM_ASSERT_ERR(scan_says(leg == PICK ? "the slots of 3 and 4 damaged"
+                                             : "and those of 2",
+                                 b, 4, &slots, &auth), STM_EIO);
+        v5_close(4, b);
+    }
+}
+
+/* Such slots count where a change could have stood on them, and nowhere else. ODD:
+ * three add device 3, the final on that one alone; its slots and one of the three's
+ * damaged, the three answer, as a quorum of the four has two of the three in it. REMOVED:
+ * the device a remove left holds nothing later than that, and its damaged slots beside
+ * one of the two's leave the two their answer; REMOVED_RING: nor does it where its ring
+ * does not scan. ONE_GEN: of four, two with their slot of
+ * the next gen damaged and none of the gen after: no claim stood on another roster's
+ * final there, and nothing was freed. */
+STM_TEST(sync_multi_damaged_slots_count_only_where_a_change_could_stand) {
+    enum { ODD, REMOVED, REMOVED_RING, ONE_GEN, LEGS };
+    for (int leg = 0; leg < LEGS; leg++) {
+        stm_bdev *b[6] = {0};
+        uint64_t dp = 0, auth = 0, n = 3;
+        size_t slots = 0, nd = 3;
+        if (leg == ODD) {
+            nd = 4;
+            n = 2;
+            STM_ASSERT(roster_change("oneside", b, nd, true, 0x7u, &dp) != STM_OK);
+            STM_ASSERT(holds_gen(b[3], 3) && !holds_gen(b[0], 3));
+        } else if (leg == REMOVED || leg == REMOVED_RING) {
+            STM_ASSERT_OK(roster_change("oneside", b, nd, false, 0, &dp));
+            STM_ASSERT(holds_gen(b[0], 3) && holds_gen(b[2], 3));
+        } else {
+            nd = 4;
+            v5_open("oneside", nd, b);
+            stm_pool *p = NULL;
+            stm_alloc *a = NULL;
+            stm_sync *s = v5_sync(nd, b, &p, &a);                  /* 1 */
+            drop_sync(&s);
+            drop_alloc(&a);
+            drop_pool(&p);
+            stm_pool_open_opts o;
+            optsn(&o, b, nd);
+            reopen_pool(&o, &p, &a);
+            STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s)); /* 2 */
+            drop_sync(&s);
+            drop_alloc(&a);
+            drop_pool(&p);
+            n = 2;
+        }
+        const size_t other = leg == ONE_GEN ? 1 : nd - 1;
+        for (uint64_t g = n + 1u; g <= n + (leg == ONE_GEN ? 1u : 3u); g++) {
+            tear_copies(b[0], g, STM_UB_COPIES);
+            tear_copies(b[other], g, STM_UB_COPIES);
+        }
+        if (leg == REMOVED_RING)
+            stm_bdev_inject_read_range(b[2], gen_copy_off(4, 0),
+                                       gen_copy_off(4, 0) + STM_UB_SIZE, -1, STM_EIO);
+        STM_ASSERT_OK(scan_says(leg == ODD       ? "three, and the fourth's"
+                                : leg == ONE_GEN ? "two of four, one gen"
+                                : leg == REMOVED ? "two, and the one left"
+                                                 : "two, and the one left unread",
+                                b, nd, &slots, &auth));
+        stm_bdev_inject_read_range_clear(b[2]);
+        STM_ASSERT(slots == (leg == ONE_GEN ? 4u : 3u) && auth == n);
+        v5_close(nd, b);
+    }
+}
+
+/* A dead open of o's pool, then closed, that a crash cut before the commit that removes
+ * its dead device wrote anything: the first of that is its reservation, of the gen after
+ * the last claim, however many there were (from `from` on). Cut as cut_open_dead does. */
+static void cut_open_before_removal(stm_pool_open_opts *o, stm_bdev *b[], size_t nd,
+                                    uint64_t from, uint64_t dead)
+{
+    static cut_log l;
+    memset(&l, 0, sizeof l);
+    l.late = true;
+    l.from_gen = from;
+    cut_dev d[CUT_DEVS];
+    stm_bdev_io_observer ob[CUT_DEVS];
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = NULL;
+    reopen_pool(o, &p, &a);
+    cut_log_begin(&l, b, nd, d, ob);
+    STM_ASSERT_OK(stm_sync_open_dead(p, a, make_wk(), NULL, NULL, dead, 1, NULL, &s));
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    cut_log_end(&l);
+    uint64_t final = 0;
+    for (size_t j = 0; j < l.n; j++)
+        if (l.w[j].gen > final) final = l.w[j].gen;
+    size_t first = 0;
+    while (first < l.n && l.w[first].gen != final - 1u) first++;
+    STM_ASSERT(first > 0 && first < l.n);
+    for (size_t j = l.n; j-- > first;) cut_unwrite(&l, &l.w[j]);
+    cut_log_free(&l);
+}
+
+/* The pair above, whose own open was cut too, its claim of 3 on device 1 alone: beside
+ * what is unseen there (device 0's slots of 3 and 4 and the added device's) that claim
+ * could have been acknowledged, and names the tree the three's claim of 4 freed (review fa
+ * r2 F1; roster_far_claim_buggy.cfg). */
+STM_TEST(sync_multi_a_claim_beside_an_unseen_change_is_refused) {
+    stm_bdev *b[6] = {0};
+    uint64_t dp = 0, auth = 0;
+    size_t slots = 0;
+    STM_ASSERT(roster_change("claimbeside", b, 3, true, 0x3u, &dp) != STM_OK);
+    STM_ASSERT(!holds_gen(b[0], 3) && !holds_gen(b[1], 3) && holds_gen(b[2], 3));
+    tear_copies(b[1], 3, STM_UB_COPIES);        /* so its claim is written first */
+    stm_pool_open_opts o;
+    STM_ASSERT_OK(stm_sync_scan_roster(b, 2, NULL, &o, &auth));
+    STM_ASSERT(auth == 2u && o.device_count == 2u);
+    STM_ASSERT_OK(cut_open(&o, b, 2, 3, 0x1u));
+    STM_ASSERT(!holds_gen(b[0], 3) && holds_gen(b[1], 3));
+    /* Without device 1, a dead open of it goes on from the add's final. */
+    stm_bdev *const two[2] = { b[0], b[2] };
+    STM_ASSERT_OK(stm_sync_scan_roster(two, 2, NULL, &o, &auth));
+    STM_ASSERT(auth == 3u && o.device_count == 3u);
+    cut_open_before_removal(&o, b, 3, 3, UINT64_C(1) << 1);
+    STM_ASSERT(holds_gen(b[0], 4) && holds_gen(b[2], 4) && !holds_gen(b[1], 4));
+    STM_ASSERT(q4_root(b[0], 4) != q4_root(b[1], 3));
+    STM_ASSERT_OK(scan_says("every slot reads", b, 3, &slots, &auth));
+    STM_ASSERT(slots == 3u && auth == 4u);
+    for (uint64_t g = 3; g <= 4; g++) {
+        tear_copies(b[0], g, STM_UB_COPIES);
+        tear_copies(b[2], g, STM_UB_COPIES);
+    }
+    STM_ASSERT_ERR(scan_says("the slots of 3 and 4 damaged", b, 3, &slots, &auth),
+                   STM_EIO);
+    v5_close(3, b);
+}
+
+/* Four devices took the final of 3, acknowledged, and two lost their slot of it, with no
+ * damage above: the look at the gen above leaves the pick where the final stands, which
+ * may be more than the two show, and no commit is given up for the gen below. */
+STM_TEST(sync_multi_a_final_half_unread_is_not_stepped_down_from) {
+    stm_bdev *b[4] = {0};
+    v5_open("halffinal", 4, b);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = v5_sync(4, b, &p, &a);                           /* 1 */
+    uint64_t dp = 0, auth = 0;
+    size_t slots = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+    STM_ASSERT_OK(stm_sync_commit(s));                             /* 2, 3 */
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    tear_copies(b[0], 3, STM_UB_COPIES);
+    STM_ASSERT_OK(scan_says("one of four unread", b, 4, &slots, &auth));
+    STM_ASSERT(slots == 4u && auth == 3u);
+    tear_copies(b[1], 3, STM_UB_COPIES);
+    STM_ASSERT_ERR(scan_says("two of four unread", b, 4, &slots, &auth), STM_EIO);
+    v5_close(4, b);
+}
+
+/* Why it claims two. The session before it went on past the final at 3: its
+ * reservation of 4 on all three devices, its next final, of 5, on device 2 alone.
+ * Device 2 goes, the others' slots of 4 are damaged, and the two are at rest at 3. A
+ * dead open claims, frees what that final of 5 names, and dies before it has written
+ * any of device 2's removal. Device 2 comes back and device 1 goes: the open of the
+ * two mounts no block of that final. Whichever devices are there, none does: beside
+ * a claim of its own gen a final short of its quorum does not answer. */
+STM_TEST(sync_multi_an_open_at_rest_claims_over_a_final_it_cannot_see) {
+    stm_bdev *b[3] = {0};
+    v5_open("restf", 3, b);
+    stm_pool *p = NULL;
+    stm_alloc *a = NULL;
+    stm_sync *s = v5_sync(3, b, &p, &a);                           /* 1 */
+    uint64_t dp = 0, auth = 0;
+    size_t slots = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
+    STM_ASSERT_OK(stm_sync_commit(s));                             /* 2, 3 */
+    uint64_t of5 = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &of5));
+    STM_ASSERT(commit_failing_on(s, b, 3, 5, 0x3u) != STM_OK);     /* 4, 5 */
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    STM_ASSERT(!holds_gen(b[0], 5) && !holds_gen(b[1], 5) && holds_gen(b[2], 5));
+    for (size_t i = 0; i < 2; i++) tear_copies(b[i], 4, STM_UB_COPIES);
+    const uint64_t left = q4_root(b[2], 5);
+    stm_pool_open_opts o;
+    STM_ASSERT_OK(stm_sync_scan_roster(b, 2, NULL, &o, &auth));
+    STM_ASSERT_EQ(auth, 3u);
+    cut_open_before_removal(&o, b, 3, 4, UINT64_C(1) << 2);
+
+    for (size_t i = 0; i < 3; i++) device_again(b, i, true);
+    stm_bdev *const back[2] = { b[0], b[2] };
+    STM_ASSERT_OK(stm_sync_scan_roster(back, 2, NULL, &o, &auth));
+    reopen_pool(&o, &p, &a);
+    STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+    bool has = true, had = false;
+    STM_ASSERT_OK(stm_alloc_is_allocated(a, dp, &had));
+    STM_ASSERT_OK(stm_alloc_is_allocated(a, of5, &has));
+    STM_ASSERT(had && !has);
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+    for (size_t i = 0; i < 3; i++) device_again(b, i, false);
+
+    STM_ASSERT(holds_gen(b[0], 5) && holds_gen(b[1], 5) && !holds_gen(b[0], 6));
+    STM_ASSERT(q4_root(b[1], 5) != left && q4_root(b[2], 5) == left);
+    stm_bdev *const sets[4][3] = { { b[0], b[1], NULL }, { b[0], b[2], NULL },
+                                   { b[1], b[2], NULL }, { b[0], b[1], b[2] } };
+    for (size_t k = 0; k < 4; k++) {
+        STM_ASSERT_OK(scan_says("the final back", sets[k], k == 3 ? 3 : 2, &slots,
+                                &auth));
+        STM_ASSERT_EQ(auth, 5u);
+    }
+    /* Device 1's claim of 5 damaged too, with device 0 gone: no answer is right. */
+    tear_copies(b[1], 5, STM_UB_COPIES);
+    STM_ASSERT(scan_says("one claim of 5 damaged", sets[2], 2, &slots, &auth) != STM_OK);
+    v5_close(3, b);
 }
 
 /* The devices beside a pool, read by its open. One another pool has taken since is

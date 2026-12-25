@@ -283,7 +283,7 @@ QuorumN == (Cardinality(Devices) \div 2) + 1
 
 DevState == {"ONLINE", "FAULTED"}
 
-Phase == {"Idle", "Leveling", "Claiming", "Reserving", "Flushing", "Finalizing", "Published"}
+Phase == {"Idle", "Resting", "Leveling", "Claiming", "Reserving", "Flushing", "Finalizing", "Published"}
 
 (***************************************************************************)
 (* Content space. A content names a tree. Each commit attempt gets a     *)
@@ -612,6 +612,31 @@ TreeGen(auth) ==
             /\ g = 0 \/ AnyPossible(g, {})
             /\ \A g2 \in (g + 1)..auth : ~AnyPossible(g2, {})
 
+\* OPEN-BUGS (fa): the pool rests at gen a: a quorum of the devices holds, as read, a
+\* final of a, and what any shows one gen above is no final and names its tree, or none
+\* shows anything. So does then what may have been acknowledged there unseen: a final
+\* there follows a reservation confirmed at a, where this quorum holds the final. So the
+\* open passes over that gen; not where a device shows the gen two above or a quorum may
+\* stand unseen there, at another tree's final. It claims twice (RestTwice), at a + 1 and
+\* once that is confirmed at a + 2, and frees nothing before: a final a crashed session
+\* left at a + 2 on a device that is gone stands beside the second claim, and not a gen
+\* past the only one (quorum_rest_oneclaim_buggy.cfg). RestsNever: as before (fa).
+RestsAtFinal(a, hid, W) ==
+    LET top == NewestShown(W) IN
+    /\ Cardinality(Devices) > 1 /\ a > 0 /\ a \in {top - 1, top}
+    /\ a < top => \E h \in HidSets(a + 1, W) : UnseenPossible(a + 1, h)
+    /\ \E c \in HeldAt(a, hid) :
+          /\ IsFinal(c) /\ Cardinality(HoldersOf(a, hid, c)) >= QuorumN
+          /\ a < top => \A c2 \in HeldAt(top, Unread(top, W)) : Later(c2) /\ OneTree(c, c2)
+    /\ Cardinality(Unread(a + 2, W)) + Cardinality(Devices \ OnlineDevices) < QuorumN
+RestsNever(a, hid, W) == FALSE
+Rests(a, hid, W) == RestsNever(a, hid, W)
+\* It rests where it must, and it may where slots that hold nothing do not read either.
+RestChoices(a, hid, W) ==
+    IF ~Rests(a, hid, W) THEN {FALSE}
+    ELSE IF AnyPossible(a + 1, Unread(a + 1, W)) THEN {TRUE} ELSE {TRUE, FALSE}
+RestTwice == TRUE
+
 \* Vote 166: the open may take gen auth, hA the slots of auth it cannot
 \* read, when auth is the newest gen from ShownQuorumGen to LookTo at
 \* which a content could have been acknowledged (ShownQuorumGen when
@@ -622,7 +647,8 @@ TreeGen(auth) ==
 TakesGen(auth, hA, W) ==
     IF MountNewestPossible
     THEN /\ auth = ShownQuorumGen(W) \/ AnyPossible(auth, hA)
-         /\ \A g2 \in (auth + 1)..LookTo(W) : ~AnyPossible(g2, Unread(g2, W))
+         /\ \A g2 \in (auth + 1)..LookTo(W) :
+               ~AnyPossible(g2, Unread(g2, W)) \/ Rests(auth, hA, W)
     ELSE auth = ShownQuorumGen(W)
 
 \* (ej) It then mounts the tree of gen tg, hT the slots of tg it cannot
@@ -678,16 +704,21 @@ Mount ==
        /\ TakesGen(auth, hA, W)
        /\ ~Unsure(auth, hA)
        /\ MountMayTake(auth, W)
-       /\ auth + 1 <= MaxGen
-       /\ \E tg \in 0..auth : \E hid \in HidSets(tg, W) :
+       /\ \E rest \in RestChoices(auth, hA, W) :
+          \E tg \in 0..auth : \E hid \in HidSets(tg, W) :
+              /\ auth + (IF rest /\ RestTwice THEN 2 ELSE 1) <= MaxGen
               /\ TreeAt(auth, hA, tg, hid, W)
               /\ ~Unsure(tg, hid)
               /\ \E c \in HeldAt(tg, {}) \cup {0} :
                  \E ro \in IF LeansUnknown(auth, hid, c, W) THEN {TRUE, ~DeadOpens}
                           ELSE {FALSE} :
                    /\ MountPick(tg, hid, c)
-                   /\ mount_lost' = (mount_lost \/ auth < pub_gen \/ tg < pub_gen
-                                     \/ (tg = pub_gen /\ TreeOf(c) # pub_content))
+                   /\ mount_lost' =
+                          (mount_lost \/
+                           IF rest THEN \/ auth + 1 < pub_gen
+                                        \/ auth <= pub_gen /\ TreeOf(c) # pub_content
+                           ELSE \/ auth < pub_gen \/ tg < pub_gen
+                                \/ (tg = pub_gen /\ TreeOf(c) # pub_content))
                    /\ coord_commit_content' =
                           IF ro THEN coord_commit_content
                           ELSE IF ~Levels(tg, hid, c) THEN MountTree(tg, c)
@@ -696,12 +727,13 @@ Mount ==
                                           ELSE IF Levels(tg, hid, c) THEN auth
                                           ELSE auth + 1
                    /\ coord_phase' = IF ro THEN coord_phase
+                                     ELSE IF rest /\ RestTwice THEN "Resting"
                                      ELSE IF Levels(tg, hid, c) THEN "Leveling"
                                      ELSE "Claiming"
                    /\ mount_damaged' = (mount_damaged \/ (tg > 0 /\ TreeOf(c) \in damaged))
               /\ mount_wrong' = (mount_wrong \/
                                  IF MountNewestPossible
-                                 THEN auth < ContentAuthoritativeGen
+                                 THEN auth + (IF rest THEN 1 ELSE 0) < ContentAuthoritativeGen
                                  ELSE auth # AuthoritativeGen)
     /\ UNCHANGED <<damaged, dev_ring, dev_state, commits_done, retry_count,
                     next_content, fault_count, mounted, pub_gen, pub_content>>
@@ -724,7 +756,7 @@ AllTook == \A d \in OnlineDevices :
 \* device that holds it already is written again in the code, copy by copy
 \* after a flush and under two more: no change here but the flush, WriteBack.)
 WriteLevel(d) ==
-    /\ coord_phase = "Leveling"
+    /\ coord_phase \in {"Resting", "Leveling"}
     /\ dev_state[d] = "ONLINE"
     /\ dev_ring[d][coord_target_gen] # coord_commit_content
     /\ dev_ring' = [dev_ring EXCEPT ![d][coord_target_gen] = coord_commit_content]
@@ -733,11 +765,12 @@ WriteLevel(d) ==
                     next_content, fault_count, mounted, mount_wrong,
                     pub_gen, pub_content, mount_lost>>
 
-\* A quorum holds it: the claim, of its tree, one gen up.
+\* A quorum holds it: the claim, of its tree, one gen up; and where the pool rested,
+\* the first of two, which the second takes for its level.
 CheckLevelQuorum ==
-    /\ coord_phase = "Leveling"
+    /\ coord_phase \in {"Resting", "Leveling"}
     /\ Confirmed(coord_target_gen, coord_commit_content) /\ PhaseMayEnd
-    /\ coord_phase' = "Claiming"
+    /\ coord_phase' = IF coord_phase = "Resting" THEN "Leveling" ELSE "Claiming"
     /\ coord_target_gen' = coord_target_gen + 1
     /\ coord_commit_content' = TreeOf(coord_commit_content)
     /\ UNCHANGED <<damaged, mount_damaged, dev_ring, dev_state, commits_done, retry_count,
@@ -773,7 +806,7 @@ CheckClaimQuorum ==
 
 \* Too few devices online to take it: the open fails, nothing mounted.
 AbortClaim ==
-    /\ coord_phase \in {"Leveling", "Claiming"}
+    /\ coord_phase \in {"Resting", "Leveling", "Claiming"}
     /\ Cardinality(OnlineDevices) < QuorumN
     /\ coord_phase' = "Idle"
     /\ coord_target_gen' = 0
@@ -977,7 +1010,7 @@ Reconcile(d) ==
 
 \* A crash, of a mounted session or of an open mid-level or mid-claim.
 Crash ==
-    /\ mounted \/ coord_phase \in {"Leveling", "Claiming"}
+    /\ mounted \/ coord_phase \in {"Resting", "Leveling", "Claiming"}
     /\ coord_phase'          = "Idle"
     /\ coord_target_gen'     = 0
     /\ coord_commit_content' = 0

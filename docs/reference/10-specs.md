@@ -71,8 +71,8 @@ chapter as specs get wider cross-reference tables).
 | `slate.tla` | 9 | The slate daemon's synthetic files (`docs/SLATE-DESIGN.md`): `/version` only grows, events are dispatched in the order written (`EventFIFO`), and `connected`, the socket and each panel's path change together (`ConnectionAtomic`, `PanelPathConsistent`). | 153 distinct states | `slate_version_decrements_buggy.cfg`, `slate_event_reorder_buggy.cfg`, `slate_connection_split_buggy.cfg`, `slate_disconnect_keeps_path_buggy.cfg` |
 
 The live inventory is what `python3 tools/tlc-matrix.py lint` prints
-(2026-12-22: 445 cfgs over 58 modules, 169 clean and 276 mutants and
-witnesses; 51 HEAVY, 7 of them RELEASE). Each push runs every cfg but
+(2026-12-22: 466 cfgs over 63 modules, 177 clean and 289 mutants and
+witnesses; 52 HEAVY, 10 of them RELEASE). Each push runs every cfg but
 the HEAVY: a mutant must stop on its EXPECT line (run with the invariant it
 names and `TypeOK` alone, so the workers' order picks no other; a "fires X
 only" or "Y holds" in the table was measured by hand), a clean cfg must end
@@ -446,6 +446,35 @@ because the level puts it on a quorum first. The cfgs with `LevelLeans=FALSE` ha
 open of the builds before it, read-only there (`LeansAbove`, `LookToVotes`).
 `MountNotStuckDamaged`: gone, unread and damaged within the tolerance, the mount can
 pick. The `quorum_cut_dead*` cfgs ask it of the pair that fails (`TopsFailing`).
+`Rests` (OPEN-BUGS (fa)): the pick passes over the gen above a final a quorum holds
+where only that final's tree may stand there unseen, and the open claims twice. It is off
+here and on in `quorum_rest.tla`, whose starts are an acknowledged commit and what one or
+two sessions after it left, each write on any devices; any slots from that commit up may
+read back wrong, two at a time. `quorum_rest.cfg` (three devices) and `quorum_rest_two.cfg`
+(two, three slots at a time) hold `MountKeepsPublished`, `MountIntact` and `RestAnswers`,
+the open answering at rest. `quorum_rest_off_buggy`, the open before, fails `RestAnswers`;
+`quorum_rest_above_buggy`, which does not look two gens above, and
+`quorum_rest_any_buggy`, which rests on any content, fail `MountKeepsPublished`; one claim
+(`RestOnce`, `quorum_rest_oneclaim_buggy`) fails `MountIntact`. `roster_rest.tla` has the
+same over a scan, the commit a remove or a plain one: `roster_rest.cfg` (a pair out of
+three) and `roster_rest_three.cfg` (three, from one orphan final) hold, and a roster that
+rests on its own finals alone (`RestsOwn`, `roster_rest_own_buggy`) fails `RestAnswers`,
+one claim (`roster_rest_oneclaim_buggy`) `MountIntact`. `UnseenChange` (OPEN-BUGS
+(fc), (fd)): what stands unseen may be on a quorum of a roster one change away, which is
+half of an even roster's devices, at the gen asked and at the next. Two modules start from
+a change that was cut and that an open then went on from, any slots damaged since, and take
+no step: the scan of all the devices never answers the tree that open freed, and with one
+device damaged it answers. `roster_far.tla`: a pair adds a third (`FarKept`; 10,240 states);
+`roster_less.tla`: four remove one (`LessKept`; 16,384 states). Asked at the gen above a rest
+alone (`UnseenTop <- Unseen`, `roster_far_top_buggy`, `roster_less_top_buggy`) or at the gen
+taken alone (`UnseenRest <- Unseen`, `roster_far_rest_buggy`, `roster_less_rest_buggy`),
+each fails. A gen taken for what may stand there unseen is no answer, whatever shows
+there (`UnseenRefuses`): beside it the pair's own claim, cut, names the freed tree
+(`roster_far_claim_buggy`). In both modules every ring scans (`MaxHid = 0`), so the rule for
+one that does not, and for a device with no identity, has its tests alone; and `Before`
+sets a device aside that an add which was cut had brought, where the code, which asks for
+one the roster names as removed, counts it. `ubcopies_rest.tla` has the rest for the
+copies of a slot (below).
 `SettleTies` (OPEN-BUGS (ex)): a claim, a level and a reservation of one gen count as
 one content where they name one tree (`Alike`), and of contents that could each have
 been acknowledged a final is not the one beside one of those (`Tied`; 07-sb-sync,
@@ -603,6 +632,10 @@ device at each open.
 | `ubcopies_two_lap_retry.cfg` | two devices, a lap, a fault and a retry | holds, 169,185 states |
 | `ubcopies_two_retry.cfg` | the same without the lap: one failed final fails the commit | holds, 224,608 states |
 | `ubcopies_two_rewrite.cfg` | and a write of the same bytes can tear | holds, 396,071 states |
+| `ubcopies_rest.cfg` | three devices at rest, one slot of the next gen torn, any device out at each open; opens alone | holds, 10,251 states |
+| `ubcopies_rest_two.cfg` | two at rest, that slot of both torn | holds, 1,514 states |
+| `ubcopies_rest_off_buggy.cfg` | the two, by the pick before (fa) | `NeverStuck` fails at the start |
+| `ubcopies_rest_bare_buggy.cfg` | the three, resting only where nothing is shown at the next gen | `OneGone` fails |
 | `ubcopies_two_whole_buggy.cfg` | two devices, one with slots torn a lap ago: a final's four copies under one flush | `NeverStuck` fails |
 | `ubcopies_final_whole_buggy.cfg` | a final's four copies under one flush, on three devices | `OneGone` fails |
 | `ubcopies_claim_whole_buggy.cfg` | a claim's | `OneGone` fails |

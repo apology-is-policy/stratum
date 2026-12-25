@@ -109,7 +109,8 @@ typedef struct stm_sync stm_sync;
 typedef struct {
     /* Authoritative gen — the gen of the most recent committed final
      * UB with quorum. Includes mount-claim UBs (which advance auth
-     * by 1 without flushing data). 0 on a fresh handle before the
+     * by 1 without flushing data, or by 2: stm_sync_open_ex, a pool at
+     * rest). 0 on a fresh handle before the
      * first commit. */
     uint64_t auth_gen;
 
@@ -266,6 +267,10 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  *     holds another content, next to those that may hide a vote, then to the
  *     rest, two copies and a flush at a time (ubcopies.tla OpenOrder), and to
  *     none that takes writes once those left cannot make a quorum;
+ *   - passes over the gen above a final a quorum holds where slots or votes that do not
+ *     read could hide a content there (a pool at rest: it could only be of that final's
+ *     trees), and, writing, claims two gens then, the second once a quorum has the
+ *     first (quorum.tla Rests, OPEN-BUGS (fa));
  *   - writes a claim at authoritative_gen + 1 to every device not REMOVED
  *     or FAULTED, per the MountGenBump invariant (sync.tla). With quorum,
  *     auth_gen becomes the claim's gen and current_gen the claim's + 2.
@@ -494,7 +499,9 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
  *                than one gen past the answer's gen (a write no roster
  *                read takes); or none is accepted and a device was past
  *                one's pick. Hand in every device of the pool you have: a
- *                device no roster read names cannot vote.
+ *                device no roster read names cannot vote, and one an add
+ *                brought says, unreadable too, that a commit may stand on
+ *                it: left out, a tree that commit freed can be the answer.
  *   STM_ECORRUPT none is accepted and no device was past one, or a roster
  *                read names a device in two slots.
  *   otherwise    a roster's pick refused (stm_sync_open_ex's refusals:
