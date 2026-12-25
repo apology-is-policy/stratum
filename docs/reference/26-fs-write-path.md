@@ -280,10 +280,19 @@ round it makes for room, the commit after it finds what it was promised
 `fs_a_file_refused_a_place_takes_none_from_the_others`).
 
 A write outside a drain (a direct one, the record that a truncate cuts, a promote)
-has no such mark to lie behind: it takes the first gap that fits. What a device
-refused it therefore waits for a commit, as a freed block does, and the next try
-lies elsewhere (`fs_a_write_refused_by_a_bad_block_goes_elsewhere_next`). That is
-room that nothing buffered was promised: such a write reserves above the charges.
+has no such mark to lie behind: it takes the first gap that fits. The place that a
+device refused it therefore waits, as a freed block does, and the next try lies
+elsewhere (`fs_a_write_refused_by_a_bad_block_goes_elsewhere_next`). It is the first
+gap again after the second commit, whose sweep takes it, and refuses one more
+write then. That is room that nothing buffered was promised: such a write reserves
+above the charges.
+
+A device can also have no room itself, as a sparse image on a host that is full. That is
+no matter of the place, so the pieces of such a write are free at once, however often
+it is tried. It answers `STM_ENOSPC`, as the pool does, but what a device refused is no
+reason for the op to commit (`fs_reclaim_due`): the commit would write to that same
+device, and one that fails wedges the fs
+(`fs_what_a_full_host_refuses_brings_on_no_commit`).
 
 All of this takes a write that has answered to be over. A store that answers with an
 error and puts the bytes down later (a network's, below the device) could put them on

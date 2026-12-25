@@ -6362,6 +6362,14 @@ static void sync_alloc_free_reserved(stm_sync *s, stm_alloc *a, bool drain,
                  : stm_alloc_free(a, paddr, s->current_gen));
 }
 
+/* How often a device had no room for what this thread wrote outside a drain. */
+static _Thread_local uint64_t sync_device_full_here;
+
+uint64_t stm_sync_device_full_here(void)
+{
+    return sync_device_full_here;
+}
+
 /* Give back a reservation, the drain's or another's, that no record names; one
  * the allocator will not take back goes PENDING, as any freed range. That
  * includes one fenced on both sides: freed at once it would be a free run the
@@ -6538,6 +6546,11 @@ static uint64_t sync_allocs_sum(stm_sync *s, uint64_t gen,
 uint64_t stm_sync_pending_freed_by(stm_sync *s, uint64_t gen)
 {
     return sync_allocs_sum(s, gen, stm_alloc_pending_freed_by);
+}
+
+uint64_t stm_sync_pending_unrefused_by(stm_sync *s, uint64_t gen)
+{
+    return sync_allocs_sum(s, gen, stm_alloc_pending_unrefused_by);
 }
 
 uint64_t stm_sync_pending_free_blocks(stm_sync *s)
@@ -9626,7 +9639,7 @@ typedef struct {
     uint64_t      replicas[STM_EXTENT_MAX_REPLICAS];
     size_t        reserved_count;
     uint64_t      serial;        /* its ciphertext's, once sealed */
-    bool          refused;       /* by a device, as it was written */
+    bool          refused;       /* its place, by a device, as it was written */
 } sync_write_piece;
 
 /* Per-op write reservation, carried across the three phases. The DEK
@@ -9669,7 +9682,8 @@ static void sync_write_release(sync_write_reservation *res)
  * record names it, and the next write there seals under another
  * serial. But one that a device refused waits for a commit (PENDING):
  * the next write takes the first gap that fits, which would be the
- * same place, and be refused again. A drain has it back at once, since
+ * same place, and be refused again. Not so where the device had no room:
+ * that says nothing about the place. A drain has it back at once, since
  * its next place lies behind (stm_sync_drain_pass), and its bytes need
  * the room. The last goes first, as everywhere that gives several back:
  * each then joins the free run it was cut from, where a first one
@@ -9683,7 +9697,7 @@ static void sync_write_reserve_rollback(stm_sync *s,
         for (size_t j = 0; j < wp[k].reserved_count; j++) {
             stm_alloc *a = s->allocs[stm_paddr_device(wp[k].replicas[j])];
             if (wp[k].refused && !res->drain)
-                sync_alloc_free_reserved(s, a, false, wp[k].replicas[j]);
+                (void)stm_alloc_free_refused(a, wp[k].replicas[j], s->current_gen);
             else if (!sync_alloc_give_back(s, a, res->drain, wp[k].replicas[j]))
                 waits = true;
         }
@@ -9718,11 +9732,9 @@ static stm_status sync_write_reserve_piece_locked(stm_sync *s, bool netfree,
                                                   size_t tag_len,
                                                   sync_write_piece *pc)
 {
-    pc->total_bytes    = pc->len + tag_len;
-    pc->nblocks        = (pc->total_bytes + STM_UB_SIZE - 1u) / STM_UB_SIZE;
-    pc->reserved_count = 0;
-    pc->serial         = 0;
-    pc->refused        = false;
+    *pc = (sync_write_piece){ .off = pc->off, .len = pc->len };
+    pc->total_bytes = pc->len + tag_len;
+    pc->nblocks     = (pc->total_bytes + STM_UB_SIZE - 1u) / STM_UB_SIZE;
     for (size_t i = 0; i < n_replicas; i++) {
         stm_status rs = netfree
             ? stm_alloc_reserve_netfree(s->allocs[dev[i]], pc->nblocks, 0,
@@ -9786,9 +9798,7 @@ static stm_status sync_write_reserve_pieces_locked(stm_sync *s, bool netfree,
             return STM_ENOSPC;
         }
         sync_write_piece *pc = &res->many[res->n_pieces];
-        pc->off = at;
-        pc->reserved_count = 0;
-        pc->serial = 0;
+        *pc = (sync_write_piece){ .off = at };
         uint64_t got = 0;
         stm_status rs = sync_alloc_reserve_upto_locked(s, s->allocs[res->dev[0]],
                                                        netfree, want + 1u,
@@ -9976,7 +9986,8 @@ static stm_status sync_write_encrypt_store_piece(stm_sync *s,
             ws = sync_drain_store_apart(s, target_bdev, pc->replicas[i], cbuf,
                                         pc->total_bytes);
         if (ws != STM_OK) {
-            pc->refused = true;
+            pc->refused = ws != STM_ENOSPC;
+            if (ws == STM_ENOSPC && !res->drain) sync_device_full_here++;
             return ws;
         }
     }
@@ -12916,8 +12927,9 @@ static stm_status cas_chunk_intern_locked(
             s, plain, plain_len, paddrs, n_replicas,
             s->current_gen, out_hash);
     if (ws != STM_OK) {
+        if (ws == STM_ENOSPC) sync_device_full_here++;
         for (size_t j = 0; j < n_reserved; j++)
-            (void)stm_alloc_free(s->allocs[dev[j]], paddrs[j], s->current_gen);
+            (void)stm_alloc_free_refused(s->allocs[dev[j]], paddrs[j], s->current_gen);
         return ws;
     }
 
@@ -15390,8 +15402,8 @@ static stm_status scrub_lookup_now(stm_sync *s, const stm_extent_record *rec,
  * a FAULTED allocator and rejoin does not reconcile it, so its blocks are
  * given out again under the records naming them (an open defect of that
  * path, which harms every writer). Caller holds the pool's shared lock,
- * so no device changes state, and s->lock, without which no record is
- * dropped, nor what it names freed. */
+ * so no device changes state, and s->lock: what a record named goes PENDING,
+ * and only a commit, under s->lock, makes it free. */
 static bool scrub_target_owned_locked(stm_sync *s, uint64_t paddr,
                                       size_t total_bytes)
 {
@@ -15589,9 +15601,9 @@ sync_scrub_verify_cb(uint64_t paddr, void *ctx)
     }
 
     /* The second look, under s->lock: is the copy still the extent's
-     * write? A block that a record names leaves only with the record, and
-     * dropping one takes s->lock. (A reservation is given back without it,
-     * but no record names one.) A record looked up at the copy's coordinates that
+     * write? What a record named goes PENDING, whoever drops it, and only a
+     * commit, under s->lock, makes it free. (A reservation is free at once,
+     * but no record named it.) A record looked up at the copy's coordinates that
      * is another write, or none, answers OK: the copy's blocks are not
      * that extent's now. A record moved to other coordinates with its
      * blocks (a key shift, a reflink sibling still naming them) is

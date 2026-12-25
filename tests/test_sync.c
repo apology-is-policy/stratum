@@ -2859,6 +2859,83 @@ STM_TEST(sync_a_chunk_refused_waits_for_a_commit) {
     unlink(g_tmp_path);
 }
 
+/* Lets the write of data numbered `nth`, from 1, and those after it fail: of `full`, for
+ * want of room on the device. */
+typedef struct {
+    stm_bdev *d;
+    unsigned  nth;
+    bool      full;
+} pieces_break;
+
+static void pieces_stop(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    pieces_break *w = ctx;
+    (void)offset;
+    if (!is_write || len % 4096u == 0u || w->nth == 0u || --w->nth != 0u) return;
+    if (w->full) stm_bdev_inject_writes_thin(w->d, true);
+    else         stm_bdev_inject_write_range(w->d, 0, UINT64_MAX);
+}
+
+/* A write in pieces that fails gives every one back at once. Only a piece whose place the
+ * device refused waits for a commit, and not where the device had no room for it. */
+STM_TEST(sync_a_write_in_pieces_holds_back_one_place_refused) {
+    enum { GAP = 6, NTH = 3 };
+    static uint8_t buf[65536], got[65536];
+    for (size_t i = 0; i < sizeof buf; i++) buf[i] = (uint8_t)(i * 29u + i / 251u);
+    make_tmp("pieces_back");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+    make_fresh_pool(d, &a, &s, &pool);
+    uint64_t at[2] = { 0 };
+    for (unsigned i = 0; stm_alloc_reserve(a, GAP, 0, &at[i & 1u]) == STM_OK; i++)
+        if ((i & 1u) != 0u) STM_ASSERT_OK(stm_alloc_free(a, at[1], 1));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), 0u);
+    const uint64_t room = stm_alloc_data_free_blocks(a), full = stm_sync_device_full_here();
+
+    stm_extent_fail_next_put_for_test(stm_sync_extent_index(s), 1u, STM_ECORRUPT);
+    STM_ASSERT_ERR(stm_sync_write_extent(s, 1u, 9u, 0u, buf, sizeof buf), STM_ECORRUPT);
+    STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), 0u);
+    STM_ASSERT_EQ(stm_alloc_data_free_blocks(a), room);
+
+    for (unsigned thin = 0; thin < 2u; thin++) {
+        pieces_break w = { d, NTH, thin != 0u };
+        const stm_bdev_io_observer ob = { pieces_stop, &w };
+        stm_bdev_set_io_observer_for_test(d, &ob);
+        STM_ASSERT_ERR(stm_sync_write_extent(s, 1u, 9u, 0u, buf, sizeof buf),
+                       thin ? STM_ENOSPC : STM_EIO);
+        stm_bdev_set_io_observer_for_test(d, NULL);
+        stm_bdev_inject_writes_thin(d, false);
+        stm_bdev_inject_write_range(d, 0, 0);
+        STM_ASSERT_EQ(w.nth, 0u);
+        STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), (uint64_t)GAP);
+        STM_ASSERT_EQ(stm_sync_pending_unrefused_by(s, UINT64_MAX), 0u);
+        STM_ASSERT_EQ(stm_alloc_data_free_blocks(a), room - (uint64_t)GAP);
+        STM_ASSERT_EQ(stm_sync_device_full_here(), full + thin);
+    }
+
+    /* A drain's refusal is no op's. */
+    stm_bdev_inject_writes_thin(d, true);
+    stm_sync_drain_begin(s);
+    STM_ASSERT_ERR(stm_sync_write_extent(s, 1u, 9u, 0u, buf, sizeof buf), STM_ENOSPC);
+    stm_sync_drain_end(s);
+    stm_bdev_inject_writes_thin(d, false);
+    STM_ASSERT_EQ(stm_sync_device_full_here(), full + 1u);
+
+    STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 9u, 0u, buf, sizeof buf));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    stm_sync_dcache_drain_for_test(s);
+    for (size_t o = 0, n = 0; o < sizeof got; o += n) {
+        STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 9u, o, got + o, sizeof got - o, &n));
+        STM_ASSERT_TRUE(n != 0u);
+    }
+    STM_ASSERT_MEM_EQ(got, buf, sizeof got);
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 /* A record has room for so many serials and no more: the write past the last is refused,
  * and takes nothing. */
 STM_TEST(sync_a_write_past_the_last_serial_is_refused) {

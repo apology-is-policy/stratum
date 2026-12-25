@@ -172,6 +172,11 @@ rounds than it needs. Due are blocks that are pending
 without a reference (`stm_cas_unreferenced`): a deleted cold file's blocks are
 neither free nor pending until a commit's sweep takes the chunks out of the CAS
 index, so a round's first commit makes them pending and its second frees them.
+Of what is pending, the places that a device refused (`stm_alloc_free_refused`) are
+room to a try that the pool refused
+(`fs_the_places_a_device_refused_are_room_to_a_full_pool`), and not to one that a
+device had no room for: its own refusals would bring on commits into that device
+(`stm_sync_pending_unrefused_by`, 26-fs-write-path.md).
 With none of it due, the room may be held by what peers have buffered: an
 overwrite's old blocks are in use until its bytes are written out, and a small write
 into a hole is charged more blocks than its drain takes. So an op writes the buffer

@@ -1686,9 +1686,30 @@ STM_TEST(ex_reflink_rejects_whole_share_different_serial) {
     ex_test_idx_close(idx);
 }
 
+STM_TEST(ex_reflink_rejects_whole_share_in_another_order) {
+    /* The first block of a write is in its nonce. */
+    stm_extent_index *idx = ex_test_idx(0);
+    uint64_t r[2] = { 0xAA, 0xBB }, swapped[2] = { 0xBB, 0xAA };
+    stm_extent_piece pc;
+    memset(&pc, 0, sizeof pc);
+    pc.len = 4096u;
+    pc.paddrs = r;
+    pc.n_paddrs = 2u;
+    pc.serial = 7u;
+    uint64_t *dp = NULL;
+    size_t dn = 0;
+    STM_ASSERT_OK(stm_extent_overwrite_pieces(idx, 1, 1, &pc, 1u, 0, 0, &dp, &dn, NULL));
+    free(dp);
+    STM_ASSERT_ERR(stm_extent_reflink(idx, 1, 2, 0, 4096, swapped, 2, 0, 7u, 0,
+                                      1, 1, 0, 0), STM_EEXIST);
+    STM_ASSERT_OK(stm_extent_reflink(idx, 1, 2, 0, 4096, r, 2, 0, 7u, 0, 1, 1, 0, 0));
+    STM_ASSERT_OK(stm_extent_index_verify(idx));
+    ex_test_idx_close(idx);
+}
+
 /* What a mount asks of the records of one pool: those that name a block name the same
- * ones, and are one write in all that its nonce, key and additional data are made of; and
- * no two of a file overlap. */
+ * ones, the same one first, and are one write in all that its nonce, key and additional
+ * data are made of; and no two of a file overlap. */
 STM_TEST(ex_validate_refuses_records_that_share_a_block_and_differ) {
     enum { GEN, SERIAL, KEY, ORIGIN_DS, ORIGIN_INO, ORIGIN_OFF, FEWER, OTHER, SWAPPED, HOW };
     stm_extent_index *idx = ex_test_idx(9);
@@ -1719,9 +1740,8 @@ STM_TEST(ex_validate_refuses_records_that_share_a_block_and_differ) {
         if (how == OTHER) b.paddrs[1] = 0xCC;
         if (how == SWAPPED) { b.paddrs[0] = 0xBB; b.paddrs[1] = 0xAA; }
         STM_ASSERT_OK(stm_extent_put_for_test(idx, &b));
-        STM_ASSERT_EQ(stm_extent_index_verify(idx), how == SWAPPED ? STM_OK : STM_ECORRUPT);
-        STM_ASSERT_EQ(stm_extent_index_mount_validate(idx),
-                      how == SWAPPED ? STM_OK : STM_ECORRUPT);
+        STM_ASSERT_ERR(stm_extent_index_verify(idx), STM_ECORRUPT);
+        STM_ASSERT_ERR(stm_extent_index_mount_validate(idx), STM_ECORRUPT);
     }
     stm_extent_record c = a;                    /* of the first file, over its second half */
     c.off = 4096u;

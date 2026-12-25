@@ -286,13 +286,12 @@ Two residuals (Area F focused audit, P3, both v1.0-acceptable):
 ## Tests
 
 - **Stratum host** — `tests/test_fs.c::fs_io_transient_write_eio_flush_recovers`:
-  arms the posix backend's transient fault (`stm_bdev_inject_fail_after(bdev,
-  1)`) on the first extent write of a commit, asserts the commit fails + the fs
-  is **NOT wedged** + a retried commit succeeds + the 20 KiB file is
-  byte-intact. Non-vacuous: a wedge fails the not-wedged assertion; a dropped
-  buffer fails the byte-check. Pins the Layer-2 contract the bdev re-init
-  relies on. (The posix inject fires only on writes — 02-block.md — and is
-  transient by construction, so it models exactly a *recovered* bdev.)
+  a device that takes no write (`stm_bdev_inject_write_range`) fails the commit, and
+  the fs is **NOT wedged**; once it takes them again, a retried commit succeeds. One
+  write refused and no more (`stm_bdev_inject_fail_after(bdev, 1)`) fails no commit: the
+  drain writes the run again. The file is byte-intact after both. Non-vacuous: a wedge
+  fails the not-wedged assertion; a dropped buffer fails the byte-check. Pins the
+  Layer-2 contract the bdev re-init relies on.
 - **Thylacine kernel** — `kernel/test/test_dev9p.c::test_dev9p_write_read_propagate_errno`:
   a loopback responder returns `Rlerror(ENOSPC)` / `Rlerror(EIO)` for
   Twrite/Tread; asserts `dev9p.write` -> `-28` and `dev9p.read` -> `-5` (not the

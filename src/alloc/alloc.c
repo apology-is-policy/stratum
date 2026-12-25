@@ -79,6 +79,7 @@ struct pending_entry {
     uint64_t       length_blocks;
     uint64_t       free_gen;
     uint64_t       seq;             /* order it went PENDING, for barriers */
+    bool           refused;         /* a device would not write it, since the mount */
     pending_entry *next;
 };
 
@@ -906,6 +907,7 @@ static int alloc_pending_rebuild_cb(const void *key, size_t key_len,
     e->length_blocks = length_blocks;
     e->free_gen      = ctx->root_gen;
     e->seq           = (*ctx->seq_io)++;
+    e->refused       = false;
     e->next          = *ctx->head;
     *ctx->head       = e;
     *ctx->count_out  += 1;
@@ -1835,7 +1837,7 @@ uint64_t stm_alloc_avail_netfree_blocks(const stm_alloc *a)
 /* ========================================================================= */
 
 static stm_status alloc_free_range(stm_alloc *a, uint64_t paddr, uint64_t free_gen,
-                                   bool drain)
+                                   bool drain, bool refused)
 {
     if (!a) return STM_EINVAL;
     /* P5-3c: paddrs are device-tagged; reject paddrs from other
@@ -1907,6 +1909,7 @@ static stm_status alloc_free_range(stm_alloc *a, uint64_t paddr, uint64_t free_g
         new_entry->length_blocks = length;
         new_entry->free_gen      = free_gen;
         new_entry->seq           = a->pending_seq++;
+        new_entry->refused       = refused;
         new_entry->next          = a->pending_head;
         a->pending_head          = new_entry;
         a->pending_count++;
@@ -1923,12 +1926,17 @@ static stm_status alloc_free_range(stm_alloc *a, uint64_t paddr, uint64_t free_g
 
 stm_status stm_alloc_free(stm_alloc *a, uint64_t paddr, uint64_t free_gen)
 {
-    return alloc_free_range(a, paddr, free_gen, false);
+    return alloc_free_range(a, paddr, free_gen, false, false);
+}
+
+stm_status stm_alloc_free_refused(stm_alloc *a, uint64_t paddr, uint64_t free_gen)
+{
+    return alloc_free_range(a, paddr, free_gen, false, true);
 }
 
 stm_status stm_alloc_free_for_drain(stm_alloc *a, uint64_t paddr, uint64_t free_gen)
 {
-    return alloc_free_range(a, paddr, free_gen, true);
+    return alloc_free_range(a, paddr, free_gen, true, false);
 }
 
 stm_status stm_alloc_ref(stm_alloc *a, uint64_t paddr)
@@ -2108,20 +2116,31 @@ uint64_t stm_alloc_serial(const stm_alloc *a)
     return a ? a->serial : 0;
 }
 
-uint64_t stm_alloc_pending_freed_by(const stm_alloc *a, uint64_t gen)
+static uint64_t alloc_pending_by(const stm_alloc *a, uint64_t gen, bool refused)
 {
     if (!a) return 0;
     stm_alloc *ma = (stm_alloc *)a;
     pthread_mutex_lock(&ma->lock);
     uint64_t n = ma->pending_blocks;
-    if (gen != UINT64_MAX || ma->barriers || ma->n_pinned) {
+    if (gen != UINT64_MAX || !refused || ma->barriers || ma->n_pinned) {
         n = 0;
         for (const pending_entry *e = ma->pending_head; e; e = e->next)
-            if (e->free_gen <= gen && !alloc_held_locked(ma, e))
+            if (e->free_gen <= gen && (refused || !e->refused) &&
+                !alloc_held_locked(ma, e))
                 n += e->length_blocks;
     }
     alloc_unlock(ma);
     return n;
+}
+
+uint64_t stm_alloc_pending_freed_by(const stm_alloc *a, uint64_t gen)
+{
+    return alloc_pending_by(a, gen, true);
+}
+
+uint64_t stm_alloc_pending_unrefused_by(const stm_alloc *a, uint64_t gen)
+{
+    return alloc_pending_by(a, gen, false);
 }
 
 uint64_t stm_alloc_pending_unheld_blocks(const stm_alloc *a)

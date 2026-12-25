@@ -336,7 +336,7 @@ Overwrite(ds, ino, off, len, new_replicas, key_id) ==
 (* (allocator-fresh paddrs, disjoint from `used_paddrs`). The C impl        *)
 (* realizes the shrink by reading + decrypting the crossing extent's        *)
 (* plaintext, slicing to the kept prefix, allocating new replicas + a       *)
-(* fresh `(paddr_0, current_txg)` AEAD nonce, and re-encrypting; the old    *)
+(* fresh `(paddr_0, current_txg, serial)` nonce, and re-encrypting; the old *)
 (* replica paddrs flow through `dead_tree.tla::Drop` and back              *)
 (* to the allocator's free pool. Re-encrypting under a fresh nonce          *)
 (* prevents `(paddr, gen)` reuse — the original extent's full ciphertext    *)

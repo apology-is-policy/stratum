@@ -1188,7 +1188,7 @@ The Phase 2 crossing-extent flow:
 3. `stm_sync_write_extent_locked(rec.off, plain, prefix_len)` —
    reserves fresh paddrs from the allocator, encrypts the prefix
    under stm_ad_extent + dataset DEK at fresh
-   `(paddrs[0], current_gen)` AEAD nonce.
+   `(paddrs[0], current_gen, serial)` AEAD nonce.
 
 Inside `stm_sync_write_extent_locked`:
 - `cold_overlap_cb` pre-scan (P7-CAS-2) captures the cold
