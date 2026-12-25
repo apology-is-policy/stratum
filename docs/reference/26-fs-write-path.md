@@ -264,18 +264,24 @@ A device write that fails has used its nonce, so its blocks wait for a
 commit, while the bytes keep their whole charge. A pool that was full lost
 17 blocks for each 64 KiB run and each try, until the free blocks no longer
 held the charges and every commit answered `STM_ENOSPC` with the device long
-back. So the first drain that loses its blocks is the last of its generation:
-those after it, and any whose loss the free blocks could not bear, try their
-place first and lose nothing (`07-sb-sync.md`,
-`fs_an_outage_costs_one_run_however_often_a_drain_fails`). The metadata claims
+back. So the first drain whose device refuses its bytes is the last of its
+generation to lose them there: those after it, and any whose loss the free
+blocks could not bear, try their place first and pass it by where it takes
+nothing (`07-sb-sync.md`,
+`fs_an_outage_costs_one_run_however_often_a_drain_fails`). The next drain goes on
+behind it, so a bad patch of any length is walked past as long as something is
+free behind it (`fs_a_bad_patch_stops_no_commit`,
+`fs_a_bad_patch_stops_no_commit_of_a_full_pool`). The metadata claims
 are kept too: a drain that failed with none of the file's records changed
 gives its inode's IOU back what it spent (`fs_iou_unspent`), where each try
 used to claim it again. The one run lost left an entry in the allocator's tree;
-an insert claims more than its drains need, which holds it. What can still use
-the room up is a device that takes the trial and refuses the bytes after it,
-again and again, or memory that runs out between a write and its index step;
-and where all 4 places a drain tries stay bad on a pool with nothing to spare,
-nothing commits until one of them takes a write. The log names bytes that
+an insert claims more than its drains need, which holds it, and holds the first
+place a trial gives back too, where other writers have fenced it since. What can
+still use the room up is a device that takes the trial and refuses the bytes after
+it, again and again, a key pruned under a write, which loses its blocks at each of
+4 tries, or memory that runs out between a write and its index step. And where the
+metadata area has no room for one free run more, a drain stays at its place, and
+nothing commits until that takes a write. The log names bytes that
 cannot go out, once a generation (`write-held`, `22-ctl.md`), since no op's
 own answer says that nothing commits
 (`fs_buffered_bytes_go_out_after_a_device_refused_many_writes`).

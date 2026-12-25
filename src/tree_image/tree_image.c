@@ -377,11 +377,15 @@ static stm_status apply_key(stm_tree_image *im, const uint8_t *key)
     const void *val = NULL;
     size_t len = 0;
     stm_status s = im->src->record(im->owner, key, &val, &len);
-    if (s == STM_OK)
-        return stm_btree_engine_insert(im->eng, key, im->src->key_len, val, len);
-    if (s != STM_ENOENT) return s;
-    bool found = false;
-    return stm_btree_engine_delete(im->eng, key, im->src->key_len, &found);
+    bool there = s == STM_OK;
+    if (there)
+        s = stm_btree_engine_insert(im->eng, key, im->src->key_len, val, len);
+    else if (s == STM_ENOENT)
+        s = stm_btree_engine_delete(im->eng, key, im->src->key_len, &there);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (there) im->last_keys++;
+#endif
+    return s;
 }
 
 static stm_status put_new(void *ctx, const uint8_t *key)
@@ -514,7 +518,6 @@ stm_status stm_tree_image_flush(stm_tree_image *im, uint64_t gen,
     im->all        = false;
     im->open       = true;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    im->last_keys  = im->flight.n;
     im->last_nodes = im->fresh.n;
 #endif
     *out           = im->next;

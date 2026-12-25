@@ -172,6 +172,13 @@ struct stm_alloc {
     uint64_t       *whole_starts;
     size_t          whole_n, whole_cap;
 
+    /* Where the drain looks for a place until the next flush (stm_alloc_drain_pass):
+     * 0, or behind one that took no write. A range placed there leaves the free
+     * blocks in front of it as a run of their own. pass_open: such a run is admitted,
+     * and none stands; pass_start: the range that made the last, or 0. */
+    uint64_t        pass_from, pass_start;
+    bool            pass_open;
+
     /* Chunk 4e: in-RAM acceleration over the data-area tree's set of
      * entry start_blocks (both ALLOCATED + PENDING). Lazy rebuild —
      * reserve/commit invalidate; the next query rebuilds under
@@ -1145,12 +1152,16 @@ typedef struct {
     uint64_t cursor;
     uint64_t data_last;     /* inclusive */
     uint64_t hint_start;    /* 0 if none */
+    uint64_t from;          /* 0, or where the search starts */
+    bool     may_cut;       /* also inside a gap, whose front becomes a run */
     bool     found;
     uint64_t found_start;
     uint64_t found_len;
-    bool     found_whole;   /* the range is all of its gap */
+    bool     found_whole;   /* the range is all of its gap, or of its rest */
     bool     have_spare;    /* a gap 1 block longer than nblocks */
     uint64_t spare_start;
+    bool     cut;           /* the range found leaves the front of its gap */
+    bool     spare_cut;     /* so does the spare */
     bool     saw_bad_entry; /* R7b P1-3: malformed tree entry observed */
 } reserve_ctx;
 
@@ -1205,6 +1216,22 @@ static bool reserve_gap_fits(reserve_ctx *ctx, uint64_t start, uint64_t len)
     return false;
 }
 
+/* The same for a search that starts at ctx->from: of a gap that lies across it
+ * only the rest behind it is seen, and only where the front may become a run of
+ * its own (never of 1 block). */
+static bool reserve_gap_from(reserve_ctx *ctx, uint64_t start, uint64_t len)
+{
+    uint64_t front = ctx->from > start ? ctx->from - start : 0u;
+    if (front == 1u) front = 2u;
+    if (front >= len || (front != 0u && !ctx->may_cut)) return false;
+    const bool had_spare = ctx->have_spare;
+    const bool fits = reserve_gap_fits(ctx, start + front, len - front);
+    if (front != 0u && ctx->have_spare && !had_spare) ctx->spare_cut = true;
+    if (!fits) return false;
+    ctx->cut = front != 0u;
+    return true;
+}
+
 static int reserve_scan_cb(const void *key, size_t key_len,
                             const void *value, size_t value_len,
                             void *ctx_)
@@ -1224,7 +1251,7 @@ static int reserve_scan_cb(const void *key, size_t key_len,
     (void)refcount;   /* PENDING (refcount=0) entries still occupy space */
 
     if (start > ctx->cursor &&
-        reserve_gap_fits(ctx, ctx->cursor, start - ctx->cursor)) {
+        reserve_gap_from(ctx, ctx->cursor, start - ctx->cursor)) {
         ctx->found = true;
         return 1;
     }
@@ -1268,6 +1295,29 @@ static uint64_t alloc_avail_locked(const stm_alloc *a)
     return alloc_room_locked(a, ALLOC_ORDINARY);
 }
 
+/* The first place of the data area that takes the request, or none. */
+static stm_status reserve_find_locked(stm_alloc *a, reserve_ctx *ctx)
+{
+    stm_status s = stm_btree_scan(a->tree, NULL, 0, NULL, 0,
+                                      reserve_scan_cb, ctx);
+    if (s != STM_OK) return s;
+    if (ctx->saw_bad_entry) return STM_ECORRUPT;
+
+    /* The tail region [cursor, data_last + 1) is a gap like the others.
+     * cursor <= data_last is checked first, so the length cannot wrap. */
+    if (!ctx->found && ctx->cursor <= ctx->data_last &&
+        reserve_gap_from(ctx, ctx->cursor, ctx->data_last - ctx->cursor + 1u))
+        ctx->found = true;
+    if (!ctx->found && ctx->have_spare && ctx->room > ctx->nblocks) {
+        ctx->found       = true;
+        ctx->found_start = ctx->spare_start;
+        ctx->found_len   = ctx->nblocks + 1u;
+        ctx->found_whole = true;
+        ctx->cut         = ctx->spare_cut;
+    }
+    return STM_OK;
+}
+
 /* Reserve `nblocks` (up to that many, with `upto`) of class `cls`; the
  * length taken in *out_got. */
 static stm_status alloc_take_or_peek(stm_alloc *a, uint64_t nblocks,
@@ -1300,7 +1350,7 @@ static stm_status alloc_take_or_peek(stm_alloc *a, uint64_t nblocks,
         }
     }
 
-    reserve_ctx ctx = {
+    const reserve_ctx front = {
         .nblocks       = nblocks,
         .upto          = upto,
         .first_fit     = first_fit,
@@ -1308,35 +1358,22 @@ static stm_status alloc_take_or_peek(stm_alloc *a, uint64_t nblocks,
         .cursor        = a->data_first_block,
         .data_last     = a->data_last_block,
         .hint_start    = hint_start,
-        .found         = false,
-        .found_start   = 0,
-        .found_len     = 0,
-        .have_spare    = false,
-        .spare_start   = 0,
-        .saw_bad_entry = false,
     };
-
-    stm_status s = stm_btree_scan(a->tree, NULL, 0, NULL, 0,
-                                      reserve_scan_cb, &ctx);
+    reserve_ctx ctx = front;
+    if (cls == ALLOC_DRAIN) {
+        ctx.from    = a->pass_from;
+        ctx.may_cut = a->pass_open;
+    }
+    stm_status s = reserve_find_locked(a, &ctx);
+    /* Nothing behind what was passed by: what lies there is all there is. A request
+     * for one longer run says so instead: its caller can have pieces from behind. */
+    if (s == STM_OK && !ctx.found && ctx.from != 0u && (upto || nblocks <= 2u)) {
+        ctx = front;
+        s = reserve_find_locked(a, &ctx);
+    }
     if (s != STM_OK) {
         alloc_unlock(a);
         return s;
-    }
-    if (ctx.saw_bad_entry) {
-        alloc_unlock(a);
-        return STM_ECORRUPT;
-    }
-
-    /* The tail region [cursor, data_last + 1) is a gap like the others.
-     * cursor <= data_last is checked first, so the length cannot wrap. */
-    if (!ctx.found && ctx.cursor <= ctx.data_last &&
-        reserve_gap_fits(&ctx, ctx.cursor, ctx.data_last - ctx.cursor + 1u))
-        ctx.found = true;
-    if (!ctx.found && ctx.have_spare && room > nblocks) {
-        ctx.found       = true;
-        ctx.found_start = ctx.spare_start;
-        ctx.found_len   = nblocks + 1u;
-        ctx.found_whole = true;
     }
 
     if (!ctx.found) {
@@ -1384,6 +1421,10 @@ static stm_status alloc_take_or_peek(stm_alloc *a, uint64_t nblocks,
     a->allocated_blocks += ctx.found_len;   /* new refcount=1 range enters allocated */
     a->allocated_ranges += 1;
     if (cls == ALLOC_DRAIN) a->drain_inflight += ctx.found_len;
+    if (ctx.cut) {
+        a->pass_open  = false;
+        a->pass_start = ctx.found_start;
+    }
 
     /* P5-3c: stamp this alloc's device_id into the top 16 bits of
      * the returned paddr. Callers that dereference this paddr (bdev
@@ -1563,9 +1604,11 @@ static stm_status alloc_unreserve(stm_alloc *a, uint64_t paddr, bool drain,
     const uint64_t start = stm_paddr_offset(paddr);
     size_t whole = 0;
     while (whole < a->whole_n && a->whole_starts[whole] != start) whole++;
-    if (joining) {
+    const bool cut = a->pass_start != 0u && a->pass_start == start;
+    bool left = true;
+    if (joining || cut) {
         uint64_t end = start + (uint64_t)length;
-        bool left = true, right = true;
+        bool right = true;
         if (start > a->data_first_block)
             s = alloc_block_taken_locked(a, start - 1u, &left);
         if (s == STM_OK && end <= a->data_last_block)
@@ -1574,7 +1617,7 @@ static stm_status alloc_unreserve(stm_alloc *a, uint64_t paddr, bool drain,
             alloc_unlock(a);
             return s;
         }
-        if (left && right && whole == a->whole_n) {
+        if (joining && left && right && whole == a->whole_n) {
             alloc_unlock(a);
             return STM_EBUSY;
         }
@@ -1583,6 +1626,12 @@ static stm_status alloc_unreserve(stm_alloc *a, uint64_t paddr, bool drain,
     if (s != STM_OK) {
         alloc_unlock(a);
         return s;
+    }
+    /* One again with the front it was cut from, unless that was taken since: then
+     * the run admitted for the cut is used. */
+    if (cut && !left) {
+        a->pass_open  = true;
+        a->pass_start = 0u;
     }
     /* A shorter range that starts here next is no whole run. */
     if (whole < a->whole_n) a->whole_starts[whole] = a->whole_starts[--a->whole_n];
@@ -1636,6 +1685,20 @@ stm_status stm_alloc_reserve_netfree(stm_alloc *a, uint64_t nblocks,
                                      uint64_t *out_paddr)
 {
     return alloc_reserve(a, nblocks, hint_paddr, out_paddr, ALLOC_NETFREE);
+}
+
+bool stm_alloc_drain_pass(stm_alloc *a, uint64_t paddr, bool admitted)
+{
+    if (!a || stm_paddr_device(paddr) != a->device_id) return false;
+    pthread_mutex_lock(&a->lock);
+    const bool ok = admitted || a->pass_open;
+    if (ok) {
+        a->pass_from  = stm_paddr_offset(paddr);
+        a->pass_start = 0u;
+        a->pass_open  = true;
+    }
+    alloc_unlock(a);
+    return ok;
 }
 
 void stm_alloc_set_guarded(stm_alloc *a, bool guarded)
@@ -2146,6 +2209,8 @@ stm_status stm_alloc_flush(stm_alloc *a, uint64_t committed_gen,
         return STM_EINVAL;
     }
     a->whole_n = 0;
+    a->pass_from = a->pass_start = 0u;
+    a->pass_open = false;
     stm_status s = alloc_sweep_locked(a, committed_gen, leave);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (s == STM_OK) alloc_check_counters_locked(a, "commit");
