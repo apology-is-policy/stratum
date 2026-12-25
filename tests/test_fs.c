@@ -1535,7 +1535,7 @@ STM_TEST(fs_io_transient_write_eio_flush_recovers) {
     STM_ASSERT_OK(stm_fs_commit(fs));
 
     /* One write refused and no more, the file's extent write: the same
-     * commit writes the run elsewhere. */
+     * commit writes the run again. */
     for (uint64_t off = 0; off < LEN; off += (uint64_t)sizeof chunk) {
         for (uint64_t i = 0; i < sizeof chunk; i++)
             chunk[i] = (uint8_t)((off + i) & 0xFF);
@@ -12508,7 +12508,7 @@ STM_TEST(fs_drain_whose_index_insert_fails_corrupt_keeps_the_run) {
     STM_ASSERT_OK(stm_fs_fsync(fs, 1, inos[0], NULL));
     x6_dirty(fs, inos, 0, 1, 'n');
     stm_bdev_inject_fail_after(stm_fs_bdev_for_test(fs), 1);
-    STM_ASSERT_OK(stm_fs_commit(fs));       /* the device refused: elsewhere */
+    STM_ASSERT_OK(stm_fs_commit(fs));       /* the device refused: again */
     STM_ASSERT_EQ(stm_bdev_inject_fired_count(stm_fs_bdev_for_test(fs)), 1u);
     x6_dirty(fs, inos, 0, 1, 'm');
     stm_extent_fail_next_put_for_test(

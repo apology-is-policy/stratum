@@ -943,11 +943,13 @@ at least 1 block of data, so a mirror spends at most 3 blocks per block
 of data on any device. When the probe finds no run of 2 blocks, or none
 shorter than the piece it refused, the write fails. The room is checked
 before every piece, so a write refused for want of room, not of a run,
-takes no piece. A rollback gives every piece back free at once
+takes no piece. A rollback gives a piece back free at once
 (`stm_alloc_unreserve_joining`), written to or not: no record names it, and
 the next write there is sealed under a serial of its own (`write_serial`,
-`01-crypto.md`). A piece that others have fenced in on both sides meanwhile
-goes PENDING instead, since it would be a free run that the commit did not
+`01-crypto.md`). A piece that a device refused goes PENDING, unless it is a
+drain's: free, it would be the first gap that the next write takes. A drain's
+that others have fenced in on both sides meanwhile
+goes PENDING too, since it would be a free run that the commit did not
 count: it costs its blocks until a commit, and an entry in the allocator's
 tree that no claim names (`stm_sync_drain_spent`).
 

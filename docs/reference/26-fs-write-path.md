@@ -266,8 +266,8 @@ A failed drain must leave the next one its room, or no commit ever follows: the
 bytes keep their whole charge, and a commit is what brings freed blocks back. A
 full pool that lost 17 blocks for each 64 KiB run and each try would end with its
 free blocks below the charges, and every commit answer `STM_ENOSPC` with the
-device long back. So a place that a device refuses costs nothing. Its blocks are
-free again at once, those of pieces that landed too, and those of a write that the
+device long back. So a place that a device refuses a drain costs nothing. Its blocks
+are free again at once, those of pieces that landed too, and those of a write that the
 index then refused: each data write is sealed under a serial of its own, and the
 next one there repeats no nonce (`01-crypto.md`). Nothing is rationed for it.
 Whatever drains and fails, and how often, a halt, a commit, an op's flush or the
@@ -278,6 +278,22 @@ round it makes for room, the commit after it finds what it was promised
 `fs_what_an_index_step_refuses_costs_no_room`), and no other file waits for it
 (`fs_a_run_a_device_refuses_keeps_no_other_files_flush_waiting`,
 `fs_a_file_refused_a_place_takes_none_from_the_others`).
+
+A write outside a drain (a direct one, the record that a truncate cuts, a promote)
+has no such mark to lie behind: it takes the first gap that fits. What a device
+refused it therefore waits for a commit, as a freed block does, and the next try
+lies elsewhere (`fs_a_write_refused_by_a_bad_block_goes_elsewhere_next`). That is
+room that nothing buffered was promised: such a write reserves above the charges.
+
+All of this takes a write that has answered to be over. A store that answers with an
+error and puts the bytes down later (a network's, below the device) could put them on
+blocks that have a new owner: the next read of those answers `STM_EBADTAG`, and a
+mirror's other half serves them.
+
+A refused place is first written again, the same bytes in shorter writes of 64 KiB. Where
+all of those go through, the run stands there: a device that refuses only long writes
+still takes every commit (`fs_a_device_that_takes_only_short_writes_loses_no_drain`).
+Else they say where the place is refused.
 
 One drain is meant to get past a bad patch, since an unmount has only one, and
 all that was not committed goes with it. A run that a place refused is offered

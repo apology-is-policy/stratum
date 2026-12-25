@@ -630,7 +630,7 @@ layout changes.
   drop-only (drops fully-past-truncation extents). Production
   partial-shrink semantics live one layer up at
   `stm_sync_truncate`, which read+decrypt+re-encrypts the kept
-  prefix under fresh `(paddr_0, current_gen)` AEAD nonce before
+  prefix under a fresh `(paddr_0, current_gen, serial)` AEAD nonce before
   delegating to `stm_extent_truncate` for the past-extent drop. The
   spec model is in `extent.tla::Truncate` (P7-9 refinement);
   `NoOverlapWithinIno` holds across both branches.
@@ -695,7 +695,7 @@ unrelated to the index API and stays separate.
       extent's full replica set.
 - [x] **P7-9 partial-extent shrink** at `stm_sync_truncate`:
       crossing extent is read+decrypted, kept prefix re-encrypted
-      under fresh `(paddr_0, current_gen)` AEAD nonce, original
+      under a fresh `(paddr_0, current_gen, serial)` AEAD nonce, original
       drops via the COW overwrite path (each replica gets an entry
       or is freed, as a snapshot names it or not). Spec refinement in
       `extent.tla::Truncate` adds a second branch for the

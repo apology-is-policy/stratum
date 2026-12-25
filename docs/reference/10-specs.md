@@ -995,7 +995,8 @@ Spec-to-code: `src/alloc/alloc.c::stm_alloc_set_device_id` +
 ### `data_nonce.tla` — a serial for each data write
 
 - `NonceOnce` — no nonce is sealed under twice, though a refused write's
-  block is free again at once, in the same generation.
+  block is free again at once, in the same generation (the code keeps those of a
+  write outside a drain until a commit, which is one of the model's behaviours).
 - `Opens`, `OpensAfterCrash` — a record's block holds what was sealed under
   that record's nonce, for the live records and for those of the last commit.
 

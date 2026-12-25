@@ -805,7 +805,7 @@ Per COLD extent at `(ds, ino, off)`:
 2. Reserve fresh HOT paddrs from the allocator (one per
    replica per the pool's redundancy profile).
 3. Resolve the dataset's CURRENT DEK + key_id; AEAD-encrypt
-   the SAME plaintext under the new `(paddrs[0], write_gen)`
+   the SAME plaintext under the new `(paddrs[0], write_gen, serial)`
    nonce + stm_ad_extent, write_gen being the gen the
    reservation was made in.
 4. `bdev_write` the ciphertext+tag to every fresh replica.

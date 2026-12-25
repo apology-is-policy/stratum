@@ -3629,6 +3629,18 @@ STM_TEST(sync_multi_a_mirrors_drain_starts_at_the_front_again) {
     teardown_mirror_pool(bds, as, pool, s);
 }
 
+typedef struct { stm_bdev *d; unsigned nth; } mm_breaks;
+
+/* From the nth write on the device takes none. */
+static void mm_break(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    mm_breaks *w = ctx;
+    (void)offset;
+    (void)len;
+    if (is_write && w->nth != 0u && --w->nth == 0u)
+        stm_bdev_inject_write_range(w->d, 0, UINT64_MAX);
+}
+
 /* The pieces of a run that a device refused are free again, those that landed too. */
 STM_TEST(sync_multi_a_drain_gives_back_every_piece_of_a_run_refused) {
     enum { GAP = 6 };
@@ -3647,10 +3659,14 @@ STM_TEST(sync_multi_a_drain_gives_back_every_piece_of_a_run_refused) {
     const uint64_t free0 = stm_alloc_data_free_blocks(as[0]),
                    free1 = stm_alloc_data_free_blocks(as[1]);
     for (unsigned nth = 1; nth < 4u; nth++) {
-        stm_bdev_inject_fail_after(bds[1], nth);
+        mm_breaks w = { bds[1], nth };
+        const stm_bdev_io_observer ob = { mm_break, &w };
+        stm_bdev_set_io_observer_for_test(bds[1], &ob);
         stm_sync_drain_begin(s);
         STM_ASSERT_ERR(stm_sync_write_extent(s, 1, 9u, 0, buf, sizeof buf), STM_EIO);
         stm_sync_drain_end(s);
+        stm_bdev_set_io_observer_for_test(bds[1], NULL);
+        stm_bdev_inject_write_range(bds[1], 0, 0);
         STM_ASSERT_EQ(stm_sync_drain_spent(s), 0u);
         STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), 0u);
         STM_ASSERT_EQ(stm_alloc_data_free_blocks(as[0]), free0);
@@ -3691,10 +3707,11 @@ STM_TEST(sync_multi_a_drain_counts_the_pieces_that_peers_fenced_in) {
         mm_fence w[2] = { { .a = as[0] }, { .a = as[1], .at = how != BOTH } };
         const stm_bdev_io_observer ob[2] = { { mm_fence_in, &w[0] }, { mm_fence_in, &w[1] } };
         for (unsigned d = 0; d < 2u; d++) stm_bdev_set_io_observer_for_test(bds[d], &ob[d]);
-        stm_bdev_inject_fail_after(bds[1], 1);
+        stm_bdev_inject_write_range(bds[1], 0, UINT64_MAX);
         stm_sync_drain_begin(s);
         STM_ASSERT_ERR(stm_sync_write_extent(s, 1, 9u, 65536u, buf, sizeof buf), STM_EIO);
         stm_sync_drain_end(s);
+        stm_bdev_inject_write_range(bds[1], 0, 0);
         for (unsigned d = 0; d < 2u; d++) stm_bdev_set_io_observer_for_test(bds[d], NULL);
         /* A gap holds five blocks of data: three gaps and a piece of one. */
         STM_ASSERT_EQ(stm_sync_drain_spent(s), how == PIECES ? 4u : 1u);

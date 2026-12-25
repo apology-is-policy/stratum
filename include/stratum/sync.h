@@ -2676,7 +2676,7 @@ stm_status stm_sync_recv_cold_chunk_release(
  *   2. Reserve fresh paddrs across the pool's redundancy profile
  *      from the allocator.
  *   3. AEAD-encrypt the SAME plaintext under the new (paddr_0,
- *      write_gen) nonce + stm_ad_extent + the dataset's CURRENT
+ *      write_gen, serial) nonce + stm_ad_extent + the dataset's CURRENT
  *      DEK; replicate the ciphertext+tag bytewise to every replica.
  *      write_gen is the gen the reservation was made in; the HOT
  *      record is stamped with it.
@@ -2915,10 +2915,9 @@ stm_status stm_sync_promote_policy_collect(stm_sync *s,
  * may have been written again and its blocks given to another extent
  * by two commits, so it answers only "every replica verified". Any
  * other result is judged again under `sync->lock`, without which no
- * block becomes free (a commit sweeps freed blocks, and an unwritten
- * reservation is given back, only under it): the record at the copy's
+ * record is dropped, nor what it names freed: the record at the copy's
  * (dataset, ino, offset), by the lock-free lookup, must be the copy's
- * write -- the same blocks, generation, length, key and origin --
+ * write -- the same blocks, generation, serial, length, key and origin --
  * else the cb answers OK, the copy's blocks not being that extent's
  * now. A record moved with its blocks to other coordinates (a key
  * shift, a reflink sibling) is judged at them on a later pass. An

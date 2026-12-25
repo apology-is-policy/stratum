@@ -5958,7 +5958,7 @@ static void o1b_acct_case(int mode)
         STM_ASSERT_ERR(rc, STM_EIO);
         STM_ASSERT_EQ(h.calls, 0);
         STM_ASSERT_EQ(a1, a0);
-        STM_ASSERT_EQ(p1, p0);
+        STM_ASSERT_EQ(p1, p0 + NB);    /* a device refused them: the next try lies elsewhere */
         break;
     }
     STM_ASSERT_OK(stm_fs_commit(sp.fs));
