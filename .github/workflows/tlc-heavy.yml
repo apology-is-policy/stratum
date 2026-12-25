@@ -1,93 +1,78 @@
-# TLC on each HEAVY cfg in specs/ (a cfg too slow for every push; see
-# tools/tlc-matrix.py), one job a cfg: to its end, or for a RELEASE cfg (too
-# slow for a job) TLC's random simulation for the job's time, which the
-# release then runs to its end. Weekly on main; by hand; or on a push
-# to tlc-heavy/<name>, to hear what a branch's heavy cfgs say before it lands
-# (a dispatch needs the workflow on main already, a push does not).
-name: tlc-heavy
-
+# THROWAWAY: not to land.
+name: planted-faults
 on:
-  schedule:
-    - cron: '17 3 * * 0'
-  workflow_dispatch:
   push:
     branches: ['tlc-heavy/**']
-
 jobs:
-  matrix:
-    name: TLC heavy / matrix
+  test:
+    name: ${{ matrix.g.name }}
     runs-on: ubuntu-24.04
-    outputs:
-      cfgs: ${{ steps.m.outputs.cfgs }}
-      count: ${{ steps.m.outputs.count }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: every cfg has a module and well-formed EXPECT and HEAVY lines
-        run: python3 tools/tlc-matrix.py lint
-
-      - id: m
-        name: the HEAVY cfgs
-        run: |
-          m=$(python3 tools/tlc-matrix.py heavy)
-          echo "cfgs=$m" >> "$GITHUB_OUTPUT"
-          echo "count=$(echo "$m" | jq '.include | length')" >> "$GITHUB_OUTPUT"
-
-  tlc:
-    name: TLC heavy / ${{ matrix.cfg }}${{ matrix.mode == 'simulate' && ' (simulated)' || '' }}
-    needs: matrix
-    if: needs.matrix.outputs.count != '0'
-    runs-on: ubuntu-24.04
-    # GitHub's limit for a job. A cfg that needs longer carries a RELEASE
-    # line: simulated here, run to its end before each release.
-    timeout-minutes: 360
+    timeout-minutes: 340
     strategy:
       fail-fast: false
-      # Hours a job: at most ten at once, so the account's other runs
-      # (every push's CI) still find runners.
-      max-parallel: 10
-      matrix: ${{ fromJSON(needs.matrix.outputs.cfgs) }}
+      max-parallel: 8
+      matrix:
+        g: [{"name": "qmut-control", "table": "qmut", "names": "unchanged"}, {"name": "qmut-00", "table": "qmut", "names": "a-drain-that-fails-wedges a-round-commits-over-a-failed-drain a-chunk-without-reference-is-not-due after-anothers-commit-one-try a-cut-is-not-admitted a-run-is-never-passed-by the-last-drains-trial-counts a-cut-given-back-stays-used a-front-taken-is-free a-front-of-one-block a-commit-keeps-the-mark a-longer-run-starts-at-the-front nothing-behind-is-nothing a-spare-is-no-cut a-gap-is-cut-unasked a-key-put-back-counts the-end-of-the-machine-is-as-any every-drain-after-it-is-the-last the-unmounts-drain-is-as-any"}, {"name": "qmut-01", "table": "qmut", "names": "a-record-written-is-written-again a-drain-ends-where-a-record-changed the-steps-never-double a-second-lap-steps-too a-range-written-keeps-the-row a-range-written-is-not-told no-mark-without-a-cut exact-only-behind a-load-keeps-the-mark an-abort-keeps-the-mark a-tree-written-anew-counts-its-keys what-came-before-anew-counts a-tree-written-anew-counts-its-nodes a-loss-is-not-told the-last-drains-loss-counts a-fenced-place-stays-in-flight a-drains-free-is-as-any any-free-is-the-drains a-later-lap-goes-place-by-place"}, {"name": "qmut-02", "table": "qmut", "names": "every-lap-is-as-long a-new-row-keeps-the-step a-new-row-keeps-the-lap what-the-last-drain-loses-is-not-admitted a-loss-in-pieces-is-one a-gone-device-is-asked-for-every-file a-second-loss-ends-no-pass the-last-place-ends-no-pass every-loss-is-the-generations-first the-generations-first-loss-is-asked-for the-first-loss-is-forgotten what-a-part-left-is-not-given-back the-unmount-ends-at-a-refused-claim a-read-that-fails-ends-no-pass a-write-flushes-as-a-commit a-write-asks-no-more-after-a-flush-that-failed a-flush-is-told-of-no-room a-round-does-not-say-what-it-met a-row-from-the-end-is-kept"}, {"name": "qmut-03", "table": "qmut", "names": "the-rows-first-place-begins-it-anew the-end-is-not-told a-bucket-goes-on a-promotes-first-part-goes-back-first a-promoted-record-has-no-serial promoted-pieces-have-no-serial a-cold-record-may-have-a-serial a-cold-record-may-have-blocks a-serial-may-be-too-long-for-its-record sharers-may-differ-in-their-generation sharers-may-differ-in-their-key sharers-may-differ-in-their-origins-dataset sharers-may-differ-in-their-origins-file sharers-may-differ-in-their-origins-offset a-share-may-have-another-serial a-scrub-takes-another-serial-for-the-same sharers-may-differ-in-their-serial a-record-with-another-serial-is-the-same a-send-reads-without-the-serial"}, {"name": "qmut-04", "table": "qmut", "names": "a-repair-is-checked-without-the-serial a-refused-place-waits-for-a-commit a-refused-place-waits-uncounted a-drains-refused-place-is-as-anothers what-stands-in-parts-is-refused the-first-part-is-written-everywhere a-place-given-back-stays-in-flight a-fenced-place-is-free-at-once a-chunks-full-device-is-not-counted a-full-device-is-the-pools-refusal a-truncate-looks-back-to-its-flush sharers-may-name-another-block-first a-reflink-may-name-another-block-first a-refused-chunk-waits-as-any-range only-a-refused-place-is-told-apart a-drains-given-up-waits-as-any-range a-range-given-up-is-as-any-other all-that-waits-answers-for-the-named a-place-given-up-is-no-room-to-the-pool"}, {"name": "qmut-05", "table": "qmut", "names": "a-full-device-counts-the-unreferenced a-full-device-is-worth-no-commit nobody-looks-where-a-device-refused a-bad-spot-costs-the-whole-place a-bad-patch-is-walked a-refused-entry-goes-on the-unmount-ends-at-a-refused-entry a-flush-for-room-ends-at-the-first a-flush-for-room-never-ends a-flush-for-room-offers-every-place a-reclaims-flush-is-a-commits a-rounds-drain-is-a-commits a-flush-that-failed-is-no-reason-to-try a-failed-drains-claims-are-gone a-failed-drain-always-changed-something"}, {"name": "loop-0", "table": "loop", "names": "loop", "target": "test_sync", "only": "sync_a_write_in_pieces_holds_back_one_place_refused", "lanes": "8"}, {"name": "loop-1", "table": "loop", "names": "loop", "target": "test_sync", "only": "sync_a_write_in_pieces_holds_back_one_place_refused", "lanes": "8"}, {"name": "loop-2", "table": "loop", "names": "loop", "target": "test_sync", "only": "sync_a_write_in_pieces_holds_back_one_place_refused", "lanes": "8"}]
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: tla2tools v1.7.4
+      - name: install deps
         run: |
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
-              https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla2tools.jar" \
-              | sha256sum -c -
+          # The runner image's Microsoft source, which nothing here uses, has
+          # failed apt-get update before any test ran (OPEN-BUGS (ec)).
+          { sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d || true; } \
+              | sudo xargs -r rm -f
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+              build-essential pkg-config cmake ninja-build \
+              liburing-dev
 
-      # 20700 s = 5 h 45 min: the cap ends TLC before the job's limit does,
-      # so a cfg that runs out of time still reports the states it reached.
-      - name: ${{ matrix.cfg }}.cfg against ${{ matrix.module }}.tla (${{ matrix.mode }})
-        run: python3 tools/tlc-matrix.py ${{ matrix.mode }} /tmp/tla2tools.jar ${{ matrix.cfg }} 20700
+      - name: install libsodium
+        run: |
+          # ubuntu-24.04's apt ships libsodium 1.0.18; we need 1.0.19+ for
+          # AEGIS-256. Build from source if apt's version is too old.
+          if apt list --installed 2>/dev/null | grep -q libsodium; then
+              sudo apt-get remove -y libsodium-dev libsodium23 || true
+          fi
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/libsodium.tar.gz \
+              https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz
+          tar xzf /tmp/libsodium.tar.gz -C /tmp
+          cd /tmp/libsodium-1.0.20
+          ./configure --prefix=/usr/local --disable-debug
+          make -j$(nproc)
+          sudo make install
+          sudo ldconfig
+          pkg-config --modversion libsodium
 
-  # A red weekly run opens an issue, or comments on the open one: nobody
-  # watches a run no push started. A run a person cancelled says nothing.
-  report:
-    name: TLC heavy / report
-    needs: [matrix, tlc]
-    if: >-
-      !cancelled() && github.event_name == 'schedule' &&
-      (needs.matrix.result != 'success' ||
-      (needs.tlc.result != 'success' && needs.tlc.result != 'skipped'))
-    runs-on: ubuntu-24.04
-    permissions:
-      actions: read
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@v4
+      - name: install liboqs
+        run: |
+          sudo apt-get install -y --no-install-recommends liboqs-dev || true
+          if ! pkg-config --exists liboqs; then
+              echo "liboqs not available via apt; building from source"
+              # 0.11.0 uses the final FIPS 203 symbol names
+              # (OQS_KEM_ml_kem_768_*); 0.10.0 had them as _ipd_ only.
+              git clone --depth 1 --branch 0.11.0 https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs
+              cmake -S /tmp/liboqs -B /tmp/liboqs/build -GNinja \
+                    -DCMAKE_INSTALL_PREFIX=/usr/local \
+                    -DOQS_BUILD_ONLY_LIB=ON -DOQS_USE_OPENSSL=OFF
+              sudo cmake --build /tmp/liboqs/build --target install
+          fi
 
-      - name: one open issue names the failing cfgs
+      - name: run
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: tools/tlc-heavy-issue.sh
+          CC: clang
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          set +e; mkdir -p "$RUNNER_TEMP/w"
+          if [ "${{ matrix.g.table }}" = loop ]; then
+            cmake -S . -B "$RUNNER_TEMP/b" -DCMAKE_BUILD_TYPE=Release -DSTM_ENABLE_PQ=OFF > "$RUNNER_TEMP/cfg" && cmake --build "$RUNNER_TEMP/b" -j4 --target ${{ matrix.g.target }} > "$RUNNER_TEMP/make" 2>&1 || { tail -n 30 "$RUNNER_TEMP/make"; exit 1; }
+            export STM_TEST_ONLY=${{ matrix.g.only }}; end=$(( $(date +%s) + 2400 )); mkdir "$RUNNER_TEMP/o"
+            one() { i=0; while [ "$(date +%s)" -lt "$end" ]; do i=$((i+1)); n=${{ matrix.g.name }}; STM_TEST_SEED=$(( (${n##*-} + 1) * 100000000 + $1 * 1000000 + i * 100 )) nice -n 15 "$RUNNER_TEMP/b/tests/${{ matrix.g.target }}" > "$RUNNER_TEMP/o/$1-$i" 2>&1 || echo "$1-$i" >> "$RUNNER_TEMP/red"; done; }
+            for j in $(seq ${{ matrix.g.lanes }}); do one $j & done; wait
+            echo "runs: $(ls "$RUNNER_TEMP/o" | wc -l), red: $(cat "$RUNNER_TEMP/red" 2>/dev/null | wc -l)"; tail -n 3 "$RUNNER_TEMP/o/1-1"
+            [ ! -s "$RUNNER_TEMP/red" ] && exit 0
+            for r in $(head -n 5 "$RUNNER_TEMP/red"); do echo "== $r"; tail -n 60 "$RUNNER_TEMP/o/$r"; done; exit 1
+          fi
+          TREE=$GITHUB_WORKSPACE python3 -u .fault/${{ matrix.g.table }}.py "$RUNNER_TEMP/w" ${{ matrix.g.names }} 2>&1 | tee "$RUNNER_TEMP/out"
+          grep -q '^done,' "$RUNNER_TEMP/out" || exit 1
+          ! grep -E '^[?][?][?]|DOES NOT BUILD|[(]time[)]' "$RUNNER_TEMP/out"
