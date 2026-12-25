@@ -285,7 +285,8 @@ way past anew. What this does not reach:
 
 - A nearly full pool whose good blocks lie at the end of what is free, no more
   than the buffered bytes need: the steps jump them, and the second lap goes a
-  place at a time. A commit may need several tries there, and the unmount fails
+  place at a time. A commit may need several tries there. The unmount and the
+  commit that `/ctl/halt` makes (`stm_fs_commit_all`) are the last, and fail
   where 64 places do not find them
   (`fs_a_bad_patch_stops_no_commit_of_a_full_pool`).
 - Two bad patches in a nearly full pool, so that no good stretch holds a whole

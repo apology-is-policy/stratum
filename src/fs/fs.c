@@ -336,7 +336,7 @@ struct stm_fs {
     uint64_t werr_lost_unheard;  /* of those, the ones no stm_fs_commit_all has failed on */
     uint32_t werr_stderr_lines;  /* taken by stderr, with no sink */
     uint64_t held_told_gen;      /* fs_note_held */
-    bool last_drain;             /* the unmount flushes (FS_LAST_DRAIN_PLACES) */
+    bool last_drain;             /* no drain comes after this one (FS_LAST_DRAIN_PLACES) */
     pthread_mutex_t promote_cur_mu;
     struct fs_promote_cursor promote_cur[FS_PROMOTE_CURSORS];  /* oldest first */
     uint32_t promote_cur_count;
@@ -4807,7 +4807,9 @@ static stm_status stm_fs_commit_inner(stm_fs *fs,
     /* CF-4 C: fs_flush_all_locked reclaims-on-ENOSPC internally (sweeps
      * deferred PENDING + re-drains), so a flush shortfall recoverable from
      * un-swept freed blocks is handled here without an extra retry. */
+    fs->last_drain = all;
     stm_status fr = fs_flush_all_locked(fs);
+    fs->last_drain = false;
     if (fr != STM_OK) {
         stm_rwlock_unlock(&fs->global);
         return fr;
@@ -5532,8 +5534,8 @@ static void fs_note_held(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t off,
     pthread_mutex_unlock(&fs->werr_mu);
 }
 
-/* The places a run is offered in one drain, and in the unmount's, after which its
- * bytes are gone. */
+/* The places a run is offered in one drain, and in the last one, after which its bytes
+ * are gone: the unmount's, and stm_fs_commit_all's, whose caller ends the machine. */
 #define FS_DRAIN_PLACES      16u
 #define FS_LAST_DRAIN_PLACES 64u
 

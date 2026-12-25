@@ -2240,18 +2240,20 @@ STM_TEST(fs_a_bad_patch_stops_no_commit_of_a_full_pool) {
 
 /* The last 84 blocks of the device are free and nothing else, and of those the last 4
  * take a write: the steps jump them, and the second lap finds them after more places
- * than a commit's drain tries. So a commit is asked for again; the unmount, which
- * nobody asks twice, tries as many. */
+ * than a commit's drain tries. So a commit is asked for again. The unmount and the
+ * commit before the machine ends are asked once, and try as many. */
 STM_TEST(fs_an_unmount_tries_more_places_than_a_commit) {
     enum { MIB = 1024 * 1024, LEFT = 84, GOOD = 4 };
     static uint8_t b[4096], got[4096];
-    for (int commits = 0; commits < 2; commits++) {
+    enum { UNMOUNT, COMMIT, COMMIT_ALL, HOW };
+    for (int how = 0; how < HOW; how++) {
         fo x = fo_up_sized("fo_last_places", 8u * (uint64_t)MIB, 24u * (uint64_t)MIB);
         stm_alloc *a = stm_sync_alloc(stm_fs_sync_for_test(x.fs), 0);
         uint64_t f = 0, len = 0, p = 0;
         size_t r = 0;
         STM_ASSERT_OK(fo_create(&x, x.root, "f", &f));
-        STM_ASSERT_OK(stm_fs_commit(x.fs));
+        /* A machine that was to end and did not: the commits after it are as any. */
+        STM_ASSERT_OK(stm_fs_commit_all(x.fs));
         memset(b, 0x6c, sizeof b);
         STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, MIB, b, sizeof b));
         const uint64_t tail = fo_longest_run(&x, &len) + len - (uint64_t)LEFT;
@@ -2262,13 +2264,18 @@ STM_TEST(fs_an_unmount_tries_more_places_than_a_commit) {
         }
         fo_patch(&x, tail, LEFT - GOOD);
         unsigned refused = 0;
-        if (commits)
+        if (how == COMMIT_ALL) {
+            /* What a drain of another kind does not find, before it or after one. */
+            STM_ASSERT_ERR(stm_fs_truncate(x.fs, x.ds, f, 2u * (uint64_t)MIB), STM_EIO);
+            STM_ASSERT_OK(stm_fs_commit_all(x.fs));
+        }
+        if (how == COMMIT)
             for (stm_status c; (c = stm_fs_commit(x.fs)) != STM_OK; refused++) {
                 STM_ASSERT_ERR(c, STM_EIO);
                 STM_ASSERT_TRUE(refused < 4u);
                 fo_assert_runs_admitted(&x);
             }
-        STM_ASSERT_EQ(refused != 0u, commits != 0);
+        STM_ASSERT_EQ(refused != 0u, how == COMMIT);
         fo_remount(&x);
         STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f, MIB, got, sizeof got, &r));
         STM_ASSERT_EQ(r, sizeof got);
