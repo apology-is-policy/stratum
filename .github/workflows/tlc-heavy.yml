@@ -1,93 +1,21 @@
-# TLC on each HEAVY cfg in specs/ (a cfg too slow for every push; see
-# tools/tlc-matrix.py), one job a cfg: to its end, or for a RELEASE cfg (too
-# slow for a job) TLC's random simulation for the job's time, which the
-# release then runs to its end. Weekly on main; by hand; or on a push
-# to tlc-heavy/<name>, to hear what a branch's heavy cfgs say before it lands
-# (a dispatch needs the workflow on main already, a push does not).
-name: tlc-heavy
-
+# THROWAWAY: not to land.
+name: tlc-some
 on:
-  schedule:
-    - cron: '17 3 * * 0'
-  workflow_dispatch:
   push:
     branches: ['tlc-heavy/**']
-
 jobs:
-  matrix:
-    name: TLC heavy / matrix
-    runs-on: ubuntu-24.04
-    outputs:
-      cfgs: ${{ steps.m.outputs.cfgs }}
-      count: ${{ steps.m.outputs.count }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: every cfg has a module and well-formed EXPECT and HEAVY lines
-        run: python3 tools/tlc-matrix.py lint
-
-      - id: m
-        name: the HEAVY cfgs
-        run: |
-          m=$(python3 tools/tlc-matrix.py heavy)
-          echo "cfgs=$m" >> "$GITHUB_OUTPUT"
-          echo "count=$(echo "$m" | jq '.include | length')" >> "$GITHUB_OUTPUT"
-
   tlc:
-    name: TLC heavy / ${{ matrix.cfg }}${{ matrix.mode == 'simulate' && ' (simulated)' || '' }}
-    needs: matrix
-    if: needs.matrix.outputs.count != '0'
+    name: tlc-some
     runs-on: ubuntu-24.04
-    # GitHub's limit for a job. A cfg that needs longer carries a RELEASE
-    # line: simulated here, run to its end before each release.
-    timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      # Hours a job: at most ten at once, so the account's other runs
-      # (every push's CI) still find runners.
-      max-parallel: 10
-      matrix: ${{ fromJSON(needs.matrix.outputs.cfgs) }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
-
-      - name: tla2tools v1.7.4
+      - name: run
         run: |
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
-              https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla2tools.jar" \
-              | sha256sum -c -
-
-      # 20700 s = 5 h 45 min: the cap ends TLC before the job's limit does,
-      # so a cfg that runs out of time still reports the states it reached.
-      - name: ${{ matrix.cfg }}.cfg against ${{ matrix.module }}.tla (${{ matrix.mode }})
-        run: python3 tools/tlc-matrix.py ${{ matrix.mode }} /tmp/tla2tools.jar ${{ matrix.cfg }} 20700
-
-  # A red weekly run opens an issue, or comments on the open one: nobody
-  # watches a run no push started. A run a person cancelled says nothing.
-  report:
-    name: TLC heavy / report
-    needs: [matrix, tlc]
-    if: >-
-      !cancelled() && github.event_name == 'schedule' &&
-      (needs.matrix.result != 'success' ||
-      (needs.tlc.result != 'success' && needs.tlc.result != 'skipped'))
-    runs-on: ubuntu-24.04
-    permissions:
-      actions: read
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: one open issue names the failing cfgs
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: tools/tlc-heavy-issue.sh
+          curl -fsSL -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
+          python3 tools/tlc-matrix.py run "$RUNNER_TEMP/tla2tools.jar" "left_two" 900

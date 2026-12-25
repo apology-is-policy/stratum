@@ -18,8 +18,10 @@
 (*   hand   what a sweep took and has yet to settle; `since`, those that    *)
 (*          began since it did. A full sweep with nothing else left is      *)
 (*          offered the others', each once (`met`); it is not `own` then.   *)
-(*   stays  those no free takes. The free itself is one step: a second free *)
-(*          of the same orphan waits at its pin.                            *)
+(*   stays  those no free takes.                                            *)
+(*   half   those freed whose blocks are not given back yet: the inode goes *)
+(*          first, all under its pin. A second free waits there, also where *)
+(*          it finds the inode gone (stm_inode_pin_wait).                   *)
 EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS
@@ -30,10 +32,12 @@ CONSTANTS
     BuggyReadAfter,     \* it reads the counter once it was refused
     BuggyGoneQuiet,     \* one found gone moves no counter
     BuggyLaterTicks,    \* one put back without a commit counts as tried
-    BuggySettleTick     \* a free that failed is timed as it is settled
+    BuggySettleTick,    \* a free that failed is timed as it is settled
+    BuggyGoneEarly      \* "gone" is said while the one who freed it still
+                        \* holds its blocks
 
-VARIABLES orph, stays, list, sw, bad
-vars == <<orph, stays, list, sw, bad>>
+VARIABLES orph, half, stays, list, sw, bad
+vars == <<orph, half, stays, list, sw, bad>>
 Symm == Permutations(Inos) \cup Permutations(Sweeps)
 
 NoHand == [ino |-> None, added |-> FALSE, own |-> FALSE, old |-> {},
@@ -44,6 +48,7 @@ Idle   == [pc |-> "idle", full |-> FALSE, moved |-> FALSE, untried |-> {},
 
 Init ==
     /\ orph = Inos
+    /\ half = {}
     /\ stays \in SUBSET Inos
     /\ \E a \in SUBSET Inos :
          list = {[ino |-> i, added |-> i \in a, old |-> {}, put |-> None] : i \in Inos}
@@ -68,19 +73,19 @@ Begin(x) ==
        \/ /\ ~sw[x].full
           /\ sw' = SwAt(x, TRUE, [Idle EXCEPT !.pc = "next"])
           /\ list' = ListAt(x, TRUE)
-    /\ UNCHANGED <<orph, stays, bad>>
+    /\ UNCHANGED <<orph, half, stays, bad>>
 
 Refused(x) ==
     /\ sw[x].pc = "read"
-    /\ sw' = SwAt(x, TRUE, [sw[x] EXCEPT !.untried = orph,
+    /\ sw' = SwAt(x, TRUE, [sw[x] EXCEPT !.untried = orph \cup half,
                                !.pc = IF BuggyReadAfter THEN "late" ELSE "next"])
     /\ list' = ListAt(x, TRUE)
-    /\ UNCHANGED <<orph, stays, bad>>
+    /\ UNCHANGED <<orph, half, stays, bad>>
 
 ReadLate(x) ==
     /\ sw[x].pc = "late"
     /\ sw' = [sw EXCEPT ![x].pc = "next", ![x].moved = FALSE]
-    /\ UNCHANGED <<orph, stays, list, bad>>
+    /\ UNCHANGED <<orph, half, stays, list, bad>>
 
 Mine(x)   == {e \in list : x \in e.old /\ e.put # x}
 Others(x) == {y \in Sweeps \ {x} :
@@ -101,7 +106,7 @@ Take(x) ==
                                     !.own = TRUE, !.old = e.old]]
                 ELSE [sw[y] EXCEPT !.met = @ \ {x},
                         !.late = IF sw[y].none /\ BuggyUpto THEN @ \cup {x} ELSE @]]
-    /\ UNCHANGED <<orph, stays, bad>>
+    /\ UNCHANGED <<orph, half, stays, bad>>
 
 Borrow(x) ==
     /\ sw[x].pc = "next" /\ sw[x].full /\ Mine(x) = {} /\ ~BuggyNoHands
@@ -109,7 +114,7 @@ Borrow(x) ==
          sw' = [sw EXCEPT ![x] = [sw[x] EXCEPT !.pc = "free",
                   !.met = @ \cup {y}, !.none = BuggyUpto,
                   !.hand = [NoHand EXCEPT !.ino = sw[y].hand.ino]]]
-    /\ UNCHANGED <<orph, stays, list, bad>>
+    /\ UNCHANGED <<orph, half, stays, list, bad>>
 
 \* The free, under the inode's pin. One with a commit that fails tried it
 \* for every op refused before.
@@ -118,21 +123,30 @@ Free(x) ==
     /\ LET i == sw[x].hand.ino
            commit == sw[x].full \/ ~sw[x].hand.added
            To(f) == [sw EXCEPT ![x].pc = "settle", ![x].hand.fate = f]
-       IN \/ /\ i \notin orph
+       IN \/ /\ i \notin orph /\ (i \in half => BuggyGoneEarly)
              /\ sw' = [To(IF BuggyGoneQuiet THEN "passed" ELSE "gone")
                          EXCEPT ![x].went = sw[x].full]
-             /\ UNCHANGED orph
+             /\ UNCHANGED <<orph, half>>
           \/ /\ i \in orph \ stays
              /\ orph' = orph \ {i}
-             /\ sw' = [To("gone") EXCEPT ![x].went = sw[x].full]
+             /\ half' = half \cup {i}
+             /\ sw' = [sw EXCEPT ![x].pc = "give"]
           \/ /\ i \in orph /\ ~commit
              /\ sw' = To("later")
-             /\ UNCHANGED orph
+             /\ UNCHANGED <<orph, half>>
           \/ /\ i \in orph \cap stays /\ commit
              /\ LET t == To("stays")
                 IN sw' = [y \in Sweeps |-> [t[y] EXCEPT !.untried = @ \ {i}]]
-             /\ UNCHANGED orph
+             /\ UNCHANGED <<orph, half>>
     /\ UNCHANGED <<stays, list, bad>>
+
+\* Its blocks are given back, and the pin with them.
+Give(x) ==
+    /\ sw[x].pc = "give"
+    /\ half' = half \ {sw[x].hand.ino}
+    /\ sw' = [sw EXCEPT ![x].pc = "settle", ![x].hand.fate = "gone",
+                        ![x].went = sw[x].full]
+    /\ UNCHANGED <<orph, stays, list, bad>>
 
 \* One that is on the list already keeps the later time, the fewer since.
 Add(i, o, p) ==
@@ -154,7 +168,7 @@ Settle(x) ==
                          THEN [sw[y] EXCEPT !.moved = TRUE] ELSE sw[y]
                 IN IF y = x THEN [r EXCEPT !.pc = "next", !.hand = NoHand]
                    ELSE [r EXCEPT !.met = @ \ {x}, !.late = @ \ {x}]]
-    /\ UNCHANGED <<orph, stays, bad>>
+    /\ UNCHANGED <<orph, half, stays, bad>>
 
 \* Nothing is left for it: the op is tried again, or answers.
 End(x) ==
@@ -166,10 +180,11 @@ End(x) ==
        THEN sw' = SwAt(x, FALSE, [Idle EXCEPT !.full = TRUE]) /\ UNCHANGED bad
        ELSE /\ sw' = SwAt(x, FALSE, Idle)
             /\ bad' = (sw[x].full /\ sw[x].untried # {})
-    /\ UNCHANGED <<orph, stays>>
+    /\ UNCHANGED <<orph, half, stays>>
 
 Next == \E x \in Sweeps : Begin(x) \/ Refused(x) \/ ReadLate(x) \/ Take(x) \/
-                          Borrow(x) \/ Free(x) \/ Settle(x) \/ End(x)
+                          Borrow(x) \/ Free(x) \/ Give(x) \/
+                          Settle(x) \/ End(x)
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
