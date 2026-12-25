@@ -244,8 +244,10 @@ stm_status stm_snapshot_delete(stm_snapshot_index *idx, uint64_t snapshot_id);
  * An entry goes in the same commit as the block it names, or both stay. Where
  * the tree does not read or change, what was given back stands, the cursor is
  * right, and a later step tries again; the error is answered when no snapshot got
- * any further. A damaged node of the tree goes out of it: its entries are lost,
- * and the space of what they name with them.
+ * any further. So it is at a damaged node of the tree, which goes out of it only in a
+ * step after the next commit, and only if it does not read then: its entries are lost,
+ * and the space of what they name with them. One that reads then is gone on with in
+ * the step after that. STM_EAGAIN: that came twice with nothing given back between.
  */
 #define STM_SNAP_COLLECT_PLACE  16u
 
@@ -341,9 +343,10 @@ typedef struct {
     uint64_t unread;            /* damaged nodes of the entries' tree taken out of
                                  * it, and entries that could not be, since boot */
     uint64_t failed;            /* steps (stm_snapshot_collect) that got nowhere */
+    uint64_t again;             /* nodes found damaged that read when they were to go */
 } stm_snapshot_lists_stats;
 
-/* Takes no lock, so waits for no commit; each count is right by itself, the five are
+/* Takes no lock, so waits for no commit; each count is right by itself, the six are
  * not of one moment. All zero for a NULL index. */
 void stm_snapshot_index_lists_stats(const stm_snapshot_index *idx,
                                     stm_snapshot_lists_stats *out);
@@ -606,7 +609,9 @@ bool stm_snapshot_index_lists_lost(const stm_snapshot_index *idx);
 /* #791 mount reconcile: report every live bootstrap node the snapshot subsystem
  * occupies via `fn` -- both trees of the index, every snapshot's captured content
  * engine root (the pinned older dataset root), and every node with an entry. With
- * any status but OK something was not read, and nothing may be swept. See the
+ * any status but OK something was not read, and nothing may be swept: STM_ECORRUPT
+ * where a node of the entries' tree is damaged, or an entry cannot be, so that nobody
+ * knows which node it meant. What of the two there is is met in one call. See the
  * reconcile API in stratum/bootstrap.h. */
 STM_MUST_USE
 stm_status stm_snapshot_index_reconcile_mark(stm_snapshot_index *idx,

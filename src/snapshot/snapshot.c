@@ -87,10 +87,12 @@ struct stm_snapshot_index {
      * over its writes, and stats wait for no commit. */
     _Atomic uint64_t owing;             /* slots with an `at_kind` */
     _Atomic bool     broken;            /* stm_dead_tree_broken */
+    bool             looked;            /* a step only found nodes that read again */
     _Atomic uint64_t failed;            /* steps that got nowhere */
     _Atomic uint64_t retained_blocks;   /* no entry could be made; RAM only */
     _Atomic uint64_t retained_nodes;
     _Atomic uint64_t unread;            /* the dead tree's damaged nodes */
+    _Atomic uint64_t again;             /* and those that read after all */
 
     /* ----- Persistence (P6-persist), mirrors stm_dataset_index. ----- */
     stm_bdev       *bdev;
@@ -492,6 +494,7 @@ static bool capture_names(uint64_t txg, uint64_t born, uint64_t died)
 static void damage_told_locked(stm_snapshot_index *idx)
 {
     atomic_store_explicit(&idx->unread, idx->dead.damaged, memory_order_relaxed);
+    atomic_store_explicit(&idx->again, idx->dead.again, memory_order_relaxed);
     atomic_store_explicit(&idx->broken, stm_dead_tree_broken(&idx->dead),
                           memory_order_relaxed);
 }
@@ -600,6 +603,7 @@ void stm_snapshot_index_lists_stats(const stm_snapshot_index *idx,
                                                 memory_order_relaxed);
     out->unread          = atomic_load_explicit(&idx->unread, memory_order_relaxed);
     out->failed          = atomic_load_explicit(&idx->failed, memory_order_relaxed);
+    out->again           = atomic_load_explicit(&idx->again, memory_order_relaxed);
 }
 
 /* What slot `i` owes from here on; kind 0: nothing any more. */
@@ -740,7 +744,7 @@ static stm_status collect_slot_locked(stm_snapshot_index *idx, size_t i,
         const uint64_t most = 1u + *left / STM_SNAP_COLLECT_PLACE;
         uint64_t seeks = most;
         stm_status s = stm_dead_tree_read(&idx->dead, &r, &at, &seeks,
-                                          STM_DEAD_CUT, NULL, batch,
+                                          STM_DEAD_STRIKE, NULL, batch,
                                           *left < SP_BATCH ? *left : SP_BATCH, &n);
         if (s != STM_OK) return s;
         while (took < n) {
@@ -774,14 +778,22 @@ stm_status stm_snapshot_collect(stm_snapshot_index *idx, uint64_t most,
     uint64_t left = most, freed = 0;
     stm_status first = STM_OK;
     must_lock(&idx->lock);
-    /* Damage first: a cut costs what a place does. */
-    uint64_t cut = 0;
+    /* Damage first: a look costs what a place does. */
+    uint64_t spent = 0, again = 0;
     if (most != 0u)
         first = stm_dead_tree_mend(&idx->dead, 1u + most / STM_SNAP_COLLECT_PLACE,
-                                   &cut);
-    const uint64_t cost = cut * STM_SNAP_COLLECT_PLACE;
+                                   &spent, &again);
+    const uint64_t cost = spent * STM_SNAP_COLLECT_PLACE;
     left -= cost < left ? cost : left;
     bool went = false;
+    if (again != 0u) {
+        /* What is under a node that reads again was in nobody's price: the next step
+         * goes on with it. That counts as a step only once with nothing given back
+         * between, or a device that comes and goes would keep an op waiting. */
+        left = 0;
+        if (idx->looked && first == STM_OK && spent == again) first = STM_EAGAIN;
+        idx->looked = true;
+    }
     /* One that cannot go on does not stand in the way of the others. */
     for (size_t i = 0; i < idx->slots_len && left > 0; i++) {
         const uint8_t  kind = idx->slots[i].at_kind;
@@ -793,6 +805,7 @@ stm_status stm_snapshot_collect(stm_snapshot_index *idx, uint64_t most,
             went = true;
     }
     damage_told_locked(idx);
+    if (went) idx->looked = false;
     if (!went && first != STM_OK)
         atomic_fetch_add_explicit(&idx->failed, 1u, memory_order_relaxed);
     must_unlock(&idx->lock);
@@ -812,8 +825,9 @@ static const uint8_t g_kinds[] = { STM_DEAD_NODE, STM_DEAD_BLOCK, STM_DEAD_COLD 
 
 /* Every entry of the dataset that died since slot `s`'s capture: its own list
  * and every newer snapshot's. `ops` NULL: only counted, a damaged node as one.
- * Such a node goes out of the tree with what it held: an entry that is gone costs
- * the space of what it names, one that stayed would free a block of the view. */
+ * Such a node goes out of the tree with what it held, at once, for a rollback ends in
+ * one commit: an entry that is gone costs the space of what it names, one that stayed
+ * would free a block of the view. */
 static stm_status rollback_pass_locked(stm_snapshot_index *idx, size_t s,
                                        const stm_snapshot_reclaim_ops *ops,
                                        void *ctx, uint64_t *n_entries)
@@ -1579,7 +1593,10 @@ stm_status stm_snapshot_index_reconcile_mark(stm_snapshot_index *idx,
     struct sp_recon_relay relay = { fn, ctx };
     must_lock(&idx->lock);
     stm_tree_image_mark(&idx->image, fn, ctx);
-    stm_status s = stm_dead_tree_walk_nodes(&idx->dead, sp_recon_cb, &relay);
+    const stm_status walked = stm_dead_tree_walk_nodes(&idx->dead, sp_recon_cb,
+                                                       &relay);
+    /* Past damage the entries are read all the same: one mount finds all there is. */
+    stm_status s = walked == STM_ECORRUPT ? STM_OK : walked;
     stm_dead_place at = { .len = 0 };
     uint64_t passed = 0;
     while (s == STM_OK && !at.end) {
@@ -1591,7 +1608,7 @@ stm_status stm_snapshot_index_reconcile_mark(stm_snapshot_index *idx,
     }
     /* Which node an entry that cannot be meant, nobody knows: no sweep, and the next
      * step strikes it out. */
-    if (s == STM_OK && passed != 0u) s = STM_ECORRUPT;
+    if (s == STM_OK && (passed != 0u || walked != STM_OK)) s = STM_ECORRUPT;
     /* The key is the pool's today. With a key for each dataset this has to be
      * the captured dataset's, or no such pool is ever swept again. */
     const stm_btree_crypt_ctx ecx = idx->cx;

@@ -63,6 +63,7 @@ typedef struct stm_dead_tree {
     bool                  nodes;        /* some were put since the last commit */
     bool                  lost;         /* a flush failed: it wrote, so something was */
     uint64_t              damaged;      /* nodes and entries struck out since the load */
+    uint64_t              again;        /* nodes that read after all, since then */
     /* Entries that cannot be, met by a reading that strikes nothing out: the next
      * mend's. No more are kept; what is over is met again at the next mount. */
     struct { uint8_t *key; size_t len; } bad[64];
@@ -73,6 +74,7 @@ typedef struct stm_dead_tree {
     stm_status            fail_reads;   /* every one */
     stm_status            fail_take;
     uint64_t              fail_take_in; /* 0: none; 1: the next */
+    uint32_t              fail_debts;   /* so many, each with STM_EIO */
 #endif
 } stm_dead_tree;
 
@@ -101,7 +103,7 @@ void stm_dead_tree_close(stm_dead_tree *t);
 
 /* In memory until the next flush. A second record of a chunk with the same gens
  * counts one more; a node or a block is there once, and again is STM_EINVAL.
- * Damaged nodes in its way go out of the tree. */
+ * Damaged nodes in its way go out of the tree, as with STM_DEAD_CUT. */
 STM_MUST_USE
 stm_status stm_dead_tree_put(stm_dead_tree *t, const stm_dead_entry *e);
 /* The entry whole, whatever its count. STM_ECORRUPT if it is not there. */
@@ -112,16 +114,25 @@ stm_status stm_dead_tree_take(stm_dead_tree *t, const stm_dead_entry *e);
  * and about an entry that cannot be. Any other error ends every reading. */
 typedef enum {
     STM_DEAD_STOP,      /* the reading ends with its error */
-    STM_DEAD_PASS,      /* it is counted, and what it held is not told of */
+    STM_DEAD_PASS,      /* it is counted, what it held is not told of, and it is the
+                         * next mend's */
+    STM_DEAD_STRIKE,    /* the entry goes out of the tree. The node ends the reading
+                         * with STM_ECORRUPT, and is a later mend's */
     STM_DEAD_CUT,       /* it goes out of the tree, with what it held: only the
-                         * space of what that names is lost */
+                         * space of what that names is lost. For who cannot wait */
 } stm_dead_damage;
 
-/* Whether a damaged node was found that is in the tree still, and at most `most`
- * of those out of it: nothing else comes to one under a present snapshot's deaths. */
+/* Whether something damaged was found that is in the tree still: a node, or an entry
+ * that cannot be. */
 bool stm_dead_tree_broken(const stm_dead_tree *t);
+/* `most` of those at the most, the entries first: nothing else comes to one under a
+ * present snapshot's deaths. An entry goes. A node found since the last commit stays,
+ * and what the device answers is asked again after one: a node that reads now is in
+ * the tree as before, and one that does not goes out of it. *spent: how many were
+ * looked at, *again: how many nodes of them read, both also on an error. */
 STM_MUST_USE
-stm_status stm_dead_tree_mend(stm_dead_tree *t, uint64_t most, uint64_t *cut);
+stm_status stm_dead_tree_mend(stm_dead_tree *t, uint64_t most, uint64_t *spent,
+                              uint64_t *again);
 
 void stm_dead_place_first(const stm_dead_range *r, stm_dead_place *at);
 /* The death `at` stands in: whatever the range has of earlier ones was read.
@@ -131,8 +142,8 @@ uint64_t stm_dead_place_died(const stm_dead_place *at);
  * keys. Entries of the range's deaths born before born_lo are passed over, not
  * read: a new place in the tree for each death that has some, and *seeks of
  * them at most, which it counts down; so does each node taken out. So *n may be
- * 0 before at->end. `passed` (STM_DEAD_PASS only) goes up by the nodes passed
- * over. */
+ * 0 before at->end. `passed` (STM_DEAD_PASS only) goes up by the nodes and the
+ * entries passed over. */
 STM_MUST_USE
 stm_status stm_dead_tree_read(stm_dead_tree *t, const stm_dead_range *r,
                               stm_dead_place *at, uint64_t *seeks,

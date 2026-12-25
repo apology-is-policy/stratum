@@ -708,11 +708,14 @@ struct stm_btree_engine {
      * (stm_btree_engine_go_past_unreadable). `left_out`: the nodes found damaged
      * (node_read), which nothing reaches into any more. One that a cut took out may
      * stand there until stm_btree_engine_cut_left_out has gone through the tree:
-     * its paddr is nobody's before the next mount. The owner calls one at a
-     * time; serial_mu for whoever only asks. */
+     * its paddr is nobody's before the next mount. The first `left_ripe` were found
+     * before the last commit, and only those does that cut touch. The owner calls
+     * one at a time; serial_mu for whoever only asks. */
     bool        past;
     bool        was_cut;                    /* the next commit's tree is counted anew */
     paddr_vec   left_out;
+    uint32_t    left_ripe;
+    uint64_t    looks;                      /* the one that is read all the same, or 0 */
 
     /* 9.8-LF-1 / 9.8-LF-2: lock-free concurrency substrate.
      *

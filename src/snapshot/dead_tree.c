@@ -99,7 +99,7 @@ void stm_dead_tree_load(stm_dead_tree *t, const stm_tree_image_root *root)
     dt_drop_engine(t);
     t->durable = *root;
     t->lost    = false;
-    t->damaged = 0;
+    t->damaged = t->again = 0;
 }
 
 void stm_dead_tree_close(stm_dead_tree *t)
@@ -134,16 +134,18 @@ static stm_status dt_want(stm_dead_tree *t)
 
 /* `why` a path to a key from `lo` on did not read. A damaged node goes out of the
  * tree, so that the next try gets on (STM_OK): what it held is lost, and only the
- * space of what that names. Anything else may read the next time. */
+ * space of what that names. Or it reads after all, and stays in memory. Anything
+ * else may read the next time. */
 static stm_status dt_mend(stm_dead_tree *t, const uint8_t *lo, size_t lo_len,
                           const uint8_t *hi, size_t hi_len, stm_status why)
 {
     if (why != STM_ECORRUPT) return why;
-    uint64_t cut = 0;
+    uint64_t cut = 0, again = 0;
     const stm_status s = stm_btree_engine_cut_unreadable(t->eng, lo, lo_len, hi,
-                                                         hi_len, 1u, &cut);
+                                                         hi_len, 1u, &cut, &again);
     t->damaged += cut;
-    return s == STM_OK && cut == 0u ? why : s;
+    t->again   += again;
+    return s == STM_OK && cut + again == 0u ? why : s;
 }
 
 bool stm_dead_tree_broken(const stm_dead_tree *t)
@@ -189,30 +191,29 @@ static stm_status dt_note_bad(stm_dead_tree *t, const void *k, size_t klen)
     return STM_OK;
 }
 
-stm_status stm_dead_tree_mend(stm_dead_tree *t, uint64_t most, uint64_t *cut)
+stm_status stm_dead_tree_mend(stm_dead_tree *t, uint64_t most, uint64_t *spent,
+                              uint64_t *again)
 {
-    *cut = 0;
+    *spent = *again = 0;
     if (!stm_dead_tree_broken(t)) return STM_OK;
     if (t->open) return STM_EBUSY;
-    stm_status told = STM_OK;
-    while (t->n_bad != 0u && *cut < most) {
+    for (; t->n_bad != 0u && *spent < most; ++*spent) {
         const size_t last = t->n_bad - 1u;
         stm_status s = dt_want(t);
         if (s == STM_OK) s = dt_strike(t, t->bad[last].key, t->bad[last].len);
-        if (s == STM_ECORRUPT) {
-            dt_forget_bad(t, t->bad[last].key, t->bad[last].len);
-            told = s;
-        } else if (s != STM_OK) {
-            return s;
-        }
-        ++*cut;
+        /* It went with its leaf, or its key does not lead to it: the next reading
+         * that comes to it says so. */
+        if (s == STM_ECORRUPT) dt_forget_bad(t, t->bad[last].key, t->bad[last].len);
+        else if (s != STM_OK)  return s;
     }
-    if (*cut == most || !stm_btree_engine_leaves_out(t->eng)) return told;
-    uint64_t n = 0;
-    const stm_status s = stm_btree_engine_cut_left_out(t->eng, most - *cut, &n);
-    t->damaged += n;
-    *cut       += n;
-    return s != STM_OK ? s : told;
+    if (*spent == most || !stm_btree_engine_leaves_out(t->eng)) return STM_OK;
+    uint64_t cut = 0;
+    const stm_status s = stm_btree_engine_cut_left_out(t->eng, most - *spent, &cut,
+                                                       again);
+    t->damaged += cut;
+    t->again   += *again;
+    *spent     += cut + *again;
+    return s;
 }
 
 static stm_status dt_put(stm_dead_tree *t, const stm_dead_entry *e,
@@ -298,6 +299,8 @@ typedef struct {
     stm_dead_entry *out;
     size_t          cap, n;
     uint64_t       *passed;     /* NULL: what is damaged ends it */
+    uint64_t        ahead;      /* once `met`: entries it still goes past */
+    bool            met;        /* a damaged node */
     stm_status      err;        /* of the entry under `bad`, the caller's */
     uint8_t        *bad;
     size_t          bad_len;
@@ -308,15 +311,20 @@ static int dt_read_bad(uint64_t paddr, stm_status why, void *ctx)
 {
     (void)paddr;
     dt_reading *r = ctx;
-    if (!r->passed || why != STM_ECORRUPT) return 1;
-    ++*r->passed;
-    return 0;
+    if (why != STM_ECORRUPT) return 1;
+    if (r->passed) {
+        ++*r->passed;
+        return 0;
+    }
+    r->met = true;
+    return r->ahead == 0u;
 }
 
 static int dt_read_one(const void *k, size_t klen, const void *v, size_t vlen,
                        void *ctx)
 {
     dt_reading *r = ctx;
+    if (r->met) return --r->ahead == 0u;
     stm_dead_entry e;
     if (dt_decode(k, klen, v, vlen, &e) != STM_OK) {
         if (r->passed) {
@@ -346,6 +354,10 @@ static int dt_read_one(const void *k, size_t klen, const void *v, size_t vlen,
     return 0;
 }
 
+/* Past a damaged node the reading of a step still looks at so many entries, for what
+ * else is damaged there: one step then has the nodes the step before it found. */
+#define DT_AHEAD 4096u
+
 static stm_status dt_read(stm_dead_tree *t, const uint8_t *hi, size_t hi_len,
                           uint64_t born_lo, stm_dead_place *at, uint64_t *seeks,
                           stm_dead_damage damage, uint64_t *passed,
@@ -369,25 +381,28 @@ static stm_status dt_read(stm_dead_tree *t, const uint8_t *hi, size_t hi_len,
     while (s == STM_OK && r.n < cap && *seeks > 0) {
         --*seeks;
         r.again = false;
+        r.ahead = damage == STM_DEAD_STRIKE ? DT_AHEAD : 0u;
         const stm_dead_place from = *at;
         const size_t had = r.n;
         s = stm_btree_engine_scan_range_salvage(t->eng, from.key, from.len, hi,
                                                 hi_len, dt_read_one, dt_read_bad,
                                                 &r);
+        if (s == STM_OK && r.met) s = STM_ECORRUPT;
         if (s == STM_OK && r.err == STM_OK) {
             if (r.again) continue;
             at->end = true;
             break;
         }
         /* Once more from here, without what was damaged. */
-        const bool cut = damage == STM_DEAD_CUT;
         if (s == STM_OK) {
-            s = cut && r.bad ? dt_strike(t, r.bad, r.bad_len) : r.err;
+            s = damage != STM_DEAD_STOP && r.bad ? dt_strike(t, r.bad, r.bad_len)
+                                                 : r.err;
             free(r.bad);
             r.bad = NULL;
-        } else if (cut) {
+        } else if (damage == STM_DEAD_CUT) {
             s = dt_mend(t, from.key, from.len, hi, hi_len, s);
         }
+        r.met = false;
         r.err = STM_OK;
         r.n   = had;
         *at   = from;
@@ -495,6 +510,12 @@ stm_status stm_dead_tree_verify(const stm_dead_tree *t)
 
 stm_status stm_dead_tree_debt(stm_dead_tree *t, stm_btree_engine_debt *out)
 {
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (t->fail_debts != 0u) {
+        t->fail_debts--;
+        return STM_EIO;
+    }
+#endif
     *out = (stm_btree_engine_debt){ .fresh = true };
     if (!t->eng && t->durable.paddr == 0) return STM_OK;
     stm_status s = dt_want(t);

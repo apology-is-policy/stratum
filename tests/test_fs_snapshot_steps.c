@@ -7,6 +7,7 @@
 
 #include "tharness.h"
 #include "test_fs_common.h"
+#include "../src/snapshot/dead_tree.h"
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -646,15 +647,20 @@ STM_TEST(fs_an_op_out_of_room_ends_where_no_list_reads) {
 
 /* The device goes away as a mount comes to the second node of the lists, and is back when
  * the walk has given up. */
-typedef struct { struct stm_bdev *d; uint64_t from; bool out; } st_outage;
+typedef struct {
+    struct stm_bdev *d;
+    uint64_t from, but;         /* `but` != 0: the one block that still answers */
+    uint32_t times;
+    bool out;
+} st_outage;
 
 static void st_outage_fn(void *ctx, bool is_write, uint64_t offset, size_t len)
 {
     st_outage *o = ctx;
     if (o->out || is_write || len == 0u || offset != o->from) return;
     o->out = true;
-    stm_bdev_inject_read_range(o->d, 0, UINT64_MAX, 1 + (int64_t)STM_LABELS_PER_DEVICE,
-                               STM_EIO);
+    stm_bdev_inject_read_range(o->d, o->but != 0u ? o->but + 4096u : 0u, UINT64_MAX,
+                               (int64_t)o->times, STM_EIO);
 }
 
 typedef struct { st_outage o; stm_bdev_io_observer ob; } st_outage_arm;
@@ -683,7 +689,7 @@ STM_TEST(fs_an_outage_at_a_mount_costs_no_entry) {
     STM_ASSERT_TRUE(lists_nodes_at(fs, snap, at, 32u) >= 4u);
     STM_ASSERT_OK(stm_fs_unmount(fs));
 
-    st_outage_arm arm = { .o = { .from = at[1] } };
+    st_outage_arm arm = { .o = { .from = at[1], .times = 1u + STM_LABELS_PER_DEVICE } };
     arm.ob = (stm_bdev_io_observer){ .fn = st_outage_fn, .ctx = &arm.o };
     stm_fs_set_mount_open_hook_for_test(st_outage_hook, &arm);
     fs = NULL;
@@ -711,10 +717,129 @@ STM_TEST(fs_an_outage_at_a_mount_costs_no_entry) {
     st_done(fs);
 }
 
+/* The same where a cache below still answers for the label, so that the mount takes the
+ * outage for damage: from the lists' root on, or from the first node under it. It owes
+ * a step for each and sweeps nothing. The commit after the mount finds the device there,
+ * the one after that reads every node, and nothing is lost: also with files written
+ * between, whose drops go into the lists. */
+static void st_hidden_outage(unsigned from, bool write)
+{
+    enum { FILES = 2000 };
+    stm_fs_mount_opts mopts;
+    stm_fs *fs = st_mount("snapstep_hidden", 64u * ST_MIB, 16u * ST_MIB, &mopts);
+    if (!fs) return;
+    uint64_t snap = 0, at[32], label[STM_LABELS_PER_DEVICE], slot = 0;
+    st_files(fs, 1, FILES, 0xf1);
+    (void)st_settle(fs, 8u);
+    const uint64_t had = st_free_blocks(fs);
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+    st_files(fs, 1, FILES, 0xf2);
+    fs = st_remount(fs, &mopts);
+    if (!fs) return;
+    const size_t n = lists_nodes_at(fs, snap, at, 32u);
+    STM_ASSERT_TRUE(n >= 4u && n < 32u);
+    STM_ASSERT_OK(stm_label_offsets(stm_bdev_layout_bytes(stm_fs_bdev_for_test(fs)),
+                                    label));
+    STM_ASSERT_OK(stm_ub_slot_offset(label[0], STM_UB_MIRROR_SLOT, &slot));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+
+    /* Each node it comes to is read twice. */
+    const uint32_t nodes = from == 0u ? 1u : (uint32_t)n - 1u;
+    st_outage_arm arm = { .o = { .from = at[from], .but = slot, .times = 2 * nodes } };
+    arm.ob = (stm_bdev_io_observer){ .fn = st_outage_fn, .ctx = &arm.o };
+    stm_fs_set_mount_open_hook_for_test(st_outage_hook, &arm);
+    fs = NULL;
+    const stm_status s = stm_fs_mount(g_tmp_path, &mopts, &fs);
+    stm_fs_set_mount_open_hook_for_test(NULL, NULL);
+    STM_ASSERT_OK(s);
+    if (!fs) return;
+    stm_bdev_set_io_observer_for_test(arm.o.d, NULL);
+    STM_ASSERT_TRUE(arm.o.out);
+    STM_ASSERT_EQ(stm_bdev_inject_read_range_fired(arm.o.d), 2u * nodes);
+    stm_bdev_inject_read_range_clear(arm.o.d);
+    STM_ASSERT_ERR(stm_fs_reconcile_status(fs), STM_ECORRUPT);
+    STM_ASSERT_TRUE(st_owes(fs));
+    stm_fs_stats st = {0};
+    if (write) st_files(fs, 1, FILES / 2u, 0xf3);
+    for (unsigned i = 0; i < 2u; i++) {
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+        STM_ASSERT_TRUE(st.lists.unread == 0u && st.lists.failed == 0u && !st.wedged);
+        if (!write) STM_ASSERT_EQ(st.lists.again, i == 0u ? 0u : (uint64_t)nodes);
+    }
+    STM_ASSERT_FALSE(st_owes(fs));
+    STM_ASSERT_EQ(st.lists.again, (uint64_t)nodes);
+    size_t left = 0;
+    STM_ASSERT_OK(stm_snapshot_dead_list_count(
+        stm_sync_snapshot_index(stm_fs_sync_for_test(fs)), snap, &left));
+    STM_ASSERT_EQ(left, (size_t)FILES);
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, NULL));
+    (void)st_settle(fs, 32u);
+    fs = st_remount(fs, &mopts);
+    if (!fs) return;
+    STM_ASSERT_OK(stm_fs_reconcile_status(fs));
+    (void)st_settle(fs, 32u);
+    STM_ASSERT_EQ(st_free_blocks(fs), had);
+    if (!write) st_files_are(fs, 1, FILES, 0xf2);
+    st_done(fs);
+}
+
+STM_TEST(fs_an_outage_a_cache_hides_costs_no_entry) {
+    for (unsigned leg = 0; leg < 4u; leg++) st_hidden_outage(leg % 2u, leg >= 2u);
+}
+
+/* The epoch after a commit begins with a reading of the lists. Where the device is away
+ * for that one, the first op after it reads again and goes on, whichever it is, and
+ * nobody commits for it; where it still is, that op is told, and the next goes on. */
+STM_TEST(fs_an_epoch_that_did_not_read_is_read_again) {
+    stm_fs_mount_opts mopts;
+    stm_fs *fs = st_mount("snapstep_epoch", 64u * ST_MIB, 16u * ST_MIB, &mopts);
+    if (!fs) return;
+    uint64_t snap = 0, ino = 0, id = 0, root = 0;
+    static uint8_t chunk[4096];
+    st_files(fs, 1, 20u, 0xa1);
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+    st_files(fs, 1, 20u, 0xa2);
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1, 0755u, 0, 0, &root));
+    stm_dead_tree *t = stm_snapshot_dead_tree_for_test(
+        stm_sync_snapshot_index(stm_fs_sync_for_test(fs)));
+    for (unsigned op = 0; op < 7u; op++) {
+        for (uint32_t away = 1u; away <= 2u; away++) {
+            t->fail_debts = 100u;
+            STM_ASSERT_OK(stm_fs_commit(fs));
+            STM_ASSERT_TRUE(t->fail_debts < 100u);
+            t->fail_debts = away - 1u;
+            const uint64_t gen = stm_sync_current_gen(stm_fs_sync_for_test(fs));
+            char nm[16];
+            const uint8_t *nmb = (const uint8_t *)nm;
+            for (uint32_t left = away; left != 0u; left--) {
+                const uint8_t l = (uint8_t)snprintf(nm, sizeof nm, "f%u", away);
+                const stm_status s =
+                    op == 0u ? stm_fs_create_file(fs, 1, root, nmb, l, 0100644u, 0, 0, &ino)
+                  : op == 1u ? stm_fs_write(fs, 1, ino, 0, chunk, sizeof chunk)
+                  : op == 2u ? stm_fs_truncate(fs, 1, ino, 0)
+                  : op == 3u ? stm_fs_unlink(fs, 1, root, nmb, l)
+                  : op == 4u ? stm_fs_create_dataset(fs, 1, nm, &id)
+                  : op == 5u ? stm_fs_create_clone(fs, 1, away == 1u ? "c" : "d", snap, &id)
+                             : stm_fs_rollback_snapshot(fs, 1, snap, false);
+                stm_test_info("op %u away %u: %d", op, away, (int)s);
+                /* A rollback commits before it asks, and that reads the epoch too. */
+                if (left > 1u && op < 6u) STM_ASSERT_ERR(s, STM_EIO);
+                else                      STM_ASSERT_OK(s);
+                STM_ASSERT_EQ(t->fail_debts, 0u);
+            }
+            if (op < 4u)
+                STM_ASSERT_EQ(stm_sync_current_gen(stm_fs_sync_for_test(fs)), gen);
+        }
+    }
+    st_done(fs);
+}
+
 /* Two leaves of the list that do not read. The mount finds both, serves, and gives
- * nothing back it is not sure of; the next commit takes them out, and what they held
- * is lost as room only. The mount after that has every node back that nobody names. */
-STM_TEST(fs_a_damaged_list_is_mended_by_the_next_commit) {
+ * nothing back it is not sure of. The first commit shows that the device is there, the
+ * second takes them out, and what they held is lost as room only. The mount after that
+ * has every node back that nobody names. */
+STM_TEST(fs_a_damaged_list_is_mended_by_the_second_commit) {
     enum { FILES = 3000 };
     stm_fs_mount_opts mopts;
     stm_fs *fs = st_mount("snapstep_mend", 128u * ST_MIB, 32u * ST_MIB, &mopts);
@@ -737,10 +862,13 @@ STM_TEST(fs_a_damaged_list_is_mended_by_the_next_commit) {
     stm_fs_stats st = {0};
     STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
     STM_ASSERT_TRUE(st.lists.unread == 0u && st.lists.deleting == 0u && st_owes(fs));
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
-    STM_ASSERT_TRUE(st.lists.unread == 2u && st.lists.failed == 0u && !st.wedged);
-    STM_ASSERT_FALSE(st_owes(fs));
+    for (unsigned i = 0; i < 2u; i++) {
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+        STM_ASSERT_TRUE(st.lists.unread == 2u * i && st.lists.failed == 0u && !st.wedged);
+        STM_ASSERT_EQ(st_owes(fs), i == 0u);
+    }
+    STM_ASSERT_EQ(st.lists.again, 0u);
     size_t left = 0;
     STM_ASSERT_OK(stm_snapshot_dead_list_count(
         stm_sync_snapshot_index(stm_fs_sync_for_test(fs)), snap, &left));

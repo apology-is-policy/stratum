@@ -261,7 +261,7 @@ scan reads labels 0 and 1 first, whose offsets do not depend on the size,
 takes the size their newest uberblock records for the device
 (`stm_ub_device_bytes`) and sets the device's layout to it
 (`stm_bdev_set_layout_bytes`) before reading labels 2 and 3; every label
-offset, the device probe (`sync_device_answers`) and the allocator's data
+offset, the device probe (`stm_bdev_reads_a_label`) and the allocator's data
 area use that layout. With no head copy decoding, the layout stays as the
 handle had it: the size the caller's roster records once `stm_pool_open`
 has run (it lays each live device out at its roster size, and

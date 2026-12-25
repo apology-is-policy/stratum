@@ -462,6 +462,7 @@ struct stm_fs {
     bool              check_res_armed;
     uint64_t          check_res;
     uint64_t          check_res_stores;   /* of it, what the stores take */
+    uint64_t          check_again;        /* nodes of the lists nobody had counted */
     /* The last epoch's whole deletes' reserve fit what it had available:
      * every commit since must keep it so (INV-2). */
     bool              check_inv2_held;
@@ -3151,6 +3152,11 @@ static void fs_admit_reset(stm_fs *fs)
         abort();
     }
     fs->check_res_armed = false;
+    /* A node of the lists that reads again was in nobody's count. */
+    stm_snapshot_lists_stats lists;
+    stm_snapshot_index_lists_stats(stm_sync_snapshot_index(fs->sync), &lists);
+    if (lists.again != fs->check_again) check_stores = false;
+    fs->check_again = lists.again;
 #endif
     if (s == STM_OK) s = stm_sync_meta_stores(fs->sync, &stores);
     if (s == STM_OK) s = stm_sync_meta_free_runs(fs->sync, &runs);
@@ -3620,6 +3626,24 @@ static stm_status fs_press_sweep(stm_fs *fs, uint64_t *by, bool *more)
     return STM_OK;
 }
 
+/* Whether an op refused with `s` asks again under fs->txn exclusive: a commit makes
+ * room, and an epoch that could not be read as it began may be readable by now. */
+static bool fs_admit_goes_on(stm_fs *fs, stm_status s)
+{
+    if (s == STM_ENOSPC) return true;
+    pthread_mutex_lock(&fs->admit_mu);
+    const bool unread = fs->admit_err != STM_OK;
+    pthread_mutex_unlock(&fs->admit_mu);
+    return unread;
+}
+
+/* Read such an epoch again. Nothing was admitted in it, so it begins anew without a
+ * commit. The caller excludes every span, as for fs_admit_reset. */
+static void fs_admit_reread(stm_fs *fs)
+{
+    if (fs->admit_err != STM_OK) fs_admit_reset(fs);
+}
+
 /* Admit the op's claim, refused in `epoch`, under fs->txn exclusive, which
  * is the caller's when this answers STM_OK. An op admitted beside others
  * asks inside its span, so none is admitted between the commit here and the
@@ -3635,6 +3659,7 @@ static stm_status fs_press_admit(stm_fs *fs, uint64_t epoch)
 {
     stm_status s = STM_ENOSPC;
     fs_press_lock(fs);
+    fs_admit_reread(fs);
     if (fs_admit_epoch(fs) != epoch) {
         fs_claim_remeasure(fs);
         s = fs_admit_try(fs);
@@ -3672,7 +3697,7 @@ static stm_status fs_admit(stm_fs *fs)
 #endif
     const uint64_t epoch = fs_admit_epoch(fs);
     stm_status s = fs_admit_ask(fs);
-    if (s != STM_ENOSPC) return s;
+    if (s == STM_OK || !fs_admit_goes_on(fs, s)) return s;
     s = fs_press_admit(fs, epoch);
     if (s == STM_OK) stm_rwlock_unlock(&fs->txn);
     return s;
@@ -3806,6 +3831,7 @@ static stm_status fs_admit_rollback(stm_fs *fs, uint64_t ds, uint64_t res,
                                     bool first, uint64_t *out_keep)
 {
     if (first) {
+        fs_admit_reread(fs);
         fs_mark_growing(fs);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
         if (fs_take_count(&fs->refuse_admits)) return STM_ENOSPC;
@@ -3842,7 +3868,7 @@ static stm_status fs_txn_begin_claim_by(stm_fs *fs, fs_txn *tx, bool commit)
     stm_status s = commit ? fs_admit_ask(fs) : fs_admit_try(fs);
     if (s == STM_OK) return STM_OK;
     fs_txn_end(fs, tx);
-    if (s != STM_ENOSPC || !commit) return s;
+    if (!commit || !fs_admit_goes_on(fs, s)) return s;
     s = fs_press_admit(fs, epoch);
     if (s == STM_OK) fs_txn_keep(tx);
     return s;
@@ -8523,6 +8549,7 @@ static stm_status fs_orphan_step(stm_fs *fs, stm_inode_index *iidx,
     }
 #endif
     fs_press_lock(fs);
+    fs_admit_reread(fs);
     bool fresh = fs_admit_idle(fs);     /* this epoch holds nothing else */
     for (;;) {
         fs_claim_restart(fs);

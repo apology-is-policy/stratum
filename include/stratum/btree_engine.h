@@ -471,21 +471,26 @@ typedef int (*stm_btree_engine_unreadable_cb)(uint64_t paddr, stm_status why,
 /*
  * For a tree whose content is not all its owner has, so that a part of it may be
  * lost and the rest go on. From here on a node is damaged when it fails two readings,
- * one after the other, with STM_ECORRUPT, STM_EBADTAG or STM_EIO. A damaged node is
- * left out with everything under it: the debt does not count it, and every op that
- * comes to it answers STM_ECORRUPT, also if it would read again, until a cut has
- * taken it out. Any other error of a read is the op's, and changes nothing. Before
- * the engine's first use; the serial path only, and one call at a time.
+ * one after the other, with STM_ECORRUPT, STM_EBADTAG or STM_EIO, and the store's
+ * ask_again, where it has one, says after each that the answer is the node's. Where it
+ * says no, that answer is the op's, STM_EIO too, and so is any other error of a read:
+ * it changes nothing. A damaged node is left out with everything under it: the debt
+ * does not count it, and every op that comes to it answers STM_ECORRUPT, also if it
+ * would read again, until one of the two cuts below has looked at it. Before the
+ * engine's first use; the serial path only, and one call at a time.
  */
 void stm_btree_engine_go_past_unreadable(stm_btree_engine *eng);
 
 /*
  * Take the first `most` damaged nodes that a path to a key in [lo_key, hi_key]
- * meets out of the tree, each with everything under it, down to an empty tree. In memory, as a delete: the next
- * commit makes it durable. Keys of theirs go to a neighbour from then on. A node
- * taken out is not freed, nor is one above it left without a child: the owner's
- * next sweep of what no tree names has them. *out_cut: how many, also on an error;
- * 0 when the range reads whole. A read's other error ends it.
+ * meets out of the tree, each with everything under it, down to an empty tree. In
+ * memory, as a delete: the next commit makes it durable. Keys of theirs go to a
+ * neighbour from then on. A node taken out is not freed, nor is one above it left
+ * without a child: the owner's next sweep of what no tree names has them. Each is
+ * read once more before it goes; one that reads stays, is left out no more, counts
+ * towards `most`, and in the debt from the next commit on. *out_cut and *out_again:
+ * how many went and how many read, also on an error; 0 and 0 when the range reads
+ * whole. A read's other error ends it.
  *
  * STM_ENOTSUPPORTED on an engine that was not told to go past them, or one with
  * messages; STM_EBUSY as the serial writes; STM_EINVAL on bad arguments.
@@ -494,18 +499,20 @@ STM_MUST_USE
 stm_status stm_btree_engine_cut_unreadable(stm_btree_engine *eng,
                                            const void *lo_key, size_t lo_key_len,
                                            const void *hi_key, size_t hi_key_len,
-                                           uint64_t most, uint64_t *out_cut);
+                                           uint64_t most, uint64_t *out_cut,
+                                           uint64_t *out_again);
 
 /*
- * The same for the damaged nodes found so far, wherever they are; it reads the
- * internal nodes and no leaf. *out_cut < most, on STM_OK: none is left.
+ * The same for the damaged nodes found before the last commit, wherever they are, so
+ * that a device that took a commit lies between the readings that found one and the
+ * one it goes for. It reads the internal nodes, and no leaf but those. Fewer than
+ * `most` in both together, on STM_OK: only what was found since is left.
  */
 STM_MUST_USE
 stm_status stm_btree_engine_cut_left_out(stm_btree_engine *eng, uint64_t most,
-                                         uint64_t *out_cut);
+                                         uint64_t *out_cut, uint64_t *out_again);
 
-/* Whether a damaged node was found that stm_btree_engine_cut_left_out has not
- * been asked to look for since. */
+/* Whether a damaged node was found that no cut has looked at since. */
 bool stm_btree_engine_leaves_out(stm_btree_engine *eng);
 
 /*

@@ -73,6 +73,7 @@ static stm_status load_root(stm_btree_engine *eng, eng_node **out);
 static stm_status engine_debt_get_locked(stm_btree_engine *eng,
                                          stm_btree_engine_debt *out);
 static void acct_adopt(stm_btree_engine *eng, const eng_pending *acct);
+static void acct_left_out(stm_btree_engine *eng);
 /* 9.8-BE (chunk 7b): the on-disk-buffer read consult — defined with the
  * concurrent-lookup block; the serial lookup above it also calls it. */
 static stm_status buffer_resolve_for_key(const eng_node *n,
@@ -93,11 +94,36 @@ static void cache_reset(stm_btree_engine *eng);
 static void walk_drop(stm_btree_engine *eng);
 static void node_free_recursive_cb(void *p);
 
+/* Where `paddr` stands among what is left out; left_out.n: it does not. */
+static uint32_t left_out_at(const stm_btree_engine *eng, uint64_t paddr)
+{
+    uint32_t i = 0;
+    while (i < eng->left_out.n && eng->left_out.v[i] != paddr) i++;
+    return i;
+}
+
 static bool is_left_out(const stm_btree_engine *eng, uint64_t paddr)
 {
-    for (uint32_t i = 0; i < eng->left_out.n; i++)
-        if (eng->left_out.v[i] == paddr) return true;
-    return false;
+    return left_out_at(eng, paddr) < eng->left_out.n;
+}
+
+static stm_status leave_out(stm_btree_engine *eng, uint64_t paddr, uint64_t gen)
+{
+    if (is_left_out(eng, paddr)) return STM_ECORRUPT;
+    const stm_status s = paddr_vec_push(&eng->left_out, paddr, gen);
+    return s == STM_OK ? STM_ECORRUPT : s;
+}
+
+/* `n` of them from `i` on are left out no more. */
+static void left_out_drop(stm_btree_engine *eng, uint32_t i, uint32_t n)
+{
+    paddr_vec *l = &eng->left_out;
+    if (i >= l->n || n == 0u) return;
+    memmove(l->v + i, l->v + i + n, (size_t)(l->n - i - n) * sizeof *l->v);
+    memmove(l->born + i, l->born + i + n, (size_t)(l->n - i - n) * sizeof *l->born);
+    l->n -= n;
+    if (i < eng->left_ripe)
+        eng->left_ripe -= n < eng->left_ripe - i ? n : eng->left_ripe - i;
 }
 
 /* A sector that cannot be read is damage too, on a device that reads. */
@@ -117,14 +143,13 @@ static stm_status node_read(stm_btree_engine *eng, uint64_t paddr, uint64_t gen,
                             eng_node **out)
 {
     if (!eng->past) return eng_node_read(eng, paddr, gen, csum, out);
-    if (is_left_out(eng, paddr)) return STM_ECORRUPT;
+    if (paddr != eng->looks && is_left_out(eng, paddr)) return STM_ECORRUPT;
     for (int reading = 0; reading < 2; reading++) {
         const stm_status r = eng_node_read(eng, paddr, gen, csum, out);
         if (!read_is_damage(r)) return r;
         if (eng->vt->ask_again && !eng->vt->ask_again(eng->vt_ctx, paddr, r)) return r;
     }
-    const stm_status s = paddr_vec_push(&eng->left_out, paddr, gen);
-    return s == STM_OK ? STM_ECORRUPT : s;
+    return leave_out(eng, paddr, gen);
 }
 
 /* Window waits run on CLOCK_MONOTONIC, so a step of the wall clock neither
@@ -648,6 +673,12 @@ static stm_status load_root_locked(stm_btree_engine *eng, eng_node **out)
  * root when publish_seq shows a commit published under the descent
  * (engine_published_since).
  */
+/* It reads, and is not what its parent says. Left out as one that does not read. */
+static stm_status child_is_wrong(stm_btree_engine *eng, const eng_child *ch)
+{
+    return eng->past ? leave_out(eng, ch->paddr, ch->gen) : STM_ECORRUPT;
+}
+
 static stm_status load_child(stm_btree_engine *eng, eng_node *node,
                               uint32_t idx, bool use_cache,
                               eng_node **out, bool *out_stale)
@@ -667,7 +698,7 @@ static stm_status load_child(stm_btree_engine *eng, eng_node *node,
     if (mem) { *out = mem; return STM_OK; }
 
     if (use_cache && eng_cache_get(&eng->cache, ch->paddr) != NULL)
-        return STM_ECORRUPT;            /* duplicate child paddr / cycle */
+        return child_is_wrong(eng, ch); /* duplicate child paddr / cycle */
 
     eng_node *child = NULL;
     stm_status s = node_read(eng, ch->paddr, ch->gen, ch->csum, &child);
@@ -676,7 +707,7 @@ static stm_status load_child(stm_btree_engine *eng, eng_node *node,
     /* The parent's bptr kind must agree with the decoded node kind. */
     if (child->is_leaf != ch->is_leaf) {
         eng_node_free(child);           /* not yet linked/cached — safe */
-        return STM_ECORRUPT;
+        return child_is_wrong(eng, ch);
     }
 
     eng_node *expected = NULL;
@@ -1623,8 +1654,31 @@ typedef struct {
     const void *lo, *hi;
     size_t      lo_len, hi_len;
     uint64_t    most, n;
-    bool        known;                  /* everywhere, but only what is left out */
+    uint64_t    again;                  /* read after all, and are left out no more */
+    bool        known;                  /* everywhere, but only what was left out
+                                         * before the last commit */
 } eng_cut;
+
+/* `node`'s child `i`, or the root (NULL), did not read. A cut is for good, so before
+ * it the node is read once more, and what reads stays in the tree and in memory:
+ * whoever comes to it next gets there. STM_ECORRUPT: it is damaged still, or it is
+ * not its turn yet (*later). Any other error is the op's. */
+static stm_status cut_looks(stm_btree_engine *eng, eng_node *node, uint32_t i,
+                            eng_cut *c, eng_node **out, bool *later)
+{
+    const uint64_t paddr = node ? node->children[i].paddr : eng->root_paddr;
+    *later = c->known && left_out_at(eng, paddr) >= eng->left_ripe;
+    if (*later) return STM_ECORRUPT;
+    eng->looks = paddr;
+    const stm_status s = node ? load_child(eng, node, i, /*use_cache=*/true, out, NULL)
+                              : load_root_locked(eng, out);
+    eng->looks = 0;
+    if (s != STM_OK && s != STM_ECORRUPT) return s;
+    left_out_drop(eng, left_out_at(eng, paddr), 1u);
+    eng->was_cut = true;                /* one way or the other */
+    if (s == STM_OK) c->again++;
+    return s;
+}
 
 /* *gone: no child is left to `node`, which the caller has to take out too. */
 static stm_status cut_walk(stm_btree_engine *eng, eng_node *node, eng_cut *c,
@@ -1634,15 +1688,17 @@ static stm_status cut_walk(stm_btree_engine *eng, eng_node *node, eng_cut *c,
     if (node->buf_count) return STM_ENOTSUPPORTED;      /* see node_insert */
     if (node->is_leaf) return STM_OK;
     uint32_t i = c->known ? 0 : eng_pivot_child_for(node, c->lo, c->lo_len);
-    while (c->n < c->most &&
+    while (c->n + c->again < c->most &&
            i <= (c->known ? node->n_pivots
                           : eng_pivot_child_for(node, c->hi, c->hi_len))) {
         const uint64_t before = c->n;
         if (c->known && node->children[i].is_leaf &&
             !is_left_out(eng, node->children[i].paddr)) { i++; continue; }
         eng_node *child = NULL;
-        bool out = false;
+        bool out = false, later = false;
         stm_status s = load_child(eng, node, i, /*use_cache=*/true, &child, NULL);
+        if (s == STM_ECORRUPT) s = cut_looks(eng, node, i, c, &child, &later);
+        if (later) { i++; continue; }
         if (s == STM_ECORRUPT) {
             c->n++;
             out = true;
@@ -1668,9 +1724,10 @@ static stm_status cut_walk(stm_btree_engine *eng, eng_node *node, eng_cut *c,
     return STM_OK;
 }
 
-static stm_status engine_cut(stm_btree_engine *eng, eng_cut c, uint64_t *out_cut)
+static stm_status engine_cut(stm_btree_engine *eng, eng_cut c, uint64_t *out_cut,
+                             uint64_t *out_again)
 {
-    *out_cut = 0;
+    *out_cut = *out_again = 0;
     eng_node *leaf = eng_node_new_leaf();       /* dirty; for a tree that empties */
     if (!leaf) return STM_ENOMEM;
     pthread_mutex_lock(&eng->serial_mu);
@@ -1681,12 +1738,13 @@ static stm_status engine_cut(stm_btree_engine *eng, eng_cut c, uint64_t *out_cut
                                                 memory_order_acquire))
         s = STM_ENOTSUPPORTED;
     eng_node *root = NULL;
-    bool gone = false;
+    bool gone = false, later = false;
     if (s == STM_OK) {
         s = load_root_locked(eng, &root);
+        if (s == STM_ECORRUPT) s = cut_looks(eng, NULL, 0u, &c, &root, &later);
         if (s == STM_ECORRUPT) {
-            c.n  = 1u;
-            gone = true;
+            c.n  = later ? 0u : 1u;
+            gone = !later;
             s    = STM_OK;
         } else if (s == STM_OK) {
             s = cut_walk(eng, root, &c, 0, &gone);
@@ -1701,14 +1759,15 @@ static stm_status engine_cut(stm_btree_engine *eng, eng_cut c, uint64_t *out_cut
             /* leak: strictly safer than freeing under a pinned reader */
         }
     }
-    if (c.n != 0u) eng->was_cut = true;
-    if (c.known && s == STM_OK && c.n < c.most) {
-        /* It went through the whole tree: what is noted still is in it no more, or
-         * was in memory all the while and may never have been counted. */
-        if (eng->left_out.n != 0u) eng->was_cut = true;
-        eng->left_out.n = 0;
+    if (c.known && s == STM_OK && c.n + c.again < c.most && eng->left_ripe != 0u) {
+        /* It went through the whole tree: what was found before the last commit and
+         * is noted still is in it no more, or was in memory all the while and may
+         * never have been counted. */
+        eng->was_cut = true;
+        left_out_drop(eng, 0u, eng->left_ripe);
     }
-    *out_cut = c.n;
+    *out_cut   = c.n;
+    *out_again = c.again;
     pthread_mutex_unlock(&eng->serial_mu);
     if (leaf) eng_node_free(leaf);
     return s;
@@ -1717,20 +1776,22 @@ static stm_status engine_cut(stm_btree_engine *eng, eng_cut c, uint64_t *out_cut
 stm_status stm_btree_engine_cut_unreadable(stm_btree_engine *eng,
                                            const void *lo_key, size_t lo_key_len,
                                            const void *hi_key, size_t hi_key_len,
-                                           uint64_t most, uint64_t *out_cut)
+                                           uint64_t most, uint64_t *out_cut,
+                                           uint64_t *out_again)
 {
-    if (!eng || !out_cut || most == 0u) return STM_EINVAL;
+    if (!eng || !out_cut || !out_again || most == 0u) return STM_EINVAL;
     if ((lo_key_len && !lo_key) || (hi_key_len && !hi_key)) return STM_EINVAL;
     return engine_cut(eng, (eng_cut){ .lo = lo_key, .lo_len = lo_key_len,
                                       .hi = hi_key, .hi_len = hi_key_len,
-                                      .most = most }, out_cut);
+                                      .most = most }, out_cut, out_again);
 }
 
 stm_status stm_btree_engine_cut_left_out(stm_btree_engine *eng, uint64_t most,
-                                         uint64_t *out_cut)
+                                         uint64_t *out_cut, uint64_t *out_again)
 {
-    if (!eng || !out_cut || most == 0u) return STM_EINVAL;
-    return engine_cut(eng, (eng_cut){ .most = most, .known = true }, out_cut);
+    if (!eng || !out_cut || !out_again || most == 0u) return STM_EINVAL;
+    return engine_cut(eng, (eng_cut){ .most = most, .known = true }, out_cut,
+                      out_again);
 }
 
 bool stm_btree_engine_leaves_out(stm_btree_engine *eng)
@@ -4127,6 +4188,7 @@ static stm_status commit_finalize_locked(stm_btree_engine *eng)
     if (!p->active) return STM_EINVAL;
 
     if (p->idle) {
+        acct_left_out(eng);
         walk_drop(eng);
         pending_reset(p);
         return STM_OK;
@@ -5830,6 +5892,17 @@ stm_status stm_btree_engine_debt_get(stm_btree_engine *eng,
     return s;
 }
 
+/* A commit is through, also one that had nothing to write. What was left out up to
+ * here may be cut from now on. And a cut took nodes nobody counts, or found one that
+ * reads and was not counted: the next asking walks the new tree. */
+static void acct_left_out(stm_btree_engine *eng)
+{
+    eng->left_ripe = eng->left_out.n;
+    if (eng->was_cut)
+        atomic_store_explicit(&eng->acct_seeded, false, memory_order_release);
+    eng->was_cut = false;
+}
+
 /* A finalized commit's shape change, and the totals it consumed. Before
  * the first seed the walk will read the new durable tree itself. */
 static void acct_adopt(stm_btree_engine *eng, const eng_pending *acct)
@@ -5838,10 +5911,7 @@ static void acct_adopt(stm_btree_engine *eng, const eng_pending *acct)
     atomic_fetch_add_explicit(&eng->test_commit_reserves, acct->fresh.n,
                               memory_order_relaxed);
 #endif
-    /* A cut takes nodes nobody counts: the next asking walks the new tree. */
-    if (eng->was_cut)
-        atomic_store_explicit(&eng->acct_seeded, false, memory_order_release);
-    eng->was_cut = false;
+    acct_left_out(eng);
     if (atomic_load_explicit(&eng->acct_seeded, memory_order_acquire)) {
         atomic_store_explicit(&eng->acct_internal,
             (uint64_t)((int64_t)atomic_load_explicit(&eng->acct_internal,

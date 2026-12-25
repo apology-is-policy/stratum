@@ -309,30 +309,44 @@ one while something is owed, `stm_fs_delete_snapshot` takes the first within the
 an operation that finds no room takes more before it is refused.
 
 **Damage.** A node of the entries' tree that does not read twice in a row, for its bytes or for
-its sector (`STM_ECORRUPT`, `STM_EBADTAG`, `STM_EIO`), is damaged, and stays so for the session
-even if it reads later (24-btree-engine.md, "A tree with a node that does not read"). A device
-that reads no label either is away, and nothing is damaged for that. A damaged node goes
-out of the tree with what it holds. A drop on its way to it and a rollback take it out where
-they stand; otherwise the index owes it from the moment anybody met it
-(`stm_snapshot_index_owes`, true then without a deleted snapshot), and the next step takes out
-all that is known to be damaged before it goes on (`stm_dead_tree_mend`; each cut costs the
-step what a place does). The entries are lost, and with them only the space of what they name:
-an entry that is gone frees nothing. That holds for a rollback too, where an entry that stayed
-would free a block of the view one day. The cut is durable with the commit, and from then on
-the tree reads whole.
+its sector (`STM_ECORRUPT`, `STM_EBADTAG`, `STM_EIO`), counts as damaged, and nobody comes to it
+from then on (24-btree-engine.md, "A tree with a node that does not read"). A device that reads
+no label either is away, and nothing is damaged for that. The index owes such a node from the
+moment anybody met it (`stm_snapshot_index_owes`, true then without a deleted snapshot). A
+damaged node goes out of the tree with what it holds: the entries are lost, and with them only
+the space of what they name, for an entry that is gone frees nothing. That holds for a rollback
+too, where an entry that stayed would free a block of the view one day. The cut is durable with
+the commit, and from then on the tree reads whole.
+
+A cut is for good, and a label is no proof: where a cache below the device answers for it (a
+guest's disk with `cache=writeback`, a file on macOS), a device that is away for a moment looks
+like damage, to every node a walk comes to. So a step never takes out what no commit has come
+after. A commit goes through only on a device that is there; the first step after one reads
+each such node once more, and it goes only if it does not read then either
+(`stm_dead_tree_mend`; each costs the step what a place does). One that reads is in the tree as
+before (`stm_snapshot_lists_stats.again`), and as nobody had counted what is under it, the step
+ends there and the next one goes on. A step that comes to a damaged node ends with
+`STM_ECORRUPT`, after a look at what lies behind the node (4,096 entries), so that the next one
+has the others there too. A device that comes and goes could keep that up for ever: two such
+steps with nothing given back between them count as one that failed (`STM_EAGAIN`), and an op that
+waits for room is told. A drop on its way to a damaged node and a rollback cannot wait, and take
+it out where they stand, after the same third reading: an outage that a cache hides and that ends
+between that reading and the commit can cost them the entries of that node.
 
 A mount marks what the tree names before it sweeps. Where a node is damaged it sweeps nothing
 (and refuses a pool whose bitmap has to be made anew), but its walk has then found every
-damaged node, the first commit takes them out, and the mount after that sweeps.
+damaged node, and every entry that cannot be (below); the second commit takes the nodes out, and
+the mount after that sweeps.
 
 An entry that no drop can have written, in a node that reads, goes alone. A step and a rollback
 strike it out where they meet it, and a drop under its key puts its own in the place. A reading
 that changes nothing (a mount's, for the nodes; a rollback's count) passes over it and keeps its
 key, up to 64 of them; the index owes them like a damaged node, and the next step strikes them
-out first. A mount that met one sweeps nothing: what the entry stood for is not known. An entry
-whose key does not lead to it (a key in the wrong leaf) cannot be struck out: the step that
-tries fails and is counted, a rollback that meets it wedges the pool. /ctl counts nodes and
-entries that went (`lists-unread`).
+out first, without waiting for a commit: their node read, with its own checksum. One that went
+with its leaf meanwhile is no failure of that step. A mount that met one sweeps nothing: what the
+entry stood for is not known. An entry whose key does not lead to it (a key in the wrong leaf)
+cannot be struck out: the step that comes to it fails and is counted, a rollback that meets it
+wedges the pool. /ctl counts nodes and entries that went (`lists-unread`).
 
 Any other error (`STM_ENOMEM`, `STM_EAGAIN`, an outage) says nothing of the node: what came to it fails,
 the delete goes on from there at a later commit, and a rollback is refused. A step that gave

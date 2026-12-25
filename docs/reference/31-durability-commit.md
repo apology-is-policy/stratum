@@ -265,9 +265,14 @@ tree (a rollback prices the tree it makes live into that entry before
 its commit, below). A dataset whose debt has not read since mount is
 outside the deletes' reserve until it reads (its ops are refused
 meanwhile). The tree of what only snapshots name serves the whole pool, so
-its debt has no such refusal: a damaged node is left out of it, and
+no damage of it refuses anything: a damaged node is left out of its debt, and
 nothing reaches into that node until a step has cut it out of the tree
-(24-btree-engine.md, "A tree with a node that does not read").
+(24-btree-engine.md, "A tree with a node that does not read"). A device that
+is away while that debt is read, and any other error of the epoch's reading,
+refuses the whole pool's claims (`admit_err`). It does so for no longer than it
+lasts: nothing is admitted in such an epoch, so the next op refused for it
+reads the epoch again under `fs->txn` exclusive, without a commit, and asks
+again (`fs_admit_reread`).
 
 An op claims, before it mutates, an upper bound on what it adds:
 engine messages per dataset (`fs_claim`: puts, deletes, spill blocks, leaf
@@ -340,9 +345,12 @@ step that got nowhere for an error is counted (`lists-steps-failed` in /ctl's `s
 commit. A crash finds the entries the last commit left, and the next mount's commits go
 on.
 
-A damaged node of the lists' tree is owed too, also where no snapshot is deleted: the step
-takes it out first (13-snapshot.md, "Damage"), and the reserve holds the least step from
-the moment the damage is known.
+A damaged node of the lists' tree is owed too, also where no snapshot is deleted: a step
+after the next commit takes it out first (13-snapshot.md, "Damage"), and the reserve holds the
+least step from the moment the damage is known. A node that reads again then was in no count:
+the epoch that begins after that commit counts what is under it, and until something is freed
+its deletes' reserve can be short by those nodes (an internal node or the root; leaves are
+counted by their parent all along).
 
 An admission is made inside the op's mutation span, as it begins
 (`fs_txn_begin_claim`), or under `fs->global` EX. A commit waits out every

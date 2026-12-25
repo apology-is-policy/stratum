@@ -1124,19 +1124,21 @@ goes on: otherwise one damaged leaf would wedge the pool at every delete beside 
 
 An engine whose tree may lose a part and serve with the rest is told so before its first use
 (`stm_btree_engine_go_past_unreadable`; the serial path only; the snapshots' dead lists are
-the one such tree). Five things change for it.
+the one such tree). Six things change for it.
 
 - **A reading** (`node_read`, whoever asks) that ends in damage, `STM_ECORRUPT`, `STM_EBADTAG` or
   `STM_EIO`, is made once more; damaged twice, the node is noted (`left_out`). From then on it
   is left out: whatever comes to it gets `STM_ECORRUPT` and the medium is not asked, also if
   it would read again. A price, a claim and a measure that were taken without the node so
-  hold until a cut has taken it out. Any other error is the asking op's, and nothing is
-  noted. `stm_btree_engine_leaves_out` says whether there is a note.
+  hold until a cut has looked at it. A child that reads and is not what its parent says is
+  left out the same way. Any other error is the asking op's, and nothing is noted.
+  `stm_btree_engine_leaves_out` says whether there is a note.
 - **After each of the two readings the store is asked** whether it says anything of the node
   (`ask_again` of the vtable; a store without one is taken at its word). The one over a device
   drops what the system has cached of it, so that the second reading comes from the medium
   (Linux; macOS has no such call), and for `STM_EIO` reads a label: a device that reads none is
-  away, and its error is the op's. A cut is for good, and an outage is no damage.
+  away, and its error is the op's. A label that reads proves less: a cache below the device may
+  have answered. So a note is not yet a verdict.
 - **The debt** leaves out a noted internal node with everything under it, where another engine
   answers the error. What is not counted must not be written, or the bound is none: so what
   stands in memory of a tree without changes is counted from there and not read. An op comes to
@@ -1150,9 +1152,15 @@ the one such tree). Five things change for it.
   commit what one delete does, and the debt is counted anew after that commit. The nodes are
   not freed: nothing under a damaged one is known, so the owner's sweep of what no tree names
   has them all. `stm_btree_engine_cut_unreadable` takes those on the way to a key range;
-  `stm_btree_engine_cut_left_out` takes the noted ones wherever they lie, reads internal nodes
-  and no sound leaf, and drops the notes once it has been through the whole tree. A noted
-  node that is in memory with changes is not cut: the commit writes it elsewhere.
+  `stm_btree_engine_cut_left_out` takes the noted ones wherever they lie, and reads internal
+  nodes and no leaf but those. A noted node that is in memory with changes is not cut: the
+  commit writes it elsewhere.
+- **Before a node goes it is read once more** (`cut_looks`), and one that reads stays. The note
+  goes, the node stays in memory, so that whoever asked for the cut gets there without another
+  reading, and the debt is counted anew after the commit, an idle one too: nobody had counted
+  what is under it. `stm_btree_engine_cut_left_out` looks only at what was noted before the
+  last commit (`left_ripe`): between the readings that condemned the node and the one that cuts
+  it lies a commit, which only a device that is there takes.
 
 ### The blocking forms
 

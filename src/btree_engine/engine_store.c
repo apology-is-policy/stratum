@@ -65,7 +65,8 @@ static stm_status engine_store_read(void *ctx_, uint64_t paddr,
 }
 
 /* A backend answers STM_EIO for any failure it cannot name, so whether the sector is
- * bad or the device is away is asked of the labels. */
+ * bad or the device is away is asked of the labels. A cache below the device may answer
+ * for them, so a true is no verdict: stm_btree_engine_cut_left_out waits for a commit. */
 static bool engine_store_ask_again(void *ctx_, uint64_t paddr, stm_status why)
 {
     const stm_engine_store_ctx *ctx = ctx_;
