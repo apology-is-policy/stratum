@@ -826,6 +826,11 @@ stm_status stm_inode_pin_freed_try(stm_inode_index *idx, uint64_t dataset_id,
                                    uint64_t ino,
                                    stm_inode_handle **out_handle);
 
+/* Wait until nobody holds inode `ino`'s pin. A pin of one that is gone answers
+ * STM_ENOENT at once, though whoever freed it may still be giving back what it
+ * held. The caller holds no pin. */
+void stm_inode_pin_wait(stm_inode_index *idx, uint64_t dataset_id, uint64_t ino);
+
 /*
  * RC-2: acquire the per-inode lock SHARED for (dataset_id, ino).
  *
