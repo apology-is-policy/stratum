@@ -25,7 +25,6 @@ documents them in depth.
 | **DEK** | Data Encryption Key. Per-dataset symmetric key. Wrapped blob on disk, unwrapped in RAM when a dataset is open. | [06-keyschema](06-keyschema.md) |
 | **EBR** | Epoch-Based Reclamation. Lock-free memory-reclamation scheme enabling `btree_lf` to retire old chains safely. | [04-ebr](04-ebr.md) |
 | **HKDF-SHA256** | RFC 5869 key derivation function. Used to derive the PQ-hybrid wrap key from the X25519 + ML-KEM-768 shared secrets. | [01-crypto](01-crypto.md) |
-| **HMAC-SIV** | Stratum's XChaCha20-SIV construction — HMAC-SHA256 acts as the SIV tag generator over the full nonce, AD, and plaintext. | [01-crypto](01-crypto.md) |
 | **HPKE** | Hybrid Public-Key Encryption (RFC 9180). Stratum's hybrid wrap is HPKE-inspired but not spec-compliant. | [01-crypto](01-crypto.md) |
 | **io_uring** | Linux async I/O submission ring. One of the `stm_bdev` backends. | [02-block](02-block.md) |
 | **jaanus** | Remote key-wrap daemon. Mutually exclusive with the in-process keyfile path for any key op. | [07-sb-sync](07-sb-sync.md) |
@@ -41,7 +40,7 @@ documents them in depth.
 | **uberblock** | 4 KiB on-disk struct holding pool metadata roots + counters for one commit. 63 slots per label × 4 labels per device. | [07-sb-sync](07-sb-sync.md) |
 | **wk** | `stm_hybrid_keys` — wrap keypair (PK + SK). 1216-byte PK, 2432-byte SK. In-process path (as opposed to janus). | [07-sb-sync](07-sb-sync.md) |
 | **X25519** | Classical elliptic-curve DH. Classical half of the PQ-hybrid wrap. | [01-crypto](01-crypto.md) |
-| **XChaCha20-SIV** | Stratum's custom nonce-misuse-resistant AEAD, for a pool made for a CPU without AES instructions. 64-byte key (K_MAC ‖ K_ENC; a pool's are derived from its 32 bytes), 32-byte nonce, 16-byte tag. | [01-crypto](01-crypto.md) |
+| **XChaCha20-SIV** | Stratum's custom nonce-misuse-resistant AEAD, for a pool made for a CPU without AES instructions. Keyed BLAKE3 over the nonce, the AD and the plaintext makes the tag, which is the synthetic IV. 64-byte key (K_MAC ‖ K_ENC; a pool's are derived from its 32 bytes), 32-byte nonce, 16-byte tag. | [01-crypto](01-crypto.md) |
 | **xxHash3** | Fast non-cryptographic hash. Used for `se_xxh` on unencrypted extents and in-memory structural hashing. | [01-crypto](01-crypto.md) |
 
 ## Protocol terms

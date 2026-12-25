@@ -44,7 +44,7 @@ static void plain_or_sealed(stm_aead_mode mode)
     stm_btree_crypt_ctx no[6] = { { 0 }, sealed, sealed, sealed, sealed, plain };
     no[1].plain = true;
     no[2].mode = STM_AEAD_INVALID;
-    no[3].mode = (stm_aead_mode)3;
+    no[3].mode = (stm_aead_mode)4;
     no[4].metadata_key = NULL;
     no[5].mode = mode;
     STM_ASSERT_OK(stm_crypto_init());

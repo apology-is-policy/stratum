@@ -1920,17 +1920,17 @@ Standards reference: CAESAR; proposed as ISO/IEC 18033-7.
 
 - The pool's or the dataset's 32-byte key `K`, 32-byte nonce `N`, 16-byte tag.
 - Two subkeys: `K_MAC || K_ENC = HKDF-Expand-SHA256(K, "stratum-seal-xchacha20-siv-v1", 64)`. No key serves two ciphers, nor the MAC and the cipher both.
-- `N' = N[16:32] || N[0:16]`, so that the block's generation is the last eight bytes. `V = HMAC-SHA256(K_MAC, N' || le64(|AD|) || AD || le64(|PT|) || PT)`, `TAG = V[0:16]`, `CT = XChaCha20(K_ENC, TAG || N'[24:32], PT)`. A synthetic IV in the manner of RFC 5297, of our own making and not a published standard.
+- `N' = N[16:32] || N[0:16]`, so that the block's generation is the last eight bytes. `TAG = BLAKE3-keyed(K_MAC, N' || le64(|AD|) || AD || le64(|PT|) || PT)[0:16]`, `CT = XChaCha20(K_ENC, TAG || N'[24:32], PT)`. A synthetic IV in the manner of RFC 5297, of our own making and not a published standard.
 - What 16 bytes of tag bound: a forged block passes with probability 2^-128 a try. Two blocks share a key stream only if they are of one generation and one key and their tags are the same by chance: about q²/2^129 for q blocks sealed in one generation, 2^-49 for 2^40 of them.
 - Nonce-misuse resistant: if a nonce accidentally repeats, an attacker learns only that two plaintexts were equal. No CPA-break.
-- Each byte is read twice, once for the MAC. Measured on the Raspberry Pi 400: 77 MiB/s for a 16 KiB node, HMAC-SHA256 120 of its own and XChaCha20 212; on an Apple M2 about 200 MiB/s. The same on every CPU, with or without AES.
-- Atop libsodium's HMAC-SHA256 and XChaCha20 alone (`src/crypto/aead_xchacha20_siv.c`, `seal.c`).
+- Each byte is read twice, once for the MAC. Measured on the Raspberry Pi 400: 130 MiB/s for a 16 KiB node, keyed BLAKE3 339 of its own and XChaCha20 212 (with HMAC-SHA256, 120 of its own, it was 77); on an Apple M2 about 380 MiB/s. The same on every CPU, with or without AES.
+- Atop BLAKE3's library, which the tree has for its hashes, and libsodium's XChaCha20 (`src/crypto/aead_xchacha20_siv.c`, `seal.c`).
 
 #### 7.5.3 Mode selection
 
-At pool creation, for good: AEGIS-256 if the machine that makes the pool has AES instructions (AES-NI on x86, the crypto extensions on ARM), XChaCha20-SIV otherwise, or what `stratum-mkfs --cipher` names. An image made on one machine to run on another should be told: an AEGIS-256 pool runs ten times slower than need be on a CPU without AES.
+At pool creation, for good: AEGIS-256 if the machine that makes the pool has AES instructions (AES-NI on x86, the crypto extensions on ARM), XChaCha20-SIV otherwise, or what `stratum-mkfs --cipher` names. An image made on one machine to run on another should be told: an AEGIS-256 pool runs some eighteen times slower than need be on a CPU without AES.
 
-The mode is one byte of the uberblock, `ub_cipher`, the same for every device and every commit. All of the pool is sealed in it: metadata nodes, extents, CAS chunks. The key schema, which must be read before there is a key, is the one tree that is not sealed (§7.7.3). A mount refuses a mode it does not know (`STM_ENOTSUPPORTED`) and none (`STM_ECORRUPT`); a byte that was changed to the other mode opens nothing, since the two never share a key. A change of mode is a new pool and a send: a stream carries plaintext records, and the receiving pool seals them in its own (§11).
+The mode is one byte of the uberblock, `ub_cipher`, the same for every device and every commit: 1 for AEGIS-256, 3 for XChaCha20-SIV. A construction keeps its number, so a change to one takes a new number; 2 was XChaCha20-SIV with HMAC-SHA256 for its MAC, and is refused. All of the pool is sealed in it: metadata nodes, extents, CAS chunks. The key schema, which must be read before there is a key, is the one tree that is not sealed (§7.7.3). A mount refuses a mode it does not know (`STM_ENOTSUPPORTED`) and none (`STM_ECORRUPT`); a byte that was changed to the other mode opens nothing, since the two never share a key. A change of mode is a new pool and a send: a stream carries plaintext records, and the receiving pool seals them in its own (§11).
 
 Not built: a dataset with a mode of its own (`dataset set encryption=...`).
 
@@ -2369,7 +2369,6 @@ Both are per-extent, independent of the Merkle tree. The Merkle tree covers the 
 - **Root salt randomness source**: at pool creation, we pull 32 bytes from `/dev/urandom` (or libsodium `randombytes_buf`). OS-level entropy is assumed sufficient. If this becomes a concern (e.g., containerized environments without good entropy), we could require the key agent to provide the salt.
 - **Retired key retention policy**: how long do we keep retired keys around? Until no extent references them (scrub can prove this), then prune. Default: never prune automatically; admin-triggered.
 - **Merkle tree fan-out**: we implicitly use the Bε-tree's structure (fan-out ~100 for internal nodes). Alternative: a separate, flatter Merkle tree specifically for integrity. Probably not worth the overhead; using the Bε-tree structure is sufficient.
-- **The SIV mode's MAC**: HMAC-SHA256 is the slower half on a CPU without AES (§7.5.2). Keyed BLAKE3, which the tree has, measured three times as fast on the Raspberry Pi 400 (339 MiB/s for a node, the mode with it 130). It would change the construction and so the format.
 - **Key agent protocol**: 9P vs bespoke. Committed to 9P for consistency. Bespoke would be marginally simpler but introduces another wire format.
 - **Scrub parallelism**: single-threaded scrub is simple; parallel scrub (many devices in parallel) is faster. Default: parallel, one thread per device.
 - **Merkle salt per-commit vs per-pool**: a per-commit salt would thwart precomputation attacks more thoroughly, at the cost of changing the Merkle tree entirely on every commit (bad for incremental updates). Current decision: per-pool salt, acceptable tradeoff.
@@ -4308,7 +4307,7 @@ Throughout this section:
 
 - Tree traversal: O(log n) metadata nodes, each a cache hit in the common case (W-TinyLFU cache §6.6.4).
 - Disk read: one async submission via io_uring [§9.4.3].
-- Decrypt: AEGIS-256 at ~6 GB/s/core or XChaCha20-SIV at ~0.2 GB/s/core [§7.5.2].
+- Decrypt: AEGIS-256 at ~6 GB/s/core or XChaCha20-SIV at ~0.4 GB/s/core [§7.5.2].
 - Decompression (if enabled): LZ4 ~5 GB/s/core; ZSTD ~1 GB/s/core.
 
 Target p99.9: 500 µs on cache miss (§4.14 VISION budget).

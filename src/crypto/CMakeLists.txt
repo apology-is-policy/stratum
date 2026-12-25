@@ -19,7 +19,7 @@ target_include_directories(stm_crypto PUBLIC
 
 target_link_libraries(stm_crypto
     PRIVATE stm_warnings stm_sanitize stm_coverage
-    PRIVATE PkgConfig::LIBSODIUM
+    PRIVATE PkgConfig::LIBSODIUM blake3
     PUBLIC  stm_util)
 
 if(STM_ENABLE_PQ)
