@@ -1,0 +1,96 @@
+# One stage of tlc-release.yml: some hours of TLC on each piece, from its start or
+# from the checkpoint the stage before kept. Says which pieces have no verdict yet.
+name: tlc-stage
+
+on:
+  workflow_call:
+    inputs:
+      stage:
+        type: number
+        required: true
+      pieces:
+        description: a JSON list of pieces
+        type: string
+        required: true
+      cap:
+        description: seconds of TLC
+        type: number
+        default: 20000
+    outputs:
+      left:
+        value: ${{ jobs.left.outputs.left }}
+
+jobs:
+  run:
+    name: ${{ matrix.piece }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 14
+      matrix:
+        piece: ${{ fromJSON(inputs.pieces) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: tla2tools v1.7.4
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
+              https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla2tools.jar" \
+              | sha256sum -c -
+
+      - if: inputs.stage > 1
+        uses: actions/download-artifact@v4
+        with:
+          name: left-${{ inputs.stage }}-${{ matrix.piece }}
+          path: run
+
+      - name: TLC on ${{ matrix.piece }}
+        id: tlc
+        env:
+          PIECE: ${{ matrix.piece }}
+        run: |
+          python3 tools/tlc-release.py stage /tmp/tla2tools.jar "$PIECE" ${{ inputs.cap }} run
+          [ -e "run/$PIECE.txt" ] || echo "next=$((${{ inputs.stage }} + 1))" >> "$GITHUB_OUTPUT"
+
+      - if: steps.tlc.outputs.next != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: left-${{ steps.tlc.outputs.next }}-${{ matrix.piece }}
+          path: run
+          retention-days: 5
+
+      - if: always() && steps.tlc.outputs.next == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: said-${{ matrix.piece }}
+          path: |
+            run/${{ matrix.piece }}.txt
+            run/out.txt
+          if-no-files-found: ignore
+
+  left:
+    name: what is left
+    needs: run
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      left: ${{ steps.l.outputs.left }}
+    steps:
+      - id: l
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          NEXT: ${{ inputs.stage }}
+        run: |
+          left=$(gh api --paginate "$RUN/artifacts?per_page=100" --jq '.artifacts[].name' \
+              | sed -n "s/^left-$((NEXT + 1))-//p" | sort -u | jq -R . | jq -cs .)
+          echo "left=$left" | tee -a "$GITHUB_OUTPUT"
