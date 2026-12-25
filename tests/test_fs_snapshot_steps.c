@@ -289,15 +289,21 @@ STM_TEST(fs_a_write_takes_the_room_deleted_snapshots_owe) {
     st_done(fs);
 }
 
-static uint64_t st_name(stm_fs *fs, uint64_t dir, const char *pre, unsigned i,
-                        stm_status *out)
+static uint64_t st_name_in(stm_fs *fs, uint64_t ds, uint64_t dir, const char *pre,
+                           unsigned i, stm_status *out)
 {
     char nm[24];
     uint64_t ino = 0;
     const int l = snprintf(nm, sizeof nm, "%s%u", pre, i);
-    *out = stm_fs_create_file(fs, 1, dir, (const uint8_t *)nm, (uint8_t)l, 0100644u,
+    *out = stm_fs_create_file(fs, ds, dir, (const uint8_t *)nm, (uint8_t)l, 0100644u,
                               0, 0, &ino);
     return ino;
+}
+
+static uint64_t st_name(stm_fs *fs, uint64_t dir, const char *pre, unsigned i,
+                        stm_status *out)
+{
+    return st_name_in(fs, 1, dir, pre, i, out);
 }
 
 /* As the write, of the metadata area: files are made until there is no node for
@@ -351,14 +357,156 @@ STM_TEST(fs_a_create_takes_the_nodes_deleted_snapshots_owe) {
     st_done(fs);
 }
 
+/* `n` inodes on `fs`, a snapshot, and every inode changed: it names nodes, and no
+ * block. */
+static uint64_t st_nodes_held(stm_fs *fs, unsigned n, size_t *out_nodes)
+{
+    static uint64_t ino[4000];
+    uint64_t root = 0, snap = 0;
+    stm_status s = STM_OK;
+    STM_ASSERT_TRUE(n <= sizeof ino / sizeof ino[0]);
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1, 0755u, 0, 0, &root));
+    for (unsigned i = 0; i < n; i++) {
+        ino[i] = st_name(fs, root, "held", i, &s);
+        STM_ASSERT_OK(s);
+    }
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+    for (unsigned i = 0; i < n; i++)
+        STM_ASSERT_OK(stm_fs_chmod(fs, 1, ino[i], 0600u));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    size_t blocks = 0;
+    stm_snapshot_index *idx = stm_sync_snapshot_index(stm_fs_sync_for_test(fs));
+    STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, snap, &blocks));
+    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(idx, snap, out_nodes));
+    STM_ASSERT_EQ(blocks, 0u);
+    return snap;
+}
+
+/* An op that no pool could take is refused only once every deleted snapshot has given
+ * back all it held and no block of it waits to be free: a step may free nodes alone,
+ * which no sweep counts, and the last one blocks, which the next sweep has. So for the
+ * metadata area and for the data; for the data also where the first step finds no room
+ * in its commit and the second takes all there is. */
+STM_TEST(fs_a_refused_op_has_seen_all_that_deleted_snapshots_owe) {
+    enum { FILES = 500 };
+    static const struct { bool nodes, data; uint64_t step; uint32_t late; } leg[] = {
+        { true,  false, 8u,   0 }, { false, false, 100u, 0 }, { false, false, 0, 1u },
+        { true,  true,  8u,   0 }, { false, true,  100u, 0 }, { false, true,  0, 1u },
+    };
+    for (size_t l = 0; l < sizeof leg / sizeof leg[0]; l++) {
+        stm_fs_mount_opts mopts;
+        stm_fs *fs = st_mount("snapstep_hopeless", 64u * ST_MIB, 16u * ST_MIB, &mopts);
+        if (!fs) return;
+        stm_sync *sync = stm_fs_sync_for_test(fs);
+        uint64_t snap = 0, at = 0;
+        size_t nodes = 0;
+        if (leg[l].nodes) {
+            snap = st_nodes_held(fs, 2000u, &nodes);
+            STM_ASSERT_TRUE(nodes >= 3u * leg[l].step);
+        } else {
+            st_files(fs, 1, FILES, 0x81);
+            STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+            st_files(fs, 1, FILES, 0x82);
+        }
+        stm_fs_set_lists_step_for_test(fs, STM_FS_LISTS_NO_STEP);
+        STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, NULL));
+        for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(fs));
+        STM_ASSERT_TRUE(st_owes(fs));
+        STM_ASSERT_EQ(stm_sync_pending_free_blocks(sync), 0u);
+        stm_fs_set_lists_step_for_test(fs, leg[l].step);
+        stm_fs_lists_step_fits_for_test(fs, 0, leg[l].late);
+        const uint64_t steps = stm_fs_lists_steps_for_test(fs);
+        if (leg[l].data)
+            STM_ASSERT_ERR(stm_fs_reserve(fs, 64u * ST_MIB / 4096u, 0, &at), STM_ENOSPC);
+        else
+            STM_ASSERT_ERR(stm_fs_claim_raw_for_test(fs, 1, 1000000u, 0, NULL),
+                           STM_ENOSPC);
+        stm_test_info("leg %zu: %llu steps", l, (unsigned long long)
+                      (stm_fs_lists_steps_for_test(fs) - steps));
+        STM_ASSERT_FALSE(st_owes(fs));
+        STM_ASSERT_EQ(stm_sync_pending_free_blocks(sync), 0u);
+        if (!leg[l].nodes) st_files_are(fs, 1, FILES, 0x82);
+        st_done(fs);
+    }
+}
+
+/* A step is as large as its commit has room for: half of what was asked for and half
+ * of that again, down to the least there is; with no room for that either it waits
+ * for the next commit, and all it was about is still owed. */
+STM_TEST(fs_a_step_is_as_large_as_its_commit_has_room_for) {
+    enum { FILES = 500 };
+    stm_fs_mount_opts mopts;
+    stm_fs *fs = st_mount("snapstep_room", 64u * ST_MIB, 16u * ST_MIB, &mopts);
+    if (!fs) return;
+    uint64_t snap = 0;
+    st_files(fs, 1, FILES, 0x91);
+    (void)st_settle(fs, 8u);
+    const uint64_t had = st_free_blocks(fs);
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+    st_files(fs, 1, FILES, 0x92);
+    stm_fs_set_lists_step_for_test(fs, STM_FS_LISTS_NO_STEP);
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, NULL));
+    for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_fs_set_lists_step_for_test(fs, 0);
+
+    const uint64_t steps = stm_fs_lists_steps_for_test(fs), full = st_free_blocks(fs);
+    STM_ASSERT_EQ(full + 2u * FILES, had);                  /* two blocks each */
+    stm_fs_lists_step_fits_for_test(fs, 63u, 3u);           /* not even the least */
+    for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_lists_steps_for_test(fs), steps);
+    STM_ASSERT_EQ(st_free_blocks(fs), full);
+    STM_ASSERT_TRUE(st_owes(fs));
+    stm_fs_lists_step_fits_for_test(fs, 200u, 1u);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_fs_lists_steps_for_test(fs), steps + 1u);
+    stm_fs_lists_step_fits_for_test(fs, 0, 3u);
+    for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(fs));
+    const uint64_t some = st_free_blocks(fs) - full;
+    stm_test_info("room for 200: %llu blocks", (unsigned long long)some);
+    STM_ASSERT_TRUE(some > 2u * 64u && some <= 2u * 128u && st_owes(fs));
+    STM_ASSERT_TRUE(st_settle(fs, 8u) >= 1u);
+    STM_ASSERT_EQ(st_free_blocks(fs), had);
+    st_done(fs);
+}
+
+/* A rollback commits twice. The first takes a step of what is owed; the second, which
+ * the swapped tree waits for, has room for that alone. */
+STM_TEST(fs_a_rollbacks_second_commit_takes_no_step) {
+    enum { FILES = 300 };
+    stm_fs_mount_opts mopts;
+    stm_fs *fs = st_mount("snapstep_second", 64u * ST_MIB, 16u * ST_MIB, &mopts);
+    if (!fs) return;
+    uint64_t other = 0, gone = 0, snap = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "other", &other));
+    st_files(fs, other, FILES, 0xa1);
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, other, "gone", 4, &gone));
+    st_files(fs, other, FILES, 0xa2);
+    st_files(fs, 1, FILES, 0xa3);
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+    st_files(fs, 1, FILES, 0xa4);
+    stm_fs_set_lists_step_for_test(fs, STM_FS_LISTS_NO_STEP);
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, gone, NULL));
+    stm_fs_set_lists_step_for_test(fs, 32u);
+    const uint64_t steps = stm_fs_lists_steps_for_test(fs);
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, 1, snap, false));
+    STM_ASSERT_EQ(stm_fs_lists_steps_for_test(fs), steps + 1u);
+    STM_ASSERT_TRUE(st_owes(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));                               /* the control */
+    STM_ASSERT_EQ(stm_fs_lists_steps_for_test(fs), steps + 2u);
+    (void)st_settle(fs, 32u);
+    st_files_are(fs, 1, FILES, 0xa3);
+    st_files_are(fs, other, FILES, 0xa2);
+    st_done(fs);
+}
+
 /* A node that gets no entry stays allocated and is counted: it costs the commit
- * nothing, and the snapshot is whole. */
+ * nothing, no other tree is given it, and the snapshot is whole. */
 STM_TEST(fs_a_node_with_no_entry_is_kept_and_counted) {
     enum { FILES = 400 };
     static uint64_t ino[FILES];
     stm_fs_mount_opts mopts;
-    stm_fs *fs = st_mount("snapstep_noentry", TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES,
-                          &mopts);
+    stm_fs *fs = st_mount("snapstep_noentry", 32u * ST_MIB, 4u * ST_MIB, &mopts);
     if (!fs) return;
     uint64_t root = 0, snap = 0;
     STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1, 0755u, 0, 0, &root));
@@ -383,6 +531,24 @@ STM_TEST(fs_a_node_with_no_entry_is_kept_and_counted) {
         STM_ASSERT_OK(stm_fs_chmod(fs, 1, ino[i], 0640u));
         STM_ASSERT_OK(stm_fs_commit(fs));
     }
+    /* Another dataset's tree takes what is free, and lets go of it again. */
+    uint64_t fill = 0, froot = 0;
+    unsigned made = 0;
+    STM_ASSERT_OK(stm_fs_create_dataset(fs, 1, "fill", &fill));
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, fill, 0755u, 0, 0, &froot));
+    while (s == STM_OK && made < 1000000u) {
+        (void)st_name_in(fs, fill, froot, "f", made, &s);
+        if (s == STM_OK) made++;
+    }
+    STM_ASSERT_ERR(s, STM_ENOSPC);
+    assert_metadata_full(fs);
+    stm_test_info("%u files until the area was full", made);
+    for (unsigned i = 0; i < made; i++) {
+        char nm[24];
+        const int l = snprintf(nm, sizeof nm, "f%u", i);
+        STM_ASSERT_OK(stm_fs_unlink(fs, fill, froot, (const uint8_t *)nm, (uint8_t)l));
+    }
+    for (unsigned i = 0; i < 4u; i++) STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, 1, snap, false));
     for (int round = 0; fs && round < 2; round++) {
         for (unsigned i = 0; i < FILES; i++) {
@@ -395,9 +561,10 @@ STM_TEST(fs_a_node_with_no_entry_is_kept_and_counted) {
     st_done(fs);
 }
 
-/* An entry since the capture that does not read may name a block the rollback makes
- * live again: with its entry left, a later delete would free it. So the rollback is
- * refused, and only what was dirty has been committed; a clone reads the snapshot. */
+/* An entry since the capture that the device does not give may name a block the
+ * rollback makes live again: with its entry left, a later delete would free it. (One in
+ * a damaged node goes out of the tree instead.) So the rollback is refused, and only
+ * what was dirty has been committed; a clone reads the snapshot. */
 STM_TEST(fs_a_rollback_is_refused_past_an_entry_that_does_not_read) {
     enum { FILES = 300 };
     stm_fs_mount_opts mopts;
@@ -414,8 +581,8 @@ STM_TEST(fs_a_rollback_is_refused_past_an_entry_that_does_not_read) {
     STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, s1, &before[0]));
     STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, s2, &before[1]));
 
-    stm_snapshot_lists_fail_for_test(idx, STM_OK, STM_ECORRUPT);
-    STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, 1, s1, false), STM_ECORRUPT);
+    stm_snapshot_lists_fail_for_test(idx, STM_OK, STM_EIO);
+    STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, 1, s1, false), STM_EIO);
     stm_fs_stats st = {0};
     STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
     STM_ASSERT_FALSE(st.wedged);

@@ -144,6 +144,13 @@ uint64_t stm_fs_admit_least_for_test(stm_fs *fs, const stm_sync_store_growth *g,
 #define STM_FS_LISTS_NO_STEP UINT64_MAX
 void stm_fs_set_lists_step_for_test(stm_fs *fs, uint64_t most);
 
+/* The next `rounds` steps find room for `fits` entries at most, as in an epoch that
+ * holds much else. */
+void stm_fs_lists_step_fits_for_test(stm_fs *fs, uint64_t fits, uint32_t rounds);
+
+/* How many steps went on since the mount. */
+uint64_t stm_fs_lists_steps_for_test(stm_fs *fs);
+
 /* The deletes' reserve were the stores of these sizes, in nodes. */
 uint64_t stm_fs_deletes_reserve_over_for_test(stm_fs *fs,
                                               const stm_sync_stores *stores);

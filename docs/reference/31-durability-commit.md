@@ -260,7 +260,10 @@ and its entry keeps the minimal delete the last epoch priced in that
 tree (a rollback prices the tree it makes live into that entry before
 its commit, below). A dataset whose debt has not read since mount is
 outside the deletes' reserve until it reads (its ops are refused
-meanwhile).
+meanwhile). The tree of what only snapshots name serves the whole pool, so
+its debt has no such refusal: a node that does not read is left out of it,
+and nothing reaches into that node until the next epoch asks again
+(24-btree-engine.md, "A tree with a node that does not read").
 
 An op claims, before it mutates, an upper bound on what it adds:
 engine messages per dataset (`fs_claim`: puts, deletes, spill blocks, leaf

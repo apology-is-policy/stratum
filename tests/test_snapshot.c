@@ -1684,7 +1684,96 @@ STM_TEST(snap_lists_abort_tells_what_is_lost) {
                                                                12u, &go));
     stm_snapshot_index_abort(f.idx);
     STM_ASSERT_TRUE(stm_snapshot_index_lists_lost(f.idx));
+    /* The tree that let go of it names it again. */
+    STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(f.idx, a, &n));
+    STM_ASSERT_EQ(n, (size_t)0);
     sl_close(&f);
+}
+
+/* A mount hears of every node the entries name, however many batches that takes, and
+ * of none that is data. */
+STM_TEST(snap_every_node_of_the_lists_is_marked) {
+    enum { NODES = 150 };
+    sl_fix f = sl_open("marks");
+    uint64_t a = 0, b = 0;
+    bool go = false;
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 2, "b", 0, 0, NULL, 10u, &b));
+    for (uint32_t k = 1; k <= NODES; k++) {
+        STM_ASSERT_OK(stm_snapshot_index_overwrite_bootstrap_block(
+            f.idx, 1u + k % 2u, 1000u + k, 5u, 11u + k % 7u, &go));
+        STM_ASSERT_FALSE(go);
+        STM_ASSERT_OK(stm_snapshot_index_overwrite_block(f.idx, 1, 5000u + k, 5u, 12u,
+                                                         &go));
+        STM_ASSERT_FALSE(go);
+    }
+    sl_nodes l = { .n = 0 };
+    STM_ASSERT_OK(stm_snapshot_index_reconcile_mark(f.idx, sl_node_cb, &l));
+    size_t named = 0;
+    for (size_t i = 0; i < l.n; i++) named += l.v[i] > 1000u && l.v[i] <= 1000u + NODES;
+    STM_ASSERT_EQ(l.n, (size_t)NODES);          /* nothing is written yet */
+    STM_ASSERT_EQ(named, (size_t)NODES);
+    for (uint32_t k = 1; k <= NODES; k++) STM_ASSERT_TRUE(t_has(l.v, l.n, 1000u + k));
+    sl_close(&f);
+}
+
+/* A device that fails a read is no damage: whoever met it answers so, no node goes
+ * out of the tree, and with the next try all of it is there. */
+STM_TEST(snap_a_read_the_device_failed_takes_nothing_from_the_lists) {
+    enum { BLOCKS = 3000 };
+    unsigned fired = 0;
+    for (int what = 0; what < 3; what++) {      /* a rollback's look, a delete, a drop */
+        for (int64_t nth = 1;; nth++) {
+            sl_fix f = sl_open("eio");
+            uint64_t a = 0, e = 0, freed = 0;
+            bool go = false;
+            stm_tree_image_root root;
+            stm_snapshot_lists_stats st;
+            t_given g = { 0 };
+            STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+            for (uint32_t k = 1; k <= BLOCKS; k++)
+                STM_ASSERT_OK(stm_snapshot_index_overwrite_block(
+                    f.idx, 1, k, 5u, 11u + (uint64_t)k * 10u / BLOCKS, &go));
+            STM_ASSERT_OK(spp_commit_root(f.idx, 90u, &root));
+            stm_snapshot_index_close(f.idx);
+            f.idx = spp_index(f.d, f.b);
+            STM_ASSERT_OK(stm_snapshot_index_load(f.idx, &root));
+            if (what == 1) STM_ASSERT_OK(stm_snapshot_delete(f.idx, a));
+            const uint32_t was = stm_bdev_inject_read_fired_count(f.d);
+            stm_bdev_inject_read_fail_after(f.d, nth);
+            stm_status s = STM_OK;
+            if (what == 0)
+                s = stm_snapshot_rollback_measure(f.idx, a, &e);
+            else if (what == 1)
+                for (unsigned i = 0; i < 100u && s == STM_OK; i++)
+                    s = stm_snapshot_collect(f.idx, 500u, &T_GIVEN_OPS, &g, &freed);
+            else
+                s = stm_snapshot_index_overwrite_block(f.idx, 1, BLOCKS + 1u, 5u, 15u, &go);
+            const bool hit = stm_bdev_inject_read_fired_count(f.d) != was;
+            stm_bdev_inject_read_fail_after(f.d, 0);
+            fired += hit;
+            /* A step that got on answers STM_OK, and the next one goes on. */
+            STM_ASSERT_TRUE(s == (hit ? STM_EIO : STM_OK) || (what == 1 && s == STM_OK));
+            stm_snapshot_index_lists_stats(f.idx, &st);
+            STM_ASSERT_TRUE(st.unread == 0u && st.retained_blocks == 0u);
+            const uint32_t put = what == 2 && s == STM_OK;
+            if (what == 1) {
+                t_snap_collect_all(f.idx, &g);
+            } else {
+                STM_ASSERT_OK(stm_snapshot_rollback_measure(f.idx, a, &e));
+                STM_ASSERT_EQ(e, (uint64_t)BLOCKS + put);
+                STM_ASSERT_OK(t_snap_delete(f.idx, a, &g));
+            }
+            STM_ASSERT_EQ(g.n_blocks, (size_t)BLOCKS + put);
+            stm_snapshot_index_lists_stats(f.idx, &st);
+            STM_ASSERT_EQ(st.unread, 0u);
+            t_given_free(&g);
+            sl_close(&f);
+            if (!hit) break;
+        }
+    }
+    stm_test_info("%u reads failed, one at a time", fired);
+    STM_ASSERT_TRUE(fired >= 10u);
 }
 
 /* Whoever takes an entry has just read it: one that is not there is damage. */
@@ -1708,6 +1797,84 @@ STM_TEST(snap_dead_tree_gives_only_what_it_has) {
     stm_bootstrap_close(b);
     stm_bdev_close(d);
     unlink(spp_tmp_path);
+}
+
+static size_t dt_forged_key(uint8_t *k, const stm_dead_entry *e)
+{
+    k[0] = e->kind;
+    stm_tree_image_key_put(k + 1, e->dataset_id, 8);
+    stm_tree_image_key_put(k + 9, e->died, 8);
+    stm_tree_image_key_put(k + 17, e->born, 8);
+    if (e->kind == STM_DEAD_COLD) {
+        memcpy(k + 25, e->hash, sizeof e->hash);
+        return 25u + sizeof e->hash;
+    }
+    stm_tree_image_key_put(k + 25, e->paddr, 8);
+    return 33u;
+}
+
+/* What no drop can have made is damage, in a node that reads well. */
+STM_TEST(snap_dead_tree_refuses_an_entry_that_cannot_be) {
+    enum { BLOCK = STM_DEAD_BLOCK, NODE = STM_DEAD_NODE, COLD = STM_DEAD_COLD };
+    static const struct { stm_dead_entry e; stm_status want; } leg[] = {
+        { { .kind = BLOCK, .dataset_id = 1, .died = 9, .born = 3, .paddr = 7 }, STM_OK },
+        { { .kind = NODE,  .dataset_id = 1, .died = 9, .born = 3, .paddr = 7 }, STM_OK },
+        { { .kind = COLD,  .dataset_id = 1, .died = 9, .born = 3, .hash = { 7 },
+            .count = 2 }, STM_OK },
+        { { .kind = BLOCK, .dataset_id = 1, .died = 9, .born = 9, .paddr = 7 },
+          STM_ECORRUPT },
+        { { .kind = BLOCK, .dataset_id = 0, .died = 9, .born = 3, .paddr = 7 },
+          STM_ECORRUPT },
+        { { .kind = BLOCK, .dataset_id = 1, .died = 9, .born = 3, .paddr = 0 },
+          STM_ECORRUPT },
+        { { .kind = NODE,  .dataset_id = 1, .died = 9, .born = 3,
+            .paddr = UINT64_C(1) << 48 }, STM_ECORRUPT },
+        { { .kind = COLD,  .dataset_id = 1, .died = 9, .born = 3, .hash = { 7 },
+            .count = 0 }, STM_ECORRUPT },
+        { { .kind = COLD,  .dataset_id = 1, .died = 9, .born = 3, .count = 2 },
+          STM_ECORRUPT },
+        { { .kind = COLD + 1, .dataset_id = 1, .died = 9, .born = 3, .paddr = 7 },
+          STM_ECORRUPT },
+    };
+    STM_ASSERT_EQ(stm_paddr_device(UINT64_C(1) << 48), 1u);
+    for (size_t i = 0; i < sizeof leg / sizeof leg[0]; i++) {
+        spp_make_tmp("forged");
+        stm_bdev *d = NULL; stm_bootstrap *b = NULL;
+        spp_open_fresh(&d, &b);
+        stm_dead_tree t = {0};
+        stm_dead_tree_place(&t, b, d, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID));
+        const stm_dead_entry one = { .kind = BLOCK, .dataset_id = 5, .died = 9u,
+                                     .born = 3u, .paddr = 77u, .count = 1u };
+        STM_ASSERT_OK(stm_dead_tree_put(&t, &one));         /* its engine is there */
+        const stm_dead_entry *e = &leg[i].e;
+        uint8_t k[STM_DEAD_KEY_MAX];
+        const size_t klen = dt_forged_key(k, e);
+        const le64 count = stm_store_le64(e->count);
+        STM_ASSERT_OK(stm_btree_engine_insert(t.eng, k, klen,
+                                              e->kind == COLD ? count.v : NULL,
+                                              e->kind == COLD ? sizeof count : 0));
+        const stm_dead_range r = { .kind = e->kind, .dataset_id = e->dataset_id,
+                                   .died_lo = 1u, .died_hi = 100u };
+        for (int how = STM_DEAD_STOP; how <= STM_DEAD_CUT; how++) {
+            stm_dead_place at;
+            stm_dead_place_first(&r, &at);
+            uint64_t seeks = 4u, passed = 0;
+            stm_dead_entry got[4];
+            size_t n = 9;
+            STM_ASSERT_EQ(stm_dead_tree_read(&t, &r, &at, &seeks, (stm_dead_damage)how,
+                                             &passed, got, 4u, &n), leg[i].want);
+            STM_ASSERT_EQ(n, leg[i].want == STM_OK ? 1u : 0u);
+            STM_ASSERT_EQ(passed, 0u);
+            if (n == 1u)
+                STM_ASSERT_TRUE(got[0].paddr == e->paddr && got[0].born == e->born &&
+                                got[0].count == (e->kind == COLD ? e->count : 1u));
+        }
+        stm_dead_tree_close(&t);
+        stm_ebr_drain();
+        stm_bootstrap_close(b);
+        stm_bdev_close(d);
+        unlink(spp_tmp_path);
+    }
 }
 
 /* ---- Everything at once, against a list a child could keep. ---- */

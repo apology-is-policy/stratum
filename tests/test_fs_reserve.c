@@ -587,6 +587,17 @@ STM_TEST(fs_the_reserve_holds_a_clones_destroy_whatever_it_drops) {
                   "clone", (unsigned long long)most, (unsigned long long)reserve,
                   (unsigned long long)plain);
     STM_ASSERT_TRUE(plain < most);
+    /* Nor less than the least step of what a deleted snapshot owes, which is dearer
+     * here than any delete. */
+    STM_ASSERT_TRUE(z.views != 0u);
+    const stm_sync_store_growth step = {
+        .data_frees = 64u, .snapshot_edits = 5u, .list_takes = 64u, .list_leaves = 10u,
+    }, mark = { .snapshot_edits = 2u };
+    stm_sync_store_price sp, mp;
+    stm_sync_meta_price(&z, &step, &sp);
+    stm_sync_meta_price(&z, &mark, &mp);
+    STM_ASSERT_TRUE(sp.writes > mp.writes);
+    STM_ASSERT_EQ(plain, sp.writes);
     /* The claim that makes the first clone leaves the next that much. */
     const stm_sync_store_growth first = {
         .datasets = 1u, .clones = 1u, .snapshot_edits = 1u, .keys = 1u,

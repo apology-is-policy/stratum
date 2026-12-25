@@ -1570,6 +1570,40 @@ STM_TEST(fs_a_store_grows_by_what_is_made_and_not_by_what_goes) {
             STM_ASSERT_EQ(p.after.lists.leaves, q.after.lists.leaves);
         }
     }
+    /* Over a tree of three levels: each dataset's nodes come to three places of it,
+     * a leaf and what is above it, and so do its blocks and its chunks; a take reaches
+     * as many leaves as it says; and a block is an entry for each copy there may be. */
+    stm_sync_stores far = z;
+    far.views = 1u;
+    far.lists = (stm_btree_engine_debt){ .internal = 21u, .leaves = 2000u,
+                                         .max_key = 57u, .height = 3u };
+    uint64_t w[5];
+    const stm_sync_store_growth reach[5] = {
+        { .trees = 1u, .tree_drops = 60u }, { .trees = 2u, .tree_drops = 60u },
+        { .list_takes = 64u, .list_leaves = 1u }, { .list_takes = 64u, .list_leaves = 9u },
+        { .list_takes = 64u, .list_leaves = 1000u },
+    };
+    for (size_t i = 0; i < 5u; i++) {
+        stm_sync_meta_price(&far, &reach[i], &q);
+        w[i] = q.writes;
+    }
+    stm_test_info("nodes of one more tree %llu, of eight more leaves %llu, of 64 %llu",
+                  (unsigned long long)(w[1] - w[0]), (unsigned long long)(w[3] - w[2]),
+                  (unsigned long long)(w[4] - w[2]));
+    STM_ASSERT_TRUE(w[1] >= w[0] + 2u * 3u);
+    STM_ASSERT_TRUE(w[3] >= w[2] + 2u * 8u);
+    STM_ASSERT_TRUE(w[4] >= w[2] + 2u * 20u && w[4] <= w[2] + 2u * 63u);
+    STM_ASSERT_EQ(z.copies, 1u);
+    for (uint64_t copies = 1; copies <= 4u; copies++) {
+        const stm_sync_store_growth once = { .data_drops = 10000u * copies, .trees = 1u },
+                                    each = { .data_drops = 10000u, .trees = 1u };
+        far.copies = 1u;
+        stm_sync_meta_price(&far, &once, &p);
+        far.copies = copies;
+        stm_sync_meta_price(&far, &each, &q);
+        STM_ASSERT_EQ(q.after.lists.leaves, p.after.lists.leaves);
+        STM_ASSERT_TRUE(q.after.lists.leaves > far.lists.leaves);
+    }
     /* A chunk without a reference leaves with the next commit, whoever asks for it:
      * it costs the index and the allocator what the drop of its record would where
      * no snapshot is, which would want an entry. */

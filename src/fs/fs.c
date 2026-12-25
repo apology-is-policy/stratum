@@ -454,6 +454,8 @@ struct stm_fs {
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     uint64_t               lists_step_most;     /* 0: as built */
+    uint64_t               lists_step_fits;     /* for so many steps, no more */
+    uint32_t               lists_step_rounds;
     _Atomic(uint64_t) floored_commits;    /* commits made keeping the reserve */
     /* The reserve a floored commit stood for, owed at the next epoch's
      * start (fs_admit_reset checks it). */
@@ -3469,6 +3471,17 @@ static bool fs_lists_owe(stm_fs *fs)
     return stm_snapshot_index_owes(stm_sync_snapshot_index(fs->sync));
 }
 
+/* Whether this epoch has room for a step of `most` entries. Caller holds
+ * admit_mu. */
+static stm_status fs_lists_step_ask(stm_fs *fs, uint64_t most)
+{
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs->lists_step_rounds != 0u && most > fs->lists_step_fits) return STM_ENOSPC;
+#endif
+    const stm_sync_store_growth g = fs_lists_step_growth(most);
+    return fs_admit_claims_locked(fs, NULL, 0, NULL, 0, &g, false, false);
+}
+
 /* A step of what deleted snapshots owe, for the commit that comes next: as much
  * as this epoch still has room for, and nothing in one too full, where the step
  * falls to the first commit of an epoch that holds nothing else, which has the
@@ -3486,12 +3499,14 @@ static uint64_t fs_lists_step(stm_fs *fs)
 #endif
     pthread_mutex_lock(&fs->admit_mu);
     for (;;) {
-        const stm_sync_store_growth g = fs_lists_step_growth(most);
-        s = fs_admit_claims_locked(fs, NULL, 0, NULL, 0, &g, false, false);
+        s = fs_lists_step_ask(fs, most);
         if (s != STM_ENOSPC || most / 2u < FS_LISTS_STEP_LEAST) break;
         most /= 2u;
     }
     pthread_mutex_unlock(&fs->admit_mu);
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs->lists_step_rounds != 0u) fs->lists_step_rounds--;
+#endif
     if (s != STM_OK) return 0;
     fs_reclaim rc = {
         .fs = fs, .idx = stm_sync_snapshot_index(fs->sync),
@@ -7161,6 +7176,24 @@ void stm_fs_set_lists_step_for_test(stm_fs *fs, uint64_t most)
     stm_rwlock_wrlock(&fs->global);
     fs->lists_step_most = most;
     stm_rwlock_unlock(&fs->global);
+}
+
+void stm_fs_lists_step_fits_for_test(stm_fs *fs, uint64_t fits, uint32_t rounds)
+{
+    if (!fs) return;
+    stm_rwlock_wrlock(&fs->global);
+    fs->lists_step_fits   = fits;
+    fs->lists_step_rounds = rounds;
+    stm_rwlock_unlock(&fs->global);
+}
+
+uint64_t stm_fs_lists_steps_for_test(stm_fs *fs)
+{
+    if (!fs) return 0;
+    stm_rwlock_wrlock(&fs->global);
+    const uint64_t n = fs->lists_steps;
+    stm_rwlock_unlock(&fs->global);
+    return n;
 }
 
 uint64_t stm_fs_deletes_reserve_over_for_test(stm_fs *fs,
