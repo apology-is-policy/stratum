@@ -306,10 +306,20 @@ and the bitmaps are all under the uberblock. A crash finds both or neither.
 one while something is owed, `stm_fs_delete_snapshot` takes the first within the call, and
 an operation that finds no room takes more before it is refused.
 
-**Damage.** A node of the entries' tree that does not read is passed over by a delete's
-steps: its entries are lost, and the space of what they name with them; /ctl shows how many
-were met (`unread`). A rollback is refused by one, since what it would pass over might be a
-block of the view.
+**Damage.** A node of the entries' tree whose bytes are not what was written goes out of the
+tree when something comes to it: a delete's step, a rollback, a drop on its way to it
+(`stm_btree_engine_cut_unreadable`). Its entries are lost, and with them only the space of
+what they name: an entry that is gone frees nothing. That holds for a rollback too, where an
+entry that stayed would free a block of the view one day. /ctl shows how many nodes went
+(`unread`). The cut is durable with the commit, and from then on the tree reads whole. Until
+something comes to it such a node stays, and a mount, which marks what the tree names before
+it sweeps, sweeps nothing (and refuses a pool whose bitmap has to be made anew).
+
+A node that does not read for another reason (`STM_EIO`) may read the next time, so it stays:
+what comes to it fails, the delete goes on from there at a later commit, and a rollback is
+refused. No commit fails for either: a merge does without a neighbour it cannot read, and the
+debt leaves such a node out, with everything under it out of reach until it is asked again
+(24-btree-engine.md).
 
 What a drop costs a commit in nodes is known before: `stm_snapshot_index_lists_debt` and
 `stm_snapshot_list_entry_bytes` serve the admission.
@@ -555,7 +565,7 @@ its bytes are whole. The count is in the bootstrap stats as restored_nodes.
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_snapshot` | 55 | Lifecycle (create / delete / hold / release w/ all error paths); concurrent stress on per-dataset + same-dataset chains; SnapIdMonotonic / BirthTxgMonotonic / HoldPreventsDelete / TreeRootImmutable / ChainTxgOrdered / ChainAcyclic; persist roundtrip including persisted holds + ABSENT slots; idempotent commit; tamper detection (csum/key); next_id + current_txg seeding from on-disk + UB; the captured root triple; the store of the dead: who names a dropped block, steps and their cursor, a rollback's pass, an entry refused, a damaged node, lists far past any leaf. |
+| `test_snapshot` | 58 | Lifecycle (create / delete / hold / release w/ all error paths); concurrent stress on per-dataset + same-dataset chains; SnapIdMonotonic / BirthTxgMonotonic / HoldPreventsDelete / TreeRootImmutable / ChainTxgOrdered / ChainAcyclic; persist roundtrip including persisted holds + ABSENT slots; idempotent commit; tamper detection (csum/key); next_id + current_txg seeding from on-disk + UB; the captured root triple; the store of the dead: who names a dropped block, steps and their cursor, a rollback's pass, an entry refused, a damaged node, lists far past any leaf. |
 | `test_fs_snapshot_lists` | 34 | Nodes and blocks of real files under snapshots, deletes and rollbacks, over mounts. |
 | `test_fs_snapshot_steps` | 8 | Steps over commits, a mount and a crash; an operation out of room takes what is owed; snapshots against a plain model. |
 | `test_fs_snapshot_capacity` | 3 | What once stopped at 256 entries. |

@@ -1468,7 +1468,7 @@ STM_TEST(fs_admission_wants_the_trees_the_stores_and_the_reserve_after) {
     for (size_t i = 0; i < sizeof frag / sizeof frag[0]; i++) {
         stm_sync_store_growth all = made;
         all.data_pieces = frag[i] < runs ? frag[i] : runs;
-        all.tree_drops  = 2u * NODES;   /* a node written takes the place of two */
+        all.tree_drops  = 3u * NODES;   /* a node written takes the place of three */
         stm_sync_store_price p;
         stm_sync_meta_price(&z, &all, &p);
         STM_ASSERT_TRUE(i != 1u || p.writes > wrote);

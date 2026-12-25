@@ -24,6 +24,7 @@
 #include <stratum/crypto.h>
 #include <stratum/ebr.h>
 #include <stratum/engine_store.h>
+#include <stratum/block_inject.h>
 #include <stratum/snapshot.h>
 #include <stratum/snapshot_testing.h>
 #include <stratum/super.h>
@@ -1451,18 +1452,36 @@ STM_TEST(snap_lists_failures_leave_them_right) {
     STM_ASSERT_OK(stm_snapshot_collect(f.idx, 30u, &T_GIVEN_OPS, &g, &freed));
     STM_ASSERT_TRUE(freed != 0u);
     STM_ASSERT_OK(stm_snapshot_owed_for_test(f.idx, a, &was_kind, &was));
+    stm_snapshot_lists_fail_for_test(f.idx, STM_OK, STM_EIO);
+    STM_ASSERT_ERR(stm_snapshot_collect(f.idx, 100u, &T_GIVEN_OPS, &g, &freed), STM_EIO);
+    STM_ASSERT_EQ(freed, 0u);
     /* The one that cannot be read keeps its place, and the next one goes. */
     STM_ASSERT_OK(stm_snapshot_delete(f.idx, b));
     stm_snapshot_lists_fail_for_test(f.idx, STM_OK, STM_EIO);
-    STM_ASSERT_ERR(stm_snapshot_collect(f.idx, 100u, &T_GIVEN_OPS, &g, &freed), STM_EIO);
+    STM_ASSERT_OK(stm_snapshot_collect(f.idx, 100u, &T_GIVEN_OPS, &g, &freed));
     STM_ASSERT_EQ(freed, 3u);
     STM_ASSERT_OK(stm_snapshot_owed_for_test(f.idx, a, &kind, &died));
     STM_ASSERT_TRUE(kind == was_kind && died == was);
     /* What was taken before one that could not be goes back, that one does not. */
     const size_t had = t_given_n(&g);
     stm_snapshot_take_fails_for_test(f.idx, 5u, STM_ENOMEM);
-    STM_ASSERT_ERR(stm_snapshot_collect(f.idx, 30u, &T_GIVEN_OPS, &g, &freed), STM_ENOMEM);
+    STM_ASSERT_OK(stm_snapshot_collect(f.idx, 30u, &T_GIVEN_OPS, &g, &freed));
     STM_ASSERT_TRUE(freed == 4u && t_given_n(&g) == had + 4u);
+    stm_snapshot_take_fails_for_test(f.idx, 1u, STM_ENOMEM);
+    STM_ASSERT_ERR(stm_snapshot_collect(f.idx, 30u, &T_GIVEN_OPS, &g, &freed), STM_ENOMEM);
+    STM_ASSERT_TRUE(freed == 0u && t_given_n(&g) == had + 4u);
+    /* One whose place moves with nothing to give back has got on: all that died in
+     * `c`'s time is the older one's too. */
+    uint64_t o = 0, c = 0;
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 3, "o", 0, 0, NULL, 10u, &o));
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 3, "c", 0, 0, NULL, 20u, &c));
+    STM_ASSERT_FALSE(sl_drop3(f.idx, 3, 700u, 5u, 25u));
+    STM_ASSERT_OK(stm_snapshot_delete(f.idx, c));
+    stm_snapshot_lists_fail_for_test(f.idx, STM_OK, STM_EIO);
+    STM_ASSERT_OK(stm_snapshot_collect(f.idx, 100u, &T_GIVEN_OPS, &g, &freed));
+    STM_ASSERT_EQ(freed, 0u);
+    STM_ASSERT_OK(stm_snapshot_owed_for_test(f.idx, c, &kind, &died));
+    STM_ASSERT_EQ(kind, 0u);
     t_snap_collect_all(f.idx, &g);
     STM_ASSERT_TRUE(g.n_blocks == 101u && g.n_nodes == 101u && g.n_chunks == 101u);
     for (uint32_t k = 1; k <= 101u; k++)
@@ -1490,59 +1509,148 @@ static void sl_flip(uint64_t paddr)
     STM_ASSERT_TRUE(pwrite(fd, &c, 1, at) == 1 && close(fd) == 0);
 }
 
-/* Each node of the store damaged in turn. One of the records' tree and the load
- * refuses. One of the entries' and a delete goes on past it: what it held is lost,
- * counted, and the rest comes back; a rollback, which has to know of every entry,
- * is refused. */
-STM_TEST(snap_delete_passes_over_a_damaged_node) {
-    enum { N = 3000 };
-    sl_fix f = sl_open("damage");
-    uint64_t a = 0, paddr = 0, e = 0;
-    uint8_t cs[32];
+/* The first nodes of the store and each `step`th damaged in turn, under `n` blocks in
+ * `deaths` deaths. One of the records' tree and the load refuses. One of the entries' goes
+ * out of the tree as soon as something comes to it, a delete, a rollback, or a
+ * drop: what it held is lost and the rest is there, it is counted once, and from
+ * the next commit on the tree reads whole, for the mount's sweep too. */
+static void sl_damaged(const char *tag, uint32_t n, uint32_t deaths, size_t step,
+                       unsigned least_above)
+{
+    const uint32_t apart = deaths > 10u ? deaths / 5u : 1u;
+    sl_fix f = sl_open(tag);
+    uint64_t a = 0, e = 0;
     bool go = false;
+    stm_tree_image_root root, root2;
     STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
-    for (uint32_t k = 1; k <= (uint32_t)N; k++)
-        STM_ASSERT_OK(stm_snapshot_index_overwrite_block(f.idx, 1, k, 5u,
-                                                         11u + k / 300u, &go));
-    STM_ASSERT_OK(spp_commit(f.idx, 21u, &paddr, cs));
+    for (uint32_t k = 0; k < n; k++)
+        STM_ASSERT_OK(stm_snapshot_index_overwrite_block(
+            f.idx, 1, k + 1u, 5u, 11u + (uint64_t)k * deaths / n, &go));
+    STM_ASSERT_OK(spp_commit_root(f.idx, 90u, &root));
     sl_nodes l = { .n = 0 };
     STM_ASSERT_OK(stm_snapshot_index_reconcile_mark(f.idx, sl_node_cb, &l));
-    unsigned refused = 0, leaves = 0, above = 0;
-    for (size_t i = 0; i < l.n; i++) {
-        sl_flip(l.v[i]);
+    unsigned refused = 0, leaves = 0, above = 0, met = 0;
+    for (size_t i = 0; i < l.n * 3u; i++) {
+        const unsigned leg = (unsigned)(i % 3u);
+        if (i / 3u > 4u && (i / 3u) % step != 0u) continue;
+        sl_flip(l.v[i / 3u]);
         stm_snapshot_index_close(f.idx);
         f.idx = spp_index(f.d, f.b);
-        if (spp_load(f.idx, paddr, 21u, cs) != STM_OK) {
+        if (stm_snapshot_index_load(f.idx, &root) != STM_OK) {
             refused++;
-            sl_flip(l.v[i]);
+            sl_flip(l.v[i / 3u]);
             continue;
         }
         t_given g = { 0 };
+        size_t had = 0;
         stm_snapshot_lists_stats st;
-        stm_status m = stm_snapshot_rollback_measure(f.idx, a, &e);
-        STM_ASSERT_TRUE(m == STM_EBADTAG || m == STM_ECORRUPT);
-        STM_ASSERT_OK(t_snap_delete(f.idx, a, &g));
+        if (leg == 0) {
+            STM_ASSERT_OK(t_snap_delete(f.idx, a, &g));
+            STM_ASSERT_TRUE(g.n_blocks < (size_t)n);
+            for (size_t k = 1; k < g.n_blocks; k++)
+                STM_ASSERT_TRUE(g.blocks[k] > g.blocks[k - 1u]);
+            if (g.n_blocks > (size_t)n - 1000u) leaves++;
+            else above++;
+        } else if (leg == 1) {
+            STM_ASSERT_OK(stm_snapshot_rollback_measure(f.idx, a, &e));
+            STM_ASSERT_TRUE(e != 0u && e < (uint64_t)n);
+            stm_snapshot_index_lists_stats(f.idx, &st);
+            STM_ASSERT_EQ(st.unread, 0u);
+            STM_ASSERT_OK(stm_snapshot_rollback_lists(f.idx, a, &T_GIVEN_OPS, &g));
+            STM_ASSERT_EQ(t_given_n(&g), 0u);
+        } else {
+            for (uint32_t k = 0; k < deaths; k += apart) {
+                STM_ASSERT_OK(stm_snapshot_index_overwrite_block(
+                    f.idx, 1, n + 1u + k, 5u, 11u + k, &go));
+                STM_ASSERT_FALSE(go);
+            }
+        }
         stm_snapshot_index_lists_stats(f.idx, &st);
-        STM_ASSERT_TRUE(st.unread != 0u && g.n_blocks < (size_t)N);
-        for (size_t k = 1; k < g.n_blocks; k++)
-            STM_ASSERT_TRUE(g.blocks[k] > g.blocks[k - 1u]);
-        if (g.n_blocks > (size_t)N / 2u) leaves++;
-        else above++;
+        STM_ASSERT_EQ(st.retained_blocks, 0u);
+        STM_ASSERT_TRUE(st.unread == 1u || (leg == 2u && st.unread == 0u));
+        const bool out = st.unread != 0u;
+        STM_ASSERT_OK(spp_commit_root(f.idx, 91u, &root2));
+        stm_snapshot_index_close(f.idx);
+        f.idx = spp_index(f.d, f.b);
+        STM_ASSERT_OK(stm_snapshot_index_load(f.idx, &root2));
+        if (out) {
+            STM_ASSERT_OK(stm_snapshot_index_verify(f.idx));
+            sl_nodes m = { .n = 0 };
+            STM_ASSERT_OK(stm_snapshot_index_reconcile_mark(f.idx, sl_node_cb, &m));
+        }
+        if (leg == 1) {
+            STM_ASSERT_OK(stm_snapshot_dead_list_count(f.idx, a, &had));
+            STM_ASSERT_EQ(had, 0u);
+        } else if (leg == 2) {
+            if (out) met++;
+            STM_ASSERT_OK(t_snap_delete(f.idx, a, &g));
+            for (uint32_t k = 0; k < deaths; k += apart)
+                STM_ASSERT_TRUE(t_has(g.blocks, g.n_blocks, n + 1u + k));
+            STM_ASSERT_TRUE(g.n_blocks < (size_t)(n + deaths));
+        }
         t_given_free(&g);
-        sl_flip(l.v[i]);
+        sl_flip(l.v[i / 3u]);
     }
-    STM_ASSERT_TRUE(refused >= 1u && leaves >= 8u && above == 1u);
+    stm_test_info("%zu nodes: %u of the records', %u leaves and %u above them damaged, "
+                  "%u met by a drop", l.n, refused / 3u, leaves, above, met);
+    STM_ASSERT_TRUE(refused >= 1u && leaves >= 3u && above >= least_above && met != 0u);
     /* The control: whole again, it all comes back. */
     stm_snapshot_index_close(f.idx);
     f.idx = spp_index(f.d, f.b);
-    STM_ASSERT_OK(spp_load(f.idx, paddr, 21u, cs));
+    STM_ASSERT_OK(stm_snapshot_index_load(f.idx, &root));
     STM_ASSERT_OK(stm_snapshot_rollback_measure(f.idx, a, &e));
-    STM_ASSERT_EQ(e, (uint64_t)N);
+    STM_ASSERT_EQ(e, (uint64_t)n);
     t_given g = { 0 };
     STM_ASSERT_OK(t_snap_delete(f.idx, a, &g));
-    STM_ASSERT_EQ(g.n_blocks, (size_t)N);
+    STM_ASSERT_EQ(g.n_blocks, (size_t)n);
     t_given_free(&g);
     sl_close(&f);
+}
+
+STM_TEST(snap_a_damaged_node_of_the_lists_goes_out_of_the_tree) {
+    sl_damaged("damage", 3000u, 10u, 1u, 1u);
+}
+
+STM_TEST(snap_a_damaged_node_goes_out_of_a_tree_of_one_death) {
+    sl_damaged("damage1", 3000u, 1u, 1u, 1u);
+}
+
+STM_TEST(snap_a_damaged_node_goes_out_of_a_tree_of_three_levels) {
+    sl_damaged("damage3", 70000u, 60u, 37u, 2u);
+}
+
+/* A flush of the entries' tree that fails takes what was put and taken since the
+ * last commit with it, and says so: blocks have gone back for some of it. */
+STM_TEST(snap_a_failed_flush_of_the_lists_is_told) {
+    for (int leg = 0; leg < 3; leg++) {     /* put, taken, neither */
+        sl_fix f = sl_open("flushfail");
+        uint64_t a = 0, b = 0;
+        size_t n = 0;
+        bool go = false;
+        stm_tree_image_root root;
+        STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+        for (uint32_t k = 1; k <= 5u; k++)
+            STM_ASSERT_OK(stm_snapshot_index_overwrite_block(f.idx, 1, k, 5u, 12u, &go));
+        STM_ASSERT_OK(spp_commit_root(f.idx, 12u, &root));
+        t_given g = { 0 };
+        if (leg == 0)
+            STM_ASSERT_OK(stm_snapshot_index_overwrite_block(f.idx, 1, 6u, 5u, 14u, &go));
+        else if (leg == 1)
+            STM_ASSERT_OK(t_snap_delete(f.idx, a, &g));
+        else
+            STM_ASSERT_OK(stm_snapshot_create(f.idx, 2, "b", 0, 0, NULL, 14u, &b));
+        STM_ASSERT_EQ(g.n_blocks, leg == 1 ? 5u : 0u);
+        stm_bdev_inject_fail_after(f.d, 1);
+        STM_ASSERT_TRUE(stm_snapshot_index_flush(f.idx, 14u, &root) != STM_OK);
+        stm_snapshot_index_abort(f.idx);
+        STM_ASSERT_EQ(stm_snapshot_index_lists_lost(f.idx), leg != 2);
+        if (leg != 1) {
+            STM_ASSERT_OK(stm_snapshot_dead_list_count(f.idx, a, &n));
+            STM_ASSERT_EQ(n, (size_t)5);
+        }
+        t_given_free(&g);
+        sl_close(&f);
+    }
 }
 
 /* An abort past the flush loses what was put and taken since the last commit, and
@@ -1637,11 +1745,11 @@ static void lm_back(lm_model *m, uint8_t kind, uint64_t what)
 
 static void lm_block(void *m, uint64_t p) { lm_back(m, 0, p); }
 static void lm_node(void *m, uint64_t p)  { lm_back(m, 1, p); }
-static void lm_chunk(void *m, const uint8_t h[STM_SNAP_HASH_LEN])
+static void lm_chunk(void *m, const uint8_t h[STM_SNAP_HASH_LEN], uint64_t n)
 {
     uint32_t k;
     memcpy(&k, h, sizeof k);
-    lm_back(m, 2, k);
+    while (n-- != 0u) lm_back(m, 2, k);
 }
 static const stm_snapshot_reclaim_ops LM_OPS = {
     .free_block = lm_block, .free_node = lm_node, .deref_cold = lm_chunk,

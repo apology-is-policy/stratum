@@ -88,7 +88,7 @@ struct stm_snapshot_index {
     _Atomic uint64_t owing;             /* slots with an `at_kind` */
     _Atomic uint64_t retained_blocks;   /* no entry could be made; RAM only */
     _Atomic uint64_t retained_nodes;
-    _Atomic uint64_t unread;            /* the dead tree's nodes a step passed over */
+    _Atomic uint64_t unread;            /* the dead tree's damaged nodes */
 
     /* ----- Persistence (P6-persist), mirrors stm_dataset_index. ----- */
     stm_bdev       *bdev;
@@ -487,6 +487,11 @@ static bool capture_names(uint64_t txg, uint64_t born, uint64_t died)
     return born < txg && txg <= died;
 }
 
+static void damage_told_locked(stm_snapshot_index *idx)
+{
+    atomic_store_explicit(&idx->unread, idx->dead.damaged, memory_order_relaxed);
+}
+
 static stm_status drop_locked(stm_snapshot_index *idx, const stm_dead_entry *e,
                               bool *out_free)
 {
@@ -506,6 +511,7 @@ static stm_status drop(stm_snapshot_index *idx, const stm_dead_entry *e,
     *out_free = false;
     must_lock(&idx->lock);
     stm_status s = drop_locked(idx, e, out_free);
+    damage_told_locked(idx);
     must_unlock(&idx->lock);
     return s;
 }
@@ -685,10 +691,7 @@ static void give_back(stm_snapshot_index *idx, const stm_dead_entry *e, size_t n
         switch (e[i].kind) {
         case STM_DEAD_NODE:  ops->free_node(ctx, e[i].paddr);  break;
         case STM_DEAD_BLOCK: ops->free_block(ctx, e[i].paddr); break;
-        default:
-            for (uint64_t k = 0; k < e[i].count; k++)
-                ops->deref_cold(ctx, e[i].hash);
-            break;
+        default:             ops->deref_cold(ctx, e[i].hash, e[i].count); break;
         }
     }
     must_lock(&idx->lock);
@@ -730,12 +733,10 @@ static stm_status collect_slot_locked(stm_snapshot_index *idx, size_t i,
         stm_dead_entry batch[SP_BATCH];
         size_t n = 0, took = 0;
         const uint64_t most = 1u + *left / STM_SNAP_COLLECT_PLACE;
-        uint64_t seeks = most, unread = 0;
+        uint64_t seeks = most;
         stm_status s = stm_dead_tree_read(&idx->dead, &r, &at, &seeks,
-                                          &unread, batch,
+                                          STM_DEAD_CUT, NULL, batch,
                                           *left < SP_BATCH ? *left : SP_BATCH, &n);
-        if (unread != 0)
-            atomic_fetch_add_explicit(&idx->unread, unread, memory_order_relaxed);
         if (s != STM_OK) return s;
         while (took < n) {
             s = stm_dead_tree_take(&idx->dead, &batch[took]);
@@ -769,13 +770,21 @@ stm_status stm_snapshot_collect(stm_snapshot_index *idx, uint64_t most,
     stm_status first = STM_OK;
     must_lock(&idx->lock);
     /* One that cannot go on does not stand in the way of the others. */
+    bool went = false;
     for (size_t i = 0; i < idx->slots_len && left > 0; i++) {
+        const uint8_t  kind = idx->slots[i].at_kind;
+        const uint64_t died = idx->slots[i].at_died, had = freed;
+        const uint64_t cut  = idx->dead.damaged;
         stm_status s = collect_slot_locked(idx, i, ops, ctx, &left, &freed);
         if (first == STM_OK) first = s;
+        if (freed != had || idx->slots[i].at_kind != kind ||
+            idx->slots[i].at_died != died || idx->dead.damaged != cut)
+            went = true;
     }
+    damage_told_locked(idx);
     must_unlock(&idx->lock);
     if (out_freed) *out_freed = freed;
-    return first;
+    return went ? STM_OK : first;
 }
 
 bool stm_snapshot_index_owes(const stm_snapshot_index *idx)
@@ -788,7 +797,9 @@ bool stm_snapshot_index_owes(const stm_snapshot_index *idx)
 static const uint8_t g_kinds[] = { STM_DEAD_NODE, STM_DEAD_BLOCK, STM_DEAD_COLD };
 
 /* Every entry of the dataset that died since slot `s`'s capture: its own list
- * and every newer snapshot's. `ops` NULL: only counted. */
+ * and every newer snapshot's. `ops` NULL: only counted, a damaged node as one.
+ * Such a node goes out of the tree with what it held: an entry that is gone costs
+ * the space of what it names, one that stayed would free a block of the view. */
 static stm_status rollback_pass_locked(stm_snapshot_index *idx, size_t s,
                                        const stm_snapshot_reclaim_ops *ops,
                                        void *ctx, uint64_t *n_entries)
@@ -803,13 +814,14 @@ static stm_status rollback_pass_locked(stm_snapshot_index *idx, size_t s,
         while (!at.end) {
             stm_dead_entry batch[SP_BATCH];
             size_t n = 0;
-            uint64_t seeks = 1u;
-            stm_status st = stm_dead_tree_read(&idx->dead, &r, &at, &seeks, NULL,
-                                               batch, SP_BATCH, &n);
+            uint64_t seeks = 1u, passed = 0;
+            stm_status st = stm_dead_tree_read(&idx->dead, &r, &at, &seeks,
+                                               ops ? STM_DEAD_CUT : STM_DEAD_PASS,
+                                               &passed, batch, SP_BATCH, &n);
             for (size_t i = 0; ops && st == STM_OK && i < n; i++)
                 st = stm_dead_tree_take(&idx->dead, &batch[i]);
             if (st != STM_OK) return st;
-            *n_entries += n;
+            *n_entries += n + passed;
             /* Older than the capture: in its view, and live again. */
             if (ops) give_back(idx, batch, n, txg, ops, ctx);
         }
@@ -848,6 +860,7 @@ stm_status stm_snapshot_rollback_lists(stm_snapshot_index *idx,
             idx->slots[i].e.snapshot_id > snapshot_id)
             owes_from_locked(idx, i, 0u, 0u);
     }
+    damage_told_locked(idx);
     must_unlock(&idx->lock);
     return st;
 }
@@ -882,7 +895,7 @@ static stm_status list_for_test(stm_snapshot_index *idx, uint64_t snapshot_id,
         stm_dead_entry batch[SP_BATCH];
         size_t n = 0;
         uint64_t seeks = 1u;
-        st = stm_dead_tree_read(&idx->dead, &r, &at, &seeks, NULL, batch,
+        st = stm_dead_tree_read(&idx->dead, &r, &at, &seeks, STM_DEAD_STOP, NULL, batch,
                                 SP_BATCH, &n);
         for (size_t i = 0; st == STM_OK && i < n; i++) {
             const uint64_t c = batch[i].count;

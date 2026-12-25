@@ -215,7 +215,8 @@ stm_status stm_snapshot_create(stm_snapshot_index *idx,
 typedef struct {
     void (*free_block)(void *ctx, uint64_t paddr);      /* stm_alloc_free */
     void (*free_node)(void *ctx, uint64_t paddr);       /* stm_bootstrap_free */
-    void (*deref_cold)(void *ctx, const uint8_t hash[STM_SNAP_HASH_LEN]);
+    /* stm_cas_deref_many: the references of `n` records. */
+    void (*deref_cold)(void *ctx, const uint8_t hash[STM_SNAP_HASH_LEN], uint64_t n);
 } stm_snapshot_reclaim_ops;
 
 /*
@@ -241,10 +242,10 @@ stm_status stm_snapshot_delete(stm_snapshot_index *idx, uint64_t snapshot_id);
  * (dead_tree.tla::Collect); any other is N's or P's to give back one day.
  *
  * An entry goes in the same commit as the block it names, or both stay. Where
- * the tree does not read or change (any status but OK) what was given back
- * stands, the cursor is right, and a later step tries again. A node of the tree
- * that is damaged is passed over: its entries are lost, and the space of what
- * they name with them.
+ * the tree does not read or change, what was given back stands, the cursor is
+ * right, and a later step tries again; the error is answered when no snapshot got
+ * any further. A damaged node of the tree goes out of it: its entries are lost,
+ * and the space of what they name with them.
  */
 #define STM_SNAP_COLLECT_PLACE  16u
 
@@ -336,8 +337,8 @@ typedef struct {
     uint64_t deleting;          /* deleted snapshots that still owe something */
     uint64_t retained_blocks;   /* stm_snapshot_index_note_retained's */
     uint64_t retained_nodes;
-    uint64_t unread;            /* damaged nodes stm_snapshot_collect passed over,
-                                 * since boot */
+    uint64_t unread;            /* damaged nodes of the entries' tree taken out of
+                                 * it, since boot */
 } stm_snapshot_lists_stats;
 
 /* Takes no lock, so waits for no commit; each count is right by itself, the four are

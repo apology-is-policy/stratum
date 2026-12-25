@@ -338,7 +338,13 @@ stm_status stm_cas_ref(stm_cas_index *idx,
 
 stm_status stm_cas_deref(stm_cas_index *idx,
                           const uint8_t content_hash[STM_CAS_HASH_LEN]) {
-    if (!idx || !content_hash) return STM_EINVAL;
+    return stm_cas_deref_many(idx, content_hash, 1u);
+}
+
+stm_status stm_cas_deref_many(stm_cas_index *idx,
+                              const uint8_t content_hash[STM_CAS_HASH_LEN],
+                              uint64_t n) {
+    if (!idx || !content_hash || n == 0u) return STM_EINVAL;
 
     must_lock(&idx->lock);
     ptrdiff_t i = find_by_hash_locked(idx, content_hash);
@@ -346,11 +352,11 @@ stm_status stm_cas_deref(stm_cas_index *idx,
         must_unlock(&idx->lock);
         return STM_ENOENT;
     }
-    if (idx->records[i].refcount == 0u) {
+    if (idx->records[i].refcount < n) {
         must_unlock(&idx->lock);
         return STM_EINVAL;
     }
-    idx->records[i].refcount -= 1u;
+    idx->records[i].refcount -= (uint32_t)n;
     stm_tree_image_touch(&idx->image, content_hash);
     must_unlock(&idx->lock);
     return STM_OK;

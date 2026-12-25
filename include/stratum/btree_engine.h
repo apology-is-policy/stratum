@@ -469,6 +469,35 @@ typedef int (*stm_btree_engine_unreadable_cb)(uint64_t paddr, stm_status why,
                                               void *ctx);
 
 /*
+ * For a tree whose content is not all its owner has, so that a part of it may be
+ * lost and the rest go on: from here on the debt leaves out a node that does not
+ * read with everything under it, no op reaches into such a node before the debt is
+ * asked again (it fails with what the read answered), and
+ * stm_btree_engine_cut_unreadable may be called. Before the engine's first use; the
+ * serial path only.
+ */
+void stm_btree_engine_go_past_unreadable(stm_btree_engine *eng);
+
+/*
+ * Take the first `most` nodes that a path to a key in [lo_key, hi_key] meets and
+ * that are damaged (STM_ECORRUPT, STM_EBADTAG) out of the tree, each with
+ * everything under it, down to an empty tree. In memory, as a delete: the next
+ * commit makes it durable. Keys of theirs go to a neighbour from then on. A node
+ * taken out is not freed, nor is one above it left without a child: the owner's
+ * next sweep of what no tree names has them. *out_cut: how many, also on an error;
+ * 0 when the range reads whole. A node that does not read for another reason
+ * (STM_EIO, STM_ENOMEM) ends it with that error.
+ *
+ * STM_ENOTSUPPORTED on an engine that was not told to go past them, or one with
+ * messages; STM_EBUSY as the serial writes; STM_EINVAL on bad arguments.
+ */
+STM_MUST_USE
+stm_status stm_btree_engine_cut_unreadable(stm_btree_engine *eng,
+                                           const void *lo_key, size_t lo_key_len,
+                                           const void *hi_key, size_t hi_key_len,
+                                           uint64_t most, uint64_t *out_cut);
+
+/*
  * stm_btree_engine_scan_range over a tree that may not read whole, for a
  * caller that must act on every pair that does: a node that does not read
  * is put to `on_bad`, and when it passes the node over, the pending
@@ -953,7 +982,9 @@ bool stm_btree_engine_untouched(stm_btree_engine *eng);
 
 /* Read the engine's debt. The first call reads every internal node of
  * the durable tree once (leaves are not read); STM_ECORRUPT or a device
- * error from that walk is returned as a descent would return it. */
+ * error from that walk is returned as a descent would return it. An engine that
+ * goes past what does not read leaves such a node out instead, and walks again
+ * at each call until there is none. */
 STM_MUST_USE
 stm_status stm_btree_engine_debt_get(stm_btree_engine *eng,
                                       stm_btree_engine_debt *out);

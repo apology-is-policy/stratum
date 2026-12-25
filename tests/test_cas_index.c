@@ -256,6 +256,18 @@ STM_TEST(cas_deref_decrements_refcount) {
     /* Decrementing past 0 — caller bug. */
     STM_ASSERT_ERR(stm_cas_deref(idx, h), STM_EINVAL);
 
+    /* Several at once: all of them, or none where there are not so many. */
+    for (int i = 0; i < 5; i++) STM_ASSERT_OK(stm_cas_ref(idx, h));
+    STM_ASSERT_ERR(stm_cas_deref_many(idx, h, 6u), STM_EINVAL);
+    STM_ASSERT_ERR(stm_cas_deref_many(idx, h, UINT64_C(1) << 32), STM_EINVAL);
+    STM_ASSERT_ERR(stm_cas_deref_many(idx, h, 0u), STM_EINVAL);
+    STM_ASSERT_OK(stm_cas_deref_many(idx, h, 3u));
+    STM_ASSERT_OK(stm_cas_lookup(idx, h, &r));
+    STM_ASSERT_EQ(r.refcount, 2u);
+    STM_ASSERT_OK(stm_cas_deref_many(idx, h, 2u));
+    STM_ASSERT_OK(stm_cas_lookup(idx, h, &r));
+    STM_ASSERT_EQ(r.refcount, 0u);
+
     stm_cas_index_close(idx);
 }
 

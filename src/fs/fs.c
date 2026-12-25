@@ -950,10 +950,13 @@ static stm_sync_store_growth fs_clone_destroy_growth(const stm_sync_stores *z)
 }
 
 /* What the trees let go of in a commit that writes at most `nodes` of theirs: each
- * node written takes the place of one, or of two that it joins. */
+ * node written takes the place of one, and of the neighbours it joins, one on each
+ * side. (It goes on past those while it is low, over neighbours lower still; the
+ * entry this is priced at is the longest there is, and a node's takes little more
+ * than half of that.) */
 static uint64_t fs_tree_drops(uint64_t nodes)
 {
-    return fs_sat_mul(nodes, 2u);
+    return fs_sat_mul(nodes, 3u);
 }
 
 /* What the stores take of a minimal delete's commit over `z`: its tree's root,
@@ -3446,11 +3449,12 @@ static void fs_reclaim_node(void *ctx, uint64_t paddr)
         stm_snapshot_index_note_retained(c->idx, true);
 }
 
-static void fs_reclaim_cold(void *ctx, const uint8_t hash[STM_SNAP_HASH_LEN])
+static void fs_reclaim_cold(void *ctx, const uint8_t hash[STM_SNAP_HASH_LEN],
+                            uint64_t n)
 {
     const fs_reclaim *c = ctx;
     stm_cas_index *cidx = stm_sync_cas_index(c->fs->sync);
-    if (!cidx || stm_cas_deref(cidx, hash) != STM_OK)
+    if (!cidx || stm_cas_deref_many(cidx, hash, n) != STM_OK)
         stm_snapshot_index_note_retained(c->idx, false);
 }
 
@@ -3495,7 +3499,7 @@ static uint64_t fs_lists_step(stm_fs *fs)
     };
     uint64_t freed = 0;
     s = stm_snapshot_collect(rc.idx, most, &fs_reclaim_ops, &rc, &freed);
-    if (s == STM_OK || freed != 0u) {
+    if (s == STM_OK) {
         fs->lists_steps++;
         fs->lists_step_gen = rc.gen;
     }
@@ -9116,12 +9120,12 @@ static bool fs_post_inode_free_reclaim_locked(stm_fs *fs, uint64_t *swept)
  *
  * It ends: *due, FS_DUE_ALL before an op's first round, is that round's
  * generation while a run freed by then waits for a sweep that no hold keeps,
- * and 0 once there is none. What others free later does not count, a sweep goes
- * on where the last one stopped, and a round that sweeps nothing is the last. So
- * is what deleted snapshots owe due, step by step, and what each step frees: no
- * snapshot is deleted meanwhile, and a round whose step does not go on is the
- * last. A reserve refused with nothing due any more met a genuinely-full pool ->
- * STM_ENOSPC.
+ * and 0 once there is none. What others free later does not count, and a sweep
+ * goes on where the last one stopped. What deleted snapshots owe is due too, step
+ * by step, and what each step frees: *due goes on to the last step's generation.
+ * No snapshot is deleted meanwhile, and a round that neither sweeps nor steps is
+ * the last. A reserve refused with nothing due any more met a genuinely-full pool
+ * -> STM_ENOSPC.
  *
  * Its commits run under whatever fs->global mode the caller holds
  * (SH for the per-inode write/truncate/flush paths, EX for commit). Under
@@ -9193,8 +9197,8 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
     }
     const bool stepped = fs->lists_steps != steps;
     if (stepped) by = fs->lists_step_gen;
-    if ((swept != 0u && stm_sync_pending_freed_by(fs->sync, by) != 0u) ||
-        (stepped && fs_lists_owe(fs)))
+    if ((swept != 0u || stepped) &&
+        (stm_sync_pending_freed_by(fs->sync, by) != 0u || fs_lists_owe(fs)))
         *due = by;
     stm_rwlock_unlock(&fs->txn);
     return true;

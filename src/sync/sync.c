@@ -2449,13 +2449,9 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
         rc = stm_snapshot_index_set_crypt_ctx(s->snap_idx, &meta_cx);
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
 
-        /* 9.7-impl-2: wire the snapshot index into the dataset index for
-         * snap-aware vt->free routing. Every per-dataset engine opened
-         * via stm_dataset_index_get_engine AFTER this point carries
-         * &slot->engine_ctx with snap_idx populated; vt->free routes
-         * superseded paddrs through stm_snapshot_index_overwrite_block
-         * (dead_tree.tla::Drop). MUST happen BEFORE any
-         * get_engine call. */
+        /* A commit asks the snapshots about each node a dataset's tree let
+         * go of (stm_dataset_index_commit_engines_flush, dead_tree.tla::Drop):
+         * before the first commit. */
         rc = stm_dataset_index_set_snap_idx(s->dataset_idx, s->snap_idx);
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
 
@@ -4939,12 +4935,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         si = stm_snapshot_index_set_crypt_ctx(s2->snap_idx, &meta_cx);
         if (si != STM_OK) { stm_sync_close(s2); return si; }
 
-        /* 9.7-impl-2: wire snap_idx into dataset_idx for snap-aware
-         * vt->free routing (mirrors the format-time path above; see
-         * dead_tree.tla::Drop). MUST happen BEFORE the first
-         * get_engine call — engines are opened lazily on first
-         * per-dataset metadata op, all of which fire AFTER sync_open
-         * returns. */
+        /* As in sync_create. */
         si = stm_dataset_index_set_snap_idx(s2->dataset_idx, s2->snap_idx);
         if (si != STM_OK) { stm_sync_close(s2); return si; }
 
@@ -15705,11 +15696,6 @@ stm_status stm_sync_meta_stores(stm_sync *s, stm_sync_stores *out)
         rc = stm_snapshot_index_measure(s->snap_idx, &out->snapshots, &out->views);
     if (rc == STM_OK && s->snap_idx) {
         rc = stm_snapshot_index_lists_debt(s->snap_idx, &out->lists);
-        /* A tree that does not read takes no entry either. */
-        if (rc == STM_ECORRUPT || rc == STM_EBADTAG) {
-            out->lists = (stm_btree_engine_debt){ .fresh = true };
-            rc = STM_OK;
-        }
 #ifdef STRATUM_BUILD_TESTING_HOOKS
         out->lists_last = stm_snapshot_lists_reserves_for_test(s->snap_idx);
 #endif
@@ -15726,6 +15712,8 @@ stm_status stm_sync_meta_stores(stm_sync *s, stm_sync_stores *out)
     out->most_keys = stm_keyschema_most_of_one(s->keyschema);
     for (size_t i = 0; i < STM_POOL_DEVICES_MAX; i++)
         out->devices += s->allocs[i] != NULL;
+    const size_t slots = stm_pool_device_count(s->pool);
+    out->copies = slots < STM_EXTENT_MAX_REPLICAS ? slots : STM_EXTENT_MAX_REPLICAS;
     if (rc == STM_OK && s->allocs[0])
         rc = stm_alloc_measure(s->allocs[0], &out->alloc, &out->swept);
     pthread_mutex_unlock(&s->lock);
@@ -15738,6 +15726,11 @@ static uint64_t sync_sat_add(uint64_t a, uint64_t b)
     return a > UINT64_MAX - b ? UINT64_MAX : a + b;
 }
 
+static uint64_t sync_sat_mul(uint64_t a, uint64_t b)
+{
+    return b != 0u && a > UINT64_MAX / b ? UINT64_MAX : a * b;
+}
+
 static uint64_t sync_min(uint64_t a, uint64_t b)
 {
     return a < b ? a : b;
@@ -15747,7 +15740,7 @@ enum { STORE_ROOTS, STORE_DATASETS, STORE_SNAPSHOTS, STORE_CAS, STORE_ALLOC,
        STORE_KEYS, STORE_CLAIMED };
 
 /* What only snapshots name: the entries made of what the datasets' trees and the
- * data let go, and those that go. Every entry of one commit died in its
+ * data let go, one for each replica of a record, and those that go. Every entry of one commit died in its
  * generation, later than any there is, so those of one kind and dataset come to
  * one place of the tree. A tree no commit has written yet is written whole,
  * whatever goes from it. */
@@ -15756,7 +15749,8 @@ static stm_btree_engine_claim sync_lists_claim(const stm_sync_stores *z,
 {
     stm_btree_engine_claim c = { .dels = z->lists.fresh ? 0 : g->list_takes };
     if (z->views != 0u || g->snapshots != 0u)
-        c.puts = sync_sat_add(g->data_drops, g->tree_drops);
+        c.puts = sync_sat_add(sync_sat_mul(g->data_drops, z->copies),
+                              g->tree_drops);
     const uint64_t each = stm_snapshot_list_entry_bytes();
     c.put_bytes = c.puts > UINT64_MAX / each ? UINT64_MAX : c.puts * each;
     const uint64_t ends = g->trees > UINT64_MAX / 3u ? UINT64_MAX : 3u * g->trees;

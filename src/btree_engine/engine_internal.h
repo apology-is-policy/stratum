@@ -704,6 +704,15 @@ struct stm_btree_engine {
      * the dropped in-memory tree); destroy frees the backing store. */
     paddr_vec   orphaned_spill_blocks;
 
+    /* A tree that goes past what does not read
+     * (stm_btree_engine_go_past_unreadable). `left_out`: the nodes the debt's
+     * walk could not read, each with the answer in the place of its gen. They
+     * are not counted, so until the next walk no op may reach into them, whatever
+     * the medium says then. Both under serial_mu and commit_mu. */
+    bool        past;
+    bool        was_cut;                    /* by a cut no commit has written */
+    paddr_vec   left_out;
+
     /* 9.8-LF-1 / 9.8-LF-2: lock-free concurrency substrate.
      *
      * `commit_mu` serialises engine-internal commits (one in-flight

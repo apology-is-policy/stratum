@@ -244,6 +244,12 @@ stm_status stm_cas_ref(stm_cas_index *idx,
  *
  * Models cas.tla::RehydrateOnWrite + DeleteFile's per-hash decrement.
  */
+/* The references of `n` records at once; more than there are is STM_EINVAL, and
+ * changes nothing. */
+STM_MUST_USE
+stm_status stm_cas_deref_many(stm_cas_index *idx,
+                              const uint8_t content_hash[STM_CAS_HASH_LEN],
+                              uint64_t n);
 STM_MUST_USE
 stm_status stm_cas_deref(stm_cas_index *idx,
                           const uint8_t content_hash[STM_CAS_HASH_LEN]);

@@ -32,12 +32,14 @@ static inline void t_given_node(void *ctx, uint64_t paddr)
     g->nodes[g->n_nodes++] = paddr;
 }
 
-static inline void t_given_chunk(void *ctx, const uint8_t hash[STM_SNAP_HASH_LEN])
+static inline void t_given_chunk(void *ctx, const uint8_t hash[STM_SNAP_HASH_LEN],
+                          uint64_t n)
 {
     t_given *g = ctx;
-    g->chunks = realloc(g->chunks, (g->n_chunks + 1u) * sizeof *g->chunks);
+    STM_ASSERT_TRUE(n != 0u && n < 1000u);
+    g->chunks = realloc(g->chunks, (g->n_chunks + (size_t)n) * sizeof *g->chunks);
     STM_ASSERT_TRUE(g->chunks != NULL);
-    memcpy(g->chunks[g->n_chunks++], hash, STM_SNAP_HASH_LEN);
+    while (n-- != 0u) memcpy(g->chunks[g->n_chunks++], hash, STM_SNAP_HASH_LEN);
 }
 
 static const stm_snapshot_reclaim_ops T_GIVEN_OPS = {

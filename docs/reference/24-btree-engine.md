@@ -1115,6 +1115,31 @@ index, sync's read and scrub paths), use the trylocked form and go
 again after `stm_btree_engine_backoff` while it answers `STM_EBUSY`.
 No caller bounds its tries: each waits on the sealer's progress.
 
+### A tree with a node that does not read
+
+A commit reads nodes no op asked for: the neighbour of a child that has become low, to see
+whether the two make one, and the only child of a root. A merge saves room and no more, so
+where that node does not read (`STM_ENOMEM` apart) the child stays as it is and the commit
+goes on: otherwise one damaged leaf would wedge the pool at every delete beside it.
+
+An engine whose tree may lose a part and serve with the rest is told so before its first use
+(`stm_btree_engine_go_past_unreadable`; the serial path only; the snapshots' dead lists are
+the one such tree). Two things change for it.
+
+- **The debt** leaves out an internal node that does not read, with everything under it,
+  where another engine answers the error. What is not counted must not be written, or the
+  bound is none: so the walk notes each such node (`left_out`), lets go of the tree in
+  memory, by way of which an op could come to it still, and until the debt is asked again
+  whatever reaches the node fails with what the read answered, also if the medium reads
+  again. A root left out counts as the one leaf a cut puts in its place.
+- **A cut** (`stm_btree_engine_cut_unreadable`) takes the damaged nodes on the way to a key
+  range out of the tree, each with everything under it: the parent loses the child and the
+  key beside it, so the range goes to a neighbour; a node left without a child goes too, and
+  a tree left without a node becomes an empty leaf. Damaged is `STM_ECORRUPT` or
+  `STM_EBADTAG`; any other error may be gone the next time, and ends the cut. It costs a
+  commit what one delete does. The nodes are not freed: nothing under a damaged one is known,
+  so the owner's sweep of what no tree names has them all.
+
 ### The blocking forms
 
 `stm_btree_engine_{lookup,insert,delete,scan_range}_or_lock(eng, ebr,

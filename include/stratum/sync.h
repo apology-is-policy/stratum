@@ -707,6 +707,7 @@ typedef struct {
     stm_btree_engine_debt lists;    /* what only snapshots name */
     uint64_t views;     /* snapshots, with the deleted ones that owe entries */
     uint64_t devices;   /* with an allocator: a root each */
+    uint64_t copies;    /* of a block, at most: one a device */
     uint64_t clones;    /* datasets made of a snapshot */
     uint64_t most_keys; /* one dataset has */
     uint64_t unref;     /* chunks no record refers to, taken out and freed */
