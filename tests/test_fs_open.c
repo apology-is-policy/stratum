@@ -1641,13 +1641,88 @@ STM_TEST(fs_writers_refused_together_all_find_the_room) {
         STM_ASSERT_EQ(pthread_create(&w[i].t, NULL, fo_writer_run, &w[i]), 0);
     usleep(20000);
     atomic_store(&go, 1);
-    unsigned ok = 0;
-    for (unsigned i = 0; i < WRITERS; i++) {
+    for (unsigned i = 0; i < WRITERS; i++)
         STM_ASSERT_EQ(pthread_join(w[i].t, NULL), 0);
-        ok += w[i].s == STM_OK;
-    }
-    STM_ASSERT_EQ(ok, (unsigned)WRITERS);
+    for (unsigned i = 0; i < WRITERS; i++) STM_ASSERT_OK(w[i].s);
     fo_assert_gone(&x, big);
+    fo_down(&x);
+}
+
+typedef struct {
+    const fo   *x;
+    uint64_t    ino;
+    pthread_t   t;
+    atomic_bool refused, swept, done;
+    uint64_t    left;           /* pending as the first commit ended */
+    stm_status  s;
+} fo_beside_commit;
+
+static _Thread_local bool fo_is_the_refused;
+
+static void fo_refused_beside(void *arg)
+{
+    fo_beside_commit *c = arg;
+    if (!fo_is_the_refused || atomic_exchange(&c->refused, true)) return;
+    (void)fo_wait(&c->swept, 10000);
+}
+
+/* The commit has swept and does not count yet: the other one asks now. */
+static void fo_uncounted(void *arg)
+{
+    fo_beside_commit *c = arg;
+    if (!atomic_load(&c->refused) || atomic_load(&c->swept)) return;
+    c->left = stm_sync_pending_free_blocks(stm_fs_sync_for_test(c->x->fs));
+    atomic_store(&c->swept, true);
+    (void)fo_wait(&c->done, 200);
+}
+
+static void *fo_beside_commit_run(void *arg)
+{
+    fo_beside_commit *c = arg;
+    static const uint8_t b[65536];
+    fo_is_the_refused = true;
+    c->s = stm_fs_write(c->x->fs, c->x->ds, c->ino, 0, b, sizeof b);
+    atomic_store(&c->done, true);
+    return NULL;
+}
+
+/* One write is refused, and before it asks what is pending another one's commit
+ * sweeps that: nothing is, and the commit is not over. The room is there. */
+STM_TEST(fs_a_write_refused_beside_a_commit_finds_what_it_swept) {
+    enum { MIB = 1024 * 1024 };
+    fo x = fo_up_sized("fo_beside_commit", 8u * (uint64_t)MIB,
+                       48u * (uint64_t)MIB);
+    static const uint8_t b[MIB];
+    fo_beside_commit c = { .x = &x };
+    uint64_t gone = 0, mine = 0, fill = 0, at = 0;
+    STM_ASSERT_OK(fo_create(&x, x.root, "gone", &gone));
+    STM_ASSERT_OK(fo_create(&x, x.root, "mine", &mine));
+    STM_ASSERT_OK(fo_create(&x, x.root, "other", &c.ino));
+    STM_ASSERT_OK(fo_create(&x, x.root, "fill", &fill));
+    STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, gone, 0, b, MIB));
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    for (size_t step = MIB; step >= 4096u; step /= 4u) {
+        while (stm_fs_write(x.fs, x.ds, fill, at, b, step) == STM_OK) {
+            at += step;
+            STM_ASSERT_TRUE(at < 48u * (uint64_t)MIB);
+        }
+    }
+    STM_ASSERT_OK(stm_fs_truncate(x.fs, x.ds, gone, 0));
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    STM_ASSERT_TRUE(
+        stm_sync_pending_free_blocks(stm_fs_sync_for_test(x.fs)) != 0u);
+    stm_fs_set_refused_hook_for_test(x.fs, fo_refused_beside, &c);
+    stm_fs_set_uncounted_hook_for_test(x.fs, fo_uncounted, &c);
+    STM_ASSERT_EQ(pthread_create(&c.t, NULL, fo_beside_commit_run, &c), 0);
+    const bool refused = fo_wait(&c.refused, 10000);
+    const stm_status s = stm_fs_write(x.fs, x.ds, mine, 0, b, 65536);
+    STM_ASSERT_EQ(pthread_join(c.t, NULL), 0);
+    stm_fs_set_refused_hook_for_test(x.fs, NULL, NULL);
+    stm_fs_set_uncounted_hook_for_test(x.fs, NULL, NULL);
+    STM_ASSERT_TRUE(refused && atomic_load(&c.swept));
+    STM_ASSERT_EQ(c.left, 0u);
+    STM_ASSERT_OK(s);
+    STM_ASSERT_OK(c.s);
     fo_down(&x);
 }
 

@@ -536,6 +536,8 @@ struct stm_fs {
     void *pressed_hook_arg;
     stm_fs_pressed_hook refused_hook;
     void *refused_hook_arg;
+    stm_fs_pressed_hook uncounted_hook;
+    void *uncounted_hook_arg;
     stm_fs_pressed_hook filled_hook;
     void *filled_hook_arg;
     atomic_uint reclaim_drains;
@@ -1435,9 +1437,14 @@ static fs_since fs_since_now(stm_fs *fs)
     return (fs_since){ .epoch = fs_admit_epoch(fs), .own = fs_commits_here };
 }
 
+/* A commit that runs has swept, and counts at its end: this waits for it.
+ * The caller holds no span. */
 static bool fs_other_committed(stm_fs *fs, fs_since since)
 {
-    return fs_admit_epoch(fs) - since.epoch != fs_commits_here - since.own;
+    stm_rwlock_rdlock(&fs->txn);
+    const uint64_t epoch = fs_admit_epoch(fs);
+    stm_rwlock_unlock(&fs->txn);
+    return epoch - since.epoch != fs_commits_here - since.own;
 }
 
 static void fs_admit_reset(stm_fs *fs);
@@ -3551,6 +3558,7 @@ static stm_status fs_sync_commit_only(stm_fs *fs)
         fs->check_res_armed  = floored;
         fs->check_res        = res;
         fs->check_res_stores = res_stores;
+        if (fs->uncounted_hook) fs->uncounted_hook(fs->uncounted_hook_arg);
 #endif
         fs_admit_reset(fs);
         fs_commits_here++;
@@ -7477,6 +7485,13 @@ void stm_fs_set_refused_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
     fs->refused_hook_arg = arg;
 }
 
+void stm_fs_set_uncounted_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
+                                        void *arg)
+{
+    fs->uncounted_hook = fn;
+    fs->uncounted_hook_arg = arg;
+}
+
 void stm_fs_set_filled_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
                                      void *arg)
 {
@@ -9171,7 +9186,8 @@ static bool fs_post_inode_free_reclaim_locked(stm_fs *fs, uint64_t *swept)
  * Returns true iff the caller should RETRY: also with nothing PENDING when
  * another op committed after `since`, taken before the refused try
  * (fs_since_now): of two writers refused together, the reclaim of one
- * makes the room of both. On a failed drain, or a failed
+ * makes the room of both, also where that one's commit still runs: it has
+ * swept, so nothing is PENDING, and it is waited for. On a failed drain, or a failed
  * reclaim commit (crash-equivalent per R154: the engine three-phase abort
  * drops the in-memory tree), it wedges in place (fs_mark_wedged_locked)
  * and returns false -- the fs is going down; the caller propagates the
@@ -9203,6 +9219,10 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
     uint64_t by = *due;
     *due = 0;
     if (by == 0u) return false;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    /* Under the thread's own span neither lock below would ever come. */
+    if (fs_txn_depth_here != 0u) abort();
+#endif
     if (stm_sync_pending_free_blocks(fs->sync) == 0 && !fs_lists_owe(fs))
         return fs_other_committed(fs, since);
     /* C-2-F2-audit F1: DRAIN-FIRST. stm_sync_commit persists the inode
@@ -9230,8 +9250,6 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
      * both via fs->global; taking the wrlock there too is uncontended by
      * construction. */
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    /* Under the thread's own span the WRLOCK would never return. */
-    if (fs_txn_depth_here != 0u) abort();
     if (fs->reclaim_hook) fs->reclaim_hook(false, fs->reclaim_hook_arg);
 #endif
     stm_rwlock_wrlock(&fs->txn);
