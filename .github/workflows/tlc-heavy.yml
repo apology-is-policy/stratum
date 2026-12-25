@@ -1,93 +1,78 @@
-# TLC on each HEAVY cfg in specs/ (a cfg too slow for every push; see
-# tools/tlc-matrix.py), one job a cfg: to its end, or for a RELEASE cfg (too
-# slow for a job) TLC's random simulation for the job's time, which the
-# release then runs to its end. Weekly on main; by hand; or on a push
-# to tlc-heavy/<name>, to hear what a branch's heavy cfgs say before it lands
-# (a dispatch needs the workflow on main already, a push does not).
-name: tlc-heavy
-
+# THROWAWAY: not to land.
+name: planted-faults
 on:
-  schedule:
-    - cron: '17 3 * * 0'
-  workflow_dispatch:
   push:
     branches: ['tlc-heavy/**']
-
 jobs:
-  matrix:
-    name: TLC heavy / matrix
+  test:
+    name: ${{ matrix.g.name }}
     runs-on: ubuntu-24.04
-    outputs:
-      cfgs: ${{ steps.m.outputs.cfgs }}
-      count: ${{ steps.m.outputs.count }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: every cfg has a module and well-formed EXPECT and HEAVY lines
-        run: python3 tools/tlc-matrix.py lint
-
-      - id: m
-        name: the HEAVY cfgs
-        run: |
-          m=$(python3 tools/tlc-matrix.py heavy)
-          echo "cfgs=$m" >> "$GITHUB_OUTPUT"
-          echo "count=$(echo "$m" | jq '.include | length')" >> "$GITHUB_OUTPUT"
-
-  tlc:
-    name: TLC heavy / ${{ matrix.cfg }}${{ matrix.mode == 'simulate' && ' (simulated)' || '' }}
-    needs: matrix
-    if: needs.matrix.outputs.count != '0'
-    runs-on: ubuntu-24.04
-    # GitHub's limit for a job. A cfg that needs longer carries a RELEASE
-    # line: simulated here, run to its end before each release.
-    timeout-minutes: 360
+    timeout-minutes: 340
     strategy:
       fail-fast: false
-      # Hours a job: at most ten at once, so the account's other runs
-      # (every push's CI) still find runners.
-      max-parallel: 10
-      matrix: ${{ fromJSON(needs.matrix.outputs.cfgs) }}
+      max-parallel: 12
+      matrix:
+        g: [{"name": "fmut-control", "table": "fmut", "names": "unchanged"}, {"name": "fmut-00", "table": "fmut", "names": "emut.no-cut emut.serial-not-last emut.commit-flush-not-last emut.full-buffer-flush-not-last emut.root-leaf-not-last emut.cut-anywhere emut.any-key-of-the-last-leaf emut.split-off-siblings-forgotten imut.abort-forgets-the-keys imut.abort-forgets-everything-touched imut.failed-flush-forgets imut.finalize-forgets"}, {"name": "fmut-01", "table": "fmut", "names": "imut.rebuild-forgets-a-place imut.no-rebuild imut.rebuild-only-when-the-device-says-so imut.silent-touch imut.freed-places-stay-listed imut.new-places-not-listed imut.gone-keys-stay imut.changed-records-passed-over imut.bound-without-the-touched imut.bound-without-the-records-of-all imut.leaf-priced-at-the-longest-record imut.an-edit-spills-nothing"}, {"name": "fmut-02", "table": "fmut", "names": "imut.an-edit-writes-nothing imut.size-after-keeps-the-shape imut.size-after-forgets-the-spill imut.size-after-still-due imut.leaves-stay-in-memory imut.every-leaf-goes imut.cache-names-dropped-leaves imut.keys-not-made-one imut.keys-not-sorted imut.load-lists-nothing imut.load-leaves-the-old-notes imut.flush-keeps-the-window-after-no-room"}, {"name": "fmut-03", "table": "fmut", "names": "imut.keep-answers-though-touched imut.keep-answers-any-generation imut.keep-never-answers imut.open-flush-is-not-in-the-way imut.kept-though-given-up imut.verify-reads-the-root-only rmut.set-does-not-touch rmut.remove-does-not-touch rmut.set-always-touches rmut.set-ignores-the-gen rmut.set-ignores-the-paddr rmut.set-ignores-the-csum"}, {"name": "fmut-04", "table": "fmut", "names": "rmut.load-fills-in-place rmut.decode-takes-a-longer-one rmut.decode-takes-a-shorter-one rmut.decode-takes-no-root rmut.load-takes-any-id rmut.encode-forgets-the-gen rmut.reservation-names-older-roots rmut.reservation-names-no-roots rmut.claim-names-no-roots rmut.merkle-over-the-old-roots rmut.root-without-its-gen rmut.pool-without-device-0"}, {"name": "fmut-05", "table": "fmut", "names": "dmut.create-does-not-touch dmut.clone-does-not-touch dmut.destroy-does-not-touch dmut.rename-does-not-touch dmut.move-does-not-touch dmut.default-does-not-touch dmut.property-does-not-touch dmut.clear-does-not-touch dmut.promote-does-not-touch dmut.set-root-does-not-touch dmut.set-root-always-touches dmut.engine-does-not-touch"}, {"name": "fmut-06", "table": "fmut", "names": "dmut.engine-always-touches dmut.back-does-not-touch dmut.back-keeps-the-new-root dmut.back-stays-pending dmut.each-without-the-defaults dmut.each-with-the-destroyed dmut.count-without-the-defaults dmut.destroyed-has-a-record dmut.load-without-the-defaults dmut.load-without-the-root dmut.refused-load-stays dmut.refused-load-has-no-place"}, {"name": "fmut-07", "table": "fmut", "names": "dmut.storage-does-not-place dmut.mark-forgets-the-index dmut.no-abort dmut.final-names-the-old-index dmut.merkle-over-the-old-index dmut.index-before-its-engines dmut.mirror-stays smut.create-does-not-touch smut.older-does-not-touch smut.link-does-not-touch smut.link-stays smut.delete-does-not-touch"}, {"name": "fmut-08", "table": "fmut", "names": "smut.clear-does-not-touch smut.clear-always-touches smut.block-does-not-touch smut.node-does-not-touch smut.cold-does-not-touch smut.hold-does-not-touch smut.release-does-not-touch smut.mark-does-not-touch smut.view-entry-does-not-touch smut.stale-entry-does-not-touch smut.each-with-the-deleted smut.count-with-the-deleted"}, {"name": "fmut-09", "table": "fmut", "names": "smut.deleted-has-a-record smut.record-without-its-end smut.key-low-byte-first smut.refused-load-stays smut.refused-load-has-no-place smut.load-does-not-look smut.load-hides-its-error smut.storage-does-not-place smut.mark-forgets-the-index smut.no-abort smut.final-names-the-old-index smut.merkle-over-the-old-index"}, {"name": "fmut-10", "table": "fmut", "names": "smut.mirror-stays cmut.insert-does-not-touch cmut.ref-does-not-touch cmut.deref-does-not-touch cmut.sweep-touches cmut.insert-at-the-end cmut.remove-moves-the-last cmut.dead-has-a-record cmut.each-with-the-dead cmut.count-with-the-dead cmut.load-takes-the-zero-hash cmut.load-does-not-look"}, {"name": "fmut-11", "table": "fmut", "names": "cmut.look-does-not-sort cmut.look-at-the-first-block cmut.load-hides-its-error cmut.load-takes-no-reference cmut.load-takes-no-length cmut.load-takes-reserved cmut.load-takes-too-many-references cmut.load-forgets-the-youngest cmut.refused-load-stays cmut.refused-load-has-no-place cmut.storage-does-not-place cmut.mark-forgets-the-index"}, {"name": "fmut-12", "table": "fmut", "names": "cmut.keys-fall-back cmut.key-comes-twice cmut.no-abort cmut.final-names-the-old-index cmut.merkle-over-the-old-index cmut.mirror-stays cmut.failed-flush-leaves-the-engines amut.reserve-does-not-touch amut.unreserve-does-not-touch amut.free-does-not-touch amut.ref-does-not-touch amut.each-forgets-the-value"}, {"name": "fmut-13", "table": "fmut", "names": "amut.each-hides-a-refusal amut.count-without-the-pending amut.record-of-any-length amut.refused-load-stays amut.refused-load-has-no-place amut.load-hides-its-error amut.load-keeps-the-pending amut.close-does-not-abort amut.id-changes-under-entries amut.placed-without-the-device amut.mark-forgets-the-tree amut.finalize-wants-a-flush"}, {"name": "fmut-14", "table": "fmut", "names": "amut.finalize-hides-a-failure amut.finalize-device-0-alone amut.no-abort amut.no-tree-stays-in-the-roots amut.bitmap-is-not-committed amut.mark-leaves-the-free amut.kept-handle-owes-nothing amut.unconfirmed-owes-nothing amut.owed-is-asked-after kmut.insert-does-not-touch kmut.rotate-forgets-the-new kmut.rotate-forgets-the-old"}, {"name": "fmut-15", "table": "fmut", "names": "kmut.pruning-does-not-touch kmut.drop-does-not-touch kmut.drop-touches-the-first kmut.record-without-the-path kmut.schema-loads-twice kmut.schema-mark-forgets-the-tree kmut.schema-check-says-yes kmut.emit-does-not-touch kmut.log-answers-no-counter kmut.counter-one-low kmut.counter-is-not-kept kmut.refused-log-keeps-its-tree"}, {"name": "fmut-16", "table": "fmut", "names": "kmut.refused-log-keeps-its-events kmut.log-loads-twice kmut.event-of-any-type kmut.event-of-any-result kmut.event-from-itself kmut.event-of-any-length kmut.log-mark-forgets-the-tree kmut.plain-tail-is-not-looked-at kmut.a-foreign-root-is-taken kmut.schema-has-no-last-step kmut.log-has-no-last-step kmut.first-tree-answers-for-all"}, {"name": "fmut-17", "table": "fmut", "names": "kmut.schema-is-not-aborted kmut.log-is-not-aborted kmut.a-claim-says-final kmut.a-reservation-says-final kmut.a-final-does-not-say-so kmut.final-is-not-remembered kmut.mount-forgets-the-final kmut.mark-defeats-the-clean-commit kmut.the-logs-gen-is-still-the-mark kmut.scan-reads-the-logs-gen kmut.schemas-root-gen-is-lost kmut.logs-counter-is-lost"}, {"name": "fmut-18", "table": "fmut", "names": "xmut.alloc-sealed-as-the-cas xmut.roots-sealed-as-the-datasets xmut.datasets-sealed-as-the-roots xmut.snapshots-sealed-as-the-datasets xmut.cas-sealed-as-the-snapshots xmut.schema-sealed-as-the-log xmut.log-sealed-as-the-schema xmut.id-changes-under-a-tree xmut.flush-keeps-whole-runs xmut.always-kept xmut.faulted-is-written xmut.faulted-is-not-aborted"}, {"name": "fmut-19", "table": "fmut", "names": "xmut.session-keeps-the-flush xmut.id-does-not-place xmut.sweep-at-the-same-gen xmut.sweep-takes-the-held xmut.sweep-miscounts xmut.flush-does-not-sweep xmut.sweep-leaves-the-starts xmut.sweep-does-not-touch schema-have-no-last-step schema-aborted-for-kept roots-have-no-last-step roots-aborted-for-kept"}, {"name": "fmut-20", "table": "fmut", "names": "datasets-have-no-last-step datasets-aborted-for-kept snapshots-have-no-last-step snapshots-aborted-for-kept log-have-no-last-step log-aborted-for-kept cas-have-no-last-step cas-aborted-for-kept roots-not-aborted allocators-have-no-last-step allocators-failure-is-hidden allocators-aborted-for-kept"}, {"name": "fmut-21", "table": "fmut", "names": "the-schemas-failure-is-hidden the-roots-failure-is-hidden the-datasets-failure-is-hidden the-snapshots-failure-is-hidden the-logs-failure-is-hidden the-cas-failure-is-hidden no-last-step no-last-step-of-a-clean-commit nothing-is-aborted a-final-begun-is-aborted final-names-the-old-roots final-names-the-old-schema"}, {"name": "fmut-22", "table": "fmut", "names": "a-root-of-any-kind a-root-of-none allocators-key-does-not-place datasets-key-does-not-place cas-key-does-not-place snapshots-key-does-not-place log-load-hides-its-error datasets-load-hides-its-error snapshots-load-hides-its-error cas-load-hides-its-error schema-load-hides-its-error refused-schema-keeps-its-keys"}, {"name": "fmut-23", "table": "fmut", "names": "refused-image-keeps-its-root refused-image-keeps-its-places refused-image-owes-nothing readers-take-any-trees-node"}, {"name": "nmut-control", "table": "nmut", "names": "unchanged"}, {"name": "nmut-00", "table": "nmut", "names": "every-number-low-first extent-ino-low-first extent-offset-low-first dirent-dir-low-first dirent-probe-low-first inode-low-first xattr-ino-low-first xattr-probe-low-first covers-its-end next-not-noted first-step-only reach-too-short"}, {"name": "nmut-01", "table": "nmut", "names": "step-is-the-reach reads-one-past answer-forgets-next touching-forgets-the-one-before touching-takes-the-next punch-ends-early truncate-starts-late shift-starts-at-the-cutoff count-goes-on-after-a-seal page-ends-one-early cursor-stays-on-the-last tombstones-listed"}, {"name": "nmut-02", "table": "nmut", "names": "a-snapshot-shows-whiteouts probes-wrap freed-bound-only-rises first-freed-is-the-last cold-looked-for-in-the-whole-file truncate-looks-in-the-whole-file truncate-takes-the-crossing-cold an-empty-range-touches range-taken-for-the-file lookup-builds-the-filter an-old-filter-answers changes-do-not-age-the-filter"}, {"name": "nmut-03", "table": "nmut", "names": "scans-of-several-moments mark-by-bytes-only read-never-again failed-write-not-counted right-half-freed flush-keeps-the-delivered flush-drops-the-rest insert-tells-of-the-flush delete-tells-of-the-flush top-frees-the-root messages-stay-left moment-goes-on-in-the-newer-tree"}, {"name": "nmut-04", "table": "nmut", "names": "moment-keeps-what-was-given moment-filters-the-second-start pinned-lookup-goes-on a-scan-keeps-the-last-next read-turns-without-end the-last-turn-forgets-the-buffer nothing-left-is-not-read-again flush-forgets-the-rest flush-done-forgets-nothing"}, {"name": "pmut-control", "table": "pmut", "names": "unchanged"}, {"name": "pmut-00", "table": "pmut", "names": "take-is-not-counted freed-anew-stays-counted taken-back-stays-counted no-floor floor-off-by-one floor-outlives-its-commit pending-not-marked taken-back-stays-marked credit-counts-the-pending credit-counts-twice gain-of-any-generation gain-counts-twice"}, {"name": "pmut-01", "table": "pmut", "names": "tail-cut-half-as-often tail-forgets-the-leaf-there-was tail-counted-in-entries a-merge-may-use-the-reserve due-forgotten clones-destroy-not-held rollbacks-target-an-edit new-clone-not-counted new-key-not-counted a-key-of-each kept-for-the-fresh-alone kept-though-not-durable"}, {"name": "pmut-02", "table": "pmut", "names": "an-unasked-retry-drops-it kept-past-its-landing a-flush-uses-the-kept-up a-faulted-devices-tree-stays-open a-root-of-nothing a-node-of-any-generation spill-of-more-records-than-there-are edits-cost-nothing adds-take-no-bytes all-is-what-is-due after-forgets-the-inner-nodes roots-free"}, {"name": "pmut-03", "table": "pmut", "names": "dataset-made-free dataset-roots-free dataset-edits-free lists-free snapshots-free snapshot-edits-free chunks-free chunk-drops-free unreferenced-free pieces-free drops-free unref-free"}, {"name": "pmut-04", "table": "pmut", "names": "sweep-asks-for-no-room sweep-leaves-the-roots-nothing sweep-takes-the-floor sweep-in-a-retry sweep-all-or-nothing sweep-one-too-many sweep-counts-no-leaf sweep-counts-each-a-leaf sweep-begins-at-the-bottom sweep-goes-no-second-lap sweep-unsorted sweep-never-sorts"}, {"name": "pmut-05", "table": "pmut", "names": "sort-loses-a-run swept-blocks-count-entries one-leaf-always claim-forgets-the-due reclaim-one-commit reclaim-one-round press-one-round reclaim-until-all-is-swept keys-free key-edits-free log-has-what-it-will log-free"}, {"name": "pmut-06", "table": "pmut", "names": "fits-forgets-the-stores fits-forgets-the-growth fits-forgets-the-reserve reserve-of-the-stores-now credit-not-taken only-room-is-held-to-the-reserve reserve-forgets-the-stores reserve-forgets-a-snapshot pieces-not-claimed drops-not-claimed trees-not-claimed floor-asks-for-what-comes-back"}, {"name": "vmut-control", "table": "vmut", "names": "unchanged"}, {"name": "vmut-00", "table": "vmut", "names": "siv-key-is-the-key-twice another-label tag-goes-first seal-says-the-long-tag seal-asks-the-machine a-short-seal-is-opened by-name-takes-the-first a-prefix-is-a-name spare-bytes-not-cleared spare-bytes-not-read a-key-without-a-cipher plain-whatever-the-key"}, {"name": "vmut-01", "table": "vmut", "names": "label-forgets-the-cipher none-is-this-machines a-later-builds-is-corrupt open-asks-the-machine create-asks-the-machine create-takes-any-number format-forgets-the-choice stats-ask-the-machine state-line-says-another allocator-asks-the-machine roots-ask-the-machine cas-asks-the-machine"}, {"name": "vmut-02", "table": "vmut", "names": "datasets-ask-the-machine repair-log-asks-the-machine snapshots-ask-the-machine a-write-asks-the-machine a-read-asks-the-machine a-chunk-asks-the-machine a-cold-read-asks-the-machine a-promotion-asks-the-machine a-scrub-asks-the-machine a-send-asks-the-machine the-streams-nonce-ends-in-the-pools-name a-refused-block-leaves-its-plaintext"}, {"name": "vmut-03", "table": "vmut", "names": "a-format-refuses-its-cipher-last the-last-fill-lets-the-drains-in data-in-aegis-on-both-sides a-rewrite-is-checked-in-the-machines an-attached-device-in-the-machines"}, {"name": "loop-0", "table": "loop", "names": "loop"}, {"name": "loop-1", "table": "loop", "names": "loop"}, {"name": "loop-2", "table": "loop", "names": "loop"}]
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: tla2tools v1.7.4
+      - name: install deps
         run: |
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/tla2tools.jar \
-              https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  /tmp/tla2tools.jar" \
-              | sha256sum -c -
+          # The runner image's Microsoft source, which nothing here uses, has
+          # failed apt-get update before any test ran (OPEN-BUGS (ec)).
+          { sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d || true; } \
+              | sudo xargs -r rm -f
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+              build-essential pkg-config cmake ninja-build \
+              liburing-dev
 
-      # 20700 s = 5 h 45 min: the cap ends TLC before the job's limit does,
-      # so a cfg that runs out of time still reports the states it reached.
-      - name: ${{ matrix.cfg }}.cfg against ${{ matrix.module }}.tla (${{ matrix.mode }})
-        run: python3 tools/tlc-matrix.py ${{ matrix.mode }} /tmp/tla2tools.jar ${{ matrix.cfg }} 20700
+      - name: install libsodium
+        run: |
+          # ubuntu-24.04's apt ships libsodium 1.0.18; we need 1.0.19+ for
+          # AEGIS-256. Build from source if apt's version is too old.
+          if apt list --installed 2>/dev/null | grep -q libsodium; then
+              sudo apt-get remove -y libsodium-dev libsodium23 || true
+          fi
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o /tmp/libsodium.tar.gz \
+              https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz
+          tar xzf /tmp/libsodium.tar.gz -C /tmp
+          cd /tmp/libsodium-1.0.20
+          ./configure --prefix=/usr/local --disable-debug
+          make -j$(nproc)
+          sudo make install
+          sudo ldconfig
+          pkg-config --modversion libsodium
 
-  # A red weekly run opens an issue, or comments on the open one: nobody
-  # watches a run no push started. A run a person cancelled says nothing.
-  report:
-    name: TLC heavy / report
-    needs: [matrix, tlc]
-    if: >-
-      !cancelled() && github.event_name == 'schedule' &&
-      (needs.matrix.result != 'success' ||
-      (needs.tlc.result != 'success' && needs.tlc.result != 'skipped'))
-    runs-on: ubuntu-24.04
-    permissions:
-      actions: read
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@v4
+      - name: install liboqs
+        run: |
+          sudo apt-get install -y --no-install-recommends liboqs-dev || true
+          if ! pkg-config --exists liboqs; then
+              echo "liboqs not available via apt; building from source"
+              # 0.11.0 uses the final FIPS 203 symbol names
+              # (OQS_KEM_ml_kem_768_*); 0.10.0 had them as _ipd_ only.
+              git clone --depth 1 --branch 0.11.0 https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs
+              cmake -S /tmp/liboqs -B /tmp/liboqs/build -GNinja \
+                    -DCMAKE_INSTALL_PREFIX=/usr/local \
+                    -DOQS_BUILD_ONLY_LIB=ON -DOQS_USE_OPENSSL=OFF
+              sudo cmake --build /tmp/liboqs/build --target install
+          fi
 
-      - name: one open issue names the failing cfgs
+      - name: run
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: tools/tlc-heavy-issue.sh
+          CC: clang
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          set +e; mkdir -p "$RUNNER_TEMP/w"
+          if [ "${{ matrix.g.table }}" = loop ]; then
+            cmake -S . -B "$RUNNER_TEMP/b" -DCMAKE_BUILD_TYPE=Release -DSTM_ENABLE_PQ=OFF > "$RUNNER_TEMP/cfg" && cmake --build "$RUNNER_TEMP/b" -j4 --target test_btree_engine > "$RUNNER_TEMP/make" 2>&1 || { tail -n 30 "$RUNNER_TEMP/make"; exit 1; }
+            export STM_TEST_ONLY=engine_trylocked_forms_wait_out_a_parked_seal; end=$(( $(date +%s) + 2400 )); mkdir "$RUNNER_TEMP/o"
+            one() { i=0; while [ "$(date +%s)" -lt "$end" ]; do i=$((i+1)); nice -n 15 "$RUNNER_TEMP/b/tests/test_btree_engine" > "$RUNNER_TEMP/o/$1-$i" 2>&1 || echo "$1-$i" >> "$RUNNER_TEMP/red"; done; }
+            for j in $(seq 40); do one $j & done; wait
+            echo "runs: $(ls "$RUNNER_TEMP/o" | wc -l), red: $(cat "$RUNNER_TEMP/red" 2>/dev/null | wc -l)"; tail -n 3 "$RUNNER_TEMP/o/1-1"
+            [ ! -s "$RUNNER_TEMP/red" ] && exit 0
+            for r in $(head -n 5 "$RUNNER_TEMP/red"); do echo "== $r"; tail -n 60 "$RUNNER_TEMP/o/$r"; done; exit 1
+          fi
+          TREE=$GITHUB_WORKSPACE python3 -u .fault/${{ matrix.g.table }}.py "$RUNNER_TEMP/w" ${{ matrix.g.names }} 2>&1 | tee "$RUNNER_TEMP/out"
+          grep -q '^done,' "$RUNNER_TEMP/out" || exit 1
+          ! grep -E '^[?][?][?]|DOES NOT BUILD|[(]time[)]' "$RUNNER_TEMP/out"
