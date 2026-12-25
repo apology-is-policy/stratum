@@ -408,9 +408,10 @@ static void rsv_no_root(struct stm_bdev *d, int phase, void *arg)
 }
 
 /* The reserve is asked for without the part of the lists' tree that did not read, here
- * all of it, and the area is filled up to that. Then the device reads well again: that
- * part stays out until a step takes it out, so what the reserve is for still fits. */
-STM_TEST(fs_the_reserve_holds_over_damage_to_the_lists) {
+ * all of it, and the area is filled up to that. Whether that part is taken out by a step
+ * or the device reads well again (`heals`) and it stays, what the reserve is for fits. */
+static void rsv_over_damage(bool heals)
+{
     enum { FILES = 3000, AFTER = 8 };
     static uint8_t b[4096];
     stm_fs_mount_opts mopts;
@@ -452,11 +453,11 @@ STM_TEST(fs_the_reserve_holds_over_damage_to_the_lists) {
     stm_fs_set_lists_step_for_test(fs, STM_FS_LISTS_NO_STEP);
     STM_ASSERT_OK(stm_fs_commit(fs));
     stm_fs_deletes_reserve_for_test(fs, &holed, &avail);
-    stm_bdev_inject_read_range_clear(stm_fs_bdev_for_test(fs));
+    if (heals) stm_bdev_inject_read_range_clear(stm_fs_bdev_for_test(fs));
     rsv_take_nodes(fs, 0);
     for (unsigned i = 0; i < 3u; i++) {
         STM_ASSERT_OK(stm_fs_commit(fs));
-        (void)rsv_holds(fs, "the bytes read again");
+        (void)rsv_holds(fs, "nothing is done yet");
     }
     STM_ASSERT_TRUE(stm_snapshot_index_owes(idx));
     stm_fs_set_lists_step_for_test(fs, 0);
@@ -470,7 +471,7 @@ STM_TEST(fs_the_reserve_holds_over_damage_to_the_lists) {
     stm_test_info("a reserve of %llu nodes, %llu without the lists; %llu went out",
                   (unsigned long long)whole, (unsigned long long)holed,
                   (unsigned long long)st.lists.unread);
-    STM_ASSERT_TRUE(st.lists.unread == 1u && !st.wedged);
+    STM_ASSERT_TRUE(st.lists.unread == (heals ? 0u : 1u) && !st.wedged);
     for (unsigned i = 0; i < AFTER; i++) {
         const int l = snprintf(nm, sizeof nm, "a%u", i);
         STM_ASSERT_OK(stm_fs_unlink(fs, other, other_root, (const uint8_t *)nm,
@@ -481,6 +482,9 @@ STM_TEST(fs_the_reserve_holds_over_damage_to_the_lists) {
     (void)rsv_settle(fs, 64u);
     rsv_done(fs);
 }
+
+STM_TEST(fs_the_reserve_holds_over_damage_to_the_lists) { rsv_over_damage(false); }
+STM_TEST(fs_the_reserve_holds_when_the_lists_read_again) { rsv_over_damage(true); }
 
 /* Runs another hold keeps, let go of as a reclaim begins its `at`th round. */
 typedef struct {
