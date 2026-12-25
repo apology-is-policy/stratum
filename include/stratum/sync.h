@@ -825,7 +825,8 @@ uint64_t stm_sync_dirty_reserved(stm_sync *s);
 STM_MUST_USE
 bool stm_sync_dirty_fits(stm_sync *s, uint64_t more);
 /* `spare`: a place whose loss would leave less than the reservation and that many blocks
- * free is tried first, as one whose loss the reservation itself would miss is. */
+ * free is tried first, by a write as long as its own; and so is each place once one was
+ * lost since the last commit, by short ones. */
 void stm_sync_drain_begin(stm_sync *s, uint64_t spare);
 void stm_sync_drain_end(stm_sync *s);
 /* After a drain that failed: have the next one look for its place behind the one
@@ -844,9 +845,6 @@ uint64_t stm_sync_drain_spent(const stm_sync *s);
  * one. */
 STM_MUST_USE
 bool stm_sync_drain_lost(const stm_sync *s);
-/* Whether a drain has lost a place since the last commit. */
-STM_MUST_USE
-bool stm_sync_drain_lost_now(stm_sync *s);
 
 /* Wedge the handle: every later mutating call, stm_sync_commit among
  * them, answers STM_EWEDGED. One-way. Takes s->lock, so a commit either
