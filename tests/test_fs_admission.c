@@ -1976,8 +1976,10 @@ static void ar_never_leg(const char *name, unsigned fail_at)
     stm_fs_set_refused_hook_for_test(fs, NULL, NULL);
     STM_ASSERT_EQ(stm_fs_txn_depth_for_test(), 0u);
     STM_ASSERT_OK(a.wrote);
-    STM_ASSERT_EQ(a.locks, 2u);
-    STM_ASSERT_EQ(a.presses, fail_at ? 1u : 2u);
+    /* What the other writer has buffered is written out once the migrate is
+     * refused, which is worth another try of it. */
+    STM_ASSERT_EQ(a.locks, fail_at ? 4u : 2u);
+    STM_ASSERT_EQ(a.presses, fail_at ? 3u : 2u);
     STM_ASSERT_OK(ar_create(fs, dir, "after"));
     STM_ASSERT_OK(stm_fs_migrate_to_cold(fs, 1, f));
     reuse_fs_done(fs);
