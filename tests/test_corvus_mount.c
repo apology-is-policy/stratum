@@ -54,6 +54,7 @@
 #include <stratum/scrub.h>
 #include <stratum/send_recv.h>
 #include <stratum/snapshot.h>
+#include <stratum/snapshot_testing.h>
 #include <stratum/super.h>
 #include <stratum/sync.h>
 #include <stratum/sync_testing.h>

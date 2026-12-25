@@ -1494,8 +1494,9 @@ STM_TEST(fs_admission_wants_the_trees_the_stores_and_the_reserve_after) {
 STM_TEST(fs_a_store_grows_by_what_is_made_and_not_by_what_goes) {
     const stm_sync_store_growth none = {0};
     const stm_sync_store_growth goes = {
-        .data_drops = 1000000u, .dataset_edits = 1000000u,
+        .data_frees = 1000000u, .dataset_edits = 1000000u,
         .snapshot_edits = 1000000u, .key_edits = 1000000u,
+        .list_takes = 1000000u, .list_leaves = 1000000u,
     };
     uint64_t dir = 0, id = 0;
     stm_fs *fs = reuse_fs("drops_claim", &dir);
@@ -1519,6 +1520,7 @@ STM_TEST(fs_a_store_grows_by_what_is_made_and_not_by_what_goes) {
     for (size_t i = 0; i < sizeof store / sizeof store[0]; i++)
         have += store[i]->debt.leaves + store[i]->debt.internal +
                 store[i]->records * store[i]->rec_spill + 1u;
+    have += z.lists.leaves + z.lists.internal + 1u;
     stm_test_info("%llu nodes for the commit alone, %llu for every record gone, "
                   "of %llu there are; the log's: %llu",
                   (unsigned long long)p0.writes, (unsigned long long)p.writes,
@@ -1544,17 +1546,29 @@ STM_TEST(fs_a_store_grows_by_what_is_made_and_not_by_what_goes) {
         STM_ASSERT_TRUE(w > p0.writes);
         STM_ASSERT_TRUE(k == 2u || more > p0.grows);    /* a tree is no record */
     }
-    /* The dataset trees finalize after the stores were written, and what each one
-     * replaced goes on its newest snapshot's record: the next commit owes it, as
-     * often as there are trees, and no more often than there are snapshots. */
+    /* What goes from a dataset's tree or its data has an entry of the lists as long
+     * as there is a snapshot, or one comes with the claim: the more go, the more
+     * nodes. With none it only goes. */
     STM_ASSERT_EQ(z.snapshots.records, 1u);
-    for (uint64_t trees = 0; trees < 6u; trees++)
-        for (uint64_t made = 0; made < 3u; made++) {
-            const stm_sync_store_growth g = { .trees = trees, .snapshots = made };
+    stm_sync_stores bare = z;
+    bare.snapshots.records = 0;
+    for (unsigned k = 0; k < 2u; k++) {
+        uint64_t w = 0, more = 0;
+        for (uint64_t n = 1; n <= 1000000u; n *= 10u) {
+            stm_sync_store_growth g = { .trees = 1u };
+            *(k ? &g.tree_drops : &g.data_drops) = n;
             stm_sync_meta_price(&z, &g, &q);
-            STM_ASSERT_EQ(q.after.snapshots.due,
-                          trees < 1u + made ? trees : 1u + made);
+            STM_ASSERT_TRUE(q.writes >= w && q.grows >= more);
+            STM_ASSERT_TRUE(n < 1000u || q.grows > more);
+            w = q.writes;
+            more = q.grows;
+            stm_sync_meta_price(&bare, &g, &p);
+            STM_ASSERT_EQ(p.after.lists.leaves, z.lists.leaves);
+            g.snapshots = 1u;
+            stm_sync_meta_price(&bare, &g, &p);
+            STM_ASSERT_EQ(p.after.lists.leaves, q.after.lists.leaves);
         }
+    }
     /* A chunk without a reference leaves with the next commit, whoever asks for it:
      * it costs the index and the allocator what the drop of its record would. */
     stm_sync_stores u = z, v = z;

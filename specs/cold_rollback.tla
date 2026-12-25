@@ -1,7 +1,7 @@
 ---------------------------- MODULE cold_rollback ----------------------------
 (***************************************************************************)
 (* How a rollback pays for cold records, by the code's own mechanism.      *)
-(* dead_list.tla::Rollback frees by set difference on extent identity; the *)
+(* dead_tree.tla::Rollback frees by set difference on extent identity; the *)
 (* code cannot: a cold list holds hashes, and one hash may name many        *)
 (* records. So fs.c decides by count, per hash:                            *)
 (*                                                                         *)

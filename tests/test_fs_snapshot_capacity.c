@@ -13,6 +13,7 @@
 #include <stratum/fs_testing.h>
 #include <stratum/inode.h>
 #include <stratum/snapshot.h>
+#include <stratum/snapshot_testing.h>
 #include <stratum/sync.h>
 #include <stratum/types.h>
 
@@ -88,7 +89,7 @@ STM_TEST(fs_a_block_rewritten_under_a_snapshot_spends_no_entries) {
     STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
     uint64_t avail = st.data_avail_blocks;
 
-    enum { REWRITES = 2u * STM_SNAP_DEAD_LIST_MAX };
+    enum { REWRITES = 512 };
     stm_status last = STM_OK;
     unsigned written = 0;
     for (unsigned i = 0; i < REWRITES && last == STM_OK; i++) {
@@ -98,10 +99,9 @@ STM_TEST(fs_a_block_rewritten_under_a_snapshot_spends_no_entries) {
         if (last == STM_OK) written++;
     }
     size_t dead = 0;
-    uint64_t kept = 99u;
     STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, snap, &dead));
-    stm_snapshot_index_retained(idx, &kept, NULL);
     STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+    const uint64_t kept = st.lists.retained_blocks;
     fprintf(stderr, "snapcap hot: written=%u dead=%zu kept=%llu avail %llu -> %llu "
             "last=%d (%s)\n", written, dead, (unsigned long long)kept,
             (unsigned long long)avail, (unsigned long long)st.data_avail_blocks,
@@ -121,11 +121,10 @@ STM_TEST(fs_a_block_rewritten_under_a_snapshot_spends_no_entries) {
 }
 
 /* Every file's blocks are older than the snapshot, so each overwrite's drop is in
- * its view, past the list's cap. Each is answered, each block stays allocated
- * whether the list took it or not, and none is offered to the allocator: pool
- * pressure afterwards reuses nothing the snapshot reads. */
-STM_TEST(fs_overwrites_past_a_snapshots_dead_list_keep_every_block) {
-    enum { FILES = STM_SNAP_DEAD_LIST_MAX + 44u, BATCH = 8 };
+ * its view. Each has its entry and none is offered to the allocator: pool pressure
+ * afterwards reuses nothing the snapshot reads. */
+STM_TEST(fs_overwrites_under_a_snapshot_keep_every_block) {
+    enum { FILES = 300, BATCH = 8 };
     enum { FILE_BYTES = 16u * 1024u, FILE_BLOCKS = FILE_BYTES / 4096u };
     static uint64_t inos[FILES];
     static uint8_t b[FILE_BYTES], out[FILE_BYTES], want[FILE_BYTES];
@@ -162,19 +161,17 @@ STM_TEST(fs_overwrites_past_a_snapshots_dead_list_keep_every_block) {
     }
     if (last == STM_OK) last = stm_fs_commit(fs);
     size_t dead = 0;
-    uint64_t kept = 0;
     STM_ASSERT_OK(stm_snapshot_dead_list_count(idx, snap, &dead));
-    stm_snapshot_index_retained(idx, &kept, NULL);
     STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+    const uint64_t kept = st.lists.retained_blocks;
     fprintf(stderr, "snapcap keep: written=%u dead=%zu kept=%llu avail %llu -> %llu "
             "last=%d (%s) wedged=%d\n", written, dead, (unsigned long long)kept,
             (unsigned long long)avail, (unsigned long long)st.data_avail_blocks,
             (int)last, stm_strerror(last), (int)st.wedged);
     STM_ASSERT_OK(last);
     STM_ASSERT_EQ(written, (unsigned)FILES);
-    /* premise: the list filled and the overwrites ran past it */
-    STM_ASSERT_EQ(dead, (size_t)STM_SNAP_DEAD_LIST_MAX);
-    STM_ASSERT_TRUE(kept >= (uint64_t)(FILES - STM_SNAP_DEAD_LIST_MAX));
+    STM_ASSERT_EQ(dead, (size_t)FILES);
+    STM_ASSERT_EQ(kept, 0u);
     STM_ASSERT_FALSE(st.wedged);
     /* The space stays spent: the new copies, each with its tag's block, and nothing of
      * the old back. */
@@ -213,12 +210,12 @@ STM_TEST(fs_overwrites_past_a_snapshots_dead_list_keep_every_block) {
 /* Commits that churn one file copy nodes born after the snapshot, which spend no
  * entry: the list takes a few from the first commits (4 here, one of them from a
  * periodic flush) and then none, so it does not grow over the churn's second half,
- * which spans ten flushes. A sweep over every older file copies nodes the snapshot's tree names, far
- * past the list, and each stays allocated; new names force allocations that would
- * reuse a node handed back. The snapshot stays whole. The sweep's batch sets only
- * how many commits it takes (each node is copied once either way), and a node the
- * full list hands back is reused by the sweep's own commits already. */
-STM_TEST(fs_a_snapshot_keeps_its_tree_past_its_node_dead_list) {
+ * which spans ten flushes. A sweep over every older file copies every node of files
+ * the snapshot's tree names, and each gets its entry and stays allocated; new names
+ * force allocations that would reuse a node handed back, as the sweep's own commits
+ * already do. The snapshot stays whole. The sweep's batch sets only how many commits
+ * it takes (each node is copied once either way). */
+STM_TEST(fs_a_snapshot_keeps_its_tree_while_every_node_is_replaced) {
     enum { OLD_FILES = 16000, SWEEP_BATCH = 128, CHURN = 300, NEW_COMMITS = 64,
            NEW_PER_COMMIT = 8 };
     static uint64_t olds[OLD_FILES];
@@ -273,15 +270,15 @@ STM_TEST(fs_a_snapshot_keeps_its_tree_past_its_node_dead_list) {
         if (last == STM_OK && i % NEW_PER_COMMIT == NEW_PER_COMMIT - 1)
             last = stm_fs_commit(fs);
     }
-    uint64_t kept = 0;
+    stm_fs_stats st = {0};
     STM_ASSERT_OK(stm_snapshot_bootstrap_dead_list_count(idx, snap, &nodes));
-    stm_snapshot_index_retained(idx, NULL, &kept);
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+    const uint64_t kept = st.lists.retained_nodes;
     fprintf(stderr, "snapcap boot: nodes=%zu kept=%llu last=%d (%s)\n", nodes,
             (unsigned long long)kept, (int)last, stm_strerror(last));
     STM_ASSERT_OK(last);
-    /* premise: the list filled, and the sweep ran past it */
-    STM_ASSERT_EQ(nodes, (size_t)STM_SNAP_BOOTSTRAP_DEAD_LIST_MAX);
-    STM_ASSERT_TRUE(kept > 0u);
+    STM_ASSERT_TRUE(nodes > 256u);          /* premise: most of the tree */
+    STM_ASSERT_EQ(kept, 0u);
 
     stm_status rb = stm_fs_rollback_snapshot(fs, 1, snap, false);
     fprintf(stderr, "snapcap boot: rollback=%d (%s)\n", (int)rb, stm_strerror(rb));

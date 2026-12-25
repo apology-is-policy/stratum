@@ -177,13 +177,12 @@ stm_status stm_snapshot_index_current_txg(const stm_snapshot_index *idx,
  * Create. Captured into the entry as `extent_txg`. Used by send/
  * recv's incremental filter to authoritatively bound `extent.gen`
  * (which is also stamped from sync.current_gen at extent-write
- * time). Callers integrated with `stm_sync` should pass the value
- * from `stm_sync_current_gen`. Test/bench callers without sync may
- * pass 0 — that disables snap-bounded send for those snaps but
- * leaves all other lifecycle behavior unchanged.
+ * time), and what the snapshot names of the blocks that die after it
+ * (stm_snapshot_index_overwrite_block). Callers integrated with
+ * `stm_sync` pass the value from `stm_sync_current_gen`. Never 0.
  *
  * Preconditions:
- *   - dataset_id != 0 (else STM_EINVAL).
+ *   - dataset_id != 0, extent_txg != 0 (else STM_EINVAL).
  *   - name has length 1..STM_SNAP_NAME_MAX (else STM_EINVAL).
  *   - name doesn't collide with another PRESENT snap of the
  *     same dataset (else STM_EEXIST).
@@ -499,7 +498,7 @@ stm_status stm_snapshot_iter(const stm_snapshot_index *idx,
  * deleted (ZFS-style rollback semantics — newer snaps are destroyed
  * by the rollback). The target snapshot itself is excluded; only
  * STRICTLY-newer (greater snapshot_id) PRESENT snaps are returned.
- * dead_list.tla::Rollback's `newer_snaps == { s2 ∈ SnapIds : s2 > s ∧
+ * dead_tree.tla::Rollback's `newer_snaps == { s2 ∈ SnapIds : s2 > s ∧
  * SnapPresent(s2) }` definition matches verbatim.
  *
  * The snapshot_id ascending order is convenient for the rollback's

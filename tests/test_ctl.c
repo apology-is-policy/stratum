@@ -1667,7 +1667,7 @@ STM_TEST(ctl_snapshots_listing_is_whole_past_a_thousand_and_a_delete)
         uint64_t id = 0;
         snprintf(name, sizeof name, "s%u", (unsigned)i);
         STM_ASSERT_OK(stm_snapshot_create(sidx, i % 2u ? 1u : two, name, 0, 0,
-                                          NULL, 0, &id));
+                                          NULL, 1, &id));
         STM_ASSERT_EQ(id, i);
     }
 
@@ -1680,13 +1680,7 @@ STM_TEST(ctl_snapshots_listing_is_whole_past_a_thousand_and_a_delete)
     ctl_dir_open(&d, fs, 3, path);
     STM_ASSERT(ctl_dir_page(&d, &cookie, seen, sizeof seen, &other));
     STM_ASSERT_EQ(seen[5], 1u);
-    uint64_t *freed = NULL;
-    uint8_t *chunks = NULL;
-    size_t nf = 0, nc = 0;
-    STM_ASSERT_OK(stm_snapshot_delete(sidx, 5, &freed, &nf, &chunks, &nc, NULL,
-                                      NULL));
-    free(freed);
-    free(chunks);
+    STM_ASSERT_OK(stm_snapshot_delete(sidx, 5));
     while (ctl_dir_page(&d, &cookie, seen, sizeof seen, &other)) { }
     size_t wrong = 0;
     for (uint64_t id = 1; id <= N; id++)

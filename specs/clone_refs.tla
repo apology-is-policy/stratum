@@ -1,13 +1,13 @@
 ----------------------------- MODULE clone_refs -----------------------------
 (***************************************************************************)
 (* The allocator count of one block shared by an origin, its snapshots and *)
-(* a clone. dead_list.tla models a block as owned once; this models what   *)
+(* a clone. dead_tree.tla models a block as owned once; this models what   *)
 (* that leaves out: reflinks hold counts, a clone's records of the block   *)
 (* hold none, either side can let go first, and a rollback brings records  *)
 (* back.                                                                   *)
 (*                                                                         *)
 (* The block is born at any point in the snapshot chain: a block born after *)
-(* the most recent snapshot spends no entry, as dead_list.tla also says.     *)
+(* the most recent snapshot spends no entry, as dead_tree.tla also says.     *)
 (*                                                                         *)
 (* An entry holds a count until the oldest snapshot's delete frees it, and *)
 (* it only moves down, so it must go on a snapshot at least as new as every*)
@@ -23,8 +23,8 @@
 (*                                                                         *)
 (* Left out: more than one clone in a run; more than one block; a clone's  *)
 (* own blocks (born after its snapshot, they count as any origin's do);    *)
-(* retention past a list's cap, dead_list.tla's; the cold tier, whose      *)
-(* records each hold a reference of their own.                             *)
+(* a block kept for want of an entry; the cold tier, whose records each    *)
+(* hold a reference of their own.                                          *)
 (***************************************************************************)
 EXTENDS Integers
 

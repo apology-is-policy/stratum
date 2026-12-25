@@ -155,7 +155,7 @@ stm_status stm_extent_decrypt(stm_aead_mode mode,
  * Composition with snapshots: when Overwrite / Truncate / DeleteFile
  * drop a live extent, the dropped paddr flows to the snapshot dead-
  * list machinery via `stm_snapshot_index_overwrite_block` (per
- * dead_list.tla::OverwriteBlock). The extent module returns dropped
+ * dead_tree.tla::Drop). The extent module returns dropped
  * paddrs to the caller; the caller routes each to the snapshot index.
  *
  * Thread safety: every public API holds an internal pthread mutex
@@ -378,7 +378,7 @@ stm_status stm_extent_write(stm_extent_index *idx,
  *     in every dropped extent's replica set, flattened (caller owns;
  *     MUST `free()`). Caller MUST route each via
  *     `stm_snapshot_index_overwrite_block` (composes with
- *     dead_list.tla::OverwriteBlock).
+ *     dead_tree.tla::Drop).
  *   - *out_n_dropped is the array length (sum of replica counts of
  *     dropped extents).
  *   - When zero extents were dropped (overwrite into a hole),

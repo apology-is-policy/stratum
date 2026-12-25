@@ -58,11 +58,10 @@ void raw_claim(stm_fs *fs, uint64_t ds, uint64_t puts, uint64_t dels)
 void raw_claim_stores(stm_fs *fs, uint64_t pieces, uint64_t drops,
                       uint64_t snapshots)
 {
-    /* A piece may be a chunk's; a drop may go to the lists of the newest
-     * snapshot instead. */
+    /* A piece may be a chunk's; a drop comes of a change in one dataset. */
     stm_sync_store_growth g = { .data_pieces = pieces, .chunks = pieces,
-                                .data_drops = drops,
-                                .snapshots = snapshots + (drops != 0u) };
+                                .data_drops = drops, .trees = drops != 0u,
+                                .snapshots = snapshots };
     STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
 }
 
@@ -73,16 +72,9 @@ void raw_claim_keys(stm_fs *fs, uint64_t n)
     STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
 }
 
-void raw_claim_snapshot_delete(stm_fs *fs, uint64_t drops)
+void raw_claim_snapshot_delete(stm_fs *fs)
 {
-    stm_sync_store_growth g = { .data_drops = drops, .snapshots = 1u,
-                                .snapshot_edits = 2u };
-    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
-}
-
-void raw_claim_dead_entries(stm_fs *fs)
-{
-    stm_sync_store_growth g = { .snapshots = 1u };
+    stm_sync_store_growth g = { .snapshots = 1u, .snapshot_edits = 2u };
     STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
 }
 

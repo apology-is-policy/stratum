@@ -29,6 +29,7 @@
 #include <stratum/keyfile.h>
 #include <stratum/pool.h>
 #include <stratum/snapshot.h>
+#include <stratum/snapshot_testing.h>
 #include <stratum/dirent.h>
 #include <stratum/extent_testing.h>
 #include <stratum/inode.h>
@@ -45,24 +46,6 @@
 
 #define TEST_DEVICE_BYTES      (UINT64_C(16) * 1024u * 1024u)
 #define TEST_BOOTSTRAP_BYTES   (UINT64_C(8)  * 1024u * 1024u)
-
-/* P6-deadlist + P7-CAS-4c: stm_snapshot_delete now returns BOTH the
- * freed-paddr list AND the freed-cold-hash list via out-args. Tests
- * that don't exercise the dead-lists use this thin wrapper to retain
- * the single-arg ergonomics. */
-static stm_status snap_delete_simple(stm_snapshot_index *idx, uint64_t id) {
-    uint64_t *freed       = NULL;
-    size_t    n           = 0;
-    uint8_t  *cold_hashes = NULL;
-    size_t    cold_n      = 0;
-    stm_status rs = stm_snapshot_delete(idx, id, &freed, &n,
-                                          &cold_hashes, &cold_n,
-                                          /*out_boot_paddrs=*/NULL,
-                                          /*out_boot_count=*/NULL);
-    free(freed);
-    free(cold_hashes);
-    return rs;
-}
 
 static char g_tmp_path[256];
 
@@ -1874,7 +1857,7 @@ STM_TEST(sync_dataset_state_survives_mount) {
     STM_ASSERT_EQ(se.tree_root_paddr, (uint64_t)0xfed1);
     STM_ASSERT_EQ(se.hold_count, (uint32_t)1);
     /* Held → Delete refused. */
-    STM_ASSERT_ERR(snap_delete_simple(si, snap1), STM_EBUSY);
+    STM_ASSERT_ERR(stm_snapshot_delete(si, snap1), STM_EBUSY);
 
     teardown(a2, s2, pool2);
     stm_bdev_close(d);
@@ -1948,13 +1931,13 @@ STM_TEST(sync_snap_delete_refused_with_clone) {
                                               "the_clone", snap_id, &clone_id));
 
     /* Snap delete refused — clone holds the snap. */
-    STM_ASSERT_ERR(snap_delete_simple(si, snap_id), STM_EBUSY);
+    STM_ASSERT_ERR(stm_snapshot_delete(si, snap_id), STM_EBUSY);
 
     /* Promote the clone — clone no longer references the snap. */
     STM_ASSERT_OK(stm_dataset_promote(di, clone_id));
 
     /* Now snap delete succeeds. */
-    STM_ASSERT_OK(snap_delete_simple(si, snap_id));
+    STM_ASSERT_OK(stm_snapshot_delete(si, snap_id));
 
     teardown(a, s, pool);
     stm_bdev_close(d);
@@ -1982,10 +1965,10 @@ STM_TEST(sync_snap_delete_after_clone_destroy) {
                                               "c2", snap_id, &c2));
     /* Destroying ONE clone still leaves another → snap stays held. */
     STM_ASSERT_OK(stm_dataset_destroy(di, c1));
-    STM_ASSERT_ERR(snap_delete_simple(si, snap_id), STM_EBUSY);
+    STM_ASSERT_ERR(stm_snapshot_delete(si, snap_id), STM_EBUSY);
     /* Destroying the last clone releases the hold. */
     STM_ASSERT_OK(stm_dataset_destroy(di, c2));
-    STM_ASSERT_OK(snap_delete_simple(si, snap_id));
+    STM_ASSERT_OK(stm_snapshot_delete(si, snap_id));
 
     teardown(a, s, pool);
     stm_bdev_close(d);
@@ -2031,9 +2014,9 @@ STM_TEST(sync_clone_state_survives_mount) {
     STM_ASSERT_EQ(e.origin_snap_id, snap);
 
     /* cb still bound — snap delete refused. */
-    STM_ASSERT_ERR(snap_delete_simple(si, snap), STM_EBUSY);
+    STM_ASSERT_ERR(stm_snapshot_delete(si, snap), STM_EBUSY);
     STM_ASSERT_OK(stm_dataset_promote(di, clone));
-    STM_ASSERT_OK(snap_delete_simple(si, snap));
+    STM_ASSERT_OK(stm_snapshot_delete(si, snap));
 
     teardown(a2, s2, pool2);
     stm_bdev_close(d);
@@ -2041,14 +2024,9 @@ STM_TEST(sync_clone_state_survives_mount) {
 }
 
 STM_TEST(sync_impl2_routing_engine_nodes_route_to_bootstrap_dead_list) {
-    /* 9.7-impl-2-routing: engine_store_free routes superseded engine
-     * NODE paddrs through stm_snapshot_index_overwrite_bootstrap_block
-     * (option (b) — separate per-allocator-class dead-list). Verified
-     * by churning inode allocs across a snap-create boundary and
-     * asserting the snap's bootstrap_dead_list grows.
-     *
-     * dead_list.tla::OverwriteBlock spec mapping: same semantics with
-     * allocator class as a side parameter. */
+    /* An engine node a snapshot's tree still names gets an entry of the nodes'
+     * kind when the live tree replaces it, in the commit that does so
+     * (dead_tree.tla::Drop). */
     make_tmp("impl2_routing");
     stm_bdev *d = open_fresh_device();
     stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
@@ -2086,8 +2064,7 @@ STM_TEST(sync_impl2_routing_engine_nodes_route_to_bootstrap_dead_list) {
 
     /* Mutate the engine: more inode allocs force the engine to COW its
      * leaf (and possibly the root). The superseded NODE paddrs are
-     * bootstrap-allocated (16 KiB units); engine_store_free routes them
-     * through stm_snapshot_index_overwrite_bootstrap_block. */
+     * bootstrap-allocated (16 KiB units). */
     for (int i = 0; i < 3; i++) {
         uint64_t ino = 0;
         STM_ASSERT_OK(stm_inode_alloc(iidx, STM_DATASET_ROOT_ID,
@@ -2331,7 +2308,7 @@ STM_TEST(sync_a_commit_that_failed_at_any_tree_is_made_again) {
         STM_ASSERT_OK(stm_inode_alloc(stm_sync_inode_index(s), 1, 0100644, 1000,
                                       1000, &ino[k]));
         STM_ASSERT_OK(stm_snapshot_create(stm_sync_snapshot_index(s), 1, name, 0,
-                                          0, NULL, 0, &snap));
+                                          0, NULL, 1, &snap));
         STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &block));
         STM_ASSERT_OK(stm_cas_insert(stm_sync_cas_index(s), hash, &block, 1,
                                      4096, 0));
@@ -2417,7 +2394,7 @@ STM_TEST(sync_a_retry_after_a_lost_barrier_writes_its_images_again) {
             uint64_t snap = 0, block = 0;
             const uint8_t hash[STM_CAS_HASH_LEN] = { 0x17 };
             STM_ASSERT_OK(stm_snapshot_create(stm_sync_snapshot_index(s), 1, "s",
-                                              0, 0, NULL, 0, &snap));
+                                              0, 0, NULL, 1, &snap));
             STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &block));
             STM_ASSERT_OK(stm_cas_insert(stm_sync_cas_index(s), hash, &block, 1,
                                          4096, 0));
@@ -2436,12 +2413,8 @@ STM_TEST(sync_a_retry_after_a_lost_barrier_writes_its_images_again) {
                 stm_bdev_set_io_observer_for_test(d, &o);
                 STM_ASSERT_OK(stm_sync_commit(s));
                 stm_bdev_set_io_observer_for_test(d, NULL);
-                /* The snapshots are marked inside a pass alone. */
-                STM_ASSERT_OK(stm_bootstrap_reconcile_begin(stm_alloc_bootstrap(a)));
                 STM_ASSERT_OK(stm_snapshot_index_reconcile_mark(
-                    stm_sync_snapshot_index(s), stm_alloc_bootstrap(a),
-                    retry_node, &w));
-                stm_bootstrap_reconcile_abort(stm_alloc_bootstrap(a));
+                    stm_sync_snapshot_index(s), retry_node, &w));
                 STM_ASSERT_OK(stm_cas_index_reconcile_mark(
                     stm_sync_cas_index(s), retry_node, &w));
                 STM_ASSERT_OK(stm_alloc_reconcile_mark(a, retry_node, &w));
@@ -2582,7 +2555,7 @@ static each_tree put_in_each_tree(stm_alloc *a, stm_sync *s)
                                            &t.child));
     STM_ASSERT_OK(stm_sync_add_dataset_key(s, t.child, make_wk(), NULL, &t.kid));
     STM_ASSERT_OK(stm_snapshot_create(stm_sync_snapshot_index(s), 1, "s", 0, 0,
-                                      NULL, 0, &snap));
+                                      NULL, 1, &snap));
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &t.block));
     STM_ASSERT_OK(stm_cas_insert(stm_sync_cas_index(s), t.hash, &t.block, 1, 4096,
                                  0));

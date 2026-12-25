@@ -53,6 +53,7 @@
 #include <stratum/inode_testing.h>
 #include <stratum/metakey.h>
 #include <stratum/snapshot.h>
+#include <stratum/snapshot_testing.h>
 #include <stratum/sync.h>
 #include <stratum/types.h>
 #include <stratum/xattr.h>
