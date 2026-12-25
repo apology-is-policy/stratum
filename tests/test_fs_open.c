@@ -1650,6 +1650,82 @@ STM_TEST(fs_writers_refused_together_all_find_the_room) {
 
 typedef struct {
     const fo   *x;
+    uint64_t    big, ino;
+    pthread_t   t;
+    atomic_bool half, done;
+    atomic_uint tries, tries_at_half;
+    stm_status  s;
+} fo_beside_free;
+
+static _Thread_local bool fo_is_beside_free;
+
+static void fo_beside_free_refused(void *arg)
+{
+    if (fo_is_beside_free)
+        atomic_fetch_add(&((fo_beside_free *)arg)->tries, 1u);
+}
+
+/* The orphan is freed and holds its blocks still: the other one asks now. */
+static void fo_half_freed(uint64_t ds, uint64_t ino, void *arg)
+{
+    fo_beside_free *b = arg;
+    if (ds != b->x->ds || ino != b->big) return;
+    atomic_store(&b->half, true);
+    (void)fo_wait(&b->done, 200);
+    atomic_store(&b->tries_at_half, atomic_load(&b->tries));
+}
+
+static void *fo_beside_free_run(void *arg)
+{
+    fo_beside_free *b = arg;
+    static const uint8_t data[65536];
+    fo_is_beside_free = true;
+    if (!fo_wait(&b->half, 10000)) return NULL;
+    b->s = stm_fs_write(b->x->fs, b->x->ds, b->ino, 0, data, sizeof data);
+    atomic_store(&b->done, true);
+    return NULL;
+}
+
+/* An orphan that one op's sweep is freeing is gone before its blocks are given
+ * back. Another op waits for that, and takes "gone" for no answer: it would ask
+ * again and again, or strike it off for a third one, that then finds nothing
+ * pending and nobody at work. */
+STM_TEST(fs_an_op_refused_beside_a_free_waits_until_it_is_over) {
+    enum { MIB = 1024 * 1024 };
+    fo x = fo_up_sized("fo_beside_free", 8u * (uint64_t)MIB,
+                       48u * (uint64_t)MIB);
+    static const uint8_t data[MIB];
+    fo_beside_free b = { .x = &x, .s = STM_EBACKEND };
+    uint64_t mine = 0, fill = 0, at = 0;
+    b.big = fo_orphan(&x, "big", MIB, /*listed=*/false);
+    STM_ASSERT_OK(fo_create(&x, x.root, "mine", &mine));
+    STM_ASSERT_OK(fo_create(&x, x.root, "other", &b.ino));
+    STM_ASSERT_OK(fo_create(&x, x.root, "fill", &fill));
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    for (size_t step = MIB; step >= 4096u; step /= 4u) {
+        while (stm_fs_write(x.fs, x.ds, fill, at, data, step) == STM_OK) {
+            at += step;
+            STM_ASSERT_TRUE(at < 48u * (uint64_t)MIB);
+        }
+    }
+    fo_remount(&x);
+    STM_ASSERT_TRUE(fo_is_orphan(&x, b.big));
+    stm_fs_set_refused_hook_for_test(x.fs, fo_beside_free_refused, &b);
+    stm_fs_set_free_cleanup_hook_for_test(x.fs, fo_half_freed, &b);
+    STM_ASSERT_EQ(pthread_create(&b.t, NULL, fo_beside_free_run, &b), 0);
+    const stm_status s = stm_fs_write(x.fs, x.ds, mine, 0, data, 65536);
+    STM_ASSERT_EQ(pthread_join(b.t, NULL), 0);
+    stm_fs_set_refused_hook_for_test(x.fs, NULL, NULL);
+    stm_fs_set_free_cleanup_hook_for_test(x.fs, NULL, NULL);
+    STM_ASSERT_OK(s);
+    STM_ASSERT_OK(b.s);
+    STM_ASSERT_EQ(atomic_load(&b.tries_at_half), 1u);
+    fo_assert_gone(&x, b.big);
+    fo_down(&x);
+}
+
+typedef struct {
+    const fo   *x;
     uint64_t    ino;
     pthread_t   t;
     atomic_bool refused, swept, done;
