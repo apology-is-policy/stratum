@@ -12466,6 +12466,30 @@ STM_TEST(fs_a_landed_hold_clears_while_a_later_run_stays_buffered) {
     unlink(g_key_path);
 }
 
+/* A drain that one file fails for a reason of its own writes the others. */
+STM_TEST(fs_a_file_a_drain_cannot_index_holds_up_no_other) {
+    stm_fs *fs = x6_fresh("r14_index");
+    if (!fs) return;
+    enum { N = 5 };
+    uint64_t inos[N];
+    stm_fs_stats was, now;
+    memset(&was, 0, sizeof was);
+    memset(&now, 0, sizeof now);
+    x6_make_files(fs, inos, N);
+    x6_dirty(fs, inos, 0, N, 'm');
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &was));
+    stm_extent_fail_next_put_for_test(
+        stm_sync_extent_index(stm_fs_sync_for_test(fs)), 1u, STM_ECORRUPT);
+    STM_ASSERT_ERR(stm_fs_commit(fs), STM_ECORRUPT);
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &now));
+    STM_ASSERT_EQ(now.data_dirty_reserved_blocks * (uint64_t)N,
+                  was.data_dirty_reserved_blocks);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
 /* A drain whose index insert fails STM_ECORRUPT failed on the pool's
  * metadata, not a record of the file: the run is kept and the commit
  * fails, as before X6; the next commit writes it. No other place is

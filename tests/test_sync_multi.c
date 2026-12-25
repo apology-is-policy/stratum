@@ -3630,6 +3630,36 @@ STM_TEST(sync_multi_a_mirrors_drain_starts_at_the_front_again) {
     teardown_mirror_pool(bds, as, pool, s);
 }
 
+/* A run lost in pieces leaves an entry for each that a write was tried of, whatever
+ * number of replicas it has; the pieces behind it are free again. */
+STM_TEST(sync_multi_a_drain_counts_the_pieces_it_lost) {
+    enum { GAP = 6 };
+    static uint8_t buf[65536];
+    stm_bdev *bds[NDEV] = {0};
+    stm_alloc *as[NDEV] = {0};
+    stm_pool *pool = NULL; stm_sync *s = NULL;
+    setup_mirror_pool(2, "mirror_pieces", bds, as, &pool, &s);
+    for (unsigned d = 0; d < 2u; d++) {
+        uint64_t at[2] = { 0 };
+        for (unsigned i = 0; stm_alloc_reserve(as[d], GAP, 0, &at[i & 1u]) == STM_OK; i++)
+            if ((i & 1u) != 0u) STM_ASSERT_OK(stm_alloc_free(as[d], at[1], 1));
+    }
+    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    for (unsigned nth = 1; nth < 4u; nth++) {
+        const uint64_t before = stm_sync_pending_free_blocks(s);
+        stm_bdev_inject_fail_after(bds[1], nth);
+        stm_sync_drain_begin(s);
+        STM_ASSERT_ERR(stm_sync_write_extent(s, 1, 9u, 0, buf, sizeof buf), STM_EIO);
+        stm_sync_drain_end(s);
+        STM_ASSERT_EQ(stm_sync_drain_spent(s), (uint64_t)nth);
+        STM_ASSERT_EQ(stm_sync_pending_free_blocks(s) - before,
+                      2u * nth * (uint64_t)GAP);
+        STM_ASSERT_OK(stm_sync_commit(s));
+    }
+    teardown_mirror_pool(bds, as, pool, s);
+}
+
 /* A send's hold (stm_sync_send_hold_*): a record is held if one of its
  * replicas is. Here replica 1's block was freed under the record (as an
  * evacuation step frees what it moved) and swept: the pin holds replica

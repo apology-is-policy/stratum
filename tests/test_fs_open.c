@@ -2239,7 +2239,7 @@ STM_TEST(fs_a_bad_patch_stops_no_commit_of_a_full_pool) {
 }
 
 /* The last 84 blocks of the device are free and nothing else, and of those the last 4
- * take a write: the steps jump them, and the second lap finds them after more places
+ * take a write: the steps jump them, and a later lap finds them after more places
  * than a commit's drain tries. So a commit is asked for again. The unmount and the
  * commit before the machine ends are asked once, and try as many. */
 STM_TEST(fs_an_unmount_tries_more_places_than_a_commit) {
@@ -2376,19 +2376,21 @@ static void fo_take_trials(void *ctx, bool is_write, uint64_t offset, size_t len
 }
 
 /* A device that takes every trial and refuses what comes after costs a drain two
- * runs, and not one for each place. */
+ * runs, and not one for each place, nor for each file. */
 STM_TEST(fs_a_drain_loses_two_runs_at_most) {
     enum { RUN = FO_SMALL / 4096 + 1 };
     static uint8_t b[FO_SMALL], got[FO_SMALL];
     static const stm_bdev_io_observer ob = { fo_take_trials, NULL };
     fo x = fo_up("fo_trials", 0);
     stm_sync *s = stm_fs_sync_for_test(x.fs);
-    uint64_t f = 0;
+    uint64_t f = 0, other = 0;
     size_t r = 0;
     STM_ASSERT_OK(fo_create(&x, x.root, "f", &f));
+    STM_ASSERT_OK(fo_create(&x, x.root, "other", &other));
     STM_ASSERT_OK(stm_fs_commit(x.fs));
     memset(b, 0x2d, sizeof b);
     STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, 0, b, sizeof b));
+    STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, other, 0, b, sizeof b));
     const uint64_t before = stm_sync_pending_free_blocks(s);
     g_fo_trial_dev = stm_fs_bdev_for_test(x.fs);
     stm_bdev_set_io_observer_for_test(g_fo_trial_dev, &ob);
@@ -2402,6 +2404,138 @@ STM_TEST(fs_a_drain_loses_two_runs_at_most) {
     STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f, 0, got, sizeof got, &r));
     STM_ASSERT_EQ(r, sizeof got);
     STM_ASSERT_TRUE(memcmp(got, b, sizeof b) == 0);
+    fo_down(&x);
+}
+
+static unsigned g_fo_refuse;
+
+/* So it is for the first g_fo_refuse of them. */
+static void fo_refuse_some(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    if (!is_write) return;
+    if (len % 4096u != 0u && g_fo_refuse != 0u) g_fo_refuse--;
+    else offset = len = 0;
+    fo_take_trials(ctx, true, offset, len);
+}
+
+/* The last drain goes on past such a device, since what it leaves is lost: each place
+ * lost leaves an entry in the allocator's tree, which is admitted (the commit's check
+ * stands in stm_fs_commit). Another drain ends at the second, and so does the last
+ * where the entry has no room. */
+STM_TEST(fs_the_last_drain_goes_on_past_writes_a_device_refuses) {
+    enum { COMMIT, COMMIT_ALL, REFUSED, UNMOUNT, HOW, LOST = 12, RUN = FO_SMALL / 4096 + 1 };
+    static uint8_t b[FO_SMALL], got[FO_SMALL];
+    static const stm_bdev_io_observer ob = { fo_refuse_some, NULL };
+    for (int how = 0; how < HOW; how++) {
+        fo x = fo_up("fo_last_goes_on", 0);
+        stm_sync *s = stm_fs_sync_for_test(x.fs);
+        uint64_t f = 0;
+        size_t r = 0;
+        STM_ASSERT_OK(fo_create(&x, x.root, "f", &f));
+        STM_ASSERT_OK(stm_fs_commit(x.fs));
+        memset(b, 0x3a + how, sizeof b);
+        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, 0, b, sizeof b));
+        const uint64_t before = stm_sync_pending_free_blocks(s);
+        g_fo_trial_dev = stm_fs_bdev_for_test(x.fs);
+        g_fo_refuse = LOST;
+        stm_bdev_set_io_observer_for_test(g_fo_trial_dev, &ob);
+        if (how == COMMIT || how == REFUSED) {
+            if (how == REFUSED) stm_fs_refuse_admissions_for_test(x.fs, 1u);
+            STM_ASSERT_ERR(how == COMMIT ? stm_fs_commit(x.fs) : stm_fs_commit_all(x.fs),
+                           STM_EIO);
+            STM_ASSERT_EQ(g_fo_refuse, (unsigned)LOST - 2u);
+            STM_ASSERT_EQ(stm_sync_pending_free_blocks(s) - before, 2u * (uint64_t)RUN);
+        } else if (how == COMMIT_ALL) {
+            STM_ASSERT_OK(stm_fs_commit_all(x.fs));
+            STM_ASSERT_EQ(g_fo_refuse, 0u);
+            stm_bdev_set_io_observer_for_test(g_fo_trial_dev, NULL);
+        }
+        fo_remount(&x);
+        STM_ASSERT_EQ(g_fo_refuse, 0u);
+        STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f, 0, got, sizeof got, &r));
+        STM_ASSERT_EQ(r, sizeof got);
+        STM_ASSERT_TRUE(memcmp(got, b, sizeof b) == 0);
+        fo_down(&x);
+    }
+}
+
+typedef struct {
+    stm_alloc *a;
+    unsigned   writes;      /* tried so far */
+    unsigned   refuse;      /* of them, the first */
+    uint64_t   avail[4];    /* what others may take, as each was tried */
+    uint64_t   fence;       /* a peer's, taken behind the second place */
+} fo_watch;
+
+static void fo_watch_room(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    fo_watch *w = ctx;
+    if (!is_write) return;
+    if (w->writes < 4u) w->avail[w->writes] = stm_alloc_avail_blocks(w->a);
+    if (w->writes == 1u)
+        STM_ASSERT_OK(stm_alloc_reserve(w->a, 2u, 0, &w->fence));
+    const bool ok = w->writes++ >= w->refuse;
+    stm_bdev_inject_write_range(g_fo_trial_dev, ok ? 0 : offset, ok ? 0 : offset + len);
+}
+
+/* What a drain loses, or cannot give back because a peer has taken what lies beside
+ * it, is no room for others while the drain goes on: the bytes need as much again. */
+STM_TEST(fs_a_drain_that_lost_a_place_leaves_no_room_to_others) {
+    enum { RUN = FO_SMALL / 4096 + 1 };
+    fo x = fo_up("fo_watched", 0);
+    uint64_t f[FO_SMALLS];
+    fo_smalls(&x, f);
+    fo_watch w = { .a = stm_sync_alloc(stm_fs_sync_for_test(x.fs), 0), .refuse = 3u };
+    const uint64_t before = stm_alloc_avail_blocks(w.a);
+    const stm_bdev_io_observer ob = { fo_watch_room, &w };
+    g_fo_trial_dev = stm_fs_bdev_for_test(x.fs);
+    stm_bdev_set_io_observer_for_test(g_fo_trial_dev, &ob);
+    STM_ASSERT_OK(stm_fs_commit_all(x.fs));
+    stm_bdev_set_io_observer_for_test(g_fo_trial_dev, NULL);
+    /* The write, and the trial of the second place, at its start and its end. */
+    STM_ASSERT_EQ(w.avail[0], before);
+    STM_ASSERT_EQ(w.avail[1], before - (uint64_t)RUN);
+    STM_ASSERT_EQ(w.avail[2], before - (uint64_t)RUN - 2u);
+    STM_ASSERT_EQ(w.avail[3], before - 2u * (uint64_t)RUN - 2u);
+    STM_ASSERT_OK(stm_fs_free(x.fs, w.fence,
+                              stm_sync_current_gen(stm_fs_sync_for_test(x.fs))));
+    fo_down(&x);
+}
+
+static void fo_count_writes(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    (void)offset;
+    (void)len;
+    if (is_write) ++*(unsigned *)ctx;
+}
+
+/* A device that is gone is asked for one file's places and not for every file's: no
+ * commit could follow, and each write may take long to fail. */
+STM_TEST(fs_a_device_that_is_gone_is_asked_for_one_files_places) {
+    static uint8_t b[FO_SMALL], got[FO_SMALL];
+    fo x = fo_up("fo_gone", 0);
+    struct stm_bdev *d = stm_fs_bdev_for_test(x.fs);
+    uint64_t f[FO_SMALLS];
+    size_t r = 0;
+    unsigned writes = 0;
+    const stm_bdev_io_observer ob = { fo_count_writes, &writes };
+    fo_smalls(&x, f);
+    stm_bdev_set_io_observer_for_test(d, &ob);
+    stm_bdev_inject_writes_read_only(d, true);
+    for (unsigned i = 0; i < 3u; i++) {
+        writes = 0;
+        STM_ASSERT_ERR(i < 2u ? stm_fs_commit(x.fs) : stm_fs_commit_all(x.fs), STM_EROFS);
+        /* A place's trial is a write at its start and one at its end. */
+        STM_ASSERT_TRUE(writes > 0u && writes <= 2u * (i < 2u ? 16u : 64u));
+    }
+    stm_bdev_inject_writes_read_only(d, false);
+    stm_bdev_set_io_observer_for_test(d, NULL);
+    fo_remount(&x);
+    for (unsigned i = 0; i < (unsigned)FO_SMALLS; i++) {
+        STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f[i], 0, got, sizeof got, &r));
+        STM_ASSERT_EQ(r, sizeof got);
+        STM_ASSERT_TRUE(memcmp(got, b, sizeof b) == 0);
+    }
     fo_down(&x);
 }
 

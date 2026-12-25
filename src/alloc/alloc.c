@@ -177,9 +177,10 @@ struct stm_alloc {
      * blocks in front of it as a run of their own. pass_open: such a run is admitted,
      * and none stands; pass_start: the range that made the last, or 0. pass_row: the
      * block behind the first of the places passed by since the drain last wrote to
-     * one, or 0; pass_slow: the mark has started again from the front since. */
-    uint64_t        pass_from, pass_start, pass_row;
-    bool            pass_open, pass_slow;
+     * one, or 0; pass_step: how far behind the last of them the mark stands;
+     * pass_lapped: the search has started again from the front since. */
+    uint64_t        pass_from, pass_start, pass_row, pass_step;
+    bool            pass_open, pass_lapped;
 
     /* Chunk 4e: in-RAM acceleration over the data-area tree's set of
      * entry start_blocks (both ALLOCATED + PENDING). Lazy rebuild —
@@ -934,11 +935,18 @@ static int alloc_load_one(const void *key, size_t key_len, const void *value,
     return c->err != STM_OK;
 }
 
+/* A range of the drain's holds none of what is buffered after all: that needs as
+ * many blocks as before. */
+static void alloc_drained_less_locked(stm_alloc *a, uint64_t length)
+{
+    a->drain_inflight = a->drain_inflight > length ? a->drain_inflight - length : 0;
+}
+
 /* What the drain passed by, and the run admitted for it, are the epoch's. */
 static void alloc_pass_forget_locked(stm_alloc *a)
 {
-    a->pass_from = a->pass_start = a->pass_row = 0u;
-    a->pass_open = a->pass_slow = false;
+    a->pass_from = a->pass_start = a->pass_row = a->pass_step = 0u;
+    a->pass_open = a->pass_lapped = false;
 }
 
 stm_status stm_alloc_load(stm_alloc *a, const stm_tree_image_root *root)
@@ -1653,9 +1661,7 @@ static stm_status alloc_unreserve(stm_alloc *a, uint64_t paddr, bool drain,
     if (whole < a->whole_n) a->whole_starts[whole] = a->whole_starts[--a->whole_n];
     a->allocated_blocks -= length;
     a->allocated_ranges -= 1;
-    if (drain)
-        a->drain_inflight = a->drain_inflight > length
-                          ? a->drain_inflight - length : 0;
+    if (drain) alloc_drained_less_locked(a, length);
     stm_tree_image_touch(&a->image, key_buf);
     accel_invalidate_locked(a);
     alloc_unlock(a);
@@ -1708,13 +1714,20 @@ bool stm_alloc_drain_pass(stm_alloc *a, uint64_t from, uint64_t to)
     if (!a || stm_paddr_device(to) != a->device_id) return false;
     const uint64_t end = stm_paddr_offset(to);
     pthread_mutex_lock(&a->lock);
-    /* A second lap goes place by place: a good stretch shorter than a step would be
-     * jumped in every one. */
-    if (a->pass_row == 0u)
-        a->pass_row = end;
-    else if (stm_paddr_offset(from) < a->pass_from)
-        a->pass_slow = true;
-    a->pass_from = a->pass_slow ? end : end + (end - a->pass_row);
+    if (a->pass_row == 0u) {
+        a->pass_row    = end;
+        a->pass_step   = 0u;
+        a->pass_lapped = false;
+    } else if (stm_paddr_offset(from) < a->pass_from) {
+        /* The step that led past the last free block was longer than half of what
+         * is free from the row on. Each lap halves it: a good stretch that one lap
+         * jumps is met by a later one. */
+        a->pass_lapped = true;
+        a->pass_step  /= 2u;
+    } else if (!a->pass_lapped) {
+        a->pass_step = end - a->pass_row;
+    }
+    a->pass_from = end + a->pass_step;
     const bool open = a->pass_open;
     alloc_unlock(a);
     return open;
@@ -1733,8 +1746,7 @@ void stm_alloc_drain_landed(stm_alloc *a)
 {
     if (!a) return;
     pthread_mutex_lock(&a->lock);
-    a->pass_row  = 0u;
-    a->pass_slow = false;
+    a->pass_row = 0u;
     alloc_unlock(a);
 }
 
@@ -1830,7 +1842,8 @@ uint64_t stm_alloc_avail_netfree_blocks(const stm_alloc *a)
 /* Free / ref / commit.                                                       */
 /* ========================================================================= */
 
-stm_status stm_alloc_free(stm_alloc *a, uint64_t paddr, uint64_t free_gen)
+static stm_status alloc_free_range(stm_alloc *a, uint64_t paddr, uint64_t free_gen,
+                                   bool drain)
 {
     if (!a) return STM_EINVAL;
     /* P5-3c: paddrs are device-tagged; reject paddrs from other
@@ -1908,11 +1921,22 @@ stm_status stm_alloc_free(stm_alloc *a, uint64_t paddr, uint64_t free_gen)
         a->pending_blocks += length;
         a->allocated_blocks -= length;   /* refcount hit 0: allocated -> pending */
         a->allocated_ranges -= 1;
+        if (drain) alloc_drained_less_locked(a, length);
     }
 
     stm_tree_image_touch(&a->image, key_buf);
     alloc_unlock(a);
     return STM_OK;
+}
+
+stm_status stm_alloc_free(stm_alloc *a, uint64_t paddr, uint64_t free_gen)
+{
+    return alloc_free_range(a, paddr, free_gen, false);
+}
+
+stm_status stm_alloc_free_for_drain(stm_alloc *a, uint64_t paddr, uint64_t free_gen)
+{
+    return alloc_free_range(a, paddr, free_gen, true);
 }
 
 stm_status stm_alloc_ref(stm_alloc *a, uint64_t paddr)

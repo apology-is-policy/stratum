@@ -3869,6 +3869,19 @@ static stm_status fs_admit_rollback(stm_fs *fs, uint64_t ds, uint64_t res,
                                out_keep);
 }
 
+/* Admit `n` entries more in the allocator's tree than the epoch's claims count. */
+static stm_status fs_admit_entries(stm_fs *fs, uint64_t n)
+{
+    const stm_sync_store_growth g = { .data_pieces = n };
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (fs_take_count(&fs->refuse_admits)) return STM_ENOSPC;
+#endif
+    pthread_mutex_lock(&fs->admit_mu);
+    const stm_status s = fs_admit_claims_locked(fs, NULL, 0u, NULL, 0u, &g, true, false);
+    pthread_mutex_unlock(&fs->admit_mu);
+    return s;
+}
+
 /* Let the epoch's free runs grow by one, as fs_admit_split_locked.
  * Caller holds fs->global EX. */
 static stm_status fs_admit_split(stm_fs *fs)
@@ -5539,14 +5552,19 @@ static void fs_note_held(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t off,
 #define FS_DRAIN_PLACES      16u
 #define FS_LAST_DRAIN_PLACES 64u
 
+/* What follows a run's drain that failed: another place at once, or none, because no
+ * other would help or because a device has refused enough of them. */
+typedef enum { FS_DRAIN_GOES_ON, FS_DRAIN_FAILED, FS_DRAIN_REFUSED } fs_drain_next;
+
 /* Whether the run that failed is worth another place at once: a device refused it
  * where it was, at the trial, and the next place lies behind that one; or at the write
  * itself, after which every place is tried first. What else fails a drain (the index,
  * the room) fails it anywhere. `waits` counts the places whose blocks wait for a
- * commit: a second one ends the drain. A place cut out of a gap leaves one free run
- * more, which has to fit first; where it does not, the next is one that needs no
- * cut. */
-static bool fs_drain_goes_on(stm_fs *fs, unsigned *waits)
+ * commit: a second one ends the drain, but for the last, which goes on as
+ * long as the entries they leave are admitted. A place cut out of a gap leaves one
+ * free run more, which has to fit first; where it does not, the next is one that needs
+ * no cut. */
+static fs_drain_next fs_drain_goes_on(stm_fs *fs, unsigned *waits)
 {
     const bool lost = stm_sync_drain_lost(fs->sync);
     const stm_status s = stm_sync_drain_pass(fs->sync);
@@ -5556,8 +5574,11 @@ static bool fs_drain_goes_on(stm_fs *fs, unsigned *waits)
         pthread_mutex_unlock(&fs->admit_mu);
         if (as == STM_OK) stm_sync_drain_cut(fs->sync);
     }
-    if (stm_sync_drain_spent(fs->sync)) ++*waits;
-    return *waits < 2u && (lost || s != STM_ENOENT);
+    if (!lost && s == STM_ENOENT) return FS_DRAIN_FAILED;
+    const uint64_t left = stm_sync_drain_spent(fs->sync);
+    if (left == 0u || ++*waits < 2u) return FS_DRAIN_GOES_ON;
+    return fs->last_drain && fs_admit_entries(fs, left) == STM_OK ? FS_DRAIN_GOES_ON
+                                                                  : FS_DRAIN_REFUSED;
 }
 
 /* SWISS-4q-flush drain callback: each buffered range becomes one
@@ -5613,9 +5634,15 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
                                                  out_end, &fate);
             stm_sync_drain_end(fs->sync);
             at += landed;
-            if (drc == STM_OK || !fs_drain_goes_on(fs, &waits) || place == places)
-                break;
-            fs_iou_unspent(fs, &need, fate.changed);
+            if (drc == STM_OK) break;
+            const fs_drain_next next = fs_drain_goes_on(fs, &waits);
+            if (next == FS_DRAIN_GOES_ON && place < places) {
+                fs_iou_unspent(fs, &need, fate.changed);
+                continue;
+            }
+            /* No commit follows, whatever the other files' runs would do. */
+            if (next != FS_DRAIN_FAILED) stm_dirty_buffer_view_end_pass(view);
+            break;
         }
     }
     /* A run whose write fails on one of its file's records (one off the

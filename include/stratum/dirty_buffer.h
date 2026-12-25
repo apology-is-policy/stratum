@@ -309,6 +309,12 @@ bool stm_dirty_buffer_view_holds(const stm_dirty_buffer_drain_view *view,
                                  uint64_t off);
 
 /*
+ * From a drain callback that fails: what failed it would fail every other inode's
+ * run too, each after as long. A drain of several inodes ends with this one.
+ */
+void stm_dirty_buffer_view_end_pass(const stm_dirty_buffer_drain_view *view);
+
+/*
  * Per-run callback passed to drain_ino / drain_all: writes the run
  * [off, off + len) to the extent layer. The buffer-owned `data` is valid
  * only for the duration of the callback.
