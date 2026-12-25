@@ -549,8 +549,8 @@ static void st_fill(stm_fs *fs, uint64_t *off)
 }
 
 /* A round's first commit gives back a little and has no room for a step. The second
- * takes it, or a write that needs what the snapshot held would be told of a full
- * pool. */
+ * takes it, or an op that needs what the snapshot held would be told of a full pool:
+ * one that asks for more rounds only once, which a write does at more than one place. */
 STM_TEST(fs_a_round_takes_the_step_its_first_commit_had_no_room_for) {
     enum { FILES = 600, BYTES = 256 * 1024 };
     static uint8_t chunk[BYTES];
@@ -577,12 +577,17 @@ STM_TEST(fs_a_round_takes_the_step_its_first_commit_had_no_room_for) {
     STM_ASSERT_OK(stm_fs_truncate(fs, 1, little, 0));
     const uint64_t pending = stm_sync_pending_free_blocks(sync);
     STM_ASSERT_TRUE(pending != 0u && pending < 8u && st_owes(fs));
+    /* The next commit gives them back: this one cannot, the frees go with it. */
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_sync_pending_free_blocks(sync), pending);
 
     stm_fs_set_lists_step_for_test(fs, 0);
     stm_fs_lists_step_fits_for_test(fs, 0, 1u);
     const uint64_t steps = stm_fs_lists_steps_for_test(fs);
-    STM_ASSERT_OK(stm_fs_write(fs, 1, 90000u, off, chunk, sizeof chunk));
+    uint64_t at = 0;
+    STM_ASSERT_OK(stm_fs_reserve(fs, BYTES / 4096u, 0, &at));
     STM_ASSERT_TRUE(stm_fs_lists_steps_for_test(fs) > steps);
+    STM_ASSERT_OK(stm_fs_free(fs, at, stm_sync_current_gen(sync)));
     (void)st_settle(fs, 32u);
     st_files_are(fs, 1, FILES, 0xd2);
     st_done(fs);
