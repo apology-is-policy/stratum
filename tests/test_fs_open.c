@@ -1645,6 +1645,10 @@ STM_TEST(fs_writers_refused_together_all_find_the_room) {
     for (unsigned i = 0; i < WRITERS; i++) {
         STM_ASSERT_EQ(pthread_join(w[i].t, NULL), 0);
         ok += w[i].s == STM_OK;
+        if (w[i].s != STM_OK) {
+            fprintf(stderr, "DIAG writer %u status %d\n", i, (int)w[i].s);
+            fprintf(stderr, "DIAG asked again: %d\n", (int)stm_fs_write(x.fs, x.ds, w[i].ino, 0, b, 65536));
+        }
     }
     STM_ASSERT_EQ(ok, (unsigned)WRITERS);
     fo_assert_gone(&x, big);

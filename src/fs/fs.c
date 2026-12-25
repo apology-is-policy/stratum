@@ -9202,9 +9202,20 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
 {
     uint64_t by = *due;
     *due = 0;
-    if (by == 0u) return false;
-    if (stm_sync_pending_free_blocks(fs->sync) == 0 && !fs_lists_owe(fs))
-        return fs_other_committed(fs, since);
+    if (by == 0u) {
+        fprintf(stderr, "DIAG spent: pending %llu\n", (unsigned long long)stm_sync_pending_free_blocks(fs->sync));
+        return false;
+    }
+    if (stm_sync_pending_free_blocks(fs->sync) == 0 && !fs_lists_owe(fs)) {
+        const bool other = fs_other_committed(fs, since);
+        if (!other) {
+            stm_rwlock_rdlock(&fs->txn);
+            const bool later = fs_other_committed(fs, since);
+            stm_rwlock_unlock(&fs->txn);
+            fprintf(stderr, "DIAG nothing pending: a commit was under way %d\n", later);
+        }
+        return other;
+    }
     /* C-2-F2-audit F1: DRAIN-FIRST. stm_sync_commit persists the inode
      * index, so committing while the dirty buffer holds a transitioned
      * inode's bytes would make the kind=EXTENT flip durable WITHOUT its
