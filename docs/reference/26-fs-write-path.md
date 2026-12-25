@@ -240,7 +240,10 @@ slop and never the reservation, so a full pool can still be cut down
 `fs_a_shrinking_truncate_may_spend_half_the_slop`). The drain's own writes
 spend the reservation: the sync layer knows the draining thread
 (`stm_sync_drain_begin`), and its blocks count in flight until the drain
-releases the ranges they held, so no other allocation counts them twice.
+releases the ranges they held, so no other allocation counts them twice. A
+place it lost, or could not give back, counts no longer: the bytes need as much
+again, and a peer must not take that while the drain looks for another
+(`fs_a_drain_that_lost_a_place_leaves_no_room_to_others`).
 Before, the admission was a reading of the free count, not a hold: a 1 MiB
 direct write to another file took 257 of the 769 blocks that 334
 acknowledged 4 KiB writes were admitted on; every commit and the unmount
@@ -283,29 +286,38 @@ could not index it ends there, and has lost one run, not two
 A commit forgets where the patch was: each generation loses one run and finds the
 way past anew. What this does not reach:
 
-- A nearly full pool whose good blocks lie at the end of what is free, no more
-  than the buffered bytes need: the steps jump them, and the second lap goes a
-  place at a time. A commit may need several tries there. The unmount and the
-  commit that `/ctl/halt` makes (`stm_fs_commit_all`) are the last, and fail
-  where 64 places do not find them
-  (`fs_a_bad_patch_stops_no_commit_of_a_full_pool`).
+- Good blocks that the steps jump: the last one can pass over half of what is
+  free. The search then starts at the front again with half that step, and halves
+  it at each further lap, so that 64 places find any good stretch as long as an
+  eighth of what is free
+  (`alloc_a_drain_finds_a_good_stretch_its_steps_jumped`). A commit's 16 may not,
+  and the next commit goes on from there. The unmount and the commit that
+  `/ctl/halt` makes (`stm_fs_commit_all`) are the last, and fail where 64 places
+  find nothing (`fs_an_unmount_tries_more_places_than_a_commit`).
 - Two bad patches in a nearly full pool, so that no good stretch holds a whole
   run and it goes out in pieces: a place that refuses gives back the good pieces
   too, and one mark cannot stand behind both patches. The drain can go round for
   ever, and nothing commits while the device stays so.
-- A device that is gone: every flush asks 16 places, each a write that fails,
-  and the unmount 64, under the file system's lock. One that takes seconds to
-  fail a write holds everything up for as long.
+- A device that is gone: every flush asks 16 places, each one or two writes that
+  fail, and the unmount 64, under the file system's lock. One that takes seconds
+  to fail a write holds everything up for as long. It is asked for one run alone,
+  however many files have bytes: that run stays buffered, so no commit follows,
+  and the flush ends there (`stm_dirty_buffer_view_end_pass`,
+  `fs_a_device_that_is_gone_is_asked_for_one_files_places`). What fails one file
+  for a reason of its own keeps no other from being written
+  (`fs_a_file_a_drain_cannot_index_holds_up_no_other`).
 
 The metadata claims are kept too: a drain that failed with none of the file's
 records changed gives its inode's IOU back what it spent (`fs_iou_unspent`),
 where each try used to claim it again. The one run lost left an entry in the
 allocator's tree; an insert claims more than its drains need, which holds it,
-and holds one place that a trial gives back too, where other writers have
+and holds one more, lost as well or given back by a trial where other writers have
 fenced it since. A drain ends with the second place whose blocks wait for a
-commit (`fs_a_drain_loses_two_runs_at_most`). What can still use the room up
-is a device that takes the trial and refuses the bytes after it, again and
-again, a key pruned under a write, which loses its blocks at each of 4 tries,
+commit (`fs_a_drain_loses_two_runs_at_most`). The last drain has nothing to save
+them for: it has the entries of each further place admitted and goes on
+(`fs_the_last_drain_goes_on_past_writes_a_device_refuses`). What can still use
+the room up is a device that takes the trial and refuses the bytes after it,
+again and again, a key pruned under a write, which loses its blocks at each of 4 tries,
 or memory that runs out between a write and its index step. Where the metadata
 area has no room for one free run more, the next place is one that cuts no
 gap, and where none is left, the first again. The log names bytes that cannot

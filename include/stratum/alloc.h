@@ -343,7 +343,9 @@ stm_status stm_alloc_peek_upto(stm_alloc *a, uint64_t max_nblocks,
  * nonce was used under its address, and the gap it came from is
  * whole again. STM_ENOENT: no range starts at `paddr`; STM_EINVAL: the
  * range is not at refcount 1. The drain gives back its own with the
- * _for_drain form, which also takes them out of its blocks in flight.
+ * _for_drain form, which also takes them out of its blocks in flight, and
+ * frees one that a write was tried of with stm_alloc_free_for_drain, for the
+ * same reason: what the range was to hold is still buffered, and needs others.
  */
 STM_MUST_USE
 stm_status stm_alloc_unreserve(stm_alloc *a, uint64_t paddr);
@@ -365,8 +367,9 @@ stm_status stm_alloc_unreserve_joining_for_drain(stm_alloc *a, uint64_t paddr);
  * A range of the drain's that begins at `from` took no write before `to`: until the
  * next flush the drain's places are looked for behind that. The first time from `to`
  * on, then as far behind it as the places refused in a row reach, so that a patch of
- * the device costs about the logarithm of its length; once the search has started
- * again from the front, from `to` on each time. stm_alloc_drain_landed ends the row.
+ * the device costs about the logarithm of its length. Each time the search has started
+ * again from the front, half as far as in the lap before. stm_alloc_drain_landed ends
+ * the row.
  * Where nothing is free behind the mark a reserve starts at the front again; one of
  * more than 2 blocks answers STM_ENOSPC as long as a shorter run lies behind, for its
  * caller can have pieces.
@@ -439,6 +442,9 @@ uint64_t stm_alloc_avail_netfree_blocks(const stm_alloc *a);
  */
 STM_MUST_USE
 stm_status stm_alloc_free(stm_alloc *a, uint64_t paddr, uint64_t free_gen);
+/* As that, a range that stm_alloc_reserve_for_drain took and nothing names. */
+STM_MUST_USE
+stm_status stm_alloc_free_for_drain(stm_alloc *a, uint64_t paddr, uint64_t free_gen);
 
 /*
  * Bump refcount on an allocated range. Models `allocator.tla`'s `Ref`.

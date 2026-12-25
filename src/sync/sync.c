@@ -346,8 +346,8 @@ struct stm_sync {
     /* The range this drain's trial refused, and the block behind what took no write
      * of it, or 0 (stm_sync_drain_pass). */
     _Atomic uint64_t drain_refused_at, drain_refused;
-    /* This drain left blocks that wait for a commit (stm_sync_drain_spent). */
-    _Atomic bool     drain_spent;
+    /* The ranges this drain left that wait for a commit (stm_sync_drain_spent). */
+    _Atomic uint64_t drain_spent;
     /* A device refused a write this drain made in earnest (stm_sync_drain_lost). */
     _Atomic bool     drain_lost;
 
@@ -6358,6 +6358,15 @@ static bool sync_drains_here_locked(const stm_sync *s, bool netfree)
     return !netfree && s->draining && pthread_equal(s->drainer, pthread_self());
 }
 
+/* Free a reservation, the drain's or another's, that is not to be used again before
+ * a commit. With or without s->lock, as sync_write_reserve_rollback. */
+static void sync_alloc_free_reserved(stm_sync *s, stm_alloc *a, bool drain,
+                                     uint64_t paddr)
+{
+    (void)(drain ? stm_alloc_free_for_drain(a, paddr, s->current_gen)
+                 : stm_alloc_free(a, paddr, s->current_gen));
+}
+
 /* Give back a reservation, the drain's or another's, that nothing was written
  * to; one the allocator will not take back goes PENDING, as any freed
  * range. That includes one fenced on both sides: freed at once it would be
@@ -6369,7 +6378,7 @@ static bool sync_alloc_give_back(stm_sync *s, stm_alloc *a, bool drain,
 {
     stm_status us = drain ? stm_alloc_unreserve_joining_for_drain(a, paddr)
                           : stm_alloc_unreserve_joining(a, paddr);
-    if (us != STM_OK) (void)stm_alloc_free(a, paddr, s->current_gen);
+    if (us != STM_OK) sync_alloc_free_reserved(s, a, drain, paddr);
     return us == STM_OK;
 }
 
@@ -6460,7 +6469,7 @@ void stm_sync_drain_begin(stm_sync *s)
     s->drainer = pthread_self();
     s->draining = true;
     s->drain_refused = 0u;
-    s->drain_spent = false;
+    s->drain_spent = 0u;
     s->drain_lost = false;
     pthread_mutex_unlock(&s->lock);
 }
@@ -6502,9 +6511,9 @@ void stm_sync_drain_cut(stm_sync *s)
     pthread_mutex_unlock(&s->lock);
 }
 
-bool stm_sync_drain_spent(const stm_sync *s)
+uint64_t stm_sync_drain_spent(const stm_sync *s)
 {
-    return s && s->drain_spent;
+    return s ? s->drain_spent : 0u;
 }
 
 bool stm_sync_drain_lost(const stm_sync *s)
@@ -9676,17 +9685,18 @@ static void sync_write_reserve_rollback(stm_sync *s,
 {
     sync_write_piece *wp = sync_write_pieces(res);
     for (size_t k = res->n_pieces; k-- != 0u;) {
+        bool waits = false;
         for (size_t j = 0; j < wp[k].reserved_count; j++) {
             stm_alloc *a = s->allocs[stm_paddr_device(wp[k].replicas[j])];
-            bool waits = true;
             if (wp[k].put) {
-                (void)stm_alloc_free(a, wp[k].replicas[j], s->current_gen);
+                sync_alloc_free_reserved(s, a, res->drain, wp[k].replicas[j]);
                 if (res->drain) s->drain_lost_gen = s->current_gen;
-            } else {
-                waits = !sync_alloc_give_back(s, a, res->drain, wp[k].replicas[j]);
+                waits = true;
+            } else if (!sync_alloc_give_back(s, a, res->drain, wp[k].replicas[j])) {
+                waits = true;
             }
-            if (res->drain && waits) s->drain_spent = true;
         }
+        if (res->drain && waits) s->drain_spent++;
         wp[k].reserved_count = 0;
     }
     sync_write_release(res);
@@ -9898,10 +9908,11 @@ static stm_status sync_write_reserve_locked(stm_sync *s, uint64_t dataset_id,
  * commit, which waits for all that is buffered. Whether a drain therefore tries its
  * place before it writes there: where the pool could not lose the blocks and still
  * write the rest, and where one was lost in this generation already. A loss leaves an
- * entry in the allocator's tree, for which no claim is made, and so does a place given
- * back that other writers fenced since. What the inserts claim beyond their drains'
- * need holds one of each, and a drain that has left two such entries ends
- * (fs_drain_goes_on). */
+ * entry in the allocator's tree for each piece, and so does a piece given back that
+ * other writers fenced since. Those past a write's first took a whole free run each,
+ * which the claims count; of the first ones, what the inserts claim beyond their
+ * drains' need holds two. A drain that has lost two places therefore ends, or has the
+ * entries admitted (fs_drain_goes_on). */
 static bool sync_write_is_unsure(stm_sync *s, const sync_write_reservation *res)
 {
     if (!res->drain) return false;

@@ -1512,9 +1512,81 @@ STM_TEST(alloc_a_drain_passes_a_place_by) {
     unlink(g_tmp_path);
 }
 
+/* A range of the drain's that a write was tried of is spent, and the bytes it was to
+ * hold need others: nobody else may have the room for them meanwhile. One given back
+ * unwritten is free again, and one that landed holds them. */
+STM_TEST(alloc_a_drains_lost_range_leaves_its_bytes_their_room) {
+    enum { RUN = 40 };
+    make_tmp("drain_lost");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    uint64_t p = 0, q = 0;
+    stm_alloc_set_guarded(a, true);
+    STM_ASSERT_OK(stm_alloc_dirty_reserve(a, 3u * (uint64_t)RUN));
+    const uint64_t room = stm_alloc_avail_blocks(a);
+    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, RUN, 0, &p));
+    STM_ASSERT_EQ(stm_alloc_avail_blocks(a), room);
+    STM_ASSERT_OK(stm_alloc_free_for_drain(a, p, 1));
+    STM_ASSERT_EQ(stm_alloc_avail_blocks(a), room - (uint64_t)RUN);
+    STM_ASSERT_ERR(stm_alloc_free_for_drain(a, p, 1), STM_EINVAL);
+    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, RUN, 0, &p));
+    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, RUN, 0, &q));
+    STM_ASSERT_EQ(stm_alloc_avail_blocks(a), room - (uint64_t)RUN);
+    STM_ASSERT_OK(stm_alloc_unreserve_for_drain(a, q));
+    STM_ASSERT_EQ(stm_alloc_avail_blocks(a), room - (uint64_t)RUN);
+    stm_alloc_dirty_release(a, RUN);
+    STM_ASSERT_EQ(stm_alloc_avail_blocks(a), room - (uint64_t)RUN);
+    /* What was in the file before is no range of the drain's. */
+    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, RUN, 0, &q));
+    STM_ASSERT_OK(stm_alloc_free(a, p, 1));
+    STM_ASSERT_EQ(stm_alloc_avail_blocks(a), room - (uint64_t)RUN);
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* The places a drain of 2 blocks tries until it stands in [lo, hi), all of the free
+ * blocks from G on refusing it elsewhere. */
+static unsigned ta_places_to(stm_alloc *a, uint64_t lo, uint64_t hi)
+{
+    unsigned places = 1;
+    for (uint64_t p; (p = ta_drain_place(a, 2u)) < lo || p + 2u > hi; places++) {
+        STM_ASSERT_TRUE(places < 1000u);
+        STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, p),
+                                             stm_paddr_make(0, p + 2u)));
+    }
+    return places;
+}
+
+/* Wherever a good stretch lies, one as long as an eighth of what is free is found
+ * within the places that the last drain tries, and a long one at the end, which the
+ * first lap jumps, by the next lap. */
+STM_TEST(alloc_a_drain_finds_a_good_stretch_its_steps_jumped) {
+    enum { FREE = 1000, GOOD = FREE / 8, LAST_PLACES = 64 };
+    make_tmp("pass_laps");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    uint64_t r = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(a, TEST_DATA_TOTAL_BLOCKS - (uint64_t)FREE, 0, &r));
+    const uint64_t G = TEST_DATA_LAST_BLOCK + 1u - (uint64_t)FREE;
+    stm_alloc_drain_cut(a);
+    STM_ASSERT_EQ(ta_places_to(a, G + 600u, G + (uint64_t)FREE), 9u + 4u);
+    unsigned most = 0;
+    for (uint64_t at = 0; at <= (uint64_t)(FREE - GOOD); at += 7u) {
+        STM_ASSERT_OK(ta_commit(a, 1u + at));
+        stm_alloc_drain_cut(a);
+        const unsigned n = ta_places_to(a, G + at, G + at + (uint64_t)GOOD);
+        if (n > most) most = n;
+    }
+    STM_ASSERT_TRUE(most > 16u && most <= (unsigned)LAST_PLACES);
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 /* Places refused in a row are passed by with ever longer steps; a range written ends
- * the row. A good stretch that the steps jump is found by a second lap, which goes
- * from place to place. */
+ * the row. A good stretch that the steps jump is found by a later lap, whose steps are
+ * half as long. */
 STM_TEST(alloc_a_drains_steps_double) {
     make_tmp("pass_steps");
     stm_bdev *d = open_fresh_device();
@@ -1544,6 +1616,12 @@ STM_TEST(alloc_a_drains_steps_double) {
                                              stm_paddr_make(0, p + 2u)));
     }
     STM_ASSERT_EQ(places, 4u + 6u);
+    /* A range written, and the next row is as the first was. */
+    stm_alloc_drain_landed(a);
+    for (unsigned i = 0; i < 4u; i++)
+        STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, G + at[i]),
+                                             stm_paddr_make(0, G + at[i] + 2u)) &&
+                        ta_drain_place(a, 2u) == (i < 3u ? G + at[i + 1u] : G));
     stm_alloc_close(a);
     stm_bdev_close(d);
     unlink(g_tmp_path);

@@ -829,10 +829,11 @@ void stm_sync_drain_end(stm_sync *s);
 STM_MUST_USE
 stm_status stm_sync_drain_pass(stm_sync *s);
 void stm_sync_drain_cut(stm_sync *s);
-/* Whether the last drain left blocks that are free again only after a commit: a write
- * to them was tried and failed, or other writers fenced them. */
+/* The ranges of the last drain that are free again only after a commit: a write to
+ * them was tried and failed, or other writers fenced them. Each is an entry of its
+ * allocator's tree until then. */
 STM_MUST_USE
-bool stm_sync_drain_spent(const stm_sync *s);
+uint64_t stm_sync_drain_spent(const stm_sync *s);
 /* Whether a device refused the last drain's write itself, past its trial or without
  * one. */
 STM_MUST_USE

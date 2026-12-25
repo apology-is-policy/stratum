@@ -402,6 +402,51 @@ STM_TEST(dbuf_drain_all_walks_multiple_inodes)
     stm_dirty_buffer_destroy(b);
 }
 
+typedef struct {
+    unsigned calls, fail_at;    /* the call that fails; 0 = none */
+    bool     ends;              /* and says that every other would */
+} end_recorder;
+
+static stm_status drain_end_cb(void *user, uint64_t ds, uint64_t ino, uint64_t off,
+                               uint64_t len, const void *data,
+                               const stm_dirty_buffer_drain_view *view,
+                               uint64_t *out_end)
+{
+    (void)ds; (void)ino; (void)off; (void)len; (void)data; (void)out_end;
+    end_recorder *r = user;
+    if (++r->calls != r->fail_at) return STM_OK;
+    if (r->ends) stm_dirty_buffer_view_end_pass(view);
+    return STM_EIO;
+}
+
+/* One inode's failure is its own: the others are drained. Said to be everybody's, it
+ * ends the drain, of all as of a dataset; what was not tried stays, and the next drain
+ * takes it. */
+STM_TEST(dbuf_a_failure_of_everybodys_ends_the_drain)
+{
+    enum { INOS = 1024, AT = 3 };       /* several in each bucket */
+    for (unsigned k = 0; k < 4u; k++) {
+        const bool one = (k & 1u) != 0u, ends = (k & 2u) != 0u;
+        stm_dirty_buffer *b = NULL;
+        STM_ASSERT_OK(stm_dirty_buffer_create(INO_CAP_8MIB, GLOBAL_CAP_64M, &b));
+        uint8_t pad[10] = {1};
+        for (uint64_t i = 1; i <= (uint64_t)INOS; i++)
+            STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, i, 0, 10, pad));
+        end_recorder rec = { .fail_at = AT, .ends = ends };
+        STM_ASSERT_ERR(one ? stm_dirty_buffer_drain_dataset(b, 1, drain_end_cb, &rec)
+                           : stm_dirty_buffer_drain_all(b, drain_end_cb, &rec),
+                       STM_EIO);
+        const unsigned kept = ends ? (unsigned)INOS - (unsigned)AT + 1u : 1u;
+        STM_ASSERT_EQ(rec.calls, ends ? (unsigned)AT : (unsigned)INOS);
+        STM_ASSERT_EQ(stm_dirty_buffer_total_bytes(b), (size_t)kept * 10u);
+        rec = (end_recorder){ 0 };
+        STM_ASSERT_OK(stm_dirty_buffer_drain_all(b, drain_end_cb, &rec));
+        STM_ASSERT_EQ(rec.calls, kept);
+        STM_ASSERT_EQ(stm_dirty_buffer_total_bytes(b), (size_t)0);
+        stm_dirty_buffer_destroy(b);
+    }
+}
+
 /* A drain's write counts in the inode's mark whether it fails or not: a failed one
  * leaves the buffered bytes as they were. */
 STM_TEST(dbuf_the_mark_tells_of_a_failed_drain_write)
