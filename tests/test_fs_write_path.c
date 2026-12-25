@@ -827,6 +827,60 @@ STM_TEST(fs_a_reflink_whose_rollback_fails_answers_the_wedge) {
     partial_index_check(fs, rs, x, 3u);
 }
 
+typedef struct {
+    stm_fs    *fs;
+    unsigned   drains;              /* after how many of the fills */
+    unsigned   fills;
+    stm_status drained;
+} beside_read;
+
+static void beside_read_hook(void *arg)
+{
+    beside_read *c = arg;
+    if (c->fills++ >= c->drains) return;
+    stm_fs_fail_drains_for_test(c->fs, STM_ENOMEM);
+    c->drained = stm_fs_drain_for_test(c->fs);
+    stm_fs_fail_drains_for_test(c->fs, STM_OK);
+}
+
+/* Another op's drain writes to the file while a read of it is between the extents
+ * and the buffered bytes, and fails: nothing leaves the buffer, but records may
+ * have moved under the read, so it reads them again. Undisturbed it reads once.
+ * Where each turn meets such a drain, the read ends all the same: after four of
+ * them it holds the drains off. */
+STM_TEST(fs_a_read_beside_a_drain_that_failed_reads_again) {
+    const size_t MIB = 1024u * 1024u;
+    uint64_t x = 0;
+    stm_fs *fs = partial_index_pool("read_beside_drain", 2u, &x);
+    if (!fs) return;
+    uint8_t in[4096], *b = malloc(2u * MIB);
+    STM_ASSERT(b != NULL);
+    memset(in, 0x77, sizeof in);
+    STM_ASSERT_OK(stm_fs_write(fs, 1, x, MIB, in, sizeof in));
+    static const struct { unsigned drains, fills; } legs[] = {
+        { 0u, 1u }, { 1u, 2u }, { 3u, 4u }, { 1000u, 4u }
+    };
+    for (size_t leg = 0; leg < sizeof legs / sizeof legs[0]; leg++) {
+        beside_read c = { .fs = fs, .drains = legs[leg].drains };
+        size_t n = 0;
+        memset(b, 0, 2u * MIB);
+        stm_fs_set_filled_hook_for_test(fs, beside_read_hook, &c);
+        STM_ASSERT_OK(stm_fs_read(fs, 1, x, 0, b, 2u * MIB, &n));
+        stm_fs_set_filled_hook_for_test(fs, NULL, NULL);
+        STM_ASSERT_EQ(n, 2u * MIB);
+        STM_ASSERT_EQ((int)c.drained, (int)(c.drains ? STM_ENOMEM : STM_OK));
+        STM_ASSERT_EQ(c.fills, legs[leg].fills);
+        STM_ASSERT_EQ(b[MIB - 1u], (uint8_t)0x10);
+        STM_ASSERT_EQ(b[MIB], (uint8_t)0x77);
+        STM_ASSERT_EQ(b[MIB + sizeof in], (uint8_t)0x11);
+        STM_ASSERT_EQ(b[2u * MIB - 1u], (uint8_t)0x11);
+    }
+    free(b);
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+    unlink(g_key_path);
+}
+
 /* The references on the block under x's record at off. */
 static uint32_t pi_refcount(stm_fs *fs, uint64_t x, uint64_t off)
 {

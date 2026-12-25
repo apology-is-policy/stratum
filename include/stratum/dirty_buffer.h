@@ -238,6 +238,19 @@ stm_status stm_dirty_buffer_lookup(stm_dirty_buffer *buf,
                                        size_t  *out_covered);
 
 /*
+ * What tells a buffered read that a drain wrote to its file while it read the
+ * extents: a commit's drain holds no pin of the inode. The read takes the mark,
+ * fills from the extent layer, overlays, and does both again while the overlay's
+ * mark differs. The bytes alone do not tell: a drain whose write failed after some
+ * of its pieces had landed takes nothing out of the buffer. A drain holds buf->mu
+ * for its whole length, so none is half way when a mark is taken.
+ */
+typedef struct {
+    size_t   bytes;     /* buffered for the inode; 0: no drain can write to it */
+    uint64_t writes;    /* the drains' writes begun, failed ones too */
+} stm_dirty_buffer_mark;
+
+/*
  * Read overlay: for every buffered range of (dataset_id, ino) that
  * overlaps [req_off, req_off+req_len), memcpy the overlap bytes from
  * the buffer onto the corresponding positions in `out_buf`. Positions
@@ -245,22 +258,31 @@ stm_status stm_dirty_buffer_lookup(stm_dirty_buffer *buf,
  * caller pre-fills `out_buf` with extent-layer data, then calls this
  * to overlay the in-RAM newer bytes (writeback.tla::ReadHidesFlushOrder).
  *
- * Returns the inode's POST-overlay resident byte count (0 on a NULL
+ * Returns the inode's mark as the overlay leaves it (zeros on a NULL
  * buffer / inode-not-present / zero-length request -- those overlay
- * nothing). The count is the C-2-F2-audit coherence token: the buffered
- * read compares it to the pre-fill `stm_dirty_buffer_inode_bytes` and
- * retries the fill+overlay while they differ (a cross-inode drain_all
- * popped ranges between the two -- landing them as extents the fill
- * predates -- so neither the fill nor the overlay carried those bytes).
- * Termination: same-ino inserts are excluded by the reader's shared
- * pin, so the count is monotone-decreasing across the read.
+ * nothing).
  *
  * Concurrency: takes buf->mu internally.
  */
-size_t stm_dirty_buffer_overlay(stm_dirty_buffer *buf,
+stm_dirty_buffer_mark stm_dirty_buffer_overlay(stm_dirty_buffer *buf,
                                   uint64_t dataset_id, uint64_t ino,
                                   uint64_t req_off, size_t req_len,
                                   void    *out_buf);
+
+/*
+ * The fill and the overlay in one step, with every drain and every insert held
+ * off: `fill(arg)` writes out_buf from the extent layer, and the buffered bytes
+ * go on top. For the read whose marks went on differing. `fill` runs under
+ * buf->mu, where a drain's callback runs too: it takes only locks such a callback
+ * may take, and calls nothing of this buffer. On its error out_buf is undefined.
+ */
+STM_MUST_USE
+stm_status stm_dirty_buffer_fill_and_overlay(stm_dirty_buffer *buf,
+                                             uint64_t dataset_id, uint64_t ino,
+                                             uint64_t req_off, size_t req_len,
+                                             void    *out_buf,
+                                             stm_status (*fill)(void *arg),
+                                             void    *arg);
 
 
 /*
@@ -384,21 +406,13 @@ void stm_dirty_buffer_drop_ino(stm_dirty_buffer *buf,
                                    uint64_t dataset_id, uint64_t ino);
 
 /*
- * Return the per-inode buffered byte count. Used by callers to decide
- * whether to pre-flush (e.g., to keep latency low at fsync time).
- *
- * ALSO the C-2-F2-audit coherence token's PRE-FILL probe: the buffered
- * read captures this count, fills from the extent layer, overlays, and
- * compares against overlay's returned count -- retrying while they
- * differ (a cross-inode drain popped ranges between the two, landing
- * them as extents the fill predates). Termination is monotone: same-ino
- * inserts are excluded by the reader's shared pin, so the count only
- * DECREASES across the read.
+ * The inode's mark now, zeros with nothing buffered for it.
  *
  * Concurrency: takes buf->mu internally.
  */
-size_t stm_dirty_buffer_inode_bytes(stm_dirty_buffer *buf,
-                                        uint64_t dataset_id, uint64_t ino);
+stm_dirty_buffer_mark stm_dirty_buffer_inode_mark(stm_dirty_buffer *buf,
+                                                  uint64_t dataset_id,
+                                                  uint64_t ino);
 
 /*
  * Return the total buffered byte count across all inodes.

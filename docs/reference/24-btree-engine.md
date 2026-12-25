@@ -1220,11 +1220,25 @@ its per-ino collect, the global walk's concurrent mode,
 (whose callers, sync's lock-free read and the scrub's repair look, run
 the backoff loop).
 
+**One moment or two.** One attempt of a wait-free scan reads one moment: it
+takes the root's chain first, and no base node changes under it. A scan that
+goes on after a tombstone does so in a newer tree, so beside a writer its keys
+can be of two moments: a record that took the place of two, put in below the
+last key given while the second went, is in neither part. The scans over a
+whole dataset or file live with that (their callers hold the writers off, or
+only count). The pinned lookup of one offset does not: it runs
+`stm_btree_engine_scan_moment_or_trylock`, which starts over instead of going
+on and calls `again` before every start, so that the caller forgets what it was
+given. It is for short ranges only, since a scan longer than the gap between
+two consolidations would end in the locked leg each time.
+
 Tests: `engine_trylocked_forms_wait_out_a_parked_seal` (a pinned caller
 beside a parked mini: each form answers busy, the caller backs off, and
 the second busy answer lets the mini go),
 `engine_trylocked_forms_answer_busy_only_while_serial_mu_is_held`,
-`engine_scan_range_or_trylock_resumes_after_the_last_key_given`;
+`engine_scan_range_or_trylock_resumes_after_the_last_key_given`,
+`engine_scan_moment_starts_over_at_a_mid_walk_tombstone` and
+`ex_a_lookup_whose_scan_goes_again_finds_the_record`;
 `ex_cf2d_every_op_lands_when_every_wait_free_try_is_busy`,
 `ex_cf2d_every_loop_waits_while_serial_mu_is_held` and
 `ex_cf2d_put_and_del_loops_wait_while_serial_mu_is_held` (a thread holds

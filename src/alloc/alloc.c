@@ -200,6 +200,7 @@ struct stm_alloc {
     stm_status      free_fail;
     unsigned        ref_fail_n;
     stm_status      ref_fail;
+    uint64_t        accel_builds;
 #endif
 };
 
@@ -453,6 +454,9 @@ static int accel_count_cb(const void *key,   size_t key_len,
 static stm_status accel_ensure_fresh_locked(stm_alloc *a)
 {
     if (!a->accel_dirty) return STM_OK;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    a->accel_builds++;
+#endif
 
     /* Size first. */
     size_t n = 0u;
@@ -1490,6 +1494,14 @@ void stm_alloc_fail_next_free_for_test(stm_alloc *a, unsigned n,
     alloc_unlock(a);
 }
 
+uint64_t stm_alloc_accel_builds_for_test(stm_alloc *a)
+{
+    pthread_mutex_lock(&a->lock);
+    const uint64_t n = a->accel_builds;
+    alloc_unlock(a);
+    return n;
+}
+
 void stm_alloc_fail_next_ref_for_test(stm_alloc *a, unsigned n,
                                       stm_status fail)
 {
@@ -2241,36 +2253,17 @@ stm_status stm_alloc_lookup(const stm_alloc *a, uint64_t paddr,
     stm_alloc *ma = (stm_alloc *)a;
     pthread_mutex_lock(&ma->lock);
 
-    /* Chunk 4e fast-path: the xor filter answers "is start_block in
-     * the tree's set of entries?" with no false negatives. If the
-     * filter says NO, we skip the tree lookup and return STM_ENOENT
-     * directly — the common case for a random paddr that happens to
-     * not be any entry's start. Filter may false-positive (~0.4%);
-     * the tree lookup below handles those correctly.
-     *
-     * R7-P0-1: trust accel short-circuits ONLY when the rebuild just
-     * succeeded. On rebuild failure, accel may be stale OR never-
-     * built (count still 0 from calloc with dirty=true). In that
-     * case, fall through to the authoritative tree walk
-     * unconditionally. DO NOT clear accel_dirty on failure — the
-     * next query should retry the rebuild, not inherit a stale
-     * accel_count=0 as "empty tree" and silently return ENOENT.    */
-    stm_status rs = accel_ensure_fresh_locked(ma);
-    if (rs == STM_OK) {
-        if (ma->accel_count == 0u) {
-            alloc_unlock(ma);
-            return STM_ENOENT;   /* empty tree: no entry can exist */
-        }
-        if (ma->accel_xor &&
-            !stm_xor_filter_contains(ma->accel_xor, start_block)) {
-            alloc_unlock(ma);
-            return STM_ENOENT;
-        }
+    /* A filter as old as the tree answers for a block no range starts at (it
+     * has no false negatives). One older than the last change is worth nothing,
+     * and is not built anew for one block: that reads every range there is,
+     * and a write asks for each block it drops. The tree answers then. */
+    if (!ma->accel_dirty &&
+        (ma->accel_count == 0u ||
+         (ma->accel_xor &&
+          !stm_xor_filter_contains(ma->accel_xor, start_block)))) {
+        alloc_unlock(ma);
+        return STM_ENOENT;
     }
-    /* If rs != STM_OK, fall through — the tree lookup below is
-     * authoritative and will return the correct answer (slower, but
-     * always right). accel_dirty remains true so a later query
-     * retries the rebuild. */
 
     uint8_t key_buf[8];
     uint8_t val_buf[8] = { 0 };

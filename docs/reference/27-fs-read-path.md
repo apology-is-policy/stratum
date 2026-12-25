@@ -62,7 +62,7 @@ Dispatch on `si_data_kind`:
     serve a record that starts inside a block). It returns the whole range; it
     is short when an error stops it after the first piece (read(2)'s prefix; the
     next call reports the error) and after `FS_READ_PIECES_MAX` (64) pieces,
-    each a lookup over the file's records under one `fs->global` SH hold. A
+    each a lookup and a device read under one `fs->global` SH hold. A
     piece that answers no bytes cannot happen (a hole ends past its start, an
     extent covers it); the loop answers `STM_ECORRUPT` for one rather than a
     silent short count.
@@ -75,6 +75,14 @@ Dispatch on `si_data_kind`:
     the dirty buffer's newer bytes (`stm_dirty_buffer_overlay`;
     `writeback.tla::ReadHidesFlushOrder`), then return `effective_len` (the full
     range — a buffer-only tail past the extent edge is surfaced by the overlay).
+    Another op's commit drains this file too, with no pin of it, so both are done
+    again while the inode's `stm_dirty_buffer_mark` differs from the one taken
+    before the fill: the buffered bytes, and the count of the drains' writes, which
+    also tells of a write that failed after some of its pieces had landed. Drains
+    that go on failing take nothing out of the buffer and could turn the read
+    without end, so after four turns (`FS_READ_TURNS`) it fills and overlays once
+    with the buffer's lock held (`stm_dirty_buffer_fill_and_overlay`), which every
+    drain and insert needs.
 
 ### The single-extent vs multi-extent split (the F2 fix)
 
@@ -114,7 +122,7 @@ file holding buffered bytes; `fs_read_over_4_recordsizes_of_a_file_with_buffered
 | `fs_io_write_read_roundtrip` | basic write→read |
 | `fs_io_*` (write tests) | also exercise reads back across the boundaries they write |
 | `fs_io_buffered_read_spans_two_extents` | F2 — a read over two committed extents with a disjoint buffered range returns both (not zeros for the 2nd). Non-vacuous (single-extent → the 2nd half reads zeros) |
-| `fs_read_from_a_hole_stops_its_zeros_at_the_next_extent` | T0.96: reads from a leading hole, across an interior hole, from mid-block and over extents whose key order is not their offset order answer the data after the hole and the whole range; live and on a snapshot, each down the lock-free and the locked sync path |
+| `fs_read_from_a_hole_stops_its_zeros_at_the_next_extent` | T0.96: reads from a leading hole, across an interior hole, from mid-block and over extents on either side of 64 KiB answer the data after the hole and the whole range; live and on a snapshot, each down the lock-free and the locked sync path |
 | `sync_read_extent_answers_one_hole_or_one_extent` | T0.96: the primitive at a hole answers zeros to the next extent's start (the least, not the first scanned), at an extent its bytes to its end, past the last extent all of len |
 | `fs_read_answers_its_prefix_when_a_later_extent_fails` | T0.96: a later extent damaged on disk: the read answers the first extent and the hole, short; a read of the damaged extent fails `STM_EBADTAG` |
 | `fs_read_of_a_record_size_from_mid_block` | T0.96: a recordsize read at 2048 answers whole |
@@ -173,9 +181,9 @@ No P0/P1/P2 open on the read path after F2.
   frozen tree (`fs_read_extents_locked` with the snapshot entry); before T0.96 it
   made one `stm_sync_read_extent_at_snap` call, with the same hole defect, and
   answered `STM_EINVAL` at an offset not a multiple of 4 KiB.
-- Each piece looks the file's records up (a scan of the inode's key range; on a
-  snapshot a throwaway engine over the frozen root), so a call costs O(pieces x
-  records); the 64-piece bound caps how long one call holds `fs->global` SH.
+- Each piece looks its record up among those that start shortly before it (section
+  14; on a snapshot through a throwaway engine over the frozen root), so a call's
+  cost does not grow with the file; the 64-piece bound caps how long one call holds `fs->global` SH.
 - A record off the 4 KiB grid: the receive refuses one since the T0.96 review
   (every producer keeps records on the grid), but a pool that took one before
   may hold it. The read serves it whole; a write whose cover (widened until no

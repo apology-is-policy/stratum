@@ -26,6 +26,7 @@
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
 #include <stratum/btree.h>
+#include <stratum/btree_testing.h>
 #include <stratum/btree_store.h>
 #include <stratum/tree_image.h>
 #include <stratum/super.h>
@@ -820,6 +821,53 @@ STM_TEST(alloc_lookup_fast_path_stays_correct) {
     STM_ASSERT_ERR(stm_alloc_lookup(a,
                     stm_paddr_make(0, stm_paddr_offset(p1) + 1u), NULL, NULL),
                    STM_ENOENT);
+
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* A lookup reads no range but its own: beside changes the tree answers it, with
+ * the filter left as old as it is, and an old filter says nothing. */
+STM_TEST(alloc_a_lookup_beside_changes_builds_no_filter) {
+    enum { RUNS = 64 };
+    make_tmp("lookchg");
+    stm_bdev  *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    uint64_t p[2 * RUNS];
+    for (unsigned i = 0; i < RUNS; i++)
+        STM_ASSERT_OK(stm_alloc_reserve(a, 2u, 0, &p[i]));
+    bool in = false;
+    STM_ASSERT_OK(stm_alloc_is_allocated(a, p[0], &in));
+    STM_ASSERT_TRUE(in);
+    STM_ASSERT_EQ(stm_alloc_accel_builds_for_test(a), 1u);
+
+    uint64_t len = 0;
+    uint32_t rc = 0;
+    for (unsigned i = 0; i < RUNS; i++) {
+        STM_ASSERT_OK(stm_alloc_reserve(a, 2u, 0, &p[RUNS + i]));
+        STM_ASSERT_OK(stm_alloc_lookup(a, p[RUNS + i], &len, &rc));
+        STM_ASSERT_EQ(len, 2u);
+        STM_ASSERT_EQ(rc, 1u);
+        STM_ASSERT_OK(stm_alloc_free(a, p[i], 5u));
+        STM_ASSERT_OK(stm_alloc_lookup(a, p[i], &len, &rc));
+        STM_ASSERT_EQ(rc, 0u);
+        STM_ASSERT_ERR(stm_alloc_lookup(a, p[i] + 1u, NULL, NULL), STM_ENOENT);
+    }
+    STM_ASSERT_OK(ta_commit(a, 6u));
+    for (unsigned i = 0; i < 2u * RUNS; i++)
+        STM_ASSERT_EQ(stm_alloc_lookup(a, p[i], &len, &rc),
+                      i < RUNS ? STM_ENOENT : STM_OK);
+    STM_ASSERT_EQ(stm_alloc_accel_builds_for_test(a), 1u);
+
+    STM_ASSERT_OK(stm_alloc_is_allocated(a, p[0], &in));
+    STM_ASSERT_TRUE(!in);
+    for (unsigned i = 0; i < 2u * RUNS; i++) {
+        STM_ASSERT_EQ(stm_alloc_lookup(a, p[i], &len, &rc),
+                      i < RUNS ? STM_ENOENT : STM_OK);
+        STM_ASSERT_ERR(stm_alloc_lookup(a, p[i] + 1u, NULL, NULL), STM_ENOENT);
+    }
+    STM_ASSERT_EQ(stm_alloc_accel_builds_for_test(a), 2u);
 
     stm_alloc_close(a);
     stm_bdev_close(d);
@@ -2096,6 +2144,117 @@ STM_TEST(alloc_a_flush_given_up_leaves_the_tree_before) {
     STM_ASSERT_ERR(stm_alloc_lookup(a, p, &len, &refs), STM_ENOENT);
     STM_ASSERT_OK(stm_alloc_lookup(a, q, &len, &refs));
     STM_ASSERT_EQ(len, 4u);
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+enum { REFUSE_RUNS = 900 };
+
+typedef struct {
+    uint64_t at;
+    uint32_t refs;                      /* 0: freed */
+} refused_range;
+
+/* The allocator holds what the model does: its counts, a scan's and each range. */
+static void refused_compare(stm_alloc *a, const refused_range *r, unsigned n)
+{
+    stm_alloc_stats st, scan;
+    STM_ASSERT_OK(stm_alloc_stats_get(a, &st));
+    STM_ASSERT_OK(stm_alloc_stats_scan_for_test(a, &scan));
+    STM_ASSERT_EQ(scan.n_allocated_ranges, st.n_allocated_ranges);
+    STM_ASSERT_EQ(scan.n_pending_ranges, st.n_pending_ranges);
+    STM_ASSERT_EQ(scan.data_allocated_blocks, st.data_allocated_blocks);
+    STM_ASSERT_EQ(scan.data_pending_blocks, st.data_pending_blocks);
+    unsigned live = 0, wrong = 0;
+    for (unsigned i = 0; i < n; i++) {
+        uint64_t len = 0;
+        uint32_t refs = 0;
+        if (r[i].refs == 0u) continue;
+        live++;
+        if (stm_alloc_lookup(a, r[i].at, &len, &refs) != STM_OK ||
+            refs != r[i].refs)
+            wrong++;
+    }
+    STM_ASSERT_EQ(wrong, 0u);
+    STM_ASSERT_EQ(st.n_allocated_ranges, (uint64_t)live);
+}
+
+/* Reservations, references, frees, commits with their sweeps and a load, with
+ * memory refused to the tree now and then: each one done is counted, each one
+ * refused changed nothing, and no block is given out twice. */
+STM_TEST(alloc_refused_memory_loses_no_run) {
+    make_tmp("refused");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    refused_range *r = calloc(REFUSE_RUNS, sizeof *r);
+    STM_ASSERT(r != NULL);
+    enum { RESERVE, REF, FREE, COMMIT, OPS };
+    unsigned got = 0, done[OPS] = { 0 }, refused[OPS] = { 0 }, twice = 0;
+    uint64_t gen = 2;
+    for (unsigned i = 0; i < 2u * REFUSE_RUNS; i++) {
+        const unsigned op = i % 50u == 49u ? COMMIT
+                          : i % 2u == 0u ? RESERVE : i % 5u == 1u ? REF : FREE;
+        const unsigned k = got ? i * 7u % got : 0u;
+        stm_tree_image_root root;
+        uint64_t at = 0;
+        stm_status s = STM_OK;
+        if ((op == REF || op == FREE) && (!got || r[k].refs == 0u)) continue;
+        stm_btree_refuse_allocations_for_test(i % 11u, 1u + i % 3u);
+        if (op == RESERVE) s = stm_alloc_reserve(a, 1u, 0, &at);
+        if (op == REF)     s = stm_alloc_ref(a, r[k].at);
+        if (op == FREE)    s = stm_alloc_free(a, r[k].at, gen - 1u);
+        if (op == COMMIT)  s = stm_alloc_flush(a, gen, 0, &root);
+        stm_btree_refuse_allocations_for_test(0, 0);
+        if (s != STM_OK) {
+            STM_ASSERT_ERR(s, STM_ENOMEM);
+            refused[op]++;
+            if (op == COMMIT) {
+                stm_alloc_abort(a);
+                refused_compare(a, r, got);
+            }
+            continue;
+        }
+        done[op]++;
+        if (op == RESERVE) {
+            for (unsigned j = 0; j < got; j++)
+                if (r[j].refs != 0u && r[j].at == at) twice++;
+            r[got++] = (refused_range){ .at = at, .refs = 1u };
+        }
+        if (op == REF)  r[k].refs++;
+        if (op == FREE) r[k].refs--;
+        if (op == COMMIT) {
+            STM_ASSERT_OK(stm_bootstrap_commit(stm_alloc_bootstrap(a), gen));
+            STM_ASSERT_OK(stm_alloc_finalize(a));
+            gen++;
+            refused_compare(a, r, got);
+        }
+    }
+    STM_ASSERT_EQ(twice, 0u);
+    for (unsigned op = 0; op < OPS; op++)
+        STM_ASSERT_TRUE(done[op] > 0u && refused[op] > 0u);
+    refused_compare(a, r, got);
+
+    /* With no memory refused two commits sweep the last frees, and a load of what
+     * they wrote changes nothing, however often it is refused first. */
+    STM_ASSERT_OK(ta_commit(a, gen));
+    STM_ASSERT_OK(ta_commit(a, gen + 1u));
+    stm_alloc_stats st;
+    STM_ASSERT_OK(stm_alloc_stats_get(a, &st));
+    STM_ASSERT_EQ(st.n_pending_ranges, 0u);
+    stm_tree_image_root now;
+    STM_ASSERT_OK(stm_alloc_get_tree_root(a, &now));
+    unsigned loads = 0;
+    for (uint64_t after = 0;; after = after * 2u + 1u, loads++) {
+        stm_btree_refuse_allocations_for_test(after, 1u);
+        const stm_status s = stm_alloc_load(a, &now);
+        stm_btree_refuse_allocations_for_test(0, 0);
+        refused_compare(a, r, got);
+        if (s == STM_OK) break;
+        STM_ASSERT_ERR(s, STM_ENOMEM);
+    }
+    STM_ASSERT_TRUE(loads > 3u);
+    free(r);
     stm_alloc_close(a);
     stm_bdev_close(d);
     unlink(g_tmp_path);

@@ -536,7 +536,7 @@ static sb_slot_state sb_successor(stm_bdev *d,
  * range that admits another writer, changes this proof. With such a range a
  * reservation of the older build and a claim of this one can name one tree,
  * and sync_ub_same_trees (sync.c) has to pass over the version. */
-_Static_assert(STM_UB_VERSION == 38u && STM_UB_VERSION_MIN_COMPAT == 38u,
+_Static_assert(STM_UB_VERSION == 39u && STM_UB_VERSION_MIN_COMPAT == 39u,
                "re-check that only a final has ub_final_gen == ub_gen");
 
 /* The scan's pick among differing copies of one generation (the first

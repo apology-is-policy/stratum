@@ -599,7 +599,10 @@ An in-RAM SDArray + parallel length array accelerates
 `stm_alloc_is_allocated` from O(log n) tree traversal to O(log n)
 rank/select on a bit-packed array. Maintained lazily — if a
 reserve or free happens, the accel is marked dirty; the next
-`is_allocated` / `first_allocated_from` call rebuilds it.
+`is_allocated` call, or an unreserve that joins its neighbours, rebuilds it,
+which reads every range. `stm_alloc_lookup` never does: it asks the xor filter
+only while it is fresh, and the tree otherwise, since a write looks up each
+block it drops.
 
 Alloc internals (`src/alloc/alloc.c`) expose an
 `accel_ensure_fresh_locked` helper that's called inside the

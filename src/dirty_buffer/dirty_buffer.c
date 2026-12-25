@@ -88,6 +88,7 @@ typedef struct stm_dbuf_inode {
     stm_dbuf_cover         *covers;
     uint64_t                held_end; /* bytes below it only here
                                        * (stm_dirty_buffer_insert_held) */
+    uint64_t                writes;  /* a drain's writes begun, failed ones too */
     struct stm_dbuf_inode  *bucket_next;
 } stm_dbuf_inode;
 
@@ -767,35 +768,46 @@ static void overlay_locked(const stm_dbuf_inode *e, uint64_t req_off,
     }
 }
 
-size_t stm_dirty_buffer_overlay(stm_dirty_buffer *buf,
+static stm_dirty_buffer_mark mark_locked(const stm_dbuf_inode *e)
+{
+    return e ? (stm_dirty_buffer_mark){ .bytes = e->bytes, .writes = e->writes }
+             : (stm_dirty_buffer_mark){ 0 };
+}
+
+stm_dirty_buffer_mark stm_dirty_buffer_overlay(stm_dirty_buffer *buf,
                                   uint64_t dataset_id, uint64_t ino,
                                   uint64_t req_off, size_t req_len,
                                   void *out_buf)
 {
-    /* Returns the inode's post-overlay resident byte count (0 if absent) --
-     * the C-2-F2-audit F2 fix's coherence token: the buffered-read caller
-     * compares it to the pre-fill count and retries the fill+overlay while
-     * they differ (a cross-inode drain_all -- which holds buf->mu across
-     * the WHOLE drain, cbs included -- popped ranges between the reader's
-     * fill and this overlay, landing them as extents the fill predates).
-     * Termination is monotone: same-ino inserts are excluded by the
-     * reader's shared pin, so the count only DECREASES -- at most one
-     * retry per popped-run episode. */
-    if (!buf || !out_buf || req_len == 0) return 0;
-    if (req_off > UINT64_MAX - req_len) return 0;
+    if (!buf || !out_buf || req_len == 0 || req_off > UINT64_MAX - req_len)
+        return mark_locked(NULL);
 
     pthread_mutex_lock(&buf->mu);
     stm_dbuf_inode *e = find_inode_locked(buf, dataset_id, ino);
-    if (!e) {
-        pthread_mutex_unlock(&buf->mu);
-        return 0;
-    }
-    overlay_locked(e, req_off, req_off + req_len, (uint8_t *)out_buf);
-    size_t resident = e->bytes;
+    if (e) overlay_locked(e, req_off, req_off + req_len, (uint8_t *)out_buf);
+    const stm_dirty_buffer_mark m = mark_locked(e);
     pthread_mutex_unlock(&buf->mu);
-    return resident;
+    return m;
 }
 
+stm_status stm_dirty_buffer_fill_and_overlay(stm_dirty_buffer *buf,
+                                             uint64_t dataset_id, uint64_t ino,
+                                             uint64_t req_off, size_t req_len,
+                                             void *out_buf,
+                                             stm_status (*fill)(void *arg),
+                                             void *arg)
+{
+    if (!buf || !out_buf || !fill || req_len == 0 ||
+        req_off > UINT64_MAX - req_len)
+        return STM_EINVAL;
+    pthread_mutex_lock(&buf->mu);
+    const stm_status s = fill(arg);
+    const stm_dbuf_inode *e = find_inode_locked(buf, dataset_id, ino);
+    if (s == STM_OK && e)
+        overlay_locked(e, req_off, req_off + req_len, (uint8_t *)out_buf);
+    pthread_mutex_unlock(&buf->mu);
+    return s;
+}
 
 struct stm_dirty_buffer_drain_view {
     const stm_dbuf_inode *e;
@@ -909,6 +921,7 @@ static stm_status drain_inode_coalesced_locked(stm_dirty_buffer *buf,
 
         stm_dirty_buffer_drain_view view = { e };
         uint64_t upto = run_start + run_len;
+        e->writes++;
         stm_status crc = cb(user, ds, ino, run_start, run_len, emit_data,
                             &view, &upto);
         free(coal);
@@ -1016,15 +1029,16 @@ void stm_dirty_buffer_drop_ino(stm_dirty_buffer *buf,
     pthread_mutex_unlock(&buf->mu);
 }
 
-size_t stm_dirty_buffer_inode_bytes(stm_dirty_buffer *buf,
-                                        uint64_t dataset_id, uint64_t ino)
+stm_dirty_buffer_mark stm_dirty_buffer_inode_mark(stm_dirty_buffer *buf,
+                                                  uint64_t dataset_id,
+                                                  uint64_t ino)
 {
-    if (!buf) return 0;
+    if (!buf) return mark_locked(NULL);
     pthread_mutex_lock(&buf->mu);
-    stm_dbuf_inode *e = find_inode_locked(buf, dataset_id, ino);
-    size_t bytes = e ? e->bytes : 0;
+    const stm_dirty_buffer_mark m =
+        mark_locked(find_inode_locked(buf, dataset_id, ino));
     pthread_mutex_unlock(&buf->mu);
-    return bytes;
+    return m;
 }
 
 uint64_t stm_dirty_buffer_total_footprint_blocks(stm_dirty_buffer *buf)

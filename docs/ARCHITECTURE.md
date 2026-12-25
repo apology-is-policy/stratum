@@ -1286,7 +1286,7 @@ Some features auto-upgrade on first write without explicit admin action. Example
 
 Explicit admin action is required only for RO-compat and incompat bits, because they break backward readability / mountability.
 
-As built, the uberblock version does this work and the flag fields are unused. A build reads versions `STM_UB_VERSION_MIN_COMPAT` to `STM_UB_VERSION` and stamps its own at the next commit; a build refuses any pool holding an uberblock newer than its own. Until the format freezes a break needs no upgrade path (vote 68), and v38 reads v38 alone: pools of earlier versions are created again.
+As built, the uberblock version does this work and the flag fields are unused. A build reads versions `STM_UB_VERSION_MIN_COMPAT` to `STM_UB_VERSION` and stamps its own at the next commit; a build refuses any pool holding an uberblock newer than its own. Until the format freezes a break needs no upgrade path (vote 68), and v39 reads v39 alone: pools of earlier versions are created again.
 
 ### 5.11 Emergency recovery
 
@@ -3902,9 +3902,9 @@ struct stm_dirent {
 Key format:
 ```c
 struct stm_dirent_key {
-    le64    sk_ino;             // dir_ino
+    be64    sk_ino;             // dir_ino
     uint8_t sk_type;            // STM_KEY_DIRENT
-    le64    sk_hash_probe;      // fnv1a(name) + probe offset for collision
+    be64    sk_hash_probe;      // fnv1a(name) + probe offset for collision
 };
 ```
 
@@ -3919,7 +3919,7 @@ The `hash_probe` field is `fnv1a(name)` for the first attempt. On hash collision
 3. At each hit, compare stored `name` to query `name` byte-for-byte.
 4. Match → return `child_ino`. No match after bounded probe count (e.g., 64) → return `ENOENT`.
 
-Most names have unique fnv1a hashes; probe chain almost always terminates at probe 0 or 1. Pathological collision cases still work correctly, just slower. The chain ends at the first empty slot; a tombstone keeps it going. Keys are little-endian, so key order is not probe order: every probe is a point lookup, the snapshot lookup's included.
+Most names have unique fnv1a hashes; probe chain almost always terminates at probe 0 or 1. Pathological collision cases still work correctly, just slower. The chain ends at the first empty slot; a tombstone keeps it going. Every probe is a point lookup, the snapshot lookup's included; a removal's walk past `j` too, one for each slot it reads.
 
 **Removal (vote 186).** Unlinking the live record at probe `j` deletes it when no record past it can be reached through it, and leaves a tombstone otherwise. A record that `j` could be on the way to lies within `j+1 .. j+63` (its chain starts at or before `j` and is at most 64 long), so a walk forward from `j` decides: an empty slot first means `j` guards nothing and the tombstones passed are dead too; a live record or a whiteout first means `j` becomes a tombstone; 63 tombstones mean `j` goes but they stay (they may guard further on). With `j` deleted, the run of tombstones just before it is dead. `j`'s own delete comes first: it is the unlink, and a failure leaves the name as it was; the tombstones before `j` may be on `j`'s own chain. A trim that fails afterwards leaves a dead tombstone, which no lookup or listing notices; the unlink still succeeds. Whiteouts are never trimmed. A slot the walk cannot read counts as one that guards, so another name's unreadable record never fails an unlink. The fs layer trims at most two tombstones per unlink, the run before `j` first. Nothing sweeps the rest (vote 188): a tombstone written before vote 186, or left by a trim's cap or failure, goes only when a later unlink's walk reaches it. Modelled in `specs/dirent.tla` (`NoDeadTombstone`, the trim buggy cfgs).
 
@@ -3957,9 +3957,9 @@ Stored in the main tree using `STM_KEY_XATTR`. Structure identical to dirents bu
 
 ```c
 struct stm_xattr_key {
-    le64    sk_ino;             // owning inode
+    be64    sk_ino;             // owning inode
     uint8_t sk_type;            // STM_KEY_XATTR
-    le64    sk_hash_probe;      // fnv1a(name) + probe
+    be64    sk_hash_probe;      // fnv1a(name) + probe
 };
 
 struct stm_xattr {
@@ -4015,9 +4015,9 @@ Extent size: up to `recordsize` (default 128 KiB, per-dataset property §8.4.2).
 
 ```c
 struct stm_extent_key {
-    le64    sk_ino;             // (dataset-local) inode number
+    be64    sk_ino;             // (dataset-local) inode number
     uint8_t sk_type;            // STM_KEY_DATA
-    le64    sk_offset;          // byte offset within file
+    be64    sk_offset;          // byte offset within file
 };
 ```
 
@@ -5163,7 +5163,7 @@ Some `compat` flags auto-upgrade on next sync (no admin confirmation needed).
 
 ### 13.7 Endian policy
 
-All integer fields in on-disk structs are **little-endian**. Rationale:
+All integer fields in on-disk structs are **little-endian**. The numbers in a tree's keys are the exception: they are big-endian, so that keys, which compare as bytes, sort as the numbers do. Rationale:
 - Matches x86-64 native byte order (most common deployment).
 - ARM64 is bi-endian but defaults to little-endian (Linux, macOS).
 - Big-endian machines (POWER, SPARC, s390x) byte-swap on read/write. Performance penalty is ~negligible modulo cache line crossing; byte-swap is a few cycles per field.

@@ -20,7 +20,7 @@
  * / delete through that engine.
  *
  * Keys (17 bytes): `stm_metakey_compose(STM_METAKEY_KIND_DIRENT,
- *                  body, 16)` where body = `le64 dir_ino || le64
+ *                  body, 16)` where body = `be64 dir_ino || be64
  *                  hash_probe`.
  *
  * The previous 24-byte `(le64 dataset_id || le64 dir_ino || le64
@@ -80,6 +80,7 @@
 #include <stratum/types.h>
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,8 +102,8 @@ static inline void must_unlock(pthread_mutex_t *m) {
 /* On-disk layout constants.                                            */
 /* ------------------------------------------------------------------ */
 
-/* Key: 1-byte STM_METAKEY_KIND_DIRENT tag + 8-byte le64 dir_ino +
- * 8-byte le64 hash_probe = 17 bytes total. */
+/* Key: 1-byte STM_METAKEY_KIND_DIRENT tag + 8-byte be64 dir_ino +
+ * 8-byte be64 hash_probe = 17 bytes total. */
 #define DI_KEY_BODY_LEN         16u
 #define DI_KEY_LEN              (1u + DI_KEY_BODY_LEN)        /* 17 */
 _Static_assert(DI_KEY_LEN == STM_DIRENT_RECORD_KEY_BYTES,
@@ -236,8 +237,8 @@ static bool di_may_take(const stm_dirent_index *idx, uint64_t probe) {
 /* ------------------------------------------------------------------ */
 /* On-disk key/value encoding.                                         */
 /*                                                                      */
-/* Key: 17 bytes — STM_METAKEY_KIND_DIRENT tag || le64 dir_ino ||      */
-/*                  le64 hash_probe.                                    */
+/* Key: 17 bytes — STM_METAKEY_KIND_DIRENT tag || be64 dir_ino ||      */
+/*                  be64 hash_probe.                                    */
 /* Value: 32 + name_len bytes (tombstone 32, whiteout 32+name_len,     */
 /*        live record 32+name_len). See dirent.h.                       */
 /*                                                                      */
@@ -254,10 +255,8 @@ static bool di_may_take(const stm_dirent_index *idx, uint64_t probe) {
 static stm_status di_encode_key(uint64_t dir_ino, uint64_t hash_probe,
                                 uint8_t out[DI_KEY_LEN]) {
     uint8_t body[DI_KEY_BODY_LEN];
-    le64 di = stm_store_le64(dir_ino);
-    le64 hp = stm_store_le64(hash_probe);
-    memcpy(body + 0, di.v, 8);
-    memcpy(body + 8, hp.v, 8);
+    stm_put_be64(body, dir_ino);
+    stm_put_be64(body + 8, hash_probe);
     size_t out_len = 0;
     return stm_metakey_compose(STM_METAKEY_KIND_DIRENT,
                                 body, DI_KEY_BODY_LEN,
@@ -273,11 +272,8 @@ static stm_status di_decode_key(const void *in, size_t in_len,
     if (rc != STM_OK) return rc;
     if (kind != STM_METAKEY_KIND_DIRENT) return STM_ECORRUPT;
     if (body_len != DI_KEY_BODY_LEN) return STM_ECORRUPT;
-    le64 di_le, hp_le;
-    memcpy(di_le.v, body + 0, 8);
-    memcpy(hp_le.v, body + 8, 8);
-    *out_dir   = stm_load_le64(di_le);
-    *out_probe = stm_load_le64(hp_le);
+    *out_dir   = stm_get_be64(body);
+    *out_probe = stm_get_be64(body + 8);
     return STM_OK;
 }
 
@@ -1298,10 +1294,8 @@ stm_status stm_dirent_whiteout(stm_dirent_index *idx,
 
 /* The records under (dataset_id, dir_ino): scan_range over
  * [tag||dir||0 .. tag||dir||UINT64_MAX] within the dataset's engine, under the
- * index lock. Range membership is correct under bytewise key order regardless of
- * the little-endian hash_probe encoding's numeric scramble (the all-zero / all-FF
- * probe suffixes are the bytewise extremes within the fixed-prefix scan). A
- * dataset the index does not hold has no records: STM_OK with nothing visited. */
+ * index lock. A dataset the index does not hold has no records: STM_OK with
+ * nothing visited. */
 static stm_status di_scan_dir(const stm_dirent_index *idx, uint64_t dataset_id,
                               uint64_t dir_ino, stm_btree_engine_iter_cb cb, void *ctx)
 {
@@ -1405,49 +1399,32 @@ uint64_t stm_dirent_records_visited_for_test(stm_dirent_index *idx) {
 }
 #endif
 
-/* P8-POSIX-4 readdir: emits live + whiteout records under (ds, dir_ino)
- * in hash_probe-ascending order, starting at *cursor.
- *
- * Implementation: scan_range over the (dir, *) prefix to collect all
- * matches into a heap buffer, sort by hash_probe (NOT bytewise — the
- * LE encoding scrambles numeric order), then apply cursor filter and
- * emit prefix. Memory cost: one heap entry per record under (ds, dir).
- * For a directory with N total records (live + tomb + whiteout) this
- * is O(N) memory + O(N log N) time per call.
- *
- * Forward-note (deferred): switching hash_probe to big-endian in the
- * on-disk key would make scan_range yield numeric ascending order
- * natively, letting readdir drop the qsort + serve a window
- * (cursor..cursor+max_entries) directly. Same algorithmic cost as
- * today; same forward-note from 4c. */
-typedef struct {
-    uint64_t          hash_probe;
-    stm_dirent_record r;
-} di_readdir_match;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+static _Atomic(uint64_t) list_visits;       /* records the listings read */
 
+uint64_t stm_dirent_records_listed_for_test(void)
+{
+    return atomic_load_explicit(&list_visits, memory_order_relaxed);
+}
+#endif
+
+/* readdir: the live and whiteout records of one directory in hash_probe order,
+ * which is the keys' own, from the cursor on: the scan starts at it and stops when
+ * `out` is full. */
 typedef struct {
-    di_readdir_match *arr;
+    stm_dirent_entry *out;
     size_t            n;
-    size_t            cap;
-    uint64_t          min_probe;   /* skip records with probe < this
-                                    * at collection time — the cursor
-                                    * prefix-filter hoisted into the
-                                    * scan so consumed entries are not
-                                    * copied + sorted every resume call
-                                    * (CHASE C-3). 0 = no filter. */
+    size_t            max;
+    bool              no_whiteouts;     /* a snapshot's view hides them */
     stm_status        err;
 } di_readdir_ctx;
-
-static int di_readdir_match_cmp(const void *a, const void *b) {
-    const di_readdir_match *pa = a, *pb = b;
-    if (pa->hash_probe < pb->hash_probe) return -1;
-    if (pa->hash_probe > pb->hash_probe) return  1;
-    return 0;
-}
 
 static int di_readdir_cb(const void *k, size_t klen,
                          const void *v, size_t vlen, void *ctx_) {
     di_readdir_ctx *c = ctx_;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    atomic_fetch_add_explicit(&list_visits, 1u, memory_order_relaxed);
+#endif
     uint64_t dir = 0, probe = 0;
     stm_status ks = di_decode_key(k, klen, &dir, &probe);
     if (ks != STM_OK) { c->err = ks; return 1; }
@@ -1455,30 +1432,30 @@ static int di_readdir_cb(const void *k, size_t klen,
     memset(&r, 0, sizeof r);
     stm_status vs = di_decode_value(v, vlen, &r);
     if (vs != STM_OK) { c->err = vs; return 1; }
-    if (record_is_tombstone(&r)) return 0;     /* never emit tombstones */
-    if (probe < c->min_probe) return 0;        /* consumed prefix — the
-                                                * post-sort cursor skip
-                                                * hoisted (CHASE C-3) */
-    /* dataset_id stamped by the caller (it's the engine handle's
-     * tree_id, not on-disk); dir + probe from the decoded key. */
-    r.dir_ino    = dir;
-    r.hash_probe = probe;
+    if (record_is_tombstone(&r) || (c->no_whiteouts && record_is_whiteout(&r)))
+        return 0;
+    stm_dirent_entry *e = &c->out[c->n++];
+    e->child_ino  = r.child_ino;
+    e->child_gen  = r.child_gen;
+    e->hash_probe = probe;
+    e->child_type = r.child_type;
+    e->name_len   = r.name_len;
+    memset(e->name, 0, sizeof e->name);
+    memcpy(e->name, r.name, r.name_len);
+    return c->n == c->max;
+}
 
-    if (c->n == c->cap) {
-        if (c->cap > (SIZE_MAX / sizeof *c->arr) / 2u) {
-            c->err = STM_ENOMEM;
-            return 1;
-        }
-        size_t new_cap = c->cap == 0 ? 16u : c->cap * 2u;
-        di_readdir_match *na = realloc(c->arr, new_cap * sizeof *na);
-        if (!na) { c->err = STM_ENOMEM; return 1; }
-        c->arr = na;
-        c->cap = new_cap;
-    }
-    c->arr[c->n].hash_probe = probe;
-    c->arr[c->n].r          = r;
-    c->n++;
-    return 0;
+/* What the scan met: the count, and the cursor one past the last probe (UINT64_MAX:
+ * nothing can follow). */
+static stm_status di_readdir_end(const di_readdir_ctx *c, stm_status scanned,
+                                 uint64_t *cursor, size_t *out_returned) {
+    if (scanned != STM_OK) return scanned;
+    if (c->err != STM_OK) return c->err;
+    if (c->n == 0u) return STM_OK;
+    const uint64_t last = c->out[c->n - 1u].hash_probe;
+    *cursor       = last == UINT64_MAX ? UINT64_MAX : last + 1u;
+    *out_returned = c->n;
+    return STM_OK;
 }
 
 typedef struct {
@@ -1595,75 +1572,21 @@ stm_status stm_dirent_readdir(const stm_dirent_index *idx,
         return es;
     }
 
-    /* Collect every non-tombstone match under (ds, dir) into a heap
-     * buffer via scan_range. The range bracket pins the prefix; we
-     * filter the cursor in the post-sort emit step. */
     uint8_t lo[DI_KEY_LEN], hi[DI_KEY_LEN];
-    stm_status k1 = di_encode_key(dir_ino, 0u,         lo);
-    stm_status k2 = di_encode_key(dir_ino, UINT64_MAX, hi);
-    if (k1 != STM_OK || k2 != STM_OK) {
-        must_unlock(lk);
-        return k1 != STM_OK ? k1 : k2;
-    }
-
-    di_readdir_ctx c = { .arr = NULL, .n = 0, .cap = 0,
-                         .min_probe = *cursor, .err = STM_OK };
-    stm_status ss = stm_btree_engine_scan_range(eng, lo, DI_KEY_LEN,
-                                                hi, DI_KEY_LEN,
-                                                di_readdir_cb, &c);
-    if (ss != STM_OK || c.err != STM_OK) {
-        free(c.arr);
-        must_unlock(lk);
-        return ss != STM_OK ? ss : c.err;
-    }
-    if (c.n == 0) {
-        free(c.arr);
-        must_unlock(lk);
-        return STM_OK;
-    }
-
-    qsort(c.arr, c.n, sizeof *c.arr, di_readdir_match_cmp);
-
-    /* Apply cursor filter: skip records with hash_probe < cursor. */
-    size_t start = 0;
-    while (start < c.n && c.arr[start].hash_probe < *cursor) start++;
-    if (start == c.n) {
-        free(c.arr);
-        must_unlock(lk);
-        return STM_OK;
-    }
-
-    /* Emit prefix. */
-    size_t avail = c.n - start;
-    size_t emit  = (max_entries < avail) ? max_entries : avail;
-    for (size_t k = 0; k < emit; k++) {
-        const stm_dirent_record *r = &c.arr[start + k].r;
-        out_entries[k].child_ino  = r->child_ino;
-        out_entries[k].child_gen  = r->child_gen;
-        out_entries[k].hash_probe = r->hash_probe;
-        out_entries[k].child_type = r->child_type;
-        out_entries[k].name_len   = r->name_len;
-        memset(out_entries[k].name, 0, sizeof out_entries[k].name);
-        if (r->name_len > 0u)
-            memcpy(out_entries[k].name, r->name, r->name_len);
-    }
-
-    /* Advance cursor to (last_returned_probe + 1), saturating at
-     * UINT64_MAX. */
-    uint64_t last_probe = c.arr[start + emit - 1].hash_probe;
-    *cursor = (last_probe == UINT64_MAX) ? UINT64_MAX : (last_probe + 1u);
-    *out_returned = emit;
-
-    free(c.arr);
+    stm_status ss = di_encode_key(dir_ino, *cursor, lo);
+    if (ss == STM_OK) ss = di_encode_key(dir_ino, UINT64_MAX, hi);
+    di_readdir_ctx c = { .out = out_entries, .max = max_entries };
+    if (ss == STM_OK)
+        ss = stm_btree_engine_scan_range(eng, lo, DI_KEY_LEN, hi, DI_KEY_LEN,
+                                         di_readdir_cb, &c);
+    ss = di_readdir_end(&c, ss, cursor, out_returned);
     must_unlock(lk);
-    return STM_OK;
+    return ss;
 }
 
 /* 9.8-LF-3b: concurrent (EBR-pinned) readdir.
  *
- * Same emit-shape as stm_dirent_readdir — same di_readdir_cb, same
- * lo/hi bracket, same qsort by hash_probe + cursor-prefix-skip +
- * window-emit + saturating-advance — but the engine is materialised
+ * As stm_dirent_readdir, same scan and same end, but the engine is materialised
  * through stm_dataset_index_get_engine (which takes dataset_index's
  * internal mutex) instead of this module's lock, and the scan runs via
  * stm_btree_engine_scan_range_concurrent under the caller's EBR pin. */
@@ -1695,53 +1618,14 @@ stm_status stm_dirent_readdir_concurrent(const stm_dirent_index *idx,
     }
 
     uint8_t lo[DI_KEY_LEN], hi[DI_KEY_LEN];
-    stm_status k1 = di_encode_key(dir_ino, 0u,         lo);
-    stm_status k2 = di_encode_key(dir_ino, UINT64_MAX, hi);
-    if (k1 != STM_OK || k2 != STM_OK)
-        return k1 != STM_OK ? k1 : k2;
-
-    di_readdir_ctx c = { .arr = NULL, .n = 0, .cap = 0,
-                         .min_probe = *cursor, .err = STM_OK };
-    stm_status ss = stm_btree_engine_scan_range_concurrent(
-        eng, ebr, lo, DI_KEY_LEN, hi, DI_KEY_LEN, di_readdir_cb, &c);
-    if (ss != STM_OK || c.err != STM_OK) {
-        free(c.arr);
-        return ss != STM_OK ? ss : c.err;
-    }
-    if (c.n == 0) {
-        free(c.arr);
-        return STM_OK;
-    }
-
-    qsort(c.arr, c.n, sizeof *c.arr, di_readdir_match_cmp);
-
-    size_t start = 0;
-    while (start < c.n && c.arr[start].hash_probe < *cursor) start++;
-    if (start == c.n) {
-        free(c.arr);
-        return STM_OK;
-    }
-
-    size_t avail = c.n - start;
-    size_t emit  = (max_entries < avail) ? max_entries : avail;
-    for (size_t k = 0; k < emit; k++) {
-        const stm_dirent_record *r = &c.arr[start + k].r;
-        out_entries[k].child_ino  = r->child_ino;
-        out_entries[k].child_gen  = r->child_gen;
-        out_entries[k].hash_probe = r->hash_probe;
-        out_entries[k].child_type = r->child_type;
-        out_entries[k].name_len   = r->name_len;
-        memset(out_entries[k].name, 0, sizeof out_entries[k].name);
-        if (r->name_len > 0u)
-            memcpy(out_entries[k].name, r->name, r->name_len);
-    }
-
-    uint64_t last_probe = c.arr[start + emit - 1].hash_probe;
-    *cursor = (last_probe == UINT64_MAX) ? UINT64_MAX : (last_probe + 1u);
-    *out_returned = emit;
-
-    free(c.arr);
-    return STM_OK;
+    stm_status ss = di_encode_key(dir_ino, *cursor, lo);
+    if (ss == STM_OK) ss = di_encode_key(dir_ino, UINT64_MAX, hi);
+    di_readdir_ctx c = { .out = out_entries, .max = max_entries };
+    if (ss == STM_OK)
+        ss = stm_btree_engine_scan_range_concurrent(eng, ebr, lo, DI_KEY_LEN,
+                                                    hi, DI_KEY_LEN,
+                                                    di_readdir_cb, &c);
+    return di_readdir_end(&c, ss, cursor, out_returned);
 }
 
 /* P8-POSIX-2b R73 P2-1: bulk-drop every record (live + tombstone +
@@ -2092,8 +1976,7 @@ stm_status stm_dirent_slot_for_test(stm_dirent_index *idx,
 /* Both helpers below read through a throwaway read-only engine opened at   */
 /* the snapshot's captured tree root (stm_dataset_index_scan_engine_range_at).*/
 /* Lookup reads one exact key per probe, as the live stm_dirent_lookup does: */
-/* keys are le64, so bytewise order is not probe order and a range scan's   */
-/* next key is not the chain's next slot. Chains are nearly always one slot. */
+/* chains are nearly always one slot.                                        */
 /* ========================================================================= */
 
 typedef struct {
@@ -2163,10 +2046,6 @@ stm_status stm_dirent_lookup_at_root(const stm_dirent_index *idx,
     return STM_ENOENT;
 }
 
-/* di_readdir_cb (top of this file) is reused for the at_root variant —
- * same shape (collect every live record under dir into a heap buffer).
- * The cursor-filter + qsort + emit logic mirrors stm_dirent_readdir. */
-
 stm_status stm_dirent_readdir_at_root(const stm_dirent_index *idx,
                                          uint64_t dataset_id,
                                          uint64_t root_paddr,
@@ -2189,72 +2068,19 @@ stm_status stm_dirent_readdir_at_root(const stm_dirent_index *idx,
     stm_dirent_index *m = (stm_dirent_index *)idx;
     if (m->ds_idx == NULL) return STM_EINVAL;
 
-    /* Range bracket: every record under (dir_ino, *). */
+    /* A whiteout stands for a deletion an overlay made: its callers read them
+     * in the live listing, a snapshot's plain `ls` does not want them. */
     uint8_t lo[DI_KEY_LEN], hi[DI_KEY_LEN];
-    stm_status k1 = di_encode_key(dir_ino, 0u,         lo);
-    stm_status k2 = di_encode_key(dir_ino, UINT64_MAX, hi);
-    if (k1 != STM_OK || k2 != STM_OK) return k1 != STM_OK ? k1 : k2;
-
-    di_readdir_ctx c = { .arr = NULL, .n = 0, .cap = 0, .err = STM_OK };
-    stm_status ss = stm_dataset_index_scan_engine_range_at(
-                          m->ds_idx, dataset_id,
-                          root_paddr, root_gen, root_csum,
-                          lo, DI_KEY_LEN, hi, DI_KEY_LEN,
-                          di_readdir_cb, &c);
-    if (ss != STM_OK || c.err != STM_OK) {
-        free(c.arr);
-        return ss != STM_OK ? ss : c.err;
-    }
-    if (c.n == 0) {
-        free(c.arr);
-        return STM_OK;
-    }
-
-    qsort(c.arr, c.n, sizeof *c.arr, di_readdir_match_cmp);
-
-    /* v1.0: snap-view does NOT surface overlayfs whiteout semantics —
-     * a whiteout record represents a deletion that happened post-snap,
-     * but in the frozen tree they're just hidden records. Filter them
-     * out (the live readdir likewise filters tombstones; whiteouts are
-     * a separate case the live readdir surfaces explicitly because
-     * overlayfs callers consume them; the snap-view caller is plain
-     * `ls -la`, which doesn't want whiteouts). */
-    size_t live_n = 0;
-    for (size_t i = 0; i < c.n; i++) {
-        if (record_is_whiteout(&c.arr[i].r)) continue;
-        if (i != live_n) c.arr[live_n] = c.arr[i];
-        live_n++;
-    }
-    c.n = live_n;
-
-    /* Cursor filter. */
-    size_t start = 0;
-    while (start < c.n && c.arr[start].hash_probe < *cursor) start++;
-    if (start == c.n) {
-        free(c.arr);
-        return STM_OK;
-    }
-
-    size_t avail = c.n - start;
-    size_t emit  = (max_entries < avail) ? max_entries : avail;
-    for (size_t k = 0; k < emit; k++) {
-        const stm_dirent_record *r = &c.arr[start + k].r;
-        out_entries[k].child_ino  = r->child_ino;
-        out_entries[k].child_gen  = r->child_gen;
-        out_entries[k].hash_probe = r->hash_probe;
-        out_entries[k].child_type = r->child_type;
-        out_entries[k].name_len   = r->name_len;
-        memset(out_entries[k].name, 0, sizeof out_entries[k].name);
-        if (r->name_len > 0u)
-            memcpy(out_entries[k].name, r->name, r->name_len);
-    }
-
-    uint64_t last_probe = c.arr[start + emit - 1].hash_probe;
-    *cursor = (last_probe == UINT64_MAX) ? UINT64_MAX : (last_probe + 1u);
-    *out_returned = emit;
-
-    free(c.arr);
-    return STM_OK;
+    stm_status ss = di_encode_key(dir_ino, *cursor, lo);
+    if (ss == STM_OK) ss = di_encode_key(dir_ino, UINT64_MAX, hi);
+    di_readdir_ctx c = { .out = out_entries, .max = max_entries,
+                         .no_whiteouts = true };
+    if (ss == STM_OK)
+        ss = stm_dataset_index_scan_engine_range_at(m->ds_idx, dataset_id,
+                                                    root_paddr, root_gen, root_csum,
+                                                    lo, DI_KEY_LEN, hi, DI_KEY_LEN,
+                                                    di_readdir_cb, &c);
+    return di_readdir_end(&c, ss, cursor, out_returned);
 }
 
 typedef struct { stm_status err; } di_verify_ctx;

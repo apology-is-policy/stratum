@@ -82,12 +82,8 @@ per-dataset (`stm_inode_dsstate`) fields close it:
 - **`freed_scan_lo`** — a cursor with the invariant **"no FREED record's KEY
   sorts below freed_scan_lo's."** `in_find_freed` starts the scan here instead
   of ino 0, so consuming freed inos in key order does not re-walk the consumed
-  prefix. Keys are le64, so key order is byte-reversed numeric order
-  (`in_key_order`): 256 sorts below 1. Lowered on a free whose key sorts below
-  it; advanced to an ino the scan consumed; seeded to the FREED ino first in
-  key order. (Until vote 186's chunk it was kept in numeric order, so a scan
-  from it could pass over a FREED ino whose key sorted lower -- 256 after 1 --
-  until a remount: a missed reuse, never a wrong one.)
+  prefix. Keys sort as their numbers do (format v39). Lowered on a free below
+  it; advanced to an ino the scan consumed; seeded to the lowest FREED ino.
 
 **Behavior preservation.** `freed_scan_lo`'s key sorts at or below every FREED
 record's, so the scan from the cursor returns the *same first FREED record in

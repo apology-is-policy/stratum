@@ -647,6 +647,26 @@ stm_status stm_btree_engine_scan_range_or_trylock(stm_btree_engine *eng,
                                                   void *ctx);
 
 /*
+ * scan_range_or_trylock beside a writer can give keys of two moments: where
+ * the walk meets a node that was replaced under it, it goes on in the newer
+ * tree after the last key given. This form gives the range as it was at one
+ * moment: it starts over instead, and calls `again` before every start, the
+ * first too, for the caller to forget what it was given. For a short range: a
+ * scan longer than the gap between two consolidations would end in the locked
+ * leg each time.
+ */
+STM_MUST_USE
+stm_status stm_btree_engine_scan_moment_or_trylock(stm_btree_engine *eng,
+                                                   stm_ebr_thread *ebr,
+                                                   const void *lo_key,
+                                                   size_t lo_key_len,
+                                                   const void *hi_key,
+                                                   size_t hi_key_len,
+                                                   stm_btree_engine_iter_cb cb,
+                                                   void (*again)(void *ctx),
+                                                   void *ctx);
+
+/*
  * The wait between a trylocked form's STM_EBUSY and the next try, taken
  * with no pin held. `*round` starts at 0 and counts the waits: the first
  * yields the CPU, the next sleep 50 us, doubling to 1 ms each.

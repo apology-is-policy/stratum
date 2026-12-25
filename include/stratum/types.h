@@ -17,7 +17,8 @@ extern "C" {
 /* ------------------------------------------------------------------------- */
 /* Fixed-width little-endian types.                                           */
 /*                                                                            */
-/* On-disk and on-wire numbers are little-endian. Accessors convert. Never    */
+/* On-disk and on-wire numbers are little-endian, but for those in a tree's    */
+/* keys (stm_put_be64). Accessors convert. Never                              */
 /* dereference these as native ints — always go through stm_{load,store}_*.  */
 /* ------------------------------------------------------------------------- */
 
@@ -50,6 +51,17 @@ static inline le64 stm_store_le64(uint64_t n) {
                    (uint8_t)(n >> 16), (uint8_t)(n >> 24),
                    (uint8_t)(n >> 32), (uint8_t)(n >> 40),
                    (uint8_t)(n >> 48), (uint8_t)(n >> 56)}};
+}
+
+/* A tree compares its keys as bytes: big-endian numbers stand there in their own
+ * order, neighbours side by side. */
+static inline void stm_put_be64(uint8_t out[8], uint64_t n) {
+    for (unsigned i = 0; i < 8u; i++) out[i] = (uint8_t)(n >> (56u - 8u * i));
+}
+static inline uint64_t stm_get_be64(const uint8_t in[8]) {
+    uint64_t n = 0;
+    for (unsigned i = 0; i < 8u; i++) n = (n << 8) | in[i];
+    return n;
 }
 
 /* ------------------------------------------------------------------------- */

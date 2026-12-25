@@ -775,10 +775,8 @@ static void dmg_clone_of_snapshot_with_bad_record(int kind)
         uint8_t body[16], key[32], val[7];
         /* An extent at a real file's offset 0; the others under an ino
          * no record names, so only a whole scan meets them. */
-        le64 ino = stm_store_le64(kind == STM_METAKEY_KIND_EXTENT ? id.fd : 999999u);
-        le64 off = stm_store_le64(kind == STM_METAKEY_KIND_EXTENT ? 0u : 77u);
-        memcpy(body, ino.v, 8);
-        memcpy(body + 8, off.v, 8);
+        stm_put_be64(body, kind == STM_METAKEY_KIND_EXTENT ? id.fd : 999999u);
+        stm_put_be64(body + 8, kind == STM_METAKEY_KIND_EXTENT ? 0u : 77u);
         size_t klen = 0;
         STM_ASSERT_OK(stm_metakey_compose((stm_metakey_kind)kind, body,
                                           kind == STM_METAKEY_KIND_INODE ? 8u : sizeof body,

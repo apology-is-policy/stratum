@@ -4793,11 +4793,12 @@ static int scan_resume_cb(const void *key, size_t key_len,
  * a no-op (chain always empty at LF-2); the body is the shared
  * scan_subtree — buffered messages merge (chunk 8), and 9.8-BE-prepend
  * plugs delta-application in without rewriting callers. */
-stm_status stm_btree_engine_scan_range_concurrent(stm_btree_engine *eng,
-                                                   stm_ebr_thread *ebr,
-                                                   const void *lo_key, size_t lo_key_len,
-                                                   const void *hi_key, size_t hi_key_len,
-                                                   stm_btree_engine_iter_cb cb, void *ctx)
+static stm_status scan_range_attempts(stm_btree_engine *eng,
+                                      stm_ebr_thread *ebr,
+                                      const void *lo_key, size_t lo_key_len,
+                                      const void *hi_key, size_t hi_key_len,
+                                      stm_btree_engine_iter_cb cb,
+                                      void (*again)(void *ctx), void *ctx)
 {
     if (!eng || !ebr || !cb)    return STM_EINVAL;
     if (lo_key_len && !lo_key)  return STM_EINVAL;
@@ -4813,7 +4814,10 @@ stm_status stm_btree_engine_scan_range_concurrent(stm_btree_engine *eng,
      * node) and a reused node (engine_published_since) all go again
      * from the fresh root after the last delivered key: the filter
      * drops what was already delivered, and a scan longer than the gap
-     * between minis or reusing commits still finishes. */
+     * between minis or reusing commits still finishes. One attempt reads one
+     * moment (the chain window is taken first, and no base node changes), so
+     * a caller that wants the whole answer from one passes `again`: it is
+     * called before each attempt, and each starts at the beginning. */
     scan_resume r = { .cb = cb, .ctx = ctx };
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     r.eng     = eng;
@@ -4831,6 +4835,10 @@ stm_status stm_btree_engine_scan_range_concurrent(stm_btree_engine *eng,
         s = concurrent_root(eng, &root);
         if (s != STM_OK) break;
         bool restart = false;
+        if (again) {
+            r.have_last = false;
+            again(ctx);
+        }
         s = scan_tree(eng, root, /*concurrent=*/true, /*bounded=*/true,
                       lo, lo_len, hi_key, hi_key_len,
                       scan_resume_cb, &r, NULL, &restart);
@@ -4842,7 +4850,7 @@ stm_status stm_btree_engine_scan_range_concurrent(stm_btree_engine *eng,
 #endif
         /* The bound gets its own copy: the filter's buffer can be
          * reallocated by the next attempt's callbacks. */
-        if (r.have_last) {
+        if (r.have_last && !again) {
             uint8_t *nb = realloc(lo_buf, r.last_len ? r.last_len : 1u);
             if (!nb) { s = STM_ENOMEM; break; }
             lo_buf = nb;
@@ -4860,6 +4868,16 @@ stm_status stm_btree_engine_scan_range_concurrent(stm_btree_engine *eng,
     free(lo_buf);
     free(r.last);
     return s;
+}
+
+stm_status stm_btree_engine_scan_range_concurrent(stm_btree_engine *eng,
+                                                   stm_ebr_thread *ebr,
+                                                   const void *lo_key, size_t lo_key_len,
+                                                   const void *hi_key, size_t hi_key_len,
+                                                   stm_btree_engine_iter_cb cb, void *ctx)
+{
+    return scan_range_attempts(eng, ebr, lo_key, lo_key_len, hi_key, hi_key_len,
+                               cb, NULL, ctx);
 }
 
 /* ========================================================================= */
@@ -5158,6 +5176,27 @@ stm_status stm_btree_engine_scan_range_or_trylock(stm_btree_engine *eng,
     if (out.oom) s = STM_ENOMEM;
     free(lo_buf);
     free(out.last);
+    return locked_leg_exit(eng, outer, s);
+}
+
+stm_status stm_btree_engine_scan_moment_or_trylock(stm_btree_engine *eng,
+                                                   stm_ebr_thread *ebr,
+                                                   const void *lo_key,
+                                                   size_t lo_key_len,
+                                                   const void *hi_key,
+                                                   size_t hi_key_len,
+                                                   stm_btree_engine_iter_cb cb,
+                                                   void (*again)(void *ctx),
+                                                   void *ctx)
+{
+    if (!again) return STM_EINVAL;
+    stm_status s = scan_range_attempts(eng, ebr, lo_key, lo_key_len, hi_key,
+                                       hi_key_len, cb, again, ctx);
+    if (s != STM_EBUSY) return s;
+    bool outer = false;
+    if (!trylocked_leg_enter(eng, &outer)) return STM_EBUSY;
+    s = scan_range_attempts(eng, ebr, lo_key, lo_key_len, hi_key, hi_key_len,
+                            cb, again, ctx);
     return locked_leg_exit(eng, outer, s);
 }
 

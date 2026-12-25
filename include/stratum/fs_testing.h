@@ -418,6 +418,13 @@ void stm_fs_set_pressed_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
                                       void *arg);
 void stm_fs_set_refused_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
                                       void *arg);
+/* Call `fn` each time a read of a file with buffered bytes has read the extents
+ * and is about to lay those bytes over them, fs->global and the inode's pin held
+ * shared; and drain the dirty buffer from there, as another op's commit does. */
+void stm_fs_set_filled_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
+                                     void *arg);
+STM_MUST_USE
+stm_status stm_fs_drain_for_test(stm_fs *fs);
 
 /* Admit, in the current epoch, what a test then writes behind the fs:
  * `puts` small records and `dels` deletes on dataset `ds`'s engine (ds 0:

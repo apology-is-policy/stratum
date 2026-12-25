@@ -1,13 +1,41 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "node.h"
 
+#include <stratum/btree_testing.h>
+
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+static _Atomic(uint64_t) asked, refuse_from, refuse_upto;
+
+uint64_t stm_btree_allocations_for_test(void)
+{
+    return atomic_load(&asked);
+}
+
+void stm_btree_refuse_allocations_for_test(uint64_t after, uint64_t n)
+{
+    const uint64_t from = atomic_load(&asked) + after;
+    atomic_store(&refuse_upto, 0u);
+    atomic_store(&refuse_from, from);
+    atomic_store(&refuse_upto, n > UINT64_MAX - from ? UINT64_MAX : from + n);
+}
+
+static bool memory_refused(void)
+{
+    const uint64_t i = atomic_fetch_add(&asked, 1u);
+    return i < atomic_load(&refuse_upto) && i >= atomic_load(&refuse_from);
+}
+#else
+static bool memory_refused(void) { return false; }
+#endif
 
 uint8_t *stm_bt_dup_bytes(const void *src, size_t n)
 {
     if (n == 0) return NULL;
-    uint8_t *p = malloc(n);
+    uint8_t *p = memory_refused() ? NULL : malloc(n);
     if (!p) return NULL;
     memcpy(p, src, n);
     return p;
@@ -19,7 +47,7 @@ uint8_t *stm_bt_dup_bytes(const void *src, size_t n)
 
 static stm_bt_node *node_alloc(void)
 {
-    stm_bt_node *n = calloc(1, sizeof *n);
+    stm_bt_node *n = memory_refused() ? NULL : calloc(1, sizeof *n);
     return n;
 }
 
@@ -149,7 +177,7 @@ static stm_status grow_slice(void **arr, uint32_t *cap, uint32_t want,
         if (new_cap > UINT32_MAX / 2) return STM_EOVERFLOW;
         new_cap *= 2;
     }
-    void *p = realloc(*arr, (size_t)new_cap * elem_size);
+    void *p = memory_refused() ? NULL : realloc(*arr, (size_t)new_cap * elem_size);
     if (!p) return STM_ENOMEM;
     *arr = p;
     /* Zero the newly-grown tail. */

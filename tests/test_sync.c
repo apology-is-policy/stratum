@@ -16,6 +16,7 @@
 #include <stratum/btree_engine_testing.h>
 #include <stratum/repair_log.h>
 #include <stratum/alloc.h>
+#include <stratum/alloc_testing.h>
 #include <stratum/block.h>
 #include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
@@ -28,6 +29,7 @@
 #include <stratum/pool.h>
 #include <stratum/snapshot.h>
 #include <stratum/dirent.h>
+#include <stratum/extent_testing.h>
 #include <stratum/inode.h>
 #include <stratum/xattr.h>
 #include <stratum/super.h>
@@ -2494,6 +2496,67 @@ STM_TEST(sync_a_tree_that_cannot_take_its_last_step_wedges) {
     /* The keys, the roots, the datasets, the snapshots, the repairs, the cold
      * chunks, the allocator. No dataset has a record of its own here. */
     STM_ASSERT_EQ(failed, 7u);
+}
+
+static stm_status sync_count_records(uint64_t ds, const struct stm_btree_engine *eng,
+                                     void *arg)
+{
+    (void)ds; (void)eng;
+    ++*(uint64_t *)arg;
+    return STM_OK;
+}
+
+/* What an overwrite, a small truncate or a hole costs does not grow with the file,
+ * nor with what the device holds: the records it reads are those it drops, and it
+ * builds nothing over the allocator's ranges. */
+STM_TEST(sync_a_change_reads_the_records_it_drops) {
+    enum { RECORDS = 300 };
+    make_tmp("owreads");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+    make_fresh_pool(d, &a, &s, &pool);
+    uint8_t buf[4096];
+    memset(buf, 'r', sizeof buf);
+    for (uint64_t i = 0; i < RECORDS; i++)
+        STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 7u, i * sizeof buf, buf, sizeof buf));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    const uint64_t built = stm_alloc_accel_builds_for_test(a);
+    uint64_t read = 0;
+    stm_extent_set_walk_hook_for_test(sync_count_records, &read);
+    for (uint64_t i = 0; i < 32u; i++) {
+        read = 0;
+        const uint64_t was = stm_extent_lookup_visits_for_test();
+        STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 7u, (i * 37u % RECORDS) * sizeof buf,
+                                            buf, sizeof buf));
+        STM_ASSERT_TRUE(read >= 2u);
+        STM_ASSERT_TRUE(read <= 4u);
+        /* A lookup's reads go by a count of their own: 33 of one block each. */
+        STM_ASSERT_TRUE(stm_extent_lookup_visits_for_test() - was <= 2u * 33u);
+    }
+    read = 0;
+    STM_ASSERT_OK(stm_sync_truncate(s, 1u, 7u, (RECORDS - 2u) * sizeof buf, NULL));
+    STM_ASSERT_TRUE(read >= 2u);
+    STM_ASSERT_TRUE(read <= 16u);
+    /* A hole reads what it drops; a reflink and a migrate read their file, not
+     * the big one beside it. */
+    read = 0;
+    STM_ASSERT_OK(stm_sync_punch_range(s, 1u, 7u, 8u * sizeof buf, 2u * sizeof buf, NULL));
+    STM_ASSERT_TRUE(read >= 4u);
+    STM_ASSERT_TRUE(read <= 8u);
+    STM_ASSERT_OK(stm_sync_write_extent(s, 1u, 8u, 0u, buf, sizeof buf));
+    read = 0;
+    STM_ASSERT_OK(stm_sync_reflink(s, 1u, 8u, 1u, 9u, NULL));
+    STM_ASSERT_TRUE(read >= 1u);
+    STM_ASSERT_TRUE(read <= 8u);
+    read = 0;
+    STM_ASSERT_OK(stm_sync_migrate_to_cold(s, 1u, 8u));
+    STM_ASSERT_TRUE(read >= 1u);
+    STM_ASSERT_TRUE(read <= 8u);
+    stm_extent_set_walk_hook_for_test(NULL, NULL);
+    STM_ASSERT_EQ(stm_alloc_accel_builds_for_test(a), built);
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
 }
 
 /* o1c round 1 F1: one read error on the newest uberblock's slot at mount

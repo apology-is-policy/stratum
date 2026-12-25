@@ -1100,7 +1100,7 @@ stm_status stm_extent_lookup_or_next(const stm_extent_index *idx,
  *     no EBR-protected pointer across it.
  *
  *   - A seal the wait-free scan gives up on is met by a TRY of the
- *     engine's serial_mu (stm_btree_engine_scan_range_or_trylock), so
+ *     engine's serial_mu (stm_btree_engine_scan_moment_or_trylock), so
  *     STM_EBUSY means only that serial_mu was held: leave the pin, wait
  *     in stm_btree_engine_backoff, and call again.
  *
@@ -1113,11 +1113,12 @@ stm_status stm_extent_lookup_or_next(const stm_extent_index *idx,
  *   - The dataset's engine is materialised through stm_dataset_index's
  *     internal mutex, then the scan runs lock-free against it.
  *
- *   - Single-extent first-match (per `NoOverlapWithinIno`): the scan
- *     terminates as soon as an offset-covering record is found. The
- *     inode's keys are not in offset order, so the records before it
- *     are decoded too: the cost is bounded by the count of extents
- *     under (ds, ino), as for stm_extent_lookup_at, with no allocation.
+ *   - Single-extent first-match (per `NoOverlapWithinIno`): it reads the
+ *     records that start in the 128 KiB before the offset, and further
+ *     back (a record's greatest length) only where none does, with no
+ *     allocation. The answer is that of one moment of the tree. Between
+ *     the puts of a write that lays several records down, that moment
+ *     may lack one: a caller beside such a writer has to notice it.
  *
  * Returns the same status codes as stm_extent_lookup_at, plus
  * STM_EINVAL if `ebr` is NULL.
@@ -1186,6 +1187,17 @@ STM_MUST_USE
 stm_status stm_extent_iter(const stm_extent_index *idx,
                               uint64_t dataset_id, uint64_t ino,
                               stm_extent_iter_cb cb, void *ctx);
+
+/*
+ * As `stm_extent_iter`, for the extents that overlap [off, end) alone, one
+ * that starts before `off` and reaches into it with them. It reads those and
+ * what lies near `off`, not the file. An empty range touches none.
+ */
+STM_MUST_USE
+stm_status stm_extent_iter_touching(const stm_extent_index *idx,
+                                    uint64_t dataset_id, uint64_t ino,
+                                    uint64_t off, uint64_t end,
+                                    stm_extent_iter_cb cb, void *ctx);
 
 /*
  * Iterate every live extent of `dataset_id` (any ino) in
@@ -1266,9 +1278,8 @@ stm_status stm_extent_count_for_ino_upto(const stm_extent_index *idx,
                                          size_t limit, size_t *out_count);
 
 /*
- * The key range [lo, hi] of the first `max` records of (ds, ino) in key order
- * (the tree's, not the offsets'), and how many they are; *out_n 0 leaves the
- * keys unset.
+ * The key range [lo, hi] of the first `max` records of (ds, ino), in the order of
+ * their offsets, and how many they are; *out_n 0 leaves the keys unset.
  */
 STM_MUST_USE
 stm_status stm_extent_some_keys(const stm_extent_index *idx,
@@ -1278,7 +1289,7 @@ stm_status stm_extent_some_keys(const stm_extent_index *idx,
                                 size_t *out_n);
 
 /*
- * Deletes the first records of (ds, ino) in key order, at most `max`: for a
+ * Deletes the first records of (ds, ino) by offset, at most `max`: for a
  * file nobody can read, whose records may go a few at a time. *out_recs is
  * a malloc'd array of the *out_n that went (NULL for none); the caller frees
  * it, and routes their blocks and references.
@@ -1296,8 +1307,8 @@ stm_status stm_extent_drop_some(stm_extent_index *idx,
 /* dataset's extent records live in that dataset's per-dataset btree_engine  */
 /* (the substrate from 9.7-impl-1c-i), keyed by `stm_metakey_compose`:       */
 /*                                                                            */
-/*   key (17 bytes): le8 STM_METAKEY_KIND_EXTENT || le64 ino                 */
-/*                   || le64 file_offset                                      */
+/*   key (17 bytes): le8 STM_METAKEY_KIND_EXTENT || be64 ino                 */
+/*                   || be64 file_offset                                      */
 /*   value (108 bytes): kind-discriminated (HOT / COLD) layout per P7-CAS    */
 /*   /v18 + v21 tail — unchanged from 9.6-impl-4d.                            */
 /*                                                                            */

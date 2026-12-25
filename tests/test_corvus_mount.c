@@ -4258,12 +4258,11 @@ STM_TEST(corvus_login_promote_resumes_past_a_file_of_unreadable_records) {
     seal_pool_close(&sp);
 }
 
-/* Seventeen 512 KiB records 1 MiB apart, the last at 16 MiB, which the
- * extent index's key order (offsets stored little-endian) puts second.
- * Each step of the bounded promote resumes past the last record it tried,
- * so it needs a file's records in offset order (stm_extent_iter sorts
- * them): in key order its first 1 MiB step would end past every record but
- * the first, and the steps after it would skip them. */
+/* Seventeen 512 KiB records 1 MiB apart, the last at 16 MiB. Each step of the
+ * bounded promote resumes past the last record it tried, so it needs a file's
+ * records in the order of their offsets (stm_extent_iter): with the last put
+ * second, its first 1 MiB step would end past every record but the first, and
+ * the steps after it would skip them. */
 STM_TEST(corvus_login_promote_moves_every_record_of_a_file_past_16_mib) {
     seal_pool sp;
     if (!seal_pool_open_sz(&sp, "r3ord", UINT64_C(256) << 20,

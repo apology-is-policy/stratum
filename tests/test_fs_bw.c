@@ -245,8 +245,7 @@ STM_TEST(fs_retired_inos_never_come_back_after_a_remount) {
 
 /* (cy): a snapshot lookup walks the chain one key per probe. With every
  * name on one chain whose head's low byte is 0xff, b sits at head+1,
- * which sorts below the head bytewise; a scan from the head never saw
- * it. */
+ * where the byte carries. */
 STM_TEST(fs_snapshot_lookup_walks_a_probe_chain) {
     uint64_t ds = 0, root = 0;
     stm_fs *fs = bw_mount_fresh("bw_snapchain", 0, &ds, &root);

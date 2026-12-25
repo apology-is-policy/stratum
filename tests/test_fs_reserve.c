@@ -433,6 +433,31 @@ STM_TEST(fs_a_delete_that_freed_much_does_not_hold_up_the_next) {
     rsv_done(fs);
 }
 
+/* The records of a directory's files lie side by side, so what goes with it are
+ * whole leaves: a quarter of the directories, deleted in the order they were made,
+ * gives back an eighth of the nodes and more, and so many come back in again. */
+STM_TEST(fs_a_directorys_files_give_their_nodes_back) {
+    stm_fs_mount_opts mopts;
+    stm_fs *fs = rsv_mount("rsv_dirs", 4u * RSV_MIB, &mopts);
+    if (!fs) return;
+    uint64_t ds = 0, root = 0, reserve = 0, full = 0, avail = 0;
+    rsv_dataset(fs, "d", &ds, &root);
+    const unsigned dirs = rsv_fill(fs, ds, root);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_fs_deletes_reserve_for_test(fs, &reserve, &full);
+    STM_ASSERT_TRUE(dirs >= 64u);
+    for (unsigned k = dirs / 4u; k < dirs / 2u; k++) rsv_drop_dir(fs, ds, root, k);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_fs_deletes_reserve_for_test(fs, &reserve, &avail);
+    const uint64_t nodes = 4u * RSV_MIB / (STM_BOOTSTRAP_NODE_BLOCKS * 4096u);
+    stm_test_info("%u of %u directories gave %llu nodes back, of an area of %llu",
+                  dirs / 4u, dirs, (unsigned long long)(avail - full),
+                  (unsigned long long)nodes);
+    STM_ASSERT_TRUE(avail >= full + nodes / 8u);
+    rsv_done(fs);
+}
+
 /* Take nodes out of the metadata area until `beside` are left beside the reserve:
  * what a pool full of small files has, without writing them. */
 static void rsv_take_nodes(stm_fs *fs, uint64_t beside)

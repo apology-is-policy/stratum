@@ -90,7 +90,7 @@ STM_TEST(dbuf_insert_lookup_roundtrip)
     uint8_t payload[16];
     for (int i = 0; i < 16; i++) payload[i] = (uint8_t)i;
     STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, 42, 100, 16, payload));
-    STM_ASSERT_EQ(stm_dirty_buffer_inode_bytes(b, 1, 42), (size_t)16);
+    STM_ASSERT_EQ(stm_dirty_buffer_inode_mark(b, 1, 42).bytes, (size_t)16);
     STM_ASSERT_EQ(stm_dirty_buffer_total_bytes(b), (size_t)16);
     STM_ASSERT_TRUE(stm_dirty_buffer_has_ino(b, 1, 42));
 
@@ -174,7 +174,7 @@ STM_TEST(dbuf_overlap_split_salvages_head)
     STM_ASSERT_EQ(memcmp(outB, second, 70), 0);
 
     /* Per-inode bytes = 50 (remnant) + 70 (new). */
-    STM_ASSERT_EQ(stm_dirty_buffer_inode_bytes(b, 1, 1), (size_t)120);
+    STM_ASSERT_EQ(stm_dirty_buffer_inode_mark(b, 1, 1).bytes, (size_t)120);
 
     stm_dirty_buffer_destroy(b);
 }
@@ -203,7 +203,7 @@ STM_TEST(dbuf_overlap_split_salvages_head_and_tail)
     for (int i = 0; i < 130; i++) STM_ASSERT_EQ(out[i], (uint8_t)1);
     for (int i = 130; i < 171; i++) STM_ASSERT_EQ(out[i], (uint8_t)2);
     for (int i = 171; i < 186; i++) STM_ASSERT_EQ(out[i], (uint8_t)1);
-    STM_ASSERT_EQ(stm_dirty_buffer_inode_bytes(b, 1, 1), (size_t)186);
+    STM_ASSERT_EQ(stm_dirty_buffer_inode_mark(b, 1, 1).bytes, (size_t)186);
 
     stm_dirty_buffer_destroy(b);
 }
@@ -233,7 +233,7 @@ STM_TEST(dbuf_overlap_multi_range_remnants)
     for (int i = 0;   i < 20;  i++) STM_ASSERT_EQ(out[i], (uint8_t)1);
     for (int i = 20;  i < 100; i++) STM_ASSERT_EQ(out[i], (uint8_t)9);
     for (int i = 100; i < 120; i++) STM_ASSERT_EQ(out[i], (uint8_t)3);
-    STM_ASSERT_EQ(stm_dirty_buffer_inode_bytes(b, 1, 1), (size_t)120);
+    STM_ASSERT_EQ(stm_dirty_buffer_inode_mark(b, 1, 1).bytes, (size_t)120);
 
     stm_dirty_buffer_destroy(b);
 }
@@ -248,7 +248,7 @@ STM_TEST(dbuf_per_inode_cap_enforced)
     STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, 1, 0, 60, pad));
     stm_status rc = stm_dirty_buffer_insert(b, 1, 1, 100, 60, pad);
     STM_ASSERT_EQ((int)rc, (int)STM_ENOSPC);
-    STM_ASSERT_EQ(stm_dirty_buffer_inode_bytes(b, 1, 1), (size_t)60);
+    STM_ASSERT_EQ(stm_dirty_buffer_inode_mark(b, 1, 1).bytes, (size_t)60);
 
     stm_dirty_buffer_destroy(b);
 }
@@ -300,7 +300,7 @@ STM_TEST(dbuf_drain_ino_full_drain_clears_buffer)
     STM_ASSERT_EQ((unsigned long long)rec.off[1], 20ull);
     STM_ASSERT_EQ((unsigned long long)rec.off[2], 40ull);
 
-    STM_ASSERT_EQ(stm_dirty_buffer_inode_bytes(b, 1, 5), (size_t)0);
+    STM_ASSERT_EQ(stm_dirty_buffer_inode_mark(b, 1, 5).bytes, (size_t)0);
     STM_ASSERT_FALSE(stm_dirty_buffer_has_ino(b, 1, 5));
     STM_ASSERT_EQ(stm_dirty_buffer_total_bytes(b), (size_t)0);
 
@@ -333,7 +333,7 @@ STM_TEST(dbuf_drain_ino_pops_succeeded_keeps_failed)
 
     /* Buffer keeps only the FAILED + UN-TRIED ranges: 2nd [20, 30)
      * and 3rd [40, 50). The 1st [0, 10) was POPPED. */
-    STM_ASSERT_EQ(stm_dirty_buffer_inode_bytes(b, 1, 5), (size_t)20);
+    STM_ASSERT_EQ(stm_dirty_buffer_inode_mark(b, 1, 5).bytes, (size_t)20);
     STM_ASSERT_TRUE(stm_dirty_buffer_has_ino(b, 1, 5));
 
     stm_dirty_buffer_destroy(b);
@@ -399,6 +399,36 @@ STM_TEST(dbuf_drain_all_walks_multiple_inodes)
     stm_dirty_buffer_destroy(b);
 }
 
+/* A drain's write counts in the inode's mark whether it fails or not: a failed one
+ * leaves the buffered bytes as they were. */
+STM_TEST(dbuf_the_mark_tells_of_a_failed_drain_write)
+{
+    stm_dirty_buffer *b = NULL;
+    STM_ASSERT_OK(stm_dirty_buffer_create(INO_CAP_8MIB, GLOBAL_CAP_64M, &b));
+    uint8_t pad[10] = {1}, out[10];
+    STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, 1, 0,  10, pad));
+    STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, 1, 20, 10, pad));
+    STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, 2, 0,  10, pad));
+    const stm_dirty_buffer_mark was = stm_dirty_buffer_inode_mark(b, 1, 1);
+    const stm_dirty_buffer_mark other = stm_dirty_buffer_inode_mark(b, 1, 2);
+    STM_ASSERT_EQ(was.bytes, (size_t)20);
+
+    drain_recorder rec = { .fail_at = 1 };
+    STM_ASSERT_ERR(stm_dirty_buffer_drain_ino(b, 1, 1, drain_record_cb, &rec),
+                   STM_EIO);
+    const stm_dirty_buffer_mark now = stm_dirty_buffer_overlay(b, 1, 1, 0, 10, out);
+    STM_ASSERT_EQ(now.bytes, was.bytes);
+    STM_ASSERT_TRUE(now.writes != was.writes);
+    const stm_dirty_buffer_mark same = stm_dirty_buffer_inode_mark(b, 1, 1);
+    STM_ASSERT_EQ(same.writes, now.writes);
+    STM_ASSERT_EQ(stm_dirty_buffer_inode_mark(b, 1, 2).writes, other.writes);
+
+    rec.fail_at = 0;
+    STM_ASSERT_OK(stm_dirty_buffer_drain_ino(b, 1, 1, drain_record_cb, &rec));
+    STM_ASSERT_EQ(stm_dirty_buffer_inode_mark(b, 1, 1).bytes, (size_t)0);
+    stm_dirty_buffer_destroy(b);
+}
+
 STM_TEST(dbuf_drop_ino_removes_without_callback)
 {
     stm_dirty_buffer *b = NULL;
@@ -410,7 +440,7 @@ STM_TEST(dbuf_drop_ino_removes_without_callback)
 
     stm_dirty_buffer_drop_ino(b, 1, 5);
     STM_ASSERT_FALSE(stm_dirty_buffer_has_ino(b, 1, 5));
-    STM_ASSERT_EQ(stm_dirty_buffer_inode_bytes(b, 1, 5), (size_t)0);
+    STM_ASSERT_EQ(stm_dirty_buffer_inode_mark(b, 1, 5).bytes, (size_t)0);
     STM_ASSERT_EQ(stm_dirty_buffer_total_bytes(b), (size_t)0);
 
     /* Drop on missing inode is a no-op. */
@@ -812,12 +842,12 @@ STM_TEST(dbuf_the_pool_holds_what_the_buffer_charges) {
     STM_ASSERT_TRUE(p.held < before);
     /* refused: nothing changes */
     uint64_t held = p.held;
-    size_t bytes7 = stm_dirty_buffer_inode_bytes(buf, 1, 7);
+    size_t bytes7 = stm_dirty_buffer_inode_mark(buf, 1, 7).bytes;
     p.limit = held;
     STM_ASSERT_ERR(stm_dirty_buffer_insert(buf, 1, 7, 65536u, 4096u, b),
                    STM_ENOSPC);
     STM_ASSERT_EQ(p.held, held);
-    STM_ASSERT_EQ(stm_dirty_buffer_inode_bytes(buf, 1, 7), bytes7);
+    STM_ASSERT_EQ(stm_dirty_buffer_inode_mark(buf, 1, 7).bytes, bytes7);
     STM_ASSERT_EQ(stm_dirty_buffer_total_footprint_blocks(buf), held);
     p.limit = 64u;
     /* a failed drain keeps the ranges and their hold, and still settles */
@@ -828,7 +858,7 @@ STM_TEST(dbuf_the_pool_holds_what_the_buffer_charges) {
     STM_ASSERT_TRUE(p.releases > rel);
     STM_ASSERT_OK(stm_dirty_buffer_drain_ino(buf, 1, 7, dbuf_pool_drain_ok,
                                              NULL));
-    STM_ASSERT_EQ(stm_dirty_buffer_inode_bytes(buf, 1, 7), (size_t)0);
+    STM_ASSERT_EQ(stm_dirty_buffer_inode_mark(buf, 1, 7).bytes, (size_t)0);
     STM_ASSERT_EQ(p.held, stm_dirty_buffer_total_footprint_blocks(buf));
     stm_dirty_buffer_drop_ino(buf, 1, 9);
     STM_ASSERT_EQ(p.held, (uint64_t)0);

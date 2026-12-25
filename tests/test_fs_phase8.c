@@ -5395,11 +5395,10 @@ STM_TEST(fs_p7c_handle_in_a_dataset_with_a_corrupt_record_answers_ecorrupt) {
     STM_ASSERT_OK(stm_dataset_index_get_engine(
         stm_sync_dataset_index(stm_fs_sync_for_test(fs)), 1, &eng));
     const uint64_t bad = 1000u;
-    le64 bad_le = stm_store_le64(bad);
-    uint8_t key[16];
+    uint8_t body[8], key[16];
+    stm_put_be64(body, bad);
     size_t kl = 0;
-    STM_ASSERT_OK(stm_metakey_compose(STM_METAKEY_KIND_INODE,
-                                         (const uint8_t *)&bad_le, 8,
+    STM_ASSERT_OK(stm_metakey_compose(STM_METAKEY_KIND_INODE, body, 8,
                                          key, sizeof key, &kl));
     struct stm_inode_value v;
     memset(&v, 0, sizeof v);
@@ -9043,8 +9042,7 @@ STM_TEST(fs_a_range_shift_moves_every_extent_once) {
                                     {3 * K, 33} };
     p7b_shift_leg("shift_insert", ins_before, 3, 0, K,
                   STM_FS_FALLOC_FL_INSERT_RANGE, ins_after, 4, 4 * K);
-    /* collapse: 64 KiB's key sorts before 60 KiB's (offsets are
-     * little-endian in the key), so it moves first */
+    /* collapse: from 64 KiB, where an offset's second byte turns over */
     const p7b_block col_before[] = { {0, 11}, {15 * K, 22}, {16 * K, 33} };
     const p7b_block col_after[] = { {0, 11}, {13 * K, -1}, {14 * K, 22},
                                     {15 * K, 33} };

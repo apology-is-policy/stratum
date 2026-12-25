@@ -46,13 +46,13 @@ dataset's extent records live in that dataset's per-dataset
 `btree_engine` (the substrate from 9.7-impl-1c-i), resolved via the
 attached `stm_dataset_index *`.
 
-**Key layout** (17 bytes — UB v30):
+**Key layout** (17 bytes — UB v30; its numbers big-endian since v39):
 
 ```
 off  size  field                       contract
  0     1   u8   STM_METAKEY_KIND_EXTENT  metakey tag (=0x04)
- 1     8   le64 ino                     non-zero
- 9     8   le64 file_offset             byte offset within file
+ 1     8   be64 ino                     non-zero
+ 9     8   be64 file_offset             byte offset within file
 ```
 
 The 24-byte `(le64 dataset_id || le64 ino || le64 offset)` form is
@@ -369,8 +369,8 @@ buffer:
   every moving record before putting any back: a put is an upsert, so a
   record landing on the key of one still to move would overwrite it,
   and that one's delete would then take the record that landed. The
-  walk runs in key order, and the key's offset is little-endian, so
-  key order is not offset order (64 KiB sorts before 60 KiB). A failed
+  walk runs in the order of the offsets, from `cutoff` on; a cutoff that
+  `delta` would move below 0 is STM_EINVAL. A failed
   delete puts back the records already taken out
   (`fs_a_range_shift_moves_every_extent_once`). A failed put leaves its
   record out of the index and sets `*out_torn`; fallocate then wedges
@@ -386,9 +386,14 @@ buffer:
 stm_status stm_extent_lookup_at        (idx, ds, ino, off, *out_extent);
 stm_status stm_extent_lookup_by_paddr  (idx, paddr, *out_extent);
 stm_status stm_extent_iter             (idx, ds, ino, cb, ctx);
+stm_status stm_extent_iter_touching    (idx, ds, ino, off, end, cb, ctx);
 stm_status stm_extent_count            (idx, *out_count);
 stm_status stm_extent_count_for_ino    (idx, ds, ino, *out_count);
 ```
+
+`iter_touching` hands out the extents that overlap `[off, end)`, in the
+order of their offsets, and reads those and what lies near `off`: a write
+and a truncate look with it for the COLD extents they drop.
 
 `lookup_at` returns the extent covering `off` (any byte in `[e.off,
 e.off+e.len)`) or `STM_ENOENT` for a hole. `NoOverlapWithinIno`
@@ -617,9 +622,8 @@ layout changes.
   (`fs_a_write_whose_index_update_fails_part_way_commits_nothing`; before,
   the write freed them, the commit took the index and the pool no longer
   mounted).
-- **Off-ascending iter**: collect matching record indices, insertion-
-  sort by off, dispatch cb. `NoOverlapWithinIno` guarantees off is a
-  total order on matching records.
+- **Off-ascending iter**: the inode's records in key order, which is the
+  order of their offsets (v39). `NoOverlapWithinIno` makes that total.
 - **Truncate split (P7-9)**: `stm_extent_truncate` itself is still
   drop-only (drops fully-past-truncation extents). Production
   partial-shrink semantics live one layer up at
@@ -725,10 +729,6 @@ unrelated to the index API and stays separate.
 
 ## Known caveats
 
-- **Linear in-RAM scan**: O(n) for every mutation and lookup. The
-  persistence path rebuilds the Bε-tree from the array on every
-  commit; for small pools this is fine, but many-inode pools
-  benefit from per-file or per-dataset partitioning (see Status).
 - **MVP write/read constraints (P7-4; cap lifted at P7-CAS-16)**:
   `stm_fs_write` / `_read` require `len > 0`, `len` multiple of
   4 KiB, `len ≤ STM_FS_RECORDSIZE_MAX` (8 MiB at UB v23; was

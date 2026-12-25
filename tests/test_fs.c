@@ -7717,9 +7717,8 @@ static bool x1_order_cb(const stm_extent_record *e, void *arg)
 }
 
 STM_TEST(fs_extent_iter_ds_orders_inos_past_a_byte) {
-    /* The extent key stores ino little-endian, so the engine hands back inos
-     * 0x100 apart side by side; the iterator still answers (ino, off)
-     * ascending, over 300 files of a block each. */
+    /* The iterator answers (ino, off) ascending, over 300 files of a block
+     * each, so past the last byte of an ino. */
     make_tmp("x1_order");
     stm_fs_format_opts fopts = default_format_opts();
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
@@ -11552,9 +11551,8 @@ STM_TEST_MAIN("fs")
 /* ========================================================================= */
 
 /* Three sparse files in dataset 1: f holds 'B' at 8192 only; g 'A' at 0 and
- * 'C' at 8192; h 'D' at 8192 and 'E' at 65536 (the extent key stores off
- * little-endian, so the scan meets 65536 first: the hole ends at the least
- * start past it, not the first one seen). */
+ * 'C' at 8192; h 'D' at 8192 and 'E' at 65536 (a hole ends at the least start
+ * past it). */
 static void rh_make(stm_fs *fs, uint64_t *f, uint64_t *g, uint64_t *h)
 {
     uint64_t r = 0;

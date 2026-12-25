@@ -34,6 +34,7 @@
 #include <stratum/dataset.h>
 #include <stratum/dirent.h>
 #include <stratum/dirent_testing.h>
+#include <stratum/ebr.h>
 #include <stratum/super.h>
 #include <stratum/types.h>
 
@@ -709,6 +710,55 @@ STM_TEST(dirent_readdir_pagination_max_entries_one) {
     }
     STM_ASSERT_TRUE(s1 && s2 && s3);
 
+    di_test_idx_close(idx);
+}
+
+/* A page of a listing reads the records it hands out and no others, so a listing
+ * reads a directory once, not once a page. */
+STM_TEST(dirent_readdir_reads_a_page_for_a_page) {
+    enum { NAMES = 1000, PAGE = 10 };
+    stm_dirent_index *idx = di_test_idx();
+    for (uint64_t dir = 1u; dir <= 3u; dir++) {
+        for (unsigned i = 0; i < (dir == 2u ? NAMES : PAGE); i++) {
+            char nm[16];
+            const int l = snprintf(nm, sizeof nm, "n%u", i);
+            STM_ASSERT_OK(stm_dirent_alloc(idx, 1, dir, (const uint8_t *)nm,
+                                           (uint8_t)l, i + 1u, 0, STM_DT_REG));
+        }
+    }
+    stm_ebr_thread *ebr = stm_ebr_thread_current();
+    STM_ASSERT(ebr != NULL);
+    for (unsigned way = 0; way < 2u; way++) {
+        static bool seen[NAMES + 1u];
+        memset(seen, 0, sizeof seen);
+        uint64_t cursor = 0, was = stm_dirent_records_listed_for_test();
+        const uint64_t first = was;
+        for (unsigned page = 0; page < NAMES / PAGE; page++) {
+            stm_dirent_entry e[PAGE];
+            size_t n = 0;
+            stm_ebr_enter(ebr);
+            const stm_status s = way == 0u
+                ? stm_dirent_readdir(idx, 1, 2, &cursor, e, PAGE, &n)
+                : stm_dirent_readdir_concurrent(idx, ebr, 1, 2, &cursor, e, PAGE,
+                                                &n);
+            stm_ebr_exit(ebr);
+            STM_ASSERT_OK(s);
+            STM_ASSERT_EQ(n, (size_t)PAGE);
+            for (size_t i = 0; i < n; i++) {
+                STM_ASSERT_TRUE(e[i].child_ino <= NAMES && !seen[e[i].child_ino]);
+                seen[e[i].child_ino] = true;
+            }
+            const uint64_t now = stm_dirent_records_listed_for_test();
+            STM_ASSERT_EQ(now - was, (uint64_t)PAGE);
+            was = now;
+        }
+        stm_dirent_entry e[PAGE];
+        size_t n = 1;
+        STM_ASSERT_OK(stm_dirent_readdir(idx, 1, 2, &cursor, e, PAGE, &n));
+        STM_ASSERT_EQ(n, (size_t)0);
+        STM_ASSERT_EQ(stm_dirent_records_listed_for_test() - first,
+                      (uint64_t)NAMES);
+    }
     di_test_idx_close(idx);
 }
 
@@ -1850,7 +1900,7 @@ STM_TEST(dirent_a_create_over_its_own_whiteouts_leaves_one_slot) {
 /* tombstone only where a record past it is reached through it, and   */
 /* trims the tombstones its delete leaves dead (dirent.tla Unlink).    */
 /* Collision chains use the forced hash, as dirent_collide3.cfg's      */
-/* HashABC_0; its low byte 0xff puts head+1 below head bytewise.       */
+/* HashABC_0, whose low byte carries at the second name.                */
 /* ------------------------------------------------------------------ */
 
 #define BW_H 0x12345678abcdefffull

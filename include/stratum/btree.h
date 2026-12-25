@@ -79,7 +79,8 @@ void stm_btree_free(stm_btree *t);
 /* ========================================================================= */
 
 /*
- * Upsert: if the key exists, its value is replaced.
+ * Upsert: if the key exists, its value is replaced. Here, in a delete and in a
+ * scan an error (STM_ENOMEM) means the tree holds what it held before.
  */
 STM_MUST_USE
 stm_status stm_btree_insert(stm_btree *t,
@@ -128,7 +129,6 @@ stm_status stm_btree_scan(const stm_btree *t,
 /* ========================================================================= */
 
 typedef struct {
-    uint64_t n_entries;          /* total live keys */
     uint64_t n_nodes;            /* total nodes (leaves + internal) */
     uint64_t n_leaves;
     uint64_t n_messages_buffered;

@@ -12,7 +12,7 @@
  * the dataset's engine on entry, atomically with the inode index's own
  * lock, and routes its lookup / scan / insert through that engine.
  *
- * Keys (9 bytes): `stm_metakey_compose(STM_METAKEY_KIND_INODE, &ino_le, 8)`.
+ * Keys (9 bytes): `stm_metakey_compose(STM_METAKEY_KIND_INODE, ino_be, 8)`.
  * The previous 16-byte `(le64 dataset_id || le64 ino)` form is retired —
  * the dataset id is now woven into the engine's AEAD additional-data via
  * `tree_id = dataset_id`, so a cross-dataset substitution attack fails
@@ -107,10 +107,8 @@ typedef struct {
      * keeps the max (in_seed_dsstate_locked), so AllocFresh never
      * re-issues an ino the discarded tree handed out. */
     uint64_t  freed_count;
-    /* Lower bound, in the engine's key order (in_key_order: inos are
-     * keyed little-endian), on every FREED record (invariant: no FREED
-     * record sorts before freed_scan_lo). The AllocReused scan starts here
-     * instead of ino 0, so consuming freed inos in key order does not
+    /* Lower bound on every FREED record's ino. The AllocReused scan starts
+     * here instead of ino 0, so consuming freed inos in order does not
      * re-walk the consumed prefix. Always >= 1 and <= every freed ino, so
      * the scan is STRICTLY never broader than the old from-0 scan.
      * Amortized-O(1) for the sequential / storm reuse patterns (the common
@@ -441,7 +439,7 @@ static uint32_t in_cvers_next(const stm_inode_dsstate *s, uint32_t cur)
 /* ------------------------------------------------------------------ */
 /* On-disk key/value encoding.                                         */
 /*                                                                      */
-/* Key: 9 bytes — STM_METAKEY_KIND_INODE tag byte || le64 ino.          */
+/* Key: 9 bytes — STM_METAKEY_KIND_INODE tag byte || be64 ino.          */
 /* Value: 256 bytes (struct stm_inode_value).                          */
 /*                                                                      */
 /* The dataset id is woven into the engine's AEAD additional-data via   */
@@ -458,10 +456,10 @@ static uint32_t in_cvers_next(const stm_inode_dsstate *s, uint32_t cur)
 #define IN_VAL_LEN  STM_INODE_SIZE_BYTES
 
 static stm_status in_encode_key(uint64_t ino, uint8_t out[IN_KEY_LEN]) {
-    le64 ino_le = stm_store_le64(ino);
+    uint8_t body[8];
+    stm_put_be64(body, ino);
     size_t out_len = 0;
-    return stm_metakey_compose(STM_METAKEY_KIND_INODE,
-                                (const uint8_t *)&ino_le, 8,
+    return stm_metakey_compose(STM_METAKEY_KIND_INODE, body, sizeof body,
                                 out, IN_KEY_LEN, &out_len);
 }
 
@@ -474,9 +472,7 @@ static stm_status in_decode_key(const void *in, size_t in_len,
     if (rc != STM_OK) return rc;
     if (kind != STM_METAKEY_KIND_INODE) return STM_ECORRUPT;
     if (body_len != 8) return STM_ECORRUPT;
-    le64 ino_le;
-    memcpy(&ino_le, body, 8);
-    *out_ino = stm_load_le64(ino_le);
+    *out_ino = stm_get_be64(body);
     return STM_OK;
 }
 
@@ -700,17 +696,6 @@ static stm_status in_engine_del(stm_inode_index *idx, uint64_t ds,
     return stm_btree_engine_delete_or_lock(eng, ebr, key, IN_KEY_LEN);
 }
 
-/* An ino's place in the engine's bytewise key order: the key holds it
- * little-endian, so the order is that of its byte-reversed value. */
-static uint64_t in_key_order(uint64_t ino) {
-    uint64_t r = 0;
-    for (int i = 0; i < 8; i++) {
-        r = (r << 8) | (ino & 0xffu);
-        ino >>= 8;
-    }
-    return r;
-}
-
 /*
  * AllocReused FREED-ino scan (inode.tla AllocReused). scan_range over
  * [tag||0 .. tag||UINT64_MAX] (the full INODE subspace, since the per-
@@ -718,8 +703,7 @@ static uint64_t in_key_order(uint64_t ino) {
  * early-stops at the first FREED record whose prior gen is not
  * UINT64_MAX (a UINT64_MAX-gen slot would wrap on the +1 bump, silently
  * violating the (ino, gen) tuple-uniqueness invariant — R70 P3-1).
- * "First" is bytewise-key order, which is sufficient: any FREED slot is
- * an equally valid reuse target.
+ * "First" is the lowest ino; any FREED slot is an equally valid target.
  */
 typedef struct {
     uint64_t   ds;
@@ -844,7 +828,7 @@ typedef struct {
     uint64_t   max_ino_plus_one;   /* next_ino candidate */
     uint64_t   freed_count;        /* FREED records seen during the seed scan */
     uint64_t   records;            /* every record seen */
-    uint64_t   min_freed;          /* first FREED ino in key order (UINT64_MAX if none) */
+    uint64_t   min_freed;          /* lowest FREED ino (UINT64_MAX if none) */
     uint64_t   max_rec;            /* highest ino with a record (0 if none) */
     bool       max_rec_freed;      /* ... and that record is FREED */
     bool       any;                /* at least one record */
@@ -877,7 +861,7 @@ static int in_seed_cb(const void *k, size_t klen,
     bool is_freed = (stm_load_le32(val.si_flags) & STM_INO_FLAG_FREED) != 0;
     if (is_freed) {
         c->freed_count++;
-        if (in_key_order(ino) < in_key_order(c->min_freed)) c->min_freed = ino;
+        if (ino < c->min_freed) c->min_freed = ino;
     }
     if (stm_load_le32(val.si_flags) & STM_INO_FLAG_ORPHAN) {
         if (c->left_n < STM_INODE_LEFT_MAX) c->left[c->left_n++] = ino;
@@ -1402,8 +1386,7 @@ static stm_status in_free_record_locked(stm_inode_index *idx, uint64_t ds,
     stm_status ps = in_engine_put(idx, ds, ino, v);
     if (ps == STM_OK) in_anon_release_locked(idx, ds, ino);
     if (ps == STM_OK && s && s->seeded) {
-        if (s->freed_count == 0u ||
-            in_key_order(ino) < in_key_order(s->freed_scan_lo))
+        if (s->freed_count == 0u || ino < s->freed_scan_lo)
             s->freed_scan_lo = ino;
         s->freed_count++;
         if (ino >= s->max_rec) {

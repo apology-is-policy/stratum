@@ -154,7 +154,6 @@ fs->global                  (stm_rwlock; EX compound, SH per-inode +
       -> sync->promote_lock (RC-2 promote_cache leaf; never held across the
                              dataset_idx slow path or any other lock)
    -> alloc->lock           (src/alloc/alloc.c:77)
-   -> alloc's btree rwlock
    -> sync->info_lock, alloc->pub_lock, scrub->pub_lock
                             (leaves over the copies the stats read; no I/O
                              and no other lock under them; section 29.6)

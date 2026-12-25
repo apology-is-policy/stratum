@@ -137,8 +137,8 @@ typedef struct stm_ebr_thread stm_ebr_thread;
  *
  *   off  size  field                       contract
  *    0     1   u8   STM_METAKEY_KIND_XATTR  metakey tag (=0x03)
- *    1     8   le64 ino                    non-zero
- *    9     8   le64 hash_probe             fnv1a64(name) + probe_offset
+ *    1     8   be64 ino                    non-zero
+ *    9     8   be64 hash_probe             fnv1a64(name) + probe_offset
  *
  * The dataset_id prefix is retired; cross-dataset substitution
  * defense lives in the engine layer via `tree_id = dataset_id` in
@@ -530,8 +530,8 @@ stm_status stm_xattr_records_for_ino(stm_xattr_index *idx,
 /* dataset's xattr records live in that dataset's per-dataset btree_engine   */
 /* (the substrate from 9.7-impl-1c-i), keyed by `stm_metakey_compose`:       */
 /*                                                                            */
-/*   key (17 bytes): le8 STM_METAKEY_KIND_XATTR || le64 ino                  */
-/*                   || le64 hash_probe                                       */
+/*   key (17 bytes): le8 STM_METAKEY_KIND_XATTR || be64 ino                  */
+/*                   || be64 hash_probe                                       */
 /*   value (16 + name_len + value_len bytes): tombstone/live encoded per the */
 /*   layout doc at the top of this header.                                   */
 /*                                                                            */
