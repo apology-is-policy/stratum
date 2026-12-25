@@ -986,6 +986,34 @@ stm_status stm_snapshot_cold_dead_list_get(stm_snapshot_index *idx,
     return s;
 }
 
+stm_status stm_snapshot_cold_records_for_test(stm_snapshot_index *idx, uint64_t ds,
+                                              const uint8_t hash[STM_SNAP_HASH_LEN],
+                                              uint64_t taken, uint64_t died,
+                                              uint64_t *out_n)
+{
+    if (!idx || !hash || !out_n) return STM_EINVAL;
+    *out_n = 0;
+    const stm_dead_range r = { .kind = STM_DEAD_COLD, .dataset_id = ds,
+                               .died_lo = died, .died_hi = died, .born_lo = taken };
+    stm_dead_place at;
+    stm_dead_place_first(&r, &at);
+    stm_status st = STM_OK;
+    must_lock(&idx->lock);
+    while (st == STM_OK && !at.end) {
+        stm_dead_entry batch[SP_BATCH];
+        size_t n = 0;
+        uint64_t seeks = 1u;
+        st = stm_dead_tree_read(&idx->dead, &r, &at, &seeks, STM_DEAD_STOP, NULL, batch,
+                                SP_BATCH, &n);
+        for (size_t i = 0; st == STM_OK && i < n; i++)
+            if (batch[i].born == taken &&
+                memcmp(batch[i].hash, hash, STM_SNAP_HASH_LEN) == 0)
+                *out_n += batch[i].count;
+    }
+    must_unlock(&idx->lock);
+    return st;
+}
+
 void stm_snapshot_lists_fail_for_test(stm_snapshot_index *idx, stm_status put,
                                       stm_status read)
 {

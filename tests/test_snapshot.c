@@ -1887,6 +1887,7 @@ typedef struct {
     lm_thing t[LM_THINGS];
     lm_snap  s[LM_SNAPS];
     unsigned nt, ns, wrong;
+    stm_snapshot_index *idx;
 } lm_model;
 
 static bool lm_named(const lm_model *m, const lm_thing *t)
@@ -1912,12 +1913,37 @@ static void lm_back(lm_model *m, uint8_t kind, uint64_t what)
 
 static void lm_block(void *m, uint64_t p) { lm_back(m, 0, p); }
 static void lm_node(void *m, uint64_t p)  { lm_back(m, 1, p); }
-static void lm_chunk(void *m, const uint8_t h[STM_SNAP_HASH_LEN], uint64_t n)
+
+/* One entry of the lists: the records of a chunk that came and went together. */
+static bool lm_together(const lm_thing *a, const lm_thing *b)
 {
+    return a->kind == 2 && b->kind == 2 && a->state == b->state && a->ds == b->ds &&
+           a->what == b->what && a->born == b->born && a->died == b->died;
+}
+
+/* A hash does not say whose records come back, and several entries may have it: they
+ * are those of one the lists have no longer, all of them. */
+static void lm_chunk(void *ctx, const uint8_t h[STM_SNAP_HASH_LEN], uint64_t n)
+{
+    lm_model *m = ctx;
     uint32_t k;
     memcpy(&k, h, sizeof k);
-    while (n-- != 0u) lm_back(m, 2, k);
+    for (unsigned i = 0; i < m->nt; i++) {
+        const lm_thing e = m->t[i];
+        if (e.kind != 2 || e.what != k || e.state != LM_KEPT || lm_named(m, &e))
+            continue;
+        uint64_t still = 1u, all = 0;
+        STM_ASSERT_OK(stm_snapshot_cold_records_for_test(m->idx, e.ds, h, e.born,
+                                                         e.died, &still));
+        for (unsigned j = 0; j < m->nt; j++) all += lm_together(&m->t[j], &e);
+        if (still != 0u || all != n) continue;
+        for (unsigned j = 0; j < m->nt; j++)
+            if (lm_together(&m->t[j], &e)) m->t[j].state = LM_GONE;
+        return;
+    }
+    m->wrong++;
 }
+
 static const stm_snapshot_reclaim_ops LM_OPS = {
     .free_block = lm_block, .free_node = lm_node, .deref_cold = lm_chunk,
 };
@@ -1958,10 +1984,7 @@ static void lm_rollback(stm_snapshot_index *idx, lm_model *m, unsigned at)
         const lm_thing *t = &m->t[i];
         if (t->state != LM_KEPT || t->ds != to.ds || t->died < to.txg) continue;
         bool again = false;             /* one entry counts such chunks */
-        for (unsigned k = 0; k < i && t->kind == 2; k++)
-            again |= m->t[k].state == LM_KEPT && m->t[k].kind == 2 &&
-                     m->t[k].ds == t->ds && m->t[k].what == t->what &&
-                     m->t[k].born == t->born && m->t[k].died == t->died;
+        for (unsigned k = 0; k < i; k++) again |= lm_together(&m->t[k], t);
         want += !again;
     }
     STM_ASSERT_OK(stm_snapshot_rollback_measure(idx, to.id, &got));
@@ -1992,6 +2015,7 @@ static void lm_run(uint64_t seed)
     static lm_model m, disk;
     memset(&m, 0, sizeof m);
     sl_fix f = sl_open("model");
+    m.idx = f.idx;
     uint64_t r = seed * UINT64_C(0x9E3779B97F4A7C15) | 1u, gen = 3u, next = 1u;
     uint64_t disk_next = 1u;
     stm_tree_image_root root;
@@ -2053,6 +2077,7 @@ static void lm_run(uint64_t seed)
             STM_ASSERT_OK(stm_snapshot_index_load(f.idx, &root));
             STM_ASSERT_OK(stm_snapshot_index_verify(f.idx));
             m = disk;
+            m.idx = f.idx;
             m.wrong = wrong;
             next = disk_next;
             STM_ASSERT_OK(stm_snapshot_index_set_next_id(f.idx, next));

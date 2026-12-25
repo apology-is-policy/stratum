@@ -116,6 +116,14 @@ stm_status stm_snapshot_cold_dead_list_get(stm_snapshot_index *idx,
                                            uint8_t **out_hashes,
                                            size_t *out_count);
 
+/* The records of `hash` in dataset `ds` taken at `taken` and dropped at `died` that
+ * the lists still have. */
+STM_MUST_USE
+stm_status stm_snapshot_cold_records_for_test(stm_snapshot_index *idx, uint64_t ds,
+                                              const uint8_t hash[STM_SNAP_HASH_LEN],
+                                              uint64_t taken, uint64_t died,
+                                              uint64_t *out_n);
+
 /* The next entry put, the next reading of entries fail with these (STM_OK: do
  * not). */
 void stm_snapshot_lists_fail_for_test(stm_snapshot_index *idx, stm_status put,
