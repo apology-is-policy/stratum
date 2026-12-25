@@ -35,6 +35,7 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.dont_write_bytecode = True      # the import below would leave a __pycache__ in the tree
 _spec = importlib.util.spec_from_file_location("tlc_matrix", os.path.join(HERE, "tlc-matrix.py"))
 tm = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(tm)

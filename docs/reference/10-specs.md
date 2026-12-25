@@ -2766,8 +2766,19 @@ but the HEAVY (`.github/workflows/ci.yml`, 900 s a cfg; a slow module has a
 job of its own, named in the tool's `SLOW`, and the others share five); the weekly
 `.github/workflows/tlc-heavy.yml` runs each HEAVY cfg but the RELEASE in a
 job of its own, and simulates each RELEASE cfg; the release runs every
-RELEASE cfg to its end. A red weekly run opens an issue naming the failing
+RELEASE cfg to its end (`.github/workflows/tlc-release.yml`, in stages; or
+`tlc-matrix.py release` on a bigger machine). A red weekly run opens an issue naming the failing
 cfgs, or comments on the one still open (`tools/tlc-heavy-issue.sh`).
+
+A stage of `tlc-release.yml` is 20,000 s of TLC; the next one goes on from its
+checkpoint, for the pieces with no verdict yet (`tools/tlc-release.py`). TLC
+draws a fingerprint polynomial at every start and does not compare it with
+the checkpoint's: with another one, each state seen before counts as new, so
+the tool hands on the first stage's. `quorum_rest.cfg` is cut by its starts
+as well, into 114 pieces: `quorum_rest_part.tla` says which piece a start is
+in, each piece is closed under renaming the devices, and the pieces' starts
+must add up to the whole's 732. One piece of `quorum_rest_oneclaim_buggy.cfg`
+is run beside them and must fail.
 
 ## Adding a new spec
 
