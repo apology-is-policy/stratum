@@ -179,6 +179,9 @@ new on this path keeps to it, or a stop frees it from under the worker.
 
 `stm_stratumd_test_one_descriptor` chooses the second arm on a host, which
 is how `tests/test_9p_socket.c` runs it.
+A worker that a stop left in its read ends when its client goes, and looks
+at the pool's test hooks on the way out. So the hooks are published
+atomically, and a test that stops a daemon gives them in a static table.
 
 ### Signal-mask discipline (R113 P1-1, load-bearing)
 

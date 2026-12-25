@@ -429,10 +429,11 @@ static bool stall_force_dispatch(void *arg) { (void)arg; return true; }
 
 static void stall_install(stall_ctl *c)
 {
-    stm_fs_pool_test_hooks h = { .pre_handle     = stall_pre_handle,
-                                 .force_dispatch = stall_force_dispatch,
-                                 .on_flush_wait  = stall_on_flush_wait,
-                                 .arg            = c };
+    static stm_fs_pool_test_hooks h;
+    h = (stm_fs_pool_test_hooks){ .pre_handle     = stall_pre_handle,
+                                  .force_dispatch = stall_force_dispatch,
+                                  .on_flush_wait  = stall_on_flush_wait,
+                                  .arg            = c };
     stm_fs_pool_set_test_hooks(&h);
 }
 
@@ -450,8 +451,9 @@ static void bstall_phase_b(uint8_t type, uint16_t tag, void *arg)
 static void bstall_install(stall_ctl *c)
 {
     stm_9p_server_set_test_hooks(bstall_phase_b, c);
-    stm_fs_pool_test_hooks h = { .force_dispatch = stall_force_dispatch,
-                                 .arg            = c };
+    static stm_fs_pool_test_hooks h;
+    h = (stm_fs_pool_test_hooks){ .force_dispatch = stall_force_dispatch,
+                                  .arg            = c };
     stm_fs_pool_set_test_hooks(&h);
 }
 
@@ -1618,11 +1620,12 @@ static void ord_install(order_ctl *c, uint32_t park)
     pthread_mutex_init(&c->mu, NULL);
     pthread_cond_init(&c->cv, NULL);
     c->park = park;
-    stm_fs_pool_test_hooks h = { .pre_handle     = ord_pre_handle,
-                                 .on_fatal       = ord_fatal,
-                                 .force_dispatch = stall_force_dispatch,
-                                 .on_order_wait  = ord_wait_hook,
-                                 .arg            = c };
+    static stm_fs_pool_test_hooks h;
+    h = (stm_fs_pool_test_hooks){ .pre_handle     = ord_pre_handle,
+                                  .on_fatal       = ord_fatal,
+                                  .force_dispatch = stall_force_dispatch,
+                                  .on_order_wait  = ord_wait_hook,
+                                  .arg            = c };
     stm_fs_pool_set_test_hooks(&h);
 }
 
