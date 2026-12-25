@@ -135,8 +135,9 @@ actually accept()'ing) — they're NOT part of the deployment surface.
 5. If /ctl/ enabled: bind /ctl/ listen socket on a second pthread
    (stm_stratumd_accept_ctl_loop worker).
 6. Run stm_stratumd_accept_loop on the calling thread (FS socket).
-7. On stop_flag: shutdown(2) both listen fds → join the /ctl/ accept
-   worker → stm_ctl_destroy (BLOCKS on worker_cv until every
+7. On stop_flag: end the FS connections (stratumd_conns_finish) →
+   shutdown(2) both listen fds → join the /ctl/ accept worker → end
+   the /ctl/ connections → stm_ctl_destroy (BLOCKS on worker_cv until every
    per-conn worker has decremented worker_count) → stm_scrub_close
    → stm_fs_unmount.
 ```
@@ -150,6 +151,34 @@ one connection. The accept loop never blocks on serve.
 Pre-PARALLEL-1 the /ctl/ socket was one-connection-at-a-time
 (`serve_one → accept → serve_one`); P9.5-PARALLEL-1 retired that. The
 FS socket has always been concurrent-accept.
+
+### How a stop ends the connections
+
+`stratumd_conns_finish` ends every connection of one accept loop once
+that loop has ended. On return no worker touches the fs, the ctl or the
+policy again, so they can be torn down.
+
+- **Where a connection can be dup'd** (a host): its reading side is shut,
+  so its worker ends at its next read, after the request in hand. Past
+  `STRATUMD_STOP_GRACE_MS` (2 s) the writing side is shut as well.
+- **Where it has one descriptor** (Thylacine): nothing wakes a worker that
+  waits in a read, so none is woken. Each connection has a word of state
+  (`struct stratumd_conn`): the requests in hand, the threads at work, and
+  two marks. A stop sets `CONN_STOPPING`, after which no request is taken
+  up; waits up to the grace for the requests in hand; sets `CONN_CUT`,
+  after which no work is begun; waits for the work begun, however long it
+  takes; and then ends the 9P server of each connection itself
+  (`stratumd_conns_take`).
+
+The rule for a worker, serial loop and pool alike: a request is in hand
+from `stratumd_req_begin`, once its size is read, to `stratumd_req_end`,
+once its answer is written, and the server, the fs, the ctl and the policy
+are touched only between `stratumd_work_begin` and `stratumd_work_end`.
+A `false` from either begin means that the connection is over. Anything
+new on this path keeps to it, or a stop frees it from under the worker.
+
+`stm_stratumd_test_one_descriptor` chooses the second arm on a host, which
+is how `tests/test_9p_socket.c` runs it.
 
 ### Signal-mask discipline (R113 P1-1, load-bearing)
 

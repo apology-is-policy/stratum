@@ -213,7 +213,7 @@ static void *serve_thread(void *arg)
                                             STM_9P_MSIZE_DEFAULT, &c->srv);
     if (crc != STM_OK) { c->rc = crc; close(c->fd); c->fd = -1; return NULL; }
     c->rc = stm_fs_pool_serve(c->fd, c->srv, c->workers,
-                                 getuid(), /*user_policy=*/NULL);
+                                 getuid(), /*user_policy=*/NULL, /*conn=*/NULL);
     stm_9p_server_destroy(c->srv);
     c->srv = NULL;
     /* Mirror serve_client's teardown order (pool -> destroy -> close):
