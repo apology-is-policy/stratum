@@ -2309,6 +2309,69 @@ STM_TEST(sync_cf4b_inject_fail_then_retry) {
     unlink(g_tmp_path);
 }
 
+/* The same with a change for every tree and a dataset's engine open: whichever
+ * tree the device failed at, the engines are let go, and the next commit on the
+ * same handle takes them all. */
+STM_TEST(sync_a_commit_that_failed_at_any_tree_is_made_again) {
+    enum { MOST = 120 };
+    make_tmp("any_tree");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+    make_fresh_pool(d, &a, &s, &pool);
+    STM_ASSERT_OK(stm_sync_commit(s));
+
+    static uint64_t ino[MOST];
+    uint32_t k = 0, lost = 0;
+    for (bool failed = true; failed; k++) {
+        STM_ASSERT(k < MOST);
+        const uint8_t hash[STM_CAS_HASH_LEN] = { 0x21, (uint8_t)k };
+        uint64_t snap = 0, block = 0;
+        char name[16];
+        snprintf(name, sizeof name, "s%u", k);
+        STM_ASSERT_OK(stm_inode_alloc(stm_sync_inode_index(s), 1, 0100644, 1000,
+                                      1000, &ino[k]));
+        STM_ASSERT_OK(stm_snapshot_create(stm_sync_snapshot_index(s), 1, name, 0,
+                                          0, NULL, 0, &snap));
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &block));
+        STM_ASSERT_OK(stm_cas_insert(stm_sync_cas_index(s), hash, &block, 1,
+                                     4096, 0));
+
+        stm_bdev_inject_fail_after(d, (int64_t)k + 1);
+        stm_status cs = stm_sync_commit(s);
+        stm_bdev_inject_fail_after(d, 0);
+        failed = cs != STM_OK;
+        if (!failed) break;
+        cs = stm_sync_commit(s);
+        if (cs != STM_OK) {
+            if (cs != STM_EIO) stm_test_info("operation %u: %s", k + 1u, stm_strerror(cs));
+            STM_ASSERT_ERR(cs, STM_EIO);            /* the barrier */
+            lost++;
+            stm_bdev_flush_loss_known(d);
+            STM_ASSERT_OK(stm_sync_commit(s));
+        }
+    }
+    stm_test_info("%u operations", k);
+    STM_ASSERT_EQ(lost, 1u);
+    STM_ASSERT_TRUE(k > 8u);
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+
+    d = open_fresh_device();
+    STM_ASSERT_OK(stm_alloc_open_blank(d, &a));
+    pool = make_test_pool(d);
+    STM_ASSERT_OK(stm_sync_open(pool, a, make_wk(), NULL, NULL, &s));
+    for (uint32_t i = 0; i <= k; i++) {
+        const uint8_t hash[STM_CAS_HASH_LEN] = { 0x21, (uint8_t)i };
+        struct stm_inode_value v = { 0 };
+        stm_cas_record c;
+        STM_ASSERT_OK(stm_inode_lookup(stm_sync_inode_index(s), 1, ino[i], &v));
+        STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(s), hash, &c));
+    }
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 
 typedef struct {
     uint64_t at[512];           /* where the device was written */

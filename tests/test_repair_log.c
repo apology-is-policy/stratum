@@ -405,6 +405,23 @@ STM_TEST(repair_log_refuses_a_counter_set_back) {
     rl_end(&e);
 }
 
+/* What was refused is not this log's tree: a commit after it writes the log's own
+ * events and no other. */
+STM_TEST(repair_log_that_refused_a_tree_is_an_empty_one) {
+    rl_env e;
+    rl_begin(&e, "refused");
+    for (uint64_t i = 0; i < 3u; i++) rl_emit(&e, i);
+    STM_ASSERT_TRUE(rl_commit(&e));
+    e.next_seq = 1u;
+    STM_ASSERT_ERR(rl_mount(&e), STM_ECORRUPT);
+    rl_emit(&e, 0);
+    STM_ASSERT_TRUE(rl_commit(&e));
+    STM_ASSERT_EQ(e.next_seq, 1u);
+    STM_ASSERT_OK(rl_mount(&e));
+    rl_holds(&e, 1);
+    rl_end(&e);
+}
+
 /* The counter is the uberblock's word, not the number of the events: one further on
  * stays there, through a commit without an event too, and the next event has it. */
 STM_TEST(repair_log_keeps_a_counter_further_on) {

@@ -1629,8 +1629,9 @@ STM_TEST(dataset_persist_commit_load_roundtrip) {
     dsp_reopen(&d, &b);
     stm_dataset_index *idx2 = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx2));
-    STM_ASSERT_OK(stm_dataset_index_set_storage(idx2, d, b));
+    /* The key first this time: either may come first. */
     STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
+    STM_ASSERT_OK(stm_dataset_index_set_storage(idx2, d, b));
     STM_ASSERT_OK(dsp_load(idx2, root_paddr, 1u, root_csum));
 
     /* Count: root + alpha + gamma = 3 (beta destroyed). */
@@ -1693,6 +1694,48 @@ STM_TEST(dataset_persist_commit_load_roundtrip) {
     STM_ASSERT_EQ(v, 4096u);  /* gamma inherits alpha's local 4096 */
 
     stm_dataset_index_close(idx2);
+    stm_bootstrap_close(b);
+    stm_bdev_close(d);
+    unlink(dsp_tmp_path);
+}
+
+/* Without the memory to note what changed, the next commit compares every record
+ * with the tree. A destroyed dataset has none, and its slot is still there. */
+STM_TEST(dataset_persist_writes_all_but_the_destroyed) {
+    dsp_make_tmp("all");
+    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
+    dsp_open_fresh(&d, &b);
+    stm_dataset_index *idx = NULL;
+    STM_ASSERT_OK(stm_dataset_index_create(10, &idx));
+    STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
+    uint64_t id[3], paddr = 0;
+    uint8_t csum[32];
+    static const char *const name[3] = { "one", "two", "three" };
+    for (int i = 0; i < 3; i++)
+        STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID, name[i],
+                                               &id[i]));
+    STM_ASSERT_OK(dsp_commit(idx, 1u, &paddr, csum));
+
+    stm_tree_image_fail_alloc_for_test(0);
+    STM_ASSERT_OK(stm_dataset_destroy(idx, id[1]));
+    STM_ASSERT_OK(stm_dataset_rename(idx, id[2], "third"));
+    stm_tree_image_fail_alloc_for_test(-1);
+    STM_ASSERT_OK(dsp_commit(idx, 3u, &paddr, csum));
+    stm_dataset_index_close(idx);
+
+    STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
+    STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
+    STM_ASSERT_OK(dsp_load(idx, paddr, 3u, csum));
+    size_t n = 0;
+    stm_dataset_entry e;
+    STM_ASSERT_OK(stm_dataset_count(idx, &n));
+    STM_ASSERT_EQ(n, (size_t)3);                    /* with the pool's root */
+    STM_ASSERT_ERR(stm_dataset_lookup(idx, id[1], &e), STM_ENOENT);
+    STM_ASSERT_OK(stm_dataset_lookup(idx, id[2], &e));
+    STM_ASSERT_TRUE(e.name_len == 5u && memcmp(e.name, "third", 5) == 0);
+    stm_dataset_index_close(idx);
     stm_bootstrap_close(b);
     stm_bdev_close(d);
     unlink(dsp_tmp_path);

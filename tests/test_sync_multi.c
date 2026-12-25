@@ -1218,6 +1218,55 @@ static void teardown_mirror_pool(stm_bdev *bds[NDEV],
     unlink_paths();
 }
 
+/* The bitmap on each device's medium is the one the commit's trees stand in. A
+ * mount goes over the trees and would mend an older one, but it serves the pool
+ * also when that pass does not come to its end. And each commit gives back what
+ * the one before it freed: the same change made again leaves no more waiting. */
+STM_TEST(sync_multi_a_commit_writes_each_devices_bitmap) {
+    stm_bdev *bds[NDEV];
+    stm_alloc *as[NDEV];
+    stm_pool *pool = NULL;
+    stm_sync *s = NULL;
+    uint64_t held[NDEV], was[NDEV], waits[NDEV] = { 0 };
+    stm_bootstrap_stats st;
+    mirror_pool_unsaved(2, "bitmaps", bds, as, &pool, &s);
+    for (size_t i = 0; i < NDEV; i++) {
+        STM_ASSERT_OK(stm_bootstrap_stats_get(stm_alloc_bootstrap(as[i]), &st));
+        was[i] = st.allocated_nodes;
+    }
+    for (int round = 0; round < 8; round++) {
+        for (size_t i = 0; i < NDEV; i++) {
+            uint64_t p = 0;
+            STM_ASSERT_OK(stm_alloc_reserve(as[i], 4u, 0, &p));
+        }
+        STM_ASSERT_OK(stm_sync_commit(s));
+        for (size_t i = 0; i < NDEV; i++) {
+            STM_ASSERT_OK(stm_bootstrap_stats_get(stm_alloc_bootstrap(as[i]), &st));
+            STM_ASSERT_TRUE(round < 4 || st.pending_nodes == waits[i]);
+            waits[i] = st.pending_nodes;
+        }
+    }
+    STM_ASSERT_TRUE(waits[1] > 0);
+    for (size_t i = 0; i < NDEV; i++) {
+        STM_ASSERT_OK(stm_bootstrap_stats_get(stm_alloc_bootstrap(as[i]), &st));
+        held[i] = st.allocated_nodes;
+        STM_ASSERT_TRUE(held[i] > was[i]);
+    }
+    teardown_mirror_pool_keep(bds, as, pool, s);
+
+    open_bdevs(bds);
+    for (size_t i = 0; i < NDEV; i++) {
+        stm_bootstrap *b = NULL;
+        STM_ASSERT_OK(stm_bootstrap_open(bds[i], &b));
+        STM_ASSERT_OK(stm_bootstrap_stats_get(b, &st));
+        STM_ASSERT_EQ(st.allocated_nodes, held[i]);
+        STM_ASSERT_FALSE(stm_bootstrap_bitmap_unconfirmed(b));
+        stm_bootstrap_close(b);
+    }
+    close_bdevs(bds);
+    unlink_paths();
+}
+
 /* The dirty reservation holds on every attached device: a reserve one
  * device cannot hold takes nothing on any, and a device attached later
  * carries what is held. */

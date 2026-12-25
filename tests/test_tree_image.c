@@ -431,6 +431,22 @@ static int ti_kid(const uint8_t bptr[STM_BTNODE_CHILD_BPTR_SIZE], uint32_t i,
     return 0;
 }
 
+typedef struct {
+    uint8_t key[STM_TREE_IMAGE_KEY_MAX], value[TI_VAL_MAX];
+    size_t  key_len, value_len;
+} ti_last;
+
+static int ti_keep_last(const void *key, size_t key_len, const void *value,
+                        size_t value_len, void *ctx)
+{
+    ti_last *l = ctx;
+    STM_ASSERT(key_len <= sizeof l->key && value_len <= sizeof l->value);
+    memcpy(l->key, key, l->key_len = key_len);
+    if (value_len) memcpy(l->value, value, value_len);
+    l->value_len = value_len;
+    return 0;
+}
+
 static int ti_tally(const void *key, size_t key_len, const void *value,
                     size_t value_len, void *ctx)
 {
@@ -470,16 +486,28 @@ STM_TEST(tree_image_load_wants_each_key_above_the_last) {
     STM_ASSERT_EQ(info.kind, STM_BTNODE_KIND_LEAF);
     const stm_tree_image_root twin = ti_node_write(&e, first.gen, leaf);
 
-    for (uint32_t how = 0; how < 3u; how++) {
+    /* And a leaf that holds its last key alone. */
+    static ti_last last;
+    STM_ASSERT_OK(stm_btnode_leaf_decode(leaf, sizeof leaf, &info, ti_keep_last,
+                                         &last));
+    const stm_btnode_entry again = { .key = last.key, .key_len = last.key_len,
+                                     .value = last.value,
+                                     .value_len = last.value_len };
+    STM_ASSERT_OK(stm_btnode_leaf_encode(&again, 1, info.gen, info.tree_id,
+                                         leaf, sizeof leaf));
+    const stm_tree_image_root echo = ti_node_write(&e, first.gen, leaf);
+
+    for (uint32_t how = 0; how < 4u; how++) {
         memcpy(forged, root, sizeof forged);
         if (how == 1u) {
             memcpy(forged + k.at[0], root + k.at[1], KID);
             memcpy(forged + k.at[1], root + k.at[0], KID);
-        } else if (how == 2u) {
-            v = stm_store_le64(twin.paddr);
+        } else if (how >= 2u) {
+            const stm_tree_image_root *of = how == 2u ? &twin : &echo;
+            v = stm_store_le64(of->paddr);
             memcpy(forged + k.at[1], root + k.at[0], KID);
             memcpy(forged + k.at[1], v.v, 8);
-            memcpy(forged + k.at[1] + 16, twin.csum, 32);
+            memcpy(forged + k.at[1] + 16, of->csum, 32);
         }
         const stm_tree_image_root at = ti_node_write(&e, e.named.gen, forged);
         stm_tree_image im;
