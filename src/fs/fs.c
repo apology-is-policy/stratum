@@ -8807,18 +8807,23 @@ static bool fs_sweep_after(stm_fs *fs, uint64_t ds, stm_status s,
     if (!iidx || (!sw.full && !stm_inode_left_any(iidx))) return false;
     sw.epoch = fs_admit_epoch(fs);
     unsigned went = 0, stayed = 0, seen = 0;
+    char tr[600]; size_t tn = 0; tr[0] = 0;
+#define TR(...) do { if (tn < sizeof tr - 80) tn += (size_t)snprintf(tr + tn, sizeof tr - tn, __VA_ARGS__); } while (0)
     while (sw.full ? went < FS_SWEEP_FULL && stayed < FS_SWEEP_FULL
                    : seen < FS_SWEEP_EACH) {
         uint64_t ino = 0;
         stm_rwlock_rdlock(&fs->global);         /* for its scans */
         stm_status ls = stm_inode_left_next(iidx, ds, &sw, &ino);
         stm_rwlock_unlock(&fs->global);
+        TR(" [next %d ino %llu %s from %llu tick %llu", (int)ls, (unsigned long long)ino, sw.take ? "own" : "other",
+           (unsigned long long)sw.from, (unsigned long long)sw.tick);
         if (ls != STM_OK || ino == 0u) break;
         const bool commit = sw.full || !sw.added;
         const uint64_t epoch = fs_admit_epoch(fs);
         stm_status fr = fs_free_orphan(fs, ds, ino, NULL, commit);
         const bool stays = fs_free_stays(fr);
         const bool gone = !stays && fr != STM_EBUSY;    /* now, or before */
+        TR(" free %d]", (int)fr);
         stm_inode_left_settle(iidx, &sw,
                               gone     ? STM_INODE_LEFT_GONE
                               : !stays ? STM_INODE_LEFT_PASSED
@@ -8829,6 +8834,9 @@ static bool fs_sweep_after(stm_fs *fs, uint64_t ds, stm_status s,
         stayed += stays;
         went += gone;
     }
+    if (sw.full)
+        fprintf(stderr, "DIAG sweep: freed before %llu now %llu, pending %llu, went %u stayed %u:%s\n", (unsigned long long)freed,
+                (unsigned long long)stm_inode_left_freed(iidx), (unsigned long long)stm_sync_pending_free_blocks(fs->sync), went, stayed, tr);
     return sw.full && stm_inode_left_freed(iidx) != freed;
 }
 
@@ -9202,9 +9210,20 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
 {
     uint64_t by = *due;
     *due = 0;
-    if (by == 0u) return false;
-    if (stm_sync_pending_free_blocks(fs->sync) == 0 && !fs_lists_owe(fs))
-        return fs_other_committed(fs, since);
+    if (by == 0u) {
+        fprintf(stderr, "DIAG spent: pending %llu\n", (unsigned long long)stm_sync_pending_free_blocks(fs->sync));
+        return false;
+    }
+    if (stm_sync_pending_free_blocks(fs->sync) == 0 && !fs_lists_owe(fs)) {
+        const bool other = fs_other_committed(fs, since);
+        if (!other) {
+            stm_rwlock_rdlock(&fs->txn);
+            const bool later = fs_other_committed(fs, since);
+            stm_rwlock_unlock(&fs->txn);
+            fprintf(stderr, "DIAG nothing pending: a commit was under way %d\n", later);
+        }
+        return other;
+    }
     /* C-2-F2-audit F1: DRAIN-FIRST. stm_sync_commit persists the inode
      * index, so committing while the dirty buffer holds a transitioned
      * inode's bytes would make the kind=EXTENT flip durable WITHOUT its
