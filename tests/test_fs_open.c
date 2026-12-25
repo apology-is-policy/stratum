@@ -1894,28 +1894,63 @@ STM_TEST(fs_a_write_finds_the_room_that_buffered_bytes_hold) {
     }
 }
 
-/* Peers' bytes that cannot be written out go on being buffered, and an op refused
- * for room is told so: it runs no round, whose own drain would fail and wedge. */
+/* Peers' bytes that cannot be written out go on being buffered, and every op refused
+ * for room is told so, by whichever way it writes: nothing commits over them, and
+ * the fs goes on. The first flush frees one file's old blocks, which are due for
+ * the ops after it. */
 STM_TEST(fs_a_write_refused_over_bytes_that_cannot_be_written_wedges_nothing) {
     enum { MIB = 1024 * 1024 };
     static const uint8_t b[FO_SMALL];
     fo x = fo_up_sized("fo_unwritten", 8u * (uint64_t)MIB, 48u * (uint64_t)MIB);
     stm_sync *s = stm_fs_sync_for_test(x.fs);
+    uint64_t f[FO_SMALLS], mine[2] = { 0 };
+    fo_smalls(&x, f);
+    STM_ASSERT_OK(fo_create(&x, x.root, "mine0", &mine[0]));
+    STM_ASSERT_OK(fo_create(&x, x.root, "mine1", &mine[1]));
+    fo_all_but(&x, 4u * (size_t)FO_SMALL);
+    unsigned n = 0;
+    for (; !fo_full(&x); n++) {
+        STM_ASSERT_TRUE(n < (unsigned)FO_SMALLS - 1u);
+        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f[n], 0, b, sizeof b));
+    }
+    const uint64_t gen = stm_sync_current_gen(s);
+    STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), 0u);
+    stm_fs_fail_drains_after_for_test(x.fs, STM_EBACKEND, 1u);  /* one goes */
+    STM_ASSERT_ERR(stm_fs_write(x.fs, x.ds, mine[0], 0, b, sizeof b), STM_ENOSPC);
+    STM_ASSERT_TRUE(stm_sync_pending_free_blocks(s) != 0u);
+    STM_ASSERT_TRUE(stm_sync_dirty_reserved(s) != 0u);
+    STM_ASSERT_ERR(stm_fs_write(x.fs, x.ds, mine[1], 0, b, sizeof b), STM_ENOSPC);
+    STM_ASSERT_ERR(stm_fs_write(x.fs, x.ds, f[n], 0, b, sizeof b), STM_ENOSPC);
+    STM_ASSERT_EQ(stm_sync_current_gen(s), gen);
+    stm_fs_fail_drains_for_test(x.fs, STM_OK);
+    STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, mine[0], 0, b, sizeof b));
+    STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, mine[1], 0, b, sizeof b));
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    fo_down(&x);
+}
+
+/* A flush gives back a range's charge as it goes: where it fails half way there may
+ * be room, and the op it was for finds it. */
+STM_TEST(fs_a_write_finds_the_room_a_flush_that_failed_made) {
+    enum { MIB = 1024 * 1024, GOES = 12 };
+    static const uint8_t b[FO_SMALL];
+    fo x = fo_up_sized("fo_half_flush", 8u * (uint64_t)MIB, 48u * (uint64_t)MIB);
+    stm_sync *s = stm_fs_sync_for_test(x.fs);
     uint64_t f[FO_SMALLS], mine = 0;
     fo_smalls(&x, f);
     STM_ASSERT_OK(fo_create(&x, x.root, "mine", &mine));
     fo_all_but(&x, 4u * (size_t)FO_SMALL);
-    for (unsigned i = 0; !fo_full(&x); i++) {
-        STM_ASSERT_TRUE(i < (unsigned)FO_SMALLS);
-        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f[i], 0, b, sizeof b));
+    unsigned n = 0;
+    for (; !fo_full(&x); n++) {
+        STM_ASSERT_TRUE(n < 64u);
+        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f[0], (n + 1u) * (uint64_t)MIB, b,
+                                   4096u));
     }
-    STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), 0u);
-    stm_fs_fail_drains_after_for_test(x.fs, STM_EBACKEND, 1u);  /* one goes */
-    STM_ASSERT_ERR(stm_fs_write(x.fs, x.ds, mine, 0, b, sizeof b), STM_ENOSPC);
-    STM_ASSERT_TRUE(stm_sync_pending_free_blocks(s) != 0u);
+    STM_ASSERT_TRUE(n > (unsigned)GOES);
+    stm_fs_fail_drains_after_for_test(x.fs, STM_EBACKEND, GOES);
+    STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, mine, 0, b, sizeof b));
     STM_ASSERT_TRUE(stm_sync_dirty_reserved(s) != 0u);
     stm_fs_fail_drains_for_test(x.fs, STM_OK);
-    STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, mine, 0, b, sizeof b));
     STM_ASSERT_OK(stm_fs_commit(x.fs));
     fo_down(&x);
 }
