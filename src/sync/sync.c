@@ -15315,14 +15315,14 @@ static bool scrub_dek_locked(stm_sync *s, const stm_extent_record *rec,
     return true;
 }
 
-/* Whether two records are one write: the same blocks, generation,
- * length, key and origin. Blocks reused by a later write come back
- * under a new generation. */
+/* Whether two records are one write: the same blocks, generation, serial,
+ * length, key and origin. */
 static bool scrub_same_write(const stm_extent_record *a,
                              const stm_extent_record *b)
 {
     if (a->kind != b->kind || a->n_replicas != b->n_replicas ||
-        a->gen != b->gen || a->len != b->len || a->key_id != b->key_id ||
+        a->gen != b->gen || a->serial != b->serial ||
+        a->len != b->len || a->key_id != b->key_id ||
         a->origin_dataset_id != b->origin_dataset_id ||
         a->origin_ino != b->origin_ino || a->origin_off != b->origin_off)
         return false;

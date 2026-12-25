@@ -91,6 +91,13 @@ void stm_extent_fail_next_put_for_test(stm_extent_index *idx,
                                        unsigned put_n, stm_status fail);
 
 /*
+ * Put `rec` as it is, past the checks a write or a reflink makes of it: what
+ * the encoder refuses is still refused.
+ */
+stm_status stm_extent_put_for_test(stm_extent_index *idx,
+                                   const stm_extent_record *rec);
+
+/*
  * Make the next stm_extent_count_for_ino answer `fail` in place of its
  * count. One-shot; STM_OK disarms.
  */
