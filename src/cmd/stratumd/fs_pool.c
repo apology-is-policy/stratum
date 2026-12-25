@@ -28,6 +28,8 @@
  * taking write_mu). Workers broadcast slot_cv on every completion —
  * the reader waits there for admission space, flush completion, and
  * the Tversion barrier; work_cv wakes workers on admission/teardown.
+ * stratumd_req_end may take the lock of the daemon's connections (serve.c),
+ * so it is under mu and never the other way round.
  *
  * Every handler is finite-duration (stm_fs_lock is non-blocking), so
  * every wait here terminates once the in-flight ops complete.
@@ -44,6 +46,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,12 +56,19 @@
 /* Test hooks.                                                            */
 /* ────────────────────────────────────────────────────────────────────── */
 
-static stm_fs_pool_test_hooks g_test_hooks; /* zero-init: no hooks */
+static const stm_fs_pool_test_hooks g_no_hooks;
+static _Atomic(const stm_fs_pool_test_hooks *) g_test_hooks = &g_no_hooks;
 
 void stm_fs_pool_set_test_hooks(const stm_fs_pool_test_hooks *hooks)
 {
-    if (hooks) g_test_hooks = *hooks;
-    else       memset(&g_test_hooks, 0, sizeof g_test_hooks);
+    atomic_store_explicit(&g_test_hooks, hooks ? hooks : &g_no_hooks,
+                          memory_order_release);
+}
+
+/* One table for the whole of a call: another may be set beside it. */
+static inline const stm_fs_pool_test_hooks *test_hooks(void)
+{
+    return atomic_load_explicit(&g_test_hooks, memory_order_acquire);
 }
 
 /* ────────────────────────────────────────────────────────────────────── */
@@ -108,6 +118,7 @@ typedef struct {
     /* Stable after init. */
     int             fd;
     stm_9p_server  *srv;
+    stratumd_conn  *conn;       /* each slot in use is a request in hand */
     pthread_mutex_t write_mu;
 
     /* Reader-owned msize mirror. s->msize mutates ONLY under the
@@ -140,11 +151,23 @@ static void pool_latch_dead_locked(fs_pool *p, stm_status rc)
     if (!p->dead) {
         p->dead     = true;
         p->fatal_rc = rc;
-        if (g_test_hooks.on_fatal)
-            g_test_hooks.on_fatal(g_test_hooks.arg, rc);
+        const stm_fs_pool_test_hooks *h = test_hooks();
+        if (h->on_fatal) h->on_fatal(h->arg, rc);
     }
     pthread_cond_broadcast(&p->work_cv);
     pthread_cond_broadcast(&p->slot_cv);
+}
+
+/* A slot's request is answered, flushed or given up. Caller holds mu. */
+static void pool_slot_done_locked(fs_pool *p, pool_slot *sl)
+{
+    free(sl->req);
+    sl->req       = NULL;
+    sl->state     = SLOT_FREE;
+    sl->cancelled = false;
+    p->n_inflight--;
+    pthread_cond_broadcast(&p->slot_cv);
+    stratumd_req_end(p->conn);
 }
 
 /* ────────────────────────────────────────────────────────────────────── */
@@ -173,9 +196,9 @@ static bool pool_older_clunk_locked(const fs_pool *p, uint64_t seq)
 /* Wait for them. False: the connection has died. */
 static bool pool_await_older_clunks(fs_pool *p, const pool_slot *sl)
 {
+    const stm_fs_pool_test_hooks *h = test_hooks();
     pool_lock(p);
-    if (g_test_hooks.on_order_wait)
-        g_test_hooks.on_order_wait(g_test_hooks.arg, sl->tag);
+    if (h->on_order_wait) h->on_order_wait(h->arg, sl->tag);
     while (pool_older_clunk_locked(p, sl->seq))
         pthread_cond_wait(&p->slot_cv, &p->mu);
     const bool alive = !p->dead;
@@ -242,12 +265,7 @@ static void *pool_worker_main(void *arg)
             /* Flushed while queued (Rflush already sent — the op must
              * never execute, CF2-I2), or the connection died (abandon:
              * no execution, no reply). */
-            free(sl->req);
-            sl->req   = NULL;
-            sl->state = SLOT_FREE;
-            sl->cancelled = false;
-            p->n_inflight--;
-            pthread_cond_broadcast(&p->slot_cv);
+            pool_slot_done_locked(p, sl);
             continue;
         }
 
@@ -263,25 +281,27 @@ static void *pool_worker_main(void *arg)
                  * dead — the client would otherwise hang on the tag. */
                 pool_lock(p);
                 pool_latch_dead_locked(p, STM_ENOMEM);
-                free(sl->req);
-                sl->req   = NULL;
-                sl->state = SLOT_FREE;
-                sl->cancelled = false;
-                p->n_inflight--;
-                pthread_cond_broadcast(&p->slot_cv);
+                pool_slot_done_locked(p, sl);
                 continue;   /* holding mu */
             }
             resp     = nr;
             resp_cap = need;
         }
 
-        if (g_test_hooks.pre_handle)
-            g_test_hooks.pre_handle(g_test_hooks.arg, sl->tag, sl->type);
+        if (!stratumd_work_begin(p->conn)) {
+            pool_lock(p);
+            pool_latch_dead_locked(p, STM_EIO);
+            pool_slot_done_locked(p, sl);
+            continue;   /* holding mu */
+        }
+        const stm_fs_pool_test_hooks *h = test_hooks();
+        if (h->pre_handle) h->pre_handle(h->arg, sl->tag, sl->type);
 
         {
             uint32_t   rlen = 0;
             stm_status hrc  = pool_handle(p, sl, behind, resp, resp_cap,
                                           &rlen);
+            stratumd_work_end(p->conn);
             pool_lock(p);
             bool send = false;
             if (hrc != STM_OK || rlen == 0u) {
@@ -318,12 +338,7 @@ static void *pool_worker_main(void *arg)
                 if (wrc != 0)
                     pool_latch_dead_locked(p, STM_EIO);
             }
-            free(sl->req);
-            sl->req   = NULL;
-            sl->state = SLOT_FREE;
-            sl->cancelled = false;
-            p->n_inflight--;
-            pthread_cond_broadcast(&p->slot_cv);
+            pool_slot_done_locked(p, sl);
         }
         /* loop continues holding mu */
     }
@@ -539,8 +554,8 @@ static int pool_handle_flush(fs_pool *p, const uint8_t *frame,
             /* It ran, or is running: its reply goes out, and the
              * Rflush below waits for the slot to drain so it follows
              * that reply (CF2-I2). */
-            if (g_test_hooks.on_flush_wait)
-                g_test_hooks.on_flush_wait(g_test_hooks.arg, oldtag);
+            const stm_fs_pool_test_hooks *h = test_hooks();
+            if (h->on_flush_wait) h->on_flush_wait(h->arg, oldtag);
             while (sl->state != SLOT_FREE && !p->dead)
                 pthread_cond_wait(&p->slot_cv, &p->mu);
         }
@@ -585,8 +600,16 @@ static int pool_handle_version(fs_pool *p, const uint8_t *frame,
      * the only thread touching srv. */
     uint8_t  vresp[256];
     uint32_t vlen = 0;
+    if (!stratumd_work_begin(p->conn)) {
+        pool_lock(p);
+        pool_latch_dead_locked(p, STM_EIO);
+        pool_unlock(p);
+        return -1;
+    }
     stm_status hrc = stm_9p_server_handle(p->srv, frame, frame_len,
                                             vresp, sizeof vresp, &vlen);
+    const uint32_t msize = stm_9p_server_msize(p->srv);
+    stratumd_work_end(p->conn);
     if (hrc != STM_OK || vlen == 0u) {
         pool_lock(p);
         pool_latch_dead_locked(p, (hrc == STM_OK) ? STM_EPROTOCOL : hrc);
@@ -601,7 +624,7 @@ static int pool_handle_version(fs_pool *p, const uint8_t *frame,
     }
 
     pool_lock(p);
-    p->resp_need = stm_9p_server_msize(p->srv);
+    p->resp_need = msize;
     pool_unlock(p);
     return 0;
 }
@@ -613,7 +636,8 @@ static int pool_handle_version(fs_pool *p, const uint8_t *frame,
 stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
                                uint32_t workers,
                                uid_t peer_uid,
-                               const struct stm_ds_policy_table *user_policy)
+                               const struct stm_ds_policy_table *user_policy,
+                               stratumd_conn *conn)
 {
     if (fd < 0 || !srv || workers < 2u) return STM_EINVAL;
     if (workers > STM_FS_POOL_WORKERS_MAX)
@@ -624,7 +648,10 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
 
     p->fd        = fd;
     p->srv       = srv;
+    p->conn      = conn;
+    if (!stratumd_work_begin(conn)) { free(p); return STM_OK; }
     p->resp_need = stm_9p_server_msize(srv);   /* MSIZE_MIN pre-Tversion */
+    stratumd_work_end(conn);
 
     if (pthread_mutex_init(&p->mu, NULL) != 0) { free(p); return STM_ENOMEM; }
     if (pthread_cond_init(&p->work_cv, NULL) != 0) {
@@ -681,6 +708,10 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
 
     uint8_t inline_resp[4096];
     bool    clean_eof = false;
+    bool    stopped   = false;
+    /* The reader's own hold on a stop, from the size of a request until no other
+     * is buffered behind it: what was read together is answered together. */
+    bool    in_hand   = false;
 
     /* RC-4b adaptive dispatch: the reader-owned response buffer for
      * inline-executed data ops (grown to the msize mirror on demand —
@@ -695,6 +726,10 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
         pool_unlock(p);
         if (dead) break;
 
+        if (in_hand && rb.end - rb.pos < 4u) {
+            stratumd_req_end(conn);
+            in_hand = false;
+        }
         int r = pool_rdbuf_ensure(p, &rb, 4u);
         if (r == 1) { clean_eof = true; break; }
         if (r != 0) {
@@ -703,6 +738,9 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
             pool_unlock(p);
             break;
         }
+
+        if (!in_hand && !stratumd_req_begin(conn)) { stopped = true; break; }
+        in_hand = true;
 
         uint32_t size = stratumd_decode_le32(rb.b + rb.pos);
 
@@ -768,13 +806,21 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
         /* Pre-dispatch Tattach policy gate (TLY-A2-impl-1), exactly as
          * the serial loop applies it — a refusal replies inline and
          * never reaches the dispatcher. */
-        {
+        if (type == STM_9P_TATTACH) {
             uint32_t rlen = 0;
+            if (!stratumd_work_begin(conn)) {
+                free(frame);
+                pool_lock(p);
+                pool_latch_dead_locked(p, STM_EIO);
+                pool_unlock(p);
+                break;
+            }
             bool refused = stratumd_check_tattach(frame, size, peer_uid,
                                                     user_policy,
                                                     inline_resp,
                                                     sizeof inline_resp,
                                                     &rlen);
+            stratumd_work_end(conn);
             if (refused) {
                 free(frame);
                 if (pool_write_inline(p, inline_resp, rlen) != 0) {
@@ -837,9 +883,9 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
          * signal that restores dispatch: buffered bytes mean the
          * client has pipelined, so this op overlaps with the burst
          * behind it. */
+        const stm_fs_pool_test_hooks *h = test_hooks();
         if (p->n_inflight == 0 && !next_pending && !p->dead
-            && !(g_test_hooks.force_dispatch
-                 && g_test_hooks.force_dispatch(g_test_hooks.arg))) {
+            && !(h->force_dispatch && h->force_dispatch(h->arg))) {
             uint32_t need = p->resp_need;
             pool_unlock(p);
 
@@ -848,13 +894,20 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
                 if (nr) { ilr = nr; ilr_cap = need; }
             }
             if (ilr_cap >= need) {
-                if (g_test_hooks.pre_handle)
-                    g_test_hooks.pre_handle(g_test_hooks.arg, tag, type);
+                if (!stratumd_work_begin(conn)) {
+                    free(frame);
+                    pool_lock(p);
+                    pool_latch_dead_locked(p, STM_EIO);
+                    pool_unlock(p);
+                    break;
+                }
+                if (h->pre_handle) h->pre_handle(h->arg, tag, type);
 
                 uint32_t   rlen = 0;
                 stm_status hrc  = stm_9p_server_handle(p->srv, frame, size,
                                                          ilr, ilr_cap,
                                                          &rlen);
+                stratumd_work_end(conn);
                 free(frame);
                 if (hrc != STM_OK || rlen == 0u) {
                     /* Fatal per the handler contract — identical to the
@@ -914,6 +967,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
         sl->req           = frame;
         sl->req_len       = size;
         sl->seq           = ++p->admitted;
+        stratumd_req_share(conn);
 
         p->ring[(p->ring_head + p->n_queued) % STM_FS_POOL_SLOTS] =
             (uint16_t)(sl - p->slots);
@@ -925,7 +979,9 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
         pool_unlock(p);
     }
 
-    /* Teardown (CF2-I8). Clean EOF drains — queued + executing ops
+    if (in_hand) stratumd_req_end(conn);
+
+    /* Teardown (CF2-I8). Clean EOF and a stop drain — queued + executing ops
      * complete and their replies are written (a client may half-close
      * its send side and still read); error paths abandon the queue. */
     pool_lock(p);
@@ -946,7 +1002,7 @@ stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
 
     stm_status rc = STM_OK;
     if (p->dead) rc = p->fatal_rc;
-    else if (!clean_eof) rc = STM_EIO;
+    else if (!clean_eof && !stopped) rc = STM_EIO;
 
     free(rb.b);
     free(ilr);
