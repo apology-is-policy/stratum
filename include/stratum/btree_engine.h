@@ -510,7 +510,8 @@ stm_status stm_btree_engine_cut_unreadable(stm_btree_engine *eng,
  * (stm_btree_engine_commit_unproven): only a device that is there takes one. It reads the
  * internal nodes, and no leaf but those. One that reads again is in the tree, and what is
  * under it waits for the next commit, for it is in nobody's count. Fewer than `most` in
- * both together, on STM_OK: what is left was found since, or is under a node that was.
+ * both together, on STM_OK: what is left was found since, or is under a node that was, or
+ * under one that read again just now.
  */
 STM_MUST_USE
 stm_status stm_btree_engine_cut_left_out(stm_btree_engine *eng, uint64_t most,

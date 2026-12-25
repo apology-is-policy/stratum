@@ -2683,6 +2683,45 @@ STM_TEST(snap_a_device_that_comes_and_goes_is_told_only_twice_in_a_row) {
     }
 }
 
+/* In a pool of several devices the one of the lists may miss commit after commit. A step
+ * that has nothing to look at for it is told, each time: an op that waits for room would
+ * go round for ever. The commit that it takes is the end of that. */
+STM_TEST(snap_a_find_whose_device_takes_no_commit_is_no_step) {
+    sl_fix f = sl_open("untaken");
+    uint64_t a = 0, freed = 9u, gen = 91u;
+    bool go = false;
+    stm_tree_image_root root, next;
+    stm_snapshot_lists_stats st;
+    t_given g = { 0 };
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+    for (uint32_t k = 1; k <= 1000u; k++)
+        STM_ASSERT_OK(stm_snapshot_index_overwrite_block(f.idx, 1, k, 5u, 11u, &go));
+    STM_ASSERT_OK(spp_commit_root(f.idx, 90u, &root));
+    const sl_nodes l = sl_entries_nodes(&f);
+    STM_ASSERT_OK(sl_again(&f, &root));
+    for (int found = 0; found < 2; found++) {
+        /* What was found in this very epoch waits for its first commit as any does. */
+        if (found) STM_ASSERT_EQ(sl_away(&f, &l, a), 1u);
+        STM_ASSERT_OK(stm_snapshot_collect(f.idx, 100u, &T_GIVEN_OPS, &g, &freed));
+        for (unsigned i = 0; i < 3u; i++) {
+            STM_ASSERT_OK(stm_snapshot_index_flush(f.idx, gen++, &next));
+            STM_ASSERT_OK(stm_snapshot_index_finalize(f.idx, false));
+            STM_ASSERT_EQ(stm_snapshot_index_wants_commit(f.idx), found != 0);
+            STM_ASSERT_EQ(stm_snapshot_collect(f.idx, 100u, &T_GIVEN_OPS, &g, &freed),
+                          found ? STM_EAGAIN : STM_OK);
+        }
+    }
+    STM_ASSERT_OK(spp_commit_root(f.idx, gen++, &next));
+    STM_ASSERT_OK(stm_snapshot_collect(f.idx, 100u, &T_GIVEN_OPS, &g, &freed));
+    stm_snapshot_index_lists_stats(f.idx, &st);
+    STM_ASSERT_TRUE(st.again == 1u && st.unread == 0u);
+    STM_ASSERT_OK(spp_commit_root(f.idx, gen++, &next));
+    STM_ASSERT_OK(stm_snapshot_collect(f.idx, 100u, &T_GIVEN_OPS, &g, &freed));
+    STM_ASSERT_FALSE(stm_snapshot_index_owes(f.idx));
+    t_given_free(&g);
+    sl_close(&f);
+}
+
 /* Past a damaged leaf a step looks for more among the next 4,096 entries, and no further:
  * a list may have millions. The leaf before the damaged one gives back what it has. */
 STM_TEST(snap_a_step_looks_only_so_far_past_damage) {

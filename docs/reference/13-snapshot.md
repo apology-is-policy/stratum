@@ -603,7 +603,7 @@ its bytes are whole. The count is in the bootstrap stats as restored_nodes.
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_snapshot` | 76 | Lifecycle (create / delete / hold / release w/ all error paths); concurrent stress on per-dataset + same-dataset chains; SnapIdMonotonic / BirthTxgMonotonic / HoldPreventsDelete / TreeRootImmutable / ChainTxgOrdered / ChainAcyclic; persist roundtrip including persisted holds + ABSENT slots; idempotent commit; tamper detection (csum/key); next_id + current_txg seeding from on-disk + UB; the captured root triple; the store of the dead: who names a dropped block, steps and their cursor, a rollback's pass, an entry refused, a damaged node, lists far past any leaf. |
+| `test_snapshot` | 77 | Lifecycle (create / delete / hold / release w/ all error paths); concurrent stress on per-dataset + same-dataset chains; SnapIdMonotonic / BirthTxgMonotonic / HoldPreventsDelete / TreeRootImmutable / ChainTxgOrdered / ChainAcyclic; persist roundtrip including persisted holds + ABSENT slots; idempotent commit; tamper detection (csum/key); next_id + current_txg seeding from on-disk + UB; the captured root triple; the store of the dead: who names a dropped block, steps and their cursor, a rollback's pass, an entry refused, a damaged node, lists far past any leaf. |
 | `test_fs_snapshot_lists` | 34 | Nodes and blocks of real files under snapshots, deletes and rollbacks, over mounts. |
 | `test_fs_snapshot_steps` | 21 | Steps over commits, a mount and a crash; an operation out of room takes what is owed; snapshots against a plain model. |
 | `test_fs_snapshot_capacity` | 3 | What once stopped at 256 entries. |

@@ -248,7 +248,8 @@ stm_status stm_snapshot_delete(stm_snapshot_index *idx, uint64_t snapshot_id);
  * step after the next commit, and only if it does not read then: its entries are lost,
  * and the space of what they name with them. One that reads then is gone on with after
  * one more commit: until that, no step gives anything back. STM_EAGAIN: all that was
- * found read again, twice with nothing given back between: the device comes and goes.
+ * found read again, twice with nothing given back between: the device comes and goes. Or
+ * nothing could be looked at, for the device did not take the commit after the find.
  */
 #define STM_SNAP_COLLECT_PLACE  16u
 
@@ -261,9 +262,9 @@ stm_status stm_snapshot_collect(stm_snapshot_index *idx, uint64_t most,
  * damage of the lists was met and is still in them. */
 bool stm_snapshot_index_owes(const stm_snapshot_index *idx);
 
-/* Whether damage of the lists was found since the last commit. The next one has to
- * write, also with nothing to write: that a device took it is what the step after it
- * goes by. */
+/* Whether damage of the lists was found since the last commit their device took. The next
+ * one has to write, also with nothing to write: that the device took it is what the step
+ * after it goes by. */
 bool stm_snapshot_index_wants_commit(stm_snapshot_index *idx);
 
 /*

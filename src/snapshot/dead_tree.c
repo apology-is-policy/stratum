@@ -83,6 +83,7 @@ static void dt_drop_engine(stm_dead_tree *t)
     t->eng   = NULL;
     t->open  = false;
     t->nodes = false;
+    t->waits = false;
 }
 
 void stm_dead_tree_place(stm_dead_tree *t, stm_bootstrap *boot, stm_bdev *bdev,
@@ -484,6 +485,7 @@ stm_status stm_dead_tree_finalize(stm_dead_tree *t, bool took)
         if (s != STM_OK) return s;
     }
     t->grown = false;
+    t->waits = !took && stm_dead_tree_wants_commit(t);
     if (!t->open) return STM_OK;
     t->durable = t->next;
     t->open    = false;

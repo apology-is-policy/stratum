@@ -809,6 +809,9 @@ stm_status stm_snapshot_collect(stm_snapshot_index *idx, uint64_t most,
     }
     damage_told_locked(idx);
     if (went) idx->looked = false;
+    /* It looked at nothing, for the device did not take the commit after the finds, and
+     * may take none for long: that is no step either. */
+    if (!went && first == STM_OK && spent == 0u && idx->dead.waits) first = STM_EAGAIN;
     if (!went && first != STM_OK)
         atomic_fetch_add_explicit(&idx->failed, 1u, memory_order_relaxed);
     must_unlock(&idx->lock);

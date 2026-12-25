@@ -66,6 +66,8 @@ typedef struct stm_dead_tree {
     uint64_t              again;        /* nodes that read after all, since then */
     bool                  grown;        /* one did since the last commit, and what is
                                          * under it is in nobody's count until the next */
+    bool                  waits;        /* the last commit left finds that it does not
+                                         * prove: the device did not take it */
     /* Entries that cannot be, met by a reading that strikes nothing out: the next
      * mend's. No more are kept; what is over is met again at the next mount. */
     struct { uint8_t *key; size_t len; } bad[64];
@@ -127,15 +129,16 @@ typedef enum {
 /* Whether something damaged was found that is in the tree still: a node, or an entry
  * that cannot be. */
 bool stm_dead_tree_broken(const stm_dead_tree *t);
-/* Whether a node was found since the last commit: one that writes has to come before
- * the next mend, or no device was asked for anything between the two. */
+/* Whether a node was found since the last commit the device took: one that writes has to
+ * come before the next mend, or no device was asked for anything between the two. */
 bool stm_dead_tree_wants_commit(const stm_dead_tree *t);
 /* Whether a mend has something to look at now. */
 bool stm_dead_tree_mends(const stm_dead_tree *t);
 /* `most` of those at the most, the entries first: nothing else comes to one under a
- * present snapshot's deaths. An entry goes. A node found since the last commit stays,
- * and what the device answers is asked again after one: a node that reads now is in
- * the tree as before, and one that does not goes out of it. *spent: how many were
+ * present snapshot's deaths. An entry goes. A node found since that commit stays, and
+ * what the device answers is asked again after one: a node that reads now is in the tree
+ * as before, and one that does not goes out of it. Once one read again none is looked at
+ * before the next commit. *spent: how many were
  * looked at, *again: how many nodes of them read, both also on an error. */
 STM_MUST_USE
 stm_status stm_dead_tree_mend(stm_dead_tree *t, uint64_t most, uint64_t *spent,
