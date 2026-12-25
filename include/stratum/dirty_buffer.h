@@ -309,8 +309,8 @@ bool stm_dirty_buffer_view_holds(const stm_dirty_buffer_drain_view *view,
                                  uint64_t off);
 
 /*
- * From a drain callback that fails: what failed it would fail every other inode's
- * run too, each after as long. A drain of several inodes ends with this one.
+ * From a drain callback that fails: the other inodes' runs are not worth asking for,
+ * which may take as long each. A drain of several inodes ends with this one.
  */
 void stm_dirty_buffer_view_end_pass(const stm_dirty_buffer_drain_view *view);
 

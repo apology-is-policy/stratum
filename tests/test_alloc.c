@@ -1579,6 +1579,20 @@ STM_TEST(alloc_a_drain_finds_a_good_stretch_its_steps_jumped) {
         if (n > most) most = n;
     }
     STM_ASSERT_TRUE(most > 16u && most <= (unsigned)LAST_PLACES);
+    /* Also where the row began near the end, an earlier run's mark: it says nothing
+     * about the blocks in front. */
+    uint64_t gen = 2u * (uint64_t)FREE;
+    for (uint64_t first = (uint64_t)FREE - 30u; first < (uint64_t)FREE - 2u; first += 9u) {
+        for (uint64_t at = 0; at + (uint64_t)GOOD <= first; at += 7u) {
+            STM_ASSERT_OK(ta_commit(a, gen++));
+            stm_alloc_drain_cut(a);
+            STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, G),
+                                                 stm_paddr_make(0, G + first)));
+            stm_alloc_drain_landed(a);
+            STM_ASSERT_TRUE(ta_places_to(a, G + at, G + at + (uint64_t)GOOD) <=
+                            (unsigned)LAST_PLACES);
+        }
+    }
     stm_alloc_close(a);
     stm_bdev_close(d);
     unlink(g_tmp_path);

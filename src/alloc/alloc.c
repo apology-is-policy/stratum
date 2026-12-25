@@ -1714,7 +1714,9 @@ bool stm_alloc_drain_pass(stm_alloc *a, uint64_t from, uint64_t to)
     if (!a || stm_paddr_device(to) != a->device_id) return false;
     const uint64_t end = stm_paddr_offset(to);
     pthread_mutex_lock(&a->lock);
-    if (a->pass_row == 0u) {
+    /* A place before the row's first starts a row of its own: what the steps reached
+     * says nothing about the blocks in front of it. */
+    if (a->pass_row == 0u || end < a->pass_row) {
         a->pass_row    = end;
         a->pass_step   = 0u;
         a->pass_lapped = false;

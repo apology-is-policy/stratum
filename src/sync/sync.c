@@ -6462,6 +6462,17 @@ uint64_t stm_sync_dirty_reserved(stm_sync *s)
     return n;
 }
 
+bool stm_sync_dirty_fits(stm_sync *s)
+{
+    if (!s) return false;
+    bool fits = true;
+    pthread_mutex_lock(&s->lock);
+    for (size_t i = 0; fits && i < STM_POOL_DEVICES_MAX; i++)
+        if (s->allocs[i]) fits = stm_alloc_dirty_fits(s->allocs[i]);
+    pthread_mutex_unlock(&s->lock);
+    return fits;
+}
+
 void stm_sync_drain_begin(stm_sync *s)
 {
     if (!s) return;
@@ -9909,10 +9920,7 @@ static stm_status sync_write_reserve_locked(stm_sync *s, uint64_t dataset_id,
  * place before it writes there: where the pool could not lose the blocks and still
  * write the rest, and where one was lost in this generation already. A loss leaves an
  * entry in the allocator's tree for each piece, and so does a piece given back that
- * other writers fenced since. Those past a write's first took a whole free run each,
- * which the claims count; of the first ones, what the inserts claim beyond their
- * drains' need holds two. A drain that has lost two places therefore ends, or has the
- * entries admitted (fs_drain_goes_on). */
+ * other writers fenced since: the drain has them admitted (fs_drain_goes_on). */
 static bool sync_write_is_unsure(stm_sync *s, const sync_write_reservation *res)
 {
     if (!res->drain) return false;
