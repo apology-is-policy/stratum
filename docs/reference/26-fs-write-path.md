@@ -264,14 +264,18 @@ A device write that fails has used its nonce, so its blocks wait for a
 commit, while the bytes keep their whole charge. A pool that was full lost
 17 blocks for each 64 KiB run and each try, until the free blocks no longer
 held the charges and every commit answered `STM_ENOSPC` with the device long
-back. So a drain whose loss the free blocks could not bear tries its place
-with zeros first and loses nothing (`07-sb-sync.md`): a device that is gone
-for a while costs at most what the pool had to spare. The metadata claims
+back. So the first drain that loses its blocks is the last of its generation:
+those after it, and any whose loss the free blocks could not bear, try their
+place first and lose nothing (`07-sb-sync.md`,
+`fs_an_outage_costs_one_run_however_often_a_drain_fails`). The metadata claims
 are kept too: a drain that failed with none of the file's records changed
 gives its inode's IOU back what it spent (`fs_iou_unspent`), where each try
-used to claim it again. What can still use the room up is a device that takes
-the zeros and refuses the bytes after them, again and again, or memory that
-runs out between a write and its index step. The log names bytes that
+used to claim it again. The one run lost left an entry in the allocator's tree;
+an insert claims more than its drains need, which holds it. What can still use
+the room up is a device that takes the trial and refuses the bytes after it,
+again and again, or memory that runs out between a write and its index step;
+and where all 4 places a drain tries stay bad on a pool with nothing to spare,
+nothing commits until one of them takes a write. The log names bytes that
 cannot go out, once a generation (`write-held`, `22-ctl.md`), since no op's
 own answer says that nothing commits
 (`fs_buffered_bytes_go_out_after_a_device_refused_many_writes`).

@@ -4315,9 +4315,12 @@ static void fs_iou_unnote_locked(stm_fs *fs, const fs_ext_claim *x)
 }
 
 /* A drain spent `need` and then failed to write, keeping the run buffered. Where
- * no record changed, all of it is still admitted and none of it used: the next
- * drain spends the same again, however many fail. Else that one spends again,
- * short by at most what this one took. */
+ * no record changed, all of it is still admitted: the next drain spends the same
+ * again, however many fail. What those may use of it is the entry in the
+ * allocator's tree of blocks a write was tried of, which the drains after the
+ * first no longer spend (sync_write_is_unsure); that one is in what the inserts
+ * claimed beyond their need. Where a record changed, the next spends again, short
+ * by at most what this one took. */
 static void fs_iou_unspent(stm_fs *fs, const fs_ext_claim *need, bool changed)
 {
     pthread_mutex_lock(&fs->admit_mu);

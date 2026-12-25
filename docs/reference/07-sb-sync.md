@@ -946,14 +946,20 @@ before every piece, so a write refused for want of room, not of a run,
 takes no piece. A piece reserved but not yet written goes back free at
 once (`stm_alloc_unreserve_joining`); once a write of its ciphertext was
 tried, a rollback frees it to PENDING: its nonce, the address and the
-generation, is used. Where a drain cannot spare such a loss (the free
-blocks would no longer hold the dirty reservation,
-`stm_alloc_dirty_fits`), it makes sure of its place first
-(`sync_write_make_sure`): zeros go to every block of the reservation,
-which uses no nonce. A place that refuses them is held while the next is
-reserved, up to 4, and given back, the last first, so that each joins the
-free run it was cut from; one that stands between two that are taken
-stays PENDING. The pieces replace the old records in one index step
+generation, is used. Such a loss costs blocks until a commit, and an entry
+in the allocator's tree that no claim names. So a drain makes sure of its
+place first (`sync_write_is_unsure`) where the free blocks would no longer
+hold the dirty reservation (`stm_alloc_dirty_fits`), and for the rest of a
+generation in which a drain lost blocks: random bytes go to every block of
+the reservation (`sync_write_probe`), which uses no nonce; a thin or
+compressing store has room for zeros when it has none for ciphertext. A
+place that refuses them is held while the next is reserved, up to 4
+(`sync_write_make_sure`), and given back, the last first, so that each
+joins the free run it was cut from; one that stands between two that are
+taken stays PENDING. A promote inside the drain's cover asks for each of
+its parts before it writes the first, and moves on to no other place; nor
+does a try after one that found all 4 bad, for a cut behind them would make
+a free run that the admission did not count. The pieces replace the old records in one index step
 (`stm_extent_overwrite_pieces`, `14-extent.md`); a failure after the
 first record went answers `STM_EWEDGED` and the sync wedges.
 

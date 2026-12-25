@@ -1560,9 +1560,11 @@ static stm_status alloc_unreserve(stm_alloc *a, uint64_t paddr, bool drain,
         alloc_unlock(a);
         return STM_EINVAL;
     }
+    const uint64_t start = stm_paddr_offset(paddr);
+    size_t whole = 0;
+    while (whole < a->whole_n && a->whole_starts[whole] != start) whole++;
     if (joining) {
-        uint64_t start = stm_paddr_offset(paddr);
-        uint64_t end   = start + (uint64_t)length;
+        uint64_t end = start + (uint64_t)length;
         bool left = true, right = true;
         if (start > a->data_first_block)
             s = alloc_block_taken_locked(a, start - 1u, &left);
@@ -1572,10 +1574,7 @@ static stm_status alloc_unreserve(stm_alloc *a, uint64_t paddr, bool drain,
             alloc_unlock(a);
             return s;
         }
-        bool whole = false;
-        for (size_t i = 0; i < a->whole_n && !whole; i++)
-            whole = a->whole_starts[i] == start;
-        if (left && right && !whole) {
+        if (left && right && whole == a->whole_n) {
             alloc_unlock(a);
             return STM_EBUSY;
         }
@@ -1585,6 +1584,8 @@ static stm_status alloc_unreserve(stm_alloc *a, uint64_t paddr, bool drain,
         alloc_unlock(a);
         return s;
     }
+    /* A shorter range that starts here next is no whole run. */
+    if (whole < a->whole_n) a->whole_starts[whole] = a->whole_starts[--a->whole_n];
     a->allocated_blocks -= length;
     a->allocated_ranges -= 1;
     if (drain)
