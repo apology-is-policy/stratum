@@ -8760,42 +8760,13 @@ stm_status stm_sync_reconcile_status(stm_sync *s)
  * iff any present clone references the snap — the snap module then
  * refuses the delete with STM_EBUSY.
  *
- * Lock-order: caller holds snap_idx->lock; we acquire dataset_idx->lock
- * via stm_dataset_clones_count_for_snap. This cb takes the snap →
- * dataset direction.
- *
- * R158 P3-1 update: post-9.7-impl-2-routing, stm_sync_commit's
- * commit_engines_finalize takes the REVERSE direction
- * (dataset_idx → snap_idx via engine_store_free →
- * stm_snapshot_index_overwrite_bootstrap_block). The two paths are
- * inverse but cannot deadlock: both stm_sync_commit (via stm_fs_commit
- * and other public fs.c surfaces) AND stm_snapshot_delete (via
- * stm_fs_delete_snapshot) execute under fs->global EX, so they
- * serialize at the fs layer before either nested lock acquisition
- * runs. Future code that takes snap_idx->lock OR dataset_idx->lock
- * without holding fs->global EX MUST address the inversion explicitly
- * (e.g., adopt a canonical direction OR document a new serialization
- * gate). The natural-lock-order doctrine is no longer the whole story.
- *
- * R168 P3-5 update: post-9.7-impl-6d there is a THIRD acquisition
- * pattern. `sync_dataset_origin_snap_id_locked` (the data + cold
- * tier clone dispatch helper) is called under `s->lock` and briefly
- * takes + releases `dataset_idx->lock` (via stm_dataset_lookup);
- * the caller then calls `stm_snapshot_index_outside_view`, which briefly
- * takes + releases `snap_idx->lock`. The dataset
- * lock is released BEFORE the snap lock is acquired — the two
- * locks never overlap — so no NEW nested edge is introduced. The
- * pattern enumeration post-impl-6d is:
- *   (1) snap → dataset (NESTED) — sync_clone_check_cb
- *   (2) dataset → snap (NESTED) — commit_engines_finalize →
- *                                  engine_store_free
- *   (3) dataset (briefly) → snap (briefly) — non-nested; 6d data
- *                                            + cold tier clone
- *                                            dispatch
- * All three rely on `fs->global` EX serialization at the FS layer.
- * Future code that takes either lock without holding `fs->global`
- * EX MUST classify into one of these three patterns OR document a
- * new one. */
+ * Lock order: the snapshot index's lock and the dataset index's are never held
+ * together. The delete lets go of the first for this callback and looks at its
+ * snapshot again after it; a commit asks the snapshots about the nodes a tree
+ * let go of with the second let go (stm_dataset_index_commit_engines_flush);
+ * a drop of data takes them one after the other, under `s->lock`. What each of
+ * them read stays true meanwhile because creates, deletes, clones and commits
+ * exclude each other in the file system (fs->global, fs->txn). */
 typedef struct {
     uint64_t (*v)[2];          /* (clone id, origin snapshot id) */
     size_t   n, cap;
@@ -9212,11 +9183,8 @@ bool stm_sync_dcache_lookup_for_test(stm_sync *s,
  * under fs->global EX, and after it every op on the dataset answers
  * STM_ENOENT before it reaches a drop.
  *
- * A non-zero return is the explicit `snap_id` the engine's free
- * was given via `stm_engine_store_ctx::origin_snap_id` at engine
- * open time (impl-6c). The two paths read the SAME dataset entry
- * field, so the boot tier (engine_store_free) and the data/cold
- * tiers (this function's callers) stay in lockstep.
+ * The nodes of the clone's tree are asked for by the same field of the
+ * same entry (ds_take_node), so all three kinds go by one rule.
  *
  * Lock order: caller holds `s->lock`; this function acquires
  * `dataset_idx->lock` internally via `stm_dataset_lookup`. The

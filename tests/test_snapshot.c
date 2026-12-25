@@ -18,6 +18,7 @@
 #include "tharness.h"
 #include "test_cx.h"
 #include "snapshot_lists.h"
+#include "../src/snapshot/dead_tree.h"
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
 #include <stratum/crypto.h>
@@ -1567,6 +1568,29 @@ STM_TEST(snap_lists_abort_tells_what_is_lost) {
     stm_snapshot_index_abort(f.idx);
     STM_ASSERT_TRUE(stm_snapshot_index_lists_lost(f.idx));
     sl_close(&f);
+}
+
+/* Whoever takes an entry has just read it: one that is not there is damage. */
+STM_TEST(snap_dead_tree_gives_only_what_it_has) {
+    spp_make_tmp("take");
+    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
+    spp_open_fresh(&d, &b);
+    stm_dead_tree t = {0};
+    stm_dead_tree_place(&t, b, d, T_CX(SPP_KEY, SPP_POOL_UUID, SPP_DEVICE_UUID));
+    const stm_dead_entry one = { .kind = STM_DEAD_BLOCK, .dataset_id = 1, .died = 9u,
+                                 .born = 3u, .paddr = 77u, .count = 1u };
+    stm_dead_entry other = one;
+    other.born = 4u;
+    STM_ASSERT_ERR(stm_dead_tree_take(&t, &one), STM_ECORRUPT);
+    STM_ASSERT_OK(stm_dead_tree_put(&t, &one));
+    STM_ASSERT_ERR(stm_dead_tree_take(&t, &other), STM_ECORRUPT);
+    STM_ASSERT_OK(stm_dead_tree_take(&t, &one));
+    STM_ASSERT_ERR(stm_dead_tree_take(&t, &one), STM_ECORRUPT);
+    stm_dead_tree_close(&t);
+    stm_ebr_drain();
+    stm_bootstrap_close(b);
+    stm_bdev_close(d);
+    unlink(spp_tmp_path);
 }
 
 /* ---- Everything at once, against a list a child could keep. ---- */
