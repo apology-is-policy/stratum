@@ -2620,6 +2620,23 @@ void stm_inode_unpin(stm_inode_index *idx, stm_inode_handle *handle) {
     must_unlock(idx_lock(idx));
 }
 
+void stm_inode_pin_wait(stm_inode_index *idx, uint64_t dataset_id,
+                        uint64_t ino) {
+    if (!idx || dataset_id == 0u || ino == 0u) return;
+    must_lock(idx_lock(idx));
+    struct stm_inode_handle *h = handle_find_locked(idx, dataset_id, ino);
+    if (h) h->refcount++;
+    must_unlock(idx_lock(idx));
+    if (!h) return;
+    if (stm_rwlock_rdlock(&h->rw) == 0) {
+        stm_inode_unpin(idx, h);
+        return;
+    }
+    must_lock(idx_lock(idx));
+    handle_release_locked(idx, h);
+    must_unlock(idx_lock(idx));
+}
+
 /* P9.5-PARALLEL-3 impl-2: pin two inodes in canonical ascending
  * (dataset_id, ino) order. The caller passes them in arbitrary order;
  * the helper sorts internally, pins the lower one first, then the

@@ -8634,6 +8634,9 @@ static stm_status fs_free_orphan_try(stm_fs *fs, uint64_t dataset_id,
     stm_inode_handle *h = NULL;
     stm_status pp = stm_inode_pin(iidx, dataset_id, ino, &h);
     if (pp != STM_OK) {
+        /* Gone, and maybe not over: an op refused for room asks no more once
+         * the sweep that had it in hand says that it is freed. */
+        if (pp == STM_ENOENT) stm_inode_pin_wait(iidx, dataset_id, ino);
         fs_txn_unlock_global(fs, &tx);
         return pp;
     }
