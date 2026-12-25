@@ -250,10 +250,10 @@ Spec-to-code:
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_btree` | 9 | Single-threaded: insert / lookup / delete / scan; upsert semantics; stats; message-buffer flush through multi-level splits. |
+| `test_btree` | 11 | Single-threaded: insert / lookup / delete / scan; upsert semantics; stats; message-buffer flush through multi-level splits. |
 | `test_btree_mt` | ~10 | Wrapper sanity + concurrent-read / writer-exclusion stress. |
 | `test_btree_lf` | 26 | INSERT / DELETE / BASE delta chain; CAS contention; helping consolidation; multi-leaf concurrent stress; SPLIT 3-CAS protocol; MERGE 4-CAS protocol; MERGE-then-reinsert; rightmost-merge edge cases; bounded stress under TSan; observability accessors under EBR. The long stress variant runs `STM_BT_LF_LONG_SEC` seconds (default 2s; operators run hours). |
-| `test_btnode` | 20 | On-disk 4 KiB node encoding: leaf entry layout, internal pivot layout, common header, csum/AEAD-tag slot. |
+| `test_btnode` | 29 | On-disk 4 KiB node encoding: leaf entry layout, internal pivot layout, common header, csum/AEAD-tag slot. |
 | `test_btree_store` | 2 | The plaintext form is asked for by name and sealed is all else; a node opens only as it was sealed: key, place, generation, pool, device, and every byte of it. |
 
 

@@ -347,9 +347,13 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME check_test_tmp
              COMMAND ${Python3_EXECUTABLE}
                      ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check-test-tmp.py)
+    # The reference says how many tests a suite has.
+    add_test(NAME check_test_counts
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check-test-counts.py)
 else()
-    message(WARNING "python3 not found: test_dek_leases, check_rwlocks and "
-                    "check_test_tmp are not registered")
+    message(WARNING "python3 not found: test_dek_leases, check_rwlocks, "
+                    "check_test_tmp and check_test_counts are not registered")
 endif()
 
 # Every TIMEOUT above is the hang bound on a CPU with AES instructions and no

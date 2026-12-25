@@ -258,7 +258,7 @@ a created dataset claims one key, a destroyed one every key it has.
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_keyschema_tree` | 10 | The schema on the disk: grown past a node and back, with what a reconcile keeps and a commit frees; each kind of change alone in its commit, and what is refused writes nothing; damaged, misplaced and foreign nodes; entries no schema wrote; a commit out of space; more of the longest entries than two levels hold; keys and files after mounts, after a crash and after a retry at each write. |
+| `test_keyschema_tree` | 12 | The schema on the disk: grown past a node and back, with what a reconcile keeps and a commit frees; each kind of change alone in its commit, and what is refused writes nothing; damaged, misplaced and foreign nodes; entries no schema wrote; a commit out of space; more of the longest entries than two levels hold; keys and files after mounts, after a crash and after a retry at each write. |
 | `test_keyschema_rotate` | 18 | Full rotate / sweep / lookup lifecycle; multiple datasets coexisting; retired-blob not swappable into CURRENT slot (AD binding); sweep refuses until PRUNING; idempotent commit produces byte-identical bytes; tamper detection (wrong csum / wrong key / wrong pool_uuid in AD); `dataset_id == 0` rejected for rotate. |
 | `test_alloc_roots` + `test_sync_multi` | several | End-to-end integration: rotate at commit time; ub_key_schema header roundtrips; remount decodes schema; sync_get_dek pulls correct DEK after rotate. |
 
