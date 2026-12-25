@@ -125,12 +125,10 @@ stm_add_test(test_keyschema_tree test_keyschema_tree.c test_fs_common.c)
 stm_add_test(test_keyfile_passphrase test_keyfile_passphrase.c)
 stm_add_test(test_pool       test_pool.c)
 stm_add_test(test_sync_multi test_sync_multi.c)
-# Its cases format and open pools of up to five file devices: 16 s alone on
-# the macOS host the gate runs on, past 60 s under ctest -j4 there (59.6 s
-# for its first 70 cases), 3 s to 5 s in CI.
-# Mostly fsync wait: 90.7 s wall on 17 s of CPU alone on a loaded mac
-# (load average 17), past 180 s under ctest -j4 beside the other suites.
-set_tests_properties(test_sync_multi PROPERTIES TIMEOUT 360)
+# Its 207 cases format and open pools of up to five file devices. In CI 200 of
+# them took 92 s to 204 s plain and up to 374 s under gcc's thread sanitizer.
+# The limit is for a hang, so it stands well past that.
+set_tests_properties(test_sync_multi PROPERTIES TIMEOUT 900)
 stm_add_test(test_scrub      test_scrub.c)
 stm_add_test(test_dcache_concurrent test_dcache_concurrent.c)
 # Its hammer runs for as long as its writer does. Under a thread sanitizer in CI
