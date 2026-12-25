@@ -537,6 +537,29 @@ void       eng_cache_destroy(eng_cache *c);   /* frees entries, NOT nodes */
 eng_node  *eng_cache_get(const eng_cache *c, uint64_t paddr);
 stm_status eng_cache_put(eng_cache *c, uint64_t paddr, eng_node *node);
 
+/*
+ * Nodes of the durable tree kept for stm_btree_engine_leaves_in_range,
+ * which asks once a file an op writes: read from the device each time, a
+ * walk costs a decrypt per level. The table owns its nodes, copies apart
+ * from the in-memory tree; of a leaf (a root) it keeps an empty one. A
+ * durable node is named by its parent as (paddr, gen, csum) and never
+ * changes under that name, so an entry is right for ever. A commit that
+ * finalizes, an idle one too, drops them all: that bounds the memory to
+ * the engines asked since, and shows a node's damage again. A walk pins
+ * the nodes on its path (at most ENG_MAX_DEPTH + 1, fewer than the slots,
+ * so one is always free to replace). Under commit_mu.
+ */
+#define ENG_WALK_SLOTS 64u
+_Static_assert(ENG_WALK_SLOTS > ENG_MAX_DEPTH + 1u,
+               "a walk's own path must leave a slot to replace");
+
+typedef struct {
+    uint64_t  paddr, gen, used;             /* used: the last walk's tick */
+    uint8_t   csum[STM_BTNODE_CSUM_SIZE];
+    eng_node *node;                         /* NULL: empty */
+    uint32_t  pins;
+} eng_walk_slot;
+
 /* ========================================================================= */
 /* Pending commit — the flush -> finalize / abort window (engine.c).           */
 /* ========================================================================= */
@@ -664,6 +687,8 @@ struct stm_btree_engine {
     bool      has_durable_root;             /* false for a fresh tree */
 
     eng_cache   cache;
+    eng_walk_slot *walk;                    /* ENG_WALK_SLOTS, or NULL */
+    uint64_t       walk_tick;
     eng_pending pending;                    /* the flush -> finalize window */
 
     /* Spill chains orphaned by stm_btree_engine_delete since the last

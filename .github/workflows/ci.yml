@@ -19,7 +19,7 @@ on:
 
 jobs:
   build-linux:
-    name: Linux / ${{ matrix.compiler }} / ${{ matrix.sanitizer }}${{ matrix.mode == 'in-process' && ' / in-process' || '' }}
+    name: Linux / ${{ matrix.compiler }} / ${{ matrix.sanitizer }}${{ matrix.mode != 'isolated' && format(' / {0}', matrix.mode) || '' }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -34,6 +34,11 @@ jobs:
           - compiler: gcc
             sanitizer: asan
             mode: in-process
+          # The flags a daemon ships with (-O3 -DNDEBUG), which draw other
+          # warnings from gcc and leave out every assert().
+          - compiler: gcc
+            sanitizer: off
+            mode: release
     steps:
       - uses: actions/checkout@v4
 
@@ -84,6 +89,7 @@ jobs:
           CC: ${{ matrix.compiler }}
         run: |
           cmake -B build -S . -GNinja \
+              -DCMAKE_BUILD_TYPE=${{ matrix.mode == 'release' && 'Release' || '' }} \
               -DSTM_SANITIZE=${{ matrix.sanitizer }} \
               -DSTM_ENABLE_IOURING=ON \
               -DSTM_ENABLE_PQ=ON \

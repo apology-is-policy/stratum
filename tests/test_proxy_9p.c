@@ -429,7 +429,7 @@ STM_TEST(proxy_9p_e2e_refuses_aname_not_in_allowlist)
                                  (const uint8_t *)aname, strlen(aname));
     STM_ASSERT(n > 0);
 
-    uint8_t type; uint32_t ecode;
+    uint8_t type = 0; uint32_t ecode = 0;
     STM_ASSERT_EQ(send_tattach_and_get_type(fd, frame, n, &type, &ecode), 0);
     STM_ASSERT_EQ(type, STM_9P_RLERROR);
     STM_ASSERT_EQ((long long)ecode, 13LL); /* EACCES */
@@ -453,7 +453,7 @@ STM_TEST(proxy_9p_e2e_admits_matching_aname_forwards_to_coord)
                                  (const uint8_t *)aname, strlen(aname));
     STM_ASSERT(n > 0);
 
-    uint8_t type; uint32_t ecode;
+    uint8_t type = 0; uint32_t ecode = 0;
     STM_ASSERT_EQ(send_tattach_and_get_type(fd, frame, n, &type, &ecode), 0);
     /* The proxy admitted. Coord's canonical h_attach now owns the
      * decision: for a non-`/` non-`spec:` aname, v2.0 returns
@@ -486,7 +486,7 @@ STM_TEST(proxy_9p_e2e_empty_allowlist_admits_all_anames)
                                  (const uint8_t *)aname, strlen(aname));
     STM_ASSERT(n > 0);
 
-    uint8_t type; uint32_t ecode;
+    uint8_t type = 0; uint32_t ecode = 0;
     STM_ASSERT_EQ(send_tattach_and_get_type(fd, frame, n, &type, &ecode), 0);
     /* Same posture: not-EACCES means proxy forwarded. */
     if (type == STM_9P_RLERROR) {
@@ -519,7 +519,7 @@ STM_TEST(proxy_9p_e2e_coord_uid_match_admits)
                                  (const uint8_t *)aname, strlen(aname));
     STM_ASSERT(n > 0);
 
-    uint8_t type; uint32_t ecode;
+    uint8_t type = 0; uint32_t ecode = 0;
     STM_ASSERT_EQ(send_tattach_and_get_type(fd, frame, n, &type, &ecode), 0);
     /* Same posture as the existing admit test: not-EACCES means
      * the proxy forwarded after passing both the aname gate AND

@@ -920,8 +920,11 @@ uint64_t stm_btree_engine_leaf_bytes(size_t key_len, size_t value_len);
 
 /* The durable tree's leaves whose key interval meets [lo, hi], counted
  * up to `limit` (1 for an engine with no durable root: its root leaf).
- * Reads internal nodes only. Valid as a claim's `reach` until the next
- * commit finalizes; a claim carried past one must count each message. */
+ * Reads internal nodes, or the root when it is a leaf, each at most once
+ * between two commits while they fit its table: a node read since the
+ * last commit is answered from memory, so a device error or damage on it
+ * is reported again only after the next one finalizes. Valid as a claim's
+ * `reach` until then; a claim carried past one must count each message. */
 STM_MUST_USE
 stm_status stm_btree_engine_leaves_in_range(stm_btree_engine *eng,
                                              const void *lo, size_t lo_len,

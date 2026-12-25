@@ -1187,6 +1187,11 @@ static stm_status fs_admit_claims_locked(stm_fs *fs, const fs_claim_ent *src,
         if (!ents[k]) return STM_EINVAL;    /* entered above */
         keep[k] = *ents[k];
     }
+    fs_admit_eng *of[FS_ADMIT_ENG_MAX];     /* each claim's entry */
+    for (uint32_t i = 0; i < n + nx; i++) {
+        of[i] = fs_admit_find(fs, i < n ? src[i].ds : xs[i - n].ds);
+        if (!of[i]) return STM_EINVAL;
+    }
     fs_admit_ino *inos[FS_CLAIM_INO_MAX], ikeep[FS_CLAIM_INO_MAX];
     bool fresh[FS_CLAIM_INO_MAX];
     uint64_t keep_frag = fs->admit_frag, keep_xdrops = fs->admit_xdrops;
@@ -1195,11 +1200,11 @@ static stm_status fs_admit_claims_locked(stm_fs *fs, const fs_claim_ent *src,
     for (uint32_t i = 0; i < n; i++) {
         stm_btree_engine_claim c = src[i].c;
         if (stale_reach) c.reach = 0;
-        fs_engine_claim_add(&fs_admit_find(fs, src[i].ds)->claims, &c);
+        fs_engine_claim_add(&of[i]->claims, &c);
     }
     for (uint32_t i = 0; i < nx; i++) {
         const fs_ext_claim *x = &xs[i];
-        fs_admit_eng *e = fs_admit_find(fs, x->ds);
+        fs_admit_eng *e = of[n + i];
         fs_admit_ino *a = fs_admit_ino_get(fs, x, &fresh[i]);
         inos[i] = a;
         ikeep[i] = *a;
