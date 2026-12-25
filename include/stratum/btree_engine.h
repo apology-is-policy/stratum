@@ -506,9 +506,11 @@ stm_status stm_btree_engine_cut_unreadable(stm_btree_engine *eng,
  * The same for the damaged nodes found before the last commit, wherever they are. A
  * commit that wrote lies between the readings that found one and the one it goes for
  * where the caller lets none pass that writes nothing while some were found since
- * (stm_btree_engine_left_out): only a device that is there takes one. It reads the
- * internal nodes, and no leaf but those. Fewer than `most` in both together, on
- * STM_OK: what is left was found since, or is under a node that was.
+ * (stm_btree_engine_left_out), and says which the device of this tree did not take
+ * (stm_btree_engine_commit_unproven): only a device that is there takes one. It reads the
+ * internal nodes, and no leaf but those. One that reads again is in the tree, and what is
+ * under it waits for the next commit, for it is in nobody's count. Fewer than `most` in
+ * both together, on STM_OK: what is left was found since, or is under a node that was.
  */
 STM_MUST_USE
 stm_status stm_btree_engine_cut_left_out(stm_btree_engine *eng, uint64_t most,
@@ -849,6 +851,11 @@ stm_status stm_btree_engine_commit_offer(stm_btree_engine *eng,
  */
 STM_MUST_USE
 stm_status stm_btree_engine_commit_finalize(stm_btree_engine *eng);
+
+/* Before that finalize, by an owner of several devices: the one this tree is on did not
+ * take the commit, others did. What was found damaged since the one before is then not
+ * cut after it (stm_btree_engine_cut_left_out). */
+void stm_btree_engine_commit_unproven(stm_btree_engine *eng);
 
 /*
  * Three-phase commit, abort — the crash-revert path. Discards the root

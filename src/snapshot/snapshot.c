@@ -790,12 +790,12 @@ stm_status stm_snapshot_collect(stm_snapshot_index *idx, uint64_t most,
     /* What is under a node that reads again is in nobody's price until the next commit,
      * in whichever step or drop that was. */
     if (idx->dead.grown) left = 0;
-    if (again != 0u && !stm_dead_tree_mends(&idx->dead)) {
-        /* Each look at one of many brings those down. That the last of them read again
-         * counts as a step only once with nothing given back between, or a device that
-         * comes and goes would keep an op waiting. */
+    if (again != 0u) {
+        /* Each look at one of many brings those down, and counts as a step until the last
+         * of them read again. From then on, with nothing given back between, none does:
+         * a device that comes and goes would keep an op waiting. */
         if (idx->looked && first == STM_OK && spent == again) first = STM_EAGAIN;
-        idx->looked = true;
+        if (!stm_dead_tree_mends(&idx->dead)) idx->looked = true;
     }
     /* One that cannot go on does not stand in the way of the others. */
     for (size_t i = 0; i < idx->slots_len && left > 0; i++) {
@@ -1706,11 +1706,11 @@ stm_status stm_snapshot_index_flush(stm_snapshot_index *idx, uint64_t gen,
     return s;
 }
 
-stm_status stm_snapshot_index_finalize(stm_snapshot_index *idx) {
+stm_status stm_snapshot_index_finalize(stm_snapshot_index *idx, bool took) {
     if (!idx) return STM_EINVAL;
     must_lock(&idx->lock);
     stm_status s = stm_tree_image_finalize(&idx->image);
-    if (s == STM_OK) s = stm_dead_tree_finalize(&idx->dead);
+    if (s == STM_OK) s = stm_dead_tree_finalize(&idx->dead, took);
     must_unlock(&idx->lock);
     return s;
 }

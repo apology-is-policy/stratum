@@ -7,6 +7,7 @@
  */
 #include "tharness.h"
 #include "test_fs_common.h"
+#include "../src/snapshot/dead_tree.h"
 
 #include <stratum/dirent.h>
 #include <stratum/dirent_testing.h>
@@ -17,6 +18,8 @@
 #include <stratum/fs_testing.h>
 #include <stratum/inode.h>
 #include <stratum/inode_testing.h>
+#include <stratum/snapshot.h>
+#include <stratum/snapshot_testing.h>
 #include <stratum/sync.h>
 #include <stratum/sync_testing.h>
 #include <stratum/types.h>
@@ -2214,6 +2217,7 @@ typedef struct {
     uint64_t  gen, gen_now;     /* it was, it is */
     stm_status old_open, new_open;
     bool      open_new;
+    bool      unread;           /* a commit after the first, whose epoch does not read */
 } fo_steps;
 
 static stm_status fo_step_hook(uint64_t ino, void *arg)
@@ -2230,6 +2234,14 @@ static stm_status fo_step_hook(uint64_t ino, void *arg)
     t->old_open = stm_fs_open_ref(t->x->fs, t->x->ds, ino, t->gen, &v);
     if (t->open_new && t->steps == 1u)
         t->new_open = stm_fs_open_ref(t->x->fs, t->x->ds, ino, t->gen_now, &v);
+    if (t->unread && t->steps == 1u) {
+        stm_dead_tree *lists = stm_snapshot_dead_tree_for_test(
+            stm_sync_snapshot_index(stm_fs_sync_for_test(t->x->fs)));
+        lists->fail_debts = 100u;
+        STM_ASSERT_OK(stm_fs_commit(t->x->fs));
+        STM_ASSERT_TRUE(lists->fail_debts < 100u);
+        lists->fail_debts = 0u;
+    }
     return t->stop != 0u && t->steps == t->stop ? STM_EIO : STM_OK;
 }
 
@@ -2343,6 +2355,23 @@ STM_TEST(fs_a_crash_between_two_steps_leaves_an_orphan) {
     STM_ASSERT_OK(fo_create(&x, x.root, "next", NULL));
     STM_ASSERT_FALSE(fo_still(&x, t.ino));
     STM_ASSERT_EQ(fo_xattrs(&x, t.ino), (size_t)0);
+    fo_down(&x);
+}
+
+/* A commit between two steps, and the device away for the reading its epoch begins with:
+ * the next step reads again and goes on, or the rest would wait for a sweep. */
+STM_TEST(fs_a_step_reads_an_epoch_that_did_not_read_again) {
+    fo_steps t;
+    fo x = fo_big_up("fo_big_unread", FO_BY_UNLINK, &t);
+    t.x = &x;
+    t.unread = true;
+    stm_fs_set_orphan_step_hook_for_test(x.fs, fo_step_hook, &t);
+    STM_ASSERT_OK(fo_big_go(&x, FO_BY_UNLINK, t.ino));
+    STM_ASSERT_TRUE(t.steps >= 1u);
+    fo_assert_gone(&x, t.ino);
+    STM_ASSERT_EQ(fo_xattrs(&x, t.ino), (size_t)0);
+    STM_ASSERT_OK(fo_create(&x, x.root, "after", NULL));
+    STM_ASSERT_FALSE(stm_inode_left_any(fo_iidx(&x)));
     fo_down(&x);
 }
 

@@ -23,6 +23,7 @@
 
 #include "tharness.h"
 #include "test_cx.h"
+#include "../src/snapshot/dead_tree.h"
 
 #include <stratum/alloc.h>
 #include <stratum/block.h>
@@ -6744,6 +6745,111 @@ STM_TEST(sync_multi_removal_waits_for_a_failed_commits_retry) {
     rw_replace_leg("rwrp");
     rw_fresh_leg("rwfr", true);
     rw_fresh_leg("rwfrc", false);
+}
+
+typedef struct { uint64_t v[16]; size_t n; } lists_nodes;
+
+static int lists_node_cb(uint64_t paddr, void *ctx)
+{
+    lists_nodes *l = ctx;
+    STM_ASSERT_TRUE(l->n < 16u && stm_paddr_device(paddr) == 0u);
+    l->v[l->n++] = stm_paddr_offset(paddr) * 4096u;
+    return 0;
+}
+
+/* The commit after leaves of the lists were found damaged, taken by device 0 or by the
+ * others alone, and the one after that. With a change of the roster in it device 0 takes
+ * it or nobody does: it writes a node there. */
+static void lists_proof_leg(bool change, bool refuses)
+{
+    q4_paths("lists_proof");
+    stm_bdev *b[Q4] = {0};
+    q4_open(b);
+    stm_pool *p = q4_pool(b);
+    stm_alloc *a = NULL;
+    uint64_t du[2] = { 1, DEV_UUID_HI };
+    STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES, &a));
+    stm_sync *s = NULL;
+    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, 0, &s));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    stm_snapshot_index *idx = stm_sync_snapshot_index(s);
+    uint64_t snap = 0, since = 9u, entries = 0;
+    bool go = false;
+    const uint64_t at = stm_sync_current_gen(s);
+    STM_ASSERT_OK(stm_snapshot_create(idx, 1u, "s", 0, 0, NULL, at, &snap));
+    for (uint64_t k = 0; k < 1000u; k++)
+        STM_ASSERT_OK(stm_snapshot_index_overwrite_block(idx, 1u, 5000u + k, at - 1u, at,
+                                                         &go));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    drop_sync(&s);
+    drop_alloc(&a);
+    drop_pool(&p);
+
+    p = q4_pool(b);
+    STM_ASSERT_OK(stm_alloc_open_blank(b[0], &a));
+    STM_ASSERT_OK(stm_sync_open(p, a, make_wk(), NULL, NULL, &s));
+    STM_ASSERT_OK(stm_sync_commit(s));          /* a session's first always writes */
+    idx = stm_sync_snapshot_index(s);
+    stm_dead_tree *t = stm_snapshot_dead_tree_for_test(idx);
+    lists_nodes l = { .n = 0 };                 /* the root, and its leaves */
+    STM_ASSERT_OK(stm_dead_tree_walk_nodes(t, lists_node_cb, &l));
+    STM_ASSERT_TRUE(l.n >= 3u);
+    for (size_t i = 1; i < l.n; i++)
+        stm_bdev_inject_read_range(b[0], l.v[i], l.v[i] + 1u, -1, STM_EIO);
+    (void)stm_snapshot_rollback_measure(idx, snap, &entries);
+    STM_ASSERT_EQ(stm_btree_engine_left_out(t->eng, &since), 0u);
+    const uint64_t found = since;
+    STM_ASSERT_TRUE(found != 0u && found < l.n);
+
+    stm_bdev *b4 = NULL;
+    stm_alloc *a4 = NULL;
+    if (change) {
+        snprintf(g_q4_fifth, sizeof g_q4_fifth, "%s/stm_v2_sync_multi_lists_proof_%d_4.bin",
+                 stm_test_dir(), (int)getpid());
+        unlink(g_q4_fifth);
+        stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+        STM_ASSERT_OK(stm_bdev_open(g_q4_fifth, &bo, &b4));
+        STM_ASSERT_OK(stm_bdev_resize(b4, TEST_DEVICE_BYTES));
+        uint64_t du4[2] = { 5, DEV_UUID_HI };
+        STM_ASSERT_OK(stm_alloc_create(b4, POOL_UUID, du4, TEST_BOOTSTRAP_BYTES, &a4));
+        STM_ASSERT_OK(stm_alloc_set_device_id(a4, 4));
+        const stm_pool_device ad = {
+            .uuid = { 5, DEV_UUID_HI }, .size_bytes = TEST_DEVICE_BYTES,
+            .role = STM_DEV_ROLE_DATA, .class_ = STM_DEV_CLASS_SSD,
+            .state = STM_DEV_STATE_ONLINE, .bdev = b4,
+        };
+        STM_ASSERT_OK(stm_pool_add_device(p, &ad));
+        STM_ASSERT_OK(stm_sync_attach_alloc(s, 4, a4));
+    }
+    stm_bdev_inject_writes_read_only(b[0], refuses);
+    for (int n = 0; n < 2; n++) {
+        const uint64_t gen = stm_sync_current_gen(s);
+        STM_ASSERT_OK(stm_sync_commit(s));
+        /* The second of two that device 0 took has nothing to write, nor to prove. */
+        STM_ASSERT_EQ(stm_sync_current_gen(s) > gen, n == 0 || refuses);
+        const bool proven = n != 0 || !refuses;
+        STM_ASSERT_EQ(stm_btree_engine_left_out(t->eng, &since), proven ? found : 0u);
+        STM_ASSERT_EQ(since, proven ? 0u : found);
+        stm_bdev_inject_writes_read_only(b[0], false);
+    }
+    stm_bdev_inject_read_range_clear(b[0]);
+    drop_sync(&s);
+    drop_alloc(&a);
+    if (a4) stm_alloc_close(a4);
+    drop_pool(&p);
+    q4_close(b);
+    if (b4) stm_bdev_close(b4);
+    if (change) unlink(g_q4_fifth);
+    q4_unlink();
+}
+
+/* The lists lie on device 0. A commit that a quorum of the other devices acknowledged
+ * says nothing of it, also where its flush answers without the medium: what was found
+ * damaged there stays until a commit it took itself. */
+STM_TEST(sync_multi_a_commit_device_0_did_not_take_proves_nothing_of_the_lists) {
+    lists_proof_leg(false, false);
+    lists_proof_leg(false, true);
+    lists_proof_leg(true, false);
 }
 
 /* Device d's newest uberblock: its gen, its slot count and its live count. */

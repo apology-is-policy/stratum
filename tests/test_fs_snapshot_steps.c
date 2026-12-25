@@ -901,6 +901,35 @@ STM_TEST(fs_an_epoch_that_did_not_read_is_read_again) {
     st_done(fs);
 }
 
+/* A rollback commits before it asks. Where the reading its epoch begins with fails, it
+ * reads once more, and goes on or is told. */
+STM_TEST(fs_a_rollback_reads_an_epoch_that_did_not_read_again) {
+    stm_fs_mount_opts mopts;
+    stm_fs *fs = st_mount("snapstep_rbepoch", 64u * ST_MIB, 16u * ST_MIB, &mopts);
+    if (!fs) return;
+    uint64_t snap = 0;
+    st_files(fs, 1, 20u, 0xa1);
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+    st_files(fs, 1, 20u, 0xa2);
+    stm_dead_tree *t = stm_snapshot_dead_tree_for_test(
+        stm_sync_snapshot_index(stm_fs_sync_for_test(fs)));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    t->fail_debts = 100u;
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    const uint32_t reads = 100u - t->fail_debts;
+    STM_ASSERT_TRUE(reads != 0u);
+    t->fail_debts = 100u;
+    STM_ASSERT_ERR(stm_fs_rollback_snapshot(fs, 1, snap, false), STM_EIO);
+    STM_ASSERT_EQ(100u - t->fail_debts, reads + 1u);
+    t->fail_debts = 0u;
+    st_files_are(fs, 1, 20u, 0xa2);
+    t->fail_debts = reads;
+    STM_ASSERT_OK(stm_fs_rollback_snapshot(fs, 1, snap, false));
+    STM_ASSERT_EQ(t->fail_debts, 0u);
+    st_files_are(fs, 1, 20u, 0xa1);
+    st_done(fs);
+}
+
 /* Two leaves of the list that do not read. The mount finds both, serves, and gives
  * nothing back it is not sure of. The first commit shows that the device is there, the
  * second takes them out, and what they held is lost as room only. The mount after that

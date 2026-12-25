@@ -687,7 +687,9 @@ struct stm_sync {
      * normalized) prototype of the last uberblock THIS SESSION durably
      * wrote. A commit whose would-be prototype is content-identical
      * (mod ub_gen/ub_txg/ub_final_gen — see
-     * ub_content_equal_masked) skips all I/O and gen advancement.
+     * ub_content_equal_masked) skips all I/O and gen advancement,
+     * but for one that a damaged node found since the last wants
+     * (stm_snapshot_index_wants_commit).
      * Invalid at open/create — the first commit of a session never
      * skips (reconstructing a comparable prototype from a scanned UB
      * would drag per-device identity + mount-claim gen complexity in
@@ -722,6 +724,9 @@ struct stm_sync {
      * on some device though the commit failed, and the images it names are kept
      * for the retry. */
     uint64_t          fin_begun;
+    /* The metadata primary has the uberblock written last; a quorum may stand
+     * without it. */
+    bool              primary_took;
     /* Of that reservation, by slot of the pool: the copies written first (a
      * set of labels, 0 for none tried; stm_sb_ub_write_half), kept for a
      * retry; whether this attempt wrote them, or found them on the medium;
@@ -1871,6 +1876,7 @@ static stm_status write_ub_to_all_devices(stm_sync *s,
     stm_status last_hard_err = STM_OK;   /* R14 P3-5: for diag propagation */
     uint16_t primary = 0;                /* the metadata primary */
     bool primary_short = false;
+    s->primary_took = false;
     (void)stm_alloc_get_device_id(s->alloc, &primary);
 
     /* Asked of every device before any is written. */
@@ -1915,6 +1921,7 @@ static stm_status write_ub_to_all_devices(stm_sync *s,
         stm_status sw = sync_put_copies(s, d, i, prototype_ub, slot, how);
         if (sw == STM_OK) {
             confirmed++;
+            if (i == primary) s->primary_took = true;
         } else if (sw == STM_EROFS) {
             /* RO mount: bdev refused the write. */
             ro_skipped++;
@@ -2102,6 +2109,7 @@ static stm_status sync_write_change(stm_sync *s, const sync_change *ch,
     stm_status last_hard_err = STM_OK;
     uint16_t primary = 0;
     bool primary_short = false;
+    s->primary_took = false;
     (void)stm_alloc_get_device_id(s->alloc, &primary);
 
     if (ch->kind == SYNC_CHANGE_ADD && final) {
@@ -2124,6 +2132,7 @@ static stm_status sync_write_change(stm_sync *s, const sync_change *ch,
         if (sw == STM_OK) {
             in_old++;
             in_new++;
+            if (i == primary) s->primary_took = true;
         } else {
             last_hard_err = sw;
             if (sw == STM_ERANGE && i == primary) primary_short = true;
@@ -5398,14 +5407,15 @@ static stm_status cas_auto_gc_sweep_locked(stm_sync *s);
 /* The trees that are images of what their indexes hold (tree_image.h). They
  * take a commit's last step together; each has its flush where its turn is.
  * A finalize can fail for memory, and each still gets its own: the first
- * failure is the one answered. */
-static stm_status sync_images_finalize(stm_sync *s)
+ * failure is the one answered. `took`: the metadata primary has the commit's final, a
+ * quorum without it says nothing of what lies there. */
+static stm_status sync_images_finalize(stm_sync *s, bool took)
 {
     const stm_status each[] = {
         stm_keyschema_finalize(s->keyschema),
         stm_alloc_roots_finalize(s->roots),
         stm_dataset_index_finalize(s->dataset_idx),
-        stm_snapshot_index_finalize(s->snap_idx),
+        stm_snapshot_index_finalize(s->snap_idx, took),
         stm_repair_log_index_finalize(s->repair_log),
         stm_cas_index_finalize(s->cas_idx),
     };
@@ -5936,7 +5946,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes)
     if (s->have_last_fin_ub && !sync_retry_pending(s) &&
         ub_content_equal_masked(&fin_prototype, &s->last_fin_ub) &&
         !stm_snapshot_index_wants_commit(s->snap_idx)) {
-        stm_status cfs = sync_images_finalize(s);
+        stm_status cfs = sync_images_finalize(s, false);
         stm_status efs = stm_dataset_index_commit_engines_finalize(s->dataset_idx);
         if (cfs == STM_OK) cfs = efs;
         if (cfs != STM_OK) sync_wedge_locked(s);
@@ -6069,7 +6079,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes)
      * reopens the engines fresh at the NEW roots. A crash in this
      * same window behaves identically (4b design §5.4 case c): new
      * trees intact, superseded nodes merely leaked. */
-    stm_status mfs = sync_images_finalize(s);
+    stm_status mfs = sync_images_finalize(s, s->primary_took);
     stm_status efs = stm_dataset_index_commit_engines_finalize(s->dataset_idx);
     if (mfs == STM_OK) mfs = efs;
     if (mfs != STM_OK) {

@@ -606,8 +606,10 @@ stm_status stm_snapshot_index_load(stm_snapshot_index *idx,
 STM_MUST_USE
 stm_status stm_snapshot_index_flush(stm_snapshot_index *idx, uint64_t gen,
                                        stm_tree_image_root *out);
+/* `took`: the device the lists are on has this commit's uberblock. One of several may
+ * have missed what a quorum of them acknowledged. */
 STM_MUST_USE
-stm_status stm_snapshot_index_finalize(stm_snapshot_index *idx);
+stm_status stm_snapshot_index_finalize(stm_snapshot_index *idx, bool took);
 void stm_snapshot_index_abort(stm_snapshot_index *idx);
 void stm_snapshot_index_keep(stm_snapshot_index *idx, bool durable);
 bool stm_snapshot_index_lists_lost(const stm_snapshot_index *idx);

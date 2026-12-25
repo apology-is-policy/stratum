@@ -746,7 +746,7 @@ static stm_status spp_commit_root(stm_snapshot_index *idx, uint64_t gen,
                                   stm_tree_image_root *root)
 {
     stm_status s = stm_snapshot_index_flush(idx, gen, root);
-    if (s == STM_OK) s = stm_snapshot_index_finalize(idx);
+    if (s == STM_OK) s = stm_snapshot_index_finalize(idx, true);
     if (s != STM_OK) return s;
     bool same = false;
     STM_ASSERT_OK(stm_snapshot_index_check(idx, &same));
@@ -2075,7 +2075,7 @@ STM_TEST(snap_a_reading_past_damage_gives_each_entry_once) {
     }
     stm_tree_image_root root;
     STM_ASSERT_OK(stm_dead_tree_flush(&t, 9u, &root));
-    STM_ASSERT_OK(stm_dead_tree_finalize(&t));
+    STM_ASSERT_OK(stm_dead_tree_finalize(&t, true));
     dt_nodes l = { .n = 0 };
     STM_ASSERT_OK(stm_dead_tree_walk_nodes(&t, dt_node_cb, &l));
     STM_ASSERT_TRUE(l.n >= 6u);
@@ -2344,10 +2344,12 @@ STM_TEST(snap_dead_tree_mends_as_much_as_it_is_asked) {
         STM_ASSERT_OK(sl_again(&f, &root));
         stm_dead_tree *t = stm_snapshot_dead_tree_for_test(f.idx);
         sl_hurt(&f, l.v[l.n - 1u], false, true);
-        sl_nodes seen = { .n = 0 };
-        STM_ASSERT_ERR(stm_snapshot_index_reconcile_mark(f.idx, sl_node_cb, &seen),
-                       STM_ECORRUPT);
-        STM_ASSERT_EQ(t->n_bad, (size_t)FORGED);
+        for (int once = 0; once < 2; once++) {      /* a second look notes none again */
+            sl_nodes seen = { .n = 0 };
+            STM_ASSERT_ERR(stm_snapshot_index_reconcile_mark(f.idx, sl_node_cb, &seen),
+                           STM_ECORRUPT);
+            STM_ASSERT_EQ(t->n_bad, (size_t)FORGED);
+        }
         uint64_t cut = 9u, again = 9u;
         bool found = false;
         stm_tree_image_root next;
@@ -2536,6 +2538,45 @@ STM_TEST(snap_an_outage_a_cache_hides_costs_no_entry) {
     sl_close(&f);
 }
 
+static int sl_entries_cb(uint64_t paddr, void *ctx)
+{
+    sl_node_cb(ctx, paddr, STM_BOOTSTRAP_NODE_BLOCKS);
+    return 0;
+}
+
+/* The nodes of the entries' tree: its root, then its leaves in order. */
+static sl_nodes sl_entries_nodes(sl_fix *f)
+{
+    sl_nodes l = { .n = 0 };
+    STM_ASSERT_OK(stm_btree_engine_walk_paddrs(
+        stm_snapshot_dead_tree_for_test(f->idx)->eng, sl_entries_cb, &l));
+    stm_btree_engine_debt d;
+    STM_ASSERT_OK(stm_dead_tree_debt(stm_snapshot_dead_tree_for_test(f->idx), &d));
+    STM_ASSERT_TRUE(l.n <= STM_BDEV_INJECT_READ_RANGES && d.leaves + 1u == l.n);
+    return l;
+}
+
+static void sl_all_away(sl_fix *f, const sl_nodes *l)
+{
+    for (size_t k = 0; k < l->n; k++) {
+        const uint64_t at = stm_paddr_offset(l->v[k]) * 4096u;
+        stm_bdev_inject_read_range(f->d, at, at + 1u, -1, STM_EIO);
+    }
+}
+
+/* Every node of the lists is away while a rollback to `snap` is measured, which reads
+ * all that died since. How many nodes that noted. */
+static uint64_t sl_away(sl_fix *f, const sl_nodes *l, uint64_t snap)
+{
+    sl_all_away(f, l);
+    uint64_t since = 0;
+    uint64_t entries = 0;
+    (void)stm_snapshot_rollback_measure(f->idx, snap, &entries);
+    stm_bdev_inject_read_range_clear(f->d);
+    (void)stm_btree_engine_left_out(stm_snapshot_dead_tree_for_test(f->idx)->eng, &since);
+    return since;
+}
+
 /* A device that comes and goes: a step finds nodes that read after all, and the reading
  * after it fails again. The first such step is one that went on, the second in a row is
  * none, so that who waits for room is told. Nothing is given up for it, and once the
@@ -2559,10 +2600,7 @@ STM_TEST(snap_a_device_that_comes_and_goes_keeps_nobody) {
     STM_ASSERT_OK(stm_snapshot_delete(f.idx, a));
     for (unsigned i = 0; i < 2u; i++) {
         const uint64_t had = i;
-        for (size_t k = 0; k < l.n; k++) {
-            const uint64_t at = stm_paddr_offset(l.v[k]) * 4096u;
-            stm_bdev_inject_read_range(f.d, at, at + 1u, -1, STM_EIO);
-        }
+        sl_all_away(&f, &l);
         const stm_status s = stm_snapshot_collect(f.idx, 100000u, &T_GIVEN_OPS, &g,
                                                   &freed);
         /* The very first gets past the nodes, of which there are none. */
@@ -2585,20 +2623,93 @@ STM_TEST(snap_a_device_that_comes_and_goes_keeps_nobody) {
     sl_close(&f);
 }
 
-/* Every node of the lists is away while a rollback to `snap` is measured, which reads
- * all that died since. How many nodes that noted. */
-static uint64_t sl_away(sl_fix *f, const sl_nodes *l, uint64_t snap)
-{
-    for (size_t k = 0; k < l->n; k++) {
-        const uint64_t at = stm_paddr_offset(l->v[k]) * 4096u;
-        stm_bdev_inject_read_range(f->d, at, at + 1u, -1, STM_EIO);
+/* What is told is one such step after the other with nothing between: not where entries
+ * came back in the meantime, nor where the second took a node out as well, for then the
+ * pool did go on. Where it takes several steps to look at what the second noted, each of
+ * them is told, not the last alone: an op would wait for ever for a device that is away
+ * for every reading and there for every look. */
+STM_TEST(snap_a_device_that_comes_and_goes_is_told_only_twice_in_a_row) {
+    enum { BLOCKS = 3000 };
+    for (int leg = 0; leg < 3; leg++) {
+        sl_fix f = sl_open("flaps_apart");
+        uint64_t a = 0, b = 0, freed = 9u, gen = 91u;
+        bool go = false;
+        stm_tree_image_root root, next;
+        stm_snapshot_lists_stats st;
+        t_given g = { 0 };
+        STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+        STM_ASSERT_OK(stm_snapshot_create(f.idx, 2, "b", 0, 0, NULL, 10u, &b));
+        for (uint32_t k = 1; k <= 2u * BLOCKS; k++)
+            STM_ASSERT_OK(stm_snapshot_index_overwrite_block(f.idx, 1u + k / (BLOCKS + 1u),
+                                                             k, 5u, 11u, &go));
+        STM_ASSERT_OK(spp_commit_root(f.idx, 90u, &root));
+        const sl_nodes l = sl_entries_nodes(&f);
+        STM_ASSERT_OK(sl_again(&f, &root));
+        STM_ASSERT_OK(stm_snapshot_delete(f.idx, a));
+
+        /* The root alone, for nothing under it is known yet. */
+        STM_ASSERT_EQ(sl_away(&f, &l, b), 1u);
+        STM_ASSERT_OK(spp_commit_root(f.idx, gen++, &next));
+        STM_ASSERT_OK(stm_snapshot_collect(f.idx, 100000u, &T_GIVEN_OPS, &g, &freed));
+        stm_snapshot_index_lists_stats(f.idx, &st);
+        STM_ASSERT_TRUE(freed == 0u && st.again == 1u && st.unread == 0u);
+        STM_ASSERT_OK(spp_commit_root(f.idx, gen++, &next));
+
+        if (leg == 0) {
+            STM_ASSERT_OK(stm_snapshot_collect(f.idx, 100u, &T_GIVEN_OPS, &g, &freed));
+            STM_ASSERT_TRUE(freed != 0u);
+            STM_ASSERT_OK(spp_commit_root(f.idx, gen++, &next));
+        }
+        const uint64_t noted = sl_away(&f, &l, b);
+        STM_ASSERT_TRUE(noted >= 5u);
+        if (leg == 1) sl_flip(l.v[l.n - 1u]);
+        for (; leg == 2 && st.again < 1u + noted; stm_snapshot_index_lists_stats(f.idx, &st)) {
+            STM_ASSERT_OK(spp_commit_root(f.idx, gen++, &next));
+            STM_ASSERT_ERR(stm_snapshot_collect(f.idx, 16u, &T_GIVEN_OPS, &g, &freed),
+                           STM_EAGAIN);
+            STM_ASSERT_EQ(freed, 0u);
+        }
+        STM_ASSERT_OK(spp_commit_root(f.idx, gen++, &next));
+        if (leg != 2)
+            STM_ASSERT_OK(stm_snapshot_collect(f.idx, 100000u, &T_GIVEN_OPS, &g, &freed));
+        stm_snapshot_index_lists_stats(f.idx, &st);
+        STM_ASSERT_TRUE(freed == 0u && st.unread == (leg == 1 ? 1u : 0u));
+        STM_ASSERT_EQ(st.again, 1u + noted - st.unread);
+        STM_ASSERT_OK(spp_commit_root(f.idx, gen++, &next));
+        (void)sl_settle(&f, gen, &g);
+        STM_ASSERT_EQ(g.n_blocks, (size_t)BLOCKS);
+        t_given_free(&g);
+        sl_close(&f);
     }
-    uint64_t since = 0;
-    uint64_t entries = 0;
-    (void)stm_snapshot_rollback_measure(f->idx, snap, &entries);
-    stm_bdev_inject_read_range_clear(f->d);
-    (void)stm_btree_engine_left_out(stm_snapshot_dead_tree_for_test(f->idx)->eng, &since);
-    return since;
+}
+
+/* Past a damaged leaf a step looks for more among the next 4,096 entries, and no further:
+ * a list may have millions. The leaf before the damaged one gives back what it has. */
+STM_TEST(snap_a_step_looks_only_so_far_past_damage) {
+    for (int leg = 0; leg < 2; leg++) {
+        const uint32_t blocks = leg == 0 ? 3000u : 9000u;
+        sl_fix f = sl_open("ahead");
+        uint64_t a = 0, since = 9u, freed = 9u;
+        bool go = false;
+        stm_tree_image_root root;
+        t_given g = { 0 };
+        STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+        for (uint32_t k = 1; k <= blocks; k++)
+            STM_ASSERT_OK(stm_snapshot_index_overwrite_block(f.idx, 1, k, 5u, 11u, &go));
+        STM_ASSERT_OK(spp_commit_root(f.idx, 90u, &root));
+        const sl_nodes l = sl_entries_nodes(&f);
+        STM_ASSERT_TRUE(l.n >= 4u);
+        sl_flip(l.v[2]);
+        sl_flip(l.v[l.n - 1u]);
+        STM_ASSERT_OK(sl_again(&f, &root));
+        STM_ASSERT_OK(stm_snapshot_delete(f.idx, a));
+        STM_ASSERT_OK(stm_snapshot_collect(f.idx, 100000u, &T_GIVEN_OPS, &g, &freed));
+        STM_ASSERT_TRUE(freed != 0u && freed < 1000u);
+        (void)stm_btree_engine_left_out(stm_snapshot_dead_tree_for_test(f.idx)->eng, &since);
+        STM_ASSERT_EQ(since, leg == 0 ? 2u : 1u);
+        t_given_free(&g);
+        sl_close(&f);
+    }
 }
 
 /* A stock of nodes that read again is looked at a few at a time, and each such step went
@@ -2640,7 +2751,13 @@ STM_TEST(snap_what_reads_again_is_gone_on_with_after_a_commit) {
         const uint64_t had = st.again;
         STM_ASSERT_OK(stm_snapshot_collect(f.idx, 16u, &T_GIVEN_OPS, &g, &freed));
         stm_snapshot_index_lists_stats(f.idx, &st);
-        STM_ASSERT_TRUE(freed == 0u && st.again > had && st.failed == 0u);
+        const uint64_t now = st.again;
+        STM_ASSERT_TRUE(freed == 0u && now > had && st.failed == 0u);
+        /* Nor does a second step of the epoch look at more. */
+        STM_ASSERT_OK(stm_snapshot_collect(f.idx, 16u, &T_GIVEN_OPS, &g, &freed));
+        stm_snapshot_index_lists_stats(f.idx, &st);
+        STM_ASSERT_TRUE(freed == 0u && st.again == now && st.failed == 0u);
+        if (now < 1u + noted) STM_ASSERT_OK(spp_commit_root(f.idx, gen++, &next));
     }
     STM_ASSERT_TRUE(steps >= 3u);
     STM_ASSERT_OK(stm_snapshot_collect(f.idx, 100000u, &T_GIVEN_OPS, &g, &freed));

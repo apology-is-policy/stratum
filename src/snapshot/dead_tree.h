@@ -174,8 +174,10 @@ stm_status stm_dead_tree_read_nodes(stm_dead_tree *t, stm_dead_place *at,
 STM_MUST_USE
 stm_status stm_dead_tree_flush(stm_dead_tree *t, uint64_t gen,
                                stm_tree_image_root *out);
+/* `took`: the device the tree is on has the commit, and is there: only then may what was
+ * found damaged before it go after it (stm_dead_tree_mend). */
 STM_MUST_USE
-stm_status stm_dead_tree_finalize(stm_dead_tree *t);
+stm_status stm_dead_tree_finalize(stm_dead_tree *t, bool took);
 bool stm_dead_tree_abort(stm_dead_tree *t);
 
 /* Each node of the durable tree, once. */

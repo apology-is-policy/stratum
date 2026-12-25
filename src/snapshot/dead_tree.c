@@ -221,7 +221,8 @@ stm_status stm_dead_tree_mend(stm_dead_tree *t, uint64_t most, uint64_t *spent,
         if (s == STM_ECORRUPT) dt_forget_bad(t, t->bad[last].key, t->bad[last].len);
         else if (s != STM_OK)  return s;
     }
-    if (*spent == most || !stm_dead_tree_mends(t)) return STM_OK;
+    /* Under a node that read again in this epoch is what nobody has counted. */
+    if (t->grown || *spent == most || !stm_dead_tree_mends(t)) return STM_OK;
     uint64_t cut = 0;
     const stm_status s = stm_btree_engine_cut_left_out(t->eng, most - *spent, &cut,
                                                        again);
@@ -475,9 +476,10 @@ stm_status stm_dead_tree_flush(stm_dead_tree *t, uint64_t gen,
     return STM_OK;
 }
 
-stm_status stm_dead_tree_finalize(stm_dead_tree *t)
+stm_status stm_dead_tree_finalize(stm_dead_tree *t, bool took)
 {
     if (t->open) {
+        if (!took) stm_btree_engine_commit_unproven(t->eng);
         const stm_status s = stm_btree_engine_commit_finalize(t->eng);
         if (s != STM_OK) return s;
     }

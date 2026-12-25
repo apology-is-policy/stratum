@@ -1159,12 +1159,14 @@ the one such tree). Six things change for it.
 - **Before a node goes it is read once more** (`cut_looks`), and one that reads stays. The note
   goes, the node stays in memory, so that whoever asked for the cut gets there without another
   reading, and the debt is counted anew after the commit, an idle one too: nobody had counted
-  what is under it. `stm_btree_engine_cut_left_out` looks only at what was noted before the
-  last commit (`left_ripe`), and passes over a node noted since with all that is under it: the
-  notes of before then stay. Between the readings that condemned a node and the one that cuts it
+  what is under it. For the same reason `stm_btree_engine_cut_left_out` goes no further down
+  there: a cut writes the way to the node it takes. It looks only at what was noted before the
+  last commit (`left_ripe`), and passes over a node noted since with all that is under it. The
+  notes of before stay in both cases. Between the readings that condemned a node and the one that cuts it
   so lies a commit. A finalize with nothing to write asks no device for anything, so the owner
-  sees to it that the commit after a find writes (`out_since`): only a device that is there takes
-  one.
+  sees to it that the commit after a find writes (`out_since`), and an owner of several devices
+  says of one that the device of this tree did not take it
+  (`stm_btree_engine_commit_unproven`): only a device that is there takes one.
 
 ### The blocking forms
 

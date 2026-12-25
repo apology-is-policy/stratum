@@ -51,7 +51,7 @@ target gen `G = auth + 2`:
    would-be final UB is content-identical (mod `ub_gen`/`ub_txg`/
    `ub_final_gen`) to the last UB this session durably wrote, the
    commit returns `STM_OK` **writing nothing**: no reservation, no COW, no
-   barrier, gens unchanged (31.2.1).
+   barrier, gens unchanged (31.2.1, which names the one exception).
 5. **Reservation UB write** to every device under quorum (fsyncs deferred).
    This is the **rollback target** if the rest of the commit fails.
 6. **The staged bootstrap COW** — ONE (bitmap, header) slot-pair write per
@@ -106,7 +106,11 @@ ALL I/O and does NOT advance gens (in-RAM auth state
 keeps equaling durable state). Structural consequence: any durable-relevant
 activity (a tree write, a CAS-GC/PENDING sweep via the alloc tree, a roster
 change, a scrub-cursor push) changes a compared byte and defeats the skip —
-no flag plumbing. One deliberate composition delta (CF-4 B audit F2): the
+no flag plumbing. The one thing asked beside the bytes is whether damage of the
+snapshots' lists was found since the last commit
+(`stm_snapshot_index_wants_commit`): that commit writes, with the same content,
+for a step takes the damaged node out only once the device has taken a commit
+after the find (13-snapshot.md, "Damage"). One deliberate composition delta (CF-4 B audit F2): the
 BOOTSTRAP-tier pending sweep is invisible to the UB (the bootstrap is
 self-rooted), so a commit whose only pending work is sweeping the previous
 commit's node retires IS skipped — those bits stay SET on disk until the
@@ -808,8 +812,9 @@ measured data), not part of the FLUSH-correctness fix.
   (CF-4 B, 31.7); the metadata re-COW density + the per-engine O(resident)
   flush cycle remain (31.7's tracked list).
 - **Clean-commit gen semantics (CF-4 B)**: a content-identical
-  `stm_sync_commit` returns STM_OK without advancing gens — callers must not
-  infer "gens advanced" from a successful commit; gen-age counts REAL
+  `stm_sync_commit` returns STM_OK without advancing gens (but where damage of
+  the lists was found since, 31.2.1: that one writes, and can fail as any
+  does) — callers must not infer "gens advanced" from a successful commit; gen-age counts REAL
   commits. Multi-device: a data-barrier failure on any live device fails the
   commit (matches the alloc-loop's per-device strictness; UB writes keep
   quorum tolerance).

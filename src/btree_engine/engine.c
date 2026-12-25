@@ -1698,8 +1698,11 @@ static stm_status cut_walk(stm_btree_engine *eng, eng_node *node, eng_cut *c,
         eng_node *child = NULL;
         bool out = false, later = false;
         stm_status s = load_child(eng, node, i, /*use_cache=*/true, &child, NULL);
-        if (s == STM_ECORRUPT) s = cut_looks(eng, node, i, c, &child, &later);
-        if (later) {
+        const bool found = s == STM_ECORRUPT;
+        if (found) s = cut_looks(eng, node, i, c, &child, &later);
+        /* Not its turn yet; or it reads again, and what is under it is in nobody's
+         * count, nor the way to it, before the next commit. */
+        if (later || (c->known && found && s == STM_OK)) {
             if (!node->children[i].is_leaf) c->passed = true;
             i++;
             continue;
@@ -1746,12 +1749,15 @@ static stm_status engine_cut(stm_btree_engine *eng, eng_cut c, uint64_t *out_cut
     bool gone = false, later = false;
     if (s == STM_OK) {
         s = load_root_locked(eng, &root);
-        if (s == STM_ECORRUPT) s = cut_looks(eng, NULL, 0u, &c, &root, &later);
+        const bool found = s == STM_ECORRUPT;
+        if (found) s = cut_looks(eng, NULL, 0u, &c, &root, &later);
         if (s == STM_ECORRUPT) {
             c.n      = later ? 0u : 1u;
             c.passed = later;
             gone     = !later;
             s        = STM_OK;
+        } else if (s == STM_OK && found && c.known) {
+            c.passed = true;
         } else if (s == STM_OK) {
             s = cut_walk(eng, root, &c, 0, &gone);
         }
@@ -4275,6 +4281,13 @@ static stm_status commit_finalize_locked(stm_btree_engine *eng)
     return STM_OK;
 }
 
+void stm_btree_engine_commit_unproven(stm_btree_engine *eng)
+{
+    pthread_mutex_lock(&eng->serial_mu);
+    eng->unproven = true;
+    pthread_mutex_unlock(&eng->serial_mu);
+}
+
 stm_status stm_btree_engine_commit_finalize(stm_btree_engine *eng)
 {
     if (!eng) return STM_EINVAL;
@@ -5902,11 +5915,13 @@ stm_status stm_btree_engine_debt_get(stm_btree_engine *eng,
 }
 
 /* A commit is through. What was left out up to here may be cut from now on: one that
- * wrote, by the owner's care (stm_btree_engine_cut_left_out). And a cut took nodes nobody counts, or found one that
- * reads and was not counted: the next asking walks the new tree. */
+ * the device took, by the owner's care (stm_btree_engine_cut_left_out). And a cut took
+ * nodes nobody counts, or found one that reads and was not counted: the next asking walks
+ * the new tree. */
 static void acct_left_out(stm_btree_engine *eng)
 {
-    eng->left_ripe = eng->left_out.n;
+    if (!eng->unproven) eng->left_ripe = eng->left_out.n;
+    eng->unproven = false;
     if (eng->was_cut)
         atomic_store_explicit(&eng->acct_seeded, false, memory_order_release);
     eng->was_cut = false;
