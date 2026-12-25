@@ -42,14 +42,14 @@ target gen `G = auth + 2`:
 3. **Flush all metadata** at `G` (unchanged content + order):
    - keyschema commit
    - CAS auto-GC sweep (frees expired content-addressed entries)
-   - per-device alloc commit (writes the allocator tree; its internal
-     bootstrap commit records into the window)
+   - per-device alloc flush (writes what changed in the allocator tree), then
+     that device's bootstrap commit, which records into the window
    - alloc-roots, per-dataset M-engine cascade flush (inode / dirent / xattr /
      extent records — folded into `main_csum` since v30), dataset / snapshot /
-     CAS / repair-log index commits.
+     CAS / repair-log index flushes. The key schema was flushed first.
 4. **Merkle root + the final-UB prototype + the clean check** — if the
    would-be final UB is content-identical (mod `ub_gen`/`ub_txg`/
-   `ub_repair_log_root_gen`) to the last UB this session durably wrote, the
+   `ub_final_gen`) to the last UB this session durably wrote, the
    commit returns `STM_OK` **writing nothing**: no reservation, no COW, no
    barrier, gens unchanged (31.2.1).
 5. **Reservation UB write** to every device under quorum (fsyncs deferred).
@@ -101,9 +101,8 @@ same invariant:
 `stm_sync` stashes the shared (device-0-normalized) prototype of the last UB
 it durably wrote. A commit whose would-be prototype is byte-identical outside
 three masked fields — `ub_gen` + `ub_txg` (the monotone counters) and
-`ub_repair_log_root_gen` (stamped `target_gen` unconditionally; informational
-— repair-log nodes are plaintext, the gen is never validated or used as a
-nonce at mount) — skips ALL I/O and does NOT advance gens (in-RAM auth state
+`ub_final_gen` (a final's own generation, which says that it is one) — skips
+ALL I/O and does NOT advance gens (in-RAM auth state
 keeps equaling durable state). Structural consequence: any durable-relevant
 activity (a tree write, a CAS-GC/PENDING sweep via the alloc tree, a roster
 change, a scrub-cursor push) changes a compared byte and defeats the skip —
@@ -138,7 +137,7 @@ the retry with `STM_EWEDGED` (regression: `test_crash_inject.c::r154_*`).
 An extent unlink / rmdir / overwriting-rename / truncate-shrink frees the
 file's data blocks: the free stamps each block `free_gen = current_gen = G`
 and moves it to the allocator's PENDING list (refcount 0). The sweep that
-returns PENDING to FREE runs inside `stm_alloc_commit` under the strict
+returns PENDING to FREE runs inside `stm_alloc_flush` under the strict
 `free_gen < committed_gen` predicate (R50 P2-1 crash-safety — a freed block is
 reusable only once a generation ≥ G is durable). So reclaiming G within a
 session needs a commit at a gen > G.
@@ -158,13 +157,21 @@ PENDING (crash-safe — #791 mount reconcile rebuilds `pending_head`; any later
 commit's sweep reclaims), returning to FREE either **lazily** at the next
 commit (which rides a commit that was happening anyway) or **on demand** via a
 reserve-path backstop. `fs_reclaim_on_enospc_locked`: when a data reserve
-returns `STM_ENOSPC` and `stm_sync_pending_free_blocks(fs->sync) > 0`, it fires
-the double-commit (sweeping the deferred PENDING) and the caller retries the
-reserve once (`fs_try_reclaiming`). With nothing pending it retries only if
+returns `STM_ENOSPC` and `stm_sync_pending_free_blocks(fs->sync) > 0`, it runs one
+round: a commit that sweeps some of the PENDING, or, where the frees were not
+durable yet, the one after it. The caller then tries the reserve again
+(`fs_try_reclaiming`) and asks for another round if it is still refused: a sweep
+takes the nodes its commit has left (05-bootstrap-alloc.md), so where the metadata
+area is nearly full a round is not all of them, and the op waits for no more
+rounds than it needs. With nothing pending it retries only if
 another op committed since the try began (`fs_since`): of two writers refused
 together, one's reclaim makes the room of both. A commit of the op's own does
-not count, for it came before the op's last asking. Retried at most once ⇒ loop-free (a still-ENOSPC retry is a
-genuinely-full pool). Wired at every data-reserve
+not count, for it came before the op's last asking. It ends: an op waits for the
+runs freed by its first round's generation that no hold keeps
+(`stm_sync_pending_freed_by`), not for what others free later, and the sweep, which
+goes on where it last stopped, comes to each within one lap; a round that sweeps
+nothing is the last. A reserve refused with none of them left met a genuinely-full
+pool. Wired at every data-reserve
 choke: `fs_flush_ino_locked` / `fs_flush_all_locked` (the buffer drain — covers
 buffered writes + the pre-flush of reflink/cfr/migrate/promote/truncate + the
 commit flush), the direct `stm_fs_write` paths, the inline→extent transitions,
@@ -198,8 +205,8 @@ Deliberate semantics change (documented, POSIX-correct): unlink no longer
 commits, so it is no longer durable-without-fsync and no longer advances the
 generation — aligned with every other lazy-durable mutation and with 31.2.1's
 "gen-age = real-commit count". Freed space is visible in
-`stm_fs_stats.data_pending_blocks` longer (the ZFS `freeing` shape). The
-double-commit runs under whatever `fs->global` mode the reserving op holds (SH
+`stm_fs_stats.data_pending_blocks` longer (the ZFS `freeing` shape). A
+round's commits run under whatever `fs->global` mode the reserving op holds (SH
 for the per-inode write/truncate/migrate/promote paths, EX for commit). Under
 SH it runs beside other ops, so it first takes `fs->txn` EX, which waits for
 every writer's {insert or extent; iset} span, every namespace op's mutations
@@ -212,10 +219,12 @@ Btrfs pinned-extents + delayed-refs + `flush_space`→`COMMIT_TRANS`; ZFS
 
 ### 31.2.3 Metadata admission: no commit fails for space (OPEN-BUGS (bn))
 
-Every metadata tree (each dataset's engine, the stores rewritten whole:
-dataset index, snapshot index, CAS index, dead lists, allocator roots)
-reserves its nodes from device 0's bootstrap pool, 16 KiB nodes taken
-singly or as eight-node units (one bitmap byte, an aligned "group"). A
+Every metadata tree (each dataset's engine, and the images of an index in
+memory, 33-tree-image.md: allocator roots, datasets, snapshots, CAS index,
+allocator, key schema, repair log) reserves its nodes from device 0's
+bootstrap pool, 16 KiB each and one at a time. Until 2026-12 the seven were
+written whole at every commit, in units of eight nodes, and the admission
+counted units and aligned groups beside nodes. A
 commit that cannot reserve fails, and a failed commit is crash-equivalent
 (R154): the filesystem wedges until remount. So no op may leave the next
 commit owing more than the pool holds. `src/fs/fs.c` admits every op
@@ -230,14 +239,16 @@ lean on them):
 | INV-2 | After any committed state reached by admitted ops, a minimal delete is admissible: a full area can always be cut down. |
 | INV-3 | `stm_btree_engine_commit_bound(debt, claim)` is at least the nodes the engine's commit writes, for every tree the engine's API builds (both write paths refuse a key over `STM_BTNODE_MSG_KEY_MAX`, so a leaf split promotes no longer key than the bound prices) and every claim; `stm_btree_engine_debt_after` bounds the post-commit shape (24-btree-engine.md). |
 | INV-4 | An admitted op is never refused later in its span, and an op refused with `STM_ENOSPC` has mutated nothing -- three stated exceptions below. |
-| INV-5 | The allocator's view (available nodes, whole groups, holes) never overstates what placement hands out inside a commit window (05-bootstrap-alloc.md). |
+| INV-5 | The allocator's view (available nodes) never overstates what a commit window hands out (05-bootstrap-alloc.md). |
+| INV-6 | `stm_sync_meta_price` is at least the nodes the next commit reserves for the stores, and its growth at least the nodes by which they are more after it, while the commit writes no key past the claims (33-tree-image.md). |
 
 **Epochs and claims.** An epoch is the span between two commits.
 `fs_admit_reset` starts one after every successful commit: it reads what
-the pool has available to the next commit (`stm_sync_meta_avail`: nodes,
-whole groups, holes), the store copies held (`stm_sync_meta_held_units`: the
-units commit windows wrote or the mount loaded),
-every store's size (`stm_sync_meta_store_sizes`), the free data runs, and
+the pool has available to the next commit (`stm_sync_meta_avail`: nodes),
+the size of each store (`stm_sync_meta_stores`: the shape of its durable
+tree, its records, the keys already due, and what the commit changes in it of
+itself -- the freed runs it sweeps, the chunks nobody refers to), the free
+data runs, and
 every present dataset's engine debt (`stm_btree_engine_debt_get`: the tree's
 height, internal nodes, leaves, messages at rest). The debts are read
 before `admit_mu` (a tree's first read walks its internal nodes) under the
@@ -256,25 +267,60 @@ bytes, and a `reach` -- the leaves a ranged claim can land on), extent
 writes per inode (`fs_ext_claim`: first pieces, further pieces each
 needing a whole free run, deletes, store drops), and store growth
 (`fs_claim_store`). `fs_admit_claims_locked` adds the claims to the
-epoch, re-evaluates each touched engine's `commit_bound`, converts the
-store growth to whole-store units (`stm_sync_meta_store_units`), and
-admits all or nothing: the epoch's engines' bounds plus eight nodes per
-store unit must fit the available nodes, and the whole groups they can
-break (`fs_commit_groups`: units, plus a group per eight single nodes
-past the holes) must fit the whole groups. The holes are every available
-node of a group not whole, those the last commit freed with them. A commit
-whose groups would not do with the clear ones alone fills
-(`fs_commit_fills`, `stm_bootstrap_commit_fill`): on a nearly full area most
-holes are the last commit's frees, and an op was refused beside them.
+epoch, re-evaluates each touched engine's `commit_bound`, prices the stores
+(`stm_sync_meta_price`), and admits all or nothing (`fs_admit_fits`): with E the
+engines' bounds, W what the stores write and G by how much they grow,
 
-What is dropped (extent records, engine nodes) can add to the snapshots' dead
-lists, and those are bounded: the epoch's drops count for no more than the
-lists of each dataset's newest snapshot could still take as it began
-(`stm_snapshot_index_store_bytes`), and for nothing where the pool has no
-snapshot. That holds for the whole epoch, as the store's bytes and that room
-together never grow: a drop turns room into bytes, a delete hands the lists to
-the snapshot before, a rollback frees the lists it empties. A snapshot taken in
-the epoch claims an entry with its lists full.
+    E + W <= available
+    E + G + reserve <= available         (a growing op)
+
+The first is the next commit's own need. The second is what the commit after it
+finds: a node of a store that is written anew takes the place of the one it
+was, which the next commit finds free, so only G is gone for good; of the
+engines nothing is counted back, as a snapshot may keep all they supersede.
+
+**What a claim costs a store.** A claim on a store is a count of its records,
+of two kinds. An *add* is a record that may be made or change its length: only a leaf
+that grows can split, so an add pays for the leaf it is in, its path, and its
+share of the splits. An *edit* is a record that goes, or stays as long as it is:
+it pays for its leaf and the path, and grows nothing. A record that gets shorter
+is an add all the same when it may have been out of line: a long one takes a
+reference's bytes of its leaf (89), and once it is short enough it comes back
+inline and takes its own. A store counts for no more than all its nodes, however
+many records a claim names.
+
+| Store | adds | edits |
+|---|---|---|
+| allocator roots | a device that has no record yet | every other device |
+| datasets | datasets made | trees the commit writes (the root in the record), properties set, datasets gone |
+| snapshots | snapshots made; the newest of each dataset whose tree is written (its lists take what is superseded); the older one a delete moves its lists to; the one a rollback goes back to (its lists are emptied) | holds, marks, snapshots gone, the neighbour whose link goes past one |
+| CAS index | chunks made | chunks shared or dropped, and the unreferenced ones the commit takes out |
+| allocator | runs reserved | runs dropped or shared, freed runs swept |
+| key schema | keys made | keys retired or purged |
+
+However much goes on a dataset's lists in an epoch, it is one record. It may be
+written twice: what the engines supersede goes on a list as they finalize, past
+the flush of the images, so the record of every snapshotted dataset whose tree
+the commit wrote is due again for the next one (`after.snapshots.due`). The
+repair log is no claim's: a repair asks nobody before it notes itself, so the
+price always holds the room of the log when it is full (2,048 records) and that
+of one rewrite, less what the log has already. Full it is 10 nodes at most:
+an event only joins past the last, so its leaves stay nine tenths full
+(`tail_bytes`, [24-btree-engine.md](24-btree-engine.md)).
+
+An op that only gives room back claims all the same, not growing: a free, the
+delete of a dataset's oldest snapshot, a dataset's destroy, a release. It may
+use the deletes' reserve, and is refused before anything changes when even that
+is too little. A dataset with many extents and a nearly full area can be refused
+a destroy so; files deleted first make the room. A clone's destroy is always let
+in, for there they would not (below).
+
+The delete of a snapshot with an older one is a growing op. It frees nothing:
+its lists move to the older one, whose record gets longer, and what they name goes
+when the oldest does. At the wall it answers `STM_ENOSPC`, and the oldest's delete
+is the one to ask for. Had it been let into the reserve, each such delete could
+have kept a few nodes of it for good, and after enough of them no delete of any
+kind would have been let in.
 
 An admission is made inside the op's mutation span, as it begins
 (`fs_txn_begin_claim`), or under `fs->global` EX. A commit waits out every
@@ -284,12 +330,15 @@ an op whose epoch has moved admits the op's whole claim again
 leaf when its reach was read in an earlier epoch.
 
 **Refusal and the pressure commit.** A refused op leaves its span, takes
-`fs->txn` exclusive and commits once (`fs_press_admit`, `fs_press_commit`:
+`fs->txn` exclusive and commits (`fs_press_admit`, `fs_press_commit`:
 drain the dirty buffer, `fs_sync_commit`), which starts an epoch with the
 debt flushed and the nodes it superseded back. It asks again before it lets
 the lock go, and keeps the lock as its span: every op that may be admitted
 beside another asks inside a span, so none can take the room first. Refused
-again, the op answers `STM_ENOSPC` before it mutates, and that is true of
+again, it commits on while a run freed by then waits for a sweep
+(`fs_press_sweep`): a commit that holds the reserve sweeps only what it has nodes
+for, and runs that lay together give back whole leaves of the allocator's tree.
+With none left the op answers `STM_ENOSPC` before it mutates, and that is true of
 the pool: the claim does not fit an epoch that holds nothing else
 (`admit_room.tla`). It is not known to be true when the drain fails: then no
 commit runs, the bytes stay buffered for a later one, and the op answers
@@ -317,13 +366,30 @@ parent's stamp -- still fits after it (`fs_admit_reserve`): the worst
 dataset's minimal delete -- the larger of `commit_bound(debt_after(snap,
 claims), delete)` and `commit_bound(snap, delete)`, since a tree no op of
 the epoch writes keeps an older pool's messages at rest for the delete to
-drain --, and the stores at their sizes
-after this epoch's growth plus the delete's, each engine node of either
-commit counted as a dead-list entry. Store units commit windows hold
-since mount are credited (each is freed by the commit that next rewrites
-its store). Once a growing claim is in, the commit is a floored one: it
-arms the bootstrap's floor (`stm_sync_commit_floored`,
-`stm_bootstrap_commit_set_floor`), so its own reserves refuse rather than
+drain --, and what that delete changes in the stores at their sizes after this
+epoch's growth (`fs_delete_stores_price`: one tree, and the extent records a step
+of an orphan's free drops). Where the pool has a snapshot the reserve is at
+least what the delete of a dataset's oldest takes (`fs_snap_delete_growth`: both
+its lists full, its record gone, the next one's link changed). Where it has a
+clone the reserve is at least what a clone's destroy takes, whatever it drops
+(`fs_clone_destroy_growth`: the allocator's and the CAS index's trees written
+whole, its record and its keys gone, the hold on its origin given back): the
+origin snapshot is held for the clone, and a delete in either dataset grows the
+area, so with every dataset snapshotted or cloned nothing else could go first.
+On a small pool that is no more than a snapshot's delete; with some thousands of
+allocator leaves it is about their number.
+
+What may use the reserve adds nothing to any store. That is why it lasts: a
+commit that spends it writes nodes in the place of others, which the next one
+finds free, so any number of deletes go one after another. Of a snapshotted pool
+the oldest snapshots go, of a clone's origin the clone and then the snapshot, of
+any other dataset its files. The runs such a delete frees are due a sweep, and no
+op pays for that: a commit sweeps what it has nodes left for (05-bootstrap-alloc.md).
+Once a growing claim is in, the
+commit is a floored one: it arms the bootstrap's floor
+(`stm_sync_commit_floored`, `stm_bootstrap_commit_set_floor`) at the reserve less
+what the stores' own frees give back (W - G) and a rollback's, so its own
+reserves refuse rather than
 take the reserve; `meta_growing` keeps every later admission of the epoch
 keeping it too.
 
@@ -360,11 +426,12 @@ first commit carries its drain of the dirty buffer and whatever its
 epoch admitted, as any commit does. Its second carries the swap, the
 inode floors, the view's counts, the newer snapshots' detach, the reclaim
 and the dead lists' clear: no engine node (nothing writes a tree between
-the two commits, so every engine commits idle) and every store at most the size it
-is (the swap rewrites a dataset entry in place; the rest frees,
-dereferences and drops; `fs_admit_check_stores` checks it). So the second
-commit claims nothing, but is admitted as a growing one after the first
-(`fs_admit_rollback`), and keeps the deletes' reserve with the rolled-back
+the two commits, so every engine commits idle), one record of the dataset
+index, one of the snapshot index for each newer snapshot and one more, and any
+number of the allocator's and the CAS index's (`fs_rollback_claim`: the counts
+are not known before the walks, so both stores are priced whole). It is
+admitted as a growing one after the first (`fs_admit_rollback`), and keeps
+the deletes' reserve with the rolled-back
 dataset's minimal delete priced on the tree the swap makes live -- the
 price the next epoch reads (`fs_delete_price` over that tree's debt, read
 with the triple's verify before the drain,
@@ -384,16 +451,10 @@ the reclaim's walks, read-only (`fs_rollback_diverged_nodes`), after the
 first commit and under `fs->global` EX, so nothing writes either tree in
 between -- and asks device 0's bootstrap what freeing it gives
 (`stm_bootstrap_free_credit`): the nodes allocated now and in no PENDING
-entry, each once, and the whole groups every node of which is such a
-node. A group that also holds a node available now is not counted: the
-commit's own reserves may take that node (a unit takes eight holes from
-partly used groups), so only a group made of freed nodes surely comes back
-whole. The counts come off the deletes' reserve term (`fs_admit_reserve`
-with `credit`), never off the op's own need, and stay with the epoch, so
-the commit's floor counts them as the admission did; an under-count only
-refuses. The freed nodes mostly share groups with nodes the restored tree
-keeps, so the credit helps a rollback at the wall mostly when the group
-term does not bind. It is recomputed after the pressure commit and taken
+entry, each once. The count comes off the deletes' reserve term
+(`fs_admit_fits`, `admit_freed`), never off the op's own need, and stays with the
+epoch, so the commit's floor counts it as the admission did; an under-count only
+refuses. It is recomputed after the pressure commit and taken
 back on a refusal (`fs_admit_priced_try`). A rollback that stops after its
 admission and before its swap (the floors or the swap refused) leaves the
 tree it would discard live: the credit goes, and so does the restored
@@ -404,9 +465,8 @@ rollback holds its credit to what they gave (`fs_rollback_frees_stand`).
 With every device-0 free answered OK, each counted node is PENDING at the
 commit's own target and the credit stands. With some failed, it reads the
 gain (`stm_bootstrap_freed_gain`: the set's nodes now PENDING at that
-target, and the whole groups made of them); a read that cannot allocate
-counts the credit less one node and one group per failed free, as a failed
-free keeps at most one counted node and spoils at most one counted group.
+target); a read that cannot allocate counts the credit less one node per failed
+free, the most that one keeps.
 Short of the credit, the credit drops to the gain and the epoch's
 admission is asked again; only if it no longer fits does the rollback stop
 wedged before its second commit, crash-equivalent, since the next epoch
@@ -431,28 +491,32 @@ claims: its commit is idle, whatever messages it holds at rest. The
 deletes' reserve still prices those messages (a delete drains them).
 
 **What is checked.** TESTING builds abort when a commit's engine writes
-pass the epoch's bound for it, when the stores grow past their claims
-(`fs_admit_check`, `fs_admit_check_stores`), when a drain needs more than
+pass the epoch's bound for it, when a commit wrote more keys or nodes of a store
+than its claims say (`fs_admit_check`, `fs_admit_check_stores`,
+`stm_sync_stores_kept_for_test`, which names the store: an op that changes one
+without a claim is found by the first test that runs it), when a drain needs more than
 its inserts admitted (`fs_iou_spend`; a retry after a drain that failed
 and kept its run is excused up to what that drain took from the IOU),
 when a floored commit leaves less
-than the whole reserve (crediting neither the store units it holds nor a
-rollback's frees), when a minimal delete after a floored
-commit charges more store units than that reserve held, and when any
+than the whole reserve, when a minimal delete after a floored
+commit asks more of the stores than that reserve held, and when any
 commit after an epoch whose whole deletes' reserve fit what it had
 available leaves the next epoch, pricing its trees afresh, needing a larger
 reserve than is available (`fs_admit_reset`; a pool mounted short of the
-reserve is held to it from the first epoch that has it, and so is the
+reserve is held to it from the first epoch that has it, runs due a sweep
+counted as one commit of their own, and so is the
 epoch in which a dataset no epoch read since mount first reads), and when
 a rollback priced its dataset's delete otherwise than the next epoch reads
 it on the restored tree, and when a rollback's frees all land but give
 less than its admission credited.
 Test fixtures that write below the fs claim with
-`stm_fs_claim_raw_for_test`. Early reuse of PENDING nodes is not reached
-through the fs at the wall: about 129 of 504 nodes stay free at an 8 MiB
-test bootstrap (one op's worst case plus the reserve, a constant).
+`stm_fs_claim_raw_for_test`. At the wall of a small pool some 40 to 50 nodes
+(under 1 MiB) stay free: the reserve, 20 of them the room of the repair log and
+of its rewrite. With a snapshot and some hundred allocator leaves it goes up to
+about 550, and with a clone as said above.
 
-**Not covered.** No floor on devices other than 0 (OPEN-BUGS (br)).
+**Not covered.** No admission on devices other than 0, whose bootstraps hold
+their allocator's tree alone (OPEN-BUGS (br)).
 Unlink deletes no record, so an unlink-only workload wins back no space at
 the wall (OPEN-BUGS (bw), vote pending). Receive (`src/send_recv/recv.c`)
 writes behind admission; it has no production caller (OPEN-BUGS (by)).

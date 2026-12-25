@@ -801,7 +801,7 @@ STM_TEST(sb_mount_scan_one_device_refuses_where_a_newer_commit_may_be) {
     unlink(g_tmp_path);
 }
 
-/* o1c round 3. Every final stamps ub_repair_log_root_gen with its own
+/* o1c round 3. Every final stamps ub_final_gen with its own
  * generation; a reservation and a claim carry an older one (sync.c). */
 static void sb_put_ub(stm_bdev *d, uint64_t gen, uint8_t m, uint64_t mark,
                       uint32_t version)
@@ -810,7 +810,7 @@ static void sb_put_ub(stm_bdev *d, uint64_t gen, uint8_t m, uint64_t mark,
     fill_example(&ub);
     ub.ub_version = stm_store_le32(version);
     ub.ub_gen = stm_store_le64(gen);
-    ub.ub_repair_log_root_gen = stm_store_le64(mark);
+    ub.ub_final_gen = stm_store_le64(mark);
     memset(ub.ub_merkle_root, m, sizeof ub.ub_merkle_root);
     STM_ASSERT_OK(stm_sb_ub_write_copies(d, (uint32_t)(gen % 63u), &ub));
 }
@@ -2178,7 +2178,7 @@ STM_TEST(sb_mount_scan_a_later_copy_beats_a_blank_one_before_it) {
         stm_uberblock ub;
         fill_example(&ub);
         ub.ub_gen = stm_store_le64(43);
-        ub.ub_repair_log_root_gen = stm_store_le64(43);
+        ub.ub_final_gen = stm_store_le64(43);
         memset(ub.ub_merkle_root, 2, sizeof ub.ub_merkle_root);
         STM_ASSERT_OK(stm_sb_label_write(d, li, 43u, &ub));
     }

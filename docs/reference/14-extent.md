@@ -600,14 +600,9 @@ layout changes.
 
 ## Implementation notes
 
-- **Storage**: linear array of `stm_extent_record`; Overwrite /
-  Truncate / DeleteFile compact in place via two-finger walk. O(n)
-  scan per mutation. Persistent storage uses btree_store-encoded
-  AEAD-encrypted Bε-tree under `ub_extent_root`; commit re-builds
-  the tree from the linear array each pass. Production scale-out
-  to per-inode trees is a future enhancement; current MVP supports
-  any size pool that fits the metadata in a small number of
-  Bε-tree nodes.
+- **Storage**: the records stand in their dataset's engine tree
+  ([24-btree-engine.md](24-btree-engine.md)); a mutation changes the records it
+  overlaps, and a commit writes the nodes they are in.
 - **Live-paddr interpretation**: extent.tla's `used_paddrs` is
   monotonic in the spec (paddrs never leave the set); the C impl
   narrows this to "paddrs in CURRENT extents" so the allocator can

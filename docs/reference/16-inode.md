@@ -362,9 +362,8 @@ A step holds `fs->txn` exclusive, so no commit comes inside it:
    for all of them, each later one for twice what the last one dropped.
    Refused, it commits, unless nothing was admitted since the last commit;
    refused again, it halves the number until the claim fits. Refused for one
-   record too, it commits once more if data blocks freed an epoch ago wait to
-   be swept, for the allocator's store shrinks with them; else the orphan
-   stays as it is, for a later sweep.
+   record too, it answers at once, and the orphan stays as it is, for a later
+   sweep: no close pays for the commits that would take the runs that wait.
 2. `stm_inode_orphan_doom` asks whether somebody holds the inode, raises its
    generation and ends its creator's hold, all in one hold of `idx->lock`.
    A fid that learnt the number before may open by it between any two steps;
@@ -394,8 +393,6 @@ orphan one record of which fits no empty epoch stays.
 
 - `0` — caller-rejected at every public API. Reserved as "no inode".
 - Above `STM_INODE_INO_MAX` (2^48 - 1) — never issued (votes 189, 191).
-  A v36 build stopped at 2^32 - 1, so a pool that may hold more is v37
-  (vote 193), which a v36 build refuses.
   9P's `qid.path` carries 48 bits of the ino (`20-9p.md` "qid.path";
   `server.c` static-asserts the constant against `STM_9P_QID_INO_BITS`),
   so a larger ino would have no qid.path. Once `next_ino` passes it a

@@ -19,13 +19,12 @@
  *     STM_BTNODE_CSUM_SIZE slot.
  *
  * 9.6-impl-1b: the node image size is a per-call parameter (`node_size`)
- * — STM_BTNODE_SIZE for the legacy metadata path, ~16 KiB for the COW
- * B+tree engine. The ciphertext region is node_size - STM_BTNODE_CSUM_SIZE
+ * — 16 KiB for the COW B+tree engine. The ciphertext region is node_size - STM_BTNODE_CSUM_SIZE
  * and the AEAD tag occupies the trailing STM_BTNODE_CSUM_SIZE bytes, at
  * any node size. The nonce / AD construction is node-size-independent.
  *
  * In-place semantics (outward): the public API mutates the caller's
- * buffer in place so the serialize / deserialize paths don't have
+ * buffer in place so the engine's write and read paths don't have
  * to keep two scratch buffers per node. Internally we go through a
  * heap-allocated intermediate because libsodium's AEGIS-256 does NOT
  * guarantee safety under aliased input/output — the state-update step
@@ -39,6 +38,7 @@
 #include <stratum/btnode.h>
 #include <stratum/btree_store.h>
 #include <stratum/crypto.h>
+#include <stratum/hash.h>
 #include <stratum/types.h>
 
 #include <stdlib.h>
@@ -102,11 +102,17 @@ stm_status stm_btree_node_encrypt(const stm_btree_crypt_ctx *cx,
                                     uint64_t paddr, uint64_t gen,
                                     uint8_t *buf, size_t node_size)
 {
-    if (!cx || !cx->metadata_key || !buf) return STM_EINVAL;
+    if (!stm_btree_crypt_ctx_ok(cx) || !buf) return STM_EINVAL;
     if (node_size < STM_BTNODE_MIN_SIZE) return STM_EINVAL;
 
     /* Ciphertext region = node minus the trailing tag slot. */
     size_t ciphertext_len = node_size - STM_BTNODE_CSUM_SIZE;
+    if (cx->plain) {
+        stm_blake3_hash h;
+        stm_blake3(buf, ciphertext_len, &h);
+        memcpy(buf + ciphertext_len, h.bytes, STM_BTNODE_CSUM_SIZE);
+        return STM_OK;
+    }
 
     uint8_t nonce[STM_AEAD_NONCE_LEN];
     uint8_t ad[AD_LEN];
@@ -139,10 +145,16 @@ stm_status stm_btree_node_decrypt(const stm_btree_crypt_ctx *cx,
                                     uint64_t paddr, uint64_t gen,
                                     uint8_t *buf, size_t node_size)
 {
-    if (!cx || !cx->metadata_key || !buf) return STM_EINVAL;
+    if (!stm_btree_crypt_ctx_ok(cx) || !buf) return STM_EINVAL;
     if (node_size < STM_BTNODE_MIN_SIZE) return STM_EINVAL;
 
     size_t ciphertext_len = node_size - STM_BTNODE_CSUM_SIZE;
+    if (cx->plain) {
+        stm_blake3_hash h;
+        stm_blake3(buf, ciphertext_len, &h);
+        return memcmp(buf + ciphertext_len, h.bytes, STM_BTNODE_CSUM_SIZE) == 0
+             ? STM_OK : STM_ECORRUPT;
+    }
 
     uint8_t nonce[STM_AEAD_NONCE_LEN];
     uint8_t ad[AD_LEN];

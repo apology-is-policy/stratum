@@ -86,6 +86,15 @@ static stm_status sr_commit(stm_sync *s)
     return fs ? stm_fs_commit(fs) : stm_sync_commit(s);
 }
 
+/* What is changed in the stores behind the fs, admitted first: `pieces`
+ * reserved, each of them a chunk's perhaps, and `drops` let go. */
+static void sr_claim(stm_fs *fs, uint64_t pieces, uint64_t drops)
+{
+    stm_sync_store_growth g = { .data_pieces = pieces, .chunks = pieces,
+                                .data_drops = drops };
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
+}
+
 /* A snapshot record written behind the fs, admitted first as one entry in
  * the snapshot store. */
 static stm_status sr_snapshot_create(stm_snapshot_index *sidx, uint64_t ds,
@@ -135,6 +144,7 @@ typedef struct {
     stm_recv_handle *h;
     stm_fs          *fs;
     uint64_t         ds;
+    uint64_t         applied;       /* chunks it may let go when it closes */
 } sr_recv_t;
 static sr_recv_t g_sr_recv[16];
 
@@ -160,8 +170,12 @@ static stm_status sr_recv_init(stm_sync *s, uint64_t ds,
  * and sixteen open slots must outlast a whole run in one process. */
 static void sr_recv_close(stm_recv_handle *h)
 {
-    for (size_t i = 0; h && i < 16u; i++)
-        if (g_sr_recv[i].h == h) g_sr_recv[i] = (sr_recv_t){0};
+    for (size_t i = 0; h && i < 16u; i++) {
+        if (g_sr_recv[i].h != h) continue;
+        if (g_sr_recv[i].fs && g_sr_recv[i].applied != 0u)
+            sr_claim(g_sr_recv[i].fs, 0, g_sr_recv[i].applied);
+        g_sr_recv[i] = (sr_recv_t){0};
+    }
     stm_recv_close(h);
 }
 
@@ -171,8 +185,8 @@ static stm_status sr_recv_apply(stm_recv_handle *h, const void *rec,
     for (size_t i = 0; i < 16u; i++) {
         if (g_sr_recv[i].h != h || !g_sr_recv[i].fs) continue;
         uint64_t d = (uint64_t)len / 4096u + 1u;
-        stm_sync_store_growth g = { .data_pieces = 1u, .data_drops = d };
-        STM_ASSERT_OK(stm_fs_claim_raw_for_test(g_sr_recv[i].fs, 0, 0, 0, &g));
+        sr_claim(g_sr_recv[i].fs, 1u, d);
+        g_sr_recv[i].applied++;
         stm_status c = stm_fs_claim_raw_for_test(g_sr_recv[i].fs,
                                                  g_sr_recv[i].ds, 1u, d, NULL);
         /* A target the pool lacks: the apply fails before it writes in
@@ -183,9 +197,9 @@ static stm_status sr_recv_apply(stm_recv_handle *h, const void *rec,
     return stm_recv_apply(h, rec, len);
 }
 
-static void testpool_setup_sz(testpool *p, const char *tag,
-                              const uint64_t pool_uuid[2],
-                              uint64_t dev_bytes)
+static void testpool_setup_area(testpool *p, const char *tag,
+                                const uint64_t pool_uuid[2],
+                                uint64_t dev_bytes, uint64_t area_bytes)
 {
     snprintf(p->path,    sizeof p->path,    "%s/stm_v2_sr_%s_%d.bin", stm_test_dir(),
              tag, (int)getpid());
@@ -198,7 +212,7 @@ static void testpool_setup_sz(testpool *p, const char *tag,
 
     stm_fs_format_opts fopts = {
         .device_size_bytes    = dev_bytes,
-        .bootstrap_size_bytes = BS_BYTES,
+        .bootstrap_size_bytes = area_bytes,
         .pool_uuid            = { pool_uuid[0], pool_uuid[1] },
         .device_uuid          = { 0xCC, 0xDD },
         .keyfile_path         = p->keyfile,
@@ -208,6 +222,13 @@ static void testpool_setup_sz(testpool *p, const char *tag,
     stm_fs_mount_opts mopts = { .read_only = false, .keyfile_path = p->keyfile };
     STM_ASSERT_OK(stm_fs_mount(p->path, &mopts, &p->fs));
     sr_pool_add(p);
+}
+
+static void testpool_setup_sz(testpool *p, const char *tag,
+                              const uint64_t pool_uuid[2],
+                              uint64_t dev_bytes)
+{
+    testpool_setup_area(p, tag, pool_uuid, dev_bytes, BS_BYTES);
 }
 
 static void testpool_setup(testpool *p, const char *tag,
@@ -2447,6 +2468,7 @@ static void hold_commit2(testpool *p)
 static uint64_t hold_take(testpool *p, uint64_t old, uint64_t len)
 {
     uint64_t got = 0;
+    sr_claim(p->fs, 1u, 0);
     STM_ASSERT_OK(stm_alloc_reserve(hold_alloc(p, old), len, old, &got));
     size_t n = (size_t)(len * STM_UB_SIZE);
     uint8_t *junk = malloc(n);
@@ -2467,6 +2489,7 @@ static uint64_t hold_take(testpool *p, uint64_t old, uint64_t len)
 
 static void hold_untake(testpool *p, uint64_t got)
 {
+    sr_claim(p->fs, 0, 1u);
     STM_ASSERT_OK(stm_alloc_unreserve(hold_alloc(p, got), got));
 }
 
@@ -2486,6 +2509,7 @@ static void hold_expect_released(testpool *p, uint64_t old, uint64_t len)
     hold_commit2(p);
     STM_ASSERT_ERR(stm_alloc_lookup(hold_alloc(p, old), old, NULL, NULL), STM_ENOENT);
     uint64_t got = 0;
+    sr_claim(p->fs, 1u, 0);
     STM_ASSERT_OK(stm_alloc_reserve(hold_alloc(p, old), len, old, &got));
     STM_ASSERT_EQ(got, old);
     hold_untake(p, got);
@@ -2840,6 +2864,7 @@ STM_TEST(send_of_a_record_naming_a_freed_block_is_refused) {
     STM_ASSERT_OK(stm_fs_write(src.fs, 1, 1, 0, a, sizeof a));
     STM_ASSERT_OK(stm_fs_commit(src.fs));
     const uint64_t old = hold_rec(&src, 1).paddrs[0];
+    sr_claim(src.fs, 0, 1u);
     STM_ASSERT_OK(stm_alloc_free(hold_alloc(&src, old), old, 0u));
     hold_commit2(&src);
     STM_ASSERT_EQ(hold_rec(&src, 1).paddrs[0], old);
@@ -2852,6 +2877,7 @@ STM_TEST(send_of_a_record_naming_a_freed_block_is_refused) {
     /* The record still names the block, and the next write would be given
      * it (then refused at publish): keep it out of the way first. */
     uint64_t len = 2u, took = 0;
+    sr_claim(src.fs, 1u, 0);
     STM_ASSERT_OK(stm_alloc_reserve(hold_alloc(&src, old), len, old, &took));
     STM_ASSERT_EQ(took, old);
     hold_expect_none_left(&src);
@@ -2893,6 +2919,7 @@ STM_TEST(send_of_a_record_naming_a_given_out_block_fails_closed) {
     const uint64_t snap = sr_send_snap(stm_fs_sync_for_test(src.fs), 1);
     uint64_t len = 0;
     STM_ASSERT_OK(stm_alloc_lookup(hold_alloc(&src, old), old, &len, NULL));
+    sr_claim(src.fs, 0, 1u);
     STM_ASSERT_OK(stm_alloc_free(hold_alloc(&src, old), old, 0u));
     hold_commit2(&src);
     const uint64_t took = hold_take(&src, old, len);
@@ -4748,8 +4775,10 @@ STM_TEST(send_walk_keeps_its_tree_through_commits_that_reuse_nodes) {
     for (int leg = 0; leg < 2; leg++) {
         const bool control = leg == 1;
         testpool src;
-        testpool_setup_sz(&src, control ? "nrc_src" : "nrw_src", POOL_UUID_SRC,
-                          UINT64_C(192) * 1024u * 1024u);
+        /* A metadata area so small that the rounds' commits, some nodes each,
+         * come round to the ones given back. */
+        testpool_setup_area(&src, control ? "nrc_src" : "nrw_src", POOL_UUID_SRC,
+                            UINT64_C(192) * 1024u * 1024u, BS_BYTES / 2u);
         testpool tgt;
         testpool_setup_sz(&tgt, control ? "nrc_tgt" : "nrw_tgt", POOL_UUID_TGT,
                           UINT64_C(64) * 1024u * 1024u);

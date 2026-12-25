@@ -17,12 +17,10 @@ The dataset module is the bridge between:
   `clone.tla::SnapWithClonesUndeletable`).
 
 In-RAM storage is an array of `dataset_slot` in id order, searched by
-halves (slots are append-only — Destroy marks ABSENT, the slot stays —
-and a load, whose tree is in the byte order of its little-endian keys,
-sorts them). On-disk
-representation is a btree_store-encoded, AEAD-encrypted Bε-tree
-under `ub_main_root`, keyed by le64 dataset_id with a reserved
-key=0 entry holding pool-property defaults.
+halves (slots are append-only: Destroy marks ABSENT, the slot stays). On
+the disk the index is one tree under `ub_main_root`, the image of the slots
+(`33-tree-image.md`), keyed by be64 dataset_id with a reserved key=0 entry
+holding pool-property defaults.
 
 ## Public API
 
@@ -36,9 +34,9 @@ stm_status stm_dataset_index_advance_txg (stm_dataset_index *idx, uint64_t new_t
 stm_status stm_dataset_index_current_txg (const stm_dataset_index *idx, uint64_t *out_txg);
 ```
 
-`_create` allocates the root (id=1, parent=0, name=""), seeds
-`next_id = 2`, marks the handle dirty so the first commit will
-persist. `_close` frees slots + any allocated buffers; the bdev /
+`_create` allocates the root (id=1, parent=0, name="") and seeds
+`next_id = 2`; everything counts as touched, so the first commit writes
+it. `_close` frees slots + any allocated buffers; the bdev /
 bootstrap / metadata_key are borrowed and outlive the handle.
 
 `_advance_txg` is monotonic-only (rejects strict regression with
@@ -191,28 +189,35 @@ both shapes preserve the long-run safety invariant
 stm_status stm_dataset_index_set_storage    (idx, bdev_0, boot_0);
 stm_status stm_dataset_index_set_crypt_ctx  (idx, key, pool_uuid, dev_uuid_0);
 
-stm_status stm_dataset_index_load_at        (idx, root_paddr, root_gen, csum);
-stm_status stm_dataset_index_commit         (idx, target_gen, *out_paddr, *out_csum);
-stm_status stm_dataset_index_get_root       (idx, *out_paddr, out_csum);
-stm_status stm_dataset_index_get_gen        (idx, *out_root_gen);
+stm_status stm_dataset_index_load           (idx, *root);
+stm_status stm_dataset_index_flush          (idx, target_gen, *out_root);
+stm_status stm_dataset_index_finalize       (idx);
+void       stm_dataset_index_abort          (idx);
+void       stm_dataset_index_keep           (idx);
 stm_status stm_dataset_index_verify         (idx);
+stm_status stm_dataset_index_check          (idx, *out_same);       // tests
 
 stm_status stm_dataset_index_get_next_id    (idx, *out_next_id);
 stm_status stm_dataset_index_set_next_id    (idx, next_id);
 ```
 
-`commit` serializes the current state to a fresh btree node, frees
-the previous root's nodes (deferred-free at `target_gen`), and
-returns the new (paddr, csum). Idempotent on clean: a `dirty=false`
-handle returns the cached values without rewriting (R7c P2-5 / R14b
-P2-1 parallel — load-bearing for `quorum.tla::ContentQuorumAtGen`).
+`flush`, `finalize`, `abort` and `keep` are the image's steps
+(`33-tree-image.md` 33.3). Each call that changes a dataset's record or the
+pool's defaults touches that key, and one that changes nothing touches
+nothing; a flush writes the touched records and answers the root the tree
+would have. With none it answers the root there is, so that a commit's retry
+stamps the same uberblock (`quorum.tla::ContentQuorumAtGen`). The flush comes
+after `commit_engines_flush`: a dataset's record holds its engine's root, and
+an engine whose root changed touches it. When the engines are aborted the
+records go back and are touched again, so a flush that was kept for a retry is
+not answered for engines that are gone.
 
-`load_at` hydrates into a shadow buffer first, sorts it by id (the tree
-yields its little-endian keys in byte order, 256 before 1; iteration
-promises id order, `dataset_ids_come_in_order_after_a_load`), validates structural
-invariants (`ds_validate_shadow`: root has parent=0 + origin=0; no
-orphan parents; no cycles; sibling-name uniqueness), then atomically swaps into the live index. A failed
-load leaves the index unchanged.
+`load` hydrates into a shadow buffer first, in id order as the tree has it,
+validates structural invariants (`ds_validate_shadow`: root has parent=0 +
+origin=0; no orphan parents; no cycles; sibling-name uniqueness) and that the
+root dataset and the pool's defaults are there, then atomically swaps into the
+live index. A failed load leaves the index unchanged, and the tree it refused
+is not taken for the index's: the next commit writes everything.
 
 `set_next_id` is used at mount to seed from `ub_next_dataset_id`;
 refuses regression below `max_present + 1` (R31 P2-4).
@@ -298,7 +303,7 @@ snapshot's captured root with no engine flush behind it. The call
 drops the slot's in-RAM engine (so the next `get_engine` re-opens
 at the new triple AND the M-cascade — which flushes only OPEN
 engines — skips the slot, leaving the stamped triple untouched
-through to the `dataset_index_commit`), and marks the index dirty
+through to the `dataset_index_flush`), and touches the record
 (R157 P2-1 — only when the triple actually changed). A NULL
 `root_csum` ⇒ all-zero. The caller validates the triple
 (`stm_btree_engine_verify`); `set_engine_root` stamps it verbatim.
@@ -335,7 +340,7 @@ an all-zero triple scans nothing (`STM_OK`, `cb` never invoked).
 **1c-i posture**: the four metadata modules (inode / dirent / xattr
 / extent_index) STILL route through the pool-global 4-engine
 cascade. The per-dataset engines stand up + survive the lifecycle
-(create / destroy / index close / load_at swap) but are not yet
+(create / destroy / index close / load swap) but are not yet
 consumed by any module. Subsequent chunks (1c-ii..1c-v) migrate
 each module to consume the per-dataset engine via
 `stm_metakey_compose`; 1c-vi retires the four pool-global engines +
@@ -351,8 +356,8 @@ reserved-zeroes `ub_{inode,dirent,xattr,extent}_root`.
 - Index close: every slot's engine is destroyed before slots[] is
   freed (defense-in-depth — destroyed slots already had their
   engine closed at destroy time).
-- `load_at`: existing slots' engines are closed before the
-  wholesale shadow-swap. In practice `load_at` runs on a fresh idx
+- `load`: existing slots' engines are closed before the
+  wholesale shadow-swap. In practice `load` runs on a fresh idx
   with no engines yet (R65 P3-1), but the discipline carries.
 
 **Crypt forward-note (TLY-A6)**: per-dataset DEKs threaded through
@@ -616,9 +621,8 @@ offsets in lockstep AND bump STM_UB_VERSION.
 - Merkle: BLAKE3 of node ciphertext bytes; chains up through
   `ub_main_root.bp_csum` to `ub_merkle_root`.
 
-The dataset tree's `tree_id` is 0 (consistent with alloc_roots +
-keyschema; tree_id is metadata-only, doesn't gate anything at
-runtime).
+The tree is sealed under a number of its own, `STM_TREE_IMAGE_ID_DATASETS`,
+so that none of its nodes passes for one of another tree.
 
 ## Spec cross-reference
 
@@ -631,29 +635,27 @@ runtime).
 ## Implementation notes
 
 - **Linear-array storage**: O(n) lookup, fine for the MVP scale
-  (a typical pool has < 1000 datasets). The on-disk btree gives
-  O(log n) random reads at commit/load time; in-RAM lookup is
-  rebuilt as a flat array for simplicity.
-- **Shadow swap on load**: `load_at` builds a shadow `dataset_slot`
-  array from the deserialized btree, validates structural invariants,
+  (a typical pool has < 1000 datasets).
+- **Shadow swap on load**: `load` builds a shadow `dataset_slot`
+  array from the tree's records, validates structural invariants,
   then atomically swaps in. Failures (decode error / ENOMEM /
   validator) leave the live index untouched.
-- **txg advance at load (R31 P2-1)**: `load_at` walks the loaded
+- **txg advance at load (R31 P2-1)**: `load` walks the loaded
   slots and bumps `idx->current_txg` to `max(loaded created_txg)`.
   Without this, post-mount Create stamps a `created_txg` less than
   persisted slots — `BirthTxgMonotonic` violation.
 - **Cross-module clone-check**: snap_delete invokes the cb
   registered by sync; cb queries `stm_dataset_clones_count_for_snap`.
   Lock order is snap_idx outer, dataset_idx inner.
-- **Idempotent commit**: dirty flag short-circuits when no mutation
-  has occurred since the last successful persist. Load-bearing for
-  retry-equivalent UB content under `quorum.tla::ContentQuorumAtGen`.
+- **Idempotent commit**: with no key touched since the last commit the
+  flush answers the root there is. Load-bearing for retry-equivalent UB
+  content under `quorum.tla::ContentQuorumAtGen`.
 
 ## Tests
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_dataset` | 86 | Lifecycle (create/destroy/rename/move w/ all error paths); concurrent Create stress (8 threads × 100 ops); IdMonotonic / BirthTxgMonotonic / SiblingNameUnique / ForestStructure / RootInvariant; property API (5 props × 3 kinds × inherit-walk); STM_PROP_PROMOTE_DECAY_WINDOW chain inheritance + explicit-zero-as-legal-value (P7-CAS-12); property-mutation gen counter advance on each mutation type + no-advance on idempotent / failed mutation + NULL-defensive read (P7-CAS-14); clone create + arg validation + sibling-collision; promote semantics; clones_count_for_snap; persist roundtrip including pool defaults, ABSENT slots, properties (all 5 slots in v22 layout), clones, and post-mount counters; idempotent commit; tamper detection (csum/key/gen); next_id + current_txg seeding from on-disk + UB. 9.7-impl-1c per-dataset engine substrate (9 tests): EINVAL on NULL / dataset_id=0; storage+crypt-unbound EINVAL; ENOENT on missing dataset; lazy create + cached-handle on second get; insert/lookup roundtrip on the opened engine; engine instances distinct per dataset (D1 invariant); close + re-open; close idempotent on never-opened slot; destroy closes engine → subsequent get ENOENT; index close releases all open engines without leaking. 9.7-impl-4 `set_engine_root` (2 tests): triple round-trips through lookup + NULL-csum⇒zero; arg validation (NULL idx / dataset_id=0 / unknown dataset). 9.7-impl-4b `collect_engine_paddrs_at` (2 tests): arg validation (NULL idx / NULL cb / dataset_id=0 / storage-unbound EINVAL); all-zero "empty dataset" triple → STM_OK with cb never invoked. 9.7-impl-4c `scan_engine_range_at` (2 tests): arg validation (NULL idx / NULL cb / dataset_id=0 / NULL-key-nonzero-length / storage-unbound EINVAL); all-zero "empty dataset" triple → STM_OK with cb never invoked. |
+| `test_dataset` | 88 | Each kind of change alone in its commit, every record compared with the tree after it, and what changes nothing writes nothing (v38); the records go back with their engines, whichever is aborted first, and a kept flush is not answered for engines that are gone. Lifecycle (create/destroy/rename/move w/ all error paths); concurrent Create stress (8 threads × 100 ops); IdMonotonic / BirthTxgMonotonic / SiblingNameUnique / ForestStructure / RootInvariant; property API (5 props × 3 kinds × inherit-walk); STM_PROP_PROMOTE_DECAY_WINDOW chain inheritance + explicit-zero-as-legal-value (P7-CAS-12); property-mutation gen counter advance on each mutation type + no-advance on idempotent / failed mutation + NULL-defensive read (P7-CAS-14); clone create + arg validation + sibling-collision; promote semantics; clones_count_for_snap; persist roundtrip including pool defaults, ABSENT slots, properties (all 5 slots in v22 layout), clones, and post-mount counters; idempotent commit; tamper detection (csum/key/gen); next_id + current_txg seeding from on-disk + UB. 9.7-impl-1c per-dataset engine substrate (9 tests): EINVAL on NULL / dataset_id=0; storage+crypt-unbound EINVAL; ENOENT on missing dataset; lazy create + cached-handle on second get; insert/lookup roundtrip on the opened engine; engine instances distinct per dataset (D1 invariant); close + re-open; close idempotent on never-opened slot; destroy closes engine → subsequent get ENOENT; index close releases all open engines without leaking. 9.7-impl-4 `set_engine_root` (2 tests): triple round-trips through lookup + NULL-csum⇒zero; arg validation (NULL idx / dataset_id=0 / unknown dataset). 9.7-impl-4b `collect_engine_paddrs_at` (2 tests): arg validation (NULL idx / NULL cb / dataset_id=0 / storage-unbound EINVAL); all-zero "empty dataset" triple → STM_OK with cb never invoked. 9.7-impl-4c `scan_engine_range_at` (2 tests): arg validation (NULL idx / NULL cb / dataset_id=0 / NULL-key-nonzero-length / storage-unbound EINVAL); all-zero "empty dataset" triple → STM_OK with cb never invoked. |
 | `test_sync` | 24 | Mount/unmount roundtrip via sync handle; snap delete refused with clone (cb wires through); destroy-all-clones unblocks delete; clone state survives mount with cb rehydration. |
 
 ## Status
@@ -661,7 +663,7 @@ runtime).
 - [x] Create / Destroy / Rename / Move with full precondition coverage.
 - [x] Property system (3 kinds × set/clear/effective).
 - [x] Clone create / Promote / clones_count_for_snap.
-- [x] Persistent storage via btree_store (P6-persist).
+- [x] Persistent storage (P6-persist), as a tree image since v38.
 - [x] Cross-module SnapWithClonesUndeletable enforcement (cb hook).
 - [x] R31 atomic shadow-swap on load + structural validator.
 - [x] Idempotent commit.
@@ -684,10 +686,9 @@ runtime).
 
 ## Known caveats
 
-- **Size**: the index is a `stm_btree_store` tree of at most two levels,
-  328 entries of the largest size to a leaf and 1722 leaves. A pool
-  runs out of keys first: every dataset has at least one in the key schema,
-  which holds about 160 000 ([06-keyschema.md](06-keyschema.md)).
+- **Size**: the index's tree has no bound of its own. A pool runs out of
+  keys first: every dataset has at least one in the key schema, which holds
+  about 160 000 ([06-keyschema.md](06-keyschema.md)).
 - **R31 P1-1 contract**: callers MUST NOT mutate the index while
   `sync_commit` is in flight or between EQUORUM retries. Documented
   in `stm_sync_dataset_index` docstring; enforcement is caller-side
@@ -701,7 +702,7 @@ runtime).
   dataset would no longer resolve at open (OPEN-BUGS (cs)).
 - **No cross-module CloneOriginPresent at load**: a corrupt UB
   could refer to a snapshot id that doesn't exist in the snapshot
-  index. The dataset module's load_at validates structural
+  index. The dataset module's load validates structural
   invariants but doesn't query the snapshot module. The cb at
   snap-delete time enforces the spec invariant operationally; full
   static check is deferred.

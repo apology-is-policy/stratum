@@ -6,14 +6,13 @@
  *       specs/btree.tla (the COW-commit spec),
  *       docs/reference/24-btree-engine.md (as-built reference).
  *
- * This is the on-disk metadata tree engine that replaces the
- * whole-tree-rebuild `btree_store` MVP. A tree is a paddr-addressed
+ * This is the engine of every metadata tree on the disk. A tree is a
+ * paddr-addressed
  * copy-on-write B+tree: leaves hold sorted (key, value) entries,
  * internal nodes hold sorted pivot keys + child pointers, and the
- * tree nests to arbitrary depth (the old `btree_store` two-level cap
- * is gone). Each node is one bootstrap-allocator node — 16 KiB — and
- * is AEGIS-256 encrypted with a per-node BLAKE3 Merkle csum, exactly
- * as `btree_store` nodes are.
+ * tree nests to arbitrary depth. Each node is one bootstrap-allocator node — 16 KiB — and
+ * is AEGIS-256 encrypted with a per-node BLAKE3 Merkle csum
+ * (btree_store.h).
  *
  * A tree's durable identity is the triple (root_paddr, root_gen,
  * root_csum) — the same shape the uberblock and snapshot entries
@@ -64,9 +63,8 @@ typedef struct stm_ebr_thread stm_ebr_thread;
 /*
  * Engine node size: 16 KiB — exactly one bootstrap-allocator node
  * (STM_BOOTSTRAP_NODE_BLOCKS × 4 KiB). The engine reserves one
- * bootstrap node per tree node via the I/O vtable. Smaller than the
- * 128-KiB legacy `btnode` (STM_BTNODE_SIZE) so copy-on-write rewrites
- * a leaf-to-root path for a fraction of the bytes (design §3.4).
+ * bootstrap node per tree node via the I/O vtable: small, as copy-on-write
+ * rewrites a whole leaf-to-root path (design §3.4).
  */
 #define STM_BTREE_ENGINE_NODE_SIZE      (16u * 1024u)
 
@@ -129,7 +127,8 @@ typedef struct {
  * STM_BTREE_ENGINE_NODE_SIZE regions). `cx` carries the metadata key +
  * pool/device uuids for per-node AEAD. Both `vt` and `cx->metadata_key`
  * are BORROWED — the caller keeps them alive for the engine's lifetime.
- * `tree_id` is written verbatim into each node header (0 if unused).
+ * `tree_id` is written into each node header (0 if unused); see
+ * stm_btree_engine_own_nodes_only.
  *
  * Returns STM_EINVAL on NULL arguments, STM_ENOMEM on allocation
  * failure.
@@ -156,6 +155,11 @@ stm_status stm_btree_engine_open(const stm_btree_store_vtable *vt,
                                   uint64_t root_paddr, uint64_t root_gen,
                                   const uint8_t root_csum[32],
                                   stm_btree_engine **out_eng);
+
+/* Take no node that carries another tree's number (STM_ECORRUPT): before the
+ * first descent. Not for a dataset's engine, as a clone's tree begins as its
+ * origin's. */
+void stm_btree_engine_own_nodes_only(stm_btree_engine *eng);
 
 /* Release the engine and every in-memory node. Does NOT commit — a
  * caller with uncommitted changes must commit first. If a commit was
@@ -771,6 +775,17 @@ STM_MUST_USE
 stm_status stm_btree_engine_commit_abort(stm_btree_engine *eng);
 
 /*
+ * Give back the memory of every clean leaf below the root that was written
+ * before generation `before_gen` (UINT64_MAX: of every one). It is read again
+ * when it is wanted. For an engine that one thread uses at a time and that has
+ * never taken a _concurrent write: nobody may be reading a leaf that goes.
+ * STM_ENOTSUPPORTED after a _concurrent write, STM_EBUSY during an
+ * un-finalized commit flush, STM_EINVAL on NULL.
+ */
+stm_status stm_btree_engine_drop_leaves(stm_btree_engine *eng,
+                                        uint64_t before_gen);
+
+/*
  * Return the current durable root triple. STM_EINVAL if the tree has
  * never been committed (a freshly created tree has no durable root),
  * STM_EBUSY during an un-finalized commit flush.
@@ -879,13 +894,17 @@ typedef struct {
  * stm_btree_engine_leaf_bytes over the inserts and `spill` their
  * stm_btree_engine_spill_blocks. `reach` bounds the durable tree's leaves
  * the messages land on: 0 means one per message; a claim whose keys all
- * lie in one key range may pass stm_btree_engine_leaves_in_range of it. */
+ * lie in one key range may pass stm_btree_engine_leaves_in_range of it.
+ * `tail_bytes`, when not 0: there are no deletes, and each insert, the debt's
+ * own with them, has a key past every key the tree has when it comes, and
+ * takes at most so many leaf bytes. */
 typedef struct {
     uint64_t puts;
     uint64_t dels;
     uint64_t spill;
     uint64_t put_bytes;
     uint64_t reach;
+    uint64_t tail_bytes;
 } stm_btree_engine_claim;
 
 /* True for a tree created fresh (no durable root) that no op has changed

@@ -315,7 +315,7 @@ before them and leaves the countdown as it was.
 |---|---|
 | `sb` (label + uberblock I/O) | `stm_bdev_read` / `_write` + `_fsync`. No async. |
 | `bootstrap` (header + bitmap slots) | Sync ops only. Slots A/B ping-pong for torn-write safety. |
-| `btree_store` (AEAD-encrypted node serialization) | `stm_bdev_read` / `_write` of a 4 KiB ciphertext payload per node. |
+| the metadata trees (`engine_store.c`, `tree_image.c`) | `stm_bdev_read` / `_write` of one sealed 16 KiB node. |
 | `sync` (commit protocol) | Sync `stm_bdev_write` + `_fsync`, one device after another (each uberblock through `stm_sb_ub_write_copies`, or two copies at a time through `stm_sb_ub_write_half`); a quorum of devices must confirm. |
 | `sync` (mirror read) | Sync `stm_bdev_read`; csum-verify above. |
 | `scrub` (P5-5-α) | Per-block sync `stm_bdev_read`; failures counted. |

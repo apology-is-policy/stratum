@@ -166,7 +166,7 @@ static const uint8_t g_bench_key[32] = {
 
 static stm_btree_crypt_ctx bench_cx(void)
 {
-    stm_btree_crypt_ctx cx;
+    stm_btree_crypt_ctx cx = { 0 };
     cx.metadata_key   = g_bench_key;
     cx.pool_uuid[0]   = UINT64_C(0x1111111111111111);
     cx.pool_uuid[1]   = UINT64_C(0x2222222222222222);

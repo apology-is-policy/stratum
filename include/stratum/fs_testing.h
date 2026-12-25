@@ -114,10 +114,6 @@ void stm_fs_set_free_cleanup_hook_for_test(stm_fs *fs,
  */
 uint64_t stm_fs_floored_commits_for_test(stm_fs *fs);
 
-/* With `on`, every commit takes the holes the last one freed before it breaks
- * a whole group, not only one that needs them for its reserve. */
-void stm_fs_fill_commits_for_test(stm_fs *fs, bool on);
-
 /*
  * The nodes the deletes' reserve holds for the dataset trees this epoch:
  * the largest of every dataset's minimal delete after this commit.
@@ -128,14 +124,16 @@ uint64_t stm_fs_deletes_reserve_nodes_for_test(stm_fs *fs);
 uint64_t stm_fs_dataset_delete_nodes_for_test(stm_fs *fs, uint64_t ds);
 
 /*
- * The whole deletes' reserve this epoch would keep, uncredited (a minimal
- * delete's nodes and whole groups, the stores rewritten with it), and what
- * device 0's bootstrap had available as the epoch began.
+ * The whole deletes' reserve this epoch would keep, uncredited, in nodes (a
+ * minimal delete's in the dataset trees and in the stores), and those device
+ * 0's bootstrap had available as the epoch began.
  */
-void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve_nodes,
-                                     uint64_t *reserve_groups,
-                                     uint64_t *avail_nodes,
-                                     uint64_t *avail_groups);
+void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve,
+                                     uint64_t *avail);
+
+/* The deletes' reserve were the stores of these sizes, in nodes. */
+uint64_t stm_fs_deletes_reserve_over_for_test(stm_fs *fs,
+                                              const stm_sync_stores *stores);
 
 /*
  * Make the next inode free that unlink, rmdir, rename over an existing
@@ -302,8 +300,7 @@ void stm_fs_leave_next_rollback_gain_unread_for_test(stm_fs *fs);
  * false: bounded, not read) and the credit it kept after them.
  */
 void stm_fs_rollback_settle_for_test(stm_fs *fs, bool *gain_known,
-                                     uint64_t *gain_n, uint64_t *gain_g,
-                                     uint64_t *settled_n, uint64_t *settled_g);
+                                     uint64_t *gain, uint64_t *settled);
 
 /*
  * With `off`, a snapshot rollback's admission credits nothing for the
@@ -332,8 +329,7 @@ void stm_fs_set_surplus_hook_for_test(stm_fs *fs, stm_fs_free_cleanup_hook fn,
  * What the last snapshot rollback's admission credited for the nodes its
  * commit frees (stm_sync_meta_free_credit), as last asked.
  */
-void stm_fs_rollback_credit_for_test(stm_fs *fs, uint64_t *out_nodes,
-                                     uint64_t *out_groups);
+uint64_t stm_fs_rollback_credit_for_test(stm_fs *fs);
 
 /*
  * Make the next dataset destroy fail with `fail` after every change and

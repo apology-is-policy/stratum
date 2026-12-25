@@ -5,13 +5,8 @@
  * The store layer: encode a node, reserve a fresh paddr, AEAD-encrypt
  * under (paddr, gen), Merkle-csum the ciphertext, write; and the
  * reverse — read, Merkle-check, decrypt, decode into a fresh eng_node.
- * Lifts the proven patterns from btree_store/serialize.c — child-bptr
- * pack/unpack, the ciphertext BLAKE3 Merkle link, the post-decrypt
- * plaintext self-csum restore — and runs them at the engine's 16-KiB
- * node size instead of the legacy 128-KiB STM_BTNODE_SIZE.
  *
- * Engine extension over serialize.c's child bptr: the child's birth
- * gen is stored in the bptr's bp_reserved2[0..8). Under incremental
+ * The child's birth gen is stored in the bptr's bp_reserved2[0..8). Under incremental
  * COW every node has its own gen (design §3.9), and the gen is an
  * AEAD-nonce input needed to decrypt the child — so, like bp_csum, it
  * must be carried by the parent.
@@ -69,7 +64,7 @@ static stm_status check_merkle_link(const uint8_t *buf,
 /* After AEAD-decrypt the trailing 32 bytes hold the AEAD tag, not the
  * plaintext self-csum the btnode codec's decode path expects. Recompute
  * BLAKE3 over [0, ENG_CT_LEN) and write it back so the codec's
- * self-csum check passes — the same fix-up serialize.c performs. */
+ * self-csum check passes. */
 static void restore_plaintext_self_csum(uint8_t *buf)
 {
     stm_blake3_hash h;
@@ -714,6 +709,9 @@ stm_status eng_node_read(stm_btree_engine *eng,
 
     stm_btnode_info info;
     s = stm_btnode_peek(buf, STM_BTREE_ENGINE_NODE_SIZE, &info);
+    if (s == STM_OK && (info.gen != gen ||
+                        (eng->own_only && info.tree_id != eng->tree_id)))
+        s = STM_ECORRUPT;
     if (s != STM_OK) { free(buf); return s; }
 
     eng_node *n = NULL;
@@ -938,6 +936,9 @@ stm_status eng_verify_subtree(stm_btree_engine *eng,
 
     stm_btnode_info info;
     s = stm_btnode_peek(buf, STM_BTREE_ENGINE_NODE_SIZE, &info);
+    if (s == STM_OK && (info.gen != gen ||
+                        (eng->own_only && info.tree_id != eng->tree_id)))
+        s = STM_ECORRUPT;
     if (s != STM_OK) { free(buf); return s; }
 
     if (info.kind == STM_BTNODE_KIND_LEAF) {

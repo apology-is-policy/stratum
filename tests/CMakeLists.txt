@@ -98,6 +98,7 @@ stm_add_test(test_fs_identity test_fs_identity.c test_fs_common.c)
 stm_add_test(test_fs_write_path test_fs_write_path.c test_fs_common.c)
 stm_add_test(test_fs_admission test_fs_admission.c test_fs_common.c)
 stm_add_test(test_fs_admission_wall test_fs_admission_wall.c test_fs_common.c)
+stm_add_test(test_fs_reserve test_fs_reserve.c test_fs_common.c)
 stm_add_test(test_fs_damage test_fs_damage.c test_fs_common.c)
 stm_add_test(test_fs_destroy test_fs_destroy.c test_fs_common.c)
 stm_add_test(test_fs_bw test_fs_bw.c test_fs_common.c)
@@ -111,7 +112,8 @@ stm_add_test(test_durability test_durability.c)
 stm_add_test(test_extent     test_extent.c)
 stm_add_test(test_extent_index test_extent_index.c)
 stm_add_test(test_cas_index    test_cas_index.c)
-stm_add_test(test_tree_home    test_tree_home.c)
+stm_add_test(test_tree_image   test_tree_image.c)
+stm_add_test(test_commit_cuts  test_commit_cuts.c test_fs_common.c)
 stm_add_test(test_p9         test_p9.c)
 stm_add_test(test_janus      test_janus.c)
 stm_add_test(test_takename   test_takename.c)
@@ -125,7 +127,7 @@ stm_add_test(test_keyschema_tree test_keyschema_tree.c test_fs_common.c)
 stm_add_test(test_keyfile_passphrase test_keyfile_passphrase.c)
 stm_add_test(test_pool       test_pool.c)
 stm_add_test(test_sync_multi test_sync_multi.c)
-# Its 207 cases format and open pools of up to five file devices. In CI 200 of
+# Its 206 cases format and open pools of up to five file devices. In CI 200 of
 # them took 92 s to 204 s plain and up to 374 s under gcc's thread sanitizer.
 # The limit is for a hang, so it stands well past that.
 set_tests_properties(test_sync_multi PROPERTIES TIMEOUT 900)
@@ -306,7 +308,7 @@ set_tests_properties(test_fs_snapshot_lists PROPERTIES TIMEOUT 300)
 set_tests_properties(test_fs_phase8     PROPERTIES TIMEOUT 180)
 set_tests_properties(test_fs_write_path PROPERTIES TIMEOUT 180)
 set_tests_properties(test_fs_admission PROPERTIES TIMEOUT 180)
-set_tests_properties(test_fs_admission_wall PROPERTIES TIMEOUT 300)
+set_tests_properties(test_fs_admission_wall test_fs_reserve PROPERTIES TIMEOUT 900)
 # Its fills to the create wall are sync-bound (a 41 s test spends 4.6 s of
 # CPU on a Mac): 126-201 s under ctest -j4 on a Mac before the
 # emptied-datasets test, 510 s alone on a Pi's SD card with it.

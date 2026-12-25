@@ -6,4 +6,4 @@ target_include_directories(stm_repair_log PUBLIC
 
 target_link_libraries(stm_repair_log
     PRIVATE stm_warnings stm_sanitize stm_coverage
-    PUBLIC  stm_block stm_bootstrap stm_btnode stm_crypto stm_sb)
+    PUBLIC  stm_tree_image)

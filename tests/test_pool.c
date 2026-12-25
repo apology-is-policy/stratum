@@ -491,8 +491,8 @@ STM_TEST(pool_fs_roundtrip_populates_roster) {
      * restated here so a future version bump that forgets to
      * update this test fails loudly. */
     STM_ASSERT_EQ(stm_load_le32(ub.ub_version), STM_UB_VERSION);
-    STM_ASSERT_EQ(STM_UB_VERSION, 37u);  /* 48-bit inode numbers, v36 -> v37 */
-    STM_ASSERT_EQ(STM_UB_VERSION_MIN_COMPAT, 36u);  /* v36 upgrades on commit */
+    STM_ASSERT_EQ(STM_UB_VERSION, 38u);  /* trees written by the node */
+    STM_ASSERT_EQ(STM_UB_VERSION_MIN_COMPAT, 38u);  /* no upgrade path */
 
     /* Roster fields are populated. */
     STM_ASSERT_EQ(stm_load_le16(ub.ub_device_count), 1u);
@@ -630,10 +630,6 @@ static void format_and_tamper_live_ub(const char *keyfile, ub_mutate_fn mutate)
     stm_bdev_close(d);
 }
 
-static void mutate_version_to_previous(stm_uberblock *ub) {
-    ub->ub_version = stm_store_le32(STM_UB_VERSION - 1u);
-}
-
 static void mutate_version_to_before_min_compat(stm_uberblock *ub) {
     ub->ub_version = stm_store_le32(STM_UB_VERSION_MIN_COMPAT - 1u);
 }
@@ -689,66 +685,6 @@ STM_TEST(pool_mount_refuses_a_pool_older_than_it_reads) {
     stm_fs *fs = NULL;
     STM_ASSERT_ERR(stm_fs_mount(g_tmp_path, &mopts, &fs), STM_EBADVERSION);
     STM_ASSERT(fs == NULL);
-
-    unlink(g_tmp_path);
-    unlink(kf);
-}
-
-/* The newest uberblock, and every copy of it, is at `version`. */
-static void pool_assert_newest_version(uint32_t version)
-{
-    stm_bdev_open_opts bopts = stm_bdev_open_opts_default();
-    stm_bdev *d = NULL;
-    STM_ASSERT_OK(stm_bdev_open(g_tmp_path, &bopts, &d));
-    stm_uberblock ub;
-    uint32_t lbl = 0, slot = 0;
-    STM_ASSERT_OK(stm_sb_mount_scan(d, &ub, &lbl, &slot));
-    STM_ASSERT_EQ(stm_load_le32(ub.ub_version), version);
-    for (uint32_t li = 0; li < STM_LABELS_PER_DEVICE; li++) {
-        stm_uberblock copy;
-        STM_ASSERT_OK(stm_sb_label_read(d, li, slot, &copy));
-        STM_ASSERT_EQ(stm_load_le32(copy.ub_version), version);
-        STM_ASSERT_EQ(stm_load_le64(copy.ub_gen), stm_load_le64(ub.ub_gen));
-    }
-    stm_bdev_close(d);
-}
-
-/* A pool of the previous version mounts: read-only it stays at that
- * version, and a read-write mount's commit stamps STM_UB_VERSION in every
- * copy, which a build of the previous version refuses as a newer build's
- * (pool_mount_refuses_a_ub_from_the_future, one version up). */
-STM_TEST(pool_mount_upgrades_a_pool_of_the_previous_version) {
-    STM_ASSERT_EQ(STM_UB_VERSION_MIN_COMPAT, STM_UB_VERSION - 1u);
-    make_tmp("up_ub");
-    char kf[256];
-    snprintf(kf, sizeof kf, "%s/stm_v2_pool_up_kf_%d.bin", stm_test_dir(), (int)getpid());
-    unlink(kf);
-    make_keyfile(kf);
-
-    format_and_tamper_live_ub(kf, mutate_version_to_previous);
-    pool_assert_newest_version(STM_UB_VERSION - 1u);
-
-    stm_fs_mount_opts mopts;
-    memset(&mopts, 0, sizeof mopts);
-    mopts.keyfile_path = kf;
-    mopts.read_only = true;
-    stm_fs *fs = NULL;
-    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    STM_ASSERT_OK(stm_fs_unmount(fs));
-    pool_assert_newest_version(STM_UB_VERSION - 1u);
-
-    mopts.read_only = false;
-    fs = NULL;
-    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    uint64_t p = 0;
-    STM_ASSERT_OK(stm_fs_reserve(fs, 4u, 0, &p));   /* a real mutation */
-    STM_ASSERT_OK(stm_fs_commit(fs));
-    STM_ASSERT_OK(stm_fs_unmount(fs));
-    pool_assert_newest_version(STM_UB_VERSION);
-
-    fs = NULL;
-    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
-    STM_ASSERT_OK(stm_fs_unmount(fs));
 
     unlink(g_tmp_path);
     unlink(kf);
@@ -875,7 +811,7 @@ STM_TEST(pool_mount_refuses_v5_ub_with_bad_version) {
 /* R15 F6 P2: v6 pools (the intermediate format between P5-3b and
  * P5-3c) have a 40-byte roots-object leaf value; v7 pools have 48.
  * A v6 pool must fail cleanly under v7+ code at the version check,
- * not at the value-length check deep in alloc_roots_load_at. */
+ * not at the value-length check deep in the roots' load. */
 STM_TEST(pool_mount_refuses_v6_ub_with_bad_version) {
     make_tmp("v6_ub");
     char kf[256];

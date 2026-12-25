@@ -63,24 +63,21 @@ stm_status stm_cas_iter  (const stm_cas_index *idx,
                             stm_cas_iter_cb cb, void *ctx);
 stm_status stm_cas_count (const stm_cas_index *idx, size_t *out_count);
 
-/* Persistence (mirror stm_extent_index). */
+/* Persistence. */
 stm_status stm_cas_index_set_storage(stm_cas_index *idx,
                                         stm_bdev *bdev_0, stm_bootstrap *boot_0);
 stm_status stm_cas_index_set_crypt_ctx(stm_cas_index *idx,
                                           const uint8_t *metadata_key,
                                           const uint64_t pool_uuid[2],
                                           const uint64_t device_uuid_0[2]);
-stm_status stm_cas_index_load_at(stm_cas_index *idx, uint64_t root_paddr,
-                                    uint64_t root_gen,
-                                    const uint8_t expected_csum[32]);
-stm_status stm_cas_index_commit (stm_cas_index *idx, uint64_t committed_gen,
-                                    uint64_t *out_root_paddr,
-                                    uint8_t out_root_csum[32]);
-stm_status stm_cas_index_get_root(const stm_cas_index *idx,
-                                     uint64_t *out_root_paddr,
-                                     uint8_t out_root_csum[32]);
-stm_status stm_cas_index_get_gen (const stm_cas_index *idx, uint64_t *out_root_gen);
+stm_status stm_cas_index_load    (stm_cas_index *idx, const stm_tree_image_root *root);
+stm_status stm_cas_index_flush   (stm_cas_index *idx, uint64_t gen,
+                                     stm_tree_image_root *out);
+stm_status stm_cas_index_finalize(stm_cas_index *idx);
+void       stm_cas_index_abort   (stm_cas_index *idx);
+void       stm_cas_index_keep    (stm_cas_index *idx);
 stm_status stm_cas_index_verify  (const stm_cas_index *idx);
+stm_status stm_cas_index_check   (stm_cas_index *idx, bool *out_same);  /* tests */
 
 /* AEAD AD packer (ARCH §7.6.3). */
 void stm_ad_cas_pack(const stm_ad_cas *ad,
@@ -131,22 +128,24 @@ the out-of-band sweep serializes with them naturally.
 
 ## Implementation
 
-`src/cas/cas_index.c` (v2 mirrors `src/extent/extent_index.c`'s shape):
+`src/cas/cas_index.c`:
 
-- **In-RAM**: linear-array `stm_cas_record records[]` with realloc-on-grow
-  cap. ERRORCHECK pthread mutex with `must_lock` / `must_unlock`. Lookup
-  by hash is O(n) memcmp; production graduation to a sorted index or
-  hash table is a future refinement when entry counts exceed the typical
-  10⁵ that linear-scan handles.
-- **Persistence**: `stm_btree_store_serialize` + `_deserialize` over a
-  per-device `stm_btree_mt` populated at commit time, AEAD-encrypted on
-  device 0 under the pool metadata key (same envelope as
-  extent / dataset / snapshot indices). Idempotent commit when clean
-  (returns the cached `(paddr, csum)` without on-disk activity);
-  atomic shadow-swap on load.
-- **Validator**: post-load shadow validation rejects (a) duplicate
-  hashes (CASIndexUnique), (b) cross-record paddr collisions
-  (CASReplicasDisjoint).
+- **In-RAM**: one array of `stm_cas_record`, ascending by hash, under an
+  ERRORCHECK mutex. A lookup is a binary search and a walk needs no sort.
+  An insert moves what comes after it, and asks every entry whether it has one
+  of the new replicas (CASReplicasDisjoint): linear in the entries.
+- **On the disk** (v38): one encrypted tree on device 0 under
+  `ub_cas_index_root`, the image of the entries that have a reference
+  (`33-tree-image.md`). The key is the hash. Insert, ref and deref touch the
+  hash they change, and a flush writes the touched ones.
+- **An entry without a reference** has no record on the disk. The deref that
+  takes the last reference takes the record out with it, and a ref of such an
+  entry puts it back; the sweep that removes the entry changes nothing there.
+- **Load** builds the array beside the old one and swaps. It refuses a tree with
+  a malformed entry (zero hash, zero length, zero refcount, a replica list that
+  is not 1 to 4 distinct blocks) or a block in two entries' lists. The image has
+  seen to it that each hash comes once, and ascending. A tree refused leaves the
+  index what it held, and the next commit writes all of that.
 
 ### On-disk value layout (64 bytes)
 
@@ -361,7 +360,7 @@ tried in order; first AEAD-verifying replica wins.
 `cas_auto_gc_sweep_locked` runs in two contexts:
 
 1. **Inside `stm_sync_commit`** (the original path). Runs BEFORE the
-   per-device `stm_alloc_commit` loop (P7-CAS-3 reordering closes
+   per-device `stm_alloc_flush` loop (P7-CAS-3 reordering closes
    R50 P2-1).
 2. **Out-of-band via `stm_sync_cas_gc_sweep`** (P7-CAS-5). Takes
    `sync->lock` internally; safe to call from any context that
@@ -402,7 +401,7 @@ Two-phase shape (post-P7-CAS-4):
      paddr, s->current_gen)`. **R51 P3-4**: when the target
      device's pool state is `STM_DEV_STATE_FAULTED` or
      `STM_DEV_STATE_REMOVED`, the alloc_free is skipped — the
-     `stm_alloc_commit` per-device loop also skips faulted/removed
+     `stm_alloc_flush` per-device loop also skips faulted/removed
      devices, so a successful alloc_free here would dirty the
      in-RAM alloc tree without ever persisting. Skipping keeps
      in-RAM and on-disk in lockstep. Other failures surface as
@@ -439,18 +438,18 @@ strict improvement.
 
 **Order vs alloc_commit (closes R50 P2-1)**: two-part fix.
 
-The sweep runs BEFORE the per-device `stm_alloc_commit` loop.
+The sweep runs BEFORE the per-device `stm_alloc_flush` loop.
 Phase 2's `stm_alloc_free` calls produce PENDING(free_gen=target_gen)
 entries in the in-RAM alloc trees; alloc_commit then PERSISTS those
 PENDING entries (alloc_commit's own sweep predicate is
 `free_gen<committed_gen`, so PENDING with free_gen=target_gen is
 NOT swept this cycle but IS persisted).
 
-`stm_alloc_load_tree_at` (R51 P1-1 inline fix) post-deserialize
+`stm_alloc_load` (R51 P1-1 inline fix) post-deserialize
 rebuilds `pending_head` by walking the loaded tree for refcount=0
 entries and emitting one `pending_entry` each with
 `free_gen=root_gen`. Without this rebuild, unmount loses the
-in-RAM pending_head; the next mount's `stm_alloc_commit`'s sweep
+in-RAM pending_head; the next mount's `stm_alloc_flush`'s sweep
 walks an empty pending_head and never reclaims tree-resident
 PENDING entries — the cross-mount leak the close claim depends on.
 
@@ -1442,10 +1441,14 @@ precondition broadens the state space modestly).
 
 ## Tests
 
-- `tests/test_cas_index.c` -- 20 unit tests covering lifecycle,
+- `tests/test_cas_index.c` -- 24 unit tests covering lifecycle,
   insert (basic + invalid args + duplicate-hash refusal +
   paddr-collision refusal), ref / deref / gc, lookup, iter (sorted +
-  empty), and a multi-step dedup composition exercise.
+  empty), and a multi-step dedup composition exercise. Four are about
+  the tree on the disk: a round trip; each kind of change alone in its
+  commit, with what a mount would find after it; any changes in any
+  number against a plain list, with mounts between them; and forged
+  trees, of which only the sound ones load.
 - `tests/test_fs.c` -- 19 integration tests:
   - `fs_cas_index_present_at_format`: format-time CAS index reachable
     via `stm_sync_cas_index`; empty.

@@ -837,7 +837,14 @@ stm_status eng_internal_set_pivot(eng_node *n, uint32_t idx,
 /* Splits.                                                                     */
 /* ========================================================================= */
 
-stm_status eng_split_leaf(eng_node *n, eng_node **out_right,
+bool eng_leaf_ends_with(const eng_node *n, const void *key, size_t key_len)
+{
+    if (n->n_entries == 0) return false;
+    const eng_entry *e = &n->entries[n->n_entries - 1u];
+    return eng_key_cmp(e->key, e->key_len, key, key_len) == 0;
+}
+
+stm_status eng_split_leaf(eng_node *n, bool at_tail, eng_node **out_right,
                            uint8_t **out_sep_key, uint32_t *out_sep_len)
 {
     /* Byte-balanced split: pick the split index m in [1, n_entries-1]
@@ -859,6 +866,25 @@ stm_status eng_split_leaf(eng_node *n, eng_node **out_right,
             if (d < best_diff) { best_diff = d; m = i; }
         }
         left_bytes += leaf_entry_ondisk_bytes(&n->entries[i]);
+    }
+    /* Ascending keys never come back to the left half: a balanced split
+     * would leave every leaf half empty for good. Only at the tree's end:
+     * the commit bound's count of splits allows for this cut in one leaf at
+     * a time (ENG_LEAF_RESPLIT_BYTES); elsewhere the same leaf could be cut
+     * again after each tenth of a leaf, and it would be left to the
+     * commit's merges to undo that. The right half must fit too -- it
+     * might not when an earlier split of this leaf failed and left it over
+     * the cap. */
+    if (at_tail) {
+        size_t   left = 0;
+        uint32_t k    = 0;
+        while (k + 1u < n->n_entries) {
+            size_t b = leaf_entry_ondisk_bytes(&n->entries[k]);
+            if (left + b > ENG_LEAF_TAIL_FILL) break;
+            left += b;
+            k++;
+        }
+        if (k > 0 && total - left <= ENG_PAYLOAD_CAP) m = k;
     }
     /* n overflowed => n_entries >= 2 => m lands in [1, n_entries-1]. */
     if (m == 0 || m >= n->n_entries) return STM_EBACKEND;  /* invariant guard */

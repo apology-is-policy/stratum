@@ -27,7 +27,7 @@
 #include <stratum/btree_engine_testing.h>
 #endif
 #include <stratum/btree_store.h>
-#include <stratum/tree_home.h>
+#include <stratum/tree_image.h>
 #include <stratum/ebr.h>              /* stm_ebr_drain -- terminal reclaim at close */
 #include <stratum/engine_store.h>     /* 9.7-impl-1c STM_ENGINE_STORE_VT */
 #include <stratum/super.h>
@@ -93,13 +93,13 @@ typedef struct {
      *
      * Lazily opened on the first stm_dataset_index_get_engine call; NULL
      * means the engine has not been touched yet, the engine was closed
-     * by stm_dataset_index_close_engine, or load_at swapped this slot
+     * by stm_dataset_index_close_engine, or load swapped this slot
      * in from the durable store before any access.
      *
      * Ownership: the index owns the engine handle. Closing happens at
      * stm_dataset_destroy (the slot transitions away from PRESENT), at
      * stm_dataset_index_close (every present slot's engine), and at
-     * load_at (before the wholesale shadow-swap; see ds_swap_in_shadow_locked).
+     * load (before the wholesale shadow-swap; see ds_swap_in_shadow_locked).
      *
      * 1c-i posture: the four metadata modules (inode / dirent / xattr /
      * extent_index) still route through the 4 pool-global engines; this
@@ -171,6 +171,26 @@ typedef struct {
     uint64_t origin_ds;
 } dataset_slot;
 
+/* A record on the disk (the layout is told at "Persistence" below). */
+#define DS_KEY_LEN              8u
+/* v30: 80-byte v22 prefix + 8-byte di_tree_root + 8-byte di_root_gen
+ * + 32-byte di_root_csum = 128 fixed bytes. */
+#define DS_VAL_FIXED            128u
+#define DS_VAL_MAX              (DS_VAL_FIXED + STM_DATASET_NAME_MAX)
+/* The v22 prefix length, before the v30 triple. Used as a literal
+ * offset by the encoder/decoder for the three new fields. */
+#define DS_VAL_V22_PREFIX_LEN   80u
+#define DS_VAL_TREE_ROOT_OFF    (DS_VAL_V22_PREFIX_LEN + 0u)
+#define DS_VAL_ROOT_GEN_OFF     (DS_VAL_V22_PREFIX_LEN + 8u)
+#define DS_VAL_ROOT_CSUM_OFF    (DS_VAL_V22_PREFIX_LEN + 16u)
+#define DS_VAL_ROOT_CSUM_LEN    32u
+_Static_assert(DS_VAL_V22_PREFIX_LEN + 8u + 8u + DS_VAL_ROOT_CSUM_LEN
+                   == DS_VAL_FIXED,
+               "DS_VAL_FIXED must equal the sum of the v22 prefix + "
+               "the v30 triple sizes.");
+#define DS_POOL_DEFAULTS_KEY    UINT64_C(0)
+#define DS_POOL_DEFAULTS_VAL_LEN  (8u * STM_PROP_COUNT)
+
 struct stm_dataset_index {
     pthread_mutex_t lock;
     dataset_slot  **slots;        /* per-slot heap allocations, indexed by
@@ -191,28 +211,13 @@ struct stm_dataset_index {
     /* ----- Persistence (P6-persist) ----- */
     stm_bdev       *bdev;         /* borrowed — device 0; NULL until set_storage */
     stm_bootstrap  *boot;         /* borrowed — device 0's bootstrap */
-    const uint8_t  *metadata_key; /* borrowed (32 bytes); NULL until set_crypt_ctx */
-    uint64_t        pool_uuid[2];
-    uint64_t        device_uuid[2];
-    bool            crypt_set;
 
-    /* Durable root state (last persisted or last loaded). All zero
-     * before any commit/load. */
-    stm_tree_home   home;           /* the root's tree, node by node */
-    uint64_t        root_paddr;
-    uint64_t        root_gen;
-    uint8_t         root_csum[32];
-
-    /* R7c P2-5 / R14b parallel idempotency flag. True iff in-RAM state
-     * has diverged from the durably-persisted root. Fresh handles start
-     * dirty (no durable state yet); load_at clears; mutation sets;
-     * commit clears on success.
-     *
-     * Why load-bearing: sync_commit retries on STM_EQUORUM must produce
-     * byte-identical UB bytes across every device per
-     * quorum.tla::ContentQuorumAtGen. A non-idempotent commit would
-     * allocate a fresh paddr on each call and diverge. */
-    bool            dirty;
+    /* The tree under ub_main_root. Who changes a slot's record or the pool's
+     * defaults touches its key (ds_touch_locked): a commit writes the touched
+     * keys and no others. With none it answers the root it has, so that a
+     * retry stamps the same uberblock (quorum.tla::ContentQuorumAtGen). */
+    stm_tree_image  image;
+    uint8_t         rec[DS_VAL_MAX];    /* ds_record's answer */
 
     /* P7-CAS-14: monotonic counter bumped on every property-state
      * mutation (set_property + clear_property + set_pool_default +
@@ -305,12 +310,15 @@ static inline pthread_mutex_t *dataset_lock(const stm_dataset_index *idx) {
 
 /* 9.7-impl-1c: forward decls — definitions sit alongside the public
  * stm_dataset_index_get_engine / _close_engine API below set_crypt_ctx.
- * Forward-declared here so the early users (close / destroy / load_at
+ * Forward-declared here so the early users (close / destroy / load
  * shadow swap) see them.
  */
 static stm_status dataset_engine_open_locked(stm_dataset_index *idx,
                                                 dataset_slot *slot);
 static void dataset_engine_close_locked(dataset_slot *slot);
+
+static const stm_tree_image_source DS_SRC;
+static void ds_touch_locked(stm_dataset_index *idx, uint64_t id);
 
 /* The three-phase commit holds this slot's engine: between a flush and
  * its finalize or abort, or inside an engine call made unlocked. */
@@ -320,7 +328,7 @@ static bool slot_engine_pinned(const dataset_slot *slot)
 }
 
 /* The index of id's slot among `n`, or SIZE_MAX. Slots ascend by id: a
- * new one takes next_id, above them all, and a load sorts them. */
+ * new one takes next_id, above them all, and a tree has them in order. */
 static size_t slot_index(dataset_slot *const *slots, size_t n, uint64_t id) {
     size_t lo = 0, hi = n;
     while (lo < hi) {
@@ -490,7 +498,7 @@ stm_status stm_dataset_index_create(uint64_t current_txg,
 
     idx->next_id     = 2;  /* root = 1 used; next allocation starts at 2 */
     idx->current_txg = current_txg;
-    idx->dirty       = true;  /* fresh state — needs first persist */
+    stm_tree_image_init(&idx->image, &DS_SRC, idx, STM_TREE_IMAGE_ID_DATASETS);
 
     *out = idx;
     return STM_OK;
@@ -520,7 +528,7 @@ void stm_dataset_index_close(stm_dataset_index *idx) {
     free(idx->damaged_why);
     free(idx->damaged_gone);
     free(idx->slots);
-    stm_tree_home_close(&idx->home);
+    stm_tree_image_close(&idx->image);
     free(idx);
 }
 
@@ -568,7 +576,7 @@ stm_status stm_dataset_create_child(stm_dataset_index *idx,
      * counters. Under realistic workloads UINT64_MAX is millennia
      * away; refuse cleanly rather than wrap into an id collision
      * or a backwards txg under a hostile / buggy caller. */
-    if (idx->next_id == UINT64_MAX || idx->current_txg == UINT64_MAX) {
+    if (idx->next_id >= STM_TREE_IMAGE_ID_MIN || idx->current_txg == UINT64_MAX) {
         must_unlock(&idx->lock);
         return STM_EOVERFLOW;
     }
@@ -610,7 +618,7 @@ stm_status stm_dataset_create_child(stm_dataset_index *idx,
     idx->n_present++;
 
     *out_id = id;
-    idx->dirty = true;
+    ds_touch_locked(idx, id);
 
     must_unlock(&idx->lock);
     return STM_OK;
@@ -723,7 +731,7 @@ stm_status stm_dataset_destroy(stm_dataset_index *idx, uint64_t id) {
     dataset_engine_close_locked(idx->slots[s]);
     idx->slots[s]->present = false;
     idx->n_present--;
-    idx->dirty = true;
+    ds_touch_locked(idx, id);
     size_t d = ds_damaged_at(idx, id);
     if (d != (size_t)-1)
         atomic_store_explicit(&idx->damaged_gone[d], true, memory_order_release);
@@ -754,7 +762,7 @@ stm_status stm_dataset_rename(stm_dataset_index *idx, uint64_t id,
         must_unlock(&idx->lock);
         return STM_EEXIST;
     }
-    /* R31 P3-2: no-op rename (same name) shouldn't dirty the handle —
+    /* R31 P3-2: no-op rename (same name) shouldn't write anything —
      * matches set_pool_default's idempotency guard. */
     if (idx->slots[s]->e.name_len == name_len &&
         memcmp(idx->slots[s]->e.name, new_name, name_len) == 0) {
@@ -764,7 +772,7 @@ stm_status stm_dataset_rename(stm_dataset_index *idx, uint64_t id,
     idx->slots[s]->e.name_len = (uint32_t)name_len;
     memcpy(idx->slots[s]->e.name, new_name, name_len);
     idx->slots[s]->e.name[name_len] = '\0';
-    idx->dirty = true;
+    ds_touch_locked(idx, id);
     must_unlock(&idx->lock);
     return STM_OK;
 }
@@ -807,7 +815,7 @@ stm_status stm_dataset_move(stm_dataset_index *idx, uint64_t id,
         return STM_EEXIST;
     }
     idx->slots[s]->e.parent_id = new_parent_id;
-    idx->dirty = true;
+    ds_touch_locked(idx, id);
     /* P7-CAS-14: a Move changes the moved dataset's parent chain →
      * effective INHERITABLE values change for the dataset and every
      * descendant. Bump the property-mutation gen so any sync-side
@@ -1000,7 +1008,7 @@ stm_status stm_dataset_set_pool_default(stm_dataset_index *idx,
     must_lock(&idx->lock);
     if (idx->pool_default[p] != value) {
         idx->pool_default[p] = value;
-        idx->dirty = true;
+        ds_touch_locked(idx, DS_POOL_DEFAULTS_KEY);
         /* P7-CAS-14: bump the property-mutation gen so any sync-side
          * cache observes a stale window value as out-of-date and
          * recomputes on next access. */
@@ -1033,7 +1041,7 @@ stm_status stm_dataset_set_property(stm_dataset_index *idx, uint64_t id,
     }
     idx->slots[s]->local_set[p]   = true;
     idx->slots[s]->local_value[p] = value;
-    idx->dirty = true;
+    ds_touch_locked(idx, id);
     /* P7-CAS-14: bump the property-mutation gen (see set_pool_default). */
     atomic_fetch_add_explicit(&idx->prop_mutation_gen, 1u,
                                  memory_order_relaxed);
@@ -1065,7 +1073,7 @@ stm_status stm_dataset_clear_property(stm_dataset_index *idx, uint64_t id,
         idx->slots[s]->local_set[p] = false;
         /* Leave local_value[p] in place; it's not observed when
          * local_set[p] is FALSE. */
-        idx->dirty = true;
+        ds_touch_locked(idx, id);
         /* P7-CAS-14: bump the property-mutation gen (see set_pool_default). */
         atomic_fetch_add_explicit(&idx->prop_mutation_gen, 1u,
                                      memory_order_relaxed);
@@ -1109,7 +1117,7 @@ stm_status stm_dataset_create_clone(stm_dataset_index *idx,
 
     must_lock(&idx->lock);
 
-    if (idx->next_id == UINT64_MAX || idx->current_txg == UINT64_MAX) {
+    if (idx->next_id >= STM_TREE_IMAGE_ID_MIN || idx->current_txg == UINT64_MAX) {
         must_unlock(&idx->lock);
         return STM_EOVERFLOW;
     }
@@ -1165,7 +1173,7 @@ stm_status stm_dataset_create_clone(stm_dataset_index *idx,
     idx->n_present++;
 
     *out_id = id;
-    idx->dirty = true;
+    ds_touch_locked(idx, id);
 
     must_unlock(&idx->lock);
     return STM_OK;
@@ -1185,7 +1193,7 @@ stm_status stm_dataset_promote(stm_dataset_index *idx, uint64_t id) {
         return STM_EINVAL;
     }
     idx->slots[s]->e.origin_snap_id = STM_DATASET_NO_ORIGIN;
-    idx->dirty = true;
+    ds_touch_locked(idx, id);
     must_unlock(&idx->lock);
     return STM_OK;
 }
@@ -1269,17 +1277,14 @@ stm_status stm_dataset_index_origin_dataset_pinned(stm_dataset_index *idx,
 /* =========================================================================
  * Persistence (P6-persist).
  *
- * The dataset index is persisted as a single btree_store-encoded tree
- * under ub_main_root. Keyspace:
- *   - le64 0   → pool-property defaults  (value: 8 * STM_PROP_COUNT bytes;
+ * The dataset index is one tree under ub_main_root, the image of the slots
+ * (tree_image.h). Keys are be64, so that they sort as the ids do:
+ *   - 0   → pool-property defaults  (value: 8 * STM_PROP_COUNT bytes;
  *                v22+ = 40, v20 = 32, v19 = 24).
- *   - le64 ≥1  → packed dataset entry
+ *   - ≥1  → packed dataset entry
  *                  (value: DS_VAL_FIXED + name_len bytes;
  *                   v30 = 128 + name_len, v22 = 80 + name_len,
  *                   v20 = 72 + name_len, v19 = 64 + name_len).
- *
- * Implementation mirrors src/alloc_roots/alloc_roots.c — same vtable shape,
- * same dirty-flag idempotency, same Merkle + AEAD chain via btree_store.
  *
  * Format-break history:
  *   v10: introduced origin_snap_id at offset 56 (P6-clone).
@@ -1305,31 +1310,8 @@ stm_status stm_dataset_index_origin_dataset_pinned(stm_dataset_index *idx,
  *        at 9.7-impl-1c; at 1b the fields are encoded/decoded but
  *        the engine still routes through the pool-global 4-engine
  *        cascade.
+ *   v38: the tree is the engine's; keys be64, le64 before.
  * ========================================================================= */
-
-#define DS_KEY_LEN              8u
-/* v30: 80-byte v22 prefix + 8-byte di_tree_root + 8-byte di_root_gen
- * + 32-byte di_root_csum = 128 fixed bytes. */
-#define DS_VAL_FIXED            128u
-#define DS_VAL_MAX              (DS_VAL_FIXED + STM_DATASET_NAME_MAX)
-/* The v22 prefix length, before the v30 triple. Used as a literal
- * offset by the encoder/decoder for the three new fields. */
-#define DS_VAL_V22_PREFIX_LEN   80u
-#define DS_VAL_TREE_ROOT_OFF    (DS_VAL_V22_PREFIX_LEN + 0u)
-#define DS_VAL_ROOT_GEN_OFF     (DS_VAL_V22_PREFIX_LEN + 8u)
-#define DS_VAL_ROOT_CSUM_OFF    (DS_VAL_V22_PREFIX_LEN + 16u)
-#define DS_VAL_ROOT_CSUM_LEN    32u
-_Static_assert(DS_VAL_V22_PREFIX_LEN + 8u + 8u + DS_VAL_ROOT_CSUM_LEN
-                   == DS_VAL_FIXED,
-               "DS_VAL_FIXED must equal the sum of the v22 prefix + "
-               "the v30 triple sizes.");
-#define DS_POOL_DEFAULTS_KEY    UINT64_C(0)
-#define DS_POOL_DEFAULTS_VAL_LEN  (8u * STM_PROP_COUNT)
-
-/* DS_VAL_MAX = 383 bytes, well under any btnode-leaf cap; if a future
- * STM_DATASET_NAME_MAX bump pushes past one leaf, the encode would
- * fail at stm_btree_mt_insert with STM_ERANGE. Keeping the math here
- * as a comment for reviewers. */
 
 /* R63 P3-3: the on-disk local_set_bitmap is encoded as a uint16_t
  * (le16 at offset 28). The encoder/decoder construct the validation
@@ -1347,24 +1329,9 @@ _Static_assert(STM_PROP_COUNT <= 16,
 
 /* ---- key + value codec (caller must hold idx->lock for slot reads) ---- */
 
-static void ds_encode_key(uint64_t key_val, uint8_t out[DS_KEY_LEN]) {
-    le64 k = stm_store_le64(key_val);
-    memcpy(out, k.v, DS_KEY_LEN);
-}
-
-static uint64_t ds_decode_key(const uint8_t in[DS_KEY_LEN]) {
-    le64 k;
-    memcpy(k.v, in, DS_KEY_LEN);
-    return stm_load_le64(k);
-}
-
-/* Encode a present dataset slot. Returns the byte count written.
- * Caller ensures out_cap >= DS_VAL_FIXED + slot->e.name_len. */
+/* Encode a present dataset slot. Returns the byte count written. */
 static size_t ds_encode_dataset_value(const dataset_slot *s,
-                                          uint8_t *out, size_t out_cap) {
-    size_t need = DS_VAL_FIXED + s->e.name_len;
-    if (out_cap < need) return 0;
-
+                                          uint8_t out[DS_VAL_MAX]) {
     le64 parent = stm_store_le64(s->e.parent_id);
     le64 ctxg   = stm_store_le64(s->e.created_txg);
     le64 nino   = stm_store_le64(s->e.next_ino);
@@ -1403,7 +1370,7 @@ static size_t ds_encode_dataset_value(const dataset_slot *s,
     if (s->e.name_len > 0) {
         memcpy(out + DS_VAL_FIXED, s->e.name, s->e.name_len);
     }
-    return need;
+    return DS_VAL_FIXED + s->e.name_len;
 }
 
 /* Decode a dataset entry value into out_slot (with id supplied separately
@@ -1508,13 +1475,64 @@ static stm_status ds_decode_pool_defaults(const uint8_t *in, size_t in_len,
     return STM_OK;
 }
 
-static inline stm_btree_crypt_ctx ds_make_crypt_ctx(const stm_dataset_index *idx) {
-    stm_btree_crypt_ctx cx = { .metadata_key = idx->metadata_key };
-    cx.pool_uuid[0]   = idx->pool_uuid[0];
-    cx.pool_uuid[1]   = idx->pool_uuid[1];
-    cx.device_uuid[0] = idx->device_uuid[0];
-    cx.device_uuid[1] = idx->device_uuid[1];
-    return cx;
+/* ---- What the image asks (caller holds idx->lock). ---- */
+
+static stm_status ds_record(void *owner, const uint8_t *key,
+                            const void **out_val, size_t *out_len) {
+    stm_dataset_index *idx = owner;
+    const uint64_t id = stm_tree_image_key_get(key, DS_KEY_LEN);
+    *out_val = idx->rec;
+    if (id == DS_POOL_DEFAULTS_KEY) {
+        ds_encode_pool_defaults(idx->pool_default, idx->rec);
+        *out_len = DS_POOL_DEFAULTS_VAL_LEN;
+        return STM_OK;
+    }
+    size_t s = find_slot_locked(idx, id);
+    if (s == (size_t)-1 || !idx->slots[s]->present) return STM_ENOENT;
+    *out_len = ds_encode_dataset_value(idx->slots[s], idx->rec);
+    return STM_OK;
+}
+
+static stm_status ds_each(void *owner,
+                          stm_status (*put)(void *ctx, const uint8_t *key),
+                          void *ctx) {
+    const stm_dataset_index *idx = owner;
+    uint8_t key[DS_KEY_LEN];
+    stm_tree_image_key_put(key, DS_POOL_DEFAULTS_KEY, DS_KEY_LEN);
+    stm_status rc = put(ctx, key);
+    for (size_t i = 0; rc == STM_OK && i < idx->slots_len; i++) {
+        if (!idx->slots[i]->present) continue;
+        stm_tree_image_key_put(key, idx->slots[i]->e.id, DS_KEY_LEN);
+        rc = put(ctx, key);
+    }
+    return rc;
+}
+
+static uint64_t ds_keys(void *owner) {
+    const stm_dataset_index *idx = owner;
+    return idx->n_present + 1u;             /* and the pool's defaults */
+}
+
+static const stm_tree_image_source DS_SRC = {
+    .key_len = DS_KEY_LEN, .record = ds_record, .each = ds_each,
+    .count = ds_keys,
+};
+
+static void ds_touch_locked(stm_dataset_index *idx, uint64_t id) {
+    uint8_t key[DS_KEY_LEN];
+    stm_tree_image_key_put(key, id, DS_KEY_LEN);
+    stm_tree_image_touch(&idx->image, key);
+}
+
+/* Storage and crypt context are set, so that a tree can be read or written. */
+static bool ds_bound_locked(const stm_dataset_index *idx) {
+    return idx->boot != NULL && idx->engine_crypt_ctx.metadata_key != NULL;
+}
+
+static void ds_place_locked(stm_dataset_index *idx) {
+    if (ds_bound_locked(idx))
+        stm_tree_image_place(&idx->image, idx->boot, idx->bdev, /*device=*/0,
+                             &idx->engine_crypt_ctx);
 }
 
 /* ---- Public persistence API. ---- */
@@ -1530,6 +1548,7 @@ stm_status stm_dataset_index_set_storage(stm_dataset_index *idx,
      * borrow the same { boot, bdev } pair the dataset table itself uses. */
     idx->engine_store_ctx.boot = boot_0;
     idx->engine_store_ctx.bdev = bdev_0;
+    ds_place_locked(idx);
     must_unlock(&idx->lock);
     return STM_OK;
 }
@@ -1540,23 +1559,16 @@ stm_status stm_dataset_index_set_crypt_ctx(stm_dataset_index *idx,
                                               const uint64_t device_uuid_0[2]) {
     if (!idx || !metadata_key || !pool_uuid || !device_uuid_0) return STM_EINVAL;
     must_lock(&idx->lock);
-    idx->metadata_key   = metadata_key;
-    idx->pool_uuid[0]   = pool_uuid[0];
-    idx->pool_uuid[1]   = pool_uuid[1];
-    idx->device_uuid[0] = device_uuid_0[0];
-    idx->device_uuid[1] = device_uuid_0[1];
-    idx->crypt_set      = true;
-    /* 9.7-impl-1c: mirror into the per-dataset engine crypt ctx. The
+    /* One context for the index's own tree and every dataset's. The
      * metadata_key pointer is BORROWED from the caller; the uuids are
      * copied (the source arrays are caller's stack/local at typical
-     * callers — sync_open). The engine reads these for AEAD AD and the
-     * key-derivation hash; v1.0 every per-dataset engine shares this
-     * single pool metadata_key. TLY-A6 will split this per-dataset. */
+     * callers — sync_open). TLY-A6 will split this per-dataset. */
     idx->engine_crypt_ctx.metadata_key    = metadata_key;
     idx->engine_crypt_ctx.pool_uuid[0]    = pool_uuid[0];
     idx->engine_crypt_ctx.pool_uuid[1]    = pool_uuid[1];
     idx->engine_crypt_ctx.device_uuid[0]  = device_uuid_0[0];
     idx->engine_crypt_ctx.device_uuid[1]  = device_uuid_0[1];
+    ds_place_locked(idx);
     must_unlock(&idx->lock);
     return STM_OK;
 }
@@ -1615,8 +1627,7 @@ static stm_status dataset_engine_open_locked(stm_dataset_index *idx,
 
     /* Both contexts must be bound — sync_open populates them BEFORE
      * any get_engine call (engine_store_ctx.boot/bdev mirror idx->boot
-     * / idx->bdev; engine_crypt_ctx.metadata_key mirrors
-     * idx->metadata_key). Defense in depth: refuse if either bind
+     * / idx->bdev). Defense in depth: refuse if either bind
      * is missing. */
     if (idx->engine_store_ctx.boot == NULL ||
         idx->engine_store_ctx.bdev == NULL ||
@@ -1694,7 +1705,7 @@ static stm_status dataset_engine_open_locked(stm_dataset_index *idx,
  * Used at:
  *   - stm_dataset_destroy (the slot transitions away from PRESENT).
  *   - stm_dataset_index_close (every PRESENT slot's engine).
- *   - load_at's atomic shadow-swap (defensive — load_at typically
+ *   - load's atomic shadow-swap (defensive — load typically
  *     runs on a fresh idx with no open engines, but a future code
  *     path that retains the idx across mounts would have to drop
  *     stale engines here).
@@ -1870,8 +1881,8 @@ stm_status stm_dataset_index_set_engine_root(stm_dataset_index *idx,
      * survives untouched to the dataset_index_commit. */
     dataset_engine_close_locked(slot);
 
-    /* R157 P2-1: only mark dirty when the triple actually changes, so a
-     * no-op set does not burn a fresh-paddr dataset_index commit. */
+    /* R157 P2-1: a set that changes nothing touches nothing, and the
+     * next commit writes nothing for it. */
     bool changed = (slot->e.di_tree_root != root_paddr) ||
                    (slot->e.di_root_gen  != root_gen);
     slot->e.di_tree_root = root_paddr;
@@ -1885,7 +1896,7 @@ stm_status stm_dataset_index_set_engine_root(stm_dataset_index *idx,
         }
         memset(slot->e.di_root_csum, 0, 32);
     }
-    if (changed) idx->dirty = true;
+    if (changed) ds_touch_locked(idx, dataset_id);
 
     must_unlock(&idx->lock);
     return STM_OK;
@@ -2151,12 +2162,27 @@ static bool any_pending_flush_locked(const stm_dataset_index *idx) {
     return false;
 }
 
+/* The triple from before its engine's flush. */
+static void ds_triple_back_locked(stm_dataset_index *idx, dataset_slot *slot) {
+    if (slot->e.di_tree_root != slot->saved_tree_root ||
+        slot->e.di_root_gen != slot->saved_root_gen ||
+        memcmp(slot->e.di_root_csum, slot->saved_root_csum, 32) != 0)
+        ds_touch_locked(idx, slot->e.id);
+    slot->e.di_tree_root = slot->saved_tree_root;
+    slot->e.di_root_gen  = slot->saved_root_gen;
+    memcpy(slot->e.di_root_csum, slot->saved_root_csum, 32);
+    slot->saved_tree_root = 0;
+    slot->saved_root_gen  = 0;
+    memset(slot->saved_root_csum, 0, 32);
+    slot->pending_flush   = false;
+}
+
 stm_status stm_dataset_index_commit_engines_flush(stm_dataset_index *idx,
                                                      uint64_t target_gen) {
     if (!idx) return STM_EINVAL;
 
     must_lock(&idx->lock);
-    if (!idx->crypt_set || !idx->bdev || !idx->boot) {
+    if (!ds_bound_locked(idx)) {
         must_unlock(&idx->lock);
         return STM_EINVAL;
     }
@@ -2218,7 +2244,6 @@ stm_status stm_dataset_index_commit_engines_flush(stm_dataset_index *idx,
              * flushed engine + restore each saved triple. The saved
              * triple on THIS slot wasn't touched (we just wrote it
              * but never overwrote slot->e.*), so just leave it. */
-            bool restored_any = false;
             for (size_t j = 0; j < i; j++) {
                 dataset_slot *prior = idx->slots[j];
                 if (!prior->pending_flush) continue;
@@ -2227,18 +2252,8 @@ stm_status stm_dataset_index_commit_engines_flush(stm_dataset_index *idx,
                 (void)stm_btree_engine_commit_abort(peng);
                 must_lock(&idx->lock);
                 prior = idx->slots[j];
-                /* Restore the saved triple. */
-                prior->e.di_tree_root = prior->saved_tree_root;
-                prior->e.di_root_gen  = prior->saved_root_gen;
-                memcpy(prior->e.di_root_csum, prior->saved_root_csum, 32);
-                prior->pending_flush  = false;
-                restored_any = true;
+                ds_triple_back_locked(idx, prior);
             }
-            /* R157 P3-5 — only mark dirty if a restore actually happened.
-             * The i == 0 case (failure at the very first walked slot)
-             * touches no prior state, so the in-RAM slots[] is unchanged
-             * from the pre-flush state. */
-            if (restored_any) idx->dirty = true;
             /* R157 P3-4 — zero saved_* on the failing slot for symmetry
              * with abort + finalize cleanup so a future defense-in-depth
              * audit doesn't confuse leftover saved_* with un-finalized
@@ -2250,15 +2265,12 @@ stm_status stm_dataset_index_commit_engines_flush(stm_dataset_index *idx,
             return fs;
         }
 
-        /* R157 P2-1 — only mark dirty if the triple actually changed.
-         * A clean-tree engine_flush returns the prior (paddr, gen, csum)
-         * triple verbatim (engine.c keeps root->gen on a no-op commit).
-         * Stamping byte-identical values does not invalidate the dataset
-         * index's serialised form; marking dirty unconditionally would
-         * force fresh-paddr allocation every sync_commit cycle once any
-         * per-dataset engine is open, breaking the byte-identical-UB-
-         * across-cycles invariant quorum.tla::ContentQuorumAtGen relies
-         * on and amplifying I/O cost. */
+        /* R157 P2-1 — a clean tree's flush returns the prior (paddr, gen,
+         * csum) triple verbatim (engine.c keeps root->gen on a no-op
+         * commit), and the record that holds it is not touched: else every
+         * commit would write the index anew once any engine is open, and a
+         * retry would stamp another uberblock
+         * (quorum.tla::ContentQuorumAtGen). */
         bool triple_changed =
             (new_paddr != slot->saved_tree_root) ||
             (new_gen   != slot->saved_root_gen)  ||
@@ -2269,7 +2281,7 @@ stm_status stm_dataset_index_commit_engines_flush(stm_dataset_index *idx,
         slot->e.di_root_gen  = new_gen;
         memcpy(slot->e.di_root_csum, new_csum, 32);
         slot->pending_flush  = true;
-        if (triple_changed) idx->dirty = true;
+        if (triple_changed) ds_touch_locked(idx, slot->e.id);
     }
 
     must_unlock(&idx->lock);
@@ -2320,7 +2332,6 @@ stm_status stm_dataset_index_commit_engines_abort(stm_dataset_index *idx) {
     if (!idx) return STM_EINVAL;
 
     must_lock(&idx->lock);
-    bool restored_any = false;
     for (size_t i = 0; i < idx->slots_len; i++) {
         dataset_slot *slot = idx->slots[i];
         if (!slot->pending_flush) continue;
@@ -2332,19 +2343,8 @@ stm_status stm_dataset_index_commit_engines_abort(stm_dataset_index *idx) {
         (void)stm_btree_engine_commit_abort(eng);
         must_lock(&idx->lock);
         slot = idx->slots[i];
-        slot->e.di_tree_root = slot->saved_tree_root;
-        slot->e.di_root_gen  = slot->saved_root_gen;
-        memcpy(slot->e.di_root_csum, slot->saved_root_csum, 32);
-        slot->saved_tree_root = 0;
-        slot->saved_root_gen  = 0;
-        memset(slot->saved_root_csum, 0, 32);
-        slot->pending_flush   = false;
-        restored_any = true;
+        ds_triple_back_locked(idx, slot);
     }
-    /* If any restore happened, the in-RAM slots[] diverged from the
-     * durable index — re-mark dirty so the next dataset_index_commit
-     * re-serializes the restored triples. */
-    if (restored_any) idx->dirty = true;
 
     must_unlock(&idx->lock);
     /* No-pending is the NORMAL case when no dataset had an open engine
@@ -2352,31 +2352,9 @@ stm_status stm_dataset_index_commit_engines_abort(stm_dataset_index *idx) {
     return STM_OK;
 }
 
-stm_status stm_dataset_index_get_root(const stm_dataset_index *idx,
-                                         uint64_t *out_root_paddr,
-                                         uint8_t out_root_csum[32]) {
-    if (!idx || !out_root_paddr) return STM_EINVAL;
-    pthread_mutex_t *lock = dataset_lock(idx);
-    must_lock(lock);
-    *out_root_paddr = idx->root_paddr;
-    if (out_root_csum) memcpy(out_root_csum, idx->root_csum, 32);
-    must_unlock(lock);
-    return STM_OK;
-}
-
-stm_status stm_dataset_index_get_gen(const stm_dataset_index *idx,
-                                        uint64_t *out_root_gen) {
-    if (!idx || !out_root_gen) return STM_EINVAL;
-    pthread_mutex_t *lock = dataset_lock(idx);
-    must_lock(lock);
-    *out_root_gen = idx->root_gen;
-    must_unlock(lock);
-    return STM_OK;
-}
-
 /* #791: report every live bootstrap node the dataset subsystem occupies. Two
- * tiers: (1) the dataset INDEX btree_store tree (dataset_id -> per-dataset root
- * triple), at UNIT_BLOCKS; (2) each PRESENT dataset's per-dataset content
+ * tiers: (1) the dataset INDEX tree (dataset_id -> per-dataset root triple),
+ * whose image knows its places; (2) each PRESENT dataset's per-dataset content
  * engine (inode/dirent/xattr/extent all live here, keyed by metakey subspace),
  * at NODE_BLOCKS. The content engine is opened at the slot's durable root (the
  * same triple a lazy get_engine would use) and closed again if this pass opened
@@ -2397,7 +2375,7 @@ stm_status stm_dataset_index_reconcile_mark(stm_dataset_index *idx,
     must_lock(&idx->lock);
     stm_status s = STM_OK;
 
-    stm_tree_home_mark(&idx->home, fn, ctx);
+    stm_tree_image_mark(&idx->image, fn, ctx);
 
     /* A tree whose walk meets damage cannot be marked whole, and a sweep
      * would free its unmarked nodes for the next allocation to overwrite:
@@ -2460,137 +2438,50 @@ stm_status stm_dataset_index_set_next_id(stm_dataset_index *idx,
     }
     if (next_id != idx->next_id) {
         idx->next_id = next_id;
-        /* No dirty flip: next_id is sourced from the UB, not persisted
-         * in our btree. The caller (sync.c) round-trips it via
+        /* No touch: next_id is sourced from the UB, not persisted
+         * in our tree. The caller (sync.c) round-trips it via
          * ub_next_dataset_id. */
     }
     must_unlock(&idx->lock);
     return STM_OK;
 }
 
-/* Build a fresh stm_btree_mt from the in-RAM slots[] + pool_default[].
- * Caller (commit) takes ownership; on error returns NULL with status set. */
-static stm_status ds_build_btree_locked(const stm_dataset_index *idx,
-                                            stm_btree_mt **out_tree) {
-    stm_btree_opts opts = stm_btree_opts_default();
-    /* Dataset entries are ~60..310 bytes each; with a 128 KiB leaf and
-     * ~280 byte average we can fit ~460 entries per leaf. Bump
-     * target_entries to ~512 to stay single-leaf for typical pool
-     * populations (< 500 datasets) — internal-node splits then only
-     * fire for genuinely large pools. */
-    if (opts.target_entries < 512u) opts.target_entries = 512u;
-
-    stm_btree_mt *t = NULL;
-    stm_status ts = stm_btree_mt_new(&opts, &t);
-    if (ts != STM_OK) return ts;
-
-    /* Pool defaults: key = le64 0, value = 24 bytes. */
-    uint8_t pdkey[DS_KEY_LEN];
-    uint8_t pdval[DS_POOL_DEFAULTS_VAL_LEN];
-    ds_encode_key(DS_POOL_DEFAULTS_KEY, pdkey);
-    ds_encode_pool_defaults(idx->pool_default, pdval);
-    stm_status ins = stm_btree_mt_insert(t, pdkey, DS_KEY_LEN,
-                                            pdval, sizeof pdval);
-    if (ins != STM_OK) { stm_btree_mt_free(t); return ins; }
-
-    /* Each PRESENT slot. */
-    uint8_t key[DS_KEY_LEN];
-    uint8_t val[DS_VAL_MAX];
-    for (size_t i = 0; i < idx->slots_len; i++) {
-        const dataset_slot *s = idx->slots[i];
-        if (!s->present) continue;
-        ds_encode_key(s->e.id, key);
-        size_t vlen = ds_encode_dataset_value(s, val, sizeof val);
-        if (vlen == 0) { stm_btree_mt_free(t); return STM_ERANGE; }
-        stm_status is = stm_btree_mt_insert(t, key, DS_KEY_LEN, val, vlen);
-        if (is != STM_OK) { stm_btree_mt_free(t); return is; }
-    }
-
-    *out_tree = t;
-    return STM_OK;
-}
-
-stm_status stm_dataset_index_commit(stm_dataset_index *idx,
-                                       uint64_t committed_gen,
-                                       uint64_t *out_root_paddr,
-                                       uint8_t out_root_csum[32]) {
-    if (!idx || !out_root_paddr || !out_root_csum) return STM_EINVAL;
+stm_status stm_dataset_index_flush(stm_dataset_index *idx, uint64_t gen,
+                                      stm_tree_image_root *out) {
+    if (!idx || !out) return STM_EINVAL;
     must_lock(&idx->lock);
-
-    if (!idx->crypt_set || !idx->bdev || !idx->boot) {
-        must_unlock(&idx->lock);
-        return STM_EINVAL;
-    }
-
-    /* R7c P2-5 / R14b idempotency: clean handle with prior persist
-     * returns cached values. Critical for quorum.tla::ContentQuorumAtGen
-     * under retry. */
-    if (!idx->dirty && idx->root_paddr != 0) {
-        *out_root_paddr = idx->root_paddr;
-        memcpy(out_root_csum, idx->root_csum, 32);
-        must_unlock(&idx->lock);
-        return STM_OK;
-    }
-
-    /* Materialize a btree from current slots + pool_defaults. */
-    stm_btree_mt *t = NULL;
-    stm_status bs = ds_build_btree_locked(idx, &t);
-    if (bs != STM_OK) {
-        must_unlock(&idx->lock);
-        return bs;
-    }
-
-    stm_tree_home_begin(&idx->home, idx->boot, idx->bdev, 0);
-    stm_btree_crypt_ctx cx = ds_make_crypt_ctx(idx);
-
-    uint64_t new_paddr = 0;
-    uint8_t  new_csum[32];
-    stm_status ss = stm_btree_store_serialize(t, committed_gen,
-                                                 /*tree_id=*/0u,
-                                                 &STM_TREE_HOME_VT, &idx->home, &cx,
-                                                 &new_paddr, new_csum);
-    /* The materialized btree is no longer needed once serialized;
-     * btree_store has copied bytes into the on-disk nodes. */
-    stm_btree_mt_free(t);
-    if (ss != STM_OK) {
-        must_unlock(&idx->lock);
-        return ss;
-    }
-
-    /* Defer-free the prior root's nodes. A failure from here on frees the
-     * new tree instead (R15 F2 P1): the retry reserves another. */
-    stm_status fs = stm_tree_home_free_nodes(&idx->home, committed_gen);
-    if (fs != STM_OK) {
-        (void)stm_tree_home_free_fresh(&idx->home, committed_gen);
-        must_unlock(&idx->lock);
-        return fs;
-    }
-
-    /* Bootstrap commit so our reserve + free are durable. Idempotent
-     * at the same gen — symmetric to alloc_roots_commit. */
-    stm_status bsc = stm_bootstrap_commit(idx->boot, committed_gen);
-    if (bsc != STM_OK) {
-        (void)stm_tree_home_free_fresh(&idx->home, committed_gen);
-        must_unlock(&idx->lock);
-        return bsc;
-    }
-
-    stm_tree_home_take(&idx->home);
-    idx->root_paddr = new_paddr;
-    idx->root_gen   = committed_gen;
-    memcpy(idx->root_csum, new_csum, 32);
-    idx->dirty      = false;
-
-    *out_root_paddr = new_paddr;
-    memcpy(out_root_csum, new_csum, 32);
+    stm_status s = ds_bound_locked(idx)
+                 ? stm_tree_image_flush(&idx->image, gen, out) : STM_EINVAL;
     must_unlock(&idx->lock);
-    return STM_OK;
+    return s;
 }
 
-/* ---- load_at: hydrate from on-disk root.
+stm_status stm_dataset_index_finalize(stm_dataset_index *idx) {
+    if (!idx) return STM_EINVAL;
+    must_lock(&idx->lock);
+    stm_status s = stm_tree_image_finalize(&idx->image);
+    must_unlock(&idx->lock);
+    return s;
+}
+
+void stm_dataset_index_abort(stm_dataset_index *idx) {
+    if (!idx) return;
+    must_lock(&idx->lock);
+    stm_tree_image_abort(&idx->image);
+    must_unlock(&idx->lock);
+}
+
+void stm_dataset_index_keep(stm_dataset_index *idx, bool durable) {
+    if (!idx) return;
+    must_lock(&idx->lock);
+    stm_tree_image_keep(&idx->image, durable);
+    must_unlock(&idx->lock);
+}
+
+/* ---- load: hydrate from on-disk root.
  *
  * Atomic swap discipline: we build a shadow slots[] + shadow
- * pool_default[] from the on-disk btree first, validate it (root
+ * pool_default[] from the on-disk tree first, validate it (root
  * present, no decode failures), and only then swap into idx. Any
  * failure mid-iteration leaves idx unchanged so the caller (sync_open)
  * can propagate STM_ECORRUPT / STM_ENOMEM up without leaving the
@@ -2637,27 +2528,13 @@ static stm_status ds_shadow_append(ds_load_ctx *lc, const dataset_slot *src) {
     return STM_OK;
 }
 
-/* The tree yields its keys, little-endian ids, in byte order: 256 before 1. */
-static int ds_slot_by_id(const void *a, const void *b)
-{
-    uint64_t x = (*(dataset_slot *const *)a)->e.id;
-    uint64_t y = (*(dataset_slot *const *)b)->e.id;
-    return (x > y) - (x < y);
-}
-
+/* The keys come ascending, each once, and all of DS_KEY_LEN bytes. */
 static int ds_load_iter(const void *k, size_t klen,
                           const void *v, size_t vlen, void *ctx_) {
+    (void)klen;
     ds_load_ctx *lc = ctx_;
-    if (klen != DS_KEY_LEN) {
-        lc->err = STM_ECORRUPT;
-        return 1;
-    }
-    uint64_t key = ds_decode_key(k);
+    uint64_t key = stm_tree_image_key_get(k, DS_KEY_LEN);
     if (key == DS_POOL_DEFAULTS_KEY) {
-        if (lc->saw_pool_defaults) {
-            lc->err = STM_ECORRUPT;
-            return 1;
-        }
         stm_status pds = ds_decode_pool_defaults(v, vlen,
                                                     lc->shadow_pool_default);
         if (pds != STM_OK) { lc->err = pds; return 1; }
@@ -2776,13 +2653,11 @@ static stm_status ds_validate_shadow(const ds_load_ctx *lc) {
     return rc;
 }
 
-stm_status stm_dataset_index_load_at(stm_dataset_index *idx,
-                                        uint64_t root_paddr, uint64_t root_gen,
-                                        const uint8_t expected_csum[32]) {
-    if (!idx || !expected_csum) return STM_EINVAL;
-    if (root_paddr == 0) return STM_EINVAL;
+stm_status stm_dataset_index_load(stm_dataset_index *idx,
+                                     const stm_tree_image_root *root) {
+    if (!idx || !root || root->paddr == 0) return STM_EINVAL;
     must_lock(&idx->lock);
-    if (!idx->crypt_set || !idx->bdev || !idx->boot) {
+    if (!ds_bound_locked(idx)) {
         must_unlock(&idx->lock);
         return STM_EINVAL;
     }
@@ -2792,67 +2667,26 @@ stm_status stm_dataset_index_load_at(stm_dataset_index *idx,
         return STM_EBUSY;
     }
 
-    stm_btree_opts opts = stm_btree_opts_default();
-    if (opts.target_entries < 512u) opts.target_entries = 512u;
-    stm_btree_mt *t = NULL;
-    stm_status ts = stm_btree_mt_new(&opts, &t);
-    if (ts != STM_OK) {
-        must_unlock(&idx->lock);
-        return ts;
-    }
-
-    stm_tree_home_begin(&idx->home, idx->boot, idx->bdev, 0);
-    stm_btree_crypt_ctx cx = ds_make_crypt_ctx(idx);
-
-    stm_status ds = stm_btree_store_deserialize(t, root_paddr, root_gen,
-                                                   expected_csum,
-                                                   &STM_TREE_HOME_LOAD_VT, &idx->home, &cx);
-    if (ds != STM_OK) {
-        stm_btree_mt_free(t);
-        must_unlock(&idx->lock);
-        return ds;
-    }
-
     ds_load_ctx lc = {0};
-    stm_status sr = stm_btree_mt_scan(t, NULL, 0, NULL, 0,
-                                         ds_load_iter, &lc);
-    stm_btree_mt_free(t);
-
-    if (sr != STM_OK) {
+    stm_status s = stm_tree_image_load(&idx->image, root, ds_load_iter, &lc);
+    if (lc.err != STM_OK) s = lc.err;
+    /* Every tree a commit wrote has the root dataset and the pool's
+     * defaults, and obeys dataset.tla (R31 P2-2 + P2-3). */
+    if (s == STM_OK && !(lc.saw_root && lc.saw_pool_defaults)) s = STM_ECORRUPT;
+    if (s == STM_OK) s = ds_validate_shadow(&lc);
+    if (s != STM_OK) {
+        /* A tree refused is not the image of these slots. */
+        stm_tree_image_close(&idx->image);
+        ds_place_locked(idx);
         ds_shadow_free(&lc);
         must_unlock(&idx->lock);
-        return sr;
-    }
-    if (lc.err != STM_OK) {
-        ds_shadow_free(&lc);
-        must_unlock(&idx->lock);
-        return lc.err;
-    }
-    /* Every legitimate persisted index includes id=1. Missing root =
-     * corruption / tamper; refusing here keeps post-load_at invariants
-     * identical to fresh-create. */
-    if (!lc.saw_root) {
-        ds_shadow_free(&lc);
-        must_unlock(&idx->lock);
-        return STM_ECORRUPT;
-    }
-
-    qsort(lc.shadow_slots, lc.shadow_len, sizeof *lc.shadow_slots,
-          ds_slot_by_id);
-
-    /* R31 P2-2 + P2-3: full structural validation against dataset.tla
-     * invariants before committing to in-RAM state. */
-    stm_status vs = ds_validate_shadow(&lc);
-    if (vs != STM_OK) {
-        ds_shadow_free(&lc);
-        must_unlock(&idx->lock);
-        return vs;
+        return s;
     }
 
     /* Atomic swap: replace in-RAM slots[] with the validated shadow.
      * 9.7-impl-1c: defense-in-depth — close any engines on existing
      * slots before the wholesale swap. In practice the R65 P3-1
-     * comment notes load_at runs on fresh idx (no engines yet), but
+     * comment notes load runs on fresh idx (no engines yet), but
      * a future caller that retains the idx across mounts would leak
      * engines without this. The shadow_slots are freshly-decoded so
      * their engine fields are NULL (ds_decode_dataset_value memsets
@@ -2884,17 +2718,11 @@ stm_status stm_dataset_index_load_at(stm_dataset_index *idx,
         idx->current_txg = lc.max_created_txg;
     }
 
-    stm_tree_home_take_loaded(&idx->home);
-    idx->root_paddr = root_paddr;
-    idx->root_gen   = root_gen;
-    memcpy(idx->root_csum, expected_csum, 32);
-    idx->dirty = false;
-
-    /* R65 P3-1: load_at replaces slots[] + pool_default[] wholesale
-     * via the shadow-swap above. Today this is safe because load_at
+    /* R65 P3-1: load replaces slots[] + pool_default[] wholesale
+     * via the shadow-swap above. Today this is safe because load
      * is only called from sync_open on a fresh dataset_idx before
      * any sync read. Bumping prop_mutation_gen here is defensive
-     * insurance: if a future code path ever calls load_at mid-flight
+     * insurance: if a future code path ever calls load mid-flight
      * on an idx attached to a sync with a populated cache, the cache
      * would silently serve stale values. The bump invalidates en
      * masse on next read so the cache picks up the post-load state.
@@ -2910,44 +2738,42 @@ stm_status stm_dataset_index_verify(const stm_dataset_index *idx) {
     if (!idx) return STM_EINVAL;
     pthread_mutex_t *lock = dataset_lock(idx);
     must_lock(lock);
-    if (!idx->crypt_set || !idx->bdev || !idx->boot) {
-        must_unlock(lock);
-        return STM_EINVAL;
-    }
-    if (idx->root_paddr == 0) {
-        must_unlock(lock);
-        return STM_OK;   /* no commit yet */
-    }
-    stm_tree_home home = { 0 };
-    stm_tree_home_begin(&home, idx->boot, idx->bdev, 0);
-    stm_btree_crypt_ctx cx = ds_make_crypt_ctx(idx);
-    stm_status vs = stm_btree_store_verify(idx->root_paddr, idx->root_gen,
-                                              idx->root_csum,
-                                              &STM_TREE_HOME_VT, &home, &cx);
+    stm_status s = ds_bound_locked(idx) ? stm_tree_image_verify(&idx->image)
+                                        : STM_EINVAL;
     must_unlock(lock);
-    return vs;
+    return s;
 }
 
-stm_status stm_dataset_index_store_bytes(stm_dataset_index *idx,
-                                         uint64_t *out_bytes,
-                                         uint64_t *out_entry_max)
-{
-    if (!idx || !out_bytes || !out_entry_max) return STM_EINVAL;
-    uint8_t val[DS_VAL_MAX];
-    uint64_t bytes = STM_BTNODE_ENTRY_HDR_SIZE + DS_KEY_LEN +
-                     DS_POOL_DEFAULTS_VAL_LEN;
-    pthread_mutex_lock(&idx->lock);
+stm_status stm_dataset_index_check(stm_dataset_index *idx, bool *out_same) {
+    if (!idx || !out_same) return STM_EINVAL;
+    must_lock(&idx->lock);
+    stm_status s = ds_bound_locked(idx)
+                 ? stm_tree_image_check(&idx->image, out_same) : STM_EINVAL;
+    must_unlock(&idx->lock);
+    return s;
+}
+
+stm_status stm_dataset_index_measure(stm_dataset_index *idx,
+                                     stm_tree_image_size *out) {
+    if (!idx || !out) return STM_EINVAL;
+    must_lock(&idx->lock);
+    stm_status s = ds_bound_locked(idx)
+                 ? stm_tree_image_measure(&idx->image, DS_VAL_MAX, out)
+                 : STM_EINVAL;
+    must_unlock(&idx->lock);
+    return s;
+}
+
+size_t stm_dataset_index_clones(stm_dataset_index *idx) {
+    if (!idx) return 0;
+    size_t n = 0;
+    must_lock(&idx->lock);
     for (size_t i = 0; i < idx->slots_len; i++) {
         const dataset_slot *s = idx->slots[i];
-        if (!s->present) continue;
-        size_t vlen = ds_encode_dataset_value(s, val, sizeof val);
-        bytes += STM_BTNODE_ENTRY_HDR_SIZE + DS_KEY_LEN +
-                 (vlen ? vlen : DS_VAL_MAX);
+        n += s->present && s->e.origin_snap_id != STM_DATASET_NO_ORIGIN;
     }
-    pthread_mutex_unlock(&idx->lock);
-    *out_bytes     = bytes;
-    *out_entry_max = STM_BTNODE_ENTRY_HDR_SIZE + DS_KEY_LEN + DS_VAL_MAX;
-    return STM_OK;
+    must_unlock(&idx->lock);
+    return n;
 }
 
 stm_status stm_dataset_index_present_engines(stm_dataset_index *idx,

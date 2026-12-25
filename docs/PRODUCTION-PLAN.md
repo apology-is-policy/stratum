@@ -230,7 +230,7 @@ Measure each one with T1.10 first and again afterwards.
 | T3.10 | Writer contention: the global dirty-buffer mutex, then the single chain head | | M, then L |
 | T3.11 | **Fail like a peer.** Lack of room refuses the operation and keeps the pool. A real I/O failure goes read-only and stays readable (T0.6) | btrfs goes read-only, ZFS suspends | M |
 | T3.12 | **TRIM.** `stm_bdev_discard` exists and nothing calls it. It also lets a volume file shrink and reduces leftover ciphertext | fstrim, autotrim | M |
-| T3.13 | Engine: rightmost split for ascending inserts; flush the heaviest child, not the whole buffer | | S |
+| T3.13 | Engine: flush the heaviest child, not the whole buffer (the rightmost split for ascending inserts is done) | | S |
 | T3.14 | Data that cannot find contiguous space gets split instead of refused; evacuation above 4 MiB | Gang blocks, copygc | M |
 | T3.18 | A directory scan holds the whole dirent index mutex, so one large directory can stall every namespace writer for seconds | | M |
 | T3.19 | An overwrite on the direct path costs O(allocator records), because a reserve invalidates the accelerators and a lookup rebuilds them. Fix before database workloads | | M |

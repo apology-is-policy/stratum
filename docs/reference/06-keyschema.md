@@ -26,54 +26,27 @@ seals every other tree, is itself an entry here.
 
 ```c
 stm_status stm_keyschema_create(stm_bdev *d, stm_bootstrap *boot, stm_keyschema **out);
-stm_status stm_keyschema_open  (stm_bdev *d, stm_bootstrap *boot, stm_keyschema **out);
 void       stm_keyschema_close(stm_keyschema *ks);
 ```
 
 The caller supplies the device + the bootstrap-pool handle so the
 schema can reserve its nodes from the bootstrap region (alongside
-alloc-tree nodes). `_create` and `_open` are aliases that differ
-only in semantics: a freshly-created pool calls `_create` then
-commits an empty node; a remount calls `_open` then `_load_at` to
-decode the durable schema.
+alloc-tree nodes). A mount calls `_load` on a fresh handle.
 
 ### Persistence
 
 ```c
-stm_status stm_keyschema_load_at(stm_keyschema *ks,
-                                  uint64_t root_paddr,
-                                  const uint8_t expected_csum[32],
-                                  uint32_t version);
-
-stm_status stm_keyschema_commit (stm_keyschema *ks,
-                                  uint64_t committed_gen,
-                                  uint64_t *out_root_paddr,
-                                  uint8_t   out_root_csum[32],
-                                  uint32_t *out_version);
-
-stm_status stm_keyschema_get_root(const stm_keyschema *ks,
-                                   uint64_t *out_root_paddr,
-                                   uint8_t  out_root_csum[32]);
+stm_status stm_keyschema_load    (stm_keyschema *ks, const stm_tree_image_root *root);
+stm_status stm_keyschema_flush   (stm_keyschema *ks, uint64_t gen, stm_tree_image_root *out);
+stm_status stm_keyschema_finalize(stm_keyschema *ks);
+void       stm_keyschema_abort   (stm_keyschema *ks);
+void       stm_keyschema_keep    (stm_keyschema *ks);
 ```
 
-`commit` serializes the current in-RAM map to a fresh tree
-(`stm_btree_store_serialize_plain`), written through the bootstrap
-pool, frees the previous tree at `committed_gen` (allocator.tla
-deferred-free pattern), and returns the new root and the
-`ks_version` its shape asks for: 1 for one leaf, 2 for an internal
-root (votes 203 and 204). `load_at` takes the header's version and
-refuses one that is not the tree's shape. On a failure `commit`
-frees what it reserved and the previous root stands. The handle keeps
-the list of its tree's nodes, from the load or the last commit: a
-commit frees by it, and the mount's reconcile marks by it, without
-reading the tree back. So a commit that rewrites the schema also mends
-one that went bad on the device under a mounted pool; one that stays
-unchanged is read at the next mount only. `commit` is idempotent when
-the schema is clean (R14b
-P2-1): it returns the cached root without writing. The idempotency is
-load-bearing — it keeps two consecutive commits producing byte-
-identical `ub_key_schema[512]` bytes, satisfying quorum.tla's
-`ContentQuorumAtGen` invariant across retries.
+On the disk the schema is an image of the array in RAM
+([33-tree-image.md](33-tree-image.md)): a commit writes the nodes whose
+entries changed, and the four steps are the image's. A rotation changes
+two entries, the new key's and the one it retires.
 
 ### Entry manipulation
 
@@ -253,30 +226,27 @@ is deferred (ARCH §7.7.3).
 
 ### On-disk encoding
 
-A `btree_store` tree in its plaintext form, of 128-KiB btnodes: one
-leaf, or an internal root over leaves.
+The image of the entries ([33-tree-image.md](33-tree-image.md)): an engine
+tree in its plaintext form, of which a commit writes what changed.
 
 - **Key** (16 bytes): `be64 dataset_id || be64 key_id`, so byte order is numeric order.
 - **Value** (8 + path + ≤1280 bytes): `le8 state || le8 flags || le8 wrapper_identity || le8 corvus_path_len || reserved[4] || corvus_dataset_path[0..255] || wrapped[]` — `KS_VAL_HDR_LEN` is the 8-byte fixed header; the length is implicit in the btnode value-length (no `wrapped_len` field).
 
-106 PQ-wrapped keys (1192 bytes) fit a leaf. An internal root
-names up to 1558 leaves (`STM_BTREE_STORE_LEAVES_MAX`), so the
-schema holds about 160 000 of them. `insert_wrapped` and `rotate`
-answer `STM_ENOSPC` where the tree would need a third level: the
-commit could only refuse it after the operation had answered OK.
+A leaf holds 13 PQ-wrapped keys (1192 bytes). Nothing but the metadata area
+bounds how many keys a pool has.
 
-A node is plaintext (no AEAD envelope — the wrapped bytes are
-already encrypted by `stm_hybrid`), and its BLAKE3 self-csum is its
-`bp_csum`: the root's in the uberblock's `ub_key_schema.ks_root`, a
-leaf's in the root.
+A node is plaintext, the wrapped bytes being encrypted by `stm_hybrid`
+already: the engine's plain form, which the module asks for by name
+(`stm_btree_crypt_ctx.plain`). Its BLAKE3 stands where a sealed node has
+its tag, and is the `bp_csum` its parent holds, the root's in the
+uberblock's `ub_key_schema.ks_root` beside the root's generation.
 
 In RAM the schema is an array sorted by `(dataset_id, key_id)`. A
 lookup is a binary search; an insert moves the pointers behind it.
 
-A pool whose filesystem admits operations against device 0's free
-metadata space counts the schema's bytes like any other store's
-(`stm_keyschema_store_bytes`), and each created dataset claims one
-key.
+The filesystem's admission prices the schema as it does the other stores
+(`stm_keyschema_measure`, [31-durability-commit.md](31-durability-commit.md)):
+a created dataset claims one key, a destroyed one every key it has.
 
 ## Spec cross-reference
 
@@ -288,7 +258,7 @@ key.
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_keyschema_tree` | 13 | The tree past one leaf: the version, the reconcile's marks and the frees follow its shape both ways; an idle commit returns the same root; a version that is not the shape, a damaged node and a misplaced leaf refuse; a commit out of space keeps the old root, and a retry frees what a failed commit had; a commit mends a tree gone bad on the device; the largest schema commits and takes a replacement; each uberblock names its own schema's version, after a crash and after a retry at each write; keys and files after mounts of a pool past one leaf. |
+| `test_keyschema_tree` | 10 | The schema on the disk: grown past a node and back, with what a reconcile keeps and a commit frees; each kind of change alone in its commit, and what is refused writes nothing; damaged, misplaced and foreign nodes; entries no schema wrote; a commit out of space; more of the longest entries than two levels hold; keys and files after mounts, after a crash and after a retry at each write. |
 | `test_keyschema_rotate` | 18 | Full rotate / sweep / lookup lifecycle; multiple datasets coexisting; retired-blob not swappable into CURRENT slot (AD binding); sweep refuses until PRUNING; idempotent commit produces byte-identical bytes; tamper detection (wrong csum / wrong key / wrong pool_uuid in AD); `dataset_id == 0` rejected for rotate. |
 | `test_alloc_roots` + `test_sync_multi` | several | End-to-end integration: rotate at commit time; ub_key_schema header roundtrips; remount decodes schema; sync_get_dek pulls correct DEK after rotate. |
 
@@ -303,8 +273,7 @@ key.
 - [x] AD-binding (`pool_uuid || dataset_id || key_id`) via R10 P2-2.
 - [x] On-disk Merkle-covered, plaintext-node + wrapped-value format.
 - [x] Dataset_id = 0 refused for rotate (metadata key).
-- [x] Two-level schema tree past one leaf (106 entries), through
-      `btree_store`'s plaintext form.
+- [x] A tree of any height, of which a commit writes what changed.
 - [ ] Extent-refcount-aware PRUNING → deletable transition
       (Phase 6 extent manager).
 

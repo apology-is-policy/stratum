@@ -15,7 +15,6 @@
  *     (R71 P1-1 lesson — writer-side guards mirror decoder-side guards).
  *   - D1 invariant from dirent's side: per-dataset engines distinct;
  *     same-key lookups across datasets see independent values.
- *   - On-disk layout sanity: STM_UB_VERSION compile-time at 34.
  *
  * 9.7-impl-1c-iii: the dirent module no longer owns its own engine —
  * records live in each dataset's per-dataset btree_engine, resolved
@@ -444,13 +443,6 @@ STM_TEST(dirent_arg_validation) {
 /* covered at the sync layer (test_sync) and end-to-end through        */
 /* test_fs.                                                            */
 /* ------------------------------------------------------------------ */
-
-STM_TEST(dirent_ub_version_is_v37) {
-    /* STM_UB_VERSION 36 -> 37: inode numbers up to 2^48 - 1. The dirent
-     * layer's on-disk format is unchanged since v25 but rides the latest
-     * version constant. */
-    STM_ASSERT_EQ(STM_UB_VERSION, 37u);
-}
 
 /* R73 P2-1: stm_dirent_drop_for_dir bulk-removes every record keyed
  * under (ds, dir_ino, *), including tombstones from prior unlinks. */

@@ -9,8 +9,8 @@
 \* snapshot that shares the range contributes 1 more. When the refcount
 \* drops to 0 the range enters the PENDING state — it is NOT immediately
 \* reusable. Reclamation happens at the NEXT commit past the freeing
-\* commit, so that readers holding a snapshot that preceded the free
-\* still see intact content.
+\* commit at the earliest, so that readers holding a snapshot that
+\* preceded the free still see intact content.
 \*
 \* This spec proves:
 \*
@@ -252,27 +252,27 @@ Unref(r, o) ==
                    phase, collected, barrier_gen>>
 
 \* Commit — this commit's Final phase lands. durable_gen catches up to
-\* current_gen; current_gen advances. Any PENDING range whose free_gen
-\* is strictly less than the new durable_gen transitions to FREE: we've
+\* current_gen; current_gen advances. A PENDING range whose free_gen
+\* is strictly less than the new durable_gen may go to FREE: we've
 \* now survived one full commit past the free, so no MVCC reader
-\* holding the pre-free snapshot can still be live.
+\* holding the pre-free snapshot can still be live. Which of them go is
+\* the commit's to say: it sweeps as many as it has metadata nodes for
+\* (stm_alloc_flush), the others at a later one.
 \*
 \* The rule is `free_gen[r] < current_gen` evaluated against the OLD
 \* current_gen (since state' uses state[r] and free_gen[r] from the
 \* pre-update state). Concretely: a range freed at gen G becomes FREE
-\* at the G+1 commit — the one that advances durable_gen to G.
+\* at the G+1 commit — the one that advances durable_gen to G — or later.
+Due == {r \in Ranges : /\ state[r] = "PENDING"
+                       /\ free_gen[r] < current_gen
+                       /\ ~Held(r)}
 Commit ==
     /\ current_gen <= MaxGen
     /\ durable_gen' = current_gen
     /\ current_gen' = current_gen + 1
-    /\ state'       = [r \in Ranges |->
-                         IF state[r] = "PENDING" /\ free_gen[r] < current_gen
-                            /\ ~Held(r)
-                           THEN "FREE" ELSE state[r]]
-    /\ free_gen'    = [r \in Ranges |->
-                         IF state[r] = "PENDING" /\ free_gen[r] < current_gen
-                            /\ ~Held(r)
-                           THEN 0 ELSE free_gen[r]]
+    /\ \E swept \in SUBSET Due :
+         /\ state'    = [r \in Ranges |-> IF r \in swept THEN "FREE" ELSE state[r]]
+         /\ free_gen' = [r \in Ranges |-> IF r \in swept THEN 0 ELSE free_gen[r]]
     /\ UNCHANGED <<owns, written, last_sealed, reused, send_vars>>
 
 \* Deindex(r) -- the tree that still named r after its last free drops

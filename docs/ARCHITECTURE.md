@@ -1286,7 +1286,7 @@ Some features auto-upgrade on first write without explicit admin action. Example
 
 Explicit admin action is required only for RO-compat and incompat bits, because they break backward readability / mountability.
 
-As built, the uberblock version does this work and the flag fields are unused. A build reads versions `STM_UB_VERSION_MIN_COMPAT` to `STM_UB_VERSION` and stamps its own at the next commit; a build refuses any pool holding an uberblock newer than its own. v37 is such an upgrade (vote 193): a v36 pool mounts and becomes v37 at its first commit, and a v36 build, which would cut a v37 pool's wider inode numbers to 32 bits in a 9P qid.path, refuses it from then on.
+As built, the uberblock version does this work and the flag fields are unused. A build reads versions `STM_UB_VERSION_MIN_COMPAT` to `STM_UB_VERSION` and stamps its own at the next commit; a build refuses any pool holding an uberblock newer than its own. Until the format freezes a break needs no upgrade path (vote 68), and v38 reads v38 alone: pools of earlier versions are created again.
 
 ### 5.11 Emergency recovery
 
@@ -1397,7 +1397,7 @@ A Bε-tree node at 128 KiB holds ~5000 entries (with standard overhead); fanout 
 
 #### 6.3.2 Pool-level allocator roots
 
-The uberblock's `ub_alloc_root` field points at an **allocator-roots object**: a small btree keyed by `device_id`, valued with the device's allocator-tree root bptr. On pool mount, load this object → get each device's allocator root → open each tree.
+The uberblock's `ub_alloc_root` field points at an **allocator-roots object**: a small btree keyed by `device_id`, valued with the device's allocator-tree root (paddr, checksum, and the generation it was sealed under). From v38 it is an engine tree, written as the image of an index in memory (`docs/reference/33-tree-image.md`): a commit writes the leaf that changed and its path, 16 KiB each. On pool mount, load this object → get each device's allocator root → open each tree.
 
 Why indirected through an object (not directly in the uberblock)? Uberblocks are 4 KiB; for a pool with 64 devices, 64 × 57 bytes of bptr would consume 3.6 KiB — too much of the uberblock's budget. The indirect object pays one extra level but gains room.
 
@@ -1770,7 +1770,7 @@ Decisions taken in this section:
 - **Support both AEAD modes** — AEGIS-256 by default on hardware with AES acceleration (x86-64 + AES-NI, ARMv8 + crypto extensions); XChaCha20-SIV as fallback and as explicit-override option. Detected at pool creation, settable per-dataset.
 - **Three-level logical key hierarchy**: (1) wrap key at agent, (2) dataset key stored wrapped in the key-schema sub-tree, (3) per-object logical key derived from dataset key + AD context. Only (1) and (2) are physical keys; (3) is derivation at encrypt/decrypt time.
 - **Key agent named `janus`** (§7.9) — separate process, 9P synthetic FS, one binary, pluggable backends.
-- **Key-schema is its own Merkle-chained sub-tree** (§7.7.3) — not inlined in the uberblock. 1192-byte PQ-hybrid wrapped keys don't fit the 512-byte `ub_key_schema` field; a dedicated tree holds about 160 000 of them and reuses the existing btree_store and Merkle machinery, its nodes in plaintext.
+- **Key-schema is its own Merkle-chained sub-tree** (§7.7.3) — not inlined in the uberblock. 1192-byte PQ-hybrid wrapped keys don't fit the 512-byte `ub_key_schema` field; a dedicated tree of the engine holds them, its nodes in plaintext and Merkle-covered as every other's are.
 - **AD struct layout** extends v1's to multi-device + dataset: see §7.6.
 - **Retired-key list** in the sub-tree: old dataset keys kept for reading historical data without forcing re-encryption on rotation.
 - **Merkle over ALL metadata**: every metadata block is in the Merkle tree, rooted at the uberblock. Key-schema is the fifth root after main / alloc / snap / cas.
@@ -2026,22 +2026,23 @@ Wrapped PQ-hybrid keys are ~1192 bytes each, which is too large to store directl
 
 ```
 [schema_magic:   4 bytes = 'TSCH']
-[schema_version: 4 bytes]          // 1: the root is a leaf; 2: an internal node
+[schema_version: 4 bytes]          // 3
 [schema_flags:   8 bytes]          // zero today
 [schema_root:   64 bytes stm_bptr] // paddr + kind + bp_csum of the sub-tree root
-[reserved:     432 bytes]
+[schema_root_gen: 8 bytes]
+[reserved:     424 bytes]
 ```
 
 **Key-schema tree**:
 
-- Same on-disk node format as the allocator tree (§6.3) — reuses `stm_btnode` and `stm_btree_store`, in the store's plaintext form (no AEGIS-256 wrapping; see "Node-level confidentiality" below).
+- An image of the schema in memory (`tree_image.h`, §6.3), a tree of the engine as the allocator's is, in the engine's plain form (no AEGIS-256 wrapping; see "Node-level confidentiality" below).
 - Key: 16-byte composite `(be64 dataset_id, be64 key_id)`, big-endian so that byte order is numeric order. `key_id` monotonically increases per dataset; rotation inserts a new `(dataset_id, key_id+1)` entry and marks the previous one retired via a state byte in the value.
 - Value: `state(1) || flags(1) || wrapper(1) || corvus_path_len(1) || reserved(4) || corvus_path(0..255) || wrapped_key(~1192 bytes)`. `state ∈ {CURRENT, RETIRED, PRUNING}`; `CURRENT` entries are the active encryption key for new writes; `RETIRED` entries remain unwrappable for reading historical data; `PRUNING` marks a retired key undergoing re-encryption-sweep before deletion.
-- Scale: at `STM_BTNODE_PAYLOAD_MAX = 130912` bytes per leaf ÷ 1224 (an 8-byte entry header, a 16-byte key, a 1200-byte value) = 106 wrapped keys per leaf. An internal root holds a 64-byte bptr per leaf and a 16-byte pivot between each two, so up to 1558 leaves: about 160 000 PQ-wrapped keys in two levels, which is where the tree stops (`STM_ENOSPC` to the operation that would add the next key). Real pools (dozens of datasets × a few rotations each) stay inside one leaf. A commit that finds the schema changed writes the whole tree anew.
+- Scale: 13 wrapped keys to a 16 KiB node (1224 bytes each: an 8-byte entry header, a 16-byte key, a 1200-byte value), as many nodes as the keys need, and no limit of its own. A commit writes the nodes whose entries changed.
 
 **Merkle integration**: the key-schema root's `bp_csum` is the fifth input to `ub_merkle_root` (§7.11.3). Tamper on any wrapped key → mount-time Merkle check fails.
 
-**Node-level confidentiality**: the sub-tree nodes themselves are **plaintext** (not AEAD-encrypted). Applying node-level AEAD here would be either impossible (circular — the metadata key the schema stores would need to encrypt the schema that stores it) or confidentiality-null (any publicly-derivable key gives no meaningful secrecy while incurring the cost of an extra AEAD primitive). The sensitive bytes — the wrapped dataset keys themselves — are *already* encrypted under the wrap key inside each entry, so the schema tree leaks only structural information (dataset IDs, key IDs, rotation states) to an attacker with raw disk access. Integrity is provided by the plaintext `btnode` self-csum (BLAKE3 over the node's encoding), which IS the node's `bp_csum` recorded in the parent / uberblock — making the Merkle chain continuous from `ub_merkle_root` through the schema tree to every wrapped-key byte.
+**Node-level confidentiality**: the sub-tree nodes themselves are **plaintext** (not AEAD-encrypted). Applying node-level AEAD here would be either impossible (circular — the metadata key the schema stores would need to encrypt the schema that stores it) or confidentiality-null (any publicly-derivable key gives no meaningful secrecy while incurring the cost of an extra AEAD primitive). The sensitive bytes — the wrapped dataset keys themselves — are *already* encrypted under the wrap key inside each entry, so the schema tree leaks only structural information (dataset IDs, key IDs, rotation states) to an attacker with raw disk access. Plaintext is a mode the module asks for by name (`stm_btree_crypt_ctx.plain`), never what a missing key comes to. Integrity is provided by BLAKE3 over the node's encoding, the `bp_csum` recorded in the parent / uberblock — making the Merkle chain continuous from `ub_merkle_root` through the schema tree to every wrapped-key byte.
 
 **Rotation semantics** (formalised in `key_schema.tla`):
 
@@ -2051,7 +2052,7 @@ Wrapped PQ-hybrid keys are ~1192 bytes each, which is too large to store directl
 
 **Multi-device durability** (Phase 5): the sub-tree's root paddr is on a single device, but the key schema is pool-scoped — each device's uberblock points to the same tree. Redundancy comes from whole-device mirroring; if the device holding the key-schema tree fails, the pool recovers from a mirror. Treating key material as pool-level (not device-level) metadata simplifies the consistency story.
 
-**Format versioning**: the `schema_version` field in the header governs the tree's shape and the wrapped-key format. Version 1 is a schema of one leaf; version 2, one whose root is an internal node. The commit writes the version of the tree it wrote, so a pool goes to 2 when it outgrows a leaf and back to 1 when it fits one again, and a build that knows only version 1 reads every pool that never needed more (the enabled/active rule of ZFS's feature flags). It refuses the others at mount with `STM_EBADVERSION`. A mount refuses a header whose version is not its tree's shape (`STM_ECORRUPT`). Introducing a new wrap suite (post-PQ-hybrid) is a version bump on `schema_version`, not on `STM_UB_VERSION` — key rotation to the new suite is the upgrade path.
+**Format versioning**: the `schema_version` field in the header governs the tree's form and the wrapped-key format. A mount refuses every version but its own with `STM_EBADVERSION`; 1 and 2 were trees of 128 KiB nodes, before `STM_UB_VERSION` 38. Introducing a new wrap suite (post-PQ-hybrid) is a version bump on `schema_version`, not on `STM_UB_VERSION` — key rotation to the new suite is the upgrade path.
 
 ### 7.8 Per-dataset encryption inheritance
 
@@ -2464,7 +2465,7 @@ Storing ID (not name) in extent ADs and in the dataset index means renames are O
 
 #### 8.3.2 Dataset index
 
-A pool-wide btree keyed by dataset ID. Root in `ub_main_root`. Each entry:
+A pool-wide btree keyed by dataset ID. Root in `ub_main_root`. From v38 it is an engine tree, written as the image of an index in memory (`docs/reference/33-tree-image.md`). Each entry:
 
 ```c
 struct stm_dataset_index_entry {
@@ -2577,7 +2578,7 @@ struct stm_snapshot_entry {
 };
 ```
 
-Root of this index is in `ub_main_root`'s pool-metadata subtree (same tree as the dataset index, different keyspace via `STM_KEY_SNAP`).
+The index is a tree of its own under `ub_snap_root`, its keys the snapshot ids, which are unique in the pool. From v38 it is an engine tree, written as the image of an index in memory (`docs/reference/33-tree-image.md`).
 
 #### 8.5.3 Snapshot create (O(1))
 

@@ -7,7 +7,7 @@
  *
  * What this module does:
  *   - owns uberblock ring rotation (label + slot selection per commit).
- *   - calls stm_alloc_commit during Reserve+Flush to persist the
+ *   - calls stm_alloc_flush during Reserve+Flush to persist the
  *     data-area tree, then reads back the tree root paddr.
  *   - builds the new uberblock, writes it to the next ring slot with
  *     an fsync barrier (DoFinal — the commit point per sync.tla).
@@ -19,7 +19,7 @@
  *     greater than any durable gen; preserves nonce uniqueness).
  *   - If the authoritative uberblock has a valid ub_alloc_root, the
  *     allocator-tree is loaded from that paddr via
- *     stm_alloc_load_tree_at. This is the ub_alloc_root → durable
+ *     stm_alloc_load. This is the ub_alloc_root → durable
  *     handoff from chunk 5d's user_data slot.
  *
  * Ring rotation:
@@ -33,6 +33,7 @@
 #include <stratum/sync.h>
 #include <stratum/alloc.h>
 #include <stratum/alloc_roots.h>
+#include <stratum/tree_image.h>
 #include <stratum/block.h>
 #include <stratum/btnode.h>
 #include <stratum/bootstrap.h>   /* 9.6-impl-4b-iii: explicit stm_bootstrap_commit barrier */
@@ -67,18 +68,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-/* A device allocator tree entry as serialized: header, 8-byte key,
- * 8-byte value. */
-#define SYNC_ALLOC_ENTRY_BYTES   (STM_BTNODE_ENTRY_HDR_SIZE + 8u + 8u)
-/* What one dropped extent record can append to a snapshot's dead lists:
- * a paddr per replica and a cold hash. */
-#define SYNC_DEAD_BYTES_PER_DROP (8u * STM_EXTENT_MAX_REPLICAS + 32u)
-/* alloc_roots: a 48-byte value per device, all in one leaf. */
-_Static_assert(STM_POOL_DEVICES_MAX *
-               (STM_BTNODE_ENTRY_HDR_SIZE + 16u + STM_ALLOC_ROOTS_VALUE_BYTES)
-               <= STM_BTNODE_PAYLOAD_MAX, "alloc_roots fits one leaf");
-
 
 /* Dataset id for the pool's metadata-encryption key. Every pool has
  * a fixed (0, 0) entry for the metadata-node AEAD. Rotating dataset 0
@@ -402,15 +391,11 @@ struct stm_sync {
      * label holds a copy). */
     uint32_t   live_slot_idx;
 
-    /* Allocator-tree root paddr recorded in the last committed
-     * uberblock. 0 if no commits yet. */
-    uint64_t   alloc_root_paddr;
-
-    /* Gen at which the referenced alloc tree was AEAD-encrypted
-     * (P4-3b R9 P0-1). May be less than current_gen when a
-     * mount-claim UB advanced the durable gen past orphan data
-     * without rewriting the tree. */
-    uint64_t   alloc_root_gen;
+    /* The last committed uberblock's allocator-roots object: paddr 0
+     * before the first commit. Its gen is the one the tree was sealed
+     * under (P4-3b R9 P0-1), less than current_gen when a mount's claim
+     * or a commit that found it unchanged moved on without it. */
+    stm_tree_image_root alloc_root;
 
     /* P4-1: Merkle state.
      *
@@ -419,14 +404,10 @@ struct stm_sync {
      *                      in ub_merkle_root_salt. Stable for the
      *                      pool's lifetime. Mixes into every
      *                      ub_merkle_root computation.
-     *   alloc_root_csum  — BLAKE3 self-csum of the live allocator-
-     *                      tree root node, mirrored from
-     *                      ub_alloc_root.bp_csum.
      *   merkle_root      — most recently computed pool Merkle root
      *                      (mirror of ub_merkle_root).
      */
     uint8_t    merkle_salt[32];
-    uint8_t    alloc_root_csum[32];
     uint8_t    merkle_root[32];
 
     /* Per-pool metadata-encryption key.
@@ -446,9 +427,7 @@ struct stm_sync {
     /* Durable root of the key-schema sub-tree — mirror of the bptr
      * stored in ub_key_schema.ks_root. Zero/zeros before the first
      * commit. */
-    uint64_t          keyschema_root_paddr;
-    uint8_t           keyschema_root_csum[32];
-    uint32_t          keyschema_version;    /* STM_UB_KEY_SCHEMA_VERSION* */
+    stm_tree_image_root keyschema_root;
 
     /* P4-4c: per-(dataset_id, key_id) DEK map. The pool slot (if
      * present) duplicates `metadata_key` above — updating one implies
@@ -481,12 +460,8 @@ struct stm_sync {
      * device alloc-tree roots. Replaces the pre-P5-3b direct
      * ub_alloc_root → single-alloc-tree pointer. Owned by sync;
      * closed on stm_sync_close. Every commit writes a fresh roots
-     * object (or short-circuits idempotently when clean).
-     *
-     * Semantic shift for alloc_root_paddr/_csum/_gen above: post
-     * P5-3b these now mirror the ROOTS OBJECT's root (the bptr
-     * stored in ub_alloc_root), NOT any single alloc tree. Per-
-     * device tree roots live INSIDE the roots object. */
+     * object (or none, when nothing in it changed); alloc_root above is
+     * its root, and the devices' own tree roots live inside it. */
     stm_alloc_roots  *roots;
 
     /* P6-persist: dataset + snapshot persistent indices. Owned by sync;
@@ -662,19 +637,13 @@ struct stm_sync {
      * (ub_{extent,inode,dirent,xattr}_root / _root_gen / _root_csum)
      * are stamped reserved-zero on every v30 write (via the initial
      * memset in build_uberblock); reads at v30 ignore them. */
-    uint64_t           main_root_paddr;
-    uint64_t           main_root_gen;
-    uint8_t            main_root_csum[32];
-    uint64_t           snap_root_paddr;
-    uint64_t           snap_root_gen;
-    uint8_t            snap_root_csum[32];
-    uint64_t           repair_log_root_paddr;
-    uint64_t           repair_log_root_gen;
-    uint8_t            repair_log_root_csum[32];
+    stm_tree_image_root main_root;
+    stm_tree_image_root snap_root;
+    stm_tree_image_root repair_log_root;
     uint64_t           repair_log_next_seq;
-    uint64_t           cas_index_root_paddr;
-    uint64_t           cas_index_root_gen;
-    uint8_t            cas_index_root_csum[32];
+    /* ub_final_gen: which final the trees of an uberblock that is none are. */
+    uint64_t           final_gen;
+    stm_tree_image_root cas_index_root;
 
     /* Mirror of ub_next_dataset_id / ub_next_snap_id. Sourced from the
      * indices' get_next_id at commit; restored at mount via
@@ -715,7 +684,7 @@ struct stm_sync {
     /* CF-4 B clean-commit short-circuit: the shared (device-0-
      * normalized) prototype of the last uberblock THIS SESSION durably
      * wrote. A commit whose would-be prototype is content-identical
-     * (mod ub_gen/ub_txg/ub_repair_log_root_gen — see
+     * (mod ub_gen/ub_txg/ub_final_gen — see
      * ub_content_equal_masked) skips all I/O and gen advancement.
      * Invalid at open/create — the first commit of a session never
      * skips (reconstructing a comparable prototype from a scanned UB
@@ -747,6 +716,10 @@ struct stm_sync {
     stm_uberblock     res_ub;
     uint64_t          res_ub_gen;
     bool              have_res_ub;
+    /* The generation of the last final this session began to write: it may stand
+     * on some device though the commit failed, and the images it names are kept
+     * for the retry. */
+    uint64_t          fin_begun;
     /* Of that reservation, by slot of the pool: the copies written first (a
      * set of labels, 0 for none tried; stm_sb_ub_write_half), kept for a
      * retry; whether this attempt wrote them, or found them on the medium;
@@ -1350,15 +1323,10 @@ static stm_status compute_merkle_root(const uint8_t main_csum[32],
      * the new slot is a clean v12-only addition. */
     stm_blake3_update(h, extent_csum,     32);
     /* P7-15 R47 P2-1 (v16): repair-log tree root csum folded into the
-     * Merkle chain. Closes the asymmetry where keyschema (also
-     * plaintext + Merkle-covered) was bound but repair_log was not —
-     * an offline-write attacker could redact audit-trail entries
-     * without leaving a Merkle-detectable trace by recomputing
-     * ub_csum alone. With the repair_log_csum chained in, any tamper
-     * to the repair-log tree forces the Merkle root to change, and
-     * that mismatch fires at sync_open's recompute check. v16 is
-     * unreleased outside this branch, so this Merkle change folds
-     * into v16 rather than bumping to v17. */
+     * Merkle chain. Without it an offline-write attacker could put an
+     * older log's root back, and so redact audit-trail entries, by
+     * recomputing ub_csum alone. With it any other root changes the
+     * Merkle root, and sync_open's recompute check sees the mismatch. */
     stm_blake3_update(h, repair_log_csum, 32);
     /* P8-POSIX-1b R70 P0-1 (v24): inode-tree root csum folded into the
      * Merkle chain. Same shape as the R47 P2-1 fix for repair_log:
@@ -1419,11 +1387,9 @@ static stm_status compute_merkle_root(const uint8_t main_csum[32],
  * from the pool's roster entry for `target_device_id`. All shared
  * fields come from sync state + caller's inputs.
  *
- * `alloc_root_gen` is the gen at which the referenced tree was
- * AEAD-encrypted. Usually equals `new_gen` (a fresh tree commit),
- * but reservation and mount-claim UBs advance `new_gen` past the
- * tree's encryption gen without rewriting the tree — in those cases
- * `alloc_root_gen` carries the OLDER gen so AEAD decrypt still works. */
+ * A root's gen is the one its tree was sealed under. Usually it equals
+ * `new_gen`, but a reservation and a mount's claim advance `new_gen` past
+ * trees they do not rewrite. */
 /* ========================================================================= */
 /* P5-3a: redundancy-profile validate + encode + decode helpers.              */
 /* ========================================================================= */
@@ -1517,6 +1483,37 @@ static stm_status sync_redundancy_decode(uint8_t on_disk_kind,
     }
 }
 
+/* What the metadata trees are sealed under. */
+static stm_btree_crypt_ctx sync_meta_cx(const stm_sync *s)
+{
+    stm_btree_crypt_ctx cx = { .metadata_key = s->metadata_key };
+    memcpy(cx.pool_uuid, s->pool_uuid, sizeof cx.pool_uuid);
+    memcpy(cx.device_uuid, s->device_uuid, sizeof cx.device_uuid);
+    return cx;
+}
+
+static void root_put(stm_bptr *bp, le64 *gen, uint8_t kind,
+                     const stm_tree_image_root *root)
+{
+    if (root->paddr != 0) {
+        bp->bp_paddr = stm_store_le64(root->paddr);
+        bp->bp_kind  = kind;
+        memcpy(bp->bp_csum, root->csum, sizeof root->csum);
+    }
+    *gen = stm_store_le64(root->gen);
+}
+
+/* STM_ECORRUPT for a pointer of another kind (R7d P1-1): ub_csum covers it, so
+ * it was written wrong or tampered with. */
+static stm_status root_get(const stm_bptr *bp, le64 gen, uint8_t kind,
+                           stm_tree_image_root *out)
+{
+    *out = (stm_tree_image_root){ .paddr = stm_load_le64(bp->bp_paddr),
+                                  .gen = stm_load_le64(gen) };
+    memcpy(out->csum, bp->bp_csum, sizeof out->csum);
+    return out->paddr != 0 && bp->bp_kind == kind ? STM_OK : STM_ECORRUPT;
+}
+
 /* 9.7-impl-1c-vi: the four pool-global metadata-tree roots (extent /
  * inode / dirent / xattr) are RETIRED. Per-dataset records flow through
  * the M-engine cascade and live in each PRESENT dataset's slot triple,
@@ -1528,27 +1525,16 @@ static void build_uberblock(stm_uberblock *out,
                               const stm_sync *s,
                               uint16_t target_device_id,
                               uint64_t new_gen,
-                              uint64_t alloc_root_paddr,
-                              const uint8_t alloc_root_csum[32],
-                              uint64_t alloc_root_gen,
-                              uint64_t keyschema_root_paddr,
-                              const uint8_t keyschema_root_csum[32],
-                              uint32_t keyschema_version,
-                              uint64_t main_root_paddr,
-                              const uint8_t main_root_csum[32],
-                              uint64_t main_root_gen,
+                              uint64_t final_gen,
+                              const stm_tree_image_root *alloc_root,
+                              const stm_tree_image_root *keyschema_root,
+                              const stm_tree_image_root *main_root,
                               uint64_t next_dataset_id,
-                              uint64_t snap_root_paddr,
-                              const uint8_t snap_root_csum[32],
-                              uint64_t snap_root_gen,
+                              const stm_tree_image_root *snap_root,
                               uint64_t next_snap_id,
-                              uint64_t repair_log_root_paddr,
-                              const uint8_t repair_log_root_csum[32],
-                              uint64_t repair_log_root_gen,
+                              const stm_tree_image_root *repair_log_root,
                               uint64_t repair_log_next_seq,
-                              uint64_t cas_index_root_paddr,
-                              const uint8_t cas_index_root_csum[32],
-                              uint64_t cas_index_root_gen,
+                              const stm_tree_image_root *cas_index_root,
                               const uint8_t merkle_root[32],
                               const stm_alloc_stats *astats)
 {
@@ -1577,38 +1563,24 @@ static void build_uberblock(stm_uberblock *out,
 
     out->ub_gen         = stm_store_le64(new_gen);
     out->ub_txg         = stm_store_le64(new_gen);     /* gen == txg MVP */
+    out->ub_final_gen   = stm_store_le64(final_gen);
 
     out->ub_device_count = stm_store_le16((uint16_t)stm_pool_device_count(s->pool));
     out->ub_device_id    = stm_store_le16(target_device_id);
     stm_pool_roster_encode(s->pool, out->ub_roster);
     out->ub_roster_hash = stm_store_le64(stm_pool_roster_hash(s->pool));
 
-    /* Allocator tree root (paddr + kind + Merkle csum). */
-    if (alloc_root_paddr != 0) {
-        out->ub_alloc_root.bp_paddr = stm_store_le64(alloc_root_paddr);
-        /* P5-3b: ub_alloc_root points at the pool-level allocator-roots
-         * object (ARCH §6.1), NOT at a single device's alloc tree.
-         * The roots object's leaf values carry per-device tree roots. */
-        out->ub_alloc_root.bp_kind  = STM_BPTR_KIND_ALLOC_ROOTS;
-        memcpy(out->ub_alloc_root.bp_csum, alloc_root_csum, 32);
-    }
-    out->ub_alloc_root_gen = stm_store_le64(alloc_root_gen);
+    /* The pool's allocator-roots object (ARCH 6.1), whose records carry each
+     * device's own tree root. */
+    root_put(&out->ub_alloc_root, &out->ub_alloc_root_gen,
+             STM_BPTR_KIND_ALLOC_ROOTS, alloc_root);
 
     /* P6-persist: dataset + snapshot tree roots. Both zero before the
-     * first commit; populated after dataset_index_commit / snapshot_
-     * index_commit returns the new (paddr, csum, gen). */
-    if (main_root_paddr != 0) {
-        out->ub_main_root.bp_paddr = stm_store_le64(main_root_paddr);
-        out->ub_main_root.bp_kind  = STM_BPTR_KIND_DATASET;
-        memcpy(out->ub_main_root.bp_csum, main_root_csum, 32);
-    }
-    out->ub_main_root_gen = stm_store_le64(main_root_gen);
-    if (snap_root_paddr != 0) {
-        out->ub_snap_root.bp_paddr = stm_store_le64(snap_root_paddr);
-        out->ub_snap_root.bp_kind  = STM_BPTR_KIND_SNAP;
-        memcpy(out->ub_snap_root.bp_csum, snap_root_csum, 32);
-    }
-    out->ub_snap_root_gen = stm_store_le64(snap_root_gen);
+     * first commit. */
+    root_put(&out->ub_main_root, &out->ub_main_root_gen, STM_BPTR_KIND_DATASET,
+             main_root);
+    root_put(&out->ub_snap_root, &out->ub_snap_root_gen, STM_BPTR_KIND_SNAP,
+             snap_root);
 
     /* 9.7-impl-1c-vi: ub_extent_root / ub_extent_root_gen RETIRED.
      * On a v30 write the bytes are reserved-zero (covered by the
@@ -1616,17 +1588,9 @@ static void build_uberblock(stm_uberblock *out,
      * ignore the fields — per-dataset extent records flow through
      * the M-engine cascade rooted in main_csum. */
 
-    /* P7-15 (v16): repair-log tree root + gen + next_seq counter.
-     * Plaintext + Merkle-covered (no AEAD); the gen field tracks
-     * which commit last serialized the tree, symmetric to the
-     * other tree-root gen trackers. next_seq is the monotonic
-     * seq_id allocator persisted across mounts. */
-    if (repair_log_root_paddr != 0) {
-        out->ub_repair_log_root.bp_paddr = stm_store_le64(repair_log_root_paddr);
-        out->ub_repair_log_root.bp_kind  = STM_BPTR_KIND_REPAIR_LOG;
-        memcpy(out->ub_repair_log_root.bp_csum, repair_log_root_csum, 32);
-    }
-    out->ub_repair_log_root_gen = stm_store_le64(repair_log_root_gen);
+    /* next_seq is the monotonic seq_id allocator persisted across mounts. */
+    root_put(&out->ub_repair_log_root, &out->ub_repair_log_root_gen,
+             STM_BPTR_KIND_REPAIR_LOG, repair_log_root);
     out->ub_repair_log_next_seq = stm_store_le64(repair_log_next_seq);
 
     /* P7-CAS (v18): CAS-tier index tree root + AEAD gen. Same shape as
@@ -1634,12 +1598,8 @@ static void build_uberblock(stm_uberblock *out,
      * the metadata-roots block at offset 288 (carved at v3); the gen
      * field `ub_cas_index_root_gen` was added at v18 carved from the
      * head of `ub_reserved`. */
-    if (cas_index_root_paddr != 0) {
-        out->ub_cas_index_root.bp_paddr = stm_store_le64(cas_index_root_paddr);
-        out->ub_cas_index_root.bp_kind  = STM_BPTR_KIND_CAS;
-        memcpy(out->ub_cas_index_root.bp_csum, cas_index_root_csum, 32);
-    }
-    out->ub_cas_index_root_gen = stm_store_le64(cas_index_root_gen);
+    root_put(&out->ub_cas_index_root, &out->ub_cas_index_root_gen,
+             STM_BPTR_KIND_CAS, cas_index_root);
 
     /* 9.7-impl-1c-vi: ub_inode_root + ub_dirent_root + ub_xattr_root
      * (and the corresponding _gen fields) RETIRED on the same shape
@@ -1676,13 +1636,10 @@ static void build_uberblock(stm_uberblock *out,
     stm_ub_key_schema_hdr ks_hdr;
     memset(&ks_hdr, 0, sizeof ks_hdr);
     ks_hdr.ks_magic   = STM_UB_KEY_SCHEMA_MAGIC;
-    ks_hdr.ks_version = keyschema_version;
+    ks_hdr.ks_version = STM_UB_KEY_SCHEMA_VERSION;
     ks_hdr.ks_flags   = 0;
-    if (keyschema_root_paddr != 0) {
-        ks_hdr.ks_root.bp_paddr = stm_store_le64(keyschema_root_paddr);
-        ks_hdr.ks_root.bp_kind  = STM_BPTR_KIND_KEYSCHEMA;
-        memcpy(ks_hdr.ks_root.bp_csum, keyschema_root_csum, 32);
-    }
+    root_put(&ks_hdr.ks_root, &ks_hdr.ks_root_gen, STM_BPTR_KIND_KEYSCHEMA,
+             keyschema_root);
     stm_ub_key_schema_pack(&ks_hdr, out->ub_key_schema);
 
     /* Data-area totals (in blocks). */
@@ -1698,11 +1655,8 @@ static void build_uberblock(stm_uberblock *out,
 
 /* CF-4 B: content comparison for the clean-commit short-circuit.
  * Masks exactly three fields: ub_gen + ub_txg (the monotone counters —
- * they differ by construction on every commit) and
- * ub_repair_log_root_gen (stamped target_gen unconditionally by the
- * commit; informational — plaintext repair-log nodes take no AEAD nonce
- * from it, mount only round-trips it, and the log's paddr/csum/next_seq
- * are compared UNMASKED). ub_csum is zero in both prototypes (stamped
+ * they differ by construction on every commit) and ub_final_gen (a final's
+ * own generation). ub_csum is zero in both prototypes (stamped
  * at encode time into the wire buffer, never the struct) but zeroed
  * anyway for robustness. Everything else — roots, csums, per-tree gens,
  * next-ids, stats, roster + hash, redundancy, scrub state, keyschema
@@ -1719,8 +1673,8 @@ static bool ub_content_equal_masked(const stm_uberblock *a,
     memset(&cb.ub_gen, 0, sizeof cb.ub_gen);
     memset(&ca.ub_txg, 0, sizeof ca.ub_txg);
     memset(&cb.ub_txg, 0, sizeof cb.ub_txg);
-    memset(&ca.ub_repair_log_root_gen, 0, sizeof ca.ub_repair_log_root_gen);
-    memset(&cb.ub_repair_log_root_gen, 0, sizeof cb.ub_repair_log_root_gen);
+    memset(&ca.ub_final_gen, 0, sizeof ca.ub_final_gen);
+    memset(&cb.ub_final_gen, 0, sizeof cb.ub_final_gen);
     memset(ca.ub_csum, 0, sizeof ca.ub_csum);
     memset(cb.ub_csum, 0, sizeof cb.ub_csum);
     return memcmp(&ca, &cb, sizeof ca) == 0;
@@ -2202,7 +2156,7 @@ static void sync_publish_info_locked(stm_sync *s)
         .current_gen           = s->current_gen,
         .mount_max_durable_gen = s->mount_max_durable,
         .live_slot_idx         = s->live_slot_idx,
-        .alloc_root_paddr      = s->alloc_root_paddr,
+        .alloc_root_paddr      = s->alloc_root.paddr,
         .read_only             = s->read_only,
     };
     pthread_mutex_lock(&s->info_lock);
@@ -2398,7 +2352,7 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
 
     /* P4-4a: PQ-hybrid-wrap the freshly-minted metadata key and park
      * it in a new in-RAM key-schema handle. The wrapped bytes
-     * persist to disk on the first commit (via stm_keyschema_commit);
+     * persist to disk on the first commit (via stm_keyschema_flush);
      * the raw `metadata_key` never leaves RAM. */
     {
         stm_bootstrap *boot = stm_alloc_bootstrap(a);
@@ -2407,7 +2361,6 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
         stm_status ks_s = stm_keyschema_create(d, boot, &ks);
         if (ks_s != STM_OK) { stm_sync_close(s); return ks_s; }
         s->keyschema = ks;
-        s->keyschema_version = STM_UB_KEY_SCHEMA_VERSION;
 
         uint8_t wrapped[STM_SYNC_WRAPPED_KEY_LEN];
         size_t  wrapped_len = 0;
@@ -2447,10 +2400,10 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
     }
 
     /* P4-3b: install the crypt ctx on the allocator so its next
-     * stm_alloc_commit encrypts every metadata node. Order matters:
+     * stm_alloc_flush encrypts every metadata node. Order matters:
      * this must happen BEFORE the first commit. sync_create returns
      * s without having committed yet — callers always commit through
-     * stm_sync_commit which drives stm_alloc_commit. */
+     * stm_sync_commit which drives stm_alloc_flush. */
     stm_status cs = stm_alloc_set_crypt_ctx(a, s->metadata_key,
                                               s->pool_uuid, s->device_uuid);
     if (cs != STM_OK) {
@@ -2513,11 +2466,10 @@ stm_status stm_sync_create(stm_pool *p, stm_alloc *a,
                                                     s->dataset_idx);
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
 
-        /* P7-15: repair-log index. Plaintext + Merkle-covered (no
-         * crypt ctx); on-disk layout matches keyschema's. First
-         * sync_commit lays down the empty leaf so subsequent mounts
-         * find a valid bptr. */
-        rc = stm_repair_log_index_create(d, boot, &s->repair_log);
+        /* P7-15: repair-log index. First sync_commit lays down the
+         * empty leaf so subsequent mounts find a valid bptr. */
+        const stm_btree_crypt_ctx rl_cx = sync_meta_cx(s);
+        rc = stm_repair_log_index_create(d, boot, &rl_cx, &s->repair_log);
         if (rc != STM_OK) { stm_sync_close(s); return rc; }
 
         /* P7-CAS (v18): CAS-tier index. Same wiring as extent_idx —
@@ -2717,9 +2669,9 @@ static void sync_recon_mark(void *ctx, uint64_t paddr, uint32_t nblocks) {
     if (m != STM_OK && r->mark_err == STM_OK) r->mark_err = m;
 }
 /* An attached device's tree stamps its device id into each node's paddr
- * (tree_home.c home_reserve); its bootstrap knows the device-0 form only
- * (home_free hands it the same), and reconcile_mark ignores any other:
- * marked unconverted, every node of the tree would be swept. */
+ * (tree_image.h); its bootstrap knows the device-0 form only, and
+ * reconcile_mark ignores any other: marked unconverted, every node of the tree
+ * would be swept. */
 struct sync_recon_attached { struct sync_recon_route route; uint16_t device; };
 static void sync_recon_mark_attached(void *ctx, uint64_t paddr, uint32_t nblocks) {
     struct sync_recon_attached *r = ctx;
@@ -2743,6 +2695,15 @@ static stm_status sync_reconcile_attached(stm_alloc *a, uint16_t device) {
     }
     uint64_t freed = 0;
     return stm_bootstrap_reconcile_end(boot, &freed);
+}
+
+/* Whether nothing may be reserved or freed there before a reconcile completes:
+ * the bitmap may call nodes free that a tree holds, or an earlier session's
+ * frees of such nodes wait in a handle kept over it. Asked before the pass. */
+static bool sync_boot_owes_reconcile(const stm_bootstrap *boot) {
+    stm_bootstrap_stats st = { 0 };
+    return stm_bootstrap_bitmap_unconfirmed(boot) ||
+           stm_bootstrap_stats_get(boot, &st) != STM_OK || st.pending_nodes > 0;
 }
 static stm_status sync_reconcile_bootstrap(stm_sync *s) {
     s->reconcile_freed_nodes = 0;
@@ -2824,14 +2785,11 @@ static bool sync_ub_picks_as(const stm_uberblock *ub, const sync_roster *own,
     return true;
 }
 
-/* Whether `ub` is a commit's final. A final alone stamps
- * ub_repair_log_root_gen with its own gen; a claim, a reservation and an
- * older content levelled at a newer gen carry an older one (the proof stands
- * with sb/mount.c's assertion on the versions decoded). */
+/* Whether `ub` is a commit's final (ub_final_gen; the proof stands with
+ * sb/mount.c's assertion on the versions decoded). */
 static bool sync_ub_is_final(const stm_uberblock *ub)
 {
-    return stm_load_le64(ub->ub_repair_log_root_gen) ==
-           stm_load_le64(ub->ub_gen);
+    return stm_load_le64(ub->ub_final_gen) == stm_load_le64(ub->ub_gen);
 }
 
 /* Whether a's roster is one a pick reads as b's (sync_ub_picks_as): 1 yes, 0 no,
@@ -2853,16 +2811,13 @@ static int sync_ub_rosters(const stm_uberblock *a, const stm_uberblock *b)
 /* Whether two uberblocks of one gen name the same trees under rosters a pick
  * reads alike (quorum.tla OneTree). A reservation and a claim over one base
  * do: they differ in the allocator's totals, which no open reads, the scrub's
- * state, which each had, a slot's state other than REMOVED, and the version,
- * where the reservation is a v36 build's (no version read differs in a field
- * or a tree's format, sb/mount.c's assertion). */
+ * state, which each had, and a slot's state other than REMOVED. */
 static bool sync_ub_same_trees(const stm_uberblock *a, const stm_uberblock *b)
 {
     if (sync_ub_rosters(a, b) != 1) return false;
     stm_uberblock ca = *a, cb = *b;
     stm_uberblock *c[2] = { &ca, &cb };
     for (size_t i = 0; i < 2; i++) {
-        c[i]->ub_version      = stm_store_le32(0);
         c[i]->ub_total_blocks = stm_store_le64(0);
         c[i]->ub_free_blocks  = stm_store_le64(0);
         memset(c[i]->ub_scrub_state, 0, sizeof c[i]->ub_scrub_state);
@@ -4769,7 +4724,10 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         lay = stm_alloc_check_layout(a, stm_pool_device_bdev(p, primary));
     if (lay != STM_OK) return lay;
 
-    uint64_t alloc_root_gen = stm_load_le64(ub.ub_alloc_root_gen);
+    stm_tree_image_root alloc_root;
+    lay = root_get(&ub.ub_alloc_root, ub.ub_alloc_root_gen,
+                   STM_BPTR_KIND_ALLOC_ROOTS, &alloc_root);
+    if (lay != STM_OK) return lay;
 
     /* P5-3a: decode the canonical UB's redundancy profile. sync_new
      * zeroes redundancy (kind=NONE); decode can reject
@@ -4810,7 +4768,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     s2->auth_gen          = auth_gen;       /* pre-claim; updated after claim write */
     s2->current_gen       = auth_gen + 2;   /* the claim moves it on */
     s2->mount_max_durable = auth_gen;
-    s2->alloc_root_gen    = alloc_root_gen;
+    s2->alloc_root        = alloc_root;
 
     /* TLY-A1: cache pool_serial from the canonical UB. Subsequent
      * commits will write the same value back via build_ub_for_target
@@ -4819,13 +4777,11 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
 
     /* P4-1: carry Merkle state forward from the canonical UB. */
     memcpy(s2->merkle_salt,      ub.ub_merkle_root_salt, 32);
-    memcpy(s2->alloc_root_csum,  ub.ub_alloc_root.bp_csum, 32);
     memcpy(s2->merkle_root,      ub.ub_merkle_root,      32);
 
     /* P5-durable-cursors: read durable scrub state from the canonical
      * UB. Re-emitted by every subsequent commit (until a scrub handle
-     * binds and overwrites it). On a fresh / pre-v8 pool this region
-     * was zero, which unpacks to scrub IDLE / all counters zero. */
+     * binds and overwrites it). Zero is scrub IDLE with all counters zero. */
     memcpy(s2->scrub_durable, ub.ub_scrub_state, 64);
 
     /* P4-4a: unpack the key-schema header, load the sub-tree.
@@ -4839,24 +4795,16 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         stm_sync_close(s2);
         return hs;
     }
-    uint64_t ks_root_paddr = stm_load_le64(ks_hdr.ks_root.bp_paddr);
-    uint8_t  ks_root_kind  = ks_hdr.ks_root.bp_kind;
-    if (ks_root_paddr == 0 ||
-        ks_root_kind  != STM_BPTR_KIND_KEYSCHEMA) {
-        stm_sync_close(s2);
-        return STM_ECORRUPT;
-    }
+    hs = root_get(&ks_hdr.ks_root, ks_hdr.ks_root_gen, STM_BPTR_KIND_KEYSCHEMA,
+                  &s2->keyschema_root);
+    if (hs != STM_OK) { stm_sync_close(s2); return hs; }
 
     stm_bootstrap *boot = stm_alloc_bootstrap(a);
     if (!boot) { stm_sync_close(s2); return STM_EINVAL; }
-    stm_status kos = stm_keyschema_open(meta_bdev, boot, &s2->keyschema);
+    stm_status kos = stm_keyschema_create(meta_bdev, boot, &s2->keyschema);
+    if (kos == STM_OK)
+        kos = stm_keyschema_load(s2->keyschema, &s2->keyschema_root);
     if (kos != STM_OK) { stm_sync_close(s2); return kos; }
-    kos = stm_keyschema_load_at(s2->keyschema, ks_root_paddr,
-                                  ks_hdr.ks_root.bp_csum, ks_hdr.ks_version);
-    if (kos != STM_OK) { stm_sync_close(s2); return kos; }
-    s2->keyschema_root_paddr = ks_root_paddr;
-    s2->keyschema_version    = ks_hdr.ks_version;
-    memcpy(s2->keyschema_root_csum, ks_hdr.ks_root.bp_csum, 32);
 
     /* P4-4c: unwrap every CURRENT + RETIRED entry into the DEK map.
      * TLY-A3-keyslot: corvus-wrapped slots route over `corvus`. */
@@ -4898,15 +4846,8 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         return cs;
     }
 
-    /* P4-1 / P4-4a / P6-persist / P7-CAS / P8-POSIX-1b R70 P0-1:
-     * verify ub_merkle_root self-consistency. Inputs match what
-     * sync_commit stamps: alloc_roots csum, dataset tree csum
-     * (from ub_main_root), snapshot tree csum (from ub_snap_root),
-     * CAS index csum (from ub_cas_index_root — zero before the
-     * first cold-tier commit), keyschema csum, extent csum, repair-
-     * log csum, inode-tree csum (from ub_inode_root — zero before
-     * the first inode-touching commit). For pools created pre-
-     * P6-persist these csums are all-zero and the recompute matches. */
+    /* ub_merkle_root covers, with its salt, the csum of each tree the uberblock
+     * names, as a commit stamps them. */
     uint8_t  recomputed[32];
     stm_status ms = compute_merkle_root(ub.ub_main_root.bp_csum,
                                           ub.ub_alloc_root.bp_csum,
@@ -4929,76 +4870,25 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         return STM_ECORRUPT;
     }
 
-    /* P5-3b: rehydrate via the allocator-roots object. ub_alloc_root
-     * now points at a small Bε-tree (ALLOC_ROOTS kind) whose leaves
-     * carry each device's alloc-tree root. Steps:
-     *   1. Create roots handle on device 0's bootstrap; install
-     *      crypt ctx.
-     *   2. Load roots contents from (ub_alloc_root, ub_alloc_root_gen).
-     *   3. Iterate entries, load each device's alloc tree.
-     *
-     * R7d P1-1 defense on kind: the kind field is part of the
-     * unauthenticated bptr header (not covered by the tree's AEAD);
-     * ub_csum covers it transitively. A mismatched kind is a tamper
-     * indicator even if ub_csum passed (e.g., malformed-on-write). */
-    uint64_t roots_paddr = stm_load_le64(ub.ub_alloc_root.bp_paddr);
-    uint8_t  roots_kind  = ub.ub_alloc_root.bp_kind;
-    if (roots_paddr != 0) {
-        if (roots_kind != STM_BPTR_KIND_ALLOC_ROOTS) {
-            stm_sync_close(s2);
-            return STM_ECORRUPT;
+    /* The allocator-roots object, and device 0's allocator tree from its
+     * record: every committed pool has one. The other devices' trees load
+     * when their allocators attach. */
+    {
+        stm_status rs = stm_alloc_roots_create(meta_bdev, boot, &s2->roots);
+        if (rs == STM_OK)
+            rs = stm_alloc_roots_set_crypt_ctx(s2->roots, s2->metadata_key,
+                                               s2->pool_uuid, s2->device_uuid);
+        if (rs == STM_OK) rs = stm_alloc_roots_load(s2->roots, &alloc_root);
+        stm_tree_image_root tree;
+        if (rs == STM_OK) {
+            rs = stm_alloc_roots_get(s2->roots, /*device_id=*/0, &tree);
+            if (rs == STM_ENOENT) rs = STM_ECORRUPT;
         }
-        /* Share the same stm_bootstrap handle already resolved above
-         * for keyschema. */
-        stm_status rs = stm_alloc_roots_open(meta_bdev, boot, &s2->roots);
+        if (rs == STM_OK) rs = stm_alloc_load(a, &tree);
         if (rs != STM_OK) { stm_sync_close(s2); return rs; }
-        rs = stm_alloc_roots_set_crypt_ctx(s2->roots, s2->metadata_key,
-                                              s2->pool_uuid, s2->device_uuid);
-        if (rs != STM_OK) { stm_sync_close(s2); return rs; }
-        rs = stm_alloc_roots_load_at(s2->roots, roots_paddr, alloc_root_gen,
-                                        ub.ub_alloc_root.bp_csum);
-        if (rs != STM_OK) { stm_sync_close(s2); return rs; }
-
-        /* Load device 0's alloc tree from the roots entry. Additional
-         * per-device trees are loaded lazily via stm_sync_attach_alloc
-         * post-open (P5-3c). Absence of a device-0 entry is a format
-         * error (every committed pool has at least one alloc tree).
-         *
-         * Per-tree gen: each entry carries its own root_gen; device
-         * 0's tree may be at a gen different from the roots object
-         * itself when alloc_commit's R7c P2-5 short-circuited on a
-         * clean tree. We use the per-tree gen for the AEAD nonce. */
-        uint64_t tree_paddr = 0;
-        uint8_t  tree_csum[32];
-        uint64_t tree_gen   = 0;
-        stm_status gs = stm_alloc_roots_get(s2->roots, /*device_id=*/0,
-                                               &tree_paddr, tree_csum,
-                                               &tree_gen);
-        if (gs != STM_OK) {
-            stm_sync_close(s2);
-            return (gs == STM_ENOENT) ? STM_ECORRUPT : gs;
-        }
-        stm_status ls = stm_alloc_load_tree_at(a, tree_paddr, tree_gen,
-                                                  tree_csum);
-        if (ls != STM_OK) {
-            stm_sync_close(s2);
-            return ls;
-        }
-        s2->alloc_root_paddr = roots_paddr;
     }
 
-    /* P6-persist: rehydrate the dataset + snapshot indices.
-     *
-     * The indices are always created (so post-mount Create/Hold
-     * etc. APIs work even on a fresh-format pool). On a v9 pool that
-     * has committed dataset/snapshot state, ub_main_root /
-     * ub_snap_root + their _gen fields drive load_at; on a fresh
-     * pool (no commits yet), both bptr.bp_paddr are zero and we
-     * leave the indices fresh-from-create.
-     *
-     * R7d P1-1 defense on bp_kind: ub_csum covers the bptr header,
-     * but a malformed-on-write could still slip a bad kind through;
-     * refuse explicitly. */
+    /* The dataset and the snapshot index, each from the tree its root names. */
     {
         stm_bootstrap *boot2 = stm_alloc_bootstrap(a);
         if (!boot2) { stm_sync_close(s2); return STM_EINVAL; }
@@ -5012,31 +4902,16 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
                                                 s2->pool_uuid, s2->device_uuid);
         if (di != STM_OK) { stm_sync_close(s2); return di; }
 
-        uint64_t main_paddr = stm_load_le64(ub.ub_main_root.bp_paddr);
-        uint64_t main_gen   = stm_load_le64(ub.ub_main_root_gen);
-        if (main_paddr != 0) {
-            if (ub.ub_main_root.bp_kind != STM_BPTR_KIND_DATASET) {
-                stm_sync_close(s2);
-                return STM_ECORRUPT;
-            }
-            stm_status ls = stm_dataset_index_load_at(s2->dataset_idx,
-                                                         main_paddr, main_gen,
-                                                         ub.ub_main_root.bp_csum);
-            if (ls != STM_OK) { stm_sync_close(s2); return ls; }
-        }
-        /* Mirror durable values into s2 even when zero so claim-phase
-         * UB carries the same bytes through the gen bump. */
-        s2->main_root_paddr = main_paddr;
-        s2->main_root_gen   = main_gen;
-        memcpy(s2->main_root_csum, ub.ub_main_root.bp_csum, 32);
+        /* Kept in s2, so that the claim's uberblock carries the same bytes
+         * through the gen bump. */
+        di = root_get(&ub.ub_main_root, ub.ub_main_root_gen,
+                      STM_BPTR_KIND_DATASET, &s2->main_root);
+        if (di == STM_OK)
+            di = stm_dataset_index_load(s2->dataset_idx, &s2->main_root);
+        if (di != STM_OK) { stm_sync_close(s2); return di; }
 
         uint64_t ub_next_ds = stm_load_le64(ub.ub_next_dataset_id);
-        if (ub_next_ds == 0) {
-            /* v8 pools have the field zero (the slot pre-existed but was
-             * never populated). Seed to fresh value (2 = past root id=1).
-             * Populated v9 pools always stamp ≥ 2. */
-            ub_next_ds = 2;
-        }
+        if (ub_next_ds == 0) ub_next_ds = 2;    /* past the root's */
         /* R31 P2-4: set_next_id returns STM_EINVAL if `ub_next_ds` is
          * below the on-disk tree's max present id + 1. That can only
          * happen if the UB was stamped with a counter lower than the
@@ -5070,21 +4945,11 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         si = stm_dataset_index_set_snap_idx(s2->dataset_idx, s2->snap_idx);
         if (si != STM_OK) { stm_sync_close(s2); return si; }
 
-        uint64_t spaddr = stm_load_le64(ub.ub_snap_root.bp_paddr);
-        uint64_t sgen   = stm_load_le64(ub.ub_snap_root_gen);
-        if (spaddr != 0) {
-            if (ub.ub_snap_root.bp_kind != STM_BPTR_KIND_SNAP) {
-                stm_sync_close(s2);
-                return STM_ECORRUPT;
-            }
-            stm_status ls = stm_snapshot_index_load_at(s2->snap_idx,
-                                                          spaddr, sgen,
-                                                          ub.ub_snap_root.bp_csum);
-            if (ls != STM_OK) { stm_sync_close(s2); return ls; }
-        }
-        s2->snap_root_paddr = spaddr;
-        s2->snap_root_gen   = sgen;
-        memcpy(s2->snap_root_csum, ub.ub_snap_root.bp_csum, 32);
+        si = root_get(&ub.ub_snap_root, ub.ub_snap_root_gen,
+                      STM_BPTR_KIND_SNAP, &s2->snap_root);
+        if (si == STM_OK)
+            si = stm_snapshot_index_load(s2->snap_idx, &s2->snap_root);
+        if (si != STM_OK) { stm_sync_close(s2); return si; }
         si = sync_resolve_clone_origins(s2);
         if (si != STM_OK) { stm_sync_close(s2); return si; }
 
@@ -5114,7 +4979,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
          * walking every PRESENT dataset's engine via the dedicated
          * mount validator. This MUST run AFTER s2->dataset_idx has
          * opened every slot's engine (which happens lazily on first
-         * stm_dataset_index_get_engine OR via dataset_index_load_at
+         * stm_dataset_index_get_engine OR via dataset_index_load
          * for stored entries). For freshly-formatted pools and pools
          * with no extents the walk is a no-op; for hydrated pools the
          * walk raises s2->extent_idx->current_txg to the persisted
@@ -5128,52 +4993,19 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
          * RETIRED; per-dataset records are transitively covered by
          * main_csum. */
 
-        /* P7-15: repair-log index. Plaintext + Merkle-covered, so
-         * load_at takes (root_paddr, expected_csum) plus the
-         * persisted next_seq counter. The next_seq is cross-checked
-         * against the loaded entries' max seq_id (a tampered
-         * counter set lower than an existing entry's seq surfaces
-         * as STM_ECORRUPT in load_at). */
-        stm_status ri = stm_repair_log_index_create(meta_bdev, boot2,
+        /* P7-15: repair-log index. */
+        const stm_btree_crypt_ctx rl_cx = sync_meta_cx(s2);
+        stm_status ri = stm_repair_log_index_create(meta_bdev, boot2, &rl_cx,
                                                        &s2->repair_log);
+        s2->repair_log_next_seq = stm_load_le64(ub.ub_repair_log_next_seq);
+        if (ri == STM_OK)
+            ri = root_get(&ub.ub_repair_log_root, ub.ub_repair_log_root_gen,
+                          STM_BPTR_KIND_REPAIR_LOG, &s2->repair_log_root);
+        if (ri == STM_OK)
+            ri = stm_repair_log_index_load(s2->repair_log, &s2->repair_log_root,
+                                             s2->repair_log_next_seq);
         if (ri != STM_OK) { stm_sync_close(s2); return ri; }
-
-        uint64_t rl_paddr    = stm_load_le64(ub.ub_repair_log_root.bp_paddr);
-        uint64_t rl_gen      = stm_load_le64(ub.ub_repair_log_root_gen);
-        uint64_t rl_next_seq = stm_load_le64(ub.ub_repair_log_next_seq);
-        if (rl_paddr != 0) {
-            if (ub.ub_repair_log_root.bp_kind != STM_BPTR_KIND_REPAIR_LOG) {
-                stm_sync_close(s2);
-                return STM_ECORRUPT;
-            }
-            /* R47 P3-2: the bootstrap pool lives on device 0 by
-             * construction. A non-zero device portion in the
-             * persisted paddr means the UB was tampered (or
-             * rotted); surface as STM_ECORRUPT rather than letting
-             * `node_read` translate to STM_EINVAL ("caller passed
-             * bad args"), which mis-categorizes a tamper as a
-             * caller bug. */
-            if (stm_paddr_device(rl_paddr) != 0) {
-                stm_sync_close(s2);
-                return STM_ECORRUPT;
-            }
-            stm_status ls = stm_repair_log_index_load_at(s2->repair_log,
-                                                            rl_paddr,
-                                                            ub.ub_repair_log_root.bp_csum,
-                                                            rl_next_seq);
-            if (ls != STM_OK) { stm_sync_close(s2); return ls; }
-        } else {
-            /* Empty (fresh-pool) path: still seed the in-RAM seq
-             * counter from the persisted UB field for symmetry. */
-            stm_status ls = stm_repair_log_index_load_at(s2->repair_log,
-                                                            /*root_paddr=*/0,
-                                                            NULL, rl_next_seq);
-            if (ls != STM_OK) { stm_sync_close(s2); return ls; }
-        }
-        s2->repair_log_root_paddr = rl_paddr;
-        s2->repair_log_root_gen   = rl_gen;
-        s2->repair_log_next_seq   = rl_next_seq;
-        memcpy(s2->repair_log_root_csum, ub.ub_repair_log_root.bp_csum, 32);
+        s2->final_gen = stm_load_le64(ub.ub_final_gen);
 
         /* P7-CAS: CAS index. Same wiring shape as extent_idx. */
         stm_status casi = stm_cas_index_create(/*current_txg=*/0, &s2->cas_idx);
@@ -5184,21 +5016,11 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
                                               s2->pool_uuid, s2->device_uuid);
         if (casi != STM_OK) { stm_sync_close(s2); return casi; }
 
-        uint64_t cpaddr = stm_load_le64(ub.ub_cas_index_root.bp_paddr);
-        uint64_t cgen   = stm_load_le64(ub.ub_cas_index_root_gen);
-        if (cpaddr != 0) {
-            if (ub.ub_cas_index_root.bp_kind != STM_BPTR_KIND_CAS) {
-                stm_sync_close(s2);
-                return STM_ECORRUPT;
-            }
-            stm_status ls = stm_cas_index_load_at(s2->cas_idx,
-                                                     cpaddr, cgen,
-                                                     ub.ub_cas_index_root.bp_csum);
-            if (ls != STM_OK) { stm_sync_close(s2); return ls; }
-        }
-        s2->cas_index_root_paddr = cpaddr;
-        s2->cas_index_root_gen   = cgen;
-        memcpy(s2->cas_index_root_csum, ub.ub_cas_index_root.bp_csum, 32);
+        casi = root_get(&ub.ub_cas_index_root, ub.ub_cas_index_root_gen,
+                        STM_BPTR_KIND_CAS, &s2->cas_index_root);
+        if (casi == STM_OK)
+            casi = stm_cas_index_load(s2->cas_idx, &s2->cas_index_root);
+        if (casi != STM_OK) { stm_sync_close(s2); return casi; }
 
         /* 9.7-impl-1c-ii / iii / iv (vi closes): the inode, dirent,
          * and xattr indices have no pool-global engine. Each module
@@ -5337,27 +5159,16 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
         build_uberblock(&claim_prototype, s2,
                          /*target_device_id=*/ 0,   /* overwritten per-device */
                          /*new_gen=*/           auth_gen + 1,
-                         /*alloc_root=*/        roots_paddr,
-                         /*alloc_csum=*/        ub.ub_alloc_root.bp_csum,
-                         /*alloc_root_gen=*/    alloc_root_gen,
-                         /*keyschema_root=*/    ks_root_paddr,
-                         /*keyschema_csum=*/    ks_hdr.ks_root.bp_csum,
-                         /*keyschema_ver=*/     ks_hdr.ks_version,
-                         /*main_root=*/         s2->main_root_paddr,
-                         /*main_csum=*/         s2->main_root_csum,
-                         /*main_gen=*/          s2->main_root_gen,
+                         /*final_gen=*/         s2->final_gen,
+                         /*alloc_root=*/        &alloc_root,
+                         /*keyschema_root=*/    &s2->keyschema_root,
+                         /*main_root=*/         &s2->main_root,
                          /*next_ds_id=*/        s2->next_dataset_id,
-                         /*snap_root=*/         s2->snap_root_paddr,
-                         /*snap_csum=*/         s2->snap_root_csum,
-                         /*snap_gen=*/          s2->snap_root_gen,
+                         /*snap_root=*/         &s2->snap_root,
                          /*next_snap_id=*/      s2->next_snap_id,
-                         /*repair_log_root=*/   s2->repair_log_root_paddr,
-                         /*repair_log_csum=*/   s2->repair_log_root_csum,
-                         /*repair_log_gen=*/    s2->repair_log_root_gen,
+                         /*repair_log_root=*/   &s2->repair_log_root,
                          /*repair_log_seq=*/    s2->repair_log_next_seq,
-                         /*cas_index_root=*/    s2->cas_index_root_paddr,
-                         /*cas_index_csum=*/    s2->cas_index_root_csum,
-                         /*cas_index_gen=*/     s2->cas_index_root_gen,
+                         /*cas_index_root=*/    &s2->cas_index_root,
                          /*merkle_root=*/       ub.ub_merkle_root,
                          &astats_claim);
         uint32_t slot = stm_sb_ring_slot_for_gen(auth_gen + 1);
@@ -5392,9 +5203,7 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
             stm_sync_close(s2);
             return cw;
         }
-        s2->alloc_root_paddr = roots_paddr;
-        memcpy(s2->alloc_root_csum, ub.ub_alloc_root.bp_csum, 32);
-        memcpy(s2->merkle_root,     ub.ub_merkle_root,        32);
+        memcpy(s2->merkle_root, ub.ub_merkle_root, 32);
     }
 
     /* P7-4 (R35 forward note): advance extent_idx->current_txg to
@@ -5414,17 +5223,18 @@ static stm_status sync_open_impl(stm_pool *p, stm_alloc *a,
     /* #791: reclaim crash-orphaned bootstrap (metadata) nodes now that every
      * tree is loaded -- BEFORE the pool starts serving, so the reclaimed bits
      * are reusable this mount (durable on the next commit). A pass that does
-     * not complete fails the mount only over a bitmap open could not confirm
-     * (its restore is then owed). Skipped on a read-only pool (no commit
+     * not complete fails the mount only where it is owed
+     * (sync_boot_owes_reconcile). Skipped on a read-only pool (no commit
      * will persist the swept bitmap, and a RO pool issues no reserves to
      * brick on). */
     if (s2->snap_idx) stm_snapshot_index_set_boot_lists_unverified(s2->snap_idx, true);
     s2->reconcile_rc = STM_EROFS;
     if (!s2->read_only) {
+        const bool owed =
+            sync_boot_owes_reconcile(stm_alloc_bootstrap(s2->alloc));
         stm_status rc = sync_reconcile_bootstrap(s2);
         s2->reconcile_rc = rc;
-        if (rc != STM_OK &&
-            stm_bootstrap_bitmap_unconfirmed(stm_alloc_bootstrap(s2->alloc))) {
+        if (rc != STM_OK && owed) {
             stm_sync_close(s2);
             return rc;
         }
@@ -5488,9 +5298,51 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
     return STM_OK;
 }
 
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+/* A change that did not touch its key would show at the next mount only, and
+ * only to who looks at that record. So a test build compares each image with
+ * its index when the pool closes. A tree that is open, due or does not read
+ * says nothing. */
+static void sync_image_check(const char *what, stm_status st, bool same)
+{
+    if (st != STM_OK || same) return;
+    fprintf(stderr, "sync: the %s in memory are not those on the disk\n", what);
+    abort();
+}
+
+static void sync_images_check(stm_sync *s)
+{
+    bool same = false;
+    stm_status st = stm_alloc_roots_check(s->roots, &same);
+    sync_image_check("allocator roots", st, same);
+    st = stm_dataset_index_check(s->dataset_idx, &same);
+    sync_image_check("datasets", st, same);
+    st = stm_snapshot_index_check(s->snap_idx, &same);
+    sync_image_check("snapshots", st, same);
+    st = stm_cas_index_check(s->cas_idx, &same);
+    sync_image_check("cold chunks", st, same);
+    st = stm_keyschema_check(s->keyschema, &same);
+    sync_image_check("wrapped keys", st, same);
+    st = stm_repair_log_index_check(s->repair_log, &same);
+    sync_image_check("repairs", st, same);
+    for (uint16_t dev = 0; dev < STM_POOL_DEVICES_MAX; dev++) {
+        if (!s->allocs[dev]) continue;
+        st = stm_alloc_check(s->allocs[dev], &same);
+        sync_image_check("ranges of an allocator", st, same);
+    }
+}
+#endif
+
 void stm_sync_close(stm_sync *s)
 {
     if (!s) return;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    sync_images_check(s);
+#endif
+    /* The allocators outlive the sync, and a flush that waits for a retry does
+     * not. */
+    for (uint16_t dev = 0; dev < STM_POOL_DEVICES_MAX; dev++)
+        stm_alloc_abort(s->allocs[dev]);
     /* R32 P2-1: un-register the clone-check cb BEFORE freeing
      * dataset_idx. The cb's `ctx` is `s->dataset_idx`; without the
      * un-register, snap_idx would briefly hold a stale pointer
@@ -5547,17 +5399,77 @@ void stm_sync_close(stm_sync *s)
 /* ========================================================================= */
 
 /* P7-CAS-2 forward decl: auto-GC sweep called from sync_commit before
- * cas_index_commit. Definition lives near the migrate / rehydrate
+ * the CAS index is flushed. Definition lives near the migrate / rehydrate
  * code in the P7-CAS-2 section below. Caller holds s->lock. */
 static stm_status cas_auto_gc_sweep_locked(stm_sync *s);
 
-stm_status stm_sync_commit(stm_sync *s)
+/* The trees that are images of what their indexes hold (tree_image.h). They
+ * take a commit's last step together; each has its flush where its turn is.
+ * A finalize can fail for memory, and each still gets its own: the first
+ * failure is the one answered. */
+static stm_status sync_images_finalize(stm_sync *s)
 {
-    return stm_sync_commit_floored(s, 0, 0, true);
+    const stm_status each[] = {
+        stm_keyschema_finalize(s->keyschema),
+        stm_alloc_roots_finalize(s->roots),
+        stm_dataset_index_finalize(s->dataset_idx),
+        stm_snapshot_index_finalize(s->snap_idx),
+        stm_repair_log_index_finalize(s->repair_log),
+        stm_cas_index_finalize(s->cas_idx),
+    };
+    stm_status r = STM_OK;
+    for (size_t i = 0; r == STM_OK && i < sizeof each / sizeof each[0]; i++)
+        r = each[i];
+    for (uint16_t dev = 0; dev < STM_POOL_DEVICES_MAX; dev++) {
+        if (!s->allocs[dev]) continue;
+        stm_status e = stm_alloc_finalize(s->allocs[dev]);
+        if (r == STM_OK) r = e;
+    }
+    return r;
 }
 
-stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
-                                   uint64_t floor_groups, bool fill)
+static void sync_images_abort(stm_sync *s)
+{
+    stm_keyschema_abort(s->keyschema);
+    stm_repair_log_index_abort(s->repair_log);
+    stm_alloc_roots_abort(s->roots);
+    stm_dataset_index_abort(s->dataset_idx);
+    stm_snapshot_index_abort(s->snap_idx);
+    stm_cas_index_abort(s->cas_idx);
+    for (uint16_t dev = 0; dev < STM_POOL_DEVICES_MAX; dev++)
+        stm_alloc_abort(s->allocs[dev]);
+}
+
+static void sync_images_keep(stm_sync *s, bool durable)
+{
+    stm_keyschema_keep(s->keyschema, durable);
+    stm_repair_log_index_keep(s->repair_log, durable);
+    stm_alloc_roots_keep(s->roots, durable);
+    stm_dataset_index_keep(s->dataset_idx, durable);
+    stm_snapshot_index_keep(s->snap_idx, durable);
+    stm_cas_index_keep(s->cas_idx, durable);
+    for (uint16_t dev = 0; dev < STM_POOL_DEVICES_MAX; dev++)
+        stm_alloc_keep(s->allocs[dev], durable);
+}
+
+/* The nodes the flush of the allocator roots may still take once every
+ * allocator has flushed; none left to a sweep when that cannot be told, as
+ * while a flush of theirs is kept for a retry. */
+static uint64_t sync_roots_flush_most(stm_sync *s)
+{
+    stm_tree_image_size z;
+    if (stm_alloc_roots_measure(s->roots, &z) != STM_OK) return UINT64_MAX;
+    const stm_tree_image_claim all = { .adds  = STM_POOL_DEVICES_MAX,
+                                       .edits = STM_POOL_DEVICES_MAX };
+    return stm_tree_image_size_bound(&z, &all);
+}
+
+stm_status stm_sync_commit(stm_sync *s)
+{
+    return stm_sync_commit_floored(s, 0);
+}
+
+stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes)
 {
     if (!s) return STM_EINVAL;
 
@@ -5585,7 +5497,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
      *       (content = previous auth UB with gen bumped; pre-flush
      *        roots) to every device, require quorum. This is the
      *        rollback target if Phase 3 fails.
-     *       Flush: keyschema_commit + alloc_commit at target_gen.
+     *       Flush: every tree, at target_gen.
      *       Final: write UB at target_gen=auth+2 (content = post-flush
      *        roots + new merkle root) to every device, require quorum.
      *        auth = target_gen, current_gen = auth+2.
@@ -5629,6 +5541,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
      * roster.tla writes a change's final once, with one content, and a
      * retry would write another at its gen. */
     bool change_written = false;
+    bool nodes_durable  = false;        /* this attempt's barrier has fired */
 
     /* A fresh pool's failed first commit left its final at gen 1 on some
      * devices; its retry writes gen 1 again, under the quorum of the
@@ -5665,27 +5578,16 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
         build_uberblock(&res_prototype, s,
                          /*target_device_id=*/ 0,   /* overwritten per-device */
                          /*new_gen=*/           reservation_gen,
-                         /*alloc_root=*/        s->alloc_root_paddr,
-                         /*alloc_csum=*/        s->alloc_root_csum,
-                         /*alloc_root_gen=*/    s->alloc_root_gen,
-                         /*keyschema_root=*/    s->keyschema_root_paddr,
-                         /*keyschema_csum=*/    s->keyschema_root_csum,
-                         /*keyschema_ver=*/     s->keyschema_version,
-                         /*main_root=*/         s->main_root_paddr,
-                         /*main_csum=*/         s->main_root_csum,
-                         /*main_gen=*/          s->main_root_gen,
+                         /*final_gen=*/         s->final_gen,
+                         /*alloc_root=*/        &s->alloc_root,
+                         /*keyschema_root=*/    &s->keyschema_root,
+                         /*main_root=*/         &s->main_root,
                          /*next_ds_id=*/        s->next_dataset_id,
-                         /*snap_root=*/         s->snap_root_paddr,
-                         /*snap_csum=*/         s->snap_root_csum,
-                         /*snap_gen=*/          s->snap_root_gen,
+                         /*snap_root=*/         &s->snap_root,
                          /*next_snap_id=*/      s->next_snap_id,
-                         /*repair_log_root=*/   s->repair_log_root_paddr,
-                         /*repair_log_csum=*/   s->repair_log_root_csum,
-                         /*repair_log_gen=*/    s->repair_log_root_gen,
+                         /*repair_log_root=*/   &s->repair_log_root,
                          /*repair_log_seq=*/    s->repair_log_next_seq,
-                         /*cas_index_root=*/    s->cas_index_root_paddr,
-                         /*cas_index_csum=*/    s->cas_index_root_csum,
-                         /*cas_index_gen=*/     s->cas_index_root_gen,
+                         /*cas_index_root=*/    &s->cas_index_root,
                          /*merkle_root=*/       s->merkle_root,
                          &astats_res);
         if (ch.kind != SYNC_CHANGE_NONE) {
@@ -5732,22 +5634,16 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
                                                   target_gen);
     }
     /* Every metadata tree reserves from device 0's bootstrap. */
-    if (s->allocs[0]) {
-        stm_bootstrap *b0 = stm_alloc_bootstrap(s->allocs[0]);
-        stm_bootstrap_commit_set_floor(b0, floor_nodes, floor_groups);
-        if (fill) stm_bootstrap_commit_fill(b0);
-    }
+    if (s->allocs[0])
+        stm_bootstrap_commit_set_floor(stm_alloc_bootstrap(s->allocs[0]),
+                                       floor_nodes);
 
     /* Phase 2: Flush. Keyschema first (its tree nodes get allocated
      * before the alloc-tree's commit which fsyncs the bitmap — running
      * alloc_commit first would stamp keyschema's reserves in RAM but
      * never reach durable state, colliding on the next commit). */
-    uint64_t ks_root_paddr = 0;
-    uint8_t  ks_root_csum[32] = { 0 };
-    uint32_t ks_version = 0;
-    stm_status kcs = stm_keyschema_commit(s->keyschema, target_gen,
-                                            &ks_root_paddr, ks_root_csum,
-                                            &ks_version);
+    stm_tree_image_root ks_root;
+    stm_status kcs = stm_keyschema_flush(s->keyschema, target_gen, &ks_root);
     if (kcs != STM_OK) {
         { out_rc = kcs; goto out_cancel; }
     }
@@ -5773,16 +5669,99 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
         }
     }
 
-    /* P5-3c: iterate every attached alloc (= every device with a
+    /* 9.7-impl-1c-ii: M-engine cascade flush. For each PRESENT dataset
+     * whose per-dataset btree_engine is OPEN, flush its dirty root-to-
+     * leaf paths at target_gen and stamp the prospective triple into
+     * that dataset's slot. This MUST run BEFORE stm_dataset_index_flush
+     * below so the dataset-index's own tree picks up the new
+     * triples — its main_csum then transitively covers every per-dataset
+     * engine root.
+     *
+     * A failed commit_engines_flush self-rolls-back (every previously-
+     * flushed engine aborted + every slot's triple restored); no
+     * commit_engines_abort needed on this exit. Subsequent error paths
+     * (between this flush and the UB write) MUST call
+     * stm_dataset_index_commit_engines_abort. */
+    stm_status ecs2 = stm_dataset_index_commit_engines_flush(s->dataset_idx,
+                                                              target_gen);
+    if (ecs2 != STM_OK) {
+        { out_rc = ecs2; goto out_cancel; }
+    }
+
+    /* P6-persist: commit the dataset + snapshot indices. Each is
+     * idempotent on clean (R7c/R14b parallel) — clean handles return
+     * cached (paddr, csum) bytes which keep the UB content
+     * byte-identical across retries (quorum.tla::ContentQuorumAtGen).
+     * Both indices borrow device 0's bdev + bootstrap.
+     *
+     * 9.7-impl-1c-ii: dataset_index_flush sees the updated
+     * per-dataset triples (di_tree_root/_gen/_csum) stamped by the
+     * commit_engines_flush above. */
+    stm_tree_image_root main_root;
+    uint64_t main_next_id = 0;
+    stm_status mcs = stm_dataset_index_flush(s->dataset_idx, target_gen,
+                                             &main_root);
+    if (mcs != STM_OK) {
+        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
+        { out_rc = mcs; goto out_cancel; }
+    }
+    mcs = stm_dataset_index_get_next_id(s->dataset_idx, &main_next_id);
+    if (mcs != STM_OK) {
+        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
+        { out_rc = mcs; goto out_cancel; }
+    }
+    stm_tree_image_root snap_root;
+    uint64_t snap_next_id = 0;
+    stm_status scs = stm_snapshot_index_flush(s->snap_idx, target_gen,
+                                              &snap_root);
+    if (scs != STM_OK) {
+        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
+        { out_rc = scs; goto out_cancel; }
+    }
+    scs = stm_snapshot_index_get_next_id(s->snap_idx, &snap_next_id);
+    if (scs != STM_OK) {
+        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
+        { out_rc = scs; goto out_cancel; }
+    }
+
+    /* P7-15 (v16): flush the repair-log index. */
+    stm_tree_image_root repair_log_root;
+    uint64_t repair_log_seq = 0;
+    stm_status rls = stm_repair_log_index_flush(s->repair_log, target_gen,
+                                                  &repair_log_root,
+                                                  &repair_log_seq);
+    if (rls != STM_OK) {
+        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
+        { out_rc = rls; goto out_cancel; }
+    }
+
+    /* P7-CAS (v18): flush the CAS index.
+     * Note: auto-GC sweep moved up to BEFORE the alloc_commit loop
+     * (P7-CAS-3 P2-1 closure). By the time we reach this point the
+     * cas_idx in-RAM has refcount=0 entries already removed (Phase 3
+     * of the sweep) and the alloc tree has the paddrs as PENDING. */
+    stm_tree_image_root cas_root;
+    stm_status ccs = stm_cas_index_flush(s->cas_idx, target_gen, &cas_root);
+    if (ccs != STM_OK) {
+        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
+        { out_rc = ccs; goto out_cancel; }
+    }
+
+    /* The allocators flush last but for the roots that name their trees: their
+     * sweep takes of the nodes what the rest of the commit left, so that no op's
+     * claim has to count the runs that wait for one.
+     *
+     * P5-3c: iterate every attached alloc (= every device with a
      * local tree). Commit each → grab (paddr, csum, gen) → register
      * in roots. Per-device errors propagate immediately; partial-
      * success cleanup is handled at the bootstrap/UB level (the new
      * UB doesn't land unless all steps complete).
      *
      * Per-tree gen: each alloc tree has its OWN AEAD gen, which may
-     * differ from the commit gen when alloc_commit's R7c P2-5 short-
-     * circuits on a clean tree. We record that per-tree gen in the
-     * roots entry so attach-time load_tree_at gets the right nonce. */
+     * differ from the commit gen when a flush finds nothing due. We
+     * record that per-tree gen in the roots entry so the load at the
+     * attach gets the right nonce. */
+    const uint64_t roots_most = sync_roots_flush_most(s);
     for (uint16_t dev = 0; dev < STM_POOL_DEVICES_MAX; dev++) {
         stm_alloc *ai = s->allocs[dev];
         if (!ai) continue;
@@ -5806,178 +5785,62 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
          * device's on-disk alloc tree will lag but mirror_read's
          * csum fallback covers divergence. */
         const stm_pool_device *di = stm_pool_device_info(s->pool, dev);
-        if (di && di->state == STM_DEV_STATE_REMOVED) continue;
-        /* The roots name a tree the device has, FAULTED or not: one an
-         * attempt that failed wrote may have reached no medium (OPEN-BUGS
-         * (ev)), and every later attach would fail on it. */
-        const bool faulted = di && di->state == STM_DEV_STATE_FAULTED;
-        stm_status s_alloc = stm_alloc_tree_undo(ai, target_gen, faulted);
-        if (s_alloc == STM_OK && !faulted)
-            s_alloc = stm_alloc_commit(ai, target_gen);
-        if (s_alloc != STM_OK) {
-            { out_rc = s_alloc; goto out_cancel; }
-        }
-        uint64_t ti_paddr = 0;
-        uint8_t  ti_csum[32];
-        stm_status gs = stm_alloc_get_tree_root(ai, &ti_paddr, ti_csum);
-        if (gs != STM_OK) {
-            { out_rc = gs; goto out_cancel; }
-        }
-        if (faulted && ti_paddr == 0) {          /* none was ever confirmed */
-            gs = stm_alloc_roots_remove(s->roots, dev);
-            if (gs != STM_OK && gs != STM_ENOENT) {
-                { out_rc = gs; goto out_cancel; }
-            }
+        if (di && di->state == STM_DEV_STATE_REMOVED) {
+            stm_alloc_abort(ai);    /* a belt: a removal before a retry wedged
+                                     * above, so none is open here */
             continue;
         }
-        uint64_t ti_gen = 0;
-        gs = stm_alloc_get_tree_gen(ai, &ti_gen);
+        /* The roots name a tree the device has, FAULTED or not, or every
+         * later attach would fail on it: what an attempt that failed wrote
+         * may have reached no medium (OPEN-BUGS (ev)). A tree becomes the
+         * allocator's own when a commit lands with it, and until then it
+         * answers the one before, whose nodes are all still there. */
+        const bool faulted = di && di->state == STM_DEV_STATE_FAULTED;
+        stm_tree_image_root tree = { 0 };
+        stm_status gs;
+        if (faulted) {
+            stm_alloc_abort(ai);
+            gs = stm_alloc_get_tree_root(ai, &tree);
+        } else {
+            gs = stm_alloc_flush(ai, target_gen, dev == 0u ? roots_most : 0u,
+                                 &tree);
+            /* Recorded for the window: the bitmap goes out with the rest. */
+            if (gs == STM_OK)
+                gs = stm_bootstrap_commit(stm_alloc_bootstrap(ai), target_gen);
+        }
+        if (gs == STM_OK && tree.paddr == 0) {   /* no commit landed with it */
+            gs = stm_alloc_roots_remove(s->roots, dev);
+            if (gs == STM_OK || gs == STM_ENOENT) continue;
+        }
         if (gs != STM_OK) {
+            (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
             { out_rc = gs; goto out_cancel; }
         }
         /* roots.set is a no-op when the entire (paddr, csum, gen)
          * triple matches the existing entry → propagates per-device
-         * idempotency (alloc_commit's R7c P2-5 short-circuit) into
+         * idempotency (a flush with nothing due) into
          * roots staying clean on retry. */
-        stm_status rs = stm_alloc_roots_set(s->roots, dev,
-                                               ti_paddr, ti_csum, ti_gen);
+        stm_status rs = stm_alloc_roots_set(s->roots, dev, &tree);
         if (rs != STM_OK) {
+            (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
             { out_rc = rs; goto out_cancel; }
         }
     }
 
-    /* Commit the roots object itself. Idempotent on clean (R7c/R14b
-     * pattern) — returns cached paddr+csum without re-persisting. */
-    uint64_t roots_paddr = 0;
-    uint8_t  roots_csum[32] = { 0 };
-    stm_status rc = stm_alloc_roots_commit(s->roots, target_gen,
-                                              &roots_paddr, roots_csum);
+    /* The roots object itself: with no record changed it answers the root
+     * it has. */
+    stm_tree_image_root roots;
+    stm_status rc = stm_alloc_roots_flush(s->roots, target_gen, &roots);
     if (rc != STM_OK) {
+        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
         { out_rc = rc; goto out_cancel; }
-    }
-    /* Gen at which the roots object was encrypted. May differ from
-     * target_gen when _commit short-circuits (clean). Same semantics
-     * as alloc's tree_gen. */
-    uint64_t roots_gen = 0;
-    rc = stm_alloc_roots_get_gen(s->roots, &roots_gen);
-    if (rc != STM_OK) {
-        { out_rc = rc; goto out_cancel; }
-    }
-
-    /* 9.7-impl-1c-ii: M-engine cascade flush. For each PRESENT dataset
-     * whose per-dataset btree_engine is OPEN, flush its dirty root-to-
-     * leaf paths at target_gen and stamp the prospective triple into
-     * that dataset's slot. This MUST run BEFORE stm_dataset_index_commit
-     * below so the dataset-index's own serialization picks up the new
-     * triples — its main_csum then transitively covers every per-dataset
-     * engine root.
-     *
-     * A failed commit_engines_flush self-rolls-back (every previously-
-     * flushed engine aborted + every slot's triple restored); no
-     * commit_engines_abort needed on this exit. Subsequent error paths
-     * (between this flush and the UB write) MUST call
-     * stm_dataset_index_commit_engines_abort. */
-    stm_status ecs2 = stm_dataset_index_commit_engines_flush(s->dataset_idx,
-                                                              target_gen);
-    if (ecs2 != STM_OK) {
-        { out_rc = ecs2; goto out_cancel; }
-    }
-
-    /* P6-persist: commit the dataset + snapshot indices. Each is
-     * idempotent on clean (R7c/R14b parallel) — clean handles return
-     * cached (paddr, csum) bytes which keep the UB content
-     * byte-identical across retries (quorum.tla::ContentQuorumAtGen).
-     * Both indices borrow device 0's bdev + bootstrap. The order is
-     * sequential (alloc_roots → dataset → snap) — each consumer's
-     * own stm_bootstrap_commit at the same target_gen is cheap (it
-     * advances bitmap_gen + fsyncs the bitmap, idempotent on subsequent
-     * calls at the same gen).
-     *
-     * 9.7-impl-1c-ii: dataset_index_commit now sees the updated
-     * per-dataset triples (di_tree_root/_gen/_csum) stamped by the
-     * commit_engines_flush above. */
-    uint64_t main_paddr = 0;
-    uint8_t  main_csum[32] = {0};
-    uint64_t main_gen = 0;
-    uint64_t main_next_id = 0;
-    stm_status mcs = stm_dataset_index_commit(s->dataset_idx, target_gen,
-                                                  &main_paddr, main_csum);
-    if (mcs != STM_OK) {
-        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
-        { out_rc = mcs; goto out_cancel; }
-    }
-    mcs = stm_dataset_index_get_gen(s->dataset_idx, &main_gen);
-    if (mcs != STM_OK) {
-        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
-        { out_rc = mcs; goto out_cancel; }
-    }
-    mcs = stm_dataset_index_get_next_id(s->dataset_idx, &main_next_id);
-    if (mcs != STM_OK) {
-        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
-        { out_rc = mcs; goto out_cancel; }
-    }
-    uint64_t snap_paddr = 0;
-    uint8_t  snap_csum[32] = {0};
-    uint64_t snap_gen = 0;
-    uint64_t snap_next_id = 0;
-    stm_status scs = stm_snapshot_index_commit(s->snap_idx, target_gen,
-                                                   &snap_paddr, snap_csum);
-    if (scs != STM_OK) {
-        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
-        { out_rc = scs; goto out_cancel; }
-    }
-    scs = stm_snapshot_index_get_gen(s->snap_idx, &snap_gen);
-    if (scs != STM_OK) {
-        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
-        { out_rc = scs; goto out_cancel; }
-    }
-    scs = stm_snapshot_index_get_next_id(s->snap_idx, &snap_next_id);
-    if (scs != STM_OK) {
-        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
-        { out_rc = scs; goto out_cancel; }
-    }
-
-    /* P7-15 (v16): commit the repair-log index. Plaintext +
-     * Merkle-covered (no AEAD); idempotent when no emit since last
-     * commit (R14b P2-1 pattern). Returns (paddr, csum, next_seq)
-     * for stamping into the uberblock. */
-    uint64_t repair_log_paddr = 0;
-    uint8_t  repair_log_csum[32] = {0};
-    uint64_t repair_log_seq = 0;
-    stm_status rls = stm_repair_log_index_commit(s->repair_log, target_gen,
-                                                    &repair_log_paddr,
-                                                    repair_log_csum,
-                                                    &repair_log_seq);
-    if (rls != STM_OK) {
-        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
-        { out_rc = rls; goto out_cancel; }
-    }
-
-    /* P7-CAS (v18): commit the CAS index. Same shape as extent_idx.
-     * Note: auto-GC sweep moved up to BEFORE the alloc_commit loop
-     * (P7-CAS-3 P2-1 closure). By the time we reach this point the
-     * cas_idx in-RAM has refcount=0 entries already removed (Phase 3
-     * of the sweep) and the alloc tree has the paddrs as PENDING. */
-    uint64_t cas_paddr = 0;
-    uint8_t  cas_csum[32] = {0};
-    uint64_t cas_gen = 0;
-    stm_status ccs = stm_cas_index_commit(s->cas_idx, target_gen,
-                                            &cas_paddr, cas_csum);
-    if (ccs != STM_OK) {
-        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
-        { out_rc = ccs; goto out_cancel; }
-    }
-    ccs = stm_cas_index_get_gen(s->cas_idx, &cas_gen);
-    if (ccs != STM_OK) {
-        (void)stm_dataset_index_commit_engines_abort(s->dataset_idx);
-        { out_rc = ccs; goto out_cancel; }
     }
 
     /* 9.7-impl-1c-ii / 1c-iii / 1c-iv / 1c-v / 1c-vi: the four pool-
      * global metadata-tree engines (inode, dirent, xattr, extent) are
      * RETIRED. Per-dataset records flow through the SAME M-engine
      * cascade — stm_dataset_index_commit_engines_flush ran BEFORE the
-     * dataset_index_commit call above; that single flush covered
+     * dataset_index_flush call above; that single flush covered
      * inode + dirent + xattr + extent records side-by-side in each
      * PRESENT dataset's engine (distinguished by metakey tag byte).
      * The pool Merkle root inputs (extent_csum / inode_csum /
@@ -6020,13 +5883,13 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
      * cutover; dropping the slots would require a UB version bump
      * to invalidate the prior chain. */
     uint8_t new_merkle_root[32];
-    stm_status ms = compute_merkle_root(main_csum,   /* main */
-                                          roots_csum,
-                                          snap_csum,
-                                          cas_csum,  /* P7-CAS */
-                                          ks_root_csum,
+    stm_status ms = compute_merkle_root(main_root.csum,
+                                          roots.csum,
+                                          snap_root.csum,
+                                          cas_root.csum,  /* P7-CAS */
+                                          ks_root.csum,
                                           zero_csum, /* extent — retired @ 1c-v */
-                                          repair_log_csum,
+                                          repair_log_root.csum,
                                           zero_csum, /* inode  — retired @ 1c-ii */
                                           zero_csum, /* dirent — retired @ 1c-iii */
                                           zero_csum, /* xattr  — retired @ 1c-iv */
@@ -6044,15 +5907,13 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
     build_uberblock(&fin_prototype, s,
                      /*target_device_id=*/ 0,   /* overwritten per-device */
                      /*new_gen=*/           target_gen,
-                     roots_paddr, roots_csum, roots_gen,
-                     ks_root_paddr, ks_root_csum, ks_version,
-                     main_paddr, main_csum, main_gen, main_next_id,
-                     snap_paddr, snap_csum, snap_gen, snap_next_id,
-                     repair_log_paddr, repair_log_csum,
-                     /*repair_log_gen=*/ target_gen, repair_log_seq,
-                     /*cas_index_root=*/ cas_paddr,
-                     /*cas_index_csum=*/ cas_csum,
-                     /*cas_index_gen=*/  cas_gen,
+                     /*final_gen=*/         target_gen,
+                     &roots,
+                     &ks_root,
+                     &main_root, main_next_id,
+                     &snap_root, snap_next_id,
+                     &repair_log_root, repair_log_seq,
+                     /*cas_index_root=*/ &cas_root,
                      new_merkle_root, &astats);
 
     /* CF-4 B clean-commit short-circuit: the would-be UB is content-
@@ -6079,7 +5940,9 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
      * that final's, so equal content does not mean nothing to write. */
     if (s->have_last_fin_ub && !sync_retry_pending(s) &&
         ub_content_equal_masked(&fin_prototype, &s->last_fin_ub)) {
-        stm_status cfs = stm_dataset_index_commit_engines_finalize(s->dataset_idx);
+        stm_status cfs = sync_images_finalize(s);
+        stm_status efs = stm_dataset_index_commit_engines_finalize(s->dataset_idx);
+        if (cfs == STM_OK) cfs = efs;
         if (cfs != STM_OK) sync_wedge_locked(s);
         out_rc = cfs;
         goto out_cancel;
@@ -6155,7 +6018,6 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
                 { out_rc = bs; goto out_cancel; }
             }
             if (s->res_begun[i]) s->res_on_medium[i] = true;
-            if (i < STM_POOL_DEVICES_MAX) stm_alloc_tree_confirmed(s->allocs[i]);
         }
     }
     /* Durability established — promote the staged bootstrap state
@@ -6166,6 +6028,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
         stm_alloc *ai = s->allocs[dev];
         if (ai) stm_bootstrap_commit_defer_finalize(stm_alloc_bootstrap(ai));
     }
+    nodes_durable = true;
 
     /* A fresh pool's failed first commit may have left its final on some
      * devices, with no older generation beneath it. Its retry writes the
@@ -6185,6 +6048,7 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
         s->have_res_ub = true;
     }
     uint32_t fin_slot  = stm_sb_ring_slot_for_gen(target_gen);
+    s->fin_begun = target_gen;
     stm_status fw = ch.kind != SYNC_CHANGE_NONE
         ? sync_write_change(s, &ch, true, &fin_prototype, fin_slot)
         : write_ub_to_all_devices(s, &fin_prototype, fin_slot, sync_final_how(s));
@@ -6209,7 +6073,9 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
      * reopens the engines fresh at the NEW roots. A crash in this
      * same window behaves identically (4b design §5.4 case c): new
      * trees intact, superseded nodes merely leaked. */
-    stm_status mfs = stm_dataset_index_commit_engines_finalize(s->dataset_idx);
+    stm_status mfs = sync_images_finalize(s);
+    stm_status efs = stm_dataset_index_commit_engines_finalize(s->dataset_idx);
+    if (mfs == STM_OK) mfs = efs;
     if (mfs != STM_OK) {
         /* The final is durable but this session never publishes it, and
          * the failed engine stays pending, refusing every later flush:
@@ -6220,39 +6086,26 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
     }
 
     /* Publish: advance in-RAM state. auth_gen = target, current_gen =
-     * auth + 2 (next target). P5-3b:
-     * alloc_root_* mirror the ROOTS OBJECT (not any single alloc
-     * tree). */
+     * auth + 2 (next target). */
     s->auth_gen              = target_gen;
     s->current_gen           = target_gen + 2;
     s->live_slot_idx         = fin_slot;
-    s->alloc_root_paddr      = roots_paddr;
+    s->alloc_root            = roots;
     sync_publish_info_locked(s);
-    s->alloc_root_gen        = roots_gen;
-    s->keyschema_root_paddr  = ks_root_paddr;
-    s->keyschema_version     = ks_version;
-    s->main_root_paddr       = main_paddr;
-    s->main_root_gen         = main_gen;
-    s->snap_root_paddr       = snap_paddr;
-    s->snap_root_gen         = snap_gen;
-    s->repair_log_root_paddr = repair_log_paddr;
-    s->repair_log_root_gen   = target_gen;
+    s->final_gen             = target_gen;
+    s->keyschema_root        = ks_root;
+    s->main_root             = main_root;
+    s->snap_root             = snap_root;
+    s->repair_log_root       = repair_log_root;
     s->repair_log_next_seq   = repair_log_seq;
-    s->cas_index_root_paddr  = cas_paddr;
-    s->cas_index_root_gen    = cas_gen;
+    s->cas_index_root        = cas_root;
     /* 9.7-impl-1c-vi: the four pool-global metadata-tree mirrors
      * (extent / inode / dirent / xattr) are RETIRED — no publish
      * assignments here at v30. Per-dataset roots live in each
      * dataset_slot's triple; the slot's authoritative csum is
-     * folded into main_csum via dataset_index_commit. */
+     * folded into the dataset index's tree and its csum. */
     s->next_dataset_id       = main_next_id;
     s->next_snap_id          = snap_next_id;
-    memcpy(s->alloc_root_csum,     roots_csum,      32);
-    memcpy(s->keyschema_root_csum, ks_root_csum,   32);
-    memcpy(s->main_root_csum,      main_csum,      32);
-    memcpy(s->snap_root_csum,      snap_csum,      32);
-    memcpy(s->cas_index_root_csum, cas_csum,        32);
-    memcpy(s->repair_log_root_csum, repair_log_csum, 32);
     memcpy(s->merkle_root,         new_merkle_root, 32);
 
     /* P7-4 (R35 forward note): advance the extent index's
@@ -6283,6 +6136,16 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes,
 
 out_cancel:
     if (out_rc != STM_OK && change_written) sync_wedge_locked(s);
+    /* What an image wrote goes back and its keys are due again: the commit
+     * that comes next does them once more. Past the final none is open but
+     * one whose finalize failed, and that wedged the handle. But a final begun
+     * may stand on some device: its images stay, so that a retry with nothing
+     * changed writes the same one, not a second content at its generation (but
+     * where a dataset's engine had written: 07-sb-sync.md). */
+    if (out_rc != STM_OK && s->fin_begun == target_gen)
+        sync_images_keep(s, nodes_durable);
+    else if (out_rc != STM_OK)
+        sync_images_abort(s);
     /* CF-4 B exit ladder. Error exits arrive with the windows still
      * armed: cancel discards the defer state WITHOUT issuing barriers —
      * correct because the final UB never landed (nothing durable names
@@ -6321,7 +6184,7 @@ stm_status stm_sync_info_get(const stm_sync *s, stm_sync_info *out)
             ms->info.current_gen == s->current_gen &&
             ms->info.mount_max_durable_gen == s->mount_max_durable &&
             ms->info.live_slot_idx == s->live_slot_idx &&
-            ms->info.alloc_root_paddr == s->alloc_root_paddr &&
+            ms->info.alloc_root_paddr == s->alloc_root.paddr &&
             ms->info.read_only == s->read_only;
         pthread_mutex_unlock(&ms->lock);
         if (!same) {
@@ -6578,23 +6441,41 @@ uint64_t stm_sync_avail_blocks(stm_sync *s)
     return n;
 }
 
-uint64_t stm_sync_pending_free_blocks(stm_sync *s)
+/* What `of` answers for each attached allocator at `gen`, summed. The caller holds
+ * fs->global (fs->global -> s->lock is the canonical order); `of` takes a->lock:
+ * s->lock -> a->lock is the established commit-path order (stm_sync_commit holds
+ * s->lock across stm_alloc_flush). */
+static uint64_t sync_allocs_sum(stm_sync *s, uint64_t gen,
+                                uint64_t (*of)(const stm_alloc *, uint64_t gen))
 {
     if (!s) return 0;
-    /* Snapshot the attached-alloc pointers under s->lock (the canonical
-     * fs->global -> s->lock ordering; the caller holds fs->global), then
-     * sum what each alloc's sweep could take. stm_alloc_pending_unheld_blocks
-     * takes a->lock -- s->lock -> a->lock is the established commit-path
-     * order (stm_sync_commit holds s->lock across stm_alloc_commit). */
-    stm_alloc *snap[STM_POOL_DEVICES_MAX];
+    uint64_t total = 0;
     pthread_mutex_lock(&s->lock);
     for (uint16_t dev = 0; dev < STM_POOL_DEVICES_MAX; dev++)
-        snap[dev] = s->allocs[dev];
-    uint64_t total = 0;
-    for (uint16_t dev = 0; dev < STM_POOL_DEVICES_MAX; dev++)
-        if (snap[dev]) total += stm_alloc_pending_unheld_blocks(snap[dev]);
+        if (s->allocs[dev]) total += of(s->allocs[dev], gen);
     pthread_mutex_unlock(&s->lock);
     return total;
+}
+
+uint64_t stm_sync_pending_freed_by(stm_sync *s, uint64_t gen)
+{
+    return sync_allocs_sum(s, gen, stm_alloc_pending_freed_by);
+}
+
+uint64_t stm_sync_pending_free_blocks(stm_sync *s)
+{
+    return stm_sync_pending_freed_by(s, UINT64_MAX);
+}
+
+static uint64_t sync_swept_of(const stm_alloc *a, uint64_t gen)
+{
+    (void)gen;
+    return stm_alloc_swept_blocks(a);
+}
+
+uint64_t stm_sync_swept_blocks(stm_sync *s)
+{
+    return sync_allocs_sum(s, 0, sync_swept_of);
 }
 
 /* ------------------------------------------------------------------ */
@@ -6860,36 +6741,23 @@ stm_status stm_sync_attach_alloc(stm_sync *s, uint16_t device_id,
      * a freshly-created sync (no commits yet), roots is empty and
      * this path short-circuits ENOENT. */
     if (s->roots) {
-        uint64_t tree_paddr = 0;
-        uint8_t  tree_csum[32];
-        uint64_t tree_gen   = 0;
-        stm_status roots_gs = stm_alloc_roots_get(s->roots, device_id,
-                                                    &tree_paddr, tree_csum,
-                                                    &tree_gen);
+        stm_tree_image_root tree;
+        stm_status roots_gs = stm_alloc_roots_get(s->roots, device_id, &tree);
         if (roots_gs == STM_OK) {
-            /* Use the PER-TREE gen carried in the roots entry, NOT the
-             * roots object's own gen. Trees can be at different gens
-             * when alloc_commit's R7c P2-5 short-circuits on a clean
-             * tree — that tree stays at its previous encryption gen
-             * while the roots object advances. Decrypting with the
-             * wrong gen fails AEAD tag. */
-            stm_status ls = stm_alloc_load_tree_at(alloc, tree_paddr,
-                                                     tree_gen,
-                                                     tree_csum);
+            stm_status ls = stm_alloc_load(alloc, &tree);
             /* Reconcile the device's bootstrap before any reserve, as the
              * open does device 0's: it reclaims nodes a crash or the last
              * commit's frees left allocated (#791), and restores those a
              * bitmap the alloc's open could not confirm marks free though
-             * the tree just loaded holds them
-             * (stm_bootstrap_bitmap_unconfirmed), which the next commit's
-             * COW would take. A pass that does not complete refuses the
-             * attach only over such a bitmap. A read-only pool reserves
-             * nothing. */
+             * the tree just loaded holds them, which the next commit's COW
+             * would take. A pass that does not complete refuses the attach
+             * only where it is owed (sync_boot_owes_reconcile). A read-only
+             * pool reserves nothing. */
             if (ls == STM_OK && !s->read_only) {
+                const bool owed =
+                    sync_boot_owes_reconcile(stm_alloc_bootstrap(alloc));
                 stm_status rs = sync_reconcile_attached(alloc, device_id);
-                if (rs != STM_OK &&
-                    stm_bootstrap_bitmap_unconfirmed(stm_alloc_bootstrap(alloc)))
-                    ls = rs;
+                if (rs != STM_OK && owed) ls = rs;
             }
             if (ls != STM_OK) {
                 pthread_mutex_unlock(&s->lock);                stm_pool_unlock_shared(s->pool);
@@ -7149,8 +7017,7 @@ stm_status stm_sync_mirror_read(stm_sync *s, const uint64_t paddrs[],
 static stm_status sync_unattached_tree_locked(stm_sync *s, uint16_t device_id)
 {
     if (!s->roots) return STM_OK;
-    uint64_t root = 0;
-    stm_status rg = stm_alloc_roots_get(s->roots, device_id, &root, NULL, NULL);
+    stm_status rg = stm_alloc_roots_get(s->roots, device_id, NULL);
     if (rg == STM_ENOENT) return STM_OK;
     return rg == STM_OK ? STM_EBUSY : rg;
 }
@@ -8546,6 +8413,15 @@ stm_status stm_sync_keyschema_sweep(stm_sync *s,
     return STM_OK;
 }
 
+uint64_t stm_sync_dataset_key_count(stm_sync *s, uint64_t dataset_id)
+{
+    if (!s) return 0;
+    pthread_mutex_lock(&s->lock);
+    const uint64_t n = stm_keyschema_dataset_count(s->keyschema, dataset_id);
+    pthread_mutex_unlock(&s->lock);
+    return n;
+}
+
 stm_status stm_sync_purge_dataset_keys(stm_sync *s, uint64_t dataset_id,
                                        size_t *out_purged)
 {
@@ -9368,9 +9244,7 @@ bool stm_sync_roots_has_for_test(stm_sync *s, uint16_t device_id)
 {
     if (!s) return false;
     pthread_mutex_lock(&s->lock);
-    uint64_t paddr = 0;
-    bool has = stm_alloc_roots_get(s->roots, device_id, &paddr, NULL,
-                                   NULL) == STM_OK;
+    bool has = stm_alloc_roots_get(s->roots, device_id, NULL) == STM_OK;
     pthread_mutex_unlock(&s->lock);
     return has;
 }
@@ -9723,7 +9597,7 @@ static bool cold_overlap_cb(const stm_extent_record *e, void *cx) {
  * commits. A sync-layer-direct caller racing a commit stays
  * nonce-sound stamping the OLDER captured gen: (paddr, gen) can only
  * repeat if paddr was freed and re-reserved within one gen, and the
- * allocator's PENDING discipline (stm_alloc_commit sweeps only
+ * allocator's PENDING discipline (stm_alloc_flush sweeps only
  * free_gen < committed_gen) forbids exactly that.
  * stm_extent_overwrite accepts write_gen <= idx->current_txg, so the
  * older stamp also passes its gate.
@@ -15217,13 +15091,13 @@ static bool cas_capture_zero_cb(const stm_cas_record *r, void *cx) {
  * commit will abort) or STM_ENOMEM (rare with the small per-tree
  * footprint). For STM_DEV_STATE_FAULTED / STM_DEV_STATE_REMOVED
  * devices we INTENTIONALLY skip alloc_free (R51 P3-4) — the device's
- * paddrs were never going to be reused anyway, and stm_alloc_commit's
+ * paddrs were never going to be reused anyway, and stm_alloc_flush's
  * own per-device loop skips faulted/removed devices, so a successful
  * alloc_free here would just dirty the in-RAM alloc tree without ever
  * persisting. Skipping keeps in-RAM and on-disk in lockstep.
  *
  * Order vs alloc_commit (P7-CAS-3): this function still runs BEFORE
- * the per-device stm_alloc_commit loop in stm_sync_commit. Phase 2's
+ * the per-device stm_alloc_flush loop in stm_sync_commit. Phase 2's
  * stm_alloc_free calls add PENDING(free_gen=target_gen) entries to
  * the in-RAM alloc trees; alloc_commit then PERSISTS them with the
  * sweep predicate `free_gen<committed_gen`. PENDING-with-free_gen=
@@ -15264,7 +15138,7 @@ static stm_status cas_auto_gc_sweep_locked(stm_sync *s)
         }
 
         /* Sub-step B: alloc_free per paddr. R51 P3-4: skip FAULTED/
-         * REMOVED-device paddrs (stm_alloc_commit's per-device loop
+         * REMOVED-device paddrs (stm_alloc_flush's per-device loop
          * skips them too — keeping the in-RAM alloc tree dirty for a
          * device that won't persist would lose lockstep across
          * mount cycles).
@@ -15806,43 +15680,51 @@ size_t stm_sync_dek_count(const stm_sync *s)
  * views; fs.c's snapshot, rollback and destroy frees do not take it, and
  * are kept out by the fs->global their callers hold. */
 
-stm_status stm_sync_meta_avail(stm_sync *s, uint64_t *out_nodes,
-                               uint64_t *out_groups, uint64_t *out_holes)
+stm_status stm_sync_meta_avail(stm_sync *s, uint64_t *out_nodes)
 {
-    if (!s || !out_nodes || !out_groups || !out_holes) return STM_EINVAL;
-    *out_nodes = *out_groups = *out_holes = 0;
-    stm_status rc = STM_OK;
+    if (!s || !out_nodes) return STM_EINVAL;
+    *out_nodes = 0;
     stm_pool_lock_shared(s->pool);
     pthread_mutex_lock(&s->lock);
     if (s->allocs[0])
-        rc = stm_bootstrap_avail(stm_alloc_bootstrap(s->allocs[0]),
-                                 s->current_gen, out_nodes, out_groups,
-                                 out_holes);
+        *out_nodes = stm_bootstrap_avail(stm_alloc_bootstrap(s->allocs[0]),
+                                         s->current_gen);
     pthread_mutex_unlock(&s->lock);
     stm_pool_unlock_shared(s->pool);
-    return rc;
+    return STM_OK;
+}
+
+/* Device 0's among `paddrs`, *out_m of them; the caller frees. */
+static stm_status meta_paddrs_mine(const uint64_t *paddrs, size_t n,
+                                   uint64_t **out, size_t *out_m)
+{
+    *out = NULL;
+    *out_m = 0;
+    if (n == 0) return STM_OK;
+    uint64_t *mine = malloc(n * sizeof *mine);
+    if (!mine) return STM_ENOMEM;
+    size_t m = 0;
+    for (size_t i = 0; i < n; i++)
+        if (stm_paddr_device(paddrs[i]) == 0u) mine[m++] = paddrs[i];
+    *out = mine;
+    *out_m = m;
+    return STM_OK;
 }
 
 stm_status stm_sync_meta_free_credit(stm_sync *s, const uint64_t *paddrs,
-                                     size_t n, uint64_t *out_nodes,
-                                     uint64_t *out_groups)
+                                     size_t n, uint64_t *out_nodes)
 {
-    if (!s || !out_nodes || !out_groups || (n && !paddrs)) return STM_EINVAL;
-    *out_nodes = *out_groups = 0;
+    if (!s || !out_nodes || (n && !paddrs)) return STM_EINVAL;
+    *out_nodes = 0;
     uint64_t *mine = NULL;
     size_t m = 0;
-    if (n) {
-        mine = malloc(n * sizeof *mine);
-        if (!mine) return STM_ENOMEM;
-        for (size_t i = 0; i < n; i++)
-            if (stm_paddr_device(paddrs[i]) == 0u) mine[m++] = paddrs[i];
-    }
-    stm_status rc = STM_OK;
+    stm_status rc = meta_paddrs_mine(paddrs, n, &mine, &m);
+    if (rc != STM_OK) return rc;
     stm_pool_lock_shared(s->pool);
     pthread_mutex_lock(&s->lock);
     if (s->allocs[0] && m)
         rc = stm_bootstrap_free_credit(stm_alloc_bootstrap(s->allocs[0]),
-                                       mine, m, out_nodes, out_groups);
+                                       mine, m, out_nodes);
     pthread_mutex_unlock(&s->lock);
     stm_pool_unlock_shared(s->pool);
     free(mine);
@@ -15850,45 +15732,23 @@ stm_status stm_sync_meta_free_credit(stm_sync *s, const uint64_t *paddrs,
 }
 
 stm_status stm_sync_meta_freed_gain(stm_sync *s, const uint64_t *paddrs,
-                                    size_t n, uint64_t *out_nodes,
-                                    uint64_t *out_groups)
+                                    size_t n, uint64_t *out_nodes)
 {
-    if (!s || !out_nodes || !out_groups || (n && !paddrs)) return STM_EINVAL;
-    *out_nodes = *out_groups = 0;
+    if (!s || !out_nodes || (n && !paddrs)) return STM_EINVAL;
+    *out_nodes = 0;
     uint64_t *mine = NULL;
     size_t m = 0;
-    if (n) {
-        mine = malloc(n * sizeof *mine);
-        if (!mine) return STM_ENOMEM;
-        for (size_t i = 0; i < n; i++)
-            if (stm_paddr_device(paddrs[i]) == 0u) mine[m++] = paddrs[i];
-    }
-    stm_status rc = STM_OK;
+    stm_status rc = meta_paddrs_mine(paddrs, n, &mine, &m);
+    if (rc != STM_OK) return rc;
     stm_pool_lock_shared(s->pool);
     pthread_mutex_lock(&s->lock);
     if (s->allocs[0] && m)
         rc = stm_bootstrap_freed_gain(stm_alloc_bootstrap(s->allocs[0]),
-                                      s->current_gen, mine, m, out_nodes,
-                                      out_groups);
+                                      s->current_gen, mine, m, out_nodes);
     pthread_mutex_unlock(&s->lock);
     stm_pool_unlock_shared(s->pool);
     free(mine);
     return rc;
-}
-
-stm_status stm_sync_meta_held_units(stm_sync *s, uint64_t *out_units,
-                                    uint64_t *out_aligned)
-{
-    if (!s || !out_units || !out_aligned) return STM_EINVAL;
-    *out_units = *out_aligned = 0;
-    stm_pool_lock_shared(s->pool);
-    pthread_mutex_lock(&s->lock);
-    if (s->allocs[0])
-        stm_bootstrap_held_units(stm_alloc_bootstrap(s->allocs[0]),
-                                 out_units, out_aligned);
-    pthread_mutex_unlock(&s->lock);
-    stm_pool_unlock_shared(s->pool);
-    return STM_OK;
 }
 
 stm_status stm_sync_meta_free_runs(stm_sync *s, uint64_t *out_runs)
@@ -15911,33 +15771,33 @@ stm_status stm_sync_meta_free_runs(stm_sync *s, uint64_t *out_runs)
     return rc;
 }
 
-stm_status stm_sync_meta_store_sizes(stm_sync *s, stm_sync_store_sizes *out)
+stm_status stm_sync_meta_stores(stm_sync *s, stm_sync_stores *out)
 {
     if (!s || !out) return STM_EINVAL;
     memset(out, 0, sizeof *out);
     stm_status rc = STM_OK;
-    if (s->dataset_idx)
-        rc = stm_dataset_index_store_bytes(s->dataset_idx, &out->dataset_bytes,
-                                           &out->dataset_entry_max);
-    if (rc == STM_OK && s->snap_idx)
-        rc = stm_snapshot_index_store_bytes(s->snap_idx, &out->snapshot_bytes,
-                                            &out->snapshot_entry_max,
-                                            &out->snapshot_room);
-    if (rc == STM_OK && s->cas_idx)
-        rc = stm_cas_index_store_bytes(s->cas_idx, &out->cas_bytes,
-                                       &out->cas_entry_max);
-    if (rc != STM_OK) return rc;
     stm_pool_lock_shared(s->pool);
+    if (s->dataset_idx)
+        rc = stm_dataset_index_measure(s->dataset_idx, &out->datasets);
+    out->clones = stm_dataset_index_clones(s->dataset_idx);
+    if (rc == STM_OK && s->snap_idx)
+        rc = stm_snapshot_index_measure(s->snap_idx, &out->snapshots);
+    if (rc == STM_OK && s->cas_idx)
+        rc = stm_cas_index_measure(s->cas_idx, &out->cas, &out->unref);
+    if (rc == STM_OK && s->repair_log)
+        rc = stm_repair_log_index_measure(s->repair_log, &out->repairs);
     pthread_mutex_lock(&s->lock);
-    stm_alloc *a0 = s->allocs[0];
-    if (s->keyschema)
-        stm_keyschema_store_bytes(s->keyschema, &out->keyschema_bytes,
-                                  &out->keyschema_entry_max);
+    if (rc == STM_OK && s->roots)
+        rc = stm_alloc_roots_measure(s->roots, &out->roots);
+    if (rc == STM_OK && s->keyschema)
+        rc = stm_keyschema_measure(s->keyschema, &out->keys);
+    out->most_keys = stm_keyschema_most_of_one(s->keyschema);
+    for (size_t i = 0; i < STM_POOL_DEVICES_MAX; i++)
+        out->devices += s->allocs[i] != NULL;
+    if (rc == STM_OK && s->allocs[0])
+        rc = stm_alloc_measure(s->allocs[0], &out->alloc, &out->swept);
     pthread_mutex_unlock(&s->lock);
-    uint64_t n = 0;
-    if (a0) rc = stm_alloc_tree_entries(a0, &n);
     stm_pool_unlock_shared(s->pool);
-    out->alloc_bytes = n * SYNC_ALLOC_ENTRY_BYTES;
     return rc;
 }
 
@@ -15946,64 +15806,149 @@ static uint64_t sync_sat_add(uint64_t a, uint64_t b)
     return a > UINT64_MAX - b ? UINT64_MAX : a + b;
 }
 
-static uint64_t sync_sat_mul(uint64_t a, uint64_t b)
+static uint64_t sync_min(uint64_t a, uint64_t b)
 {
-    return (b != 0 && a > UINT64_MAX / b) ? UINT64_MAX : a * b;
+    return a < b ? a : b;
 }
 
-/* A serialization packs leaves greedily, so every closed leaf holds more
- * than PAYLOAD_MAX - entry_max bytes; with more than one leaf it adds one
- * internal root. Each is one 128-KiB unit. */
-static uint64_t sync_store_units(uint64_t bytes, uint64_t entry_max)
-{
-    uint64_t room = STM_BTNODE_PAYLOAD_MAX > entry_max
-                  ? STM_BTNODE_PAYLOAD_MAX - entry_max + 1u : 1u;
-    uint64_t leaves = sync_sat_add(1u, bytes / room);
-    return leaves > 1u ? sync_sat_add(leaves, 1u) : 1u;
-}
+enum { STORE_ROOTS, STORE_DATASETS, STORE_SNAPSHOTS, STORE_CAS, STORE_ALLOC,
+       STORE_KEYS, STORE_CLAIMED };
 
-void stm_sync_meta_store_grow(const stm_sync_store_sizes *z,
+/* What `g`, and the commit itself, change in each store that `z` measures. */
+static void sync_store_claims(const stm_sync_stores *z,
                               const stm_sync_store_growth *g,
-                              stm_sync_store_sizes *out)
+                              const stm_tree_image_size *is[STORE_CLAIMED],
+                              stm_tree_image_claim c[STORE_CLAIMED])
 {
-    static const stm_sync_store_growth none;
-    if (!g) g = &none;
-    *out = *z;
-    out->dataset_bytes = sync_sat_add(z->dataset_bytes,
-                         sync_sat_mul(g->datasets, z->dataset_entry_max));
-    out->keyschema_bytes = sync_sat_add(z->keyschema_bytes,
-                           sync_sat_mul(g->keys, z->keyschema_entry_max));
-    /* A dropped record's replicas and cold hash, and a superseded engine
-     * node, each append to a snapshot's dead list, while it has room. */
-    uint64_t lists = sync_sat_add(sync_sat_mul(g->data_drops,
-                                               SYNC_DEAD_BYTES_PER_DROP),
-                                  sync_sat_mul(g->engine_nodes, 8u));
-    if (lists > z->snapshot_room) lists = z->snapshot_room;
-    out->snapshot_bytes = sync_sat_add(z->snapshot_bytes,
-                  sync_sat_add(sync_sat_mul(g->snapshots, z->snapshot_entry_max),
-                               lists));
-    out->cas_bytes = sync_sat_add(z->cas_bytes,
-                                  sync_sat_mul(g->data_pieces, z->cas_entry_max));
-    /* A piece reserves a run on each of its replicas' devices. */
-    out->alloc_bytes = sync_sat_add(z->alloc_bytes,
-                       sync_sat_mul(sync_sat_mul(g->data_pieces,
-                                                 STM_EXTENT_MAX_REPLICAS),
-                                    SYNC_ALLOC_ENTRY_BYTES));
+    const uint64_t chunks = sync_sat_add(z->cas.records, g->chunks);
+    is[STORE_ROOTS] = &z->roots;
+    c[STORE_ROOTS]  = (stm_tree_image_claim){
+        .adds  = z->devices > z->roots.records ? z->devices - z->roots.records
+                                               : 0u,
+        .edits = sync_min(z->devices, z->roots.records),
+    };
+    is[STORE_DATASETS] = &z->datasets;
+    c[STORE_DATASETS]  = (stm_tree_image_claim){
+        .adds = g->datasets, .edits = sync_sat_add(g->trees, g->dataset_edits),
+    };
+    is[STORE_SNAPSHOTS] = &z->snapshots;
+    c[STORE_SNAPSHOTS]  = (stm_tree_image_claim){
+        .adds  = sync_sat_add(sync_min(g->trees, z->snapshots.records),
+                              g->snapshots),
+        .edits = g->snapshot_edits,
+    };
+    /* A chunk that loses its last reference leaves in the same commit, and
+     * its blocks are freed. */
+    is[STORE_CAS] = &z->cas;
+    c[STORE_CAS]  = (stm_tree_image_claim){
+        .adds  = g->chunks,
+        .edits = sync_sat_add(sync_min(g->data_drops, chunks), z->unref),
+    };
+    is[STORE_ALLOC] = &z->alloc;
+    c[STORE_ALLOC]  = (stm_tree_image_claim){
+        .adds  = g->data_pieces,
+        .edits = sync_sat_add(g->data_drops, z->unref),
+    };
+    is[STORE_KEYS] = &z->keys;
+    c[STORE_KEYS]  = (stm_tree_image_claim){ .adds = g->keys,
+                                             .edits = g->key_edits };
 }
 
-uint64_t stm_sync_meta_store_units(const stm_sync_store_sizes *z,
-                                   const stm_sync_store_growth *g)
+/* The nodes of the repair log full, however it filled up: an event only joins
+ * it past the last, and none leaves, so each leaf stays as the cut at the tree's
+ * end left it. An empty tree is priced so that takes them all at once. */
+static uint64_t sync_repairs_most(const stm_sync_stores *z)
 {
-    stm_sync_store_sizes w;
-    stm_sync_meta_store_grow(z, g, &w);
-    uint64_t u = sync_store_units(w.dataset_bytes, z->dataset_entry_max);
-    u = sync_sat_add(u, sync_store_units(w.snapshot_bytes,
-                                         z->snapshot_entry_max));
-    u = sync_sat_add(u, sync_store_units(w.cas_bytes, z->cas_entry_max));
-    u = sync_sat_add(u, sync_store_units(w.keyschema_bytes,
-                                         z->keyschema_entry_max));
-    u = sync_sat_add(u, sync_store_units(w.alloc_bytes,
-                                         SYNC_ALLOC_ENTRY_BYTES));
-    /* alloc_roots and repair_log are one leaf each. */
-    return sync_sat_add(u, 2u);
+    const stm_tree_image_size none = {
+        .debt = { .fresh = true },
+        .rec_bytes = z->repairs.rec_bytes, .rec_spill = z->repairs.rec_spill,
+    };
+    const stm_tree_image_claim all = { .adds = STM_REPAIR_LOG_MAX_ENTRIES,
+                                       .tail = true };
+    return stm_tree_image_size_bound(&none, &all);
 }
+
+void stm_sync_meta_price(const stm_sync_stores *z, const stm_sync_store_growth *g,
+                         stm_sync_store_price *out)
+{
+    static const stm_sync_store_growth nothing;
+    const stm_tree_image_size *is[STORE_CLAIMED];
+    stm_tree_image_claim c[STORE_CLAIMED];
+    if (!g) g = &nothing;
+    *out = (stm_sync_store_price){ .after = *z };
+    sync_store_claims(z, g, is, c);
+    stm_tree_image_size *const then[STORE_CLAIMED] = {
+        [STORE_ROOTS]     = &out->after.roots,
+        [STORE_DATASETS]  = &out->after.datasets,
+        [STORE_SNAPSHOTS] = &out->after.snapshots,
+        [STORE_CAS]       = &out->after.cas,
+        [STORE_ALLOC]     = &out->after.alloc,
+        [STORE_KEYS]      = &out->after.keys,
+    };
+    for (size_t i = 0; i < STORE_CLAIMED; i++) {
+        out->writes = sync_sat_add(out->writes,
+                                   stm_tree_image_size_bound(is[i], &c[i]));
+        out->grows  = sync_sat_add(out->grows,
+                                   stm_tree_image_size_after(is[i], &c[i],
+                                                             then[i]));
+    }
+    out->after.unref   = 0;
+    out->after.clones  = sync_sat_add(z->clones, g->clones);
+    /* A dataset comes with a key; any other may be the same one's. */
+    out->after.most_keys = sync_sat_add(
+        z->most_keys != 0u ? z->most_keys : sync_min(g->datasets, 1u),
+        g->keys > g->datasets ? g->keys - g->datasets : 0u);
+    /* The trees finalize past the flush of the images, and what each supersedes
+     * goes on its newest snapshot's list then: that record is due. */
+    out->after.snapshots.due = sync_min(g->trees, sync_sat_add(
+                                   z->snapshots.records, g->snapshots));
+    /* The nodes it has yet to get and once more all: what it takes of the
+     * first the next price no longer asks for, so it is no growth here. */
+    const uint64_t most = sync_repairs_most(z);
+    const uint64_t has  = sync_min(sync_sat_add(z->repairs.debt.leaves,
+                                                z->repairs.debt.internal), most);
+    out->writes = sync_sat_add(out->writes, sync_sat_add(most - has, most));
+}
+
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+bool stm_sync_stores_kept_for_test(const stm_sync_stores *z,
+                                   const stm_sync_store_growth *g,
+                                   const stm_sync_stores *now,
+                                   char *why, size_t len)
+{
+    static const char *const name[STORE_CLAIMED] = {
+        "allocator roots", "datasets", "snapshots", "cas", "allocator", "keys",
+    };
+    const stm_tree_image_size *is[STORE_CLAIMED];
+    stm_tree_image_claim c[STORE_CLAIMED];
+    const stm_tree_image_size *const then[STORE_CLAIMED] = {
+        &now->roots, &now->datasets, &now->snapshots, &now->cas, &now->alloc,
+        &now->keys,
+    };
+    sync_store_claims(z, g, is, c);
+    c[STORE_ALLOC].edits = sync_sat_add(c[STORE_ALLOC].edits, now->swept);
+    for (size_t i = 0; i < STORE_CLAIMED; i++) {
+        const uint64_t keys = is[i]->all ? UINT64_MAX
+                            : sync_sat_add(is[i]->due,
+                                           sync_sat_add(c[i].adds, c[i].edits));
+        const uint64_t nodes = stm_tree_image_size_bound(is[i], &c[i]);
+        if (then[i]->last_keys <= keys && then[i]->last_nodes <= nodes) continue;
+        (void)snprintf(why, len, "%s: %llu keys of %llu, %llu nodes of %llu",
+                       name[i], (unsigned long long)then[i]->last_keys,
+                       (unsigned long long)keys,
+                       (unsigned long long)then[i]->last_nodes,
+                       (unsigned long long)nodes);
+        return false;
+    }
+    const uint64_t most = sync_repairs_most(z);
+    if (now->repairs.last_nodes <= most &&
+        now->repairs.debt.leaves + now->repairs.debt.internal <= most)
+        return true;
+    (void)snprintf(why, len, "repair log: %llu nodes written, %llu had, of %llu",
+                   (unsigned long long)now->repairs.last_nodes,
+                   (unsigned long long)(now->repairs.debt.leaves +
+                                        now->repairs.debt.internal),
+                   (unsigned long long)most);
+    return false;
+}
+#endif

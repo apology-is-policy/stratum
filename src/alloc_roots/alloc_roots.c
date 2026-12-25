@@ -1,515 +1,245 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/*
- * Allocator-roots object (Phase 5 chunk P5-3b).
- *
- *   see include/stratum/alloc_roots.h for the public surface.
- *   see ARCHITECTURE §6.1 for the design.
- *
- * Implementation mirrors stm_alloc's tree persistence pattern: an
- * in-RAM stm_btree_mt holds the (device_id -> value) entries; commit
- * calls stm_btree_store_serialize to AEAD-encrypt + persist one or
- * more nodes via the bootstrap pool; load calls
- * stm_btree_store_deserialize. Deferred-free reclaims the prior
- * root's nodes at commit time.
- *
- * The dirty-flag pattern matches keyschema (R14b P2-1): a commit
- * that arrives with no mutations since the last successful persist
- * short-circuits to the cached (paddr, csum) without rewriting. This
- * keeps consecutive sync_commit calls (e.g., retry after STM_EQUORUM)
- * byte-identical across devices, respecting quorum.tla's
- * ContentQuorumAtGen.
- */
+/* The roots of the devices' allocator trees. See include/stratum/alloc_roots.h. */
 
 #include <stratum/alloc_roots.h>
-#include <stratum/block.h>
-#include <stratum/bootstrap.h>
-#include <stratum/btnode.h>
-#include <stratum/btree.h>
-#include <stratum/btree_store.h>
-#include <stratum/tree_home.h>
-#include <stratum/super.h>
 
 #include <stdlib.h>
 #include <string.h>
 
-/* ========================================================================= */
-/* Handle.                                                                    */
-/* ========================================================================= */
+#define AR_KEY_LEN  2u
+#define AR_VAL_LEN  STM_ALLOC_ROOTS_VALUE_BYTES
 
+/* As many records as a pool has slots: an array, a record there when its paddr
+ * is not 0. */
 struct stm_alloc_roots {
-    stm_bdev       *bdev;       /* borrowed — device 0 */
-    stm_bootstrap  *boot;       /* borrowed — device 0's bootstrap */
-
-    /* In-RAM tree of entries (key = le16 device_id; value = paddr(le64)
-     * || csum[32]). target_entries high enough to stay single-leaf
-     * for all practical pool sizes (<= STM_POOL_DEVICES_MAX = 64). */
-    stm_btree_mt   *tree;
-
-    /* Crypt context; metadata_key is borrowed. */
-    const uint8_t  *metadata_key;
-    uint64_t        pool_uuid[2];
-    uint64_t        device_uuid[2];
-    bool            crypt_set;
-
-    /* Durable root state (last-persisted or last-loaded). Both zero
-     * before any commit/load. */
-    stm_tree_home   home;           /* the root's tree, node by node */
-    uint64_t        root_paddr;
-    uint64_t        root_gen;       /* AEAD gen for the durable root */
-    uint8_t         root_csum[32];
-
-    /* R14b P2-1 / R7c P2-5 style idempotency. True when in-RAM state
-     * has diverged from the durably-persisted root. Fresh handles
-     * start dirty (no durable state yet); load_at clears; mutation
-     * sets; commit clears on success.
-     *
-     * Why load-bearing: sync_commit retries on STM_EQUORUM must
-     * produce byte-identical ub_alloc_root bytes across every device,
-     * per quorum.tla's ContentQuorumAtGen. A non-idempotent commit
-     * would allocate a fresh paddr on each call and diverge. */
-    bool            dirty;
+    stm_bdev           *bdev;       /* borrowed: device 0's */
+    stm_bootstrap      *boot;
+    bool                crypt_set;
+    stm_tree_image      im;
+    stm_tree_image_root at[STM_POOL_DEVICES_MAX];
+    uint8_t             val[AR_VAL_LEN];    /* ar_record's answer */
 };
 
-/* ========================================================================= */
-/* Key + value codec.                                                         */
-/* ========================================================================= */
+/* ---- A record on the disk. ------------------------------------------------ */
 
-/* Key = le16 device_id (2 bytes). Byte ordering is little-endian to
- * match the on-disk field elsewhere in the codebase (ub_device_id,
- * paddr top bits via stm_paddr_make). btree compares keys lex, so
- * BE would sort numerically; LE sorts by byte order. Since our
- * single-leaf layout doesn't rely on numerical sort for correctness
- * (every entry is found by explicit device_id key lookup) and the
- * serialization-layer iterator yields entries in lex-byte order,
- * either encoding works. LE is chosen for symmetry with the rest
- * of v2's on-disk encoding. */
-#define AR_KEY_LEN   2u
-#define AR_VAL_LEN   STM_ALLOC_ROOTS_VALUE_BYTES
-_Static_assert(AR_VAL_LEN == 48u, "value layout changed; update callers");
-
-static void encode_key(uint16_t device_id, uint8_t out[AR_KEY_LEN])
+static void put_le(uint8_t *out, uint64_t v, size_t n)
 {
-    out[0] = (uint8_t)(device_id & 0xff);
-    out[1] = (uint8_t)((device_id >> 8) & 0xff);
+    for (size_t i = 0; i < n; i++) out[i] = (uint8_t)(v >> (8u * i));
 }
 
-static uint16_t decode_key(const uint8_t in[AR_KEY_LEN])
+static uint64_t get_le(const uint8_t *in, size_t n)
 {
-    return (uint16_t)((uint16_t)in[0] | ((uint16_t)in[1] << 8));
+    uint64_t v = 0;
+    for (size_t i = 0; i < n; i++) v |= (uint64_t)in[i] << (8u * i);
+    return v;
 }
 
-static void encode_val(uint64_t paddr, const uint8_t csum[32],
-                         uint64_t root_gen, uint8_t out[AR_VAL_LEN])
+static void ar_encode(const stm_tree_image_root *t, uint8_t out[AR_VAL_LEN])
 {
-    /* le64 paddr. */
-    for (int i = 0; i < 8; i++)
-        out[i] = (uint8_t)((paddr >> (i * 8)) & 0xff);
-    memcpy(out + 8, csum, 32);
-    /* le64 root_gen. */
-    for (int i = 0; i < 8; i++)
-        out[40 + i] = (uint8_t)((root_gen >> (i * 8)) & 0xff);
+    put_le(out, t->paddr, 8);
+    memcpy(out + 8, t->csum, 32);
+    put_le(out + 40, t->gen, 8);
 }
 
-static stm_status decode_val(const uint8_t *in, size_t in_len,
-                                uint64_t *out_paddr, uint8_t out_csum[32],
-                                uint64_t *out_root_gen)
+static bool ar_decode(const uint8_t *in, size_t len, stm_tree_image_root *t)
 {
-    if (in_len != AR_VAL_LEN) return STM_ECORRUPT;
-    uint64_t p = 0;
-    for (int i = 0; i < 8; i++) p |= ((uint64_t)in[i]) << (i * 8);
-    *out_paddr = p;
-    memcpy(out_csum, in + 8, 32);
-    uint64_t g = 0;
-    for (int i = 0; i < 8; i++) g |= ((uint64_t)in[40 + i]) << (i * 8);
-    *out_root_gen = g;
+    if (len != AR_VAL_LEN) return false;
+    *t = (stm_tree_image_root){ .paddr = get_le(in, 8),
+                                .gen = get_le(in + 40, 8) };
+    memcpy(t->csum, in + 8, 32);
+    return t->paddr != 0;
+}
+
+/* ---- What the image asks. ------------------------------------------------- */
+
+static stm_status ar_record(void *owner, const uint8_t *key, const void **out_val,
+                            size_t *out_len)
+{
+    stm_alloc_roots *r = owner;
+    const uint64_t id = stm_tree_image_key_get(key, AR_KEY_LEN);
+    if (id >= STM_POOL_DEVICES_MAX || r->at[id].paddr == 0) return STM_ENOENT;
+    ar_encode(&r->at[id], r->val);
+    *out_val = r->val;
+    *out_len = AR_VAL_LEN;
     return STM_OK;
 }
 
-static inline stm_btree_crypt_ctx make_crypt_ctx(const stm_alloc_roots *r)
+static stm_status ar_each(void *owner,
+                          stm_status (*put)(void *ctx, const uint8_t *key),
+                          void *ctx)
 {
-    stm_btree_crypt_ctx cx = { .metadata_key = r->metadata_key };
-    cx.pool_uuid[0]   = r->pool_uuid[0];
-    cx.pool_uuid[1]   = r->pool_uuid[1];
-    cx.device_uuid[0] = r->device_uuid[0];
-    cx.device_uuid[1] = r->device_uuid[1];
-    return cx;
+    const stm_alloc_roots *r = owner;
+    for (uint32_t id = 0; id < STM_POOL_DEVICES_MAX; id++) {
+        if (r->at[id].paddr == 0) continue;
+        uint8_t key[AR_KEY_LEN];
+        stm_tree_image_key_put(key, id, AR_KEY_LEN);
+        stm_status s = put(ctx, key);
+        if (s != STM_OK) return s;
+    }
+    return STM_OK;
 }
 
-/* ========================================================================= */
-/* Lifecycle.                                                                 */
-/* ========================================================================= */
+static uint64_t ar_count(void *owner)
+{
+    return stm_alloc_roots_count(owner);
+}
+
+static const stm_tree_image_source AR_SRC = {
+    .key_len = AR_KEY_LEN, .record = ar_record, .each = ar_each,
+    .count = ar_count,
+};
+
+/* ---- Life. ---------------------------------------------------------------- */
 
 stm_status stm_alloc_roots_create(stm_bdev *bdev_0, stm_bootstrap *boot_0,
-                                    stm_alloc_roots **out)
-{
-    if (!bdev_0 || !boot_0 || !out) return STM_EINVAL;
-
-    stm_alloc_roots *r = calloc(1, sizeof *r);
-    if (!r) return STM_ENOMEM;
-
-    stm_btree_opts opts = stm_btree_opts_default();
-    /* Single-leaf invariant: bump target_entries above the pool-cap
-     * so internal-node splits never fire. Keeps the on-disk shape
-     * consistent at "roots + leaf" for every commit regardless of
-     * device count. */
-    if (opts.target_entries < STM_POOL_DEVICES_MAX * 2u)
-        opts.target_entries = STM_POOL_DEVICES_MAX * 2u;
-
-    stm_status ts = stm_btree_mt_new(&opts, &r->tree);
-    if (ts != STM_OK) { free(r); return ts; }
-
-    r->bdev = bdev_0;
-    r->boot = boot_0;
-    r->dirty = true;   /* fresh state — needs a first persist. */
-
-    *out = r;
-    return STM_OK;
-}
-
-stm_status stm_alloc_roots_open(stm_bdev *bdev_0, stm_bootstrap *boot_0,
                                   stm_alloc_roots **out)
 {
-    return stm_alloc_roots_create(bdev_0, boot_0, out);
+    if (!bdev_0 || !boot_0 || !out) return STM_EINVAL;
+    stm_alloc_roots *r = calloc(1, sizeof *r);
+    if (!r) return STM_ENOMEM;
+    r->bdev = bdev_0;
+    r->boot = boot_0;
+    stm_tree_image_init(&r->im, &AR_SRC, r, STM_TREE_IMAGE_ID_ALLOC_ROOTS);
+    *out = r;
+    return STM_OK;
 }
 
 void stm_alloc_roots_close(stm_alloc_roots *r)
 {
     if (!r) return;
-    if (r->tree) stm_btree_mt_free(r->tree);
-    stm_tree_home_close(&r->home);
+    stm_tree_image_close(&r->im);
     free(r);
 }
 
 stm_status stm_alloc_roots_set_crypt_ctx(stm_alloc_roots *r,
-                                            const uint8_t *metadata_key,
-                                            const uint64_t pool_uuid[2],
-                                            const uint64_t device_uuid_0[2])
+                                         const uint8_t *metadata_key,
+                                         const uint64_t pool_uuid[2],
+                                         const uint64_t device_uuid_0[2])
 {
     if (!r || !metadata_key || !pool_uuid || !device_uuid_0) return STM_EINVAL;
-    r->metadata_key   = metadata_key;
-    r->pool_uuid[0]   = pool_uuid[0];
-    r->pool_uuid[1]   = pool_uuid[1];
-    r->device_uuid[0] = device_uuid_0[0];
-    r->device_uuid[1] = device_uuid_0[1];
-    r->crypt_set      = true;
+    stm_btree_crypt_ctx cx = { .metadata_key = metadata_key };
+    memcpy(cx.pool_uuid, pool_uuid, sizeof cx.pool_uuid);
+    memcpy(cx.device_uuid, device_uuid_0, sizeof cx.device_uuid);
+    stm_tree_image_place(&r->im, r->boot, r->bdev, 0, &cx);
+    r->crypt_set = true;
     return STM_OK;
 }
 
-/* ========================================================================= */
-/* In-RAM mutation + lookup.                                                  */
-/* ========================================================================= */
+/* ---- The mount and the commit. -------------------------------------------- */
+
+static int ar_load_one(const void *key, size_t key_len, const void *value,
+                       size_t value_len, void *ctx)
+{
+    stm_tree_image_root *at = ctx;
+    (void)key_len;
+    const uint64_t id = stm_tree_image_key_get(key, AR_KEY_LEN);
+    return id >= STM_POOL_DEVICES_MAX ||
+           !ar_decode(value, value_len, &at[id]);
+}
+
+stm_status stm_alloc_roots_load(stm_alloc_roots *r,
+                                const stm_tree_image_root *root)
+{
+    if (!r || !root || root->paddr == 0 || !r->crypt_set) return STM_EINVAL;
+    stm_tree_image_root at[STM_POOL_DEVICES_MAX] = { 0 };
+    stm_status s = stm_tree_image_load(&r->im, root, ar_load_one, at);
+    if (s == STM_OK) memcpy(r->at, at, sizeof r->at);
+    return s;
+}
+
+stm_status stm_alloc_roots_flush(stm_alloc_roots *r, uint64_t gen,
+                                 stm_tree_image_root *out)
+{
+    if (!r || !out || !r->crypt_set) return STM_EINVAL;
+    return stm_tree_image_flush(&r->im, gen, out);
+}
+
+stm_status stm_alloc_roots_finalize(stm_alloc_roots *r)
+{
+    return r ? stm_tree_image_finalize(&r->im) : STM_EINVAL;
+}
+
+void stm_alloc_roots_abort(stm_alloc_roots *r)
+{
+    if (r) stm_tree_image_abort(&r->im);
+}
+
+void stm_alloc_roots_keep(stm_alloc_roots *r, bool durable)
+{
+    if (r) stm_tree_image_keep(&r->im, durable);
+}
+
+stm_status stm_alloc_roots_measure(stm_alloc_roots *r, stm_tree_image_size *out)
+{
+    if (!r || !out || !r->crypt_set) return STM_EINVAL;
+    return stm_tree_image_measure(&r->im, AR_VAL_LEN, out);
+}
+
+stm_status stm_alloc_roots_reconcile_mark(stm_alloc_roots *r,
+                                          stm_reconcile_mark_fn fn, void *ctx)
+{
+    if (!r || !fn) return STM_EINVAL;
+    stm_tree_image_mark(&r->im, fn, ctx);
+    return STM_OK;
+}
+
+stm_status stm_alloc_roots_verify(const stm_alloc_roots *r)
+{
+    if (!r || !r->crypt_set) return STM_EINVAL;
+    return stm_tree_image_verify(&r->im);
+}
+
+stm_status stm_alloc_roots_check(stm_alloc_roots *r, bool *out_same)
+{
+    if (!r || !out_same || !r->crypt_set) return STM_EINVAL;
+    return stm_tree_image_check(&r->im, out_same);
+}
+
+/* ---- The records. --------------------------------------------------------- */
+
+static void ar_touch(stm_alloc_roots *r, uint16_t device_id)
+{
+    uint8_t key[AR_KEY_LEN];
+    stm_tree_image_key_put(key, device_id, AR_KEY_LEN);
+    stm_tree_image_touch(&r->im, key);
+}
 
 stm_status stm_alloc_roots_set(stm_alloc_roots *r, uint16_t device_id,
-                                 uint64_t root_paddr,
-                                 const uint8_t root_csum[32],
-                                 uint64_t root_gen)
+                               const stm_tree_image_root *tree)
 {
-    if (!r || !root_csum) return STM_EINVAL;
-    if (device_id >= STM_POOL_DEVICES_MAX) return STM_EINVAL;
-    if (root_paddr == 0) return STM_EINVAL;
-
-    uint8_t key[AR_KEY_LEN];
-    uint8_t new_val[AR_VAL_LEN];
-    encode_key(device_id, key);
-    encode_val(root_paddr, root_csum, root_gen, new_val);
-
-    /* Idempotency guard: on a retry (commit-called-twice-without-
-     * mutation), every per-device alloc_commit returns identical
-     * cached (paddr, csum) via its own R7c P2-5 short-circuit. If
-     * those identical values match the entry we already hold, skip
-     * both the btree_mt_insert AND the dirty flip — otherwise roots'
-     * commit would emit a fresh paddr with identical content and
-     * produce byte-divergent UBs across devices under
-     * quorum.tla's IdempotentRetry=TRUE retry path. Symmetric to
-     * keyschema's R14b P2-1 (and stm_alloc's R7c P2-5) idempotency. */
-    uint8_t existing[AR_VAL_LEN];
-    size_t  existing_len = 0;
-    stm_status ls = stm_btree_mt_lookup(r->tree, key, AR_KEY_LEN,
-                                           existing, sizeof existing,
-                                           &existing_len);
-    if (ls == STM_OK && existing_len == AR_VAL_LEN &&
-         memcmp(existing, new_val, AR_VAL_LEN) == 0) {
-        return STM_OK;   /* unchanged — dirty stays as-is */
-    }
-
-    stm_status ins = stm_btree_mt_insert(r->tree, key, AR_KEY_LEN,
-                                            new_val, AR_VAL_LEN);
-    if (ins != STM_OK) return ins;
-
-    r->dirty = true;
+    if (!r || !tree || tree->paddr == 0 || device_id >= STM_POOL_DEVICES_MAX)
+        return STM_EINVAL;
+    stm_tree_image_root *t = &r->at[device_id];
+    if (t->paddr == tree->paddr && t->gen == tree->gen &&
+        memcmp(t->csum, tree->csum, sizeof t->csum) == 0)
+        return STM_OK;
+    *t = *tree;
+    ar_touch(r, device_id);
     return STM_OK;
 }
 
 stm_status stm_alloc_roots_remove(stm_alloc_roots *r, uint16_t device_id)
 {
-    if (!r) return STM_EINVAL;
-    if (device_id >= STM_POOL_DEVICES_MAX) return STM_EINVAL;
-    uint8_t key[AR_KEY_LEN];
-    encode_key(device_id, key);
-    stm_status ds = stm_btree_mt_delete(r->tree, key, AR_KEY_LEN);
-    if (ds != STM_OK) return ds;
-    r->dirty = true;
+    if (!r || device_id >= STM_POOL_DEVICES_MAX) return STM_EINVAL;
+    if (r->at[device_id].paddr == 0) return STM_ENOENT;
+    r->at[device_id] = (stm_tree_image_root){ 0 };
+    ar_touch(r, device_id);
     return STM_OK;
 }
 
 stm_status stm_alloc_roots_get(const stm_alloc_roots *r, uint16_t device_id,
-                                 uint64_t *out_root_paddr,
-                                 uint8_t out_root_csum[32],
-                                 uint64_t *out_root_gen)
+                               stm_tree_image_root *out)
 {
-    if (!r || !out_root_paddr) return STM_EINVAL;
-    if (device_id >= STM_POOL_DEVICES_MAX) return STM_EINVAL;
-
-    uint8_t key[AR_KEY_LEN];
-    encode_key(device_id, key);
-
-    uint8_t val[AR_VAL_LEN];
-    size_t  got = 0;
-    /* stm_btree_mt_lookup is declared as taking a non-const tree
-     * internally; cast away via local alias. */
-    stm_btree_mt *t = r->tree;
-    stm_status ls = stm_btree_mt_lookup(t, key, AR_KEY_LEN,
-                                           val, sizeof val, &got);
-    if (ls != STM_OK) return ls;
-    if (got != AR_VAL_LEN) return STM_ECORRUPT;
-
-    uint64_t p = 0;
-    uint64_t g = 0;
-    uint8_t  cs[32];
-    stm_status ds = decode_val(val, AR_VAL_LEN, &p, cs, &g);
-    if (ds != STM_OK) return ds;
-
-    *out_root_paddr = p;
-    if (out_root_csum) memcpy(out_root_csum, cs, 32);
-    if (out_root_gen)  *out_root_gen = g;
+    if (!r || device_id >= STM_POOL_DEVICES_MAX) return STM_EINVAL;
+    if (r->at[device_id].paddr == 0) return STM_ENOENT;
+    if (out) *out = r->at[device_id];
     return STM_OK;
-}
-
-/* Count via btree scan. Small N keeps this cheap. */
-typedef struct {
-    size_t count;
-} count_ctx;
-
-static int count_cb(const void *k, size_t klen,
-                     const void *v, size_t vlen, void *ctx_)
-{
-    (void)k; (void)klen; (void)v; (void)vlen;
-    count_ctx *cc = ctx_;
-    cc->count++;
-    return 0;
 }
 
 size_t stm_alloc_roots_count(const stm_alloc_roots *r)
 {
-    if (!r) return 0;
-    stm_btree_mt *t = r->tree;
-    count_ctx cc = { 0 };
-    (void)stm_btree_mt_scan(t, NULL, 0, NULL, 0, count_cb, &cc);
-    return cc.count;
-}
-
-/* Iterate in ascending key (device_id) order. */
-typedef struct {
-    stm_alloc_roots_iter_cb cb;
-    void                    *user_ctx;
-    int                      stop;
-    stm_status               err;
-} iter_ctx;
-
-static int iter_bridge(const void *k, size_t klen,
-                        const void *v, size_t vlen, void *ctx_)
-{
-    iter_ctx *ic = ctx_;
-    if (klen != AR_KEY_LEN || vlen != AR_VAL_LEN) {
-        ic->err = STM_ECORRUPT;
-        return 1;
-    }
-    uint16_t device_id = decode_key(k);
-    uint64_t paddr = 0;
-    uint64_t gen   = 0;
-    uint8_t  csum[32];
-    stm_status ds = decode_val(v, vlen, &paddr, csum, &gen);
-    if (ds != STM_OK) { ic->err = ds; return 1; }
-    int rc = ic->cb(device_id, paddr, csum, gen, ic->user_ctx);
-    if (rc != 0) { ic->stop = rc; return 1; }
-    return 0;
-}
-
-stm_status stm_alloc_roots_iter(const stm_alloc_roots *r,
-                                   stm_alloc_roots_iter_cb cb, void *ctx)
-{
-    if (!r || !cb) return STM_EINVAL;
-    stm_btree_mt *t = r->tree;
-    iter_ctx ic = { .cb = cb, .user_ctx = ctx, .stop = 0, .err = STM_OK };
-    stm_status ss = stm_btree_mt_scan(t, NULL, 0, NULL, 0, iter_bridge, &ic);
-    if (ss != STM_OK) return ss;
-    if (ic.err != STM_OK) return ic.err;
-    /* Non-zero cb return stops iteration; we don't propagate the
-     * caller's sentinel value through stm_status (it's int). Callers
-     * that need to distinguish "cb-stopped" from "iteration finished"
-     * should track that themselves via the ctx. */
-    (void)ic.stop;
-    return STM_OK;
-}
-
-/* ========================================================================= */
-/* Persistence.                                                               */
-/* ========================================================================= */
-
-stm_status stm_alloc_roots_load_at(stm_alloc_roots *r,
-                                      uint64_t root_paddr, uint64_t root_gen,
-                                      const uint8_t expected_csum[32])
-{
-    if (!r || !expected_csum) return STM_EINVAL;
-    if (root_paddr == 0) return STM_EINVAL;
-    if (!r->crypt_set)   return STM_EINVAL;
-
-    stm_tree_home_begin(&r->home, r->boot, r->bdev, 0);
-    stm_btree_crypt_ctx cx = make_crypt_ctx(r);
-
-    /* The tree read is the whole content, and what was there stays until all of
-     * it is read. */
-    stm_btree_mt *loaded = NULL;
-    stm_btree_opts opts = stm_btree_opts_default();
-    stm_status ds = stm_btree_mt_new(&opts, &loaded);
-    if (ds != STM_OK) return ds;
-    ds = stm_btree_store_deserialize(loaded, root_paddr, root_gen, expected_csum,
-                                     &STM_TREE_HOME_LOAD_VT, &r->home, &cx);
-    if (ds != STM_OK) {
-        stm_btree_mt_free(loaded);
-        return ds;
-    }
-
-    stm_btree_mt_free(r->tree);
-    r->tree = loaded;
-    stm_tree_home_take_loaded(&r->home);
-    r->root_paddr = root_paddr;
-    r->root_gen   = root_gen;
-    memcpy(r->root_csum, expected_csum, 32);
-    r->dirty = false;
-    return STM_OK;
-}
-
-stm_status stm_alloc_roots_commit(stm_alloc_roots *r, uint64_t committed_gen,
-                                     uint64_t *out_root_paddr,
-                                     uint8_t out_root_csum[32])
-{
-    if (!r || !out_root_paddr || !out_root_csum) return STM_EINVAL;
-    if (!r->crypt_set) return STM_EINVAL;
-
-    /* Idempotency: clean handle with a prior persist returns cached
-     * values. Critical for quorum.tla ContentQuorumAtGen under
-     * retry. Symmetric to alloc's R7c P2-5 + keyschema's R14b P2-1. */
-    if (!r->dirty && r->root_paddr != 0) {
-        *out_root_paddr = r->root_paddr;
-        memcpy(out_root_csum, r->root_csum, 32);
-        return STM_OK;
-    }
-
-    stm_tree_home_begin(&r->home, r->boot, r->bdev, 0);
-    stm_btree_crypt_ctx cx = make_crypt_ctx(r);
-
-    uint64_t new_paddr = 0;
-    uint8_t  new_csum[32];
-    stm_status ss = stm_btree_store_serialize(r->tree, committed_gen,
-                                                 /*tree_id=*/0u,
-                                                 &STM_TREE_HOME_VT, &r->home, &cx,
-                                                 &new_paddr, new_csum);
-    if (ss != STM_OK) return ss;
-
-    /* R15 F2 P1: from here on, if any step fails we've left new_paddr
-     * reserved in the bootstrap bitmap without durably referencing it.
-     * A naive retry would reserve a DIFFERENT fresh paddr and
-     * permanently leak the first one. Free it before returning so
-     * retry-land sees it as pending → sweepable at the next
-     * committed_gen+1. */
-
-    /* Defer-free the prior root's nodes. Mirrors alloc's pattern:
-     * on a mount-claim gen bump with no mutation the old root is
-     * preserved (short-circuit above), so a free here is safe only
-     * when a new root has been emitted. */
-    stm_status fs = stm_tree_home_free_nodes(&r->home, committed_gen);
-    if (fs != STM_OK) {
-        /* The old tree's free was refused. Release the new paddr we
-         * just reserved so retry doesn't leak it. New node's
-         * on-disk bytes remain but are unreferenced — a future
-         * commit_sweep reclaims them via the bootstrap's
-         * PENDING list once committed_gen+1 arrives. */
-        (void)stm_tree_home_free_fresh(&r->home, committed_gen);
-        return fs;
-    }
-
-    /* Persist bootstrap state covering our reserve + old-root free.
-     * stm_alloc_commit (which ran just before us in the sync_commit
-     * ordering) already ran a bootstrap_commit, but THAT was before
-     * our paddr reservations / frees in this function. A second
-     * bootstrap_commit here makes our state durable. Idempotent at
-     * the same committed_gen — cheap to do redundantly.
-     *
-     * Without this, the bootstrap bitmap's persisted image wouldn't
-     * reflect the roots-object paddr as allocated, so a future
-     * remount would think that paddr is free and reserve it again —
-     * manifesting as STM_ECORRUPT on any read from the "freed" paddr
-     * (Merkle mismatch because the new content under that paddr
-     * wouldn't match the UB's recorded csum). */
-    stm_status bs = stm_bootstrap_commit(r->boot, committed_gen);
-    if (bs != STM_OK) {
-        (void)stm_tree_home_free_fresh(&r->home, committed_gen);
-        return bs;
-    }
-
-    stm_tree_home_take(&r->home);
-    r->root_paddr = new_paddr;
-    r->root_gen   = committed_gen;
-    memcpy(r->root_csum, new_csum, 32);
-    r->dirty      = false;
-
-    *out_root_paddr = new_paddr;
-    memcpy(out_root_csum, new_csum, 32);
-    return STM_OK;
-}
-
-stm_status stm_alloc_roots_get_root(const stm_alloc_roots *r,
-                                       uint64_t *out_root_paddr,
-                                       uint8_t out_root_csum[32])
-{
-    if (!r || !out_root_paddr) return STM_EINVAL;
-    *out_root_paddr = r->root_paddr;
-    if (out_root_csum) memcpy(out_root_csum, r->root_csum, 32);
-    return STM_OK;
-}
-
-stm_status stm_alloc_roots_get_gen(const stm_alloc_roots *r,
-                                      uint64_t *out_root_gen)
-{
-    if (!r || !out_root_gen) return STM_EINVAL;
-    *out_root_gen = r->root_gen;
-    return STM_OK;
-}
-
-/* #791: report every bootstrap node the durable alloc-roots tree occupies. */
-stm_status stm_alloc_roots_reconcile_mark(stm_alloc_roots *r,
-                                             stm_reconcile_mark_fn fn, void *ctx)
-{
-    if (!r || !fn) return STM_EINVAL;
-    stm_tree_home_mark(&r->home, fn, ctx);
-    return STM_OK;
-}
-
-/* ========================================================================= */
-/* Scrubber.                                                                  */
-/* ========================================================================= */
-
-stm_status stm_alloc_roots_verify(const stm_alloc_roots *r)
-{
-    if (!r) return STM_EINVAL;
-    if (!r->crypt_set) return STM_EINVAL;
-    if (r->root_paddr == 0) return STM_OK;   /* no commit yet */
-
-    stm_tree_home home = { 0 };
-    stm_tree_home_begin(&home, r->boot, r->bdev, 0);
-    stm_btree_crypt_ctx cx = make_crypt_ctx(r);
-    return stm_btree_store_verify(r->root_paddr, r->root_gen,
-                                     r->root_csum,
-                                     &STM_TREE_HOME_VT, &home, &cx);
+    size_t n = 0;
+    for (uint32_t id = 0; r && id < STM_POOL_DEVICES_MAX; id++)
+        n += r->at[id].paddr != 0;
+    return n;
 }

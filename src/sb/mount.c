@@ -529,16 +529,15 @@ static sb_slot_state sb_successor(stm_bdev *d,
     return SB_SLOT_UNDECODED;
 }
 
-/* Every final stamps ub_repair_log_root_gen with its own generation; a
+/* Every final stamps ub_final_gen with its own generation; a
  * reservation and a mount's claim carry the one they were built from,
  * which is older (sync.c). The writers of the one version the decode
  * accepts stamp it so: a writer that changes the stamp, or a version
- * range that admits another writer, changes this proof. v36 adds the
- * identity record beside the ring and changes no uberblock writer; v37
- * changes none either, so the range [36, 37] admits only writers that
- * stamp so: v36 builds and this one. */
-_Static_assert(STM_UB_VERSION == 37u && STM_UB_VERSION_MIN_COMPAT == 36u,
-               "re-check that only a final has ub_repair_log_root_gen == ub_gen");
+ * range that admits another writer, changes this proof. With such a range a
+ * reservation of the older build and a claim of this one can name one tree,
+ * and sync_ub_same_trees (sync.c) has to pass over the version. */
+_Static_assert(STM_UB_VERSION == 38u && STM_UB_VERSION_MIN_COMPAT == 38u,
+               "re-check that only a final has ub_final_gen == ub_gen");
 
 /* The scan's pick among differing copies of one generation (the first
  * pass and sb_successor) and sb_best_is_final trust that a confirmed write
@@ -563,7 +562,7 @@ static bool sb_best_is_final(stm_bdev *d, const stm_uberblock *best,
 {
     *prev_newer = 0;
     *prev_at = 0;
-    if (stm_load_le64(best->ub_repair_log_root_gen) == best_gen)
+    if (stm_load_le64(best->ub_final_gen) == best_gen)
         return true;
     if (best_gen < 2u) return false;
     uint64_t g = best_gen - 1u;

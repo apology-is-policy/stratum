@@ -58,21 +58,45 @@ void raw_claim(stm_fs *fs, uint64_t ds, uint64_t puts, uint64_t dels)
 void raw_claim_stores(stm_fs *fs, uint64_t pieces, uint64_t drops,
                       uint64_t snapshots)
 {
-    stm_sync_store_growth g = { .data_pieces = pieces, .data_drops = drops,
-                                .snapshots = snapshots };
+    /* A piece may be a chunk's; a drop may go to the lists of the newest
+     * snapshot instead. */
+    stm_sync_store_growth g = { .data_pieces = pieces, .chunks = pieces,
+                                .data_drops = drops,
+                                .snapshots = snapshots + (drops != 0u) };
     STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
 }
 
 void raw_claim_keys(stm_fs *fs, uint64_t n)
 {
-    stm_sync_store_growth g = { .keys = n };
+    /* The one it takes the place of retires, and a sweep takes that out. */
+    stm_sync_store_growth g = { .keys = n, .key_edits = 2u * n };
     STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
 }
 
-void raw_claim_dead_entries(stm_fs *fs, uint64_t n)
+void raw_claim_snapshot_delete(stm_fs *fs, uint64_t drops)
 {
-    stm_sync_store_growth g = { .engine_nodes = n };
+    stm_sync_store_growth g = { .data_drops = drops, .snapshots = 1u,
+                                .snapshot_edits = 2u };
     STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
+}
+
+void raw_claim_dead_entries(stm_fs *fs)
+{
+    stm_sync_store_growth g = { .snapshots = 1u };
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &g));
+}
+
+void assert_metadata_full(stm_fs *fs)
+{
+    stm_fs_stats st = {0};
+    uint64_t reserve = 0, avail = 0;
+    STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+    stm_fs_deletes_reserve_for_test(fs, &reserve, &avail);
+    stm_test_info("full: %llu nodes available, %llu of them the reserve; %llu "
+                  "data blocks", (unsigned long long)avail,
+                  (unsigned long long)reserve,
+                  (unsigned long long)st.data_avail_blocks);
+    STM_ASSERT_TRUE(st.data_avail_blocks >= 256u);
 }
 
 stm_status raw_truncate(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t size,

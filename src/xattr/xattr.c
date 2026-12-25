@@ -1272,13 +1272,12 @@ typedef struct {
     size_t     n;
     size_t     cap;
     size_t     max;                     /* no more than these, from the first */
-    uint64_t   blocks;                  /* their values' spill blocks */
     stm_status err;
 } xa_drop_ctx;
 
 static int xa_drop_cb(const void *k, size_t klen,
                       const void *v, size_t vlen, void *ctx_) {
-    (void)v;
+    (void)v; (void)vlen;
     xa_drop_ctx *c = ctx_;
     uint64_t ino = 0, probe = 0;
     stm_status ks = xa_decode_key(k, klen, &ino, &probe);
@@ -1297,7 +1296,6 @@ static int xa_drop_cb(const void *k, size_t klen,
         c->cap    = new_cap;
     }
     c->probes[c->n++] = probe;
-    c->blocks += stm_btree_engine_spill_blocks(klen, vlen);
     return c->n >= c->max;
 }
 
@@ -1402,10 +1400,9 @@ stm_status stm_xattr_some_keys(stm_xattr_index *idx,
                                uint64_t dataset_id, uint64_t ino,
                                size_t max, uint8_t lo[STM_XATTR_RECORD_KEY_BYTES],
                                uint8_t hi[STM_XATTR_RECORD_KEY_BYTES],
-                               size_t *out_n, uint64_t *out_blocks) {
-    if (!idx || !lo || !hi || !out_n || !out_blocks) return STM_EINVAL;
+                               size_t *out_n) {
+    if (!idx || !lo || !hi || !out_n) return STM_EINVAL;
     *out_n = 0;
-    *out_blocks = 0;
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
 
     must_lock(idx_lock(idx));
@@ -1424,10 +1421,7 @@ stm_status stm_xattr_some_keys(stm_xattr_index *idx,
     if (ss == STM_OK && c.n != 0u) {
         ss = xa_encode_key(ino, 0u, lo);
         if (ss == STM_OK) ss = xa_encode_key(ino, c.probes[c.n - 1u], hi);
-        if (ss == STM_OK) {
-            *out_n = c.n;
-            *out_blocks = c.blocks;
-        }
+        if (ss == STM_OK) *out_n = c.n;
     }
     free(c.probes);
     must_unlock(idx_lock(idx));
@@ -1436,10 +1430,9 @@ stm_status stm_xattr_some_keys(stm_xattr_index *idx,
 
 stm_status stm_xattr_records_for_ino(stm_xattr_index *idx,
                                      uint64_t dataset_id, uint64_t ino,
-                                     size_t *out_n, uint64_t *out_blocks) {
-    if (!idx || !out_n || !out_blocks) return STM_EINVAL;
+                                     size_t *out_n) {
+    if (!idx || !out_n) return STM_EINVAL;
     *out_n = 0;
-    *out_blocks = 0;
     if (dataset_id == 0u || ino == 0u) return STM_EINVAL;
 
     must_lock(idx_lock(idx));
@@ -1455,10 +1448,7 @@ stm_status stm_xattr_records_for_ino(stm_xattr_index *idx,
     }
     xa_drop_ctx c = { .probes = NULL, .n = 0, .cap = 0, .err = STM_OK };
     stm_status ss = xa_collect_locked(eng, ino, SIZE_MAX, &c);
-    if (ss == STM_OK) {
-        *out_n = c.n;
-        *out_blocks = c.blocks;
-    }
+    if (ss == STM_OK) *out_n = c.n;
     free(c.probes);
     must_unlock(idx_lock(idx));
     return ss;

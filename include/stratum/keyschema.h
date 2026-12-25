@@ -10,54 +10,24 @@
  *
  *   - Holds the pool's wrapped dataset keys. Each entry is a
  *     (dataset_id, key_id) → (state, wrapped_blob) mapping.
- *   - Persists as a plaintext stm_btree_store tree: one leaf up to about
- *     106 entries, an internal root over leaves past that.
- *   - Nodes are plaintext + Merkle-covered via bp_csum; sensitive
- *     bytes (wrapped keys) are AEAD-wrapped by stm_hybrid inside
- *     each entry, so no plaintext key material hits disk.
+ *   - In memory it is an array; on the disk is the image of it
+ *     (tree_image.h), its root in the uberblock's ub_key_schema header.
+ *   - Alone of the pool's trees it lies in the clear: the metadata key that
+ *     seals the others is one of its entries. It is Merkle-covered as they
+ *     are, and each wrapped key is sealed by stm_hybrid inside its entry, so
+ *     no plaintext key material hits disk.
  *
- * Lifecycle:
- *
- *   stm_keyschema_create(d, boot, ...)
- *       Fresh-pool handle. Empty in-RAM state.
- *
- *   stm_keyschema_open(d, boot)
- *       Re-open handle; call stm_keyschema_load_at afterwards to
- *       hydrate from the on-disk tree.
- *
- *   stm_keyschema_load_at(ks, root_paddr, expected_csum, version)
- *       Read the durable tree + verify Merkle + decode entries.
- *
- *   stm_keyschema_insert_wrapped(ks, dataset_id, key_id, state,
- *                                  wrapped_blob, wrapped_len)
- *       Insert or replace an entry in RAM. Persists on commit.
- *
- *   stm_keyschema_lookup(ks, dataset_id, key_id,
- *                          out_state, out_wrapped, out_cap, out_len)
- *       Read back a specific entry.
- *
- *   stm_keyschema_lookup_current(ks, dataset_id,
- *                                  out_key_id,
- *                                  out_wrapped, out_cap, out_len)
- *       Read the CURRENT (non-retired) key for the dataset.
- *
- *   stm_keyschema_commit(ks, committed_gen, &out_paddr, out_csum,
- *                          &out_version)
- *       Serialize the current state to a fresh on-disk tree and
- *       return the root's paddr + bp_csum and the header version. Caller
- *       plumbs these into the uberblock's ub_key_schema header.
+ * Not locked: the sync's lock covers it.
  */
 #ifndef STRATUM_V2_KEYSCHEMA_H
 #define STRATUM_V2_KEYSCHEMA_H
 
+#include <stratum/tree_image.h>
 #include <stratum/types.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-struct stm_bdev;       typedef struct stm_bdev       stm_bdev;
-struct stm_bootstrap;  typedef struct stm_bootstrap  stm_bootstrap;
 
 typedef struct stm_keyschema stm_keyschema;
 
@@ -105,16 +75,10 @@ typedef enum {
 /* Lifecycle.                                                                 */
 /* ========================================================================= */
 
-/* Fresh handle with an empty in-RAM map. Does not touch disk. */
+/* An empty schema, whose tree is on device 0. */
 STM_MUST_USE
 stm_status stm_keyschema_create(stm_bdev *d, stm_bootstrap *boot,
                                   stm_keyschema **out_ks);
-
-/* Same as _create — alias for readability at call sites that just
- * want a handle to later _load_at. */
-STM_MUST_USE
-stm_status stm_keyschema_open(stm_bdev *d, stm_bootstrap *boot,
-                                stm_keyschema **out_ks);
 
 void stm_keyschema_close(stm_keyschema *ks);
 
@@ -122,64 +86,31 @@ void stm_keyschema_close(stm_keyschema *ks);
 /* Persistence.                                                               */
 /* ========================================================================= */
 
-/*
- * Read the on-disk schema tree rooted at `root_paddr` into the in-RAM
- * map, each node checked against the bp_csum its parent holds (the
- * root's, `expected_csum`): a node's own BLAKE3 self-csum, as the tree is
- * plaintext. `version` is the ks_version of the header that named the
- * root. A handle that already holds entries is STM_EINVAL.
- *
- * `root_paddr == 0` is a valid no-op — used when a pool was just
- * formatted but no schema has been written yet. Leaves the map
- * empty.
- *
- * Returns STM_ECORRUPT on Merkle / self-csum / decode failure, on entries
- * out of order, and on a tree whose shape is not `version`'s; the map is
- * then empty.
- */
+/* Read the schema at `root` into an empty handle. A tree that does not read, or
+ * holds anything but entries, is STM_ECORRUPT; after an error the schema is
+ * empty. */
 STM_MUST_USE
-stm_status stm_keyschema_load_at(stm_keyschema *ks, uint64_t root_paddr,
-                                   const uint8_t expected_csum[32],
-                                   uint32_t version);
+stm_status stm_keyschema_load(stm_keyschema *ks, const stm_tree_image_root *root);
 
-/*
- * Serialize current in-RAM state to a fresh tree, written via the
- * bootstrap pool, free the previous tree (if any) at `committed_gen`, and
- * return the new root's paddr + bp_csum and the ks_version to write beside
- * them: STM_UB_KEY_SCHEMA_VERSION for one leaf,
- * STM_UB_KEY_SCHEMA_VERSION_TREE for more. With nothing changed since the
- * last commit it writes nothing and returns that commit's root again.
- *
- * If the schema is empty, still emits one empty node so callers
- * always have a valid bptr in the uberblock.
- *
- * On success advances internal bookkeeping so the next commit
- * knows to free THIS tree. On a failure the previous root stands.
- */
+/* The commit's steps, as stm_tree_image_flush, _finalize, _abort and _keep. */
 STM_MUST_USE
-stm_status stm_keyschema_commit(stm_keyschema *ks, uint64_t committed_gen,
-                                  uint64_t *out_root_paddr,
-                                  uint8_t out_root_csum[32],
-                                  uint32_t *out_version);
-
-/* The leaf bytes of every entry as the next commit writes them (header
- * and key included), and the most one entry can take. Either may be
- * NULL. */
-void stm_keyschema_store_bytes(const stm_keyschema *ks, uint64_t *out_bytes,
-                                 uint64_t *out_entry_max);
-
-/*
- * Last-committed root paddr + csum. Both zero before any commit.
- */
+stm_status stm_keyschema_flush(stm_keyschema *ks, uint64_t gen,
+                                 stm_tree_image_root *out);
 STM_MUST_USE
-stm_status stm_keyschema_get_root(const stm_keyschema *ks,
-                                    uint64_t *out_root_paddr,
-                                    uint8_t out_root_csum[32]);
+stm_status stm_keyschema_finalize(stm_keyschema *ks);
+void stm_keyschema_abort(stm_keyschema *ks);
+void stm_keyschema_keep(stm_keyschema *ks, bool durable);
 
-/* #791 mount reconcile: report every live bootstrap node this keyschema's
- * durable form occupies (the root and each leaf under it) via `fn`, as the
- * load or the last commit found them: nothing is read. See the reconcile
- * API in stratum/bootstrap.h. */
+/* Whether the schema on the disk is this one: stm_tree_image_check, for
+ * tests. */
+STM_MUST_USE
+stm_status stm_keyschema_check(stm_keyschema *ks, bool *out_same);
+
+/* For the admission (stm_tree_image_measure). */
+STM_MUST_USE
+stm_status stm_keyschema_measure(stm_keyschema *ks, stm_tree_image_size *out);
+
+/* Each node of the durable tree, for the mount's reconcile (#791). */
 STM_MUST_USE
 stm_status stm_keyschema_reconcile_mark(stm_keyschema *ks,
                                           stm_reconcile_mark_fn fn, void *ctx);
@@ -274,6 +205,12 @@ stm_status stm_keyschema_lookup_current(const stm_keyschema *ks,
  * Number of entries currently in RAM. Primarily for tests.
  */
 size_t stm_keyschema_count(const stm_keyschema *ks);
+
+/* How many of them are `dataset_id`'s, whatever their state. */
+size_t stm_keyschema_dataset_count(const stm_keyschema *ks, uint64_t dataset_id);
+
+/* The most any one dataset has. */
+size_t stm_keyschema_most_of_one(const stm_keyschema *ks);
 
 /* ========================================================================= */
 /* Rotation + retired-key sweeper (P4-4c, ARCH §7.7.2).                       */

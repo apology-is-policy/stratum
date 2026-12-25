@@ -123,7 +123,7 @@ static stm_status engine_alloc(const stm_btree_store_vtable *vt, void *vt_ctx,
                                 stm_btree_engine **out)
 {
     if (!vt || !vt->reserve || !vt->write || !vt->read) return STM_EINVAL;
-    if (!cx || !cx->metadata_key)                       return STM_EINVAL;
+    if (!stm_btree_crypt_ctx_ok(cx))                    return STM_EINVAL;
     if (!out)                                           return STM_EINVAL;
 
     stm_btree_engine *eng = calloc(1, sizeof *eng);
@@ -240,6 +240,11 @@ stm_status stm_btree_engine_open(const stm_btree_store_vtable *vt,
      * single-shot materialises (double-checked locking pattern). */
     *out_eng = eng;
     return STM_OK;
+}
+
+void stm_btree_engine_own_nodes_only(stm_btree_engine *eng)
+{
+    eng->own_only = true;
 }
 
 #ifdef STRATUM_BUILD_TESTING_HOOKS
@@ -845,12 +850,14 @@ static void serial_read_window(stm_btree_engine *eng)
  * out_split->happened == FALSE (absorbed), STM_OK with happened == TRUE
  * (node split — the parent must splice (sep_key, right) in), or an
  * error with out_split untouched. See the reference doc §"Failure
- * atomicity" for the ENOMEM contract.
+ * atomicity" for the ENOMEM contract. `last`: `node` is the rightmost
+ * node of its level.
  */
 static stm_status node_insert(stm_btree_engine *eng, eng_node *node,
                                const void *key, size_t key_len,
                                const void *val, size_t val_len,
-                               uint32_t depth, split_result *out_split)
+                               uint32_t depth, bool last,
+                               split_result *out_split)
 {
     if (depth > ENG_MAX_DEPTH) return STM_ECORRUPT;
     /* 9.8-BE (chunk 8): the serial write path may not mutate THROUGH
@@ -868,7 +875,9 @@ static stm_status node_insert(stm_btree_engine *eng, eng_node *node,
         stm_status s = eng_leaf_put(node, key, key_len, val, val_len);
         if (s != STM_OK) return s;
         if (eng_leaf_payload_bytes(node) > ENG_PAYLOAD_CAP) {
-            s = eng_split_leaf(node, &out_split->right,
+            s = eng_split_leaf(node,
+                               last && eng_leaf_ends_with(node, key, key_len),
+                               &out_split->right,
                                &out_split->sep_key, &out_split->sep_len);
             if (s != STM_OK) return s;     /* leaf left over-cap but complete */
             out_split->happened = true;
@@ -888,7 +897,8 @@ static stm_status node_insert(stm_btree_engine *eng, eng_node *node,
     if (s != STM_OK) return s;
 
     split_result cs = { 0 };
-    s = node_insert(eng, child, key, key_len, val, val_len, depth + 1u, &cs);
+    s = node_insert(eng, child, key, key_len, val, val_len, depth + 1u,
+                    last && idx == node->n_pivots, &cs);
     if (s != STM_OK) return s;             /* cs untouched on the error path */
 
     if (cs.happened) {
@@ -955,7 +965,8 @@ static stm_status engine_insert_locked(stm_btree_engine *eng,
     if (!spare) return STM_ENOMEM;
 
     split_result rs = { 0 };
-    s = node_insert(eng, root, key, key_len, value, value_len, 0, &rs);
+    s = node_insert(eng, root, key, key_len, value, value_len, 0,
+                    /*last=*/true, &rs);
     if (s != STM_OK) { eng_node_free(spare); return s; }
 
     if (rs.happened) {
@@ -1946,7 +1957,8 @@ static void engine_try_mini_consolidate(stm_btree_engine *eng)
                 ENG_BUFFER_REGION_MAX)
             break;
         flushed = true;
-        if (eng_flush_node(eng, top, 0, &rvec, &ctx) != STM_OK)
+        if (eng_flush_node(eng, top, 0, /*last=*/true, &rvec, &ctx) !=
+            STM_OK)
             goto out;
         if (rvec.n &&
             grow_root_absorb(eng, &top, &rvec, /*publish=*/false,
@@ -2486,8 +2498,22 @@ static stm_status cow_load_child(stm_btree_engine *eng, eng_mini_ctx *cow,
     return STM_OK;
 }
 
+/* The rightmost of `node` and the siblings split off it so far. */
+static const eng_node *flush_family_last(const eng_node *node,
+                                         const eng_split_vec *vec)
+{
+    const eng_split_ent *best = NULL;
+    for (uint32_t i = 0; i < vec->n; i++) {
+        const eng_split_ent *e = &vec->v[i];
+        if (!best || eng_key_cmp(e->sep_key, e->sep_len,
+                                 best->sep_key, best->sep_len) > 0)
+            best = e;
+    }
+    return best ? best->right : node;
+}
+
 stm_status eng_flush_node(stm_btree_engine *eng, eng_node *node,
-                           uint32_t depth, eng_split_vec *vec,
+                           uint32_t depth, bool last, eng_split_vec *vec,
                            eng_mini_ctx *cow)
 {
     if (depth >= ENG_FLUSH_MAX_RECURSION) return STM_ECORRUPT;
@@ -2534,7 +2560,9 @@ stm_status eng_flush_node(stm_btree_engine *eng, eng_node *node,
                  * in turn. Its peels sit at THIS node's level: splice
                  * each into the family. */
                 eng_split_vec cvec = { 0 };
-                s = eng_flush_node(eng, child, depth + 1u, &cvec, cow);
+                bool clast = last && idx == f->n_pivots &&
+                             f == flush_family_last(node, vec);
+                s = eng_flush_node(eng, child, depth + 1u, clast, &cvec, cow);
                 for (uint32_t j = 0; s == STM_OK && j < cvec.n; j++) {
                     eng_split_ent *e = &cvec.v[j];
                     s = flush_absorb_peel(node, vec, e->sep_key, e->sep_len,
@@ -2557,7 +2585,10 @@ stm_status eng_flush_node(stm_btree_engine *eng, eng_node *node,
                 eng_node *right = NULL;
                 uint8_t  *sep   = NULL;
                 uint32_t  sl    = 0;
-                s = eng_split_leaf(child, &right, &sep, &sl);
+                bool tail = last && idx == f->n_pivots &&
+                            f == flush_family_last(node, vec) &&
+                            eng_leaf_ends_with(child, m->key, m->key_len);
+                s = eng_split_leaf(child, tail, &right, &sep, &sl);
                 if (s != STM_OK) break;
                 if (cow) {
                     s = mini_ctx_track(cow, right);  /* frees right on OOM */
@@ -2589,8 +2620,8 @@ stm_status eng_flush_node(stm_btree_engine *eng, eng_node *node,
  * stays clean is dropped again.
  */
 static stm_status flush_walk(stm_btree_engine *eng, eng_node *node,
-                             uint32_t depth, bool cold, bool private_tree,
-                             eng_split_vec *vec)
+                             uint32_t depth, bool last, bool cold,
+                             bool private_tree, eng_split_vec *vec)
 {
     if (depth > ENG_MAX_DEPTH) return STM_ECORRUPT;
     if (node->is_leaf) return STM_OK;
@@ -2602,7 +2633,7 @@ static stm_status flush_walk(stm_btree_engine *eng, eng_node *node,
                              ENG_BUFFER_REGION_MAX;
 #endif
     stm_status s = STM_OK;
-    if (drain) s = eng_flush_node(eng, node, depth, vec, NULL);
+    if (drain) s = eng_flush_node(eng, node, depth, last, vec, NULL);
 
     for (uint32_t i = 0; s == STM_OK && i < node->n_pivots + 1u; i++) {
         eng_node *c = node->children[i].mem;
@@ -2615,7 +2646,9 @@ static stm_status flush_walk(stm_btree_engine *eng, eng_node *node,
         }
         if (c->is_leaf) continue;
         eng_split_vec cvec = { 0 };
-        s = flush_walk(eng, c, depth + 1u, cold, private_tree, &cvec);
+        bool clast = last && i == node->n_pivots &&
+                     node == flush_family_last(node, vec);
+        s = flush_walk(eng, c, depth + 1u, clast, cold, private_tree, &cvec);
         for (uint32_t j = 0; s == STM_OK && j < cvec.n; j++) {
             eng_split_ent *e = &cvec.v[j];
             s = flush_absorb_peel(node, vec, e->sep_key, e->sep_len,
@@ -3334,7 +3367,9 @@ static stm_status shadow_consolidate(stm_btree_engine *eng,
             eng_node *right = NULL;
             uint8_t  *sep   = NULL;
             uint32_t  sl    = 0;
-            s = eng_split_leaf(shadow, &right, &sep, &sl);
+            s = eng_split_leaf(shadow,
+                               eng_leaf_ends_with(shadow, d->key, d->key_len),
+                               &right, &sep, &sl);
             if (s != STM_OK) { free(v); return s; }
             if (cow) {
                 s = mini_ctx_track(cow, right);   /* frees right on OOM */
@@ -3429,7 +3464,8 @@ static stm_status commit_flush_clone(stm_btree_engine *eng, uint64_t gen,
             goto fail_shadow;
         }
         eng_split_vec rvec = { 0 };
-        s = flush_walk(eng, shadow, 0, cold, /*private_tree=*/true, &rvec);
+        s = flush_walk(eng, shadow, 0, /*last=*/true, cold, /*private_tree=*/true,
+                       &rvec);
         if (s != STM_OK) {
             eng_split_vec_free_deep(&rvec);
             goto fail_shadow;
@@ -3637,7 +3673,8 @@ static stm_status commit_flush_locked(stm_btree_engine *eng, uint64_t gen,
             return STM_ECORRUPT;
         }
         eng_split_vec rvec = { 0 };
-        s = flush_walk(eng, root, 0, cold, /*private_tree=*/false, &rvec);
+        s = flush_walk(eng, root, 0, /*last=*/true, cold, /*private_tree=*/false,
+                       &rvec);
         if (s != STM_OK) {
             eng_split_vec_free_deep(&rvec);
             invalidate_memtree(eng);
@@ -3912,6 +3949,12 @@ static stm_status commit_finalize_locked(stm_btree_engine *eng)
         if (s == STM_OK) acct_adopt(eng, &acct);
         return s;
     }
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (finalize_hook) {
+        stm_status s = finalize_hook(eng, finalize_hook_arg);
+        if (s != STM_OK) return s;
+    }
+#endif
     acct_adopt(eng, &acct);
 
     /* Publish: the flushed root becomes the durable root (btree.tla's
@@ -4033,6 +4076,42 @@ stm_status stm_btree_engine_commit_abort(stm_btree_engine *eng)
     stm_status s = commit_abort_locked(eng);
     pthread_mutex_unlock(&eng->commit_mu);
     pthread_cond_broadcast(&eng->window_cv);    /* serial ops waiting it out */
+    pthread_mutex_unlock(&eng->serial_mu);
+    return s;
+}
+
+static void drop_leaves_under(eng_node *n, uint64_t before_gen, uint32_t depth)
+{
+    if (depth > ENG_MAX_DEPTH) return;
+    for (uint32_t i = 0; i < n->n_pivots + 1u; i++) {
+        eng_node *c = n->children[i].mem;
+        if (!c) continue;
+        if (!c->is_leaf) {
+            drop_leaves_under(c, before_gen, depth + 1u);
+        } else if (!c->dirty && c->paddr != 0 && c->gen < before_gen) {
+            n->children[i].mem = NULL;
+            eng_node_free(c);
+        }
+    }
+}
+
+stm_status stm_btree_engine_drop_leaves(stm_btree_engine *eng,
+                                        uint64_t before_gen)
+{
+    if (!eng) return STM_EINVAL;
+    pthread_mutex_lock(&eng->serial_mu);
+    pthread_mutex_lock(&eng->commit_mu);
+    stm_status s = STM_OK;
+    if (eng->pending.active) {
+        s = STM_EBUSY;
+    } else if (atomic_load_explicit(&eng->concurrent_regime,
+                                    memory_order_acquire)) {
+        s = STM_ENOTSUPPORTED;
+    } else if (eng->root && !eng->root->is_leaf) {
+        cache_reset(eng);                   /* it may name a leaf that goes */
+        drop_leaves_under(eng->root, before_gen, 0);
+    }
+    pthread_mutex_unlock(&eng->commit_mu);
     pthread_mutex_unlock(&eng->serial_mu);
     return s;
 }
@@ -5194,13 +5273,40 @@ uint64_t stm_btree_engine_leaf_bytes(size_t key_len, size_t value_len)
 }
 
 /* A leaf takes one message at a time and splits once when it passes the
- * payload cap, byte-balanced (eng_split_leaf); every entry is at most
- * ENG_MAX_ITEM_BYTES. So a leaf holds at most cap + e when it splits,
- * each product at most cap/2 + e, and a product splits again only after
- * more than cap/2 - e bytes have been added to it. */
+ * payload cap (eng_split_leaf); every entry is at most e =
+ * ENG_MAX_ITEM_BYTES. So a leaf holds cap + x bytes when it splits, with
+ * 0 < x <= e.
+ *
+ * A balanced split leaves at most (cap + e)/2 + x/2 in each product, so a
+ * product splits again only after more than cap/2 - e bytes have been
+ * added to it. The cut at the tree's end is not balanced: its left leaf is
+ * nearly full and may split again after a tenth of a leaf. It was paid for
+ * before. Let T = (cap + e)/2 and W = cap - T = (cap - e)/2, and give each
+ * leaf the weight of its bytes beyond T, but the rightmost leaf that of its
+ * bytes beyond C = cap/10 + e. An insert adds at most its own bytes. Every
+ * split takes W or more away:
+ *   - balanced, not the rightmost leaf: W + x before; the products hold
+ *     2T - e + x together, so at most one is beyond T, by at most x/2.
+ *   - balanced, the rightmost leaf, products l and r: cap + x - C before.
+ *     After it l counts beyond T and r beyond C, so the split takes T
+ *     (l > T), else at least l, and l >= (cap + x - e)/2; when r is within
+ *     C, it takes cap + x - C, less l - T if l > T: more than W too.
+ *   - the cut, cap*9/10 - e <= l <= cap*9/10: T when l > T and r > C; l
+ *     when only r > C; at least cap + x - C - l + T >= x + W otherwise.
+ * An original leaf weighs at most W at the start, the rightmost one less
+ * than 2W. So the leaf splits are at most one per original leaf reached,
+ * plus floor(q + bytes/W) with q < 1; that is within the round-up of
+ * bytes/(cap/2 - e), because cap/2 - e is about W/2. */
 #define ENG_LEAF_RESPLIT_BYTES (ENG_PAYLOAD_CAP / 2u - ENG_MAX_ITEM_BYTES)
 _Static_assert(ENG_PAYLOAD_CAP / 2u > ENG_MAX_ITEM_BYTES,
                "a leaf product must have room to grow before it re-splits");
+_Static_assert(ENG_LEAF_TAIL_FILL + ENG_PAYLOAD_CAP / 10u <= ENG_PAYLOAD_CAP &&
+               ENG_LEAF_TAIL_FILL >= ENG_MAX_ITEM_BYTES +
+                                     (ENG_PAYLOAD_CAP - ENG_MAX_ITEM_BYTES) / 2u,
+               "the cut at the tree's end must take a leaf split's weight away");
+_Static_assert(4u * ENG_LEAF_RESPLIT_BYTES <=
+                   ENG_PAYLOAD_CAP - ENG_MAX_ITEM_BYTES + 2u,
+               "the bound counts a leaf split per half a split's weight");
 
 /*
  * Every node the next commit writes is an original (in the durable tree)
@@ -5217,6 +5323,12 @@ _Static_assert(ENG_PAYLOAD_CAP / 2u > ENG_MAX_ITEM_BYTES,
  *   - Leaf splits: at most one per insert applied (deletes never split),
  *     and at most one per original leaf reached plus one per
  *     ENG_LEAF_RESPLIT_BYTES of inserted bytes.
+ *   - Inserts at the tail: only the rightmost leaf is reached, and every
+ *     split of it is the cut at the tree's end. With each entry at most b
+ *     bytes, that cut leaves more than ENG_LEAF_TAIL_FILL - b on the left:
+ *     one entry more would have gone past the fill, or was the last. No
+ *     insert comes to the left leaf again, and what all of them hold was in
+ *     the leaf before, a payload cap at most, or came since.
  *   - Internal splits: a node splits only right after a splice into it,
  *     once per splice at most (node_insert, flush_eager_split), and a
  *     splice is a split one level down; so no level splits more often
@@ -5278,6 +5390,13 @@ static void eng_commit_bound_parts(const stm_btree_engine_debt *d,
                                  bytes / ENG_LEAF_RESPLIT_BYTES +
                                  (bytes % ENG_LEAF_RESPLIT_BYTES != 0));
     uint64_t s_leaf    = by_count < by_bytes ? by_count : by_bytes;
+    if (c->tail_bytes != 0 && c->tail_bytes <= ENG_MAX_ITEM_BYTES && n_del == 0) {
+        const uint64_t held = sat_add(d->fresh ? 0u : ENG_PAYLOAD_CAP,
+                                      sat_mul(by_count, c->tail_bytes));
+        const uint64_t by_tail = held / (ENG_LEAF_TAIL_FILL - c->tail_bytes + 1u);
+        if (leaf_recv > 1u) leaf_recv = 1u;
+        if (by_tail < s_leaf) s_leaf = by_tail;
+    }
 
     /* A fresh tree's first root is a leaf: height 1 before its splits. */
     bool     known = d->height != 0 || d->fresh;

@@ -561,12 +561,20 @@ extern "C" {
  * this build mounts a v36 pool, which holds no wider inode, and stamps it
  * v37 at its first commit (sync.c); a read-only mount leaves it v36.
  *
+ * v37->v38 (vote 67): the allocators, the allocator roots, the dataset,
+ * snapshot and CAS indexes, the key schema and the repair log are engine trees
+ * of 16 KiB nodes that a commit writes only where they changed (tree_image.h),
+ * no longer trees of 128 KiB nodes written whole, and their ids are big-endian.
+ * The repair log is sealed as the others are. ub_final_gen (le64) carved from
+ * `ub_reserved`: it alone marks a final now. No upgrade path, as at v34 (vote
+ * 68): a v37 pool is refused and created again.
+ *
  * See `docs/phase-9.7-design.md` section 3.1 / section 3.3 + section 4 + section 5 for the
  * staging. */
-#define STM_UB_VERSION        37u
+#define STM_UB_VERSION        38u
 
-/* The oldest version this build reads: v36, upgraded at its first commit. */
-#define STM_UB_VERSION_MIN_COMPAT  36u
+/* The oldest version this build reads. */
+#define STM_UB_VERSION_MIN_COMPAT  38u
 
 /* Fixed sizes. */
 #define STM_UB_SIZE           4096u                      /* one uberblock */
@@ -837,7 +845,7 @@ typedef struct {
     le64    ub_snap_root_gen;                   /* 3120 :  8 */
 
     /* Extent-index tree root (P7-3, v12). Bptr to the
-     * btree_store-encoded, AEAD-encrypted Bε-tree under
+     * sealed engine tree (btree_engine.h) under
      * `ub_extent_root` on device 0. Keys: (le64 dataset_id || le64
      * ino || le64 offset). Values: 32-byte ARCH §11.6.1 record. The
      * tree's bp_kind is `STM_BPTR_KIND_EXTENT_TREE`. Zero before the
@@ -849,21 +857,14 @@ typedef struct {
      * Zero before the first commit. */
     le64    ub_extent_root_gen;                 /* 3192 :  8 */
 
-    /* Repair-log tree root (P7-15, v16). Bptr to the single-leaf
-     * btnode-encoded, plaintext + Merkle-covered tree under
-     * `ub_repair_log_root` on device 0. Keys: 8-byte big-endian
+    /* Repair-log tree root (P7-15, v16) on device 0. Keys: 8-byte big-endian
      * seq_id. Values: 32-byte ARCH §7.15.4 record (timestamp +
      * paddrs + corruption type + verification result). The tree's
-     * bp_kind is `STM_BPTR_KIND_REPAIR_LOG`. Zero before the first
-     * commit. ARCH §7.15.4, spec bptr.tla::LogIntegrity. */
+     * bp_kind is `STM_BPTR_KIND_REPAIR_LOG`. ARCH §7.15.4, spec
+     * bptr.tla::LogIntegrity. */
     stm_bptr ub_repair_log_root;                /* 3200 : 64 */
 
-    /* Gen at which `ub_repair_log_root`'s tree was last serialized
-     * (P7-15, v16). Plaintext nodes don't take an AEAD nonce, but
-     * the gen is recorded for symmetry with the other tree-root
-     * gen trackers and for future-proofing if the repair log
-     * graduates to AEAD-encrypted multi-leaf encoding. Zero before
-     * the first commit. */
+    /* That root's gen. Same semantics as `ub_main_root_gen`. */
     le64    ub_repair_log_root_gen;             /* 3264 :  8 */
 
     /* Monotonic seq_id allocator for the repair log (P7-15, v16).
@@ -873,7 +874,7 @@ typedef struct {
      *
      * Invariant: `ub_repair_log_next_seq` > seq_id of every entry
      * persisted in `ub_repair_log_root`'s tree. Cross-checked at
-     * `stm_repair_log_index_load_at` time (a tampered counter set
+     * `stm_repair_log_index_load` time (a tampered counter set
      * lower than an existing entry's seq surfaces as STM_ECORRUPT
      * during the load). Zero before the first commit. */
     le64    ub_repair_log_next_seq;             /* 3272 :  8 */
@@ -887,7 +888,7 @@ typedef struct {
     le64    ub_cas_index_root_gen;              /* 3280 :  8 */
 
     /* P8-POSIX-1b (v24): per-pool inode tree root. Bptr to the
-     * btree_store-encoded, AEAD-encrypted Bε-tree under
+     * sealed engine tree (btree_engine.h) under
      * `ub_inode_root` on device 0. Keys: 16 bytes
      * (le64 dataset_id || le64 ino). Values: 256-byte
      * stm_inode_value records (ARCH §11.3). The tree's bp_kind is
@@ -903,7 +904,7 @@ typedef struct {
     le64    ub_inode_root_gen;                  /* 3352 :  8 */
 
     /* P8-POSIX-2 (v25): per-pool dirent tree root. Bptr to the
-     * btree_store-encoded, AEAD-encrypted Bε-tree under
+     * sealed engine tree (btree_engine.h) under
      * `ub_dirent_root` on device 0. Keys: 24 bytes
      * (le64 dataset_id || le64 dir_ino || le64 hash_probe). Values:
      * variable-length 32 + name_len byte dirent records (ARCH §11.4,
@@ -916,7 +917,7 @@ typedef struct {
     le64    ub_dirent_root_gen;                 /* 3424 :  8 */
 
     /* P8-POSIX-6 (v26): per-pool xattr tree root. Bptr to the
-     * btree_store-encoded, AEAD-encrypted Bε-tree under
+     * sealed engine tree (btree_engine.h) under
      * `ub_xattr_root` on device 0. Keys: 24 bytes
      * (le64 dataset_id || le64 ino || le64 hash_probe). Values:
      * variable-length name_len + value_len byte xattr records (ARCH
@@ -939,8 +940,13 @@ typedef struct {
      * the mount before any other state is touched. */
     uint8_t ub_pool_serial[16];                 /* 3504 :  16 */
 
+    /* The generation of the final whose trees this uberblock names (v38): a
+     * final's own; a claim, a reservation and an older content levelled at a
+     * newer generation carry an older one. */
+    le64    ub_final_gen;                       /* 3520 :  8 */
+
     /* Reserved for future fields + alignment to csum. */
-    uint8_t ub_reserved[544];                   /* 3520 : 544 */
+    uint8_t ub_reserved[536];                   /* 3528 : 536 */
 
     /* Checksum: BLAKE3-256 of bytes [0, 4064) as stored, the bytes
      * before this field (ARCHITECTURE section 5.4.1). Self-verifying;
@@ -986,9 +992,10 @@ _Static_assert(offsetof(stm_uberblock, ub_xattr_root_gen) == 3496,
                "ub_xattr_root_gen must be at offset 3496 (v26 layout)");
 _Static_assert(offsetof(stm_uberblock, ub_pool_serial) == 3504,
                "ub_pool_serial must be at offset 3504 (TLY-A1 layout)");
-_Static_assert(offsetof(stm_uberblock, ub_reserved) == 3520,
-               "ub_reserved must be at offset 3520 (TLY-A1 layout; "
-               "carved 16 bytes for ub_pool_serial from head of prior 560-byte block)");
+_Static_assert(offsetof(stm_uberblock, ub_final_gen) == 3520,
+               "ub_final_gen must be at offset 3520 (v38 layout)");
+_Static_assert(offsetof(stm_uberblock, ub_reserved) == 3528,
+               "ub_reserved must be at offset 3528 (v38 layout)");
 _Static_assert(offsetof(stm_uberblock, ub_csum) == 4064,
                "ub_csum must be at offset 4064");
 
@@ -1033,16 +1040,9 @@ void stm_ub_scrub_state_unpack(const uint8_t in[64],
  * header from (a) a v3 uberblock's raw 32-byte plaintext key
  * prefix, or (b) an all-zero "never-formatted" region. */
 #define STM_UB_KEY_SCHEMA_MAGIC    UINT32_C(0x48435354)
-#define STM_UB_KEY_SCHEMA_VERSION  1u
-
-/* Version 2: the root is an internal node over the schema's leaves
- * (stm_btree_store's plaintext form). Written only while it is, and
- * version 1 while the whole schema is one leaf, so a pool that never
- * outgrows a leaf stays readable by a build that knows version 1 alone;
- * one that has is refused there with STM_EBADVERSION. The version follows
- * the tree's shape both ways, and a mount refuses a header that disagrees
- * with it (STM_ECORRUPT). */
-#define STM_UB_KEY_SCHEMA_VERSION_TREE  2u
+/* 3: an engine tree in its plain form (tree_image.h). 1 was a single 128 KiB
+ * leaf, 2 an internal node over such leaves. */
+#define STM_UB_KEY_SCHEMA_VERSION  3u
 
 /* Logical layout inside ub_key_schema[512]:
  *
@@ -1050,7 +1050,8 @@ void stm_ub_scrub_state_unpack(const uint8_t in[64],
  *   [4..8)      version                   (le32)
  *   [8..16)     feature-flag bits         (le64)
  *   [16..80)    stm_bptr → schema root    (64 bytes)
- *   [80..512)   reserved (zero-filled)    (432 bytes)
+ *   [80..88)    that root's gen           (le64)
+ *   [88..512)   reserved (zero-filled)    (424 bytes)
  *
  * Schema nodes themselves are plaintext Merkle-covered (ARCH §7.7.3);
  * the sensitive bytes — wrapped dataset keys inside the leaves — are
@@ -1059,7 +1060,8 @@ typedef struct {
     uint32_t  ks_magic;
     uint32_t  ks_version;
     uint64_t  ks_flags;
-    stm_bptr  ks_root;             /* zero-initialized = "no schema tree yet" */
+    stm_bptr  ks_root;
+    le64      ks_root_gen;
 } stm_ub_key_schema_hdr;
 
 /* Pack a header into the 512-byte slot. Fills reserved tail with
@@ -1068,8 +1070,7 @@ typedef struct {
 void stm_ub_key_schema_pack(const stm_ub_key_schema_hdr *hdr,
                               uint8_t out[512]);
 
-/* Unpack. Returns STM_OK on valid magic + version (either of the two
- * above), STM_EBADVERSION otherwise. A freshly-zeroed slot (magic == 0) is NOT valid —
+/* Unpack. Returns STM_OK on valid magic + version, STM_EBADVERSION otherwise. A freshly-zeroed slot (magic == 0) is NOT valid —
  * callers should only attempt unpack on a pool that was formatted
  * as v4+. */
 STM_MUST_USE
@@ -1416,7 +1417,7 @@ typedef struct stm_sb_scan_refusal {
  * stm_sb_mount_scan, told the pool's shape. With one_device (`d` is the
  * pool's only device, so its generations are contiguous) it refuses at
  * slot(best+1) only when best may be a reservation (neither its mark,
- * ub_repair_log_root_gen == ub_gen, nor a copy of best-1 decoding with
+ * ub_final_gen == ub_gen, nor a copy of best-1 decoding with
  * other trees, none with best's, says final; a claim reads as a
  * reservation), and at slot(best+2) only when slot(best+1) did not settle
  * (each copy settled by two reads that came back wrong with no error).

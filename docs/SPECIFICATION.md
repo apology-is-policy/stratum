@@ -163,25 +163,23 @@ nodes. File data lives in the data area, which has its own allocator.
 |---|---|---|---|---|
 | Per-dataset metadata | Dataset entry | Engine | Tag byte + body | Inode, dirent, xattr or extent |
 | Per-snapshot metadata | Snapshot entry | Engine (the captured root) | Same | Same |
-| Dataset index | Uberblock | Whole-tree | 8-byte id | Entry with name, properties, root triple |
-| Snapshot index | Uberblock | Whole-tree | 8-byte id | Record with name and inline dead lists |
-| Allocator, per device | Allocator roots | Whole-tree | Big-endian start block | Length, refcount; refcount 0 is pending free |
-| Allocator roots | Uberblock | Whole-tree | Device id | Root, hash, generation |
-| CAS index | Uberblock | Whole-tree | 32-byte BLAKE3 | Replicas, refcount, length, generation |
-| Key schema | Uberblock | Single plaintext leaf | Dataset id, key id | State, wrapper, wrapped key |
-| Repair log | Uberblock | Single plaintext leaf | Sequence id | 32-byte repair record |
+| Dataset index | Uberblock | Engine, an image | Big-endian id | Entry with name, properties, root triple |
+| Snapshot index | Uberblock | Engine, an image | Big-endian id | Record with name and inline dead lists |
+| Allocator, per device | Allocator roots | Engine, an image | Big-endian start block | Length, refcount; refcount 0 is pending free |
+| Allocator roots | Uberblock | Engine, an image | Device id | Root, hash, generation |
+| CAS index | Uberblock | Engine, an image | 32-byte BLAKE3 | Replicas, refcount, length, generation |
+| Key schema | Uberblock | Engine, an image, in plaintext | Dataset id, key id | State, wrapper, wrapped key |
+| Repair log | Uberblock | Engine, an image | Sequence id | 32-byte repair record |
 
-There are two stores, and the difference is the most important structural fact about Stratum today:
+Every tree is one of **the engine** (`src/btree_engine`): 16 KiB nodes, only dirty paths copied, no size
+limit of its own. It is used in two ways:
 
-- **The engine** (`src/btree_engine`) writes 16 KiB nodes, copies only dirty paths, and has no size limit
-  of its own. It holds everything that scales with file count: inodes, dirents, xattrs and extents, all in
-  one tree per dataset, separated by a tag byte in the key.
-- **The whole-tree store** (`src/btree_store`) is an older design. It writes 128 KiB nodes, at most two
-  levels deep, and rewrites the whole tree on every commit where that tree is dirty. It still holds the
-  allocator, which grows with the number of extents.
+- **As the store itself.** Everything that scales with file count, inodes, dirents, xattrs and extents,
+  lives in one tree per dataset, separated by a tag byte in the key, and is read from it as needed.
+- **As an image** (`src/tree_image`). The seven indexes above hold their whole content in memory. A commit
+  writes the nodes whose records changed, and a mount reads the tree once.
 
-Moving the remaining trees onto the engine has been decided and is the next structural change. See
-section 16.
+A node's sealed header names its tree by a number, and an image refuses a node with another tree's.
 
 ### 3.6 Key records
 
@@ -220,7 +218,8 @@ chain into the root's message buffer, down one level per size-triggered flush, a
 - **Leaves:** about 59 inodes or 120 extents.
 - **Consolidation:** a writer that leaves the chain 8 deltas deep tries, inline and only if the locks are free,
   to fold it into a fresh root.
-- **Splits:** byte-balanced. There is no rightmost optimisation, so ascending inserts leave leaves half full.
+- **Splits:** byte-balanced, but for one: when the last key of the tree's rightmost leaf overfills it, the left leaf keeps
+  nine tenths. So ascending inserts leave leaves nine tenths full; other orders leave them half to two thirds full.
 - **Delete and merge:** after its drain, a commit merges each node it rewrites that is under a quarter full into an
   adjacent sibling when the pair fits in three quarters (an empty node folds into any sibling it fits), and a root
   left with one child gives way to it, so a tree's node count and height fall as its keys go. A merge writes its
@@ -300,9 +299,10 @@ dataset mutex read path.
 A commit proceeds in this order:
 
 1. Arm barrier deferral on each device, so `fsync` inside the commit only sets a flag.
-2. Commit the key schema, sweep the CAS, and commit each device's allocator and the allocator roots.
+2. Flush the key schema and sweep the CAS.
 3. Flush every dataset engine: deep-clone the resident tree, fold the chain, write dirty nodes bottom-up.
-4. Commit the dataset index, snapshot index, repair log and CAS index.
+4. Flush the dataset and snapshot indexes, the repair log and the CAS index; then each device's allocator, whose
+   sweep of freed runs takes the nodes the others left; and last the allocator roots.
 5. Compute the pool Merkle root and build the final uberblock. If it is content-identical to the last durable one,
    finish without writing anything.
 6. Write the **reservation uberblock**, which holds the old roots at a new generation.
@@ -350,12 +350,11 @@ read again per snapshot; there is no deduplication of the walk.
 |---|---|
 | Engine node writes, spill rewrites | O(dirty) |
 | Deep clone of every open engine's resident tree | O(resident), in RAM, every commit, even clean |
-| Allocator, allocator roots, dataset index, snapshot index, CAS index | O(all records in that tree), when dirty |
-| Key schema, repair log | One 128 KiB leaf, when dirty |
+| Allocators, allocator roots, dataset, snapshot and CAS indexes, key schema, repair log | O(changed records) in 16 KiB nodes |
 | Allocator statistics | O(allocator entries), in RAM, at least twice per commit |
 
-A minimal metadata commit writes about 236 KiB (*derived*): two uberblocks of four copies each, the bootstrap copy, the dataset index and
-one engine node. A data write adds at least 256 KiB for the allocator and its roots.
+A minimal metadata commit writes about 124 KiB (*derived*): two uberblocks of four copies each, the bootstrap copy, the dataset index and
+one engine node. A data write adds at least 32 KiB for the allocator and its roots.
 
 ---
 
@@ -377,11 +376,14 @@ within one history.
 early when a reserve finds nothing else, gated by the epochs and forced after 50 ms. A reader that meets a rewritten node
 heals through the Merkle gate.
 
-**A known weakness: free metadata space fragments.** Whole-tree stores need 8 adjacent 16 KiB nodes, while engine nodes take
-one at a time, and a snapshot delete returns scattered singles. In a Python model of a 256 GiB pool, writers therefore stop
-again soon after a delete with about a quarter of metadata space free but unusable: 1117, 733, 163 and 99 commits per cycle,
-stopping at 6, 6, 23 and 25% free. That model has not been confirmed on the real code. Moving the trees to the engine
-removes the cause, because nothing will need adjacent nodes (section 16).
+**Free metadata space does not fragment.** Every metadata tree reserves single 16 KiB nodes, so a free node is of use wherever it lies.
+(Before the seven indexes moved to the engine, each needed runs of 8 adjacent nodes, and a pool cut down by snapshot deletes stopped
+taking writes with a quarter of its metadata space free.)
+
+**Admission.** Before an operation changes anything, it claims the most the next commit can write for it, and it is refused with
+`ENOSPC` when device 0 does not hold that. An operation that adds metadata must also leave the nodes that a delete takes, of a file in any
+dataset or of a snapshot, so a full pool can always be cut down. No commit fails for space
+(`docs/reference/31-durability-commit.md`, 31.2.3).
 
 ---
 
@@ -394,7 +396,7 @@ removes the cause, because nothing will need adjacent nodes (section 16).
 | Uberblock | BLAKE3-256 self-checksum |
 | Bootstrap header and bitmap | BLAKE3 self-checksums |
 | Encrypted metadata node | BLAKE3-256 of the ciphertext, held in the parent; AEAD tag in the node |
-| Key schema, repair log | BLAKE3 self-checksum, recorded in the uberblock |
+| Key schema node | BLAKE3-256 of the plaintext, held in the parent; the root's in the uberblock |
 | Data extent | AEAD tag only |
 
 The **pool Merkle root** is BLAKE3-256 over the csums of the six live root trees, four retired zero slots and a public salt,
@@ -494,7 +496,7 @@ or move ciphertext or a wrapped key elsewhere.
 4. **Force nonce reuse.** Fork one image, by rollback or a plain file copy, and let both histories write: `(paddr, gen)` can repeat with different
    plaintext under the same key. AEGIS is not misuse-resistant. For this reason, **do not copy a Stratum volume, write to both copies and keep using
    both.** The pool metadata key cannot be rotated.
-5. **Rewrite anything keyless,** including the repair log, and deny service by corruption.
+5. **Rewrite anything keyless,** the uberblocks and the key schema, and deny service by corruption.
 
 **Out of scope:** a compromised live host, keys in RAM (most are not `mlock`ed, though they are wiped on close), plausible deniability, secure deletion
 (there is no TRIM, so superseded ciphertext remains), dishonest `fsync`, and side channels.
@@ -688,9 +690,8 @@ result.
 | Replicas per extent | 4 | Format | |
 | Metadata per pool | 7 GiB; 256 MiB unless `--bootstrap` is passed | Format | `ENOSPC` |
 | Inodes, upper bound | About 27M at 7 GiB; 966K at 256 MiB; 241K at 64 MiB, *derived*, with internal nodes ignored | Metadata space | `ENOSPC` |
-| Datasets plus clones | About 104, *derived*: the key schema is one 128 KiB leaf | Implementation | *By reading*, create succeeds and every later commit fails |
-| Allocator ranges | 9,391,788 per device, *derived* | Implementation | Commit fails and the filesystem wedges |
-| CAS chunks | 1,646,722, *derived* | Implementation | |
+| Datasets plus clones | What the 16 KiB nodes of their records and keys find room for | Metadata space | `ENOSPC` |
+| Allocator ranges, CAS chunks | What their 16 KiB nodes find room for | Metadata space | `ENOSPC` |
 | Dead list | 256 entries per tier per snapshot | Implementation | Space leaks silently |
 | Clone depth | 1 | Implementation | Refused |
 | Repair log | 2,048 entries | Implementation | Entry lost, repair still lands |
@@ -703,11 +704,7 @@ result.
 
 ### 16.2 Decided next
 
-**All trees on the engine.** The allocator, allocator roots, dataset, snapshot and CAS indexes, key schema and repair log move off the whole-tree store. Nothing then needs adjacent nodes, which removes
-the metadata fragmentation of section 7, the commit's whole-allocator rewrite, and the caps on allocator ranges and datasets. This is a format change, with no upgrade path (section 1). In the same model as section
-7 it reaches 1220, 773, 586, 453 commits per cycle and stops near 0% free, assuming trees shrink as records go, which they do: the engine merges (section 4), and dirent, xattr and inode removals delete their records.
-
-**Unbounded dead lists** arrive with it (section 10).
+**Unbounded dead lists** (section 10).
 
 ### 16.3 Known defects
 
@@ -750,7 +747,7 @@ The figures below are recorded in this repository. None states its build type, a
 | Reflink | 2,062 to 15,141 ns per extent, N=1 to 1024 | 2026-04-30, macOS, commit `d444ca2` plus an uncommitted bench |
 | Dedup ratio | 3.21 to 4.47 on a synthetic VM-image corpus (64 KiB chunks) | 2026-04-30, GCP e2-standard-4, commit `3ff8f77`. Not reachable from the shipped binary |
 
-**Structural expectations (analysis):** a large commit is dominated by rewriting the allocator (about 14 MiB at 113 allocator units, *derived*), and a small one by barriers. A read is fast once resident, since tree nodes stay in memory, though unbounded memory
+**Structural expectations (analysis):** a small commit is dominated by barriers. The allocator is no longer rewritten by a large one. A read is fast once resident, since tree nodes stay in memory, though unbounded memory
 growth is the other side of that. A mount slows with total metadata.
 
 ---

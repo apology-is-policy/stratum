@@ -4678,7 +4678,7 @@ STM_TEST(fs_migrate_to_cold_pending_reclaim_across_mount) {
     /* R51 P1-1 regression: P7-CAS-3's R50 P2-1 closure relies on
      * (a) auto-GC sweep ordered BEFORE alloc_commit so PENDING
      * entries persist in the alloc tree at refcount=0, AND (b)
-     * stm_alloc_load_tree_at REBUILDING pending_head from the
+     * stm_alloc_load REBUILDING pending_head from the
      * loaded tree's refcount=0 entries so the next sync_commit's
      * sweep can reclaim them.
      *
@@ -4701,7 +4701,7 @@ STM_TEST(fs_migrate_to_cold_pending_reclaim_across_mount) {
      * alloc_commit ran but didn't sweep (e.g., the refcount=0
      * entries are still on disk post-unmount). The simplest way:
      * verify after a SECOND mount + commit cycle, pending_blocks
-     * is 0 (all freed). If load_tree_at didn't rebuild
+     * is 0 (all freed). If the load didn't rebuild
      * pending_head, the cross-mount commit would be a no-op for
      * the tree-resident PENDING entries.
      *
@@ -4729,7 +4729,7 @@ STM_TEST(fs_migrate_to_cold_pending_reclaim_across_mount) {
     STM_ASSERT_OK(stm_fs_commit(fs));
     STM_ASSERT_OK(stm_fs_unmount(fs));
 
-    /* Remount + commit cycles. Each cycle's load_tree_at rebuilds
+    /* Remount + commit cycles. Each cycle's load rebuilds
      * pending_head from the tree's refcount=0 entries; each
      * commit's alloc_commit sweeps them (free_gen < new committed_
      * gen). After two full cycles, every PENDING(free_gen <= prior
@@ -4741,7 +4741,7 @@ STM_TEST(fs_migrate_to_cold_pending_reclaim_across_mount) {
     }
 
     /* Final remount: data_pending_blocks should be 0 — every
-     * PENDING reclaimed. Without the load_tree_at rebuild fix,
+     * PENDING reclaimed. Without that rebuild,
      * data_pending_blocks would NEVER decrement (sweep runs on an
      * empty pending_head), so on-disk refcount=0 entries leak
      * forever. */
@@ -5398,6 +5398,7 @@ STM_TEST(fs_snap_delete_releases_cold_dead) {
     /* Delete snap. caller derefs each cold hash. */
     uint64_t *freed_paddrs = NULL; size_t n_paddrs = 0;
     uint8_t  *freed_hashes = NULL; size_t n_hashes = 0;
+    raw_claim_snapshot_delete(fs, 64);
     STM_ASSERT_OK(stm_snapshot_delete(snap_idx, snap_id,
                                           &freed_paddrs, &n_paddrs,
                                           &freed_hashes, &n_hashes,
@@ -5603,6 +5604,7 @@ STM_TEST(fs_snap_intra_cow_shared_hash_no_leak) {
      * auto-GC at next commit reclaims everything. */
     uint64_t *freed_paddrs = NULL; size_t n_paddrs = 0;
     uint8_t  *freed_hashes = NULL; size_t n_hashes = 0;
+    raw_claim_snapshot_delete(fs, 64);
     STM_ASSERT_OK(stm_snapshot_delete(snap_idx, snap_id,
                                           &freed_paddrs, &n_paddrs,
                                           &freed_hashes, &n_hashes,
@@ -10832,6 +10834,7 @@ STM_TEST(snap_view_extent_sweep_blocked_by_snap_key_ref) {
     STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap_id, &freed_count));
     STM_ASSERT_OK(stm_fs_commit(fs));
     pruned = 99;
+    raw_claim_keys(fs, 1);
     STM_ASSERT_OK(stm_sync_keyschema_sweep(sync, 1, &pruned));
     STM_ASSERT_EQ(pruned, 1u);
     STM_ASSERT_ERR(stm_sync_get_dek(sync, 1, 0, dek), STM_ENOENT);
@@ -11503,6 +11506,7 @@ STM_TEST(fs_snaps_parent_readdir_lists_every_snapshot_after_a_mount)
         uint64_t id = 0, *f = NULL;
         uint8_t *c = NULL;
         size_t nf = 0, nc = 0;
+        raw_claim_snapshot_delete(fs, 0);
         STM_ASSERT_OK(stm_snapshot_create(sidx, 1, "pad", 0, 0, NULL, 0, &id));
         STM_ASSERT_EQ(id, i);
         STM_ASSERT_OK(stm_snapshot_delete(sidx, id, &f, &nf, &c, &nc, NULL,
@@ -13162,6 +13166,7 @@ static void o1_cold_entry_case(const char *name, int64_t put_back_delta)
     stm_cas_record cr;
     memset(&cr, 0, sizeof cr);
     STM_ASSERT_OK(stm_cas_lookup(cas, e.content_hash, &cr));
+    raw_claim_stores(fs, 0, 1, 0);
     for (uint32_t k = 0; k < cr.refcount; k++)
         STM_ASSERT_OK(stm_cas_deref(cas, e.content_hash));
     uint64_t pads[8];
@@ -13756,7 +13761,7 @@ STM_TEST(fs_mount_takes_a_noop_final_past_its_unreadable_successor) {
     STM_ASSERT_OK(stm_sb_label_read(d, 0u, (uint32_t)((n - 1u) % 63u), &pu));
     STM_ASSERT_EQ(memcmp(nu.ub_merkle_root, pu.ub_merkle_root,
                          sizeof nu.ub_merkle_root), 0);
-    STM_ASSERT_EQ(stm_load_le64(nu.ub_repair_log_root_gen), n);
+    STM_ASSERT_EQ(stm_load_le64(nu.ub_final_gen), n);
     stm_bdev_close(d);
     stm_sb_scan_refusal why;
     uint64_t mounted = 0;

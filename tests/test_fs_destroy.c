@@ -918,6 +918,8 @@ STM_TEST(fs_destroy_of_a_clone_whose_origin_holds_no_hold_is_refused)
     STM_ASSERT_OK(stm_fs_create_snapshot(fs, p.b, "s", 1, &snap));
     STM_ASSERT_OK(stm_fs_create_clone(fs, 1, "c", snap, &c));
     STM_ASSERT_OK(stm_fs_commit(fs));
+    const stm_sync_store_growth hold = { .snapshot_edits = 1u };
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &hold));
     STM_ASSERT_OK(stm_snapshot_release(stm_sync_snapshot_index(s), snap));
     stm_snapshot_entry se;
     STM_ASSERT_OK(stm_snapshot_lookup(stm_sync_snapshot_index(s), snap, &se));
@@ -1706,6 +1708,8 @@ static void ds_refail_case(const char *tag, int mode, stm_status *out_rc,
     STM_ASSERT(before >= 3u);
     pthread_t dt;
     bool started = false;
+    const stm_sync_store_growth gone = { .dataset_edits = 1u };
+    STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &gone));
     if (mode == DS_REFAIL_GONE)
         started = pthread_create(&dt, NULL, ds_refail_destroyer, &c) == 0;
     stm_extent_set_walk_hook_for_test(ds_refail_walk, &c);

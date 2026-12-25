@@ -85,6 +85,7 @@
 #ifndef STRATUM_V2_CAS_H
 #define STRATUM_V2_CAS_H
 
+#include <stratum/tree_image.h>
 #include <stratum/types.h>
 
 #ifdef __cplusplus
@@ -257,13 +258,12 @@ stm_status stm_cas_deref(stm_cas_index *idx,
  * to disk.
  *
  * R49 P2-2 (closed in P7-CAS-2 via auto-GC at sync_commit):
- * refcount=0 entries are silently excluded from the persisted btree
- * at commit time (`cas_build_btree_locked` skips them); the orphan-
+ * refcount=0 entries have no record on the disk; the orphan-
  * paddr risk on unmount-after-deref is closed by
  * `cas_auto_gc_sweep_locked` in `stm_sync_commit`, which walks the
  * in-RAM shadow for refcount=0 entries + calls this function +
  * routes the returned paddrs through `stm_alloc_free` BEFORE
- * `stm_cas_index_commit` serializes. Direct callers via
+ * `stm_cas_index_flush`. Direct callers via
  * `stm_sync_cas_index()` may still leak if they `_deref` to zero
  * outside the sync-layer migration / rehydrate path AND skip
  * `_gc + _alloc_free` themselves; the auto-GC sweep covers anything
@@ -304,8 +304,7 @@ stm_status stm_cas_lookup(const stm_cas_index *idx,
  * returns EDEADLK on reentry). The record pointer passed to the
  * callback is valid only for the callback's lifetime.
  *
- * Returns: STM_OK on completion, STM_EINVAL on bad args, STM_ENOMEM if
- * the temporary order index fails to allocate.
+ * Returns: STM_OK on completion, STM_EINVAL on bad args.
  */
 typedef bool (*stm_cas_iter_cb)(const stm_cas_record *r, void *ctx);
 
@@ -335,54 +334,50 @@ stm_status stm_cas_index_set_crypt_ctx(stm_cas_index *idx,
                                           const uint64_t device_uuid_0[2]);
 
 /*
- * Hydrate the index from on-disk state. Same semantics as
- * stm_extent_index_load_at — wipes existing in-RAM state, replaces with
- * on-disk contents, sets dirty=false on success.
+ * On the disk is one tree, the image of the entries that have a reference
+ * (tree_image.h), its keys the hashes.
  *
- * Returns STM_OK on full hydration; STM_ECORRUPT on Merkle mismatch or
- * malformed entries (zero hash, zero length, zero refcount, paddr
- * collision among loaded entries); STM_EBADTAG on AEAD failure;
- * STM_EINVAL on missing storage / crypt ctx.
+ * Fill the index from the tree at `root`, in place of everything it held. Where
+ * it fails the index keeps what it held, and nothing of it counts as written.
+ *
+ * STM_ECORRUPT for a node with another checksum, an entry that is malformed
+ * (zero hash, zero length, zero refcount) or a block in two replica sets;
+ * STM_EBADTAG for a node that does not decrypt; STM_EINVAL without storage or
+ * crypt context, or with no root.
  */
 STM_MUST_USE
-stm_status stm_cas_index_load_at(stm_cas_index *idx,
-                                    uint64_t root_paddr, uint64_t root_gen,
-                                    const uint8_t expected_csum[32]);
+stm_status stm_cas_index_load(stm_cas_index *idx,
+                                 const stm_tree_image_root *root);
 
-/*
- * Serialize current state, AEAD-encrypt, write a fresh root, free the
- * previous root's nodes (if any), return new (paddr, csum). Idempotent
- * when clean.
- */
+/* The index's part of a commit, in the steps tree_image.h has them. */
 STM_MUST_USE
-stm_status stm_cas_index_commit(stm_cas_index *idx,
-                                   uint64_t committed_gen,
-                                   uint64_t *out_root_paddr,
-                                   uint8_t out_root_csum[32]);
+stm_status stm_cas_index_flush(stm_cas_index *idx, uint64_t gen,
+                                  stm_tree_image_root *out);
+STM_MUST_USE
+stm_status stm_cas_index_finalize(stm_cas_index *idx);
+void stm_cas_index_abort(stm_cas_index *idx);
+void stm_cas_index_keep(stm_cas_index *idx, bool durable);
 
-/* The bytes the next serialization of the CAS store takes (its live
- * entries), and the size of one entry. */
+/* For the admission (stm_tree_image_measure), and the records no reference
+ * is left to, which the next commit's sweep takes out. */
 STM_MUST_USE
-stm_status stm_cas_index_store_bytes(stm_cas_index *idx, uint64_t *out_bytes,
-                                     uint64_t *out_entry_max);
-
-STM_MUST_USE
-stm_status stm_cas_index_get_root(const stm_cas_index *idx,
-                                     uint64_t *out_root_paddr,
-                                     uint8_t out_root_csum[32]);
-
-STM_MUST_USE
-stm_status stm_cas_index_get_gen(const stm_cas_index *idx,
-                                    uint64_t *out_root_gen);
+stm_status stm_cas_index_measure(stm_cas_index *idx, stm_tree_image_size *out,
+                                 uint64_t *out_unref);
 
 /* #791 mount reconcile: report every live bootstrap node the durable CAS index
- * tree occupies via `fn` (btree_store nodes, UNIT_BLOCKS). */
+ * tree occupies via `fn`. */
 STM_MUST_USE
 stm_status stm_cas_index_reconcile_mark(stm_cas_index *idx,
                                            stm_reconcile_mark_fn fn, void *ctx);
 
+/* Read the index's tree back from the device; STM_OK before the first commit. */
 STM_MUST_USE
 stm_status stm_cas_index_verify(const stm_cas_index *idx);
+
+/* Whether the durable tree is the image of what the index holds, for tests:
+ * stm_tree_image_check. */
+STM_MUST_USE
+stm_status stm_cas_index_check(stm_cas_index *idx, bool *out_same);
 
 #ifdef __cplusplus
 }

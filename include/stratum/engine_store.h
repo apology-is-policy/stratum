@@ -12,9 +12,7 @@
  * stm_bdev block device.
  *
  * STM_ENGINE_STORE_VT reserves at STM_BOOTSTRAP_NODE_BLOCKS (16 KiB)
- * granularity — one engine node per bootstrap node — NOT the 128-KiB
- * STM_BOOTSTRAP_UNIT_BLOCKS the legacy whole-tree-rebuild btree_store
- * consumers (inode / dirent / xattr / extent's *_STORE_VT) reserve.
+ * granularity, one engine node per bootstrap node.
  *
  * One STM_ENGINE_STORE_VT instance serves every engine-backed metadata
  * tree; the per-tree state is the stm_engine_store_ctx (a { bootstrap,

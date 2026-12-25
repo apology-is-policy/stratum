@@ -21,10 +21,8 @@
  * (see leaf.c). Only the payload format differs. The node size is a
  * per-call parameter (`buf_size`) since 9.6-impl-1b.
  *
- * Trees that never buffer (btree_store's flush-before-serialize
- * contract) use the legacy stm_btnode_internal_decode, which REJECTS a
- * nonzero n_buffer_used — fail-closed against a buffered node reaching
- * a reader that would silently ignore its messages (stale reads).
+ * A reader that asks for no messages uses stm_btnode_internal_decode, which
+ * REJECTS a nonzero n_buffer_used: passing over them would be a stale read.
  */
 
 #include <stratum/btnode.h>

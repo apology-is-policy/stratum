@@ -1024,8 +1024,8 @@ stm_status stm_pool_rejoin_device_locked(stm_pool *p, uint16_t device_id)
     if (!slot->bdev) return STM_ENODEV;
 
     /* The file data a flush of it lost reads as stale too: known, as the writes
-     * it missed are, and no commit fails for it from here on. The allocator's
-     * tree it may have lost is the next commit's to undo (stm_alloc_tree_undo). */
+     * it missed are, and no commit fails for it from here on. An allocator's
+     * tree it may have lost is one no commit landed with (stm_alloc_flush). */
     stm_bdev_flush_loss_known(slot->bdev);
     slot->state = STM_DEV_STATE_ONLINE;
     pool_rehash(p);

@@ -294,7 +294,7 @@ stm_status stm_fs_reserve(stm_fs *fs, uint64_t nblocks, uint64_t hint_paddr,
 
 /* Free (unref) a range at `paddr`. Caller supplies the current
  * commit gen as `free_gen`; the deferred-free spec sweeps the range
- * at the first commit with committed_gen > free_gen. */
+ * at the first commit with committed_gen > free_gen at the earliest. */
 STM_MUST_USE
 stm_status stm_fs_free(stm_fs *fs, uint64_t paddr, uint64_t free_gen);
 
@@ -2052,6 +2052,11 @@ stm_status stm_fs_create_snapshot(stm_fs *fs, uint64_t dataset_id,
  *   STM_EBUSY   — hold_count > 0, a long hold (a send's init walking
  *                 for the snapshot; stm_snapshot_long_hold) OR
  *                 clone-check cb reports a clone
+ *
+ * STM_ENOSPC, nothing changed: the metadata area is full and an older snapshot
+ * of the dataset is there. This one's lists would move to it and its record
+ * grow, and nothing would be freed. The dataset's oldest is always let go, and
+ * from it on the others.
  *
  * Refusals from FS_GUARD_WRITE:
  *   STM_EWEDGED — fs is wedged

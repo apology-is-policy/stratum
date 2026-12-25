@@ -1,22 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * Unit tests for the allocator-roots object (Phase 5 chunk P5-3b).
- *
- *   see include/stratum/alloc_roots.h for the surface.
- *   see docs/ARCHITECTURE.md section 6.1 for the design rationale.
- *
- * Coverage:
- *   - create + set + get + count + iter in-RAM.
- *   - Argument validation at set / get / set_crypt_ctx.
- *   - Commit + load round-trip via stm_bootstrap + stm_bdev.
- *   - Tamper detection at load_at (ciphertext flip ⇒ AEAD fail;
- *     csum flip ⇒ Merkle fail).
- *   - Idempotent commit (R14b-style): clean handle returns cached
- *     paddr + csum; consecutive commits with identical content
- *     produce byte-identical durable state.
- *   - stm_alloc_roots_verify smoke test.
+ * The allocator roots (alloc_roots.h): the records in memory, what a commit
+ * puts on the device and a load takes from it, and a record that says nothing
+ * sensible. How the image keeps up with its records, and what it does when a
+ * read or a write fails, is test_tree_image.c.
  */
-
 #include "tharness.h"
 
 #include <stratum/alloc_roots.h>
@@ -25,509 +13,373 @@
 #include <stratum/crypto.h>
 #include <stratum/pool.h>
 #include <stratum/super.h>
-#include <stratum/types.h>
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-/* ========================================================================= */
-/* Fixture.                                                                   */
-/* ========================================================================= */
+#define AR_DEVICE_BYTES     (UINT64_C(16) * 1024u * 1024u)
+#define AR_BOOTSTRAP_BYTES  (UINT64_C(8)  * 1024u * 1024u)
 
-#define TEST_DEVICE_BYTES      (UINT64_C(16) * 1024u * 1024u)
-#define TEST_BOOTSTRAP_BYTES   (UINT64_C(8)  * 1024u * 1024u)
-
-static const uint64_t POOL_UUID[2]   = { 0x1122334455667788ULL, 0x99aabbccddeeff00ULL };
-static const uint64_t DEVICE_UUID[2] = { 0xdeadbeefcafebabeULL, 0x0123456789abcdefULL };
-static const uint8_t  METADATA_KEY[32] = {
-    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-    0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
-    0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
-    0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
-};
-
-static char g_tmp_path[256];
-
-static void make_tmp(const char *tag)
-{
-    snprintf(g_tmp_path, sizeof g_tmp_path,
-             "%s/stm_v2_alloc_roots_%s_%d.bin", stm_test_dir(), tag, (int)getpid());
-    unlink(g_tmp_path);
-}
-
-static void open_fresh(stm_bdev **out_d, stm_bootstrap **out_b)
-{
-    stm_bdev_open_opts bo = stm_bdev_open_opts_default();
-    STM_ASSERT_OK(stm_bdev_open(g_tmp_path, &bo, out_d));
-    STM_ASSERT_OK(stm_bdev_resize(*out_d, TEST_DEVICE_BYTES));
-    STM_ASSERT_OK(stm_crypto_init());
-    STM_ASSERT_OK(stm_bootstrap_create(*out_d, POOL_UUID, DEVICE_UUID,
-                                         TEST_BOOTSTRAP_BYTES, out_b));
-}
-
-static void reopen(stm_bdev **out_d, stm_bootstrap **out_b)
-{
-    stm_bdev_open_opts bo = stm_bdev_open_opts_default();
-    STM_ASSERT_OK(stm_bdev_open(g_tmp_path, &bo, out_d));
-    STM_ASSERT_OK(stm_bootstrap_open(*out_d, out_b));
-}
-
-static void csum_pattern(uint8_t out[32], uint8_t base)
-{
-    for (size_t i = 0; i < 32; i++) out[i] = (uint8_t)(base + (uint8_t)i);
-}
-
-/* ========================================================================= */
-/* Construction + validation.                                                 */
-/* ========================================================================= */
-
-STM_TEST(alloc_roots_create_null_args_rejected) {
-    stm_alloc_roots *r = NULL;
-    STM_ASSERT_ERR(stm_alloc_roots_create(NULL, NULL, &r), STM_EINVAL);
-    STM_ASSERT(r == NULL);
-}
-
-STM_TEST(alloc_roots_set_validates_args) {
-    make_tmp("set_valid");
-    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
-    open_fresh(&d, &b);
-
-    stm_alloc_roots *r = NULL;
-    STM_ASSERT_OK(stm_alloc_roots_create(d, b, &r));
-    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r, METADATA_KEY,
-                                                   POOL_UUID, DEVICE_UUID));
-
-    uint8_t cs[32];
-    csum_pattern(cs, 0x10);
-
-    /* device_id >= STM_POOL_DEVICES_MAX rejected. */
-    STM_ASSERT_ERR(stm_alloc_roots_set(r, STM_POOL_DEVICES_MAX, 100, cs, 1u),
-                    STM_EINVAL);
-    /* paddr == 0 rejected (every real paddr is non-zero). */
-    STM_ASSERT_ERR(stm_alloc_roots_set(r, 0, 0, cs, 1u), STM_EINVAL);
-    /* csum NULL rejected. */
-    STM_ASSERT_ERR(stm_alloc_roots_set(r, 0, 100, NULL, 1u), STM_EINVAL);
-
-    stm_alloc_roots_close(r);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
-    unlink(g_tmp_path);
-}
-
-STM_TEST(alloc_roots_crypt_ctx_required) {
-    make_tmp("cryptreq");
-    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
-    open_fresh(&d, &b);
-
-    stm_alloc_roots *r = NULL;
-    STM_ASSERT_OK(stm_alloc_roots_create(d, b, &r));
-
-    uint64_t paddr = 0;
-    uint8_t  csum[32];
-    /* commit without crypt ctx: STM_EINVAL. */
-    STM_ASSERT_ERR(stm_alloc_roots_commit(r, 1u, &paddr, csum), STM_EINVAL);
-
-    /* load_at without crypt ctx: STM_EINVAL. */
-    uint8_t some_csum[32]; memset(some_csum, 0xab, 32);
-    STM_ASSERT_ERR(stm_alloc_roots_load_at(r, 100, 1, some_csum), STM_EINVAL);
-
-    stm_alloc_roots_close(r);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
-    unlink(g_tmp_path);
-}
-
-/* ========================================================================= */
-/* In-RAM state.                                                              */
-/* ========================================================================= */
-
-STM_TEST(alloc_roots_set_get_count) {
-    make_tmp("ram_set_get");
-    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
-    open_fresh(&d, &b);
-
-    stm_alloc_roots *r = NULL;
-    STM_ASSERT_OK(stm_alloc_roots_create(d, b, &r));
-    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r, METADATA_KEY,
-                                                   POOL_UUID, DEVICE_UUID));
-
-    STM_ASSERT_EQ(stm_alloc_roots_count(r), 0u);
-
-    uint8_t cs0[32], cs1[32], cs2[32];
-    csum_pattern(cs0, 0x10);
-    csum_pattern(cs1, 0x20);
-    csum_pattern(cs2, 0x30);
-
-    STM_ASSERT_OK(stm_alloc_roots_set(r, 0, 0x100, cs0, 1u));
-    STM_ASSERT_OK(stm_alloc_roots_set(r, 1, 0x200, cs1, 1u));
-    STM_ASSERT_OK(stm_alloc_roots_set(r, 2, 0x300, cs2, 1u));
-    STM_ASSERT_EQ(stm_alloc_roots_count(r), 3u);
-
-    /* get roundtrip. */
-    uint64_t p = 0; uint8_t got_cs[32];
-    STM_ASSERT_OK(stm_alloc_roots_get(r, 1, &p, got_cs, NULL));
-    STM_ASSERT_EQ(p, 0x200u);
-    STM_ASSERT_EQ(memcmp(got_cs, cs1, 32), 0);
-
-    /* replace existing entry: count stays. */
-    uint8_t cs1b[32];
-    csum_pattern(cs1b, 0x22);
-    STM_ASSERT_OK(stm_alloc_roots_set(r, 1, 0x250, cs1b, 1u));
-    STM_ASSERT_EQ(stm_alloc_roots_count(r), 3u);
-    STM_ASSERT_OK(stm_alloc_roots_get(r, 1, &p, got_cs, NULL));
-    STM_ASSERT_EQ(p, 0x250u);
-    STM_ASSERT_EQ(memcmp(got_cs, cs1b, 32), 0);
-
-    /* missing entry: STM_ENOENT. */
-    STM_ASSERT_ERR(stm_alloc_roots_get(r, 42, &p, got_cs, NULL), STM_ENOENT);
-
-    stm_alloc_roots_close(r);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
-    unlink(g_tmp_path);
-}
+static const uint64_t AR_POOL[2] = { 0x1122334455667788ULL, 0x99aabbccddeeff00ULL };
+static const uint64_t AR_DEV[2]  = { 0xdeadbeefcafebabeULL, 0x0123456789abcdefULL };
+static const uint8_t  AR_KEY[32] = { 0x61, 0x72, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 };
 
 typedef struct {
-    uint16_t seen_ids[4];
-    uint64_t seen_paddrs[4];
-    size_t   n;
-} iter_ctx;
+    stm_bdev        *d;
+    stm_bootstrap   *b;
+    stm_alloc_roots *r;
+    char             path[256];
+} ar_env;
 
-static int iter_collect(uint16_t device_id, uint64_t paddr,
-                          const uint8_t csum[32], uint64_t gen, void *ctx_)
+static void ar_open_key(ar_env *e, const uint8_t key[32])
 {
-    (void)csum; (void)gen;
-    iter_ctx *ic = ctx_;
-    if (ic->n >= 4) return 1;
-    ic->seen_ids[ic->n]    = device_id;
-    ic->seen_paddrs[ic->n] = paddr;
-    ic->n++;
-    return 0;
+    STM_ASSERT_OK(stm_alloc_roots_create(e->d, e->b, &e->r));
+    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(e->r, key, AR_POOL, AR_DEV));
 }
 
-STM_TEST(alloc_roots_iter_ordered) {
-    make_tmp("iter");
-    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
-    open_fresh(&d, &b);
-
-    stm_alloc_roots *r = NULL;
-    STM_ASSERT_OK(stm_alloc_roots_create(d, b, &r));
-    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r, METADATA_KEY,
-                                                   POOL_UUID, DEVICE_UUID));
-
-    uint8_t cs[32]; csum_pattern(cs, 0x50);
-    /* Insert out of order — iter should yield ascending by device_id. */
-    STM_ASSERT_OK(stm_alloc_roots_set(r, 3, 0x300, cs, 1u));
-    STM_ASSERT_OK(stm_alloc_roots_set(r, 0, 0x100, cs, 1u));
-    STM_ASSERT_OK(stm_alloc_roots_set(r, 1, 0x200, cs, 1u));
-
-    iter_ctx ic = { 0 };
-    STM_ASSERT_OK(stm_alloc_roots_iter(r, iter_collect, &ic));
-    STM_ASSERT_EQ(ic.n, 3u);
-    STM_ASSERT_EQ(ic.seen_ids[0], 0u);
-    STM_ASSERT_EQ(ic.seen_ids[1], 1u);
-    STM_ASSERT_EQ(ic.seen_ids[2], 3u);
-    STM_ASSERT_EQ(ic.seen_paddrs[0], 0x100u);
-    STM_ASSERT_EQ(ic.seen_paddrs[1], 0x200u);
-    STM_ASSERT_EQ(ic.seen_paddrs[2], 0x300u);
-
-    stm_alloc_roots_close(r);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
-    unlink(g_tmp_path);
+static void ar_new(ar_env *e, const char *tag)
+{
+    memset(e, 0, sizeof *e);
+    snprintf(e->path, sizeof e->path, "%s/stm_v2_alloc_roots_%s_%d.bin",
+             stm_test_dir(), tag, (int)getpid());
+    unlink(e->path);
+    stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+    STM_ASSERT_OK(stm_bdev_open(e->path, &bo, &e->d));
+    STM_ASSERT_OK(stm_bdev_resize(e->d, AR_DEVICE_BYTES));
+    STM_ASSERT_OK(stm_crypto_init());
+    STM_ASSERT_OK(stm_bootstrap_create(e->d, AR_POOL, AR_DEV, AR_BOOTSTRAP_BYTES,
+                                       &e->b));
+    ar_open_key(e, AR_KEY);
 }
 
-/* ========================================================================= */
-/* Persistence roundtrip.                                                     */
-/* ========================================================================= */
-
-STM_TEST(alloc_roots_commit_load_roundtrip) {
-    make_tmp("rt");
-    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
-    open_fresh(&d, &b);
-
-    stm_alloc_roots *r = NULL;
-    STM_ASSERT_OK(stm_alloc_roots_create(d, b, &r));
-    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r, METADATA_KEY,
-                                                   POOL_UUID, DEVICE_UUID));
-
-    uint8_t cs0[32], cs1[32];
-    csum_pattern(cs0, 0x10);
-    csum_pattern(cs1, 0x20);
-    /* Tree roots the pool does not own: this index only records them. */
-    STM_ASSERT_OK(stm_alloc_roots_set(r, 0, 0xf000, cs0, 1u));
-    STM_ASSERT_OK(stm_alloc_roots_set(r, 1, 0xf100, cs1, 1u));
-
-    uint64_t root_paddr = 0;
-    uint8_t  root_csum[32];
-    STM_ASSERT_OK(stm_alloc_roots_commit(r, 1u, &root_paddr, root_csum));
-    STM_ASSERT(root_paddr != 0);
-
-    /* After commit, get_root returns what we committed; get_gen = 1. */
-    uint64_t got_paddr = 0;
-    uint8_t  got_csum[32];
-    STM_ASSERT_OK(stm_alloc_roots_get_root(r, &got_paddr, got_csum));
-    STM_ASSERT_EQ(got_paddr, root_paddr);
-    STM_ASSERT_EQ(memcmp(got_csum, root_csum, 32), 0);
-
-    uint64_t got_gen = UINT64_MAX;
-    STM_ASSERT_OK(stm_alloc_roots_get_gen(r, &got_gen));
-    STM_ASSERT_EQ(got_gen, 1u);
-
-    /* Verify tamper-free scrub. */
-    STM_ASSERT_OK(stm_alloc_roots_verify(r));
-
-    stm_alloc_roots_close(r);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
-
-    /* Reopen + load_at on a fresh handle. */
-    reopen(&d, &b);
-    stm_alloc_roots *r2 = NULL;
-    STM_ASSERT_OK(stm_alloc_roots_open(d, b, &r2));
-    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r2, METADATA_KEY,
-                                                   POOL_UUID, DEVICE_UUID));
-    STM_ASSERT_OK(stm_alloc_roots_load_at(r2, root_paddr, 1u, root_csum));
-
-    STM_ASSERT_EQ(stm_alloc_roots_count(r2), 2u);
-
-    uint64_t p = 0; uint8_t cs[32];
-    STM_ASSERT_OK(stm_alloc_roots_get(r2, 0, &p, cs, NULL));
-    STM_ASSERT_EQ(p, 0xf000u);
-    STM_ASSERT_EQ(memcmp(cs, cs0, 32), 0);
-    STM_ASSERT_OK(stm_alloc_roots_get(r2, 1, &p, cs, NULL));
-    STM_ASSERT_EQ(p, 0xf100u);
-    STM_ASSERT_EQ(memcmp(cs, cs1, 32), 0);
-
-    stm_alloc_roots_close(r2);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
-    unlink(g_tmp_path);
+/* Another handle over the same device, as the next mount has it. */
+static void ar_again(ar_env *e, const uint8_t key[32])
+{
+    stm_alloc_roots_close(e->r);
+    stm_bootstrap_close(e->b);
+    stm_bdev_close(e->d);
+    stm_bdev_open_opts bo = stm_bdev_open_opts_default();
+    STM_ASSERT_OK(stm_bdev_open(e->path, &bo, &e->d));
+    STM_ASSERT_OK(stm_bootstrap_open(e->d, &e->b));
+    ar_open_key(e, key);
 }
 
-/* A removed entry is gone from the committed roots: the count drops, the
- * next commit emits a new root, and a reload has no entry for the device.
- * Removing it again answers STM_ENOENT and leaves the handle clean (the
- * next commit returns the same root); bad arguments STM_EINVAL. */
-STM_TEST(alloc_roots_remove_drops_the_entry) {
-    make_tmp("rm");
-    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
-    open_fresh(&d, &b);
-    stm_alloc_roots *r = NULL;
-    STM_ASSERT_OK(stm_alloc_roots_create(d, b, &r));
-    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r, METADATA_KEY,
-                                                   POOL_UUID, DEVICE_UUID));
-    uint8_t cs0[32], cs1[32];
-    csum_pattern(cs0, 0x10);
-    csum_pattern(cs1, 0x20);
-    STM_ASSERT_OK(stm_alloc_roots_set(r, 0, 0xf000, cs0, 1u));
-    STM_ASSERT_OK(stm_alloc_roots_set(r, 1, 0xf100, cs1, 1u));
-    uint64_t p1 = 0; uint8_t c1[32];
-    STM_ASSERT_OK(stm_alloc_roots_commit(r, 1u, &p1, c1));
+static void ar_end(ar_env *e)
+{
+    stm_alloc_roots_close(e->r);
+    stm_bootstrap_close(e->b);
+    stm_bdev_close(e->d);
+    unlink(e->path);
+}
 
+/* A root no pool owns: the index only records it. */
+static stm_tree_image_root ar_tree(uint32_t i)
+{
+    stm_tree_image_root t = { .paddr = 0xf000u + 0x100u * i, .gen = 1u + i % 5u };
+    for (size_t k = 0; k < sizeof t.csum; k++) t.csum[k] = (uint8_t)(i * 7u + k);
+    return t;
+}
+
+static bool ar_same(const stm_tree_image_root *a, const stm_tree_image_root *b)
+{
+    return a->paddr == b->paddr && a->gen == b->gen &&
+           memcmp(a->csum, b->csum, sizeof a->csum) == 0;
+}
+
+static void ar_put(ar_env *e, uint32_t id, uint32_t i)
+{
+    stm_tree_image_root t = ar_tree(i);
+    STM_ASSERT_OK(stm_alloc_roots_set(e->r, (uint16_t)id, &t));
+}
+
+static void ar_want(ar_env *e, uint32_t id, uint32_t i)
+{
+    stm_tree_image_root t = ar_tree(i), got;
+    STM_ASSERT_OK(stm_alloc_roots_get(e->r, (uint16_t)id, &got));
+    STM_ASSERT_TRUE(ar_same(&got, &t));
+}
+
+/* A commit that lands: the pool's bootstrap first, as sync has it. */
+static stm_tree_image_root ar_land(ar_env *e, uint64_t gen)
+{
+    stm_tree_image_root root;
+    STM_ASSERT_OK(stm_alloc_roots_flush(e->r, gen, &root));
+    STM_ASSERT_OK(stm_bootstrap_commit(e->b, gen));
+    STM_ASSERT_OK(stm_alloc_roots_finalize(e->r));
+    return root;
+}
+
+static uint64_t ar_held(const ar_env *e)
+{
+    stm_bootstrap_stats st;
+    STM_ASSERT_OK(stm_bootstrap_stats_get(e->b, &st));
+    return st.allocated_nodes - st.pending_nodes;
+}
+
+STM_TEST(alloc_roots_refuse_bad_arguments) {
+    ar_env e;
+    ar_new(&e, "args");
+    stm_alloc_roots *r = NULL;
+    stm_tree_image_root t = ar_tree(1), none = { 0 }, out;
+    STM_ASSERT_ERR(stm_alloc_roots_create(NULL, e.b, &r), STM_EINVAL);
+    STM_ASSERT_ERR(stm_alloc_roots_create(e.d, NULL, &r), STM_EINVAL);
+    STM_ASSERT(r == NULL);
+    STM_ASSERT_ERR(stm_alloc_roots_set(e.r, STM_POOL_DEVICES_MAX, &t), STM_EINVAL);
+    STM_ASSERT_ERR(stm_alloc_roots_set(e.r, 0, &none), STM_EINVAL);
+    STM_ASSERT_ERR(stm_alloc_roots_set(e.r, 0, NULL), STM_EINVAL);
     STM_ASSERT_ERR(stm_alloc_roots_remove(NULL, 1), STM_EINVAL);
-    STM_ASSERT_ERR(stm_alloc_roots_remove(r, STM_POOL_DEVICES_MAX), STM_EINVAL);
-    STM_ASSERT_OK(stm_alloc_roots_remove(r, 1));
-    STM_ASSERT_EQ(stm_alloc_roots_count(r), 1u);
-    uint64_t gone = 0;
-    STM_ASSERT_ERR(stm_alloc_roots_get(r, 1, &gone, NULL, NULL), STM_ENOENT);
-    uint64_t p2 = 0; uint8_t c2[32];
-    STM_ASSERT_OK(stm_alloc_roots_commit(r, 2u, &p2, c2));
-    STM_ASSERT(p2 != p1);
+    STM_ASSERT_ERR(stm_alloc_roots_remove(e.r, STM_POOL_DEVICES_MAX), STM_EINVAL);
+    STM_ASSERT_ERR(stm_alloc_roots_get(e.r, STM_POOL_DEVICES_MAX, &out), STM_EINVAL);
+    STM_ASSERT_ERR(stm_alloc_roots_load(e.r, &none), STM_EINVAL);
+    STM_ASSERT_EQ(stm_alloc_roots_count(e.r), 0u);
 
-    STM_ASSERT_ERR(stm_alloc_roots_remove(r, 1), STM_ENOENT);
-    uint64_t p3 = 0; uint8_t c3[32];
-    STM_ASSERT_OK(stm_alloc_roots_commit(r, 3u, &p3, c3));
-    STM_ASSERT_EQ(p3, p2);
-    STM_ASSERT_EQ(memcmp(c3, c2, 32), 0);
-
+    /* Without the key: nothing is read, written or reckoned. */
+    STM_ASSERT_OK(stm_alloc_roots_create(e.d, e.b, &r));
+    STM_ASSERT_ERR(stm_alloc_roots_load(r, &t), STM_EINVAL);
+    STM_ASSERT_ERR(stm_alloc_roots_flush(r, 1, &out), STM_EINVAL);
+    STM_ASSERT_ERR(stm_alloc_roots_verify(r), STM_EINVAL);
+    stm_tree_image_size z;
+    STM_ASSERT_ERR(stm_alloc_roots_measure(r, &z), STM_EINVAL);
     stm_alloc_roots_close(r);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
-    reopen(&d, &b);
-    stm_alloc_roots *r2 = NULL;
-    STM_ASSERT_OK(stm_alloc_roots_open(d, b, &r2));
-    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r2, METADATA_KEY,
-                                                   POOL_UUID, DEVICE_UUID));
-    STM_ASSERT_OK(stm_alloc_roots_load_at(r2, p2, 2u, c2));
-    STM_ASSERT_EQ(stm_alloc_roots_count(r2), 1u);
-    uint64_t p = 0; uint8_t cs[32];
-    STM_ASSERT_OK(stm_alloc_roots_get(r2, 0, &p, cs, NULL));
-    STM_ASSERT_EQ(p, 0xf000u);
-    STM_ASSERT_ERR(stm_alloc_roots_get(r2, 1, &p, NULL, NULL), STM_ENOENT);
-    stm_alloc_roots_close(r2);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
-    unlink(g_tmp_path);
+    ar_end(&e);
 }
 
-/* ========================================================================= */
-/* Idempotency (R14b-style).                                                  */
-/* ========================================================================= */
-
-STM_TEST(alloc_roots_commit_is_idempotent_on_clean) {
-    make_tmp("idem");
-    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
-    open_fresh(&d, &b);
-
-    stm_alloc_roots *r = NULL;
-    STM_ASSERT_OK(stm_alloc_roots_create(d, b, &r));
-    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r, METADATA_KEY,
-                                                   POOL_UUID, DEVICE_UUID));
-    uint8_t cs[32]; csum_pattern(cs, 0x10);
-    STM_ASSERT_OK(stm_alloc_roots_set(r, 0, 0xf000, cs, 1u));
-
-    /* First commit persists. */
-    uint64_t paddr1 = 0; uint8_t csum1[32];
-    STM_ASSERT_OK(stm_alloc_roots_commit(r, 1u, &paddr1, csum1));
-    STM_ASSERT(paddr1 != 0);
-
-    /* Second commit at a HIGHER gen without any mutation — must
-     * short-circuit: return the SAME (paddr, csum) as the first.
-     * This preserves byte-identical UB content across retries
-     * (quorum.tla ContentQuorumAtGen under IdempotentRetry=TRUE). */
-    uint64_t paddr2 = 0; uint8_t csum2[32];
-    STM_ASSERT_OK(stm_alloc_roots_commit(r, 2u, &paddr2, csum2));
-    STM_ASSERT_EQ(paddr2, paddr1);
-    STM_ASSERT_EQ(memcmp(csum2, csum1, 32), 0);
-
-    /* Setting the same entry again (unchanged values) must also NOT
-     * dirty the handle — this is the path sync_commit hits on retry
-     * when every per-device alloc_commit returns its cached values. */
-    STM_ASSERT_OK(stm_alloc_roots_set(r, 0, 0xf000, cs, 1u));
-    uint64_t paddr3 = 0; uint8_t csum3[32];
-    STM_ASSERT_OK(stm_alloc_roots_commit(r, 3u, &paddr3, csum3));
-    STM_ASSERT_EQ(paddr3, paddr1);
-    STM_ASSERT_EQ(memcmp(csum3, csum1, 32), 0);
-
-    /* Changing an entry dirties — next commit emits a NEW paddr. */
-    uint8_t cs_new[32]; csum_pattern(cs_new, 0x99);
-    STM_ASSERT_OK(stm_alloc_roots_set(r, 0, 0xf000, cs_new, 1u));
-    uint64_t paddr4 = 0; uint8_t csum4[32];
-    STM_ASSERT_OK(stm_alloc_roots_commit(r, 4u, &paddr4, csum4));
-    STM_ASSERT(paddr4 != paddr1);
-
-    stm_alloc_roots_close(r);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
-    unlink(g_tmp_path);
+STM_TEST(alloc_roots_keep_a_record_a_device) {
+    ar_env e;
+    ar_new(&e, "records");
+    ar_put(&e, 0, 10);
+    ar_put(&e, 2, 12);
+    ar_put(&e, 1, 11);
+    STM_ASSERT_EQ(stm_alloc_roots_count(e.r), 3u);
+    ar_want(&e, 1, 11);
+    ar_put(&e, 1, 21);
+    STM_ASSERT_EQ(stm_alloc_roots_count(e.r), 3u);
+    ar_want(&e, 0, 10);
+    ar_want(&e, 1, 21);
+    ar_want(&e, 2, 12);
+    STM_ASSERT_ERR(stm_alloc_roots_get(e.r, 42, NULL), STM_ENOENT);
+    STM_ASSERT_OK(stm_alloc_roots_get(e.r, 2, NULL));
+    STM_ASSERT_OK(stm_alloc_roots_remove(e.r, 2));
+    STM_ASSERT_ERR(stm_alloc_roots_get(e.r, 2, NULL), STM_ENOENT);
+    STM_ASSERT_ERR(stm_alloc_roots_remove(e.r, 2), STM_ENOENT);
+    STM_ASSERT_EQ(stm_alloc_roots_count(e.r), 2u);
+    ar_end(&e);
 }
 
-/* ========================================================================= */
-/* Tamper detection at load_at.                                               */
-/* ========================================================================= */
+/* A pool of every size: what one commit wrote the next mount reads, every
+ * field of it, and no commit takes more nodes than was reckoned. */
+STM_TEST(alloc_roots_come_back_at_the_next_mount) {
+    ar_env e;
+    ar_new(&e, "back");
+    for (uint32_t n = 1; n <= STM_POOL_DEVICES_MAX; n++) {
+        stm_tree_image_size z;
+        STM_ASSERT_OK(stm_alloc_roots_measure(e.r, &z));
+        const uint64_t bound = stm_tree_image_size_bound(
+            &z, &(stm_tree_image_claim){ .adds = 2 });
+        const uint64_t before = ar_held(&e);
+        ar_put(&e, n - 1u, n);
+        ar_put(&e, n / 2u, 100u + n);
+        stm_tree_image_root root;
+        STM_ASSERT_OK(stm_alloc_roots_flush(e.r, 2u * n, &root));
+        STM_ASSERT_TRUE(ar_held(&e) - before <= bound);
+        stm_alloc_roots_abort(e.r);
+        root = ar_land(&e, 2u * n + 1u);
+        STM_ASSERT_EQ(root.gen, 2u * n + 1u);
+        STM_ASSERT_OK(stm_alloc_roots_verify(e.r));
 
-STM_TEST(alloc_roots_load_at_wrong_csum_rejected) {
-    make_tmp("tamper_csum");
-    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
-    open_fresh(&d, &b);
-
-    stm_alloc_roots *r = NULL;
-    STM_ASSERT_OK(stm_alloc_roots_create(d, b, &r));
-    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r, METADATA_KEY,
-                                                   POOL_UUID, DEVICE_UUID));
-    uint8_t cs[32]; csum_pattern(cs, 0x10);
-    STM_ASSERT_OK(stm_alloc_roots_set(r, 0, 0xf000, cs, 1u));
-
-    uint64_t paddr = 0; uint8_t csum[32];
-    STM_ASSERT_OK(stm_alloc_roots_commit(r, 1u, &paddr, csum));
-
-    stm_alloc_roots_close(r);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
-
-    /* Reopen and try to load with a WRONG csum — Merkle check fails
-     * fail-fast, never reaching AEAD. */
-    reopen(&d, &b);
-    stm_alloc_roots *r2 = NULL;
-    STM_ASSERT_OK(stm_alloc_roots_open(d, b, &r2));
-    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r2, METADATA_KEY,
-                                                   POOL_UUID, DEVICE_UUID));
-    uint8_t wrong_csum[32];
-    memcpy(wrong_csum, csum, 32);
-    wrong_csum[0] ^= 0x01;
-    STM_ASSERT_ERR(stm_alloc_roots_load_at(r2, paddr, 1u, wrong_csum),
-                    STM_ECORRUPT);
-
-    stm_alloc_roots_close(r2);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
-    unlink(g_tmp_path);
+        stm_tree_image_root all[STM_POOL_DEVICES_MAX], got;
+        for (uint32_t id = 0; id < n; id++)
+            STM_ASSERT_OK(stm_alloc_roots_get(e.r, (uint16_t)id, &all[id]));
+        ar_again(&e, AR_KEY);
+        STM_ASSERT_OK(stm_alloc_roots_load(e.r, &root));
+        STM_ASSERT_EQ(stm_alloc_roots_count(e.r), n);
+        for (uint32_t id = 0; id < n; id++) {
+            STM_ASSERT_OK(stm_alloc_roots_get(e.r, (uint16_t)id, &got));
+            STM_ASSERT_TRUE(ar_same(&got, &all[id]));
+        }
+    }
+    ar_end(&e);
 }
 
-STM_TEST(alloc_roots_load_at_wrong_key_rejected) {
-    make_tmp("tamper_key");
-    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
-    open_fresh(&d, &b);
+STM_TEST(alloc_roots_write_only_a_change) {
+    ar_env e;
+    ar_new(&e, "clean");
+    ar_put(&e, 0, 1);
+    ar_put(&e, 1, 2);
+    const stm_tree_image_root one = ar_land(&e, 1);
 
-    stm_alloc_roots *r = NULL;
-    STM_ASSERT_OK(stm_alloc_roots_create(d, b, &r));
-    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r, METADATA_KEY,
-                                                   POOL_UUID, DEVICE_UUID));
-    uint8_t cs[32]; csum_pattern(cs, 0x10);
-    STM_ASSERT_OK(stm_alloc_roots_set(r, 0, 0xf000, cs, 1u));
+    /* The same roots again, as a commit that found every allocator clean. */
+    ar_put(&e, 0, 1);
+    ar_put(&e, 1, 2);
+    stm_tree_image_root root = ar_land(&e, 3);
+    STM_ASSERT_TRUE(ar_same(&root, &one));
 
-    uint64_t paddr = 0; uint8_t csum[32];
-    STM_ASSERT_OK(stm_alloc_roots_commit(r, 1u, &paddr, csum));
-
-    stm_alloc_roots_close(r);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
-
-    /* Reopen with a DIFFERENT key — Merkle passes (csum matches),
-     * but AEAD decrypt fails STM_EBADTAG. */
-    reopen(&d, &b);
-    stm_alloc_roots *r2 = NULL;
-    STM_ASSERT_OK(stm_alloc_roots_open(d, b, &r2));
-    uint8_t wrong_key[32];
-    memcpy(wrong_key, METADATA_KEY, 32);
-    wrong_key[0] ^= 0x01;
-    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r2, wrong_key,
-                                                   POOL_UUID, DEVICE_UUID));
-    STM_ASSERT_ERR(stm_alloc_roots_load_at(r2, paddr, 1u, csum),
-                    STM_EBADTAG);
-
-    stm_alloc_roots_close(r2);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
-    unlink(g_tmp_path);
+    /* Each field counts. */
+    for (uint32_t f = 0; f < 3u; f++) {
+        stm_tree_image_root t;
+        STM_ASSERT_OK(stm_alloc_roots_get(e.r, 1, &t));
+        if (f == 0) t.paddr++;
+        if (f == 1) t.gen++;
+        if (f == 2) t.csum[31] ^= 1u;
+        STM_ASSERT_OK(stm_alloc_roots_set(e.r, 1, &t));
+        const stm_tree_image_root next = ar_land(&e, 5u + 2u * f);
+        STM_ASSERT_FALSE(ar_same(&next, &root));
+        root = next;
+        stm_tree_image_root got;
+        ar_again(&e, AR_KEY);
+        STM_ASSERT_OK(stm_alloc_roots_load(e.r, &root));
+        STM_ASSERT_OK(stm_alloc_roots_get(e.r, 1, &got));
+        STM_ASSERT_TRUE(ar_same(&got, &t));
+    }
+    ar_end(&e);
 }
 
-STM_TEST(alloc_roots_load_at_wrong_gen_rejected) {
-    make_tmp("tamper_gen");
-    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
-    open_fresh(&d, &b);
+/* A device that left is gone from the disk too, and while the commit has not
+ * landed the tree with it still reads. */
+STM_TEST(alloc_roots_forget_a_device_that_left) {
+    ar_env e;
+    ar_new(&e, "left");
+    ar_put(&e, 0, 1);
+    ar_put(&e, 1, 2);
+    const stm_tree_image_root both = ar_land(&e, 1);
+    STM_ASSERT_OK(stm_alloc_roots_remove(e.r, 1));
+    stm_tree_image_root root;
+    STM_ASSERT_OK(stm_alloc_roots_flush(e.r, 3, &root));
+    stm_alloc_roots_abort(e.r);
+    STM_ASSERT_OK(stm_alloc_roots_verify(e.r));
+    ar_again(&e, AR_KEY);
+    STM_ASSERT_OK(stm_alloc_roots_load(e.r, &both));
+    STM_ASSERT_EQ(stm_alloc_roots_count(e.r), 2u);
 
-    stm_alloc_roots *r = NULL;
-    STM_ASSERT_OK(stm_alloc_roots_create(d, b, &r));
-    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r, METADATA_KEY,
-                                                   POOL_UUID, DEVICE_UUID));
-    uint8_t cs[32]; csum_pattern(cs, 0x10);
-    STM_ASSERT_OK(stm_alloc_roots_set(r, 0, 0xf000, cs, 1u));
+    STM_ASSERT_OK(stm_alloc_roots_remove(e.r, 1));
+    STM_ASSERT_OK(stm_alloc_roots_flush(e.r, 3, &root));
+    stm_alloc_roots_abort(e.r);
+    STM_ASSERT_EQ(stm_alloc_roots_count(e.r), 1u);
+    root = ar_land(&e, 3);                      /* it is still due */
+    ar_again(&e, AR_KEY);
+    STM_ASSERT_OK(stm_alloc_roots_load(e.r, &root));
+    STM_ASSERT_EQ(stm_alloc_roots_count(e.r), 1u);
+    ar_want(&e, 0, 1);
+    ar_end(&e);
+}
 
-    uint64_t paddr = 0; uint8_t csum[32];
-    STM_ASSERT_OK(stm_alloc_roots_commit(r, 1u, &paddr, csum));
+/* What does not check out leaves the index as it was, with everything to
+ * write. */
+STM_TEST(alloc_roots_refuse_a_tree_that_is_not_theirs) {
+    ar_env e;
+    ar_new(&e, "wrong");
+    ar_put(&e, 0, 1);
+    const stm_tree_image_root root = ar_land(&e, 1);
+    ar_again(&e, AR_KEY);
+    ar_put(&e, 5, 6);
 
-    stm_alloc_roots_close(r);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
+    stm_tree_image_root bad = root;
+    bad.csum[0] ^= 1u;
+    STM_ASSERT_ERR(stm_alloc_roots_load(e.r, &bad), STM_ECORRUPT);
+    bad = root;
+    bad.gen = 7;
+    STM_ASSERT_ERR(stm_alloc_roots_load(e.r, &bad), STM_EBADTAG);
+    STM_ASSERT_EQ(stm_alloc_roots_count(e.r), 1u);
+    ar_want(&e, 5, 6);
+    const stm_tree_image_root mine = ar_land(&e, 9);
+    ar_again(&e, AR_KEY);
+    STM_ASSERT_OK(stm_alloc_roots_load(e.r, &mine));
+    STM_ASSERT_EQ(stm_alloc_roots_count(e.r), 1u);
+    ar_want(&e, 5, 6);
 
-    /* Reopen and load with wrong gen (AEAD nonce includes gen) — tag
-     * mismatch. */
-    reopen(&d, &b);
-    stm_alloc_roots *r2 = NULL;
-    STM_ASSERT_OK(stm_alloc_roots_open(d, b, &r2));
-    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r2, METADATA_KEY,
-                                                   POOL_UUID, DEVICE_UUID));
-    STM_ASSERT_ERR(stm_alloc_roots_load_at(r2, paddr, /*wrong gen*/ 7u, csum),
-                    STM_EBADTAG);
+    uint8_t other[32];
+    memcpy(other, AR_KEY, sizeof other);
+    other[0] ^= 1u;
+    ar_again(&e, other);
+    STM_ASSERT_ERR(stm_alloc_roots_load(e.r, &root), STM_EBADTAG);
+    ar_end(&e);
+}
 
-    stm_alloc_roots_close(r2);
-    stm_bootstrap_close(b);
-    stm_bdev_close(d);
-    unlink(g_tmp_path);
+/* ---- Records nobody should have written. ---------------------------------- */
+
+typedef struct {
+    uint8_t key[4];
+    uint8_t val[64];
+    size_t  key_len;
+    size_t  len;
+    bool    after_a_good_one;
+} ar_forged;
+
+static const uint8_t AR_GOOD_KEY[2] = { 0, 2 };
+static const uint8_t AR_GOOD_VAL[48] = { 0x20, [40] = 1 };
+
+static stm_status forged_record(void *owner, const uint8_t *key,
+                                const void **out, size_t *out_len)
+{
+    const ar_forged *f = owner;
+    if (f->after_a_good_one && memcmp(key, AR_GOOD_KEY, 2) == 0) {
+        *out = AR_GOOD_VAL;
+        *out_len = sizeof AR_GOOD_VAL;
+        return STM_OK;
+    }
+    *out = f->val;
+    *out_len = f->len;
+    return STM_OK;
+}
+static stm_status forged_each(void *owner,
+                              stm_status (*put)(void *ctx, const uint8_t *key),
+                              void *ctx)
+{
+    const ar_forged *f = owner;
+    stm_status s = f->after_a_good_one ? put(ctx, AR_GOOD_KEY) : STM_OK;
+    return s == STM_OK ? put(ctx, f->key) : s;
+}
+static uint64_t forged_count(void *owner)
+{
+    return 1u + ((const ar_forged *)owner)->after_a_good_one;
+}
+
+STM_TEST(alloc_roots_refuse_a_record_that_says_nothing_sensible) {
+    ar_env e;
+    ar_new(&e, "forged");
+    for (uint32_t leg = 0; leg < 7u; leg++) {
+        ar_forged f = { .key = { 0, 3 }, .key_len = 2, .len = 48 };
+        f.val[0]  = 0x10;                       /* paddr */
+        f.val[40] = 1;                          /* gen */
+        switch (leg) {
+            case 0: break;                      /* a good one */
+            case 1: f.val[0] = 0; break;        /* no root */
+            case 2: f.len = 47; break;
+            case 3: f.len = 49; break;
+            case 4: f.key[1] = STM_POOL_DEVICES_MAX; break;
+            case 5: f.key_len = 3; break;
+            default: f.val[0] = 0; f.after_a_good_one = true; break;
+        }
+        const stm_tree_image_source src = {
+            .key_len = f.key_len, .record = forged_record, .each = forged_each,
+            .count = forged_count,
+        };
+        stm_btree_crypt_ctx cx = { .metadata_key = AR_KEY };
+        memcpy(cx.pool_uuid, AR_POOL, sizeof cx.pool_uuid);
+        memcpy(cx.device_uuid, AR_DEV, sizeof cx.device_uuid);
+        stm_tree_image im;
+        stm_tree_image_root root, got;
+        stm_tree_image_init(&im, &src, &f, STM_TREE_IMAGE_ID_ALLOC_ROOTS);
+        stm_tree_image_place(&im, e.b, e.d, 0, &cx);
+        STM_ASSERT_OK(stm_tree_image_flush(&im, 1u + leg, &root));
+        STM_ASSERT_OK(stm_tree_image_finalize(&im));
+        stm_tree_image_close(&im);
+
+        stm_alloc_roots *r = NULL;
+        STM_ASSERT_OK(stm_alloc_roots_create(e.d, e.b, &r));
+        STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r, AR_KEY, AR_POOL, AR_DEV));
+        stm_status s = stm_alloc_roots_load(r, &root);
+        STM_ASSERT_EQ(s, leg == 0 ? STM_OK : STM_ECORRUPT);
+        STM_ASSERT_EQ(stm_alloc_roots_count(r), leg == 0 ? 1u : 0u);
+        if (leg == 0) {
+            STM_ASSERT_OK(stm_alloc_roots_get(r, 3, &got));
+            STM_ASSERT_EQ(got.paddr, 0x10u);
+            STM_ASSERT_EQ(got.gen, 1u);
+        }
+        stm_alloc_roots_close(r);
+    }
+    ar_end(&e);
 }
 
 STM_TEST_MAIN("alloc_roots")

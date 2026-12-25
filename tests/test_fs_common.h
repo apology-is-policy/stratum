@@ -69,10 +69,11 @@ void raw_claim_stores(stm_fs *fs, uint64_t pieces, uint64_t drops,
 
 /* raw_claim_keys: admit `n` dataset keys a test rotates in behind the fs. */
 void raw_claim_keys(stm_fs *fs, uint64_t n);
+void raw_claim_snapshot_delete(stm_fs *fs, uint64_t drops);
 
-/* raw_claim_dead_entries: admit `n` node entries a test appends to a
- * snapshot's dead list behind the fs (one superseded engine node each). */
-void raw_claim_dead_entries(stm_fs *fs, uint64_t n);
+/* raw_claim_dead_entries: admit what a test appends to one snapshot's lists
+ * behind the fs: its record gets longer. */
+void raw_claim_dead_entries(stm_fs *fs);
 
 /*
  * raw_truncate: stm_sync_truncate behind the fs, admitting first a delete
@@ -81,6 +82,11 @@ void raw_claim_dead_entries(stm_fs *fs, uint64_t n);
  */
 stm_status raw_truncate(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t size,
                         bool *out_changed);
+
+/* After an op answered STM_ENOSPC: it was the metadata area that had no room,
+ * not the data. A pool too small on the data side meets that wall first, and
+ * the test then says nothing about the area. */
+void assert_metadata_full(stm_fs *fs);
 
 /* raw_claim_dir_drop: admit the deletes stm_dirent_drop_for_dir of `dir`
  * is about to take, one a record it holds. */

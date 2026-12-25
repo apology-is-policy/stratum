@@ -1516,6 +1516,30 @@ static void dsp_reopen(stm_bdev **out_d, stm_bootstrap **out_b) {
     STM_ASSERT_OK(stm_bootstrap_open(*out_d, out_b));
 }
 
+/* A commit of the index alone, with every record compared after it. */
+static stm_status dsp_commit(stm_dataset_index *idx, uint64_t gen,
+                             uint64_t *paddr, uint8_t csum[32])
+{
+    stm_tree_image_root root;
+    stm_status s = stm_dataset_index_flush(idx, gen, &root);
+    if (s == STM_OK) s = stm_dataset_index_finalize(idx);
+    if (s != STM_OK) return s;
+    bool same = false;
+    STM_ASSERT_OK(stm_dataset_index_check(idx, &same));
+    STM_ASSERT_TRUE(same);
+    *paddr = root.paddr;
+    memcpy(csum, root.csum, 32);
+    return STM_OK;
+}
+
+static stm_status dsp_load(stm_dataset_index *idx, uint64_t paddr, uint64_t gen,
+                           const uint8_t csum[32])
+{
+    stm_tree_image_root root = { .paddr = paddr, .gen = gen };
+    memcpy(root.csum, csum, 32);
+    return stm_dataset_index_load(idx, &root);
+}
+
 STM_TEST(dataset_persist_set_storage_required_for_commit) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
@@ -1525,7 +1549,7 @@ STM_TEST(dataset_persist_set_storage_required_for_commit) {
 
     /* Without storage bound, commit refuses. */
     uint64_t paddr = 0; uint8_t cs[32];
-    STM_ASSERT_ERR(stm_dataset_index_commit(idx, 1u, &paddr, cs), STM_EINVAL);
+    STM_ASSERT_ERR(dsp_commit(idx, 1u, &paddr, cs), STM_EINVAL);
 
     stm_dataset_index_close(idx);
 }
@@ -1541,7 +1565,7 @@ STM_TEST(dataset_persist_set_crypt_ctx_required_for_commit) {
 
     /* Without crypt_ctx, commit refuses. */
     uint64_t paddr = 0; uint8_t cs[32];
-    STM_ASSERT_ERR(stm_dataset_index_commit(idx, 1u, &paddr, cs), STM_EINVAL);
+    STM_ASSERT_ERR(dsp_commit(idx, 1u, &paddr, cs), STM_EINVAL);
 
     stm_dataset_index_close(idx);
     stm_bootstrap_close(b);
@@ -1594,12 +1618,8 @@ STM_TEST(dataset_persist_commit_load_roundtrip) {
     /* Commit. */
     uint64_t root_paddr = 0;
     uint8_t  root_csum[32];
-    STM_ASSERT_OK(stm_dataset_index_commit(idx, 1u, &root_paddr, root_csum));
+    STM_ASSERT_OK(dsp_commit(idx, 1u, &root_paddr, root_csum));
     STM_ASSERT(root_paddr != 0);
-
-    uint64_t got_gen = UINT64_MAX;
-    STM_ASSERT_OK(stm_dataset_index_get_gen(idx, &got_gen));
-    STM_ASSERT_EQ(got_gen, 1u);
 
     /* Verify durable Merkle + AEAD chain. */
     STM_ASSERT_OK(stm_dataset_index_verify(idx));
@@ -1616,7 +1636,7 @@ STM_TEST(dataset_persist_commit_load_roundtrip) {
     STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, DSP_KEY,
                                                       DSP_POOL_UUID,
                                                       DSP_DEVICE_UUID));
-    STM_ASSERT_OK(stm_dataset_index_load_at(idx2, root_paddr, 1u, root_csum));
+    STM_ASSERT_OK(dsp_load(idx2, root_paddr, 1u, root_csum));
 
     /* Count: root + alpha + gamma = 3 (beta destroyed). */
     size_t n = 0;
@@ -1699,21 +1719,21 @@ STM_TEST(dataset_persist_commit_idempotent_on_clean) {
                                               "child", &a_id));
 
     uint64_t paddr1 = 0; uint8_t csum1[32];
-    STM_ASSERT_OK(stm_dataset_index_commit(idx, 1u, &paddr1, csum1));
+    STM_ASSERT_OK(dsp_commit(idx, 1u, &paddr1, csum1));
     STM_ASSERT(paddr1 != 0);
 
     /* Second commit at higher gen WITHOUT mutation — must short-circuit
      * to cached values. quorum.tla::ContentQuorumAtGen requires byte-
      * identical UB content across retries. */
     uint64_t paddr2 = 0; uint8_t csum2[32];
-    STM_ASSERT_OK(stm_dataset_index_commit(idx, 2u, &paddr2, csum2));
+    STM_ASSERT_OK(dsp_commit(idx, 2u, &paddr2, csum2));
     STM_ASSERT_EQ(paddr2, paddr1);
     STM_ASSERT_EQ(memcmp(csum2, csum1, 32), 0);
 
     /* No-op set_pool_default (same value) doesn't dirty. */
     STM_ASSERT_OK(stm_dataset_set_pool_default(idx, STM_PROP_COMPRESS, 0));
     uint64_t paddr3 = 0; uint8_t csum3[32];
-    STM_ASSERT_OK(stm_dataset_index_commit(idx, 3u, &paddr3, csum3));
+    STM_ASSERT_OK(dsp_commit(idx, 3u, &paddr3, csum3));
     STM_ASSERT_EQ(paddr3, paddr1);
 
     /* Real mutation dirties — next commit emits NEW paddr. */
@@ -1721,7 +1741,7 @@ STM_TEST(dataset_persist_commit_idempotent_on_clean) {
     STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID,
                                               "newchild", &b_id));
     uint64_t paddr4 = 0; uint8_t csum4[32];
-    STM_ASSERT_OK(stm_dataset_index_commit(idx, 4u, &paddr4, csum4));
+    STM_ASSERT_OK(dsp_commit(idx, 4u, &paddr4, csum4));
     STM_ASSERT(paddr4 != paddr1);
 
     stm_dataset_index_close(idx);
@@ -1745,7 +1765,7 @@ STM_TEST(dataset_persist_load_at_wrong_csum_rejected) {
     STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID,
                                               "alpha", &a_id));
     uint64_t paddr = 0; uint8_t cs[32];
-    STM_ASSERT_OK(stm_dataset_index_commit(idx, 1u, &paddr, cs));
+    STM_ASSERT_OK(dsp_commit(idx, 1u, &paddr, cs));
 
     stm_dataset_index_close(idx);
     stm_bootstrap_close(b);
@@ -1761,7 +1781,7 @@ STM_TEST(dataset_persist_load_at_wrong_csum_rejected) {
     uint8_t wrong_cs[32];
     memcpy(wrong_cs, cs, 32);
     wrong_cs[0] ^= 0x01;
-    STM_ASSERT_ERR(stm_dataset_index_load_at(idx2, paddr, 1u, wrong_cs),
+    STM_ASSERT_ERR(dsp_load(idx2, paddr, 1u, wrong_cs),
                     STM_ECORRUPT);
 
     stm_dataset_index_close(idx2);
@@ -1785,7 +1805,7 @@ STM_TEST(dataset_persist_load_at_wrong_key_rejected) {
     STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID,
                                               "alpha", &a_id));
     uint64_t paddr = 0; uint8_t cs[32];
-    STM_ASSERT_OK(stm_dataset_index_commit(idx, 1u, &paddr, cs));
+    STM_ASSERT_OK(dsp_commit(idx, 1u, &paddr, cs));
 
     stm_dataset_index_close(idx);
     stm_bootstrap_close(b);
@@ -1801,7 +1821,7 @@ STM_TEST(dataset_persist_load_at_wrong_key_rejected) {
     STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, wrong_key,
                                                       DSP_POOL_UUID,
                                                       DSP_DEVICE_UUID));
-    STM_ASSERT_ERR(stm_dataset_index_load_at(idx2, paddr, 1u, cs),
+    STM_ASSERT_ERR(dsp_load(idx2, paddr, 1u, cs),
                     STM_EBADTAG);
 
     stm_dataset_index_close(idx2);
@@ -1825,7 +1845,7 @@ STM_TEST(dataset_persist_load_at_wrong_gen_rejected) {
     STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID,
                                               "alpha", &a_id));
     uint64_t paddr = 0; uint8_t cs[32];
-    STM_ASSERT_OK(stm_dataset_index_commit(idx, 1u, &paddr, cs));
+    STM_ASSERT_OK(dsp_commit(idx, 1u, &paddr, cs));
 
     stm_dataset_index_close(idx);
     stm_bootstrap_close(b);
@@ -1839,7 +1859,7 @@ STM_TEST(dataset_persist_load_at_wrong_gen_rejected) {
                                                       DSP_POOL_UUID,
                                                       DSP_DEVICE_UUID));
     /* Wrong gen — AEAD nonce includes gen. */
-    STM_ASSERT_ERR(stm_dataset_index_load_at(idx2, paddr, /*wrong gen*/ 7u, cs),
+    STM_ASSERT_ERR(dsp_load(idx2, paddr, /*wrong gen*/ 7u, cs),
                     STM_EBADTAG);
 
     stm_dataset_index_close(idx2);
@@ -1872,7 +1892,7 @@ STM_TEST(dataset_persist_current_txg_seeded_from_max_created) {
     STM_ASSERT_EQ(e.created_txg, (uint64_t)101);
 
     uint64_t paddr = 0; uint8_t cs[32];
-    STM_ASSERT_OK(stm_dataset_index_commit(idx, 1u, &paddr, cs));
+    STM_ASSERT_OK(dsp_commit(idx, 1u, &paddr, cs));
 
     stm_dataset_index_close(idx);
     stm_bootstrap_close(b);
@@ -1886,7 +1906,7 @@ STM_TEST(dataset_persist_current_txg_seeded_from_max_created) {
     STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, DSP_KEY,
                                                       DSP_POOL_UUID,
                                                       DSP_DEVICE_UUID));
-    STM_ASSERT_OK(stm_dataset_index_load_at(idx2, paddr, 1u, cs));
+    STM_ASSERT_OK(dsp_load(idx2, paddr, 1u, cs));
 
     /* Post-load current_txg must be ≥ 101 (max created_txg loaded). */
     uint64_t txg_after = 0;
@@ -1926,7 +1946,7 @@ STM_TEST(dataset_persist_next_id_seeded_after_load) {
     STM_ASSERT_EQ(e, (uint64_t)4);
 
     uint64_t paddr = 0; uint8_t cs[32];
-    STM_ASSERT_OK(stm_dataset_index_commit(idx, 1u, &paddr, cs));
+    STM_ASSERT_OK(dsp_commit(idx, 1u, &paddr, cs));
     uint64_t pre_next = 0;
     STM_ASSERT_OK(stm_dataset_index_get_next_id(idx, &pre_next));
     STM_ASSERT_EQ(pre_next, (uint64_t)5);
@@ -1943,7 +1963,7 @@ STM_TEST(dataset_persist_next_id_seeded_after_load) {
     STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, DSP_KEY,
                                                       DSP_POOL_UUID,
                                                       DSP_DEVICE_UUID));
-    STM_ASSERT_OK(stm_dataset_index_load_at(idx2, paddr, 1u, cs));
+    STM_ASSERT_OK(dsp_load(idx2, paddr, 1u, cs));
     uint64_t post_next = 0;
     STM_ASSERT_OK(stm_dataset_index_get_next_id(idx2, &post_next));
     STM_ASSERT_EQ(post_next, (uint64_t)5);
@@ -1990,7 +2010,7 @@ STM_TEST(clone_persist_roundtrip) {
     STM_ASSERT_OK(stm_dataset_promote(idx, c3));   /* now non-clone */
 
     uint64_t paddr = 0; uint8_t cs[32];
-    STM_ASSERT_OK(stm_dataset_index_commit(idx, 1u, &paddr, cs));
+    STM_ASSERT_OK(dsp_commit(idx, 1u, &paddr, cs));
 
     stm_dataset_index_close(idx);
     stm_bootstrap_close(b);
@@ -2004,7 +2024,7 @@ STM_TEST(clone_persist_roundtrip) {
     STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, DSP_KEY,
                                                       DSP_POOL_UUID,
                                                       DSP_DEVICE_UUID));
-    STM_ASSERT_OK(stm_dataset_index_load_at(idx2, paddr, 1u, cs));
+    STM_ASSERT_OK(dsp_load(idx2, paddr, 1u, cs));
 
     stm_dataset_entry e;
     STM_ASSERT_OK(stm_dataset_lookup(idx2, reg, &e));
@@ -3092,7 +3112,7 @@ STM_TEST(dataset_ids_come_in_order_after_a_load) {
         if (i < 250) STM_ASSERT_OK(stm_dataset_destroy(idx, id));
     }
     uint64_t paddr = 0; uint8_t cs[32];
-    STM_ASSERT_OK(stm_dataset_index_commit(idx, 1u, &paddr, cs));
+    STM_ASSERT_OK(dsp_commit(idx, 1u, &paddr, cs));
 
     for (int loaded = 0; loaded < 2; loaded++) {
         dsp_ids l = { .n = 0 };
@@ -3112,7 +3132,7 @@ STM_TEST(dataset_ids_come_in_order_after_a_load) {
         STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
                                                       DSP_POOL_UUID,
                                                       DSP_DEVICE_UUID));
-        STM_ASSERT_OK(stm_dataset_index_load_at(idx, paddr, 1u, cs));
+        STM_ASSERT_OK(dsp_load(idx, paddr, 1u, cs));
     }
     stm_dataset_index_close(idx);
     stm_bootstrap_close(b);
@@ -3123,57 +3143,84 @@ STM_TEST(dataset_ids_come_in_order_after_a_load) {
 typedef struct { uint64_t id, parent; const char *name; } dsp_node;
 typedef struct { stm_bdev *d; stm_bootstrap *b; } dsp_store;
 
-static stm_status dsp_reserve(void *ctx, uint64_t *out_paddr)
+/* What an index of these datasets would write, put on the device by hand. */
+typedef struct {
+    const dsp_node *v;
+    size_t          n;
+    bool            bare;               /* without the pool's defaults */
+    uint8_t         val[128 + 16];
+} dsp_forest;
+
+static stm_status forest_record(void *owner, const uint8_t *key,
+                                const void **out_val, size_t *out_len)
 {
-    dsp_store *st = ctx;
-    return stm_bootstrap_reserve(st->b, STM_BOOTSTRAP_UNIT_BLOCKS, 0,
-                                 out_paddr);
+    dsp_forest *f = owner;
+    const uint64_t id = stm_tree_image_key_get(key, 8);
+    memset(f->val, 0, sizeof f->val);
+    *out_val = f->val;
+    *out_len = 8u * STM_PROP_COUNT;
+    if (id == 0) return STM_OK;
+    for (size_t i = 0; i < f->n; i++) {
+        if (f->v[i].id != id) continue;
+        /* parent at 0, the name's length at 30, the name past 128. */
+        size_t len = strlen(f->v[i].name);
+        STM_ASSERT(len <= 16u);
+        le64 p = stm_store_le64(f->v[i].parent);
+        memcpy(f->val, p.v, 8);
+        f->val[30] = (uint8_t)len;
+        memcpy(f->val + 128, f->v[i].name, len);
+        *out_len = 128u + len;
+        return STM_OK;
+    }
+    return STM_ENOENT;
 }
 
-static stm_status dsp_write(void *ctx, uint64_t paddr, const void *buf,
-                            size_t len)
+static stm_status forest_each(void *owner,
+                              stm_status (*put)(void *ctx, const uint8_t *key),
+                              void *ctx)
 {
-    dsp_store *st = ctx;
-    return stm_bdev_write(st->d, stm_paddr_offset(paddr) * (uint64_t)STM_UB_SIZE,
-                          buf, len);
+    const dsp_forest *f = owner;
+    uint8_t key[8] = { 0 };
+    stm_status s = f->bare ? STM_OK : put(ctx, key);
+    for (size_t i = 0; s == STM_OK && i < f->n; i++) {
+        stm_tree_image_key_put(key, f->v[i].id, 8);
+        s = put(ctx, key);
+    }
+    return s;
 }
 
-/* An index tree of these datasets, put on the device by hand: what loading
- * it answers, into `*out_idx` (the caller closes it). */
-static stm_status dsp_load_forest(dsp_store *st, const dsp_node *v, size_t n,
+static uint64_t forest_count(void *owner)
+{
+    const dsp_forest *f = owner;
+    return f->n + !f->bare;
+}
+
+/* What loading that tree answers, into `*out_idx` (the caller closes it). */
+static stm_status dsp_load_forest(dsp_store *st, dsp_forest f,
                                   stm_dataset_index **out_idx)
 {
-    static const stm_btree_store_vtable vt = { .reserve = dsp_reserve,
-                                               .write   = dsp_write };
+    static const stm_tree_image_source src = {
+        .key_len = 8, .record = forest_record, .each = forest_each,
+        .count = forest_count,
+    };
     stm_btree_crypt_ctx cx;
     memset(&cx, 0, sizeof cx);
     cx.metadata_key = DSP_KEY;
     memcpy(cx.pool_uuid, DSP_POOL_UUID, sizeof cx.pool_uuid);
     memcpy(cx.device_uuid, DSP_DEVICE_UUID, sizeof cx.device_uuid);
-    stm_btree_opts opts = stm_btree_opts_default();
-    stm_btree_mt *t = NULL;
-    STM_ASSERT_OK(stm_btree_mt_new(&opts, &t));
-    for (size_t i = 0; i < n; i++) {
-        /* parent at 0, the name's length at 30, the name past 128. */
-        uint8_t val[128 + 16] = { 0 };
-        size_t len = strlen(v[i].name);
-        STM_ASSERT(len <= 16u);
-        le64 k = stm_store_le64(v[i].id), p = stm_store_le64(v[i].parent);
-        memcpy(val, p.v, 8);
-        val[30] = (uint8_t)len;
-        memcpy(val + 128, v[i].name, len);
-        STM_ASSERT_OK(stm_btree_mt_insert(t, k.v, 8, val, 128u + len));
-    }
-    uint64_t paddr = 0;
-    uint8_t cs[32];
-    STM_ASSERT_OK(stm_btree_store_serialize(t, 1u, 0, &vt, st, &cx, &paddr, cs));
-    stm_btree_mt_free(t);
+    stm_tree_image im;
+    stm_tree_image_root root;
+    stm_tree_image_init(&im, &src, &f, STM_TREE_IMAGE_ID_DATASETS);
+    stm_tree_image_place(&im, st->b, st->d, 0, &cx);
+    STM_ASSERT_OK(stm_tree_image_flush(&im, 1u, &root));
+    STM_ASSERT_OK(stm_tree_image_finalize(&im));
+    stm_tree_image_close(&im);
     STM_ASSERT_OK(stm_dataset_index_create(0, out_idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(*out_idx, st->d, st->b));
     STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(*out_idx, DSP_KEY,
                                                   DSP_POOL_UUID,
                                                   DSP_DEVICE_UUID));
-    return stm_dataset_index_load_at(*out_idx, paddr, 1u, cs);
+    return stm_dataset_index_load(*out_idx, &root);
 }
 
 /* A load takes a forest and nothing else: each parent there, every chain
@@ -3186,6 +3233,7 @@ STM_TEST(dataset_load_takes_a_forest_and_nothing_else)
         { STM_OK, 5, { { 1, 0, "" }, { 2, 300, "a" }, { 3, 2, "a" },
                        { 4, 1, "b" }, { 300, 1, "a" } } },
         { STM_ECORRUPT, 2, { { 2, 1, "a" }, { 3, 2, "a" } } },    /* no root */
+        { STM_ECORRUPT, 0, { { 0, 0, "" } } },      /* the defaults alone */
         { STM_ECORRUPT, 2, { { 1, 2, "" }, { 2, 1, "a" } } },
         { STM_ECORRUPT, 3, { { 1, 0, "" }, { 2, 0, "a" }, { 3, 1, "b" } } },
         { STM_ECORRUPT, 3, { { 1, 0, "" }, { 2, 1, "a" }, { 3, 9, "b" } } },
@@ -3198,20 +3246,34 @@ STM_TEST(dataset_load_takes_a_forest_and_nothing_else)
         /* Two of one name, apart in id and in key order. */
         { STM_ECORRUPT, 6, { { 1, 0, "" }, { 2, 1, "x" }, { 3, 1, "y" },
                              { 4, 3, "x" }, { 256, 1, "z" }, { 257, 1, "x" } } },
+        { STM_OK, 1, { { 1, 0, "" } } },
     };
     dsp_make_tmp("forest");
     dsp_store st = { NULL, NULL };
     dsp_open_fresh(&st.d, &st.b);
     for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) {
         stm_dataset_index *idx = NULL;
-        stm_status s = dsp_load_forest(&st, c[i].v, c[i].n, &idx);
+        stm_status s = dsp_load_forest(&st, (dsp_forest){ .v = c[i].v,
+                                                          .n = c[i].n }, &idx);
         if (s != c[i].want) printf("  info: forest %zu\n", i);
         STM_ASSERT_EQ(s, c[i].want);
         size_t n = 0;
         STM_ASSERT_OK(stm_dataset_count(idx, &n));
         STM_ASSERT_EQ(n, s == STM_OK ? c[i].n : 1u);
+        /* A tree refused is not taken for the index's: its next commit
+         * writes all it holds. */
+        uint64_t paddr = 0; uint8_t cs[32];
+        STM_ASSERT_OK(dsp_commit(idx, 2u, &paddr, cs));
         stm_dataset_index_close(idx);
     }
+
+    /* The root alone, without the pool's defaults. */
+    stm_dataset_index *idx = NULL;
+    const dsp_node root = { 1, 0, "" };
+    STM_ASSERT_ERR(dsp_load_forest(&st, (dsp_forest){ .v = &root, .n = 1u,
+                                                      .bare = true }, &idx),
+                   STM_ECORRUPT);
+    stm_dataset_index_close(idx);
 
     /* 400 deep, each under the next id: every one is found by its id, and
      * no other is. */
@@ -3223,8 +3285,8 @@ STM_TEST(dataset_load_takes_a_forest_and_nothing_else)
         snprintf(name[i], sizeof name[i], "d%u", (unsigned)i);
         deep[i] = (dsp_node){ 2u * i, i < DEEP ? 2u * i + 2u : 1u, name[i] };
     }
-    stm_dataset_index *idx = NULL;
-    STM_ASSERT_OK(dsp_load_forest(&st, deep, DEEP + 1u, &idx));
+    STM_ASSERT_OK(dsp_load_forest(&st, (dsp_forest){ .v = deep,
+                                      .n = DEEP + 1u }, &idx));
     for (uint64_t id = 0; id <= 2u * DEEP + 3u; id++) {
         stm_dataset_entry e;
         const bool there = id == 1u || (id && id % 2u == 0 && id <= 2u * DEEP);
@@ -3242,6 +3304,134 @@ STM_TEST(dataset_load_takes_a_forest_and_nothing_else)
     stm_dataset_index_close(idx);
     stm_bootstrap_close(st.b);
     stm_bdev_close(st.d);
+    unlink(dsp_tmp_path);
+}
+
+static stm_dataset_index *dsp_index(stm_bdev *d, stm_bootstrap *b)
+{
+    stm_dataset_index *idx = NULL;
+    STM_ASSERT_OK(stm_dataset_index_create(10, &idx));
+    STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY, DSP_POOL_UUID,
+                                                  DSP_DEVICE_UUID));
+    return idx;
+}
+
+static void dsp_engine_put(stm_dataset_index *idx, uint64_t id, uint8_t v)
+{
+    static const uint8_t key[16] = { 1, [15] = 0x42 };
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_dataset_index_get_engine(idx, id, &eng));
+    STM_ASSERT_OK(stm_btree_engine_insert(eng, key, sizeof key, &v, 1u));
+}
+
+/* Each kind of change alone in its commit, after which every record is compared
+ * with the tree: two in one commit, and the touch of one could stand in for
+ * the other's. And what changes nothing writes nothing. */
+STM_TEST(dataset_every_change_reaches_the_tree) {
+    dsp_make_tmp("touch");
+    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
+    dsp_open_fresh(&d, &b);
+    stm_dataset_index *idx = dsp_index(d, b);
+    const uint8_t some[32] = { 0x5a };
+    uint64_t one = 0, two = 0, clone = 0, was = 0, now = 0;
+    uint8_t cs[32];
+    STM_ASSERT_OK(stm_dataset_create_child(idx, 1u, "one", &one));
+    STM_ASSERT_OK(dsp_commit(idx, 1u, &was, cs));
+
+    bool more = true;
+    for (uint32_t step = 0; more; step++) {
+        const uint64_t gen = step + 2u;
+        bool writes = true;
+        stm_status s = STM_OK;
+        switch (step) {
+        case 0:  s = stm_dataset_create_child(idx, one, "two", &two); break;
+        case 1:  s = stm_dataset_create_clone(idx, 1u, "clone", 7u, &clone); break;
+        case 2:  s = stm_dataset_rename(idx, two, "deux"); break;
+        case 3:  s = stm_dataset_rename(idx, two, "deux"); writes = false; break;
+        case 4:  s = stm_dataset_move(idx, two, clone); break;
+        case 5:  s = stm_dataset_set_pool_default(idx, STM_PROP_QUOTA, 5u); break;
+        case 6:  s = stm_dataset_set_pool_default(idx, STM_PROP_QUOTA, 5u);
+                 writes = false; break;
+        case 7:  s = stm_dataset_set_property(idx, two, STM_PROP_QUOTA, 9u); break;
+        case 8:  s = stm_dataset_clear_property(idx, two, STM_PROP_QUOTA); break;
+        case 9:  s = stm_dataset_clear_property(idx, two, STM_PROP_QUOTA);
+                 writes = false; break;
+        case 10: s = stm_dataset_promote(idx, clone); break;
+        case 11: s = stm_dataset_index_set_engine_root(idx, two, 77u, 3u, some); break;
+        case 12: s = stm_dataset_index_set_engine_root(idx, two, 77u, 3u, some);
+                 writes = false; break;
+        case 13: s = stm_dataset_index_set_engine_root(idx, two, 0, 0, NULL); break;
+        case 14: s = stm_dataset_destroy(idx, two); break;
+        case 15: dsp_engine_put(idx, one, 1u); break;
+        case 16: writes = false; break;             /* its engine is open, clean */
+        case 17: dsp_engine_put(idx, one, 2u); break;
+        default: writes = more = false; break;
+        }
+        STM_ASSERT_OK(s);
+        STM_ASSERT_OK(stm_dataset_index_commit_engines_flush(idx, gen));
+        STM_ASSERT_OK(dsp_commit(idx, gen, &now, cs));
+        STM_ASSERT_OK(stm_dataset_index_commit_engines_finalize(idx));
+        if ((now != was) != writes) printf("  info: step %u\n", step);
+        STM_ASSERT_EQ(now != was, writes);
+        was = now;
+    }
+    stm_dataset_index_close(idx);
+    stm_ebr_drain();
+    stm_bootstrap_close(b);
+    stm_bdev_close(d);
+    unlink(dsp_tmp_path);
+}
+
+/* The flush of the index names its engines' new roots. When those are aborted
+ * the records go back, whichever of the two goes first, and a flush that was
+ * kept for the commit's retry is not answered again. */
+STM_TEST(dataset_records_go_back_with_their_engines) {
+    dsp_make_tmp("back");
+    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
+    dsp_open_fresh(&d, &b);
+    stm_dataset_index *idx = dsp_index(d, b);
+    stm_tree_image_root r, again;
+    uint64_t was = 0, now = 0, gen = 1u;
+    uint8_t was_cs[32], cs[32];
+    STM_ASSERT_OK(dsp_commit(idx, gen, &was, was_cs));
+
+    for (uint32_t how = 0; how < 3u; how++) {
+        dsp_engine_put(idx, 1u, 1u);
+        STM_ASSERT_OK(stm_dataset_index_commit_engines_flush(idx, ++gen));
+        STM_ASSERT_OK(stm_dataset_index_flush(idx, gen, &r));
+        STM_ASSERT(r.paddr != was);
+        if (how == 0) stm_dataset_index_abort(idx);
+        STM_ASSERT_OK(stm_dataset_index_commit_engines_abort(idx));
+        if (how == 1) stm_dataset_index_abort(idx);
+        if (how == 2) stm_dataset_index_keep(idx, true);
+
+        stm_dataset_entry e;
+        STM_ASSERT_OK(stm_dataset_lookup(idx, 1u, &e));
+        STM_ASSERT_EQ(e.di_tree_root, 0u);
+        STM_ASSERT_OK(stm_dataset_index_flush(idx, gen, &again));
+        STM_ASSERT(memcmp(again.csum, r.csum, 32) != 0);
+        STM_ASSERT_OK(stm_dataset_index_finalize(idx));
+        STM_ASSERT_OK(dsp_commit(idx, ++gen, &now, cs));
+        STM_ASSERT_EQ(now, again.paddr);
+    }
+
+    /* Nothing touched since: the kept one is what the retry gets. */
+    uint64_t id = 0;
+    STM_ASSERT_OK(stm_dataset_create_child(idx, 1u, "kid", &id));
+    STM_ASSERT_OK(stm_dataset_index_flush(idx, ++gen, &r));
+    stm_dataset_index_keep(idx, true);
+    STM_ASSERT_OK(stm_dataset_index_flush(idx, gen, &again));
+    STM_ASSERT_EQ(again.paddr, r.paddr);
+    STM_ASSERT_EQ(memcmp(again.csum, r.csum, 32), 0);
+    STM_ASSERT_OK(stm_dataset_index_finalize(idx));
+    STM_ASSERT_OK(dsp_commit(idx, ++gen, &now, cs));
+    STM_ASSERT_EQ(now, r.paddr);
+
+    stm_dataset_index_close(idx);
+    stm_ebr_drain();
+    stm_bootstrap_close(b);
+    stm_bdev_close(d);
     unlink(dsp_tmp_path);
 }
 
