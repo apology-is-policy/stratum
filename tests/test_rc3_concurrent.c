@@ -466,7 +466,7 @@ STM_TEST(rc3_a_drains_locked_fallback_is_sure_of_its_place) {
     struct stm_bdev *d = stm_pool_device_bdev(stm_sync_pool(f.sync), 0);
     const uint64_t before = stm_sync_pending_free_blocks(f.sync);
     stm_sync_set_write_phase2_hook_for_test(f.sync, klr_hook_then_refuse, &hc);
-    stm_sync_drain_begin(f.sync);
+    stm_sync_drain_begin(f.sync, 0u);
     STM_ASSERT_ERR(stm_sync_write_extent(f.sync, 1u, 1u, 0u, buf, sizeof buf),
                    STM_EROFS);
     stm_sync_drain_end(f.sync);

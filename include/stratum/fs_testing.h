@@ -544,6 +544,10 @@ void stm_fs_fail_drains_after_for_test(stm_fs *fs, stm_status fail,
  * epoch would: each runs the commit and asks again. Not thread-safe. */
 void stm_fs_refuse_admissions_for_test(stm_fs *fs, uint32_t n);
 
+/* As that, of the next `n` drains that need more than their run has admitted, one place's
+ * each (a drain that failed in part, or that brought a record back). */
+void stm_fs_refuse_drain_claims_for_test(stm_fs *fs, uint32_t n);
+
 /* Refuse the next `n` of them outright, without the commit, as a pool with
  * no room for the op even after one. */
 void stm_fs_refuse_ops_for_test(stm_fs *fs, uint32_t n);

@@ -346,6 +346,8 @@ struct stm_sync {
     /* The range this drain's trial refused, and the block behind what took no write
      * of it, or 0 (stm_sync_drain_pass). */
     _Atomic uint64_t drain_refused_at, drain_refused;
+    /* What this drain wants left beside the reservation (stm_sync_drain_begin). */
+    _Atomic uint64_t drain_spare;
     /* The ranges this drain left that wait for a commit (stm_sync_drain_spent). */
     _Atomic uint64_t drain_spent;
     /* A device refused a write this drain made in earnest (stm_sync_drain_lost). */
@@ -6473,7 +6475,7 @@ bool stm_sync_dirty_fits(stm_sync *s, uint64_t more)
     return fits;
 }
 
-void stm_sync_drain_begin(stm_sync *s)
+void stm_sync_drain_begin(stm_sync *s, uint64_t spare)
 {
     if (!s) return;
     pthread_mutex_lock(&s->lock);
@@ -6481,6 +6483,7 @@ void stm_sync_drain_begin(stm_sync *s)
     s->draining = true;
     s->drain_refused = 0u;
     s->drain_spent = 0u;
+    s->drain_spare = spare;
     s->drain_lost = false;
     pthread_mutex_unlock(&s->lock);
 }
@@ -6530,6 +6533,11 @@ uint64_t stm_sync_drain_spent(const stm_sync *s)
 bool stm_sync_drain_lost(const stm_sync *s)
 {
     return s && s->drain_lost;
+}
+
+bool stm_sync_drain_lost_now(stm_sync *s)
+{
+    return s && s->drain_lost_gen == stm_sync_current_gen(s);
 }
 
 uint64_t stm_sync_avail_blocks(stm_sync *s)
@@ -9918,7 +9926,8 @@ static stm_status sync_write_reserve_locked(stm_sync *s, uint64_t dataset_id,
 /* A write that fails spends its blocks: their nonce is used, so they wait for a
  * commit, which waits for all that is buffered. Whether a drain therefore tries its
  * place before it writes there: where the pool could not lose the blocks and still
- * write the rest, and where one was lost in this generation already. A loss leaves an
+ * write the rest, with what the drain wants left beside it (drain_spare), and where one
+ * was lost in this generation already. A loss leaves an
  * entry in the allocator's tree for each piece, and so does a piece given back that
  * other writers fenced since: the drain has them admitted (fs_drain_goes_on). */
 static bool sync_write_is_unsure(stm_sync *s, const sync_write_reservation *res)
@@ -9926,7 +9935,7 @@ static bool sync_write_is_unsure(stm_sync *s, const sync_write_reservation *res)
     if (!res->drain) return false;
     if (s->drain_lost_gen == s->current_gen) return true;
     for (size_t i = 0; i < res->n_replicas; i++)
-        if (!stm_alloc_dirty_fits(s->allocs[res->dev[i]], 0u)) return true;
+        if (!stm_alloc_dirty_fits(s->allocs[res->dev[i]], s->drain_spare)) return true;
     return false;
 }
 
