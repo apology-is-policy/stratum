@@ -355,6 +355,14 @@ STM_TEST(tree_image_notes_a_key_once) {
     STM_ASSERT_FALSE(e.im.all);
     STM_ASSERT_TRUE(e.im.touched.cap <= 128u);
     ti_commit(&e);
+    /* One put and taken out again between two commits is no key that changed. */
+    ti_set(&e, 3u, false);
+    ti_commit(&e);
+    ti_set(&e, 3u, true);
+    ti_set(&e, 3u, false);
+    ti_set(&e, 5u, true);
+    ti_commit(&e);
+    STM_ASSERT_EQ(e.im.last_keys, 1u);
     ti_close(&e);
 }
 

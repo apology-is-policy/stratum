@@ -348,6 +348,8 @@ struct stm_sync {
     _Atomic uint64_t drain_refused_at, drain_refused;
     /* This drain left blocks that wait for a commit (stm_sync_drain_spent). */
     _Atomic bool     drain_spent;
+    /* A device refused a write this drain made in earnest (stm_sync_drain_lost). */
+    _Atomic bool     drain_lost;
 
     /* Told whenever the handle wedges (stm_sync_set_wedge_hook). */
     stm_sync_wedge_fn wedge_fn;
@@ -6459,6 +6461,7 @@ void stm_sync_drain_begin(stm_sync *s)
     s->draining = true;
     s->drain_refused = 0u;
     s->drain_spent = false;
+    s->drain_lost = false;
     pthread_mutex_unlock(&s->lock);
 }
 
@@ -6502,6 +6505,11 @@ void stm_sync_drain_cut(stm_sync *s)
 bool stm_sync_drain_spent(const stm_sync *s)
 {
     return s && s->drain_spent;
+}
+
+bool stm_sync_drain_lost(const stm_sync *s)
+{
+    return s && s->drain_lost;
 }
 
 uint64_t stm_sync_avail_blocks(stm_sync *s)
@@ -9986,7 +9994,10 @@ static stm_status sync_write_encrypt_store_piece(stm_sync *s,
         if (!target_bdev) return STM_EINVAL;
         stm_status ws = stm_bdev_write(target_bdev, byte_off, cbuf,
                                           pc->total_bytes);
-        if (ws != STM_OK) return ws;
+        if (ws != STM_OK) {
+            if (res->drain) s->drain_lost = true;
+            return ws;
+        }
     }
     return STM_OK;
 }

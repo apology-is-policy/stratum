@@ -277,6 +277,9 @@ unmount's, further and further on, so that 16 places of 4 KiB runs pass 128 MiB 
 bad blocks (`fs_a_bad_patch_stops_no_commit`,
 `fs_a_bad_patch_costs_an_unmount_nothing`). A cover of several records goes on
 with those not yet written (`fs_a_record_a_drain_wrote_is_not_written_again`).
+Only a device's refusal is worth another place: a drain that wrote its run and
+could not index it ends there, and has lost one run, not two
+(`fs_drain_whose_index_insert_fails_corrupt_keeps_the_run`).
 A commit forgets where the patch was: each generation loses one run and finds the
 way past anew. What this does not reach:
 

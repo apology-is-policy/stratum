@@ -5503,14 +5503,16 @@ static void fs_note_held(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t off,
 #define FS_DRAIN_PLACES      16u
 #define FS_LAST_DRAIN_PLACES 64u
 
-/* Whether the run that failed is worth another place at once: the last took no write,
- * and the next one lies behind it; or it lost its blocks, after which every place is
- * tried first. `waits` counts the places whose blocks wait for a commit: a second one
- * ends the drain. A place cut out of a gap leaves one free run more, which has to fit
- * first; where it does not, the next is one that needs no cut. */
+/* Whether the run that failed is worth another place at once: a device refused it
+ * where it was, at the trial, and the next place lies behind that one; or at the write
+ * itself, after which every place is tried first. What else fails a drain (the index,
+ * the room) fails it anywhere. `waits` counts the places whose blocks wait for a
+ * commit: a second one ends the drain. A place cut out of a gap leaves one free run
+ * more, which has to fit first; where it does not, the next is one that needs no
+ * cut. */
 static bool fs_drain_goes_on(stm_fs *fs, unsigned *waits)
 {
-    const bool spent = stm_sync_drain_spent(fs->sync);
+    const bool lost = stm_sync_drain_lost(fs->sync);
     const stm_status s = stm_sync_drain_pass(fs->sync);
     if (s == STM_ENOSPC) {
         pthread_mutex_lock(&fs->admit_mu);
@@ -5518,8 +5520,8 @@ static bool fs_drain_goes_on(stm_fs *fs, unsigned *waits)
         pthread_mutex_unlock(&fs->admit_mu);
         if (as == STM_OK) stm_sync_drain_cut(fs->sync);
     }
-    if (spent) ++*waits;
-    return *waits < 2u && (spent || s != STM_ENOENT);
+    if (stm_sync_drain_spent(fs->sync)) ++*waits;
+    return *waits < 2u && (lost || s != STM_ENOENT);
 }
 
 /* SWISS-4q-flush drain callback: each buffered range becomes one

@@ -833,6 +833,10 @@ void stm_sync_drain_cut(stm_sync *s);
  * to them was tried and failed, or other writers fenced them. */
 STM_MUST_USE
 bool stm_sync_drain_spent(const stm_sync *s);
+/* Whether a device refused the last drain's write itself, past its trial or without
+ * one. */
+STM_MUST_USE
+bool stm_sync_drain_lost(const stm_sync *s);
 
 /* Wedge the handle: every later mutating call, stm_sync_commit among
  * them, answers STM_EWEDGED. One-way. Takes s->lock, so a commit either
