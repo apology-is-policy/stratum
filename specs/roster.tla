@@ -76,8 +76,8 @@
 (*   Poison        (NewestFirst) when a roster whose pick refuses refuses *)
 (*                 the scan: "none" never; "all" when its unknown votes   *)
 (*                 could reach the answer's gen; "named" that, and a      *)
-(*                 handle's newest uberblock carries it at the answer's   *)
-(*                 gen less one or above; "ack" when a content carrying   *)
+(*                 handle carries it at the answer's gen less one or      *)
+(*                 above (NamedNear); "ack" when a content carrying       *)
 (*                 it, other than the answer, could have been             *)
 (*                 acknowledged at the answer's gen or above (counting    *)
 (*                 the holders read); "acknamed" both "ack" and the       *)
@@ -154,10 +154,9 @@
 (*   ScanReadsAll  the scan's pick of a roster reads every handle placed: *)
 (*                 a content's possibility (OwnRoster) counts a device of *)
 (*                 its roster outside the roster picked as the handle    *)
-(*                 read shows it. FALSE: the code's count (sync.c         *)
-(*                 sync_group_may_ack maps only the roster picked's slots)*)
-(*                 counts such a device an unknown vote (review round 1   *)
-(*                 F5); the *_cc cfgs check it.                           *)
+(*                 read shows it (sync.c sync_far, since review ex r2).   *)
+(*                 FALSE: the count before, such a device an unknown vote *)
+(*                 (review round 1 F5; roster_cutrm_off_buggy, _far_buggy).*)
 (*                                                                         *)
 (*   LevelLeans    (OPEN-BUGS (ej)) an open of a roster of more than one   *)
 (*                 device first writes its content at the gen it took       *)
@@ -168,6 +167,15 @@
 (*                 ScanNotStuck, roster_cut_nolevel_freed_buggy           *)
 (*                 MountIntact). (What it does for a content in caches     *)
 (*                 alone: quorum.tla PowerLoss.)                           *)
+(*   SettleTies    (OPEN-BUGS (ex)) a claim, a level and a reservation of   *)
+(*                 one gen count as one content where they name one tree   *)
+(*                 under one roster (Alike), and of contents that could    *)
+(*                 each have been acknowledged a final is not the one      *)
+(*                 beside one of those (Tied). Nor is a final short of its *)
+(*                 quorum as read where a device read holds a content of   *)
+(*                 its gen that is none and carries another roster, in the *)
+(*                 pick (CutFinal) and in Poison (CutPast). FALSE: each    *)
+(*                 content counts apart, and the pick refuses a tie.       *)
 (*   MaxHid        slots that do not read at once, each its device's past  *)
 (*                 or future gen, never its newest (as quorum.tla's hid);  *)
 (*                 between sessions one stops reading or reads again.      *)
@@ -193,7 +201,8 @@ CONSTANTS Old, New, MaxGen, MaxOpens, MaxCommits, MaxAdds,
           AddOldRes, FinalNewFirst, JointAck, AddMany, RemoveLikeAdd,
           LeaverLast, PreferOwn, NewestFirst, TiePossible, Poison,
           PlainChecks, OwnRoster, MaxDead, DeadCounted, DeadLevels,
-          ScanReadsAll, StepDown, LevelLeans, MaxHid, MaxTorn
+          ScanReadsAll, StepDown, LevelLeans, SettleTies,
+          MaxHid, MaxTorn
 
 Dev == Old \cup New
 
@@ -205,6 +214,7 @@ ASSUME /\ Old # {} /\ Old \cap New = {} /\ Dev \subseteq Nat
        /\ OwnRoster \in BOOLEAN /\ DeadCounted \in BOOLEAN
        /\ DeadLevels \in BOOLEAN /\ ScanReadsAll \in BOOLEAN
        /\ StepDown \in BOOLEAN /\ LevelLeans \in BOOLEAN
+       /\ SettleTies \in BOOLEAN
        /\ MaxHid \in Nat /\ MaxTorn \in Nat /\ (MaxHid = 0 \/ MaxTorn = 0)
        /\ IdentityPlaces \in BOOLEAN /\ QuorumInit \in BOOLEAN
        /\ PlaceByUb \in BOOLEAN /\ NewestPossible \in BOOLEAN
@@ -281,7 +291,11 @@ Placed(d) == IF IdentityPlaces THEN ident[d] \/ (PlaceByUb /\ HasUb(d))
 \* sync.c: a device whose slot one or two past its newest does not read
 \* (stm_sb_mount_scan_ex) is an unknown vote; one whose slot of another gen
 \* does not is hidden at that gen. A torn copy beside blank ones
-\* (MaxTorn) leaves its scan reading.
+\* (MaxTorn) leaves its scan reading, and so does a slot that reads back wrong
+\* with no read error, the newest too (RingReads <- RingReadsAll, Hideable <-
+\* HideAny; OPEN-BUGS (ez)): its device shows an older newest and is no unknown
+\* vote.
+RingReadsAll(d) == TRUE
 RingReads(d) ==
     \/ MaxHid = 0
     \/ /\ HasUb(d) \/ \A g \in 1..MaxGen : ~Hid(d, g)
@@ -296,26 +310,64 @@ VQG(X, H) ==
 High(X, H) ==
     MaxOf({ g \in 0..MaxGen :
               g = 0 \/ AtLeast(X, H, g) + Cardinality(Unk(X, H)) >= Q(X) })
+\* quorum.tla LookTo: the highest gen a pick looks at. LookToVotes is the pick
+\* before (ez).
+NewestRead(X, H) == MaxOf({ DevGen(d) : d \in Rd(X, H) } \cup {0})
+\* A roster of one looks above its newest only where a device read beside it shows a
+\* newer gen (sync.c sync_far): its own final a power loss tears whole, and no other
+\* device says whether that was acknowledged. LookToOwn: never (roster_one.tla).
+LookTo(X, H) ==
+    LET n == NewestRead(X, H)
+    IN  IF /\ n < MaxGen
+           /\ \/ Cardinality(X) > 1
+              \/ \E d \in H \ X : RingReads(d) /\ DevGen(d) > n
+        THEN n + 1 ELSE n
+LookToOwn(X, H) ==
+    IF Cardinality(X) > 1 /\ NewestRead(X, H) < MaxGen
+    THEN NewestRead(X, H) + 1 ELSE NewestRead(X, H)
+LookToVotes(X, H) == High(X, H)
 \* sync.c: a slot read as blank counts nothing; one that does not read, or
 \* that a crash tore, is hidden (HidAt: MaxHid, MaxTorn).
 HoldersOf(X, H, a, c) == { d \in Rd(X, H) : Slot(d, a) = c }
 HeldAt(X, H, a) ==
     { Slot(d, a) : d \in { e \in Rd(X, H) : Slot(e, a) # 0 } }
+\* A final is the first content of its tree: every other names one written
+\* before it.
+SameTree(c, c2) == ctree[c] = ctree[c2] /\ croster[c] = croster[c2]
+IsFinal(c) == \A c2 \in 1..(c - 1) : ctree[c2] # ctree[c]
+\* Those that are no final and name one tree count as one (quorum.tla Alike).
+Alike(c, c2) ==
+    \/ c = c2
+    \/ SettleTies /\ ~IsFinal(c) /\ ~IsFinal(c2) /\ SameTree(c, c2)
+AlikeHolders(X, H, a, c) ==
+    { d \in Rd(X, H) : Slot(d, a) # 0 /\ Alike(c, Slot(d, a)) }
 Possible(X, H, a, c) ==
-    Cardinality(HoldersOf(X, H, a, c)) + Cardinality(Unk(X, H))
+    Cardinality(AlikeHolders(X, H, a, c)) + Cardinality(Unk(X, H))
         + Cardinality(HidAt(X, H, a))
 
 NONE == <<0, 0>>
 
 \* Vote 166: the contents held at g that could have been acknowledged
-\* there, and the newest gen from VQG to High at which one could (VQG
+\* there, and the newest gen from VQG to LookTo at which one could (VQG
 \* when none above it could). No acknowledged final or claim of X lies
 \* above it: its holders still hold it, and with the unknown votes they
 \* make a quorum.
+\* (ex) sync.c sync_final_was_cut: a final short of its quorum among the devices
+\* I read, where one of them holds a content of its gen that is no final and
+\* carries another roster, was not acknowledged; an open may have put it on a
+\* quorum since. Every pick reads it alike.
+CutAmong(I, g, c) ==
+    /\ SettleTies /\ IsFinal(c)
+    /\ \E d \in I : /\ Slot(d, g) # 0 /\ ~IsFinal(Slot(d, g))
+                   /\ croster[Slot(d, g)] # croster[c]
+    /\ Cardinality(HoldersOf(croster[c], I, g, c)) < Q(croster[c])
+CutFinal(X, H, g, c) == CutAmong(IF ScanReadsAll THEN H ELSE H \cap X, g, c)
+NoCut(X, H, g, c) == FALSE
 MayAck(X, H, g, c) ==
     IF OwnRoster
-    THEN Possible(croster[c], IF ScanReadsAll THEN H ELSE H \cap X, g, c)
-           >= Q(croster[c])
+    THEN /\ Possible(croster[c], IF ScanReadsAll THEN H ELSE H \cap X, g, c)
+              >= Q(croster[c])
+         /\ ~CutFinal(X, H, g, c)
     ELSE Possible(X, H, g, c) >= Q(X)
 PossAt(X, H, g) == { c \in HeldAt(X, H, g) : MayAck(X, H, g, c) }
 \* Votes 208 and 213 (quorum.tla UnseenPossible, Unsure): the second not on
@@ -334,7 +386,7 @@ Unsure(X, H, g) ==
           IN  Possible(R, I, g, c) - Cardinality(HidAt(R, I, g)) < Q(R)
 AnyAt(X, H, g) == PossAt(X, H, g) # {} \/ Unseen(X, H, g)
 TopG(X, H) ==
-    MaxOf({ g \in VQG(X, H)..High(X, H) :
+    MaxOf({ g \in VQG(X, H)..LookTo(X, H) :
               g = VQG(X, H) \/ AnyAt(X, H, g) })
 PickGen(X, H) == IF NewestPossible THEN TopG(X, H) ELSE VQG(X, H)
 \* (ej) The gen whose content the open mounts: a when a content there
@@ -351,9 +403,17 @@ CGen(c) == CHOOSE g \in 1..MaxGen : \E d \in Dev : ring[d][g] = c
 \* other content held there could have been acknowledged beside; of several
 \* (none possibly acknowledged; never under StepDown) the largest group of
 \* holders, the lowest slot on a tie.
+\* Of several that could have been, those a tie settles on (SettleTies).
+Tied(X, H, a) ==
+    LET P == PossAt(X, H, a)
+        L == { c \in P : ~IsFinal(c) }
+    IN  IF SettleTies /\ Cardinality(P) > 1 /\ \A c, c2 \in L : SameTree(c, c2)
+        THEN L ELSE {}
 RingOK(X, H, a) ==
     { c1 \in HeldAt(X, H, a) :
-        \A c2 \in HeldAt(X, H, a) \ {c1} : ~MayAck(X, H, a, c2) }
+        \A c2 \in HeldAt(X, H, a) \ {c1} :
+            ~MayAck(X, H, a, c2) \/ Alike(c1, c2) }
+    \cup Tied(X, H, a)
 Pick(X, H) ==
     LET a == PickGen(X, H)
         tg == TreeG(X, H, a)
@@ -378,13 +438,23 @@ Pick(X, H) ==
 
 Accepts(X, H) == Pick(X, H) # NONE /\ croster[Pick(X, H)[2]] = X
 
-\* The gen the pick p takes leans on an unknown vote (vote 163).
-Leans(X, H, p) == p[1] > VQG(X, H)
+\* The gen the pick p takes leans on an unknown vote (vote 163): no quorum reaches
+\* it, and the slots hidden there do not make its content possible alone
+\* (quorum.tla LeansUnknown).
+Leans(X, H, p) ==
+    /\ p[1] > VQG(X, H)
+    /\ Cardinality(AlikeHolders(X, H, p[1], p[2]))
+         + Cardinality(HidAt(X, H, p[1])) < Q(X)
+\* The open before (ez), with LookToVotes; the builds before the level had no other
+\* (quorum.tla LeansAbove).
+LeansAbove(X, H, p) == p[1] > VQG(X, H)
 
 \* The scan over handles H: a device it cannot place names no slot.
-\* SH = ScanH(H). Only a device holding an uberblock names a roster.
+\* SH = ScanH(H). Only a device holding an uberblock names a roster, and one whose ring
+\* does not read holds none the scan can see.
 ScanH(H) == { d \in H : Placed(d) }
-Named0(SH) == { croster[Newest(d)] : d \in { e \in SH : HasUb(e) } }
+Named0(SH) ==
+    { croster[Newest(d)] : d \in { e \in SH : HasUb(e) /\ RingReads(e) } }
 \* A roster a named roster's pick carries is tried too, to four steps: P
 \* the rosters reached, F those first reached at the last step.
 RECURSIVE Close(_, _, _, _)
@@ -394,30 +464,80 @@ Close(SH, P, F, k) ==
                     \ P
          IN  Close(SH, P \cup new, new, k - 1)
 NamedAt(SH, Y) ==
-    { DevGen(d) : d \in { e \in SH : HasUb(e) /\ croster[Newest(e)] = Y } }
+    { DevGen(d) : d \in { e \in SH : /\ HasUb(e) /\ RingReads(e)
+                                     /\ croster[Newest(e)] = Y } }
+\* (ex) sync.c sync_cut_by_a_handle: CutAmong over every handle.
+CutPast(SH, g, c) == CutAmong(SH, g, c)
+NoPast(SH, g, c) == FALSE
 \* A content carrying Y other than c could be acknowledged at gen g: one
 \* no handle read holds (the unknown votes alone a quorum), or one held.
 MayAckAt(Y, SH, g, c) ==
     \/ Cardinality(Unk(Y, SH)) + Cardinality(HidAt(Y, SH, g)) >= Q(Y)
     \/ \E c2 \in HeldAt(Y, SH, g) :
-          c2 # c /\ croster[c2] = Y /\ Possible(Y, SH, g, c2) >= Q(Y)
+          /\ IF c = 0 THEN TRUE ELSE ~Alike(c2, c)
+          /\ croster[c2] = Y /\ Possible(Y, SH, g, c2) >= Q(Y)
+          /\ ~CutPast(SH, g, c2)
 MayAckFrom(Y, SH, amax, c) ==
     \E g \in amax..MaxGen : MayAckAt(Y, SH, g, IF g = amax THEN c ELSE 0)
-NamedNear(SH, Y, amax) == \E g \in NamedAt(SH, Y) : g + 1 >= amax
+\* sync.c sync_answer_stood: the scan's answer c, of gen amax, was held by a quorum of
+\* the roster it carries: as read, or because a handle holds a claim or a reservation of
+\* that roster one gen above. Stood <- NeverStood: roster_left_stood_buggy.
+Stood(SH, amax, c) ==
+    LET R  == croster[c]
+        HR == { d \in SH : HasUb(d) /\ RingReads(d) }
+    IN  \/ Cardinality({ d \in R \cap HR : Slot(d, amax) = c }) >= Q(R)
+        \/ /\ amax < MaxGen
+           /\ \E d \in HR : LET u == Slot(d, amax + 1)
+                            IN  u # 0 /\ ~IsFinal(u) /\ croster[u] = R
+NeverStood(SH, amax, c) == FALSE
+\* What slots name beside the handles' newest (sync.c sync_name_by_slots): where the
+\* answer is a final that has not stood, the rosters any slot from amax - 1 up carries.
+\* (A content read below amax is stamped anew by the pick, and is no final then.)
+BySlots(SH, amax, c) == IsFinal(c) /\ CGen(c) = amax /\ ~Stood(SH, amax, c)
+SlotNames(SH, amax, c) ==
+    IF ~BySlots(SH, amax, c) THEN {}
+    ELSE { croster[Slot(x[1], x[2])] :
+             x \in { y \in { d \in SH : HasUb(d) /\ RingReads(d) }
+                           \X ((amax - 1)..(amax + 1)) :
+                       y[2] \in 1..MaxGen /\ Slot(y[1], y[2]) # 0 } }
+\* Each is tried as the rosters the newest carry are. Tries <- TriesNone: they are
+\* named and their picks not asked for (roster_two_tried_buggy).
+Tries(SH, amax, c) ==
+    IF Poison = "acknamed" THEN SlotNames(SH, amax, c) ELSE {}
+TriesNone(SH, amax, c) == {}
+\* Y may be the roster the pool had at amax - 1 or since: the newest a handle shows, of
+\* such a gen, carries it; or a slot names it. Not by the newest alone (NamedShown,
+\* roster_two_names_buggy), nor by a slot that does not read, of a handle whose newest
+\* carries Y (NamedHidden, roster_left_names_buggy).
+NamedShown(SH, Y, amax, c) == \E g \in NamedAt(SH, Y) : g + 1 >= amax
+NamedNear(SH, Y, amax, c) ==
+    NamedShown(SH, Y, amax, c) \/ Y \in SlotNames(SH, amax, c)
+NamedHidden(SH, Y, amax, c) ==
+    \/ \E g \in NamedAt(SH, Y) : g + 1 >= amax
+    \/ \E d \in SH : /\ HasUb(d) /\ RingReads(d) /\ croster[Newest(d)] = Y
+                     /\ \E g \in (DevGen(d) + 1)..MaxGen :
+                           Hid(d, g) /\ g + 1 >= amax /\ g <= amax + 2
+\* c is a final that has not stood and no handle shows a content of the gen below it:
+\* nothing says whose that was, and the scan refuses (sync.c unsaid). UnsaidNever:
+\* roster_two_below_buggy, roster_one_below_buggy.
+Unsaid(SH, amax, c) ==
+    /\ Poison = "acknamed" /\ amax > 1 /\ BySlots(SH, amax, c)
+    /\ \A d \in SH : RingReads(d) => Slot(d, amax - 1) = 0
+UnsaidNever(SH, amax, c) == FALSE
 Poisons(SH, Y, amax, c) ==
     CASE Poison = "all"      -> High(Y, SH) >= amax
-      [] Poison = "named"    -> High(Y, SH) >= amax /\ NamedNear(SH, Y, amax)
+      [] Poison = "named"    -> High(Y, SH) >= amax /\ NamedNear(SH, Y, amax, c)
       [] Poison = "ack"      -> MayAckFrom(Y, SH, amax, c)
       [] Poison = "acknamed" -> MayAckFrom(Y, SH, amax, c)
-                                /\ NamedNear(SH, Y, amax)
+                                /\ NamedNear(SH, Y, amax, c)
       [] OTHER               -> FALSE
 
 \* The scan's answer: {} refuses, else one <<roster, gen, content>>. Each
-\* roster tried is picked once: PK pairs it with its pick.
-Answer(H) ==
-    LET SH == ScanH(H)
-        N0 == Named0(SH)
-        PK == { <<Y, Pick(Y, SH)>> : Y \in Close(SH, N0, N0, 4) }
+\* roster tried (T) is picked once: PK pairs it with its pick. Asked again while the
+\* slots name rosters not tried yet (Tries).
+RECURSIVE AnswerOf(_, _)
+AnswerOf(SH, T) ==
+    LET PK == { <<Y, Pick(Y, SH)>> : Y \in T }
         ok == { <<u[1], u[2][1], u[2][2]>> :
                   u \in { v \in PK : v[2] # NONE /\ croster[v[2][2]] = v[1] } }
         refusers == { v[1] : v \in { u \in PK : u[2] = NONE } }
@@ -432,13 +552,21 @@ Answer(H) ==
                          ELSE IF poss = {} THEN top
                          ELSE IF Cardinality({ t[3] : t \in poss }) = 1
                               THEN poss ELSE {}
+                 more == (UNION { Tries(SH, amax, t[3]) : t \in pick }) \ T
              IN  IF \E d \in SH : DevGen(d) > amax + 1 THEN {}
+                 ELSE IF more # {}
+                 THEN AnswerOf(SH, Close(SH, T \cup more, more, 4))
+                 ELSE IF \E t \in pick : Unsaid(SH, amax, t[3]) THEN {}
                  ELSE IF \E Y \in refusers, t \in pick :
                            Poisons(SH, Y, amax, t[3]) THEN {}
                  \* (neither content of a tie possibly acknowledged: either
                  \* may answer, so both are offered; never under StepDown)
                  ELSE pick
         ELSE IF Cardinality(ok) = 1 THEN ok ELSE {}
+Answer(H) ==
+    LET SH == ScanH(H)
+        N0 == Named0(SH)
+    IN  AnswerOf(SH, Close(SH, N0, N0, 4))
 
 Rosters == { croster[c] : c \in 1..MaxC } \ {{}}
 
@@ -590,7 +718,7 @@ Crash ==
 MountAs(X, a, c, ro) ==
     /\ a + 1 <= MaxGen
     /\ bad_lost' = (bad_lost \/ a < pub_g \/ CGen(c) < pub_g
-                    \/ (CGen(c) = pub_g /\ c # pub_c))
+                    \/ (CGen(c) = pub_g /\ ~SameTree(c, pub_c)))
     /\ bad_damaged' = (bad_damaged \/ ctree[c] \in damaged)
     /\ opens' = opens + 1
     /\ IF ro
@@ -608,7 +736,7 @@ MountAs(X, a, c, ro) ==
 LevelAs(X, a, c) ==
     /\ a + 1 <= MaxGen
     /\ bad_lost' = (bad_lost \/ a < pub_g \/ CGen(c) < pub_g
-                    \/ (CGen(c) = pub_g /\ c # pub_c))
+                    \/ (CGen(c) = pub_g /\ ~SameTree(c, pub_c)))
     /\ bad_damaged' = (bad_damaged \/ ctree[c] \in damaged)
     /\ opens' = opens + 1
     /\ s_roster' = X /\ s_next' = X /\ s_auth' = a /\ s_tree' = ctree[c]
@@ -640,7 +768,8 @@ PlainOpen(X) ==
            /\ OpenAs(X, H, p)
            /\ UNCHANGED <<faulted, dead, s_dead, back>>
 
-\* The scan over any devices the caller hands in.
+\* The scan over any devices the caller hands in, and the open of its answer, which
+\* reads those the answer leaves out too (stm_pool_open_opts' beside).
 ScanOpen(H) ==
     /\ phase = "Down" /\ opens < MaxOpens
     /\ \E t \in Answer(H) : OpenAs(t[1], ScanH(H), <<t[2], t[3]>>)
@@ -808,16 +937,19 @@ Tear(d) ==
                    swaps, bad_lost, bad_damaged>>
 
 \* Between sessions a slot other than its device's newest stops reading, or
-\* reads again (MaxHid at once).
+\* reads again (MaxHid at once): of a gen up to one above any device's newest, where
+\* a write that failed a lap of the ring ago may have left it torn.
 HideSet(d, g, v) ==
     /\ phase = "Down" /\ ring' = [ring EXCEPT ![d][g] = v]
     /\ UNCHANGED <<croster, ctree, next_c, next_t, phase, s_roster, s_next,
                    s_auth, s_tree, s_gen, s_c, s_fc, added, adds, removes,
                    opens, commits, pub_g, pub_c, damaged, faulted, faults, dead, s_dead, back,
                    ident, swaps, quiet, bad_lost, bad_damaged>>
+Hideable(d, g) == g # DevGen(d)
+HideAny(d, g) == TRUE
 Hide(d, g) ==
     /\ Cardinality(Hids) < MaxHid /\ ~Hid(d, g) /\ HasUb(d)
-    /\ g # DevGen(d) /\ g <= MaxOf({ DevGen(e) : e \in Dev })
+    /\ Hideable(d, g) /\ g <= MaxOf({ DevGen(e) : e \in Dev }) + 1
     /\ HideSet(d, g, MaxC + 1 + ring[d][g])
 Unhide(d, g) == MaxHid > 0 /\ Hid(d, g) /\ HideSet(d, g, ring[d][g] - MaxC - 1)
 \* Nothing hidden but what a crash tore.
@@ -853,7 +985,7 @@ TypeOK ==
     /\ ident \in [Dev -> BOOLEAN]
 
 \* No mount loses the last acknowledged final or claim: not below its gen,
-\* and at its gen only its content.
+\* and at its gen only its tree, under its roster.
 MountKeepsPublished == ~bad_lost
 
 \* No mount picks a tree an acknowledged claim or final freed.
@@ -865,6 +997,47 @@ MountIntact == ~bad_damaged
 ScanNotStuck ==
     (phase = "Down" /\ faulted = {} /\ swaps = 0 /\ SlotsRead)
         => Answer(Dev) # {}
+
+\* (ex): as many devices gone as every roster a content carries can do
+\* without, the others read, no disk swapped: the scan answers.
+ScanNotStuckGone ==
+    (/\ phase = "Down" /\ swaps = 0 /\ SlotsRead
+     /\ \A X \in Rosters : Cardinality(X \ faulted) >= Q(X))
+        => Answer(Dev \ faulted) # {}
+
+\* (ez): and with slots damaged, their devices and those gone within what every
+\* roster can do without. Asked where one device alone has damaged slots, ever.
+ScanNotStuckDamaged ==
+    LET bad == faulted \cup { x[1] : x \in Hids }
+    IN  (/\ phase = "Down" /\ swaps = 0
+         /\ \A X \in Rosters : Cardinality(X \ bad) >= Q(X))
+            => Answer(Dev \ faulted) # {}
+
+\* (ex): what the scan answers then, the plain open of that roster takes from its
+\* own devices.
+AnswerOpens ==
+    (/\ phase = "Down" /\ swaps = 0 /\ SlotsRead
+     /\ \A X \in Rosters : Cardinality(X \ faulted) >= Q(X))
+        => \A t \in Answer(Dev \ faulted) :
+               /\ Pick(t[1], t[1] \ faulted) = <<t[2], t[3]>>
+               /\ t \in Answer(t[1] \ faulted)
+
+\* (ex): the scan answers too where only the roster acknowledged last keeps its
+\* quorum, unless what is read of another could have been acknowledged in that
+\* one: not a final short of its quorum beside a content that is none.
+ScanNotStuckOwn ==
+    LET P == croster[pub_c]
+        H == Dev \ faulted
+        Cut(g, c) == /\ IsFinal(c)
+                     /\ \E d \in H : /\ Slot(d, g) # 0 /\ ~IsFinal(Slot(d, g))
+                                    /\ croster[Slot(d, g)] # croster[c]
+                     /\ Cardinality(HoldersOf(croster[c], H, g, c)) < Q(croster[c])
+    IN  (/\ phase = "Down" /\ swaps = 0 /\ SlotsRead
+         /\ Cardinality(P \ faulted) >= Q(P)
+         /\ \A g \in pub_g..MaxGen : \A c \in HeldAt(Dev, H, g) :
+               croster[c] = P \/ Cut(g, c)
+                 \/ Possible(croster[c], H, g, c) < Q(croster[c]))
+        => Answer(H) # {}
 
 \* Vote 166: after a crash, the session's roster read without one of its
 \* devices (faulted, or a disk swapped in), the others placed, one
@@ -895,11 +1068,10 @@ ScanAnswersCurrent ==
 \* declared device that came back is read). A remove of a dead device that
 \* crashed mid-change included (OwnRoster). A declared device that came
 \* back and is lost again is an ordinary fault until a dead open declares
-\* it again (back): a cut claim and a cut reservation at one gen are two
-\* contents (review round 3 R3-F1), in the code too unless the session
-\* allocated nothing between them (a reservation stamps the session's
-\* allocator statistics, OPEN-BUGS (ej)), and a lost vote between them is
-\* the documented true tie.
+\* it again (back): two trees cut at one gen are two contents, and a lost
+\* vote between them is the documented true tie. (A cut claim and a cut
+\* reservation of one tree were one too, review round 3 R3-F1, until
+\* SettleTies.)
 DeadNotStuck ==
     (/\ phase = "Down" /\ faulted \subseteq dead \ back /\ SlotsRead
      /\ \A d \in (Old \cup added) \ dead : ident[d])

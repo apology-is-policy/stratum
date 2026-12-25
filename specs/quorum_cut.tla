@@ -16,12 +16,13 @@
 (* quorum_five.cfg does not reach it: its faults come first.               *)
 (***************************************************************************)
 EXTENDS quorum
-CONSTANT d1, d2, d3, d4, d5
+CONSTANT d1, d2, d3, d4, d5,
+         Failing  \* the devices that may fail, ever
 CutInit ==
     /\ dev_ring = [d \in Devices |-> [g \in 1..MaxGen |->
           CASE g = 1 -> 1
             [] g = 2 -> ResTwin(1)
-            [] g = 3 /\ d \in {d1, d4} -> 2
+            [] g = 3 /\ d \in {d1, d4} -> FinTwin(2)
             [] g = 3 /\ d = d2 -> 1
             [] OTHER -> 0]]
     /\ dev_state = [d \in Devices |-> "ONLINE"]
@@ -32,4 +33,19 @@ CutInit ==
     /\ damaged = {} /\ mount_damaged = FALSE /\ disk = dev_ring
 CutSpec == CutInit /\ [][Next]_vars
 TwoAtATime == Cardinality(Devices \ OnlineDevices) <= 2
+\* What the pool tolerates is one set of devices for good, gone or with slots
+\* unread: every other took each level and claim whole (AllTook), so what stands
+\* beside one at its gen is on that set alone. Three that take turns, two at a
+\* time, can leave two trees at one gen that no open tells apart, the settled tie
+\* or not.
+OnlyFailing == Devices \ OnlineDevices \subseteq Failing
+HideableFailing(g, W) ==
+    { d \in OnlineDevices \cap Failing : DevGen(d) # g /\ Shown(d, W) # g }
+TopsFailing == SUBSET { d \in OnlineDevices \cap Failing : DevGen(d) > 0 }
+\* (Asked so, not by the CONSTRAINT alone: TLC judges the states a constraint cuts
+\* off, it only goes no further from them.)
+GoneFailing   == OnlyFailing => MountNotStuckGone
+WithinFailing == OnlyFailing => MountNotStuckWithin
+DamagedFailing == OnlyFailing => MountNotStuckDamaged
+CutMaxGen == 5
 ====

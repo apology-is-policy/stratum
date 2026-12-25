@@ -44,7 +44,8 @@ stm_status stm_pool_open (const stm_pool_open_opts *opts, stm_pool **out);
 void       stm_pool_close(stm_pool *p);    // does NOT close bdevs (borrowed)
 ```
 
-`stm_pool_open_opts`: pool_uuid + device_count + device[] + read_only.
+`stm_pool_open_opts`: pool_uuid + device_count + device[] + read_only +
+beside_count + beside[].
 `stm_pool_open` validates: device count in `[1, STM_POOL_DEVICES_MAX]`;
 live slots have non-NULL bdev, a FAULTED one excepted (its device may be
 gone, below); REMOVED slots have NULL bdev + preserved
@@ -52,7 +53,12 @@ UUID (burned-UUID tracking); UUIDs non-zero and unique within roster
 (live OR removed); role/class/state in range. On success, finalizes
 `stm_pool_roster_hash`. A multi-device remount builds the opts with
 `stm_sync_scan_roster` (07, the pool to open): the roster the pool's
-quorum holds, each slot's device matched by the uuid its uberblocks carry.
+quorum holds, each slot's device matched by the uuid its identity record
+carries, and in `beside` the devices the scan was handed that are no slot
+of it. The pool keeps those handles, borrowed like the slots' own, for the
+open that follows to read (`stm_pool_beside_count`, `stm_pool_beside`);
+nothing is written to them, and they are no part of the roster or its hash.
+More than STM_POOL_DEVICES_MAX of them, or a NULL among them, is STM_EINVAL.
 
 ### Inspection
 
@@ -395,7 +401,7 @@ EVACUATING / REMOVED transitions are implemented.
 | Suite | Count | Coverage |
 |---|---|---|
 | `test_pool` | 57 | open validation (zero count / duplicate UUID / malformed / a recorded size no layout fits; a FAULTED slot without its device admitted, the roster hash the same, rejoin and evacuation then refused STM_ENODEV, every other live state without one refused); roster encode/decode + hash determinism + identity-change sensitivity; fs format/mount roundtrip; v4/v5 version refusals; a pool older than `STM_UB_VERSION_MIN_COMPAT` refuses STM_EBADVERSION; a v36 pool mounts, stays v36 read-only, and a read-write commit stamps v37 in every copy (vote 193); pool-mismatch refused; add_device; remove floor + burned-UUID; begin/finish evacuation guards; device-0 refusals across all mutators; fail/rejoin cycle + mirror_read FAULTED skip; RO pool refuses every mutator; replace-in-flight claim mechanics (set/clear/idempotent same-slot/refuse different-slot/expected_slot authorization/_locked-bypass; **R23 P3-2: add_device collision-only**, succeeds at non-claimed tail); the recorded-size layout (v35): add_device lays a device out at its size, and a grown device keeps its data area RW and RO while a shrunk one refuses the mount, RW and RO; the dead open's primitives: a declaration from ONLINE, EVACUATING and FAULTED, and of a slot a roster records UNSET, in memory alone (the roster encoded and its hash keep the recorded state; a second declaration naming another state refused; the declared slot refuses rejoin and evacuation; removed either way it encodes REMOVED), and its removal beside an evacuation, which counts as leaving against the floor. |
-| `test_sync_multi` | 176 | (See [07-sb-sync.md](07-sb-sync.md).) Multi-device quorum commit, mirror reservation, replace_device_online happy path + unsupported-paths, evacuation step happy path + non-evacuating-refused, safe-removal drain check, concurrent-reader/writer TSan stress, replace-resume-from-ADDED-ONLINE, replace-claim-blocks-concurrent-mutators, replace-multi-retry-converges, sync-wrapper-bypass closed. |
+| `test_sync_multi` | 183 | (See [07-sb-sync.md](07-sb-sync.md).) Multi-device quorum commit, mirror reservation, replace_device_online happy path + unsupported-paths, evacuation step happy path + non-evacuating-refused, safe-removal drain check, concurrent-reader/writer TSan stress, replace-resume-from-ADDED-ONLINE, replace-claim-blocks-concurrent-mutators, replace-multi-retry-converges, sync-wrapper-bypass closed. |
 
 ## Status
 

@@ -202,8 +202,9 @@ void stm_sync_pool_serial(const stm_sync *s, uint8_t out[16]);
  * Mount-time open. Flushes each device opened writable and drops what the
  * system caches of it (stm_bdev_settle: one flush, a second where that fails),
  * so that what it reads, and writes over for it, is what a power loss would
- * leave. Then scans all labels x commit ring slots and picks the
- * authoritative uberblock (vote 166; quorum.tla Mount, roster.tla Pick):
+ * leave (so no other session may be writing through one of them). Then scans all
+ * labels x commit ring slots and picks the authoritative uberblock (vote 166;
+ * quorum.tla Mount, roster.tla Pick):
  *   - the gen: of the devices read, a quorum reaches VQG (the quorum-th
  *     highest of their newest gens); a device whose scan refused, or a
  *     live slot with no device placed, is an unknown vote, as high as any
@@ -346,12 +347,12 @@ stm_status stm_sync_open(stm_pool *p, stm_alloc *a,
  * and version stay 0 otherwise. A multi-device pool's STM_EIO for an
  * unknown vote leaves gen 0: the refusal is the pool's, not one copy's.
  * With more than one device handle the open also runs
- * stm_sync_scan_roster's rule over its handles and refuses, writing
- * nothing, with that scan's refusal, or STM_EIO when the content its pick
- * took is not one that scan answers (OPEN-BUGS (aw), roster.tla
- * PlainChecks): an older roster a
- * disk left behind could otherwise mount below a commit another
- * roster's quorum acknowledged. An uberblock could have been acknowledged
+ * stm_sync_scan_roster's rule over its handles, those the pool was opened
+ * beside among them (stm_pool_open_opts), and refuses, writing nothing,
+ * with that scan's refusal, or STM_EIO when the content its pick took is
+ * not one that scan answers (OPEN-BUGS (aw), roster.tla PlainChecks): an
+ * older roster a disk left behind could otherwise mount below a commit
+ * another roster's quorum acknowledged. An uberblock could have been acknowledged
  * only by a quorum of the roster it carries (roster.tla OwnRoster). When
  * nothing at the gen it takes could have been, the pick mounts the tree of
  * the newest gen below where one could have been, stamped with the gen it
@@ -446,8 +447,10 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
  * writing nothing (specs/roster.tla Answer, vote 164), though a handle opened
  * for writing is flushed first, which can put a dead process's last writes on
  * its medium, and has its cached pages dropped (stm_bdev_settle). Each device's
- * newest uberblock names a roster, tried newest first, and so does the
- * uberblock each roster's pick takes; with each roster the open's pick
+ * newest uberblock names a roster, tried newest first, and so do the
+ * uberblock each roster's pick takes and, under an answer that is a commit's
+ * final no quorum is known to have held, those in the slots around its gen;
+ * with each roster the open's pick
  * runs over the devices, a slot matched to the device whose identity
  * record names it (vote 165). A slot not REMOVED that no device matches
  * (absent, a blank disk, its labels unreadable) is an unknown vote, and
@@ -461,19 +464,25 @@ stm_status stm_sync_open_dead(stm_pool *p, stm_alloc *a,
  * accepted at that gen the scan refuses STM_EIO: each pick takes only one
  * that could have been acknowledged in its own roster. A roster whose pick
  * refuses refuses the scan only when it could hold a commit at the
- * answer's gen: an uberblock carrying it, other than the answer, could
- * have been acknowledged at that gen or the next, and a handle's newest
- * uberblock carries it at that gen less one or above.
+ * answer's gen or above: an uberblock carrying it, other than the answer,
+ * could have been acknowledged at that gen or one of the next two, and it may be
+ * the roster the pool had at that gen less one or since: the newest uberblock of a
+ * handle, of such a gen, carries it; or the answer is a commit's final no quorum is
+ * known to have held, and one in any slot does. Under such a final the scan also
+ * refuses (STM_EIO) where no handle shows an uberblock of the gen below it: a roster
+ * change may have been cut there, and nothing says whose the pool was.
+ * No session may be writing through a handle handed in, whatever pool it is of: the
+ * flush answers for a write that session lost, and its commit would not hear of it.
  * out: the pool uuid, the device count and the devices of the answer's
  * roster, each bdev the matched handle, or NULL with a live slot presented
  * FAULTED (stm_pool_open admits a live slot without a device only so, and
  * the open reads it as the roster the answer carries: OPEN-BUGS (an));
- * read_only false, the caller's to set; a handle no slot matches is left
- * out. out_auth_gen, if
+ * read_only false, the caller's to set; a handle of the pool that no slot
+ * matches in `beside`, which the open reads: leave it there and the handle
+ * open, or the open can refuse what the scan answered. out_auth_gen, if
  * not NULL: the gen the open would take (the session's; the tree it mounts
  * may be a lower gen's, sync_pick_canonical's step-down). why: as
- * stm_sync_open_ex's, for
- * the refusal returned.
+ * stm_sync_open_ex's, for the refusal returned.
  *   STM_EINVAL   devs or out NULL, ndevs 0 or over STM_POOL_DEVICES_MAX, a
  *                NULL handle, handles of two pools or two of one device.
  *   STM_ENOENT   no device holds an uberblock; a device's scan refusal

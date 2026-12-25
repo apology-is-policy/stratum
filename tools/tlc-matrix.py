@@ -7,7 +7,8 @@
   tlc-matrix.py release                each RELEASE cfg and its module, one a line
   tlc-matrix.py release JAR [CAP]      TLC on every RELEASE cfg to its end (no cap unless CAP);
                                        exit 1 on a wrong verdict
-  tlc-matrix.py lint                   every cfg has a module; its EXPECT, HEAVY and RELEASE lines are well formed
+  tlc-matrix.py lint                   every cfg has a module, which has each name the cfg takes from it;
+                                       its EXPECT, HEAVY and RELEASE lines are well formed
   tlc-matrix.py run JAR MODULE [CAP]   TLC on every cfg of MODULE but the HEAVY; exit 1 on a wrong verdict
   tlc-matrix.py run-one JAR CFG [CAP]  TLC on one cfg, HEAVY or not, judged the same way
   tlc-matrix.py simulate JAR CFG SECS  TLC's random simulation of one cfg for SECS seconds:
@@ -118,13 +119,53 @@ def owner(cfg, mods):
     return None
 
 
+CONST_BLOCK = re.compile(r"^[ \t]*CONSTANTS?\b(.*?)(?=^\s*(?:VARIABLES?|ASSUME|ASSUMPTION|CONSTANTS?"
+                         r"|EXTENDS|INSTANCE|LOCAL|RECURSIVE|THEOREM|----|====|\w+(?:\([^)]*\))?\s*==)|\Z)",
+                         re.M | re.S)
+DEFINED = re.compile(r"^[ \t]*(?:LOCAL[ \t]+)?(\w+)[ \t]*(?:\((?:[^()=]|\([^()=]*\))*\))?[ \t]*==", re.M)
+
+
+def module_names(mod, mods, seen=None):
+    """What a cfg of module `mod` may name: the definitions and constants of it
+    and of the specs/ modules it extends."""
+    seen = set() if seen is None else seen
+    if mod in seen or mod not in mods:
+        return set()
+    seen.add(mod)
+    text = open(os.path.join(SPECS, mod + ".tla"), encoding="utf-8").read()
+    text = re.sub(r"\(\*.*?\*\)", " ", text, flags=re.S)
+    text = re.sub(r"\\\*.*", "", text)
+    names = set(DEFINED.findall(text))
+    for block in CONST_BLOCK.findall(text):
+        names |= set(re.findall(r"\w+", block))
+    for line in re.findall(r"^[ \t]*EXTENDS\b((?:[^\n]*,[ \t]*\n)*[^\n]*)", text, re.M):
+        for m in re.findall(r"\w+", line):
+            names |= module_names(m, mods, seen)
+    return names
+
+
+def named_by(text):
+    """The names a cfg takes from its module: what it runs and checks, and both
+    sides of each substitution."""
+    out, section = set(), None
+    for line in text.splitlines():
+        line = line.partition("\\*")[0]
+        out |= {n for pair in re.findall(r"(\w+)\s*<-\s*(\w+)", line) for n in pair}
+        for word in line.split():
+            if word in SECTIONS:
+                section = word
+            elif section and section not in ("CONSTANT", "CONSTANTS", "CHECK_DEADLOCK"):
+                out.add(word)
+    return out
+
+
 def cfgs():
     """[(cfg, module, expect, heavy, release)], problems: expect is None for a
     clean cfg and "" for a mutant without exactly one EXPECT line (a problem
     too); a witness is a cfg with no "_buggy" in its name and one EXPECT line.
     heavy and release are the HEAVY and RELEASE lines' reasons, or None."""
     mods = modules()
-    out, bad = [], []
+    out, bad, known = [], [], {}
     for f in sorted(os.listdir(SPECS)):
         if not f.endswith(".cfg"):
             continue
@@ -134,6 +175,10 @@ def cfgs():
             bad.append(f"{f}: no module (its name is no module and starts with none)")
             continue
         text = open(os.path.join(SPECS, f)).read()
+        if m not in known:
+            known[m] = module_names(m, mods)
+        for name in sorted(named_by(text) - known[m]):
+            bad.append(f"{f}: names {name}, which its module {m} does not have")
         exp = EXPECT.findall(text)
         hv = HEAVY.findall(text)
         if len(EXPECT_ANY.findall(text)) != len(exp):
@@ -293,13 +338,16 @@ def tlc(jar, c, m, cap, flags=(), exp=None):
     """TLC on cfg c of module m, as judged_cfg has it for `exp` (as it stands
     without one): (output, rc or None on timeout, secs, states)."""
     with tempfile.TemporaryDirectory() as meta:
+        # TLC unpacks the standard modules into java.io.tmpdir under their own names:
+        # in one directory, a run beside this one can read a half-written one.
         cfg = os.path.join(meta, c + ".cfg")
         with open(os.path.join(SPECS, c + ".cfg")) as src, open(cfg, "w") as dst:
             dst.write(judged_cfg(src.read(), exp))
         t0 = time.time()
         try:
             p = subprocess.run(
-                ["java", "-XX:+UseParallelGC", "-cp", jar, "tlc2.TLC",
+                ["java", "-Djava.io.tmpdir=" + meta, "-XX:+UseParallelGC", "-cp", jar,
+                 "tlc2.TLC",
                  "-workers", "auto", "-metadir", meta, *flags,
                  "-config", cfg, m + ".tla"],
                 cwd=SPECS, capture_output=True, text=True, timeout=cap)
@@ -330,6 +378,8 @@ def cmd_probe(jar, cap):
 
 
 def first_error(text):
+    if CLEAN in text:
+        return "a clean end"
     for line in text.splitlines():
         if line.startswith("Error:") or "is violated" in line or "Deadlock reached" in line:
             return line.strip()[:200]

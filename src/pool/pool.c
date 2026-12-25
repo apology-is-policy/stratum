@@ -74,6 +74,9 @@ struct stm_pool {
     /* A dead open that failed once it declared or removed a slot left
      * this roster ahead of the disks (stm_pool_spend). */
     bool             spent;
+    /* stm_pool_open_opts.beside; written by stm_pool_open alone. */
+    size_t           beside_count;
+    stm_bdev        *beside[STM_POOL_DEVICES_MAX];
 };
 
 /* ========================================================================= */
@@ -305,6 +308,10 @@ stm_status stm_pool_open(const stm_pool_open_opts *opts, stm_pool **out)
         }
     }
 
+    if (opts->beside_count > STM_POOL_DEVICES_MAX) return STM_EINVAL;
+    for (size_t i = 0; i < opts->beside_count; i++)
+        if (!opts->beside[i]) return STM_EINVAL;
+
     stm_pool *p = calloc(1, sizeof *p);
     if (!p) return STM_ENOMEM;
 
@@ -327,6 +334,8 @@ stm_status stm_pool_open(const stm_pool_open_opts *opts, stm_pool **out)
     }
     p->roster_hash    = hash_of_devs(p->devices, p->device_count);
     p->replace_claim  = STM_POOL_REPLACE_CLAIM_NONE;
+    p->beside_count   = opts->beside_count;
+    memcpy(p->beside, opts->beside, opts->beside_count * sizeof p->beside[0]);
 
     *out = p;
     return STM_OK;
@@ -531,6 +540,14 @@ size_t stm_pool_live_device_count(const stm_pool *p) {
         if (p->devices[i].state != STM_DEV_STATE_REMOVED) live++;
     }
     return live;
+}
+
+size_t stm_pool_beside_count(const stm_pool *p) {
+    return p ? p->beside_count : 0;
+}
+
+stm_bdev *stm_pool_beside(const stm_pool *p, size_t i) {
+    return p && i < p->beside_count ? p->beside[i] : NULL;
 }
 
 stm_bdev *stm_pool_device_bdev(stm_pool *p, uint16_t device_id) {
