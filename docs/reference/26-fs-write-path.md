@@ -259,6 +259,23 @@ blocks that hold no run long enough, a device error or an undercount, and
 the bytes stay buffered for a later commit, which drains first as well
 (`fs_the_reclaim_never_commits_over_a_failed_drain`).
 
+A failed drain must leave the next one its room, or no commit ever follows.
+A device write that fails has used its nonce, so its blocks wait for a
+commit, while the bytes keep their whole charge. A pool that was full lost
+17 blocks for each 64 KiB run and each try, until the free blocks no longer
+held the charges and every commit answered `STM_ENOSPC` with the device long
+back. So a drain whose loss the free blocks could not bear tries its place
+with zeros first and loses nothing (`07-sb-sync.md`): a device that is gone
+for a while costs at most what the pool had to spare. The metadata claims
+are kept too: a drain that failed with none of the file's records changed
+gives its inode's IOU back what it spent (`fs_iou_unspent`), where each try
+used to claim it again. What can still use the room up is a device that takes
+the zeros and refuses the bytes after them, again and again, or memory that
+runs out between a write and its index step. The log names bytes that
+cannot go out, once a generation (`write-held`, `22-ctl.md`), since no op's
+own answer says that nothing commits
+(`fs_buffered_bytes_go_out_after_a_device_refused_many_writes`).
+
 `drain_inode_coalesced_locked` (`src/dirty_buffer/dirty_buffer.c:866`) is the
 **#352 amplification fix**. Without it each ≤ 4 KiB range became its own extent,
 each paying a full AEAD-tag block → ~2–2.7× storage amplification that exhausted
@@ -509,7 +526,7 @@ that guard turns red. `test_fs` holds 294 tests and
   kept buffered, failed every later commit of the pool, and the files written
   after it were lost at unmount (X6). The drain callback (`fs_flush_drain_cb`)
   drops exactly that run when the failure is one of the file's own records
-  (`out_unwritable`): the merge read or the promote of a record the cover
+  (`fs_cover_fate.unwritable`): the merge read or the promote of a record the cover
   takes found the RECORD bad (`stm_sync_read_extent_ex`'s and
   `stm_sync_promote_cold_at`'s `out_record_bad`: CAS content gone, a length
   or replica count that does not match, no key for it in this mount, a

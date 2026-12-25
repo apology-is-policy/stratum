@@ -352,7 +352,10 @@ Every successful admin write logs `result=ok` to /events via
   fs's event sink (`stm_fs_set_event_sink`) and `stm_ctl_destroy` removes it.
   A flush that dropped a file's run logs `write-error dataset=D ino=I gen=G
   off=O len=L status=S (...): run dropped, fsync answers EIO`, and a report
-  the 256-file bound evicts logs `... report evicted unmade`. The fs calls the
+  the 256-file bound evicts logs `... report evicted unmade`. A flush that
+  failed and kept the run logs `write-held dataset=D ino=I off=O len=L status=S
+  (...): bytes stay buffered, nothing commits until they are written`, the first
+  of each generation only. The fs calls the
   sink under its own locks, which holds because `event_mu` is a leaf.
 
 ### Reader-vs-clear snapshot invalidation (R101 P2-1 → PARALLEL-1)

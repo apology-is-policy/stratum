@@ -13,6 +13,7 @@
 #include <stratum/dirent_testing.h>
 #include <stratum/extent.h>
 #include <stratum/extent_testing.h>
+#include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
 #include <stratum/cas.h>
 #include <stratum/fs.h>
@@ -1926,6 +1927,65 @@ STM_TEST(fs_a_write_refused_over_bytes_that_cannot_be_written_wedges_nothing) {
     STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, mine[0], 0, b, sizeof b));
     STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, mine[1], 0, b, sizeof b));
     STM_ASSERT_OK(stm_fs_commit(x.fs));
+    fo_down(&x);
+}
+
+static unsigned g_fo_held;
+
+static void fo_count_held(void *ctx, const char *line)
+{
+    (void)ctx;
+    if (strncmp(line, "write-held ", 11u) == 0) g_fo_held++;
+}
+
+/* A device that takes no write for a while costs a full pool no room that what is
+ * buffered needs: it goes out once the device writes again, however many ops failed
+ * over it, and a place that still takes none is passed by. The log says once what no
+ * commit can get past. */
+STM_TEST(fs_buffered_bytes_go_out_after_a_device_refused_many_writes) {
+    enum { MIB = 1024 * 1024, TRIES = 1000 };
+    static uint8_t b[FO_SMALL], got[FO_SMALL];
+    fo x = fo_up_sized("fo_outage", 8u * (uint64_t)MIB, 48u * (uint64_t)MIB);
+    stm_sync *s = stm_fs_sync_for_test(x.fs);
+    uint64_t f[FO_SMALLS], mine = 0;
+    fo_smalls(&x, f);
+    STM_ASSERT_OK(fo_create(&x, x.root, "mine", &mine));
+    fo_all_but(&x, 4u * (size_t)FO_SMALL);
+    unsigned n = 0;
+    for (; !fo_full(&x); n++) {
+        STM_ASSERT_TRUE(n < (unsigned)FO_SMALLS);
+        memset(b, (int)(0xa0u + n), sizeof b);
+        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f[n], 0, b, sizeof b));
+    }
+    const uint64_t gen = stm_sync_current_gen(s);
+    struct stm_bdev *d = stm_fs_bdev_for_test(x.fs);
+    g_fo_held = 0;
+    stm_fs_set_event_sink(x.fs, fo_count_held, NULL);
+    stm_bdev_inject_writes_read_only(d, true);
+    for (unsigned i = 0; i < (unsigned)TRIES; i++) {
+        STM_ASSERT_ERR(stm_fs_write(x.fs, x.ds, mine, 0, b, sizeof b), STM_ENOSPC);
+        STM_ASSERT_ERR(stm_fs_fsync(x.fs, x.ds, f[i % n], NULL), STM_EROFS);
+        STM_ASSERT_ERR(stm_fs_commit(x.fs), STM_EROFS);
+    }
+    stm_bdev_inject_writes_read_only(d, false);
+    STM_ASSERT_EQ(stm_sync_current_gen(s), gen);
+    STM_ASSERT_TRUE(stm_sync_pending_free_blocks(s) != 0u);     /* used a nonce */
+    STM_ASSERT_EQ(g_fo_held, 1u);
+    const uint32_t fired = stm_bdev_inject_fired_count(d);
+    stm_bdev_inject_fail_after(d, 1);
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    STM_ASSERT_EQ(stm_bdev_inject_fired_count(d), fired + 1u);
+    STM_ASSERT_EQ(stm_sync_dirty_reserved(s), 0u);
+    stm_fs_set_event_sink(x.fs, NULL, NULL);
+    STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, mine, 0, b, sizeof b));
+    fo_remount(&x);
+    for (unsigned i = 0; i < n; i++) {
+        size_t r = 0;
+        memset(b, (int)(0xa0u + i), sizeof b);
+        STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f[i], 0, got, sizeof got, &r));
+        STM_ASSERT_EQ(r, sizeof got);
+        STM_ASSERT_TRUE(memcmp(got, b, sizeof b) == 0);
+    }
     fo_down(&x);
 }
 

@@ -246,8 +246,14 @@ typedef struct {
  * have not yet spent (fs_iou_note_locked, fs_iou_spend). */
 typedef struct {
     fs_ext_claim c;
-    fs_ext_claim failed;    /* spent by drains that then failed to write */
+    fs_ext_claim failed;    /* spent by drains that then wrote only in part */
 } fs_iou;
+
+/* What came of a covering write (fs_write_extent_aligned_locked). */
+typedef struct {
+    bool unwritable;        /* it failed on one of the file's own records */
+    bool changed;           /* a piece landed, or a record was promoted */
+} fs_cover_fate;
 
 /* An inode's extent range in the durable tree: its leaves, counted up to
  * `limit`, read in `epoch`. */
@@ -325,6 +331,7 @@ struct stm_fs {
     uint64_t werr_seq;   /* the last drop's number */
     uint64_t werr_lost;  /* unmade reports the table evicted */
     uint32_t werr_stderr_lines;  /* taken by stderr, with no sink */
+    uint64_t held_told_gen;      /* fs_note_held */
     pthread_mutex_t promote_cur_mu;
     struct fs_promote_cursor promote_cur[FS_PROMOTE_CURSORS];  /* oldest first */
     uint32_t promote_cur_count;
@@ -4307,14 +4314,19 @@ static void fs_iou_unnote_locked(stm_fs *fs, const fs_ext_claim *x)
     u->c.drops  = fs_sat_sub(u->c.drops, x->drops);
 }
 
-/* A drain took `spent` from its inode's IOU and then failed to write,
- * keeping the run buffered: its next drain spends again, short by at
- * most what this one took. */
-static void fs_iou_mark_failed(stm_fs *fs, const fs_ext_claim *spent)
+/* A drain spent `need` and then failed to write, keeping the run buffered. Where
+ * no record changed, all of it is still admitted and none of it used: the next
+ * drain spends the same again, however many fail. Else that one spends again,
+ * short by at most what this one took. */
+static void fs_iou_unspent(stm_fs *fs, const fs_ext_claim *need, bool changed)
 {
     pthread_mutex_lock(&fs->admit_mu);
-    fs_iou *u = fs_iou_find(fs, spent->ds, spent->ino);
-    if (u) fs_ext_add(&u->failed, spent);
+    if (!changed) {
+        (void)fs_iou_note_locked(fs, need);
+    } else {
+        fs_iou *u = fs_iou_find(fs, need->ds, need->ino);
+        if (u) fs_ext_add(&u->failed, need);
+    }
     pthread_mutex_unlock(&fs->admit_mu);
 }
 
@@ -4325,9 +4337,7 @@ static void fs_iou_mark_failed(stm_fs *fs, const fs_ext_claim *spent)
  * cannot wait for one: a refusal answers STM_ENOSPC. The rest counts every
  * message as its own leaf: the inode's IOUs' reaches already count the leaves
  * its records lie on only for what they claimed. */
-/* `*out_taken` is what the spend took from the IOU. */
-static stm_status fs_iou_spend(stm_fs *fs, const fs_ext_claim *need,
-                               fs_ext_claim *out_taken)
+static stm_status fs_iou_spend(stm_fs *fs, const fs_ext_claim *need)
 {
     static const stm_sync_store_growth zg;
     pthread_mutex_lock(&fs->admit_mu);
@@ -4375,14 +4385,7 @@ static stm_status fs_iou_spend(stm_fs *fs, const fs_ext_claim *need,
     stm_status s = STM_OK;
     if (short_of)
         s = fs_admit_claims_locked(fs, NULL, 0u, &rest, 1u, &zg, true, false);
-    *out_taken = (fs_ext_claim){ .ds = need->ds, .ino = need->ino };
     if (s == STM_OK && u) {
-        out_taken->puts   = need->puts - fs_sat_sub(need->puts, have.puts);
-        out_taken->frag   = need->frag - fs_sat_sub(need->frag, have.frag);
-        out_taken->pieces = need->pieces -
-                            fs_sat_sub(need->pieces, have.pieces);
-        out_taken->dels   = need->dels - fs_sat_sub(need->dels, have.dels);
-        out_taken->drops  = need->drops - fs_sat_sub(need->drops, have.drops);
         u->c.puts   = fs_sat_sub(u->c.puts, need->puts);
         u->c.frag   = fs_sat_sub(u->c.frag, need->frag);
         u->c.pieces = fs_sat_sub(u->c.pieces, need->pieces);
@@ -4927,29 +4930,30 @@ static stm_status fs_rmw_read_span_locked(stm_fs *fs, uint64_t ds, uint64_t ino,
  * inside one; so it is promoted, to pieces of at most the recordsize, and
  * the caller looks again (*again). Anything else over the recordsize, or
  * one off the block grid, cannot be promoted: STM_ECORRUPT, which a drain
- * drops and reports (*unw). A promote that fails on the record's own
- * bytes sets *unw too. */
+ * drops and reports (`unwritable`). A promote that fails on the record's own
+ * bytes sets that too. */
 static stm_status fs_cover_big_record_locked(stm_fs *fs, uint64_t ds,
                                              uint64_t ino,
                                              const stm_extent_record *e,
                                              uint64_t *promoted_at, bool *again,
-                                             bool *unw)
+                                             fs_cover_fate *fate)
 {
     const uint64_t REC = (uint64_t)STM_FS_RECORDSIZE_MAX, BLK = 4096u;
     *again = false;
     if (e->len <= REC) return STM_OK;
     if (e->kind != STM_EXTENT_KIND_COLD || *promoted_at == e->off ||
         (e->off % BLK) != 0u || (e->len % BLK) != 0u) {
-        if (unw) *unw = true;
+        if (fate) fate->unwritable = true;
         return STM_ECORRUPT;
     }
     bool bad = false;
     stm_status pz = stm_sync_promote_cold_at(fs->sync, ds, ino, e->off,
-                                             unw ? &bad : NULL);
+                                             fate ? &bad : NULL);
     if (pz != STM_OK) {
-        if (bad && unw) *unw = true;
+        if (bad && fate) fate->unwritable = true;
         return pz;
     }
+    if (fate) fate->changed = true;
     *promoted_at = e->off;
     *again = true;
     return STM_OK;
@@ -4960,7 +4964,7 @@ static stm_status fs_write_covering_split_locked(stm_fs *fs, uint64_t ds,
                                                    const uint8_t *buf,
                                                    uint64_t a_len,
                                                    uint64_t *out_done,
-                                                   bool *unw)
+                                                   fs_cover_fate *fate)
 {
     const uint64_t REC = (uint64_t)STM_FS_RECORDSIZE_MAX;
     stm_extent_index *eidx = stm_sync_extent_index(fs->sync);
@@ -4990,7 +4994,7 @@ static stm_status fs_write_covering_split_locked(stm_fs *fs, uint64_t ds,
                 bool again = false;
                 stm_status bs = fs_cover_big_record_locked(fs, ds, ino, &e,
                                                            &promoted_at,
-                                                           &again, unw);
+                                                           &again, fate);
                 if (bs != STM_OK) return bs;
                 if (again) continue;
                 if (e.off > cur && e.off < piece_end) {
@@ -4998,7 +5002,7 @@ static stm_status fs_write_covering_split_locked(stm_fs *fs, uint64_t ds,
                      * its start (pieces are whole blocks), and none may
                      * bisect it. */
                     if ((e.off % 4096u) != 0u) {
-                        if (unw) *unw = true;
+                        if (fate) fate->unwritable = true;
                         return STM_ECORRUPT;
                     }
                     piece_end = e.off;
@@ -5011,6 +5015,7 @@ static stm_status fs_write_covering_split_locked(stm_fs *fs, uint64_t ds,
                                                 buf + (cur - a_off),
                                                 (size_t)(piece_end - cur));
         if (ws != STM_OK) return ws;
+        if (fate) fate->changed = true;
         cur = piece_end;
         *out_done = cur;
     }
@@ -5028,8 +5033,9 @@ static stm_status fs_write_covering_split_locked(stm_fs *fs, uint64_t ds,
  * on success; on a failure part way through a split cover, the ones the
  * pieces before it hold. A drain passes its view: every buffered byte of
  * the inode inside the cover goes in too, and *out_end reports the cover's
- * end, below which the drain then drops everything. *out_unwritable (when
- * non-NULL) is set on a failure that is one of this file's records: an
+ * end, below which the drain then drops everything. `fate` (when non-NULL) says
+ * on any answer whether the file's records changed, and on a failure whether it is
+ * one of this file's records, which stay as they are (`unwritable`): an
  * off-grid dead end, or a record the cover must keep whose bytes fail
  * their check, whose content is gone or whose key is missing. No later
  * attempt gets past one of those; any other failure may clear. The
@@ -5077,10 +5083,10 @@ static stm_status fs_write_extent_aligned_locked(stm_fs *fs,
                                                        size_t *out_written,
                                                        const stm_dirty_buffer_drain_view *view,
                                                        uint64_t *out_end,
-                                                       bool *out_unwritable)
+                                                       fs_cover_fate *fate)
 {
     *out_written = 0;
-    if (out_unwritable) *out_unwritable = false;
+    if (fate) *fate = (fs_cover_fate){ false, false };
     if (len == 0u) return STM_OK;
     const uint64_t BLK = 4096u;
     const uint64_t BOUND = (uint64_t)STM_FS_RECORDSIZE_MAX * 4u;
@@ -5117,7 +5123,7 @@ static stm_status fs_write_extent_aligned_locked(stm_fs *fs,
                     stm_status bs = fs_cover_big_record_locked(fs, ds, ino, &e,
                                                                &promoted_at,
                                                                &again,
-                                                               out_unwritable);
+                                                               fate);
                     if (bs != STM_OK) return bs;
                 }
                 if (again) continue;
@@ -5127,7 +5133,7 @@ static stm_status fs_write_extent_aligned_locked(stm_fs *fs,
             }
             a_off = exp_off & ~(BLK - 1u);
             if (a_end - a_off > BOUND) {
-                if (out_unwritable) *out_unwritable = true;
+                if (fate) fate->unwritable = true;
                 return STM_ECORRUPT;
             }
             if (a_off == exp_off || a_off == lo) break;
@@ -5143,7 +5149,7 @@ static stm_status fs_write_extent_aligned_locked(stm_fs *fs,
                     stm_status bs = fs_cover_big_record_locked(fs, ds, ino, &e,
                                                                &promoted_at,
                                                                &again,
-                                                               out_unwritable);
+                                                               fate);
                     if (bs != STM_OK) return bs;
                 }
                 if (again) continue;
@@ -5153,7 +5159,7 @@ static stm_status fs_write_extent_aligned_locked(stm_fs *fs,
             }
             a_end = (exp_end + BLK - 1u) & ~(BLK - 1u);
             if (a_end - a_off > BOUND) {
-                if (out_unwritable) *out_unwritable = true;
+                if (fate) fate->unwritable = true;
                 return STM_ECORRUPT;
             }
             if (a_end == exp_end || a_end == hi) break;
@@ -5170,7 +5176,7 @@ static stm_status fs_write_extent_aligned_locked(stm_fs *fs,
         stm_status fs_ = fs_write_covering_split_locked(fs, ds, ino, off,
                                                 (const uint8_t *)buf,
                                                 (uint64_t)len, &done,
-                                                out_unwritable);
+                                                fate);
         *out_written = (size_t)(done - off);
         return fs_;
     }
@@ -5182,14 +5188,15 @@ static stm_status fs_write_extent_aligned_locked(stm_fs *fs,
     uint8_t *scratch = (uint8_t *)calloc(1, (size_t)a_len);
     if (!scratch) return STM_ENOMEM;
     stm_status rs = fs_rmw_read_span_locked(fs, ds, ino, a_off, a_end, scratch,
-                                            true, out_unwritable);
+                                            true,
+                                            fate ? &fate->unwritable : NULL);
     if (rs != STM_OK) { free(scratch); return rs; }
     if (view) stm_dirty_buffer_view_overlay(view, a_off, a_len, scratch);
     memcpy(scratch + (off - a_off), buf, len);
     uint64_t done = a_off;
     stm_status ws = fs_write_covering_split_locked(fs, ds, ino, a_off,
                                                      scratch, a_len, &done,
-                                                     out_unwritable);
+                                                     fate);
     free(scratch);
     /* The cover's bytes before off are ones the file already had. */
     if (done > off)
@@ -5461,6 +5468,30 @@ static void fs_note_write_error_locked(stm_fs *fs, uint64_t ds, uint64_t ino,
     pthread_mutex_unlock(&fs->werr_mu);
 }
 
+/* Tell the log, once a generation, that bytes which could not be written stay
+ * buffered: until they go out nothing commits, and no op's own answer says so. A
+ * wedged fs has said more already. */
+static void fs_note_held(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t off,
+                         uint64_t len, stm_status why)
+{
+    char line[288];
+    const uint64_t gen = stm_sync_current_gen(fs->sync);
+    if (why == STM_EWEDGED) return;
+    pthread_mutex_lock(&fs->werr_mu);
+    if (fs->held_told_gen != gen) {
+        fs->held_told_gen = gen;
+        snprintf(line, sizeof line,
+                 "write-held dataset=%llu ino=%llu off=%llu len=%llu "
+                 "status=%d (%s): bytes stay buffered, nothing commits until "
+                 "they are written",
+                 (unsigned long long)ds, (unsigned long long)ino,
+                 (unsigned long long)off, (unsigned long long)len, (int)why,
+                 stm_strerror(why));
+        fs_werr_event_locked(fs, line, false);
+    }
+    pthread_mutex_unlock(&fs->werr_mu);
+}
+
 /* SWISS-4q-flush drain callback: each buffered range becomes one
  * stm_sync_write_extent via fs_write_extent_aligned_locked. The
  * callback runs under stm_dirty_buffer's internal mutex AND under
@@ -5480,31 +5511,31 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
     stm_fs *fs = (stm_fs *)user;
     size_t landed = 0;
     stm_status drc;
-    bool unw = false, spent_failed = false;
-    fs_ext_claim taken = { .ds = ds, .ino = ino };
+    bool spent = false;
+    fs_cover_fate fate = { false, false };
+    fs_ext_claim need = { .ds = ds, .ino = ino };
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     drc = atomic_load_explicit(&fs->fail_drains, memory_order_acquire);
     if (drc != STM_OK && !fs_take_count(&fs->fail_drains_skip)) {
-        unw = (drc == STM_EBADTAG || drc == STM_ECORRUPT);
+        fate.unwritable = (drc == STM_EBADTAG || drc == STM_ECORRUPT);
     } else
 #endif
     {
         /* The write spends what its inserts admitted, and the blocks its
          * ranges hold in the reservation. */
         uint64_t lo = 0, hi = 0;
-        fs_ext_claim need = { .ds = ds, .ino = ino };
         drc = fs_cover_span_locked(fs, ds, ino, off, len, &lo, &hi);
         if (drc == STM_OK) {
             need = fs_span_ext(ds, ino, lo, hi);
-            drc = fs_iou_spend(fs, &need, &taken);
+            drc = fs_iou_spend(fs, &need);
         }
         if (drc == STM_OK) {
             stm_sync_drain_begin(fs->sync);
             drc = fs_write_extent_aligned_locked(fs, ds, ino, off, data,
                                                  (size_t)len, &landed, view,
-                                                 out_end, &unw);
+                                                 out_end, &fate);
             stm_sync_drain_end(fs->sync);
-            spent_failed = drc != STM_OK;
+            spent = true;
         }
     }
     /* A run whose write fails on one of its file's records (one off the
@@ -5520,13 +5551,17 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
      * committed state keeps nowhere else (an inline file's first write
      * past the inline cap moved them here): dropping it would lose bytes
      * the file had. */
-    if ((drc == STM_EBADTAG || drc == STM_ECORRUPT || drc == STM_EIO) && unw &&
+    if ((drc == STM_EBADTAG || drc == STM_ECORRUPT || drc == STM_EIO) &&
+        fate.unwritable &&
         !stm_dirty_buffer_view_holds(view, off)) {
         fs_note_write_error_locked(fs, ds, ino, off, len, drc);
         *out_end = off + len;
         return STM_OK;
     }
-    if (spent_failed) fs_iou_mark_failed(fs, &taken);
+    if (drc != STM_OK) {
+        if (spent) fs_iou_unspent(fs, &need, fate.changed);
+        fs_note_held(fs, ds, ino, off, len, drc);
+    }
     return drc;
 }
 
