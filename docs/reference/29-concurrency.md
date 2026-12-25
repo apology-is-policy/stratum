@@ -143,7 +143,9 @@ fs->global                  (stm_rwlock; EX compound, SH per-inode +
                              spans: a writer's {insert or extent; iset},
                              a namespace op's mutations and a data op's
                              extent change + inode update; EX: the ENOSPC
-                             reclaim's drain->commit; section 29.6)
+                             reclaim's drain->commit; section 29.6. An op
+                             refused for room also takes it SH and lets go at
+                             once, to wait for a commit that runs)
    -> subsystem idx->lock   (inode idx->lock -> dataset idx->lock; R175 SA-3)
    -> engine serial_mu      (serial APIs + serial scans + the mini's trylock)
    -> engine commit_mu      (chain fold/commit; load_root_locked single-flight)

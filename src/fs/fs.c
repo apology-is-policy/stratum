@@ -301,6 +301,8 @@ struct stm_fs {
      *     in that tree (no mutation; device reads under the dataset index
      *     lock): inside it a commit moves the root and frees the nodes
      *     being read.
+     * One take of it SHARED is no span: an op refused for room waits there for a
+     * commit that runs (fs_other_committed), and lets go at once.
      * Reclaim WRLOCKs its whole drain->commit sequence. Order:
      * fs->global -> per-inode pin -> txn -> dbuf->mu -> sync locks. No
      * span waits for a pin (a pinned writer waits for txn, and the lock
@@ -538,6 +540,8 @@ struct stm_fs {
     void *refused_hook_arg;
     stm_fs_pressed_hook uncounted_hook;
     void *uncounted_hook_arg;
+    stm_fs_pressed_hook none_due_hook;
+    void *none_due_hook_arg;
     stm_fs_pressed_hook filled_hook;
     void *filled_hook_arg;
     atomic_uint reclaim_drains;
@@ -1580,7 +1584,8 @@ bool stm_fs_global_on_rp_for_test(stm_fs *fs)
     return fs && fs->global.on_rp;
 }
 
-/* Every blocking pin below is counted; stm_inode_pin_try never waits. */
+/* Every blocking pin below is counted, and the wait for one; stm_inode_pin_try
+ * never waits. */
 #define stm_inode_pin(...) \
     (fs_txn_note_take(), stm_inode_pin(__VA_ARGS__))
 #define stm_inode_pin_shared(...) \
@@ -1589,6 +1594,8 @@ bool stm_fs_global_on_rp_for_test(stm_fs *fs)
     (fs_txn_note_take(), stm_inode_pin_two(__VA_ARGS__))
 #define stm_inode_pin_many(...) \
     (fs_txn_note_take(), stm_inode_pin_many(__VA_ARGS__))
+#define stm_inode_pin_wait(...) \
+    (fs_txn_note_take(), stm_inode_pin_wait(__VA_ARGS__))
 
 /* Every namespace or range mutation below is counted when no span covers
  * it. stm_sync_write_extent is not: most of its callers, a flush or the
@@ -7492,6 +7499,13 @@ void stm_fs_set_uncounted_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
     fs->uncounted_hook_arg = arg;
 }
 
+void stm_fs_set_none_due_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
+                                       void *arg)
+{
+    fs->none_due_hook = fn;
+    fs->none_due_hook_arg = arg;
+}
+
 void stm_fs_set_filled_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
                                      void *arg)
 {
@@ -9179,6 +9193,15 @@ static bool fs_post_inode_free_reclaim_locked(stm_fs *fs, uint64_t *swept)
 }
 
 
+/* Whether a round would give blocks back: some freed by generation `by` wait for a
+ * sweep, deleted snapshots owe some, or a chunk without a reference holds some
+ * still, which the round's first commit makes pending. */
+static bool fs_reclaim_due(stm_fs *fs, uint64_t by)
+{
+    return stm_sync_pending_freed_by(fs->sync, by) != 0u || fs_lists_owe(fs) ||
+           stm_cas_unreferenced(stm_sync_cas_index(fs->sync)) != 0u;
+}
+
 /* CF-4 C: the reclaim-on-ENOSPC backstop (cf-4c-design.md §4.2). A data-
  * block reserve that returned STM_ENOSPC may be able to recover space: an
  * unlink / truncate-shrink / overwrite deferred its freed blocks to
@@ -9199,6 +9222,12 @@ static bool fs_post_inode_free_reclaim_locked(stm_fs *fs, uint64_t *swept)
  * Its caller passed its wedge check before the reclaim ran, so a wedge
  * another op raised since then is not seen here: the sync's latch
  * (stm_sync_mark_wedged) makes these commits refuse instead.
+ *
+ * With nothing due it first writes out what peers have buffered, once per op:
+ * the blocks those bytes replace are in use until then, and they hold more room
+ * than their drain takes. This is a flush like fs_flush_all_locked's, with no
+ * commit after it, so one that fails leaves its ranges buffered and wedges
+ * nothing.
  *
  * It ends: *due, FS_DUE_ALL before an op's first round, is that round's
  * generation while a run freed by then waits for a sweep that no hold keeps,
@@ -9226,8 +9255,26 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
     /* Under the thread's own span neither lock below would ever come. */
     if (fs_txn_depth_here != 0u) abort();
 #endif
-    if (stm_sync_pending_free_blocks(fs->sync) == 0 && !fs_lists_owe(fs))
-        return fs_other_committed(fs, since);
+    bool again = false;
+    if (by == FS_DUE_ALL && !fs_reclaim_due(fs, by) &&
+        stm_sync_dirty_reserved(fs->sync) != 0u) {
+        /* A round would repeat the drain that failed, and wedge. */
+        if (stm_dirty_buffer_drain_all(fs->dirty_buffer, fs_flush_drain_cb, fs)
+            != STM_OK)
+            return fs_other_committed(fs, since);
+        again = true;
+    }
+    if (!fs_reclaim_due(fs, FS_DUE_ALL)) {
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        if (fs->none_due_hook) fs->none_due_hook(fs->none_due_hook_arg);
+#endif
+        if (!fs_other_committed(fs, since)) return again;
+        /* That commit may have left what was freed beside it: due for one more
+         * round, and nothing freed from here on. */
+        if (by == FS_DUE_ALL) by = stm_sync_current_gen(fs->sync);
+        if (fs_reclaim_due(fs, by)) *due = by;
+        return true;
+    }
     /* C-2-F2-audit F1: DRAIN-FIRST. stm_sync_commit persists the inode
      * index, so committing while the dirty buffer holds a transitioned
      * inode's bytes would make the kind=EXTENT flip durable WITHOUT its

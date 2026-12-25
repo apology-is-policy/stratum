@@ -161,18 +161,31 @@ PENDING (crash-safe — #791 mount reconcile rebuilds `pending_head`; any later
 commit's sweep reclaims), returning to FREE either **lazily** at the next
 commit (which rides a commit that was happening anyway) or **on demand** via a
 reserve-path backstop. `fs_reclaim_on_enospc_locked`: when a data reserve
-returns `STM_ENOSPC` and `stm_sync_pending_free_blocks(fs->sync) > 0`, it runs one
+returns `STM_ENOSPC` and something is due (`fs_reclaim_due`), it runs one
 round: a commit that sweeps some of the PENDING, or, where the frees were not
 durable yet, the one after it. The caller then tries the reserve again
 (`fs_try_reclaiming`) and asks for another round if it is still refused: a sweep
 takes the nodes its commit has left (05-bootstrap-alloc.md), so where the metadata
 area is nearly full a round is not all of them, and the op waits for no more
-rounds than it needs. With nothing pending or owed it retries only if
+rounds than it needs. Due are blocks that are pending
+(`stm_sync_pending_free_blocks`), what deleted snapshots owe, and cold chunks
+without a reference (`stm_cas_unreferenced`): a deleted cold file's blocks are
+neither free nor pending until a commit's sweep takes the chunks out of the CAS
+index, so a round's first commit makes them pending and its second frees them.
+With none of it due, the room may be held by what peers have buffered: an
+overwrite's old blocks are in use until its bytes are written out, and a small write
+into a hole is charged more blocks than its drain takes. So an op writes the buffer
+out, once, looks again, and tries again also where that freed nothing but the charge.
+This is a flush with no commit after it. One that fails leaves its ranges buffered, and
+no round follows, whose own drain would fail as well and wedge the fs. With nothing
+due after that it retries only if
 another op committed since the try began (`fs_since`): of two writers refused
 together, one's reclaim makes the room of both. A commit that still runs has swept
 already, so nothing is pending, and counts only at its end: the op waits for it
 (`fs->txn`) before it says that nobody committed. A commit of the op's own does
-not count, for it came before the op's last asking. It ends: an op waits for the
+not count, for it came before the op's last asking. Another's commit may leave pending
+what was freed beside it, so the op looks again after it: what is due by then keeps it
+going for one more round. It ends: an op waits for the
 runs freed by its first round's generation that no hold keeps
 (`stm_sync_pending_freed_by`), not for what others free later, and the sweep, which
 goes on where it last stopped, comes to each within one lap; a round that sweeps

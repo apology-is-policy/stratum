@@ -248,7 +248,8 @@ space -- instead of 444 eagerly.
   "PENDING persists longer" delay.
 - **INV-2 (availability preserved + made uniform).** Any reserve that would
   return STM_ENOSPC with reclaimable PENDING present first reclaims and
-  retries. The "freed space is reusable within a session" guarantee now holds
+  retries, and so with blocks on their way there: replaced by bytes that are
+  still buffered, or of cold chunks without a reference (reference 31.2.2). The "freed space is reusable within a session" guarantee now holds
   identically for unlink, truncate-shrink, and overwrite (was: unlink only) --
   and the truncate/overwrite latent ENOSPC gap is closed.
 - **INV-3 (loop-freedom).** Reclaim-on-ENOSPC fires at most once per reserve:

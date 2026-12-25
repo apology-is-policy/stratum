@@ -443,6 +443,11 @@ void stm_fs_set_refused_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
  * fs->txn exclusive or fs->global so; `fn` may not call the fs. */
 void stm_fs_set_uncounted_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
                                         void *arg);
+/* Call `fn` each time an op out of room has found nothing that a commit of its own
+ * would free, and is about to ask whether another op committed. Locks as for the
+ * refused hook. */
+void stm_fs_set_none_due_hook_for_test(stm_fs *fs, stm_fs_pressed_hook fn,
+                                       void *arg);
 /* Call `fn` each time a read of a file with buffered bytes has read the extents
  * and is about to lay those bytes over them, fs->global and the inode's pin held
  * shared; and drain the dirty buffer from there, as another op's commit does. */
