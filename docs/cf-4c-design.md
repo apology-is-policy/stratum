@@ -252,9 +252,10 @@ space -- instead of 444 eagerly.
   still buffered, or of cold chunks without a reference (reference 31.2.2). The "freed space is reusable within a session" guarantee now holds
   identically for unlink, truncate-shrink, and overwrite (was: unlink only) --
   and the truncate/overwrite latent ENOSPC gap is closed.
-- **INV-3 (loop-freedom).** Reclaim-on-ENOSPC fires at most once per reserve:
-  gated on `pending_free_blocks > 0` and retried exactly once. A still-ENOSPC
-  retry returns STM_ENOSPC (a genuinely-full pool).
+- **INV-3 (loop-freedom).** Reclaim-on-ENOSPC ends: an op waits for what was due by
+  its first round's generation, a round at a time, and for nothing freed later
+  (reference 31.2.2). A retry still refused with nothing due returns STM_ENOSPC (a
+  genuinely-full pool).
 - **INV-4 (wedge correctness).** A failed reclaim commit is crash-equivalent
   (CF-4 B/R154: the engine three-phase abort drops the in-memory tree) ->
   the fs wedges, deferred past the fs->global unlock

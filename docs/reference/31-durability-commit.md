@@ -176,8 +176,9 @@ With none of it due, the room may be held by what peers have buffered: an
 overwrite's old blocks are in use until its bytes are written out, and a small write
 into a hole is charged more blocks than its drain takes. So an op writes the buffer
 out, once, looks again, and tries again also where that freed nothing but the charge.
-This is a flush with no commit after it. One that fails leaves its ranges buffered, and
-no round follows, whose own drain would fail as well and wedge the fs. With nothing
+One that fails leaves its ranges buffered and still gave back the charges of those that
+went, so the op tries once more, with no round: a round drains first and commits nothing
+over a drain that fails, nor does it wedge the fs for one. With nothing
 due after that it retries only if
 another op committed since the try began (`fs_since`): of two writers refused
 together, one's reclaim makes the room of both. A commit that still runs has swept

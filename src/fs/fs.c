@@ -4322,12 +4322,9 @@ static void fs_iou_mark_failed(stm_fs *fs, const fs_ext_claim *spent)
  * inode's inserts admitted, which holds it (fs_buffered_ext) unless an
  * earlier drain of the run spent and failed, and admit any rest now. A
  * drain runs under the buffer's lock and every commit drains first, so it
- * cannot wait for one: a refusal answers STM_ENOSPC and marks the drain
- * refused (fs_drain_refused_here). The rest counts every message as its
- * own leaf: the inode's IOUs' reaches already count the leaves its records
- * lie on only for what they claimed. */
-static _Thread_local bool fs_drain_refused_here;
-
+ * cannot wait for one: a refusal answers STM_ENOSPC. The rest counts every
+ * message as its own leaf: the inode's IOUs' reaches already count the leaves
+ * its records lie on only for what they claimed. */
 /* `*out_taken` is what the spend took from the IOU. */
 static stm_status fs_iou_spend(stm_fs *fs, const fs_ext_claim *need,
                                fs_ext_claim *out_taken)
@@ -4400,7 +4397,6 @@ static stm_status fs_iou_spend(stm_fs *fs, const fs_ext_claim *need,
 #endif
     }
     pthread_mutex_unlock(&fs->admit_mu);
-    if (s != STM_OK) fs_drain_refused_here = true;
     return s;
 }
 
@@ -9213,7 +9209,8 @@ static bool fs_reclaim_due(stm_fs *fs, uint64_t by)
  * another op committed after `since`, taken before the refused try
  * (fs_since_now): of two writers refused together, the reclaim of one
  * makes the room of both, also where that one's commit still runs: it has
- * swept, so nothing is PENDING, and it is waited for. On a failed drain, or a failed
+ * swept, so nothing is PENDING, and it is waited for. A drain that fails is worth
+ * the try for the charges it gave back, and commits nothing. On a failed
  * reclaim commit (crash-equivalent per R154: the engine three-phase abort
  * drops the in-memory tree), it wedges in place (fs_mark_wedged_locked)
  * and returns false -- the fs is going down; the caller propagates the
@@ -9223,11 +9220,9 @@ static bool fs_reclaim_due(stm_fs *fs, uint64_t by)
  * another op raised since then is not seen here: the sync's latch
  * (stm_sync_mark_wedged) makes these commits refuse instead.
  *
- * With nothing due it first writes out what peers have buffered, once per op:
- * the blocks those bytes replace are in use until then, and they hold more room
- * than their drain takes. This is a flush like fs_flush_all_locked's, with no
- * commit after it, so one that fails leaves its ranges buffered and wedges
- * nothing.
+ * With nothing due it first writes out what peers have buffered, once per loop
+ * of tries: the blocks those bytes replace are in use until then, and they hold
+ * more room than their drain takes. This is a flush like fs_flush_all_locked's.
  *
  * It ends: *due, FS_DUE_ALL before an op's first round, is that round's
  * generation while a run freed by then waits for a sweep that no hold keeps,
@@ -9255,24 +9250,23 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
     /* Under the thread's own span neither lock below would ever come. */
     if (fs_txn_depth_here != 0u) abort();
 #endif
-    bool again = false;
-    if (by == FS_DUE_ALL && !fs_reclaim_due(fs, by) &&
-        stm_sync_dirty_reserved(fs->sync) != 0u) {
-        /* A round would repeat the drain that failed, and wedge. */
-        if (stm_dirty_buffer_drain_all(fs->dirty_buffer, fs_flush_drain_cb, fs)
-            != STM_OK)
-            return fs_other_committed(fs, since);
-        again = true;
-    }
+    const bool flush = by == FS_DUE_ALL && !fs_reclaim_due(fs, by) &&
+                       stm_sync_dirty_reserved(fs->sync) != 0u;
+    /* No round after one that failed: its own drain would. */
+    if (flush && stm_dirty_buffer_drain_all(fs->dirty_buffer, fs_flush_drain_cb,
+                                            fs) != STM_OK)
+        return true;
     if (!fs_reclaim_due(fs, FS_DUE_ALL)) {
 #ifdef STRATUM_BUILD_TESTING_HOOKS
         if (fs->none_due_hook) fs->none_due_hook(fs->none_due_hook_arg);
 #endif
-        if (!fs_other_committed(fs, since)) return again;
+        if (!fs_other_committed(fs, since)) return flush;
         /* That commit may have left what was freed beside it: due for one more
          * round, and nothing freed from here on. */
-        if (by == FS_DUE_ALL) by = stm_sync_current_gen(fs->sync);
-        if (fs_reclaim_due(fs, by)) *due = by;
+        if (by == FS_DUE_ALL) {
+            by = stm_sync_current_gen(fs->sync);
+            if (fs_reclaim_due(fs, by)) *due = by;
+        }
         return true;
     }
     /* C-2-F2-audit F1: DRAIN-FIRST. stm_sync_commit persists the inode
@@ -9285,7 +9279,7 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
      * (not fs_flush_*_locked) cannot re-enter reclaim -- its cb's ENOSPC
      * just propagates, keeping undrained ranges buffered (pop-on-success).
      * A drain that falls short leaves such bytes buffered, so no commit
-     * may follow it: the fs wedges. The pool's reservation holds every
+     * follows it, as in fs_press_commit. The pool's reservation holds every
      * buffered block out of every other allocation, so the drain fits
      * unless the free blocks hold no run long enough, a device fails or
      * the charges undercount; committing over it was how 308 of 700
@@ -9306,23 +9300,19 @@ static bool fs_reclaim_on_enospc_locked(stm_fs *fs, fs_since since,
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (fs->reclaim_hook) fs->reclaim_hook(true, fs->reclaim_hook_arg);
 #endif
-    fs_drain_refused_here = false;
     stm_status predrain = stm_dirty_buffer_drain_all(fs->dirty_buffer,
                                                         fs_flush_drain_cb, fs);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     atomic_fetch_add_explicit(&fs->reclaim_drains, 1u, memory_order_relaxed);
 #endif
-    /* A drain the metadata area refused wrote nothing of its run: the fs
-     * is full, not torn; nothing commits and nothing is retried. */
-    if (predrain != STM_OK && fs_drain_refused_here) {
-        fs_drain_refused_here = false;
+    if (predrain != STM_OK) {
         stm_rwlock_unlock(&fs->txn);
-        return false;
+        return true;
     }
     uint64_t swept = 0;
     const uint64_t steps = fs->lists_steps;
     if (by == FS_DUE_ALL) by = stm_sync_current_gen(fs->sync);
-    if (predrain != STM_OK || fs_post_inode_free_reclaim_locked(fs, &swept)) {
+    if (fs_post_inode_free_reclaim_locked(fs, &swept)) {
         fs_mark_wedged_locked(fs);
         stm_rwlock_unlock(&fs->txn);
         return false;
@@ -10684,8 +10674,7 @@ static stm_status fs_readlink(stm_fs *fs, uint64_t dataset_id, uint64_t ino,
  * nothing is due (fs_reclaim_on_enospc_locked). The reclaim waits out every
  * span, so this runs outside ours; the pin keeps this inode as it was. A flush
  * that failed left its range buffered for a later commit to report, and the
- * reclaim would repeat that drain and wedge the fs, so it does not run after
- * one. */
+ * reclaim would only repeat that drain, so it does not run after one. */
 static stm_status fs_truncate_make_room_locked(stm_fs *fs, fs_txn *tx,
                                                uint64_t *due)
 {

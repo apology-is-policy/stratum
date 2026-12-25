@@ -250,12 +250,13 @@ file whose transition the buffer refused wrote its block itself, from the
 same blocks (`fs_a_refused_transition_spends_no_buffered_block`). Statfs
 reports bfree less the reservation and bavail less the slop too.
 
-The reclaim never commits over a failed drain; it wedges. With a
+The reclaim never commits over a failed drain; the op it was for is refused,
+and the fs goes on. With a
 transitioned inode's bytes still buffered such a commit made the kind flip
 durable without its extent: 308 of 700 committed inline files read back as
 zeros after a remount. With the reservation a drain fails only on free
 blocks that hold no run long enough, a device error or an undercount, and
-the wedge keeps the last good commit
+the bytes stay buffered for a later commit, which drains first as well
 (`fs_the_reclaim_never_commits_over_a_failed_drain`).
 
 `drain_inode_coalesced_locked` (`src/dirty_buffer/dirty_buffer.c:866`) is the
