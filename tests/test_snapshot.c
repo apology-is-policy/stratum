@@ -1695,6 +1695,9 @@ STM_TEST(snap_damage_is_owed_until_a_step_took_it_out) {
         }
         STM_ASSERT_EQ(steps, met == 2 ? 3u : 1u);   /* the last one only looks */
         stm_snapshot_index_lists_stats(f.idx, &st);
+        stm_test_info("leg %d: %zu nodes, %zu of them leaves, %llu cut, %llu failed", leg,
+                      l.n, leaves, (unsigned long long)st.unread,
+                      (unsigned long long)st.failed);
         STM_ASSERT_TRUE(st.unread == 2u && st.failed == 0u);
         STM_ASSERT_OK(stm_snapshot_index_measure(f.idx, &size, &views));
         STM_ASSERT_EQ(views, 1u);
