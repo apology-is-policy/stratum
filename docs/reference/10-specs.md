@@ -2725,7 +2725,7 @@ been found.", and a cfg with no verdict by the cap has failed.
 ```bash
 JAR=/path/to/tla2tools.jar                 # v1.7.4, the pinned jar
 python3 tools/tlc-matrix.py lint           # every cfg has a module with the names it uses; its EXPECT, HEAVY, RELEASE lines well formed
-python3 tools/tlc-matrix.py run $JAR evac 900        # one module's cfgs but the HEAVY, as each push runs them
+python3 tools/tlc-matrix.py run $JAR evac 900        # one module's cfgs but the HEAVY, as each push runs them ("evac scrub": two modules')
 python3 tools/tlc-matrix.py run-one $JAR quorum_pick # one cfg, HEAVY or not; no cap given, none applied
 python3 tools/tlc-matrix.py probe $JAR 300           # every cfg, each verdict printed unjudged
 python3 tools/tlc-matrix.py release $JAR             # each RELEASE cfg, no cap (before a release)
@@ -2738,7 +2738,8 @@ stop in says `CHECK_DEADLOCK FALSE`; any other module's `Next` holds a
 `Terminating` step naming the states a run may stop in.
 
 Where each cfg runs (`specs/README.md`): every push runs each module's cfgs
-but the HEAVY (`.github/workflows/ci.yml`, 900 s a cfg); the weekly
+but the HEAVY (`.github/workflows/ci.yml`, 900 s a cfg; a slow module has a
+job of its own, named in the tool's `SLOW`, and the others share five); the weekly
 `.github/workflows/tlc-heavy.yml` runs each HEAVY cfg but the RELEASE in a
 job of its own, and simulates each RELEASE cfg; the release runs every
 RELEASE cfg to its end. A red weekly run opens an issue naming the failing

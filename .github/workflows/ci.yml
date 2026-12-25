@@ -5,8 +5,9 @@
 #   build-macos   — clang × off/asan/tsan; POSIX backend only.
 #   manager       -- dist/stratum, the manager's tests, a volume end to end,
 #                    the manager's keys in a terminal; Linux and macOS.
-#   tlc-specs     -- TLC on every cfg in specs/ but the HEAVY, one job per
-#                    module (tools/tlc-matrix.py); tlc-heavy.yml runs the HEAVY.
+#   tlc-specs     -- TLC on every cfg in specs/ but the HEAVY, a job for each
+#                    slow module and five for the others (tools/tlc-matrix.py);
+#                    tlc-heavy.yml runs the HEAVY.
 #
 name: ci
 
@@ -210,7 +211,7 @@ jobs:
         run: echo "modules=$(python3 tools/tlc-matrix.py matrix)" >> "$GITHUB_OUTPUT"
 
   tlc-specs:
-    name: TLC / ${{ matrix.module }}
+    name: TLC / ${{ matrix.job }}
     needs: tlc-matrix
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -234,5 +235,5 @@ jobs:
 
       # 900 s a cfg: the slowest light cfg took 295 s on 4 cores. One past
       # the cap fails here until it is marked HEAVY.
-      - name: every cfg of ${{ matrix.module }} but the HEAVY
-        run: python3 tools/tlc-matrix.py run /tmp/tla2tools.jar ${{ matrix.module }} 900
+      - name: every cfg but the HEAVY of ${{ matrix.modules }}
+        run: python3 tools/tlc-matrix.py run /tmp/tla2tools.jar "${{ matrix.modules }}" 900
