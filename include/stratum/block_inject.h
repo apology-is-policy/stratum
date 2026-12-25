@@ -56,6 +56,11 @@ uint32_t stm_bdev_inject_read_fired_count(const struct stm_bdev *d);
  * build with testing hooks. */
 void     stm_bdev_inject_writes_read_only(struct stm_bdev *d, bool on);
 
+/* While on, a write of nothing but zeros is done, and every other answers
+ * STM_ENOSPC without writing: a backing store that keeps no zeros, on a host
+ * that is full. Fires only in a build with testing hooks. */
+void     stm_bdev_inject_writes_thin(struct stm_bdev *d, bool on);
+
 /* Read ranges armed at once (stm_bdev_inject_read_range*): enough for
  * every copy of an uberblock slot to carry several faults. */
 #define STM_BDEV_INJECT_READ_RANGES 32u

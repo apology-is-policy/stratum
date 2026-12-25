@@ -340,6 +340,9 @@ struct stm_sync {
     bool       dirty_guard;
     bool       draining;
     pthread_t  drainer;
+    /* The last generation in which a drain spent blocks and wrote no record
+     * (sync_write_is_unsure). */
+    _Atomic uint64_t drain_lost_gen;
 
     /* Told whenever the handle wedges (stm_sync_set_wedge_hook). */
     stm_sync_wedge_fn wedge_fn;
@@ -9590,6 +9593,7 @@ typedef struct {
     size_t            n_pieces;
     uint64_t          write_gen; /* captured under the Phase-1 lock */
     bool              drain;     /* its blocks are the drain's */
+    bool              sure;      /* they took a write (sync_write_probe) */
 } sync_write_reservation;
 
 static sync_write_piece *sync_write_pieces(sync_write_reservation *res)
@@ -9615,18 +9619,22 @@ static void sync_write_release(sync_write_reservation *res)
  * re-enters circulation only after that gen commits, so an aborted
  * write's (paddr, write_gen) ciphertext is never re-minted with
  * different bytes. A piece no write was tried of has minted none, and is
- * free at once: a commit may be waiting for its room. */
+ * free at once: a commit may be waiting for its room. The last goes first, as
+ * everywhere that gives several back: each then joins the free run it was cut
+ * from, where a first one stands between what was taken before and the next. */
 static void sync_write_reserve_rollback(stm_sync *s,
                                            sync_write_reservation *res)
 {
     sync_write_piece *wp = sync_write_pieces(res);
-    for (size_t k = 0; k < res->n_pieces; k++) {
+    for (size_t k = res->n_pieces; k-- != 0u;) {
         for (size_t j = 0; j < wp[k].reserved_count; j++) {
             stm_alloc *a = s->allocs[stm_paddr_device(wp[k].replicas[j])];
-            if (wp[k].put)
+            if (wp[k].put) {
                 (void)stm_alloc_free(a, wp[k].replicas[j], s->current_gen);
-            else
+                if (res->drain) s->drain_lost_gen = s->current_gen;
+            } else {
                 sync_alloc_give_back(s, a, res->drain, wp[k].replicas[j]);
+            }
         }
         wp[k].reserved_count = 0;
     }
@@ -9640,7 +9648,7 @@ static void sync_write_unreserve_locked(stm_sync *s, bool netfree,
                                         sync_write_reservation *res)
 {
     sync_write_piece *wp = sync_write_pieces(res);
-    for (size_t k = 0; k < res->n_pieces; k++) {
+    for (size_t k = res->n_pieces; k-- != 0u;) {
         for (size_t j = 0; j < wp[k].reserved_count; j++)
             sync_alloc_unreserve_locked(s,
                                         s->allocs[stm_paddr_device(wp[k].replicas[j])],
@@ -9832,52 +9840,65 @@ static stm_status sync_write_reserve_locked(stm_sync *s, uint64_t dataset_id,
 
     res->write_gen = s->current_gen;
     res->drain     = sync_drains_here_locked(s, netfree);
+    res->sure      = false;
     return STM_OK;
 }
 
-/* Whether the pool can lose a drain's blocks, PENDING until a commit, and still
- * write all that is buffered: no commit comes before that. */
-static bool sync_write_spares(stm_sync *s, const sync_write_reservation *res)
+/* A write that fails spends its blocks: their nonce is used, so they wait for a
+ * commit, which waits for all that is buffered. Whether a drain therefore makes
+ * sure of its place before it writes there: where the pool could not lose the
+ * blocks and still write the rest, and where one was lost in this generation
+ * already. Each leaves an entry in the allocator's tree, for which no claim is
+ * made: what the inserts claim beyond their drains' need holds one run's. */
+static bool sync_write_is_unsure(stm_sync *s, const sync_write_reservation *res)
 {
+    if (!res->drain || res->sure) return false;
+    if (s->drain_lost_gen == s->current_gen) return true;
     for (size_t i = 0; i < res->n_replicas; i++)
-        if (!stm_alloc_dirty_fits(s->allocs[res->dev[i]])) return false;
-    return true;
+        if (!stm_alloc_dirty_fits(s->allocs[res->dev[i]])) return true;
+    return false;
 }
 
-/* Zeros to every block of the reservation. */
-static stm_status sync_write_zeros(stm_sync *s, sync_write_reservation *res)
+/* Write to every block of the reservation, which uses no nonce of the pool: one
+ * that takes this is as good as written. The bytes are random, as ciphertext is:
+ * a device that compresses, or that stores no zeros, has room for those when it
+ * has none for the data. Needs no s->lock, as sync_write_encrypt_store. */
+static stm_status sync_write_probe(stm_sync *s, sync_write_reservation *res)
 {
-    static const uint8_t zeros[16u * STM_UB_SIZE];
+    enum { AT_ONCE = 16u * STM_UB_SIZE };
     const sync_write_piece *wp = sync_write_pieces(res);
-    for (size_t k = 0; k < res->n_pieces; k++) {
+    uint8_t *noise = malloc(AT_ONCE);
+    if (!noise) return STM_ENOMEM;
+    stm_status ws = STM_OK;
+    for (size_t k = 0; k < res->n_pieces && ws == STM_OK; k++) {
         const uint64_t len = wp[k].nblocks * (uint64_t)STM_UB_SIZE;
-        for (size_t i = 0; i < res->n_replicas; i++) {
+        for (size_t i = 0; i < res->n_replicas && ws == STM_OK; i++) {
             stm_bdev *d = stm_pool_device_bdev(s->pool,
                                      stm_paddr_device(wp[k].replicas[i]));
-            if (!d) return STM_EINVAL;
+            if (!d) ws = STM_EINVAL;
             const uint64_t at = stm_paddr_offset(wp[k].replicas[i])
                                 * (uint64_t)STM_UB_SIZE;
-            for (uint64_t o = 0; o < len; o += sizeof zeros) {
-                const uint64_t n = len - o < sizeof zeros ? len - o
-                                                          : sizeof zeros;
-                stm_status ws = stm_bdev_write(d, at + o, zeros, (size_t)n);
-                if (ws != STM_OK) return ws;
+            for (uint64_t o = 0; o < len && ws == STM_OK; o += AT_ONCE) {
+                const size_t n = len - o < AT_ONCE ? (size_t)(len - o) : AT_ONCE;
+                stm_random_bytes(noise, n);
+                ws = stm_bdev_write(d, at + o, noise, n);
             }
         }
     }
-    return STM_OK;
+    free(noise);
+    res->sure = ws == STM_OK;
+    return ws;
 }
 
 /* The places a drain that cannot spare its blocks tries. */
 #define SYNC_WRITE_PLACES 4u
 
-/* A write that fails spends its blocks: their nonce is used, so they wait for a
- * commit, which waits for all that is buffered. A drain without blocks to spare
- * makes sure of its place first, with zeros, which use no nonce: one that takes
- * them is as good as written, and one that does not is given back. The next place
- * is reserved while the last is held, so that a bad one is passed by; the last is
- * given back first, so that each joins the free run it was cut from. On failure
- * nothing is held. Caller holds no lock of s. */
+/* A place for a drain that has to be sure of it (sync_write_is_unsure). One that
+ * takes no write is given back, and the next is reserved while it is held, so that
+ * a bad one is passed by; the last is given back first, so that each joins the free
+ * run it was cut from. On failure nothing is held, and the next try finds the same
+ * places: a cut that begins behind them would make a free run that the admission
+ * did not count. Caller holds no lock of s. */
 static stm_status sync_write_make_sure(stm_sync *s, uint64_t dataset_id,
                                        uint64_t off, size_t len,
                                        sync_write_reservation *res)
@@ -9885,7 +9906,7 @@ static stm_status sync_write_make_sure(stm_sync *s, uint64_t dataset_id,
     sync_write_reservation bad[SYNC_WRITE_PLACES];
     size_t n = 0;
     stm_status zs;
-    while ((zs = sync_write_zeros(s, res)) != STM_OK) {
+    while ((zs = sync_write_probe(s, res)) != STM_OK) {
         bad[n++] = *res;
         stm_ct_memzero(res, sizeof *res);
         if (n == SYNC_WRITE_PLACES) break;
@@ -10171,8 +10192,10 @@ static stm_status stm_sync_write_extent_locked(stm_sync *s,
                                               &res);
     if (rs != STM_OK) return rs;
 
-    stm_status es = sync_write_encrypt_store(s, dataset_id, ino, off,
-                                                buf, &res);
+    stm_status es = STM_OK;
+    if (sync_write_is_unsure(s, &res)) es = sync_write_probe(s, &res);
+    if (es == STM_OK)
+        es = sync_write_encrypt_store(s, dataset_id, ino, off, buf, &res);
     if (es != STM_OK) {
         sync_write_reserve_rollback(s, &res);
         return es;
@@ -10265,7 +10288,7 @@ stm_status stm_sync_write_extent(stm_sync *s, uint64_t dataset_id, uint64_t ino,
         stm_status rs = sync_write_reserve_locked(s, dataset_id, off, len, false,
                                                   &res);
         pthread_mutex_unlock(&s->lock);
-        if (rs == STM_OK && res.drain && !sync_write_spares(s, &res))
+        if (rs == STM_OK && sync_write_is_unsure(s, &res))
             rs = sync_write_make_sure(s, dataset_id, off, len, &res);
         if (rs != STM_OK) return rs;
 
@@ -13886,7 +13909,7 @@ typedef struct {
  * s->lock. */
 static void promote_unreserve_locked(stm_sync *s, sync_promote_job *j)
 {
-    for (size_t k = 0; k < j->n_parts; k++) {
+    for (size_t k = j->n_parts; k-- != 0u;) {
         sync_write_unreserve_locked(s, false, &j->res[k]);
         stm_ct_memzero(j->res[k].dek, sizeof j->res[k].dek);
     }
@@ -13898,7 +13921,7 @@ static void promote_unreserve_locked(stm_sync *s, sync_promote_job *j)
  * s->lock. */
 static void promote_rollback(stm_sync *s, sync_promote_job *j)
 {
-    for (size_t k = 0; k < j->n_parts; k++)
+    for (size_t k = j->n_parts; k-- != 0u;)
         sync_write_reserve_rollback(s, &j->res[k]);
     j->n_parts = 0;
 }
@@ -14060,14 +14083,20 @@ static stm_status promote_read_cold(stm_sync *s, sync_promote_job *j,
     return sync_replicas_failed(rec_bad, dev_err, unread, last_err);
 }
 
-/* Encrypt each part under its reservation and write it to every replica.
- * Needs no s->lock (RC-3's Phase 2): the reservation pins its devices and
- * names blocks no other thread can. On failure the caller rolls back. */
+/* Encrypt each part under its reservation and write it to every replica; inside a
+ * drain's cover, sure of every part's place before the first is written, where a
+ * write would be. Needs no s->lock (RC-3's Phase 2): the reservation pins its
+ * devices and names blocks no other thread can. On failure the caller rolls back. */
 static stm_status promote_store_parts(stm_sync *s, sync_promote_job *j,
                                       const uint8_t *plain)
 {
     const stm_extent_record *C = &j->rec;
     const uint64_t REC = (uint64_t)STM_FS_RECORDSIZE_MAX;
+    for (size_t pc = 0; pc < j->n_parts; pc++) {
+        if (!sync_write_is_unsure(s, &j->res[pc])) continue;
+        stm_status ps = sync_write_probe(s, &j->res[pc]);
+        if (ps != STM_OK) return ps;
+    }
     for (size_t pc = 0; pc < j->n_parts; pc++) {
         uint64_t poff = (uint64_t)pc * REC;
         stm_status rs = sync_write_encrypt_store(s, C->dataset_id, C->ino,

@@ -370,7 +370,8 @@ uint64_t stm_fs_write_error_sample(stm_fs *fs, uint64_t dataset_id,
                                    uint64_t ino, uint64_t gen);
 
 /* The fs's operational events (one line each, no newline): a flush that
- * dropped a file's run, a report evicted, an unmount that lost bytes.
+ * dropped a file's run, bytes no commit can get past (once a generation), a
+ * report evicted, an unmount that lost bytes.
  * With no sink installed these lines go to stderr. The sink is called
  * under the fs's locks, so it must take no lock that is ever held across
  * a call into the fs. */

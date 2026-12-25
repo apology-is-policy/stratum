@@ -1668,6 +1668,34 @@ STM_TEST(alloc_a_load_forgets_the_whole_runs_reserved) {
     }
 }
 
+/* So does giving it back: a shorter range that starts there next is part of the
+ * run, and given back between two others it would cut the rest off. */
+STM_TEST(alloc_a_run_given_back_is_no_longer_reserved_whole) {
+    make_tmp("wholeb");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    uint64_t l = 0, gap = 0, r = 0, p = 0, q = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &l));
+    STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &gap));
+    STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &r));
+    STM_ASSERT_OK(ta_commit(a, 1));
+    STM_ASSERT_OK(stm_alloc_free(a, gap, 1));
+    STM_ASSERT_OK(ta_commit(a, 2));
+    for (int whole = 0; whole < 3; whole++) {
+        STM_ASSERT_OK(stm_alloc_reserve(a, 8u, gap, &p));
+        STM_ASSERT_EQ(p, gap);
+        STM_ASSERT_OK(whole == 2 ? stm_alloc_unreserve(a, p)
+                                 : stm_alloc_unreserve_joining(a, p));
+    }
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, gap, &p));
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, gap + 4u, &q));
+    STM_ASSERT(p == gap && q == gap + 4u);
+    STM_ASSERT_ERR(stm_alloc_unreserve_joining(a, p), STM_EBUSY);
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 /* The commit ends it too: the run is on the medium then, and what is given back
  * fenced on both sides must wait for the next one. */
 STM_TEST(alloc_a_commit_forgets_the_whole_runs_reserved) {

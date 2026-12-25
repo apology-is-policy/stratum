@@ -338,9 +338,9 @@ stm_status stm_alloc_peek_upto(stm_alloc *a, uint64_t max_nblocks,
                                uint64_t *out_nblocks);
 
 /*
- * Give back a range reserved here that nothing was written to: it is
+ * Give back a range reserved here that no ciphertext was sealed for: it is
  * free at once, not PENDING, since no committed state names it and no
- * ciphertext was sealed under its address, and the gap it came from is
+ * nonce was used under its address, and the gap it came from is
  * whole again. STM_ENOENT: no range starts at `paddr`; STM_EINVAL: the
  * range is not at refcount 1. The drain gives back its own with the
  * _for_drain form, which also takes them out of its blocks in flight.
