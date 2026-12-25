@@ -6359,7 +6359,7 @@ static void sync_alloc_free_reserved(stm_sync *s, stm_alloc *a, bool drain,
                                      uint64_t paddr)
 {
     (void)(drain ? stm_alloc_free_for_drain(a, paddr, s->current_gen)
-                 : stm_alloc_free(a, paddr, s->current_gen));
+                 : stm_alloc_free_unnamed(a, paddr, s->current_gen));
 }
 
 /* How often a device had no room for what this thread wrote outside a drain. */
@@ -6548,9 +6548,9 @@ uint64_t stm_sync_pending_freed_by(stm_sync *s, uint64_t gen)
     return sync_allocs_sum(s, gen, stm_alloc_pending_freed_by);
 }
 
-uint64_t stm_sync_pending_unrefused_by(stm_sync *s, uint64_t gen)
+uint64_t stm_sync_pending_named_by(stm_sync *s, uint64_t gen)
 {
-    return sync_allocs_sum(s, gen, stm_alloc_pending_unrefused_by);
+    return sync_allocs_sum(s, gen, stm_alloc_pending_named_by);
 }
 
 uint64_t stm_sync_pending_free_blocks(stm_sync *s)
@@ -9697,7 +9697,7 @@ static void sync_write_reserve_rollback(stm_sync *s,
         for (size_t j = 0; j < wp[k].reserved_count; j++) {
             stm_alloc *a = s->allocs[stm_paddr_device(wp[k].replicas[j])];
             if (wp[k].refused && !res->drain)
-                (void)stm_alloc_free_refused(a, wp[k].replicas[j], s->current_gen);
+                sync_alloc_free_reserved(s, a, false, wp[k].replicas[j]);
             else if (!sync_alloc_give_back(s, a, res->drain, wp[k].replicas[j]))
                 waits = true;
         }
@@ -12916,7 +12916,7 @@ static stm_status cas_chunk_intern_locked(
                                                   &paddrs[i]);
         if (as != STM_OK) {
             for (size_t j = 0; j < n_reserved; j++)
-                (void)stm_alloc_free(s->allocs[dev[j]], paddrs[j], s->current_gen);
+                sync_alloc_free_reserved(s, s->allocs[dev[j]], false, paddrs[j]);
             return as;
         }
         n_reserved++;
@@ -12929,7 +12929,7 @@ static stm_status cas_chunk_intern_locked(
     if (ws != STM_OK) {
         if (ws == STM_ENOSPC) sync_device_full_here++;
         for (size_t j = 0; j < n_reserved; j++)
-            (void)stm_alloc_free_refused(s->allocs[dev[j]], paddrs[j], s->current_gen);
+            sync_alloc_free_reserved(s, s->allocs[dev[j]], false, paddrs[j]);
         return ws;
     }
 
@@ -12942,7 +12942,7 @@ static stm_status cas_chunk_intern_locked(
                                       plain_len, s->current_gen);
     if (is != STM_OK) {
         for (size_t j = 0; j < n_reserved; j++)
-            (void)stm_alloc_free(s->allocs[dev[j]], paddrs[j], s->current_gen);
+            sync_alloc_free_reserved(s, s->allocs[dev[j]], false, paddrs[j]);
         return is;
     }
     *out_cas_inserted = true;

@@ -2911,7 +2911,7 @@ STM_TEST(sync_a_write_in_pieces_holds_back_one_place_refused) {
         stm_bdev_inject_write_range(d, 0, 0);
         STM_ASSERT_EQ(w.nth, 0u);
         STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), (uint64_t)GAP);
-        STM_ASSERT_EQ(stm_sync_pending_unrefused_by(s, UINT64_MAX), 0u);
+        STM_ASSERT_EQ(stm_sync_pending_named_by(s, UINT64_MAX), 0u);
         STM_ASSERT_EQ(stm_alloc_data_free_blocks(a), room - (uint64_t)GAP);
         STM_ASSERT_EQ(stm_sync_device_full_here(), full + thin);
     }

@@ -288,11 +288,15 @@ write then. That is room that nothing buffered was promised: such a write reserv
 above the charges.
 
 A device can also have no room itself, as a sparse image on a host that is full. That is
-no matter of the place, so the pieces of such a write are free at once, however often
-it is tried. It answers `STM_ENOSPC`, as the pool does, but what a device refused is no
-reason for the op to commit (`fs_reclaim_due`): the commit would write to that same
-device, and one that fails wedges the fs
-(`fs_what_a_full_host_refuses_brings_on_no_commit`).
+no matter of the place, so the pieces of such a write are free at once, but for one
+that a peer has fenced in meanwhile. It answers `STM_ENOSPC`, as the pool does. The op
+commits for blocks that a record had named, as for a full pool: they have their room on
+the device, and an overwrite there lives on what the last one freed
+(`fs_on_a_full_host_an_overwrite_lives_on_what_it_frees`). What it may have left waiting
+itself is no reason to (`fs_reclaim_due`), a place given up or a chunk that no record
+refers to: the commit would write to the full device for nothing, and one that fails
+wedges the fs (`fs_what_a_full_host_refuses_brings_on_no_commit`,
+`fs_what_a_migrate_stored_on_a_full_host_brings_on_no_commit`).
 
 All of this takes a write that has answered to be over. A store that answers with an
 error and puts the bytes down later (a network's, below the device) could put them on

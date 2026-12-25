@@ -951,10 +951,11 @@ a drain's: free, it would be the first gap that the next write takes. That a
 device has no room (`STM_ENOSPC`) says nothing about the place: such a piece is
 free at once, and the thread counts it (`stm_sync_device_full_here`), so that the
 file layer can tell the device's want of room from the pool's
-(`31-durability-commit.md`). A drain's that others have fenced in on both sides meanwhile
+(`31-durability-commit.md`). One that others have fenced in on both sides meanwhile
 goes PENDING too, since it would be a free run that the commit did not
-count: it costs its blocks until a commit, and an entry in the allocator's
-tree that no claim names (`stm_sync_drain_spent`).
+count: it costs its blocks until a commit, and a drain's an entry in the allocator's
+tree that no claim names (`stm_sync_drain_spent`). All that is given up so is marked as
+it waits, for no record ever named it (`stm_alloc_free_unnamed`).
 
 Where a device refused the write of a drain, the drain writes the same bytes
 there again (`sync_drain_store_apart`), from the front, 64 KiB at a time. Where
