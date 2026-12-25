@@ -85,7 +85,7 @@ static void compute_mac(const uint8_t k_mac[32],
     blake3_hasher_update(&h, n32, 32);
     store_le64(lenbuf, (uint64_t)ad_len);
     blake3_hasher_update(&h, lenbuf, sizeof lenbuf);
-    (void)ad;
+    blake3_hasher_update(&h, ad, ad_len);
     store_le64(lenbuf, (uint64_t)pt_len);
     blake3_hasher_update(&h, lenbuf, sizeof lenbuf);
     blake3_hasher_update(&h, pt, pt_len);
