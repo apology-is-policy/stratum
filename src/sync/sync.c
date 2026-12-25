@@ -6535,11 +6535,6 @@ bool stm_sync_drain_lost(const stm_sync *s)
     return s && s->drain_lost;
 }
 
-bool stm_sync_drain_lost_now(stm_sync *s)
-{
-    return s && s->drain_lost_gen == stm_sync_current_gen(s);
-}
-
 uint64_t stm_sync_avail_blocks(stm_sync *s)
 {
     if (!s) return 0;
@@ -9923,32 +9918,53 @@ static stm_status sync_write_reserve_locked(stm_sync *s, uint64_t dataset_id,
     return STM_OK;
 }
 
+/* Whether the pool could lose the reservation's blocks and still write all that is
+ * buffered, with what the drain wants left beside it (drain_spare). */
+static bool sync_write_has_spare(stm_sync *s, const sync_write_reservation *res)
+{
+    for (size_t i = 0; i < res->n_replicas; i++)
+        if (!stm_alloc_dirty_fits(s->allocs[res->dev[i]], s->drain_spare)) return false;
+    return true;
+}
+
 /* A write that fails spends its blocks: their nonce is used, so they wait for a
  * commit, which waits for all that is buffered. Whether a drain therefore tries its
- * place before it writes there: where the pool could not lose the blocks and still
- * write the rest, with what the drain wants left beside it (drain_spare), and where one
- * was lost in this generation already. A loss leaves an
+ * place before it writes there: where the pool has none to spare, and where one was
+ * lost in this generation already. A loss leaves an
  * entry in the allocator's tree for each piece, and so does a piece given back that
  * other writers fenced since: the drain has them admitted (fs_drain_goes_on). */
 static bool sync_write_is_unsure(stm_sync *s, const sync_write_reservation *res)
 {
-    if (!res->drain) return false;
-    if (s->drain_lost_gen == s->current_gen) return true;
-    for (size_t i = 0; i < res->n_replicas; i++)
-        if (!stm_alloc_dirty_fits(s->allocs[res->dev[i]], s->drain_spare)) return true;
-    return false;
+    return res->drain &&
+           (s->drain_lost_gen == s->current_gen || !sync_write_has_spare(s, res));
+}
+
+/* One trial as long as the write it stands for, which a device may refuse where it takes
+ * shorter ones: what it answered in *ws. False without the memory for it: the short ones
+ * have to do then. */
+static bool sync_probe_at_once(stm_bdev *d, uint64_t at, uint64_t len, stm_status *ws)
+{
+    uint8_t *noise = malloc((size_t)len);
+    if (!noise) return false;
+    stm_random_fill(noise, (size_t)len);
+    *ws = stm_bdev_write(d, at, noise, (size_t)len);
+    free(noise);
+    return true;
 }
 
 /* Write to every block of the reservation, which uses no nonce of the pool: one
  * that takes this is as good as written, and one that does not is given back and
  * passed by (stm_sync_drain_pass): what was asked at once where the piece's end takes
- * a write, and else all of the piece. The bytes are random, as ciphertext is: a
+ * a write, and else all of the piece. Where the pool has no place to spare the whole
+ * piece is asked at once first, and the short trials then find where it was refused; a
+ * piece they all go through is passed by whole. The bytes are random, as ciphertext is: a
  * device that compresses, or that stores no zeros, has room for those when it has
  * none for the data. Needs no s->lock, as sync_write_encrypt_store. */
 static stm_status sync_write_probe(stm_sync *s, sync_write_reservation *res)
 {
     enum { AT_ONCE = 16u * STM_UB_SIZE };
     const sync_write_piece *wp = sync_write_pieces(res);
+    const bool spare = sync_write_has_spare(s, res);
     uint8_t *noise = malloc(AT_ONCE);
     if (!noise) return STM_ENOMEM;
     stm_status ws = STM_OK;
@@ -9962,11 +9978,15 @@ static stm_status sync_write_probe(stm_sync *s, sync_write_reservation *res)
             const uint64_t at = block * (uint64_t)STM_UB_SIZE;
             uint64_t o = 0;
             size_t n = 0;
+            stm_status all = STM_OK;
+            const bool whole = !spare && len > AT_ONCE && sync_probe_at_once(d, at, len, &all);
+            if (whole && all == STM_OK) continue;
             for (; o < len && ws == STM_OK; o += n) {
                 n = len - o < AT_ONCE ? (size_t)(len - o) : AT_ONCE;
                 stm_random_fill(noise, n);
                 ws = stm_bdev_write(d, at + o, noise, n);
             }
+            if (ws == STM_OK) ws = all;
             if (ws != STM_OK) {
                 if (o < len && stm_bdev_write(d, at + len - n, noise, n) != STM_OK)
                     o = len;

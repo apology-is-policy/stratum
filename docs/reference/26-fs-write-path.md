@@ -301,7 +301,7 @@ way past anew. What this does not reach:
   run and it goes out in pieces: a place that refuses gives back the good pieces
   too, and one mark cannot stand behind both patches. The drain can go round for
   ever, and nothing commits while the device stays so.
-- A device that is gone: every flush asks 16 places, each one or two writes that
+- A device that is gone: every flush asks 16 places, each one to three writes that
   fail, and the unmount 64, under the file system's lock. One that takes seconds
   to fail a write holds everything up for as long. It is asked for one run alone,
   however many files have bytes, also where that run covers part of a record and it
@@ -331,35 +331,43 @@ claims where the metadata area has no more
 (`fs_what_a_part_left_of_its_claims_serves_the_rest`).
 
 A place whose blocks wait for a commit is lost until then, and what a drain may lose is
-bounded (`fs_drain_goes_on`). The measure is one place to spare (`fs_drain_spare`): the
-free blocks hold all that is buffered and three places more (`FS_DRAIN_SPARE`), the next
-one and the two that the next commit loses before it asks, each as long as the longest
-write of any run (`fs_drain_place`), since the next commit may lose them for another file.
+bounded (`fs_drain_goes_on`). The measure is whether the pool has places to spare
+(`fs_drain_spare`): the free blocks hold all that is buffered and three places more
+(`FS_DRAIN_SPARE`), each as long as the longest write of any run (`fs_drain_place`), since
+the next commit may lose them for another file. It is the same for a commit's drain, one
+that makes room, and one that an op wants out of its way.
 
-- A commit's drain. It loses two for a run (`fs_a_drain_loses_two_runs_at_most`), and two
-  over all its runs where the pool has none to spare
-  (`fs_a_commit_short_of_room_loses_two_places_over_its_files`).
-- A drain that no commit follows, one that makes room or that an op wants out of its way.
-  It loses two over all its files (`fs_a_flush_for_room_loses_two_places_at_most`). Nothing
-  gives them back but a commit, so once a place was lost since the last one, such a drain
-  writes only while the pool has places to spare, and answers `STM_ENOSPC` where it has
-  none; its op then commits, which is a drain of the kind above
-  (`fs_a_flush_no_commit_follows_leaves_the_next_one_its_room`).
-- A halt's. Where it fails, the daemon goes on serving, so it leaves the room behind:
-  it goes on, also to its second place, only while the pool has places to spare. So a
-  commit after one more that failed finds the room for everything
-  (`fs_a_halt_that_fails_leaves_two_commits_their_room`, with a short file and a long one
-  `fs_a_halt_that_fails_leaves_the_longest_run_its_room`, and with the free blocks in
-  runs of two, where a place and the bytes take the most,
-  `fs_a_halt_that_fails_in_a_pool_of_holes_leaves_two_commits_their_room`). Where it has
-  none to spare it tries each place first, or one bad block would end it
-  (`fs_a_halt_passes_by_a_bad_block`). The spare is no reservation: what is written after
-  the failed halt may take it, and nothing bounds what more failed commits than one use
-  up, two places each.
-- The unmount's. It has nothing to save the blocks for, and where it ends the bytes are
-  lost, so it goes on whatever it loses, also past an entry or a claim that is refused
-  (`fs_the_last_drain_goes_on_past_writes_a_device_refuses`,
-  `fs_an_unmount_goes_on_past_a_claim_that_is_refused`).
+- With places to spare a run may lose two (`fs_a_drain_loses_two_runs_at_most`), a halt's
+  any number, as long as there are some left.
+- With none to spare each place is tried first by a write as long as its own, which uses no
+  nonce and so costs nothing where the device refuses it: a bad block
+  (`fs_a_drain_short_of_room_passes_by_a_bad_block`), a device that takes only short writes
+  or none at all (`fs_a_write_a_device_refuses_leaves_the_next_commit_its_room`). It costs a
+  sound device each write twice there. A device that takes the trial and refuses the write
+  after it ends the drain at that place
+  (`fs_a_drain_short_of_room_loses_one_place_over_its_files`).
+- After such a loss, only a drain that a commit follows writes, until that commit. Another
+  answers `STM_ENOSPC` at once, and its op commits first
+  (`fs_a_flush_no_commit_follows_leaves_the_next_one_its_room`); where that commit's drain
+  fails, the op is told with what, and what of its own bytes that drain wrote is out
+  (`fs_a_run_a_device_refuses_keeps_no_other_files_flush_waiting`).
+
+So the three places are the one whose loss leaves none to spare, one that an op's drain may
+lose then, and one that a failed commit's may, and the commit after that finds the room for
+everything, after a halt too, which leaves the daemon serving
+(`fs_a_halt_that_fails_leaves_two_commits_their_room`, with a short file and a long one
+`fs_a_halt_that_fails_leaves_the_longest_run_its_room`, and with the free blocks in runs of
+two, where a place and the bytes take the most,
+`fs_a_halt_that_fails_in_a_pool_of_holes_leaves_two_commits_their_room`). The spare is no
+reservation: what is written later may take it, and nothing bounds what more failed commits
+than one use up, a place each. A cold record longer than a recordsize would go back by two
+writes, and a second that is refused lose the first one's blocks as well; no pool of this
+version holds one.
+
+The unmount's drain is bounded by its places alone. It has nothing to save the blocks for,
+and where it ends the bytes are lost, so it goes on whatever it loses, also past an entry
+or a claim that is refused (`fs_the_last_drain_goes_on_past_writes_a_device_refuses`,
+`fs_an_unmount_goes_on_past_a_claim_that_is_refused`).
 
 A device that is out of room answers a write as the pool does, and a commit that meets
 `STM_ENOSPC` reclaims and tries again. Once a device has ended a commit's drain, its
