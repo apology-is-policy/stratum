@@ -529,12 +529,16 @@ static void set_io_timeout(int fd, uint32_t timeout_ms)
  * R144 P2-2: send(..., MSG_NOSIGNAL) so a write to a corvus that closed
  * its end yields EPIPE rather than SIGPIPE-killing the embedding
  * daemon. (macOS lacks MSG_NOSIGNAL — there SO_NOSIGPIPE set in
- * dial_corvus covers it, and MSG_NOSIGNAL is #define'd to 0.) */
+ * dial_corvus covers it, and MSG_NOSIGNAL is #define'd to 0.)
+ * On Thylacine connect() of corvus's path gives a file of a 9P service, no
+ * socket: it takes a write, and its server's end raises no SIGPIPE. */
 static stm_status write_all(int fd, const uint8_t *buf, size_t len)
 {
     size_t done = 0;
     while (done < len) {
         ssize_t n = send(fd, buf + done, len - done, MSG_NOSIGNAL);
+        if (n < 0 && errno == ENOTSOCK)
+            n = write(fd, buf + done, len - done);
         if (n < 0) {
             if (errno == EINTR) continue;
             return STM_EBACKEND;

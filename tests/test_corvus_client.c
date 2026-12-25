@@ -1527,6 +1527,68 @@ STM_TEST(corvus_wrap_once_happy_path)
     free(resp);
 }
 
+/* The library's send() is this one: with `g_send_no_socket` it answers as for a
+ * descriptor that connect() made and that is a file (Thylacine's /srv). */
+static atomic_int g_send_no_socket;
+static atomic_int g_sends_refused;
+ssize_t send(int fd, const void *buf, size_t len, int flags)
+{
+    if (atomic_load(&g_send_no_socket)) {
+        atomic_fetch_add(&g_sends_refused, 1);
+        errno = ENOTSOCK;
+        return -1;
+    }
+    return sendto(fd, buf, len, flags, NULL, 0);
+}
+
+STM_TEST(corvus_a_connection_that_is_a_file_is_written)
+{
+    fake_corvus_unwrap fc;
+    STM_ASSERT(fake_corvus_unwrap_start(&fc, "conn_is_a_file") == 0);
+    uint8_t env_payload[40];
+    memset(env_payload, 0xA7, sizeof env_payload);
+    size_t resp_len;
+    uint8_t *resp = build_resp(STM_CORVUS_STATUS_OK, env_payload,
+                               sizeof env_payload, &resp_len);
+    STM_ASSERT(resp != NULL);
+    fc.responses     = &resp;
+    fc.response_lens = &resp_len;
+    fc.n_responses   = 1;
+    pthread_t tid;
+    pthread_create(&tid, NULL, fake_corvus_unwrap_thread, &fc);
+
+    stm_corvus_transport_opts t = {
+        .socket_path        = fc.sock_path,
+        .connect_timeout_ms = 1000,
+        .io_timeout_ms      = 1000,
+        .n_retries          = 0,
+    };
+    uint8_t token[STM_CORVUS_TOKEN_LEN];
+    memset(token, 0xAB, sizeof token);
+    token[0] = 's';
+    uint8_t dek[STM_CORVUS_DEK_LEN];
+    memset(dek, 0x5C, sizeof dek);
+    stm_corvus_status status = STM_CORVUS_STATUS_INTERNAL_ERROR;
+    uint8_t env[STM_CORVUS_ENVELOPE_MAX];
+    size_t env_len = 0;
+    atomic_store(&g_sends_refused, 0);
+    atomic_store(&g_send_no_socket, 1);
+    stm_status rc = stm_corvus_wrap_once(&t, token, "users/michael", 13, 42, dek,
+                                         &status, env, sizeof env, &env_len);
+    atomic_store(&g_send_no_socket, 0);
+    STM_ASSERT(atomic_load(&g_sends_refused) > 0);
+    STM_ASSERT_EQ((int)rc, (int)STM_OK);
+    STM_ASSERT_EQ((int)status, (int)STM_CORVUS_STATUS_OK);
+    STM_ASSERT_EQ((long long)env_len, 40LL);
+    /* The whole request, once: the DEK is its last field. */
+    STM_ASSERT_EQ((long long)fc.last_request_len, 61LL + STM_CORVUS_DEK_LEN);
+    STM_ASSERT_EQ(memcmp(fc.last_request + 61, dek, sizeof dek), 0);
+
+    fake_corvus_unwrap_join(tid, &fc);
+    fake_corvus_unwrap_stop(&fc);
+    free(resp);
+}
+
 STM_TEST(corvus_wrap_once_refuses_null_args)
 {
     stm_corvus_transport_opts t = { .socket_path = stm_test_path("x"),
