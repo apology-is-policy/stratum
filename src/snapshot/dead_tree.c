@@ -163,6 +163,9 @@ stm_status stm_dead_tree_put(stm_dead_tree *t, const stm_dead_entry *e)
 
 stm_status stm_dead_tree_take(stm_dead_tree *t, const stm_dead_entry *e)
 {
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    if (t->fail_take_in != 0u && --t->fail_take_in == 0u) return t->fail_take;
+#endif
     stm_status s = dt_want(t);
     if (s != STM_OK) return s;
     uint8_t k[STM_DEAD_KEY_MAX];

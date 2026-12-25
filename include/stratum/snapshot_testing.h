@@ -121,6 +121,10 @@ stm_status stm_snapshot_cold_dead_list_get(stm_snapshot_index *idx,
 void stm_snapshot_lists_fail_for_test(stm_snapshot_index *idx, stm_status put,
                                       stm_status read);
 
+/* The `nth` entry a step takes out from now on is not taken, for `why`. */
+void stm_snapshot_take_fails_for_test(stm_snapshot_index *idx, uint64_t nth,
+                                      stm_status why);
+
 /* Nodes the lists' tree has reserved since the last call. */
 uint64_t stm_snapshot_lists_reserves_for_test(stm_snapshot_index *idx);
 

@@ -1430,9 +1430,11 @@ STM_TEST(snap_delete_owes_until_the_last_step) {
  * leaves the delete where it was, and it goes on the next time. */
 STM_TEST(snap_lists_failures_leave_them_right) {
     sl_fix f = sl_open("fail");
-    uint64_t a = 0, freed = 9, e = 0;
+    uint64_t a = 0, b = 0, freed = 9, e = 0;
     bool go = true;
     STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 2, "b", 0, 0, NULL, 10u, &b));
+    STM_ASSERT_FALSE(sl_drop3(f.idx, 2, 101u, 5u, 12u));
     stm_snapshot_lists_fail_for_test(f.idx, STM_ENOMEM, STM_OK);
     STM_ASSERT_ERR(stm_snapshot_index_overwrite_block(f.idx, 1, 1u, 5u, 12u, &go), STM_ENOMEM);
     for (uint32_t k = 1; k <= 100u; k++)
@@ -1449,15 +1451,22 @@ STM_TEST(snap_lists_failures_leave_them_right) {
     STM_ASSERT_OK(stm_snapshot_collect(f.idx, 30u, &T_GIVEN_OPS, &g, &freed));
     STM_ASSERT_TRUE(freed != 0u);
     STM_ASSERT_OK(stm_snapshot_owed_for_test(f.idx, a, &was_kind, &was));
+    /* The one that cannot be read keeps its place, and the next one goes. */
+    STM_ASSERT_OK(stm_snapshot_delete(f.idx, b));
     stm_snapshot_lists_fail_for_test(f.idx, STM_OK, STM_EIO);
-    STM_ASSERT_ERR(stm_snapshot_collect(f.idx, 30u, &T_GIVEN_OPS, &g, &freed), STM_EIO);
-    STM_ASSERT_EQ(freed, 0u);
+    STM_ASSERT_ERR(stm_snapshot_collect(f.idx, 100u, &T_GIVEN_OPS, &g, &freed), STM_EIO);
+    STM_ASSERT_EQ(freed, 3u);
     STM_ASSERT_OK(stm_snapshot_owed_for_test(f.idx, a, &kind, &died));
     STM_ASSERT_TRUE(kind == was_kind && died == was);
+    /* What was taken before one that could not be goes back, that one does not. */
+    const size_t had = t_given_n(&g);
+    stm_snapshot_take_fails_for_test(f.idx, 5u, STM_ENOMEM);
+    STM_ASSERT_ERR(stm_snapshot_collect(f.idx, 30u, &T_GIVEN_OPS, &g, &freed), STM_ENOMEM);
+    STM_ASSERT_TRUE(freed == 4u && t_given_n(&g) == had + 4u);
     t_snap_collect_all(f.idx, &g);
-    STM_ASSERT_TRUE(g.n_blocks == 100u && g.n_nodes == 100u && g.n_chunks == 100u);
-    for (uint32_t k = 1; k <= 100u; k++)
-        STM_ASSERT_TRUE(t_has(g.blocks, 100u, k) && t_has(g.nodes, 100u, k));
+    STM_ASSERT_TRUE(g.n_blocks == 101u && g.n_nodes == 101u && g.n_chunks == 101u);
+    for (uint32_t k = 1; k <= 101u; k++)
+        STM_ASSERT_TRUE(t_has(g.blocks, 101u, k) && t_has(g.nodes, 101u, k));
     t_given_free(&g);
     sl_close(&f);
 }

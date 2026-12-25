@@ -982,6 +982,15 @@ void stm_snapshot_lists_fail_for_test(stm_snapshot_index *idx, stm_status put,
     must_unlock(&idx->lock);
 }
 
+void stm_snapshot_take_fails_for_test(stm_snapshot_index *idx, uint64_t nth,
+                                      stm_status why)
+{
+    must_lock(&idx->lock);
+    idx->dead.fail_take_in = nth;
+    idx->dead.fail_take    = why;
+    must_unlock(&idx->lock);
+}
+
 uint64_t stm_snapshot_lists_reserves_for_test(stm_snapshot_index *idx)
 {
     must_lock(&idx->lock);
