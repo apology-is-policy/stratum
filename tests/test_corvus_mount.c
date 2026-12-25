@@ -4301,6 +4301,15 @@ static void r3_fail_third_piece(void *ctx)
         stm_bdev_inject_fail_after(stm_fs_bdev_for_test(g_r3_fs), 1);
 }
 
+/* After the second piece's device write: the device takes no more. */
+static void r3_refuse_from_third_piece(void *ctx)
+{
+    (void)ctx;
+    if (++g_r3_writes == 2)
+        stm_bdev_inject_write_range(stm_fs_bdev_for_test(g_r3_fs), 0,
+                                    UINT64_C(1) << 30);
+}
+
 /* A direct write (a megabyte or more) over the whole of an older pool's
  * cold record over the recordsize, C of r3_big_edges' file: the cover's
  * edges are in the records beside it, and its split meets C inside. A
@@ -4592,11 +4601,13 @@ STM_TEST(corvus_direct_write_from_inside_a_big_cold_record_failing_part_way_keep
 /* A buffered write over the last block before C and C's first block: the
  * cover's upper edge is inside C, so the edge promotes C and the run's
  * pieces end at C's first piece. A second run, near the file's end, makes
- * the third piece, which fails; the commit after it lands that run. C's
- * blocks past its first keep their old bytes. */
-STM_TEST(corvus_buffered_write_ending_inside_a_big_cold_record_keeps_its_tail) {
+ * the third piece. Refused once, it lands elsewhere in the same commit; on a
+ * device that takes nothing more it fails the commit, and the one after lands
+ * it. C's blocks past its first keep their old bytes. */
+static void r4_buffered_ends_inside_big(const char *name, bool outage)
+{
     seal_pool sp;
-    if (!seal_pool_open_sz(&sp, "r4bufin", UINT64_C(1) << 30,
+    if (!seal_pool_open_sz(&sp, name, UINT64_C(1) << 30,
                            UINT64_C(128) << 20)) return;
     const size_t LEN = (size_t)64 << 20;
     uint8_t *old = malloc(LEN), *want = malloc(LEN);
@@ -4612,18 +4623,31 @@ STM_TEST(corvus_buffered_write_ending_inside_a_big_cold_record_keeps_its_tail) {
     STM_ASSERT_OK(stm_fs_write(sp.fs, sp.sib.ds, f, far, want + far, 100u));
     g_r3_writes = 0;
     g_r3_fs = sp.fs;
+    stm_bdev *d = stm_fs_bdev_for_test(sp.fs);
     stm_sync_set_write_phase2_hook_for_test(stm_fs_sync(sp.fs),
-                                            r3_fail_third_piece, NULL);
-    STM_ASSERT_ERR(stm_fs_commit(sp.fs), STM_EIO);
+                                            outage ? r3_refuse_from_third_piece
+                                                   : r3_fail_third_piece, NULL);
+    const stm_status cs = stm_fs_commit(sp.fs);
     stm_sync_set_write_phase2_hook_for_test(stm_fs_sync(sp.fs), NULL, NULL);
-    STM_ASSERT_EQ(stm_bdev_inject_fired_count(stm_fs_bdev_for_test(sp.fs)), 1u);
-    STM_ASSERT_OK(stm_fs_commit(sp.fs));
+    STM_ASSERT_TRUE(g_r3_writes >= 2);
+    STM_ASSERT_EQ(cs, outage ? STM_EIO : STM_OK);
+    STM_ASSERT_EQ(stm_bdev_inject_fired_count(d), outage ? 0u : 1u);
+    stm_bdev_inject_write_range(d, 0, 0);
+    if (outage) STM_ASSERT_OK(stm_fs_commit(sp.fs));
     STM_ASSERT_OK(stm_fs_fsync(sp.fs, sp.sib.ds, f, NULL));
     r4_cold_check(&sp, "u64", want, lo - STM_FS_RECORDSIZE_MAX,
                   c.len + 2u * STM_FS_RECORDSIZE_MAX);
     free(old);
     free(want);
     seal_pool_close(&sp);
+}
+
+STM_TEST(corvus_buffered_write_ending_inside_a_big_cold_record_keeps_its_tail) {
+    r4_buffered_ends_inside_big("r4bufin", false);
+}
+
+STM_TEST(corvus_buffered_write_inside_a_big_cold_record_outlives_an_outage) {
+    r4_buffered_ends_inside_big("r4bufout", true);
 }
 
 /* ========================================================================= */

@@ -268,22 +268,49 @@ back. So the first drain whose device refuses its bytes is the last of its
 generation to lose them there: those after it, and any whose loss the free
 blocks could not bear, try their place first and pass it by where it takes
 nothing (`07-sb-sync.md`,
-`fs_an_outage_costs_one_run_however_often_a_drain_fails`). The next drain goes on
-behind it, so a bad patch of any length is walked past as long as something is
-free behind it (`fs_a_bad_patch_stops_no_commit`,
-`fs_a_bad_patch_stops_no_commit_of_a_full_pool`). The metadata claims
-are kept too: a drain that failed with none of the file's records changed
-gives its inode's IOU back what it spent (`fs_iou_unspent`), where each try
-used to claim it again. The one run lost left an entry in the allocator's tree;
-an insert claims more than its drains need, which holds it, and holds the first
-place a trial gives back too, where other writers have fenced it since. What can
-still use the room up is a device that takes the trial and refuses the bytes after
-it, again and again, a key pruned under a write, which loses its blocks at each of
-4 tries, or memory that runs out between a write and its index step. And where the
-metadata area has no room for one free run more, a drain stays at its place, and
-nothing commits until that takes a write. The log names bytes that
-cannot go out, once a generation (`write-held`, `22-ctl.md`), since no op's
-own answer says that nothing commits
+`fs_an_outage_costs_one_run_however_often_a_drain_fails`).
+
+One drain is meant to get past a bad patch, since an unmount has only one, and
+all that was not committed goes with it. The run that was lost, and each that a
+place refused, is offered another place at once: 16 in a drain, 64 in the
+unmount's, further and further on, so that 16 places of 4 KiB runs pass 128 MiB of
+bad blocks (`fs_a_bad_patch_stops_no_commit`,
+`fs_a_bad_patch_costs_an_unmount_nothing`). A cover of several records goes on
+with those not yet written (`fs_a_record_a_drain_wrote_is_not_written_again`).
+Only a device's refusal is worth another place: a drain that wrote its run and
+could not index it ends there, and has lost one run, not two
+(`fs_drain_whose_index_insert_fails_corrupt_keeps_the_run`).
+A commit forgets where the patch was: each generation loses one run and finds the
+way past anew. What this does not reach:
+
+- A nearly full pool whose good blocks lie at the end of what is free, no more
+  than the buffered bytes need: the steps jump them, and the second lap goes a
+  place at a time. A commit may need several tries there. The unmount and the
+  commit that `/ctl/halt` makes (`stm_fs_commit_all`) are the last, and fail
+  where 64 places do not find them
+  (`fs_a_bad_patch_stops_no_commit_of_a_full_pool`).
+- Two bad patches in a nearly full pool, so that no good stretch holds a whole
+  run and it goes out in pieces: a place that refuses gives back the good pieces
+  too, and one mark cannot stand behind both patches. The drain can go round for
+  ever, and nothing commits while the device stays so.
+- A device that is gone: every flush asks 16 places, each a write that fails,
+  and the unmount 64, under the file system's lock. One that takes seconds to
+  fail a write holds everything up for as long.
+
+The metadata claims are kept too: a drain that failed with none of the file's
+records changed gives its inode's IOU back what it spent (`fs_iou_unspent`),
+where each try used to claim it again. The one run lost left an entry in the
+allocator's tree; an insert claims more than its drains need, which holds it,
+and holds one place that a trial gives back too, where other writers have
+fenced it since. A drain ends with the second place whose blocks wait for a
+commit (`fs_a_drain_loses_two_runs_at_most`). What can still use the room up
+is a device that takes the trial and refuses the bytes after it, again and
+again, a key pruned under a write, which loses its blocks at each of 4 tries,
+or memory that runs out between a write and its index step. Where the metadata
+area has no room for one free run more, the next place is one that cuts no
+gap, and where none is left, the first again. The log names bytes that cannot
+go out, once a generation (`write-held`, `22-ctl.md`), since no op's own
+answer says that nothing commits
 (`fs_buffered_bytes_go_out_after_a_device_refused_many_writes`).
 
 `drain_inode_coalesced_locked` (`src/dirty_buffer/dirty_buffer.c:866`) is the

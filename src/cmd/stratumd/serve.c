@@ -584,6 +584,15 @@ typedef struct {
     uint32_t        n;
 } stratumd_inflight;
 
+/* A written /ctl/halt, its commit done. The accept loops see the flag within their
+ * 200 ms, as they see a signal's. The event log ends with the daemon, so who asked is
+ * said here. */
+static void ask_to_stop(void *stop_flag, uid_t by)
+{
+    fprintf(stderr, "stratumd: /ctl/halt from uid %u, all is committed: stopping\n", (unsigned)by);
+    atomic_store_explicit((atomic_bool *)stop_flag, true, memory_order_release);
+}
+
 static stratumd_inflight g_fs_inflight  = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0u };
 static stratumd_inflight g_ctl_inflight = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0u };
 
@@ -1132,12 +1141,16 @@ static stm_status stratumd_accept_proxy_loop(int listen_fd,
                                                 atomic_bool *stop_flag,
                                                 bool coord_uid_check_enabled,
                                                 uid_t coord_uid,
-                                                bool single_session)
+                                                bool single_session,
+                                                uint32_t single_session_wait_ms)
 {
     if (listen_fd < 0 || !coord_socket_path) return STM_EINVAL;
 
     if (idle_timeout_ms == 0u)
         idle_timeout_ms = STM_STRATUMD_DEFAULT_IDLE_MS;
+    if (single_session_wait_ms == 0u)
+        single_session_wait_ms = STM_STRATUMD_SINGLE_SESSION_WAIT_MS;
+    uint32_t alone_ms = 0;
 
     while (1) {
         if (stop_flag && atomic_load_explicit(stop_flag,
@@ -1150,7 +1163,15 @@ static stm_status stratumd_accept_proxy_loop(int listen_fd,
             if (errno == EINTR) continue;
             return STM_EBACKEND;
         }
-        if (prc == 0) continue;
+        if (prc == 0) {
+            alone_ms += 200u;
+            if (single_session && alone_ms >= single_session_wait_ms) {
+                fprintf(stderr, "stratumd: --single-session: no client came in %u s; "
+                        "giving up\n", (unsigned)(alone_ms / 1000u));
+                return STM_EBACKEND;
+            }
+            continue;
+        }
         if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
         if (!(pfd.revents & POLLIN)) continue;
 
@@ -1683,11 +1704,11 @@ static stm_status stratumd_run_client(const stm_stratumd_opts *opts)
                                                   opts->stop_flag,
                                                   opts->coordinator_uid_check_enabled,
                                                   opts->coordinator_uid,
-                                                  opts->single_session);
+                                                  opts->single_session,
+                                                  opts->single_session_wait_ms);
 
     stm_unix_listen_retire(listen_fd, opts->socket_path);
     close(listen_fd);
-    stm_unix_listen_closed(opts->socket_path);
     return rc;
 }
 
@@ -2297,6 +2318,8 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
         (void)stm_ctl_set_system_uid(ctl, opts->system_uid);
         (void)stm_ctl_set_corvus_socket(ctl, opts->corvus_unwrap_socket,
                                           0, 0, 0);
+        if (opts->stop_flag)
+            (void)stm_ctl_set_halt(ctl, ask_to_stop, opts->stop_flag);
 
         /* S5-PRE-A: attach pool + scrub so /ctl/pools/<uuid>/ becomes
          * non-empty (devices/, scrub, metrics). The pool pointer is
@@ -2419,7 +2442,6 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
                 "stratumd: pthread_create for /ctl/ failed (rc=%d)\n", prc);
             stm_unix_listen_retire(ctl_fd, opts->ctl_socket_path);
             close(ctl_fd);
-            stm_unix_listen_closed(opts->ctl_socket_path);
             stm_ctl_destroy(ctl);
             stm_scrub_close(scrub);
             close(listen_fd);
@@ -2457,10 +2479,7 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
         if (ctl_started) stratumd_stop_ctl(ctl_fd, ctl_tid, &wctx.own_stop);
         close(listen_fd);
         (void)unlink(fs_staged);
-        if (ctl_fd >= 0) {
-            close(ctl_fd);
-            stm_unix_listen_closed(opts->ctl_socket_path);
-        }
+        if (ctl_fd >= 0) close(ctl_fd);
         if (ctl) stm_ctl_destroy(ctl);
         if (scrub) stm_scrub_close(scrub);
         (void)stm_fs_unmount(fs);
@@ -2490,10 +2509,7 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
             if (ctl_started) stratumd_stop_ctl(ctl_fd, ctl_tid, &wctx.own_stop);
             close(listen_fd);
             (void)unlink(fs_staged);
-            if (ctl_fd >= 0) {
-                close(ctl_fd);
-                stm_unix_listen_closed(opts->ctl_socket_path);
-            }
+            if (ctl_fd >= 0) close(ctl_fd);
             if (ctl) stm_ctl_destroy(ctl);
             if (scrub) stm_scrub_close(scrub);
             (void)stm_fs_unmount(fs);
@@ -2515,10 +2531,7 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
         if (ctl_fd >= 0) stm_unix_listen_retire(ctl_fd, opts->ctl_socket_path);
         if (ctl_started) stratumd_stop_ctl(ctl_fd, ctl_tid, &wctx.own_stop);
         close(listen_fd);
-        if (ctl_fd >= 0) {
-            close(ctl_fd);
-            stm_unix_listen_closed(opts->ctl_socket_path);
-        }
+        if (ctl_fd >= 0) close(ctl_fd);
         if (ctl) stm_ctl_destroy(ctl);
         if (scrub) stm_scrub_close(scrub);
         (void)stm_fs_unmount(fs);
@@ -2583,11 +2596,7 @@ static stm_status stratumd_run_locked(const stm_stratumd_opts *opts, const int *
      * sync — per scrub.h "Borrowed references" + ctl.h R26 P3-4
      * ordering: servers → ctl → scrub → sync), then unmount the fs. */
     close(listen_fd);
-    stm_unix_listen_closed(opts->socket_path);
-    if (ctl_fd >= 0) {
-        close(ctl_fd);
-        stm_unix_listen_closed(opts->ctl_socket_path);
-    }
+    if (ctl_fd >= 0) close(ctl_fd);
     /* A run the last flush drops is logged while the ctl's event sink is
      * in: commit before the ctl goes. The unmount's own commit writes what
      * is left and answers STM_EIO for a drop no fsync reported. */

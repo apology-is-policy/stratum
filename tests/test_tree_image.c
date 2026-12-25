@@ -355,6 +355,14 @@ STM_TEST(tree_image_notes_a_key_once) {
     STM_ASSERT_FALSE(e.im.all);
     STM_ASSERT_TRUE(e.im.touched.cap <= 128u);
     ti_commit(&e);
+    /* One put and taken out again between two commits is no key that changed. */
+    ti_set(&e, 3u, false);
+    ti_commit(&e);
+    ti_set(&e, 3u, true);
+    ti_set(&e, 3u, false);
+    ti_set(&e, 5u, true);
+    ti_commit(&e);
+    STM_ASSERT_EQ(e.im.last_keys, 1u);
     ti_close(&e);
 }
 
@@ -551,6 +559,7 @@ STM_TEST(tree_image_is_written_anew_over_a_leaf_that_does_not_read) {
         STM_ASSERT_OK(ti_flush(&e, &r));
         STM_ASSERT_TRUE(stm_bdev_inject_read_range_fired(e.d) > 0);
         STM_ASSERT_TRUE(e.im.rebuilt);
+        STM_ASSERT_TRUE(e.im.last_keys == 0u && e.im.last_nodes == 0u);
 
         /* First it does not land, and the old tree is as bad as before. */
         stm_tree_image_abort(&e.im);
@@ -752,8 +761,10 @@ STM_TEST(tree_image_random_lives) {
             ti_no_leak(&e);
         } else {
             STM_ASSERT_TRUE(bad || !e.im.rebuilt);
-            if (e.im.rebuilt) rebuilt++;
-            else STM_ASSERT_TRUE(e.im.fresh.n <= bound &&
+            if (e.im.rebuilt) {     /* which no claim is made for */
+                STM_ASSERT_TRUE(e.im.last_keys == 0u && e.im.last_nodes == 0u);
+                rebuilt++;
+            } else STM_ASSERT_TRUE(e.im.fresh.n <= bound &&
                                  e.im.last_nodes == e.im.fresh.n &&
                                  e.im.last_keys <= keys);
             if (!e.im.rebuilt && bound > 0 && e.im.fresh.n * 100u / bound > worst)

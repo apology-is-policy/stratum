@@ -258,6 +258,8 @@ foreach(t holds_off_a_reclaims_commit lets_a_reclaim_in_between_records)
     set_tests_properties(test_corvus_mount_rp_${t} PROPERTIES TIMEOUT 120
         ENVIRONMENT "STM_RWLOCK_PREFER_READERS=1;STM_TEST_ONLY=corvus_promote_through_the_fs_${t}")
 endforeach()
+stm_add_test(test_ctl_halt test_ctl_halt.c test_fs_common.c)
+target_link_libraries(test_ctl_halt PRIVATE stm_stratumd)
 stm_add_test(test_corvus_provision test_corvus_provision.c test_fs_common.c)
 target_link_libraries(test_corvus_provision PRIVATE stm_stratumd)
 stm_add_test(test_multi_stratumd_crash test_multi_stratumd_crash.c test_fs_common.c)

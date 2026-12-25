@@ -343,9 +343,13 @@ struct stm_sync {
     /* The last generation in which a drain spent blocks and wrote no record
      * (sync_write_is_unsure). */
     _Atomic uint64_t drain_lost_gen;
-    /* The block behind what refused this drain's trial, or 0
-     * (stm_sync_drain_pass). */
-    _Atomic uint64_t drain_refused;
+    /* The range this drain's trial refused, and the block behind what took no write
+     * of it, or 0 (stm_sync_drain_pass). */
+    _Atomic uint64_t drain_refused_at, drain_refused;
+    /* This drain left blocks that wait for a commit (stm_sync_drain_spent). */
+    _Atomic bool     drain_spent;
+    /* A device refused a write this drain made in earnest (stm_sync_drain_lost). */
+    _Atomic bool     drain_lost;
 
     /* Told whenever the handle wedges (stm_sync_set_wedge_hook). */
     stm_sync_wedge_fn wedge_fn;
@@ -6358,21 +6362,22 @@ static bool sync_drains_here_locked(const stm_sync *s, bool netfree)
  * to; one the allocator will not take back goes PENDING, as any freed
  * range. That includes one fenced on both sides: freed at once it would be
  * a free run the commit did not count, which a write could take as a
- * piece beyond what the metadata admission claimed for it. With or without
- * s->lock, as sync_write_reserve_rollback. */
-static void sync_alloc_give_back(stm_sync *s, stm_alloc *a, bool drain,
+ * piece beyond what the metadata admission claimed for it. Whether it is free
+ * now. With or without s->lock, as sync_write_reserve_rollback. */
+static bool sync_alloc_give_back(stm_sync *s, stm_alloc *a, bool drain,
                                  uint64_t paddr)
 {
     stm_status us = drain ? stm_alloc_unreserve_joining_for_drain(a, paddr)
                           : stm_alloc_unreserve_joining(a, paddr);
     if (us != STM_OK) (void)stm_alloc_free(a, paddr, s->current_gen);
+    return us == STM_OK;
 }
 
 /* sync_alloc_give_back by the thread that reserved. Caller holds s->lock. */
 static void sync_alloc_unreserve_locked(stm_sync *s, stm_alloc *a,
                                         bool netfree, uint64_t paddr)
 {
-    sync_alloc_give_back(s, a, sync_drains_here_locked(s, netfree), paddr);
+    (void)sync_alloc_give_back(s, a, sync_drains_here_locked(s, netfree), paddr);
 }
 
 /* The length sync_alloc_reserve_upto_locked would take now. */
@@ -6455,6 +6460,8 @@ void stm_sync_drain_begin(stm_sync *s)
     s->drainer = pthread_self();
     s->draining = true;
     s->drain_refused = 0u;
+    s->drain_spent = false;
+    s->drain_lost = false;
     pthread_mutex_unlock(&s->lock);
 }
 
@@ -6466,17 +6473,43 @@ void stm_sync_drain_end(stm_sync *s)
     pthread_mutex_unlock(&s->lock);
 }
 
-stm_status stm_sync_drain_pass(stm_sync *s, bool admitted)
+/* The allocator of the device that refused this drain's trial, or NULL. Caller holds
+ * s->lock. */
+static stm_alloc *sync_drain_refuser_locked(const stm_sync *s)
+{
+    const uint64_t to = s->drain_refused;
+    return to != 0u ? s->allocs[stm_paddr_device(to)] : NULL;
+}
+
+stm_status stm_sync_drain_pass(stm_sync *s)
 {
     if (!s) return STM_EINVAL;
     pthread_mutex_lock(&s->lock);
-    const uint64_t to = s->drain_refused;
-    stm_alloc *a = to != 0u ? s->allocs[stm_paddr_device(to)] : NULL;
-    const stm_status rs = !a                                    ? STM_ENOENT
-                        : stm_alloc_drain_pass(a, to, admitted) ? STM_OK
-                                                                : STM_ENOSPC;
+    stm_alloc *a = sync_drain_refuser_locked(s);
+    const stm_status rs =
+        !a ? STM_ENOENT
+           : stm_alloc_drain_pass(a, s->drain_refused_at, s->drain_refused)
+                 ? STM_OK : STM_ENOSPC;
     pthread_mutex_unlock(&s->lock);
     return rs;
+}
+
+void stm_sync_drain_cut(stm_sync *s)
+{
+    if (!s) return;
+    pthread_mutex_lock(&s->lock);
+    stm_alloc_drain_cut(sync_drain_refuser_locked(s));
+    pthread_mutex_unlock(&s->lock);
+}
+
+bool stm_sync_drain_spent(const stm_sync *s)
+{
+    return s && s->drain_spent;
+}
+
+bool stm_sync_drain_lost(const stm_sync *s)
+{
+    return s && s->drain_lost;
 }
 
 uint64_t stm_sync_avail_blocks(stm_sync *s)
@@ -9645,12 +9678,14 @@ static void sync_write_reserve_rollback(stm_sync *s,
     for (size_t k = res->n_pieces; k-- != 0u;) {
         for (size_t j = 0; j < wp[k].reserved_count; j++) {
             stm_alloc *a = s->allocs[stm_paddr_device(wp[k].replicas[j])];
+            bool waits = true;
             if (wp[k].put) {
                 (void)stm_alloc_free(a, wp[k].replicas[j], s->current_gen);
                 if (res->drain) s->drain_lost_gen = s->current_gen;
             } else {
-                sync_alloc_give_back(s, a, res->drain, wp[k].replicas[j]);
+                waits = !sync_alloc_give_back(s, a, res->drain, wp[k].replicas[j]);
             }
+            if (res->drain && waits) s->drain_spent = true;
         }
         wp[k].reserved_count = 0;
     }
@@ -9865,8 +9900,8 @@ static stm_status sync_write_reserve_locked(stm_sync *s, uint64_t dataset_id,
  * write the rest, and where one was lost in this generation already. A loss leaves an
  * entry in the allocator's tree, for which no claim is made, and so does a place given
  * back that other writers fenced since. What the inserts claim beyond their drains'
- * need holds one of each: the places passed by after the first have free blocks in
- * front to join. */
+ * need holds one of each, and a drain that has left two such entries ends
+ * (fs_drain_goes_on). */
 static bool sync_write_is_unsure(stm_sync *s, const sync_write_reservation *res)
 {
     if (!res->drain) return false;
@@ -9879,10 +9914,9 @@ static bool sync_write_is_unsure(stm_sync *s, const sync_write_reservation *res)
 /* Write to every block of the reservation, which uses no nonce of the pool: one
  * that takes this is as good as written, and one that does not is given back and
  * passed by (stm_sync_drain_pass): what was asked at once where the piece's end takes
- * a write, and else all of the piece, so that a long bad patch costs no more trials
- * than it has pieces. The bytes are random, as ciphertext is: a device that
- * compresses, or that stores no zeros, has room for those when it has none for the
- * data. Needs no s->lock, as sync_write_encrypt_store. */
+ * a write, and else all of the piece. The bytes are random, as ciphertext is: a
+ * device that compresses, or that stores no zeros, has room for those when it has
+ * none for the data. Needs no s->lock, as sync_write_encrypt_store. */
 static stm_status sync_write_probe(stm_sync *s, sync_write_reservation *res)
 {
     enum { AT_ONCE = 16u * STM_UB_SIZE };
@@ -9902,12 +9936,13 @@ static stm_status sync_write_probe(stm_sync *s, sync_write_reservation *res)
             size_t n = 0;
             for (; o < len && ws == STM_OK; o += n) {
                 n = len - o < AT_ONCE ? (size_t)(len - o) : AT_ONCE;
-                stm_random_bytes(noise, n);
+                stm_random_fill(noise, n);
                 ws = stm_bdev_write(d, at + o, noise, n);
             }
             if (ws != STM_OK) {
                 if (o < len && stm_bdev_write(d, at + len - n, noise, n) != STM_OK)
                     o = len;
+                s->drain_refused_at = wp[k].replicas[i];
                 s->drain_refused = stm_paddr_make(dev, block + o / STM_UB_SIZE);
             }
         }
@@ -9959,7 +9994,10 @@ static stm_status sync_write_encrypt_store_piece(stm_sync *s,
         if (!target_bdev) return STM_EINVAL;
         stm_status ws = stm_bdev_write(target_bdev, byte_off, cbuf,
                                           pc->total_bytes);
-        if (ws != STM_OK) return ws;
+        if (ws != STM_OK) {
+            if (res->drain) s->drain_lost = true;
+            return ws;
+        }
     }
     return STM_OK;
 }
@@ -10000,6 +10038,9 @@ static stm_status sync_write_encrypt_store(stm_sync *s,
                 res, &wp[k], cbuf);
     free(cbuf);
     stm_ct_memzero(res->dek, sizeof res->dek);
+    if (es == STM_OK && res->drain)
+        for (size_t i = 0; i < res->n_replicas; i++)
+            stm_alloc_drain_landed(s->allocs[res->dev[i]]);
     return es;
 }
 

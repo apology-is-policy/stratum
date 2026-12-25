@@ -175,9 +175,11 @@ struct stm_alloc {
     /* Where the drain looks for a place until the next flush (stm_alloc_drain_pass):
      * 0, or behind one that took no write. A range placed there leaves the free
      * blocks in front of it as a run of their own. pass_open: such a run is admitted,
-     * and none stands; pass_start: the range that made the last, or 0. */
-    uint64_t        pass_from, pass_start;
-    bool            pass_open;
+     * and none stands; pass_start: the range that made the last, or 0. pass_row: the
+     * block behind the first of the places passed by since the drain last wrote to
+     * one, or 0; pass_slow: the mark has started again from the front since. */
+    uint64_t        pass_from, pass_start, pass_row;
+    bool            pass_open, pass_slow;
 
     /* Chunk 4e: in-RAM acceleration over the data-area tree's set of
      * entry start_blocks (both ALLOCATED + PENDING). Lazy rebuild —
@@ -932,6 +934,13 @@ static int alloc_load_one(const void *key, size_t key_len, const void *value,
     return c->err != STM_OK;
 }
 
+/* What the drain passed by, and the run admitted for it, are the epoch's. */
+static void alloc_pass_forget_locked(stm_alloc *a)
+{
+    a->pass_from = a->pass_start = a->pass_row = 0u;
+    a->pass_open = a->pass_slow = false;
+}
+
 stm_status stm_alloc_load(stm_alloc *a, const stm_tree_image_root *root)
 {
     if (!a || !root || root->paddr == 0) return STM_EINVAL;
@@ -1004,6 +1013,7 @@ stm_status stm_alloc_load(stm_alloc *a, const stm_tree_image_root *root)
         rctx.singletons++;
     a->singletons = rctx.singletons;
     a->whole_n    = 0;      /* reserves the tree read does not have */
+    alloc_pass_forget_locked(a);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     alloc_check_counters_locked(a, "load");
 #endif
@@ -1364,12 +1374,18 @@ static stm_status alloc_take_or_peek(stm_alloc *a, uint64_t nblocks,
         ctx.from    = a->pass_from;
         ctx.may_cut = a->pass_open;
     }
+    reserve_ctx behind = ctx;
     stm_status s = reserve_find_locked(a, &ctx);
     /* Nothing behind what was passed by: what lies there is all there is. A request
-     * for one longer run says so instead: its caller can have pieces from behind. */
-    if (s == STM_OK && !ctx.found && ctx.from != 0u && (upto || nblocks <= 2u)) {
-        ctx = front;
-        s = reserve_find_locked(a, &ctx);
+     * for one longer run is refused as long as a shorter one lies behind: its caller
+     * can have pieces from there. */
+    if (s == STM_OK && !ctx.found && ctx.from != 0u) {
+        behind.upto = true;
+        if (!upto && nblocks > 2u) s = reserve_find_locked(a, &behind);
+        if (s == STM_OK && !behind.found) {
+            ctx = front;
+            s = reserve_find_locked(a, &ctx);
+        }
     }
     if (s != STM_OK) {
         alloc_unlock(a);
@@ -1687,18 +1703,39 @@ stm_status stm_alloc_reserve_netfree(stm_alloc *a, uint64_t nblocks,
     return alloc_reserve(a, nblocks, hint_paddr, out_paddr, ALLOC_NETFREE);
 }
 
-bool stm_alloc_drain_pass(stm_alloc *a, uint64_t paddr, bool admitted)
+bool stm_alloc_drain_pass(stm_alloc *a, uint64_t from, uint64_t to)
 {
-    if (!a || stm_paddr_device(paddr) != a->device_id) return false;
+    if (!a || stm_paddr_device(to) != a->device_id) return false;
+    const uint64_t end = stm_paddr_offset(to);
     pthread_mutex_lock(&a->lock);
-    const bool ok = admitted || a->pass_open;
-    if (ok) {
-        a->pass_from  = stm_paddr_offset(paddr);
-        a->pass_start = 0u;
-        a->pass_open  = true;
-    }
+    /* A second lap goes place by place: a good stretch shorter than a step would be
+     * jumped in every one. */
+    if (a->pass_row == 0u)
+        a->pass_row = end;
+    else if (stm_paddr_offset(from) < a->pass_from)
+        a->pass_slow = true;
+    a->pass_from = a->pass_slow ? end : end + (end - a->pass_row);
+    const bool open = a->pass_open;
     alloc_unlock(a);
-    return ok;
+    return open;
+}
+
+void stm_alloc_drain_cut(stm_alloc *a)
+{
+    if (!a) return;
+    pthread_mutex_lock(&a->lock);
+    a->pass_open  = true;
+    a->pass_start = 0u;
+    alloc_unlock(a);
+}
+
+void stm_alloc_drain_landed(stm_alloc *a)
+{
+    if (!a) return;
+    pthread_mutex_lock(&a->lock);
+    a->pass_row  = 0u;
+    a->pass_slow = false;
+    alloc_unlock(a);
 }
 
 void stm_alloc_set_guarded(stm_alloc *a, bool guarded)
@@ -2209,8 +2246,7 @@ stm_status stm_alloc_flush(stm_alloc *a, uint64_t committed_gen,
         return STM_EINVAL;
     }
     a->whole_n = 0;
-    a->pass_from = a->pass_start = 0u;
-    a->pass_open = false;
+    alloc_pass_forget_locked(a);
     stm_status s = alloc_sweep_locked(a, committed_gen, leave);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
     if (s == STM_OK) alloc_check_counters_locked(a, "commit");
@@ -2234,6 +2270,8 @@ void stm_alloc_abort(stm_alloc *a)
 {
     if (!a) return;
     pthread_mutex_lock(&a->lock);
+    /* A device that misses a commit starts the new epoch as every other. */
+    alloc_pass_forget_locked(a);
     stm_tree_image_abort(&a->image);
     alloc_unlock(a);
 }

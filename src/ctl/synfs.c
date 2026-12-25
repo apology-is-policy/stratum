@@ -159,6 +159,7 @@
 #include <string.h>
 #include <sys/types.h>      /* uid_t, gid_t */
 #include <time.h>           /* clock_gettime */
+#include <unistd.h>         /* getpid */
 
 /* ── kind enum + meta table ─────────────────────────────────────────── */
 
@@ -199,6 +200,7 @@ typedef enum {
     KIND_DATASET_EVICT_DEK                    = 33, /* /datasets/<id>/evict-dek — SYSTEM write (TLY-A5b) */
     KIND_DATASETS_PROVISION_DEK               = 34, /* /datasets/provision-dek — SYSTEM write (TLY-A5b #826c); datasets-LEVEL (creates a dataset; not per-<id>) */
     KIND_DATASET_DESTROY                      = 35, /* /datasets/<id>/destroy — admin write (OPEN-BUGS (cl)) */
+    KIND_HALT                                 = 36, /* /halt — SYSTEM read (the pid) and write (stop) */
     KIND_MAX
 } ctl_kind;
 
@@ -255,6 +257,7 @@ static const ctl_kind_meta KIND_META[KIND_MAX] = {
      * dataset, so there is no id to address yet. SYSTEM-gated like the DEK
      * verbs (vops_lopen routes admin_required -> ctl_caller_is_system). */
     [KIND_DATASETS_PROVISION_DEK] = { false, true, 0200, "provision-dek" },
+    [KIND_HALT]                   = { false, true, 0600, "halt" }, /* SYSTEM only, as the DEK verbs */
 };
 
 /* R96 P3-2: pin every static-name literal length below STM_LP9_NAME_MAX
@@ -295,6 +298,7 @@ _Static_assert(sizeof("destroy") - 1 <= STM_LP9_NAME_MAX, "/ctl/ /datasets/.../d
 _Static_assert(sizeof("install-dek") - 1 <= STM_LP9_NAME_MAX, "/ctl/ /datasets/.../install-dek literal");
 _Static_assert(sizeof("evict-dek") - 1   <= STM_LP9_NAME_MAX, "/ctl/ /datasets/.../evict-dek literal");
 _Static_assert(sizeof("provision-dek") - 1 <= STM_LP9_NAME_MAX, "/ctl/ /datasets/provision-dek literal");
+_Static_assert(sizeof("halt") - 1 <= STM_LP9_NAME_MAX, "/ctl/ /halt literal");
 /* Dynamic names: pool-uuid hex (36 chars), decimal device-id (≤2
  * chars at v2.0's STM_POOL_DEVICES_MAX = 64 cap), decimal dataset-id
  * (≤9 chars at STM_SYNC_DATASET_ID_MAX = 0x0FFFFFFF ~= 268M = 9
@@ -305,7 +309,7 @@ _Static_assert(sizeof("provision-dek") - 1 <= STM_LP9_NAME_MAX, "/ctl/ /datasets
  * KIND_META[] trips this assert at build time, even if a downstream
  * build silently suppresses -Wmissing-field-initializers. Update the
  * literal in lockstep when growing the enum. */
-_Static_assert(KIND_MAX == 36,
+_Static_assert(KIND_MAX == 37,
                "KIND_META[KIND_MAX] sized to enum cardinality; "
                "update both ctl_kind enum + KIND_META[] in lockstep");
 
@@ -525,6 +529,10 @@ struct stm_ctl {
      * (NOT admin/root). (uid_t)-1 = unconfigured → both verbs fail
      * closed. Set once at startup via stm_ctl_set_system_uid. */
     uid_t            system_uid;
+    /* What a written /halt calls once the pool is committed; NULL: no such
+     * file. Set once at startup via stm_ctl_set_halt. */
+    void           (*halt)(void *arg, uid_t by);
+    void            *halt_arg;
     /* TLY-A5b: corvus UNWRAP socket + transport budget the install verb
      * forwards the login token to. Copied (not borrowed) so it does not
      * depend on the opts lifetime; corvus_socket_set gates use. Set once
@@ -2238,10 +2246,19 @@ fail:
     return rc;
 }
 
+static stm_status materialize_halt(ctl_session *s)
+{
+    int n = snprintf((char *)s->buf, sizeof s->buf, "%ld\n", (long)getpid());
+    if (n < 0 || (size_t)n >= sizeof s->buf) return STM_EIO;
+    s->len = (uint32_t)n;
+    return STM_OK;
+}
+
 static stm_status materialize_locked(stm_ctl_conn *cn, ctl_session *s)
 {
     stm_ctl *c = cn->ctl;
     switch (qid_kind(s->qid_path)) {
+    case KIND_HALT:               return materialize_halt(s);
     case KIND_VERSION:            return materialize_version(c, s);
     case KIND_STATE:              return materialize_state(c, s);
     case KIND_POOL_STATUS:        return materialize_pool_status(c, s);
@@ -2419,6 +2436,7 @@ static stm_status getattr_at(stm_ctl *c, uint64_t qid_path,
      * (the verb creates a dataset under it). datasets-LEVEL leaf -- no
      * dataset_id to validate. meta->static_name already gave name/name_len. */
     if (k == KIND_DATASETS_PROVISION_DEK && !c->fs) return STM_ENOENT;
+    if (k == KIND_HALT && (!c->fs || !c->halt)) return STM_ENOENT;
 
     /* S5-PRE-C: KIND_DATASET_SNAPSHOT_INFO existence-check. Snap-id is
      * encoded in the qid's low 56 bits; the lookup confirms it's
@@ -2502,7 +2520,7 @@ static stm_status getattr_at(stm_ctl *c, uint64_t qid_path,
      * owned by the invalid sentinel and the kernel denies -- fail-closed,
      * matching ctl_caller_is_system's own unconfigured-deny. */
     if (k == KIND_DATASETS_PROVISION_DEK || k == KIND_DATASET_INSTALL_DEK
-            || k == KIND_DATASET_EVICT_DEK) {
+            || k == KIND_DATASET_EVICT_DEK || k == KIND_HALT) {
         out->uid = (uint32_t)c->system_uid;
         out->gid = (uint32_t)c->system_uid;
     }
@@ -2569,6 +2587,8 @@ static stm_status vops_walk(void *ctx, uint64_t dir_qid_path,
             return walk_to_qid(c, qid_root(KIND_EVENTS), out);
         if (str_eq(name, name_len, KIND_META[KIND_DEBUG_DIR].static_name))
             return walk_to_qid(c, qid_root(KIND_DEBUG_DIR), out);
+        if (str_eq(name, name_len, KIND_META[KIND_HALT].static_name))
+            return walk_to_qid(c, qid_root(KIND_HALT), out);
         return STM_ENOENT;
 
     case KIND_POOLS_DIR: {
@@ -2794,6 +2814,7 @@ static stm_status vops_walk(void *ctx, uint64_t dir_qid_path,
     case KIND_DATASET_INSTALL_DEK:
     case KIND_DATASET_EVICT_DEK:
     case KIND_DATASETS_PROVISION_DEK:
+    case KIND_HALT:
     case KIND_POOL_METRICS_PROMETHEUS:
     case KIND_DATASET_SNAPSHOT_INFO:  /* leaf; no children */
     case KIND_MAX:
@@ -2905,7 +2926,10 @@ static stm_status vops_readdir(void *ctx, uint32_t fid, uint64_t dir_qid_path,
          * conveys "admin-only"; non-admin readdir-of-root SEES the
          * /debug dirent but Twalk-through and Tlopen both refuse
          * with ENOENT/EACCES). Same posture as /admin/. */
-        return emit_entry(c, &em, qid_root(KIND_DEBUG_DIR));
+        rc = emit_entry(c, &em, qid_root(KIND_DEBUG_DIR));
+        if (rc != STM_OK) return rc;
+        if (!c->fs || !c->halt) return STM_OK;
+        return emit_entry(c, &em, qid_root(KIND_HALT));
 
     case KIND_POOLS_DIR:
         /* Enumerate registered pools. v2.0: at most one pool. */
@@ -3136,6 +3160,7 @@ static stm_status vops_readdir(void *ctx, uint32_t fid, uint64_t dir_qid_path,
     case KIND_DATASET_INSTALL_DEK:
     case KIND_DATASET_EVICT_DEK:
     case KIND_DATASETS_PROVISION_DEK:
+    case KIND_HALT:
     case KIND_POOL_METRICS_PROMETHEUS:
     case KIND_DATASET_SNAPSHOT_INFO:  /* leaf — no readdir */
     case KIND_MAX:
@@ -3183,6 +3208,10 @@ static stm_status vops_lopen(void *ctx, uint32_t fid, uint64_t qid_path,
             || k == KIND_DATASET_EVICT_DEK
             || k == KIND_DATASETS_PROVISION_DEK) {
         if (accmode != STM_LP9_O_WRONLY) return STM_EACCES;
+    } else if (k == KIND_HALT) {
+        /* Read or written, each through an open of its own. */
+        if (accmode != STM_LP9_O_RDONLY && accmode != STM_LP9_O_WRONLY)
+            return STM_EACCES;
     } else {
         if (accmode != STM_LP9_O_RDONLY) return STM_EACCES;
     }
@@ -3203,7 +3232,7 @@ static stm_status vops_lopen(void *ctx, uint32_t fid, uint64_t qid_path,
         if (k == KIND_DATASET_MARK_SNAPSHOT_COMPROMISED)
             gate_ok = ctl_caller_may_mark_compromised(cn);
         else if (k == KIND_DATASET_INSTALL_DEK || k == KIND_DATASET_EVICT_DEK
-                     || k == KIND_DATASETS_PROVISION_DEK)
+                     || k == KIND_DATASETS_PROVISION_DEK || k == KIND_HALT)
             gate_ok = ctl_caller_is_system(cn);
         else
             gate_ok = ctl_caller_is_admin(cn);
@@ -3275,6 +3304,7 @@ static stm_status vops_lopen(void *ctx, uint32_t fid, uint64_t qid_path,
      * attached fs. (Kept out of the per-dataset block above whose
      * stm_fs_dataset_lookup(dsid=0) would spuriously hit the pool root.) */
     if (k == KIND_DATASETS_PROVISION_DEK && !c->fs) return STM_ENOENT;
+    if (k == KIND_HALT && (!c->fs || !c->halt)) return STM_ENOENT;
     /* /pools/<uuid>/scrub + /pools/<uuid>/scrub-trigger both require
      * pool + scrub attached. The dual-gate mirrors getattr_at — without
      * scrub, the file doesn't exist (consistent operator semantics). */
@@ -3339,7 +3369,8 @@ static stm_status vops_lopen(void *ctx, uint32_t fid, uint64_t qid_path,
             || k == KIND_DATASET_DESTROY
             || k == KIND_DATASET_INSTALL_DEK
             || k == KIND_DATASET_EVICT_DEK
-            || k == KIND_DATASETS_PROVISION_DEK) {
+            || k == KIND_DATASETS_PROVISION_DEK
+            || (k == KIND_HALT && accmode == STM_LP9_O_WRONLY)) {
         pthread_mutex_lock(&cn->mu);
         ctl_session *s = session_alloc_locked(cn, fid, qid_path);
         if (!s) {
@@ -4116,6 +4147,37 @@ static stm_status vops_write(void *ctx, uint32_t fid, uint64_t qid_path,
         return STM_OK;
     }
 
+    /* /halt: "halt" commits the pool and then stops the daemon, as SIGTERM does.
+     * The writer has its answer before the stop ends its connection: this
+     * request is one in hand, which a stop lets finish. A commit that fails is the
+     * answer, and nothing is stopped. A wedged pool takes no write ever again:
+     * STM_EROFS says so, apart from the failures that asking again may cure.
+     * A session opened for reading holds the pid's text; the 9P server refuses a
+     * write to one already, and this is a second check. */
+    if (k == KIND_HALT) {
+        if (!ctl_caller_is_system(cn)) return STM_EACCES;  /* defense-in-depth */
+        if (!c->fs || !c->halt) return STM_EBACKEND;       /* gated at vops_lopen */
+        pthread_mutex_lock(&cn->mu);
+        ctl_session *s = session_get_locked(cn, fid);
+        const bool known = s && s->qid_path == qid_path;
+        const bool reads = known && s->len != 0;
+        pthread_mutex_unlock(&cn->mu);
+        if (!known) return STM_EBACKEND;
+        if (reads) return STM_EACCES;
+
+        stm_status rc = STM_EINVAL;
+        if ((len == 4 || (len == 5 && ((const uint8_t *)buf)[4] == '\n'))
+                && memcmp(buf, "halt", 4) == 0)
+            rc = stm_fs_commit_all(c->fs);
+        if (rc == STM_EWEDGED) rc = STM_EROFS;
+        stm_ctl_log_event(c, "halt uid=%u result=%s%s", (unsigned)cn->caller_uid,
+            rc == STM_OK ? "" : "err:", status_short_name(rc));
+        if (rc != STM_OK) return rc;
+        c->halt(c->halt_arg, cn->caller_uid);
+        *out_written = len;
+        return STM_OK;
+    }
+
     /* TLY-A5-impl-2: KIND_DATASET_ROLLBACK_SNAPSHOT — ninth writable
      * kind. Roll the dataset back to a snapshot. Body shapes:
      *   "<sid>"        — normal rollback
@@ -4524,6 +4586,14 @@ stm_status stm_ctl_set_system_uid(stm_ctl *c, uid_t system_uid)
 {
     if (!c) return STM_EINVAL;
     c->system_uid = system_uid;
+    return STM_OK;
+}
+
+stm_status stm_ctl_set_halt(stm_ctl *c, void (*halt)(void *arg, uid_t by), void *arg)
+{
+    if (!c) return STM_EINVAL;
+    c->halt     = halt;
+    c->halt_arg = arg;
     return STM_OK;
 }
 

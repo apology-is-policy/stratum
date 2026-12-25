@@ -2127,54 +2127,84 @@ static void fo_assert_runs_admitted(const fo *x)
     STM_ASSERT_TRUE(now <= admitted);
 }
 
-/* A patch of the device that takes no write, longer than all the places one drain
- * tries, costs one run in a generation: each drain goes on behind those of the last.
- * What stays free in front of it was admitted. */
+/* A patch of the device that takes no write costs one run in a generation, and no
+ * commit: a drain goes on behind each place that refused, each time as far again as
+ * it has come. What stays free in front of its place was admitted. */
 STM_TEST(fs_a_bad_patch_stops_no_commit) {
-    enum { MIB = 1024 * 1024, PATCH = 16 };
+    enum { MIB = 1024 * 1024 };
     static uint8_t b[4096], got[4096];
-    fo x = fo_up("fo_patch", 0);
-    stm_sync *s = stm_fs_sync_for_test(x.fs);
-    uint64_t f = 0;
+    for (uint64_t patch = 16u; patch <= 256u; patch *= 16u) {
+        fo x = fo_up("fo_patch", 0);
+        stm_sync *s = stm_fs_sync_for_test(x.fs);
+        uint64_t f = 0;
+        size_t r = 0;
+        STM_ASSERT_OK(fo_create(&x, x.root, "f", &f));
+        STM_ASSERT_OK(stm_fs_commit(x.fs));
+        fo_patch(&x, fo_next_place(&x, 2u), patch);
+        for (unsigned gen = 0; gen < 2u; gen++) {
+            const uint64_t before = stm_sync_pending_free_blocks(s);
+            memset(b, (int)(0x61u + gen), sizeof b);
+            STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, (gen + 1u) * (uint64_t)MIB,
+                                       b, sizeof b));
+            /* A new size asks for the drain, and for no commit. */
+            STM_ASSERT_OK(stm_fs_truncate(x.fs, x.ds, f, 8u * (uint64_t)MIB));
+            STM_ASSERT_EQ(stm_sync_pending_free_blocks(s) - before, (uint64_t)2);
+            STM_ASSERT_EQ(stm_sync_dirty_reserved(s), 0u);
+            fo_assert_runs_admitted(&x);
+            STM_ASSERT_OK(stm_fs_commit(x.fs));
+        }
+        fo_patch(&x, 0, 0);
+        fo_remount(&x);
+        for (unsigned gen = 0; gen < 2u; gen++) {
+            memset(b, (int)(0x61u + gen), sizeof b);
+            STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f, (gen + 1u) * (uint64_t)MIB,
+                                      got, sizeof got, &r));
+            STM_ASSERT_EQ(r, sizeof got);
+            STM_ASSERT_TRUE(memcmp(got, b, sizeof b) == 0);
+        }
+        fo_down(&x);
+    }
+}
+
+/* Nor is anything lost by an unmount that nothing asked before to write what is
+ * buffered: neither the bytes, nor what else the epoch changed. */
+STM_TEST(fs_a_bad_patch_costs_an_unmount_nothing) {
+    enum { MIB = 1024 * 1024, PATCH = 64 };
+    static uint8_t b[4096], got[4096];
+    fo x = fo_up("fo_patch_unmount", 0);
+    uint64_t f = 0, made = 0, found = 0;
     size_t r = 0;
     STM_ASSERT_OK(fo_create(&x, x.root, "f", &f));
     STM_ASSERT_OK(stm_fs_commit(x.fs));
+    memset(b, 0x5e, sizeof b);
+    STM_ASSERT_OK(fo_create(&x, x.root, "made", &made));
+    STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, MIB, b, sizeof b));
     fo_patch(&x, fo_next_place(&x, 2u), PATCH);
-    for (unsigned gen = 0; gen < 2u; gen++) {
-        const uint64_t before = stm_sync_pending_free_blocks(s);
-        memset(b, (int)(0x61u + gen), sizeof b);
-        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, (gen + 1u) * (uint64_t)MIB, b,
-                                   sizeof b));
-        /* A new size asks for the drain, and for no commit. The first try writes
-         * and loses its 2 blocks, the second is refused at 4 places, and the third
-         * finds the patch's end behind 3 more. */
-        for (unsigned i = 0; i < 2u; i++) {
-            STM_ASSERT_ERR(stm_fs_truncate(x.fs, x.ds, f, 8u * (uint64_t)MIB),
-                           STM_EIO);
-            STM_ASSERT_EQ(stm_sync_pending_free_blocks(s) - before, (uint64_t)2);
-        }
-        STM_ASSERT_OK(stm_fs_truncate(x.fs, x.ds, f, 8u * (uint64_t)MIB));
-        STM_ASSERT_EQ(stm_sync_pending_free_blocks(s) - before, (uint64_t)2);
-        STM_ASSERT_EQ(stm_sync_dirty_reserved(s), 0u);
-        fo_assert_runs_admitted(&x);
-        STM_ASSERT_OK(stm_fs_commit(x.fs));
-    }
-    fo_patch(&x, 0, 0);
     fo_remount(&x);
-    for (unsigned gen = 0; gen < 2u; gen++) {
-        memset(b, (int)(0x61u + gen), sizeof b);
-        STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f, (gen + 1u) * (uint64_t)MIB, got,
-                                  sizeof got, &r));
-        STM_ASSERT_EQ(r, sizeof got);
-        STM_ASSERT_TRUE(memcmp(got, b, sizeof b) == 0);
-    }
+    STM_ASSERT_OK(stm_fs_lookup(x.fs, x.ds, x.root, FO_NAME("made"), &found));
+    STM_ASSERT_EQ(found, made);
+    STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f, MIB, got, sizeof got, &r));
+    STM_ASSERT_EQ(r, sizeof got);
+    STM_ASSERT_TRUE(memcmp(got, b, sizeof b) == 0);
     fo_down(&x);
 }
 
-/* Nor does it on a pool written full, as long as what the pool keeps back is longer
- * than the patch. */
+/* The longest free run a drain could have. */
+static uint64_t fo_longest_run(const fo *x, uint64_t *out_len)
+{
+    stm_alloc *a = stm_sync_alloc(stm_fs_sync_for_test(x->fs), 0);
+    uint64_t p = 0, n = stm_alloc_data_free_blocks(a);
+    while (n > 1u && stm_alloc_reserve_for_drain(a, n, 0, &p) != STM_OK) n--;
+    STM_ASSERT_TRUE(n > 1u);
+    STM_ASSERT_OK(stm_alloc_unreserve_joining_for_drain(a, p));
+    *out_len = n;
+    return stm_paddr_offset(p);
+}
+
+/* On a pool written full neither, as long as what the pool keeps back is longer than
+ * the patch. */
 STM_TEST(fs_a_bad_patch_stops_no_commit_of_a_full_pool) {
-    enum { MIB = 1024 * 1024, RUN = FO_SMALL / 4096 + 1, PATCH = 7 * RUN, TRIES = 4 };
+    enum { MIB = 1024 * 1024, RUN = FO_SMALL / 4096 + 1, PATCH = 7 * RUN };
     static uint8_t b[FO_SMALL], got[FO_SMALL];
     fo x = fo_up_sized("fo_patch_full", 8u * (uint64_t)MIB, 48u * (uint64_t)MIB);
     stm_sync *s = stm_fs_sync_for_test(x.fs);
@@ -2193,14 +2223,9 @@ STM_TEST(fs_a_bad_patch_stops_no_commit_of_a_full_pool) {
     STM_ASSERT_TRUE(stm_alloc_slop_blocks(stm_sync_alloc(s, 0)) >
                     (uint64_t)PATCH + (uint64_t)RUN);
     fo_patch(&x, fo_next_place(&x, RUN), PATCH);
-    unsigned tries = 0;
-    for (stm_status c; (c = stm_fs_commit(x.fs)) != STM_OK; tries++) {
-        STM_ASSERT_ERR(c, STM_EIO);
-        STM_ASSERT_TRUE(tries < (unsigned)TRIES);
-        fo_assert_runs_admitted(&x);
-    }
-    STM_ASSERT_TRUE(tries != 0u);
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
     STM_ASSERT_EQ(stm_sync_dirty_reserved(s), 0u);
+    fo_assert_runs_admitted(&x);
     fo_patch(&x, 0, 0);
     fo_remount(&x);
     for (unsigned i = 0; i < n; i++) {
@@ -2213,12 +2238,59 @@ STM_TEST(fs_a_bad_patch_stops_no_commit_of_a_full_pool) {
     fo_down(&x);
 }
 
+/* The last 84 blocks of the device are free and nothing else, and of those the last 4
+ * take a write: the steps jump them, and the second lap finds them after more places
+ * than a commit's drain tries. So a commit is asked for again. The unmount and the
+ * commit before the machine ends are asked once, and try as many. */
+STM_TEST(fs_an_unmount_tries_more_places_than_a_commit) {
+    enum { MIB = 1024 * 1024, LEFT = 84, GOOD = 4 };
+    static uint8_t b[4096], got[4096];
+    enum { UNMOUNT, COMMIT, COMMIT_ALL, HOW };
+    for (int how = 0; how < HOW; how++) {
+        fo x = fo_up_sized("fo_last_places", 8u * (uint64_t)MIB, 24u * (uint64_t)MIB);
+        stm_alloc *a = stm_sync_alloc(stm_fs_sync_for_test(x.fs), 0);
+        uint64_t f = 0, len = 0, p = 0;
+        size_t r = 0;
+        STM_ASSERT_OK(fo_create(&x, x.root, "f", &f));
+        /* A machine that was to end and did not: the commits after it are as any. */
+        STM_ASSERT_OK(stm_fs_commit_all(x.fs));
+        memset(b, 0x6c, sizeof b);
+        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, MIB, b, sizeof b));
+        const uint64_t tail = fo_longest_run(&x, &len) + len - (uint64_t)LEFT;
+        STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, len - (uint64_t)LEFT, 0, &p));
+        while (stm_alloc_data_free_blocks(a) > (uint64_t)LEFT) {
+            STM_ASSERT_OK(stm_alloc_reserve_upto_for_drain(a, 1u << 16, &p, &len));
+            STM_ASSERT_TRUE(stm_paddr_offset(p) < tail);
+        }
+        fo_patch(&x, tail, LEFT - GOOD);
+        unsigned refused = 0;
+        if (how == COMMIT_ALL) {
+            /* What a drain of another kind does not find, before it or after one. */
+            STM_ASSERT_ERR(stm_fs_truncate(x.fs, x.ds, f, 2u * (uint64_t)MIB), STM_EIO);
+            STM_ASSERT_OK(stm_fs_commit_all(x.fs));
+        }
+        if (how == COMMIT)
+            for (stm_status c; (c = stm_fs_commit(x.fs)) != STM_OK; refused++) {
+                STM_ASSERT_ERR(c, STM_EIO);
+                STM_ASSERT_TRUE(refused < 4u);
+                fo_assert_runs_admitted(&x);
+            }
+        STM_ASSERT_EQ(refused != 0u, how == COMMIT);
+        fo_remount(&x);
+        STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f, MIB, got, sizeof got, &r));
+        STM_ASSERT_EQ(r, sizeof got);
+        STM_ASSERT_TRUE(memcmp(got, b, sizeof b) == 0);
+        fo_down(&x);
+    }
+}
+
 /* One bad spot in a long run costs the drain what it asked for at once, and not the
  * run's length: the next place begins right behind. Where the run's end is bad too,
- * that begins behind all of it. */
+ * that begins behind all of it. A run written ends the row: the next spot is passed
+ * by alone again. */
 STM_TEST(fs_a_bad_spot_is_passed_by_alone) {
     enum { MIB = 1024 * 1024, HALF = MIB / 2, RUN = MIB / 4096 + 1, SPOT = 40 };
-    fo x = fo_up("fo_spot", 0);
+    fo x = fo_up_sized("fo_spot", 8u * (uint64_t)MIB, 64u * (uint64_t)MIB);
     stm_sync *s = stm_fs_sync_for_test(x.fs);
     uint8_t *b = malloc(MIB), *got = malloc(MIB);
     STM_ASSERT_TRUE(b != NULL && got != NULL);
@@ -2227,32 +2299,109 @@ STM_TEST(fs_a_bad_spot_is_passed_by_alone) {
     memset(b, 0x3c, MIB);
     STM_ASSERT_OK(fo_create(&x, x.root, "f", &f));
     STM_ASSERT_OK(stm_fs_commit(x.fs));
-    /* In halves: a write of a whole record passes the buffer. */
-    for (uint64_t o = 0; o < (uint64_t)MIB; o += (uint64_t)HALF)
-        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, o, b, HALF));
-    const uint64_t p = fo_next_place(&x, RUN);
-    fo_patch(&x, p, 1u);
-    STM_ASSERT_ERR(stm_fs_fsync(x.fs, x.ds, f, NULL), STM_EIO);     /* lost */
-    STM_ASSERT_EQ(fo_next_place(&x, RUN), p + (uint64_t)RUN);
-    fo_patch(&x, p + (uint64_t)RUN + (uint64_t)SPOT, 1u);
-    STM_ASSERT_OK(stm_fs_truncate(x.fs, x.ds, f, 8u * (uint64_t)MIB));
-    /* 16 blocks at once: the third 16 refused, so the range stands behind them. */
-    STM_ASSERT_EQ(fo_next_place(&x, RUN), p + 2u * (uint64_t)RUN + 48u);
-    /* A patch as long as the run is passed by at once. */
-    fo_patch(&x, p + 2u * (uint64_t)RUN + 48u, RUN);
-    for (uint64_t o = 0; o < (uint64_t)MIB; o += (uint64_t)HALF)
-        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, 4u * (uint64_t)MIB + o, b, HALF));
-    STM_ASSERT_OK(stm_fs_truncate(x.fs, x.ds, f, 9u * (uint64_t)MIB));
-    STM_ASSERT_EQ(fo_next_place(&x, RUN), p + 4u * (uint64_t)RUN + 48u);
+    uint64_t p = fo_next_place(&x, RUN);
+    /* The first is lost where it is written; the one behind it is tried and written.
+     * Then a spot, a patch as long as the run, and a spot once more. */
+    static const uint64_t at[4] = { 0, SPOT, 0, SPOT }, bad[4] = { 1u, 1u, RUN, 1u },
+                          step[4] = { RUN, 48u, RUN, 48u };
+    for (unsigned i = 0; i < 4u; i++) {
+        /* In halves: a write of a whole MiB passes the buffer. */
+        for (uint64_t o = 0; o < (uint64_t)MIB; o += (uint64_t)HALF)
+            STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, 2u * i * (uint64_t)MIB + o, b,
+                                       HALF));
+        fo_patch(&x, p + at[i], bad[i]);
+        STM_ASSERT_OK(stm_fs_truncate(x.fs, x.ds, f, (8u + i) * (uint64_t)MIB));
+        p += step[i] + (uint64_t)RUN;
+        STM_ASSERT_EQ(fo_next_place(&x, RUN), p);
+    }
     STM_ASSERT_EQ(stm_sync_dirty_reserved(s), 0u);
     fo_assert_runs_admitted(&x);
     fo_patch(&x, 0, 0);
     fo_remount(&x);
-    STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f, 0, got, MIB, &r));
-    STM_ASSERT_EQ(r, (size_t)MIB);
-    STM_ASSERT_TRUE(memcmp(got, b, MIB) == 0);
+    for (unsigned i = 0; i < 4u; i++) {
+        STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f, 2u * i * (uint64_t)MIB, got, MIB, &r));
+        STM_ASSERT_EQ(r, (size_t)MIB);
+        STM_ASSERT_TRUE(memcmp(got, b, MIB) == 0);
+    }
     free(got);
     free(b);
+    fo_down(&x);
+}
+
+/* A run whose cover is two records, the second refused: the next place gets what is
+ * left of it, and the first record stands where it was written. */
+STM_TEST(fs_a_record_a_drain_wrote_is_not_written_again) {
+    enum { MIB = 1024 * 1024, REC = 8 * MIB, RUN = REC / 4096 + 1, HALF = 65536 };
+    fo x = fo_up_sized("fo_two_records", 8u * (uint64_t)MIB, 160u * (uint64_t)MIB);
+    stm_sync *s = stm_fs_sync_for_test(x.fs);
+    uint8_t *b = malloc(2u * (size_t)REC), *got = malloc(2u * (size_t)REC);
+    STM_ASSERT_TRUE(b != NULL && got != NULL && (uint64_t)REC == STM_FS_RECORDSIZE_MAX);
+    uint64_t f = 0;
+    size_t r = 0;
+    for (size_t i = 0; i < 2u * (size_t)REC; i++) b[i] = (uint8_t)(i * 131u >> 7);
+    STM_ASSERT_OK(fo_create(&x, x.root, "f", &f));
+    for (size_t o = 0; o < 2u * (size_t)REC; o += (size_t)REC)
+        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, o, b + o, REC));
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    memset(b + REC - HALF, 0x77, 2u * (size_t)HALF);
+    STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, REC - HALF, b + REC - HALF,
+                               2u * (size_t)HALF));
+    fo_patch(&x, fo_next_place(&x, RUN) + (uint64_t)RUN + 40u, 1u);
+    const uint64_t before = stm_sync_pending_free_blocks(s);
+    STM_ASSERT_OK(stm_fs_truncate(x.fs, x.ds, f, 3u * (uint64_t)REC));
+    /* The two old records, and the one lost. */
+    STM_ASSERT_EQ(stm_sync_pending_free_blocks(s) - before, 3u * (uint64_t)RUN);
+    fo_patch(&x, 0, 0);
+    fo_remount(&x);
+    for (size_t o = 0; o < 2u * (size_t)REC; o += r) {
+        STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f, o, got + o, 2u * (size_t)REC - o, &r));
+        STM_ASSERT_TRUE(r != 0u);
+    }
+    STM_ASSERT_TRUE(memcmp(got, b, 2u * (size_t)REC) == 0);
+    free(got);
+    free(b);
+    fo_down(&x);
+}
+
+static struct stm_bdev *g_fo_trial_dev;
+
+/* A trial writes whole blocks alone; whatever else is written fails. */
+static void fo_take_trials(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    (void)ctx;
+    if (!is_write) return;
+    const bool trial = len % 4096u == 0u;
+    stm_bdev_inject_write_range(g_fo_trial_dev, trial ? 0 : offset,
+                                trial ? 0 : offset + len);
+}
+
+/* A device that takes every trial and refuses what comes after costs a drain two
+ * runs, and not one for each place. */
+STM_TEST(fs_a_drain_loses_two_runs_at_most) {
+    enum { RUN = FO_SMALL / 4096 + 1 };
+    static uint8_t b[FO_SMALL], got[FO_SMALL];
+    static const stm_bdev_io_observer ob = { fo_take_trials, NULL };
+    fo x = fo_up("fo_trials", 0);
+    stm_sync *s = stm_fs_sync_for_test(x.fs);
+    uint64_t f = 0;
+    size_t r = 0;
+    STM_ASSERT_OK(fo_create(&x, x.root, "f", &f));
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    memset(b, 0x2d, sizeof b);
+    STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, 0, b, sizeof b));
+    const uint64_t before = stm_sync_pending_free_blocks(s);
+    g_fo_trial_dev = stm_fs_bdev_for_test(x.fs);
+    stm_bdev_set_io_observer_for_test(g_fo_trial_dev, &ob);
+    for (unsigned i = 1; i < 4u; i++) {
+        STM_ASSERT_ERR(stm_fs_fsync(x.fs, x.ds, f, NULL), STM_EIO);
+        STM_ASSERT_EQ(stm_sync_pending_free_blocks(s) - before, 2u * i * (uint64_t)RUN);
+    }
+    stm_bdev_set_io_observer_for_test(g_fo_trial_dev, NULL);
+    fo_patch(&x, 0, 0);
+    fo_remount(&x);
+    STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f, 0, got, sizeof got, &r));
+    STM_ASSERT_EQ(r, sizeof got);
+    STM_ASSERT_TRUE(memcmp(got, b, sizeof b) == 0);
     fo_down(&x);
 }
 
@@ -2310,11 +2459,25 @@ STM_TEST(fs_an_outage_costs_a_drains_promote_one_part) {
     STM_ASSERT_EQ(stm_sync_pending_free_blocks(s) - before, part);
     stm_bdev_inject_writes_read_only(d, false);
     /* It asks for every part before it writes one: the first has a good place here,
-     * and no other has. */
-    fo_patch(&x, fo_next_place(&x, part) + part, 1u << 20);
+     * and no other has, with all in front of that taken. */
+    stm_alloc *a = stm_sync_alloc(s, 0);
+    uint64_t held[64], nh = 0;
+    const uint64_t good = fo_next_place(&x, part);
+    for (;; nh++) {
+        uint64_t n = 0;
+        STM_ASSERT_TRUE(nh < 64u);
+        STM_ASSERT_OK(stm_alloc_reserve_upto(a, 2u, &held[nh], &n));
+        if (stm_paddr_offset(held[nh]) >= good) break;
+        STM_ASSERT_OK(stm_alloc_unreserve_joining(a, held[nh]));
+        const uint64_t far = good - stm_paddr_offset(held[nh]);
+        STM_ASSERT_OK(stm_alloc_reserve_upto(a, far, &held[nh], &n));
+    }
+    STM_ASSERT_OK(stm_alloc_unreserve_joining(a, held[nh]));
+    fo_patch(&x, good + part, 1u << 20);
     STM_ASSERT_ERR(stm_fs_fsync(x.fs, x.ds, cold, NULL), STM_EIO);
     STM_ASSERT_EQ(stm_sync_pending_free_blocks(s) - before, part);
     fo_patch(&x, 0, 0);
+    while (nh != 0u) STM_ASSERT_OK(stm_alloc_unreserve_joining(a, held[--nh]));
     stm_bdev_inject_writes_read_only(d, true);
     for (unsigned i = 0; i < (unsigned)TRIES; i++) {
         STM_ASSERT_ERR(stm_fs_fsync(x.fs, x.ds, cold, NULL), STM_EROFS);

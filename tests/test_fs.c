@@ -1476,31 +1476,20 @@ STM_TEST(fs_io_buffered_read_offset_in_hole) {
     unlink(g_tmp_path);
 }
 
-/* Area F (I/O-error recovery contract): a TRANSIENT bdev write EIO
- * during the dirty-buffer flush -- the extent-write half of
- * stm_fs_commit -- is RECOVERABLE. The flush failure leaves the
- * buffered ranges in-RAM (fs.c:1505 "the inode's buffered ranges
- * remain in-RAM for retry") and does NOT wedge the fs; only a failed
- * sync_commit (the tree-write half) wedges (R154 -- pinned by
- * test_crash_inject.c::r154_failed_commit_wedges_fs). Once the
- * transient clears, a retried stm_fs_commit succeeds and the data is
- * byte-intact -- no silent loss.
+/* Area F (I/O-error recovery contract): a write error in the dirty-buffer
+ * flush, the extent-write half of stm_fs_commit, is RECOVERABLE. One
+ * refused write costs its place alone: the drain writes the run elsewhere
+ * and the commit succeeds. A device that takes nothing fails the commit,
+ * but the buffered ranges stay in RAM and the fs is not wedged; only a
+ * failed sync_commit (the tree-write half) wedges it (R154, pinned by
+ * test_crash_inject.c::r154_failed_commit_wedges_fs). Once the device is
+ * back, a retried commit succeeds and the data is byte-intact.
  *
- * This is the FS-layer half of the Area F recovery contract -- the
- * property the bdev_thylacine in-place re-init (the #2 fix) relies on.
- * A bdev that RECOVERS from a transient virtio fault (re-init resets
- * the rings) instead of latching d->failed permanently lets the FS's
- * existing retry path complete. The posix backend's fault injection is
- * transient by construction (fires once, then proceeds), so it models
- * exactly the recovered-bdev case. bdev_thylacine itself is
- * Thylacine-only (not host-compilable -- #error-guarded on
- * __NR_mmio_create); its re-init fix is verified by the in-guest
- * go-build E2E, with this test pinning the FS-side contract it depends
- * on.
- *
- * Non-vacuous: if the extent-flush failure wedged the fs, the
- * not-wedged assertion fails; if a failed flush dropped the buffered
- * data, the post-recovery byte-check fails. */
+ * This is the FS-layer half of the contract the bdev_thylacine in-place
+ * re-init relies on: a bdev that RECOVERS from a transient virtio fault
+ * instead of latching d->failed lets the retry path complete. That backend
+ * is Thylacine-only (#error-guarded on __NR_mmio_create); its re-init is
+ * verified by the in-guest go-build E2E. */
 STM_TEST(fs_io_transient_write_eio_flush_recovers) {
     make_tmp("xient_eio");
     stm_fs_format_opts fopts = default_format_opts();
@@ -1531,31 +1520,33 @@ STM_TEST(fs_io_transient_write_eio_flush_recovers) {
         STM_ASSERT_OK(stm_fs_write(fs, 1, fino, off, chunk, sizeof chunk));
     }
 
-    /* Arm the bdev so the FIRST state-changing op of the next commit
-     * fails once. fs_flush_all (the dirty-buffer drain -> extent writes)
-     * runs BEFORE sync_commit's tree/UB writes, so op 1 is the file's
-     * extent WRITE -- the recoverable path. */
+    /* The device takes no write: the commit fails in the flush, which runs
+     * before sync_commit's tree/UB writes, and wedges nothing. */
     stm_bdev *bdev = stm_fs_bdev_for_test(fs);
     STM_ASSERT(bdev != NULL);
-    stm_bdev_inject_fail_after(bdev, 1);
-
-    /* The commit fails with the injected I/O error. */
-    stm_status cs = stm_fs_commit(fs);
-    STM_ASSERT(cs != STM_OK);
-    STM_ASSERT_EQ(stm_bdev_inject_fired_count(bdev), 1u);
-
-    /* The flush-failure path does NOT wedge -- buffered data stays
-     * in-RAM for retry. (A wedge here would be the bug.) */
+    stm_bdev_inject_write_range(bdev, 0u, fopts.device_size_bytes);
+    STM_ASSERT_ERR(stm_fs_commit(fs), STM_EIO);
     stm_fs_stats st;
     STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
     STM_ASSERT_EQ(st.wedged, false);
 
-    /* Transient cleared (the inject fired once): a retried commit
-     * succeeds against the recovered bdev. */
+    /* It is back: the retried commit writes what stayed buffered. */
+    stm_bdev_inject_write_range(bdev, 0u, 0u);
     STM_ASSERT_OK(stm_fs_commit(fs));
 
-    /* Data is byte-intact across the transient -- no silent loss. */
-    for (uint64_t off = 0; off < LEN; off += 4096u) {
+    /* One write refused and no more, the file's extent write: the same
+     * commit writes the run elsewhere. */
+    for (uint64_t off = 0; off < LEN; off += (uint64_t)sizeof chunk) {
+        for (uint64_t i = 0; i < sizeof chunk; i++)
+            chunk[i] = (uint8_t)((off + i) & 0xFF);
+        STM_ASSERT_OK(stm_fs_write(fs, 1, fino, LEN + off, chunk, sizeof chunk));
+    }
+    stm_bdev_inject_fail_after(bdev, 1);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(stm_bdev_inject_fired_count(bdev), 1u);
+
+    /* Data is byte-intact across both -- no silent loss. */
+    for (uint64_t off = 0; off < 2u * LEN; off += 4096u) {
         uint8_t out[4096] = {0};
         STM_ASSERT_OK(read_full(fs, 1, fino, off, out, sizeof out));
         for (uint64_t i = 0; i < sizeof out; i++)
@@ -12477,12 +12468,24 @@ STM_TEST(fs_a_landed_hold_clears_while_a_later_run_stays_buffered) {
 
 /* A drain whose index insert fails STM_ECORRUPT failed on the pool's
  * metadata, not a record of the file: the run is kept and the commit
- * fails, as before X6; the next commit writes it. */
+ * fails, as before X6; the next commit writes it. No other place is
+ * tried, whatever the drain before it met: the run's blocks are lost
+ * once. */
 STM_TEST(fs_drain_whose_index_insert_fails_corrupt_keeps_the_run) {
     stm_fs *fs = x6_fresh("r4_meta");
     if (!fs) return;
     uint64_t inos[1];
     x6_make_files(fs, inos, 1);
+    x6_dirty(fs, inos, 0, 1, 'm');
+    stm_extent_fail_next_put_for_test(
+        stm_sync_extent_index(stm_fs_sync_for_test(fs)), 1u, STM_ECORRUPT);
+    STM_ASSERT_ERR(stm_fs_commit(fs), STM_ECORRUPT);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_fsync(fs, 1, inos[0], NULL));
+    x6_dirty(fs, inos, 0, 1, 'n');
+    stm_bdev_inject_fail_after(stm_fs_bdev_for_test(fs), 1);
+    STM_ASSERT_OK(stm_fs_commit(fs));       /* the device refused: elsewhere */
+    STM_ASSERT_EQ(stm_bdev_inject_fired_count(stm_fs_bdev_for_test(fs)), 1u);
     x6_dirty(fs, inos, 0, 1, 'm');
     stm_extent_fail_next_put_for_test(
         stm_sync_extent_index(stm_fs_sync_for_test(fs)), 1u, STM_ECORRUPT);

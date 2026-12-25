@@ -457,7 +457,6 @@ static int run_serve(const char *socket_path, uint32_t msize_max,
      * BEFORE destroy so no worker holds s->mu when mu is destroyed. */
     stm_unix_listen_retire(listen_fd, socket_path);
     close(listen_fd);
-    stm_unix_listen_closed(socket_path);
     stm_slate_stop(slate);
     worker_pool_drain();
     stm_slate_destroy(slate);

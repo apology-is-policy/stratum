@@ -481,6 +481,22 @@ STM_TEST(random_bytes_nonzero) {
     STM_ASSERT_MEM_NE(a, b, sizeof a);
 }
 
+/* Each fill its own bytes, all of what was asked for and nothing behind it, and no
+ * block of it like another. */
+STM_TEST(random_fill_fills_what_was_asked_for) {
+    init_once();
+    static uint8_t a[65536 + 8], b[65536];
+    memset(a, 0xa5, sizeof a);
+    stm_random_fill(a, 65536 - 3);
+    for (size_t i = 65536 - 3; i < sizeof a; i++) STM_ASSERT_EQ(a[i], 0xa5u);
+    stm_random_fill(b, sizeof b);
+    for (size_t i = 0; i < 65536u - 64u; i += 64u) {
+        STM_ASSERT_MEM_NE(a + i, b + i, 64u);
+        if (i) STM_ASSERT_MEM_NE(a + i, a, 64u);
+    }
+    STM_ASSERT_MEM_NE(a + 65536 - 3 - 32, b + 65536 - 3 - 32, 32u);
+}
+
 STM_TEST(ct_equal_basics) {
     uint8_t a[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
     uint8_t b[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
