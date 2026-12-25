@@ -383,7 +383,7 @@ static stm_status apply_key(stm_tree_image *im, const uint8_t *key)
     else if (s == STM_ENOENT)
         s = stm_btree_engine_delete(im->eng, key, im->src->key_len, &there);
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    if (there) im->last_keys++;
+    if (there && !im->rebuilt) im->last_keys++;
 #endif
     return s;
 }
@@ -500,6 +500,9 @@ stm_status stm_tree_image_flush(stm_tree_image *im, uint64_t gen,
         /* A leaf of the old tree does not read, and it must not stop the
          * commit that would write it anew. */
         im->rebuilt = true;
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+        im->last_keys = 0;      /* no claim is made for a tree written anew */
+#endif
         s = engine_new(im);
         if (s == STM_OK) {
             stm_tree_image_touch_all(im);
@@ -518,7 +521,7 @@ stm_status stm_tree_image_flush(stm_tree_image *im, uint64_t gen,
     im->all        = false;
     im->open       = true;
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    im->last_nodes = im->fresh.n;
+    im->last_nodes = im->rebuilt ? 0u : im->fresh.n;
 #endif
     *out           = im->next;
     return STM_OK;

@@ -3591,6 +3591,45 @@ STM_TEST(sync_multi_a_mirror_piece_fits_the_other_device) {
     teardown_mirror_pool(bds, as, pool, s);
 }
 
+/* A mirror's second device asks for one run as long as the first one's. Its mark at
+ * the end of its free space, a drain finds that in front of it, as the first device
+ * would: refused, every run of the pool longer than a block would wait for a mount. */
+STM_TEST(sync_multi_a_mirrors_drain_starts_at_the_front_again) {
+    enum { RUN = 65536 / 4096 + 1 };
+    static uint8_t buf[65536], back[65536];
+    stm_bdev *bds[NDEV] = {0};
+    stm_alloc *as[NDEV] = {0};
+    stm_pool *pool = NULL; stm_sync *s = NULL;
+    setup_mirror_pool(2, "mirror_mark", bds, as, &pool, &s);
+    uint64_t gap = 0, p = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(as[1], 2u * (uint64_t)RUN, 0, &gap));
+    for (uint64_t n = 4096u; n > 1u; n /= 2u)
+        while (stm_alloc_reserve(as[1], n, 0, &p) == STM_OK) { }
+    STM_ASSERT_OK(stm_alloc_free(as[1], gap, 1));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    STM_ASSERT_EQ(stm_alloc_data_free_blocks(as[1]), 2u * (uint64_t)RUN);
+    memset(buf, 0x4d, sizeof buf);
+    const uint64_t lo = stm_paddr_offset(gap);
+    for (unsigned i = 0; i < 3u; i++) {
+        /* Lost where it is written first, then refused in a trial. */
+        stm_bdev_inject_write_range(bds[1], lo * 4096u,
+                                    i < 2u ? (lo + 2u * (uint64_t)RUN) * 4096u : 0);
+        stm_sync_drain_begin(s);
+        const stm_status ws = stm_sync_write_extent(s, 1, 9u, 0, buf, sizeof buf);
+        stm_sync_drain_end(s);
+        STM_ASSERT_EQ(ws, i < 2u ? STM_EIO : STM_OK);
+        STM_ASSERT_EQ(stm_sync_drain_spent(s), i == 0u);
+        STM_ASSERT_EQ(stm_sync_drain_pass(s), i == 1u ? STM_ENOSPC : STM_ENOENT);
+        if (i == 1u) stm_sync_drain_cut(s);
+    }
+    size_t got = 0;
+    STM_ASSERT_OK(stm_sync_read_extent(s, 1, 9u, 0, back, sizeof back, &got));
+    STM_ASSERT_EQ(got, sizeof back);
+    STM_ASSERT_EQ(memcmp(back, buf, sizeof buf), 0);
+    teardown_mirror_pool(bds, as, pool, s);
+}
+
 /* A send's hold (stm_sync_send_hold_*): a record is held if one of its
  * replicas is. Here replica 1's block was freed under the record (as an
  * evacuation step frees what it moved) and swept: the pin holds replica

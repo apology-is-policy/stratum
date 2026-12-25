@@ -823,11 +823,16 @@ uint64_t stm_sync_dirty_reserved(stm_sync *s);
 void stm_sync_drain_begin(stm_sync *s);
 void stm_sync_drain_end(stm_sync *s);
 /* After a drain that failed: have the next one look for its place behind the one
- * that refused this one's trial, until the next commit. STM_ENOENT: no place did.
- * STM_ENOSPC: the caller first has to admit one more free run in this epoch, and to
- * call again with `admitted` (stm_alloc_drain_pass). */
+ * that refused this one's trial, until the next commit (stm_alloc_drain_pass).
+ * STM_ENOENT: no place did. STM_ENOSPC: the next place is not cut out of a gap unless
+ * the caller admits one more free run in this epoch and calls stm_sync_drain_cut. */
 STM_MUST_USE
-stm_status stm_sync_drain_pass(stm_sync *s, bool admitted);
+stm_status stm_sync_drain_pass(stm_sync *s);
+void stm_sync_drain_cut(stm_sync *s);
+/* Whether the last drain left blocks that are free again only after a commit: a write
+ * to them was tried and failed, or other writers fenced them. */
+STM_MUST_USE
+bool stm_sync_drain_spent(const stm_sync *s);
 
 /* Wedge the handle: every later mutating call, stm_sync_commit among
  * them, answers STM_EWEDGED. One-way. Takes s->lock, so a commit either

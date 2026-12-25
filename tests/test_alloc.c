@@ -1441,6 +1441,28 @@ static uint64_t ta_free_runs(stm_alloc *a)
     return n;
 }
 
+/* The first place of a row passed by: the mark stands right behind it. */
+static bool ta_pass(stm_alloc *a, uint64_t to)
+{
+    stm_alloc_drain_landed(a);
+    return stm_alloc_drain_pass(a, stm_paddr_make(0, to), stm_paddr_make(0, to));
+}
+
+static void ta_pass_cut(stm_alloc *a, uint64_t to)
+{
+    (void)ta_pass(a, to);
+    stm_alloc_drain_cut(a);
+}
+
+/* A range of the drain's, given back at once: where it stood. */
+static uint64_t ta_drain_place(stm_alloc *a, uint64_t n)
+{
+    uint64_t p = 0;
+    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, n, 0, &p));
+    STM_ASSERT_OK(stm_alloc_unreserve_joining_for_drain(a, p));
+    return stm_paddr_offset(p);
+}
+
 /* A drain passes by a place that takes no write: its next range stands behind it,
  * and what stays free in front is a free run more. That is asked for before, once:
  * the range given back, the two are one again, and the next cut needs no more. A
@@ -1453,28 +1475,25 @@ STM_TEST(alloc_a_drain_passes_a_place_by) {
     uint64_t l = 0, p = 0, q = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &l));
     STM_ASSERT_OK(ta_commit(a, 1));
-    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, 0, &p));
-    STM_ASSERT_EQ(stm_paddr_offset(p), F + 8u);
-    STM_ASSERT_OK(stm_alloc_unreserve_joining_for_drain(a, p));
-    STM_ASSERT_FALSE(stm_alloc_drain_pass(a, stm_paddr_make(1u, F + 16u), true));
-    STM_ASSERT_FALSE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 16u), false));
-    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, 0, &p));
-    STM_ASSERT_EQ(stm_paddr_offset(p), F + 8u);
-    STM_ASSERT_OK(stm_alloc_unreserve_joining_for_drain(a, p));
+    STM_ASSERT_EQ(ta_drain_place(a, 8u), F + 8u);
+    STM_ASSERT_FALSE(stm_alloc_drain_pass(a, stm_paddr_make(1u, F + 8u),
+                                          stm_paddr_make(1u, F + 16u)));
+    STM_ASSERT_FALSE(ta_pass(a, F + 16u));
+    STM_ASSERT_EQ(ta_drain_place(a, 8u), F + 8u);
 
-    STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 16u), true));
+    stm_alloc_drain_cut(a);
     STM_ASSERT_EQ(ta_free_runs(a), (uint64_t)1);
     STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, 0, &p));
     STM_ASSERT_EQ(stm_paddr_offset(p), F + 16u);
     STM_ASSERT_EQ(ta_free_runs(a), (uint64_t)2);
-    STM_ASSERT_FALSE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 24u), false));
+    STM_ASSERT_FALSE(ta_pass(a, F + 24u));
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &q));
     STM_ASSERT_EQ(stm_paddr_offset(q), F + 8u);
     STM_ASSERT_OK(stm_alloc_unreserve_joining(a, q));
 
     STM_ASSERT_OK(stm_alloc_unreserve_joining_for_drain(a, p));
     STM_ASSERT_EQ(ta_free_runs(a), (uint64_t)1);
-    STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 24u), false));
+    STM_ASSERT_TRUE(ta_pass(a, F + 24u));
     STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, 0, &p));
     STM_ASSERT_EQ(stm_paddr_offset(p), F + 24u);
     STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, 0, &q));
@@ -1482,12 +1501,97 @@ STM_TEST(alloc_a_drain_passes_a_place_by) {
     STM_ASSERT_EQ(ta_free_runs(a), (uint64_t)2);
     /* Not where it was cut: that one is still used. */
     STM_ASSERT_OK(stm_alloc_unreserve_joining_for_drain(a, q));
-    STM_ASSERT_FALSE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 40u), false));
+    STM_ASSERT_FALSE(ta_pass(a, F + 40u));
 
+    stm_alloc_drain_cut(a);
     STM_ASSERT_OK(ta_commit(a, 2));
-    STM_ASSERT_FALSE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 40u), false));
-    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, 0, &q));
-    STM_ASSERT_EQ(stm_paddr_offset(q), F + 8u);
+    STM_ASSERT_EQ(ta_drain_place(a, 8u), F + 8u);
+    STM_ASSERT_FALSE(ta_pass(a, F + 40u));
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* Places refused in a row are passed by with ever longer steps; a range written ends
+ * the row. A good stretch that the steps jump is found by a second lap, which goes
+ * from place to place. */
+STM_TEST(alloc_a_drains_steps_double) {
+    make_tmp("pass_steps");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    const uint64_t F = TEST_DATA_FIRST_BLOCK;
+    static const uint64_t at[7] = { 0, 2u, 6u, 14u, 30u, 62u, 126u };
+    stm_alloc_drain_cut(a);
+    for (unsigned i = 0; i < 7u; i++) {
+        STM_ASSERT_EQ(ta_drain_place(a, 2u), F + at[i]);
+        STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + at[i]),
+                                             stm_paddr_make(0, F + at[i] + 2u)));
+    }
+    stm_alloc_drain_landed(a);
+    STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 300u),
+                                         stm_paddr_make(0, F + 302u)));
+    STM_ASSERT_EQ(ta_drain_place(a, 2u), F + 302u);
+
+    uint64_t r = 0;
+    STM_ASSERT_OK(ta_commit(a, 1));
+    STM_ASSERT_OK(stm_alloc_reserve(a, TEST_DATA_TOTAL_BLOCKS - 24u, 0, &r));
+    const uint64_t G = F + TEST_DATA_TOTAL_BLOCKS - 24u;         /* 24 are free */
+    stm_alloc_drain_cut(a);
+    unsigned places = 1;
+    for (uint64_t p; (p = ta_drain_place(a, 2u)) != G + 10u; places++) {
+        STM_ASSERT_TRUE(places < 32u);
+        STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, p),
+                                             stm_paddr_make(0, p + 2u)));
+    }
+    STM_ASSERT_EQ(places, 4u + 6u);
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* With no run admitted the mark moves all the same: the gap across it is left out,
+ * and the next one is taken whole or from its start. */
+STM_TEST(alloc_a_drain_with_no_run_to_spare_goes_on_to_the_next_gap) {
+    make_tmp("pass_uncut");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    const uint64_t F = TEST_DATA_FIRST_BLOCK;
+    uint64_t p[5] = { 0 };
+    for (unsigned i = 0; i < 4u; i++) STM_ASSERT_OK(stm_alloc_reserve(a, 12u, 0, &p[i]));
+    STM_ASSERT_OK(stm_alloc_reserve(a, TEST_DATA_TOTAL_BLOCKS - 48u, 0, &p[4]));
+    STM_ASSERT_OK(ta_commit(a, 1));
+    STM_ASSERT_OK(stm_alloc_free(a, p[0], 1));
+    STM_ASSERT_OK(stm_alloc_free(a, p[2], 1));
+    STM_ASSERT_OK(ta_commit(a, 2));
+    STM_ASSERT_EQ(ta_drain_place(a, 4u), F);
+    STM_ASSERT_FALSE(ta_pass(a, F + 4u));
+    STM_ASSERT_EQ(ta_drain_place(a, 4u), F + 24u);
+    STM_ASSERT_EQ(ta_free_runs(a), (uint64_t)2);
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* The mark and the run admitted for it are the epoch's: neither a tree read anew nor
+ * a commit that leaves the device out keeps them. */
+STM_TEST(alloc_a_drains_mark_ends_with_its_epoch) {
+    make_tmp("pass_epoch");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    const uint64_t F = TEST_DATA_FIRST_BLOCK;
+    uint64_t l = 0;
+    stm_tree_image_root root;
+    STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &l));
+    STM_ASSERT_OK(ta_commit(a, 1));
+    STM_ASSERT_OK(stm_alloc_get_tree_root(a, &root));
+    for (int how = 0; how < 2; how++) {
+        ta_pass_cut(a, F + 40u);
+        STM_ASSERT_EQ(ta_drain_place(a, 8u), F + 40u);
+        if (how) stm_alloc_abort(a);
+        else STM_ASSERT_OK(stm_alloc_load(a, &root));
+        STM_ASSERT_EQ(ta_drain_place(a, 8u), F + 8u);
+        STM_ASSERT_FALSE(ta_pass(a, F + 40u));
+    }
     stm_alloc_close(a);
     stm_bdev_close(d);
     unlink(g_tmp_path);
@@ -1502,7 +1606,7 @@ STM_TEST(alloc_a_front_taken_uses_the_cut_up) {
         stm_alloc *a = make_fresh_alloc(d);
         const uint64_t F = TEST_DATA_FIRST_BLOCK;
         uint64_t p = 0, q = 0;
-        STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 8u), true));
+        ta_pass_cut(a, F + 8u);
         STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, 0, &p));
         STM_ASSERT_EQ(stm_paddr_offset(p), F + 8u);
         if (taken) {
@@ -1511,16 +1615,15 @@ STM_TEST(alloc_a_front_taken_uses_the_cut_up) {
         }
         STM_ASSERT_OK(stm_alloc_unreserve_joining_for_drain(a, p));
         STM_ASSERT_EQ(ta_free_runs(a), (uint64_t)1);
-        STM_ASSERT_EQ(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 24u), false),
-                      !taken);
+        STM_ASSERT_EQ(ta_pass(a, F + 24u), !taken);
         stm_alloc_close(a);
         stm_bdev_close(d);
         unlink(g_tmp_path);
     }
 }
 
-/* Where nothing is free behind the mark, a drain takes what lies in front; but one
- * that wants a longer run is refused, for a shorter one can still lie behind. */
+/* Where nothing is free behind the mark, a drain takes what lies in front. One that
+ * wants a longer run than any behind is refused, for it can have pieces from there. */
 STM_TEST(alloc_a_drain_with_nothing_behind_starts_at_the_front) {
     make_tmp("pass_none");
     stm_bdev *d = open_fresh_device();
@@ -1534,12 +1637,13 @@ STM_TEST(alloc_a_drain_with_nothing_behind_starts_at_the_front) {
     STM_ASSERT_OK(ta_commit(a, 1));
     STM_ASSERT_OK(stm_alloc_free(a, gap, 1));
     STM_ASSERT_OK(ta_commit(a, 2));
-    STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, G + 8u), true));
+    ta_pass_cut(a, G + 8u);
     STM_ASSERT_ERR(stm_alloc_reserve_for_drain(a, 6u, 0, &p), STM_ENOSPC);
     STM_ASSERT_OK(stm_alloc_reserve_upto_for_drain(a, 6u, &p, &got));
     STM_ASSERT_EQ(stm_paddr_offset(p), G + 8u);
     STM_ASSERT_EQ(got, (uint64_t)4);
-    STM_ASSERT_ERR(stm_alloc_reserve_for_drain(a, 6u, 0, &p), STM_ENOSPC);
+    STM_ASSERT_EQ(ta_drain_place(a, 6u), G);
+    STM_ASSERT_ERR(stm_alloc_reserve_for_drain(a, 9u, 0, &p), STM_ENOSPC);
     STM_ASSERT_OK(stm_alloc_reserve_upto_for_drain(a, 6u, &p, &got));
     STM_ASSERT_EQ(stm_paddr_offset(p), G);
     STM_ASSERT_EQ(got, (uint64_t)6);
@@ -1560,12 +1664,10 @@ STM_TEST(alloc_a_cut_leaves_no_single_block) {
     stm_alloc *a = make_fresh_alloc(d);
     const uint64_t F = TEST_DATA_FIRST_BLOCK;
     uint64_t p = 0, r = 0;
-    STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 1u), true));
-    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 4u, 0, &p));
-    STM_ASSERT_EQ(stm_paddr_offset(p), F + 2u);
-    STM_ASSERT_OK(stm_alloc_unreserve_joining_for_drain(a, p));
+    ta_pass_cut(a, F + 1u);
+    STM_ASSERT_EQ(ta_drain_place(a, 4u), F + 2u);
 
-    STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 16u), false));
+    STM_ASSERT_TRUE(ta_pass(a, F + 16u));
     STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, stm_paddr_make(0, F + 40u), &p));
     STM_ASSERT_EQ(stm_paddr_offset(p), F + 40u);
     STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, 0, &r));
@@ -1577,11 +1679,11 @@ STM_TEST(alloc_a_cut_leaves_no_single_block) {
     STM_ASSERT_OK(stm_alloc_reserve(a, TEST_DATA_TOTAL_BLOCKS - 56u - 12u, 0, &r));
     STM_ASSERT_EQ(ta_free_runs(a), (uint64_t)1);         /* the last 12 */
     const uint64_t G = F + TEST_DATA_TOTAL_BLOCKS - 12u;
-    STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, G + 7u), true));
+    ta_pass_cut(a, G + 7u);
     STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 4u, 0, &p));
     STM_ASSERT_EQ(stm_paddr_offset(p), G + 7u);
     STM_ASSERT_EQ(alloc_len(a, p), (uint64_t)5);
-    STM_ASSERT_FALSE(stm_alloc_drain_pass(a, stm_paddr_make(0, G + 7u), false));
+    STM_ASSERT_FALSE(ta_pass(a, G + 7u));
     stm_alloc_close(a);
     stm_bdev_close(d);
     unlink(g_tmp_path);

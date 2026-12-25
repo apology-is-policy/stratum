@@ -13,7 +13,7 @@ minted by the commit coordinator (sync), keys are owned by the
 keyschema module. This layer only *consumes* inputs and *produces*
 ciphertext / tags / hashes. Everything here is referentially
 transparent (given the same inputs, same outputs) except for
-`stm_random_bytes` and the ephemeral-keygen path inside
+`stm_random_bytes`, `stm_random_fill` and the ephemeral-keygen path inside
 `stm_hybrid_wrap`.
 
 Dependencies: libsodium (required), liboqs (optional — if absent,
@@ -192,12 +192,17 @@ parity but the current superblock path uses BLAKE3 chains.
 
 ```c
 void stm_random_bytes(void *out, size_t n);
+void stm_random_fill(void *out, size_t n);
 ```
 
-Thin wrapper over libsodium `randombytes_buf` (kernel CSPRNG:
+`stm_random_bytes` is a thin wrapper over libsodium `randombytes_buf` (kernel CSPRNG:
 `getrandom(2)` on Linux, `getentropy(3)` on macOS, `CryptGenRandom`
 on Windows). Used for: pool-UUID, device-UUID, nonce seeds,
 ephemeral X25519 keys, wrap_nonce.
+
+`stm_random_fill` stretches a 32-byte seed from the first with ChaCha20: bytes
+for data and never for a key or a nonce. The trial of a drain's place writes
+them (`07-sb-sync.md`); the system's own generator took longer than the device.
 
 ### Constant-time helpers
 

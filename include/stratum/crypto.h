@@ -296,6 +296,11 @@ stm_status stm_hybrid_unwrap(const uint8_t sk[STM_HYBRID_SK_LEN],
 /* CSPRNG — thin wrapper over libsodium's `randombytes_buf`. */
 void stm_random_bytes(void *out, size_t n);
 
+/* Bytes nobody can tell from random ones, for data and never for a key or a nonce:
+ * one seed from stm_random_bytes, stretched. A long fill asks the system for 32
+ * bytes, whose generator can be slower than a device. */
+void stm_random_fill(void *out, size_t n);
+
 /* ========================================================================= */
 /* Constant-time comparison                                                   */
 /* ========================================================================= */

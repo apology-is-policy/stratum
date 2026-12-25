@@ -362,18 +362,25 @@ STM_MUST_USE
 stm_status stm_alloc_unreserve_joining_for_drain(stm_alloc *a, uint64_t paddr);
 
 /*
- * From now until the next flush the drain's places are looked for from `paddr` on,
- * which lies behind one that took no write. Where nothing is left behind it,
- * stm_alloc_reserve_upto_for_drain starts at the front again, as does a reserve of
- * 2 blocks; one of more answers STM_ENOSPC, for pieces can still lie behind. The
- * first range placed there leaves the free blocks in front of it as a free run that
- * was none before, and a later write could take that as a piece no claim counted:
- * false, with nothing changed, says that the caller has to admit one more run first
- * and call again with `admitted`. A run admitted here serves the next call while no
- * range has made it, and again once that range is given back and joins the front.
+ * A range of the drain's that begins at `from` took no write before `to`: until the
+ * next flush the drain's places are looked for behind that. The first time from `to`
+ * on, then as far behind it as the places refused in a row reach, so that a patch of
+ * the device costs about the logarithm of its length; once the search has started
+ * again from the front, from `to` on each time. stm_alloc_drain_landed ends the row.
+ * Where nothing is free behind the mark a reserve starts at the front again; one of
+ * more than 2 blocks answers STM_ENOSPC as long as a shorter run lies behind, for its
+ * caller can have pieces.
+ *
+ * A range cut out of a gap at the mark leaves the free blocks in front of it as a free
+ * run that was none before, and a later write could take that as a piece no claim
+ * counted. False says that no such run is admitted: then a gap across the mark is left
+ * out, unless the caller admits one and says so (stm_alloc_drain_cut). It serves until
+ * a range has made it, and again once that range is given back and joins the front.
  */
 STM_MUST_USE
-bool stm_alloc_drain_pass(stm_alloc *a, uint64_t paddr, bool admitted);
+bool stm_alloc_drain_pass(stm_alloc *a, uint64_t from, uint64_t to);
+void stm_alloc_drain_cut(stm_alloc *a);
+void stm_alloc_drain_landed(stm_alloc *a);
 
 void stm_alloc_set_guarded(stm_alloc *a, bool guarded);
 STM_MUST_USE
