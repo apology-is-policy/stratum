@@ -349,8 +349,10 @@ A damaged node of the lists' tree is owed too, also where no snapshot is deleted
 after the next commit takes it out first (13-snapshot.md, "Damage"), and the reserve holds the
 least step from the moment the damage is known. A node that reads again then was in no count:
 the epoch that begins after that commit counts what is under it, and until something is freed
-its deletes' reserve can be short by those nodes (an internal node or the root; leaves are
-counted by their parent all along).
+its deletes' reserve can be short by those nodes: by an internal node or the root, and by the
+leaves under one, for a leaf is counted by its parent. No step gives anything back between the
+finding and that commit (`stm_dead_tree.grown`), and the commit after damage was found writes
+also where nothing changed, or the step after it would have no proof that the device is there.
 
 An admission is made inside the op's mutation span, as it begins
 (`fs_txn_begin_claim`), or under `fs->global` EX. A commit waits out every

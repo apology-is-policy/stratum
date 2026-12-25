@@ -145,12 +145,27 @@ static stm_status dt_mend(stm_dead_tree *t, const uint8_t *lo, size_t lo_len,
                                                          hi_len, 1u, &cut, &again);
     t->damaged += cut;
     t->again   += again;
+    if (again != 0u) t->grown = true;
     return s == STM_OK && cut + again == 0u ? why : s;
 }
 
 bool stm_dead_tree_broken(const stm_dead_tree *t)
 {
-    return t->n_bad != 0u || stm_btree_engine_leaves_out(t->eng);
+    uint64_t since;
+    return t->n_bad != 0u || stm_btree_engine_left_out(t->eng, &since) + since != 0u;
+}
+
+bool stm_dead_tree_wants_commit(const stm_dead_tree *t)
+{
+    uint64_t since;
+    (void)stm_btree_engine_left_out(t->eng, &since);
+    return since != 0u;
+}
+
+bool stm_dead_tree_mends(const stm_dead_tree *t)
+{
+    uint64_t since;
+    return t->n_bad != 0u || stm_btree_engine_left_out(t->eng, &since) != 0u;
 }
 
 /* What stands under this key is gone, or can be: the next mend leaves it alone. */
@@ -206,12 +221,13 @@ stm_status stm_dead_tree_mend(stm_dead_tree *t, uint64_t most, uint64_t *spent,
         if (s == STM_ECORRUPT) dt_forget_bad(t, t->bad[last].key, t->bad[last].len);
         else if (s != STM_OK)  return s;
     }
-    if (*spent == most || !stm_btree_engine_leaves_out(t->eng)) return STM_OK;
+    if (*spent == most || !stm_dead_tree_mends(t)) return STM_OK;
     uint64_t cut = 0;
     const stm_status s = stm_btree_engine_cut_left_out(t->eng, most - *spent, &cut,
                                                        again);
     t->damaged += cut;
     t->again   += *again;
+    if (*again != 0u) t->grown = true;
     *spent     += cut + *again;
     return s;
 }
@@ -257,7 +273,7 @@ stm_status stm_dead_tree_put(stm_dead_tree *t, const stm_dead_entry *e)
     if (s != STM_OK) return s;
     uint8_t k[STM_DEAD_KEY_MAX];
     const size_t klen = dt_key(k, e);
-    /* Each round takes a node out, or is the last. */
+    /* Each round takes a node out or finds one that reads, or is the last. */
     while ((s = dt_put(t, e, k, klen)) != STM_OK) {
         s = dt_mend(t, k, klen, k, klen, s);
         if (s != STM_OK) return s;
@@ -461,9 +477,12 @@ stm_status stm_dead_tree_flush(stm_dead_tree *t, uint64_t gen,
 
 stm_status stm_dead_tree_finalize(stm_dead_tree *t)
 {
+    if (t->open) {
+        const stm_status s = stm_btree_engine_commit_finalize(t->eng);
+        if (s != STM_OK) return s;
+    }
+    t->grown = false;
     if (!t->open) return STM_OK;
-    stm_status s = stm_btree_engine_commit_finalize(t->eng);
-    if (s != STM_OK) return s;
     t->durable = t->next;
     t->open    = false;
     t->nodes   = false;

@@ -5929,9 +5929,13 @@ stm_status stm_sync_commit_floored(stm_sync *s, uint64_t floor_nodes)
      * Not while a failed attempt waits for its retry: its reservation
      * (and maybe its final) is newer on disk than the last final this
      * session acknowledged, and a rejoin can bring the roster back to
-     * that final's, so equal content does not mean nothing to write. */
+     * that final's, so equal content does not mean nothing to write.
+     *
+     * Nor while a damaged node of the lists waits for proof that the
+     * device is there (stm_snapshot_index_wants_commit). */
     if (s->have_last_fin_ub && !sync_retry_pending(s) &&
-        ub_content_equal_masked(&fin_prototype, &s->last_fin_ub)) {
+        ub_content_equal_masked(&fin_prototype, &s->last_fin_ub) &&
+        !stm_snapshot_index_wants_commit(s->snap_idx)) {
         stm_status cfs = sync_images_finalize(s);
         stm_status efs = stm_dataset_index_commit_engines_finalize(s->dataset_idx);
         if (cfs == STM_OK) cfs = efs;

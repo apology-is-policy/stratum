@@ -321,15 +321,18 @@ the commit, and from then on the tree reads whole.
 A cut is for good, and a label is no proof: where a cache below the device answers for it (a
 guest's disk with `cache=writeback`, a file on macOS), a device that is away for a moment looks
 like damage, to every node a walk comes to. So a step never takes out what no commit has come
-after. A commit goes through only on a device that is there; the first step after one reads
-each such node once more, and it goes only if it does not read then either
-(`stm_dead_tree_mend`; each costs the step what a place does). One that reads is in the tree as
-before (`stm_snapshot_lists_stats.again`), and as nobody had counted what is under it, the step
-ends there and the next one goes on. A step that comes to a damaged node ends with
-`STM_ECORRUPT`, after a look at what lies behind the node (4,096 entries), so that the next one
-has the others there too. A device that comes and goes could keep that up for ever: two such
-steps with nothing given back between them count as one that failed (`STM_EAGAIN`), and an op that
-waits for room is told. A drop on its way to a damaged node and a rollback cannot wait, and take
+after. A commit that writes goes through only on a device that is there, and one that comes
+after such a find does write, also with nothing to write (`stm_snapshot_index_wants_commit`).
+The first step after it reads each such node once more, and it goes only if it does not read
+then either (`stm_dead_tree_mend`; each costs the step what a place does). One that reads is in
+the tree as before (`stm_snapshot_lists_stats.again`), and as nobody had counted what is under
+it, no step gives anything back before the next commit (`stm_dead_tree.grown`; a drop that came
+to one does the same). A step that comes to a damaged node ends with `STM_ECORRUPT`, after a look
+at what lies behind the node (4,096 entries), so that the next one has the others there too. A
+device that comes and goes could keep that up for ever. So a step that found the last of the
+noted nodes reading again counts as one that went on only once: with nothing given back and no
+snapshot deleted since, the next such one failed (`STM_EAGAIN`), and an op that waits for room
+is told. One that leaves some for the next step went on. A drop on its way to a damaged node and a rollback cannot wait, and take
 it out where they stand, after the same third reading: an outage that a cache hides and that ends
 between that reading and the commit can cost them the entries of that node.
 

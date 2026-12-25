@@ -638,6 +638,12 @@ static stm_status load_root_locked(stm_btree_engine *eng, eng_node **out)
     return s;
 }
 
+/* It reads, and is not what its parent says. Left out as one that does not read. */
+static stm_status child_is_wrong(stm_btree_engine *eng, const eng_child *ch)
+{
+    return eng->past ? leave_out(eng, ch->paddr, ch->gen) : STM_ECORRUPT;
+}
+
 /*
  * Resolve child `idx` of an internal node, reading it from disk if it
  * is not yet resident.
@@ -673,12 +679,6 @@ static stm_status load_root_locked(stm_btree_engine *eng, eng_node **out)
  * root when publish_seq shows a commit published under the descent
  * (engine_published_since).
  */
-/* It reads, and is not what its parent says. Left out as one that does not read. */
-static stm_status child_is_wrong(stm_btree_engine *eng, const eng_child *ch)
-{
-    return eng->past ? leave_out(eng, ch->paddr, ch->gen) : STM_ECORRUPT;
-}
-
 static stm_status load_child(stm_btree_engine *eng, eng_node *node,
                               uint32_t idx, bool use_cache,
                               eng_node **out, bool *out_stale)
@@ -1657,6 +1657,7 @@ typedef struct {
     uint64_t    again;                  /* read after all, and are left out no more */
     bool        known;                  /* everywhere, but only what was left out
                                          * before the last commit */
+    bool        passed;                 /* a node was, with all that is under it */
 } eng_cut;
 
 /* `node`'s child `i`, or the root (NULL), did not read. A cut is for good, so before
@@ -1698,7 +1699,11 @@ static stm_status cut_walk(stm_btree_engine *eng, eng_node *node, eng_cut *c,
         bool out = false, later = false;
         stm_status s = load_child(eng, node, i, /*use_cache=*/true, &child, NULL);
         if (s == STM_ECORRUPT) s = cut_looks(eng, node, i, c, &child, &later);
-        if (later) { i++; continue; }
+        if (later) {
+            if (!node->children[i].is_leaf) c->passed = true;
+            i++;
+            continue;
+        }
         if (s == STM_ECORRUPT) {
             c->n++;
             out = true;
@@ -1743,9 +1748,10 @@ static stm_status engine_cut(stm_btree_engine *eng, eng_cut c, uint64_t *out_cut
         s = load_root_locked(eng, &root);
         if (s == STM_ECORRUPT) s = cut_looks(eng, NULL, 0u, &c, &root, &later);
         if (s == STM_ECORRUPT) {
-            c.n  = later ? 0u : 1u;
-            gone = !later;
-            s    = STM_OK;
+            c.n      = later ? 0u : 1u;
+            c.passed = later;
+            gone     = !later;
+            s        = STM_OK;
         } else if (s == STM_OK) {
             s = cut_walk(eng, root, &c, 0, &gone);
         }
@@ -1759,7 +1765,8 @@ static stm_status engine_cut(stm_btree_engine *eng, eng_cut c, uint64_t *out_cut
             /* leak: strictly safer than freeing under a pinned reader */
         }
     }
-    if (c.known && s == STM_OK && c.n + c.again < c.most && eng->left_ripe != 0u) {
+    if (c.known && s == STM_OK && !c.passed && c.n + c.again < c.most &&
+        eng->left_ripe != 0u) {
         /* It went through the whole tree: what was found before the last commit and
          * is noted still is in it no more, or was in memory all the while and may
          * never have been counted. */
@@ -1794,13 +1801,15 @@ stm_status stm_btree_engine_cut_left_out(stm_btree_engine *eng, uint64_t most,
                       out_again);
 }
 
-bool stm_btree_engine_leaves_out(stm_btree_engine *eng)
+uint64_t stm_btree_engine_left_out(stm_btree_engine *eng, uint64_t *out_since)
 {
-    if (!eng) return false;
+    *out_since = 0;
+    if (!eng) return 0;
     pthread_mutex_lock(&eng->serial_mu);
-    const bool any = eng->left_out.n != 0u;
+    const uint64_t before = eng->left_ripe;
+    *out_since = eng->left_out.n - before;
     pthread_mutex_unlock(&eng->serial_mu);
-    return any;
+    return before;
 }
 
 /* ========================================================================= */
@@ -5892,8 +5901,8 @@ stm_status stm_btree_engine_debt_get(stm_btree_engine *eng,
     return s;
 }
 
-/* A commit is through, also one that had nothing to write. What was left out up to
- * here may be cut from now on. And a cut took nodes nobody counts, or found one that
+/* A commit is through. What was left out up to here may be cut from now on: one that
+ * wrote, by the owner's care (stm_btree_engine_cut_left_out). And a cut took nodes nobody counts, or found one that
  * reads and was not counted: the next asking walks the new tree. */
 static void acct_left_out(stm_btree_engine *eng)
 {

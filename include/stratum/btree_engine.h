@@ -503,17 +503,20 @@ stm_status stm_btree_engine_cut_unreadable(stm_btree_engine *eng,
                                            uint64_t *out_again);
 
 /*
- * The same for the damaged nodes found before the last commit, wherever they are, so
- * that a device that took a commit lies between the readings that found one and the
- * one it goes for. It reads the internal nodes, and no leaf but those. Fewer than
- * `most` in both together, on STM_OK: only what was found since is left.
+ * The same for the damaged nodes found before the last commit, wherever they are. A
+ * commit that wrote lies between the readings that found one and the one it goes for
+ * where the caller lets none pass that writes nothing while some were found since
+ * (stm_btree_engine_left_out): only a device that is there takes one. It reads the
+ * internal nodes, and no leaf but those. Fewer than `most` in both together, on
+ * STM_OK: what is left was found since, or is under a node that was.
  */
 STM_MUST_USE
 stm_status stm_btree_engine_cut_left_out(stm_btree_engine *eng, uint64_t most,
                                          uint64_t *out_cut, uint64_t *out_again);
 
-/* Whether a damaged node was found that no cut has looked at since. */
-bool stm_btree_engine_leaves_out(stm_btree_engine *eng);
+/* How many damaged nodes were found, before the last commit and since (*out_since),
+ * that no cut has looked at yet. */
+uint64_t stm_btree_engine_left_out(stm_btree_engine *eng, uint64_t *out_since);
 
 /*
  * stm_btree_engine_scan_range over a tree that may not read whole, for a

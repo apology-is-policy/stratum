@@ -13595,6 +13595,7 @@ typedef struct {
     bool     fresh;     /* a commit came since the last refusal */
     bool     one;       /* fs->txn exclusive since it: one step, no more */
     bool     refused;
+    bool     unread;    /* ... for an epoch that did not read as it began */
     uint64_t steps;     /* per-extent steps admitted */
 } fs_migrate_gate_ctx;
 
@@ -13625,10 +13626,11 @@ static stm_status fs_migrate_gate(void *arg, const stm_extent_record *recs,
     } else
 #endif
     if (s == STM_OK) s = fs_admit_try(fs);
-    if (s == STM_ENOSPC) {
+    if (s != STM_OK && fs_admit_goes_on(fs, s)) {
         /* What was refused was never admitted. */
         fs_claim_restart(fs);
-        if (n > 1u && g->fresh) return STM_ENOTSUPPORTED;
+        g->unread = s != STM_ENOSPC;
+        if (n > 1u && g->fresh && !g->unread) return STM_ENOTSUPPORTED;
         g->refused = true;
     } else if (s == STM_OK && n == 1u) {
         g->steps++;
@@ -13648,7 +13650,7 @@ static stm_status fs_migrate_gate(void *arg, const stm_extent_record *recs,
 static stm_status fs_migrate_admitted(stm_fs *fs, uint64_t ds, uint64_t ino,
                                       bool spanned)
 {
-    bool fresh = false, one = false;
+    bool fresh = false, one = false, reread = false;
     uint64_t by = 0;
     fs_txn tx = {0};
     for (;;) {
@@ -13666,6 +13668,20 @@ static stm_status fs_migrate_admitted(stm_fs *fs, uint64_t ds, uint64_t ino,
             if (!g.refused) return s;
             fs_press_lock(fs);
         }
+        if (g.unread) {
+            /* The epoch did not read as it began, and may by now. Once for each
+             * commit, or a device that comes and goes would keep the file here. */
+            if (!reread) {
+                fs_admit_reread(fs);
+                s = fs->admit_err;
+            }
+            reread = true;
+            if (one && s == STM_OK) fs_txn_keep(&tx);
+            else stm_rwlock_unlock(&fs->txn);
+            if (s != STM_OK) return s;
+            continue;
+        }
+        reread = false;
         if (none && (one || !spanned)) {
             bool more = false;
             s = fs_press_sweep(fs, &by, &more);

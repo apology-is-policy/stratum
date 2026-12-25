@@ -2585,6 +2585,92 @@ STM_TEST(snap_a_device_that_comes_and_goes_keeps_nobody) {
     sl_close(&f);
 }
 
+/* Every node of the lists is away while a rollback to `snap` is measured, which reads
+ * all that died since. How many nodes that noted. */
+static uint64_t sl_away(sl_fix *f, const sl_nodes *l, uint64_t snap)
+{
+    for (size_t k = 0; k < l->n; k++) {
+        const uint64_t at = stm_paddr_offset(l->v[k]) * 4096u;
+        stm_bdev_inject_read_range(f->d, at, at + 1u, -1, STM_EIO);
+    }
+    uint64_t since = 0;
+    uint64_t entries = 0;
+    (void)stm_snapshot_rollback_measure(f->idx, snap, &entries);
+    stm_bdev_inject_read_range_clear(f->d);
+    (void)stm_btree_engine_left_out(stm_snapshot_dead_tree_for_test(f->idx)->eng, &since);
+    return since;
+}
+
+/* A stock of nodes that read again is looked at a few at a time, and each such step went
+ * on: the device is well, and who waits for room must not be told that it is not. Nothing
+ * is given back before the commit after them, in no step and after no drop, for nobody
+ * has counted what is under them. An affair that is over is not held against the next
+ * snapshot that is deleted. */
+STM_TEST(snap_what_reads_again_is_gone_on_with_after_a_commit) {
+    enum { BLOCKS = 9000 };
+    sl_fix f = sl_open("stock");
+    uint64_t a = 0, b = 0, freed = 9u, gen = 91u;
+    bool go = false;
+    stm_tree_image_root root, next;
+    stm_snapshot_lists_stats st;
+    t_given g = { 0 };
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "a", 0, 0, NULL, 10u, &a));
+    for (uint32_t k = 1; k <= BLOCKS; k++)
+        STM_ASSERT_OK(stm_snapshot_index_overwrite_block(f.idx, 1, k, 5u, 11u, &go));
+    STM_ASSERT_OK(spp_commit_root(f.idx, 90u, &root));
+    sl_nodes l = { .n = 0 };
+    STM_ASSERT_OK(stm_snapshot_index_reconcile_mark(f.idx, sl_node_cb, &l));
+    STM_ASSERT_TRUE(l.n >= 12u && l.n <= STM_BDEV_INJECT_READ_RANGES);
+    STM_ASSERT_OK(sl_again(&f, &root));
+
+    /* With nothing owed: the root alone, for nothing under it is known then. */
+    STM_ASSERT_EQ(sl_away(&f, &l, a), 1u);
+    STM_ASSERT_OK(spp_commit_root(f.idx, gen++, &next));
+    STM_ASSERT_OK(stm_snapshot_collect(f.idx, 100000u, &T_GIVEN_OPS, &g, &freed));
+    STM_ASSERT_OK(spp_commit_root(f.idx, gen++, &next));
+    stm_snapshot_index_lists_stats(f.idx, &st);
+    STM_ASSERT_TRUE(st.again == 1u && !stm_snapshot_index_owes(f.idx));
+
+    const uint64_t noted = sl_away(&f, &l, a);
+    STM_ASSERT_OK(stm_snapshot_delete(f.idx, a));
+    STM_ASSERT_TRUE(noted >= 5u);
+    STM_ASSERT_OK(spp_commit_root(f.idx, gen++, &next));
+    unsigned steps = 0;
+    for (; st.again < 1u + noted; steps++) {
+        const uint64_t had = st.again;
+        STM_ASSERT_OK(stm_snapshot_collect(f.idx, 16u, &T_GIVEN_OPS, &g, &freed));
+        stm_snapshot_index_lists_stats(f.idx, &st);
+        STM_ASSERT_TRUE(freed == 0u && st.again > had && st.failed == 0u);
+    }
+    STM_ASSERT_TRUE(steps >= 3u);
+    STM_ASSERT_OK(stm_snapshot_collect(f.idx, 100000u, &T_GIVEN_OPS, &g, &freed));
+    STM_ASSERT_EQ(freed, 0u);
+    STM_ASSERT_OK(spp_commit_root(f.idx, gen++, &next));
+    STM_ASSERT_OK(stm_snapshot_collect(f.idx, 100u, &T_GIVEN_OPS, &g, &freed));
+    STM_ASSERT_TRUE(freed != 0u);
+    STM_ASSERT_OK(spp_commit_root(f.idx, gen++, &root));
+
+    /* And where a drop came to one. */
+    STM_ASSERT_OK(sl_again(&f, &root));
+    STM_ASSERT_OK(stm_snapshot_create(f.idx, 1, "b", 0, 0, NULL, 20u, &b));
+    STM_ASSERT_EQ(sl_away(&f, &l, b), 1u);
+    stm_snapshot_index_lists_stats(f.idx, &st);
+    const uint64_t had = st.again;
+    STM_ASSERT_OK(stm_snapshot_index_overwrite_block(f.idx, 1, BLOCKS + 1u, 15u, 21u, &go));
+    stm_snapshot_index_lists_stats(f.idx, &st);
+    STM_ASSERT_TRUE(st.again == had + 1u && st.unread == 0u);
+    STM_ASSERT_OK(stm_snapshot_collect(f.idx, 100u, &T_GIVEN_OPS, &g, &freed));
+    STM_ASSERT_EQ(freed, 0u);
+    STM_ASSERT_OK(spp_commit_root(f.idx, gen++, &next));
+    STM_ASSERT_OK(stm_snapshot_delete(f.idx, b));
+    (void)sl_settle(&f, gen, &g);
+    STM_ASSERT_EQ(g.n_blocks, (size_t)BLOCKS + 1u);
+    stm_snapshot_index_lists_stats(f.idx, &st);
+    STM_ASSERT_EQ(st.unread, 0u);
+    t_given_free(&g);
+    sl_close(&f);
+}
+
 /* ---- Everything at once, against a list a child could keep. ---- */
 
 enum { LM_THINGS = 700, LM_SNAPS = 64 };

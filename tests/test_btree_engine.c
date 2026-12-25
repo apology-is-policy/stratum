@@ -10236,6 +10236,13 @@ static stm_status t_cut_range(stm_btree_engine *eng, const void *lo, size_t lo_l
                                            &t_again);
 }
 
+/* Whether a damaged node is noted that no cut has looked at. */
+static bool t_leaves_out(stm_btree_engine *eng)
+{
+    uint64_t since = 0;
+    return stm_btree_engine_left_out(eng, &since) + since != 0u;
+}
+
 static stm_status t_cut_found(stm_btree_engine *eng, uint64_t most, uint64_t *cut)
 {
     return stm_btree_engine_cut_left_out(eng, most, cut, &t_again);
@@ -10524,10 +10531,10 @@ STM_TEST(engine_what_the_debt_left_out_stays_out_of_reach) {
     fail_reads(&ms, 1u);
     STM_ASSERT_ERR(stm_btree_engine_debt_get(eng, &whole), STM_EIO);
     STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &whole));
-    STM_ASSERT_FALSE(stm_btree_engine_leaves_out(eng));
+    STM_ASSERT_FALSE(t_leaves_out(eng));
     STM_ASSERT_ERR(t_cut_found(eng, 1u, &cut), STM_ENOTSUPPORTED);
     stm_btree_engine_destroy(eng);
-    STM_ASSERT_FALSE(stm_btree_engine_leaves_out(NULL));
+    STM_ASSERT_FALSE(t_leaves_out(NULL));
 
     char key[200], last[200];
     unr_key(key, 0u);
@@ -10542,7 +10549,7 @@ STM_TEST(engine_what_the_debt_left_out_stays_out_of_reach) {
     STM_ASSERT_TRUE(found && ms.read_fail_left == 0u);
     free(v);
     v = NULL;
-    STM_ASSERT_FALSE(stm_btree_engine_leaves_out(eng));
+    STM_ASSERT_FALSE(t_leaves_out(eng));
     stm_btree_engine_destroy(eng);
 
     for (int child = 0; child < 2; child++) {           /* or the root */
@@ -10558,13 +10565,13 @@ STM_TEST(engine_what_the_debt_left_out_stays_out_of_reach) {
             ms.read_fail = others[i].dev;
             STM_ASSERT_ERR(stm_btree_engine_debt_get(eng, &d), others[i].told);
             STM_ASSERT_EQ(ms.read_fail_left, 0u);
-            STM_ASSERT_FALSE(stm_btree_engine_leaves_out(eng));
+            STM_ASSERT_FALSE(t_leaves_out(eng));
         }
         ms.read_skip = child ? 1u : 0u;
         fail_reads(&ms, 2u);
         STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
         STM_ASSERT_EQ(ms.read_fail_left, 0u);
-        STM_ASSERT_TRUE(stm_btree_engine_leaves_out(eng));
+        STM_ASSERT_TRUE(t_leaves_out(eng));
         if (!child)
             STM_ASSERT_TRUE(d.internal == 0u && d.leaves == 1u && d.height == 1u);
         else
@@ -10595,18 +10602,18 @@ STM_TEST(engine_what_the_debt_left_out_stays_out_of_reach) {
         STM_ASSERT_ERR(t_cut_found(eng, 0u, &cut), STM_EINVAL);
         STM_ASSERT_ERR(t_cut_found(NULL, 1u, &cut), STM_EINVAL);
         STM_ASSERT_ERR(stm_btree_engine_cut_left_out(eng, 1u, &cut, NULL), STM_EINVAL);
-        STM_ASSERT_TRUE(stm_btree_engine_leaves_out(eng));
+        STM_ASSERT_TRUE(t_leaves_out(eng));
         unr_flip(&ms, all.v[child]);            /* it is bad now, and stays so */
         if (!child) {
             /* No commit since it was found: not yet. */
             STM_ASSERT_OK(t_cut_found(eng, UINT64_MAX, &cut));
             STM_ASSERT_TRUE(cut == 0u && t_again == 0u &&
-                            stm_btree_engine_leaves_out(eng));
+                            t_leaves_out(eng));
             t_idle_commit(eng, 2u);
         }
         STM_ASSERT_OK(t_cut_found(eng, UINT64_MAX, &cut));
         STM_ASSERT_TRUE(cut == 1u && t_again == 0u);
-        STM_ASSERT_FALSE(stm_btree_engine_leaves_out(eng));
+        STM_ASSERT_FALSE(t_leaves_out(eng));
         unr_flip(&ms, all.v[child]);
         STM_ASSERT_OK(stm_btree_engine_lookup(eng, key, sizeof key, &found, &v, &vl));
         STM_ASSERT_FALSE(found);
@@ -10659,7 +10666,7 @@ STM_TEST(engine_what_is_in_memory_is_counted_from_there) {
         fail_reads(&ms, bad ? 2u : 0u);
         STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
         STM_ASSERT_EQ(ms.read_fail_left, 0u);
-        STM_ASSERT_EQ(stm_btree_engine_leaves_out(eng), bad != 0);
+        STM_ASSERT_EQ(t_leaves_out(eng), bad != 0);
         if (!bad) {
             STM_ASSERT_TRUE(d.internal == whole.internal && d.leaves == whole.leaves);
         } else {
@@ -10670,10 +10677,10 @@ STM_TEST(engine_what_is_in_memory_is_counted_from_there) {
             fail_reads(&ms, 2u);
             STM_ASSERT_OK(t_cut_found(eng, UINT64_MAX, &cut));
             STM_ASSERT_TRUE(cut == 1u && ms.read_fail_left == 0u &&
-                            !stm_btree_engine_leaves_out(eng));
+                            !t_leaves_out(eng));
             STM_ASSERT_OK(stm_btree_engine_commit(eng, 3u, &rp2, rc2));
             STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
-            STM_ASSERT_FALSE(stm_btree_engine_leaves_out(eng));
+            STM_ASSERT_FALSE(t_leaves_out(eng));
             STM_ASSERT_TRUE(d.internal == whole.internal - 1u && d.leaves == left);
         }
         STM_ASSERT_OK(stm_btree_engine_lookup(eng, key, sizeof key, &found, &v, &vl));
@@ -10729,21 +10736,21 @@ STM_TEST(engine_a_cut_ends_with_an_error_that_is_no_damage) {
     unr_flip(&ms, l.v[1]);
     eng = unr_open(&ms, &cx, rp, 1u, rc, true);
     STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
-    STM_ASSERT_TRUE(stm_btree_engine_leaves_out(eng));
+    STM_ASSERT_TRUE(t_leaves_out(eng));
     t_idle_commit(eng, 2u);
     /* Nor the first one, when it is looked at once more. */
     ms.read_skip = 1u;
     fail_reads(&ms, 1u);
     ms.read_fail = STM_ENOMEM;
     STM_ASSERT_ERR(t_cut_found(eng, UINT64_MAX, &cut), STM_ENOMEM);
-    STM_ASSERT_TRUE(cut == 0u && t_again == 0u && stm_btree_engine_leaves_out(eng));
+    STM_ASSERT_TRUE(cut == 0u && t_again == 0u && t_leaves_out(eng));
     ms.read_skip = 2u;                          /* the root is in memory */
     fail_reads(&ms, 1u);
     ms.read_fail = STM_ENOMEM;
     STM_ASSERT_ERR(t_cut_found(eng, UINT64_MAX, &cut), STM_ENOMEM);
-    STM_ASSERT_TRUE(cut == 1u && !stm_btree_engine_leaves_out(eng));
+    STM_ASSERT_TRUE(cut == 1u && !t_leaves_out(eng));
     STM_ASSERT_OK(t_cut_found(eng, UINT64_MAX, &cut));
-    STM_ASSERT_TRUE(cut == 0u && !stm_btree_engine_leaves_out(eng));
+    STM_ASSERT_TRUE(cut == 0u && !t_leaves_out(eng));
     STM_ASSERT_OK(stm_btree_engine_commit(eng, 3u, &rp, rc));
     STM_ASSERT_OK(stm_btree_engine_verify(eng));
     STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &whole));
@@ -10779,7 +10786,7 @@ STM_TEST(engine_a_note_of_a_node_in_memory_is_no_loss) {
     STM_ASSERT_OK(stm_btree_engine_commit(eng, 2u, &rp, rc));
     STM_ASSERT_OK(t_cut_found(eng, UINT64_MAX, &cut));
     STM_ASSERT_TRUE(cut == 0u && t_again == 0u);
-    STM_ASSERT_FALSE(stm_btree_engine_leaves_out(eng));
+    STM_ASSERT_FALSE(t_leaves_out(eng));
     t_idle_commit(eng, 3u);
     STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
     STM_ASSERT_TRUE(d.internal == whole.internal && d.leaves == whole.leaves);
@@ -10819,13 +10826,13 @@ STM_TEST(engine_one_walk_finds_all_that_is_damaged) {
     STM_ASSERT_EQ(bad, (size_t)BAD);
     eng = unr_open(&ms, &cx, rp, 1u, rc, false);
     STM_ASSERT_TRUE(unr_damage(stm_btree_engine_walk_paddrs(eng, unr_node_cb, &seen)));
-    STM_ASSERT_FALSE(stm_btree_engine_leaves_out(eng));
+    STM_ASSERT_FALSE(t_leaves_out(eng));
     stm_btree_engine_destroy(eng);
 
     eng = unr_open(&ms, &cx, rp, 1u, rc, true);
     seen.n = 0;
     STM_ASSERT_ERR(stm_btree_engine_walk_paddrs(eng, unr_node_cb, &seen), STM_ECORRUPT);
-    STM_ASSERT_TRUE(stm_btree_engine_leaves_out(eng));
+    STM_ASSERT_TRUE(t_leaves_out(eng));
     STM_ASSERT_OK(stm_btree_engine_debt_get(eng, &d));
     STM_ASSERT_TRUE(d.internal == whole.internal && d.leaves == whole.leaves);
     t_idle_commit(eng, 2u);
@@ -10833,16 +10840,16 @@ STM_TEST(engine_one_walk_finds_all_that_is_damaged) {
     ms.read_skip = (uint32_t)whole.internal + 2u * 2u;
     fail_reads(&ms, 1u);
     STM_ASSERT_OK(t_cut_found(eng, 2u, &cut));
-    STM_ASSERT_TRUE(cut == 2u && stm_btree_engine_leaves_out(eng));
+    STM_ASSERT_TRUE(cut == 2u && t_leaves_out(eng));
     STM_ASSERT_EQ(ms.read_fail_left, 1u);
     ms.read_skip = 0u;
     fail_reads(&ms, 0u);
     STM_ASSERT_OK(t_cut_found(eng, (uint64_t)BAD - 2u, &cut));
-    STM_ASSERT_TRUE(cut == (uint64_t)BAD - 2u && !stm_btree_engine_leaves_out(eng));
+    STM_ASSERT_TRUE(cut == (uint64_t)BAD - 2u && !t_leaves_out(eng));
     /* Every internal node is in memory now: what it still read would be a leaf. */
     fail_reads(&ms, 1u);
     STM_ASSERT_OK(t_cut_found(eng, 1u, &cut));
-    STM_ASSERT_TRUE(cut == 0u && !stm_btree_engine_leaves_out(eng));
+    STM_ASSERT_TRUE(cut == 0u && !t_leaves_out(eng));
     STM_ASSERT_EQ(ms.read_fail_left, 1u);
     fail_reads(&ms, 0u);
     uint64_t rp2 = 0;
@@ -10883,17 +10890,17 @@ STM_TEST(engine_a_node_that_reads_again_is_not_cut) {
         fail_reads(&ms, 2u);
         STM_ASSERT_ERR(stm_btree_engine_lookup(eng, key, sizeof key, &found, &v, &vl),
                        STM_ECORRUPT);
-        STM_ASSERT_TRUE(ms.read_fail_left == 0u && stm_btree_engine_leaves_out(eng));
+        STM_ASSERT_TRUE(ms.read_fail_left == 0u && t_leaves_out(eng));
         if (found_cut) {
             STM_ASSERT_OK(t_cut_found(eng, UINT64_MAX, &cut));
             STM_ASSERT_TRUE(cut == 0u && t_again == 0u &&
-                            stm_btree_engine_leaves_out(eng));
+                            t_leaves_out(eng));
             t_idle_commit(eng, 2u);
             STM_ASSERT_OK(t_cut_found(eng, 1u, &cut));
         } else {
             STM_ASSERT_OK(t_cut_range(eng, key, sizeof key, key, sizeof key, 1u, &cut));
         }
-        STM_ASSERT_TRUE(cut == 0u && t_again == 1u && !stm_btree_engine_leaves_out(eng));
+        STM_ASSERT_TRUE(cut == 0u && t_again == 1u && !t_leaves_out(eng));
         ms.read_skip = 2u - depth;
         fail_reads(&ms, 1u);
         STM_ASSERT_OK(stm_btree_engine_lookup(eng, key, sizeof key, &found, &v, &vl));
@@ -10939,20 +10946,57 @@ STM_TEST(engine_a_cut_waits_for_a_commit_after_the_find) {
     STM_ASSERT_ERR(stm_btree_engine_lookup(eng, last, sizeof last, &found, &v, &vl),
                    STM_ECORRUPT);
     STM_ASSERT_OK(t_cut_found(eng, UINT64_MAX, &cut));
-    STM_ASSERT_TRUE(cut == 1u && t_again == 0u && stm_btree_engine_leaves_out(eng));
+    STM_ASSERT_TRUE(cut == 1u && t_again == 0u && t_leaves_out(eng));
     STM_ASSERT_OK(stm_btree_engine_lookup(eng, key, sizeof key, &found, &v, &vl));
     STM_ASSERT_FALSE(found);
     STM_ASSERT_ERR(stm_btree_engine_lookup(eng, last, sizeof last, &found, &v, &vl),
                    STM_ECORRUPT);
     STM_ASSERT_OK(t_cut_found(eng, UINT64_MAX, &cut));
-    STM_ASSERT_TRUE(cut == 0u && stm_btree_engine_leaves_out(eng));
+    STM_ASSERT_TRUE(cut == 0u && t_leaves_out(eng));
     t_idle_commit(eng, 3u);
     STM_ASSERT_OK(t_cut_found(eng, UINT64_MAX, &cut));
-    STM_ASSERT_TRUE(cut == 1u && !stm_btree_engine_leaves_out(eng));
+    STM_ASSERT_TRUE(cut == 1u && !t_leaves_out(eng));
     t_idle_commit(eng, 4u);
     STM_ASSERT_OK(stm_btree_engine_verify(eng));
     stm_btree_engine_destroy(eng);
     memstore_destroy(&ms);
+}
+
+/* An internal node that does not read just then is passed over with all that is under it,
+ * so a leaf there that was found before keeps its note, and goes once there is a way to
+ * it again. The same under the root. */
+STM_TEST(engine_a_note_under_a_node_passed_over_stays) {
+    for (size_t over = 0; over < 2u; over++) {
+        memstore ms; memstore_init(&ms);
+        stm_btree_crypt_ctx cx = test_cx();
+        uint64_t rp = 0, cut = 9u, since = 9u;
+        uint8_t rc[32];
+        idle_tree(&ms, &cx, &rp, rc);
+        unr_nodes l = { .n = 0 };
+        stm_btree_engine *eng = unr_open(&ms, &cx, rp, 1u, rc, false);
+        STM_ASSERT_OK(stm_btree_engine_walk_paddrs(eng, unr_node_cb, &l));
+        stm_btree_engine_destroy(eng);
+        unr_flip(&ms, l.v[2]);                  /* the first leaf */
+        eng = unr_open(&ms, &cx, rp, 1u, rc, true);
+        unr_nodes seen = { .n = 0 };
+        STM_ASSERT_ERR(stm_btree_engine_walk_paddrs(eng, unr_node_cb, &seen), STM_ECORRUPT);
+        STM_ASSERT_TRUE(stm_btree_engine_left_out(eng, &since) == 0u && since == 1u);
+        t_idle_commit(eng, 2u);
+        STM_ASSERT_TRUE(stm_btree_engine_left_out(eng, &since) == 1u && since == 0u);
+
+        unr_flip(&ms, l.v[over]);               /* the root, or the one under it */
+        STM_ASSERT_OK(t_cut_found(eng, UINT64_MAX, &cut));
+        STM_ASSERT_TRUE(cut == 0u && t_again == 0u);
+        STM_ASSERT_TRUE(stm_btree_engine_left_out(eng, &since) == 1u && since == 1u);
+        t_idle_commit(eng, 3u);
+        unr_flip(&ms, l.v[over]);
+        STM_ASSERT_OK(t_cut_found(eng, UINT64_MAX, &cut));
+        STM_ASSERT_TRUE(cut == 1u && t_again == 1u && !t_leaves_out(eng));
+        t_idle_commit(eng, 4u);
+        STM_ASSERT_OK(stm_btree_engine_verify(eng));
+        stm_btree_engine_destroy(eng);
+        memstore_destroy(&ms);
+    }
 }
 
 STM_TEST_MAIN("btree_engine")

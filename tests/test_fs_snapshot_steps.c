@@ -788,6 +788,66 @@ STM_TEST(fs_an_outage_a_cache_hides_costs_no_entry) {
     for (unsigned leg = 0; leg < 4u; leg++) st_hidden_outage(leg % 2u, leg >= 2u);
 }
 
+/* An outage that a cache hides, and that ends as the pool writes. */
+typedef struct { struct stm_bdev *d; unsigned writes; } st_until;
+
+static void st_until_fn(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    st_until *u = ctx;
+    (void)offset;
+    (void)len;
+    if (is_write && u->writes++ == 0u) stm_bdev_inject_read_range_clear(u->d);
+}
+
+/* A commit with nothing to write asks no device for anything, so it says nothing about
+ * one. In a quiet pool the commit after a step that found damage writes all the same, and
+ * the step after that finds every node. With nothing found there is none to write. */
+STM_TEST(fs_a_commit_that_wrote_nothing_is_no_proof) {
+    enum { FILES = 2000 };
+    stm_fs_mount_opts mopts;
+    stm_fs *fs = st_mount("snapstep_quiet", 64u * ST_MIB, 16u * ST_MIB, &mopts);
+    if (!fs) return;
+    uint64_t snap = 0, label[STM_LABELS_PER_DEVICE], slot = 0;
+    st_files(fs, 1, FILES, 0xf1);
+    (void)st_settle(fs, 8u);
+    const uint64_t had = st_free_blocks(fs);
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
+    st_files(fs, 1, FILES, 0xf2);
+    stm_fs_set_lists_step_for_test(fs, STM_FS_LISTS_NO_STEP);
+    STM_ASSERT_OK(stm_fs_delete_snapshot(fs, snap, NULL));
+    fs = st_remount(fs, &mopts);
+    if (!fs) return;
+    stm_fs_set_lists_step_for_test(fs, STM_FS_LISTS_NO_STEP);
+    STM_ASSERT_OK(stm_label_offsets(stm_bdev_layout_bytes(stm_fs_bdev_for_test(fs)),
+                                    label));
+    STM_ASSERT_OK(stm_ub_slot_offset(label[0], STM_UB_MIRROR_SLOT, &slot));
+    st_until u = { .d = stm_fs_bdev_for_test(fs) };
+    const stm_bdev_io_observer ob = { .fn = st_until_fn, .ctx = &u };
+    for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_bdev_set_io_observer_for_test(u.d, &ob);
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_EQ(u.writes, 0u);                /* control */
+
+    stm_fs_set_lists_step_for_test(fs, 0u);
+    stm_bdev_inject_read_range(u.d, slot + 4096u, UINT64_MAX, -1, STM_EIO);
+    stm_fs_stats st = {0};
+    for (unsigned i = 0; i < 2u; i++) {
+        STM_ASSERT_OK(stm_fs_commit(fs));
+        STM_ASSERT_OK(stm_fs_stats_get(fs, &st));
+        STM_ASSERT_TRUE(st.lists.unread == 0u && !st.wedged);
+        STM_ASSERT_TRUE(u.writes != 0u && (st.lists.again != 0u) == (i != 0u));
+    }
+    stm_bdev_set_io_observer_for_test(u.d, NULL);
+    (void)st_settle(fs, 32u);
+    fs = st_remount(fs, &mopts);
+    if (!fs) return;
+    STM_ASSERT_OK(stm_fs_reconcile_status(fs));
+    (void)st_settle(fs, 32u);
+    STM_ASSERT_EQ(st_free_blocks(fs), had);
+    st_files_are(fs, 1, FILES, 0xf2);
+    st_done(fs);
+}
+
 /* The epoch after a commit begins with a reading of the lists. Where the device is away
  * for that one, the first op after it reads again and goes on, whichever it is, and
  * nobody commits for it; where it still is, that op is told, and the next goes on. */
@@ -796,15 +856,20 @@ STM_TEST(fs_an_epoch_that_did_not_read_is_read_again) {
     stm_fs *fs = st_mount("snapstep_epoch", 64u * ST_MIB, 16u * ST_MIB, &mopts);
     if (!fs) return;
     uint64_t snap = 0, ino = 0, id = 0, root = 0;
-    static uint8_t chunk[4096];
+    static uint8_t chunk[4096], big[65536];
     st_files(fs, 1, 20u, 0xa1);
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1, 0755u, 0, 0, &root));
     STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &snap));
     st_files(fs, 1, 20u, 0xa2);
-    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1, 0755u, 0, 0, &root));
     stm_dead_tree *t = stm_snapshot_dead_tree_for_test(
         stm_sync_snapshot_index(stm_fs_sync_for_test(fs)));
-    for (unsigned op = 0; op < 7u; op++) {
+    for (unsigned op = 0; op < 8u; op++) {
         for (uint32_t away = 1u; away <= 2u; away++) {
+            if (op == 7u) {
+                const uint8_t m = (uint8_t)('0' + away);
+                STM_ASSERT_OK(stm_fs_create_file(fs, 1, root, &m, 1u, 0100644u, 0, 0, &ino));
+                STM_ASSERT_OK(stm_fs_write(fs, 1, ino, 0, big, sizeof big));
+            }
             t->fail_debts = 100u;
             STM_ASSERT_OK(stm_fs_commit(fs));
             STM_ASSERT_TRUE(t->fail_debts < 100u);
@@ -821,14 +886,15 @@ STM_TEST(fs_an_epoch_that_did_not_read_is_read_again) {
                   : op == 3u ? stm_fs_unlink(fs, 1, root, nmb, l)
                   : op == 4u ? stm_fs_create_dataset(fs, 1, nm, &id)
                   : op == 5u ? stm_fs_create_clone(fs, 1, away == 1u ? "c" : "d", snap, &id)
-                             : stm_fs_rollback_snapshot(fs, 1, snap, false);
+                  : op == 6u ? stm_fs_rollback_snapshot(fs, 1, snap, false)
+                             : stm_fs_migrate_to_cold(fs, 1, ino);
                 stm_test_info("op %u away %u: %d", op, away, (int)s);
                 /* A rollback commits before it asks, and that reads the epoch too. */
-                if (left > 1u && op < 6u) STM_ASSERT_ERR(s, STM_EIO);
-                else                      STM_ASSERT_OK(s);
+                if (left > 1u && op != 6u) STM_ASSERT_ERR(s, STM_EIO);
+                else                       STM_ASSERT_OK(s);
                 STM_ASSERT_EQ(t->fail_debts, 0u);
             }
-            if (op < 4u)
+            if (op < 4u || op == 7u)
                 STM_ASSERT_EQ(stm_sync_current_gen(stm_fs_sync_for_test(fs)), gen);
         }
     }

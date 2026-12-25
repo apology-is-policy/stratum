@@ -671,6 +671,7 @@ stm_status stm_snapshot_delete(stm_snapshot_index *idx, uint64_t snapshot_id)
     if (st == STM_OK) {
         slot_absent_locked(idx, s);
         owes_locked(idx, s, STM_DEAD_NODE, idx->slots[s].e.extent_txg);
+        idx->looked = false;
     }
     must_unlock(&idx->lock);
     return st;
@@ -786,11 +787,13 @@ stm_status stm_snapshot_collect(stm_snapshot_index *idx, uint64_t most,
     const uint64_t cost = spent * STM_SNAP_COLLECT_PLACE;
     left -= cost < left ? cost : left;
     bool went = false;
-    if (again != 0u) {
-        /* What is under a node that reads again was in nobody's price: the next step
-         * goes on with it. That counts as a step only once with nothing given back
-         * between, or a device that comes and goes would keep an op waiting. */
-        left = 0;
+    /* What is under a node that reads again is in nobody's price until the next commit,
+     * in whichever step or drop that was. */
+    if (idx->dead.grown) left = 0;
+    if (again != 0u && !stm_dead_tree_mends(&idx->dead)) {
+        /* Each look at one of many brings those down. That the last of them read again
+         * counts as a step only once with nothing given back between, or a device that
+         * comes and goes would keep an op waiting. */
         if (idx->looked && first == STM_OK && spent == again) first = STM_EAGAIN;
         idx->looked = true;
     }
@@ -817,6 +820,15 @@ bool stm_snapshot_index_owes(const stm_snapshot_index *idx)
 {
     return idx && (atomic_load_explicit(&idx->owing, memory_order_relaxed) != 0 ||
                    atomic_load_explicit(&idx->broken, memory_order_relaxed));
+}
+
+bool stm_snapshot_index_wants_commit(stm_snapshot_index *idx)
+{
+    if (!idx) return false;
+    must_lock(&idx->lock);
+    const bool wants = stm_dead_tree_wants_commit(&idx->dead);
+    must_unlock(&idx->lock);
+    return wants;
 }
 
 /* ---- Rollback. ---- */

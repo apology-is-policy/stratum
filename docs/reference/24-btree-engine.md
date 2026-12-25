@@ -1132,7 +1132,8 @@ the one such tree). Six things change for it.
   it would read again. A price, a claim and a measure that were taken without the node so
   hold until a cut has looked at it. A child that reads and is not what its parent says is
   left out the same way. Any other error is the asking op's, and nothing is noted.
-  `stm_btree_engine_leaves_out` says whether there is a note.
+  `stm_btree_engine_left_out` says how many notes there are, made before the last commit and
+  since.
 - **After each of the two readings the store is asked** whether it says anything of the node
   (`ask_again` of the vtable; a store without one is taken at its word). The one over a device
   drops what the system has cached of it, so that the second reading comes from the medium
@@ -1159,8 +1160,11 @@ the one such tree). Six things change for it.
   goes, the node stays in memory, so that whoever asked for the cut gets there without another
   reading, and the debt is counted anew after the commit, an idle one too: nobody had counted
   what is under it. `stm_btree_engine_cut_left_out` looks only at what was noted before the
-  last commit (`left_ripe`): between the readings that condemned the node and the one that cuts
-  it lies a commit, which only a device that is there takes.
+  last commit (`left_ripe`), and passes over a node noted since with all that is under it: the
+  notes of before then stay. Between the readings that condemned a node and the one that cuts it
+  so lies a commit. A finalize with nothing to write asks no device for anything, so the owner
+  sees to it that the commit after a find writes (`out_since`): only a device that is there takes
+  one.
 
 ### The blocking forms
 

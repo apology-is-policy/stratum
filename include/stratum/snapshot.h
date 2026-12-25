@@ -246,8 +246,9 @@ stm_status stm_snapshot_delete(stm_snapshot_index *idx, uint64_t snapshot_id);
  * right, and a later step tries again; the error is answered when no snapshot got
  * any further. So it is at a damaged node of the tree, which goes out of it only in a
  * step after the next commit, and only if it does not read then: its entries are lost,
- * and the space of what they name with them. One that reads then is gone on with in
- * the step after that. STM_EAGAIN: that came twice with nothing given back between.
+ * and the space of what they name with them. One that reads then is gone on with after
+ * one more commit: until that, no step gives anything back. STM_EAGAIN: all that was
+ * found read again, twice with nothing given back between: the device comes and goes.
  */
 #define STM_SNAP_COLLECT_PLACE  16u
 
@@ -259,6 +260,11 @@ stm_status stm_snapshot_collect(stm_snapshot_index *idx, uint64_t most,
 /* Whether the next step has something to do: a deleted snapshot owes something, or
  * damage of the lists was met and is still in them. */
 bool stm_snapshot_index_owes(const stm_snapshot_index *idx);
+
+/* Whether damage of the lists was found since the last commit. The next one has to
+ * write, also with nothing to write: that a device took it is what the step after it
+ * goes by. */
+bool stm_snapshot_index_wants_commit(stm_snapshot_index *idx);
 
 /*
  * A rollback to `snapshot_id` takes every entry of its dataset that died since
