@@ -75,7 +75,8 @@ def cut(text, spec, part=0, sub=0):
 
 
 def run_tlc(jar, module, cfg, meta, out, cap, flags=()):
-    """TLC's exit code, None at the cap. Its output is added to `out`."""
+    """TLC's exit code, None at the cap. Its output is added to `out`. TLC puts a checkpoint's
+    files in place one after the other, so the cap waits for one being written."""
     os.makedirs(meta, exist_ok=True)
     p = subprocess.Popen(["java", "-Djava.io.tmpdir=" + meta, "-XX:+UseParallelGC", "-cp", os.path.abspath(jar),
                           "tlc2.TLC", "-workers", "auto", "-metadir", meta, *flags, "-config", cfg, module + ".tla"],
@@ -83,9 +84,17 @@ def run_tlc(jar, module, cfg, meta, out, cap, flags=()):
     try:
         return p.wait(timeout=cap)
     except subprocess.TimeoutExpired:
-        p.kill()
-        p.wait()
-        return None
+        pass
+    for _ in range(600):
+        said = open(out.name).read()
+        if said.count("Checkpointing of run") == said.count("Checkpointing completed") or p.poll() is not None:
+            break
+        time.sleep(0.5)
+    if p.poll() is not None:
+        return p.returncode
+    p.kill()
+    p.wait()
+    return None
 
 
 def starts(jar, cfg, module):
