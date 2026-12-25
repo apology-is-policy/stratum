@@ -9446,16 +9446,19 @@ static bool fs_post_inode_free_reclaim_locked(stm_fs *fs, uint64_t *swept)
 
 /* Whether a round would give blocks back: some freed by generation `by` wait for a
  * sweep, deleted snapshots owe some, or a chunk without a reference holds some
- * still, which the round's first commit makes pending. Of those that wait, what a
- * device refused is room to a try that the pool refused. To one that a device had no
- * room for (`full`) it is none, and no reason to commit, which writes to that device:
- * its own refusals would bring that on, and a commit that fails wedges the fs. */
+ * still, which the round's first commit makes pending.
+ *
+ * To a try that a device had no room for (`full`) all that is worth a commit which a
+ * record had named: such blocks have their room on the device, and an overwrite there
+ * lives on what the last one freed. A reservation given up is not, nor a chunk without a
+ * reference: the try may have left them there itself. The commit would write to the full
+ * device for them, and one that fails wedges the fs. */
 static bool fs_reclaim_due(stm_fs *fs, uint64_t by, bool full)
 {
-    const uint64_t waits = full ? stm_sync_pending_unrefused_by(fs->sync, by)
+    const uint64_t waits = full ? stm_sync_pending_named_by(fs->sync, by)
                                 : stm_sync_pending_freed_by(fs->sync, by);
     return waits != 0u || fs_lists_owe(fs) ||
-           stm_cas_unreferenced(stm_sync_cas_index(fs->sync)) != 0u;
+           (!full && stm_cas_unreferenced(stm_sync_cas_index(fs->sync)) != 0u);
 }
 
 /* CF-4 C: the reclaim-on-ENOSPC backstop (cf-4c-design.md §4.2). A data-
@@ -9492,8 +9495,8 @@ static bool fs_reclaim_due(stm_fs *fs, uint64_t by, bool full)
  * by step, and what each step frees: *due goes on to the last step's generation.
  * No snapshot is deleted meanwhile, and what is owed keeps no round due that took no
  * step: every round has room for one, so it failed, and what others free would
- * have the op wait for ever. A reserve refused with nothing due any more met a genuinely-full pool
- * -> STM_ENOSPC.
+ * have the op wait for ever. A try refused with nothing due any more met a pool that is
+ * full, or a device that is (fs_reclaim_due) -> STM_ENOSPC.
  *
  * Its commits run under whatever fs->global mode the caller holds
  * (SH for the per-inode write/truncate/flush paths, EX for commit). Under

@@ -180,9 +180,10 @@ descend), then `stm_btree_engine_scan` walks every record into a
 mount scratch ctx. Validates each record's decode + runs the mount-
 time structural validator `ex_mount_validate` (cross-record
 NoOverlapWithinIno + SharedReplicasAreCohabit — partial paddr-share
-between two records is refused; whole-set match with matching
-(gen, key_id, origin_*) tuple is accepted as legitimate reflink-
-siblings). Post-condition: `current_txg` raised to
+between two records is refused; whole-set match with the same
+first block and matching (gen, serial, key_id, origin_*) tuple is
+accepted as legitimate reflink-siblings: first block, gen and serial
+are the nonce's). Post-condition: `current_txg` raised to
 `max(loaded write_gen)` per `extent.tla::BirthTxgBound`, so post-
 mount Write/Overwrite cannot stamp an extent at a gen below any
 persisted gen.
@@ -337,8 +338,8 @@ origin tuple. The caller (sync layer's `stm_sync_reflink`) MUST
 have already bumped allocator refcounts on each paddr — this API
 only inserts the record. In TESTING builds `cohabit_check_global_locked`
 checks extent.tla::SharedReplicasAreCohabit at insert time: a paddr can
-appear in another live record ONLY when the whole replica set +
-gen + key_id + origin tuple matches; partial overlap or whole-
+appear in another live record ONLY when the whole replica set, its
+first block, gen, serial, key_id and origin tuple match; partial overlap or whole-
 share-with-mismatched-tuple is refused with STM_EEXIST. Refusals
 also include zero (dst_ds, dst_ino, origin_ds, origin_ino), zero
 or invalid replica set, dst-overlap with an existing extent, and

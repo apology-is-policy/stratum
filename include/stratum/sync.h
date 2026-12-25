@@ -649,8 +649,8 @@ uint64_t stm_sync_pending_free_blocks(stm_sync *s);
 /* Of those, the ones freed at generation `gen` or before: what an op refused then
  * waits for, whatever others free meanwhile. A walk of each PENDING list. */
 uint64_t stm_sync_pending_freed_by(stm_sync *s, uint64_t gen);
-/* Of the latter, all but what a device refused to write (stm_alloc_free_refused). */
-uint64_t stm_sync_pending_unrefused_by(stm_sync *s, uint64_t gen);
+/* Of the latter, those that a record had named (stm_alloc_pending_named_by). */
+uint64_t stm_sync_pending_named_by(stm_sync *s, uint64_t gen);
 
 /* How often a device had no room (STM_ENOSPC) for data the calling thread wrote outside a
  * drain: tells such a write's STM_ENOSPC from the pool's own. */

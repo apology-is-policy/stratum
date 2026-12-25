@@ -2498,6 +2498,21 @@ STM_TEST(fs_a_write_refused_by_a_bad_block_goes_elsewhere_next) {
     fo_down(&x);
 }
 
+/* As data is first written, takes the blocks behind it for a peer. */
+typedef struct {
+    stm_alloc *a;
+    uint64_t   at;
+} fo_peer;
+
+static void fo_peer_behind(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    fo_peer *p = ctx;
+    if (!is_write || len % 4096u == 0u || p->at != 0u) return;
+    const uint64_t behind = (offset + len + 4095u) / 4096u;
+    STM_ASSERT_OK(stm_alloc_reserve(p->a, 2u, stm_paddr_make(0, behind), &p->at));
+    STM_ASSERT_EQ(stm_paddr_offset(p->at), behind);
+}
+
 /* On a host that is full, a write past the buffer, a truncate and a migrate are refused, and
  * that is all: what they leave waiting brings on no commit, which would write to the device
  * that has no room, fail, and wedge the fs. So however often each is tried. */
@@ -2525,10 +2540,19 @@ STM_TEST(fs_what_a_full_host_refuses_brings_on_no_commit) {
         STM_ASSERT_ERR(stm_fs_write(x.fs, x.ds, g, 0, b, MIB), STM_ENOSPC);
         STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), 0u);
     }
+    fo_peer p = { stm_sync_alloc(s, 0), 0 };    /* fenced in, a place is not free at once */
+    const stm_bdev_io_observer ob = { fo_peer_behind, &p };
+    stm_bdev_set_io_observer_for_test(d, &ob);
+    STM_ASSERT_ERR(stm_fs_write(x.fs, x.ds, g, 0, b, MIB), STM_ENOSPC);
+    stm_bdev_set_io_observer_for_test(d, NULL);
+    STM_ASSERT_TRUE(p.at != 0u);
+    STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), (uint64_t)MIB / 4096u + 1u);
+    STM_ASSERT_EQ(stm_sync_current_gen(s), gen);
     for (unsigned i = 0; i < 2u; i++) {
+        const uint64_t waited = stm_sync_pending_free_blocks(s);
         STM_ASSERT_ERR(stm_fs_migrate_to_cold(x.fs, x.ds, f), STM_ENOSPC);
         const uint64_t waits = stm_sync_pending_free_blocks(s);
-        STM_ASSERT_TRUE(waits != 0u);       /* a chunk's nonce is not to be used again */
+        STM_ASSERT_TRUE(waits > waited);    /* a chunk's nonce is not to be used again */
         STM_ASSERT_ERR(stm_fs_write(x.fs, x.ds, g, 0, b, MIB), STM_ENOSPC);
         STM_ASSERT_ERR(stm_fs_truncate(x.fs, x.ds, f, KEEP), STM_ENOSPC);
         STM_ASSERT_ERR(stm_fs_truncate(x.fs, x.ds, small, MIB), STM_ENOSPC);
@@ -2540,6 +2564,7 @@ STM_TEST(fs_what_a_full_host_refuses_brings_on_no_commit) {
     STM_ASSERT_OK(stm_fs_truncate(x.fs, x.ds, f, KEEP));
     STM_ASSERT_OK(stm_fs_truncate(x.fs, x.ds, small, MIB));
     STM_ASSERT_EQ(stm_sync_current_gen(s), gen);
+    STM_ASSERT_OK(stm_fs_free(x.fs, p.at, gen));
     fo_remount(&x);
     for (size_t o = 0; o < (size_t)MIB; o += r) {
         STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, g, o, got + o, (size_t)MIB - o, &r));
@@ -2553,6 +2578,114 @@ STM_TEST(fs_what_a_full_host_refuses_brings_on_no_commit) {
     STM_ASSERT_TRUE(memcmp(got, b, KEEP) == 0);
     STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, small, 0, got, 4096u, &r));
     STM_ASSERT_TRUE(r >= 40u && memcmp(got, b, 40) == 0);
+    free(got);
+    free(b);
+    fo_down(&x);
+}
+
+/* Lets the first write of data through, and none after it: the host is full. */
+static void fo_full_after_one(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    unsigned *n = ctx;
+    (void)offset;
+    if (!is_write || len % 4096u == 0u) return;
+    if ((*n)++ != 0u) stm_bdev_inject_writes_thin(g_fo_trial_dev, true);
+}
+
+/* Nor do the chunks of a migrate that a host took before it was full. */
+STM_TEST(fs_what_a_migrate_stored_on_a_full_host_brings_on_no_commit) {
+    enum { MIB = 1024 * 1024, ALL = 12 * MIB };
+    fo x = fo_up_sized("fo_full_chunks", 8u * (uint64_t)MIB, 64u * (uint64_t)MIB);
+    stm_sync *s = stm_fs_sync_for_test(x.fs);
+    uint8_t *b = malloc(ALL), *got = malloc(ALL);
+    STM_ASSERT_TRUE(b != NULL && got != NULL);
+    uint64_t z = 0x9e3779b97f4a7c15ull, f = 0;
+    for (size_t i = 0; i < (size_t)ALL; i += 8u) {
+        z ^= z << 13;
+        z ^= z >> 7;
+        z ^= z << 17;
+        memcpy(b + i, &z, 8);
+    }
+    size_t r = 0;
+    STM_ASSERT_OK(fo_create(&x, x.root, "f", &f));
+    for (size_t o = 0; o < (size_t)ALL; o += (size_t)MIB)
+        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, o, b + o, MIB));
+    for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(x.fs));
+    STM_ASSERT_EQ(stm_sync_pending_free_blocks(s), 0u);
+    STM_ASSERT_EQ(stm_cas_unreferenced(stm_sync_cas_index(s)), 0u);
+    const uint64_t gen = stm_sync_current_gen(s);
+    unsigned n = 0;
+    const stm_bdev_io_observer ob = { fo_full_after_one, &n };
+    g_fo_trial_dev = stm_fs_bdev_for_test(x.fs);
+    stm_bdev_set_io_observer_for_test(g_fo_trial_dev, &ob);
+    STM_ASSERT_ERR(stm_fs_migrate_to_cold(x.fs, x.ds, f), STM_ENOSPC);
+    stm_bdev_set_io_observer_for_test(g_fo_trial_dev, NULL);
+    STM_ASSERT_TRUE(n >= 2u);
+    STM_ASSERT_TRUE(stm_cas_unreferenced(stm_sync_cas_index(s)) != 0u);
+    STM_ASSERT_EQ(stm_sync_pending_named_by(s, UINT64_MAX), 0u);
+    STM_ASSERT_EQ(stm_sync_current_gen(s), gen);
+    stm_bdev_inject_writes_thin(g_fo_trial_dev, false);
+    STM_ASSERT_OK(stm_fs_commit(x.fs));
+    fo_remount(&x);
+    for (size_t o = 0; o < (size_t)ALL; o += r) {
+        STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f, o, got + o, (size_t)ALL - o, &r));
+        STM_ASSERT_TRUE(r != 0u);
+    }
+    STM_ASSERT_TRUE(memcmp(got, b, ALL) == 0);
+    free(got);
+    free(b);
+    fo_down(&x);
+}
+
+/* A host that is full but for what the image holds already: data past *ctx, in bytes, finds
+ * no room. */
+typedef struct {
+    uint64_t end;
+    unsigned refused;
+} fo_host;
+
+static void fo_no_more_than(void *ctx, bool is_write, uint64_t offset, size_t len)
+{
+    fo_host *h = ctx;
+    if (!is_write) return;
+    const bool full = len % 4096u != 0u && offset + len > h->end;
+    if (full) h->refused++;
+    stm_bdev_inject_writes_thin(g_fo_trial_dev, full);
+}
+
+/* On such a host an overwrite lives on the blocks that the ones before it freed, which the
+ * host has room for: the pool, with gaps enough that the host has none for, commits to get
+ * them back. */
+STM_TEST(fs_on_a_full_host_an_overwrite_lives_on_what_it_frees) {
+    enum { MIB = 1024 * 1024, RUN = MIB / 4096 + 1, TIMES = 8 };
+    fo x = fo_up_sized("fo_full_reuse", 8u * (uint64_t)MIB, 64u * (uint64_t)MIB);
+    stm_sync *s = stm_fs_sync_for_test(x.fs);
+    uint8_t *b = malloc(MIB), *got = malloc(MIB);
+    STM_ASSERT_TRUE(b != NULL && got != NULL);
+    memset(b, 0x11, MIB);
+    uint64_t f = 0;
+    size_t r = 0;
+    STM_ASSERT_OK(fo_create(&x, x.root, "f", &f));
+    STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, 0, b, MIB));
+    for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_fs_commit(x.fs));
+    STM_ASSERT_TRUE(stm_sync_avail_blocks(s) > 16u * (uint64_t)RUN);
+    fo_host h = { (fo_next_gap(&x, RUN) + (uint64_t)RUN) * 4096u, 0 };
+    const stm_bdev_io_observer ob = { fo_no_more_than, &h };
+    g_fo_trial_dev = stm_fs_bdev_for_test(x.fs);
+    stm_bdev_set_io_observer_for_test(g_fo_trial_dev, &ob);
+    for (unsigned i = 0; i < (unsigned)TIMES; i++) {
+        memset(b, (int)(0x20u + i), MIB);
+        STM_ASSERT_OK(stm_fs_write(x.fs, x.ds, f, 0, b, MIB));
+    }
+    STM_ASSERT_TRUE(h.refused != 0u);
+    stm_bdev_set_io_observer_for_test(g_fo_trial_dev, NULL);
+    stm_bdev_inject_writes_thin(g_fo_trial_dev, false);
+    fo_remount(&x);
+    for (size_t o = 0; o < (size_t)MIB; o += r) {
+        STM_ASSERT_OK(stm_fs_read(x.fs, x.ds, f, o, got + o, (size_t)MIB - o, &r));
+        STM_ASSERT_TRUE(r != 0u);
+    }
+    STM_ASSERT_TRUE(memcmp(got, b, MIB) == 0);
     free(got);
     free(b);
     fo_down(&x);

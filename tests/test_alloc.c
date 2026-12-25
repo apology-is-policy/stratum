@@ -497,27 +497,33 @@ STM_TEST(alloc_ref_rejects_pending) {
     unlink(g_tmp_path);
 }
 
-/* What a device refused waits as any other range does, and is told from it until then. */
-STM_TEST(alloc_a_range_refused_waits_and_is_told_apart) {
-    make_tmp("refused");
+/* A reservation given up waits as any other range does, and is told from it until then. */
+STM_TEST(alloc_a_reservation_given_up_waits_and_is_told_apart) {
+    make_tmp("given_up");
     stm_bdev *d = open_fresh_device();
     stm_alloc *a = make_fresh_alloc(d);
 
-    uint64_t p[3] = { 0 };
+    uint64_t p[3] = { 0 }, q = 0;
     for (unsigned i = 0; i < 3u; i++) STM_ASSERT_OK(stm_alloc_reserve(a, 4u << i, 0, &p[i]));
+    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 32u, 0, &q));
+    STM_ASSERT_OK(stm_alloc_free_for_drain(a, q, 1));
+    STM_ASSERT_EQ(stm_alloc_pending_freed_by(a, UINT64_MAX), 32u);
+    STM_ASSERT_EQ(stm_alloc_pending_named_by(a, UINT64_MAX), 0u);
+    STM_ASSERT_OK(ta_commit(a, 2));
+    STM_ASSERT_EQ(stm_alloc_pending_blocks(a), 0u);
     STM_ASSERT_OK(stm_alloc_free(a, p[0], 1));
-    STM_ASSERT_OK(stm_alloc_free_refused(a, p[1], 1));
-    STM_ASSERT_OK(stm_alloc_free_refused(a, p[2], 2));
-    STM_ASSERT_ERR(stm_alloc_free_refused(a, p[1], 1), STM_EINVAL);
+    STM_ASSERT_OK(stm_alloc_free_unnamed(a, p[1], 1));
+    STM_ASSERT_OK(stm_alloc_free_unnamed(a, p[2], 2));
+    STM_ASSERT_ERR(stm_alloc_free_unnamed(a, p[1], 1), STM_EINVAL);
     STM_ASSERT_EQ(stm_alloc_pending_blocks(a), 28u);
     STM_ASSERT_EQ(stm_alloc_pending_freed_by(a, UINT64_MAX), 28u);
     STM_ASSERT_EQ(stm_alloc_pending_freed_by(a, 1u), 12u);
-    STM_ASSERT_EQ(stm_alloc_pending_unrefused_by(a, UINT64_MAX), 4u);
-    STM_ASSERT_EQ(stm_alloc_pending_unrefused_by(a, 0u), 0u);
-    STM_ASSERT_EQ(stm_alloc_pending_unrefused_by(NULL, 1u), 0u);
+    STM_ASSERT_EQ(stm_alloc_pending_named_by(a, UINT64_MAX), 4u);
+    STM_ASSERT_EQ(stm_alloc_pending_named_by(a, 0u), 0u);
+    STM_ASSERT_EQ(stm_alloc_pending_named_by(NULL, 1u), 0u);
     STM_ASSERT_OK(ta_commit(a, 3));
     STM_ASSERT_EQ(stm_alloc_pending_blocks(a), 0u);
-    STM_ASSERT_EQ(stm_alloc_pending_unrefused_by(a, UINT64_MAX), 0u);
+    STM_ASSERT_EQ(stm_alloc_pending_named_by(a, UINT64_MAX), 0u);
 
     stm_alloc_close(a);
     stm_bdev_close(d);

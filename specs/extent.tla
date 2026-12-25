@@ -610,7 +610,9 @@ PaddrFreshness ==
 (* whole-extent reflink-style sharing is permitted. Buggy demos          *)
 (* `extent_replica_collision_buggy.cfg` (partial overlap) and            *)
 (* `extent_reflink_rotates_origin_buggy.cfg` (whole share but different origin)  *)
-(* fire this.                                                               *)
+(* fire this. The C code asks two things more of sharers, which the model    *)
+(* does not have: the same first replica (a set has none) and the same       *)
+(* serial (data_nonce.tla), for both are in the nonce.                       *)
 SharedReplicasAreCohabit ==
     \A e1, e2 \in extents :
         \/ e1 = e2
