@@ -91,6 +91,8 @@ struct stm_bdev {
     /* Writes answer STM_EROFS (stm_bdev_inject_writes_read_only). */
     atomic_bool                inject_writes_erofs;
     atomic_bool                inject_writes_thin;
+    /* Writes that meet it answer STM_EIO (stm_bdev_inject_write_range). */
+    atomic_uint_fast64_t       wr_lo, wr_hi;
     /* Reads meeting a byte range (stm_bdev_inject_read_range), up to
      * STM_BDEV_INJECT_READ_RANGES:
      * by rr_kind, each answers rr_answer without reading, or with STM_OK

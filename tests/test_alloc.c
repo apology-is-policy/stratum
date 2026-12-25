@@ -1434,6 +1434,159 @@ STM_TEST(alloc_the_drain_unreserves_its_blocks_in_flight) {
     unlink(g_tmp_path);
 }
 
+static uint64_t ta_free_runs(stm_alloc *a)
+{
+    uint64_t n = 0;
+    STM_ASSERT_OK(stm_alloc_free_runs(a, &n));
+    return n;
+}
+
+/* A drain passes by a place that takes no write: its next range stands behind it,
+ * and what stays free in front is a free run more. That is asked for before, once:
+ * the range given back, the two are one again, and the next cut needs no more. A
+ * commit forgets the mark. Other allocations never heed it. */
+STM_TEST(alloc_a_drain_passes_a_place_by) {
+    make_tmp("pass");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    const uint64_t F = TEST_DATA_FIRST_BLOCK;
+    uint64_t l = 0, p = 0, q = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &l));
+    STM_ASSERT_OK(ta_commit(a, 1));
+    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, 0, &p));
+    STM_ASSERT_EQ(stm_paddr_offset(p), F + 8u);
+    STM_ASSERT_OK(stm_alloc_unreserve_joining_for_drain(a, p));
+    STM_ASSERT_FALSE(stm_alloc_drain_pass(a, stm_paddr_make(1u, F + 16u), true));
+    STM_ASSERT_FALSE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 16u), false));
+    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, 0, &p));
+    STM_ASSERT_EQ(stm_paddr_offset(p), F + 8u);
+    STM_ASSERT_OK(stm_alloc_unreserve_joining_for_drain(a, p));
+
+    STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 16u), true));
+    STM_ASSERT_EQ(ta_free_runs(a), (uint64_t)1);
+    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, 0, &p));
+    STM_ASSERT_EQ(stm_paddr_offset(p), F + 16u);
+    STM_ASSERT_EQ(ta_free_runs(a), (uint64_t)2);
+    STM_ASSERT_FALSE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 24u), false));
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &q));
+    STM_ASSERT_EQ(stm_paddr_offset(q), F + 8u);
+    STM_ASSERT_OK(stm_alloc_unreserve_joining(a, q));
+
+    STM_ASSERT_OK(stm_alloc_unreserve_joining_for_drain(a, p));
+    STM_ASSERT_EQ(ta_free_runs(a), (uint64_t)1);
+    STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 24u), false));
+    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, 0, &p));
+    STM_ASSERT_EQ(stm_paddr_offset(p), F + 24u);
+    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, 0, &q));
+    STM_ASSERT_EQ(stm_paddr_offset(q), F + 32u);
+    STM_ASSERT_EQ(ta_free_runs(a), (uint64_t)2);
+    /* Not where it was cut: that one is still used. */
+    STM_ASSERT_OK(stm_alloc_unreserve_joining_for_drain(a, q));
+    STM_ASSERT_FALSE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 40u), false));
+
+    STM_ASSERT_OK(ta_commit(a, 2));
+    STM_ASSERT_FALSE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 40u), false));
+    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, 0, &q));
+    STM_ASSERT_EQ(stm_paddr_offset(q), F + 8u);
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* The run admitted for a cut is used once another allocation has taken the front:
+ * the range given back joins what is behind it, and no further cut is free. */
+STM_TEST(alloc_a_front_taken_uses_the_cut_up) {
+    for (int taken = 0; taken < 2; taken++) {
+        make_tmp("pass_front");
+        stm_bdev *d = open_fresh_device();
+        stm_alloc *a = make_fresh_alloc(d);
+        const uint64_t F = TEST_DATA_FIRST_BLOCK;
+        uint64_t p = 0, q = 0;
+        STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 8u), true));
+        STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, 0, &p));
+        STM_ASSERT_EQ(stm_paddr_offset(p), F + 8u);
+        if (taken) {
+            STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &q));
+            STM_ASSERT_EQ(stm_paddr_offset(q), F);
+        }
+        STM_ASSERT_OK(stm_alloc_unreserve_joining_for_drain(a, p));
+        STM_ASSERT_EQ(ta_free_runs(a), (uint64_t)1);
+        STM_ASSERT_EQ(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 24u), false),
+                      !taken);
+        stm_alloc_close(a);
+        stm_bdev_close(d);
+        unlink(g_tmp_path);
+    }
+}
+
+/* Where nothing is free behind the mark, a drain takes what lies in front; but one
+ * that wants a longer run is refused, for a shorter one can still lie behind. */
+STM_TEST(alloc_a_drain_with_nothing_behind_starts_at_the_front) {
+    make_tmp("pass_none");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    const uint64_t G = TEST_DATA_FIRST_BLOCK + 8u;       /* a gap of 12 */
+    uint64_t l = 0, gap = 0, r = 0, p = 0, got = 0;
+    STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &l));
+    STM_ASSERT_OK(stm_alloc_reserve(a, 12u, 0, &gap));
+    STM_ASSERT_OK(stm_alloc_reserve(a, TEST_DATA_TOTAL_BLOCKS - 20u, 0, &r));
+    STM_ASSERT_EQ(stm_paddr_offset(gap), G);
+    STM_ASSERT_OK(ta_commit(a, 1));
+    STM_ASSERT_OK(stm_alloc_free(a, gap, 1));
+    STM_ASSERT_OK(ta_commit(a, 2));
+    STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, G + 8u), true));
+    STM_ASSERT_ERR(stm_alloc_reserve_for_drain(a, 6u, 0, &p), STM_ENOSPC);
+    STM_ASSERT_OK(stm_alloc_reserve_upto_for_drain(a, 6u, &p, &got));
+    STM_ASSERT_EQ(stm_paddr_offset(p), G + 8u);
+    STM_ASSERT_EQ(got, (uint64_t)4);
+    STM_ASSERT_ERR(stm_alloc_reserve_for_drain(a, 6u, 0, &p), STM_ENOSPC);
+    STM_ASSERT_OK(stm_alloc_reserve_upto_for_drain(a, 6u, &p, &got));
+    STM_ASSERT_EQ(stm_paddr_offset(p), G);
+    STM_ASSERT_EQ(got, (uint64_t)6);
+    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 2u, 0, &p));
+    STM_ASSERT_EQ(stm_paddr_offset(p), G + 6u);
+    STM_ASSERT_EQ(ta_free_runs(a), (uint64_t)0);
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* A cut leaves no single block in front, as no allocation leaves one behind; one
+ * that takes a block more for that is a cut as well; and a range placed further on
+ * by its hint leaves a gap that only one more admitted run may cut. */
+STM_TEST(alloc_a_cut_leaves_no_single_block) {
+    make_tmp("pass_one");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = make_fresh_alloc(d);
+    const uint64_t F = TEST_DATA_FIRST_BLOCK;
+    uint64_t p = 0, r = 0;
+    STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 1u), true));
+    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 4u, 0, &p));
+    STM_ASSERT_EQ(stm_paddr_offset(p), F + 2u);
+    STM_ASSERT_OK(stm_alloc_unreserve_joining_for_drain(a, p));
+
+    STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, F + 16u), false));
+    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, stm_paddr_make(0, F + 40u), &p));
+    STM_ASSERT_EQ(stm_paddr_offset(p), F + 40u);
+    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 8u, 0, &r));
+    STM_ASSERT_EQ(stm_paddr_offset(r), F + 48u);
+    STM_ASSERT_EQ(ta_free_runs(a), (uint64_t)2);
+    STM_ASSERT_OK(ta_commit(a, 1));
+
+    STM_ASSERT_OK(stm_alloc_reserve(a, 40u, 0, &p));
+    STM_ASSERT_OK(stm_alloc_reserve(a, TEST_DATA_TOTAL_BLOCKS - 56u - 12u, 0, &r));
+    STM_ASSERT_EQ(ta_free_runs(a), (uint64_t)1);         /* the last 12 */
+    const uint64_t G = F + TEST_DATA_TOTAL_BLOCKS - 12u;
+    STM_ASSERT_TRUE(stm_alloc_drain_pass(a, stm_paddr_make(0, G + 7u), true));
+    STM_ASSERT_OK(stm_alloc_reserve_for_drain(a, 4u, 0, &p));
+    STM_ASSERT_EQ(stm_paddr_offset(p), G + 7u);
+    STM_ASSERT_EQ(alloc_len(a, p), (uint64_t)5);
+    STM_ASSERT_FALSE(stm_alloc_drain_pass(a, stm_paddr_make(0, G + 7u), false));
+    stm_alloc_close(a);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 /* A tree written before allocations kept every gap at 2 blocks or more
  * may hold 1-block gaps and 1-block ranges; loaded, each is kept out of
  * the room, since no allocation can use one. */

@@ -361,6 +361,20 @@ stm_status stm_alloc_unreserve_joining(stm_alloc *a, uint64_t paddr);
 STM_MUST_USE
 stm_status stm_alloc_unreserve_joining_for_drain(stm_alloc *a, uint64_t paddr);
 
+/*
+ * From now until the next flush the drain's places are looked for from `paddr` on,
+ * which lies behind one that took no write. Where nothing is left behind it,
+ * stm_alloc_reserve_upto_for_drain starts at the front again, as does a reserve of
+ * 2 blocks; one of more answers STM_ENOSPC, for pieces can still lie behind. The
+ * first range placed there leaves the free blocks in front of it as a free run that
+ * was none before, and a later write could take that as a piece no claim counted:
+ * false, with nothing changed, says that the caller has to admit one more run first
+ * and call again with `admitted`. A run admitted here serves the next call while no
+ * range has made it, and again once that range is given back and joins the front.
+ */
+STM_MUST_USE
+bool stm_alloc_drain_pass(stm_alloc *a, uint64_t paddr, bool admitted);
+
 void stm_alloc_set_guarded(stm_alloc *a, bool guarded);
 STM_MUST_USE
 stm_status stm_alloc_dirty_reserve(stm_alloc *a, uint64_t nblocks);

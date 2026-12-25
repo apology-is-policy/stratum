@@ -691,8 +691,9 @@ stm_status stm_sync_meta_freed_gain(stm_sync *s, const uint64_t *paddrs,
  * Free runs over every data device now (stm_alloc_free_runs). Until the
  * next commit no write can take more pieces beyond the first of each
  * reservation than this: each such piece is a whole run, frees wait for
- * the commit, and no reserve or give-back cuts a new run. Takes the pool
- * lock shared and s->lock.
+ * the commit, and no reserve or give-back cuts a new run but one that a
+ * drain's pass was admitted (stm_sync_drain_pass). Takes the pool lock
+ * shared and s->lock.
  */
 STM_MUST_USE
 stm_status stm_sync_meta_free_runs(stm_sync *s, uint64_t *out_runs);
@@ -821,6 +822,12 @@ void stm_sync_dirty_release(stm_sync *s, uint64_t nblocks);
 uint64_t stm_sync_dirty_reserved(stm_sync *s);
 void stm_sync_drain_begin(stm_sync *s);
 void stm_sync_drain_end(stm_sync *s);
+/* After a drain that failed: have the next one look for its place behind the one
+ * that refused this one's trial, until the next commit. STM_ENOENT: no place did.
+ * STM_ENOSPC: the caller first has to admit one more free run in this epoch, and to
+ * call again with `admitted` (stm_alloc_drain_pass). */
+STM_MUST_USE
+stm_status stm_sync_drain_pass(stm_sync *s, bool admitted);
 
 /* Wedge the handle: every later mutating call, stm_sync_commit among
  * them, answers STM_EWEDGED. One-way. Takes s->lock, so a commit either

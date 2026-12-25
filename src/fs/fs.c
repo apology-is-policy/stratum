@@ -5495,6 +5495,22 @@ static void fs_note_held(stm_fs *fs, uint64_t ds, uint64_t ino, uint64_t off,
     pthread_mutex_unlock(&fs->werr_mu);
 }
 
+/* The places a run is offered in one drain. */
+#define FS_DRAIN_PLACES 4u
+
+/* Whether the run that failed is worth another try at once: its place took no
+ * write, nothing was lost there, and the next one lies behind it. What stays free
+ * in front counts as one free run more, which has to fit first. */
+static bool fs_drain_pass_by(stm_fs *fs)
+{
+    stm_status s = stm_sync_drain_pass(fs->sync, false);
+    if (s != STM_ENOSPC) return s == STM_OK;
+    pthread_mutex_lock(&fs->admit_mu);
+    s = fs_admit_split_locked(fs);
+    pthread_mutex_unlock(&fs->admit_mu);
+    return s == STM_OK && stm_sync_drain_pass(fs->sync, true) == STM_OK;
+}
+
 /* SWISS-4q-flush drain callback: each buffered range becomes one
  * stm_sync_write_extent via fs_write_extent_aligned_locked. The
  * callback runs under stm_dirty_buffer's internal mutex AND under
@@ -5532,13 +5548,16 @@ static stm_status fs_flush_drain_cb(void *user, uint64_t ds, uint64_t ino,
             need = fs_span_ext(ds, ino, lo, hi);
             drc = fs_iou_spend(fs, &need);
         }
-        if (drc == STM_OK) {
+        for (unsigned place = 0; drc == STM_OK && place < FS_DRAIN_PLACES; place++) {
+            fate = (fs_cover_fate){ false, false };
             stm_sync_drain_begin(fs->sync);
             drc = fs_write_extent_aligned_locked(fs, ds, ino, off, data,
                                                  (size_t)len, &landed, view,
                                                  out_end, &fate);
             stm_sync_drain_end(fs->sync);
             spent = true;
+            if (drc == STM_OK || !fs_drain_pass_by(fs) || fate.changed) break;
+            if (place + 1u < FS_DRAIN_PLACES) drc = STM_OK;
         }
     }
     /* A run whose write fails on one of its file's records (one off the

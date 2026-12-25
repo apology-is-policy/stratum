@@ -953,13 +953,16 @@ hold the dirty reservation (`stm_alloc_dirty_fits`), and for the rest of a
 generation in which a drain lost blocks: random bytes go to every block of
 the reservation (`sync_write_probe`), which uses no nonce; a thin or
 compressing store has room for zeros when it has none for ciphertext. A
-place that refuses them is held while the next is reserved, up to 4
-(`sync_write_make_sure`), and given back, the last first, so that each
-joins the free run it was cut from; one that stands between two that are
-taken stays PENDING. A promote inside the drain's cover asks for each of
-its parts before it writes the first, and moves on to no other place; nor
-does a try after one that found all 4 bad, for a cut behind them would make
-a free run that the admission did not count. The pieces replace the old records in one index step
+place that refuses them is given back and passed by: the file layer offers
+the run up to 4 places in one drain (`fs_flush_drain_cb`), and every later
+drain of the generation starts behind the last that refused
+(`stm_sync_drain_pass`). Passed by are the 64 KiB that did not take the
+write where the end of the piece takes one, and else the whole piece, so a
+long bad patch costs no more tries than it has pieces. What stays free in
+front is a free run more than the admission counted, and is admitted before
+the first range is placed behind it (`fs_drain_pass_by`,
+`stm_alloc_drain_pass`). A promote inside the drain's cover asks for each of
+its parts before it writes the first. The pieces replace the old records in one index step
 (`stm_extent_overwrite_pieces`, `14-extent.md`); a failure after the
 first record went answers `STM_EWEDGED` and the sync wedges.
 

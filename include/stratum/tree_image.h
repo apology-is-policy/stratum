@@ -130,7 +130,7 @@ typedef struct {
     stm_tree_image_places nodes;    /* the durable tree's, ascending */
     stm_tree_image_places fresh;    /* the open flush's own */
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-    uint64_t last_keys, last_nodes; /* settled and reserved by the last flush */
+    uint64_t last_keys, last_nodes; /* put or taken out, reserved: the last flush's */
 #endif
 } stm_tree_image;
 
