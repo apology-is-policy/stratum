@@ -1141,12 +1141,16 @@ static stm_status stratumd_accept_proxy_loop(int listen_fd,
                                                 atomic_bool *stop_flag,
                                                 bool coord_uid_check_enabled,
                                                 uid_t coord_uid,
-                                                bool single_session)
+                                                bool single_session,
+                                                uint32_t single_session_wait_ms)
 {
     if (listen_fd < 0 || !coord_socket_path) return STM_EINVAL;
 
     if (idle_timeout_ms == 0u)
         idle_timeout_ms = STM_STRATUMD_DEFAULT_IDLE_MS;
+    if (single_session_wait_ms == 0u)
+        single_session_wait_ms = STM_STRATUMD_SINGLE_SESSION_WAIT_MS;
+    uint32_t alone_ms = 0;
 
     while (1) {
         if (stop_flag && atomic_load_explicit(stop_flag,
@@ -1159,7 +1163,15 @@ static stm_status stratumd_accept_proxy_loop(int listen_fd,
             if (errno == EINTR) continue;
             return STM_EBACKEND;
         }
-        if (prc == 0) continue;
+        if (prc == 0) {
+            alone_ms += 200u;
+            if (single_session && alone_ms >= single_session_wait_ms) {
+                fprintf(stderr, "stratumd: --single-session: no client came in %u s; "
+                        "giving up\n", (unsigned)(alone_ms / 1000u));
+                return STM_EBACKEND;
+            }
+            continue;
+        }
         if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
         if (!(pfd.revents & POLLIN)) continue;
 
@@ -1692,7 +1704,8 @@ static stm_status stratumd_run_client(const stm_stratumd_opts *opts)
                                                   opts->stop_flag,
                                                   opts->coordinator_uid_check_enabled,
                                                   opts->coordinator_uid,
-                                                  opts->single_session);
+                                                  opts->single_session,
+                                                  opts->single_session_wait_ms);
 
     stm_unix_listen_retire(listen_fd, opts->socket_path);
     close(listen_fd);

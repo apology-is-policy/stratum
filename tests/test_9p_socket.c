@@ -945,6 +945,36 @@ static stm_status failing_run_status(failing_run *r, const char *what)
     return r->rc;
 }
 
+/* A proxy for one session, whose client never comes: it gives up, takes its
+ * socket away, and does not do so before its time. */
+STM_TEST(p9_socket_a_single_session_without_a_client_ends) {
+    char dir[256];
+    snprintf(dir, sizeof dir, "%s/stm_socktest_alone_XXXXXX", stm_test_dir());
+    STM_ASSERT_TRUE(mkdtemp(dir) != NULL);
+    char path[sizeof dir + 16], coord[sizeof dir + 16];
+    snprintf(path, sizeof path, "%s/home.sock", dir);
+    snprintf(coord, sizeof coord, "%s/fs.sock", dir);
+    static const char *const allowed[] = { "ds:someone" };
+
+    failing_run r;
+    memset(&r.opts, 0, sizeof r.opts);
+    r.opts.client_mode             = true;
+    r.opts.socket_path             = path;
+    r.opts.coordinator_socket_path = coord;
+    r.opts.datasets_allowed        = allowed;
+    r.opts.n_datasets_allowed      = 1;
+    r.opts.single_session          = true;
+    r.opts.single_session_wait_ms  = 600;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    STM_ASSERT_EQ((int)failing_run_status(&r, "a session nobody comes to"), (int)STM_EBACKEND);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long ms = (long)(t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    STM_ASSERT_TRUE(ms >= 600);
+    STM_ASSERT_EQ(access(path, F_OK), -1);
+    STM_ASSERT_EQ(rmdir(dir), 0);
+}
+
 STM_TEST(p9_socket_stratumd_whose_start_fails_past_its_ctl_ends) {
     make_tmp("9p_sock_failing");
     stm_fs_format_opts fopts = default_format_opts();

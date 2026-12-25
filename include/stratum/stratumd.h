@@ -142,6 +142,7 @@ extern "C" {
  * matches janus's R11 P2-4 fix; legitimate 9P clients exchange
  * messages on millisecond timescales. */
 #define STM_STRATUMD_DEFAULT_IDLE_MS  (30u * 1000u)
+#define STM_STRATUMD_SINGLE_SESSION_WAIT_MS (60u * 1000u)
 
 /* ────────────────────────────────────────────────────────────────────── */
 /* Daemon options.                                                        */
@@ -264,6 +265,11 @@ typedef struct stm_stratumd_opts {
      * the per-client isolation invariants -- it only bounds the proxy lifetime
      * to one upstream session (specs/multi_stratumd.tla unaffected). */
     bool        single_session;
+
+    /* How long a single_session proxy waits for its one client before it gives
+     * up (STM_EBACKEND); 0 = STM_STRATUMD_SINGLE_SESSION_WAIT_MS. Whoever started
+     * it may have died, or gone on without it, and nobody else will connect. */
+    uint32_t    single_session_wait_ms;
 
     /* A-3 (Thylacine host-bake). When `bake_owner_enabled` is true
      * (set by --bake-owner-uid / --bake-owner-gid), every file created
