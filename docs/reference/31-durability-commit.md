@@ -178,7 +178,8 @@ into a hole is charged more blocks than its drain takes. So an op writes the buf
 out, once, looks again, and tries again also where that freed nothing but the charge.
 One that fails leaves its ranges buffered and still gave back the charges of those that
 went, so the op tries once more, with no round: a round drains first and commits nothing
-over a drain that fails, nor does it wedge the fs for one. With nothing
+over a drain that fails, nor does it wedge the fs for one. However many fail, the room
+their bytes need stays theirs (26-fs-write-path.md). With nothing
 due after that it retries only if
 another op committed since the try began (`fs_since`): of two writers refused
 together, one's reclaim makes the room of both. A commit that still runs has swept

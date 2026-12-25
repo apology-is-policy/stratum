@@ -6341,20 +6341,32 @@ static stm_status sync_alloc_reserve_upto_locked(stm_sync *s, stm_alloc *a,
     return stm_alloc_reserve_upto(a, max, out_paddr, got);
 }
 
-/* Give back a reservation of either reserve above that nothing was written
+/* Whether the calling thread's data allocations are the drain's. Caller holds
+ * s->lock. */
+static bool sync_drains_here_locked(const stm_sync *s, bool netfree)
+{
+    return !netfree && s->draining && pthread_equal(s->drainer, pthread_self());
+}
+
+/* Give back a reservation, the drain's or another's, that nothing was written
  * to; one the allocator will not take back goes PENDING, as any freed
  * range. That includes one fenced on both sides: freed at once it would be
  * a free run the commit did not count, which a write could take as a
- * piece beyond what the metadata admission claimed for it. Caller holds
- * s->lock. */
+ * piece beyond what the metadata admission claimed for it. With or without
+ * s->lock, as sync_write_reserve_rollback. */
+static void sync_alloc_give_back(stm_sync *s, stm_alloc *a, bool drain,
+                                 uint64_t paddr)
+{
+    stm_status us = drain ? stm_alloc_unreserve_joining_for_drain(a, paddr)
+                          : stm_alloc_unreserve_joining(a, paddr);
+    if (us != STM_OK) (void)stm_alloc_free(a, paddr, s->current_gen);
+}
+
+/* sync_alloc_give_back by the thread that reserved. Caller holds s->lock. */
 static void sync_alloc_unreserve_locked(stm_sync *s, stm_alloc *a,
                                         bool netfree, uint64_t paddr)
 {
-    stm_status us = !netfree && s->draining &&
-                    pthread_equal(s->drainer, pthread_self())
-                  ? stm_alloc_unreserve_joining_for_drain(a, paddr)
-                  : stm_alloc_unreserve_joining(a, paddr);
-    if (us != STM_OK) (void)stm_alloc_free(a, paddr, s->current_gen);
+    sync_alloc_give_back(s, a, sync_drains_here_locked(s, netfree), paddr);
 }
 
 /* The length sync_alloc_reserve_upto_locked would take now. */
@@ -6362,9 +6374,8 @@ static stm_status sync_alloc_peek_upto_locked(stm_sync *s, stm_alloc *a,
                                               bool netfree, uint64_t max,
                                               uint64_t *got)
 {
-    bool drain = !netfree && s->draining &&
-                 pthread_equal(s->drainer, pthread_self());
-    return stm_alloc_peek_upto(a, max, netfree, drain, got);
+    return stm_alloc_peek_upto(a, max, netfree,
+                               sync_drains_here_locked(s, netfree), got);
 }
 
 /* The room that sync_alloc_reserve_locked's reserve (or, `netfree`,
@@ -9560,6 +9571,7 @@ typedef struct {
     uint64_t      nblocks;
     uint64_t      replicas[STM_EXTENT_MAX_REPLICAS];
     size_t        reserved_count;
+    bool          put;    /* a write of its ciphertext was tried */
 } sync_write_piece;
 
 /* Per-op write reservation, carried across the three phases. The DEK
@@ -9577,6 +9589,7 @@ typedef struct {
     sync_write_piece *many;      /* else n_pieces of them, malloc'd */
     size_t            n_pieces;
     uint64_t          write_gen; /* captured under the Phase-1 lock */
+    bool              drain;     /* its blocks are the drain's */
 } sync_write_reservation;
 
 static sync_write_piece *sync_write_pieces(sync_write_reservation *res)
@@ -9601,15 +9614,20 @@ static void sync_write_release(sync_write_reservation *res)
  * (the pre-RC-3 error-path semantic): the block lands PENDING and
  * re-enters circulation only after that gen commits, so an aborted
  * write's (paddr, write_gen) ciphertext is never re-minted with
- * different bytes. */
+ * different bytes. A piece no write was tried of has minted none, and is
+ * free at once: a commit may be waiting for its room. */
 static void sync_write_reserve_rollback(stm_sync *s,
                                            sync_write_reservation *res)
 {
     sync_write_piece *wp = sync_write_pieces(res);
     for (size_t k = 0; k < res->n_pieces; k++) {
-        for (size_t j = 0; j < wp[k].reserved_count; j++)
-            (void)stm_alloc_free(s->allocs[stm_paddr_device(wp[k].replicas[j])],
-                                 wp[k].replicas[j], s->current_gen);
+        for (size_t j = 0; j < wp[k].reserved_count; j++) {
+            stm_alloc *a = s->allocs[stm_paddr_device(wp[k].replicas[j])];
+            if (wp[k].put)
+                (void)stm_alloc_free(a, wp[k].replicas[j], s->current_gen);
+            else
+                sync_alloc_give_back(s, a, res->drain, wp[k].replicas[j]);
+        }
         wp[k].reserved_count = 0;
     }
     sync_write_release(res);
@@ -9643,6 +9661,7 @@ static stm_status sync_write_reserve_piece_locked(stm_sync *s, bool netfree,
     pc->total_bytes    = pc->len + tag_len;
     pc->nblocks        = (pc->total_bytes + STM_UB_SIZE - 1u) / STM_UB_SIZE;
     pc->reserved_count = 0;
+    pc->put            = false;
     for (size_t i = 0; i < n_replicas; i++) {
         stm_status rs = netfree
             ? stm_alloc_reserve_netfree(s->allocs[dev[i]], pc->nblocks, 0,
@@ -9708,6 +9727,7 @@ static stm_status sync_write_reserve_pieces_locked(stm_sync *s, bool netfree,
         sync_write_piece *pc = &res->many[res->n_pieces];
         pc->off = at;
         pc->reserved_count = 0;
+        pc->put = false;
         uint64_t got = 0;
         stm_status rs = sync_alloc_reserve_upto_locked(s, s->allocs[res->dev[0]],
                                                        netfree, want + 1u,
@@ -9811,7 +9831,72 @@ static stm_status sync_write_reserve_locked(stm_sync *s, uint64_t dataset_id,
     }
 
     res->write_gen = s->current_gen;
+    res->drain     = sync_drains_here_locked(s, netfree);
     return STM_OK;
+}
+
+/* Whether the pool can lose a drain's blocks, PENDING until a commit, and still
+ * write all that is buffered: no commit comes before that. */
+static bool sync_write_spares(stm_sync *s, const sync_write_reservation *res)
+{
+    for (size_t i = 0; i < res->n_replicas; i++)
+        if (!stm_alloc_dirty_fits(s->allocs[res->dev[i]])) return false;
+    return true;
+}
+
+/* Zeros to every block of the reservation. */
+static stm_status sync_write_zeros(stm_sync *s, sync_write_reservation *res)
+{
+    static const uint8_t zeros[16u * STM_UB_SIZE];
+    const sync_write_piece *wp = sync_write_pieces(res);
+    for (size_t k = 0; k < res->n_pieces; k++) {
+        const uint64_t len = wp[k].nblocks * (uint64_t)STM_UB_SIZE;
+        for (size_t i = 0; i < res->n_replicas; i++) {
+            stm_bdev *d = stm_pool_device_bdev(s->pool,
+                                     stm_paddr_device(wp[k].replicas[i]));
+            if (!d) return STM_EINVAL;
+            const uint64_t at = stm_paddr_offset(wp[k].replicas[i])
+                                * (uint64_t)STM_UB_SIZE;
+            for (uint64_t o = 0; o < len; o += sizeof zeros) {
+                const uint64_t n = len - o < sizeof zeros ? len - o
+                                                          : sizeof zeros;
+                stm_status ws = stm_bdev_write(d, at + o, zeros, (size_t)n);
+                if (ws != STM_OK) return ws;
+            }
+        }
+    }
+    return STM_OK;
+}
+
+/* The places a drain that cannot spare its blocks tries. */
+#define SYNC_WRITE_PLACES 4u
+
+/* A write that fails spends its blocks: their nonce is used, so they wait for a
+ * commit, which waits for all that is buffered. A drain without blocks to spare
+ * makes sure of its place first, with zeros, which use no nonce: one that takes
+ * them is as good as written, and one that does not is given back. The next place
+ * is reserved while the last is held, so that a bad one is passed by; the last is
+ * given back first, so that each joins the free run it was cut from. On failure
+ * nothing is held. Caller holds no lock of s. */
+static stm_status sync_write_make_sure(stm_sync *s, uint64_t dataset_id,
+                                       uint64_t off, size_t len,
+                                       sync_write_reservation *res)
+{
+    sync_write_reservation bad[SYNC_WRITE_PLACES];
+    size_t n = 0;
+    stm_status zs;
+    while ((zs = sync_write_zeros(s, res)) != STM_OK) {
+        bad[n++] = *res;
+        stm_ct_memzero(res, sizeof *res);
+        if (n == SYNC_WRITE_PLACES) break;
+        pthread_mutex_lock(&s->lock);
+        stm_status rs = sync_write_reserve_locked(s, dataset_id, off, len, false,
+                                                  res);
+        pthread_mutex_unlock(&s->lock);
+        if (rs != STM_OK) break;
+    }
+    while (n) sync_write_reserve_rollback(s, &bad[--n]);
+    return zs;
 }
 
 /* Encrypt one piece and write it to every replica; `buf` is the piece's
@@ -9820,7 +9905,7 @@ static stm_status sync_write_encrypt_store_piece(stm_sync *s,
                                                  uint64_t dataset_id,
                                                  uint64_t ino, const void *buf,
                                                  const sync_write_reservation *res,
-                                                 const sync_write_piece *pc,
+                                                 sync_write_piece *pc,
                                                  void *cbuf)
 {
     stm_ad_extent ad;
@@ -9848,6 +9933,7 @@ static stm_status sync_write_encrypt_store_piece(stm_sync *s,
     if (es != STM_OK) return es;
 
     /* Write the same ciphertext+tag to each replica's paddr. */
+    pc->put = true;
     for (size_t i = 0; i < res->n_replicas; i++) {
         uint16_t dev = stm_paddr_device(pc->replicas[i]);
         uint64_t byte_off = stm_paddr_offset(pc->replicas[i])
@@ -10179,6 +10265,8 @@ stm_status stm_sync_write_extent(stm_sync *s, uint64_t dataset_id, uint64_t ino,
         stm_status rs = sync_write_reserve_locked(s, dataset_id, off, len, false,
                                                   &res);
         pthread_mutex_unlock(&s->lock);
+        if (rs == STM_OK && res.drain && !sync_write_spares(s, &res))
+            rs = sync_write_make_sure(s, dataset_id, off, len, &res);
         if (rs != STM_OK) return rs;
 
         stm_status es = sync_write_encrypt_store(s, dataset_id, ino, off,

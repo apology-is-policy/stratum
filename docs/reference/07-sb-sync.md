@@ -944,8 +944,16 @@ of data on any device. When the probe finds no run of 2 blocks, or none
 shorter than the piece it refused, the write fails. The room is checked
 before every piece, so a write refused for want of room, not of a run,
 takes no piece. A piece reserved but not yet written goes back free at
-once (`stm_alloc_unreserve`); once encrypted, a rollback frees it to
-PENDING. The pieces replace the old records in one index step
+once (`stm_alloc_unreserve_joining`); once a write of its ciphertext was
+tried, a rollback frees it to PENDING: its nonce, the address and the
+generation, is used. Where a drain cannot spare such a loss (the free
+blocks would no longer hold the dirty reservation,
+`stm_alloc_dirty_fits`), it makes sure of its place first
+(`sync_write_make_sure`): zeros go to every block of the reservation,
+which uses no nonce. A place that refuses them is held while the next is
+reserved, up to 4, and given back, the last first, so that each joins the
+free run it was cut from; one that stands between two that are taken
+stays PENDING. The pieces replace the old records in one index step
 (`stm_extent_overwrite_pieces`, `14-extent.md`); a failure after the
 first record went answers `STM_EWEDGED` and the sync wedges.
 

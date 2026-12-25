@@ -1685,6 +1685,16 @@ uint64_t stm_alloc_dirty_reserved(const stm_alloc *a)
     return n;
 }
 
+bool stm_alloc_dirty_fits(const stm_alloc *a)
+{
+    if (!a) return false;
+    stm_alloc *ma = (stm_alloc *)a;
+    pthread_mutex_lock(&ma->lock);
+    bool fits = alloc_free_locked(ma) >= ma->dirty_reserved + ma->singletons;
+    alloc_unlock(ma);
+    return fits;
+}
+
 uint64_t stm_alloc_slop_blocks(const stm_alloc *a)
 {
     if (!a) return 0;
