@@ -56,6 +56,7 @@
  *   STM_BENCH_WORKLOAD=b STM_BENCH_SEED=2000000 ./build/tests/bench_write_amp
  */
 
+#include "test_cx.h"
 #include <stratum/btree_engine.h>
 #include <stratum/ebr.h>
 #include <stratum/types.h>
@@ -168,6 +169,7 @@ static stm_btree_crypt_ctx bench_cx(void)
 {
     stm_btree_crypt_ctx cx = { 0 };
     cx.metadata_key   = g_bench_key;
+    cx.mode = t_mode();
     cx.pool_uuid[0]   = UINT64_C(0x1111111111111111);
     cx.pool_uuid[1]   = UINT64_C(0x2222222222222222);
     cx.device_uuid[0] = UINT64_C(0x3333333333333333);

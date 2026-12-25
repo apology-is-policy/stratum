@@ -27,6 +27,7 @@
 
 #include "test_fs_common.h"
 #include "tharness.h"
+#include "test_cx.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -401,6 +402,9 @@ STM_TEST(ctl_walk_state_attached_reports_counters)
 {
     make_tmp("ctl_state");
     stm_fs_format_opts fopts = default_format_opts();
+    /* the pool's cipher, not the one this machine would choose */
+    const bool aegis = t_mode() != STM_AEAD_AEGIS256;
+    fopts.cipher = aegis ? STM_AEAD_AEGIS256 : STM_AEAD_XCHACHA20_SIV;
     STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
     stm_fs_mount_opts mopts = rw_mount_opts();
     stm_fs *fs = NULL;
@@ -420,6 +424,8 @@ STM_TEST(ctl_walk_state_attached_reports_counters)
     STM_ASSERT(strstr(body, "wedged: 0") != NULL);
     STM_ASSERT(strstr(body, "current-gen: ") != NULL);
     STM_ASSERT(strstr(body, "data-total-blocks: ") != NULL);
+    STM_ASSERT(strstr(body, aegis ? "\ncipher: aegis256\n"
+                                  : "\ncipher: xchacha20-siv\n") != NULL);
     STM_ASSERT(strstr(body, "data-allocated-blocks: ") != NULL);
     STM_ASSERT(strstr(body, "data-free-blocks: ") != NULL);
 

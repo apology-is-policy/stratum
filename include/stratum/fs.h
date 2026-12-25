@@ -95,6 +95,7 @@ typedef struct {
     bool     read_only;
     bool     wedged;
     bool     lists_unverified;  /* the mount's pass did not finish: see 13-snapshot */
+    stm_aead_mode cipher;       /* what the pool is sealed with */
 } stm_fs_stats;
 
 /* ========================================================================= */
@@ -110,6 +111,11 @@ typedef struct {
     /* Bootstrap pool size (forwarded to stm_bootstrap_create). 0 =
      * ARCH default of max(64 MiB, device_size / 1024). */
     uint64_t bootstrap_size_bytes;
+
+    /* What all of the pool is sealed with, for good. 0 leaves the choice to this
+     * machine: a pool that will run on another should be told (AEGIS-256 without
+     * AES instructions is many times slower than XChaCha20-SIV). */
+    stm_aead_mode cipher;
 
     /* Pool identity. Every uberblock + bootstrap header records these. */
     uint64_t pool_uuid[2];

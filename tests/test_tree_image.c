@@ -9,6 +9,7 @@
  * last commit that landed was flushed.
  */
 #include "tharness.h"
+#include "test_cx.h"
 
 #include <stratum/block.h>
 #include <stratum/block_inject.h>
@@ -135,7 +136,7 @@ static uint32_t ti_rand(ti_env *e, uint32_t below)
 
 static void ti_place(ti_env *e)
 {
-    stm_btree_crypt_ctx cx = { .metadata_key = TI_KEY };
+    stm_btree_crypt_ctx cx = { .metadata_key = TI_KEY, .mode = t_mode() };
     memcpy(cx.pool_uuid, TI_POOL, sizeof TI_POOL);
     memcpy(cx.device_uuid, TI_DEV, sizeof TI_DEV);
     stm_tree_image_init(&e->im, &TI_SRC, e->x, 77u);
@@ -430,6 +431,22 @@ static int ti_kid(const uint8_t bptr[STM_BTNODE_CHILD_BPTR_SIZE], uint32_t i,
     return 0;
 }
 
+typedef struct {
+    uint8_t key[STM_TREE_IMAGE_KEY_MAX], value[TI_VAL_MAX];
+    size_t  key_len, value_len;
+} ti_last;
+
+static int ti_keep_last(const void *key, size_t key_len, const void *value,
+                        size_t value_len, void *ctx)
+{
+    ti_last *l = ctx;
+    STM_ASSERT(key_len <= sizeof l->key && value_len <= sizeof l->value);
+    memcpy(l->key, key, l->key_len = key_len);
+    if (value_len) memcpy(l->value, value, value_len);
+    l->value_len = value_len;
+    return 0;
+}
+
 static int ti_tally(const void *key, size_t key_len, const void *value,
                     size_t value_len, void *ctx)
 {
@@ -440,7 +457,8 @@ static int ti_tally(const void *key, size_t key_len, const void *value,
 
 /* Every node of these trees is sound, its keys ascending, and sealed with the
  * pool's key. Only from one leaf to the next do the keys fall back, or come a
- * second time. */
+ * second time. A tree that was refused leaves nothing behind: the image's next
+ * commit, though no later than that tree, writes every record. */
 STM_TEST(tree_image_load_wants_each_key_above_the_last) {
     enum { KID = STM_BTNODE_CHILD_BPTR_SIZE };
     static uint8_t root[STM_BTREE_ENGINE_NODE_SIZE], leaf[sizeof root],
@@ -468,27 +486,50 @@ STM_TEST(tree_image_load_wants_each_key_above_the_last) {
     STM_ASSERT_EQ(info.kind, STM_BTNODE_KIND_LEAF);
     const stm_tree_image_root twin = ti_node_write(&e, first.gen, leaf);
 
-    for (uint32_t how = 0; how < 3u; how++) {
+    /* And a leaf that holds its last key alone. */
+    static ti_last last;
+    STM_ASSERT_OK(stm_btnode_leaf_decode(leaf, sizeof leaf, &info, ti_keep_last,
+                                         &last));
+    const stm_btnode_entry again = { .key = last.key, .key_len = last.key_len,
+                                     .value = last.value,
+                                     .value_len = last.value_len };
+    STM_ASSERT_OK(stm_btnode_leaf_encode(&again, 1, info.gen, info.tree_id,
+                                         leaf, sizeof leaf));
+    const stm_tree_image_root echo = ti_node_write(&e, first.gen, leaf);
+
+    for (uint32_t how = 0; how < 4u; how++) {
         memcpy(forged, root, sizeof forged);
         if (how == 1u) {
             memcpy(forged + k.at[0], root + k.at[1], KID);
             memcpy(forged + k.at[1], root + k.at[0], KID);
-        } else if (how == 2u) {
-            v = stm_store_le64(twin.paddr);
+        } else if (how >= 2u) {
+            const stm_tree_image_root *of = how == 2u ? &twin : &echo;
+            v = stm_store_le64(of->paddr);
             memcpy(forged + k.at[1], root + k.at[0], KID);
             memcpy(forged + k.at[1], v.v, 8);
-            memcpy(forged + k.at[1] + 16, twin.csum, 32);
+            memcpy(forged + k.at[1] + 16, of->csum, 32);
         }
         const stm_tree_image_root at = ti_node_write(&e, e.named.gen, forged);
         stm_tree_image im;
         uint32_t n = 0;
         stm_tree_image_init(&im, &TI_SRC, e.x, 77u);
         stm_tree_image_place(&im, e.b, e.d, TI_DEVICE_ID, &e.im.cx);
+        /* An image that holds a tree already, all of it written. */
+        STM_ASSERT_OK(stm_tree_image_load(&im, &e.named, ti_tally, &n));
+        STM_ASSERT_TRUE(n == TI_KEYS && !stm_tree_image_due(&im));
+        n = 0;
         stm_status s = stm_tree_image_load(&im, &at, ti_tally, &n);
         if (s != (how ? STM_ECORRUPT : STM_OK)) printf("  info: forgery %u\n", how);
         STM_ASSERT_EQ(s, how ? STM_ECORRUPT : STM_OK);
         STM_ASSERT_EQ(im.nodes.n == 0, how != 0);
-        if (how == 0) STM_ASSERT_EQ(n, TI_KEYS);
+        if (how == 0) {
+            STM_ASSERT_EQ(n, TI_KEYS);
+        } else {
+            stm_tree_image_root anew;
+            STM_ASSERT_OK(stm_tree_image_flush(&im, at.gen, &anew));
+            STM_ASSERT_OK(stm_tree_image_finalize(&im));
+            ti_same(&im);
+        }
         stm_tree_image_close(&im);
     }
     ti_close(&e);
@@ -780,7 +821,87 @@ STM_TEST(tree_image_edits_grow_nothing) {
         STM_ASSERT_TRUE(e.im.last_nodes > 0u && e.im.last_nodes <= bound);
         const stm_tree_image_claim made = { .adds = e.claim.edits };
         STM_ASSERT_TRUE(stm_tree_image_size_after(&z, &made, &after) > 0u);
+        /* So many that the inner nodes are more too: each is one the pool gives. */
+        const stm_tree_image_claim many = { .adds = 1000000u };
+        const uint64_t grown = stm_tree_image_size_after(&z, &many, &after);
+        STM_ASSERT_TRUE(after.debt.internal > z.debt.internal);
+        const uint64_t puts = (z.all ? z.records : z.due) + many.adds;
+        STM_ASSERT_EQ(grown, after.debt.leaves - z.debt.leaves +
+                             after.debt.internal - z.debt.internal +
+                             puts * z.rec_spill);
     }
+    ti_close(&e);
+}
+
+/* What is due already costs the leaves it lies in, also where the claim says in how
+ * many its own edits lie. */
+STM_TEST(tree_image_what_is_due_costs_its_own_leaves) {
+    enum { DUE = 16 };
+    ti_env e;
+    ti_open(&e, "due", 11u);
+    for (uint32_t id = 0; id < TI_KEYS; id++) ti_set(&e, id, true);
+    ti_commit(&e);
+    for (uint32_t i = 0; i < DUE; i++) ti_set(&e, i * (TI_KEYS / DUE), false);
+    stm_tree_image_size z;
+    STM_ASSERT_OK(stm_tree_image_measure(&e.im, TI_VAL_MAX, &z));
+    STM_ASSERT_EQ(z.due, (uint64_t)DUE);
+    ti_set(&e, 1u, false);
+    const stm_tree_image_claim one = { .edits = 1u, .leaves = 1u };
+    const uint64_t bound = stm_tree_image_size_bound(&z, &one);
+    stm_tree_image_size after, now;
+    (void)stm_tree_image_size_after(&z, &one, &after);
+    const stm_tree_image_claim anywhere = { .edits = 1u };
+    STM_ASSERT_EQ(bound, stm_tree_image_size_bound(&z, &anywhere));
+    const stm_tree_image_claim apart = { .edits = 9u }, beside = { .edits = 9u, .leaves = 1u };
+    STM_ASSERT_TRUE(stm_tree_image_size_bound(&z, &beside) <
+                    stm_tree_image_size_bound(&z, &apart));
+    ti_commit(&e);
+    stm_test_info("%llu nodes written, at most %llu",
+                  (unsigned long long)e.im.last_nodes, (unsigned long long)bound);
+    STM_ASSERT_TRUE(e.im.last_nodes > DUE / 2u && e.im.last_nodes <= bound);
+    /* It is settled then, and the flush after that one does not pay for it. */
+    STM_ASSERT_OK(stm_tree_image_measure(&e.im, TI_VAL_MAX, &now));
+    STM_ASSERT_EQ(now.due, 0u);
+    STM_ASSERT_EQ(after.due, 0u);
+    STM_ASSERT_EQ(after.all, now.all);
+    ti_close(&e);
+}
+
+static void ti_set_long(ti_env *e, uint32_t id)
+{
+    while (ti_value(id, e->next_ver, e->x->val) != TI_VAL_MAX) e->next_ver++;
+    ti_set(e, id, true);
+}
+
+/* A record out of line takes less of its leaf than the longest that stays in it,
+ * and nodes of its own each time it is written, also when it gets no longer. */
+STM_TEST(tree_image_records_out_of_line_are_priced) {
+    enum { LONG = 48 };
+    ti_env e;
+    ti_open(&e, "outofline", 12u);
+    stm_tree_image_size z, after;
+    STM_ASSERT_OK(stm_tree_image_measure(&e.im, TI_VAL_MAX, &z));
+    uint64_t most = 0;
+    for (size_t len = 0; len <= TI_VAL_MAX; len++) {
+        const uint64_t takes = stm_btree_engine_leaf_bytes(8u, len);
+        if (takes > most) most = takes;
+    }
+    STM_ASSERT_TRUE(most > stm_btree_engine_leaf_bytes(8u, TI_VAL_MAX));
+    STM_ASSERT_EQ(z.rec_bytes, most);
+    STM_ASSERT_TRUE(z.rec_spill > 0u);
+    for (uint32_t id = 0; id < LONG; id++) ti_set_long(&e, id);
+    ti_commit(&e);
+    STM_ASSERT_OK(stm_tree_image_measure(&e.im, TI_VAL_MAX, &z));
+    e.claim = (stm_tree_image_claim){0};
+    for (uint32_t id = 0; id < LONG; id++) ti_set_long(&e, id);
+    STM_ASSERT_TRUE(e.claim.adds == 0u && e.claim.edits == LONG);
+    const uint64_t bound = stm_tree_image_size_bound(&z, &e.claim);
+    STM_ASSERT_EQ(stm_tree_image_size_after(&z, &e.claim, &after), 0u);
+    const size_t had = e.im.nodes.n;
+    ti_commit(&e);
+    STM_ASSERT_TRUE(e.im.last_nodes > LONG * z.rec_spill);
+    STM_ASSERT_TRUE(e.im.last_nodes <= bound);
+    STM_ASSERT_EQ(e.im.nodes.n, had);
     ti_close(&e);
 }
 

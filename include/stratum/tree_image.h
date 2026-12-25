@@ -250,8 +250,11 @@ uint64_t stm_tree_image_size_after(const stm_tree_image_size *z,
 STM_MUST_USE
 stm_status stm_tree_image_check(stm_tree_image *im, bool *out_same);
 
+/* realloc, for an image and for the records an owner reads with it. */
+void *stm_tree_image_realloc(void *was, size_t bytes);
+
 #ifdef STRATUM_BUILD_TESTING_HOOKS
-/* From the `after`-th on, every allocation of an image fails; -1: none. */
+/* From the `after`-th on, each of those fails; -1: none. */
 void stm_tree_image_fail_alloc_for_test(int64_t after);
 #endif
 

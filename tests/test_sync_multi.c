@@ -22,11 +22,14 @@
  */
 
 #include "tharness.h"
+#include "test_cx.h"
 
 #include <stratum/alloc.h>
 #include <stratum/block.h>
 #include <stratum/block_inject.h>
 #include <stratum/bootstrap.h>
+#include <stratum/btree_engine.h>
+#include <stratum/btree_store.h>
 #include <stratum/cas.h>
 #include <stratum/crypto.h>
 #include <stratum/extent.h>
@@ -157,7 +160,7 @@ STM_TEST(sync_multi_3dev_roundtrip) {
                                      (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
 
     /* Reserve + commit. Post-commit: auth=1, current_gen=3. */
     uint64_t paddr = 0;
@@ -247,7 +250,7 @@ STM_TEST(sync_multi_mount_survives_single_device_loss_read_only) {
                                          (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                          TEST_BOOTSTRAP_BYTES, &a));
         stm_sync *s = NULL;
-        STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+        STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
         STM_ASSERT_OK(stm_sync_commit(s));
         /* CF-4 B: a content-identical commit clean-skips, so DIRTY the
          * second commit (a reserve) for a real 2-phase at auth=3. */
@@ -324,7 +327,7 @@ STM_TEST(sync_multi_mount_refuses_sub_quorum) {
                                      (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));
 
     stm_sync_close(s);
@@ -391,7 +394,7 @@ STM_TEST(sync_multi_commit_writes_every_device_ub) {
                                      (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));
 
     /* Scan each device: each should have UB at gen=1 (fresh first
@@ -452,7 +455,7 @@ STM_TEST(sync_multi_orphan_ahead_of_quorum_ignored_on_mount) {
                                      (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));    /* auth=1 on all 3 devices. */
 
     /* Read the gen=1 UB from device 0 — this will be our prototype
@@ -527,7 +530,7 @@ STM_TEST(sync_multi_mount_tolerates_minority_content_divergence) {
                                      (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));
     stm_sync_close(s);
     stm_alloc_close(a);
@@ -584,7 +587,7 @@ STM_TEST(sync_multi_a_dissenting_copys_size_does_not_place_the_pools_writes) {
                                      (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));
     stm_sync_close(s);
     stm_alloc_close(a);
@@ -655,7 +658,7 @@ STM_TEST(sync_multi_a_device_smaller_than_recorded_is_not_regrown) {
                                      (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));
     stm_sync_close(s);
     stm_alloc_close(a);
@@ -729,7 +732,7 @@ STM_TEST(sync_multi_mount_detects_alloc_root_gen_tamper) {
                                      (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));
     stm_sync_close(s);
     stm_alloc_close(a);
@@ -802,7 +805,7 @@ STM_TEST(sync_multi_mount_refuses_when_nothing_in_the_ring_could_have_been_ackno
                                          (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                          TEST_BOOTSTRAP_BYTES, &a));
         stm_sync *s = NULL;
-        STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+        STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
         STM_ASSERT_OK(stm_sync_commit(s));
         stm_sync_close(s);
         stm_alloc_close(a);
@@ -868,7 +871,7 @@ STM_TEST(sync_multi_keyschema_commit_idempotent_on_clean) {
                                      (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
 
     /* Commit #1 (fresh 1-phase). Schema was dirty (fresh handle);
      * commit persists, clears dirty. */
@@ -929,7 +932,7 @@ STM_TEST(sync_multi_redundancy_mirror_roundtrip) {
 
     stm_redundancy_profile prof = { .kind = STM_RED_MIRROR, .mirror_n = 2 };
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), &prof, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), &prof, 0, &s));
 
     stm_redundancy_profile got;
     STM_ASSERT_OK(stm_sync_redundancy_get(s, &got));
@@ -987,7 +990,7 @@ STM_TEST(sync_multi_redundancy_none_when_null) {
                                      (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
 
     stm_redundancy_profile got;
     STM_ASSERT_OK(stm_sync_redundancy_get(s, &got));
@@ -1024,29 +1027,29 @@ STM_TEST(sync_multi_redundancy_create_rejects_malformed) {
 
     /* mirror(0) — invalid. */
     stm_redundancy_profile p_zero = { .kind = STM_RED_MIRROR, .mirror_n = 0 };
-    STM_ASSERT_EQ(stm_sync_create(pool, a, make_wk(), &p_zero, &s), STM_EINVAL);
+    STM_ASSERT_EQ(stm_sync_create(pool, a, make_wk(), &p_zero, 0, &s), STM_EINVAL);
     STM_ASSERT(s == NULL);
 
     /* mirror(n > device_count) — invalid. NDEV=3 here. */
     stm_redundancy_profile p_big = { .kind = STM_RED_MIRROR, .mirror_n = 4 };
-    STM_ASSERT_EQ(stm_sync_create(pool, a, make_wk(), &p_big, &s), STM_EINVAL);
+    STM_ASSERT_EQ(stm_sync_create(pool, a, make_wk(), &p_big, 0, &s), STM_EINVAL);
     STM_ASSERT(s == NULL);
 
     /* NONE with nonzero mirror_n — invalid (determinism guard). */
     stm_redundancy_profile p_none_n = { .kind = STM_RED_NONE, .mirror_n = 2 };
-    STM_ASSERT_EQ(stm_sync_create(pool, a, make_wk(), &p_none_n, &s), STM_EINVAL);
+    STM_ASSERT_EQ(stm_sync_create(pool, a, make_wk(), &p_none_n, 0, &s), STM_EINVAL);
     STM_ASSERT(s == NULL);
 
     /* Unknown kind — invalid. */
     stm_redundancy_profile p_bogus = { .kind = 99, .mirror_n = 0 };
-    STM_ASSERT_EQ(stm_sync_create(pool, a, make_wk(), &p_bogus, &s), STM_EINVAL);
+    STM_ASSERT_EQ(stm_sync_create(pool, a, make_wk(), &p_bogus, 0, &s), STM_EINVAL);
 
     /* RS/LRC — STM_ENOTSUPPORTED, not STM_EINVAL. */
     stm_redundancy_profile p_rs = { .kind = STM_RED_RS, .mirror_n = 0 };
-    STM_ASSERT_EQ(stm_sync_create(pool, a, make_wk(), &p_rs, &s),
+    STM_ASSERT_EQ(stm_sync_create(pool, a, make_wk(), &p_rs, 0, &s),
                   STM_ENOTSUPPORTED);
     stm_redundancy_profile p_lrc = { .kind = STM_RED_LRC, .mirror_n = 0 };
-    STM_ASSERT_EQ(stm_sync_create(pool, a, make_wk(), &p_lrc, &s),
+    STM_ASSERT_EQ(stm_sync_create(pool, a, make_wk(), &p_lrc, 0, &s),
                   STM_ENOTSUPPORTED);
 
     stm_alloc_close(a);
@@ -1069,7 +1072,7 @@ STM_TEST(sync_multi_redundancy_mount_rejects_nonzero_tail_on_none) {
                                      (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));
     stm_sync_close(s);
     stm_alloc_close(a);
@@ -1147,11 +1150,12 @@ static void close_multi_allocs(stm_alloc *allocs[NDEV])
  * profile. Attaches allocs 1..NDEV-1 to sync. Returns handles via
  * out params; setup_mirror_pool commits an initial UB as well.
  */
-static void mirror_pool_unsaved(uint8_t mn, const char *tag,
-                                stm_bdev *bds_out[NDEV],
-                                stm_alloc *allocs_out[NDEV],
-                                stm_pool **pool_out,
-                                stm_sync **sync_out)
+static void mirror_pool_unsaved_of(uint8_t mn, stm_aead_mode cipher,
+                                   const char *tag,
+                                   stm_bdev *bds_out[NDEV],
+                                   stm_alloc *allocs_out[NDEV],
+                                   stm_pool **pool_out,
+                                   stm_sync **sync_out)
 {
     make_paths(tag);
     open_multi_allocs(bds_out, allocs_out);
@@ -1160,7 +1164,7 @@ static void mirror_pool_unsaved(uint8_t mn, const char *tag,
 
     stm_redundancy_profile prof = { .kind = STM_RED_MIRROR, .mirror_n = mn };
     STM_ASSERT_OK(stm_sync_create(*pool_out, allocs_out[0], make_wk(),
-                                     &prof, sync_out));
+                                     &prof, cipher, sync_out));
 
     /* Attach additional allocs. Primary (device 0) is already set
      * by stm_sync_create. */
@@ -1168,6 +1172,16 @@ static void mirror_pool_unsaved(uint8_t mn, const char *tag,
         STM_ASSERT_OK(stm_sync_attach_alloc(*sync_out, (uint16_t)i,
                                               allocs_out[i]));
     }
+}
+
+static void mirror_pool_unsaved(uint8_t mn, const char *tag,
+                                stm_bdev *bds_out[NDEV],
+                                stm_alloc *allocs_out[NDEV],
+                                stm_pool **pool_out,
+                                stm_sync **sync_out)
+{
+    mirror_pool_unsaved_of(mn, STM_AEAD_INVALID, tag, bds_out, allocs_out,
+                           pool_out, sync_out);
 }
 
 static void setup_mirror_pool(uint8_t mn, const char *tag,
@@ -1200,6 +1214,55 @@ static void teardown_mirror_pool(stm_bdev *bds[NDEV],
     stm_sync_close(s);
     close_multi_allocs(allocs);
     stm_pool_close(pool);
+    close_bdevs(bds);
+    unlink_paths();
+}
+
+/* The bitmap on each device's medium is the one the commit's trees stand in. A
+ * mount goes over the trees and would mend an older one, but it serves the pool
+ * also when that pass does not come to its end. And each commit gives back what
+ * the one before it freed: the same change made again leaves no more waiting. */
+STM_TEST(sync_multi_a_commit_writes_each_devices_bitmap) {
+    stm_bdev *bds[NDEV];
+    stm_alloc *as[NDEV];
+    stm_pool *pool = NULL;
+    stm_sync *s = NULL;
+    uint64_t held[NDEV], was[NDEV], waits[NDEV] = { 0 };
+    stm_bootstrap_stats st;
+    mirror_pool_unsaved(2, "bitmaps", bds, as, &pool, &s);
+    for (size_t i = 0; i < NDEV; i++) {
+        STM_ASSERT_OK(stm_bootstrap_stats_get(stm_alloc_bootstrap(as[i]), &st));
+        was[i] = st.allocated_nodes;
+    }
+    for (int round = 0; round < 8; round++) {
+        for (size_t i = 0; i < NDEV; i++) {
+            uint64_t p = 0;
+            STM_ASSERT_OK(stm_alloc_reserve(as[i], 4u, 0, &p));
+        }
+        STM_ASSERT_OK(stm_sync_commit(s));
+        for (size_t i = 0; i < NDEV; i++) {
+            STM_ASSERT_OK(stm_bootstrap_stats_get(stm_alloc_bootstrap(as[i]), &st));
+            STM_ASSERT_TRUE(round < 4 || st.pending_nodes == waits[i]);
+            waits[i] = st.pending_nodes;
+        }
+    }
+    STM_ASSERT_TRUE(waits[1] > 0);
+    for (size_t i = 0; i < NDEV; i++) {
+        STM_ASSERT_OK(stm_bootstrap_stats_get(stm_alloc_bootstrap(as[i]), &st));
+        held[i] = st.allocated_nodes;
+        STM_ASSERT_TRUE(held[i] > was[i]);
+    }
+    teardown_mirror_pool_keep(bds, as, pool, s);
+
+    open_bdevs(bds);
+    for (size_t i = 0; i < NDEV; i++) {
+        stm_bootstrap *b = NULL;
+        STM_ASSERT_OK(stm_bootstrap_open(bds[i], &b));
+        STM_ASSERT_OK(stm_bootstrap_stats_get(b, &st));
+        STM_ASSERT_EQ(st.allocated_nodes, held[i]);
+        STM_ASSERT_FALSE(stm_bootstrap_bitmap_unconfirmed(b));
+        stm_bootstrap_close(b);
+    }
     close_bdevs(bds);
     unlink_paths();
 }
@@ -1239,7 +1302,7 @@ STM_TEST(sync_multi_an_attached_device_carries_the_dirty_reservation) {
     stm_pool *pool = make_multi_pool(bds);
     stm_redundancy_profile prof = { .kind = STM_RED_MIRROR, .mirror_n = 2 };
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, as[0], make_wk(), &prof, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, as[0], make_wk(), &prof, 0, &s));
     stm_sync_set_dirty_guard(s, true);
     STM_ASSERT_OK(stm_sync_dirty_reserve(s, 7u));
     uint64_t free1 = stm_alloc_data_free_blocks(as[1]);
@@ -1401,7 +1464,7 @@ STM_TEST(sync_multi_reserve_mirror_refuses_none_profile) {
 
     stm_sync *s = NULL;
     /* NULL profile → NONE. */
-    STM_ASSERT_OK(stm_sync_create(pool, as[0], make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, as[0], make_wk(), NULL, 0, &s));
     for (size_t i = 1; i < NDEV; i++)
         STM_ASSERT_OK(stm_sync_attach_alloc(s, (uint16_t)i, as[i]));
     STM_ASSERT_OK(stm_sync_commit(s));
@@ -1425,7 +1488,7 @@ STM_TEST(sync_multi_attach_alloc_arg_validation) {
 
     stm_redundancy_profile prof = { .kind = STM_RED_MIRROR, .mirror_n = 2 };
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, as[0], make_wk(), &prof, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, as[0], make_wk(), &prof, 0, &s));
 
     /* device_id 0 already attached. */
     STM_ASSERT_ERR(stm_sync_attach_alloc(s, 0, as[1]), STM_EINVAL);
@@ -1533,7 +1596,7 @@ STM_TEST(sync_multi_ub_points_at_alloc_roots) {
                                      (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
 
     uint64_t p = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &p));
@@ -1574,7 +1637,7 @@ STM_TEST(sync_multi_alloc_roots_multi_commit_cycle) {
                                      (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
 
     /* 5 reserve+commit cycles. Each commit frees the prior roots
      * object's node and writes a new one; the remount below reads the
@@ -1636,7 +1699,7 @@ STM_TEST(sync_multi_mount_refuses_v5_ub) {
                                      (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));
 
     stm_sync_close(s);
@@ -1759,8 +1822,7 @@ STM_TEST(sync_multi_set_device_id_refuses_after_reserve) {
     /* Need crypt ctx before reserve; use a throwaway ctx since
      * this test doesn't exercise commit. */
     uint8_t throwaway_key[32] = { 0 };
-    STM_ASSERT_OK(stm_alloc_set_crypt_ctx(a, throwaway_key,
-                                             POOL_UUID, dev_uuid));
+    STM_ASSERT_OK(stm_alloc_set_crypt_ctx(a, T_CX(throwaway_key, POOL_UUID, dev_uuid)));
 
     uint64_t p = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &p));
@@ -2074,7 +2136,7 @@ STM_TEST(sync_multi_add_device_mid_session_survives_remount) {
 
     stm_redundancy_profile prof = { .kind = STM_RED_MIRROR, .mirror_n = 2 };
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a0, make_wk(), &prof, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a0, make_wk(), &prof, 0, &s));
     STM_ASSERT_OK(stm_sync_attach_alloc(s, 1, a1));
 
     /* First commit — 2-device pool. */
@@ -3962,7 +4024,7 @@ STM_TEST(sync_multi_a_device_that_refuses_is_not_a_stale_vote) {
                                      (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                      TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));                       /* gen 1 */
     { uint64_t dp = 0; STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp)); }
     STM_ASSERT_OK(stm_sync_commit(s));                       /* 2, 3 */
@@ -4045,7 +4107,7 @@ STM_TEST(sync_multi_a_newer_builds_uberblock_on_one_device_refuses_the_open) {
                                          (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                          TEST_BOOTSTRAP_BYTES, &a));
         stm_sync *s = NULL;
-        STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+        STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
         STM_ASSERT_OK(stm_sync_commit(s));
         drop_sync(&s);
         drop_alloc(&a);
@@ -4170,7 +4232,7 @@ static void quorum_build(bool dev2_missed)
     STM_ASSERT_OK(stm_alloc_create(bds[0], POOL_UUID, dev_uuid,
                                    TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));                       /* gen 1 */
     uint64_t dp = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
@@ -4311,7 +4373,7 @@ static void primary_cut_leg(size_t cut, const char *tag)
     STM_ASSERT_OK(stm_alloc_create(bds[0], POOL_UUID, dev_uuid,
                                    TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));
     stm_sync_info before;
     STM_ASSERT_OK(stm_sync_info_get(s, &before));
@@ -4439,6 +4501,58 @@ static void grow_dev1_tree(stm_alloc *a1, stm_sync *s)
     uint64_t p = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a1, 1u, 0, &p));
     STM_ASSERT_OK(stm_sync_commit(s));
+}
+
+/* The root of each device's allocator tree, read from that device, opens in
+ * `cipher` with the pool's key. */
+static void each_device_is_sealed_in(stm_aead_mode cipher, stm_sync *s,
+                                     stm_bdev *bds[NDEV], stm_alloc *as[NDEV])
+{
+    static uint8_t node[STM_BTREE_ENGINE_NODE_SIZE];
+    uint8_t key[32];
+    STM_ASSERT_OK(stm_sync_get_dek(s, 0, 0, key));
+    for (size_t i = 0; i < NDEV; i++) {
+        const stm_btree_crypt_ctx cx = {
+            .metadata_key = key, .mode = cipher,
+            .pool_uuid    = { POOL_UUID[0], POOL_UUID[1] },
+            .device_uuid  = { DEV_UUID_LO[i], DEV_UUID_HI },
+        };
+        stm_tree_image_root r;
+        STM_ASSERT_OK(stm_alloc_get_tree_root(as[i], &r));
+        STM_ASSERT_EQ(stm_paddr_device(r.paddr), i);
+        STM_ASSERT_OK(stm_bdev_read(bds[i], stm_paddr_offset(r.paddr) * STM_UB_SIZE,
+                                    node, sizeof node));
+        STM_ASSERT_OK(stm_btree_node_decrypt(&cx, r.paddr, r.gen, node, sizeof node));
+    }
+}
+
+/* Every device's allocator tree is sealed in the pool's cipher, whichever of the two
+ * this machine would choose: the devices attached to a new pool, and those attached
+ * to one opened again. */
+STM_TEST(sync_multi_attached_devices_are_sealed_in_the_pools_cipher) {
+    const stm_aead_mode modes[] = { STM_AEAD_AEGIS256, STM_AEAD_XCHACHA20_SIV };
+    for (size_t m = 0; m < 2u; m++) {
+        stm_bdev *bds[NDEV] = {0};
+        stm_alloc *as[NDEV] = {0};
+        stm_pool *pool = NULL; stm_sync *s = NULL;
+        mirror_pool_unsaved_of(2, modes[m], "att_cipher", bds, as, &pool, &s);
+        STM_ASSERT_OK(stm_sync_commit(s));
+        each_device_is_sealed_in(modes[m], s, bds, as);
+        teardown_mirror_pool_keep(bds, as, pool, s);
+
+        stm_bdev *rb[NDEV] = {0};
+        stm_alloc *ra[NDEV] = {0};
+        stm_pool *rp = NULL; stm_sync *rs = NULL;
+        STM_ASSERT_OK(reopen_from_roster(false, 0, rb, ra, &rp, &rs));
+        for (size_t i = 0; i < NDEV; i++) {
+            uint64_t p = 0;
+            STM_ASSERT_OK(stm_alloc_reserve(ra[i], 4u, 0, &p));
+        }
+        STM_ASSERT_OK(stm_sync_commit(rs));
+        each_device_is_sealed_in(modes[m], rs, rb, ra);
+        close_reopened(rb, ra, rp, rs);
+        unlink_paths();
+    }
 }
 
 /* Vote 153 (o1c round 2 F3 (b)): device 1's allocator opens on the older
@@ -4589,7 +4703,7 @@ STM_TEST(sync_multi_a_device_removes_left_alone_keeps_the_strict_scan) {
     open_multi_allocs(bds, as);
     stm_pool *pool = make_multi_pool(bds);
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, as[0], make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, as[0], make_wk(), NULL, 0, &s));
     for (size_t i = 1; i < NDEV; i++)
         STM_ASSERT_OK(stm_sync_attach_alloc(s, (uint16_t)i, as[i]));
     STM_ASSERT_OK(stm_sync_commit(s));
@@ -4739,7 +4853,7 @@ static void q4_leg(int x, int c, bool orphan, bool reuse, int torn,
     STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES,
                                    &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));                             /* 1 */
     uint64_t dp = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
@@ -4906,7 +5020,7 @@ static void t3_leg(int x, unsigned claimed, unsigned moved, bool commit,
     STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES,
                                    &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));                             /* 1 */
     uint64_t dp = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
@@ -5424,7 +5538,7 @@ static void rr_leg(const char *tag, int mode)
     STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES,
                                    &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));                             /* 1 */
     uint64_t dp = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
@@ -5504,7 +5618,7 @@ static void rr_res_leg(const char *tag)
     STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES,
                                    &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));                             /* 1 */
     uint64_t dp = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
@@ -5588,7 +5702,7 @@ static void rr_add_leg(const char *tag)
     STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES,
                                    &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));                             /* 1 */
     uint64_t dp = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
@@ -5650,7 +5764,7 @@ static void rr_open_leg(const char *tag)
     STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES,
                                    &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));                             /* 1 */
     uint64_t dp = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
@@ -5714,7 +5828,7 @@ STM_TEST(sync_multi_a_retry_with_nothing_changed_writes_the_same_final) {
         STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du,
                                        TEST_BOOTSTRAP_BYTES, &a));
         stm_sync *s = NULL;
-        STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+        STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, 0, &s));
         STM_ASSERT_OK(stm_sync_commit(s));                         /* 1 */
         uint64_t dp = 0;
         STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
@@ -5888,7 +6002,7 @@ static void ej_build(const char *tag, stm_bdev *b[Q4])
     STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES,
                                    &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));                             /* 1 */
     uint64_t dp = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
@@ -6158,7 +6272,7 @@ STM_TEST(sync_multi_open_steps_down_no_lower_than_the_ring_holds) {
                                        (uint64_t[]){ DEV_UUID_LO[0], DEV_UUID_HI },
                                        TEST_BOOTSTRAP_BYTES, &a));
         stm_sync *s = NULL;
-        STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+        STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
         STM_ASSERT_OK(stm_sync_commit(s));                         /* 1 */
         stm_sync_info si;
         STM_ASSERT_OK(stm_sync_info_get(s, &si));
@@ -6272,7 +6386,7 @@ static void rw_leg(const char *tag, int mode, bool pending, bool add)
     STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES,
                                    &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));                             /* 1 */
     uint64_t dp = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
@@ -6427,7 +6541,7 @@ static void rw_rejoin_leg(const char *tag)
     STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES,
                                    &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));                             /* 1 */
     uint64_t dp = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
@@ -6479,7 +6593,7 @@ static void rw_replace_leg(const char *tag)
     STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES,
                                    &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));                             /* 1 */
     uint64_t dp = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
@@ -6542,7 +6656,7 @@ static void rw_fresh_leg(const char *tag, bool add)
     STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES,
                                    &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_ERR(rq_commit_failing(s, b, 0xEu), STM_EQUORUM);
     stm_sync_info si;
     STM_ASSERT_OK(stm_sync_info_get(s, &si));
@@ -6650,7 +6764,7 @@ static void poison_leg(int mode)
     STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES,
                                    &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));                             /* 1 */
     uint64_t dp = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
@@ -6732,7 +6846,7 @@ STM_TEST(sync_multi_scan_roster_counts_a_content_in_its_own_roster) {
         STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du,
                                        TEST_BOOTSTRAP_BYTES, &a));
         stm_sync *s = NULL;
-        STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+        STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, 0, &s));
         STM_ASSERT_OK(stm_sync_commit(s));                         /* 1 */
         uint64_t dp = 0;
         STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &dp));
@@ -6961,7 +7075,7 @@ STM_TEST(sync_multi_degraded_pool_opens_without_a_gone_device) {
     pool = make_multi_pool(bds);
     stm_redundancy_profile prof = { .kind = STM_RED_MIRROR, .mirror_n = 2 };
     s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, as[0], make_wk(), &prof, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, as[0], make_wk(), &prof, 0, &s));
     STM_ASSERT_OK(stm_sync_attach_alloc(s, 1, as[1]));
     STM_ASSERT_OK(stm_sync_commit(s));
     STM_ASSERT_OK(stm_pool_begin_evacuation(pool, 2, 1));
@@ -7014,7 +7128,7 @@ STM_TEST(sync_multi_create_refuses_a_gone_faulted_slot) {
         stm_sync *s = NULL;
         uint64_t w0 = 0;
         for (size_t i = 0; i < NDEV; i++) w0 += total_writes1(bds[i]);
-        stm_status cs = stm_sync_create(p, as[0], make_wk(), &prof, &s);
+        stm_status cs = stm_sync_create(p, as[0], make_wk(), &prof, 0, &s);
         uint64_t w1 = 0;
         for (size_t i = 0; i < NDEV; i++) w1 += total_writes1(bds[i]);
         stm_dev_identity id;
@@ -7342,7 +7456,7 @@ static stm_status add_third(stm_bdev *bds[NDEV], unsigned fail)
     }
     stm_redundancy_profile prof = { .kind = STM_RED_MIRROR, .mirror_n = 2 };
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a[0], make_wk(), &prof, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a[0], make_wk(), &prof, 0, &s));
     STM_ASSERT_OK(stm_sync_attach_alloc(s, 1, a[1]));
     STM_ASSERT_OK(stm_sync_commit(s));
     stm_pool_device add_dev = {
@@ -7477,7 +7591,7 @@ static void scan_rm_leg(int mode)
     }
     stm_redundancy_profile prof = { .kind = STM_RED_MIRROR, .mirror_n = 2 };
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a[0], make_wk(), &prof, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a[0], make_wk(), &prof, 0, &s));
     STM_ASSERT_OK(stm_sync_attach_alloc(s, 1, a[1]));
     STM_ASSERT_OK(stm_sync_commit(s));
     stm_pool_device add_dev = {
@@ -7574,7 +7688,7 @@ static void scan_rm1_leg(int mode)
         STM_ASSERT_OK(stm_alloc_set_device_id(a[i], (uint16_t)i));
     }
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a[0], make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a[0], make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));
     stm_pool_device add_dev = {
         .uuid       = { DEV_UUID_LO[1], DEV_UUID_HI },
@@ -7718,7 +7832,7 @@ STM_TEST(sync_multi_scan_roster_passes_over_a_disk_a_failed_add_left) {
         STM_ASSERT_OK(stm_alloc_set_device_id(a[i], (uint16_t)i));
     }
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(pool, a[0], make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a[0], make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));
     stm_pool_device add_dev = {
         .uuid       = { DEV_UUID_LO[1], DEV_UUID_HI },
@@ -7906,7 +8020,7 @@ static stm_bdev *other_pool_device(const char *path)
     stm_alloc *a = NULL;
     STM_ASSERT_OK(stm_alloc_create(b, other, du, TEST_BOOTSTRAP_BYTES, &a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(p, a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));
     stm_sync_close(s);
     stm_alloc_close(a);
@@ -8029,7 +8143,7 @@ static stm_sync *v5_sync(size_t nd, stm_bdev *b[], stm_pool **out_p,
     STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES,
                                    out_a));
     stm_sync *s = NULL;
-    STM_ASSERT_OK(stm_sync_create(*out_p, *out_a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(*out_p, *out_a, make_wk(), NULL, 0, &s));
     STM_ASSERT_OK(stm_sync_commit(s));
     return s;
 }
@@ -8444,7 +8558,7 @@ static void fresh_pool3(const char *tag, stm_bdev *b[3], stm_pool_open_opts *o,
     uint64_t du[2] = { 1, DEV_UUID_HI };
     STM_ASSERT_OK(stm_alloc_create(b[0], POOL_UUID, du, TEST_BOOTSTRAP_BYTES,
                                    a));
-    STM_ASSERT_OK(stm_sync_create(*p, *a, make_wk(), NULL, s));
+    STM_ASSERT_OK(stm_sync_create(*p, *a, make_wk(), NULL, 0, s));
 }
 
 /* A pool whose first commit missed device 2: acknowledged at the quorum of
@@ -9743,7 +9857,7 @@ STM_TEST(sync_multi_a_device_that_left_takes_no_replica) {
             open_multi_allocs(bds, as);
             pool = make_multi_pool(bds);
             stm_redundancy_profile prof = { .kind = STM_RED_MIRROR, .mirror_n = 2 };
-            STM_ASSERT_OK(stm_sync_create(pool, as[0], make_wk(), &prof, &s));
+            STM_ASSERT_OK(stm_sync_create(pool, as[0], make_wk(), &prof, 0, &s));
             STM_ASSERT_OK(stm_sync_attach_alloc(s, 2, as[2]));
         } else {
             setup_mirror_pool(2, tag[way], bds, as, &pool, &s);

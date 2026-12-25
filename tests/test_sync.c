@@ -13,6 +13,7 @@
  *     end-to-end (reserves survive mount).
  */
 #include "tharness.h"
+#include "test_cx.h"
 #include <stratum/btree_engine_testing.h>
 #include <stratum/repair_log.h>
 #include <stratum/alloc.h>
@@ -131,13 +132,20 @@ static stm_pool *make_test_pool(stm_bdev *d)
 }
 
 /* Create a fresh pool: stm_alloc_create + stm_pool_open + stm_sync_create. */
-static void make_fresh_pool(stm_bdev *d, stm_alloc **out_a, stm_sync **out_s,
-                              stm_pool **out_p)
+static void make_fresh_pool_of(stm_bdev *d, stm_aead_mode cipher,
+                               stm_alloc **out_a, stm_sync **out_s,
+                               stm_pool **out_p)
 {
     *out_p = make_test_pool(d);
     STM_ASSERT_OK(stm_alloc_create(d, POOL_UUID, DEVICE_UUID,
                                      TEST_BOOTSTRAP_BYTES, out_a));
-    STM_ASSERT_OK(stm_sync_create(*out_p, *out_a, make_wk(), NULL, out_s));
+    STM_ASSERT_OK(stm_sync_create(*out_p, *out_a, make_wk(), NULL, cipher, out_s));
+}
+
+static void make_fresh_pool(stm_bdev *d, stm_alloc **out_a, stm_sync **out_s,
+                              stm_pool **out_p)
+{
+    make_fresh_pool_of(d, STM_AEAD_INVALID, out_a, out_s, out_p);
 }
 
 /* Tear down a pool handle triple. */
@@ -296,14 +304,14 @@ STM_TEST(sync_create_lays_the_device_out_at_its_roster_size) {
     uint64_t w0 = 0, w1 = 0;
     stm_bdev_io_stats(d, &w0, NULL, NULL);
     stm_sync *s0 = NULL;
-    STM_ASSERT_ERR(stm_sync_create(pool, a0, make_wk(), NULL, &s0), STM_EINVAL);
+    STM_ASSERT_ERR(stm_sync_create(pool, a0, make_wk(), NULL, 0, &s0), STM_EINVAL);
     stm_bdev_io_stats(d, &w1, NULL, NULL);
     STM_ASSERT_EQ(w1, w0);
     stm_alloc_close(a0);
     stm_alloc *a = NULL; stm_sync *s = NULL;
     STM_ASSERT_OK(stm_alloc_create(d, POOL_UUID, DEVICE_UUID,
                                      TEST_BOOTSTRAP_BYTES, &a));
-    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, &s));
+    STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, 0, &s));
     uint64_t p = 0;
     STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &p));
     STM_ASSERT_OK(stm_sync_commit(s));
@@ -436,6 +444,69 @@ STM_TEST(sync_open_keeps_a_layout_refusal) {
     stm_pool_close(pool2);
     stm_bdev_close(d);
     unlink(g_tmp_path);
+}
+
+/* The uberblock names what the pool is sealed with, whatever this machine would
+ * choose. A name there is none of is refused, zero as damage; another cipher's opens
+ * nothing. A create refuses such a one before it has written a byte. */
+STM_TEST(sync_a_pool_keeps_the_cipher_it_was_made_with) {
+    static const stm_aead_mode modes[] = { STM_AEAD_AEGIS256, STM_AEAD_XCHACHA20_SIV };
+    for (size_t m = 0; m < 2u; m++) {
+        make_tmp("cipher");
+        stm_bdev *d = open_fresh_device();
+        stm_pool *pool = make_test_pool(d);
+        stm_alloc *a = NULL;
+        stm_sync *s = NULL;
+        STM_ASSERT_OK(stm_alloc_create(d, POOL_UUID, DEVICE_UUID, TEST_BOOTSTRAP_BYTES, &a));
+        static uint8_t before[4096], after[4096];
+        memset(before, 0x77, sizeof before);        /* a create that begins clears it */
+        STM_ASSERT_OK(stm_bdev_write(d, 0, before, sizeof before));
+        STM_ASSERT_ERR(stm_sync_create(pool, a, make_wk(), NULL, (stm_aead_mode)3, &s),
+                       STM_EINVAL);
+        STM_ASSERT_OK(stm_bdev_read(d, 0, after, sizeof after));
+        STM_ASSERT_MEM_EQ(after, before, sizeof before);
+        STM_ASSERT_OK(stm_sync_create(pool, a, make_wk(), NULL, modes[m], &s));
+        STM_ASSERT_EQ(stm_sync_cipher(s), modes[m]);
+        uint64_t p = 0;
+        STM_ASSERT_OK(stm_alloc_reserve(a, 8u, 0, &p));
+        STM_ASSERT_OK(stm_sync_commit(s));
+        teardown(a, s, pool);
+
+        stm_uberblock good;
+        STM_ASSERT_OK(stm_sb_mount_scan(d, &good, NULL, NULL));
+        STM_ASSERT_EQ(good.ub_cipher, (uint8_t)modes[m]);
+        const uint64_t gen = stm_load_le64(good.ub_gen);
+        const struct { uint8_t cipher; stm_status s; } as[] = {
+            { 0, STM_ECORRUPT }, { 3, STM_ENOTSUPPORTED }, { 255, STM_ENOTSUPPORTED },
+            { (uint8_t)modes[1u - m], STM_EBADTAG }, { (uint8_t)modes[m], STM_OK },
+        };
+        for (size_t i = 0; i < sizeof as / sizeof as[0]; i++) {
+            stm_uberblock ub = good;
+            ub.ub_cipher = as[i].cipher;
+            for (uint32_t l = 0; l < STM_LABELS_PER_DEVICE; l++)
+                STM_ASSERT_OK(stm_sb_label_write(d, l, stm_sb_ring_slot_for_gen(gen), &ub));
+            stm_pool *p2 = make_test_pool(d);
+            stm_alloc *a2 = NULL;
+            stm_sync *s2 = NULL;
+            STM_ASSERT_OK(stm_alloc_open_blank(d, &a2));
+            const stm_status got = stm_sync_open(p2, a2, make_wk(), NULL, NULL, &s2);
+            STM_ASSERT_EQ(got, as[i].s);
+            if (got == STM_OK) {
+                STM_ASSERT_EQ(stm_sync_cipher(s2), modes[m]);
+                STM_ASSERT_OK(stm_alloc_reserve(a2, 8u, 0, &p));
+                STM_ASSERT_OK(stm_sync_commit(s2));
+                teardown(a2, s2, p2);
+                STM_ASSERT_OK(stm_sb_mount_scan(d, &ub, NULL, NULL));
+                STM_ASSERT_EQ(ub.ub_cipher, (uint8_t)modes[m]);
+                STM_ASSERT(stm_load_le64(ub.ub_gen) > gen);
+            } else {
+                stm_alloc_close(a2);
+                stm_pool_close(p2);
+            }
+        }
+        stm_bdev_close(d);
+        unlink(g_tmp_path);
+    }
 }
 
 STM_TEST(sync_mount_gen_bump) {
@@ -1413,7 +1484,8 @@ STM_TEST(sync_every_tree_has_its_own_number) {
         { "keys",        ub_root(&keys.ks_root, keys.ks_root_gen),
           STM_TREE_IMAGE_ID_KEYSCHEMA },
     };
-    stm_btree_crypt_ctx sealed = { .metadata_key = stm_sync_metadata_key(s) };
+    stm_btree_crypt_ctx sealed = { .metadata_key = stm_sync_metadata_key(s),
+                                   .mode = stm_sync_cipher(s) };
     const stm_btree_crypt_ctx plain = { .plain = true };
     memcpy(sealed.pool_uuid, POOL_UUID, sizeof sealed.pool_uuid);
     memcpy(sealed.device_uuid, DEVICE_UUID, sizeof sealed.device_uuid);
@@ -2237,6 +2309,69 @@ STM_TEST(sync_cf4b_inject_fail_then_retry) {
     unlink(g_tmp_path);
 }
 
+/* The same with a change for every tree and a dataset's engine open: whichever
+ * tree the device failed at, the engines are let go, and the next commit on the
+ * same handle takes them all. */
+STM_TEST(sync_a_commit_that_failed_at_any_tree_is_made_again) {
+    enum { MOST = 120 };
+    make_tmp("any_tree");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+    make_fresh_pool(d, &a, &s, &pool);
+    STM_ASSERT_OK(stm_sync_commit(s));
+
+    static uint64_t ino[MOST];
+    uint32_t k = 0, lost = 0;
+    for (bool failed = true; failed; k++) {
+        STM_ASSERT(k < MOST);
+        const uint8_t hash[STM_CAS_HASH_LEN] = { 0x21, (uint8_t)k };
+        uint64_t snap = 0, block = 0;
+        char name[16];
+        snprintf(name, sizeof name, "s%u", k);
+        STM_ASSERT_OK(stm_inode_alloc(stm_sync_inode_index(s), 1, 0100644, 1000,
+                                      1000, &ino[k]));
+        STM_ASSERT_OK(stm_snapshot_create(stm_sync_snapshot_index(s), 1, name, 0,
+                                          0, NULL, 0, &snap));
+        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &block));
+        STM_ASSERT_OK(stm_cas_insert(stm_sync_cas_index(s), hash, &block, 1,
+                                     4096, 0));
+
+        stm_bdev_inject_fail_after(d, (int64_t)k + 1);
+        stm_status cs = stm_sync_commit(s);
+        stm_bdev_inject_fail_after(d, 0);
+        failed = cs != STM_OK;
+        if (!failed) break;
+        cs = stm_sync_commit(s);
+        if (cs != STM_OK) {
+            if (cs != STM_EIO) stm_test_info("operation %u: %s", k + 1u, stm_strerror(cs));
+            STM_ASSERT_ERR(cs, STM_EIO);            /* the barrier */
+            lost++;
+            stm_bdev_flush_loss_known(d);
+            STM_ASSERT_OK(stm_sync_commit(s));
+        }
+    }
+    stm_test_info("%u operations", k);
+    STM_ASSERT_EQ(lost, 1u);
+    STM_ASSERT_TRUE(k > 8u);
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+
+    d = open_fresh_device();
+    STM_ASSERT_OK(stm_alloc_open_blank(d, &a));
+    pool = make_test_pool(d);
+    STM_ASSERT_OK(stm_sync_open(pool, a, make_wk(), NULL, NULL, &s));
+    for (uint32_t i = 0; i <= k; i++) {
+        const uint8_t hash[STM_CAS_HASH_LEN] = { 0x21, (uint8_t)i };
+        struct stm_inode_value v = { 0 };
+        stm_cas_record c;
+        STM_ASSERT_OK(stm_inode_lookup(stm_sync_inode_index(s), 1, ino[i], &v));
+        STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(s), hash, &c));
+    }
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
 
 typedef struct {
     uint64_t at[512];           /* where the device was written */
@@ -2337,13 +2472,12 @@ static uint64_t tree_number(stm_bdev *d, const stm_btree_crypt_ctx *cx,
     return stm_load_le64(id);
 }
 
-/* Each tree a mount finds by the uberblock carries a number of its own, so that
- * the root of one is refused as another's. */
-STM_TEST(sync_each_tree_is_sealed_under_its_own_number) {
+static void each_tree_is_sealed(stm_aead_mode cipher)
+{
     make_tmp("tree_number");
     stm_bdev *d = open_fresh_device();
     stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
-    make_fresh_pool(d, &a, &s, &pool);
+    make_fresh_pool_of(d, cipher, &a, &s, &pool);
     STM_ASSERT_OK(stm_sync_commit(s));
     static stm_uberblock ub;
     stm_ub_key_schema_hdr ks;
@@ -2352,7 +2486,7 @@ STM_TEST(sync_each_tree_is_sealed_under_its_own_number) {
 
     uint8_t key[32];
     STM_ASSERT_OK(stm_sync_get_dek(s, 0, 0, key));
-    stm_btree_crypt_ctx cx = { .metadata_key = key };
+    stm_btree_crypt_ctx cx = { .metadata_key = key, .mode = cipher };
     for (int i = 0; i < 2; i++) {
         cx.pool_uuid[i]   = stm_load_le64(ub.ub_pool_uuid[i]);
         cx.device_uuid[i] = stm_load_le64(ub.ub_device_uuid[i]);
@@ -2383,12 +2517,21 @@ STM_TEST(sync_each_tree_is_sealed_under_its_own_number) {
     unlink(g_tmp_path);
 }
 
-/* An uberblock names six trees (the allocators' are named by one of them), and
- * the node each root names is one of the generation it says. One that names none, or a wrong one, is
- * refused; it has a checksum of its own that is right, and the merkle root holds
- * the roots' checksums alone. */
+/* Each tree a mount finds by the uberblock carries a number of its own, so that
+ * the root of one is refused as another's; and each is sealed in the pool's
+ * cipher, whichever of the two this machine would choose. */
+STM_TEST(sync_each_tree_is_sealed_under_its_own_number) {
+    each_tree_is_sealed(STM_AEAD_AEGIS256);
+    each_tree_is_sealed(STM_AEAD_XCHACHA20_SIV);
+}
+
+/* An uberblock names six trees (the allocators' are named by one of them), each
+ * by a pointer of a kind of its own, and the node each root names is one of the
+ * generation it says. A root that names none, one of another kind, or one of
+ * another generation is refused; the uberblock has a checksum of its own that is
+ * right, and the merkle root holds the roots' checksums alone. */
 STM_TEST(sync_open_refuses_a_root_that_names_no_tree) {
-    enum { ROOTS = 6, GEN = ROOTS, WHOLE, LEGS };
+    enum { ROOTS = 6, KIND = ROOTS, GEN = KIND + ROOTS, WHOLE, LEGS };
     for (int leg = 0; leg < LEGS; leg++) {
         make_tmp("no_tree");
         stm_bdev *d = open_fresh_device();
@@ -2405,7 +2548,8 @@ STM_TEST(sync_open_refuses_a_root_that_names_no_tree) {
             &ub.ub_alloc_root, &ub.ub_main_root, &ub.ub_snap_root,
             &ub.ub_cas_index_root, &ub.ub_repair_log_root, &ks.ks_root,
         };
-        if (leg < ROOTS) root[leg]->bp_paddr = stm_store_le64(0);
+        if (leg < KIND) root[leg]->bp_paddr = stm_store_le64(0);
+        else if (leg < GEN) root[leg - KIND]->bp_kind = STM_BPTR_KIND_EXTENT;
         /* The key schema's nodes are plain: no seal holds their generation. */
         if (leg == GEN)
             ks.ks_root_gen = stm_store_le64(stm_load_le64(ks.ks_root_gen) + 2u);
@@ -2424,6 +2568,81 @@ STM_TEST(sync_open_refuses_a_root_that_names_no_tree) {
         stm_bdev_close(d);
         unlink(g_tmp_path);
     }
+}
+
+/* Something of its own in each of the trees that a mount finds by the uberblock,
+ * for the next commit. */
+typedef struct { uint64_t child, kid, block; uint8_t hash[STM_CAS_HASH_LEN]; } each_tree;
+
+static each_tree put_in_each_tree(stm_alloc *a, stm_sync *s)
+{
+    each_tree t = { .hash = { 0x17 } };
+    uint64_t snap = 0, seq = 0;
+    STM_ASSERT_OK(stm_dataset_create_child(stm_sync_dataset_index(s), 1, "c",
+                                           &t.child));
+    STM_ASSERT_OK(stm_sync_add_dataset_key(s, t.child, make_wk(), NULL, &t.kid));
+    STM_ASSERT_OK(stm_snapshot_create(stm_sync_snapshot_index(s), 1, "s", 0, 0,
+                                      NULL, 0, &snap));
+    STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &t.block));
+    STM_ASSERT_OK(stm_cas_insert(stm_sync_cas_index(s), t.hash, &t.block, 1, 4096,
+                                 0));
+    const stm_repair_log_entry ev = {
+        .timestamp_ns = 1, .target_paddr = t.block, .source_paddr = t.block,
+        .target_replica_idx = 1, .type = STM_REPAIR_TYPE_IO_ERR,
+        .result = STM_REPAIR_RESULT_OK_VERIFIED,
+    };
+    STM_ASSERT_OK(stm_repair_log_index_emit(stm_sync_repair_log_index(s), &ev,
+                                            &seq));
+    return t;
+}
+
+static void is_in_each_tree(stm_sync *s, const each_tree *t)
+{
+    stm_cas_record r;
+    uint8_t dek[32];
+    size_t snaps = 0;
+    STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(s), t->hash, &r));
+    STM_ASSERT_OK(stm_sync_get_dek(s, t->child, t->kid, dek));
+    STM_ASSERT_EQ(stm_repair_log_index_count(stm_sync_repair_log_index(s)), 1u);
+    STM_ASSERT_OK(stm_snapshot_count(stm_sync_snapshot_index(s), &snaps));
+    STM_ASSERT_EQ(snaps, 1u);
+}
+
+/* A mount that ran out of memory says so, whichever tree it was reading: called
+ * corrupt, a sound pool would be given up. With memory it is as it was. */
+STM_TEST(sync_open_without_memory_calls_nothing_corrupt) {
+    make_tmp("no_memory");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+    make_fresh_pool(d, &a, &s, &pool);
+    STM_ASSERT_OK(stm_sync_commit(s));
+    const each_tree t = put_in_each_tree(a, s);
+    STM_ASSERT_OK(stm_sync_commit(s));
+    teardown(a, s, pool);
+
+    int64_t refused = 0;
+    for (stm_status st = STM_ENOMEM; st != STM_OK; refused++) {
+        STM_ASSERT(refused < 200);
+        pool = make_test_pool(d);
+        s = NULL;
+        stm_tree_image_fail_alloc_for_test(refused);
+        STM_ASSERT_OK(stm_alloc_open_blank(d, &a));
+        st = stm_sync_open(pool, a, make_wk(), NULL, NULL, &s);
+        stm_tree_image_fail_alloc_for_test(-1);
+        if (st == STM_OK) break;
+        if (st != STM_ENOMEM)
+            stm_test_info("allocation %d: %s", (int)refused, stm_strerror(st));
+        STM_ASSERT_EQ(st, STM_ENOMEM);
+        stm_alloc_close(a);
+        stm_pool_close(pool);
+    }
+    stm_test_info("%d allocations", (int)refused);
+    /* Five lists of records, and the places of each tree's nodes. */
+    STM_ASSERT(refused >= 10);
+    is_in_each_tree(s, &t);
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
 }
 
 typedef struct { uint32_t calls, fail_at; } finalize_nth;
@@ -2447,24 +2666,7 @@ STM_TEST(sync_a_tree_that_cannot_take_its_last_step_wedges) {
         stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
         make_fresh_pool(d, &a, &s, &pool);
         STM_ASSERT_OK(stm_sync_commit(s));
-        uint64_t snap = 0, block = 0, child = 0, kid = 0;
-        const uint8_t hash[STM_CAS_HASH_LEN] = { 0x17 };
-        STM_ASSERT_OK(stm_dataset_create_child(stm_sync_dataset_index(s), 1, "c",
-                                               &child));
-        STM_ASSERT_OK(stm_sync_add_dataset_key(s, child, make_wk(), NULL, &kid));
-        STM_ASSERT_OK(stm_snapshot_create(stm_sync_snapshot_index(s), 1, "s", 0, 0,
-                                          NULL, 0, &snap));
-        STM_ASSERT_OK(stm_alloc_reserve(a, 4u, 0, &block));
-        STM_ASSERT_OK(stm_cas_insert(stm_sync_cas_index(s), hash, &block, 1, 4096,
-                                     0));
-        const stm_repair_log_entry ev = {
-            .timestamp_ns = 1, .target_paddr = block, .source_paddr = block,
-            .target_replica_idx = 1, .type = STM_REPAIR_TYPE_IO_ERR,
-            .result = STM_REPAIR_RESULT_OK_VERIFIED,
-        };
-        uint64_t seq = 0;
-        STM_ASSERT_OK(stm_repair_log_index_emit(stm_sync_repair_log_index(s), &ev,
-                                                &seq));
+        const each_tree t = put_in_each_tree(a, s);
 
         finalize_nth f = { .fail_at = failed + 1u };
         stm_btree_engine_set_finalize_hook_for_test(finalize_fails_once, &f);
@@ -2484,11 +2686,7 @@ STM_TEST(sync_a_tree_that_cannot_take_its_last_step_wedges) {
         stm_alloc *a2 = NULL; stm_sync *s2 = NULL;
         STM_ASSERT_OK(stm_alloc_open_blank(d, &a2));
         STM_ASSERT_OK(stm_sync_open(pool2, a2, make_wk(), NULL, NULL, &s2));
-        stm_cas_record r;
-        uint8_t dek[32];
-        STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(s2), hash, &r));
-        STM_ASSERT_OK(stm_sync_get_dek(s2, child, kid, dek));
-        STM_ASSERT_EQ(stm_repair_log_index_count(stm_sync_repair_log_index(s2)), 1u);
+        is_in_each_tree(s2, &t);
         teardown(a2, s2, pool2);
         stm_bdev_close(d);
         unlink(g_tmp_path);
@@ -2554,6 +2752,44 @@ STM_TEST(sync_a_change_reads_the_records_it_drops) {
     STM_ASSERT_TRUE(read <= 8u);
     stm_extent_set_walk_hook_for_test(NULL, NULL);
     STM_ASSERT_EQ(stm_alloc_accel_builds_for_test(a), built);
+    teardown(a, s, pool);
+    stm_bdev_close(d);
+    unlink(g_tmp_path);
+}
+
+/* A truncate inside a cold record takes one reference from its chunk, as one record
+ * goes: another file with the same bytes keeps them. */
+STM_TEST(sync_a_truncate_inside_a_cold_record_takes_one_reference) {
+    enum { LEN = 65536 };
+    static uint8_t buf[LEN], got[LEN];
+    for (size_t i = 0; i < LEN; i++) buf[i] = (uint8_t)(i * 31u + i / 251u);
+    make_tmp("cutcold");
+    stm_bdev *d = open_fresh_device();
+    stm_alloc *a = NULL; stm_sync *s = NULL; stm_pool *pool = NULL;
+    make_fresh_pool(d, &a, &s, &pool);
+    for (uint64_t ino = 7; ino <= 8u; ino++)
+        STM_ASSERT_OK(stm_sync_write_extent(s, 1u, ino, 0u, buf, LEN));
+    STM_ASSERT_OK(stm_sync_commit(s));
+    for (uint64_t ino = 7; ino <= 8u; ino++)
+        STM_ASSERT_OK(stm_sync_migrate_to_cold(s, 1u, ino));
+    stm_extent_record r = {0};
+    stm_cas_record    c = {0};
+    STM_ASSERT_OK(stm_extent_lookup_at(stm_sync_extent_index(s), 1u, 7u, 0u, &r));
+    STM_ASSERT_EQ(r.kind, STM_EXTENT_KIND_COLD);
+    STM_ASSERT_TRUE(r.len > 4096u && r.len <= LEN);
+    STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(s), r.content_hash, &c));
+    STM_ASSERT_EQ(c.refcount, 2u);
+    STM_ASSERT_OK(stm_sync_truncate(s, 1u, 7u, 4096u, NULL));
+    STM_ASSERT_OK(stm_cas_lookup(stm_sync_cas_index(s), r.content_hash, &c));
+    STM_ASSERT_EQ(c.refcount, 1u);
+    STM_ASSERT_OK(stm_sync_commit(s));
+    size_t n = 0;
+    STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 7u, 0u, got, 4096u, &n));
+    STM_ASSERT_EQ(n, (size_t)4096);
+    STM_ASSERT_MEM_EQ(got, buf, 4096u);
+    STM_ASSERT_OK(stm_sync_read_extent(s, 1u, 8u, 0u, got, r.len, &n));
+    STM_ASSERT_EQ(n, (size_t)r.len);
+    STM_ASSERT_MEM_EQ(got, buf, r.len);
     teardown(a, s, pool);
     stm_bdev_close(d);
     unlink(g_tmp_path);

@@ -42,10 +42,6 @@ option(STM_WERROR         "Treat warnings as errors"              ON)
 option(STRATUM_BUILD_TESTING_HOOKS
     "Compile test-only API hooks (e.g. stm_snapshot_create_for_test)" ON)
 
-set(STM_AEAD_DEFAULT "auto" CACHE STRING
-    "Default AEAD: aegis256 | xchacha20-siv | auto")
-set_property(CACHE STM_AEAD_DEFAULT PROPERTY STRINGS aegis256 xchacha20-siv auto)
-
 # ---------------------------------------------------------------------------
 # Platform detection — must run before warnings/sanitizer setup so feature-
 # test macros and fortify gating can consult STM_PLATFORM_*.
@@ -336,7 +332,6 @@ message(STATUS "  Sanitizer      : ${STM_SANITIZE}")
 message(STATUS "  io_uring       : ${STM_ENABLE_IOURING}")
 message(STATUS "  libaio         : ${STM_ENABLE_LIBAIO}")
 message(STATUS "  PQ (liboqs)    : ${STM_ENABLE_PQ}")
-message(STATUS "  AEAD default   : ${STM_AEAD_DEFAULT}")
 message(STATUS "  Coverage       : ${STM_COVERAGE}")
 message(STATUS "  Werror         : ${STM_WERROR}")
 message(STATUS "  Tests          : ${STM_BUILD_TESTS}")

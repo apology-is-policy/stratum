@@ -669,6 +669,13 @@ STM_TEST(fs_the_reserve_holds_a_clones_destroy_whatever_it_drops) {
                   "clone", (unsigned long long)most, (unsigned long long)reserve,
                   (unsigned long long)plain);
     STM_ASSERT_TRUE(plain < most);
+    /* The claim that makes the first clone leaves the next that much. */
+    const stm_sync_store_growth first = {
+        .datasets = 1u, .clones = 1u, .snapshot_edits = 1u, .keys = 1u,
+    };
+    stm_sync_store_price made;
+    stm_sync_meta_price(&z, &first, &made);
+    STM_ASSERT_TRUE(stm_fs_deletes_reserve_over_for_test(fs, &made.after) >= most);
     STM_ASSERT_OK(stm_fs_destroy_dataset(fs, clone, NULL));
     STM_ASSERT_OK(stm_sync_meta_stores(stm_fs_sync_for_test(fs), &z));
     STM_ASSERT_EQ(z.clones, 0u);

@@ -21,6 +21,7 @@
  *   - argument validation + the oversize-entry bound
  */
 #include "tharness.h"
+#include "test_cx.h"
 #include <stratum/btree_engine.h>
 #include <stratum/btree_engine_testing.h>
 #include <stratum/hash.h>          /* stm_blake3 — for the corrupt-tree forges */
@@ -237,6 +238,7 @@ static stm_btree_crypt_ctx test_cx(void)
     stm_btree_crypt_ctx cx = { 0 };
     if (stm_crypto_init() != STM_OK) abort();
     cx.metadata_key  = g_test_key;
+    cx.mode = t_mode();
     cx.pool_uuid[0]  = UINT64_C(0xA1A2A3A4A5A6A7A8);
     cx.pool_uuid[1]  = UINT64_C(0xB1B2B3B4B5B6B7B8);
     cx.device_uuid[0] = UINT64_C(0xC1C2C3C4C5C6C7C8);

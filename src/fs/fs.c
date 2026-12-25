@@ -2354,6 +2354,9 @@ stm_status stm_fs_format(const char *path, stm_fs_format_opts *opts)
     if (!opts->keyfile_path) return STM_EINVAL;
     /* stm_pool_open refuses a zero device uuid: asked before anything is written. */
     if (opts->device_uuid[0] == 0 && opts->device_uuid[1] == 0) return STM_EINVAL;
+    /* So does stm_sync_create a cipher there is none of. */
+    if (opts->cipher != STM_AEAD_INVALID && stm_aead_tag_len(opts->cipher) == 0)
+        return STM_EINVAL;
 
     /* Load wrap keys up-front so an unreadable keyfile fails BEFORE
      * we touch the pool device. SWISS-4m: passphrase-aware variant
@@ -2427,7 +2430,7 @@ stm_status stm_fs_format(const char *path, stm_fs_format_opts *opts)
     if (s != STM_OK) { stm_alloc_close(a); stm_bdev_close(d); stm_hybrid_keys_wipe(&wk); return s; }
 
     stm_sync *sync = NULL;
-    s = stm_sync_create(pool, a, &wk, NULL, &sync);
+    s = stm_sync_create(pool, a, &wk, NULL, opts->cipher, &sync);
     if (s != STM_OK) { stm_pool_close(pool); stm_alloc_close(a); stm_bdev_close(d); stm_hybrid_keys_wipe(&wk); return s; }
 
     /* TLY-A1: bind the pool_serial BEFORE the first commit so it
@@ -6970,6 +6973,32 @@ void stm_fs_deletes_reserve_for_test(stm_fs *fs, uint64_t *reserve,
     *reserve = fs_admit_reserve(fs, &p.after);
     *avail   = fs->admit_avail;
     pthread_mutex_unlock(&fs->admit_mu);
+}
+
+uint64_t stm_fs_admit_least_for_test(stm_fs *fs, const stm_sync_store_growth *g,
+                                     uint64_t nodes, uint64_t frag, bool growing,
+                                     uint64_t *runs)
+{
+    if (!fs || !g || !runs) return 0;
+    const fs_admit_trees t = { .nodes = nodes };
+    pthread_mutex_lock(&fs->admit_mu);
+    const uint64_t avail = fs->admit_avail, freed = fs->admit_freed;
+    const uint64_t pieces = fs->admit_frag;
+    *runs = fs->admit_runs;
+    fs->admit_freed = 0;
+    fs->admit_frag  = frag;
+    uint64_t least = 0, most = UINT64_MAX;
+    while (least < most) {
+        const uint64_t mid = least + (most - least) / 2u;
+        fs->admit_avail = mid;
+        if (fs_admit_fits(fs, g, &t, growing)) most = mid;
+        else least = mid + 1u;
+    }
+    fs->admit_avail = avail;
+    fs->admit_freed = freed;
+    fs->admit_frag  = pieces;
+    pthread_mutex_unlock(&fs->admit_mu);
+    return least;
 }
 
 uint64_t stm_fs_deletes_reserve_over_for_test(stm_fs *fs,
@@ -18892,6 +18921,7 @@ stm_status stm_fs_stats_get(const stm_fs *fs, stm_fs_stats *out)
     out->wedged    = atomic_load_explicit(&fs->wedged, memory_order_acquire);
     stm_snapshot_index *lists_idx = stm_sync_snapshot_index(fs->sync);
     out->lists_unverified = lists_idx && stm_snapshot_index_boot_lists_unverified(lists_idx);
+    out->cipher = stm_sync_cipher(fs->sync);
 
     return STM_OK;
 }

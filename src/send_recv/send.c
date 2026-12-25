@@ -876,8 +876,7 @@ static stm_status read_decrypt_extent_plaintext(stm_send_handle *h,
                                                    const send_extent_meta *m,
                                                    uint8_t *out_plain)
 {
-    /* AEGIS-256 hardcoded — matches stm_sync_write_extent. */
-    stm_aead_mode mode = STM_AEAD_AEGIS256;
+    const stm_aead_mode mode = stm_sync_cipher(h->sync);
     size_t tag_len = stm_aead_tag_len(mode);
     if (tag_len == 0) return STM_EINVAL;
 
@@ -970,7 +969,7 @@ static stm_status read_decrypt_cold_chunk(stm_send_handle *h,
     if (n_replicas == 0
         || n_replicas > STM_CAS_MAX_REPLICAS) return STM_ECORRUPT;
 
-    stm_aead_mode mode = STM_AEAD_AEGIS256;
+    const stm_aead_mode mode = stm_sync_cipher(h->sync);
     size_t tag_len = stm_aead_tag_len(mode);
     if (tag_len == 0) return STM_EINVAL;
 
@@ -1017,10 +1016,9 @@ static stm_status read_decrypt_cold_chunk(stm_send_handle *h,
         if (rs != STM_OK) { last_err = rs; continue; }
 
         size_t pt_out = 0;
-        stm_status ds = stm_aead_decrypt(mode, mkey, nonce,
-                                            cad_packed, STM_AD_CAS_PACKED_LEN,
-                                            cbuf, total,
-                                            out_plain, &pt_out);
+        stm_status ds = stm_unseal(mode, mkey, nonce,
+                                   cad_packed, STM_AD_CAS_PACKED_LEN,
+                                   cbuf, total, out_plain, &pt_out);
         if (ds == STM_OK) {
             if (pt_out != len) { last_err = STM_ECORRUPT; continue; }
             free(cbuf);

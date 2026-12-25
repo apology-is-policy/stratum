@@ -34,7 +34,8 @@ extern "C" {
 /* AEAD                                                                       */
 /* ========================================================================= */
 
-/* AEAD mode discriminator (stored per-dataset, ARCHITECTURE §7.5.3). */
+/* AEAD mode discriminator: a pool's is in its uberblock (ub_cipher), a keyfile's
+ * in its header. */
 typedef enum {
     STM_AEAD_INVALID        = 0,
     STM_AEAD_AEGIS256       = 1,
@@ -75,15 +76,23 @@ size_t stm_aead_tag_len(stm_aead_mode m);
 
 size_t stm_aead_key_len(stm_aead_mode m);
 
+/* The mode's name, "aegis256" or "xchacha20-siv"; "invalid" for any other. */
+const char *stm_aead_name(stm_aead_mode m);
+
+/* The mode of that name, STM_AEAD_INVALID when there is none. */
+stm_aead_mode stm_aead_by_name(const char *name);
+
 /*
  * Auto-detect: returns AEGIS-256 if the running CPU has AES-NI (x86) or
- * ARMv8 crypto extensions, XChaCha20-SIV otherwise.
+ * ARMv8 crypto extensions, XChaCha20-SIV otherwise. After stm_crypto_init. In a
+ * build with the test hooks STM_TEST_CIPHER names the answer in its place.
  */
 stm_aead_mode stm_aead_autodetect(void);
 
 /*
  * Encrypt `pt` into `ct_and_tag`. The output buffer must be at least
- * `pt_len + stm_aead_tag_len(mode)` bytes; the tag is appended to the ciphertext.
+ * `pt_len + stm_aead_tag_len(mode)` bytes: the ciphertext and the tag behind it,
+ * but for XChaCha20-SIV the tag first.
  *
  * `nonce` is STM_AEAD_NONCE_LEN bytes; caller guarantees global uniqueness
  * for the lifetime of `key`.
@@ -104,7 +113,8 @@ stm_status stm_aead_encrypt(stm_aead_mode mode,
 
 /*
  * Decrypt `ct_and_tag` (length `ct_and_tag_len`, must be ≥ TAG_LEN) into
- * `pt`. On tag-verify failure returns STM_EBADTAG and does NOT write plaintext.
+ * `pt`, which must not overlap it. STM_EBADTAG when it does not verify; `pt` then
+ * holds nothing of it. Takes no memory.
  */
 STM_MUST_USE
 stm_status stm_aead_decrypt(stm_aead_mode mode,
@@ -114,6 +124,32 @@ stm_status stm_aead_decrypt(stm_aead_mode mode,
                             const void *ct_and_tag, size_t ct_and_tag_len,
                             void       *pt,
                             size_t     *out_pt_len);
+
+/*
+ * What a pool's metadata and data are sealed with, and the only way they are. The
+ * pool names one mode for all of it, and each of its keys is 32 bytes: AEGIS-256
+ * takes the key itself, XChaCha20-SIV two keys derived from it (HKDF-SHA256 under a
+ * label of the mode's), so that no key serves two ciphers.
+ *
+ * In either mode `out` gets the ciphertext, pt_len bytes, and the tag behind it,
+ * stm_aead_tag_len(mode) bytes. `out` and `pt` must not overlap. STM_EINVAL for a mode
+ * there is none of.
+ */
+STM_MUST_USE
+stm_status stm_seal(stm_aead_mode mode, const uint8_t key[32],
+                    const uint8_t nonce[STM_AEAD_NONCE_LEN],
+                    const void *ad, size_t ad_len,
+                    const void *pt, size_t pt_len,
+                    void *out, size_t *out_len);
+
+/* The way back; STM_EBADTAG when it does not verify, `pt` then holds nothing of it.
+ * It takes no memory: a refusal is never the machine's. */
+STM_MUST_USE
+stm_status stm_unseal(stm_aead_mode mode, const uint8_t key[32],
+                      const uint8_t nonce[STM_AEAD_NONCE_LEN],
+                      const void *ad, size_t ad_len,
+                      const void *sealed, size_t sealed_len,
+                      void *pt, size_t *out_pt_len);
 
 /* ========================================================================= */
 /* KDF                                                                        */

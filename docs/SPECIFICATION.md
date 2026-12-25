@@ -35,8 +35,8 @@ in the code, not measurements.
 **What is unusual about Stratum:**
 
 - **Encryption is the format, not an option.** There is no unencrypted mode. Every data extent and
-  every metadata tree node except two small plaintext structures is sealed with AEGIS-256, using a
-  32-byte authentication tag. Names, sizes, owners, the shape of the trees and the extent maps are
+  every metadata tree node except the key schema's is sealed, with AEGIS-256 or, on a machine
+  without AES instructions, XChaCha20-SIV. Names, sizes, owners, the shape of the trees and the extent maps are
   not visible to someone holding only the disk.
 - **Integrity and encryption compose.** Parent pointers carry a BLAKE3 hash of the child's
   ciphertext, forming a Merkle tree over metadata. Deferred frees and per-node generations exist so
@@ -66,7 +66,7 @@ in the code, not measurements.
 | Feature | Status | Limits |
 |---|---|---|
 | Copy-on-write with atomic commit | Available | Whole-pool commit; two device barriers per commit |
-| AEAD encryption of data and metadata | Available | AEGIS-256 fixed; no cipher choice |
+| AEAD encryption of data and metadata | Available | AEGIS-256 or XChaCha20-SIV, one for the whole pool, chosen when it is made |
 | Merkle-chained metadata | Available | Stops at the extent record; root is unkeyed (section 8) |
 | Snapshots, readable through `.snaps` | Available | A dead list holds 256 entries, past which space leaks (section 10) |
 | Rollback | Available | Destroys newer snapshots, as ZFS does |
@@ -435,12 +435,14 @@ over ciphertext in a filesystem with no plaintext metadata trees, rather than th
 | Purpose | Primitive | Parameters |
 |---|---|---|
 | Metadata nodes, data extents, CAS chunks | AEGIS-256 (libsodium 1.0.19 or later) | 32-byte key, 32-byte nonce, 32-byte tag |
+| The same, in a pool made for a machine without AES instructions | XChaCha20 with an HMAC-SHA256 synthetic IV, over libsodium | Two subkeys by HKDF-SHA256 of a 32-byte key, 32-byte nonce, 16-byte tag |
 | Key wrap | X25519 + ML-KEM-768, HKDF-SHA256, XChaCha20-Poly1305 | 1,192-byte blob per 32-byte key |
 | Passphrase | Argon2id | t=2, 64 MiB, p=1, the only preset used |
 | Hashes | BLAKE3-256 | Vendored, unkeyed |
 
-**No cipher choice.** An XChaCha20-SIV primitive exists in `src/crypto`, and a passphrase-sealed keyfile's header may name it. No data or
-metadata path uses it, and the build option `STM_AEAD_DEFAULT` only prints a status line.
+**One cipher a pool.** `stratum-mkfs --cipher aegis256|xchacha20-siv|auto` chooses it for good; `auto`, the default, looks at the machine that
+makes the pool. The uberblock names it, a mount refuses a name it does not know, and `/ctl`'s `state` shows it. A dataset cannot have another. The
+XChaCha20-SIV construction is this project's own and no published standard; it has had no outside review.
 
 **The nonce** is `paddr || gen || pool_uuid`, derived rather than stored. Per-extent associated data binds the pool, origin dataset,
 inode and offset. So ciphertext cannot be moved to another address, generation, file, dataset or pool. Node associated data binds the
@@ -498,7 +500,7 @@ or move ciphertext or a wrapped key elsewhere.
 3. **Forge a whole pool, given the public wrap key.** The wrap is unauthenticated public-key encryption. Disk authenticity therefore depends on
    keeping that public key secret.
 4. **Force nonce reuse.** Fork one image, by rollback or a plain file copy, and let both histories write: `(paddr, gen)` can repeat with different
-   plaintext under the same key. AEGIS is not misuse-resistant. For this reason, **do not copy a Stratum volume, write to both copies and keep using
+   plaintext under the same key. AEGIS is not misuse-resistant; XChaCha20-SIV is. For this reason, **do not copy a Stratum volume, write to both copies and keep using
    both.** The pool metadata key cannot be rotated.
 5. **Rewrite anything keyless,** the uberblocks and the key schema, and deny service by corruption.
 
@@ -642,7 +644,7 @@ keyfile with Argon2id. **Without `--passphrase-stdin`, the keyfile is plaintext,
 | Mounts as an OS drive | Yes | No; through the manager, `stratum fs`, or v9fs on Linux |
 | Passphrase alone opens it | Yes | No; a keyfile is always required |
 | Change password, backup headers | Yes | No |
-| Ciphers | Choice and cascades, XTS | AEGIS-256 only, authenticated |
+| Ciphers | Choice and cascades, XTS | AEGIS-256 or XChaCha20-SIV, authenticated |
 | Detects tampering of data | No, by its own security model | Yes |
 | Hides which sectors changed | No | No |
 | Snapshots, rollback | Inside a guest filesystem, if any | Yes |
@@ -777,7 +779,7 @@ Sourced from each project's documentation or source on 2026-11-05. "Not found" m
 | | Stratum | OpenZFS | btrfs | bcachefs | APFS |
 |---|---|---|---|---|---|
 | Native encryption | Always on | Optional, per dataset [Z-props] | None in documents read; fscrypt series posted, merge not confirmed [B-status][B-lwnfs] | Whole filesystem, at format [BC-pop] | Optional [A-feat] |
-| Cipher | AEGIS-256 | AES-CCM, AES-GCM [Z-props] | | ChaCha20-Poly1305 [BC-pop] | AES-XTS or CBC [A-feat] |
+| Cipher | AEGIS-256, XChaCha20-SIV | AES-CCM, AES-GCM [Z-props] | | ChaCha20-Poly1305 [BC-pop] | AES-XTS or CBC [A-feat] |
 | Authenticated data | Yes, 256-bit tag | Yes | | Yes, 80-bit MAC default [BC-enc] | Not by XTS (analysis) |
 | Names and sizes visible on disk | No | Dataset names and file sizes visible [Z-key] | | Superblock and node headers only [BC-enc] | Not found |
 | Dedup | Offline, Library, across datasets | Inline; within a dataset and its family when encrypted [Z-key] | Out-of-band tools [B-dedup] | None [BC-faq] | None; clones [A-faq] |

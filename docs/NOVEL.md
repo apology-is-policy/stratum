@@ -89,7 +89,7 @@ The goal is to make `ARCHITECTURE.md` easier to write: each angle becomes a know
 **Why it's novel**: ZFS uses AES-GCM (classical, nonce-reuse-sensitive). bcachefs uses ChaCha20-Poly1305 (classical, same vulnerability). Neither uses SIV modes. No filesystem ships PQ-hybrid wrap keys by default.
 
 **Scope — in**:
-- Data encryption via **XChaCha20-SIV** (Harris et al., 2019, deterministic AEAD) or **AEGIS-256** (CAESAR finalist, also nonce-misuse-resistant). Final choice pending benchmarks.
+- Data encryption via **XChaCha20-SIV** (Harris et al., 2019, deterministic AEAD) or **AEGIS-256** (CAESAR finalist, not nonce-misuse-resistant: its nonces are unique by construction). The pool names one when it is made.
 - Wrap key establishment via **X25519 + ML-KEM-768 hybrid** (RFC 9180 HPKE pattern, adapted for at-rest). Classical security if ML-KEM is broken; PQ security if X25519 is broken; both hold = double security.
 - Per-dataset keys with inheritance (ZFS-style).
 - Key rotation supported (re-wrap, not re-encrypt).

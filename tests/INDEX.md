@@ -109,6 +109,10 @@ following call only inside the walk's own directories (Linux, an older
 glibc). Tests run in place must not leave threads that use their
 directory.
 
+The `check_test_counts` ctest (`tools/check-test-counts.py`) fails when a
+table of the reference gives a suite another number of tests than its source
+has; `--write` puts the numbers right.
+
 The `check_test_tmp` ctest (`tools/check-test-tmp.py`) fails on a string
 literal in `tests/` that starts with `/tmp`; and, in a test script
 (`tests/*.py`, `tests/*.sh`, `tools/test-*`), on a temporary name made in

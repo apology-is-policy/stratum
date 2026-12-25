@@ -28,9 +28,12 @@
 #include <stratum/dirty_buffer.h>
 #include <stratum/types.h>
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define INO_CAP_8MIB    (8u * 1024u * 1024u)
 #define GLOBAL_CAP_64M  (64u * 1024u * 1024u)
@@ -981,6 +984,64 @@ STM_TEST(dbuf_the_charge_factor_scales_the_span)
     stm_dirty_buffer_set_charge_factor(b, 3u);
     STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, 1, 0, 1, pad));
     STM_ASSERT_EQ(stm_dirty_buffer_total_footprint_blocks(b), (uint64_t)4);
+    stm_dirty_buffer_destroy(b);
+}
+
+typedef struct {
+    stm_dirty_buffer *b;
+    atomic_bool       started, drained;
+    bool              early;
+    pthread_t         t;
+} fill_beside;
+
+static stm_status fill_drain_cb(void *user, uint64_t dataset_id, uint64_t ino,
+                                uint64_t off, uint64_t len, const void *data,
+                                const stm_dirty_buffer_drain_view *view,
+                                uint64_t *out_end)
+{
+    (void)dataset_id; (void)ino; (void)off; (void)len; (void)data; (void)view; (void)out_end;
+    atomic_store(&((fill_beside *)user)->drained, true);
+    return STM_OK;
+}
+
+static void *fill_drainer(void *arg)
+{
+    fill_beside *f = arg;
+    atomic_store(&f->started, true);
+    (void)stm_dirty_buffer_drain_all(f->b, fill_drain_cb, f);
+    return NULL;
+}
+
+/* Another thread drains while the fill runs: it gets nowhere before the bytes it
+ * would take are on top of what the fill read. */
+static stm_status fill_beside_a_drain(void *arg)
+{
+    fill_beside *f = arg;
+    const struct timespec ms = { 0, 1000000L };
+    if (pthread_create(&f->t, NULL, fill_drainer, f) != 0) return STM_ENOMEM;
+    while (!atomic_load(&f->started)) (void)nanosleep(&ms, NULL);
+    for (int i = 0; i < 200 && !atomic_load(&f->drained); i++) (void)nanosleep(&ms, NULL);
+    f->early = atomic_load(&f->drained);
+    return STM_OK;
+}
+
+STM_TEST(dbuf_fill_and_overlay_holds_the_drains_off)
+{
+    stm_dirty_buffer *b = NULL;
+    STM_ASSERT_OK(stm_dirty_buffer_create(INO_CAP_8MIB, GLOBAL_CAP_64M, &b));
+    uint8_t in[16], out[32] = {0};
+    memset(in, 0xa5, sizeof in);
+    STM_ASSERT_OK(stm_dirty_buffer_insert(b, 1, 42, 108, sizeof in, in));
+    fill_beside f = { .b = b };
+    STM_ASSERT_OK(stm_dirty_buffer_fill_and_overlay(b, 1, 42, 100, sizeof out, out,
+                                                    fill_beside_a_drain, &f));
+    STM_ASSERT_EQ(pthread_join(f.t, NULL), 0);
+    STM_ASSERT_TRUE(!f.early);
+    STM_ASSERT_TRUE(atomic_load(&f.drained));
+    STM_ASSERT_EQ(memcmp(out + 8, in, sizeof in), 0);
+    STM_ASSERT_EQ(out[7], 0);
+    STM_ASSERT_EQ(out[24], 0);
+    STM_ASSERT_EQ(stm_dirty_buffer_total_bytes(b), (size_t)0);
     stm_dirty_buffer_destroy(b);
 }
 

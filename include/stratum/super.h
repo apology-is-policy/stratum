@@ -573,8 +573,9 @@ extern "C" {
  * v38->v39: the numbers in the keys of the datasets' trees (an inode's, a
  * directory's, a hash probe, an offset) are big-endian, so that a tree holds one
  * file's records, and neighbouring files, side by side, and a lookup at an offset
- * or a page of a listing reads only what is there. No upgrade path (vote 68): a
- * v38 pool is refused and created again.
+ * or a page of a listing reads only what is there. ub_cipher (u8) carved from
+ * `ub_reserved_hdr`: what the whole pool is sealed with, chosen when it is made.
+ * No upgrade path (vote 68): a v38 pool is refused and created again.
  *
  * See `docs/phase-9.7-design.md` section 3.1 / section 3.3 + section 4 + section 5 for the
  * staging. */
@@ -778,7 +779,9 @@ typedef struct {
     le64    ub_roster_hash;                     /*  72 :  8 */
     le16    ub_device_count;                    /*  80 :  2 */
     le16    ub_device_id;                       /*  82 :  2 */
-    uint8_t ub_reserved_hdr[12];                /*  84 : 12 — align to 96 */
+    uint8_t ub_cipher;                          /*  84 :  1 — stm_aead_mode of the
+                                                 * whole pool, chosen at format */
+    uint8_t ub_reserved_hdr[11];                /*  85 : 11 — align to 96 */
 
     /* Metadata roots */
     stm_bptr ub_main_root;                      /*  96 : 64 — main fs tree */

@@ -4,6 +4,7 @@
  * and through a pool's mounts, with more keys than a node holds.
  */
 #include "tharness.h"
+#include "test_cx.h"
 #include "test_fs_common.h"
 
 #include <stratum/alloc.h>
@@ -90,6 +91,33 @@ static stm_status kt_add(stm_keyschema *ks, uint64_t ds)
     return stm_keyschema_insert_wrapped(ks, ds, 0, STM_KS_STATE_CURRENT,
                                           STM_KS_WRAPPER_PASSPHRASE, w,
                                           sizeof w, NULL, 0);
+}
+
+/* The most keys one dataset has, wherever it stands among the others. */
+STM_TEST(ks_most_of_one_counts_a_datasets_keys)
+{
+    static const uint64_t more[4][3] = { { 0, 0, 0 }, { 3, 0, 1 }, { 0, 4, 2 }, { 1, 0, 5 } };
+    uint8_t w[KT_WRAPPED];
+    kt_env e;
+    kt_begin(&e, "kt_most");
+    STM_ASSERT_EQ(stm_keyschema_most_of_one(e.ks), (size_t)0);
+    for (uint64_t ds = 1; ds <= 3u; ds++) STM_ASSERT_OK(kt_add(e.ks, ds));
+    uint64_t has[3] = { 1, 1, 1 };
+    for (size_t k = 0; k < 4u; k++) {
+        uint64_t most = 0;
+        for (uint64_t i = 0; i < 3u; i++) {
+            for (uint64_t n = 0; n < more[k][i]; n++) {
+                uint64_t old = 0;
+                kt_blob(i + 1u, has[i], w, sizeof w);
+                STM_ASSERT_OK(stm_keyschema_rotate(e.ks, i + 1u, has[i]++,
+                                                   STM_KS_WRAPPER_PASSPHRASE, w,
+                                                   sizeof w, NULL, 0, &old));
+            }
+            if (has[i] > most) most = has[i];
+        }
+        STM_ASSERT_EQ(stm_keyschema_most_of_one(e.ks), (size_t)most);
+    }
+    kt_end(&e);
 }
 
 /* A commit of the schema alone; when it lands, every entry is compared with the
@@ -562,7 +590,7 @@ static stm_status kt_forge(kt_env *e, kt_forged *f, uint64_t id, size_t *out_cou
     stm_tree_image im;
     stm_btree_crypt_ctx cx = { .plain = true };
     if (id == 0)            /* the schema's own number, but sealed */
-        cx = (stm_btree_crypt_ctx){ .metadata_key = key };
+        cx = (stm_btree_crypt_ctx){ .metadata_key = key, .mode = t_mode() };
     stm_tree_image_init(&im, &KT_FORGED, f,
                         id ? id : STM_TREE_IMAGE_ID_KEYSCHEMA);
     stm_tree_image_place(&im, e->boot, e->d, 0, &cx);
@@ -638,7 +666,7 @@ static void kt_pool_open(kt_pool *k, bool fresh)
     if (fresh) {
         STM_ASSERT_OK(stm_alloc_create(k->d, KT_POOL, KT_DEV,
                                          TEST_BOOTSTRAP_BYTES, &k->a));
-        STM_ASSERT_OK(stm_sync_create(k->p, k->a, &g_kt_wk, NULL, &k->s));
+        STM_ASSERT_OK(stm_sync_create(k->p, k->a, &g_kt_wk, NULL, 0, &k->s));
     } else {
         STM_ASSERT_OK(stm_alloc_open_blank(k->d, &k->a));
         STM_ASSERT_OK(stm_sync_open(k->p, k->a, &g_kt_wk, NULL, NULL, &k->s));

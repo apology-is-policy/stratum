@@ -236,7 +236,7 @@ static stm_status ks_reserve(stm_keyschema *ks)
 {
     if (ks->count < ks->cap) return STM_OK;
     size_t cap = ks->cap ? ks->cap * 2u : 16u;
-    ks_entry **v = realloc(ks->v, cap * sizeof *v);
+    ks_entry **v = stm_tree_image_realloc(ks->v, cap * sizeof *v);
     if (!v) return STM_ENOMEM;
     ks->v   = v;
     ks->cap = cap;

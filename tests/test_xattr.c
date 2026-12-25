@@ -32,12 +32,14 @@
  * now in the dataset_index + per-dataset engines.
  */
 #include "tharness.h"
+#include "test_cx.h"
 
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
 #include <stratum/btree_engine.h>
 #include <stratum/crypto.h>
 #include <stratum/dataset.h>
+#include <stratum/metakey.h>
 #include <stratum/xattr.h>
 #include <stratum/super.h>
 #include <stratum/types.h>
@@ -106,9 +108,7 @@ static stm_xattr_index *xa_test_idx(void) {
     STM_ASSERT_OK(stm_dataset_index_create(/*current_txg=*/0, &xa_g_fx_ds_idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(xa_g_fx_ds_idx,
                                                   xa_g_fx_bdev, xa_g_fx_boot));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(xa_g_fx_ds_idx, XA_KEY,
-                                                    XA_POOL_UUID,
-                                                    XA_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(xa_g_fx_ds_idx, T_CX(XA_KEY, XA_POOL_UUID, XA_DEVICE_UUID)));
 
     /* Pre-create datasets id 2..XA_DS_ROSTER_MAX as siblings of root.
      * Each stm_dataset_create_child returns a monotonic id; we discard
@@ -1072,6 +1072,54 @@ STM_TEST(xattr_an_unreadable_slot_behind_ends_the_trims) {
     STM_ASSERT_EQ(bwx_slot(idx, 100, BWX_H),      STM_XATTR_SLOT_TOMBSTONE);
     STM_ASSERT_EQ(bwx_records(idx, 100), (size_t)2);
     STM_ASSERT_EQ(stm_xattr_trims_abandoned_for_test(idx), (uint64_t)0);
+    xa_test_idx_close(idx);
+}
+
+typedef struct {
+    uint64_t ino[8], probe[8];
+    size_t   n;
+} xa_raw;
+
+static int xa_raw_cb(const void *k, size_t klen, const void *v, size_t vlen, void *ctx)
+{
+    xa_raw *r = ctx;
+    const uint8_t *b = k;
+    (void)v;
+    (void)vlen;
+    if (klen != STM_XATTR_RECORD_KEY_BYTES || r->n == 8u) return 1;
+    r->ino[r->n] = r->probe[r->n] = 0;
+    for (size_t i = 1; i <= 8u; i++) {
+        r->ino[r->n]   = r->ino[r->n] << 8 | b[i];
+        r->probe[r->n] = r->probe[r->n] << 8 | b[8u + i];
+    }
+    r->n++;
+    return 0;
+}
+
+/* The numbers in a key stand with their high byte first (xattr.h), so the tree has a
+ * file's attributes side by side, and the files in the order of their numbers. */
+STM_TEST(xattr_keys_stand_in_the_order_of_their_numbers) {
+    static const uint64_t inos[4] = { 65536, 2, 256, 1 }, want[4] = { 1, 2, 256, 65536 };
+    stm_xattr_index *idx = xa_test_idx();
+    stm_xattr_force_hash_for_test(idx, true, 0x01ffu);
+    for (size_t i = 0; i < 4u; i++) {
+        bwx_set(idx, inos[i], "user.a");
+        bwx_set(idx, inos[i], "user.b");
+    }
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_dataset_index_get_engine(xa_g_fx_ds_idx, 1, &eng));
+    uint8_t lo[STM_XATTR_RECORD_KEY_BYTES], hi[STM_XATTR_RECORD_KEY_BYTES];
+    memset(lo, 0x00, sizeof lo);
+    memset(hi, 0xff, sizeof hi);
+    lo[0] = hi[0] = STM_METAKEY_KIND_XATTR;
+    xa_raw r = { .n = 0 };
+    STM_ASSERT_OK(stm_btree_engine_scan_range(eng, lo, sizeof lo, hi, sizeof hi,
+                                              xa_raw_cb, &r));
+    STM_ASSERT_EQ(r.n, (size_t)8);
+    for (size_t i = 0; i < r.n; i++) {
+        STM_ASSERT_EQ(r.ino[i], want[i / 2u]);
+        STM_ASSERT_EQ(r.probe[i], (uint64_t)0x01ffu + i % 2u);
+    }
     xa_test_idx_close(idx);
 }
 

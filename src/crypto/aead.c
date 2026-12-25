@@ -9,6 +9,8 @@
 #include "aead_internal.h"
 
 #include <sodium.h>
+#include <stdlib.h>
+#include <string.h>
 
 size_t stm_aead_key_len(stm_aead_mode m)
 {
@@ -30,6 +32,24 @@ size_t stm_aead_tag_len(stm_aead_mode m)
     }
 }
 
+const char *stm_aead_name(stm_aead_mode m)
+{
+    switch (m) {
+    case STM_AEAD_AEGIS256:       return "aegis256";
+    case STM_AEAD_XCHACHA20_SIV:  return "xchacha20-siv";
+    case STM_AEAD_INVALID:
+    default:                      return "invalid";
+    }
+}
+
+stm_aead_mode stm_aead_by_name(const char *name)
+{
+    static const stm_aead_mode modes[] = { STM_AEAD_AEGIS256, STM_AEAD_XCHACHA20_SIV };
+    for (size_t i = 0; name && i < sizeof modes / sizeof modes[0]; i++)
+        if (strcmp(name, stm_aead_name(modes[i])) == 0) return modes[i];
+    return STM_AEAD_INVALID;
+}
+
 /*
  * AEAD autodetect. On x86-64 with AES-NI or ARMv8 with crypto extensions,
  * AEGIS-256 is strongly preferred (hardware AES + efficient round structure).
@@ -40,6 +60,15 @@ size_t stm_aead_tag_len(stm_aead_mode m)
  */
 stm_aead_mode stm_aead_autodetect(void)
 {
+#ifdef STRATUM_BUILD_TESTING_HOOKS
+    /* A run of the suites in the cipher this machine would not choose. */
+    const char *want = getenv("STM_TEST_CIPHER");
+    if (want && *want) {
+        stm_aead_mode m = stm_aead_by_name(want);
+        if (m == STM_AEAD_INVALID) abort();      /* a misspelt run tests nothing */
+        return m;
+    }
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
     if (sodium_runtime_has_aesni()) return STM_AEAD_AEGIS256;
 #elif defined(__aarch64__)

@@ -13,6 +13,7 @@
  */
 
 #include "tharness.h"
+#include "test_cx.h"
 
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
@@ -38,6 +39,7 @@ static stm_btree_crypt_ctx rl_cx(void)
 {
     return (stm_btree_crypt_ctx){
         .metadata_key = RL_KEY,
+        .mode         = t_mode(),
         .pool_uuid    = { POOL_UUID[0], POOL_UUID[1] },
         .device_uuid  = { DEVICE_UUID[0], DEVICE_UUID[1] },
     };
@@ -400,6 +402,23 @@ STM_TEST(repair_log_refuses_a_counter_set_back) {
     STM_ASSERT_OK(stm_repair_log_index_load(e.rl, &e.named, 3));
     rl_holds(&e, 3);
     STM_ASSERT_ERR(stm_repair_log_index_load(e.rl, &e.named, 3), STM_EINVAL);
+    rl_end(&e);
+}
+
+/* What was refused is not this log's tree: a commit after it writes the log's own
+ * events and no other. */
+STM_TEST(repair_log_that_refused_a_tree_is_an_empty_one) {
+    rl_env e;
+    rl_begin(&e, "refused");
+    for (uint64_t i = 0; i < 3u; i++) rl_emit(&e, i);
+    STM_ASSERT_TRUE(rl_commit(&e));
+    e.next_seq = 1u;
+    STM_ASSERT_ERR(rl_mount(&e), STM_ECORRUPT);
+    rl_emit(&e, 0);
+    STM_ASSERT_TRUE(rl_commit(&e));
+    STM_ASSERT_EQ(e.next_seq, 1u);
+    STM_ASSERT_OK(rl_mount(&e));
+    rl_holds(&e, 1);
     rl_end(&e);
 }
 

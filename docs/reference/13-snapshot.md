@@ -489,7 +489,7 @@ stm_status stm_snapshot_collect_newer     (idx, dataset_id,
 
 ```c
 stm_status stm_snapshot_index_set_storage    (idx, bdev_0, boot_0);
-stm_status stm_snapshot_index_set_crypt_ctx  (idx, key, pool_uuid, dev_uuid_0);
+stm_status stm_snapshot_index_set_crypt_ctx  (idx, cx);   // key, cipher, uuids
 stm_status stm_snapshot_index_load           (idx, *root);
 stm_status stm_snapshot_index_flush          (idx, target_gen, *out_root);
 stm_status stm_snapshot_index_finalize       (idx);
@@ -633,7 +633,7 @@ length checks are defense-in-depth against gross encoding drift.
 
 ### Crypt + Merkle
 
-Same envelope as the dataset tree: AEGIS-256 under `metadata_key`,
+Same envelope as the dataset tree: the pool's cipher under `metadata_key`,
 nonce `paddr || gen || pool_uuid`, AD `pool_uuid || device_uuid_0`.
 Merkle chain via BLAKE3 over node ciphertext, rooted at
 `ub_snap_root.bp_csum` and folded into `ub_merkle_root`.
@@ -709,7 +709,7 @@ its bytes are whole. The count is in the bootstrap stats as restored_nodes.
 
 | Suite | Count | Coverage |
 |---|---|---|
-| `test_snapshot` | 65 | Lifecycle (create / delete / hold / release w/ all error paths); concurrent stress on per-dataset + same-dataset chains; SnapIdMonotonic / BirthTxgMonotonic / HoldPreventsDelete / TreeRootImmutable / ChainTxgOrdered / ChainAcyclic; persist roundtrip including persisted holds + ABSENT slots; idempotent commit; tamper detection (csum/key); next_id + current_txg seeding from on-disk + UB; **dead-list lifecycle** (overwrite no-snap → caller frees; overwrite with-snap → appended to most-recent; cross-dataset isolation; cap at STM_SNAP_DEAD_LIST_MAX → ENOSPC; duplicate paddr → EINVAL (R33 P2); arg validation; delete returns the dead-list and clears the slot; refused delete keeps the dead-list intact; persist roundtrip with non-empty dead-list; idempotent commit byte-identicality with dead-list); **bootstrap-tier dead-list** (9.7-impl-2 — overwrite/count/cap/dup/cross-tier APIs); **9.7-impl-3 tree-root triple** (`snap_create_captures_root_triple` — verbatim capture + NULL-csum⇒zero; `snapshot_persist_tree_root_triple_roundtrip` — triple survives v32 encode/decode); **9.7-impl-4 clear-dead-lists** (`snap_clear_dead_lists_empties_all_three` — paddr/cold/boot lists emptied, snap stays PRESENT, idempotent; `snap_clear_dead_lists_arg_validation`). |
+| `test_snapshot` | 68 | Lifecycle (create / delete / hold / release w/ all error paths); concurrent stress on per-dataset + same-dataset chains; SnapIdMonotonic / BirthTxgMonotonic / HoldPreventsDelete / TreeRootImmutable / ChainTxgOrdered / ChainAcyclic; persist roundtrip including persisted holds + ABSENT slots; idempotent commit; tamper detection (csum/key); next_id + current_txg seeding from on-disk + UB; **dead-list lifecycle** (overwrite no-snap → caller frees; overwrite with-snap → appended to most-recent; cross-dataset isolation; cap at STM_SNAP_DEAD_LIST_MAX → ENOSPC; duplicate paddr → EINVAL (R33 P2); arg validation; delete returns the dead-list and clears the slot; refused delete keeps the dead-list intact; persist roundtrip with non-empty dead-list; idempotent commit byte-identicality with dead-list); **bootstrap-tier dead-list** (9.7-impl-2 — overwrite/count/cap/dup/cross-tier APIs); **9.7-impl-3 tree-root triple** (`snap_create_captures_root_triple` — verbatim capture + NULL-csum⇒zero; `snapshot_persist_tree_root_triple_roundtrip` — triple survives v32 encode/decode); **9.7-impl-4 clear-dead-lists** (`snap_clear_dead_lists_empties_all_three` — paddr/cold/boot lists emptied, snap stays PRESENT, idempotent; `snap_clear_dead_lists_arg_validation`). |
 | `test_sync` | included | Snap-delete cb integration covered through dataset persistence + clone tests (sync_snap_delete_refused_with_clone, sync_clone_state_survives_mount). |
 
 ## Status

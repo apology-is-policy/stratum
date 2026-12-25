@@ -571,14 +571,10 @@ stm_status stm_cas_index_set_storage(stm_cas_index *idx,
 }
 
 stm_status stm_cas_index_set_crypt_ctx(stm_cas_index *idx,
-                                          const uint8_t *metadata_key,
-                                          const uint64_t pool_uuid[2],
-                                          const uint64_t device_uuid_0[2]) {
-    if (!idx || !metadata_key || !pool_uuid || !device_uuid_0) return STM_EINVAL;
+                                       const stm_btree_crypt_ctx *cx) {
+    if (!idx || !stm_btree_crypt_ctx_keyed(cx)) return STM_EINVAL;
     must_lock(&idx->lock);
-    idx->cx = (stm_btree_crypt_ctx){ .metadata_key = metadata_key };
-    memcpy(idx->cx.pool_uuid, pool_uuid, sizeof idx->cx.pool_uuid);
-    memcpy(idx->cx.device_uuid, device_uuid_0, sizeof idx->cx.device_uuid);
+    idx->cx = *cx;
     cas_place_locked(idx);
     must_unlock(&idx->lock);
     return STM_OK;
@@ -641,8 +637,8 @@ static stm_status cas_shadow_append(cas_load_ctx *lc,
                                        const stm_cas_record *r) {
     if (lc->shadow_len == lc->shadow_cap) {
         size_t new_cap = lc->shadow_cap == 0 ? 8 : lc->shadow_cap * 2;
-        stm_cas_record *new_buf = realloc(lc->shadow,
-                                            new_cap * sizeof(stm_cas_record));
+        stm_cas_record *new_buf = stm_tree_image_realloc(
+            lc->shadow, new_cap * sizeof(stm_cas_record));
         if (!new_buf) return STM_ENOMEM;
         lc->shadow     = new_buf;
         lc->shadow_cap = new_cap;

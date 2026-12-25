@@ -11,7 +11,7 @@
  * copy-on-write B+tree: leaves hold sorted (key, value) entries,
  * internal nodes hold sorted pivot keys + child pointers, and the
  * tree nests to arbitrary depth. Each node is one bootstrap-allocator node — 16 KiB — and
- * is AEGIS-256 encrypted with a per-node BLAKE3 Merkle csum
+ * is sealed with the pool's cipher, with a per-node BLAKE3 Merkle csum
  * (btree_store.h).
  *
  * A tree's durable identity is the triple (root_paddr, root_gen,

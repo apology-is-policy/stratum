@@ -10494,6 +10494,40 @@ STM_TEST(snap_view_readdir_emits_frozen_entries) {
     unlink(g_tmp_path);
 }
 
+/* A whiteout is a mark for whoever stacks directories, who reads it in the live
+ * listing: a snapshot's listing leaves it out. */
+STM_TEST(snap_view_readdir_shows_no_whiteout) {
+    make_tmp("snap_view_whiteout");
+    stm_fs_format_opts fopts = default_format_opts();
+    STM_ASSERT_OK(stm_fs_format(g_tmp_path, &fopts));
+    stm_fs_mount_opts mopts = rw_mount_opts();
+    stm_fs *fs = NULL;
+    STM_ASSERT_OK(stm_fs_mount(g_tmp_path, &mopts, &fs));
+    uint64_t r = 0, ino = 0, snap_id = 0;
+    STM_ASSERT_OK(stm_fs_init_dataset_root(fs, 1, 0755u, 0, 0, &r));
+    STM_ASSERT_OK(stm_fs_create_file(fs, 1, 1, (const uint8_t *)"a", 1,
+                                     0644u, 0, 0, &ino));
+    STM_ASSERT_OK(stm_fs_rename(fs, 1, 1, (const uint8_t *)"a", 1, 1,
+                                (const uint8_t *)"b", 1, STM_FS_RENAME_WHITEOUT));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "sw", 2, &snap_id));
+
+    stm_fs_dirent_entry out[8];
+    size_t got = 0;
+    uint64_t cursor = 0;
+    STM_ASSERT_OK(stm_fs_readdir(fs, 1, 1, 1, STM_FS_READDIR_FLAG_NO_DOTS, &cursor,
+                                 out, 8, &got));
+    STM_ASSERT_EQ(got, (size_t)2);                        /* the live one: both */
+    cursor = 0;
+    STM_ASSERT_OK(stm_fs_readdir(fs, 1, tfs_synth_encode(snap_id, 1u),
+                                 TFS_SNAPS_PARENT_INO, STM_FS_READDIR_FLAG_NO_DOTS,
+                                 &cursor, out, 8, &got));
+    STM_ASSERT_EQ(got, (size_t)1);
+    STM_ASSERT(out[0].name_len == 1u && out[0].name[0] == 'b');
+    STM_ASSERT_OK(stm_fs_unmount(fs));
+    unlink(g_tmp_path);
+}
+
 /* Inline-file read through a snap-view returns the frozen bytes. The
  * file's inline_data lives inside the inode value, so one frozen-tree
  * inode lookup yields the bytes — no extent walk needed (the EXTENT
@@ -13925,19 +13959,21 @@ STM_TEST(fs_format_refused_leaves_the_old_pool) {
     const uint64_t K = STM_UB_SIZE, M = UINT64_C(1024) * 1024u;
     const uint64_t room = TEST_DEVICE_BYTES - STM_BOOTSTRAP_OFFSET
                         - 2u * (uint64_t)STM_LABEL_SIZE;
-    const struct { uint64_t size, boot; bool zero_dev; stm_status want; } legs[] = {
-        { TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES + 512u, false, STM_EINVAL },
-        { TEST_DEVICE_BYTES, room,                        false, STM_ENOSPC },
-        { TEST_DEVICE_BYTES, room + K,                    false, STM_ENOSPC },
-        { 0,                 room,                        false, STM_ENOSPC },
-        { 32u * M,           32u * M - M - M / 2u,        false, STM_ENOSPC },
-        { TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES,        true,  STM_EINVAL },
+    const struct { uint64_t size, boot; bool zero_dev; stm_status want; int cipher; } legs[] = {
+        { TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES + 512u, false, STM_EINVAL, 0 },
+        { TEST_DEVICE_BYTES, room,                        false, STM_ENOSPC, 0 },
+        { TEST_DEVICE_BYTES, room + K,                    false, STM_ENOSPC, 0 },
+        { 0,                 room,                        false, STM_ENOSPC, 0 },
+        { 32u * M,           32u * M - M - M / 2u,        false, STM_ENOSPC, 0 },
+        { TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES,        true,  STM_EINVAL, 0 },
+        { TEST_DEVICE_BYTES, TEST_BOOTSTRAP_BYTES,        false, STM_EINVAL, 3 },
     };
     for (size_t i = 0; i < sizeof legs / sizeof legs[0]; i++) {
         stm_fs_format_opts o = default_format_opts();
         o.device_size_bytes = legs[i].size;
         o.bootstrap_size_bytes = legs[i].boot;
         o.pool_uuid[0] ^= 0x7777u;
+        o.cipher = (stm_aead_mode)legs[i].cipher;
         if (legs[i].zero_dev) { o.device_uuid[0] = 0; o.device_uuid[1] = 0; }
         /* Taken here: a read-write mount writes. */
         uint64_t len0 = 0;

@@ -24,6 +24,7 @@
  *   --size SIZE     Image size; suffix K/M/G accepted.
  *                   Default: 64M. A disk is formatted whole: --size,
  *                   if given, must be its size.
+ *   --cipher NAME   aegis256, xchacha20-siv or auto (the default).
  *   --keyfile PATH  Path to write the PQ-hybrid keyfile (or, with no
  *                   passphrase, use one already there that is the
  *                   user's alone, or any regular file under
@@ -229,6 +230,9 @@ static void usage(void)
 "  --bootstrap SIZE Bootstrap pool size. Default: a sixteenth of --size, or\n"
 "                   of a disk's own size, no less than 8M and no more than\n"
 "                   256M, rounded down to 4K.\n"
+"  --cipher NAME    What seals the volume, for good: aegis256 (very slow on a\n"
+"                   processor without AES instructions), xchacha20-siv, or\n"
+"                   auto, the default: the one for this machine.\n"
 "  --root-uid N     Owner uid for the dataset root inode (default 0).\n"
 "  --root-gid N     Owner gid for the dataset root inode (default 0).\n"
 "                   N <= 4294967294. Used by Thylacine's host-bake to own\n"
@@ -998,6 +1002,7 @@ int stm_cmd_mkfs_main(int argc, char **argv)
     uint64_t   device_bytes      = DEFAULT_DEVICE_BYTES;
     bool       size_named        = false;
     uint64_t   bootstrap_bytes   = 0;   /* 0 = auto from device_bytes */
+    stm_aead_mode cipher         = STM_AEAD_INVALID;   /* this machine's */
     const char *keyfile_path     = NULL;
     bool       passphrase_stdin  = false;
     bool       force             = false;
@@ -1030,6 +1035,15 @@ int stm_cmd_mkfs_main(int argc, char **argv)
                 return 1;
             }
             bootstrap_bytes = v;
+            i++;
+        } else if (strcmp(argv[i], "--cipher") == 0) {
+            if (i + 1 >= argc) { fputs("--cipher requires an argument\n", stderr); return 1; }
+            cipher = stm_aead_by_name(argv[i + 1]);
+            if (cipher == STM_AEAD_INVALID && strcmp(argv[i + 1], "auto") != 0) {
+                fprintf(stderr, "stratum-mkfs: bad --cipher: %s (aegis256, xchacha20-siv or auto)\n",
+                        argv[i + 1]);
+                return 1;
+            }
             i++;
         } else if (strcmp(argv[i], "--keyfile") == 0) {
             if (i + 1 >= argc) { fputs("--keyfile requires an argument\n", stderr); return 1; }
@@ -1338,6 +1352,7 @@ int stm_cmd_mkfs_main(int argc, char **argv)
         .bootstrap_size_bytes     = bootstrap_bytes,
         .pool_uuid                = { pool_uuid[0],   pool_uuid[1]   },
         .device_uuid              = { device_uuid[0], device_uuid[1] },
+        .cipher                   = cipher,
         .keyfile_path             = key_name,
         .wrap_keys                = &wrap,
         .claimed_fd               = &claim_fd,

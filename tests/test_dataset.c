@@ -20,6 +20,7 @@
  * preconditions documented in dataset.h.
  */
 #include "tharness.h"
+#include "test_cx.h"
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
 #include <stratum/btree.h>
@@ -1543,9 +1544,7 @@ static stm_status dsp_load(stm_dataset_index *idx, uint64_t paddr, uint64_t gen,
 STM_TEST(dataset_persist_set_storage_required_for_commit) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
 
     /* Without storage bound, commit refuses. */
     uint64_t paddr = 0; uint8_t cs[32];
@@ -1581,9 +1580,7 @@ STM_TEST(dataset_persist_commit_load_roundtrip) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(/*current_txg=*/10, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
 
     /* Populate. */
     uint64_t a_id = 0, b_id = 0, c_id = 0;
@@ -1632,10 +1629,9 @@ STM_TEST(dataset_persist_commit_load_roundtrip) {
     dsp_reopen(&d, &b);
     stm_dataset_index *idx2 = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx2));
+    /* The key first this time: either may come first. */
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx2, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, DSP_KEY,
-                                                      DSP_POOL_UUID,
-                                                      DSP_DEVICE_UUID));
     STM_ASSERT_OK(dsp_load(idx2, root_paddr, 1u, root_csum));
 
     /* Count: root + alpha + gamma = 3 (beta destroyed). */
@@ -1703,6 +1699,48 @@ STM_TEST(dataset_persist_commit_load_roundtrip) {
     unlink(dsp_tmp_path);
 }
 
+/* Without the memory to note what changed, the next commit compares every record
+ * with the tree. A destroyed dataset has none, and its slot is still there. */
+STM_TEST(dataset_persist_writes_all_but_the_destroyed) {
+    dsp_make_tmp("all");
+    stm_bdev *d = NULL; stm_bootstrap *b = NULL;
+    dsp_open_fresh(&d, &b);
+    stm_dataset_index *idx = NULL;
+    STM_ASSERT_OK(stm_dataset_index_create(10, &idx));
+    STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
+    uint64_t id[3], paddr = 0;
+    uint8_t csum[32];
+    static const char *const name[3] = { "one", "two", "three" };
+    for (int i = 0; i < 3; i++)
+        STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID, name[i],
+                                               &id[i]));
+    STM_ASSERT_OK(dsp_commit(idx, 1u, &paddr, csum));
+
+    stm_tree_image_fail_alloc_for_test(0);
+    STM_ASSERT_OK(stm_dataset_destroy(idx, id[1]));
+    STM_ASSERT_OK(stm_dataset_rename(idx, id[2], "third"));
+    stm_tree_image_fail_alloc_for_test(-1);
+    STM_ASSERT_OK(dsp_commit(idx, 3u, &paddr, csum));
+    stm_dataset_index_close(idx);
+
+    STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
+    STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
+    STM_ASSERT_OK(dsp_load(idx, paddr, 3u, csum));
+    size_t n = 0;
+    stm_dataset_entry e;
+    STM_ASSERT_OK(stm_dataset_count(idx, &n));
+    STM_ASSERT_EQ(n, (size_t)3);                    /* with the pool's root */
+    STM_ASSERT_ERR(stm_dataset_lookup(idx, id[1], &e), STM_ENOENT);
+    STM_ASSERT_OK(stm_dataset_lookup(idx, id[2], &e));
+    STM_ASSERT_TRUE(e.name_len == 5u && memcmp(e.name, "third", 5) == 0);
+    stm_dataset_index_close(idx);
+    stm_bootstrap_close(b);
+    stm_bdev_close(d);
+    unlink(dsp_tmp_path);
+}
+
 STM_TEST(dataset_persist_commit_idempotent_on_clean) {
     dsp_make_tmp("idem");
     stm_bdev *d = NULL; stm_bootstrap *b = NULL;
@@ -1711,9 +1749,7 @@ STM_TEST(dataset_persist_commit_idempotent_on_clean) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     uint64_t a_id = 0;
     STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID,
                                               "child", &a_id));
@@ -1758,9 +1794,7 @@ STM_TEST(dataset_persist_load_at_wrong_csum_rejected) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     uint64_t a_id = 0;
     STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID,
                                               "alpha", &a_id));
@@ -1775,9 +1809,7 @@ STM_TEST(dataset_persist_load_at_wrong_csum_rejected) {
     stm_dataset_index *idx2 = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx2));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx2, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, DSP_KEY,
-                                                      DSP_POOL_UUID,
-                                                      DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     uint8_t wrong_cs[32];
     memcpy(wrong_cs, cs, 32);
     wrong_cs[0] ^= 0x01;
@@ -1798,9 +1830,7 @@ STM_TEST(dataset_persist_load_at_wrong_key_rejected) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     uint64_t a_id = 0;
     STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID,
                                               "alpha", &a_id));
@@ -1818,9 +1848,7 @@ STM_TEST(dataset_persist_load_at_wrong_key_rejected) {
     uint8_t wrong_key[32];
     memcpy(wrong_key, DSP_KEY, 32);
     wrong_key[0] ^= 0x01;
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, wrong_key,
-                                                      DSP_POOL_UUID,
-                                                      DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, T_CX(wrong_key, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     STM_ASSERT_ERR(dsp_load(idx2, paddr, 1u, cs),
                     STM_EBADTAG);
 
@@ -1838,9 +1866,7 @@ STM_TEST(dataset_persist_load_at_wrong_gen_rejected) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     uint64_t a_id = 0;
     STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID,
                                               "alpha", &a_id));
@@ -1855,9 +1881,7 @@ STM_TEST(dataset_persist_load_at_wrong_gen_rejected) {
     stm_dataset_index *idx2 = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx2));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx2, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, DSP_KEY,
-                                                      DSP_POOL_UUID,
-                                                      DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     /* Wrong gen — AEAD nonce includes gen. */
     STM_ASSERT_ERR(dsp_load(idx2, paddr, /*wrong gen*/ 7u, cs),
                     STM_EBADTAG);
@@ -1880,9 +1904,7 @@ STM_TEST(dataset_persist_current_txg_seeded_from_max_created) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(/*current_txg=*/100, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     /* Create at txg = 101 (auto-bump from current_txg=100). */
     uint64_t a_id = 0;
     STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID,
@@ -1903,9 +1925,7 @@ STM_TEST(dataset_persist_current_txg_seeded_from_max_created) {
     stm_dataset_index *idx2 = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(/*current_txg=*/0, &idx2));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx2, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, DSP_KEY,
-                                                      DSP_POOL_UUID,
-                                                      DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     STM_ASSERT_OK(dsp_load(idx2, paddr, 1u, cs));
 
     /* Post-load current_txg must be ≥ 101 (max created_txg loaded). */
@@ -1934,9 +1954,7 @@ STM_TEST(dataset_persist_next_id_seeded_after_load) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     /* Create three datasets — ids will be 2, 3, 4. */
     uint64_t a, c, e;
     STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID, "a", &a));
@@ -1960,9 +1978,7 @@ STM_TEST(dataset_persist_next_id_seeded_after_load) {
     stm_dataset_index *idx2 = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx2));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx2, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, DSP_KEY,
-                                                      DSP_POOL_UUID,
-                                                      DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     STM_ASSERT_OK(dsp_load(idx2, paddr, 1u, cs));
     uint64_t post_next = 0;
     STM_ASSERT_OK(stm_dataset_index_get_next_id(idx2, &post_next));
@@ -1994,9 +2010,7 @@ STM_TEST(clone_persist_roundtrip) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     /* Two clones of snap 100, one promoted clone, one regular dataset. */
     uint64_t reg = 0, c1 = 0, c2 = 0, c3 = 0;
     STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID,
@@ -2021,9 +2035,7 @@ STM_TEST(clone_persist_roundtrip) {
     stm_dataset_index *idx2 = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx2));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx2, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, DSP_KEY,
-                                                      DSP_POOL_UUID,
-                                                      DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx2, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     STM_ASSERT_OK(dsp_load(idx2, paddr, 1u, cs));
 
     stm_dataset_entry e;
@@ -2089,9 +2101,7 @@ STM_TEST(dataset_engine_get_returns_enoent_on_missing_dataset) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     stm_btree_engine *eng = NULL;
     /* A dataset id that has never been allocated → STM_ENOENT. */
     STM_ASSERT_ERR(stm_dataset_index_get_engine(idx, 9999, &eng), STM_ENOENT);
@@ -2110,9 +2120,7 @@ STM_TEST(dataset_engine_lazy_open_roundtrip) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
 
     /* The root dataset (id=1) was seeded at create time with an all-zero
      * triple → first get_engine creates a fresh engine. */
@@ -2156,9 +2164,7 @@ STM_TEST(dataset_engine_distinct_per_dataset) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
 
     uint64_t child_id = 0;
     STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID,
@@ -2187,9 +2193,7 @@ STM_TEST(dataset_engine_close_drops_handle_next_get_reopens) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
 
     stm_btree_engine *eng_a = NULL;
     STM_ASSERT_OK(stm_dataset_index_get_engine(idx, STM_DATASET_ROOT_ID,
@@ -2226,9 +2230,7 @@ STM_TEST(dataset_engine_close_idempotent_when_unopened) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
 
     /* Engine never opened; close is a no-op STM_OK. */
     STM_ASSERT_OK(stm_dataset_index_close_engine(idx, STM_DATASET_ROOT_ID));
@@ -2252,9 +2254,7 @@ STM_TEST(dataset_engine_destroyed_dataset_returns_enoent) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
 
     uint64_t cid = 0;
     STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID,
@@ -2283,9 +2283,7 @@ STM_TEST(dataset_engine_index_close_releases_all_open_engines) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
 
     /* Three present datasets, all engines opened. */
     uint64_t a = 0, b1 = 0, c = 0;
@@ -2398,9 +2396,7 @@ STM_TEST(dataset_collect_engine_paddrs_empty_triple) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
 
     /* The all-zero "empty dataset" triple — STM_OK, cb never invoked. */
     collect_paddr_ctx cc = {0};
@@ -2474,9 +2470,7 @@ STM_TEST(dataset_scan_engine_range_empty_triple) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
 
     /* The all-zero "empty dataset" triple — STM_OK, cb never invoked. */
     collect_paddr_ctx cc = {0};
@@ -2525,9 +2519,7 @@ STM_TEST(dataset_engine_survives_slot_growth) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
 
     /* Open the ROOT engine while the slot array is at its initial
      * capacity (root = slot 0 of 8) and write through it. */
@@ -2607,9 +2599,7 @@ STM_TEST(dataset_engine_retire_defers_free_across_close_paths) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
 
     uint8_t key[16] = { 0x01, 0,0,0,0,0,0,0,  0,0,0,0,0,0,0,0x42 };
     uint8_t val[8]  = { 1,2,3,4,5,6,7,8 };
@@ -2732,9 +2722,7 @@ STM_TEST(dataset_engine_retire_close_race) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
 
     enum { N_READERS = 2, CLOSE_ITERS = 400 };
     _Atomic(uint32_t) stop = 0u;
@@ -2826,9 +2814,7 @@ STM_TEST(dataset_engine_get_pinned_unpins_while_waiting) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     STM_ASSERT_OK(stm_ebr_init());
     stm_btree_engine *plain = NULL;
     STM_ASSERT_OK(stm_dataset_index_get_engine(idx, STM_DATASET_ROOT_ID,
@@ -2961,9 +2947,7 @@ STM_TEST(dataset_engine_commit_runs_without_the_index_lock) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     uint64_t cid = 0;
     STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID,
                                               "child", &cid));
@@ -3025,9 +3009,7 @@ STM_TEST(dataset_finalize_goes_on_past_a_failed_engine) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                     DSP_POOL_UUID,
-                                                     DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     uint64_t cid = 0;
     STM_ASSERT_OK(stm_dataset_create_child(idx, STM_DATASET_ROOT_ID,
                                               "child", &cid));
@@ -3100,8 +3082,7 @@ STM_TEST(dataset_ids_come_in_order_after_a_load) {
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(10, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY, DSP_POOL_UUID,
-                                                  DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     char name[16];
     for (uint64_t i = 2; i <= 260; i++) {
         uint64_t id = 0;
@@ -3129,9 +3110,7 @@ STM_TEST(dataset_ids_come_in_order_after_a_load) {
         idx = NULL;
         STM_ASSERT_OK(stm_dataset_index_create(0, &idx));
         STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-        STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY,
-                                                      DSP_POOL_UUID,
-                                                      DSP_DEVICE_UUID));
+        STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
         STM_ASSERT_OK(dsp_load(idx, paddr, 1u, cs));
     }
     stm_dataset_index_close(idx);
@@ -3206,6 +3185,7 @@ static stm_status dsp_load_forest(dsp_store *st, dsp_forest f,
     stm_btree_crypt_ctx cx;
     memset(&cx, 0, sizeof cx);
     cx.metadata_key = DSP_KEY;
+    cx.mode = t_mode();
     memcpy(cx.pool_uuid, DSP_POOL_UUID, sizeof cx.pool_uuid);
     memcpy(cx.device_uuid, DSP_DEVICE_UUID, sizeof cx.device_uuid);
     stm_tree_image im;
@@ -3217,9 +3197,7 @@ static stm_status dsp_load_forest(dsp_store *st, dsp_forest f,
     stm_tree_image_close(&im);
     STM_ASSERT_OK(stm_dataset_index_create(0, out_idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(*out_idx, st->d, st->b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(*out_idx, DSP_KEY,
-                                                  DSP_POOL_UUID,
-                                                  DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(*out_idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     return stm_dataset_index_load(*out_idx, &root);
 }
 
@@ -3312,8 +3290,7 @@ static stm_dataset_index *dsp_index(stm_bdev *d, stm_bootstrap *b)
     stm_dataset_index *idx = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(10, &idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(idx, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, DSP_KEY, DSP_POOL_UUID,
-                                                  DSP_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(idx, T_CX(DSP_KEY, DSP_POOL_UUID, DSP_DEVICE_UUID)));
     return idx;
 }
 

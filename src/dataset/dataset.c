@@ -1554,20 +1554,12 @@ stm_status stm_dataset_index_set_storage(stm_dataset_index *idx,
 }
 
 stm_status stm_dataset_index_set_crypt_ctx(stm_dataset_index *idx,
-                                              const uint8_t *metadata_key,
-                                              const uint64_t pool_uuid[2],
-                                              const uint64_t device_uuid_0[2]) {
-    if (!idx || !metadata_key || !pool_uuid || !device_uuid_0) return STM_EINVAL;
+                                           const stm_btree_crypt_ctx *cx) {
+    if (!idx || !stm_btree_crypt_ctx_keyed(cx)) return STM_EINVAL;
     must_lock(&idx->lock);
-    /* One context for the index's own tree and every dataset's. The
-     * metadata_key pointer is BORROWED from the caller; the uuids are
-     * copied (the source arrays are caller's stack/local at typical
-     * callers — sync_open). TLY-A6 will split this per-dataset. */
-    idx->engine_crypt_ctx.metadata_key    = metadata_key;
-    idx->engine_crypt_ctx.pool_uuid[0]    = pool_uuid[0];
-    idx->engine_crypt_ctx.pool_uuid[1]    = pool_uuid[1];
-    idx->engine_crypt_ctx.device_uuid[0]  = device_uuid_0[0];
-    idx->engine_crypt_ctx.device_uuid[1]  = device_uuid_0[1];
+    /* One context for the index's own tree and every dataset's; the key it
+     * names is BORROWED from the caller. TLY-A6 will split this per-dataset. */
+    idx->engine_crypt_ctx = *cx;
     ds_place_locked(idx);
     must_unlock(&idx->lock);
     return STM_OK;
@@ -2515,8 +2507,8 @@ static void ds_shadow_free(ds_load_ctx *lc) {
 static stm_status ds_shadow_append(ds_load_ctx *lc, const dataset_slot *src) {
     if (lc->shadow_len == lc->shadow_cap) {
         size_t new_cap = lc->shadow_cap == 0 ? 8 : lc->shadow_cap * 2;
-        dataset_slot **new_buf = realloc(lc->shadow_slots,
-                                           new_cap * sizeof(dataset_slot *));
+        dataset_slot **new_buf = stm_tree_image_realloc(
+            lc->shadow_slots, new_cap * sizeof(dataset_slot *));
         if (!new_buf) return STM_ENOMEM;
         lc->shadow_slots = new_buf;
         lc->shadow_cap = new_cap;

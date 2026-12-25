@@ -18,6 +18,7 @@
  * + AdvanceTxg + lifecycle, and the index's tree on the disk.
  */
 #include "tharness.h"
+#include "test_cx.h"
 
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
@@ -507,7 +508,7 @@ static void cd_index(cd_env *e)
 {
     STM_ASSERT_OK(stm_cas_index_create(10, &e->x));
     STM_ASSERT_OK(stm_cas_index_set_storage(e->x, e->d, e->b));
-    STM_ASSERT_OK(stm_cas_index_set_crypt_ctx(e->x, CD_KEY, CD_POOL, CD_DEV));
+    STM_ASSERT_OK(stm_cas_index_set_crypt_ctx(e->x, T_CX(CD_KEY, CD_POOL, CD_DEV)));
 }
 
 static void cd_open(cd_env *e, const char *tag)
@@ -628,7 +629,7 @@ STM_TEST(cas_disk_round_trip) {
     other[31] ^= 1u;
     stm_cas_index_close(e.x);
     cd_index(&e);
-    STM_ASSERT_OK(stm_cas_index_set_crypt_ctx(e.x, other, CD_POOL, CD_DEV));
+    STM_ASSERT_OK(stm_cas_index_set_crypt_ctx(e.x, T_CX(other, CD_POOL, CD_DEV)));
     STM_ASSERT_ERR(stm_cas_index_load(e.x, &e.named), STM_EBADTAG);
     cd_close(&e);
 }
@@ -642,7 +643,7 @@ STM_TEST(cas_disk_all_over_the_tree_there_is) {
     cd_open(&e, "all");
     stm_cas_index_close(e.x);
     STM_ASSERT_OK(stm_cas_index_create(10, &e.x));
-    STM_ASSERT_OK(stm_cas_index_set_crypt_ctx(e.x, CD_KEY, CD_POOL, CD_DEV));
+    STM_ASSERT_OK(stm_cas_index_set_crypt_ctx(e.x, T_CX(CD_KEY, CD_POOL, CD_DEV)));
     STM_ASSERT_OK(stm_cas_index_set_storage(e.x, e.d, e.b));
     static uint8_t h[N][STM_CAS_HASH_LEN];
     stm_tree_image_size z;
@@ -905,7 +906,7 @@ static stm_status cd_load_forged(cd_env *e, const cd_entry *v, size_t n)
         .count = forged_count,
     };
     cd_forgery f = { v, n };
-    stm_btree_crypt_ctx cx = { .metadata_key = CD_KEY };
+    stm_btree_crypt_ctx cx = { .metadata_key = CD_KEY, .mode = t_mode() };
     memcpy(cx.pool_uuid, CD_POOL, sizeof CD_POOL);
     memcpy(cx.device_uuid, CD_DEV, sizeof CD_DEV);
     stm_tree_image im;

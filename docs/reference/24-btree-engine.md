@@ -12,7 +12,7 @@ their dataset, and what lives in memory as an image
 A tree is paddr-addressed: a leaf holds sorted `(key, value)` entries,
 an internal node holds sorted pivot keys plus child pointers, and the
 tree nests to arbitrary depth. Each node is one bootstrap-allocator
-node — 16 KiB — AEGIS-256 encrypted with a per-node BLAKE3 Merkle csum
+node — 16 KiB — sealed with the pool's cipher, with a per-node BLAKE3 Merkle csum
 ([03-btree.md](03-btree.md), "The seal of a node"). A tree's durable
 identity is the triple `(root_paddr, root_gen, root_csum)`.
 
@@ -35,7 +35,7 @@ backed vtable into the three-phase sync — is 9.6-impl-4b..d. See
                   |
             btree_engine            <-- this layer
              /        \
-       btnode codec   btree_store/crypt.c   (node format + AEGIS-256)
+       btnode codec   btree_store/crypt.c   (node format + the seal)
                   |
         stm_btree_store_vtable  (reserve / free / write / read)
                   |
@@ -1022,8 +1022,8 @@ inside the engine's *opaque* value bytes, so the shared `btnode` codec
 is **not** touched and no format version is bumped at impl-3 (the
 version gate moves to 9.6-impl-4, when the engine becomes the pool's
 metadata format). A spilled payload is `real_value_len (le64) ‖ head
-bptr (64)`. A spill block is one 16-KiB engine-node region — AEGIS-256
-encrypted and Merkle-csummed exactly as a tree node, but an
+bptr (64)`. A spill block is one 16-KiB engine-node region — sealed
+and Merkle-csummed exactly as a tree node, but an
 engine-owned plaintext format (magic ‖ chunk_len ‖ flags ‖ next bptr ‖
 value chunk), **not** a `btnode`. A value larger than one block's chunk
 capacity is a forward-linked chain; the leaf indirection points at
@@ -1613,7 +1613,7 @@ corrected write-amp model).
 
 - [x] Paddr-addressed COW B+tree: node cache, dirty-tracking,
       multi-level descent / insert / lookup / byte-balanced split.
-- [x] Per-node AEGIS-256 + BLAKE3 Merkle (16 KiB nodes, parameterized
+- [x] Per-node seal in the pool's cipher + BLAKE3 Merkle (16 KiB nodes, parameterized
       `btnode` codec + `crypt.c`).
 - [x] `open` / `verify` / `scan` / `stats`.
 - [x] **Incremental commit (9.6-impl-2)**: dirty-only bottom-up COW

@@ -26,6 +26,7 @@
  * now in the dataset_index + per-dataset engines.
  */
 #include "tharness.h"
+#include "test_cx.h"
 
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
@@ -102,9 +103,7 @@ static stm_dirent_index *di_test_idx(void) {
     STM_ASSERT_OK(stm_dataset_index_create(/*current_txg=*/0, &di_g_fx_ds_idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(di_g_fx_ds_idx,
                                                   di_g_fx_bdev, di_g_fx_boot));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(di_g_fx_ds_idx, DI_KEY,
-                                                    DI_POOL_UUID,
-                                                    DI_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(di_g_fx_ds_idx, T_CX(DI_KEY, DI_POOL_UUID, DI_DEVICE_UUID)));
 
     /* Pre-create datasets id 2..DI_DS_ROSTER_MAX as siblings of root.
      * Each stm_dataset_create_child returns a monotonic id; we discard
@@ -1684,9 +1683,7 @@ STM_TEST(dirent_attach_dataset_index_refuses_rebind) {
     stm_dataset_index *ds = NULL;
     STM_ASSERT_OK(stm_dataset_index_create(0, &ds));
     STM_ASSERT_OK(stm_dataset_index_set_storage(ds, d, b));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(ds, DI_KEY,
-                                                    DI_POOL_UUID,
-                                                    DI_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(ds, T_CX(DI_KEY, DI_POOL_UUID, DI_DEVICE_UUID)));
 
     stm_dirent_index *idx = stm_dirent_index_create();
     STM_ASSERT_TRUE(idx != NULL);

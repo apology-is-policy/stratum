@@ -169,7 +169,7 @@ stm_status stm_repair_log_index_create(stm_bdev *d, stm_bootstrap *boot,
                                          const stm_btree_crypt_ctx *cx,
                                          stm_repair_log_index **out_rl)
 {
-    if (!d || !boot || !cx || !cx->metadata_key || !out_rl) return STM_EINVAL;
+    if (!d || !boot || !stm_btree_crypt_ctx_keyed(cx) || !out_rl) return STM_EINVAL;
     stm_repair_log_index *rl = calloc(1, sizeof *rl);
     if (!rl) return STM_ENOMEM;
     pthread_mutexattr_t a;
@@ -203,7 +203,7 @@ static stm_status rl_reserve(stm_repair_log_index *rl)
 {
     if (rl->n < rl->cap) return STM_OK;
     size_t cap = rl->cap ? rl->cap * 2u : 16u;
-    stm_repair_log_entry *v = realloc(rl->v, cap * sizeof *v);
+    stm_repair_log_entry *v = stm_tree_image_realloc(rl->v, cap * sizeof *v);
     if (!v) return STM_ENOMEM;
     rl->v   = v;
     rl->cap = cap;

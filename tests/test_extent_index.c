@@ -27,6 +27,7 @@
  * + per-dataset engines.
  */
 #include "tharness.h"
+#include "test_cx.h"
 
 #include <stratum/block.h>
 #include <stratum/bootstrap.h>
@@ -123,9 +124,7 @@ static stm_extent_index *ex_test_idx(uint64_t current_txg) {
     STM_ASSERT_OK(stm_dataset_index_create(/*current_txg=*/0, &ex_g_fx_ds_idx));
     STM_ASSERT_OK(stm_dataset_index_set_storage(ex_g_fx_ds_idx,
                                                   ex_g_fx_bdev, ex_g_fx_boot));
-    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(ex_g_fx_ds_idx, EX_FX_KEY,
-                                                    EX_FX_POOL_UUID,
-                                                    EX_FX_DEVICE_UUID));
+    STM_ASSERT_OK(stm_dataset_index_set_crypt_ctx(ex_g_fx_ds_idx, T_CX(EX_FX_KEY, EX_FX_POOL_UUID, EX_FX_DEVICE_UUID)));
 
     /* Pre-create datasets id 2..EX_FX_DS_ROSTER_MAX as siblings of root. */
     char name_buf[8];
@@ -2508,6 +2507,80 @@ static void ex_psw_case(int pieces)
 STM_TEST(ex_promote_swaps_take_only_the_record_read) {
     ex_psw_case(1);
     ex_psw_case(2);
+}
+
+/* A hole takes each record in it, the one that starts in its last block too. */
+STM_TEST(ex_a_hole_takes_the_record_in_its_last_block) {
+    stm_extent_index *idx = ex_test_idx(0);
+    for (uint64_t i = 0; i < 4u; i++)
+        STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, i * 4096u, 4096, 0x100u + i, 0));
+    uint64_t *dropped = NULL;
+    size_t n = 0;
+    STM_ASSERT_OK(stm_extent_punch_range(idx, 1, 1, 4096, 2u * 4096u, &dropped, &n,
+                                         NULL));
+    STM_ASSERT_EQ(n, (size_t)2);
+    STM_ASSERT_EQ(dropped[0], (uint64_t)0x101);
+    STM_ASSERT_EQ(dropped[1], (uint64_t)0x102);
+    free(dropped);
+    STM_ASSERT_OK(stm_extent_count_for_ino(idx, 1, 1, &n));
+    STM_ASSERT_EQ(n, (size_t)2);
+    stm_extent_record e = {0};
+    STM_ASSERT_ERR(stm_extent_lookup_at(idx, 1, 1, 2u * 4096u, &e), STM_ENOENT);
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, 1, 1, 3u * 4096u, &e));
+    ex_test_idx_close(idx);
+}
+
+/* Records move down only into an empty hole: over one that still holds a record the
+ * shift is refused, and nothing has moved. */
+STM_TEST(ex_a_shift_over_a_record_in_the_hole_is_refused) {
+    stm_extent_index *idx = ex_test_idx(0);
+    STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 4096, 4096, 0x101, 0));
+    STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 2u * 4096u, 4096, 0x102, 0));
+    bool torn = true, moved = true;
+    stm_extent_record e = {0};
+    STM_ASSERT_ERR(stm_extent_shift_range_keys(idx, 1, 1, 2u * 4096u, -4096, &torn,
+                                               &moved), STM_ENOTSUPPORTED);
+    STM_ASSERT(!torn && !moved);
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, 1, 1, 4096, &e));
+    STM_ASSERT_EQ(e.paddrs[0], (uint64_t)0x101);
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, 1, 1, 2u * 4096u, &e));
+    STM_ASSERT_EQ(e.paddrs[0], (uint64_t)0x102);
+    uint64_t *dropped = NULL;
+    size_t n = 0;
+    STM_ASSERT_OK(stm_extent_punch_range(idx, 1, 1, 4096, 4096, &dropped, &n, NULL));
+    free(dropped);
+    STM_ASSERT_OK(stm_extent_shift_range_keys(idx, 1, 1, 2u * 4096u, -4096, &torn,
+                                              &moved));
+    STM_ASSERT(!torn && moved);
+    STM_ASSERT_OK(stm_extent_lookup_at(idx, 1, 1, 4096, &e));
+    STM_ASSERT_EQ(e.paddrs[0], (uint64_t)0x102);
+    ex_test_idx_close(idx);
+}
+
+/* A count that met a sealed node after its first record, and found the engine held as
+ * well, is made anew: the first record counts once. */
+STM_TEST(ex_a_count_that_starts_again_counts_each_record_once) {
+    stm_extent_index *idx = ex_test_idx(0);
+    STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 0, 4096, 0x100, 0));
+    STM_ASSERT_OK(EX_WRITE1(idx, 1, 1, 4096, 4096, 0x101, 0));
+    stm_btree_engine *eng = NULL;
+    STM_ASSERT_OK(stm_dataset_index_get_engine(ex_g_fx_ds_idx, 1, &eng));
+    ex_holder h;
+    pthread_t t;
+    size_t n = 0;
+    const bool held = ex_hold_begin(&h, &t, eng, 1);
+    atomic_store(&eng_test_busy_countdown, 1);          /* before the second record */
+    const stm_status s = stm_extent_count_for_ino_upto(idx, 1, 1, 10, &n);
+    const int knob = atomic_load(&eng_test_busy_countdown);
+    atomic_store(&eng_test_busy_countdown, -1);
+    ex_hold_end(&h, t);
+    STM_ASSERT_TRUE(held);
+    STM_ASSERT_FALSE(h.timed_out);
+    STM_ASSERT_EQ(knob, -1);
+    STM_ASSERT(h.busy >= 1);
+    STM_ASSERT_OK(s);
+    STM_ASSERT_EQ(n, (size_t)2);
+    ex_test_idx_close(idx);
 }
 
 STM_TEST_MAIN("test_extent_index")

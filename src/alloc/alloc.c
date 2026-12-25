@@ -754,18 +754,15 @@ static void alloc_place_locked(stm_alloc *a)
 }
 
 stm_status stm_alloc_set_crypt_ctx(stm_alloc *a,
-                                     const uint8_t *metadata_key,
-                                     const uint64_t pool_uuid[2],
-                                     const uint64_t device_uuid[2])
+                                   const stm_btree_crypt_ctx *cx)
 {
-    if (!a || !metadata_key || !pool_uuid || !device_uuid) return STM_EINVAL;
+    if (!a || !stm_btree_crypt_ctx_keyed(cx)) return STM_EINVAL;
     pthread_mutex_lock(&a->lock);
     /* A flush that a session before this one left open ends here. */
     stm_tree_image_abort(&a->image);
-    memcpy(a->crypt_key, metadata_key, sizeof a->crypt_key);
+    memcpy(a->crypt_key, cx->metadata_key, sizeof a->crypt_key);
+    a->cx = *cx;
     a->cx.metadata_key = a->crypt_key;
-    memcpy(a->cx.pool_uuid,   pool_uuid,   sizeof a->cx.pool_uuid);
-    memcpy(a->cx.device_uuid, device_uuid, sizeof a->cx.device_uuid);
     alloc_place_locked(a);
     alloc_unlock(a);
     return STM_OK;

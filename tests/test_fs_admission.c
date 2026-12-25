@@ -1447,6 +1447,46 @@ STM_TEST(fs_a_rollback_refused_before_its_swap_leaves_no_price_armed) {
     unlink(g_key_path);
 }
 
+/* The least room with which admission takes a claim: the nodes of the trees and what
+ * the stores write for it, its extent pieces past the first with them, as far as there
+ * are free runs. If the commit grows, also what it grows by and the deletes' reserve
+ * over the stores as they are then. */
+STM_TEST(fs_admission_wants_the_trees_the_stores_and_the_reserve_after) {
+    enum { NODES = 700 };
+    const stm_sync_store_growth made = { .chunks = 5000u, .snapshots = 300u };
+    uint64_t dir = 0, id = 0;
+    stm_fs *fs = reuse_fs("least_room", &dir);
+    if (!fs) return;
+    STM_ASSERT_OK(stm_fs_create_snapshot(fs, 1, "s", 1, &id));
+    STM_ASSERT_OK(stm_fs_commit(fs));
+    stm_sync_stores z;
+    STM_ASSERT_OK(stm_sync_meta_stores(stm_fs_sync(fs), &z));
+    uint64_t runs = 0, wrote = 0;
+    (void)stm_fs_admit_least_for_test(fs, &made, NODES, 0, false, &runs);
+    STM_ASSERT_TRUE(runs > 0u);
+    static const uint64_t frag[] = { 0, 1, UINT64_MAX };
+    for (size_t i = 0; i < sizeof frag / sizeof frag[0]; i++) {
+        stm_sync_store_growth all = made;
+        all.data_pieces = frag[i] < runs ? frag[i] : runs;
+        stm_sync_store_price p;
+        stm_sync_meta_price(&z, &all, &p);
+        STM_ASSERT_TRUE(i != 1u || p.writes > wrote);
+        wrote = p.writes;
+        const uint64_t now  = stm_fs_deletes_reserve_over_for_test(fs, &z);
+        const uint64_t then = stm_fs_deletes_reserve_over_for_test(fs, &p.after);
+        stm_test_info("%llu pieces: writes %llu, grows by %llu, the reserve %llu and "
+                      "then %llu", (unsigned long long)all.data_pieces,
+                      (unsigned long long)p.writes, (unsigned long long)p.grows,
+                      (unsigned long long)now, (unsigned long long)then);
+        STM_ASSERT_TRUE(then > now && p.grows + now > p.writes);
+        STM_ASSERT_EQ(stm_fs_admit_least_for_test(fs, &made, NODES, frag[i], false, &runs),
+                      NODES + p.writes);
+        STM_ASSERT_EQ(stm_fs_admit_least_for_test(fs, &made, NODES, frag[i], true, &runs),
+                      NODES + p.grows + then);
+    }
+    reuse_fs_done(fs);
+}
+
 /* What a change costs the stores. A record that goes, or a count that changes,
  * takes the place of the one it was: the stores have no more nodes after it, and
  * however many go, no more are written than the stores have. A record made may
@@ -1504,6 +1544,65 @@ STM_TEST(fs_a_store_grows_by_what_is_made_and_not_by_what_goes) {
         STM_ASSERT_TRUE(w > p0.writes);
         STM_ASSERT_TRUE(k == 2u || more > p0.grows);    /* a tree is no record */
     }
+    /* The dataset trees finalize after the stores were written, and what each one
+     * replaced goes on its newest snapshot's record: the next commit owes it, as
+     * often as there are trees, and no more often than there are snapshots. */
+    STM_ASSERT_EQ(z.snapshots.records, 1u);
+    for (uint64_t trees = 0; trees < 6u; trees++)
+        for (uint64_t made = 0; made < 3u; made++) {
+            const stm_sync_store_growth g = { .trees = trees, .snapshots = made };
+            stm_sync_meta_price(&z, &g, &q);
+            STM_ASSERT_EQ(q.after.snapshots.due,
+                          trees < 1u + made ? trees : 1u + made);
+        }
+    /* A chunk without a reference leaves with the next commit, whoever asks for it:
+     * it costs the index and the allocator what the drop of its record would. */
+    stm_sync_stores u = z, v = z;
+    u.cas.records = v.cas.records = u.alloc.records = v.alloc.records = 100000u;
+    u.cas.debt.leaves = v.cas.debt.leaves = 700u;
+    u.alloc.debt.leaves = v.alloc.debt.leaves = 900u;
+    u.cas.debt.internal = v.cas.debt.internal = 7u;
+    u.alloc.debt.internal = v.alloc.debt.internal = 7u;
+    u.cas.debt.height = v.cas.debt.height = 3u;
+    u.alloc.debt.height = v.alloc.debt.height = 3u;
+    u.unref = 50u;
+    v.unref = 0;
+    const stm_sync_store_growth dropped = { .data_drops = 50u };
+    stm_sync_meta_price(&v, NULL, &p0);
+    stm_sync_meta_price(&v, &dropped, &p);
+    stm_sync_meta_price(&u, NULL, &q);
+    STM_ASSERT_TRUE(p.writes >= p0.writes + 2u * 50u);
+    STM_ASSERT_EQ(q.writes, p.writes);
+
+    /* The repair log is written once more whole, with the nodes it has yet to get. */
+    u = v = z;
+    u.repairs.debt.leaves = u.repairs.debt.internal = 0;
+    v.repairs.debt.leaves = 1000000u;
+    v.repairs.debt.internal = 0;
+    stm_sync_meta_price(&u, NULL, &q);
+    stm_sync_meta_price(&v, NULL, &p);
+    const uint64_t log = q.writes - p.writes;
+    STM_ASSERT_TRUE(q.writes > p.writes && log > 1u && p.writes >= log);
+    for (uint64_t has = 0; has <= log + 1u; has++) {
+        u.repairs.debt.leaves   = has / 2u;
+        u.repairs.debt.internal = has - has / 2u;
+        stm_sync_meta_price(&u, NULL, &q);
+        STM_ASSERT_EQ(q.writes, p.writes + (has < log ? log - has : 0u));
+    }
+
+    /* How many keys one dataset may have after a claim: one comes with each dataset,
+     * and any other may be the same one's. */
+    static const struct { uint64_t most, datasets, keys, after; } key[] = {
+        { 0, 0, 0, 0 }, { 0, 1, 1, 1 }, { 3, 1, 1, 3 }, { 3, 0, 2, 5 }, { 3, 2, 5, 6 },
+        { 0, 2, 2, 1 },
+    };
+    for (size_t i = 0; i < sizeof key / sizeof key[0]; i++) {
+        const stm_sync_store_growth g = { .datasets = key[i].datasets,
+                                          .keys = key[i].keys };
+        v.most_keys = key[i].most;
+        stm_sync_meta_price(&v, &g, &q);
+        STM_ASSERT_EQ(q.after.most_keys, key[i].after);
+    }
     STM_ASSERT_OK(stm_fs_claim_raw_for_test(fs, 0, 0, 0, &goes));
     reuse_fs_done(fs);
 }
@@ -1525,6 +1624,9 @@ typedef struct {
     unsigned   presses;       /* the op's own commits for room */
     unsigned   let_at;        /* start the filler at this press (0: never) */
     unsigned   wait_ms;       /* ... and wait so long for a full epoch */
+    unsigned   stop_at;       /* the filler makes no more from this press on (0: until full) */
+    uint32_t   refuse_then;   /* ... and so many asks of a migrate are refused */
+    atomic_bool stop;
     atomic_bool full;         /* the filler was refused: the epoch is full */
     atomic_bool answered;     /* the op has answered */
     atomic_int  err;
@@ -1548,7 +1650,7 @@ static void *ar_fill(void *arg)
 {
     ar_ctx *c = arg;
     char nm[16];
-    for (unsigned i = 0; i < 4000u && !atomic_load(&c->full); i++) {
+    for (unsigned i = 0; i < 4000u && !atomic_load(&c->full) && !atomic_load(&c->stop); i++) {
         int n = snprintf(nm, sizeof nm, "f%u", i);
         uint64_t ino = 0;
         stm_status s = stm_fs_create_file(c->fs, 1, c->dir,
@@ -1582,6 +1684,10 @@ static void ar_pressed_hook(void *arg)
     ar_ctx *c = arg;
     if (!pthread_equal(pthread_self(), c->op)) return;
     if (++c->presses == c->let_at) ar_let_filler(c);
+    if (c->presses == c->stop_at) {
+        atomic_store(&c->stop, true);
+        stm_fs_refuse_migrate_asks_for_test(c->fs, c->refuse_then);
+    }
 }
 
 static void ar_begin(ar_ctx *c, stm_fs *fs, uint64_t dir, unsigned let_at)
@@ -1696,8 +1802,11 @@ STM_TEST(fs_a_refused_op_commits_when_anothers_epoch_is_full_too) {
 /* A migrate whose fresh epoch another writer fills before its next pass
  * takes a step under the lock it commits under. Two records, `gap` apart,
  * and the first `refuse` asks refused: those before the first commit, and
- * those of the pass after it, as they are when the filler came first. */
-static void ar_migrate_leg(const char *name, uint64_t gap, uint32_t refuse)
+ * those of the pass after it, as they are when the filler came first. So may
+ * it in the last pass (`last`), which costs one commit more; the filler itself
+ * ends at the third commit, or the count would hang on who is quicker. */
+static void ar_migrate_leg(const char *name, uint64_t gap, uint32_t refuse,
+                           uint32_t last)
 {
     const uint64_t REC = (uint64_t)STM_FS_RECORDSIZE_MAX, TAIL = 65536u;
     make_tmp(name);
@@ -1722,6 +1831,8 @@ static void ar_migrate_leg(const char *name, uint64_t gap, uint32_t refuse)
     STM_ASSERT_OK(stm_fs_commit(fs));
     ar_ctx c;
     ar_begin(&c, fs, dir, 1u);
+    c.stop_at = 3u;
+    c.refuse_then = last;
     stm_fs_refuse_migrate_asks_for_test(fs, refuse);
     stm_status s = stm_fs_migrate_to_cold(fs, 1, x);
     stm_fs_refuse_migrate_asks_for_test(fs, 0u);
@@ -1729,7 +1840,7 @@ static void ar_migrate_leg(const char *name, uint64_t gap, uint32_t refuse)
     STM_ASSERT_OK(s);
     /* One for the first refusal, one kept for a step of its own, and one
      * for the rest of the file, which goes on in shared passes. */
-    STM_ASSERT_EQ(c.presses, 3u);
+    STM_ASSERT_EQ(c.presses, 3u + last);
     size_t n = 0;
     STM_ASSERT_OK(stm_fs_read(fs, 1, x, REC + gap, got, (size_t)TAIL, &n));
     STM_ASSERT_EQ(n, (size_t)TAIL);
@@ -1887,8 +1998,11 @@ STM_TEST(fs_a_refused_migrate_asks_again_after_a_sweep) {
 
 STM_TEST(fs_a_migrate_steps_though_another_fills_its_epoch) {
     /* The whole file, the whole again, and its first record alone. */
-    ar_migrate_leg("refused_migrate_whole", 0u, 3u);
+    ar_migrate_leg("refused_migrate_whole", 0u, 3u, 0u);
+    ar_migrate_leg("refused_migrate_whole_last", 0u, 3u, 1u);
     /* Record by record from the start. */
     ar_migrate_leg("refused_migrate_steps", (uint64_t)STM_FS_RECORDSIZE_MAX,
-                   2u);
+                   2u, 0u);
+    ar_migrate_leg("refused_migrate_steps_last",
+                   (uint64_t)STM_FS_RECORDSIZE_MAX, 2u, 1u);
 }

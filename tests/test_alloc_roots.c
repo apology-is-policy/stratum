@@ -6,6 +6,7 @@
  * read or a write fails, is test_tree_image.c.
  */
 #include "tharness.h"
+#include "test_cx.h"
 
 #include <stratum/alloc_roots.h>
 #include <stratum/block.h>
@@ -35,7 +36,7 @@ typedef struct {
 static void ar_open_key(ar_env *e, const uint8_t key[32])
 {
     STM_ASSERT_OK(stm_alloc_roots_create(e->d, e->b, &e->r));
-    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(e->r, key, AR_POOL, AR_DEV));
+    STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(e->r, T_CX(key, AR_POOL, AR_DEV)));
 }
 
 static void ar_new(ar_env *e, const char *tag)
@@ -355,7 +356,7 @@ STM_TEST(alloc_roots_refuse_a_record_that_says_nothing_sensible) {
             .key_len = f.key_len, .record = forged_record, .each = forged_each,
             .count = forged_count,
         };
-        stm_btree_crypt_ctx cx = { .metadata_key = AR_KEY };
+        stm_btree_crypt_ctx cx = { .metadata_key = AR_KEY, .mode = t_mode() };
         memcpy(cx.pool_uuid, AR_POOL, sizeof cx.pool_uuid);
         memcpy(cx.device_uuid, AR_DEV, sizeof cx.device_uuid);
         stm_tree_image im;
@@ -368,7 +369,7 @@ STM_TEST(alloc_roots_refuse_a_record_that_says_nothing_sensible) {
 
         stm_alloc_roots *r = NULL;
         STM_ASSERT_OK(stm_alloc_roots_create(e.d, e.b, &r));
-        STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r, AR_KEY, AR_POOL, AR_DEV));
+        STM_ASSERT_OK(stm_alloc_roots_set_crypt_ctx(r, T_CX(AR_KEY, AR_POOL, AR_DEV)));
         stm_status s = stm_alloc_roots_load(r, &root);
         STM_ASSERT_EQ(s, leg == 0 ? STM_OK : STM_ECORRUPT);
         STM_ASSERT_EQ(stm_alloc_roots_count(r), leg == 0 ? 1u : 0u);

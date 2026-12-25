@@ -41,7 +41,7 @@ documents them in depth.
 | **uberblock** | 4 KiB on-disk struct holding pool metadata roots + counters for one commit. 63 slots per label × 4 labels per device. | [07-sb-sync](07-sb-sync.md) |
 | **wk** | `stm_hybrid_keys` — wrap keypair (PK + SK). 1216-byte PK, 2432-byte SK. In-process path (as opposed to janus). | [07-sb-sync](07-sb-sync.md) |
 | **X25519** | Classical elliptic-curve DH. Classical half of the PQ-hybrid wrap. | [01-crypto](01-crypto.md) |
-| **XChaCha20-SIV** | Stratum's custom nonce-misuse-resistant AEAD. 64-byte key (K_MAC ‖ K_ENC), 32-byte nonce, 16-byte tag. | [01-crypto](01-crypto.md) |
+| **XChaCha20-SIV** | Stratum's custom nonce-misuse-resistant AEAD, for a pool made for a CPU without AES instructions. 64-byte key (K_MAC ‖ K_ENC; a pool's are derived from its 32 bytes), 32-byte nonce, 16-byte tag. | [01-crypto](01-crypto.md) |
 | **xxHash3** | Fast non-cryptographic hash. Used for `se_xxh` on unencrypted extents and in-memory structural hashing. | [01-crypto](01-crypto.md) |
 
 ## Protocol terms

@@ -6,17 +6,16 @@
  *   see docs/phase4-status.md section "P4-3b" for the design doc.
  *
  * What this module does:
- *   - Encrypts every btnode image in place under AEGIS-256 using a
- *     per-pool 32-byte metadata key (P4-3a).
+ *   - Encrypts every btnode image in place under the pool's cipher (stm_seal)
+ *     using a per-pool 32-byte metadata key (P4-3a).
  *   - Binds paddr + gen + pool_uuid into the 32-byte AEAD nonce so
  *     (paddr, gen, pool_uuid) uniqueness → nonce uniqueness (ARCH §7.4.1,
  *     sync.tla's MountGenBump + stm_bootstrap's deferred-free).
  *   - Binds pool_uuid + device_uuid into the 32-byte AD so cross-pool
  *     and cross-device replay is rejected.
- *   - Tag is placed in the trailing 32 bytes of the on-disk image
- *     (same slot that carried the plaintext BLAKE3 self-csum before
- *     P4-3b). Tag bytes = STM_AEAD_TAG_LEN_AEGIS256 = 32, exactly the
- *     STM_BTNODE_CSUM_SIZE slot.
+ *   - The tag lies in the trailing 32 bytes of the on-disk image, the
+ *     STM_BTNODE_CSUM_SIZE slot: AEGIS-256's fills it, XChaCha20-SIV's is 16
+ *     bytes, and the rest is zero and checked, so a sealed node has one form.
  *
  * 9.6-impl-1b: the node image size is a per-call parameter (`node_size`)
  * — 16 KiB for the COW B+tree engine. The ciphertext region is node_size - STM_BTNODE_CSUM_SIZE
@@ -26,8 +25,9 @@
  * In-place semantics (outward): the public API mutates the caller's
  * buffer in place so the engine's write and read paths don't have
  * to keep two scratch buffers per node. Internally we go through a
- * heap-allocated intermediate because libsodium's AEGIS-256 does NOT
- * guarantee safety under aliased input/output — the state-update step
+ * heap-allocated intermediate because stm_seal's two sides must not
+ * overlap: libsodium's AEGIS-256 does NOT guarantee safety under
+ * aliased input/output — the state-update step
  * in the AEGIS round reads the plaintext AFTER the ciphertext write,
  * which clobbers subsequent reads on aliased buffers. Empirically
  * confirmed: with aliased pt/ct, the decrypted plaintext came back as
@@ -48,8 +48,8 @@
 #include <sys/mman.h>
 #endif
 
-_Static_assert(STM_AEAD_TAG_LEN_AEGIS256 == STM_BTNODE_CSUM_SIZE,
-               "AEGIS-256 tag must fit exactly the btnode's trailing csum slot");
+_Static_assert(STM_AEAD_TAG_LEN_MAX <= STM_BTNODE_CSUM_SIZE,
+               "every mode's tag must fit the btnode's trailing csum slot");
 _Static_assert(STM_AEAD_NONCE_LEN == 32,
                "AEAD nonce must be 32 bytes for paddr||gen||pool_uuid layout");
 
@@ -125,19 +125,16 @@ stm_status stm_btree_node_encrypt(const stm_btree_crypt_ctx *cx,
     memcpy(pt, buf, ciphertext_len);
 
     size_t out_len = 0;
-    stm_status s = stm_aead_encrypt(STM_AEAD_AEGIS256,
-                                      cx->metadata_key, nonce,
-                                      ad, AD_LEN,
-                                      pt, ciphertext_len,
-                                      buf, &out_len);
+    stm_status s = stm_seal(cx->mode, cx->metadata_key, nonce, ad, AD_LEN,
+                            pt, ciphertext_len, buf, &out_len);
     /* pt held plaintext key material (btnode headers + keys +
      * values). Wipe before free so freed-memory scans can't recover
      * tree contents. */
     stm_ct_memzero(pt, ciphertext_len);
     free(pt);
     if (s != STM_OK) return s;
-    /* AEAD output = ciphertext + tag = node_size bytes. */
-    if (out_len != node_size) return STM_EBACKEND;
+    if (out_len != ciphertext_len + stm_aead_tag_len(cx->mode)) return STM_EBACKEND;
+    memset(buf + out_len, 0, node_size - out_len);
     return STM_OK;
 }
 
@@ -148,7 +145,7 @@ stm_status stm_btree_node_decrypt(const stm_btree_crypt_ctx *cx,
     if (!stm_btree_crypt_ctx_ok(cx) || !buf) return STM_EINVAL;
     if (node_size < STM_BTNODE_MIN_SIZE) return STM_EINVAL;
 
-    size_t ciphertext_len = node_size - STM_BTNODE_CSUM_SIZE;
+    const size_t ciphertext_len = node_size - STM_BTNODE_CSUM_SIZE;
     if (cx->plain) {
         stm_blake3_hash h;
         stm_blake3(buf, ciphertext_len, &h);
@@ -156,15 +153,17 @@ stm_status stm_btree_node_decrypt(const stm_btree_crypt_ctx *cx,
              ? STM_OK : STM_ECORRUPT;
     }
 
+    const size_t sealed_len = ciphertext_len + stm_aead_tag_len(cx->mode);
+    for (size_t i = sealed_len; i < node_size; i++)
+        if (buf[i] != 0) return STM_EBADTAG;
+
     uint8_t nonce[STM_AEAD_NONCE_LEN];
     uint8_t ad[AD_LEN];
     build_nonce(paddr, gen, cx->pool_uuid, nonce);
     build_ad(cx->pool_uuid, cx->device_uuid, ad);
 
-    /* Heap scratch for the ciphertext+tag input. libsodium's
-     * aegis256_decrypt verifies the tag before committing any
-     * plaintext, so a tag-fail leaves buf in undefined state (the
-     * caller must discard it).
+    /* Heap scratch for the ciphertext+tag input. After a tag-fail the
+     * caller must discard buf.
      *
      * Thylacine pouch carve-out: pouch musl's mallocng exhibits
      * slot-footer corruption on the second 128 KiB alloc/free cycle
@@ -187,11 +186,8 @@ stm_status stm_btree_node_decrypt(const stm_btree_crypt_ctx *cx,
     memcpy(ct, buf, node_size);
 
     size_t pt_len = 0;
-    stm_status s = stm_aead_decrypt(STM_AEAD_AEGIS256,
-                                      cx->metadata_key, nonce,
-                                      ad, AD_LEN,
-                                      ct, node_size,
-                                      buf, &pt_len);
+    stm_status s = stm_unseal(cx->mode, cx->metadata_key, nonce, ad, AD_LEN,
+                              ct, sealed_len, buf, &pt_len);
 #ifdef __thylacine__
     munmap(ct, node_size);
 #else
