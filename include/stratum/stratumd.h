@@ -495,9 +495,11 @@ stm_status stm_stratumd_serve_client(int fd, stm_fs *fs,
 #ifdef STRATUM_BUILD_TESTING_HOOKS
 /* Test only: a connection is served with the one descriptor accept() gave, as on
  * Thylacine, whose kernel refuses a second. */
-extern bool stm_stratumd_test_one_descriptor;
+extern atomic_bool stm_stratumd_test_one_descriptor;
 /* Test only: called by stm_stratumd_run just before its FS socket takes its path. */
 extern void (*stm_stratumd_test_before_publish)(void);
+/* Called with a request's type while a serial loop is at work on it. */
+extern void (*_Atomic stm_stratumd_test_in_request)(uint8_t type);
 #endif
 
 /*

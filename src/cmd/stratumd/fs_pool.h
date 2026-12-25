@@ -76,7 +76,29 @@ typedef struct stm_fs_pool_test_hooks {
     void  *arg;
 } stm_fs_pool_test_hooks;
 
+/* The table is the caller's, and lives until no connection served under it is left.
+ * After a stop that is not known (serve.c leaves a worker in its read, which looks at
+ * the table when its client goes): such a table is static. NULL: no hooks. */
 void stm_fs_pool_set_test_hooks(const stm_fs_pool_test_hooks *hooks);
+
+/* One client's connection as a stop sees it (serve.c). NULL for a caller that has
+ * no stop; every call below then says yes.
+ *
+ * A request is in hand from the moment its size has been read until its answer is
+ * written. stratumd_req_begin takes one up, and says no once a stop has come: the
+ * request is then dropped with no answer, as one the daemon had not read.
+ * stratumd_req_share adds one on behalf of a holder, and is never refused.
+ *
+ * The connection's server, the fs and the policy are touched only between
+ * stratumd_work_begin and stratumd_work_end. The first says no once a stop has
+ * taken them, and they may be gone from then on. */
+typedef struct stratumd_conn stratumd_conn;
+
+bool stratumd_req_begin(stratumd_conn *c);
+void stratumd_req_share(stratumd_conn *c);
+void stratumd_req_end(stratumd_conn *c);
+bool stratumd_work_begin(stratumd_conn *c);
+void stratumd_work_end(stratumd_conn *c);
 
 /* Serve one connection with `workers` (>= 2) worker threads until EOF
  * or a fatal error. The caller owns fd + srv (this function closes
@@ -85,12 +107,15 @@ void stm_fs_pool_set_test_hooks(const stm_fs_pool_test_hooks *hooks);
  * Tattach gate (TLY-A2-impl-1), exactly as the serial loop applies it.
  *
  * Returns STM_OK on clean client EOF (queued work drained, replies
- * delivered), STM_EIO / STM_EPROTOCOL / handler-fatal rc otherwise.
+ * delivered) and where a stop of `conn` ended it, STM_EIO / STM_EPROTOCOL /
+ * handler-fatal rc otherwise. After a stop `srv` may be gone: only
+ * stratumd_work_begin tells.
  */
 stm_status stm_fs_pool_serve(int fd, stm_9p_server *srv,
                                uint32_t workers,
                                uid_t peer_uid,
-                               const struct stm_ds_policy_table *user_policy);
+                               const struct stm_ds_policy_table *user_policy,
+                               stratumd_conn *conn);
 
 /* Shared stratumd io helpers (defined in serve.c; the pool reuses them
  * so frame io has exactly one implementation). read_full returns 0 on
