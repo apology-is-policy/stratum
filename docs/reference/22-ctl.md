@@ -26,7 +26,7 @@ Spec: `specs/ctl_conn.tla`.
 
 ## Kind table
 
-36 kinds (KIND_MAX = 36) covering the v2.0 surface:
+37 kinds (KIND_MAX = 37) covering the v2.0 surface:
 
 ```
 KIND_ROOT                      /                                         dir
@@ -58,6 +58,7 @@ KIND_DATASET_DESTROY           /datasets/<id>/destroy            0200    admin-w
 KIND_DATASET_INSTALL_DEK       /datasets/<id>/install-dek        0200    SYSTEM-write (TLY-A5b)
 KIND_DATASET_EVICT_DEK         /datasets/<id>/evict-dek          0200    SYSTEM-write (TLY-A5b)
 KIND_DATASETS_PROVISION_DEK    /datasets/provision-dek           0200    SYSTEM-write (TLY-A5b #826c; datasets-LEVEL)
+KIND_HALT                      /halt                             0600    SYSTEM read and write
 KIND_EVENTS                    /events                           0444    file (snapshot-at-Tlopen)
 KIND_ADMIN_DIR                 /admin/                           0500    admin-dir
 KIND_ADMIN_PEER                /admin/peer                       0400    admin-file
@@ -206,6 +207,25 @@ only. Default (`corvus_admin_uid == (uid_t)-1`) = no corvus principal;
 the mark verb collapses back to strict-admin (back-compat). Fails
 closed: an unset `caller_uid` never matches.
 
+### /halt
+
+An orderly power-off has to stop the daemon whose tree is the machine's root, and its caller may be
+no parent of the daemon's and so unable to signal it. `/halt` is that stop as a file, for the SYSTEM
+principal alone (below). Reading it gives the daemon's pid and a newline, so that the caller can wait
+for the process to end. Writing `halt`, whole (a newline may follow), commits the pool, and then stops
+the daemon as SIGTERM does. The write's answer is the commit's (`stm_fs_commit_all`): when it is good,
+everything written before is on the disk, and it goes out before the stop ends the connection, being a
+request in hand. Any other answer stops nothing:
+
+| Answer | Means | Asked again |
+|---|---|---|
+| EIO | the commit failed; or it went through, and some earlier write was lost to a damaged record of its file and no fsync has said so | goes through when only that loss was in the way |
+| EROFS | the pool is wedged: an earlier commit failed on the device, and the daemon takes no more writes | the same for ever; what is not on the disk by now is lost |
+
+A read-only daemon has nothing to save and stops. Each open is for reading or for writing, not both. The
+file is there only while an fs is attached and the daemon has a stop flag (`stm_ctl_set_halt`). Who asked
+is told on the daemon's stderr, since the event log ends with it.
+
 ### SYSTEM principal + DEK lifecycle (TLY-A5b)
 
 `install-dek` / `evict-dek` are the runtime DEK lifecycle for per-user
@@ -314,7 +334,7 @@ All writable kinds inherit:
 - **Zero-byte refusal** (R101 P2-2): `len == 0` returns STM_EINVAL.
   Zero-byte writes are too easy to trigger accidentally; legitimate
   callers always supply a verb.
-- **KIND_META[].mode** matches dispatch (0200 admin-write, 0644 RW
+- **KIND_META[].mode** matches dispatch (0200 admin-write, 0600 `/halt`, 0644 RW
   data kinds).
 
 Live writable kinds:
@@ -333,6 +353,7 @@ Live writable kinds:
 | `KIND_DATASET_DESTROY` | the dataset's own id (decimal), as confirmation | stm_fs_destroy_dataset (strict-admin; 12-dataset "Dataset destroy"). Any other body destroys nothing and answers `STM_EINVAL`, logged. The event carries the report: `nodes-freed`, `node-frees-failed`, `blocks-dropped`, `cold-dropped`, `drops-failed`, `keys-purged`, `unreadable-nodes`, `unreadable-record-nodes`, `undecodable-records`, `view-unread`. |
 | `KIND_DATASET_INSTALL_DEK` | 33-byte corvus session token (binary) | stm_fs_install_dek (TLY-A5b; SYSTEM-only; F7 connection-binding — see above) |
 | `KIND_DATASET_EVICT_DEK` | any non-empty trigger (ignored) | stm_fs_evict_dek (TLY-A5b; SYSTEM-only; releases owning-conn lease; final lease alone evicts) |
+| `KIND_HALT` | `halt` | stm_fs_commit_all, then the daemon's stop (SYSTEM-only; mode 0600, see above) |
 | `KIND_DATASETS_PROVISION_DEK` | `owner_uid,owner_gid,name,corvus_path,token` (binary) | stm_fs_provision_corvus_dataset (TLY-A5b #826c; SYSTEM-only; datasets-LEVEL; creates the user's encrypted home 0700; idempotent EEXIST->OK; no conn-binding) |
 
 Every successful admin write logs `result=ok` to /events via
@@ -532,9 +553,10 @@ Three buggy configs (`ctl_conn_shared_caller_buggy.cfg`,
 
 | Feature | State | Notes |
 |---|---|---|
-| Kind table (35 kinds) | LIVE | KIND_MAX = 35 |
+| Kind table (37 kinds) | LIVE | KIND_MAX = 37 |
 | /datasets/<id>/{install,evict}-dek (TLY-A5b) | LIVE | SYSTEM-gated runtime DEK lifecycle; F7 connection-binding |
 | /datasets/provision-dek (TLY-A5b #826c) | LIVE | SYSTEM-gated first-login home creation; datasets-LEVEL; idempotent |
+| /halt | LIVE | SYSTEM-gated; there while the daemon can be stopped and an fs is attached |
 | Admin gate (P9-CTL-1d-uid) | LIVE | Immutable per-conn caller_uid |
 | /events + /admin/clear-events (P9-CTL-1d-events) | LIVE | 8 MiB cap; gen-bump invalidation |
 | /pools/<uuid>/scrub + scrub-trigger (1d-scrub) | LIVE | start/pause/resume/abort |

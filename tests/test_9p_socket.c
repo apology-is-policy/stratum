@@ -690,7 +690,6 @@ STM_TEST(p9_socket_a_listeners_end_leaves_the_next_ones_name) {
     int second = stm_stratumd_listen_unix(g_sock_path, 4, 0600, 0);
     STM_ASSERT_TRUE(second >= 0);
     close(first);
-    stm_unix_listen_closed(g_sock_path);
     STM_ASSERT_EQ(lstat(g_sock_path, &st), 0);
     STM_ASSERT_TRUE(S_ISSOCK(st.st_mode));
     int c = connect_client(g_sock_path);
@@ -727,7 +726,6 @@ STM_TEST(p9_socket_a_listeners_end_leaves_a_path_no_longer_its_own) {
 
     stm_unix_listen_retire(first, g_sock_path);
     close(first);
-    stm_unix_listen_closed(g_sock_path);
     struct stat st;
     STM_ASSERT_EQ(lstat(g_sock_path, &st), 0);
     STM_ASSERT_TRUE(S_ISSOCK(st.st_mode));
@@ -945,6 +943,36 @@ static stm_status failing_run_status(failing_run *r, const char *what)
     }
     pthread_join(tid, NULL);
     return r->rc;
+}
+
+/* A proxy for one session, whose client never comes: it gives up, takes its
+ * socket away, and does not do so before its time. */
+STM_TEST(p9_socket_a_single_session_without_a_client_ends) {
+    char dir[256];
+    snprintf(dir, sizeof dir, "%s/stm_socktest_alone_XXXXXX", stm_test_dir());
+    STM_ASSERT_TRUE(mkdtemp(dir) != NULL);
+    char path[sizeof dir + 16], coord[sizeof dir + 16];
+    snprintf(path, sizeof path, "%s/home.sock", dir);
+    snprintf(coord, sizeof coord, "%s/fs.sock", dir);
+    static const char *const allowed[] = { "ds:someone" };
+
+    failing_run r;
+    memset(&r.opts, 0, sizeof r.opts);
+    r.opts.client_mode             = true;
+    r.opts.socket_path             = path;
+    r.opts.coordinator_socket_path = coord;
+    r.opts.datasets_allowed        = allowed;
+    r.opts.n_datasets_allowed      = 1;
+    r.opts.single_session          = true;
+    r.opts.single_session_wait_ms  = 600;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    STM_ASSERT_EQ((int)failing_run_status(&r, "a session nobody comes to"), (int)STM_EBACKEND);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long ms = (long)(t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    STM_ASSERT_TRUE(ms >= 600);
+    STM_ASSERT_EQ(access(path, F_OK), -1);
+    STM_ASSERT_EQ(rmdir(dir), 0);
 }
 
 STM_TEST(p9_socket_stratumd_whose_start_fails_past_its_ctl_ends) {
@@ -1416,7 +1444,7 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
-static void stay_start(stay_fix *f, uint32_t workers)
+static void stay_start_as(stay_fix *f, uint32_t workers, bool one_descriptor)
 {
     memset(f, 0, sizeof *f);
     make_tmp("9p_sock_stay");
@@ -1442,8 +1470,14 @@ static void stay_start(stay_fix *f, uint32_t workers)
     f->run.opts.ctl_socket_path = f->ctl_sock;
     f->run.opts.stop_flag       = &f->stop;
     f->run.opts.fs_workers      = workers;
-    stm_stratumd_test_one_descriptor = true;
+    f->run.opts.system_uid      = getuid();
+    stm_stratumd_test_one_descriptor = one_descriptor;
     STM_ASSERT_EQ(pthread_create(&f->tid, NULL, failing_run_thread, &f->run), 0);
+}
+
+static void stay_start(stay_fix *f, uint32_t workers)
+{
+    stay_start_as(f, workers, true);
 }
 
 static int stay_client(const char *path)
@@ -1616,6 +1650,44 @@ STM_TEST(p9_socket_a_stop_does_not_wait_for_clients_that_stay) {
         pool_after(&f, "gone", &has, &gone_kept);
         STM_ASSERT_FALSE(has);
         STM_ASSERT_FALSE(gone_kept);
+        stay_cleanup(&f);
+    }
+}
+
+/* The word "halt" in /ctl/halt is a stop asked over the wire: its writer has the
+ * answer, and the clients that stay hold nothing up, where a connection has one
+ * descriptor and where it has two. (That the pool is committed before the answer is
+ * test_ctl_halt's: this daemon commits at its end in any case.) */
+STM_TEST(p9_socket_a_written_halt_answers_and_stops) {
+    for (int leg = 0; leg < 4; leg++) {
+        stay_fix f;
+        stay_start_as(&f, stay_workers[leg % 2], leg < 2);
+        int fd  = stay_client(f.fs_sock);
+        int ctl = stay_client(f.ctl_sock);
+        uint8_t buf[128];
+        STM_ASSERT_EQ(ask(fd, buf, build_mkdir(buf, 3, 100u, "kept")), STM_9P_RMKDIR);
+        pack_u32(buf + 7, 100u);
+        pack_u32(buf + 11, 101u);
+        pack_u16(buf + 15, 1u);
+        uint8_t *p = put_name(buf + 17, "halt");
+        STM_ASSERT_EQ(ask(ctl, buf, frame_done(buf, p, STM_9P_TWALK, 3)), STM_9P_RWALK);
+        pack_u32(buf + 7, 101u);
+        pack_u32(buf + 11, 1u);   /* O_WRONLY */
+        STM_ASSERT_EQ(ask(ctl, buf, frame_done(buf, buf + 15, STM_9P_TLOPEN, 3)), STM_9P_RLOPEN);
+        pack_u32(buf + 7, 101u);
+        pack_u32(buf + 11, 0u);
+        pack_u32(buf + 15, 0u);
+        pack_u32(buf + 19, 4u);
+        memcpy(buf + 23, "halt", 4);
+        f.stop_ms = now_ms();
+        STM_ASSERT_EQ(ask(ctl, buf, frame_done(buf, buf + 27, STM_9P_TWRITE, 3)), STM_9P_RWRITE);
+        (void)stay_ended(&f, leg % 2 ? "a written halt, pool" : "a written halt, serial");
+        close(fd);
+        close(ctl);
+        bool has = false, gone_kept = false;
+        pool_after(&f, "kept", &has, &gone_kept);
+        STM_ASSERT_TRUE(has);
+        STM_ASSERT_TRUE(gone_kept);
         stay_cleanup(&f);
     }
 }

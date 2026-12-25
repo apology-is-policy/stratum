@@ -142,6 +142,7 @@ extern "C" {
  * matches janus's R11 P2-4 fix; legitimate 9P clients exchange
  * messages on millisecond timescales. */
 #define STM_STRATUMD_DEFAULT_IDLE_MS  (30u * 1000u)
+#define STM_STRATUMD_SINGLE_SESSION_WAIT_MS (60u * 1000u)
 
 /* ────────────────────────────────────────────────────────────────────── */
 /* Daemon options.                                                        */
@@ -265,6 +266,11 @@ typedef struct stm_stratumd_opts {
      * to one upstream session (specs/multi_stratumd.tla unaffected). */
     bool        single_session;
 
+    /* How long a single_session proxy waits for its one client before it gives
+     * up (STM_EBACKEND); 0 = STM_STRATUMD_SINGLE_SESSION_WAIT_MS. Whoever started
+     * it may have died, or gone on without it, and nobody else will connect. */
+    uint32_t    single_session_wait_ms;
+
     /* A-3 (Thylacine host-bake). When `bake_owner_enabled` is true
      * (set by --bake-owner-uid / --bake-owner-gid), every file created
      * on the coordinator FS connection is stamped with `bake_owner_uid`
@@ -281,7 +287,8 @@ typedef struct stm_stratumd_opts {
     gid_t       bake_owner_gid;
 
     /* TLY-A5b (#827): the /ctl SYSTEM-principal uid for the DEK-lifecycle
-     * verbs (provision-dek / install-dek / evict-dek). Set by --system-uid;
+     * verbs (provision-dek / install-dek / evict-dek) and for /ctl/halt, which
+     * commits the pool and stops the daemon. Set by --system-uid;
      * forwarded to stm_ctl_set_system_uid. DECOUPLED from bake_owner_uid:
      * the runtime A-5b coordinator runs as PRINCIPAL_SYSTEM and must gate
      * the DEK verbs on it, but must NOT enable bake-owner (that would stamp
@@ -440,9 +447,9 @@ int stm_stratumd_parse_pool_serial_hex(const char *hex, uint8_t out[16]);
  * matching janus's R11 P1-1 pattern (R95 P1-1 fix).
  *
  * Returns the listen fd on success, or -errno on failure. The caller
- * gives the path up around the listener's end: stm_unix_listen_retire(fd,
+ * gives the path up at the listener's end: stm_unix_listen_retire(fd,
  * path) once stm_stratumd_accept_loop has returned and before the
- * close(), stm_unix_listen_closed(path) after it (listen.h).
+ * close() (listen.h).
  *
  * `backlog` is clamped to [1, SOMAXCONN]. `mode` of 0 substitutes
  * STM_STRATUMD_DEFAULT_SOCKET_MODE (0600).
